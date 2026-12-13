@@ -58,7 +58,7 @@ module Package.Scheduler where {
     (,) "format" (J.str "mlf-build-plan-v1"), (,) "resolver-cache" sourceCache, (,) "graph" (graphJson graph),
     (,) "snapshot" snapshot, (,) "options" (J.object
       (S.filter (\row -> S.not (eqString (S.fst row) "compiler" && J.equal (S.snd row) (J.str "")) &&
-        S.elem eqString (S.fst row) (S.append strategyKeys (O.words "cache-dir compiler clang pkg-config runtime runtime-libs gc-prefix timeout pgo-generate pgo-target pgo-use offline locked")))
+        S.elem eqString (S.fst row) (S.append strategyKeys (O.words "cache-dir compiler clang pkg-config runtime runtime-libs timeout pgo-generate pgo-target pgo-use offline locked")))
         (J.items config)))];
   strategyArguments config = S.concatMap (\key ->
     if J.has key config then ["--" ++ key, J.getText key "" config] else []) strategyKeys;
@@ -375,13 +375,13 @@ module Package.Scheduler where {
   });
   -- The package supervisor and direct emlf builds run the same actions. They
   -- differ only in where their verified predecessor receipts come from.
-  executeAction b gc dependency selected = do {
+  executeAction b dependency selected = do {
       let { p = M.rootPackage (B.graph b); profile = J.getObject "profile" selected };
       dependencies <- S.mapM dependency (J.getStrings "dependencies" selected);
       let { kind = J.getText "kind" "" selected };
       if eqString kind "build-plan" then runPlanJob b selected
         else if isCompileJob selected then runCompileJob b selected dependencies
-        else if eqString kind "runtime" then B.runtimeObjectWithPgoResult b gc profile
+        else if eqString kind "runtime" then B.runtimeObjectWithPgoResult b profile
         else if eqString kind "object" then do {
           emitted <- dependency (J.getText "emitted" "" selected);
           B.nativeLLVMObjectWithPgoResult b emitted profile
@@ -389,7 +389,7 @@ module Package.Scheduler where {
           llvm <- dependency (J.getText "llvm" "" selected);
           runtime <- dependency (J.getText "runtime" "" selected);
           emitted <- dependency (J.getText "emitted" "" selected);
-          B.linkPackageResult b llvm runtime emitted gc profile
+          B.linkPackageResult b llvm runtime emitted profile
         } else if eqString kind "assemble" then do {
           crate <- dependency (J.getText "crate" "" selected);
           emitted <- dependency (J.getText "emitted" "" selected);
@@ -404,7 +404,6 @@ module Package.Scheduler where {
   executeSplitTarget :: B.Builder -> String -> J.Json -> Bool -> IO J.Json;
   executeSplitTarget b name target native = B.withScheduleCache b (do {
     jobs <- planTarget b [] (request name target True);
-    gc <- B.gcFlags b;
     let { run done selected = do {
       let { identity = jobId selected;
             dependency key = case S.lookup eqString key done of {
@@ -412,7 +411,7 @@ module Package.Scheduler where {
               Nothing -> O.fatal ("missing target prerequisite: " ++ key)
             } };
       start <- Host.phaseClock;
-      result <- executeAction b gc dependency selected;
+      result <- executeAction b dependency selected;
       end <- Host.phaseClock;
       B.record b "stages" (J.object [(,) "name" (J.get "id" selected), (,) "wall_ms" (J.num (end - start))]);
       ioReturn ((:) ((,) identity result) done)
@@ -456,7 +455,7 @@ module Package.Scheduler where {
       b <- B.isolateBuffered base private;
       outcome <-
         O.catchAnyFatal
-          (executeAction b (J.get "gc" context) (artifactOfWith b directory invocation) selected);
+          (executeAction b (artifactOfWith b directory invocation) selected);
       case outcome of {
         Left (O.FatalError message) ->
           do {
@@ -594,9 +593,9 @@ module Package.Scheduler where {
       (Set String)
       Int
       Bool;
-  runInProcessLoop :: B.Builder -> J.Json -> String -> String -> [] J.Json ->
+  runInProcessLoop :: B.Builder -> String -> String -> [] J.Json ->
     Int -> InProcessState -> IO InProcessState;
-  runInProcessLoop b gc directory invocation jobs t0 state@(InProcessState doneResults doneReports taskStates succeeded lastEnd failed) =
+  runInProcessLoop b directory invocation jobs t0 state@(InProcessState doneResults doneReports taskStates succeeded lastEnd failed) =
     if failed || (Map.size taskStates == S.length jobs)
     then ioReturn state
     else case S.find
@@ -624,7 +623,7 @@ module Package.Scheduler where {
                      Nothing -> O.fatal ("missing target prerequisite: " ++ key)
                    }
                };
-               outcome <- O.catchAnyFatal (executeAction w gc dependency selected);
+               outcome <- O.catchAnyFatal (executeAction w dependency selected);
                e0 <- Host.phaseClock;
                let {
                  finishedMs = S.max startedMs (e0 - t0)
@@ -639,7 +638,7 @@ module Package.Scheduler where {
                              ((:) ((,) "id" (J.str identity))
                                 ((:) ((,) "invocation_id" (J.str invocation))
                                    ((:) ((,) "result" result) ((:) ((,) "report" report) []))))));
-                     runInProcessLoop b gc directory invocation jobs t0
+                     runInProcessLoop b directory invocation jobs t0
                        (InProcessState
                           (Map.insert compareString identity result doneResults)
                           (Map.insert compareString identity report doneReports)
@@ -676,13 +675,13 @@ module Package.Scheduler where {
                }
              }
          };
-  executeInProcess :: B.Builder -> J.Json -> J.Json -> String -> String -> String -> String ->
+  executeInProcess :: B.Builder -> J.Json -> String -> String -> String -> String ->
     [] J.Json -> [] J.Json -> IO ([] ((,) String String));
-  executeInProcess b helper gc directory invocation digest resultFile jobs requests =
+  executeInProcess b helper directory invocation digest resultFile jobs requests =
     do {
       t0 <- Host.phaseClock;
       InProcessState doneResults doneReports finalTasks _ lastEnd failed <-
-        runInProcessLoop b gc directory invocation jobs t0
+        runInProcessLoop b directory invocation jobs t0
           (InProcessState Map.empty Map.empty Map.empty Set.empty 0 False);
       tEnd <- Host.phaseClock;
       let {
@@ -779,7 +778,6 @@ module Package.Scheduler where {
          O.require (positive timeout) "--timeout must be a positive integer";
          helper <- runner b;
          setEnv "MLF_BUILD_RUNNER" (J.getText "path" "" helper);
-         gc <- if S.null requests then ioReturn J.empty else B.gcFlags b;
          let { strategy = hasStrategy (B.config b) };
          O.require (S.not (strategy && libraryOnly)) "a strategy build requires an executable target";
          let { config = B.config b;
@@ -825,7 +823,7 @@ module Package.Scheduler where {
                         ((:) ((,) "config" (B.config b))
                            ((:) ((,) "tools" (B.tools b))
                               ((:) ((,) "initial" (B.initial b))
-                                 ((:) ((,) "gc" gc) ((:) ((,) "jobs" (J.Array jobs)) []))))))))
+                                 ((:) ((,) "jobs" (J.Array jobs)) [])))))))
          };
          let {
            contextPath = (directory ++ "/context.json")
@@ -860,7 +858,7 @@ module Package.Scheduler where {
                        ((:) ((,) "plan_digest" (J.str digest))
                           ((:) ((,) "jobs" (J.Array jobs)) []))))));
          if (readInt limit == 1) && S.not delegated
-         then executeInProcess b helper gc directory invocation digest resultFile jobs requests
+         then executeInProcess b helper directory invocation digest resultFile jobs requests
          else do {
                 code <-
                   O.exec directory ((:) (J.getText "path" "" helper) ((:) planPath ((:) resultFile [])))

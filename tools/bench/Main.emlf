@@ -14,14 +14,13 @@ import qualified Package.Verification as V
 data BenchRuntime = FreshRuntime String String | ArchiveRuntime String String String ([] String) J.Json
 data RuntimeSelection = RuntimeSelection BenchRuntime String String ([] String) J.Json
 data BenchCompiler = BenchCompiler String String BenchRuntime
-data Context = Context String BenchCompiler String ([] String) ([] String) J.Json Int
-out (Context d _ _ _ _ _ _) = d
-compilerFor (Context _ current _ _ _ _ _) _ = current
-clang (Context _ _ c _ _ _ _) = c
-flags (Context _ _ _ fs _ _ _) = fs
-collector (Context _ _ _ _ gc _ _) = gc
-packages (Context _ _ _ _ _ ps _) = ps
-runs (Context _ _ _ _ _ _ n) = n
+data Context = Context String BenchCompiler String ([] String) J.Json Int
+out (Context d _ _ _ _ _) = d
+compilerFor (Context _ current _ _ _ _) _ = current
+clang (Context _ _ c _ _ _) = c
+flags (Context _ _ _ fs _ _) = fs
+packages (Context _ _ _ _ ps _) = ps
+runs (Context _ _ _ _ _ n) = n
 packageFlags c work language = S.concatMap (\name -> J.getStrings "flags" (J.get name (packages c))) (J.getStrings language (J.getObject "pkg_config" work))
 right :: forall a. Either String a -> IO a
 right result = case result of { Left message -> O.fatal message; Right a -> return a }
@@ -83,7 +82,7 @@ build c work language directory = do
      source <- canonicalPath (V.text "mlf" (J.get "sources" work))
      -- buildParallel requires a fresh empty directory, including a fresh runtime.o.
      includes <- S.mapM canonicalPath (J.getStrings "mlf_include_dirs" work)
-     result <- buildMlf (compilerFor c language) directory source (S.append (S.append (flags c) (collector c)) (packageFlags c work "mlf")) includes
+     result <- buildMlf (compilerFor c language) directory source (S.append (flags c) (packageFlags c work "mlf")) includes
      right result
 
 -- Byte transport is shared with the native test harness. No binary data is
@@ -287,20 +286,17 @@ main = do
    gmp <- readFile (directory ++ "/gmp.flags")
    let gmpFlags = Build.flags gmp
    gmpIdentity <- Build.flagIdentity gmpFlags
-   gc <- B.collectorFlags directory
-   gcIdentity <- Build.flagIdentity gc
-   J.write (directory ++ "/collector.json") gcIdentity
    sysText <- Build.raw directory (two "/usr/bin/uname" "-s")
    machText <- Build.raw directory (two "/usr/bin/uname" "-m")
    let system = O.trim sysText
    let machine = O.trim machText
-   let archiveCflags = RuntimeLibs.compileFlags system (S.append gmpFlags gc)
+   let archiveCflags = RuntimeLibs.compileFlags system gmpFlags
    runtimeChoice <-
     if eqString freshSetting "1"
      then return (Left "MLF_BENCH_FRESH_RUNTIME=1")
      else if eqString runtimeLibsDir ""
       then return (Left "")
-      else RuntimeLibs.verify runtimeLibsDir (directory ++ "/runtime-libs-probe") clang runtime archiveCflags gcIdentity gmpIdentity system machine
+      else RuntimeLibs.verify runtimeLibsDir (directory ++ "/runtime-libs-probe") clang runtime archiveCflags gmpIdentity system machine
    RuntimeSelection benchRuntime runtimeMode fallbackReason extraArchiveFiles runtimeLibsDoc <- case runtimeChoice of
     Right verifiedLibs ->
      let coreA = RuntimeLibs.verifiedCorePath verifiedLibs
@@ -319,13 +315,13 @@ main = do
     return ((,) name identity)) requirements
    let nativePackages = row packageEntries
    J.write (directory ++ "/native-dependencies.json") nativePackages
-   let c = Context directory current clang gmpFlags gc nativePackages n
+   let c = Context directory current clang gmpFlags nativePackages n
    if S.any usesFasta workloads
      then O.run "" ((:) clang (S.append (O.words "-O3 benchmarks/fasta/c/upstream.c -lm -o") (one (directory ++ "/fasta-generator"))))
      else return ()
    let files = S.append ((:) candidate ((:) clang (O.words "benchmarks/manifest.json tools/bench/Main.emlf"))) (S.concatMap (\w -> S.map (\l -> V.text l (J.get "sources" w)) (O.words "c mlf")) (V.array "workloads" manifest))
    runner <- getExecutablePath
-   let dependencies = S.append (S.append (two runner backend) (S.map S.fst (S.append (J.items (J.get "headers" gcIdentity)) (J.items (J.get "libraries" gcIdentity))))) (O.words "tests/native/host_support.c tests/native/binary_files.c libraries/mlf-developer-tools/Package/Benchmark.hs libraries/mlf-package-core/Package/Build.hs libraries/mlf-package-core/Package/RuntimeLibs.hs libraries/mlf-developer-tools/Package/Verification.hs libraries/mlf-package-core/Package/Json.hs libraries/mlf-package-core/Package/OS.hs tools/bench/mlf-package.json")
+   let dependencies = S.append (S.append (two runner backend) (S.map S.fst (S.append (J.items (J.get "headers" gmpIdentity)) (J.items (J.get "libraries" gmpIdentity))))) (O.words "tests/native/host_support.c tests/native/binary_files.c libraries/mlf-developer-tools/Package/Benchmark.hs libraries/mlf-package-core/Package/Build.hs libraries/mlf-package-core/Package/RuntimeLibs.hs libraries/mlf-developer-tools/Package/Verification.hs libraries/mlf-package-core/Package/Json.hs libraries/mlf-package-core/Package/OS.hs tools/bench/mlf-package.json")
    runtimeInputs <- runtimeFiles runtime
    let extraFiles = S.append extraArchiveFiles (S.append runtimeInputs (S.append (S.concatMap (\entry -> B.benchmarkPackageFiles (S.snd entry)) packageEntries) (S.concatMap (J.getStrings "mlf_dependencies") workloads)))
    fingerprints <- S.mapM (\path -> do { hash <- fileDigest path; return ((,) path hash) }) (S.nubBy eqString (S.append extraFiles (S.append files dependencies)))

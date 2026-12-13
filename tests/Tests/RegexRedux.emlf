@@ -19,9 +19,8 @@ main = H.withScratch (\directory -> do
   code <- O.exec "" ((:) compiler (S.append (O.words "-i libraries/mlf-foundation --emit-llvm-gc") ((:) source []))) "" ir (directory ++ "/compile.err") 1800
   H.assert (code == 0) "regex-redux LLVM compilation failed"
   gmp <- ABI.flags directory
-  gc <- ABI.collectorFlags directory
   let binary = directory ++ "/regex-redux"
-  let libraries = S.append gmp (S.append gc ((:) "-lm" ((:) "-o" ((:) binary []))))
+  let libraries = S.append gmp ((:) "-lm" ((:) "-o" ((:) binary [])))
   O.run "" (S.append (O.words "clang -O2 -Wno-override-module") ((:) ir ((:) "runtime/mlf_runtime.c" libraries)))
   pinnedInput <- readFile "benchmarks/regex-redux/input-1000.txt"
   pinnedOutput <- readFile "benchmarks/regex-redux/expected-1000.txt"

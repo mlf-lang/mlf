@@ -1065,47 +1065,6 @@ module Package.Build where {
            }
       else if eqString output "" then readFile result else ioReturn ""
     };
-  gcFlags :: Builder -> IO J.Json;
-  gcFlags b = gcFlagsIn b (root b);
-  gcFlagsIn :: Builder -> String -> IO J.Json;
-  gcFlagsIn b workingDirectory =
-    do {
-      let {
-        prefix = J.getText "gc-prefix" "" (config b)
-      };
-      selected <-
-        if eqString prefix ""
-        then do {
-               text <-
-                 capture b workingDirectory
-                   ((:) (J.getText "path" "" (J.get "pkg-config" (tools b)))
-                      (O.words "--cflags --libs bdw-gc"))
-                   ""
-                   "";
-               ioReturn (flags text)
-             }
-        else do {
-               path <- canonicalPath prefix;
-               let {
-                 library =
-                   (path ++
-                    (if eqString (J.getText "system" "" (tools b)) "Windows"
-                     then "/lib/libgc.dll.a"
-                     else "/lib/libgc.a"))
-               };
-               present <- fileExists library;
-               O.require present ("missing BDWGC library: " ++ library);
-               ioReturn
-                 ((:) ("-I" ++ (path ++ "/include"))
-                    ((:) library
-                       (if eqString (J.getText "system" "" (tools b)) "Linux"
-                        then (:) "-ldl" []
-                        else [])))
-             };
-      identity <- flagIdentity selected;
-      record b "native_inputs" identity;
-      ioReturn identity
-    };
   stackFlags :: Builder -> [] String;
   stackFlags b =
     if eqString (J.getText "system" "" (tools b)) "Darwin"
@@ -2064,21 +2023,21 @@ module Package.Build where {
         (J.getText "version" "" (M.packageData p))
         destination
     };
-  runtimeObject :: Builder -> J.Json -> IO String;
-  runtimeObject b gc = runtimeObjectWithPgo b gc J.empty;
-  runtimeObjectWithPgo :: Builder -> J.Json -> J.Json -> IO String;
-  runtimeObjectWithPgo b gc profile =
+  runtimeObject :: Builder -> IO String;
+  runtimeObject b = runtimeObjectWithPgo b J.empty;
+  runtimeObjectWithPgo :: Builder -> J.Json -> IO String;
+  runtimeObjectWithPgo b profile =
     do {
-      result <- runtimeObjectWithPgoResult b gc profile;
+      result <- runtimeObjectWithPgoResult b profile;
       ioReturn (artifactPath result)
     };
-  runtimeObjectWithPgoResult :: Builder -> J.Json -> J.Json -> IO J.Json;
+  runtimeObjectWithPgoResult :: Builder -> J.Json -> IO J.Json;
   -- Relative basename makes internal C function profile names independent of
   -- the build directory. Ordinary builds retain their original invocation.
-  runtimeObjectWithPgoResult b gc profile =
+  runtimeObjectWithPgoResult b profile =
     do {
       let {
-        allFlags = S.append (J.getStrings "flags" (J.get "gmp" (tools b))) (J.getStrings "flags" gc)
+        allFlags = J.getStrings "flags" (J.get "gmp" (tools b))
       };
       let {
         cflags =
@@ -2090,9 +2049,7 @@ module Package.Build where {
             (S.append
                (S.map (\key -> (,) key (J.get key (tools b)))
                   (O.words "clang runtime runtime-path system machine native_environment gmp"))
-               ((:) ((,) "gc" gc)
-                  ((:) ((,) "flags" (J.stringArray (S.append (O.words "-O2 -std=c11") cflags)))
-                     [])))
+               ((:) ((,) "flags" (J.stringArray (S.append (O.words "-O2 -std=c11") cflags))) []))
       };
       let {
         options = S.append (O.words "-O2 -std=c11") (S.append cflags (pgoFlags profile))
@@ -2139,7 +2096,7 @@ module Package.Build where {
              };
              verified <-
                RuntimeLibs.verify requestedLibs probeDir (clang b) runtime archiveCflags
-                 gc (J.get "gmp" (tools b)) system machine;
+                 (J.get "gmp" (tools b)) system machine;
              case verified of {
                Right verifiedLibs ->
                  let {
@@ -2886,17 +2843,17 @@ module Package.Build where {
              O.require present "LLVM compiler did not produce native object"
            })
     };
-  linkNative :: Builder -> String -> String -> J.Json -> IO String;
-  linkNative b llvm runtime gc = linkNativeWithPgo b llvm runtime gc J.empty;
-  linkNativeWithPgo :: Builder -> String -> String -> J.Json -> J.Json -> IO String;
-  linkNativeWithPgo b llvm runtime gc profile =
+  linkNative :: Builder -> String -> String -> IO String;
+  linkNative b llvm runtime = linkNativeWithPgo b llvm runtime J.empty;
+  linkNativeWithPgo :: Builder -> String -> String -> J.Json -> IO String;
+  linkNativeWithPgo b llvm runtime profile =
     do {
-      result <- linkNativeWithPgoResult b llvm runtime gc profile;
+      result <- linkNativeWithPgoResult b llvm runtime profile;
       ioReturn (artifactPath result)
     };
-  linkNativeWithPgoResult :: Builder -> String -> String -> J.Json -> J.Json -> IO J.Json;
-  linkNativeWithPgoResult b llvm runtime gc profile =
-    linkNativeObjects b llvm runtime gc profile [];
+  linkNativeWithPgoResult :: Builder -> String -> String -> J.Json -> IO J.Json;
+  linkNativeWithPgoResult b llvm runtime profile =
+    linkNativeObjects b llvm runtime profile [];
   verifyNativeLinkWith :: (J.Json -> IO Bool) -> Builder -> [] J.Json -> IO ();
   verifyNativeLinkWith checkFiles b objects = do {
     let { paths = S.map (J.getText "path" "") objects };
@@ -2913,11 +2870,11 @@ module Package.Build where {
   };
   verifyNativeLink b objects = verifyNativeLinkWith validDependencyFiles b objects;
   cachedVerifyNativeLink b objects = verifyNativeLinkWith (cachedValidDependencyFiles b) b objects;
-  linkPackageResult b llvm runtime emitted gc profile = do {
+  linkPackageResult b llvm runtime emitted profile = do {
     inventory <- cachedReadJson b (emitted ++ "/native-dependencies.json");
     let { objects = J.values (J.get "objects" inventory) };
     cachedVerifyNativeLink b objects;
-    result <- linkNativeObjects b llvm runtime gc profile objects;
+    result <- linkNativeObjects b llvm runtime profile objects;
     if J.getBool "cached" False result
     then ioReturn ()
     else verifyNativeLink b objects;
@@ -2930,7 +2887,7 @@ module Package.Build where {
     O.require (eqString actualCore expectedCore && eqString actualSys expectedSys)
       "runtime archives changed before or during native link"
   };
-  linkNativeObjects b llvm runtime gc profile objects =
+  linkNativeObjects b llvm runtime profile objects =
     do {
       llvmHash <- cachedFileDigest b (llvm ++ "/program.o");
       runtimeStamp <- cachedReadJson b (runtime ++ "/artifact.json");
@@ -2979,8 +2936,7 @@ module Package.Build where {
                  ((,,) ((,) "runtime-object" (J.str runtimeHash)) ((:) (runtime ++ "/runtime.o") []) Nothing)
              };
       let {
-        libraries =
-          S.append (J.getStrings "flags" (J.get "gmp" (tools b))) (J.getStrings "flags" gc)
+        libraries = J.getStrings "flags" (J.get "gmp" (tools b))
       };
       let {
         options =
@@ -3004,10 +2960,9 @@ module Package.Build where {
             (S.append
                (S.map (\key -> (,) key (J.get key (tools b)))
                   (O.words "clang system machine native_environment gmp"))
-               ((:) ((,) "gc" gc)
-                  ((:) ((,) "llvm-object" (J.str llvmHash))
-                     ((:) runtimeInputField
-                        ((:) ((,) "flags" (J.stringArray (S.append options trailing))) [])))))
+               ((:) ((,) "llvm-object" (J.str llvmHash))
+                  ((:) runtimeInputField
+                     ((:) ((,) "flags" (J.stringArray (S.append options trailing))) []))))
       };
       let { withLibraries = if S.null objects then inputs else J.set "native-crates" (J.Array objects) inputs };
       cachedResult b "native link"
@@ -3048,7 +3003,6 @@ module Package.Build where {
             let {
               noPrelude = J.getBool "no-prelude" False target
             };
-            gc <- gcFlags b;
             built <- libraries b noPrelude;
             let {
               dependencies =
@@ -3072,8 +3026,8 @@ module Package.Build where {
               emitted = artifactPath emission
             };
             llvm <- nativeLLVMObjectWithPgo b emitted profile;
-            runtime <- runtimeObjectWithPgo b gc profile;
-            link <- linkPackageResult b llvm runtime emitted gc profile;
+            runtime <- runtimeObjectWithPgo b profile;
+            link <- linkPackageResult b llvm runtime emitted profile;
             let { linked = artifactPath link };
             result <- assembleTargetResult b p name target crate emitted linked profile;
             let {

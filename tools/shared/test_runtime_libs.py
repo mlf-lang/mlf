@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end verification of MLF-RUNTIME-LIBS-1 precompiled runtime archives.
+"""End-to-end verification of MLF-RUNTIME-LIBS-2 precompiled runtime archives.
 
 Covers:
 1. `mlfpkg runtime-libs` manifest & SHA-256 fingerprint construction, plus
@@ -77,7 +77,8 @@ def verify_manifest(libs_dir: Path, runtime_dir: Path) -> dict:
     require(sys_path.is_file(), f"missing {sys_path}")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    require(manifest["format"] == "MLF-RUNTIME-LIBS-1", f"unexpected format: {manifest.get('format')}")
+    require(manifest["format"] == "MLF-RUNTIME-LIBS-2", f"unexpected format: {manifest.get('format')}")
+    require("gc" not in manifest["inputs"], f"unexpected legacy gc input in manifest: {manifest['inputs'].keys()}")
     require(manifest["runtime_abi"] == "mlf_require_runtime_v9_abi", f"unexpected abi: {manifest.get('runtime_abi')}")
 
     expected_fp = hashlib.sha256(canonical_json(manifest["inputs"]).encode("utf-8")).hexdigest()
@@ -143,11 +144,10 @@ def main():
     base_env = os.environ.copy()
     base_env.pop("MLF_RUNTIME_LIBS_DIR", None)
     base_env.pop("MLF_RUNTIME", None)
+    base_env.pop("MLF_GC_PREFIX", None)
     base_env.pop("CPATH", None)
     base_env["MLF_CLANG"] = args.clang
     base_env["CC"] = args.clang
-    if args.gc_prefix:
-        base_env["MLF_GC_PREFIX"] = str(Path(args.gc_prefix).resolve())
     if args.build_runner:
         base_env["MLF_BUILD_RUNNER"] = str(args.build_runner.resolve())
 
@@ -156,7 +156,7 @@ def main():
         runtime_c = (ROOT / "runtime/mlf_runtime.c").resolve()
         hello_src = (ROOT / "examples/io-hello.emlf").resolve()
 
-        # 1. Build MLF-RUNTIME-LIBS-1 & verify existing .probe/.work user files are never deleted
+        # 1. Build MLF-RUNTIME-LIBS-2 & verify existing .probe/.work user files are never deleted
         libs_dir = work / "runtime-libs"
         (libs_dir / ".probe").mkdir(parents=True)
         (libs_dir / ".work").mkdir(parents=True)
@@ -180,20 +180,26 @@ def main():
         (dir_slot_out / "runtime-libs.json").mkdir(parents=True)
         nested_keep = dir_slot_out / "runtime-libs.json" / "runtime-libs.json"
         nested_keep.write_text("nested-user-data\n", encoding="utf-8")
-        dir_slot_cmd = [manager, "--clang", args.clang, "--runtime", runtime_c]
-        if args.gc_prefix:
-            dir_slot_cmd += ["--gc-prefix", args.gc_prefix]
-        dir_slot_cmd += ["runtime-libs", dir_slot_out]
+        dir_slot_cmd = [manager, "--clang", args.clang, "--runtime", runtime_c, "runtime-libs", dir_slot_out]
         dir_slot_res = run_cmd(dir_slot_cmd, cwd=ROOT, env=base_env)
         require(dir_slot_res.returncode != 0, "runtime-libs unexpectedly succeeded when runtime-libs.json is a directory")
         require(nested_keep.read_text(encoding="utf-8") == "nested-user-data\n", "directory publication slot user file overwritten")
 
         # 1c. Concurrent builds targeting the same output directory both succeed cleanly & preserve .probe/.work
-        cmd = [manager, "--clang", args.clang, "--runtime", runtime_c]
-        if args.gc_prefix:
-            cmd += ["--gc-prefix", args.gc_prefix]
-        cmd += ["runtime-libs", libs_dir]
-        p1 = subprocess.Popen([str(x) for x in cmd], cwd=str(ROOT), env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # Also verify legacy --gc-prefix and MLF_GC_PREFIX are silently ignored without probing BDWGC.
+        cmd = [
+            manager,
+            "--clang",
+            args.clang,
+            "--runtime",
+            runtime_c,
+            "--gc-prefix",
+            work / "nonexistent-legacy-bdwgc",
+            "runtime-libs",
+            libs_dir,
+        ]
+        legacy_env = dict(base_env, MLF_GC_PREFIX=str(work / "nonexistent-legacy-bdwgc"))
+        p1 = subprocess.Popen([str(x) for x in cmd], cwd=str(ROOT), env=legacy_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p2 = subprocess.Popen([str(x) for x in cmd], cwd=str(ROOT), env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         out1, err1 = p1.communicate()
         out2, err2 = p2.communicate()
@@ -262,36 +268,49 @@ def main():
         require(prot_mod.returncode != 0, "standalone -o allowed overwriting imported user module Geometry/Point.emlf")
         require(sha256_file(point_file) == point_before, "imported user module mutated")
 
-        # 2c. Standalone output protection refuses overwriting MLF_GC_PREFIX/lib/libgc.a
-        gc_prefix_src = Path(args.gc_prefix).resolve() if args.gc_prefix else None
-        if gc_prefix_src is None:
-            pkg_gc = run_cmd(["pkg-config", "--variable=prefix", "bdw-gc"], env=base_env)
-            if pkg_gc.returncode == 0 and pkg_gc.stdout.decode("utf-8").strip():
-                cand = Path(pkg_gc.stdout.decode("utf-8").strip())
-                if (cand / "lib/libgc.a").is_file() and (cand / "include").is_dir():
-                    gc_prefix_src = cand
-        if gc_prefix_src is not None and (gc_prefix_src / "lib/libgc.a").is_file():
-            gc_copy = work / "gc-prefix-copy"
-            (gc_copy / "lib").mkdir(parents=True)
-            shutil.copy2(gc_prefix_src / "lib/libgc.a", gc_copy / "lib/libgc.a")
-            shutil.copytree(gc_prefix_src / "include", gc_copy / "include")
-            libgc_copy = gc_copy / "lib/libgc.a"
-            libgc_before = sha256_file(libgc_copy)
-            prot_gc = run_cmd(
-                [compiler, hello_src, "-o", libgc_copy, "--build-dir", work / "prot-libgc"],
-                cwd=ROOT,
-                env=dict(base_env, MLF_GC_PREFIX=str(gc_copy)),
-            )
-            prot_gc_err = prot_gc.stderr.decode("utf-8", errors="replace")
-            require(prot_gc.returncode != 0, "standalone -o allowed overwriting MLF_GC_PREFIX/lib/libgc.a")
-            require(
-                "output would replace a compilation input" in prot_gc_err,
-                f"unexpected libgc.a protection stderr: {prot_gc_err}",
-            )
-            require(sha256_file(libgc_copy) == libgc_before, "MLF_GC_PREFIX/lib/libgc.a mutated")
-            gc_checked = True
-        else:
-            gc_checked = False
+        # 2c. Standalone output protection refuses overwriting a linked GMP static archive
+        gmp_checked = False
+        pkg_gmp = run_cmd(["pkg-config", "--cflags", "--libs", "gmp"], env=base_env)
+        if pkg_gmp.returncode == 0:
+            gmp_tokens = pkg_gmp.stdout.decode("utf-8").split()
+            gmp_static = next((Path(tok) for tok in gmp_tokens if tok.endswith("libgmp.a") and Path(tok).is_file()), None)
+            gmp_inc_dir = next((Path(tok[2:]) for tok in gmp_tokens if tok.startswith("-I") and Path(tok[2:]).is_dir()), None)
+            if gmp_static is None:
+                pkg_gmp_prefix = run_cmd(["pkg-config", "--variable=prefix", "gmp"], env=base_env)
+                if pkg_gmp_prefix.returncode == 0 and pkg_gmp_prefix.stdout.decode("utf-8").strip():
+                    cand = Path(pkg_gmp_prefix.stdout.decode("utf-8").strip())
+                    if (cand / "lib/libgmp.a").is_file() and (cand / "include/gmp.h").is_file():
+                        gmp_static = cand / "lib/libgmp.a"
+                        gmp_inc_dir = cand / "include"
+            if gmp_static is not None and gmp_inc_dir is not None and (gmp_inc_dir / "gmp.h").is_file():
+                gmp_copy = work / "gmp-prefix-copy"
+                (gmp_copy / "lib/pkgconfig").mkdir(parents=True)
+                (gmp_copy / "include").mkdir(parents=True)
+                libgmp_copy = gmp_copy / "lib/libgmp.a"
+                shutil.copy2(gmp_static, libgmp_copy)
+                shutil.copy2(gmp_inc_dir / "gmp.h", gmp_copy / "include/gmp.h")
+                (gmp_copy / "lib/pkgconfig/gmp.pc").write_text(
+                    f"Name: gmp\nDescription: isolated test copy\nVersion: 6.3.0\n"
+                    f"Cflags: -I{gmp_copy / 'include'}\nLibs: {libgmp_copy}\n",
+                    encoding="utf-8",
+                )
+                libgmp_before = sha256_file(libgmp_copy)
+                gmp_env = dict(base_env, PKG_CONFIG_PATH=str(gmp_copy / "lib/pkgconfig"))
+                probe_gmp_override = run_cmd(["pkg-config", "--libs", "gmp"], env=gmp_env)
+                if probe_gmp_override.returncode == 0 and str(libgmp_copy) in probe_gmp_override.stdout.decode("utf-8"):
+                    prot_gmp = run_cmd(
+                        [compiler, hello_src, "-o", libgmp_copy, "--build-dir", work / "prot-libgmp"],
+                        cwd=ROOT,
+                        env=gmp_env,
+                    )
+                    prot_gmp_err = prot_gmp.stderr.decode("utf-8", errors="replace")
+                    require(prot_gmp.returncode != 0, "standalone -o allowed overwriting linked libgmp.a")
+                    require(
+                        "output would replace a compilation input" in prot_gmp_err,
+                        f"unexpected libgmp.a protection stderr: {prot_gmp_err}",
+                    )
+                    require(sha256_file(libgmp_copy) == libgmp_before, "isolated libgmp.a mutated")
+                    gmp_checked = True
 
         # 2d. Concurrent standalone compilations targeting the same non-existent explicit --build-dir
         # (including symlink + trailing-slash spelling) must serialize atomically: exactly one wins,
@@ -359,8 +378,8 @@ def main():
             "output would replace a compilation input" in prot_lock_err,
             f"unexpected lock protection stderr: {prot_lock_err}",
         )
-        gc_note = "and libgc.a" if gc_checked else "(libgc.a skipped: static archive unavailable)"
-        print(f"[PASS] 2. standalone emlf -o reused archives, serialized concurrent --build-dir, and protected archives, fallback inputs, imported modules {gc_note}")
+        gmp_note = "and libgmp.a" if gmp_checked else "(libgmp.a skipped: static archive unavailable)"
+        print(f"[PASS] 2. standalone emlf -o reused archives, serialized concurrent --build-dir, and protected archives, fallback inputs, imported modules {gmp_note}")
 
         # 3. Negative control: tampered archive bytes -> automatic fallback
         tampered_dir = work / "runtime-libs-tampered"
@@ -387,6 +406,10 @@ def main():
         wrong_type_cases = [
             ("array", b"[]\n"),
             ("num-format", b'{"format":123}\n'),
+            (
+                "legacy-v1-format",
+                (canonical_json({**manifest, "format": "MLF-RUNTIME-LIBS-1"}) + "\n").encode("utf-8"),
+            ),
             (
                 "null-core-sha",
                 (canonical_json({
@@ -417,8 +440,6 @@ def main():
         shutil.copytree(runtime_c.parent, rt_copy)
         libs_copy = work / "runtime-libs-copy"
         cmd_copy = [manager, "--clang", args.clang, "--runtime", rt_copy / "mlf_runtime.c"]
-        if args.gc_prefix:
-            cmd_copy += ["--gc-prefix", args.gc_prefix]
         cmd_copy += ["runtime-libs", libs_copy]
         run_checked(cmd_copy, cwd=ROOT, env=base_env)
         verify_manifest(libs_copy, rt_copy)
@@ -428,8 +449,6 @@ def main():
         custom_rt.write_text('#include "mlf_runtime.c"\n', encoding="utf-8")
         custom_build_out = work / "runtime-libs-custom"
         cmd_custom = [manager, "--clang", args.clang, "--runtime", custom_rt]
-        if args.gc_prefix:
-            cmd_custom += ["--gc-prefix", args.gc_prefix]
         cmd_custom += ["runtime-libs", custom_build_out]
         custom_res = run_cmd(cmd_custom, cwd=ROOT, env=base_env)
         require(custom_res.returncode != 0, "runtime-libs unexpectedly accepted custom runtime entry")
@@ -455,8 +474,6 @@ def main():
         ]:
             (rt_copy / "mlf_runtime.c").write_text(mutated_text, encoding="utf-8")
             cmd_u = [manager, "--clang", args.clang, "--runtime", rt_copy / "mlf_runtime.c"]
-            if args.gc_prefix:
-                cmd_u += ["--gc-prefix", args.gc_prefix]
             cmd_u += ["runtime-libs", work / f"runtime-libs-bad-umb-{tag}"]
             u_res = run_cmd(cmd_u, cwd=ROOT, env=base_env)
             require(u_res.returncode != 0, f"runtime-libs accepted mutated mlf_runtime.c ({tag})")
@@ -523,8 +540,6 @@ def main():
         cpath_env = dict(base_env, CPATH=f"{cpath1}:{cpath2}")
         libs_cpath_a = work / "runtime-libs-cpath-a"
         cmd_cp_a = [manager, "--clang", args.clang, "--runtime", runtime_c]
-        if args.gc_prefix:
-            cmd_cp_a += ["--gc-prefix", args.gc_prefix]
         cmd_cp_a += ["runtime-libs", libs_cpath_a]
         run_checked(cmd_cp_a, cwd=ROOT, env=cpath_env)
         m_cp_a = verify_manifest(libs_cpath_a, runtime_c.parent)
@@ -576,8 +591,6 @@ def main():
         sym_env = dict(base_env, CPATH=str(sym_dir))
         libs_sym = work / "runtime-libs-sym"
         cmd_sym = [manager, "--clang", args.clang, "--runtime", runtime_c]
-        if args.gc_prefix:
-            cmd_sym += ["--gc-prefix", args.gc_prefix]
         cmd_sym += ["runtime-libs", libs_sym]
         run_checked(cmd_sym, cwd=ROOT, env=sym_env)
         # Swap link1 and link2 (canonical set {A.inc, B.inc} & digests unchanged!)
@@ -624,8 +637,6 @@ def main():
         alias_env = dict(base_env, CPATH=str(p_dir))
         libs_alias = work / "runtime-libs-alias"
         cmd_al = [manager, "--clang", args.clang, "--runtime", runtime_c]
-        if args.gc_prefix:
-            cmd_al += ["--gc-prefix", args.gc_prefix]
         cmd_al += ["runtime-libs", libs_alias]
         run_checked(cmd_al, cwd=ROOT, env=alias_env)
         m_al = verify_manifest(libs_alias, runtime_c.parent)
@@ -735,8 +746,6 @@ def main():
         ext_hdr.write_text("#include_next <limits.h>\n/* ext v2 cache isolation */\n", encoding="utf-8")
         libs_cpath_b = work / "runtime-libs-cpath-b"
         cmd_cp_b = [manager, "--clang", args.clang, "--runtime", runtime_c]
-        if args.gc_prefix:
-            cmd_cp_b += ["--gc-prefix", args.gc_prefix]
         cmd_cp_b += ["runtime-libs", libs_cpath_b]
         run_checked(cmd_cp_b, cwd=ROOT, env=pkg_cpath_env)
         m_cp_b = verify_manifest(libs_cpath_b, runtime_c.parent)
@@ -807,7 +816,7 @@ def main():
         )
         print("[PASS] 7. mlfpkg --runtime-libs reuse, bad-JSON fallback, external-header cache isolation, and stray-.a resistance passed")
 
-    print("All MLF-RUNTIME-LIBS-1 end-to-end checks passed.")
+    print("All MLF-RUNTIME-LIBS-2 end-to-end checks passed.")
 
 
 if __name__ == "__main__":

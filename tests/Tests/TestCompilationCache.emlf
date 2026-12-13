@@ -360,11 +360,10 @@ run compiler = do
  emitted <- successful (TC.emittedLLVM cold compiler "--xmlf-to-llvm-io" [] (checked ++ "/target.xmlf") 60)
  emittedRow <- expectHit cold emitted False
  let builder = TC.builder cold
- gc <- TC.gcFlags cold
  windows <- O.isWindows
  let hostFlags = S.append (B.stackFlags builder) (if windows then ["-lshell32"] else [])
  let flags = S.append (J.getStrings "flags" (J.get "gmp" (B.tools builder)))
-       (S.append (J.getStrings "flags" gc) (S.append hostFlags ["-lm"]))
+       (S.append hostFlags ["-lm"])
  native <- TC.nativeIdentity cold flags
  let runtimeSource = root ++ "/runtime/mlf_runtime.c"
  runtime <- TC.cObject cold native runtimeSource (J.get "runtime" (B.tools builder))

@@ -18,7 +18,6 @@ const requiredRuntimeInputKeys = [
   'clang',
   'data_layout',
   'format',
-  'gc',
   'gmp',
   'machine',
   'native_environment',
@@ -64,7 +63,7 @@ function verifyRuntimeMode(report, runtimeSourceMap, runtimes) {
   }
   const libs = report.runtime_libs;
   assert.ok(isPlainObject(libs), 'missing runtime_libs manifest');
-  assert.equal(libs.format, 'MLF-RUNTIME-LIBS-1', 'runtime_libs format mismatch');
+  assert.equal(libs.format, 'MLF-RUNTIME-LIBS-2', 'runtime_libs format mismatch');
   assert.equal(libs.runtime_abi, 'mlf_require_runtime_v9_abi', 'runtime_libs runtime_abi mismatch');
   sha(libs.input_fingerprint);
   const inputs = libs.inputs;
@@ -72,7 +71,7 @@ function verifyRuntimeMode(report, runtimeSourceMap, runtimes) {
   for (const key of requiredRuntimeInputKeys) {
     assert.ok(Object.hasOwn(inputs, key), `missing runtime_libs.inputs.${key}`);
   }
-  assert.equal(inputs.format, 'MLF-RUNTIME-LIBS-1', 'runtime_libs.inputs.format mismatch');
+  assert.equal(inputs.format, 'MLF-RUNTIME-LIBS-2', 'runtime_libs.inputs.format mismatch');
   assert.equal(inputs.runtime_abi, 'mlf_require_runtime_v9_abi', 'runtime_libs.inputs.runtime_abi mismatch');
   for (const toolKey of ['archiver', 'clang', 'runtime_entry']) {
     assert.ok(isPlainObject(inputs[toolKey]), `invalid runtime_libs.inputs.${toolKey}`);
@@ -86,7 +85,7 @@ function verifyRuntimeMode(report, runtimeSourceMap, runtimes) {
   for (const field of ['system', 'machine', 'target_triple', 'data_layout']) {
     nonEmptyString(inputs[field], `invalid runtime_libs.inputs.${field}`);
   }
-  for (const field of ['gc', 'gmp', 'native_environment']) {
+  for (const field of ['gmp', 'native_environment']) {
     assert.ok(isPlainObject(inputs[field]), `invalid runtime_libs.inputs.${field}`);
   }
   const expectedFp = crypto.createHash('sha256').update(canonicalJson(inputs)).digest('hex');

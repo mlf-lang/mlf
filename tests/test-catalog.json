@@ -3937,8 +3937,8 @@
           "declaration caches preserve unaffected groups and downstream schemes",
           "identical emitted LLVM reuses native code generation and linking",
           "clean and incremental crate compilation equivalence",
-          "checkout BDWGC discovery and command-test inheritance without an exported prefix",
-          "explicit BDWGC prefix overrides the environment and reaches test subprocesses",
+          "package build and command test succeed without collector environment",
+          "legacy --gc-prefix option is accepted as a no-op without probing BDWGC",
           "checkout compiler selection takes precedence over an older compiler on PATH",
           "explicit compiler selection overrides a locally built compiler",
           "native PGO generation, content-addressed reuse, invalidation, failure, and target isolation"

@@ -149,10 +149,9 @@ module MLF.PlanBuild (run) where {
       emitFused emit b session native root deps;
       ioReturn ((,) root dir)
     } else emitSplit b pkg name entry rootModules deps noPrelude native profile);
-    gc <- B.gcFlags b;
     object <- timed b "llvm-to-object" (B.nativeLLVMObjectWithPgo b emitted profile);
-    runtime <- timed b "runtime" (B.runtimeObjectWithPgo b gc profile);
-    linked <- timed b "native-link" (B.linkPackageResult b object runtime emitted gc profile);
+    runtime <- timed b "runtime" (B.runtimeObjectWithPgo b profile);
+    linked <- timed b "native-link" (B.linkPackageResult b object runtime emitted profile);
     B.assembleTargetResult b pkg name target crate emitted (B.artifactPath linked) profile
   };
   publishResult b pkg name output result protected = do {

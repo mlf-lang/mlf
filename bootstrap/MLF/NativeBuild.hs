@@ -264,24 +264,9 @@ module MLF.NativeBuild (run, protect, destinationPath, freshDirectory, allocateD
               gmpText <- Build.raw probeDir (S.append [pkg] (O.words "--cflags --libs gmp"));
               let { gmpFlags = Build.flags gmpText };
               gmp <- Build.flagIdentity gmpFlags;
-              gcPrefix <- getEnv "MLF_GC_PREFIX";
-              gcFlags <-
-                if eqString gcPrefix ""
-                then do {
-                  gcText <- Build.raw probeDir (S.append [pkg] (O.words "--cflags --libs bdw-gc"));
-                  ioReturn (Build.flags gcText)
-                } else do {
-                  path <- canonicalPath gcPrefix;
-                  let { library = path ++ (if eqString system "Windows" then "/lib/libgc.dll.a" else "/lib/libgc.a") };
-                  libPresent <- fileExists library;
-                  require libPresent ("missing BDWGC library: " ++ library);
-                  ioReturn ((:) ("-I" ++ (path ++ "/include"))
-                    ((:) library (if eqString system "Linux" then (:) "-ldl" [] else [])))
-                };
-              gc <- Build.flagIdentity gcFlags;
               runtime <- findStandaloneRuntime compiler cwd;
               let {
-                libraries = S.append gmpFlags gcFlags;
+                libraries = gmpFlags;
                 cflags = RuntimeLibs.compileFlags system libraries;
                 runtimeDir = O.parent runtime
               };
@@ -297,9 +282,7 @@ module MLF.NativeBuild (run, protect, destinationPath, freshDirectory, allocateD
                    [ [source, compiler, clang, pkg],
                      runtimeFiles,
                      S.map S.fst (J.items (J.get "libraries" gmp)),
-                     S.map S.fst (J.items (J.get "headers" gmp)),
-                     S.map S.fst (J.items (J.get "libraries" gc)),
-                     S.map S.fst (J.items (J.get "headers" gc))
+                     S.map S.fst (J.items (J.get "headers" gmp))
                    ]);
               let {
                 initial = J.object [
@@ -345,7 +328,7 @@ module MLF.NativeBuild (run, protect, destinationPath, freshDirectory, allocateD
                 if eqString libsDir ""
                 then ioReturn (Left "")
                 else RuntimeLibs.verify libsDir (build ++ "/runtime-libs-probe") clang runtime
-                       cflags gc gmp system machine;
+                       cflags gmp system machine;
               (,,) afterRuntime linkItems archivePairs <-
                 case verified of {
                   Right verifiedLibs -> do {

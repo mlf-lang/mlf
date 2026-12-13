@@ -57,7 +57,7 @@ main = do
  args <- O.allArguments
  case args of
   (:) "--fail-command" [] -> exitWith 17
-  (:) "--package-gc-check" ((:) prefix ((:) binary [])) -> P.checkGC prefix binary
+  (:) "--package-command-check" ((:) binary []) -> P.checkPackageCommand binary
   (:) "--manifest-drift-check" ((:) mode ((:) manifestPath ((:) mutatePath []))) -> P.checkManifestDrift mode manifestPath mutatePath
   (:) "--manifest-symlink-drift" ((:) mode ((:) manifestPath ((:) targetName ((:) dir [])))) -> P.checkManifestSymlinkDrift mode manifestPath targetName dir
   (:) "--integration" rest -> runPackages (S.append (O.words "--tag mode:integration") rest)
