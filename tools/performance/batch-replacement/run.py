@@ -73,14 +73,26 @@ def main():
             transformations = {}
             for name, source in originals.items():
                 original = source.read_bytes()
-                old, new = b'module Bootstrap.LLVM.Optimize where {', ('module ' + name + ' where {').encode()
-                H.require(original.count(old) == 1, 'unique module rename anchor')
-                changed = original.replace(old, new)
-                H.require(changed.replace(new, old) == original, 'rename reversibility')
+                edits = [(b'module Bootstrap.LLVM.Optimize where {', ('module ' + name + ' where {').encode())]
+                if name == 'LegacyOptimize':
+                    edits += [
+                        (b'import Bootstrap.Types;', b'import LegacyErasedAdapter;'),
+                        (b'import qualified Bootstrap.X.Syntax as X;', b'import qualified LegacyErasedAdapter as X;'),
+                    ]
+                changed = original
+                for old, new in edits:
+                    H.require(changed.count(old) == 1, 'unique module rename anchor')
+                    changed = changed.replace(old, new)
+                restored = changed
+                for old, new in reversed(edits):
+                    restored = restored.replace(new, old)
+                H.require(restored == original, 'rename reversibility')
                 target = dest / (name + '.hs')
                 target.write_bytes(changed)
                 transformed.append(target)
-                transformations[name] = {'source': str(source), 'sha256': H.sha(source), 'replacement_only': 'module name'}
+                transformations[name] = {'source': str(source), 'sha256': H.sha(source),
+                                         'replacement_only': 'module name' if name != 'LegacyOptimize' else 'module name and legacy erased adapter imports'}
+            adapter_sources = [HERE / 'LegacyErasedAdapter.hs'] if authored_reference else []
             fixture_source = ROOT / 'tools/shared/fixtures/native/IOActionSharing.hs'
             fixture = dest / 'IOFixture.hs'
             original_fixture = fixture_source.read_bytes()
@@ -88,7 +100,7 @@ def main():
             H.require(changed_fixture.replace(b'module IOFixture where', b'module Main where').replace(b':: B.Int ->', b':: Integer ->').replace(b'-> B.Int ->', b'-> Integer ->') == original_fixture, 'fixture rename/type-adapter reversibility')
             fixture.write_bytes(changed_fixture)
             expectations = HERE / 'BatchExpectations.hs'
-            inputs = [helper, HERE / 'run.py', HERE / 'Main.hs', expectations, fixture_source, fixture, *originals.values(), *transformed,
+            inputs = [helper, HERE / 'run.py', HERE / 'Main.hs', expectations, *adapter_sources, fixture_source, fixture, *originals.values(), *transformed,
                       producer / 'receipt.json', producer / 'host.o', producer / 'supervisor.o']
             pins = {str(p): H.sha(p) for p in inputs}
             record.update(inputs=pins, producer=str(producer), producer_source=str(producer_source),
@@ -125,7 +137,7 @@ def main():
             record['private_module_optimization'] = args.optimization
             if authored_reference:
                 flags.append('-DAUTHORED_IO_REFERENCE')
-            for source in [*transformed, fixture, expectations, HERE / 'Main.hs']:
+            for source in [*adapter_sources, *transformed, fixture, expectations, HERE / 'Main.hs']:
                 run('compile-' + source.stem, [ghc, *flags, '-c', str(source)])
             executable = dest / 'batch-controls'
             H.check_pins(copied_pins)

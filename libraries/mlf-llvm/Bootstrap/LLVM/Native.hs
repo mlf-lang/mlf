@@ -5,6 +5,7 @@
 module Bootstrap.LLVM.Native where {
   import MLF.Primitive;
   import Bootstrap.Types;
+  import qualified Bootstrap.RuntimeIR as IR;
   import Bootstrap.LLVM.Build;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as M;
@@ -14,7 +15,7 @@ module Bootstrap.LLVM.Native where {
   import qualified Bootstrap.LLVM.Analysis as A;
   import qualified Bootstrap.LLVM.Kernel as K;
   import qualified Bootstrap.LLVM.Optimize as O;
-  data TableUpdate = TableUpdate XName XErased XErased XErased XName XErased;
+  data TableUpdate = TableUpdate XName IR.CoreExpr IR.CoreExpr IR.CoreExpr XName IR.CoreExpr;
   boxed :: Scalar -> Build String;
   boxed value =
     case value of {
@@ -161,22 +162,22 @@ module Bootstrap.LLVM.Native where {
         kernelWorker name f (if overflow then L.replicate (L.length values) General else requested);
       cgPure ((,) code actual)
     };
-  zeroTested :: XErased -> Set XName;
+  zeroTested :: IR.CoreExpr -> Set XName;
   zeroTested expression =
     case O.applications expression of {
-      (,) (XEPrimitive PEqInt) ((:) (XEVar n) ((:) (XEInt zero) [])) ->
+      (,) (IR.CPrim PEqInt) ((:) (IR.CVar n) ((:) (IR.CInt zero) [])) ->
         if (zero == 0) then S.singleton n else zeroTestedChildren expression;
-      (,) (XEPrimitive PEqInt) ((:) (XEInt zero) ((:) (XEVar n) [])) ->
+      (,) (IR.CPrim PEqInt) ((:) (IR.CInt zero) ((:) (IR.CVar n) [])) ->
         if (zero == 0) then S.singleton n else zeroTestedChildren expression;
       _ -> zeroTestedChildren expression
     };
-  zeroTestedChildren :: XErased -> Set XName;
+  zeroTestedChildren :: IR.CoreExpr -> Set XName;
   zeroTestedChildren expression =
     case expression of {
-      XEAbs n b -> zeroTested b;
-      XEApp a b -> S.union O.compareName (zeroTested a) (zeroTested b);
-      XELet n a b -> S.union O.compareName (zeroTested a) (zeroTested b);
-      XELetRec ds b -> zeroTested b;
+      IR.CLam _ _ b -> zeroTested b;
+      IR.CApp a b -> S.union O.compareName (zeroTested a) (zeroTested b);
+      IR.CLet _ _ a b -> S.union O.compareName (zeroTested a) (zeroTested b);
+      IR.CLetRec _ b -> zeroTested b;
       _ -> S.empty
     };
   integerPositions :: Primitive -> [] Int;
@@ -214,19 +215,19 @@ module Bootstrap.LLVM.Native where {
       PPutBytes -> args2 1 2;
       _ -> []
     };
-  integerParameters :: XErased -> Set XName;
+  integerParameters :: IR.CoreExpr -> Set XName;
   integerParameters expression =
     let {
       direct =
         case O.applications expression of {
-          (,) (XEPrimitive p) args ->
+          (,) (IR.CPrim p) args ->
             S.fromList O.compareName
               (L.concatMap
                  (\entry ->
                     case entry of {
                       (,) index value ->
                         case value of {
-                          XEVar name ->
+                          IR.CVar name ->
                             if L.elem eqInt index (integerPositions p) then args1 name else [];
                           _ -> []
                         }
@@ -237,20 +238,20 @@ module Bootstrap.LLVM.Native where {
     } in
     S.union O.compareName direct
       (case expression of {
-         XEAbs n b -> integerParameters b;
-         XEApp a b -> S.union O.compareName (integerParameters a) (integerParameters b);
-         XELet n a b -> S.union O.compareName (integerParameters a) (integerParameters b);
-         XELetRec ds b -> integerParameters b;
+         IR.CLam _ _ b -> integerParameters b;
+         IR.CApp a b -> S.union O.compareName (integerParameters a) (integerParameters b);
+         IR.CLet _ _ a b -> S.union O.compareName (integerParameters a) (integerParameters b);
+         IR.CLetRec _ b -> integerParameters b;
          _ -> S.empty
        });
-  primitives :: XErased -> [] Primitive;
+  primitives :: IR.CoreExpr -> [] Primitive;
   primitives expression =
     case expression of {
-      XEPrimitive p -> args1 p;
-      XEAbs n b -> primitives b;
-      XEApp a b -> L.append (primitives a) (primitives b);
-      XELet n a b -> L.append (primitives a) (primitives b);
-      XELetRec ds b -> primitives b;
+      IR.CPrim p -> args1 p;
+      IR.CLam _ _ b -> primitives b;
+      IR.CApp a b -> L.append (primitives a) (primitives b);
+      IR.CLet _ _ a b -> L.append (primitives a) (primitives b);
+      IR.CLetRec _ b -> primitives b;
       _ -> []
     };
   indexOperation :: Primitive -> Bool;
@@ -277,7 +278,7 @@ module Bootstrap.LLVM.Native where {
       PWriteDoubleArray -> True;
       _ -> False
     };
-  indexLoop :: XErased -> Bool;
+  indexLoop :: IR.CoreExpr -> Bool;
   indexLoop expression =
     let {
       operations = primitives expression
@@ -515,7 +516,7 @@ module Bootstrap.LLVM.Native where {
            });
       cgPure (Boxed value)
     };
-  numericBranch :: Map XName Scalar -> XErased -> Build Scalar -> Build Scalar -> Build Scalar;
+  numericBranch :: Map XName Scalar -> IR.CoreExpr -> Build Scalar -> Build Scalar -> Build Scalar;
   numericBranch scope expression yes no =
     do {
       value <- scalarValue scope expression;
@@ -530,15 +531,15 @@ module Bootstrap.LLVM.Native where {
            no
          })
     };
-  numericReference :: Map XName Scalar -> XErased -> Maybe String;
+  numericReference :: Map XName Scalar -> IR.CoreExpr -> Maybe String;
   numericReference scope expression =
     case expression of {
-      XEVar n ->
+      IR.CVar n ->
         case M.lookup O.compareName n scope of {
           Just (Boxed v) -> Just v;
           _ -> Nothing
         };
-      XEInt n ->
+      IR.CInt n ->
         if ((n >= (0 - 4611686018427387904)) && (n < 4611686018427387904))
         then Just (immediate ((n * 2) + 1))
         else Nothing;
@@ -570,14 +571,14 @@ module Bootstrap.LLVM.Native where {
         };
       _ -> cgPure ()
     };
-  refineNumeric :: Map XName Scalar -> XErased -> Bool -> Build ();
+  refineNumeric :: Map XName Scalar -> IR.CoreExpr -> Bool -> Build ();
   refineNumeric scope expression truth =
     case O.applications expression of {
-      (,) (XEPrimitive PEqInt) ((:) (XEVar n) ((:) (XEInt k) [])) ->
+      (,) (IR.CPrim PEqInt) ((:) (IR.CVar n) ((:) (IR.CInt k) [])) ->
         refineEndpoint scope truth n k;
-      (,) (XEPrimitive PEqInt) ((:) (XEInt k) ((:) (XEVar n) [])) ->
+      (,) (IR.CPrim PEqInt) ((:) (IR.CInt k) ((:) (IR.CVar n) [])) ->
         refineEndpoint scope truth n k;
-      (,) (XEPrimitive PLtInt) ((:) a ((:) b [])) ->
+      (,) (IR.CPrim PLtInt) ((:) a ((:) b [])) ->
         case numericReference scope a of {
           Nothing -> cgPure ();
           Just x ->
@@ -615,7 +616,7 @@ module Bootstrap.LLVM.Native where {
         };
       _ -> cgPure ()
     };
-  executeNumericReturn :: [] NativeMode -> Map XName Scalar -> XErased -> Build ();
+  executeNumericReturn :: [] NativeMode -> Map XName Scalar -> IR.CoreExpr -> Build ();
   executeNumericReturn modes scope expression =
     case tableUpdate expression of {
       Just update ->
@@ -627,24 +628,33 @@ module Bootstrap.LLVM.Native where {
         };
       Nothing ->
         case expression of {
-          XELet n a b ->
+          IR.CLet n _ a b ->
             do {
               value <- scalarValue scope a;
               executeNumericReturn modes (M.insert O.compareName n value scope) b
             };
-          XELetRec ds b -> executeNumericReturn modes scope b;
+          IR.CLetRec _ b -> executeNumericReturn modes scope b;
           _ -> executeNumericReturnApplication modes scope expression
         }
     };
-  executeNumericReturnApplication :: [] NativeMode -> Map XName Scalar -> XErased -> Build ();
+  executeNumericReturnApplication :: [] NativeMode -> Map XName Scalar -> IR.CoreExpr -> Build ();
   executeNumericReturnApplication modes scope expression =
     case O.applications expression of {
-      (,) (XEPrimitive PIOBind) ((:) a ((:) (XEAbs n b) [])) ->
-        do {
-          value <- executeNumeric scope a;
-          executeNumericReturn modes (M.insert O.compareName n value scope) b
+      (,) (IR.CPrim PIOBind) ((:) a ((:) lam [])) ->
+        case lam of {
+          IR.CLam n _ b ->
+            do {
+              value <- executeNumeric scope a;
+              executeNumericReturn modes (M.insert O.compareName n value scope) b
+            };
+          _ ->
+            do {
+              value <- executeNumeric scope expression;
+              pointer <- boxed value;
+              emit ("  ret ptr " ++ pointer)
+            }
         };
-      (,) (XEPrimitive PIfThenElse) ((:) c ((:) a ((:) b []))) ->
+      (,) (IR.CPrim PIfThenElse) ((:) c ((:) a ((:) b []))) ->
         do {
           value <- scalarValue scope c;
           condition <- numericCondition value;
@@ -665,7 +675,7 @@ module Bootstrap.LLVM.Native where {
           refineNumeric scope c False;
           executeNumericReturn modes scope b
         };
-      (,) (XEVar name) args ->
+      (,) (IR.CVar name) args ->
         do {
           fs <- gets functions;
           case M.lookup O.compareName name fs of {
@@ -706,11 +716,11 @@ module Bootstrap.LLVM.Native where {
     };
   equalBool :: Bool -> Bool -> Bool;
   equalBool a b = if a then b else L.not b;
-  scalarValue :: Map XName Scalar -> XErased -> Build Scalar;
+  scalarValue :: Map XName Scalar -> IR.CoreExpr -> Build Scalar;
   scalarValue scope expression =
     case expression of {
-      XEVar n -> numericValue scope n;
-      XEInt n ->
+      IR.CVar n -> numericValue scope n;
+      IR.CInt n ->
         do {
           value <- literalInteger n;
           if ((n >= (0 - 4611686018427387904)) && (n < 4611686018427387904))
@@ -718,46 +728,46 @@ module Bootstrap.LLVM.Native where {
           else cgPure ();
           cgPure (Boxed value)
         };
-      XEDouble n -> cgPure (Floating (doubleLiteral n));
-      XELet n a b ->
+      IR.CDouble n -> cgPure (Floating (doubleLiteral n));
+      IR.CLet n _ a b ->
         do {
           value <- scalarValue scope a;
           scalarValue (M.insert O.compareName n value scope) b
         };
       _ -> scalarApplication scope expression
     };
-  scalarApplication :: Map XName Scalar -> XErased -> Build Scalar;
+  scalarApplication :: Map XName Scalar -> IR.CoreExpr -> Build Scalar;
   scalarApplication scope expression =
     case O.applications expression of {
-      (,) (XEPrimitive PAddInt) ((:) a ((:) b [])) ->
+      (,) (IR.CPrim PAddInt) ((:) a ((:) b [])) ->
         if isZero b
         then scalarValue scope a
         else if isZero a then scalarValue scope b else scalarGeneralApplication scope expression;
-      (,) (XEPrimitive PSubInt) ((:) a ((:) (XEInt zero) [])) ->
+      (,) (IR.CPrim PSubInt) ((:) a ((:) (IR.CInt zero) [])) ->
         if (zero == 0) then scalarValue scope a else scalarGeneralApplication scope expression;
-      (,) (XEPrimitive PEqInt) ((:) (XEVar a) ((:) (XEVar b) [])) ->
+      (,) (IR.CPrim PEqInt) ((:) (IR.CVar a) ((:) (IR.CVar b) [])) ->
         if O.eqName a b
         then cgPure (Boxed (immediate 6))
         else scalarGeneralApplication scope expression;
       _ -> scalarGeneralApplication scope expression
     };
-  isZero :: XErased -> Bool;
+  isZero :: IR.CoreExpr -> Bool;
   isZero expression =
     case expression of {
-      XEInt n -> (n == 0);
+      IR.CInt n -> (n == 0);
       _ -> False
     };
-  scalarGeneralApplication :: Map XName Scalar -> XErased -> Build Scalar;
+  scalarGeneralApplication :: Map XName Scalar -> IR.CoreExpr -> Build Scalar;
   scalarGeneralApplication scope expression =
     case O.applications expression of {
-      (,) (XEPrimitive PIfThenElse) ((:) c ((:) a ((:) b []))) ->
+      (,) (IR.CPrim PIfThenElse) ((:) c ((:) a ((:) b []))) ->
         numericBranch scope c (scalarValue scope a) (scalarValue scope b);
-      (,) (XEPrimitive p) args ->
+      (,) (IR.CPrim p) args ->
         do {
           values <- L.mapM (scalarValue scope) args;
           scalarPrimitive p values
         };
-      (,) (XEVar n) args ->
+      (,) (IR.CVar n) args ->
         do {
           fs <- gets functions;
           case M.lookup O.compareName n fs of {
@@ -772,7 +782,7 @@ module Bootstrap.LLVM.Native where {
               }
           }
         };
-      (,) (XEConstructor c) args ->
+      (,) (IR.CCon c) args ->
         if L.null args
         then scalarAtom expression
         else do {
@@ -802,23 +812,23 @@ module Bootstrap.LLVM.Native where {
              };
       _ -> scalarAtom expression
     };
-  scalarBoxed :: Map XName Scalar -> XErased -> Build String;
+  scalarBoxed :: Map XName Scalar -> IR.CoreExpr -> Build String;
   scalarBoxed scope expression =
     do {
       value <- scalarValue scope expression;
       boxed value
     };
-  scalarAtom :: XErased -> Build Scalar;
+  scalarAtom :: IR.CoreExpr -> Build Scalar;
   scalarAtom expression =
     case expression of {
-      XEBool b -> cgPure (Boxed (immediate (if b then 6 else 2)));
-      XEString text ->
+      IR.CBool b -> cgPure (Boxed (immediate (if b then 6 else 2)));
+      IR.CString text ->
         do {
           literal <- stringConstant text;
           value <- call "@mlf_string" (args2 (pointer (L.fst literal)) (number (L.snd literal)));
           cgPure (Boxed value)
         };
-      XEConstructor c ->
+      IR.CCon c ->
         do {
           constructor <- lookupConstructor c;
           case constructor of {
@@ -831,12 +841,12 @@ module Bootstrap.LLVM.Native where {
                    }
           }
         };
-      XEInt n ->
+      IR.CInt n ->
         do {
           value <- literalInteger n;
           cgPure (Boxed value)
         };
-      XEDouble n -> cgPure (Floating (doubleLiteral n));
+      IR.CDouble n -> cgPure (Floating (doubleLiteral n));
       _ -> failure "LLVM unsupported scalar in numeric region"
     };
   scalarPrimitive :: Primitive -> [] Scalar -> Build Scalar;
@@ -953,7 +963,7 @@ module Bootstrap.LLVM.Native where {
   numericPrimitiveCall p pointers =
     call ("@mlf_prim" ++ showInt (L.length pointers))
       ((:) (number (P.primitiveCode p)) (L.map pointer pointers));
-  executeNumeric :: Map XName Scalar -> XErased -> Build Scalar;
+  executeNumeric :: Map XName Scalar -> IR.CoreExpr -> Build Scalar;
   executeNumeric scope expression =
     case tableUpdate expression of {
       Just update ->
@@ -965,27 +975,31 @@ module Bootstrap.LLVM.Native where {
         };
       Nothing ->
         case expression of {
-          XELet n a b ->
+          IR.CLet n _ a b ->
             do {
               value <- scalarValue scope a;
               executeNumeric (M.insert O.compareName n value scope) b
             };
-          XELetRec ds b -> executeNumeric scope b;
+          IR.CLetRec _ b -> executeNumeric scope b;
           _ -> executeNumericApplication scope expression
         }
     };
-  executeNumericApplication :: Map XName Scalar -> XErased -> Build Scalar;
+  executeNumericApplication :: Map XName Scalar -> IR.CoreExpr -> Build Scalar;
   executeNumericApplication scope expression =
     case O.applications expression of {
-      (,) (XEPrimitive PIOBind) ((:) a ((:) (XEAbs n b) [])) ->
-        do {
-          value <- executeNumeric scope a;
-          executeNumeric (M.insert O.compareName n value scope) b
+      (,) (IR.CPrim PIOBind) ((:) a ((:) lam [])) ->
+        case lam of {
+          IR.CLam n _ b ->
+            do {
+              value <- executeNumeric scope a;
+              executeNumeric (M.insert O.compareName n value scope) b
+            };
+          _ -> failure "LLVM unsupported numeric IO region"
         };
-      (,) (XEPrimitive PIOReturn) ((:) a []) -> scalarValue scope a;
-      (,) (XEPrimitive PIfThenElse) ((:) c ((:) a ((:) b []))) ->
+      (,) (IR.CPrim PIOReturn) ((:) a []) -> scalarValue scope a;
+      (,) (IR.CPrim PIfThenElse) ((:) c ((:) a ((:) b []))) ->
         numericBranch scope c (executeNumeric scope a) (executeNumeric scope b);
-      (,) (XEVar name) args ->
+      (,) (IR.CVar name) args ->
         do {
           fs <- gets functions;
           case M.lookup O.compareName name fs of {
@@ -1000,7 +1014,7 @@ module Bootstrap.LLVM.Native where {
               }
           }
         };
-      (,) (XEPrimitive p) args ->
+      (,) (IR.CPrim p) args ->
         if arrayOperation p
         then executeArray scope p args
         else case p of {
@@ -1039,7 +1053,7 @@ module Bootstrap.LLVM.Native where {
       PLengthByteArray -> True;
       _ -> False
     };
-  executeArray :: Map XName Scalar -> Primitive -> [] XErased -> Build Scalar;
+  executeArray :: Map XName Scalar -> Primitive -> [] IR.CoreExpr -> Build Scalar;
   executeArray scope p args =
     do {
       values <- L.mapM (scalarValue scope) args;
@@ -1133,7 +1147,7 @@ module Bootstrap.LLVM.Native where {
           cgPure (Boxed (immediate 12))
         }
     };
-  executeTable :: Map XName Scalar -> Primitive -> [] XErased -> Build Scalar;
+  executeTable :: Map XName Scalar -> Primitive -> [] IR.CoreExpr -> Build Scalar;
   executeTable scope p args =
     do {
       values <- L.mapM (scalarBoxed scope) args;
@@ -1142,7 +1156,7 @@ module Bootstrap.LLVM.Native where {
           (L.map pointer values);
       cgPure (Boxed value)
     };
-  executeAllocation :: Map XName Scalar -> Primitive -> [] XErased -> Build Scalar;
+  executeAllocation :: Map XName Scalar -> Primitive -> [] IR.CoreExpr -> Build Scalar;
   executeAllocation scope p args =
     do {
       values <- L.mapM (scalarBoxed scope) args;
@@ -1162,33 +1176,36 @@ module Bootstrap.LLVM.Native where {
         };
       cgPure (Boxed value)
     };
-  bindParts :: XErased -> Maybe ((,,) XErased XName XErased);
+  bindParts :: IR.CoreExpr -> Maybe ((,,) IR.CoreExpr XName IR.CoreExpr);
   bindParts expression =
     case O.applications expression of {
-      (,) (XEPrimitive PIOBind) ((:) action ((:) (XEAbs name body) [])) ->
-        Just ((,,) action name body);
+      (,) (IR.CPrim PIOBind) ((:) action ((:) lam [])) ->
+        case lam of {
+          IR.CLam name _ body -> Just ((,,) action name body);
+          _ -> Nothing
+        };
       _ -> Nothing
     };
-  tableUpdate :: XErased -> Maybe TableUpdate;
+  tableUpdate :: IR.CoreExpr -> Maybe TableUpdate;
   tableUpdate expression =
     case bindParts expression of {
       Nothing -> Nothing;
       Just ((,,) readAction old body) ->
         case O.applications readAction of {
-          (,) (XEPrimitive PReadIntTable) ((:) table ((:) key [])) ->
+          (,) (IR.CPrim PReadIntTable) ((:) table ((:) key [])) ->
             case bindParts body of {
               Nothing -> Nothing;
               Just ((,,) writeAction done rest) ->
                 case O.applications writeAction of {
-                  (,) (XEPrimitive PWriteIntTable) ((:) table2 ((:) key2 ((:) value []))) ->
+                  (,) (IR.CPrim PWriteIntTable) ((:) table2 ((:) key2 ((:) value []))) ->
                     if (X.equalErased table table2 && X.equalErased key key2)
                     then case O.applications value of {
-                           (,) (XEPrimitive PAddInt) ((:) a ((:) b [])) ->
+                           (,) (IR.CPrim PAddInt) ((:) a ((:) b [])) ->
                              let {
                                delta =
-                                 if X.equalErased a (XEVar old)
+                                 if X.equalErased a (IR.CVar old)
                                  then Just b
-                                 else if X.equalErased b (XEVar old) then Just a else Nothing
+                                 else if X.equalErased b (IR.CVar old) then Just a else Nothing
                              } in
                              case delta of {
                                Nothing -> Nothing;
@@ -1206,7 +1223,7 @@ module Bootstrap.LLVM.Native where {
           _ -> Nothing
         }
     };
-  executeTableUpdate :: Map XName Scalar -> TableUpdate -> Build ((,) (Map XName Scalar) XErased);
+  executeTableUpdate :: Map XName Scalar -> TableUpdate -> Build ((,) (Map XName Scalar) IR.CoreExpr);
   executeTableUpdate scope (TableUpdate old table key delta done rest) =
     do {
       values <- L.mapM (scalarBoxed scope) (args3 table key delta);

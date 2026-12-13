@@ -9,8 +9,8 @@ module Bootstrap.LLVM.Kernel where {
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.Set as S;
   import qualified Bootstrap.Primitive as P;
+  import qualified Bootstrap.RuntimeIR as IR;
   import qualified Bootstrap.LLVM.Analysis as A;
-  import qualified Bootstrap.LLVM.Optimize as O;
   data CopyLoop = CopyLoop XName XName XName XName XName XName;
   primitiveIn :: Primitive -> [] Int -> Bool;
   primitiveIn p codes = L.any (\code -> (P.primitiveCode p == code)) codes;
@@ -40,45 +40,50 @@ module Bootstrap.LLVM.Kernel where {
       PIntToDouble -> True;
       _ -> False
     };
-  safeQuotient :: Primitive -> [] XErased -> Bool;
+  safeQuotient :: Primitive -> [] IR.CoreExpr -> Bool;
   safeQuotient p args =
     case p of {
       PQuotInt -> nonzeroDivisor args;
       PRemInt -> nonzeroDivisor args;
       _ -> False
     };
-  nonzeroDivisor :: [] XErased -> Bool;
+  nonzeroDivisor :: [] IR.CoreExpr -> Bool;
   nonzeroDivisor args =
     case args of {
-      (:) a ((:) (XEInt n) []) -> (n /= 0);
+      (:) a ((:) (IR.CInt n) []) -> (n /= 0);
       _ -> False
     };
-  scalar :: Map XName A.WorkerFunction -> XErased -> Bool;
+  scalar :: Map XName A.WorkerFunction -> IR.CoreExpr -> Bool;
   scalar fs expression = scalarSeen fs S.empty expression;
-  scalarSeen :: Map XName A.WorkerFunction -> Set XName -> XErased -> Bool;
+  scalarSeen :: Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Bool;
   scalarSeen fs seen expression =
     case expression of {
-      XEVar n -> L.not (M.member O.compareName n fs);
-      XEInt n -> True;
-      XEDouble n -> True;
-      XEBool n -> True;
-      XEString n -> True;
-      XEConstructor n -> True;
-      XELet n a b -> (scalarSeen fs seen a && scalarSeen fs seen b);
+      IR.CVar n -> L.not (M.member IR.compareXName n fs);
+      IR.CInt _ -> True;
+      IR.CDouble _ -> True;
+      IR.CBool _ -> True;
+      IR.CString _ -> True;
+      IR.CCon _ -> True;
+      IR.CLet _ _ a b -> (scalarSeen fs seen a && scalarSeen fs seen b);
+      IR.CJoin _ _ _ _ _ -> False;
+      IR.CJoinRec _ _ _ -> False;
+      IR.CJump _ _ -> False;
+      IR.CCase _ _ _ _ -> False;
       _ ->
-        case O.applications expression of {
-          (,) (XEPrimitive p) args ->
+        case IR.applications expression of {
+          (,) (IR.CPrim p) args ->
             ((L.length args == P.primitiveArity p) &&
              (L.all (scalarSeen fs seen) args && (safeScalarPrimitive p || safeQuotient p args)));
-          (,) (XEConstructor c) args -> L.all (scalarSeen fs seen) args;
-          (,) (XEVar n) args ->
-            case M.lookup O.compareName n fs of {
+          (,) (IR.CCon c) args -> L.all (scalarSeen fs seen) args;
+          (,) (IR.CVar n) args ->
+            case M.lookup IR.compareXName n fs of {
               Nothing -> False;
               Just f ->
                 ((L.length args == L.length (A.parameters f)) &&
-                 (L.not (S.member O.compareName n seen) &&
-                  (L.all (scalarSeen fs seen) args &&
-                   scalarSeen fs (S.insert O.compareName n seen) (A.functionBody f))))
+                 (L.not (S.member IR.compareXName n seen) &&
+                  (L.not (IR.hasJoin (A.functionBody f)) &&
+                   (L.all (scalarSeen fs seen) args &&
+                    scalarSeen fs (S.insert IR.compareXName n seen) (A.functionBody f)))))
             };
           _ -> False
         }
@@ -110,28 +115,34 @@ module Bootstrap.LLVM.Kernel where {
     };
   anchored :: Map XName A.WorkerFunction -> Set XName -> XName -> Bool;
   anchored fs seen name =
-    if S.member O.compareName name seen
+    if S.member IR.compareXName name seen
     then False
-    else case M.lookup O.compareName name fs of {
+    else case M.lookup IR.compareXName name fs of {
            Nothing -> False;
-           Just f -> anchor fs (S.insert O.compareName name seen) (A.functionBody f)
+           Just f ->
+             L.not (IR.hasJoin (A.functionBody f)) &&
+             anchor fs (S.insert IR.compareXName name seen) (A.functionBody f)
          };
-  anchor :: Map XName A.WorkerFunction -> Set XName -> XErased -> Bool;
+  anchor :: Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Bool;
   anchor fs seen expression = L.any (\site -> case site of {
     Nothing -> True;
     Just name -> anchored fs seen name
   }) (anchorSites expression []);
   -- Nothing is a primitive anchor. A name is a tail-position dependency.
   -- The accumulator flattens nested branches without appending their lists.
-  anchorSites :: XErased -> [] (Maybe XName) -> [] (Maybe XName);
+  anchorSites :: IR.CoreExpr -> [] (Maybe XName) -> [] (Maybe XName);
   anchorSites expression rest = case expression of {
-    XELet _ _ body -> anchorSites body rest;
-    XELetRec _ body -> anchorSites body rest;
-    _ -> case O.applications expression of {
-      (,) (XEPrimitive PIfThenElse) args -> L.foldr anchorSites rest (L.drop 1 args);
-      (,) (XEPrimitive p) args -> if operation p && L.length args == P.primitiveArity p
+    IR.CLet _ _ _ body -> anchorSites body rest;
+    IR.CLetRec _ body -> anchorSites body rest;
+    IR.CJoin _ _ _ _ _ -> rest;
+    IR.CJoinRec _ _ _ -> rest;
+    IR.CJump _ _ -> rest;
+    IR.CCase _ _ _ _ -> rest;
+    _ -> case IR.applications expression of {
+      (,) (IR.CPrim PIfThenElse) args -> L.foldr anchorSites rest (L.drop 1 args);
+      (,) (IR.CPrim p) args -> if operation p && L.length args == P.primitiveArity p
         then (:) Nothing rest else rest;
-      (,) (XEVar name) _ -> (:) (Just name) rest;
+      (,) (IR.CVar name) _ -> (:) (Just name) rest;
       _ -> rest
     }
   };
@@ -140,44 +151,48 @@ module Bootstrap.LLVM.Kernel where {
   anchoredWorkers fs = let {
     record owner (AnchorGraph roots callers) site = case site of {
       Nothing -> AnchorGraph ((:) owner roots) callers;
-      Just target -> AnchorGraph roots (M.insertWith O.compareName L.append target [owner] callers)
+      Just target -> AnchorGraph roots (M.insertWith IR.compareXName L.append target [owner] callers)
     };
-    add graph owner f = L.foldlStrict (record owner) graph (anchorSites (A.functionBody f) []);
+    add graph owner f =
+      if IR.hasJoin (A.functionBody f) then graph
+      else L.foldlStrict (record owner) graph (anchorSites (A.functionBody f) []);
     visit callers seen pending = case pending of {
       [] -> seen;
-      (:) name rest -> if S.member O.compareName name seen then visit callers seen rest
-        else visit callers (S.insert O.compareName name seen)
-          (L.append (M.findWithDefault O.compareName [] name callers) rest)
+      (:) name rest -> if S.member IR.compareXName name seen then visit callers seen rest
+        else visit callers (S.insert IR.compareXName name seen)
+          (L.append (M.findWithDefault IR.compareXName [] name callers) rest)
     }
   } in case M.foldlWithKeyStrict add (AnchorGraph [] M.empty) fs of {
     AnchorGraph roots callers -> visit callers S.empty roots
   };
-  eligible :: Map XName A.WorkerFunction -> Set XName -> XErased -> Bool;
+  eligible :: Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Bool;
   eligible fs names expression =
     case expression of {
-      XELet n a b -> (scalar fs a && eligible fs names b);
-      XELetRec ds b ->
-        (L.all
-           (\entry ->
-              case entry of {
-                (,) n a -> M.member O.compareName n fs
-              })
-           ds &&
+      IR.CLet _ _ a b -> (scalar fs a && eligible fs names b);
+      IR.CLetRec ds b ->
+        (L.all (\((,,) n _ _) -> M.member IR.compareXName n fs) ds &&
          eligible fs names b);
+      IR.CJoin _ _ _ _ _ -> False;
+      IR.CJoinRec _ _ _ -> False;
+      IR.CJump _ _ -> False;
+      IR.CCase _ _ _ _ -> False;
       _ ->
-        case O.applications expression of {
-          (,) (XEPrimitive PIOBind) ((:) a ((:) (XEAbs n b) [])) ->
-            (eligible fs names a && eligible fs names b);
-          (,) (XEPrimitive PIfThenElse) ((:) c ((:) a ((:) b []))) ->
+        case IR.applications expression of {
+          (,) (IR.CPrim PIOBind) ((:) a ((:) cont [])) ->
+            case cont of {
+              IR.CLam _ _ b -> (eligible fs names a && eligible fs names b);
+              _ -> False
+            };
+          (,) (IR.CPrim PIfThenElse) ((:) c ((:) a ((:) b []))) ->
             (scalar fs c && (eligible fs names a && eligible fs names b));
-          (,) (XEPrimitive PIOBind) args -> False;
-          (,) (XEPrimitive p) args ->
+          (,) (IR.CPrim PIOBind) _ -> False;
+          (,) (IR.CPrim p) args ->
             (operation p && ((L.length args == P.primitiveArity p) && L.all (scalar fs) args));
-          (,) (XEVar n) args ->
-            case M.lookup O.compareName n fs of {
+          (,) (IR.CVar n) args ->
+            case M.lookup IR.compareXName n fs of {
               Nothing -> False;
               Just f ->
-                (S.member O.compareName n names &&
+                (S.member IR.compareXName n names &&
                  ((L.length args == L.length (A.parameters f)) && L.all (scalar fs) args))
             };
           _ -> False
@@ -189,9 +204,9 @@ module Bootstrap.LLVM.Kernel where {
       next =
         S.filter
           (\name ->
-             case M.lookup O.compareName name fs of {
+             case M.lookup IR.compareXName name fs of {
                Nothing -> False;
-               Just f -> eligible fs names (A.functionBody f)
+               Just f -> L.not (IR.hasJoin (A.functionBody f)) && eligible fs names (A.functionBody f)
              })
           names
     } in
@@ -210,22 +225,28 @@ module Bootstrap.LLVM.Kernel where {
       PNewIntTable -> True;
       _ -> False
     };
-  reaches :: Set XName -> XErased -> Bool;
+  reaches :: Set XName -> IR.CoreExpr -> Bool;
   reaches previous expression =
-    case O.applications expression of {
-      (,) (XEPrimitive p) args ->
-        if allocation p then True else reachesChildren previous expression;
-      (,) (XEVar n) args ->
-        if S.member O.compareName n previous then True else reachesChildren previous expression;
+    case IR.applications expression of {
+      (,) (IR.CPrim p) args ->
+        if allocation p then True else L.any (reaches previous) args;
+      (,) (IR.CVar n) args ->
+        if S.member IR.compareXName n previous then True else L.any (reaches previous) args;
       _ -> reachesChildren previous expression
     };
-  reachesChildren :: Set XName -> XErased -> Bool;
+  reachesChildren :: Set XName -> IR.CoreExpr -> Bool;
   reachesChildren previous expression =
     case expression of {
-      XEAbs n b -> reaches previous b;
-      XEApp a b -> (reaches previous a || reaches previous b);
-      XELet n a b -> (reaches previous a || reaches previous b);
-      XELetRec ds b -> reaches previous b;
+      IR.CLam _ _ b -> reaches previous b;
+      IR.CApp f a -> (reaches previous f || reaches previous a);
+      IR.CLet _ _ a b -> (reaches previous a || reaches previous b);
+      IR.CLetRec _ b -> reaches previous b;
+      IR.CJoin _ _ _ rhs b -> (reaches previous rhs || reaches previous b);
+      IR.CJoinRec _ defs b ->
+        (L.any (\((,,) _ _ rhs) -> reaches previous rhs) defs || reaches previous b);
+      IR.CJump _ args -> L.any (reaches previous) args;
+      IR.CCase s _ _ alts ->
+        (reaches previous s || L.any (\(IR.CoreAlt _ b) -> reaches previous b) alts);
       _ -> False
     };
   collectingFixed :: Map XName A.WorkerFunction -> Set XName -> Set XName -> Set XName;
@@ -234,7 +255,7 @@ module Bootstrap.LLVM.Kernel where {
       next =
         S.filter
           (\name ->
-             case M.lookup O.compareName name fs of {
+             case M.lookup IR.compareXName name fs of {
                Nothing -> False;
                Just f -> reaches previous (A.functionBody f)
              })
@@ -257,76 +278,84 @@ module Bootstrap.LLVM.Kernel where {
            _ -> Nothing
          }
     else Nothing;
-  copyBody :: CopyLoop -> XErased -> Bool;
+  copyBody :: CopyLoop -> IR.CoreExpr -> Bool;
   copyBody candidate expression =
-    case O.applications expression of {
-      (,) (XEPrimitive PIfThenElse) ((:) condition ((:) body ((:) done []))) ->
+    case IR.applications expression of {
+      (,) (IR.CPrim PIfThenElse) ((:) condition ((:) body ((:) done []))) ->
         (copyCondition candidate condition && (copyRead candidate body && copyDone done));
       _ -> False
     };
-  copyCondition :: CopyLoop -> XErased -> Bool;
+  copyCondition :: CopyLoop -> IR.CoreExpr -> Bool;
   copyCondition (CopyLoop name source dest end offset index) expression =
-    case O.applications expression of {
-      (,) (XEPrimitive PLtInt) ((:) (XEVar i) ((:) (XEVar n) [])) ->
-        (O.eqName index i && O.eqName end n);
+    case IR.applications expression of {
+      (,) (IR.CPrim PLtInt) ((:) (IR.CVar i) ((:) (IR.CVar n) [])) ->
+        (IR.eqXName index i && IR.eqXName end n);
       _ -> False
     };
-  copyDone :: XErased -> Bool;
+  copyDone :: IR.CoreExpr -> Bool;
   copyDone expression =
-    case O.applications expression of {
-      (,) (XEPrimitive PIOReturn) ((:) (XEConstructor unit) []) -> eqString unit "()";
+    case IR.applications expression of {
+      (,) (IR.CPrim PIOReturn) ((:) (IR.CCon unit) []) -> eqString unit "()";
       _ -> False
     };
-  copyRead :: CopyLoop -> XErased -> Bool;
+  copyRead :: CopyLoop -> IR.CoreExpr -> Bool;
   copyRead candidate expression =
-    case O.applications expression of {
-      (,) (XEPrimitive PIOBind) ((:) action ((:) (XEAbs cell rest) [])) ->
-        case O.applications action of {
-          (,) (XEPrimitive PReadByteArray) ((:) (XEVar array) ((:) (XEVar i) [])) ->
-            case candidate of {
-              CopyLoop name source dest end offset index ->
-                (O.eqName source array && (O.eqName index i && copyWrite candidate cell rest))
+    case IR.applications expression of {
+      (,) (IR.CPrim PIOBind) ((:) action ((:) cont [])) ->
+        case cont of {
+          IR.CLam cell _ rest ->
+            case IR.applications action of {
+              (,) (IR.CPrim PReadByteArray) ((:) (IR.CVar array) ((:) (IR.CVar i) [])) ->
+                case candidate of {
+                  CopyLoop name source dest end offset index ->
+                    (IR.eqXName source array && (IR.eqXName index i && copyWrite candidate cell rest))
+                };
+              _ -> False
             };
           _ -> False
         };
       _ -> False
     };
-  copyWrite :: CopyLoop -> XName -> XErased -> Bool;
+  copyWrite :: CopyLoop -> XName -> IR.CoreExpr -> Bool;
   copyWrite candidate cell expression =
-    case O.applications expression of {
-      (,) (XEPrimitive PIOBind) ((:) action ((:) (XEAbs ignored tail) [])) ->
-        case O.applications action of {
-          (,) (XEPrimitive PWriteByteArray) ((:) (XEVar array) ((:) address ((:) (XEVar c) []))) ->
-            case candidate of {
-              CopyLoop name source dest end offset index ->
-                (O.eqName dest array &&
-                 (O.eqName cell c && (copyAddress candidate address && copyTail candidate tail)))
+    case IR.applications expression of {
+      (,) (IR.CPrim PIOBind) ((:) action ((:) cont [])) ->
+        case cont of {
+          IR.CLam _ _ tail ->
+            case IR.applications action of {
+              (,) (IR.CPrim PWriteByteArray) ((:) (IR.CVar array) ((:) address ((:) (IR.CVar c) []))) ->
+                case candidate of {
+                  CopyLoop name source dest end offset index ->
+                    (IR.eqXName dest array &&
+                     (IR.eqXName cell c && (copyAddress candidate address && copyTail candidate tail)))
+                };
+              _ -> False
             };
           _ -> False
         };
       _ -> False
     };
-  copyAddress :: CopyLoop -> XErased -> Bool;
+  copyAddress :: CopyLoop -> IR.CoreExpr -> Bool;
   copyAddress (CopyLoop name source dest end offset index) expression =
-    case O.applications expression of {
-      (,) (XEPrimitive PAddInt) ((:) (XEVar o) ((:) (XEVar i) [])) ->
-        (O.eqName offset o && O.eqName index i);
+    case IR.applications expression of {
+      (,) (IR.CPrim PAddInt) ((:) (IR.CVar o) ((:) (IR.CVar i) [])) ->
+        (IR.eqXName offset o && IR.eqXName index i);
       _ -> False
     };
-  copyTail :: CopyLoop -> XErased -> Bool;
+  copyTail :: CopyLoop -> IR.CoreExpr -> Bool;
   copyTail (CopyLoop name source dest end offset index) expression =
-    case O.applications expression of {
-      (,) (XEVar self) ((:) (XEVar a) ((:) (XEVar b) ((:) (XEVar n) ((:) (XEVar o) ((:) next []))))) ->
-        (O.eqName name self &&
-         (O.eqName source a &&
-          (O.eqName dest b && (O.eqName end n && (O.eqName offset o && copyNext index next)))));
+    case IR.applications expression of {
+      (,) (IR.CVar self) ((:) (IR.CVar a) ((:) (IR.CVar b) ((:) (IR.CVar n) ((:) (IR.CVar o) ((:) next []))))) ->
+        (IR.eqXName name self &&
+         (IR.eqXName source a &&
+          (IR.eqXName dest b && (IR.eqXName end n && (IR.eqXName offset o && copyNext index next)))));
       _ -> False
     };
-  copyNext :: XName -> XErased -> Bool;
+  copyNext :: XName -> IR.CoreExpr -> Bool;
   copyNext index expression =
-    case O.applications expression of {
-      (,) (XEPrimitive PAddInt) ((:) (XEVar i) ((:) (XEInt one) [])) ->
-        (O.eqName index i && (one == 1));
+    case IR.applications expression of {
+      (,) (IR.CPrim PAddInt) ((:) (IR.CVar i) ((:) (IR.CInt one) [])) ->
+        (IR.eqXName index i && (one == 1));
       _ -> False
     }
 }

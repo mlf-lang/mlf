@@ -67,11 +67,11 @@ main = do
       let expected = E.schemeTypeIn types (C.generalization (C.skeleton constraints))
       if L.not (T.alphaEq ty expected) then panic "type mismatch" else mark "type-agreement"
       if L.not (X.equalErased (X.erase term) (C.eraseSourceWith evidence (C.skeleton constraints))) then panic "erasure mismatch" else mark "erasure-agreement"
-      erased <- checked "erase" F.forceXErased (Right (X.erase term))
-      optimized <- checked "optimize" F.forceXErased (Right (Optimize.optimize erased))
+      erased <- checked "erase" F.forceCoreExpr (Right (X.erase term))
+      optimized <- checked "optimize" F.forceCoreExpr (Right (Optimize.optimize erased))
       let constructorsAll = L.concatMap LLVM.dataConstructors declarations
       let constructors = M.fromList compareString (Cons (Pair "Unit" (Pair 0 0)) (L.zipWith LLVM.constructorEntry (L.range 1 (L.length constructorsAll)) constructorsAll))
-      lowered <- if compact then checked "representation" F.forceXErased (Right (Wrappers.optimize declarations constructors optimized)) else ioReturn optimized
+      lowered <- if compact then checked "representation" F.forceCoreExpr (Right (Wrappers.optimize declarations constructors optimized)) else ioReturn optimized
       Pair entry code <- checked "llvm-generate" (F.forcePair F.scalar (F.forceList F.scalar)) ((if compact then Codegen.generateForGC else Codegen.generate) constructors lowered)
       let chunks = L.map (\line -> line ++ "\n") (L.append (Cons "; Generated from independently checked xMLF." (Cons "source_filename = \"emlf\"" (Cons "" Nil))) (L.append code (LLVM.entryCode compact entry (LLVM.ioType ty))))
       printChunks chunks

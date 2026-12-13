@@ -2,6 +2,7 @@
 -- No serialization, graph validation, or pointer-equality shortcut.
 module Force where
 import Bootstrap.Types
+import qualified Bootstrap.RuntimeIR as IR
 scalar : forall a. a -> Unit
 scalar x = seq x Unit
 
@@ -355,25 +356,41 @@ forceXAlternative : XAlternative -> Unit
 forceXAlternative value = case value of
   XAlternative x0 x1 -> seq ((forceXPattern) x0) (seq ((forceXTerm) x1) (Unit))
 
-forceXErased : XErased -> Unit
-forceXErased value = case value of
-  XEVar x0 -> seq ((forceXName) x0) (Unit)
-  XEAbs x0 x1 -> seq ((forceXName) x0) (seq ((forceXErased) x1) (Unit))
-  XEApp x0 x1 -> seq ((forceXErased) x0) (seq ((forceXErased) x1) (Unit))
-  XELet x0 x1 x2 -> seq ((forceXName) x0) (seq ((forceXErased) x1) (seq ((forceXErased) x2) (Unit)))
-  XEInt x0 -> seq (scalar x0) (Unit)
-  XEDouble x0 -> seq (scalar x0) (Unit)
-  XEBool x0 -> seq (scalar x0) (Unit)
-  XEString x0 -> seq (scalar x0) (Unit)
-  XEPrimitive x0 -> seq ((forcePrimitive) x0) (Unit)
-  XELetRec x0 x1 -> seq ((forceList (forcePair (forceXName) (forceXErased))) x0) (seq ((forceXErased) x1) (Unit))
-  XEEvidenceHole x0 -> seq (scalar x0) (Unit)
-  XEConstructor x0 -> seq (scalar x0) (Unit)
-  XECase x0 x1 -> seq ((forceXErased) x0) (seq ((forceList (forceXErasedAlternative)) x1) (Unit))
+forceRuntimeRep : IR.RuntimeRep -> Unit
+forceRuntimeRep value = case value of
+  IR.RepPtr -> Unit
+  IR.RepInt -> Unit
+  IR.RepDouble -> Unit
+  IR.RepBool -> Unit
 
-forceXErasedAlternative : XErasedAlternative -> Unit
-forceXErasedAlternative value = case value of
-  XErasedAlternative x0 x1 -> seq ((forceXPattern) x0) (seq ((forceXErased) x1) (Unit))
+forceJoinKind : IR.JoinKind -> Unit
+forceJoinKind value = case value of
+  IR.JoinPure -> Unit
+  IR.JoinST -> Unit
+  IR.JoinIO -> Unit
+
+forceCoreExpr : IR.CoreExpr -> Unit
+forceCoreExpr value = case value of
+  IR.CVar x0 -> seq ((forceXName) x0) (Unit)
+  IR.CLam x0 x1 x2 -> seq ((forceXName) x0) (seq ((forceRuntimeRep) x1) (seq ((forceCoreExpr) x2) (Unit)))
+  IR.CApp x0 x1 -> seq ((forceCoreExpr) x0) (seq ((forceCoreExpr) x1) (Unit))
+  IR.CLet x0 x1 x2 x3 -> seq ((forceXName) x0) (seq ((forceRuntimeRep) x1) (seq ((forceCoreExpr) x2) (seq ((forceCoreExpr) x3) (Unit))))
+  IR.CLetRec x0 x1 -> seq ((forceList (forceTriple (forceXName) (forceRuntimeRep) (forceCoreExpr))) x0) (seq ((forceCoreExpr) x1) (Unit))
+  IR.CJoin x0 x1 x2 x3 x4 -> seq ((forceJoinKind) x0) (seq ((forceXName) x1) (seq ((forceList (forcePair (forceRuntimeRep) (forceXName))) x2) (seq ((forceCoreExpr) x3) (seq ((forceCoreExpr) x4) (Unit)))))
+  IR.CJoinRec x0 x1 x2 -> seq ((forceJoinKind) x0) (seq ((forceList (forceTriple (forceXName) (forceList (forcePair (forceRuntimeRep) (forceXName))) (forceCoreExpr))) x1) (seq ((forceCoreExpr) x2) (Unit)))
+  IR.CJump x0 x1 -> seq ((forceXName) x0) (seq ((forceList (forceCoreExpr)) x1) (Unit))
+  IR.CCase x0 x1 x2 x3 -> seq ((forceCoreExpr) x0) (seq ((forceMaybe (forceXName)) x1) (seq ((forceRuntimeRep) x2) (seq ((forceList (forceCoreAlt)) x3) (Unit))))
+  IR.CInt x0 -> seq (scalar x0) (Unit)
+  IR.CDouble x0 -> seq (scalar x0) (Unit)
+  IR.CBool x0 -> seq (scalar x0) (Unit)
+  IR.CString x0 -> seq (scalar x0) (Unit)
+  IR.CPrim x0 -> seq ((forcePrimitive) x0) (Unit)
+  IR.CCon x0 -> seq (scalar x0) (Unit)
+  IR.CHole x0 -> seq (scalar x0) (Unit)
+
+forceCoreAlt : IR.CoreAlt -> Unit
+forceCoreAlt value = case value of
+  IR.CoreAlt x0 x1 -> seq ((forceXPattern) x0) (seq ((forceCoreExpr) x1) (Unit))
 
 forceXEnv : XEnv -> Unit
 forceXEnv value = case value of

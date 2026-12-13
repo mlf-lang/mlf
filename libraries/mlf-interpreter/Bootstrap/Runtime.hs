@@ -13,6 +13,7 @@ module Bootstrap.Runtime where {
   import qualified Bootstrap.ProcessHost as ProcessHost;
   import qualified Bootstrap.X.Check as C;
   import qualified Bootstrap.X.Syntax as X;
+  import qualified Bootstrap.RuntimeIR as IR;
   -- The host's lazy fields supply call-by-need for interpreted closures and
   -- recursive environments. Effects stay in explicit action values until run.
   data REnv =
@@ -32,7 +33,7 @@ module Bootstrap.Runtime where {
     RDoubleArray DoubleArray |
     RByteArray ByteArray |
     RIntTable IntTable |
-    RClosure REnv XName XErased |
+    RClosure REnv XName IR.CoreExpr |
     RConstructor String ([] (Either String RValue)) |
     RConstructorFunction String Int ([] (Either String RValue)) |
     RPrimitive Primitive ([] (Either String RValue)) |
@@ -142,7 +143,7 @@ module Bootstrap.Runtime where {
          })
       env
       entries;
-  recursiveEnv :: DataEnv -> REnv -> [] ((,) XName XErased) -> REnv;
+  recursiveEnv :: DataEnv -> REnv -> [] ((,,) XName IR.RuntimeRep IR.CoreExpr) -> REnv;
   recursiveEnv ds env bindings =
     let {
       result :: REnv;
@@ -152,30 +153,33 @@ module Bootstrap.Runtime where {
              (map
                 (\entry ->
                    case entry of {
-                     (,) name rhs -> (,) name (evaluate ds result rhs)
+                     (,,) name _ rhs -> (,) name (evaluate ds result rhs)
                    })
                 bindings))
           env
     } in
     result;
-  evaluate :: DataEnv -> REnv -> XErased -> Either String RValue;
+  evaluate :: DataEnv -> REnv -> IR.CoreExpr -> Either String RValue;
   evaluate ds env expression =
     case expression of {
-      XEVar n ->
+      IR.CVar n ->
         case envLookup n env of {
           Nothing -> Left ("unbound runtime variable: " ++ nameHint n);
           Just value -> value
         };
-      XEAbs name body -> Right (RClosure env name body);
-      XEApp f a -> evaluateApplication ds env f a;
-      XELet name rhs body -> evaluate ds (envInsert name (evaluate ds env rhs) env) body;
-      XELetRec bindings body -> evaluate ds (recursiveEnv ds env bindings) body;
-      XEInt n -> Right (RInteger n);
-      XEDouble n -> Right (RDouble n);
-      XEBool b -> Right (RBoolean b);
-      XEString s -> Right (RString s);
-      XEPrimitive primitive -> runtimePrimitive ds primitive [];
-      XEConstructor name ->
+      IR.CLam name _ body -> Right (RClosure env name body);
+      IR.CApp f a -> evaluateApplication ds env f a;
+      IR.CLet name _ rhs body -> evaluate ds (envInsert name (evaluate ds env rhs) env) body;
+      IR.CLetRec bindings body -> evaluate ds (recursiveEnv ds env bindings) body;
+      IR.CJoin _ _ _ _ _ -> Left "unsupported runtime join point";
+      IR.CJoinRec _ _ _ -> Left "unsupported runtime join point";
+      IR.CJump _ _ -> Left "unsupported runtime join point";
+      IR.CInt n -> Right (RInteger n);
+      IR.CDouble n -> Right (RDouble n);
+      IR.CBool b -> Right (RBoolean b);
+      IR.CString s -> Right (RString s);
+      IR.CPrim primitive -> runtimePrimitive ds primitive [];
+      IR.CCon name ->
         bindEither (D.lookupConstructor ds name)
           (\entry ->
              case entry of {
@@ -188,28 +192,38 @@ module Bootstrap.Runtime where {
                     then RConstructor name []
                     else RConstructorFunction name remaining [])
              });
-      XECase scrutinee alternatives -> choose ds env (evaluate ds env scrutinee) alternatives;
-      XEEvidenceHole ignored -> Left "unresolved runtime dictionary evidence"
+      IR.CCase scrutinee binder _ alternatives ->
+        case alternatives of {
+          [] -> Left "non-exhaustive runtime case";
+          _ ->
+            bindEither (evaluate ds env scrutinee)
+              (\v ->
+                 seq (forceValue v)
+                   (let {
+                      nextEnv = maybe env (\n -> envInsert n (Right v) env) binder
+                    } in choose ds nextEnv v alternatives))
+        };
+      IR.CHole ignored -> Left "unresolved runtime dictionary evidence"
     };
   -- A syntactically known primitive has no effects or failure before saturation.
   -- Build its lazy argument list once instead of allocating partial RPrimitive
   -- values and Either wrappers at each application. Overapplication still takes
   -- the ordinary path, preserving the result's function/error behavior.
-  evaluateApplication :: DataEnv -> REnv -> XErased -> XErased -> Either String RValue;
+  evaluateApplication :: DataEnv -> REnv -> IR.CoreExpr -> IR.CoreExpr -> Either String RValue;
   evaluateApplication ds env function argument =
     case function of {
-      XEPrimitive primitive ->
+      IR.CPrim primitive ->
         if (P.primitiveArity primitive >= 1)
         then runtimePrimitive ds primitive ((:) (evaluate ds env argument) [])
         else evaluateOrdinaryApplication ds env function argument;
-      XEApp first second ->
+      IR.CApp first second ->
         case first of {
-          XEPrimitive primitive ->
+          IR.CPrim primitive ->
             if (P.primitiveArity primitive >= 2)
             then runtimePrimitive ds primitive
                    ((:) (evaluate ds env second) ((:) (evaluate ds env argument) []))
             else evaluateOrdinaryApplication ds env function argument;
-          XEApp (XEPrimitive primitive) initial ->
+          IR.CApp (IR.CPrim primitive) initial ->
             if (P.primitiveArity primitive >= 3)
             then runtimePrimitive ds primitive
                    ((:) (evaluate ds env initial)
@@ -219,37 +233,35 @@ module Bootstrap.Runtime where {
         };
       _ -> evaluateOrdinaryApplication ds env function argument
     };
-  evaluateOrdinaryApplication :: DataEnv -> REnv -> XErased -> XErased -> Either String RValue;
+  evaluateOrdinaryApplication :: DataEnv -> REnv -> IR.CoreExpr -> IR.CoreExpr -> Either String RValue;
   evaluateOrdinaryApplication ds env function argument =
     bindEither (evaluate ds env function) (\value -> apply ds value (evaluate ds env argument));
-  choose :: DataEnv ->
-            REnv -> Either String RValue -> [] XErasedAlternative -> Either String RValue;
+  choose :: DataEnv -> REnv -> RValue -> [] IR.CoreAlt -> Either String RValue;
   choose ds env value alternatives =
     case alternatives of {
       [] -> Left "non-exhaustive runtime case";
-      (:) (XErasedAlternative pattern body) rest ->
+      (:) (IR.CoreAlt pattern body) rest ->
         case pattern of {
-          XDefaultPattern name -> evaluate ds (maybe env (\n -> envInsert n value env) name) body;
+          XDefaultPattern name ->
+            evaluate ds (maybe env (\n -> envInsert n (Right value) env) name) body;
           XConstructorPattern constructor names ->
-            bindEither value
-              (\v ->
-                 case constructorView v of {
-                   RConstructor tag fields ->
-                     if eqString constructor tag
-                     then if (length names == length fields)
-                          then evaluate ds
-                                 (envExtend
-                                    (catMaybes
-                                       (zipWith
-                                          (\name field -> mapOptional (\n -> (,) n field) name)
-                                          names
-                                          fields))
-                                    env)
-                                 body
-                          else Left "runtime constructor pattern arity mismatch"
-                     else choose ds env value rest;
-                   _ -> Left "constructor pattern matched a non-data value"
-                 })
+            case constructorView value of {
+              RConstructor tag fields ->
+                if eqString constructor tag
+                then if (length names == length fields)
+                     then evaluate ds
+                            (envExtend
+                               (catMaybes
+                                  (zipWith
+                                     (\name field -> mapOptional (\n -> (,) n field) name)
+                                     names
+                                     fields))
+                               env)
+                            body
+                     else Left "runtime constructor pattern arity mismatch"
+                else choose ds env value rest;
+              _ -> Left "constructor pattern matched a non-data value"
+            }
         }
     };
   constructorView :: RValue -> RValue;

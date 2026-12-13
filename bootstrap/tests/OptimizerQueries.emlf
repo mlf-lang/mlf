@@ -2,7 +2,8 @@
 module Main where
 
 import MLF.Primitive
-import Bootstrap.Types
+import Bootstrap.Types hiding (Core(..))
+import Bootstrap.RuntimeIR
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.X.Syntax as X
@@ -13,48 +14,48 @@ assert good message = if good then ioReturn () else do
   exitWith 1
 
 name n = XName n "reused"
-pair a b = XEApp (XEApp (XEConstructor "Pair") a) b
+pair a b = CApp (CApp (CCon "Pair") a) b
 
-function nodes = L.foldr (\n b -> XEAbs (name n) b) (XEVar (name 1)) (L.range 1 (nodes - 1))
+function nodes = L.foldr (\n b -> CLam (name n) RepPtr b) (CVar (name 1)) (L.range 1 (nodes - 1))
 
-lets :: XErased -> Int
+lets :: CoreExpr -> Int
 lets expression = case expression of
-  XEAbs n b -> lets b
-  XEApp f a -> lets f + lets a
-  XELet n a b -> 1 + lets a + lets b
-  XELetRec ds b -> L.length ds + L.sum (L.map (\entry -> case entry of (,) n a -> lets a) ds) + lets b
-  XECase a branches -> lets a + L.sum (L.map (\branch -> case branch of XErasedAlternative p b -> lets b) branches)
+  CLam _ _ b -> lets b
+  CApp f a -> lets f + lets a
+  CLet _ _ a b -> 1 + lets a + lets b
+  CLetRec ds b -> L.length ds + L.sum (L.map (\entry -> case entry of (,,) _ _ a -> lets a) ds) + lets b
+  CCase a _ _ branches -> lets a + L.sum (L.map (\branch -> case branch of CoreAlt p b -> lets b) branches)
   _ -> 0
 
 checkSize nodes =
   let f = name 100 in
-  let term = XELet f (function nodes) (pair (XEVar f) (XEVar f)) in
+  let term = CLet f RepPtr (function nodes) (pair (CVar f) (CVar f)) in
   assert (lets (O.optimize term) == (if nodes <= 24 then 0 else 1)) "inclusive lambda size boundary"
 
 checkUses uses =
   let f = name 100 in
-  let body = L.foldr pair (XEInt 42) (L.replicate uses (XEVar f)) in
-  assert (lets (O.optimize (XELet f (function 25) body)) == (if uses <= 1 then 0 else 1)) "zero, one, and multiple lambda uses"
+  let body = L.foldr pair (CInt 42) (L.replicate uses (CVar f)) in
+  assert (lets (O.optimize (CLet f RepPtr (function 25) body)) == (if uses <= 1 then 0 else 1)) "zero, one, and multiple lambda uses"
 
 main = do
   L.mapM_ checkSize (L.range 20 28)
   L.mapM_ checkUses (L.range 0 5)
   let n = name 0
-  let shadowed = XELet n (XEApp (XEConstructor "Keep") (XEInt 19)) (XELet n (XEInt 42) (XEVar n))
-  assert (X.equalErased (O.optimize shadowed) (XEInt 42)) "disjoint scopes reuse an identity"
+  let shadowed = CLet n RepPtr (CApp (CCon "Keep") (CInt 19)) (CLet n RepPtr (CInt 42) (CVar n))
+  assert (X.equalErased (O.optimize shadowed) (CInt 42)) "disjoint scopes reuse an identity"
   let f = name 100
   let loop = name 101
   let argument = name 102
-  let rhs = XEAbs argument (pair (XEVar f) (XEApp (XEVar loop) (XEVar argument)))
-  let captured = XELet f (function 25) (XELetRec ((:) ((,) loop rhs) []) (pair (XEVar f) (XEVar loop)))
+  let rhs = CLam argument RepPtr (pair (CVar f) (CApp (CVar loop) (CVar argument)))
+  let captured = CLet f RepPtr (function 25) (CLetRec ((:) ((,,) loop RepPtr rhs) []) (pair (CVar f) (CVar loop)))
   assert (lets (O.optimize captured) == 2) "captured recursive uses remain shared"
-  let patterned = XELet n (function 25) (XECase (XEVar (name 1))
-        ((:) (XErasedAlternative (XConstructorPattern "Keep" ((:) (Just n) [])) (XEVar n)) []))
+  let patterned = CLet n RepPtr (function 25) (CCase (CVar (name 1)) Nothing RepPtr
+        ((:) (CoreAlt (XConstructorPattern "Keep" ((:) (Just n) [])) (CVar n)) []))
   assert (lets (O.optimize patterned) == 0) "pattern binders keep their own identity"
-  let tooLarge = L.foldr (\i b -> XEAbs (name i) b) (panic "size query traversed past its budget") (L.range 1 25)
+  let tooLarge = L.foldr (\i b -> CLam (name i) RepPtr b) (panic "size query traversed past its budget") (L.range 1 25)
   assert (O.remainingSize 24 tooLarge < 0) "size query stops at its bound"
-  let twice = XEApp (XEApp (XEVar n) (XEVar n)) (panic "occurrence query traversed past its limit")
+  let twice = CApp (CApp (CVar n) (CVar n)) (panic "occurrence query traversed past its limit")
   assert (O.occurrences 2 n twice == 2) "occurrence query stops at its limit"
-  assert (O.occurrences 2 n (XEAbs n (panic "occurrence query entered a shadowed lambda")) == 0) "shadowed lambda skips its body"
-  assert (O.occurrences 2 n (XELetRec ((:) ((,) n (panic "occurrence query entered a shadowed recursive RHS")) []) (panic "occurrence query entered a shadowed recursive body")) == 0) "shadowed recursion skips its group"
+  assert (O.occurrences 2 n (CLam n RepPtr (panic "occurrence query entered a shadowed lambda")) == 0) "shadowed lambda skips its body"
+  assert (O.occurrences 2 n (CLetRec ((:) ((,,) n RepPtr (panic "occurrence query entered a shadowed recursive RHS")) []) (panic "occurrence query entered a shadowed recursive body")) == 0) "shadowed recursion skips its group"
   putStrLn "optimizer queries: 22 checks passed"

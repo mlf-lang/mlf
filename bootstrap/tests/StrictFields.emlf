@@ -1,6 +1,7 @@
 -- mlf:syntax mlf-haskell-v1
 import MLF.Primitive
-import Bootstrap.Types
+import Bootstrap.Types hiding (Core(..))
+import Bootstrap.RuntimeIR
 import qualified Bootstrap.LLVM.StrictFields as F
 import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.Map as M
@@ -29,9 +30,30 @@ check (Case label c expression expected) =
 
 
 
-data Case = Case String String XErased (Maybe ([] Bool))
+data Case = Case String String CoreExpr (Maybe ([] Bool))
 cases :: [] Case
-cases = ((:) (Case "strict worker, lazy value" "C" (XELet (XName 0 "probe") (XEAbs (XName 1 "probe") (XEAbs (XName 2 "probe") (XEAbs (XName 3 "probe") (XEApp (XEApp (XEPrimitive PSeq) (XEVar (XName 1 "probe"))) (XEApp (XEApp (XEPrimitive PSeq) (XEVar (XName 3 "probe"))) (XEApp (XEApp (XEApp (XEConstructor "C") (XEVar (XName 1 "probe"))) (XEVar (XName 2 "probe"))) (XEVar (XName 3 "probe")))))))) (XEApp (XEApp (XEApp (XEVar (XName 0 "probe")) (XEInt 1)) (XEApp (XEPrimitive PPanic) (XEString "unused"))) (XEInt 3))) (Just ((:) True ((:) False ((:) True []))))) ((:) (Case "partial escape invalidates all" "C" (XELet (XName 4 "probe") (XEConstructor "C") (XELet (XName 0 "probe") (XEAbs (XName 1 "probe") (XEAbs (XName 2 "probe") (XEAbs (XName 3 "probe") (XEApp (XEApp (XEPrimitive PSeq) (XEVar (XName 1 "probe"))) (XEApp (XEApp (XEPrimitive PSeq) (XEVar (XName 3 "probe"))) (XEApp (XEApp (XEApp (XEConstructor "C") (XEVar (XName 1 "probe"))) (XEVar (XName 2 "probe"))) (XEVar (XName 3 "probe")))))))) (XEApp (XEApp (XEApp (XEVar (XName 0 "probe")) (XEInt 1)) (XEApp (XEPrimitive PPanic) (XEString "unused"))) (XEInt 3)))) (Just ((:) False ((:) False ((:) False []))))) ((:) (Case "literal and constructor atoms" "C" (XEApp (XEApp (XEApp (XEConstructor "C") (XEInt 1)) (XEApp (XEConstructor "One") (XEApp (XEPrimitive PPanic) (XEString "unused")))) (XEAbs (XName 9 "probe") (XEApp (XEPrimitive PPanic) (XEString "unused")))) (Just ((:) True ((:) True ((:) True []))))) ((:) (Case "meet across sites" "C" (XELet (XName 8 "probe") (XELet (XName 0 "probe") (XEAbs (XName 1 "probe") (XEAbs (XName 2 "probe") (XEAbs (XName 3 "probe") (XEApp (XEApp (XEPrimitive PSeq) (XEVar (XName 1 "probe"))) (XEApp (XEApp (XEPrimitive PSeq) (XEVar (XName 3 "probe"))) (XEApp (XEApp (XEApp (XEConstructor "C") (XEVar (XName 1 "probe"))) (XEVar (XName 2 "probe"))) (XEVar (XName 3 "probe")))))))) (XEApp (XEApp (XEApp (XEVar (XName 0 "probe")) (XEInt 1)) (XEApp (XEPrimitive PPanic) (XEString "unused"))) (XEInt 3))) (XEApp (XEApp (XEApp (XEConstructor "C") (XEApp (XEPrimitive PPanic) (XEString "unused"))) (XEInt 2)) (XEInt 3))) (Just ((:) False ((:) False ((:) True []))))) ((:) (Case "anonymous callback drops capture facts" "One" (XELet (XName 0 "probe") (XEAbs (XName 1 "probe") (XEApp (XEApp (XEPrimitive PSeq) (XEVar (XName 1 "probe"))) (XEAbs (XName 2 "probe") (XEApp (XEConstructor "One") (XEVar (XName 1 "probe")))))) (XEApp (XEVar (XName 0 "probe")) (XEInt 1))) (Just ((:) False []))) ((:) (Case "compound suspension drops capture facts" "One" (XELet (XName 0 "probe") (XEAbs (XName 1 "probe") (XEApp (XEApp (XEPrimitive PSeq) (XEVar (XName 1 "probe"))) (XEApp (XEConstructor "Wrap") (XEApp (XEApp (XEPrimitive PSeq) (XEInt 1)) (XEApp (XEConstructor "One") (XEVar (XName 1 "probe"))))))) (XEApp (XEVar (XName 0 "probe")) (XEInt 1))) (Just ((:) False []))) ((:) (Case "strict let canonical result" "One" (XELet (XName 1 "probe") (XEApp (XEApp (XEPrimitive PAddInt) (XEInt 1)) (XEInt 2)) (XEApp (XEApp (XEPrimitive PSeq) (XEVar (XName 1 "probe"))) (XEApp (XEConstructor "One") (XEVar (XName 1 "probe"))))) (Just ((:) True []))) ((:) (Case "recursive hole remains unknown" "One" (XELetRec ((:) ((,) (XName 1 "probe") (XEInt 1)) []) (XEApp (XEApp (XEPrimitive PSeq) (XEVar (XName 1 "probe"))) (XEApp (XEConstructor "One") (XEVar (XName 1 "probe"))))) (Just ((:) False []))) ((:) (Case "unused constructor has no vacuous fact" "C" (XEInt 0) Nothing) ((:) (Case "pattern fields remain unknown" "One" (XECase (XEApp (XEApp (XEApp (XEConstructor "C") (XEInt 1)) (XEInt 2)) (XEInt 3)) ((:) (XErasedAlternative (XConstructorPattern "C" ((:) (Just (XName 1 "probe")) ((:) Nothing ((:) Nothing [])))) (XEApp (XEConstructor "One") (XEVar (XName 1 "probe")))) [])) (Just ((:) False []))) ((:) (Case "lazy default binder remains unknown" "One" (XECase (XEInt 1) ((:) (XErasedAlternative (XDefaultPattern (Just (XName 1 "probe"))) (XEApp (XEConstructor "One") (XEVar (XName 1 "probe")))) [])) (Just ((:) False []))) ((:) (Case "checked default binder is canonical" "One" (XECase (XEConstructor "Empty") ((:) (XErasedAlternative (XConstructorPattern "Empty" []) (XEApp (XEConstructor "One") (XEInt 1))) ((:) (XErasedAlternative (XDefaultPattern (Just (XName 1 "probe"))) (XEApp (XEConstructor "One") (XEVar (XName 1 "probe")))) []))) (Just ((:) True []))) []))))))))))))
+cases =
+  let p n = XName n "probe" in
+  let v n = CVar (p n) in
+  let lam ps b = mkLam (L.map (\n -> (,) (p n) RepPtr) ps) b in
+  let seqC a b = mkSeqCore RepPtr a b in
+  let panicC msg = CApp (CPrim PPanic) (CString msg) in
+  let cApp a b c = CApp (CApp (CApp (CCon "C") a) b) c in
+  let oneApp a = CApp (CCon "One") a in
+  let strictWorker = CLet (p 0) RepPtr (lam [1, 2, 3] (seqC (v 1) (seqC (v 3) (cApp (v 1) (v 2) (v 3)))))
+        (mkApp (v 0) ((:) (CInt 1) ((:) (panicC "unused") ((:) (CInt 3) [])))) in
+  ((:) (Case "strict worker, lazy value" "C" strictWorker (Just ((:) True ((:) False ((:) True [])))))
+  ((:) (Case "partial escape invalidates all" "C" (CLet (p 4) RepPtr (CCon "C") strictWorker) (Just ((:) False ((:) False ((:) False [])))))
+  ((:) (Case "literal and constructor atoms" "C" (cApp (CInt 1) (oneApp (panicC "unused")) (lam [9] (panicC "unused"))) (Just ((:) True ((:) True ((:) True [])))))
+  ((:) (Case "meet across sites" "C" (CLet (p 8) RepPtr strictWorker (cApp (panicC "unused") (CInt 2) (CInt 3))) (Just ((:) False ((:) False ((:) True [])))))
+  ((:) (Case "anonymous callback drops capture facts" "One" (CLet (p 0) RepPtr (lam [1] (seqC (v 1) (lam [2] (oneApp (v 1))))) (CApp (v 0) (CInt 1))) (Just ((:) False [])))
+  ((:) (Case "compound suspension drops capture facts" "One" (CLet (p 0) RepPtr (lam [1] (seqC (v 1) (CApp (CCon "Wrap") (seqC (CInt 1) (oneApp (v 1)))))) (CApp (v 0) (CInt 1))) (Just ((:) False [])))
+  ((:) (Case "strict let canonical result" "One" (CLet (p 1) RepPtr (CApp (CApp (CPrim PAddInt) (CInt 1)) (CInt 2)) (seqC (v 1) (oneApp (v 1)))) (Just ((:) True [])))
+  ((:) (Case "recursive hole remains unknown" "One" (CLetRec ((:) ((,,) (p 1) RepPtr (CInt 1)) []) (seqC (v 1) (oneApp (v 1)))) (Just ((:) False [])))
+  ((:) (Case "unused constructor has no vacuous fact" "C" (CInt 0) Nothing)
+  ((:) (Case "pattern fields remain unknown" "One" (CCase (cApp (CInt 1) (CInt 2) (CInt 3)) Nothing RepPtr ((:) (CoreAlt (XConstructorPattern "C" ((:) (Just (p 1)) ((:) Nothing ((:) Nothing [])))) (oneApp (v 1))) [])) (Just ((:) False [])))
+  ((:) (Case "lazy default binder remains unknown" "One" (mkCaseFromAlts (CInt 1) RepPtr ((:) (CoreAlt (XDefaultPattern (Just (p 1))) (oneApp (v 1))) [])) (Just ((:) False [])))
+  ((:) (Case "checked default binder is canonical" "One" (CCase (CCon "Empty") Nothing RepPtr ((:) (CoreAlt (XConstructorPattern "Empty" []) (oneApp (CInt 1))) ((:) (CoreAlt (XDefaultPattern (Just (p 1))) (oneApp (v 1))) []))) (Just ((:) True []))) []))))))))))))
 
 contains :: String -> String -> Bool
 contains needle text = L.any (\index -> eqString needle (stringSlice text index (stringLength needle)))
@@ -42,11 +64,11 @@ contains needle text = L.any (\index -> eqString needle (stringSlice text index 
 lowering :: Int
 lowering =
   let name n = XName n "field" in
-  let variable n = XEVar (name n) in
-  let seqTerm a b = XEApp (XEApp (XEPrimitive PSeq) a) b in
-  let expression = XELet (name 0) (XEAbs (name 1) (seqTerm (variable 1) (XEApp (XEConstructor "Cell") (variable 1))))
-        (XECase (XEApp (variable 0) (XEInt 42)) ((:) (XErasedAlternative (XConstructorPattern "Cell" ((:) (Just (name 2)) []))
-          (seqTerm (variable 2) (XEApp (XEPrimitive PPrintInt) (variable 2)))) [])) in
+  let variable n = CVar (name n) in
+  let seqTerm a b = mkSeqCore RepPtr a b in
+  let expression = CLet (name 0) RepPtr (CLam (name 1) RepPtr (seqTerm (variable 1) (CApp (CCon "Cell") (variable 1))))
+        (CCase (CApp (variable 0) (CInt 42)) Nothing RepPtr ((:) (CoreAlt (XConstructorPattern "Cell" ((:) (Just (name 2)) []))
+          (seqTerm (variable 2) (CApp (CPrim PPrintInt) (variable 2)))) [])) in
   let constructors = M.fromList compareString ((:) ((,) "()" ((,) 0 0)) ((:) ((,) "Cell" ((,) 1 1)) [])) in
   case CG.generate constructors expression of
     Left message -> panic message

@@ -14,6 +14,7 @@ module Bootstrap.LLVM.Codegen where {
   import qualified Bootstrap.Primitive as P;
   import qualified Bootstrap.LLVM.Analysis as A;
   import qualified Bootstrap.LLVM.Core as Core;
+  import qualified Bootstrap.RuntimeIR as IR;
   import qualified Bootstrap.LLVM.FunctionPolicy as Policy;
   import qualified Bootstrap.LLVM.StrictFields as F;
   import qualified Bootstrap.LLVM.Kernel as K;
@@ -24,22 +25,28 @@ module Bootstrap.LLVM.Codegen where {
   import qualified Bootstrap.LLVM.ScalarHint as SH;
   import qualified Bootstrap.LLVM.WorkerWrapper as WW;
   import qualified Bootstrap.X.Syntax as X;
-  generate :: Map String ((,) Int Int) -> XErased -> Either String ((,) String ([] String));
+  splitLastApp :: IR.CoreExpr -> Maybe ((,) IR.CoreExpr IR.CoreExpr);
+  splitLastApp expression =
+    case expression of {
+      IR.CApp fn arg -> Just ((,) fn arg);
+      _ -> Nothing
+    };
+  generate :: Map String ((,) Int Int) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generate = generateWithClosedConstructors True;
   -- Separately compiled units can receive constructor fields allocated by
   -- other units. Local construction sites cannot prove those fields are WHNF.
-  generateOpen :: Map String ((,) Int Int) -> XErased -> Either String ((,) String ([] String));
+  generateOpen :: Map String ((,) Int Int) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generateOpen = generateWithClosedConstructors False;
-  generateWithClosedConstructors :: Bool -> Map String ((,) Int Int) -> XErased -> Either String ((,) String ([] String));
+  generateWithClosedConstructors :: Bool -> Map String ((,) Int Int) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generateWithClosedConstructors closed = generateWithConstructorPolicy closed S.empty;
   -- Callers may close only constructors that cannot be created independently
   -- outside this unit. Bare/partial constructor escapes still invalidate the
   -- usual all-site field proof; this set does not itself prove field strictness.
-  generateWithPrivate :: Set String -> Map String ((,) Int Int) -> XErased -> Either String ((,) String ([] String));
+  generateWithPrivate :: Set String -> Map String ((,) Int Int) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generateWithPrivate names = generateWithConstructorPolicy False names;
-  generateWithConstructorPolicy :: Bool -> Set String -> Map String ((,) Int Int) -> XErased -> Either String ((,) String ([] String));
+  generateWithConstructorPolicy :: Bool -> Set String -> Map String ((,) Int Int) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generateWithConstructorPolicy closed names cs = generateProgram closed names cs M.empty;
-  generateCheckedFamilies :: Map String ((,) Int Int) -> [] ([] String) -> XErased ->
+  generateCheckedFamilies :: Map String ((,) Int Int) -> [] ([] String) -> IR.CoreExpr ->
                              Either String ((,) String ([] String));
   -- The family proof covers constructor dispatch and exhaustive case demand.
   -- Raw erased terms may still shadow an outer binder identity.
@@ -76,10 +83,10 @@ module Bootstrap.LLVM.Codegen where {
     _ -> []
   };
   generateProgram :: Bool -> Set String -> Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) ->
-                     XErased -> Either String ((,) String ([] String));
+                     IR.CoreExpr -> Either String ((,) String ([] String));
   generateProgram = generateWithWorkerAliases (\_ -> M.empty);
   generateWithWorkerAliases :: (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generateWithWorkerAliases = generateWorkerProgram False;
   data DirectWorkerExport = DirectWorkerExport Int Int ([] Int);
   directExportSlot :: DirectWorkerExport -> Int;
@@ -91,76 +98,76 @@ module Bootstrap.LLVM.Codegen where {
   -- Only prepared checked terms have canonical binders. Raw clients keep their
   -- established erased-term lowering and their original worker symbol policy.
   generatePreparedProgram :: Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generatePreparedProgram = generatePreparedProgramWithFamilies M.empty;
   generatePreparedProgramWithFamilies :: Map String ((,) Int Int) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generatePreparedProgramWithFamilies = generatePreparedProgramWithFamiliesFacts WW.emptyCodegenFacts;
   generatePreparedProgramWithFamiliesFacts :: WW.CodegenFacts -> Map String ((,) Int Int) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generatePreparedProgramWithFamiliesFacts facts families closed names cs plans term =
     L.mapEither (\((,,,) entry code _ _) -> (,) entry code)
       (generateWorkerProgramWithLintFacts facts False NoStaticBindings families "" [] True recursiveWorkerAliases closed names cs plans term);
   generatePreparedProgramWithStatic :: StaticBindings -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generatePreparedProgramWithStatic static = generatePreparedProgramWithStaticFamilies static M.empty;
   generatePreparedProgramWithStaticFamilies :: StaticBindings -> Map String ((,) Int Int) -> Bool -> Set String ->
-    Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+    Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generatePreparedProgramWithStaticFamilies = generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts;
   generatePreparedProgramWithStaticFamiliesFacts :: WW.CodegenFacts -> StaticBindings -> Map String ((,) Int Int) -> Bool -> Set String ->
-    Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+    Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generatePreparedProgramWithStaticFamiliesFacts facts static families closed names cs plans term =
     L.mapEither (\((,,,) entry code _ _) -> (,) entry code)
       (generateWorkerProgramWithLintFacts facts False static families "" [] True recursiveWorkerAliases closed names cs plans term);
   generatePreparedProgramWithDirect :: StaticBindings -> String -> [] ((,) Int XName) ->
     Bool -> Set String -> Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) ->
-    XErased -> Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
+    IR.CoreExpr -> Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
   generatePreparedProgramWithDirect static prefix exportSlots =
     generatePreparedProgramWithDirectFamilies static M.empty prefix exportSlots;
   generatePreparedProgramWithDirectFamilies :: StaticBindings -> Map String ((,) Int Int) -> String ->
     [] ((,) Int XName) -> Bool -> Set String -> Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) ->
-    XErased -> Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
+    IR.CoreExpr -> Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
   generatePreparedProgramWithDirectFamilies = generatePreparedProgramWithDirectFamiliesFacts WW.emptyCodegenFacts;
   generatePreparedProgramWithDirectFamiliesFacts :: WW.CodegenFacts -> StaticBindings -> Map String ((,) Int Int) -> String ->
     [] ((,) Int XName) -> Bool -> Set String -> Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) ->
-    XErased -> Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
+    IR.CoreExpr -> Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
   generatePreparedProgramWithDirectFamiliesFacts facts static families prefix exportSlots =
     generateWorkerProgramWithLintFacts facts False static families prefix exportSlots True recursiveWorkerAliases;
   generateWorkerProgram :: Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generateWorkerProgram = generateWorkerProgramWithStatic NoStaticBindings;
   generateWorkerProgramWithStatic :: StaticBindings -> Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generateWorkerProgramWithStatic static = generateWorkerProgramWithStaticFamilies static M.empty;
   generateWorkerProgramWithStaticFamilies :: StaticBindings -> Map String ((,) Int Int) -> Bool ->
     (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generateWorkerProgramWithStaticFamilies static families chains aliases closed names cs plans term =
     L.mapEither (\((,,,) entry code _ _) -> (,) entry code)
       (generateWorkerProgramWithDirectFamilies static families "" [] chains aliases closed names cs plans term);
   generateWorkerProgramWithDirect :: StaticBindings -> String -> [] ((,) Int XName) ->
     Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased ->
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr ->
     Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
   generateWorkerProgramWithDirect static = generateWorkerProgramWithDirectFamilies static M.empty;
   generateWorkerProgramWithDirectFamilies :: StaticBindings -> Map String ((,) Int Int) -> String -> [] ((,) Int XName) ->
     Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased ->
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr ->
     Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
   generateWorkerProgramWithDirectFamilies = generateWorkerProgramWithLint True;
   generateCoreLinted :: StaticBindings -> Map String ((,) Int Int) -> String -> [] ((,) Int XName) ->
     Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased ->
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr ->
     Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
   generateCoreLinted = generateWorkerProgramWithLint True;
   generateCoreLintedFacts :: WW.CodegenFacts -> StaticBindings -> Map String ((,) Int Int) -> String -> [] ((,) Int XName) ->
     Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased ->
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr ->
     Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
   generateCoreLintedFacts facts = generateWorkerProgramWithLintFacts facts True;
   generateWorkerProgramWithLint :: Bool -> StaticBindings -> Map String ((,) Int Int) -> String -> [] ((,) Int XName) ->
     Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased ->
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr ->
     Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
   generateWorkerProgramWithLint = generateWorkerProgramWithLintFacts WW.emptyCodegenFacts;
   mergeStrictFlags :: [] Bool -> [] Bool -> [] Bool;
@@ -170,7 +177,7 @@ module Bootstrap.LLVM.Codegen where {
     else if L.null left then right else left;
   generateWorkerProgramWithLintFacts :: WW.CodegenFacts -> Bool -> StaticBindings -> Map String ((,) Int Int) -> String -> [] ((,) Int XName) ->
     Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased ->
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr ->
     Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
   generateWorkerProgramWithLintFacts codegenFacts runLint static families directPrefix directExports chains aliases closed names cs plans term =
     let {
@@ -185,37 +192,18 @@ module Bootstrap.LLVM.Codegen where {
       exportIds = IS.fromList (L.map (\((,) _ n) -> O.nameId n) directExports);
       kernelIds = IS.fromList (L.map O.nameId (S.toList rawKs));
       protectedIds = IS.union excluded (IS.union kernelIds exportIds);
-      coreResult = Core.optimizeProgramErased runLint protectedIds IS.empty term
+      coreResult = Core.optimizeProgramCore runLint protectedIds term
     } in
     case coreResult of {
       Left lintErr -> Left lintErr;
-      Right prepared ->
+      Right coreTerm ->
         let {
-          usesCoreEntry =
-            case prepared of {
-              Core.ProgramErasedFast _ _ -> False;
-              Core.ProgramCoreFull _ -> True
-            };
-          termView =
-            case prepared of {
-              Core.ProgramErasedFast tv _ -> tv;
-              Core.ProgramCoreFull coreTerm -> Core.eraseJoinsForAnalysis coreTerm
-            };
-          coreBodies =
-            case prepared of {
-              Core.ProgramErasedFast _ bs -> bs;
-              Core.ProgramCoreFull coreTerm -> Core.collectCoreBodies coreTerm
-            };
-          fs = A.analyzeWithDirect excluded whnf families directDemands termView;
-          joinWorkers =
-            if IM.null coreBodies then S.empty
-            else S.fromList O.compareName
-              (L.map L.fst (L.filter (\((,) n _) -> IM.member (O.nameId n) coreBodies) (M.toList fs)));
-          ks = S.difference O.compareName (K.kernels fs) joinWorkers;
+          fs = A.analyzeWithDirect excluded whnf families directDemands coreTerm;
+          ks = K.kernels fs;
           kernelIdsAfter = IS.fromList (L.map O.nameId (S.toList ks));
           rawWwPlan0 = WW.planWorkerWrapperWithFacts codegenFacts cs families directDemands
-            whnf excluded kernelIdsAfter exportIds coreBodies fs termView;
-          wwPlan0 = demoteMixedTailSccWW fs ks coreBodies rawWwPlan0;
+            whnf excluded kernelIdsAfter exportIds fs coreTerm;
+          wwPlan0 = demoteMixedTailSccWW fs ks rawWwPlan0;
           wwGuaranteedStrict f spec =
             let {
               paramStrict =
@@ -238,35 +226,26 @@ module Bootstrap.LLVM.Codegen where {
             } in S.fromList O.compareName (L.append paramStrict capStrict);
           tightenWorkerStrict name f =
             let {
+              bodyHasJoin = IR.hasJoin (A.functionBody f);
               safeStrict =
                 case WW.lookupWorkerSpec wwPlan0 name of {
                   Just spec ->
                     if IS.member (O.nameId name) kernelIdsAfter || IS.member (O.nameId name) excluded
-                    then if IM.member (O.nameId name) coreBodies
+                    then if bodyHasJoin
                          then S.intersection O.compareName (A.strict f)
                                 (S.fromList O.compareName (D.wdOrderedPrefix (WW.wsDemand spec)))
                          else A.strict f
                     else S.intersection O.compareName (A.strict f) (wwGuaranteedStrict f spec);
                   Nothing ->
-                    if IM.member (O.nameId name) coreBodies then S.empty else A.strict f
-                };
-              safeBody =
-                case IM.lookup (O.nameId name) coreBodies of {
-                  Just coreBody -> Core.eraseJoinsConservative coreBody;
-                  Nothing -> A.functionBody f
+                    if bodyHasJoin then S.empty else A.strict f
                 }
-            } in A.WorkerFunction (A.parameters f) safeBody (A.captures f) safeStrict (A.entrySummary f);
+            } in A.WorkerFunction (A.parameters f) (A.functionBody f) (A.captures f) safeStrict (A.entrySummary f);
           soundStrictFs = M.mapWithKey tightenWorkerStrict fs;
-          strictFieldsView =
-            case prepared of {
-              Core.ProgramErasedFast tv _ -> tv;
-              Core.ProgramCoreFull coreTerm -> Core.eraseJoinsConservative coreTerm
-            };
           inferredFacts =
-            if closed then F.infer (M.map L.snd cs) soundStrictFs strictFieldsView
+            if closed then F.infer (M.map L.snd cs) soundStrictFs coreTerm
             else if S.null names then M.empty
             else M.filterWithKey (\name _ -> S.member compareString name names)
-              (F.infer (M.map L.snd cs) soundStrictFs strictFieldsView);
+              (F.infer (M.map L.snd cs) soundStrictFs coreTerm);
           wwPlan =
             if M.null inferredFacts
             then wwPlan0
@@ -277,13 +256,12 @@ module Bootstrap.LLVM.Codegen where {
                   (WW.cgfStrictWrappers codegenFacts)
                   (WW.cgfScalarHints codegenFacts);
               rawWwPlan = WW.planWorkerWrapperWithFacts effectiveFacts cs families directDemands
-                whnf excluded kernelIdsAfter exportIds coreBodies fs termView
-            } in demoteMixedTailSccWW fs ks coreBodies rawWwPlan;
+                whnf excluded kernelIdsAfter exportIds fs coreTerm
+            } in demoteMixedTailSccWW fs ks rawWwPlan;
           mergedFacts = M.unionWith compareString mergeStrictFlags
             (CF.factMap (WW.wwpFacts wwPlan)) inferredFacts;
-          baseScope = FunctionScope fs (A.lambdaFreeTable termView) Nothing;
-          withCoreScope = if IM.null coreBodies then baseScope else CoreBodyScope coreBodies baseScope;
-          withFamiliesScope = if M.null families then withCoreScope else FamilyScope families withCoreScope;
+          baseScope = FunctionScope fs (A.lambdaFreeTable coreTerm) Nothing;
+          withFamiliesScope = if M.null families then baseScope else FamilyScope families baseScope;
           scope = case static' of { NoStaticBindings -> withFamiliesScope; _ -> StaticScope static' withFamiliesScope };
           output =
             Output 0 (emptyInstructions "") "entry" [] [] (ConstructorLayout cs plans)
@@ -305,12 +283,7 @@ module Bootstrap.LLVM.Codegen where {
           directSyms = directWorkerSymbols planned canonical directPrefix directExports;
           initial = withCallbacks (workerSymbolsWithDirect canonical directSyms) planned;
           run = do {
-            entry <-
-              case prepared of {
-                Core.ProgramErasedFast _ _ -> callback [] Nothing termView;
-                Core.ProgramCoreFull coreTerm ->
-                  if usesCoreEntry then callbackCore [] Nothing coreTerm else callback [] Nothing termView
-              };
+            entry <- callback [] Nothing coreTerm;
             exported <- if eqString directPrefix "" || L.null directExports then cgPure []
               else emitDirectWorkerExports directPrefix directExports;
             cgPure ((,) entry exported)
@@ -426,7 +399,7 @@ module Bootstrap.LLVM.Codegen where {
                 (\((,) idx p) reg -> (,) p (CGBinding reg (IS.member idx strictSet)))
                 (L.zip (L.range 0 (arity - 1)) params) paramRegs)
             };
-            publicDefinition symbol formals (invoke scope name f (L.map XEVar params))
+            publicDefinition symbol formals (invoke scope name f (L.map IR.CVar params))
           };
           cgPure ((:) (DirectWorkerExport slot arity order) acc)
         }
@@ -545,13 +518,13 @@ module Bootstrap.LLVM.Codegen where {
        prefixOf "getelementptr inbounds (i8, ptr @mlf.closure.const." value ||
        prefixOf "getelementptr inbounds (i8, ptr @mlf.double.const." value ||
        (prefixOf "getelementptr inbounds (i8, ptr @mlf.bytes." value && suffixOf ".value, i64 8)" value)));
-  staticStringLiteral :: XErased -> Maybe String;
+  staticStringLiteral :: IR.CoreExpr -> Maybe String;
   staticStringLiteral expression = case expression of {
-    XEString text -> Just text;
+    IR.CString text -> Just text;
     -- OverloadedStrings lowers string literals to PTextFromChars (PTextToChars "...")
     -- which is semantically identical to the literal UTF-8 String (invalid scalars
     -- are already rejected by stringConstant/utf8).
-    XEApp (XEPrimitive PTextFromChars) (XEApp (XEPrimitive PTextToChars) (XEString text)) -> Just text;
+    IR.CApp (IR.CPrim PTextFromChars) (IR.CApp (IR.CPrim PTextToChars) (IR.CString text)) -> Just text;
     _ -> Nothing
   };
   addBinderCount :: IntMap Int -> XName -> IntMap Int;
@@ -559,16 +532,28 @@ module Bootstrap.LLVM.Codegen where {
     identity = O.nameId name;
     next = IM.findWithDefault 0 identity counts + 1
   } in seq next (IM.insert identity next counts);
-  collectBinderCounts :: IntMap Int -> XErased -> IntMap Int;
+  collectBinderCounts :: IntMap Int -> IR.CoreExpr -> IntMap Int;
   collectBinderCounts counts expression = seq counts (case expression of {
-    XEAbs name body -> collectBinderCounts (addBinderCount counts name) body;
-    XELet name rhs body -> collectBinderCounts (collectBinderCounts (addBinderCount counts name) rhs) body;
-    XELetRec bindings body -> let {
-      next = L.foldlStrict (\acc ((,) name rhs) -> collectBinderCounts (addBinderCount acc name) rhs) counts bindings
+    IR.CLam n _ body -> collectBinderCounts (addBinderCount counts n) body;
+    IR.CLet name _ rhs body -> collectBinderCounts (collectBinderCounts (addBinderCount counts name) rhs) body;
+    IR.CLetRec bindings body -> let {
+      next = L.foldlStrict (\acc ((,,) name _ rhs) -> collectBinderCounts (addBinderCount acc name) rhs) counts bindings
     } in collectBinderCounts next body;
-    XECase subject alternatives -> let {
+    IR.CJoin _ name params rhs body -> let {
+      withJoin = addBinderCount counts name;
+      withParams = L.foldlStrict (\m ((,) _ n) -> addBinderCount m n) withJoin params
+    } in collectBinderCounts (collectBinderCounts withParams rhs) body;
+    IR.CJoinRec _ bindings body -> let {
+      step acc ((,,) name params rhs) = let {
+        withJoin = addBinderCount acc name;
+        withParams = L.foldlStrict (\m ((,) _ n) -> addBinderCount m n) withJoin params
+      } in collectBinderCounts withParams rhs
+    } in collectBinderCounts (L.foldlStrict step counts bindings) body;
+    IR.CJump _ args -> L.foldlStrict collectBinderCounts counts args;
+    IR.CCase subject mb _ alternatives -> let {
       afterSubject = collectBinderCounts counts subject;
-      step acc (XErasedAlternative pattern body) = let {
+      afterMb = case mb of { Just n -> addBinderCount afterSubject n; Nothing -> afterSubject };
+      step acc (IR.CoreAlt pattern body) = let {
         withPat = case pattern of {
           XConstructorPattern _ fields ->
             L.foldlStrict (\m entry -> case entry of { Just n -> addBinderCount m n; Nothing -> m }) acc fields;
@@ -576,11 +561,11 @@ module Bootstrap.LLVM.Codegen where {
           XDefaultPattern Nothing -> acc
         }
       } in collectBinderCounts withPat body
-    } in L.foldlStrict step afterSubject alternatives;
-    XEApp f a -> collectBinderCounts (collectBinderCounts counts f) a;
+    } in L.foldlStrict step afterMb alternatives;
+    IR.CApp f a -> collectBinderCounts (collectBinderCounts counts f) a;
     _ -> counts
   });
-  topLevelStaticStrings :: IntSet -> XErased -> IntMap String;
+  topLevelStaticStrings :: IntSet -> IR.CoreExpr -> IntMap String;
   topLevelStaticStrings excluded expression = let {
     counts = collectBinderCounts IM.empty expression;
     admit acc name rhs = let { identity = O.nameId name } in
@@ -590,8 +575,8 @@ module Bootstrap.LLVM.Codegen where {
         Nothing -> acc
       };
     walk acc term = seq acc (case term of {
-      XELet name rhs body -> walk (admit acc name rhs) body;
-      XELetRec bindings body -> walk (L.foldlStrict (\m ((,) n r) -> admit m n r) acc bindings) body;
+      IR.CLet name _ rhs body -> walk (admit acc name rhs) body;
+      IR.CLetRec bindings body -> walk (L.foldlStrict (\m ((,,) n _ r) -> admit m n r) acc bindings) body;
       _ -> acc
     })
   } in walk IM.empty expression;
@@ -798,12 +783,12 @@ module Bootstrap.LLVM.Codegen where {
           (L.zip (L.range 0 (L.length names - 1)) names);
       cgPure (M.fromList O.compareName entries)
     };
-  callback :: [] XName -> Maybe XName -> XErased -> Build String;
+  callback :: [] XName -> Maybe XName -> IR.CoreExpr -> Build String;
   callback captures argument body = callbackWithClear False captures argument body;
   -- A compiled suspended expression owns its capture environment and runs once.
   -- Drop those slots after loading them, before entering its possibly long body.
   -- Reusable function and IO environments must keep their captures intact.
-  callbackWithClear :: Bool -> [] XName -> Maybe XName -> XErased -> Build String;
+  callbackWithClear :: Bool -> [] XName -> Maybe XName -> IR.CoreExpr -> Build String;
   callbackWithClear private captures argument body = do {
     state <- get;
     let { key = callbackKey state private captures argument body };
@@ -827,22 +812,26 @@ module Bootstrap.LLVM.Codegen where {
   -- flow facts; primitive inlining is the remaining variable emission mode.
   -- Bound workers/producer recipes and recursive groups are deliberately
   -- ineligible: their global analyses are indexed by original binder identity.
-  erasedHasWriteSTArray :: XErased -> Bool;
-  erasedHasWriteSTArray root =
+  coreHasWriteSTArray :: IR.CoreExpr -> Bool;
+  coreHasWriteSTArray root =
     let {
       go work =
         case work of {
           [] -> False;
           (:) expr rest ->
             case expr of {
-              XEPrimitive PWriteSTArray -> True;
-              XEAbs _ body -> go ((:) body rest);
-              XEApp f a -> go ((:) f ((:) a rest));
-              XELet _ rhs body -> go ((:) rhs ((:) body rest));
-              XELetRec defs body ->
-                go (L.foldr (\((,) _ rhs) w -> (:) rhs w) ((:) body rest) defs);
-              XECase scrut alts ->
-                go ((:) scrut (L.foldr (\(XErasedAlternative _ b) w -> (:) b w) rest alts));
+              IR.CPrim PWriteSTArray -> True;
+              IR.CLam _ _ body -> go ((:) body rest);
+              IR.CApp f a -> go ((:) f ((:) a rest));
+              IR.CLet _ _ rhs body -> go ((:) rhs ((:) body rest));
+              IR.CLetRec defs body ->
+                go (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+              IR.CJoin _ _ _ rhs body -> go ((:) rhs ((:) body rest));
+              IR.CJoinRec _ defs body ->
+                go (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+              IR.CJump _ args -> go (L.append args rest);
+              IR.CCase scrut _ _ alts ->
+                go ((:) scrut (L.foldr (\(IR.CoreAlt _ b) w -> (:) b w) rest alts));
               _ -> go rest
             }
         }
@@ -858,14 +847,14 @@ module Bootstrap.LLVM.Codegen where {
       Just (SH.HintSingleProd ctor arity) ->
         if includeWbHints then "p:" ++ ctor ++ ":" ++ showInt arity else "_"
     };
-  callbackKey :: Output -> Bool -> [] XName -> Maybe XName -> XErased -> Maybe ([] String);
+  callbackKey :: Output -> Bool -> [] XName -> Maybe XName -> IR.CoreExpr -> Maybe ([] String);
   callbackKey state private captured argument body =
     if O.remainingSize 128 body < 0 ||
        L.any (\name -> M.member O.compareName name (functions state)) captured
     then Nothing
     else do {
       let {
-        includeWbHints = erasedHasWriteSTArray body;
+        includeWbHints = coreHasWriteSTArray body;
         scope = M.fromList O.compareName
           (L.zip captured (L.range 0 (L.length captured - 1)))
       };
@@ -892,48 +881,55 @@ module Bootstrap.LLVM.Codegen where {
     Just slot -> ["local", showInt slot];
     Nothing -> ["global", showInt (O.nameId name)]
   };
-  callbackTerm :: Output -> Map XName Int -> XErased -> Maybe ([] String);
+  callbackTerm :: Output -> Map XName Int -> IR.CoreExpr -> Maybe ([] String);
   callbackTerm state scope expression =
-    callbackTermWith (erasedHasWriteSTArray expression) state scope expression;
-  callbackTermWith :: Bool -> Output -> Map XName Int -> XErased -> Maybe ([] String);
+    callbackTermWith (coreHasWriteSTArray expression) state scope expression;
+  callbackTermWith :: Bool -> Output -> Map XName Int -> IR.CoreExpr -> Maybe ([] String);
   callbackTermWith includeWbHints state scope expression = case expression of {
-    XEVar name -> case M.lookup O.compareName name (functions state) of {
+    IR.CVar name -> case M.lookup O.compareName name (functions state) of {
       Nothing -> Just (callbackVariable scope name);
       Just worker -> Just (L.append ["worker", showInt (O.nameId name), showInt (L.length (A.captures worker))]
         (L.concatMap (callbackVariable scope) (A.captures worker)))
     };
-    XEAbs name body -> do {
+    IR.CLam name _ body -> do {
       local <- callbackBind state scope name;
       fields <- callbackTermWith includeWbHints state local body;
       Just (L.append ["lambda", callbackHintTagFor includeWbHints state name] fields)
     };
-    XEApp function argument -> do {
+    IR.CApp function argument -> do {
       first <- callbackTermWith includeWbHints state scope function;
       second <- callbackTermWith includeWbHints state scope argument;
       Just ((:) "apply" (L.append first second))
     };
-    XELet name value body -> do {
+    IR.CLet name _ value body -> do {
       local <- callbackBind state scope name;
       first <- callbackTermWith includeWbHints state scope value;
       second <- callbackTermWith includeWbHints state local body;
       Just (L.append ["let", callbackHintTagFor includeWbHints state name] (L.append first second))
     };
-    XELetRec _ _ -> Nothing;
-    XEInt value -> Just ["integer", showInt value];
-    XEDouble value -> Just ["double", showInt (doubleToBits value)];
-    XEBool value -> Just ["boolean", if value then "true" else "false"];
-    XEString value -> Just ["string", value];
-    XEPrimitive primitive -> Just ["primitive", showInt (P.primitiveCode primitive)];
-    XEConstructor name -> Just ["constructor", name];
-    XEEvidenceHole _ -> Nothing;
-    XECase subject alternatives -> do {
-      first <- callbackTermWith includeWbHints state scope subject;
-      rest <- L.mapM (callbackAlternativeWith includeWbHints state scope) alternatives;
-      Just (L.append ["case", showInt (L.length alternatives)] (L.append first (L.concat rest)))
-    }
+    IR.CLetRec _ _ -> Nothing;
+    IR.CJoin _ _ _ _ _ -> Nothing;
+    IR.CJoinRec _ _ _ -> Nothing;
+    IR.CJump _ _ -> Nothing;
+    IR.CInt value -> Just ["integer", showInt value];
+    IR.CDouble value -> Just ["double", showInt (doubleToBits value)];
+    IR.CBool value -> Just ["boolean", if value then "true" else "false"];
+    IR.CString value -> Just ["string", value];
+    IR.CPrim primitive -> Just ["primitive", showInt (P.primitiveCode primitive)];
+    IR.CCon name -> Just ["constructor", name];
+    IR.CHole _ -> Nothing;
+    IR.CCase subject mb _ alternatives ->
+      case mb of {
+        Just _ -> Nothing;
+        Nothing -> do {
+          first <- callbackTermWith includeWbHints state scope subject;
+          rest <- L.mapM (callbackAlternativeWith includeWbHints state scope) alternatives;
+          Just (L.append ["case", showInt (L.length alternatives)] (L.append first (L.concat rest)))
+        }
+      }
   };
-  callbackAlternativeWith :: Bool -> Output -> Map XName Int -> XErasedAlternative -> Maybe ([] String);
-  callbackAlternativeWith includeWbHints state scope (XErasedAlternative pattern body) = do {
+  callbackAlternativeWith :: Bool -> Output -> Map XName Int -> IR.CoreAlt -> Maybe ([] String);
+  callbackAlternativeWith includeWbHints state scope (IR.CoreAlt pattern body) = do {
     let { names = case pattern of {
       XConstructorPattern _ fields -> fields;
       XDefaultPattern name -> [name]
@@ -950,9 +946,9 @@ module Bootstrap.LLVM.Codegen where {
     Just (L.append header (L.append
       (L.map (\optional -> case optional of { Nothing -> "ignored"; Just name -> "bound:" ++ callbackHintTagFor includeWbHints state name }) names) fields))
   };
-  callbackFresh :: Bool -> [] XName -> Maybe XName -> XErased -> Build String;
+  callbackFresh :: Bool -> [] XName -> Maybe XName -> IR.CoreExpr -> Build String;
   callbackFresh private captured argument body = case (,,) private argument body of {
-    (,,) False (Just supplied) (XEAbs _ _) -> do {
+    (,,) False (Just supplied) (IR.CLam _ _ _) -> do {
       state <- get;
       if closureChainsEnabled state then
         case extensionTail state captured supplied body of {
@@ -978,9 +974,9 @@ module Bootstrap.LLVM.Codegen where {
   useClosureChain width stages = stages >= 2 && (width >= 4 || (width /= 1 && stages >= 4));
   -- Each accepted lambda adds just its supplied argument to the child's
   -- complete ordered captures. Stop at the first change of layout.
-  extensionTail :: Output -> [] XName -> XName -> XErased -> (,,) ([] XName) XName XErased;
+  extensionTail :: Output -> [] XName -> XName -> IR.CoreExpr -> (,,) ([] XName) XName IR.CoreExpr;
   extensionTail state captures argument body = case body of {
-    XEAbs next inner -> let { fields = callbackNames state next inner } in
+    IR.CLam next _ inner -> let { fields = callbackNames state next inner } in
       if L.eqList O.eqName fields (L.snoc captures argument)
       then extensionTail state fields next inner
       else (,,) captures argument body;
@@ -1092,7 +1088,7 @@ module Bootstrap.LLVM.Codegen where {
               })
               saved (L.zip params paramRegs)
           };
-          prepared <- workerArguments scope f (L.map XEVar params);
+          prepared <- workerArguments scope f (L.map IR.CVar params);
           let { operands = L.map pointer (L.append (L.fst prepared) (L.snd prepared));
                 target = canonicalWorkerSymbol state name };
           -- One capture replaces %env in the worker's all-pointer signature.
@@ -1105,9 +1101,9 @@ module Bootstrap.LLVM.Codegen where {
       }
     }
   };
-  peelMultiLambda :: [] XName -> XErased -> (,) ([] XName) XErased;
+  peelMultiLambda :: [] XName -> IR.CoreExpr -> (,) ([] XName) IR.CoreExpr;
   peelMultiLambda acc expression = case expression of {
-    XEAbs param rest -> peelMultiLambda ((:) param acc) rest;
+    IR.CLam param _ rest -> peelMultiLambda ((:) param acc) rest;
     _ -> (,) (L.reverse acc) expression
   };
   distinctNames :: [] XName -> Bool;
@@ -1175,7 +1171,7 @@ module Bootstrap.LLVM.Codegen where {
       });
       cgPure sym
     };
-  multiLambdaPair :: [] XName -> [] XName -> XName -> XErased -> XErased -> Build ((,) String String);
+  multiLambdaPair :: [] XName -> [] XName -> XName -> IR.CoreExpr -> IR.CoreExpr -> Build ((,) String String);
   multiLambdaPair captures params firstParam firstBody inner = do {
     state <- get;
     let {
@@ -1303,15 +1299,15 @@ module Bootstrap.LLVM.Codegen where {
       cgPure name
     };
   -- =========================================================================
-  -- Pillar 3 M2 Unified Worker-Wrapper / Unboxed Double / Unboxed Prod / CPR
+  -- Pillar 3 M2/M2.5 Unified Worker-Wrapper / Unboxed Double / Unboxed Prod / CPR
   -- Lowering (replaces legacy Result.hs & LazyProducer.hs; supports CoreExpr
-  -- join points and XErased with private @mlf.result.<id> workers while
+  -- join points with private @mlf.result.<id> workers while
   -- keeping exportIds 100% ABI v9 boxed @_w_<slot>).
   -- =========================================================================
   wwSymbol :: XName -> String;
   wwSymbol name = "@mlf.result." ++ showInt (O.nameId name);
 
-  isLiveProdField :: (,,) Int D.FieldDemand Core.CoreRep -> Bool;
+  isLiveProdField :: (,,) Int D.FieldDemand IR.RuntimeRep -> Bool;
   isLiveProdField ((,,) _ fd _) =
     case fd of {
       D.FAbs -> False;
@@ -1420,9 +1416,10 @@ module Bootstrap.LLVM.Codegen where {
                   let { reg = "%p" ++ showInt idx ++ ".f" ++ showInt fIdx } in
                   (,) fIdx
                     (case fRep of {
-                      Core.RepF64 -> CGUnboxedDouble reg;
-                      Core.RepI64 -> CGUnboxedInt reg;
-                      Core.RepPtr -> CGWorkerArgument reg (isFieldStrictDemand fDem)
+                      IR.RepDouble -> CGUnboxedDouble reg;
+                      IR.RepInt -> CGUnboxedInt reg;
+                      IR.RepPtr -> CGWorkerArgument reg (isFieldStrictDemand fDem);
+                      IR.RepBool -> CGWorkerArgument reg (isFieldStrictDemand fDem)
                     })) live)
             } in M.insert O.compareName pName (CGUnboxedProd ctor fieldMap) acc;
           WW.ParamAbsent _ _ -> acc
@@ -1438,40 +1435,40 @@ module Bootstrap.LLVM.Codegen where {
       _ -> False
     };
 
-  coerceFieldBinding :: D.FieldDemand -> Core.CoreRep -> CGBinding -> Build CGBinding;
+  coerceFieldBinding :: D.FieldDemand -> IR.RuntimeRep -> CGBinding -> Build CGBinding;
   coerceFieldBinding fDem fRep binding =
     case fRep of {
-      Core.RepF64 ->
+      IR.RepDouble ->
         case binding of {
           CGUnboxedDouble _ -> cgPure binding;
           _ -> do { p <- forceBinding binding; d <- unboxDoublePtr p; cgPure (CGUnboxedDouble d) }
         };
-      Core.RepI64 ->
+      IR.RepInt ->
         case binding of {
           CGUnboxedInt _ -> cgPure binding;
           _ -> do { p <- forceBinding binding; i <- unboxInt64Ptr p; cgPure (CGUnboxedInt i) }
         };
-      Core.RepPtr ->
+      _ ->
         if isFieldStrictDemand fDem then do {
           p <- forceBinding binding;
           cgPure (CGBinding p True)
         } else cgPure binding
     };
 
-  evalProdFieldByRep :: Map XName CGBinding -> Core.CoreRep -> XErased -> Build CGBinding;
+  evalProdFieldByRep :: Map XName CGBinding -> IR.RuntimeRep -> IR.CoreExpr -> Build CGBinding;
   evalProdFieldByRep scope fRep cArg =
     case fRep of {
-      Core.RepF64 -> do { d <- evaluateDouble scope cArg; cgPure (CGUnboxedDouble d) };
-      Core.RepI64 -> do { p <- evaluate scope cArg; i <- unboxInt64Ptr p; cgPure (CGUnboxedInt i) };
-      Core.RepPtr -> do { p <- evaluate scope cArg; cgPure (CGBinding p True) }
+      IR.RepDouble -> do { d <- evaluateDouble scope cArg; cgPure (CGUnboxedDouble d) };
+      IR.RepInt -> do { p <- evaluate scope cArg; i <- unboxInt64Ptr p; cgPure (CGUnboxedInt i) };
+      _ -> do { p <- evaluate scope cArg; cgPure (CGBinding p True) }
     };
 
   -- Strictly preserve 3-phase product field evaluation semantics:
   --   Phase 1: declared strict (`!`) constructor fields left-to-right (including FAbs);
   --   Phase 2: consumer-demanded lazy fields in exact `fieldOrder`;
   --   Phase 3: remaining live FLazy fields suspended via `thunk`.
-  unpackProdFieldsFromArgs :: Map XName CGBinding -> [] ((,,) Int D.FieldDemand Core.CoreRep) ->
-                              [] Int -> [] Bool -> [] XErased -> Build (IntMap CGBinding);
+  unpackProdFieldsFromArgs :: Map XName CGBinding -> [] ((,,) Int D.FieldDemand IR.RuntimeRep) ->
+                              [] Int -> [] Bool -> [] IR.CoreExpr -> Build (IntMap CGBinding);
   unpackProdFieldsFromArgs scope fields fieldOrder strictBits cArgs =
     let {
       liveFields = L.filter isLiveProdField fields;
@@ -1507,18 +1504,22 @@ module Bootstrap.LLVM.Codegen where {
           Nothing -> cgPure acc;
           Just ((,) _ cArg) ->
             case fRep of {
-              Core.RepPtr ->
+              IR.RepDouble -> do {
+                b <- evalProdFieldByRep scope fRep cArg;
+                cgPure (IM.insert fIdx b acc)
+              };
+              IR.RepInt -> do {
+                b <- evalProdFieldByRep scope fRep cArg;
+                cgPure (IM.insert fIdx b acc)
+              };
+              _ ->
                 if isFieldStrictDemand fDem then do {
                   p <- evaluate scope cArg;
                   cgPure (IM.insert fIdx (CGBinding p True) acc)
                 } else do {
                   p <- thunk scope cArg;
                   cgPure (IM.insert fIdx (CGBinding p False) acc)
-                };
-              _ -> do {
-                b <- evalProdFieldByRep scope fRep cArg;
-                cgPure (IM.insert fIdx b acc)
-              }
+                }
             }
         }
     } in do {
@@ -1527,7 +1528,7 @@ module Bootstrap.LLVM.Codegen where {
       L.foldM phase3 m2 liveFields
     };
 
-  coerceUnpackedFieldMap :: [] ((,,) Int D.FieldDemand Core.CoreRep) -> [] Int ->
+  coerceUnpackedFieldMap :: [] ((,,) Int D.FieldDemand IR.RuntimeRep) -> [] Int ->
                             IntMap CGBinding -> Build (IntMap CGBinding);
   coerceUnpackedFieldMap fields fieldOrder rawMap =
     let {
@@ -1553,7 +1554,7 @@ module Bootstrap.LLVM.Codegen where {
       cgPure map2
     };
 
-  unpackProdFromHeapVal :: String -> [] ((,,) Int D.FieldDemand Core.CoreRep) -> [] Int ->
+  unpackProdFromHeapVal :: String -> [] ((,,) Int D.FieldDemand IR.RuntimeRep) -> [] Int ->
                            String -> Build (IntMap CGBinding);
   unpackProdFromHeapVal ctor fields fieldOrder val = do {
     state <- get;
@@ -1572,8 +1573,8 @@ module Bootstrap.LLVM.Codegen where {
     coerceUnpackedFieldMap fields fieldOrder rawMap
   };
 
-  unpackProdArg :: Map XName CGBinding -> String -> [] ((,,) Int D.FieldDemand Core.CoreRep) ->
-                   [] Int -> XErased -> Build (IntMap CGBinding);
+  unpackProdArg :: Map XName CGBinding -> String -> [] ((,,) Int D.FieldDemand IR.RuntimeRep) ->
+                   [] Int -> IR.CoreExpr -> Build (IntMap CGBinding);
   unpackProdArg scope ctor fields fieldOrder arg = do {
     state <- get;
     let {
@@ -1583,7 +1584,7 @@ module Bootstrap.LLVM.Codegen where {
       }
     };
     case arg of {
-      XEVar v ->
+      IR.CVar v ->
         case M.lookup O.compareName v scope of {
           Just (CGUnboxedProd ctor' existingMap) ->
             if eqString ctor ctor' then do {
@@ -1597,14 +1598,14 @@ module Bootstrap.LLVM.Codegen where {
           _ -> fromHeap
         };
       _ ->
-        case WW.matchStrictWrapperErased (strictWrappers state) arg of {
+        case WW.matchStrictWrapper (strictWrappers state) arg of {
           Just (WW.StrictCtorCall ctor' strictBits cArgs) ->
             if eqString ctor ctor' && L.length strictBits == L.length cArgs
             then unpackProdFieldsFromArgs scope fields fieldOrder strictBits cArgs
             else fromHeap;
           Nothing ->
             case O.applications arg of {
-              (,) (XEConstructor ctor') cArgs ->
+              (,) (IR.CCon ctor') cArgs ->
                 if eqString ctor ctor' then do {
                   (,) _ arity <- lookupConstructor ctor';
                   if L.length cArgs == arity
@@ -1617,24 +1618,24 @@ module Bootstrap.LLVM.Codegen where {
     }
   };
 
-  emitUnpackedProdOperands :: [] ((,,) Int D.FieldDemand Core.CoreRep) -> IntMap CGBinding -> Build ([] String);
+  emitUnpackedProdOperands :: [] ((,,) Int D.FieldDemand IR.RuntimeRep) -> IntMap CGBinding -> Build ([] String);
   emitUnpackedProdOperands fields fMap =
     L.mapM (\((,,) fIdx fDem fRep) ->
       case IM.lookup fIdx fMap of {
         Nothing -> failure "LLVM missing unpacked product field at call site";
         Just b ->
           case fRep of {
-            Core.RepF64 ->
+            IR.RepDouble ->
               case b of {
                 CGUnboxedDouble d -> cgPure (floatingArg d);
                 _ -> do { p <- forceBinding b; d <- unboxDoublePtr p; cgPure (floatingArg d) }
               };
-            Core.RepI64 ->
+            IR.RepInt ->
               case b of {
                 CGUnboxedInt i -> cgPure ("i64 " ++ i);
                 _ -> do { p <- forceBinding b; i <- unboxInt64Ptr p; cgPure ("i64 " ++ i) }
               };
-            Core.RepPtr ->
+            _ ->
               if isFieldStrictDemand fDem then do {
                 p <- forceBinding b;
                 cgPure (pointer p)
@@ -1646,7 +1647,7 @@ module Bootstrap.LLVM.Codegen where {
       }) (L.filter isLiveProdField fields);
 
   prepareWWArguments :: Map XName CGBinding -> A.WorkerFunction -> WW.WorkerSpec ->
-                        [] XErased -> Build ([] String);
+                        [] IR.CoreExpr -> Build ([] String);
   prepareWWArguments scope f spec args = do {
     let {
       paramMap = IM.fromList (L.zip (L.range 0 (L.length args - 1)) args);
@@ -1758,144 +1759,6 @@ module Bootstrap.LLVM.Codegen where {
     cgPure (L.append capOps (L.concat paramOps))
   };
 
-  prepareWWArgumentsCore :: Map XName CGBinding -> A.WorkerFunction -> WW.WorkerSpec ->
-                            [] Core.CoreExpr -> Build ([] String);
-  prepareWWArgumentsCore scope f spec args = do {
-    let {
-      paramMap = IM.fromList (L.zip (L.range 0 (L.length args - 1)) args);
-      specByIdx = IM.fromList (L.map (\pl -> (,) (paramLoweringIndex pl) pl) (WW.wsParams spec));
-      capByIdx = IM.fromList (L.zip (L.range 0 (L.length (A.captures f) - 1)) (A.captures f));
-      unpackCoreArg ctor fields fieldOrder arg =
-        if L.not (Core.hasJoin arg) then
-          case Core.toErasedMaybe arg of {
-            Just xe -> unpackProdArg scope ctor fields fieldOrder xe;
-            Nothing -> do { val <- evaluateCore scope arg; unpackProdFromHeapVal ctor fields fieldOrder val }
-          }
-        else do { val <- evaluateCore scope arg; unpackProdFromHeapVal ctor fields fieldOrder val };
-      runStep ((,) fCaps pParams) step =
-        case step of {
-          D.ForceCapture cIdx ->
-            case IM.lookup cIdx capByIdx of {
-              Nothing -> cgPure ((,) fCaps pParams);
-              Just capName -> do {
-                b <- lookupName scope capName;
-                v <- forceBinding b;
-                cgPure ((,) (M.insert O.compareName capName v fCaps) pParams)
-              }
-            };
-          D.ForceParam idx ->
-            case IM.lookup idx paramMap of {
-              Nothing -> cgPure ((,) fCaps pParams);
-              Just arg ->
-                case IM.lookup idx specByIdx of {
-                  Just (WW.ParamUnboxedDouble _ _) -> do {
-                    d <- evaluateDoubleCore scope arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGUnboxedDouble d) pParams))
-                  };
-                  Just (WW.ParamUnboxedProd _ _ ctor fields) -> do {
-                    fMap <- unpackCoreArg ctor fields [] arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGUnboxedProd ctor fMap) pParams))
-                  };
-                  _ -> do {
-                    v <- evaluateCore scope arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGBinding v True) pParams))
-                  }
-                }
-            };
-          D.UnpackParam idx _ _ fieldOrder ->
-            case IM.lookup idx paramMap of {
-              Nothing -> cgPure ((,) fCaps pParams);
-              Just arg ->
-                case IM.lookup idx specByIdx of {
-                  Just (WW.ParamUnboxedProd _ _ ctor fields) -> do {
-                    fMap <- unpackCoreArg ctor fields fieldOrder arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGUnboxedProd ctor fMap) pParams))
-                  };
-                  _ -> do {
-                    v <- evaluateCore scope arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGBinding v True) pParams))
-                  }
-                }
-            }
-        }
-    };
-    (,) forcedCaps preparedParams <- L.foldM runStep ((,) M.empty IM.empty) (WW.wsEvalOrder spec);
-    capOps <- L.mapM (\capName ->
-      case M.lookup O.compareName capName forcedCaps of {
-        Just v -> cgPure (pointer v);
-        Nothing -> do {
-          b <- lookupName scope capName;
-          v <- bindingOperand b;
-          cgPure (pointer v)
-        }
-      }) (A.captures f);
-    let {
-      emitParam pl =
-        case pl of {
-          WW.ParamAbsent _ _ -> cgPure [];
-          WW.ParamBoxedLazy idx _ ->
-            case IM.lookup idx preparedParams of {
-              Just b -> do { v <- bindingOperand b; cgPure [pointer v] };
-              Nothing ->
-                case IM.lookup idx paramMap of {
-                  Nothing -> failure "LLVM missing WW lazy core parameter";
-                  Just arg -> do { v <- thunkCore scope arg; cgPure [pointer v] }
-                }
-            };
-          WW.ParamBoxedStrict idx _ ->
-            case IM.lookup idx preparedParams of {
-              Just b -> do { v <- forceBinding b; cgPure [pointer v] };
-              Nothing ->
-                case IM.lookup idx paramMap of {
-                  Nothing -> failure "LLVM missing WW strict core parameter";
-                  Just arg -> do { v <- evaluateCore scope arg; cgPure [pointer v] }
-                }
-            };
-          WW.ParamUnboxedDouble idx _ ->
-            case IM.lookup idx preparedParams of {
-              Just (CGUnboxedDouble d) -> cgPure [floatingArg d];
-              Just b -> do { p <- forceBinding b; d <- unboxDoublePtr p; cgPure [floatingArg d] };
-              Nothing ->
-                case IM.lookup idx paramMap of {
-                  Nothing -> failure "LLVM missing WW double core parameter";
-                  Just arg -> do { d <- evaluateDoubleCore scope arg; cgPure [floatingArg d] }
-                }
-            };
-          WW.ParamUnboxedProd idx _ ctor fields -> do {
-            fMap <- case IM.lookup idx preparedParams of {
-              Just (CGUnboxedProd _ m) -> cgPure m;
-              _ ->
-                case IM.lookup idx paramMap of {
-                  Nothing -> failure "LLVM missing WW product core parameter";
-                  Just arg -> unpackCoreArg ctor fields [] arg
-                }
-            };
-            emitUnpackedProdOperands fields fMap
-          }
-        }
-    };
-    paramOps <- L.mapM emitParam (WW.wsParams spec);
-    cgPure (L.append capOps (L.concat paramOps))
-  };
-
-  invokeCoreWWTail :: (,) String ([] String) -> Map XName CGBinding -> XName -> A.WorkerFunction ->
-                      WW.WorkerSpec -> [] Core.CoreExpr -> Build ();
-  invokeCoreWWTail ((,) callerRetTy callerParamTypes) scope name f spec args = do {
-    symbol <- wwWorker name f spec;
-    operands <- prepareWWArgumentsCore scope f spec args;
-    let {
-      calleeRetTy = WW.cprLlvmType (WW.wsReturn spec);
-      calleeParamTypes = L.map L.fst (wwFormalParams f spec);
-      sameSig = eqString calleeRetTy callerRetTy &&
-        L.eqList eqString calleeParamTypes callerParamTypes &&
-        L.not (liveWorkerSlot scope)
-    };
-    value <- if sameSig
-      then mustTailTyped calleeRetTy symbol operands
-      else tailCallTyped calleeRetTy symbol operands;
-    retTyped calleeRetTy value
-  };
-
   wwWorker :: XName -> A.WorkerFunction -> WW.WorkerSpec -> Build String;
   wwWorker name f spec = do {
     let { symbol = wwSymbol name };
@@ -1911,27 +1774,17 @@ module Bootstrap.LLVM.Codegen where {
         scope = wwInitialScope f spec;
         callerSig = (,) retTy paramTypes
       };
-      state <- get;
       definitionBodyTyped retTy symbol formals
-        (case lookupCoreBody state (O.nameId name) of {
-          Just coreBody ->
-            case WW.wsReturn spec of {
-              WW.ReturnBoxed -> finishCoreWWBoxed callerSig scope coreBody;
-              WW.ReturnDouble -> finishDoubleCore (Just callerSig) (retTyped "double") scope coreBody;
-              retShape -> finishCprCore callerSig retShape scope coreBody
-            };
-          Nothing ->
-            case WW.wsReturn spec of {
-              WW.ReturnBoxed -> finishWWBoxed callerSig scope (A.functionBody f);
-              WW.ReturnDouble -> finishDoubleErased callerSig scope (A.functionBody f);
-              retShape -> finishCprErased callerSig retShape scope (A.functionBody f)
-            }
+        (case WW.wsReturn spec of {
+          WW.ReturnBoxed -> finishWWBoxed callerSig scope (A.functionBody f);
+          WW.ReturnDouble -> finishDouble (Just callerSig) (retTyped "double") scope (A.functionBody f);
+          retShape -> finishCpr callerSig retShape scope (A.functionBody f)
         })
     };
     cgPure symbol
   };
 
-  invokeWW :: Map XName CGBinding -> XName -> A.WorkerFunction -> WW.WorkerSpec -> [] XErased -> Build String;
+  invokeWW :: Map XName CGBinding -> XName -> A.WorkerFunction -> WW.WorkerSpec -> [] IR.CoreExpr -> Build String;
   invokeWW scope name f spec args = do {
     symbol <- wwWorker name f spec;
     operands <- prepareWWArguments scope f spec args;
@@ -1939,7 +1792,7 @@ module Bootstrap.LLVM.Codegen where {
   };
 
   invokeWWTail :: (,) String ([] String) -> Map XName CGBinding -> XName -> A.WorkerFunction ->
-                  WW.WorkerSpec -> [] XErased -> Build ();
+                  WW.WorkerSpec -> [] IR.CoreExpr -> Build ();
   invokeWWTail ((,) callerRetTy callerParamTypes) scope name f spec args = do {
     symbol <- wwWorker name f spec;
     operands <- prepareWWArguments scope f spec args;
@@ -1957,11 +1810,12 @@ module Bootstrap.LLVM.Codegen where {
   };
 
   -- Zero-load dispatch when scrutinizing a CGUnboxedProd variable.
-  dispatchUnboxedProdErased :: forall a. (Map XName CGBinding -> XErased -> Build a) ->
-                               Map XName CGBinding -> String -> IntMap CGBinding ->
-                               [] XErasedAlternative -> Build a;
-  dispatchUnboxedProdErased finishArm scope ctor fieldMap alts =
+  dispatchUnboxedProd :: forall a. (Map XName CGBinding -> IR.CoreExpr -> Build a) ->
+                         Map XName CGBinding -> String -> IntMap CGBinding ->
+                         Maybe XName -> [] IR.CoreAlt -> Build a;
+  dispatchUnboxedProd finishArm scope ctor fieldMap mb alts =
     let {
+      baseScope = bindOptional mb (CGUnboxedProd ctor fieldMap) scope;
       findAlt remaining =
         case remaining of {
           [] -> do {
@@ -1969,7 +1823,7 @@ module Bootstrap.LLVM.Codegen where {
             emit "  unreachable";
             failure ("LLVM no matching alternative for unpacked product " ++ ctor)
           };
-          (:) (XErasedAlternative pat body) rest ->
+          (:) (IR.CoreAlt pat body) rest ->
             case pat of {
               XConstructorPattern c fields ->
                 if eqString c ctor then do {
@@ -1985,45 +1839,6 @@ module Bootstrap.LLVM.Codegen where {
                             Just b -> cgPure (M.insert O.compareName n b acc)
                           }
                         else cgPure acc
-                    }) scope (L.zip (L.range 0 (L.length fields - 1)) fields);
-                  finishArm local body
-                } else findAlt rest;
-              XDefaultPattern optional ->
-                let { local = bindOptional optional (CGUnboxedProd ctor fieldMap) scope } in
-                finishArm local body
-            }
-        }
-    } in findAlt alts;
-
-  dispatchUnboxedProdCore :: forall a. (Map XName CGBinding -> Core.CoreExpr -> Build a) ->
-                             Map XName CGBinding -> String -> IntMap CGBinding ->
-                             Maybe XName -> [] Core.CoreAlt -> Build a;
-  dispatchUnboxedProdCore finishArm scope ctor fieldMap mb alts =
-    let {
-      baseScope = bindOptional mb (CGUnboxedProd ctor fieldMap) scope;
-      findAlt remaining =
-        case remaining of {
-          [] -> do {
-            emit "  call void @mlf_match_failure()";
-            emit "  unreachable";
-            failure ("LLVM no matching Core alternative for unpacked product " ++ ctor)
-          };
-          (:) (Core.CoreAlt pat body) rest ->
-            case pat of {
-              XConstructorPattern c fields ->
-                if eqString c ctor then do {
-                  fs <- gets functions;
-                  let { needed = A.neededFree fs (Core.freeCore body) };
-                  local <- L.foldM (\acc ((,) idx opt) ->
-                    case opt of {
-                      Nothing -> cgPure acc;
-                      Just n ->
-                        if S.member O.compareName n needed then
-                          case IM.lookup idx fieldMap of {
-                            Nothing -> failure ("LLVM unpacked product " ++ (ctor ++ " missing used Core field"));
-                            Just b -> cgPure (M.insert O.compareName n b acc)
-                          }
-                        else cgPure acc
                     }) baseScope (L.zip (L.range 0 (L.length fields - 1)) fields);
                   finishArm local body
                 } else findAlt rest;
@@ -2034,21 +1849,10 @@ module Bootstrap.LLVM.Codegen where {
         }
     } in findAlt alts;
 
-  lookupUnboxedProdErased :: Map XName CGBinding -> XErased -> Maybe ((,) String (IntMap CGBinding));
-  lookupUnboxedProdErased scope expr =
+  lookupUnboxedProd :: Map XName CGBinding -> IR.CoreExpr -> Maybe ((,) String (IntMap CGBinding));
+  lookupUnboxedProd scope expr =
     case expr of {
-      XEVar n ->
-        case M.lookup O.compareName n scope of {
-          Just (CGUnboxedProd ctor fMap) -> Just ((,) ctor fMap);
-          _ -> Nothing
-        };
-      _ -> Nothing
-    };
-
-  lookupUnboxedProdCore :: Map XName CGBinding -> Core.CoreExpr -> Maybe ((,) String (IntMap CGBinding));
-  lookupUnboxedProdCore scope expr =
-    case expr of {
-      Core.CVar n ->
+      IR.CVar n ->
         case M.lookup O.compareName n scope of {
           Just (CGUnboxedProd ctor fMap) -> Just ((,) ctor fMap);
           _ -> Nothing
@@ -2057,16 +1861,31 @@ module Bootstrap.LLVM.Codegen where {
     };
 
   -- Direct unboxed Double evaluation (zero @mlf_double allocation across arithmetic trees).
-  evaluateDouble :: Map XName CGBinding -> XErased -> Build String;
+  evaluateDouble :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   evaluateDouble scope expr =
-    case expr of {
-      XEDouble d -> cgPure (doubleLiteral d);
-      XEVar n ->
+    if hasTailJoin expr then do {
+      saved <- get;
+      (,,) exitId exitLbl exitReg <- allocateJoinExitTyped "double";
+      let {
+        jumpExit v = do {
+          predBlock <- gets block;
+          recordJoinIncoming exitId predBlock ((:) v []);
+          emit ("  br label %" ++ exitLbl)
+        }
+      };
+      finishDouble Nothing jumpExit scope expr;
+      modify (restoreBranchCaches saved);
+      label exitLbl;
+      emitJoinPhiPlaceholder exitId;
+      cgPure exitReg
+    } else case expr of {
+      IR.CDouble d -> cgPure (doubleLiteral d);
+      IR.CVar n ->
         case M.lookup O.compareName n scope of {
           Just (CGUnboxedDouble reg) -> cgPure reg;
           _ -> do { p <- evaluate scope expr; unboxDoublePtr p }
         };
-      XELet n rhs body -> do {
+      IR.CLet n _ rhs body -> do {
         state <- get;
         let { fs = functions state };
         if M.member O.compareName n fs then evaluateDouble scope body
@@ -2075,44 +1894,66 @@ module Bootstrap.LLVM.Codegen where {
           Nothing -> emitDemandedLet Nothing fs scope n rhs body (\_ s b -> evaluateDouble s b)
         }
       };
-      XELetRec bindings body -> do {
+      IR.CLetRec bindings body -> do {
         recursive <- recursiveBindings scope bindings body;
         evaluateDouble recursive body
       };
-      XECase scrutinee alternatives ->
-        case lookupUnboxedProdErased scope scrutinee of {
-          Just ((,) ctor fMap) -> dispatchUnboxedProdErased evaluateDouble scope ctor fMap alternatives;
-          Nothing -> do {
-            state <- get;
-            case matchCprCase state scrutinee alternatives of {
-              Just match -> evaluateScrutineeCprCase "double" evaluateDouble scope match alternatives;
-              Nothing -> evaluateCaseTyped "double" evaluateDouble scope scrutinee alternatives
-            }
-          }
-        };
-      _ ->
-        case O.applications expr of {
-          (,) (XEPrimitive PIfThenElse) [cond, yes, no] -> do {
-            c <- evaluate scope cond;
-            test <- result ("icmp eq ptr " ++ (c ++ (", " ++ immediate 6)));
-            choose "double" test (evaluateDouble scope yes) (evaluateDouble scope no)
-          };
-          (,) (XEPrimitive PSeq) [first, next] ->
+      IR.CCase scrutinee mb _ alternatives ->
+        case IR.isSeqCore expr of {
+          Just ((,) first next) ->
             case first of {
-              XEVar x ->
+              IR.CVar x ->
                 if isUnboxedVarBinding scope x then evaluateDouble scope next
                 else do {
                   v <- evaluate scope first;
-                  scope' <- markForcedErasedExpr first v scope;
+                  scope' <- markForcedExpr first v scope;
                   evaluateDouble scope' next
                 };
               _ -> do {
                 v <- evaluate scope first;
-                scope' <- markForcedErasedExpr first v scope;
+                scope' <- markForcedExpr first v scope;
                 evaluateDouble scope' next
               }
             };
-          (,) (XEPrimitive p) [a, b] ->
+          Nothing ->
+            case lookupUnboxedProd scope scrutinee of {
+              Just ((,) ctor fMap) -> dispatchUnboxedProd evaluateDouble scope ctor fMap mb alternatives;
+              Nothing -> do {
+                state <- get;
+                case mb of {
+                  Nothing ->
+                    case matchCprCase state scrutinee alternatives of {
+                      Just match -> evaluateScrutineeCprCase "double" evaluateDouble scope match alternatives;
+                      Nothing -> evaluateCaseTyped "double" evaluateDouble scope scrutinee Nothing alternatives
+                    };
+                  Just _ -> evaluateCaseTyped "double" evaluateDouble scope scrutinee mb alternatives
+                }
+              }
+            }
+        };
+      _ ->
+        case O.applications expr of {
+          (,) (IR.CPrim PIfThenElse) [cond, yes, no] -> do {
+            c <- evaluate scope cond;
+            test <- result ("icmp eq ptr " ++ (c ++ (", " ++ immediate 6)));
+            choose "double" test (evaluateDouble scope yes) (evaluateDouble scope no)
+          };
+          (,) (IR.CPrim PSeq) [first, next] ->
+            case first of {
+              IR.CVar x ->
+                if isUnboxedVarBinding scope x then evaluateDouble scope next
+                else do {
+                  v <- evaluate scope first;
+                  scope' <- markForcedExpr first v scope;
+                  evaluateDouble scope' next
+                };
+              _ -> do {
+                v <- evaluate scope first;
+                scope' <- markForcedExpr first v scope;
+                evaluateDouble scope' next
+              }
+            };
+          (,) (IR.CPrim p) [a, b] ->
             case p of {
               PAddDouble -> do { x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y };
               PSubDouble -> do { x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y };
@@ -2120,15 +1961,15 @@ module Bootstrap.LLVM.Codegen where {
               PDivDouble -> do { x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y };
               _ -> do { val <- evaluate scope expr; unboxDoublePtr val }
             };
-          (,) (XEPrimitive PSqrtDouble) [a] -> do {
+          (,) (IR.CPrim PSqrtDouble) [a] -> do {
             x <- evaluateDouble scope a;
             result ("call double @llvm.sqrt.f64(double " ++ (x ++ ")"))
           };
-          (,) (XEPrimitive PIntToDouble) [a] -> do {
+          (,) (IR.CPrim PIntToDouble) [a] -> do {
             x <- evaluate scope a;
             intToDoubleUnboxed x
           };
-          (,) (XEVar callee) args -> do {
+          (,) (IR.CVar callee) args -> do {
             state <- get;
             case M.lookup O.compareName callee (functions state) of {
               Just f ->
@@ -2149,134 +1990,23 @@ module Bootstrap.LLVM.Codegen where {
         }
     };
 
-  evaluateDoubleCore :: Map XName CGBinding -> Core.CoreExpr -> Build String;
-  evaluateDoubleCore scope expr =
-    if L.not (Core.hasJoin expr) then
-      case Core.toErasedMaybe expr of {
-        Just xe -> evaluateDouble scope xe;
-        Nothing -> do { p <- evaluateCore scope expr; unboxDoublePtr p }
-      }
-    else do {
-      saved <- get;
-      (,,) exitId exitLbl exitReg <- allocateJoinExitTyped "double";
-      let {
-        jumpExit v = do {
-          predBlock <- gets block;
-          recordJoinIncoming exitId predBlock ((:) v []);
-          emit ("  br label %" ++ exitLbl)
-        }
-      };
-      finishDoubleCore Nothing jumpExit scope expr;
-      modify (restoreBranchCaches saved);
-      label exitLbl;
-      emitJoinPhiPlaceholder exitId;
-      cgPure exitReg
-    };
-
-  isErasedReturnAlias :: XName -> XErased -> Bool;
-  isErasedReturnAlias n body =
-    case body of {
-      XEVar r -> O.eqName n r;
-      _ -> False
-    };
-
-  isCoreReturnAlias :: XName -> Core.CoreExpr -> Bool;
+  isCoreReturnAlias :: XName -> IR.CoreExpr -> Bool;
   isCoreReturnAlias n body =
     case body of {
-      Core.CVar r -> O.eqName n r;
+      IR.CVar r -> O.eqName n r;
       _ -> False
     };
 
-  finishDoubleErased :: (,) String ([] String) -> Map XName CGBinding -> XErased -> Build ();
-  finishDoubleErased callerSig = finishDoubleErasedWithDemands callerSig Nothing;
+  finishDouble :: Maybe ((,) String ([] String)) -> (String -> Build ()) ->
+                  Map XName CGBinding -> IR.CoreExpr -> Build ();
+  finishDouble mSig cont = finishDoubleWithDemands mSig cont Nothing;
 
-  finishDoubleErasedWithDemands :: (,) String ([] String) -> Maybe A.LetDemands ->
-                                   Map XName CGBinding -> XErased -> Build ();
-  finishDoubleErasedWithDemands callerSig demands scope expr =
-    let { finish = finishDoubleErased callerSig } in
+  finishDoubleWithDemands :: Maybe ((,) String ([] String)) -> (String -> Build ()) -> Maybe A.LetDemands ->
+                             Map XName CGBinding -> IR.CoreExpr -> Build ();
+  finishDoubleWithDemands mSig cont demands scope expr =
+    let { finish = finishDouble mSig cont } in
     case expr of {
-      XELet n rhs body -> do {
-        state <- get;
-        let { fs = functions state };
-        if M.member O.compareName n fs then finish scope body
-        else if isErasedReturnAlias n body then finish scope rhs
-        else case matchLetCprCase state n rhs body of {
-          Just match -> finishLetCprCase finish scope match;
-          Nothing -> emitDemandedLet demands fs scope n rhs body (finishDoubleErasedWithDemands callerSig)
-        }
-      };
-      XELetRec bindings body -> do {
-        recursive <- recursiveBindings scope bindings body;
-        finish recursive body
-      };
-      XECase scrutinee alternatives ->
-        case lookupUnboxedProdErased scope scrutinee of {
-          Just ((,) ctor fMap) -> dispatchUnboxedProdErased finish scope ctor fMap alternatives;
-          Nothing -> do {
-            state <- get;
-            case matchCprCase state scrutinee alternatives of {
-              Just match -> finishScrutineeCprCase finish scope match alternatives;
-              Nothing -> finishCase finish scope scrutinee alternatives
-            }
-          }
-        };
-      _ ->
-        case O.applications expr of {
-          (,) (XEPrimitive PIfThenElse) [cond, yes, no] -> do {
-            c <- evaluate scope cond;
-            test <- result ("icmp eq ptr " ++ (c ++ (", " ++ immediate 6)));
-            finishChoice test (finish scope yes) (finish scope no)
-          };
-          (,) (XEPrimitive PSeq) [first, next] ->
-            case first of {
-              XEVar x ->
-                if isUnboxedVarBinding scope x then finish scope next
-                else do {
-                  v <- evaluate scope first;
-                  scope' <- markForcedErasedExpr first v scope;
-                  finish scope' next
-                };
-              _ -> do {
-                v <- evaluate scope first;
-                scope' <- markForcedErasedExpr first v scope;
-                finish scope' next
-              }
-            };
-          (,) (XEVar callee) args -> do {
-            state <- get;
-            case M.lookup O.compareName callee (functions state) of {
-              Just f ->
-                if L.length args == L.length (A.parameters f) then
-                  case WW.lookupWorkerSpec (workerWrapperPlan state) callee of {
-                    Just spec ->
-                      case WW.wsReturn spec of {
-                        WW.ReturnDouble -> invokeWWTail callerSig scope callee f spec args;
-                        _ -> do { d <- evaluateDouble scope expr; retTyped "double" d }
-                      };
-                    Nothing -> do { d <- evaluateDouble scope expr; retTyped "double" d }
-                  }
-                else do { d <- evaluateDouble scope expr; retTyped "double" d };
-              Nothing -> do { d <- evaluateDouble scope expr; retTyped "double" d }
-            }
-          };
-          _ -> do { d <- evaluateDouble scope expr; retTyped "double" d }
-        }
-    };
-
-  finishDoubleCore :: Maybe ((,) String ([] String)) -> (String -> Build ()) ->
-                      Map XName CGBinding -> Core.CoreExpr -> Build ();
-  finishDoubleCore mSig cont scope expr =
-    if L.not (Core.hasJoin expr) then
-      case Core.toErasedMaybe expr of {
-        Just xe ->
-          case mSig of {
-            Just callerSig -> finishDoubleErased callerSig scope xe;
-            Nothing -> do { d <- evaluateDouble scope xe; cont d }
-          };
-        Nothing -> do { d <- evaluateDoubleCore scope expr; cont d }
-      }
-    else case expr of {
-      Core.CJoin Core.JoinPure j params rhs body -> do {
+      IR.CJoin IR.JoinPure j params rhs body -> do {
         saved <- get;
         jLbl <- fresh "join.";
         pRegs <- L.mapM (\_ -> fresh "%jp.") params;
@@ -2287,17 +2017,17 @@ module Bootstrap.LLVM.Codegen where {
           strictSet = IS.fromList sOrder
         };
         registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
-        finishDoubleCore mSig cont scope body;
+        finish scope body;
         cnt <- joinIncomingCount (O.nameId j);
         if cnt > 0 then do {
           modify (restoreBranchCaches saved);
           label jLbl;
           if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
           let { rhsScope = bindJoinParamsTyped scope params pRegs strictSet };
-          finishDoubleCore mSig cont rhsScope rhs
+          finish rhsScope rhs
         } else cgPure ()
       };
-      Core.CJoinRec Core.JoinPure defs body -> do {
+      IR.CJoinRec IR.JoinPure defs body -> do {
         saved <- get;
         plans <- L.mapM (\((,,) j params rhs) -> do {
           jLbl <- fresh "joinrec.";
@@ -2310,159 +2040,233 @@ module Bootstrap.LLVM.Codegen where {
           registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
           cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
         }) defs;
-        finishDoubleCore mSig cont scope body;
+        finish scope body;
         L.mapM_ (\((,,,,) j params rhs jLbl ((,) pRegs sOrder)) -> do {
           modify (restoreBranchCaches saved);
           loopLabel jLbl;
           if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
           let { rhsScope = bindJoinParamsTyped scope params pRegs (IS.fromList sOrder) };
-          finishDoubleCore mSig cont rhsScope rhs
+          finish rhsScope rhs
         }) plans
       };
-      Core.CJump j args -> emitCoreJump scope j args;
-      Core.CLet n rhs body -> do {
-        state <- get;
-        let { fs = functions state };
-        if M.member O.compareName n fs then finishDoubleCore mSig cont scope body
-        else if isCoreReturnAlias n body then finishDoubleCore mSig cont scope rhs
-        else case matchLetCprCoreCase state n rhs body of {
-          Just ((,,,,) callee calleeF spec cArgs alts) ->
-            finishCprCoreCase (finishDoubleCore mSig cont) scope callee calleeF spec cArgs alts;
-          Nothing -> do {
-            let {
-              demands = resolveCoreLetDemands state fs Nothing body;
-              isFactory = isCrateFactoryCore state rhs
-            };
-            case demands of {
-              A.LetDemands entry _ -> do {
-                known <- gets forcedValues;
-                let { strict = isFactory || nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
-                val <- if strict then evaluateCore scope rhs else thunkCore scope rhs;
-                let { ready = strict || isStaticConstantOperand val };
-                finishDoubleCore mSig cont (M.insert O.compareName n (CGBinding val ready) scope) body
-              }
-            }
-          }
-        }
-      };
-      Core.CLetRec defs body -> do {
-        recursive <- recursiveBindingsCore scope defs body;
-        finishDoubleCore mSig cont recursive body
-      };
-      Core.CCase scrut mb alts ->
-        case Core.isSeqCase expr of {
-          Just ((,) first second) ->
-            case first of {
-              Core.CVar x ->
-                if isUnboxedVarBinding scope x then finishDoubleCore mSig cont scope second
-                else do {
-                  v <- evaluateCore scope first;
-                  scope' <- markForcedCoreExpr first v scope;
-                  finishDoubleCore mSig cont scope' second
-                };
-              _ -> do {
-                v <- evaluateCore scope first;
-                scope' <- markForcedCoreExpr first v scope;
-                finishDoubleCore mSig cont scope' second
-              }
-            };
-          Nothing ->
-            case lookupUnboxedProdCore scope scrut of {
-              Just ((,) ctor fMap) -> dispatchUnboxedProdCore (finishDoubleCore mSig cont) scope ctor fMap mb alts;
-              Nothing -> finishCoreCase (finishDoubleCore mSig cont) scope scrut mb alts
-            }
-        };
-      Core.CApp (Core.CPrim PIfThenElse) [cond, yes, no] -> do {
-        v <- evaluateCore scope cond;
-        test <- result ("icmp eq ptr " ++ (v ++ (", " ++ immediate 6)));
-        finishChoice test (finishDoubleCore mSig cont scope yes) (finishDoubleCore mSig cont scope no)
-      };
-      Core.CLit (Core.LitDouble d) -> cont (doubleLiteral d);
-      Core.CApp (Core.CVar callee) args ->
-        case mSig of {
-          Just callerSig -> do {
-            state <- get;
-            case M.lookup O.compareName callee (functions state) of {
-              Just f ->
-                if L.length args == L.length (A.parameters f) then
-                  case WW.lookupWorkerSpec (workerWrapperPlan state) callee of {
-                    Just spec ->
-                      case WW.wsReturn spec of {
-                        WW.ReturnDouble -> invokeCoreWWTail callerSig scope callee f spec args;
-                        _ -> do { p <- evaluateCore scope expr; d <- unboxDoublePtr p; cont d }
-                      };
-                    Nothing -> do { p <- evaluateCore scope expr; d <- unboxDoublePtr p; cont d }
-                  }
-                else do { p <- evaluateCore scope expr; d <- unboxDoublePtr p; cont d };
-              Nothing -> do { p <- evaluateCore scope expr; d <- unboxDoublePtr p; cont d }
-            }
-          };
-          Nothing -> do { p <- evaluateCore scope expr; d <- unboxDoublePtr p; cont d }
-        };
-      _ -> do {
-        p <- evaluateCore scope expr;
-        d <- unboxDoublePtr p;
-        cont d
-      }
-    };
-
-  -- Boxed-return unboxed-parameter $w worker lowering (ReturnBoxed with isUnboxedWorker == True).
-  finishWWBoxed :: (,) String ([] String) -> Map XName CGBinding -> XErased -> Build ();
-  finishWWBoxed callerSig = finishWWBoxedWithDemands callerSig Nothing;
-
-  finishWWBoxedWithDemands :: (,) String ([] String) -> Maybe A.LetDemands ->
-                              Map XName CGBinding -> XErased -> Build ();
-  finishWWBoxedWithDemands callerSig demands scope expr =
-    let { finish = finishWWBoxed callerSig } in
-    case expr of {
-      XELet n rhs body -> do {
+      IR.CJump j args -> emitCoreJump scope j args;
+      IR.CLet n _ rhs body -> do {
         state <- get;
         let { fs = functions state };
         if M.member O.compareName n fs then finish scope body
-        else if isErasedReturnAlias n body then finish scope rhs
+        else if isCoreReturnAlias n body then finish scope rhs
+        else case matchLetCprCase state n rhs body of {
+          Just match -> finishLetCprCase finish scope match;
+          Nothing -> emitDemandedLet demands fs scope n rhs body (finishDoubleWithDemands mSig cont)
+        }
+      };
+      IR.CLetRec bindings body -> do {
+        recursive <- recursiveBindings scope bindings body;
+        finish recursive body
+      };
+      IR.CCase scrutinee mb _ alternatives ->
+        case IR.isSeqCore expr of {
+          Just ((,) first next) ->
+            case first of {
+              IR.CVar x ->
+                if isUnboxedVarBinding scope x then finish scope next
+                else do {
+                  v <- evaluate scope first;
+                  scope' <- markForcedExpr first v scope;
+                  finish scope' next
+                };
+              _ -> do {
+                v <- evaluate scope first;
+                scope' <- markForcedExpr first v scope;
+                finish scope' next
+              }
+            };
+          Nothing ->
+            case lookupUnboxedProd scope scrutinee of {
+              Just ((,) ctor fMap) -> dispatchUnboxedProd finish scope ctor fMap mb alternatives;
+              Nothing -> do {
+                state <- get;
+                case mb of {
+                  Nothing ->
+                    case matchCprCase state scrutinee alternatives of {
+                      Just match -> finishScrutineeCprCase finish scope match alternatives;
+                      Nothing -> finishCase finish scope scrutinee Nothing alternatives
+                    };
+                  Just _ -> finishCase finish scope scrutinee mb alternatives
+                }
+              }
+            }
+        };
+      _ ->
+        case O.applications expr of {
+          (,) (IR.CPrim PIfThenElse) [cond, yes, no] -> do {
+            c <- evaluate scope cond;
+            test <- result ("icmp eq ptr " ++ (c ++ (", " ++ immediate 6)));
+            finishChoice test (finish scope yes) (finish scope no)
+          };
+          (,) (IR.CPrim PSeq) [first, next] ->
+            case first of {
+              IR.CVar x ->
+                if isUnboxedVarBinding scope x then finish scope next
+                else do {
+                  v <- evaluate scope first;
+                  scope' <- markForcedExpr first v scope;
+                  finish scope' next
+                };
+              _ -> do {
+                v <- evaluate scope first;
+                scope' <- markForcedExpr first v scope;
+                finish scope' next
+              }
+            };
+          (,) (IR.CVar callee) args ->
+            case mSig of {
+              Just callerSig -> do {
+                state <- get;
+                case M.lookup O.compareName callee (functions state) of {
+                  Just f ->
+                    if L.length args == L.length (A.parameters f) then
+                      case WW.lookupWorkerSpec (workerWrapperPlan state) callee of {
+                        Just spec ->
+                          case WW.wsReturn spec of {
+                            WW.ReturnDouble -> invokeWWTail callerSig scope callee f spec args;
+                            _ -> do { d <- evaluateDouble scope expr; cont d }
+                          };
+                        Nothing -> do { d <- evaluateDouble scope expr; cont d }
+                      }
+                    else do { d <- evaluateDouble scope expr; cont d };
+                  Nothing -> do { d <- evaluateDouble scope expr; cont d }
+                }
+              };
+              Nothing -> do { d <- evaluateDouble scope expr; cont d }
+            };
+          _ -> do { d <- evaluateDouble scope expr; cont d }
+        }
+    };
+
+  -- Boxed-return unboxed-parameter $w worker lowering (ReturnBoxed with isUnboxedWorker == True).
+  finishWWBoxed :: (,) String ([] String) -> Map XName CGBinding -> IR.CoreExpr -> Build ();
+  finishWWBoxed callerSig = finishWWBoxedWithDemands callerSig Nothing;
+
+  finishWWBoxedWithDemands :: (,) String ([] String) -> Maybe A.LetDemands ->
+                              Map XName CGBinding -> IR.CoreExpr -> Build ();
+  finishWWBoxedWithDemands callerSig demands scope expr =
+    let { finish = finishWWBoxed callerSig } in
+    case expr of {
+      IR.CJoin IR.JoinPure j params rhs body -> do {
+        saved <- get;
+        jLbl <- fresh "join.";
+        pRegs <- L.mapM (\_ -> fresh "%jp.") params;
+        let {
+          pNames = L.map L.snd params;
+          typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
+          sOrder = Core.joinStrictOrder pNames rhs;
+          strictSet = IS.fromList sOrder
+        };
+        registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
+        finish scope body;
+        cnt <- joinIncomingCount (O.nameId j);
+        if cnt > 0 then do {
+          modify (restoreBranchCaches saved);
+          label jLbl;
+          if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
+          let { rhsScope = bindJoinParamsTyped scope params pRegs strictSet };
+          finish rhsScope rhs
+        } else cgPure ()
+      };
+      IR.CJoinRec IR.JoinPure defs body -> do {
+        saved <- get;
+        plans <- L.mapM (\((,,) j params rhs) -> do {
+          jLbl <- fresh "joinrec.";
+          pRegs <- L.mapM (\_ -> fresh "%jp.") params;
+          let {
+            pNames = L.map L.snd params;
+            typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
+            sOrder = Core.joinStrictOrder pNames rhs
+          };
+          registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
+          cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
+        }) defs;
+        finish scope body;
+        L.mapM_ (\((,,,,) j params rhs jLbl ((,) pRegs sOrder)) -> do {
+          modify (restoreBranchCaches saved);
+          loopLabel jLbl;
+          if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
+          let { rhsScope = bindJoinParamsTyped scope params pRegs (IS.fromList sOrder) };
+          finish rhsScope rhs
+        }) plans
+      };
+      IR.CJump j args -> emitCoreJump scope j args;
+      IR.CLet n _ rhs body -> do {
+        state <- get;
+        let { fs = functions state };
+        if M.member O.compareName n fs then finish scope body
+        else if isCoreReturnAlias n body then finish scope rhs
         else case matchLetCprCase state n rhs body of {
           Just match -> finishLetCprCase finish scope match;
           Nothing -> emitDemandedLet demands fs scope n rhs body (finishWWBoxedWithDemands callerSig)
         }
       };
-      XELetRec bindings body -> do {
+      IR.CLetRec bindings body -> do {
         recursive <- recursiveBindings scope bindings body;
         finish recursive body
       };
-      XECase scrutinee alternatives ->
-        case lookupUnboxedProdErased scope scrutinee of {
-          Just ((,) ctor fMap) -> dispatchUnboxedProdErased finish scope ctor fMap alternatives;
-          Nothing -> do {
-            state <- get;
-            case matchCprCase state scrutinee alternatives of {
-              Just match -> finishScrutineeCprCase finish scope match alternatives;
-              Nothing -> finishCase finish scope scrutinee alternatives
-            }
-          }
-        };
-      _ ->
-        case O.applications expr of {
-          (,) (XEPrimitive PIfThenElse) [cond, yes, no] -> do {
-            c <- evaluate scope cond;
-            test <- result ("icmp eq ptr " ++ (c ++ (", " ++ immediate 6)));
-            finishChoice test (finish scope yes) (finish scope no)
-          };
-          (,) (XEPrimitive PSeq) [first, next] ->
+      IR.CCase scrutinee mb _ alternatives ->
+        case IR.isSeqCore expr of {
+          Just ((,) first next) ->
             case first of {
-              XEVar x ->
+              IR.CVar x ->
                 if isUnboxedVarBinding scope x then finish scope next
                 else do {
                   v <- evaluate scope first;
-                  scope' <- markForcedErasedExpr first v scope;
+                  scope' <- markForcedExpr first v scope;
                   finish scope' next
                 };
               _ -> do {
                 v <- evaluate scope first;
-                scope' <- markForcedErasedExpr first v scope;
+                scope' <- markForcedExpr first v scope;
                 finish scope' next
               }
             };
-          (,) (XEVar callee) args -> do {
+          Nothing ->
+            case lookupUnboxedProd scope scrutinee of {
+              Just ((,) ctor fMap) -> dispatchUnboxedProd finish scope ctor fMap mb alternatives;
+              Nothing -> do {
+                state <- get;
+                case mb of {
+                  Nothing ->
+                    case matchCprCase state scrutinee alternatives of {
+                      Just match -> finishScrutineeCprCase finish scope match alternatives;
+                      Nothing -> finishCase finish scope scrutinee Nothing alternatives
+                    };
+                  Just _ -> finishCase finish scope scrutinee mb alternatives
+                }
+              }
+            }
+        };
+      _ ->
+        case O.applications expr of {
+          (,) (IR.CPrim PIfThenElse) [cond, yes, no] -> do {
+            c <- evaluate scope cond;
+            test <- result ("icmp eq ptr " ++ (c ++ (", " ++ immediate 6)));
+            finishChoice test (finish scope yes) (finish scope no)
+          };
+          (,) (IR.CPrim PSeq) [first, next] ->
+            case first of {
+              IR.CVar x ->
+                if isUnboxedVarBinding scope x then finish scope next
+                else do {
+                  v <- evaluate scope first;
+                  scope' <- markForcedExpr first v scope;
+                  finish scope' next
+                };
+              _ -> do {
+                v <- evaluate scope first;
+                scope' <- markForcedExpr first v scope;
+                finish scope' next
+              }
+            };
+          (,) (IR.CVar callee) args -> do {
             state <- get;
             case M.lookup O.compareName callee (functions state) of {
               Just f ->
@@ -2483,30 +2287,13 @@ module Bootstrap.LLVM.Codegen where {
         }
     };
 
-  finishCoreWWBoxed :: (,) String ([] String) -> Map XName CGBinding -> Core.CoreExpr -> Build ();
-  finishCoreWWBoxed callerSig scope expr =
-    if L.not (Core.hasJoin expr) then
-      case Core.toErasedMaybe expr of {
-        Just xe -> finishWWBoxed callerSig scope xe;
-        Nothing -> do { v <- evaluateCore scope expr; emit ("  ret ptr " ++ v) }
-      }
-    else finishCoreWith False Nothing (CoreTailWW callerSig) (\v -> emit ("  ret ptr " ++ v)) scope expr;
-
-  -- CPR packing helpers (ReturnProd2 with arbitrary CoreRep fields + ReturnSum1).
-  packCprProd2FieldErased :: Map XName CGBinding -> Bool -> (,) D.FieldCpr Core.CoreRep -> XErased -> Build String;
-  packCprProd2FieldErased scope isStrict ((,) _ rep) arg =
+  -- CPR packing helpers (ReturnProd2 with arbitrary RuntimeRep fields + ReturnSum1).
+  packCprProd2Field :: Map XName CGBinding -> Bool -> (,) D.FieldCpr IR.RuntimeRep -> IR.CoreExpr -> Build String;
+  packCprProd2Field scope isStrict ((,) _ rep) arg =
     case rep of {
-      Core.RepF64 -> evaluateDouble scope arg;
-      Core.RepI64 -> do { p <- evaluate scope arg; unboxInt64Ptr p };
-      Core.RepPtr -> if isStrict then evaluate scope arg else thunk scope arg
-    };
-
-  packCprProd2FieldCore :: Map XName CGBinding -> Bool -> (,) D.FieldCpr Core.CoreRep -> Core.CoreExpr -> Build String;
-  packCprProd2FieldCore scope isStrict ((,) _ rep) arg =
-    case rep of {
-      Core.RepF64 -> evaluateDoubleCore scope arg;
-      Core.RepI64 -> do { p <- evaluateCore scope arg; unboxInt64Ptr p };
-      Core.RepPtr -> if isStrict then evaluateCore scope arg else thunkCore scope arg
+      IR.RepDouble -> evaluateDouble scope arg;
+      IR.RepInt -> do { p <- evaluate scope arg; unboxInt64Ptr p };
+      _ -> if isStrict then evaluate scope arg else thunk scope arg
     };
 
   packBoxedIntoCpr :: WW.ReturnLowering -> String -> Build ();
@@ -2515,9 +2302,9 @@ module Bootstrap.LLVM.Codegen where {
       WW.ReturnProd2 _ [(,) _ r0] -> do {
         raw0 <- loadWhnfAt "ptr" val 16;
         v0 <- case r0 of {
-          Core.RepF64 -> do { f0 <- forceValue raw0; unboxDoublePtr f0 };
-          Core.RepI64 -> do { f0 <- forceValue raw0; unboxInt64Ptr f0 };
-          Core.RepPtr -> cgPure raw0
+          IR.RepDouble -> do { f0 <- forceValue raw0; unboxDoublePtr f0 };
+          IR.RepInt -> do { f0 <- forceValue raw0; unboxInt64Ptr f0 };
+          _ -> cgPure raw0
         };
         retTyped (Core.coreRepLlvmType r0) v0
       };
@@ -2525,14 +2312,14 @@ module Bootstrap.LLVM.Codegen where {
         raw0 <- loadWhnfAt "ptr" val 16;
         raw1 <- loadWhnfAt "ptr" val 24;
         v0 <- case r0 of {
-          Core.RepF64 -> do { f0 <- forceValue raw0; unboxDoublePtr f0 };
-          Core.RepI64 -> do { f0 <- forceValue raw0; unboxInt64Ptr f0 };
-          Core.RepPtr -> cgPure raw0
+          IR.RepDouble -> do { f0 <- forceValue raw0; unboxDoublePtr f0 };
+          IR.RepInt -> do { f0 <- forceValue raw0; unboxInt64Ptr f0 };
+          _ -> cgPure raw0
         };
         v1 <- case r1 of {
-          Core.RepF64 -> do { f1 <- forceValue raw1; unboxDoublePtr f1 };
-          Core.RepI64 -> do { f1 <- forceValue raw1; unboxInt64Ptr f1 };
-          Core.RepPtr -> cgPure raw1
+          IR.RepDouble -> do { f1 <- forceValue raw1; unboxDoublePtr f1 };
+          IR.RepInt -> do { f1 <- forceValue raw1; unboxInt64Ptr f1 };
+          _ -> cgPure raw1
         };
         packed <- cprPack2 (Core.coreRepLlvmType r0) v0 (Core.coreRepLlvmType r1) v1;
         retTyped (WW.cprLlvmType retShape) packed
@@ -2549,8 +2336,8 @@ module Bootstrap.LLVM.Codegen where {
       _ -> failure "LLVM invalid CPR return shape"
     };
 
-  emitCprCtorErased :: Map XName CGBinding -> WW.ReturnLowering -> String -> [] Bool -> [] XErased -> Build ();
-  emitCprCtorErased scope retShape ctor strictBits args = do {
+  emitCprCtor :: Map XName CGBinding -> WW.ReturnLowering -> String -> [] Bool -> [] IR.CoreExpr -> Build ();
+  emitCprCtor scope retShape ctor strictBits args = do {
     (,) tag arity <- lookupConstructor ctor;
     case retShape of {
       WW.ReturnSum1 _ ->
@@ -2570,7 +2357,7 @@ module Bootstrap.LLVM.Codegen where {
         if arity == 1 then case args of {
           [arg0] -> do {
             let { s0 = L.fromMaybe False (L.at 0 strictBits) };
-            v0 <- packCprProd2FieldErased scope s0 spec0 arg0;
+            v0 <- packCprProd2Field scope s0 spec0 arg0;
             retTyped (Core.coreRepLlvmType (L.snd spec0)) v0
           };
           _ -> failure "LLVM invalid CPR unary product constructor arity"
@@ -2579,55 +2366,14 @@ module Bootstrap.LLVM.Codegen where {
         if arity == 2 then case args of {
           [arg0, arg1] -> do {
             let { s0 = L.fromMaybe False (L.at 0 strictBits); s1 = L.fromMaybe False (L.at 1 strictBits) };
-            v0 <- packCprProd2FieldErased scope s0 spec0 arg0;
-            v1 <- packCprProd2FieldErased scope s1 spec1 arg1;
+            v0 <- packCprProd2Field scope s0 spec0 arg0;
+            v1 <- packCprProd2Field scope s1 spec1 arg1;
             packed <- cprPack2 (Core.coreRepLlvmType (L.snd spec0)) v0 (Core.coreRepLlvmType (L.snd spec1)) v1;
             retTyped (WW.cprLlvmType retShape) packed
           };
           _ -> failure "LLVM invalid CPR product constructor arity"
         } else failure "LLVM unsupported CPR product constructor arity";
       _ -> failure "LLVM invalid CPR return lowering"
-    }
-  };
-
-  emitCprCtorCore :: Map XName CGBinding -> WW.ReturnLowering -> String -> [] Bool -> [] Core.CoreExpr -> Build ();
-  emitCprCtorCore scope retShape ctor strictBits args = do {
-    (,) tag arity <- lookupConstructor ctor;
-    case retShape of {
-      WW.ReturnSum1 _ ->
-        if arity == 0 && L.null args then do {
-          packed <- cprPack2 "i64" (showInt tag) "ptr" "null";
-          retTyped "{ i64, ptr }" packed
-        } else if arity == 1 then case args of {
-          [field] -> do {
-            let { isStrict = L.fromMaybe False (L.at 0 strictBits) };
-            payload <- if isStrict then evaluateCore scope field else thunkCore scope field;
-            packed <- cprPack2 "i64" (showInt tag) "ptr" payload;
-            retTyped "{ i64, ptr }" packed
-          };
-          _ -> failure "LLVM invalid Core CPR unary sum constructor"
-        } else failure "LLVM unsupported Core CPR sum constructor arity";
-      WW.ReturnProd2 _ [spec0] ->
-        if arity == 1 then case args of {
-          [arg0] -> do {
-            let { s0 = L.fromMaybe False (L.at 0 strictBits) };
-            v0 <- packCprProd2FieldCore scope s0 spec0 arg0;
-            retTyped (Core.coreRepLlvmType (L.snd spec0)) v0
-          };
-          _ -> failure "LLVM invalid Core CPR unary product constructor arity"
-        } else failure "LLVM unsupported Core CPR unary product constructor arity";
-      WW.ReturnProd2 _ [spec0, spec1] ->
-        if arity == 2 then case args of {
-          [arg0, arg1] -> do {
-            let { s0 = L.fromMaybe False (L.at 0 strictBits); s1 = L.fromMaybe False (L.at 1 strictBits) };
-            v0 <- packCprProd2FieldCore scope s0 spec0 arg0;
-            v1 <- packCprProd2FieldCore scope s1 spec1 arg1;
-            packed <- cprPack2 (Core.coreRepLlvmType (L.snd spec0)) v0 (Core.coreRepLlvmType (L.snd spec1)) v1;
-            retTyped (WW.cprLlvmType retShape) packed
-          };
-          _ -> failure "LLVM invalid Core CPR product constructor arity"
-        } else failure "LLVM unsupported Core CPR product constructor arity";
-      _ -> failure "LLVM invalid Core CPR return lowering"
     }
   };
 
@@ -2639,69 +2385,135 @@ module Bootstrap.LLVM.Codegen where {
       _ -> False
     };
 
-  finishCprErased :: (,) String ([] String) -> WW.ReturnLowering -> Map XName CGBinding -> XErased -> Build ();
-  finishCprErased callerSig retShape = finishCprErasedWithDemands callerSig retShape Nothing;
+  finishCpr :: (,) String ([] String) -> WW.ReturnLowering -> Map XName CGBinding -> IR.CoreExpr -> Build ();
+  finishCpr callerSig retShape = finishCprWithDemands callerSig retShape Nothing;
 
-  finishCprErasedWithDemands :: (,) String ([] String) -> WW.ReturnLowering -> Maybe A.LetDemands ->
-                                Map XName CGBinding -> XErased -> Build ();
-  finishCprErasedWithDemands callerSig retShape demands scope expression =
-    let { finish = finishCprErased callerSig retShape } in
+  finishCprWithDemands :: (,) String ([] String) -> WW.ReturnLowering -> Maybe A.LetDemands ->
+                          Map XName CGBinding -> IR.CoreExpr -> Build ();
+  finishCprWithDemands callerSig retShape demands scope expression =
+    let { finish = finishCpr callerSig retShape } in
     case expression of {
-      XELet n rhs body -> do {
+      IR.CJoin IR.JoinPure j params rhs body -> do {
+        saved <- get;
+        jLbl <- fresh "join.";
+        pRegs <- L.mapM (\_ -> fresh "%jp.") params;
+        let {
+          pNames = L.map L.snd params;
+          typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
+          sOrder = Core.joinStrictOrder pNames rhs;
+          strictSet = IS.fromList sOrder
+        };
+        registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
+        finish scope body;
+        cnt <- joinIncomingCount (O.nameId j);
+        if cnt > 0 then do {
+          modify (restoreBranchCaches saved);
+          label jLbl;
+          if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
+          let { rhsScope = bindJoinParamsTyped scope params pRegs strictSet };
+          finish rhsScope rhs
+        } else cgPure ()
+      };
+      IR.CJoinRec IR.JoinPure defs body -> do {
+        saved <- get;
+        plans <- L.mapM (\((,,) j params rhs) -> do {
+          jLbl <- fresh "joinrec.";
+          pRegs <- L.mapM (\_ -> fresh "%jp.") params;
+          let {
+            pNames = L.map L.snd params;
+            typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
+            sOrder = Core.joinStrictOrder pNames rhs
+          };
+          registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
+          cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
+        }) defs;
+        finish scope body;
+        L.mapM_ (\((,,,,) j params rhs jLbl ((,) pRegs sOrder)) -> do {
+          modify (restoreBranchCaches saved);
+          loopLabel jLbl;
+          if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
+          let { rhsScope = bindJoinParamsTyped scope params pRegs (IS.fromList sOrder) };
+          finish rhsScope rhs
+        }) plans
+      };
+      IR.CJump j args -> emitCoreJump scope j args;
+      IR.CLet n _ rhs body -> do {
         state <- get;
         let { fs = functions state };
         if M.member O.compareName n fs then finish scope body
-        else if isErasedReturnAlias n body then finish scope rhs
+        else if isCoreReturnAlias n body then finish scope rhs
         else case matchLetCprCase state n rhs body of {
           Just match -> finishLetCprCase finish scope match;
-          Nothing -> emitDemandedLet demands fs scope n rhs body (finishCprErasedWithDemands callerSig retShape)
+          Nothing -> emitDemandedLet demands fs scope n rhs body (finishCprWithDemands callerSig retShape)
         }
       };
-      XELetRec bindings body -> do {
+      IR.CLetRec bindings body -> do {
         recursive <- recursiveBindings scope bindings body;
         finish recursive body
       };
-      XECase subject alternatives ->
-        case lookupUnboxedProdErased scope subject of {
-          Just ((,) ctor fMap) -> dispatchUnboxedProdErased finish scope ctor fMap alternatives;
-          Nothing -> do {
-            state <- get;
-            case matchCprCase state subject alternatives of {
-              Just match -> finishScrutineeCprCase finish scope match alternatives;
-              Nothing -> finishCase finish scope subject alternatives
+      IR.CCase subject mb _ alternatives ->
+        case IR.isSeqCore expression of {
+          Just ((,) first next) ->
+            case first of {
+              IR.CVar x ->
+                if isUnboxedVarBinding scope x then finish scope next
+                else do {
+                  v <- evaluate scope first;
+                  scope' <- markForcedExpr first v scope;
+                  finish scope' next
+                };
+              _ -> do {
+                v <- evaluate scope first;
+                scope' <- markForcedExpr first v scope;
+                finish scope' next
+              }
+            };
+          Nothing ->
+            case lookupUnboxedProd scope subject of {
+              Just ((,) ctor fMap) -> dispatchUnboxedProd finish scope ctor fMap mb alternatives;
+              Nothing -> do {
+                state <- get;
+                case mb of {
+                  Nothing ->
+                    case matchCprCase state subject alternatives of {
+                      Just match -> finishScrutineeCprCase finish scope match alternatives;
+                      Nothing -> finishCase finish scope subject Nothing alternatives
+                    };
+                  Just _ -> finishCase finish scope subject mb alternatives
+                }
+              }
             }
-          }
         };
       _ -> do {
         state <- get;
-        case WW.matchStrictWrapperErased (strictWrappers state) expression of {
+        case WW.matchStrictWrapper (strictWrappers state) expression of {
           Just (WW.StrictCtorCall ctor strictBits cArgs) ->
-            emitCprCtorErased scope retShape ctor strictBits cArgs;
+            emitCprCtor scope retShape ctor strictBits cArgs;
           Nothing ->
             case O.applications expression of {
-              (,) (XEConstructor c) args ->
-                emitCprCtorErased scope retShape c (L.replicate (L.length args) False) args;
-              (,) (XEPrimitive PIfThenElse) [condition, yes, no] -> do {
+              (,) (IR.CCon c) args ->
+                emitCprCtor scope retShape c (L.replicate (L.length args) False) args;
+              (,) (IR.CPrim PIfThenElse) [condition, yes, no] -> do {
                 value <- evaluate scope condition;
                 test <- result ("icmp eq ptr " ++ (value ++ (", " ++ immediate 6)));
                 finishChoice test (finish scope yes) (finish scope no)
               };
-              (,) (XEPrimitive PSeq) [first, next] ->
+              (,) (IR.CPrim PSeq) [first, next] ->
                 case first of {
-                  XEVar x ->
+                  IR.CVar x ->
                     if isUnboxedVarBinding scope x then finish scope next
                     else do {
                       v <- evaluate scope first;
-                      scope' <- markForcedErasedExpr first v scope;
+                      scope' <- markForcedExpr first v scope;
                       finish scope' next
                     };
                   _ -> do {
                     v <- evaluate scope first;
-                    scope' <- markForcedErasedExpr first v scope;
+                    scope' <- markForcedExpr first v scope;
                     finish scope' next
                   }
                 };
-              (,) (XEVar name) args ->
+              (,) (IR.CVar name) args ->
                 case M.lookup O.compareName name (functions state) of {
                   Just f ->
                     if L.length args == L.length (A.parameters f) then
@@ -2721,152 +2533,13 @@ module Bootstrap.LLVM.Codegen where {
       }
     };
 
-  finishCprCore :: (,) String ([] String) -> WW.ReturnLowering -> Map XName CGBinding -> Core.CoreExpr -> Build ();
-  finishCprCore callerSig retShape scope expr =
-    if L.not (Core.hasJoin expr) then
-      case Core.toErasedMaybe expr of {
-        Just xe -> finishCprErased callerSig retShape scope xe;
-        Nothing -> do { v <- evaluateCore scope expr; packBoxedIntoCpr retShape v }
-      }
-    else case expr of {
-      Core.CJoin Core.JoinPure j params rhs body -> do {
-        saved <- get;
-        jLbl <- fresh "join.";
-        pRegs <- L.mapM (\_ -> fresh "%jp.") params;
-        let {
-          pNames = L.map L.snd params;
-          typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
-          sOrder = Core.joinStrictOrder pNames rhs;
-          strictSet = IS.fromList sOrder
-        };
-        registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
-        finishCprCore callerSig retShape scope body;
-        cnt <- joinIncomingCount (O.nameId j);
-        if cnt > 0 then do {
-          modify (restoreBranchCaches saved);
-          label jLbl;
-          if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
-          let { rhsScope = bindJoinParamsTyped scope params pRegs strictSet };
-          finishCprCore callerSig retShape rhsScope rhs
-        } else cgPure ()
-      };
-      Core.CJoinRec Core.JoinPure defs body -> do {
-        saved <- get;
-        plans <- L.mapM (\((,,) j params rhs) -> do {
-          jLbl <- fresh "joinrec.";
-          pRegs <- L.mapM (\_ -> fresh "%jp.") params;
-          let {
-            pNames = L.map L.snd params;
-            typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
-            sOrder = Core.joinStrictOrder pNames rhs
-          };
-          registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
-          cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
-        }) defs;
-        finishCprCore callerSig retShape scope body;
-        L.mapM_ (\((,,,,) j params rhs jLbl ((,) pRegs sOrder)) -> do {
-          modify (restoreBranchCaches saved);
-          loopLabel jLbl;
-          if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
-          let { rhsScope = bindJoinParamsTyped scope params pRegs (IS.fromList sOrder) };
-          finishCprCore callerSig retShape rhsScope rhs
-        }) plans
-      };
-      Core.CJump j args -> emitCoreJump scope j args;
-      Core.CLet n rhs body -> do {
-        state <- get;
-        let { fs = functions state };
-        if M.member O.compareName n fs then finishCprCore callerSig retShape scope body
-        else if isCoreReturnAlias n body then finishCprCore callerSig retShape scope rhs
-        else case matchLetCprCoreCase state n rhs body of {
-          Just ((,,,,) callee calleeF spec cArgs alts) ->
-            finishCprCoreCase (finishCprCore callerSig retShape) scope callee calleeF spec cArgs alts;
-          Nothing -> do {
-            let {
-              demands = resolveCoreLetDemands state fs Nothing body;
-              isFactory = isCrateFactoryCore state rhs
-            };
-            case demands of {
-              A.LetDemands entry _ -> do {
-                known <- gets forcedValues;
-                let { strict = isFactory || nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
-                val <- if strict then evaluateCore scope rhs else thunkCore scope rhs;
-                let { ready = strict || isStaticConstantOperand val };
-                finishCprCore callerSig retShape (M.insert O.compareName n (CGBinding val ready) scope) body
-              }
-            }
-          }
-        }
-      };
-      Core.CLetRec defs body -> do {
-        recursive <- recursiveBindingsCore scope defs body;
-        finishCprCore callerSig retShape recursive body
-      };
-      Core.CCase scrut mb alts ->
-        case Core.isSeqCase expr of {
-          Just ((,) first second) ->
-            case first of {
-              Core.CVar x ->
-                if isUnboxedVarBinding scope x then finishCprCore callerSig retShape scope second
-                else do {
-                  v <- evaluateCore scope first;
-                  scope' <- markForcedCoreExpr first v scope;
-                  finishCprCore callerSig retShape scope' second
-                };
-              _ -> do {
-                v <- evaluateCore scope first;
-                scope' <- markForcedCoreExpr first v scope;
-                finishCprCore callerSig retShape scope' second
-              }
-            };
-          Nothing ->
-            case lookupUnboxedProdCore scope scrut of {
-              Just ((,) ctor fMap) -> dispatchUnboxedProdCore (finishCprCore callerSig retShape) scope ctor fMap mb alts;
-              Nothing -> finishCoreCase (finishCprCore callerSig retShape) scope scrut mb alts
-            }
-        };
-      Core.CApp (Core.CPrim PIfThenElse) [cond, yes, no] -> do {
-        v <- evaluateCore scope cond;
-        test <- result ("icmp eq ptr " ++ (v ++ (", " ++ immediate 6)));
-        finishChoice test (finishCprCore callerSig retShape scope yes) (finishCprCore callerSig retShape scope no)
-      };
-      _ -> do {
-        state <- get;
-        case WW.matchStrictWrapperCore (strictWrappers state) expr of {
-          Just (WW.StrictCtorCall ctor strictBits cArgs) ->
-            emitCprCtorCore scope retShape ctor strictBits cArgs;
-          Nothing ->
-            case expr of {
-              Core.CCon c -> emitCprCtorCore scope retShape c [] [];
-              Core.CApp (Core.CCon c) args ->
-                emitCprCtorCore scope retShape c (L.replicate (L.length args) False) args;
-              Core.CApp (Core.CVar callee) args ->
-                case M.lookup O.compareName callee (functions state) of {
-                  Just f ->
-                    if L.length args == L.length (A.parameters f) then
-                      case WW.lookupWorkerSpec (workerWrapperPlan state) callee of {
-                        Just calleeSpec ->
-                          if sameCprShape retShape (WW.wsReturn calleeSpec)
-                          then invokeCoreWWTail callerSig scope callee f calleeSpec args
-                          else do { v <- evaluateCore scope expr; packBoxedIntoCpr retShape v };
-                        Nothing -> do { v <- evaluateCore scope expr; packBoxedIntoCpr retShape v }
-                      }
-                    else do { v <- evaluateCore scope expr; packBoxedIntoCpr retShape v };
-                  Nothing -> do { v <- evaluateCore scope expr; packBoxedIntoCpr retShape v }
-                };
-              _ -> do { v <- evaluateCore scope expr; packBoxedIntoCpr retShape v }
-            }
-        }
-      }
-    };
-
   -- Self-contained consumer-side CPR wrapper peeling & non-hoisting sinking
   -- (replaces Bootstrap.LLVM.Result's WrapperFrame with zero external module).
   data CprWrapperFrame
-    = CprWrapperLet XName XErased XErased
-    | CprWrapperLetRec ([] ((,) XName XErased)) XErased
-    | CprWrapperSeq XErased
-    | CprWrapperCase XErased String ([] (Maybe XName)) XErased;
+    = CprWrapperLet XName IR.CoreExpr IR.CoreExpr
+    | CprWrapperLetRec ([] ((,,) XName IR.RuntimeRep IR.CoreExpr)) IR.CoreExpr
+    | CprWrapperSeq IR.CoreExpr
+    | CprWrapperCase IR.CoreExpr String ([] (Maybe XName)) IR.CoreExpr;
 
   cprPatternBinds :: XName -> XPattern -> Bool;
   cprPatternBinds target pat =
@@ -2880,36 +2553,53 @@ module Bootstrap.LLVM.Codegen where {
         L.any (\optional -> case optional of { Just n -> O.eqName target n; Nothing -> False }) fields
     };
 
-  cprOccursFree :: XName -> XErased -> Bool;
+  cprOccursFree :: XName -> IR.CoreExpr -> Bool;
   cprOccursFree target expr =
     case expr of {
-      XEVar n -> O.eqName target n;
-      XEAbs n body -> if O.eqName target n then False else cprOccursFree target body;
-      XEApp f a -> cprOccursFree target f || cprOccursFree target a;
-      XELet n rhs body ->
+      IR.CVar n -> O.eqName target n;
+      IR.CLam n _ body ->
+        if O.eqName target n then False
+        else cprOccursFree target body;
+      IR.CApp f a -> cprOccursFree target f || cprOccursFree target a;
+      IR.CLet n _ rhs body ->
         cprOccursFree target rhs || (if O.eqName target n then False else cprOccursFree target body);
-      XELetRec bindings body ->
-        if L.any (\e -> O.eqName target (L.fst e)) bindings then False
-        else L.any (\e -> cprOccursFree target (L.snd e)) bindings || cprOccursFree target body;
-      XECase scrutinee alts ->
-        cprOccursFree target scrutinee || cprOccursFreeInAlts target alts;
+      IR.CLetRec bindings body ->
+        if L.any (\((,,) n _ _) -> O.eqName target n) bindings then False
+        else L.any (\((,,) _ _ rhs) -> cprOccursFree target rhs) bindings || cprOccursFree target body;
+      IR.CJoin _ j params rhs body ->
+        let {
+          inRhs = if L.any (\((,) _ p) -> O.eqName target p) params then False else cprOccursFree target rhs;
+          inBody = if O.eqName target j then False else cprOccursFree target body
+        } in inRhs || inBody;
+      IR.CJoinRec _ defs body ->
+        if L.any (\((,,) j _ _) -> O.eqName target j) defs then False
+        else L.any (\((,,) _ params rhs) ->
+               if L.any (\((,) _ p) -> O.eqName target p) params then False else cprOccursFree target rhs) defs
+             || cprOccursFree target body;
+      IR.CJump j args -> O.eqName target j || L.any (cprOccursFree target) args;
+      IR.CCase scrutinee mb _ alts ->
+        cprOccursFree target scrutinee ||
+        (case mb of {
+          Just n -> if O.eqName target n then False else cprOccursFreeInAlts target alts;
+          Nothing -> cprOccursFreeInAlts target alts
+        });
       _ -> False
     };
 
-  cprOccursFreeInAlts :: XName -> [] XErasedAlternative -> Bool;
+  cprOccursFreeInAlts :: XName -> [] IR.CoreAlt -> Bool;
   cprOccursFreeInAlts target alts =
-    L.any (\(XErasedAlternative pat body) -> L.not (cprPatternBinds target pat) && cprOccursFree target body) alts;
+    L.any (\(IR.CoreAlt pat body) -> L.not (cprPatternBinds target pat) && cprOccursFree target body) alts;
 
-  cprMatchableAlts :: [] XErasedAlternative -> Bool;
+  cprMatchableAlts :: [] IR.CoreAlt -> Bool;
   cprMatchableAlts alts =
     case alts of {
-      (:) (XErasedAlternative (XConstructorPattern _ fields) _) [] ->
+      (:) (IR.CoreAlt (XConstructorPattern _ fields) _) [] ->
         L.length fields == 1 || L.length fields == 2;
-      (:) (XErasedAlternative (XConstructorPattern first firstFields) _)
-        ((:) (XErasedAlternative (XConstructorPattern second secondFields) _) []) ->
+      (:) (IR.CoreAlt (XConstructorPattern first firstFields) _)
+        ((:) (IR.CoreAlt (XConstructorPattern second secondFields) _) []) ->
         L.not (eqString first second) && L.length firstFields <= 1 && L.length secondFields <= 1;
-      (:) (XErasedAlternative (XConstructorPattern _ firstFields) _)
-        ((:) (XErasedAlternative (XDefaultPattern optional) defaultBody) []) ->
+      (:) (IR.CoreAlt (XConstructorPattern _ firstFields) _)
+        ((:) (IR.CoreAlt (XDefaultPattern optional) defaultBody) []) ->
         L.length firstFields <= 1 &&
         (case optional of {
           Nothing -> True;
@@ -2918,7 +2608,7 @@ module Bootstrap.LLVM.Codegen where {
       _ -> False
     };
 
-  cprPatternNoCapture :: XPattern -> [] XErasedAlternative -> Bool;
+  cprPatternNoCapture :: XPattern -> [] IR.CoreAlt -> Bool;
   cprPatternNoCapture pat alts =
     case pat of {
       XDefaultPattern optional ->
@@ -2930,65 +2620,94 @@ module Bootstrap.LLVM.Codegen where {
         L.all (\optional -> case optional of { Nothing -> True; Just n -> L.not (cprOccursFreeInAlts n alts) }) fields
     };
 
-  unwrapCprScrutinee :: [] XErasedAlternative -> XErased -> (,) ([] CprWrapperFrame) XErased;
+  unwrapCprScrutinee :: [] IR.CoreAlt -> IR.CoreExpr -> (,) ([] CprWrapperFrame) IR.CoreExpr;
   unwrapCprScrutinee outerAlts expr = unwrapCprScrutineeFuel 32 outerAlts expr [];
 
-  unwrapCprScrutineeFuel :: Int -> [] XErasedAlternative -> XErased -> [] CprWrapperFrame ->
-                            (,) ([] CprWrapperFrame) XErased;
+  unwrapCprScrutineeFuel :: Int -> [] IR.CoreAlt -> IR.CoreExpr -> [] CprWrapperFrame ->
+                            (,) ([] CprWrapperFrame) IR.CoreExpr;
   unwrapCprScrutineeFuel fuel outerAlts expr revFrames =
     if fuel <= 0 then (,) (L.reverse revFrames) expr
     else case expr of {
-      XELet n rhs body ->
+      IR.CLet n _ rhs body ->
         if L.null outerAlts || L.not (cprOccursFreeInAlts n outerAlts)
         then unwrapCprScrutineeFuel (fuel - 1) outerAlts body ((:) (CprWrapperLet n rhs body) revFrames)
         else (,) (L.reverse revFrames) expr;
-      XELetRec bindings body ->
-        if L.null outerAlts || L.all (\e -> L.not (cprOccursFreeInAlts (L.fst e) outerAlts)) bindings
+      IR.CLetRec bindings body ->
+        if L.null outerAlts || L.all (\((,,) n _ _) -> L.not (cprOccursFreeInAlts n outerAlts)) bindings
         then unwrapCprScrutineeFuel (fuel - 1) outerAlts body ((:) (CprWrapperLetRec bindings body) revFrames)
         else (,) (L.reverse revFrames) expr;
-      XEApp (XEApp (XEPrimitive PSeq) first) next ->
-        unwrapCprScrutineeFuel (fuel - 1) outerAlts next ((:) (CprWrapperSeq first) revFrames);
-      XECase inner [XErasedAlternative pat body] ->
-        case pat of {
-          XConstructorPattern c fields ->
-            if L.null outerAlts || cprPatternNoCapture pat outerAlts
-            then unwrapCprScrutineeFuel (fuel - 1) outerAlts body ((:) (CprWrapperCase inner c fields body) revFrames)
-            else (,) (L.reverse revFrames) expr;
-          _ -> (,) (L.reverse revFrames) expr
+      IR.CCase inner Nothing _ alts ->
+        case IR.isSeqCore expr of {
+          Just ((,) first next) ->
+            unwrapCprScrutineeFuel (fuel - 1) outerAlts next ((:) (CprWrapperSeq first) revFrames);
+          Nothing ->
+            case alts of {
+              [IR.CoreAlt pat body] ->
+                case pat of {
+                  XConstructorPattern c fields ->
+                    if L.null outerAlts || cprPatternNoCapture pat outerAlts
+                    then unwrapCprScrutineeFuel (fuel - 1) outerAlts body ((:) (CprWrapperCase inner c fields body) revFrames)
+                    else (,) (L.reverse revFrames) expr;
+                  _ -> (,) (L.reverse revFrames) expr
+                };
+              _ -> (,) (L.reverse revFrames) expr
+            }
         };
-      _ -> (,) (L.reverse revFrames) expr
+      _ ->
+        case O.applications expr of {
+          (,) (IR.CPrim PSeq) [first, next] ->
+            unwrapCprScrutineeFuel (fuel - 1) outerAlts next ((:) (CprWrapperSeq first) revFrames);
+          _ -> (,) (L.reverse revFrames) expr
+        }
     };
 
-  unwrapCprConsumerCase :: XName -> XErased -> Maybe ((,) ([] CprWrapperFrame) ([] XErasedAlternative));
+  unwrapCprConsumerCase :: XName -> IR.CoreExpr -> Maybe ((,) ([] CprWrapperFrame) ([] IR.CoreAlt));
   unwrapCprConsumerCase binder body = unwrapCprConsumerCaseFuel 32 binder body [];
 
-  unwrapCprConsumerCaseFuel :: Int -> XName -> XErased -> [] CprWrapperFrame ->
-                               Maybe ((,) ([] CprWrapperFrame) ([] XErasedAlternative));
+  unwrapCprConsumerCaseFuel :: Int -> XName -> IR.CoreExpr -> [] CprWrapperFrame ->
+                               Maybe ((,) ([] CprWrapperFrame) ([] IR.CoreAlt));
   unwrapCprConsumerCaseFuel fuel binder expr revFrames =
     case expr of {
-      XECase (XEVar subject) alts ->
+      IR.CCase (IR.CVar subject) Nothing _ alts ->
         if O.eqName binder subject && cprMatchableAlts alts && L.not (cprOccursFreeInAlts binder alts)
         then Just ((,) (L.reverse revFrames) alts)
-        else Nothing;
-      _ ->
-        if fuel <= 0 then Nothing
-        else case expr of {
-          XELet x rhs inner ->
-            if O.eqName binder x || cprOccursFree binder rhs then Nothing
-            else unwrapCprConsumerCaseFuel (fuel - 1) binder inner ((:) (CprWrapperLet x rhs inner) revFrames);
-          XELetRec bindings inner ->
-            if L.any (\e -> O.eqName binder (L.fst e) || cprOccursFree binder (L.snd e)) bindings then Nothing
-            else unwrapCprConsumerCaseFuel (fuel - 1) binder inner ((:) (CprWrapperLetRec bindings inner) revFrames);
-          XEApp (XEApp (XEPrimitive PSeq) first) inner ->
+        else unwrapCprConsumerCaseStep fuel binder expr revFrames;
+      _ -> unwrapCprConsumerCaseStep fuel binder expr revFrames
+    };
+
+  unwrapCprConsumerCaseStep :: Int -> XName -> IR.CoreExpr -> [] CprWrapperFrame ->
+                               Maybe ((,) ([] CprWrapperFrame) ([] IR.CoreAlt));
+  unwrapCprConsumerCaseStep fuel binder expr revFrames =
+    if fuel <= 0 then Nothing
+    else case expr of {
+      IR.CLet x _ rhs inner ->
+        if O.eqName binder x || cprOccursFree binder rhs then Nothing
+        else unwrapCprConsumerCaseFuel (fuel - 1) binder inner ((:) (CprWrapperLet x rhs inner) revFrames);
+      IR.CLetRec bindings inner ->
+        if L.any (\((,,) n _ rhs) -> O.eqName binder n || cprOccursFree binder rhs) bindings then Nothing
+        else unwrapCprConsumerCaseFuel (fuel - 1) binder inner ((:) (CprWrapperLetRec bindings inner) revFrames);
+      IR.CCase innerScrut Nothing _ alts ->
+        case IR.isSeqCore expr of {
+          Just ((,) first inner) ->
             if cprOccursFree binder first then Nothing
             else unwrapCprConsumerCaseFuel (fuel - 1) binder inner ((:) (CprWrapperSeq first) revFrames);
-          XECase innerScrut [XErasedAlternative pat inner] ->
-            case pat of {
-              XConstructorPattern c fields ->
-                if cprOccursFree binder innerScrut || cprPatternBinds binder pat then Nothing
-                else unwrapCprConsumerCaseFuel (fuel - 1) binder inner ((:) (CprWrapperCase innerScrut c fields inner) revFrames);
+          Nothing ->
+            case alts of {
+              [IR.CoreAlt pat inner] ->
+                case pat of {
+                  XConstructorPattern c fields ->
+                    if cprOccursFree binder innerScrut || cprPatternBinds binder pat then Nothing
+                    else unwrapCprConsumerCaseFuel (fuel - 1) binder inner ((:) (CprWrapperCase innerScrut c fields inner) revFrames);
+                  _ -> Nothing
+                };
               _ -> Nothing
-            };
+            }
+        };
+      _ ->
+        case O.applications expr of {
+          (,) (IR.CPrim PSeq) [first, inner] ->
+            if cprOccursFree binder first then Nothing
+            else unwrapCprConsumerCaseFuel (fuel - 1) binder inner ((:) (CprWrapperSeq first) revFrames);
           _ -> Nothing
         }
     };
@@ -3000,12 +2719,12 @@ module Bootstrap.LLVM.Codegen where {
       (:) ((,) k v) rest -> if eqString name k then Just v else lookupSumCtor name rest
     };
 
-  cprAlternativesMatch :: WW.ReturnLowering -> [] XErasedAlternative -> Bool;
+  cprAlternativesMatch :: WW.ReturnLowering -> [] IR.CoreAlt -> Bool;
   cprAlternativesMatch retShape alternatives =
     case retShape of {
       WW.ReturnProd2 ctor fieldSpecs ->
         case alternatives of {
-          (:) (XErasedAlternative (XConstructorPattern only fields) _) [] ->
+          (:) (IR.CoreAlt (XConstructorPattern only fields) _) [] ->
             eqString only ctor && L.length fields == L.length fieldSpecs &&
             (L.length fieldSpecs == 1 || L.length fieldSpecs == 2);
           _ -> False
@@ -3018,11 +2737,11 @@ module Bootstrap.LLVM.Codegen where {
               Nothing -> False
             }
         } in case alternatives of {
-          (:) (XErasedAlternative (XConstructorPattern first firstFields) _)
-            ((:) (XErasedAlternative (XConstructorPattern second secondFields) _) []) ->
+          (:) (IR.CoreAlt (XConstructorPattern first firstFields) _)
+            ((:) (IR.CoreAlt (XConstructorPattern second secondFields) _) []) ->
             L.not (eqString first second) && patMatches first firstFields && patMatches second secondFields;
-          (:) (XErasedAlternative (XConstructorPattern first firstFields) _)
-            ((:) (XErasedAlternative (XDefaultPattern optional) defaultBody) []) ->
+          (:) (IR.CoreAlt (XConstructorPattern first firstFields) _)
+            ((:) (IR.CoreAlt (XDefaultPattern optional) defaultBody) []) ->
             patMatches first firstFields &&
             (case optional of {
               Nothing -> True;
@@ -3034,16 +2753,16 @@ module Bootstrap.LLVM.Codegen where {
     };
 
   data CprCaseMatch
-    = CprCaseMatch ([] CprWrapperFrame) XName A.WorkerFunction WW.WorkerSpec ([] XErased);
+    = CprCaseMatch ([] CprWrapperFrame) XName A.WorkerFunction WW.WorkerSpec ([] IR.CoreExpr);
 
   data LetCprCaseMatch
-    = LetCprCaseMatch ([] CprWrapperFrame) ([] CprWrapperFrame) XName A.WorkerFunction WW.WorkerSpec ([] XErased) ([] XErasedAlternative);
+    = LetCprCaseMatch ([] CprWrapperFrame) ([] CprWrapperFrame) XName A.WorkerFunction WW.WorkerSpec ([] IR.CoreExpr) ([] IR.CoreAlt);
 
-  matchCprCall :: Output -> XErased -> [] XErasedAlternative ->
-                  Maybe ((,,,) XName A.WorkerFunction WW.WorkerSpec ([] XErased));
+  matchCprCall :: Output -> IR.CoreExpr -> [] IR.CoreAlt ->
+                  Maybe ((,,,) XName A.WorkerFunction WW.WorkerSpec ([] IR.CoreExpr));
   matchCprCall state expr alternatives =
     case O.applications expr of {
-      (,) (XEVar name) args ->
+      (,) (IR.CVar name) args ->
         case lookupCprWWSpec state name of {
           Just spec ->
             case M.lookup O.compareName name (functions state) of {
@@ -3058,7 +2777,7 @@ module Bootstrap.LLVM.Codegen where {
       _ -> Nothing
     };
 
-  matchCprCase :: Output -> XErased -> [] XErasedAlternative -> Maybe CprCaseMatch;
+  matchCprCase :: Output -> IR.CoreExpr -> [] IR.CoreAlt -> Maybe CprCaseMatch;
   matchCprCase state scrutinee alternatives =
     if L.not (cprMatchableAlts alternatives) then Nothing
     else case unwrapCprScrutinee alternatives scrutinee of {
@@ -3069,13 +2788,13 @@ module Bootstrap.LLVM.Codegen where {
         }
     };
 
-  matchLetCprCase :: Output -> XName -> XErased -> XErased -> Maybe LetCprCaseMatch;
+  matchLetCprCase :: Output -> XName -> IR.CoreExpr -> IR.CoreExpr -> Maybe LetCprCaseMatch;
   matchLetCprCase state binder rhs body =
     if M.member O.compareName binder (functions state) then Nothing
     else case unwrapCprScrutinee [] rhs of {
       (,) rhsFrames innerRhs ->
         case O.applications innerRhs of {
-          (,) (XEVar name) args ->
+          (,) (IR.CVar name) args ->
             case lookupCprWWSpec state name of {
               Just spec ->
                 case M.lookup O.compareName name (functions state) of {
@@ -3116,25 +2835,25 @@ module Bootstrap.LLVM.Codegen where {
           };
           CprWrapperSeq first ->
             case first of {
-              XEVar x ->
+              IR.CVar x ->
                 if isUnboxedVarBinding scope x then emitCprWrapperFrames scope rest cont
                 else do {
                   v <- evaluate scope first;
-                  scope' <- markForcedErasedExpr first v scope;
+                  scope' <- markForcedExpr first v scope;
                   emitCprWrapperFrames scope' rest cont
                 };
               _ -> do {
                 v <- evaluate scope first;
-                scope' <- markForcedErasedExpr first v scope;
+                scope' <- markForcedExpr first v scope;
                 emitCprWrapperFrames scope' rest cont
               }
             };
           CprWrapperCase innerScrut constructor fields body ->
-            case lookupUnboxedProdErased scope innerScrut of {
+            case lookupUnboxedProd scope innerScrut of {
               Just ((,) ctor' fMap) ->
                 if eqString ctor' constructor then
-                  dispatchUnboxedProdErased (\local _ -> emitCprWrapperFrames local rest cont)
-                    scope ctor' fMap [XErasedAlternative (XConstructorPattern constructor fields) body]
+                  dispatchUnboxedProd (\local _ -> emitCprWrapperFrames local rest cont)
+                    scope ctor' fMap Nothing [IR.CoreAlt (XConstructorPattern constructor fields) body]
                 else do {
                   emit "  call void @mlf_match_failure()";
                   emit "  unreachable";
@@ -3146,7 +2865,7 @@ module Bootstrap.LLVM.Codegen where {
                 missing <- fresh "case.missing.";
                 let {
                   pat = XConstructorPattern constructor fields;
-                  alt = XErasedAlternative pat body
+                  alt = IR.CoreAlt pat body
                 };
                 dispatchCase val missing [(,) entry alt];
                 saved <- get;
@@ -3155,35 +2874,35 @@ module Bootstrap.LLVM.Codegen where {
                 emit "  unreachable";
                 modify (restoreBranchCaches saved);
                 label entry;
-                local <- caseScope scope val pat body;
+                local <- caseScope scope val Nothing pat body;
                 emitCprWrapperFrames local rest cont
               }
             }
         }
     };
 
-  evaluateScrutineeCprCase :: String -> (Map XName CGBinding -> XErased -> Build String) ->
-                              Map XName CGBinding -> CprCaseMatch -> [] XErasedAlternative -> Build String;
+  evaluateScrutineeCprCase :: String -> (Map XName CGBinding -> IR.CoreExpr -> Build String) ->
+                              Map XName CGBinding -> CprCaseMatch -> [] IR.CoreAlt -> Build String;
   evaluateScrutineeCprCase retTy finish scope (CprCaseMatch frames name f spec args) alternatives =
     emitCprWrapperFrames scope frames (\callScope ->
       evaluateCprCase retTy finish callScope scope name f spec args alternatives);
 
-  evaluateLetCprCase :: String -> (Map XName CGBinding -> XErased -> Build String) ->
+  evaluateLetCprCase :: String -> (Map XName CGBinding -> IR.CoreExpr -> Build String) ->
                         Map XName CGBinding -> LetCprCaseMatch -> Build String;
   evaluateLetCprCase retTy finish scopeAtLet (LetCprCaseMatch consumerFrames rhsFrames name f spec args alternatives) =
     -- Sink invokeWW (evaluated in scopeAtLet) down through consumerFrames
-    -- to the XECase site; never hoist it above consumerFrames.
+    -- to the CCase site; never hoist it above consumerFrames.
     emitCprWrapperFrames scopeAtLet consumerFrames (\scopeAtCase ->
       emitCprWrapperFrames scopeAtLet rhsFrames (\callScope ->
         evaluateCprCase retTy finish callScope scopeAtCase name f spec args alternatives));
 
-  finishScrutineeCprCase :: (Map XName CGBinding -> XErased -> Build ()) ->
-                            Map XName CGBinding -> CprCaseMatch -> [] XErasedAlternative -> Build ();
+  finishScrutineeCprCase :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
+                            Map XName CGBinding -> CprCaseMatch -> [] IR.CoreAlt -> Build ();
   finishScrutineeCprCase finish scope (CprCaseMatch frames name f spec args) alternatives =
     emitCprWrapperFrames scope frames (\callScope ->
       finishCprCase finish callScope scope name f spec args alternatives);
 
-  finishLetCprCase :: (Map XName CGBinding -> XErased -> Build ()) ->
+  finishLetCprCase :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
                       Map XName CGBinding -> LetCprCaseMatch -> Build ();
   finishLetCprCase finish scopeAtLet (LetCprCaseMatch consumerFrames rhsFrames name f spec args alternatives) =
     emitCprWrapperFrames scopeAtLet consumerFrames (\scopeAtCase ->
@@ -3191,7 +2910,7 @@ module Bootstrap.LLVM.Codegen where {
         finishCprCase finish callScope scopeAtCase name f spec args alternatives));
 
   bindCprField :: Map XName A.WorkerFunction -> Map String ([] Bool) -> String -> Int ->
-                  (,) D.FieldCpr Core.CoreRep -> Maybe XName -> String -> XErased ->
+                  (,) D.FieldCpr IR.RuntimeRep -> Maybe XName -> String -> IR.CoreExpr ->
                   Map XName CGBinding -> Map XName CGBinding;
   bindCprField fs facts constructor index ((,) fCpr fRep) optional value body scope =
     case optional of {
@@ -3202,15 +2921,15 @@ module Bootstrap.LLVM.Codegen where {
             flags = M.findWithDefault compareString [] constructor facts;
             binding =
               case fRep of {
-                Core.RepF64 -> CGUnboxedDouble value;
-                Core.RepI64 -> CGUnboxedInt value;
-                Core.RepPtr -> CGBinding value (isFieldCprWhnf fCpr || L.fromMaybe False (L.at index flags))
+                IR.RepDouble -> CGUnboxedDouble value;
+                IR.RepInt -> CGUnboxedInt value;
+                _ -> CGBinding value (isFieldCprWhnf fCpr || L.fromMaybe False (L.at index flags))
               }
           } in M.insert O.compareName name binding scope
         else scope
     };
 
-  cprSumCaseScope :: Map XName CGBinding -> String -> XPattern -> XErased -> Build (Map XName CGBinding);
+  cprSumCaseScope :: Map XName CGBinding -> String -> XPattern -> IR.CoreExpr -> Build (Map XName CGBinding);
   cprSumCaseScope scope payload pattern body =
     case pattern of {
       XDefaultPattern _ -> cgPure scope;
@@ -3218,13 +2937,13 @@ module Bootstrap.LLVM.Codegen where {
       XConstructorPattern constructor ((:) optional []) -> do {
         fs <- gets functions;
         facts <- gets constructorFacts;
-        cgPure (bindCprField fs facts constructor 0 ((,) D.CprUnknown Core.RepPtr) optional payload body scope)
+        cgPure (bindCprField fs facts constructor 0 ((,) D.CprUnknown IR.RepPtr) optional payload body scope)
       };
       _ -> failure "LLVM invalid admitted sum CPR pattern"
     };
 
-  cprProd2CaseScope :: Map XName CGBinding -> (,) D.FieldCpr Core.CoreRep -> (,) D.FieldCpr Core.CoreRep ->
-                       String -> String -> XPattern -> XErased -> Build (Map XName CGBinding);
+  cprProd2CaseScope :: Map XName CGBinding -> (,) D.FieldCpr IR.RuntimeRep -> (,) D.FieldCpr IR.RuntimeRep ->
+                       String -> String -> XPattern -> IR.CoreExpr -> Build (Map XName CGBinding);
   cprProd2CaseScope scope spec0 spec1 firstVal secondVal pattern body =
     case pattern of {
       XConstructorPattern constructor [opt0, opt1] -> do {
@@ -3239,14 +2958,14 @@ module Bootstrap.LLVM.Codegen where {
       _ -> failure "LLVM invalid admitted product CPR pattern"
     };
 
-  evaluateCprCase :: String -> (Map XName CGBinding -> XErased -> Build String) ->
+  evaluateCprCase :: String -> (Map XName CGBinding -> IR.CoreExpr -> Build String) ->
                      Map XName CGBinding -> Map XName CGBinding -> XName -> A.WorkerFunction -> WW.WorkerSpec ->
-                     [] XErased -> [] XErasedAlternative -> Build String;
+                     [] IR.CoreExpr -> [] IR.CoreAlt -> Build String;
   evaluateCprCase retTy finish callScope altScope name f spec args alternatives =
     case WW.wsReturn spec of {
       WW.ReturnProd2 _ [spec0] ->
         case alternatives of {
-          (:) (XErasedAlternative (XConstructorPattern constructor [opt0]) body) [] -> do {
+          (:) (IR.CoreAlt (XConstructorPattern constructor [opt0]) body) [] -> do {
             onlyVal <- invokeWW callScope name f spec args;
             fs <- gets functions;
             facts <- gets constructorFacts;
@@ -3257,7 +2976,7 @@ module Bootstrap.LLVM.Codegen where {
         };
       WW.ReturnProd2 _ [spec0, spec1] ->
         case alternatives of {
-          (:) (XErasedAlternative pattern body) [] -> do {
+          (:) (IR.CoreAlt pattern body) [] -> do {
             aggregate <- invokeWW callScope name f spec args;
             let { aggTy = WW.cprLlvmType (WW.wsReturn spec) };
             firstVal <- cprExtract aggTy aggregate 0;
@@ -3281,7 +3000,7 @@ module Bootstrap.LLVM.Codegen where {
         emit "  ]";
         saved <- get;
         incoming <- L.mapM (\entry -> case entry of {
-          (,) target (XErasedAlternative pattern body) -> do {
+          (,) target (IR.CoreAlt pattern body) -> do {
             modify (restoreBranchCaches saved);
             label target;
             local <- cprSumCaseScope altScope payload pattern body;
@@ -3303,14 +3022,14 @@ module Bootstrap.LLVM.Codegen where {
       _ -> failure "LLVM invalid CPR return shape in evaluateCprCase"
     };
 
-  finishCprCase :: (Map XName CGBinding -> XErased -> Build ()) ->
+  finishCprCase :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
                    Map XName CGBinding -> Map XName CGBinding -> XName -> A.WorkerFunction -> WW.WorkerSpec ->
-                   [] XErased -> [] XErasedAlternative -> Build ();
+                   [] IR.CoreExpr -> [] IR.CoreAlt -> Build ();
   finishCprCase finish callScope altScope name f spec args alternatives =
     case WW.wsReturn spec of {
       WW.ReturnProd2 _ [spec0] ->
         case alternatives of {
-          (:) (XErasedAlternative (XConstructorPattern constructor [opt0]) body) [] -> do {
+          (:) (IR.CoreAlt (XConstructorPattern constructor [opt0]) body) [] -> do {
             onlyVal <- invokeWW callScope name f spec args;
             fs <- gets functions;
             facts <- gets constructorFacts;
@@ -3321,7 +3040,7 @@ module Bootstrap.LLVM.Codegen where {
         };
       WW.ReturnProd2 _ [spec0, spec1] ->
         case alternatives of {
-          (:) (XErasedAlternative pattern body) [] -> do {
+          (:) (IR.CoreAlt pattern body) [] -> do {
             aggregate <- invokeWW callScope name f spec args;
             let { aggTy = WW.cprLlvmType (WW.wsReturn spec) };
             firstVal <- cprExtract aggTy aggregate 0;
@@ -3344,7 +3063,7 @@ module Bootstrap.LLVM.Codegen where {
         emit "  ]";
         saved <- get;
         L.mapM_ (\entry -> case entry of {
-          (,) target (XErasedAlternative pattern body) -> do {
+          (,) target (IR.CoreAlt pattern body) -> do {
             modify (restoreBranchCaches saved);
             label target;
             local <- cprSumCaseScope altScope payload pattern body;
@@ -3410,7 +3129,7 @@ module Bootstrap.LLVM.Codegen where {
     L.not (O.uniformStaticRecursion name (L.map (\n -> (,) n Nothing) parameters) body) ||
     L.any (\n -> M.member O.compareName n (functions state)) (L.append captured parameters)
   then Nothing else do {
-    let { includeWbHints = erasedHasWriteSTArray body };
+    let { includeWbHints = coreHasWriteSTArray body };
     fields <- callbackTermWith includeWbHints (withFunctions (M.delete O.compareName name (functions state)) state) scope body;
     slots <- L.mapM (\n -> M.lookup O.compareName n scope) order;
     Just (L.concat [[showInt (L.length captured), showInt (L.length parameters),
@@ -3435,48 +3154,29 @@ module Bootstrap.LLVM.Codegen where {
         then Just f else Nothing;
       Nothing -> Nothing
     };
-  unprunedTailEdgesErased :: Map XName A.WorkerFunction -> Set XName -> IntMap ((,) String ([] Bool)) ->
-                             XErased -> [] Int;
-  unprunedTailEdgesErased fs kernels strictW expression = let {
+  unprunedTailEdges :: Map XName A.WorkerFunction -> Set XName -> IntMap ((,) String ([] Bool)) ->
+                       IR.CoreExpr -> [] Int;
+  unprunedTailEdges fs kernels strictW expression = let {
     visit term rest = case term of {
-      XELet n rhs body ->
-        if L.not (M.member O.compareName n fs) && isErasedReturnAlias n body
+      IR.CJoin _ _ _ rhs body -> visit rhs (visit body rest);
+      IR.CJoinRec _ defs body -> L.foldr (\((,,) _ _ rhs) more -> visit rhs more) (visit body rest) defs;
+      IR.CLet n _ rhs body ->
+        if L.not (M.member O.compareName n fs) && isCoreReturnAlias n body
         then visit rhs rest
         else visit body rest;
-      XELetRec _ body -> visit body rest;
-      XECase _ alternatives -> L.foldr (\(XErasedAlternative _ body) more -> visit body more) rest alternatives;
+      IR.CLetRec _ body -> visit body rest;
+      IR.CCase _ _ _ alternatives ->
+        L.foldr (\(IR.CoreAlt _ body) more -> visit body more) rest alternatives;
       _ -> case O.applications term of {
-        (,) (XEPrimitive PIfThenElse) [_, yes, no] -> visit yes (visit no rest);
-        (,) (XEPrimitive PSeq) [_, next] -> visit next rest;
-        (,) (XEVar name) args ->
+        (,) (IR.CPrim PIfThenElse) [_, yes, no] -> visit yes (visit no rest);
+        (,) (IR.CPrim PSeq) [_, next] -> visit next rest;
+        (,) (IR.CVar name) args ->
           case rawTailTarget fs kernels strictW name (L.length args) of {
             Just _ -> (:) (O.nameId name) rest;
             Nothing -> rest
           };
         _ -> rest
       }
-    }
-  } in visit expression [];
-  unprunedTailEdgesCore :: Map XName A.WorkerFunction -> Set XName -> IntMap ((,) String ([] Bool)) ->
-                           Core.CoreExpr -> [] Int;
-  unprunedTailEdgesCore fs kernels strictW expression = let {
-    visit term rest = case term of {
-      Core.CJoin _ _ _ rhs body -> visit rhs (visit body rest);
-      Core.CJoinRec _ defs body -> L.foldr (\((,,) _ _ rhs) more -> visit rhs more) (visit body rest) defs;
-      Core.CLet n rhs body ->
-        if L.not (M.member O.compareName n fs) && isCoreReturnAlias n body
-        then visit rhs rest
-        else visit body rest;
-      Core.CLetRec _ body -> visit body rest;
-      Core.CCase _ _ alts -> L.foldr (\(Core.CoreAlt _ body) more -> visit body more) rest alts;
-      Core.CApp (Core.CPrim PIfThenElse) [_, yes, no] -> visit yes (visit no rest);
-      Core.CApp (Core.CPrim PSeq) [_, next] -> visit next rest;
-      Core.CApp (Core.CVar name) args ->
-        case rawTailTarget fs kernels strictW name (L.length args) of {
-          Just _ -> (:) (O.nameId name) rest;
-          Nothing -> rest
-        };
-      _ -> rest
     }
   } in visit expression [];
   demoteWorkerSpecToBoxed :: A.WorkerFunction -> WW.WorkerSpec -> WW.WorkerSpec;
@@ -3493,7 +3193,7 @@ module Bootstrap.LLVM.Codegen where {
              else WW.ParamBoxedLazy idx p)
           (L.range 0 (L.length params - 1))
           params;
-      boxedReps = L.replicate (L.length params) Core.RepPtr
+      boxedReps = L.replicate (L.length params) IR.RepPtr
     } in
     WW.WorkerSpec
       (WW.wsName spec)
@@ -3504,9 +3204,9 @@ module Bootstrap.LLVM.Codegen where {
       boxedReps
       WW.ReturnBoxed
       (WW.wsHasCoreBody spec);
-  demoteMixedTailSccWW :: Map XName A.WorkerFunction -> Set XName -> IntMap Core.CoreExpr ->
+  demoteMixedTailSccWW :: Map XName A.WorkerFunction -> Set XName ->
                           WW.WorkerWrapperPlan -> WW.WorkerWrapperPlan;
-  demoteMixedTailSccWW fs kernels coreBodies plan =
+  demoteMixedTailSccWW fs kernels plan =
     case plan of {
       WW.WorkerWrapperPlan specs demands facts strictW hints ->
         let {
@@ -3517,10 +3217,7 @@ module Bootstrap.LLVM.Codegen where {
               targets =
                 if IM.member nid strictW || S.member O.compareName name kernels
                 then []
-                else case IM.lookup nid coreBodies of {
-                  Just cb -> unprunedTailEdgesCore fs kernels strictW cb;
-                  Nothing -> unprunedTailEdgesErased fs kernels strictW (A.functionBody f)
-                }
+                else unprunedTailEdges fs kernels strictW (A.functionBody f)
             } in IM.insertWith L.append nid targets acc;
           edges = M.foldlWithKeyStrict addEdges IM.empty fs;
           transpose = IM.foldlWithKey
@@ -3605,44 +3302,27 @@ module Bootstrap.LLVM.Codegen where {
   -- Only boxed worker calls are eligible. These are private functions whose
   -- only LLVM uses are direct calls. Producers and numeric kernels have
   -- separate entry protocols and their own tail-call checks.
-  workerTailEdges :: Output -> (XName -> Int) -> XErased -> [] Int;
+  workerTailEdges :: Output -> (XName -> Int) -> IR.CoreExpr -> [] Int;
   workerTailEdges state canonical expression = let {
     fs = functions state;
     visit term rest = case term of {
-      XELet n rhs body ->
-        if L.not (M.member O.compareName n fs) && isErasedReturnAlias n body
+      IR.CJoin _ _ _ rhs body -> visit rhs (visit body rest);
+      IR.CJoinRec _ defs body -> L.foldr (\((,,) _ _ rhs) more -> visit rhs more) (visit body rest) defs;
+      IR.CLet n _ rhs body ->
+        if L.not (M.member O.compareName n fs) && isCoreReturnAlias n body
         then visit rhs rest
         else visit body rest;
-      XELetRec _ body -> visit body rest;
-      XECase _ alternatives -> L.foldr (\(XErasedAlternative _ body) more -> visit body more) rest alternatives;
+      IR.CLetRec _ body -> visit body rest;
+      IR.CCase _ _ _ alternatives ->
+        L.foldr (\(IR.CoreAlt _ body) more -> visit body more) rest alternatives;
       _ -> case O.applications term of {
-        (,) (XEPrimitive PIfThenElse) [_,yes,no] -> visit yes (visit no rest);
-        (,) (XEPrimitive PSeq) [_,next] -> visit next rest;
-        (,) (XEVar name) args -> case boxedTailTarget state name args of {
+        (,) (IR.CPrim PIfThenElse) [_,yes,no] -> visit yes (visit no rest);
+        (,) (IR.CPrim PSeq) [_,next] -> visit next rest;
+        (,) (IR.CVar name) args -> case boxedTailTarget state name args of {
           Just _ -> (:) (canonical name) rest; Nothing -> rest
         };
         _ -> rest
       }
-    }
-  } in visit expression [];
-  workerTailEdgesCore :: Output -> (XName -> Int) -> Core.CoreExpr -> [] Int;
-  workerTailEdgesCore state canonical expression = let {
-    fs = functions state;
-    visit term rest = case term of {
-      Core.CJoin _ _ _ rhs body -> visit rhs (visit body rest);
-      Core.CJoinRec _ defs body -> L.foldr (\((,,) _ _ rhs) more -> visit rhs more) (visit body rest) defs;
-      Core.CLet n rhs body ->
-        if L.not (M.member O.compareName n fs) && isCoreReturnAlias n body
-        then visit rhs rest
-        else visit body rest;
-      Core.CLetRec _ body -> visit body rest;
-      Core.CCase _ _ alts -> L.foldr (\(Core.CoreAlt _ body) more -> visit body more) rest alts;
-      Core.CApp (Core.CPrim PIfThenElse) [_, yes, no] -> visit yes (visit no rest);
-      Core.CApp (Core.CPrim PSeq) [_, next] -> visit next rest;
-      Core.CApp (Core.CVar name) args -> case boxedTailTarget state name (L.map (\_ -> XEInt 0) args) of {
-        Just _ -> (:) (canonical name) rest; Nothing -> rest
-      };
-      _ -> rest
     }
   } in visit expression [];
   -- Iterative DFS keeps the compiler stack bounded on large worker graphs.
@@ -3675,12 +3355,7 @@ module Bootstrap.LLVM.Codegen where {
     widths = M.foldlWithKeyStrict (\m name f -> IM.insert (canonical name) (logical f) m) IM.empty functionsHere;
     add m name f = let { key = canonical name } in
       if isDirectWWEntry state name then IM.insertWith L.append key [] m
-      else let {
-        targets = case lookupCoreBody state (O.nameId name) of {
-          Just coreBody -> workerTailEdgesCore state canonical coreBody;
-          Nothing -> workerTailEdges state canonical (A.functionBody f)
-        }
-      } in IM.insertWith L.append key targets m;
+      else IM.insertWith L.append key (workerTailEdges state canonical (A.functionBody f)) m;
     edges = M.foldlWithKeyStrict add IM.empty functionsHere;
     point m from to = IM.insertWith L.append from [to] m;
     transpose = IM.foldlWithKey (\m from targets -> L.foldlStrict (\rest to -> point rest to from) m targets)
@@ -3795,7 +3470,7 @@ module Bootstrap.LLVM.Codegen where {
                  Nothing ->
                    case lookupDirectWWSpec state name of {
                      Just spec -> do {
-                       raw <- invokeWW scope name f spec (L.map XEVar (A.parameters f));
+                       raw <- invokeWW scope name f spec (L.map IR.CVar (A.parameters f));
                        val <- case WW.wsReturn spec of {
                          WW.ReturnDouble -> boxDoubleVal raw;
                          _ -> cgPure raw
@@ -3803,21 +3478,11 @@ module Bootstrap.LLVM.Codegen where {
                        emit ("  ret ptr " ++ val)
                      };
                      Nothing ->
-                       case lookupCoreBody state (O.nameId name) of {
-                         Just coreBody ->
-                           finishCoreReturn ((,) logical (logical + extra)) scope coreBody;
-                         Nothing ->
-                           finishWorkerSized ((,) logical (logical + extra)) scope (A.functionBody f)
-                       }
+                       finishWorkerSized ((,) logical (logical + extra)) scope (A.functionBody f)
                    };
                  Just parameter ->
-                   case lookupCoreBody state (O.nameId name) of {
-                     Just coreBody ->
-                       finishCoreReturn ((,) logical (logical + extra)) scope coreBody;
-                     Nothing ->
-                       finishTransfer (Just ((,,) name parameter symbol))
-                         ((,) logical (logical + extra)) Nothing scope (A.functionBody f)
-                   }
+                   finishTransfer (Just ((,,) name parameter symbol))
+                     ((,) logical (logical + extra)) Nothing scope (A.functionBody f)
                });
              modify (withInlinePrimitives inline)
            };
@@ -3846,46 +3511,39 @@ module Bootstrap.LLVM.Codegen where {
       Just _ -> cgPure (M.insert O.compareName name (CGBinding val True) scope)
     };
 
-  markForcedCoreExpr :: Core.CoreExpr -> String -> Map XName CGBinding -> Build (Map XName CGBinding);
-  markForcedCoreExpr expr val scope =
+  markForcedExpr :: IR.CoreExpr -> String -> Map XName CGBinding -> Build (Map XName CGBinding);
+  markForcedExpr expr val scope =
     case expr of {
-      Core.CVar x -> markForcedScope x val scope;
-      _ -> cgPure scope
-    };
-
-  markForcedErasedExpr :: XErased -> String -> Map XName CGBinding -> Build (Map XName CGBinding);
-  markForcedErasedExpr expr val scope =
-    case expr of {
-      XEVar x -> markForcedScope x val scope;
+      IR.CVar x -> markForcedScope x val scope;
       _ -> cgPure scope
     };
 
   bindJoinParams :: Map XName CGBinding -> [] XName -> [] String -> IntSet -> Map XName CGBinding;
   bindJoinParams scope pNames pRegs strictSet =
-    bindJoinParamsTyped scope (L.map (\p -> (,) Core.RepPtr p) pNames) pRegs strictSet;
+    bindJoinParamsTyped scope (L.map (\p -> (,) IR.RepPtr p) pNames) pRegs strictSet;
 
-  bindJoinParamsTyped :: Map XName CGBinding -> [] ((,) Core.CoreRep XName) -> [] String -> IntSet -> Map XName CGBinding;
+  bindJoinParamsTyped :: Map XName CGBinding -> [] ((,) IR.RuntimeRep XName) -> [] String -> IntSet -> Map XName CGBinding;
   bindJoinParamsTyped scope params pRegs strictSet =
     L.foldlStrict
       (\acc ((,) idx ((,) ((,) rep p) reg)) ->
         let {
           binding =
             case rep of {
-              Core.RepF64 -> CGUnboxedDouble reg;
-              Core.RepI64 -> CGUnboxedInt reg;
-              Core.RepPtr -> CGBinding reg (IS.member idx strictSet)
+              IR.RepDouble -> CGUnboxedDouble reg;
+              IR.RepInt -> CGUnboxedInt reg;
+              _ -> CGBinding reg (IS.member idx strictSet)
             }
         } in M.insert O.compareName p binding acc)
       scope
       (L.zip (L.range 0 (L.length params - 1)) (L.zip params pRegs));
 
-  prepareJoinArgsTyped :: Map XName CGBinding -> [] String -> [] Int -> [] Core.CoreExpr -> Build ([] String);
+  prepareJoinArgsTyped :: Map XName CGBinding -> [] String -> [] Int -> [] IR.CoreExpr -> Build ([] String);
   prepareJoinArgsTyped scope paramTypes strictOrder args = do {
     let {
       evalByType ty arg =
-        if eqString ty "double" then evaluateDoubleCore scope arg
-        else if eqString ty "i64" then do { p <- evaluateCore scope arg; unboxInt64Ptr p }
-        else evaluateCore scope arg
+        if eqString ty "double" then evaluateDouble scope arg
+        else if eqString ty "i64" then do { p <- evaluate scope arg; unboxInt64Ptr p }
+        else evaluate scope arg
     };
     evaluatedMap <- L.foldM
       (\acc idx ->
@@ -3906,12 +3564,12 @@ module Bootstrap.LLVM.Codegen where {
             let { ty = L.fromMaybe "ptr" (L.at idx paramTypes) } in
             if eqString ty "double" || eqString ty "i64"
             then evalByType ty arg
-            else thunkCore scope arg
+            else thunk scope arg
         })
       (L.zip (L.range 0 (L.length args - 1)) args)
   };
 
-  emitCoreJump :: Map XName CGBinding -> XName -> [] Core.CoreExpr -> Build ();
+  emitCoreJump :: Map XName CGBinding -> XName -> [] IR.CoreExpr -> Build ();
   emitCoreJump scope j args = do {
     target <- lookupJoinTarget (O.nameId j);
     case target of {
@@ -3939,289 +3597,6 @@ module Bootstrap.LLVM.Codegen where {
   allocateJoinExit :: Build ((,,) Int String String);
   allocateJoinExit = allocateJoinExitTyped "ptr";
 
-  callbackCore :: [] XName -> Maybe XName -> Core.CoreExpr -> Build String;
-  callbackCore captures argument body = do {
-    name <- fresh "@mlf.code.";
-    definitionBody name (args2 "ptr %env" "ptr %arg") (do {
-      scope <- case (,) captures argument of {
-        (,) [only] (Just _) -> cgPure (M.insert O.compareName only (CGBinding "%env" False) M.empty);
-        _ -> readCallbackEnvironment True captures
-      };
-      let {
-        local =
-          case argument of {
-            Nothing -> scope;
-            Just n -> M.insert O.compareName n (CGBinding "%arg" False) scope
-          }
-      };
-      finishCore Nothing (\v -> emit ("  ret ptr " ++ v)) local body
-    });
-    cgPure name
-  };
-
-  thunkCore :: Map XName CGBinding -> Core.CoreExpr -> Build String;
-  thunkCore scope expr =
-    if L.not (Core.hasJoin expr) then
-      case Core.toErasedMaybe expr of {
-        Just xe -> thunk scope xe;
-        Nothing -> evaluateCore scope expr
-      }
-    else let {
-      suspendCore = do {
-        state <- get;
-        let { activeIds = joinTargetIds state };
-        if Core.hasJumpTo activeIds expr
-        then failure "LLVM internal error: suspended thunk captures enclosing join target"
-        else do {
-          let { captures = S.toList (A.neededFreeExcluding (staticExcluded state) (functions state) (Core.freeCore expr)) };
-          code <- callbackCore captures Nothing expr;
-          env <- environment scope captures;
-          callPrivateHelper "@mlf.thunk.inline" (args2 (pointer code) (pointer env))
-        }
-      }
-    } in case expr of {
-      Core.CLam _ _ -> evaluateCore scope expr;
-      Core.CApp (Core.CCon c) args -> do {
-        constructor <- lookupConstructor c;
-        if L.length args == L.snd constructor
-        then evaluateCore scope expr
-        else suspendCore
-      };
-      _ -> suspendCore
-    };
-
-  caseScopeCore :: Map XName CGBinding -> String -> XPattern -> Core.CoreExpr -> Build (Map XName CGBinding);
-  caseScopeCore scope value pattern body =
-    case pattern of {
-      XDefaultPattern optional -> cgPure (bindOptional optional (CGBinding value True) scope);
-      XConstructorPattern c names -> do {
-        constructor <- lookupConstructor c;
-        fs <- gets functions;
-        facts <- gets constructorFacts;
-        let {
-          flags = M.findWithDefault compareString [] c facts;
-          needed = A.neededFree fs (Core.freeCore body);
-          fields = L.filter (fieldNeeded needed) (L.zip (L.range 0 (L.length names - 1)) names)
-        };
-        case constructor of {
-          (,) _ arity ->
-            if L.null fields then cgPure scope
-            else L.foldM (bindField flags value (if arity <= 2 then 16 else 24)) scope fields
-        }
-      }
-    };
-
-  cprOccursFreeCoreAlts :: XName -> [] Core.CoreAlt -> Bool;
-  cprOccursFreeCoreAlts target alts =
-    L.any (\(Core.CoreAlt pat body) ->
-      L.not (cprPatternBinds target pat) && S.member O.compareName target (Core.freeCore body)) alts;
-
-  cprCoreAltsMatch :: WW.ReturnLowering -> [] Core.CoreAlt -> Bool;
-  cprCoreAltsMatch retShape alts =
-    case retShape of {
-      WW.ReturnProd2 ctor fieldSpecs ->
-        case alts of {
-          (:) (Core.CoreAlt (XConstructorPattern only fields) _) [] ->
-            eqString only ctor && L.length fields == L.length fieldSpecs &&
-            (L.length fieldSpecs == 1 || L.length fieldSpecs == 2);
-          _ -> False
-        };
-      WW.ReturnSum1 sumAlts ->
-        let {
-          patMatches c fs =
-            case lookupSumCtor c sumAlts of {
-              Just ((,) _ arity) -> L.length fs == arity;
-              Nothing -> False
-            }
-        } in case alts of {
-          (:) (Core.CoreAlt (XConstructorPattern first firstFields) _)
-            ((:) (Core.CoreAlt (XConstructorPattern second secondFields) _) []) ->
-            L.not (eqString first second) && patMatches first firstFields && patMatches second secondFields;
-          (:) (Core.CoreAlt (XConstructorPattern first firstFields) _)
-            ((:) (Core.CoreAlt (XDefaultPattern optional) defaultBody) []) ->
-            patMatches first firstFields &&
-            (case optional of {
-              Nothing -> True;
-              Just bound -> L.not (S.member O.compareName bound (Core.freeCore defaultBody))
-            });
-          _ -> False
-        };
-      _ -> False
-    };
-
-  matchCprCoreCall :: Output -> Core.CoreExpr -> Maybe XName -> [] Core.CoreAlt ->
-                      Maybe ((,,,) XName A.WorkerFunction WW.WorkerSpec ([] XErased));
-  matchCprCoreCall state scrut mb alts =
-    let {
-      mbDead =
-        case mb of {
-          Nothing -> True;
-          Just b -> L.not (cprOccursFreeCoreAlts b alts)
-        }
-    } in if L.not mbDead || Core.hasJoin scrut then Nothing
-    else case Core.toErasedMaybe scrut of {
-      Nothing -> Nothing;
-      Just scrutXe ->
-        case O.applications scrutXe of {
-          (,) (XEVar name) args ->
-            case lookupCprWWSpec state name of {
-              Just spec ->
-                case M.lookup O.compareName name (functions state) of {
-                  Just f ->
-                    if L.length args == L.length (A.parameters f) && cprCoreAltsMatch (WW.wsReturn spec) alts
-                    then Just ((,,,) name f spec args)
-                    else Nothing;
-                  Nothing -> Nothing
-                };
-              Nothing -> Nothing
-            };
-          _ -> Nothing
-        }
-    };
-
-  matchLetCprCoreCase :: Output -> XName -> Core.CoreExpr -> Core.CoreExpr ->
-                         Maybe ((,,,,) XName A.WorkerFunction WW.WorkerSpec ([] XErased) ([] Core.CoreAlt));
-  matchLetCprCoreCase state binder rhs body =
-    if M.member O.compareName binder (functions state) then Nothing
-    else case body of {
-      Core.CCase (Core.CVar subj) mb alts ->
-        if O.eqName binder subj && L.not (cprOccursFreeCoreAlts binder alts) then
-          case matchCprCoreCall state rhs mb alts of {
-            Just ((,,,) name f spec args) -> Just ((,,,,) name f spec args alts);
-            Nothing -> Nothing
-          }
-        else Nothing;
-      _ -> Nothing
-    };
-
-  bindCprCoreField :: Map XName A.WorkerFunction -> Map String ([] Bool) -> String -> Int ->
-                      (,) D.FieldCpr Core.CoreRep -> Maybe XName -> String -> Core.CoreExpr ->
-                      Map XName CGBinding -> Map XName CGBinding;
-  bindCprCoreField fs facts constructor index ((,) fCpr fRep) optional value body scope =
-    case optional of {
-      Nothing -> scope;
-      Just name ->
-        if S.member O.compareName name (A.neededFree fs (Core.freeCore body)) then
-          let {
-            flags = M.findWithDefault compareString [] constructor facts;
-            binding =
-              case fRep of {
-                Core.RepF64 -> CGUnboxedDouble value;
-                Core.RepI64 -> CGUnboxedInt value;
-                Core.RepPtr -> CGBinding value (isFieldCprWhnf fCpr || L.fromMaybe False (L.at index flags))
-              }
-          } in M.insert O.compareName name binding scope
-        else scope
-    };
-
-  finishCprCoreCase :: (Map XName CGBinding -> Core.CoreExpr -> Build ()) ->
-                       Map XName CGBinding -> XName -> A.WorkerFunction -> WW.WorkerSpec ->
-                       [] XErased -> [] Core.CoreAlt -> Build ();
-  finishCprCoreCase finishArm scope name f spec args alts =
-    case WW.wsReturn spec of {
-      WW.ReturnProd2 _ [spec0] ->
-        case alts of {
-          (:) (Core.CoreAlt (XConstructorPattern constructor [opt0]) armBody) [] -> do {
-            onlyVal <- invokeWW scope name f spec args;
-            fs <- gets functions;
-            facts <- gets constructorFacts;
-            let { local = bindCprCoreField fs facts constructor 0 spec0 opt0 onlyVal armBody scope };
-            finishArm local armBody
-          };
-          _ -> failure "LLVM invalid admitted Core unary product CPR alternatives"
-        };
-      WW.ReturnProd2 _ [spec0, spec1] ->
-        case alts of {
-          (:) (Core.CoreAlt (XConstructorPattern constructor [opt0, opt1]) armBody) [] -> do {
-            aggregate <- invokeWW scope name f spec args;
-            let { aggTy = WW.cprLlvmType (WW.wsReturn spec) };
-            firstVal <- cprExtract aggTy aggregate 0;
-            secondVal <- cprExtract aggTy aggregate 1;
-            fs <- gets functions;
-            facts <- gets constructorFacts;
-            let {
-              with0 = bindCprCoreField fs facts constructor 0 spec0 opt0 firstVal armBody scope;
-              with1 = bindCprCoreField fs facts constructor 1 spec1 opt1 secondVal armBody with0
-            };
-            finishArm with1 armBody
-          };
-          _ -> failure "LLVM invalid admitted Core product CPR alternatives"
-        };
-      WW.ReturnSum1 _ -> do {
-        aggregate <- invokeWW scope name f spec args;
-        tag <- cprExtract "{ i64, ptr }" aggregate 0;
-        payload <- cprExtract "{ i64, ptr }" aggregate 1;
-        labelled <- L.mapM (\alt -> do { target <- fresh "result.case."; cgPure ((,) target alt) }) alts;
-        missing <- fresh "result.missing.";
-        let {
-          erasedLabelled = L.map (\((,) lbl (Core.CoreAlt pat _)) -> (,) lbl (XErasedAlternative pat (XEInt 0))) labelled;
-          fallback = L.fromMaybe missing (caseFallback erasedLabelled)
-        };
-        entries <- L.mapM caseSwitchEntry erasedLabelled;
-        emit ("  switch i64 " ++ (tag ++ (", label %" ++ (fallback ++ " ["))));
-        L.mapM_ emit (L.concat entries);
-        emit "  ]";
-        saved <- get;
-        L.mapM_ (\((,) target (Core.CoreAlt pat armBody)) -> do {
-          modify (restoreBranchCaches saved);
-          label target;
-          fs <- gets functions;
-          facts <- gets constructorFacts;
-          let {
-            local =
-              case pat of {
-                XConstructorPattern constructor ((:) optional []) ->
-                  bindCprCoreField fs facts constructor 0 ((,) D.CprUnknown Core.RepPtr) optional payload armBody scope;
-                _ -> scope
-              }
-          };
-          finishArm local armBody
-        }) labelled;
-        if eqString fallback missing then do {
-          label missing;
-          emit "  call void @mlf_match_failure()";
-          emit "  unreachable"
-        } else cgPure ()
-      };
-      _ -> failure "LLVM invalid CPR return shape in finishCprCoreCase"
-    };
-
-  finishCoreCase :: (Map XName CGBinding -> Core.CoreExpr -> Build ()) ->
-    Map XName CGBinding -> Core.CoreExpr -> Maybe XName -> [] Core.CoreAlt -> Build ();
-  finishCoreCase finishArm scope scrut mb alts =
-    case lookupUnboxedProdCore scope scrut of {
-      Just ((,) ctor fMap) -> dispatchUnboxedProdCore finishArm scope ctor fMap mb alts;
-      Nothing -> do {
-        state <- get;
-        case matchCprCoreCall state scrut mb alts of {
-          Just ((,,,) name f spec args) -> finishCprCoreCase finishArm scope name f spec args alts;
-          Nothing -> do {
-            val <- evaluateCore scope scrut;
-            let { baseScope = bindOptional mb (CGBinding val True) scope };
-            labelled <- L.mapM (\alt -> do { lbl <- fresh "case."; cgPure ((,) lbl alt) }) alts;
-            missing <- fresh "case.missing.";
-            let {
-              erasedLabelled = L.map (\((,) lbl (Core.CoreAlt pat _)) -> (,) lbl (XErasedAlternative pat (XEInt 0))) labelled;
-              fallback = L.fromMaybe missing (caseFallback erasedLabelled)
-            };
-            dispatchCase val fallback erasedLabelled;
-            saved <- get;
-            L.mapM_ (\((,) lbl (Core.CoreAlt pat armBody)) -> do {
-              modify (restoreBranchCaches saved);
-              label lbl;
-              local <- caseScopeCore baseScope val pat armBody;
-              finishArm local armBody
-            }) labelled;
-            if eqString fallback missing then do {
-              label missing;
-              emit "  call void @mlf_match_failure()";
-              emit "  unreachable"
-            } else cgPure ()
-          }
-        }
-      }
-    };
-
   popPendingDemands :: Maybe A.LetDemands -> Maybe A.LetDemands;
   popPendingDemands pending =
     case pending of {
@@ -4229,64 +3604,44 @@ module Bootstrap.LLVM.Codegen where {
       Nothing -> Nothing
     };
 
-  resolveCoreLetDemands :: Output -> Map XName A.WorkerFunction -> Maybe A.LetDemands -> Core.CoreExpr -> A.LetDemands;
-  resolveCoreLetDemands state fs pending body =
-    case pending of {
-      Just saved -> saved;
-      Nothing -> A.letBodyDemandsWith (staticWhnf state) (constructorFamilies state)
-        (directWorkerDemands state) fs (Core.eraseJoinsForAnalysis body)
-    };
-
-  data CoreTailTarget
-    = CoreTailNone
-    | CoreTailBoxed ((,) Int Int)
-    | CoreTailWW ((,) String ([] String));
-
-  finishCoreErased :: CoreTailTarget -> (String -> Build ()) ->
-    Map XName CGBinding -> XErased -> Build ();
-  finishCoreErased tailTarget cont scope xe =
-    case tailTarget of {
-      CoreTailNone -> do { v <- evaluate scope xe; cont v };
-      CoreTailBoxed arity -> finishOrdinarySized arity scope xe;
-      CoreTailWW callerSig -> finishWWBoxed callerSig scope xe
-    };
-
-  finishCoreReturn :: (,) Int Int -> Map XName CGBinding -> Core.CoreExpr -> Build ();
-  finishCoreReturn arity scope expr =
-    finishCoreWith False Nothing (CoreTailBoxed arity) (\v -> emit ("  ret ptr " ++ v)) scope expr;
-
-  finishCore :: Maybe ((,) Int Int) -> (String -> Build ()) ->
-    Map XName CGBinding -> Core.CoreExpr -> Build ();
-  finishCore mArity cont scope expr =
-    let {
-      tailTarget =
-        case mArity of {
-          Just arity -> CoreTailBoxed arity;
-          Nothing -> CoreTailNone
-        }
-    } in finishCoreWith False Nothing tailTarget cont scope expr;
-
-  isCrateFactoryCore :: Output -> Core.CoreExpr -> Bool;
-  isCrateFactoryCore state expr =
-    case expr of {
-      Core.CApp (Core.CVar fn) args ->
-        case lookupCrateFactory state fn of {
-          Just ((,) _ arity) -> L.length args == arity;
-          Nothing -> False
+  -- True iff `expression` contains a join point or jump in its own control-flow
+  -- spine (never crossing into nested lambdas, let/letrec RHSs, or case scrutinees,
+  -- which evaluate independently).
+  hasTailJoin :: IR.CoreExpr -> Bool;
+  hasTailJoin expression =
+    case expression of {
+      IR.CJoin _ _ _ _ _ -> True;
+      IR.CJoinRec _ _ _ -> True;
+      IR.CJump _ _ -> True;
+      IR.CLet n _ rhs body ->
+        if isCoreReturnAlias n body then hasTailJoin rhs else hasTailJoin body;
+      IR.CLetRec _ body -> hasTailJoin body;
+      IR.CCase _ _ _ alts -> L.any (\(IR.CoreAlt _ b) -> hasTailJoin b) alts;
+      IR.CApp _ _ ->
+        case O.applications expression of {
+          (,) (IR.CPrim PIfThenElse) [_, yes, no] -> hasTailJoin yes || hasTailJoin no;
+          (,) (IR.CPrim PSeq) [_, next] -> hasTailJoin next;
+          _ -> False
         };
       _ -> False
     };
 
-  finishCoreWith :: Bool -> Maybe A.LetDemands -> CoreTailTarget -> (String -> Build ()) ->
-    Map XName CGBinding -> Core.CoreExpr -> Build ();
-  finishCoreWith inChain pending tailTarget cont scope expr =
-    if L.not inChain && L.not (Core.hasJoin expr) then
-      case Core.toErasedMaybe expr of {
-        Just xe -> finishCoreErased tailTarget cont scope xe;
-        Nothing -> do { v <- evaluateCore scope expr; cont v }
-      }
-    else case expr of {
-      Core.CJoin Core.JoinPure j params rhs body -> do {
+  -- Lower join-bearing pure expressions in value position into a continuation `cont`.
+  finishJoinValue :: (String -> Build ()) -> Map XName CGBinding -> IR.CoreExpr -> Build ();
+  finishJoinValue cont = finishJoinValueWithDemands False cont Nothing;
+
+  finishJoinValueWithDemands :: Bool -> (String -> Build ()) -> Maybe A.LetDemands ->
+                                Map XName CGBinding -> IR.CoreExpr -> Build ();
+  finishJoinValueWithDemands spineKnown cont demands scope expr =
+    let {
+      finish = finishJoinValue cont;
+      finishKnown = finishJoinValueWithDemands True cont Nothing
+    } in
+    if L.not spineKnown && L.not (hasTailJoin expr) then do {
+      v <- evaluateNoTailJoin scope expr;
+      cont v
+    } else case expr of {
+      IR.CJoin IR.JoinPure j params rhs body -> do {
         saved <- get;
         jLbl <- fresh "join.";
         pRegs <- L.mapM (\_ -> fresh "%jp.") params;
@@ -4297,17 +3652,17 @@ module Bootstrap.LLVM.Codegen where {
           strictSet = IS.fromList sOrder
         };
         registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
-        finishCoreWith False Nothing tailTarget cont scope body;
+        finish scope body;
         cnt <- joinIncomingCount (O.nameId j);
         if cnt > 0 then do {
           modify (restoreBranchCaches saved);
           label jLbl;
           if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
           let { rhsScope = bindJoinParamsTyped scope params pRegs strictSet };
-          finishCoreWith False Nothing tailTarget cont rhsScope rhs
+          finish rhsScope rhs
         } else cgPure ()
       };
-      Core.CJoinRec Core.JoinPure defs body -> do {
+      IR.CJoinRec IR.JoinPure defs body -> do {
         saved <- get;
         plans <- L.mapM (\((,,) j params rhs) -> do {
           jLbl <- fresh "joinrec.";
@@ -4320,397 +3675,106 @@ module Bootstrap.LLVM.Codegen where {
           registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
           cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
         }) defs;
-        finishCoreWith False Nothing tailTarget cont scope body;
+        finish scope body;
         L.mapM_ (\((,,,,) j params rhs jLbl ((,) pRegs sOrder)) -> do {
           modify (restoreBranchCaches saved);
           loopLabel jLbl;
           if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
           let { rhsScope = bindJoinParamsTyped scope params pRegs (IS.fromList sOrder) };
-          finishCoreWith False Nothing tailTarget cont rhsScope rhs
+          finish rhsScope rhs
         }) plans
       };
-      Core.CJoin Core.JoinST _ _ _ _ ->
+      IR.CJoin IR.JoinST _ _ _ _ ->
         failure "LLVM internal error: JoinST outside runST context";
-      Core.CJoinRec Core.JoinST _ _ ->
+      IR.CJoinRec IR.JoinST _ _ ->
         failure "LLVM internal error: JoinRec ST outside runST context";
-      Core.CJoin Core.JoinIO _ _ _ _ ->
+      IR.CJoin IR.JoinIO _ _ _ _ ->
         failure "LLVM internal error: JoinIO outside PIOBind continuation";
-      Core.CJoinRec Core.JoinIO _ _ ->
+      IR.CJoinRec IR.JoinIO _ _ ->
         failure "LLVM internal error: JoinRec IO outside PIOBind continuation";
-      Core.CJump j args -> emitCoreJump scope j args;
-      Core.CLet n rhs body -> do {
+      IR.CJump j args -> emitCoreJump scope j args;
+      IR.CLet n _ rhs body -> do {
         state <- get;
         let { fs = functions state };
         if M.member O.compareName n fs
-        then finishCoreWith True (popPendingDemands pending) tailTarget cont scope body
+        then finishJoinValueWithDemands True cont (popPendingDemands demands) scope body
         else if isCoreReturnAlias n body
-        then finishCoreWith False Nothing tailTarget cont scope rhs
-        else case matchLetCprCoreCase state n rhs body of {
-          Just ((,,,,) callee calleeF spec cArgs alts) ->
-            finishCprCoreCase (finishCoreWith False Nothing tailTarget cont) scope callee calleeF spec cArgs alts;
-          Nothing ->
-            if Core.hasJoin rhs then do {
-              let {
-                demands = resolveCoreLetDemands state fs pending body;
-                isFactory = isCrateFactoryCore state rhs
-              };
-              case demands of {
-                A.LetDemands entry rest -> do {
-                  known <- gets forcedValues;
-                  let { strict = isFactory || nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
-                  val <- if strict then evaluateCore scope rhs else thunkCore scope rhs;
-                  let { ready = strict || isStaticConstantOperand val };
-                  finishCoreWith True rest tailTarget cont (M.insert O.compareName n (CGBinding val ready) scope) body
-                }
-              }
-            }
-            else case Core.toErasedMaybe rhs of {
-              Just xeRhs ->
-                let {
-                  demands = resolveCoreLetDemands state fs pending body;
-                  isFactory = case O.applications xeRhs of {
-                    (,) (XEVar fn) args -> case lookupCrateFactory state fn of {
-                      Just ((,) _ arity) -> L.length args == arity;
-                      Nothing -> False
-                    };
-                    _ -> False
-                  }
-                } in case demands of {
-                  A.LetDemands entry rest -> do {
-                    known <- gets forcedValues;
-                    let { strict = isFactory || nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
-                    val <- if strict then evaluate scope xeRhs else thunk scope xeRhs;
-                    let { ready = strict || isStaticConstantOperand val };
-                    finishCoreWith True rest tailTarget cont (M.insert O.compareName n (CGBinding val ready) scope) body
-                  }
-                };
-              Nothing -> do {
-                val <- thunkCore scope rhs;
-                finishCoreWith True (popPendingDemands pending) tailTarget cont (M.insert O.compareName n (CGBinding val False) scope) body
-              }
-            }
+        then finishKnown scope rhs
+        else case matchLetCprCase state n rhs body of {
+          Just match -> finishLetCprCase finish scope match;
+          Nothing -> emitDemandedLet demands fs scope n rhs body (finishJoinValueWithDemands True cont)
         }
       };
-      Core.CLetRec defs body -> do {
-        recursive <- recursiveBindingsCore scope defs body;
-        finishCoreWith False Nothing tailTarget cont recursive body
+      IR.CLetRec defs body -> do {
+        recursive <- recursiveBindings scope defs body;
+        finishKnown recursive body
       };
-      Core.CCase scrut mb alts ->
-        if inChain && L.not (Core.hasJoin expr) then
-          case Core.toErasedMaybe expr of {
-            Just xe -> finishCoreErased tailTarget cont scope xe;
-            Nothing -> do { v <- evaluateCore scope expr; cont v }
-          }
-        else case Core.isSeqCase expr of {
+      IR.CCase scrut mb _ alts ->
+        case IR.isSeqCore expr of {
           Just ((,) first second) ->
             case first of {
-              Core.CVar x ->
-                if isUnboxedVarBinding scope x then finishCoreWith False Nothing tailTarget cont scope second
+              IR.CVar x ->
+                if isUnboxedVarBinding scope x then finishKnown scope second
                 else do {
-                  v <- evaluateCore scope first;
-                  scope' <- markForcedCoreExpr first v scope;
-                  finishCoreWith False Nothing tailTarget cont scope' second
+                  v <- evaluate scope first;
+                  scope' <- markForcedExpr first v scope;
+                  finishKnown scope' second
                 };
               _ -> do {
-                v <- evaluateCore scope first;
-                scope' <- markForcedCoreExpr first v scope;
-                finishCoreWith False Nothing tailTarget cont scope' second
+                v <- evaluate scope first;
+                scope' <- markForcedExpr first v scope;
+                finishKnown scope' second
               }
             };
-          Nothing -> finishCoreCase (finishCoreWith False Nothing tailTarget cont) scope scrut mb alts
-        };
-      Core.CApp (Core.CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) ->
-        if inChain && L.not (Core.hasJoin expr) then
-          case Core.toErasedMaybe expr of {
-            Just xe -> finishCoreErased tailTarget cont scope xe;
-            Nothing -> do { v <- evaluateCore scope expr; cont v }
-          }
-        else do {
-          v <- evaluateCore scope cond;
-          test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
-          finishChoice test (finishCoreWith False Nothing tailTarget cont scope yes) (finishCoreWith False Nothing tailTarget cont scope no)
-        };
-      Core.CApp (Core.CPrim PRunST) ((:) act []) -> do {
-        raw <- executeSTCoreVal scope act;
-        val <- forceBinding (CGBinding raw False);
-        cont val
-      };
-      Core.CApp (Core.CPrim PIOBind) ((:) act ((:) (Core.CLam ((:) x []) next) [])) -> do {
-        val <- emitIOBindCore scope act x next;
-        cont val
-      };
-      Core.CApp (Core.CVar callee) args ->
-        if L.not (Core.hasJoin expr) then
-          case Core.toErasedMaybe expr of {
-            Just xe -> finishCoreErased tailTarget cont scope xe;
-            Nothing -> do { v <- evaluateCore scope expr; cont v }
-          }
-        else case tailTarget of {
-          CoreTailBoxed arity -> do {
-            state <- get;
-            case ordinaryTailTarget state (L.snd arity) callee (L.map (\_ -> XEInt 0) args) of {
-              Just f ->
-                if L.length (A.captures f) + L.length args /= L.fst arity && liveWorkerSlot scope then do {
-                  v <- evaluateCore scope expr;
-                  cont v
-                } else do {
-                  let {
-                    params = A.parameters f;
-                    orderNames = A.entryOrder f;
-                    argByParam = M.fromList O.compareName (L.zip params args)
-                  };
-                  (,) scope1 forcedMap <-
-                    L.foldM (\((,) sc fm) p ->
-                      case M.lookup O.compareName p argByParam of {
-                        Just a -> do {
-                          n <- gets serial;
-                          modify (withSerial (L.advanceIdentity n 1));
-                          let { tmp = XName (0 - 2000000000 - n) "core.tailarg" };
-                          reg <- evaluateCore sc a;
-                          cgPure ((,) (M.insert O.compareName tmp (CGBinding reg True) sc)
-                                      (M.insert O.compareName p (XEVar tmp) fm))
-                        };
-                        Nothing -> do {
-                          binding <- lookupName sc p;
-                          reg <- forceBinding binding;
-                          cgPure ((,) (M.insert O.compareName p (CGBinding reg True) sc) fm)
-                        }
-                      }) ((,) scope M.empty) orderNames;
-                  (,) scope2 argXes <-
-                    L.foldM (\((,) sc acc) ((,) p a) ->
-                      case M.lookup O.compareName p forcedMap of {
-                        Just xe -> cgPure ((,) sc ((:) xe acc));
-                        Nothing -> do {
-                          (,) sc' xe <- materializeCoreOperand False False sc a;
-                          cgPure ((,) sc' ((:) xe acc))
-                        }
-                      }) ((,) scope1 []) (L.zip params args);
-                  finishOrdinarySized arity scope2 (L.foldl XEApp (XEVar callee) (L.reverse argXes))
-                };
+          Nothing ->
+            case lookupUnboxedProd scope scrut of {
+              Just ((,) ctor fMap) -> dispatchUnboxedProd finish scope ctor fMap mb alts;
               Nothing -> do {
-                v <- evaluateCore scope expr;
-                cont v
+                state <- get;
+                case mb of {
+                  Nothing ->
+                    case matchCprCase state scrut alts of {
+                      Just match -> finishScrutineeCprCase finish scope match alts;
+                      Nothing -> finishCase finish scope scrut Nothing alts
+                    };
+                  Just _ -> finishCase finish scope scrut mb alts
+                }
               }
             }
-          };
-          CoreTailWW callerSig -> do {
-            state <- get;
-            case M.lookup O.compareName callee (functions state) of {
-              Just f ->
-                if L.length args == L.length (A.parameters f) then
-                  case lookupDirectWWSpec state callee of {
-                    Just spec ->
-                      case WW.wsReturn spec of {
-                        WW.ReturnBoxed -> invokeCoreWWTail callerSig scope callee f spec args;
-                        _ -> do { v <- evaluateCore scope expr; cont v }
-                      };
-                    Nothing -> do { v <- evaluateCore scope expr; cont v }
-                  }
-                else do { v <- evaluateCore scope expr; cont v };
-              Nothing -> do { v <- evaluateCore scope expr; cont v }
-            }
-          };
-          CoreTailNone -> do {
-            v <- evaluateCore scope expr;
-            cont v
-          }
         };
       _ ->
-        if inChain && L.not (Core.hasJoin expr) then
-          case Core.toErasedMaybe expr of {
-            Just xe -> finishCoreErased tailTarget cont scope xe;
-            Nothing -> do { v <- evaluateCore scope expr; cont v }
-          }
-        else do {
-          v <- evaluateCore scope expr;
-          cont v
-        }
-    };
-
-  recursiveBindingsCore :: Map XName CGBinding -> [] ((,) XName Core.CoreExpr) -> Core.CoreExpr -> Build (Map XName CGBinding);
-  recursiveBindingsCore scope defs body = do {
-    state <- get;
-    let {
-      fs = functions state;
-      whnf = staticWhnf state;
-      large = M.size scope + L.length defs > 128 || Core.remainingCoreSize 16384 body < 0;
-      needsHole entry =
-        if IS.member (O.nameId (L.fst entry)) whnf then False
-        else case M.lookup O.compareName (L.fst entry) fs of {
-          Nothing -> True;
-          Just f -> large && L.not (L.null (A.captures f))
-        };
-      values = L.filter needsHole defs
-    };
-    current <- gets block;
-    holes <- L.mapM (\((,) name _) -> do {
-      hole <- call "@mlf_hole" [];
-      binding <- if large && eqString current "entry" then do {
-        slot <- result "alloca ptr, align 8";
-        emit ("  store volatile ptr " ++ hole ++ ", ptr " ++ slot ++ ", align 8");
-        cgPure (CGSlot slot False)
-      } else cgPure (CGBinding hole False);
-      cgPure ((,) name binding)
-    }) values;
-    let { recursive = M.union O.compareName (M.fromList O.compareName holes) scope };
-    L.mapM_ (\((,) name rhs) -> do {
-      value <- thunkCore recursive rhs;
-      hole <- lookupName recursive name;
-      emit ("  call void @mlf_fill(ptr " ++ operand hole ++ ", ptr " ++ value ++ ")")
-    }) values;
-    cgPure recursive
-  };
-
-  materializeCoreOperand :: Bool -> Bool -> Map XName CGBinding -> Core.CoreExpr -> Build ((,) (Map XName CGBinding) XErased);
-  materializeCoreOperand strict forceNow scope expr =
-    if L.not forceNow && L.not (Core.hasJoin expr) then
-      case Core.toErasedMaybe expr of {
-        Just xe -> cgPure ((,) scope xe);
-        Nothing -> failure "LLVM internal error: join-free CoreExpr operand conversion failed"
-      }
-    else do {
-      n <- gets serial;
-      modify (withSerial (L.advanceIdentity n 1));
-      let { tmp = XName (0 - 2000000000 - n) "core.op" };
-      reg <- if strict then evaluateCore scope expr else thunkCore scope expr;
-      cgPure ((,) (M.insert O.compareName tmp (CGBinding reg strict) scope) (XEVar tmp))
-    };
-
-  evaluateCore :: Map XName CGBinding -> Core.CoreExpr -> Build String;
-  evaluateCore scope expr =
-    if L.not (Core.hasJoin expr) then
-      case Core.toErasedMaybe expr of {
-        Just xe -> evaluate scope xe;
-        Nothing -> failure "LLVM internal error: join-free CoreExpr failed conversion"
-      }
-    else case expr of {
-      Core.CJoin Core.JoinST _ _ _ _ ->
-        failure "LLVM internal error: JoinST outside runST context";
-      Core.CJoinRec Core.JoinST _ _ ->
-        failure "LLVM internal error: JoinRec ST outside runST context";
-      Core.CJoin Core.JoinIO _ _ _ _ ->
-        failure "LLVM internal error: JoinIO outside PIOBind continuation";
-      Core.CJoinRec Core.JoinIO _ _ ->
-        failure "LLVM internal error: JoinRec IO outside PIOBind continuation";
-      Core.CApp (Core.CPrim PRunST) ((:) act []) -> do {
-        raw <- executeSTCoreVal scope act;
-        forceBinding (CGBinding raw False)
-      };
-      Core.CApp (Core.CPrim PIOBind) ((:) act ((:) (Core.CLam ((:) x []) next) [])) ->
-        emitIOBindCore scope act x next;
-      Core.CApp (Core.CPrim PIfThenElse) ((:) _ ((:) _ ((:) _ []))) -> do {
-        saved <- get;
-        (,,) exitId exitLbl exitReg <- allocateJoinExit;
-        let {
-          jumpExit v = do {
-            predBlock <- gets block;
-            recordJoinIncoming exitId predBlock ((:) v []);
-            emit ("  br label %" ++ exitLbl)
-          }
-        };
-        finishCore Nothing jumpExit scope expr;
-        modify (restoreBranchCaches saved);
-        label exitLbl;
-        emitJoinPhiPlaceholder exitId;
-        cgPure exitReg
-      };
-      Core.CApp fn args -> do {
-        state <- get;
-        case WW.matchStrictWrapperCore (strictWrappers state) expr of {
-          Just (WW.StrictCtorCall ctor strictBits cArgs) -> do {
-            (,) tag arity <- lookupConstructor ctor;
-            if L.length cArgs == arity && L.length strictBits == arity then do {
-              let {
-                step ((,) sc acc) ((,) isStrict arg) =
-                  if isStrict then do {
-                    v <- evaluateCore sc arg;
-                    sc' <- markForcedCoreExpr arg v sc;
-                    cgPure ((,) sc' ((:) v acc))
-                  } else do {
-                    v <- thunkCore sc arg;
-                    cgPure ((,) sc ((:) v acc))
-                  }
-              };
-              (,) _ revFields <- L.foldM step ((,) scope []) (L.zip strictBits cArgs);
-              staticOrDynamicConstructor tag (L.reverse revFields)
-            } else do {
-              (,) scope1 fnXe <- materializeCoreOperand True False scope fn;
-              (,) scope2 argXes <-
-                L.foldM (\((,) sc acc) a -> do {
-                  (,) sc' a' <- materializeCoreOperand False False sc a;
-                  cgPure ((,) sc' ((:) a' acc))
-                }) ((,) scope1 []) args;
-              evaluate scope2 (L.foldl XEApp fnXe (L.reverse argXes))
-            }
+        case O.applications expr of {
+          (,) (IR.CPrim PIfThenElse) [cond, yes, no] -> do {
+            v <- evaluate scope cond;
+            test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
+            finishChoice test (finish scope yes) (finish scope no)
           };
-          Nothing -> do {
-            let {
-              strictArgs =
-                case fn of {
-                  Core.CPrim p -> L.length args == P.primitiveArity p && P.primitiveStrict p;
-                  _ -> False
+          (,) (IR.CPrim PSeq) [first, second] ->
+            case first of {
+              IR.CVar x ->
+                if isUnboxedVarBinding scope x then finishKnown scope second
+                else do {
+                  v <- evaluate scope first;
+                  scope' <- markForcedExpr first v scope;
+                  finishKnown scope' second
                 };
-              isPureLiteral e =
-                case e of {
-                  Core.CLit _ -> True;
-                  _ -> False
-                }
+              _ -> do {
+                v <- evaluate scope first;
+                scope' <- markForcedExpr first v scope;
+                finishKnown scope' second
+              }
             };
-            (,) scope1 fnXe <- materializeCoreOperand True False scope fn;
-            (,) scope2 argXes <-
-              L.foldM (\((,) sc acc) a -> do {
-                let { forceNow = strictArgs && L.not (isPureLiteral a) };
-                (,) sc' a' <- materializeCoreOperand strictArgs forceNow sc a;
-                cgPure ((,) sc' ((:) a' acc))
-              }) ((,) scope1 []) args;
-            evaluate scope2 (L.foldl XEApp fnXe (L.reverse argXes))
+          _ -> do {
+            v <- evaluate scope expr;
+            cont v
           }
         }
-      };
-      Core.CLam ((:) param rest) body -> do {
-        state <- get;
-        let {
-          inner = if L.null rest then body else Core.CLam rest body;
-          activeIds = joinTargetIds state
-        };
-        if Core.hasJumpTo activeIds inner
-        then failure "LLVM internal error: lambda closure captures enclosing join target"
-        else do {
-          let {
-            captures = S.toList (A.neededFreeExcluding (staticExcluded state) (functions state)
-              (S.delete O.compareName param (Core.freeCore inner)))
-          };
-          code <- callbackCore captures (Just param) inner;
-          if L.null captures then staticClosureConstant code
-          else emitClosure scope code captures
-        }
-      };
-      _ -> do {
-        saved <- get;
-        (,,) exitId exitLbl exitReg <- allocateJoinExit;
-        let {
-          jumpExit v = do {
-            predBlock <- gets block;
-            recordJoinIncoming exitId predBlock ((:) v []);
-            emit ("  br label %" ++ exitLbl)
-          }
-        };
-        finishCore Nothing jumpExit scope expr;
-        modify (restoreBranchCaches saved);
-        label exitLbl;
-        emitJoinPhiPlaceholder exitId;
-        cgPure exitReg
-      }
     };
 
   -- Immediate ST execution with first-class JoinST / CJoinRec JoinST.
-  executeSTCoreVal :: Map XName CGBinding -> Core.CoreExpr -> Build String;
+  executeSTCoreVal :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   executeSTCoreVal scope expr =
-    if L.not (Core.hasJoin expr) then
-      case Core.toErasedMaybe expr of {
-        Just xe -> executeST "512" scope xe;
-        Nothing -> failure "LLVM invalid join-free ST expression"
-      }
+    if L.not (IR.hasJoin expr) then executeST "512" scope expr
     else do {
       saved <- get;
       (,,) exitId exitLbl exitReg <- allocateJoinExit;
@@ -4728,18 +3792,16 @@ module Bootstrap.LLVM.Codegen where {
       cgPure exitReg
     };
 
-  executeSTCore :: (String -> Build ()) -> Map XName CGBinding -> Core.CoreExpr -> Build ();
+  executeSTCore :: (String -> Build ()) -> Map XName CGBinding -> IR.CoreExpr -> Build ();
   executeSTCore cont scope expr = executeSTCoreWith False Nothing cont scope expr;
 
-  executeSTCoreWith :: Bool -> Maybe A.LetDemands -> (String -> Build ()) -> Map XName CGBinding -> Core.CoreExpr -> Build ();
+  executeSTCoreWith :: Bool -> Maybe A.LetDemands -> (String -> Build ()) -> Map XName CGBinding -> IR.CoreExpr -> Build ();
   executeSTCoreWith inChain pending cont scope expr =
-    if L.not inChain && L.not (Core.hasJoin expr) then
-      case Core.toErasedMaybe expr of {
-        Just xe -> do { v <- executeST "512" scope xe; cont v };
-        Nothing -> failure "LLVM invalid join-free ST expression"
-      }
-    else case expr of {
-      Core.CJoin Core.JoinST j params rhs body -> do {
+    if L.not inChain && L.not (IR.hasJoin expr) then do {
+      v <- executeST "512" scope expr;
+      cont v
+    } else case expr of {
+      IR.CJoin IR.JoinST j params rhs body -> do {
         saved <- get;
         jLbl <- fresh "join.st.";
         pRegs <- L.mapM (\_ -> fresh "%jp.") params;
@@ -4760,7 +3822,7 @@ module Bootstrap.LLVM.Codegen where {
           executeSTCoreWith False Nothing cont rhsScope rhs
         } else cgPure ()
       };
-      Core.CJoinRec Core.JoinST defs body -> do {
+      IR.CJoinRec IR.JoinST defs body -> do {
         saved <- get;
         plans <- L.mapM (\((,,) j params rhs) -> do {
           jLbl <- fresh "joinrec.st.";
@@ -4782,92 +3844,84 @@ module Bootstrap.LLVM.Codegen where {
           executeSTCoreWith False Nothing cont rhsScope rhs
         }) plans
       };
-      Core.CJoin Core.JoinPure _ _ _ _ ->
+      IR.CJoin IR.JoinPure _ _ _ _ ->
         failure "LLVM internal error: JoinPure inside runST context";
-      Core.CJoinRec Core.JoinPure _ _ ->
+      IR.CJoinRec IR.JoinPure _ _ ->
         failure "LLVM internal error: JoinRec Pure inside runST context";
-      Core.CJoin Core.JoinIO _ _ _ _ ->
+      IR.CJoin IR.JoinIO _ _ _ _ ->
         failure "LLVM internal error: JoinIO inside runST context";
-      Core.CJoinRec Core.JoinIO _ _ ->
+      IR.CJoinRec IR.JoinIO _ _ ->
         failure "LLVM internal error: JoinRec IO inside runST context";
-      Core.CJump j args -> emitCoreJump scope j args;
-      Core.CLet n rhs body -> do {
-        state <- get;
-        let { fs = functions state };
+      IR.CJump j args -> emitCoreJump scope j args;
+      IR.CLet n _ rhs body -> do {
+        fs <- gets functions;
         if M.member O.compareName n fs
         then executeSTCoreWith True (popPendingDemands pending) cont scope body
-        else do {
-          let {
-            demands = resolveCoreLetDemands state fs pending body;
-            isFactory = isCrateFactoryCore state rhs
-          };
-          case demands of {
-            A.LetDemands entry rest -> do {
-              known <- gets forcedValues;
-              let { strict = isFactory || nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
-              val <- if strict then evaluateCore scope rhs else thunkCore scope rhs;
-              executeSTCoreWith True rest cont (M.insert O.compareName n (CGBinding val strict) scope) body
-            }
-          }
-        }
+        else emitDemandedLet pending fs scope n rhs body (\rest sc b -> executeSTCoreWith True rest cont sc b)
       };
-      Core.CLetRec defs body -> do {
-        recursive <- recursiveBindingsCore scope defs body;
+      IR.CLetRec defs body -> do {
+        recursive <- recursiveBindings scope defs body;
         executeSTCoreWith False Nothing cont recursive body
       };
-      Core.CCase scrut mb alts ->
-        if inChain && L.not (Core.hasJoin expr) then
-          case Core.toErasedMaybe expr of {
-            Just xe -> do { v <- executeST "512" scope xe; cont v };
-            Nothing -> failure "LLVM invalid join-free ST expression"
-          }
-        else case Core.isSeqCase expr of {
+      IR.CCase scrut mb _ alts ->
+        if inChain && L.not (IR.hasJoin expr) then do {
+          v <- executeST "512" scope expr;
+          cont v
+        } else case IR.isSeqCore expr of {
           Just ((,) first second) -> do {
-            v <- evaluateCore scope first;
-            scope' <- markForcedCoreExpr first v scope;
+            v <- evaluate scope first;
+            scope' <- markForcedExpr first v scope;
             executeSTCoreWith False Nothing cont scope' second
           };
-          Nothing -> finishCoreCase (executeSTCoreWith False Nothing cont) scope scrut mb alts
+          Nothing -> finishCase (executeSTCoreWith False Nothing cont) scope scrut mb alts
         };
-      Core.CApp (Core.CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) -> do {
-        v <- evaluateCore scope cond;
-        test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
-        finishChoice test (executeSTCoreWith False Nothing cont scope yes) (executeSTCoreWith False Nothing cont scope no)
-      };
-      Core.CApp (Core.CPrim PSTBind) ((:) act ((:) (Core.CLam ((:) x []) next) [])) -> do {
-        v <- executeSTCoreVal scope act;
-        executeSTCoreWith False Nothing cont (M.insert O.compareName x (CGBinding v False) scope) next
-      };
-      Core.CApp (Core.CPrim PSTReturn) ((:) val []) -> do {
-        v <- thunkCore scope val;
-        cont v
-      };
       _ ->
-        if inChain && L.not (Core.hasJoin expr) then
-          case Core.toErasedMaybe expr of {
-            Just xe -> do { v <- executeST "512" scope xe; cont v };
-            Nothing -> failure "LLVM invalid join-free ST expression"
-          }
-        else do {
-          act <- evaluateCore scope expr;
-          v <- call "@mlf_execute_st_lazy" (args1 (pointer act));
+        if inChain && L.not (IR.hasJoin expr) then do {
+          v <- executeST "512" scope expr;
           cont v
+        } else case O.applications expr of {
+          (,) (IR.CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) -> do {
+            v <- evaluate scope cond;
+            test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
+            finishChoice test (executeSTCoreWith False Nothing cont scope yes) (executeSTCoreWith False Nothing cont scope no)
+          };
+          (,) (IR.CPrim PSTBind) ((:) act ((:) contExpr [])) ->
+            case contExpr of {
+              IR.CLam x _ next -> do {
+                v <- executeSTCoreVal scope act;
+                executeSTCoreWith False Nothing cont (M.insert O.compareName x (CGBinding v False) scope) next
+              };
+              _ -> do {
+                actVal <- evaluate scope expr;
+                v <- call "@mlf_execute_st_lazy" (args1 (pointer actVal));
+                cont v
+              }
+            };
+          (,) (IR.CPrim PSTReturn) ((:) val []) -> do {
+            v <- thunk scope val;
+            cont v
+          };
+          _ -> do {
+            act <- evaluate scope expr;
+            v <- call "@mlf_execute_st_lazy" (args1 (pointer act));
+            cont v
+          }
         }
     };
 
   -- Lower PIOBind act (\x -> next) so the continuation closure runs inside
   -- mlf_run's IO_BIND step via executeIOActionCore (JoinIO), never under pure seq.
-  emitIOBindCore :: Map XName CGBinding -> Core.CoreExpr -> XName -> Core.CoreExpr -> Build String;
+  emitIOBindCore :: Map XName CGBinding -> IR.CoreExpr -> XName -> IR.CoreExpr -> Build String;
   emitIOBindCore scope act x next = do {
     state <- get;
     let { activeIds = joinTargetIds state };
     if Core.hasJumpTo activeIds next
     then failure "LLVM internal error: PIOBind continuation captures enclosing join target"
     else do {
-      actVal <- thunkCore scope act;
+      actVal <- thunk scope act;
       let {
         captures = S.toList (A.neededFreeExcluding (staticExcluded state) (functions state)
-          (S.delete O.compareName x (Core.freeCore next)))
+          (S.delete O.compareName x (IR.free next)))
       };
       code <- fresh "@mlf.io.";
       definitionBody code (args2 "ptr %env" "ptr %arg") (do {
@@ -4882,13 +3936,13 @@ module Bootstrap.LLVM.Codegen where {
     }
   };
 
-  executeIOActionCore :: Map XName CGBinding -> Core.CoreExpr -> Build ();
+  executeIOActionCore :: Map XName CGBinding -> IR.CoreExpr -> Build ();
   executeIOActionCore = executeIOActionCoreWith Nothing;
 
-  executeIOActionCoreWith :: Maybe A.LetDemands -> Map XName CGBinding -> Core.CoreExpr -> Build ();
+  executeIOActionCoreWith :: Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build ();
   executeIOActionCoreWith pending scope expr =
     case expr of {
-      Core.CJoin Core.JoinIO j params rhs body -> do {
+      IR.CJoin IR.JoinIO j params rhs body -> do {
         saved <- get;
         jLbl <- fresh "join.io.";
         pRegs <- L.mapM (\_ -> fresh "%jp.") params;
@@ -4909,7 +3963,7 @@ module Bootstrap.LLVM.Codegen where {
           executeIOActionCoreWith Nothing rhsScope rhs
         } else cgPure ()
       };
-      Core.CJoinRec Core.JoinIO defs body -> do {
+      IR.CJoinRec IR.JoinIO defs body -> do {
         saved <- get;
         plans <- L.mapM (\((,,) j params rhs) -> do {
           jLbl <- fresh "joinrec.io.";
@@ -4931,76 +3985,72 @@ module Bootstrap.LLVM.Codegen where {
           executeIOActionCoreWith Nothing rhsScope rhs
         }) plans
       };
-      Core.CJoin Core.JoinPure _ _ _ _ ->
+      IR.CJoin IR.JoinPure _ _ _ _ ->
         failure "LLVM internal error: JoinPure inside JoinIO context";
-      Core.CJoinRec Core.JoinPure _ _ ->
+      IR.CJoinRec IR.JoinPure _ _ ->
         failure "LLVM internal error: JoinRec Pure inside JoinIO context";
-      Core.CJoin Core.JoinST _ _ _ _ ->
+      IR.CJoin IR.JoinST _ _ _ _ ->
         failure "LLVM internal error: JoinST inside JoinIO context";
-      Core.CJoinRec Core.JoinST _ _ ->
+      IR.CJoinRec IR.JoinST _ _ ->
         failure "LLVM internal error: JoinRec ST inside JoinIO context";
-      Core.CJump j args -> emitCoreJump scope j args;
-      Core.CLet n rhs body -> do {
-        state <- get;
-        let { fs = functions state };
+      IR.CJump j args -> emitCoreJump scope j args;
+      IR.CLet n _ rhs body -> do {
+        fs <- gets functions;
         if M.member O.compareName n fs
         then executeIOActionCoreWith (popPendingDemands pending) scope body
-        else do {
-          let {
-            demands = resolveCoreLetDemands state fs pending body;
-            isFactory = isCrateFactoryCore state rhs
-          };
-          case demands of {
-            A.LetDemands entry rest -> do {
-              known <- gets forcedValues;
-              let { strict = isFactory || nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
-              val <- if strict then evaluateCore scope rhs else thunkCore scope rhs;
-              executeIOActionCoreWith rest (M.insert O.compareName n (CGBinding val strict) scope) body
-            }
-          }
-        }
+        else emitDemandedLet pending fs scope n rhs body executeIOActionCoreWith
       };
-      Core.CLetRec defs body -> do {
-        recursive <- recursiveBindingsCore scope defs body;
+      IR.CLetRec defs body -> do {
+        recursive <- recursiveBindings scope defs body;
         executeIOActionCore recursive body
       };
-      Core.CCase scrut mb alts ->
-        case Core.isSeqCase expr of {
+      IR.CCase scrut mb _ alts ->
+        case IR.isSeqCore expr of {
           Just ((,) first second) -> do {
-            v <- evaluateCore scope first;
-            scope' <- markForcedCoreExpr first v scope;
+            v <- evaluate scope first;
+            scope' <- markForcedExpr first v scope;
             executeIOActionCore scope' second
           };
-          Nothing -> finishCoreCase executeIOActionCore scope scrut mb alts
+          Nothing -> finishCase executeIOActionCore scope scrut mb alts
         };
-      Core.CApp (Core.CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) -> do {
-        v <- evaluateCore scope cond;
-        test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
-        finishChoice test (executeIOActionCore scope yes) (executeIOActionCore scope no)
-      };
-      Core.CApp (Core.CPrim PIOBind) ((:) act ((:) (Core.CLam ((:) x []) next) [])) ->
-        if Core.isDirectIOAction act then do {
-          v <- executeIOValCore scope act;
-          executeIOActionCore (M.insert O.compareName x (CGBinding v False) scope) next
-        } else do {
-          actVal <- emitIOBindCore scope act x next;
-          emit ("  ret ptr " ++ actVal)
-        };
-      Core.CApp (Core.CPrim PIOReturn) ((:) val []) -> do {
-        v <- thunkCore scope val;
-        res <- call "@mlf_prim1" (args2 (number (P.primitiveCode PIOReturn)) (pointer v));
-        emit ("  ret ptr " ++ res)
-      };
-      _ -> do {
-        actVal <- evaluateCore scope expr;
-        emit ("  ret ptr " ++ actVal)
-      }
+      _ ->
+        case O.applications expr of {
+          (,) (IR.CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) -> do {
+            v <- evaluate scope cond;
+            test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
+            finishChoice test (executeIOActionCore scope yes) (executeIOActionCore scope no)
+          };
+          (,) (IR.CPrim PIOBind) ((:) act ((:) contExpr [])) ->
+            case contExpr of {
+              IR.CLam x _ next ->
+                if Core.isDirectIOAction act then do {
+                  v <- executeIOValCore scope act;
+                  executeIOActionCore (M.insert O.compareName x (CGBinding v False) scope) next
+                } else do {
+                  actVal <- emitIOBindCore scope act x next;
+                  emit ("  ret ptr " ++ actVal)
+                };
+              _ -> do {
+                actVal <- evaluate scope expr;
+                emit ("  ret ptr " ++ actVal)
+              }
+            };
+          (,) (IR.CPrim PIOReturn) ((:) val []) -> do {
+            v <- thunk scope val;
+            res <- call "@mlf_prim1" (args2 (number (P.primitiveCode PIOReturn)) (pointer v));
+            emit ("  ret ptr " ++ res)
+          };
+          _ -> do {
+            actVal <- evaluate scope expr;
+            emit ("  ret ptr " ++ actVal)
+          }
+        }
     };
 
-  executeIOArrayCore :: Map XName CGBinding -> Primitive -> [] Core.CoreExpr -> Build String;
+  executeIOArrayCore :: Map XName CGBinding -> Primitive -> [] IR.CoreExpr -> Build String;
   executeIOArrayCore scope p args = do {
     arr <- case args of {
-      (:) a _ -> evaluateCore scope a;
+      (:) a _ -> evaluate scope a;
       [] -> failure "LLVM missing IO array operand"
     };
     view <- arrayView arr;
@@ -5009,7 +4059,7 @@ module Bootstrap.LLVM.Codegen where {
         if N.lengthOperation p then N.tagInteger len
         else case args of {
           (:) _ ((:) idxExpr rest) -> do {
-            index <- evaluateCore scope idxExpr;
+            index <- evaluate scope idxExpr;
             bits <- result ("ptrtoint ptr " ++ index ++ " to i64");
             i <- result ("ashr i64 " ++ bits ++ ", 1");
             low <- result ("and i64 " ++ bits ++ ", 1");
@@ -5034,7 +4084,7 @@ module Bootstrap.LLVM.Codegen where {
               PWriteByteArray ->
                 case rest of {
                   (:) valExpr [] -> do {
-                    v <- evaluateCore scope valExpr;
+                    v <- evaluate scope valExpr;
                     b <- N.numericByte v;
                     emit ("  store i8 " ++ b ++ ", ptr " ++ address ++ ", align 1, !tbaa !4");
                     cgPure (immediate 12)
@@ -5045,7 +4095,7 @@ module Bootstrap.LLVM.Codegen where {
               PWriteIntArray ->
                 case rest of {
                   (:) valExpr [] -> do {
-                    v <- evaluateCore scope valExpr;
+                    v <- evaluate scope valExpr;
                     -- Int values are evaluated to WHNF (63-bit tagged immediates or
                     -- oldgen/BDWGC GMP ints), never nursery-allocated: zero write barrier.
                     emit ("  store ptr " ++ v ++ ", ptr " ++ address ++ ", align 8, !tbaa !4");
@@ -5060,7 +4110,7 @@ module Bootstrap.LLVM.Codegen where {
               PWriteDoubleArray ->
                 case rest of {
                   (:) valExpr [] -> do {
-                    v <- evaluateCore scope valExpr;
+                    v <- evaluate scope valExpr;
                     d <- loadWhnfAt "double" v 8;
                     emit ("  store double " ++ d ++ ", ptr " ++ address ++ ", align 8, !tbaa !4");
                     cgPure (immediate 12)
@@ -5075,38 +4125,27 @@ module Bootstrap.LLVM.Codegen where {
     }
   };
 
-  executeIOValCore :: Map XName CGBinding -> Core.CoreExpr -> Build String;
+  executeIOValCore :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   executeIOValCore = executeIOValCoreWith Nothing;
 
-  executeIOValCoreWith :: Maybe A.LetDemands -> Map XName CGBinding -> Core.CoreExpr -> Build String;
+  executeIOValCoreWith :: Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build String;
   executeIOValCoreWith pending scope expr =
     case expr of {
-      Core.CLet n rhs body -> do {
-        state <- get;
-        let { fs = functions state };
+      IR.CLet n _ rhs body -> do {
+        fs <- gets functions;
         if M.member O.compareName n fs
         then executeIOValCoreWith (popPendingDemands pending) scope body
-        else do {
-          let { demands = resolveCoreLetDemands state fs pending body };
-          case demands of {
-            A.LetDemands entry rest -> do {
-              known <- gets forcedValues;
-              let { strict = nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
-              val <- if strict then evaluateCore scope rhs else thunkCore scope rhs;
-              executeIOValCoreWith rest (M.insert O.compareName n (CGBinding val strict) scope) body
-            }
-          }
-        }
+        else emitDemandedLet pending fs scope n rhs body executeIOValCoreWith
       };
-      Core.CLetRec defs body -> do {
-        recursive <- recursiveBindingsCore scope defs body;
+      IR.CLetRec defs body -> do {
+        recursive <- recursiveBindings scope defs body;
         executeIOValCore recursive body
       };
-      Core.CCase scrut mb alts ->
-        case Core.isSeqCase expr of {
+      IR.CCase scrut mb _ alts ->
+        case IR.isSeqCore expr of {
           Just ((,) first second) -> do {
-            v <- evaluateCore scope first;
-            scope' <- markForcedCoreExpr first v scope;
+            v <- evaluate scope first;
+            scope' <- markForcedExpr first v scope;
             executeIOValCore scope' second
           };
           Nothing -> do {
@@ -5120,62 +4159,73 @@ module Bootstrap.LLVM.Codegen where {
                 emit ("  br label %" ++ exitLbl)
               }
             };
-            finishCoreCase jumpArm scope scrut mb alts;
+            finishCase jumpArm scope scrut mb alts;
             modify (restoreBranchCaches saved);
             label exitLbl;
             emitJoinPhiPlaceholder exitId;
             cgPure exitReg
           }
         };
-      Core.CApp (Core.CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) -> do {
-        v <- evaluateCore scope cond;
-        test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
-        choose "ptr" test (executeIOValCore scope yes) (executeIOValCore scope no)
-      };
-      Core.CApp (Core.CPrim PIOBind) ((:) act ((:) (Core.CLam ((:) x []) next) [])) -> do {
-        v <- executeIOValCore scope act;
-        executeIOValCore (M.insert O.compareName x (CGBinding v False) scope) next
-      };
-      Core.CApp (Core.CPrim PIOReturn) ((:) val []) -> thunkCore scope val;
-      Core.CApp (Core.CPrim p) args ->
-        if N.arrayOperation p then executeIOArrayCore scope p args
-        else case p of {
-          PNewByteArray -> do { vs <- L.mapM (thunkCore scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
-          PNewIntArray -> do { vs <- L.mapM (thunkCore scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
-          PNewDoubleArray -> do { vs <- L.mapM (thunkCore scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
-          PByteArrayFromString -> do { vs <- L.mapM (evaluateCore scope) args; call "@mlf_bytes_from_string" (L.map pointer vs) };
-          PPutBytes -> do { vs <- L.mapM (thunkCore scope) args; call "@mlf_put_bytes" (L.map pointer vs) };
-          PReadIntTable -> do { vs <- L.mapM (thunkCore scope) args; call "@mlf_read_int_table" (L.map pointer vs) };
-          PWriteIntTable -> do { vs <- L.mapM (thunkCore scope) args; call "@mlf_write_int_table" (L.map pointer vs) };
-          _ -> failure "LLVM unsupported direct IO primitive"
-        };
-      Core.CPrim PGetByteLine -> call "@mlf_get_byte_line" [];
-      Core.CPrim PNewIntTable -> call "@mlf_new_int_table" [];
-      _ -> failure "LLVM unsupported direct IO value expression"
+      IR.CPrim PGetByteLine -> call "@mlf_get_byte_line" [];
+      IR.CPrim PNewIntTable -> call "@mlf_new_int_table" [];
+      _ ->
+        case O.applications expr of {
+          (,) (IR.CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) -> do {
+            v <- evaluate scope cond;
+            test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
+            choose "ptr" test (executeIOValCore scope yes) (executeIOValCore scope no)
+          };
+          (,) (IR.CPrim PIOBind) ((:) act ((:) contExpr [])) ->
+            case contExpr of {
+              IR.CLam x _ next -> do {
+                v <- executeIOValCore scope act;
+                executeIOValCore (M.insert O.compareName x (CGBinding v False) scope) next
+              };
+              _ -> failure "LLVM unsupported direct IO bind continuation"
+            };
+          (,) (IR.CPrim PIOReturn) ((:) val []) -> thunk scope val;
+          (,) (IR.CPrim p) args ->
+            if N.arrayOperation p then executeIOArrayCore scope p args
+            else case p of {
+              PNewByteArray -> do { vs <- L.mapM (thunk scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
+              PNewIntArray -> do { vs <- L.mapM (thunk scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
+              PNewDoubleArray -> do { vs <- L.mapM (thunk scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
+              PByteArrayFromString -> do { vs <- L.mapM (evaluate scope) args; call "@mlf_bytes_from_string" (L.map pointer vs) };
+              PPutBytes -> do { vs <- L.mapM (thunk scope) args; call "@mlf_put_bytes" (L.map pointer vs) };
+              PReadIntTable -> do { vs <- L.mapM (thunk scope) args; call "@mlf_read_int_table" (L.map pointer vs) };
+              PWriteIntTable -> do { vs <- L.mapM (thunk scope) args; call "@mlf_write_int_table" (L.map pointer vs) };
+              _ -> failure "LLVM unsupported direct IO primitive"
+            };
+          _ -> failure "LLVM unsupported direct IO value expression"
+        }
     };
 
   -- Keep the environment, closure and unary constructor allocations together.
   -- The exact factory takes every capture directly from its boxed worker ABI.
-  wrapsCapturedFunction :: Output -> [] XName -> XErased -> Bool;
-  wrapsCapturedFunction state arguments expression = case expression of {
-    XEApp (XEConstructor constructor) (XEAbs binder body) ->
-      case M.lookup compareString constructor (constructors state) of {
-        Just ((,) _ 1) -> let { captures = callbackNames state binder body } in
-          L.not (L.null captures) && L.null (L.drop 4 captures) &&
-          L.all (\name -> L.elem O.eqName name arguments) captures;
+  wrapsCapturedFunction :: Output -> [] XName -> IR.CoreExpr -> Bool;
+  wrapsCapturedFunction state arguments expression = case O.applications expression of {
+    (,) (IR.CCon constructor) [arg] ->
+      case arg of {
+        IR.CLam binder _ body ->
+          case M.lookup compareString constructor (constructors state) of {
+            Just ((,) _ 1) -> let { captures = callbackNames state binder body } in
+              L.not (L.null captures) && L.null (L.drop 4 captures) &&
+              L.all (\name -> L.elem O.eqName name arguments) captures;
+            _ -> False
+          };
         _ -> False
       };
     _ -> False
   };
-  finishWorker :: Int -> Map XName CGBinding -> XErased -> Build ();
+  finishWorker :: Int -> Map XName CGBinding -> IR.CoreExpr -> Build ();
   finishWorker arity = finishWorkerSized ((,) arity arity);
-  finishOrdinary :: Int -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinary :: Int -> Map XName CGBinding -> IR.CoreExpr -> Build ();
   finishOrdinary arity = finishOrdinarySized ((,) arity arity);
-  finishOrdinaryWithDemands :: Int -> Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinaryWithDemands :: Int -> Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build ();
   finishOrdinaryWithDemands arity = finishOrdinaryWithDemandsSized ((,) arity arity);
-  finishOrdinaryBody :: Int -> Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinaryBody :: Int -> Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build ();
   finishOrdinaryBody arity = finishOrdinaryBodySized ((,) arity arity);
-  finishWorkerSized :: (,) Int Int -> Map XName CGBinding -> XErased -> Build ();
+  finishWorkerSized :: (,) Int Int -> Map XName CGBinding -> IR.CoreExpr -> Build ();
   finishWorkerSized arity scope expression = do {
     state <- get;
     case integerReduction state scope expression of {
@@ -5191,39 +4241,41 @@ module Bootstrap.LLVM.Codegen where {
   -- as a progression. The template preserves the leaves' lazy lets and calls.
   reductionLiteral :: XName;
   reductionLiteral = XName (0 - 9223372036854775807 - 1) "reduction literal";
-  integerSumLeaves :: [] XErased -> [] XErased;
+  integerSumLeaves :: [] IR.CoreExpr -> [] IR.CoreExpr;
   integerSumLeaves pending = case pending of {
     [] -> [];
-    (:) expression rest -> case expression of {
-      XEApp (XEApp (XEPrimitive PAddInt) left) right -> integerSumLeaves ((:) left ((:) right rest));
+    (:) expression rest -> case O.applications expression of {
+      (,) (IR.CPrim PAddInt) [left, right] -> integerSumLeaves ((:) left ((:) right rest));
       _ -> (:) expression (integerSumLeaves rest)
     }
   };
-  literalTemplate :: XErased -> Maybe ((,) XErased (Maybe Int));
+  literalTemplate :: IR.CoreExpr -> Maybe ((,) IR.CoreExpr (Maybe Int));
   literalTemplate expression = let {
     intact = Just ((,) expression Nothing);
+    combineConst first second = case first of {
+      Nothing -> Just second;
+      Just _ -> case second of { Nothing -> Just first; Just _ -> Nothing }
+    };
     matchPair merge left right = do {
       (,) a first <- literalTemplate left;
       (,) b second <- literalTemplate right;
-      constant <- case first of {
-        Nothing -> Just second;
-        Just _ -> case second of { Nothing -> Just first; Just _ -> Nothing }
-      };
+      constant <- combineConst first second;
       Just ((,) (merge a b) constant)
     }
   } in case expression of {
-    XEInt n -> if n >= (0 - 4611686018427387904) && n < 4611686018427387904
-      then Just ((,) (XEVar reductionLiteral) (Just n)) else Nothing;
-    XEVar n -> if O.eqName n reductionLiteral then Nothing else intact;
-    XEPrimitive _ -> intact;
-    XEApp f a -> matchPair XEApp f a;
-    XELet n a b -> if O.eqName n reductionLiteral then Nothing else matchPair (XELet n) a b;
-    XECase subject [XErasedAlternative pattern body] ->
-      if L.any (O.eqName reductionLiteral) (X.patternNames pattern) then Nothing
-      else matchPair (\value branch -> XECase value [XErasedAlternative pattern branch]) subject body;
+    IR.CInt n -> if n >= (0 - 4611686018427387904) && n < 4611686018427387904
+      then Just ((,) (IR.CVar reductionLiteral) (Just n)) else Nothing;
+    IR.CVar n -> if O.eqName n reductionLiteral then Nothing else intact;
+    IR.CPrim _ -> intact;
+    IR.CApp f a -> matchPair IR.CApp f a;
+    IR.CLet n rep a b -> if O.eqName n reductionLiteral then Nothing else matchPair (IR.CLet n rep) a b;
+    IR.CCase subject mb rep [IR.CoreAlt pattern body] ->
+      if (case mb of { Just m -> O.eqName reductionLiteral m; Nothing -> False }) ||
+         L.any (O.eqName reductionLiteral) (X.patternNames pattern) then Nothing
+      else matchPair (\value branch -> IR.CCase value mb rep [IR.CoreAlt pattern branch]) subject body;
     _ -> Nothing
   };
-  matchReductionLeaf :: Output -> XErased -> Maybe ((,,) XErased ([] String) Int);
+  matchReductionLeaf :: Output -> IR.CoreExpr -> Maybe ((,,) IR.CoreExpr ([] String) Int);
   matchReductionLeaf state leaf = case literalTemplate leaf of {
     Just ((,) template (Just literal)) -> do {
       fields <- callbackTerm state M.empty template;
@@ -5231,7 +4283,7 @@ module Bootstrap.LLVM.Codegen where {
     };
     _ -> Nothing
   };
-  integerReduction :: Output -> Map XName CGBinding -> XErased -> Maybe ((,,,) XErased Int Int Int);
+  integerReduction :: Output -> Map XName CGBinding -> IR.CoreExpr -> Maybe ((,,,) IR.CoreExpr Int Int Int);
   integerReduction state scope expression =
     if M.member O.compareName reductionLiteral scope ||
        M.member O.compareName reductionLiteral (functions state)
@@ -5255,7 +4307,7 @@ module Bootstrap.LLVM.Codegen where {
         };
         _ -> Nothing
     };
-  emitIntegerReduction :: Map XName CGBinding -> XErased -> Int -> Int -> Int -> Build String;
+  emitIntegerReduction :: Map XName CGBinding -> IR.CoreExpr -> Int -> Int -> Int -> Build String;
   emitIntegerReduction scope template start step count = do {
     saved <- get;
     origin <- gets block;
@@ -5286,26 +4338,30 @@ module Bootstrap.LLVM.Codegen where {
   -- In a large module, preserve a branching worker's tail transfer to a peer.
   -- Inlining these workers into each other duplicates the branches along the
   -- chain. Straight-line wrappers and calls with a different ABI stay eligible.
-  hasBranchTailTransfer :: Output -> XName -> Int -> XErased -> Bool;
+  hasBranchTailTransfer :: Output -> XName -> Int -> IR.CoreExpr -> Bool;
   hasBranchTailTransfer state owner arity expression = let {
     tailCall term = case O.applications term of {
-      (,) (XEVar name) args -> L.not (O.eqName owner name) && L.isJust (ordinaryTailTarget state (arity + workerPadding state (O.nameId owner)) name args);
+      (,) (IR.CVar name) args -> L.not (O.eqName owner name) && L.isJust (ordinaryTailTarget state (arity + workerPadding state (O.nameId owner)) name args);
       _ -> False
     }
   } in case expression of {
-    XECase _ alternatives -> L.any (\(XErasedAlternative _ branch) -> tailCall branch) alternatives;
+    IR.CCase _ _ _ alternatives ->
+      case IR.isSeqCore expression of {
+        Just _ -> False;
+        Nothing -> L.any (\(IR.CoreAlt _ branch) -> tailCall branch) alternatives
+      };
     _ -> case O.applications expression of {
-      (,) (XEPrimitive PIfThenElse) [_,yes,no] -> tailCall yes || tailCall no;
+      (,) (IR.CPrim PIfThenElse) [_,yes,no] -> tailCall yes || tailCall no;
       _ -> False
     }
   };
-  ordinaryTailTarget :: Output -> Int -> XName -> [] XErased -> Maybe A.WorkerFunction;
+  ordinaryTailTarget :: Output -> Int -> XName -> [] IR.CoreExpr -> Maybe A.WorkerFunction;
   ordinaryTailTarget state arity name args = case boxedTailTarget state name args of {
     Just f -> if L.length (A.captures f) + L.length args + workerPadding state (O.nameId name) == arity
       then Just f else Nothing;
     Nothing -> Nothing
   };
-  boxedTailTarget :: Output -> XName -> [] XErased -> Maybe A.WorkerFunction;
+  boxedTailTarget :: Output -> XName -> [] IR.CoreExpr -> Maybe A.WorkerFunction;
   boxedTailTarget state name args = case M.lookup O.compareName name (functions state) of {
     Just f -> if L.length args == L.length (A.parameters f) &&
       L.not (IM.member (O.nameId name) (strictWrappers state)) &&
@@ -5322,7 +4378,7 @@ module Bootstrap.LLVM.Codegen where {
     callPrivateHelper "@mlf.application.inline" (args2 (pointer f) (pointer a))
   };
   dynamicResult state expression = case O.applications expression of {
-    (,) (XEVar name) args -> L.not (L.null args) && (case M.lookup O.compareName name (functions state) of {
+    (,) (IR.CVar name) args -> L.not (L.null args) && (case M.lookup O.compareName name (functions state) of {
       Nothing -> True;
       Just f -> L.length args > L.length (A.parameters f)
     });
@@ -5331,25 +4387,38 @@ module Bootstrap.LLVM.Codegen where {
   continuationClosure scope expression = do {
     state <- get;
     let { selectable branch = case branch of {
-      XEVar _ -> True; XEApp _ _ -> dynamicResult state branch; _ -> False
+      IR.CVar _ -> True; IR.CApp _ _ -> dynamicResult state branch; _ -> False
     } };
     let { branch local body = case body of {
-      XEVar n -> do { binding <- lookupName local n; bindingOperand binding };
-      XEApp f a -> if dynamicResult state body then returnApplication local f a else evaluate local body;
+      IR.CVar n -> do { binding <- lookupName local n; bindingOperand binding };
+      IR.CApp _ _ -> if dynamicResult state body then case splitLastApp body of {
+        Just ((,) f a) -> returnApplication local f a;
+        Nothing -> evaluate local body
+      } else evaluate local body;
       _ -> evaluate local body
     } };
-    case expression of {
-      XECase subject alts -> if L.any (\(XErasedAlternative _ body) -> selectable body) alts
-        then evaluateCase branch scope subject alts else evaluate scope expression;
-      XEApp f a -> case O.applications a of {
-        (,) (XEVar next) args -> case boxedTailTarget state next args of {
-          Just target -> if dynamicResult state expression then do {
-            resumes <- applicationResume state next target;
-            if resumes then returnApplication scope f a else evaluate scope expression
-          } else evaluate scope expression;
-          Nothing -> evaluate scope expression
+    if hasTailJoin expression then evaluate scope expression
+    else case expression of {
+      IR.CCase subject mb _ alts ->
+        case IR.isSeqCore expression of {
+          Just _ -> evaluate scope expression;
+          Nothing ->
+            if L.any (\(IR.CoreAlt _ body) -> selectable body) alts
+            then evaluateCase branch scope subject mb alts
+            else evaluate scope expression
         };
-        _ -> evaluate scope expression
+      IR.CApp _ _ -> case splitLastApp expression of {
+        Just ((,) f a) -> case O.applications a of {
+          (,) (IR.CVar next) args -> case boxedTailTarget state next args of {
+            Just target -> if dynamicResult state expression then do {
+              resumes <- applicationResume state next target;
+              if resumes then returnApplication scope f a else evaluate scope expression
+            } else evaluate scope expression;
+            Nothing -> evaluate scope expression
+          };
+          _ -> evaluate scope expression
+        };
+        Nothing -> evaluate scope expression
       };
       _ -> evaluate scope expression
     }
@@ -5360,14 +4429,16 @@ module Bootstrap.LLVM.Codegen where {
   hasRecursiveContinuation state self expression = let {
     look = hasRecursiveContinuation state self
   } in case expression of {
-    XELet n rhs body -> case body of {
-      XEVar v -> if O.eqName n v then look rhs else False; _ -> look body
+    IR.CJoin _ _ _ rhs body -> look rhs || look body;
+    IR.CJoinRec _ defs body -> L.any (\((,,) _ _ rhs) -> look rhs) defs || look body;
+    IR.CLet n _ rhs body -> case body of {
+      IR.CVar v -> if O.eqName n v then look rhs else False; _ -> look body
     };
-    XELetRec _ body -> look body;
-    XECase _ alts -> L.any (\(XErasedAlternative _ branch) -> look branch) alts;
+    IR.CLetRec _ body -> look body;
+    IR.CCase _ _ _ alts -> L.any (\(IR.CoreAlt _ branch) -> look branch) alts;
     _ -> case O.applications expression of {
-      (,) (XEPrimitive PIfThenElse) [_,yes,no] -> look yes || look no;
-      (,) (XEPrimitive PSeq) [_,next] -> look next;
+      (,) (IR.CPrim PIfThenElse) [_,yes,no] -> look yes || look no;
+      (,) (IR.CPrim PSeq) [_,next] -> look next;
       _ -> dynamicResult state expression && O.occurrences 1 self expression > 0
     }
   };
@@ -5387,46 +4458,105 @@ module Bootstrap.LLVM.Codegen where {
   -- never addresses in the caller's frame. An extra-arity transfer also
   -- declines while the lexical scope still owns a local stack slot.
   -- Keep specialized entry selection, operand demand order and outlining rules.
-  hasOrdinaryTailTransfer :: Output -> Int -> XErased -> Bool;
+  hasOrdinaryTailTransfer :: Output -> Int -> IR.CoreExpr -> Bool;
   hasOrdinaryTailTransfer state arity expression = case expression of {
-    XELet n rhs body ->
-      if L.not (M.member O.compareName n (functions state)) && isErasedReturnAlias n body
+    IR.CJoin _ _ _ rhs body ->
+      hasOrdinaryTailTransfer state arity rhs || hasOrdinaryTailTransfer state arity body;
+    IR.CJoinRec _ defs body ->
+      L.any (\((,,) _ _ rhs) -> hasOrdinaryTailTransfer state arity rhs) defs ||
+      hasOrdinaryTailTransfer state arity body;
+    IR.CLet n _ rhs body ->
+      if L.not (M.member O.compareName n (functions state)) && isCoreReturnAlias n body
       then hasOrdinaryTailTransfer state arity rhs
       else hasOrdinaryTailTransfer state arity body;
-    XELetRec _ body -> hasOrdinaryTailTransfer state arity body;
-    XECase _ alternatives ->
-      L.any (\(XErasedAlternative _ branch) -> hasOrdinaryTailTransfer state arity branch) alternatives;
+    IR.CLetRec _ body -> hasOrdinaryTailTransfer state arity body;
+    IR.CCase _ _ _ alternatives ->
+      L.any (\(IR.CoreAlt _ branch) -> hasOrdinaryTailTransfer state arity branch) alternatives;
     _ -> case O.applications expression of {
-      (,) (XEPrimitive PIfThenElse) [_, yes, no] ->
+      (,) (IR.CPrim PIfThenElse) [_, yes, no] ->
         hasOrdinaryTailTransfer state arity yes || hasOrdinaryTailTransfer state arity no;
-      (,) (XEPrimitive PSeq) [_, next] -> hasOrdinaryTailTransfer state arity next;
-      (,) (XEVar name) args -> L.isJust (ordinaryTailTarget state arity name args);
+      (,) (IR.CPrim PSeq) [_, next] -> hasOrdinaryTailTransfer state arity next;
+      (,) (IR.CVar name) args -> L.isJust (ordinaryTailTarget state arity name args);
       _ -> False
     }
   };
-  finishOrdinarySized :: (,) Int Int -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinarySized :: (,) Int Int -> Map XName CGBinding -> IR.CoreExpr -> Build ();
   finishOrdinarySized arity = finishOrdinaryWithDemandsSized arity Nothing;
   finishOrdinaryWithDemandsSized = finishTransfer Nothing;
   finishTransfer deferred arity demands scope expression = do {
     prior <- gets emittedCount;
     state <- get;
     if O.remainingSize 128 expression < 0 && prior >= 4097 && L.not (L.isJust deferred) &&
+       L.not (IR.hasJoin expression) &&
+       L.not (Core.hasJumpTo (joinTargetIds state) expression) &&
        L.not (hasOrdinaryTailTransfer state (L.snd arity) expression) then do {
       value <- evaluate scope expression;
       emit ("  ret ptr " ++ value)
     } else finishTransferBody deferred arity demands scope expression
   };
-  finishOrdinaryValue :: Map XName CGBinding -> XErased -> Build ();
+  finishOrdinaryValue :: Map XName CGBinding -> IR.CoreExpr -> Build ();
   finishOrdinaryValue scope expression = do {
     value <- evaluateBody scope expression;
     emit ("  ret ptr " ++ value)
   };
-  finishOrdinaryBodySized :: (,) Int Int -> Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinaryBodySized :: (,) Int Int -> Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build ();
   finishOrdinaryBodySized = finishTransferBody Nothing;
   finishTransferBody deferred arity demands scope expression = let {
     finish = finishTransfer deferred arity Nothing
   } in case expression of {
-    XEVar name -> case deferred of {
+    IR.CJoin IR.JoinPure j params rhs body -> do {
+      saved <- get;
+      jLbl <- fresh "join.";
+      pRegs <- L.mapM (\_ -> fresh "%jp.") params;
+      let {
+        pNames = L.map L.snd params;
+        typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
+        sOrder = Core.joinStrictOrder pNames rhs;
+        strictSet = IS.fromList sOrder
+      };
+      registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
+      finish scope body;
+      cnt <- joinIncomingCount (O.nameId j);
+      if cnt > 0 then do {
+        modify (restoreBranchCaches saved);
+        label jLbl;
+        if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
+        let { rhsScope = bindJoinParamsTyped scope params pRegs strictSet };
+        finish rhsScope rhs
+      } else cgPure ()
+    };
+    IR.CJoinRec IR.JoinPure defs body -> do {
+      saved <- get;
+      plans <- L.mapM (\((,,) j params rhs) -> do {
+        jLbl <- fresh "joinrec.";
+        pRegs <- L.mapM (\_ -> fresh "%jp.") params;
+        let {
+          pNames = L.map L.snd params;
+          typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
+          sOrder = Core.joinStrictOrder pNames rhs
+        };
+        registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
+        cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
+      }) defs;
+      finish scope body;
+      L.mapM_ (\((,,,,) j params rhs jLbl ((,) pRegs sOrder)) -> do {
+        modify (restoreBranchCaches saved);
+        loopLabel jLbl;
+        if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
+        let { rhsScope = bindJoinParamsTyped scope params pRegs (IS.fromList sOrder) };
+        finish rhsScope rhs
+      }) plans
+    };
+    IR.CJoin IR.JoinST _ _ _ _ ->
+      failure "LLVM internal error: JoinST outside runST context";
+    IR.CJoinRec IR.JoinST _ _ ->
+      failure "LLVM internal error: JoinRec ST outside runST context";
+    IR.CJoin IR.JoinIO _ _ _ _ ->
+      failure "LLVM internal error: JoinIO outside PIOBind continuation";
+    IR.CJoinRec IR.JoinIO _ _ ->
+      failure "LLVM internal error: JoinRec IO outside PIOBind continuation";
+    IR.CJump j args -> emitCoreJump scope j args;
+    IR.CVar name -> case deferred of {
       Just ((,,) _ (ReturnParameter parameter) _) -> if O.eqName name parameter then do {
         value <- thunk scope expression;
         emit ("  ret ptr " ++ value)
@@ -5434,46 +4564,58 @@ module Bootstrap.LLVM.Codegen where {
       Just ((,,) _ ReturnApplication _) -> do { value <- thunk scope expression; emit ("  ret ptr " ++ value) };
       Nothing -> finishOrdinaryValue scope expression
     };
-    XELet n rhs body -> do {
+    IR.CLet n _ rhs body -> do {
       state <- get;
-      let {
-        fs = functions state;
-        -- A lazy result alias is itself in tail position. Prepare the
-        -- original worker operands at the point where that alias is forced.
-        direct = case body of {
-          XEVar result -> O.eqName n result && (case O.applications rhs of {
-            (,) (XEVar callee) args -> L.isJust (boxedTailTarget state callee args);
-            _ -> False
-          });
-          _ -> False
-        }
-      };
-      if direct then finish scope rhs else if M.member O.compareName n fs then finish scope body else
-        case matchLetCprCase state n rhs body of {
-          Just match ->
-            finishLetCprCase finish scope match;
-          Nothing ->
-            emitDemandedLet demands fs scope n rhs body (finishTransfer deferred arity)
-        }
+      let { fs = functions state };
+      if M.member O.compareName n fs then finish scope body
+      else if isCoreReturnAlias n body then finish scope rhs
+      else case matchLetCprCase state n rhs body of {
+        Just match ->
+          finishLetCprCase finish scope match;
+        Nothing ->
+          emitDemandedLet demands fs scope n rhs body (finishTransfer deferred arity)
+      }
     };
-    XELetRec bindings body -> do {
+    IR.CLetRec bindings body -> do {
       recursive <- recursiveBindings scope bindings body;
       finish recursive body
     };
-    XECase scrutinee alternatives ->
-      case lookupUnboxedProdErased scope scrutinee of {
-        Just ((,) ctor fMap) -> dispatchUnboxedProdErased finish scope ctor fMap alternatives;
-        Nothing -> do {
-          state <- get;
-          case matchCprCase state scrutinee alternatives of {
-            Just match ->
-              finishScrutineeCprCase finish scope match alternatives;
-            Nothing -> finishCase finish scope scrutinee alternatives
+    IR.CCase scrutinee mb _ alternatives ->
+      case IR.isSeqCore expression of {
+        Just ((,) first next) ->
+          case first of {
+            IR.CVar x ->
+              if isUnboxedVarBinding scope x then finish scope next
+              else do {
+                v <- evaluate scope first;
+                scope' <- markForcedExpr first v scope;
+                finish scope' next
+              };
+            _ -> do {
+              v <- evaluate scope first;
+              scope' <- markForcedExpr first v scope;
+              finish scope' next
+            }
+          };
+        Nothing ->
+          case lookupUnboxedProd scope scrutinee of {
+            Just ((,) ctor fMap) -> dispatchUnboxedProd finish scope ctor fMap mb alternatives;
+            Nothing -> do {
+              state <- get;
+              case mb of {
+                Nothing ->
+                  case matchCprCase state scrutinee alternatives of {
+                    Just match ->
+                      finishScrutineeCprCase finish scope match alternatives;
+                    Nothing -> finishCase finish scope scrutinee Nothing alternatives
+                  };
+                Just _ -> finishCase finish scope scrutinee mb alternatives
+              }
+            }
           }
-        }
       };
     _ -> case O.applications expression of {
-      (,) (XEPrimitive PIfThenElse) [condition,yes,no] ->
+      (,) (IR.CPrim PIfThenElse) [condition,yes,no] ->
         case integerCases condition yes no of {
           Just ((,,) name arms fallback) -> finishIntegerCases finish scope name arms fallback;
           Nothing -> do {
@@ -5482,22 +4624,22 @@ module Bootstrap.LLVM.Codegen where {
             finishChoice test (finish scope yes) (finish scope no)
           }
         };
-      (,) (XEPrimitive PSeq) [first,next] ->
+      (,) (IR.CPrim PSeq) [first,next] ->
         case first of {
-          XEVar x ->
+          IR.CVar x ->
             if isUnboxedVarBinding scope x then finish scope next
             else do {
               v <- evaluate scope first;
-              scope' <- markForcedErasedExpr first v scope;
+              scope' <- markForcedExpr first v scope;
               finish scope' next
             };
           _ -> do {
             v <- evaluate scope first;
-            scope' <- markForcedErasedExpr first v scope;
+            scope' <- markForcedExpr first v scope;
             finish scope' next
           }
         };
-      (,) (XEVar name) args -> do {
+      (,) (IR.CVar name) args -> do {
         state <- get;
         case ordinaryTailTarget state (L.snd arity) name args of {
           Just f -> if L.length (A.captures f) + L.length args /= L.fst arity && liveWorkerSlot scope
@@ -5511,12 +4653,12 @@ module Bootstrap.LLVM.Codegen where {
             emit ("  ret ptr " ++ value)
           };
           Nothing -> case deferred of {
-            Just ((,,) _ ReturnApplication _) -> case expression of {
-              XEApp f a -> if dynamicResult state expression then do {
+            Just ((,,) _ ReturnApplication _) -> case splitLastApp expression of {
+              Just ((,) f a) -> if dynamicResult state expression then do {
                 value <- returnApplication scope f a;
                 emit ("  ret ptr " ++ value)
               } else finishOrdinaryValue scope expression;
-              _ -> finishOrdinaryValue scope expression
+              Nothing -> finishOrdinaryValue scope expression
             };
             _ -> finishOrdinaryValue scope expression
           }
@@ -5565,7 +4707,7 @@ module Bootstrap.LLVM.Codegen where {
                scope = M.insert O.compareName arg (CGBinding "%arg" False) saved
              };
              if L.null rest
-             then invokeWrapper scope name f (L.map XEVar (A.parameters f))
+             then invokeWrapper scope name f (L.map IR.CVar (A.parameters f))
              else do {
                     next <- fresh "@mlf.curry.";
                     buildWrapper name f next (L.snoc captured arg) rest;
@@ -5574,13 +4716,13 @@ module Bootstrap.LLVM.Codegen where {
            })
       }
     };
-  invokeWrapper :: Map XName CGBinding -> XName -> A.WorkerFunction -> [] XErased -> Build String;
+  invokeWrapper :: Map XName CGBinding -> XName -> A.WorkerFunction -> [] IR.CoreExpr -> Build String;
   invokeWrapper scope name f args =
     do {
       native <- gets (\state -> S.member O.compareName name (numericKernels state));
       if native then kernelAction scope name f args else invokeBoxedWorker scope name f args
     };
-  invoke :: Map XName CGBinding -> XName -> A.WorkerFunction -> [] XErased -> Build String;
+  invoke :: Map XName CGBinding -> XName -> A.WorkerFunction -> [] IR.CoreExpr -> Build String;
   invoke scope name f args =
     do {
       native <- gets (\state -> S.member O.compareName name (numericKernels state));
@@ -5588,7 +4730,7 @@ module Bootstrap.LLVM.Codegen where {
     };
   -- All worker entry paths use this schedule. Force the combined capture and
   -- formal prefix in semantic order before assembling normal ABI positions.
-  workerArguments :: Map XName CGBinding -> A.WorkerFunction -> [] XErased ->
+  workerArguments :: Map XName CGBinding -> A.WorkerFunction -> [] IR.CoreExpr ->
                      Build ((,) ([] String) ([] String));
   workerArguments scope f args = do {
     let { parameters = M.fromList O.compareName (L.zip (A.parameters f) args) };
@@ -5617,7 +4759,7 @@ module Bootstrap.LLVM.Codegen where {
   -- Only returned values contribute. Ordered effects and failures keep their
   -- original evaluation, and all possible returning branches must agree that
   -- the result is a compact Int. This does not assume anything about operands.
-  boxedResultRange :: XErased -> Maybe ((,) Int Int);
+  boxedResultRange :: IR.CoreExpr -> Maybe ((,) Int Int);
   boxedResultRange expression = let {
     child = boxedResultRange;
     combine range value = do {
@@ -5627,18 +4769,26 @@ module Bootstrap.LLVM.Codegen where {
     };
     known value = if N.smallBounds value then Just value else Nothing
   } in case expression of {
-    XEInt n -> known ((,) n n);
-    XELet _ _ body -> child body;
-    XELetRec _ body -> child body;
-    XECase _ ((:) (XErasedAlternative _ body) rest) -> L.foldl
-      (\range (XErasedAlternative _ arm) -> combine range arm) (child body) rest;
-    XEApp _ _ -> case O.applications expression of {
-      (,) (XEPrimitive PRemInt) [_, XEInt divisor] ->
+    IR.CInt n -> known ((,) n n);
+    IR.CLet _ _ _ body -> child body;
+    IR.CLetRec _ body -> child body;
+    IR.CCase _ _ _ alts ->
+      case IR.isSeqCore expression of {
+        Just ((,) _ body) -> child body;
+        Nothing ->
+          case alts of {
+            (:) (IR.CoreAlt _ body) rest -> L.foldl
+              (\range (IR.CoreAlt _ arm) -> combine range arm) (child body) rest;
+            [] -> Nothing
+          }
+      };
+    IR.CApp _ _ -> case O.applications expression of {
+      (,) (IR.CPrim PRemInt) [_, IR.CInt divisor] ->
         if divisor > 0 && N.smallBounds ((,) divisor divisor)
         then Just ((,) (1 - divisor) (divisor - 1)) else Nothing;
-      (,) (XEPrimitive PIfThenElse) [_,yes,no] -> combine (child yes) no;
-      (,) (XEPrimitive PSeq) [_,body] -> child body;
-      (,) (XEPrimitive primitive) [left,right] -> case primitive of {
+      (,) (IR.CPrim PIfThenElse) [_,yes,no] -> combine (child yes) no;
+      (,) (IR.CPrim PSeq) [_,body] -> child body;
+      (,) (IR.CPrim primitive) [left,right] -> case primitive of {
         PAddInt -> do { a <- child left; b <- child right; known (N.integerBounds primitive a b) };
         PSubInt -> do { a <- child left; b <- child right; known (N.integerBounds primitive a b) };
         _ -> Nothing
@@ -5648,7 +4798,7 @@ module Bootstrap.LLVM.Codegen where {
     _ -> Nothing
   };
   invokeOrdinary :: Map XName CGBinding ->
-                    XName -> A.WorkerFunction -> [] XErased -> Build String;
+                    XName -> A.WorkerFunction -> [] IR.CoreExpr -> Build String;
   invokeOrdinary scope name f args =
     do {
       state <- get;
@@ -5670,7 +4820,7 @@ module Bootstrap.LLVM.Codegen where {
       }
     };
   invokeBoxedWorker :: Map XName CGBinding ->
-                       XName -> A.WorkerFunction -> [] XErased -> Build String;
+                       XName -> A.WorkerFunction -> [] IR.CoreExpr -> Build String;
   invokeBoxedWorker scope name f args =
     do {
       symbol <- worker name f;
@@ -5684,7 +4834,7 @@ module Bootstrap.LLVM.Codegen where {
       };
       cgPure value
     };
-  kernelAction :: Map XName CGBinding -> XName -> A.WorkerFunction -> [] XErased -> Build String;
+  kernelAction :: Map XName CGBinding -> XName -> A.WorkerFunction -> [] IR.CoreExpr -> Build String;
   kernelAction scope name f args =
     do {
       old <- gets (\state -> M.lookup O.compareName name (kernelEntries state));
@@ -5720,7 +4870,7 @@ module Bootstrap.LLVM.Codegen where {
                         value <- N.invokeKernel name f (L.map Boxed values);
                         call "@mlf_prim1" (args2 (number 0) (pointer value))
                       })
-                     (invokeOrdinary saved name f (L.map XEVar (A.parameters f)))
+                     (invokeOrdinary saved name f (L.map IR.CVar (A.parameters f)))
                  });
               cgPure symbol
             }
@@ -5745,20 +4895,20 @@ module Bootstrap.LLVM.Codegen where {
   cellOperands scope finish expression = case O.applications expression of {
     (,) head args -> let {
       inert term = case term of {
-        XEVar _ -> True; XEInt _ -> True; XEBool _ -> True; XEString _ -> True;
-        XEPrimitive p -> P.primitiveArity p > 0; _ -> False
+        IR.CVar _ -> True; IR.CInt _ -> True; IR.CBool _ -> True; IR.CString _ -> True;
+        IR.CPrim p -> P.primitiveArity p > 0; _ -> False
       };
       prepare available = let {
         suffix = L.takeWhile inert (L.reverse (L.drop (L.length args - available) args));
         taken = L.length suffix;
-        prefix = L.foldl XEApp head (L.take (L.length args - taken) args)
+        prefix = IR.mkApp head (L.take (L.length args - taken) args)
       } in if taken == 0 then cgPure Nothing else do {
         f <- thunk scope prefix; value <- finish f (L.reverse suffix); cgPure (Just value)
       };
       offer arity = let { n = L.length args } in
         if arity == n then cgPure Nothing else prepare (if n < arity then n else n - arity)
     } in if L.null args || L.not (L.null (L.drop 256 args)) then cgPure Nothing else case head of {
-      XEVar n -> do {
+      IR.CVar n -> do {
         state <- get;
         case lookupCrateFactory state n of {
           Just ((,) _ arity) ->
@@ -5772,7 +4922,7 @@ module Bootstrap.LLVM.Codegen where {
           }
         }
       };
-      XEPrimitive p -> offer (P.primitiveArity p);
+      IR.CPrim p -> offer (P.primitiveArity p);
       _ -> cgPure Nothing
     }
   };
@@ -5787,17 +4937,17 @@ module Bootstrap.LLVM.Codegen where {
     arity = L.length params;
     body = A.functionBody f;
     atReturn predicate term = case term of {
-      XELet _ _ rest -> atReturn predicate rest;
-      XELetRec _ rest -> atReturn predicate rest;
-      XECase _ branches -> L.any (\(XErasedAlternative _ branch) -> atReturn predicate branch) branches;
+      IR.CLet _ _ _ rest -> atReturn predicate rest;
+      IR.CLetRec _ rest -> atReturn predicate rest;
+      IR.CCase _ _ _ branches -> L.any (\(IR.CoreAlt _ branch) -> atReturn predicate branch) branches;
       _ -> case O.applications term of {
-        (,) (XEPrimitive PIfThenElse) [_,yes,no] -> atReturn predicate yes || atReturn predicate no;
-        (,) (XEPrimitive PSeq) [_,next] -> atReturn predicate next;
+        (,) (IR.CPrim PIfThenElse) [_,yes,no] -> atReturn predicate yes || atReturn predicate no;
+        (,) (IR.CPrim PSeq) [_,next] -> atReturn predicate next;
         _ -> predicate term
       }
     };
     selfArgs term = case O.applications term of {
-      (,) (XEVar name) args -> if O.eqName self name && L.length args == arity then Just args else Nothing;
+      (,) (IR.CVar name) args -> if O.eqName self name && L.length args == arity then Just args else Nothing;
       _ -> Nothing
     };
     accepts slot term = case selfArgs term of {
@@ -5805,13 +4955,13 @@ module Bootstrap.LLVM.Codegen where {
       Nothing -> False
     };
     select slot name = L.not (S.member O.compareName name (A.strict f)) &&
-      atReturn (\term -> case term of { XEVar v -> O.eqName v name; _ -> False }) body &&
+      atReturn (\term -> case term of { IR.CVar v -> O.eqName v name; _ -> False }) body &&
       atReturn (accepts slot) body
   } in if O.remainingSize 256 body < 0 then Nothing else
     fmap L.snd (L.find (\((,) slot name) -> select slot name) (L.zip (L.range 0 (arity - 1)) params));
-  evaluateSuspension :: Map XName CGBinding -> XErased -> Build String;
+  evaluateSuspension :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   evaluateSuspension scope expression = case O.applications expression of {
-    (,) (XEVar name) args -> do {
+    (,) (IR.CVar name) args -> do {
       state <- get;
       case boxedTailTarget state name args of {
         Just f -> let {
@@ -5832,7 +4982,7 @@ module Bootstrap.LLVM.Codegen where {
     };
     _ -> evaluate scope expression
   };
-  suspended :: Map XName CGBinding -> XErased -> Build String;
+  suspended :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   suspended scope expression = do {
     let { next f arg = do {
       a <- thunk scope arg;
@@ -5841,10 +4991,13 @@ module Bootstrap.LLVM.Codegen where {
     planned <- cellOperands scope (L.foldM next) expression;
     case planned of { Nothing -> suspendedGeneral scope expression; Just cell -> cgPure cell }
   };
-  suspendedGeneral :: Map XName CGBinding -> XErased -> Build String;
+  suspendedGeneral :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   suspendedGeneral scope expression =
     do {
       state <- get;
+      if Core.hasJumpTo (joinTargetIds state) expression
+      then failure "LLVM internal error: suspended thunk captures enclosing join target"
+      else do {
       let {
         captures = S.toList (A.neededExcluding (staticExcluded state) (functions state) expression)
       };
@@ -5893,7 +5046,7 @@ module Bootstrap.LLVM.Codegen where {
           cgPure value
         }
       }
-      } }
+      } } }
     };
   -- Computing these operations cannot fail on checked, already evaluated
   -- operands. In particular, neither indexing nor division is admitted here.
@@ -5918,13 +5071,13 @@ module Bootstrap.LLVM.Codegen where {
     PIfThenElse -> True;
     _ -> False
   };
-  readyTotal :: IntSet -> Map XName CGBinding -> Map String String -> XErased -> Bool;
+  readyTotal :: IntSet -> Map XName CGBinding -> Map String String -> IR.CoreExpr -> Bool;
   readyTotal whnf scope known expression = case expression of {
-    XEVar name -> readyName whnf scope known name;
-    XEInt _ -> True;
-    XEBool _ -> True;
+    IR.CVar name -> readyName whnf scope known name;
+    IR.CInt _ -> True;
+    IR.CBool _ -> True;
     _ -> case O.applications expression of {
-      (,) (XEPrimitive primitive) args ->
+      (,) (IR.CPrim primitive) args ->
         totalReadyPrimitive primitive && L.length args == P.primitiveArity primitive &&
         L.all (readyTotal whnf scope known) args;
       _ -> False
@@ -5950,8 +5103,8 @@ module Bootstrap.LLVM.Codegen where {
       else False
   };
   emitDemandedLet :: forall a. Maybe A.LetDemands -> Map XName A.WorkerFunction ->
-    Map XName CGBinding -> XName -> XErased -> XErased ->
-    (Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build a) -> Build a;
+    Map XName CGBinding -> XName -> IR.CoreExpr -> IR.CoreExpr ->
+    (Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build a) -> Build a;
   emitDemandedLet pending fs scope binder rhs body continue = do {
     state <- get;
     let {
@@ -5962,7 +5115,7 @@ module Bootstrap.LLVM.Codegen where {
         Nothing -> A.letBodyDemandsWith whnf families (directWorkerDemands state) fs body
       };
       isFactory = case O.applications rhs of {
-        (,) (XEVar n) args -> case lookupCrateFactory state n of {
+        (,) (IR.CVar n) args -> case lookupCrateFactory state n of {
           Just ((,) _ arity) -> L.length args == arity;
           Nothing -> False
         };
@@ -5980,28 +5133,28 @@ module Bootstrap.LLVM.Codegen where {
       continue rest (M.insert O.compareName binder (CGBinding value ready) scope) body
     } }
   };
-  thunk :: Map XName CGBinding -> XErased -> Build String;
+  thunk :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   thunk scope expression =
     case expression of {
-      XEVar n ->
+      IR.CVar n ->
         do {
           binding <- lookupName scope n;
           bindingOperand binding
         };
-      XEInt n -> evaluate scope expression;
-      XEDouble n -> evaluate scope expression;
-      XEBool b -> evaluate scope expression;
-      XEString s -> evaluate scope expression;
-      XEPrimitive p -> evaluate scope expression;
-      XEConstructor c -> evaluate scope expression;
-      XEAbs n b -> evaluate scope expression;
-      XEEvidenceHole hole -> failure "LLVM unresolved dictionary evidence";
+      IR.CInt _ -> evaluate scope expression;
+      IR.CDouble _ -> evaluate scope expression;
+      IR.CBool _ -> evaluate scope expression;
+      IR.CString _ -> evaluate scope expression;
+      IR.CPrim _ -> evaluate scope expression;
+      IR.CCon _ -> evaluate scope expression;
+      IR.CLam _ _ _ -> evaluate scope expression;
+      IR.CHole _ -> failure "LLVM unresolved dictionary evidence";
       _ ->
         case staticStringLiteral expression of {
           Just text -> staticStringValue text;
           Nothing ->
             case O.applications expression of {
-              (,) (XEConstructor c) args ->
+              (,) (IR.CCon c) args ->
                 do {
                   constructor <- lookupConstructor c;
                   if (L.length args == L.snd constructor)
@@ -6013,52 +5166,82 @@ module Bootstrap.LLVM.Codegen where {
                 let { known = forcedValues state; whnf = staticWhnf state };
                 -- Facts are scoped to dominated uses by Build's branch/definition
                 -- boundaries. Reuse only those facts; never force another leaf.
-                if readyTotal whnf scope known expression
+                if L.not (IR.hasJoin expression) && readyTotal whnf scope known expression
                 then evaluate scope expression
                 else suspended scope expression
               }
             }
         }
     };
-  evaluate :: Map XName CGBinding -> XErased -> Build String;
+  evaluate :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   -- Large compiler-owned literals must not become one enormous machine
   -- function. Outline only at an existing evaluation point, immediately call
   -- the helper, and capture values so demand order and escaping closures stay
   -- unchanged. Both the expression and instruction scans are bounded.
   evaluate = evaluateSkippingCases 0;
-  evaluateSkippingCases skipped = evaluateWithDemands skipped Nothing;
-  evaluateWithDemands skipped demands scope expression = do {
+  evaluateNoTailJoin :: Map XName CGBinding -> IR.CoreExpr -> Build String;
+  evaluateNoTailJoin = evaluateWithDemands True 0 Nothing;
+  evaluateSkippingCases skipped = evaluateWithDemands False skipped Nothing;
+  evaluateWithDemands noTailJoin skipped demands scope expression = do {
     prior <- gets emittedCount;
     if O.remainingSize 128 expression < 0 && prior >= 4097 then do {
       state <- get;
-      let { names = S.toList (A.neededExcluding (staticExcluded state) (functions state) expression) };
-      -- Loading an oversized environment could itself cross the instruction
-      -- budget and re-outline the same expression indefinitely. Descend in the
-      -- current function until the required capture set is small enough.
-      if L.length names > 1024 then evaluateBodySkippingCases skipped demands scope expression else do {
-        -- The size guard also rules out callback interning. Keep the declined
-        -- prefix when the ordinary instruction budget outlines this branch.
-        code <- callbackFreshWith (evaluateWithDemands skipped demands) False names Nothing expression;
-        env <- environment scope names;
-        call code (args2 (pointer env) "ptr null")
+      if Core.hasJumpTo (joinTargetIds state) expression
+      then evaluateBodySkippingCases noTailJoin skipped demands scope expression
+      else do {
+        let { names = S.toList (A.neededExcluding (staticExcluded state) (functions state) expression) };
+        -- Loading an oversized environment could itself cross the instruction
+        -- budget and re-outline the same expression indefinitely. Descend in the
+        -- current function until the required capture set is small enough.
+        if L.length names > 1024 then evaluateBodySkippingCases noTailJoin skipped demands scope expression else do {
+          -- The size guard also rules out callback interning. Keep the declined
+          -- prefix when the ordinary instruction budget outlines this branch.
+          code <- callbackFreshWith (evaluateWithDemands noTailJoin skipped demands) False names Nothing expression;
+          env <- environment scope names;
+          call code (args2 (pointer env) "ptr null")
+        }
       }
-    } else evaluateBodySkippingCases skipped demands scope expression
+    } else evaluateBodySkippingCases noTailJoin skipped demands scope expression
   };
-  evaluateBody :: Map XName CGBinding -> XErased -> Build String;
-  evaluateBody = evaluateBodySkippingCases 0 Nothing;
-  evaluateBodySkippingCases skipped demands scope expression =
+  evaluateBody :: Map XName CGBinding -> IR.CoreExpr -> Build String;
+  evaluateBody = evaluateBodySkippingCases False 0 Nothing;
+  evaluateWithJoinExit :: Map XName CGBinding -> IR.CoreExpr -> Build String;
+  evaluateWithJoinExit scope expression = do {
+    saved <- get;
+    (,,) exitId exitLbl exitReg <- allocateJoinExit;
+    let {
+      jumpExit v = do {
+        predBlock <- gets block;
+        recordJoinIncoming exitId predBlock ((:) v []);
+        emit ("  br label %" ++ exitLbl)
+      }
+    };
+    finishJoinValueWithDemands True jumpExit Nothing scope expression;
+    modify (restoreBranchCaches saved);
+    label exitLbl;
+    emitJoinPhiPlaceholder exitId;
+    cgPure exitReg
+  };
+  evaluateBodySkippingCases noTailJoin skipped demands scope expression =
     case expression of {
-      XEVar n ->
+      IR.CJoin IR.JoinPure _ _ _ _ -> evaluateWithJoinExit scope expression;
+      IR.CJoinRec IR.JoinPure _ _ -> evaluateWithJoinExit scope expression;
+      IR.CJoin IR.JoinST _ _ _ _ -> failure "LLVM internal error: JoinST outside runST context";
+      IR.CJoinRec IR.JoinST _ _ -> failure "LLVM internal error: JoinRec ST outside runST context";
+      IR.CJoin IR.JoinIO _ _ _ _ -> failure "LLVM internal error: JoinIO outside PIOBind continuation";
+      IR.CJoinRec IR.JoinIO _ _ -> failure "LLVM internal error: JoinRec IO outside PIOBind continuation";
+      IR.CJump _ _ -> evaluateWithJoinExit scope expression;
+      IR.CVar n ->
         do {
           value <- lookupName scope n;
           forceBinding value
         };
-      XEInt n -> literalInteger n;
-      XEDouble n -> staticDoubleConstant n;
-      XEBool b -> cgPure (immediate (if b then 6 else 2));
-      XEString text -> staticStringValue text;
-      XEPrimitive p -> call "@mlf_primitive" (args1 (number (P.primitiveCode p)));
-      XEConstructor c ->
+      IR.CInt n -> literalInteger n;
+      IR.CDouble n -> staticDoubleConstant n;
+      IR.CBool b -> cgPure (immediate (if b then 6 else 2));
+      IR.CString text -> staticStringValue text;
+      IR.CPrim p -> call "@mlf_primitive" (args1 (number (P.primitiveCode p)));
+      IR.CCon c ->
         do {
           constructor <- lookupConstructor c;
           case constructor of {
@@ -6068,17 +5251,20 @@ module Bootstrap.LLVM.Codegen where {
               else call "@mlf_constructor" (args2 (number tag) (number arity))
           }
         };
-      XEAbs n body ->
-        do {
-          captures <- gets (\state -> callbackNames state n body);
-          state <- get;
+      IR.CLam n _ body -> do {
+        state <- get;
+        if Core.hasJumpTo (joinTargetIds state) body
+        then failure "LLVM internal error: lambda closure captures enclosing join target"
+        else do {
           let {
+            captures = callbackNames state n body;
             peeled = peelMultiLambda [n] body;
             params = L.fst peeled;
             inner = L.snd peeled;
             arity = L.length params;
             width = L.length captures;
             useMulti = closureChainsEnabled state &&
+              L.not (IR.hasJoin body) &&
               arity >= 2 && arity <= 4 &&
               width <= 1 &&
               distinctNames (L.append captures params)
@@ -6097,59 +5283,95 @@ module Bootstrap.LLVM.Codegen where {
             then staticClosureConstant code
             else emitClosure scope code captures
           }
-        };
-      XELet n rhs body ->
-        do {
+        }
+      };
+      IR.CLet n _ rhs body ->
+        if L.not noTailJoin && hasTailJoin expression then evaluateWithJoinExit scope expression
+        else do {
           fs <- gets functions;
           if M.member O.compareName n fs
-          then evaluate scope body
+          then evaluateWithDemands True 0 (popPendingDemands demands) scope body
           else do {
             state <- get;
             case matchLetCprCase state n rhs body of {
               Just match ->
-                evaluateLetCprCase "ptr" evaluate scope match;
+                evaluateLetCprCase "ptr" evaluateNoTailJoin scope match;
               Nothing ->
-                emitDemandedLet demands fs scope n rhs body (evaluateWithDemands 0)
+                emitDemandedLet demands fs scope n rhs body (evaluateWithDemands True 0)
             }
           }
         };
-      XELetRec bindings body ->
-        do {
+      IR.CLetRec bindings body ->
+        if L.not noTailJoin && hasTailJoin body then evaluateWithJoinExit scope expression
+        else do {
           recursive <- recursiveBindings scope bindings body;
-          evaluate recursive body
+          evaluateNoTailJoin recursive body
         };
-      XECase scrutinee alternatives -> let {
-        ordinary remaining = evaluateCase (evaluateSkippingCases remaining) scope scrutinee alternatives
-      } in if skipped > 0 then ordinary (skipped - 1) else case constructorSpine alternatives of {
-        Right ((,,,,) constructor depth next found fallback) -> do {
-          available <- gets constructors;
-          case M.lookup compareString constructor available of {
-            Just ((,) tag 2) -> evaluateConstructorSpine scope scrutinee constructor tag depth next found fallback;
-            _ -> ordinary (depth - 1)
-          }
+      IR.CCase scrutinee mb _ alternatives ->
+        if L.not noTailJoin && hasTailJoin expression then evaluateWithJoinExit scope expression
+        else case IR.isSeqCore expression of {
+          Just ((,) first next) ->
+            case first of {
+              IR.CVar x ->
+                if isUnboxedVarBinding scope x then evaluateNoTailJoin scope next
+                else do {
+                  v <- evaluate scope first;
+                  scope' <- markForcedExpr first v scope;
+                  evaluateNoTailJoin scope' next
+                };
+              _ -> do {
+                v <- evaluate scope first;
+                scope' <- markForcedExpr first v scope;
+                evaluateNoTailJoin scope' next
+              }
+            };
+          Nothing ->
+            let {
+              ordinary remaining =
+                evaluateCase (\sc b -> evaluateWithDemands True remaining Nothing sc b) scope scrutinee mb alternatives
+            } in if skipped > 0 || L.isJust mb then ordinary (if skipped > 0 then skipped - 1 else 0)
+            else case constructorSpine alternatives of {
+              Right ((,,,,) constructor depth next found fallback) -> do {
+                available <- gets constructors;
+                case M.lookup compareString constructor available of {
+                  Just ((,) tag 2) -> evaluateConstructorSpine scope scrutinee constructor tag depth next found fallback;
+                  _ -> ordinary (depth - 1)
+                }
+              };
+              Left remaining -> ordinary remaining
+            }
         };
-        Left remaining -> ordinary remaining
-      };
-      XEApp f a -> case staticStringLiteral expression of {
+      IR.CApp _ _ -> case staticStringLiteral expression of {
         Just text -> staticStringValue text;
-        Nothing -> application scope expression
+        Nothing ->
+          case O.applications expression of {
+            (,) (IR.CPrim PIfThenElse) [_, yes, no] ->
+              if L.not noTailJoin && (hasTailJoin yes || hasTailJoin no)
+              then evaluateWithJoinExit scope expression
+              else application scope expression;
+            (,) (IR.CPrim PSeq) [_, next] ->
+              if L.not noTailJoin && hasTailJoin next
+              then evaluateWithJoinExit scope expression
+              else application scope expression;
+            _ -> application scope expression
+          }
       };
-      XEEvidenceHole hole -> failure "LLVM unresolved dictionary evidence"
+      IR.CHole _ -> failure "LLVM unresolved dictionary evidence"
     };
   -- A saturated call to a known worker can bypass its boxed closure. Scan each
   -- complete application spine once, including uses inside suspended arguments.
-  escapingWorkers :: Map XName A.WorkerFunction -> Set XName -> XErased -> Set XName;
+  escapingWorkers :: Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Set XName;
   escapingWorkers fs found expression = case expression of {
-    XEApp _ _ -> case O.applications expression of {
+    IR.CApp _ _ -> case O.applications expression of {
       (,) head args -> let { inArgs = L.foldlStrict (escapingWorkers fs) found args } in case head of {
-        XEVar name -> workerValueUse fs name args inArgs;
+        IR.CVar name -> workerValueUse fs name args inArgs;
         _ -> escapingWorkers fs inArgs head
       }
     };
-    XEVar name -> workerValueUse fs name [] found;
+    IR.CVar name -> workerValueUse fs name [] found;
     _ -> L.foldlStrict (escapingWorkers fs) found (A.children expression)
   };
-  workerValueUse :: Map XName A.WorkerFunction -> XName -> [] XErased -> Set XName -> Set XName;
+  workerValueUse :: Map XName A.WorkerFunction -> XName -> [] IR.CoreExpr -> Set XName -> Set XName;
   workerValueUse fs name args found = case M.lookup O.compareName name fs of {
     Just f -> if L.length args == L.length (A.parameters f) then found else S.insert O.compareName name found;
     Nothing -> found
@@ -6157,14 +5379,14 @@ module Bootstrap.LLVM.Codegen where {
   -- A recursive group needs escape information only for its own captureless
   -- workers. Collect these uses together as the syntax enters their groups.
   -- A repeated recursive identity in raw input uses the scoped scan above.
-  indexWorkerEscapes :: Map XName A.WorkerFunction -> XErased -> WorkerEscapes;
+  indexWorkerEscapes :: Map XName A.WorkerFunction -> IR.CoreExpr -> WorkerEscapes;
   indexWorkerEscapes fs expression = observe fs IM.empty
     (WorkerEscapes IS.empty IS.empty IS.empty) expression;
   recursiveWorkerArity fs name = case M.lookup O.compareName name fs of {
     Just f -> if L.null (A.captures f) then Just (L.length (A.parameters f)) else Nothing;
     Nothing -> Nothing
   };
-  enrollWorker fs ((,) active previous) ((,) name _) =
+  enrollWorker fs ((,) active previous) ((,,) name _ _) =
     case recursiveWorkerArity fs name of {
       Just count -> case previous of {
         WorkerEscapes entered repeated escaped ->
@@ -6183,24 +5405,31 @@ module Bootstrap.LLVM.Codegen where {
       };
       Nothing -> previous
     };
-  observeWorkerCall fs active arity previous expression = seq previous
-    (case expression of {
-      XEApp head argument -> observeWorkerCall fs active (arity + 1)
-        (observe fs active previous argument) head;
-      XEVar name -> observeWorker active previous name arity;
-      _ -> observe fs active previous expression
+  observeWorkerCall fs active previous expression = seq previous
+    (case O.applications expression of {
+      (,) head args ->
+        let {
+          afterArgs = L.foldlStrict (observe fs active) previous args
+        } in case head of {
+          IR.CVar name -> observeWorker active afterArgs name (L.length args);
+          _ -> observe fs active afterArgs head
+        }
     });
   observe fs active previous expression = seq previous (case expression of {
-    XEVar name -> observeWorker active previous name 0;
-    XEApp _ _ -> observeWorkerCall fs active 0 previous expression;
-    XEAbs _ body -> observe fs active previous body;
-    XELet _ value body -> observe fs active (observe fs active previous value) body;
-    XELetRec bindings body -> case L.foldlStrict (enrollWorker fs) ((,) active previous) bindings of {
+    IR.CVar name -> observeWorker active previous name 0;
+    IR.CApp _ _ -> observeWorkerCall fs active previous expression;
+    IR.CLam _ _ body -> observe fs active previous body;
+    IR.CLet _ _ value body -> observe fs active (observe fs active previous value) body;
+    IR.CLetRec bindings body -> case L.foldlStrict (enrollWorker fs) ((,) active previous) bindings of {
       (,) local next -> observe fs local
-        (L.foldlStrict (\found entry -> observe fs local found (L.snd entry)) next bindings) body
+        (L.foldlStrict (\found ((,,) _ _ rhs) -> observe fs local found rhs) next bindings) body
     };
-    XECase subject alternatives -> L.foldlStrict
-      (\found (XErasedAlternative _ body) -> observe fs active found body)
+    IR.CJoin _ _ _ rhs body -> observe fs active (observe fs active previous rhs) body;
+    IR.CJoinRec _ defs body -> observe fs active
+      (L.foldlStrict (\found ((,,) _ _ rhs) -> observe fs active found rhs) previous defs) body;
+    IR.CJump _ args -> L.foldlStrict (observe fs active) previous args;
+    IR.CCase subject _ _ alternatives -> L.foldlStrict
+      (\found (IR.CoreAlt _ body) -> observe fs active found body)
       (observe fs active previous subject) alternatives;
     _ -> previous
   });
@@ -6214,23 +5443,23 @@ module Bootstrap.LLVM.Codegen where {
   -- rebuilding their environments at every lookup. Stack slots shorten the
   -- SSA lifetimes of recursive roots; only entry-block slots are allowed.
   -- Environments load their values and never capture addresses of these slots.
-  recursiveBindings :: Map XName CGBinding -> [] ((,) XName XErased) -> XErased -> Build (Map XName CGBinding);
+  recursiveBindings :: Map XName CGBinding -> [] ((,,) XName IR.RuntimeRep IR.CoreExpr) -> IR.CoreExpr -> Build (Map XName CGBinding);
   recursiveBindings scope bindings body = do {
     state <- get;
     let {
       fs = functions state;
       whnf = staticWhnf state;
       large = M.size scope + L.length bindings > 128 || O.remainingSize 16384 body < 0;
-      needsHole entry =
-        if IS.member (O.nameId (L.fst entry)) whnf then False
-        else case M.lookup O.compareName (L.fst entry) fs of {
+      needsHole ((,,) name _ _) =
+        if IS.member (O.nameId name) whnf then False
+        else case M.lookup O.compareName name fs of {
           Nothing -> True;
           Just f -> large && L.not (L.null (A.captures f))
         };
       values = L.filter needsHole bindings
     };
     current <- gets block;
-    holes <- L.mapM (\((,) name _) -> do {
+    holes <- L.mapM (\((,,) name _ _) -> do {
       hole <- call "@mlf_hole" [];
       binding <- if large && eqString current "entry" then do {
         slot <- result "alloca ptr, align 8";
@@ -6240,16 +5469,8 @@ module Bootstrap.LLVM.Codegen where {
       cgPure ((,) name binding)
     }) values;
     let { recursive = M.union O.compareName (M.fromList O.compareName holes) scope };
-    L.mapM_ (\((,) name rhs) -> do {
-      curState <- get;
-      value <- case lookupCoreBody curState (O.nameId name) of {
-        Just coreBody ->
-          case M.lookup O.compareName name fs of {
-            Just f -> thunkCore recursive (Core.CLam (A.parameters f) coreBody);
-            Nothing -> thunk recursive rhs
-          };
-        Nothing -> thunk recursive rhs
-      };
+    L.mapM_ (\((,,) name _ rhs) -> do {
+      value <- thunk recursive rhs;
       hole <- lookupName recursive name;
       emit ("  call void @mlf_fill(ptr " ++ operand hole ++ ", ptr " ++ value ++ ")")
     }) values;
@@ -6258,7 +5479,7 @@ module Bootstrap.LLVM.Codegen where {
   -- A successful arm may only demand one of this constructor's fields as the
   -- next subject. At the last constructor it returns a single field. Every
   -- default has the same closed literal and binds nothing.
-  constructorSpine :: [] XErasedAlternative -> Either Int ((,,,,) String Int Int Int Int);
+  constructorSpine :: [] IR.CoreAlt -> Either Int ((,,,,) String Int Int Int Int);
   constructorSpine alternatives = let {
     matches n field = case field of { Just other -> X.equalName n other; _ -> False };
     selected n a b = case (,) (matches n a) (matches n b) of {
@@ -6267,14 +5488,14 @@ module Bootstrap.LLVM.Codegen where {
     -- All prior levels matched this tag, field and literal. Their suffixes
     -- reach the same mismatch. The mismatching case can start another spine.
     scan constructor fallback step depth arms = let { stop = Left (depth - 2) } in case arms of {
-      [XErasedAlternative (XConstructorPattern name [a,b]) body,
-       XErasedAlternative (XDefaultPattern Nothing) (XEInt miss)] ->
+      [IR.CoreAlt (XConstructorPattern name [a,b]) body,
+       IR.CoreAlt (XDefaultPattern Nothing) (IR.CInt miss)] ->
         if L.not (eqString name constructor) || miss /= fallback then stop else case body of {
-          XECase (XEVar n) next -> case selected n a b of {
+          IR.CCase (IR.CVar n) Nothing _ next -> case selected n a b of {
             Just field -> if field == step then scan constructor fallback step (depth + 1) next else stop;
             Nothing -> stop
           };
-          XEVar n -> if depth < 4 then stop else case selected n a b of {
+          IR.CVar n -> if depth < 4 then stop else case selected n a b of {
             Just field -> Right ((,,,,) constructor depth step field fallback); Nothing -> stop
           };
           _ -> stop
@@ -6282,8 +5503,8 @@ module Bootstrap.LLVM.Codegen where {
       _ -> stop
     }
   } in case alternatives of {
-    [XErasedAlternative (XConstructorPattern constructor [a,b]) (XECase (XEVar n) next),
-     XErasedAlternative (XDefaultPattern Nothing) (XEInt fallback)] -> case selected n a b of {
+    [IR.CoreAlt (XConstructorPattern constructor [a,b]) (IR.CCase (IR.CVar n) Nothing _ next),
+     IR.CoreAlt (XDefaultPattern Nothing) (IR.CInt fallback)] -> case selected n a b of {
        Just step -> scan constructor fallback step 2 next; Nothing -> Left 0
     };
     _ -> Left 0
@@ -6330,30 +5551,39 @@ module Bootstrap.LLVM.Codegen where {
     modify (restoreBranchCaches saved);
     phi "ptr" [(,) answer success,(,) missed short]
   };
-  evaluateCase :: (Map XName CGBinding -> XErased -> Build String) ->
-                  Map XName CGBinding -> XErased -> [] XErasedAlternative -> Build String;
-  evaluateCase finish scope scrutinee alternatives =
-    case lookupUnboxedProdErased scope scrutinee of {
-      Just ((,) ctor fMap) -> dispatchUnboxedProdErased finish scope ctor fMap alternatives;
+  evaluateCase :: (Map XName CGBinding -> IR.CoreExpr -> Build String) ->
+                  Map XName CGBinding -> IR.CoreExpr -> Maybe XName -> [] IR.CoreAlt -> Build String;
+  evaluateCase finish scope scrutinee mb alternatives =
+    case lookupUnboxedProd scope scrutinee of {
+      Just ((,) ctor fMap) -> dispatchUnboxedProd finish scope ctor fMap mb alternatives;
       Nothing -> do {
         state <- get;
-        case matchCprCase state scrutinee alternatives of {
-          Just match ->
-            evaluateScrutineeCprCase "ptr" finish scope match alternatives;
-          Nothing -> evaluateCaseTyped "ptr" finish scope scrutinee alternatives
+        case mb of {
+          Nothing ->
+            case matchCprCase state scrutinee alternatives of {
+              Just match ->
+                evaluateScrutineeCprCase "ptr" finish scope match alternatives;
+              Nothing -> evaluateCaseTyped "ptr" finish scope scrutinee Nothing alternatives
+            };
+          Just _ -> evaluateCaseTyped "ptr" finish scope scrutinee mb alternatives
         }
       }
     };
-  evaluateCaseTyped :: String -> (Map XName CGBinding -> XErased -> Build String) ->
-                       Map XName CGBinding -> XErased -> [] XErasedAlternative -> Build String;
-  evaluateCaseTyped ty finish scope scrutinee alternatives =
-    case lookupUnboxedProdErased scope scrutinee of {
-      Just ((,) ctor fMap) -> dispatchUnboxedProdErased finish scope ctor fMap alternatives;
+  evaluateCaseTyped :: String -> (Map XName CGBinding -> IR.CoreExpr -> Build String) ->
+                       Map XName CGBinding -> IR.CoreExpr -> Maybe XName -> [] IR.CoreAlt -> Build String;
+  evaluateCaseTyped ty finish scope scrutinee mb alternatives =
+    case lookupUnboxedProd scope scrutinee of {
+      Just ((,) ctor fMap) -> dispatchUnboxedProd finish scope ctor fMap mb alternatives;
       Nothing -> case alternatives of {
-      (:) (XErasedAlternative (XDefaultPattern optional) body) [] ->
+      (:) (IR.CoreAlt (XDefaultPattern optional) body) [] ->
         do {
-          value <- thunk scope scrutinee;
-          finish (bindOptional optional (CGBinding value False) scope) body
+          value <- evaluate scope scrutinee;
+          scope' <- markForcedExpr scrutinee value scope;
+          let {
+            baseScope = bindOptional mb (CGBinding value True) scope';
+            local = bindOptional optional (CGBinding value True) baseScope
+          };
+          finish local body
         };
       _ ->
         do {
@@ -6378,7 +5608,7 @@ module Bootstrap.LLVM.Codegen where {
               (\alternative ->
                  do {
                    modify (restoreBranchCaches saved);
-                   evaluateAlternative finish scope value join alternative
+                   evaluateAlternative finish scope value mb join alternative
                  })
               labelled;
           if eqString fallback missing
@@ -6400,21 +5630,21 @@ module Bootstrap.LLVM.Codegen where {
       Nothing -> scope;
       Just name -> M.insert O.compareName name value scope
     };
-  caseFallback :: [] ((,) String XErasedAlternative) -> Maybe String;
+  caseFallback :: [] ((,) String IR.CoreAlt) -> Maybe String;
   caseFallback entries =
     case entries of {
       [] -> Nothing;
-      (:) ((,) label (XErasedAlternative pattern body)) rest ->
+      (:) ((,) label (IR.CoreAlt pattern _)) rest ->
         case pattern of {
-          XDefaultPattern optional -> Just label;
+          XDefaultPattern _ -> Just label;
           _ -> caseFallback rest
         }
     };
   -- Only a complete set from one checked constructor family can use its
   -- representation directly. The caller still evaluates the scrutinee.
-  dispatchCase :: String -> String -> [] ((,) String XErasedAlternative) -> Build ();
+  dispatchCase :: String -> String -> [] ((,) String IR.CoreAlt) -> Build ();
   dispatchCase value fallback labelled = do {
-    entries <- L.mapM (\((,) dest (XErasedAlternative pat _)) -> case pat of {
+    entries <- L.mapM (\((,) dest (IR.CoreAlt pat _)) -> case pat of {
       XDefaultPattern _ -> cgPure [];
       XConstructorPattern name _ -> do {
         descriptor <- lookupConstructor name;
@@ -6459,35 +5689,37 @@ module Bootstrap.LLVM.Codegen where {
     L.mapM_ (\((,) n dest) -> emit ("    i64 " ++ showInt n ++ ", label %" ++ dest)) arms;
     emit "  ]"
   };
-  caseSwitchEntry :: (,) String XErasedAlternative -> Build ([] String);
-  caseSwitchEntry ((,) label (XErasedAlternative pattern body)) =
+  caseSwitchEntry :: (,) String IR.CoreAlt -> Build ([] String);
+  caseSwitchEntry ((,) label (IR.CoreAlt pattern _)) =
     case pattern of {
-      XDefaultPattern optional -> cgPure [];
-      XConstructorPattern c fields ->
+      XDefaultPattern _ -> cgPure [];
+      XConstructorPattern c _ ->
         do {
           constructor <- lookupConstructor c;
           cgPure (args1 ("    i64 " ++ (showInt (L.fst constructor) ++ (", label %" ++ label))))
         }
     };
-  evaluateAlternative :: (Map XName CGBinding -> XErased -> Build String) ->
+  evaluateAlternative :: (Map XName CGBinding -> IR.CoreExpr -> Build String) ->
                          Map XName CGBinding ->
                          String ->
-                         String -> (,) String XErasedAlternative -> Build ((,) String String);
-  evaluateAlternative finish scope value join ((,) entry (XErasedAlternative pattern body)) =
+                         Maybe XName ->
+                         String -> (,) String IR.CoreAlt -> Build ((,) String String);
+  evaluateAlternative finish scope value mb join ((,) entry (IR.CoreAlt pattern body)) =
     do {
       label entry;
-      local <- caseScope scope value pattern body;
+      local <- caseScope scope value mb pattern body;
       result <- finish local body;
       from <- gets block;
       emit ("  br label %" ++ join);
       cgPure ((,) result from)
     };
-  caseScope :: Map XName CGBinding -> String -> XPattern -> XErased -> Build (Map XName CGBinding);
+  caseScope :: Map XName CGBinding -> String -> Maybe XName -> XPattern -> IR.CoreExpr -> Build (Map XName CGBinding);
   -- The selected checked constructor is already a saturated WHNF.
   -- One environment lookup suffices; field values remain lazy.
-  caseScope scope value pattern body =
+  caseScope scope value mb pattern body =
+    let { baseScope = bindOptional mb (CGBinding value True) scope } in
     case pattern of {
-      XDefaultPattern optional -> cgPure (bindOptional optional (CGBinding value True) scope);
+      XDefaultPattern optional -> cgPure (bindOptional optional (CGBinding value True) baseScope);
       XConstructorPattern c names ->
         do {
           constructor <- lookupConstructor c;
@@ -6503,11 +5735,11 @@ module Bootstrap.LLVM.Codegen where {
             fields = L.filter (fieldNeeded needed) (L.zip (L.range 0 (L.length names - 1)) names)
           };
           case constructor of {
-            (,) tag arity ->
+            (,) _ arity ->
               if L.null fields
-              then cgPure scope
+              then cgPure baseScope
               else do {
-                     L.foldM (bindField flags value (if (arity <= 2) then 16 else 24)) scope fields
+                     L.foldM (bindField flags value (if (arity <= 2) then 16 else 24)) baseScope fields
                    }
           }
         }
@@ -6536,36 +5768,46 @@ module Bootstrap.LLVM.Codegen where {
   -- remain lazy; the enclosing runST is the boundary that demands WHNF.
   -- Ordinary worker and let demands still produce the action description before
   -- execution. Bind results stay lazy, including results returned by helpers.
-  executeST :: String -> Map XName CGBinding -> XErased -> Build String;
+  executeST :: String -> Map XName CGBinding -> IR.CoreExpr -> Build String;
   executeST fuel = executeSTWithDemands fuel Nothing;
   executeSTWithDemands fuel demands scope expression =
     case expression of {
-      XELet n rhs body ->
-        case body of {
-          XEApp (XEApp (XEPrimitive PSTBind) (XEVar use)) next ->
+      IR.CLet n _ rhs body ->
+        case O.applications body of {
+          (,) (IR.CPrim PSTBind) [IR.CVar use, next] ->
             if (O.eqName n use && L.not (S.member O.compareName n (O.free next)))
-            then executeST fuel scope (XEApp (XEApp (XEPrimitive PSTBind) rhs) next)
+            then executeST fuel scope (IR.CApp (IR.CApp (IR.CPrim PSTBind) rhs) next)
             else executeSTLet fuel demands scope n rhs body;
-          XEVar use ->
-            if O.eqName n use then executeST fuel scope rhs else executeSTLet fuel demands scope n rhs body;
-          _ -> executeSTLet fuel demands scope n rhs body
+          _ -> case body of {
+            IR.CVar use ->
+              if O.eqName n use then executeST fuel scope rhs else executeSTLet fuel demands scope n rhs body;
+            _ -> executeSTLet fuel demands scope n rhs body
+          }
         };
-      XELetRec bindings body ->
+      IR.CLetRec bindings body ->
         do {
           recursive <- recursiveBindings scope bindings body;
           executeST fuel recursive body
         };
-      XECase scrutinee alternatives -> evaluateCase (executeST fuel) scope scrutinee alternatives;
+      IR.CCase scrutinee mb _ alternatives ->
+        case IR.isSeqCore expression of {
+          Just ((,) first next) -> do {
+            v <- evaluate scope first;
+            scope' <- markForcedExpr first v scope;
+            executeST fuel scope' next
+          };
+          Nothing -> evaluateCase (executeST fuel) scope scrutinee mb alternatives
+        };
       _ ->
         do {
           fs <- gets functions;
           case O.applications expression of {
-            (,) (XEPrimitive PSTReturn) ((:) value []) -> thunk scope value;
-            (,) (XEPrimitive PSTBind) ((:) action ((:) next [])) ->
+            (,) (IR.CPrim PSTReturn) ((:) value []) -> thunk scope value;
+            (,) (IR.CPrim PSTBind) ((:) action ((:) next [])) ->
               do {
                 value <- executeST fuel scope action;
                 case next of {
-                  XEAbs n body ->
+                  IR.CLam n _ body ->
                     executeST fuel (M.insert O.compareName n (CGBinding value False) scope) body;
                   _ ->
                     do {
@@ -6576,19 +5818,19 @@ module Bootstrap.LLVM.Codegen where {
                     }
                 }
               };
-            (,) (XEPrimitive PIfThenElse) ((:) condition ((:) yes ((:) no []))) ->
+            (,) (IR.CPrim PIfThenElse) ((:) condition ((:) yes ((:) no []))) ->
               do {
                 value <- evaluate scope condition;
                 test <- result ("icmp eq ptr " ++ (value ++ (", " ++ immediate 6)));
                 choose "ptr" test (executeST fuel scope yes) (executeST fuel scope no)
               };
-            (,) (XEPrimitive PSeq) ((:) first ((:) next [])) ->
+            (,) (IR.CPrim PSeq) ((:) first ((:) next [])) ->
               do {
                 v <- evaluate scope first;
-                scope' <- markForcedErasedExpr first v scope;
+                scope' <- markForcedExpr first v scope;
                 executeST fuel scope' next
               };
-            (,) (XEVar n) args ->
+            (,) (IR.CVar n) args ->
               case M.lookup O.compareName n fs of {
                 Just f ->
                   if (L.length args == L.length (A.parameters f))
@@ -6602,7 +5844,7 @@ module Bootstrap.LLVM.Codegen where {
                   else executeSTFallback scope expression;
                 Nothing -> executeSTFallback scope expression
               };
-            (,) (XEPrimitive p) args ->
+            (,) (IR.CPrim p) args ->
               case stateHelper p of {
                 Just ((,) symbol strict) ->
                   if (L.length args == L.length strict)
@@ -6634,7 +5876,7 @@ module Bootstrap.LLVM.Codegen where {
           }
         }
     };
-  executeSTFallback :: Map XName CGBinding -> XErased -> Build String;
+  executeSTFallback :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   executeSTFallback scope expression =
     do {
       action <- evaluate scope expression;
@@ -6655,15 +5897,15 @@ module Bootstrap.LLVM.Codegen where {
   -- path (never an unforced nursery thunk) AND nursery-exempt (tagged immediate Int/Bool/
   -- nullary constructor, or oldgen/BDWGC GMP Int / Double / static String).
   -- Ready to consume Track 2B-1's IntMap ScalarHint once wired.
-  isProvenWhnfErased :: Output -> Map XName CGBinding -> Map String String -> XErased -> Bool;
+  isProvenWhnfErased :: Output -> Map XName CGBinding -> Map String String -> IR.CoreExpr -> Bool;
   isProvenWhnfErased state scope known expr =
     case expr of {
-      XEInt _ -> True;
-      XEDouble _ -> True;
-      XEBool _ -> True;
-      XEString _ -> True;
-      XEVar n -> readyName (staticWhnf state) scope known n;
-      XEConstructor c ->
+      IR.CInt _ -> True;
+      IR.CDouble _ -> True;
+      IR.CBool _ -> True;
+      IR.CString _ -> True;
+      IR.CVar n -> readyName (staticWhnf state) scope known n;
+      IR.CCon c ->
         case M.lookup compareString c (constructors state) of {
           Just ((,) _ 0) -> True;
           _ -> False
@@ -6671,19 +5913,19 @@ module Bootstrap.LLVM.Codegen where {
       _ -> False
     };
 
-  isNurseryExemptErased :: Output -> Map XName CGBinding -> XErased -> Bool;
+  isNurseryExemptErased :: Output -> Map XName CGBinding -> IR.CoreExpr -> Bool;
   isNurseryExemptErased state scope expr =
     case expr of {
-      XEInt _ -> True;
-      XEDouble _ -> True;
-      XEBool _ -> True;
-      XEString _ -> True;
-      XEConstructor c ->
+      IR.CInt _ -> True;
+      IR.CDouble _ -> True;
+      IR.CBool _ -> True;
+      IR.CString _ -> True;
+      IR.CCon c ->
         case M.lookup compareString c (constructors state) of {
           Just ((,) _ 0) -> True;
           _ -> False
         };
-      XEVar n ->
+      IR.CVar n ->
         IS.member (O.nameId n) (staticWhnf state) ||
         (case M.lookup O.compareName n scope of {
           Just (CGUnboxedDouble _) -> True;
@@ -6692,7 +5934,7 @@ module Bootstrap.LLVM.Codegen where {
       _ -> False
     };
 
-  canSkipSTWriteBarrier :: Map XName CGBinding -> [] XErased -> Build Bool;
+  canSkipSTWriteBarrier :: Map XName CGBinding -> [] IR.CoreExpr -> Build Bool;
   canSkipSTWriteBarrier scope args =
     case args of {
       (:) _ ((:) _ ((:) valExpr [])) -> do {
@@ -6791,7 +6033,7 @@ module Bootstrap.LLVM.Codegen where {
     };
   -- Single-use action aliases remain in the execution context above; ordinary
   -- values retain the same demand and sharing rules as ordinary code generation.
-  executeSTLet :: String -> Maybe A.LetDemands -> Map XName CGBinding -> XName -> XErased -> XErased -> Build String;
+  executeSTLet :: String -> Maybe A.LetDemands -> Map XName CGBinding -> XName -> IR.CoreExpr -> IR.CoreExpr -> Build String;
   executeSTLet fuel demands scope n rhs body =
     do {
       fs <- gets functions;
@@ -6801,55 +6043,67 @@ module Bootstrap.LLVM.Codegen where {
     };
   -- Tail transfers preserve the current frame's budget. Only equal worker
   -- signatures use musttail; non-tail calls still consume bounded fuel.
-  executeSTTail :: Int -> String -> String -> Map XName CGBinding -> XErased -> Build ();
+  executeSTTail :: Int -> String -> String -> Map XName CGBinding -> IR.CoreExpr -> Build ();
   executeSTTail arity tailFuel fuel = executeSTTailWithDemands arity tailFuel fuel Nothing;
   executeSTTailWithDemands arity tailFuel fuel demands scope expression =
     case expression of {
-      XELet n rhs body ->
-        case body of {
-          XEApp (XEApp (XEPrimitive PSTBind) (XEVar use)) next ->
+      IR.CLet n _ rhs body ->
+        case O.applications body of {
+          (,) (IR.CPrim PSTBind) [IR.CVar use, next] ->
             if (O.eqName n use && L.not (S.member O.compareName n (O.free next)))
             then executeSTTail arity tailFuel fuel scope
-                   (XEApp (XEApp (XEPrimitive PSTBind) rhs) next)
+                   (IR.CApp (IR.CApp (IR.CPrim PSTBind) rhs) next)
             else executeSTTailLet arity tailFuel fuel demands scope n rhs body;
-          XEVar use ->
-            if O.eqName n use
-            then executeSTTail arity tailFuel fuel scope rhs
-            else executeSTTailLet arity tailFuel fuel demands scope n rhs body;
-          _ -> executeSTTailLet arity tailFuel fuel demands scope n rhs body
+          _ -> case body of {
+            IR.CVar use ->
+              if O.eqName n use
+              then executeSTTail arity tailFuel fuel scope rhs
+              else executeSTTailLet arity tailFuel fuel demands scope n rhs body;
+            _ -> executeSTTailLet arity tailFuel fuel demands scope n rhs body
+          }
         };
-      XELetRec bindings body ->
+      IR.CLetRec bindings body ->
         do {
           recursive <- recursiveBindings scope bindings body;
           executeSTTail arity tailFuel fuel recursive body
         };
-      XECase scrutinee alternatives ->
-        finishCase (executeSTTail arity tailFuel fuel) scope scrutinee alternatives;
+      IR.CCase scrutinee mb _ alternatives ->
+        case IR.isSeqCore expression of {
+          Just ((,) first next) -> do {
+            v <- evaluate scope first;
+            scope' <- markForcedExpr first v scope;
+            executeSTTail arity tailFuel fuel scope' next
+          };
+          Nothing -> finishCase (executeSTTail arity tailFuel fuel) scope scrutinee mb alternatives
+        };
       _ ->
         do {
           fs <- gets functions;
           case O.applications expression of {
-            (,) (XEPrimitive PSTBind) ((:) action ((:) (XEAbs n body) [])) ->
-              do {
-                value <- executeST fuel scope action;
-                executeSTTail arity tailFuel fuel
-                  (M.insert O.compareName n (CGBinding value False) scope)
-                  body
+            (,) (IR.CPrim PSTBind) ((:) action ((:) contExpr [])) ->
+              case contExpr of {
+                IR.CLam n _ body -> do {
+                  value <- executeST fuel scope action;
+                  executeSTTail arity tailFuel fuel
+                    (M.insert O.compareName n (CGBinding value False) scope)
+                    body
+                };
+                _ -> finishST fuel scope expression
               };
-            (,) (XEPrimitive PIfThenElse) ((:) condition ((:) yes ((:) no []))) ->
+            (,) (IR.CPrim PIfThenElse) ((:) condition ((:) yes ((:) no []))) ->
               do {
                 value <- evaluate scope condition;
                 test <- result ("icmp eq ptr " ++ (value ++ (", " ++ immediate 6)));
                 finishChoice test (executeSTTail arity tailFuel fuel scope yes)
                   (executeSTTail arity tailFuel fuel scope no)
               };
-            (,) (XEPrimitive PSeq) ((:) first ((:) next [])) ->
+            (,) (IR.CPrim PSeq) ((:) first ((:) next [])) ->
               do {
                 v <- evaluate scope first;
-                scope' <- markForcedErasedExpr first v scope;
+                scope' <- markForcedExpr first v scope;
                 executeSTTail arity tailFuel fuel scope' next
               };
-            (,) (XEVar n) args ->
+            (,) (IR.CVar n) args ->
               case M.lookup O.compareName n fs of {
                 Just f ->
                   if ((L.length args == L.length (A.parameters f)) &&
@@ -6871,7 +6125,7 @@ module Bootstrap.LLVM.Codegen where {
     };
   executeSTTailLet :: Int ->
                       String ->
-                      String -> Maybe A.LetDemands -> Map XName CGBinding -> XName -> XErased -> XErased -> Build ();
+                      String -> Maybe A.LetDemands -> Map XName CGBinding -> XName -> IR.CoreExpr -> IR.CoreExpr -> Build ();
   executeSTTailLet arity tailFuel fuel demands scope n rhs body =
     do {
       fs <- gets functions;
@@ -6879,7 +6133,7 @@ module Bootstrap.LLVM.Codegen where {
       then executeSTTail arity tailFuel fuel scope body
       else emitDemandedLet demands fs scope n rhs body (executeSTTailWithDemands arity tailFuel fuel)
     };
-  finishST :: String -> Map XName CGBinding -> XErased -> Build ();
+  finishST :: String -> Map XName CGBinding -> IR.CoreExpr -> Build ();
   finishST fuel scope expression =
     do {
       value <- executeST fuel scope expression;
@@ -6889,19 +6143,19 @@ module Bootstrap.LLVM.Codegen where {
   -- Source literal cases are lowered to nested equalities. An Int in the
   -- compact range has a canonical immediate representation, whose low bit
   -- distinguishes it from heap-boxed Ints.
-  integerCaseKey :: XErased -> Maybe ((,) XName Int);
-  integerCaseKey condition = case condition of {
-    XEApp (XEApp (XEPrimitive PEqInt) (XEVar name)) (XEInt value) ->
+  integerCaseKey :: IR.CoreExpr -> Maybe ((,) XName Int);
+  integerCaseKey condition = case O.applications condition of {
+    (,) (IR.CPrim PEqInt) [IR.CVar name, IR.CInt value] ->
       if N.smallBounds ((,) value value)
       then Just ((,) name (2 * value + 1)) else Nothing;
     _ -> Nothing
   };
-  integerCases :: XErased -> XErased -> XErased -> Maybe ((,,) XName ([] ((,) Int XErased)) XErased);
+  integerCases :: IR.CoreExpr -> IR.CoreExpr -> IR.CoreExpr -> Maybe ((,,) XName ([] ((,) Int IR.CoreExpr)) IR.CoreExpr);
   integerCases condition yes no = do {
     (,) name key <- integerCaseKey condition;
     let {
-      collect seen reversed next = case next of {
-        XEApp (XEApp (XEApp (XEPrimitive PIfThenElse) test) branch) rest ->
+      collect seen reversed next = case O.applications next of {
+        (,) (IR.CPrim PIfThenElse) [test, branch, rest] ->
           case integerCaseKey test of {
             Just ((,) use bits) ->
               if O.eqName name use && L.not (S.member L.compareInt bits seen)
@@ -6917,8 +6171,8 @@ module Bootstrap.LLVM.Codegen where {
         if L.null (L.drop 2 arms) then Nothing else Just ((,,) name (L.reverse arms) fallback)
     }
   };
-  finishIntegerCases :: (Map XName CGBinding -> XErased -> Build ()) ->
-    Map XName CGBinding -> XName -> [] ((,) Int XErased) -> XErased -> Build ();
+  finishIntegerCases :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
+    Map XName CGBinding -> XName -> [] ((,) Int IR.CoreExpr) -> IR.CoreExpr -> Build ();
   finishIntegerCases finish scope name arms fallback =
     let { ordinary = finishIntegerSwitch finish scope name arms fallback } in
     if M.member O.compareName caseString scope then ordinary else do {
@@ -6942,33 +6196,35 @@ module Bootstrap.LLVM.Codegen where {
   -- Choosing the operand does not evaluate any part of the continuation.
   caseString :: XName;
   caseString = XName (0 - 9223372036854775807) "case string";
-  stringCaseTemplate :: XErased -> Maybe ((,) XErased (Maybe String));
+  stringCaseTemplate :: IR.CoreExpr -> Maybe ((,) IR.CoreExpr (Maybe String));
   stringCaseTemplate expression = let {
     intact = Just ((,) expression Nothing);
+    combineLit first second = case first of {
+      Nothing -> Just second;
+      Just _ -> case second of { Nothing -> Just first; Just _ -> Nothing }
+    };
     matchPair combine function argument = do {
       (,) f first <- stringCaseTemplate function;
       (,) a second <- stringCaseTemplate argument;
-      literal <- case first of {
-        Nothing -> Just second;
-        Just _ -> case second of { Nothing -> Just first; Just _ -> Nothing }
-      };
+      literal <- combineLit first second;
       Just ((,) (combine f a) literal)
     }
   } in case expression of {
-    XEString value -> Just ((,) (XEVar caseString) (Just value));
-    XEVar name -> if O.eqName name caseString then Nothing else intact;
-    XEApp function argument -> matchPair XEApp function argument;
-    XELet name rhs body ->
-      if O.eqName name caseString then Nothing else matchPair (XELet name) rhs body;
-    XECase subject [XErasedAlternative pattern body] ->
-      if L.any (O.eqName caseString) (X.patternNames pattern) then Nothing
-      else matchPair (\value branch -> XECase value [XErasedAlternative pattern branch]) subject body;
-    XEPrimitive _ -> intact;
-    XEConstructor _ -> intact;
-    XEInt _ -> intact;
+    IR.CString value -> Just ((,) (IR.CVar caseString) (Just value));
+    IR.CVar name -> if O.eqName name caseString then Nothing else intact;
+    IR.CApp function argument -> matchPair IR.CApp function argument;
+    IR.CLet name rep rhs body ->
+      if O.eqName name caseString then Nothing else matchPair (IR.CLet name rep) rhs body;
+    IR.CCase subject mb rep [IR.CoreAlt pattern body] ->
+      if (case mb of { Just m -> O.eqName caseString m; Nothing -> False }) ||
+         L.any (O.eqName caseString) (X.patternNames pattern) then Nothing
+      else matchPair (\value branch -> IR.CCase value mb rep [IR.CoreAlt pattern branch]) subject body;
+    IR.CPrim _ -> intact;
+    IR.CCon _ -> intact;
+    IR.CInt _ -> intact;
     _ -> Nothing
   };
-  stringCaseKey :: Output -> XErased -> Maybe ((,,) XErased ([] String) String);
+  stringCaseKey :: Output -> IR.CoreExpr -> Maybe ((,,) IR.CoreExpr ([] String) String);
   stringCaseKey state branch = if O.remainingSize 128 branch < 0 then Nothing else
     case stringCaseTemplate branch of {
       Just ((,) template (Just literal)) -> do {
@@ -6977,10 +6233,10 @@ module Bootstrap.LLVM.Codegen where {
       };
       _ -> Nothing
     };
-  data DenseStringRun = DenseStringRun Int Int Int XErased ([] String) ([] String);
+  data DenseStringRun = DenseStringRun Int Int Int IR.CoreExpr ([] String) ([] String);
   -- Completed runs do not overlap. Consume each arm once except for the first
   -- arm after a run, whose key also starts the next candidate.
-  largestStringCaseRun :: Output -> [] ((,) Int XErased) -> Maybe DenseStringRun;
+  largestStringCaseRun :: Output -> [] ((,) Int IR.CoreExpr) -> Maybe DenseStringRun;
   largestStringCaseRun state arms = let {
     consume expected key count reversed remaining = let {
       done = (,,) count reversed remaining
@@ -7014,10 +6270,10 @@ module Bootstrap.LLVM.Codegen where {
     if L.null (L.drop 7 arms) || M.member O.compareName caseString (functions state)
     then Nothing
     else scan 0 7 Nothing arms;
-  finishPartialStringCase :: (Map XName CGBinding -> XErased -> Build ()) ->
-    Map XName CGBinding -> XName -> [] ((,) Int XErased) -> XErased -> DenseStringRun -> Build ();
+  finishPartialStringCase :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
+    Map XName CGBinding -> XName -> [] ((,) Int IR.CoreExpr) -> IR.CoreExpr -> DenseStringRun -> Build ();
   finishPartialStringCase finish scope name arms fallback (DenseStringRun offset start count body _ entries) = do {
-    value <- evaluate scope (XEVar name);
+    value <- evaluate scope (IR.CVar name);
     let { strict = M.insert O.compareName name (CGBinding value True) scope };
     bits <- result ("ptrtoint ptr " ++ value ++ " to i64");
     (,) index inside <- denseStringIndex bits start count;
@@ -7030,16 +6286,16 @@ module Bootstrap.LLVM.Codegen where {
       (emitIntegerSwitch finish strict bits
         (L.append (L.take offset arms) (L.drop (offset + count) arms)) fallback)
   };
-  emitDenseStringCases :: (Map XName CGBinding -> XErased -> Build ()) ->
-    Map XName CGBinding -> XName -> Int -> XErased -> [] String -> String -> Build ();
+  emitDenseStringCases :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
+    Map XName CGBinding -> XName -> Int -> IR.CoreExpr -> [] String -> String -> Build ();
   emitDenseStringCases finish scope name start body entries defaultText = do {
-    value <- evaluate scope (XEVar name);
+    value <- evaluate scope (IR.CVar name);
     let {
       strict = M.insert O.compareName name (CGBinding value True) scope;
       count = L.length entries
     };
     (,) tableType table <- denseStringTable strict count entries;
-    fallback <- evaluateBody strict (XEString defaultText);
+    fallback <- evaluateBody strict (IR.CString defaultText);
     bits <- result ("ptrtoint ptr " ++ value ++ " to i64");
     (,) index inside <- denseStringIndex bits start count;
     selected <- choose "ptr" inside (loadStringCase tableType table index) (cgPure fallback);
@@ -7047,7 +6303,7 @@ module Bootstrap.LLVM.Codegen where {
   };
   denseStringTable :: Map XName CGBinding -> Int -> [] String -> Build ((,) String String);
   denseStringTable scope count entries = do {
-    literals <- L.mapM (\text -> evaluateBody scope (XEString text)) entries;
+    literals <- L.mapM (\text -> evaluateBody scope (IR.CString text)) entries;
     table <- fresh "@mlf.case.strings.";
     let {
       tableType = "[" ++ showInt count ++ " x ptr]";
@@ -7073,16 +6329,16 @@ module Bootstrap.LLVM.Codegen where {
     slot <- result ("getelementptr inbounds " ++ tableType ++ ", ptr " ++ table ++ ", i64 0, i64 " ++ index);
     result ("load ptr, ptr " ++ slot ++ ", align 8")
   };
-  finishIntegerSwitch :: (Map XName CGBinding -> XErased -> Build ()) ->
-    Map XName CGBinding -> XName -> [] ((,) Int XErased) -> XErased -> Build ();
+  finishIntegerSwitch :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
+    Map XName CGBinding -> XName -> [] ((,) Int IR.CoreExpr) -> IR.CoreExpr -> Build ();
   finishIntegerSwitch finish scope name arms fallback = do {
-    value <- evaluate scope (XEVar name);
+    value <- evaluate scope (IR.CVar name);
     bits <- result ("ptrtoint ptr " ++ value ++ " to i64");
     let { strict = M.insert O.compareName name (CGBinding value True) scope };
     emitIntegerSwitch finish strict bits arms fallback
   };
-  emitIntegerSwitch :: (Map XName CGBinding -> XErased -> Build ()) ->
-    Map XName CGBinding -> String -> [] ((,) Int XErased) -> XErased -> Build ();
+  emitIntegerSwitch :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
+    Map XName CGBinding -> String -> [] ((,) Int IR.CoreExpr) -> IR.CoreExpr -> Build ();
   emitIntegerSwitch finish strict bits arms fallback = do {
     saved <- get;
     defaultLabel <- fresh "int.default.";
@@ -7115,16 +6371,21 @@ module Bootstrap.LLVM.Codegen where {
       label noLabel;
       no
     };
-  finishCase :: (Map XName CGBinding -> XErased -> Build ()) ->
-                Map XName CGBinding -> XErased -> [] XErasedAlternative -> Build ();
-  finishCase finish scope scrutinee alternatives =
-    case lookupUnboxedProdErased scope scrutinee of {
-      Just ((,) ctor fMap) -> dispatchUnboxedProdErased finish scope ctor fMap alternatives;
+  finishCase :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
+                Map XName CGBinding -> IR.CoreExpr -> Maybe XName -> [] IR.CoreAlt -> Build ();
+  finishCase finish scope scrutinee mb alternatives =
+    case lookupUnboxedProd scope scrutinee of {
+      Just ((,) ctor fMap) -> dispatchUnboxedProd finish scope ctor fMap mb alternatives;
       Nothing -> case alternatives of {
-      (:) (XErasedAlternative (XDefaultPattern name) body) [] ->
+      (:) (IR.CoreAlt (XDefaultPattern name) body) [] ->
         do {
-          value <- thunk scope scrutinee;
-          finish (bindOptional name (CGBinding value False) scope) body
+          value <- evaluate scope scrutinee;
+          scope' <- markForcedExpr scrutinee value scope;
+          let {
+            baseScope = bindOptional mb (CGBinding value True) scope';
+            local = bindOptional name (CGBinding value True) baseScope
+          };
+          finish local body
         };
       _ ->
         do {
@@ -7146,11 +6407,11 @@ module Bootstrap.LLVM.Codegen where {
           L.mapM_
             (\entry ->
                case entry of {
-                 (,) name (XErasedAlternative pattern body) ->
+                 (,) name (IR.CoreAlt pattern body) ->
                    do {
                      modify (restoreBranchCaches saved);
                      label name;
-                     local <- caseScope scope value pattern body;
+                     local <- caseScope scope value mb pattern body;
                      finish local body
                    }
                })
@@ -7194,46 +6455,45 @@ module Bootstrap.LLVM.Codegen where {
                       names
                       registers)
              };
-             state <- get;
              definitionBody symbol ((:) "i64 %st.fuel" (L.map pointer registers))
-               (case lookupCoreBody state (O.nameId name) of {
-                 Just coreBody -> do {
-                   action <- evaluateCore scope coreBody;
-                   value <- call "@mlf_execute_st_lazy" (args1 (pointer action));
-                   emit ("  ret ptr " ++ value)
-                 };
-                 Nothing -> do {
-                   exhausted <- result "icmp eq i64 %st.fuel, 0";
-                   finishChoice exhausted
-                     (do {
-                        value <- executeSTFallback scope (A.functionBody f);
-                        emit ("  ret ptr " ++ value)
-                      })
-                     (do {
-                        fuel <- result "sub i64 %st.fuel, 1";
-                        executeSTTail (L.length names) "%st.fuel" fuel scope (A.functionBody f)
-                      })
-                 }
-               })
+               (if IR.hasJoin (A.functionBody f) then do {
+                  action <- evaluate scope (A.functionBody f);
+                  value <- call "@mlf_execute_st_lazy" (args1 (pointer action));
+                  emit ("  ret ptr " ++ value)
+                } else do {
+                  exhausted <- result "icmp eq i64 %st.fuel, 0";
+                  finishChoice exhausted
+                    (do {
+                       value <- executeSTFallback scope (A.functionBody f);
+                       emit ("  ret ptr " ++ value)
+                     })
+                    (do {
+                       fuel <- result "sub i64 %st.fuel, 1";
+                       executeSTTail (L.length names) "%st.fuel" fuel scope (A.functionBody f)
+                     })
+                })
            };
       cgPure symbol
     };
   -- The IO description captures its operands without entering them. Each IO
   -- execution runs the checked ST action and returns its still-lazy result.
   -- Keep the environment intact because the same IO action may run again.
-  stateIOAction :: Map XName CGBinding -> XErased -> Build String;
+  stateIOAction :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   stateIOAction scope action = do {
     state <- get;
     let { captures = S.toList (A.neededExcluding (staticExcluded state) (functions state) action) };
     name <- fresh "@mlf.st.io.";
     definition name (args2 "ptr %env" "ptr %arg") (do {
       saved <- readEnvironment captures;
-      executeST "512" saved action
+      if IR.hasJoin action then do {
+        actVal <- evaluate saved action;
+        call "@mlf_execute_st_lazy" (args1 (pointer actVal))
+      } else executeST "512" saved action
     });
     env <- environment scope captures;
     call "@mlf_native_io_value" (args2 (pointer name) (pointer env))
   };
-  emitCrateFactoryInit :: Map XName CGBinding -> XName -> String -> Int -> [] XErased -> Build String;
+  emitCrateFactoryInit :: Map XName CGBinding -> XName -> String -> Int -> [] IR.CoreExpr -> Build String;
   emitCrateFactoryInit scope factoryName prefix arity args = do {
     fallbacks <- gets (\state -> lookupFactoryFallbacks state factoryName);
     let {
@@ -7264,12 +6524,12 @@ module Bootstrap.LLVM.Codegen where {
         fs = functions state;
         captures = S.toList (S.unions O.compareName (L.map (A.neededExcluding excluded fs) args))
       };
-      code <- callbackFreshWith (\local _ -> invokeInit local) False captures Nothing (XEInt 0);
+      code <- callbackFreshWith (\local _ -> invokeInit local) False captures Nothing (IR.CInt 0);
       env <- environment scope captures;
       call code (args2 (pointer env) "ptr null")
     }
   };
-  invokeDirectWorker :: Map XName CGBinding -> DirectWorker -> [] XErased -> Build String;
+  invokeDirectWorker :: Map XName CGBinding -> DirectWorker -> [] IR.CoreExpr -> Build String;
   invokeDirectWorker scope dw args = do {
     let { sym = directWorkerSymbol dw; arity = directWorkerArity dw; order = directWorkerStrictOrder dw };
     recordDirectWorkerCall sym arity;
@@ -7286,13 +6546,13 @@ module Bootstrap.LLVM.Codegen where {
     }) (L.zip (L.range 0 (arity - 1)) args);
     call sym (L.map pointer values)
   };
-  application :: Map XName CGBinding -> XErased -> Build String;
+  application :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   -- Checked Bool values in WHNF use the canonical immediates 2 and 6.
   application scope expression =
     do {
       state <- get;
       let { fs = functions state };
-      case WW.matchStrictWrapperErased (strictWrappers state) expression of {
+      case WW.matchStrictWrapper (strictWrappers state) expression of {
         Just (WW.StrictCtorCall ctor strictBits cArgs) -> do {
           constructor <- lookupConstructor ctor;
           case constructor of {
@@ -7303,7 +6563,7 @@ module Bootstrap.LLVM.Codegen where {
           }
         };
         Nothing -> case O.applications expression of {
-        (,) (XEVar n) args ->
+        (,) (IR.CVar n) args ->
           case lookupCrateFactory state n of {
             Just ((,) prefix arity) ->
               if L.length args == arity
@@ -7325,38 +6585,46 @@ module Bootstrap.LLVM.Codegen where {
                   }
               }
           };
-        (,) (XEPrimitive PIfThenElse) ((:) c ((:) a ((:) b []))) ->
+        (,) (IR.CPrim PIfThenElse) ((:) c ((:) a ((:) b []))) ->
           do {
             condition <- evaluate scope c;
             test <- result ("icmp eq ptr " ++ (condition ++ (", " ++ immediate 6)));
             choose "ptr" test (evaluate scope a) (evaluate scope b)
           };
-        (,) (XEPrimitive PRunST) ((:) action []) ->
+        (,) (IR.CPrim PRunST) ((:) action []) ->
           do {
-            value <- executeST "512" scope action;
+            value <- if IR.hasJoin action then executeSTCoreVal scope action else executeST "512" scope action;
             forceBinding (CGBinding value False)
           };
-        (,) (XEPrimitive PSTToIO) ((:) action []) -> stateIOAction scope action;
-        (,) (XEPrimitive PSeq) ((:) a ((:) b [])) ->
+        (,) (IR.CPrim PIOBind) ((:) act ((:) contExpr [])) ->
+          case contExpr of {
+            IR.CLam x _ next ->
+              if IR.hasJoin next
+              then emitIOBindCore scope act x next
+              else primitiveApplication scope PIOBind [act, contExpr];
+            _ -> primitiveApplication scope PIOBind [act, contExpr]
+          };
+        (,) (IR.CPrim PSTToIO) ((:) action []) -> stateIOAction scope action;
+        (,) (IR.CPrim PSeq) ((:) a ((:) b [])) ->
           case a of {
-            XEVar x ->
+            IR.CVar x ->
               if isUnboxedVarBinding scope x then evaluate scope b
               else do {
                 v <- evaluate scope a;
-                scope' <- markForcedErasedExpr a v scope;
+                scope' <- markForcedExpr a v scope;
                 evaluate scope' b
               };
             _ -> do {
               v <- evaluate scope a;
-              scope' <- markForcedErasedExpr a v scope;
+              scope' <- markForcedExpr a v scope;
               evaluate scope' b
             }
           };
-        (,) (XEPrimitive p) args ->
+        (,) (IR.CPrim p) args ->
           if (L.length args == P.primitiveArity p)
           then primitiveApplication scope p args
           else genericApplication scope expression;
-        (,) (XEConstructor c) args ->
+        (,) (IR.CCon c) args ->
           do {
             constructor <- lookupConstructor c;
             case constructor of {
@@ -7373,12 +6641,12 @@ module Bootstrap.LLVM.Codegen where {
   -- A compact constructor with immediate fields is closed and total. Its
   -- allocation can be delayed until its parent consumes the value.
   data LiteralRow = LiteralRow Int ([] Int);
-  literalRow :: Map String ((,) Int Int) -> XErased -> Maybe LiteralRow;
+  literalRow :: Map String ((,) Int Int) -> IR.CoreExpr -> Maybe LiteralRow;
   literalRow cs expression = let {
     word field = case field of {
-      XEInt n -> if N.smallBounds ((,) n n) then Just (2 * n + 1) else Nothing;
-      XEBool b -> Just (if b then 6 else 2);
-      XEConstructor name -> case M.lookup compareString name cs of {
+      IR.CInt n -> if N.smallBounds ((,) n n) then Just (2 * n + 1) else Nothing;
+      IR.CBool b -> Just (if b then 6 else 2);
+      IR.CCon name -> case M.lookup compareString name cs of {
         Just ((,) tag 0) -> Just (tag * 8 + 4); _ -> Nothing
       };
       _ -> Nothing
@@ -7389,19 +6657,19 @@ module Bootstrap.LLVM.Codegen where {
       } else Nothing;
       Nothing -> Nothing
     }
-  } in case expression of {
-    XEApp (XEConstructor name) a -> row name 1 [a];
-    XEApp (XEApp (XEConstructor name) a) b -> row name 2 [a,b];
+  } in case O.applications expression of {
+    (,) (IR.CCon name) [a] -> row name 1 [a];
+    (,) (IR.CCon name) [a, b] -> row name 2 [a, b];
     _ -> Nothing
   };
   -- Compact words in successive rows can form one arithmetic progression per
   -- field. Keep the last row and the backward strides so construction still
   -- proceeds from the tail toward the head. Each step uses wrapping Int64.
-  data RowProgression = RowProgression Int ([] Int) ([] Int) XErased;
-  rowProgression :: Map String ((,) Int Int) -> String -> LiteralRow -> XErased -> Maybe RowProgression;
+  data RowProgression = RowProgression Int ([] Int) ([] Int) IR.CoreExpr;
+  rowProgression :: Map String ((,) Int Int) -> String -> LiteralRow -> IR.CoreExpr -> Maybe RowProgression;
   rowProgression cs name (LiteralRow tag first) rest = let {
-    next term = case term of {
-      XEApp (XEApp (XEConstructor cell) field) tail ->
+    next term = case O.applications term of {
+      (,) (IR.CCon cell) [field, tail] ->
         if eqString cell name then case literalRow cs field of {
           Just (LiteralRow other words) -> if other == tag then Just ((,) words tail) else Nothing;
           Nothing -> Nothing
@@ -7425,14 +6693,14 @@ module Bootstrap.LLVM.Codegen where {
       collect (L.zipWith (-) first second) 2 second tail else Nothing;
     Nothing -> Nothing
   };
-  literalConstructorField :: Map String ((,) Int Int) -> XErased -> Bool;
+  literalConstructorField :: Map String ((,) Int Int) -> IR.CoreExpr -> Bool;
   literalConstructorField cs expression = case literalRow cs expression of {
     Just _ -> True; Nothing -> False
   };
   -- Evaluate saturated strict constructor fields left-to-right (normalizing CGSlot
   -- bindings as each strict field is forced) before emitting inline construction.
   -- Ready to be driven directly by Track 2B-1's wrapperIds :: IntMap ((,) String ([] Bool)).
-  constructFieldsWithStrict :: Map XName CGBinding -> String -> Int -> [] Bool -> [] XErased -> Build String;
+  constructFieldsWithStrict :: Map XName CGBinding -> String -> Int -> [] Bool -> [] IR.CoreExpr -> Build String;
   constructFieldsWithStrict scope name tag strictFlags args =
     if L.not (L.any (\b -> b) strictFlags)
     then constructFields scope name tag args
@@ -7441,7 +6709,7 @@ module Bootstrap.LLVM.Codegen where {
         step ((,) sc acc) ((,) isStrict arg) =
           if isStrict then do {
             v <- evaluate sc arg;
-            sc' <- markForcedErasedExpr arg v sc;
+            sc' <- markForcedExpr arg v sc;
             cgPure ((,) sc' ((:) v acc))
           } else do {
             v <- thunk sc arg;
@@ -7452,32 +6720,36 @@ module Bootstrap.LLVM.Codegen where {
       staticOrDynamicConstructor tag (L.reverse revFields)
     };
 
-  constructFields :: Map XName CGBinding -> String -> Int -> [] XErased -> Build String;
+  constructFields :: Map XName CGBinding -> String -> Int -> [] IR.CoreExpr -> Build String;
   constructFields scope name tag args = let {
     ordinary = do { fields <- L.mapM (thunk scope) args; staticOrDynamicConstructor tag fields }
   } in case args of {
-    [field, rest@(XEApp (XEApp (XEConstructor next) _) _)] ->
-      if eqString name next then do {
-        cs <- gets constructors;
-        case literalRow cs field of {
-          Just row@(LiteralRow rowTag _) -> case rowProgression cs name row rest of {
-            Just (RowProgression count words strides tail) -> do {
-              suffix <- thunk scope tail;
-              callConstructor ("@mlf.construct.strides." ++ showInt (L.length words))
-                (L.append (L.map number (L.append words strides)) [number count,number rowTag,number tag,pointer suffix])
-            };
-            Nothing -> literalConstructorPrefix scope cs name tag ((,) field row) rest
-          };
-          Nothing -> ordinary
-        }
-      } else ordinary;
+    [field, rest] ->
+      case O.applications rest of {
+        (,) (IR.CCon next) [_, _] ->
+          if eqString name next then do {
+            cs <- gets constructors;
+            case literalRow cs field of {
+              Just row@(LiteralRow rowTag _) -> case rowProgression cs name row rest of {
+                Just (RowProgression count words strides tail) -> do {
+                  suffix <- thunk scope tail;
+                  callConstructor ("@mlf.construct.strides." ++ showInt (L.length words))
+                    (L.append (L.map number (L.append words strides)) [number count,number rowTag,number tag,pointer suffix])
+                };
+                Nothing -> literalConstructorPrefix scope cs name tag ((,) field row) rest
+              };
+              Nothing -> ordinary
+            }
+          } else ordinary;
+        _ -> ordinary
+      };
     _ -> ordinary
   };
   -- Emit a run of closed fields from its tail toward its head, so each field
   -- stays live only until the following cell. Outline full chunks as functions
   -- of the tail alone; the caller builds an arbitrary lazy tail exactly once.
   literalConstructorPrefix :: Map XName CGBinding -> Map String ((,) Int Int) ->
-    String -> Int -> (,) XErased LiteralRow -> XErased -> Build String;
+    String -> Int -> (,) IR.CoreExpr LiteralRow -> IR.CoreExpr -> Build String;
   literalConstructorPrefix scope cs name tag first rest = let {
     capacity = 128;
     prepend tail ((,) field _) = do {
@@ -7512,8 +6784,8 @@ module Bootstrap.LLVM.Codegen where {
           suffix <- emitRows tail fields;
           L.foldM (\value symbol -> call symbol [pointer value]) suffix chunks
         }
-      } in case term of {
-        XEApp (XEApp (XEConstructor next) field) tail ->
+      } in case O.applications term of {
+        (,) (IR.CCon next) [field, tail] ->
           if eqString name next then case literalRow cs field of {
             Just row -> collect (remaining - 1) ((:) ((,) field row) fields) chunks tail;
             Nothing -> finish
@@ -7521,7 +6793,7 @@ module Bootstrap.LLVM.Codegen where {
         _ -> finish
       }
   } in collect (capacity - 1) [first] [] rest;
-  primitiveApplication :: Map XName CGBinding -> Primitive -> [] XErased -> Build String;
+  primitiveApplication :: Map XName CGBinding -> Primitive -> [] IR.CoreExpr -> Build String;
   primitiveApplication scope p args =
     do {
       inline <- gets inlinePrimitives;
@@ -7545,7 +6817,7 @@ module Bootstrap.LLVM.Codegen where {
         _ -> primitiveApplicationBoxed inline scope p args
       }
     };
-  primitiveApplicationBoxed :: Bool -> Map XName CGBinding -> Primitive -> [] XErased -> Build String;
+  primitiveApplicationBoxed :: Bool -> Map XName CGBinding -> Primitive -> [] IR.CoreExpr -> Build String;
   primitiveApplicationBoxed inline scope p args =
     do {
       values <- L.mapM (if P.primitiveStrict p then evaluate scope else thunk scope) args;
@@ -7638,13 +6910,13 @@ module Bootstrap.LLVM.Codegen where {
     then call "@mlf_primitive" (args1 (number (P.primitiveCode p)))
     else call ("@mlf_prim" ++ showInt (L.length values))
       ((:) (number (P.primitiveCode p)) (L.map pointer values));
-  genericApplication :: Map XName CGBinding -> XErased -> Build String;
+  genericApplication :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   genericApplication scope expression = do {
     enabled <- gets closureChainsEnabled;
     if enabled then multiGenericApplication scope expression
     else ordinaryGenericApplication scope expression
   };
-  ordinaryGenericApplication :: Map XName CGBinding -> XErased -> Build String;
+  ordinaryGenericApplication :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   ordinaryGenericApplication scope expression = do {
     -- Materialize all inert handles in source order before demanding the
     -- function. Each intermediate application is used only by the next one.
@@ -7655,7 +6927,7 @@ module Bootstrap.LLVM.Codegen where {
     planned <- cellOperands scope demand expression;
     case planned of { Just result -> cgPure result; Nothing -> genericOperands scope expression }
   };
-  multiGenericApplication :: Map XName CGBinding -> XErased -> Build String;
+  multiGenericApplication :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   multiGenericApplication scope expression =
     case O.applications expression of {
       (,) head args ->
@@ -7666,24 +6938,24 @@ module Bootstrap.LLVM.Codegen where {
             fs = functions state;
             splitArity arity =
               if arity > 0 && L.length args > arity
-              then (,) (L.foldl XEApp head (L.take arity args)) (L.drop arity args)
+              then (,) (IR.mkApp head (L.take arity args)) (L.drop arity args)
               else (,) head args;
             plan = case head of {
-              XEVar n -> case lookupDirectWorker state n of {
+              IR.CVar n -> case lookupDirectWorker state n of {
                 Just dw -> splitArity (directWorkerArity dw);
                 Nothing -> case M.lookup O.compareName n fs of {
                   Just f -> splitArity (L.length (A.parameters f));
                   Nothing -> (,) head args
                 }
               };
-              XEPrimitive p -> splitArity (P.primitiveArity p);
+              IR.CPrim p -> splitArity (P.primitiveArity p);
               _ -> (,) head args
             }
           };
           case plan of {
             (,) prefix extra -> do {
               fn <- case prefix of {
-                XEVar _ -> thunk scope prefix;
+                IR.CVar _ -> thunk scope prefix;
                 _ -> evaluate scope prefix
               };
               vals <- L.mapM (thunk scope) extra;
@@ -7706,14 +6978,14 @@ module Bootstrap.LLVM.Codegen where {
     }
   };
   genericOperands scope expression =
-    case expression of {
-      XEApp f a ->
+    case splitLastApp expression of {
+      Just ((,) f a) ->
         do {
           function <- thunk scope f;
           argument <- thunk scope a;
           applyDemanded function argument
         };
-      _ -> failure "LLVM expected application"
+      Nothing -> failure "LLVM expected application"
     };
   forcedApplicationSymbol :: String;
   forcedApplicationSymbol = "@mlf.force.application";
