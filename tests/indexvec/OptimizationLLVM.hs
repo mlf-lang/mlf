@@ -4,7 +4,7 @@ module OptimizationLLVM (run, main) where
 import Control.Monad (forM_, unless)
 import Control.Exception (ErrorCall, displayException, evaluate, try)
 import qualified Bootstrap.LLVM.StrictFields as Fields
-import Data.List (find, findIndex, isInfixOf, isPrefixOf, tails)
+import Data.List (find, findIndex, isInfixOf, isPrefixOf, isSuffixOf, stripPrefix, tails)
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
@@ -2307,8 +2307,50 @@ m2CodegenChecks = do
         Just body ->
           check "Astra R2 P0a consumer forces lazy Pair[0] field b before branch" True
             ("call ptr @mlf.force(" `isInfixOf` body)
-  -- 12. Astra R2 P0b: Same JoinRec -> Pair producer with `writeSTArray a 0 b` and `HintBool b` MUST preserve `@mlf.wb.slot(`.
-  let p0bArr = name 1126
+  -- 12. Astra R2 P0b: Same JoinRec -> Pair producer with `writeSTArray a 0 b` and `HintBool b` MUST preserve
+  -- same-slot same-value `call void @mlf.wb.slot(ptr ..., ptr <S>, ptr <V>)` right after `store ptr <V>, ptr <S>`
+  -- inside `state.valid.*` of the target function (plus negative control verifying module helper/thunk WB never satisfies it).
+  let parseStateStore :: String -> Maybe (String, String)
+      parseStateStore line = do
+        afterStore <- stripPrefix "  store ptr " line
+        let (val, rest) = break (== ',') afterStore
+        afterComma <- stripPrefix ", ptr " rest
+        let (slot, tailStr) = break (== ',') afterComma
+        if tailStr == ", align 8, !tbaa !4" && not (null val) && not (null slot)
+          then Just (val, slot)
+          else Nothing
+      matchesStateWb :: String -> String -> String -> Bool
+      matchesStateWb slot val line =
+        "  call void @mlf.wb.slot(ptr " `isPrefixOf` line
+          && (", ptr " ++ slot ++ ", ptr " ++ val ++ ")") `isSuffixOf` line
+      isBlockLabel :: String -> Bool
+      isBlockLabel line = not (null line) && not (" " `isPrefixOf` line) && last line == ':'
+      hasStateValidWriteBarrier :: String -> Bool
+      hasStateValidWriteBarrier text = go False (lines text)
+        where
+          go _ [] = False
+          go inValid (l : ls)
+            | "state.valid." `isPrefixOf` l = go True ls
+            | isBlockLabel l = go False ls
+            | inValid =
+                case (parseStateStore l, ls) of
+                  (Just (val, slot), l2 : _) | matchesStateWb slot val l2 -> True
+                  _ -> go True ls
+            | otherwise = go False ls
+      stripStateValidWriteBarrier :: String -> String
+      stripStateValidWriteBarrier text = unlines (go False (lines text))
+        where
+          go _ [] = []
+          go inValid (l : ls)
+            | "state.valid." `isPrefixOf` l = l : go True ls
+            | isBlockLabel l = l : go False ls
+            | inValid =
+                case (parseStateStore l, ls) of
+                  (Just (val, slot), l2 : rest)
+                    | matchesStateWb slot val l2 -> l : go True rest
+                  _ -> l : go True ls
+            | otherwise = l : go False ls
+      p0bArr = name 1126
       p0bProg =
         mkJoinRecPairProg
           (prim T.PRunST
@@ -2324,10 +2366,15 @@ m2CodegenChecks = do
       p0bFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1125 SH.HintBool)
   case Codegen.generatePreparedProgramWithStaticFamiliesFacts p0bFacts B.NoStaticBindings M.empty True S.empty cs M.empty p0bProg of
     T.Left err -> fail ("m2CodegenChecks Astra R2 P0b failed: " ++ H.unpack err)
-    T.Right (_, chunks) -> do
+    T.Right (entry, chunks) -> do
       let ir = unlines (map H.unpack chunks)
-      check "Astra R2 P0b preserves @mlf.wb.slot( when Pair[0] is unforced despite HintBool" True
-        ("@mlf.wb.slot(" `isInfixOf` ir)
+      case functionBlock ("define private ptr " ++ H.unpack entry ++ "(") ir of
+        Nothing -> fail ("Astra R2 P0b missing entry " ++ H.unpack entry)
+        Just body -> do
+          check "Astra R2 P0b target entry state.valid preserves same-slot/same-value @mlf.wb.slot(" True
+            (hasStateValidWriteBarrier body)
+          check "Astra R2 P0b negative control: stripping state.valid WB fails predicate even with helper/thunk WB in module" False
+            (hasStateValidWriteBarrier (stripStateValidWriteBarrier ir))
   -- 13. Astra R2 P1 #1: WW direct return alias `let r = f (n - 1) 0 in r` preserves O(1)-stack `musttail` on `@mlf.result.*`.
   let aliasF = name 1130
       aliasN = name 1131
@@ -2390,6 +2437,176 @@ m2CodegenChecks = do
         _ -> fail "Astra R2 P1 #2 emitCheckedChunks failed"
     (T.Left err, _) -> fail ("Astra R2 P1 #2 Checked.check Int/Int failed: " ++ H.unpack err)
     (_, T.Left err) -> fail ("Astra R2 P1 #2 Checked.check Int/Bool failed: " ++ H.unpack err)
+  -- 15. Astra R2 pre-review P0a: Local `let y / let q = Pair y 2` in `JoinRec` body MUST NOT be marked WHNF
+  -- by synthetic `CJump` `PSeq` in `StrictFields.infer`; consumer `if b then 7 else 9` keeps `@mlf.force(`.
+  let mkLocalJoinRecPairProg consumer =
+        let fName = name 1150
+            deadName = name 1151
+            loopName = name 1152
+            mName = name 1153
+            pName = name 1154
+            bName = name 1155
+            yName = name 1156
+            qName = name 1157
+            thunkBool = prim T.PEqInt [prim T.PQuotInt [T.XEInt 1, T.XEInt 1], T.XEInt 1]
+         in T.XELet fName
+              (T.XEAbs deadName
+                (T.XELetRec
+                  [ ( loopName,
+                      T.XEAbs mName
+                        (T.XEAbs pName
+                          (prim T.PIfThenElse
+                            [ var 1153,
+                              T.XECase (var 1154)
+                                [ T.XErasedAlternative (T.XConstructorPattern "Pair" [T.Just bName, T.Nothing]) consumer ],
+                              T.XEApp (T.XEApp (var 1152) (T.XEBool True)) (var 1154)
+                            ]))
+                    )
+                  ]
+                  (T.XELet yName thunkBool
+                    (T.XELet qName (T.XEApp (T.XEApp (T.XEConstructor "Pair") (var 1156)) (T.XEInt 2))
+                      (T.XEApp (T.XEApp (var 1152) (var 1156)) (var 1157))))))
+              (T.XEApp (var 1150) (T.XEInt 0))
+      localP0aProg = mkLocalJoinRecPairProg (prim T.PIfThenElse [var 1155, T.XEInt 7, T.XEInt 9])
+      findWorkerBlock fnId ir =
+        case functionBlock ("define private ptr @mlf.result." ++ show fnId ++ "(") ir of
+          Just b -> Just b
+          Nothing -> functionBlock ("define private ptr @mlf.worker." ++ show fnId ++ "(") ir
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty localP0aProg of
+    T.Left err -> fail ("m2CodegenChecks Astra R2 local-let JoinRec P0a failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case findWorkerBlock (1150 :: Int) ir of
+        Nothing -> fail "Astra R2 local-let JoinRec P0a missing worker 1150"
+        Just body ->
+          check "Astra R2 local-let JoinRec P0a keeps @mlf.force( on Pair[0] field b" True
+            ("call ptr @mlf.force(" `isInfixOf` body)
+  -- 16. Astra R2 pre-review P0b: Same local `let y / let q = Pair y 2` in `JoinRec` body with `writeSTArray a 0 b`
+  -- + `HintBool b` MUST preserve same-slot/same-value `@mlf.wb.slot(` in target worker's `state.valid.*`.
+  let localP0bArr = name 1158
+      localP0bProg =
+        mkLocalJoinRecPairProg
+          (prim T.PRunST
+            [ prim T.PSTBind
+                [ prim T.PNewSTArray [T.XEInt 1, T.XEBool False],
+                  T.XEAbs localP0bArr
+                    (prim T.PSTBind
+                      [ prim T.PWriteSTArray [var 1158, T.XEInt 0, var 1155],
+                        T.XEAbs (name 1159) (prim T.PReadSTArray [var 1158, T.XEInt 0])
+                      ])
+                ]
+            ])
+      localP0bFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1155 SH.HintBool)
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts localP0bFacts B.NoStaticBindings M.empty True S.empty cs M.empty localP0bProg of
+    T.Left err -> fail ("m2CodegenChecks Astra R2 local-let JoinRec P0b failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case findWorkerBlock (1150 :: Int) ir of
+        Nothing -> fail "Astra R2 local-let JoinRec P0b missing worker 1150"
+        Just body -> do
+          check "Astra R2 local-let JoinRec P0b target worker state.valid preserves same-slot/same-value @mlf.wb.slot(" True
+            (hasStateValidWriteBarrier body)
+          check "Astra R2 local-let JoinRec P0b negative control fails when state.valid WB is stripped" False
+            (hasStateValidWriteBarrier (stripStateValidWriteBarrier ir))
+  -- 17a. Astra R2 pre-review P1 #1a: Mixed-arity mutual tail SCC where `f n dead` calls `let r = g (n - 1) in r`
+  -- must pad `g` in `workerTailPadding` so BOTH `f -> g` and `g -> f` emit `musttail`.
+  let mutAF = name 1160
+      mutAG = name 1161
+      mutAN1 = name 1162
+      mutADead = name 1163
+      mutAR = name 1164
+      mutAN2 = name 1165
+      mutAliasProg =
+        T.XELetRec
+          [ ( mutAF,
+              T.XEAbs mutAN1
+                (T.XEAbs mutADead
+                  (prim T.PIfThenElse
+                    [ prim T.PEqInt [var 1162, T.XEInt 0],
+                      T.XEInt 1,
+                      T.XELet mutAR (T.XEApp (var 1161) (prim T.PSubInt [var 1162, T.XEInt 1])) (var 1164)
+                    ]))
+            ),
+            ( mutAG,
+              T.XEAbs mutAN2
+                (prim T.PIfThenElse
+                  [ prim T.PEqInt [var 1165, T.XEInt 0],
+                    T.XEInt 2,
+                    T.XEApp (T.XEApp (var 1160) (prim T.PSubInt [var 1165, T.XEInt 1])) (T.XEInt 0)
+                  ])
+            )
+          ]
+          (T.XEApp (T.XEApp (var 1160) (T.XEInt 100)) (T.XEInt 0))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty mutAliasProg of
+    T.Left err -> fail ("m2CodegenChecks Astra R2 P1 #1a mutAliasProg failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Astra R2 P1 #1a mutAliasProg demotes f out of @mlf.result.1160" False ("define private ptr @mlf.result.1160(" `isInfixOf` ir)
+      case functionBlock "define private ptr @mlf.worker.1160(" ir of
+        Nothing -> fail "Astra R2 P1 #1a missing @mlf.worker.1160"
+        Just bodyF ->
+          check "Astra R2 P1 #1a f -> (let r = g (n-1) in r) emits musttail call ptr @mlf.worker.1161" True
+            ("musttail call ptr @mlf.worker.1161(" `isInfixOf` bodyF)
+      case functionBlock "define private ptr @mlf.worker.1161(" ir of
+        Nothing -> fail "Astra R2 P1 #1a missing padded @mlf.worker.1161"
+        Just bodyG ->
+          check "Astra R2 P1 #1a g -> f emits musttail call ptr @mlf.worker.1160" True
+            ("musttail call ptr @mlf.worker.1160(" `isInfixOf` bodyG)
+  -- 17b. Astra R2 pre-review P1 #1b: Mixed-arity mutual tail SCC where `f n dead` calls `g (n - 1)` inside a `JoinRec` body
+  -- must pad `g` via `workerTailEdgesCore` so BOTH `f -> g` and `g -> f` emit `musttail`.
+  let mutJF = name 1170
+      mutJG = name 1171
+      mutJN1 = name 1172
+      mutJDead = name 1173
+      mutJLoop = name 1174
+      mutJK = name 1175
+      mutJN2 = name 1176
+      mutJoinProg =
+        T.XELetRec
+          [ ( mutJF,
+              T.XEAbs mutJN1
+                (T.XEAbs mutJDead
+                  (T.XELetRec
+                    [ ( mutJLoop,
+                        T.XEAbs mutJK
+                          (prim T.PIfThenElse
+                            [ prim T.PEqInt [var 1175, T.XEInt 0],
+                              T.XEInt 1,
+                              T.XEApp (var 1174) (prim T.PSubInt [var 1175, T.XEInt 1])
+                            ])
+                      )
+                    ]
+                    (prim T.PIfThenElse
+                      [ prim T.PEqInt [var 1172, T.XEInt 0],
+                        T.XEApp (var 1174) (T.XEInt 1),
+                        T.XEApp (var 1171) (prim T.PSubInt [var 1172, T.XEInt 1])
+                      ])))
+            ),
+            ( mutJG,
+              T.XEAbs mutJN2
+                (prim T.PIfThenElse
+                  [ prim T.PEqInt [var 1176, T.XEInt 0],
+                    T.XEInt 2,
+                    T.XEApp (T.XEApp (var 1170) (prim T.PSubInt [var 1176, T.XEInt 1])) (T.XEInt 0)
+                  ])
+            )
+          ]
+          (T.XEApp (T.XEApp (var 1170) (T.XEInt 100)) (T.XEInt 0))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty mutJoinProg of
+    T.Left err -> fail ("m2CodegenChecks Astra R2 P1 #1b mutJoinProg failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Astra R2 P1 #1b mutJoinProg demotes f out of @mlf.result.1170" False ("define private ptr @mlf.result.1170(" `isInfixOf` ir)
+      case functionBlock "define private ptr @mlf.worker.1170(" ir of
+        Nothing -> fail "Astra R2 P1 #1b missing @mlf.worker.1170"
+        Just bodyF ->
+          check "Astra R2 P1 #1b f (JoinRec) -> g emits musttail call ptr @mlf.worker.1171" True
+            ("musttail call ptr @mlf.worker.1171(" `isInfixOf` bodyF)
+      case functionBlock "define private ptr @mlf.worker.1171(" ir of
+        Nothing -> fail "Astra R2 P1 #1b missing padded @mlf.worker.1171"
+        Just bodyG ->
+          check "Astra R2 P1 #1b g -> f emits musttail call ptr @mlf.worker.1170" True
+            ("musttail call ptr @mlf.worker.1170(" `isInfixOf` bodyG)
 
 run :: IO ()
 run = m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
