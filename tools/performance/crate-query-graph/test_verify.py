@@ -190,5 +190,186 @@ class VerifierTests(unittest.TestCase):
                 package_fragments(tree_document(roots, schema=schema))
 
 
+class SourceChecksBuildTests(unittest.TestCase):
+    def test_authenticate_and_build_commands_use_readonly_producer_objects(self):
+        import source_checks as sc
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            old_objects = root / 'producer' / 'objects'
+            (old_objects / 'Bootstrap').mkdir(parents=True)
+            mod_o = old_objects / 'Bootstrap' / 'Foo.o'
+            mod_hi = old_objects / 'Bootstrap' / 'Foo.hi'
+            main_o = old_objects / 'Main.o'
+            main_hi = old_objects / 'Main.hi'
+            mod_o.write_bytes(b'obj-bytes')
+            mod_hi.write_bytes(b'hi-bytes')
+            main_o.write_bytes(b'main-obj')
+            main_hi.write_bytes(b'main-hi')
+            inventory = {
+                'objects/Bootstrap/Foo.o': sc.sha(mod_o),
+                'objects/Bootstrap/Foo.hi': sc.sha(mod_hi),
+                'objects/Main.o': sc.sha(main_o),
+                'objects/Main.hi': sc.sha(main_hi),
+            }
+            link_objects, before = sc.authenticate_producer_objects(old_objects, inventory)
+            self.assertEqual(link_objects, [mod_o.resolve()])
+            self.assertEqual(set(before), {'Bootstrap/Foo.o', 'Bootstrap/Foo.hi', 'Main.o', 'Main.hi'})
+
+            emlf_argv = [
+                '/opt/ghc/bin/ghc', '--make', '-j1',
+                '-XHaskell2010', '-package-env', '-', '-clear-package-db', '-global-package-db',
+                '-no-user-package-db', '-hide-all-packages',
+                '-O2', '-flate-dmd-anal', '-fstatic-argument-transformation',
+                '-fpedantic-bottoms', '-fno-state-hack',
+                '-i', '-i/repo/libraries/mlf-crates', '-i/repo/host/ghc',
+                '-odir', str(old_objects), '-hidir', str(old_objects),
+                '-package', 'base', '-package', 'bytestring',
+                '-rtsopts=ignoreAll', '-with-rtsopts=-F2 -A8m',
+                '/repo/host/ghc/app/emlf/Main.hs',
+                str(root / 'producer' / 'host.o'), str(root / 'producer' / 'supervisor.o'),
+                '-o', str(root / 'producer' / 'bin' / 'emlf'),
+            ]
+            out = root / 'out'
+            fixture = Path('/repo/tools/performance/crate-query-graph/SourceChecks.hs')
+            resolved_old, compile_cmd, link_cmd = sc.build_fixture_commands(emlf_argv, fixture, out, link_objects)
+            self.assertEqual(resolved_old, str(old_objects))
+            self.assertEqual(compile_cmd[:2], ['/opt/ghc/bin/ghc', '-c'])
+            self.assertNotIn('--make', compile_cmd)
+            self.assertNotIn('-odir', compile_cmd)
+            self.assertNotIn('-hidir', compile_cmd)
+            self.assertNotIn('-i/repo/libraries/mlf-crates', compile_cmd)
+            self.assertNotIn('-rtsopts=ignoreAll', compile_cmd)
+            self.assertIn('-i', compile_cmd)
+            self.assertIn('-i' + str(old_objects), compile_cmd)
+            self.assertEqual(compile_cmd[-5:], [
+                '-o', str(out / 'objects' / 'SourceChecks.o'),
+                '-ohi', str(out / 'objects' / 'SourceChecks.hi'),
+                str(fixture),
+            ])
+            self.assertEqual(link_cmd[0], '/opt/ghc/bin/ghc')
+            self.assertNotIn('--make', link_cmd)
+            self.assertNotIn('-c', link_cmd)
+            self.assertIn('-rtsopts=ignoreAll', link_cmd)
+            self.assertIn('-with-rtsopts=-F2 -A8m', link_cmd)
+            self.assertEqual(link_cmd[-6:], [
+                str(out / 'objects' / 'SourceChecks.o'),
+                str(mod_o.resolve()),
+                str(root / 'producer' / 'host.o'),
+                str(root / 'producer' / 'supervisor.o'),
+                '-o', str(out / 'source-checks'),
+            ])
+
+            # Negative controls: stray file, tampered object, missing object, symlink.
+            stray = old_objects / 'Bootstrap' / 'Stray.hi'
+            stray.write_bytes(b'stray')
+            with self.assertRaisesRegex(ValueError, 'path set differs'):
+                sc.authenticate_producer_objects(old_objects, inventory)
+            stray.unlink()
+
+            mod_o.write_bytes(b'tampered')
+            with self.assertRaisesRegex(ValueError, 'producer object changed'):
+                sc.authenticate_producer_objects(old_objects, inventory)
+            mod_o.write_bytes(b'obj-bytes')
+
+            mod_hi.unlink()
+            with self.assertRaisesRegex(ValueError, 'path set differs'):
+                sc.authenticate_producer_objects(old_objects, inventory)
+            mod_hi.write_bytes(b'hi-bytes')
+
+            link_path = old_objects / 'Bootstrap' / 'Alias.o'
+            link_path.symlink_to(mod_o)
+            with self.assertRaisesRegex(ValueError, 'unexpected symlink'):
+                sc.authenticate_producer_objects(old_objects, inventory)
+            link_path.unlink()
+
+    def test_source_checks_cli_never_copies_producer_objects_and_detects_mutation(self):
+        import json, os, stat, subprocess, sys
+        import source_checks as sc
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            producer_dir = root / 'producer'
+            old_objects = producer_dir / 'objects'
+            (old_objects / 'Bootstrap').mkdir(parents=True)
+            mod_o = old_objects / 'Bootstrap' / 'Mod.o'
+            mod_hi = old_objects / 'Bootstrap' / 'Mod.hi'
+            mod_o.write_bytes(b'producer-object-payload')
+            mod_hi.write_bytes(b'producer-interface-payload')
+            host_o = producer_dir / 'host.o'
+            host_o.write_bytes(b'host-c-obj')
+            shared_src = root / 'Shared.hs'
+            shared_src.write_text('module Shared where\n')
+
+            fake_ghc = root / 'fake-ghc.py'
+            fake_ghc.write_text(
+                '#!/usr/bin/env python3\n'
+                'import os, stat, sys\n'
+                'from pathlib import Path\n'
+                'argv = sys.argv[1:]\n'
+                'out = Path(argv[argv.index("-o") + 1])\n'
+                'if "-c" in argv:\n'
+                '    ohi = Path(argv[argv.index("-ohi") + 1])\n'
+                '    out.write_bytes(b"fixture-o")\n'
+                '    ohi.write_bytes(b"fixture-hi")\n'
+                '    if os.environ.get("MUTATE_PRODUCER"):\n'
+                '        Path(os.environ["MUTATE_PRODUCER"]).write_bytes(b"corrupted")\n'
+                'else:\n'
+                '    out.write_text("#!/usr/bin/env python3\\nimport os\\n"\n'
+                '                   "print(\'PASS \' + os.environ[\'MLF_SOURCE_QUERY_LABEL\'])\\n")\n'
+                '    out.chmod(out.stat().st_mode | stat.S_IXUSR)\n'
+            )
+            fake_ghc.chmod(fake_ghc.stat().st_mode | stat.S_IXUSR)
+
+            receipt_path = producer_dir / 'receipt.json'
+            receipt_data = {
+                'complete': True,
+                'optimization': '2',
+                'shared_inputs': {'Shared': {'path': str(shared_src), 'sha256': sc.sha(shared_src)}},
+                'object_inputs': {
+                    'objects/Bootstrap/Mod.o': sc.sha(mod_o),
+                    'objects/Bootstrap/Mod.hi': sc.sha(mod_hi),
+                },
+                'commands': [{
+                    'argv': [
+                        str(fake_ghc), '--make', '-j1', '-XHaskell2010', '-O2',
+                        '-i', '-i/unused-source', '-odir', str(old_objects), '-hidir', str(old_objects),
+                        '-package', 'base', '-rtsopts=ignoreAll',
+                        '/repo/host/ghc/app/emlf/Main.hs', str(host_o),
+                        '-o', str(producer_dir / 'bin' / 'emlf'),
+                    ],
+                }],
+            }
+            receipt_path.write_text(json.dumps(receipt_data))
+
+            label = sc.BASE_LABELS[0]
+            env = {
+                **{k: v for k, v in os.environ.items() if not k.startswith('MLF_TEST_')},
+                'MLF_TEST_SUITE': 'source-query-api',
+                'MLF_TEST_ID_PREFIX': sc.PREFIX,
+                'MLF_TEST_EXACT': sc.identity(sc.PREFIX, label),
+            }
+            out_dir = root / 'results'
+            res = subprocess.run(
+                [sys.executable, '-B', str(Path(sc.__file__)), str(receipt_path), str(out_dir)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(sorted(p.relative_to(out_dir / 'objects').as_posix()
+                                    for p in (out_dir / 'objects').rglob('*') if p.is_file()),
+                             ['SourceChecks.hi', 'SourceChecks.o'])
+            rec = json.loads((out_dir / 'receipt.json').read_text())
+            self.assertTrue(rec['complete'])
+            self.assertTrue(rec['producer_objects_readonly_verified'])
+
+            # Fail closed if compilation mutates producer objects.
+            bad_out = root / 'results-mutated'
+            bad = subprocess.run(
+                [sys.executable, '-B', str(Path(sc.__file__)), str(receipt_path), str(bad_out)],
+                env={**env, 'MUTATE_PRODUCER': str(mod_o)}, capture_output=True, text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn('producer objects modified during build', bad.stderr)
+            self.assertFalse(json.loads((bad_out / 'receipt.json').read_text())['complete'])
+
+
 if __name__ == '__main__':
     unittest.main()
