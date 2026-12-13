@@ -2147,7 +2147,7 @@ static NOINLINE void test26_gc_fast_paths_wide_env_and_lazy_clear(void) {
     mlf_env_set(ew5, 0, w3);
     mlf_env_set(ew5, 1, str_heap);
     mlf_env_set(ew5, 2, mlf_double(3.14159265358979));
-    mlf_env_set(ew5, 3, mlf_integer("1234567890123456789012345678901234567890"));
+    mlf_env_set(ew5, 3, mlf_prim1(126, mlf_string("12345678901234567890123456789012345678901234567890", 50)));
     mlf_env_set(ew5, 4, mk_small(505));
     MlfValue *w5 = mlf_constructor_fields(42, ew5);
 
@@ -2224,9 +2224,9 @@ static NOINLINE void test26_gc_fast_paths_wide_env_and_lazy_clear(void) {
             rd_small(mlf_string_code_at(rstr, mk_small(14))) == (int64_t)'r',
             "test26 inline STRING survived");
     require(rd_small(mlf_string_length(mlf_field(rw5, 1))) == 320, "test26 heap STRING survived");
-    require(mlf_truth(mlf_eq_int(mlf_field(rw5, 3),
-            mlf_integer("1234567890123456789012345678901234567890"))),
-            "test26 BIG_INTEGER cold tag survived");
+    require(mlf_truth(mlf_prim2(123, mlf_field(rw5, 3),
+            mlf_prim1(126, mlf_string("12345678901234567890123456789012345678901234567890", 50)))),
+            "test26 real GMP BIG_INTEGER (tag 38) survived");
     require(rd_small(mlf_field(rw5, 4)) == 505, "test26 w5 imm slot survived");
     MlfValue *rw17 = mlf_field(b, 1);
     require(mlf_tag(rw17) == 43, "test26 w17 tag");
@@ -2254,6 +2254,311 @@ static NOINLINE void test26_gc_fast_paths_wide_env_and_lazy_clear(void) {
     g_roots[30] = NULL;
     scrub_stack_16kb();
     mlf_gc_collect();
+}
+
+static MlfValue *test27_gc_thunk_fn(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    MlfValue *s = mlf_env_get(env, 0);
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    return s;
+}
+
+static MlfValue *test27_make_gc_thunk(MlfValue *s) {
+    MlfEnv *e = mlf_env_new(1);
+    mlf_env_set(e, 0, s);
+    return mlf_thunk(test27_gc_thunk_fn, e);
+}
+
+static MlfValue *test27_reentrant_concat_fn(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    MlfValue *nil = mlf_constructor(2, 0);
+    MlfValue *inner = mlf_constructor2(3, mlf_env_get(env, 0),
+                      mlf_constructor2(3, mlf_env_get(env, 1), nil));
+    return mlf_concat_string_list(inner);
+}
+
+static MlfValue *test27_reentrant_pack_fn(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    MlfValue *nil = mlf_constructor(2, 0);
+    MlfValue *inner = mlf_constructor2(3, mlf_env_get(env, 0),
+                      mlf_constructor2(3, mlf_env_get(env, 1), nil));
+    return mlf_pack_string_fields(inner);
+}
+
+static MlfValue *test27_reentrant_char_fn(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    MlfValue *s = mlf_force(mlf_env_get(env, 0));
+    return mlf_string_code_at(s, mk_small(0));
+}
+
+static MlfValue *test27_pack_tail2_fn(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    MlfValue *s = mlf_force(mlf_env_get(env, 0));
+    int64_t len = rd_small(mlf_string_length(s));
+    return mlf_prim3(48, s, mk_small(len - 2), mk_small(2));
+}
+
+static MlfValue *test27_reentrant_concat_gc_fn(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    MlfValue *nil = mlf_constructor(2, 0);
+    MlfValue *inner = mlf_constructor2(3, mlf_env_get(env, 0),
+                      mlf_constructor2(3, test27_make_gc_thunk(mlf_env_get(env, 1)), nil));
+    return mlf_concat_string_list(inner);
+}
+
+#if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+static MlfValue *test27_null_head_thunk_fn(MlfEnv *env, MlfValue *ignored) {
+    (void)env;
+    (void)ignored;
+    return mlf_constructor2(3, NULL, mlf_constructor(2, 0));
+}
+
+static void test27_expect_null_head_fail(int which, int lazy_cell) {
+    int pfd[2];
+    require(pipe(pfd) == 0, "test27 null-head pipe failed");
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    require(pid >= 0, "test27 null-head fork failed");
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        MlfValue *nil = mlf_constructor(2, 0);
+        MlfValue *bad = lazy_cell
+            ? mlf_thunk(test27_null_head_thunk_fn, mlf_env_new(0))
+            : mlf_constructor2(3, NULL, nil);
+        if (which == 0) (void)mlf_concat_string_list(bad);
+        else if (which == 1) (void)mlf_pack_string_fields(bad);
+        else (void)mlf_prim1(96, bad);
+        _exit(0);
+    }
+    close(pfd[1]);
+    char errbuf[256];
+    ssize_t n = read(pfd[0], errbuf, sizeof(errbuf) - 1u);
+    close(pfd[0]);
+    errbuf[n > 0 ? n : 0] = 0;
+    int status = 0;
+    require(waitpid(pid, &status, 0) == pid, "test27 null-head waitpid failed");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 1 &&
+            strstr(errbuf, "missing runtime value") != NULL,
+            "test27 NULL-head CONS must fail with missing runtime value");
+}
+#endif
+
+static NOINLINE void test27_string_fast_paths_swar_concat_pack_and_gc_fallback(void) {
+    MlfValue *nil = mlf_constructor(2, 0);
+
+    /* 1. SWAR string_indices at lengths 0..64 + non-ASCII at every byte offset 0..15. */
+    for (size_t len = 0; len <= 64u; ++len) {
+        char buf[65];
+        memset(buf, 'a', len);
+        MlfValue *s = mlf_string(buf, len);
+        require(rd_small(mlf_string_length(s)) == (int64_t)len, "test27 SWAR ascii length");
+        if (len > 0u) {
+            require(rd_small(mlf_string_code_at(s, mk_small((int64_t)(len - 1u)))) == 'a', "test27 SWAR tail char");
+        }
+    }
+    for (size_t pos = 0; pos < 16u; ++pos) {
+        char buf[24];
+        memset(buf, 'x', sizeof(buf));
+        buf[pos] = (char)0xce;
+        buf[pos + 1u] = (char)0xbb; /* U+03BB */
+        MlfValue *s = mlf_string(buf, sizeof(buf));
+        require(rd_small(mlf_string_length(s)) == 23, "test27 SWAR non-ascii length");
+        require(rd_small(mlf_string_code_at(s, mk_small((int64_t)pos))) == 0x03bb, "test27 SWAR non-ascii scalar");
+    }
+
+    /* 2. mlf_concat_string_list: 0, 1, GC-mid-pass-1 fallback, >64 pieces fallback, ASCII propagation. */
+    require(rd_small(mlf_string_length(mlf_concat_string_list(nil))) == 0, "test27 concat nil");
+    MlfValue *s1 = mlf_string("hello", 5);
+    require(mlf_concat_string_list(mlf_constructor2(3, s1, nil)) == s1, "test27 concat single");
+    MlfValue *gc_list = mlf_constructor2(3, mlf_string("ab", 2),
+                        mlf_constructor2(3, test27_make_gc_thunk(mlf_string("cd", 2)),
+                        mlf_constructor2(3, mlf_string("ef", 2), nil)));
+    MlfValue *cg = mlf_concat_string_list(gc_list);
+    require(rd_small(mlf_string_length(cg)) == 6 &&
+            rd_small(mlf_string_code_at(cg, mk_small(0))) == 'a' &&
+            rd_small(mlf_string_code_at(cg, mk_small(3))) == 'd' &&
+            rd_small(mlf_string_code_at(cg, mk_small(5))) == 'f',
+            "test27 concat GC-mid-pass1 fallback");
+    MlfValue *l70 = nil;
+    for (int i = 0; i < 70; ++i) {
+        char b[4] = { (char)('a' + (i % 26)), '0', '1', 0 };
+        MlfValue *p = mlf_string(b, 3);
+        (void)mlf_string_length(p);
+        l70 = mlf_constructor2(3, p, l70);
+    }
+    MlfValue *c70 = mlf_concat_string_list(l70);
+    require(rd_small(mlf_string_length(c70)) == 210, "test27 concat >64 pieces");
+
+    /* 3. mlf_pack_string_fields: ASCII fast cache + UTF-8 + GC-mid-pass-1 fallback. */
+    MlfValue *pack_gc = mlf_constructor2(3, mlf_string("abc", 3),
+                        mlf_constructor2(3, test27_make_gc_thunk(mlf_string("\xce\xbb!", 3)),
+                        mlf_constructor2(3, mlf_string("xyz", 3), nil)));
+    MlfValue *packed = mlf_pack_string_fields(pack_gc);
+    require(rd_small(mlf_string_length(packed)) == 14 &&
+            rd_small(mlf_string_utf8_length(packed)) == 15,
+            "test27 pack GC-mid-pass1 utf8");
+    MlfValue *pack_ascii = mlf_constructor2(3, mlf_string("foo", 3),
+                           mlf_constructor2(3, mlf_string("barbaz", 6), nil));
+    MlfValue *pa = mlf_pack_string_fields(pack_ascii);
+    require(rd_small(mlf_string_length(pa)) == 13 &&
+            mlf_truth(mlf_prim2(12, pa, mlf_string("3:foo6:barbaz", 13))),
+            "test27 pack ascii fast path");
+
+    /* 4. TEXT_FROM_CHARS (prim 96): ASCII stack buf, 2/3/4-byte UTF-8, >512B heap growth. */
+    MlfValue *u_chars = mlf_constructor2(3, mk_small('A'),
+                        mlf_constructor2(3, mk_small(0x03bb),
+                        mlf_constructor2(3, mk_small(0x4e2d),
+                        mlf_constructor2(3, mk_small(0x1f600), nil))));
+    MlfValue *u_str = mlf_prim1(96, u_chars);
+    require(rd_small(mlf_string_length(u_str)) == 4 &&
+            rd_small(mlf_string_utf8_length(u_str)) == 10 &&
+            rd_small(mlf_string_code_at(u_str, mk_small(3))) == 0x1f600,
+            "test27 text_from_chars utf8 1/2/3/4-byte");
+    MlfValue *long_chars = nil;
+    for (int i = 0; i < 600; ++i) {
+        long_chars = mlf_constructor2(3, mk_small('a' + (i % 26)), long_chars);
+    }
+    MlfValue *long_str = mlf_prim1(96, long_chars);
+    require(rd_small(mlf_string_length(long_str)) == 600, "test27 text_from_chars >512B growth");
+
+    /* 5. compare_string (prim 50) & EQ_STRING (prim 12) & CONCAT_STRING (prim 6). */
+    MlfValue *sa = mlf_string("alpha_beta", 10);
+    MlfValue *sb = mlf_string("alpha_beta", 10);
+    MlfValue *sc = mlf_string("beta_alpha", 10);
+    MlfValue *sd = mlf_string("alpha", 5);
+    require(rd_small(mlf_prim2(50, sa, sa)) == 0, "test27 compare_string ptr eq");
+    require(rd_small(mlf_prim2(50, sa, sb)) == 0, "test27 compare_string val eq");
+    require(rd_small(mlf_prim2(50, sa, sc)) == -1, "test27 compare_string first-byte lt");
+    require(rd_small(mlf_prim2(50, sc, sa)) == 1, "test27 compare_string first-byte gt");
+    require(rd_small(mlf_prim2(50, sa, sd)) == 1, "test27 compare_string prefix gt");
+    require(rd_small(mlf_prim2(50, sd, sa)) == -1, "test27 compare_string prefix lt");
+    require(mlf_truth(mlf_prim2(12, sa, sa)), "test27 eq_string ptr eq");
+    require(mlf_truth(mlf_prim2(12, sa, sb)), "test27 eq_string val eq");
+    require(!mlf_truth(mlf_prim2(12, sa, sc)), "test27 eq_string first-byte ne");
+    require(!mlf_truth(mlf_prim2(12, sa, sd)), "test27 eq_string len ne");
+    (void)mlf_string_length(sa);
+    (void)mlf_string_length(sd);
+    MlfValue *cat = mlf_prim2(6, sd, mlf_string("_beta", 5));
+    require(mlf_truth(mlf_prim2(12, cat, sa)), "test27 concat_string ascii");
+
+    /* 6. Re-entrant off-stack scratch isolation (concat / pack / text_from_chars). */
+    {
+        MlfEnv *ec = mlf_env_new(2);
+        mlf_env_set(ec, 0, mlf_string("in1", 3));
+        mlf_env_set(ec, 1, mlf_string("in2", 3));
+        MlfValue *outer_cat = mlf_constructor2(3, mlf_string("outA-", 5),
+                              mlf_constructor2(3, mlf_thunk(test27_reentrant_concat_fn, ec),
+                              mlf_constructor2(3, mlf_string("-outB", 5), nil)));
+        MlfValue *rc = mlf_concat_string_list(outer_cat);
+        require(mlf_truth(mlf_prim2(12, rc, mlf_string("outA-in1in2-outB", 16))),
+                "test27 reentrant concat scratch isolation");
+        MlfValue *after_rc = mlf_concat_string_list(
+            mlf_constructor2(3, mlf_string("xy", 2), mlf_constructor2(3, mlf_string("zw", 2), nil)));
+        require(mlf_truth(mlf_prim2(12, after_rc, mlf_string("xyzw", 4))),
+                "test27 concat scratch released");
+
+        /* Re-entrant concat combined with Minor+Major GC inside inner concat. */
+        MlfEnv *ecg = mlf_env_new(2);
+        mlf_env_set(ecg, 0, mlf_string("g1", 2));
+        mlf_env_set(ecg, 1, mlf_string("g2", 2));
+        MlfValue *outer_cat_gc = mlf_constructor2(3, mlf_string("pre:", 4),
+                                 mlf_constructor2(3, mlf_thunk(test27_reentrant_concat_gc_fn, ecg),
+                                 mlf_constructor2(3, mlf_string(":post", 5), nil)));
+        MlfValue *rcg = mlf_concat_string_list(outer_cat_gc);
+        require(mlf_truth(mlf_prim2(12, rcg, mlf_string("pre:g1g2:post", 13))),
+                "test27 reentrant concat + GC fallback");
+
+        MlfEnv *ep = mlf_env_new(2);
+        mlf_env_set(ep, 0, mlf_string("p1", 2));
+        mlf_env_set(ep, 1, mlf_string("p22", 3));
+        MlfValue *outer_pack = mlf_constructor2(3, mlf_string("AA", 2),
+                               mlf_constructor2(3, mlf_thunk(test27_reentrant_pack_fn, ep),
+                               mlf_constructor2(3, mlf_string("BB", 2), nil)));
+        MlfValue *rp = mlf_pack_string_fields(outer_pack);
+        require(mlf_truth(mlf_prim2(12, rp, mlf_string("2:AA9:2:p13:p222:BB", 19))),
+                "test27 reentrant pack scratch isolation");
+        MlfValue *after_rp = mlf_pack_string_fields(
+            mlf_constructor2(3, mlf_string("k", 1), mlf_constructor2(3, mlf_string("v", 1), nil)));
+        require(mlf_truth(mlf_prim2(12, after_rp, mlf_string("1:k1:v", 6))),
+                "test27 pack scratch released");
+
+        MlfValue *inner_chars = mlf_application(mlf_primitive(96),
+                                mlf_constructor2(3, mk_small('M'),
+                                mlf_constructor2(3, mk_small('N'), nil)));
+        MlfEnv *ech = mlf_env_new(1);
+        mlf_env_set(ech, 0, inner_chars);
+        MlfValue *outer_chars = mlf_constructor2(3, mk_small('A'),
+                                mlf_constructor2(3, mlf_thunk(test27_reentrant_char_fn, ech),
+                                mlf_constructor2(3, mk_small('Z'), nil)));
+        MlfValue *rch = mlf_prim1(96, outer_chars);
+        require(mlf_truth(mlf_prim2(12, rch, mlf_string("AMZ", 3))),
+                "test27 reentrant text_from_chars scratch isolation");
+        MlfValue *after_rch = mlf_prim1(96, mlf_constructor2(3, mk_small('o'),
+                                            mlf_constructor2(3, mk_small('k'), nil)));
+        require(mlf_truth(mlf_prim2(12, after_rch, mlf_string("ok", 2))),
+                "test27 text_from_chars scratch released");
+    }
+
+    /* 7. Deep nested lazy recursion (concat1, concat2, pack, text_from_chars):
+     *    guards against large C stack frames across lazy forcing chains. */
+    {
+#if defined(_WIN32)
+        const size_t depth = 512u;
+#else
+        const size_t depth = 1536u;
+#endif
+        MlfValue *ok = mlf_string("ok", 2);
+        MlfValue *empty = mlf_string("", 0);
+
+        MlfValue *c1 = ok;
+        MlfValue *p_concat = mlf_primitive(107);
+        for (size_t i = 0; i < depth; ++i) {
+            c1 = mlf_application(p_concat, mlf_constructor2(3, c1, nil));
+        }
+        require(mlf_truth(mlf_prim2(12, mlf_force(c1), ok)), "test27 deep nested concat1");
+
+        MlfValue *c2 = ok;
+        for (size_t i = 0; i < depth; ++i) {
+            c2 = mlf_application(p_concat, mlf_constructor2(3, empty, mlf_constructor2(3, c2, nil)));
+        }
+        require(mlf_truth(mlf_prim2(12, mlf_force(c2), ok)), "test27 deep nested concat2");
+
+        MlfValue *pk = ok;
+        MlfValue *p_pack = mlf_primitive(135);
+        for (size_t i = 0; i < depth; ++i) {
+            MlfValue *app = mlf_application(p_pack, mlf_constructor2(3, pk, nil));
+            if (i + 1u < depth) {
+                MlfEnv *epk = mlf_env_new(1);
+                mlf_env_set(epk, 0, app);
+                pk = mlf_thunk(test27_pack_tail2_fn, epk);
+            } else {
+                pk = app;
+            }
+        }
+        require(mlf_truth(mlf_prim2(12, mlf_force(pk), mlf_string("2:ok", 4))), "test27 deep nested pack");
+
+        MlfValue *p_chars = mlf_primitive(96);
+        MlfValue *ch = mlf_application(p_chars, mlf_constructor2(3, mk_small('Q'), nil));
+        for (size_t i = 1; i < depth; ++i) {
+            MlfEnv *ec = mlf_env_new(1);
+            mlf_env_set(ec, 0, ch);
+            ch = mlf_application(p_chars, mlf_constructor2(3, mlf_thunk(test27_reentrant_char_fn, ec), nil));
+        }
+        require(mlf_truth(mlf_prim2(12, mlf_force(ch), mlf_string("Q", 1))), "test27 deep nested text_from_chars");
+    }
+
+#if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+    /* 8. Malformed CONS cell with NULL head must fail with missing runtime value
+     *    on both direct WHNF fast path and thunk slow path across all 3 entries. */
+    for (int which = 0; which < 3; ++which) {
+        test27_expect_null_head_fail(which, 0);
+        test27_expect_null_head_fail(which, 1);
+    }
+#endif
 }
 
 int main(void) {
@@ -2296,6 +2601,7 @@ int main(void) {
     test24_oldgen_gmp_external_pressure();
     test25_add_int_table_uninit_slot_major_gc_verify2();
     test26_gc_fast_paths_wide_env_and_lazy_clear();
+    test27_string_fast_paths_swar_concat_pack_and_gc_fallback();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
