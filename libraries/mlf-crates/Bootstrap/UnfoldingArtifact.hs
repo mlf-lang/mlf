@@ -25,7 +25,7 @@ module Bootstrap.UnfoldingArtifact
   import qualified Bootstrap.ArtifactStorage as Storage;
   import qualified Bootstrap.Bitstream as Bytes;
   import qualified Bootstrap.X.Syntax as X;
-  import qualified Bootstrap.LLVM.Optimize as O;
+  import qualified Bootstrap.RuntimeIR as IR;
 
   -- Compact companion unfolding side-table (.mlfu) for Pillar 3 M3.
   -- Wire-identical to Bootstrap.LLVM.UnfoldingTable (MLF-UNFOLDING-TABLE-1),
@@ -127,12 +127,12 @@ module Bootstrap.UnfoldingArtifact
   validDigest :: String -> Bool;
   validDigest value = stringLength value == 64 && validDigestFrom value 0;
 
-  erasedNodeCount :: Int -> XErased -> Maybe Int;
+  erasedNodeCount :: Int -> IR.CoreExpr -> Maybe Int;
   erasedNodeCount limit expr =
-    let { remNodes = O.remainingSize limit expr } in
+    let { remNodes = IR.remainingSize limit expr } in
     if remNodes < 0 then Nothing else Just (limit - remNodes);
 
-  hasLetRecErased :: XErased -> Bool;
+  hasLetRecErased :: IR.CoreExpr -> Bool;
   hasLetRecErased root =
     let {
       go work =
@@ -140,20 +140,21 @@ module Bootstrap.UnfoldingArtifact
           [] -> False;
           (:) term rest ->
             case term of {
-              XELetRec _ _ -> True;
-              XEAbs _ b -> go ((:) b rest);
-              XEApp f a -> go ((:) f ((:) a rest));
-              XELet _ r b -> go ((:) r ((:) b rest));
-              XECase s alts ->
-                go ((:) s (L.foldr (\(XErasedAlternative _ b) w -> (:) b w) rest alts));
-              XEVar _ -> go rest;
-              XEInt _ -> go rest;
-              XEDouble _ -> go rest;
-              XEBool _ -> go rest;
-              XEString _ -> go rest;
-              XEPrimitive _ -> go rest;
-              XEEvidenceHole _ -> go rest;
-              XEConstructor _ -> go rest
+              IR.CLetRec _ _ -> True;
+              IR.CLam _ b -> go ((:) b rest);
+              IR.CApp f args -> go ((:) f (L.append args rest));
+              IR.CLet _ _ r b -> go ((:) r ((:) b rest));
+              IR.CJoin _ _ _ r b -> go ((:) r ((:) b rest));
+              IR.CJoinRec _ defs b ->
+                go ((:) b (L.foldr (\((,,) _ _ r) w -> (:) r w) rest defs));
+              IR.CJump _ args -> go (L.append args rest);
+              IR.CCase s _ _ alts ->
+                go ((:) s (L.foldr (\(IR.CoreAlt _ b) w -> (:) b w) rest alts));
+              IR.CVar _ -> go rest;
+              IR.CLit _ -> go rest;
+              IR.CPrim _ -> go rest;
+              IR.CCon _ -> go rest;
+              IR.CHole _ -> go rest
             }
         }
     } in go ((:) root []);

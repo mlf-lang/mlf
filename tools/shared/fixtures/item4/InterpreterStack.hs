@@ -2,6 +2,7 @@
 module Main where
 import Prelude
 import qualified Bootstrap.Runtime as R
+import qualified Bootstrap.RuntimeIR as IR
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Map as M
@@ -32,7 +33,7 @@ failWith s stk = act T.PIOErrorWithStack [err s,stk]
 raise s = failWith s empty
 ret = rv (R.RPrimitive T.PIOReturn [])
 catch a h = act T.PCatchIOError [a,h]
-k action = rv (R.RClosure (R.RLocal (T.XName 1 "saved") action (R.REnv M.empty)) (T.XName 2 "ignored") (T.XEVar (T.XName 1 "saved")))
+k action = rv (R.RClosure (R.RLocal (T.XName 1 "saved") action (R.REnv M.empty)) (T.XName 2 "ignored") (IR.CVar (T.XName 1 "saved")))
 run = R.runAction [] D.emptyDataEnv
 isErr (T.Right (T.Right (R.RIOError _))) = True
 isErr _ = False

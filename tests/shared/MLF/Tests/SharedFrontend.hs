@@ -7,6 +7,7 @@ module MLF.Tests.SharedFrontend where {
   import Bootstrap.Types;
   import Bootstrap.Std;
   import qualified Bootstrap.Parser as P;
+  import qualified Bootstrap.RuntimeIR as IR;
   import qualified Bootstrap.Parsec as Parsing;
   import qualified Bootstrap.Lexer as Lexer;
   import qualified Bootstrap.Separate as Separate;
@@ -355,17 +356,21 @@ module MLF.Tests.SharedFrontend where {
       Right _ -> check (label ++ " unexpectedly accepted") False
     }
   };
-  recursiveGroups :: XErased -> [] ([] String);
+  recursiveGroups :: IR.CoreExpr -> [] ([] String);
   recursiveGroups term =
     case term of {
-      XEAbs _ body -> recursiveGroups body;
-      XEApp function argument -> append (recursiveGroups function) (recursiveGroups argument);
-      XELet _ value body -> append (recursiveGroups value) (recursiveGroups body);
-      XELetRec definitions body ->
-        (:) (map (\((,) name _) -> X.nameHint name) definitions)
-          (append (concatMap (\((,) _ rhs) -> recursiveGroups rhs) definitions) (recursiveGroups body));
-      XECase scrutinee alternatives -> append (recursiveGroups scrutinee)
-        (concatMap (\(XErasedAlternative _ body) -> recursiveGroups body) alternatives);
+      IR.CLam _ body -> recursiveGroups body;
+      IR.CApp function args -> append (recursiveGroups function) (concatMap recursiveGroups args);
+      IR.CLet _ _ value body -> append (recursiveGroups value) (recursiveGroups body);
+      IR.CLetRec definitions body ->
+        (:) (map (\((,,) name _ _) -> X.nameHint name) definitions)
+          (append (concatMap (\((,,) _ _ rhs) -> recursiveGroups rhs) definitions) (recursiveGroups body));
+      IR.CJoin _ _ _ rhs body -> append (recursiveGroups rhs) (recursiveGroups body);
+      IR.CJoinRec _ definitions body ->
+        append (concatMap (\((,,) _ _ rhs) -> recursiveGroups rhs) definitions) (recursiveGroups body);
+      IR.CJump _ args -> concatMap recursiveGroups args;
+      IR.CCase scrutinee _ _ alternatives -> append (recursiveGroups scrutinee)
+        (concatMap (\(IR.CoreAlt _ body) -> recursiveGroups body) alternatives);
       _ -> []
     };
   recursiveOrder :: String -> [] String -> XTerm -> IO ();
@@ -1578,48 +1583,70 @@ module MLF.Tests.SharedFrontend where {
   -- erasures modulo only those two administrative laws, not arbitrary beta
   -- reduction or an optimizer supplied by the candidate.
   monomorphicAdministrative names term = case term of {
-    XEVar name -> XEVar (M.findWithDefault X.compareName name name names);
-    XEAbs name body -> XEAbs name (monomorphicAdministrative (M.delete X.compareName name names) body);
-    XEApp function argument -> let { f = monomorphicAdministrative names function;
-      a = monomorphicAdministrative names argument } in case f of {
-        XEAbs x (XEVar y) -> if X.equalName x y then a else XEApp f a;
-        _ -> XEApp f a
+    IR.CVar name -> IR.CVar (M.findWithDefault X.compareName name name names);
+    IR.CLam params body ->
+      let { scope = foldl (\env ((,) name _) -> M.delete X.compareName name env) names params }
+      in IR.mkLam params (monomorphicAdministrative scope body);
+    IR.CApp function args ->
+      let {
+        f = monomorphicAdministrative names function;
+        as = map (monomorphicAdministrative names) args
+      } in case (,) f as of {
+        (,) (IR.CLam ((:) ((,) x _) []) (IR.CVar y)) ((:) first rest) ->
+          if X.equalName x y then IR.mkApp first rest else IR.mkApp f as;
+        _ -> IR.mkApp f as
       };
-    XELet name rhs body -> case monomorphicAdministrative names rhs of {
-      XEVar original -> monomorphicAdministrative (M.insert X.compareName name original names) body;
-      value -> XELet name value (monomorphicAdministrative (M.delete X.compareName name names) body)
+    IR.CLet name rep rhs body -> case monomorphicAdministrative names rhs of {
+      IR.CVar original -> monomorphicAdministrative (M.insert X.compareName name original names) body;
+      value -> IR.CLet name rep value (monomorphicAdministrative (M.delete X.compareName name names) body)
     };
-    XELetRec bindings body -> let {
-      scope = foldl (\env binding -> M.delete X.compareName (fst binding) env) names bindings
-    } in XELetRec (map (\((,) name rhs) -> (,) name (monomorphicAdministrative scope rhs)) bindings)
+    IR.CLetRec bindings body -> let {
+      scope = foldl (\env ((,,) name _ _) -> M.delete X.compareName name env) names bindings
+    } in IR.mkLetRec (map (\((,,) name rep rhs) -> (,,) name rep (monomorphicAdministrative scope rhs)) bindings)
       (monomorphicAdministrative scope body);
-    XECase subject alternatives -> XECase (monomorphicAdministrative names subject)
-      (map (\(XErasedAlternative pattern body) -> let {
-        scope = foldl (\env name -> M.delete X.compareName name env) names (X.patternNames pattern)
-      } in XErasedAlternative pattern (monomorphicAdministrative scope body)) alternatives);
+    IR.CCase subject mb rep alternatives -> let {
+      base = maybe names (\n -> M.delete X.compareName n names) mb
+    } in IR.CCase (monomorphicAdministrative names subject) mb rep
+      (map (\(IR.CoreAlt pattern body) -> let {
+        scope = foldl (\env name -> M.delete X.compareName name env) base (X.patternNames pattern)
+      } in IR.CoreAlt pattern (monomorphicAdministrative scope body)) alternatives);
     _ -> term
   };
   monomorphicErasure names left right = case (,) left right of {
-    (,) (XEVar a) (XEVar b) -> case M.lookup X.compareName a names of {
+    (,) (IR.CVar a) (IR.CVar b) -> case M.lookup X.compareName a names of {
       Just actual -> X.equalName actual b; Nothing -> False
     };
-    (,) (XEAbs a body) (XEAbs b other) ->
-      monomorphicErasure (M.insert X.compareName a b names) body other;
-    (,) (XEApp f a) (XEApp g b) -> monomorphicErasure names f g && monomorphicErasure names a b;
-    (,) (XELet a value body) (XELet b other rest) -> monomorphicErasure names value other &&
+    (,) (IR.CLam ps body) (IR.CLam qs other) ->
+      length ps == length qs && let {
+        scope = foldl (\env ((,) ((,) a _) ((,) b _)) -> M.insert X.compareName a b env) names (zip ps qs)
+      } in monomorphicErasure scope body other;
+    (,) (IR.CApp f as) (IR.CApp g bs) ->
+      monomorphicErasure names f g && eqList (monomorphicErasure names) as bs;
+    (,) (IR.CLet a _ value body) (IR.CLet b _ other rest) -> monomorphicErasure names value other &&
       monomorphicErasure (M.insert X.compareName a b names) body rest;
-    (,) (XELetRec xs body) (XELetRec ys rest) ->
+    (,) (IR.CLetRec xs body) (IR.CLetRec ys rest) ->
       length xs == length ys && let {
-        scope = foldl (\env ((,) a b) -> M.insert X.compareName (fst a) (fst b) env) names (zip xs ys)
-      } in all (\((,) a b) -> monomorphicErasure scope (snd a) (snd b)) (zip xs ys) &&
+        scope = foldl (\env ((,) ((,,) a _ _) ((,,) b _ _)) -> M.insert X.compareName a b env) names (zip xs ys)
+      } in all (\((,) ((,,) _ _ a) ((,,) _ _ b)) -> monomorphicErasure scope a b) (zip xs ys) &&
         monomorphicErasure scope body rest;
-    (,) (XECase subject alternatives) (XECase other branches) ->
+    (,) (IR.CCase subject mb1 _ alternatives) (IR.CCase other mb2 _ branches) ->
       monomorphicErasure names subject other &&
-      eqList (\(XErasedAlternative pattern body) (XErasedAlternative target result) ->
-        case erasurePatternScope names pattern target of {
-          Just scope -> monomorphicErasure scope body result;
-          Nothing -> False
-        }) alternatives branches;
+      (case (,) mb1 mb2 of {
+        (,) Nothing Nothing ->
+          eqList (\(IR.CoreAlt pattern body) (IR.CoreAlt target result) ->
+            case erasurePatternScope names pattern target of {
+              Just scope -> monomorphicErasure scope body result;
+              Nothing -> False
+            }) alternatives branches;
+        (,) (Just a) (Just b) ->
+          let { base = M.insert X.compareName a b names } in
+          eqList (\(IR.CoreAlt pattern body) (IR.CoreAlt target result) ->
+            case erasurePatternScope base pattern target of {
+              Just scope -> monomorphicErasure scope body result;
+              Nothing -> False
+            }) alternatives branches;
+        _ -> False
+      });
     _ -> X.equalErased left right
   };
   erasurePatternScope names left right = let {

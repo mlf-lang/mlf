@@ -29,12 +29,12 @@ module Bootstrap.NativeCrate
   import qualified Bootstrap.X.Type as T;
   import qualified Bootstrap.X.Checked as Checked;
   import qualified Bootstrap.X.Syntax as X;
+  import qualified Bootstrap.RuntimeIR as IR;
   import qualified Bootstrap.X.Traversal as Traversal;
   import qualified Bootstrap.LLVM as LLVM;
   import qualified Bootstrap.LLVM.Build as Build;
   import qualified Bootstrap.LLVM.Codegen as Codegen;
   import qualified Bootstrap.LLVM.Library as ABI;
-  import qualified Bootstrap.LLVM.Optimize as Optimize;
 
   nativeABI :: String;
   nativeABI = "mlf-crate-boxed/2";
@@ -131,37 +131,44 @@ module Bootstrap.NativeCrate
   -- A checked export can support both saturated calls in a mixed program
   -- and replacement of its whole ABI parameter in a library factory.
   data Unfolding = Unfolding (Maybe UnfoldingKind) (Maybe ParameterKind) XTerm;
-  hasLetRec :: XErased -> Bool;
+  hasLetRec :: IR.CoreExpr -> Bool;
   hasLetRec expr = case expr of {
-    XEAbs _ body -> hasLetRec body;
-    XEApp f a -> hasLetRec f || hasLetRec a;
-    XELet _ rhs body -> hasLetRec rhs || hasLetRec body;
-    XELetRec _ _ -> True;
-    XECase subject arms -> hasLetRec subject || any (\(XErasedAlternative _ rhs) -> hasLetRec rhs) arms;
+    IR.CLam _ body -> hasLetRec body;
+    IR.CApp f args -> hasLetRec f || any hasLetRec args;
+    IR.CLet _ _ rhs body -> hasLetRec rhs || hasLetRec body;
+    IR.CLetRec _ _ -> True;
+    IR.CJoin _ _ _ rhs body -> hasLetRec rhs || hasLetRec body;
+    IR.CJoinRec _ defs body -> hasLetRec body || any (\((,,) _ _ rhs) -> hasLetRec rhs) defs;
+    IR.CJump _ args -> any hasLetRec args;
+    IR.CCase subject _ _ arms -> hasLetRec subject || any (\(IR.CoreAlt _ rhs) -> hasLetRec rhs) arms;
     _ -> False
   };
-  hasRecursiveTail :: IntSet -> XErased -> Bool;
+  hasRecursiveTail :: IntSet -> IR.CoreExpr -> Bool;
   hasRecursiveTail recursive expr = case expr of {
-    XEVar n -> IS.member (X.nameId n) recursive;
-    XEAbs _ body -> hasRecursiveTail recursive body;
-    XELet _ rhs body -> hasRecursiveTail recursive rhs || hasRecursiveTail recursive body;
-    XELetRec defs body -> let {
-      inside = foldlStrict (\seen ((,) n _) -> IS.insert (X.nameId n) seen) recursive defs
-    } in hasRecursiveTail inside body || any (\((,) _ rhs) -> hasRecursiveTail inside rhs) defs;
-    XECase _ arms -> any (\(XErasedAlternative _ rhs) -> hasRecursiveTail recursive rhs) arms;
-    XEApp _ _ -> case X.applications expr of {
-      (,) (XEPrimitive PIfThenElse) [_,yes,no] ->
+    IR.CVar n -> IS.member (X.nameId n) recursive;
+    IR.CLam _ body -> hasRecursiveTail recursive body;
+    IR.CLet _ _ rhs body -> hasRecursiveTail recursive rhs || hasRecursiveTail recursive body;
+    IR.CLetRec defs body -> let {
+      inside = foldlStrict (\seen ((,,) n _ _) -> IS.insert (X.nameId n) seen) recursive defs
+    } in hasRecursiveTail inside body || any (\((,,) _ _ rhs) -> hasRecursiveTail inside rhs) defs;
+    IR.CJoin _ _ _ rhs body -> hasRecursiveTail recursive rhs || hasRecursiveTail recursive body;
+    IR.CJoinRec _ defs body ->
+      hasRecursiveTail recursive body || any (\((,,) _ _ rhs) -> hasRecursiveTail recursive rhs) defs;
+    IR.CJump _ args -> any (hasRecursiveTail recursive) args;
+    IR.CCase _ _ _ arms -> any (\(IR.CoreAlt _ rhs) -> hasRecursiveTail recursive rhs) arms;
+    IR.CApp _ _ -> case X.applications expr of {
+      (,) (IR.CPrim PIfThenElse) [_,yes,no] ->
         hasRecursiveTail recursive yes || hasRecursiveTail recursive no;
-      (,) (XEPrimitive PSeq) [_,rhs] -> hasRecursiveTail recursive rhs;
-      (,) (XEVar n) args -> IS.member (X.nameId n) recursive || any (hasRecursiveTail recursive) args;
+      (,) (IR.CPrim PSeq) [_,rhs] -> hasRecursiveTail recursive rhs;
+      (,) (IR.CVar n) args -> IS.member (X.nameId n) recursive || any (hasRecursiveTail recursive) args;
       (,) fn args -> hasRecursiveTail recursive fn || any (hasRecursiveTail recursive) args
     };
     _ -> False
   };
-  firstArgHead :: [] XErased -> Maybe XName;
+  firstArgHead :: [] IR.CoreExpr -> Maybe XName;
   firstArgHead args = case args of {
     (:) first _ -> case X.applications first of {
-      (,) (XEVar n) [] -> Just n;
+      (,) (IR.CVar n) [] -> Just n;
       _ -> Nothing
     };
     [] -> Nothing
@@ -187,7 +194,7 @@ module Bootstrap.NativeCrate
       rebuilt = fst descended;
       innerNames = snd descended
     } in case X.applications (X.erase rebuilt) of {
-      (,) (XEVar name) args ->
+      (,) (IR.CVar name) args ->
         if not (any (hasRecursiveTail recursive) args) then (,) rebuilt innerNames
         else if IM.null aliases then let {
           requested = case firstArgHead args of {
@@ -236,12 +243,12 @@ module Bootstrap.NativeCrate
       parts = map visit arms
     } in (,) (XCase subject ty (map fst parts)) (concatMap snd parts);
     XApp (XApp (XApp op condition) yes) no -> case X.erase op of {
-      XEPrimitive PIfThenElse -> let { a = walk yes; b = walk no }
+      IR.CPrim PIfThenElse -> let { a = walk yes; b = walk no }
         in (,) (XApp (XApp (XApp op condition) (fst a)) (fst b)) (append (snd a) (snd b));
       _ -> call
     };
     XApp (XApp op first) body -> case X.erase op of {
-      XEPrimitive PSeq -> mapBody (XApp (XApp op first)) body;
+      IR.CPrim PSeq -> mapBody (XApp (XApp op first)) body;
       _ -> call
     };
     XApp _ _ -> call;
@@ -278,7 +285,7 @@ module Bootstrap.NativeCrate
       rebuilt = fst descended;
       innerNames = snd descended
     } in case X.applications (X.erase rebuilt) of {
-      (,) (XEVar name) args -> case IM.lookup (X.nameId name) table of {
+      (,) (IR.CVar name) args -> case IM.lookup (X.nameId name) table of {
         Just ((,) alias UnfoldingSelector) -> case args of {
           (:) _ _ -> (,) (replaceCallHead alias rebuilt) ((:) alias innerNames);
           [] -> (,) rebuilt innerNames
@@ -516,59 +523,62 @@ module Bootstrap.NativeCrate
   -- A small closed function may forward or tail-call different arguments
   -- through a case. Keep the original checked syntax; substituting its real
   -- definition retains strictness, type applications and sharing of arguments.
-  stripCoercion :: XErased -> XErased;
+  stripCoercion :: IR.CoreExpr -> IR.CoreExpr;
   stripCoercion expr = case expr of {
-    XEApp (XEAbs c (XEVar c')) inner -> if X.equalName c c' then stripCoercion inner else expr;
+    IR.CApp (IR.CLam ((:) ((,) c _) []) (IR.CVar c')) ((:) inner []) ->
+      if X.equalName c c' then stripCoercion inner else expr;
+    IR.CApp (IR.CLam ((:) ((,) c _) []) (IR.CVar c')) ((:) inner more@((:) _ _)) ->
+      if X.equalName c c' then stripCoercion (IR.mkApp inner more) else expr;
     _ -> expr
   };
-  forwardedArguments :: [] ((,) Int XName) -> XErased -> IntSet;
+  forwardedArguments :: [] ((,) Int XName) -> IR.CoreExpr -> IntSet;
   forwardedArguments args body = let {
     argIndex n = case find (\row -> X.equalName n (snd row)) args of {
       Just row -> Just (fst row);
       Nothing -> Nothing
     };
     visit expr rest = case stripCoercion expr of {
-      XEVar n -> case argIndex n of {
+      IR.CVar n -> case argIndex n of {
         Just i -> (:) i rest;
         Nothing -> rest
       };
-      XEAbs _ inner -> visit inner rest;
-      XELet _ _ inner -> visit inner rest;
-      XECase _ arms -> foldr (\(XErasedAlternative _ rhs) more -> visit rhs more) rest arms;
-      XEApp _ _ -> case X.applications (stripCoercion expr) of {
-        (,) (XEPrimitive PIfThenElse) [_,yes,no] -> visit yes (visit no rest);
-        (,) (XEPrimitive PSeq) [_,rhs] -> visit rhs rest;
-        (,) (XEVar n) callArgs -> case argIndex n of {
+      IR.CLam _ inner -> visit inner rest;
+      IR.CLet _ _ _ inner -> visit inner rest;
+      IR.CCase _ _ _ arms -> foldr (\(IR.CoreAlt _ rhs) more -> visit rhs more) rest arms;
+      IR.CApp _ _ -> case X.applications (stripCoercion expr) of {
+        (,) (IR.CPrim PIfThenElse) [_,yes,no] -> visit yes (visit no rest);
+        (,) (IR.CPrim PSeq) [_,rhs] -> visit rhs rest;
+        (,) (IR.CVar n) callArgs -> case argIndex n of {
           Just i -> (:) i rest;
           Nothing -> foldr visit rest callArgs
         };
-        (,) (XEConstructor _) callArgs -> foldr visit rest callArgs;
+        (,) (IR.CCon _) callArgs -> foldr visit rest callArgs;
         _ -> rest
       };
       _ -> rest
     }
   } in IS.fromList (visit body []);
-  isDictionarySelector :: XErased -> Bool;
-  isDictionarySelector expr = case stripCoercion expr of {
-    XEAbs param body -> let {
+  isDictionarySelector :: IR.CoreExpr -> Bool;
+  isDictionarySelector expr = case IR.peelLam (stripCoercion expr) of {
+    Just ((,,) param _ body) -> let {
       matchesCase target arms = case arms of {
-        [XErasedAlternative (XConstructorPattern _ fields) (XEVar result)] ->
+        [IR.CoreAlt (XConstructorPattern _ fields) (IR.CVar result)] ->
           any (\f -> case f of { Just n -> X.equalName n result; Nothing -> False }) fields;
         _ -> False
       };
       check inner = case stripCoercion inner of {
-        XELet alias rhs rest -> case stripCoercion rhs of {
-          XEVar v -> if X.equalName v param then case stripCoercion rest of {
-            XECase (XEVar subject) arms -> X.equalName alias subject && matchesCase subject arms;
+        IR.CLet alias _ rhs rest -> case stripCoercion rhs of {
+          IR.CVar v -> if X.equalName v param then case stripCoercion rest of {
+            IR.CCase (IR.CVar subject) _ _ arms -> X.equalName alias subject && matchesCase subject arms;
             _ -> False
           } else False;
           _ -> False
         };
-        XECase (XEVar subject) arms -> X.equalName param subject && matchesCase subject arms;
+        IR.CCase (IR.CVar subject) _ _ arms -> X.equalName param subject && matchesCase subject arms;
         _ -> False
       }
     } in check body;
-    _ -> False
+    Nothing -> False
   };
   -- Only pure functions/scalar literals (no heap constructor allocation, no
   -- recursive thunk rings) and pure compiler-generated class dictionaries
@@ -577,44 +587,41 @@ module Bootstrap.NativeCrate
   -- constructors/rings must never be duplicated into a consumer crate.
   isClassSelectorKey :: String -> Bool;
   isClassSelectorKey key = A.startsWith "select_" key || A.startsWith "super_" key;
-  peelPureBeta :: (XName -> Bool) -> (XName -> Bool) -> XErased -> [] XErased -> Bool;
+  peelPureBeta :: (XName -> Bool) -> (XName -> Bool) -> IR.CoreExpr -> [] IR.CoreExpr -> Bool;
   peelPureBeta isDictVar isClassSelector fn args = case args of {
     [] -> isPureFunction isDictVar isClassSelector fn;
-    (:) arg rest -> case stripCoercion fn of {
-      XEAbs _ body ->
+    (:) arg rest -> case IR.peelLam (stripCoercion fn) of {
+      Just ((,,) _ _ body) ->
         isPureFunction isDictVar isClassSelector arg &&
         peelPureBeta isDictVar isClassSelector body rest;
-      _ -> False
+      Nothing -> False
     }
   };
-  isPureFunction :: (XName -> Bool) -> (XName -> Bool) -> XErased -> Bool;
+  isPureFunction :: (XName -> Bool) -> (XName -> Bool) -> IR.CoreExpr -> Bool;
   isPureFunction isDictVar isClassSelector expr = case stripCoercion expr of {
-    XEAbs _ _ -> True;
-    XEInt _ -> True;
-    XEDouble _ -> True;
-    XEBool _ -> True;
-    XEString _ -> True;
-    XEPrimitive _ -> True;
-    XEConstructor _ -> True;
-    XEVar _ -> True;
-    XELet _ rhs body ->
+    IR.CLam _ _ -> True;
+    IR.CLit _ -> True;
+    IR.CPrim _ -> True;
+    IR.CCon _ -> True;
+    IR.CVar _ -> True;
+    IR.CLet _ _ rhs body ->
       isPureFunction isDictVar isClassSelector rhs &&
       isPureFunction isDictVar isClassSelector body;
-    XEApp _ _ -> case X.applications (stripCoercion expr) of {
-      (,) (XEVar sel) [arg] -> case stripCoercion arg of {
-        XEVar d -> isClassSelector sel && isDictVar d;
+    IR.CApp _ _ -> case X.applications (stripCoercion expr) of {
+      (,) (IR.CVar sel) [arg] -> case stripCoercion arg of {
+        IR.CVar d -> isClassSelector sel && isDictVar d;
         _ -> False
       };
-      (,) fn@(XEAbs _ _) args -> peelPureBeta isDictVar isClassSelector fn args;
+      (,) fn@(IR.CLam _ _) args -> peelPureBeta isDictVar isClassSelector fn args;
       _ -> False
     };
     _ -> False
   };
-  isPureDictionary :: (XName -> Bool) -> (XName -> Bool) -> String -> XErased -> Bool;
+  isPureDictionary :: (XName -> Bool) -> (XName -> Bool) -> String -> IR.CoreExpr -> Bool;
   isPureDictionary isDictVar isClassSelector key expr =
     A.startsWith "instance_" key && case X.lambdas (stripCoercion expr) of {
       (,) [] body -> case X.applications (stripCoercion body) of {
-        (,) (XEConstructor ctor) args@((:) _ _) ->
+        (,) (IR.CCon ctor) args@((:) _ _) ->
           A.startsWith "Make_" ctor &&
           all (isPureFunction isDictVar isClassSelector) args;
         _ -> False
@@ -649,7 +656,7 @@ module Bootstrap.NativeCrate
       } in (,) (fst fresh) ((:) ((,) pName (snd fresh)) acc);
       freshened = snd (foldlStrict freshen ((,) (advanceIdentity base 1) []) pairs);
       closed = foldr (\((,) pName freshDep) inner -> XLet pName freshDep inner) core freshened
-    } in if Optimize.remainingSize budget (X.erase closed) >= 0 then Just closed else Nothing
+    } in if IR.remainingSize budget (X.erase closed) >= 0 then Just closed else Nothing
   };
   -- Controlled cross-crate specialization of single-binding self-recursive
   -- higher-order functions via type-preserving static-argument transformation.
@@ -672,14 +679,14 @@ module Bootstrap.NativeCrate
     XAbs _ paramTy _ -> isHigherOrderType paramTy;
     _ -> False
   };
-  forwardsFirstParamDirect :: XErased -> Bool;
-  forwardsFirstParamDirect expr = case stripCoercion expr of {
-    XEAbs param body -> let {
-      noOcc e = not (S.member X.compareName param (Optimize.free e));
+  forwardsFirstParamDirect :: IR.CoreExpr -> Bool;
+  forwardsFirstParamDirect expr = case IR.peelLam (stripCoercion expr) of {
+    Just ((,,) param _ body) -> let {
+      noOcc e = not (S.member X.compareName param (IR.free e));
       check e = case stripCoercion e of {
-        XEVar n -> if X.equalName n param then (,) False False else (,) True False;
-        XEAbs p inner -> if X.equalName p param then (,) True False else check inner;
-        XELet p rhs inner -> case check rhs of {
+        IR.CVar n -> if X.equalName n param then (,) False False else (,) True False;
+        IR.CLam ps inner -> if any (\((,) p _) -> X.equalName p param) ps then (,) True False else check inner;
+        IR.CLet p _ rhs inner -> case check rhs of {
           (,) False _ -> (,) False False;
           (,) True seenRhs ->
             if X.equalName p param then (,) True seenRhs
@@ -687,29 +694,31 @@ module Bootstrap.NativeCrate
               (,) ok seenInner -> (,) ok (seenRhs || seenInner)
             }
         };
-        XELetRec defs inner ->
-          if any (\((,) p _) -> X.equalName p param) defs then (,) True False
+        IR.CLetRec defs inner ->
+          if any (\((,,) p _ _) -> X.equalName p param) defs then (,) True False
           else let {
             step ((,) ok seen) item = if not ok then (,) False False else case check item of {
               (,) okItem seenItem -> (,) okItem (seen || seenItem)
             }
-          } in foldlStrict step (check inner) (map snd defs);
-        XECase scrut arms -> case check scrut of {
+          } in foldlStrict step (check inner) (map (\((,,) _ _ rhs) -> rhs) defs);
+        IR.CCase scrut mb _ arms -> case check scrut of {
           (,) False _ -> (,) False False;
-          (,) True seenScrut -> let {
-            step ((,) ok seen) (XErasedAlternative pat rhs) =
-              if not ok then (,) False False
-              else if any (X.equalName param) (X.patternNames pat) then (,) True seen
-              else case check rhs of {
-                (,) okArm seenArm -> (,) okArm (seen || seenArm)
-              }
-          } in foldlStrict step ((,) True seenScrut) arms
+          (,) True seenScrut ->
+            if maybe False (X.equalName param) mb then (,) True seenScrut
+            else let {
+              step ((,) ok seen) (IR.CoreAlt pat rhs) =
+                if not ok then (,) False False
+                else if any (X.equalName param) (X.patternNames pat) then (,) True seen
+                else case check rhs of {
+                  (,) okArm seenArm -> (,) okArm (seen || seenArm)
+                }
+            } in foldlStrict step ((,) True seenScrut) arms
         };
-        XEApp _ _ -> case X.applications (stripCoercion e) of {
-          (,) (XEVar callee) ((:) first rest) ->
+        IR.CApp _ _ -> case X.applications (stripCoercion e) of {
+          (,) (IR.CVar callee) ((:) first rest) ->
             if X.equalName callee param then (,) False False
             else case stripCoercion first of {
-              XEVar a -> if X.equalName a param then
+              IR.CVar a -> if X.equalName a param then
                 if all noOcc rest then (,) True True else (,) False False
               else let {
                 step ((,) ok seen) arg = if not ok then (,) False False else case check arg of {
@@ -731,7 +740,7 @@ module Bootstrap.NativeCrate
         _ -> (,) True False
       }
     } in case check body of { (,) ok seen -> ok && seen };
-    _ -> False
+    Nothing -> False
   };
   flattenComp :: XComputation -> [] XComputation -> [] XComputation;
   flattenComp comp acc = case comp of {
@@ -1058,7 +1067,7 @@ module Bootstrap.NativeCrate
     } in if M.member compareString key found then (,,) pool depths found else let {
       rhs = lowerBuiltinPrimitives ops IS.empty rawRhs;
       erased = X.erase rhs;
-      freeVars = Optimize.free erased;
+      freeVars = IR.free erased;
       selfRecursive = S.member X.compareName n freeVars;
       isClassSelector sel = case IM.lookup (X.nameId sel) params of {
         Just pName -> case M.lookup compareString (X.nameHint pName) found of {
@@ -1081,7 +1090,7 @@ module Bootstrap.NativeCrate
           Nothing -> best
         }) 0 (S.toList externalFree);
       satHof = if selfRecursive && not dictVal && singleRec && poolAdmissible &&
-                  Optimize.remainingSize 48 erased >= 0
+                  IR.remainingSize 48 erased >= 0
         then case selfType of {
           Just ty -> satTransformRecursiveHof n ty rhs;
           Nothing -> Nothing
@@ -1096,19 +1105,19 @@ module Bootstrap.NativeCrate
       closedOpt = if not poolAdmissible || (selfRecursive && not dictVal && not (isJust satHof)) then Nothing else case core of {
         Nothing -> Nothing;
         Just coreTerm -> if S.null externalFree
-          then (if Optimize.remainingSize (if isJust satHof then 96 else 700) (X.erase coreTerm) >= 0 then Just coreTerm else Nothing)
+          then (if IR.remainingSize (if isJust satHof then 96 else 700) (X.erase coreTerm) >= 0 then Just coreTerm else Nothing)
           else closeWithPool params pool externalFree coreTerm (if dictVal then 700 else if isJust satHof then 96 else 200)
       }
     } in case closedOpt of {
       Nothing -> (,,) pool depths found;
       Just closed -> let {
         erasedClosed = X.erase closed;
-        keepInPool = Optimize.remainingSize 500 erasedClosed >= 0;
+        keepInPool = IR.remainingSize 500 erasedClosed >= 0;
         poolNext = if keepInPool then M.insert compareString key closed pool else pool;
         depthsNext = if keepInPool then M.insert compareString key usedDepth depths else depths;
-        selector = not selfRecursive && S.null freeVars && Optimize.remainingSize 32 erased >= 0 &&
+        selector = not selfRecursive && S.null freeVars && IR.remainingSize 32 erased >= 0 &&
           isClassSelectorKey key && isDictionarySelector erased;
-        baseDict = dictVal && S.null externalFree && Optimize.remainingSize 256 erasedClosed >= 0;
+        baseDict = dictVal && S.null externalFree && IR.remainingSize 256 erasedClosed >= 0;
         siteKind = if selector then Just UnfoldingSelector
           else if baseDict then Just UnfoldingDictionary
           else if not (S.member compareString key wanted) then Nothing
@@ -1117,17 +1126,17 @@ module Bootstrap.NativeCrate
             Just ((,) _ minArity) ->
               Just (UnfoldingRecursiveHof minArity);
             Nothing ->
-              if not selfRecursive && Optimize.remainingSize 48 erased >= 0 then let {
+              if not selfRecursive && IR.remainingSize 48 erased >= 0 then let {
                 parts = X.lambdas (stripCoercion erased);
                 arity = length (fst parts);
                 forwarded = forwardedArguments (indexed (fst parts)) (snd parts);
                 closedHasRec = hasLetRec erasedClosed;
-                smallClosed = Optimize.remainingSize 96 erasedClosed >= 0;
-                wrapperClosed = Optimize.remainingSize 128 erasedClosed >= 0;
+                smallClosed = IR.remainingSize 96 erasedClosed >= 0;
+                wrapperClosed = IR.remainingSize 128 erasedClosed >= 0;
                 smallPure = arity >= 1 && not closedHasRec && not (hasLetRec (snd parts)) &&
-                  Optimize.remainingSize 24 erased >= 0 && smallClosed;
+                  IR.remainingSize 24 erased >= 0 && smallClosed;
                 wrapperModeA = arity >= 2 && closedHasRec && wrapperClosed &&
-                  not (hasLetRec (snd parts)) && Optimize.remainingSize 24 erased >= 0 &&
+                  not (hasLetRec (snd parts)) && IR.remainingSize 24 erased >= 0 &&
                   hasHigherOrderFirstParam rhs && forwardsFirstParamDirect erased
               } in if smallPure then Just (UnfoldingSmallPure arity)
                    else if wrapperModeA then
@@ -1142,7 +1151,7 @@ module Bootstrap.NativeCrate
           Just public -> if not (eqString public key) then Nothing else case rawRhs of {
             XPrimitive p [] -> if P.primitiveArity p > 0 then Just PrimitiveParameter else Nothing;
             XAbs _ _ _ -> let { original = X.erase rawRhs } in
-              if Optimize.remainingSize 12 original >= 0 && S.null (Optimize.free original)
+              if IR.remainingSize 12 original >= 0 && S.null (IR.free original)
               then Just FunctionParameter else Nothing;
             _ -> Nothing
           };
@@ -1367,7 +1376,7 @@ module Bootstrap.NativeCrate
       XLetRec _ _ -> hasAbs;
       _ -> hasDict
     }
-  } in peel False False term && Optimize.remainingSize 800 (X.erase term) >= 0;
+  } in peel False False term && IR.remainingSize 800 (X.erase term) >= 0;
   boundTermIds :: XTerm -> IntSet -> IntSet;
   boundTermIds term seen = case term of {
     XAbs n _ body -> boundTermIds body (IS.insert (X.nameId n) seen);

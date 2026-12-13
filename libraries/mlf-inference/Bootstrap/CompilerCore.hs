@@ -14,6 +14,7 @@ module Bootstrap.CompilerCore where {
   import qualified Bootstrap.X.Checked as Checked;
   import qualified Bootstrap.X.Syntax as X;
   import qualified Bootstrap.X.Type as T;
+  import qualified Bootstrap.RuntimeIR as IR;
   data Compilation = Compilation Checked.CheckedTerm Graph String;
   inferredType (Compilation checked _ _) = Checked.typeOf checked;
   compiledTerm (Compilation checked _ _) = Checked.term checked;
@@ -100,8 +101,8 @@ module Bootstrap.CompilerCore where {
       wrapped = L.foldr (\((,) name ty) rest -> XAbs name ty rest) body parameters;
       term = if L.null declarations then wrapped else XWithData declarations wrapped;
       expected = L.foldr (\((,) _ ty) rest -> XArrow ty rest) userType parameters;
-      erased = L.foldr (\((,) name _) rest -> XEAbs name rest)
-        (C.eraseSourceWith evidence (C.skeleton constraints)) parameters
+      erased = IR.mkLam (L.map (\((,) name _) -> (,) name IR.RepPtr) parameters)
+        (C.eraseSourceWith evidence (C.skeleton constraints))
     };
     checked <- L.mapLeft (issue Verification) (check term);
     if L.not (T.alphaEq (Checked.typeOf checked) expected)
