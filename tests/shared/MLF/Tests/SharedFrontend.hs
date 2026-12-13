@@ -4726,6 +4726,98 @@ module MLF.Tests.SharedFrontend where {
         Right _ -> False
       })
   };
+  mlfCrossCratePolymorphicBoxChecks :: IO ();
+  mlfCrossCratePolymorphicBoxChecks = let {
+    parseMod name text = P.parseModule (name ++ ".emlf") (mlfHeader ++ text);
+    containsText needle haystack =
+      let {
+        nLen = stringLength needle;
+        hLen = stringLength haystack;
+        scan i =
+          if i + nLen > hLen then False
+          else if Lexer.textStartsAt haystack i needle then True
+          else scan (i + 1)
+      } in scan 0;
+    polyProviderSrc = unlines
+      [ "module PolyBox (Box(..), boxed) where"
+      , "data Box a = Box a"
+      , "boxed = Box (\\x -> x) :: Box (forall a. a -> a)"
+      ];
+    monoProviderSrc = unlines
+      [ "module PolyBox (Box(..), boxed) where"
+      , "data Box a = Box a"
+      , "boxed = Box (\\x -> x) :: Box (Int -> Int)"
+      ];
+    consumerTrueSrc = unlines
+      [ "module Main (main) where"
+      , "import PolyBox (Box(..), boxed)"
+      , "main = case boxed of"
+      , "  Box f -> f 42 + (if f True then 17 else 9)"
+      ];
+    consumerFalseSrc = unlines
+      [ "module Main (main) where"
+      , "import PolyBox (Box(..), boxed)"
+      , "main = case boxed of"
+      , "  Box f -> f 42 + (if f False then 17 else 9)"
+      ];
+    consumerIntOnlySrc = unlines
+      [ "module Main (main) where"
+      , "import PolyBox (Box(..), boxed)"
+      , "main = case boxed of"
+      , "  Box f -> f 42"
+      ]
+  } in do {
+    builtin <- recursiveRight "builtin dependency for cross-crate polymorphic Box" Artifact.builtinPrelude;
+    let { baseDeps = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface builtin)] };
+    polyMod <- recursiveRight "parse polymorphic PolyBox producer" (parseMod "PolyBox" polyProviderSrc);
+    polyBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "polybox-poly" "" [polyMod] baseDeps;
+    polyRoot <- recursiveRight "compile polymorphic PolyBox producer" (mapLeft C.prettyError polyBuilt);
+    let { polyObj = Session.rootObject polyRoot; polyIface = Artifact.objectInterface polyObj };
+    polyText <- recursiveRight "textual .mlfci round-trip for polymorphic PolyBox"
+      (Artifact.decodeInterface (Artifact.encodeInterface polyIface));
+    check "polymorphic PolyBox textual interface round-trip matches" (Artifact.sameInterface polyIface polyText);
+    polyWireEncoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields polyIface)];
+    polyWire <- recursiveRight "wire encode polymorphic PolyBox interface" polyWireEncoded;
+    polyReadBack <- Artifact.decodeInterfaceBytes polyWire;
+    admittedPoly <- recursiveRight "wire decode polymorphic PolyBox interface" polyReadBack;
+    check "polymorphic PolyBox wire interface round-trip matches" (Artifact.sameInterface polyIface admittedPoly);
+    let { polyDeps = (,) "/polybox-poly.mlfci" admittedPoly : baseDeps };
+    modTrue <- recursiveRight "parse dual-use Box consumer (True)" (parseMod "Main" consumerTrueSrc);
+    builtTrue <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "box-consumer-true" "Main" [modTrue] polyDeps;
+    rootTrue <- recursiveRight "compile dual-use Box consumer (True)" (mapLeft C.prettyError builtTrue);
+    linkedTrue <- recursiveRight "link dual-use Box consumer (True)"
+      (Artifact.linkObjects [Session.rootObject rootTrue, polyObj, builtin] "box-consumer-true");
+    groundLocalInt "cross-crate Box (forall a. a -> a) Int+Bool True" linkedTrue 59;
+    modFalse <- recursiveRight "parse dual-use Box consumer (False)" (parseMod "Main" consumerFalseSrc);
+    builtFalse <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "box-consumer-false" "Main" [modFalse] polyDeps;
+    rootFalse <- recursiveRight "compile dual-use Box consumer (False)" (mapLeft C.prettyError builtFalse);
+    linkedFalse <- recursiveRight "link dual-use Box consumer (False)"
+      (Artifact.linkObjects [Session.rootObject rootFalse, polyObj, builtin] "box-consumer-false");
+    groundLocalInt "cross-crate Box (forall a. a -> a) Int+Bool False" linkedFalse 51;
+    monoMod <- recursiveRight "parse monomorphic PolyBox producer" (parseMod "PolyBox" monoProviderSrc);
+    monoBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "polybox-mono" "" [monoMod] baseDeps;
+    monoRoot <- recursiveRight "compile monomorphic PolyBox producer" (mapLeft C.prettyError monoBuilt);
+    let { monoObj = Session.rootObject monoRoot; monoIface = Artifact.objectInterface monoObj };
+    monoWireEncoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields monoIface)];
+    monoWire <- recursiveRight "wire encode monomorphic PolyBox interface" monoWireEncoded;
+    monoReadBack <- Artifact.decodeInterfaceBytes monoWire;
+    admittedMono <- recursiveRight "wire decode monomorphic PolyBox interface" monoReadBack;
+    check "monomorphic PolyBox wire interface round-trip matches" (Artifact.sameInterface monoIface admittedMono);
+    let { monoDeps = (,) "/polybox-mono.mlfci" admittedMono : baseDeps };
+    modIntOnly <- recursiveRight "parse Int-only Box consumer" (parseMod "Main" consumerIntOnlySrc);
+    builtIntOnly <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "box-consumer-int" "Main" [modIntOnly] monoDeps;
+    rootIntOnly <- recursiveRight "compile Int-only Box consumer" (mapLeft C.prettyError builtIntOnly);
+    linkedIntOnly <- recursiveRight "link Int-only Box consumer"
+      (Artifact.linkObjects [Session.rootObject rootIntOnly, monoObj, builtin] "box-consumer-int");
+    groundLocalInt "cross-crate monomorphic Box (Int -> Int) Int-only" linkedIntOnly 42;
+    builtRejected <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "box-consumer-rejected" "Main" [modTrue] monoDeps;
+    check "monomorphic Box (Int -> Int) rejects dual-use Int+Bool consumer at Inference"
+      (case builtRejected of {
+        Left (CompileError Inference message) ->
+          containsText "Bool" message && containsText "Int" message;
+        _ -> False
+      })
+  };
   frontendChecks :: IO ();
   frontendChecks =
     do {
@@ -4742,6 +4834,7 @@ module MLF.Tests.SharedFrontend where {
       mlfWaveF2Pr2Checks;
       mlfWaveF2Pr3Checks;
       mlfWaveF2Pr4Checks;
+      mlfCrossCratePolymorphicBoxChecks;
       mlfIdentityChecks;
       mlfScopeChecks;
       mlfAuditChecks;
