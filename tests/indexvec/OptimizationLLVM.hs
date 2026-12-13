@@ -8,6 +8,7 @@ import Data.List (find, findIndex, isInfixOf, isPrefixOf, tails)
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
+import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.LLVM.Build as B
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.Core as Core
@@ -23,6 +24,7 @@ import qualified Bootstrap.Map as M
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.Set as S
 import qualified Bootstrap.Types as T
+import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.X.Syntax as X
 import qualified MLF.Host.Base as H
 
@@ -2267,6 +2269,127 @@ m2CodegenChecks = do
       let ir = unlines (map H.unpack chunks)
       check "P0 #8 recursiveWorkerKey keeps @mlf.worker.1111 distinct from @mlf.worker.1114" True
         ("define private ptr @mlf.worker.1111(" `isInfixOf` ir && "define private ptr @mlf.worker.1114(" `isInfixOf` ir)
+  -- 11. Astra R2 P0a: JoinRec worker (`f x dead = letrec loop m = if m then Pair x 2 else loop True in loop x`)
+  -- leaves `x` ParamBoxedLazy in WW; `StrictFields.infer` MUST NOT trust synthetic `eraseJoinsForAnalysis` seq
+  -- to mark lazy `Pair[0]` WHNF, so consumer `case f (eqInt (quotInt 1 1) 1) 0 of Pair b _ -> if b then 7 else 9`
+  -- keeps `@mlf.force(` on `b`.
+  let mkJoinRecPairProg consumer =
+        let fName = name 1120
+            xName = name 1121
+            deadName = name 1122
+            loopName = name 1123
+            mName = name 1124
+            bName = name 1125
+            thunkBool = prim T.PEqInt [prim T.PQuotInt [T.XEInt 1, T.XEInt 1], T.XEInt 1]
+         in T.XELet fName
+              (T.XEAbs xName
+                (T.XEAbs deadName
+                  (T.XELetRec
+                    [ ( loopName,
+                        T.XEAbs mName
+                          (prim T.PIfThenElse
+                            [ var 1124,
+                              T.XEApp (T.XEApp (T.XEConstructor "Pair") (var 1121)) (T.XEInt 2),
+                              T.XEApp (var 1123) (T.XEBool True)
+                            ])
+                      )
+                    ]
+                    (T.XEApp (var 1123) (var 1121)))))
+              (T.XECase (T.XEApp (T.XEApp (var 1120) thunkBool) (T.XEInt 0))
+                [ T.XErasedAlternative (T.XConstructorPattern "Pair" [T.Just bName, T.Nothing]) consumer ])
+      p0aProg = mkJoinRecPairProg (prim T.PIfThenElse [var 1125, T.XEInt 7, T.XEInt 9])
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty p0aProg of
+    T.Left err -> fail ("m2CodegenChecks Astra R2 P0a failed: " ++ H.unpack err)
+    T.Right (entry, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case functionBlock ("define private ptr " ++ H.unpack entry ++ "(") ir of
+        Nothing -> fail ("Astra R2 P0a missing entry " ++ H.unpack entry)
+        Just body ->
+          check "Astra R2 P0a consumer forces lazy Pair[0] field b before branch" True
+            ("call ptr @mlf.force(" `isInfixOf` body)
+  -- 12. Astra R2 P0b: Same JoinRec -> Pair producer with `writeSTArray a 0 b` and `HintBool b` MUST preserve `@mlf.wb.slot(`.
+  let p0bArr = name 1126
+      p0bProg =
+        mkJoinRecPairProg
+          (prim T.PRunST
+            [ prim T.PSTBind
+                [ prim T.PNewSTArray [T.XEInt 1, T.XEBool False],
+                  T.XEAbs p0bArr
+                    (prim T.PSTBind
+                      [ prim T.PWriteSTArray [var 1126, T.XEInt 0, var 1125],
+                        T.XEAbs (name 1127) (prim T.PReadSTArray [var 1126, T.XEInt 0])
+                      ])
+                ]
+            ])
+      p0bFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1125 SH.HintBool)
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts p0bFacts B.NoStaticBindings M.empty True S.empty cs M.empty p0bProg of
+    T.Left err -> fail ("m2CodegenChecks Astra R2 P0b failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Astra R2 P0b preserves @mlf.wb.slot( when Pair[0] is unforced despite HintBool" True
+        ("@mlf.wb.slot(" `isInfixOf` ir)
+  -- 13. Astra R2 P1 #1: WW direct return alias `let r = f (n - 1) 0 in r` preserves O(1)-stack `musttail` on `@mlf.result.*`.
+  let aliasF = name 1130
+      aliasN = name 1131
+      aliasDead = name 1132
+      aliasR = name 1133
+      aliasProg =
+        T.XELetRec
+          [ ( aliasF,
+              T.XEAbs aliasN
+                (T.XEAbs aliasDead
+                  (prim T.PIfThenElse
+                    [ prim T.PEqInt [var 1131, T.XEInt 0],
+                      T.XEInt 1,
+                      T.XELet aliasR
+                        (T.XEApp (T.XEApp (var 1130) (prim T.PSubInt [var 1131, T.XEInt 1])) (T.XEInt 0))
+                        (var 1133)
+                    ]))
+            )
+          ]
+          (T.XEApp (T.XEApp (var 1130) (T.XEInt 100)) (T.XEInt 0))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty aliasProg of
+    T.Left err -> fail ("m2CodegenChecks Astra R2 P1 #1 failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case functionBlock "define private ptr @mlf.result.1130(" ir of
+        Nothing -> fail "Astra R2 P1 #1 missing @mlf.result.1130"
+        Just body ->
+          check "Astra R2 P1 #1 WW return alias emits musttail call ptr @mlf.result.1130" True
+            ("musttail call ptr @mlf.result.1130(" `isInfixOf` body)
+  -- 14. Astra R2 P1 #2: `callbackHintTagFor` aligns with `LLVM.checkedInputKey`:
+  -- `Pair (\x:Int -> x) (\y:Int -> y)` and `Pair (\x:Int -> x) (\y:Bool -> y)` have identical
+  -- `checkedInputKey`, identical emitted IR, and share one identity callback.
+  let pairDecl = T.DataDecl "Pair" ["a", "b"] [T.ConstructorDecl "Pair" [T.Parameter "a", T.Parameter "b"]]
+      tInt = T.XCon "Int" []
+      tBool = T.XCon "Bool" []
+      tIntFn = T.XArrow tInt tInt
+      tBoolFn = T.XArrow tBool tBool
+      mkIdPairTerm t2 =
+        let xN = name 1140
+            yN = name 1141
+         in T.XWithData [pairDecl]
+              (T.XApp
+                (T.XApp (T.XConstructor "Pair" [tIntFn, T.XArrow t2 t2])
+                  (T.XAbs xN tInt (T.XVarTerm xN)))
+                (T.XAbs yN t2 (T.XVarTerm yN)))
+  case (Checked.check (mkIdPairTerm tInt), Checked.check (mkIdPairTerm tBool)) of
+    (T.Right cII, T.Right cIB) -> do
+      case (LLVM.checkedInputKey False cII, LLVM.checkedInputKey False cIB) of
+        (T.Right kII, T.Right kIB) ->
+          check "Astra R2 P1 #2 Pair (id::Int->Int) (id::Int->Int) and (id::Bool->Bool) share checkedInputKey"
+            (H.unpack kII) (H.unpack kIB)
+        _ -> fail "Astra R2 P1 #2 checkedInputKey failed"
+      case (LLVM.emitCheckedChunks False cII, LLVM.emitCheckedChunks False cIB) of
+        (T.Right irII, T.Right irIB) -> do
+          let sII = unlines (map H.unpack irII)
+              sIB = unlines (map H.unpack irIB)
+          check "Astra R2 P1 #2 emitted LLVM IR is byte-identical across Int/Bool identity annotations" sII sIB
+          check "Astra R2 P1 #2 shares one identity callback across Int and Bool lambdas (1 entry + 1 shared id)" 2
+            (length (allBlocks "define private ptr @mlf.code." sIB))
+        _ -> fail "Astra R2 P1 #2 emitCheckedChunks failed"
+    (T.Left err, _) -> fail ("Astra R2 P1 #2 Checked.check Int/Int failed: " ++ H.unpack err)
+    (_, T.Left err) -> fail ("Astra R2 P1 #2 Checked.check Int/Bool failed: " ++ H.unpack err)
 
 run :: IO ()
 run = m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
