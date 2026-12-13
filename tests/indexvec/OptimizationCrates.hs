@@ -9,6 +9,9 @@ import qualified Bootstrap.CrateQuery as Q
 import qualified Bootstrap.ImportedRoot as Imports
 import qualified Bootstrap.InferenceUnit as Inference
 import qualified Bootstrap.IndexVec as V
+import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.LLVM.Build as Build
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.NativeCrate as NativeCrate
@@ -265,5 +268,136 @@ unfoldingCompatibilityChecks = do
         ("unfolding entry metadata mismatch in .mlfu: seqFn" `isInfixOf` H.unpack err)
     T.Right _ -> fail "P1 #1 negative control failed: accepted tampered nodes=4"
 
+phase3bCrossCrateProducerChecks :: IO ()
+phase3bCrossCrateProducerChecks = do
+  let intTy = T.XCon (H.literal "Int") []
+      boolTy = T.XCon (H.literal "Bool") []
+      fnTy = T.XArrow intTy intTy
+      crateId = H.literal "phase3b-test/0.1.0/library"
+      digest64 = H.literal (replicate 64 'b')
+      unitTerm = T.XConstructor (H.literal "()") []
+      mkCrate bindings fragSpecs = do
+        env <- case Open.environment [] of
+          T.Left err -> fail ("Open.environment failed: " ++ H.unpack err)
+          T.Right e -> pure e
+        frags <- mapM (\(modName, params, body) -> do
+          frag <- case Open.check env params body of
+            T.Left err -> fail ("Open.check " ++ modName ++ " failed: " ++ H.unpack err)
+            T.Right f -> pure f
+          pure (H.literal modName, frag)) fragSpecs
+        pkgRes <- Open.makePackage (H.literal "test") (H.literal "") frags
+        pkg <- case pkgRes of
+          T.Left err -> fail ("Open.makePackage failed: " ++ H.unpack err)
+          T.Right p -> pure p
+        let modNames = map (\(m, _, _) -> H.literal m) fragSpecs
+            iface = Artifact.CrateInterface crateId [] modNames [] [] [] [] [] []
+              bindings digest64 digest64 [] Modules.emptyFrontendMetadata
+        pure (Artifact.OpenCrateObject iface pkg)
+      eqZero v = T.XApp (T.XApp (T.XPrimitive T.PEqInt []) (T.XVarTerm v)) (T.XIntTerm 0)
+      subOne v = T.XApp (T.XApp (T.XPrimitive T.PSubInt []) (T.XVarTerm v)) (T.XIntTerm 1)
+      ifInt cond yes no = T.XApp (T.XApp (T.XApp (T.XPrimitive T.PIfThenElse [intTy]) cond) yes) no
+      -- 1) Non-prefix 1-pos recursive HOF: f (x::Int) (g::Int->Int) (n::Int) -> Int (mask = [1])
+      f1Ty = T.XArrow intTy (T.XArrow fnTy (T.XArrow intTy intTy))
+      f1Name = T.XName 100 "nonPrefixHof"
+      x1 = T.XName 101 "x"
+      g1 = T.XName 102 "g"
+      n1 = T.XName 103 "n"
+      f1Rhs = T.XAbs x1 intTy (T.XAbs g1 fnTy (T.XAbs n1 intTy
+        (ifInt (eqZero n1) (T.XVarTerm x1)
+          (T.XApp (T.XApp (T.XApp (T.XVarTerm f1Name) (T.XApp (T.XVarTerm g1) (T.XVarTerm x1))) (T.XVarTerm g1)) (subOne n1)))))
+      -- 2) Non-prefix 2-pos recursive HOF: f2 (g::Int->Int) (x::Int) (h::Int->Int) (n::Int) -> Int (mask = [0, 2])
+      f2Ty = T.XArrow fnTy (T.XArrow intTy (T.XArrow fnTy (T.XArrow intTy intTy)))
+      f2Name = T.XName 110 "twoPosNonPrefixHof"
+      g2 = T.XName 111 "g"
+      x2 = T.XName 112 "x"
+      h2 = T.XName 113 "h"
+      n2 = T.XName 114 "n"
+      f2Rhs = T.XAbs g2 fnTy (T.XAbs x2 intTy (T.XAbs h2 fnTy (T.XAbs n2 intTy
+        (ifInt (eqZero n2) (T.XVarTerm x2)
+          (T.XApp (T.XApp (T.XApp (T.XApp (T.XVarTerm f2Name) (T.XVarTerm g2))
+            (T.XApp (T.XVarTerm h2) (T.XApp (T.XVarTerm g2) (T.XVarTerm x2)))) (T.XVarTerm h2)) (subOne n2))))))
+      -- 3) Pure scalar constant pool (signBit) + wrapperModeA + sinkCloseLets + inlineClosedWrapperHelpers
+      sbName = T.XName 120 "signBit"
+      sbRhs = T.XApp (T.XApp (T.XPrimitive T.PSubInt []) (T.XIntTerm (-9223372036854775807))) (T.XIntTerm 1)
+      scName = T.XName 121 "signCheck"
+      p122 = T.XName 122 "p"
+      scRhs = T.XAbs p122 intTy (T.XApp (T.XApp (T.XPrimitive T.PEqInt []) (T.XVarTerm p122)) (T.XVarTerm sbName))
+      lpTy = T.XArrow fnTy (T.XArrow intTy (T.XArrow intTy intTy))
+      lpName = T.XName 123 "loop"
+      lf = T.XName 124 "f"
+      lx = T.XName 125 "x"
+      ln = T.XName 126 "n"
+      lpRhs = T.XAbs lf fnTy (T.XAbs lx intTy (T.XAbs ln intTy
+        (ifInt (T.XApp (T.XVarTerm scName) (T.XVarTerm ln)) (T.XVarTerm lx)
+          (T.XApp (T.XApp (T.XApp (T.XVarTerm lpName) (T.XVarTerm lf)) (T.XApp (T.XVarTerm lf) (T.XVarTerm lx))) (subOne ln)))))
+      wrName = T.XName 127 "wrapLoop"
+      wf = T.XName 128 "wf"
+      wx = T.XName 129 "wx"
+      wn = T.XName 130 "wn"
+      wrRhs = T.XAbs wf fnTy (T.XAbs wx intTy (T.XAbs wn intTy
+        (T.XApp (T.XApp (T.XApp (T.XVarTerm lpName) (T.XVarTerm wf)) (T.XVarTerm wx)) (T.XVarTerm wn))))
+      scTy = T.XArrow intTy boolTy
+      fragSpecs =
+        [("M1", [], T.XLetRec [(f1Name, f1Ty, f1Rhs)] (T.XLetRec [(f2Name, f2Ty, f2Rhs)] unitTerm)),
+         ("M2", [], T.XLet sbName sbRhs unitTerm),
+         ("M3", [(sbName, intTy)], T.XLet scName scRhs unitTerm),
+         ("M4", [(scName, scTy)], T.XLetRec [(lpName, lpTy, lpRhs)] unitTerm),
+         ("M5", [(lpName, lpTy)], T.XLet wrName wrRhs unitTerm)]
+      exports =
+        [(H.literal "nonPrefixHof", f1Ty),
+         (H.literal "twoPosNonPrefixHof", f2Ty),
+         (H.literal "signBit", intTy),
+         (H.literal "wrapLoop", lpTy)]
+  crate <- mkCrate exports fragSpecs
+  tbl <- case NativeCrate.extractUnfoldingTable UT.artifactBudget crateId digest64 crate M.empty of
+    T.Left err -> fail ("Phase 3B extractUnfoldingTable failed: " ++ H.unpack err)
+    T.Right t -> pure t
+  let wire = UT.encodeTable tbl
+  decoded <- case UT.decodeTable UT.artifactBudget wire of
+    T.Left err -> fail ("Phase 3B decodeTable failed: " ++ H.unpack err)
+    T.Right t -> pure t
+  let entries = UT.utEntries decoded
+      entryKeys = map (H.unpack . UT.ueKey) entries
+  need "Phase 3B: signBit scalar constant must stay pool-internal (not exported)" (not ("signBit" `elem` entryKeys))
+  need "Phase 3B: all 3 HOFs admitted into .mlfu"
+    (all (`elem` entryKeys) ["nonPrefixHof", "twoPosNonPrefixHof", "wrapLoop"])
+  let uMap = M.map snd (NativeCrate.allUnfoldingsFromTable decoded M.empty)
+      prepared = NativeCrate.prepareImportedHofTemplates [] uMap
+        [(0, (H.literal "nonPrefixHof", f1Ty)),
+         (1, (H.literal "twoPosNonPrefixHof", f2Ty)),
+         (2, (H.literal "wrapLoop", lpTy))]
+  need "Phase 3B: all 3 HOF templates pass Checked.check + T.alphaEq + X.eraseWithRep" (IM.size prepared == 3)
+  case IM.lookup 0 prepared of
+    T.Just tpl -> do
+      need "Phase 3B: nonPrefixHof mask == [1]" (IS.toList (NativeCrate.phtStaticMask tpl) == [1])
+      need "Phase 3B: nonPrefixHof has 3 outer CLams" (length (fst (IR.lambdasWithRep (NativeCrate.phtBody tpl))) == 3)
+      need "Phase 3B: nonPrefixHof CoreExpr is closed" (S.null (IR.free (NativeCrate.phtBody tpl)))
+    T.Nothing -> fail "Phase 3B: missing prepared nonPrefixHof"
+  case IM.lookup 1 prepared of
+    T.Just tpl -> do
+      need "Phase 3B: twoPosNonPrefixHof mask == [0, 2]" (IS.toList (NativeCrate.phtStaticMask tpl) == [0, 2])
+      need "Phase 3B: twoPosNonPrefixHof has 4 outer CLams" (length (fst (IR.lambdasWithRep (NativeCrate.phtBody tpl))) == 4)
+      need "Phase 3B: twoPosNonPrefixHof CoreExpr is closed" (S.null (IR.free (NativeCrate.phtBody tpl)))
+    T.Nothing -> fail "Phase 3B: missing prepared twoPosNonPrefixHof"
+  case IM.lookup 2 prepared of
+    T.Just tpl -> do
+      need "Phase 3B: wrapLoop mask == [0]" (IS.toList (NativeCrate.phtStaticMask tpl) == [0])
+      let (lams, inner) = IR.lambdasWithRep (NativeCrate.phtBody tpl)
+      need "Phase 3B: wrapLoop has 3 outer CLams" (length lams == 3)
+      need "Phase 3B: wrapLoop inlined single-use loop wrapper (no top CLet)"
+        (case inner of { IR.CLet _ _ _ _ -> False; _ -> True })
+      need "Phase 3B: wrapLoop CoreExpr is closed" (S.null (IR.free (NativeCrate.phtBody tpl)))
+    T.Nothing -> fail "Phase 3B: missing prepared wrapLoop"
+  -- Fail-closed negative controls: wrong expected type and out-of-bounds strict_order
+  let wrongType = NativeCrate.prepareImportedHofTemplates [] uMap [(0, (H.literal "nonPrefixHof", boolTy))]
+  need "Phase 3B negative control: type mismatch drops template" (IM.size wrongType == 0)
+  let badDemands = NativeCrate.prepareImportDemandSummaries
+        [(0, Build.DirectWorker (H.literal "@w0") 2 [0, 2], NativeCrate.DirectImportUse (H.literal "c") (H.literal "id") 0 0 2 [0, 2]),
+         (1, Build.DirectWorker (H.literal "@w1") 2 [1, 0], NativeCrate.DirectImportUse (H.literal "c") (H.literal "id") 1 1 2 [1, 0])]
+  need "Phase 3B negative control: out-of-range strict_order dropped, valid kept"
+    (IM.size badDemands == 1 && case IM.lookup 1 badDemands of
+      T.Just pid -> NativeCrate.pidArity pid == 2 && NativeCrate.pidStrictOrder pid == [1, 0]
+      T.Nothing -> False)
+
 run :: IO ()
-run = encodingChecks >> encodingFailureChecks >> importChecks >> unfoldingCompatibilityChecks
+run = encodingChecks >> encodingFailureChecks >> importChecks >> unfoldingCompatibilityChecks >> phase3bCrossCrateProducerChecks
