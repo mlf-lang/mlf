@@ -4206,9 +4206,37 @@ module MLF.Tests.SharedFrontend where {
       sharedStrictOk <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "Example.hs"
         (source "data S a = S !Int a\nmain = case S 42 (panic \"lazy\") of { S n _ -> n }");
       case sharedStrictOk of {
-        Right compiled -> groundLocalInt "shared-haskell-v1 positional strict field keeps lazy sibling" (C.compiledTerm compiled) 42;
+        Right compiled -> do {
+          check "saturated literal strict constructor avoids $strict$ wrapper"
+            (not (containsText "z24zstrictz24zS" (Pretty.prettyTerm (C.compiledTerm compiled))));
+          groundLocalInt "shared-haskell-v1 positional strict field keeps lazy sibling" (C.compiledTerm compiled) 42
+        };
         Left err -> check ("shared-haskell-v1 positional strict field keeps lazy sibling: " ++ C.prettyError err) False
       };
+      sharedStrictExpr <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "Example.hs"
+        (source "data S a = S !Int a\nf x = case S (x + 2) (panic \"lazy\") of { S n _ -> n }\nmain = f 40");
+      case sharedStrictExpr of {
+        Right compiled -> do {
+          check "saturated non-literal strict constructor avoids $strict$ wrapper"
+            (not (containsText "z24zstrictz24zS" (Pretty.prettyTerm (C.compiledTerm compiled))));
+          groundLocalInt "shared-haskell-v1 saturated non-literal strict field evaluates cleanly" (C.compiledTerm compiled) 42
+        };
+        Left err -> check ("shared-haskell-v1 saturated non-literal strict field evaluates cleanly: " ++ C.prettyError err) False
+      };
+      sharedStrictHo <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "Example.hs"
+        (source "data S a = S !Int a\nmain = let { mk = S } in case mk 42 (panic \"lazy\") of { S n _ -> n }");
+      case sharedStrictHo of {
+        Right compiled -> do {
+          check "escaping strict constructor retains $strict$ wrapper"
+            (containsText "z24zstrictz24zS" (Pretty.prettyTerm (C.compiledTerm compiled)));
+          groundLocalInt "escaping strict constructor evaluates cleanly" (C.compiledTerm compiled) 42
+        };
+        Left err -> check ("escaping strict constructor evaluates cleanly: " ++ C.prettyError err) False
+      };
+      mlfScriptInt
+        ("type Poly = forall a. a -> a\n" ++
+         "data StrictSyn = StrictSyn !Poly Int\n" ++
+         "case StrictSyn (\\x -> x) 42 of { StrictSyn f n -> f n }") 42;
       sharedStrictBang <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "Example.hs"
         (source "data S a = S !Int a\nmain = case S (panic \"strict\") 42 of { S _ n -> n }");
       case sharedStrictBang of {

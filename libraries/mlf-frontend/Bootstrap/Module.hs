@@ -382,6 +382,7 @@ module Bootstrap.Module where {
       (Map String ((,) String ([] String)))
       (Map String ((,) Int ([] ((,) String ([] String)))))
       (Map String ([] Bool))
+      (Map String ([] Bool))
       (Map String Int)
       (Map String ([] ((,,) String (V.Index Declaration) (V.Index Declaration))));
   data OwnFrontendTables =
@@ -420,25 +421,27 @@ module Bootstrap.Module where {
         (,) (Entity "MLF.Primitive" "$" Value) (InfixRight 0) ];
   emptyFrontendContext :: FrontendContext;
   emptyFrontendContext =
-    FrontendContext builtinEntityFixities M.empty M.empty Set.empty M.empty M.empty M.empty M.empty M.empty;
+    FrontendContext builtinEntityFixities M.empty M.empty Set.empty M.empty M.empty M.empty M.empty M.empty M.empty;
   contextFixities :: FrontendContext -> Map Entity Fixity;
-  contextFixities (FrontendContext fs _ _ _ _ _ _ _ _) = fs;
+  contextFixities (FrontendContext fs _ _ _ _ _ _ _ _ _) = fs;
   contextSynonyms :: FrontendContext -> Map String TypeSynonymDecl;
-  contextSynonyms (FrontendContext _ ss _ _ _ _ _ _ _) = ss;
+  contextSynonyms (FrontendContext _ ss _ _ _ _ _ _ _ _) = ss;
   contextWrappers :: FrontendContext -> Map String (V.Index Declaration);
-  contextWrappers (FrontendContext _ _ ws _ _ _ _ _ _) = ws;
+  contextWrappers (FrontendContext _ _ ws _ _ _ _ _ _ _) = ws;
   contextNewtypes :: FrontendContext -> Set String;
-  contextNewtypes (FrontendContext _ _ _ ns _ _ _ _ _) = ns;
+  contextNewtypes (FrontendContext _ _ _ ns _ _ _ _ _ _) = ns;
   contextRecordCtors :: FrontendContext -> Map String ((,) String ([] String));
-  contextRecordCtors (FrontendContext _ _ _ _ rs _ _ _ _) = rs;
+  contextRecordCtors (FrontendContext _ _ _ _ rs _ _ _ _ _) = rs;
   contextTypeRecords :: FrontendContext -> Map String ((,) Int ([] ((,) String ([] String))));
-  contextTypeRecords (FrontendContext _ _ _ _ _ trs _ _ _) = trs;
+  contextTypeRecords (FrontendContext _ _ _ _ _ trs _ _ _ _) = trs;
   contextStrictFields :: FrontendContext -> Map String ([] Bool);
-  contextStrictFields (FrontendContext _ _ _ _ _ _ sfs _ _) = sfs;
+  contextStrictFields (FrontendContext _ _ _ _ _ _ sfs _ _ _) = sfs;
+  contextInlineStrictFields :: FrontendContext -> Map String ([] Bool);
+  contextInlineStrictFields (FrontendContext _ _ _ _ _ _ _ isfs _ _) = isfs;
   contextCtorArities :: FrontendContext -> Map String Int;
-  contextCtorArities (FrontendContext _ _ _ _ _ _ _ cas _) = cas;
+  contextCtorArities (FrontendContext _ _ _ _ _ _ _ _ cas _) = cas;
   contextClassDefaults :: FrontendContext -> Map String ([] ((,,) String (V.Index Declaration) (V.Index Declaration)));
-  contextClassDefaults (FrontendContext _ _ _ _ _ _ _ _ cds) = cds;
+  contextClassDefaults (FrontendContext _ _ _ _ _ _ _ _ _ cds) = cds;
   data Interface = Interface (Map ((,) ModuleSpace String) (Set Entity));
   data Names = Names (Map Entity String);
   data Renamed = Renamed Dependency.Symbols ([] DataDecl) ([] (R.Class Declaration))
@@ -1706,6 +1709,83 @@ module Bootstrap.Module where {
     Boolean b -> Right (R.BoolLit b);
     _ -> Left ("not a data constructor: " ++ label entity)
   };
+  leafSpelling :: String -> String;
+  leafSpelling text =
+    let {
+      len = stringLength text;
+      scan i =
+        if i < 0 then text
+        else if stringCodeAt text i == 46 then stringSlice text (i + 1) (len - i - 1)
+        else scan (i - 1)
+    } in scan (len - 1);
+  sTypeHasForall :: SType -> Bool;
+  sTypeHasForall ty = case ty of {
+    STVar _ -> False;
+    SBottom -> False;
+    SBottomKind _ -> False;
+    SArrow a b -> sTypeHasForall a || sTypeHasForall b;
+    SCon _ args -> any sTypeHasForall args;
+    STypeApp f a -> sTypeHasForall f || sTypeHasForall a;
+    SForall _ _ _ _ -> True;
+    SQualified _ _ -> True
+  };
+  fieldHasQuantifiedOrSyn :: Set String -> Field -> Bool;
+  fieldHasQuantifiedOrSyn syns field = case field of {
+    Quantified _ _ _ -> True;
+    Function a b -> fieldHasQuantifiedOrSyn syns a || fieldHasQuantifiedOrSyn syns b;
+    Applied name args ->
+      Set.member compareString name syns || Set.member compareString (leafSpelling name) syns ||
+      any (fieldHasQuantifiedOrSyn syns) args;
+    Application f a -> fieldHasQuantifiedOrSyn syns f || fieldHasQuantifiedOrSyn syns a;
+    Parameter _ -> False
+  };
+  unwindConstructorApp :: SExpr -> [] SExpr -> Maybe ((,) String ([] SExpr));
+  unwindConstructorApp expr acc = case expr of {
+    SApp f a -> unwindConstructorApp f ((:) a acc);
+    SConstructor name -> Just ((,) name acc);
+    _ -> Nothing
+  };
+  isTriviallyEvaluatedStrictArg :: R.Expr Declaration -> Bool;
+  isTriviallyEvaluatedStrictArg expr = case expr of {
+    R.IntLit _ -> True;
+    R.DoubleLit _ -> True;
+    R.BoolLit _ -> True;
+    R.StringLit _ -> True;
+    R.Lam _ _ _ -> True;
+    R.Constructor _ -> True;
+    _ -> False
+  };
+  buildInlineStrictCtor :: String -> [] Bool -> [] (R.Expr Declaration) -> Fresh.Fresh (R.Expr Declaration);
+  buildInlineStrictCtor canonicalCtor strictBits args =
+    let {
+      step items accLets accSeqs accArgs index = case items of {
+        [] ->
+          let {
+            applied = foldl R.App (R.Constructor canonicalCtor) (reverse accArgs);
+            forced = foldl (\body forceExpr -> R.App (R.App (R.Prim PSeq) forceExpr) body) applied accSeqs
+          } in return (foldl (\body ((,) b rhs) -> R.Let b rhs body) forced accLets);
+        (:) ((,) isStrict arg) rest ->
+          if not isStrict || isTriviallyEvaluatedStrictArg arg
+          then step rest accLets accSeqs ((:) arg accArgs) (index + 1)
+          else case arg of {
+            R.Local _ -> step rest accLets ((:) arg accSeqs) ((:) arg accArgs) (index + 1);
+            _ -> do {
+              binder <- newBinder ("$sf" ++ showInt index);
+              let { ref = R.Local binder };
+              step rest ((:) ((,) binder arg) accLets) ((:) ref accSeqs) ((:) ref accArgs) (index + 1)
+            }
+          }
+      }
+    } in step (zip strictBits args) [] [] [] 0;
+  inlineStrictSaturated :: FrontendContext -> String -> [] (R.Expr Declaration) -> Fresh.Fresh (R.Expr Declaration);
+  inlineStrictSaturated ctx canonicalCtor args =
+    case M.lookup compareString canonicalCtor (contextInlineStrictFields ctx) of {
+      Just strictBits ->
+        if length args == length strictBits
+        then buildInlineStrictCtor canonicalCtor strictBits args
+        else return (foldl R.App (constructorByCanonical ctx canonicalCtor) args);
+      Nothing -> return (foldl R.App (constructorByCanonical ctx canonicalCtor) args)
+    };
   constructorByCanonical :: FrontendContext -> String -> R.Expr Declaration;
   constructorByCanonical ctx cname =
     case M.lookup compareString cname (contextWrappers ctx) of {
@@ -2303,7 +2383,35 @@ module Bootstrap.Module where {
       ty <- Fresh.freshLift (resolveOptionalAnnotationIn ctx Set.empty bindings env a); binder <- newBinder n;
       fmap (R.Lam binder ty) (walk (extendBinders bound [binder]) b)
     };
-    SApp a b -> application child a b;
+    SApp a b ->
+      if M.null (contextInlineStrictFields ctx)
+      then application child a b
+      else case unwindConstructorApp expression [] of {
+        Just ((,) name argExprs) ->
+          if D.sourceBuiltinConstructor name
+          then application child a b
+          else case lookupEntity Terms name env of {
+            Right ctorEntity -> case role ctorEntity of {
+              Constructor _ -> case bindingSpelling bindings ctorEntity of {
+                Right canonicalCtor ->
+                  case M.lookup compareString canonicalCtor (contextInlineStrictFields ctx) of {
+                    Just strictBits ->
+                      if length argExprs == length strictBits
+                      then do {
+                        resolvedArgs <- mapM child argExprs;
+                        buildInlineStrictCtor canonicalCtor strictBits resolvedArgs
+                      }
+                      else application child a b;
+                    Nothing -> application child a b
+                  };
+                Left _ -> application child a b
+              };
+              _ -> application child a b
+            };
+            Left _ -> application child a b
+          };
+        Nothing -> application child a b
+      };
     SApplyDictionaries _ _ -> Fresh.freshFail "dictionary applications are reserved for class translation";
     SBindDictionaries _ _ -> Fresh.freshFail "dictionary binders are reserved for class translation";
     SLet n a b -> do { v <- child a; binder <- newBinder n; fmap (R.Let binder v) (walk (extendBinders bound [binder]) b) };
@@ -2397,7 +2505,7 @@ module Bootstrap.Module where {
                                            else return (R.App (R.Prim PPanic) (R.StringLit ("uninitialized record field: " ++ fn)))
                                        })
                                     (zip declaredFields strictBits);
-                                return (foldl R.App ctorExpr args)
+                                inlineStrictSaturated ctx canonicalCtor args
                               }
                        };
                      Nothing ->
@@ -2492,9 +2600,9 @@ module Bootstrap.Module where {
                                                     })
                                                  declFields;
                                              let {
-                                               armPat = R.ConstructorPattern canonicalCtor (map fst slotPairs);
-                                               armBody = foldl R.App (constructorByCanonical ctx canonicalCtor) (map snd slotPairs)
+                                               armPat = R.ConstructorPattern canonicalCtor (map fst slotPairs)
                                              };
+                                             armBody <- inlineStrictSaturated ctx canonicalCtor (map snd slotPairs);
                                              return ((,) armPat armBody)
                                            })
                                         matching;
@@ -3389,7 +3497,7 @@ module Bootstrap.Module where {
                              (\ctor ->
                                 do {
                                   canonicalCtor <- bindingSpelling bindings (Entity modName (D.constructorName ctor) (Constructor tyName));
-                                  Right ((,) canonicalCtor (length (D.constructorFields ctor)))
+                                  Right ((,,) canonicalCtor (length (D.constructorFields ctor)) (D.constructorFields ctor))
                                 })
                              (D.datatypeConstructors decl);
                          Right ((,) ((,) canonicalTy (length ctors)) ctors)
@@ -3481,11 +3589,37 @@ module Bootstrap.Module where {
                       total = M.findWithDefault compareString (length recCtors) ty allTypeCtorCounts
                     } in (,) total recCtors)
                  recordsByType;
-             localCtorArities = concatMap snd flatLocalData;
+             localCtorMeta = concatMap snd flatLocalData;
+             localCtorArities = map (\((,,) c arity _) -> (,) c arity) localCtorMeta;
              externalCtorArities =
                concatMap
                  (\d -> map (\c -> (,) (D.constructorName c) (length (D.constructorFields c))) (D.datatypeConstructors d))
                  externalData;
+             quantifiedSynonymNames =
+               Set.fromList compareString
+                 (concatMap
+                    (\((,) canonical (TypeSynonymDecl _ _ rhsTy)) ->
+                       if sTypeHasForall rhsTy then [canonical, leafSpelling canonical] else [])
+                    (M.toList expandedSynonyms));
+             knownInlineSafeCtors =
+               Set.fromList compareString
+                 (append
+                    (concatMap
+                       (\((,,) c _ fields) ->
+                          if any (fieldHasQuantifiedOrSyn quantifiedSynonymNames) fields then [] else [c])
+                       localCtorMeta)
+                    (concatMap
+                       (\d ->
+                          concatMap
+                            (\c ->
+                               if any (fieldHasQuantifiedOrSyn Set.empty) (D.constructorFields c)
+                               then [] else [D.constructorName c])
+                            (D.datatypeConstructors d))
+                       externalData));
+             allInlineStrictMap =
+               M.filterWithKey
+                 (\c _ -> Set.member compareString c knownInlineSafeCtors && not (Set.member compareString c allNewtypeCtors))
+                 allStrictMap;
              allCtorArities =
                M.union compareString
                  (M.fromList compareString localCtorArities)
@@ -3540,6 +3674,7 @@ module Bootstrap.Module where {
                    allRecordCtors
                    allTypeRecords
                    allStrictMap
+                   allInlineStrictMap
                    allCtorArities
                    allClassDefaults)
                 ownTables
