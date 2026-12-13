@@ -454,19 +454,15 @@ module Bootstrap.LLVM.Library
   -- Build validated M2 CodegenFacts (frontend ConstructorFieldFacts SSOT,
   -- post-Optimize exact strict wrapperIds, and remapped ScalarHint side-table)
   -- with zero "$strict$" string-prefix heuristics.
-  buildLibraryCodegenFacts :: Map String ((,) Int Int) ->
-                              [] DataDecl ->
-                              XTerm ->
-                              [] ((,,) String ([] Bool) String) ->
-                              [] ((,,) String String String) ->
-                              IntMap String ->
-                              [] ((,) Int XName) ->
-                              [] ((,) String Int) ->
-                              IntMap Int ->
-                              WW.CodegenFacts;
-  buildLibraryCodegenFacts tags ds checkedTerm strictRows newtypeRows importKeys liveIndexed localKeyIds origins =
+  finishLibraryCodegenFacts :: CF.ConstructorFieldFacts ->
+                               IntMap ((,) String ([] Bool)) ->
+                               IntMap SH.ScalarHint ->
+                               IntMap String ->
+                               [] ((,) Int XName) ->
+                               IntMap Int ->
+                               WW.CodegenFacts;
+  finishLibraryCodegenFacts ctorFacts rawLocalWrappers rawHints importKeys liveIndexed origins =
     let {
-      ctorFacts = CF.fromFrontendMetadata tags strictRows newtypeRows;
       importWrappers =
         foldlStrict
           (\acc ((,) impSlot name) ->
@@ -481,12 +477,27 @@ module Bootstrap.LLVM.Library
              })
           IM.empty
           liveIndexed;
-      rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
       localWrappers = CF.remapWrapperIds origins rawLocalWrappers;
       allWrappers = IM.union importWrappers localWrappers;
-      rawHints = SH.extractCheckedHints ds checkedTerm;
       remappedHints = SH.remapHints origins rawHints
     } in seq ctorFacts (seq allWrappers (seq remappedHints (WW.CodegenFacts ctorFacts allWrappers remappedHints)));
+
+  buildLibraryCodegenFacts :: Map String ((,) Int Int) ->
+                              [] DataDecl ->
+                              XTerm ->
+                              [] ((,,) String ([] Bool) String) ->
+                              [] ((,,) String String String) ->
+                              IntMap String ->
+                              [] ((,) Int XName) ->
+                              [] ((,) String Int) ->
+                              IntMap Int ->
+                              WW.CodegenFacts;
+  buildLibraryCodegenFacts tags ds checkedTerm strictRows newtypeRows importKeys liveIndexed localKeyIds origins =
+    let {
+      ctorFacts = CF.fromFrontendMetadata tags strictRows newtypeRows;
+      rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
+      rawHints = SH.extractCheckedHints ds checkedTerm
+    } in finishLibraryCodegenFacts ctorFacts rawLocalWrappers rawHints importKeys liveIndexed origins;
 
   emitClosedCrateLibraryWithDirect :: Int -> Int -> Bool -> IntMap Build.DirectWorker -> ClosedCrate ->
     Either String ((,,) ([] String) ([] Codegen.DirectWorkerExport) (Set String));
@@ -519,7 +530,16 @@ module Bootstrap.LLVM.Library
       let { prefix = crateSymbol layout;
             exportCount = length paths;
             checkedTerm = Checked.term checked;
-            optPair = Optimize.optimizeCheckedWithOrigins (X.erase checkedTerm);
+            ctorFacts = CF.fromFrontendMetadata tags strictRows newtypeRows;
+            rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
+            rawHints = SH.extractCheckedHints ds checkedTerm;
+            trackedIds = IS.union (IM.keysSet rawHints) (IM.keysSet rawLocalWrappers);
+            optPair =
+              seq ctorFacts
+                (seq rawLocalWrappers
+                   (seq rawHints
+                      (seq trackedIds
+                         (Optimize.optimizeCheckedWithTrackedOrigins trackedIds (X.erase checkedTerm)))));
             optimized = fst optPair;
             origins = snd optPair };
       unwrapped <- if importCount <= 0 then Right optimized else unwrapFactoryWrapper optimized;
@@ -541,8 +561,8 @@ module Bootstrap.LLVM.Library
             plans = crateFamilyPlans tags ds;
             families = crateExhaustiveness ds;
             codegenFacts =
-              buildLibraryCodegenFacts tags ds checkedTerm strictRows newtypeRows
-                importKeys liveIndexed localKeyIds origins };
+              finishLibraryCodegenFacts ctorFacts rawLocalWrappers rawHints
+                importKeys liveIndexed origins };
       (,,,) entry llvm exportedDirect usedDirect <-
         Codegen.generatePreparedProgramWithDirectFamiliesFacts codegenFacts static families prefix exportSlots False S.empty tags plans body;
       Right ((,,) (chunks (concat [crateHeader, llvm, [LLVM.abiDeclaration, LLVM.rootsDeclaration],
@@ -618,14 +638,23 @@ module Bootstrap.LLVM.Library
     (,) imports result <- crateParameters plain body (Checked.typeOf checked);
     validate result;
     let { checkedTerm = Checked.term checked;
-          optPair = Optimize.optimizeCheckedWithOrigins (X.erase checkedTerm);
+          ctorFacts = CF.fromFrontendMetadata tags strictRows newtypeRows;
+          rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
+          rawHints = SH.extractCheckedHints ds checkedTerm;
+          trackedIds = IS.union (IM.keysSet rawHints) (IM.keysSet rawLocalWrappers);
+          optPair =
+            seq ctorFacts
+              (seq rawLocalWrappers
+                 (seq rawHints
+                    (seq trackedIds
+                       (Optimize.optimizeCheckedWithTrackedOrigins trackedIds (X.erase checkedTerm)))));
           optimized = fst optPair;
           origins = snd optPair;
           plans = crateFamilyPlans tags ds;
           families = crateExhaustiveness ds;
           codegenFacts =
-            buildLibraryCodegenFacts tags ds checkedTerm strictRows newtypeRows
-              IM.empty [] localKeyIds origins };
+            finishLibraryCodegenFacts ctorFacts rawLocalWrappers rawHints
+              IM.empty [] origins };
     if all (\arity -> arity == 0) arities then do {
       generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts Build.NoStaticBindings families False S.empty tags plans optimized;
       Right (chunks (concat [crateHeader, snd generated,

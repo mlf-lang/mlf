@@ -436,13 +436,26 @@ demandCounterexampleChecks = do
   check "ReturnCpr: Maybe -> CprSum1"
     "CprSum1 [(\"Just\",73,1),(\"Nothing\",72,0)]" (showReturnCpr (D.wdReturn dRetSum))
 
-  -- Iron Law 1: Public exported ABI v9 entry is excluded by planPrivateUnbox.
+  -- Non-productive cycle guard: a diverging sub-cycle without constructors must reject CPR (CprTop).
+  let cycG = name 301 "cycG"
+      cycProg =
+        T.XELetRec
+          [ (fn, T.XEAbs b (T.XEAbs x
+              (prim T.PIfThenElse [T.XEVar b, ctorApp "Pair" [T.XEVar x, T.XEVar x], T.XEApp (T.XEVar cycG) (T.XEVar x)])))
+          , (cycG, T.XEAbs x (T.XEApp (T.XEVar cycG) (T.XEVar x)))
+          ]
+          (T.XEVar fn)
+      dCyc = lookupDemand fn cycProg D.PureValue CF.emptyFacts IM.empty
+  check "ReturnCpr: non-productive sub-cycle rejected as CprTop"
+    "CprTop" (showReturnCpr (D.wdReturn dCyc))
+
+  -- Iron Law 1: Locked worker (kernelIds U excluded) is excluded by planPrivateUnbox.
   let fsPair = A.analyzeWithDirect IS.empty IS.empty families IM.empty retPairProg
       fPair = M.get O.compareName fn fsPair
-      planPublic = D.planPrivateUnbox (IS.singleton 300) hintsDbl fn fPair dRetPair
+      planLocked = D.planPrivateUnbox (IS.singleton 300) hintsDbl fn fPair dRetPair
       planPrivate = D.planPrivateUnbox IS.empty hintsDbl fn fPair dRetPair
-  check "Iron Law 1: public exported worker excluded from private unbox" True (case planPublic of { Nothing -> True; _ -> False })
-  check "Iron Law 1: private worker gets UnboxPlan with Double param 1" True
+  check "Iron Law 1: locked worker excluded from private unbox" True (case planLocked of { Nothing -> True; _ -> False })
+  check "Iron Law 1: unlocked worker gets UnboxPlan with Double param 1" True
     (case planPrivate of { Just (D.UnboxPlan _ _ [1] _) -> True; _ -> False })
   -- Avoid unused variable warning on e.
   check "sanity" 213 (O.nameId e)
@@ -549,8 +562,15 @@ wrapperIdsAndOptimizeRemapChecks = do
       erased = X.erase xTerm
       optPlain = O.optimizeChecked erased
       (optTracked, origins) = O.optimizeCheckedWithOrigins erased
+      trackedSubset = IS.fromList [500, 504]
+      (optFiltered, filteredOrigins) = O.optimizeCheckedWithTrackedOrigins trackedSubset erased
   check "optimizeCheckedWithOrigins produces bit-identical XErased to optimizeChecked" True
     (X.equalErased optPlain optTracked)
+  check "optimizeCheckedWithTrackedOrigins produces bit-identical XErased to optimizeChecked" True
+    (X.equalErased optPlain optFiltered)
+  check "optimizeCheckedWithTrackedOrigins tracks only requested IDs" True
+    (IM.size filteredOrigins <= IS.size trackedSubset &&
+     all (\origId -> IS.member origId trackedSubset) (IM.elems filteredOrigins))
   let cgFacts =
         Library.buildLibraryCodegenFacts cs [] xTerm
           [ ("StrictPair", [True, False], "Mod:$strict$StrictPair") ]
@@ -559,10 +579,21 @@ wrapperIdsAndOptimizeRemapChecks = do
           []
           [ ("Mod:$strict$StrictPair", 500) ]
           origins
+      cgFactsFiltered =
+        Library.buildLibraryCodegenFacts cs [] xTerm
+          [ ("StrictPair", [True, False], "Mod:$strict$StrictPair") ]
+          []
+          IM.empty
+          []
+          [ ("Mod:$strict$StrictPair", 500) ]
+          filteredOrigins
       -- Verify remapped ScalarHint preserved HintDouble on the post-copyInt binder of x (504).
       hasDoubleHint =
         any (\(_, h) -> SH.eqScalarHint h SH.HintDouble) (IM.toList (WW.cgfScalarHints cgFacts))
+      hasDoubleHintFiltered =
+        any (\(_, h) -> SH.eqScalarHint h SH.HintDouble) (IM.toList (WW.cgfScalarHints cgFactsFiltered))
   check "buildLibraryCodegenFacts preserves remapped Double ScalarHint through copyInt" True hasDoubleHint
+  check "filtered origins preserve remapped Double ScalarHint through copyInt" True hasDoubleHintFiltered
   check "buildLibraryCodegenFacts preserves validated ConstructorFieldFacts" True
     (CF.isFieldStrict (WW.cgfConstructorFacts cgFacts) "StrictPair" 0)
 
@@ -618,18 +649,50 @@ workerWrapperAndCoreDemandChecks = do
       check "private worker wsHasCoreBody" True (WW.wsHasCoreBody spec)
       check "private worker ReturnProd2 LLVM type" "{ ptr, ptr }" (H.unpack (WW.cprLlvmType (WW.wsReturn spec)))
 
-  -- 2. Iron Law 1: Public exported ABI v9 worker MUST stay boxed!
-  let pubPlan =
+  -- 2. Public exported ABI v9 worker WITHOUT internal calls keeps boxed params
+  -- (zero unnecessary wrapper overhead), preserves direct export order, and allows
+  -- on-demand case-driven CPR via private @mlf.result.<id>.
+  let isBoxedParam pl =
+        case pl of
+          WW.ParamBoxedLazy _ _ -> True
+          WW.ParamBoxedStrict _ _ -> True
+          _ -> False
+      pubPlan =
         WW.planWorkerWrapperWithFacts cgFacts cs families IM.empty
           IS.empty (IS.singleton 602) IS.empty (IS.singleton 600) coreBodies fs prog
   case WW.lookupWorkerSpec pubPlan fn of
     Nothing -> fail "expected WorkerSpec for public exported worker"
     Just spec -> do
-      check "ABI v9 public export wsIsPublicExport" True (WW.wsIsPublicExport spec)
-      check "ABI v9 public export isUnboxedWorker == False" False (WW.isUnboxedWorker spec)
-      check "ABI v9 public export return stays ptr" "ptr" (H.unpack (WW.cprLlvmType (WW.wsReturn spec)))
+      check "ABI v9 public export (no internal call) wsIsPublicExport" True (WW.wsIsPublicExport spec)
+      check "ABI v9 public export (no internal call) keeps boxed params" True (all isBoxedParam (WW.wsParams spec))
+      check "ABI v9 public export (no internal call) allows on-demand CPR" True (WW.hasCprReturn spec)
+      check "ABI v9 public export (no internal call) ReturnProd2 LLVM type" "{ ptr, ptr }"
+        (H.unpack (WW.cprLlvmType (WW.wsReturn spec)))
       check "ABI v9 direct export strict order preserves [0]" [0]
         (WW.planDirectExportOrder pubPlan fn (M.get O.compareName fn fs))
+
+  -- 2b. Public exported ABI v9 worker WITH an internal saturated call site gets
+  -- BOTH wsIsPublicExport == True (public @_w_ wrapper stays boxed) AND private
+  -- $w param unboxing + CPR plan!
+  let caller = name 609 "internalCaller"
+      progWithInternalCall =
+        T.XELet fn (T.XEAbs p (T.XEAbs q erasedBody))
+          (T.XELet caller
+            (T.XEAbs a (T.XEApp (T.XEApp (T.XEVar fn) (T.XEVar a)) (T.XEInt 1)))
+            (T.XEVar fn))
+      fsInternal = A.analyzeWithDirect (IS.singleton 602) IS.empty families IM.empty progWithInternalCall
+      pubInternalPlan =
+        WW.planWorkerWrapperWithFacts cgFacts cs families IM.empty
+          IS.empty (IS.singleton 602) IS.empty (IS.singleton 600) coreBodies fsInternal progWithInternalCall
+  case WW.lookupWorkerSpec pubInternalPlan fn of
+    Nothing -> fail "expected WorkerSpec for internally-called public export"
+    Just spec -> do
+      check "internally-called public export wsIsPublicExport" True (WW.wsIsPublicExport spec)
+      check "internally-called public export isUnboxedWorker" True (WW.isUnboxedWorker spec)
+      check "internally-called public export unboxes Pair param" False (all isBoxedParam (WW.wsParams spec))
+      check "internally-called public export hasCprReturn" True (WW.hasCprReturn spec)
+      check "internally-called public export direct order preserves [0]" [0]
+        (WW.planDirectExportOrder pubInternalPlan fn (M.get O.compareName fn fsInternal))
 
   -- 3. Kernel protection: worker in kernelIds stays untouched (boxed).
   let kernPlan =

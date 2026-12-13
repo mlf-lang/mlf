@@ -1231,68 +1231,76 @@ module Bootstrap.LLVM.Demand
       _ -> CprTop
     };
 
-  inferReturnCpr :: Map String ((,) Int Int) -> Map String ((,) Int Int) ->
-                    IntMap SH.ScalarHint -> CF.ConstructorFieldFacts ->
-                    IntMap ((,) String ([] Bool)) -> IntMap Core.CoreExpr ->
-                    Map XName A.WorkerFunction -> XName -> IntSet -> ReturnCpr;
-  inferReturnCpr constructors families hints ctorFacts wrappers coreBodies fs root rootStrictIds =
+  -- Verify every node in a multi-function CPR call graph can reach at least
+  -- one constructor return (guards against non-productive diverging sub-cycles).
+  isProductiveGraph :: Map XName ReturnScan -> Bool;
+  isProductiveGraph graph =
+    if M.size graph <= 1
+    then True
+    else let {
+      initial = M.map (\(ReturnScan c _ _) -> L.not (M.null c)) graph;
+      step cur =
+        M.map
+          (\(ReturnScan c _ calls) ->
+             L.not (M.null c) ||
+             L.any (\callee -> M.findWithDefault O.compareName False callee cur) (S.toList calls))
+          graph;
+      eqBool a b = if a then b else L.not b;
+      solve fuel cur =
+        if fuel <= 0
+        then False
+        else let { next = step cur } in
+          if M.eqMap O.eqName eqBool cur next
+          then L.all L.snd (M.toList next)
+          else solve (fuel - 1) next
+    } in solve (M.size graph + 1) initial;
+
+  inferReturnCpr :: IntMap (Maybe ReturnScan) -> XName -> ReturnCpr;
+  inferReturnCpr scanMap root =
     let {
-      collect remaining budget ctors fields seen =
+      collect remaining budget ctors fields graph =
         case remaining of {
           [] ->
-            if M.null ctors
+            if M.null ctors || L.not (isProductiveGraph graph)
             then CprTop
             else classifyReturnCpr ctors fields;
           (:) name rest ->
-            if S.member O.compareName name seen
-            then collect rest budget ctors fields seen
+            if M.member O.compareName name graph
+            then collect rest budget ctors fields graph
             else if budget <= 0
                  then CprTop
-                 else case M.lookup O.compareName name fs of {
+                 else case IM.lookup (O.nameId name) scanMap of {
                    Nothing -> CprTop;
-                   Just f ->
+                   Just Nothing -> CprTop;
+                   Just (Just scanned@(ReturnScan c flds calls)) ->
                      let {
-                       strictIds =
-                         if O.eqName name root
-                         then rootStrictIds
-                         else IS.fromList (L.map O.nameId (S.toList (A.strict f)));
-                       scanned =
-                         case IM.lookup (O.nameId name) coreBodies of {
-                           Just coreBody ->
-                             scanReturnCprCore constructors families hints ctorFacts wrappers fs IS.empty strictIds coreBody;
-                           Nothing ->
-                             scanReturnCpr constructors families hints ctorFacts wrappers fs strictIds (A.functionBody f)
-                         }
+                       nextCtors = M.union compareString ctors c;
+                       nextFields = M.unionWith compareString mergeFieldCprLists fields flds;
+                       nextGraph = M.insert O.compareName name scanned graph
                      } in
-                     case scanned of {
-                       Nothing -> CprTop;
-                       Just (ReturnScan c flds calls) ->
-                         let {
-                           nextCtors = M.union compareString ctors c;
-                           nextFields = M.unionWith compareString mergeFieldCprLists fields flds
-                         } in
-                         if M.size nextCtors > 2 || L.not (compatibleReturnCtors nextCtors)
-                         then CprTop
-                         else collect (L.append (S.toList calls) rest) (budget - 1)
-                           nextCtors nextFields (S.insert O.compareName name seen)
-                     }
+                     if M.size nextCtors > 2 || L.not (compatibleReturnCtors nextCtors)
+                     then CprTop
+                     else collect (L.append (S.toList calls) rest) (budget - 1)
+                       nextCtors nextFields nextGraph
                  }
         }
-    } in collect ((:) root []) 32 M.empty M.empty S.empty;
+    } in collect ((:) root []) 64 M.empty M.empty M.empty;
 
-  analyzeOneWorkerWithCore :: EvalContext -> IntSet -> Map String ((,) Int Int) ->
-                              Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) ->
-                              CF.ConstructorFieldFacts -> IntMap ((,) String ([] Bool)) ->
-                              IntMap SH.ScalarHint -> IntMap Core.CoreExpr ->
-                              Map XName A.WorkerFunction -> XName -> A.WorkerFunction -> WorkerDemand;
-  analyzeOneWorkerWithCore ctx staticWhnf constructors families direct ctorFacts wrappers hints coreBodies fs name f =
+  data WorkerBase = WorkerBase ([] ArgDemand) ([] XName) Bool IntSet;
+
+  analyzeOneWorkerBase :: EvalContext -> IntSet -> Map String ((,) Int Int) ->
+                          Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) ->
+                          CF.ConstructorFieldFacts -> IntMap ((,) String ([] Bool)) ->
+                          IntMap Core.CoreExpr -> Map XName A.WorkerFunction ->
+                          XName -> A.WorkerFunction -> Maybe WorkerBase;
+  analyzeOneWorkerBase ctx staticWhnf constructors families direct ctorFacts wrappers coreBodies fs name f =
     let {
       body = A.functionBody f
     } in
     -- Fast-skip 0-parameter static data RHSs (mirrors Core.isStaticDataErased
     -- for 10 MiB BuiltinPreludeData without misclassifying \x -> x or \x y -> Pair x y).
     if L.null (A.parameters f) && Core.isStaticDataErased body && L.not (IM.member (O.nameId name) coreBodies)
-    then WorkerDemand [] [] True CprTop
+    then Nothing
     else let {
       rawDemand =
         case IM.lookup (O.nameId name) coreBodies of {
@@ -1318,9 +1326,8 @@ module Bootstrap.LLVM.Demand
                Nothing -> HeadStrict
              };
       rawArgs = L.map classifyParam (A.parameters f);
-      cappedArgs = capRegisterBudget (L.length (A.captures f)) rawArgs;
-      retCpr = inferReturnCpr constructors families hints ctorFacts wrappers coreBodies fs name prefixIds
-    } in WorkerDemand cappedArgs prefix complete retCpr;
+      cappedArgs = capRegisterBudget (L.length (A.captures f)) rawArgs
+    } in Just (WorkerBase cappedArgs prefix complete prefixIds);
 
   -- Top-level M2 Demand analyzer over all workers in a module/crate (XErased-only compatibility entry).
   analyzeWorkerDemands :: EvalContext -> IntSet -> Map String ((,) Int Int) ->
@@ -1331,16 +1338,49 @@ module Bootstrap.LLVM.Demand
     analyzeWorkerDemandsWithCore ctx staticWhnf constructors families direct ctorFacts IM.empty hints IM.empty fs;
 
   -- Full Mini-STG Demand analyzer over join-bearing CoreBodies + exact wrapperIds + XErased workers.
+  -- Memoizes per-worker return CPR scans once in scanMap so mutual recursion traversal
+  -- never re-scans callee ASTs.
   analyzeWorkerDemandsWithCore :: EvalContext -> IntSet -> Map String ((,) Int Int) ->
                                   Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) ->
                                   CF.ConstructorFieldFacts -> IntMap ((,) String ([] Bool)) ->
                                   IntMap SH.ScalarHint -> IntMap Core.CoreExpr ->
                                   Map XName A.WorkerFunction -> Map XName WorkerDemand;
   analyzeWorkerDemandsWithCore ctx staticWhnf constructors families direct ctorFacts wrappers hints coreBodies fs =
+    let {
+      baseMap =
+        M.mapWithKey
+          (\name f ->
+             analyzeOneWorkerBase ctx staticWhnf constructors families direct
+               ctorFacts wrappers coreBodies fs name f)
+          fs;
+      scanMap =
+        L.foldlStrict
+          (\acc ((,) name f) ->
+             let {
+               nid = O.nameId name;
+               scanned =
+                 case M.lookup O.compareName name baseMap of {
+                   Just (Just (WorkerBase _ _ _ prefixIds)) ->
+                     case IM.lookup nid coreBodies of {
+                       Just coreBody ->
+                         scanReturnCprCore constructors families hints ctorFacts wrappers fs IS.empty prefixIds coreBody;
+                       Nothing ->
+                         scanReturnCpr constructors families hints ctorFacts wrappers fs prefixIds (A.functionBody f)
+                     };
+                   _ -> Nothing
+                 };
+               next = IM.insert nid scanned acc
+             } in seq next next)
+          IM.empty
+          (M.toList fs)
+    } in
     M.mapWithKey
-      (\name f ->
-         analyzeOneWorkerWithCore ctx staticWhnf constructors families direct
-           ctorFacts wrappers hints coreBodies fs name f)
+      (\name _ ->
+         case M.lookup O.compareName name baseMap of {
+           Just (Just (WorkerBase cappedArgs prefix complete _)) ->
+             WorkerDemand cappedArgs prefix complete (inferReturnCpr scanMap name);
+           _ -> WorkerDemand [] [] True CprTop
+         })
       fs;
 
   -- Build the exact call-site argument evaluation schedule from wdOrderedPrefix.
@@ -1366,13 +1406,14 @@ module Bootstrap.LLVM.Demand
         }
     } in L.mapMaybe stepFor (wdOrderedPrefix demand);
 
-  -- Iron Law 1: Public exported ABI v9 entry points remain boxed; private $w
-  -- worker plans are emitted only for non-excluded internal workers that
-  -- actually benefit from absence, unboxing, Double scalarization, or 2-reg CPR.
+  -- Iron Law 1: Locked workers (kernelIds U excluded) remain boxed; private $w
+  -- worker plans are emitted for non-locked workers (including exported workers
+  -- with crate-internal call sites, whose public ABI v9 @_w_ wrapper stays boxed)
+  -- that actually benefit from absence, unboxing, Double scalarization, or 2-reg CPR.
   planPrivateUnbox :: IntSet -> IntMap SH.ScalarHint ->
                       XName -> A.WorkerFunction -> WorkerDemand -> Maybe UnboxPlan;
-  planPrivateUnbox publicOnlyIds hints name f demand =
-    if IS.member (O.nameId name) publicOnlyIds
+  planPrivateUnbox lockedIds hints name f demand =
+    if IS.member (O.nameId name) lockedIds
     then Nothing
     else let {
       params = A.parameters f;
