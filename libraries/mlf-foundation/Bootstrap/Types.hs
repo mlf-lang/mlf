@@ -21,11 +21,11 @@ module Bootstrap.Types where {
   indexSlot = V.fromInt;
   data Maybe a = Nothing | Just a;
   data Either e a = Left e | Right a;
-  data Map k v = MapEmpty | MapNode Int k v (Map k v) (Map k v);
+  data Map k v = MapEmpty | MapNode !Int k v (Map k v) (Map k v);
   data Set a = Set (Map a ());
-  data IntMapTree a = IntMapNil | IntMapTip Int a | IntMapBin Int Int (IntMapTree a) (IntMapTree a);
+  data IntMapTree a = IntMapNil | IntMapTip !Int a | IntMapBin !Int !Int (IntMapTree a) (IntMapTree a);
   data IntMap a = IntMap (IntMapTree a);
-  data IntSetTree = IntSetNil | IntSetTip Int Int Int | IntSetBin Int Int IntSetTree IntSetTree;
+  data IntSetTree = IntSetNil | IntSetTip !Int !Int !Int | IntSetBin !Int !Int IntSetTree IntSetTree;
   data IntSet = IntSet IntSetTree;
   data IntTreeRelation = IntTreeABL | IntTreeABR | IntTreeBAL | IntTreeBAR | IntTreeEQL | IntTreeNOM;
   data Kind = Star | KArrow Kind Kind;
@@ -330,7 +330,7 @@ module Bootstrap.Types where {
   data Members = Abstract | AllMembers | Members ([] String);
   data PreludeMode = ImplicitPrelude | NoImplicitPrelude;
   data LinkedModule = LinkedModule SProgram (Map String String) (Map String IntSet) ([] IntSet);
-  data XTyVar = XTyVar Int;
+  data XTyVar = XTyVar !Int;
   data XName = XName Int String;
   data XType =
     XVar XTyVar |

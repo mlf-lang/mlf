@@ -4189,9 +4189,33 @@ module MLF.Tests.SharedFrontend where {
       "data Maybe a = Nothing | Just a\ndata T = T (Maybe !Int)\n1" Parsing "";
     expectPhase "strictness bang in type synonym rejected" ImplicitPrelude M.empty
       "type S = !Int\n1" Parsing "";
-    check "shared-haskell-v1 rejects newtype and strict field bang"
+    check "shared-haskell-v1 rejects newtype, bang operator and nested strict field bang while accepting positional strict fields"
       (reject "newtype N = MkN Int\nmain = 1" &&
-       reject "data S = S !Int\nmain = 1");
+       reject "main = 1 ! 2" &&
+       reject "data M a = M a\ndata S = S (M !Int)\nmain = 1" &&
+       isLeft (P.parseModule "LegacyStrict.emlf" "-- mlf:syntax legacy-emlf-v1\ndata S = S !Int\nmain = 1\n") &&
+       (case parse "data S a = S !Int a\nmain = 1" of {
+         Right m ->
+           case Modules.sourceStrictFields (Modules.sourceFrontendDecls m) of {
+             [(,) ctor bits] -> eqString ctor "S" && eqList SourceEquality.eqBool bits [True, False];
+             _ -> False
+           };
+         Left _ -> False
+       }));
+    do {
+      sharedStrictOk <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "Example.hs"
+        (source "data S a = S !Int a\nmain = case S 42 (panic \"lazy\") of { S n _ -> n }");
+      case sharedStrictOk of {
+        Right compiled -> groundLocalInt "shared-haskell-v1 positional strict field keeps lazy sibling" (C.compiledTerm compiled) 42;
+        Left err -> check ("shared-haskell-v1 positional strict field keeps lazy sibling: " ++ C.prettyError err) False
+      };
+      sharedStrictBang <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "Example.hs"
+        (source "data S a = S !Int a\nmain = case S (panic \"strict\") 42 of { S _ n -> n }");
+      case sharedStrictBang of {
+        Right compiled -> expectTermPanic "shared-haskell-v1 positional strict field forces strict argument" (C.compiledTerm compiled) "strict";
+        Left err -> check ("shared-haskell-v1 positional strict field forces strict argument: " ++ C.prettyError err) False
+      }
+    };
     check "legacy syntax never interprets newtype as mlf-haskell-v1 declaration"
       (case P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nnewtype 1\n" of {
         Right m -> isEmptySourceFrontendDecls (Modules.sourceFrontendDecls m);
