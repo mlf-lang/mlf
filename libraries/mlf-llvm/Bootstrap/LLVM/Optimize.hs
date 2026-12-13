@@ -4,7 +4,6 @@
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.LLVM.Optimize where {
   import MLF.Primitive;
-  import qualified Bootstrap.LLVM.RecursiveArguments as Recursive;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as M;
@@ -309,6 +308,153 @@ module Bootstrap.LLVM.Optimize where {
       result <- copyInt local body;
       freshPure (XErasedAlternative patternNext result)
     };
+  -- Tracked clone identical to copyInt, additionally recording newId -> oldId
+  -- only for binders in tracked (or all binders when trackAll is True) so M2
+  -- side-tables survive copyInt renumbering without retaining all crate IDs.
+  copyIntTracked :: Bool -> IntSet -> IntMap XErased -> Int -> IntMap Int -> XErased ->
+                    (,,) XErased Int (IntMap Int);
+  copyIntTracked trackAll tracked env seed origins expression =
+    let {
+      recordOrigin s oldId o =
+        if trackAll || IS.member oldId tracked
+        then let { next = IM.insert s oldId o } in seq next next
+        else o
+    } in
+    case expression of {
+      XEVar n -> (,,) (IM.findWithDefault expression (nameId n) env) seed origins;
+      XEAbs n b ->
+        let {
+          renamed = XName seed "native";
+          seed1 = L.advanceIdentity seed 1;
+          origins1 = recordOrigin seed (nameId n) origins
+        } in
+        seq seed1
+          (seq origins1
+             (case copyIntTracked trackAll tracked (IM.insert (nameId n) (XEVar renamed) env) seed1 origins1 b of {
+                (,,) body seed2 origins2 -> (,,) (XEAbs renamed body) seed2 origins2
+              }));
+      XEApp f a ->
+        case copyIntTracked trackAll tracked env seed origins f of {
+          (,,) fn seed1 origins1 ->
+            case copyIntTracked trackAll tracked env seed1 origins1 a of {
+              (,,) arg seed2 origins2 -> (,,) (XEApp fn arg) seed2 origins2
+            }
+        };
+      XELet n a b ->
+        let {
+          renamed = XName seed "native";
+          seed1 = L.advanceIdentity seed 1;
+          origins1 = recordOrigin seed (nameId n) origins
+        } in
+        seq seed1
+          (seq origins1
+             (case copyIntTracked trackAll tracked env seed1 origins1 a of {
+                (,,) value seed2 origins2 ->
+                  case copyIntTracked trackAll tracked (IM.insert (nameId n) (XEVar renamed) env) seed2 origins2 b of {
+                    (,,) body seed3 origins3 -> (,,) (XELet renamed value body) seed3 origins3
+                  }
+              }));
+      XELetRec ds b ->
+        let {
+          allocDefs s o rev rows =
+            case rows of {
+              [] -> (,,) (L.reverse rev) s o;
+              (:) ((,) old _) rest ->
+                let {
+                  renamed = XName s "native";
+                  s1 = L.advanceIdentity s 1;
+                  o1 = recordOrigin s (nameId old) o
+                } in seq s1 (seq o1 (allocDefs s1 o1 ((:) renamed rev) rest))
+            };
+          copyDefs local s o rev pairs =
+            case pairs of {
+              [] -> (,,) (L.reverse rev) s o;
+              (:) ((,) renamed ((,) _ rhs)) rest ->
+                case copyIntTracked trackAll tracked local s o rhs of {
+                  (,,) copied s1 o1 -> copyDefs local s1 o1 ((:) ((,) renamed copied) rev) rest
+                }
+            }
+        } in
+        case allocDefs seed origins [] ds of {
+          (,,) names seed1 origins1 ->
+            let {
+              local =
+                L.foldlStrict
+                  (\acc ((,) ((,) old _) renamed) -> IM.insert (nameId old) (XEVar renamed) acc)
+                  env
+                  (L.zip ds names)
+            } in
+            case copyDefs local seed1 origins1 [] (L.zip names ds) of {
+              (,,) bindings seed2 origins2 ->
+                case copyIntTracked trackAll tracked local seed2 origins2 b of {
+                  (,,) body seed3 origins3 -> (,,) (XELetRec bindings body) seed3 origins3
+                }
+            }
+        };
+      XECase a branches ->
+        let {
+          allocNames s o rev rows =
+            case rows of {
+              [] -> (,,) (L.reverse rev) s o;
+              (:) old rest ->
+                let {
+                  renamed = XName s "native";
+                  s1 = L.advanceIdentity s 1;
+                  o1 = recordOrigin s (nameId old) o
+                } in seq s1 (seq o1 (allocNames s1 o1 ((:) renamed rev) rest))
+            };
+          copyAlts s o rev alts =
+            case alts of {
+              [] -> (,,) (L.reverse rev) s o;
+              (:) (XErasedAlternative pattern body) rest ->
+                let { bound = X.patternNames pattern } in
+                case allocNames s o [] bound of {
+                  (,,) names s1 o1 ->
+                    let {
+                      pairs = L.zip bound names;
+                      renaming =
+                        L.foldlStrict (\acc ((,) old renamed) -> IM.insert (nameId old) renamed acc)
+                          IM.empty pairs;
+                      local =
+                        L.foldlStrict (\acc ((,) old renamed) -> IM.insert (nameId old) (XEVar renamed) acc)
+                          env pairs;
+                      patternNext =
+                        case pattern of {
+                          XDefaultPattern name -> XDefaultPattern (renameMaybeInt renaming name);
+                          XConstructorPattern c fields ->
+                            XConstructorPattern c (L.map (renameMaybeInt renaming) fields)
+                        }
+                    } in
+                    case copyIntTracked trackAll tracked local s1 o1 body of {
+                      (,,) res s2 o2 -> copyAlts s2 o2 ((:) (XErasedAlternative patternNext res) rev) rest
+                    }
+                }
+            }
+        } in
+        case copyIntTracked trackAll tracked env seed origins a of {
+          (,,) subject seed1 origins1 ->
+            case copyAlts seed1 origins1 [] branches of {
+              (,,) alternatives seed2 origins2 -> (,,) (XECase subject alternatives) seed2 origins2
+            }
+        };
+      _ -> (,,) expression seed origins
+    };
+  composeOrigins :: IntMap Int -> IntMap Int -> IntMap Int;
+  composeOrigins (IntMap outerTree) innerMap =
+    let {
+      walk acc node =
+        seq acc
+          (case node of {
+            IntMapNil -> acc;
+            IntMapTip finalId midId ->
+              let {
+                origId = IM.findWithDefault midId midId innerMap;
+                next = IM.insert finalId origId acc
+              } in seq next next;
+            IntMapBin _ _ left right ->
+              let { acc1 = walk acc left } in seq acc1 (walk acc1 right)
+          })
+    } in walk IM.empty outerTree;
   renameMaybeInt :: IntMap XName -> Maybe XName -> Maybe XName;
   renameMaybeInt renaming optional =
     case optional of {
@@ -3892,7 +4038,6 @@ module Bootstrap.LLVM.Optimize where {
     _ -> freshPure ((,) [] term)
   };
 
-  compactRecursiveArguments = Recursive.compactRecursiveArguments;
   -- Specialize a private recursive worker entered by one saturated call.
   -- A static function argument stays fixed when every recursive call passes
   -- the formal itself or the same primitive. Any partial application, escape,
@@ -4348,7 +4493,60 @@ module Bootstrap.LLVM.Optimize where {
   -- This extra algebraic pass is for finite checked programs. Its rewrites
   -- introduce no binders and preserve evaluation of the single input value.
   optimizeChecked expression = optimizeAfterFields (foldScopedFieldsInt IM.empty expression);
-  optimizeCheckedTerm term = compactRecursiveArguments (optimizeAfterFields (eraseScopedFieldsInt IM.empty term));
+  -- Identical XErased output to optimizeChecked, plus a filtered newId -> origId
+  -- origin map restricted to trackedIds (or all binders when trackAll is True)
+  -- so M2 side-tables survive copyInt renumbering without retaining all crate IDs.
+  optimizeCheckedOriginsWith :: Bool -> IntSet -> XErased -> (,) XErased (IntMap Int);
+  optimizeCheckedOriginsWith trackAll tracked expression =
+    if L.not trackAll && IS.null tracked
+    then (,) (optimizeChecked expression) IM.empty
+    else let {
+      pre = simplifyIterationsInt IM.empty (simplifyTranslationsInt IM.empty (foldScopedFieldsInt IM.empty expression));
+      live = L.fst (liveDeclarationSpineIds pre);
+      seed0 = L.advanceIdentity 1 (maxIdentity pre)
+    } in
+    case copyIntTracked trackAll tracked IM.empty seed0 IM.empty live of {
+      (,,) unique seed1 origins1 ->
+        let {
+          workAfterUnique =
+            do {
+              clean <- checkedIdentitiesInt IM.empty unique;
+              recursive <- fixedPoints clean;
+              let { arities = constructorArities recursive };
+              lifted <- liftConstructorFieldsFor True arities recursive;
+              (,,) simple cached converged <- stableDeclarationIterationsCached arities 16 IM.empty lifted;
+              beforeSpec <- freshSeed;
+              specialized <- specializeHigherOrder simple;
+              afterSpec <- freshSeed;
+              result <-
+                if converged && beforeSpec == afterSpec
+                then freshPure specialized
+                else do {
+                  (,,) final _ _ <- stableDeclarationIterationsCached arities 16 cached specialized;
+                  freshPure final
+                };
+              scopeSharedCalls False IM.empty result
+            }
+        } in
+        case runFresh workAfterUnique seed1 of {
+          (,) normalized _ ->
+            if L.not trackAll && IM.null origins1
+            then case runFresh (copyInt IM.empty normalized) 0 of {
+              (,) finalTerm _ -> (,) finalTerm IM.empty
+            }
+            else let {
+              tracked2 = if trackAll then IS.empty else IM.keysSet origins1
+            } in
+            case copyIntTracked trackAll tracked2 IM.empty 0 IM.empty normalized of {
+              (,,) finalTerm _ origins2 -> (,) finalTerm (composeOrigins origins2 origins1)
+            }
+        }
+    };
+  optimizeCheckedWithTrackedOrigins :: IntSet -> XErased -> (,) XErased (IntMap Int);
+  optimizeCheckedWithTrackedOrigins tracked = optimizeCheckedOriginsWith False tracked;
+  optimizeCheckedWithOrigins :: XErased -> (,) XErased (IntMap Int);
+  optimizeCheckedWithOrigins = optimizeCheckedOriginsWith True IS.empty;
+  optimizeCheckedTerm term = optimizeAfterFields (eraseScopedFieldsInt IM.empty term);
   optimizeAfterFields expression = optimizeOwnedWith (optimizeLetSharing True (checkedIdentitiesInt IM.empty))
     (simplifyIterationsInt IM.empty (simplifyTranslationsInt IM.empty expression));
   -- A translation evaluates its one Int input once and adds a constant in

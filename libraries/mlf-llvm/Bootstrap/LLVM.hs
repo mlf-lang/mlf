@@ -8,14 +8,18 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Host as Host;
   import qualified Bootstrap.Map as M;
+  import qualified Bootstrap.IntMap as IM;
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.Data as D;
   import qualified Bootstrap.Primitive as P;
   import qualified Bootstrap.X.Checked as Checked;
   import qualified Bootstrap.X.Syntax as X;
   import qualified Bootstrap.LLVM.Codegen as Codegen;
+  import qualified Bootstrap.LLVM.ConstructorFacts as CF;
   import qualified Bootstrap.LLVM.Optimize as Optimize;
+  import qualified Bootstrap.LLVM.ScalarHint as ScalarHint;
   import qualified Bootstrap.LLVM.StrictWrappers as Wrappers;
+  import qualified Bootstrap.LLVM.WorkerWrapper as WW;
   emitLLVM :: XTerm -> Either String String;
   emitLLVM term = emitEntry False term;
   emitLLVMIO :: XTerm -> Either String String;
@@ -60,7 +64,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   -- The constructor remains private: a cached emission query can only prepare
   -- runtime code from an independently checked term, and cannot replace its
   -- erased program while retaining the successful check.
-  data PreparedEntry = PreparedEntry Bool (Map String ((,) Int Int)) ([] ([] String)) XErased;
+  data PreparedEntry = PreparedEntry Bool (Map String ((,) Int Int)) ([] ([] String)) WW.CodegenFacts XErased;
   -- Diagnostic demand, deliberately absent from ordinary emission. Forcing
   -- Right/PreparedEntry alone would charge lazy optimization to LLVM output.
   demandName (XName identity hint) = seq identity (seq (stringLength hint) ());
@@ -91,9 +95,25 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
       (demandList (\(XErasedAlternative pattern body) ->
         seq (demandPattern pattern) (demandErased body)) alternatives)
   };
-  demandPrepared (PreparedEntry execute constructors families term) = seq execute
+  demandScalarHint :: ScalarHint.ScalarHint -> ();
+  demandScalarHint hint =
+    case hint of {
+      ScalarHint.HintInt -> ();
+      ScalarHint.HintBool -> ();
+      ScalarHint.HintDouble -> ();
+      ScalarHint.HintImmCtor -> ();
+      ScalarHint.HintSingleProd ctor arity -> seq (stringLength ctor) (seq arity ())
+    };
+  demandHintMap :: IntMap ScalarHint.ScalarHint -> ();
+  demandHintMap hints =
+    IM.foldlWithKey (\acc k v -> seq acc (seq k (demandScalarHint v))) () hints;
+  demandPrepared (PreparedEntry execute constructors families facts term) = seq execute
     (seq (demandList (\((,) name ((,) tag arity)) ->
-      seq (stringLength name) (seq tag (seq arity ()))) (M.toList constructors)) (seq (demandList (demandList stringLength) families) (demandErased term)));
+      seq (stringLength name) (seq tag (seq arity ()))) (M.toList constructors))
+      (seq (demandList (demandList stringLength) families)
+        (seq (WW.cgfConstructorFacts facts)
+          (seq (WW.cgfStrictWrappers facts)
+            (seq (demandHintMap (WW.cgfScalarHints facts)) (demandErased term))))));
   prepareCheckedProfiled profile requireIO checked =
     Host.phaseValue profile "optimize_ms" (Host.phaseEither demandPrepared)
       (prepareChecked requireIO checked);
@@ -137,20 +157,28 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
              }
          } in
          let {
-           constructors = entryConstructors declarations
+           constructors = entryConstructors declarations;
+           rawHints = ScalarHint.extractCheckedHints declarations term;
+           erased = X.erase term
          } in
-         let {
-           optimized = Optimize.optimizeCheckedTerm term
-         } in
-         let {
-           lowered = Optimize.compactStaticRecursion (Wrappers.optimize declarations constructors optimized)
-         } in
-         Right (PreparedEntry (ioType ty) constructors (entryFamilies declarations) lowered);
+         seq declarations
+           (seq (demandHintMap rawHints)
+              (seq (demandErased erased)
+                 (let {
+                    optPair = Optimize.optimizeCheckedWithTrackedOrigins (IM.keysSet rawHints) erased;
+                    optimized = L.fst optPair;
+                    origins = L.snd optPair;
+                    remappedHints = ScalarHint.remapHints origins rawHints;
+                    codegenFacts = WW.CodegenFacts CF.emptyFacts IM.empty remappedHints;
+                    lowered = Optimize.compactStaticRecursion (Wrappers.optimize declarations constructors optimized)
+                  } in
+                  seq (demandHintMap remappedHints)
+                    (Right (PreparedEntry (ioType ty) constructors (entryFamilies declarations) codegenFacts lowered)))));
   emitPreparedChunks :: PreparedEntry -> Either String ([] String);
-  emitPreparedChunks (PreparedEntry executeIO constructors families lowered) =
+  emitPreparedChunks (PreparedEntry executeIO constructors families codegenFacts lowered) =
     let { plans = Codegen.familyPlans constructors families;
           exhaustiveness = Codegen.familyExhaustiveness families } in
-    case Codegen.generatePreparedProgramWithFamilies exhaustiveness True Set.empty constructors plans lowered of {
+    case Codegen.generatePreparedProgramWithFamiliesFacts codegenFacts exhaustiveness True Set.empty constructors plans lowered of {
       Left error -> Left error;
       Right ((,) entry code) ->
         let {
@@ -293,13 +321,38 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
                        ((:) (constructorKey (entryConstructors declarations))
                           ((:) (runtimePack (L.map D.prettyDeclaration declarations))
                              ((:) (canonicalErasedKey (X.erase (Checked.term checked))) [])))))));
-  preparedKey (PreparedEntry executeIO constructors families lowered) =
+  scalarHintTag :: ScalarHint.ScalarHint -> String;
+  scalarHintTag hint =
+    case hint of {
+      ScalarHint.HintInt -> "i";
+      ScalarHint.HintBool -> "b";
+      ScalarHint.HintDouble -> "d";
+      ScalarHint.HintImmCtor -> "c";
+      ScalarHint.HintSingleProd ctor arity -> "p:" ++ ctor ++ ":" ++ showInt arity
+    };
+  scalarHintsKey :: IntMap ScalarHint.ScalarHint -> String;
+  scalarHintsKey hints =
     runtimePack
-      ((:) "MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-3-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-1-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3"
-         ((:) runtimeAbi
-            ((:) (runtimeBool executeIO)
-               ((:) (constructorKey constructors) ((:) (runtimePack (L.map runtimePack families))
-                  ((:) (canonicalErasedKey lowered) []))))));
+      (L.map
+         (\((,) nid hint) -> runtimePack ((:) (showInt nid) ((:) (scalarHintTag hint) [])))
+         (IM.toList hints));
+  preparedKey (PreparedEntry executeIO constructors families facts lowered) =
+    let {
+      hints = WW.cgfScalarHints facts
+    } in
+    case Optimize.copyIntTracked False (IM.keysSet hints) IM.empty 0 IM.empty lowered of {
+      (,,) normalized _ canonOrigins ->
+        let {
+          canonHints = ScalarHint.remapHints canonOrigins hints
+        } in
+        runtimePack
+          ((:) "MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-3-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-1-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3"
+             ((:) runtimeAbi
+                ((:) (runtimeBool executeIO)
+                   ((:) (constructorKey constructors) ((:) (runtimePack (L.map runtimePack families))
+                      ((:) (scalarHintsKey canonHints)
+                         ((:) (runtimeErased normalized) [])))))))
+    };
   -- A crate links all checked fragments, including declarations outside the
   -- entry's dependency closure. Their bodies are not inputs to its execution.
   -- This projection is used ONLY as a whole-program cache key. The checked
