@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
@@ -28,6 +27,99 @@ FORMAL_LABEL = 'cross-executable formal loading and prepared open-object literal
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def snapshot_objects(old_objects):
+    root = Path(old_objects).resolve(strict=True)
+    entries = {}
+    for path in sorted(root.rglob('*')):
+        if path.is_symlink():
+            raise ValueError('unexpected symlink in producer objects: ' + str(path))
+        if path.is_file():
+            entries[path.relative_to(root).as_posix()] = sha(path)
+    return entries
+
+
+def authenticate_producer_objects(old_objects, object_inputs):
+    """Verify the producer's read-only object/interface directory in place."""
+    if not isinstance(object_inputs, dict) or not object_inputs:
+        raise ValueError('producer omitted object/interface inventory')
+    root = Path(old_objects).resolve(strict=True)
+    snapshot = snapshot_objects(root)
+    ignored = {'objects/Main.o', 'objects/Main.hi'}
+    actual_keys = {'objects/' + rel for rel in snapshot} - ignored
+    expected_keys = set(object_inputs) - ignored
+    if actual_keys != expected_keys:
+        raise ValueError('producer object/interface path set differs from receipt')
+    link_objects = []
+    for rel, digest in snapshot.items():
+        if rel in ('Main.o', 'Main.hi'):
+            continue
+        if digest != object_inputs['objects/' + rel]:
+            raise ValueError('producer object changed: ' + str(root / rel))
+        if rel.endswith('.o'):
+            link_objects.append(root / rel)
+    if not link_objects:
+        raise ValueError('producer has no authenticated linkable objects')
+    return link_objects, snapshot
+
+
+def build_fixture_commands(emlf_command, fixture, out, link_objects):
+    """Compile only SourceChecks.hs into out/objects and link read-only producer objects."""
+    if not emlf_command:
+        raise ValueError('empty emlf command in producer receipt')
+    ghc = emlf_command[0]
+    old_objects = None
+    base_flags = []
+    link_flags = []
+    c_objects = []
+    saw_main = False
+    i = 1
+    while i < len(emlf_command):
+        arg = emlf_command[i]
+        if arg == '--make' or arg.startswith('-j'):
+            i += 1
+        elif arg in ('-odir', '-hidir', '-o'):
+            if i + 1 >= len(emlf_command):
+                raise ValueError('missing value for flag: ' + arg)
+            if arg == '-odir':
+                old_objects = emlf_command[i + 1]
+            i += 2
+        elif arg == '-i' or arg.startswith('-i'):
+            i += 1
+        elif arg.endswith('/host/ghc/app/emlf/Main.hs'):
+            saw_main = True
+            i += 1
+        elif arg.endswith('.o'):
+            c_objects.append(arg)
+            i += 1
+        elif arg.startswith(('-rtsopts', '-with-rtsopts', '-optl')):
+            link_flags.append(arg)
+            i += 1
+        elif arg in ('-package', '-package-env'):
+            if i + 1 >= len(emlf_command):
+                raise ValueError('missing value for flag: ' + arg)
+            base_flags.extend([arg, emlf_command[i + 1]])
+            i += 2
+        else:
+            base_flags.append(arg)
+            i += 1
+    if not old_objects or not saw_main:
+        raise ValueError('unexpected emlf build command layout')
+    objects = out / 'objects'
+    fixture_obj = objects / 'SourceChecks.o'
+    fixture_hi = objects / 'SourceChecks.hi'
+    binary = out / 'source-checks'
+    compile_command = [
+        ghc, '-c', *base_flags, '-i', '-i' + old_objects,
+        '-o', str(fixture_obj), '-ohi', str(fixture_hi), str(fixture),
+    ]
+    link_command = [
+        ghc, *base_flags, *link_flags,
+        str(fixture_obj), *[str(p) for p in link_objects], *c_objects,
+        '-o', str(binary),
+    ]
+    return old_objects, compile_command, link_command
 
 
 def main():
@@ -64,37 +156,27 @@ def main():
     for entry in producer['shared_inputs'].values():
         if sha(entry['path']) != entry['sha256']:
             raise ValueError('producer input changed: ' + entry['path'])
-    command = next(c['argv'] for c in producer['commands'] if '-o' in c['argv'] and
-                   c['argv'][c['argv'].index('-o') + 1].endswith('/bin/emlf')).copy()
+    emlf_command = next(c['argv'] for c in producer['commands'] if '-o' in c['argv'] and
+                        c['argv'][c['argv'].index('-o') + 1].endswith('/bin/emlf')).copy()
     fixture = ROOT / 'tools/performance/crate-query-graph/SourceChecks.hs'
-    command = [str(fixture) if value.endswith('/host/ghc/app/emlf/Main.hs') else value for value in command]
-    command[command.index('-o') + 1] = str(out / 'source-checks')
     objects = out / 'objects'
     objects.mkdir(exist_ok=args.resume_build)
-    old_objects = command[command.index('-odir') + 1]
-    if not args.resume_build:
-        # Reuse only the exact module objects authenticated by the ordinary build.
-        for source in Path(old_objects).rglob('*'):
-            if not source.is_file():
-                continue
-            relative = source.relative_to(old_objects)
-            if str(relative) in ('Main.o', 'Main.hi'):
-                continue
-            if sha(source) != producer['object_inputs']['objects/' + str(relative)]:
-                raise ValueError('producer object changed: ' + str(source))
-            destination = objects / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
-    command[command.index('-odir') + 1] = str(objects)
-    command[command.index('-hidir') + 1] = str(objects)
-    command.insert(command.index('-odir'), '-i' + old_objects)
-    record = dict(complete=False, selected_cases=selected, command=command,
+    old_objects = emlf_command[emlf_command.index('-odir') + 1]
+    link_objects, objects_before = authenticate_producer_objects(old_objects, producer.get('object_inputs'))
+    _, compile_command, link_command = build_fixture_commands(emlf_command, fixture, out, link_objects)
+    record = dict(complete=False, selected_cases=selected, command=link_command,
+                  compile_command=compile_command, link_command=link_command,
+                  producer_objects_readonly_verified=False,
                   producer_receipt_sha256=sha(args.receipt), fixture_sha256=sha(fixture),
                   selector_sha256=sha(ROOT / 'tools/testing/receipt_selection.py'))
     log_path = out / 'checks.log'
     try:
         with (out / 'build.log').open('w') as log:
-            subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
+            subprocess.run(compile_command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
+            subprocess.run(link_command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
+        if snapshot_objects(old_objects) != objects_before:
+            raise ValueError('producer objects modified during build')
+        record['producer_objects_readonly_verified'] = True
         record['binary_sha256'] = sha(out / 'source-checks')
         with log_path.open('w') as log:
             subprocess.run([out / 'source-checks', out / 'cache', *([args.interface.resolve()] if args.interface else [])],
