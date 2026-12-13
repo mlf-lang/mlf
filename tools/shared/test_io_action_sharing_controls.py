@@ -153,11 +153,6 @@ class AdmissionControls(unittest.TestCase):
         self.calls = []
         self.requests = []
         self.mutation = None
-        self.gc = self.root / 'gc'
-        (self.gc / 'lib').mkdir(parents=True)
-        (self.gc / 'include/gc').mkdir(parents=True)
-        (self.gc / 'lib/libgc.a').write_bytes(b'test archive')
-        (self.gc / 'include/gc/gc.h').write_bytes(b'test header')
         self.clang = self.root / 'clang'
         self.clang.write_bytes(b'test clang identity')
 
@@ -197,7 +192,7 @@ class AdmissionControls(unittest.TestCase):
         argv = ['test_io_action_sharing.py', '--build-receipt', str(self.receipt),
                 '--output', str(self.output)]
         if native:
-            argv += ['--gc-prefix', str(self.gc), '--clang', str(self.clang)]
+            argv += ['--native', '--clang', str(self.clang)]
         with patch.object(sys, 'argv', argv), \
              patch.object(gate, 'authenticate_build', side_effect=authentication,
                           return_value=self.metadata), \
@@ -229,7 +224,7 @@ class AdmissionControls(unittest.TestCase):
         self.assertTrue(receipt['complete'])
         self.assertEqual(receipt['native_cases_passed'], [case[0] for case in PROGRAMS])
         self.assertFalse(receipt['native_toolchain_closure_complete'])
-        self.assertIn(str((self.gc / 'lib/libgc.a').resolve()), receipt['external_inputs'])
+        self.assertIn(str(self.clang.resolve()), receipt['external_inputs'])
 
     def test_native_wrong_diagnostic_never_passes(self):
         self.mutation = 'native-diagnostic'
@@ -237,8 +232,8 @@ class AdmissionControls(unittest.TestCase):
             self.invoke(native=True)
         self.assertFalse(json.loads((self.output / 'receipt.json').read_text())['complete'])
 
-    def test_missing_native_archive_never_dispatches_native(self):
-        (self.gc / 'lib/libgc.a').unlink()
+    def test_missing_clang_never_dispatches_native(self):
+        self.clang.unlink()
         with self.assertRaises(FileNotFoundError):
             self.invoke(native=True)
         self.assertNotIn('compile-native-runtime', [label for label, _ in self.calls])
@@ -277,7 +272,7 @@ class AdmissionControls(unittest.TestCase):
         self.assertFalse(json.loads((self.output / 'receipt.json').read_text())['complete'])
 
 
-# Workflow selection, GC preparation, failure propagation and evidence uploads are
+# Workflow selection, failure propagation and evidence uploads are
 # exercised against the parsed workflow in test-native-ci-partition.mjs.
 
 

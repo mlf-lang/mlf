@@ -27,7 +27,6 @@ try {
     New-Item -ItemType Directory -Path "$Output/seed/objects" -Force | Out-Null
     $env:MLF_NATIVE_PREFIX = $NativePrefix
     $env:MLF_CLANG = $Clang
-    $env:MLF_GC_PREFIX = $NativePrefix
     $env:PATH = "$NativePrefix/bin;" + $env:PATH
     $compilerVersion = (& $Clang --version | Out-String)
     $irFlags = @()
@@ -37,7 +36,7 @@ try {
     $null = Invoke-ReleaseCommand $Clang @('-O2','-std=c11','-Wall','-Wextra','-Werror','-municode','-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp',"$root/runtime/mlf_build_runner.c",'-lpsapi','-o',"$Output/seed/bin/mlf-build-runner.exe") "$Output/seed/build-runner.log" $root
     $protocol = Invoke-ReleaseCommand "$Output/seed/bin/mlf-build-runner.exe" @('--protocol-version') "$Output/seed/build-runner-protocol.log" $root
     Assert-Release ($protocol.Trim() -eq '1') 'Unsupported build runner protocol'
-    foreach ($file in @('libgmp-10.dll','libgc-1.dll','libwinpthread-1.dll')) { Copy-Item -LiteralPath "$NativePrefix/bin/$file" -Destination "$Output/seed/bin" }
+    foreach ($file in @('libgmp-10.dll','libwinpthread-1.dll')) { Copy-Item -LiteralPath "$NativePrefix/bin/$file" -Destination "$Output/seed/bin" }
     $libObjects = @{}
     foreach ($lib in $portable['libraries']) {
         $id = $lib['identity']
@@ -55,7 +54,7 @@ try {
         foreach ($libRel in $portable['tools'][$name]['libraries']) {
             $toolLibObjects += $libObjects[$libRel]
         }
-        $arguments = @('-O2','-Wno-override-module','-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp') + @($toolObj) + $toolLibObjects + @("$Output/seed/runtime.o","$NativePrefix/lib/libgc.dll.a","$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm','-Wl,--stack,268435456','-o',"$Output/seed/bin/$name.exe")
+        $arguments = @('-O2','-Wno-override-module','-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp') + @($toolObj) + $toolLibObjects + @("$Output/seed/runtime.o","$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm','-Wl,--stack,268435456','-o',"$Output/seed/bin/$name.exe")
         $null = Invoke-ReleaseCommand $Clang $arguments "$Output/seed/$name-link.log" $root
     }
     Copy-Item -LiteralPath "$Seed/SHA256SUMS" -Destination "$Output/seed/LLVM-SHA256SUMS"

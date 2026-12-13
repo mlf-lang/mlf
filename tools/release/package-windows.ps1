@@ -52,21 +52,20 @@ Assert-Release ($qualification.tests.parity.compiler_sha256 -eq $compilerHash) '
 Assert-Release ($qualification.runner_sha256 -match '^[0-9a-f]{64}$' -and $qualification.tests.resolver.runner_sha256 -eq $qualification.runner_sha256 -and $qualification.tests.integration.runner_sha256 -eq $qualification.runner_sha256 -and $qualification.tests.parity.runner_sha256 -eq $qualification.runner_sha256) 'Package and parity reports identify different compiler test runners'
 Assert-Release ($qualification.tests.runtime.complete -eq $true -and $qualification.tests.runtime.profiles.Count -eq 1 -and $qualification.tests.runtime.profiles.'compact-gc'.passed -eq $true) 'The compact-GC runtime profile is required'
 # Redistributable LGPL dependencies include their notices and exact source.
-foreach ($path in @('licenses/gmp-6.3.0/COPYING','licenses/gmp-6.3.0/COPYING.LESSERv3','licenses/libwinpthread/COPYING','licenses/pkgconf/COPYING','sources/gmp-6.3.0.tar.xz','sources/gc-8.2.12.tar.gz','sources/msys2-package-provenance.json')) {
+foreach ($path in @('licenses/gmp-6.3.0/COPYING','licenses/gmp-6.3.0/COPYING.LESSERv3','licenses/libwinpthread/COPYING','licenses/pkgconf/COPYING','sources/gmp-6.3.0.tar.xz','sources/msys2-package-provenance.json')) {
     Assert-Release (Test-Path -LiteralPath "$NativePrefix/$path" -PathType Leaf) "Missing dependency redistribution material: $path"
 }
 $name = "mlf-$version-windows-x64"
 $bundle = "$Output/$name"
 New-Item -ItemType Directory -Path "$bundle/bin","$bundle/runtime","$bundle/evidence","$bundle/licenses","$bundle/examples" -Force | Out-Null
 Copy-Item -LiteralPath "$Build/bin/emlf.exe","$Build/bin/mlfpkg.exe","$Build/bin/mlf-host.exe","$Build/bin/mlf-build-runner.exe" -Destination "$bundle/bin"
-foreach ($file in @('libgmp-10.dll','libgc-1.dll','libwinpthread-1.dll','pkg-config.exe','libpkgconf-8.dll')) { Copy-Item -LiteralPath "$NativePrefix/bin/$file" -Destination "$bundle/bin" }
+foreach ($file in @('libgmp-10.dll','libwinpthread-1.dll','pkg-config.exe','libpkgconf-8.dll')) { Copy-Item -LiteralPath "$NativePrefix/bin/$file" -Destination "$bundle/bin" }
 Copy-Item -LiteralPath "$NativePrefix/include","$NativePrefix/lib","$NativePrefix/licenses","$NativePrefix/sources" -Destination $bundle -Recurse -Force
 Copy-Item -Path "$root/runtime/*.c","$root/runtime/*.h" -Destination "$bundle/runtime"
 Copy-Item -LiteralPath "$root/VERSION","$root/LICENSE","$root/CHANGELOG.md" -Destination $bundle
 Copy-Item -LiteralPath "$root/docs/windows.md" -Destination "$bundle/Windows-bootstrap.md"
 Copy-Item -LiteralPath "$PSScriptRoot/activate-windows.ps1" -Destination "$bundle/Activate.ps1"
 Copy-Item -LiteralPath "$PSScriptRoot/build-program-windows.ps1" -Destination "$bundle/Build-Program.ps1"
-Copy-Item -LiteralPath "$PSScriptRoot/licenses/BDWGC.txt" -Destination "$bundle/licenses/BDWGC.txt"
 Copy-Item -LiteralPath "$root/runtime/khash.h" -Destination "$bundle/licenses/khash.h"
 [IO.File]::WriteAllText("$bundle/COMMIT",$commit+"`n")
 # Only source inputs are copied, never generated locks, caches or executables.
@@ -88,7 +87,7 @@ The compiler and package manager need no GHC, Cabal, Python, WSL or MSYS shell.
 
 Native compilation additionally requires MinGW-targeting Clang. Select it with
 `./Activate.ps1 -Clang C:/path/to/clang.exe` (dot-source the command), or set
-MLF_CLANG. The release includes GMP, BDWGC, pkg-config, import libraries, headers,
+MLF_CLANG. The release includes GMP, pkg-config, import libraries, headers,
 runtime sources and dependency DLLs. Preserve this directory structure.
 
 Try `mlfpkg --manifest examples/packages/mlf-package.json test`, then

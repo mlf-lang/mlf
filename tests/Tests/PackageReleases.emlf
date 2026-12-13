@@ -102,7 +102,7 @@ githubSetup c = do
  if windows then S.mapM_ (\name -> do
    let input = O.parent runner ++ "/" ++ name
    present <- fileExists input
-   if present then O.copy input (fake ++ "/" ++ name) else ioReturn ()) (O.words "libgmp-10.dll libgc-1.dll libwinpthread-1.dll mlf-host.exe") else ioReturn ()
+   if present then O.copy input (fake ++ "/" ++ name) else ioReturn ()) (O.words "libgmp-10.dll libwinpthread-1.dll mlf-host.exe") else ioReturn ()
  oldPath <- getEnv "PATH"
  setEnv "PATH" (fake ++ (if windows then ";" else ":") ++ oldPath)
  setEnv "MLF_TEST_GH_ASSET" asset

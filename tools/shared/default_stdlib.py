@@ -15,12 +15,12 @@ def configuration(clang='clang'):
     if not executable:
         raise RuntimeError('Clang is required for the standard library installation')
     includes, libraries = [], []
-    for package, stem, static in [('gmp', 'gmp', False), ('bdw-gc', 'gc', True)]:
+    for package, stem, static in [('gmp', 'gmp', False)]:
         try:
             flags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', package], text=True))
             directory = Path(subprocess.check_output(['pkg-config', '--variable=libdir', package], text=True).strip())
         except (FileNotFoundError, subprocess.CalledProcessError) as error:
-            raise RuntimeError('install pkg-config and development packages for GMP/BDWGC, or pass --native-config') from error
+            raise RuntimeError('install pkg-config and development packages for GMP, or pass --native-config') from error
         if not directory.is_absolute():
             raise RuntimeError('pkg-config must identify an absolute library directory')
         for flag in flags:

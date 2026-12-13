@@ -27,7 +27,6 @@ function Get-PinnedDownload([string]$Url,[string]$Name,[string]$Hash) {
 }
 $packages = @(
     @{package='mingw-w64-ucrt-x86_64-gmp-6.3.0-2-any.pkg.tar.zst';sha256='e82a75968a556484a50084578238a84eb60fb93e34986fd6695c537975bd39ea'},
-    @{package='mingw-w64-ucrt-x86_64-gc-8.2.12-1-any.pkg.tar.zst';sha256='68724a16fccaa9481971a988899178514b2d4df8e84c32997270796839d62645'},
     @{package='mingw-w64-ucrt-x86_64-libwinpthread-14.0.0.r426.g4564ee4b5-2-any.pkg.tar.zst';sha256='a02f5e09d666d3be657c78c86fe67c975d04fe33b5211cd5ff1b23a91c118524'},
     @{package='mingw-w64-ucrt-x86_64-pkgconf-1~3.0.9-1-any.pkg.tar.zst';sha256='4ea9bdd77df366333b973771c2ec377e77a4354e60c16a4556af7d849494366f'}
 )
@@ -40,15 +39,12 @@ foreach ($package in $packages) {
 $prefix = "$unpack/ucrt64"
 Copy-Item -LiteralPath "$prefix/bin/pkgconf.exe" -Destination "$prefix/bin/pkg-config.exe"
 New-Item -ItemType Directory -Path "$prefix/lib/pkgconfig","$prefix/licenses/gmp-6.3.0","$prefix/licenses/libwinpthread","$prefix/licenses/pkgconf","$prefix/sources","$Output/material" -Force | Out-Null
-foreach ($entry in @(@('gmp','6.3.0','gmp'),@('bdw-gc','8.2.12','gc'))) {
-    $pc = 'prefix=${pcfiledir}/../..' + "`n" + 'libdir=${prefix}/lib' + "`n" + 'includedir=${prefix}/include' + "`n"
-    $pc += "Name: $($entry[0])`nDescription: MLF native Windows dependency`nVersion: $($entry[1])`n"
-    $pc += 'Libs: -L${libdir} -l' + $entry[2] + "`n" + 'Cflags: -I${includedir}' + "`n"
-    [IO.File]::WriteAllText("$prefix/lib/pkgconfig/$($entry[0]).pc",$pc)
-}
+$gmpPc = 'prefix=${pcfiledir}/../..' + "`n" + 'libdir=${prefix}/lib' + "`n" + 'includedir=${prefix}/include' + "`n"
+$gmpPc += "Name: gmp`nDescription: MLF native Windows dependency`nVersion: 6.3.0`n"
+$gmpPc += 'Libs: -L${libdir} -lgmp' + "`n" + 'Cflags: -I${includedir}' + "`n"
+[IO.File]::WriteAllText("$prefix/lib/pkgconfig/gmp.pc",$gmpPc)
 $gmp = Get-PinnedDownload 'https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz' 'gmp-6.3.0.tar.xz' 'a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898'
-$gc = Get-PinnedDownload 'https://github.com/ivmai/bdwgc/releases/download/v8.2.12/gc-8.2.12.tar.gz' 'gc-8.2.12.tar.gz' '42e5194ad06ab6ffb806c83eb99c03462b495d979cda782f3c72c08af833cd4e'
-Copy-Item -LiteralPath $gmp,$gc -Destination "$prefix/sources"
+Copy-Item -LiteralPath $gmp -Destination "$prefix/sources"
 & $tar -xf $gmp -C "$Output/material" gmp-6.3.0/COPYING gmp-6.3.0/COPYINGv3 gmp-6.3.0/COPYING.LESSERv3
 if ($LASTEXITCODE) { throw 'Cannot extract GMP license notices' }
 Copy-Item -Path "$Output/material/gmp-6.3.0/COPYING*" -Destination "$prefix/licenses/gmp-6.3.0"

@@ -81,7 +81,6 @@ def main():
     parser.add_argument('--build-dir', type=Path, required=True)
     parser.add_argument('--ghc', default='ghc')
     parser.add_argument('--cc', default='cc')
-    parser.add_argument('--gc-prefix', type=Path, default=os.environ.get('MLF_GC_PREFIX'))
     parser.add_argument('--timeout', type=int, default=300)
     args = parser.parse_args()
     out = args.build_dir.resolve()
@@ -138,16 +137,8 @@ def main():
         cc = tool(args.cc)
         binary = out / 'probe'
         if args.suite in {'native', 'native-stack', 'native-unit'}:
-            gc_flags = ['-lgc']
-            if args.gc_prefix:
-                prefix = args.gc_prefix.resolve()
-                library = prefix / 'lib/libgc.a'
-                receipt['tools'][str(library)] = sha(library)
-                for header in (prefix / 'include').rglob('*.h'):
-                    receipt['tools'][str(header)] = sha(header)
-                gc_flags = ['-I' + str(prefix / 'include'), str(library)]
             run([cc, '-O0', '-std=c11', '-D_GNU_SOURCE', '-I' + str(ROOT / 'runtime'), FIXTURES / {'native-stack': 'NativeStack.c', 'native-unit': 'NativeUnit.c', 'native': 'NativeIO.c'}[args.suite],
-                 *gc_flags, '-lgmp', '-lm', '-pthread', '-ldl', '-o', binary], 'compile')
+                 '-lgmp', '-lm', '-pthread', '-ldl', '-o', binary], 'compile')
         else:
             ghc = tool(args.ghc)
             run([ghc, '--numeric-version'], 'ghc-version')

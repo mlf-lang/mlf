@@ -132,7 +132,6 @@ def main():
     parser.add_argument("--compiler", required=True, type=Path)
     parser.add_argument("--manager", required=True, type=Path)
     parser.add_argument("--clang", default="clang")
-    parser.add_argument("--gc-prefix", default=os.environ.get("MLF_GC_PREFIX", ""))
     parser.add_argument("--build-runner", type=Path, default=None)
     args = parser.parse_args()
 
@@ -185,19 +184,15 @@ def main():
         require(dir_slot_res.returncode != 0, "runtime-libs unexpectedly succeeded when runtime-libs.json is a directory")
         require(nested_keep.read_text(encoding="utf-8") == "nested-user-data\n", "directory publication slot user file overwritten")
 
-        # 1c. Concurrent builds targeting the same output directory both succeed cleanly & preserve .probe/.work
-        # Also verify legacy --gc-prefix and MLF_GC_PREFIX are silently ignored without probing BDWGC.
-        cmd = [
-            manager,
-            "--clang",
-            args.clang,
-            "--runtime",
-            runtime_c,
-            "--gc-prefix",
-            work / "nonexistent-legacy-bdwgc",
-            "runtime-libs",
-            libs_dir,
-        ]
+        # 1c. Retired --gc-prefix flag must be rejected by mlfpkg; concurrent builds succeed cleanly
+        # while preserving .probe/.work and ignoring any stale MLF_GC_PREFIX environment variable.
+        retired_gc = run_cmd(
+            [manager, "--clang", args.clang, "--runtime", runtime_c, "--gc-prefix", work / "retired-gc", "runtime-libs", libs_dir],
+            cwd=ROOT,
+            env=base_env,
+        )
+        require(retired_gc.returncode != 0, "retired --gc-prefix flag unexpectedly succeeded")
+        cmd = [manager, "--clang", args.clang, "--runtime", runtime_c, "runtime-libs", libs_dir]
         legacy_env = dict(base_env, MLF_GC_PREFIX=str(work / "nonexistent-legacy-bdwgc"))
         p1 = subprocess.Popen([str(x) for x in cmd], cwd=str(ROOT), env=legacy_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p2 = subprocess.Popen([str(x) for x in cmd], cwd=str(ROOT), env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

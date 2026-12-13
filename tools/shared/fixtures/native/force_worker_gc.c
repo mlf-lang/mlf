@@ -1,5 +1,4 @@
 #include "mlf_runtime.h"
-#include <gc.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -31,9 +30,6 @@ static MlfValue *indirect(MlfValue *value) {
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
-    if (!mlf_gc_is_oldgen_active()) {
-        GC_set_all_interior_pointers(0);
-    }
     const char *mode = argv[1];
     if (strcmp(mode, "null") == 0) { audit_force(NULL); return 2; }
     if (strcmp(mode, "hole") == 0) { audit_force(mlf_hole()); return 2; }

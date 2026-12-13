@@ -38,8 +38,8 @@ case "$group" in
     esac
     ;;
   async-runtime)
-    read -r -a cflags <<< "$(pkg-config --cflags bdw-gc gmp)"
-    read -r -a libs <<< "$(pkg-config --libs bdw-gc gmp)"
+    read -r -a cflags <<< "$(pkg-config --cflags gmp)"
+    read -r -a libs <<< "$(pkg-config --libs gmp)"
     compile runtime.o "${cflags[@]}" -c runtime/mlf_runtime.c
     for name in completion_cell_tests async_completion_primitives; do
       case "$name" in

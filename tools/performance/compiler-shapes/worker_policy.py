@@ -46,7 +46,7 @@ def main():
     args.out.mkdir(exist_ok=True, parents=True)
     runtime = args.out / 'runtime.o'
     def flags(flag):
-        return shlex.split(subprocess.check_output(['pkg-config', flag, 'gmp', 'bdw-gc'], text=True))
+        return shlex.split(subprocess.check_output(['pkg-config', flag, 'gmp'], text=True))
     subprocess.run([args.clang, '-O2', '-std=c11', '-Iruntime', *flags('--cflags'),
                     '-c', 'runtime/mlf_runtime.c', '-o', runtime], check=True)
     report = {'size': args.size, 'iterations': args.iterations, 'samples': args.samples, 'families': {}}

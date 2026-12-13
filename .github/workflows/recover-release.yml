@@ -79,9 +79,8 @@ jobs:
           path: .mlf-build/release-infra
       - name: Native dependencies
         run: |
-          brew install llvm gmp pkg-config bdw-gc
+          brew install llvm gmp pkg-config
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "MLF_GC_PREFIX=$(brew --prefix bdw-gc)" >> "$GITHUB_ENV"
       - name: Download original checked candidates and all primary evidence
         env:
           GH_TOKEN: ${{ github.token }}
@@ -94,7 +93,7 @@ jobs:
             bash .mlf-build/release-infra/tools/release/download-artifact.sh "$QUALIFICATION_RUN" "$name" ".mlf-build/release-input/$name" "$SOURCE_COMMIT"
           done
       - name: Verify all original proofs and smoke-test the relocated SDK
-        run: MLF_RELEASE_SOURCE_ROOT="$GITHUB_WORKSPACE" bash .mlf-build/release-infra/tools/release/package.sh .mlf-build/release-input .mlf-build/release tools/release/licenses/BDWGC.txt
+        run: MLF_RELEASE_SOURCE_ROOT="$GITHUB_WORKSPACE" bash .mlf-build/release-infra/tools/release/package.sh .mlf-build/release-input .mlf-build/release
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: release-macos-arm64

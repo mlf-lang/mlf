@@ -10,7 +10,7 @@ if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-ho
   echo 'Pinned macOS setup requires a disposable GitHub-hosted macos-26 ARM64 runner.' >&2
   exit 1
 fi
-roots=(llvm gmp pkgconf bdw-gc)
+roots=(llvm gmp pkgconf)
 case "${1:-qualification}" in
   qualification) ;;
   benchmarks) roots+=(lld pcre2) ;;
@@ -89,5 +89,4 @@ brew info --json=v2 --formula "${closure[@]}" > "$output/installed.json"
 printf '%s\n' "$MLF_HOMEBREW_CORE_COMMIT" > "$output/homebrew-core-commit"
 # The shared-candidate importer still checks every actual native input byte.
 printf '%s/bin\n' "$(brew --prefix llvm)" >> "${GITHUB_PATH:?}"
-printf 'MLF_GC_PREFIX=%s\n' "$(brew --prefix bdw-gc)" >> "$GITHUB_ENV"
 printf 'Pinned macOS native dependencies installed from Homebrew core %s.\n' "$MLF_HOMEBREW_CORE_COMMIT"

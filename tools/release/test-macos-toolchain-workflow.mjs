@@ -62,8 +62,8 @@ brew() {
 `};
   const dependencyCalls=successfulCalls(dependencies.run,dependencyOptions);
   assert.deepEqual(dependencyCalls.map(call=>call.argv),[
-    ['brew','install','llvm@19','gmp','pkg-config','bdw-gc','jq'],
-    ['brew','--prefix','llvm@19'],['brew','--prefix','bdw-gc'],
+    ['brew','install','llvm@19','gmp','pkg-config','jq'],
+    ['brew','--prefix','llvm@19'],
   ]);
   requireFailurePropagation(dependencies.run,dependencyOptions,[dependencyCalls[0]]);
   const wrongArchitecture=shellCalls(dependencies.run,{...dependencyOptions,

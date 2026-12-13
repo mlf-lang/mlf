@@ -53,7 +53,7 @@ case "$1" in
      echo stale-image-dependency; exit 0
    fi
    case "$*" in
-    'deps --os=tahoe --arch=arm --formula --union --topological llvm gmp pkgconf bdw-gc'|'deps --os=tahoe --arch=arm --formula --union --topological llvm gmp pkgconf bdw-gc lld pcre2') ;;
+    'deps --os=tahoe --arch=arm --formula --union --topological llvm gmp pkgconf'|'deps --os=tahoe --arch=arm --formula --union --topological llvm gmp pkgconf lld pcre2') ;;
     *) exit 89 ;;
    esac
    printf '%s\n' zstd z3 "${MOCK_EXTRA_DEP:-zstd}" ;;
@@ -92,8 +92,8 @@ run_case() {
   local case_id=$1 label=$2 expected=$3; shift 3
   release_begin "release/macos-dependencies/$case_id"
   count=$((count + 1))
-  local repetitions=1 profile=qualification roots="llvm gmp pkgconf bdw-gc" installed=6
-  if [ "${1:-}" = benchmarks ]; then profile=benchmarks; roots="$roots lld pcre2"; installed=8; shift; fi
+  local repetitions=1 profile=qualification roots="llvm gmp pkgconf" installed=5
+  if [ "${1:-}" = benchmarks ]; then profile=benchmarks; roots="$roots lld pcre2"; installed=7; shift; fi
   if [ "${1:-}" = repeat ]; then repetitions=2; shift; fi
   local work="$scratch/case-$count"
   cp -R "$scratch/template" "$work"

@@ -203,10 +203,9 @@ jobs:
           if [ "$PLATFORM" = macos-arm64 ]; then
             tools/release/setup-macos.sh
             echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-            echo "MLF_GC_PREFIX=$(brew --prefix bdw-gc)" >> "$GITHUB_ENV"
           else
             sudo apt-get update
-            sudo apt-get install -y clang llvm libgmp-dev libgc-dev pkg-config jq
+            sudo apt-get install -y clang llvm libgmp-dev pkg-config jq
             llvm_bin=$(llvm-config --bindir)
             test -x "$llvm_bin/clang"
             test -x "$llvm_bin/llvm-profdata"
@@ -269,10 +268,9 @@ jobs:
           if [ "$PLATFORM" = macos-arm64 ]; then
             tools/release/setup-macos.sh
             echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-            echo "MLF_GC_PREFIX=$(brew --prefix bdw-gc)" >> "$GITHUB_ENV"
           else
             sudo apt-get update
-            sudo apt-get install -y clang llvm libgmp-dev libgc-dev pkg-config jq
+            sudo apt-get install -y clang llvm libgmp-dev pkg-config jq
             llvm_bin=$(llvm-config --bindir)
             test -x "$llvm_bin/clang"
             test -x "$llvm_bin/llvm-profdata"
@@ -470,10 +468,9 @@ jobs:
           if [ "$PLATFORM" = macos-arm64 ]; then
             tools/release/setup-macos.sh
             echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-            echo "MLF_GC_PREFIX=$(brew --prefix bdw-gc)" >> "$GITHUB_ENV"
           else
             sudo apt-get update
-            sudo apt-get install -y clang llvm libgmp-dev libgc-dev pkg-config jq
+            sudo apt-get install -y clang llvm libgmp-dev pkg-config jq
             llvm_bin=$(llvm-config --bindir)
             test -x "$llvm_bin/clang"
             test -x "$llvm_bin/llvm-profdata"
@@ -491,7 +488,7 @@ jobs:
           done
       - name: Verify six groups and test the relocated installation
         run: |
-          tools/release/package.sh .mlf-build/release-input .mlf-build/release tools/release/licenses/BDWGC.txt
+          tools/release/package.sh .mlf-build/release-input .mlf-build/release
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-macos-arm64
@@ -529,10 +526,9 @@ jobs:
           if [ "$PLATFORM" = macos-arm64 ]; then
             tools/release/setup-macos.sh
             echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-            echo "MLF_GC_PREFIX=$(brew --prefix bdw-gc)" >> "$GITHUB_ENV"
           else
             sudo apt-get update
-            sudo apt-get install -y clang llvm libgmp-dev libgc-dev pkg-config jq
+            sudo apt-get install -y clang llvm libgmp-dev pkg-config jq
             llvm_bin=$(llvm-config --bindir)
             test -x "$llvm_bin/clang"
             test -x "$llvm_bin/llvm-profdata"
@@ -550,7 +546,7 @@ jobs:
           done
       - name: Verify six groups and test the relocated installation
         run: |
-          tools/release/package.sh .mlf-build/release-input .mlf-build/release tools/release/licenses/BDWGC.txt
+          tools/release/package.sh .mlf-build/release-input .mlf-build/release
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-linux-x64

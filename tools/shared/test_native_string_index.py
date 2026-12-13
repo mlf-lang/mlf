@@ -156,7 +156,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', required=True)
     parser.add_argument('--clang', default='clang')
-    parser.add_argument('--gc-prefix', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     output = args.output.resolve()
@@ -167,7 +166,7 @@ def main():
               'full_corpus_qualification': False, 'performance_assertions': False,
               'compiler_source_provenance_authenticated': False,
               'native_toolchain_closure_complete': False,
-              'native_provenance_scope': 'selected compiler/Clang, source/header closure, static BDWGC and GMP pkg-config flags; system libraries are not fully pinned',
+              'native_provenance_scope': 'selected compiler/Clang, source/header closure and GMP pkg-config flags; system libraries are not fully pinned',
               'commands': [], 'inputs': {}, 'artifacts': {}, 'cases': [], 'shape_checks': {}}
 
     def save():
@@ -183,11 +182,8 @@ def main():
     save()
     try:
         compiler, clang, pkg_config = resolve_tool(args.compiler), resolve_tool(args.clang), resolve_tool('pkg-config')
-        gc = args.gc_prefix.resolve(strict=True)
-        gc_archive = gc / 'lib/libgc.a'
-        require(gc_archive.is_file(), 'BDWGC prefix must contain lib/libgc.a')
         source_paths = local_c_closure((ROOT / 'runtime/mlf_runtime.c').resolve())
-        inputs = [compiler, clang, pkg_config, gc_archive, *sorted((gc / 'include').rglob('*.h')),
+        inputs = [compiler, clang, pkg_config,
                   *source_paths, Path(__file__).resolve(), ROOT / 'tools/shared/test_direct.py',
                   Path(sys.executable).resolve()]
         record['inputs'] = {str(path): sha(path) for path in inputs}
@@ -223,14 +219,14 @@ def main():
         for optimization in ['0', '2']:
             runtime = output / ('runtime-O' + optimization + '.o')
             runner.run('runtime-O' + optimization, [clang, '-O' + optimization, '-std=c11', *cflags,
-                       '-I' + str(gc / 'include'), '-I' + str(source_dir / 'runtime'),
+                       '-I' + str(source_dir / 'runtime'),
                        '-c', source_dir / 'runtime/mlf_runtime.c', '-o', runtime], timeout=120)
             record['artifacts'][str(runtime)] = sha(runtime)
             for label, (_, _, executions) in FIXTURES.items():
                 binary = output / (label + '-O' + optimization)
                 runner.run('link-' + label + '-O' + optimization,
                            [clang, '-O' + optimization, '-Wno-override-module', programs[label],
-                            runtime, gc_archive, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
+                            runtime, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
                 record['artifacts'][str(binary)] = sha(binary)
                 for name, arguments, expected, diagnostic in executions:
                     execution = label + '/' + name + '/O' + optimization

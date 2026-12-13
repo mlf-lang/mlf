@@ -36,13 +36,13 @@ Write-ReleaseJson $reportPath $report
 $suite = 'windows-release-qualification'
 $testCase = 'release/windows/build-runner-protocol'
 $saved = @{}
-$variables = @('PATH','TEMP','TMP','CC','MLF_COMPILER','MLF_PACKAGE_MANAGER','MLF_NATIVE_PREFIX','MLF_GC_PREFIX','MLF_WINDOWS_HOST','MLF_CLANG','MLF_BUILD_RUNNER','MLF_BUILD_REPORT')
+$variables = @('PATH','TEMP','TMP','CC','MLF_COMPILER','MLF_PACKAGE_MANAGER','MLF_NATIVE_PREFIX','MLF_WINDOWS_HOST','MLF_CLANG','MLF_BUILD_RUNNER','MLF_BUILD_REPORT')
 foreach ($name in $variables) { $saved[$name] = [Environment]::GetEnvironmentVariable($name,'Process') }
 try {
     $env:PATH = "$Stage2/bin;$NativePrefix/bin;$(Split-Path $Clang);" + $env:PATH
     $env:TEMP = "$Output/temp"; $env:TMP = $env:TEMP
     $env:MLF_COMPILER = $compiler; $env:MLF_PACKAGE_MANAGER = $manager
-    $env:MLF_NATIVE_PREFIX = $NativePrefix; $env:MLF_GC_PREFIX = $NativePrefix
+    $env:MLF_NATIVE_PREFIX = $NativePrefix
     $env:MLF_WINDOWS_HOST = $helper; $env:MLF_CLANG = $Clang
     $env:MLF_BUILD_RUNNER = $buildRunner; $env:MLF_BUILD_REPORT = $null
     $env:CC = $Clang
@@ -151,11 +151,11 @@ try {
         $relative = [IO.Path]::GetRelativePath($NativePrefix,$path.FullName).Replace('\','/')
         $report.dependencies[$relative] = Get-ReleaseHash $path.FullName
     }
-    foreach ($name in @('libgmp-10.dll','libgc-1.dll','libwinpthread-1.dll','pkg-config.exe','libpkgconf-8.dll')) {
+    foreach ($name in @('libgmp-10.dll','libwinpthread-1.dll','pkg-config.exe','libpkgconf-8.dll')) {
         $report.dependencies["bin/$name"] = Get-ReleaseHash "$NativePrefix/bin/$name"
     }
     $imports = [ordered]@{}
-    foreach ($file in @($compiler,$manager,$helper,$buildRunner,$runner,"$NativePrefix/bin/pkg-config.exe","$NativePrefix/bin/libgmp-10.dll","$NativePrefix/bin/libgc-1.dll","$NativePrefix/bin/libwinpthread-1.dll","$NativePrefix/bin/libpkgconf-8.dll")) {
+    foreach ($file in @($compiler,$manager,$helper,$buildRunner,$runner,"$NativePrefix/bin/pkg-config.exe","$NativePrefix/bin/libgmp-10.dll","$NativePrefix/bin/libwinpthread-1.dll","$NativePrefix/bin/libpkgconf-8.dll")) {
         $imports[[IO.Path]::GetFileName($file)] = Get-PeImports $file
     }
     Write-ReleaseJson "$Output/pe-imports.json" $imports

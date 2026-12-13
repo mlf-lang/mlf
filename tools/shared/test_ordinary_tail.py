@@ -563,7 +563,6 @@ def main():
     parser.add_argument('--compiler', required=True)
     parser.add_argument('--producer-receipt', type=Path)
     parser.add_argument('--clang', default='clang')
-    parser.add_argument('--gc-prefix', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
     output = args.output.resolve()
@@ -584,13 +583,11 @@ def main():
     try:
         compiler = resolve_tool(args.compiler)
         clang, pkg = resolve_tool(args.clang), resolve_tool('pkg-config')
-        gc = args.gc_prefix.resolve(strict=True)
-        archive = gc / 'lib/libgc.a'
         sources = local_c_closure((ROOT / 'runtime/mlf_runtime.c').resolve())
-        inputs = [compiler, clang, pkg, archive, FIXTURE, PADDED, CONTINUATION, JOIN_POINTS, MULTI_STACK, CAPTURED_STEP, GC_DRIVER, FORCE_DRIVER, Path(__file__).resolve(),
+        inputs = [compiler, clang, pkg, FIXTURE, PADDED, CONTINUATION, JOIN_POINTS, MULTI_STACK, CAPTURED_STEP, GC_DRIVER, FORCE_DRIVER, Path(__file__).resolve(),
                   ROOT / 'tools/shared/test_direct.py',
                   ROOT / 'tools/shared/test_native_string_index.py',
-                  *sources, *sorted((gc / 'include').rglob('*.h'))]
+                  *sources]
         if args.producer_receipt:
             receipt = args.producer_receipt.resolve(strict=True)
             authenticate_build(receipt, compiler.parent)
@@ -622,7 +619,7 @@ define ptr @audit_force(ptr %operand) {
 }
 """)
         runtime = output / 'runtime.o'
-        runner.run('runtime', [clang, '-O2', '-std=c11', '-I' + str(gc / 'include'),
+        runner.run('runtime', [clang, '-O2', '-std=c11',
                    *cflags, '-c', ROOT / 'runtime/mlf_runtime.c', '-o', runtime], timeout=120)
         padded = output / 'mixed-gc.ll'
         mixed = runner.run('emit-padded', [compiler, '--no-prelude', '--emit-llvm-gc', PADDED],
@@ -655,13 +652,13 @@ define ptr @audit_force(ptr %operand) {
         for level in ['0', '2']:
             binary = output / ('native-O' + level)
             runner.run('link-O' + level, [clang, '-O' + level, '-Wno-override-module',
-                       llvm, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
+                       llvm, runtime, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
             for name, arguments, expected in cases():
                 runner.run(name + '-O' + level, [binary, *arguments], expected=expected, timeout=120)
                 record['cases'].append(name + '-O' + level)
             continuation = output / ('continuation-O' + level)
             runner.run('link-continuation-O' + level, [clang, '-O' + level, '-Wno-override-module',
-                       continuation_ir, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl',
+                       continuation_ir, runtime, *libraries, '-lm', '-lpthread', '-ldl',
                        '-o', continuation], timeout=120)
             for mode in ('first', 'again'):
                 for count, stop, expected in [(0, 0, 701), (100000, 0, 701), (100000, 123, -123)]:
@@ -672,7 +669,7 @@ define ptr @audit_force(ptr %operand) {
             record['artifacts'][str(continuation)] = sha(continuation)
             join_points = output / ('join-points-O' + level)
             runner.run('link-join-points-O' + level, [clang, '-O' + level, '-Wno-override-module',
-                       join_points_ir, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl',
+                       join_points_ir, runtime, *libraries, '-lm', '-lpthread', '-ldl',
                        '-o', join_points], timeout=120)
             depth = 262144
             join_checks = [
@@ -724,7 +721,7 @@ define ptr @audit_force(ptr %operand) {
             record['artifacts'][str(join_points)] = sha(join_points)
             multi_binary = output / ('multi-demand-O' + level)
             runner.run('link-multi-demand-O' + level, [clang, '-O' + level, '-Wno-override-module',
-                       multi_ir, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl',
+                       multi_ir, runtime, *libraries, '-lm', '-lpthread', '-ldl',
                        '-o', multi_binary], timeout=120)
             for kind, cap, expected in [('zero', 0, 100000 * 100002), ('one', 7, 100000 * 100009)]:
                 for mode in ('partial', 'saturated'):
@@ -736,7 +733,7 @@ define ptr @audit_force(ptr %operand) {
             record['artifacts'][str(multi_binary)] = sha(multi_binary)
             gc_binary = output / ('gc-O' + level)
             runner.run('link-gc-O' + level, [clang, '-O' + level, '-Wno-override-module',
-                       '-I' + str(gc / 'include'), gc_llvm, GC_DRIVER, runtime, archive,
+                       gc_llvm, GC_DRIVER, runtime,
                        *libraries, '-lm', '-lpthread', '-ldl', '-o', gc_binary], timeout=120)
             result = runner.run('collect-O' + level, [gc_binary, 'gc', '65536', '17'],
                                 timeout=120, overrides={'MLF_NURSERY': '0',
@@ -753,7 +750,7 @@ define ptr @audit_force(ptr %operand) {
                                        'interior_pointers': False})
             mixed_binary = output / ('mixed-O' + level)
             runner.run('link-mixed-O' + level, [clang, '-O' + level, '-Wno-override-module',
-                       '-I' + str(gc / 'include'), padded, GC_DRIVER, runtime, archive,
+                       padded, GC_DRIVER, runtime,
                        *libraries, '-lm', '-lpthread', '-ldl', '-o', mixed_binary], timeout=120)
             for steps, expected in [('65536', '11'), ('65537', '13')]:
                 name = 'mixed-' + steps + '-O' + level
@@ -773,13 +770,13 @@ define ptr @audit_force(ptr %operand) {
             record['artifacts'][str(mixed_binary)] = sha(mixed_binary)
             divergent_binary = output / ('nonreturning-O' + level)
             runner.run('link-nonreturning-O' + level, [clang, '-O' + level, '-Wno-override-module',
-                       divergent, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl',
+                       divergent, runtime, *libraries, '-lm', '-lpthread', '-ldl',
                        '-o', divergent_binary], timeout=120)
             observe_nonreturning(runner, divergent_binary)
             force_binary = output / ('force-O' + level)
             runner.run('link-force-O' + level, [clang, '-O' + level, '-Wno-override-module',
-                       '-I' + str(ROOT / 'runtime'), '-I' + str(gc / 'include'), force_llvm,
-                       FORCE_DRIVER, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl',
+                       '-I' + str(ROOT / 'runtime'), force_llvm,
+                       FORCE_DRIVER, runtime, *libraries, '-lm', '-lpthread', '-ldl',
                        '-o', force_binary], timeout=120)
             failures = [('null', b'Runtime: missing runtime value\n'),
                         ('hole', b'Runtime: cyclic evaluation of a recursive binding\n'),

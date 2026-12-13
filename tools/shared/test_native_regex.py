@@ -93,7 +93,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', required=True)
     parser.add_argument('--clang', default='clang')
-    parser.add_argument('--gc-prefix', type=Path, required=True)
     parser.add_argument('--candidate-regex', type=Path,
                         help='Use alternate Regex.hs source only in the isolated test snapshot')
     parser.add_argument('--output', type=Path, required=True)
@@ -106,7 +105,7 @@ def main():
               'full_corpus_qualification': False, 'performance_assertions': False,
               'compiler_source_provenance_authenticated': False,
               'native_toolchain_closure_complete': False,
-              'native_provenance_scope': 'selected compiler/Clang, foundation/runtime source closure, static BDWGC and GMP pkg-config flags; system libraries are not fully pinned',
+              'native_provenance_scope': 'selected compiler/Clang, foundation/runtime source closure and GMP pkg-config flags; system libraries are not fully pinned',
               'commands': [], 'inputs': {}, 'artifacts': {}, 'cases': []}
 
     def save():
@@ -122,9 +121,6 @@ def main():
     save()
     try:
         compiler, clang, pkg_config = tool(args.compiler), tool(args.clang), tool('pkg-config')
-        gc = args.gc_prefix.resolve(strict=True)
-        archive = gc / 'lib/libgc.a'
-        require(archive.is_file(), 'BDWGC prefix must contain lib/libgc.a')
         production_regex = ROOT / 'libraries/mlf-foundation/Bootstrap/Regex.hs'
         selected_regex = (args.candidate_regex or production_regex).resolve(strict=True)
         require(selected_regex.is_file(), 'candidate Regex source must be a file')
@@ -140,7 +136,7 @@ def main():
                    *sorted((ROOT / 'libraries/mlf-foundation/Bootstrap').glob('*.hs')),
                    *[FIXTURES / (name + '.emlf') for name in PROGRAM_CASES]]
         record['inputs'] = {str(path): sha(path) for path in
-            [compiler, clang, pkg_config, archive, *sorted((gc / 'include').rglob('*.h')),
+            [compiler, clang, pkg_config,
              *sources, selected_regex, Path(__file__).resolve(), ROOT / 'tools/shared/test_direct.py',
              Path(sys.executable).resolve()]}
         require(record['inputs'][str(selected_regex)] == selected_digest,
@@ -173,14 +169,14 @@ def main():
         for optimization in ['0', '2']:
             runtime = output / ('runtime-O' + optimization + '.o')
             runner.run('runtime-O' + optimization,
-                [clang, '-O' + optimization, '-std=c11', *cflags, '-I' + str(gc / 'include'),
+                [clang, '-O' + optimization, '-std=c11', *cflags,
                  '-c', snapshot / 'runtime/mlf_runtime.c', '-o', runtime], timeout=120)
             record['artifacts'][str(runtime)] = sha(runtime)
             for name, llvm in programs.items():
                 binary = output / (name + '-O' + optimization)
                 runner.run('link-' + name + '-O' + optimization,
                     [clang, '-O' + optimization, '-Wno-override-module', llvm, runtime,
-                     archive, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
+                     *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
                 record['artifacts'][str(binary)] = sha(binary)
                 for label, expected, diagnostic in PROGRAM_CASES[name]:
                     execution = name + '/' + label + '/O' + optimization

@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Package,[Parameter(Mandatory)][string]$Clang,[Parameter(Mandatory)][string]$Output)
 $ErrorActionPreference = 'Stop'
@@ -13,7 +13,7 @@ Copy-Item -LiteralPath "$Package/bin","$Package/include","$Package/lib","$Packag
 $suite = 'sdk-smoke-windows'
 $testCase = 'sdk/windows/relocated-activation'
 $saved = @{}
-$variables = @('PATH','MLF_COMPILER','MLF_PACKAGE_MANAGER','MLF_NATIVE_PREFIX','MLF_GC_PREFIX','MLF_WINDOWS_HOST','MLF_CLANG','MLF_BUILD_RUNNER','MLF_BUILD_REPORT')
+$variables = @('PATH','MLF_COMPILER','MLF_PACKAGE_MANAGER','MLF_NATIVE_PREFIX','MLF_WINDOWS_HOST','MLF_CLANG','MLF_BUILD_RUNNER','MLF_BUILD_REPORT')
 foreach ($name in $variables) { $saved[$name] = [Environment]::GetEnvironmentVariable($name,'Process') }
 try {
     # The extracted SDK must discover itself without checkout/environment paths.

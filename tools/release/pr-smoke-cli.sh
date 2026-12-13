@@ -114,9 +114,9 @@ for name in monomorphic-mismatch invalid-universal-annotation; do
 done
 
 # Build and reuse the checkout runtime, with the same compact collector ABI as
-# the emitted LLVM. pkg-config supplies the installed GMP/BDWGC toolchain flags.
-pkg_cflags=$(pkg-config --cflags gmp bdw-gc)
-pkg_libs=$(pkg-config --libs gmp bdw-gc)
+# the emitted LLVM. pkg-config supplies the installed GMP toolchain flags.
+pkg_cflags=$(pkg-config --cflags gmp)
+pkg_libs=$(pkg-config --libs gmp)
 read -r -a cflags <<< "$pkg_cflags"
 read -r -a libs <<< "$pkg_libs"
 success runtime /dev/null "$clang" -O2 -std=c11 -Wall -Wextra -Werror \

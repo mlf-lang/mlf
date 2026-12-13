@@ -81,8 +81,7 @@ class DirectPlan(unittest.TestCase):
         self.native = dict(identity='MLF/shared-haskell-v1 native-MLF', source_commit='a' * 40,
                            hosted_compiler=str(hosted), cpu_pinned=cpu,
                            tools={'emlf': {'path': str(seed), 'sha256': digest}},
-                           input_sha256={str(seed): digest}, clang=self.setup['clang'],
-                           gc_prefix=str(root))
+                           input_sha256={str(seed): digest}, clang=self.setup['clang'])
         _, plan, cli, _, _ = benchmark.load_repo_modules()
         self.args = dict(commit_sha='a' * 40, producer=root, setup=self.setup,
                          workload={'entry': 'Main', 'module_count': 1},

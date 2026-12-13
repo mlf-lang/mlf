@@ -1,5 +1,4 @@
 #include "mlf_runtime.h"
-#include <gc/gc.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -17,7 +16,7 @@ extern MlfValue *mlf_crate_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 #define get_export mlf_crate_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_get
 
 /* The emitted static pointer array is separately checked by the harness.
- * This pressure test additionally exercises the actual BDWGC-linked image. */
+ * This pressure test additionally exercises the actual native runtime image. */
 __attribute__((noinline)) static void initialize(void) {
     for (uint64_t i = 0; i < EXPORT_COUNT; ++i)
         if (get_export(i) != get_export(i)) _exit(20);
@@ -25,17 +24,10 @@ __attribute__((noinline)) static void initialize(void) {
 __attribute__((noinline)) static void pressure(void) {
     volatile uintptr_t scrub[32768];
     for (size_t i = 0; i < 32768; ++i) scrub[i] = i;
-    if (mlf_gc_is_oldgen_active()) {
-        char buf[1024];
-        memset(buf, 'p', sizeof buf);
-        for (size_t i = 0; i < 4096; ++i) {
-            (void)mlf_string(buf, sizeof buf);
-        }
-    } else {
-        for (size_t i = 0; i < 4096; ++i) {
-            void *allocation = GC_malloc(1024);
-            memset(allocation, 0, 1024);
-        }
+    char buf[1024];
+    memset(buf, 'p', sizeof buf);
+    for (size_t i = 0; i < 4096; ++i) {
+        (void)mlf_string(buf, sizeof buf);
     }
     mlf_gc_collect();
     if (scrub[32767] != 32767) _exit(21);

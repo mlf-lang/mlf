@@ -132,9 +132,8 @@ class StageControls(unittest.TestCase):
         self.base_tools = {'clang': self.identity(self.clang), 'system': 'Linux', 'machine': 'x86_64',
                            'native_environment': {}, 'gmp': {'flags': ['-lgmp'], 'libraries': {}, 'headers': {}},
                            'runtime': self.runtime, 'runtime-path': str(self.root/'runtime.c')}
-        self.gc = {'flags': ['-lgc'], 'libraries': {}, 'headers': {}}
         self.runtime_hash = self.digest(b'runtime object')
-        self.artifact(20, 'runtime object', {**self.base_tools, 'gc': self.gc, 'flags': ['-O2','-std=c11']}, {'runtime.o': b'runtime object'})
+        self.artifact(20, 'runtime object', {**self.base_tools, 'flags': ['-O2','-std=c11']}, {'runtime.o': b'runtime object'})
         for n, target in enumerate(b.TARGETS):
             llvm, obj, native = (target.encode() + suffix for suffix in (b' llvm', b' object', b' native'))
             llvm_hash, obj_hash, native_hash = [self.digest(v) for v in (llvm, obj, native)]
@@ -147,7 +146,7 @@ class StageControls(unittest.TestCase):
             self.artifact(31+n*10, 'LLVM emission', {'compiler': self.identity(self.pair/'emlf'),
                           'crate-path': str(crate_path), 'metadata': self.digest(b'meta'), 'object': self.digest(b'xmlf')}, {'program.ll': llvm})
             self.artifact(1+n*3, 'LLVM object', {**self.base_tools, 'llvm': llvm_hash, 'flags': ['-O2','-Wno-override-module','-c']}, {'program.o': obj})
-            self.artifact(2+n*3, 'native link', {**self.base_tools, 'gc': self.gc, 'llvm-object': obj_hash, 'runtime-object': self.runtime_hash, 'flags': ['-O2','-Wno-override-module','-lgmp','-lgc','-lm']}, {'program': native})
+            self.artifact(2+n*3, 'native link', {**self.base_tools, 'llvm-object': obj_hash, 'runtime-object': self.runtime_hash, 'flags': ['-O2','-Wno-override-module','-lgmp','-lm']}, {'program': native})
             self.artifact(3+n*3, 'executable mlf-compiler:' + target,
                           {'target': self.targets[target], 'crate-path': str(crate_path), 'llvm': llvm_hash, 'binary': native_hash,
                            'metadata': self.digest(b'meta'), 'object': self.digest(b'xmlf')},
@@ -190,7 +189,6 @@ class StageControls(unittest.TestCase):
                 {'complete': True, 'id': job['id'], 'invocation_id': invocation, 'report': worker_report,
                  'result': {**row, 'artifact': str(directory), 'files': value['files']}}).encode())
             row['job_id'] = job['id']
-        self.report['native_inputs'] = [self.gc]
         self.report['cache_directory'] = str(self.cache)
         for target in b.TARGETS:
             directory = self.artifacts['executable mlf-compiler:'+target]
@@ -383,7 +381,7 @@ class StageControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'module inventory'): self.verify()
 
     def test_stage_command_explicit_isolation(self):
-        argv = b.stage_command(self.root, self.pair, self.stage, self.cache, self.clang, self.root/'gc', 30, self.clang)
+        argv = b.stage_command(self.root, self.pair, self.stage, self.cache, self.clang, 30, self.clang)
         self.assertIn('--locked', argv); self.assertIn('--offline', argv)
         self.assertEqual(argv[argv.index('--cache-dir')+1], str(self.cache))
         self.assertEqual(argv[-4:], ['--target','emlf','--target','mlfpkg'])
@@ -419,7 +417,7 @@ class MainControls(unittest.TestCase):
 
     def test_execute_missing_release_checkpoint_stops_before_auth(self):
         args = ['driver']
-        for option in ['producer-receipt','frontend-receipt','plans-dir','output','clang','gc-prefix',
+        for option in ['producer-receipt','frontend-receipt','plans-dir','output','clang',
                        'producer-sha256','frontend-sha256','plans-sha256']:
             args += ['--'+option, str(self.root/'unused')]
         args += ['--execute']

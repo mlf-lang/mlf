@@ -13,7 +13,7 @@ FILE_KINDS = ('regular', 'directory', 'fifo', 'device', 'missing')
 CANONICAL_MODES = ('canonical-discard', 'canonical-force')
 
 
-def labels(gc_enabled, compilers):
+def labels(native_enabled, compilers):
     host = (
         'contracts', 'byte-array-storage', 'integer-demand', 'literal-arithmetic', 'string-compare', 'numeric', 'identity',
         *(f'file-exists-{kind}' for kind in FILE_KINDS), *CANONICAL_MODES,
@@ -26,7 +26,7 @@ def labels(gc_enabled, compilers):
     )
     result = [f'{label}-{opt}' for opt in MODES for label in host]
     result.extend(('array-types-are-distinct', 'digest-controls', 'ownership'))
-    if gc_enabled:
+    if native_enabled:
         result.extend(('native-file-device', 'native-canonical-invalid', 'native-contents-byte-line'))
         result.extend(f'native-environment-{probe}-{compiler}'
                       for compiler in compilers for probe in ('name', 'nul'))
@@ -35,11 +35,11 @@ def labels(gc_enabled, compilers):
 p=argparse.ArgumentParser()
 p.add_argument('ghc', nargs='?')
 p.add_argument('--framework-list', action='store_true')
-p.add_argument('--gc-root',type=pathlib.Path)
+p.add_argument('--native-oracles', action='store_true')
 p.add_argument('--output',type=pathlib.Path)
 a=p.parse_args()
-compilers = [name for name in ('gcc', 'clang') if a.gc_root and shutil.which(name)]
-available = labels(a.gc_root is not None, compilers)
+compilers = [name for name in ('gcc', 'clang') if a.native_oracles and shutil.which(name)]
+available = labels(a.native_oracles, compilers)
 focused = select(PREFIX, available)
 selected = [focused] if focused is not None else available
 if a.framework_list:
@@ -218,14 +218,14 @@ try:
         run('ownership-build',['cc','-std=c11','-D_POSIX_C_SOURCE=200809L','-Iruntime',tests/'c-ownership-probe.c','runtime/mlf_process_supervisor.c','-o',out/'ownership'],setup=True)
     run('ownership',[out/'ownership'],text='outstanding_adapter_allocations=0')
     if any(label in selected for label in ('native-file-device', 'native-canonical-invalid', 'native-contents-byte-line')):
-        run('native-oracle-build',['cc','-std=c11','-O0','-I'+str(a.gc_root/'include'),'-Iruntime',tests/'NativeFilesystemOracle.c',a.gc_root/'lib/libgc.a','-lgmp','-lm','-lpthread','-o',out/'native-oracle'],setup=True)
+        run('native-oracle-build',['cc','-std=c11','-O0','-Iruntime',tests/'NativeFilesystemOracle.c','-lgmp','-lm','-lpthread','-o',out/'native-oracle'],setup=True)
         run('native-file-device',[out/'native-oracle','file-exists','/dev/null'],stdout='False\n')
         run('native-canonical-invalid',[out/'native-oracle','canonical',link],expected=1,stderr='Runtime: IO error: invalid UTF-8 input\n')
         run('native-contents-byte-line',[out/'native-oracle','contents-byte-line'],stdout='0\n',stdin=b'some input\n')
     for compiler in compilers:
         if any(f'native-environment-{probe}-{compiler}' in selected for probe in ('name', 'nul')):
             binary=out/('native-environment-'+compiler)
-            run('native-environment-build-'+compiler,[compiler,'-std=c11','-O0','-I'+str(a.gc_root/'include'),'-Iruntime',tests/'NativeEnvironmentOracle.c',a.gc_root/'lib/libgc.a','-lgmp','-lm','-lpthread','-o',binary],setup=True)
+            run('native-environment-build-'+compiler,[compiler,'-std=c11','-O0','-Iruntime',tests/'NativeEnvironmentOracle.c','-lgmp','-lm','-lpthread','-o',binary],setup=True)
             run('native-environment-name-'+compiler,[binary,'both-bottom'],expected=1,stderr='Runtime: name\n')
             run('native-environment-nul-'+compiler,[binary,'nul-name'],expected=1,stderr='Runtime: file path contains NUL\n')
     completed = [step['name'] for step in steps if step['name'] in available]

@@ -5,9 +5,8 @@ set -euo pipefail
 root=${MLF_RELEASE_SOURCE_ROOT:-$(cd -- "$(dirname -- "$0")/../.." && pwd)}
 root=$(cd -- "$root" && pwd)
 cd "$root"
-build=${1:?usage: package.sh BUILD_DIRECTORY OUTPUT_DIRECTORY BDWGC_NOTICE}
+build=${1:?usage: package.sh BUILD_DIRECTORY OUTPUT_DIRECTORY}
 output=${2:?output directory required}
-notice=${3:?BDWGC copyright notice required}
 build=$(cd "$build" && pwd)
 test ! -e "$output" || { printf '%s\n' 'Use a new output directory.' >&2; exit 1; }
 test -z "$(git status --porcelain)" || { printf '%s\n' 'Commit changes before packaging.' >&2; exit 1; }
@@ -170,7 +169,6 @@ chmod 755 "$bundle/bin/"* "$bundle/libexec/"* "$bundle/install.sh"
 cp runtime/*.c runtime/*.h "$bundle/runtime/"
 cp VERSION LICENSE CHANGELOG.md "$bundle/"
 printf '%s\n' "$commit" > "$bundle/COMMIT"
-cp "$notice" "$bundle/licenses/BDWGC.txt"
 mkdir -p "$bundle/evidence/campaign-runner"
 cp "$producer" "$bundle/evidence/campaign-runner/build-report.json"
 cp "$package_artifact/candidate-manifest.json" "$bundle/evidence/candidate-manifest.json"
@@ -220,17 +218,17 @@ cat > "$bundle/README.md" <<'README'
 
 This archive supports Apple Silicon on macOS 26 or later. The native executables
 use Homebrew GMP at /opt/homebrew/opt/gmp. Install GMP with `brew install gmp`.
-Native linking and package builds additionally need Clang, pkg-config, and BDWGC:
-`brew install llvm pkg-config bdw-gc`.
+Native linking and package builds additionally need Clang and pkg-config:
+`brew install llvm pkg-config`.
 README
 else
 cat > "$bundle/README.md" <<'README'
 # MLF native developer preview
 
 This archive supports Linux x64 with glibc, built on Ubuntu 24.04. Install the
-native runtimes with `sudo apt-get install libgmp10 libgc1`. Native linking and package
-builds additionally need Clang, pkg-config, GMP headers, and BDWGC:
-`sudo apt-get install clang pkg-config libgmp-dev libgc-dev`.
+native runtimes with `sudo apt-get install libgmp10`. Native linking and package
+builds additionally need Clang, pkg-config, and GMP headers:
+`sudo apt-get install clang pkg-config libgmp-dev`.
 release.json records the build host's glibc version; musl systems are unsupported.
 The launchers raise this command's stack limit for native compiler recursion.
 README
@@ -252,7 +250,7 @@ absolute paths in those reports identify the
 validation run; they are not runtime dependencies. The raw native executables
 are unchanged from validation; installed shell launchers add --version support.
 
-MLF sources use BSD-3-Clause; bundled containers, khash and BDWGC notices are in licenses/.
+MLF sources use BSD-3-Clause; bundled containers and khash notices are in licenses/.
 GMP is a separately installed dependency under its own license.
 README
 # CHECKSUMS is explicitly excluded from the input list.

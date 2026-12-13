@@ -23,8 +23,6 @@ source="$work/source"
 mkdir -p "$source/libraries" "$source/tests" "$source/tools/release" "$source/tools/testing"
 cd -- "$root"
 case $(uname -s) in Linux) ulimit -s unlimited ;; Darwin) ;; *) echo 'Package gate supports Linux and macOS.' >&2; exit 2 ;; esac
-GC_FREE_SPACE_DIVISOR=${GC_FREE_SPACE_DIVISOR:-8}
-export GC_FREE_SPACE_DIVISOR
 timeout_seconds=${MLF_ASYNC_COMMAND_TIMEOUT:-1800}
 case $timeout_seconds in ''|*[!0-9]*|0) echo 'MLF_ASYNC_COMMAND_TIMEOUT must be positive.' >&2; exit 2 ;; esac
 started=$SECONDS
@@ -88,7 +86,6 @@ clang_hash=$(sha256 "$clang")
 run protocol "$runner" --protocol-version || fail 'runner protocol query failed'
 test "$(cat "$work/protocol.stdout")" = 1 && test ! -s "$work/protocol.stderr" || fail 'runner protocol mismatch'
 args=(--manifest "$source/tests/async-package/mlf-package.json" --compiler "$compiler" --runtime "$source/runtime/mlf_runtime.c" --clang "$clang" --timeout "$timeout_seconds" --jobs 1 --build-dir "$work/build" --cache-dir "$work/cache")
-if [ -n "${MLF_GC_PREFIX:-}" ]; then args+=(--gc-prefix "$MLF_GC_PREFIX"); fi
 if mlf_case_selected async-package/fresh-and-cached; then mlf_case_start async-package/fresh-and-cached; fi
 for phase in initial cached; do
  run "$phase.build" "$manager" "${args[@]}" build --target answer || fail "$phase package build failed"

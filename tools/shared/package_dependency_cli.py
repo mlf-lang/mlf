@@ -153,7 +153,7 @@ def check_worker_regex_controls():
         raise ValueError(f'verify_named_hotspot_workers failed to reject negative control: {desc}')
 
 
-def check_package_dependencies(runner, tools, root, clang, gc):
+def check_package_dependencies(runner, tools, root, clang):
     check_worker_regex_controls()
     work = runner.root
 
@@ -180,7 +180,7 @@ def check_package_dependencies(runner, tools, root, clang, gc):
 
     def package(name, source, cache, directory, *action):
         result = runner.run(name, [manager, '--manifest', source, '--compiler', compiler, '--clang', clang,
-                            '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+                            '--runtime', root / 'runtime/mlf_runtime.c',
                             '--build-dir', directory, '--cache-dir', cache, '--jobs', '1', *action],
                             overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=300)
         check(b'dependency ' not in result.stdout, 'package command wrote dependency choices to stdout')
@@ -501,10 +501,10 @@ def check_package_dependencies(runner, tools, root, clang, gc):
     verify_named_hotspot_workers(bool_contract, bool_llvm)
 
     check_alpha_wrapper_artifacts(runner, compiler)
-    check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, runner_path)
-    check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clang, gc, runner_path)
-    check_direct_workers(runner, compiler, manager, root, clang, gc, runner_path)
-    check_recursive_hof_specialization(runner, compiler, manager, root, clang, gc, runner_path)
+    check_shared_caf_no_duplication(runner, compiler, manager, root, clang, runner_path)
+    check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clang, runner_path)
+    check_direct_workers(runner, compiler, manager, root, clang, runner_path)
+    check_recursive_hof_specialization(runner, compiler, manager, root, clang, runner_path)
 
 
 def check_pinned_link(runner, compiler, dep, package, linked, expected):
@@ -953,7 +953,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
         raise ValueError(f'named export doMutLoop has no reachable mutual-musttail cycle (reachable={sorted(mut_workers)})')
 
 
-def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, runner_path):
+def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, runner_path):
     """Cross-crate unfolding must never duplicate non-value provider CAFs or
     cyclic user constructor rings."""
     work = runner.root / 'caf-sharing'
@@ -998,7 +998,7 @@ def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, 
             build_name = f'{label}-{mode}-build'
             runner.run(build_name, [
                 manager, '--manifest', manifest_path, '--compiler', compiler, '--clang', clang,
-                '--gc-prefix', gc, '--runtime', rt_c, '--build-dir', bdir, '--cache-dir', cdir,
+                '--runtime', rt_c, '--build-dir', bdir, '--cache-dir', cdir,
                 '--jobs', '1', 'build', '--link-mode', mode,
             ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=300)
             report = json.loads((bdir / 'build-report.json').read_text())
@@ -1121,7 +1121,7 @@ def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, 
                  ring_expected_events=['AUDIT_SHOW_INT 81234', 'AUDIT_SHOW_INT 42'])
 
 
-def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clang, gc, runner_path):
+def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clang, runner_path):
     """Verify non-tail dictionary/selector unfolding, UnfoldingSmallPure helpers,
     transitive builtin closure, emitMixed primitive lowering & dictionary replacement,
     laziness/shadowing/partial/first-class controls, and tampered .mlfco rejection."""
@@ -1254,7 +1254,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     cdir = work / 'cache'
     runner.run('b1-build', [
         manager, '--manifest', app, '--compiler', compiler, '--clang', clang,
-        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--runtime', root / 'runtime/mlf_runtime.c',
         '--build-dir', bdir, '--cache-dir', cdir, '--jobs', '1', 'build',
     ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=300)
     report = json.loads((bdir / 'build-report.json').read_text())
@@ -1693,7 +1693,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     u_cdir = unused_work / 'cache'
     runner.run('b1-unused-builtin-build', [
         manager, '--manifest', main_manifest, '--compiler', compiler, '--clang', clang,
-        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--runtime', root / 'runtime/mlf_runtime.c',
         '--build-dir', u_bdir, '--cache-dir', u_cdir, '--jobs', '1', 'build',
     ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=300)
     runner.run('b1-unused-builtin-execute', [u_bdir / 'bin/d5-main'], expected=b'42\n')
@@ -1828,7 +1828,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     p_cdir = pad_work / 'cache'
     runner.run('b1-padded-provider-build', [
         manager, '--manifest', pad_manifest, '--compiler', compiler, '--clang', clang,
-        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--runtime', root / 'runtime/mlf_runtime.c',
         '--build-dir', p_bdir, '--cache-dir', p_cdir, '--jobs', '1', 'build',
     ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=120)
     runner.run('b1-padded-provider-execute', [p_bdir / 'bin/pad-main'], expected=b'42\n')
@@ -1961,7 +1961,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     big_cdir = big_work / 'cache'
     runner.run('b1-over512k-build', [
         manager, '--manifest', big_manifest, '--compiler', compiler, '--clang', clang,
-        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--runtime', root / 'runtime/mlf_runtime.c',
         '--build-dir', big_bdir, '--cache-dir', big_cdir, '--jobs', '1', 'build',
     ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=180)
     runner.run('b1-over512k-execute', [big_bdir / 'bin/big-main'], expected=b'42\n')
@@ -2058,7 +2058,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
         d_bdir = mix_bdir / d_pkg
         runner.run(f'b1-{d_pkg}-build', [
             manager, '--manifest', mix_work / d_pkg / 'mlf-package.json',
-            '--compiler', compiler, '--clang', clang, '--gc-prefix', gc,
+            '--compiler', compiler, '--clang', clang,
             '--runtime', root / 'runtime/mlf_runtime.c',
             '--build-dir', d_bdir, '--cache-dir', mix_cdir, '--jobs', '1', 'build',
         ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=180)
@@ -2199,7 +2199,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     depth_cdir = depth_work / 'cache'
     runner.run('b1-depth-symmetry-build', [
         manager, '--manifest', depth_manifest, '--compiler', compiler, '--clang', clang,
-        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--runtime', root / 'runtime/mlf_runtime.c',
         '--build-dir', depth_bdir, '--cache-dir', depth_cdir, '--jobs', '1', 'build',
     ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=180)
     runner.run('b1-depth-symmetry-execute', [depth_bdir / 'bin/depth-main'], expected=b'42\n')
@@ -2217,7 +2217,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
         raise ValueError(f'depth-lib .mlfu admitted height-257 id257 past maxDecodeDepth=256: {depth_keys}')
 
 
-def check_direct_workers(runner, compiler, manager, root, clang, gc, runner_path):
+def check_direct_workers(runner, compiler, manager, root, clang, runner_path):
     """Exercise cross-crate direct multi-arg workers, Mode 1B strictOrder,
     anonymous XEAbs export lifting, saturated lazy thunks, oversaturated/HO
     fallback, on-demand declare, special-convention wrapper forwarding, and
@@ -2342,7 +2342,7 @@ def check_direct_workers(runner, compiler, manager, root, clang, gc, runner_path
     def run_build(label):
         runner.run(label, [
             manager, '--manifest', app_m, '--compiler', compiler, '--clang', clang,
-            '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+            '--runtime', root / 'runtime/mlf_runtime.c',
             '--build-dir', bdir, '--cache-dir', cdir, '--jobs', '1', 'build',
         ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=240)
         return json.loads((bdir / 'build-report.json').read_text())
@@ -2567,7 +2567,7 @@ def check_direct_workers(runner, compiler, manager, root, clang, gc, runner_path
     def run_up(label):
         runner.run(label, [
             manager, '--manifest', up_app, '--compiler', compiler, '--clang', clang,
-            '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+            '--runtime', root / 'runtime/mlf_runtime.c',
             '--build-dir', up_build, '--cache-dir', up_cache, '--jobs', '1', 'build',
         ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=240)
         return json.loads((up_build / 'build-report.json').read_text())
@@ -2666,7 +2666,7 @@ def check_direct_workers(runner, compiler, manager, root, clang, gc, runner_path
         raise ValueError(f'up-mismatch-reject failed to reject mismatched consumer C_1 to ir: {mis_modes} {mis_reasons}')
 
 
-def check_recursive_hof_specialization(runner, compiler, manager, root, clang, gc, runner_path):
+def check_recursive_hof_specialization(runner, compiler, manager, root, clang, runner_path):
     """Exercise Route 2b Mode A crate-level deduplicated cross-crate recursive HOF specialization."""
     work = runner.root / 'recursive-hof-spec'
     work.mkdir(parents=True, exist_ok=True)
@@ -2784,7 +2784,7 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, g
     cdir = work / 'cache'
     runner.run('hof-spec-build', [
         manager, '--manifest', app_m, '--compiler', compiler, '--clang', clang,
-        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--runtime', root / 'runtime/mlf_runtime.c',
         '--build-dir', bdir, '--cache-dir', cdir, '--jobs', '1', 'build',
     ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=300)
     report = json.loads((bdir / 'build-report.json').read_text())
@@ -2873,7 +2873,7 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, g
         raise ValueError(f'hof-cons did not specialize myMember compareString (still calls {my_member_sym})')
 
 
-def check_stage1b_mixed_laziness(runner, tools, root, clang, gc):
+def check_stage1b_mixed_laziness(runner, tools, root, clang):
     """Exercise Stage 1B emitMixed (IR<->native) + Bomb 1 laziness, sibling panic & untaken branch."""
     work = runner.root
 
@@ -2899,7 +2899,7 @@ def check_stage1b_mixed_laziness(runner, tools, root, clang, gc):
         return runner.run(
             label,
             [manager, '--manifest', source, '--compiler', compiler, '--clang', clang,
-             '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+             '--runtime', root / 'runtime/mlf_runtime.c',
              '--build-dir', directory, '--cache-dir', cache, '--jobs', '1', *action],
             overrides={'MLF_BUILD_RUNNER': str(runner_path)},
             timeout=300,

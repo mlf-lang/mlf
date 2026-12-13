@@ -37,6 +37,34 @@ foreach ($file in (Get-ChildItem "$root/runtime/*.c","$root/runtime/*.h")) {
     $report.runtime[$file.Name] = Get-ReleaseHash $file.FullName
 }
 try {
+    # Verify clean BDWGC-free native Windows prefix contract: generated gmp.pc
+    # fields (no PowerShell single-element array flattening into 6.pc/g.pc),
+    # redistribution materials expected by package-windows.ps1, and clean
+    # bootstrap-package-windows.ps1 script inputs.
+    $gmpPcPath = "$NativePrefix/lib/pkgconfig/gmp.pc"
+    Assert-Release (Test-Path -LiteralPath $gmpPcPath -PathType Leaf) 'Missing generated gmp.pc in native Windows prefix'
+    $gmpPcText = [IO.File]::ReadAllText($gmpPcPath)
+    foreach ($expectedLine in @('prefix=${pcfiledir}/../..','libdir=${prefix}/lib','includedir=${prefix}/include','Name: gmp','Description: MLF native Windows dependency','Version: 6.3.0','Libs: -L${libdir} -lgmp','Cflags: -I${includedir}')) {
+        Assert-Release (($gmpPcText -split "`r?`n") -contains $expectedLine) "Generated gmp.pc missing expected line: $expectedLine"
+    }
+    foreach ($unexpected in @('lib/pkgconfig/6.pc','lib/pkgconfig/g.pc','lib/pkgconfig/bdw-gc.pc','sources/gc-8.2.12.tar.gz','include/gc','bin/libgc-1.dll')) {
+        Assert-Release (!(Test-Path -LiteralPath "$NativePrefix/$unexpected")) "Unexpected retired or flattened path in native Windows prefix: $unexpected"
+    }
+    $pkgScript = Get-Content -LiteralPath "$root/tools/release/package-windows.ps1" -Raw
+    $redistMatch = [regex]::Match($pkgScript, '(?m)^\s*foreach\s*\(\$path\s+in\s+@\((''licenses/[^)]+)\)\)')
+    Assert-Release $redistMatch.Success 'Cannot locate redistribution material list in package-windows.ps1'
+    $redistPaths = @([regex]::Matches($redistMatch.Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+    Assert-Release ($redistPaths.Count -ge 6) 'Unexpectedly short redistribution material list in package-windows.ps1'
+    foreach ($rel in $redistPaths) {
+        Assert-Release (Test-Path -LiteralPath "$NativePrefix/$rel" -PathType Leaf) "Clean Windows prefix lacks redistribution material required by package-windows.ps1: $rel"
+    }
+    $parseTokens = $null
+    $parseErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile("$root/scripts/bootstrap-package-windows.ps1", [ref]$parseTokens, [ref]$parseErrors)
+    Assert-Release ($parseErrors.Count -eq 0) 'Syntax error in scripts/bootstrap-package-windows.ps1'
+    $bootstrapScript = Get-Content -LiteralPath "$root/scripts/bootstrap-package-windows.ps1" -Raw
+    Assert-Release ($bootstrapScript -notmatch 'include/gc|libgc|bdw-gc|@\(\s*@\(') 'scripts/bootstrap-package-windows.ps1 contains retired GC copy or flattened single-element array'
+    Assert-Release ($bootstrapScript -match [regex]::Escape('[IO.File]::WriteAllText("$Output/lib/pkgconfig/gmp.pc",$gmpPc)')) 'scripts/bootstrap-package-windows.ps1 must write lib/pkgconfig/gmp.pc directly'
     $env:PATH = "$NativePrefix/bin;$(Split-Path $Clang);" + $env:PATH
     if (!$HostHelper) {
         $HostHelper = "$Output/mlf-host.exe"
@@ -83,7 +111,7 @@ try {
         $prefix = if ($case -eq 'completion_cell_tests') { 'native-completion-cells/' } else { 'native-completion-primitives/' }
         if (!(Test-CaseSelected $prefix)) { continue }
         $binary = "$Output/$case.exe"
-        $arguments = @('-O2','-std=c11','-Wall','-Wextra','-Werror','-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp',"-I$NativePrefix/include","$root/tests/native/$case.c","$root/runtime/mlf_runtime.c","$NativePrefix/lib/libgc.dll.a","$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm','-o',$binary)
+        $arguments = @('-O2','-std=c11','-Wall','-Wextra','-Werror','-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp',"-I$NativePrefix/include","$root/tests/native/$case.c","$root/runtime/mlf_runtime.c","$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm','-o',$binary)
         $null = Invoke-ReleaseCommand $Clang $arguments "$Output/$case-build.log" $root
         $text = Invoke-ReleaseCommand $binary @() "$Output/$case.log" $Output
         Assert-Release ($text -match 'Native completion (representation|primitives): [0-9]+ checks, [0-9]+ callbacks passed') "Missing $case success marker"
@@ -138,7 +166,7 @@ try {
         $musttailArgs = @(
             '-O2','-Wno-override-module','-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp',
             "$root/tests/native/windows_musttail_smoke.ll",$musttailRuntimeObj,
-            "$NativePrefix/lib/libgc.dll.a","$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm',
+            "$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm',
             '-o',$musttailExe
         )
         $null = Invoke-ReleaseCommand $Clang $musttailArgs "$Output/llvm-win64-musttail-build.log" $root
@@ -163,7 +191,7 @@ try {
             '-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp',
             "-I$root/runtime","-I$NativePrefix/include",
             "$root/tests/native/runtime_nursery.c","$root/runtime/mlf_runtime.c",
-            "$NativePrefix/lib/libgc.dll.a","$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm',
+            "$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm',
             '-o',$nurseryExe
         )
         $null = Invoke-ReleaseCommand $Clang $nurseryArgs "$Output/nursery-build.log" $root
@@ -247,7 +275,6 @@ try {
         $directory = "$Output/$profile"
         New-Item -ItemType Directory -Path $directory | Out-Null
         $arguments = @('-O2','-std=c11','-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp',"-I$NativePrefix/include","$root/tests/native/windows_runtime.c")
-        $arguments += @("$NativePrefix/lib/libgc.dll.a")
         $arguments += @("$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm','-Wl,--stack,268435456','-o',"$directory/runtime-test.exe")
         $null = Invoke-ReleaseCommand $Clang $arguments "$Output/$profile-build.log" $directory
         $text = Invoke-ReleaseCommand "$directory/runtime-test.exe" @() "$Output/$profile.log" $directory
