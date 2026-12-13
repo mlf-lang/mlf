@@ -15,6 +15,7 @@ import qualified Bootstrap.Map as M
 import qualified Bootstrap.Runtime as R
 import qualified Bootstrap.Set as S
 import qualified Bootstrap.Types as T
+import qualified Bootstrap.RuntimeIR as IR
 import qualified Bootstrap.X.Check as Check
 import qualified Bootstrap.X.Parser as Parse
 import qualified Bootstrap.X.Pretty as Pretty
@@ -33,37 +34,41 @@ right (T.Right value) = pure value
 
 name :: P.Int -> T.XName
 name n = T.XName n "same"
-v :: P.Int -> T.XErased
-v = T.XEVar . name
-p :: T.Primitive -> [T.XErased] -> T.XErased
-p primitive = foldl T.XEApp (T.XEPrimitive primitive)
-ret :: T.XErased -> T.XErased
+v :: P.Int -> IR.CoreExpr
+v = IR.CVar . name
+lam :: T.XName -> IR.CoreExpr -> IR.CoreExpr
+lam n = IR.CLam n IR.RepPtr
+app1 :: IR.CoreExpr -> IR.CoreExpr -> IR.CoreExpr
+app1 f a = IR.CApp f a
+p :: T.Primitive -> [IR.CoreExpr] -> IR.CoreExpr
+p primitive = IR.mkApp (IR.CPrim primitive)
+ret :: IR.CoreExpr -> IR.CoreExpr
 ret a = p T.PIOReturn [a]
-bind :: T.XErased -> P.Int -> T.XErased -> T.XErased
-bind action n body = p T.PIOBind [action, T.XEAbs (name n) body]
-zero :: T.XErased
-zero = T.XEInt 0
-unit :: T.XErased
-unit = T.XEConstructor "()"
-readCell :: T.XErased
+bind :: IR.CoreExpr -> P.Int -> IR.CoreExpr -> IR.CoreExpr
+bind action n body = p T.PIOBind [action, lam (name n) body]
+zero :: IR.CoreExpr
+zero = IR.CInt 0
+unit :: IR.CoreExpr
+unit = IR.CCon "()"
+readCell :: IR.CoreExpr
 readCell = p T.PReadIntArray [v 7, zero]
 
-walk :: T.XErased -> [T.XErased]
+walk :: IR.CoreExpr -> [IR.CoreExpr]
 walk term = term : concatMap walk (O.subterms term)
-keeps :: T.XName -> T.XErased -> Bool
+keeps :: T.XName -> IR.CoreExpr -> Bool
 keeps sought = any isBinding . walk where
-  isBinding (T.XELet actual _ _) = O.eqName sought actual
+  isBinding (IR.CLet actual _ _ _) = O.eqName sought actual
   isBinding _ = False
-pass :: T.XErased -> T.XErased
+pass :: IR.CoreExpr -> IR.CoreExpr
 pass term = fst (O.runFresh (O.pass term) (O.maxIdentity term + 1))
-shape :: String -> Bool -> T.XErased -> IO ()
+shape :: String -> Bool -> IR.CoreExpr -> IO ()
 shape label expected term = do
   ensure (keeps (name 0) (pass term) == expected) label
   putStrLn ("PASS shape: " ++ label)
 
 shapeChecks :: Maybe String -> IO ()
 shapeChecks selection = do
-  let with body = T.XELet (name 0) readCell body
+  let with body = IR.CLet (name 0) IR.RepPtr readCell body
       used = bind (v 0) 1 (ret unit)
       checkShape label wanted term = when (maybe True (== label) selection) $ shape label wanted term
       additional label condition diagnostic = when (maybe True (== label) selection) $ do
@@ -78,30 +83,30 @@ shapeChecks selection = do
   checkShape "non-lambda bind continuation remains opaque" True
     (with (p T.PIOBind [v 0, v 8]))
   checkShape "unrelated bind does not license substitution" True
-    (with (p T.PSeq [bind (ret unit) 1 (ret unit), v 0]))
+    (with (IR.mkSeqCore IR.RepPtr (bind (ret unit) 1 (ret unit)) (v 0)))
   checkShape "ordinary lambda remains a sharing boundary" True
-    (with (T.XEAbs (name 2) used))
+    (with (lam (name 2) used))
   checkShape "recursive group remains a sharing boundary" True
-    (with (T.XELetRec [(name 2, T.XEApp (v 2) used)] (v 2)))
+    (with (IR.CLetRec [(name 2, IR.RepPtr, app1 (v 2) used)] (v 2)))
   checkShape "unknown call remains a sharing boundary" True
-    (with (T.XEApp (v 8) used))
+    (with (app1 (v 8) used))
   checkShape "computed call remains a sharing boundary" True
-    (with (T.XEApp (p T.PIfThenElse [v 9, v 8, v 7]) used))
+    (with (app1 (p T.PIfThenElse [v 9, v 8, v 7]) used))
   checkShape "partial seq remains opaque" True (with (p T.PSeq [used]))
   checkShape "two-use pure construction remains shared" True
-    (T.XELet (name 0) (p T.PAddInt [T.XEInt 19, T.XEInt 23])
+    (IR.CLet (name 0) IR.RepPtr (p T.PAddInt [IR.CInt 19, IR.CInt 23])
       (bind (ret (v 0)) 1 (ret (v 0))))
   checkShape "pure construction under ordinary lambda remains shared" True
-    (T.XELet (name 0) (p T.PAddInt [T.XEInt 19, T.XEInt 23])
-      (T.XEAbs (name 2) (bind (ret unit) 1 (ret (v 0)))))
+    (IR.CLet (name 0) IR.RepPtr (p T.PAddInt [IR.CInt 19, IR.CInt 23])
+      (lam (name 2) (bind (ret unit) 1 (ret (v 0)))))
   checkShape "scalar under write remains shared" True
-    (T.XELet (name 0) (p T.PAddInt [T.XEInt 19, T.XEInt 23])
+    (IR.CLet (name 0) IR.RepPtr (p T.PAddInt [IR.CInt 19, IR.CInt 23])
       (bind (ret unit) 1 (p T.PWriteIntArray [v 7, zero, v 0])))
   checkShape "scalar under return remains shared" True
-    (T.XELet (name 0) (p T.PAddInt [T.XEInt 19, T.XEInt 23])
+    (IR.CLet (name 0) IR.RepPtr (p T.PAddInt [IR.CInt 19, IR.CInt 23])
       (bind (ret unit) 1 (ret (v 0))))
   checkShape "unused bottom is eliminated without demand" False
-    (T.XELet (name 0) (p T.PPanic [T.XEString "unused"]) (ret unit))
+    (IR.CLet (name 0) IR.RepPtr (p T.PPanic [IR.CString "unused"]) (ret unit))
   additional "substitution preserves same-hint captured identities"
     (A.sameNames (S.toList (O.free (with used))) (S.toList (O.free (pass (with used)))))
     "substitution changed same-hint captured identities"
@@ -110,7 +115,7 @@ shapeChecks selection = do
     (not (eligible (with used)) && eligible (pass (with used)))
     "bind action substitution must restore kernel eligibility"
   additional "unsafe divisor remains ineligible"
-    (not (eligible (p T.PIOReturn [p T.PQuotInt [T.XEInt 1, zero]])))
+    (not (eligible (p T.PIOReturn [p T.PQuotInt [IR.CInt 1, zero]])))
     "unsafe quotient unexpectedly became scalar"
 
 source :: String -> B.String
@@ -199,7 +204,7 @@ checkTarget term = do
   ensure (Type.alphaEq current expected && FrozenType.alphaEq frozen expected)
     "source entry must independently check as IO ()"
 
-loopKernel :: T.XErased -> Bool
+loopKernel :: IR.CoreExpr -> Bool
 loopKernel term =
   let functions = A.analyze term
       kernels = K.kernels functions
@@ -208,10 +213,10 @@ loopKernel term =
        T.Nothing -> False) (S.toList kernels)
   where
     containsWrite = any match . walk
-    match (T.XEPrimitive T.PWriteIntArray) = True
+    match (IR.CPrim T.PWriteIntArray) = True
     match _ = False
 
-observe :: String -> T.DataEnv -> T.XErased -> Maybe String -> IO ()
+observe :: String -> T.DataEnv -> IR.CoreExpr -> Maybe String -> IO ()
 observe label declarations term expected = do
   putStrLn ("BEGIN " ++ label)
   result <- R.runAction [] declarations (R.evaluate declarations (R.REnv M.empty) term)

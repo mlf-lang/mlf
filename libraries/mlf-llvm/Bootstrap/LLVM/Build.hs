@@ -14,6 +14,7 @@ module Bootstrap.LLVM.Build where {
   import qualified Bootstrap.LLVM.FunctionPolicy as Policy;
   import qualified Bootstrap.LLVM.Analysis as A;
   import qualified Bootstrap.LLVM.Core as Core;
+  import qualified Bootstrap.RuntimeIR as IR;
   import qualified Bootstrap.LLVM.Optimize as O;
   import qualified Bootstrap.LLVM.ScalarHint as SH;
   import qualified Bootstrap.LLVM.WorkerWrapper as WW;
@@ -83,8 +84,7 @@ module Bootstrap.LLVM.Build where {
     (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes)
     | PaddedWorkerScope (IntMap Int) FunctionScope
     | StaticScope StaticBindings FunctionScope
-    | FamilyScope (Map String ((,) Int Int)) FunctionScope
-    | CoreBodyScope (IntMap Core.CoreExpr) FunctionScope;
+    | FamilyScope (Map String ((,) Int Int)) FunctionScope;
   workerPadding :: Output -> Int -> Int;
   workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopePadding scope key;
   scopePadding :: FunctionScope -> Int -> Int;
@@ -92,7 +92,6 @@ module Bootstrap.LLVM.Build where {
     PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes;
     StaticScope _ inner -> scopePadding inner key;
     FamilyScope _ inner -> scopePadding inner key;
-    CoreBodyScope _ inner -> scopePadding inner key;
     _ -> 0
   };
   withWorkerPadding :: IntMap Int -> Output -> Output;
@@ -102,25 +101,7 @@ module Bootstrap.LLVM.Build where {
   addScopePadding sizes scope = case scope of {
     StaticScope bindings inner -> StaticScope bindings (addScopePadding sizes inner);
     FamilyScope families inner -> FamilyScope families (addScopePadding sizes inner);
-    CoreBodyScope bodies inner -> CoreBodyScope bodies (addScopePadding sizes inner);
     _ -> PaddedWorkerScope sizes scope
-  };
-  withCoreBodies :: IntMap Core.CoreExpr -> Output -> Output;
-  withCoreBodies bodies state =
-    if IM.null bodies then state
-    else case state of {
-      Output a b c d e f scope h i j k l m n o p q r s t u v ->
-        Output a b c d e f (CoreBodyScope bodies scope) h i j k l m n o p q r s t u v
-    };
-  lookupCoreBody :: Output -> Int -> Maybe Core.CoreExpr;
-  lookupCoreBody (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopeCoreBody scope key;
-  scopeCoreBody :: FunctionScope -> Int -> Maybe Core.CoreExpr;
-  scopeCoreBody scope key = case scope of {
-    CoreBodyScope bodies _ -> IM.lookup key bodies;
-    StaticScope _ inner -> scopeCoreBody inner key;
-    PaddedWorkerScope _ inner -> scopeCoreBody inner key;
-    FamilyScope _ inner -> scopeCoreBody inner key;
-    _ -> Nothing
   };
   withStaticBindings :: StaticBindings -> Output -> Output;
   withStaticBindings bindings state = case bindings of {
@@ -137,7 +118,6 @@ module Bootstrap.LLVM.Build where {
     StaticScope bindings _ -> bindings;
     PaddedWorkerScope _ inner -> scopeStatic inner;
     FamilyScope _ inner -> scopeStatic inner;
-    CoreBodyScope _ inner -> scopeStatic inner;
     _ -> NoStaticBindings
   };
   constructorFamilies :: Output -> Map String ((,) Int Int);
@@ -147,7 +127,6 @@ module Bootstrap.LLVM.Build where {
     FamilyScope families _ -> families;
     StaticScope _ inner -> scopeFamilies inner;
     PaddedWorkerScope _ inner -> scopeFamilies inner;
-    CoreBodyScope _ inner -> scopeFamilies inner;
     _ -> M.empty
   };
   staticExcluded :: Output -> IntSet;
@@ -214,7 +193,7 @@ module Bootstrap.LLVM.Build where {
     else if eqString ty "i64" then "0"
     else if eqString ty "double" then "0.0"
     else "zeroinitializer";
-  llvmTypeForCoreRep :: Core.CoreRep -> String;
+  llvmTypeForCoreRep :: IR.RuntimeRep -> String;
   llvmTypeForCoreRep = Core.coreRepLlvmType;
   data JoinState = JoinState (IntMap JoinTarget) (IntMap ([] ((,) String ([] String))));
   emptyJoinState :: JoinState;
@@ -469,7 +448,6 @@ module Bootstrap.LLVM.Build where {
   functionMap (PaddedWorkerScope _ scope) = functionMap scope;
   functionMap (StaticScope _ scope) = functionMap scope;
   functionMap (FamilyScope _ scope) = functionMap scope;
-  functionMap (CoreBodyScope _ scope) = functionMap scope;
   largeWorkerModule state = M.size (functions state) > 128;
   withFunctions :: Map XName A.WorkerFunction -> Output -> Output;
   withFunctions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
@@ -479,7 +457,6 @@ module Bootstrap.LLVM.Build where {
   replaceFunctionMap value (PaddedWorkerScope sizes scope) = PaddedWorkerScope sizes (replaceFunctionMap value scope);
   replaceFunctionMap value (StaticScope bindings scope) = StaticScope bindings (replaceFunctionMap value scope);
   replaceFunctionMap value (FamilyScope families scope) = FamilyScope families (replaceFunctionMap value scope);
-  replaceFunctionMap value (CoreBodyScope bodies scope) = CoreBodyScope bodies (replaceFunctionMap value scope);
   workerEscapeIndex :: Output -> Maybe WorkerEscapes;
   workerEscapeIndex (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = escapeIndex scope;
   escapeIndex :: FunctionScope -> Maybe WorkerEscapes;
@@ -487,11 +464,10 @@ module Bootstrap.LLVM.Build where {
   escapeIndex (PaddedWorkerScope _ scope) = escapeIndex scope;
   escapeIndex (StaticScope _ scope) = escapeIndex scope;
   escapeIndex (FamilyScope _ scope) = escapeIndex scope;
-  escapeIndex (CoreBodyScope _ scope) = escapeIndex scope;
-  callbackNames :: Output -> XName -> XErased -> [] XName;
+  callbackNames :: Output -> XName -> IR.CoreExpr -> [] XName;
   callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body =
     scopeNames (scopeStatic scope) scope binder body;
-  scopeNames :: StaticBindings -> FunctionScope -> XName -> XErased -> [] XName;
+  scopeNames :: StaticBindings -> FunctionScope -> XName -> IR.CoreExpr -> [] XName;
   scopeNames bindings (FunctionScope fs names _) binder body = case bindings of {
     NoStaticBindings -> S.toList (A.lambdaNeeded fs names binder body);
     StaticBindings excluded _ _ _ _ _ -> S.toList (A.lambdaNeededExcluding excluded fs names binder body)
@@ -499,7 +475,6 @@ module Bootstrap.LLVM.Build where {
   scopeNames bindings (PaddedWorkerScope _ scope) binder body = scopeNames bindings scope binder body;
   scopeNames bindings (StaticScope _ scope) binder body = scopeNames bindings scope binder body;
   scopeNames bindings (FamilyScope _ scope) binder body = scopeNames bindings scope binder body;
-  scopeNames bindings (CoreBodyScope _ scope) binder body = scopeNames bindings scope binder body;
 
   workers :: Output -> Set String;
   workers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f7;

@@ -19,6 +19,7 @@ module Bootstrap.LLVM.ScalarHint
   import qualified Bootstrap.Data as D;
   import qualified Bootstrap.Primitive as P;
   import qualified Bootstrap.X.Syntax as X;
+  import qualified Bootstrap.RuntimeIR as IR;
 
   -- Side-table representation hints keyed by XName identity.
   -- Preserves XErased, .mlfco, and canonicalErasedKey byte-for-byte.
@@ -700,34 +701,39 @@ module Bootstrap.LLVM.ScalarHint
   actionYieldHint :: Map String ((,) Int Int) ->
                      Map String ((,) Int Int) ->
                      IntMap ScalarHint ->
-                     XErased -> Maybe ScalarHint;
+                     IR.CoreExpr -> Maybe ScalarHint;
   actionYieldHint constructors families hints action =
-    case X.applications action of {
-      (,) (XEPrimitive PIOReturn) [val] -> exprHint constructors families hints val;
-      (,) (XEPrimitive PSTReturn) [val] -> exprHint constructors families hints val;
-      (,) (XEPrimitive PSeq) [_, next] -> actionYieldHint constructors families hints next;
-      (,) (XEPrimitive PIfThenElse) [_, yes, no] ->
-        meetHint (actionYieldHint constructors families hints yes)
-          (actionYieldHint constructors families hints no);
-      (,) (XEPrimitive p) args ->
-        if L.length args == P.primitiveArity p
-        then primitiveActionResultHint p
-        else Nothing;
-      _ -> Nothing
+    case IR.isSeqCore action of {
+      Just ((,) _ next) -> actionYieldHint constructors families hints next;
+      Nothing ->
+        case IR.applications action of {
+          (,) (IR.CPrim PIOReturn) [val] -> exprHint constructors families hints val;
+          (,) (IR.CPrim PSTReturn) [val] -> exprHint constructors families hints val;
+          (,) (IR.CPrim PSeq) [_, next] -> actionYieldHint constructors families hints next;
+          (,) (IR.CPrim PIfThenElse) [_, yes, no] ->
+            meetHint (actionYieldHint constructors families hints yes)
+              (actionYieldHint constructors families hints no);
+          (,) (IR.CPrim p) args ->
+            if L.length args == P.primitiveArity p
+            then primitiveActionResultHint p
+            else Nothing;
+          _ -> Nothing
+        }
     };
 
   exprHint :: Map String ((,) Int Int) ->
               Map String ((,) Int Int) ->
               IntMap ScalarHint ->
-              XErased -> Maybe ScalarHint;
+              IR.CoreExpr -> Maybe ScalarHint;
   exprHint constructors families hints term =
     case term of {
-      XEVar n -> IM.lookup (X.nameId n) hints;
-      XEInt _ -> Just HintInt;
-      XEDouble _ -> Just HintDouble;
-      XEBool _ -> Just HintBool;
-      XEConstructor c -> constructorHint constructors families c 0;
-      XELet n rhs body ->
+      IR.CVar n -> IM.lookup (X.nameId n) hints;
+      IR.CInt _ -> Just HintInt;
+      IR.CDouble _ -> Just HintDouble;
+      IR.CBool _ -> Just HintBool;
+      IR.CString _ -> Nothing;
+      IR.CCon c -> constructorHint constructors families c 0;
+      IR.CLet n _ rhs body ->
         let {
           nextHints =
             case exprHint constructors families hints rhs of {
@@ -735,36 +741,51 @@ module Bootstrap.LLVM.ScalarHint
               Just h -> IM.insert (X.nameId n) h hints
             }
         } in exprHint constructors families nextHints body;
-      XELetRec _ body -> exprHint constructors families hints body;
-      XECase _ alts ->
-        case alts of {
+      IR.CLetRec _ body -> exprHint constructors families hints body;
+      IR.CJoin _ _ _ rhs _ -> exprHint constructors families hints rhs;
+      IR.CJoinRec _ defs _ ->
+        case defs of {
           [] -> Nothing;
-          (:) (XErasedAlternative _ firstBody) rest ->
+          (:) ((,,) _ _ firstBody) rest ->
             L.foldlStrict
-              (\acc (XErasedAlternative _ armBody) ->
+              (\acc ((,,) _ _ armBody) ->
                  meetHint acc (exprHint constructors families hints armBody))
               (exprHint constructors families hints firstBody)
               rest
         };
-      XEApp _ _ ->
-        case X.applications term of {
-          (,) (XEConstructor c) args ->
+      IR.CJump _ _ -> Nothing;
+      IR.CCase scrut _ _ alts ->
+        case IR.isSeqCore term of {
+          Just ((,) _ next) -> exprHint constructors families hints next;
+          Nothing ->
+            case alts of {
+              [] -> Nothing;
+              (:) (IR.CoreAlt _ firstBody) rest ->
+                L.foldlStrict
+                  (\acc (IR.CoreAlt _ armBody) ->
+                     meetHint acc (exprHint constructors families hints armBody))
+                  (exprHint constructors families hints firstBody)
+                  rest
+            }
+        };
+      IR.CApp _ _ ->
+        case IR.applications term of {
+          (,) (IR.CCon c) args ->
             constructorHint constructors families c (L.length args);
-          (,) (XEPrimitive PIfThenElse) [_, yes, no] ->
+          (,) (IR.CPrim PIfThenElse) [_, yes, no] ->
             meetHint (exprHint constructors families hints yes)
               (exprHint constructors families hints no);
-          (,) (XEPrimitive PSeq) [_, next] ->
+          (,) (IR.CPrim PSeq) [_, next] ->
             exprHint constructors families hints next;
-          (,) (XEPrimitive p) args ->
+          (,) (IR.CPrim p) args ->
             if L.length args == P.primitiveArity p
             then primitiveReturnHint p
             else Nothing;
           _ -> Nothing
         };
-      XEString _ -> Nothing;
-      XEAbs _ _ -> Nothing;
-      XEPrimitive _ -> Nothing;
-      XEEvidenceHole _ -> Nothing
+      IR.CLam _ _ _ -> Nothing;
+      IR.CPrim _ -> Nothing;
+      IR.CHole _ -> Nothing
     };
 
   -- Monomorphic operand scalar hints for checked primitives.
@@ -827,7 +848,7 @@ module Bootstrap.LLVM.ScalarHint
 
   -- O(1)-stack pass recovering monomorphic Double/Int/Bool hints for binders
   -- cloned by Optimize.hs when they flow into monomorphic primitive operands.
-  collectPrimArgHints :: IntMap ScalarHint -> XErased -> IntMap ScalarHint;
+  collectPrimArgHints :: IntMap ScalarHint -> IR.CoreExpr -> IntMap ScalarHint;
   collectPrimArgHints seedHints root =
     let {
       seedAcc = HintAcc seedHints (IS.fromList (IM.keys seedHints));
@@ -835,7 +856,7 @@ module Bootstrap.LLVM.ScalarHint
         L.foldlStrict
           (\st ((,) mh arg) ->
              case (,) mh arg of {
-               (,) (Just h) (XEVar n) -> recordHint (X.nameId n) (Just h) st;
+               (,) (Just h) (IR.CVar n) -> recordHint (X.nameId n) (Just h) st;
                _ -> st
              })
           acc
@@ -849,15 +870,19 @@ module Bootstrap.LLVM.ScalarHint
                };
              (:) term rest ->
                case term of {
-                 XELet _ rhs body -> go acc ((:) rhs ((:) body rest));
-                 XELetRec defs body ->
-                   go acc (L.foldr (\((,) _ rhs) w -> (:) rhs w) ((:) body rest) defs);
-                 XEAbs _ body -> go acc ((:) body rest);
-                 XECase scrut alts ->
-                   go acc ((:) scrut (L.foldr (\(XErasedAlternative _ b) w -> (:) b w) rest alts));
-                 XEApp _ _ ->
-                   case X.applications term of {
-                     (,) (XEPrimitive p) args ->
+                 IR.CLet _ _ rhs body -> go acc ((:) rhs ((:) body rest));
+                 IR.CLetRec defs body ->
+                   go acc (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+                 IR.CLam _ _ body -> go acc ((:) body rest);
+                 IR.CJoin _ _ _ rhs body -> go acc ((:) rhs ((:) body rest));
+                 IR.CJoinRec _ defs body ->
+                   go acc (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+                 IR.CJump _ args -> go acc (L.append args rest);
+                 IR.CCase scrut _ _ alts ->
+                   go acc ((:) scrut (L.foldr (\(IR.CoreAlt _ b) w -> (:) b w) rest alts));
+                 IR.CApp _ _ ->
+                   case IR.applications term of {
+                     (,) (IR.CPrim p) args ->
                        let {
                          pHints = primitiveArgHints p;
                          acc1 =
@@ -869,30 +894,30 @@ module Bootstrap.LLVM.ScalarHint
                        let {
                          nextWork =
                            case head of {
-                             XEApp _ _ -> L.append args rest;
+                             IR.CApp _ _ -> L.append args rest;
                              _ -> (:) head (L.append args rest)
                            }
                        } in go acc nextWork
                    };
-                 XEVar _ -> go acc rest;
-                 XEInt _ -> go acc rest;
-                 XEDouble _ -> go acc rest;
-                 XEBool _ -> go acc rest;
-                 XEString _ -> go acc rest;
-                 XEPrimitive _ -> go acc rest;
-                 XEEvidenceHole _ -> go acc rest;
-                 XEConstructor _ -> go acc rest
+                 IR.CVar _ -> go acc rest;
+                 IR.CInt _ -> go acc rest;
+                 IR.CDouble _ -> go acc rest;
+                 IR.CBool _ -> go acc rest;
+                 IR.CString _ -> go acc rest;
+                 IR.CPrim _ -> go acc rest;
+                 IR.CHole _ -> go acc rest;
+                 IR.CCon _ -> go acc rest
                }
            })
     } in go seedAcc ((:) root []);
 
-  -- Post-optimization forward refinement over XErased (strict worklist, O(1) stack).
+  -- Post-optimization forward refinement over CoreExpr (strict worklist, O(1) stack).
   -- Never invents hints for polymorphic lambda parameters; only refines lets,
   -- monadic bind continuations, and monomorphic primitive operands.
   inferErasedHints :: Map String ((,) Int Int) ->
                       Map String ((,) Int Int) ->
                       IntMap ScalarHint ->
-                      XErased -> IntMap ScalarHint;
+                      IR.CoreExpr -> IntMap ScalarHint;
   inferErasedHints constructors families seedHints root =
     let {
       seededHints = collectPrimArgHints seedHints root;
@@ -914,58 +939,77 @@ module Bootstrap.LLVM.ScalarHint
              [] -> hints;
              (:) term rest ->
                case term of {
-                 XELet n rhs body ->
+                 IR.CLet n _ rhs body ->
                    let {
                      hints1 = addHint (X.nameId n) (exprHint constructors families hints rhs) hints
                    } in go hints1 ((:) rhs ((:) body rest));
-                 XELetRec defs body ->
+                 IR.CLetRec defs body ->
                    let {
-                     nextWork = L.foldr (\((,) _ rhs) w -> (:) rhs w) ((:) body rest) defs
+                     nextWork = L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs
                    } in go hints nextWork;
-                 XEAbs _ body ->
+                 IR.CLam _ _ body ->
                    go hints ((:) body rest);
-                 XECase scrut alts ->
+                 IR.CJoin _ _ _ rhs body ->
+                   go hints ((:) rhs ((:) body rest));
+                 IR.CJoinRec _ defs body ->
+                   go hints (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+                 IR.CJump _ args ->
+                   go hints (L.append args rest);
+                 IR.CCase scrut mb _ alts ->
                    let {
                      scrutHint = exprHint constructors families hints scrut;
+                     hints0 =
+                       case mb of {
+                         Nothing -> hints;
+                         Just n -> addHint (X.nameId n) scrutHint hints
+                       };
                      hints1 =
                        L.foldlStrict
-                         (\h (XErasedAlternative pat _) ->
+                         (\h (IR.CoreAlt pat _) ->
                             case pat of {
                               XDefaultPattern (Just n) -> addHint (X.nameId n) scrutHint h;
                               _ -> h
                             })
-                         hints
+                         hints0
                          alts;
                      nextWork =
-                       L.foldr (\(XErasedAlternative _ b) w -> (:) b w) rest alts
+                       L.foldr (\(IR.CoreAlt _ b) w -> (:) b w) rest alts
                    } in go hints1 ((:) scrut nextWork);
-                 XEApp _ _ ->
-                   case X.applications term of {
-                     (,) (XEPrimitive PIOBind) [act, XEAbs n body] ->
-                       let {
-                         hints1 = addHint (X.nameId n) (actionYieldHint constructors families hints act) hints
-                       } in go hints1 ((:) act ((:) body rest));
-                     (,) (XEPrimitive PSTBind) [act, XEAbs n body] ->
-                       let {
-                         hints1 = addHint (X.nameId n) (actionYieldHint constructors families hints act) hints
-                       } in go hints1 ((:) act ((:) body rest));
+                 IR.CApp _ _ ->
+                   case IR.applications term of {
+                     (,) (IR.CPrim PIOBind) [act, lam] ->
+                       case lam of {
+                         IR.CLam n _ body ->
+                           let {
+                             hints1 = addHint (X.nameId n) (actionYieldHint constructors families hints act) hints
+                           } in go hints1 ((:) act ((:) body rest));
+                         _ -> go hints ((:) act ((:) lam rest))
+                       };
+                     (,) (IR.CPrim PSTBind) [act, lam] ->
+                       case lam of {
+                         IR.CLam n _ body ->
+                           let {
+                             hints1 = addHint (X.nameId n) (actionYieldHint constructors families hints act) hints
+                           } in go hints1 ((:) act ((:) body rest));
+                         _ -> go hints ((:) act ((:) lam rest))
+                       };
                      (,) head args ->
                        let {
                          nextWork =
                            case head of {
-                             XEApp _ _ -> L.append args rest;
+                             IR.CApp _ _ -> L.append args rest;
                              _ -> (:) head (L.append args rest)
                            }
                        } in go hints nextWork
                    };
-                 XEVar _ -> go hints rest;
-                 XEInt _ -> go hints rest;
-                 XEDouble _ -> go hints rest;
-                 XEBool _ -> go hints rest;
-                 XEString _ -> go hints rest;
-                 XEPrimitive _ -> go hints rest;
-                 XEEvidenceHole _ -> go hints rest;
-                 XEConstructor _ -> go hints rest
+                 IR.CVar _ -> go hints rest;
+                 IR.CInt _ -> go hints rest;
+                 IR.CDouble _ -> go hints rest;
+                 IR.CBool _ -> go hints rest;
+                 IR.CString _ -> go hints rest;
+                 IR.CPrim _ -> go hints rest;
+                 IR.CHole _ -> go hints rest;
+                 IR.CCon _ -> go hints rest
                }
            })
     } in go seededHints ((:) root []);
@@ -974,7 +1018,7 @@ module Bootstrap.LLVM.ScalarHint
   canSkipWriteBarrier :: Map String ((,) Int Int) ->
                          Map String ((,) Int Int) ->
                          IntMap ScalarHint ->
-                         Bool -> XErased -> Bool;
+                         Bool -> IR.CoreExpr -> Bool;
   canSkipWriteBarrier constructors families hints isProvenWhnf expr =
     if L.not isProvenWhnf
     then False
@@ -995,7 +1039,7 @@ module Bootstrap.LLVM.ScalarHint
   canUnboxDoubleReturn :: Map String ((,) Int Int) ->
                           Map String ((,) Int Int) ->
                           IntMap ScalarHint ->
-                          XErased -> Bool;
+                          IR.CoreExpr -> Bool;
   canUnboxDoubleReturn constructors families hints body =
     case exprHint constructors families hints body of {
       Just HintDouble -> True;

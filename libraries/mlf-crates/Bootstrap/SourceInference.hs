@@ -25,6 +25,7 @@ module Bootstrap.SourceInference where {
   import qualified Bootstrap.Separate as Separate;
   import qualified Bootstrap.Data as Data;
   import qualified Bootstrap.X.Syntax as X;
+  import qualified Bootstrap.RuntimeIR as IR;
   import qualified Bootstrap.X.Type as Type;
   import qualified Bootstrap.X.Checked as Checked;
   import qualified Bootstrap.X.Pretty as Pretty;
@@ -2262,11 +2263,11 @@ module Bootstrap.SourceInference where {
       case outcome of { (,,) prepared _ _ -> Right prepared }
     }
   };
-  validateRawSlots :: [] ((,,) String String String) -> XErased -> Either String ();
+  validateRawSlots :: [] ((,,) String String String) -> IR.CoreExpr -> Either String ();
   validateRawSlots labels rhs = case labels of {
     [] -> Right ();
     (:) ((,,) name _ _) rest -> case rhs of {
-      XEAbs binder body -> do {
+      IR.CLam binder _ body -> do {
         ensure (eqString name (X.nameHint binder)) "raw source evidence prefix identity mismatch";
         validateRawSlots rest body
       };

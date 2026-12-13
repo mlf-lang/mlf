@@ -5,6 +5,7 @@
 module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, ioType, dataConstructors, constructorEntry, entryConstructors, entryFamilies, emitEntry, emitEntryChunks, emitCheckedChunks, entryCode, runtimeAbi, abiDeclaration, abiCall, rootsDeclaration, PreparedEntry, prepareChecked, prepareCheckedProfiled, emitPreparedChunks, preparedKey, checkedInputKey, crateInputKey, canonicalErasedKey) where {
   import MLF.Primitive;
   import Bootstrap.Types;
+  import qualified Bootstrap.RuntimeIR as IR;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Host as Host;
   import qualified Bootstrap.Map as M;
@@ -65,10 +66,21 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   -- The constructor remains private: a cached emission query can only prepare
   -- runtime code from an independently checked term, and cannot replace its
   -- erased program while retaining the successful check.
-  data PreparedEntry = PreparedEntry Bool (Map String ((,) Int Int)) ([] ([] String)) WW.CodegenFacts XErased;
+  data PreparedEntry = PreparedEntry Bool (Map String ((,) Int Int)) ([] ([] String)) WW.CodegenFacts IR.CoreExpr;
   -- Diagnostic demand, deliberately absent from ordinary emission. Forcing
   -- Right/PreparedEntry alone would charge lazy optimization to LLVM output.
   demandName (XName identity hint) = seq identity (seq (stringLength hint) ());
+  demandRep rep = case rep of {
+    IR.RepPtr -> ();
+    IR.RepInt -> ();
+    IR.RepDouble -> ();
+    IR.RepBool -> ()
+  };
+  demandJoinKind kind = case kind of {
+    IR.JoinPure -> ();
+    IR.JoinST -> ();
+    IR.JoinIO -> ()
+  };
   demandList force values = case values of {
     [] -> ();
     (:) value rest -> seq (force value) (demandList force rest)
@@ -79,22 +91,44 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
     XDefaultPattern name -> case name of { Nothing -> (); Just n -> demandName n }
   };
   demandErased term = case term of {
-    XEVar name -> demandName name;
-    XEAbs name body -> seq (demandName name) (demandErased body);
-    XEApp function argument -> seq (demandErased function) (demandErased argument);
-    XELet name value body -> seq (demandName name) (seq (demandErased value) (demandErased body));
-    XELetRec definitions body -> seq (demandList (\((,) name value) ->
-      seq (demandName name) (demandErased value)) definitions) (demandErased body);
-    XEInt value -> seq value ();
-    XEDouble value -> seq value ();
-    XEBool value -> seq value ();
-    XEString value -> seq (stringLength value) ();
-    XEPrimitive value -> seq value ();
-    XEEvidenceHole value -> seq value ();
-    XEConstructor value -> seq (stringLength value) ();
-    XECase subject alternatives -> seq (demandErased subject)
-      (demandList (\(XErasedAlternative pattern body) ->
-        seq (demandPattern pattern) (demandErased body)) alternatives)
+    IR.CVar name -> demandName name;
+    IR.CLam name rep body ->
+      seq (demandName name) (seq (demandRep rep) (demandErased body));
+    IR.CApp function argument ->
+      seq (demandErased function) (demandErased argument);
+    IR.CLet name rep value body ->
+      seq (demandName name) (seq (demandRep rep) (seq (demandErased value) (demandErased body)));
+    IR.CLetRec definitions body ->
+      seq (demandList (\((,,) name rep value) ->
+        seq (demandName name) (seq (demandRep rep) (demandErased value))) definitions)
+        (demandErased body);
+    IR.CJoin kind name params rhs body ->
+      seq (demandJoinKind kind)
+        (seq (demandName name)
+          (seq (demandList (\((,) rep p) -> seq (demandRep rep) (demandName p)) params)
+            (seq (demandErased rhs) (demandErased body))));
+    IR.CJoinRec kind definitions body ->
+      seq (demandJoinKind kind)
+        (seq (demandList (\((,,) name params rhs) ->
+          seq (demandName name)
+            (seq (demandList (\((,) rep p) -> seq (demandRep rep) (demandName p)) params)
+              (demandErased rhs))) definitions)
+          (demandErased body));
+    IR.CJump name arguments ->
+      seq (demandName name) (demandList demandErased arguments);
+    IR.CCase subject binder resRep alternatives ->
+      seq (demandErased subject)
+        (seq (case binder of { Nothing -> (); Just n -> demandName n })
+          (seq (demandRep resRep)
+            (demandList (\(IR.CoreAlt pattern body) ->
+              seq (demandPattern pattern) (demandErased body)) alternatives)));
+    IR.CInt value -> seq value ();
+    IR.CDouble value -> seq value ();
+    IR.CBool value -> seq value ();
+    IR.CString value -> seq (stringLength value) ();
+    IR.CPrim value -> seq value ();
+    IR.CHole value -> seq value ();
+    IR.CCon value -> seq (stringLength value) ()
   };
   demandScalarHint :: ScalarHint.ScalarHint -> ();
   demandScalarHint hint =
@@ -243,55 +277,158 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
           tail
           fields
     };
-  runtimeErasedEncoding :: XErased -> RuntimeKey;
+  runtimeJoinKind :: IR.JoinKind -> String;
+  runtimeJoinKind kind =
+    case kind of {
+      IR.JoinPure -> "pure";
+      IR.JoinST -> "st";
+      IR.JoinIO -> "io"
+    };
+  runtimeRepTag :: IR.RuntimeRep -> String;
+  runtimeRepTag rep =
+    case rep of {
+      IR.RepPtr -> "ptr";
+      IR.RepInt -> "int";
+      IR.RepDouble -> "double";
+      IR.RepBool -> "bool"
+    };
+  runtimeErasedEncoding :: IR.CoreExpr -> RuntimeKey;
   runtimeErasedEncoding term =
-    runtimeKeyFields
-      (case term of {
-         XEVar n -> (:) (RuntimeText "variable") ((:) (RuntimeText (runtimeName n)) []);
-         XEAbs n body ->
-           (:) (RuntimeText "lambda")
-             ((:) (RuntimeText (runtimeName n)) ((:) (runtimeErasedEncoding body) []));
-         XEApp f a ->
-           (:) (RuntimeText "application")
-             ((:) (runtimeErasedEncoding f) ((:) (runtimeErasedEncoding a) []));
-         XELet n rhs body ->
-           (:) (RuntimeText "let")
+    case term of {
+      IR.CVar n ->
+        runtimeKeyFields
+          ((:) (RuntimeText "variable") ((:) (RuntimeText (runtimeName n)) []));
+      IR.CLam n _ body ->
+        runtimeKeyFields
+          ((:) (RuntimeText "lambda") ((:) (RuntimeText (runtimeName n)) ((:) (runtimeErasedEncoding body) [])));
+      IR.CApp f arg ->
+        runtimeKeyFields
+          ((:) (RuntimeText "application") ((:) (runtimeErasedEncoding f) ((:) (runtimeErasedEncoding arg) [])));
+      IR.CLet n _ rhs body ->
+        runtimeKeyFields
+          ((:) (RuntimeText "let")
              ((:) (RuntimeText (runtimeName n))
-                ((:) (runtimeErasedEncoding rhs) ((:) (runtimeErasedEncoding body) [])));
-         XELetRec definitions body ->
-           (:) (RuntimeText "recursive")
+                ((:) (runtimeErasedEncoding rhs) ((:) (runtimeErasedEncoding body) []))));
+      IR.CLetRec definitions body ->
+        runtimeKeyFields
+          ((:) (RuntimeText "recursive")
              ((:)
                 (runtimeKeyFields
                    (L.map
-                      (\((,) n rhs) ->
+                      (\((,,) n _ rhs) ->
                          runtimeKeyFields
                            ((:) (RuntimeText (runtimeName n))
                               ((:) (runtimeErasedEncoding rhs) [])))
                       definitions))
-                ((:) (runtimeErasedEncoding body) []));
-         XEInt n -> (:) (RuntimeText "integer") ((:) (RuntimeText (showInt n)) []);
-         XEDouble n ->
-           (:) (RuntimeText "double") ((:) (RuntimeText (showInt (doubleToBits n))) []);
-         XEBool b -> (:) (RuntimeText "boolean") ((:) (RuntimeText (runtimeBool b)) []);
-         XEString text -> (:) (RuntimeText "string") ((:) (RuntimeText text) []);
-         XEPrimitive p ->
-           (:) (RuntimeText "primitive") ((:) (RuntimeText (P.primitiveName p)) []);
-         XEConstructor c -> (:) (RuntimeText "constructor") ((:) (RuntimeText c) []);
-         XEEvidenceHole n -> (:) (RuntimeText "hole") ((:) (RuntimeText (showInt n)) []);
-         XECase subject branches ->
-           (:) (RuntimeText "case")
-             ((:) (runtimeErasedEncoding subject)
+                ((:) (runtimeErasedEncoding body) [])));
+      IR.CJoin kind j params rhs body ->
+        runtimeKeyFields
+          ((:) (RuntimeText "join")
+             ((:) (RuntimeText (runtimeJoinKind kind))
+                ((:) (RuntimeText (runtimeName j))
+                   ((:)
+                      (runtimeKeyFields
+                         (L.map
+                            (\((,) rep p) ->
+                               runtimeKeyFields
+                                 ((:) (RuntimeText (runtimeRepTag rep))
+                                    ((:) (RuntimeText (runtimeName p)) [])))
+                            params))
+                      ((:) (runtimeErasedEncoding rhs) ((:) (runtimeErasedEncoding body) []))))));
+      IR.CJoinRec kind definitions body ->
+        runtimeKeyFields
+          ((:) (RuntimeText "joinrec")
+             ((:) (RuntimeText (runtimeJoinKind kind))
                 ((:)
                    (runtimeKeyFields
                       (L.map
-                         (\(XErasedAlternative pattern body) ->
+                         (\((,,) j params rhs) ->
                             runtimeKeyFields
-                              ((:) (RuntimeText (runtimePattern pattern))
-                                 ((:) (runtimeErasedEncoding body) [])))
-                         branches))
-                   []))
-       });
-  runtimeErased :: XErased -> String;
+                              ((:) (RuntimeText (runtimeName j))
+                                 ((:)
+                                    (runtimeKeyFields
+                                       (L.map
+                                          (\((,) rep p) ->
+                                             runtimeKeyFields
+                                               ((:) (RuntimeText (runtimeRepTag rep))
+                                                  ((:) (RuntimeText (runtimeName p)) [])))
+                                          params))
+                                    ((:) (runtimeErasedEncoding rhs) []))))
+                         definitions))
+                   ((:) (runtimeErasedEncoding body) []))));
+      IR.CJump j args ->
+        runtimeKeyFields
+          ((:) (RuntimeText "jump")
+             ((:) (RuntimeText (runtimeName j))
+                ((:) (runtimeKeyFields (L.map runtimeErasedEncoding args)) [])));
+      IR.CInt n ->
+        runtimeKeyFields
+          ((:) (RuntimeText "integer") ((:) (RuntimeText (showInt n)) []));
+      IR.CDouble n ->
+        runtimeKeyFields
+          ((:) (RuntimeText "double") ((:) (RuntimeText (showInt (doubleToBits n))) []));
+      IR.CBool b ->
+        runtimeKeyFields
+          ((:) (RuntimeText "boolean") ((:) (RuntimeText (runtimeBool b)) []));
+      IR.CString text ->
+        runtimeKeyFields
+          ((:) (RuntimeText "string") ((:) (RuntimeText text) []));
+      IR.CPrim p ->
+        runtimeKeyFields
+          ((:) (RuntimeText "primitive") ((:) (RuntimeText (P.primitiveName p)) []));
+      IR.CCon c ->
+        runtimeKeyFields
+          ((:) (RuntimeText "constructor") ((:) (RuntimeText c) []));
+      IR.CHole n ->
+        runtimeKeyFields
+          ((:) (RuntimeText "hole") ((:) (RuntimeText (showInt n)) []));
+      IR.CCase subject mb _ branches ->
+        case mb of {
+          Nothing ->
+            case branches of {
+              (:) (IR.CoreAlt (XDefaultPattern Nothing) body) [] ->
+                runtimeKeyFields
+                  ((:) (RuntimeText "application")
+                     ((:)
+                        (runtimeKeyFields
+                           ((:) (RuntimeText "application")
+                              ((:)
+                                 (runtimeKeyFields
+                                    ((:) (RuntimeText "primitive")
+                                       ((:) (RuntimeText (P.primitiveName PSeq)) [])))
+                                 ((:) (runtimeErasedEncoding subject) []))))
+                        ((:) (runtimeErasedEncoding body) [])));
+              _ ->
+                runtimeKeyFields
+                  ((:) (RuntimeText "case")
+                     ((:) (runtimeErasedEncoding subject)
+                        ((:)
+                           (runtimeKeyFields
+                              (L.map
+                                 (\(IR.CoreAlt pattern body) ->
+                                    runtimeKeyFields
+                                      ((:) (RuntimeText (runtimePattern pattern))
+                                         ((:) (runtimeErasedEncoding body) [])))
+                                 branches))
+                           [])))
+            };
+          Just n ->
+            runtimeKeyFields
+              ((:) (RuntimeText "case_bound")
+                 ((:) (RuntimeText (runtimeName n))
+                    ((:) (runtimeErasedEncoding subject)
+                       ((:)
+                          (runtimeKeyFields
+                             (L.map
+                                (\(IR.CoreAlt pattern body) ->
+                                   runtimeKeyFields
+                                     ((:) (RuntimeText (runtimePattern pattern))
+                                        ((:) (runtimeErasedEncoding body) [])))
+                                branches))
+                          []))))
+        }
+    };
+  runtimeErased :: IR.CoreExpr -> String;
   runtimeErased term = L.concatStrings (runtimeKeyChunks (runtimeErasedEncoding term) []);
   canonicalErasedKey expression =
     case Optimize.runFresh (Optimize.copy M.empty expression) 0 of {
@@ -303,7 +440,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
          (\((,) name ((,) tag arity)) ->
             runtimePack ((:) name ((:) (showInt tag) ((:) (showInt arity) []))))
          (M.toList constructors));
-  erasedHasWriteSTArray :: XErased -> Bool;
+  erasedHasWriteSTArray :: IR.CoreExpr -> Bool;
   erasedHasWriteSTArray root =
     let {
       go work =
@@ -311,14 +448,18 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
           [] -> False;
           (:) expr rest ->
             case expr of {
-              XEPrimitive PWriteSTArray -> True;
-              XEAbs _ body -> go ((:) body rest);
-              XEApp f a -> go ((:) f ((:) a rest));
-              XELet _ rhs body -> go ((:) rhs ((:) body rest));
-              XELetRec defs body ->
-                go (L.foldr (\((,) _ rhs) w -> (:) rhs w) ((:) body rest) defs);
-              XECase scrut alts ->
-                go ((:) scrut (L.foldr (\(XErasedAlternative _ b) w -> (:) b w) rest alts));
+              IR.CPrim PWriteSTArray -> True;
+              IR.CLam _ _ body -> go ((:) body rest);
+              IR.CApp f arg -> go ((:) f ((:) arg rest));
+              IR.CLet _ _ rhs body -> go ((:) rhs ((:) body rest));
+              IR.CLetRec defs body ->
+                go (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+              IR.CJoin _ _ _ rhs body -> go ((:) rhs ((:) body rest));
+              IR.CJoinRec _ defs body ->
+                go (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+              IR.CJump _ args -> go (L.append args rest);
+              IR.CCase scrut _ _ alts ->
+                go ((:) scrut (L.foldr (\(IR.CoreAlt _ b) w -> (:) b w) rest alts));
               _ -> go rest
             }
         }
@@ -335,7 +476,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
          })
       False
       hints;
-  needsHintInputKey :: XErased -> IntMap ScalarHint.ScalarHint -> Bool;
+  needsHintInputKey :: IR.CoreExpr -> IntMap ScalarHint.ScalarHint -> Bool;
   needsHintInputKey erased hints =
     erasedHasWriteSTArray erased || hintsHaveDouble hints;
   checkedInputKey :: Bool -> Checked.CheckedTerm -> Either String String;
@@ -409,21 +550,21 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   -- Keep the entire declaration spine and constructor ABI. Mask only bodies
   -- which no syntactic path from the entry can demand; branches and captures
   -- conservatively contribute all their free names.
-  data EntryGroup = EntryLet XName XErased | EntryRec ([] ((,) XName XErased));
-  entrySpine :: [] EntryGroup -> XErased -> (,) ([] EntryGroup) XErased;
+  data EntryGroup = EntryLet XName IR.RuntimeRep IR.CoreExpr | EntryRec ([] ((,,) XName IR.RuntimeRep IR.CoreExpr));
+  entrySpine :: [] EntryGroup -> IR.CoreExpr -> (,) ([] EntryGroup) IR.CoreExpr;
   entrySpine groups expression =
     case expression of {
-      XELet name rhs body -> entrySpine ((:) (EntryLet name rhs) groups) body;
-      XELetRec bindings body -> entrySpine ((:) (EntryRec bindings) groups) body;
+      IR.CLet name rep rhs body -> entrySpine ((:) (EntryLet name rep rhs) groups) body;
+      IR.CLetRec bindings body -> entrySpine ((:) (EntryRec bindings) groups) body;
       _ -> (,) (L.reverse groups) expression
     };
-  entryBindings :: EntryGroup -> [] ((,) XName XErased);
+  entryBindings :: EntryGroup -> [] ((,) XName IR.CoreExpr);
   entryBindings group =
     case group of {
-      EntryLet name rhs -> (:) ((,) name rhs) [];
-      EntryRec bindings -> bindings
+      EntryLet name _ rhs -> (:) ((,) name rhs) [];
+      EntryRec bindings -> L.map (\((,,) n _ rhs) -> (,) n rhs) bindings
     };
-  entryReach :: Map XName XErased -> Set XName -> [] XName -> Set XName;
+  entryReach :: Map XName IR.CoreExpr -> Set XName -> [] XName -> Set XName;
   entryReach definitions seen pending =
     case pending of {
       [] -> seen;
@@ -439,19 +580,19 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
                  entryReach definitions next (L.append (Set.toList (Optimize.free rhs)) rest)
              }
     };
-  entryMask :: Set XName -> (,) XName XErased -> (,) XName XErased;
-  entryMask live ((,) name rhs) =
-    (,) name (if Set.member Optimize.compareName name live then rhs else XEInt 0);
-  entryGroup :: Set XName -> EntryGroup -> XErased -> XErased;
+  entryMask :: Set XName -> (,,) XName IR.RuntimeRep IR.CoreExpr -> (,,) XName IR.RuntimeRep IR.CoreExpr;
+  entryMask live ((,,) name rep rhs) =
+    (,,) name rep (if Set.member Optimize.compareName name live then rhs else IR.CInt 0);
+  entryGroup :: Set XName -> EntryGroup -> IR.CoreExpr -> IR.CoreExpr;
   entryGroup live group body =
     case group of {
-      EntryLet name rhs ->
-        case entryMask live ((,) name rhs) of {
-          (,) n value -> XELet n value body
+      EntryLet name rep rhs ->
+        case entryMask live ((,,) name rep rhs) of {
+          (,,) n r value -> IR.CLet n r value body
         };
-      EntryRec bindings -> XELetRec (L.map (entryMask live) bindings) body
+      EntryRec bindings -> IR.CLetRec (L.map (entryMask live) bindings) body
     };
-  entryRuntimeKeyWithHints :: IntMap ScalarHint.ScalarHint -> XErased -> (,) String (Maybe String);
+  entryRuntimeKeyWithHints :: IntMap ScalarHint.ScalarHint -> IR.CoreExpr -> (,) String (Maybe String);
   -- Freshen identities before constructing the dependency map, independently
   -- of their original allocation, then normalize again after masking so
   -- binder allocations inside an irrelevant body cannot move live identities.

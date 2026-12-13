@@ -1,7 +1,8 @@
 -- mlf:syntax mlf-haskell-v1
 module Tests.Helpers where
 import MLF.Primitive hiding (Eq, fail, fmap)
-import Bootstrap.Types
+import Bootstrap.Types hiding (Core(..))
+import Bootstrap.RuntimeIR
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.IntMap as IM
@@ -43,7 +44,7 @@ instance Eq Graph where { eq a b = eq (G.nodes a) (G.nodes b) && eq (G.links a) 
 instance Eq XName where { eq = S.eqName }
 instance Eq XTyVar where { eq = S.eqTyVar }
 instance Eq XType where { eq = equalType }
-instance Eq XErased where { eq = X.equalErased }
+instance Eq CoreExpr where { eq = X.equalErased }
 instance Eq Primitive where { eq a b = P.primitiveCode a == P.primitiveCode b }
 instance Eq Phase where { eq a b = eqString (C.prettyPhase a) (C.prettyPhase b) }
 instance Eq SType where { eq = SE.eqType }
@@ -65,7 +66,7 @@ instance forall a b. (Show a, Show b) => Show (Either a b) where
 instance Show CompileError where { show = C.prettyError }
 instance Show XType where { show = Pretty.prettyType }
 instance Show SExpr where { show a = "source expression" }
-instance Show XErased where { show a = "erased target" }
+instance Show CoreExpr where { show a = "erased target" }
 instance Show Graph where { show g = "Graph(" ++ show (G.nextId g) ++ ")" }
 instance Show Permission where
   show Green = "Green"

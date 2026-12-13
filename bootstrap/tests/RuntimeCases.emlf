@@ -1,7 +1,8 @@
 -- mlf:syntax mlf-haskell-v1
 module Main where
 import MLF.Primitive
-import Bootstrap.Types
+import Bootstrap.Types hiding (Core(..))
+import Bootstrap.RuntimeIR
 import Bootstrap.Std
 import qualified Bootstrap.Runtime as R
 import qualified Bootstrap.Data as D
@@ -10,8 +11,8 @@ runtimeData = case D.validateDeclarations [] of
   Left message -> panic message
   Right value -> value
 evaluate term = R.evaluate runtimeData (R.REnv MapEmpty) term
-erasedCall primitive arguments = foldl XEApp (XEPrimitive primitive) arguments
-poison message = erasedCall PPanic ((:) (XEString message) [])
+erasedCall primitive arguments = mkApp (CPrim primitive) arguments
+poison message = erasedCall PPanic ((:) (CString message) [])
 expectInteger expected term = case R.integer (evaluate term) of
   Right value -> if value == expected then return () else panic "direct primitive returned a different value"
   Left message -> panic message
@@ -19,20 +20,20 @@ expectError expected term = case evaluate term of
   Left message -> if eqString message expected then return () else panic ("direct primitive changed error: " ++ message)
   Right value -> panic "direct primitive lost its error"
 primitiveApplications = do
-  expectInteger 2 (erasedCall PStringLength ((:) (XEString "λ😀") []))
-  expectInteger 6 (erasedCall PStringUtf8Length ((:) (XEString "λ😀") []))
+  expectInteger 2 (erasedCall PStringLength ((:) (CString "λ😀") []))
+  expectInteger 6 (erasedCall PStringUtf8Length ((:) (CString "λ😀") []))
   expectError "byte length argument" (erasedCall PStringUtf8Length [poison "byte length argument"])
-  expectInteger 7 (erasedCall PAddInt ((:) (XEInt 3) ((:) (XEInt 4) [])))
-  expectInteger 11 (erasedCall PIfThenElse ((:) (XEBool True) ((:) (XEInt 11) ((:) (poison "unused branch") []))))
-  expectInteger 13 (erasedCall PIfThenElse ((:) (XEBool False) ((:) (poison "unused branch") ((:) (XEInt 13) []))))
+  expectInteger 7 (erasedCall PAddInt ((:) (CInt 3) ((:) (CInt 4) [])))
+  expectInteger 11 (erasedCall PIfThenElse ((:) (CBool True) ((:) (CInt 11) ((:) (poison "unused branch") []))))
+  expectInteger 13 (erasedCall PIfThenElse ((:) (CBool False) ((:) (poison "unused branch") ((:) (CInt 13) []))))
   let argument = XName 91 "argument"
-  let identity = XEAbs argument (XEVar argument)
-  expectInteger 17 (XEApp (erasedCall PSeq ((:) identity ((:) identity []))) (XEInt 17))
+  let identity = CLam argument RepPtr (CVar argument)
+  expectInteger 17 (CApp (erasedCall PSeq ((:) identity ((:) identity []))) (CInt 17))
   expectError "first argument" (erasedCall PAddInt ((:) (poison "first argument") ((:) (poison "second argument") [])))
-  expectError "direct panic" (XEApp (poison "direct panic") (XEInt 0))
-  expectError "runtime application of a non-function" (erasedCall PShowInt ((:) (XEInt 3) ((:) (XEInt 4) [])))
-  expectError "runtime application of a non-function" (erasedCall PGetArgCount ((:) (XEInt 0) []))
-  case evaluate (erasedCall PAddInt ((:) (XEInt 19) [])) of
+  expectError "direct panic" (CApp (poison "direct panic") (CInt 0))
+  expectError "runtime application of a non-function" (erasedCall PShowInt ((:) (CInt 3) ((:) (CInt 4) [])))
+  expectError "runtime application of a non-function" (erasedCall PGetArgCount ((:) (CInt 0) []))
+  case evaluate (erasedCall PAddInt ((:) (CInt 19) [])) of
     Left message -> panic message
     Right partial -> case R.integer (R.apply runtimeData partial (Right (R.RInteger 23))) of
       Right value -> if value == 42 then return () else panic "partial primitive lost its captured argument"
