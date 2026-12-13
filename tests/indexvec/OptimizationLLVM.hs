@@ -14,7 +14,9 @@ import qualified Bootstrap.LLVM.Core as Core
 import qualified Bootstrap.LLVM.FunctionPolicy as Policy
 import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.Optimize as O
-import qualified Bootstrap.LLVM.Result as R
+import qualified Bootstrap.LLVM.ConstructorFacts as CF
+import qualified Bootstrap.LLVM.ScalarHint as SH
+import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
@@ -1298,7 +1300,7 @@ cprResultChecks = do
       check "Prod2 @mlf.result.30 omits optnone" False ("optnone" `isInfixOf` body)
       check "Prod2 avoids @mlf.construct.2" False ("@mlf.construct.2(" `isInfixOf` body)
       check "Prod2 packs fields lazily via thunk (never forces inside worker)" False ("@mlf.force" `isInfixOf` body)
-  -- 7. Strict ResultShape mutual exclusion (0+2, 1+2, prod3 all rejected by R.plan).
+  -- 7. Strict ReturnLowering mutual exclusion (0+2, 1+2, prod3 all rejected by WorkerWrapper).
   let mixed02 =
         T.XELet (name 40)
           (T.XEAbs (name 41)
@@ -1332,9 +1334,15 @@ cprResultChecks = do
           (T.XEAbs (name 53)
             (T.XECase (T.XEApp (var 51) (var 53))
               [T.XErasedAlternative (T.XConstructorPattern "Triple" [T.Just (name 54), T.Nothing, T.Nothing]) (var 54)]))
-  check "ResultShape rejects 0+2 mixed sum/product" True (M.null (R.plan cs (A.analyze mixed02) S.empty mixed02))
-  check "ResultShape rejects 1+2 mixed sum/product" True (M.null (R.plan cs (A.analyze mixed12) S.empty mixed12))
-  check "ResultShape rejects prod3" True (M.null (R.plan cs (A.analyze prod3) S.empty prod3))
+      hasCprPlan prog wid =
+        let plan = WW.planWorkerWrapperWithFacts WW.emptyCodegenFacts cs M.empty IM.empty
+                     IS.empty IS.empty IS.empty IS.empty IM.empty (A.analyze prog) prog
+         in case WW.lookupWorkerSpec plan wid of
+              T.Just spec -> WW.hasCprReturn spec
+              T.Nothing -> False
+  check "ReturnLowering rejects 0+2 mixed sum/product" False (hasCprPlan mixed02 (name 40))
+  check "ReturnLowering rejects 1+2 mixed sum/product" False (hasCprPlan mixed12 (name 45))
+  check "ReturnLowering rejects prod3" False (hasCprPlan prod3 (name 51))
   -- 8. Nested mixed { i64, ptr } inside { ptr, ptr } CPR chaining.
   let nestedMixed =
         T.XELet (name 60) maybeWorker
@@ -1452,8 +1460,8 @@ cprResultChecks = do
           T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 98)]) (var 98)
         ]
       capturingScrutinee = T.XELet (name 97) (T.XEInt 1) (T.XEApp (var 90) (var 97))
-      (peeledCaptureFrames, _) = R.unwrapScrutinee outerAltsUsingX capturingScrutinee
-  check "unwrapScrutinee refuses to peel binder free in outer alternatives" True
+      (peeledCaptureFrames, _) = Codegen.unwrapCprScrutinee outerAltsUsingX capturingScrutinee
+  check "unwrapCprScrutinee refuses to peel binder free in outer alternatives" True
     (null peeledCaptureFrames)
   -- 13. Consumer-side sinking (Red Line #1): sink invokeResult down through PSeq + Box (with shadowing!) + lazy XELet; never hoist.
   let sinkProgram =
@@ -1498,16 +1506,16 @@ cprResultChecks = do
           [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (T.XECase (var 112) simpleAlts),
             T.XErasedAlternative (T.XConstructorPattern "Just" [T.Nothing]) (T.XEInt 0)
           ]
-  check "unwrapConsumerCase rejects binder free in intermediate XELet RHS" True
-    (case R.unwrapConsumerCase (name 112) rejFreeInLet of { T.Nothing -> True; T.Just _ -> False })
-  check "unwrapConsumerCase rejects binder free in intermediate PSeq first" True
-    (case R.unwrapConsumerCase (name 112) rejFreeInSeq of { T.Nothing -> True; T.Just _ -> False })
-  check "unwrapConsumerCase rejects binder shadowed in intermediate XELet" True
-    (case R.unwrapConsumerCase (name 112) rejShadowed of { T.Nothing -> True; T.Just _ -> False })
-  check "unwrapConsumerCase rejects crossing XEAbs" True
-    (case R.unwrapConsumerCase (name 112) rejLambda of { T.Nothing -> True; T.Just _ -> False })
-  check "unwrapConsumerCase rejects crossing multi-branch XECase" True
-    (case R.unwrapConsumerCase (name 112) rejMultiCase of { T.Nothing -> True; T.Just _ -> False })
+  check "unwrapCprConsumerCase rejects binder free in intermediate XELet RHS" True
+    (case Codegen.unwrapCprConsumerCase (name 112) rejFreeInLet of { T.Nothing -> True; T.Just _ -> False })
+  check "unwrapCprConsumerCase rejects binder free in intermediate PSeq first" True
+    (case Codegen.unwrapCprConsumerCase (name 112) rejFreeInSeq of { T.Nothing -> True; T.Just _ -> False })
+  check "unwrapCprConsumerCase rejects binder shadowed in intermediate XELet" True
+    (case Codegen.unwrapCprConsumerCase (name 112) rejShadowed of { T.Nothing -> True; T.Just _ -> False })
+  check "unwrapCprConsumerCase rejects crossing XEAbs" True
+    (case Codegen.unwrapCprConsumerCase (name 112) rejLambda of { T.Nothing -> True; T.Just _ -> False })
+  check "unwrapCprConsumerCase rejects crossing multi-branch XECase" True
+    (case Codegen.unwrapCprConsumerCase (name 112) rejMultiCase of { T.Nothing -> True; T.Just _ -> False })
   -- 15. Production-side XELetRec (non-worker value binding) + PSeq fidelity (Red Line #2).
   let prodRecSeqWorker =
         T.XEAbs (name 120)
@@ -1537,15 +1545,11 @@ cprResultChecks = do
         ("call ptr @mlf.worker.121(" `isInfixOf` body)
       check "production-side XELetRec emits hole/fill for non-worker binding in @mlf.result.124" True
         ("@mlf_hole" `isInfixOf` body && "@mlf_fill" `isInfixOf` body)
-  -- 16. planWithRoots hook (Red Line #3): zero-call worker excluded by plan, admitted only by planWithRoots.
+  -- 16. On-demand @mlf.result.* emission: zero-call worker emits zero dead @mlf.result.* definitions.
   let zeroCallProg = T.XELet (name 130) maybeWorker (T.XEInt 0)
-      zeroFs = A.analyze zeroCallProg
-      planDefault = R.plan cs zeroFs S.empty zeroCallProg
-      planExtra = R.planWithRoots (S.singleton (name 130)) cs zeroFs S.empty zeroCallProg
-  check "R.plan admits no zero-call workers (zero dead @mlf.result.*)" True
-    (M.null planDefault)
-  check "R.planWithRoots admits explicitly requested extraRoots" True
-    (M.member O.compareName (name 130) planExtra)
+  irZeroCall <- gen zeroCallProg
+  check "zero-call worker emits no dead @mlf.result.*" False
+    ("@mlf.result.130(" `isInfixOf` irZeroCall)
 
 staticStringExportChecks :: IO ()
 staticStringExportChecks = do
@@ -1767,8 +1771,141 @@ directExportWorkerPromotionChecks = do
       check "promoted LazyTailWorker preserves noinline optnone policy" True
         ("define ptr @mlf_crate_lazy_w_0(ptr %a0) noinline optnone {" `isInfixOf` ir)
 
+m2CodegenChecks :: IO ()
+m2CodegenChecks = do
+  let cs = M.fromList H.v_compareString
+        [ ("Nothing", (0, 0)),
+          ("Just", (1, 1)),
+          ("Pair", (2, 2)),
+          ("SPair", (3, 2)),
+          ("Unit", (4, 0))
+        ]
+      functionBlock headerPrefix ir =
+        case find (headerPrefix `isPrefixOf`) (lines ir) of
+          Nothing -> Nothing
+          Just hdr ->
+            let rest = drop 1 (dropWhile (/= hdr) (lines ir))
+             in Just (unlines (hdr : takeWhile (/= "}") rest))
+  -- 1. Multi-rep JoinTarget + patchJoinPhis supports double, i64, and ptr phi nodes.
+  let jState =
+        B.JoinState
+          (IM.singleton 7 (B.JoinTarget "joinrec.7" [("ptr", "%jp.0"), ("double", "%jp.1"), ("i64", "%jp.2")] [0, 1, 2]))
+          (IM.singleton 7 [("back", ["%p1", "%d1", "%i1"]), ("entry", ["%p0", "%d0", "%i0"])])
+      patched = map H.unpack (B.patchJoinPhis jState [H.literal ";;JOIN_PHI:7"])
+  check "patchJoinPhis emits ptr phi" True ("  %jp.0 = phi ptr [ %p0, %entry ], [ %p1, %back ]" `elem` patched)
+  check "patchJoinPhis emits double phi" True ("  %jp.1 = phi double [ %d0, %entry ], [ %d1, %back ]" `elem` patched)
+  check "patchJoinPhis emits i64 phi" True ("  %jp.2 = phi i64 [ %i0, %entry ], [ %i1, %back ]" `elem` patched)
+  -- 2. Unboxed Double worker via ScalarHint (monomorphic HintDouble): zero @mlf_double inside loop + musttail call double.
+  let dblLoopFn = name 1010
+      dblN = name 1011
+      dblAcc = name 1012
+      dblLoopBody =
+        T.XEAbs dblN
+          (T.XEAbs dblAcc
+            (prim T.PIfThenElse
+              [ prim T.PEqInt [var 1011, T.XEInt 0],
+                var 1012,
+                T.XEApp (T.XEApp (var 1010) (prim T.PSubInt [var 1011, T.XEInt 1]))
+                  (prim T.PAddDouble [var 1012, T.XEDouble 1.0])
+              ]))
+      dblProg =
+        T.XELetRec [(dblLoopFn, dblLoopBody)]
+          (prim T.PAddDouble
+            [ T.XEApp (T.XEApp (var 1010) (T.XEInt 10)) (T.XEDouble 0.0),
+              T.XEApp (T.XEApp (var 1010) (T.XEInt 5)) (T.XEDouble 1.0)
+            ])
+      dblHints = IM.fromList [(1011, SH.HintInt), (1012, SH.HintDouble)]
+      dblFacts = WW.CodegenFacts CF.emptyFacts IM.empty dblHints
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts dblFacts B.NoStaticBindings M.empty True S.empty cs M.empty dblProg of
+    T.Left err -> fail ("m2CodegenChecks unboxed double failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case functionBlock "define private double @mlf.result.1010(" ir of
+        Nothing -> fail ("missing unboxed double worker @mlf.result.1010 in:\n" ++ take 600 ir)
+        Just body -> do
+          check "unboxed double worker takes double parameter" True ("double %d1" `isInfixOf` body)
+          check "unboxed double worker uses fadd double directly" True ("fadd double " `isInfixOf` body)
+          check "unboxed double worker avoids @mlf_double inside loop" False ("@mlf_double(" `isInfixOf` body)
+          check "unboxed double worker emits musttail call double" True ("musttail call double @mlf.result.1010(" `isInfixOf` body)
+  -- 3. Saturated strict constructor inlining via wrapperIds (arbitrary binder name, zero "$strict$" heuristic).
+  let strictWrapperId = T.XName 1020 "custom_strict_ctor_fn"
+      strictArgA = name 1021
+      strictArgB = name 1022
+      strictWrapperBody =
+        T.XEAbs strictArgA
+          (T.XEAbs strictArgB
+            (prim T.PSeq [var 1021, T.XEApp (T.XEApp (T.XEConstructor "SPair") (var 1021)) (var 1022)]))
+      strictCaller = name 1023
+      strictX = name 1024
+      strictY = name 1025
+      strictProg =
+        T.XELet strictWrapperId strictWrapperBody
+          (T.XELet strictCaller
+            (T.XEAbs strictX
+              (T.XEAbs strictY
+                (T.XEApp (T.XEApp (T.XEVar strictWrapperId) (var 1024)) (var 1025))))
+            (T.XEApp (T.XEApp (T.XEConstructor "Pair")
+              (T.XEApp (T.XEApp (var 1023) (T.XEInt 1)) (T.XEInt 2)))
+              (T.XEApp (T.XEApp (var 1023) (T.XEInt 3)) (T.XEInt 4))))
+      strictFacts = WW.CodegenFacts CF.emptyFacts (IM.singleton 1020 (H.literal "SPair", [True, False])) IM.empty
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts strictFacts B.NoStaticBindings M.empty True S.empty cs M.empty strictProg of
+    T.Left err -> fail ("m2CodegenChecks strict wrapper failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case functionBlock "define private ptr @mlf.worker.1023(" ir of
+        Nothing -> fail "missing @mlf.worker.1023"
+        Just body -> do
+          check "strict wrapper call inlines constructor directly without calling wrapper worker" False
+            ("@mlf.worker.1020(" `isInfixOf` body)
+          check "strict wrapper call emits inline @mlf.construct.2" True
+            ("@mlf.construct.2(" `isInfixOf` body)
+  -- 4. PWriteSTArray conditional zero write barrier: proven WHNF + HintInt elides @mlf.wb.slot; unforced thunk retains it.
+  let arrP = name 1030
+      idxP = name 1031
+      valP = name 1032
+      wbElideProg =
+        T.XELet (name 1033)
+          (T.XEAbs arrP
+            (T.XEAbs idxP
+              (T.XEAbs valP
+                (prim T.PRunST
+                  [ prim T.PSeq
+                      [ var 1032,
+                        prim T.PWriteSTArray [var 1030, var 1031, var 1032]
+                      ]
+                  ]))))
+          (var 1033)
+      wbRetainProg =
+        T.XELet (name 1034)
+          (T.XEAbs arrP
+            (T.XEAbs idxP
+              (T.XEAbs valP
+                (prim T.PRunST
+                  [ prim T.PWriteSTArray [var 1030, var 1031, var 1032]
+                  ]))))
+          (var 1034)
+      wbFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1032 SH.HintInt)
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts wbFacts B.NoStaticBindings M.empty True S.empty cs M.empty wbElideProg of
+    T.Left err -> fail ("m2CodegenChecks wbElide failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case functionBlock "define private ptr @mlf.worker.1033(" ir of
+        Nothing -> fail "missing @mlf.worker.1033"
+        Just body ->
+          check "proven WHNF + HintInt PWriteSTArray elides @mlf.wb.slot" False
+            ("@mlf.wb.slot(" `isInfixOf` body)
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts wbFacts B.NoStaticBindings M.empty True S.empty cs M.empty wbRetainProg of
+    T.Left err -> fail ("m2CodegenChecks wbRetain failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case functionBlock "define private ptr @mlf.worker.1034(" ir of
+        Nothing -> fail "missing @mlf.worker.1034"
+        Just body ->
+          check "unforced lazy thunk PWriteSTArray retains @mlf.wb.slot even with HintInt" True
+            ("@mlf.wb.slot(" `isInfixOf` body)
+
 run :: IO ()
-run = directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = m2CodegenChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

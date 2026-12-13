@@ -15,10 +15,18 @@ module Bootstrap.LLVM.Build where {
   import qualified Bootstrap.LLVM.Analysis as A;
   import qualified Bootstrap.LLVM.Core as Core;
   import qualified Bootstrap.LLVM.Optimize as O;
-  import qualified Bootstrap.LLVM.Result as R;
-  import qualified Bootstrap.LLVM.LazyProducer as V;
+  import qualified Bootstrap.LLVM.ScalarHint as SH;
+  import qualified Bootstrap.LLVM.WorkerWrapper as WW;
   -- A boxed worker parameter can carry an evaluated indirection between calls.
-  data CGBinding = CGBinding String Bool | CGWorkerArgument String Bool | CGSlot String Bool | CGFrameCapture String Int Int;
+  -- M2 extends CGBinding with unboxed Double/Int64 registers and unpacked single-constructor products.
+  data CGBinding
+    = CGBinding String Bool
+    | CGWorkerArgument String Bool
+    | CGSlot String Bool
+    | CGFrameCapture String Int Int
+    | CGUnboxedDouble String
+    | CGUnboxedInt String
+    | CGUnboxedProd String (IntMap CGBinding);
   data Scalar = Boxed String | Floating String;
   data NativeMode = General | UnboxedDouble | NonnegativeInt | SmallIndex;
   data WorkerEscapes = WorkerEscapes IntSet IntSet IntSet;
@@ -78,7 +86,7 @@ module Bootstrap.LLVM.Build where {
     | FamilyScope (Map String ((,) Int Int)) FunctionScope
     | CoreBodyScope (IntMap Core.CoreExpr) FunctionScope;
   workerPadding :: Output -> Int -> Int;
-  workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopePadding scope key;
+  workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopePadding scope key;
   scopePadding :: FunctionScope -> Int -> Int;
   scopePadding scope key = case scope of {
     PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes;
@@ -88,8 +96,8 @@ module Bootstrap.LLVM.Build where {
     _ -> 0
   };
   withWorkerPadding :: IntMap Int -> Output -> Output;
-  withWorkerPadding sizes (Output a b c d e f scope h i j k l m n o p q r s t u v w) =
-    Output a b c d e f (addScopePadding sizes scope) h i j k l m n o p q r s t u v w;
+  withWorkerPadding sizes (Output a b c d e f scope h i j k l m n o p q r s t u v) =
+    Output a b c d e f (addScopePadding sizes scope) h i j k l m n o p q r s t u v;
   addScopePadding :: IntMap Int -> FunctionScope -> FunctionScope;
   addScopePadding sizes scope = case scope of {
     StaticScope bindings inner -> StaticScope bindings (addScopePadding sizes inner);
@@ -101,11 +109,11 @@ module Bootstrap.LLVM.Build where {
   withCoreBodies bodies state =
     if IM.null bodies then state
     else case state of {
-      Output a b c d e f scope h i j k l m n o p q r s t u v w ->
-        Output a b c d e f (CoreBodyScope bodies scope) h i j k l m n o p q r s t u v w
+      Output a b c d e f scope h i j k l m n o p q r s t u v ->
+        Output a b c d e f (CoreBodyScope bodies scope) h i j k l m n o p q r s t u v
     };
   lookupCoreBody :: Output -> Int -> Maybe Core.CoreExpr;
-  lookupCoreBody (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopeCoreBody scope key;
+  lookupCoreBody (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopeCoreBody scope key;
   scopeCoreBody :: FunctionScope -> Int -> Maybe Core.CoreExpr;
   scopeCoreBody scope key = case scope of {
     CoreBodyScope bodies _ -> IM.lookup key bodies;
@@ -118,12 +126,12 @@ module Bootstrap.LLVM.Build where {
   withStaticBindings bindings state = case bindings of {
     NoStaticBindings -> state;
     _ -> case state of {
-      Output a b c d e f scope h i j k l m n o p q r s t u v w ->
-        Output a b c d e f (StaticScope bindings scope) h i j k l m n o p q r s t u v w
+      Output a b c d e f scope h i j k l m n o p q r s t u v ->
+        Output a b c d e f (StaticScope bindings scope) h i j k l m n o p q r s t u v
     }
   };
   staticBindings :: Output -> StaticBindings;
-  staticBindings (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = scopeStatic scope;
+  staticBindings (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = scopeStatic scope;
   scopeStatic :: FunctionScope -> StaticBindings;
   scopeStatic scope = case scope of {
     StaticScope bindings _ -> bindings;
@@ -133,7 +141,7 @@ module Bootstrap.LLVM.Build where {
     _ -> NoStaticBindings
   };
   constructorFamilies :: Output -> Map String ((,) Int Int);
-  constructorFamilies (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = scopeFamilies scope;
+  constructorFamilies (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = scopeFamilies scope;
   scopeFamilies :: FunctionScope -> Map String ((,) Int Int);
   scopeFamilies scope = case scope of {
     FamilyScope families _ -> families;
@@ -187,13 +195,27 @@ module Bootstrap.LLVM.Build where {
   data ConstructorLayout = ConstructorLayout (Map String ((,) Int Int)) (Map Int ((,,) Int Int CaseDispatch));
   data CaptureSnapshots = CaptureSnapshots Int ([] ((,,) Int Int Int));
   data CaptureUses = CaptureUses Bool IntSet (Maybe Int) CaptureSnapshots;
-  data JoinTarget = JoinTarget String ([] String) ([] Int);
+  -- Multi-representation join point targets: each parameter carries (llvmType, regName)
+  -- supporting ptr, i64, double, and 2-register CPR aggregates ({ i64, ptr }, { ptr, ptr }, { i64, i64 }).
+  data JoinTarget = JoinTarget String ([] ((,) String String)) ([] Int);
   joinTargetLabel :: JoinTarget -> String;
   joinTargetLabel (JoinTarget lbl _ _) = lbl;
+  joinTargetTypedParams :: JoinTarget -> [] ((,) String String);
+  joinTargetTypedParams (JoinTarget _ ps _) = ps;
+  joinTargetParamTypes :: JoinTarget -> [] String;
+  joinTargetParamTypes (JoinTarget _ ps _) = L.map L.fst ps;
   joinTargetParams :: JoinTarget -> [] String;
-  joinTargetParams (JoinTarget _ ps _) = ps;
+  joinTargetParams (JoinTarget _ ps _) = L.map L.snd ps;
   joinTargetStrictOrder :: JoinTarget -> [] Int;
   joinTargetStrictOrder (JoinTarget _ _ order) = order;
+  zeroValueForType :: String -> String;
+  zeroValueForType ty =
+    if eqString ty "ptr" then "null"
+    else if eqString ty "i64" then "0"
+    else if eqString ty "double" then "0.0"
+    else "zeroinitializer";
+  llvmTypeForCoreRep :: Core.CoreRep -> String;
+  llvmTypeForCoreRep = Core.coreRepLlvmType;
   data JoinState = JoinState (IntMap JoinTarget) (IntMap ([] ((,) String ([] String))));
   emptyJoinState :: JoinState;
   emptyJoinState = JoinState IM.empty IM.empty;
@@ -214,8 +236,11 @@ module Bootstrap.LLVM.Build where {
   });
   registerJoinTarget :: Int -> String -> [] String -> [] Int -> Build ();
   registerJoinTarget jid lbl paramRegs strictOrder =
+    registerJoinTargetTyped jid lbl (L.map (\r -> (,) "ptr" r) paramRegs) strictOrder;
+  registerJoinTargetTyped :: Int -> String -> [] ((,) String String) -> [] Int -> Build ();
+  registerJoinTargetTyped jid lbl typedParams strictOrder =
     updateJoinState (\(JoinState targets incoming) ->
-      JoinState (IM.insert jid (JoinTarget lbl paramRegs strictOrder) targets) incoming);
+      JoinState (IM.insert jid (JoinTarget lbl typedParams strictOrder) targets) incoming);
   lookupJoinTarget :: Int -> Build (Maybe JoinTarget);
   lookupJoinTarget jid = gets (\state -> case joinStateOf state of {
     JoinState targets _ -> IM.lookup jid targets
@@ -247,17 +272,18 @@ module Bootstrap.LLVM.Build where {
           Just jid ->
             case IM.lookup jid targets of {
               Nothing -> [];
-              Just (JoinTarget _ paramRegs _) ->
+              Just (JoinTarget _ typedParams _) ->
                 let {
                   edges = L.reverse (IM.findWithDefault [] jid incoming);
-                  emitParam ((,) idx reg) =
+                  emitParam ((,) idx ((,) ty reg)) =
                     if L.null edges
-                    then "  " ++ reg ++ " = select i1 true, ptr null, ptr null"
-                    else "  " ++ reg ++ " = phi ptr " ++
+                    then let { z = zeroValueForType ty } in
+                      "  " ++ reg ++ " = select i1 true, " ++ ty ++ " " ++ z ++ ", " ++ ty ++ " " ++ z
+                    else "  " ++ reg ++ " = phi " ++ ty ++ " " ++
                       L.intercalate ", "
                         (L.map (\((,) pred vals) ->
                           "[ " ++ L.index vals idx ++ ", %" ++ pred ++ " ]") edges)
-                } in L.map emitParam (L.zip (L.range 0 (L.length paramRegs - 1)) paramRegs)
+                } in L.map emitParam (L.zip (L.range 0 (L.length typedParams - 1)) typedParams)
             }
         }
         else (:) line []
@@ -388,54 +414,56 @@ module Bootstrap.LLVM.Build where {
                                                                                                                                                                                                                      String
                                                                                                                                                                                                                      ([]
                                                                                                                                                                                                                       Bool)) (Set
-                                                                                                                                                                                                                              XName) (Map XName R.ResultInfo) (Map XName V.ProducerPlan) (Map ([] String) String);
+                                                                                                                                                                                                                              XName) WW.WorkerWrapperPlan (Map ([] String) String);
   callbacks :: Output -> Map ([] String) String;
-  callbacks (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f22;
+  callbacks (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f21;
   withCallbacks :: Map ([] String) String -> Output -> Output;
-  withCallbacks value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 value;
-  producerPlans :: Output -> Map XName V.ProducerPlan;
-  producerPlans (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f21;
-  resultPlans :: Output -> Map XName R.ResultInfo;
-  resultPlans (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f20;
+  withCallbacks value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 value;
+  workerWrapperPlan :: Output -> WW.WorkerWrapperPlan;
+  workerWrapperPlan (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f20;
+  strictWrappers :: Output -> IntMap ((,) String ([] Bool));
+  strictWrappers state = WW.wwpStrictWrappers (workerWrapperPlan state);
+  scalarHints :: Output -> IntMap SH.ScalarHint;
+  scalarHints state = WW.wwpHints (workerWrapperPlan state);
   serial :: Output -> Int;
-  serial (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f0;
+  serial (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f0;
   withSerial :: Int -> Output -> Output;
-  withSerial value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    seq value (Output value f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22);
+  withSerial value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    seq value (Output value f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21);
   instructions :: Output -> [] String;
   instructions state = case functionInstructions state of { FunctionInstructions _ lines _ _ _ -> lines };
   functionInstructions :: Output -> FunctionInstructions;
-  functionInstructions (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f1;
+  functionInstructions (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f1;
   withInstructions :: FunctionInstructions -> Output -> Output;
-  withInstructions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 value f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withInstructions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 value f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21;
   block :: Output -> String;
-  block (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f2;
+  block (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f2;
   withBlock :: String -> Output -> Output;
-  withBlock value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 value f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withBlock value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 value f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21;
   definitions :: Output -> [] String;
-  definitions (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f3;
+  definitions (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f3;
   withDefinitions :: [] String -> Output -> Output;
-  withDefinitions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 value f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withDefinitions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 value f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21;
   constants :: Output -> [] String;
-  constants (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f4;
+  constants (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f4;
   withConstants :: [] String -> Output -> Output;
-  withConstants value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 value f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withConstants value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 value f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21;
   constructors :: Output -> Map String ((,) Int Int);
   constructors state = case constructorLayout state of { ConstructorLayout tags _ -> tags };
   caseDispatches :: Output -> Map Int ((,,) Int Int CaseDispatch);
   caseDispatches state = case constructorLayout state of { ConstructorLayout _ plans -> plans };
   constructorLayout :: Output -> ConstructorLayout;
-  constructorLayout (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f5;
+  constructorLayout (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f5;
   withConstructors :: Map String ((,) Int Int) -> Output -> Output;
-  withConstructors value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 (ConstructorLayout value M.empty) f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withConstructors value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 (ConstructorLayout value M.empty) f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21;
   functions :: Output -> Map XName A.WorkerFunction;
-  functions (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = functionMap f6;
+  functions (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = functionMap f6;
   functionMap :: FunctionScope -> Map XName A.WorkerFunction;
   functionMap (FunctionScope fs _ _) = fs;
   functionMap (PaddedWorkerScope _ scope) = functionMap scope;
@@ -444,8 +472,8 @@ module Bootstrap.LLVM.Build where {
   functionMap (CoreBodyScope _ scope) = functionMap scope;
   largeWorkerModule state = M.size (functions state) > 128;
   withFunctions :: Map XName A.WorkerFunction -> Output -> Output;
-  withFunctions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 (replaceFunctionMap value f6) f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withFunctions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 (replaceFunctionMap value f6) f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21;
   replaceFunctionMap :: Map XName A.WorkerFunction -> FunctionScope -> FunctionScope;
   replaceFunctionMap value (FunctionScope _ names _) = FunctionScope value names Nothing;
   replaceFunctionMap value (PaddedWorkerScope sizes scope) = PaddedWorkerScope sizes (replaceFunctionMap value scope);
@@ -453,7 +481,7 @@ module Bootstrap.LLVM.Build where {
   replaceFunctionMap value (FamilyScope families scope) = FamilyScope families (replaceFunctionMap value scope);
   replaceFunctionMap value (CoreBodyScope bodies scope) = CoreBodyScope bodies (replaceFunctionMap value scope);
   workerEscapeIndex :: Output -> Maybe WorkerEscapes;
-  workerEscapeIndex (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = escapeIndex scope;
+  workerEscapeIndex (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = escapeIndex scope;
   escapeIndex :: FunctionScope -> Maybe WorkerEscapes;
   escapeIndex (FunctionScope _ _ index) = index;
   escapeIndex (PaddedWorkerScope _ scope) = escapeIndex scope;
@@ -461,7 +489,7 @@ module Bootstrap.LLVM.Build where {
   escapeIndex (FamilyScope _ scope) = escapeIndex scope;
   escapeIndex (CoreBodyScope _ scope) = escapeIndex scope;
   callbackNames :: Output -> XName -> XErased -> [] XName;
-  callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body =
+  callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body =
     scopeNames (scopeStatic scope) scope binder body;
   scopeNames :: StaticBindings -> FunctionScope -> XName -> XErased -> [] XName;
   scopeNames bindings (FunctionScope fs names _) binder body = case bindings of {
@@ -474,74 +502,74 @@ module Bootstrap.LLVM.Build where {
   scopeNames bindings (CoreBodyScope _ scope) binder body = scopeNames bindings scope binder body;
 
   workers :: Output -> Set String;
-  workers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f7;
+  workers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f7;
   withWorkers :: Set String -> Output -> Output;
-  withWorkers value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 value f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withWorkers value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 value f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21;
   wrappers :: Output -> Map XName String;
-  wrappers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f8;
+  wrappers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f8;
   withWrappers :: Map XName String -> Output -> Output;
-  withWrappers value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 f7 value f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withWrappers value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 f7 value f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21;
   numericKernels :: Output -> Set XName;
-  numericKernels (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
+  numericKernels (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
     f9;
   withNumericKernels :: Set XName -> Output -> Output;
-  withNumericKernels value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 value f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withNumericKernels value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 value f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21;
   kernelWorkers :: Output -> Set ((,) XName ([] NativeMode));
-  kernelWorkers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
+  kernelWorkers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
     f10;
   withKernelWorkers :: Set ((,) XName ([] NativeMode)) -> Output -> Output;
-  withKernelWorkers value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 value f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withKernelWorkers value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 value f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21;
   collectingKernels :: Output -> Set XName;
-  collectingKernels (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
+  collectingKernels (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
     f11;
   withCollectingKernels :: Set XName -> Output -> Output;
-  withCollectingKernels value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 value f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withCollectingKernels value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 value f12 f13 f14 f15 f16 f17 f18 f19 f20 f21;
   kernelEntries :: Output -> Map XName String;
-  kernelEntries (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
+  kernelEntries (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
     f12;
   withKernelEntries :: Map XName String -> Output -> Output;
-  withKernelEntries value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 value f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withKernelEntries value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 value f13 f14 f15 f16 f17 f18 f19 f20 f21;
   inlinePrimitives :: Output -> Bool;
-  inlinePrimitives (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
+  inlinePrimitives (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
     f13;
   withInlinePrimitives :: Bool -> Output -> Output;
-  withInlinePrimitives value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 value f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  withInlinePrimitives value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 value f14 f15 f16 f17 f18 f19 f20 f21;
   scalarRanges :: Output -> Map String ((,) Int Int);
-  scalarRanges (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f14;
+  scalarRanges (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f14;
   withScalarRanges :: Map String ((,) Int Int) -> Output -> Output;
-  withScalarRanges value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 value f15 f16 f17 f18 f19 f20 f21 f22;
+  withScalarRanges value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 value f15 f16 f17 f18 f19 f20 f21;
   arrayViews :: Output -> Map String ((,) String String);
-  arrayViews (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f15;
+  arrayViews (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f15;
   withArrayViews :: Map String ((,) String String) -> Output -> Output;
-  withArrayViews value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 value f16 f17 f18 f19 f20 f21 f22;
+  withArrayViews value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 value f16 f17 f18 f19 f20 f21;
   unboxedDoubles :: Output -> Map String String;
-  unboxedDoubles (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
+  unboxedDoubles (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
     f16;
   withUnboxedDoubles :: Map String String -> Output -> Output;
-  withUnboxedDoubles value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 value f17 f18 f19 f20 f21 f22;
+  withUnboxedDoubles value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 value f17 f18 f19 f20 f21;
   forcedValues :: Output -> Map String String;
-  forcedValues (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f17;
+  forcedValues (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f17;
   withForcedValues :: Map String String -> Output -> Output;
-  withForcedValues value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 value f18 f19 f20 f21 f22;
+  withForcedValues value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 value f18 f19 f20 f21;
   constructorFacts :: Output -> Map String ([] Bool);
-  constructorFacts (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
+  constructorFacts (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
     f18;
   stateWorkers :: Output -> Set XName;
-  stateWorkers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f19;
+  stateWorkers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f19;
   withStateWorkers :: Set XName -> Output -> Output;
-  withStateWorkers value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 value f20 f21 f22;
+  withStateWorkers value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
+    Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 value f20 f21;
   data Build a = Build (Output -> Either String ((,) a Output));
   runBuild :: forall a. Build a -> Output -> Either String ((,) a Output);
   runBuild (Build run) state = run state;
@@ -603,9 +631,27 @@ module Bootstrap.LLVM.Build where {
   compareKernel :: (,) XName ([] NativeMode) -> (,) XName ([] NativeMode) -> Int;
   compareKernel = L.comparePair O.compareName (L.compareList compareMode);
   operand :: CGBinding -> String;
-  operand binding = case binding of { CGFrameCapture value _ _ -> value; CGBinding value _ -> value; CGWorkerArgument value _ -> value; CGSlot _ _ -> panic "LLVM slot operand must be loaded" };
+  operand binding =
+    case binding of {
+      CGFrameCapture value _ _ -> value;
+      CGBinding value _ -> value;
+      CGWorkerArgument value _ -> value;
+      CGSlot _ _ -> panic "LLVM slot operand must be loaded";
+      CGUnboxedDouble _ -> panic "LLVM unboxed double operand must be boxed";
+      CGUnboxedInt _ -> panic "LLVM unboxed int operand must be boxed";
+      CGUnboxedProd _ _ -> panic "LLVM unboxed product operand must be boxed"
+    };
   evaluated :: CGBinding -> Bool;
-  evaluated binding = case binding of { CGFrameCapture _ _ _ -> False; CGBinding _ forced -> forced; CGWorkerArgument _ forced -> forced; CGSlot _ forced -> forced };
+  evaluated binding =
+    case binding of {
+      CGFrameCapture _ _ _ -> False;
+      CGBinding _ forced -> forced;
+      CGWorkerArgument _ forced -> forced;
+      CGSlot _ forced -> forced;
+      CGUnboxedDouble _ -> True;
+      CGUnboxedInt _ -> True;
+      CGUnboxedProd _ _ -> True
+    };
   fresh :: String -> Build String;
   fresh prefix =
     do {
@@ -656,6 +702,92 @@ module Bootstrap.LLVM.Build where {
   callTyped ty name arguments = do {
     if eqString ty "ptr" then markInstruction (Policy.pointerCall name) else cgPure ();
     result (concatStringList ((:) "call " ((:) ty ((:) " " ((:) name ((:) "(" (appendCommaSeparated arguments [")"])))))))
+  };
+  mustTailTyped :: String -> String -> [] String -> Build String;
+  mustTailTyped ty target arguments = do {
+    markInstruction Policy.markTail;
+    result (concatStringList ((:) "musttail call " ((:) ty ((:) " " ((:) target ((:) "(" (appendCommaSeparated arguments [")"])))))))
+  };
+  tailCallTyped :: String -> String -> [] String -> Build String;
+  tailCallTyped ty target arguments =
+    result (concatStringList ((:) "tail call " ((:) ty ((:) " " ((:) target ((:) "(" (appendCommaSeparated arguments [")"])))))));
+  retTyped :: String -> String -> Build ();
+  retTyped ty value = emit ("  ret " ++ (ty ++ (" " ++ value)));
+  cprAggregateType :: String -> String -> String;
+  cprAggregateType ty0 ty1 = "{ " ++ ty0 ++ ", " ++ ty1 ++ " }";
+  cprPack2 :: String -> String -> String -> String -> Build String;
+  cprPack2 ty0 val0 ty1 val1 = do {
+    let { aggTy = cprAggregateType ty0 ty1 };
+    first <- result ("insertvalue " ++ aggTy ++ " zeroinitializer, " ++ ty0 ++ " " ++ val0 ++ ", 0");
+    result ("insertvalue " ++ aggTy ++ " " ++ first ++ ", " ++ ty1 ++ " " ++ val1 ++ ", 1")
+  };
+  cprExtract :: String -> String -> Int -> Build String;
+  cprExtract aggTy agg idx = result ("extractvalue " ++ aggTy ++ " " ++ agg ++ ", " ++ showInt idx);
+  typedOperand :: String -> String -> String;
+  typedOperand ty value = ty ++ (" " ++ value);
+  floatingArg :: String -> String;
+  floatingArg value = "double " ++ value;
+  boxDoubleVal :: String -> Build String;
+  boxDoubleVal val = call "@mlf_double" (args1 (floatingArg val));
+  unboxDoublePtr :: String -> Build String;
+  unboxDoublePtr ptrVal = do {
+    cached <- gets (\state -> M.lookup compareString ptrVal (unboxedDoubles state));
+    case cached of {
+      Just reg -> cgPure reg;
+      Nothing -> do {
+        reg <- loadWhnfAt "double" ptrVal 8;
+        modify (\state -> withUnboxedDoubles (M.insert compareString ptrVal reg (unboxedDoubles state)) state);
+        cgPure reg
+      }
+    }
+  };
+  boxInt64Val :: String -> Build String;
+  boxInt64Val val = result ("inttoptr i64 " ++ (val ++ " to ptr"));
+  unboxInt64Ptr :: String -> Build String;
+  unboxInt64Ptr ptrVal = result ("ptrtoint ptr " ++ (ptrVal ++ " to i64"));
+  boxUnboxedProd :: String -> IntMap CGBinding -> Build String;
+  boxUnboxedProd ctor fieldMap = do {
+    (,) tag arity <- lookupConstructor ctor;
+    fields <- L.mapM (\idx ->
+      case IM.lookup idx fieldMap of {
+        Nothing -> failure ("LLVM cannot box unpacked product " ++ (ctor ++ " with absent field"));
+        Just binding -> bindingOperand binding
+      }) (L.range 0 (arity - 1));
+    constructorValue tag fields
+  };
+  doubleArithUnboxed :: Primitive -> String -> String -> Build String;
+  doubleArithUnboxed p x y =
+    let {
+      opcode =
+        case p of {
+          PAddDouble -> "fadd";
+          PSubDouble -> "fsub";
+          PMulDouble -> "fmul";
+          _ -> "fdiv"
+        }
+    } in result (opcode ++ (" double " ++ (x ++ (", " ++ y))));
+  doubleCompareUnboxed :: Primitive -> String -> String -> Build String;
+  doubleCompareUnboxed p x y = do {
+    comparison <-
+      result
+        ("fcmp " ++
+         ((if (P.primitiveCode p == 23) then "oeq" else "olt") ++
+          (" double " ++ (x ++ (", " ++ y)))));
+    result
+      ("select i1 " ++
+       (comparison ++ (", ptr " ++ (immediate 6 ++ (", ptr " ++ immediate 2)))))
+  };
+  intToDoubleUnboxed :: String -> Build String;
+  intToDoubleUnboxed val = do {
+    bits <- result ("ptrtoint ptr " ++ (val ++ " to i64"));
+    low <- result ("and i64 " ++ (bits ++ ", 1"));
+    small <- result ("icmp ne i64 " ++ (low ++ ", 0"));
+    choose "double" small
+      (do {
+        untagged <- result ("ashr i64 " ++ (bits ++ ", 1"));
+        result ("sitofp i64 " ++ (untagged ++ " to double"))
+      })
+      (callTyped "double" "@mlf_int_to_double" (args1 (pointer val)))
   };
   pointer :: String -> String;
   pointer value = ("ptr " ++ value);
@@ -709,6 +841,9 @@ module Bootstrap.LLVM.Build where {
   forceBinding :: CGBinding -> Build String;
   forceBinding (CGFrameCapture value slot _) = do { readFrameSlot slot; forceBinding (CGBinding value False) };
   forceBinding (CGSlot slot forced) = do { value <- result ("load volatile ptr, ptr " ++ slot ++ ", align 8"); forceBinding (CGBinding value forced) };
+  forceBinding (CGUnboxedDouble val) = boxDoubleVal val;
+  forceBinding (CGUnboxedInt val) = boxInt64Val val;
+  forceBinding (CGUnboxedProd ctor fields) = boxUnboxedProd ctor fields;
   forceBinding binding =
     let { value = operand binding } in
     if evaluated binding
@@ -741,6 +876,9 @@ module Bootstrap.LLVM.Build where {
   bindingOperand :: CGBinding -> Build String;
   bindingOperand (CGFrameCapture value slot _) = do { readFrameSlot slot; bindingOperand (CGBinding value False) };
   bindingOperand (CGSlot slot _) = result ("load volatile ptr, ptr " ++ slot ++ ", align 8");
+  bindingOperand (CGUnboxedDouble val) = boxDoubleVal val;
+  bindingOperand (CGUnboxedInt val) = boxInt64Val val;
+  bindingOperand (CGUnboxedProd ctor fields) = boxUnboxedProd ctor fields;
   bindingOperand binding =
     let { value = operand binding } in gets (\state -> L.fromMaybe value (M.lookup compareString value (forcedValues state)));
   definition :: String -> [] String -> Build String -> Build ();
