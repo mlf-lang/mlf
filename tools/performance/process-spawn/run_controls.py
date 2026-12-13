@@ -45,7 +45,6 @@ def main():
         p.add_argument('--'+name,type=Path,required=True)
     p.add_argument('--producer',type=Path)
     p.add_argument('--full',action='store_true')
-    p.add_argument('--gc-prefix',type=Path)
     p.add_argument('--gmp-prefix',type=Path)
     a=p.parse_args();require(sys.platform=='darwin','Darwin controls require Darwin')
     if a.producer:a.producer=a.producer.resolve()
@@ -164,11 +163,11 @@ def main():
                 record['real'].append([side,name]);save()
         H.check_pins(pins)
     if a.full:
-        require(a.producer and a.gc_prefix and a.gmp_prefix,'full retained controls require ordinary producer and native dependencies')
+        require(a.producer and a.gmp_prefix,'full retained controls require ordinary producer and native dependencies')
         path=ROOT/'tools/performance/process-readiness/darwin/run_controls.py'
         legacy=H.module(path,'retained_darwin_controls')
         sys.argv=[str(path),'--baseline-root',str(base),'--baseline-producer',str(old),'--producer',str(a.producer.resolve()),
-            '--output',str(out/'retained'),'--gc-prefix',str(a.gc_prefix),'--gmp-prefix',str(a.gmp_prefix)]
+            '--output',str(out/'retained'),'--gmp-prefix',str(a.gmp_prefix)]
         with H.SerialLock(ROOT/'.mlf-build'):
             legacy.main(extra_fault_flags=['-Dposix_spawnp=mlf_spawn_unavailable'],
                 extra_fault_sources=[HERE/'SpawnUnavailable.c'],extra_pins=[Path(__file__),HERE/'SpawnUnavailable.c'])

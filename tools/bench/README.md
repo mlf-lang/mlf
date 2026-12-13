@@ -13,7 +13,7 @@ The existing runner and positional CLI below are unchanged. Build the current
 shared compiler and package manager with GHC 9.14.1 (Python 3 is used only for
 this build helper), or supply an already qualified shared-native pair. The public
 `tools/shared/build.py` installation supports the qualified macOS and Linux host
-paths and requires Clang plus GMP/BDWGC development dependencies. Its normal
+paths and requires Clang plus GMP development dependencies. Its normal
 source, toolchain, and independent-generation gates still apply on either host.
 A legacy release seed is not a substitute for the current shared sources.
 
@@ -26,13 +26,12 @@ python3 tools/dev.py bench apps --candidate /absolute/candidate/emlf \
   --output .mlf-build/app-benchmarks
 ```
 
-On macOS, install Clang/LLVM, GMP, pkg-config and BDWGC; for example:
+On macOS, install Clang/LLVM, GMP, and pkg-config; for example:
 
 ```sh
-brew install llvm gmp pkg-config bdw-gc
+brew install llvm gmp pkg-config
 export CLANG="$(brew --prefix llvm)/bin/clang"
-export MLF_GC_PREFIX="$(brew --prefix bdw-gc)"
-export PKG_CONFIG_PATH="$(brew --prefix gmp)/lib/pkgconfig:$(brew --prefix bdw-gc)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export PKG_CONFIG_PATH="$(brew --prefix gmp)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 ```
 
 All ten workloads additionally require **PCRE2 10.49**, not an arbitrary Homebrew
@@ -41,7 +40,7 @@ its `lib/pkgconfig` directory to `PKG_CONFIG_PATH`. The runner rejects a version
 mismatch rather than skipping regex-redux. Check before a long run:
 
 ```sh
-pkg-config --modversion gmp bdw-gc libpcre2-8
+pkg-config --modversion gmp libpcre2-8
 # The final line must be 10.49.
 ```
 
@@ -115,9 +114,10 @@ or measured jobs running. An odd sample count of at least three is required.
 Each measured compilation uses a new directory and runtime object. MLF source
 compilation overlaps runtime compilation. LLVM compilation starts when emission
 finishes; linking waits for both objects. The full boundary includes all four
-stages. The candidate emits compact-GC using the historical -gc
-CLI spelling and links BDWGC. Collector flags and library/header identities are
-recorded in collector.json and the integrity fingerprints. C uses the manifest's unchanged flags.
+stages. The candidate emits native LLVM using the historical -gc
+CLI spelling and links GMP against the built-in generational runtime. GMP flags
+and library/header identities are recorded in collector.json and the integrity
+fingerprints. C uses the manifest's unchanged flags.
 Historical standard-layout measurements remain historical; new compact-GC
 measurements are a separate comparison series. The critical path is approximately
 `max(frontend + LLVM, runtime C) + link`, plus process and scheduling overhead;

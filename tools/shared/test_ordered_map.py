@@ -92,7 +92,7 @@ def main():
     record = {'format': 1, 'complete': False, 'commands': [], 'inputs': {}, 'artifacts': {},
               'scope': 'GHC-hosted Map and generated native Map programs; finite semantic controls',
               'native_toolchain_closure_complete': False,
-              'native_provenance_scope': 'selected Clang, runtime sources, fixed GMP/BDWGC libraries; system headers and libraries are not fully pinned'}
+              'native_provenance_scope': 'selected Clang, runtime sources, fixed GMP libraries; system headers and libraries are not fully pinned'}
 
     def save():
         temporary = output / 'receipt.json.new'

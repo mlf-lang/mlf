@@ -277,7 +277,12 @@ def runtime_tree_sha256_from_inputs(runtime_entry: str, input_sha256: dict[str, 
     """Recompute runtime_tree_sha256 offline from pinned input_sha256 siblings."""
     if not isinstance(runtime_entry, str) or not runtime_entry or not isinstance(input_sha256, dict):
         return None
-    runtime_dir = Path(runtime_entry).parent
+    entry_path = Path(runtime_entry)
+    if entry_path.name != 'mlf_runtime.c' or runtime_entry not in input_sha256:
+        return None
+    if not _is_sha256(input_sha256.get(runtime_entry)):
+        return None
+    runtime_dir = entry_path.parent
     entries = []
     for raw_path, digest in input_sha256.items():
         if not isinstance(raw_path, str):

@@ -141,7 +141,7 @@ python3 -B tools/performance/process-spawn/run_controls.py \
   --baseline-root /path/to/before-source \
   --baseline-producer /path/to/before-producer \
   --producer /path/to/candidate-producer --output /path/to/new-controls \
-  --full --gc-prefix /path/to/bdw-gc --gmp-prefix /path/to/gmp
+  --full --gmp-prefix /path/to/gmp
 
 python3 -B tools/performance/process-spawn/compare.py \
   --config /path/to/frozen-config.json --output /path/to/new-window

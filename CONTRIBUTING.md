@@ -24,10 +24,10 @@ points. Paths in these commands are relative to the checkout root.
 | `python3 tools/dev.py bench shapes` | Prepare the GHC-hosted bootstrap compiler, then run the standard MLF/GHC compilation matrix |
 | `python3 tools/dev.py bench apps --baseline PATH --output DIR` | Build the native application benchmark driver, then compare the candidate, baseline and C implementations |
 
-For native build and test, install a published seed, Clang, GMP, pkg-config
-and BDWGC. Follow the [package manager guide](docs/package-manager.md) to
+For native build and test, install a published seed, Clang, GMP, and
+pkg-config. Follow the [package manager guide](docs/package-manager.md) to
 build the stage-1 tools. Set `MLF_COMPILER` and `MLF_PACKAGE_MANAGER` to their
-absolute paths, and `MLF_GC_PREFIX` if required for your installation.
+absolute paths.
 The native launchers also work directly without Python.
 
 On macOS and Linux, interrupting `check-tools` stops the active test script
@@ -51,7 +51,7 @@ python3 tools/dev.py bench shapes --workdir .mlf-build/shape-repeat \
 ```
 
 The [application benchmark](tools/bench/README.md) uses the native
-`tools/bench` package, BDWGC, GMP and pinned PCRE2. Supply a separate baseline
+`tools/bench` package, GMP, and pinned PCRE2. Supply a separate baseline
 compiler and a fresh output directory. The candidate defaults to
 `.mlf-build/bin/emlf`. Use `bench apps --help` for candidate, Clang, workload
 and correctness-only selection. Workflow orchestration stays outside timed

@@ -10,8 +10,8 @@ test passes, expected outputs or execution results.
 
 Use `open repositoryRoot compiler cacheDirectory reportDirectory`, or `openWith`
 with the package builder's JSON options when selecting Clang, pkg-config or a GC
-prefix. Explicit options take precedence over the usual `CC`, `MLF_CLANG` and
-`MLF_GC_PREFIX` defaults. Give each invocation its own report directory; compatible
+prefix. Explicit options take precedence over the usual `CC` and `MLF_CLANG`
+defaults. Give each invocation its own report directory; compatible
 invocations may share the cache directory.
 
 `openWith` creates a real private manifest in `reportDirectory/context`. Its sole

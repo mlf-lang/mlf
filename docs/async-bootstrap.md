@@ -67,7 +67,6 @@ runs retain their existing paths.
 For a **native** compiler at the established POSIX `stage2` path, run:
 
 ```sh
-export MLF_GC_PREFIX=/absolute/path/to/bdwgc
 scripts/bootstrap-async.sh
 export MLF_COMPILER="$(cat .mlf-build/async-bootstrap/compiler.path)"
 export MLF_PACKAGE_MANAGER="$(cat .mlf-build/async-bootstrap/manager.path)"

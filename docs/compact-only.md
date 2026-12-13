@@ -1,8 +1,9 @@
 # Compact-GC native layout
 
-The native compiler and runtime now use one layout: compact BDWGC. The repository
-has no target requiring the previous no-BDWGC allocator. Compiler/package-manager
-binaries and release bootstraps already used compact-GC; remaining dependencies
+The native compiler and runtime use one compact heap layout backed by the
+built-in generational collector (nursery + mark-sweep old-gen); BDWGC has been
+retired. Compiler/package-manager binaries and release bootstraps use this
+single layout with zero external collector dependency.
 were default LLVM emission, ordinary package targets, benchmark linking, SDK
 helpers and duplicate native qualification matrices. These callers now select
 and link the same ABI.
@@ -11,8 +12,9 @@ The standard implementation's 16-byte object header, pooled allocation,
 IO-boundary mark/sweep collector, LLVM header-offset selector and separate ABI
 guard have been removed. Small integers/booleans/nullary data remain immediate;
 heap values, environments and constructors use the existing compact offsets.
-BDWGC collects during pure evaluation. GMP, BDWGC and libm are required for all
-native builds. `GC_DEBUG`, allocation auditing, small heaps, disabled interior
+The built-in collector collects during pure evaluation. GMP and libm are
+required for all native builds. `GC_DEBUG`, allocation auditing, small heaps,
+disabled interior
 pointers, incremental collection and semantic regression coverage remain.
 
 `--emit-llvm`, `--xmlf-to-llvm[-io]` and `build --emit llvm --interface` emit compact-GC.
@@ -29,8 +31,8 @@ fixtures still execute through LLVM with independent target/serialization checks
 six reference programs and generated inference-source equality. Removing the
 second native layout removes a repeated representation pass; interpreter
 semantics and the independent oracles remain. CI/release assembly takes six
-qualification groups and a single port report. Windows SDK linking includes
-BDWGC and copies its dependency DLLs with conflict checks.
+qualification groups and a single port report. Windows SDK linking links
+GMP and copies its dependency DLLs with conflict checks.
 
 The benchmark runner uses compact-GC for both candidate and baseline compilers;
 the baseline must support the historical `-gc` spelling. C flags, workload sources,

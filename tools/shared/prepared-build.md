@@ -9,7 +9,7 @@ FRESH_INSTALL/bin/emlf USER.emlf -o program
 ```
 
 `--native-config CONFIG.json` selects an explicit native toolchain; otherwise
-Clang and the GMP/BDWGC development packages are discovered through `pkg-config`.
+Clang and the GMP development package are discovered through `pkg-config`.
 Public installations default to GHC `-O2`; explicit `--bootstrap-only` and
 `--typecheck-only` development builds default to `-O0`. An explicit
 `--optimization 0` or `--optimization 2` is honored on either route. Native crate and
@@ -49,7 +49,7 @@ checks the boxed cross-object ABI and lazy fields at Clang `-O0` and `-O2`.
 ```
 PYTHONDONTWRITEBYTECODE=1 python3 -B FRESH_INSTALL/sources/tools/shared/test_native_library.py \
   --build-receipt FRESH_INSTALL/receipt.json --output FRESH_CONTROLS \
-  --clang clang --gc-prefix /path/to/bdw-gc \
+  --clang clang \
   --frontend-source-root FRESH_INSTALL/sources/libraries/mlf-foundation
 ```
 

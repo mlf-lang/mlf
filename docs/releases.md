@@ -33,13 +33,13 @@ emlf --version
 mlfpkg --version
 ```
 
-The ZIP includes native GMP, BDWGC, pkg-config, import libraries, headers and
+The ZIP includes native GMP, pkg-config, import libraries, headers and
 the runtime DLLs. Native linking needs a MinGW-targeting Clang. PowerShell is
 used by activation and build helpers; the compiler and manager are native `.exe`
 files and do not require WSL, Cygwin or an MSYS shell.
 
 Linux x64 builds target Ubuntu 24.04 (glibc 2.39). Install runtime dependencies
-`libgmp10 libgc1`; native builds also need `clang libgmp-dev libgc-dev pkg-config`.
+`libgmp10`; native builds also need `clang libgmp-dev pkg-config`.
 Extract the Linux tarball, run `./install.sh "$HOME/.local"`, and add
 `$HOME/.local/bin` to `PATH`. The versioned installer checks file hashes,
 supports repeat installation, and preserves unrelated commands.
@@ -47,7 +47,7 @@ supports repeat installation, and preserves unrelated commands.
 For Apple Silicon on macOS 26+, use:
 
 ```sh
-brew install gmp llvm pkg-config bdw-gc
+brew install gmp llvm pkg-config
 mkdir mlf-download && cd mlf-download
 gh release download v0.3.0 --repo mlf-lang/mlf \
   --pattern 'mlf-0.3.0-macos-arm64.tar.gz' --pattern SHA256SUMS
@@ -62,7 +62,7 @@ emlf --type --expr '\x -> x'
 
 The compiler and package manager do not need GHC, Cabal, or Python. GMP is a
 dynamic dependency. Clang, GMP headers, and pkg-config are needed for native
-linking; all native package builds also need BDWGC. The installer keeps
+linking. The installer keeps
 versioned directories, validates file checksums, and preserves unrelated commands.
 Installed launchers provide `--version`; the validated native binaries remain
 unchanged. Keep the whole package when using its `bin` directory directly.
@@ -252,8 +252,7 @@ and all over-budget samples.
 For local packaging, after all six groups pass on the same candidate:
 
 ```sh
-tools/release/package.sh .mlf-build .mlf-build/release \
-  /path/to/bdwgc/README.QUICK
+tools/release/package.sh .mlf-build .mlf-build/release
 ```
 
 This script refuses a dirty checkout, stale or missing sources, mismatched
@@ -331,7 +330,7 @@ runners; it must not change a developer's Homebrew installation.
 To update dependencies, review and update the core commit pin. The path-filtered
 `Pinned macOS dependencies` workflow must then pass: it installs independently
 on two hosted runners, compares every installed native dependency file, and
-compiles and runs a small LLVM/GMP/BDWGC program. Shell fault tests run with
+compiles and runs a small LLVM/GMP program. Shell fault tests run with
 release metadata checks. The [dependency workflow](../.github/workflows/macos-dependencies.yml) runs
 `python3 -B tools/testing/run.py macos-dependencies-record` on the producer.
 After independent provisioning on the consumer it runs

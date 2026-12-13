@@ -114,8 +114,8 @@ def main():
         return 0
     clang = Path(shutil.which(opts.clang)).resolve(strict=True)
     runtime = out / 'runtime.o'
-    cflags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'bdw-gc', 'gmp'], text=True))
-    libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'bdw-gc', 'gmp'], text=True))
+    cflags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'gmp'], text=True))
+    libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True))
     run([clang, '-O2', '-std=c11', *cflags, '-c', ROOT / 'runtime/mlf_runtime.c', '-o', runtime], check=True)
     results = []
     inputs.extend([clang, runtime])

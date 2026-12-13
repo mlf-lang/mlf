@@ -220,7 +220,7 @@ use a contiguous tail. Constructor identity is at byte 8, packed fields start
 at byte 16, and wide fields start at byte 24, as specified in mlf_runtime.h.
 Only checked, evaluated constructor cases use those offsets.
 
-All native code uses the compact BDWGC ABI. Cleared batch allocation handles
+All native code uses the compact runtime ABI. Cleared batch allocation handles
 small values/environments; the collector traces each allocated object and
 native stack roots. Strings, GMP limbs and unboxed buffers use atomic storage.
 There is no custom object header, page pool or IO-boundary collector.
@@ -239,7 +239,7 @@ values in khash. Tagged-key tables use pointer equality and promote all their
 entries to the general integer representation on the first large key. Values
 remain arbitrary integers in either representation. Repeated fused updates
 use khash lookup before its insertion path; no resize is needed for a hit.
-BDWGC traces managed keys/values and reclaims unreachable tables. All indices and lengths are checked before access.
+The built-in collector traces managed keys/values and reclaims unreachable tables. All indices and lengths are checked before access.
 Three-argument writes and raw slice output use dedicated tags, keeping managed
 values at 32 bytes; the collector retains all three operands until execution.
 No mutable read occurs while
@@ -252,8 +252,8 @@ argument list does not reset the buffer. The backend matrix checks raw lines
 on either side of the buffer boundary, mixed Unicode text reads, retained
 earlier byte arrays, and unused trailing input.
 
-BDWGC is nonmoving and scans native stack frames as well as global and heap
-roots. Collection can occur during long pure computations. Pointer-bearing
+The built-in generational collector traces native stack frames as well as global
+and heap roots. Collection can occur during long pure computations. Pointer-bearing
 objects include boxed arrays, environments and hash tables; scalar buffers and
 GMP limbs are atomic allocations. Memoized thunks and consumed continuation
 slots clear obsolete references. Auxiliary evaluation stacks are released at
@@ -284,7 +284,7 @@ dependencies fail the suite. The current suite has 541 fixtures containing
 599 matrix rows checked on both backends. Some fixtures contain multiple
 rows, while others check only parsing or types.
 
-The suite requires POSIX processes, clang, and pkg-config, GMP and BDWGC. It compiles
+The suite requires POSIX processes, clang, pkg-config, and GMP. It compiles
 the runtime with warnings as errors, then
 compiles and links emitted IR with Clang. It includes:
 

@@ -355,7 +355,7 @@ qualification runs independently of the [PR gate](#reading-the-pr-gate).
   measurement. Other workflow jobs run on different hosted machines.
 
 The benchmark compares C and the exact authenticated candidate compiler. LLVM,
-LLD, GMP, BDWGC, pkg-config and PCRE2 10.49 come from the immutable Homebrew
+LLD, GMP, pkg-config and PCRE2 10.49 come from the immutable Homebrew
 core/bottle closure in `.github/macos-dependencies.env`. Adding benchmark
 dependencies does not relax the shared candidate's byte-for-byte native-input
 checks.
@@ -436,7 +436,7 @@ output pipe open. The release metadata check runs these regressions too.
 GHC, Cabal and Python are blocked on the native CI path.
 
 To build fresh checkout tools and run the eight CLI and three package checks,
-also install LLVM, BDWGC and pkg-config:
+also install LLVM and pkg-config:
 
 ```sh
 tools/release/native-ci.sh pr-smoke

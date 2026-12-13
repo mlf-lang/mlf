@@ -62,11 +62,11 @@ def build(opts, out, fixture):
         if not prefix:
             raise ValueError('supply --native-prefix from setup-windows.ps1')
         cflags = ['-I' + str(prefix / 'include')]
-        libs = [prefix / 'lib/libgc.dll.a', prefix / 'lib/libgmp.dll.a', '-lshell32', '-lm']
+        libs = [prefix / 'lib/libgmp.dll.a', '-lshell32', '-lm']
         os.environ['PATH'] = str(prefix / 'bin') + os.pathsep + os.environ['PATH']
     else:
         def flags(option):
-            return shlex.split(run(['pkg-config', option, 'bdw-gc', 'gmp'],
+            return shlex.split(run(['pkg-config', option, 'gmp'],
                                    capture_output=True, text=True).stdout)
         cflags, libs = flags('--cflags'), [*flags('--libs'), '-lm']
     runtime = out / 'runtime.o'

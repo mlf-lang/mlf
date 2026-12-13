@@ -34,7 +34,7 @@ scalar checks, generated-fragment checks, and the 13 demand controls. Thus the
 driver requires 45 interpreter executions and 90 native executions. Interpreter
 generated-list cases use 128 fragments; native cases use two lists of 32,768
 fragments and verify every scalar while retaining the first result across the
-second allocation. The test-only `gc_probe.c` observes BDWGC's collection count;
+second allocation. The test-only `gc_probe.c` observes runtime collection counts;
 all six native stress executions must observe at least two collections. It
 writes a dedicated receipt file so ordinary stdout and stderr remain exact.
 Actual LLVM helper use is required, not merely a declaration.
@@ -58,7 +58,7 @@ python3 tools/shared/test_string_concat.py --mode ghc \
 
 python3 tools/shared/test_string_concat.py --mode native \
   --compiler /path/to/candidate-emlf --clang /path/to/clang \
-  --gc-prefix /path/to/bdwgc --output /path/to/new-concat-native
+  --output /path/to/new-concat-native
 ```
 
 `--mode all` combines both runs and requires all tool arguments. Every source is

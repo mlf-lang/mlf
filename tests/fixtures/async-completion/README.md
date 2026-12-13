@@ -4,7 +4,6 @@ Run from the repository root with a new stage-2 compiler:
 
 ```sh
 EMLF=.mlf-build/async-bootstrap/stage2 \
-  MLF_GC_PREFIX=/path/to/collector \
   tests/fixtures/async-completion/check.sh
 ```
 

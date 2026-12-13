@@ -53,18 +53,17 @@ Windows uses the PowerShell bootstrap and `mlfpkg.ps1` or `mlfpkg.cmd` launchers
 The shell commands and six compiler test groups below describe the POSIX path.
 
 To build the temporary seed from source, use GHC 9.14.1, Python 3,
-Clang/LLVM, GMP, `pkg-config` and BDWGC. Run the commands below from the
+Clang/LLVM, GMP, and `pkg-config`. Run the commands below from the
 repository root with a fresh seed directory. The Python driver builds the
 stage-0 compiler and manager with GHC, then uses them for the locked build
 of the stage-1 native `emlf` and `mlfpkg`. Clang builds the C scheduler.
 
 Only seed creation requires GHC and Python in the build below. With an
-existing qualified native pair and its scheduler, set the BDWGC prefix as
-needed, point `MLF_COMPILER` and `MLF_PACKAGE_MANAGER` at that pair, and
+existing qualified native pair and its scheduler, point `MLF_COMPILER` and
+`MLF_PACKAGE_MANAGER` at that pair, and
 start at the `./mlfpkg` command.
 
 ```sh
-export MLF_GC_PREFIX=/absolute/path/to/bdwgc-install
 python3 -B tools/shared/build_native_seed.py .mlf-build/native-stage1
 export MLF_COMPILER="$PWD/.mlf-build/native-stage1/bin/emlf"
 export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/native-stage1/bin/mlfpkg"
@@ -187,7 +186,7 @@ expectations remain parity oracle data.
   --target self-host --target parity
 ```
 
-All native builds use the compact BDWGC runtime for long pure compilation
+All native builds use the built-in generational runtime for long pure compilation
 phases. For reproducible PGO construction with profile-aware native caches, see
 [the package build instructions](package-manager.md#native-profile-guided-construction).
 For two native generations and historical compiler-only PGO, see
@@ -250,7 +249,7 @@ Compile a saved xMLF program to LLVM IR, then link it with the runtime:
 "$EMLF_BIN" --xmlf-to-llvm .mlf-build/snake.xmlf > .mlf-build/snake.ll
 MLF_RUNTIME="$("$EMLF_BIN" --llvm-runtime)"
 clang -O2 -std=c11 .mlf-build/snake.ll "$MLF_RUNTIME" \
-  $(pkg-config --cflags --libs gmp bdw-gc) -lm -o .mlf-build/snake
+  $(pkg-config --cflags --libs gmp) -lm -o .mlf-build/snake
 .mlf-build/snake
 ```
 
@@ -292,11 +291,11 @@ use tagged immediate values; unary/binary data has inline fields.
 UTF-8, including embedded NULs. Invalid Unicode scalar literals are rejected.
 
 The runtime memoizes pure thunks and executes shared IO actions afresh on
-each bind. All native programs use compact BDWGC allocation and collection during
+each bind. All native programs use the built-in generational collector during
 pure evaluation. Pointer-bearing values, environments and arrays are traced;
 GMP limbs use atomic collector allocations. The runtime requires a 64-bit ABI.
 Both default LLVM commands and their `-gc` aliases emit this single ABI; link
-GMP, BDWGC and libm. The compiler and installed native libraries require
+GMP and libm. The compiler and installed native libraries require
 `mlf_require_runtime_v9_abi`. Rebuild LLVM and native objects produced by an
 earlier compiler before linking them against the current runtime.
 See [the migration record](compact-only.md) for dependencies and validation.
@@ -1512,7 +1511,7 @@ large-integer limb storage. Allocating byte/array/table IO uses explicitly
 rooted native calls. Adjacent table count updates fuse, and guarded copy loops
 use LLVM memory intrinsics. See [backend design](llvm-backend.txt).
 
-The native compiler builds with Clang `-O2` and the compact BDWGC runtime.
+The native compiler builds with Clang `-O2` and the built-in generational runtime.
 [Compiler-only PGO](../tools/profile/README.md#compiler-only-profile-guided-optimization)
 trains on frozen compiler sources, without benchmark programs or inputs.
 The [2026-10-18 verification](../tools/profile/RESULTS.md) passed all six native

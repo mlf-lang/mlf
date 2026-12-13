@@ -15,7 +15,7 @@ for the dependency schema, shared cache, and publishing workflow.
 
 On Windows, use native `mlfpkg.exe` with `mlf-host.exe`,
 `mlf-build-runner.exe`, native `pkg-config`,
-MinGW Clang and the GMP/BDWGC SDK described in the
+MinGW Clang and the GMP SDK described in the
 [Windows guide](windows.md). The source launchers are
 `mlfpkg.ps1` and `mlfpkg.cmd`; `scripts/bootstrap-package-windows.ps1` builds
 the manager from an existing native MLF compiler. Windows supports `plan`,
@@ -29,11 +29,10 @@ groups plus Windows runtime and relocation checks.
 ## Build and test this compiler
 
 Build the temporary native seed from the shared sources with GHC 9.14.1,
-Python 3, Clang, GMP, pkg-config and BDWGC. A previously authenticated
+Python 3, Clang, GMP, and pkg-config. A previously authenticated
 GHC build can be selected with `MLF_GHC_BUILD_DIR`.
 
 ```sh
-export MLF_GC_PREFIX=/path/to/bdwgc-install
 python3 -B tools/shared/build_native_seed.py .mlf-build/native-stage1
 export MLF_COMPILER="$PWD/.mlf-build/native-stage1/bin/emlf"
 export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/native-stage1/bin/mlfpkg"
@@ -51,13 +50,7 @@ candidate with that generator. Keep the stage-1 input tools in their separate
 directory when testing, so the candidate and its fresh self-build can reach the
 same LLVM fixed point. See the [root build instructions](../README.md#build-and-run).
 
-The manager automatically uses a complete `bdwgc-*-install` installation under
-the root package's `.mlf-build/deps` when no prefix is selected.
-`--gc-prefix` overrides `MLF_GC_PREFIX`; the selected prefix is also inherited by
-test commands and nested builds. Multiple local installations require an explicit
-selection. Otherwise it uses `bdw-gc.pc` on `PKG_CONFIG_PATH`.
-The one-time bootstrap script still needs `MLF_GC_PREFIX` or `bdw-gc.pc`.
-`--compiler`, `--gc-prefix`, `--runtime`,
+`--compiler`, `--runtime`, `--runtime-libs`,
 `--clang`, and `--pkg-config` can select explicit tools. Global options precede
 the command. The [root manifest](../mlf-package.json) maps `emlf` to
 [`MLF.Entry.Emlf`](../bootstrap/MLF/Entry/Emlf.hs) and `mlfpkg` to
@@ -211,7 +204,7 @@ Libraries and targets compile as crates through generated `.mlfci` metadata and
 `.mlfco` checked fragments. Declaration SCC inference releases each solver graph
 before the next query and persists normalized closed schemes. The final linker
 independently checks consumed scheme/layout boundaries and the linked xMLF.
-The `compiler` profile selects the compact BDWGC runtime and a 256 MiB stack on
+The `compiler` profile selects the built-in generational runtime and a 256 MiB stack on
 Darwin. The old `link` values `separate` and `source` remain accepted manifest
 spellings; both select crate compilation. New manifests can omit `link`.
 See [crate compilation](crate-compilation.md) and

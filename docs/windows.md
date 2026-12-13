@@ -1,7 +1,7 @@
 # Native Windows toolchain
 
 The Windows x64 preview contains native `emlf.exe`, `mlfpkg.exe`, a small Win32
-filesystem helper, the `mlf-build-runner.exe` process supervisor, runtime sources, GMP/BDWGC DLLs, headers and import libraries.
+filesystem helper, the `mlf-build-runner.exe` process supervisor, runtime sources, GMP DLLs, headers and import libraries.
 It does not require GHC, Cabal, Python, WSL or an MSYS shell.
 
 Download the Windows zip and `SHA256SUMS` from the release, verify the archive,

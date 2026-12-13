@@ -94,11 +94,11 @@ saturated primitive returns canonical WHNF while preserving lazy result fields.
 
 The native runtime has separate ST action/array tags, boxed GC-visible cells,
 and a local continuation loop. It never explicitly collects inside unrooted
-pure frames; BDWGC traces such frames automatically. Both reference interpreters
+pure frames; the runtime collector traces live roots automatically. Both reference interpreters
 use independent persistent stores with lazy cells and no unsafe host IO.
 StateCases/StateTypes/StateRuntime and bootstrap/tests/StateRuntime check region
 typing, independent target checking, semantics and both backends. runtime_st.c
-also checks the public ABI and retained roots under compact BDWGC allocation.
+also checks the public ABI and retained roots under the built-in generational collector.
 
 Native allocator and ABI
 
@@ -108,12 +108,11 @@ evaluation. Small integers, booleans and nullary constructors are immediate
 values. Heap values have no custom collector object header; unary/binary
 constructors store inline fields and wider constructors use a contiguous tail.
 
-Install BDWGC locally and set MLF_GC_PREFIX, or supply bdw-gc.pc through
-PKG_CONFIG_PATH. All package builds select its include flags and libraries;
-the package manager does not download dependencies. Manual builds compile
-mlf_runtime.c with BDWGC/GMP include flags and link BDWGC, GMP and libm.
-MLF_USE_BDWGC and MLF_COMPACT_BDWGC are no longer mode switches. Do not install
-GMP memory hooks before runtime initialization.
+Manual builds compile mlf_runtime.c with GMP include flags and link GMP and
+libm. The runtime uses its built-in generational collector (nursery + mark-sweep
+old-gen) with zero external collector dependency; BDWGC, MLF_GC_PREFIX,
+MLF_USE_BDWGC, and MLF_COMPACT_BDWGC are retired. Do not install GMP memory
+hooks before runtime initialization.
 
 Every pointer-bearing allocation, including closure environments, evaluation
 stacks, arrays and hash tables, belongs to the collector. GMP limbs use atomic
@@ -240,6 +239,6 @@ The checked interpreter threads a persistent IO store through every IO bind.
 Closed scopes are removed rather than retained as tombstones; unforgeable,
 monotonic issued identities distinguish stale handles without a historical map.
 Only clock/pause metadata crosses the bootstrap host bridge. Results and resume
-closures stay in the traced typed store. Native objects are scanned BDWGC roots.
+closures stay in the traced typed store. Native objects are traced runtime roots.
 The native runtime guard covers the completion primitives and their object
 layouts.

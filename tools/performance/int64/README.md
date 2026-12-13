@@ -23,7 +23,7 @@ numeric region against 217 independent outputs, and tests both minimum-Int64
 division cases inside actual specialized workers.
 
 `--source` binds authentication to an installed producer's owned snapshot;
-`--producer` alone defaults to the current repository. Dependency paths are
-explicit `--gc-prefix` and `--gmp-prefix`. Production compilation remains
+`--producer` alone defaults to the current repository. Dependency paths use
+explicit `--gmp-prefix`. Production compilation remains
 single-lane ordinary Clang -O2. These controls do not establish a performance
 benefit, and diagnostic/UBSan executions are never ordinary timing samples.

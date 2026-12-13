@@ -150,6 +150,9 @@ class NativeProducerAndArtifacts(unittest.TestCase):
             pins[str((rt.parent / 'other.c').resolve())] = '0' * 64
             entry = str((rt / 'mlf_runtime.c').resolve())
             self.assertEqual(benchmark.runtime_tree_sha256_from_inputs(entry, pins), after_hdr)
+            self.assertIsNone(benchmark.runtime_tree_sha256_from_inputs(str((rt / 'fake.c').resolve()), pins))
+            missing_entry_pins = {k: v for k, v in pins.items() if k != entry}
+            self.assertIsNone(benchmark.runtime_tree_sha256_from_inputs(entry, missing_entry_pins))
             pins[str((rt / 'mlf_runtime_core.c').resolve())] = 'f' * 64
             self.assertNotEqual(benchmark.runtime_tree_sha256_from_inputs(entry, pins), after_hdr)
 

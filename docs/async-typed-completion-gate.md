@@ -40,7 +40,6 @@ with a real bootstrapped compiler, without a seed shim:
 
 ```sh
 EMLF="$PWD/.mlf-build/async-bootstrap/stage2" \
-  MLF_GC_PREFIX=/path/to/collector \
   tests/fixtures/async-completion/check.sh
 ```
 
@@ -74,8 +73,8 @@ Build the separate live native representation proof against the current runtime:
 
 ```sh
 clang -O2 -std=c11 -Wall -Wextra -Werror \
-  -I "$MLF_GC_PREFIX/include" tests/native/completion_cell_tests.c \
-  runtime/mlf_runtime.c "$MLF_GC_PREFIX/lib/libgc.a" -lgmp -lm \
+  tests/native/completion_cell_tests.c \
+  runtime/mlf_runtime.c $(pkg-config --cflags --libs gmp) -lm \
   -o /tmp/completion-cell-tests
 /tmp/completion-cell-tests
 ```
@@ -169,7 +168,7 @@ timers or a full scheduler.
 real primitive driver. The additional `tests/native/async_completion_primitives.c`
 test exercises IDs 83–94 through one ordinary `mlf_run` invocation.
 
-- Scope, cells and subscriptions are scanned BDWGC allocations. Stored results
+- Scope, cells and subscriptions are traced runtime allocations. Stored results
   and captured continuations are ordinary lazy `MlfValue *` roots.
 - Each cell transitions from pending to resolved at most once. Resolution
   commits its result before enqueueing callbacks and allocates nothing.
