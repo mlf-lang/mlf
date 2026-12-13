@@ -160,7 +160,8 @@ module Bootstrap.LLVM.Build where {
       if IM.null fallbacks then [] else IM.findWithDefault [] (O.nameId name) fallbacks
   };
   directWorkerDemands :: Output -> IntMap ((,) Int ([] Int));
-  directWorkerDemands state = directWorkerDemandsFrom (staticBindings state);
+  directWorkerDemands state =
+    IM.union (directWorkerDemandsFrom (staticBindings state)) (WW.wwpImportDemands (workerWrapperPlan state));
   directWorkerDeclaration :: String -> Int -> String;
   directWorkerDeclaration symbol arity =
     "declare ptr " ++ symbol ++ "(" ++ L.intercalate ", " (L.replicate arity "ptr") ++ ")";

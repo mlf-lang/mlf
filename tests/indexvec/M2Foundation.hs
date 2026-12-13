@@ -760,7 +760,7 @@ workerWrapperAndCoreDemandChecks = do
         letPtr fn (lam p (lam q coreBody))
           (letPtr idFn (lam a (IR.CVar a)) (IR.CVar fn))
       fs = A.analyzeWithDirect (IS.singleton 602) IS.empty families IM.empty prog
-      cgFacts = WW.CodegenFacts ctorFacts wrappers (IM.singleton 604 SH.HintDouble)
+      cgFacts = WW.CodegenFacts ctorFacts wrappers (IM.singleton 604 SH.HintDouble) IM.empty
       -- 1. Private worker gets ProdUnpack + ReturnProd2 via saturated wrapperIds + Core CJoin!
       privPlan =
         WW.planWorkerWrapperWithFacts cgFacts cs families IM.empty
@@ -870,10 +870,10 @@ workerWrapperAndCoreDemandChecks = do
       fsD2 = A.analyzeWithDirect IS.empty IS.empty famD2 IM.empty d2Prog
       hintsBothDouble = IM.fromList [(702, SH.HintDouble), (703, SH.HintDouble)]
       d2PlanDouble =
-        WW.planWorkerWrapperWithFacts (WW.CodegenFacts d2Facts IM.empty hintsBothDouble)
+        WW.planWorkerWrapperWithFacts (WW.CodegenFacts d2Facts IM.empty hintsBothDouble IM.empty)
           csD2 famD2 IM.empty IS.empty IS.empty IS.empty IS.empty fsD2 d2Prog
       d2PlanPoly =
-        WW.planWorkerWrapperWithFacts (WW.CodegenFacts d2Facts IM.empty IM.empty)
+        WW.planWorkerWrapperWithFacts (WW.CodegenFacts d2Facts IM.empty IM.empty IM.empty)
           csD2 famD2 IM.empty IS.empty IS.empty IS.empty IS.empty fsD2 d2Prog
       d2ParamReps plan =
         case WW.lookupWorkerSpec plan fnD2 of
@@ -890,7 +890,7 @@ workerWrapperAndCoreDemandChecks = do
       d2PolyProg = letPtr fnD2 (lam pD2 d2PolyBody) (IR.CVar fnD2)
       fsD2Poly = A.analyzeWithDirect IS.empty IS.empty famD2 IM.empty d2PolyProg
       d2PlanStrictPoly =
-        WW.planWorkerWrapperWithFacts (WW.CodegenFacts d2Facts IM.empty IM.empty)
+        WW.planWorkerWrapperWithFacts (WW.CodegenFacts d2Facts IM.empty IM.empty IM.empty)
           csD2 famD2 IM.empty IS.empty IS.empty IS.empty IS.empty fsD2Poly d2PolyProg
   check "Bug A: D2 !Double !Double ProdUnpack unboxes both FStrict fields to RepDouble"
     ["double", "double"] (d2ParamReps d2PlanDouble)
@@ -997,7 +997,7 @@ m25bTypedRepAndPolymorphicSoundnessChecks = do
           (IR.CVar fnSwap)
       fsSwap = A.analyzeWithDirect IS.empty IS.empty famCon IM.empty swapD2Prog
       planSwapD2 =
-        WW.planWorkerWrapperWithFacts (WW.CodegenFacts factsCon IM.empty IM.empty)
+        WW.planWorkerWrapperWithFacts (WW.CodegenFacts factsCon IM.empty IM.empty IM.empty)
           csCon famCon IM.empty IS.empty IS.empty IS.empty IS.empty fsSwap swapD2Prog
       swapLazyProg =
         letPtr fnSwap
@@ -1007,7 +1007,7 @@ m25bTypedRepAndPolymorphicSoundnessChecks = do
           (IR.CVar fnSwap)
       fsSwapLazy = A.analyzeWithDirect IS.empty IS.empty famCon IM.empty swapLazyProg
       planSwapLazy =
-        WW.planWorkerWrapperWithFacts (WW.CodegenFacts factsCon IM.empty IM.empty)
+        WW.planWorkerWrapperWithFacts (WW.CodegenFacts factsCon IM.empty IM.empty IM.empty)
           csCon famCon IM.empty IS.empty IS.empty IS.empty IS.empty fsSwapLazy swapLazyProg
       paramRepsOf plan =
         case WW.lookupWorkerSpec plan fnSwap of

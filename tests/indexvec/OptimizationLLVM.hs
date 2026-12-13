@@ -1933,7 +1933,7 @@ m2CodegenChecks = do
               appE (appE (var 1010) (intLit 5)) (dblLit 1.0)
             ])
       dblHints = IM.fromList [(1011, SH.HintInt), (1012, SH.HintDouble)]
-      dblFacts = WW.CodegenFacts CF.emptyFacts IM.empty dblHints
+      dblFacts = WW.CodegenFacts CF.emptyFacts IM.empty dblHints IM.empty
   case Codegen.generatePreparedProgramWithStaticFamiliesFacts dblFacts B.NoStaticBindings M.empty True S.empty cs M.empty dblProg of
     T.Left err -> fail ("m2CodegenChecks unboxed double failed: " ++ H.unpack err)
     T.Right (_, chunks) -> do
@@ -1965,7 +1965,7 @@ m2CodegenChecks = do
             (appE (appE (IR.CCon "Pair")
               (appE (appE (var 1023) (intLit 1)) (intLit 2)))
               (appE (appE (var 1023) (intLit 3)) (intLit 4))))
-      strictFacts = WW.CodegenFacts CF.emptyFacts (IM.singleton 1020 (H.literal "SPair", [True, False])) IM.empty
+      strictFacts = WW.CodegenFacts CF.emptyFacts (IM.singleton 1020 (H.literal "SPair", [True, False])) IM.empty IM.empty
   case Codegen.generatePreparedProgramWithStaticFamiliesFacts strictFacts B.NoStaticBindings M.empty True S.empty cs M.empty strictProg of
     T.Left err -> fail ("m2CodegenChecks strict wrapper failed: " ++ H.unpack err)
     T.Right (_, chunks) -> do
@@ -2002,7 +2002,7 @@ m2CodegenChecks = do
                   [ prim T.PWriteSTArray [var 1030, var 1031, var 1032]
                   ]))))
           (var 1034)
-      wbFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1032 SH.HintInt)
+      wbFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1032 SH.HintInt) IM.empty
   case Codegen.generatePreparedProgramWithStaticFamiliesFacts wbFacts B.NoStaticBindings M.empty True S.empty cs M.empty wbElideProg of
     T.Left err -> fail ("m2CodegenChecks wbElide failed: " ++ H.unpack err)
     T.Right (_, chunks) -> do
@@ -2088,7 +2088,7 @@ m2CodegenChecks = do
               ]))
       expDblProg = letRecE [(expDblFn, expDblBody)] (var 1050)
       expDblHints = IM.fromList [(1051, SH.HintInt), (1052, SH.HintDouble)]
-      expDblFacts = WW.CodegenFacts CF.emptyFacts IM.empty expDblHints
+      expDblFacts = WW.CodegenFacts CF.emptyFacts IM.empty expDblHints IM.empty
   case Codegen.generatePreparedProgramWithDirectFamiliesFacts expDblFacts B.NoStaticBindings M.empty "mlf_crate_m2_ww" [(0, expDblFn)] True S.empty cs M.empty expDblProg of
     T.Left err -> fail ("m2CodegenChecks exported ReturnDouble failed: " ++ H.unpack err)
     T.Right (_, chunks, _, _) -> do
@@ -2141,7 +2141,7 @@ m2CodegenChecks = do
           (appE (var 1060)
             (appE (appE (IR.CCon "Pair") (prim T.PPanic [strLit "P01_A"]))
               (prim T.PPanic [strLit "P01_R"])))
-      prodOrderFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1061 (SH.HintSingleProd "Pair" 2))
+      prodOrderFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1061 (SH.HintSingleProd "Pair" 2)) IM.empty
       pairFamilies = M.fromList H.v_compareString [("Pair", (0, 1))]
   case Codegen.generatePreparedProgramWithStaticFamiliesFacts prodOrderFacts B.NoStaticBindings pairFamilies True S.empty cs M.empty prodOrderProg of
     T.Left err -> fail ("m2CodegenChecks P0 #1 prod field order failed: " ++ H.unpack err)
@@ -2288,7 +2288,7 @@ m2CodegenChecks = do
               (if fwd
                then appE (appE (IR.CCon "Pair") c1) c2
                else appE (appE (IR.CCon "Pair") c2) c1)
-      wbPairFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1101 SH.HintInt)
+      wbPairFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1101 SH.HintInt) IM.empty
   forM_ [("int-then-poly", True), ("poly-then-int", False)] $ \(tag, fwd) ->
     case Codegen.generatePreparedProgramWithStaticFamiliesFacts wbPairFacts B.NoStaticBindings M.empty True S.empty cs M.empty (wbPairProg fwd) of
       T.Left err -> fail ("m2CodegenChecks P0 #8 callback (" ++ tag ++ ") failed: " ++ H.unpack err)
@@ -2324,7 +2324,7 @@ m2CodegenChecks = do
           (letRecE [mkRecWriteWorker 1111 1112 1113 1110]
             (letRecE [mkRecWriteWorker 1114 1115 1116 1110]
               (appE (appE (IR.CCon "Pair") (var 1111)) (var 1114))))
-      recWbFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1112 SH.HintInt)
+      recWbFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1112 SH.HintInt) IM.empty
   case Codegen.generatePreparedProgramWithStaticFamiliesFacts recWbFacts B.NoStaticBindings M.empty True S.empty cs M.empty recWbProg of
     T.Left err -> fail ("m2CodegenChecks P0 #8 recursiveWorkerKey failed: " ++ H.unpack err)
     T.Right (_, chunks) -> do
@@ -2425,7 +2425,7 @@ m2CodegenChecks = do
                       ])
                 ]
             ])
-      p0bFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1125 SH.HintBool)
+      p0bFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1125 SH.HintBool) IM.empty
   case Codegen.generatePreparedProgramWithStaticFamiliesFacts p0bFacts B.NoStaticBindings M.empty True S.empty cs M.empty p0bProg of
     T.Left err -> fail ("m2CodegenChecks Astra R2 P0b failed: " ++ H.unpack err)
     T.Right (entry, chunks) -> do
@@ -2627,7 +2627,7 @@ m2CodegenChecks = do
                       ])
                 ]
             ])
-      localP0bFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1155 SH.HintBool)
+      localP0bFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1155 SH.HintBool) IM.empty
   case Codegen.generatePreparedProgramWithStaticFamiliesFacts localP0bFacts B.NoStaticBindings M.empty True S.empty cs M.empty localP0bProg of
     T.Left err -> fail ("m2CodegenChecks Astra R2 local-let JoinRec P0b failed: " ++ H.unpack err)
     T.Right (_, chunks) -> do

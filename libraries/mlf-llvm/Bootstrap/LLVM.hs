@@ -201,7 +201,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
               (seq (demandErased erased)
                  (let {
                     optimized = Optimize.optimizeChecked erased;
-                    codegenFacts = WW.CodegenFacts ctorFacts IM.empty IM.empty;
+                    codegenFacts = WW.CodegenFacts ctorFacts IM.empty IM.empty IM.empty;
                     lowered = Optimize.compactStaticRecursion (Wrappers.optimize declarations constructors optimized)
                   } in
                   Right (PreparedEntry (ioType ty) constructors (entryFamilies declarations) codegenFacts lowered))));

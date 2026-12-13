@@ -284,6 +284,11 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.LLVM.CrossCrate",
+      "path": "libraries/mlf-llvm/Bootstrap/LLVM/CrossCrate.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.LLVM.Demand",
       "path": "libraries/mlf-llvm/Bootstrap/LLVM/Demand.hs",
       "role": "implementation"

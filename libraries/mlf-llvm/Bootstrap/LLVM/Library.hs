@@ -7,8 +7,9 @@ module Bootstrap.LLVM.Library
    reservedTypeNames, libraryTypeNames, libraryTerm,
    exportProduct, exportProductType, projectExport, ClosedCrate, closeCrateTypes, closedCrateTypes,
    buildLibraryCodegenFacts,
+   ImportDemandSummary(..), ImportedHofTemplate(..), CrossCrateStats(..),
    emitClosedCrateLibrary, emitClosedCrateLibraryWithImports, emitClosedCrateLibraryWithDirect,
-   emitClosedCrateLibraryWithDirectAndFacts,
+   emitClosedCrateLibraryWithDirectAndFacts, emitClosedCrateLibraryWithCrossCrate,
    emitCrateLibrary, emitCrateProgram, emitCrateExecutable, emitCrateExecutableWithFactories,
    emitCrateExecutableWithDirectFallbacks, emitCrateExecutableWithDirectFallbacksAndFacts,
    crateConstructorTags) where {
@@ -26,9 +27,12 @@ module Bootstrap.LLVM.Library
   import qualified Bootstrap.X.Syntax as X;
   import qualified Bootstrap.X.Type as T;
   import qualified Bootstrap.LLVM as LLVM;
+  import qualified Bootstrap.LLVM.Analysis as Analysis;
   import qualified Bootstrap.LLVM.Build as Build;
   import qualified Bootstrap.LLVM.Codegen as Codegen;
   import qualified Bootstrap.LLVM.ConstructorFacts as CF;
+  import Bootstrap.LLVM.CrossCrate (ImportDemandSummary(..), ImportedHofTemplate(..), CrossCrateStats(..));
+  import qualified Bootstrap.LLVM.CrossCrate as CrossCrate;
   import qualified Bootstrap.LLVM.Optimize as Optimize;
   import qualified Bootstrap.LLVM.ScalarHint as SH;
   import qualified Bootstrap.LLVM.WorkerWrapper as WW;
@@ -505,7 +509,7 @@ module Bootstrap.LLVM.Library
       localWrappers = CF.remapWrapperIds origins rawLocalWrappers;
       allWrappers = IM.union importWrappers localWrappers;
       remappedHints = SH.remapHints origins rawHints
-    } in seq ctorFacts (seq allWrappers (seq remappedHints (WW.CodegenFacts ctorFacts allWrappers remappedHints)));
+    } in seq ctorFacts (seq allWrappers (seq remappedHints (WW.CodegenFacts ctorFacts allWrappers remappedHints IM.empty)));
 
   buildLibraryCodegenFacts :: Map String ((,) Int Int) ->
                               [] DataDecl ->
@@ -538,6 +542,22 @@ module Bootstrap.LLVM.Library
     Int -> Int -> Bool -> IntMap Build.DirectWorker -> ClosedCrate ->
     Either String ((,,) ([] String) ([] Codegen.DirectWorkerExport) (Set String));
   emitClosedCrateLibraryWithDirectAndFacts strictRows newtypeRows importKeys localKeyIds
+    importCount logicalExportCount hasOuterFactory directByImport closed =
+    emitClosedCrateLibraryWithCrossCrate IM.empty IM.empty
+      strictRows newtypeRows importKeys localKeyIds
+      importCount logicalExportCount hasOuterFactory directByImport closed;
+
+  emitClosedCrateLibraryWithCrossCrate ::
+    IntMap CrossCrate.ImportedHofTemplate ->
+    IntMap CrossCrate.ImportDemandSummary ->
+    [] ((,,) String ([] Bool) String) ->
+    [] ((,,) String String String) ->
+    IntMap String ->
+    [] ((,) String Int) ->
+    Int -> Int -> Bool -> IntMap Build.DirectWorker -> ClosedCrate ->
+    Either String ((,,) ([] String) ([] Codegen.DirectWorkerExport) (Set String));
+  emitClosedCrateLibraryWithCrossCrate templatesByImport demandsByImport
+    strictRows newtypeRows importKeys localKeyIds
     importCount logicalExportCount hasOuterFactory directByImport (ClosedCrate layout checked names) = do {
     case layout of {
       ExportLayout _ _ _ Nothing -> Right ();
@@ -568,24 +588,63 @@ module Bootstrap.LLVM.Library
       unwrapped <- if importCount <= 0 then Right optimized else unwrapFactoryWrapper optimized;
       (,) importNames rawBody <- stripOuterAbs importCount unwrapped;
       let { lifted = liftExportLeaves logicalExportCount hasOuterFactory rawBody;
-            body = fst lifted;
+            body0 = fst lifted;
             exportSlots = snd lifted;
             effectivePaths = if importCount <= 0 then paths else [(,) 0 []];
-            live = if importCount <= 0 then S.empty else Optimize.free body;
             indexed = zip (range 0 (importCount - 1)) importNames;
-            liveIndexed = filter (\((,) _ name) -> S.member Optimize.compareName name live) indexed;
+            live0 = if importCount <= 0 then S.empty else Optimize.free body0;
+            liveIndexed0 = filter (\((,) _ name) -> S.member Optimize.compareName name live0) indexed;
+            templateByName =
+              if IM.null templatesByImport then IM.empty
+              else IM.fromList (mapMaybe (\((,) i name) -> case IM.lookup i templatesByImport of {
+                Nothing -> Nothing;
+                Just tpl -> Just ((,) (Optimize.nameId name) tpl)
+              }) liveIndexed0);
+            importSummaryByName =
+              if IM.null demandsByImport then IM.empty
+              else IM.fromList (mapMaybe (\((,) i name) -> case IM.lookup i demandsByImport of {
+                Nothing -> Nothing;
+                Just summary -> Just ((,) (Optimize.nameId name) summary)
+              }) liveIndexed0);
+            directSummaryByName =
+              if IM.null directByImport then IM.empty
+              else IM.fromList (mapMaybe (\((,) i name) -> case IM.lookup i directByImport of {
+                Nothing -> Nothing;
+                Just dw -> Just ((,) (Optimize.nameId name)
+                  (CrossCrate.ImportDemandSummary (Build.directWorkerArity dw) (Build.directWorkerStrictOrder dw)))
+              }) liveIndexed0);
+            specSummaryByName = IM.union importSummaryByName directSummaryByName;
+            body =
+              if IM.null templateByName then body0
+              else fst (CrossCrate.specializeCrossCrate (M.size (Analysis.collect body0))
+                templateByName specSummaryByName body0);
+            live = if IM.null templateByName then live0 else Optimize.free body;
+            liveIndexed =
+              if IM.null templateByName then liveIndexed0
+              else filter (\((,) _ name) -> S.member Optimize.compareName name live) indexed;
             staticMap = IM.fromList (map (\((,) i name) ->
               (,) (Optimize.nameId name) (importSlotExpr prefix importCount exportCount i)) liveIndexed);
             directMap = IM.fromList (mapMaybe (\((,) i name) -> case IM.lookup i directByImport of {
               Nothing -> Nothing;
               Just dw -> Just ((,) (Optimize.nameId name) dw)
             }) liveIndexed);
+            importDemandsByName =
+              if IM.null demandsByImport then IM.empty
+              else IM.fromList (mapMaybe (\((,) i name) -> case IM.lookup i demandsByImport of {
+                Nothing -> Nothing;
+                Just summary ->
+                  case CrossCrate.sanitizeImportDemandSummary summary of {
+                    Nothing -> Nothing;
+                    Just pair -> Just ((,) (Optimize.nameId name) pair)
+                  }
+              }) liveIndexed);
             static = Build.staticBindingsWithDirect staticMap IM.empty directMap IM.empty;
             plans = crateFamilyPlans tags ds;
             families = crateExhaustiveness ds;
             codegenFacts =
-              finishLibraryCodegenFacts ctorFacts rawLocalWrappers IM.empty
-                importKeys liveIndexed origins };
+              WW.withImportDemands importDemandsByName
+                (finishLibraryCodegenFacts ctorFacts rawLocalWrappers IM.empty
+                  importKeys liveIndexed origins) };
       (,,,) entry llvm exportedDirect usedDirect <-
         Codegen.generatePreparedProgramWithDirectFamiliesFacts codegenFacts static families prefix exportSlots False S.empty tags plans body;
       Right ((,,) (chunks (concat [crateHeader, llvm, [LLVM.abiDeclaration, LLVM.rootsDeclaration],

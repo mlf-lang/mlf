@@ -3,14 +3,14 @@
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.LLVM.WorkerWrapper
-  (CodegenFacts(..), emptyCodegenFacts,
-   cgfConstructorFacts, cgfStrictWrappers, cgfScalarHints,
+  (CodegenFacts(..), emptyCodegenFacts, withImportDemands,
+   cgfConstructorFacts, cgfStrictWrappers, cgfScalarHints, cgfImportDemands,
    ParamLowering(..), ReturnLowering(..), WorkerSpec(..),
    StrictCtorCall(..), WorkerWrapperPlan(..),
    wsName, wsIsPublicExport, wsDemand, wsParams, wsEvalOrder,
    wsUnboxedReps, wsReturn, wsHasCoreBody,
    sccConstructor, sccStrictBits, sccArgs,
-   wwpSpecs, wwpDemands, wwpFacts, wwpStrictWrappers, wwpHints,
+   wwpSpecs, wwpDemands, wwpFacts, wwpStrictWrappers, wwpHints, wwpImportDemands,
    emptyPlan, planWorkerWrapper, planWorkerWrapperWithFacts,
    lookupWorkerSpec, isUnboxedWorker, hasCprReturn,
    matchStrictWrapper, matchStrictWrapperCore,
@@ -35,19 +35,27 @@ module Bootstrap.LLVM.WorkerWrapper
     CodegenFacts
       CF.ConstructorFieldFacts
       (IntMap ((,) String ([] Bool)))
-      (IntMap SH.ScalarHint);
+      (IntMap SH.ScalarHint)
+      (IntMap ((,) Int ([] Int)));
 
   emptyCodegenFacts :: CodegenFacts;
-  emptyCodegenFacts = CodegenFacts CF.emptyFacts IM.empty IM.empty;
+  emptyCodegenFacts = CodegenFacts CF.emptyFacts IM.empty IM.empty IM.empty;
+
+  withImportDemands :: IntMap ((,) Int ([] Int)) -> CodegenFacts -> CodegenFacts;
+  withImportDemands importDemands (CodegenFacts facts wrappers hints _) =
+    CodegenFacts facts wrappers hints importDemands;
 
   cgfConstructorFacts :: CodegenFacts -> CF.ConstructorFieldFacts;
-  cgfConstructorFacts (CodegenFacts facts _ _) = facts;
+  cgfConstructorFacts (CodegenFacts facts _ _ _) = facts;
 
   cgfStrictWrappers :: CodegenFacts -> IntMap ((,) String ([] Bool));
-  cgfStrictWrappers (CodegenFacts _ wrappers _) = wrappers;
+  cgfStrictWrappers (CodegenFacts _ wrappers _ _) = wrappers;
 
   cgfScalarHints :: CodegenFacts -> IntMap SH.ScalarHint;
-  cgfScalarHints (CodegenFacts _ _ hints) = hints;
+  cgfScalarHints (CodegenFacts _ _ hints _) = hints;
+
+  cgfImportDemands :: CodegenFacts -> IntMap ((,) Int ([] Int));
+  cgfImportDemands (CodegenFacts _ _ _ importDemands) = importDemands;
 
   -- Per-parameter lowering recipe for a private $w worker.
   -- Public ABI v9 @_w_ exports always keep boxed ParamBoxedLazy / ParamBoxedStrict.
@@ -123,25 +131,29 @@ module Bootstrap.LLVM.WorkerWrapper
       (Map XName D.WorkerDemand)
       CF.ConstructorFieldFacts
       (IntMap ((,) String ([] Bool)))
-      (IntMap SH.ScalarHint);
+      (IntMap SH.ScalarHint)
+      (IntMap ((,) Int ([] Int)));
 
   wwpSpecs :: WorkerWrapperPlan -> Map XName WorkerSpec;
-  wwpSpecs (WorkerWrapperPlan specs _ _ _ _) = specs;
+  wwpSpecs (WorkerWrapperPlan specs _ _ _ _ _) = specs;
 
   wwpDemands :: WorkerWrapperPlan -> Map XName D.WorkerDemand;
-  wwpDemands (WorkerWrapperPlan _ demands _ _ _) = demands;
+  wwpDemands (WorkerWrapperPlan _ demands _ _ _ _) = demands;
 
   wwpFacts :: WorkerWrapperPlan -> CF.ConstructorFieldFacts;
-  wwpFacts (WorkerWrapperPlan _ _ facts _ _) = facts;
+  wwpFacts (WorkerWrapperPlan _ _ facts _ _ _) = facts;
 
   wwpStrictWrappers :: WorkerWrapperPlan -> IntMap ((,) String ([] Bool));
-  wwpStrictWrappers (WorkerWrapperPlan _ _ _ wrappers _) = wrappers;
+  wwpStrictWrappers (WorkerWrapperPlan _ _ _ wrappers _ _) = wrappers;
 
   wwpHints :: WorkerWrapperPlan -> IntMap SH.ScalarHint;
-  wwpHints (WorkerWrapperPlan _ _ _ _ hints) = hints;
+  wwpHints (WorkerWrapperPlan _ _ _ _ hints _) = hints;
+
+  wwpImportDemands :: WorkerWrapperPlan -> IntMap ((,) Int ([] Int));
+  wwpImportDemands (WorkerWrapperPlan _ _ _ _ _ importDemands) = importDemands;
 
   emptyPlan :: WorkerWrapperPlan;
-  emptyPlan = WorkerWrapperPlan M.empty M.empty CF.emptyFacts IM.empty IM.empty;
+  emptyPlan = WorkerWrapperPlan M.empty M.empty CF.emptyFacts IM.empty IM.empty IM.empty;
 
   fieldCprRep :: D.FieldCpr -> IR.RuntimeRep;
   fieldCprRep fc =
@@ -471,7 +483,7 @@ module Bootstrap.LLVM.WorkerWrapper
              buildWorkerSpec ctorFacts constructors families lockedIds exportIds internalCalledIds
                refinedHints name f demand)
           fs
-    } in WorkerWrapperPlan specs demands ctorFacts strictWrappers refinedHints;
+    } in WorkerWrapperPlan specs demands ctorFacts strictWrappers refinedHints directDemands;
 
   planWorkerWrapperWithFacts :: CodegenFacts ->
                                 Map String ((,) Int Int) ->
@@ -484,10 +496,10 @@ module Bootstrap.LLVM.WorkerWrapper
                                 Map XName A.WorkerFunction ->
                                 IR.CoreExpr ->
                                 WorkerWrapperPlan;
-  planWorkerWrapperWithFacts (CodegenFacts ctorFacts strictWrappers rawHints)
+  planWorkerWrapperWithFacts (CodegenFacts ctorFacts strictWrappers rawHints importDemands)
                              constructors families directDemands
                              staticWhnf excluded kernelIds exportIds fs termView =
-    planWorkerWrapper ctorFacts strictWrappers constructors families directDemands
+    planWorkerWrapper ctorFacts strictWrappers constructors families (IM.union directDemands importDemands)
       rawHints staticWhnf excluded kernelIds exportIds fs termView;
 
   lookupWorkerSpec :: WorkerWrapperPlan -> XName -> Maybe WorkerSpec;

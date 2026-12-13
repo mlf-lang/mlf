@@ -186,7 +186,7 @@ module Bootstrap.LLVM.Codegen where {
       static' = addStaticStrings staticStrings static;
       excluded = staticExcludedSet static';
       whnf = staticWhnfSet static';
-      directDemands = directWorkerDemandsFrom static';
+      directDemands = IM.union (directWorkerDemandsFrom static') (WW.cgfImportDemands codegenFacts);
       rawCollected = A.collect term;
       rawKs = K.kernels rawCollected;
       exportIds = IS.fromList (L.map (\((,) _ n) -> O.nameId n) directExports);
@@ -259,7 +259,8 @@ module Bootstrap.LLVM.Codegen where {
                 WW.CodegenFacts
                   (CF.mergeFacts cs (WW.cgfConstructorFacts codegenFacts) inferredEvalFacts)
                   (WW.cgfStrictWrappers codegenFacts)
-                  (WW.cgfScalarHints codegenFacts);
+                  (WW.cgfScalarHints codegenFacts)
+                  (WW.cgfImportDemands codegenFacts);
               rawWwPlan = WW.planWorkerWrapperWithFacts effectiveFacts cs families directDemands
                 whnf excluded kernelIdsAfter exportIds fs coreTerm
             } in demoteMixedTailSccWW fs ks rawWwPlan;
@@ -3254,7 +3255,7 @@ module Bootstrap.LLVM.Codegen where {
                           WW.WorkerWrapperPlan -> WW.WorkerWrapperPlan;
   demoteMixedTailSccWW fs kernels plan =
     case plan of {
-      WW.WorkerWrapperPlan specs demands facts strictW hints ->
+      WW.WorkerWrapperPlan specs demands facts strictW hints impDemands ->
         let {
           byId = M.foldlWithKeyStrict (\acc name f -> IM.insert (O.nameId name) ((,) name f) acc) IM.empty fs;
           addEdges acc name f =
@@ -3343,7 +3344,7 @@ module Bootstrap.LLVM.Codegen where {
                  }
                  else spec)
               specs
-        } in WW.WorkerWrapperPlan updatedSpecs demands facts strictW hints
+        } in WW.WorkerWrapperPlan updatedSpecs demands facts strictW hints impDemands
     };
   -- Only boxed worker calls are eligible. These are private functions whose
   -- only LLVM uses are direct calls. Producers and numeric kernels have
