@@ -56,6 +56,7 @@ import qualified Test.CaseSelection as Selection
 import qualified Bootstrap.X.Traversal as Traversal
 import qualified Bootstrap.LLVM.FunctionPolicy as Policy
 import qualified Bootstrap.LLVM.Analysis as Analysis
+import qualified Bootstrap.LLVM.Build as Build
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.Optimize as Optimize
 import qualified Bootstrap.X.Check as XCheck
@@ -2845,22 +2846,131 @@ checkedFallthroughSharingChecks = do
     (case Core.coreLint sameCore of { T.Right () -> True; _ -> False })
   check "distinct free variables retain distinct continuations" False (shared diffCore)
   check "signed zero constants retain their bit identity" False (shared negZeroCore)
-  -- Negative CoreLint controls for all 4 PLDI-2017 join-point invariants:
+  -- Negative CoreLint controls for all 4 PLDI-2017 join-point invariants + context discipline:
   let j = name 900
       p = name 901
-      isLeft (T.Left _) = True
-      isLeft _ = False
-  check "CoreLint rejects escaping join point CVar" True
-    (isLeft (Core.coreLint (Core.CJoin Core.JoinPure j [] (Core.CLit (Core.LitInt 1)) (Core.CVar j))))
-  check "CoreLint rejects non-tail jump under CLam" True
-    (isLeft (Core.coreLint (Core.CJoin Core.JoinPure j [] (Core.CLit (Core.LitInt 1)) (Core.CLam [p] (Core.CJump j [])))))
-  check "CoreLint rejects non-tail jump in scrutinee" True
-    (isLeft (Core.coreLint (Core.CJoin Core.JoinPure j [] (Core.CLit (Core.LitInt 1))
-      (Core.CCase (Core.CJump j []) T.Nothing [Core.CoreAlt (T.XDefaultPattern T.Nothing) (Core.CLit (Core.LitInt 0))]))))
-  check "CoreLint rejects arity mismatch at jump" True
-    (isLeft (Core.coreLint (Core.CJoin Core.JoinPure j [(Core.RepPtr, p)] (Core.CVar p) (Core.CJump j []))))
-  check "CoreLint rejects unbound jump" True
-    (isLeft (Core.coreLint (Core.CJump j [])))
+      x = name 902
+      expectLintErr label needle res =
+        case res of
+          T.Left err ->
+            let msg = H.unpack err
+             in check (label ++ " (" ++ msg ++ ")") True (needle `isInfixOf` msg)
+          T.Right () -> fail ("expected CoreLint failure for " ++ label)
+  expectLintErr "CoreLint rejects escaping join point CVar" "CoreLint: escaping join point 900"
+    (Core.coreLint (Core.CJoin Core.JoinPure j [] (Core.CLit (Core.LitInt 1)) (Core.CVar j)))
+  expectLintErr "CoreLint rejects non-tail jump under CLam" "CoreLint: non-tail jump to join point 900"
+    (Core.coreLint (Core.CJoin Core.JoinPure j [] (Core.CLit (Core.LitInt 1)) (Core.CLam [p] (Core.CJump j []))))
+  expectLintErr "CoreLint rejects non-tail jump in scrutinee" "CoreLint: non-tail jump to join point 900"
+    (Core.coreLint (Core.CJoin Core.JoinPure j [] (Core.CLit (Core.LitInt 1))
+      (Core.CCase (Core.CJump j []) T.Nothing [Core.CoreAlt (T.XDefaultPattern T.Nothing) (Core.CLit (Core.LitInt 0))])))
+  expectLintErr "CoreLint rejects arity mismatch at jump" "CoreLint: unsaturated or oversaturated jump 900"
+    (Core.coreLint (Core.CJoin Core.JoinPure j [(Core.RepPtr, p)] (Core.CVar p) (Core.CJump j [])))
+  expectLintErr "CoreLint rejects unbound jump" "CoreLint: unbound join point 900"
+    (Core.coreLint (Core.CJump j []))
+  expectLintErr "CoreLint rejects JoinST in Pure context (P0-4)" "CoreLint: invalid joinrec context"
+    (Core.coreLint (Core.CJoinRec Core.JoinST [(j, [(Core.RepPtr, p)], Core.CJump j [Core.CVar p])] (Core.CJump j [Core.CLit (Core.LitInt 0)])))
+  expectLintErr "CoreLint rejects JoinST inside unrun PSTBind in Pure context (P0-4)" "CoreLint: invalid joinrec context"
+    (Core.coreLint
+      (Core.CApp (Core.CPrim T.PSTBind)
+        [ Core.CJoinRec Core.JoinST [(j, [(Core.RepPtr, p)], Core.CJump j [Core.CVar p])] (Core.CJump j [Core.CLit (Core.LitInt 0)]),
+          Core.CLam [x] (Core.CApp (Core.CPrim T.PSTReturn) [Core.CVar x])
+        ]))
+  expectLintErr "CoreLint rejects JoinIO directly in Pure context (P0-3)" "CoreLint: invalid joinrec context"
+    (Core.coreLint (Core.CJoinRec Core.JoinIO [(j, [(Core.RepPtr, p)], Core.CJump j [Core.CVar p])] (Core.CJump j [Core.CLit (Core.LitInt 0)])))
+  expectLintErr "CoreLint rejects non-direct PIOBind continuation jumping to outer JoinIO (P0-6)" "CoreLint: non-tail jump to join point 900"
+    (Core.coreLint
+      (Core.CApp (Core.CPrim T.PIOBind)
+        [ Core.CApp (Core.CPrim T.PNewByteArray) [Core.CLit (Core.LitInt 1), Core.CLit (Core.LitInt 0)],
+          Core.CLam [x]
+            (Core.CJoinRec Core.JoinIO
+              [(j, [(Core.RepPtr, p)],
+                Core.CApp (Core.CPrim T.PIOBind)
+                  [ Core.CJoin Core.JoinPure (name 903) []
+                      (Core.CApp (Core.CPrim T.PNewByteArray) [Core.CLit (Core.LitInt 1), Core.CLit (Core.LitInt 0)])
+                      (Core.CJump (name 903) []),
+                    Core.CLam [name 904] (Core.CJump j [Core.CVar p])
+                  ])]
+              (Core.CJump j [Core.CLit (Core.LitInt 0)]))
+        ]))
+  -- Positive P0-4 / P0-6 / P1-1 CoreLint + Codegen (lint ON and production lint OFF) controls:
+  let p04Prog =
+        T.XEAbs (name 910)
+          (T.XELetRec
+            [(name 911,
+              T.XEAbs (name 912)
+                (choose (prim T.PEqInt [var 912, T.XEInt 0])
+                  (prim T.PSTReturn [var 912])
+                  (T.XEApp (var 911) (prim T.PSubInt [var 912, T.XEInt 1]))))]
+            (prim T.PSTBind
+              [ T.XEApp (var 911) (var 910),
+                T.XEAbs (name 913) (prim T.PSTReturn [prim T.PAddInt [var 913, T.XEInt 1]])
+              ]))
+      p04Core = Core.optimizeCore IntSet.empty (Core.fromErased p04Prog)
+  check "P0-4 unrun ST binder passes CoreLint without JoinST leak" True
+    (case Core.coreLint p04Core of { T.Right () -> True; _ -> False })
+  forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
+    case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p04Prog of
+      T.Left err -> fail ("P0-4 codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
+      T.Right ((,,,) _ chunks _ _) ->
+        let ir = unlines (map H.unpack chunks)
+         in check ("P0-4 (" ++ tag ++ ") emits no joinrec.st. outside runST") False ("joinrec.st." `isInfixOf` ir)
+  let mkBigByteArr v = prim T.PNewByteArray [T.XEInt 1, iterate addOne v !! 28]
+      p06Prog =
+        T.XEAbs (name 920)
+          (prim T.PIOBind
+            [ prim T.PNewByteArray [T.XEInt 1, T.XEInt 0],
+              T.XEAbs (name 921)
+                (T.XELetRec
+                  [(name 922,
+                    T.XEAbs (name 923)
+                      (choose (prim T.PEqInt [var 923, T.XEInt 0])
+                        (prim T.PIOReturn [T.XEInt 7])
+                        (prim T.PSeq
+                          [ var 923,
+                            prim T.PIOBind
+                              [ choose (prim T.PLtInt [var 923, T.XEInt 5])
+                                  (choose (prim T.PEqInt [var 923, T.XEInt 3])
+                                    (prim T.PNewByteArray [T.XEInt 1, T.XEInt 0])
+                                    (mkBigByteArr (var 923)))
+                                  (mkBigByteArr (var 923)),
+                                T.XEAbs (name 924) (T.XEApp (var 922) (prim T.PSubInt [var 923, T.XEInt 1]))
+                              ]
+                          ])))]
+                  (T.XEApp (var 922) (var 920)))
+            ])
+      p06Core = Core.optimizeCore IntSet.empty (Core.fromErased p06Prog)
+  check "P0-6 >24-node branching direct IO preserves CoreLint" True
+    (case Core.coreLint p06Core of { T.Right () -> True; _ -> False })
+  forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
+    case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p06Prog of
+      T.Left err -> fail ("P0-6 codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
+      T.Right ((,,,) _ chunks _ _) ->
+        let ir = unlines (map H.unpack chunks)
+         in check ("P0-6 (" ++ tag ++ ") retains joinrec.io. loop") True ("joinrec.io." `isInfixOf` ir)
+  let p11Prog =
+        T.XELetRec
+          [(name 930,
+            T.XEAbs (name 931)
+              (choose (prim T.PEqInt [var 931, T.XEInt 0])
+                (T.XEInt 7)
+                (T.XEApp (var 930)
+                  (T.XELetRec
+                    [(name 932,
+                      T.XEAbs (name 933)
+                        (choose (prim T.PLtInt [var 933, T.XEInt 0])
+                          (prim T.PPanic [T.XEString "bad"])
+                          (choose (prim T.PEqInt [var 933, T.XEInt 0])
+                            (prim T.PSubInt [var 931, T.XEInt 1])
+                            (T.XEApp (var 932) (prim T.PSubInt [var 933, T.XEInt 1])))))]
+                    (T.XEApp (var 932) (T.XEInt 1))))))]
+          (T.XEApp (var 930) (T.XEInt 10))
+  forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
+    case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p11Prog of
+      T.Left err -> fail ("P1-1 codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
+      T.Right ((,,,) _ chunks _ _) ->
+        let ir = unlines (map H.unpack chunks)
+         in check ("P1-1 (" ++ tag ++ ") preserves musttail on recursive worker with local JoinRec arg") True
+              ("musttail call ptr @mlf.worker.930(" `isInfixOf` ir)
 
 knownConstructorFoldChecks = do
   let n i = T.XName i "same spelling"

@@ -1822,14 +1822,6 @@ module Bootstrap.LLVM.Codegen where {
   -- =========================================================================
   -- Mini-STG First-Class Join Points Lowering (M1: CJoin / CJoinRec / CJump)
   -- =========================================================================
-  isJoinIOBlock :: Core.CoreExpr -> Bool;
-  isJoinIOBlock expr =
-    case expr of {
-      Core.CJoin Core.JoinIO _ _ _ _ -> True;
-      Core.CJoinRec Core.JoinIO _ _ -> True;
-      _ -> False
-    };
-
   bindJoinParams :: Map XName CGBinding -> [] XName -> [] String -> IntSet -> Map XName CGBinding;
   bindJoinParams scope pNames pRegs strictSet =
     L.foldlStrict
@@ -1911,14 +1903,18 @@ module Bootstrap.LLVM.Codegen where {
         Just xe -> thunk scope xe;
         Nothing -> evaluateCore scope expr
       }
-    else if isJoinIOBlock expr then emitNativeIOBlock scope expr
     else let {
       suspendCore = do {
         state <- get;
-        let { captures = S.toList (A.neededFreeExcluding (staticExcluded state) (functions state) (Core.freeCore expr)) };
-        code <- callbackCore captures Nothing expr;
-        env <- environment scope captures;
-        callPrivateHelper "@mlf.thunk.inline" (args2 (pointer code) (pointer env))
+        let { activeIds = joinTargetIds state };
+        if Core.hasJumpTo activeIds expr
+        then failure "LLVM internal error: suspended thunk captures enclosing join target"
+        else do {
+          let { captures = S.toList (A.neededFreeExcluding (staticExcluded state) (functions state) (Core.freeCore expr)) };
+          code <- callbackCore captures Nothing expr;
+          env <- environment scope captures;
+          callPrivateHelper "@mlf.thunk.inline" (args2 (pointer code) (pointer env))
+        }
       }
     } in case expr of {
       Core.CLam _ _ -> evaluateCore scope expr;
@@ -2002,6 +1998,17 @@ module Bootstrap.LLVM.Codegen where {
   finishCore mArity cont scope expr =
     finishCoreWith False Nothing mArity cont scope expr;
 
+  isCrateFactoryCore :: Output -> Core.CoreExpr -> Bool;
+  isCrateFactoryCore state expr =
+    case expr of {
+      Core.CApp (Core.CVar fn) args ->
+        case lookupCrateFactory state fn of {
+          Just ((,) _ arity) -> L.length args == arity;
+          Nothing -> False
+        };
+      _ -> False
+    };
+
   finishCoreWith :: Bool -> Maybe A.LetDemands -> Maybe ((,) Int Int) -> (String -> Build ()) ->
     Map XName CGBinding -> Core.CoreExpr -> Build ();
   finishCoreWith inChain pending mArity cont scope expr =
@@ -2056,35 +2063,35 @@ module Bootstrap.LLVM.Codegen where {
           finishCoreWith False Nothing mArity cont rhsScope rhs
         }) plans
       };
-      Core.CJoin Core.JoinIO _ _ _ _ -> do {
-        act <- emitNativeIOBlock scope expr;
-        cont act
-      };
-      Core.CJoinRec Core.JoinIO _ _ -> do {
-        act <- emitNativeIOBlock scope expr;
-        cont act
-      };
+      Core.CJoin Core.JoinST _ _ _ _ ->
+        failure "LLVM internal error: JoinST outside runST context";
+      Core.CJoinRec Core.JoinST _ _ ->
+        failure "LLVM internal error: JoinRec ST outside runST context";
+      Core.CJoin Core.JoinIO _ _ _ _ ->
+        failure "LLVM internal error: JoinIO outside PIOBind continuation";
+      Core.CJoinRec Core.JoinIO _ _ ->
+        failure "LLVM internal error: JoinRec IO outside PIOBind continuation";
       Core.CJump j args -> emitCoreJump scope j args;
       Core.CLet n rhs body -> do {
         state <- get;
         let { fs = functions state };
         if M.member O.compareName n fs
         then finishCoreWith True (popPendingDemands pending) mArity cont scope body
-        else if Core.hasJoin rhs then
-          if isJoinIOBlock rhs then do {
-            val <- emitNativeIOBlock scope rhs;
-            finishCoreWith True (popPendingDemands pending) mArity cont (M.insert O.compareName n (CGBinding val True) scope) body
-          } else do {
-            let { demands = resolveCoreLetDemands state fs pending body };
-            case demands of {
-              A.LetDemands entry rest -> do {
-                known <- gets forcedValues;
-                let { strict = nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
-                val <- if strict then evaluateCore scope rhs else thunkCore scope rhs;
-                finishCoreWith True rest mArity cont (M.insert O.compareName n (CGBinding val strict) scope) body
-              }
+        else if Core.hasJoin rhs then do {
+          let {
+            demands = resolveCoreLetDemands state fs pending body;
+            isFactory = isCrateFactoryCore state rhs
+          };
+          case demands of {
+            A.LetDemands entry rest -> do {
+              known <- gets forcedValues;
+              let { strict = isFactory || nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
+              val <- if strict then evaluateCore scope rhs else thunkCore scope rhs;
+              let { ready = strict || isStaticConstantOperand val };
+              finishCoreWith True rest mArity cont (M.insert O.compareName n (CGBinding val ready) scope) body
             }
           }
+        }
         else case Core.toErasedMaybe rhs of {
           Just xeRhs ->
             let {
@@ -2148,9 +2155,77 @@ module Bootstrap.LLVM.Codegen where {
           finishChoice test (finishCoreWith False Nothing mArity cont scope yes) (finishCoreWith False Nothing mArity cont scope no)
         };
       Core.CApp (Core.CPrim PRunST) ((:) act []) -> do {
-        val <- executeSTCoreVal scope act;
+        raw <- executeSTCoreVal scope act;
+        val <- forceBinding (CGBinding raw False);
         cont val
       };
+      Core.CApp (Core.CPrim PIOBind) ((:) act ((:) (Core.CLam ((:) x []) next) [])) -> do {
+        val <- emitIOBindCore scope act x next;
+        cont val
+      };
+      Core.CApp (Core.CVar callee) args ->
+        if L.not (Core.hasJoin expr) then
+          case Core.toErasedMaybe expr of {
+            Just xe ->
+              case mArity of {
+                Just arity -> finishOrdinarySized arity scope xe;
+                Nothing -> do { v <- evaluate scope xe; cont v }
+              };
+            Nothing -> do { v <- evaluateCore scope expr; cont v }
+          }
+        else case mArity of {
+          Just arity -> do {
+            state <- get;
+            case ordinaryTailTarget state (L.snd arity) callee (L.map (\_ -> XEInt 0) args) of {
+              Just f ->
+                if L.length (A.captures f) + L.length args /= L.fst arity && liveWorkerSlot scope then do {
+                  v <- evaluateCore scope expr;
+                  cont v
+                } else do {
+                  let {
+                    params = A.parameters f;
+                    orderNames = A.entryOrder f;
+                    argByParam = M.fromList O.compareName (L.zip params args)
+                  };
+                  (,) scope1 forcedMap <-
+                    L.foldM (\((,) sc fm) p ->
+                      case M.lookup O.compareName p argByParam of {
+                        Just a -> do {
+                          n <- gets serial;
+                          modify (withSerial (L.advanceIdentity n 1));
+                          let { tmp = XName (0 - 2000000000 - n) "core.tailarg" };
+                          reg <- evaluateCore sc a;
+                          cgPure ((,) (M.insert O.compareName tmp (CGBinding reg True) sc)
+                                      (M.insert O.compareName p (XEVar tmp) fm))
+                        };
+                        Nothing -> do {
+                          binding <- lookupName sc p;
+                          reg <- forceBinding binding;
+                          cgPure ((,) (M.insert O.compareName p (CGBinding reg True) sc) fm)
+                        }
+                      }) ((,) scope M.empty) orderNames;
+                  (,) scope2 argXes <-
+                    L.foldM (\((,) sc acc) ((,) p a) ->
+                      case M.lookup O.compareName p forcedMap of {
+                        Just xe -> cgPure ((,) sc ((:) xe acc));
+                        Nothing -> do {
+                          (,) sc' xe <- materializeCoreOperand False False sc a;
+                          cgPure ((,) sc' ((:) xe acc))
+                        }
+                      }) ((,) scope1 []) (L.zip params args);
+                  finishOrdinarySized arity scope2 (L.foldl XEApp (XEVar callee) (L.reverse argXes))
+                };
+              Nothing -> do {
+                v <- evaluateCore scope expr;
+                cont v
+              }
+            }
+          };
+          Nothing -> do {
+            v <- evaluateCore scope expr;
+            cont v
+          }
+        };
       _ ->
         if inChain && L.not (Core.hasJoin expr) then
           case Core.toErasedMaybe expr of {
@@ -2161,10 +2236,7 @@ module Bootstrap.LLVM.Codegen where {
               };
             Nothing -> do { v <- evaluateCore scope expr; cont v }
           }
-        else if isJoinIOBlock expr then do {
-          val <- emitNativeIOBlock scope expr;
-          cont val
-        } else do {
+        else do {
           v <- evaluateCore scope expr;
           cont v
         }
@@ -2204,9 +2276,9 @@ module Bootstrap.LLVM.Codegen where {
     cgPure recursive
   };
 
-  materializeCoreOperand :: Bool -> Map XName CGBinding -> Core.CoreExpr -> Build ((,) (Map XName CGBinding) XErased);
-  materializeCoreOperand strict scope expr =
-    if L.not (Core.hasJoin expr) then
+  materializeCoreOperand :: Bool -> Bool -> Map XName CGBinding -> Core.CoreExpr -> Build ((,) (Map XName CGBinding) XErased);
+  materializeCoreOperand strict forceNow scope expr =
+    if L.not forceNow && L.not (Core.hasJoin expr) then
       case Core.toErasedMaybe expr of {
         Just xe -> cgPure ((,) scope xe);
         Nothing -> failure "LLVM internal error: join-free CoreExpr operand conversion failed"
@@ -2226,9 +2298,21 @@ module Bootstrap.LLVM.Codegen where {
         Just xe -> evaluate scope xe;
         Nothing -> failure "LLVM internal error: join-free CoreExpr failed conversion"
       }
-    else if isJoinIOBlock expr then emitNativeIOBlock scope expr
     else case expr of {
-      Core.CApp (Core.CPrim PRunST) ((:) act []) -> executeSTCoreVal scope act;
+      Core.CJoin Core.JoinST _ _ _ _ ->
+        failure "LLVM internal error: JoinST outside runST context";
+      Core.CJoinRec Core.JoinST _ _ ->
+        failure "LLVM internal error: JoinRec ST outside runST context";
+      Core.CJoin Core.JoinIO _ _ _ _ ->
+        failure "LLVM internal error: JoinIO outside PIOBind continuation";
+      Core.CJoinRec Core.JoinIO _ _ ->
+        failure "LLVM internal error: JoinRec IO outside PIOBind continuation";
+      Core.CApp (Core.CPrim PRunST) ((:) act []) -> do {
+        raw <- executeSTCoreVal scope act;
+        forceBinding (CGBinding raw False)
+      };
+      Core.CApp (Core.CPrim PIOBind) ((:) act ((:) (Core.CLam ((:) x []) next) [])) ->
+        emitIOBindCore scope act x next;
       Core.CApp (Core.CPrim PIfThenElse) ((:) _ ((:) _ ((:) _ []))) -> do {
         saved <- get;
         (,,) exitId exitLbl exitReg <- allocateJoinExit;
@@ -2251,12 +2335,18 @@ module Bootstrap.LLVM.Codegen where {
             case fn of {
               Core.CPrim p -> L.length args == P.primitiveArity p && P.primitiveStrict p;
               _ -> False
+            };
+          isPureLiteral e =
+            case e of {
+              Core.CLit _ -> True;
+              _ -> False
             }
         };
-        (,) scope1 fnXe <- materializeCoreOperand True scope fn;
+        (,) scope1 fnXe <- materializeCoreOperand True False scope fn;
         (,) scope2 argXes <-
           L.foldM (\((,) sc acc) a -> do {
-            (,) sc' a' <- materializeCoreOperand strictArgs sc a;
+            let { forceNow = strictArgs && L.not (isPureLiteral a) };
+            (,) sc' a' <- materializeCoreOperand strictArgs forceNow sc a;
             cgPure ((,) sc' ((:) a' acc))
           }) ((,) scope1 []) args;
         evaluate scope2 (L.foldl XEApp fnXe (L.reverse argXes))
@@ -2265,12 +2355,19 @@ module Bootstrap.LLVM.Codegen where {
         state <- get;
         let {
           inner = if L.null rest then body else Core.CLam rest body;
-          captures = S.toList (A.neededFreeExcluding (staticExcluded state) (functions state)
-            (S.delete O.compareName param (Core.freeCore inner)))
+          activeIds = joinTargetIds state
         };
-        code <- callbackCore captures (Just param) inner;
-        if L.null captures then staticClosureConstant code
-        else emitClosure scope code captures
+        if Core.hasJumpTo activeIds inner
+        then failure "LLVM internal error: lambda closure captures enclosing join target"
+        else do {
+          let {
+            captures = S.toList (A.neededFreeExcluding (staticExcluded state) (functions state)
+              (S.delete O.compareName param (Core.freeCore inner)))
+          };
+          code <- callbackCore captures (Just param) inner;
+          if L.null captures then staticClosureConstant code
+          else emitClosure scope code captures
+        }
       };
       _ -> do {
         saved <- get;
@@ -2367,6 +2464,14 @@ module Bootstrap.LLVM.Codegen where {
           executeSTCoreWith False Nothing cont rhsScope rhs
         }) plans
       };
+      Core.CJoin Core.JoinPure _ _ _ _ ->
+        failure "LLVM internal error: JoinPure inside runST context";
+      Core.CJoinRec Core.JoinPure _ _ ->
+        failure "LLVM internal error: JoinRec Pure inside runST context";
+      Core.CJoin Core.JoinIO _ _ _ _ ->
+        failure "LLVM internal error: JoinIO inside runST context";
+      Core.CJoinRec Core.JoinIO _ _ ->
+        failure "LLVM internal error: JoinRec IO inside runST context";
       Core.CJump j args -> emitCoreJump scope j args;
       Core.CLet n rhs body -> do {
         state <- get;
@@ -2374,11 +2479,14 @@ module Bootstrap.LLVM.Codegen where {
         if M.member O.compareName n fs
         then executeSTCoreWith True (popPendingDemands pending) cont scope body
         else do {
-          let { demands = resolveCoreLetDemands state fs pending body };
+          let {
+            demands = resolveCoreLetDemands state fs pending body;
+            isFactory = isCrateFactoryCore state rhs
+          };
           case demands of {
             A.LetDemands entry rest -> do {
               known <- gets forcedValues;
-              let { strict = nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
+              let { strict = isFactory || nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
               val <- if strict then evaluateCore scope rhs else thunkCore scope rhs;
               executeSTCoreWith True rest cont (M.insert O.compareName n (CGBinding val strict) scope) body
             }
@@ -2428,18 +2536,31 @@ module Bootstrap.LLVM.Codegen where {
         }
     };
 
-  -- Immediate IO execution for JoinIO / CJoinRec JoinIO inside a single @mlf_native_io wrapper.
-  emitNativeIOBlock :: Map XName CGBinding -> Core.CoreExpr -> Build String;
-  emitNativeIOBlock scope expr = do {
+  -- Lower PIOBind act (\x -> next) so the continuation closure runs inside
+  -- mlf_run's IO_BIND step via executeIOActionCore (JoinIO), never under pure seq.
+  emitIOBindCore :: Map XName CGBinding -> Core.CoreExpr -> XName -> Core.CoreExpr -> Build String;
+  emitIOBindCore scope act x next = do {
     state <- get;
-    let { captures = S.toList (A.neededFreeExcluding (staticExcluded state) (functions state) (Core.freeCore expr)) };
-    name <- fresh "@mlf.io.";
-    definitionBody name (args2 "ptr %env" "ptr %arg") (do {
-      savedScope <- readEnvironment captures;
-      executeIOActionCore savedScope expr
-    });
-    env <- environment scope captures;
-    call "@mlf_native_io" (args2 (pointer name) (pointer env))
+    let { activeIds = joinTargetIds state };
+    if Core.hasJumpTo activeIds next
+    then failure "LLVM internal error: PIOBind continuation captures enclosing join target"
+    else do {
+      actVal <- thunkCore scope act;
+      let {
+        captures = S.toList (A.neededFreeExcluding (staticExcluded state) (functions state)
+          (S.delete O.compareName x (Core.freeCore next)))
+      };
+      code <- fresh "@mlf.io.";
+      definitionBody code (args2 "ptr %env" "ptr %arg") (do {
+        savedScope <- readClosureEnvironment True captures;
+        let { local = M.insert O.compareName x (CGBinding "%arg" False) savedScope };
+        executeIOActionCore local next
+      });
+      contClosure <-
+        if L.null captures then staticClosureConstant code
+        else emitClosure scope code captures;
+      call "@mlf_prim2" (args3 (number (P.primitiveCode PIOBind)) (pointer actVal) (pointer contClosure))
+    }
   };
 
   executeIOActionCore :: Map XName CGBinding -> Core.CoreExpr -> Build ();
@@ -2489,6 +2610,14 @@ module Bootstrap.LLVM.Codegen where {
           executeIOActionCoreWith Nothing rhsScope rhs
         }) plans
       };
+      Core.CJoin Core.JoinPure _ _ _ _ ->
+        failure "LLVM internal error: JoinPure inside JoinIO context";
+      Core.CJoinRec Core.JoinPure _ _ ->
+        failure "LLVM internal error: JoinRec Pure inside JoinIO context";
+      Core.CJoin Core.JoinST _ _ _ _ ->
+        failure "LLVM internal error: JoinST inside JoinIO context";
+      Core.CJoinRec Core.JoinST _ _ ->
+        failure "LLVM internal error: JoinRec ST inside JoinIO context";
       Core.CJump j args -> emitCoreJump scope j args;
       Core.CLet n rhs body -> do {
         state <- get;
@@ -2496,11 +2625,14 @@ module Bootstrap.LLVM.Codegen where {
         if M.member O.compareName n fs
         then executeIOActionCoreWith (popPendingDemands pending) scope body
         else do {
-          let { demands = resolveCoreLetDemands state fs pending body };
+          let {
+            demands = resolveCoreLetDemands state fs pending body;
+            isFactory = isCrateFactoryCore state rhs
+          };
           case demands of {
             A.LetDemands entry rest -> do {
               known <- gets forcedValues;
-              let { strict = nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
+              let { strict = isFactory || nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
               val <- if strict then evaluateCore scope rhs else thunkCore scope rhs;
               executeIOActionCoreWith rest (M.insert O.compareName n (CGBinding val strict) scope) body
             }
@@ -2529,12 +2661,12 @@ module Bootstrap.LLVM.Codegen where {
           v <- executeIOValCore scope act;
           executeIOActionCore (M.insert O.compareName x (CGBinding v False) scope) next
         } else do {
-          actVal <- evaluateCore scope expr;
+          actVal <- emitIOBindCore scope act x next;
           emit ("  ret ptr " ++ actVal)
         };
       Core.CApp (Core.CPrim PIOReturn) ((:) val []) -> do {
         v <- thunkCore scope val;
-        res <- call "@mlf_prim1" (args2 (number 0) (pointer v));
+        res <- call "@mlf_prim1" (args2 (number (P.primitiveCode PIOReturn)) (pointer v));
         emit ("  ret ptr " ++ res)
       };
       _ -> do {
@@ -2684,13 +2816,13 @@ module Bootstrap.LLVM.Codegen where {
       Core.CApp (Core.CPrim p) args ->
         if N.arrayOperation p then executeIOArrayCore scope p args
         else case p of {
-          PNewByteArray -> do { vs <- L.mapM (evaluateCore scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
-          PNewIntArray -> do { vs <- L.mapM (evaluateCore scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
-          PNewDoubleArray -> do { vs <- L.mapM (evaluateCore scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
+          PNewByteArray -> do { vs <- L.mapM (thunkCore scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
+          PNewIntArray -> do { vs <- L.mapM (thunkCore scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
+          PNewDoubleArray -> do { vs <- L.mapM (thunkCore scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
           PByteArrayFromString -> do { vs <- L.mapM (evaluateCore scope) args; call "@mlf_bytes_from_string" (L.map pointer vs) };
-          PPutBytes -> do { vs <- L.mapM (evaluateCore scope) args; call "@mlf_put_bytes" (L.map pointer vs) };
-          PReadIntTable -> do { vs <- L.mapM (evaluateCore scope) args; call "@mlf_read_int_table" (L.map pointer vs) };
-          PWriteIntTable -> do { vs <- L.mapM (evaluateCore scope) args; call "@mlf_write_int_table" (L.map pointer vs) };
+          PPutBytes -> do { vs <- L.mapM (thunkCore scope) args; call "@mlf_put_bytes" (L.map pointer vs) };
+          PReadIntTable -> do { vs <- L.mapM (thunkCore scope) args; call "@mlf_read_int_table" (L.map pointer vs) };
+          PWriteIntTable -> do { vs <- L.mapM (thunkCore scope) args; call "@mlf_write_int_table" (L.map pointer vs) };
           _ -> failure "LLVM unsupported direct IO primitive"
         };
       Core.CPrim PGetByteLine -> call "@mlf_get_byte_line" [];
@@ -4764,8 +4896,11 @@ module Bootstrap.LLVM.Codegen where {
              state <- get;
              definitionBody symbol ((:) "i64 %st.fuel" (L.map pointer registers))
                (case lookupCoreBody state (O.nameId name) of {
-                 Just coreBody ->
-                   executeSTCore (\v -> emit ("  ret ptr " ++ v)) scope coreBody;
+                 Just coreBody -> do {
+                   action <- evaluateCore scope coreBody;
+                   value <- call "@mlf_execute_st_lazy" (args1 (pointer action));
+                   emit ("  ret ptr " ++ value)
+                 };
                  Nothing -> do {
                    exhausted <- result "icmp eq i64 %st.fuel, 0";
                    finishChoice exhausted

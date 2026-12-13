@@ -204,16 +204,100 @@ def check_multi_closure_ir(ir):
             'missing musttail multi entry for 1-capture anonymous CLOSURE_MULTI')
 
 
+def _parse_llvm_functions(ir):
+    return re.findall(r'^define [^\n]*@([^\s(]+)\([^)]*\)[^\n]*\{\n(.*?)^\}', ir, re.M | re.S)
+
+
+def _find_joinrec_cycles(body, label_re):
+    """Return matching joinrec labels that form a real CFG cycle and carry a >=2-edge phi ptr."""
+    blocks = {}
+    cur = 'entry'
+    blocks[cur] = []
+    for line in body.splitlines():
+        m = re.match(r'^([A-Za-z0-9._-]+):\s*(?:;.*)?$', line)
+        if m:
+            cur = m.group(1)
+            blocks.setdefault(cur, [])
+        else:
+            blocks.setdefault(cur, []).append(line)
+    succs = {}
+    for lbl, lines in blocks.items():
+        targets = []
+        for line in lines:
+            targets.extend(re.findall(r'\blabel %([A-Za-z0-9._-]+)', line))
+        succs[lbl] = targets
+    verified = []
+    for lbl, lines in blocks.items():
+        if not label_re.fullmatch(lbl):
+            continue
+        # Verify real cycle: lbl is reachable from at least one successor of lbl.
+        seen = set()
+        stack = list(succs.get(lbl, []))
+        has_cycle = False
+        while stack:
+            node = stack.pop()
+            if node == lbl:
+                has_cycle = True
+                break
+            if node not in seen:
+                seen.add(node)
+                stack.extend(succs.get(node, []))
+        if not has_cycle:
+            continue
+        # Verify SSA phi ptr in this loop header with >= 2 incoming edges.
+        has_phi = any(
+            ' = phi ptr ' in line and len(re.findall(r'\[\s*[^,\]]+,\s*%[A-Za-z0-9._-]+\s*\]', line)) >= 2
+            for line in lines
+        )
+        if has_phi:
+            verified.append(lbl)
+    return verified
+
+
 def check_join_points_ir(ir):
-    require('br label %joinrec.' in ir, 'missing pure/Either/mutual3 joinrec back-edge branch')
-    require('br label %joinrec.st.' in ir, 'missing JoinST joinrec.st back-edge branch')
-    require('br label %joinrec.io.' in ir, 'missing JoinIO joinrec.io back-edge branch')
-    require('define private ptr @mlf.io.' in ir, 'missing @mlf.io.* native IO join block')
-    require(' = phi ptr ' in ir, 'missing SSA phi for joinrec loop parameters')
-    require('@mlf.application.inline(' not in ir,
-            'join-point loops must not allocate @mlf.application.inline cells')
+    funcs = _parse_llvm_functions(ir)
+    pure_re = re.compile(r'joinrec\.\d+')
+    st_re = re.compile(r'joinrec\.st\.\d+')
+    io_re = re.compile(r'joinrec\.io\.\d+')
+    pure_hits, st_hits, io_hits, tail_join_musttail = [], [], [], []
+    for fn, body in funcs:
+        p = _find_joinrec_cycles(body, pure_re)
+        s = _find_joinrec_cycles(body, st_re)
+        io = _find_joinrec_cycles(body, io_re)
+        if p:
+            pure_hits.append((fn, p))
+            require('@mlf.application.inline(' not in body,
+                    f'pure joinrec function @{fn} must not allocate @mlf.application.inline')
+            if 'musttail call ptr @mlf.worker.' in body:
+                tail_join_musttail.append(fn)
+        if s:
+            st_hits.append((fn, s))
+            require('@mlf.application.inline(' not in body,
+                    f'ST joinrec function @{fn} must not allocate @mlf.application.inline')
+        if io:
+            require(fn.startswith('mlf.io.'),
+                    f'IO joinrec must be inside @mlf.io.* continuation, found in @{fn}')
+            io_hits.append((fn, io))
+            require('@mlf.application.inline(' not in body,
+                    f'IO joinrec function @{fn} must not allocate @mlf.application.inline')
+    require(len(pure_hits) >= 2, 'missing pure/Either/mutual3 joinrec.<N> cycle + 2-edge phi ptr')
+    require(len(st_hits) >= 1, 'missing JoinST joinrec.st.<N> cycle + 2-edge phi ptr')
+    require(len(io_hits) >= 1, 'missing JoinIO joinrec.io.<N> cycle + 2-edge phi ptr inside @mlf.io.*')
+    require(len(tail_join_musttail) >= 1,
+            'missing musttail call ptr @mlf.worker.* for recursive worker with local JoinRec arg (P1-1)')
     require('%pad' not in ir,
             'local 3-way mutual joinrec must compile via br+phi without worker %pad')
+
+
+def check_join_points_ir_negative_control(ir):
+    """Negative self-control: removing pure joinrec.<N> while keeping ST/IO must fail check_join_points_ir."""
+    stripped = re.sub(r'(?m)^joinrec\.(\d+):', r'stripped.pure.\1:', ir)
+    stripped = re.sub(r'%joinrec\.(\d+)\b', r'%stripped.pure.\1', stripped)
+    try:
+        check_join_points_ir(stripped)
+    except ValueError:
+        return
+    raise ValueError('negative control failed: check_join_points_ir accepted IR with no pure joinrec.<N>')
 
 
 def run_bounded_stack(runner, name, command, expected):
@@ -321,6 +405,7 @@ define ptr @audit_force(ptr %operand) {
         join_points_ir_text = runner.run('emit-join-points',
             [compiler, '--no-prelude', '--emit-llvm-gc', JOIN_POINTS], timeout=240).stdout.decode()
         check_join_points_ir(join_points_ir_text)
+        check_join_points_ir_negative_control(join_points_ir_text)
         join_points_ir = output / 'join-points.ll'
         join_points_ir.write_text(join_points_ir_text)
         multi_source = output / 'multi-demand.emlf'
@@ -360,11 +445,42 @@ define ptr @audit_force(ptr %operand) {
                 ('st-mapm', depth, 3, depth * 3),
                 ('io-mapm', depth, 3, 2 * ((depth // 2 * 3) % 251)),
                 ('mutual3', depth, 7, (depth // 3) * 6 + 1 + 7),
+                ('tail-join-arg', depth, 0, 7),
             ]
             for mode, count, salt, expected in join_checks:
                 name = f'join-{mode}-{count}-{salt}-O{level}'
                 run_bounded_stack(runner, name, [join_points, mode, str(count), str(salt)],
                                   f'{expected}\n'.encode())
+                record['join_point_cases'].append(name)
+            p0_ok_checks = [
+                ('p0-2-lazy', 10, 0, '42\n'),
+                ('p0-3-seq', 1, 0, '7\n'),
+                ('p0-4-unrun', 10, 0, '9\n'),
+                ('p0-4-runst', 10, 0, '1\n'),
+                ('p0-6-small', 6, 0, '7\n'),
+                ('p0-6-big', 6, 0, '7\n'),
+            ]
+            for mode, count, salt, expected in p0_ok_checks:
+                name = f'join-{mode}-{count}-O{level}'
+                runner.run(name, [join_points, mode, str(count), str(salt)],
+                           expected=expected.encode(), timeout=30)
+                record['join_point_cases'].append(name)
+            p0_err_checks = [
+                ('p0-1-lr', 0, 0, 'LEFT'),
+                ('p0-1-rl', 0, 0, 'LEFT'),
+                ('p0-1-ok-right', 3, 0, 'RIGHT'),
+                ('p0-1-diverge', 0, 0, 'LEFT'),
+                ('p0-2-force', 10, 0, 'ST'),
+                ('p0-3-seq', 0, 0, 'IO'),
+                ('p0-5-newarr', 1, 0, 'invalid array length'),
+                ('p0-5-putbytes', 1, 0, 'byte slice out of bounds'),
+            ]
+            for mode, count, salt, expected_err in p0_err_checks:
+                name = f'join-{mode}-{count}-O{level}'
+                obs = runner.run(name, [join_points, mode, str(count), str(salt)],
+                                 status=1, expected=b'', timeout=30)
+                require(expected_err.encode() in obs.stderr,
+                        f'{name}: expected {expected_err!r} in stderr, got {obs.stderr!r}')
                 record['join_point_cases'].append(name)
             record['artifacts'][str(join_points)] = sha(join_points)
             multi_binary = output / ('multi-demand-O' + level)
@@ -443,9 +559,9 @@ define ptr @audit_force(ptr %operand) {
             record['artifacts'][str(path)] = sha(path)
         require(len(record['cases']) == 66 and len(record['gc_cases']) == 2 and
                 len(record['nonreturning_cases']) == 2 and len(record['force_cases']) == 8 and
-                len(record['continuation_cases']) == 12 and len(record['join_point_cases']) == 10 and
+                len(record['continuation_cases']) == 12 and len(record['join_point_cases']) == 40 and
                 len(record['multi_closure_cases']) == 8 and
-                len(record['stack_limits_bytes']) == 30,
+                len(record['stack_limits_bytes']) == 32,
                 'execution inventory differs')
         record.update(complete=True, status='passed')
     except BaseException as error:
@@ -455,7 +571,7 @@ define ptr @audit_force(ptr %operand) {
         for path, digest in {**record['inputs'], **record['artifacts']}.items():
             require(sha(path) == digest, 'input/artifact changed: ' + path)
         save()
-    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC, 2 nonreturning, 8 force, 12 continuation, 10 join-point and 8 multi-closure controls)')
+    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC, 2 nonreturning, 8 force, 12 continuation, 40 join-point and 8 multi-closure controls)')
 
 
 if __name__ == '__main__':
