@@ -543,10 +543,8 @@ module Bootstrap.LLVM.Library
             codegenFacts =
               buildLibraryCodegenFacts tags ds checkedTerm strictRows newtypeRows
                 importKeys liveIndexed localKeyIds origins };
-      -- Track 2B integration hook: flip to Codegen.generatePreparedProgramWithDirectFamiliesFacts codegenFacts
       (,,,) entry llvm exportedDirect usedDirect <-
-        seq codegenFacts
-          (Codegen.generatePreparedProgramWithDirectFamilies static families prefix exportSlots False S.empty tags plans body);
+        Codegen.generatePreparedProgramWithDirectFamiliesFacts codegenFacts static families prefix exportSlots False S.empty tags plans body;
       Right ((,,) (chunks (concat [crateHeader, llvm, [LLVM.abiDeclaration, LLVM.rootsDeclaration],
         libraryAdapter prefix importCount exportCount (map fst liveIndexed) entry effectivePaths]))
         exportedDirect usedDirect)
@@ -629,8 +627,7 @@ module Bootstrap.LLVM.Library
             buildLibraryCodegenFacts tags ds checkedTerm strictRows newtypeRows
               IM.empty [] localKeyIds origins };
     if all (\arity -> arity == 0) arities then do {
-      -- Track 2B integration hook: flip to Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts
-      generated <- seq codegenFacts (Codegen.generatePreparedProgramWithFamilies families False S.empty tags plans optimized);
+      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts Build.NoStaticBindings families False S.empty tags plans optimized;
       Right (chunks (concat [crateHeader, snd generated,
         rootAdapter (map crateSymbol (M.elems layouts)) [] [] (fst generated) imports (LLVM.ioType result)]))
     } else do {
@@ -651,8 +648,7 @@ module Bootstrap.LLVM.Library
               }) factoryRows);
             finalTerm = foldr XEAbs stripped (map fst zeroRows);
             static = Build.staticBindingsWithDirect IM.empty factoryMap IM.empty fallbackMap };
-      -- Track 2B integration hook: flip to Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts
-      generated <- seq codegenFacts (Codegen.generatePreparedProgramWithStaticFamilies static families False S.empty tags plans finalTerm);
+      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts static families False S.empty tags plans finalTerm;
       Right (chunks (concat [crateHeader, snd generated,
         rootAdapter getSymbols initSymbols fallbackStubs (fst generated) zeroImports (LLVM.ioType result)]))
     }

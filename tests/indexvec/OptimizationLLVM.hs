@@ -1397,21 +1397,23 @@ cprResultChecks = do
         ("tail call { ptr, ptr } @mlf.result.70(" `isInfixOf` body)
       check "mismatched-arity CPR tail call never emits illegal musttail" False
         ("musttail call { ptr, ptr } @mlf.result.70(" `isInfixOf` body)
-  -- 10. canDirectMustTail preserved for direct crate exports in resultPlans + finishResultCase preserves musttail.
+  -- 10. ABI v9 direct crate export stays boxed under @_w_0 (Iron Law 1), while
+  --     private CPR helper inside finishTransfer invokes @mlf.result.89 and preserves musttail.
   let directExportAndLoop =
         T.XELet (name 80) maybeWorker
-          (T.XELetRec
-            [ ( name 81,
-                T.XEAbs (name 82)
-                  (T.XELet (name 83) (T.XEApp (var 80) (var 82))
-                    (T.XECase (var 83)
-                      [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (T.XEInt 0),
-                        T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 84)])
-                          (T.XEApp (var 81) (prim T.PSubInt [var 84, T.XEInt 2]))
-                      ]))
-              )
-            ]
-            (T.XEAbs (name 85) (T.XEApp (var 81) (var 85))))
+          (T.XELet (name 89) maybeWorker
+            (T.XELetRec
+              [ ( name 81,
+                  T.XEAbs (name 82)
+                    (T.XELet (name 83) (T.XEApp (var 89) (var 82))
+                      (T.XECase (var 83)
+                        [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (T.XEInt 0),
+                          T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 84)])
+                            (T.XEApp (var 81) (prim T.PSubInt [var 84, T.XEInt 2]))
+                        ]))
+                )
+              ]
+              (T.XEAbs (name 85) (T.XEApp (var 81) (var 85)))))
   case Codegen.generateWorkerProgramWithDirect B.NoStaticBindings "mlf_crate_cpr" [(0, name 80)] False (\_ -> M.empty) True S.empty cs M.empty directExportAndLoop of
     T.Left why -> fail ("direct export CPR codegen failed: " ++ H.unpack why)
     T.Right (_, chunks, _, _) ->
@@ -1425,11 +1427,13 @@ cprResultChecks = do
                 check "direct export eliminates redundant private @mlf.worker.80 trampoline" False
                   ("define private ptr @mlf.worker.80(" `isInfixOf` ir ||
                    "musttail call ptr @mlf.worker.80(" `isInfixOf` body)
+                check "direct export respects Iron Law 1 (no @mlf.result.80)" False
+                  ("@mlf.result.80(" `isInfixOf` ir)
             case functionBlock "define private ptr @mlf.worker.81(" ir of
               Nothing -> fail "missing ordinary recursive worker @mlf.worker.81"
               Just body -> do
-                check "finishResultCase inside finishTransfer invokes @mlf.result.80" True
-                  ("call { i64, ptr } @mlf.result.80(" `isInfixOf` body)
+                check "finishResultCase inside finishTransfer invokes @mlf.result.89" True
+                  ("call { i64, ptr } @mlf.result.89(" `isInfixOf` body)
                 check "finishResultCase inside finishTransfer preserves musttail to @mlf.worker.81" True
                   ("musttail call ptr @mlf.worker.81(" `isInfixOf` body)
   -- 11. Scrutinee-side wrapper peeling (single-ctor Box + XELet + PSeq + XELetRec) in both tail and non-tail positions.
@@ -1802,11 +1806,14 @@ m2CodegenChecks = do
       dblLoopBody =
         T.XEAbs dblN
           (T.XEAbs dblAcc
-            (prim T.PIfThenElse
-              [ prim T.PEqInt [var 1011, T.XEInt 0],
-                var 1012,
-                T.XEApp (T.XEApp (var 1010) (prim T.PSubInt [var 1011, T.XEInt 1]))
-                  (prim T.PAddDouble [var 1012, T.XEDouble 1.0])
+            (prim T.PSeq
+              [ var 1012,
+                prim T.PIfThenElse
+                  [ prim T.PEqInt [var 1011, T.XEInt 0],
+                    var 1012,
+                    T.XEApp (T.XEApp (var 1010) (prim T.PSubInt [var 1011, T.XEInt 1]))
+                      (prim T.PAddDouble [var 1012, T.XEDouble 1.0])
+                  ]
               ]))
       dblProg =
         T.XELetRec [(dblLoopFn, dblLoopBody)]

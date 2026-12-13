@@ -961,7 +961,7 @@ module Bootstrap.LLVM.Codegen where {
     (width <= 1 || width + arity <= 4) &&
     2 * width + L.length (A.entryOrder f) <= 6 &&
     workerPadding state (O.nameId name) == 0 &&
-    L.isJust (boxedTailTarget state name (L.map XEVar (A.parameters f))) &&
+    L.not (S.member O.compareName name (numericKernels state)) &&
     S.member compareString (canonicalWorkerSymbol state name) (workers state);
   workerMultiDesc :: XName -> A.WorkerFunction -> Build String;
   workerMultiDesc name f = do {
@@ -1267,7 +1267,12 @@ module Bootstrap.LLVM.Codegen where {
   lookupCprWWSpec :: Output -> XName -> Maybe WW.WorkerSpec;
   lookupCprWWSpec state name =
     case WW.lookupWorkerSpec (workerWrapperPlan state) name of {
-      Just spec -> if WW.hasCprReturn spec then Just spec else Nothing;
+      Just spec ->
+        case WW.wsReturn spec of {
+          WW.ReturnProd2 _ _ -> Just spec;
+          WW.ReturnSum1 _ -> Just spec;
+          _ -> Nothing
+        };
       Nothing -> Nothing
     };
 
@@ -2155,6 +2160,15 @@ module Bootstrap.LLVM.Codegen where {
   packBoxedIntoCpr :: WW.ReturnLowering -> String -> Build ();
   packBoxedIntoCpr retShape val =
     case retShape of {
+      WW.ReturnProd2 _ [(,) _ r0] -> do {
+        raw0 <- loadWhnfAt "ptr" val 16;
+        v0 <- case r0 of {
+          Core.RepF64 -> do { f0 <- forceValue raw0; unboxDoublePtr f0 };
+          Core.RepI64 -> do { f0 <- forceValue raw0; unboxInt64Ptr f0 };
+          Core.RepPtr -> cgPure raw0
+        };
+        retTyped (Core.coreRepLlvmType r0) v0
+      };
       WW.ReturnProd2 _ [(,) _ r0, (,) _ r1] -> do {
         raw0 <- loadWhnfAt "ptr" val 16;
         raw1 <- loadWhnfAt "ptr" val 24;
@@ -2200,6 +2214,15 @@ module Bootstrap.LLVM.Codegen where {
           };
           _ -> failure "LLVM invalid CPR unary sum constructor"
         } else failure "LLVM unsupported CPR sum constructor arity";
+      WW.ReturnProd2 _ [spec0] ->
+        if arity == 1 then case args of {
+          [arg0] -> do {
+            let { s0 = L.fromMaybe False (L.at 0 strictBits) };
+            v0 <- packCprProd2FieldErased scope s0 spec0 arg0;
+            retTyped (Core.coreRepLlvmType (L.snd spec0)) v0
+          };
+          _ -> failure "LLVM invalid CPR unary product constructor arity"
+        } else failure "LLVM unsupported CPR unary product constructor arity";
       WW.ReturnProd2 _ [spec0, spec1] ->
         if arity == 2 then case args of {
           [arg0, arg1] -> do {
@@ -2232,6 +2255,15 @@ module Bootstrap.LLVM.Codegen where {
           };
           _ -> failure "LLVM invalid Core CPR unary sum constructor"
         } else failure "LLVM unsupported Core CPR sum constructor arity";
+      WW.ReturnProd2 _ [spec0] ->
+        if arity == 1 then case args of {
+          [arg0] -> do {
+            let { s0 = L.fromMaybe False (L.at 0 strictBits) };
+            v0 <- packCprProd2FieldCore scope s0 spec0 arg0;
+            retTyped (Core.coreRepLlvmType (L.snd spec0)) v0
+          };
+          _ -> failure "LLVM invalid Core CPR unary product constructor arity"
+        } else failure "LLVM unsupported Core CPR unary product constructor arity";
       WW.ReturnProd2 _ [spec0, spec1] ->
         if arity == 2 then case args of {
           [arg0, arg1] -> do {
@@ -2504,7 +2536,7 @@ module Bootstrap.LLVM.Codegen where {
   cprMatchableAlts alts =
     case alts of {
       (:) (XErasedAlternative (XConstructorPattern _ fields) _) [] ->
-        L.length fields == 2;
+        L.length fields == 1 || L.length fields == 2;
       (:) (XErasedAlternative (XConstructorPattern first firstFields) _)
         ((:) (XErasedAlternative (XConstructorPattern second secondFields) _) []) ->
         L.not (eqString first second) && L.length firstFields <= 1 && L.length secondFields <= 1;
@@ -2606,7 +2638,8 @@ module Bootstrap.LLVM.Codegen where {
       WW.ReturnProd2 ctor fieldSpecs ->
         case alternatives of {
           (:) (XErasedAlternative (XConstructorPattern only fields) _) [] ->
-            eqString only ctor && L.length fields == L.length fieldSpecs && L.length fieldSpecs == 2;
+            eqString only ctor && L.length fields == L.length fieldSpecs &&
+            (L.length fieldSpecs == 1 || L.length fieldSpecs == 2);
           _ -> False
         };
       WW.ReturnSum1 sumAlts ->
@@ -2843,6 +2876,17 @@ module Bootstrap.LLVM.Codegen where {
                      [] XErased -> [] XErasedAlternative -> Build String;
   evaluateCprCase retTy finish callScope altScope name f spec args alternatives =
     case WW.wsReturn spec of {
+      WW.ReturnProd2 _ [spec0] ->
+        case alternatives of {
+          (:) (XErasedAlternative (XConstructorPattern constructor [opt0]) body) [] -> do {
+            onlyVal <- invokeWW callScope name f spec args;
+            fs <- gets functions;
+            facts <- gets constructorFacts;
+            let { local = bindCprField fs facts constructor 0 spec0 opt0 onlyVal body altScope };
+            finish local body
+          };
+          _ -> failure "LLVM invalid admitted unary product CPR alternatives"
+        };
       WW.ReturnProd2 _ [spec0, spec1] ->
         case alternatives of {
           (:) (XErasedAlternative pattern body) [] -> do {
@@ -2896,6 +2940,17 @@ module Bootstrap.LLVM.Codegen where {
                    [] XErased -> [] XErasedAlternative -> Build ();
   finishCprCase finish callScope altScope name f spec args alternatives =
     case WW.wsReturn spec of {
+      WW.ReturnProd2 _ [spec0] ->
+        case alternatives of {
+          (:) (XErasedAlternative (XConstructorPattern constructor [opt0]) body) [] -> do {
+            onlyVal <- invokeWW callScope name f spec args;
+            fs <- gets functions;
+            facts <- gets constructorFacts;
+            let { local = bindCprField fs facts constructor 0 spec0 opt0 onlyVal body altScope };
+            finish local body
+          };
+          _ -> failure "LLVM invalid admitted unary product CPR alternatives"
+        };
       WW.ReturnProd2 _ [spec0, spec1] ->
         case alternatives of {
           (:) (XErasedAlternative pattern body) [] -> do {
@@ -3383,7 +3438,8 @@ module Bootstrap.LLVM.Codegen where {
       WW.ReturnProd2 ctor fieldSpecs ->
         case alts of {
           (:) (Core.CoreAlt (XConstructorPattern only fields) _) [] ->
-            eqString only ctor && L.length fields == L.length fieldSpecs && L.length fieldSpecs == 2;
+            eqString only ctor && L.length fields == L.length fieldSpecs &&
+            (L.length fieldSpecs == 1 || L.length fieldSpecs == 2);
           _ -> False
         };
       WW.ReturnSum1 sumAlts ->
@@ -3479,6 +3535,17 @@ module Bootstrap.LLVM.Codegen where {
                        [] XErased -> [] Core.CoreAlt -> Build ();
   finishCprCoreCase finishArm scope name f spec args alts =
     case WW.wsReturn spec of {
+      WW.ReturnProd2 _ [spec0] ->
+        case alts of {
+          (:) (Core.CoreAlt (XConstructorPattern constructor [opt0]) armBody) [] -> do {
+            onlyVal <- invokeWW scope name f spec args;
+            fs <- gets functions;
+            facts <- gets constructorFacts;
+            let { local = bindCprCoreField fs facts constructor 0 spec0 opt0 onlyVal armBody scope };
+            finishArm local armBody
+          };
+          _ -> failure "LLVM invalid admitted Core unary product CPR alternatives"
+        };
       WW.ReturnProd2 _ [spec0, spec1] ->
         case alts of {
           (:) (Core.CoreAlt (XConstructorPattern constructor [opt0, opt1]) armBody) [] -> do {
@@ -4636,6 +4703,7 @@ module Bootstrap.LLVM.Codegen where {
   boxedTailTarget :: Output -> XName -> [] XErased -> Maybe A.WorkerFunction;
   boxedTailTarget state name args = case M.lookup O.compareName name (functions state) of {
     Just f -> if L.length args == L.length (A.parameters f) &&
+      L.not (IM.member (O.nameId name) (strictWrappers state)) &&
       L.not (S.member O.compareName name (numericKernels state)) && L.not (isDirectWWEntry state name)
       then Just f else Nothing;
     Nothing -> Nothing
@@ -4889,7 +4957,7 @@ module Bootstrap.LLVM.Codegen where {
                scope = M.insert O.compareName arg (CGBinding "%arg" False) saved
              };
              if L.null rest
-             then invoke scope name f (L.map XEVar (A.parameters f))
+             then invokeWrapper scope name f (L.map XEVar (A.parameters f))
              else do {
                     next <- fresh "@mlf.curry.";
                     buildWrapper name f next (L.snoc captured arg) rest;
@@ -4897,6 +4965,12 @@ module Bootstrap.LLVM.Codegen where {
                   }
            })
       }
+    };
+  invokeWrapper :: Map XName CGBinding -> XName -> A.WorkerFunction -> [] XErased -> Build String;
+  invokeWrapper scope name f args =
+    do {
+      native <- gets (\state -> S.member O.compareName name (numericKernels state));
+      if native then kernelAction scope name f args else invokeBoxedWorker scope name f args
     };
   invoke :: Map XName CGBinding -> XName -> A.WorkerFunction -> [] XErased -> Build String;
   invoke scope name f args =
@@ -4984,19 +5058,23 @@ module Bootstrap.LLVM.Codegen where {
             }
           }
         };
-        Nothing -> do {
-          symbol <- worker name f;
-          preparedArguments <- workerArguments scope f args;
-          let { captured = L.fst preparedArguments; values = L.snd preparedArguments };
-          state' <- get;
-          value <- call symbol (padWorker state' name (L.map pointer (L.append captured values)));
-          case boxedResultRange (A.functionBody f) of {
-            Nothing -> cgPure ();
-            Just bounds -> recordRange value bounds
-          };
-          cgPure value
-        }
+        Nothing -> invokeBoxedWorker scope name f args
       }
+    };
+  invokeBoxedWorker :: Map XName CGBinding ->
+                       XName -> A.WorkerFunction -> [] XErased -> Build String;
+  invokeBoxedWorker scope name f args =
+    do {
+      symbol <- worker name f;
+      preparedArguments <- workerArguments scope f args;
+      let { captured = L.fst preparedArguments; values = L.snd preparedArguments };
+      state' <- get;
+      value <- call symbol (padWorker state' name (L.map pointer (L.append captured values)));
+      case boxedResultRange (A.functionBody f) of {
+        Nothing -> cgPure ();
+        Just bounds -> recordRange value bounds
+      };
+      cgPure value
     };
   kernelAction :: Map XName CGBinding -> XName -> A.WorkerFunction -> [] XErased -> Build String;
   kernelAction scope name f args =

@@ -151,9 +151,54 @@ module Bootstrap.LLVM.WorkerWrapper
       D.CprUnknown -> Core.RepPtr
     };
 
-  lowerReturn :: Bool -> Map String ((,) Int Int) -> Map String ((,) Int Int) ->
+  canUnboxDoubleReturnFor :: XName -> Int -> Map String ((,) Int Int) -> Map String ((,) Int Int) ->
+                             IntMap SH.ScalarHint -> XErased -> Bool;
+  canUnboxDoubleReturnFor selfName arity constructors families hints body =
+    let {
+      -- Returns Just True if every return branch is a proven Double or self-tail-call
+      -- with at least one non-recursive Double base case; Just False if only self-calls;
+      -- Nothing if any branch is not proven Double.
+      check expr =
+        if SH.canUnboxDoubleReturn constructors families hints expr then Just True
+        else case expr of {
+          XELet _ _ inner -> check inner;
+          XELetRec _ inner -> check inner;
+          XECase _ alts ->
+            case alts of {
+              [] -> Nothing;
+              _ ->
+                L.foldlStrict
+                  (\acc (XErasedAlternative _ armBody) ->
+                    case (,) acc (check armBody) of {
+                      (,) (Just a) (Just b) -> Just (a || b);
+                      _ -> Nothing
+                    })
+                  (Just False)
+                  alts
+            };
+          _ ->
+            case O.applications expr of {
+              (,) (XEPrimitive PIfThenElse) [_, yes, no] ->
+                case (,) (check yes) (check no) of {
+                  (,) (Just a) (Just b) -> Just (a || b);
+                  _ -> Nothing
+                };
+              (,) (XEPrimitive PSeq) [_, next] -> check next;
+              (,) (XEVar callee) args ->
+                if O.eqName callee selfName && L.length args == arity
+                then Just False
+                else Nothing;
+              _ -> Nothing
+            }
+        }
+    } in case check body of {
+      Just True -> True;
+      _ -> False
+    };
+
+  lowerReturn :: XName -> Int -> Bool -> Map String ((,) Int Int) -> Map String ((,) Int Int) ->
                  IntMap SH.ScalarHint -> XErased -> D.ReturnCpr -> ReturnLowering;
-  lowerReturn isPublic constructors families hints body retCpr =
+  lowerReturn selfName arity isPublic constructors families hints body retCpr =
     if isPublic
     then ReturnBoxed
     else case retCpr of {
@@ -164,7 +209,7 @@ module Bootstrap.LLVM.WorkerWrapper
         };
       D.CprSum1 alts -> ReturnSum1 alts;
       D.CprTop ->
-        if SH.canUnboxDoubleReturn constructors families hints body
+        if canUnboxDoubleReturnFor selfName arity constructors families hints body
         then ReturnDouble
         else ReturnBoxed
     };
@@ -251,7 +296,7 @@ module Bootstrap.LLVM.WorkerWrapper
         let {
           boxedParams = L.map (\((,) idx p) -> lowerBoxedParam prefixIds idx p) indexedParams;
           reps = flattenParamReps boxedParams;
-          ret = lowerReturn False constructors families hints body (D.wdReturn demand)
+          ret = lowerReturn name (L.length params) False constructors families hints body (D.wdReturn demand)
         } in WorkerSpec name False demand boxedParams evalSteps reps ret hasCore;
       Just (D.UnboxPlan argDemands steps doubleIndices retCpr) ->
         let {
@@ -262,7 +307,7 @@ module Bootstrap.LLVM.WorkerWrapper
               indexedParams
               argDemands;
           reps = flattenParamReps loweredParams;
-          ret = lowerReturn False constructors families hints body retCpr
+          ret = lowerReturn name (L.length params) False constructors families hints body retCpr
         } in WorkerSpec name False demand loweredParams steps reps ret hasCore
     };
 

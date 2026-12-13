@@ -4,7 +4,6 @@
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.LLVM.Optimize where {
   import MLF.Primitive;
-  import qualified Bootstrap.LLVM.RecursiveArguments as Recursive;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as M;
@@ -4032,7 +4031,6 @@ module Bootstrap.LLVM.Optimize where {
     _ -> freshPure ((,) [] term)
   };
 
-  compactRecursiveArguments = Recursive.compactRecursiveArguments;
   -- Specialize a private recursive worker entered by one saturated call.
   -- A static function argument stays fixed when every recursive call passes
   -- the formal itself or the same primitive. Any partial application, escape,
@@ -4528,7 +4526,7 @@ module Bootstrap.LLVM.Optimize where {
             }
         }
     };
-  optimizeCheckedTerm term = compactRecursiveArguments (optimizeAfterFields (eraseScopedFieldsInt IM.empty term));
+  optimizeCheckedTerm term = optimizeAfterFields (eraseScopedFieldsInt IM.empty term);
   optimizeAfterFields expression = optimizeOwnedWith (optimizeLetSharing True (checkedIdentitiesInt IM.empty))
     (simplifyIterationsInt IM.empty (simplifyTranslationsInt IM.empty expression));
   -- A translation evaluates its one Int input once and adds a constant in

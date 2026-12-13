@@ -259,11 +259,6 @@
       "role": "implementation"
     },
     {
-      "module": "Bootstrap.LLVM.Argument",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Argument.hs",
-      "role": "implementation"
-    },
-    {
       "module": "Bootstrap.LLVM.Build",
       "path": "libraries/mlf-llvm/Bootstrap/LLVM/Build.hs",
       "role": "implementation"
@@ -299,11 +294,6 @@
       "role": "implementation"
     },
     {
-      "module": "Bootstrap.LLVM.LazyProducer",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/LazyProducer.hs",
-      "role": "implementation"
-    },
-    {
       "module": "Bootstrap.LLVM.Library",
       "path": "libraries/mlf-llvm/Bootstrap/LLVM/Library.hs",
       "role": "implementation"
@@ -316,16 +306,6 @@
     {
       "module": "Bootstrap.LLVM.Optimize",
       "path": "libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs",
-      "role": "implementation"
-    },
-    {
-      "module": "Bootstrap.LLVM.RecursiveArguments",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/RecursiveArguments.hs",
-      "role": "implementation"
-    },
-    {
-      "module": "Bootstrap.LLVM.Result",
-      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Result.hs",
       "role": "implementation"
     },
     {
