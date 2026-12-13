@@ -6,8 +6,10 @@ module Bootstrap.LLVM.Demand
   (FieldDemand(..), ArgDemand(..), FieldCpr(..), ReturnCpr(..),
    EvalContext(..), WorkerDemand(..), EvalStep(..), UnboxPlan(..),
    eqFieldDemand, eqArgDemand, eqFieldCpr, eqReturnCpr, eqWorkerDemand,
+   contextFromJoinKind, joinKindFromContext,
    wdArgs, wdOrderedPrefix, wdComplete, wdReturn,
-   orderedDemandIn, analyzeWorkerDemands,
+   orderedDemandIn, orderedDemandInWithWrappers, orderedDemandCore,
+   analyzeWorkerDemands, analyzeWorkerDemandsWithCore,
    callSiteEvalPlan, planPrivateUnbox, maxProdUnpackArity, maxUnboxedRegisters) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -18,6 +20,7 @@ module Bootstrap.LLVM.Demand
   import qualified Bootstrap.IntSet as IS;
   import qualified Bootstrap.Primitive as P;
   import qualified Bootstrap.X.Syntax as X;
+  import qualified Bootstrap.LLVM.Core as Core;
   import qualified Bootstrap.LLVM.Optimize as O;
   import qualified Bootstrap.LLVM.Analysis as A;
   import qualified Bootstrap.LLVM.ConstructorFacts as CF;
@@ -35,6 +38,22 @@ module Bootstrap.LLVM.Demand
     | CprProd String Int ([] FieldCpr)
     | CprSum1 ([] ((,) String ((,) Int Int)));
   data EvalContext = PureValue | ImmediateST | ImmediateIO;
+
+  contextFromJoinKind :: Core.JoinKind -> EvalContext;
+  contextFromJoinKind kind =
+    case kind of {
+      Core.JoinPure -> PureValue;
+      Core.JoinST -> ImmediateST;
+      Core.JoinIO -> ImmediateIO
+    };
+
+  joinKindFromContext :: EvalContext -> Core.JoinKind;
+  joinKindFromContext ctx =
+    case ctx of {
+      PureValue -> Core.JoinPure;
+      ImmediateST -> Core.JoinST;
+      ImmediateIO -> Core.JoinIO
+    };
 
   data WorkerDemand = WorkerDemand ([] ArgDemand) ([] XName) Bool ReturnCpr;
 
@@ -176,9 +195,16 @@ module Bootstrap.LLVM.Demand
                      IntMap ((,) Int ([] Int)) -> Map XName A.WorkerFunction ->
                      Map XName A.EntryDemand -> XErased -> A.EntryDemand;
   orderedDemandIn ctx staticWhnf families direct fs local expression =
+    orderedDemandInWithWrappers IM.empty ctx staticWhnf families direct fs local expression;
+
+  orderedDemandInWithWrappers :: IntMap ((,) String ([] Bool)) -> EvalContext -> IntSet ->
+                                 Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) ->
+                                 Map XName A.WorkerFunction -> Map XName A.EntryDemand ->
+                                 XErased -> A.EntryDemand;
+  orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs local expression =
     let {
-      pureEval = orderedDemandIn PureValue staticWhnf families direct fs;
-      sameEval = orderedDemandIn ctx staticWhnf families direct fs
+      pureEval = orderedDemandInWithWrappers wrappers PureValue staticWhnf families direct fs;
+      sameEval = orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs
     } in
     case expression of {
       XEVar name ->
@@ -258,16 +284,16 @@ module Bootstrap.LLVM.Demand
         then A.branchDemand headDemand (L.map branchOf alternatives)
         else A.barrierAfter headDemand;
       XEApp _ _ ->
-        orderedAppIn ctx staticWhnf families direct fs local expression
+        orderedAppIn wrappers ctx staticWhnf families direct fs local expression
     };
 
-  orderedAppIn :: EvalContext -> IntSet -> Map String ((,) Int Int) ->
+  orderedAppIn :: IntMap ((,) String ([] Bool)) -> EvalContext -> IntSet -> Map String ((,) Int Int) ->
                   IntMap ((,) Int ([] Int)) -> Map XName A.WorkerFunction ->
                   Map XName A.EntryDemand -> XErased -> A.EntryDemand;
-  orderedAppIn ctx staticWhnf families direct fs local expression =
+  orderedAppIn wrappers ctx staticWhnf families direct fs local expression =
     let {
-      pureEval = orderedDemandIn PureValue staticWhnf families direct fs;
-      sameEval = orderedDemandIn ctx staticWhnf families direct fs
+      pureEval = orderedDemandInWithWrappers wrappers PureValue staticWhnf families direct fs;
+      sameEval = orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs
     } in
     case O.applications expression of {
       (,) (XEPrimitive PIfThenElse) [condition, yes, no] ->
@@ -275,11 +301,11 @@ module Bootstrap.LLVM.Demand
       (,) (XEPrimitive PSeq) [first, next] ->
         A.appendDemand (pureEval local first) (sameEval local next);
       (,) (XEPrimitive PRunST) [action] ->
-        A.barrierAfter (orderedDemandIn ImmediateST staticWhnf families direct fs local action);
+        A.barrierAfter (orderedDemandInWithWrappers wrappers ImmediateST staticWhnf families direct fs local action);
       (,) (XEPrimitive PSTToIO) [action] ->
         case ctx of {
           ImmediateIO ->
-            A.barrierAfter (orderedDemandIn ImmediateST staticWhnf families direct fs local action);
+            A.barrierAfter (orderedDemandInWithWrappers wrappers ImmediateST staticWhnf families direct fs local action);
           _ -> A.EntryDemand [] False
         };
       (,) (XEPrimitive PSTReturn) [_] ->
@@ -296,12 +322,12 @@ module Bootstrap.LLVM.Demand
         case ctx of {
           ImmediateST ->
             let {
-              actDemand = orderedDemandIn ImmediateST staticWhnf families direct fs local act
+              actDemand = orderedDemandInWithWrappers wrappers ImmediateST staticWhnf families direct fs local act
             } in
             case next of {
               XEAbs n body ->
                 A.appendDemand actDemand
-                  (orderedDemandIn ImmediateST staticWhnf families direct fs
+                  (orderedDemandInWithWrappers wrappers ImmediateST staticWhnf families direct fs
                      (M.insert O.compareName n (A.EntryDemand [] False) local)
                      body);
               _ -> A.barrierAfter actDemand
@@ -312,12 +338,12 @@ module Bootstrap.LLVM.Demand
         case ctx of {
           ImmediateIO ->
             let {
-              actDemand = orderedDemandIn ImmediateIO staticWhnf families direct fs local act
+              actDemand = orderedDemandInWithWrappers wrappers ImmediateIO staticWhnf families direct fs local act
             } in
             case next of {
               XEAbs n body ->
                 A.appendDemand actDemand
-                  (orderedDemandIn ImmediateIO staticWhnf families direct fs
+                  (orderedDemandInWithWrappers wrappers ImmediateIO staticWhnf families direct fs
                      (M.insert O.compareName n (A.EntryDemand [] False) local)
                      body);
               _ -> A.barrierAfter actDemand
@@ -349,15 +375,27 @@ module Bootstrap.LLVM.Demand
         };
       (,) (XEConstructor _) _ -> A.EntryDemand [] True;
       (,) (XEVar name) arguments ->
-        case M.lookup O.compareName name fs of {
-          Just function ->
-            if L.length arguments < L.length (A.parameters function)
-            then A.EntryDemand [] True
-            else if L.length arguments /= L.length (A.parameters function)
-                 then A.EntryDemand [] False
-                 else let {
-                   callDemand =
-                     A.entryWorkerArgumentsUsingWith staticWhnf families direct fs local
+        case IM.lookup (O.nameId name) wrappers of {
+          Just ((,) _ strictBits) ->
+            if L.length arguments == L.length strictBits
+            then L.foldlStrict
+              (\acc ((,) isStrict arg) ->
+                 if isStrict then A.appendDemand acc (pureEval local arg) else acc)
+              (A.EntryDemand [] True)
+              (L.zip strictBits arguments)
+            else if L.length arguments < L.length strictBits
+                 then A.EntryDemand [] True
+                 else A.EntryDemand [] False;
+          Nothing ->
+            case M.lookup O.compareName name fs of {
+              Just function ->
+                if L.length arguments < L.length (A.parameters function)
+                then A.EntryDemand [] True
+                else if L.length arguments /= L.length (A.parameters function)
+                     then A.EntryDemand [] False
+                     else let {
+                       callDemand =
+                         A.entryWorkerArgumentsUsingWith staticWhnf families direct fs local
                        function arguments (A.entryOrder function)
                  } in
                  case ctx of {
@@ -374,10 +412,259 @@ module Bootstrap.LLVM.Demand
                 else if L.length arguments /= arity
                      then A.EntryDemand [] False
                      else A.entryDirectArguments staticWhnf families direct fs local arguments order;
-              Nothing -> A.barrierAfter (pureEval local (XEVar name))
+               Nothing -> A.barrierAfter (pureEval local (XEVar name))
+            }
             }
         };
       (,) fn _ -> A.barrierAfter (pureEval local fn)
+    };
+
+  -- Direct CoreExpr ordered entry demand (handles CJoin/CJoinRec/CJump,
+  -- always-strict CCase, and saturated wrapperIds strict-constructor calls).
+  orderedDemandCore :: IntMap ((,) String ([] Bool)) -> EvalContext -> IntSet ->
+                       Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) ->
+                       Map XName A.WorkerFunction -> Map XName A.EntryDemand ->
+                       Core.CoreExpr -> A.EntryDemand;
+  orderedDemandCore wrappers ctx staticWhnf families direct fs local expr =
+    let {
+      pureEval = orderedDemandCore wrappers PureValue staticWhnf families direct fs;
+      sameEval = orderedDemandCore wrappers ctx staticWhnf families direct fs;
+      coreExhaustive alts =
+        let {
+          hasDefault = L.any (\(Core.CoreAlt pat _) -> case pat of { XDefaultPattern _ -> True; _ -> False }) alts;
+          ctorNames =
+            L.mapMaybe
+              (\(Core.CoreAlt pat _) ->
+                 case pat of {
+                   XConstructorPattern c _ -> Just c;
+                   XDefaultPattern _ -> Nothing
+                 })
+              alts
+        } in
+        if hasDefault
+        then True
+        else case ctorNames of {
+          [] -> False;
+          (:) first _ ->
+            case M.lookup compareString first families of {
+              Nothing -> False;
+              Just ((,) fid fsize) ->
+                let {
+                  seen =
+                    L.foldlStrict
+                      (\s c ->
+                         case M.lookup compareString c families of {
+                           Just ((,) cid _) -> if cid == fid then S.insert compareString c s else s;
+                           Nothing -> s
+                         })
+                      S.empty
+                      ctorNames
+                } in S.size seen == fsize
+            }
+        }
+    } in
+    case expr of {
+      Core.CVar name ->
+        let {
+          base =
+            if M.member O.compareName name fs || IS.member (O.nameId name) staticWhnf
+            then A.EntryDemand [] True
+            else case M.lookup O.compareName name local of {
+              Just d -> d;
+              Nothing -> A.EntryDemand ((:) name []) True
+            }
+        } in case ctx of {
+          PureValue -> base;
+          _ -> A.barrierAfter base
+        };
+      Core.CLit _ -> A.EntryDemand [] True;
+      Core.CPrim _ -> A.EntryDemand [] True;
+      Core.CCon _ -> A.EntryDemand [] True;
+      Core.CLam _ _ -> A.EntryDemand [] True;
+      Core.CHole _ -> A.EntryDemand [] False;
+      Core.CLet name rhs body ->
+        let {
+          rhsDemand = A.sharedDemand (pureEval local rhs);
+          nextLocal = M.insert O.compareName name rhsDemand local
+        } in sameEval nextLocal body;
+      Core.CLetRec bindings body ->
+        let {
+          nextLocal =
+            L.foldlStrict
+              (\acc ((,) name _) -> M.insert O.compareName name (A.EntryDemand [] False) acc)
+              local
+              bindings
+        } in sameEval nextLocal body;
+      Core.CJoin kind _ _ _ body ->
+        orderedDemandCore wrappers (contextFromJoinKind kind) staticWhnf families direct fs local body;
+      Core.CJoinRec kind _ body ->
+        orderedDemandCore wrappers (contextFromJoinKind kind) staticWhnf families direct fs local body;
+      Core.CJump _ _ -> A.EntryDemand [] False;
+      Core.CCase scrut mb alts ->
+        let {
+          headDemand = pureEval local scrut;
+          bindScrut m =
+            case mb of {
+              Nothing -> m;
+              Just n -> M.insert O.compareName n (A.EntryDemand [] True) m
+            };
+          branchOf (Core.CoreAlt pat body) =
+            let {
+              base = bindScrut local;
+              branchLocal =
+                case pat of {
+                  XConstructorPattern _ fields ->
+                    L.foldlStrict
+                      (\acc fopt ->
+                         case fopt of {
+                           Just n -> M.insert O.compareName n (A.EntryDemand [] False) acc;
+                           Nothing -> acc
+                         })
+                      base
+                      fields;
+                  XDefaultPattern (Just n) -> M.insert O.compareName n (A.EntryDemand [] True) base;
+                  XDefaultPattern Nothing -> base
+                }
+            } in sameEval branchLocal body
+        } in
+        case alts of {
+          [] -> A.barrierAfter headDemand;
+          _ ->
+            if coreExhaustive alts
+            then A.branchDemand headDemand (L.map branchOf alts)
+            else A.barrierAfter headDemand
+        };
+      Core.CApp fn arguments ->
+        case (,) fn arguments of {
+          (,) (Core.CPrim PIfThenElse) [cond, yes, no] ->
+            A.branchDemand (pureEval local cond) [sameEval local yes, sameEval local no];
+          (,) (Core.CPrim PSeq) [first, second] ->
+            A.appendDemand (pureEval local first) (sameEval local second);
+          (,) (Core.CPrim PRunST) [action] ->
+            A.barrierAfter (orderedDemandCore wrappers ImmediateST staticWhnf families direct fs local action);
+          (,) (Core.CPrim PSTToIO) [action] ->
+            case ctx of {
+              ImmediateIO ->
+                A.barrierAfter (orderedDemandCore wrappers ImmediateST staticWhnf families direct fs local action);
+              _ -> A.EntryDemand [] False
+            };
+          (,) (Core.CPrim PSTReturn) [_] ->
+            case ctx of {
+              ImmediateST -> A.EntryDemand [] True;
+              _ -> A.EntryDemand [] False
+            };
+          (,) (Core.CPrim PIOReturn) [_] ->
+            case ctx of {
+              ImmediateIO -> A.EntryDemand [] True;
+              _ -> A.EntryDemand [] False
+            };
+          (,) (Core.CPrim PSTBind) [act, next] ->
+            case ctx of {
+              ImmediateST ->
+                let { actDemand = orderedDemandCore wrappers ImmediateST staticWhnf families direct fs local act } in
+                case next of {
+                  Core.CLam ((:) n []) body ->
+                    A.appendDemand actDemand
+                      (orderedDemandCore wrappers ImmediateST staticWhnf families direct fs
+                         (M.insert O.compareName n (A.EntryDemand [] False) local) body);
+                  _ -> A.barrierAfter actDemand
+                };
+              _ -> A.EntryDemand [] False
+            };
+          (,) (Core.CPrim PIOBind) [act, next] ->
+            case ctx of {
+              ImmediateIO ->
+                let { actDemand = orderedDemandCore wrappers ImmediateIO staticWhnf families direct fs local act } in
+                case next of {
+                  Core.CLam ((:) n []) body ->
+                    A.appendDemand actDemand
+                      (orderedDemandCore wrappers ImmediateIO staticWhnf families direct fs
+                         (M.insert O.compareName n (A.EntryDemand [] False) local) body);
+                  _ -> A.barrierAfter actDemand
+                };
+              _ -> A.EntryDemand [] False
+            };
+          (,) (Core.CPrim p) _ ->
+            case immediatePrimitiveArgStrictness ctx p of {
+              Just strictMask ->
+                if L.length arguments == L.length strictMask
+                then A.barrierAfter
+                  (L.foldlStrict
+                     (\acc ((,) isStrict arg) ->
+                        if isStrict then A.appendDemand acc (pureEval local arg) else acc)
+                     (A.EntryDemand [] True)
+                     (L.zip strictMask arguments))
+                else A.EntryDemand [] False;
+              Nothing ->
+                if L.length arguments < P.primitiveArity p
+                then A.EntryDemand [] True
+                else if L.length arguments /= P.primitiveArity p || L.not (P.primitiveStrict p)
+                     then A.EntryDemand [] False
+                     else let {
+                       demand =
+                         L.foldlStrict
+                           (\acc arg -> A.appendDemand acc (pureEval local arg))
+                           (A.EntryDemand [] True)
+                           arguments
+                     } in if A.entryTotalPrimitive p then demand else A.barrierAfter demand
+            };
+          (,) (Core.CCon _) _ -> A.EntryDemand [] True;
+          (,) (Core.CVar name) _ ->
+            case IM.lookup (O.nameId name) wrappers of {
+              Just ((,) _ strictBits) ->
+                if L.length arguments == L.length strictBits
+                then L.foldlStrict
+                  (\acc ((,) isStrict arg) ->
+                     if isStrict then A.appendDemand acc (pureEval local arg) else acc)
+                  (A.EntryDemand [] True)
+                  (L.zip strictBits arguments)
+                else if L.length arguments < L.length strictBits
+                     then A.EntryDemand [] True
+                     else A.EntryDemand [] False;
+              Nothing ->
+                case M.lookup O.compareName name fs of {
+                  Just function ->
+                    if L.length arguments < L.length (A.parameters function)
+                    then A.EntryDemand [] True
+                    else if L.length arguments /= L.length (A.parameters function)
+                         then A.EntryDemand [] False
+                         else let {
+                           argByParam =
+                             IM.fromList (L.zip (L.map O.nameId (A.parameters function)) arguments);
+                           callDemand =
+                             L.foldlStrict
+                               (\acc p ->
+                                  case IM.lookup (O.nameId p) argByParam of {
+                                    Just arg -> A.appendDemand acc (pureEval local arg);
+                                    Nothing -> A.barrierAfter acc
+                                  })
+                               (A.EntryDemand [] True)
+                               (A.entryOrder function)
+                         } in case ctx of {
+                           PureValue -> callDemand;
+                           _ -> A.barrierAfter callDemand
+                         };
+                  Nothing ->
+                    case IM.lookup (O.nameId name) direct of {
+                      Just ((,) arity order) ->
+                        if L.length arguments < arity
+                        then A.EntryDemand [] True
+                        else if L.length arguments /= arity
+                             then A.EntryDemand [] False
+                             else L.foldlStrict
+                               (\acc idx ->
+                                  case L.at idx arguments of {
+                                    Just arg -> A.appendDemand acc (pureEval local arg);
+                                    Nothing -> A.barrierAfter acc
+                                  })
+                               (A.EntryDemand [] True)
+                               order;
+                      Nothing -> A.barrierAfter (pureEval local fn)
+                    }
+                }
+            };
+          _ -> A.barrierAfter (pureEval local fn)
+        }
     };
 
   -- Strict O(N) free-variable presence check (tail-recursive worklist).
@@ -638,8 +925,9 @@ module Bootstrap.LLVM.Demand
 
   scanReturnCpr :: Map String ((,) Int Int) -> Map String ((,) Int Int) ->
                    IntMap SH.ScalarHint -> CF.ConstructorFieldFacts ->
+                   IntMap ((,) String ([] Bool)) ->
                    Map XName A.WorkerFunction -> IntSet -> XErased -> Maybe ReturnScan;
-  scanReturnCpr constructors families hints ctorFacts fs knownWhnf expr =
+  scanReturnCpr constructors families hints ctorFacts wrappers fs knownWhnf expr =
     case expr of {
       XELet n rhs body ->
         let {
@@ -647,9 +935,9 @@ module Bootstrap.LLVM.Demand
             if fieldIsWhnfAtom knownWhnf fs rhs
             then IS.insert (O.nameId n) knownWhnf
             else knownWhnf
-        } in scanReturnCpr constructors families hints ctorFacts fs nextKnown body;
+        } in scanReturnCpr constructors families hints ctorFacts wrappers fs nextKnown body;
       XELetRec _ body ->
-        scanReturnCpr constructors families hints ctorFacts fs knownWhnf body;
+        scanReturnCpr constructors families hints ctorFacts wrappers fs knownWhnf body;
       XECase _ [] -> Nothing;
       XECase _ alts ->
         L.foldlStrict
@@ -676,7 +964,7 @@ module Bootstrap.LLVM.Demand
                        XDefaultPattern Nothing -> knownWhnf
                      }
                  } in
-                 case scanReturnCpr constructors families hints ctorFacts fs armKnown body of {
+                 case scanReturnCpr constructors families hints ctorFacts wrappers fs armKnown body of {
                    Nothing -> Nothing;
                    Just found -> mergeReturnScan prev found
                  }
@@ -701,10 +989,10 @@ module Bootstrap.LLVM.Demand
               Nothing -> Nothing
             };
           (,) (XEPrimitive PIfThenElse) [_, yes, no] ->
-            case scanReturnCpr constructors families hints ctorFacts fs knownWhnf yes of {
+            case scanReturnCpr constructors families hints ctorFacts wrappers fs knownWhnf yes of {
               Nothing -> Nothing;
               Just l ->
-                case scanReturnCpr constructors families hints ctorFacts fs knownWhnf no of {
+                case scanReturnCpr constructors families hints ctorFacts wrappers fs knownWhnf no of {
                   Nothing -> Nothing;
                   Just r -> mergeReturnScan l r
                 }
@@ -716,17 +1004,216 @@ module Bootstrap.LLVM.Demand
                   XEVar n -> IS.insert (O.nameId n) knownWhnf;
                   _ -> knownWhnf
                 }
-            } in scanReturnCpr constructors families hints ctorFacts fs nextKnown next;
+            } in scanReturnCpr constructors families hints ctorFacts wrappers fs nextKnown next;
           (,) (XEVar callee) args ->
-            case M.lookup O.compareName callee fs of {
-              Just f ->
-                if L.length args == L.length (A.parameters f)
-                then Just (ReturnScan M.empty M.empty (S.singleton callee))
-                else Nothing;
-              Nothing -> Nothing
+            case IM.lookup (O.nameId callee) wrappers of {
+              Just ((,) cname strictBits) ->
+                case M.lookup compareString cname constructors of {
+                  Just ((,) tag arity) ->
+                    if tag >= 0 && (arity == 0 || arity == 1 || arity == 2) &&
+                       L.length args == arity && L.length strictBits == arity
+                    then let {
+                      fcprs =
+                        L.map
+                          (\((,) idx ((,) isStrict arg)) ->
+                             let { base = classifyFieldCpr constructors families hints knownWhnf fs ctorFacts cname idx arg } in
+                             if isStrict
+                             then case base of {
+                               CprUnknown -> CprWhnf;
+                               _ -> base
+                             }
+                             else base)
+                          (L.zip (L.range 0 (arity - 1)) (L.zip strictBits args))
+                    } in Just (ReturnScan (M.singleton cname ((,) tag arity)) (M.singleton cname fcprs) S.empty)
+                    else Nothing;
+                  Nothing -> Nothing
+                };
+              Nothing ->
+                case M.lookup O.compareName callee fs of {
+                  Just f ->
+                    if L.length args == L.length (A.parameters f)
+                    then Just (ReturnScan M.empty M.empty (S.singleton callee))
+                    else Nothing;
+                  Nothing -> Nothing
+                }
             };
           _ -> Nothing
         }
+    };
+
+  -- CoreExpr return-CPR scanner supporting CJoin/CJoinRec/CJump and
+  -- saturated wrapperIds strict constructors (M1 join points + M2 CPR compose!).
+  scanReturnCprCore :: Map String ((,) Int Int) -> Map String ((,) Int Int) ->
+                       IntMap SH.ScalarHint -> CF.ConstructorFieldFacts ->
+                       IntMap ((,) String ([] Bool)) ->
+                       Map XName A.WorkerFunction -> IntSet -> IntSet -> Core.CoreExpr -> Maybe ReturnScan;
+  scanReturnCprCore constructors families hints ctorFacts wrappers fs activeJoins knownWhnf expr =
+    let {
+      fieldCprCore cname idx arg =
+        case Core.toErasedMaybe arg of {
+          Just xe -> classifyFieldCpr constructors families hints knownWhnf fs ctorFacts cname idx xe;
+          Nothing ->
+            if CF.isFieldStrict ctorFacts cname idx then CprWhnf else CprUnknown
+        };
+      ctorResult cname strictBitsOpt args =
+        case M.lookup compareString cname constructors of {
+          Just ((,) tag arity) ->
+            if tag >= 0 && (arity == 0 || arity == 1 || arity == 2) && L.length args == arity
+            then let {
+              fcprs =
+                L.map
+                  (\((,) idx arg) ->
+                     let {
+                       base = fieldCprCore cname idx arg;
+                       forced =
+                         case strictBitsOpt of {
+                           Just bits -> L.fromMaybe False (L.at idx bits);
+                           Nothing -> False
+                         }
+                     } in if forced then case base of { CprUnknown -> CprWhnf; _ -> base } else base)
+                  (L.zip (L.range 0 (arity - 1)) args)
+            } in Just (ReturnScan (M.singleton cname ((,) tag arity)) (M.singleton cname fcprs) S.empty)
+            else Nothing;
+          Nothing -> Nothing
+        }
+    } in
+    case expr of {
+      Core.CLet n rhs body ->
+        let {
+          nextKnown =
+            case Core.toErasedMaybe rhs of {
+              Just xe -> if fieldIsWhnfAtom knownWhnf fs xe then IS.insert (O.nameId n) knownWhnf else knownWhnf;
+              Nothing -> knownWhnf
+            }
+        } in scanReturnCprCore constructors families hints ctorFacts wrappers fs activeJoins nextKnown body;
+      Core.CLetRec _ body ->
+        scanReturnCprCore constructors families hints ctorFacts wrappers fs activeJoins knownWhnf body;
+      Core.CJoin _ j _ rhs body ->
+        let {
+          nextJoins = IS.insert (O.nameId j) activeJoins
+        } in
+        case scanReturnCprCore constructors families hints ctorFacts wrappers fs activeJoins knownWhnf rhs of {
+          Nothing -> Nothing;
+          Just rScan ->
+            case scanReturnCprCore constructors families hints ctorFacts wrappers fs nextJoins knownWhnf body of {
+              Nothing -> Nothing;
+              Just bScan -> mergeReturnScan rScan bScan
+            }
+        };
+      Core.CJoinRec _ defs body ->
+        let {
+          nextJoins = L.foldlStrict (\s ((,,) j _ _) -> IS.insert (O.nameId j) s) activeJoins defs;
+          scanDef acc ((,,) _ _ rhs) =
+            case acc of {
+              Nothing -> Nothing;
+              Just prev ->
+                case scanReturnCprCore constructors families hints ctorFacts wrappers fs nextJoins knownWhnf rhs of {
+                  Nothing -> Nothing;
+                  Just rScan -> mergeReturnScan prev rScan
+                }
+            }
+        } in
+        case L.foldlStrict scanDef (Just (ReturnScan M.empty M.empty S.empty)) defs of {
+          Nothing -> Nothing;
+          Just defsScan ->
+            case scanReturnCprCore constructors families hints ctorFacts wrappers fs nextJoins knownWhnf body of {
+              Nothing -> Nothing;
+              Just bodyScan -> mergeReturnScan defsScan bodyScan
+            }
+        };
+      Core.CJump j _ ->
+        if IS.member (O.nameId j) activeJoins
+        then Just (ReturnScan M.empty M.empty S.empty)
+        else Nothing;
+      Core.CCase _ _ [] -> Nothing;
+      Core.CCase scrut mb alts ->
+        case Core.isSeqCase expr of {
+          Just ((,) first second) ->
+            let {
+              nextKnown =
+                case first of {
+                  Core.CVar n -> IS.insert (O.nameId n) knownWhnf;
+                  _ -> knownWhnf
+                }
+            } in scanReturnCprCore constructors families hints ctorFacts wrappers fs activeJoins nextKnown second;
+          Nothing ->
+            let {
+              baseKnown =
+                case mb of {
+                  Just n -> IS.insert (O.nameId n) knownWhnf;
+                  Nothing -> knownWhnf
+                }
+            } in
+            L.foldlStrict
+              (\acc (Core.CoreAlt pat body) ->
+                 case acc of {
+                   Nothing -> Nothing;
+                   Just prev ->
+                     let {
+                       armKnown =
+                         case pat of {
+                           XDefaultPattern (Just n) -> IS.insert (O.nameId n) baseKnown;
+                           XConstructorPattern cname fields ->
+                             L.foldlStrict
+                               (\k ((,) idx opt) ->
+                                  case opt of {
+                                    Just n ->
+                                      if CF.isFieldStrict ctorFacts cname idx
+                                      then IS.insert (O.nameId n) k
+                                      else k;
+                                    Nothing -> k
+                                  })
+                               baseKnown
+                               (L.zip (L.range 0 (L.length fields - 1)) fields);
+                           XDefaultPattern Nothing -> baseKnown
+                         }
+                     } in
+                     case scanReturnCprCore constructors families hints ctorFacts wrappers fs activeJoins armKnown body of {
+                       Nothing -> Nothing;
+                       Just found -> mergeReturnScan prev found
+                     }
+                 })
+              (Just (ReturnScan M.empty M.empty S.empty))
+              alts
+        };
+      Core.CApp fn args ->
+        case (,) fn args of {
+          (,) (Core.CCon cname) _ -> ctorResult cname Nothing args;
+          (,) (Core.CPrim PIfThenElse) [_, yes, no] ->
+            case scanReturnCprCore constructors families hints ctorFacts wrappers fs activeJoins knownWhnf yes of {
+              Nothing -> Nothing;
+              Just l ->
+                case scanReturnCprCore constructors families hints ctorFacts wrappers fs activeJoins knownWhnf no of {
+                  Nothing -> Nothing;
+                  Just r -> mergeReturnScan l r
+                }
+            };
+          (,) (Core.CPrim PSeq) [first, next] ->
+            let {
+              nextKnown =
+                case first of {
+                  Core.CVar n -> IS.insert (O.nameId n) knownWhnf;
+                  _ -> knownWhnf
+                }
+            } in scanReturnCprCore constructors families hints ctorFacts wrappers fs activeJoins nextKnown next;
+          (,) (Core.CVar callee) _ ->
+            case IM.lookup (O.nameId callee) wrappers of {
+              Just ((,) cname strictBits) ->
+                if L.length args == L.length strictBits
+                then ctorResult cname (Just strictBits) args
+                else Nothing;
+              Nothing ->
+                case M.lookup O.compareName callee fs of {
+                  Just f ->
+                    if L.length args == L.length (A.parameters f)
+                    then Just (ReturnScan M.empty M.empty (S.singleton callee))
+                    else Nothing;
+                  Nothing -> Nothing
+                }
+            };
+          _ -> Nothing
+        };
+      _ -> Nothing
     };
 
   classifyReturnCpr :: Map String ((,) Int Int) -> Map String ([] FieldCpr) -> ReturnCpr;
@@ -746,8 +1233,9 @@ module Bootstrap.LLVM.Demand
 
   inferReturnCpr :: Map String ((,) Int Int) -> Map String ((,) Int Int) ->
                     IntMap SH.ScalarHint -> CF.ConstructorFieldFacts ->
+                    IntMap ((,) String ([] Bool)) -> IntMap Core.CoreExpr ->
                     Map XName A.WorkerFunction -> XName -> IntSet -> ReturnCpr;
-  inferReturnCpr constructors families hints ctorFacts fs root rootStrictIds =
+  inferReturnCpr constructors families hints ctorFacts wrappers coreBodies fs root rootStrictIds =
     let {
       collect remaining budget ctors fields seen =
         case remaining of {
@@ -767,9 +1255,16 @@ module Bootstrap.LLVM.Demand
                        strictIds =
                          if O.eqName name root
                          then rootStrictIds
-                         else IS.fromList (L.map O.nameId (S.toList (A.strict f)))
+                         else IS.fromList (L.map O.nameId (S.toList (A.strict f)));
+                       scanned =
+                         case IM.lookup (O.nameId name) coreBodies of {
+                           Just coreBody ->
+                             scanReturnCprCore constructors families hints ctorFacts wrappers fs IS.empty strictIds coreBody;
+                           Nothing ->
+                             scanReturnCpr constructors families hints ctorFacts wrappers fs strictIds (A.functionBody f)
+                         }
                      } in
-                     case scanReturnCpr constructors families hints ctorFacts fs strictIds (A.functionBody f) of {
+                     case scanned of {
                        Nothing -> CprTop;
                        Just (ReturnScan c flds calls) ->
                          let {
@@ -785,18 +1280,31 @@ module Bootstrap.LLVM.Demand
         }
     } in collect ((:) root []) 32 M.empty M.empty S.empty;
 
-  analyzeOneWorker :: EvalContext -> IntSet -> Map String ((,) Int Int) ->
-                      Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) ->
-                      CF.ConstructorFieldFacts -> IntMap SH.ScalarHint ->
-                      Map XName A.WorkerFunction -> XName -> A.WorkerFunction -> WorkerDemand;
-  analyzeOneWorker ctx staticWhnf constructors families direct ctorFacts hints fs name f =
+  analyzeOneWorkerWithCore :: EvalContext -> IntSet -> Map String ((,) Int Int) ->
+                              Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) ->
+                              CF.ConstructorFieldFacts -> IntMap ((,) String ([] Bool)) ->
+                              IntMap SH.ScalarHint -> IntMap Core.CoreExpr ->
+                              Map XName A.WorkerFunction -> XName -> A.WorkerFunction -> WorkerDemand;
+  analyzeOneWorkerWithCore ctx staticWhnf constructors families direct ctorFacts wrappers hints coreBodies fs name f =
     let {
-      rawDemand = orderedDemandIn ctx staticWhnf families direct fs M.empty (A.functionBody f);
+      body = A.functionBody f
+    } in
+    -- Fast-skip 0-parameter static data RHSs (mirrors Core.isStaticDataErased
+    -- for 10 MiB BuiltinPreludeData without misclassifying \x -> x or \x y -> Pair x y).
+    if L.null (A.parameters f) && Core.isStaticDataErased body && L.not (IM.member (O.nameId name) coreBodies)
+    then WorkerDemand [] [] True CprTop
+    else let {
+      rawDemand =
+        case IM.lookup (O.nameId name) coreBodies of {
+          Just coreBody ->
+            orderedDemandCore wrappers ctx staticWhnf families direct fs M.empty coreBody;
+          Nothing ->
+            orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs M.empty body
+        };
       restricted = A.restrictWorkerDemand f rawDemand;
       prefix = A.demandNames restricted;
       complete = A.demandComplete restricted;
       prefixIds = IS.fromList (L.map O.nameId prefix);
-      body = A.functionBody f;
       classifyParam p =
         let { pid = O.nameId p } in
         if L.not (occursFreeId pid body)
@@ -811,17 +1319,28 @@ module Bootstrap.LLVM.Demand
              };
       rawArgs = L.map classifyParam (A.parameters f);
       cappedArgs = capRegisterBudget (L.length (A.captures f)) rawArgs;
-      retCpr = inferReturnCpr constructors families hints ctorFacts fs name prefixIds
+      retCpr = inferReturnCpr constructors families hints ctorFacts wrappers coreBodies fs name prefixIds
     } in WorkerDemand cappedArgs prefix complete retCpr;
 
-  -- Top-level M2 Demand analyzer over all workers in a module/crate.
+  -- Top-level M2 Demand analyzer over all workers in a module/crate (XErased-only compatibility entry).
   analyzeWorkerDemands :: EvalContext -> IntSet -> Map String ((,) Int Int) ->
                           Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) ->
                           CF.ConstructorFieldFacts -> IntMap SH.ScalarHint ->
                           Map XName A.WorkerFunction -> Map XName WorkerDemand;
   analyzeWorkerDemands ctx staticWhnf constructors families direct ctorFacts hints fs =
+    analyzeWorkerDemandsWithCore ctx staticWhnf constructors families direct ctorFacts IM.empty hints IM.empty fs;
+
+  -- Full Mini-STG Demand analyzer over join-bearing CoreBodies + exact wrapperIds + XErased workers.
+  analyzeWorkerDemandsWithCore :: EvalContext -> IntSet -> Map String ((,) Int Int) ->
+                                  Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) ->
+                                  CF.ConstructorFieldFacts -> IntMap ((,) String ([] Bool)) ->
+                                  IntMap SH.ScalarHint -> IntMap Core.CoreExpr ->
+                                  Map XName A.WorkerFunction -> Map XName WorkerDemand;
+  analyzeWorkerDemandsWithCore ctx staticWhnf constructors families direct ctorFacts wrappers hints coreBodies fs =
     M.mapWithKey
-      (\name f -> analyzeOneWorker ctx staticWhnf constructors families direct ctorFacts hints fs name f)
+      (\name f ->
+         analyzeOneWorkerWithCore ctx staticWhnf constructors families direct
+           ctorFacts wrappers hints coreBodies fs name f)
       fs;
 
   -- Build the exact call-site argument evaluation schedule from wdOrderedPrefix.

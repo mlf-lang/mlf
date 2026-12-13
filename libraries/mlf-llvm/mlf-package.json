@@ -33,6 +33,7 @@
       "Bootstrap.LLVM.ConstructorFacts": "Bootstrap/LLVM/ConstructorFacts.hs",
       "Bootstrap.LLVM.ScalarHint": "Bootstrap/LLVM/ScalarHint.hs",
       "Bootstrap.LLVM.Demand": "Bootstrap/LLVM/Demand.hs",
+      "Bootstrap.LLVM.WorkerWrapper": "Bootstrap/LLVM/WorkerWrapper.hs",
       "Bootstrap.LLVM.Library": "Bootstrap/LLVM/Library.hs"
     }
   },

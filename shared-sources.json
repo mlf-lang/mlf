@@ -344,6 +344,11 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.LLVM.WorkerWrapper",
+      "path": "libraries/mlf-llvm/Bootstrap/LLVM/WorkerWrapper.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.Layout",
       "path": "libraries/mlf-frontend/Bootstrap/Layout.hs",
       "role": "implementation"
