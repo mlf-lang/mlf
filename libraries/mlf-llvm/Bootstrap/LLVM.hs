@@ -161,7 +161,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
         let {
           output = L.append header (L.append code (entryCode entry executeIO))
         } in
-        Right (L.map (\line -> (line ++ "\n")) output)
+        Right (L.foldr (\line rest -> (:) line ((:) "\n" rest)) [] output)
     };
   runtimePack fields =
     L.concatMapString (\field -> (showInt (stringLength field) ++ (":" ++ field))) fields;

@@ -1407,9 +1407,12 @@ cprResultChecks = do
        in do
             case functionBlock "define ptr @mlf_crate_cpr_w_0(" ir of
               Nothing -> fail "missing direct crate export @mlf_crate_cpr_w_0"
-              Just body ->
-                check "canDirectMustTail preserved when exported worker is in resultPlans" True
-                  ("musttail call ptr @mlf.worker.80(" `isInfixOf` body)
+              Just body -> do
+                check "direct export emits worker directly under @_w_0 with sideeffect" True
+                  ("call void @llvm.sideeffect()" `isInfixOf` body)
+                check "direct export eliminates redundant private @mlf.worker.80 trampoline" False
+                  ("define private ptr @mlf.worker.80(" `isInfixOf` ir ||
+                   "musttail call ptr @mlf.worker.80(" `isInfixOf` body)
             case functionBlock "define private ptr @mlf.worker.81(" ir of
               Nothing -> fail "missing ordinary recursive worker @mlf.worker.81"
               Just body -> do
@@ -1680,8 +1683,88 @@ branchDemandChecks = do
       check "pos5d: emitDemandedLet + families eliminates @mlf.thunk.inline in let-before-exhaustive-case" False
         ("call ptr @mlf.thunk.inline(" `isInfixOf` ir)
 
+directExportWorkerPromotionChecks :: IO ()
+directExportWorkerPromotionChecks = do
+  let functionBlock header text =
+        case dropWhile (not . (header `isPrefixOf`)) (lines text) of
+          [] -> Nothing
+          (_ : rest) -> Just (unlines (takeWhile (/= "}") rest))
+      cs = M.fromList H.v_compareString [("Pair", (1, 2)), ("Nil", (2, 0))]
+      -- 1. Direct-exported recursive worker emits directly under @_w_0 with self musttail and no trampoline.
+      recFn = name 950
+      argN = name 951
+      recBody =
+        T.XEAbs argN
+          (prim T.PIfThenElse
+            [ prim T.PEqInt [var 951, T.XEInt 0],
+              T.XEInt 0,
+              T.XEApp (var 950) (prim T.PSubInt [var 951, T.XEInt 1])
+            ])
+      recProg = T.XELetRec [(recFn, recBody)] (var 950)
+  case Codegen.generateWorkerProgramWithDirect B.NoStaticBindings "mlf_crate_promo" [(0, recFn)] False (\_ -> M.empty) True S.empty cs M.empty recProg of
+    T.Left err -> fail ("directExportWorkerPromotionChecks rec failed: " ++ H.unpack err)
+    T.Right ((,,,) _ chunks _ _) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "promoted recursive export has no @mlf.worker.950 definition" False
+        ("define private ptr @mlf.worker.950(" `isInfixOf` ir)
+      case functionBlock "define ptr @mlf_crate_promo_w_0(" ir of
+        Nothing -> fail "missing promoted worker @mlf_crate_promo_w_0"
+        Just body -> do
+          check "promoted recursive export retains @llvm.sideeffect()" True
+            ("call void @llvm.sideeffect()" `isInfixOf` body)
+          check "promoted recursive export self-tail-calls @_w_0" True
+            ("musttail call ptr @mlf_crate_promo_w_0(" `isInfixOf` body)
+  -- 2. Two exported slots aliased to the same canonical worker emit slot 0 directly and slot 1 as musttail trampoline.
+  let fA = name 960
+      fB = name 962
+      mkLoop fn p =
+        T.XEAbs p
+          (prim T.PIfThenElse
+            [ prim T.PEqInt [T.XEVar p, T.XEInt 0],
+              T.XEInt 1,
+              T.XEApp (T.XEVar fn) (prim T.PSubInt [T.XEVar p, T.XEInt 1])
+            ])
+      aliasProg =
+        T.XELetRec [(fA, mkLoop fA (name 961))]
+          (T.XELetRec [(fB, mkLoop fB (name 963))]
+            (T.XEApp (T.XEApp (T.XEConstructor "Pair") (T.XEVar fA)) (T.XEVar fB)))
+  case Codegen.generateWorkerProgramWithDirect B.NoStaticBindings "mlf_crate_alias" [(0, fA), (1, fB)] False Codegen.recursiveWorkerAliases True S.empty cs M.empty aliasProg of
+    T.Left err -> fail ("directExportWorkerPromotionChecks alias failed: " ++ H.unpack err)
+    T.Right ((,,,) _ chunks _ _) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "aliased slot 0 emitted directly with no private @mlf.worker.960" False
+        ("define private ptr @mlf.worker.960(" `isInfixOf` ir)
+      check "aliased slot 1 has no private @mlf.worker.962" False
+        ("define private ptr @mlf.worker.962(" `isInfixOf` ir)
+      case functionBlock "define ptr @mlf_crate_alias_w_1(" ir of
+        Nothing -> fail "missing aliased trampoline @mlf_crate_alias_w_1"
+        Just body ->
+          check "aliased slot 1 musttail-forwards directly to @_w_0" True
+            ("musttail call ptr @mlf_crate_alias_w_0(" `isInfixOf` body)
+  -- 3. Promoted LazyTailWorker retains worker FunctionPolicy attributes (noinline optnone).
+  let lazyFn = name 970
+      lazyArg = name 971
+      mkPair a b = T.XEApp (T.XEApp (T.XEConstructor "Pair") a) b
+      lazyBody =
+        T.XEAbs lazyArg
+          (prim T.PIfThenElse
+            [ prim T.PEqInt [var 971, T.XEInt 0],
+              T.XEConstructor "Nil",
+              T.XELet (name 972) (mkPair (var 971) (T.XEInt 1))
+                (T.XELet (name 973) (mkPair (var 972) (T.XEInt 2))
+                  (T.XELet (name 974) (mkPair (var 973) (T.XEInt 3))
+                    (T.XEApp (var 970) (prim T.PSubInt [var 971, T.XEInt 1]))))
+            ])
+      lazyProg = T.XELetRec [(lazyFn, lazyBody)] (var 970)
+  case Codegen.generateWorkerProgramWithDirect B.NoStaticBindings "mlf_crate_lazy" [(0, lazyFn)] False (\_ -> M.empty) True S.empty cs M.empty lazyProg of
+    T.Left err -> fail ("directExportWorkerPromotionChecks lazy failed: " ++ H.unpack err)
+    T.Right ((,,,) _ chunks _ _) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "promoted LazyTailWorker preserves noinline optnone policy" True
+        ("define ptr @mlf_crate_lazy_w_0(ptr %a0) noinline optnone {" `isInfixOf` ir)
+
 run :: IO ()
-run = branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

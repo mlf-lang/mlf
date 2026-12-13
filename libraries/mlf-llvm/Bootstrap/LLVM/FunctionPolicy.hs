@@ -27,6 +27,20 @@ module Bootstrap.LLVM.FunctionPolicy where {
   workerBodyPolicy (Facts _ _ loop tailCall recursive allocations) =
     if loop then OptimizableWorker else if tailCall && allocations >= 3 then LazyTailWorker
     else if recursive || tailCall then OptimizableWorker else OrdinaryWorker;
+  workerAttributes :: Bool -> Bool -> Facts -> String;
+  workerAttributes largeModule keepWorker facts = let {
+    boundary = keepWorker || instructionCount facts >= 64
+  } in case workerBodyPolicy facts of {
+    OptimizableWorker -> if boundary then " noinline" else "";
+    LazyTailWorker -> " noinline optnone";
+    -- Large link units can contain thousands of ordinary boxed helpers.
+    -- Allow small low-allocation helpers to optimize under noinline while
+    -- keeping larger or allocating ordinary helpers out of the optimizer.
+    OrdinaryWorker ->
+      if instructionCount facts <= 128 && allocationCount facts <= 2
+      then if largeModule || boundary then " noinline" else ""
+      else if largeModule || boundary then " noinline optnone" else ""
+  };
   attributes :: Bool -> Bool -> Bool -> String -> Facts -> String;
   attributes largeModule keepWorker collectingWorker name facts =
           if (startsWith "@mlf.numeric." name &&
@@ -36,19 +50,9 @@ module Bootstrap.LLVM.FunctionPolicy where {
                then " noinline optnone"
           else if startsWith "@mlf.multi." name || startsWith "@mlf.result." name
                then " noinline"
-          else if startsWith "@mlf.worker." name then let {
-            boundary = keepWorker || instructionCount facts >= 64
-          } in case workerBodyPolicy facts of {
-            OptimizableWorker -> if boundary then " noinline" else "";
-            LazyTailWorker -> " noinline optnone";
-            -- Large link units can contain thousands of ordinary boxed helpers.
-            -- Allow small low-allocation helpers to optimize under noinline while
-            -- keeping larger or allocating ordinary helpers out of the optimizer.
-            OrdinaryWorker ->
-              if instructionCount facts <= 128 && allocationCount facts <= 2
-              then if largeModule || boundary then " noinline" else ""
-              else if largeModule || boundary then " noinline optnone" else ""
-          } else "";
+          else if startsWith "@mlf.worker." name
+               then workerAttributes largeModule keepWorker facts
+          else "";
   startsWith :: String -> String -> Bool;
   startsWith prefix value =
     ((stringLength prefix <= stringLength value) &&

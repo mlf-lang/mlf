@@ -172,7 +172,8 @@ module Bootstrap.LLVM.Codegen where {
                    else output;
           canonical = aliases output;
           planned = if chains then withWorkerPadding (workerTailPadding output canonical) policy else policy;
-          initial = withCallbacks (workerSymbols canonical) planned;
+          directSyms = directWorkerSymbols planned canonical directPrefix directExports;
+          initial = withCallbacks (workerSymbolsWithDirect canonical directSyms) planned;
           run = do {
             entry <- callback [] Nothing term;
             exported <- if eqString directPrefix "" || L.null directExports then cgPure []
@@ -216,6 +217,45 @@ module Bootstrap.LLVM.Codegen where {
              exported
              usedDirect)
     };
+  workerStrictOrder :: A.WorkerFunction -> [] Int;
+  workerStrictOrder f = let {
+    params = A.parameters f;
+    arity = L.length params;
+    paramIdx = M.fromList O.compareName (L.zip params (L.range 0 (arity - 1)));
+    resolved = L.mapM (\p -> M.lookup O.compareName p paramIdx) (A.entryOrder f)
+  } in case resolved of {
+    Just indices -> if L.length indices == IS.size (IS.fromList indices) then indices else [];
+    Nothing -> []
+  };
+  directMustTailEligible :: Output -> XName -> A.WorkerFunction -> Bool;
+  directMustTailEligible state name f = let {
+    params = A.parameters f;
+    arity = L.length params;
+    order = workerStrictOrder f
+  } in L.null (A.captures f) && arity > 0 &&
+    L.length order == L.length (A.entryOrder f) &&
+    L.not (S.member O.compareName name (numericKernels state)) &&
+    L.not (M.member O.compareName name (producerPlans state)) &&
+    workerPadding state (O.nameId name) == 0;
+  -- Promote the first eligible exported slot for each canonical worker directly
+  -- to its public @_w_<slot> symbol so internal and cross-crate callers share
+  -- one definition with no intermediate musttail trampoline.
+  directWorkerSymbols :: Output -> Map XName XName -> String -> [] ((,) Int XName) -> Map XName String;
+  directWorkerSymbols state canonical prefix entries =
+    if eqString prefix "" || L.null entries then M.empty
+    else L.foldl (\assigned ((,) slot name) ->
+      case M.lookup O.compareName name (functions state) of {
+        Nothing -> assigned;
+        Just f -> if L.not (directMustTailEligible state name f) then assigned
+          else let { rep = M.findWithDefault O.compareName name name canonical } in
+            if M.member O.compareName rep assigned then assigned
+            else case M.lookup O.compareName rep (functions state) of {
+              Nothing -> assigned;
+              Just repF -> if directMustTailEligible state rep repF
+                then M.insert O.compareName rep ("@" ++ prefix ++ "_w_" ++ showInt slot) assigned
+                else assigned
+            }
+      }) M.empty entries;
   emitDirectWorkerExports :: String -> [] ((,) Int XName) -> Build ([] DirectWorkerExport);
   emitDirectWorkerExports prefix entries = let {
     emitOne acc ((,) slot name) = do {
@@ -227,24 +267,16 @@ module Bootstrap.LLVM.Codegen where {
           arity = L.length params
         } in if L.not (L.null (A.captures f)) || arity <= 0 then cgPure acc else do {
           let {
-            paramIdx = M.fromList O.compareName (L.zip params (L.range 0 (arity - 1)));
-            resolved = L.mapM (\p -> M.lookup O.compareName p paramIdx) (A.entryOrder f);
-            order = case resolved of {
-              Just indices -> if L.length indices == IS.size (IS.fromList indices) then indices else [];
-              Nothing -> []
-            };
-            allStrict = L.length order == L.length (A.entryOrder f);
-            canDirectMustTail = allStrict &&
-              L.not (S.member O.compareName name (numericKernels state)) &&
-              L.not (M.member O.compareName name (producerPlans state)) &&
-              workerPadding state (O.nameId name) == 0;
+            order = workerStrictOrder f;
+            canDirectMustTail = directMustTailEligible state name f;
             symbol = "@" ++ prefix ++ "_w_" ++ showInt slot;
             paramRegs = L.map (\i -> "%p" ++ showInt i) (L.range 0 (arity - 1));
             formals = L.map pointer paramRegs
           };
           if canDirectMustTail then do {
             target <- worker name f;
-            publicDefinitionBody symbol formals (do {
+            if eqString target symbol then cgPure ()
+            else publicDefinitionBody symbol formals (do {
               value <- mustTailPointer target (L.map pointer paramRegs);
               emit ("  ret ptr " ++ value)
             })
@@ -1523,8 +1555,16 @@ module Bootstrap.LLVM.Codegen where {
   -- disjoint. Seed the canonical symbols before their first demand so recursive
   -- and forward calls use the same private entry regardless of emission order.
   workerSymbols :: Map XName XName -> Map ([] String) String;
-  workerSymbols = M.foldlWithKeyStrict
-    (\table name target -> M.insert (L.compareList compareString) [workerSymbol name] (workerSymbol target) table) M.empty;
+  workerSymbols canonical = workerSymbolsWithDirect canonical M.empty;
+  workerSymbolsWithDirect :: Map XName XName -> Map XName String -> Map ([] String) String;
+  workerSymbolsWithDirect canonical direct = let {
+    seeded = M.foldlWithKeyStrict
+      (\table rep sym -> M.insert (L.compareList compareString) [workerSymbol rep] sym table) M.empty direct
+  } in M.foldlWithKeyStrict
+    (\table name target ->
+      M.insert (L.compareList compareString) [workerSymbol name]
+        (M.findWithDefault O.compareName (workerSymbol target) target direct) table)
+    seeded canonical;
   -- The checked optimizer gives each binder a fresh identity before this
   -- classifier runs. Only its private boxed entry is shared. Each function keeps its
   -- own captures, wrapper and argument preparation. A self reference occupies
@@ -1713,8 +1753,12 @@ module Bootstrap.LLVM.Codegen where {
                        hasBranchTailTransfer state name (L.length names) (A.functionBody f)) };
              let { logical = L.length names; extra = workerPadding state (O.nameId name);
                formals = if extra == 0 then L.map pointer registers else L.append (L.map pointer registers)
-                 (L.map (\i -> "ptr %pad" ++ showInt i) (L.range 0 (extra - 1))) };
-             definitionBodyWithPolicy keepWorker "ptr" symbol formals
+                 (L.map (\i -> "ptr %pad" ++ showInt i) (L.range 0 (extra - 1)));
+               linkage = case deferred of {
+                 Nothing -> if startsWith "@mlf.worker." symbol then "define private " else "define ";
+                 Just _ -> "define private "
+               } };
+             definitionBodyForWorker linkage keepWorker "ptr" symbol formals
                (case deferred of {
                  Nothing -> finishWorkerSized ((,) logical (logical + extra)) scope (A.functionBody f);
                  Just parameter -> finishTransfer (Just ((,,) name parameter symbol))

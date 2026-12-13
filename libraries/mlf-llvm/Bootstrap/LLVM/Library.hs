@@ -213,7 +213,7 @@ module Bootstrap.LLVM.Library
     optimized = Optimize.optimizeChecked (X.erase (Checked.term checked))
   } in Codegen.generatePreparedProgramWithFamilies families False S.empty cs plans optimized;
   chunks :: [] String -> [] String;
-  chunks = map (\line -> line ++ "\n");
+  chunks = foldr (\line rest -> (:) line ((:) "\n" rest)) [];
   -- The generic object ABI assigns user constructor tags by their resolved,
   -- crate-qualified name. Adding another crate cannot renumber a producer.
   -- The modulus keeps both the accumulator and tagged immediates within the
