@@ -421,7 +421,99 @@ nonEntryBodyCase parent = do
  expect c ((:) "build" []) False "top-level expression"
  failed <- report c
  H.assert (S.not (J.getBool "complete" True failed)) "discarded library expression marked a build complete"
+ manifestAdmissionCases parent
  passed "library expressions cannot be silently discarded during crate compilation"
+checkManifestDrift :: String -> String -> String -> IO ()
+checkManifestDrift mode manifestPath mutatePath = do
+ graph <- M.load manifestPath
+ let root = M.rootPackage graph
+ let target = J.get "hello" (J.getObject "tests" (M.packageData root))
+ orig <- readFile mutatePath
+ writeFile mutatePath (orig ++ "\n")
+ if eqString mode "target"
+  then do { _ <- M.targetCrateModules graph root target; ioReturn () }
+  else do { _ <- M.snapshot graph; ioReturn () }
+checkManifestSymlinkDrift :: String -> String -> String -> String -> IO ()
+checkManifestSymlinkDrift mode manifestPath targetName dir = do
+ graph <- M.load manifestPath
+ _ <- M.snapshot graph
+ let root = M.rootPackage graph
+ let target = J.get targetName (J.getObject "executables" (M.packageData root))
+ if eqString mode "repoint-snapshot" || eqString mode "repoint-target"
+  then do
+   c1 <- O.exec dir ((:) "/bin/ln" ((:) "-sfn" ((:) "C.emlf" ((:) "link1.emlf" [])))) "" (dir ++ "/ln.out") (dir ++ "/ln.err") 30
+   H.assert (c1 == 0) "ln -sfn failed for repoint"
+  else do
+   c1 <- O.exec dir ((:) "/bin/ln" ((:) "-sfn" ((:) "B.emlf" ((:) "link1.emlf" [])))) "" (dir ++ "/ln1.out") (dir ++ "/ln1.err") 30
+   c2 <- O.exec dir ((:) "/bin/ln" ((:) "-sfn" ((:) "A.emlf" ((:) "link2.emlf" [])))) "" (dir ++ "/ln2.out") (dir ++ "/ln2.err") 30
+   H.assert (c1 == 0 && c2 == 0) "ln -sfn failed for swap"
+ if eqString mode "repoint-target" || eqString mode "swap-target"
+  then do { _ <- M.targetCrateModules graph root target; ioReturn () }
+  else do { _ <- M.snapshot graph; ioReturn () }
+manifestAdmissionCases parent = do
+ let directory = work parent ++ "/manifest-admission"
+ O.mkdir (directory ++ "/app")
+ let c = Context directory (manager parent) (compiler parent) (directory ++ "/build") (windows parent)
+ let sharedPrologue = "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
+ let libMainOnly = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "library" (obj ((:) (field "modules" (obj ((:) (field "Main" (text "Main.hs")) []))) []))) []))))
+ J.write (directory ++ "/app/mlf-package.json") libMainOnly
+ writeFile (directory ++ "/app/Main.hs") (sharedPrologue ++ "x = 1\n")
+ expect c ((:) "plan" []) False "shared source requires a named declaration-only module"
+ expect c ((:) "lock" []) False "shared source requires a named declaration-only module"
+ let libOnly = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "library" (obj ((:) (field "modules" (obj ((:) (field "A" (text "A.hs")) []))) []))) []))))
+ J.write (directory ++ "/app/mlf-package.json") libOnly
+ writeFile (directory ++ "/app/A.hs") (sharedPrologue ++ "module A where {\n  import Prelude;\n  x = 1\n}\n")
+ expect c ((:) "plan" []) False "Prelude"
+ expect c ((:) "lock" []) False "Prelude"
+ let emlfLib = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "library" (obj ((:) (field "modules" (obj ((:) (field "A" (text "A.emlf")) []))) []))) []))))
+ J.write (directory ++ "/app/mlf-package.json") emlfLib
+ writeFile (directory ++ "/app/A.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule A where { x = ; }\n"
+ expect c ((:) "plan" []) False ""
+ expect c ((:) "lock" []) False ""
+ writeFile (directory ++ "/app/A.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule A where\nx = 1\n"
+ writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where { main = ; }\n"
+ let brokenTest = obj ((:) (field "main" (text "Main.emlf")) [])
+ J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (obj ((:) (field "hello" brokenTest) [])) emlfLib)
+ expect c ((:) "plan" []) False "expected stdout is required"
+ let withStdout = J.set "stdout" (text "1\n") brokenTest
+ J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (obj ((:) (field "hello" withStdout) [])) emlfLib)
+ expect c ((:) "plan" []) False ""
+ writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport A\nmain = printInt x\n"
+ expect c ((:) "plan" []) True ""
+ testRunner <- getExecutablePath
+ let checkDrift mode path restoreText = do
+      code <- O.exec directory ((:) testRunner ((:) "--manifest-drift-check" ((:) mode ((:) (directory ++ "/app/mlf-package.json") ((:) path []))))) "" (directory ++ "/drift.out") (directory ++ "/drift.err") 60
+      err <- readFile (directory ++ "/drift.err")
+      writeFile path restoreText
+      H.assert (code /= 0 && H.contains "changed during build/test" err) ("manifest drift check failed for " ++ mode ++ ": " ++ err)
+ origA <- readFile (directory ++ "/app/A.emlf")
+ origMain <- readFile (directory ++ "/app/Main.emlf")
+ origManifest <- readFile (directory ++ "/app/mlf-package.json")
+ checkDrift "snapshot" (directory ++ "/app/A.emlf") origA
+ checkDrift "target" (directory ++ "/app/Main.emlf") origMain
+ checkDrift "snapshot" (directory ++ "/app/mlf-package.json") origManifest
+ if windows parent then ioReturn () else do
+  let symDir = directory ++ "/sym"
+  O.mkdir symDir
+  writeFile (symDir ++ "/A.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nmain = printInt 1\n"
+  writeFile (symDir ++ "/B.emlf") "-- mlf:syntax legacy-emlf-v1\nmodule Main where\nmain = printInt 2\n"
+  writeFile (symDir ++ "/C.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nmain = printInt 3\n"
+  let execOne = obj ((:) (field "main" (text "link1.emlf")) ((:) (field "source-syntax" (text "mlf-haskell-v1")) []))
+  let execTwo = obj ((:) (field "main" (text "link2.emlf")) ((:) (field "source-syntax" (text "legacy-emlf-v1")) []))
+  let repointManifest = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "sym-repoint")) ((:) (field "version" (text "0.1.0")) ((:) (field "executables" (obj ((:) (field "first" execOne) []))) []))))
+  let swapManifest = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "sym-swap")) ((:) (field "version" (text "0.1.0")) ((:) (field "executables" (obj ((:) (field "first" execOne) ((:) (field "second" execTwo) [])))) []))))
+  let checkSym mode manifestJson targetName = do
+       J.write (symDir ++ "/mlf-package.json") manifestJson
+       r1 <- O.exec symDir ((:) "/bin/ln" ((:) "-sfn" ((:) "A.emlf" ((:) "link1.emlf" [])))) "" (symDir ++ "/r1.out") (symDir ++ "/r1.err") 30
+       r2 <- O.exec symDir ((:) "/bin/ln" ((:) "-sfn" ((:) "B.emlf" ((:) "link2.emlf" [])))) "" (symDir ++ "/r2.out") (symDir ++ "/r2.err") 30
+       H.assert (r1 == 0 && r2 == 0) "symlink setup failed"
+       code <- O.exec symDir ((:) testRunner ((:) "--manifest-symlink-drift" ((:) mode ((:) (symDir ++ "/mlf-package.json") ((:) targetName ((:) symDir [])))))) "" (symDir ++ "/sym.out") (symDir ++ "/sym.err") 60
+       err <- readFile (symDir ++ "/sym.err")
+       H.assert (code /= 0 && H.contains "changed during build/test" err) ("manifest symlink drift check failed for " ++ mode ++ ": " ++ err)
+  checkSym "repoint-snapshot" repointManifest "first"
+  checkSym "repoint-target" repointManifest "first"
+  checkSym "swap-snapshot" swapManifest "first"
+  checkSym "swap-target" swapManifest "first"
 checkDependencyReceipts path = do
  receipt <- J.read path
  let entries = J.items receipt

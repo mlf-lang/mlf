@@ -1578,6 +1578,9 @@ module Package.Build where {
     [] ((,) String Artifact.CrateInterface) -> IO ((,) Bool J.Json);
   checkCrateObjectsUsing checkProven ownMetadata proof interfaces =
     do {
+      let {
+        allIfaces = S.map S.snd interfaces
+      };
       checked <-
         S.mapM
           (\((,) metadata iface) ->
@@ -1589,7 +1592,7 @@ module Package.Build where {
                if reused
                then ioReturn ((,) True True)
                else do {
-                      object <- Artifact.readObject (Artifact.objectPath metadata) iface;
+                      object <- Artifact.readObjectWithInterfaces allIfaces (Artifact.objectPath metadata) iface;
                       ioReturn ((,) (S.either (\_ -> False) (\_ -> True) object) False)
                     }
              })

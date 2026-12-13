@@ -6,10 +6,13 @@ module Package.Manifest where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as S;
+  import qualified Bootstrap.Map as Map;
   import qualified Bootstrap.Dependency as D;
   import qualified Bootstrap.IndexVec as V;
   import qualified Bootstrap.Parser as P;
   import qualified Bootstrap.Lexer as Lexer;
+  import qualified Bootstrap.ArtifactStorage as Storage;
+  import qualified Bootstrap.Bitstream as Bytes;
   import qualified Package.OS as O;
   import qualified Package.Json as J;
   import qualified Package.Release as R;
@@ -19,7 +22,15 @@ module Package.Manifest where {
   data PackageNode = PackageNode;
   data ModuleNode = ModuleNode;
   data PackageGraph = PackageGraph (V.Index PackageNode) (D.NamedGraph PackageNode Package)
-                        (D.NamedGraph ModuleNode Module) ([] (V.Index ModuleNode));
+                        (D.NamedGraph ModuleNode Module) ([] (V.Index ModuleNode))
+                        Bool
+                        (Map String ((,) String ((,) String Module)))
+                        (Map String String)
+                        (Map String String);
+  data LoadCache = LoadCache (STArray IOWorld (Map String ((,) String ((,) String Module))))
+                     (STArray IOWorld (Map String ((,) String String)))
+                     (STArray IOWorld (Map String String))
+                     (STArray IOWorld (Map String String));
   packageRoot (Package path _ _) = O.parent path;
   packagePath (Package path _ _) = path;
   packageData (Package _ value _) = value;
@@ -36,6 +47,10 @@ module Package.Manifest where {
   requireId :: forall d a. String -> D.NamedGraph d a -> String -> V.Index d;
   requireId label graph name = S.fromMaybe (panic (label ++ name)) (D.graphId graph name);
   buildPackageGraph root ps ms =
+    buildPackageGraphUsing root ps ms False Map.empty Map.empty Map.empty;
+  buildPackageGraphWithCache root ps ms parsed manifests bindings =
+    buildPackageGraphUsing root ps ms True parsed manifests bindings;
+  buildPackageGraphUsing root ps ms validated parsed manifests bindings =
     let {
       pkgs = D.buildGraph packageName
                (\p -> S.sortBy compareString (keys (J.getObject "dependencies" (packageData p))))
@@ -43,11 +58,15 @@ module Package.Manifest where {
       mods = D.buildGraph moduleName moduleImports (\name -> panic ("missing module " ++ name)) ms;
       roots = S.map (requireId "missing module " mods) (S.sortBy compareString (S.map moduleName ms));
       order = S.reverse (D.finishOrder (D.graphRows mods) roots)
-    } in PackageGraph (requireId "missing package " pkgs root) pkgs mods order;
-  packageGraph (PackageGraph _ pkgs _ _) = pkgs;
-  rootPackage (PackageGraph root pkgs _ _) = V.at (D.graphNodes pkgs) root;
+    } in PackageGraph (requireId "missing package " pkgs root) pkgs mods order validated parsed manifests bindings;
+  packageGraph (PackageGraph _ pkgs _ _ _ _ _ _) = pkgs;
+  rootPackage (PackageGraph root pkgs _ _ _ _ _ _) = V.at (D.graphNodes pkgs) root;
   packages graph = V.toList (D.graphNodes (packageGraph graph));
-  modules (PackageGraph _ _ mods order) = S.map (V.at (D.graphNodes mods)) order;
+  modules (PackageGraph _ _ mods order _ _ _ _) = S.map (V.at (D.graphNodes mods)) order;
+  packageValidated (PackageGraph _ _ _ _ validated _ _ _) = validated;
+  packageValidatedModules (PackageGraph _ _ _ _ _ parsed _ _) = parsed;
+  packageValidatedManifests (PackageGraph _ _ _ _ _ _ manifests _) = manifests;
+  packageValidatedBindings (PackageGraph _ _ _ _ _ _ _ bindings) = bindings;
   packageId graph = requireId "missing package " (packageGraph graph);
   packageAt graph = V.at (D.graphNodes (packageGraph graph));
   directPackages graph p =
@@ -91,34 +110,218 @@ module Package.Manifest where {
       O.require (O.starts (root ++ "/") path) ("source path outside package: " ++ path);
       ioReturn path
     };
+  declaredBindingKey root name = root ++ (stringFromCode 0 ++ name);
+  localFileBound :: Maybe LoadCache -> String -> J.Json -> IO String;
+  localFileBound cache root value =
+    do {
+      path <- localFile root value;
+      case cache of {
+        Nothing -> ioReturn path;
+        Just (LoadCache _ _ _ bindSlot) ->
+          do {
+            let {
+              key = declaredBindingKey root (J.text value)
+            };
+            saved <- stToIO (readSTArray bindSlot 0);
+            case Map.lookup compareString key saved of {
+              Just expected ->
+                do {
+                  O.require (eqString path expected)
+                    "package sources or manifests changed during build/test";
+                  ioReturn path
+                };
+              Nothing ->
+                do {
+                  stToIO (writeSTArray bindSlot 0 (Map.insert compareString key path saved));
+                  ioReturn path
+                }
+            }
+          }
+      }
+    };
+  localFileFromGraph :: PackageGraph -> String -> J.Json -> IO String;
+  localFileFromGraph graph root value =
+    do {
+      path <- localFile root value;
+      if packageValidated graph
+      then do {
+             let {
+               key = declaredBindingKey root (J.text value)
+             };
+             case Map.lookup compareString key (packageValidatedBindings graph) of {
+               Just expected ->
+                 do {
+                   O.require (eqString path expected)
+                     "package sources or manifests changed during build/test";
+                   ioReturn path
+                 };
+               Nothing -> O.fatal "package sources or manifests changed during build/test"
+             }
+           }
+      else ioReturn path
+    };
+  readTextWithDigest :: String -> IO ((,) String String);
+  readTextWithDigest path =
+    do {
+      raw <- Storage.readRaw path;
+      case raw of {
+        Left error -> O.fatal error;
+        Right bytes ->
+          do {
+            digest <- byteArrayDigest bytes;
+            decoded <- Bytes.strictUtf8 Storage.maxBytes bytes;
+            case decoded of {
+              Left error -> O.fatal error;
+              Right text -> ioReturn ((,) digest text)
+            }
+          }
+      }
+    };
   readModule owner source = readModuleWithSyntax "" owner source;
   readModuleWithSyntax expected owner source =
-    withSourceSyntax expected source
-      (\syntax text -> case P.parseModuleSelectedInPackage "main" syntax source text of {
-        Left error -> O.fatal error;
-        Right parsed ->
-          case parsed of {
-            SourceModule _ _ _ imports _ _ _ _ _ _ _ ->
-              ioReturn
-                (Module (P.moduleIdentity parsed) owner source
-                   (S.nubBy eqString
-                      (S.filter (\n -> S.not (eqString n "Prelude" || eqString n "MLF.Primitive"))
-                         (S.map
-                            (\entry ->
-                               case entry of {
-                                 Import name _ _ _ -> name
-                               })
-                            imports))))
+    do {
+      parsed <- readModuleWithSyntaxDigest expected owner source;
+      case parsed of {
+        (,) _ ((,) _ m) -> ioReturn m
+      }
+    };
+  readModuleWithSyntaxDigest :: String -> String -> String -> IO ((,) String ((,) String Module));
+  readModuleWithSyntaxDigest expected owner source =
+    withSourceSyntaxDigest expected source
+      (\digest syntax text ->
+         case P.parseModuleSelectedInPackage "main" syntax source text of {
+           Left error -> O.fatal error;
+           Right parsed ->
+             case parsed of {
+               SourceModule _ _ _ imports _ _ _ _ _ _ _ ->
+                 ioReturn
+                   ((,) digest
+                      ((,) (Lexer.sourceSyntaxName syntax)
+                         (Module (P.moduleIdentity parsed) owner source
+                            (S.nubBy eqString
+                               (S.filter (\n -> S.not (eqString n "Prelude" || eqString n "MLF.Primitive"))
+                                  (S.map
+                                     (\entry ->
+                                        case entry of {
+                                          Import name _ _ _ -> name
+                                        })
+                                     imports))))))
+             }
+         });
+  checkExpectedSourceSyntax :: String -> IO ();
+  checkExpectedSourceSyntax expected =
+    O.require (S.elem eqString expected ((:) "" (O.words "legacy-emlf-v1 shared-haskell-v1 mlf-haskell-v1")))
+      "unsupported source-syntax; expected legacy-emlf-v1, shared-haskell-v1 or mlf-haskell-v1";
+  readModuleCached :: Maybe LoadCache -> String -> String -> String -> IO Module;
+  readModuleCached cache expected owner source =
+    case cache of {
+      Nothing -> readModuleWithSyntax expected owner source;
+      Just (LoadCache moduleSlot syntaxSlot _ _) ->
+        do {
+          checkExpectedSourceSyntax expected;
+          saved <- stToIO (readSTArray moduleSlot 0);
+          case Map.lookup compareString source saved of {
+            Just ((,) savedDigest ((,) savedSyntax (Module name _ src imps))) ->
+              do {
+                actual <- fileDigest source;
+                O.require (eqString actual savedDigest)
+                  "package sources or manifests changed during build/test";
+                O.require (eqString expected "" || eqString expected savedSyntax)
+                  (source ++ ": source-syntax does not match source marker");
+                ioReturn (Module name owner src imps)
+              };
+            Nothing ->
+              do {
+                entry <- readModuleWithSyntaxDigest expected owner source;
+                case entry of {
+                  (,) digest ((,) syntaxName m) ->
+                    do {
+                      savedSyntaxes <- stToIO (readSTArray syntaxSlot 0);
+                      case Map.lookup compareString source savedSyntaxes of {
+                        Just ((,) synDigest synSyntax) ->
+                          O.require (eqString digest synDigest && eqString syntaxName synSyntax)
+                            "package sources or manifests changed during build/test";
+                        Nothing ->
+                          stToIO (writeSTArray syntaxSlot 0 (Map.insert compareString source ((,) digest syntaxName) savedSyntaxes))
+                      };
+                      next <- stToIO (readSTArray moduleSlot 0);
+                      stToIO (writeSTArray moduleSlot 0 (Map.insert compareString source ((,) digest ((,) syntaxName m)) next));
+                      ioReturn m
+                    }
+                }
+              }
           }
-      });
+        }
+    };
+  readModuleFromGraph :: PackageGraph -> String -> String -> String -> IO Module;
+  readModuleFromGraph graph expected owner source =
+    do {
+      checkExpectedSourceSyntax expected;
+      if packageValidated graph
+      then case Map.lookup compareString source (packageValidatedModules graph) of {
+             Just ((,) savedDigest ((,) savedSyntax (Module name _ src imps))) ->
+               do {
+                 actual <- fileDigest source;
+                 O.require (eqString actual savedDigest)
+                   "package sources or manifests changed during build/test";
+                 O.require (eqString expected "" || eqString expected savedSyntax)
+                   (source ++ ": source-syntax does not match source marker");
+                 ioReturn (Module name owner src imps)
+               };
+             Nothing -> O.fatal "package sources or manifests changed during build/test"
+           }
+      else readModuleWithSyntax expected owner source
+    };
   sourceSyntaxExpectation value fallback = J.getText "source-syntax" fallback value;
   validateSourceSyntax expected source =
     withSourceSyntax expected source (\_ _ -> ioReturn ());
+  validateSourceSyntaxCached :: Maybe LoadCache -> String -> String -> IO ();
+  validateSourceSyntaxCached cache expected source =
+    case cache of {
+      Nothing -> validateSourceSyntax expected source;
+      Just (LoadCache moduleSlot syntaxSlot _ _) ->
+        do {
+          checkExpectedSourceSyntax expected;
+          saved <- stToIO (readSTArray moduleSlot 0);
+          case Map.lookup compareString source saved of {
+            Just ((,) savedDigest ((,) savedSyntax _)) ->
+              do {
+                actual <- fileDigest source;
+                O.require (eqString actual savedDigest)
+                  "package sources or manifests changed during build/test";
+                O.require (eqString expected "" || eqString expected savedSyntax)
+                  (source ++ ": source-syntax does not match source marker")
+              };
+            Nothing ->
+              do {
+                savedSyntaxes <- stToIO (readSTArray syntaxSlot 0);
+                case Map.lookup compareString source savedSyntaxes of {
+                  Just ((,) savedDigest savedSyntax) ->
+                    do {
+                      actual <- fileDigest source;
+                      O.require (eqString actual savedDigest)
+                        "package sources or manifests changed during build/test";
+                      O.require (eqString expected "" || eqString expected savedSyntax)
+                        (source ++ ": source-syntax does not match source marker")
+                    };
+                  Nothing ->
+                    withSourceSyntaxDigest expected source
+                      (\digest syntax _ ->
+                         do {
+                           next <- stToIO (readSTArray syntaxSlot 0);
+                           stToIO
+                             (writeSTArray syntaxSlot 0
+                                (Map.insert compareString source ((,) digest (Lexer.sourceSyntaxName syntax)) next))
+                         })
+                }
+              }
+          }
+        }
+    };
   withSourceSyntax :: forall a. String -> String -> (SourceSyntax -> String -> IO a) -> IO a;
   withSourceSyntax expected source action =
     do {
-      O.require (S.elem eqString expected ((:) "" (O.words "legacy-emlf-v1 shared-haskell-v1 mlf-haskell-v1")))
-        "unsupported source-syntax; expected legacy-emlf-v1, shared-haskell-v1 or mlf-haskell-v1";
+      checkExpectedSourceSyntax expected;
       text <- readFile source;
       case Lexer.sourceSyntax source text of {
         Left error -> O.fatal error;
@@ -129,8 +332,27 @@ module Package.Manifest where {
         }
       }
     };
+  withSourceSyntaxDigest :: forall a. String -> String -> (String -> SourceSyntax -> String -> IO a) -> IO a;
+  withSourceSyntaxDigest expected source action =
+    do {
+      checkExpectedSourceSyntax expected;
+      loaded <- readTextWithDigest source;
+      case loaded of {
+        (,) digest text ->
+          case Lexer.sourceSyntax source text of {
+            Left error -> O.fatal error;
+            Right syntax -> do {
+              O.require (eqString expected "" || eqString expected (Lexer.sourceSyntaxName syntax))
+                (source ++ ": source-syntax does not match source marker");
+              action digest syntax text
+            }
+          }
+      }
+    };
   readModules root owner value = readModulesWithSyntax "" root owner value;
   readModulesWithSyntax expected root owner value =
+    readModulesUsing localFile readModuleWithSyntax expected root owner value;
+  readModulesUsing resolveFile reader expected root owner value =
     S.mapM
       (\entry ->
          do {
@@ -138,17 +360,38 @@ module Package.Manifest where {
              name = S.fst entry
            };
            O.require (validModule name) ("invalid or reserved module name: " ++ name);
-           source <- localFile root (S.snd entry);
-           m <- readModuleWithSyntax expected owner source;
+           source <- resolveFile root (S.snd entry);
+           m <- reader expected owner source;
            O.require (eqString name (moduleName m))
              ("manifest declares " ++ (name ++ (", source declares " ++ moduleName m)));
            ioReturn m
          })
       (J.items value);
   fields value allowed context = J.fields value (O.words allowed) context;
-  readPackage path =
+  readPackage path = readPackageWith Nothing path;
+  readPackageWith cache path =
     do {
-      value <- J.read path;
+      present <- fileExists path;
+      O.require present ("missing JSON file: " ++ path);
+      loaded <- readTextWithDigest path;
+      value <-
+        case loaded of {
+          (,) manifestDigest rawText ->
+            do {
+              case cache of {
+                Nothing -> ioReturn ();
+                Just (LoadCache _ _ manifests _) ->
+                  do {
+                    saved <- stToIO (readSTArray manifests 0);
+                    stToIO (writeSTArray manifests 0 (Map.insert compareString path manifestDigest saved))
+                  }
+              };
+              case J.parse rawText of {
+                Left error -> O.fatal (path ++ (": " ++ error));
+                Right parsed -> ioReturn parsed
+              }
+            }
+        };
       fields value "format name version dependencies library executables tests source-syntax" path;
       O.require (J.equal (J.get "format" value) (J.num 1)) (path ++ ": expected format 1");
       let {
@@ -191,13 +434,13 @@ module Package.Manifest where {
         (J.items deps);
       fields (J.getObject "library" value) "modules" "library";
       ms <-
-        readModulesWithSyntax (sourceSyntaxExpectation value "") (O.parent path) name
+        readModulesUsing (localFileBound cache) (readModuleCached cache) (sourceSyntaxExpectation value "") (O.parent path) name
           (J.getObject "modules" (J.getObject "library" value));
       let {
         p = Package path value ms
       };
-      S.mapM_ (validateTarget p False) (J.items (J.getObject "executables" value));
-      S.mapM_ (validateTarget p True) (J.items (J.getObject "tests" value));
+      S.mapM_ (validateTargetWith cache p False) (J.items (J.getObject "executables" value));
+      S.mapM_ (validateTargetWith cache p True) (J.items (J.getObject "tests" value));
       O.require
         (S.not (S.null ms) ||
          (S.not (S.null (keys (J.getObject "executables" value))) ||
@@ -257,7 +500,8 @@ module Package.Manifest where {
         Nothing -> ioReturn (S.snoc done p)
       }
     };
-  validateTarget p testing entry =
+  validateTarget = validateTargetWith Nothing;
+  validateTargetWith cache p testing entry =
     do {
       let {
         name = S.fst entry
@@ -293,13 +537,13 @@ module Package.Manifest where {
                (S.all (\name -> J.has name (J.getObject "dependencies" (packageData p)))
                   dependencies)
                "target dependency is not a direct package dependency";
-             source <- localFile (packageRoot p) (J.get "main" target);
+             source <- localFileBound cache (packageRoot p) (J.get "main" target);
              let {
                syntax = sourceSyntaxExpectation target (sourceSyntaxExpectation (packageData p) "")
              };
-             validateSourceSyntax syntax source;
+             validateSourceSyntaxCached cache syntax source;
              ms <-
-               readModulesWithSyntax syntax (packageRoot p) (packageName p)
+               readModulesUsing (localFileBound cache) (readModuleCached cache) syntax (packageRoot p) (packageName p)
                  (J.getObject "modules" target);
              O.require
                (S.elem eqString (J.getText "link" "separate" target) (O.words "separate source"))
@@ -323,7 +567,9 @@ module Package.Manifest where {
   visit :: String -> [] String -> [] Package -> IO ([] Package);
   visit path trail done = visitWith J.empty path trail done;
   visitWith :: J.Json -> String -> [] String -> [] Package -> IO ([] Package);
-  visitWith options path trail done =
+  visitWith = visitWithCached Nothing;
+  visitWithCached :: Maybe LoadCache -> J.Json -> String -> [] String -> [] Package -> IO ([] Package);
+  visitWithCached cache options path trail done =
     do {
       canonical <- canonicalPath path;
       O.require (S.not (S.elem eqString canonical trail))
@@ -332,11 +578,11 @@ module Package.Manifest where {
         Just _ -> ioReturn done;
         Nothing ->
           do {
-            p <- readPackage canonical;
+            p <- readPackageWith cache canonical;
             O.require (S.not (S.any (\q -> eqString (packageName p) (packageName q)) done))
               ("package " ++ (packageName p ++ " resolves to multiple local paths"));
             children <-
-              visitDependencies options p (S.snoc trail canonical) done
+              visitDependenciesWith cache options p (S.snoc trail canonical) done
                 (S.sortBy (\a b -> compareString (S.fst a) (S.fst b))
                    (J.items (J.getObject "dependencies" (packageData p))));
             O.require (S.not (S.any (\q -> eqString (packageName p) (packageName q)) children))
@@ -349,7 +595,13 @@ module Package.Manifest where {
                        Package ->
                        [] String ->
                        [] Package -> [] ((,) String J.Json) -> IO ([] Package);
-  visitDependencies options p trail done deps =
+  visitDependencies = visitDependenciesWith Nothing;
+  visitDependenciesWith :: Maybe LoadCache ->
+                           J.Json ->
+                           Package ->
+                           [] String ->
+                           [] Package -> [] ((,) String J.Json) -> IO ([] Package);
+  visitDependenciesWith cache options p trail done deps =
     case deps of {
       [] -> ioReturn done;
       (:) ((,) name dep) rest ->
@@ -372,7 +624,7 @@ module Package.Manifest where {
             if released
             then visitReleaseFrom path (J.getText "sha256" "" dep) (if remote then dep else J.Null)
                    done
-            else visitWith options path trail done;
+            else visitWithCached cache options path trail done;
           let {
             child =
               if released
@@ -388,7 +640,7 @@ module Package.Manifest where {
           };
           O.require (eqString name (packageName child))
             ("dependency " ++ (name ++ (" resolves to package " ++ packageName child)));
-          visitDependencies options p trail next rest
+          visitDependenciesWith cache options p trail next rest
         }
     };
   targetDependencyNames p target =
@@ -416,11 +668,29 @@ module Package.Manifest where {
                     (name ++ " is not declared in this package or a direct dependency"))))))
            (moduleImports m))
       local;
-  targetCrateModules graph p target =
+  targetCrateModules graph p target = targetCrateModulesWith Nothing graph p target;
+  targetCrateModulesWith cache graph p target =
     do {
-      local <- readModules (packageRoot p) (packageName p) (J.getObject "modules" target);
-      source <- localFile (packageRoot p) (J.get "main" target);
-      entry <- readModule (packageName p) source;
+      let {
+        syntax = sourceSyntaxExpectation target (sourceSyntaxExpectation (packageData p) "")
+      };
+      let {
+        resolveFile root value =
+          case cache of {
+            Just _ -> localFileBound cache root value;
+            Nothing -> localFileFromGraph graph root value
+          }
+      };
+      let {
+        reader expected owner source =
+          case cache of {
+            Just _ -> readModuleCached cache expected owner source;
+            Nothing -> readModuleFromGraph graph expected owner source
+          }
+      };
+      local <- readModulesUsing resolveFile reader syntax (packageRoot p) (packageName p) (J.getObject "modules" target);
+      source <- resolveFile (packageRoot p) (J.get "main" target);
+      entry <- reader syntax (packageName p) source;
       O.require (S.not (S.any (\m -> eqString (moduleName m) (moduleName entry)) local))
         "entry module also appears in target modules";
       let {
@@ -460,7 +730,14 @@ module Package.Manifest where {
             (J.getOr "cache-dir" (J.str (O.parent path ++ "/.mlf-build/cache")) options)
             options
       };
-      ps <- visitWith selected path [] [];
+      moduleSlot <- stToIO (newSTArray 1 Map.empty);
+      syntaxSlot <- stToIO (newSTArray 1 Map.empty);
+      manifestSlot <- stToIO (newSTArray 1 Map.empty);
+      bindingSlot <- stToIO (newSTArray 1 Map.empty);
+      let {
+        cache = LoadCache moduleSlot syntaxSlot manifestSlot bindingSlot
+      };
+      ps <- visitWithCached (Just cache) selected path [] [];
       let {
         p = S.last ps
       };
@@ -470,16 +747,16 @@ module Package.Manifest where {
       O.require (S.length (S.nubBy eqString (S.map moduleName ms)) == S.length ms)
         "module is provided by multiple packages";
       let {
-        graph = buildPackageGraph (packageName p) ps ms
+        initialGraph = buildPackageGraph (packageName p) ps ms
       };
-      S.mapM_ (\q -> checkImports graph q (packageModules q)) ps;
+      S.mapM_ (\q -> checkImports initialGraph q (packageModules q)) ps;
       S.mapM_
         (\q ->
            S.mapM_
              (\target ->
                 if J.has "main" target
                 then do {
-                       ignored <- targetCrateModules graph q target;
+                       ignored <- targetCrateModulesWith (Just cache) initialGraph q target;
                        ioReturn ()
                      }
                 else ioReturn ())
@@ -487,7 +764,10 @@ module Package.Manifest where {
                 (S.append (J.items (J.getObject "executables" (packageData q)))
                    (J.items (J.getObject "tests" (packageData q))))))
         ps;
-      ioReturn graph
+      validatedModules <- stToIO (readSTArray moduleSlot 0);
+      validatedManifests <- stToIO (readSTArray manifestSlot 0);
+      validatedBindings <- stToIO (readSTArray bindingSlot 0);
+      ioReturn (buildPackageGraphWithCache (packageName p) ps ms validatedModules validatedManifests validatedBindings)
     };
   libraryDependencies graph p =
     S.map (\q -> crateIdentity q "library")
@@ -581,8 +861,42 @@ module Package.Manifest where {
                 (S.nubBy eqString
                    (S.append (S.map moduleSource (packageModules p)) (S.concat nested))))
          };
+  validatedSourceFiles graph p =
+    if isRelease p
+    then ioReturn []
+    else do {
+           libPaths <-
+             S.mapM
+               (\entry -> localFileFromGraph graph (packageRoot p) (S.snd entry))
+               (J.items (J.getObject "modules" (J.getObject "library" (packageData p))));
+           nested <-
+             S.mapM
+               (\target ->
+                  if J.has "main" target
+                  then do {
+                         source <- localFileFromGraph graph (packageRoot p) (J.get "main" target);
+                         ms <-
+                           S.mapM
+                             (\entry -> localFileFromGraph graph (packageRoot p) (S.snd entry))
+                             (J.items (J.getObject "modules" target));
+                         ioReturn ((:) source ms)
+                       }
+                  else ioReturn [])
+               (S.map S.snd
+                  (S.append (J.items (J.getObject "executables" (packageData p)))
+                     (J.items (J.getObject "tests" (packageData p)))));
+           ioReturn
+             (S.sortBy compareString
+                (S.nubBy eqString
+                   (S.append libPaths (S.concat nested))))
+         };
   snapshot graph =
     do {
+      let {
+        validated = packageValidated graph;
+        validatedModules = packageValidatedModules graph;
+        validatedManifests = packageValidatedManifests graph
+      };
       rows <-
         S.mapM
           (\p ->
@@ -594,16 +908,34 @@ module Package.Manifest where {
                       ioReturn ()
                     }
                else ioReturn ();
-               paths <- sourceFiles p;
+               paths <- if validated then validatedSourceFiles graph p else sourceFiles p;
                hashes <-
                  S.mapM
                    (\path ->
                       do {
                         hash <- fileDigest path;
+                        if validated
+                        then case Map.lookup compareString path validatedModules of {
+                               Just ((,) savedDigest _) ->
+                                 O.require (eqString hash savedDigest)
+                                   "package sources or manifests changed during build/test";
+                               Nothing ->
+                                 O.fatal "package sources or manifests changed during build/test"
+                             }
+                        else ioReturn ();
                         ioReturn ((,) (O.relative (packageRoot p) path) (J.str hash))
                       })
                    paths;
                manifest <- fileDigest (packagePath p);
+               if validated && S.not (isRelease p)
+               then case Map.lookup compareString (packagePath p) validatedManifests of {
+                      Just savedManifest ->
+                        O.require (eqString manifest savedManifest)
+                          "package sources or manifests changed during build/test";
+                      Nothing ->
+                        O.fatal "package sources or manifests changed during build/test"
+                    }
+               else ioReturn ();
                let {
                  row =
                    J.Object
