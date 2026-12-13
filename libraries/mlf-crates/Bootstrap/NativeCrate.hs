@@ -6,7 +6,9 @@ module Bootstrap.NativeCrate
   (Contract, nativeABI, contractIdentity, contractCrate, contractImports, contractExports,
    contractTags, contractDirectWorkers, contractDirectImports,
    DirectProviderWorker(..), DirectImportUse(..),
-   Unfolding, unfoldingRequests, tailUnfoldingRequests, collectUnfoldings,
+   Unfolding, unfoldingRequests, tailUnfoldingRequests, crateForeignKeys,
+   collectUnfoldings, collectUnfoldingsWithDepth,
+   extractUnfoldingTable, unfoldingsFromTable, allUnfoldingsFromTable,
    emitLibraryWithDirect, emitLibraryWithUnfoldings, emitLibraryFromObjects, emitLibrary,
    emitProgramFromInterfaces, emitProgramFromInterfacesWithDirect) where {
   import MLF.Primitive;
@@ -22,6 +24,7 @@ module Bootstrap.NativeCrate
   import qualified Bootstrap.Module as Modules;
   import qualified Bootstrap.OpenFragment as Open;
   import qualified Bootstrap.Separate as Separate;
+  import qualified Bootstrap.UnfoldingArtifact as UT;
   import qualified Bootstrap.Constraint as C;
   import qualified Bootstrap.X.Type as T;
   import qualified Bootstrap.X.Checked as Checked;
@@ -1041,21 +1044,25 @@ module Bootstrap.NativeCrate
       (,) ((,,) endSerial _ specDefs) rebuilt -> (,,) endSerial specDefs rebuilt
     };
   collectUnfoldings :: Set String -> A.CrateObject -> Map String Unfolding -> Map String Unfolding;
-  collectUnfoldings wanted object known = let {
+  collectUnfoldings wanted object known =
+    M.map snd (collectUnfoldingsWithDepth wanted object (M.map ((,) 0) known));
+  collectUnfoldingsWithDepth :: Set String -> A.CrateObject -> Map String ((,) Int Unfolding) -> Map String ((,) Int Unfolding);
+  collectUnfoldingsWithDepth wanted object known = let {
     iface = A.objectInterface object;
     usesBuiltin = eqString (A.crateId iface) A.builtinCrateIdentity ||
       any (\dep -> eqString (A.dependencyId dep) A.builtinCrateIdentity) (A.crateDependencies iface);
-    initialPool = M.map (\(Unfolding _ _ rhs) -> rhs) known;
-    admit singleRec exported ops params n selfType rawRhs ((,) pool found) = let {
+    initialPool = M.map (\((,) _ (Unfolding _ _ rhs)) -> rhs) known;
+    initialDepths = M.map (\((,) d _) -> d + 1) known;
+    admit singleRec exported ops params n selfType rawRhs ((,,) pool depths found) = let {
       key = X.nameHint n
-    } in if M.member compareString key found then (,) pool found else let {
+    } in if M.member compareString key found then (,,) pool depths found else let {
       rhs = lowerBuiltinPrimitives ops IS.empty rawRhs;
       erased = X.erase rhs;
       freeVars = Optimize.free erased;
       selfRecursive = S.member X.compareName n freeVars;
       isClassSelector sel = case IM.lookup (X.nameId sel) params of {
         Just pName -> case M.lookup compareString (X.nameHint pName) found of {
-          Just (Unfolding (Just UnfoldingSelector) _ _) -> isClassSelectorKey (X.nameHint pName);
+          Just ((,) _ (Unfolding (Just UnfoldingSelector) _ _)) -> isClassSelectorKey (X.nameHint pName);
           _ -> False
         };
         Nothing -> False
@@ -1068,6 +1075,11 @@ module Bootstrap.NativeCrate
       dictVal = isPureDictionary isDictVar isClassSelector key erased;
       poolAdmissible = dictVal || isPureFunction isDictVar isClassSelector erased;
       externalFree = if selfRecursive then S.delete X.compareName n freeVars else freeVars;
+      usedDepth = if S.null externalFree then 0 else
+        foldlStrict (\best v -> case IM.lookup (X.nameId v) params of {
+          Just pName -> max best (M.findWithDefault compareString 0 (X.nameHint pName) depths);
+          Nothing -> best
+        }) 0 (S.toList externalFree);
       satHof = if selfRecursive && not dictVal && singleRec && poolAdmissible &&
                   Optimize.remainingSize 48 erased >= 0
         then case selfType of {
@@ -1088,13 +1100,15 @@ module Bootstrap.NativeCrate
           else closeWithPool params pool externalFree coreTerm (if dictVal then 700 else if isJust satHof then 96 else 200)
       }
     } in case closedOpt of {
-      Nothing -> (,) pool found;
+      Nothing -> (,,) pool depths found;
       Just closed -> let {
-        poolNext = if Optimize.remainingSize 500 (X.erase closed) >= 0
-          then M.insert compareString key closed pool else pool;
+        erasedClosed = X.erase closed;
+        keepInPool = Optimize.remainingSize 500 erasedClosed >= 0;
+        poolNext = if keepInPool then M.insert compareString key closed pool else pool;
+        depthsNext = if keepInPool then M.insert compareString key usedDepth depths else depths;
         selector = not selfRecursive && S.null freeVars && Optimize.remainingSize 32 erased >= 0 &&
           isClassSelectorKey key && isDictionarySelector erased;
-        baseDict = dictVal && S.null externalFree && Optimize.remainingSize 256 (X.erase closed) >= 0;
+        baseDict = dictVal && S.null externalFree && Optimize.remainingSize 256 erasedClosed >= 0;
         siteKind = if selector then Just UnfoldingSelector
           else if baseDict then Just UnfoldingDictionary
           else if not (S.member compareString key wanted) then Nothing
@@ -1107,9 +1121,9 @@ module Bootstrap.NativeCrate
                 parts = X.lambdas (stripCoercion erased);
                 arity = length (fst parts);
                 forwarded = forwardedArguments (indexed (fst parts)) (snd parts);
-                closedHasRec = hasLetRec (X.erase closed);
-                smallClosed = Optimize.remainingSize 96 (X.erase closed) >= 0;
-                wrapperClosed = Optimize.remainingSize 128 (X.erase closed) >= 0;
+                closedHasRec = hasLetRec erasedClosed;
+                smallClosed = Optimize.remainingSize 96 erasedClosed >= 0;
+                wrapperClosed = Optimize.remainingSize 128 erasedClosed >= 0;
                 smallPure = arity >= 1 && not closedHasRec && not (hasLetRec (snd parts)) &&
                   Optimize.remainingSize 24 erased >= 0 && smallClosed;
                 wrapperModeA = arity >= 2 && closedHasRec && wrapperClosed &&
@@ -1140,8 +1154,8 @@ module Bootstrap.NativeCrate
           _ -> Nothing
         };
         foundNext = if isJust siteKind || isJust parameterKind
-          then M.insert compareString key (Unfolding siteKind parameterKind closed) found else found
-      } in (,) poolNext foundNext
+          then M.insert compareString key ((,) usedDepth (Unfolding siteKind parameterKind closed)) found else found
+      } in (,,) poolNext depthsNext foundNext
     };
     definitions exported ops params term state = case term of {
       XWithData _ body -> definitions exported ops params body state;
@@ -1175,11 +1189,125 @@ module Bootstrap.NativeCrate
       _ -> map unitFragment (A.objectFragments object)
     };
     pass state = foldlStrict (\acc ((,,,) exported ops params body) -> definitions exported ops params body acc) state fragments;
-    fixpoint remaining state = if remaining <= 0 then state else let {
-      next = pass state
-    } in if M.size (fst next) == M.size (fst state) && M.size (snd next) == M.size (snd state)
-         then next else fixpoint (remaining - 1) next
-  } in snd (fixpoint 4 ((,) initialPool known));
+    fixpoint remaining state = if remaining <= 0 then state else case state of {
+      (,,) p _ f -> let { next = pass state } in case next of {
+        (,,) pNext _ fNext ->
+          if M.size pNext == M.size p && M.size fNext == M.size f
+          then next else fixpoint (remaining - 1) next
+      }
+    }
+  } in case fixpoint 4 ((,,) initialPool initialDepths known) of {
+    (,,) _ _ found -> found
+  };
+  crateForeignKeys :: A.CrateObject -> Set String;
+  crateForeignKeys object = let {
+    stripData expr = case expr of {
+      XWithData _ inner -> inner;
+      _ -> expr
+    };
+    unitParams unit = fst (Separate.splitParameters (stripData (Separate.objectBody unit)));
+    paramList = case object of {
+      A.OpenCrateObject _ package -> concatMap (\((,) _ frag) -> Open.parameters frag) (Open.packageFragments package);
+      _ -> concatMap unitParams (A.objectFragments object)
+    }
+  } in S.fromList compareString (map (\((,) n _) -> X.nameHint n) paramList);
+  termStringBytesExceeds :: Int -> XTerm -> Bool;
+  termStringBytesExceeds limit root = let {
+    go used work = case work of {
+      [] -> False;
+      (:) expr rest -> case expr of {
+        XStringTerm s -> let { next = used + stringUtf8Length s } in
+          if next > limit then True else seq next (go next rest);
+        XAbs _ _ b -> go used ((:) b rest);
+        XApp f a -> go used ((:) f ((:) a rest));
+        XTypeAbs _ _ b -> go used ((:) b rest);
+        XTypeApp b _ -> go used ((:) b rest);
+        XLet _ r b -> go used ((:) r ((:) b rest));
+        XLetRec defs b -> go used (foldr (\((,,) _ _ r) acc -> (:) r acc) ((:) b rest) defs);
+        XCase s _ alts -> go used ((:) s (foldr (\(XAlternative _ b) acc -> (:) b acc) rest alts));
+        XWithData _ b -> go used ((:) b rest);
+        XInstantiationSpine _ rows -> go used (foldr (\((,,) _ _ op) acc -> (:) op acc) rest rows);
+        _ -> go used rest
+      }
+    }
+  } in go 0 [root];
+  extractUnfoldingTable :: UT.BudgetConfig -> String -> String -> A.CrateObject ->
+    Map String ((,) Int Unfolding) -> Either String UT.UnfoldingTable;
+  extractUnfoldingTable budget crateId ifaceDigest object known = let {
+    ownExports = S.fromList compareString (map fst (A.crateBindings (A.objectInterface object)));
+    collected = collectUnfoldingsWithDepth ownExports object known;
+    toParamKind pk = case pk of {
+      Nothing -> Nothing;
+      Just PrimitiveParameter -> Just UT.UnfPrimitiveParam;
+      Just FunctionParameter -> Just UT.UnfFunctionParam
+    };
+    toEntry ((,) key ((,) depth (Unfolding siteKind paramKind rhs))) =
+      if not (S.member compareString key ownExports) || M.member compareString key known ||
+         termStringBytesExceeds 1024 rhs
+      then Nothing
+      else let {
+        unfKindOpt = case siteKind of {
+          Just (UnfoldingForward arity mask) -> Just (UT.UnfForward arity mask);
+          Just UnfoldingSelector -> Just UT.UnfSelector;
+          Just UnfoldingDictionary -> Just UT.UnfDictionary;
+          Just (UnfoldingSmallPure arity) -> Just (UT.UnfSmallPure arity);
+          Just (UnfoldingRecursiveHof arity) -> Just (UT.UnfRecursiveHof arity (IS.singleton 0));
+          Nothing -> case paramKind of {
+            Just PrimitiveParameter -> case rhs of {
+              XPrimitive p [] -> if P.primitiveArity p > 0 then Just (UT.UnfSmallPure (P.primitiveArity p)) else Nothing;
+              _ -> Nothing
+            };
+            Just FunctionParameter -> let {
+              arity = length (fst (X.lambdas (stripCoercion (X.erase rhs))))
+            } in if arity >= 1 then Just (UT.UnfSmallPure arity) else Nothing;
+            Nothing -> Nothing
+          }
+        }
+      } in case unfKindOpt of {
+        Nothing -> Nothing;
+        Just unfKind -> case UT.admitTemplate budget key unfKind (toParamKind paramKind) depth rhs of {
+          Right entry -> Just entry;
+          Left _ -> Nothing
+        }
+      };
+    entries = mapMaybe toEntry (M.toList collected)
+  } in UT.assembleTable crateId ifaceDigest entries;
+  unfoldingsFromTable :: Set String -> UT.UnfoldingTable ->
+    Map String ((,) Int Unfolding) -> Map String ((,) Int Unfolding);
+  unfoldingsFromTable wanted table known = let {
+    addEntry acc entry = let {
+      key = UT.ueKey entry
+    } in if M.member compareString key acc then acc else let {
+      term = UT.ueTerm entry;
+      paramKind = case UT.ueParamKind entry of {
+        Nothing -> Nothing;
+        Just UT.UnfPrimitiveParam -> Just PrimitiveParameter;
+        Just UT.UnfFunctionParam -> Just FunctionParameter
+      };
+      isPrimParam = case (,) (UT.ueParamKind entry) term of {
+        (,) (Just UT.UnfPrimitiveParam) (XPrimitive _ []) -> True;
+        _ -> False
+      };
+      keepSite = case UT.ueKind entry of {
+        UT.UnfSelector -> True;
+        UT.UnfDictionary -> True;
+        _ -> S.member compareString key wanted
+      };
+      siteKind = if isPrimParam || not keepSite then Nothing else case UT.ueKind entry of {
+        UT.UnfForward arity mask -> Just (UnfoldingForward arity mask);
+        UT.UnfSelector -> Just UnfoldingSelector;
+        UT.UnfDictionary -> Just UnfoldingDictionary;
+        UT.UnfSmallPure arity -> Just (UnfoldingSmallPure arity);
+        UT.UnfRecursiveHof arity mask -> if IS.member 0 mask then Just (UnfoldingRecursiveHof arity) else Nothing
+      }
+    } in if isJust siteKind || isJust paramKind
+         then M.insert compareString key ((,) (UT.ueDepth entry) (Unfolding siteKind paramKind term)) acc
+         else acc
+  } in foldlStrict addEntry known (UT.utEntries table);
+  allUnfoldingsFromTable :: UT.UnfoldingTable ->
+    Map String ((,) Int Unfolding) -> Map String ((,) Int Unfolding);
+  allUnfoldingsFromTable table known =
+    unfoldingsFromTable (S.fromList compareString (map UT.ueKey (UT.utEntries table))) table known;
   -- A factory that will install the whole parameter needs no second alias
   -- for its call sites. A mixed program may use only the call-site proof.
   withUnfoldings templates factory protected serial bindings body = let {

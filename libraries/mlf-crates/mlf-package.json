@@ -49,7 +49,8 @@
       "Bootstrap.SourceCrate": "Bootstrap/SourceCrate.hs",
       "Bootstrap.SourceEquality": "Bootstrap/SourceEquality.hs",
       "Bootstrap.SourceInference": "Bootstrap/SourceInference.hs",
-      "Bootstrap.SourceUnit": "Bootstrap/SourceUnit.hs"
+      "Bootstrap.SourceUnit": "Bootstrap/SourceUnit.hs",
+      "Bootstrap.UnfoldingArtifact": "Bootstrap/UnfoldingArtifact.hs"
     }
   },
   "source-syntax": "shared-haskell-v1"

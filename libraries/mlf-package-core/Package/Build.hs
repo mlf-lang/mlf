@@ -1763,8 +1763,8 @@ module Package.Build where {
                      Just slot -> do {
                        scratch <- lazyScratch b slot;
                        symbol <- nativeSymbol b identity;
-                       providers <- directProvidersForMetadata b (S.map (\path -> path ++ "/unit.mlfci") dependencies);
-                       options <- libraryRequestOptions scratch symbol J.empty providers;
+                       (,) providers unfoldingTables <- nativeProvidersForMetadata b (S.map (\path -> path ++ "/unit.mlfci") dependencies);
+                       options <- libraryRequestOptions scratch symbol J.empty providers unfoldingTables;
                        ignored <- capture b work (S.concat [
                          [compiler b, "build", "--emit", "library-llvm", work ++ "/crate.spec", "-o", work ++ "/unit"],
                          options, ["--closure-report", scratch ++ "/closure.json"]]) "" (scratch ++ "/library.ll");
@@ -2270,16 +2270,22 @@ module Package.Build where {
     J.Null -> inputs;
     _ -> J.set "direct_providers_sha256" digest inputs
   };
+  withUnfoldingTablesDigest :: J.Json -> J.Json -> J.Json;
+  withUnfoldingTablesDigest digest inputs = case digest of {
+    J.Null -> inputs;
+    _ -> J.set "unfolding_tables_sha256" digest inputs
+  };
   ensureNativeLibraryUsing retained b metadata cached = do {
     loadedIface <- cachedReadInterface b metadata;
     let { depPaths = case loadedIface of {
       Right iface -> S.map Artifact.dependencyPath (Artifact.crateDependencies iface);
       Left _ -> []
     } };
-    providers <- directProvidersForMetadata b depPaths;
+    (,) providers unfoldingTables <- nativeProvidersForMetadata b depPaths;
     providersDigest <- directProvidersDigest providers;
+    unfoldingsDigest <- unfoldingTablesDigest unfoldingTables;
     baseInputs <- nativeLibraryInputs b metadata;
-    let { inputs = withDirectProvidersDigest providersDigest baseInputs };
+    let { inputs = withUnfoldingTablesDigest unfoldingsDigest (withDirectProvidersDigest providersDigest baseInputs) };
     -- An IR-only build can already have published the checked crate. Build a
     -- missing native provider on demand; an existing damaged provider still
     -- goes through ordinary checked-IR fallback during artifact admission.
@@ -2287,7 +2293,8 @@ module Package.Build where {
       key <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" inputs);
       directoryExists (cacheDirectory b ++ "/" ++ key)
     } else ioReturn False;
-    if existing then ioReturn () else buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest
+    if existing then ioReturn () else
+      buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest unfoldingTables unfoldingsDigest
   };
   directProvidersFromChoices :: [] J.Json -> J.Json;
   directProvidersFromChoices rows = let {
@@ -2317,12 +2324,28 @@ module Package.Build where {
       (,) "workers" (J.array workers)]);
     providers = S.mapMaybe provider rows
   } in if S.null providers then J.Null else J.array providers;
-  directProvidersForMetadata :: Builder -> [] String -> IO J.Json;
-  directProvidersForMetadata b paths =
-    if S.null paths || S.not (supportsNativeCrates b) then ioReturn J.Null
+  unfoldingTablesFromChoices :: [] J.Json -> J.Json;
+  unfoldingTablesFromChoices rows = let {
+    tablePin row = if S.not (eligibleNative row) || S.not (J.has "unfoldings_sha256" row) then Nothing else let {
+      cid = J.getText "crate_id" "" row;
+      objPath = J.getText "path" "" row;
+      pinned = J.getObject "pinned" row;
+      ifaceRow = S.find (\entry -> eqString (J.getText "crate_id" "" entry) cid) (J.values (J.get "interfaces" pinned))
+    } in case ifaceRow of {
+      Nothing -> Nothing;
+      Just entry -> Just ((,) cid (J.object [
+        (,) "path" (J.str (O.parent objPath ++ "/unfoldings.mlfu")),
+        (,) "sha256" (J.get "unfoldings_sha256" row),
+        (,) "interface_sha256" (J.get "sha256" entry)]))
+    };
+    entries = S.sortBy (\a b -> compareString (S.fst a) (S.fst b)) (S.mapMaybe tablePin rows)
+  } in if S.null entries then J.Null else J.Object entries;
+  nativeProvidersForMetadata :: Builder -> [] String -> IO ((,) J.Json J.Json);
+  nativeProvidersForMetadata b paths =
+    if S.null paths || S.not (supportsNativeCrates b) then ioReturn ((,) J.Null J.Null)
     else do {
       rows <- nativeChoices b J.empty paths;
-      ioReturn (directProvidersFromChoices rows)
+      ioReturn ((,) (directProvidersFromChoices rows) (unfoldingTablesFromChoices rows))
     };
   directProvidersDigest :: J.Json -> IO J.Json;
   directProvidersDigest providers = case providers of {
@@ -2332,15 +2355,31 @@ module Package.Build where {
       ioReturn (J.str digest)
     }
   };
-  libraryRequestOptions work identity closure providers = let {
+  unfoldingTablesDigest :: J.Json -> IO J.Json;
+  unfoldingTablesDigest tables = case tables of {
+    J.Null -> ioReturn J.Null;
+    J.Object [] -> ioReturn J.Null;
+    _ -> do {
+      digest <- ioBind (byteArrayFromString (J.render tables)) byteArrayDigest;
+      ioReturn (J.str digest)
+    }
+  };
+  libraryRequestOptions work identity closure providers unfoldingTables = let {
     base = J.object
       [(,) "kind" (J.str "library"), (,) "identity" (J.str identity),
-       (,) "contract" (J.str (work ++ "/contract.json")), (,) "checked_closure" closure];
-    full = case providers of { J.Null -> base; _ -> J.set "direct_providers" providers base }
+       (,) "contract" (J.str (work ++ "/contract.json")),
+       (,) "unfoldings" (J.str (work ++ "/unfoldings.mlfu")),
+       (,) "checked_closure" closure];
+    withProviders = case providers of { J.Null -> base; _ -> J.set "direct_providers" providers base };
+    full = case unfoldingTables of {
+      J.Null -> withProviders;
+      J.Object [] -> withProviders;
+      _ -> J.set "unfolding_tables" unfoldingTables withProviders
+    }
   } in nativeRequest work full;
   -- This proof lives in a fresh worker-private directory. Rebind only the
   -- root's two staging paths; every dependency path and digest stays exact.
-  retainedLibraryMatches scratch metadata inputs providersDigest = do {
+  retainedLibraryMatches scratch metadata inputs providersDigest unfoldingsDigest = do {
     report <- readProofJson (scratch ++ "/closure.json");
     ir <- fileExists (scratch ++ "/library.ll");
     contract <- fileExists (scratch ++ "/contract.json");
@@ -2353,7 +2392,8 @@ module Package.Build where {
           (J.items (J.get "checked_closure" inputs)))
       } in ioReturn (ir && contract && Host.absolutePath root &&
         J.equal expected (J.get "checked_closure" saved) &&
-        J.equal providersDigest (J.get "direct_providers_sha256" saved));
+        J.equal providersDigest (J.get "direct_providers_sha256" saved) &&
+        J.equal unfoldingsDigest (J.get "unfolding_tables_sha256" saved));
       _ -> ioReturn False
     }
   };
@@ -2364,29 +2404,37 @@ module Package.Build where {
       Right iface -> S.map Artifact.dependencyPath (Artifact.crateDependencies iface);
       Left _ -> []
     } };
-    providers <- directProvidersForMetadata b depPaths;
+    (,) providers unfoldingTables <- nativeProvidersForMetadata b depPaths;
     providersDigest <- directProvidersDigest providers;
-    buildNativeLibraryWithProviders retained b metadata (withDirectProvidersDigest providersDigest inputs)
-      providers providersDigest
+    unfoldingsDigest <- unfoldingTablesDigest unfoldingTables;
+    buildNativeLibraryWithProviders retained b metadata
+      (withUnfoldingTablesDigest unfoldingsDigest (withDirectProvidersDigest providersDigest inputs))
+      providers providersDigest unfoldingTables unfoldingsDigest
   };
-  buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest = do {
+  buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest unfoldingTables unfoldingsDigest = do {
     identity <- nativeSymbol b (J.getText "crate_id" "" inputs);
     let { validate path = do {
       checked <- Native.admitWith (cachedDigestFile b) (cachedReadJsonEither b) path inputs identity;
       ioReturn (S.either (\_ -> False) (\_ -> True) checked)
     } };
     ignored <- cachedCheckedResult b nativeLibraryKind inputs validate (\work -> do {
-      let { ir = work ++ "/library.ll"; contract = work ++ "/contract.json" };
+      let { ir = work ++ "/library.ll"; contract = work ++ "/contract.json";
+            unfoldings = work ++ "/unfoldings.mlfu" };
       let { fromFile = do {
-        options <- libraryRequestOptions work identity (J.get "checked_closure" inputs) providers;
+        options <- libraryRequestOptions work identity (J.get "checked_closure" inputs) providers unfoldingTables;
         emitted <- capture b work (S.append [compiler b, "build", "--emit", "library-llvm", metadata] options) "" ir;
         ioReturn ()
       } };
       case retained of {
         Nothing -> fromFile;
         Just scratch -> do {
-          same <- retainedLibraryMatches scratch metadata inputs providersDigest;
-          if same then do { O.move (scratch ++ "/library.ll") ir; O.move (scratch ++ "/contract.json") contract }
+          same <- retainedLibraryMatches scratch metadata inputs providersDigest unfoldingsDigest;
+          if same then do {
+            O.move (scratch ++ "/library.ll") ir;
+            O.move (scratch ++ "/contract.json") contract;
+            hasUnfoldings <- fileExists (scratch ++ "/unfoldings.mlfu");
+            if hasUnfoldings then O.move (scratch ++ "/unfoldings.mlfu") unfoldings else ioReturn ()
+          }
           else fromFile
         }
       };
@@ -2449,8 +2497,9 @@ module Package.Build where {
                              (J.equal (J.get "native.json" files) (J.str receipt) &&
                               J.equal (J.get "contract.json" files) (J.get "contract_sha256" row) &&
                               (if eligibleNative row
-                               then J.equal (J.get "unit.o" files) (J.get "sha256" row)
-                               else S.not (J.has "unit.o" files)))
+                               then J.equal (J.get "unit.o" files) (J.get "sha256" row) &&
+                                    J.equal (J.get "unfoldings.mlfu" files) (J.get "unfoldings_sha256" row)
+                               else S.not (J.has "unit.o" files) && S.not (J.has "unfoldings.mlfu" files)))
                              "cached native artifact failed validation";
                            Right row
                          })
@@ -2559,10 +2608,12 @@ module Package.Build where {
                     (Map.lookup compareString metadata baseInputsMap);
                   trans = Map.findWithDefault compareString Map.empty cid depMaps;
                   depChoices = S.mapMaybe (\((,) d _) -> Map.lookup compareString d chosenById) (Map.toList trans);
-                  providers = directProvidersFromChoices depChoices
+                  providers = directProvidersFromChoices depChoices;
+                  unfoldingTables = unfoldingTablesFromChoices depChoices
                 } in do {
                   digest <- directProvidersDigest providers;
-                  ioReturn (withDirectProvidersDigest digest baseInputs)
+                  unfoldingsDigest <- unfoldingTablesDigest unfoldingTables;
+                  ioReturn (withUnfoldingTablesDigest unfoldingsDigest (withDirectProvidersDigest digest baseInputs))
                 };
               choice <- nativeChoiceWithInputs b profile rows inputs row;
               let { nextMap = Map.insert compareString cid choice chosenById;
@@ -2594,10 +2645,17 @@ module Package.Build where {
     let { checkedPin row = case J.get "checked" (J.getObject "pinned" row) of {
             pinned@(J.Object _) -> Just ((,) (J.getText "path" "" pinned) (J.get "sha256" pinned));
             _ -> Nothing
+          };
+          tables = unfoldingTablesFromChoices rows;
+          reqBase = J.object [(,) "kind" (J.str "program"), (,) "dependencies" (J.str plan),
+            (,) "checked_unfoldings" (J.object (S.mapMaybe checkedPin rows)),
+            (,) "sha256" (J.str digest), (,) "target" (J.str target), (,) "report" (J.str report)];
+          reqFull = case tables of {
+            J.Null -> reqBase;
+            J.Object [] -> reqBase;
+            _ -> J.set "unfolding_tables" tables reqBase
           } };
-    nativeRequest work (J.object [(,) "kind" (J.str "program"), (,) "dependencies" (J.str plan),
-      (,) "checked_unfoldings" (J.object (S.mapMaybe checkedPin rows)),
-      (,) "sha256" (J.str digest), (,) "target" (J.str target), (,) "report" (J.str report)])
+    nativeRequest work reqFull
   };
   nativeChoiceKey row = J.Object (S.filter (\((,) key _) -> S.not (eqString key "contract")) (J.items row));
   -- The compile action publishes these outputs in its ordinary immutable

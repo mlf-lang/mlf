@@ -1315,6 +1315,8 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     req_data = json.loads(req_path.read_text())
     if str(prov_mlfco) not in req_data.get('checked_unfoldings', {}):
         raise ValueError('b1-app native-request.json did not pin b1-provider.mlfco in checked_unfoldings')
+    if 'b1-provider/0.1.0/library' not in req_data.get('unfolding_tables', {}):
+        raise ValueError('b1-app native-request.json did not pin b1-provider in unfolding_tables')
     if sha(published_plan) != req_data['sha256']:
         raise ValueError('b1-app published native-plan.json digest differs from native-request.json')
     base_req = {
@@ -1322,6 +1324,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
         'dependencies': str(published_plan),
         'target': str(published_target),
     }
+    legacy_base_req = {**base_req, 'unfolding_tables': {}}
     intact_report = work / 'intact.report.json'
     intact_req = work / 'intact.native-request.json'
     intact_req.write_text(json.dumps({**base_req, 'report': str(intact_report)}) + '\n')
@@ -1332,9 +1335,306 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     if not intact_res.stdout or not intact_report.exists():
         raise ValueError('b1-pinned-intact positive control failed to emit LLVM or report')
 
+    # Helper for crafting wire-format MLF-UNFOLDING-TABLE-1 payloads in tests.
+    def pack_mlfu_fields(fields):
+        return ''.join(f'{len(f)}:{f}' for f in fields)
+
+    def make_mlfu_bytes(crate_id, iface_sha, raw_entries):
+        return pack_mlfu_fields([
+            'MLF-UNFOLDING-TABLE-1',
+            crate_id,
+            iface_sha,
+            pack_mlfu_fields(raw_entries),
+        ]).encode('utf-8')
+
+    def with_rewritten_plan(tag, mutator):
+        plan_obj = json.loads((folder / 'native-plan.json').read_text())
+        mutator(plan_obj)
+        plan_path = work / f'{tag}.native-plan.json'
+        plan_bytes = (json.dumps(plan_obj) + '\n').encode('utf-8')
+        plan_path.write_bytes(plan_bytes)
+        return str(plan_path), hashlib.sha256(plan_bytes).hexdigest()
+
+    # Fail-closed .mlfu controls:
+    # (a) 1-byte tampered .mlfu fails with SHA-256 mismatch (no fallback to .mlfco).
+    # (b) Missing pinned .mlfu fails closed even with intact .mlfco in checked_unfoldings.
+    # (c) P1-1a: Swapping unfolding_tables in native-request.json (empty table or modified
+    #     constant with valid recomputed .mlfu SHA-256) against intact native-plan.json fails closed.
+    # (d) Truncated .mlfu with matching plan + request SHA-256 reaches decoder and fails framing.
+    # (e) Mismatched .mlfu header interface_sha256 with matching plan + request SHA-256 fails closed.
+    # (f) P1-1b: Cross-crate key hijack (entry key not exported by crate) fails closed.
+    # (g) P1-4: Overflowing inner frame length (9223372036854775807:), unselected nodes=0,
+    #     unselected UnfSmallPure non-rec nodes=97 (>96), and >256 deep XTypeApp chain all fail closed.
+    prov_mlfu = Path(req_data['unfolding_tables']['b1-provider/0.1.0/library']['path'])
+    prov_mlfu_orig = prov_mlfu.read_bytes()
+    prov_iface_sha = req_data['unfolding_tables']['b1-provider/0.1.0/library']['interface_sha256']
+    if not prov_mlfu_orig or len(prov_mlfu_orig) >= 65536:
+        raise ValueError(f'unexpected b1-provider unfoldings.mlfu size: {len(prov_mlfu_orig)}')
+
+    mlfu_tamper_report = work / 'mlfu-tamper.report.json'
+    mlfu_tamper_req = work / 'mlfu-tamper.native-request.json'
+    mlfu_tamper_req.write_text(json.dumps({**base_req, 'report': str(mlfu_tamper_report)}) + '\n')
+    try:
+        prov_mlfu.write_bytes(prov_mlfu_orig + b'X')
+        res = runner.run('b1-tampered-mlfu', [
+            compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+            '--native-request', mlfu_tamper_req,
+        ], status=1, expected=b'')
+        if mlfu_tamper_report.exists():
+            raise ValueError('tampered .mlfu produced a report instead of failing')
+        if b'.mlfu SHA-256 digest mismatch' not in res.stderr:
+            raise ValueError(f'tampered .mlfu did not report SHA-256 mismatch: {res.stderr!r}')
+    finally:
+        prov_mlfu.write_bytes(prov_mlfu_orig)
+
+    mlfu_missing_report = work / 'mlfu-missing.report.json'
+    mlfu_missing_req = work / 'mlfu-missing.native-request.json'
+    mlfu_missing_req.write_text(json.dumps({**base_req, 'report': str(mlfu_missing_report)}) + '\n')
+    prov_mlfu_backup = work / 'withheld-provider.mlfu'
+    prov_mlfu.rename(prov_mlfu_backup)
+    try:
+        runner.run('b1-missing-pinned-mlfu', [
+            compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+            '--native-request', mlfu_missing_req,
+        ], status=1, expected=b'')
+        if mlfu_missing_report.exists():
+            raise ValueError('missing pinned .mlfu silently fell back to .mlfco')
+    finally:
+        prov_mlfu_backup.rename(prov_mlfu)
+
+    # P1-1a: Request swaps .mlfu to a valid empty table (and valid same-header alt table)
+    # while keeping native-plan.json and its SHA-256 untouched -> must fail closed.
+    empty_mlfu = work / 'forged-empty.mlfu'
+    empty_mlfu_bytes = make_mlfu_bytes('b1-provider/0.1.0/library', prov_iface_sha, [])
+    empty_mlfu.write_bytes(empty_mlfu_bytes)
+    swap_report = work / 'mlfu-plan-swap.report.json'
+    swap_req = work / 'mlfu-plan-swap.native-request.json'
+    swap_tables = dict(base_req['unfolding_tables'])
+    swap_tables['b1-provider/0.1.0/library'] = {
+        **swap_tables['b1-provider/0.1.0/library'],
+        'path': str(empty_mlfu),
+        'sha256': hashlib.sha256(empty_mlfu_bytes).hexdigest(),
+    }
+    swap_req.write_text(json.dumps({**base_req, 'unfolding_tables': swap_tables, 'report': str(swap_report)}) + '\n')
+    res = runner.run('b1-plan-request-mlfu-swap', [
+        compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+        '--native-request', swap_req,
+    ], status=1, expected=b'')
+    if swap_report.exists() or b'differs from verified native plan' not in res.stderr:
+        raise ValueError(f'plan vs request .mlfu swap did not fail closed: {res.stderr!r}')
+
+    # Truncated .mlfu with synchronized native-plan.json + plan SHA-256 reaches .mlfu decoder.
+    trunc_mlfu = work / 'truncated.mlfu'
+    trunc_bytes = prov_mlfu_orig[:-1]
+    trunc_mlfu.write_bytes(trunc_bytes)
+    trunc_sha = hashlib.sha256(trunc_bytes).hexdigest()
+    trunc_plan_path, trunc_plan_sha = with_rewritten_plan(
+        'trunc',
+        lambda p: [
+            d['unfoldings'].update({'path': str(trunc_mlfu), 'sha256': trunc_sha})
+            for d in p['dependencies'] if d['crate_id'] == 'b1-provider/0.1.0/library'
+        ],
+    )
+    trunc_report = work / 'mlfu-trunc.report.json'
+    trunc_req = work / 'mlfu-trunc.native-request.json'
+    trunc_tables = dict(base_req['unfolding_tables'])
+    trunc_tables['b1-provider/0.1.0/library'] = {
+        **trunc_tables['b1-provider/0.1.0/library'],
+        'path': str(trunc_mlfu),
+        'sha256': trunc_sha,
+    }
+    trunc_req.write_text(json.dumps({
+        **base_req,
+        'dependencies': trunc_plan_path,
+        'sha256': trunc_plan_sha,
+        'unfolding_tables': trunc_tables,
+        'report': str(trunc_report),
+    }) + '\n')
+    res = runner.run('b1-truncated-mlfu', [
+        compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+        '--native-request', trunc_req,
+    ], status=1, expected=b'')
+    if trunc_report.exists() or b'truncated .mlfu frame payload' not in res.stderr:
+        raise ValueError(f'truncated .mlfu did not fail decoding cleanly: {res.stderr!r}')
+
+    # Mismatched .mlfu header interface_sha256 with synchronized plan + request SHA-256.
+    flipped_iface = ('1' if prov_iface_sha[0] == '0' else '0') + prov_iface_sha[1:]
+    bad_hdr_mlfu = work / 'bad-iface-hdr.mlfu'
+    bad_hdr_bytes = make_mlfu_bytes('b1-provider/0.1.0/library', flipped_iface, [])
+    bad_hdr_mlfu.write_bytes(bad_hdr_bytes)
+    bad_hdr_sha = hashlib.sha256(bad_hdr_bytes).hexdigest()
+    bad_hdr_plan_path, bad_hdr_plan_sha = with_rewritten_plan(
+        'bad-iface-hdr',
+        lambda p: [
+            d['unfoldings'].update({'path': str(bad_hdr_mlfu), 'sha256': bad_hdr_sha})
+            for d in p['dependencies'] if d['crate_id'] == 'b1-provider/0.1.0/library'
+        ],
+    )
+    bad_iface_report = work / 'mlfu-bad-iface.report.json'
+    bad_iface_req = work / 'mlfu-bad-iface.native-request.json'
+    bad_iface_tables = dict(base_req['unfolding_tables'])
+    bad_iface_tables['b1-provider/0.1.0/library'] = {
+        **bad_iface_tables['b1-provider/0.1.0/library'],
+        'path': str(bad_hdr_mlfu),
+        'sha256': bad_hdr_sha,
+    }
+    bad_iface_req.write_text(json.dumps({
+        **base_req,
+        'dependencies': bad_hdr_plan_path,
+        'sha256': bad_hdr_plan_sha,
+        'unfolding_tables': bad_iface_tables,
+        'report': str(bad_iface_report),
+    }) + '\n')
+    res = runner.run('b1-mismatched-mlfu-iface', [
+        compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+        '--native-request', bad_iface_req,
+    ], status=1, expected=b'')
+    if bad_iface_report.exists() or b'.mlfu interface SHA-256 mismatch' not in res.stderr:
+        raise ValueError(f'mismatched .mlfu header interface_sha256 did not fail closed: {res.stderr!r}')
+
+    # Helper to run a crafted .mlfu against synchronized plan + request and assert clean Either Left.
+    def check_crafted_mlfu_rejected(tag, payload_bytes, expected_err):
+        crafted_path = work / f'{tag}.mlfu'
+        crafted_path.write_bytes(payload_bytes)
+        crafted_sha = hashlib.sha256(payload_bytes).hexdigest()
+        c_plan_path, c_plan_sha = with_rewritten_plan(
+            tag,
+            lambda p: [
+                d['unfoldings'].update({'path': str(crafted_path), 'sha256': crafted_sha})
+                for d in p['dependencies'] if d['crate_id'] == 'b1-provider/0.1.0/library'
+            ],
+        )
+        c_rep = work / f'{tag}.report.json'
+        c_req = work / f'{tag}.native-request.json'
+        c_tables = dict(base_req['unfolding_tables'])
+        c_tables['b1-provider/0.1.0/library'] = {
+            **c_tables['b1-provider/0.1.0/library'],
+            'path': str(crafted_path),
+            'sha256': crafted_sha,
+        }
+        c_req.write_text(json.dumps({
+            **base_req,
+            'dependencies': c_plan_path,
+            'sha256': c_plan_sha,
+            'unfolding_tables': c_tables,
+            'report': str(c_rep),
+        }) + '\n')
+        c_res = runner.run(f'b1-{tag}', [
+            compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+            '--native-request', c_req,
+        ], status=1, expected=b'')
+        if c_rep.exists() or expected_err not in c_res.stderr:
+            raise ValueError(f'{tag} did not fail with {expected_err!r}: {c_res.stderr!r}')
+
+    # P1-1b: Foreign key not exported by b1-provider must be rejected.
+    hijack_entry = pack_mlfu_fields([
+        'Other.hijacked', pack_mlfu_fields(['pure', '1']), '', '1', '0', '0',
+        pack_mlfu_fields(['i', '1']),
+    ])
+    check_crafted_mlfu_rejected(
+        'mlfu-foreign-key-hijack',
+        make_mlfu_bytes('b1-provider/0.1.0/library', prov_iface_sha, [hijack_entry]),
+        b'not exported by crate',
+    )
+
+    # Find an exported key of b1-provider that b1-consumer does NOT import (unselected entry)
+    # and one that b1-consumer DOES import (selected entry) for P1-4 controls.
+    prov_contract = json.loads((prov_mlfu.parent / 'contract.json').read_text())
+    prov_export_keys = [e['key'] for e in prov_contract['exports']]
+    unselected_key = next((k for k in prov_export_keys if 'eqTagNonTail' in k or 'unused' in k), prov_export_keys[0])
+    selected_key = next((k for k in prov_export_keys if 'isLeq' in k), prov_export_keys[0])
+
+    # P1-4a: Overflowing inner frame length 9223372036854775807: in kindText -> clean Left (no crash).
+    overflow_entry = pack_mlfu_fields([
+        unselected_key, '9223372036854775807:', '', '1', '0', '0', pack_mlfu_fields(['i', '1']),
+    ])
+    check_crafted_mlfu_rejected(
+        'mlfu-inner-frame-overflow',
+        make_mlfu_bytes('b1-provider/0.1.0/library', prov_iface_sha, [overflow_entry]),
+        b'malformed .mlfu frame length header',
+    )
+
+    # P1-4b: Unselected entry claiming nodes=0 -> rejected before skipping body.
+    zero_nodes_entry = pack_mlfu_fields([
+        unselected_key, pack_mlfu_fields(['pure', '1']), '', '0', '0', '0', pack_mlfu_fields(['i', '1']),
+    ])
+    check_crafted_mlfu_rejected(
+        'mlfu-unselected-zero-nodes',
+        make_mlfu_bytes('b1-provider/0.1.0/library', prov_iface_sha, [zero_nodes_entry]),
+        b'invalid unfolding node count',
+    )
+
+    # P1-4c: Unselected UnfSmallPure non-rec entry claiming nodes=97 (> bcMaxNonRecNodes 96) -> rejected.
+    over_nonrec_entry = pack_mlfu_fields([
+        unselected_key, pack_mlfu_fields(['pure', '1']), '', '97', '0', '0', pack_mlfu_fields(['i', '1']),
+    ])
+    check_crafted_mlfu_rejected(
+        'mlfu-unselected-over-nonrec',
+        make_mlfu_bytes('b1-provider/0.1.0/library', prov_iface_sha, [over_nonrec_entry]),
+        b'invalid unfolding node count',
+    )
+
+    # P1-4d: Adversarial >256 nested XTypeApp syntax chain on selected key -> bounded depth Left.
+    deep_term = pack_mlfu_fields(['i', '1'])
+    refl_comp = pack_mlfu_fields(['r'])
+    for _ in range(260):
+        deep_term = pack_mlfu_fields(['A', deep_term, refl_comp])
+    deep_entry = pack_mlfu_fields([
+        selected_key, pack_mlfu_fields(['pure', '1']), '', '1', '0', '0', deep_term,
+    ])
+    check_crafted_mlfu_rejected(
+        'mlfu-deep-syntax-nest',
+        make_mlfu_bytes('b1-provider/0.1.0/library', prov_iface_sha, [deep_entry]),
+        b'syntax nesting depth exceeds limit',
+    )
+
+    # R2 P1-2: Missing unit.o with intact non-empty unfolding_tables + pinned checked fallback
+    # must still fall back lazily to checked IR (never abort early), while missing unit.o with
+    # NO checked fallback in the plan must fail closed.
+    prov_obj = Path(prov_mlfu.parent / 'unit.o')
+    prov_obj_backup = work / 'withheld-provider-unit.o'
+    prov_obj.rename(prov_obj_backup)
+    try:
+        fb_rep = work / 'mlfu-obj-fallback.report.json'
+        fb_req = work / 'mlfu-obj-fallback.native-request.json'
+        fb_req.write_text(json.dumps({**base_req, 'report': str(fb_rep)}) + '\n')
+        fb_res = runner.run('b1-mlfu-missing-obj-checked-fallback', [
+            compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+            '--native-request', fb_req,
+        ])
+        if not fb_res.stdout or not fb_rep.exists():
+            raise ValueError('missing unit.o with non-empty unfolding_tables failed to fall back to checked IR')
+        fb_modes = {r['dependency']: r['mode'] for r in json.loads(fb_rep.read_text())['dependency_modes']}
+        if fb_modes.get('b1-provider/0.1.0/library') != 'ir':
+            raise ValueError(f'expected b1-provider to fall back to ir when unit.o is missing: {fb_modes}')
+
+        no_chk_plan_path, no_chk_plan_sha = with_rewritten_plan(
+            'no-checked-fallback',
+            lambda p: [
+                d.pop('checked', None)
+                for d in p['dependencies'] if d['crate_id'] == 'b1-provider/0.1.0/library'
+            ],
+        )
+        no_chk_rep = work / 'mlfu-obj-no-checked.report.json'
+        no_chk_req = work / 'mlfu-obj-no-checked.native-request.json'
+        no_chk_req.write_text(json.dumps({
+            **base_req,
+            'dependencies': no_chk_plan_path,
+            'sha256': no_chk_plan_sha,
+            'report': str(no_chk_rep),
+        }) + '\n')
+        no_chk_res = runner.run('b1-mlfu-missing-obj-no-checked', [
+            compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+            '--native-request', no_chk_req,
+        ], status=1, expected=b'')
+        if no_chk_rep.exists() or b'no checked fallback is pinned' not in no_chk_res.stderr:
+            raise ValueError(f'missing unit.o without checked fallback did not fail closed: {no_chk_res.stderr!r}')
+    finally:
+        prov_obj_backup.rename(prov_obj)
+
     tamper_report = work / 'tamper.report.json'
     tamper_req = work / 'tamper.native-request.json'
-    tamper_req.write_text(json.dumps({**base_req, 'report': str(tamper_report)}) + '\n')
+    tamper_req.write_text(json.dumps({**legacy_base_req, 'report': str(tamper_report)}) + '\n')
     original_bytes = prov_mlfco.read_bytes()
     try:
         prov_mlfco.write_bytes(original_bytes + b'X')
@@ -1442,13 +1742,25 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     if absent_modes != present_modes:
         raise ValueError(f'unused-builtin modes diverged: {absent_modes} vs {present_modes}')
 
-    # Short-symbol positive control: removing only d5-one's unfolding pin from
-    # checked_unfoldings keeps identical dependency modes while changing the
-    # emitted LLVM SHA-256, proving small providers actually unfold.
+    # Short-symbol positive controls:
+    # 1) Legacy .mlfco-only mode (unfolding_tables: {}): switching ONLY d5-one's
+    #    .mlfco pin changes LLVM SHA-256 while keeping identical dependency modes.
+    # 2) Companion .mlfu mode (default): also unfolds cleanly vs unpinned.
     u_mlfco = Path(next(row['metadata'] for row in u_rep['crates']
                         if row['crate'] == 'd5-one/0.1.0/library')).with_suffix('.mlfco')
     if str(u_mlfco) not in u_base_req.get('checked_unfoldings', {}):
         raise ValueError(f'expected d5-one pin in checked_unfoldings: {u_base_req.get("checked_unfoldings")}')
+    u_legacy_pinned_rep = unused_work / 'legacy-pinned.report.json'
+    u_legacy_pinned_req = unused_work / 'legacy-pinned.request.json'
+    u_legacy_pinned_req.write_text(json.dumps({
+        **u_base_req,
+        'unfolding_tables': {},
+        'report': str(u_legacy_pinned_rep),
+    }) + '\n')
+    u_legacy_pinned_res = runner.run('b1-short-provider-legacy-pinned', [
+        compiler, 'build', '--emit', 'llvm', '--interface', u_iface,
+        '--native-request', u_legacy_pinned_req,
+    ])
     u_unpinned_rep = unused_work / 'unpinned.report.json'
     u_unpinned_req = unused_work / 'unpinned.request.json'
     u_unpinned_req.write_text(json.dumps({
@@ -1456,27 +1768,37 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
         'checked_unfoldings': {
             k: v for k, v in u_base_req['checked_unfoldings'].items() if k != str(u_mlfco)
         },
+        'unfolding_tables': {},
         'report': str(u_unpinned_rep),
     }) + '\n')
     u_unpinned_res = runner.run('b1-short-provider-unpinned', [
         compiler, 'build', '--emit', 'llvm', '--interface', u_iface,
         '--native-request', u_unpinned_req,
     ])
-    if not u_unpinned_rep.exists():
-        raise ValueError('short-provider unpinned run did not write report')
+    if not u_unpinned_rep.exists() or not u_legacy_pinned_rep.exists():
+        raise ValueError('short-provider control run did not write report')
+    u_legacy_pinned_modes = {
+        r['dependency']: r['mode'] for r in json.loads(u_legacy_pinned_rep.read_text())['dependency_modes']
+    }
+    if u_legacy_pinned_modes != present_modes:
+        raise ValueError(f'short-provider legacy-pinned modes diverged: {u_legacy_pinned_modes} vs {present_modes}')
     u_unpinned_modes = {
         r['dependency']: r['mode'] for r in json.loads(u_unpinned_rep.read_text())['dependency_modes']
     }
     if u_unpinned_modes != present_modes:
         raise ValueError(f'short-provider unpinned modes diverged: {u_unpinned_modes} vs {present_modes}')
     present_sha = hashlib.sha256(present_res.stdout).hexdigest()
+    u_legacy_pinned_sha = hashlib.sha256(u_legacy_pinned_res.stdout).hexdigest()
     u_unpinned_sha = hashlib.sha256(u_unpinned_res.stdout).hexdigest()
+    if u_legacy_pinned_sha == u_unpinned_sha:
+        raise ValueError(f'short-symbol provider did not unfold via legacy .mlfco (identical SHA {u_unpinned_sha})')
     if present_sha == u_unpinned_sha:
-        raise ValueError(f'short-symbol provider did not unfold when pinned (identical LLVM SHA {present_sha})')
+        raise ValueError(f'short-symbol provider did not unfold via .mlfu (identical LLVM SHA {present_sha})')
 
-    # Pre-decode symbol-size guard: an unused large ASCII string literal in a
-    # pinned provider .mlfco must not trigger quadratic string escaping during
-    # optional non-tail unfolding, while SHA-256 verification still fails closed.
+    # Pre-decode symbol-size guard + exact 1024/1025 UTF-8 byte boundary control (ASCII & multi-byte):
+    # - keep1024 (1024 ASCII B) and keepUtf8 (512 x 2-byte 'é' = 1024 UTF-8 B) MUST enter .mlfu.
+    # - drop1025 (1025 ASCII B) and dropUtf8 (512 x 'é' + 'a' = 1025 UTF-8 B, only 513 chars!) MUST NOT.
+    # - banner (65536 B) tests the legacy 8192 B .mlfco symbol guard vs compact .mlfu.
     pad_work = work / 'padded-provider'
     pad_work.mkdir()
     pad_one = pad_work / 'pad-one'
@@ -1485,7 +1807,14 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
         format=1, name='pad-one', version='0.1.0', library={'modules': {'One': 'One.emlf'}},
     )) + '\n')
     (pad_one / 'One.emlf').write_text(
-        'module One (bump, banner) where\nbump x = addInt x 1\nbanner = "' + 'a' * 65536 + '"\n')
+        'module One (bump, keep1024, drop1025, keepUtf8, dropUtf8, banner) where\n'
+        'bump x = addInt x 1\n'
+        'keep1024 _ = "' + 'k' * 1024 + '"\n'
+        'drop1025 _ = "' + 'd' * 1025 + '"\n'
+        'keepUtf8 _ = "' + '\u00e9' * 512 + '"\n'
+        'dropUtf8 _ = "' + '\u00e9' * 512 + 'a"\n'
+        'banner = "' + 'a' * 65536 + '"\n',
+        encoding='utf-8')
     pad_main = pad_work / 'pad-main'
     pad_main.mkdir()
     pad_manifest = pad_main / 'mlf-package.json'
@@ -1520,13 +1849,34 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     if str(p_mlfco) not in p_base_req.get('checked_unfoldings', {}):
         raise ValueError(f'expected pad-one pin in checked_unfoldings: {p_base_req.get("checked_unfoldings")}')
 
-    # Long-symbol negative control: with a 65536 B unused literal (> 8192 B
-    # symbol guard) inside a < 512 KiB .mlfco, removing only pad-one's pin must
-    # emit bit-identical LLVM (same SHA-256), proving optional unfolding skipped
-    # decoding the padded provider.
+    # Companion .mlfu vs legacy .mlfco symbol-size guard:
+    # 1) With companion unfolding_tables (default), pad-one's compact .mlfu excludes
+    #    the unused 65536 B string literal, so bump DOES unfold safely.
+    # 2) In legacy .mlfco-only mode (unfolding_tables: {}), the 8192 B symbol guard
+    #    skips decoding pad-one.mlfco (identical LLVM to unpinned), while SHA-256
+    #    verification still fails closed.
+    p_mlfu = Path(p_base_req['unfolding_tables']['pad-one/0.1.0/library']['path'])
+    p_mlfu_text = p_mlfu.read_text(encoding='utf-8')
+    if p_mlfu.stat().st_size >= 8192:
+        raise ValueError(f'pad-one unfoldings.mlfu leaked unused literal ({p_mlfu.stat().st_size} B)')
+    if ('keep1024' not in p_mlfu_text or 'drop1025' in p_mlfu_text or
+            'keepUtf8' not in p_mlfu_text or 'dropUtf8' in p_mlfu_text):
+        raise ValueError(
+            f'pad-one .mlfu violated exact 1024/1025 UTF-8 byte boundary (size={len(p_mlfu_text)})')
+    p_mlfu_rep = pad_work / 'mlfu.report.json'
+    p_mlfu_req = pad_work / 'mlfu.request.json'
+    p_mlfu_req.write_text(json.dumps({**p_base_req, 'report': str(p_mlfu_rep)}) + '\n')
+    p_mlfu_res = runner.run('b1-padded-provider-mlfu', [
+        compiler, 'build', '--emit', 'llvm', '--interface', p_iface,
+        '--native-request', p_mlfu_req,
+    ])
+    if not p_mlfu_rep.exists():
+        raise ValueError('padded-provider .mlfu run did not write report')
+
+    p_legacy_base = {**p_base_req, 'unfolding_tables': {}}
     p_pinned_rep = pad_work / 'pinned.report.json'
     p_pinned_req = pad_work / 'pinned.request.json'
-    p_pinned_req.write_text(json.dumps({**p_base_req, 'report': str(p_pinned_rep)}) + '\n')
+    p_pinned_req.write_text(json.dumps({**p_legacy_base, 'report': str(p_pinned_rep)}) + '\n')
     p_pinned_res = runner.run('b1-padded-provider-pinned', [
         compiler, 'build', '--emit', 'llvm', '--interface', p_iface,
         '--native-request', p_pinned_req,
@@ -1542,7 +1892,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     p_unpinned_rep = pad_work / 'unpinned.report.json'
     p_unpinned_req = pad_work / 'unpinned.request.json'
     p_unpinned_req.write_text(json.dumps({
-        **p_base_req,
+        **p_legacy_base,
         'checked_unfoldings': {
             k: v for k, v in p_base_req['checked_unfoldings'].items() if k != str(p_mlfco)
         },
@@ -1559,16 +1909,20 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     }
     if p_unpinned_modes != p_pinned_modes:
         raise ValueError(f'padded-provider unpinned modes diverged: {p_unpinned_modes} vs {p_pinned_modes}')
+    p_mlfu_sha = hashlib.sha256(p_mlfu_res.stdout).hexdigest()
     p_pinned_sha = hashlib.sha256(p_pinned_res.stdout).hexdigest()
     p_unpinned_sha = hashlib.sha256(p_unpinned_res.stdout).hexdigest()
+    if p_mlfu_sha == p_unpinned_sha:
+        raise ValueError(
+            f'padded provider did not unfold via compact .mlfu (identical LLVM SHA {p_mlfu_sha})')
     if p_pinned_sha != p_unpinned_sha or p_pinned_res.stdout != p_unpinned_res.stdout:
         raise ValueError(
-            f'long-symbol provider unexpectedly unfolded when pinned '
+            f'long-symbol provider unexpectedly unfolded in legacy .mlfco mode '
             f'(pinned LLVM SHA {p_pinned_sha} != unpinned SHA {p_unpinned_sha})')
 
     p_tamper_rep = pad_work / 'tamper.report.json'
     p_tamper_req = pad_work / 'tamper.request.json'
-    p_tamper_req.write_text(json.dumps({**p_base_req, 'report': str(p_tamper_rep)}) + '\n')
+    p_tamper_req.write_text(json.dumps({**p_legacy_base, 'report': str(p_tamper_rep)}) + '\n')
     try:
         p_mlfco.write_bytes(p_orig + b'X')
         p_res = runner.run('b1-padded-provider-tampered', [
@@ -1579,6 +1933,288 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
             raise ValueError(f'tampered padded provider did not fail SHA check: {p_res.stderr!r}')
     finally:
         p_mlfco.write_bytes(p_orig)
+
+    # Large-crate >524,288 B .mlfco wall breakthrough via compact .mlfu:
+    # A provider whose .mlfco exceeds 524,288 B still emits a tiny .mlfu and
+    # unfolds its small exported helper across the legacy 524 KiB wall.
+    big_work = work / 'over512k-provider'
+    big_work.mkdir()
+    big_one = big_work / 'big-one'
+    big_one.mkdir()
+    (big_one / 'mlf-package.json').write_text(json.dumps(dict(
+        format=1, name='big-one', version='0.1.0', library={'modules': {'BigOne': 'BigOne.emlf'}},
+    )) + '\n')
+    big_lines = ['module BigOne (bump) where', 'bump x = addInt x 1']
+    for idx in range(96):
+        big_lines.append(f'pad{idx} = "{idx:03d}' + chr(65 + (idx % 26)) * 6000 + '"')
+    (big_one / 'BigOne.emlf').write_text('\n'.join(big_lines) + '\n')
+    big_main = big_work / 'big-main'
+    big_main.mkdir()
+    big_manifest = big_main / 'mlf-package.json'
+    big_manifest.write_text(json.dumps(dict(
+        format=1, name='big-main', version='0.1.0',
+        executables={'big-main': {'main': 'Main.emlf'}},
+        dependencies={'big-one': {'path': '../big-one'}},
+    )) + '\n')
+    (big_main / 'Main.emlf').write_text('module Main where\nimport BigOne (bump)\nmain = printInt (bump 41)\n')
+    big_bdir = big_work / 'build'
+    big_cdir = big_work / 'cache'
+    runner.run('b1-over512k-build', [
+        manager, '--manifest', big_manifest, '--compiler', compiler, '--clang', clang,
+        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--build-dir', big_bdir, '--cache-dir', big_cdir, '--jobs', '1', 'build',
+    ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=180)
+    runner.run('b1-over512k-execute', [big_bdir / 'bin/big-main'], expected=b'42\n')
+    big_rep = json.loads((big_bdir / 'build-report.json').read_text())
+    big_folder = Path(big_rep['codegen'][0]['query_report']).parent
+    big_iface = Path(next(row['metadata'] for row in big_rep['crates'] if row['crate'].endswith('/target-big-main')))
+    big_mlfco = Path(next(row['metadata'] for row in big_rep['crates']
+                          if row['crate'] == 'big-one/0.1.0/library')).with_suffix('.mlfco')
+    big_req_data = json.loads((big_folder / 'native-request.json').read_text())
+    big_mlfco_size = big_mlfco.stat().st_size
+    if big_mlfco_size <= 524288:
+        raise ValueError(f'expected >524,288 B .mlfco for big-one, got {big_mlfco_size} B')
+    big_mlfu = Path(big_req_data['unfolding_tables']['big-one/0.1.0/library']['path'])
+    if big_mlfu.stat().st_size >= 8192:
+        raise ValueError(f'big-one unfoldings.mlfu was not compact ({big_mlfu.stat().st_size} B)')
+    big_base_req = {
+        **big_req_data,
+        'dependencies': str(big_folder / 'native-plan.json'),
+        'target': str(big_folder / 'native-target.json'),
+    }
+    big_mlfu_rep = big_work / 'mlfu.report.json'
+    big_mlfu_req = big_work / 'mlfu.request.json'
+    big_mlfu_req.write_text(json.dumps({**big_base_req, 'report': str(big_mlfu_rep)}) + '\n')
+    big_mlfu_res = runner.run('b1-over512k-mlfu', [
+        compiler, 'build', '--emit', 'llvm', '--interface', big_iface,
+        '--native-request', big_mlfu_req,
+    ])
+    big_legacy_rep = big_work / 'legacy.report.json'
+    big_legacy_req = big_work / 'legacy.request.json'
+    big_legacy_req.write_text(json.dumps({
+        **big_base_req, 'unfolding_tables': {}, 'report': str(big_legacy_rep),
+    }) + '\n')
+    big_legacy_res = runner.run('b1-over512k-legacy', [
+        compiler, 'build', '--emit', 'llvm', '--interface', big_iface,
+        '--native-request', big_legacy_req,
+    ])
+    if hashlib.sha256(big_mlfu_res.stdout).hexdigest() == hashlib.sha256(big_legacy_res.stdout).hexdigest():
+        raise ValueError('over-512KiB provider did not unfold via companion .mlfu across the 524,288 B wall')
+
+    # P1-3, R2 P1-1, R2 P2-1 & R2 P2-2 controls:
+    # 1) Mixed .mlfu (depth=1 entry in dep mix-b) + legacy .mlfco in BOTH actual lexicographic
+    #    dependency orders:
+    #    - mix-d-bc depends on mix-b (.mlfu, depth=1) and mix-c (legacy .mlfco): mix-b < mix-c
+    #    - mix-d-cb depends on mix-a0 (legacy .mlfco) and mix-b (.mlfu, depth=1): mix-a0 < mix-b
+    #    Both must preserve mix-b's depth=1 (verified directly in .mlfu metadata), filter out
+    #    depth=2 wrapD, and emit identical depth=1 useC.
+    # 2) R2 P1-1: Producer/decoder symmetry on exact maxDecodeDepth = 256 syntax height:
+    #    - id256 (XAbs with 254 nested Box wrappers around Int -> total height 256) enters .mlfu
+    #      and round-trips through consumer decoding cleanly;
+    #    - id257 (255 nested Box wrappers -> total height 257) is pre-filtered by producer
+    #      admitTemplate while normal sibling bump remains in .mlfu.
+    # 3) R2 P2-2: Library request whose unfoldings output path collides with contract,
+    #    contract.new, root .mlfci, or root .mlfco fails closed without altering root .mlfco.
+    def unpack_mlfu(raw_text):
+        out, pos, n = [], 0, len(raw_text)
+        while pos < n:
+            colon = raw_text.index(':', pos)
+            ln = int(raw_text[pos:colon])
+            out.append(raw_text[colon + 1:colon + 1 + ln])
+            pos = colon + 1 + ln
+        return out
+
+    mix_work = work / 'mixed-depth-order'
+    mix_work.mkdir()
+    for pkg_name, deps, mod_name, src_text in [
+        ('mix-a', {}, 'MixA', 'module MixA (baseVal) where\nbaseVal x = addInt x 1\n'),
+        ('mix-a0', {}, 'MixLegacy', 'module MixLegacy (helperC) where\nhelperC x = addInt x 3\n'),
+        ('mix-b', {'mix-a': {'path': '../mix-a'}}, 'MixB',
+         'module MixB (wrapB) where\nimport MixA (baseVal)\nwrapB x = addInt (baseVal x) 2\n'),
+        ('mix-c', {}, 'MixLegacy', 'module MixLegacy (helperC) where\nhelperC x = addInt x 3\n'),
+        ('mix-d-bc', {'mix-b': {'path': '../mix-b'}, 'mix-c': {'path': '../mix-c'}}, 'MixD',
+         'module MixD (wrapD, useC) where\nimport MixB (wrapB)\nimport MixLegacy (helperC)\n'
+         'wrapD x = addInt (wrapB x) 4\nuseC x = addInt (helperC x) 5\n'),
+        ('mix-d-cb', {'mix-a0': {'path': '../mix-a0'}, 'mix-b': {'path': '../mix-b'}}, 'MixD',
+         'module MixD (wrapD, useC) where\nimport MixLegacy (helperC)\nimport MixB (wrapB)\n'
+         'wrapD x = addInt (wrapB x) 4\nuseC x = addInt (helperC x) 5\n'),
+    ]:
+        pdir = mix_work / pkg_name
+        pdir.mkdir()
+        (pdir / 'mlf-package.json').write_text(json.dumps(dict(
+            format=1, name=pkg_name, version='0.1.0',
+            library={'modules': {mod_name: f'{mod_name}.emlf'}},
+            **({'dependencies': deps} if deps else {}),
+        )) + '\n')
+        (pdir / f'{mod_name}.emlf').write_text(src_text)
+
+    mix_bdir = mix_work / 'build'
+    mix_cdir = mix_work / 'cache'
+    emitted_d_mlfu = {}
+    for d_pkg, legacy_dep, expect_b_before_legacy in [
+        ('mix-d-bc', 'mix-c/0.1.0/library', True),
+        ('mix-d-cb', 'mix-a0/0.1.0/library', False),
+    ]:
+        d_bdir = mix_bdir / d_pkg
+        runner.run(f'b1-{d_pkg}-build', [
+            manager, '--manifest', mix_work / d_pkg / 'mlf-package.json',
+            '--compiler', compiler, '--clang', clang, '--gc-prefix', gc,
+            '--runtime', root / 'runtime/mlf_runtime.c',
+            '--build-dir', d_bdir, '--cache-dir', mix_cdir, '--jobs', '1', 'build',
+        ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=180)
+        d_rep = json.loads((d_bdir / 'build-report.json').read_text())
+        # Verify the actual sorted crate order genuinely puts mix-b before/after legacy_dep.
+        dep_order = [row['crate'] for row in d_rep['crates']
+                     if row['crate'] in ('mix-b/0.1.0/library', legacy_dep)]
+        expected_order = (['mix-b/0.1.0/library', legacy_dep] if expect_b_before_legacy
+                          else [legacy_dep, 'mix-b/0.1.0/library'])
+        if dep_order != expected_order:
+            raise ValueError(f'{d_pkg}: expected dependency order {expected_order}, got {dep_order}')
+        d_iface = Path(next(row['metadata'] for row in d_rep['crates'] if row['crate'] == f'{d_pkg}/0.1.0/library'))
+        b_iface = Path(next(row['metadata'] for row in d_rep['crates'] if row['crate'] == 'mix-b/0.1.0/library'))
+        c_iface = Path(next(row['metadata'] for row in d_rep['crates'] if row['crate'] == legacy_dep))
+        c_mlfco = c_iface.with_suffix('.mlfco')
+        b_mlfus = [p for p in mix_cdir.rglob('unfoldings.mlfu')
+                   if (p.parent / 'contract.json').exists()
+                   and json.loads((p.parent / 'contract.json').read_text()).get('crate_id') == 'mix-b/0.1.0/library']
+        if not b_mlfus:
+            raise ValueError('expected mix-b unfoldings.mlfu in cache')
+        b_mlfu = b_mlfus[0]
+        b_entries = {row[0]: row[1:] for row in (unpack_mlfu(e)[:6] for e in unpack_mlfu(unpack_mlfu(b_mlfu.read_text())[3]))}
+        b_wrap_keys = [k for k in b_entries if 'wrapB' in k]
+        if len(b_wrap_keys) != 1 or b_entries[b_wrap_keys[0]][4] != '1':
+            raise ValueError(f'expected wrapB at exact depth=1 in mix-b unfoldings.mlfu, got {b_entries}')
+        # Re-emit library-llvm for D with B via .mlfu (depth=1) and legacy_dep via .mlfco (omitted from unfolding_tables).
+        d_out_mlfu = mix_work / f'{d_pkg}.mixed.mlfu'
+        d_out_contract = mix_work / f'{d_pkg}.mixed.contract.json'
+        d_lib_req = mix_work / f'{d_pkg}.mixed.request.json'
+        d_lib_req.write_text(json.dumps({
+            'format': 'mlf-native-request-v1',
+            'kind': 'library',
+            'identity': '0' * 64,
+            'contract': str(d_out_contract),
+            'unfoldings': str(d_out_mlfu),
+            'checked_closure': {
+                str(d_iface): hashlib.sha256(d_iface.read_bytes()).hexdigest(),
+                str(b_iface): hashlib.sha256(b_iface.read_bytes()).hexdigest(),
+                str(c_iface): hashlib.sha256(c_iface.read_bytes()).hexdigest(),
+                str(c_mlfco): hashlib.sha256(c_mlfco.read_bytes()).hexdigest(),
+            },
+            'unfolding_tables': {
+                'mix-b/0.1.0/library': {
+                    'path': str(b_mlfu),
+                    'sha256': hashlib.sha256(b_mlfu.read_bytes()).hexdigest(),
+                    'interface_sha256': hashlib.sha256(b_iface.read_bytes()).hexdigest(),
+                },
+            },
+        }) + '\n')
+        runner.run(f'b1-{d_pkg}-mixed-emit', [
+            compiler, 'build', '--emit', 'library-llvm', d_iface,
+            '--native-request', d_lib_req,
+        ])
+        d_outer = unpack_mlfu(d_out_mlfu.read_text())
+        d_entries = [unpack_mlfu(e)[:6] for e in unpack_mlfu(d_outer[3])]
+        encoded_pkg = d_pkg.replace('-', 'z2dz')
+        d_by_key = {row[0].replace(encoded_pkg, 'MIX_D'): row[1:] for row in d_entries}
+        if any('wrapD' in k for k in d_by_key):
+            raise ValueError(f'{d_pkg}: depth-2 export wrapD leaked past depth=1 budget after legacy .mlfco load: {d_by_key}')
+        use_c_keys = [k for k in d_by_key if 'useC' in k]
+        if len(use_c_keys) != 1 or d_by_key[use_c_keys[0]][4] != '1':
+            raise ValueError(f'{d_pkg}: expected depth-1 export useC in mixed .mlfu output, got {d_by_key}')
+        emitted_d_mlfu[d_pkg] = (d_by_key, d_iface, d_out_contract)
+
+    # Both actual dependency load orders (mix-b<mix-c and mix-a0<mix-b) must match identically.
+    if emitted_d_mlfu['mix-d-bc'][0] != emitted_d_mlfu['mix-d-cb'][0]:
+        raise ValueError(
+            f'mixed .mlfu + legacy .mlfco emission differed between load orders: '
+            f'{emitted_d_mlfu["mix-d-bc"][0]} vs {emitted_d_mlfu["mix-d-cb"][0]}')
+
+    # R2 P2-2: unfoldings colliding with contract, contract.new, root .mlfci, or root .mlfco fails closed.
+    _, d_bc_iface, d_bc_contract = emitted_d_mlfu['mix-d-bc']
+    d_bc_mlfco = d_bc_iface.with_suffix('.mlfco')
+    d_bc_mlfco_sha_before = hashlib.sha256(d_bc_mlfco.read_bytes()).hexdigest()
+    for col_tag, col_target in [
+        ('collide-contract', d_bc_contract),
+        ('collide-contract-new', Path(str(d_bc_contract) + '.new')),
+        ('collide-iface', d_bc_iface),
+        ('collide-mlfco', d_bc_mlfco),
+    ]:
+        col_req = mix_work / f'{col_tag}.request.json'
+        col_req.write_text(json.dumps({
+            'format': 'mlf-native-request-v1',
+            'kind': 'library',
+            'identity': '0' * 64,
+            'contract': str(d_bc_contract),
+            'unfoldings': str(col_target),
+            'checked_closure': {},
+            'unfolding_tables': {},
+        }) + '\n')
+        col_res = runner.run(f'b1-{col_tag}', [
+            compiler, 'build', '--emit', 'library-llvm', d_bc_iface,
+            '--native-request', col_req,
+        ], status=1, expected=b'')
+        if b'collides with interface, object or contract path' not in col_res.stderr:
+            raise ValueError(f'{col_tag} did not reject colliding unfoldings output path: {col_res.stderr!r}')
+    if hashlib.sha256(d_bc_mlfco.read_bytes()).hexdigest() != d_bc_mlfco_sha_before:
+        raise ValueError('colliding unfoldings request modified root .mlfco')
+
+    # R2 P1-1: Exact 256 / 257 syntax nesting height symmetry between producer admitTemplate and decoder.
+    # A right-associative arrow chain of k arrows has XType height k + 1; wrapping it as the
+    # parameter type of a closed 2-erased-node lambda `\_ -> 1` yields total XTerm+XType height k + 2.
+    # - k = 254 -> total height 256: MUST enter .mlfu and round-trip through consumer decoding;
+    # - k = 255 -> total height 257: MUST be filtered out by producer admitTemplate while siblings remain.
+    depth_work = work / 'decode-depth-symmetry'
+    depth_work.mkdir()
+    depth_lib = depth_work / 'depth-lib'
+    depth_lib.mkdir()
+    def arrow_chain_type(arrows):
+        return ' -> '.join(['Int'] * (arrows + 1))
+    (depth_lib / 'mlf-package.json').write_text(json.dumps(dict(
+        format=1, name='depth-lib', version='0.1.0', library={'modules': {'DepthLib': 'DepthLib.emlf'}},
+    )) + '\n')
+    (depth_lib / 'DepthLib.emlf').write_text(
+        'module DepthLib (bump, id256, id257) where\n'
+        'bump x = addInt x 1\n'
+        f'id256 :: ({arrow_chain_type(254)}) -> Int\n'
+        'id256 _ = 1\n'
+        f'id257 :: ({arrow_chain_type(255)}) -> Int\n'
+        'id257 _ = 2\n'
+    )
+    depth_main = depth_work / 'depth-main'
+    depth_main.mkdir()
+    depth_manifest = depth_main / 'mlf-package.json'
+    depth_manifest.write_text(json.dumps(dict(
+        format=1, name='depth-main', version='0.1.0',
+        executables={'depth-main': {'main': 'Main.emlf'}},
+        dependencies={'depth-lib': {'path': '../depth-lib'}},
+    )) + '\n')
+    (depth_main / 'Main.emlf').write_text(
+        'module Main where\n'
+        'import DepthLib (bump, id256, id257)\n'
+        'keep256 f = f\n'
+        'keep257 f = f\n'
+        'main = seq (keep256 id256) (seq (keep257 id257) (printInt (bump 41)))\n'
+    )
+    depth_bdir = depth_work / 'build'
+    depth_cdir = depth_work / 'cache'
+    runner.run('b1-depth-symmetry-build', [
+        manager, '--manifest', depth_manifest, '--compiler', compiler, '--clang', clang,
+        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--build-dir', depth_bdir, '--cache-dir', depth_cdir, '--jobs', '1', 'build',
+    ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=180)
+    runner.run('b1-depth-symmetry-execute', [depth_bdir / 'bin/depth-main'], expected=b'42\n')
+    depth_mlfus = [p for p in depth_cdir.rglob('unfoldings.mlfu')
+                   if (p.parent / 'contract.json').exists()
+                   and json.loads((p.parent / 'contract.json').read_text()).get('crate_id') == 'depth-lib/0.1.0/library']
+    if not depth_mlfus:
+        raise ValueError('expected depth-lib unfoldings.mlfu in cache')
+    depth_keys = [unpack_mlfu(e)[0] for e in unpack_mlfu(unpack_mlfu(depth_mlfus[0].read_text())[3])]
+    if not any('bump' in k for k in depth_keys):
+        raise ValueError(f'depth-lib .mlfu dropped normal sibling bump: {depth_keys}')
+    if not any('id256' in k for k in depth_keys):
+        raise ValueError(f'depth-lib .mlfu did not admit exact height-256 id256: {depth_keys}')
+    if any('id257' in k for k in depth_keys):
+        raise ValueError(f'depth-lib .mlfu admitted height-257 id257 past maxDecodeDepth=256: {depth_keys}')
 
 
 def check_direct_workers(runner, compiler, manager, root, clang, gc, runner_path):
