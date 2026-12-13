@@ -1096,7 +1096,7 @@ module Bootstrap.Lexer where {
     Right scanned
   };
   sharedPunctuation :: [] String;
-  sharedPunctuation = append ((:) "@" ((:) "~" ((:) "[" ((:) "]" ((:) ":" sharedValueOperators))))) ((:) ("::") ((:) ("->") ((:) ("<-") ((:) ("=>") ((:) ("=") ((:) ("|") ((:) (".") ((:) ("..") ((:) ("\\") ((:) ("(") ((:) (")") ((:) ("{") ((:) ("}") ((:) (";") ((:) (",") ((:) ("_") ([])))))))))))))))));
+  sharedPunctuation = append ((:) "@" ((:) "~" ((:) "!" ((:) "[" ((:) "]" ((:) ":" sharedValueOperators)))))) ((:) ("::") ((:) ("->") ((:) ("<-") ((:) ("=>") ((:) ("=") ((:) ("|") ((:) (".") ((:) ("..") ((:) ("\\") ((:) ("(") ((:) (")") ((:) ("{") ((:) ("}") ((:) (";") ((:) (",") ((:) ("_") ([])))))))))))))))));
   sharedValueOperatorSet :: Set String;
   sharedValueOperatorSet = Set.fromList compareString sharedValueOperators;
   sharedPunctuationSet :: Set String;

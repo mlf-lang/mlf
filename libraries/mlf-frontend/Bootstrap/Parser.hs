@@ -2122,7 +2122,7 @@ module Bootstrap.Parser where {
     pChoices ((:) upperIdentifier ((:) (pToken "True") ((:) (pToken "False") [])));
   fieldWithStrict :: Parser ((,) Bool Field);
   fieldWithStrict =
-    byMlfHaskell
+    bySurface
       (do {
          strict <- pOption False (pMap (\_ -> True) (pToken "!"));
          field <- fieldAtom;
@@ -2523,12 +2523,18 @@ module Bootstrap.Parser where {
         }
       }
     };
+  sharedFrontendDeclsAllowed :: SourceFrontendDecls -> Bool;
+  sharedFrontendDeclsAllowed decls =
+    case decls of {
+      SourceFrontendDecls [] [] [] _ [] [] -> True;
+      _ -> False
+    };
   validateSharedModuleSyntax :: SourceModule -> Either String ();
   validateSharedModuleSyntax (SourceModule file name exports imports datatypes classes instances values body _ frontendDecls) =
     do {
       unless (isJust name && not (isJust body))
         (Left (file ++ ": shared source requires a named declaration-only module"));
-      unless (isEmptySourceFrontendDecls frontendDecls)
+      unless (sharedFrontendDeclsAllowed frontendDecls)
         (Left (file ++ ": mlf-haskell-v1 frontend declarations are outside shared-haskell-v1"));
       mapM_ validateSharedImport imports;
       case exports of {
