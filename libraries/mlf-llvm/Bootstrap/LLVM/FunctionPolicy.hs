@@ -48,7 +48,7 @@ module Bootstrap.LLVM.FunctionPolicy where {
           then " alwaysinline"
           else if startsWith "@mlf.code." name || startsWith "@mlf.curry." name
                then " noinline optnone"
-          else if startsWith "@mlf.multi." name || startsWith "@mlf.result." name
+          else if startsWith "@mlf.multi." name || startsWith "@mlf.result." name || startsWith "@mlf.io." name
                then " noinline"
           else if startsWith "@mlf.worker." name
                then workerAttributes largeModule keepWorker facts

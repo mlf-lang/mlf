@@ -10,6 +10,7 @@ import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
 import qualified Bootstrap.LLVM.Build as B
 import qualified Bootstrap.LLVM.Codegen as Codegen
+import qualified Bootstrap.LLVM.Core as Core
 import qualified Bootstrap.LLVM.FunctionPolicy as Policy
 import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.Optimize as O
@@ -854,9 +855,12 @@ checkedSpineChecks = do
   compareSpine "sequenceSingleAction after atomic let" 7200 moveSeqAtomic
   let ((seqTerm, _), seqEnd) = O.runFresh (O.cachedDeclarationTerm IM.empty IM.empty moveSeqAtomic) 7200
   check "sequenceSingleAction after atomic let consumes zero fresh seeds" 7200 seqEnd
-  check "moveSingleUse case after atomic let folds in one round" True
-    (X.equalErased (prim T.PIfThenElse [var 900, T.XEInt 10, T.XEInt 0])
-      (fst (fst (O.runFresh (O.cachedDeclarationTerm IM.empty IM.empty moveCaseAtomic) 7000))))
+  let movedCase = fst (fst (O.runFresh (O.cachedDeclarationTerm IM.empty IM.empty moveCaseAtomic) 7000))
+      foldedCaseCore = Core.optimizeCore IS.empty (Core.fromErased movedCase)
+  check "Core.optimizeCore folds single-use conditional let-case after atomic let with passing CoreLint" True
+    (case (Core.coreLint foldedCaseCore, Core.toErasedMaybe foldedCaseCore) of
+      (T.Right (), T.Just folded) -> X.equalErased (prim T.PIfThenElse [var 900, T.XEInt 10, T.XEInt 0]) folded
+      _ -> False)
   check "sequenceSingleAction folds into direct bind continuation" True
     (X.equalErased
       (prim T.PIOBind [T.XEApp (var 902) (T.XEInt 10),

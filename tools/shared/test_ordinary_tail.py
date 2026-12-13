@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / 'tools/shared/fixtures/native/OrdinaryTail.emlf'
 PADDED = FIXTURE.with_name('PaddedTail.emlf')
 CONTINUATION = FIXTURE.with_name('ContinuationTail.emlf')
+JOIN_POINTS = FIXTURE.with_name('JoinPointsTail.emlf')
 MULTI_STACK = FIXTURE.with_name('StackArg.emlf')
 CAPTURED_STEP = FIXTURE.with_name('captured-step.emlf')
 GC_DRIVER = ROOT / 'tools/shared/fixtures/native/ordinary_tail_gc.c'
@@ -203,6 +204,18 @@ def check_multi_closure_ir(ir):
             'missing musttail multi entry for 1-capture anonymous CLOSURE_MULTI')
 
 
+def check_join_points_ir(ir):
+    require('br label %joinrec.' in ir, 'missing pure/Either/mutual3 joinrec back-edge branch')
+    require('br label %joinrec.st.' in ir, 'missing JoinST joinrec.st back-edge branch')
+    require('br label %joinrec.io.' in ir, 'missing JoinIO joinrec.io back-edge branch')
+    require('define private ptr @mlf.io.' in ir, 'missing @mlf.io.* native IO join block')
+    require(' = phi ptr ' in ir, 'missing SSA phi for joinrec loop parameters')
+    require('@mlf.application.inline(' not in ir,
+            'join-point loops must not allocate @mlf.application.inline cells')
+    require('%pad' not in ir,
+            'local 3-way mutual joinrec must compile via br+phi without worker %pad')
+
+
 def run_bounded_stack(runner, name, command, expected):
     # This single-threaded driver launches one command at a time. Read back the
     # soft limit inherited across exec, then restore it before the next tool.
@@ -239,7 +252,7 @@ def main():
     record = {'complete': False, 'status': 'running', 'commands': [], 'inputs': {},
               'artifacts': {}, 'cases': [], 'gc_cases': [], 'nonreturning_cases': [], 'force_cases': [],
               'scope': 'ordinary boxed worker tail returns and retained heap graphs',
-              'continuation_cases': [], 'multi_closure_cases': [], 'stack_limits_bytes': {},
+              'continuation_cases': [], 'join_point_cases': [], 'multi_closure_cases': [], 'stack_limits_bytes': {},
               'full_corpus_qualification': False, 'native_toolchain_closure_complete': False,
               'compiler_source_provenance_authenticated': False}
 
@@ -254,7 +267,7 @@ def main():
         gc = args.gc_prefix.resolve(strict=True)
         archive = gc / 'lib/libgc.a'
         sources = local_c_closure((ROOT / 'runtime/mlf_runtime.c').resolve())
-        inputs = [compiler, clang, pkg, archive, FIXTURE, PADDED, CONTINUATION, MULTI_STACK, CAPTURED_STEP, GC_DRIVER, FORCE_DRIVER, Path(__file__).resolve(),
+        inputs = [compiler, clang, pkg, archive, FIXTURE, PADDED, CONTINUATION, JOIN_POINTS, MULTI_STACK, CAPTURED_STEP, GC_DRIVER, FORCE_DRIVER, Path(__file__).resolve(),
                   ROOT / 'tools/shared/test_direct.py',
                   ROOT / 'tools/shared/test_native_string_index.py',
                   *sources, *sorted((gc / 'include').rglob('*.h'))]
@@ -305,6 +318,11 @@ define ptr @audit_force(ptr %operand) {
         continuation_ir = output / 'continuation.ll'
         continuation_ir.write_bytes(runner.run('emit-continuation',
             [compiler, '--no-prelude', '--emit-llvm-gc', CONTINUATION], timeout=240).stdout)
+        join_points_ir_text = runner.run('emit-join-points',
+            [compiler, '--no-prelude', '--emit-llvm-gc', JOIN_POINTS], timeout=240).stdout.decode()
+        check_join_points_ir(join_points_ir_text)
+        join_points_ir = output / 'join-points.ll'
+        join_points_ir.write_text(join_points_ir_text)
         multi_source = output / 'multi-demand.emlf'
         multi_source.write_text(MULTI_DEMAND)
         multi_ir_text = runner.run('emit-multi-demand',
@@ -331,6 +349,24 @@ define ptr @audit_force(ptr %operand) {
                                       f'{expected}\n'.encode())
                     record['continuation_cases'].append(name)
             record['artifacts'][str(continuation)] = sha(continuation)
+            join_points = output / ('join-points-O' + level)
+            runner.run('link-join-points-O' + level, [clang, '-O' + level, '-Wno-override-module',
+                       join_points_ir, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl',
+                       '-o', join_points], timeout=120)
+            depth = 262144
+            join_checks = [
+                ('either-foldm', depth, -1, depth * (depth + 1) // 2),
+                ('either-foldm', depth, 123, -123),
+                ('st-mapm', depth, 3, depth * 3),
+                ('io-mapm', depth, 3, 2 * ((depth // 2 * 3) % 251)),
+                ('mutual3', depth, 7, (depth // 3) * 6 + 1 + 7),
+            ]
+            for mode, count, salt, expected in join_checks:
+                name = f'join-{mode}-{count}-{salt}-O{level}'
+                run_bounded_stack(runner, name, [join_points, mode, str(count), str(salt)],
+                                  f'{expected}\n'.encode())
+                record['join_point_cases'].append(name)
+            record['artifacts'][str(join_points)] = sha(join_points)
             multi_binary = output / ('multi-demand-O' + level)
             runner.run('link-multi-demand-O' + level, [clang, '-O' + level, '-Wno-override-module',
                        multi_ir, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl',
@@ -403,12 +439,13 @@ define ptr @audit_force(ptr %operand) {
             record['checked_optimizations'].append('native-o' + level)
             for path in [binary, gc_binary, divergent_binary]:
                 record['artifacts'][str(path)] = sha(path)
-        for path in [llvm, gc_llvm, force_llvm, padded, continuation_ir, multi_source, multi_ir, runtime]:
+        for path in [llvm, gc_llvm, force_llvm, padded, continuation_ir, join_points_ir, multi_source, multi_ir, runtime]:
             record['artifacts'][str(path)] = sha(path)
         require(len(record['cases']) == 66 and len(record['gc_cases']) == 2 and
                 len(record['nonreturning_cases']) == 2 and len(record['force_cases']) == 8 and
-                len(record['continuation_cases']) == 12 and len(record['multi_closure_cases']) == 8 and
-                len(record['stack_limits_bytes']) == 20,
+                len(record['continuation_cases']) == 12 and len(record['join_point_cases']) == 10 and
+                len(record['multi_closure_cases']) == 8 and
+                len(record['stack_limits_bytes']) == 30,
                 'execution inventory differs')
         record.update(complete=True, status='passed')
     except BaseException as error:
@@ -418,7 +455,7 @@ define ptr @audit_force(ptr %operand) {
         for path, digest in {**record['inputs'], **record['artifacts']}.items():
             require(sha(path) == digest, 'input/artifact changed: ' + path)
         save()
-    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC, 2 nonreturning, 8 force, 12 continuation and 8 multi-closure controls)')
+    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC, 2 nonreturning, 8 force, 12 continuation, 10 join-point and 8 multi-closure controls)')
 
 
 if __name__ == '__main__':
