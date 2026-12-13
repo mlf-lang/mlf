@@ -13,14 +13,37 @@ module Bootstrap.LLVM.Core where {
   import qualified Bootstrap.Primitive as P;
   import qualified Bootstrap.X.Syntax as X;
 
-  -- Compact Mini-STG IR internal to mlf-llvm (M1: first-class Join Points).
+  -- Compact Mini-STG IR internal to mlf-llvm (M1: first-class Join Points;
+  -- M2: unboxed scalar CoreRep for join parameters and private $w workers).
   -- Keeps Bootstrap.Types.XErased and .mlfco serialization completely unchanged.
-  data CoreRep = RepPtr;
+  data CoreRep
+    = RepPtr
+    | RepI64
+    | RepF64;
 
   eqCoreRep :: CoreRep -> CoreRep -> Bool;
   eqCoreRep left right =
     case (,) left right of {
-      (,) RepPtr RepPtr -> True
+      (,) RepPtr RepPtr -> True;
+      (,) RepI64 RepI64 -> True;
+      (,) RepF64 RepF64 -> True;
+      _ -> False
+    };
+
+  isUnboxedRep :: CoreRep -> Bool;
+  isUnboxedRep rep =
+    case rep of {
+      RepPtr -> False;
+      RepI64 -> True;
+      RepF64 -> True
+    };
+
+  coreRepLlvmType :: CoreRep -> String;
+  coreRepLlvmType rep =
+    case rep of {
+      RepPtr -> "ptr";
+      RepI64 -> "i64";
+      RepF64 -> "double"
     };
 
   data JoinKind = JoinPure | JoinST | JoinIO;
@@ -436,7 +459,10 @@ module Bootstrap.LLVM.Core where {
   -- 3. Non-escaping: no join point binder ever appears as a value CVar.
   -- 4. Representation & kind agreement: CJump arity/rep and JoinKind match binding.
   coreLint :: CoreExpr -> Either String ();
-  coreLint = lintExpr IS.empty IM.empty JoinPure;
+  coreLint = coreLintWithReps IM.empty;
+
+  coreLintWithReps :: IntMap CoreRep -> CoreExpr -> Either String ();
+  coreLintWithReps varReps = lintExprWithReps varReps IS.empty IM.empty JoinPure;
 
   lintAll :: forall a. (a -> Either String ()) -> [] a -> Either String ();
   lintAll f xs =
@@ -456,8 +482,55 @@ module Bootstrap.LLVM.Core where {
         let { k = X.nameId n } in (,) (IS.delete k a) (IM.delete k act))
       ((,) allJ activeJ) names;
 
+  bindParamReps :: [] ((,) CoreRep XName) -> IntMap CoreRep -> IntMap CoreRep;
+  bindParamReps params varReps =
+    L.foldlStrict
+      (\m ((,) rep n) -> IM.insert (X.nameId n) rep m)
+      varReps
+      params;
+
+  bindPtrReps :: [] XName -> IntMap CoreRep -> IntMap CoreRep;
+  bindPtrReps names varReps =
+    L.foldlStrict (\m n -> IM.insert (X.nameId n) RepPtr m) varReps names;
+
+  checkJumpArgRep :: IntMap CoreRep -> CoreRep -> CoreExpr -> Either String ();
+  checkJumpArgRep varReps expected arg =
+    case expected of {
+      RepPtr -> Right ();
+      RepI64 ->
+        case arg of {
+          CLit (LitDouble _) -> Left "CoreLint: RepI64 jump argument cannot be LitDouble";
+          CLit (LitString _) -> Left "CoreLint: RepI64 jump argument cannot be LitString";
+          CLam _ _ -> Left "CoreLint: RepI64 jump argument cannot be CLam";
+          CCon _ -> Left "CoreLint: RepI64 jump argument cannot be CCon";
+          CVar n ->
+            case IM.lookup (X.nameId n) varReps of {
+              Just RepF64 -> Left ("CoreLint: RepF64 binder passed to RepI64 jump slot: " ++ showInt (X.nameId n));
+              _ -> Right ()
+            };
+          _ -> Right ()
+        };
+      RepF64 ->
+        case arg of {
+          CLit (LitInt _) -> Left "CoreLint: RepF64 jump argument cannot be LitInt";
+          CLit (LitBool _) -> Left "CoreLint: RepF64 jump argument cannot be LitBool";
+          CLit (LitString _) -> Left "CoreLint: RepF64 jump argument cannot be LitString";
+          CLam _ _ -> Left "CoreLint: RepF64 jump argument cannot be CLam";
+          CCon _ -> Left "CoreLint: RepF64 jump argument cannot be CCon";
+          CVar n ->
+            case IM.lookup (X.nameId n) varReps of {
+              Just RepI64 -> Left ("CoreLint: RepI64 binder passed to RepF64 jump slot: " ++ showInt (X.nameId n));
+              _ -> Right ()
+            };
+          _ -> Right ()
+        }
+    };
+
   lintExpr :: IntSet -> IntMap ((,) JoinKind ([] CoreRep)) -> JoinKind -> CoreExpr -> Either String ();
-  lintExpr allJ activeJ ctx expr =
+  lintExpr = lintExprWithReps IM.empty;
+
+  lintExprWithReps :: IntMap CoreRep -> IntSet -> IntMap ((,) JoinKind ([] CoreRep)) -> JoinKind -> CoreExpr -> Either String ();
+  lintExprWithReps varReps allJ activeJ ctx expr =
     case expr of {
       CVar n ->
         if IS.member (X.nameId n) allJ
@@ -469,10 +542,10 @@ module Bootstrap.LLVM.Core where {
       CHole _ -> Right ();
       CLam params body ->
         case dropJoinIds params allJ IM.empty of {
-          (,) allJ' _ -> lintExpr allJ' IM.empty JoinPure body
+          (,) allJ' _ -> lintExprWithReps (bindPtrReps params varReps) allJ' IM.empty JoinPure body
         };
       CJump j args ->
-        case lintAll (lintExpr allJ IM.empty JoinPure) args of {
+        case lintAll (lintExprWithReps varReps allJ IM.empty JoinPure) args of {
           Left err -> Left err;
           Right () ->
             case IM.lookup (X.nameId j) activeJ of {
@@ -485,22 +558,26 @@ module Bootstrap.LLVM.Core where {
                 then Left ("CoreLint: join kind mismatch at jump " ++ showInt (X.nameId j))
                 else if L.length args /= L.length reps
                 then Left ("CoreLint: unsaturated or oversaturated jump " ++ showInt (X.nameId j))
-                else Right ()
+                else lintAll (\((,) rep a) -> checkJumpArgRep varReps rep a) (L.zip reps args)
             }
         };
       CLet n rhs body ->
-        case lintExpr allJ IM.empty JoinPure rhs of {
+        case lintExprWithReps varReps allJ IM.empty JoinPure rhs of {
           Left err -> Left err;
           Right () ->
             let { k = X.nameId n } in
-            lintExpr (IS.delete k allJ) (IM.delete k activeJ) ctx body
+            lintExprWithReps (IM.delete k varReps) (IS.delete k allJ) (IM.delete k activeJ) ctx body
         };
       CLetRec defs body ->
-        case dropJoinIds (L.map L.fst defs) allJ activeJ of {
+        let {
+          names = L.map L.fst defs;
+          varReps' = bindPtrReps names varReps
+        } in
+        case dropJoinIds names allJ activeJ of {
           (,) allJ' activeJ' ->
-            case lintAll (\((,) _ rhs) -> lintExpr allJ' IM.empty JoinPure rhs) defs of {
+            case lintAll (\((,) _ rhs) -> lintExprWithReps varReps' allJ' IM.empty JoinPure rhs) defs of {
               Left err -> Left err;
-              Right () -> lintExpr allJ' activeJ' ctx body
+              Right () -> lintExprWithReps varReps' allJ' activeJ' ctx body
             }
         };
       CJoin kind j params rhs body ->
@@ -510,15 +587,16 @@ module Bootstrap.LLVM.Core where {
           pNames = L.map L.snd params;
           jid = X.nameId j;
           allWithJ = IS.insert jid allJ;
-          bodyActive = IM.insert jid ((,) kind reps) activeJ
+          bodyActive = IM.insert jid ((,) kind reps) activeJ;
+          rhsReps = bindParamReps params varReps
         } in
         if L.not canEnter
         then Left ("CoreLint: invalid join context for " ++ showInt jid)
         else case dropJoinIds pNames allJ activeJ of {
           (,) rhsAll rhsActive ->
-            case lintExpr rhsAll rhsActive kind rhs of {
+            case lintExprWithReps rhsReps rhsAll rhsActive kind rhs of {
               Left err -> Left err;
-              Right () -> lintExpr allWithJ bodyActive kind body
+              Right () -> lintExprWithReps varReps allWithJ bodyActive kind body
             }
         };
       CJoinRec kind defs body ->
@@ -530,50 +608,54 @@ module Bootstrap.LLVM.Core where {
             activeJ defs;
           lintDef ((,,) _ ps rhs) =
             case dropJoinIds (L.map L.snd ps) allWithJoins activeWithJoins of {
-              (,) rAll rAct -> lintExpr rAll rAct kind rhs
+              (,) rAll rAct -> lintExprWithReps (bindParamReps ps varReps) rAll rAct kind rhs
             }
         } in
         if L.not canEnter
         then Left "CoreLint: invalid joinrec context"
         else case lintAll lintDef defs of {
           Left err -> Left err;
-          Right () -> lintExpr allWithJoins activeWithJoins kind body
+          Right () -> lintExprWithReps varReps allWithJoins activeWithJoins kind body
         };
       CCase scrut mb alts ->
-        case lintExpr allJ IM.empty JoinPure scrut of {
+        case lintExprWithReps varReps allJ IM.empty JoinPure scrut of {
           Left err -> Left err;
           Right () ->
             let {
               baseDrops = case mb of { Nothing -> []; Just n -> (:) n [] };
               lintAlt (CoreAlt pat armBody) =
-                case dropJoinIds (L.append baseDrops (X.patternNames pat)) allJ activeJ of {
-                  (,) aAll aAct -> lintExpr aAll aAct ctx armBody
+                let {
+                  bound = L.append baseDrops (X.patternNames pat);
+                  altReps = bindPtrReps bound varReps
+                } in
+                case dropJoinIds bound allJ activeJ of {
+                  (,) aAll aAct -> lintExprWithReps altReps aAll aAct ctx armBody
                 }
             } in lintAll lintAlt alts
         };
       CApp fn args ->
         case (,) fn args of {
           (,) (CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) ->
-            case lintExpr allJ IM.empty JoinPure cond of {
+            case lintExprWithReps varReps allJ IM.empty JoinPure cond of {
               Left err -> Left err;
               Right () ->
-                case lintExpr allJ activeJ ctx yes of {
+                case lintExprWithReps varReps allJ activeJ ctx yes of {
                   Left err -> Left err;
-                  Right () -> lintExpr allJ activeJ ctx no
+                  Right () -> lintExprWithReps varReps allJ activeJ ctx no
                 }
             };
           (,) (CPrim PRunST) ((:) act []) ->
-            lintExpr allJ IM.empty JoinST act;
+            lintExprWithReps varReps allJ IM.empty JoinST act;
           (,) (CPrim PSTBind) ((:) act ((:) (CLam ((:) x []) next) [])) ->
             if eqJoinKind ctx JoinST
-            then case lintExpr allJ IM.empty JoinST act of {
+            then case lintExprWithReps varReps allJ IM.empty JoinST act of {
               Left err -> Left err;
               Right () ->
                 let { k = X.nameId x } in
-                lintExpr (IS.delete k allJ) (IM.delete k activeJ) JoinST next
-            } else lintAll (lintExpr allJ IM.empty JoinPure) ((:) fn args);
+                lintExprWithReps (IM.insert k RepPtr varReps) (IS.delete k allJ) (IM.delete k activeJ) JoinST next
+            } else lintAll (lintExprWithReps varReps allJ IM.empty JoinPure) ((:) fn args);
           (,) (CPrim PIOBind) ((:) act ((:) (CLam ((:) x []) next) [])) ->
-            case lintExpr allJ IM.empty JoinPure act of {
+            case lintExprWithReps varReps allJ IM.empty JoinPure act of {
               Left err -> Left err;
               Right () ->
                 let {
@@ -582,9 +664,9 @@ module Bootstrap.LLVM.Core where {
                     if eqJoinKind ctx JoinIO && isDirectIOAction act
                     then IM.delete k activeJ
                     else IM.empty
-                } in lintExpr (IS.delete k allJ) nextActive JoinIO next
+                } in lintExprWithReps (IM.insert k RepPtr varReps) (IS.delete k allJ) nextActive JoinIO next
             };
-          _ -> lintAll (lintExpr allJ IM.empty JoinPure) ((:) fn args)
+          _ -> lintAll (lintExprWithReps varReps allJ IM.empty JoinPure) ((:) fn args)
         }
     };
 

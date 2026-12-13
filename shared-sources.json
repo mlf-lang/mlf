@@ -279,8 +279,18 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.LLVM.ConstructorFacts",
+      "path": "libraries/mlf-llvm/Bootstrap/LLVM/ConstructorFacts.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.LLVM.Core",
       "path": "libraries/mlf-llvm/Bootstrap/LLVM/Core.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.LLVM.Demand",
+      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Demand.hs",
       "role": "implementation"
     },
     {
@@ -319,6 +329,11 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.LLVM.ScalarHint",
+      "path": "libraries/mlf-llvm/Bootstrap/LLVM/ScalarHint.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.LLVM.StrictFields",
       "path": "libraries/mlf-llvm/Bootstrap/LLVM/StrictFields.hs",
       "role": "implementation"
@@ -326,6 +341,11 @@
     {
       "module": "Bootstrap.LLVM.StrictWrappers",
       "path": "libraries/mlf-llvm/Bootstrap/LLVM/StrictWrappers.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.LLVM.WorkerWrapper",
+      "path": "libraries/mlf-llvm/Bootstrap/LLVM/WorkerWrapper.hs",
       "role": "implementation"
     },
     {
