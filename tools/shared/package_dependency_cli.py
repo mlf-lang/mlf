@@ -11,7 +11,119 @@ from test_direct import dependency_diagnostics, sha
 from source_root_cli import UNIFIED_SOURCE
 
 
+LLVM_SYM_END = r'(?![-A-Za-z$._0-9])'
+PROMOTED_WORKER_SYM = r'@mlf_crate_[0-9a-f]+_w_\d+'
+LLVM_FUNC_REF_RE = re.compile(rf'(?:@mlf\.[a-z]+\.\d+|{PROMOTED_WORKER_SYM}){LLVM_SYM_END}')
+
+
+def find_worker_defs(llvm_text, *, allow_result=False):
+    """Find LLVM worker definitions with strictly paired linkage and symbol kind:
+    internal @mlf.worker.* / @mlf.result.* must be `define private`, while
+    promoted direct-exported @mlf_crate_<hex>_w_<slot> must be public `define ptr`."""
+    if allow_result:
+        private_head = r'private (?:ptr|\{ i64, ptr \}) (@mlf\.(?:worker|result)\.\d+)'
+    else:
+        private_head = r'private ptr (@mlf\.worker\.\d+)'
+    pattern = rf'^define (?:{private_head}|ptr ({PROMOTED_WORKER_SYM}))\([^\n]*\{{\n(.*?)^\}}'
+    return [
+        (m.group(1) or m.group(2), m.group(3))
+        for m in re.finditer(pattern, llvm_text, re.MULTILINE | re.DOTALL)
+    ]
+
+
+def find_worker_def_body(llvm_text, target_symbol):
+    """Look up a worker definition body requiring paired linkage for its symbol class."""
+    if target_symbol.startswith('@mlf.worker.'):
+        linkage = 'private '
+    elif re.fullmatch(PROMOTED_WORKER_SYM, target_symbol):
+        linkage = ''
+    else:
+        return None
+    m = re.search(rf'^define {linkage}ptr {re.escape(target_symbol)}\([^\n]*\{{\n(.*?)^\}}',
+                  llvm_text, re.MULTILINE | re.DOTALL)
+    return m.group(1) if m else None
+
+
+def check_worker_regex_controls():
+    """Positive and negative controls for paired linkage and LLVM symbol boundaries."""
+    ident = '4a' * 32
+    promoted = lambda n: f'@mlf_crate_{ident}_w_{n}'
+    worker = lambda n: f'@mlf.worker.{n}'
+
+    def mk_fn(name, dst, private, must=True):
+        linkage = 'private ' if private else ''
+        transfer = (f'  %v = {"musttail " if must else ""}call ptr {dst}(ptr %p)\n  ret ptr %v\n'
+                    if dst else '  ret ptr %p\n')
+        return f'define {linkage}ptr {name}(ptr %p) {{\nentry:\n  call void @llvm.sideeffect()\n{transfer}}}\n'
+
+    # 1) Paired linkage for walk/b1-consumer worker matching.
+    for desc, ir, expected_count in (
+        ('private workers', mk_fn(worker(0), worker(0), True) + mk_fn(worker(1), worker(1), True), 2),
+        ('leaked public @mlf.worker.', mk_fn(worker(0), worker(0), False) + mk_fn(worker(1), worker(1), True), 1),
+        ('promoted public @_w_', mk_fn(promoted(0), promoted(0), False) + mk_fn(promoted(1), promoted(1), False), 2),
+        ('hidden private @_w_', mk_fn(promoted(0), promoted(0), True) + mk_fn(promoted(1), promoted(1), False), 1),
+        ('promoted .resume suffix ignored', mk_fn(promoted(0) + '.resume', promoted(0) + '.resume', False), 0),
+    ):
+        found = find_worker_defs(ir)
+        if len(found) != expected_count:
+            raise ValueError(f'find_worker_defs control {desc!r}: expected {expected_count}, got {len(found)}')
+
+    # 2) Paired linkage for trampoline body lookup (HOF export_inner_callees).
+    for desc, sym, private, should_find in (
+        ('private @mlf.worker.', worker(0), True, True),
+        ('leaked public @mlf.worker.', worker(0), False, False),
+        ('public promoted @_w_', promoted(0), False, True),
+        ('hidden private @_w_', promoted(0), True, False),
+    ):
+        ir = mk_fn(sym, worker(2), private)
+        found = find_worker_def_body(ir, sym) is not None
+        if found != should_find:
+            raise ValueError(f'find_worker_def_body control {desc!r}: expected {should_find}, got {found}')
+
+    # 3) LLVM symbol right-boundary negative controls on verify_named_hotspot_workers.
+    names = 'scanOr scanAnd sumDown bindLoop doLoop doLocalLoop doExportedLoop doAliasLoop doMutLoop'.split()
+    contract = {'identity': ident, 'exports': [{'slot': i, 'key': f'{len(s)}z3az{s}5z3azvalue'} for i, s in enumerate(names)]}
+
+    def mk_graph(suffix='', lost=False, mut=True, hide_promoted=False):
+        ir = ('declare ptr @mlf.construct.2(i64,ptr,ptr)\n'
+              'declare ptr @mlf_closure(ptr,ptr)\n'
+              'declare void @llvm.sideeffect()\n'
+              'define private ptr @mlf.code.0(ptr %x, ptr %y) {\nentry:\n')
+        for i in range(9):
+            ir += f'  %l{i} = call ptr @mlf_closure(ptr @mlf.curry.{i}, ptr null)\n'
+        last = '%l8'
+        for i in range(7, -1, -1):
+            ir += f'  %p{i} = call ptr @mlf.construct.2(i64 4, ptr %l{i}, ptr {last})\n'
+            last = f'%p{i}'
+        ir += '  %root = call ptr @mlf.construct.2(i64 4, ptr inttoptr (i64 1 to ptr), ptr %p0)\n  ret ptr %root\n}\n'
+        for i in range(9):
+            s = promoted(i)
+            target = s + (suffix if i == 0 else '')
+            ir += f'define private ptr @mlf.curry.{i}(ptr %env, ptr %x) {{\nentry:\n  %v = call ptr {target}(ptr %x)\n  ret ptr %v\n}}\n'
+            ir += mk_fn(s, None if lost and i == 0 else (worker(9) if i == 8 else s), hide_promoted and i == 0)
+            if target != s:
+                ir += mk_fn(target, None, True)
+        ir += mk_fn(worker(9), promoted(8) if mut else None, True)
+        return ir
+
+    verify_named_hotspot_workers(contract, mk_graph())
+    for desc, kwargs in (
+        ('lost self tail', {'lost': True}),
+        ('lost mutual cycle', {'mut': False}),
+        ('hidden private promoted export', {'hide_promoted': True}),
+        ('suffix .other must not alias _w_0', {'suffix': '.other'}),
+        ('suffix .resume must not alias _w_0', {'suffix': '.resume'}),
+        ('suffix .application.resume must not alias _w_0', {'suffix': '.application.resume'}),
+    ):
+        try:
+            verify_named_hotspot_workers(contract, mk_graph(**kwargs))
+        except ValueError:
+            continue
+        raise ValueError(f'verify_named_hotspot_workers failed to reject negative control: {desc}')
+
+
 def check_package_dependencies(runner, tools, root, clang, gc):
+    check_worker_regex_controls()
     work = runner.root
 
     def manifest(name, **fields):
@@ -150,8 +262,7 @@ def check_package_dependencies(runner, tools, root, clang, gc):
     provider = next(dep for dep in json.loads(inventory.read_text())['dependencies']
                     if dep['crate_id'] == 'walk/0.1.0/library')
     llvm = Path(provider['object']['path']).with_name('library.ll').read_text()
-    workers = re.findall(r'^define (?:private )?ptr (@mlf\.worker\.\d+|@mlf_crate_[^\s(]+_w_\d+)\([^\n]*\{\n(.*?)^\}',
-                         llvm, re.MULTILINE | re.DOTALL)
+    workers = find_worker_defs(llvm)
     check(sum('musttail call ptr ' + name + '(' in body for name, body in workers) >= 2,
           'a cross-crate branch wrapper hid a recursive worker tail call')
     check('srem i64' in llvm, 'the imported remainder was left as an opaque factory argument')
@@ -514,9 +625,10 @@ def verify_named_hotspot_workers(contract, llvm_text):
     product tree and static reference graph to its reachable LLVM worker(s), then
     assert the required self- or mutual-musttail edges on those reachable workers."""
     defs = {
-        m.group(1): m.group(2)
-        for m in re.finditer(r'^define [^\n]*(@mlf\.[a-z]+\.\d+|@mlf_crate_[^\s(]+_w_\d+)\([^\n]*\{\n(.*?)^\}',
-                             llvm_text, re.MULTILINE | re.DOTALL)
+        (m.group(1) or m.group(2)): m.group(3)
+        for m in re.finditer(
+            rf'^define (?:[^\n]*?(@mlf\.[a-z]+\.\d+)|ptr ({PROMOTED_WORKER_SYM}))\([^\n]*\{{\n(.*?)^\}}',
+            llvm_text, re.MULTILINE | re.DOTALL)
     }
     layouts = {
         m.group(1): m.group(2)
@@ -623,7 +735,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
         m_def = re.match(r'^(%\S+) = (.+)$', s)
         if m_def:
             lhs, rhs = m_def.group(1), m_def.group(2)
-            ssa_funcs[lhs] = set(re.findall(r'@mlf\.[a-z]+\.\d+|@mlf_crate_[0-9a-f]+_w_\d+', rhs))
+            ssa_funcs[lhs] = set(LLVM_FUNC_REF_RE.findall(rhs))
             for lref in re.findall(r'@mlf\.curry\.layout\.\d+', rhs):
                 if lref in layouts:
                     ssa_funcs[lhs].add(layouts[lref])
@@ -659,7 +771,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
     # Build static call/closure/thunk reference graph across all LLVM functions.
     fn_edges = {}
     for fn, body in defs.items():
-        refs = set(re.findall(r'@mlf\.[a-z]+\.\d+|@mlf_crate_[0-9a-f]+_w_\d+', body))
+        refs = set(LLVM_FUNC_REF_RE.findall(body))
         for lref in re.findall(r'@mlf\.curry\.layout\.\d+', body):
             if lref in layouts:
                 refs.add(layouts[lref])
@@ -707,7 +819,8 @@ def verify_named_hotspot_workers(contract, llvm_text):
                 if nxt not in seen_fns:
                     fstack.append(nxt)
         return {fn for fn in seen_fns
-                if fn.startswith('@mlf.worker.') or fn.startswith('@mlf.result.') or fn.startswith('@mlf_crate_')}
+                if fn.startswith('@mlf.worker.') or fn.startswith('@mlf.result.')
+                or bool(re.fullmatch(PROMOTED_WORKER_SYM, fn))}
 
     def has_self_musttail(w):
         return bool(re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[w]))
@@ -733,9 +846,9 @@ def verify_named_hotspot_workers(contract, llvm_text):
     mut_workers = reachable_workers_for_export('doMutLoop')
     mut_cycle = []
     for w in mut_workers:
-        targets = set(re.findall(r'musttail call (?:ptr|\{ i64, ptr \}|\{ ptr, ptr \}) (@mlf\.(?:worker|result)\.\d+|@mlf_crate_[^\s(]+_w_\d+)\(', defs[w]))
+        targets = set(re.findall(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) (@mlf\.(?:worker|result)\.\d+|{PROMOTED_WORKER_SYM})\(', defs[w]))
         for t in targets:
-            if t.rsplit('.', 1)[-1] != w.rsplit('.', 1)[-1] and t in mut_workers and re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[t]):
+            if t != w and t in mut_workers and re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[t]):
                 mut_cycle.append((w, t))
     if not mut_cycle:
         raise ValueError(f'named export doMutLoop has no reachable mutual-musttail cycle (reachable={sorted(mut_workers)})')
@@ -1070,8 +1183,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     cons_ll = Path(objs['b1-consumer/0.1.0/library']['path']).with_name('library.ll').read_text()
     if 'icmp eq i64' not in cons_ll or 'icmp slt i64' not in cons_ll:
         raise ValueError('b1-consumer did not unfold non-tail Eq / isLeq into raw icmp')
-    cons_workers = re.findall(r'^define (?:private )?ptr (@mlf\.worker\.\d+|@mlf_crate_[^\s(]+_w_\d+)\([^\n]*\{\n(.*?)^\}',
-                              cons_ll, re.MULTILINE | re.DOTALL)
+    cons_workers = find_worker_defs(cons_ll)
     loop_workers = [w for w, body in cons_workers
                     if f'musttail call ptr {w}(' in body
                     and '@mlf_application(' not in body
@@ -1956,8 +2068,7 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, g
     cons_ll = Path(objs['hof-cons/0.1.0/library']['path']).with_name('library.ll').read_text()
 
     # Self-recursive workers (ordinary @mlf.worker.*, promoted @_w_*, or unboxed-result @mlf.result.*) inside hof-cons/library.ll.
-    cons_workers = re.findall(r'^define (?:private )?(?:ptr|\{ i64, ptr \}) (@mlf\.(?:worker|result)\.\d+|@mlf_crate_[^\s(]+_w_\d+)\([^\n]*\{\n(.*?)^\}',
-                              cons_ll, re.MULTILINE | re.DOTALL)
+    cons_workers = find_worker_defs(cons_ll, allow_result=True)
     self_rec = [(w, body) for w, body in cons_workers if f'call ptr {w}(' in body or f'call {{ i64, ptr }} {w}(' in body]
 
     # 1) myLookup compareString + myMember compareString specialize without @mlf_apply2, calling PCompareString (50).
@@ -1990,13 +2101,12 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, g
         if not m:
             raise ValueError(f'hof-cons missing direct export for {token}')
         body = m.group(1)
-        tramp = re.search(r'musttail call ptr (@mlf\.worker\.\d+|@mlf_crate_[^\s(]+_w_\d+)\(', body)
+        tramp = re.search(rf'musttail call ptr (@mlf\.worker\.\d+|{PROMOTED_WORKER_SYM})\(', body)
         if tramp and 'call void @llvm.sideeffect()' not in body:
-            mw = re.search(rf'^define (?:private )?ptr {re.escape(tramp.group(1))}\([^\n]*\{{\n(.*?)^\}}',
-                           cons_ll, re.MULTILINE | re.DOTALL)
-            if not mw:
+            tramp_body = find_worker_def_body(cons_ll, tramp.group(1))
+            if tramp_body is None:
                 raise ValueError(f'hof-cons missing worker body for {tramp.group(1)}')
-            body = mw.group(1)
+            body = tramp_body
         return re.findall(rf'call (?:ptr|\{{ i64, ptr \}}) (@mlf\.(?:worker|result)\.\d+|@mlf_crate_{cons_id}_w_\d+)\(', body)
     str_int_callees = export_inner_callees('lookupStrInt')
     str_bool_callees = export_inner_callees('lookupStrBool')
