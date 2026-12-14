@@ -5195,6 +5195,7 @@ main = do
   prettyTypeEquivalenceChecks
   intSetStrictInsertChecks
   sourceContractAndReserveChecks
+  denseLoadValidationTreeStrictnessChecks
   identifierTailChecks
   reviewBoundaryChecks
   permissionMemoPages
@@ -5386,6 +5387,8 @@ bitstreamDirectReaderChecks = do
         , W.VInt 64, W.VInt 16384, W.VInt 9223372036854775807, W.VInt (-9223372036854775808)
         , W.VBits 0, W.VBits (-1), W.VBits 81985529216486895
         , W.VText (H.literal ""), W.VText (H.literal "ascii_symbol")
+        , W.VText (H.literal (concat (replicate 20 "aligned_ascii_0123")))
+        , W.VText (H.literal "\1\127")
         , W.VText (H.literal "λβ_utf8_🚀")
         ]
       -- Build >260 distinct nodes so nodeWidth >= 9 (forcing 2-byte & 3-byte spans)
@@ -5496,3 +5499,41 @@ sourceContractAndReserveChecks = do
   check "reserveSourceNames preserves exact set on duplicates and new names"
     ["alpha", "beta", "delta", "gamma"]
     (checkReserve ["beta", "alpha", "delta", "gamma", "delta"])
+
+denseLoadValidationTreeStrictnessChecks :: IO ()
+denseLoadValidationTreeStrictnessChecks = do
+  let tryErrorCall :: IO a -> IO (Either ErrorCall a)
+      tryErrorCall = try
+      expectErr :: String -> IO a -> IO ()
+      expectErr tag action = do
+        res <- tryErrorCall action
+        case res of
+          Left err ->
+            unless (tag `isInfixOf` displayException err) $
+              fail ("denseLoadValidationTree expected " ++ tag ++ ", got: " ++ displayException err)
+          Right _ -> fail ("denseLoadValidationTree expected error " ++ tag ++ ", got value")
+      badTip = T.IntMapTip 0 (T.Node T.GBot (error "BINDER") T.Flexible)
+      -- 1. Ignored result must stay lazy and return 7 without forcing binder.
+      ignoredVal =
+        H.v_runST
+          (H.v_stBind (H.v_newSTArray 1 T.IntMapNil) (\t ->
+            H.v_stBind (Graph.denseLoadValidationTree 0 t Graph.DenseNoRoot badTip) (\_ ->
+              H.v_stReturn (7 :: H.Int))))
+      -- 2. Continuation error must fire before lazy binder error.
+      contErrVal =
+        H.v_runST
+          (H.v_stBind (H.v_newSTArray 1 T.IntMapNil) (\t ->
+            H.v_stBind (Graph.denseLoadValidationTree 0 t Graph.DenseNoRoot badTip) (\_ ->
+              error "CONT" :: H.ST s H.Int)))
+      -- 3. Forcing returned roots (and validateDense path) must trigger BINDER.
+      forcedRootsVal =
+        H.v_runST
+          (H.v_stBind (H.v_newSTArray 1 T.IntMapNil) (\t ->
+            H.v_stBind (Graph.denseLoadValidationTree 0 t Graph.DenseNoRoot badTip) (\r ->
+              H.v_seq r (H.v_stReturn (7 :: H.Int)))))
+      validateDenseVal =
+        Graph.validateDense (T.Graph (T.IntMap badTip) IntMap.empty 1) 0 0
+  check "public denseLoadValidationTree stays lazy when roots result is ignored" (7 :: H.Int) ignoredVal
+  expectErr "CONT" (evaluate contErrVal)
+  expectErr "BINDER" (evaluate forcedRootsVal)
+  expectErr "BINDER" (evaluate validateDenseVal)

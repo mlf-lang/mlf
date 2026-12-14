@@ -4983,6 +4983,13 @@ module Bootstrap.LLVM.Optimize where {
       rest <- scopeSharedCalls inside next body;
       freshPure (wrapScopeCalls bindings (CLet name rep rhs rest))
     };
+    CApp (CApp (CPrim p) act) (CLam x rep body) ->
+      if (case p of { PSTBind -> True; PIOBind -> True; _ -> False }) then do {
+        a <- visit act;
+        let { bodyArities = IM.delete (nameId x) arities };
+        b <- seq bodyArities (scopeSharedCalls True bodyArities body);
+        freshPure (CApp (CApp (CPrim p) a) (CLam x rep b))
+      } else children visit term;
     CLam _ _ _ -> do {
       (,) bindings rhs <- scopeWorkerCalls inside arities term;
       freshPure (wrapScopeCalls bindings rhs)

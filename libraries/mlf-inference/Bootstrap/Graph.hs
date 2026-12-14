@@ -816,10 +816,19 @@ module Bootstrap.Graph where {
                           (\ends ->
                              let {
                                state =
-                                 DenseValidation graph low high table firstChild states starts ends
+                                 DenseValidation graph low high table firstChild states starts ends;
+                               loadStrict roots subtree = seq roots (case subtree of {
+                                 IntMapNil -> stReturn roots;
+                                 IntMapTip n node -> stBind (writeDense low table n subtree) (\_ ->
+                                   let { nextRoots = denseRecordRoot roots n node } in
+                                   seq nextRoots (stReturn nextRoots));
+                                 IntMapBin _ prefix left right -> let {
+                                   visit first second = stBind (loadStrict roots first) (\mid -> loadStrict mid second)
+                                 } in if IT.signBranch prefix then visit right left else visit left right
+                               })
                              } in
                              case nodes graph of {
-                               IntMap tree -> stBind (denseLoadValidationTree low table DenseNoRoot tree)
+                               IntMap tree -> stBind (loadStrict DenseNoRoot tree)
                                  (\roots -> ST.bindE (denseValidateBindingTreeOf state roots tree)
                                    (\_ -> denseKindTree state tree))
                              })))));

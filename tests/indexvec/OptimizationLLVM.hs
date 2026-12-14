@@ -5,6 +5,7 @@ import Control.Monad (forM_, unless, when)
 import Control.Exception (ErrorCall, bracket, displayException, evaluate, try)
 import System.Directory (createDirectory, doesDirectoryExist, doesFileExist, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
 import System.IO (hClose, openBinaryTempFile)
+import qualified Bootstrap.Bitstream as Bitstream
 import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as CrateCodegen
@@ -13,6 +14,7 @@ import qualified Bootstrap.LLVM.StrictFields as Fields
 import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.NativeCrate as NativeCrate
 import qualified Bootstrap.OpenFragment as Open
+import qualified Bootstrap.Separate as Separate
 import Data.List (find, findIndex, isInfixOf, isPrefixOf, isSuffixOf, stripPrefix, tails)
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 import qualified Data.Map.Lazy as Map
@@ -39,6 +41,7 @@ import qualified Bootstrap.Types as T
 import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.X.Syntax as X
 import qualified MLF.Host.Base as H
+import qualified MLF.Primitive as Prim
 
 check :: (Eq a, Show a) => String -> a -> a -> IO ()
 check label expected actual = unless (expected == actual) $
@@ -5312,8 +5315,244 @@ wave5bChecks = do
         False
         (unusedSym `isInfixOf` ir)
 
+wave6aChecks :: IO ()
+wave6aChecks = do
+  let lamE p b = IR.CLam p IR.RepPtr b
+      letE n r b = IR.CLet n IR.RepPtr r b
+      appsE = foldl IR.CApp
+      prim p = appsE (IR.CPrim p)
+      stBind a k = prim T.PSTBind [a, k]
+      ioBind a k = prim T.PIOBind [a, k]
+      stRet v = prim T.PSTReturn [v]
+      runSTApp a = prim T.PRunST [a]
+
+  -- 1. Positive control: scopeSharedCalls must NOT float saturated ST worker calls out of
+  --    one-shot PSTBind continuation lambdas (preserving direct @mlf.st.worker. lowering).
+  do
+    let envP = name 96001
+        helperF = name 96002
+        hArr = name 96003
+        hIdx = name 96004
+        hVal = name 96005
+        arrN = name 96006
+        ignN = name 96007
+        helperRhs =
+          lamE hArr (lamE hIdx
+            (stBind (prim T.PReadSTArray [IR.CVar hArr, IR.CVar hIdx])
+              (lamE hVal (stRet (prim T.PAddInt [IR.CVar hVal, intLit 1])))))
+        crateBody =
+          lamE envP
+            (letE helperF helperRhs
+              (runSTApp
+                (stBind (prim T.PNewSTArray [intLit 2, intLit 10])
+                  (lamE arrN
+                    (stBind (prim T.PWriteSTArray [IR.CVar arrN, intLit 0, intLit 41])
+                      (lamE ignN (appsE (IR.CVar helperF) [IR.CVar arrN, IR.CVar envP])))))))
+        (scoped, _) = O.runFresh (O.scopeSharedCalls False IM.empty crateBody) 97000
+    check "Wave 6A 1 PSTBind continuation lambda does not float helperF call"
+      True
+      (X.equalErased crateBody scoped)
+    case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty False S.empty M.empty M.empty (IR.CApp scoped (intLit 0)) of
+      T.Left err -> fail ("Wave 6A 1 end-to-end ST codegen failed: " ++ H.unpack err)
+      T.Right (_, chunks) -> do
+        let ir = unlines (map H.unpack chunks)
+            workerSym = "@mlf.st.worker." ++ show (O.nameId helperF)
+            splitDefs [] = []
+            splitDefs (l : ls)
+              | "define " `isPrefixOf` l =
+                  let (body, rest) = break (== "}") ls
+                   in (l : body) : splitDefs (drop 1 rest)
+              | otherwise = splitDefs ls
+            defs = splitDefs (lines ir)
+            callerDefs = [d | d <- defs, any ("@mlf_st_new_array" `isInfixOf`) d]
+            callerCallsWorker =
+              not (null callerDefs)
+                && all (\d -> any (("call ptr " ++ workerSym ++ "(") `isInfixOf`) d) callerDefs
+                && all (\d -> not (any ("call ptr @mlf_execute_st_lazy(" `isInfixOf`) d)) callerDefs
+            hasWorkerDef = any (\d -> case d of { hdr : _ -> ("define private ptr " ++ workerSym ++ "(") `isPrefixOf` hdr; [] -> False }) defs
+        check "Wave 6A 1 caller directly calls helperF @mlf.st.worker. with 0 @mlf_execute_st_lazy"
+          True
+          (hasWorkerDef && callerCallsWorker)
+
+  -- 2. Positive control: scopeSharedCalls must NOT float calls out of one-shot PIOBind continuation lambdas.
+  do
+    let ioFn = name 96100
+        aVar = name 96101
+        bVar = name 96102
+        actV = name 96103
+        ignV = name 96104
+        arities = IM.fromList [(96100, 2)]
+        term = ioBind (IR.CVar actV) (lamE ignV (appsE (IR.CVar ioFn) [IR.CVar aVar, IR.CVar bVar]))
+        (scoped, nextId) = O.runFresh (O.scopeSharedCalls True arities term) 97100
+    check "Wave 6A 2 PIOBind continuation lambda does not float ioFn call"
+      True
+      (X.equalErased term scoped && nextId == 97100)
+
+  -- 3. Negative/sharing control: nested multi-shot CLam inside PSTBind continuation MUST float
+  --    strictly outside inner CLam and strictly inside outer PSTBind continuation.
+  do
+    let pureFn = name 96200
+        aVar = name 96201
+        bVar = name 96202
+        actV = name 96203
+        ignV = name 96204
+        cbArg = name 96205
+        mapV = name 96206
+        xsV = name 96207
+        arities = IM.fromList [(96200, 2)]
+        pureCall = appsE (IR.CVar pureFn) [IR.CVar aVar, IR.CVar bVar]
+        innerCb = lamE cbArg (prim T.PAddInt [pureCall, IR.CVar cbArg])
+        term = stBind (IR.CVar actV) (lamE ignV (stRet (appsE (IR.CVar mapV) [innerCb, IR.CVar xsV])))
+        (scoped, nextId) = O.runFresh (O.scopeSharedCalls True arities term) 97200
+        placedCorrectly = case scoped of
+          IR.CApp (IR.CApp (IR.CPrim T.PSTBind) (IR.CVar aOut))
+            (IR.CLam iOut _
+              (IR.CApp (IR.CPrim T.PSTReturn)
+                (IR.CApp (IR.CApp (IR.CVar mOut)
+                  (IR.CLet fOut _ rhsOut
+                    (IR.CLam cOut _
+                      (IR.CApp (IR.CApp (IR.CPrim T.PAddInt) (IR.CVar fUse)) (IR.CVar cUse)))))
+                  (IR.CVar xsOut)))) ->
+            O.eqName actV aOut
+              && O.eqName ignV iOut
+              && O.eqName mapV mOut
+              && O.eqName xsV xsOut
+              && O.eqName cbArg cOut
+              && O.eqName cbArg cUse
+              && O.nameId fOut == 97200
+              && O.eqName fOut fUse
+              && X.equalErased pureCall rhsOut
+          _ -> False
+    check "Wave 6A 3 floated CLet sits outside inner multi-shot CLam and inside outer PSTBind continuation"
+      True
+      (placedCorrectly && nextId == 97201)
+
+  -- 4. Shadowing control: PSTBind binder shadowing a worker in arities must NOT float inside nested CLam.
+  do
+    let shadFn = name 96300
+        aVar = name 96301
+        bVar = name 96302
+        actV = name 96303
+        cbArg = name 96304
+        arities = IM.fromList [(96300, 2)]
+        term = stBind (IR.CVar actV) (lamE shadFn (stRet (lamE cbArg (appsE (IR.CVar shadFn) [IR.CVar aVar, IR.CVar bVar]))))
+        (scoped, nextId) = O.runFresh (O.scopeSharedCalls True arities term) 97300
+    check "Wave 6A 4 PSTBind binder shadowing worker in arities prevents invalid float"
+      True
+      (X.equalErased term scoped && nextId == 97300)
+
+  -- 4b. Deep PSTBind chain stack-safety control for strict `seq bodyArities` deletion.
+  do
+    let pureFn = name 96400
+        aVar = name 96401
+        bVar = name 96402
+        cbArg = name 96403
+        arities = IM.fromList [(96400, 2)]
+        tailExpr = stRet (lamE cbArg (appsE (IR.CVar pureFn) [IR.CVar aVar, IR.CVar bVar]))
+        deepTerm =
+          foldr
+            (\i acc -> stBind (stRet (intLit 0)) (lamE (name (98000 + i)) acc))
+            tailExpr
+            [1 .. 2500]
+        (scoped, nextId) = O.runFresh (O.scopeSharedCalls True arities deepTerm) 200000
+    _ <- evaluate scoped
+    check "Wave 6A 4b 2500-deep PSTBind chain forces bodyArities without stack overflow and floats tail callback"
+      200001
+      nextId
+
+  -- 4c. Runtime ST side-effect & lazy-panic semantics control (re-running same ST action across mutation).
+  do
+    let (r1, r2) =
+          H.v_runST
+            (H.v_stBind (H.v_newSTArray 1 (10 :: H.Int)) (\arr ->
+              let act = H.v_readSTArray arr 0
+                  unusedLazy :: H.Int
+                  unusedLazy = error "unused-lazy-st-value"
+               in H.v_stBind act (\first ->
+                    H.v_stBind (H.v_writeSTArray arr 0 99) (\_ ->
+                      H.v_stBind (H.v_stReturn unusedLazy) (\_ ->
+                        H.v_stBind act (\second ->
+                          H.v_stReturn (first, second)))))))
+    check "Wave 6A 4c re-running same ST action across mutation preserves distinct effects and keeps unused lazy panic unforced"
+      (10 :: H.Int, 99 :: H.Int)
+      (r1, r2)
+
+  -- 5. Separate.fingerprintFrom / fingerprintStateFrom 4-way parity:
+  --    canonical seeds vs negative/large non-canonical seeds vs non-ASCII Unicode vs nonzero start index.
+  do
+    let longAscii = concat (replicate 300 "abcdEFGH0123")
+        mixedUnicode = concat (replicate 150 "ascii_") ++ "αβγ-漢字-🚀" ++ concat (replicate 150 "_tail")
+        samples =
+          [ "",
+            "a",
+            "abc",
+            "abcd",
+            "hello world 1234567890",
+            "αβγ-漢字-🚀",
+            longAscii,
+            mixedUnicode
+          ]
+        seeds :: [(H.Int, H.Int)]
+        seeds =
+          [ (0, 1),
+            (12345, 67890),
+            (2147483646, 2147483628),
+            (-1, 1),
+            (-999999, -42),
+            (2147483647, 1),
+            (1, 2147483629),
+            (5000000000, 3000000000)
+          ]
+    forM_ samples $ \s -> do
+      let txt = H.literal s
+          chars = H.v_textToChars txt
+      forM_ seeds $ \(a, b) -> do
+        check ("Wave 6A 5 fingerprintFrom i=0 parity (" ++ take 16 s ++ "," ++ show (a, b) ++ ")")
+          (Separate.fingerprintChars chars a b)
+          (Separate.fingerprintFrom txt 0 a b)
+        check ("Wave 6A 5 fingerprintStateFrom i=0 parity (" ++ take 16 s ++ "," ++ show (a, b) ++ ")")
+          (Separate.fingerprintStateChars chars a b)
+          (Separate.fingerprintStateFrom txt 0 a b)
+      let startIdx = if length s > 3 then 3 else 1
+      check ("Wave 6A 5 fingerprintFrom nonzero i parity (" ++ take 16 s ++ ")")
+        (Separate.fingerprintIndexedFrom txt startIdx 0 1)
+        (Separate.fingerprintFrom txt startIdx 0 1)
+      check ("Wave 6A 5 fingerprintStateFrom nonzero i parity (" ++ take 16 s ++ ")")
+        (Separate.fingerprintIndexedStateFrom txt startIdx 0 1)
+        (Separate.fingerprintStateFrom txt startIdx 0 1)
+
+  -- 6. Bitstream UTF-8 round-trip (ASCII + 2/3/4-byte Unicode + >4096B + direct getUtf8At).
+  do
+    let utf8Samples =
+          [ "",
+            "plain ascii identifier 0123456789",
+            "café-αβγ-漢字-🚀-end",
+            concat (replicate 600 "longAsciiChunk_")
+          ]
+        vals = map (Bitstream.VText . H.literal) utf8Samples
+    encRes <- Bitstream.encode Bitstream.defaultLimits 1 vals
+    case encRes of
+      T.Left err -> fail ("Wave 6A 6 Bitstream.encode failed: " ++ H.unpack err)
+      T.Right bytes -> do
+        decRes <- Bitstream.decode Bitstream.defaultLimits 1 bytes
+        case decRes of
+          T.Left err -> fail ("Wave 6A 6 Bitstream.decode failed: " ++ H.unpack err)
+          T.Right decoded -> do
+            let got = [H.unpack t | Bitstream.VText t <- decoded]
+            check "Wave 6A 6 Bitstream encode/decode UTF-8 round-trip" utf8Samples got
+    forM_ utf8Samples $ \s -> do
+      let txt = H.literal s
+          nBytes = H.v_stringUtf8Length txt
+          Bitstream.Read parse = Bitstream.getUtf8At nBytes []
+      raw <- Prim.byteArrayFromString txt
+      res <- parse (Bitstream.Cursor raw 0 (nBytes * 8))
+      case res of
+        T.Left err -> fail ("Wave 6A 6 Bitstream.getUtf8At failed: " ++ H.unpack err)
+        T.Right (got, _) ->
+          check ("Wave 6A 6 Bitstream.getUtf8At parity (" ++ take 16 s ++ ")") s (H.unpack got)
+
 run :: IO ()
-run = wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
