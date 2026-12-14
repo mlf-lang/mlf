@@ -238,6 +238,7 @@ datatypeKindChecks = do
       container = T.DataDeclK "Container" [("f",T.KArrow T.Star T.Star),("a",T.Star)]
         [con "MkContainer" [T.Application (T.Parameter "f") (T.Parameter "a")]]
       wrapped = declaration "Wrapped" [con "MkWrapped" [T.Applied "Container" [scalar "[]",int]]]
+      diagnostic :: T.Either H.String a -> Maybe String
       diagnostic result = case result of
         T.Left msg -> Just (H.unpack msg)
         T.Right _ -> Nothing

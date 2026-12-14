@@ -5,6 +5,7 @@ import argparse
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import hashlib
 import json
@@ -23,9 +24,25 @@ WORLD_EXPECTED = b"7\n7\n9\n11\n0\n17\n7\n"
 
 sys.path.insert(0, str(ROOT / "tools/testing"))
 sys.path.insert(0, str(ROOT / "tools/shared"))
+import build
 import events
 from artifact_binary_cases import corpus
 from artifact_binary_reference import Invalid, Limits, explicit_document, read_document
+from test_direct import authenticate_build
+
+DEFAULT_TIMEOUT = 600
+HOST_PROBES = (
+    "Graphs",
+    "Vector",
+    "World",
+    "DeclQueryControls",
+    "ImportBindings",
+    "PreparedImports",
+    "FragmentAdmission",
+    "DeclCore",
+)
+PRODUCER_PACKAGES = (*build.PACKAGES, "filepath")
+LOCAL_IMPORT_RE = re.compile(r"^\s*import\s+(?:qualified\s+)?([A-Z][A-Za-z0-9_.]*)", re.MULTILINE)
 
 VECTOR_FAILURES = {
     **dict.fromkeys(["read-negative", "read-end", "huge", "get-end", "set-end"], b"IndexVec index out of bounds"),
@@ -77,13 +94,13 @@ def observe(identity, action, *args, **kwargs):
     return value
 
 
-def run(argv, expected=None, failure=None, stdout=None):
+def run(argv, expected=None, failure=None, stdout=None, timeout=DEFAULT_TIMEOUT):
     result = subprocess.run(
         list(map(str, argv)),
         cwd=ROOT,
         stdout=stdout or subprocess.PIPE,
         stderr=subprocess.PIPE,
-        timeout=360,
+        timeout=timeout,
     )
     if failure is not None:
         if result.returncode == 0 or failure not in result.stderr:
@@ -93,6 +110,182 @@ def run(argv, expected=None, failure=None, stdout=None):
             f"{argv}: exit {result.returncode}, stdout={result.stdout!r}, stderr={result.stderr[-1200:]!r}"
         )
     return result.stdout
+
+
+def sha(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def regular_file(path):
+    path = Path(path).absolute()
+    if path.resolve(strict=True) != path or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"real regular input required: {path}")
+    return path
+
+
+def snapshot_objects(old_objects):
+    path = Path(old_objects)
+    if path.is_symlink():
+        raise ValueError(f"unexpected symlink for producer objects: {path}")
+    root = path.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError(f"producer objects directory missing: {root}")
+    entries = {}
+    for entry in sorted(root.rglob("*")):
+        info = entry.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"unexpected symlink in producer objects: {entry}")
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise ValueError(f"unexpected nonregular entry in producer objects: {entry}")
+        if stat.S_ISREG(info.st_mode):
+            entries[entry.relative_to(root).as_posix()] = sha(entry)
+    return entries
+
+
+def authenticate_producer_objects(old_objects, object_inputs):
+    """Verify the producer's read-only object/interface directory in place."""
+    if not isinstance(object_inputs, dict) or not object_inputs:
+        raise ValueError("producer omitted object/interface inventory")
+    for key in object_inputs:
+        rel = Path(key)
+        if rel.is_absolute() or ".." in rel.parts or len(rel.parts) < 2 or rel.parts[0] != "objects":
+            raise ValueError(f"unsafe producer object path: {key}")
+    root = Path(old_objects).resolve(strict=True)
+    snapshot = snapshot_objects(old_objects)
+    actual_keys = {"objects/" + rel for rel in snapshot}
+    expected_keys = set(object_inputs)
+    if actual_keys != expected_keys:
+        raise ValueError("producer object/interface path set differs from receipt")
+    link_objects = []
+    for rel, digest in snapshot.items():
+        if digest != object_inputs["objects/" + rel]:
+            raise ValueError(f"producer object changed: {root / rel}")
+        if rel.endswith(".o") and rel != "Main.o":
+            link_objects.append(root / rel)
+    if not link_objects:
+        raise ValueError("producer has no authenticated linkable objects")
+    return link_objects, snapshot
+
+
+def verify_readonly_objects(old_objects, expected_snapshot):
+    if snapshot_objects(old_objects) != expected_snapshot:
+        raise ValueError("producer objects modified during indexvec build")
+
+
+def producer_ghc_flags(producer):
+    optimization = producer.get("optimization")
+    if optimization not in ("0", "2"):
+        raise ValueError(f"unsupported producer optimization level: {optimization!r}")
+    # Compile only the leaf test harness modules at -O0 while linking the
+    # authenticated producer's precompiled objects (typically -O2), avoiding
+    # multi-minute GHC optimization passes over 5k-line fixture modules.
+    flags = [
+        "-v0",
+        "-w",
+        "-package-env", "-",
+        "-clear-package-db",
+        "-global-package-db",
+        "-no-user-package-db",
+        "-hide-all-packages",
+        "-O0",
+        *build.DEMAND_FLAGS,
+    ]
+    for package in PRODUCER_PACKAGES:
+        flags.extend(["-package", package])
+    return flags
+
+
+def prepare_producer(receipt_arg, emlf, out, root=ROOT):
+    receipt_path = regular_file(receipt_arg)
+    producer_dir = receipt_path.parent
+    if out.is_relative_to(producer_dir) or producer_dir.is_relative_to(out):
+        raise ValueError("output must be disjoint from the read-only producer")
+    expected_emlf = (producer_dir / "bin/emlf").resolve(strict=True)
+    if emlf != expected_emlf:
+        raise ValueError(f"compiler {emlf} does not match producer {expected_emlf}")
+    producer = authenticate_build(receipt_path, producer_dir / "bin", root=root)
+    old_objects = producer_dir / "objects"
+    link_objects, objects_before = authenticate_producer_objects(old_objects, producer.get("object_inputs"))
+    return {
+        "ghc": producer["ghc"]["path"],
+        "cc": producer["cc"]["path"],
+        "old_objects": old_objects,
+        "link_objects": link_objects,
+        "objects_before": objects_before,
+        "ghc_flags": producer_ghc_flags(producer),
+    }
+
+
+def local_probe_modules(entry_name, source_dir=HERE):
+    """Return local tests/indexvec module sources in dependency-first order."""
+    available = {path.stem: path for path in source_dir.glob("*.hs")}
+    if entry_name not in available:
+        raise ValueError(f"missing probe source: {source_dir / (entry_name + '.hs')}")
+    order = []
+    visiting = set()
+    visited = set()
+
+    def visit(stem):
+        if stem in visited:
+            return
+        if stem in visiting:
+            raise ValueError(f"cyclic local probe import involving {stem}")
+        visiting.add(stem)
+        text = available[stem].read_text(encoding="utf-8")
+        for imported in sorted(set(LOCAL_IMPORT_RE.findall(text))):
+            if imported != stem and imported in available:
+                visit(imported)
+        visiting.remove(stem)
+        visited.add(stem)
+        order.append(stem)
+
+    visit(entry_name)
+    return [available[stem] for stem in order]
+
+
+def probe_compile_command(producer_context, source, obj_dir):
+    stem = Path(source).stem
+    return [
+        producer_context["ghc"],
+        "-c",
+        *producer_context["ghc_flags"],
+        "-i",
+        "-i" + str(producer_context["old_objects"]),
+        "-i" + str(obj_dir),
+        "-o",
+        str(obj_dir / (stem + ".o")),
+        "-ohi",
+        str(obj_dir / (stem + ".hi")),
+        str(source),
+    ]
+
+
+def probe_link_command(producer_context, probe_objects, host_objects, binary):
+    return [
+        producer_context["ghc"],
+        *producer_context["ghc_flags"],
+        *[str(path) for path in probe_objects],
+        *[str(path) for path in producer_context["link_objects"]],
+        *[str(path) for path in host_objects],
+        "-o",
+        str(binary),
+    ]
+
+
+def rejected_ghc_command(producer_context, source):
+    return [
+        producer_context["ghc"],
+        "-c",
+        *producer_context["ghc_flags"],
+        "-i",
+        "-i" + str(producer_context["old_objects"]),
+        "-fno-code",
+        str(source),
+    ]
 
 
 def graph_observations(document):
@@ -142,6 +335,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path)
     parser.add_argument(
+        "--build-receipt",
+        type=Path,
+        help="authenticated shared-ghc receipt whose read-only objects are reused for host probes",
+    )
+    parser.add_argument(
         "--reference-manager", type=Path, help="optional pre-change manager for plan and diagnostic comparison"
     )
     parser.add_argument("--reference-compiler", type=Path, help="compatible compiler for cross-crate byte comparison")
@@ -158,8 +356,11 @@ def main():
         parser.error("--compiler and --output are required")
     events.plan(ids)
     out = args.output.resolve()
-    out.mkdir(parents=True, exist_ok=False)
     emlf = args.compiler.resolve(strict=True)
+    producer_context = None
+    if args.build_receipt is not None:
+        producer_context = prepare_producer(args.build_receipt, emlf, out)
+    out.mkdir(parents=True, exist_ok=False)
     observe("packages", compare_managers, out / "packages", emlf.with_name("mlfpkg"), args.reference_manager)
     observe("crates", check_crates, run, out / "crates", emlf, args.reference_compiler)
     observe("interfaces", check_interfaces, run, out / "interfaces", emlf, args.reference_compiler)
@@ -169,9 +370,10 @@ def main():
         subprocess.check_output(["pkg-config", "--cflags", "--libs", "gmp"], text=True)
     )
     host = []
+    cc_bin = producer_context["cc"] if producer_context is not None else "cc"
     for source in [ROOT / "host/ghc/cbits/host.c", ROOT / "runtime/mlf_process_supervisor.c"]:
         obj = out / (source.stem + ".o")
-        run(["cc", "-O2", "-Iruntime", "-c", source, "-o", obj])
+        run([cc_bin, "-O2", "-Iruntime", "-c", source, "-o", obj])
         host.append(obj)
     ghc = [
         "ghc",
@@ -183,12 +385,21 @@ def main():
         "-i" + str(HERE),
         *["-i" + str(d) for d in sorted((ROOT / "libraries").iterdir())],
     ]
-    for name in ["Graphs", "Vector", "World", "DeclQueryControls", "ImportBindings", "PreparedImports", "FragmentAdmission", "DeclCore"]:
+    for name in HOST_PROBES:
         obj = out / name
         obj.mkdir()
-        test_roots = [HERE, ROOT / "tests/shared", ROOT / "testing"] if name == "Graphs" else []
-        run([*ghc, *["-i" + str(root) for root in test_roots], "-odir", obj, "-hidir", obj,
-             HERE / (name + ".hs"), *host, "-o", obj / "probe"])
+        if producer_context is not None:
+            probe_objects = []
+            for module_source in local_probe_modules(name):
+                run(probe_compile_command(producer_context, module_source, obj))
+                probe_objects.append(obj / (module_source.stem + ".o"))
+            run(probe_link_command(producer_context, probe_objects, host, obj / "probe"))
+        else:
+            test_roots = [HERE, ROOT / "tests/shared", ROOT / "testing"] if name == "Graphs" else []
+            run([*ghc, *["-i" + str(root) for root in test_roots], "-odir", obj, "-hidir", obj,
+                 HERE / (name + ".hs"), *host, "-o", obj / "probe"])
+    if producer_context is not None:
+        verify_readonly_objects(producer_context["old_objects"], producer_context["objects_before"])
     observe("host/graphs", run,
         [out / "Graphs/probe"],
         expected=b"1032 ordered SCC and reach comparisons, query DAG and package controls passed\n",
@@ -259,8 +470,15 @@ def main():
     # The invalid declarations are still exported and checked even though main is harmless.
     for name, ghc_diagnostic, mlf_diagnostic in COMPILE_NEGATIVES:
         source = HERE / (name + ".hs")
-        observe(f"rejected/{name}/ghc", run, [*ghc, "-fno-code", source], failure=ghc_diagnostic)
+        ghc_check = (
+            rejected_ghc_command(producer_context, source)
+            if producer_context is not None
+            else [*ghc, "-fno-code", source]
+        )
+        observe(f"rejected/{name}/ghc", run, ghc_check, failure=ghc_diagnostic)
         observe(f"rejected/{name}/mlf", run, [*mlf, "--type", source], failure=mlf_diagnostic)
+    if producer_context is not None:
+        verify_readonly_objects(producer_context["old_objects"], producer_context["objects_before"])
 
     # The separate Python reader decides which default-limit wire files are valid.
     codec = HERE / "CodecProbe.hs"
