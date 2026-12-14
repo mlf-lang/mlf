@@ -2,7 +2,10 @@
 module OptimizationLLVM (run, main) where
 
 import Control.Monad (forM_, unless, when)
-import Control.Exception (ErrorCall, displayException, evaluate, try)
+import Control.Exception (ErrorCall, bracket, displayException, evaluate, try)
+import System.Directory (createDirectory, doesDirectoryExist, doesFileExist, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
+import System.IO (hClose, openBinaryTempFile)
+import qualified Bootstrap.CrateCodegen as CrateCodegen
 import qualified Bootstrap.LLVM.StrictFields as Fields
 import Data.List (find, findIndex, isInfixOf, isPrefixOf, isSuffixOf, stripPrefix, tails)
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
@@ -2843,8 +2846,544 @@ stToIOJoinPureChecks = do
   checkStToIO "stToIO direct-recursive-loop" directLoopProg True
   checkStToIO "stToIO nested-stBind-loop" nestedBindProg True
 
+m25bV2AstraAuditChecks :: IO ()
+m25bV2AstraAuditChecks = do
+  -- Helpers matching #12 state.valid.* same-slot/same-value write-barrier audit.
+  let parseStateStore :: String -> Maybe (String, String)
+      parseStateStore line = do
+        afterStore <- stripPrefix "  store ptr " line
+        let (val, rest) = break (== ',') afterStore
+        afterComma <- stripPrefix ", ptr " rest
+        let (slot, tailStr) = break (== ',') afterComma
+        if tailStr == ", align 8, !tbaa !4" && not (null val) && not (null slot)
+          then Just (val, slot)
+          else Nothing
+      matchesStateWb :: String -> String -> String -> Bool
+      matchesStateWb slot val line =
+        "  call void @mlf.wb.slot(ptr " `isPrefixOf` line
+          && (", ptr " ++ slot ++ ", ptr " ++ val ++ ")") `isSuffixOf` line
+      isBlockLabel :: String -> Bool
+      isBlockLabel line = not (null line) && not (" " `isPrefixOf` line) && last line == ':'
+      llvmFunctionBlocks :: String -> [String]
+      llvmFunctionBlocks text = go (lines text)
+        where
+          go [] = []
+          go (l : ls)
+            | "define " `isPrefixOf` l =
+                let (body, rest) = break (== "}") ls
+                 in case rest of
+                      ("}" : after) -> unlines (l : body ++ ["}"]) : go after
+                      _ -> [unlines (l : body)]
+            | otherwise = go ls
+      findStateValidFn :: String -> Maybe String
+      findStateValidFn ir = find ("state.valid." `isInfixOf`) (llvmFunctionBlocks ir)
+      hasStateValidStore :: String -> Bool
+      hasStateValidStore text = go False (lines text)
+        where
+          go _ [] = False
+          go inValid (l : ls)
+            | "state.valid." `isPrefixOf` l = go True ls
+            | isBlockLabel l = go False ls
+            | inValid =
+                case parseStateStore l of
+                  Just _ -> True
+                  Nothing -> go True ls
+            | otherwise = go False ls
+      hasStateValidWriteBarrier :: String -> Bool
+      hasStateValidWriteBarrier text = go False (lines text)
+        where
+          go _ [] = False
+          go inValid (l : ls)
+            | "state.valid." `isPrefixOf` l = go True ls
+            | isBlockLabel l = go False ls
+            | inValid =
+                case (parseStateStore l, ls) of
+                  (Just (val, slot), l2 : _) | matchesStateWb slot val l2 -> True
+                  _ -> go True ls
+            | otherwise = go False ls
+      stripStateValidWriteBarrier :: String -> String
+      stripStateValidWriteBarrier text = unlines (go False (lines text))
+        where
+          go _ [] = []
+          go inValid (l : ls)
+            | "state.valid." `isPrefixOf` l = l : go True ls
+            | isBlockLabel l = l : go False ls
+            | inValid =
+                case (parseStateStore l, ls) of
+                  (Just (val, slot), l2 : rest)
+                    | matchesStateWb slot val l2 -> l : go True rest
+                  _ -> l : go True ls
+            | otherwise = l : go False ls
+      isJoinEntryLabel :: String -> Bool
+      isJoinEntryLabel line =
+        case stripPrefix "join." line of
+          Just rest
+            | not (null rest) && last rest == ':' ->
+                let digits = init rest
+                 in not (null digits) && all (\c -> c >= '0' && c <= '9') digits
+          _ -> False
+      hasJoinBlockPhi :: String -> Bool
+      hasJoinBlockPhi text = go False (lines text)
+        where
+          go _ [] = False
+          go inJoin (l : ls)
+            | isJoinEntryLabel l = go True ls
+            | isBlockLabel l = go False ls
+            | inJoin && ("  %jp." `isPrefixOf` l) && (" = phi ptr " `isInfixOf` l) = True
+            | otherwise = go inJoin ls
+
+      -- 1. P0: ScalarHint.exprHintExit on CJoin / CJoinRec (N | S Int) + 2 positive controls.
+      mCs = M.fromList H.v_compareString [("N", (0, 0)), ("S", (1, 1)), ("Pair", (2, 2))]
+      mFam = Codegen.familyExhaustiveness [["N", "S"], ["Pair"]]
+      flagN = name 3101
+      flag2N = name 3108
+      argN = name 3102
+      joinN = name 3103
+      joinParam = name 3104
+      valBind = name 3105
+      arrBind = name 3106
+      ignBind = name 3107
+      wrapWrite valExpr =
+        lamE flagN
+          (lamE flag2N
+            (lamE argN
+              (prim T.PRunST
+                [ prim T.PSTBind
+                    [ prim T.PNewSTArray [intLit 1, IR.CCon "N"],
+                      lamE arrBind
+                        (letE valBind valExpr
+                          (IR.mkSeqCore IR.RepPtr (IR.CVar valBind)
+                            (prim T.PSTBind
+                              [ prim T.PWriteSTArray [IR.CVar arrBind, intLit 0, IR.CVar valBind],
+                                lamE ignBind (prim T.PReadSTArray [IR.CVar arrBind, intLit 0])
+                              ])))
+                    ]
+                ])))
+      -- Two jump sites + live joinParam prevent Core.hs:1781-84 single-use join inlining,
+      -- guaranteeing a real join phi alongside the dynamic S bypass.
+      cjoinMixedVal =
+        IR.CJoin IR.JoinPure joinN [(IR.RepPtr, joinParam)]
+          (IR.mkSeqCore IR.RepPtr (IR.CVar joinParam) (IR.CCon "N"))
+          (prim T.PIfThenElse
+            [ IR.CVar flagN,
+              IR.CJump joinN [IR.CVar argN],
+              prim T.PIfThenElse
+                [ IR.CVar flag2N,
+                  IR.CJump joinN [intLit 0],
+                  appE (IR.CCon "S") (IR.CVar argN)
+                ]
+            ])
+      cjoinRecMixedVal =
+        IR.CJoinRec IR.JoinPure
+          [ ( joinN,
+              [(IR.RepPtr, joinParam)],
+              prim T.PIfThenElse
+                [ prim T.PEqInt [IR.CVar joinParam, intLit 0],
+                  IR.CCon "N",
+                  IR.CJump joinN [prim T.PSubInt [IR.CVar joinParam, intLit 1]]
+                ]
+            )
+          ]
+          (prim T.PIfThenElse
+            [ IR.CVar flagN,
+              IR.CJump joinN [IR.CVar argN],
+              appE (IR.CCon "S") (IR.CVar argN)
+            ])
+      cjoinAllNVal =
+        IR.CJoin IR.JoinPure joinN [(IR.RepPtr, joinParam)]
+          (IR.mkSeqCore IR.RepPtr (IR.CVar joinParam) (IR.CCon "N"))
+          (prim T.PIfThenElse
+            [ IR.CVar flagN,
+              IR.CJump joinN [IR.CVar argN],
+              prim T.PIfThenElse
+                [ IR.CVar flag2N,
+                  IR.CJump joinN [intLit 0],
+                  IR.CCon "N"
+                ]
+            ])
+      emitWriteProg prog =
+        let hints = SH.inferErasedHints mCs mFam IM.empty prog
+            facts = WW.CodegenFacts CF.emptyFacts IM.empty hints
+         in Codegen.generatePreparedProgramWithStaticFamiliesFacts facts B.NoStaticBindings M.empty True S.empty mCs M.empty prog
+
+  check "M2.5b v3 P0a exprHint rejects CJoin N|S with direct S exit" True
+    (case SH.exprHint mCs mFam IM.empty cjoinMixedVal of { T.Nothing -> True; T.Just _ -> False })
+  case emitWriteProg (wrapWrite cjoinMixedVal) of
+    T.Left err -> fail ("M2.5b v3 P0a CJoin codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case findStateValidFn ir of
+        Nothing -> fail "M2.5b v3 P0a CJoin missing state.valid.* function block"
+        Just fnIr -> do
+          check "M2.5b v5 P0a CJoin N|S keeps %jp. phi ptr inside join.<n>: block of same function" True
+            (hasJoinBlockPhi fnIr)
+          check "M2.5b v5 neg-ctrl: hasJoinBlockPhi rejects join.exit.7 %jout.8 phi ptr" False
+            (hasJoinBlockPhi "join.exit.7:\n  %jout.8 = phi ptr [ %a, %b ]\n")
+          check "M2.5b v3 P0a CJoin N|S emits state.valid target slot store" True
+            (hasStateValidStore fnIr)
+          check "M2.5b v3 P0a CJoin N|S direct S exit preserves state.valid @mlf.wb.slot(" True
+            (hasStateValidWriteBarrier fnIr)
+          check "M2.5b v3 P0a negative control: stripping state.valid WB fails predicate" False
+            (hasStateValidWriteBarrier (stripStateValidWriteBarrier fnIr))
+
+  check "M2.5b v3 P0b exprHint rejects CJoinRec N|S with non-recursive direct S exit" True
+    (case SH.exprHint mCs mFam IM.empty cjoinRecMixedVal of { T.Nothing -> True; T.Just _ -> False })
+  case emitWriteProg (wrapWrite cjoinRecMixedVal) of
+    T.Left err -> fail ("M2.5b v3 P0b CJoinRec codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case findStateValidFn ir of
+        Nothing -> fail "M2.5b v3 P0b CJoinRec missing state.valid.* function block"
+        Just fnIr -> do
+          check "M2.5b v3 P0b CJoinRec N|S keeps joinrec. block in same function" True
+            ("joinrec." `isInfixOf` fnIr)
+          check "M2.5b v3 P0b CJoinRec N|S emits state.valid target slot store" True
+            (hasStateValidStore fnIr)
+          check "M2.5b v3 P0b CJoinRec N|S direct S exit preserves state.valid @mlf.wb.slot(" True
+            (hasStateValidWriteBarrier fnIr)
+          check "M2.5b v3 P0b negative control: stripping state.valid WB fails predicate" False
+            (hasStateValidWriteBarrier (stripStateValidWriteBarrier fnIr))
+
+  check "M2.5b v3 P0 pos-ctrl: all-N CJoin retains HintImmCtor" True
+    (case SH.exprHint mCs mFam IM.empty cjoinAllNVal of
+       T.Just SH.HintImmCtor -> True
+       _ -> False)
+  case emitWriteProg (wrapWrite cjoinAllNVal) of
+    T.Left err -> fail ("M2.5b v3 P0 all-N CJoin codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case findStateValidFn ir of
+        Nothing -> fail "M2.5b v3 P0 all-N CJoin missing state.valid.* function block"
+        Just fnIr -> do
+          check "M2.5b v5 P0 pos-ctrl: all-N CJoin keeps %jp. phi ptr inside join.<n>: block of same function" True
+            (hasJoinBlockPhi fnIr)
+          check "M2.5b v3 P0 pos-ctrl: all-N CJoin emits state.valid target slot store" True
+            (hasStateValidStore fnIr)
+          check "M2.5b v3 P0 pos-ctrl: all-N CJoin still elides state.valid @mlf.wb.slot(" False
+            (hasStateValidWriteBarrier fnIr)
+
+  -- Positive control 2: contified Double loop CJoinRec placed directly inside loopFn
+  -- preserves ReturnDouble unboxing (`define private double @mlf.result.` + `joinrec.` in same function).
+  let loopFn = name 3120
+      loopN = name 3121
+      loopAcc = name 3122
+      loopJoin = name 3123
+      loopK = name 3124
+      loopD = name 3125
+      contifiedDoubleBody =
+        IR.CJoinRec IR.JoinPure
+          [ ( loopJoin,
+              [(IR.RepInt, loopK), (IR.RepDouble, loopD)],
+              prim T.PIfThenElse
+                [ prim T.PEqInt [IR.CVar loopK, intLit 0],
+                  IR.CVar loopD,
+                  IR.CJump loopJoin
+                    [ prim T.PSubInt [IR.CVar loopK, intLit 1],
+                      prim T.PAddDouble [IR.CVar loopD, dblLit 1.0]
+                    ]
+                ]
+            )
+          ]
+          (IR.CJump loopJoin [IR.CVar loopN, IR.CVar loopAcc])
+      doubleLoopHints = IM.singleton 3125 SH.HintDouble
+      doubleLoopProg =
+        IR.CLetRec
+          [ ( loopFn,
+              IR.RepPtr,
+              IR.CLam loopN IR.RepInt
+                (IR.CLam loopAcc IR.RepDouble contifiedDoubleBody)
+            )
+          ]
+          (appE (appE (IR.CCon "Pair") (IR.CVar loopFn)) (IR.CVar loopFn))
+      dlHints = SH.inferErasedHints mCs mFam IM.empty doubleLoopProg
+      dlFacts = WW.CodegenFacts CF.emptyFacts IM.empty dlHints
+  check "M2.5b v3 P0 pos-ctrl: contified Double CJoinRec retains HintDouble" True
+    (case SH.exprHint mCs mFam doubleLoopHints contifiedDoubleBody of
+       T.Just SH.HintDouble -> True
+       _ -> False)
+  check "M2.5b v3 P0 pos-ctrl: contified Double CJoinRec retains canUnboxDoubleReturn" True
+    (SH.canUnboxDoubleReturn mCs mFam doubleLoopHints contifiedDoubleBody)
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts dlFacts B.NoStaticBindings M.empty True S.empty mCs M.empty doubleLoopProg of
+    T.Left err -> fail ("M2.5b v3 P0 Double loop codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case find ("define private double @mlf.result." `isPrefixOf`) (llvmFunctionBlocks ir) of
+        Nothing -> fail "M2.5b v3 P0 pos-ctrl: missing define private double @mlf.result. for contified Double CJoinRec"
+        Just fnIr ->
+          check "M2.5b v3 P0 pos-ctrl: same double @mlf.result. function contains joinrec." True
+            ("joinrec." `isInfixOf` fnIr)
+
+  -- Unique isolated temp scratch helper (openBinaryTempFile + createDirectory,
+  -- never deletes pre-existing paths; safe for concurrent runs).
+  let withTempCache tag action =
+        bracket
+          (do base <- getTemporaryDirectory
+              (stamp, handle) <- openBinaryTempFile base ("mlf-m25b-v3-cache-" ++ tag ++ "-")
+              hClose handle
+              pure stamp)
+          (\stamp -> do
+             stampExists <- doesFileExist stamp
+             when stampExists (removeFile stamp))
+          (\stamp ->
+             bracket
+               (let dir = stamp ++ ".d" in createDirectory dir >> pure dir)
+               (\dir -> do
+                  dirExists <- doesDirectoryExist dir
+                  when dirExists (removeDirectoryRecursive dir))
+               action)
+      runEmitChecked dir checked = do
+        res <- CrateCodegen.emitChecked (H.literal dir) False checked
+        case res of
+          T.Left err -> fail ("emitChecked failed: " ++ H.unpack err)
+          T.Right ok -> pure ok
+      runEmitCrateChecked dir checked = do
+        res <- CrateCodegen.emitCrateChecked (H.literal dir) False checked
+        case res of
+          T.Left err -> fail ("emitCrateChecked failed: " ++ H.unpack err)
+          T.Right ok -> pure ok
+      joinChunks = concatMap H.unpack
+
+  -- P1 #1 regression: unique directories per invocation + never touches pre-existing sibling dir.
+  withTempCache "p1-sentinel" $ \sentinelDir -> do
+    let sentinelFile = sentinelDir ++ "/keep.txt"
+    writeFile sentinelFile "untouched"
+    withTempCache "p1-sentinel" $ \dir1 ->
+      withTempCache "p1-sentinel" $ \dir2 -> do
+        check "M2.5b v3 P1 #1 concurrent withTempCache creates distinct dirs (dir1 /= dir2)" False (dir1 == dir2)
+        check "M2.5b v3 P1 #1 concurrent withTempCache does not collide with sentinel" False (dir1 == sentinelDir || dir2 == sentinelDir)
+    stillThere <- doesFileExist sentinelFile
+    check "M2.5b v3 P1 #1 pre-existing sentinel file remains untouched" True stillThere
+
+  -- 2. P1 #1: Generic `data Chain a = Done a | More (Chain a)`, T = Double vs T = Int
+  --    with Pair f f escape keeping recursive worker; check checkedInputKey, crateInputKey,
+  --    preparedKey separation AND bidirectional cold/warm emitChecked & emitCrateChecked!
+  let pairDecl = T.DataDecl "Pair" ["a", "b"] [T.ConstructorDecl "Pair" [T.Parameter "a", T.Parameter "b"]]
+      chainDecl =
+        T.DataDecl "Chain" ["a"]
+          [ T.ConstructorDecl "Done" [T.Parameter "a"],
+            T.ConstructorDecl "More" [T.Applied "Chain" [T.Parameter "a"]]
+          ]
+      tInt = T.XCon "Int" []
+      tDouble = T.XCon "Double" []
+      mkChainTerm elemTy =
+        let fN = name 3201
+            cN = name 3202
+            xN = name 3203
+            nextN = name 3204
+            chainTy = T.XCon "Chain" [elemTy]
+            fnTy = T.XArrow chainTy elemTy
+         in T.XWithData [chainDecl, pairDecl]
+              (T.XLetRec
+                [ ( fN,
+                    fnTy,
+                    T.XAbs cN chainTy
+                      (T.XCase (T.XVarTerm cN) elemTy
+                        [ T.XAlternative (T.XConstructorPattern "Done" [T.Just xN]) (T.XVarTerm xN),
+                          T.XAlternative (T.XConstructorPattern "More" [T.Just nextN])
+                            (T.XApp (T.XVarTerm fN) (T.XVarTerm nextN))
+                        ])
+                  )
+                ]
+                (T.XApp (T.XApp (T.XConstructor "Pair" [fnTy, fnTy]) (T.XVarTerm fN)) (T.XVarTerm fN)))
+  case (Checked.check (mkChainTerm tDouble), Checked.check (mkChainTerm tInt)) of
+    (T.Right cD, T.Right cI) -> do
+      case (LLVM.checkedInputKey False cD, LLVM.checkedInputKey False cI) of
+        (T.Right kD, T.Right kI) ->
+          check "M2.5b v2 P1 #1 Chain Double vs Int separates checkedInputKey" False (kD == kI)
+        _ -> fail "M2.5b v2 P1 #1 checkedInputKey failed"
+      case (LLVM.crateInputKey False cD, LLVM.crateInputKey False cI) of
+        (T.Right kD, T.Right kI) ->
+          check "M2.5b v2 P1 #1 Chain Double vs Int separates crateInputKey" False (kD == kI)
+        _ -> fail "M2.5b v2 P1 #1 crateInputKey failed"
+      case (LLVM.prepareChecked False cD, LLVM.prepareChecked False cI) of
+        (T.Right pD, T.Right pI) ->
+          check "M2.5b v2 P1 #1 Chain Double vs Int separates preparedKey" False
+            (LLVM.preparedKey pD == LLVM.preparedKey pI)
+        _ -> fail "M2.5b v2 P1 #1 prepareChecked failed"
+      (coldD, coldI) <-
+        case (LLVM.emitCheckedChunks False cD, LLVM.emitCheckedChunks False cI) of
+          (T.Right irD, T.Right irI) -> pure (joinChunks irD, joinChunks irI)
+          _ -> fail "M2.5b v2 P1 #1 cold emitCheckedChunks failed"
+      check "M2.5b v2 P1 #1 cold Chain Double emits double @mlf.result" True
+        ("define private double @mlf.result." `isInfixOf` coldD)
+      check "M2.5b v2 P1 #1 cold Chain Int does not emit double @mlf.result" False
+        ("define private double @mlf.result." `isInfixOf` coldI)
+      check "M2.5b v2 P1 #1 cold Chain Int defines boxed ptr @mlf.worker" True
+        ("define private ptr @mlf.worker." `isInfixOf` coldI)
+      check "M2.5b v2 P1 #1 cold Chain Double vs Int emitted LLVM differs" False (coldD == coldI)
+      withTempCache "p1-chain-d-then-i" $ \dir -> do
+        r1 <- runEmitChecked dir cD
+        r2 <- runEmitChecked dir cI
+        check "M2.5b v2 P1 #1 emitChecked Double->Int: Double matches cold" coldD (joinChunks (CrateCodegen.codeChunks r1))
+        check "M2.5b v2 P1 #1 emitChecked Double->Int: Int not inputReused" False (CrateCodegen.inputReused r2)
+        check "M2.5b v2 P1 #1 emitChecked Double->Int: Int not optimizedReused" False (CrateCodegen.optimizedReused r2)
+        check "M2.5b v2 P1 #1 emitChecked Double->Int: Int matches cold" coldI (joinChunks (CrateCodegen.codeChunks r2))
+      withTempCache "p1-chain-i-then-d" $ \dir -> do
+        r1 <- runEmitChecked dir cI
+        r2 <- runEmitChecked dir cD
+        check "M2.5b v2 P1 #1 emitChecked Int->Double: Int matches cold" coldI (joinChunks (CrateCodegen.codeChunks r1))
+        check "M2.5b v2 P1 #1 emitChecked Int->Double: Double not inputReused" False (CrateCodegen.inputReused r2)
+        check "M2.5b v2 P1 #1 emitChecked Int->Double: Double not optimizedReused" False (CrateCodegen.optimizedReused r2)
+        check "M2.5b v2 P1 #1 emitChecked Int->Double: Double matches cold" coldD (joinChunks (CrateCodegen.codeChunks r2))
+      withTempCache "p1-crate-d-then-i" $ \dir -> do
+        r1 <- runEmitCrateChecked dir cD
+        r2 <- runEmitCrateChecked dir cI
+        check "M2.5b v2 P1 #1 emitCrateChecked Double->Int: Double matches cold" coldD (joinChunks (CrateCodegen.codeChunks r1))
+        check "M2.5b v2 P1 #1 emitCrateChecked Double->Int: Int not inputReused" False (CrateCodegen.inputReused r2)
+        check "M2.5b v2 P1 #1 emitCrateChecked Double->Int: Int matches cold" coldI (joinChunks (CrateCodegen.codeChunks r2))
+      withTempCache "p1-crate-i-then-d" $ \dir -> do
+        r1 <- runEmitCrateChecked dir cI
+        r2 <- runEmitCrateChecked dir cD
+        check "M2.5b v2 P1 #1 emitCrateChecked Int->Double: Int matches cold" coldI (joinChunks (CrateCodegen.codeChunks r1))
+        check "M2.5b v2 P1 #1 emitCrateChecked Int->Double: Double not inputReused" False (CrateCodegen.inputReused r2)
+        check "M2.5b v2 P1 #1 emitCrateChecked Int->Double: Double matches cold" coldD (joinChunks (CrateCodegen.codeChunks r2))
+    (T.Left err, _) -> fail ("M2.5b v2 P1 #1 Checked.check Chain Double failed: " ++ H.unpack err)
+    (_, T.Left err) -> fail ("M2.5b v2 P1 #1 Checked.check Chain Int failed: " ++ H.unpack err)
+
+  -- 3. P1 #2: Sibling binder ID collision (`yN = xN = name 1140`) Int vs Double + alpha-equiv `yN = 1141`.
+  let tIntFn = T.XArrow tInt tInt
+      mkIdPairTermWith yId t2 =
+        let xN = name 1140
+            yN = name yId
+         in T.XWithData [pairDecl]
+              (T.XApp
+                (T.XApp (T.XConstructor "Pair" [tIntFn, T.XArrow t2 t2])
+                  (T.XAbs xN tInt (T.XVarTerm xN)))
+                (T.XAbs yN t2 (T.XVarTerm yN)))
+  case (Checked.check (mkIdPairTermWith 1140 tInt), Checked.check (mkIdPairTermWith 1140 tDouble), Checked.check (mkIdPairTermWith 1141 tDouble)) of
+    (T.Right cSameI, T.Right cSameD, T.Right cAlphaD) -> do
+      case (LLVM.checkedInputKey False cSameI, LLVM.checkedInputKey False cSameD, LLVM.checkedInputKey False cAlphaD) of
+        (T.Right kSameI, T.Right kSameD, T.Right kAlphaD) -> do
+          check "M2.5b v2 P1 #2 colliding ID 1140 Int vs Double separates checkedInputKey" False (kSameI == kSameD)
+          check "M2.5b v2 P1 #2 colliding ID 1140 Double == alpha-equiv ID 1141 Double checkedInputKey"
+            (H.unpack kSameD) (H.unpack kAlphaD)
+        _ -> fail "M2.5b v2 P1 #2 checkedInputKey failed"
+      (coldI, coldD) <-
+        case (LLVM.emitCheckedChunks False cSameI, LLVM.emitCheckedChunks False cSameD) of
+          (T.Right irI, T.Right irD) -> pure (joinChunks irI, joinChunks irD)
+          _ -> fail "M2.5b v2 P1 #2 cold emitCheckedChunks failed"
+      withTempCache "p1-id-i-then-d" $ \dir -> do
+        r1 <- runEmitChecked dir cSameI
+        r2 <- runEmitChecked dir cSameD
+        r3 <- runEmitChecked dir cAlphaD
+        check "M2.5b v2 P1 #2 Int->Double: Int matches cold" coldI (joinChunks (CrateCodegen.codeChunks r1))
+        check "M2.5b v2 P1 #2 Int->Double: Double not inputReused" False (CrateCodegen.inputReused r2)
+        check "M2.5b v2 P1 #2 Int->Double: Double matches cold" coldD (joinChunks (CrateCodegen.codeChunks r2))
+        check "M2.5b v2 P1 #2 alpha-equiv yN=1141 Double hits inputReused" True (CrateCodegen.inputReused r3)
+        check "M2.5b v2 P1 #2 alpha-equiv yN=1141 Double matches cold" coldD (joinChunks (CrateCodegen.codeChunks r3))
+      withTempCache "p1-id-d-then-i" $ \dir -> do
+        r1 <- runEmitChecked dir cSameD
+        r2 <- runEmitChecked dir cSameI
+        check "M2.5b v2 P1 #2 Double->Int: Double matches cold" coldD (joinChunks (CrateCodegen.codeChunks r1))
+        check "M2.5b v2 P1 #2 Double->Int: Int not inputReused" False (CrateCodegen.inputReused r2)
+        check "M2.5b v2 P1 #2 Double->Int: Int matches cold" coldI (joinChunks (CrateCodegen.codeChunks r2))
+    (T.Left err, _, _) -> fail ("M2.5b v2 P1 #2 Checked.check cSameI failed: " ++ H.unpack err)
+    (_, T.Left err, _) -> fail ("M2.5b v2 P1 #2 Checked.check cSameD failed: " ++ H.unpack err)
+    (_, _, T.Left err) -> fail ("M2.5b v2 P1 #2 Checked.check cAlphaD failed: " ++ H.unpack err)
+
+  -- 4. v3 P1 #2: 30-node fallthrough sharing (Int vs Bool without WriteSTArray/Double)
+  --    matches LLVM.hs cache key symmetry: E_Int and E_Bool both share join.fail,
+  --    emit byte-identical cold LLVM IR, and warm emitChecked/emitCrateChecked equal cold.
+  let tBool = T.XCon "Bool" []
+      tvA = T.XTyVar 3300
+      tyA = T.XVar tvA
+      tPolyF = T.XForall tvA T.XBot (T.XArrow (T.XArrow tyA tyA) tInt)
+      hasJoinFailCore :: IR.CoreExpr -> Bool
+      hasJoinFailCore expr =
+        case expr of
+          IR.CJoin _ (T.XName _ label) _ rhs body ->
+            H.unpack label == "join.fail" || hasJoinFailCore rhs || hasJoinFailCore body
+          IR.CJoinRec _ defs body ->
+            any (\(_, _, rhs) -> hasJoinFailCore rhs) defs || hasJoinFailCore body
+          IR.CLam _ _ body -> hasJoinFailCore body
+          IR.CApp f a -> hasJoinFailCore f || hasJoinFailCore a
+          IR.CLet _ _ rhs body -> hasJoinFailCore rhs || hasJoinFailCore body
+          IR.CLetRec defs body ->
+            any (\(_, _, rhs) -> hasJoinFailCore rhs) defs || hasJoinFailCore body
+          IR.CJump _ args -> any hasJoinFailCore args
+          IR.CCase scrut _ _ alts ->
+            hasJoinFailCore scrut || any (\(IR.CoreAlt _ b) -> hasJoinFailCore b) alts
+          _ -> False
+      mkFallthroughTerm tySecond =
+        let pN = name 3301
+            qN = name 3302
+            gN = name 3303
+            fN = name 3304
+            x1N = name 3305
+            x2N = name 3306
+            applyG13 e = iterate (T.XApp (T.XVarTerm gN)) e !! 13
+            mkBranch xN ty =
+              applyG13
+                (T.XApp
+                  (T.XTypeApp (T.XVarTerm fN) (T.XThen (T.XInner (T.XBottom ty)) T.XElim))
+                  (T.XAbs xN ty (T.XVarTerm xN)))
+            ifInt cond yes no =
+              T.XApp (T.XApp (T.XApp (T.XPrimitive T.PIfThenElse [tInt]) cond) yes) no
+         in T.XAbs pN tBool
+              (T.XAbs qN tBool
+                (T.XAbs gN tIntFn
+                  (T.XAbs fN tPolyF
+                    (ifInt (T.XVarTerm pN)
+                      (ifInt (T.XVarTerm qN) (T.XIntTerm 0) (mkBranch x1N tInt))
+                      (mkBranch x2N tySecond)))))
+      ftIntTerm = mkFallthroughTerm tInt
+      ftBoolTerm = mkFallthroughTerm tBool
+      ftDoubleTerm = mkFallthroughTerm tDouble
+  check "M2.5b v3 P1 #2 Core.optimizeCore shares join.fail on E_Int/E_Int" True
+    (hasJoinFailCore (Core.optimizeCore IS.empty (X.erase ftIntTerm)))
+  check "M2.5b v3 P1 #2 Core.optimizeCore shares join.fail on E_Int/E_Bool (no WriteSTArray)" True
+    (hasJoinFailCore (Core.optimizeCore IS.empty (X.erase ftBoolTerm)))
+  case (Checked.check ftIntTerm, Checked.check ftBoolTerm, Checked.check ftDoubleTerm) of
+    (T.Right cFtI, T.Right cFtB, T.Right cFtD) -> do
+      case (LLVM.checkedInputKey False cFtI, LLVM.checkedInputKey False cFtB, LLVM.checkedInputKey False cFtD) of
+        (T.Right kI, T.Right kB, T.Right kD) -> do
+          check "M2.5b v3 P1 #2 fallthrough E_Int == E_Bool checkedInputKey (preserves annotationReuse)"
+            (H.unpack kI) (H.unpack kB)
+          check "M2.5b v3 P1 #2 fallthrough E_Int /= E_Double checkedInputKey (Double positive control)"
+            False (kI == kD)
+        _ -> fail "M2.5b v3 P1 #2 checkedInputKey failed"
+      case (LLVM.crateInputKey False cFtI, LLVM.crateInputKey False cFtB) of
+        (T.Right kI, T.Right kB) ->
+          check "M2.5b v3 P1 #2 fallthrough E_Int == E_Bool crateInputKey"
+            (H.unpack kI) (H.unpack kB)
+        _ -> fail "M2.5b v3 P1 #2 crateInputKey failed"
+      (coldFtI, coldFtB) <-
+        case (LLVM.emitCheckedChunks False cFtI, LLVM.emitCheckedChunks False cFtB) of
+          (T.Right irI, T.Right irB) -> pure (joinChunks irI, joinChunks irB)
+          _ -> fail "M2.5b v3 P1 #2 cold emitCheckedChunks failed"
+      check "M2.5b v3 P1 #2 cold E_Int LLVM contains join. block" True ("\njoin." `isInfixOf` coldFtI)
+      check "M2.5b v3 P1 #2 cold E_Bool LLVM contains join. block" True ("\njoin." `isInfixOf` coldFtB)
+      check "M2.5b v3 P1 #2 cold E_Int == cold E_Bool LLVM byte-for-byte" coldFtI coldFtB
+      withTempCache "p1-ft-i-then-b" $ \dir -> do
+        r1 <- runEmitChecked dir cFtI
+        r2 <- runEmitChecked dir cFtB
+        check "M2.5b v3 P1 #2 emitChecked Int->Bool: Int matches cold" coldFtI (joinChunks (CrateCodegen.codeChunks r1))
+        check "M2.5b v3 P1 #2 emitChecked Int->Bool: Bool hits inputReused" True (CrateCodegen.inputReused r2)
+        check "M2.5b v3 P1 #2 emitChecked Int->Bool: Bool matches own cold" coldFtB (joinChunks (CrateCodegen.codeChunks r2))
+      withTempCache "p1-ft-b-then-i" $ \dir -> do
+        r1 <- runEmitChecked dir cFtB
+        r2 <- runEmitChecked dir cFtI
+        check "M2.5b v3 P1 #2 emitChecked Bool->Int: Bool matches cold" coldFtB (joinChunks (CrateCodegen.codeChunks r1))
+        check "M2.5b v3 P1 #2 emitChecked Bool->Int: Int hits inputReused" True (CrateCodegen.inputReused r2)
+        check "M2.5b v3 P1 #2 emitChecked Bool->Int: Int matches own cold" coldFtI (joinChunks (CrateCodegen.codeChunks r2))
+      withTempCache "p1-ft-crate-i-then-b" $ \dir -> do
+        r1 <- runEmitCrateChecked dir cFtI
+        r2 <- runEmitCrateChecked dir cFtB
+        check "M2.5b v3 P1 #2 emitCrateChecked Int->Bool: Int matches cold" coldFtI (joinChunks (CrateCodegen.codeChunks r1))
+        check "M2.5b v3 P1 #2 emitCrateChecked Int->Bool: Bool hits inputReused" True (CrateCodegen.inputReused r2)
+        check "M2.5b v3 P1 #2 emitCrateChecked Int->Bool: Bool matches own cold" coldFtB (joinChunks (CrateCodegen.codeChunks r2))
+      withTempCache "p1-ft-crate-b-then-i" $ \dir -> do
+        r1 <- runEmitCrateChecked dir cFtB
+        r2 <- runEmitCrateChecked dir cFtI
+        check "M2.5b v3 P1 #2 emitCrateChecked Bool->Int: Bool matches cold" coldFtB (joinChunks (CrateCodegen.codeChunks r1))
+        check "M2.5b v3 P1 #2 emitCrateChecked Bool->Int: Int hits inputReused" True (CrateCodegen.inputReused r2)
+        check "M2.5b v3 P1 #2 emitCrateChecked Bool->Int: Int matches own cold" coldFtI (joinChunks (CrateCodegen.codeChunks r2))
+    (T.Left err, _, _) -> fail ("M2.5b v3 P1 #2 Checked.check ftIntTerm failed: " ++ H.unpack err)
+    (_, T.Left err, _) -> fail ("M2.5b v3 P1 #2 Checked.check ftBoolTerm failed: " ++ H.unpack err)
+    (_, _, T.Left err) -> fail ("M2.5b v3 P1 #2 Checked.check ftDoubleTerm failed: " ++ H.unpack err)
+
 run :: IO ()
-run = stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

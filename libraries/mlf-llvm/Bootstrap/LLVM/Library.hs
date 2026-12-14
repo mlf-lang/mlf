@@ -519,7 +519,7 @@ module Bootstrap.LLVM.Library
                               WW.CodegenFacts;
   buildLibraryCodegenFacts tags ds checkedTerm strictRows newtypeRows importKeys liveIndexed localKeyIds origins =
     let {
-      ctorFacts = CF.fromFrontendMetadata tags strictRows newtypeRows;
+      ctorFacts = CF.fromDeclarations ds tags strictRows newtypeRows;
       rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
       rawHints = SH.extractCheckedHints ds checkedTerm
     } in finishLibraryCodegenFacts ctorFacts rawLocalWrappers rawHints importKeys liveIndexed origins;
@@ -555,16 +555,14 @@ module Bootstrap.LLVM.Library
       let { prefix = crateSymbol layout;
             exportCount = length paths;
             checkedTerm = Checked.term checked;
-            ctorFacts = CF.fromFrontendMetadata tags strictRows newtypeRows;
+            ctorFacts = CF.fromDeclarations ds tags strictRows newtypeRows;
             rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
-            rawHints = SH.extractCheckedHints ds checkedTerm;
-            trackedIds = IS.union (IM.keysSet rawHints) (IM.keysSet rawLocalWrappers);
+            trackedIds = IM.keysSet rawLocalWrappers;
             optPair =
               seq ctorFacts
                 (seq rawLocalWrappers
-                   (seq rawHints
-                      (seq trackedIds
-                         (Optimize.optimizeCheckedWithTrackedOrigins trackedIds (X.erase checkedTerm)))));
+                   (seq trackedIds
+                      (Optimize.optimizeCheckedWithTrackedOrigins trackedIds (X.erase checkedTerm))));
             optimized = fst optPair;
             origins = snd optPair };
       unwrapped <- if importCount <= 0 then Right optimized else unwrapFactoryWrapper optimized;
@@ -586,7 +584,7 @@ module Bootstrap.LLVM.Library
             plans = crateFamilyPlans tags ds;
             families = crateExhaustiveness ds;
             codegenFacts =
-              finishLibraryCodegenFacts ctorFacts rawLocalWrappers rawHints
+              finishLibraryCodegenFacts ctorFacts rawLocalWrappers IM.empty
                 importKeys liveIndexed origins };
       (,,,) entry llvm exportedDirect usedDirect <-
         Codegen.generatePreparedProgramWithDirectFamiliesFacts codegenFacts static families prefix exportSlots False S.empty tags plans body;
@@ -663,22 +661,20 @@ module Bootstrap.LLVM.Library
     (,) imports result <- crateParameters plain body (Checked.typeOf checked);
     validate result;
     let { checkedTerm = Checked.term checked;
-          ctorFacts = CF.fromFrontendMetadata tags strictRows newtypeRows;
+          ctorFacts = CF.fromDeclarations ds tags strictRows newtypeRows;
           rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
-          rawHints = SH.extractCheckedHints ds checkedTerm;
-          trackedIds = IS.union (IM.keysSet rawHints) (IM.keysSet rawLocalWrappers);
+          trackedIds = IM.keysSet rawLocalWrappers;
           optPair =
             seq ctorFacts
               (seq rawLocalWrappers
-                 (seq rawHints
-                    (seq trackedIds
-                       (Optimize.optimizeCheckedWithTrackedOrigins trackedIds (X.erase checkedTerm)))));
+                 (seq trackedIds
+                    (Optimize.optimizeCheckedWithTrackedOrigins trackedIds (X.erase checkedTerm))));
           optimized = fst optPair;
           origins = snd optPair;
           plans = crateFamilyPlans tags ds;
           families = crateExhaustiveness ds;
           codegenFacts =
-            finishLibraryCodegenFacts ctorFacts rawLocalWrappers rawHints
+            finishLibraryCodegenFacts ctorFacts rawLocalWrappers IM.empty
               IM.empty [] origins };
     if all (\arity -> arity == 0) arities then do {
       generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts Build.NoStaticBindings families False S.empty tags plans optimized;

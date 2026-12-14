@@ -72,6 +72,105 @@ module Bootstrap.RuntimeIR where {
   emptyConTable :: ConTable;
   emptyConTable = ConTable M.empty M.empty;
 
+  fieldToRep :: Field -> RuntimeRep;
+  fieldToRep field =
+    case field of {
+      Applied name [] ->
+        if eqString name "Int"
+        then RepInt
+        else if eqString name "Double"
+             then RepDouble
+             else if eqString name "Bool"
+                  then RepBool
+                  else RepPtr;
+      _ -> RepPtr
+    };
+
+  dataDeclConstructors :: DataDecl -> [] ConstructorDecl;
+  dataDeclConstructors decl =
+    case decl of {
+      DataDecl _ _ ctors -> ctors;
+      DataDeclK _ _ ctors -> ctors
+    };
+
+  buildConTable :: [] DataDecl -> Map String ([] Bool) -> Map String ((,) String ([] Bool)) -> ConTable;
+  buildConTable decls strictByCtor wrappers =
+    let {
+      addCtor acc (ConstructorDecl cname fields) =
+        let {
+          arity = L.length fields;
+          reps = L.map fieldToRep fields;
+          bits =
+            case M.lookup compareString cname strictByCtor of {
+              Just bs ->
+                if L.length bs == arity
+                then bs
+                else L.replicate arity False;
+              Nothing -> L.replicate arity False
+            };
+          next = M.insert compareString cname (ConInfo arity bits reps) acc
+        } in seq next next;
+      fromDecls =
+        L.foldlStrict
+          (\acc decl -> L.foldlStrict addCtor acc (dataDeclConstructors decl))
+          M.empty
+          decls;
+      withExtraStrict =
+        L.foldlStrict
+          (\acc ((,) cname bits) ->
+             if M.member compareString cname acc
+             then acc
+             else let {
+               arity = L.length bits;
+               next = M.insert compareString cname (ConInfo arity bits (L.replicate arity RepPtr)) acc
+             } in seq next next)
+          fromDecls
+          (M.toList strictByCtor)
+    } in ConTable withExtraStrict wrappers;
+
+  mergeConTableStrict :: Map String ([] Bool) -> ConTable -> ConTable;
+  mergeConTableStrict extraStrict (ConTable infos wrappers) =
+    if M.null extraStrict
+    then ConTable infos wrappers
+    else let {
+      mergeOne acc ((,) cname bits) =
+        case M.lookup compareString cname acc of {
+          Nothing ->
+            let {
+              arity = L.length bits;
+              next = M.insert compareString cname (ConInfo arity bits (L.replicate arity RepPtr)) acc
+            } in seq next next;
+          Just (ConInfo arity oldBits reps) ->
+            if L.length bits == arity
+            then let {
+              merged = L.zipWith (||) oldBits bits;
+              next = M.insert compareString cname (ConInfo arity merged reps) acc
+            } in seq next next
+            else acc
+        };
+      mergedInfos = L.foldlStrict mergeOne infos (M.toList extraStrict)
+    } in ConTable mergedInfos wrappers;
+
+  lookupConInfo :: ConTable -> String -> Maybe ConInfo;
+  lookupConInfo (ConTable infos _) cname = M.lookup compareString cname infos;
+
+  conFieldRep :: ConTable -> String -> Int -> RuntimeRep;
+  conFieldRep tbl cname idx =
+    case lookupConInfo tbl cname of {
+      Nothing -> RepPtr;
+      Just (ConInfo _ _ reps) -> L.fromMaybe RepPtr (L.at idx reps)
+    };
+
+  conFieldStrict :: ConTable -> String -> Int -> Bool;
+  conFieldStrict tbl cname idx =
+    case lookupConInfo tbl cname of {
+      Nothing -> False;
+      Just (ConInfo _ bits _) -> L.fromMaybe False (L.at idx bits)
+    };
+
+  lookupConWrapper :: ConTable -> String -> Maybe ((,) String ([] Bool));
+  lookupConWrapper (ConTable _ wrappers) key = M.lookup compareString key wrappers;
+
   xNameId :: XName -> Int;
   xNameId (XName i _) = i;
 
@@ -282,13 +381,17 @@ module Bootstrap.RuntimeIR where {
   -- Eliminate any leading default alternative lazily (matching surface XCase
   -- and Bootstrap.Runtime semantics where a leading default ignores scrutinee
   -- evaluation and any unreachable trailing arms).
-  mkCaseFromAlts :: CoreExpr -> RuntimeRep -> [] CoreAlt -> CoreExpr;
-  mkCaseFromAlts scrut resRep alts =
+  mkCaseFromAltsWithScrutRep :: CoreExpr -> RuntimeRep -> RuntimeRep -> [] CoreAlt -> CoreExpr;
+  mkCaseFromAltsWithScrutRep scrut scrutRep resRep alts =
     case alts of {
       (:) (CoreAlt (XDefaultPattern Nothing) body) _ -> body;
-      (:) (CoreAlt (XDefaultPattern (Just n)) body) _ -> CLet n RepPtr scrut body;
+      (:) (CoreAlt (XDefaultPattern (Just n)) body) _ -> CLet n scrutRep scrut body;
       _ -> CCase scrut Nothing resRep alts
     };
+
+  mkCaseFromAlts :: CoreExpr -> RuntimeRep -> [] CoreAlt -> CoreExpr;
+  mkCaseFromAlts scrut resRep alts =
+    mkCaseFromAltsWithScrutRep scrut RepPtr resRep alts;
 
   -- Strict O(k) tail-accumulating spine peelers (zero L.append).
   collectApplications :: [] CoreExpr -> CoreExpr -> (,) CoreExpr ([] CoreExpr);

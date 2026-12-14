@@ -160,65 +160,109 @@ module Bootstrap.LLVM.WorkerWrapper
           (,) (Just x) (Just y) -> Just (x || y);
           _ -> Nothing
         };
-      -- Returns Just True if every return branch is a proven Double or self-tail-call
-      -- with at least one non-recursive Double base case; Just False if only self-calls
-      -- or local join jumps; Nothing if any branch is not proven Double.
-      check activeJoins expr =
-        if SH.canUnboxDoubleReturn constructors families hints expr
-        then Just True
-        else case IR.isSeqCore expr of {
-          Just ((,) _ next) -> check activeJoins next;
-          Nothing ->
-            case expr of {
-              IR.CLet _ _ _ inner -> check activeJoins inner;
-              IR.CLetRec _ inner -> check activeJoins inner;
-              IR.CJoin _ j _ rhs inner ->
-                combine (check activeJoins rhs) (check (IS.insert (IR.xNameId j) activeJoins) inner);
-              IR.CJoinRec _ defs inner ->
-                let {
-                  nextJoins = L.foldlStrict (\s ((,,) j _ _) -> IS.insert (IR.xNameId j) s) activeJoins defs;
-                  defsRes =
-                    L.foldlStrict
-                      (\acc ((,,) _ _ rhs) -> combine acc (check nextJoins rhs))
-                      (Just False)
-                      defs
-                } in combine defsRes (check nextJoins inner);
-              IR.CJump j _ ->
-                if IS.member (IR.xNameId j) activeJoins
-                then Just False
-                else Nothing;
-              IR.CCase _ _ _ alts ->
-                case alts of {
-                  [] -> Nothing;
-                  _ ->
-                    L.foldlStrict
-                      (\acc (IR.CoreAlt _ armBody) -> combine acc (check activeJoins armBody))
-                      (Just False)
-                      alts
-                };
-              IR.CApp _ _ ->
-                case IR.applications expr of {
-                  (,) (IR.CPrim PIfThenElse) [_, yes, no] ->
-                    combine (check activeJoins yes) (check activeJoins no);
-                  (,) (IR.CPrim PSeq) [_, next] -> check activeJoins next;
-                  (,) (IR.CVar callee) args ->
-                    if IR.eqXName callee selfName && L.length args == arity
-                    then Just False
-                    else Nothing;
-                  _ -> Nothing
-                };
-              IR.CVar _ -> Nothing;
-              IR.CLam _ _ _ -> Nothing;
-              IR.CInt _ -> Nothing;
-              IR.CDouble _ -> Nothing;
-              IR.CBool _ -> Nothing;
-              IR.CString _ -> Nothing;
-              IR.CPrim _ -> Nothing;
-              IR.CCon _ -> Nothing;
-              IR.CHole _ -> Nothing
-            }
-        }
-    } in case check IS.empty body of {
+      fallbackResult fb =
+        if fb then Just True else Nothing;
+      isDoubleRep rep =
+        case rep of {
+          IR.RepDouble -> True;
+          _ -> False
+        };
+      -- Single-pass O(N) / O(1)-stack return check: peel seq/let spines in tail
+      -- position with `fbDouble` instead of calling SH.canUnboxDoubleReturn at
+      -- every spine node (prevents O(N^2) rescanning on long mkSeqCore chains).
+      check activeJoins fbDouble hMap expr =
+        seq hMap
+          (seq fbDouble
+             (case IR.isSeqCore expr of {
+                Just ((,) _ next) ->
+                  let {
+                    nextFb =
+                      case expr of {
+                        IR.CCase _ _ resRep _ -> fbDouble || isDoubleRep resRep;
+                        _ -> fbDouble
+                      }
+                  } in check activeJoins nextFb hMap next;
+                Nothing ->
+                  case expr of {
+                    IR.CLet n rep rhs inner ->
+                      let {
+                        nHint =
+                          case SH.repToHint rep of {
+                            Just h -> Just h;
+                            Nothing -> SH.exprHint constructors families hMap rhs
+                          };
+                        nextHints =
+                          case nHint of {
+                            Nothing -> hMap;
+                            Just h -> IM.insert (IR.xNameId n) h hMap
+                          }
+                      } in seq nextHints (check activeJoins fbDouble nextHints inner);
+                    IR.CLetRec _ inner -> check activeJoins fbDouble hMap inner;
+                    IR.CJoin _ j _ rhs inner ->
+                      combine
+                        (check activeJoins fbDouble hMap rhs)
+                        (check (IS.insert (IR.xNameId j) activeJoins) fbDouble hMap inner);
+                    IR.CJoinRec _ defs inner ->
+                      let {
+                        nextJoins = L.foldlStrict (\s ((,,) j _ _) -> IS.insert (IR.xNameId j) s) activeJoins defs;
+                        defsRes =
+                          L.foldlStrict
+                            (\acc ((,,) _ _ rhs) -> combine acc (check nextJoins fbDouble hMap rhs))
+                            (Just False)
+                            defs
+                      } in combine defsRes (check nextJoins fbDouble hMap inner);
+                    IR.CJump j _ ->
+                      if IS.member (IR.xNameId j) activeJoins
+                      then Just False
+                      else Nothing;
+                    IR.CCase _ _ resRep alts ->
+                      let { nextFb = fbDouble || isDoubleRep resRep } in
+                      case alts of {
+                        [] -> fallbackResult nextFb;
+                        _ ->
+                          L.foldlStrict
+                            (\acc (IR.CoreAlt _ armBody) -> combine acc (check activeJoins nextFb hMap armBody))
+                            (Just False)
+                            alts
+                      };
+                    IR.CApp _ _ ->
+                      case IR.applications expr of {
+                        (,) (IR.CPrim PIfThenElse) [_, yes, no] ->
+                          combine (check activeJoins fbDouble hMap yes) (check activeJoins fbDouble hMap no);
+                        (,) (IR.CPrim PSeq) [_, next] -> check activeJoins fbDouble hMap next;
+                        (,) (IR.CVar callee) args ->
+                          if IR.eqXName callee selfName && L.length args == arity
+                          then Just False
+                          else
+                            case SH.exprHint constructors families hMap expr of {
+                              Just SH.HintDouble -> Just True;
+                              Just _ -> Nothing;
+                              Nothing -> fallbackResult fbDouble
+                            };
+                        _ ->
+                          case SH.exprHint constructors families hMap expr of {
+                            Just SH.HintDouble -> Just True;
+                            Just _ -> Nothing;
+                            Nothing -> fallbackResult fbDouble
+                          }
+                      };
+                    IR.CDouble _ -> Just True;
+                    IR.CVar n ->
+                      case IM.lookup (IR.xNameId n) hMap of {
+                        Just SH.HintDouble -> Just True;
+                        Just _ -> Nothing;
+                        Nothing -> fallbackResult fbDouble
+                      };
+                    IR.CLam _ _ _ -> Nothing;
+                    IR.CInt _ -> Nothing;
+                    IR.CBool _ -> Nothing;
+                    IR.CString _ -> Nothing;
+                    IR.CPrim _ -> Nothing;
+                    IR.CCon _ -> Nothing;
+                    IR.CHole _ -> Nothing
+                  }
+              }))
+    } in case check IS.empty False hints body of {
       Just True -> True;
       _ -> False
     };
@@ -273,10 +317,11 @@ module Bootstrap.LLVM.WorkerWrapper
     then ParamBoxedStrict idx p
     else ParamBoxedLazy idx p;
 
-  lowerPrivateParam :: Map String ((,) Int Int) -> Map String ((,) Int Int) ->
+  lowerPrivateParam :: CF.ConstructorFieldFacts ->
+                       Map String ((,) Int Int) -> Map String ((,) Int Int) ->
                        IntMap SH.ScalarHint -> IR.CoreExpr -> IntSet ->
                        Int -> XName -> D.ArgDemand -> ParamLowering;
-  lowerPrivateParam constructors families hints body doubleIdxSet idx p demand =
+  lowerPrivateParam ctorFacts constructors families hints body doubleIdxSet idx p demand =
     case demand of {
       D.Abs -> ParamAbsent idx p;
       D.Lazy -> ParamBoxedLazy idx p;
@@ -291,7 +336,8 @@ module Bootstrap.LLVM.WorkerWrapper
               Just bs -> bs;
               Nothing -> []
             };
-          isStrictDoubleField fidx =
+          isDoubleField fidx =
+            IR.eqRuntimeRep (CF.fieldRep ctorFacts ctor fidx) IR.RepDouble ||
             case L.at fidx fieldBinders of {
               Just (Just fn) -> SH.canUnboxDoubleParam hints True (IR.xNameId fn);
               _ -> False
@@ -301,9 +347,12 @@ module Bootstrap.LLVM.WorkerWrapper
               (\((,) fidx fd) ->
                  case fd of {
                    D.FAbs -> Nothing;
-                   D.FLazy -> Just ((,,) fidx D.FLazy IR.RepPtr);
+                   D.FLazy ->
+                     if CF.isFieldStrict ctorFacts ctor fidx && isDoubleField fidx
+                     then Just ((,,) fidx D.FStrict IR.RepDouble)
+                     else Just ((,,) fidx D.FLazy IR.RepPtr);
                    D.FStrict ->
-                     if isStrictDoubleField fidx
+                     if isDoubleField fidx
                      then Just ((,,) fidx D.FStrict IR.RepDouble)
                      else Just ((,,) fidx D.FStrict IR.RepPtr)
                  })
@@ -379,10 +428,11 @@ module Bootstrap.LLVM.WorkerWrapper
            })
     } in go IS.empty ((:) termView []);
 
-  buildWorkerSpec :: Map String ((,) Int Int) -> Map String ((,) Int Int) ->
+  buildWorkerSpec :: CF.ConstructorFieldFacts ->
+                     Map String ((,) Int Int) -> Map String ((,) Int Int) ->
                      IntSet -> IntSet -> IntSet -> IntMap SH.ScalarHint ->
                      XName -> A.WorkerFunction -> D.WorkerDemand -> WorkerSpec;
-  buildWorkerSpec constructors families lockedIds exportIds internalCalledIds hints name f demand =
+  buildWorkerSpec ctorFacts constructors families lockedIds exportIds internalCalledIds hints name f demand =
     let {
       nid = IR.xNameId name;
       isPublic = IS.member nid exportIds;
@@ -413,7 +463,7 @@ module Bootstrap.LLVM.WorkerWrapper
                doubleSet = IS.fromList doubleIndices;
                loweredParams =
                  L.zipWith
-                   (\((,) idx p) ad -> lowerPrivateParam constructors families hints body doubleSet idx p ad)
+                   (\((,) idx p) ad -> lowerPrivateParam ctorFacts constructors families hints body doubleSet idx p ad)
                    indexedParams
                    argDemands;
                reps = flattenParamReps loweredParams;
@@ -445,7 +495,7 @@ module Bootstrap.LLVM.WorkerWrapper
       refinedHints =
         if Core.isStaticDataCore termView
         then rawHints
-        else SH.inferErasedHints constructors families rawHints termView;
+        else SH.inferErasedHintsWithConTable (CF.conTable ctorFacts) constructors families rawHints termView;
       demands =
         D.analyzeWorkerDemandsWithWrappers
           D.PureValue staticWhnf constructors families directDemands
@@ -462,7 +512,7 @@ module Bootstrap.LLVM.WorkerWrapper
                    name
                    demands
              } in
-             buildWorkerSpec constructors families lockedIds exportIds internalCalledIds
+             buildWorkerSpec ctorFacts constructors families lockedIds exportIds internalCalledIds
                refinedHints name f demand)
           fs
     } in WorkerWrapperPlan specs demands ctorFacts strictWrappers refinedHints;
