@@ -54,8 +54,7 @@ sourceConstraints file source = do
        normalized <- Standalone.normalizeDemandedWithProfile syntax ImplicitPrelude parsed
        case normalized of
         Nothing ->
-         let pair = if Lexer.isMlfHaskellSyntax syntax then (,) Set.empty parsed else Prelude.withPrelude ImplicitPrelude parsed in
-         lowerDirectConstraints (S.fst pair) M.empty (S.snd pair)
+         lowerDirectConstraints Set.empty M.empty parsed
         Just ((,,) importedClasses program display) ->
          if Set.null importedClasses && S.not (hasBuiltinBinding display (programBody program)) then
            lowerDirectConstraints importedClasses display program

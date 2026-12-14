@@ -437,7 +437,7 @@ introP =
 -- words intentionally differ from the computation grammar above.
 dataReserved :: [String]
 dataReserved =
-  ["data", "class", "instance", "where", "case", "of", "let", "rec", "in", "if", "then", "else", "forall", "exists", "true", "false", "bot", "module", "import"]
+  ["data", "class", "instance", "where", "case", "of", "let", "in", "if", "then", "else", "forall", "exists", "bot", "module", "import"]
 
 dataName :: Parser String
 dataName =

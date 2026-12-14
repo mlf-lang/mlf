@@ -118,7 +118,7 @@
     },
     {
       "id": "A4",
-      "expression": "\\(x : forall a. a -> a) -> x x",
+      "expression": "\\(x :: forall a. a -> a) -> x x",
       "paper_acceptance": true,
       "expected_acceptance": true,
       "local_signatures": []
@@ -321,7 +321,7 @@
     },
     {
       "id": "C1b",
-      "expression": "\\(f : forall a. a -> a) -> pair (f 1) (f True)",
+      "expression": "\\(f :: forall a. a -> a) -> pair (f 1) (f True)",
       "paper_acceptance": true,
       "expected_acceptance": true,
       "local_signatures": []
@@ -399,7 +399,7 @@
     },
     {
       "id": "E2b",
-      "expression": "(\\x -> poly x) : (forall a. a -> a) -> (,) Int Bool",
+      "expression": "(\\x -> poly x) :: (forall a. a -> a) -> (,) Int Bool",
       "paper_acceptance": true,
       "expected_acceptance": true,
       "local_signatures": []
@@ -517,7 +517,7 @@
     {
       "id": "A2-principal",
       "label": "A2 principal type",
-      "source": "let choose = ((\\x y -> x) : forall a. a -> a -> a) in let id = \\x -> x in choose id",
+      "source": "let choose = ((\\x y -> x) :: forall a. a -> a -> a) in let id = \\x -> x in choose id",
       "expected": [
         "XForall",
         [
@@ -573,7 +573,7 @@
     {
       "id": "A4-result",
       "label": "A4 inferred result bound",
-      "source": "\\(x : forall a. a -> a) -> x x",
+      "source": "\\(x :: forall a. a -> a) -> x x",
       "expected": [
         "XForall",
         [
@@ -649,7 +649,7 @@
     {
       "id": "A4-signature",
       "label": "A4 admits paper signature",
-      "source": "(\\(x : forall a. a -> a) -> x x) : (forall a. a -> a) -> (forall a. a -> a)",
+      "source": "(\\(x :: forall a. a -> a) -> x x) :: (forall a. a -> a) -> (forall a. a -> a)",
       "expected": [
         "XArrow",
         [
@@ -712,7 +712,7 @@
   "repairs": [
     {
       "id": "A11",
-      "expression": "k (\\(f : forall a. a -> a) -> pair (f 1) (f True)) xs",
+      "expression": "k (\\(f :: forall a. a -> a) -> pair (f 1) (f True)) xs",
       "paper_acceptance": false,
       "expected_acceptance": true,
       "local_signatures": [
@@ -729,7 +729,7 @@
     },
     {
       "id": "C1a",
-      "expression": "\\(f : forall a. a -> a) -> pair (f 1) (f True)",
+      "expression": "\\(f :: forall a. a -> a) -> pair (f 1) (f True)",
       "paper_acceptance": false,
       "expected_acceptance": true,
       "local_signatures": [],
@@ -737,7 +737,7 @@
     },
     {
       "id": "C1c",
-      "expression": "g (\\(f : forall a. a -> a) -> pair (f 1) (f True))",
+      "expression": "g (\\(f :: forall a. a -> a) -> pair (f 1) (f True))",
       "paper_acceptance": false,
       "expected_acceptance": true,
       "local_signatures": [

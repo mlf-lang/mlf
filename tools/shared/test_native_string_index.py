@@ -201,7 +201,7 @@ def main():
         programs = {}
         for label, (source, required_shape, executions) in FIXTURES.items():
             fixture = source_dir / (label + '.emlf')
-            fixture.write_text(source)
+            fixture.write_text('import MLF.Primitive\n' + source)
             record['artifacts'][str(fixture)] = sha(fixture)
             emitted = runner.run('emit-' + label,
                                  [compiler, '--no-prelude', '--emit-llvm-gc', fixture], timeout=120)

@@ -5146,7 +5146,7 @@ wave5bChecks = do
     T.Right (T.SProgram ds _, _) -> pure ds
     T.Right _ -> fail "Wave 5B v2 8b lowerSeparateClasses unexpected result"
   let builtinIface = mkCrateIface Artifact.builtinCrateIdentity []
-        [H.literal "Prelude", H.literal "MLF.Primitive"] [] [isStrClassDecl]
+        [H.literal "MLF.Primitive"] [] [isStrClassDecl]
         [(strInstKey, strInstDecl)] loweredDecls
         [(fromStrKey, fromStrTy), (strInstKey, strDictTy)]
         (H.literal "") digest64

@@ -51,7 +51,7 @@ def local(root, name):
     return path
 
 
-def source_imports(text, profile='legacy-emlf-v1'):
+def source_imports(text, profile='mlf-haskell-v1'):
     """Scan import keywords outside comments/literals, including braced layout.
 
     This is an inventory lexer, not a replacement for either compiler parser.

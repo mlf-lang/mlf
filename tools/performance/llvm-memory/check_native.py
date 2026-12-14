@@ -5,8 +5,16 @@ import argparse
 import types
 
 ROOT = Path(__file__).resolve().parents[3]
-SCRIPT_PROVENANCE = (b'dependency mlf:builtin-shared-haskell-v1:15: ir (checked dependency)\n'
-                     b'dependency Main: source (root input)\n')
+SCRIPT_PROVENANCES = (
+    b'dependency mlf:builtin-shared-haskell-v1:16: ir (checked dependency)\n'
+    b'dependency <script>: source (root input)\n',
+    b'dependency mlf:builtin-shared-haskell-v1:15: ir (checked dependency)\n'
+    b'dependency Main: source (root input)\n',
+)
+REJECT_ROOT_PREFIXES = (
+    b'dependency <script>: source (root input)\n',
+    b'dependency Main: source (root input)\n',
+)
 
 
 def main():
@@ -52,7 +60,7 @@ main = do { printInt (unbox (Box (identity 42))); putStrLn (identity "éλ中�
             # now reports both dependency choices. Keep all other diagnostics
             # visible and require identical reporting by both generated tools.
             provenance = typed[1]
-            H.require(typed[0] == b'IO ()\n' and provenance in (b'', SCRIPT_PROVENANCE),
+            H.require(typed[0] == b'IO ()\n' and provenance in (b'', *SCRIPT_PROVENANCES),
                       'authored script type and dependency diagnostics')
             interpreted = run(side + '-run', [compiler, '--run', source])
             H.require(interpreted == (expected, provenance), 'authored interpreted output')
@@ -66,7 +74,11 @@ main = do { printInt (unbox (Box (identity 42))); putStrLn (identity "éλ中�
             native = run(side + '-native', [program])
             H.require(native[0] == expected and not native[1], 'authored native output')
             rejected = run(side + '-reject', [compiler, '--type', '--expr', 'stringLength 1'], status=1)
-            rejection = rejected[1].removeprefix(b'dependency Main: source (root input)\n')
+            rejection = rejected[1]
+            for prefix in REJECT_ROOT_PREFIXES:
+                if rejection.startswith(prefix):
+                    rejection = rejection.removeprefix(prefix)
+                    break
             H.require(not rejected[0] and bool(rejection.strip()) and not rejection.startswith(b'dependency '),
                       'nonempty type error')
             observations[side] = (typed, emitted, rejected)

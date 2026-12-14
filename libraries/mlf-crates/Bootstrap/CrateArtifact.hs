@@ -776,17 +776,17 @@ module Bootstrap.CrateArtifact where {
       }
     };
   builtinCrateIdentity :: String;
-  builtinCrateIdentity = "mlf:builtin-shared-haskell-v1:15";
+  builtinCrateIdentity = "mlf:builtin-shared-haskell-v1:16";
   validateBuiltinOwnership iface =
-    if (any Modules.isBuiltinModule (crateModules iface) ||
+    if (any (\m -> Modules.isBuiltinModule m || eqString m "Prelude") (crateModules iface) ||
         ((stringLength (crateId iface) >= stringLength "mlf:builtin-shared-haskell-v1:") &&
          eqString (stringSlice (crateId iface) 0 (stringLength "mlf:builtin-shared-haskell-v1:"))
            "mlf:builtin-shared-haskell-v1:"))
     then do {
            ensure (eqString (crateId iface) builtinCrateIdentity)
              "stale or forged builtin crate identity";
-           ensure (eqList eqString (sortStrings (crateModules iface)) ["MLF.Primitive", "Prelude"])
-             "builtin crate must own exactly Prelude and MLF.Primitive"
+           ensure (eqList eqString (sortStrings (crateModules iface)) ["MLF.Primitive"])
+             "builtin crate must own exactly MLF.Primitive"
          }
     else Right ();
   validateInterface iface =
@@ -1153,7 +1153,7 @@ module Bootstrap.CrateArtifact where {
       };
       resolution <-
         Modules.resolveCrateDefinitions NoImplicitPrelude M.empty (definitionName identity)
-          ((:) Modules.preludeSource ((:) Modules.primitiveSource []));
+          ((:) Modules.primitiveSource []);
       let {
         modules = Modules.resolvedCrateModules resolution
       };
@@ -1250,7 +1250,7 @@ module Bootstrap.CrateArtifact where {
       };
       let {
         iface =
-          CrateInterface identity [] ((:) "Prelude" ((:) "MLF.Primitive" [])) exports
+          CrateInterface identity [] ((:) "MLF.Primitive" []) exports
             (map (\((,) name reach) -> (,) name (Set.toList reach))
                (M.toList (Modules.resolvedCrateReach resolution)))
             sourceData

@@ -298,7 +298,7 @@ module Bootstrap.Types where {
   data SProgram =
     SProgram ([] DataDecl) SExpr |
     SClassProgram ([] DataDecl) ([] SClassDecl) ([] SInstanceDecl) SExpr;
-  data SourceSyntax = LegacyEmlfV1 | SharedHaskellV1 | MetadataSyntax | MlfHaskellV1;
+  data SourceSyntax = SharedHaskellV1 | MetadataSyntax | MlfHaskellV1;
   data SourceFrontendDecls =
     SourceFrontendDecls
       ([] FixityDecl)

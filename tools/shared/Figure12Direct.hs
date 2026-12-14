@@ -202,7 +202,7 @@ assumptions fixture c = do
     (Set.toAscList (freeNames e))
 program fixture c = do
   ss <- assumptions fixture c
-  return (foldr (\(n,s) b -> "\\(" ++ n ++ " :: " ++ s ++ ") ->\n" ++ b) (str "expression" c) ss)
+  return (foldr (\(n,s) b -> "\\(" ++ n ++ " :: " ++ s ++ ") -> " ++ b) (str "expression" c) ss)
 checkOutput result = do
   parsed <- right (XP.parseTerm (H.literal "<Figure12 xMLF>") (Pretty.prettyTerm (C.compiledTerm result)))
   ty <- right (XC.checkClosed parsed)

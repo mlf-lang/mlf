@@ -268,10 +268,13 @@ readModuleWithSyntaxDigest expected owner source =
     )
 
 checkExpectedSourceSyntax :: String -> IO ()
-checkExpectedSourceSyntax expected =
+checkExpectedSourceSyntax expected = do
   O.require
-    (S.elem eqString expected ("" : O.words "legacy-emlf-v1 shared-haskell-v1 mlf-haskell-v1"))
-    "unsupported source-syntax; expected legacy-emlf-v1, shared-haskell-v1 or mlf-haskell-v1"
+    (S.not (eqString expected "legacy-emlf-v1"))
+    "legacy-emlf-v1 is retired; use shared-haskell-v1 or mlf-haskell-v1"
+  O.require
+    (S.elem eqString expected ("" : O.words "shared-haskell-v1 mlf-haskell-v1"))
+    "unsupported source-syntax; expected shared-haskell-v1 or mlf-haskell-v1"
 
 readModuleCached :: Maybe LoadCache -> String -> String -> String -> IO Module
 readModuleCached cache expected owner source =
@@ -455,6 +458,8 @@ readPackageWith cache path =
     let name = J.getText "name" "" value
     O.require (validName name) (path ++ ": invalid package name")
     O.require (validVersion (J.getText "version" "" value)) "version must be MAJOR.MINOR.PATCH"
+    let rootSyntax = sourceSyntaxExpectation value ""
+    checkExpectedSourceSyntax rootSyntax
     let deps = J.getObject "dependencies" value
     S.mapM_
       ( \entry ->
@@ -493,7 +498,7 @@ readPackageWith cache path =
       readModulesUsing
         (localFileBound cache)
         (readModuleCached cache)
-        (sourceSyntaxExpectation value "")
+        rootSyntax
         (O.parent path)
         name
         (J.getObject "modules" (J.getObject "library" value))

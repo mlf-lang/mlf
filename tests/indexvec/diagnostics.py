@@ -42,19 +42,19 @@ def check_diagnostics(folder: Path, compiler: Path, reference: Path | None = Non
     from test_direct import dependency_diagnostics
     folder.mkdir()
     (folder / "A.emlf").write_text("module A (value) where\nvalue = 41\n")
-    (folder / "B.emlf").write_text("module B (value) where\nvalue = True\n")
+    (folder / "B.emlf").write_text("module B (value) where\nimport MLF.Primitive (Bool(..))\nvalue = True\n")
     main = folder / "Test.emlf"
-    mismatch_shadow = f"Inference: {main}:3:19: type constructor mismatch: Bool versus Int\n".encode()
+    mismatch_shadow = f"Inference: {main}:4:19: type constructor mismatch: Bool versus Int\n".encode()
     mismatch_dict = f"Inference: {main}: type constructor mismatch: Bool versus Int\n".encode()
     cases = [
         ("ambiguous imports", "import A\nimport B\nmain = value\n",
          f"ModuleResolution: {main}: ambiguous name value: A.value, B.value\n".encode()),
-        ("local shadow", "import qualified A as X\nmain = (\\value -> addInt (X.value) value) True\n", mismatch_shadow),
-        ("generated dictionary", "class Tag a where { tag :: a -> Int }\n"
+        ("local shadow", "import MLF.Primitive (addInt, Bool(..))\nimport qualified A as X\nmain = (\\value -> addInt (X.value) value) True\n", mismatch_shadow),
+        ("generated dictionary", "import MLF.Primitive (Int, Bool(..))\nclass Tag a where { tag :: a -> Int }\n"
          "instance Tag Bool where { tag x = x }\nmain = tag True\n", mismatch_dict),
         ("unresolved spelling", "import qualified A as X\nmain = X.missing\n",
          f"ModuleResolution: {main}: name is not in scope: X.missing\n".encode()),
-        ("source location", "main = (1 + ) +\n", f"Parsing: {main}:2:13: unexpected ); expected False\n".encode()),
+        ("source location", "main = (1 + ) +\n", f"Parsing: {main}:3:1: unexpected }}; expected False\n".encode()),
     ]
     results = {}
     def expect(path, label, expected):

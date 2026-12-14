@@ -710,11 +710,6 @@ module Bootstrap.SourceEquality where {
   eqSourceSyntax :: SourceSyntax -> SourceSyntax -> Bool;
   eqSourceSyntax a b =
     case a of {
-      LegacyEmlfV1 ->
-        case b of {
-          LegacyEmlfV1 -> True;
-          _ -> False
-        };
       MlfHaskellV1 -> case b of { MlfHaskellV1 -> True; _ -> False };
       MetadataSyntax ->
         case b of {

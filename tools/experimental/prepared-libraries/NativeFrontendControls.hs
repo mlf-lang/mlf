@@ -173,7 +173,7 @@ module Main where {
       "main = do { value <- ioReturn 42; printInt value }\n";
     sharedRoot raw "IO root" action (XCon "IO" [XCon "()" []]);
     scoped <- load directory defaults "SharedScope.emlf"
-      "import qualified Bootstrap.Std as S\ndata Local = Local Int\nmain = let { identity = \\value -> value; length = \\values -> 7 } in case Local (S.length ((:) 1 ((:) 2 []))) of { Local n -> if identity true then addInt (length []) (addInt n 33) else identity 0 }\n";
+      "import qualified Bootstrap.Std as S\ndata Local = Local Int\nmain = let { identity = \\value -> value; length = \\values -> 7 } in case Local (S.length ((:) 1 ((:) 2 []))) of { Local n -> if identity True then addInt (length []) (addInt n 33) else identity 0 }\n";
     ordinary <- sharedRoot raw "imported and local scopes" scoped (XCon "Int" []);
     integerResult "ordinary scope" ordinary;
     complete <- completeFixture raw scoped;

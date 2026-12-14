@@ -21,6 +21,7 @@ def source():
     for _ in range(14):
         tree = '(Node ' + tree + ' ' + tree + ')'
     rows = [
+        'import MLF.Primitive',
         'data Tree = Leaf Int | Node Tree Tree',
         'sumTree tree = case tree of { Leaf x -> x; Node a b -> addInt (sumTree a) (sumTree b) }',
         'tree :: Tree', 'tree = ' + tree,

@@ -294,9 +294,8 @@
     },
     {
       "type": "SourceSyntax",
-      "constructors": 4,
+      "constructors": 3,
       "tags": [
-        200,
         201,
         202,
         216
@@ -947,10 +946,6 @@
     [
       191,
       "Modules.FieldSelector"
-    ],
-    [
-      200,
-      "LegacyEmlfV1"
     ],
     [
       201,
@@ -2758,12 +2753,6 @@
         "String",
         "Role"
       ]
-    ],
-    [
-      "SourceSyntax",
-      200,
-      "LegacyEmlfV1",
-      []
     ],
     [
       "SourceSyntax",

@@ -851,8 +851,7 @@ module Bootstrap.Crate where {
            builtin <-
              case find
                     (\((,) _ iface) ->
-                       (elem eqString "Prelude" (Artifact.crateModules iface) &&
-                        elem eqString "MLF.Primitive" (Artifact.crateModules iface)))
+                       (elem eqString "MLF.Primitive" (Artifact.crateModules iface)))
                     interfaces of {
                Just entry -> ioReturn (existing entry);
                Nothing -> install (specPrelude spec)

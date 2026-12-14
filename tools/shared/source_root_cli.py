@@ -13,7 +13,7 @@ from test_direct import dependency_diagnostics, sha
 UNIFIED_SOURCE = ('data Box a = Box a\n'
                   'identity value = value\n'
                   'project (Box value) = value\n'
-                  'main = printInt (if identity true then project (Box (identity 42)) else 0)\n')
+                  'main = printInt (if identity True then project (Box (identity 42)) else 0)\n')
 
 
 def require(condition, message):
@@ -86,7 +86,8 @@ def headerless_inference(cache):
 def check_headerless_groups(runner, compiler):
     work = runner.root
     entry = work / 'Headerless.emlf'
-    body = ('quietcell n = addInt n 40\n'
+    body = ('import MLF.Primitive (addInt, printInt)\n'
+            'quietcell n = addInt n 40\n'
             'loudcell n = addInt n 1\n'
             'main = printInt (quietcell (loudcell 1))\n')
     entry.write_text(body)
@@ -117,7 +118,7 @@ def check_script_instances(runner, compiler):
             'expression query did not retain its quantified Eq constraint')
     (runner.root / 'Qualified.emlf').write_text('module Qualified (same) where\nsame = ' + qualified + '\n')
     client = ('module Main where\nimport Qualified\n'
-              'main = printInt (if same 1 && same true then 42 else 0)\n')
+              'main = printInt (if same 1 && same True then 42 else 0)\n')
     runner.run('qualified-module-run', [compiler, '-i', runner.root, '--run', '--expr', client],
                expected=b'42\n')
     runner.run('script-instance-expr-run', [compiler, '--run', '--expr', body],
@@ -131,7 +132,8 @@ def check_script_instances(runner, compiler):
     runner.run('script-instance-own-expr', [compiler, '--run', '--expr', own_class],
                expected=b'42\n')
     runner.run('script-instance-own-no-prelude',
-               [compiler, '--no-prelude', '--run', '--expr', own_class], expected=b'42\n')
+               [compiler, '--no-prelude', '--run', '--expr',
+                'import MLF.Primitive (Int, addInt, printInt)\n' + own_class], expected=b'42\n')
     runner.run('script-instance-own-stdin', [compiler, '--run', '-'],
                stdin=own_class.encode(), expected=b'42\n')
     runner.run('script-instance-local-eq', [compiler, '--run', '--expr',
@@ -156,12 +158,12 @@ def check_script_instances(runner, compiler):
     # The entry boundary must enclose the complete final expression. Hoisting
     # either of its local lets would merge distinct lexical identities.
     runner.run('script-nested-shadow-type', [compiler, '--no-prelude', '--type', '--expr',
-               'let value = 1 in let value = true in value'], expected=b'Bool\n')
+               'import MLF.Primitive (Bool(..))\nlet value = 1 in let value = True in value'], expected=b'Bool\n')
     for label, text in (
-        ('nested-shadow', 'let value = 1 in let value = true in printInt (if value then 42 else 0)'),
-        ('declaration-shadow', 'value = 1\nlet value = true in printInt (if value then 42 else 0)'),
+        ('nested-shadow', 'let value = 1 in let value = True in printInt (if value then 42 else 0)'),
+        ('declaration-shadow', 'value = 1\nlet value = True in printInt (if value then 42 else 0)'),
         ('local-polymorphism', 'let identity = \\value -> value in '
-         'printInt (if identity true then identity 42 else 0)'),
+         'printInt (if identity True then identity 42 else 0)'),
         ('unused-let', 'let unused = panic "not demanded" in printInt 42'),
         ('signed-use', 'same :: forall a. Eq a => a -> Bool\nsame value = value == value\n'
          'main = printInt (if same 1 then 42 else 0)\n'),
@@ -174,7 +176,7 @@ def check_script_instances(runner, compiler):
     require(re.fullmatch(rb'forall (\w+)\. Bump \1 => \1 -> Int\n', qualified.stdout),
             'script entry lost its explicitly qualified source type')
     missing = runner.run('script-missing-instance', [compiler, '--no-prelude', '--run', '--expr',
-        'class Bump a where { bump :: a -> Int }\nmain = printInt (bump 41)\n'], status=1, expected=b'')
+        'class Bump a where { bump :: a -> a }\nmain = bump 41\n'], status=1, expected=b'')
     require(missing.stderr.startswith(b'Resolution:') and b'Bump Int' in missing.stderr,
             'script entry did not reject the missing local instance during resolution')
     no_prelude = runner.run('script-no-prelude', [compiler, '--no-prelude', '--run', '--expr', body],
@@ -211,10 +213,10 @@ def check_source_root(runner, compiler):
     # generalized identity used at Int and Bool in the same root.
     (modules / 'Even.emlf').write_text(
         'module Even (even, identity) where\nimport qualified Odd\n'
-        'even n = if n == 0 then true else Odd.odd (n-1)\nidentity x = x\n')
+        'even n = if n == 0 then True else Odd.odd (n-1)\nidentity x = x\n')
     odd = modules / 'Odd.emlf'
     odd_source = ('module Odd (odd) where\nimport qualified Even\n'
-                  'odd n = if n == 0 then false else Even.even (n-1)\n')
+                  'odd n = if n == 0 then False else Even.even (n-1)\n')
     odd.write_text(odd_source)
     source = ('import qualified Even\nmain = printInt (if Even.identity (Even.even 3) '
               'then 7 else Even.identity 42)\n')
@@ -265,7 +267,7 @@ def check_source_root(runner, compiler):
     file_run('file-warm', ['--run', entry], expected=b'42\n')
     require(published_queries(cache) == cold, 'warm file produced a different query generation')
 
-    odd.write_text(odd_source.replace('then false', 'then true'))
+    odd.write_text(odd_source.replace('then False', 'then True'))
     file_run('dependency-changed', ['--run', entry], expected=b'7\n')
     require(file_run('dependency-changed-llvm', ['--emit-llvm', entry]).stdout != llvm,
             'editing an imported function reused obsolete LLVM')

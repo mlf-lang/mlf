@@ -55,7 +55,7 @@ identity = (XForall (XTyVar 0) XBot (XArrow (XVar (XTyVar 0)) (XVar (XTyVar 0)))
 typeChecks :: ([] ( ((,) (String) (A.Test String)) ))
 -- A2 owns the choose-id principal bound and target roundtrip checks; Core's
 -- former byte-identical source and expected type no longer compile separately.
-typeChecks = ((:) ((,) "A1 principal type" (typed "\\x y -> y" (XForall (XTyVar 1) XBot (XForall (XTyVar 2) identity (XArrow (XVar (XTyVar 1)) (XVar (XTyVar 2))))))) ((:) ((,) "A2 principal type" (typed "let choose = ((\\x y -> x) : forall a. a -> a -> a) in let id = \\x -> x in choose id" (XForall (XTyVar 1) identity (XArrow (XVar (XTyVar 1)) (XVar (XTyVar 1)))))) ((:) ((,) "A4 inferred result bound" (typed "\\(x : forall a. a -> a) -> x x" (XForall (XTyVar 1) identity (XArrow identity (XVar (XTyVar 1)))))) ((:) ((,) "A4 admits paper signature" (typed "(\\(x : forall a. a -> a) -> x x) : (forall a. a -> a) -> (forall a. a -> a)" (XArrow identity identity))) []))))
+typeChecks = ((:) ((,) "A1 principal type" (typed "\\x y -> y" (XForall (XTyVar 1) XBot (XForall (XTyVar 2) identity (XArrow (XVar (XTyVar 1)) (XVar (XTyVar 2))))))) ((:) ((,) "A2 principal type" (typed "let choose = ((\\x y -> x) :: forall a. a -> a -> a) in let id = \\x -> x in choose id" (XForall (XTyVar 1) identity (XArrow (XVar (XTyVar 1)) (XVar (XTyVar 1)))))) ((:) ((,) "A4 inferred result bound" (typed "\\(x :: forall a. a -> a) -> x x" (XForall (XTyVar 1) identity (XArrow identity (XVar (XTyVar 1)))))) ((:) ((,) "A4 admits paper signature" (typed "(\\(x :: forall a. a -> a) -> x x) :: (forall a. a -> a) -> (forall a. a -> a)" (XArrow identity identity))) []))))
 
 tagged identity label category body = C.test ("figure12/" ++ identity) label
  ((:) ("family:figure12/" ++ category) []) (A.andThen body (\_ -> A.succeed ()))
@@ -81,7 +81,7 @@ paperCases seen inputs = case inputs of
 repairLabels = O.words "A11 C1a C1c"
 repair label =
  let c = S.fromMaybe (panic "missing negative Figure12 case") (S.find (\c -> eqString label (caseId c)) cases) in
- let expression = if eqString label "A11" then "k (\\(f : forall a. a -> a) -> pair (f 1) (f True)) xs" else if eqString label "C1a" then "\\(f : forall a. a -> a) -> pair (f 1) (f True)" else "g (\\(f : forall a. a -> a) -> pair (f 1) (f True))" in
+ let expression = if eqString label "A11" then "k (\\(f :: forall a. a -> a) -> pair (f 1) (f True)) xs" else if eqString label "C1a" then "\\(f :: forall a. a -> a) -> pair (f 1) (f True)" else "g (\\(f :: forall a. a -> a) -> pair (f 1) (f True))" in
  let repaired = Case (caseId c) expression (paperAcceptance c) True (localSignatures c) in
  tagged ("repair/" ++ label) (label ++ " explicit annotation control") "repair"
   (A.andThen (A.right (\error -> error) (program repaired)) (testCase repaired))

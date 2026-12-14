@@ -106,7 +106,7 @@
     "benchmarks/k-nucleotide/mlf/main.emlf": "99686aede38336770313c09f722d0b40a8a7c00c6af82df7c5dc4dafcda5a578",
     "benchmarks/regex-redux/mlf/main.emlf": "3121df83ab5cc09493a49f29248288ca025e6eb7a26020e372f70ad5f197c717",
     "libraries/mlf-foundation/Bootstrap/Regex.hs": "016cda4d5a9cd2ed0161976ab4150d74c1b2843cb6a5a046aef72eccc1945b0d",
-    "libraries/mlf-foundation/Bootstrap/Types.hs": "bd4a3e006bdc362bc33f4ac0e24efae7f9d6c0ca566383d0792d332e077f4abd",
+    "libraries/mlf-foundation/Bootstrap/Types.hs": "296603ed760fb8a8ab7a375e7274ee0f0bf6f029eb1218ff53aed07b59d01b67",
     "libraries/mlf-foundation/Bootstrap/Std.hs": "f812f607a7098c41f42aa8f109fa0c7018f17da5da6507e79a8b678847e85709",
     "libraries/mlf-foundation/Bootstrap/IntMap.hs": "fa40ad03c9c3e78bfa1ede3bc0571d8415a2af01ea8ee4f390b99007b48855b4",
     "libraries/mlf-foundation/Bootstrap/IntSet.hs": "08a969877ec8a822f18a2bef191aba81dbe5563051dae1911b112b234335a7e9",

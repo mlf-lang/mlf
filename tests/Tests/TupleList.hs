@@ -12,6 +12,7 @@ module Tests.TupleList where
 
 import qualified Bootstrap.Compiler as Compiler
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.Parsec as Parsec
 import qualified Bootstrap.Parser as Parser
 import qualified Bootstrap.Runtime as Runtime
@@ -176,16 +177,23 @@ provenanceProjection =
       (Equality.eqExpr (syntaxShape unsupported) unsupported)
       "provenance observer changed an unhandled expression form"
 
+resolveInfix :: SExpr -> A.Test SExpr
+resolveInfix expression =
+  do
+    (_, env, _) <- right (Modules.standaloneBuiltinScope [])
+    right (Modules.resolveMlfInfixExpr env Modules.builtinEntityFixities expression)
+
 sameExpression :: String -> String -> SExpr -> A.Test ()
 sameExpression label source expected =
   do
-    actual <- right (Parser.parseExpr "tuple-list.emlf" source)
+    parsed <- right (Parser.parseExpr "tuple-list.emlf" source)
+    actual <- resolveInfix parsed
     require (Equality.eqExpr (syntaxShape actual) expected) (label ++ ": unexpected expression AST")
 
 sameBoundary :: String -> String -> String -> SExpr -> A.Test ()
 sameBoundary label delimiter source expected =
   do
-    actual <-
+    parsed <-
       right
         ( Parser.parseLayout
             False
@@ -193,6 +201,7 @@ sameBoundary label delimiter source expected =
             "tuple-list-boundary.emlf"
             source
         )
+    actual <- resolveInfix parsed
     require
       (Equality.eqExpr (syntaxShape actual) expected)
       (label ++ ": unexpected expression before delimiter")
@@ -270,16 +279,24 @@ evaluates label compilation expected =
 
 parseRejected :: String -> String -> A.Test ()
 parseRejected label source =
+  parseRejectedWith MlfHaskellV1 label source
+
+parseRejectedWith :: SourceSyntax -> String -> String -> A.Test ()
+parseRejectedWith profile label source =
   do
-    case Parser.parseExpr "tuple-list.emlf" source of
+    case Parser.parseExprWithProfile profile "tuple-list.emlf" source of
       Left error ->
         require (contains "tuple-list.emlf:" error) (label ++ ": source location missing")
       Right _ -> fatal (label ++ ": malformed syntax accepted")
 
 parseDiagnostic :: String -> String -> String -> A.Test ()
 parseDiagnostic label source expected =
+  parseDiagnosticWith MlfHaskellV1 label source expected
+
+parseDiagnosticWith :: SourceSyntax -> String -> String -> String -> A.Test ()
+parseDiagnosticWith profile label source expected =
   do
-    case Parser.parseExpr "tuple-list.emlf" source of
+    case Parser.parseExprWithProfile profile "tuple-list.emlf" source of
       Left error -> require (contains expected error) (label ++ (": " ++ error))
       Right _ -> fatal (label ++ ": malformed syntax accepted")
 
@@ -458,7 +475,7 @@ parserCases =
                       ( sameExpression
                           "cons follows addition"
                           "a + b : c"
-                          (cons (apply2 (SPrimitive PAddInt) a b) c)
+                          (cons (apply2 (SVar "+") a b) c)
                       ),
                     leaf
                       "tuple-list/focused/cons-and-concatenation-share-right-precedence"
@@ -467,7 +484,7 @@ parserCases =
                       ( sameExpression
                           "cons and concatenation share right precedence"
                           "a : b ++ c"
-                          (cons a (apply2 (SPrimitive PConcatString) b c))
+                          (cons a (apply2 (SVar "++") b c))
                       ),
                     leaf
                       "tuple-list/focused/concatenation-and-cons-share-right-precedence"
@@ -476,7 +493,7 @@ parserCases =
                       ( sameExpression
                           "concatenation and cons share right precedence"
                           "a ++ b : c"
-                          (apply2 (SPrimitive PConcatString) a (cons b c))
+                          (apply2 (SVar "++") a (cons b c))
                       ),
                     leaf
                       "tuple-list/focused/legacy-annotation-covers-addition"
@@ -486,7 +503,7 @@ parserCases =
                           "legacy annotation covers addition"
                           "a + b :: Int"
                           ( SAnn
-                              (apply2 (SPrimitive PAddInt) a b)
+                              (apply2 (SVar "+") a b)
                               (SAnnotation [] intType)
                           )
                       ),
@@ -749,7 +766,8 @@ parserCases =
                       "tuple-list/focused/malformed-5b312e2e335d"
                       "malformed [1..3]"
                       "parse-rejection"
-                      ( parseRejected
+                      ( parseRejectedWith
+                          SharedHaskellV1
                           "malformed [1..3]"
                           "[1..3]"
                       ),
@@ -773,7 +791,8 @@ parserCases =
                       "tuple-list/focused/bounded-ranges-report-the-unsupported-bound"
                       "bounded ranges report the unsupported bound"
                       "diagnostic"
-                      ( parseDiagnostic
+                      ( parseDiagnosticWith
+                          SharedHaskellV1
                           "bounded ranges report the unsupported bound"
                           "[1..3]"
                           "tuple-list.emlf:1:5: unexpected 3; expected ]"
@@ -889,7 +908,7 @@ checkingCases =
       "independent-reference"
       ( accepted
           "pair inferred and independently checked"
-          (declarations ++ "(42,true)")
+          (declarations ++ "(42,True)")
           (XCon "(,)" (two int bool))
       ),
     leaf
@@ -898,7 +917,7 @@ checkingCases =
       "independent-reference"
       ( accepted
           "triple inferred and independently checked"
-          (declarations ++ "(42,true,42)")
+          (declarations ++ "(42,True,42)")
           (XCon "(,,)" (three int bool int))
       ),
     leaf
@@ -907,7 +926,7 @@ checkingCases =
       "independent-reference"
       ( accepted
           "quad inferred and independently checked"
-          (declarations ++ "(42,true,42,true)")
+          (declarations ++ "(42,True,42,True)")
           (XCon "(,,,)" (int : three bool int bool))
       ),
     leaf
@@ -981,7 +1000,7 @@ checkingCases =
       "independent-reference"
       ( accepted
           "legacy grouped annotated parameter"
-          "(\\((x) :: Int) -> x+1) 41"
+          "(\\((x :: Int)) -> x+1) 41"
           int
       ),
     leaf
@@ -999,7 +1018,7 @@ checkingCases =
       "independent-reference"
       ( accepted
           "explicit grouped annotated parameter"
-          "(\\((x) :: Int) -> x+1) 41"
+          "(\\((x :: Int)) -> x+1) 41"
           int
       ),
     leaf
@@ -1042,7 +1061,7 @@ checkingCases =
       ( accepted
           "multiline list closes inner case layout"
           ( declarations
-              ++ "\nmain = case [case true of\n  true -> 42\n  false -> 0\n  , 1] of\n  [x,y] -> x+y\n  _ -> 0\n"
+              ++ "\nmain = case [case True of\n  True -> 42\n  False -> 0\n  , 1] of\n  [x,y] -> x+y\n  _ -> 0\n"
           )
           int
       ),
@@ -1068,7 +1087,7 @@ checkingCases =
       "phase-diagnostic"
       ( rejected
           "heterogeneous list"
-          (declarations ++ "[42,true]")
+          (declarations ++ "[42,True]")
           Inference
           "type constructor mismatch"
       ),
@@ -1119,7 +1138,7 @@ checkingCases =
       "phase-diagnostic"
       ( rejected
           "legacy free arrow annotation stays rejected"
-          "(\\x -> x) : a -> a"
+          "(\\x -> x) :: a -> a"
           Inference
           "unbound annotation type variable"
       )
@@ -1134,7 +1153,7 @@ runtimeCases =
       tupleIgnoredFieldStaysLazy = compileRuntime "case (42, panic \"tuple field forced\") of {(x,_) -> x}"
       listIgnoredHeadStaysLazy = compileRuntime "case [panic \"list head forced\",42] of {[_,x] -> x; _ -> 0}"
       consIgnoredTailStaysLazy = compileRuntime "case 42 : (panic \"list tail forced\") of {x : _ -> x; [] -> 0}"
-      typedRecursiveListTraversal = compileRuntime "sum : [Int] -> Int; sum [] = 0; sum (x : xs) = x + sum xs; main = sum [10,12,20];"
+      typedRecursiveListTraversal = compileRuntime "sum :: [Int] -> Int; sum [] = 0; sum (x : xs) = x + sum xs; main = sum [10,12,20];"
    in -- Distinct oracles share the lazy, immutable result for each identical input.
       [ leaf
           "tuple-list/focused/tuple-projection"

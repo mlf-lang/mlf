@@ -45,7 +45,7 @@ module Bootstrap.Module where {
   sourceRecordFields (SourceFrontendDecls _ _ _ _ xs _) = xs;
   sourceClassDefaults :: SourceFrontendDecls -> [] ((,,) String String SExpr);
   sourceClassDefaults (SourceFrontendDecls _ _ _ _ _ xs) = xs;
-  isBuiltinModule name = (eqString name "Prelude" || eqString name "MLF.Primitive");
+  isBuiltinModule name = eqString name "MLF.Primitive";
   -- A script is an entry, never a named import. This owner cannot be spelled
   -- by the source module grammar. Public source spans still use Main.
   scriptOwner :: String;
@@ -57,7 +57,8 @@ module Bootstrap.Module where {
   checkBuiltinDefinitions :: [SourceModule] -> Either String ();
   checkBuiltinDefinitions sources = when (any (\source ->
     let { name = moduleIdentity source } in
-    isBuiltinModule name && not (eqString (sourcePath source) ("<" ++ (name ++ ">")))) sources)
+    (isBuiltinModule name || eqString name "Prelude") &&
+    not (eqString (sourcePath source) ("<" ++ (name ++ ">")))) sources)
     (Left "Prelude and MLF.Primitive are built-in modules and cannot be redefined");
   standaloneProgram m = Parser.standaloneProgram m;
   importedModule (Import name _ _ _) = name;
@@ -617,23 +618,16 @@ module Bootstrap.Module where {
       Right env
     };
   primitiveTypeNames :: [] String;
-  primitiveTypeNames = append ((:) "Char" ((:) "IOError" legacyPrimitiveTypeNames)) ["IOWorld"];
-  legacyPrimitiveTypeNames :: [] String;
-  legacyPrimitiveTypeNames =
-    ["AsyncScope", "Completion", "AsyncSubscription", "ST", "STArray",
+  primitiveTypeNames =
+    ["Char", "IOError", "AsyncScope", "Completion", "AsyncSubscription", "ST", "STArray",
      "Int", "Integer", "Double", "Bool", "String", "IO", "IntArray", "DoubleArray",
-     "ByteArray", "IntTable"];
+     "ByteArray", "IntTable", "IOWorld"];
+  -- Primitive nominal types, primitive operations, and True/False retain their
+  -- stable cross-artifact canonical owner "Prelude" and are re-exported by MLF.Primitive.
   primitiveEntities =
     append (map (\p -> Entity "Prelude" (P.primitiveName p) (Primitive p)) P.allPrimitives)
       (append (map (\name -> Entity "Prelude" name BuiltinType) primitiveTypeNames)
         [Entity "Prelude" "True" (Boolean True), Entity "Prelude" "False" (Boolean False)]);
-  primitiveScope = interface primitiveEntities;
-  -- Prelude is a re-export of the one standard facade, never a second Monad.
-  preludeSource =
-    SourceModule "<Prelude>" (Just "Prelude")
-      (Just ((:) (ExportModule "MLF.Primitive") []))
-      ((:) (Import "MLF.Primitive" False Nothing (Hiding [ExportType "Ordering" AllMembers, ExportType "Ord" AllMembers, ExportType "Show" AllMembers])) [])
-      [] [] [] [] Nothing LegacyEmlfV1 emptySourceFrontendDecls;
   -- These are ordinary bindings with the same fixities and class identities as
   -- the GHC facade. Primitive nominal types retain their stable runtime identity.
   sharedPrimitiveEntities =
@@ -650,7 +644,7 @@ module Bootstrap.Module where {
       Prelude.sharedClasses Prelude.sharedInstances
       (append ((:) ((,,) "$" Nothing apply) (append Prelude.stackFacadeValues Prelude.internalFacadeValues))
         (filter (\((,,) name _ _) -> not (eqString name "==" || eqString name "/="))
-((:) ((,,) "otherwise" Nothing (SBoolLit True)) ((:) ((,,) "implementationHost" Nothing (SStringLit "native-MLF")) ((:) ((,,) "bind" Nothing (SVar "$MLF.Primitive.>>=")) ((:) ((,,) "negate" Nothing (SLam "$x" Nothing (SApp (SApp (SPrimitive PSubInt) (SIntLit 0)) (SVar "$x")))) ((:) ((,,) "+" Nothing (SPrimitive PAddInt)) ((:) ((,,) "-" Nothing (SPrimitive PSubInt)) ((:) ((,,) "*" Nothing (SPrimitive PMulInt)) ((:) ((,,) "/" Nothing (SPrimitive PQuotInt)) ((:) ((,,) "%" Nothing (SPrimitive PRemInt)) ((:) ((,,) "==" Nothing (SPrimitive PEqInt)) ((:) ((,,) "<" Nothing (SPrimitive PLtInt)) ((:) ((,,) "++" Nothing (SPrimitive PConcatString)) ((:) ((,,) "/=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PEqInt) (SVar "$a")) (SVar "$b")))))) ((:) ((,,) "<=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PLtInt) (SVar "$b")) (SVar "$a")))))) ((:) ((,,) ">" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (SApp (SApp (SPrimitive PLtInt) (SVar "$b")) (SVar "$a"))))) ((:) ((,,) ">=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PLtInt) (SVar "$a")) (SVar "$b")))))) ((:) ((,,) "&&" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.conditional (SVar "$a") (SVar "$b") (SBoolLit False))))) ((:) ((,,) "||" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.conditional (SVar "$a") (SBoolLit True) (SVar "$b"))))) ([]))))))))))))))))))))) Nothing LegacyEmlfV1 emptySourceFrontendDecls;
+((:) ((,,) "otherwise" Nothing (SBoolLit True)) ((:) ((,,) "implementationHost" Nothing (SStringLit "native-MLF")) ((:) ((,,) "bind" Nothing (SVar "$MLF.Primitive.>>=")) ((:) ((,,) "negate" Nothing (SLam "$x" Nothing (SApp (SApp (SPrimitive PSubInt) (SIntLit 0)) (SVar "$x")))) ((:) ((,,) "+" Nothing (SPrimitive PAddInt)) ((:) ((,,) "-" Nothing (SPrimitive PSubInt)) ((:) ((,,) "*" Nothing (SPrimitive PMulInt)) ((:) ((,,) "/" Nothing (SPrimitive PQuotInt)) ((:) ((,,) "%" Nothing (SPrimitive PRemInt)) ((:) ((,,) "==" Nothing (SPrimitive PEqInt)) ((:) ((,,) "<" Nothing (SPrimitive PLtInt)) ((:) ((,,) "++" Nothing (SPrimitive PConcatString)) ((:) ((,,) "/=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PEqInt) (SVar "$a")) (SVar "$b")))))) ((:) ((,,) "<=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PLtInt) (SVar "$b")) (SVar "$a")))))) ((:) ((,,) ">" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (SApp (SApp (SPrimitive PLtInt) (SVar "$b")) (SVar "$a"))))) ((:) ((,,) ">=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PLtInt) (SVar "$a")) (SVar "$b")))))) ((:) ((,,) "&&" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.conditional (SVar "$a") (SVar "$b") (SBoolLit False))))) ((:) ((,,) "||" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.conditional (SVar "$a") (SBoolLit True) (SVar "$b"))))) ([]))))))))))))))))))))) Nothing MlfHaskellV1 emptySourceFrontendDecls;
   validateLocalDatatypes :: String -> [] DataDecl -> Either String ();
   validateLocalDatatypes owner = mapM_ (\declaration -> do {
     let { name = D.datatypeName declaration; booleans = ["True", "False"] };
@@ -783,10 +777,6 @@ module Bootstrap.Module where {
          } in
          if implicitMlfFacade mode source
          then (:) (Import "MLF.Primitive" False Nothing Everything) withIntrinsic
-         else if (implicitMode mode &&
-             (not (Lexer.isHaskellSurfaceSyntax (sourceSyntax source)) &&
-              not (any (\entry -> eqString (importedModule entry) "Prelude") imports)))
-         then (:) (Import "Prelude" False Nothing Everything) withIntrinsic
          else withIntrinsic;
   qualify name (Interface entries) =
     Interface
@@ -827,20 +817,7 @@ module Bootstrap.Module where {
                Right (importedScope (implicitMlfFacade mode source) local entry selected)
              })
           (importsFor mode source);
-      let {
-        builtins =
-          if (not (Lexer.isHaskellSurfaceSyntax (sourceSyntax source)) &&
-              (not (implicitMode mode) &&
-               not
-                 (any (\entry -> eqString (importedModule entry) "Prelude")
-                    (sourceImports source))))
-          then primitiveScope
-          else emptyInterface
-      };
-      let {
-        declared = foldr union (union local (qualify (moduleIdentity source) local)) imported
-      };
-      Right (Interface (M.union compareKey (interfaceMap declared) (interfaceMap builtins)))
+      Right (foldr union (union local (qualify (moduleIdentity source) local)) imported)
     };
   sourceReference name = if Lexer.textStartsAt name 0 "$MLF.Source." then stringSlice name 12 (stringLength name - 12) else name;
   label entity = (owner entity ++ ("." ++ spelling entity));
@@ -1092,19 +1069,7 @@ module Bootstrap.Module where {
              importedScope (implicitMlfFacade mode source) local entry selected)
           (importsFor mode source)
     } in
-    let {
-      builtins =
-        if (not (Lexer.isHaskellSurfaceSyntax (sourceSyntax source)) &&
-            (not (implicitMode mode) &&
-             not
-               (any (\entry -> eqString (importedModule entry) "Prelude") (sourceImports source))))
-        then primitiveScope
-        else emptyInterface
-    } in
-    let {
-      declared = foldr union (union local (qualify (moduleIdentity source) local)) imported
-    } in
-    Interface (M.union compareKey (interfaceMap declared) (interfaceMap builtins));
+    foldr union (union local (qualify (moduleIdentity source) local)) imported;
   partialExports mode source local env =
     case sourceExports source of {
       Nothing -> if eqString (moduleIdentity source) "MLF.Primitive" then publicPrimitiveInterface local else local;
@@ -3706,29 +3671,12 @@ module Bootstrap.Module where {
                  supplied
            };
            let {
-             usePrelude =
-               (useFacade ||
-                any
-                  (\source ->
-                     any (\entry -> eqString (importedModule entry) "Prelude")
-                       (importsFor mode source))
-                  supplied)
-           };
-           let {
-             withFacade =
+             modules =
                if (useFacade &&
                    (not (M.member compareString "MLF.Primitive" external) &&
                     not (elem eqString "MLF.Primitive" identities)))
                then (:) primitiveSource supplied
                else supplied
-           };
-           let {
-             modules =
-               if (usePrelude &&
-                   (not (M.member compareString "Prelude" external) &&
-                    not (elem eqString "Prelude" identities)))
-               then (:) preludeSource withFacade
-               else withFacade
            };
            localEntries <-
              mapM
@@ -3779,7 +3727,7 @@ module Bootstrap.Module where {
            let {
              baseEntities =
                Set.unions compareEntity
-                 ((:) (visible primitiveScope)
+                 ((:) (Set.fromList compareEntity primitiveEntities)
                     (append (map (\entry -> visible (snd entry)) localEntries)
                        (append (map visible (M.elems external))
                           ((:) (Set.fromList compareEntity (concat methodEntities)) []))));

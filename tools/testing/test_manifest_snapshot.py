@@ -21,7 +21,7 @@ class SnapshotControls(unittest.TestCase):
         self.addCleanup(self.work.cleanup)
         self.root = Path(self.work.name)
         self.manifest = self.root / 'mlf-package.json'
-        (self.root / 'Main.emlf').write_text('module Main where\nimport Prelude\nmain = 1\n')
+        (self.root / 'Main.emlf').write_text('module Main where\nimport MLF.Primitive\nmain = 1\n')
         self.value = {'format': 1, 'name': 'probe', 'version': '0.1.0',
                       'executables': {'probe': {'main': 'Main.emlf'}}}
 
@@ -103,7 +103,7 @@ class SnapshotControls(unittest.TestCase):
             self.save()
 
     def test_legacy_explicit_standard_class_import(self):
-        (self.root / 'Main.emlf').write_text('module Main where\nimport Prelude hiding (Monad, return, bind)\nimport MLF.Primitive (Monad, return, bind)\nmain = 1\n')
+        (self.root / 'Main.emlf').write_text('module Main where\nimport MLF.Primitive (Monad, return, bind)\nmain = 1\n')
         self.save()
 
     def test_legacy_cannot_supply_reserved_builtins(self):
@@ -194,11 +194,12 @@ class SnapshotControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'module declaration mismatch'):
             self.save()
 
-    def test_titlecase_declaration_and_import_in_legacy_package(self):
+    def test_titlecase_declaration_and_import_rejected_in_mlf_package(self):
         self.value['library'] = {'modules': {'ǅ': 'Library.emlf'}}
         (self.root / 'Library.emlf').write_text('module ǅ where { value = 42 }\n')
         (self.root / 'Main.emlf').write_text('module App where { import qualified ǅ as D; main = D.value }\n')
-        self.assertEqual(set(self.save()['packages'][0]['sources']), {'Library.emlf', 'Main.emlf'})
+        with self.assertRaisesRegex(ValueError, 'must be ASCII'):
+            self.save()
 
     def test_headless_file_is_only_an_emlf_target(self):
         for section in ('library', 'private'):

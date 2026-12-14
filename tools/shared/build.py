@@ -187,7 +187,6 @@ def line_directive(text, start):
 
 def validate_source_text(text, boundary, markers, *, module=False):
     shared = markers == ['shared-haskell-v1']
-    haskell = shared or markers == ['mlf-haskell-v1']
     token = SHARED_BODY_TOKEN if shared else BODY_TOKEN
     start = 0 if shared else boundary
     while match := token.search(text, start):
@@ -195,7 +194,7 @@ def validate_source_text(text, boundary, markers, *, module=False):
         if match[0] == '"':
             start = quoted_end(text, i)
         elif match[0] == '{-':
-            if text.startswith('{-#', i) and haskell:
+            if text.startswith('{-#', i):
                 if i >= boundary:
                     raise ValueError('source pragma must occur in the prologue')
                 end = text.find('#-}', i + 3)
@@ -208,7 +207,7 @@ def validate_source_text(text, boundary, markers, *, module=False):
             if shared and i + 2 < len(text) and text[i + 2] not in ' \n':
                 raise ValueError('shared line comments require a space after --')
             start, marker = line_directive(text, i)
-            if i >= boundary and marker is not None and (haskell or marker == 'mlf-haskell-v1'):
+            if i >= boundary and marker is not None:
                 raise ValueError('source syntax marker must occur in the prologue')
         elif match[0] == "'":
             # Apostrophes in identifiers are ordinary. A separate apostrophe
@@ -275,16 +274,16 @@ def qualified_module_name(text, start, profile):
         while end < len(text) and identifier_char(text[end]):
             end += 1
         name = text[start:end]
-        if name in ('True', 'False') or (name == 'Unit' and profile == 'mlf-haskell-v1'):
+        if name in ('True', 'False'):
             raise ValueError('reserved word in source module name: ' + name)
-        if profile != 'legacy-emlf-v1' and not name.isascii():
+        if not name.isascii():
             raise ValueError('source module name must be ASCII')
         components.append(name)
         _, _, dot = source_trivia(text, end)
         if not text.startswith('.', dot):
             return '.'.join(components), end
         _, _, start = source_trivia(text, dot + 1)
-        if profile != 'legacy-emlf-v1' and (dot != end or start != dot + 1):
+        if dot != end or start != dot + 1:
             raise ValueError('qualified names must not contain whitespace')
     raise ValueError('missing source module name')
 
@@ -310,16 +309,17 @@ def inspect_source(path, text, *, module=False):
         raise ValueError('.hs source requires a shared-haskell-v1 marker in the prologue')
     if len(markers) > 1:
         raise ValueError('duplicate source syntax marker')
-    profile = markers[0] if markers else 'legacy-emlf-v1'
-    if profile not in ('legacy-emlf-v1', 'shared-haskell-v1', 'mlf-haskell-v1'):
+    profile = markers[0] if markers else 'mlf-haskell-v1'
+    if profile == 'legacy-emlf-v1':
+        raise ValueError('legacy-emlf-v1 is retired; use mlf-haskell-v1 or shared-haskell-v1')
+    if profile not in ('shared-haskell-v1', 'mlf-haskell-v1'):
         raise ValueError('unknown source syntax profile')
-    if profile != 'legacy-emlf-v1':
-        extensions = [name for pragma in pragmas for name in pragma_extensions(pragma)]
-        if profile == 'shared-haskell-v1':
-            if len(extensions) != len(APPROVED_EXTENSIONS) or set(extensions) != APPROVED_EXTENSIONS:
-                raise ValueError('shared-haskell-v1 requires exactly the approved LANGUAGE extension set')
-        elif not all(name in APPROVED_EXTENSIONS for name in extensions):
-            raise ValueError('unsupported LANGUAGE pragma in mlf-haskell-v1')
+    extensions = [name for pragma in pragmas for name in pragma_extensions(pragma)]
+    if profile == 'shared-haskell-v1':
+        if len(extensions) != len(APPROVED_EXTENSIONS) or set(extensions) != APPROVED_EXTENSIONS:
+            raise ValueError('shared-haskell-v1 requires exactly the approved LANGUAGE extension set')
+    elif not all(name in APPROVED_EXTENSIONS for name in extensions):
+        raise ValueError('unsupported LANGUAGE pragma in mlf-haskell-v1')
     validate_source_text(text, start, markers, module=module)
     return profile, start
 
@@ -353,7 +353,7 @@ def source_header(path, text, *, entry=False):
         raise ValueError('missing source module name')
     _, _, start = source_trivia(text, start + len('module'))
     name, end = qualified_module_name(text, start, profile)
-    if name == 'Prelude' and profile != 'legacy-emlf-v1':
+    if name == 'Prelude':
         raise ValueError('reserved builtin module supplied by source: Prelude')
     _, _, tail = source_trivia(text, end)
     if text.startswith('(', tail):

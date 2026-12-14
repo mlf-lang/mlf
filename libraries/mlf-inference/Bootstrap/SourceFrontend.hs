@@ -11,7 +11,6 @@ module Bootstrap.SourceFrontend
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.Module as Modules;
-  import qualified Bootstrap.Prelude as Prelude;
   import qualified Bootstrap.Standalone as Standalone;
   import qualified Bootstrap.Classes as Classes;
   import Bootstrap.CompilerCore (phase, diagnostic, prettyPhase, prettyError, atPhase);
@@ -85,19 +84,16 @@ module Bootstrap.SourceFrontend
     } in L.mapLeft (\(CompileError p message) -> CompileError p (display message)) (finish lowered);
   lowerStandalone :: PreludeMode -> SProgram -> Either CompileError
     ((,) (Maybe (Map String String)) ((,) SProgram (Map String String)));
-  lowerStandalone = lowerStandaloneWithProfile LegacyEmlfV1;
+  lowerStandalone = lowerStandaloneWithProfile MlfHaskellV1;
   lowerStandaloneWithProfile syntax mode original = do {
     normalized <- atPhase ModuleResolution (Standalone.normalizeWithProfile syntax mode original);
     let {
       lower imports source = lowerSourceProgram imports (Classes.lowerClassesWithImports imports) source
     };
     case normalized of {
-      Nothing -> case (if Lexer.isMlfHaskellSyntax syntax then (,) Set.empty original
-                       else Prelude.withPrelude mode original) of {
-        (,) imports source -> do {
-          lowered <- atPhase Inference (lower imports source);
-          Right ((,) Nothing lowered)
-        }
+      Nothing -> do {
+        lowered <- atPhase Inference (lower Set.empty original);
+        Right ((,) Nothing lowered)
       };
       Just ((,,) imports source names) -> do {
         lowered <- atPhase Inference (L.mapLeft (Modules.displayNames names) (lower imports source));

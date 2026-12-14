@@ -16,22 +16,21 @@ prettyExpr expression = case expression of
  SLam name annotation body -> "(\\" ++ parameter name annotation ++ " -> " ++ prettyExpr body ++ ")"
  SApp function argument -> "(" ++ prettyExpr function ++ " " ++ prettyExpr argument ++ ")"
  SLet name value body -> "(let " ++ name ++ " = " ++ prettyExpr value ++ " in " ++ prettyExpr body ++ ")"
- SAnn value annotation -> "(" ++ prettyExpr value ++ " : " ++ prettyAnnotation annotation ++ ")"
+ SAnn value annotation -> "(" ++ prettyExpr value ++ " :: " ++ prettyAnnotation annotation ++ ")"
  SIntLit n -> "(" ++ showInt n ++ ")"
- SBoolLit b -> if b then "true" else "false"
+ SBoolLit b -> if b then "True" else "False"
  _ -> panic "unsupported independent oracle AST"
 parameter :: String -> Maybe SAnnotation -> String
 parameter name annotation = case annotation of
  Nothing -> name
- Just a -> let delimiter = case a of { SAnnotation [] (SCon _ []) -> " :: "; _ -> " : " } in
-  "(" ++ name ++ delimiter ++ prettyAnnotation a ++ ")"
+ Just a -> "(" ++ name ++ " :: " ++ prettyAnnotation a ++ ")"
 prettyAnnotation :: SAnnotation -> String
 prettyAnnotation (SAnnotation variables ty) = (if S.null variables then "" else "exists " ++ S.unwords variables ++ ". ") ++ prettySourceType ty
 prettySourceType :: SType -> String
 prettySourceType ty = case ty of
  STVar name -> name
  SBottom -> "bot"
- SBottomKind kind -> "(bot : " ++ K.prettyKind kind ++ ")"
+ SBottomKind kind -> "(bot :: " ++ K.prettyKind kind ++ ")"
  SArrow a b -> "(" ++ prettySourceType a ++ " -> " ++ prettySourceType b ++ ")"
  SCon name [] -> name
  SCon name args -> "(" ++ S.unwords ((:) name (S.map prettySourceType args)) ++ ")"

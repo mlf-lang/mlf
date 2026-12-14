@@ -169,7 +169,7 @@ module Bootstrap.BuiltinPreludeContext
     Right raw
     } }
   };
-  canonicalSources = (:) Modules.preludeSource ((:) Modules.primitiveSource []);
+  canonicalSources = (:) Modules.primitiveSource [];
   data Metadata = Metadata Modules.Names Modules.Interface (Set String) (Set String)
     (Map String Source.SourceContract);
   prepareMetadata iface = do {

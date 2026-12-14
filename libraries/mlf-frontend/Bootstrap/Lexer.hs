@@ -115,8 +115,7 @@ module Bootstrap.Lexer where {
                        SourcePrologue selected _ boundary <- inspectPrologue file source;
                        let { marker = trimSourceSpace (stringSlice source (start + 10)
                                (cursorIndex end - start - 10)) };
-                       when (i >= cursorIndex boundary &&
-                         (maybe False isMlfHaskellSyntax selected || eqString marker "mlf-haskell-v1"))
+                       when (i >= cursorIndex boundary)
                          (Left (lexError file cursor "source syntax marker must occur in the prologue"))
                      });
                      skipWhiteFrom checkPosition file source size end
@@ -125,7 +124,7 @@ module Bootstrap.Lexer where {
                    then do {
                           when (checkPosition && starts source size (i + 2) 35) (do {
                             SourcePrologue selected _ boundary <- inspectPrologue file source;
-                            when (i >= cursorIndex boundary && maybe False isMlfHaskellSyntax selected)
+                            when (i >= cursorIndex boundary && maybe True isMlfHaskellSyntax selected)
                               (Left (lexError file cursor "source pragma must occur in the prologue"))
                           });
                           next <- skipComment file source size 1 (advance 45 (advance 123 cursor));
@@ -711,7 +710,6 @@ module Bootstrap.Lexer where {
   sourceSyntaxName :: SourceSyntax -> String;
   sourceSyntaxName syntax =
     case syntax of {
-      LegacyEmlfV1 -> "legacy-emlf-v1";
       SharedHaskellV1 -> "shared-haskell-v1";
       MlfHaskellV1 -> "mlf-haskell-v1";
       MetadataSyntax -> "internal-metadata-v2"
@@ -752,7 +750,7 @@ module Bootstrap.Lexer where {
   sourceProfile :: String -> Either String SourceSyntax;
   sourceProfile name =
     if eqString name "legacy-emlf-v1"
-    then Right LegacyEmlfV1
+    then Left "legacy-emlf-v1 is retired; use mlf-haskell-v1 or shared-haskell-v1"
     else if eqString name "shared-haskell-v1"
          then Right SharedHaskellV1
          else if eqString name "mlf-haskell-v1" then Right MlfHaskellV1
@@ -782,7 +780,7 @@ module Bootstrap.Lexer where {
                 Nothing ->
                   if sourceHasSuffix file ".hs"
                   then Left (file ++ ": .hs source requires -- mlf:syntax shared-haskell-v1")
-                  else Right LegacyEmlfV1
+                  else Right MlfHaskellV1
               };
             when (sourceHasSuffix file ".hs" && not (isSharedSyntax syntax))
               (Left (file ++ ": .hs sources require shared-haskell-v1"));
@@ -889,9 +887,8 @@ module Bootstrap.Lexer where {
   prologueAt :: String ->
                 String ->
                 Int -> Cursor -> Maybe SourceSyntax -> [] String -> Either String SourcePrologue;
-  -- Unmarked legacy files treat every block as an ordinary nested comment,
-  -- including malformed pragma-shaped comments. Collect permissively here;
-  -- only the selected shared profile validates the pragma contract.
+  -- Collect prologue directives and LANGUAGE pragmas permissively here;
+  -- validateSourceProfile enforces each profile's pragma contract.
   prologueAt file source size cursor declared extensions =
     let {
       i = cursorIndex cursor
