@@ -15,8 +15,10 @@ Before 1.0, patch releases preserve documented behavior and minor releases may
 change language or package interfaces. Version 0.1.1 is a developer preview.
 It has no stability or cross-platform performance guarantee. Version 0.2.0
 adds native Windows x64 and Linux x64 packages alongside macOS ARM64. Version
-0.3.0 uses compact-GC for every native build and requires BDWGC; regenerate
-LLVM/object files previously built with the removed standard layout.
+0.3.0 used compact-GC with BDWGC; regenerate LLVM/object files previously built
+with the removed standard layout. Current `main` (post-0.3.0) uses the built-in
+generational compact-GC runtime and no longer requires BDWGC (only GMP and
+`libm`).
 
 ## Install a release
 
@@ -34,31 +36,36 @@ mlfpkg --version
 ```
 
 The ZIP includes native GMP, pkg-config, import libraries, headers and
-the runtime DLLs. Native linking needs a MinGW-targeting Clang. PowerShell is
-used by activation and build helpers; the compiler and manager are native `.exe`
-files and do not require WSL, Cygwin or an MSYS shell.
+the runtime DLLs (historical `v0.3.0` archives also bundled BDWGC). Native
+linking needs a MinGW-targeting Clang. PowerShell is used by activation and
+build helpers; the compiler and manager are native `.exe` files and do not
+require WSL, Cygwin or an MSYS shell.
 
-Linux x64 builds target Ubuntu 24.04 (glibc 2.39). Install runtime dependencies
-`libgmp10`; native builds also need `clang libgmp-dev pkg-config`.
-Extract the Linux tarball, run `./install.sh "$HOME/.local"`, and add
-`$HOME/.local/bin` to `PATH`. The versioned installer checks file hashes,
+Linux x64 builds target Ubuntu 24.04 (glibc 2.39). Current builds require
+runtime dependency `libgmp10` and, for native linking, `clang libgmp-dev
+pkg-config` (historical `v0.3.0` releases also required `libgc1` and
+`libgc-dev`). Extract the Linux tarball, run `./install.sh "$HOME/.local"`, and
+add `$HOME/.local/bin` to `PATH`. The versioned installer checks file hashes,
 supports repeat installation, and preserves unrelated commands.
 
-For Apple Silicon on macOS 26+, use:
+For Apple Silicon on macOS 26+, current post-0.3.0 builds require:
 
 ```sh
 brew install gmp llvm pkg-config
 mkdir mlf-download && cd mlf-download
-gh release download v0.3.0 --repo mlf-lang/mlf \
-  --pattern 'mlf-0.3.0-macos-arm64.tar.gz' --pattern SHA256SUMS
-grep '  mlf-0.3.0-macos-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
-tar -xzf mlf-0.3.0-macos-arm64.tar.gz
-./mlf-0.3.0-macos-arm64/install.sh "$HOME/.local"
+# Download mlf-VERSION-macos-arm64.tar.gz and SHA256SUMS for the release tag
+grep '  mlf-VERSION-macos-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+tar -xzf mlf-VERSION-macos-arm64.tar.gz
+./mlf-VERSION-macos-arm64/install.sh "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 emlf --version
 mlfpkg --version
 emlf --type --expr '\x -> x'
 ```
+
+If installing an existing historical `v0.3.0` archive instead, also install
+`bdw-gc` (`brew install gmp bdw-gc llvm pkg-config`) before running
+`./mlf-0.3.0-macos-arm64/install.sh "$HOME/.local"`.
 
 The compiler and package manager do not need GHC, Cabal, or Python. GMP is a
 dynamic dependency. Clang, GMP headers, and pkg-config are needed for native

@@ -13,9 +13,9 @@ IO-boundary mark/sweep collector, LLVM header-offset selector and separate ABI
 guard have been removed. Small integers/booleans/nullary data remain immediate;
 heap values, environments and constructors use the existing compact offsets.
 The built-in collector collects during pure evaluation. GMP and libm are
-required for all native builds. `GC_DEBUG`, allocation auditing, small heaps,
-disabled interior
-pointers, incremental collection and semantic regression coverage remain.
+required for all native builds. `MLF_GC_VERIFY`, allocation auditing, small-heap
+stress testing, generational nursery/old-gen collection and semantic regression
+coverage remain.
 
 `--emit-llvm`, `--xmlf-to-llvm[-io]` and `build --emit llvm --interface` emit compact-GC.
 The source and xMLF stages also accept their existing `-gc` spellings. Package profiles default to
