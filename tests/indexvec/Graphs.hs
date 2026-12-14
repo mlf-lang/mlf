@@ -5194,6 +5194,7 @@ main = do
   declarationMergeAndPrettyChecks
   prettyTypeEquivalenceChecks
   intSetStrictInsertChecks
+  sourceContractAndReserveChecks
   identifierTailChecks
   reviewBoundaryChecks
   permissionMemoPages
@@ -5471,3 +5472,27 @@ intSetStrictInsertChecks = do
   expectKeyError "strict-intset-set" (IntSet.insert badKey (error "strict-intset-set"))
   check "IntSet.member empty stays lazy in key" False (IntSet.member badKey IntSet.empty)
   check "IntSet.delete empty stays lazy in key" True (IntSet.null (IntSet.delete badKey IntSet.empty))
+
+sourceContractAndReserveChecks :: IO ()
+sourceContractAndReserveChecks = do
+  let contracts = M.fromList H.v_compareString
+        [ ("eq", Source.SourceContract (T.XCon "Int" []) ["Eq"] False)
+        , ("extra", Source.SourceContract (T.XCon "Bool" []) [] True)
+        ]
+      methods = M.fromList H.v_compareString
+        [ ("eq", ("eq_target", ["Eq"]))
+        , ("show", ("show_target", ["Show"]))
+        ]
+      overloads = Source.contractOverloads contracts
+      suffix = ["cand_a", "cand_b"]
+      expected = Classes.sourceOwnedEnvironmentNames overloads methods M.empty suffix
+      actual = Source.sourceContractEnvironmentNames contracts (error "overloads forced") methods M.empty suffix
+  check "sourceContractEnvironmentNames matches sourceOwnedEnvironmentNames without forcing overloads"
+    (map H.unpack expected) (map H.unpack actual)
+  let initial = Fresh.reservedNames ["alpha", "beta", "gamma"]
+      checkReserve xs = case Fresh.runFreshState (Classes.reserveSourceNames xs) 0 initial of
+        T.Right ((), _, usedSet) -> map H.unpack (S.toList usedSet)
+        T.Left err -> error (H.unpack err)
+  check "reserveSourceNames preserves exact set on duplicates and new names"
+    ["alpha", "beta", "delta", "gamma"]
+    (checkReserve ["beta", "alpha", "delta", "gamma", "delta"])

@@ -1368,7 +1368,7 @@ module Bootstrap.Classes where {
         (M.toList methods)) suffix);
   reserveSourceNames :: [] String -> Fresh ();
   reserveSourceNames names = Fresh (\count used ->
-    Right ((,,) () count (foldlStrict (\acc name -> S.insert compareString name acc) used names)));
+    Right ((,,) () count (case used of { Set tree -> reserveNamesFrom tree names })));
   protectedSourceBody :: Map String ((,) String ([] String)) -> Map String Bool -> SExpr -> Bool;
   protectedSourceBody environment protected body =
     managedExpression body || any
