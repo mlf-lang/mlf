@@ -231,7 +231,8 @@ module Bootstrap.LLVM.Analysis where {
   demandFixedWith :: IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName WorkerFunction;
   demandFixedWith staticWhnf families direct fs = let {
     observe previous old = let {
-      observation = entryDemandUsingWith staticWhnf families direct previous M.empty (functionBody old);
+      direct' = L.foldlStrict (\m p -> IM.delete (IR.xNameId p) m) direct (parameters old);
+      observation = entryDemandUsingWith staticWhnf families direct' previous M.empty (functionBody old);
       demand = restrictWorkerDemand old (observedValue observation);
       fresh = WorkerFunction (parameters old) (functionBody old) (captures old)
         (S.fromList IR.compareXName (demandNames demand)) demand;
@@ -623,14 +624,16 @@ module Bootstrap.LLVM.Analysis where {
       (entryWorkerArgumentsUsingWith staticWhnf families direct fs local function arguments rest)
   };
   entryDirectArguments :: forall d. DemandOperations d => IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction ->
-                          Map XName d -> [] IR.CoreExpr -> [] Int -> d;
-  entryDirectArguments staticWhnf families direct fs local arguments order = case order of {
+                          Map XName d -> Int -> [] IR.CoreExpr -> [] Int -> d;
+  entryDirectArguments staticWhnf families direct fs local arity arguments order = case order of {
     [] -> plainEntry [] False;
-    (:) idx rest -> case L.at idx arguments of {
-      Just arg -> appendEntry (entryDemandUsingWith staticWhnf families direct fs local arg)
-        (entryDirectArguments staticWhnf families direct fs local arguments rest);
-      Nothing -> plainEntry [] False
-    }
+    (:) idx rest ->
+      if idx < 0 || idx >= arity then plainEntry [] False
+      else case L.at idx arguments of {
+        Just arg -> appendEntry (entryDemandUsingWith staticWhnf families direct fs local arg)
+          (entryDirectArguments staticWhnf families direct fs local arity arguments rest);
+        Nothing -> plainEntry [] False
+      }
   };
   entryApplication :: Map XName WorkerFunction -> Map XName EntryDemand -> IR.CoreExpr -> EntryDemand;
   entryApplication = entryApplicationUsing;
@@ -660,12 +663,14 @@ module Bootstrap.LLVM.Analysis where {
         if L.length arguments < L.length (parameters function) then plainEntry [] True
         else if L.length arguments /= L.length (parameters function) then plainEntry [] False
         else calledEntry name (entryWorkerArgumentsUsingWith staticWhnf families direct fs local function arguments (entryOrder function));
-      Nothing -> if IM.null direct then barrierEntry (entryDemandUsingWith staticWhnf families direct fs local (IR.CVar name))
+      Nothing ->
+        if IM.null direct || M.member IR.compareXName name local
+        then barrierEntry (entryDemandUsingWith staticWhnf families direct fs local (IR.CVar name))
         else case IM.lookup (IR.xNameId name) direct of {
           Just ((,) arity order) ->
-            if L.length arguments < arity then plainEntry [] True
-            else if L.length arguments /= arity then plainEntry [] False
-            else entryDirectArguments staticWhnf families direct fs local arguments order;
+            if arity <= 0 then barrierEntry (entryDemandUsingWith staticWhnf families direct fs local (IR.CVar name))
+            else if L.length arguments < arity then plainEntry [] True
+            else entryDirectArguments staticWhnf families direct fs local arity arguments order;
           Nothing -> barrierEntry (entryDemandUsingWith staticWhnf families direct fs local (IR.CVar name))
         }
     };

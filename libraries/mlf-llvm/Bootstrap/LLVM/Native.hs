@@ -1055,53 +1055,58 @@ module Bootstrap.LLVM.Native where {
     };
   executeArray :: Map XName Scalar -> Primitive -> [] IR.CoreExpr -> Build Scalar;
   executeArray scope p args =
-    do {
-      values <- L.mapM (scalarValue scope) args;
-      array <-
-        case values of {
-          [] -> failure "LLVM missing array operand";
-          (:) a rest -> boxed a
-        };
-      view <- arrayView array;
-      case view of {
-        (,) len cells ->
-          if lengthOperation p
-          then do {
-                 shift <- result ("shl i64 " ++ (len ++ ", 1"));
-                 bits <- result ("or i64 " ++ (shift ++ ", 1"));
-                 value <- result ("inttoptr i64 " ++ (bits ++ " to ptr"));
-                 cgPure (Boxed value)
-               }
-          else do {
-                 index <- boxed (L.index values 1);
-                 bits <- result ("ptrtoint ptr " ++ (index ++ " to i64"));
-                 i <- result ("ashr i64 " ++ (bits ++ ", 1"));
-                 low <- result ("and i64 " ++ (bits ++ ", 1"));
-                 tag <- result ("icmp ne i64 " ++ (low ++ ", 0"));
-                 bounds <- result ("icmp ult i64 " ++ (i ++ (", " ++ len)));
-                 ok <- result ("and i1 " ++ (tag ++ (", " ++ bounds)));
-                 valid <- fresh "array.valid.";
-                 invalid <- fresh "array.invalid.";
-                 emit ("  br i1 " ++ (ok ++ (", label %" ++ (valid ++ (", label %" ++ invalid)))));
-                 label invalid;
-                 emit "  call void @mlf_bounds_failure()";
-                 emit "  unreachable";
-                 label valid;
-                 recordRange index ((,) 0 1152921504606846974);
-                 let {
-                   byteArray = ((P.primitiveCode p == 36) || (P.primitiveCode p == 37))
-                 };
-                 address <-
-                   result
-                     ("getelementptr " ++
-                      ((if byteArray then "i8" else "i64") ++
-                       (", ptr " ++ (cells ++ (", i64 " ++ i)))));
-                 executeArrayCell p values cells address
-               }
-      }
+    case args of {
+      [] -> failure "LLVM missing array operand";
+      (:) arrayExpr rest ->
+        do {
+          arrayVal <- scalarValue scope arrayExpr;
+          array <- boxed arrayVal;
+          view <- arrayView array;
+          case view of {
+            (,) len cells ->
+              if lengthOperation p
+              then do {
+                     shift <- result ("shl i64 " ++ (len ++ ", 1"));
+                     bits <- result ("or i64 " ++ (shift ++ ", 1"));
+                     value <- result ("inttoptr i64 " ++ (bits ++ " to ptr"));
+                     cgPure (Boxed value)
+                   }
+              else case rest of {
+                     [] -> failure "LLVM missing array index operand";
+                     (:) indexExpr tailArgs ->
+                       do {
+                         indexVal <- scalarValue scope indexExpr;
+                         index <- boxed indexVal;
+                         bits <- result ("ptrtoint ptr " ++ (index ++ " to i64"));
+                         i <- result ("ashr i64 " ++ (bits ++ ", 1"));
+                         low <- result ("and i64 " ++ (bits ++ ", 1"));
+                         tag <- result ("icmp ne i64 " ++ (low ++ ", 0"));
+                         bounds <- result ("icmp ult i64 " ++ (i ++ (", " ++ len)));
+                         ok <- result ("and i1 " ++ (tag ++ (", " ++ bounds)));
+                         valid <- fresh "array.valid.";
+                         invalid <- fresh "array.invalid.";
+                         emit ("  br i1 " ++ (ok ++ (", label %" ++ (valid ++ (", label %" ++ invalid)))));
+                         label invalid;
+                         emit "  call void @mlf_bounds_failure()";
+                         emit "  unreachable";
+                         label valid;
+                         recordRange index ((,) 0 1152921504606846974);
+                         let {
+                           byteArray = ((P.primitiveCode p == 36) || (P.primitiveCode p == 37))
+                         };
+                         address <-
+                           result
+                             ("getelementptr " ++
+                              ((if byteArray then "i8" else "i64") ++
+                               (", ptr " ++ (cells ++ (", i64 " ++ i)))));
+                         executeArrayCell scope p tailArgs address
+                       }
+                   }
+          }
+        }
     };
-  executeArrayCell :: Primitive -> [] Scalar -> String -> String -> Build Scalar;
-  executeArrayCell p values cells address =
+  executeArrayCell :: Map XName Scalar -> Primitive -> [] IR.CoreExpr -> String -> Build Scalar;
+  executeArrayCell scope p tailArgs address =
     case p of {
       PReadByteArray ->
         do {
@@ -1114,11 +1119,16 @@ module Bootstrap.LLVM.Native where {
           cgPure (Boxed value)
         };
       PWriteByteArray ->
-        do {
-          value <- boxed (L.index values 2);
-          x <- numericByte value;
-          emit ("  store i8 " ++ (x ++ (", ptr " ++ (address ++ ", align 1, !tbaa !4"))));
-          cgPure (Boxed (immediate 12))
+        case tailArgs of {
+          (:) valExpr _ ->
+            do {
+              val <- scalarValue scope valExpr;
+              value <- boxed val;
+              x <- numericByte value;
+              emit ("  store i8 " ++ (x ++ (", ptr " ++ (address ++ ", align 1, !tbaa !4"))));
+              cgPure (Boxed (immediate 12))
+            };
+          [] -> failure "LLVM missing array write operand"
         };
       PReadDoubleArray ->
         do {
@@ -1131,20 +1141,30 @@ module Bootstrap.LLVM.Native where {
           cgPure (Boxed value)
         };
       PWriteDoubleArray ->
-        do {
-          value <- floating (L.index values 2);
-          emit ("  store double " ++ (value ++ (", ptr " ++ (address ++ ", align 8, !tbaa !4"))));
-          cgPure (Boxed (immediate 12))
+        case tailArgs of {
+          (:) valExpr _ ->
+            do {
+              val <- scalarValue scope valExpr;
+              value <- floating val;
+              emit ("  store double " ++ (value ++ (", ptr " ++ (address ++ ", align 8, !tbaa !4"))));
+              cgPure (Boxed (immediate 12))
+            };
+          [] -> failure "LLVM missing array write operand"
         };
       -- PWriteIntArray: entry guard (@mlf.numeric.entry. -> @mlf_peek) and
       -- scalarValue induction guarantee the stored value is a canonical WHNF
       -- Int (63-bit tagged immediate or OldGen INTEGER; tag_nursery_eligible
       -- == 0), never a Nursery pointer, so no write barrier is needed.
       _ ->
-        do {
-          value <- boxed (L.index values 2);
-          emit ("  store ptr " ++ (value ++ (", ptr " ++ (address ++ ", align 8, !tbaa !4"))));
-          cgPure (Boxed (immediate 12))
+        case tailArgs of {
+          (:) valExpr _ ->
+            do {
+              val <- scalarValue scope valExpr;
+              value <- boxed val;
+              emit ("  store ptr " ++ (value ++ (", ptr " ++ (address ++ ", align 8, !tbaa !4"))));
+              cgPure (Boxed (immediate 12))
+            };
+          [] -> failure "LLVM missing array write operand"
         }
     };
   executeTable :: Map XName Scalar -> Primitive -> [] IR.CoreExpr -> Build Scalar;
@@ -1234,6 +1254,28 @@ module Bootstrap.LLVM.Native where {
               (M.insert O.compareName old (Boxed previous) scope))
            rest)
     };
+  unboxInt64Value :: Map String ((,) Int Int) -> String -> String -> Build String;
+  unboxInt64Value facts ptrVal bits =
+    if M.member compareString ptrVal facts
+    then result ("ashr i64 " ++ (bits ++ ", 1"))
+    else do {
+           low <- result ("and i64 " ++ (bits ++ ", 1"));
+           isSmall <- result ("icmp ne i64 " ++ (low ++ ", 0"));
+           choose "i64" isSmall (result ("ashr i64 " ++ (bits ++ ", 1"))) (loadWhnfAt "i64" ptrVal 8)
+         };
+  tryTagInt64OrSlow :: String -> Build String -> Build String;
+  tryTagInt64OrSlow val slow =
+    do {
+      shl1 <- result ("shl i64 " ++ (val ++ ", 1"));
+      back <- result ("ashr i64 " ++ (shl1 ++ ", 1"));
+      fits <- result ("icmp eq i64 " ++ (back ++ (", " ++ val)));
+      choose "ptr" fits
+        (do {
+           bits <- result ("or i64 " ++ (shl1 ++ ", 1"));
+           result ("inttoptr i64 " ++ (bits ++ " to ptr"))
+         })
+        slow
+    };
   numericAnd :: String -> String -> Build String;
   numericAnd a b = numericBitwise PAndInt a b;
   numericBitwise :: Primitive -> String -> String -> Build String;
@@ -1244,6 +1286,12 @@ module Bootstrap.LLVM.Native where {
       y <- result ("ptrtoint ptr " ++ (b ++ " to i64"));
       let {
         knownSmall = M.member compareString a facts && M.member compareString b facts;
+        opName =
+          case p of {
+            PAndInt -> "and";
+            POrInt -> "or";
+            _ -> "xor"
+          };
         fast =
           case p of {
             PAndInt ->
@@ -1262,6 +1310,13 @@ module Bootstrap.LLVM.Native where {
                 bits <- result ("or i64 " ++ (raw ++ ", 1"));
                 result ("inttoptr i64 " ++ (bits ++ " to ptr"))
               }
+          };
+        boxedFast =
+          do {
+            u <- unboxInt64Value facts a x;
+            v <- unboxInt64Value facts b y;
+            raw <- result (opName ++ (" i64 " ++ (u ++ (", " ++ v))));
+            tryTagInt64OrSlow raw (numericPrimitiveCall p (args2 a b))
           }
       };
       value <-
@@ -1272,10 +1327,9 @@ module Bootstrap.LLVM.Native where {
                     bits <- result ("and i64 " ++ (x ++ (", " ++ y)));
                     low <- result ("and i64 " ++ (bits ++ ", 1"));
                     tag <- result ("icmp ne i64 " ++ (low ++ ", 0"));
-                    choose "ptr" tag (result ("inttoptr i64 " ++ (bits ++ " to ptr")))
-                      (numericPrimitiveCall PAndInt (args2 a b))
+                    choose "ptr" tag (result ("inttoptr i64 " ++ (bits ++ " to ptr"))) boxedFast
                   }
-             else checkedProduct x y fast (numericPrimitiveCall p (args2 a b));
+             else checkedProduct x y fast boxedFast;
       if (P.primitiveCode p == 45)
       then do {
              let {
@@ -1309,11 +1363,20 @@ module Bootstrap.LLVM.Native where {
             result
               ("select i1 " ++
                (cmp ++ (", ptr " ++ (immediate 6 ++ (", ptr " ++ immediate 2)))))
+          };
+        boxedFast =
+          do {
+            u <- unboxInt64Value facts a x;
+            v <- unboxInt64Value facts b y;
+            cmp <- result ("icmp ult i64 " ++ (u ++ (", " ++ v)));
+            result
+              ("select i1 " ++
+               (cmp ++ (", ptr " ++ (immediate 6 ++ (", ptr " ++ immediate 2)))))
           }
       };
       if (M.member compareString a facts && M.member compareString b facts)
       then fast
-      else checkedProduct x y fast (numericPrimitiveCall PUnsignedLtInt (args2 a b))
+      else checkedProduct x y fast boxedFast
     };
   numericShift :: Primitive -> String -> String -> Build String;
   numericShift p a b =
@@ -1323,69 +1386,66 @@ module Bootstrap.LLVM.Native where {
       y <- result ("ptrtoint ptr " ++ (b ++ " to i64"));
       let {
         slow = numericPrimitiveCall p (args2 a b);
+        shiftOp =
+          if (P.primitiveCode p == 110)
+          then "shl"
+          else if (P.primitiveCode p == 111) then "ashr" else "lshr";
+        shiftSmallA sh =
+          if (P.primitiveCode p == 111)
+          then do {
+                 shifted <- result ("ashr i64 " ++ (x ++ (", " ++ sh)));
+                 bits <- result ("or i64 " ++ (shifted ++ ", 1"));
+                 result ("inttoptr i64 " ++ (bits ++ " to ptr"))
+               }
+          else do {
+                 u <- result ("ashr i64 " ++ (x ++ ", 1"));
+                 shifted <- result (shiftOp ++ (" i64 " ++ (u ++ (", " ++ sh))));
+                 tryTagInt64OrSlow shifted slow
+               };
+        shiftBoxedA sh =
+          do {
+            u <- loadWhnfAt "i64" a 8;
+            shifted <- result (shiftOp ++ (" i64 " ++ (u ++ (", " ++ sh))));
+            tryTagInt64OrSlow shifted slow
+          };
         body =
           do {
             sh <- result ("ashr i64 " ++ (y ++ ", 1"));
             inRange <- result ("icmp ult i64 " ++ (sh ++ ", 64"));
             choose "ptr" inRange
-              (if (P.primitiveCode p == 111)
-               then do {
-                      shifted <- result ("ashr i64 " ++ (x ++ (", " ++ sh)));
-                      bits <- result ("or i64 " ++ (shifted ++ ", 1"));
-                      result ("inttoptr i64 " ++ (bits ++ " to ptr"))
-                    }
+              (if M.member compareString a facts
+               then shiftSmallA sh
                else do {
-                      u <- result ("ashr i64 " ++ (x ++ ", 1"));
-                      shifted <-
-                        result
-                          ((if (P.primitiveCode p == 110) then "shl" else "lshr") ++
-                           (" i64 " ++ (u ++ (", " ++ sh))));
-                      shl1 <- result ("shl i64 " ++ (shifted ++ ", 1"));
-                      back <- result ("ashr i64 " ++ (shl1 ++ ", 1"));
-                      fits <- result ("icmp eq i64 " ++ (back ++ (", " ++ shifted)));
-                      choose "ptr" fits
-                        (do {
-                           bits <- result ("or i64 " ++ (shl1 ++ ", 1"));
-                           result ("inttoptr i64 " ++ (bits ++ " to ptr"))
-                         })
-                        slow
+                      lowA <- result ("and i64 " ++ (x ++ ", 1"));
+                      smallA <- result ("icmp ne i64 " ++ (lowA ++ ", 0"));
+                      choose "ptr" smallA (shiftSmallA sh) (shiftBoxedA sh)
                     })
               slow
           }
       };
-      if (M.member compareString a facts && M.member compareString b facts)
+      if M.member compareString b facts
       then body
-      else checkedProduct x y body slow
+      else do {
+             lowB <- result ("and i64 " ++ (y ++ ", 1"));
+             smallB <- result ("icmp ne i64 " ++ (lowB ++ ", 0"));
+             choose "ptr" smallB body slow
+           }
     };
   numericBitCount :: Primitive -> String -> Build String;
   numericBitCount p a =
     do {
       facts <- gets scalarRanges;
       x <- result ("ptrtoint ptr " ++ (a ++ " to i64"));
-      let {
-        slow = numericPrimitiveCall p (args1 a);
-        fast =
-          do {
-            u <- result ("ashr i64 " ++ (x ++ ", 1"));
-            n <-
-              case p of {
-                PCountLeadingZerosInt ->
-                  result ("call i64 @llvm.ctlz.i64(i64 " ++ (u ++ ", i1 false)"));
-                PCountTrailingZerosInt ->
-                  result ("call i64 @llvm.cttz.i64(i64 " ++ (u ++ ", i1 false)"));
-                _ -> result ("call i64 @llvm.ctpop.i64(i64 " ++ (u ++ ")"))
-              };
-            tagInteger n
-          }
-      };
-      value <-
-        if M.member compareString a facts
-        then fast
-        else do {
-               low <- result ("and i64 " ++ (x ++ ", 1"));
-               tag <- result ("icmp ne i64 " ++ (low ++ ", 0"));
-               choose "ptr" tag fast slow
-             };
+      u <- unboxInt64Value facts a x;
+      n <-
+        case p of {
+          PCountLeadingZerosInt ->
+            result ("call i64 @llvm.ctlz.i64(i64 " ++ (u ++ ", i1 false)"));
+          PCountTrailingZerosInt ->
+            result ("call i64 @llvm.cttz.i64(i64 " ++ (u ++ ", i1 false)"));
+          _ -> result ("call i64 @llvm.ctpop.i64(i64 " ++ (u ++ ")"))
+        };
+      value <- tagInteger n;
       recordRange value ((,) 0 64);
       cgPure value
     };

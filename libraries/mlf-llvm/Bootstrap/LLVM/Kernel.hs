@@ -40,11 +40,19 @@ module Bootstrap.LLVM.Kernel where {
       PIntToDouble -> True;
       _ -> False
     };
-  safeQuotient :: Primitive -> [] IR.CoreExpr -> Bool;
-  safeQuotient p args =
+  safeQuotientWith :: Bool -> Primitive -> [] IR.CoreExpr -> Bool;
+  safeQuotientWith allowNegOne p args =
     case p of {
-      PQuotInt -> nonzeroDivisor args;
+      PQuotInt -> if allowNegOne then nonzeroDivisor args else safeQuotientDivisor args;
       PRemInt -> nonzeroDivisor args;
+      _ -> False
+    };
+  safeQuotient :: Primitive -> [] IR.CoreExpr -> Bool;
+  safeQuotient = safeQuotientWith False;
+  safeQuotientDivisor :: [] IR.CoreExpr -> Bool;
+  safeQuotientDivisor args =
+    case args of {
+      (:) a ((:) (IR.CInt n) []) -> ((n /= 0) && (n /= (0 - 1)));
       _ -> False
     };
   nonzeroDivisor :: [] IR.CoreExpr -> Bool;
@@ -54,9 +62,13 @@ module Bootstrap.LLVM.Kernel where {
       _ -> False
     };
   scalar :: Map XName A.WorkerFunction -> IR.CoreExpr -> Bool;
-  scalar fs expression = scalarSeen fs S.empty expression;
+  scalar fs expression = scalarSeenWith True fs S.empty expression;
+  totalScalar :: Map XName A.WorkerFunction -> IR.CoreExpr -> Bool;
+  totalScalar fs expression = scalarSeenWith False fs S.empty expression;
   scalarSeen :: Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Bool;
-  scalarSeen fs seen expression =
+  scalarSeen fs seen expression = scalarSeenWith True fs seen expression;
+  scalarSeenWith :: Bool -> Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Bool;
+  scalarSeenWith allowNegOne fs seen expression =
     case expression of {
       IR.CVar n -> L.not (M.member IR.compareXName n fs);
       IR.CInt _ -> True;
@@ -64,7 +76,8 @@ module Bootstrap.LLVM.Kernel where {
       IR.CBool _ -> True;
       IR.CString _ -> True;
       IR.CCon _ -> True;
-      IR.CLet _ _ a b -> (scalarSeen fs seen a && scalarSeen fs seen b);
+      IR.CLet _ _ a b ->
+        (scalarSeenWith False fs seen a && scalarSeenWith allowNegOne fs seen b);
       IR.CJoin _ _ _ _ _ -> False;
       IR.CJoinRec _ _ _ -> False;
       IR.CJump _ _ -> False;
@@ -73,8 +86,9 @@ module Bootstrap.LLVM.Kernel where {
         case IR.applications expression of {
           (,) (IR.CPrim p) args ->
             ((L.length args == P.primitiveArity p) &&
-             (L.all (scalarSeen fs seen) args && (safeScalarPrimitive p || safeQuotient p args)));
-          (,) (IR.CCon c) args -> L.all (scalarSeen fs seen) args;
+             (L.all (scalarSeenWith allowNegOne fs seen) args &&
+              (safeScalarPrimitive p || safeQuotientWith allowNegOne p args)));
+          (,) (IR.CCon c) args -> L.all (scalarSeenWith False fs seen) args;
           (,) (IR.CVar n) args ->
             case M.lookup IR.compareXName n fs of {
               Nothing -> False;
@@ -82,8 +96,8 @@ module Bootstrap.LLVM.Kernel where {
                 ((L.length args == L.length (A.parameters f)) &&
                  (L.not (S.member IR.compareXName n seen) &&
                   (L.not (IR.hasJoin (A.functionBody f)) &&
-                   (L.all (scalarSeen fs seen) args &&
-                    scalarSeen fs (S.insert IR.compareXName n seen) (A.functionBody f)))))
+                   (L.all (scalarSeenWith False fs seen) args &&
+                    scalarSeenWith allowNegOne fs (S.insert IR.compareXName n seen) (A.functionBody f)))))
             };
           _ -> False
         }
@@ -168,7 +182,7 @@ module Bootstrap.LLVM.Kernel where {
   eligible :: Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Bool;
   eligible fs names expression =
     case expression of {
-      IR.CLet _ _ a b -> (scalar fs a && eligible fs names b);
+      IR.CLet _ _ a b -> (totalScalar fs a && eligible fs names b);
       IR.CLetRec ds b ->
         (L.all (\((,,) n _ _) -> M.member IR.compareXName n fs) ds &&
          eligible fs names b);
@@ -183,20 +197,60 @@ module Bootstrap.LLVM.Kernel where {
               IR.CLam _ _ b -> (eligible fs names a && eligible fs names b);
               _ -> False
             };
+          (,) (IR.CPrim PIOReturn) ((:) a []) -> totalScalar fs a;
           (,) (IR.CPrim PIfThenElse) ((:) c ((:) a ((:) b []))) ->
             (scalar fs c && (eligible fs names a && eligible fs names b));
           (,) (IR.CPrim PIOBind) _ -> False;
-          (,) (IR.CPrim p) args ->
-            (operation p && ((L.length args == P.primitiveArity p) && L.all (scalar fs) args));
+          (,) (IR.CPrim PIOReturn) _ -> False;
+          (,) (IR.CPrim p) args -> eligibleOperationArgs fs p args;
           (,) (IR.CVar n) args ->
             case M.lookup IR.compareXName n fs of {
               Nothing -> False;
               Just f ->
                 (S.member IR.compareXName n names &&
-                 ((L.length args == L.length (A.parameters f)) && L.all (scalar fs) args))
+                 ((L.length args == L.length (A.parameters f)) && L.all (totalScalar fs) args))
             };
           _ -> False
         }
+    };
+  eligibleOperationArgs :: Map XName A.WorkerFunction -> Primitive -> [] IR.CoreExpr -> Bool;
+  eligibleOperationArgs fs p args =
+    case p of {
+      PWriteIntArray ->
+        case args of {
+          (:) arr ((:) idx ((:) val [])) ->
+            (totalScalar fs arr && (scalar fs idx && scalar fs val));
+          _ -> False
+        };
+      PWriteDoubleArray ->
+        case args of {
+          (:) arr ((:) idx ((:) val [])) ->
+            (totalScalar fs arr && (scalar fs idx && scalar fs val));
+          _ -> False
+        };
+      PWriteByteArray ->
+        case args of {
+          (:) arr ((:) idx ((:) val [])) ->
+            (totalScalar fs arr && (scalar fs idx && scalar fs val));
+          _ -> False
+        };
+      PReadIntArray ->
+        case args of {
+          (:) arr ((:) idx []) -> (totalScalar fs arr && scalar fs idx);
+          _ -> False
+        };
+      PReadDoubleArray ->
+        case args of {
+          (:) arr ((:) idx []) -> (totalScalar fs arr && scalar fs idx);
+          _ -> False
+        };
+      PReadByteArray ->
+        case args of {
+          (:) arr ((:) idx []) -> (totalScalar fs arr && scalar fs idx);
+          _ -> False
+        };
+      _ ->
+        (operation p && ((L.length args == P.primitiveArity p) && L.all (totalScalar fs) args))
     };
   kernelFixed :: Map XName A.WorkerFunction -> Set XName -> Set XName;
   kernelFixed fs names =

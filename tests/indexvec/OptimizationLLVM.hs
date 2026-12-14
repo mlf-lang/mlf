@@ -17,6 +17,8 @@ import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.Core as Core
 import qualified Bootstrap.LLVM.FunctionPolicy as Policy
 import qualified Bootstrap.LLVM.Analysis as A
+import qualified Bootstrap.LLVM.Demand as D
+import qualified Bootstrap.LLVM.Kernel as K
 import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
 import qualified Bootstrap.LLVM.ScalarHint as SH
@@ -3380,8 +3382,286 @@ m25bV2AstraAuditChecks = do
     (_, T.Left err, _) -> fail ("M2.5b v3 P1 #2 Checked.check ftBoolTerm failed: " ++ H.unpack err)
     (_, _, T.Left err) -> fail ("M2.5b v3 P1 #2 Checked.check ftDoubleTerm failed: " ++ H.unpack err)
 
+wave4aChecks :: IO ()
+wave4aChecks = do
+  -- 1. DirectImportUse over-application + A.barrierAfter + shadowing + arity<=0
+  let imp = name 9001
+      a = name 9002
+      b = name 9003
+      c = name 9004
+      fName = name 9005
+      gName = name 9006
+      hName = name 9007
+      overAppBody = IR.mkApp (IR.CVar imp) [IR.CVar a, IR.CVar b, IR.CVar c]
+      overAppProg = letE fName (lamE a (lamE b (lamE c overAppBody))) (IR.CVar fName)
+      directOver = IM.singleton (O.nameId imp) (2, [1, 0])
+      fsOver = A.demandFixedWith IS.empty M.empty directOver (A.collect overAppProg)
+  case M.lookup O.compareName fName fsOver of
+    T.Nothing -> fail "Wave4A direct over-app worker missing"
+    T.Just wf -> do
+      check "Wave4A Analysis over-app direct demandNames preserves [b, a]"
+        [O.nameId b, O.nameId a] (map O.nameId (A.demandNames (A.entrySummary wf)))
+      check "Wave4A Analysis over-app direct preserves barrier (complete=False)"
+        False (A.demandComplete (A.entrySummary wf))
+  let wdOver = D.analyzeWorkerDemands D.PureValue IS.empty M.empty M.empty directOver CF.emptyFacts IM.empty fsOver
+      argTag arg =
+        case arg of
+          D.Abs -> ("Abs" :: String)
+          D.Lazy -> "Lazy"
+          D.HeadStrict -> "HeadStrict"
+          D.ProdUnpack _ _ _ -> "ProdUnpack"
+  case M.lookup O.compareName fName wdOver of
+    T.Nothing -> fail "Wave4A Demand over-app worker missing"
+    T.Just wd -> do
+      check "Wave4A Demand over-app wdArgs marks first arity strict and extra arg Lazy"
+        ["HeadStrict", "HeadStrict", "Lazy"] (map argTag (D.wdArgs wd))
+      check "Wave4A Demand over-app wdOrderedPrefix preserves [b, a]"
+        [O.nameId b, O.nameId a] (map O.nameId (D.wdOrderedPrefix wd))
+      check "Wave4A Demand over-app wdComplete is False (barrierAfter)"
+        False (D.wdComplete wd)
+  -- Shadowing: parameter with same xNameId as direct import must not inherit direct strictness
+  let shadowBody = IR.mkApp (IR.CVar imp) [IR.CVar a, IR.CVar b]
+      shadowProg = letE gName (lamE imp (lamE a (lamE b shadowBody))) (IR.CVar gName)
+      fsShadow = A.demandFixedWith IS.empty M.empty directOver (A.collect shadowProg)
+      wdShadow = D.analyzeWorkerDemands D.PureValue IS.empty M.empty M.empty directOver CF.emptyFacts IM.empty fsShadow
+  case M.lookup O.compareName gName wdShadow of
+    T.Nothing -> fail "Wave4A Demand shadowed worker missing"
+    T.Just wd ->
+      check "Wave4A Demand shadowed param does not inherit direct strictness"
+        ["HeadStrict", "Lazy", "Lazy"] (map argTag (D.wdArgs wd))
+  -- arity <= 0 fail-closed
+  let badDirect = IM.singleton (O.nameId imp) (0, [0])
+      zeroProg = letE hName (lamE a (IR.mkApp (IR.CVar imp) [IR.CVar a])) (IR.CVar hName)
+      fsZero = A.demandFixedWith IS.empty M.empty badDirect (A.collect zeroProg)
+      wdZero = D.analyzeWorkerDemands D.PureValue IS.empty M.empty M.empty badDirect CF.emptyFacts IM.empty fsZero
+  case M.lookup O.compareName hName wdZero of
+    T.Nothing -> fail "Wave4A Demand arity<=0 worker missing"
+    T.Just wd ->
+      check "Wave4A Demand arity<=0 fail-closed leaves arg Lazy"
+        ["Lazy"] (map argTag (D.wdArgs wd))
+
+  -- 2. readyTotal / totalReadyPrimitive positive & negative soundness IR checks
+  let csBox = M.fromList H.v_compareString [("Box", (17, 1)), ("None", (18, 0)), ("Unit", (19, 0))]
+      genBox expr =
+        case Codegen.generate csBox expr of
+          T.Left err -> fail ("Wave4A Codegen.generate failed: " ++ H.unpack err)
+          T.Right (_, ls) -> pure (unlines (map H.unpack ls))
+      hasThunk irTxt =
+        "call ptr @mlf.allocate.thunk.fill." `isInfixOf` irTxt || "call ptr @mlf.thunk.inline(" `isInfixOf` irTxt
+      x = name 9101
+      y = name 9102
+      s1 = name 9103
+      s2 = name 9104
+      t1 = name 9105
+      t2 = name 9106
+      wName = name 9107
+      boxWithForcedX rhs =
+        letE wName (lamE x (prim T.PSeq [var 9101, IR.CApp (IR.CCon "Box") rhs])) (IR.CVar wName)
+      boxWithForcedXY rhs =
+        letE wName (lamE x (lamE y (prim T.PSeq [var 9101, prim T.PSeq [var 9102, IR.CApp (IR.CCon "Box") rhs]]))) (IR.CVar wName)
+      boxWithForcedStrings rhs =
+        letE wName (lamE s1 (lamE s2 (prim T.PSeq [var 9103, prim T.PSeq [var 9104, IR.CApp (IR.CCon "Box") rhs]]))) (IR.CVar wName)
+      positiveCases =
+        [ ("PMulInt", boxWithForcedX (prim T.PMulInt [var 9101, intLit 7]))
+        , ("PShiftLInt const 3", boxWithForcedX (prim T.PShiftLInt [var 9101, intLit 3]))
+        , ("PShiftRInt const 2", boxWithForcedX (prim T.PShiftRInt [var 9101, intLit 2]))
+        , ("PUnsignedShiftRInt const 4", boxWithForcedX (prim T.PUnsignedShiftRInt [var 9101, intLit 4]))
+        , ("PQuotInt const 2", boxWithForcedX (prim T.PQuotInt [var 9101, intLit 2]))
+        , ("PRemInt const 16", boxWithForcedX (prim T.PRemInt [var 9101, intLit 16]))
+        , ("PIfThenElse CString branches", boxWithForcedX (prim T.PIfThenElse [prim T.PLtInt [var 9101, intLit 0], strLit "neg", strLit "pos"]))
+        , ("PIfThenElse nullary CCon branches", boxWithForcedX (prim T.PIfThenElse [prim T.PEqInt [var 9101, intLit 0], IR.CCon "None", IR.CCon "Unit"]))
+        , ("emitDemandedLet ready propagation", letE wName (lamE x (prim T.PSeq [var 9101, letE t1 (prim T.PAddInt [var 9101, intLit 1]) (letE t2 (prim T.PSubInt [var 9105, intLit 1]) (IR.CApp (IR.CCon "Box") (var 9106)))])) (IR.CVar wName))
+        ]
+  forM_ positiveCases $ \(lbl, term) -> do
+    irTxt <- genBox term
+    check ("Wave4A readyTotal eliminates thunk for " ++ lbl) False (hasThunk irTxt)
+  let negativeCases =
+        [ ("PCharFromCode (-1)", boxWithForcedX (prim T.PCharFromCode [intLit (-1)]))
+        , ("PCharFromCode 0x110000", boxWithForcedX (prim T.PCharFromCode [intLit 1114112]))
+        , ("PStringFromCode 0xD800", boxWithForcedX (prim T.PStringFromCode [intLit 55296]))
+        , ("readyStaticConstant boxed CInt", boxWithForcedX (prim T.PIfThenElse [prim T.PEqInt [var 9101, intLit 0], IR.CApp (IR.CCon "Box") (intLit 4611686018427387904), IR.CCon "None"]))
+        , ("PQuotInt div 0", boxWithForcedX (prim T.PQuotInt [var 9101, intLit 0]))
+        , ("PRemInt div 0", boxWithForcedX (prim T.PRemInt [var 9101, intLit 0]))
+        , ("PQuotInt INT64_MIN (-1)", boxWithForcedX (prim T.PQuotInt [intLit minBound, intLit (-1)]))
+        , ("PRemInt INT64_MIN (-1)", boxWithForcedX (prim T.PRemInt [intLit minBound, intLit (-1)]))
+        , ("PQuotInt var divisor", boxWithForcedXY (prim T.PQuotInt [var 9101, var 9102]))
+        , ("PShiftLInt neg shift", boxWithForcedX (prim T.PShiftLInt [var 9101, intLit (-1)]))
+        , ("PShiftRInt shift 64", boxWithForcedX (prim T.PShiftRInt [var 9101, intLit 64]))
+        , ("PUnsignedShiftRInt var shift", boxWithForcedXY (prim T.PUnsignedShiftRInt [var 9101, var 9102]))
+        , ("PEqString non-demanded", boxWithForcedStrings (prim T.PEqString [var 9103, var 9104]))
+        , ("PCompareString non-demanded", boxWithForcedStrings (prim T.PCompareString [var 9103, var 9104]))
+        , ("PConcatString non-demanded", boxWithForcedStrings (prim T.PConcatString [var 9103, var 9104]))
+        ]
+  forM_ negativeCases $ \(lbl, term) -> do
+    irTxt <- genBox term
+    check ("Wave4A readyTotal keeps thunk (soundness guard) for " ++ lbl) True (hasThunk irTxt)
+
+  -- 3. Demand-site LLVM inline primitives IR checks (scoped strictly to target worker body)
+  let requireWorker wid irTxt =
+        let prefix = "define private ptr @mlf.worker." ++ show wid ++ "("
+         in case find (prefix `isPrefixOf`) (lines irTxt) of
+              Nothing -> fail ("Wave4A missing target worker " ++ prefix)
+              Just hdr ->
+                let rest = drop 1 (dropWhile (/= hdr) (lines irTxt))
+                 in pure (unlines (hdr : takeWhile (/= "}") rest))
+
+  -- Negative control: trivial worker body contains none of the target fast-path patterns
+  irTrivial <- genBox (letE wName (lamE x (var 9101)) (IR.CVar wName))
+  bodyTrivial <- requireWorker (9107 :: Int) irTrivial
+  check "Wave4A negative control trivial worker lacks @mlf_ascii_string_indices" False ("@mlf_ascii_string_indices" `isInfixOf` bodyTrivial)
+  check "Wave4A negative control trivial worker lacks load i64, ptr" False ("load i64, ptr" `isInfixOf` bodyTrivial)
+  check "Wave4A negative control trivial worker lacks @mlf_string_length" False ("@mlf_string_length" `isInfixOf` bodyTrivial)
+
+  irEqStr <- genBox (letE wName (lamE s1 (lamE s2 (prim T.PEqString [var 9103, var 9104]))) (IR.CVar wName))
+  bodyEqStr <- requireWorker (9107 :: Int) irEqStr
+  check "Wave4A PEqString worker calls @mlf.eq.string" True ("call ptr @mlf.eq.string(" `isInfixOf` bodyEqStr)
+  check "Wave4A PEqString defines @mlf.eq.string" True ("define private ptr @mlf.eq.string(" `isInfixOf` irEqStr)
+  check "Wave4A PEqString declares @memcmp" True ("declare i32 @memcmp(ptr, ptr, i64)" `isInfixOf` irEqStr)
+  check "Wave4A PEqString worker avoids @mlf_prim2(12)" False ("@mlf_prim2(i64 12," `isInfixOf` bodyEqStr)
+
+  irCmpStr <- genBox (letE wName (lamE s1 (lamE s2 (prim T.PCompareString [var 9103, var 9104]))) (IR.CVar wName))
+  bodyCmpStr <- requireWorker (9107 :: Int) irCmpStr
+  check "Wave4A PCompareString worker calls @mlf.compare.string" True ("call ptr @mlf.compare.string(" `isInfixOf` bodyCmpStr)
+  check "Wave4A PCompareString defines @mlf.compare.string" True ("define private ptr @mlf.compare.string(" `isInfixOf` irCmpStr)
+  check "Wave4A PCompareString declares @memcmp" True ("declare i32 @memcmp(ptr, ptr, i64)" `isInfixOf` irCmpStr)
+  check "Wave4A PCompareString worker avoids @mlf_prim2(50)" False ("@mlf_prim2(i64 50," `isInfixOf` bodyCmpStr)
+
+  irCharCode <- genBox (letE wName (lamE x (prim T.PCharCode [var 9101])) (IR.CVar wName))
+  bodyCharCode <- requireWorker (9107 :: Int) irCharCode
+  check "Wave4A PCharCode worker emits ASCII <= 127 fast path" True ("icmp ule i64" `isInfixOf` bodyCharCode && ", 127" `isInfixOf` bodyCharCode)
+  check "Wave4A PCharCode worker retains @mlf_prim1(97) cold fallback" True ("@mlf_prim1(i64 97," `isInfixOf` bodyCharCode)
+
+  irCharFromCode <- genBox (letE wName (lamE x (prim T.PCharFromCode [var 9101])) (IR.CVar wName))
+  bodyCharFromCode <- requireWorker (9107 :: Int) irCharFromCode
+  check "Wave4A PCharFromCode worker emits ASCII <= 127 fast path" True ("icmp ule i64" `isInfixOf` bodyCharFromCode && ", 127" `isInfixOf` bodyCharFromCode)
+  check "Wave4A PCharFromCode worker retains @mlf_prim1(98) cold fallback" True ("@mlf_prim1(i64 98," `isInfixOf` bodyCharFromCode)
+
+  irStrLen <- genBox (letE wName (lamE s1 (prim T.PStringLength [var 9103])) (IR.CVar wName))
+  bodyStrLen <- requireWorker (9107 :: Int) irStrLen
+  check "Wave4A PStringLength worker emits icmp eq @mlf_ascii_string_indices + branch + cold helper" True ("icmp eq ptr" `isInfixOf` bodyStrLen && "@mlf_ascii_string_indices" `isInfixOf` bodyStrLen && "br i1" `isInfixOf` bodyStrLen && "@mlf_string_length" `isInfixOf` bodyStrLen)
+
+  irStrUtf8 <- genBox (letE wName (lamE s1 (prim T.PStringUtf8Length [var 9103])) (IR.CVar wName))
+  bodyStrUtf8 <- requireWorker (9107 :: Int) irStrUtf8
+  check "Wave4A PStringUtf8Length worker emits icmp ne ptr null + branch + cold helper" True ("icmp ne ptr" `isInfixOf` bodyStrUtf8 && ", null" `isInfixOf` bodyStrUtf8 && "br i1" `isInfixOf` bodyStrUtf8 && "@mlf_string_utf8_length" `isInfixOf` bodyStrUtf8)
+
+  irUShift <- genBox (letE wName (lamE x (prim T.PUnsignedShiftRInt [intLit minBound, var 9101])) (IR.CVar wName))
+  bodyUShift <- requireWorker (9107 :: Int) irUShift
+  check "Wave4A PUnsignedShiftRInt worker loads boxed i64 and emits lshr i64" True ("load i64, ptr" `isInfixOf` bodyUShift && "lshr i64" `isInfixOf` bodyUShift)
+
+  irULt <- genBox (letE wName (lamE x (lamE y (prim T.PUnsignedLtInt [var 9101, var 9102]))) (IR.CVar wName))
+  bodyULt <- requireWorker (9107 :: Int) irULt
+  check "Wave4A PUnsignedLtInt worker avoids @mlf_prim2(128)" False ("@mlf_prim2(i64 128," `isInfixOf` bodyULt)
+  check "Wave4A PUnsignedLtInt worker loads boxed i64 and emits icmp ult i64" True ("load i64, ptr" `isInfixOf` bodyULt && "icmp ult i64" `isInfixOf` bodyULt)
+
+  irClz <- genBox (letE wName (lamE x (prim T.PCountLeadingZerosInt [var 9101])) (IR.CVar wName))
+  bodyClz <- requireWorker (9107 :: Int) irClz
+  check "Wave4A PCountLeadingZerosInt worker avoids @mlf_prim1(113)" False ("@mlf_prim1(i64 113," `isInfixOf` bodyClz)
+  check "Wave4A PCountLeadingZerosInt worker loads boxed i64 and emits @llvm.ctlz.i64" True ("load i64, ptr" `isInfixOf` bodyClz && "@llvm.ctlz.i64" `isInfixOf` bodyClz)
+
+  -- 4. Kernel.safeQuotient / strict-vs-lazy P0 regression checks:
+  --    reject PQuotInt (-1) in lazy positions (ioReturn, let, CCon, call arg),
+  --    retain PQuotInt (-1) in strict positions (writeIntArray), and keep PRemInt (-1) & positive PQuotInt everywhere.
+  check "Wave4A Kernel.safeQuotient (lazy) rejects PQuotInt 0" False (K.safeQuotient T.PQuotInt [var 9101, intLit 0])
+  check "Wave4A Kernel.safeQuotient (lazy) rejects PQuotInt (-1)" False (K.safeQuotient T.PQuotInt [var 9101, intLit (-1)])
+  check "Wave4A Kernel.safeQuotient (lazy) admits PQuotInt 3" True (K.safeQuotient T.PQuotInt [var 9101, intLit 3])
+  check "Wave4A Kernel.safeQuotientWith True (strict) rejects PQuotInt 0" False (K.safeQuotientWith True T.PQuotInt [var 9101, intLit 0])
+  check "Wave4A Kernel.safeQuotientWith True (strict) admits PQuotInt (-1)" True (K.safeQuotientWith True T.PQuotInt [var 9101, intLit (-1)])
+  check "Wave4A Kernel.safeQuotient (lazy) rejects PRemInt 0" False (K.safeQuotient T.PRemInt [var 9101, intLit 0])
+  check "Wave4A Kernel.safeQuotient (lazy) admits PRemInt (-1)" True (K.safeQuotient T.PRemInt [var 9101, intLit (-1)])
+  check "Wave4A Kernel.safeQuotient (lazy) admits PRemInt 3" True (K.safeQuotient T.PRemInt [var 9101, intLit 3])
+  let kLoopName = name 9120
+      kX = name 9121
+      kN = name 9122
+      kArr = name 9123
+      kDead = name 9124
+      mkDivLoop p d =
+        IR.CLetRec
+          [ ( kLoopName
+            , IR.RepPtr
+            , lamE kX
+                ( lamE kN
+                    ( prim T.PIfThenElse
+                        [ prim T.PEqInt [IR.CVar kN, intLit 0]
+                        , prim T.PIOReturn [prim p [IR.CVar kX, intLit d]]
+                        , IR.mkApp (IR.CVar kLoopName) [IR.CVar kX, prim T.PSubInt [IR.CVar kN, intLit 1]]
+                        ]
+                    )
+                )
+            )
+          ]
+          (IR.CVar kLoopName)
+      mkDeadLetLoop =
+        IR.CLetRec
+          [ ( kLoopName
+            , IR.RepPtr
+            , lamE kX
+                ( lamE kN
+                    ( letE kDead (prim T.PQuotInt [IR.CVar kX, intLit (-1)])
+                        ( prim T.PIfThenElse
+                            [ prim T.PEqInt [IR.CVar kN, intLit 0]
+                            , prim T.PIOReturn [intLit 0]
+                            , IR.mkApp (IR.CVar kLoopName) [IR.CVar kX, prim T.PSubInt [IR.CVar kN, intLit 1]]
+                            ]
+                        )
+                    )
+                )
+            )
+          ]
+          (IR.CVar kLoopName)
+      mkStrictWriteLoop p d =
+        IR.CLetRec
+          [ ( kLoopName
+            , IR.RepPtr
+            , lamE kArr
+                ( lamE kX
+                    ( lamE kN
+                        ( prim T.PIfThenElse
+                            [ prim T.PLtInt [IR.CVar kN, intLit 2]
+                            , prim T.PIOBind
+                                [ prim T.PWriteIntArray [IR.CVar kArr, IR.CVar kN, prim p [IR.CVar kX, intLit d]]
+                                , lamE (name 9125) (IR.mkApp (IR.CVar kLoopName) [IR.CVar kArr, IR.CVar kX, prim T.PAddInt [IR.CVar kN, intLit 1]])
+                                ]
+                            , prim T.PIOReturn [intLit 0]
+                            ]
+                        )
+                    )
+                )
+            )
+          ]
+          (IR.CVar kLoopName)
+  check "Wave4A Kernel.kernels excludes lazy ioReturn PQuotInt (-1) IO loop" False (S.member IR.compareXName kLoopName (K.kernels (A.collect (mkDivLoop T.PQuotInt (-1)))))
+  check "Wave4A Kernel.kernels excludes lazy let PQuotInt (-1) IO loop" False (S.member IR.compareXName kLoopName (K.kernels (A.collect mkDeadLetLoop)))
+  check "Wave4A Kernel.kernels retains strict writeIntArray PQuotInt (-1) IO loop" True (S.member IR.compareXName kLoopName (K.kernels (A.collect (mkStrictWriteLoop T.PQuotInt (-1)))))
+  check "Wave4A Kernel.kernels retains lazy ioReturn PQuotInt 3 IO loop" True (S.member IR.compareXName kLoopName (K.kernels (A.collect (mkDivLoop T.PQuotInt 3))))
+  check "Wave4A Kernel.kernels retains lazy ioReturn PRemInt (-1) IO loop" True (S.member IR.compareXName kLoopName (K.kernels (A.collect (mkDivLoop T.PRemInt (-1)))))
+  check "Wave4A Kernel.kernels retains strict writeIntArray PRemInt (-1) IO loop" True (S.member IR.compareXName kLoopName (K.kernels (A.collect (mkStrictWriteLoop T.PRemInt (-1)))))
+  let mkAllocOpLoop p opArgs =
+        IR.CLetRec
+          [ ( kLoopName
+            , IR.RepPtr
+            , lamE kArr
+                ( lamE kX
+                    ( lamE kN
+                        ( prim T.PIfThenElse
+                            [ prim T.PLtInt [IR.CVar kN, intLit 2]
+                            , prim T.PIOBind
+                                [ prim p opArgs
+                                , lamE (name 9126) (IR.mkApp (IR.CVar kLoopName) [IR.CVar kArr, IR.CVar kX, prim T.PAddInt [IR.CVar kN, intLit 1]])
+                                ]
+                            , prim T.PIOReturn [intLit 0]
+                            ]
+                        )
+                    )
+                )
+            )
+          ]
+          (IR.CVar kLoopName)
+  check "Wave4A Kernel.kernels excludes newIntArray (-1) (quotInt x (-1)) first-error loop" False (S.member IR.compareXName kLoopName (K.kernels (A.collect (mkAllocOpLoop T.PNewIntArray [intLit (-1), prim T.PQuotInt [IR.CVar kX, intLit (-1)]]))))
+  check "Wave4A Kernel.kernels excludes putBytes a (-1) (quotInt x (-1)) first-error loop" False (S.member IR.compareXName kLoopName (K.kernels (A.collect (mkAllocOpLoop T.PPutBytes [IR.CVar kArr, intLit (-1), prim T.PQuotInt [IR.CVar kX, intLit (-1)]]))))
+  check "Wave4A Kernel.kernels retains readIntArray a (quotInt x (-1)) loop" True (S.member IR.compareXName kLoopName (K.kernels (A.collect (mkAllocOpLoop T.PReadIntArray [IR.CVar kArr, prim T.PQuotInt [IR.CVar kX, intLit (-1)]]))))
+
 run :: IO ()
-run = m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
