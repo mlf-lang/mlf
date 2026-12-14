@@ -556,7 +556,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
            conTable = CF.conTable (CF.fromDeclarations declarations constructors [] []);
            erased = X.erase term;
            baseFields =
-             (:) "MLF-CODEGEN-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1"
+             (:) "MLF-CODEGEN-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1"
                ((:) runtimeAbi
                   ((:) (runtimeBool (ioType (Checked.typeOf checked)))
                      ((:) (constructorKey constructors)
@@ -606,7 +606,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
               (ScalarHint.collectCoreRepHints conTable normalized)
         } in
         runtimePack
-          ((:) "MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1"
+          ((:) "MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1"
              ((:) runtimeAbi
                 ((:) (runtimeBool executeIO)
                    ((:) (constructorKey constructors) ((:) (runtimePack (L.map runtimePack families))
@@ -707,7 +707,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
            conTable = CF.conTable (CF.fromDeclarations declarations constructors [] []);
            keyPair = entryRuntimeKeyWithConTable conTable (X.erase term);
            baseFields =
-             (:) "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1"
+             (:) "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1"
                ((:) runtimeAbi
                   ((:) (runtimeBool (ioType (Checked.typeOf checked)))
                      ((:) (constructorKey constructors)

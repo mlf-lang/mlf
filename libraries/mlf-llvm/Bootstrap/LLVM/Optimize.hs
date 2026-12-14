@@ -49,13 +49,9 @@ module Bootstrap.LLVM.Optimize where {
   eqName a b = (nameId a == nameId b);
   matchSeq :: CoreExpr -> Maybe ((,) CoreExpr CoreExpr);
   matchSeq expr =
-    case IR.isSeqCore expr of {
-      Just pair -> Just pair;
-      Nothing ->
-        case IR.applications expr of {
-          (,) (CPrim PSeq) ((:) first ((:) second [])) -> Just ((,) first second);
-          _ -> Nothing
-        }
+    case expr of {
+      CApp (CApp (CPrim PSeq) first) second -> Just ((,) first second);
+      _ -> IR.isSeqCore expr
     };
   free :: CoreExpr -> Set XName;
   free = IR.free;
@@ -734,18 +730,61 @@ module Bootstrap.LLVM.Optimize where {
     };
   identities :: CoreExpr -> Fresh CoreExpr;
   identities = identitiesWith reduceIdentity;
+  staticStringLiteral :: CoreExpr -> Maybe String;
+  staticStringLiteral expr = case expr of {
+    CString s -> Just s;
+    CApp (CPrim PTextFromChars) (CApp (CPrim PTextToChars) (CString s)) -> Just s;
+    _ -> Nothing
+  };
+  staticStringList :: CoreExpr -> Maybe ([] String);
+  staticStringList =
+    let {
+      go acc expr = case expr of {
+        CCon "[]" -> Just (L.reverse acc);
+        CApp (CApp (CCon ":") hd) rest -> case staticStringLiteral hd of {
+          Just s -> let { next = (:) s acc } in seq next (go next rest);
+          Nothing -> Nothing
+        };
+        _ -> Nothing
+      }
+    } in go [];
+  isStaticWhnfExpr :: CoreExpr -> Bool;
+  isStaticWhnfExpr expr = case expr of {
+    CInt _ -> True;
+    CDouble _ -> True;
+    CBool _ -> True;
+    CString _ -> True;
+    CCon _ -> True;
+    CLam _ _ _ -> True;
+    _ -> False
+  };
+  foldStaticStringExpr :: CoreExpr -> Maybe CoreExpr;
+  foldStaticStringExpr expr = case expr of {
+    CApp (CPrim PTextFromChars) (CApp (CPrim PTextToChars) (CString s)) -> Just (CString s);
+    CApp (CPrim PConcatStringList) listExpr -> fmap (\chunks -> CString (concatStringList chunks)) (staticStringList listExpr);
+    _ -> Nothing
+  };
   identitiesWith :: (CoreExpr -> Fresh CoreExpr) -> CoreExpr -> Fresh CoreExpr;
   identitiesWith reduce expression =
-    do {
-      normalized <- children (identitiesWith reduce) expression;
-      reduce normalized
+    case foldStaticStringExpr expression of {
+      Just folded -> freshPure folded;
+      Nothing -> do {
+        normalized <- children (identitiesWith reduce) expression;
+        reduce normalized
+      }
     };
   reduceIdentity :: CoreExpr -> Fresh CoreExpr;
   reduceIdentity normalized = case normalized of {
     CApp (CLam n _ (CVar other)) argument ->
       if eqName n other then freshPure argument else freshPure normalized;
     CLet n _ (CVar a) b -> copyInt (IM.singleton (nameId n) (CVar a)) b;
-    _ -> freshPure normalized
+    _ -> case foldStaticStringExpr normalized of {
+      Just folded -> freshPure folded;
+      Nothing -> case matchSeq normalized of {
+        Just ((,) first second) -> if isStaticWhnfExpr first then freshPure second else freshPure normalized;
+        Nothing -> freshPure normalized
+      }
+    }
   };
   -- The checked identity pass can contract a let that returns its RHS.
   -- Pending inlining still uses the ordinary rewrite when admission fails.
@@ -753,7 +792,10 @@ module Bootstrap.LLVM.Optimize where {
   reduceCheckedIdentity normalized = case normalized of {
     CLet name _ rhs (CVar returned) ->
       freshPure (if eqName name returned then rhs else CVar returned);
-    _ -> reduceIdentity normalized
+    _ -> case foldStaticStringExpr normalized of {
+      Just folded -> freshPure folded;
+      Nothing -> reduceIdentity normalized
+    }
   };
   -- Recognize helpers on the freshened declaration spine. These identities
   -- remain distinct underneath nested lambdas, patterns and recursive groups.
@@ -1109,29 +1151,33 @@ module Bootstrap.LLVM.Optimize where {
   });
   constructorApplications known expression = constructorApplicationsInt (nameMapToIntMap known) expression;
   ordinaryConstructorApplicationsInt :: IntMap UnaryConstructorUse -> CoreExpr -> Fresh CoreExpr;
-  ordinaryConstructorApplicationsInt known expression = do {
-    term <- children (constructorApplicationsInt known) expression;
-    case term of {
-      CApp (CVar function) argument -> case IM.lookup (nameId function) known of {
-        Just (FoldsConstructors rules) -> freshPure (L.fromMaybe term (foldKnownConstructor rules argument));
-        Just (SelectsField wanted) -> case argument of {
-          CApp (CVar build) field -> case IM.lookup (nameId build) known of {
-            Just (BuildsField actual) -> freshPure (if eqString wanted actual then field else term);
+  ordinaryConstructorApplicationsInt known expression =
+    case foldStaticStringExpr expression of {
+      Just folded -> freshPure folded;
+      Nothing -> do {
+        term <- children (constructorApplicationsInt known) expression;
+        case term of {
+          CApp (CVar function) argument -> case IM.lookup (nameId function) known of {
+            Just (FoldsConstructors rules) -> freshPure (L.fromMaybe term (foldKnownConstructor rules argument));
+            Just (SelectsField wanted) -> case argument of {
+              CApp (CVar build) field -> case IM.lookup (nameId build) known of {
+                Just (BuildsField actual) -> freshPure (if eqString wanted actual then field else term);
+                _ -> freshPure term
+              };
+              _ -> freshPure term
+            };
             _ -> freshPure term
           };
-          _ -> freshPure term
-        };
-        _ -> freshPure term
-      };
-      CApp (CApp (CPrim PAddInt) left) right ->
-        freshPure (L.fromMaybe term (combineIntSummands left right));
-      CApp function argument -> case function of {
-        CApp (CApp (CVar _) _) _ -> freshPure (applyComposedInt known function argument);
-        _ -> reduceCheckedIdentity term
-      };
-      _ -> reduceCheckedIdentity term
-    }
-  };
+          CApp (CApp (CPrim PAddInt) left) right ->
+            freshPure (L.fromMaybe term (combineIntSummands left right));
+          CApp function argument -> case function of {
+            CApp (CApp (CVar _) _) _ -> freshPure (applyComposedInt known function argument);
+            _ -> reduceCheckedIdentity term
+          };
+          _ -> reduceCheckedIdentity term
+        }
+      }
+    };
   ordinaryConstructorApplications known expression =
     ordinaryConstructorApplicationsInt (nameMapToIntMap known) expression;
   fixedPoints :: CoreExpr -> Fresh CoreExpr;
@@ -1243,12 +1289,12 @@ module Bootstrap.LLVM.Optimize where {
         };
       Nothing -> freshPure ((,) [] value)
     };
-  liftConstructorBinding :: Map String (Maybe Int) ->
-                            (,,) XName RuntimeRep CoreExpr ->
-                            Fresh ((,) ((,,) XName RuntimeRep CoreExpr) ([] ((,,) XName RuntimeRep CoreExpr)));
-  liftConstructorBinding arities ((,,) name rep rhs) =
+  liftConstructorBindingFor :: Bool -> Map String (Maybe Int) ->
+                               (,,) XName RuntimeRep CoreExpr ->
+                               Fresh ((,) ((,,) XName RuntimeRep CoreExpr) ([] ((,,) XName RuntimeRep CoreExpr)));
+  liftConstructorBindingFor checked arities ((,,) name rep rhs) =
     do {
-      lifted <- liftConstructorValue arities rhs;
+      lifted <- liftConstructorValueFor checked arities rhs;
       case lifted of {
         (,) fields value ->
           freshPure ((,) ((,,) name rep value) (L.map (\((,) n f) -> (,,) n RepPtr f) fields))
@@ -1260,15 +1306,16 @@ module Bootstrap.LLVM.Optimize where {
   -- its children makes the parent a constructor with atomic fields, which
   -- the ordinary inliner can then duplicate at each use.
   closedNestedFields :: Map String (Maybe Int) -> [] CoreExpr -> Bool;
-  closedNestedFields arities fields = let {
+  closedNestedFields _ fields = let {
     closed term = case term of {
       CInt _ -> True;
       CDouble _ -> True;
       CBool _ -> True;
       CString _ -> True;
-      _ -> case constructorValue arities term of {
-        Just ((,) _ children) -> L.all closed children;
-        Nothing -> False
+      CCon _ -> True;
+      _ -> case applications term of {
+        (,) (CCon _) children -> L.all closed children;
+        _ -> False
       }
     };
     applied field = case field of { CApp _ _ -> True; _ -> False }
@@ -1292,7 +1339,7 @@ module Bootstrap.LLVM.Optimize where {
           };
         CLetRec ds body ->
           do {
-            lifted <- traverseFresh (liftConstructorBinding arities) ds;
+            lifted <- traverseFresh (liftConstructorBindingFor checked arities) ds;
             freshPure (CLetRec (L.append (L.map L.fst lifted) (L.concatMap L.snd lifted)) body)
           };
         _ -> freshPure normalized
@@ -2482,6 +2529,10 @@ module Bootstrap.LLVM.Optimize where {
                      Just reduced -> rebuildSpineFrames (indexUses reduced) revFrames;
                      Nothing -> rebuildSpineFrames (useApp fn argument) revFrames
                    };
+                 CPrim PSeq ->
+                   if isStaticWhnfExpr (useTerm left)
+                   then rebuildSpineFrames argument revFrames
+                   else rebuildSpineFrames (useApp fn argument) revFrames;
                  _ -> rebuildSpineFrames (useApp fn argument) revFrames
                };
              _ -> rebuildSpineFrames (useApp fn argument) revFrames
@@ -2509,9 +2560,13 @@ module Bootstrap.LLVM.Optimize where {
               Just reduced -> freshPure (indexUses reduced);
               Nothing -> freshPure tree
             };
+            CPrim PSeq -> if isStaticWhnfExpr (useTerm left) then freshPure argument else freshPure tree;
             _ -> freshPure tree
           } else freshPure tree;
-          _ -> freshPure tree
+          _ -> if checked then case foldStaticStringExpr (useTerm tree) of {
+            Just folded -> freshPure (indexUses folded);
+            Nothing -> freshPure tree
+          } else freshPure tree
         };
       UseLet name rep value body -> do {
         shared <- specializeSharedValueRep name rep value body;
@@ -2545,7 +2600,10 @@ module Bootstrap.LLVM.Optimize where {
              substituteUsedBindings (if L.null keep then body else useRecRep keep body) expandable;
       UseCase subject mb _ branches ->
         case IR.isSeqCore (useTerm tree) of {
-          Just _ -> freshPure tree;
+          Just _ ->
+            if checked && isStaticWhnfExpr (useTerm subject)
+            then case branches of { [(,) _ body] -> freshPure body; _ -> freshPure tree }
+            else freshPure tree;
           Nothing ->
             case selectKnownConstructorWithMb subject mb branches of {
               Just selected -> freshPure selected;

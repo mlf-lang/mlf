@@ -5,8 +5,14 @@ import Control.Monad (forM_, unless, when)
 import Control.Exception (ErrorCall, bracket, displayException, evaluate, try)
 import System.Directory (createDirectory, doesDirectoryExist, doesFileExist, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
 import System.IO (hClose, openBinaryTempFile)
+import qualified Bootstrap.Classes as Classes
+import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as CrateCodegen
+import qualified Bootstrap.LLVM.Library as Lib
 import qualified Bootstrap.LLVM.StrictFields as Fields
+import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.NativeCrate as NativeCrate
+import qualified Bootstrap.OpenFragment as Open
 import Data.List (find, findIndex, isInfixOf, isPrefixOf, isSuffixOf, stripPrefix, tails)
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 import qualified Data.Map.Lazy as Map
@@ -4728,8 +4734,586 @@ wave4cChecks = do
     (Just [True])
     (lookupBox (Fields.infer boxArities M.empty (mkDeepLams (32768 :: Int))))
 
+wave5bChecks :: IO ()
+wave5bChecks = do
+  let strLit s = IR.CString (H.literal s)
+      lamE p b = IR.CLam p IR.RepPtr b
+      appE = IR.CApp
+      appsE = foldl appE
+      prim p = appsE (IR.CPrim p)
+      ifE c t e = prim T.PIfThenElse [c, t, e]
+      extractWorker :: Int -> String -> String
+      extractWorker wid ir =
+        let hdr = "define private ptr @mlf.worker." ++ show wid ++ "("
+         in case dropWhile (not . (hdr `isPrefixOf`)) (lines ir) of
+              [] -> ""
+              (l : rest) -> unlines (l : takeWhile (/= "}") rest)
+      consE h t = appsE (IR.CCon (H.literal ":")) [h, t]
+      nilE = IR.CCon (H.literal "[]")
+      mkList = foldr consE nilE
+      ovStr s = prim T.PTextFromChars [prim T.PTextToChars [strLit s]]
+      concatLit xs = prim T.PConcatStringList [mkList xs]
+      asCString e = case e of { IR.CString s -> Just (H.unpack s); _ -> Nothing }
+      containsPrim target expr = case expr of
+        IR.CPrim p -> P.primitiveCode p == P.primitiveCode target
+        IR.CApp f a -> containsPrim target f || containsPrim target a
+        IR.CLam _ _ b -> containsPrim target b
+        IR.CLet _ _ r b -> containsPrim target r || containsPrim target b
+        IR.CLetRec ds b -> any (\(_, _, r) -> containsPrim target r) ds || containsPrim target b
+        IR.CCase s _ _ alts -> containsPrim target s || any (\(IR.CoreAlt _ r) -> containsPrim target r) alts
+        _ -> False
+
+  -- 1. PTextFromChars (PTextToChars (CString s)) -> CString s, positive & non-literal negative control
+  check "Wave 5B folds PTextFromChars (PTextToChars (CString s)) to bare CString"
+    (Just "hello-mlf")
+    (asCString (O.optimizeChecked (ovStr "hello-mlf")))
+  let dynX = name 91001
+      dynFromChars = lamE dynX (prim T.PTextFromChars [IR.CVar dynX])
+  check "Wave 5B preserves PTextFromChars on non-literal argument"
+    True
+    (containsPrim T.PTextFromChars (O.optimizeChecked dynFromChars))
+
+  -- 2. PConcatStringList constant list folding (empty, multi-chunk, OverloadedStrings-wrapped, dynamic negative, 10k O(1)-stack)
+  check "Wave 5B folds empty PConcatStringList [] to empty CString"
+    (Just "")
+    (asCString (O.optimizeChecked (concatLit [])))
+  check "Wave 5B folds multi-chunk PConcatStringList to single CString"
+    (Just "alpha-beta-gamma")
+    (asCString (O.optimizeChecked (concatLit [strLit "alpha-", strLit "beta-", strLit "gamma"])))
+  check "Wave 5B folds OverloadedStrings-wrapped PConcatStringList to single CString"
+    (Just "hi mlf rodata")
+    (asCString (O.optimizeChecked (concatLit [ovStr "hi ", ovStr "mlf ", ovStr "rodata"])))
+  let dynElem = name 91002
+      dynConcat = lamE dynElem (concatLit [strLit "a", IR.CVar dynElem, strLit "c"])
+  check "Wave 5B does NOT fold PConcatStringList containing dynamic variable"
+    True
+    (containsPrim T.PConcatStringList (O.optimizeChecked dynConcat))
+  let panicConcat = concatLit [strLit "a", prim T.PPanic [strLit "boom"]]
+  check "Wave 5B does NOT fold PConcatStringList containing non-static panic"
+    True
+    (containsPrim T.PConcatStringList (O.optimizeChecked panicConcat))
+  let longList =
+        let go 0 acc = acc
+            go k acc = let next = consE (ovStr "x") acc in next `seq` go (k - 1) next
+         in go (10000 :: Int) nilE
+      longFolded = O.optimizeChecked (prim T.PConcatStringList [longList])
+  check "Wave 5B folds 10000-element OverloadedStrings PConcatStringList in O(1) stack"
+    (Just (10000 :: Int))
+    (fmap length (asCString longFolded))
+
+  -- 3. CLetRec closedNestedFields keeps static OverloadedStrings constructor list unlifted (0 thunk_inline)
+  let recDataName = name 91010
+      recHead = name 91011
+      recTail = name 91012
+      csList =
+        M.fromList H.v_compareString
+          [ (H.literal "[]", (0, 0)),
+            (H.literal ":", (1, 2)),
+            (H.literal "Pair", (2, 2))
+          ]
+      recDataExpr =
+        IR.CLetRec
+          [ (recDataName, IR.RepPtr,
+              mkList [appsE (IR.CCon (H.literal "Pair")) [ovStr "k1", ovStr "v1"],
+                      appsE (IR.CCon (H.literal "Pair")) [ovStr "k2", ovStr "v2"]])
+          ]
+          (IR.CCase (IR.CVar recDataName) T.Nothing IR.RepPtr
+            [ IR.CoreAlt (T.XConstructorPattern (H.literal ":") [T.Just recHead, T.Just recTail])
+                (IR.CVar recHead),
+              IR.CoreAlt (T.XConstructorPattern (H.literal "[]") [])
+                (appsE (IR.CCon (H.literal "Pair")) [ovStr "e", ovStr "e"])
+            ])
+      recOptimized = O.optimizeChecked recDataExpr
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty False S.empty csList M.empty recOptimized of
+    T.Left err -> fail ("Wave 5B CLetRec static rodata codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Wave 5B CLetRec static OverloadedStrings list folds to static .rodata constants with 0 thunk_inline/construct"
+        True
+        ("@mlf.ctor.const." `isInfixOf` ir &&
+         not ("@mlf_prim1(i64 96," `isInfixOf` ir) &&
+         not ("call ptr @mlf.thunk.inline(" `isInfixOf` ir) &&
+         not ("call ptr @mlf.construct." `isInfixOf` ir) &&
+         not ("call ptr @mlf_concat_string_list(" `isInfixOf` ir))
+
+  -- 4. PSeq on trivial WHNF collapses so nested strict constructors fold into .rodata;
+  --    non-WHNF PSeq preserves strictness (negative control).
+  let seqPosExpr =
+        IR.CLetRec
+          [ (recDataName, IR.RepPtr,
+              appsE (IR.CCon (H.literal "Pair"))
+                [prim T.PSeq [IR.CInt 7, appsE (IR.CCon (H.literal "Pair")) [IR.CInt 7, ovStr "ok"]],
+                 ovStr "tail"])
+          ]
+          (IR.CCase (IR.CVar recDataName) T.Nothing IR.RepPtr
+            [ IR.CoreAlt (T.XConstructorPattern (H.literal "Pair") [T.Just recHead, T.Just recTail])
+                (IR.CVar recHead)
+            ])
+      seqPosOpt = O.optimizeChecked seqPosExpr
+      seqNegVar = name 91015
+      seqNegExpr = lamE seqNegVar (prim T.PSeq [IR.CVar seqNegVar, appsE (IR.CCon (H.literal "Pair")) [IR.CInt 7, ovStr "ok"]])
+  check "Wave 5B eliminates PSeq on trivial WHNF literal" False (containsPrim T.PSeq seqPosOpt)
+  check "Wave 5B preserves PSeq on non-WHNF variable (negative control)" True (containsPrim T.PSeq (O.optimizeChecked seqNegExpr))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty False S.empty csList M.empty seqPosOpt of
+    T.Left err -> fail ("Wave 5B PSeq WHNF rodata codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Wave 5B nested PSeq-on-WHNF constructor folds to .rodata with 0 thunk_inline/construct"
+        True
+        ("@mlf.ctor.const." `isInfixOf` ir &&
+         not ("call ptr @mlf.thunk.inline(" `isInfixOf` ir) &&
+         not ("call ptr @mlf.construct." `isInfixOf` ir))
+
+  -- 5. Root-executable directMap (without globals slot): saturated call (including case branch
+  --    in continuationClosure via dynamicResult) invokes direct worker cleanly.
+  let impFn = name 91020
+      flagArg = name 91021
+      rootDirectMap = IM.singleton 91020 (B.DirectWorker (H.literal "@mlf_crate_test_w_0") 2 [0, 1])
+      rootStatic = B.staticBindingsWithDirect IM.empty IM.empty rootDirectMap IM.empty
+      rootExpr =
+        IR.CLet impFn IR.RepPtr (IR.CCon (H.literal "[]"))
+          (lamE flagArg
+            (IR.CCase (IR.CVar flagArg) T.Nothing IR.RepPtr
+              [ IR.CoreAlt (T.XConstructorPattern (H.literal "[]") [])
+                  (appsE (IR.CVar impFn) [IR.CInt 1, IR.CInt 2]),
+                IR.CoreAlt (T.XConstructorPattern (H.literal ":") [T.Just recHead, T.Just recTail])
+                  (appsE (IR.CVar impFn) [IR.CVar recHead, IR.CVar recTail])
+              ]))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts rootStatic M.empty False S.empty csList M.empty rootExpr of
+    T.Left err -> fail ("Wave 5B root directMap case-branch codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Wave 5B root directMap invokes @mlf_crate_test_w_0 directly in case branch without application.inline"
+        True
+        ("declare ptr @mlf_crate_test_w_0(ptr, ptr)" `isInfixOf` ir &&
+         "call ptr @mlf_crate_test_w_0(" `isInfixOf` ir &&
+         not ("call ptr @mlf.application.inline(" `isInfixOf` ir))
+
+  -- 6. Wave 5B v2 P0: numeric kernels MUST reject unforced external crate globals (direct,
+  --    panic/first-error, unused lazy ioReturn/let payload, and transitive via scalar helper),
+  --    while still admitting provably WHNF top-level staticStrings.
+  let extFlag = name 92000
+      extLazy = name 92001
+      p0Static = B.staticBindingsFrom
+        (IM.fromList [(92000, H.literal "@mlf_crate_dep_globals"), (92001, H.literal "@mlf_crate_dep_globals_lazy")])
+        IM.empty
+      p0NonWhnf = IS.difference (B.staticExcludedSet p0Static) (B.staticWhnfSet p0Static)
+      p0Fn = name 92010
+      p0Arg = name 92011
+      p0Helper = name 92012
+      p0HelperArg = name 92013
+      p0Dead = name 92014
+      p0Ignored = name 92015
+      p0IfExpr =
+        letE p0Fn
+          (lamE p0Arg
+            (ifE (IR.CVar extFlag) (prim T.PIOReturn [IR.CVar p0Arg]) (prim T.PIOReturn [intLit 9])))
+          (appE (IR.CVar p0Fn) (intLit 7))
+      p0IfFs = A.analyzeWithDirect (B.staticExcludedSet p0Static) (B.staticWhnfSet p0Static) M.empty IM.empty p0IfExpr
+  check "Wave 5B v2 P0 Case 1/2: K.kernelsExcluding rejects direct unforced external global flag"
+    True
+    (S.null (K.kernelsExcluding p0NonWhnf p0IfFs))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts p0Static M.empty True S.empty csList M.empty p0IfExpr of
+    T.Left err -> fail ("Wave 5B v2 P0 Case 1/2 codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          w = extractWorker (92010 :: Int) ir
+      check "Wave 5B v2 P0 Case 1/2: emits ordinary worker forcing @mlf_crate_dep_globals without numeric.entry"
+        True
+        (not ("@mlf.numeric.entry." `isInfixOf` ir) &&
+         "@mlf_crate_dep_globals" `isInfixOf` w &&
+         "call ptr @mlf.force(" `isInfixOf` w)
+
+  let p0UnusedLetExpr =
+        letE p0Fn
+          (lamE p0Arg
+            (letE p0Dead (appsE (IR.CCon (H.literal "Pair")) [IR.CVar extLazy, IR.CVar p0Arg])
+              (prim T.PIOReturn [IR.CVar p0Dead])))
+          (appE (IR.CVar p0Fn) (intLit 7))
+      p0UnusedLetFs = A.analyzeWithDirect (B.staticExcludedSet p0Static) (B.staticWhnfSet p0Static) M.empty IM.empty p0UnusedLetExpr
+  check "Wave 5B v2 P0 Case 3a: K.kernelsExcluding rejects live lazy let payload referencing external global"
+    True
+    (S.null (K.kernelsExcluding p0NonWhnf p0UnusedLetFs))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts p0Static M.empty True S.empty csList M.empty p0UnusedLetExpr of
+    T.Left err -> fail ("Wave 5B v2 P0 Case 3a codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          w = extractWorker (92010 :: Int) ir
+      check "Wave 5B v2 P0 Case 3a: ordinary worker packs lazy external global into Pair without @mlf.force or numeric.entry"
+        True
+        (not ("@mlf.numeric.entry." `isInfixOf` ir) &&
+         "@mlf_crate_dep_globals_lazy" `isInfixOf` w &&
+         not ("call ptr @mlf.force(" `isInfixOf` w))
+
+  let p0UnusedIoRetExpr =
+        letE p0Fn
+          (lamE p0Arg
+            (prim T.PIOBind
+              [ prim T.PIOReturn [IR.CVar extLazy],
+                lamE p0Ignored (prim T.PIOReturn [prim T.PAddInt [IR.CVar p0Arg, intLit 2]])
+              ]))
+          (appE (IR.CVar p0Fn) (intLit 7))
+      p0UnusedIoRetFs = A.analyzeWithDirect (B.staticExcludedSet p0Static) (B.staticWhnfSet p0Static) M.empty IM.empty p0UnusedIoRetExpr
+  check "Wave 5B v2 P0 Case 3b: K.kernelsExcluding rejects unused ioReturn payload referencing external global"
+    True
+    (S.null (K.kernelsExcluding p0NonWhnf p0UnusedIoRetFs))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts p0Static M.empty True S.empty csList M.empty p0UnusedIoRetExpr of
+    T.Left err -> fail ("Wave 5B v2 P0 Case 3b codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          w = extractWorker (92010 :: Int) ir
+      check "Wave 5B v2 P0 Case 3b: ordinary worker does NOT force unused ioReturn external global payload"
+        True
+        (not ("@mlf.numeric.entry." `isInfixOf` ir) &&
+         not ("call ptr @mlf.force(" `isInfixOf` w))
+
+  let p0IndirectExpr =
+        letE p0Helper
+          (lamE p0HelperArg (ifE (IR.CVar extFlag) (IR.CVar p0HelperArg) (intLit 99)))
+          (letE p0Fn
+            (lamE p0Arg (prim T.PIOReturn [appE (IR.CVar p0Helper) (IR.CVar p0Arg)]))
+            (appE (IR.CVar p0Fn) (intLit 7)))
+      p0IndirectFs = A.analyzeWithDirect (B.staticExcludedSet p0Static) (B.staticWhnfSet p0Static) M.empty IM.empty p0IndirectExpr
+  check "Wave 5B v2 P0 Case 4: K.kernelsExcluding transitively rejects external global via scalar helper"
+    True
+    (S.null (K.kernelsExcluding p0NonWhnf p0IndirectFs))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts p0Static M.empty True S.empty csList M.empty p0IndirectExpr of
+    T.Left err -> fail ("Wave 5B v2 P0 Case 4 codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          hWorker = extractWorker (92012 :: Int) ir
+      check "Wave 5B v2 P0 Case 4: indirect scalar helper falls back to ordinary worker and forces @mlf_crate_dep_globals"
+        True
+        (not ("@mlf.numeric.entry." `isInfixOf` ir) &&
+         "@mlf_crate_dep_globals" `isInfixOf` hWorker &&
+         "call ptr @mlf.force(" `isInfixOf` hWorker)
+
+  -- Positive control: top-level staticString literal (WHNF) IS still admitted by numeric kernels.
+  let p0Str = name 92020
+      p0StrFn = name 92021
+      p0StrArg = name 92022
+      p0StrExpr =
+        letE p0Str (strLit "hello-static")
+          (letE p0StrFn
+            (lamE p0StrArg
+              (prim T.PIOBind
+                [ prim T.PByteArrayFromString [IR.CVar p0Str],
+                  lamE p0Ignored (prim T.PIOReturn [prim T.PAddInt [IR.CVar p0StrArg, intLit 1]])
+                ]))
+            (appE (IR.CVar p0StrFn) (intLit 7)))
+      p0StaticWithStr = B.addStaticStrings (IM.singleton 92020 (H.literal "hello-static")) B.NoStaticBindings
+      p0StrNonWhnf = IS.difference (B.staticExcludedSet p0StaticWithStr) (B.staticWhnfSet p0StaticWithStr)
+      p0StrFs = A.analyzeWithDirect (B.staticExcludedSet p0StaticWithStr) (B.staticWhnfSet p0StaticWithStr) M.empty IM.empty p0StrExpr
+  check "Wave 5B v2 P0 Positive: staticString literal remains admitted in K.kernelsExcluding"
+    False
+    (S.null (K.kernelsExcluding p0StrNonWhnf p0StrFs))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty csList M.empty p0StrExpr of
+    T.Left err -> fail ("Wave 5B v2 P0 staticString positive codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Wave 5B v2 P0 Positive: staticString numeric kernel compiles cleanly with @mlf.numeric.entry"
+        True
+        ("@mlf.numeric.entry." `isInfixOf` ir)
+
+  -- 7. Wave 5B v2 P1: O(1) matchSeq on left-nested app chains + under/over-applied PSeq + IR.mkSeqCore.
+  let p1F = name 92100
+      p1Chain nDepth =
+        let go 0 acc = acc
+            go k acc = let next = appE acc (intLit 0) in next `seq` go (k - 1) next
+         in lamE p1F (go nDepth (IR.CVar p1F))
+      (p1ChainOut, _) = O.runFresh (O.identities (p1Chain (4000 :: Int))) 10
+  check "Wave 5B v2 P1: 4000-deep left-nested application chain finishes cleanly via O(1) matchSeq"
+    (991998 :: H.Int)
+    (O.remainingSize 1000000 p1ChainOut)
+
+  let p1Under = appE (IR.CPrim T.PSeq) (intLit 7)
+      p1Fn = name 92101
+      p1X = name 92102
+      p1OverWhnf = lamE p1Fn (appsE (IR.CPrim T.PSeq) [intLit 7, IR.CVar p1Fn, intLit 9])
+      p1OverDyn = lamE p1X (lamE p1Fn (appsE (IR.CPrim T.PSeq) [IR.CVar p1X, IR.CVar p1Fn, intLit 9]))
+      p1MkSeqWhnf = IR.mkSeqCore IR.RepPtr (intLit 7) (intLit 42)
+      p1MkSeqDyn = lamE p1X (IR.mkSeqCore IR.RepPtr (IR.CVar p1X) (intLit 42))
+  check "Wave 5B v2 P1: under-applied PSeq is preserved"
+    True
+    (containsPrim T.PSeq (O.optimizeChecked p1Under))
+  check "Wave 5B v2 P1: over-applied PSeq on WHNF reduces to f 9"
+    False
+    (containsPrim T.PSeq (O.optimizeChecked p1OverWhnf))
+  check "Wave 5B v2 P1: over-applied PSeq on non-WHNF variable is preserved"
+    True
+    (containsPrim T.PSeq (O.optimizeChecked p1OverDyn))
+  check "Wave 5B v2 P1: IR.mkSeqCore on WHNF collapses to RHS"
+    True
+    (case O.optimizeChecked p1MkSeqWhnf of { IR.CInt 42 -> True; _ -> False })
+  check "Wave 5B v2 P1: IR.mkSeqCore on non-WHNF variable preserves seq case"
+    True
+    (case O.optimizeChecked p1MkSeqDyn of
+      IR.CLam _ _ body -> case IR.isSeqCore body of { T.Just _ -> True; T.Nothing -> False }
+      _ -> False)
+
+  -- 8. Wave 5B v2 Hardening:
+  -- 8a. Library-level mixed saturated + escaping/unsaturated use of the same direct-worker symbol
+  --     via Lib.emitCrateExecutableWithDirectWorkersAndFacts (positive saturated vs negative mixed).
+  let intTy = T.XCon (H.literal "Int") []
+      unitTy = T.XCon (H.literal "()") []
+      binIntTy = T.XArrow intTy (T.XArrow intTy intTy)
+      ioUnitTy = T.XCon (H.literal "IO") [unitTy]
+      returnUnitAfter expr =
+        T.XApp (T.XApp (T.XPrimitive T.PSeq [intTy, ioUnitTy]) expr)
+          (T.XApp (T.XPrimitive T.PIOReturn [unitTy]) (T.XConstructor (H.literal "()") []))
+      libImpName = T.XName 93000 (H.literal "addPair")
+      libImpKey = H.literal "prov.addPair"
+      provSha = H.literal (replicate 64 'a')
+      provSym = "@mlf_crate_" ++ replicate 64 'a' ++ "_w_0"
+  provLayout <- case Lib.prepareLayout provSha [(libImpKey, H.literal "addPair", binIntTy)] [] of
+    T.Left err -> fail ("Wave 5B v2 8a prepareLayout failed: " ++ H.unpack err)
+    T.Right l -> pure l
+  let libDirectMap = IM.singleton 93000 (B.DirectWorker (H.literal provSym) 2 [0, 1])
+      satBody =
+        T.XAbs libImpName binIntTy
+          (returnUnitAfter (T.XApp (T.XApp (T.XVarTerm libImpName) (T.XIntTerm 1)) (T.XIntTerm 2)))
+      partialName = T.XName 93001 (H.literal "partial")
+      mixedBody =
+        T.XAbs libImpName binIntTy
+          (T.XLet partialName (T.XApp (T.XVarTerm libImpName) (T.XIntTerm 1))
+            (returnUnitAfter
+              (T.XApp (T.XApp (T.XPrimitive T.PAddInt [])
+                (T.XApp (T.XApp (T.XVarTerm libImpName) (T.XIntTerm 2)) (T.XIntTerm 3)))
+                (T.XApp (T.XVarTerm partialName) (T.XIntTerm 4)))))
+  satChecked <- case Checked.check satBody of
+    T.Left err -> fail ("Wave 5B v2 8a sat check failed: " ++ H.unpack err)
+    T.Right c -> pure c
+  mixedChecked <- case Checked.check mixedBody of
+    T.Left err -> fail ("Wave 5B v2 8a mixed check failed: " ++ H.unpack err)
+    T.Right c -> pure c
+  case Lib.emitCrateExecutableWithDirectWorkersAndFacts [] [] [] libDirectMap [(provLayout, libImpKey, 0)] [] M.empty satChecked of
+    T.Left err -> fail ("Wave 5B v2 8a saturated emitCrateExecutable failed: " ++ H.unpack err)
+    T.Right chunks -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Wave 5B v2 8a: all-saturated root call emits direct @mlf_crate_prov_w_0"
+        True
+        (("declare ptr " ++ provSym ++ "(ptr, ptr)") `isInfixOf` ir &&
+         ("call ptr " ++ provSym ++ "(") `isInfixOf` ir)
+  case Lib.emitCrateExecutableWithDirectWorkersAndFacts [] [] [] libDirectMap [(provLayout, libImpKey, 0)] [] M.empty mixedChecked of
+    T.Left err -> fail ("Wave 5B v2 8a mixed emitCrateExecutable failed: " ++ H.unpack err)
+    T.Right chunks -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Wave 5B v2 8a: mixed saturated + unsaturated use drops @mlf_crate_prov_w_0 cleanly"
+        False
+        (provSym `isInfixOf` ir)
+
+  -- 8b. NativeCrate OverloadedStrings lowering: builtin IsString String lowers to PTextFromChars
+  --     (folding to .rodata), while custom IsString MyText dict and local shadowing do NOT lower.
+  let digest64 = H.literal (replicate 64 'b')
+      strTy = T.XCon (H.literal "String") []
+      charsTy = T.XCon (H.literal "[]") [T.XCon (H.literal "Char") []]
+      isStrClass = Artifact.definitionName Artifact.builtinCrateIdentity
+        (Modules.Entity (H.literal "MLF.Primitive") (H.literal "IsString") Modules.Class)
+      fromStrKey = H.literal ("select_" ++ H.unpack
+        (Artifact.definitionName Artifact.builtinCrateIdentity
+          (Modules.Entity (H.literal "MLF.Primitive") (H.literal "fromString") (Modules.Method (H.literal "IsString")))))
+      dictConName = H.literal ("Dict_" ++ H.unpack isStrClass)
+      dummyMethod = [(H.literal "fromString", T.SVar (H.literal "fromString"))]
+      strInstDecl = T.SInstanceDecl [] [] isStrClass [T.SCon (H.literal "String") []] dummyMethod
+      strInstKey = Artifact.instanceName Artifact.builtinCrateIdentity (H.literal "MLF.Primitive") strInstDecl
+      customProvId = H.literal "custom-isstring-prov"
+      myTextInstDecl = T.SInstanceDecl [] [] isStrClass [T.SCon (H.literal "MyText") []] dummyMethod
+      myTextInstKey = Artifact.instanceName customProvId (H.literal "Custom") myTextInstDecl
+      myTextDecl = T.DataDecl (H.literal "MyText") [] [T.ConstructorDecl (H.literal "MyText") [T.Applied (H.literal "[]") [T.Applied (H.literal "Char") []]]]
+      dictDecl = T.DataDecl dictConName [H.literal "a"] [T.ConstructorDecl dictConName [T.Function (T.Applied (H.literal "[]") [T.Applied (H.literal "Char") []]) (T.Parameter (H.literal "a"))]]
+      fromStrTy = T.XForall (T.XTyVar 0) T.XBot
+        (T.XArrow (T.XCon dictConName [T.XVar (T.XTyVar 0)])
+          (T.XArrow charsTy (T.XVar (T.XTyVar 0))))
+      strDictTy = T.XCon dictConName [strTy]
+      myTextTy = T.XCon (H.literal "MyText") []
+      myTextDictTy = T.XCon dictConName [myTextTy]
+      isStrClassDecl = T.SClassDecl isStrClass [(H.literal "a", T.Star)] []
+        [(H.literal "fromString", T.SArrow (T.SCon (H.literal "[]") [T.SCon (H.literal "Char") []]) (T.STVar (H.literal "a")))]
+      mkCrateIface cid deps mods ds cls insts loweredDs bs entry objFp =
+        Artifact.CrateInterface cid deps mods
+          (map (\m -> (m, [])) mods)
+          (map (\m -> (m, [])) mods)
+          ds cls insts loweredDs bs entry objFp
+          (map (\(k, _) -> (k, False)) bs)
+          Modules.emptyFrontendMetadata
+      depOf iface = (Artifact.crateId iface, H.literal (H.unpack (Artifact.crateId iface) ++ ".mlfci"), Artifact.semanticFingerprint iface)
+  loweredDecls <- case Classes.lowerSeparateClasses M.empty [strInstKey, myTextInstKey]
+      (T.SClassProgram [myTextDecl] [isStrClassDecl] [strInstDecl, myTextInstDecl] (T.SConstructor (H.literal "()"))) of
+    T.Left err -> fail ("Wave 5B v2 8b lowerSeparateClasses failed: " ++ H.unpack err)
+    T.Right (T.SProgram ds _, _) -> pure ds
+    T.Right _ -> fail "Wave 5B v2 8b lowerSeparateClasses unexpected result"
+  let builtinIface = mkCrateIface Artifact.builtinCrateIdentity []
+        [H.literal "Prelude", H.literal "MLF.Primitive"] [] [isStrClassDecl]
+        [(strInstKey, strInstDecl)] loweredDecls
+        [(fromStrKey, fromStrTy), (strInstKey, strDictTy)]
+        (H.literal "") digest64
+      customProvIface = mkCrateIface customProvId [depOf builtinIface]
+        [H.literal "Custom"] [myTextDecl] []
+        [(myTextInstKey, myTextInstDecl)] []
+        [(myTextInstKey, myTextDictTy)]
+        (H.literal "") digest64
+      fsParam = T.XName 94000 fromStrKey
+      strDictParam = T.XName 94001 strInstKey
+      myDictParam = T.XName 94002 myTextInstKey
+      ovConsumerId = H.literal "ov-consumer"
+      okStrKey = Artifact.definitionName ovConsumerId (Modules.Entity (H.literal "Consumer") (H.literal "okStr") Modules.Value)
+      customStrKey = Artifact.definitionName ovConsumerId (Modules.Entity (H.literal "Consumer") (H.literal "customStr") Modules.Value)
+      shadowedStrKey = Artifact.definitionName ovConsumerId (Modules.Entity (H.literal "Consumer") (H.literal "shadowedStr") Modules.Value)
+      okStrName = T.XName 94010 okStrKey
+      customStrName = T.XName 94011 customStrKey
+      shadowedStrName = T.XName 94012 shadowedStrKey
+      shadowFsName = T.XName 94013 (H.literal "fromString")
+      shadowDArg = T.XName 94014 (H.literal "d")
+      shadowCsArg = T.XName 94015 (H.literal "cs")
+      charsOf s = T.XApp (T.XPrimitive T.PTextToChars []) (T.XStringTerm (H.literal s))
+      consumerBody =
+        T.XLet okStrName
+          (T.XApp (T.XApp (T.XTypeApp (T.XVarTerm fsParam) (X.typeApplication strTy)) (T.XVarTerm strDictParam)) (charsOf "builtin-folded"))
+        (T.XLet customStrName
+          (T.XApp (T.XApp (T.XTypeApp (T.XVarTerm fsParam) (X.typeApplication myTextTy)) (T.XVarTerm myDictParam)) (charsOf "custom-kept"))
+        (T.XLet shadowedStrName
+          (T.XLet shadowFsName
+            (T.XAbs shadowDArg strDictTy (T.XAbs shadowCsArg charsTy (T.XStringTerm (H.literal "shadowed-result"))))
+            (T.XApp (T.XApp (T.XVarTerm shadowFsName) (T.XVarTerm strDictParam)) (charsOf "shadow-kept")))
+          (T.XConstructor (H.literal "()") [])))
+  ovEnv <- case Open.environment loweredDecls of
+    T.Left err -> fail ("Wave 5B v2 8b Open.environment failed: " ++ H.unpack err)
+    T.Right e -> pure e
+  ovFrag <- case Open.check ovEnv [(fsParam, fromStrTy), (strDictParam, strDictTy), (myDictParam, myTextDictTy)] consumerBody of
+    T.Left err -> fail ("Wave 5B v2 8b Open.check failed: " ++ H.unpack err)
+    T.Right f -> pure f
+  ovPkgRes <- Open.makePackage ovConsumerId (H.literal "") [(H.literal "Consumer", ovFrag)]
+  ovPkg <- case ovPkgRes of
+    T.Left err -> fail ("Wave 5B v2 8b Open.makePackage failed: " ++ H.unpack err)
+    T.Right p -> pure p
+  let ovConsumerIface = mkCrateIface ovConsumerId
+        [depOf builtinIface, depOf customProvIface]
+        [H.literal "Consumer"] [] [] [] []
+        [(okStrKey, strTy), (customStrKey, myTextTy), (shadowedStrKey, strTy)]
+        (H.literal "") (Open.packageHash ovPkg)
+      ovObj = Artifact.OpenCrateObject ovConsumerIface ovPkg
+  case NativeCrate.emitLibrary (H.literal (replicate 64 'c')) [builtinIface, customProvIface, ovConsumerIface] ovObj of
+    T.Left err -> fail ("Wave 5B v2 8b emitLibrary failed: " ++ H.unpack err)
+    T.Right (T.Left why) -> fail ("Wave 5B v2 8b emitLibrary rejected: " ++ H.unpack why)
+    T.Right (T.Right (chunks, _)) -> do
+      let ir = unlines (map H.unpack chunks)
+          hexStr :: String -> String
+          hexStr s = concatMap (\c -> H.unpack (B.hexByte (fromIntegral (fromEnum c)))) s
+          toCharsCalls = length (filter ("@mlf_prim1(i64 95," `isInfixOf`) (lines ir))
+      check "Wave 5B v2 8b: builtin IsString String lowers and folds to .rodata with 0 PTextFromChars and only 1 PTextToChars (for custom MyText)"
+        True
+        (hexStr "builtin-folded" `isInfixOf` ir &&
+         not ("@mlf_prim1(i64 96," `isInfixOf` ir) &&
+         toCharsCalls == 1)
+      check "Wave 5B v2 8b: custom IsString MyText and shadowed binder are NOT lowered to PTextFromChars"
+        True
+        (hexStr "custom-kept" `isInfixOf` ir &&
+         hexStr "shadowed-result" `isInfixOf` ir &&
+         not (hexStr "shadow-kept" `isInfixOf` ir))
+
+  -- 8c. NativeCrate actual `selected` crate-set filtering: only crates reachable from root
+  --     have their direct workers declared/called; unreachable provider crates are omitted.
+  let mkSimpleProv cid shaStr modName valName fnId arg1Id arg2Id = do
+        env <- case Open.environment [] of
+          T.Left err -> fail ("Wave 5B v2 8c env failed: " ++ H.unpack err)
+          T.Right e -> pure e
+        let keyName = Artifact.definitionName cid (Modules.Entity modName valName Modules.Value)
+            auxKey = Artifact.definitionName cid (Modules.Entity modName (H.literal "aux") Modules.Value)
+            fN = T.XName fnId keyName
+            auxN = T.XName (arg2Id + 1) auxKey
+            a1 = T.XName arg1Id (H.literal "a")
+            a2 = T.XName arg2Id (H.literal "b")
+            body = T.XLetRec
+              [(fN, binIntTy,
+                T.XAbs a1 intTy
+                  (T.XAbs a2 intTy
+                    (T.XApp (T.XApp (T.XApp (T.XPrimitive T.PIfThenElse [intTy])
+                      (T.XApp (T.XApp (T.XPrimitive T.PEqInt []) (T.XVarTerm a1)) (T.XIntTerm 0)))
+                      (T.XVarTerm a2))
+                      (T.XApp (T.XApp (T.XVarTerm fN)
+                        (T.XApp (T.XApp (T.XPrimitive T.PSubInt []) (T.XVarTerm a1)) (T.XIntTerm 1)))
+                        (T.XApp (T.XApp (T.XPrimitive T.PAddInt []) (T.XVarTerm a2)) (T.XIntTerm 1))))))]
+              (T.XLet auxN (T.XIntTerm 0) (T.XConstructor (H.literal "()") []))
+        frag <- case Open.check env [] body of
+          T.Left err -> fail ("Wave 5B v2 8c prov check failed: " ++ H.unpack err)
+          T.Right f -> pure f
+        pkgRes <- Open.makePackage cid (H.literal "") [(modName, frag)]
+        pkg <- case pkgRes of
+          T.Left err -> fail ("Wave 5B v2 8c prov pkg failed: " ++ H.unpack err)
+          T.Right p -> pure p
+        let iface = mkCrateIface cid [] [modName] [] [] [] [] [(keyName, binIntTy), (auxKey, intTy)] (H.literal "") (Open.packageHash pkg)
+            obj = Artifact.OpenCrateObject iface pkg
+        case NativeCrate.emitLibrary (H.literal shaStr) [iface] obj of
+          T.Left err -> fail ("Wave 5B v2 8c prov emitLibrary failed: " ++ H.unpack err)
+          T.Right (T.Left why) -> fail ("Wave 5B v2 8c prov emitLibrary rejected: " ++ H.unpack why)
+          T.Right (T.Right (_, contract)) -> pure (keyName, iface, obj, contract)
+  (usedKey, usedIface, usedObj, usedContract) <- mkSimpleProv (H.literal "prov-used") (replicate 64 'd') (H.literal "Used") (H.literal "usedAdd") 95001 95002 95003
+  (_, unusedIface, unusedObj, unusedContract) <- mkSimpleProv (H.literal "prov-unused") (replicate 64 'e') (H.literal "Unused") (H.literal "unusedAdd") 95011 95012 95013
+  check "Wave 5B v2 8c: both provider contracts export direct workers"
+    True
+    (not (null (NativeCrate.contractDirectWorkers usedContract)) &&
+     not (null (NativeCrate.contractDirectWorkers unusedContract)))
+  let selRootId = H.literal "sel-root"
+      rootEntryKey = Artifact.definitionName selRootId (Modules.Entity (H.literal "Main") (H.literal "<crate-entry>") Modules.Value)
+      rootUsedParam = T.XName 95020 usedKey
+      rootMainName = T.XName 95021 rootEntryKey
+      rootGoName = T.XName 95022 (H.literal "go")
+      rootNArg = T.XName 95023 (H.literal "n")
+      rootBody = T.XLet rootMainName
+        (T.XLetRec
+          [(rootGoName, T.XArrow intTy intTy,
+            T.XAbs rootNArg intTy
+              (T.XApp (T.XApp (T.XApp (T.XPrimitive T.PIfThenElse [intTy])
+                (T.XApp (T.XApp (T.XPrimitive T.PEqInt []) (T.XVarTerm rootNArg)) (T.XIntTerm 0)))
+                (T.XIntTerm 0))
+                (T.XApp (T.XApp (T.XVarTerm rootUsedParam) (T.XVarTerm rootNArg))
+                  (T.XApp (T.XVarTerm rootGoName) (T.XApp (T.XApp (T.XPrimitive T.PSubInt []) (T.XVarTerm rootNArg)) (T.XIntTerm 1))))))]
+          (returnUnitAfter (T.XApp (T.XVarTerm rootGoName) (T.XIntTerm 5))))
+        (T.XConstructor (H.literal "()") [])
+  rootEnv <- case Open.environment [] of
+    T.Left err -> fail ("Wave 5B v2 8c root env failed: " ++ H.unpack err)
+    T.Right e -> pure e
+  rootFrag <- case Open.check rootEnv [(rootUsedParam, binIntTy)] rootBody of
+    T.Left err -> fail ("Wave 5B v2 8c root check failed: " ++ H.unpack err)
+    T.Right f -> pure f
+  rootPkgRes <- Open.makePackage selRootId rootEntryKey [(H.literal "Main", rootFrag)]
+  rootPkg <- case rootPkgRes of
+    T.Left err -> fail ("Wave 5B v2 8c root pkg failed: " ++ H.unpack err)
+    T.Right p -> pure p
+  let rootIface = mkCrateIface selRootId
+        [depOf usedIface, depOf unusedIface]
+        [H.literal "Main"] [] [] [] [] [(rootEntryKey, ioUnitTy)] rootEntryKey (Open.packageHash rootPkg)
+      rootObj = Artifact.OpenCrateObject rootIface rootPkg
+      mkReq c = (NativeCrate.contractCrate c, NativeCrate.contractIdentity c, map fst (NativeCrate.contractImports c),
+        (NativeCrate.contractDirectWorkers c, NativeCrate.contractDirectImports c))
+      usedSlot = case NativeCrate.contractDirectWorkers usedContract of { (dw : _) -> Codegen.directExportSlot dw; [] -> -1 }
+      unusedSlot = case NativeCrate.contractDirectWorkers unusedContract of { (dw : _) -> Codegen.directExportSlot dw; [] -> -1 }
+      usedSym = "@mlf_crate_" ++ H.unpack (NativeCrate.contractIdentity usedContract) ++ "_w_" ++ show usedSlot
+      unusedSym = "@mlf_crate_" ++ H.unpack (NativeCrate.contractIdentity unusedContract) ++ "_w_" ++ show unusedSlot
+  case NativeCrate.emitProgramFromInterfacesWithDirect M.empty (\_ -> T.Right ())
+      [mkReq usedContract, mkReq unusedContract]
+      [usedIface, unusedIface, rootIface]
+      [usedObj, unusedObj, rootObj]
+      (H.literal "sel-root") of
+    T.Left err -> fail ("Wave 5B v2 8c emitProgramFromInterfacesWithDirect failed: " ++ H.unpack err)
+    T.Right (T.Left missing) -> fail ("Wave 5B v2 8c missing bodies: " ++ show (length missing))
+    T.Right (T.Right (chunks, decisions)) -> do
+      let ir = unlines (map H.unpack chunks)
+          usedNative = any (\(c, m, _) -> H.unpack c == "prov-used" && H.unpack m == "native") decisions
+          unusedOmitted = any (\(c, m, _) -> H.unpack c == "prov-unused" && H.unpack m == "unused") decisions
+      check "Wave 5B v2 8c: selected marks prov-used native and prov-unused unused"
+        True
+        (usedNative && unusedOmitted)
+      check "Wave 5B v2 8c: selected provider direct worker is declared and called"
+        True
+        (("declare ptr " ++ usedSym ++ "(ptr, ptr)") `isInfixOf` ir &&
+         ("call ptr " ++ usedSym ++ "(") `isInfixOf` ir)
+      check "Wave 5B v2 8c: unselected provider direct worker is NOT declared in root IR"
+        False
+        (unusedSym `isInfixOf` ir)
+
 run :: IO ()
-run = wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

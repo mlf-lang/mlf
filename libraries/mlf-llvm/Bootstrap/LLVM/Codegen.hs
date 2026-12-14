@@ -187,9 +187,10 @@ module Bootstrap.LLVM.Codegen where {
       static' = addStaticStrings staticStrings static;
       excluded = staticExcludedSet static';
       whnf = staticWhnfSet static';
+      nonWhnfStatic = IS.difference excluded whnf;
       directDemands = directWorkerDemandsFrom static';
       rawCollected = A.collect term;
-      rawKs = K.kernels rawCollected;
+      rawKs = K.kernelsExcluding nonWhnfStatic rawCollected;
       exportIds = IS.fromList (L.map (\((,) _ n) -> O.nameId n) directExports);
       kernelIds = IS.fromList (L.map O.nameId (S.toList rawKs));
       protectedIds = IS.union excluded (IS.union kernelIds exportIds);
@@ -200,7 +201,7 @@ module Bootstrap.LLVM.Codegen where {
       Right coreTerm ->
         let {
           fs = A.analyzeWithDirect excluded whnf families directDemands coreTerm;
-          ks = K.kernels fs;
+          ks = K.kernelsExcluding nonWhnfStatic fs;
           kernelIdsAfter = IS.fromList (L.map O.nameId (S.toList ks));
           rawWwPlan0 = WW.planWorkerWrapperWithFacts codegenFacts cs families directDemands
             whnf excluded kernelIdsAfter exportIds fs coreTerm;
@@ -4947,9 +4948,12 @@ module Bootstrap.LLVM.Codegen where {
     callPrivateHelper "@mlf.application.inline" (args2 (pointer f) (pointer a))
   };
   dynamicResult state expression = case O.applications expression of {
-    (,) (IR.CVar name) args -> L.not (L.null args) && (case M.lookup O.compareName name (functions state) of {
-      Nothing -> True;
-      Just f -> L.length args > L.length (A.parameters f)
+    (,) (IR.CVar name) args -> L.not (L.null args) && (case lookupDirectWorker state name of {
+      Just dw -> L.length args > directWorkerArity dw;
+      Nothing -> case M.lookup O.compareName name (functions state) of {
+        Nothing -> True;
+        Just f -> L.length args > L.length (A.parameters f)
+      }
     });
     _ -> False
   };
