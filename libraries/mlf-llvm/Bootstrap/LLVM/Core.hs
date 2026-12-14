@@ -23,6 +23,9 @@ module Bootstrap.LLVM.Core (
   eqDirectIOMode,
   isDirectIOActionWith,
   analyzeDirectIOWorkers,
+  ioActionProducesWhnfWith,
+  analyzeDirectIOWhnf,
+  isSafeTotalPrimApp,
   containsDirectIOBind,
   contifyCore,
   sinkSingleBranchLets,
@@ -557,84 +560,95 @@ module Bootstrap.LLVM.Core (
       sh1 = case mb of { Nothing -> sh0; Just m -> shadowIfTracked tracked sh0 m }
     } in L.foldlStrict (shadowIfTracked tracked) sh1 (X.patternNames pat);
 
-  -- O(1)-stack iterative check whether expr is a pure Direct-IO value action
-  -- under the given DirectIO worker map (nameId -> (paramArity, mode)).
-  isDirectIOActionWith :: IntMap ((,) Int DirectIOMode) -> CoreExpr -> Bool;
-  isDirectIOActionWith ioModes root =
+  -- O(1)-stack unified Direct-IO walk:
+  -- whnfSpec == Nothing checks pure Direct-IO value action (isDirectIOActionWith);
+  -- whnfSpec == Just (ctorArity, whnfWorkers) checks guaranteed-WHNF result (ioActionProducesWhnfWith).
+  checkDirectIOWith :: Maybe ((,) (String -> Maybe Int) IntSet) -> IntMap ((,) Int DirectIOMode) -> CoreExpr -> Bool;
+  checkDirectIOWith whnfSpec ioModes root =
     let {
-      go todo =
-        case todo of {
-          [] -> True;
-          (:) ((,,) sh joins expr) rest ->
-            case expr of {
-              CLet n _ _ body ->
-                let { sh' = shadowIfTracked ioModes sh n } in
-                seq sh' (go ((:) ((,,) sh' joins body) rest));
-              CLetRec defs body ->
-                let {
-                  sh' = L.foldlStrict (\s ((,,) n _ _) -> shadowIfTracked ioModes s n) sh defs
-                } in seq sh' (go ((:) ((,,) sh' joins body) rest));
-              CJoin kind j params rhs body ->
-                if eqJoinKind kind JoinIO || eqJoinKind kind JoinPure then
-                  let {
-                    joins' = IS.insert (X.nameId j) joins;
-                    shRhs = L.foldlStrict (\s ((,) _ p) -> shadowIfTracked ioModes s p) sh params
-                  } in seq joins' (seq shRhs
-                    (go ((:) ((,,) shRhs joins rhs) ((:) ((,,) sh joins' body) rest))))
-                else False;
-              CJoinRec kind defs body ->
-                if eqJoinKind kind JoinIO || eqJoinKind kind JoinPure then
-                  let {
-                    joins' = L.foldlStrict (\s ((,,) j _ _) -> IS.insert (X.nameId j) s) joins defs;
-                    nextTodo =
-                      L.foldlStrict
-                        (\w ((,,) _ params rhs) ->
-                           let { shRhs = L.foldlStrict (\s ((,) _ p) -> shadowIfTracked ioModes s p) sh params } in
-                           seq shRhs ((:) ((,,) shRhs joins' rhs) w))
-                        ((:) ((,,) sh joins' body) rest)
-                        defs
-                  } in seq joins' (go nextTodo)
-                else False;
-              CJump j _ ->
-                if IS.member (X.nameId j) joins then go rest else False;
-              CCase _ mb _ alts ->
-                if L.null alts then False
-                else let {
-                  nextTodo =
-                    L.foldlStrict
-                      (\w (CoreAlt pat b) ->
-                         let { sh' = shadowPatIfTracked ioModes sh mb pat } in
-                         seq sh' ((:) ((,,) sh' joins b) w))
-                      rest
-                      alts
-                } in go nextTodo;
-              CPrim p ->
-                if isDirectIOPrimitive p 0 then go rest else False;
-              CApp _ _ ->
-                case applications expr of {
-                  (,) (CPrim PIfThenElse) ((:) _ ((:) y ((:) n []))) ->
-                    go ((:) ((,,) sh joins y) ((:) ((,,) sh joins n) rest));
-                  (,) (CPrim PSeq) ((:) _ ((:) next [])) ->
-                    go ((:) ((,,) sh joins next) rest);
-                  (,) (CPrim PIOBind) ((:) act ((:) (CLam x _ next) [])) ->
-                    let { sh' = shadowIfTracked ioModes sh x } in
-                    seq sh' (go ((:) ((,,) sh IS.empty act) ((:) ((,,) sh' joins next) rest)));
-                  (,) (CPrim p) args ->
-                    if isDirectIOPrimitive p (L.length args) then go rest else False;
-                  (,) (CVar fn) args ->
-                    let { fid = X.nameId fn } in
-                    if IS.member fid sh then False
-                    else case IM.lookup fid ioModes of {
-                      Just ((,) arity DirectIOVal) ->
-                        if L.length args == arity then go rest else False;
-                      _ -> False
-                    };
-                  _ -> False
-                };
+      isSimpleWhnf ctorArity kn e = case e of {
+        CInt _ -> True; CDouble _ -> True; CBool _ -> True; CString _ -> True;
+        CPrim _ -> True; CCon _ -> True; CLam _ _ _ -> True;
+        CVar n -> IS.member (X.nameId n) kn;
+        CApp _ _ -> case applications e of {
+          (,) (CCon c) args -> case ctorArity c of { Just arity -> L.length args == arity; Nothing -> False };
+          (,) (CPrim p) args -> isTotalIntPrim p && L.length args == P.primitiveArity p &&
+            L.all (\a -> case a of { CInt _ -> True; CBool _ -> True; CVar x -> IS.member (X.nameId x) kn; _ -> False }) args;
+          _ -> False
+        };
+        _ -> False
+      };
+      dropName kn n = IS.delete (X.nameId n) kn;
+      dropPat kn mb pat =
+        let { kn1 = case mb of { Nothing -> kn; Just m -> IS.insert (X.nameId m) kn } } in case pat of {
+          XDefaultPattern (Just d) -> IS.insert (X.nameId d) kn1; XDefaultPattern Nothing -> kn1;
+          XConstructorPattern _ fs -> L.foldlStrict (\k f -> case f of { Just n -> dropName k n; Nothing -> k }) kn1 fs
+        };
+      pushRhs sh j kn ps rhs w =
+        let { sh' = L.foldlStrict (\s ((,) _ p) -> shadowIfTracked ioModes s p) sh ps;
+              kn' = L.foldlStrict (\k ((,) _ p) -> dropName k p) kn ps } in
+        seq sh' (seq kn' ((:) ((,,,) sh' j kn' rhs) w));
+      go todo = case todo of {
+        [] -> True;
+        (:) ((,,,) sh joins kn expr) rest -> case expr of {
+          CLet n _ _ body -> let { sh' = shadowIfTracked ioModes sh n; kn' = dropName kn n } in seq sh' (seq kn' (go ((:) ((,,,) sh' joins kn' body) rest)));
+          CLetRec defs body ->
+            let { sh' = L.foldlStrict (\s ((,,) n _ _) -> shadowIfTracked ioModes s n) sh defs;
+                  kn' = L.foldlStrict (\k ((,,) n _ _) -> dropName k n) kn defs } in seq sh' (seq kn' (go ((:) ((,,,) sh' joins kn' body) rest)));
+          CJoin kind j ps rhs body -> if eqJoinKind kind JoinIO || eqJoinKind kind JoinPure then
+            let { j' = IS.insert (X.nameId j) joins } in seq j' (go (pushRhs sh joins kn ps rhs ((:) ((,,,) sh j' kn body) rest))) else False;
+          CJoinRec kind defs body -> if eqJoinKind kind JoinIO || eqJoinKind kind JoinPure then
+            let { j' = L.foldlStrict (\s ((,,) j _ _) -> IS.insert (X.nameId j) s) joins defs } in
+            seq j' (go (L.foldlStrict (\w ((,,) _ ps rhs) -> pushRhs sh j' kn ps rhs w) ((:) ((,,,) sh j' kn body) rest) defs)) else False;
+          CJump j _ -> if IS.member (X.nameId j) joins then go rest else False;
+          CCase scrut mb _ alts -> if L.null alts then False else
+            let { kn0 = case scrut of { CVar x -> IS.insert (X.nameId x) kn; _ -> kn } } in
+            go (L.foldlStrict (\w (CoreAlt pat b) ->
+              let { sh' = shadowPatIfTracked ioModes sh mb pat; kn' = dropPat kn0 mb pat } in seq sh' (seq kn' ((:) ((,,,) sh' joins kn' b) w))) rest alts);
+          CPrim p -> if isDirectIOPrimitive p 0 then go rest else False;
+          CApp _ _ -> case applications expr of {
+            (,) (CPrim PIfThenElse) ((:) _ ((:) y ((:) n []))) -> go ((:) ((,,,) sh joins kn y) ((:) ((,,,) sh joins kn n) rest));
+            (,) (CPrim PSeq) ((:) first ((:) next [])) ->
+              let { kn' = case first of { CVar x -> IS.insert (X.nameId x) kn; _ -> kn } } in seq kn' (go ((:) ((,,,) sh joins kn' next) rest));
+            (,) (CPrim PIOBind) ((:) act ((:) (CLam x _ next) [])) ->
+              let { sh' = shadowIfTracked ioModes sh x } in case whnfSpec of {
+                Nothing -> seq sh' (go ((:) ((,,,) sh IS.empty kn act) ((:) ((,,,) sh' joins kn next) rest)));
+                Just _ -> let { kn' = if go ((:) ((,,,) sh IS.empty kn act) []) then IS.insert (X.nameId x) kn else dropName kn x } in
+                  seq sh' (seq kn' (go ((:) ((,,,) sh' joins kn' next) rest)))
+              };
+            (,) (CPrim PIOReturn) ((:) val []) -> case whnfSpec of {
+              Nothing -> go rest;
+              Just ((,) ctorArity _) -> if isSimpleWhnf ctorArity kn val then go rest else False
+            };
+            (,) (CPrim p) args -> if isDirectIOPrimitive p (L.length args) then go rest else False;
+            (,) (CVar fn) args -> let { fid = X.nameId fn } in if IS.member fid sh then False else case IM.lookup fid ioModes of {
+              Just ((,) arity DirectIOVal) ->
+                let { ok = case whnfSpec of { Nothing -> True; Just ((,) _ ws) -> IS.member fid ws } } in
+                if L.length args == arity && ok then go rest else False;
               _ -> False
-            }
+            };
+            _ -> False
+          };
+          _ -> False
         }
-    } in go ((:) ((,,) IS.empty IS.empty root) []);
+      }
+    } in go ((:) ((,,,) IS.empty IS.empty IS.empty root) []);
+
+  isDirectIOActionWith :: IntMap ((,) Int DirectIOMode) -> CoreExpr -> Bool;
+  isDirectIOActionWith = checkDirectIOWith Nothing;
+
+  ioActionProducesWhnfWith :: (String -> Maybe Int) -> IntMap ((,) Int DirectIOMode) -> IntSet -> CoreExpr -> Bool;
+  ioActionProducesWhnfWith ctorArity ioModes whnfWorkers =
+    checkDirectIOWith (Just ((,) ctorArity whnfWorkers)) ioModes;
+
+  analyzeDirectIOWhnf :: (String -> Maybe Int) -> IntMap ((,) Int DirectIOMode) -> [] ((,,,) Int Int Int CoreExpr) -> IntSet;
+  analyzeDirectIOWhnf ctorArity ioModes workers =
+    let {
+      valWorkers = L.filter (\((,,,) wid _ _ _) -> case IM.lookup wid ioModes of { Just ((,) _ DirectIOVal) -> True; _ -> False }) workers;
+      loop cur = let { next = L.foldlStrict (\s ((,,,) wid _ _ body) ->
+        if IS.member wid s && L.not (ioActionProducesWhnfWith ctorArity ioModes cur body) then IS.delete wid s else s) cur valWorkers } in
+        if IS.size next == IS.size cur then cur else loop next
+    } in if L.null valWorkers then IS.empty else loop (L.foldlStrict (\s ((,,,) wid _ _ _) -> IS.insert wid s) IS.empty valWorkers);
 
   data ValSummary = ValSummary Bool Int IntSet IntSet;
   data ActSummary = ActSummary Bool IntSet;
@@ -1010,6 +1024,30 @@ module Bootstrap.LLVM.Core (
           IM.empty
           (IS.toList liveActs)
     } in IM.union valModes actModes;
+
+  isTotalIntPrim :: Primitive -> Bool;
+  isTotalIntPrim p = case p of {
+    PAddInt -> True; PSubInt -> True; PMulInt -> True; PAndInt -> True; POrInt -> True; PXorInt -> True;
+    PEqInt -> True; PLtInt -> True; PUnsignedLtInt -> True;
+    PCountLeadingZerosInt -> True; PCountTrailingZerosInt -> True; PPopCountInt -> True; _ -> False
+  };
+
+  isSafeTotalPrimApp :: Primitive -> [] CoreExpr -> Bool;
+  isSafeTotalPrimApp p args =
+    let {
+      safeShift e = case e of {
+        CInt k -> k >= 0 && k <= 63;
+        _ -> case applications e of {
+          (,) (CPrim PAndInt) ((:) _ ((:) (CInt m) [])) -> m >= 0 && m <= 63;
+          (,) (CPrim PAndInt) ((:) (CInt m) ((:) _ [])) -> m >= 0 && m <= 63; _ -> False }
+      }
+    } in if isTotalIntPrim p then True else case (,) p args of {
+      (,) PShiftLInt ((:) _ ((:) amt [])) -> safeShift amt;
+      (,) PShiftRInt ((:) _ ((:) amt [])) -> safeShift amt;
+      (,) PUnsignedShiftRInt ((:) _ ((:) amt [])) -> safeShift amt;
+      (,) PQuotInt ((:) _ ((:) (CInt d) [])) -> d > 0 && d <= 4611686018427387903;
+      (,) PRemInt ((:) _ ((:) (CInt d) [])) -> d > 0 && d <= 4611686018427387903; _ -> False
+    };
 
   containsDirectIOBind :: CoreExpr -> Bool;
   containsDirectIOBind expr =
@@ -3095,15 +3133,6 @@ module Bootstrap.LLVM.Core (
   joinStrictOrder :: [] XName -> CoreExpr -> [] Int;
   joinStrictOrder params rhs = let {
     paramMap = IM.fromList (L.zipWith (\p idx -> (,) (X.nameId p) idx) params (L.range 0 (L.length params - 1)));
-    totalPrim p =
-      case p of {
-        PAddInt -> True;
-        PSubInt -> True;
-        PAndInt -> True;
-        PEqInt -> True;
-        PLtInt -> True;
-        _ -> False
-      };
     appendD ((,) xs c1) ((,) ys c2) =
       if L.not c1 then (,) xs False
       else (,) (L.append xs (L.filter (\i -> L.not (L.elem eqInt i xs)) ys)) c2;
@@ -3143,11 +3172,13 @@ module Bootstrap.LLVM.Core (
           case applications term of {
             (,) (CPrim PIfThenElse) ((:) cond ((:) _ ((:) _ []))) ->
               (,) (L.fst (demand local cond)) False;
+            (,) (CPrim PSeq) ((:) first ((:) rest [])) ->
+              appendD (demand local first) (demand local rest);
             (,) (CPrim p) args ->
               if L.length args < P.primitiveArity p then (,) [] True
               else if L.length args /= P.primitiveArity p || L.not (P.primitiveStrict p) then (,) [] False
               else let { combined = L.foldlStrict (\acc a -> appendD acc (demand local a)) ((,) [] True) args } in
-                if totalPrim p then combined else (,) (L.fst combined) False;
+                if isSafeTotalPrimApp p args then combined else (,) (L.fst combined) False;
             (,) (CCon _) _ -> (,) [] True;
             _ -> (,) [] False
           };

@@ -4524,8 +4524,134 @@ wave4cChecks = do
     (Just [True])
     (lookupBox (Fields.infer boxArities M.empty (mkDeepLams (32768 :: Int))))
 
+wave5c1Checks :: IO ()
+wave5c1Checks = do
+  let x = name 75001
+      y = name 75002
+      k = name 75003
+      arr = name 75004
+      pos = name 75005
+      idx = name 75006
+      val = name 75007
+      b = name 75008
+      helper = name 75009
+      worker = name 75010
+      caller = name 75011
+      p0 = name 75012
+      p1 = name 75013
+      res = name 75014
+      cs = M.fromList H.v_compareString
+        [ (H.literal "Box", (0, 1)),
+          (H.literal "Empty", (1, 0))
+        ]
+      ifE c y n = prim T.PIfThenElse [c, y, n]
+      appsE = foldl appE
+      seqE a b = prim T.PSeq [a, b]
+      caseE s alts = IR.CCase s T.Nothing IR.RepPtr alts
+      hasThunk ir =
+        "call ptr @mlf.allocate.thunk" `isInfixOf` ir
+          || "call ptr @mlf.thunk.inline" `isInfixOf` ir
+      genProg prog =
+        case Codegen.generateProgram True S.empty cs M.empty prog of
+          T.Left err -> fail ("Wave 5C-1 codegen failed: " ++ H.unpack err)
+          T.Right (_, chunks) -> pure (unlines (map H.unpack chunks))
+
+  -- 1. Analysis.entryDemand & Core.joinStrictOrder: total shifts, mulInt, positive quotInt vs barriers.
+  let shiftMaskUseY = prim T.PAddInt [prim T.PShiftLInt [intLit 1, prim T.PAndInt [IR.CVar x, intLit 63]], IR.CVar y]
+      shiftConstUseY = prim T.PAddInt [prim T.PShiftRInt [IR.CVar x, intLit 6], IR.CVar y]
+      mulUseY = prim T.PAddInt [prim T.PMulInt [IR.CVar x, intLit 7], IR.CVar y]
+      quotPosUseY = prim T.PAddInt [prim T.PQuotInt [IR.CVar x, intLit 8], IR.CVar y]
+      shiftNegUseY = prim T.PAddInt [prim T.PShiftRInt [IR.CVar x, intLit (-1)], IR.CVar y]
+      shiftVarUseY = prim T.PAddInt [prim T.PShiftLInt [intLit 1, IR.CVar k], IR.CVar y]
+      shiftBadMaskUseY = prim T.PAddInt [prim T.PShiftLInt [intLit 1, prim T.PAndInt [IR.CVar x, intLit (-1)]], IR.CVar y]
+      quotZeroUseY = prim T.PAddInt [prim T.PQuotInt [IR.CVar x, intLit 0], IR.CVar y]
+      demandIds e = map X.nameId (A.demandNames (A.entryDemand M.empty M.empty e))
+      demandDone e = A.demandComplete (A.entryDemand M.empty M.empty e)
+  check "Wave 5C-1 entryDemand propagates past masked shiftLInt (andInt x 63)" ([75001, 75002], True) (demandIds shiftMaskUseY, demandDone shiftMaskUseY)
+  check "Wave 5C-1 entryDemand propagates past constant shiftRInt x 6" ([75001, 75002], True) (demandIds shiftConstUseY, demandDone shiftConstUseY)
+  check "Wave 5C-1 entryDemand propagates past mulInt" ([75001, 75002], True) (demandIds mulUseY, demandDone mulUseY)
+  check "Wave 5C-1 entryDemand propagates past positive-const quotInt x 8" ([75001, 75002], True) (demandIds quotPosUseY, demandDone quotPosUseY)
+  check "Wave 5C-1 negative: negative shiftRInt x (-1) keeps barrier" ([75001], False) (demandIds shiftNegUseY, demandDone shiftNegUseY)
+  check "Wave 5C-1 negative: variable shiftLInt 1 k keeps barrier" ([75003], False) (demandIds shiftVarUseY, demandDone shiftVarUseY)
+  check "Wave 5C-1 negative: negative mask andInt x (-1) keeps barrier" ([75001], False) (demandIds shiftBadMaskUseY, demandDone shiftBadMaskUseY)
+  check "Wave 5C-1 negative: quotInt x 0 keeps barrier" ([75001], False) (demandIds quotZeroUseY, demandDone quotZeroUseY)
+  check "Wave 5C-1 joinStrictOrder propagates past masked shift and PSeq" [0, 1] (Core.joinStrictOrder [x, y] shiftMaskUseY)
+  check "Wave 5C-1 joinStrictOrder propagates past PSeq" [0, 1] (Core.joinStrictOrder [x, y] (prim T.PSeq [IR.CVar x, IR.CVar y]))
+  check "Wave 5C-1 joinStrictOrder keeps barrier on variable shift" [0] (Core.joinStrictOrder [k, y] shiftVarUseY)
+
+  -- 2. letBodyDemandsIO: demands [arr, idx] on read/write, NEVER val on write, NEVER crosses PIOBind.
+  let ioWriteBody = prim T.PWriteByteArray [IR.CVar arr, IR.CVar idx, IR.CVar val]
+      ioReadBindBody = prim T.PIOBind [prim T.PReadByteArray [IR.CVar arr, IR.CVar idx], lamE b (prim T.PReadByteArray [IR.CVar arr, IR.CVar val])]
+      ioRetBody = prim T.PIOReturn [IR.CVar val]
+      ioDemandIds e = case A.letBodyDemandsIO IS.empty M.empty IM.empty M.empty e of
+        A.LetDemands d _ -> map X.nameId (A.demandNames d)
+  check "Wave 5C-1 letBodyDemandsIO demands [arr, idx] but NOT val on PWriteByteArray" [75004, 75006] (ioDemandIds ioWriteBody)
+  check "Wave 5C-1 letBodyDemandsIO does NOT cross PIOBind into continuation" [75004, 75006] (ioDemandIds ioReadBindBody)
+  check "Wave 5C-1 letBodyDemandsIO keeps PIOReturn lazy (Guardrail A)" [] (ioDemandIds ioRetBody)
+
+  -- 3. readyTotal masked shift + workerArguments strict->lazy scope propagation (0 thunks vs negative control).
+  let mkStrictThenLazy rhsArg =
+        letE worker
+          (lamE p0 (lamE p1 (ifE (prim T.PEqInt [IR.CVar p0, intLit 0]) (intLit 0) (IR.CVar p1))))
+          (letE caller
+            (lamE k (appsE (IR.CVar worker) [IR.CVar k, rhsArg]))
+            (appE (IR.CVar caller) (intLit 9)))
+  irMasked <- genProg (mkStrictThenLazy (prim T.PShiftLInt [intLit 1, prim T.PAndInt [IR.CVar k, intLit 63]]))
+  irVarShift <- genProg (mkStrictThenLazy (prim T.PShiftLInt [intLit 1, IR.CVar k]))
+  irNegMask <- genProg (mkStrictThenLazy (prim T.PShiftLInt [intLit 1, prim T.PAndInt [IR.CVar k, intLit (-1)]]))
+  check "Wave 5C-1 workerArguments + masked shift emits 0 thunks" False (hasThunk irMasked)
+  check "Wave 5C-1 negative: variable shift in lazy arg keeps thunk" True (hasThunk irVarShift)
+  check "Wave 5C-1 negative: negative mask shift in lazy arg keeps thunk" True (hasThunk irNegMask)
+
+  -- 4. Direct-IO WHNF worker propagation (readByteBitsIO pattern) vs lazy PIOReturn negative control.
+  let ctorArity c = case M.lookup H.v_compareString c cs of { T.Just (_, a) -> T.Just a; T.Nothing -> T.Nothing }
+      whnfHelperBody =
+        ifE (prim T.PEqInt [IR.CVar pos, intLit 0])
+          (prim T.PReadByteArray [IR.CVar arr, IR.CVar pos])
+          (prim T.PIOBind
+            [ prim T.PReadByteArray [IR.CVar arr, IR.CVar pos],
+              lamE b (letE res (prim T.PAndInt [IR.CVar b, intLit 255]) (seqE (IR.CVar res) (prim T.PIOReturn [IR.CVar res])))
+            ])
+      lazyHelperBody =
+        prim T.PIOBind [prim T.PReadByteArray [IR.CVar arr, IR.CVar pos], lamE b (prim T.PIOReturn [IR.CVar k])]
+      ioModesMap = IM.fromList [(75009, (2, Core.DirectIOVal)), (75020, (2, Core.DirectIOVal))]
+      whnfSet = Core.analyzeDirectIOWhnf ctorArity ioModesMap
+        [ (75009, 2, 2, whnfHelperBody),
+          (75020, 2, 2, lazyHelperBody)
+        ]
+  check "Wave 5C-1 analyzeDirectIOWhnf proves DirectIOVal helper (readByteArray | seq res (ioReturn res)) WHNF" True (IS.member 75009 whnfSet)
+  check "Wave 5C-1 negative: analyzeDirectIOWhnf rejects DirectIOVal helper returning unforced var" False (IS.member 75020 whnfSet)
+  let mkIOProg hBody =
+        letE helper (lamE arr (lamE pos hBody))
+          (letE caller
+            (lamE arr
+              (lamE pos
+                (prim T.PIOBind
+                  [ appsE (IR.CVar helper) [IR.CVar arr, IR.CVar pos],
+                    lamE b (prim T.PIOReturn [prim T.PAndInt [IR.CVar b, intLit 127]])
+                  ])))
+            (IR.CVar caller))
+  irIOWHNF <- genProg (mkIOProg whnfHelperBody)
+  irIOLazy <- genProg (mkIOProg (prim T.PIOBind [prim T.PReadByteArray [IR.CVar arr, IR.CVar pos], lamE b (prim T.PIOReturn [IR.CVar pos])]))
+  check "Wave 5C-1 DirectIOVal WHNF propagation eliminates thunk on (andInt b 127) after helper bind" False (hasThunk irIOWHNF)
+  check "Wave 5C-1 negative: non-WHNF DirectIOVal helper keeps thunk on (andInt b 127)" True (hasThunk irIOLazy)
+
+  -- 5. Multi-arm CCase marks scrutinee forced in arm scope.
+  let caseProg =
+        letE worker (lamE p0 (lamE p1 (ifE (prim T.PEqInt [IR.CVar p0, intLit 0]) (intLit 0) (IR.CVar p1))))
+          (letE caller
+            (lamE x
+              (caseE (IR.CVar x)
+                [ IR.CoreAlt (T.XConstructorPattern (H.literal "Box") [T.Nothing])
+                    (appsE (IR.CVar worker) [intLit 1, prim T.PAndInt [IR.CVar x, intLit 63]]),
+                  IR.CoreAlt (T.XConstructorPattern (H.literal "Empty") []) (intLit 0)
+                ]))
+            (appE (IR.CVar caller) (IR.CCon (H.literal "Empty"))))
+  irCase <- genProg caseProg
+  check "Wave 5C-1 multi-arm CCase propagates forced scrutinee into arm scope" False (hasThunk irCase)
+
 run :: IO ()
-run = wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = wave5c1Checks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

@@ -283,8 +283,9 @@ module Bootstrap.LLVM.Codegen where {
             IM.mapWithKey
               (\wid mode -> (,) (IM.findWithDefault 0 wid localIoArities) mode)
               localIoModes;
+          localIoWhnf = Core.analyzeDirectIOWhnf (\c -> case M.lookup compareString c cs of { Just ((,) _ a) -> Just a; Nothing -> Nothing }) localIoWithArity ioCandidates;
           baseScope = FunctionScope fs (A.lambdaFreeTable coreTerm) Nothing;
-          withDirectIOScope = if IM.null localIoWithArity then baseScope else DirectIOScope localIoWithArity baseScope;
+          withDirectIOScope = if IM.null localIoWithArity then baseScope else DirectIOScope localIoWithArity localIoWhnf baseScope;
           withFamiliesScope = if M.null families then withDirectIOScope else FamilyScope families withDirectIOScope;
           scope = case static' of { NoStaticBindings -> withFamiliesScope; _ -> StaticScope static' withFamiliesScope };
           output =
@@ -1731,59 +1732,62 @@ module Bootstrap.LLVM.Codegen where {
       paramMap = IM.fromList (L.zip (L.range 0 (L.length args - 1)) args);
       specByIdx = IM.fromList (L.map (\pl -> (,) (paramLoweringIndex pl) pl) (WW.wsParams spec));
       capByIdx = IM.fromList (L.zip (L.range 0 (L.length (A.captures f) - 1)) (A.captures f));
-      runStep ((,) fCaps pParams) step =
+      runStep ((,,) fCaps pParams sc) step =
         case step of {
           D.ForceCapture cIdx ->
             case IM.lookup cIdx capByIdx of {
-              Nothing -> cgPure ((,) fCaps pParams);
+              Nothing -> cgPure ((,,) fCaps pParams sc);
               Just capName -> do {
-                b <- lookupName scope capName;
+                b <- lookupName sc capName;
                 v <- forceBinding b;
-                cgPure ((,) (M.insert O.compareName capName v fCaps) pParams)
+                sc' <- markForcedScope capName v sc;
+                seq sc' (cgPure ((,,) (M.insert O.compareName capName v fCaps) pParams sc'))
               }
             };
           D.ForceParam idx ->
             case IM.lookup idx paramMap of {
-              Nothing -> cgPure ((,) fCaps pParams);
+              Nothing -> cgPure ((,,) fCaps pParams sc);
               Just arg ->
                 case IM.lookup idx specByIdx of {
                   Just (WW.ParamUnboxedDouble _ _) -> do {
-                    d <- evaluateDouble scope arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGUnboxedDouble d) pParams))
+                    d <- evaluateDouble sc arg;
+                    cgPure ((,,) fCaps (IM.insert idx (CGUnboxedDouble d) pParams) sc)
                   };
                   Just (WW.ParamUnboxedProd _ _ ctor fields) -> do {
-                    fMap <- unpackProdArg scope ctor fields [] arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGUnboxedProd ctor fMap) pParams))
+                    fMap <- unpackProdArg sc ctor fields [] arg;
+                    cgPure ((,,) fCaps (IM.insert idx (CGUnboxedProd ctor fMap) pParams) sc)
                   };
                   _ -> do {
-                    v <- evaluate scope arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGBinding v True) pParams))
+                    v <- evaluate sc arg;
+                    sc' <- markForcedExpr arg v sc;
+                    seq sc' (cgPure ((,,) fCaps (IM.insert idx (CGBinding v True) pParams) sc'))
                   }
                 }
             };
           D.UnpackParam idx _ _ fieldOrder ->
             case IM.lookup idx paramMap of {
-              Nothing -> cgPure ((,) fCaps pParams);
+              Nothing -> cgPure ((,,) fCaps pParams sc);
               Just arg ->
                 case IM.lookup idx specByIdx of {
                   Just (WW.ParamUnboxedProd _ _ ctor fields) -> do {
-                    fMap <- unpackProdArg scope ctor fields fieldOrder arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGUnboxedProd ctor fMap) pParams))
+                    fMap <- unpackProdArg sc ctor fields fieldOrder arg;
+                    cgPure ((,,) fCaps (IM.insert idx (CGUnboxedProd ctor fMap) pParams) sc)
                   };
                   _ -> do {
-                    v <- evaluate scope arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGBinding v True) pParams))
+                    v <- evaluate sc arg;
+                    sc' <- markForcedExpr arg v sc;
+                    seq sc' (cgPure ((,,) fCaps (IM.insert idx (CGBinding v True) pParams) sc'))
                   }
                 }
             }
         }
     };
-    (,) forcedCaps preparedParams <- L.foldM runStep ((,) M.empty IM.empty) (WW.wsEvalOrder spec);
+    (,,) forcedCaps preparedParams scope' <- L.foldM runStep ((,,) M.empty IM.empty scope) (WW.wsEvalOrder spec);
     capOps <- L.mapM (\capName ->
       case M.lookup O.compareName capName forcedCaps of {
         Just v -> cgPure (pointer v);
         Nothing -> do {
-          b <- lookupName scope capName;
+          b <- lookupName scope' capName;
           v <- bindingOperand b;
           cgPure (pointer v)
         }
@@ -1798,7 +1802,7 @@ module Bootstrap.LLVM.Codegen where {
               Nothing ->
                 case IM.lookup idx paramMap of {
                   Nothing -> failure "LLVM missing WW lazy parameter";
-                  Just arg -> do { v <- thunk scope arg; cgPure [pointer v] }
+                  Just arg -> do { v <- thunk scope' arg; cgPure [pointer v] }
                 }
             };
           WW.ParamBoxedStrict idx _ ->
@@ -1807,7 +1811,7 @@ module Bootstrap.LLVM.Codegen where {
               Nothing ->
                 case IM.lookup idx paramMap of {
                   Nothing -> failure "LLVM missing WW strict parameter";
-                  Just arg -> do { v <- evaluate scope arg; cgPure [pointer v] }
+                  Just arg -> do { v <- evaluate scope' arg; cgPure [pointer v] }
                 }
             };
           WW.ParamUnboxedDouble idx _ ->
@@ -1817,7 +1821,7 @@ module Bootstrap.LLVM.Codegen where {
               Nothing ->
                 case IM.lookup idx paramMap of {
                   Nothing -> failure "LLVM missing WW double parameter";
-                  Just arg -> do { d <- evaluateDouble scope arg; cgPure [floatingArg d] }
+                  Just arg -> do { d <- evaluateDouble scope' arg; cgPure [floatingArg d] }
                 }
             };
           WW.ParamUnboxedProd idx _ ctor fields -> do {
@@ -1826,7 +1830,7 @@ module Bootstrap.LLVM.Codegen where {
               _ ->
                 case IM.lookup idx paramMap of {
                   Nothing -> failure "LLVM missing WW product parameter";
-                  Just arg -> unpackProdArg scope ctor fields [] arg
+                  Just arg -> unpackProdArg scope' ctor fields [] arg
                 }
             };
             emitUnpackedProdOperands fields fMap
@@ -3639,22 +3643,23 @@ module Bootstrap.LLVM.Codegen where {
   prepareJoinArgsTyped :: Map XName CGBinding -> [] String -> [] Int -> [] IR.CoreExpr -> Build ([] String);
   prepareJoinArgsTyped scope paramTypes strictOrder args = do {
     let {
-      evalByType ty arg =
-        if eqString ty "double" then evaluateDouble scope arg
-        else if eqString ty "i64" then do { p <- evaluate scope arg; unboxInt64Ptr p }
-        else evaluate scope arg
+      evalByType sc ty arg =
+        if eqString ty "double" then do { d <- evaluateDouble sc arg; cgPure ((,) d sc) }
+        else if eqString ty "i64" then do { p <- evaluate sc arg; sc' <- markForcedExpr arg p sc; u <- unboxInt64Ptr p; cgPure ((,) u sc') }
+        else do { v <- evaluate sc arg; sc' <- markForcedExpr arg v sc; cgPure ((,) v sc') }
     };
-    evaluatedMap <- L.foldM
-      (\acc idx ->
+    (,) evaluatedMap scope' <- L.foldM
+      (\((,) acc sc) idx ->
         case L.at idx args of {
           Just arg -> do {
             let { ty = L.fromMaybe "ptr" (L.at idx paramTypes) };
-            v <- evalByType ty arg;
-            cgPure (IM.insert idx v acc)
+            (,) v sc' <- evalByType sc ty arg;
+            let { acc' = IM.insert idx v acc };
+            seq acc' (seq sc' (cgPure ((,) acc' sc')))
           };
-          Nothing -> cgPure acc
+          Nothing -> cgPure ((,) acc sc)
         })
-      IM.empty strictOrder;
+      ((,) IM.empty scope) strictOrder;
     L.mapM
       (\((,) idx arg) ->
         case IM.lookup idx evaluatedMap of {
@@ -3662,8 +3667,8 @@ module Bootstrap.LLVM.Codegen where {
           Nothing ->
             let { ty = L.fromMaybe "ptr" (L.at idx paramTypes) } in
             if eqString ty "double" || eqString ty "i64"
-            then evalByType ty arg
-            else thunk scope arg
+            then do { (,) v _ <- evalByType scope' ty arg; cgPure v }
+            else thunk scope' arg
         })
       (L.zip (L.range 0 (L.length args - 1)) args)
   };
@@ -4271,7 +4276,7 @@ module Bootstrap.LLVM.Codegen where {
         definitionBody code (args2 "ptr %env" "ptr %arg") (do {
           savedScope <- readClosureEnvironment True captures;
           v <- executeIOValCoreVal savedScope act;
-          let { local = M.insert O.compareName x (CGBinding v False) savedScope };
+          let { local = M.insert O.compareName x (CGBinding v (ioActionProducesWhnf state act)) savedScope };
           executeIOValCoreCont Nothing Nothing (\r -> emit ("  ret ptr " ++ r)) local next
         });
         env <- nativeIOEnv scope captures;
@@ -4281,7 +4286,7 @@ module Bootstrap.LLVM.Codegen where {
         definitionBody code (args2 "ptr %env" "ptr %arg") (do {
           savedScope <- readClosureEnvironment True captures;
           v <- executeIOValCoreVal savedScope act;
-          let { local = M.insert O.compareName x (CGBinding v False) savedScope };
+          let { local = M.insert O.compareName x (CGBinding v (ioActionProducesWhnf state act)) savedScope };
           executeIOActionCoreWith Nothing Nothing local next
         });
         env <- nativeIOEnv scope captures;
@@ -4368,7 +4373,7 @@ module Bootstrap.LLVM.Codegen where {
         fs <- gets functions;
         if M.member O.compareName n fs
         then executeIOActionCoreWith tailArity (popPendingDemands pending) scope body
-        else emitDemandedLet pending fs scope n rhs body (executeIOActionCoreWith tailArity)
+        else emitDemandedLetIn True pending fs scope n rhs body (executeIOActionCoreWith tailArity)
       };
       IR.CLetRec defs body -> do {
         recursive <- recursiveBindings scope defs body;
@@ -4417,7 +4422,7 @@ module Bootstrap.LLVM.Codegen where {
                 if Core.isDirectIOActionWith ioModes act then do {
                   v <- executeIOValCoreVal scope act;
                   executeIOActionCoreWith tailArity Nothing
-                    (M.insert O.compareName x (CGBinding v (ioActionProducesWhnf act)) scope) next
+                    (M.insert O.compareName x (CGBinding v (ioActionProducesWhnf state act)) scope) next
                 } else do {
                   actVal <- emitIOBindCore scope act x next;
                   emit ("  ret ptr " ++ actVal)
@@ -4624,7 +4629,7 @@ module Bootstrap.LLVM.Codegen where {
         fs <- gets functions;
         if M.member O.compareName n fs
         then executeIOValCoreWith (popPendingDemands pending) scope body
-        else emitDemandedLet pending fs scope n rhs body executeIOValCoreWith
+        else emitDemandedLetIn True pending fs scope n rhs body executeIOValCoreWith
       };
       IR.CLetRec defs body -> do {
         recursive <- recursiveBindings scope defs body;
@@ -4677,7 +4682,7 @@ module Bootstrap.LLVM.Codegen where {
             case contExpr of {
               IR.CLam x _ next -> do {
                 v <- executeIOValCoreWith Nothing scope act;
-                executeIOValCoreWith Nothing (M.insert O.compareName x (CGBinding v (ioActionProducesWhnf act)) scope) next
+                executeIOValCoreWith Nothing (M.insert O.compareName x (CGBinding v (ioActionProducesWhnf state act)) scope) next
               };
               _ -> failure "LLVM unsupported direct IO bind continuation"
             };
@@ -4764,7 +4769,7 @@ module Bootstrap.LLVM.Codegen where {
         fs <- gets functions;
         if M.member O.compareName n fs
         then executeIOValCoreCont tailArity (popPendingDemands pending) cont scope body
-        else emitDemandedLet pending fs scope n rhs body
+        else emitDemandedLetIn True pending fs scope n rhs body
           (\rest sc b -> executeIOValCoreCont tailArity rest cont sc b)
       };
       IR.CLetRec defs body -> do {
@@ -4808,7 +4813,7 @@ module Bootstrap.LLVM.Codegen where {
               IR.CLam x _ next -> do {
                 v <- executeIOValCoreVal scope act;
                 executeIOValCoreCont tailArity Nothing cont
-                  (M.insert O.compareName x (CGBinding v (ioActionProducesWhnf act)) scope) next
+                  (M.insert O.compareName x (CGBinding v (ioActionProducesWhnf state act)) scope) next
               };
               _ -> failure "LLVM unsupported direct IO bind continuation"
             };
@@ -5392,24 +5397,27 @@ module Bootstrap.LLVM.Codegen where {
                      Build ((,) ([] String) ([] String));
   workerArguments scope f args = do {
     let { parameters = M.fromList O.compareName (L.zip (A.parameters f) args) };
-    prepared <- L.foldM (\known name -> do {
-      value <- case M.lookup O.compareName name parameters of {
-        Just argument -> evaluate scope argument;
+    (,) prepared scope' <- L.foldM (\((,) known sc) name -> do {
+      (,) value sc' <- case M.lookup O.compareName name parameters of {
+        Just argument -> do { v <- evaluate sc argument; nextSc <- markForcedExpr argument v sc; cgPure ((,) v nextSc) };
         Nothing -> if L.elem O.eqName name (A.captures f) then do {
-          binding <- lookupName scope name;
-          forceBinding binding
+          binding <- lookupName sc name;
+          v <- forceBinding binding;
+          nextSc <- markForcedScope name v sc;
+          cgPure ((,) v nextSc)
         } else failure "LLVM invalid worker demand prefix"
       };
-      cgPure (M.insert O.compareName name value known)
-    }) M.empty (A.entryOrder f);
+      let { known' = M.insert O.compareName name value known };
+      seq known' (seq sc' (cgPure ((,) known' sc')))
+    }) ((,) M.empty scope) (A.entryOrder f);
     captured <- L.mapM (\name -> case M.lookup O.compareName name prepared of {
       Just value -> cgPure value;
-      Nothing -> do { binding <- lookupName scope name; bindingOperand binding }
+      Nothing -> do { binding <- lookupName scope' name; bindingOperand binding }
     }) (A.captures f);
     values <- L.mapM (\binding -> case binding of {
       (,) name argument -> case M.lookup O.compareName name prepared of {
         Just value -> cgPure value;
-        Nothing -> thunk scope argument
+        Nothing -> thunk scope' argument
       }
     }) (L.zip (A.parameters f) args);
     cgPure ((,) captured values)
@@ -5751,6 +5759,15 @@ module Bootstrap.LLVM.Codegen where {
   readyTotal :: Map String ((,) Int Int) -> IntSet -> Map XName CGBinding -> Map String String -> IR.CoreExpr -> Bool;
   readyTotal cs whnf scope known expression =
     O.remainingSize 32 expression >= 0 && readyTotalAt cs whnf scope known 8 expression;
+  readyShiftAmount :: (IR.CoreExpr -> Bool) -> IR.CoreExpr -> Bool;
+  readyShiftAmount child amt = case amt of {
+    IR.CInt k -> k >= 0 && k <= 63;
+    _ -> case O.applications amt of {
+      (,) (IR.CPrim PAndInt) [x, IR.CInt m] -> m >= 0 && m <= 63 && child x;
+      (,) (IR.CPrim PAndInt) [IR.CInt m, x] -> m >= 0 && m <= 63 && child x;
+      _ -> False
+    }
+  };
   readyTotalAt :: Map String ((,) Int Int) -> IntSet -> Map XName CGBinding -> Map String String -> Int -> IR.CoreExpr -> Bool;
   readyTotalAt cs whnf scope known depth expression =
     if depth <= 0 then False
@@ -5768,9 +5785,9 @@ module Bootstrap.LLVM.Codegen where {
       _ -> case O.applications expression of {
         (,) (IR.CPrim PIfThenElse) [cond, yes, no] ->
           O.remainingSize 24 expression >= 0 && child cond && child yes && child no;
-        (,) (IR.CPrim PShiftLInt) [a, IR.CInt k] -> k >= 0 && k <= 63 && child a;
-        (,) (IR.CPrim PShiftRInt) [a, IR.CInt k] -> k >= 0 && k <= 63 && child a;
-        (,) (IR.CPrim PUnsignedShiftRInt) [a, IR.CInt k] -> k >= 0 && k <= 63 && child a;
+        (,) (IR.CPrim PShiftLInt) [a, amt] -> readyShiftAmount child amt && child a;
+        (,) (IR.CPrim PShiftRInt) [a, amt] -> readyShiftAmount child amt && child a;
+        (,) (IR.CPrim PUnsignedShiftRInt) [a, amt] -> readyShiftAmount child amt && child a;
         (,) (IR.CPrim PQuotInt) [a, IR.CInt d] -> d > 0 && N.smallBounds ((,) d d) && child a;
         (,) (IR.CPrim PRemInt) [a, IR.CInt d] -> d > 0 && N.smallBounds ((,) d d) && child a;
         (,) (IR.CPrim primitive) args ->
@@ -5831,14 +5848,18 @@ module Bootstrap.LLVM.Codegen where {
   emitDemandedLet :: forall a. Maybe A.LetDemands -> Map XName A.WorkerFunction ->
     Map XName CGBinding -> XName -> IR.CoreExpr -> IR.CoreExpr ->
     (Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build a) -> Build a;
-  emitDemandedLet pending fs scope binder rhs body continue = do {
+  emitDemandedLet = emitDemandedLetIn False;
+  emitDemandedLetIn :: forall a. Bool -> Maybe A.LetDemands -> Map XName A.WorkerFunction ->
+    Map XName CGBinding -> XName -> IR.CoreExpr -> IR.CoreExpr ->
+    (Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build a) -> Build a;
+  emitDemandedLetIn inIO pending fs scope binder rhs body continue = do {
     state <- get;
     let {
       whnf = staticWhnf state;
       families = constructorFamilies state;
       demands = case pending of {
         Just saved -> saved;
-        Nothing -> A.letBodyDemandsWith whnf families (directWorkerDemands state) fs body
+        Nothing -> (if inIO then A.letBodyDemandsIO else A.letBodyDemandsWith) whnf families (directWorkerDemands state) fs body
       };
       isFactory = case O.applications rhs of {
         (,) (IR.CVar n) args -> case lookupCrateFactory state n of {
@@ -6342,6 +6363,7 @@ module Bootstrap.LLVM.Codegen where {
       _ ->
         do {
           value <- evaluate scope scrutinee;
+          scope' <- markForcedExpr scrutinee value scope;
           labelled <-
             L.mapM
               (\alternative ->
@@ -6362,7 +6384,7 @@ module Bootstrap.LLVM.Codegen where {
               (\alternative ->
                  do {
                    modify (restoreBranchCaches saved);
-                   evaluateAlternative finish scope value mb join alternative
+                   evaluateAlternative finish scope' value mb join alternative
                  })
               labelled;
           if eqString fallback missing
@@ -6534,14 +6556,9 @@ module Bootstrap.LLVM.Codegen where {
       (,) (IR.CPrim PFreezeSTArray) [_] -> True;
       _ -> False
     };
-  ioActionProducesWhnf :: IR.CoreExpr -> Bool;
-  ioActionProducesWhnf action =
-    case O.applications action of {
-      (,) (IR.CPrim p) args ->
-        P.primitiveCode p /= P.primitiveCode PIOReturn &&
-        Core.isDirectIOPrimitive p (L.length args);
-      _ -> False
-    };
+  ioActionProducesWhnf :: Output -> IR.CoreExpr -> Bool;
+  ioActionProducesWhnf state action =
+    Core.ioActionProducesWhnfWith (\c -> case M.lookup compareString c (constructors state) of { Just ((,) _ a) -> Just a; Nothing -> Nothing }) (directIOModes state) (directIOWhnf state) action;
   stateHelper :: Primitive -> Maybe ((,) String ([] Bool));
   stateHelper primitive =
     case primitive of {
@@ -6942,6 +6959,7 @@ module Bootstrap.LLVM.Codegen where {
       _ ->
         do {
           value <- evaluate scope scrutinee;
+          scope' <- markForcedExpr scrutinee value scope;
           labelled <-
             L.mapM
               (\a ->
@@ -6963,7 +6981,7 @@ module Bootstrap.LLVM.Codegen where {
                    do {
                      modify (restoreBranchCaches saved);
                      label name;
-                     local <- caseScope scope value mb pattern body;
+                     local <- caseScope scope' value mb pattern body;
                      finish local body
                    }
                })
@@ -7080,16 +7098,18 @@ module Bootstrap.LLVM.Codegen where {
   invokeDirectWorker scope dw args = do {
     let { sym = directWorkerSymbol dw; arity = directWorkerArity dw; order = directWorkerStrictOrder dw };
     recordDirectWorkerCall sym arity;
-    prepared <- L.foldM (\known idx -> case L.at idx args of {
+    (,) prepared scope' <- L.foldM (\((,) known sc) idx -> case L.at idx args of {
       Nothing -> failure "LLVM invalid direct worker strict index";
       Just argument -> do {
-        value <- evaluate scope argument;
-        cgPure (IM.insert idx value known)
+        value <- evaluate sc argument;
+        sc' <- markForcedExpr argument value sc;
+        let { known' = IM.insert idx value known };
+        seq known' (seq sc' (cgPure ((,) known' sc')))
       }
-    }) IM.empty order;
+    }) ((,) IM.empty scope) order;
     values <- L.mapM (\((,) idx argument) -> case IM.lookup idx prepared of {
       Just value -> cgPure value;
-      Nothing -> thunk scope argument
+      Nothing -> thunk scope' argument
     }) (L.zip (L.range 0 (arity - 1)) args);
     call sym (L.map pointer values)
   };

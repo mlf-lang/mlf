@@ -345,6 +345,7 @@ module Bootstrap.LLVM.Analysis where {
   entryTotalPrimitive p = case p of {
     PAddInt -> True;
     PSubInt -> True;
+    PMulInt -> True;
     PAndInt -> True;
     POrInt -> True;
     PXorInt -> True;
@@ -433,13 +434,17 @@ module Bootstrap.LLVM.Analysis where {
   data LetDemands = LetDemands EntryDemand (Maybe LetDemands);
   letBodyDemands :: Map XName WorkerFunction -> IR.CoreExpr -> LetDemands;
   letBodyDemands = letBodyDemandsWith IS.empty M.empty IM.empty;
+  letBodyDemandsIO :: IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> IR.CoreExpr -> LetDemands;
+  letBodyDemandsIO = letBodyDemandsMode True;
   letBodyDemandsWith :: IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> IR.CoreExpr -> LetDemands;
-  letBodyDemandsWith staticWhnf families direct fs term = case term of {
+  letBodyDemandsWith = letBodyDemandsMode False;
+  letBodyDemandsMode :: Bool -> IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> IR.CoreExpr -> LetDemands;
+  letBodyDemandsMode inIO staticWhnf families direct fs term = case term of {
     IR.CLet binder _ rhs body -> let {
-      rest = letBodyDemandsWith staticWhnf families direct fs body;
+      rest = letBodyDemandsMode inIO staticWhnf families direct fs body;
       entry = case rest of { LetDemands demand _ -> demand }
     } in LetDemands (bindDemand binder (entryDemandWith staticWhnf families direct fs M.empty rhs) entry) (Just rest);
-    _ -> LetDemands (entryDemandWith staticWhnf families direct fs M.empty term) Nothing
+    _ -> LetDemands (entryDemandModeJoinWith inIO staticWhnf families direct fs IM.empty M.empty term) Nothing
   };
   -- Substitute at the first force. A partial RHS cuts off later forces,
   -- and appendDemand removes repeated names shared with either neighbor.
@@ -494,9 +499,12 @@ module Bootstrap.LLVM.Analysis where {
   entryDemandUsingWith staticWhnf families direct fs local expression =
     entryDemandJoinWith staticWhnf families direct fs IM.empty local expression;
   entryDemandJoinWith :: forall d. DemandOperations d => IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> IntMap ([] Int) -> Map XName d -> IR.CoreExpr -> d;
-  entryDemandJoinWith staticWhnf families direct fs joinStrict local expression = case expression of {
+  entryDemandJoinWith = entryDemandModeJoinWith False;
+  entryDemandModeJoinWith :: forall d. DemandOperations d => Bool -> IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> IntMap ([] Int) -> Map XName d -> IR.CoreExpr -> d;
+  entryDemandModeJoinWith inIO staticWhnf families direct fs joinStrict local expression = case expression of {
     IR.CVar name ->
-      if M.member IR.compareXName name fs || IS.member (IR.xNameId name) staticWhnf then plainEntry [] True
+      if inIO then plainEntry [] False
+      else if M.member IR.compareXName name fs || IS.member (IR.xNameId name) staticWhnf then plainEntry [] True
       else case M.lookup IR.compareXName name local of {
         Just demand -> demand;
         Nothing -> plainEntry ((:) name []) True
@@ -511,24 +519,24 @@ module Bootstrap.LLVM.Analysis where {
     IR.CLet name _ rhs body ->
       -- Lazy shared summaries preserve aliases without reanalyzing a closed
       -- RHS at each use or visiting an unused binding.
-      entryDemandJoinWith staticWhnf families direct fs (IM.delete (IR.xNameId name) joinStrict)
+      entryDemandModeJoinWith inIO staticWhnf families direct fs (IM.delete (IR.xNameId name) joinStrict)
         (M.insert IR.compareXName name (shareEntry (entryDemandJoinWith staticWhnf families direct fs IM.empty local rhs)) local) body;
     IR.CLetRec bindings body ->
       let {
         nextJoin = L.foldlStrict (\m ((,,) name _ _) -> IM.delete (IR.xNameId name) m) joinStrict bindings;
         nextLocal = L.foldr (\((,,) name _ _) rest -> M.insert IR.compareXName name (plainEntry [] False) rest) local bindings
-      } in entryDemandJoinWith staticWhnf families direct fs nextJoin nextLocal body;
+      } in entryDemandModeJoinWith inIO staticWhnf families direct fs nextJoin nextLocal body;
     IR.CJoin kind j ps rhs body ->
       let {
         order = if IR.eqJoinKind kind IR.JoinPure then Core.joinStrictOrder (L.map L.snd ps) rhs else [];
         nextJoin = IM.insert (IR.xNameId j) order joinStrict
-      } in barrierEntry (entryDemandJoinWith staticWhnf families direct fs nextJoin local body);
+      } in barrierEntry (entryDemandModeJoinWith inIO staticWhnf families direct fs nextJoin local body);
     IR.CJoinRec kind defs body ->
       let {
         nextJoin = L.foldlStrict (\m ((,,) j ps rhs) ->
           let { order = if IR.eqJoinKind kind IR.JoinPure then Core.joinStrictOrder (L.map L.snd ps) rhs else [] } in
           IM.insert (IR.xNameId j) order m) joinStrict defs
-      } in barrierEntry (entryDemandJoinWith staticWhnf families direct fs nextJoin local body);
+      } in barrierEntry (entryDemandModeJoinWith inIO staticWhnf families direct fs nextJoin local body);
     IR.CJump j args ->
       entryJumpArguments staticWhnf families direct fs local args (IM.findWithDefault [] (IR.xNameId j) joinStrict);
     IR.CCase subject mb _ alternatives ->
@@ -536,7 +544,7 @@ module Bootstrap.LLVM.Analysis where {
         Just ((,) first second) ->
           appendEntry
             (entryDemandJoinWith staticWhnf families direct fs IM.empty local first)
-            (entryDemandJoinWith staticWhnf families direct fs joinStrict local second);
+            (entryDemandModeJoinWith inIO staticWhnf families direct fs joinStrict local second);
         Nothing ->
           case alternatives of {
             [] -> barrierEntry (entryDemandJoinWith staticWhnf families direct fs IM.empty local subject);
@@ -548,7 +556,7 @@ module Bootstrap.LLVM.Analysis where {
                 local1 = case mb of { Nothing -> local; Just n -> M.insert IR.compareXName n (plainEntry [] True) local };
                 local2 = case optional of { Nothing -> local1; Just n -> M.insert IR.compareXName n (plainEntry [] True) local1 }
               } in appendEntry headDemand
-                (entryDemandJoinWith staticWhnf families direct fs join2 local2 body);
+                (entryDemandModeJoinWith inIO staticWhnf families direct fs join2 local2 body);
             _ -> let {
               headDemand = entryDemandJoinWith staticWhnf families direct fs IM.empty local subject;
               join1 = case mb of { Nothing -> joinStrict; Just n -> IM.delete (IR.xNameId n) joinStrict };
@@ -564,13 +572,13 @@ module Bootstrap.LLVM.Analysis where {
                   XDefaultPattern (Just n) -> M.insert IR.compareXName n (plainEntry [] True) local1;
                   XDefaultPattern Nothing -> local1
                 }
-              } in entryDemandJoinWith staticWhnf families direct fs branchJoin branchLocal body
+              } in entryDemandModeJoinWith inIO staticWhnf families direct fs branchJoin branchLocal body
             } in if isExhaustiveCase families alternatives
               then branchEntry headDemand (L.map branchOf alternatives)
               else barrierEntry headDemand
           }
       };
-    IR.CApp _ _ -> entryApplicationJoinWith staticWhnf families direct fs joinStrict local expression;
+    IR.CApp _ _ -> entryApplicationModeJoinWith inIO staticWhnf families direct fs joinStrict local expression;
     IR.CHole _ -> plainEntry [] False
   };
   entryJumpArguments :: forall d. DemandOperations d => IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) ->
@@ -643,20 +651,39 @@ module Bootstrap.LLVM.Analysis where {
   entryApplicationUsingWith staticWhnf families direct fs local expression =
     entryApplicationJoinWith staticWhnf families direct fs IM.empty local expression;
   entryApplicationJoinWith :: forall d. DemandOperations d => IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> IntMap ([] Int) -> Map XName d -> IR.CoreExpr -> d;
-  entryApplicationJoinWith staticWhnf families direct fs joinStrict local expression = case IR.applications expression of {
+  entryApplicationJoinWith = entryApplicationModeJoinWith False;
+  entryApplicationModeJoinWith :: forall d. DemandOperations d => Bool -> IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> IntMap ([] Int) -> Map XName d -> IR.CoreExpr -> d;
+  entryApplicationModeJoinWith inIO staticWhnf families direct fs joinStrict local expression = case IR.applications expression of {
     (,) (IR.CPrim PIfThenElse) ((:) condition ((:) yes ((:) no []))) ->
       branchEntry (entryDemandJoinWith staticWhnf families direct fs IM.empty local condition)
-        [entryDemandJoinWith staticWhnf families direct fs joinStrict local yes,
-         entryDemandJoinWith staticWhnf families direct fs joinStrict local no];
+        [entryDemandModeJoinWith inIO staticWhnf families direct fs joinStrict local yes,
+         entryDemandModeJoinWith inIO staticWhnf families direct fs joinStrict local no];
     (,) (IR.CPrim PSeq) ((:) first ((:) rest [])) ->
       appendEntry (entryDemandJoinWith staticWhnf families direct fs IM.empty local first)
-        (entryDemandJoinWith staticWhnf families direct fs joinStrict local rest);
+        (entryDemandModeJoinWith inIO staticWhnf families direct fs joinStrict local rest);
+    (,) (IR.CPrim PIOBind) ((:) act ((:) (IR.CLam _ _ _) [])) ->
+      if inIO then barrierEntry (entryDemandModeJoinWith True staticWhnf families direct fs IM.empty local act)
+      else plainEntry [] False;
     (,) (IR.CPrim p) arguments ->
       if L.length arguments < P.primitiveArity p then plainEntry [] True
       else if L.length arguments /= P.primitiveArity p then plainEntry [] False
+      else if inIO && L.not (P.primitiveStrict p) then
+        case (,) p arguments of {
+          (,) PReadByteArray ((:) a ((:) i [])) -> barrierEntry (entryArgumentsUsingWith staticWhnf families direct fs local [a, i]);
+          (,) PReadIntArray ((:) a ((:) i [])) -> barrierEntry (entryArgumentsUsingWith staticWhnf families direct fs local [a, i]);
+          (,) PReadDoubleArray ((:) a ((:) i [])) -> barrierEntry (entryArgumentsUsingWith staticWhnf families direct fs local [a, i]);
+          (,) PWriteByteArray ((:) a ((:) i ((:) _ []))) -> barrierEntry (entryArgumentsUsingWith staticWhnf families direct fs local [a, i]);
+          (,) PWriteIntArray ((:) a ((:) i ((:) _ []))) -> barrierEntry (entryArgumentsUsingWith staticWhnf families direct fs local [a, i]);
+          (,) PWriteDoubleArray ((:) a ((:) i ((:) _ []))) -> barrierEntry (entryArgumentsUsingWith staticWhnf families direct fs local [a, i]);
+          (,) PLengthByteArray ((:) a []) -> barrierEntry (entryDemandUsingWith staticWhnf families direct fs local a);
+          (,) PLengthIntArray ((:) a []) -> barrierEntry (entryDemandUsingWith staticWhnf families direct fs local a);
+          (,) PLengthDoubleArray ((:) a []) -> barrierEntry (entryDemandUsingWith staticWhnf families direct fs local a);
+          (,) PByteArrayFromString ((:) a []) -> barrierEntry (entryDemandUsingWith staticWhnf families direct fs local a);
+          _ -> plainEntry [] False
+        }
       else if L.not (P.primitiveStrict p) then plainEntry [] False
       else let { demand = entryArgumentsUsingWith staticWhnf families direct fs local arguments } in
-        if entryTotalPrimitive p then demand else barrierEntry demand;
+        if Core.isSafeTotalPrimApp p arguments then demand else barrierEntry demand;
     (,) (IR.CCon name) arguments -> plainEntry [] True;
     (,) (IR.CVar name) arguments -> case M.lookup IR.compareXName name fs of {
       Just function ->
