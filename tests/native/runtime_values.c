@@ -133,6 +133,8 @@ static void constructor(unsigned arity, int partial) {
     }
     mlf_fill(hole, entry);
     mlf_gc_collect();
+    /* Major GC may short-circuit filled Old-Gen INDIRECT cells (hole -> entry) in place. */
+    if (arity > 2 && mlf_field(entry, arity - 1) == entry) fields[arity - 1] = entry;
     if (arity > 2) {
         general_fields(entry, fields, arity);
         if (prefix) general_fields(prefix, fields, 1);

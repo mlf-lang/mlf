@@ -45,9 +45,11 @@ MLF_NOINLINE MLF_COLD void mlf_rt_verify_tag_deferred(const MlfObj *o) {
 
 static MLF_HOT void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_large);
 static MLF_HOT void old_trace_env_hook(void *env_ptr);
+static MLF_HOT void old_trace_ptr_array_hook(void **cells, size_t count);
 static void old_trace_completion_hook(void *ptr, uint32_t ckind);
 #define MLF_OLDGEN_TRACE_OBJ_FN old_trace_obj_hook
 #define MLF_OLDGEN_TRACE_ENV_FN old_trace_env_hook
+#define MLF_OLDGEN_TRACE_PTR_ARRAY_FN old_trace_ptr_array_hook
 #define MLF_OLDGEN_TRACE_COMPLETION_FN old_trace_completion_hook
 #include "mlf_oldgen.h"
 
@@ -2259,16 +2261,91 @@ static inline void old_mark_val(const MlfValue *v) {
     old_mark_obj_ptr(mlf_untag_const(v));
 }
 
+/* Short-circuit Old-Gen INDIRECT shells in place during Major GC.
+ * Guard: only rewrite *slot when the resolved target is an immediate or a
+ * non-Nursery WHNF value so Major GC never introduces an OldGen->Nursery
+ * pointer (preserving PINNED/TENURED remset and MLF_GC_VERIFY=2 invariants). */
+static MLF_NOINLINE void old_mark_deferred_slot_slow(MlfValue **slot, MlfValue *v) {
+    if (is_nursery_ptr(v)) return;
+    MlfValue *cur = v;
+    for (unsigned hops = 0u; hops < 8u; ++hops) {
+        if (!cur || is_immediate(cur) || is_whnf_fast(cur) || is_nursery_ptr(cur)) break;
+        uintptr_t raw = (uintptr_t)cur;
+        if (raw - old_min_addr >= old_addr_span || old_dir_lookup_inbounds(raw) == OLD_DIR_NONE) break;
+        const MlfObj *o = (const MlfObj *)raw;
+        if (o->tag != INDIRECT) break;
+        MlfValue *next = o->as.indirect;
+        if (!next || next == cur) break;
+        cur = next;
+    }
+    if (cur != v) {
+        if (is_immediate(cur)) {
+            *slot = cur;
+            return;
+        }
+        if (is_whnf_fast(cur) && !is_nursery_ptr(cur)) {
+            *slot = cur;
+            old_mark_obj_ptr((const void *)((uintptr_t)cur & ~(uintptr_t)8u));
+            return;
+        }
+    }
+    old_mark_obj_ptr((const void *)v);
+}
+
+/* Hot slot marker intentionally omits MLF_LIKELY/MLF_UNLIKELY (see old_mark_obj_ptr
+ * comment in mlf_oldgen.h) so Apple Clang 21 does not hot-cold split old_trace_obj_hook,
+ * while always_inline guarantees zero per-field function calls on WHNF slots. */
+#if defined(__GNUC__) || defined(__clang__)
+static inline __attribute__((always_inline)) void old_mark_val_slot(MlfValue **slot) {
+#elif defined(_MSC_VER)
+static __forceinline void old_mark_val_slot(MlfValue **slot) {
+#else
+static inline void old_mark_val_slot(MlfValue **slot) {
+#endif
+    MlfValue *v = *slot;
+    uintptr_t bits = (uintptr_t)v;
+    if ((bits & 15u) == 8u) {
+        old_mark_obj_ptr((const void *)(bits - 8u));
+        return;
+    }
+    if (!bits || (bits & 7u) != 0u) return;
+    old_mark_deferred_slot_slow(slot, v);
+}
+
+static inline void old_mark_env_or_obj_slot(MlfEnv **slot) {
+    MlfEnv *e = *slot;
+    uintptr_t bits = (uintptr_t)e;
+    if (bits && (bits & 15u) == 0u && !is_nursery_ptr(e) &&
+        bits - old_min_addr < old_addr_span && old_dir_lookup_inbounds(bits) != OLD_DIR_NONE) {
+        uint64_t w0 = nursery_read_u64((const void *)bits);
+        if ((int64_t)w0 >= 0 && (Tag)(uint8_t)w0 == INDIRECT) {
+            old_mark_deferred_slot_slow((MlfValue **)slot, (MlfValue *)e);
+            return;
+        }
+    }
+    old_mark_env_or_obj_ptr(e);
+}
+
 static MLF_HOT void old_trace_env_hook(void *env_ptr) {
     MlfEnv *e = (MlfEnv *)env_ptr;
     size_t n = env_count(e);
     for (size_t i = 0; i < n; ++i) {
-        old_mark_val(e->slots[i]);
+        old_mark_val_slot(&e->slots[i]);
+    }
+}
+
+static MLF_HOT void old_trace_ptr_array_hook(void **cells, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        old_mark_val_slot((MlfValue **)&cells[i]);
     }
 }
 
 static MLF_NOINLINE void old_mark_val_outline(const MlfValue *v) {
     old_mark_val(v);
+}
+
+static MLF_NOINLINE void old_mark_val_slot_outline(MlfValue **slot) {
+    old_mark_val_slot(slot);
 }
 
 static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
@@ -2302,7 +2379,7 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
         break;
     case CONSTRUCTOR_WIDE: {
         WideConstructor *wc = (WideConstructor *)v;
-        for (size_t i = 0; i < (size_t)wc->count; ++i) old_mark_val_outline(wc->fields[i]);
+        for (size_t i = 0; i < (size_t)wc->count; ++i) old_mark_val_slot_outline(&wc->fields[i]);
         break;
     }
     case PRIMITIVE:
@@ -2386,12 +2463,12 @@ static MLF_HOT void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_
     (void)known_size;
     (void)is_large;
     MlfObj *v = (MlfObj *)obj_ptr;
-    MlfValue *const *ptrs;
+    MlfValue **ptrs;
     size_t count;
 
     switch (v->tag) {
     case CONSTRUCTOR_PACKED:
-        ptrs = ctor_fields_const(v);
+        ptrs = ctor_fields_ptr(v);
         count = (size_t)v->flags;
         break;
     case APPLICATION:
@@ -2399,8 +2476,9 @@ static MLF_HOT void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_
         count = 2u;
         break;
     case INDIRECT:
-        old_mark_val(v->as.indirect);
-        return;
+        ptrs = &v->as.indirect;
+        count = 1u;
+        break;
     case STRING:
         old_mark_raw_leaf(v->as.string.bytes);
         if (v->as.string.indices && v->as.string.indices != &mlf_ascii_string_indices) {
@@ -2411,13 +2489,13 @@ static MLF_HOT void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_
     case THUNK:
         count = (size_t)v->aux;
         if (count > 0u) {
-            ptrs = compact_slots_const(v);
+            ptrs = compact_slots_ptr(v);
             break;
         }
-        old_mark_env_or_obj_ptr(v->as.closure.env);
+        old_mark_env_or_obj_slot(&v->as.closure.env);
         return;
     case CLOSURE_MULTI:
-        old_mark_env_or_obj_ptr(v->as.closure_multi.env);
+        old_mark_env_or_obj_slot(&v->as.closure_multi.env);
         return;
     case HOLE:
     case INTEGER:
@@ -2431,7 +2509,7 @@ static MLF_HOT void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_
     }
 
     for (size_t i = 0u; i < count; ++i) {
-        old_mark_val(ptrs[i]);
+        old_mark_val_slot(&ptrs[i]);
     }
 }
 
@@ -3362,6 +3440,17 @@ MlfValue *mlf_primitive(int64_t identity) {
 }
 
 static MlfValue *force(MlfValue *entry);
+static inline MlfValue *force_fast(MlfValue *entry) {
+    if (MLF_LIKELY(is_whnf_fast(entry))) return entry;
+    if (entry) {
+        MlfObj *obj = mlf_untag(entry);
+        if (obj->tag == INDIRECT) {
+            MlfValue *next = obj->as.indirect;
+            if (MLF_LIKELY(is_whnf_fast(next))) return next;
+        }
+    }
+    return force(entry);
+}
 static MlfValue *expect_value(MlfValue *entry, Tag tag) {
     MlfValue *result = mlf_force(entry);
     if (is_immediate(result)) {
@@ -4567,7 +4656,7 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case WRITE_ST_ARRAY: return st_closure(st_write_array_code,3u,a,b,c);
     /* Codegen.evaluate promises canonical WHNF for a saturated pure result.
      * The executor itself preserves the laziness of values passed to binds. */
-    case RUN_ST: return force(mlf_execute_st_lazy(a));
+    case RUN_ST: return force_fast(mlf_execute_st_lazy(a));
     case IO_ERROR: case CATCH_IO_ERROR: case IO_ERROR_WITH_STACK:
     case IO_RETURN: case IO_BIND: case ST_TO_IO: case PUT_STR: case PUT_STR_LN: case GET_LINE: case PRINT_INT:
     case NEW_INT_ARRAY: case READ_INT_ARRAY: case LENGTH_INT_ARRAY:
@@ -4629,7 +4718,7 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case READ_DOUBLE: return read_double(a);
     case DOUBLE_TO_BITS: return double_to_bits(a);
     case DOUBLE_FROM_BITS: return double_from_bits(a);
-    case SEQ: (void)force(a); return b;
+    case SEQ: (void)force_fast(a); return b;
     case PANIC: {
         MlfObj *oa = expect(a,STRING);
         fprintf(stderr,"Runtime: ");
@@ -4735,7 +4824,7 @@ static MlfValue *apply_forced(MlfValue *function, MlfValue *argument) {
 }
 
 static MlfValue *apply(MlfValue *function, MlfValue *argument) {
-    return apply_forced(force(function), argument);
+    return apply_forced(force_fast(function), argument);
 }
 
 /* Follow tail applications/indirections iteratively and update every thunk
@@ -4804,18 +4893,6 @@ static MlfValue *force(MlfValue *entry) {
 MlfValue *mlf_force(MlfValue *entry) {
     MlfValue *ready = mlf_peek(entry);
     if (ready) return ready;
-    return force(entry);
-}
-
-static inline MlfValue *force_fast(MlfValue *entry) {
-    if (MLF_LIKELY(is_whnf_fast(entry))) return entry;
-    if (entry) {
-        MlfObj *obj = mlf_untag(entry);
-        if (obj->tag == INDIRECT) {
-            MlfValue *next = obj->as.indirect;
-            if (MLF_LIKELY(is_whnf_fast(next))) return next;
-        }
-    }
     return force(entry);
 }
 

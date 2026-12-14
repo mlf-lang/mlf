@@ -1700,12 +1700,16 @@ static void old_trace_item(uintptr_t item) {
             cells = (void **)(addr + sizeof(OldAuxPrefix));
             count = (size_t)pre->aux;
         }
+#ifdef MLF_OLDGEN_TRACE_PTR_ARRAY_FN
+        MLF_OLDGEN_TRACE_PTR_ARRAY_FN(cells, count);
+#else
         for (size_t i = 0; i < count; ++i) {
             void *v = cells[i];
             if (v && (((uintptr_t)v & 7u) == 0u)) {
                 old_mark_obj_ptr((const void *)((uintptr_t)v & ~(uintptr_t)8u));
             }
         }
+#endif
         break;
     }
     case OLD_SPAN_COMPLETION: {

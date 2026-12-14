@@ -2763,6 +2763,125 @@ static NOINLINE void test28_abi_v10_packed_ctor_16b_compact_busy_and_guards(void
 #endif
 }
 
+/* --- test29: Wave 6 Major GC Old-Gen INDIRECT short-circuiting & PINNED guard --- */
+static MlfValue *t29_ret_const(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    return mlf_env_get(env, 0);
+}
+
+static NOINLINE void t29_setup_in_roots(MlfValue *box) {
+    /* Store inside an Old-Gen ST_ARRAY box (not directly in static g_roots) so
+     * Bartlett conservative root scanning does NOT pin Nursery blocks! */
+    MlfValue *target_whnf = mlf_constructor1(91, mk_small(777));
+    MlfEnv *e1 = mlf_env_new(1); mlf_env_set(e1, 0, target_whnf);
+    MlfValue *th_whnf = mlf_thunk(t29_ret_const, e1);
+
+    MlfEnv *e2 = mlf_env_new(1); mlf_env_set(e2, 0, mk_small(12345));
+    MlfValue *th_imm = mlf_thunk(t29_ret_const, e2);
+
+    MlfEnv *e3a = mlf_env_new(1); mlf_env_set(e3a, 0, target_whnf);
+    MlfValue *th_hop2 = mlf_thunk(t29_ret_const, e3a);
+    MlfEnv *e3b = mlf_env_new(1); mlf_env_set(e3b, 0, th_hop2);
+    MlfValue *th_hop1 = mlf_thunk(t29_ret_const, e3b);
+
+    MlfValue *holder_ctor = mlf_constructor2(92, th_whnf, th_imm);
+    MlfEnv *holder_env = mlf_env_new(2);
+    mlf_env_set(holder_env, 0, th_hop1);
+    mlf_env_set(holder_env, 1, th_imm);
+    MlfValue *holder_arr = mlf_st_new_array(mk_small(2), th_whnf);
+    mlf_st_write_array(holder_arr, mk_small(1), th_imm);
+    MlfValue *holder_cl = mlf_closure(t29_ret_const, (MlfEnv *)th_whnf);
+
+    mlf_st_write_array(box, mk_small(0), target_whnf);
+    mlf_st_write_array(box, mk_small(1), holder_ctor);
+    mlf_st_write_array(box, mk_small(2), mlf_closure(t29_ret_const, holder_env));
+    mlf_st_write_array(box, mk_small(3), holder_arr);
+    mlf_st_write_array(box, mk_small(4), holder_cl);
+    mlf_st_write_array(box, mk_small(5), mlf_constructor1(93, mlf_hole()));
+    /* Keep holder_env reachable via a 1-field ctor? No, mlf_closure(t29_ret_const, holder_env) holds it! */
+    mlf_st_write_array(box, mk_small(6), th_hop1);
+}
+
+static NOINLINE void t29_force_promoted(MlfValue *box) {
+    MlfValue *holder_ctor = mlf_st_read_array(box, mk_small(1));
+    MlfValue *old_th_whnf = mlf_field(holder_ctor, 0);
+    MlfValue *old_th_imm = mlf_field(holder_ctor, 1);
+    MlfValue *old_th_hop1 = mlf_st_read_array(box, mk_small(6));
+    require(rd_small(mlf_field(mlf_force(old_th_whnf), 0)) == 777, "test29 force old_th_whnf");
+    require(rd_small(mlf_force(old_th_imm)) == 12345, "test29 force old_th_imm");
+    require(rd_small(mlf_field(mlf_force(old_th_hop1), 0)) == 777, "test29 force old_th_hop1");
+}
+
+static NOINLINE void t29_clobber_stack(void) {
+    volatile uint64_t pad[96];
+    for (size_t i = 0; i < 96; ++i) pad[i] = 0u;
+}
+
+static NOINLINE int t29_still_in_nursery(MlfValue *box) {
+    if (mlf_nursery_span == 0u) return 0;
+    uintptr_t p0 = (uintptr_t)mlf_st_read_array(box, mk_small(0));
+    uintptr_t p1 = (uintptr_t)mlf_field(mlf_st_read_array(box, mk_small(1)), 0);
+    return (p0 - mlf_nursery_base < mlf_nursery_span) ||
+           (p1 - mlf_nursery_base < mlf_nursery_span);
+}
+
+static void test29_major_gc_oldgen_indirect_short_circuit(void) {
+    MlfValue *box = mlf_st_new_array(mk_small(7), mk_small(0));
+    g_roots[20] = box;
+    t29_setup_in_roots(box);
+    t29_clobber_stack();
+    /* Promote thunks + target + holders + hole cleanly out of Nursery into Old-Gen!
+     * Keep p0/p1 inside a NOINLINE helper so this frame never pins their Nursery block. */
+    for (int tries = 0; tries < 20 && t29_still_in_nursery(box); ++tries) {
+        t29_clobber_stack();
+        churn_nursery(200000);
+    }
+    mlf_gc_collect();
+    /* Force promoted Old-Gen thunks -> converts them into Old-Gen INDIRECT shells. */
+    t29_force_promoted(box);
+    t29_clobber_stack();
+
+    /* Fill promoted Old-Gen HOLE with a fresh Nursery WHNF pinned on this C stack! */
+    MlfValue *pin_holder = mlf_st_read_array(box, mk_small(5));
+    MlfValue *promoted_pin_th = mlf_field(pin_holder, 0);
+    MlfValue *nursery_whnf = mlf_constructor1(94, mk_small(888));
+    mlf_fill(promoted_pin_th, nursery_whnf);
+
+    /* Trigger Major GC: must short-circuit Old-Gen INDIRECTs to WHNF/imm,
+     * and MUST preserve promoted_pin_th pointing to pinned Nursery target cleanly under VERIFY=2! */
+    mlf_gc_collect();
+
+    /* Verify holders were short-circuited in place to WHNF/immediate! */
+    MlfValue *holder_ctor = mlf_st_read_array(box, mk_small(1));
+    MlfValue *f0 = mlf_field(holder_ctor, 0);
+    MlfValue *f1 = mlf_field(holder_ctor, 1);
+    require(((uintptr_t)f0 & 15u) == 8u && rd_small(mlf_field(f0, 0)) == 777,
+            "test29 ctor field 0 short-circuited to WHNF");
+    require(((uintptr_t)f1 & 1u) == 1u && rd_small(f1) == 12345,
+            "test29 ctor field 1 short-circuited to immediate");
+    MlfValue *holder_arr = mlf_st_read_array(box, mk_small(3));
+    MlfValue *af0 = mlf_st_read_array(holder_arr, mk_small(0));
+    MlfValue *af1 = mlf_st_read_array(holder_arr, mk_small(1));
+    require(((uintptr_t)af0 & 15u) == 8u && rd_small(mlf_field(af0, 0)) == 777,
+            "test29 ST_ARRAY slot 0 short-circuited to WHNF");
+    require(((uintptr_t)af1 & 1u) == 1u && rd_small(af1) == 12345,
+            "test29 ST_ARRAY slot 1 short-circuited to immediate");
+    /* 2-hop INDIRECT in ST_ARRAY slot 6 also short-circuited to WHNF! */
+    MlfValue *hop_res = mlf_st_read_array(box, mk_small(6));
+    require(((uintptr_t)hop_res & 15u) == 8u && rd_small(mlf_field(hop_res, 0)) == 777,
+            "test29 2-hop INDIRECT short-circuited to WHNF");
+    /* Standalone MlfEnv inside holder_cl2 still resolves cleanly to 777. */
+    require(rd_small(mlf_field(mlf_force(mlf_apply1(mlf_st_read_array(box, mk_small(2)), mk_small(0))), 0)) == 777,
+            "test29 MlfEnv closure preserved");
+    require(rd_small(mlf_field(mlf_force(mlf_field(pin_holder, 0)), 0)) == 888,
+            "test29 pinned Nursery INDIRECT target preserved safely");
+    /* Exercise apply() / RUN_ST / SEQ force_fast paths too. */
+    require(rd_small(mlf_force(mlf_prim2(54 /* SEQ */, f0, mk_small(99)))) == 99,
+            "test29 SEQ force_fast");
+    g_roots[20] = NULL;
+    mlf_gc_collect();
+}
+
 int main(void) {
     mlf_require_runtime_v10_abi();
     const char *leak_env = getenv("MLF_OLDGEN_LEAK_TEST");
@@ -2805,6 +2924,7 @@ int main(void) {
     test26_gc_fast_paths_wide_env_and_lazy_clear();
     test27_string_fast_paths_swar_concat_pack_and_gc_fallback();
     test28_abi_v10_packed_ctor_16b_compact_busy_and_guards();
+    test29_major_gc_oldgen_indirect_short_circuit();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
