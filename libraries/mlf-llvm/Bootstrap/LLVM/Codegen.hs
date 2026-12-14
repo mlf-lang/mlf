@@ -304,16 +304,21 @@ module Bootstrap.LLVM.Codegen where {
               then ["declare void " ++ clearSlotsIntrinsic ++ "(ptr, i8, i64, i1 immarg)"] else [];
             copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
               then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
+            needsEqString = needs "@mlf.eq.string";
+            needsCompareString = needs "@mlf.compare.string";
+            memcmpDeclaration = if needsEqString || needsCompareString
+              then ["declare i32 @memcmp(ptr, ptr, i64)"] else [];
             needsClosureInline = needs "@mlf.closure.inline" || needs "@mlf.closure.chain";
             needsApplicationInline = needs "@mlf.application.inline" || needs forcedApplicationSymbol;
             needsBump32 = needsClosureInline || needs "@mlf.closure.multi.inline" ||
               needs "@mlf.thunk.inline" || needsApplicationInline;
             needsClosureAllocate = L.any (\w -> needs (closureCaptureHelper w)) (L.range 2 compactClosureWidth);
-            support = L.concat [clearDeclaration, copyDeclaration, S.toList usedDirect, constructorDefinitions needs,
+            support = L.concat [clearDeclaration, copyDeclaration, memcmpDeclaration, S.toList usedDirect, constructorDefinitions needs,
               bump32Definition needsBump32, closureInlineDefinition needsClosureInline,
               closureMultiInlineDefinition (needs "@mlf.closure.multi.inline"),
               thunkInlineDefinition (needs "@mlf.thunk.inline"),
               applicationInlineDefinition needsApplicationInline,
+              eqStringDefinition needsEqString, compareStringDefinition needsCompareString,
               closureAllocationDefinition needsClosureAllocate, closureCaptureDefinitions needs,
               thunkAllocationDefinition, thunkCaptureDefinitions needs, closureChainDefinition needs,
               writeBarrierDefinition, forceDefinition,
@@ -5125,14 +5130,15 @@ module Bootstrap.LLVM.Codegen where {
       } } }
     };
   -- Computing these operations cannot fail on checked, already evaluated
-  -- operands. In particular, neither indexing nor division is admitted here.
-  -- Leave multiplication lazy because large products may be expensive even
-  -- when their operands have already been evaluated.
+  -- operands. In particular, arbitrary indexing, division by non-positive
+  -- divisors, negative shifts, Char validation, and heap-allocating or O(n)
+  -- string primitives are excluded here.
   -- This is not a demand analysis: unknown operands still need a suspension.
   totalReadyPrimitive :: Primitive -> Bool;
   totalReadyPrimitive primitive = case primitive of {
     PAddInt -> True;
     PSubInt -> True;
+    PMulInt -> True;
     PAndInt -> True;
     POrInt -> True;
     PXorInt -> True;
@@ -5142,23 +5148,65 @@ module Bootstrap.LLVM.Codegen where {
     PCountLeadingZerosInt -> True;
     PCountTrailingZerosInt -> True;
     PPopCountInt -> True;
-    -- The readiness check requires the condition and both branches to be
-    -- total; evaluation still enters only the selected branch.
-    PIfThenElse -> True;
     _ -> False
   };
-  readyTotal :: IntSet -> Map XName CGBinding -> Map String String -> IR.CoreExpr -> Bool;
-  readyTotal whnf scope known expression = case expression of {
-    IR.CVar name -> readyName whnf scope known name;
-    IR.CInt _ -> True;
-    IR.CBool _ -> True;
-    _ -> case O.applications expression of {
-      (,) (IR.CPrim primitive) args ->
-        totalReadyPrimitive primitive && L.length args == P.primitiveArity primitive &&
-        L.all (readyTotal whnf scope known) args;
-      _ -> False
-    }
-  };
+  readyStaticConstant :: Map String ((,) Int Int) -> Int -> IR.CoreExpr -> Bool;
+  readyStaticConstant cs depth expression =
+    if depth <= 0 then False
+    else case expression of {
+      IR.CInt n -> N.smallBounds ((,) n n);
+      IR.CBool _ -> True;
+      IR.CString _ -> True;
+      IR.CDouble _ -> True;
+      IR.CCon c -> case M.lookup compareString c cs of {
+        Just ((,) _ 0) -> True;
+        _ -> False
+      };
+      _ -> case O.applications expression of {
+        (,) (IR.CCon c) args -> case M.lookup compareString c cs of {
+          Just ((,) _ arity) ->
+            L.length args == arity && L.all (readyStaticConstant cs (depth - 1)) args;
+          Nothing -> False
+        };
+        _ -> False
+      }
+    };
+  readyTotal :: Map String ((,) Int Int) -> IntSet -> Map XName CGBinding -> Map String String -> IR.CoreExpr -> Bool;
+  readyTotal cs whnf scope known expression =
+    O.remainingSize 32 expression >= 0 && readyTotalAt cs whnf scope known 8 expression;
+  readyTotalAt :: Map String ((,) Int Int) -> IntSet -> Map XName CGBinding -> Map String String -> Int -> IR.CoreExpr -> Bool;
+  readyTotalAt cs whnf scope known depth expression =
+    if depth <= 0 then False
+    else let { child = readyTotalAt cs whnf scope known (depth - 1) } in
+    case expression of {
+      IR.CVar name -> readyName whnf scope known name;
+      IR.CInt _ -> True;
+      IR.CBool _ -> True;
+      IR.CString _ -> True;
+      IR.CDouble _ -> True;
+      IR.CCon c -> case M.lookup compareString c cs of {
+        Just ((,) _ 0) -> True;
+        _ -> False
+      };
+      _ -> case O.applications expression of {
+        (,) (IR.CPrim PIfThenElse) [cond, yes, no] ->
+          O.remainingSize 24 expression >= 0 && child cond && child yes && child no;
+        (,) (IR.CPrim PShiftLInt) [a, IR.CInt k] -> k >= 0 && k <= 63 && child a;
+        (,) (IR.CPrim PShiftRInt) [a, IR.CInt k] -> k >= 0 && k <= 63 && child a;
+        (,) (IR.CPrim PUnsignedShiftRInt) [a, IR.CInt k] -> k >= 0 && k <= 63 && child a;
+        (,) (IR.CPrim PQuotInt) [a, IR.CInt d] -> d > 0 && N.smallBounds ((,) d d) && child a;
+        (,) (IR.CPrim PRemInt) [a, IR.CInt d] -> d > 0 && N.smallBounds ((,) d d) && child a;
+        (,) (IR.CPrim primitive) args ->
+          totalReadyPrimitive primitive && L.length args == P.primitiveArity primitive &&
+          L.all child args;
+        (,) (IR.CCon c) args -> case M.lookup compareString c cs of {
+          Just ((,) _ arity) ->
+            L.length args == arity && L.all (readyStaticConstant cs 4) args;
+          Nothing -> False
+        };
+        _ -> False
+      }
+    };
   readyName :: IntSet -> Map XName CGBinding -> Map String String -> XName -> Bool;
   readyName whnf scope known name =
     if IS.member (O.nameId name) whnf then True
@@ -5209,48 +5257,59 @@ module Bootstrap.LLVM.Codegen where {
         d <- evaluateDouble scope rhs;
         continue rest (M.insert O.compareName binder (CGUnboxedDouble d) scope) body
       } else do {
-        value <- if strict then evaluate scope rhs else thunk scope rhs;
-        let { ready = strict || isStaticConstantOperand value };
+        pair <-
+          if strict
+          then do { v <- evaluate scope rhs; cgPure ((,) v True) }
+          else thunkWithReady scope rhs;
+        let { value = L.fst pair; ready = L.snd pair || isStaticConstantOperand value };
         continue rest (M.insert O.compareName binder (CGBinding value ready) scope) body
       }
     } }
   };
   thunk :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   thunk scope expression =
+    do {
+      pair <- thunkWithReady scope expression;
+      cgPure (L.fst pair)
+    };
+  thunkWithReady :: Map XName CGBinding -> IR.CoreExpr -> Build ((,) String Bool);
+  thunkWithReady scope expression =
     case expression of {
       IR.CVar n ->
         do {
+          state <- get;
           binding <- lookupName scope n;
-          bindingOperand binding
+          val <- bindingOperand binding;
+          cgPure ((,) val (readyName (staticWhnf state) scope (forcedValues state) n))
         };
-      IR.CInt _ -> evaluate scope expression;
-      IR.CDouble _ -> evaluate scope expression;
-      IR.CBool _ -> evaluate scope expression;
-      IR.CString _ -> evaluate scope expression;
-      IR.CPrim _ -> evaluate scope expression;
-      IR.CCon _ -> evaluate scope expression;
-      IR.CLam _ _ _ -> evaluate scope expression;
+      IR.CInt _ -> do { val <- evaluate scope expression; cgPure ((,) val True) };
+      IR.CDouble _ -> do { val <- evaluate scope expression; cgPure ((,) val True) };
+      IR.CBool _ -> do { val <- evaluate scope expression; cgPure ((,) val True) };
+      IR.CString _ -> do { val <- evaluate scope expression; cgPure ((,) val True) };
+      IR.CPrim _ -> do { val <- evaluate scope expression; cgPure ((,) val True) };
+      IR.CCon _ -> do { val <- evaluate scope expression; cgPure ((,) val True) };
+      IR.CLam _ _ _ -> do { val <- evaluate scope expression; cgPure ((,) val True) };
       IR.CHole _ -> failure "LLVM unresolved dictionary evidence";
       _ ->
         case staticStringLiteral expression of {
-          Just text -> staticStringValue text;
+          Just text -> do { val <- staticStringValue text; cgPure ((,) val True) };
           Nothing ->
             case O.applications expression of {
               (,) (IR.CCon c) args ->
                 do {
                   constructor <- lookupConstructor c;
                   if (L.length args == L.snd constructor)
-                  then evaluate scope expression
-                  else suspended scope expression
+                  then do { val <- evaluate scope expression; cgPure ((,) val True) }
+                  else do { val <- suspended scope expression; cgPure ((,) val False) }
                 };
               _ -> do {
                 state <- get;
-                let { known = forcedValues state; whnf = staticWhnf state };
+                let { known = forcedValues state; whnf = staticWhnf state; cs = constructors state };
                 -- Facts are scoped to dominated uses by Build's branch/definition
                 -- boundaries. Reuse only those facts; never force another leaf.
-                if L.not (IR.hasJoin expression) && readyTotal whnf scope known expression
-                then evaluate scope expression
-                else suspended scope expression
+                if readyTotal cs whnf scope known expression && L.not (IR.hasJoin expression)
+                then do { val <- evaluate scope expression; cgPure ((,) val True) }
+                else do { val <- suspended scope expression; cgPure ((,) val False) }
               }
             }
         }
@@ -5890,7 +5949,7 @@ module Bootstrap.LLVM.Codegen where {
                 value <- executeST fuel scope action;
                 case next of {
                   IR.CLam n _ body ->
-                    executeST fuel (M.insert O.compareName n (CGBinding value False) scope) body;
+                    executeST fuel (M.insert O.compareName n (CGBinding value (stActionProducesWhnf action)) scope) body;
                   _ ->
                     do {
                       continuation <- thunk scope next;
@@ -5963,6 +6022,15 @@ module Bootstrap.LLVM.Codegen where {
     do {
       action <- evaluate scope expression;
       call "@mlf_execute_st_lazy" (args1 (pointer action))
+    };
+  stActionProducesWhnf :: IR.CoreExpr -> Bool;
+  stActionProducesWhnf action =
+    case O.applications action of {
+      (,) (IR.CPrim PLengthSTArray) [_] -> True;
+      (,) (IR.CPrim PNewSTArray) [_, _] -> True;
+      (,) (IR.CPrim PWriteSTArray) [_, _, _] -> True;
+      (,) (IR.CPrim PFreezeSTArray) [_] -> True;
+      _ -> False
     };
   stateHelper :: Primitive -> Maybe ((,) String ([] Bool));
   stateHelper primitive =
@@ -6167,7 +6235,7 @@ module Bootstrap.LLVM.Codegen where {
                 IR.CLam n _ body -> do {
                   value <- executeST fuel scope action;
                   executeSTTail arity tailFuel fuel
-                    (M.insert O.compareName n (CGBinding value False) scope)
+                    (M.insert O.compareName n (CGBinding value (stActionProducesWhnf action)) scope)
                     body
                 };
                 _ -> finishST fuel scope expression
@@ -6928,6 +6996,12 @@ module Bootstrap.LLVM.Codegen where {
                  PDivDouble -> doubleOperation p a b;
                  PEqDouble -> doubleOperation p a b;
                  PLtDouble -> doubleOperation p a b;
+                 PEqString -> callPrivateHelper "@mlf.eq.string" (args2 (pointer a) (pointer b));
+                 PCompareString -> do {
+                   value <- callPrivateHelper "@mlf.compare.string" (args2 (pointer a) (pointer b));
+                   recordRange value ((,) (-1) 1);
+                   cgPure value
+                 };
                  PStringCodeAt -> do {
                    value <- stringCodeAtValue a b;
                    -- The checked Unicode helper can fail; every successful
@@ -6941,8 +7015,10 @@ module Bootstrap.LLVM.Codegen where {
                case p of {
                  PConcatStringList -> call "@mlf_concat_string_list" (args1 (pointer a));
                  PPackStringFields -> call "@mlf_pack_string_fields" (args1 (pointer a));
-                 PStringLength -> call "@mlf_string_length" (args1 (pointer a));
-                 PStringUtf8Length -> call "@mlf_string_utf8_length" (args1 (pointer a));
+                 PStringLength -> stringLengthValue a;
+                 PStringUtf8Length -> stringUtf8LengthValue a;
+                 PCharCode -> charCodeFast p a;
+                 PCharFromCode -> charCodeFast p a;
                  PCountLeadingZerosInt -> N.numericBitCount p a;
                  PCountTrailingZerosInt -> N.numericBitCount p a;
                  PPopCountInt -> N.numericBitCount p a;
@@ -6957,6 +7033,49 @@ module Bootstrap.LLVM.Codegen where {
              _ -> primitiveCall p values
            }
     };
+  -- Demand-site ASCII fast path for Char codepoint conversion. Non-ASCII,
+  -- boxed integers, and out-of-range codepoints retain the checked runtime path.
+  charCodeFast :: Primitive -> String -> Build String;
+  charCodeFast p a = do {
+    bits <- result ("ptrtoint ptr " ++ a ++ " to i64");
+    low <- result ("and i64 " ++ bits ++ ", 1");
+    small <- result ("icmp ne i64 " ++ low ++ ", 0");
+    code <- result ("ashr i64 " ++ bits ++ ", 1");
+    ascii <- result ("icmp ule i64 " ++ code ++ ", 127");
+    fast <- result ("and i1 " ++ small ++ ", " ++ ascii);
+    value <- choose "ptr" fast (cgPure a) (primitiveCall p [a]);
+    recordRange value ((,) 0 1114111);
+    cgPure value
+  };
+  -- Demand-site fast path for validated ASCII scalar length. Unvalidated or
+  -- non-ASCII strings retain the checked runtime helper.
+  stringLengthValue :: String -> Build String;
+  stringLengthValue text = do {
+    indices <- loadWhnfAt "ptr" text 24;
+    ascii <- result ("icmp eq ptr " ++ indices ++ ", @mlf_ascii_string_indices");
+    value <- choose "ptr" ascii (do {
+      len <- loadWhnfAt "i64" text 8;
+      smallLen <- result ("icmp ule i64 " ++ len ++ ", 4611686018427387903");
+      choose "ptr" smallLen (N.tagInteger len) (call "@mlf_string_length" (args1 (pointer text)))
+    }) (call "@mlf_string_length" (args1 (pointer text)));
+    recordRange value ((,) 0 4611686018427387903);
+    cgPure value
+  };
+  -- Demand-site fast path for UTF-8 byte length once indices have been validated.
+  -- Unvalidated strings (indices == null) still call the runtime helper to preserve
+  -- UTF-8 validation.
+  stringUtf8LengthValue :: String -> Build String;
+  stringUtf8LengthValue text = do {
+    indices <- loadWhnfAt "ptr" text 24;
+    validated <- result ("icmp ne ptr " ++ indices ++ ", null");
+    value <- choose "ptr" validated (do {
+      len <- loadWhnfAt "i64" text 8;
+      smallLen <- result ("icmp ule i64 " ++ len ++ ", 4611686018427387903");
+      choose "ptr" smallLen (N.tagInteger len) (call "@mlf_string_utf8_length" (args1 (pointer text)))
+    }) (call "@mlf_string_utf8_length" (args1 (pointer text)));
+    recordRange value ((,) 0 4611686018427387903);
+    cgPure value
+  };
   -- Operands have already been evaluated in primitiveApplication's original
   -- order. This is a value-position optimization, not permission to demand a
   -- lazy let or an unexecuted IO action. The checked helper retains every
@@ -7689,6 +7808,97 @@ module Bootstrap.LLVM.Codegen where {
     "slow:",
     "  %allocated = tail call ptr @mlf_application(ptr %fn, ptr %arg)",
     "  ret ptr %allocated",
+    "}"
+  ];
+  eqStringDefinition :: Bool -> [] String;
+  eqStringDefinition needed = if L.not needed then [] else [
+    "define private ptr @mlf.eq.string(ptr %a, ptr %b) noinline {",
+    "entry:",
+    "  %same.ptr = icmp eq ptr %a, %b",
+    "  br i1 %same.ptr, label %ret.true, label %load.len",
+    "load.len:",
+    "  %len.a = load i64, ptr %a, align 8, !tbaa !3",
+    "  %len.b = load i64, ptr %b, align 8, !tbaa !3",
+    "  %eq.len = icmp eq i64 %len.a, %len.b",
+    "  br i1 %eq.len, label %check.empty, label %ret.false",
+    "check.empty:",
+    "  %empty = icmp eq i64 %len.a, 0",
+    "  br i1 %empty, label %ret.true, label %check.first",
+    "check.first:",
+    "  %pa.p = getelementptr inbounds i8, ptr %a, i64 8",
+    "  %pa = load ptr, ptr %pa.p, align 8, !tbaa !3",
+    "  %pb.p = getelementptr inbounds i8, ptr %b, i64 8",
+    "  %pb = load ptr, ptr %pb.p, align 8, !tbaa !3",
+    "  %b0.a = load i8, ptr %pa, align 1",
+    "  %b0.b = load i8, ptr %pb, align 1",
+    "  %eq.b0 = icmp eq i8 %b0.a, %b0.b",
+    "  br i1 %eq.b0, label %check.one, label %ret.false",
+    "check.one:",
+    "  %one = icmp eq i64 %len.a, 1",
+    "  br i1 %one, label %ret.true, label %do.memcmp",
+    "do.memcmp:",
+    "  %rem = sub i64 %len.a, 1",
+    "  %pa1 = getelementptr inbounds i8, ptr %pa, i64 1",
+    "  %pb1 = getelementptr inbounds i8, ptr %pb, i64 1",
+    "  %ord = call i32 @memcmp(ptr %pa1, ptr %pb1, i64 %rem)",
+    "  %eq.m = icmp eq i32 %ord, 0",
+    "  %res = select i1 %eq.m, ptr inttoptr (i64 6 to ptr), ptr inttoptr (i64 2 to ptr)",
+    "  ret ptr %res",
+    "ret.true:",
+    "  ret ptr inttoptr (i64 6 to ptr)",
+    "ret.false:",
+    "  ret ptr inttoptr (i64 2 to ptr)",
+    "}"
+  ];
+  compareStringDefinition :: Bool -> [] String;
+  compareStringDefinition needed = if L.not needed then [] else [
+    "define private ptr @mlf.compare.string(ptr %a, ptr %b) noinline {",
+    "entry:",
+    "  %same.ptr = icmp eq ptr %a, %b",
+    "  br i1 %same.ptr, label %ret.eq, label %load.len",
+    "load.len:",
+    "  %len.a = load i64, ptr %a, align 8, !tbaa !3",
+    "  %len.b = load i64, ptr %b, align 8, !tbaa !3",
+    "  %a.shorter = icmp ult i64 %len.a, %len.b",
+    "  %common = select i1 %a.shorter, i64 %len.a, i64 %len.b",
+    "  %no.bytes = icmp eq i64 %common, 0",
+    "  br i1 %no.bytes, label %by.len, label %check.first",
+    "check.first:",
+    "  %pa.p = getelementptr inbounds i8, ptr %a, i64 8",
+    "  %pa = load ptr, ptr %pa.p, align 8, !tbaa !3",
+    "  %pb.p = getelementptr inbounds i8, ptr %b, i64 8",
+    "  %pb = load ptr, ptr %pb.p, align 8, !tbaa !3",
+    "  %b0.a = load i8, ptr %pa, align 1",
+    "  %b0.b = load i8, ptr %pb, align 1",
+    "  %same.b0 = icmp eq i8 %b0.a, %b0.b",
+    "  br i1 %same.b0, label %check.rest, label %diff.first",
+    "diff.first:",
+    "  %gt0 = icmp ugt i8 %b0.a, %b0.b",
+    "  %r0 = select i1 %gt0, ptr inttoptr (i64 3 to ptr), ptr inttoptr (i64 -1 to ptr)",
+    "  ret ptr %r0",
+    "check.rest:",
+    "  %one = icmp eq i64 %common, 1",
+    "  br i1 %one, label %by.len, label %do.memcmp",
+    "do.memcmp:",
+    "  %rem = sub i64 %common, 1",
+    "  %pa1 = getelementptr inbounds i8, ptr %pa, i64 1",
+    "  %pb1 = getelementptr inbounds i8, ptr %pb, i64 1",
+    "  %ord = call i32 @memcmp(ptr %pa1, ptr %pb1, i64 %rem)",
+    "  %eq.m = icmp eq i32 %ord, 0",
+    "  br i1 %eq.m, label %by.len, label %diff.memcmp",
+    "diff.memcmp:",
+    "  %gtm = icmp sgt i32 %ord, 0",
+    "  %rm = select i1 %gtm, ptr inttoptr (i64 3 to ptr), ptr inttoptr (i64 -1 to ptr)",
+    "  ret ptr %rm",
+    "by.len:",
+    "  %eq.len = icmp eq i64 %len.a, %len.b",
+    "  br i1 %eq.len, label %ret.eq, label %diff.len",
+    "diff.len:",
+    "  %gtl = icmp ugt i64 %len.a, %len.b",
+    "  %rl = select i1 %gtl, ptr inttoptr (i64 3 to ptr), ptr inttoptr (i64 -1 to ptr)",
+    "  ret ptr %rl",
+    "ret.eq:",
+    "  ret ptr inttoptr (i64 1 to ptr)",
     "}"
   ];
   -- Compact multi-capture closure allocator (w = 2..7), ABI v10: 8B packed header

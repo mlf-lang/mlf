@@ -456,16 +456,20 @@ module Bootstrap.LLVM.Demand
                            ImmediateIO -> A.barrierAfter completedCall
                          };
                   Nothing ->
-                    case IM.lookup (IR.xNameId name) direct of {
+                    if M.member IR.compareXName name local
+                    then A.barrierAfter (pureEval local (IR.CVar name))
+                    else case IM.lookup (IR.xNameId name) direct of {
                       Just ((,) arity order) ->
-                        if L.length arguments < arity
-                        then A.EntryDemand [] True
-                        else if L.length arguments /= arity
-                             then A.EntryDemand [] False
+                        if arity <= 0
+                        then A.barrierAfter (pureEval local (IR.CVar name))
+                        else if L.length arguments < arity
+                             then A.EntryDemand [] True
                              else A.barrierAfter
                                (L.foldlStrict
                                   (\acc idx ->
-                                     case L.at idx arguments of {
+                                     if idx < 0 || idx >= arity
+                                     then A.barrierAfter acc
+                                     else case L.at idx arguments of {
                                        Just arg -> A.appendDemand acc (pureEval local arg);
                                        Nothing -> A.barrierAfter acc
                                      })
@@ -670,7 +674,12 @@ module Bootstrap.LLVM.Demand
           indexedFields;
       -- Analyze `body` with fields left unbound in `local` so each field force
       -- appears explicitly in `demandNames armDemand` at its true position.
-      armDemand = orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs M.empty body;
+      direct' =
+        L.foldlStrict
+          (\m opt -> case opt of { Nothing -> m; Just n -> IM.delete (IR.xNameId n) m })
+          direct
+          fields;
+      armDemand = orderedDemandInWithWrappers wrappers ctx staticWhnf families direct' fs M.empty body;
       rawOrder = leadingFieldOrder fieldIdxById (A.demandNames armDemand);
       strictByOrder = IS.fromList rawOrder;
       classifyField ((,) idx opt) =
@@ -1083,8 +1092,9 @@ module Bootstrap.LLVM.Demand
     if L.null (A.parameters f) && Core.isStaticDataCore body
     then Nothing
     else let {
+      direct' = L.foldlStrict (\m p -> IM.delete (IR.xNameId p) m) direct (A.parameters f);
       rawDemand =
-        orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs M.empty body;
+        orderedDemandInWithWrappers wrappers ctx staticWhnf families direct' fs M.empty body;
       restricted = A.restrictWorkerDemand f rawDemand;
       prefix = A.demandNames restricted;
       complete = A.demandComplete restricted;
@@ -1097,7 +1107,7 @@ module Bootstrap.LLVM.Demand
              then Lazy
              else case findDominatingProdCase constructors families pid body of {
                Just (ProdCaseSite ctor fields armBody) ->
-                 case inferProdFieldDemands wrappers ctx staticWhnf families direct fs ctorFacts ctor fields armBody of {
+                 case inferProdFieldDemands wrappers ctx staticWhnf families direct' fs ctorFacts ctor fields armBody of {
                    (,) fieldDemands fieldOrder -> ProdUnpack ctor fieldDemands fieldOrder
                  };
                Nothing -> HeadStrict

@@ -2807,9 +2807,9 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, r
     cons_workers = find_worker_defs(cons_ll, allow_result=True)
     self_rec = [(w, body) for w, body in cons_workers if f'call ptr {w}(' in body or f'call {{ i64, ptr }} {w}(' in body]
 
-    # 1) myLookup compareString + myMember compareString specialize without @mlf_apply2, calling PCompareString (50).
+    # 1) myLookup compareString + myMember compareString specialize without @mlf_apply2, calling inline @mlf.compare.string.
     cmp_str_workers = [w for w, body in self_rec
-                       if '@mlf_prim2(i64 50,' in body and '@mlf_apply2(' not in body]
+                       if '@mlf.compare.string(' in body and '@mlf_apply2(' not in body]
     if not cmp_str_workers:
         raise ValueError(f'hof-cons missing compareString specialized lookup workers: {self_rec}')
     if 'call ptr @mlf_apply1(' in cons_ll or 'call ptr @mlf_apply2(' in cons_ll:
