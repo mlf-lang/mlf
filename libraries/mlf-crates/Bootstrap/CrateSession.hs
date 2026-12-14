@@ -1067,7 +1067,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
             })
         } in
         if L.not (IS.member root identities && L.all closed fresh &&
-          S.validFreshFragment root (G.binder old) fresh (G.nextId current))
+          S.preparedFragmentCheck first root (G.binder old) fresh (G.nextId current))
         then stReturn Nothing
         else case G.kindAt current root of {
           Left _ -> stReturn Nothing;
@@ -1255,7 +1255,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
                     (\parents -> if L.not (IS.null parents) then stReturn Nothing else
                       stBind (readBucket K.Binding root state)
                         (\children -> if L.not (IS.null children &&
-                          S.validFreshFragment root (Just destination) ((:) ((,) root copy) []) (G.nextId current))
+                          S.preparedFragmentCheck first root (Just destination) ((:) ((,) root copy) []) (G.nextId current))
                         then stReturn Nothing else case G.kindAt current target of {
                           Left _ -> stReturn Nothing;
                           Right kind -> case G.kindAt current root of {
@@ -1324,7 +1324,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
       rootAllowed && L.all closed fresh &&
       G.equalMaybeInt (G.binder (G.nodeAt current root)) (Just destination) &&
       G.equalFlag (G.flag (G.nodeAt current root)) Flexible &&
-      S.validFreshFragment root (Just destination) fresh (G.nextId current))
+      S.preparedFragmentCheck first root (Just destination) fresh (G.nextId current))
     then stReturn Nothing
     else stBind (allST (frontierGraftSource first target destination identities solver) frontier)
       (\sourcesOkay -> if L.not sourcesOkay then stReturn Nothing else case G.kindAt current root of {
@@ -1394,7 +1394,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
               Nothing -> stReturn Nothing;
               Just images ->
                 if IM.size images /= L.length fresh ||
-                   L.not (S.validFreshFragment root (Just destination) fresh (G.nextId current))
+                   L.not (S.preparedFragmentCheck first root (Just destination) fresh (G.nextId current))
                 then stReturn Nothing else
                 stBind (allST (frontierGraftSourceShape first target destination identities solver) frontier)
                   (\sourcesOkay -> if L.not sourcesOkay then stReturn Nothing else

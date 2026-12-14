@@ -179,29 +179,31 @@ groupedMergePermissions = do
         let count=fromIntegral (length parents)
             unused=error "merge permission read an unrelated scratch array"
         raised <- Prim.newSTArray count T.Nothing
-        cache <- Prim.newSTArray count T.Nothing
+        cache <- Prim.newSTArray count 0
         forM_ (zip3 [0..] parents permissions) $ \(i,parent,permission) -> do
           Prim.writeSTArray raised i parent
-          Prim.writeSTArray cache i (T.Just permission)
-        let state=Graph.DensePermissions 0 unused unused unused unused unused (Graph.FlatMemo cache)
+          case permission of
+            Nothing -> Prim.writeSTArray cache i 0
+            Just p -> Prim.writeSTArray cache i (Prim.shiftLInt (Graph.packPermissionCode p) 4)
+        let state=Graph.DensePermissions 0 unused unused unused unused (Graph.FlatMemo cache)
             checkClass=if grouped then Graph.denseCheckClassMerges else Graph.denseCheckMerges
         result <- checkClass 0 raised state members
         pure (case result of T.Left err -> Left (H.unpack err); T.Right () -> Right ())
       absent=T.Nothing
       lo=T.Just minBound
       hi=T.Just maxBound
-      skip=error "permission accessed before its group or for a singleton"
+      skip=Nothing
       parents=[lo,absent,hi,absent,lo,T.Just 4,hi,lo]
       members=[0..7]
       compareChecks ps perms ms=check "grouped and pairwise protected merge checks agree"
         (run False ps perms ms) (run True ps perms ms)
   forM_ [0..255::Int] $ \bits -> do
-    let perms=[if testBit bits i then T.Red else [T.Inert,T.Green,T.Orange]!!(i `mod` 3) | i<-[0..7]]
+    let perms=[Just (if testBit bits i then T.Red else [T.Inert,T.Green,T.Orange]!!(i `mod` 3)) | i<-[0..7]]
     compareChecks parents perms members
     compareChecks parents perms (reverse members)
     compareChecks parents perms [0,1,2,3,3,2,1,0]
-  compareChecks parents [T.Green,skip,T.Orange,T.Green,T.Red,skip,T.Green,T.Green] members
-  compareChecks parents (replicate 5 T.Green++[skip,T.Green,T.Orange]) members
+  compareChecks parents [Just T.Green,skip,Just T.Orange,Just T.Green,Just T.Red,skip,Just T.Green,Just T.Green] members
+  compareChecks parents (replicate 5 (Just T.Green)++[skip,Just T.Green,Just T.Orange]) members
   compareChecks (map T.Just [0..7]) (replicate 8 skip) members
 
 denseRaisedAncestors = do
@@ -225,7 +227,7 @@ denseRaisedAncestors = do
         raised <- Prim.newSTArray count T.Nothing
         let unused = error "binder lifting read an unrelated rebinding field"
             state = Graph.DenseRebinding old quotient low (low+count-1) unused unused images
-              unused unused unused tree unused unused unused binders raised
+              unused unused unused tree unused unused binders raised
         forM_ ids $ \n -> do
           Graph.writeDenseInt low images n (image n)
           Graph.writeDense low binders n (parent n)

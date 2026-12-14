@@ -318,6 +318,44 @@ denseValidationTreeChecks = do
       -- Cyclic 4-node graph (only 2 nodes reachable from root 0) whose IntMapBin
       -- root header count is forged down to 2 to match the reachable count.
       forgedCyclic = G.mkGraph (forgeCount 2 (G.nodes cyclicBinding)) IM.empty 4
+      -- Non-Gen type binder (node 1) with 2-hop structural containment of leaf -1
+      -- (via node 2). Because denseKindTree visits signed keys in ascending order,
+      -- -1 is checked while node 1 is still DenseUnvisited, exercising the cold
+      -- denseStructurally success branch rather than the DenseActive shortcut.
+      coldTypeBinderValid = G.mkGraph (IM.fromList
+        [(-1, bot (T.Just 1)),
+         (0, gen 1 T.Nothing),
+         (1, arr 2 2 (T.Just 0)),
+         (2, arr (-1) (-1) (T.Just 1))]) IM.empty 3
+      coldTypeBinderEscaped = G.mkGraph (IM.fromList
+        [(0, gen 1 T.Nothing),
+         (1, arr 2 2 (T.Just 0)),
+         (2, bot (T.Just 1)),
+         (3, bot (T.Just 1))]) IM.empty 4
+      -- Host demand-order controls: dense validation must not force unused Kind
+      -- payloads in GBotK (when caching known Star states) or before missing
+      -- sibling checks in GCon.
+      lazyUnusedKind = G.mkGraph (IM.fromList
+        [(0, gen 1 T.Nothing),
+         (1, G.mkNode (T.GBotK (errorWithoutStackTrace "unused-kind")) (T.Just 0) T.Flexible)]) IM.empty 2
+      lazyGConMissingSibling = G.mkGraph (IM.fromList
+        [(0, gen 1 T.Nothing),
+         (1, G.mkNode (T.GCon "C" [2, 3]) (T.Just 0) T.Flexible),
+         (2, G.mkNode (T.GBotK (errorWithoutStackTrace "unused-kind")) (T.Just 1) T.Flexible)]) IM.empty 4
+      lazyGConLeftToRight = G.mkGraph (IM.fromList
+        [(0, gen 1 T.Nothing),
+         (1, G.mkNode (T.GCon "C" [2, 3]) (T.Just 0) T.Flexible),
+         (2, G.mkNode (T.GBotK (T.KArrow T.Star T.Star)) (T.Just 1) T.Flexible),
+         (3, G.mkNode (T.GBotK (errorWithoutStackTrace "later-kind")) (T.Just 1) T.Flexible)]) IM.empty 4
+      -- Signed dense graph with node ID -1 as both sibling and parent (verifies
+      -- intrusive 0-based slot sentinel -1 never collides with negative node IDs).
+      signedNegOneSiblings = G.mkGraph (IM.fromList
+        [(-3, gen (-2) T.Nothing),
+         (-2, arr (-1) 0 (T.Just (-3))),
+         (-1, arr 1 2 (T.Just (-2))),
+         (0, bot (T.Just (-2))),
+         (1, bot (T.Just (-1))),
+         (2, bot (T.Just (-1)))]) IM.empty 3
   check "graph/dense-bounds-selected-for-signed-dense-graph" (Just (-2, 2))
     (case G.denseBounds signedDense of { T.Just pair -> Just pair; T.Nothing -> Nothing })
   check "graph/dense-zero-roots-precedes-missing-binder"
@@ -331,6 +369,23 @@ denseValidationTreeChecks = do
   check "graph/dense-signed-valid-matches-sparse"
     (diagnostic (G.validateSparse signedDense)) (diagnostic (G.validateGraph signedDense))
   check "graph/dense-signed-valid-succeeds" Nothing (diagnostic (G.validateGraph signedDense))
+  check "graph/dense-signed-neg-one-siblings-succeeds" Nothing (diagnostic (G.validateGraph signedNegOneSiblings))
+  check "graph/dense-cold-type-binder-contained-matches-sparse"
+    (diagnostic (G.validateSparse coldTypeBinderValid)) (diagnostic (G.validateGraph coldTypeBinderValid))
+  check "graph/dense-cold-type-binder-contained-succeeds" Nothing (diagnostic (G.validateGraph coldTypeBinderValid))
+  check "graph/dense-cold-type-binder-escaped-rejected"
+    (diagnostic (G.validateSparse coldTypeBinderEscaped)) (diagnostic (G.validateGraph coldTypeBinderEscaped))
+  check "graph/dense-cold-type-binder-escaped-is-error" True
+    (case G.validateGraph coldTypeBinderEscaped of { T.Left _ -> True; T.Right _ -> False })
+  check "graph/dense-lazy-unused-kind-matches-sparse"
+    (diagnostic (G.validateSparse lazyUnusedKind)) (diagnostic (G.validateGraph lazyUnusedKind))
+  check "graph/dense-lazy-unused-kind-succeeds" Nothing (diagnostic (G.validateGraph lazyUnusedKind))
+  check "graph/dense-lazy-gcon-missing-sibling"
+    (Just "missing graph node 3") (diagnostic (G.validateGraph lazyGConMissingSibling))
+  check "graph/dense-lazy-gcon-left-to-right-matches-sparse"
+    (diagnostic (G.validateSparse lazyGConLeftToRight)) (diagnostic (G.validateGraph lazyGConLeftToRight))
+  check "graph/dense-lazy-gcon-left-to-right"
+    (Just "legacy type constructor has a non-* argument") (diagnostic (G.validateGraph lazyGConLeftToRight))
   check "graph/dense-forged-count-valid-succeeds" Nothing (diagnostic (G.validateGraph forgedValid))
   check "graph/dense-forged-count-cyclic-rejected"
     (Just "cyclic binding tree") (diagnostic (G.validateGraph forgedCyclic))

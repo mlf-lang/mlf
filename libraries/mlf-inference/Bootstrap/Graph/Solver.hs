@@ -1340,20 +1340,26 @@ module Bootstrap.Graph.Solver where {
   -- fragment before admitting it; arbitrary forged Solver values are not a
   -- substitute for prepare, and finish still audits the complete final state.
   freshBottomGraft :: Int -> Int -> Int -> [] ((,) Int Int) -> Solver -> Maybe Solver;
-  freshBottomGraft first originalTarget root frontier solver =
+  freshBottomGraft = freshBottomGraftWith validFreshFragment;
+  freshBottomGraftWith :: (Int -> Maybe Int -> [] ((,) Int Node) -> Int -> Bool) ->
+    Int -> Int -> Int -> [] ((,) Int Int) -> Solver -> Maybe Solver;
+  freshBottomGraftWith fragmentCheck first originalTarget root frontier solver =
     let { current = graph solver; target = G.resolve current originalTarget } in
     if L.not (L.null frontier) || target >= first || root < first || root == target
     then Nothing
     else case IM.lookup target (G.nodes current) of {
       Nothing -> Nothing;
       Just old -> case G.tag old of {
-        GBot -> freshBottomGraftKind first target root old Star solver;
-        GBotK kind -> freshBottomGraftKind first target root old kind solver;
+        GBot -> freshBottomGraftKindWith fragmentCheck first target root old Star solver;
+        GBotK kind -> freshBottomGraftKindWith fragmentCheck first target root old kind solver;
         _ -> Nothing
       }
     };
   freshBottomGraftKind :: Int -> Int -> Int -> Node -> Kind -> Solver -> Maybe Solver;
-  freshBottomGraftKind first target root old kind solver =
+  freshBottomGraftKind = freshBottomGraftKindWith validFreshFragment;
+  freshBottomGraftKindWith :: (Int -> Maybe Int -> [] ((,) Int Node) -> Int -> Bool) ->
+    Int -> Int -> Int -> Node -> Kind -> Solver -> Maybe Solver;
+  freshBottomGraftKindWith fragmentCheck first target root old kind solver =
     let {
       current = graph solver;
       directGen = case G.binder old of {
@@ -1386,7 +1392,7 @@ module Bootstrap.Graph.Solver where {
             })
         } in
         if L.not (IS.member root identities && L.all closed fresh &&
-          validFreshFragment root (G.binder old) fresh (G.nextId current))
+          fragmentCheck root (G.binder old) fresh (G.nextId current))
         then Nothing
         else case G.kindAt current root of {
           Left _ -> Nothing;
@@ -1618,7 +1624,10 @@ module Bootstrap.Graph.Solver where {
   -- fresh frontier proxy. Both equations identify that proxy with the same
   -- original node; no existing structure, permission or binding can change.
   frontierIdentityGraft :: Int -> Int -> Int -> [] ((,) Int Int) -> Solver -> Maybe Solver;
-  frontierIdentityGraft first originalTarget root frontier solver =
+  frontierIdentityGraft = frontierIdentityGraftWith validFreshFragment;
+  frontierIdentityGraftWith :: (Int -> Maybe Int -> [] ((,) Int Node) -> Int -> Bool) ->
+    Int -> Int -> Int -> [] ((,) Int Int) -> Solver -> Maybe Solver;
+  frontierIdentityGraftWith fragmentCheck first originalTarget root frontier solver =
     let { current = graph solver; target = G.resolve current originalTarget } in
     case frontier of {
       (:) ((,) original proxy) [] ->
@@ -1639,7 +1648,7 @@ module Bootstrap.Graph.Solver where {
                        (L.not (G.isBottom (G.tag old)) || G.equalTag (G.tag old) (G.tag copy)) &&
                        IS.null (IM.findWithDefault IS.empty root (structuralParents solver)) &&
                        IS.null (IM.findWithDefault IS.empty root (bindingChildren solver)) &&
-                       validFreshFragment root (Just destination) ((:) ((,) root copy) []) (G.nextId current))
+                       fragmentCheck root (Just destination) ((:) ((,) root copy) []) (G.nextId current))
                   then Nothing
                   else case G.kindAt current target of {
                     Left _ -> Nothing;
@@ -1759,8 +1768,8 @@ module Bootstrap.Graph.Solver where {
     Int -> Int -> Int -> [] ((,) Int Int) -> Solver -> Maybe Solver;
   expansionBottomGraftUsing prepared fragmentCheck first target root frontier solver =
     let { direct =
-      if L.null frontier then freshBottomGraft first target root frontier solver
-      else case frontierIdentityGraft first target root frontier solver of {
+      if L.null frontier then freshBottomGraftWith fragmentCheck first target root frontier solver
+      else case frontierIdentityGraftWith fragmentCheck first target root frontier solver of {
         Just answer -> Just answer;
         -- A copy prepared in this solve derives each proxy's kind from its
         -- source and checks presence of copied binders before installing it.
