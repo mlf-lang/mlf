@@ -27,11 +27,22 @@ import qualified Bootstrap.X.Type as T
 import Tests.Modules (modulePrograms, moduleRejections, ModuleRejection(..), moduleTypings, ModuleTyping(..), assertTypedModuleTarget)
 import Tests.System (withScratch)
 
-separatePrograms :: ([] ( (Quint String PreludeMode ([] ((,) String String)) String String) ))
-separatePrograms = S.append legacySeparatePrograms ((:) (Quint "crate local and dictionary fresh names avoid user globals" ImplicitPrelude []
-  "module Main where\ndata Box = Box Int\nseparateLocal0 = 39\nwantedDictionary0 = 2\nclass Add a where { add : a -> Int }\ninstance Add Int where { add x = x + wantedDictionary0 }\napply x = add x + separateLocal0\npatternValue (Box x) = apply x\nmain = printInt (patternValue (Box 1))\n" "42\n") [])
+mlfSource :: String -> String
+mlfSource source = if O.starts "-- mlf:syntax" source then source else H.append "-- mlf:syntax mlf-haskell-v1\n" source
 
-legacySeparatePrograms = (H.append modulePrograms (H.append ((:) (Quint "inferred overloaded export" ImplicitPrelude ((:) ((,) "Render" (S.unlines ((:) "module Render (Render(..), renderTwice) where" ((:) "class Render a where" ((:) "  render : a -> String" ((:) "instance Render Int where" ((:) "  render = showInt" ((:) "renderTwice x = render x ++ render x" [])))))))) []) "module Main where\nimport Render\nmain = putStrLn (renderTwice 4)\n" "44\n") ((:) (Quint "rank-n constructor field" ImplicitPrelude ((:) ((,) "Poly" "module Poly where\ndata Poly = Poly (forall a. a -> a)\npoly = Poly (\\x -> x)\n") []) "module Main where\nimport Poly\nmain = case poly of\n  Poly f -> do\n    let id = (\\x -> x) (f : forall a. a -> a)\n    printInt (id 42)\n    putStrLn (id \"polymorphic\")\n" "42\npolymorphic\n") ((:) (Quint "class-free bounded annotation rules" NoImplicitPrelude ((:) ((,) "Poly" "module Poly where\ndata Poly = Poly (forall a. a -> a)\npoly = Poly (\\x -> x)\n") []) "module Main where\nimport Poly\nmain = case poly of\n  Poly f -> let id = f : forall a. a -> a in ioBind (printInt (id 42)) (\\ignored -> putStrLn (id \"polymorphic\"))\n" "42\npolymorphic\n") ((:) (Quint "unexported nominal type in inferred signature" ImplicitPrelude ((:) ((,) "Secret" "module Secret (make, reveal) where\ndata Hidden = Hidden Int\nmake = Hidden\nreveal (Hidden x) = x\n") []) "module Main where\nimport Secret\nmain = printInt (reveal (make 42))\n" "42\n") ((:) (Quint "mutually recursive module values" ImplicitPrelude ((:) ((,) "Parity" (S.unlines ((:) "module Parity (even) where" ((:) "even : Int -> Bool" ((:) "even n = if n == 0 then true else odd (n-1)" ((:) "odd : Int -> Bool" ((:) "odd n = if n == 0 then false else even (n-1)" []))))))) []) "module Main where\nimport Parity\nmain = printInt (if even 42 then 42 else 0)\n" "42\n") ((:) (Quint "Unicode interface identity" ImplicitPrelude ((:) ((,) "Unicode" "module Unicode (λ) where\nλ = 42\n") []) "module Main where\nimport Unicode\nmain = printInt λ\n" "42\n") ((:) (Quint "nominal global cannot capture local binder" ImplicitPrelude ((:) ((,) "A" "module A where\nx = 41\n") []) "module Main where\nimport A\nf module_65_z_120_ = x + module_65_z_120_\nmain = printInt (f 1)\n" "42\n") []))))))) ((:) (Quint "imported entry binding" ImplicitPrelude ((:) ((,) "Entry" "module Entry (main) where\nmain = printInt 42\n") []) "module Main where\nimport Entry\n" "42\n") [])))
+mlfProgram :: Quint String PreludeMode ([] ((,) String String)) String String -> Quint String PreludeMode ([] ((,) String String)) String String
+mlfProgram (Quint label mode libs input expected) =
+  Quint label mode (S.map (\((,) n s) -> (,) n (mlfSource s)) libs) (mlfSource input) expected
+
+migrateSeparateProgram :: Quint String PreludeMode ([] ((,) String String)) String String -> Quint String PreludeMode ([] ((,) String String)) String String
+migrateSeparateProgram item = case item of
+  Quint label _ _ _ _ -> if eqString label "Unicode interface identity" then item else mlfProgram item
+
+separatePrograms :: ([] ( (Quint String PreludeMode ([] ((,) String String)) String String) ))
+separatePrograms = S.append legacySeparatePrograms ((:) (mlfProgram (Quint "crate local and dictionary fresh names avoid user globals" ImplicitPrelude []
+  "module Main where\ndata Box = Box Int\nseparateLocal0 = 39\nwantedDictionary0 = 2\nclass Add a where { add :: a -> Int }\ninstance Add Int where { add x = x + wantedDictionary0 }\napply x = add x + separateLocal0\npatternValue (Box x) = apply x\nmain = printInt (patternValue (Box 1))\n" "42\n")) [])
+
+legacySeparatePrograms = (H.append modulePrograms (S.map migrateSeparateProgram (H.append ((:) (Quint "inferred overloaded export" ImplicitPrelude ((:) ((,) "Render" (S.unlines ((:) "module Render (Render(..), renderTwice) where" ((:) "class Render a where" ((:) "  render :: a -> String" ((:) "instance Render Int where" ((:) "  render = showInt" ((:) "renderTwice x = render x ++ render x" [])))))))) []) "module Main where\nimport Render\nmain = putStrLn (renderTwice 4)\n" "44\n") ((:) (Quint "rank-n constructor field" ImplicitPrelude ((:) ((,) "Poly" "module Poly where\ndata Poly = Poly (forall a. a -> a)\npoly = Poly (\\x -> x)\n") []) "module Main where\nimport Poly\nmain = case poly of\n  Poly f -> do\n    let id = (\\x -> x) (f :: forall a. a -> a)\n    printInt (id 42)\n    putStrLn (id \"polymorphic\")\n" "42\npolymorphic\n") ((:) (Quint "class-free bounded annotation rules" NoImplicitPrelude ((:) ((,) "Poly" "module Poly where\ndata Poly = Poly (forall a. a -> a)\npoly = Poly (\\x -> x)\n") []) "module Main where\nimport MLF.Primitive\nimport Poly\nmain = case poly of\n  Poly f -> let id = f :: forall a. a -> a in ioBind (printInt (id 42)) (\\ignored -> putStrLn (id \"polymorphic\"))\n" "42\npolymorphic\n") ((:) (Quint "unexported nominal type in inferred signature" ImplicitPrelude ((:) ((,) "Secret" "module Secret (make, reveal) where\ndata Hidden = Hidden Int\nmake = Hidden\nreveal (Hidden x) = x\n") []) "module Main where\nimport Secret\nmain = printInt (reveal (make 42))\n" "42\n") ((:) (Quint "mutually recursive module values" ImplicitPrelude ((:) ((,) "Parity" (S.unlines ((:) "module Parity (even) where" ((:) "even :: Int -> Bool" ((:) "even n = if n == 0 then True else odd (n-1)" ((:) "odd :: Int -> Bool" ((:) "odd n = if n == 0 then False else even (n-1)" []))))))) []) "module Main where\nimport Parity\nmain = printInt (if even 42 then 42 else 0)\n" "42\n") ((:) (Quint "Unicode interface identity" ImplicitPrelude ((:) ((,) "Unicode" "module Unicode (λ) where\nλ = 42\n") []) "module Main where\nimport Unicode\nmain = printInt λ\n" "42\n") ((:) (Quint "nominal global cannot capture local binder" ImplicitPrelude ((:) ((,) "A" "module A where\nx = 41\n") []) "module Main where\nimport A\nf module_65_z_120_ = x + module_65_z_120_\nmain = printInt (f 1)\n" "42\n") []))))))) ((:) (Quint "imported entry binding" ImplicitPrelude ((:) ((,) "Entry" "module Entry (main) where\nmain = printInt 42\n") []) "module Main where\nimport Entry\n" "42\n") []))))
 
 
 fixtureIdentity = "test:crate"
@@ -188,11 +199,11 @@ crateRejection (ModuleRejection name libraries source phase moduleReason) = (,) 
                       (,) "unknown hidden name" "name is not in scope: missing",
                       (,) "export list cannot name missing value" "name is not in scope: missing"]
   let phaseSlotReasons = [(,) "ordinary Unit constructor is not builtin unit"
-                            ((,,) "Inference: " "Main" ": in main: type constructor mismatch: Main.Foo versus ()"),
+                            ((,,) "Inference: " "Main" ": in Main.main: type constructor mismatch: Main.Foo versus ()"),
                           (,) "downstream orphan cannot leak into an import cycle"
-                            ((,,) "Resolution: " "A" ": in A.text: no instance or given constraint for A.Render Int; ambiguous uses need a type annotation"),
+                            ((,,) "Resolution: " "A" ":6:8: no instance or given constraint for A.Render Int; ambiguous uses need a type annotation"),
                           (,) "instance not visible in imported signed definition"
-                            ((,,) "Resolution: " "Bad" ": in Bad.text: no instance or given constraint for Render.Render Int; ambiguous uses need a type annotation"),
+                            ((,,) "Resolution: " "Bad" ":5:8: no instance or given constraint for Render.Render Int; ambiguous uses need a type annotation"),
                           (,) "instance not visible in another instance"
                             ((,,) "Resolution: " "Bad" ": no instance or given constraint for A.Second Int; ambiguous uses need a type annotation")]
   let slotExactReasons = [(,) "distinct imports are ambiguous" ((,) "Main" "ambiguous name x: A.x, B.x"),
@@ -258,7 +269,7 @@ separateCases = S.append
     ((:) ((,) "crate metadata version rejection" (expect "MLFCI-6" (Artifact.decodeInterface "7:MLFCI-9")))
     ((:) ((,) "crate object binding schemes are independently checked" do
       checkedReceipts
-      result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] "module Main where\nmain = printInt 42\n")
+      result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] (mlfSource "module Main where\nimport MLF.Primitive\nmain = printInt 42\n"))
       objects <- A.right H.show result
       object <- closedFixtureObject objects
       let iface = Artifact.objectInterface object
@@ -266,7 +277,7 @@ separateCases = S.append
       let forged = Artifact.CrateObject (setCrateBindings iface (S.map (\((,) n _) -> (,) n (XCon "Bool" [])) (Artifact.crateBindings iface))) fragments
       expect "binding scheme mismatch" (Artifact.linkObjects (replaceFixture forged objects) fixtureIdentity))
     ((:) ((,) "crate datatype metadata is independently reconstructed" do
-      result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] "module Main where\ndata Hidden = Hidden Int\nmain = printInt 42\n")
+      result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] (mlfSource "module Main where\nimport MLF.Primitive\ndata Hidden = Hidden Int\nmain = printInt 42\n"))
       objects <- A.right H.show result
       object <- closedFixtureObject objects
       let iface = Artifact.objectInterface object
@@ -275,7 +286,7 @@ separateCases = S.append
       let forged = Artifact.CrateObject (setCrateLayouts iface []) fragments
       expect "datatype metadata mismatch" (Artifact.linkObjects (replaceFixture forged objects) fixtureIdentity))
     ((:) ((,) "crate unused import parameters retain checked schemes" do
-      result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] "module Main where\na = 41\nb = 42\nmain = printInt b\n")
+      result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] (mlfSource "module Main where\nimport MLF.Primitive\na = 41\nb = 42\nmain = printInt b\n"))
       objects <- A.right H.show result
       object <- closedFixtureObject objects
       let iface = Artifact.objectInterface object
