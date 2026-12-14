@@ -69,7 +69,8 @@ module Bootstrap.IntSet where {
   empty :: IntSet;
   empty = wrap IntSetNil;
   singleton :: Int -> IntSet;
-  singleton key = wrap (tip (P.prefixOf key) (P.bitmapOf key));
+  singleton key = let { prefix = P.prefixOf key; bits = P.bitmapOf key } in
+    seq prefix (seq bits (wrap (tip prefix bits)));
   null :: IntSet -> Bool;
   null (IntSet tree) = case tree of { IntSetNil -> True; _ -> False };
   size :: IntSet -> Int;
@@ -93,7 +94,7 @@ module Bootstrap.IntSet where {
   notMember :: Int -> IntSet -> Bool;
   notMember key tree = L.not (member key tree);
   insertBM :: Int -> Int -> IntSetTree -> IntSetTree;
-  insertBM key bits tree = case tree of {
+  insertBM key bits tree = seq tree (seq key (seq bits (case tree of {
     IntSetNil -> tip key bits;
     IntSetTip count prefix old ->
       if key == prefix then tip key (orInt bits old)
@@ -102,9 +103,12 @@ module Bootstrap.IntSet where {
       if P.nomatch key prefix then link key (tip key bits) prefix tree
       else if P.left key prefix then node prefix (insertBM key bits left) right
       else node prefix left (insertBM key bits right)
-  };
+  })));
   insert :: Int -> IntSet -> IntSet;
-  insert key (IntSet tree) = wrap (insertBM (P.prefixOf key) (P.bitmapOf key) tree);
+  insert key set = seq set (case set of {
+    IntSet tree -> let { prefix = P.prefixOf key; bits = P.bitmapOf key } in
+      seq prefix (seq bits (wrap (insertBM prefix bits tree)))
+  });
   deleteBM :: Int -> Int -> IntSetTree -> IntSetTree;
   deleteBM key bits tree = case tree of {
     IntSetNil -> IntSetNil;
