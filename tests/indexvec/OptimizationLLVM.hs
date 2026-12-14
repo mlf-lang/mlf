@@ -3974,8 +3974,558 @@ wave4b1DirectIOAndSTJoinChecks = do
         ("call ptr @mlf.worker.4300(" `isInfixOf` stWorkerIR &&
          "call ptr @mlf_execute_st_lazy(" `isInfixOf` stWorkerIR)
 
+wave4cChecks :: IO ()
+wave4cChecks = do
+  let intLit = IR.CInt
+      strLit s = IR.CString (H.literal s)
+      lamE p b = IR.CLam p IR.RepPtr b
+      letE n r b = IR.CLet n IR.RepPtr r b
+      letRecE ds b = IR.CLetRec [(n, IR.RepPtr, r) | (n, r) <- ds] b
+      appE = IR.CApp
+      appsE = foldl appE
+      prim p = appsE (IR.CPrim p)
+      seqE a b = prim T.PSeq [a, b]
+      ifE c y n = prim T.PIfThenElse [c, y, n]
+      caseE s alts = IR.CCase s T.Nothing IR.RepPtr alts
+      errE msg = prim T.PPanic [strLit msg]
+      cs =
+        M.fromList
+          H.v_compareString
+          [ (H.literal "Pair", (1, 2)),
+            (H.literal "Box", (2, 1)),
+            (H.literal "Empty", (3, 0))
+          ]
+      extractFn prefix txt =
+        let ls = lines txt
+            go [] = []
+            go (l : rest)
+              | prefix `isInfixOf` l = l : takeWhile (/= "}") rest
+              | otherwise = go rest
+         in unlines (go ls)
+      extractWorker nId txt =
+        let ww = extractFn ("define private ptr @mlf.worker.$w." ++ show nId ++ "(") txt
+         in if null ww then extractFn ("define private ptr @mlf.worker." ++ show nId ++ "(") txt else ww
+      hasThunk txt =
+        "@mlf.thunk.inline" `isInfixOf` txt || "@mlf_thunk" `isInfixOf` txt
+      hasZeroArgJoin term =
+        case term of
+          IR.CJoin IR.JoinPure _ [] _ _ -> True
+          IR.CJoin _ _ _ r b -> hasZeroArgJoin r || hasZeroArgJoin b
+          IR.CJoinRec _ ds b -> any (\(_, _, r) -> hasZeroArgJoin r) ds || hasZeroArgJoin b
+          IR.CLam _ _ b -> hasZeroArgJoin b
+          IR.CLet _ _ r b -> hasZeroArgJoin r || hasZeroArgJoin b
+          IR.CLetRec ds b -> any (\(_, _, r) -> hasZeroArgJoin r) ds || hasZeroArgJoin b
+          IR.CCase s _ _ alts -> hasZeroArgJoin s || any (\(IR.CoreAlt _ b) -> hasZeroArgJoin b) alts
+          IR.CApp f a -> hasZeroArgJoin f || hasZeroArgJoin a
+          _ -> False
+      containsLet nId term =
+        case term of
+          IR.CLet n _ r b -> X.nameId n == nId || containsLet nId r || containsLet nId b
+          IR.CLam _ _ b -> containsLet nId b
+          IR.CLetRec ds b -> any (\(_, _, r) -> containsLet nId r) ds || containsLet nId b
+          IR.CJoin _ _ _ r b -> containsLet nId r || containsLet nId b
+          IR.CJoinRec _ ds b -> any (\(_, _, r) -> containsLet nId r) ds || containsLet nId b
+          IR.CCase s _ _ alts -> containsLet nId s || any (\(IR.CoreAlt _ b) -> containsLet nId b) alts
+          IR.CApp f a -> containsLet nId f || containsLet nId a
+          _ -> False
+
+  -- 1. Wave 4C-1: Prefix-Force-Then-Strict-Let eliminates blocked-order thunk
+  --    while forcing prefix names in exact semantic order before evaluating rhs.
+  let fHelp = name 4400
+      pArg = name 4401
+      fMain = name 4402
+      nArg = name 4403
+      kArg = name 4404
+      xArg = name 4405
+      lBind = name 4406
+      prog4c1 =
+        letE fHelp (lamE pArg (prim T.PQuotInt [IR.CVar pArg, intLit 3])) $
+          letE fMain
+            ( lamE nArg $
+                lamE kArg $
+                  lamE xArg $
+                    letE lBind (appE (IR.CVar fHelp) (IR.CVar xArg)) $
+                      seqE (IR.CVar nArg) $
+                        seqE (IR.CVar kArg) $
+                          seqE (IR.CVar lBind) $
+                            appsE (IR.CCon (H.literal "Pair")) [IR.CVar lBind, IR.CVar nArg]
+            )
+            (appsE (IR.CVar fMain) [intLit 10, intLit 20, intLit 30])
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty prog4c1 of
+    T.Left err -> fail ("Wave 4C-1 prefix-force codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          mainWorker = extractFn "define private ptr @mlf.worker.4402(" ir
+      check "Wave 4C-1 emits @mlf.worker.4402" True (not (null mainWorker))
+      check "Wave 4C-1 eliminates blocked-order thunk for lBind" False (hasThunk mainWorker)
+      check "Wave 4C-1 directly calls @mlf.worker.4400" True ("@mlf.worker.4400(" `isInfixOf` mainWorker)
+
+  -- 1b. Wave 4C-1 Astra D5 Guardrail: CGSlot (recursive hole) in demand prefix
+  --     forces slot cleanly, stores canonical WHNF back to slot, and directly calls fHelp for yBind.
+  let rHole = name 4410
+      yBind = name 4411
+      fSlot = name 4412
+      aSlot = name 4413
+      prog4c1Slot =
+        letE fHelp (lamE pArg (prim T.PQuotInt [IR.CVar pArg, intLit 3])) $
+          letE fSlot
+            ( lamE aSlot $
+                letRecE
+                  ( [(name (60000 + i), intLit i) | i <- [1 .. 129]]
+                      ++ [(rHole, ifE (prim T.PEqInt [IR.CVar aSlot, intLit 0]) (intLit 0) (IR.CVar rHole))]
+                  ) $
+                  letE yBind (appE (IR.CVar fHelp) (IR.CVar aSlot)) $
+                    seqE (IR.CVar rHole) $
+                      seqE (IR.CVar yBind) $
+                        appsE (IR.CCon (H.literal "Pair")) [IR.CVar rHole, IR.CVar yBind]
+            )
+            (appE (IR.CVar fSlot) (intLit 9))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty prog4c1Slot of
+    T.Left err -> fail ("Wave 4C-1 CGSlot prefix-force codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          slotWorker = extractWorker (4412 :: Int) ir
+          trim = dropWhile (== ' ')
+          stripComma s = takeWhile (/= ',') s
+          parseSlotLoad l =
+            case words (trim l) of
+              (v : "=" : "load" : "volatile" : "ptr," : "ptr" : slotTok : _) ->
+                Just (v, stripComma slotTok)
+              _ -> Nothing
+          parseForceCall l =
+            case words (trim l) of
+              (f : "=" : "call" : "ptr" : "@mlf.force(ptr" : argTok : _) ->
+                Just (f, takeWhile (/= ')') argTok)
+              _ -> Nothing
+          parseSlotStore l =
+            case words (trim l) of
+              ("store" : "volatile" : "ptr" : valTok : "ptr" : slotTok : _) ->
+                Just (stripComma valTok, stripComma slotTok)
+              _ -> Nothing
+          hasSameSlotForceStoreThenCall ls =
+            any
+              ( \sub ->
+                  case sub of
+                    (l1 : rest1) ->
+                      case parseSlotLoad l1 of
+                        Just (vReg, slotPtr) ->
+                          let afterForce = dropWhile (\l -> maybe True (\(_, arg) -> arg /= vReg) (parseForceCall l)) rest1
+                           in case afterForce of
+                                (l2 : rest2) ->
+                                  case parseForceCall l2 of
+                                    Just (fReg, argReg)
+                                      | argReg == vReg ->
+                                          let afterStore = dropWhile (\l -> parseSlotStore l /= Just (fReg, slotPtr)) rest2
+                                           in case afterStore of
+                                                (_ : rest3) -> any ("@mlf.worker.4400(" `isInfixOf`) rest3
+                                                [] -> False
+                                    _ -> False
+                                [] -> False
+                        Nothing -> False
+                    [] -> False
+              )
+              (tails ls)
+      check "Wave 4C-1 CGSlot prefix-force pins same slot across volatile load -> @mlf.force -> volatile store -> @mlf.worker.4400" True
+        (hasSameSlotForceStoreThenCall (lines slotWorker))
+
+  -- 1c. Wave 4C-1 Astra D5 Guardrail: first-error order `let b = quotInt u 0 in let a = error "A" in seq a b`
+  --     MUST keep `b` behind barrier (never evaluate quot-by-zero before panic "A").
+  let bErr = name 4415
+      aErr = name 4416
+      fErr = name 4417
+      uErr = name 4418
+      progFirstErr =
+        letE fErr
+          ( lamE uErr $
+              letE bErr (prim T.PQuotInt [IR.CVar uErr, intLit 0]) $
+                letE aErr (errE "A") $
+                  seqE (IR.CVar aErr) (IR.CVar bErr)
+          )
+          (appE (IR.CVar fErr) (intLit 0))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty progFirstErr of
+    T.Left err -> fail ("Wave 4C-1 first-error codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          errWorker = extractWorker (4417 :: Int) ir
+      check "Wave 4C-1 first-error order suspends bErr behind error A barrier" True
+        (hasThunk errWorker && "@mlf_prim1(i64 55," `isInfixOf` errWorker && not ("@mlf_quot_int(" `isInfixOf` errWorker))
+
+  -- 2. Wave 4C-2a: 0-arg pure tail-let contification lifts multi-branch tail let
+  --    to `CJoin JoinPure j []` with CoreLint pass, zero empty PHI, and zero thunk.
+  let fTail = name 4420
+      tagArg = name 4421
+      valArg = name 4422
+      resumeLet = name 4423
+      tailProg =
+        letE fHelp (lamE pArg (prim T.PQuotInt [IR.CVar pArg, intLit 3])) $
+          letE fTail
+            ( lamE tagArg $
+                lamE valArg $
+                  letE resumeLet (appE (IR.CVar fHelp) (IR.CVar valArg)) $
+                    caseE (IR.CVar tagArg)
+                      [ IR.CoreAlt (T.XConstructorPattern (H.literal "Pair") [T.Nothing, T.Nothing]) (IR.CVar resumeLet),
+                        IR.CoreAlt (T.XConstructorPattern (H.literal "Box") [T.Nothing]) (IR.CVar resumeLet),
+                        IR.CoreAlt (T.XConstructorPattern (H.literal "Empty") []) (intLit 0)
+                      ]
+            )
+            (appsE (IR.CVar fTail) [IR.CCon (H.literal "Empty"), intLit 9])
+  case Core.optimizeProgramCore True IS.empty tailProg of
+    T.Left err -> fail ("Wave 4C-2a CoreLint failed: " ++ H.unpack err)
+    T.Right optTail -> do
+      check "Wave 4C-2a lifts multi-branch 0-arg tail let into CJoin JoinPure _ []" True (hasZeroArgJoin optTail)
+      case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty optTail of
+        T.Left err -> fail ("Wave 4C-2a codegen failed: " ++ H.unpack err)
+        T.Right (_, chunks) -> do
+          let ir = unlines (map H.unpack chunks)
+              tailWorker = extractWorker (4420 :: Int) ir
+          check "Wave 4C-2a emits direct join label with zero thunk and zero join-param phi" True
+            ("join." `isInfixOf` tailWorker && not (hasThunk tailWorker) && not ("%jp." `isInfixOf` tailWorker))
+
+  -- 2b. Wave 4C-2a Astra D5 Guardrail: 0-arg CJoin single-use capture avoidance
+  --     `let x = addInt y 1 in case scrut of { Box y -> x; Empty -> 0 }`
+  --     MUST NOT inline `addInt y 1` under shadowed `Box y`!
+  let yOuter = name 4430
+      scrutArg = name 4431
+      xCap = name 4432
+      capProg =
+        lamE yOuter $
+          lamE scrutArg $
+            letE xCap (prim T.PAddInt [IR.CVar yOuter, intLit 1]) $
+              caseE (IR.CVar scrutArg)
+                [ IR.CoreAlt (T.XConstructorPattern (H.literal "Box") [T.Just yOuter]) (IR.CVar xCap),
+                  IR.CoreAlt (T.XConstructorPattern (H.literal "Empty") []) (intLit 0)
+                ]
+  case Core.optimizeProgramCore True IS.empty capProg of
+    T.Left err -> fail ("Wave 4C-2a capture-avoidance CoreLint failed: " ++ H.unpack err)
+    T.Right optCap -> do
+      check "Wave 4C-2a keeps CJoin JoinPure [] rather than capturing shadowed Box y" True (hasZeroArgJoin optCap)
+      check "Wave 4C-2b-i refuses to sink xCap under shadowed Box y" False
+        (case Core.sinkSingleBranchLets True IS.empty capProg of
+          IR.CLam _ _ (IR.CLam _ _ (IR.CCase _ _ _ _)) -> True
+          _ -> False)
+
+  -- 3. Wave 4C-2b-i: Loop-safe single-branch CLet sinking positive + negative guardrails.
+  let cFlag = name 4440
+      cA = name 4441
+      cB = name 4442
+      cCold = name 4443
+      cLamArg = name 4444
+      ifSinkTerm =
+        lamE cFlag $
+          lamE cA $
+            lamE cB $
+              letE cCold (prim T.PAddInt [IR.CVar cA, IR.CVar cB]) $
+                ifE (IR.CVar cFlag) (intLit 1) (IR.CVar cCold)
+      sunkIf = Core.sinkSingleBranchLets True IS.empty ifSinkTerm
+  check "Wave 4C-2b-i sinks single-branch CLet into PIfThenElse else branch" True
+    (case sunkIf of
+      IR.CLam _ _ (IR.CLam _ _ (IR.CLam _ _ (IR.CApp (IR.CApp (IR.CApp (IR.CPrim T.PIfThenElse) _) (IR.CInt 1)) elseArm))) ->
+        containsLet 4443 elseArm
+      _ -> False)
+
+  let lamNoSinkTerm =
+        lamE cA $
+          lamE cB $
+            letE cCold (prim T.PAddInt [IR.CVar cA, IR.CVar cB]) $
+              lamE cLamArg (prim T.PAddInt [IR.CVar cCold, IR.CVar cLamArg])
+      sunkLam = Core.sinkSingleBranchLets True IS.empty lamNoSinkTerm
+  check "Wave 4C-2b-i refuses to sink CLet under CLam (preserves call-by-need sharing)" True
+    (case sunkLam of
+      IR.CLam _ _ (IR.CLam _ _ (IR.CLet n _ _ (IR.CLam _ _ _))) -> X.nameId n == 4443
+      _ -> False)
+
+  let joinNoSinkTerm =
+        lamE cA $
+          lamE cB $
+            letE cCold (prim T.PAddInt [IR.CVar cA, IR.CVar cB]) $
+              IR.CJoin IR.JoinPure (name 4445) [] (IR.CVar cCold) (IR.CJump (name 4445) [])
+      sunkJoin = Core.sinkSingleBranchLets True IS.empty joinNoSinkTerm
+  check "Wave 4C-2b-i refuses to sink CLet into CJoin (micro-check #2)" True
+    (case sunkJoin of
+      IR.CLam _ _ (IR.CLam _ _ (IR.CLet n _ _ (IR.CJoin _ _ _ _ _))) -> X.nameId n == 4443
+      _ -> False)
+
+  -- 3b. Wave 4C-2b-i + 4C-2a M2.5b & #184 Deep CLet Spine O(N) & 8 MiB stack guard (4096 + 32768).
+  let mkDeepLetChain nDepth =
+        let go i acc
+              | i <= 0 = acc
+              | otherwise =
+                  let cur = name (50000 + i)
+                      prev = if i == 1 then intLit 1 else IR.CVar (name (50000 + i - 1))
+                   in go (i - 1) (letE cur (prim T.PAddInt [prev, intLit 1]) acc)
+            leaf =
+              caseE (IR.CVar (name (50000 + nDepth)))
+                [ IR.CoreAlt (T.XConstructorPattern (H.literal "Empty") []) (intLit 0),
+                  IR.CoreAlt (T.XDefaultPattern T.Nothing) (IR.CVar (name (50000 + nDepth)))
+                ]
+         in go nDepth leaf
+      deep4096 = mkDeepLetChain 4096
+      deep32768 = mkDeepLetChain 32768
+      sunkDeep4096 = Core.sinkSingleBranchLets True IS.empty deep4096
+      sunkDeep32768 = Core.sinkSingleBranchLets True IS.empty deep32768
+      contifiedDeep4096 = Core.contifyCore True IR.JoinPure IS.empty sunkDeep4096
+  check "Wave 4C-2b-i handles 4096-deep CLet spine in O(N)/O(1) stack" True
+    (Core.maxCoreIdentity sunkDeep4096 >= 54096)
+  check "Wave 4C-2b-i handles 32768-deep CLet spine in O(N)/O(1) stack" True
+    (Core.maxCoreIdentity sunkDeep32768 >= 82768)
+  check "Wave 4C-2a handles 4096-deep CLet spine cleanly without O(N^2)" True
+    (Core.maxCoreIdentity contifiedDeep4096 >= 54096)
+
+  -- 4. Wave 4C-2b-ii: StrictFields.infer safe local PSeq + recHole/global/L149 guardrails.
+  let boxArities = M.fromList H.v_compareString [(H.literal "Box", 1)]
+      lookupBox m = case M.lookup H.v_compareString (H.literal "Box") m of
+        T.Nothing -> Nothing
+        T.Just xs -> Just xs
+      mkBoxFn = name 4460
+      mkBoxX = name 4461
+      mkBoxTerm =
+        letE mkBoxFn (lamE mkBoxX (seqE (IR.CVar mkBoxX) (appE (IR.CCon (H.literal "Box")) (IR.CVar mkBoxX)))) $
+          appE (IR.CVar mkBoxFn) (intLit 1)
+      mkBoxFacts = Fields.infer boxArities (A.analyze mkBoxTerm) mkBoxTerm
+  check "Wave 4C-2b-ii StrictFields.infer marks local PSeq worker param Box field WHNF"
+    (Just [True])
+    (lookupBox mkBoxFacts)
+
+  let recHoleX = name 4462
+      recHoleTerm = letRecE [(recHoleX, intLit 7)] (seqE (IR.CVar recHoleX) (appE (IR.CCon (H.literal "Box")) (IR.CVar recHoleX)))
+      recHoleFacts = Fields.infer boxArities (A.analyze recHoleTerm) recHoleTerm
+  check "Wave 4C-2b-ii StrictFields.infer keeps recHole PSeq Box field False"
+    (Just [False])
+    (lookupBox recHoleFacts)
+
+  let globalG = name 4463
+      globalTerm = seqE (IR.CVar globalG) (appE (IR.CCon (H.literal "Box")) (IR.CVar globalG))
+      globalFacts = Fields.infer boxArities (A.analyze globalTerm) globalTerm
+  check "Wave 4C-2b-ii StrictFields.infer keeps out-of-scope global PSeq Box field False"
+    (Just [False])
+    (lookupBox globalFacts)
+
+  let l149Flag = name 4464
+      l149P = name 4465
+      l149X = name 4466
+      l149Q = name 4467
+      l149Fn = name 4468
+      l149Term =
+        letE l149Fn
+          ( lamE l149Flag $
+              lamE l149P $
+                ifE (IR.CVar l149Flag)
+                  ( letE l149X (prim T.PQuotInt [IR.CVar l149P, intLit 3]) $
+                      letE l149Q (appE (IR.CCon (H.literal "Box")) (IR.CVar l149X)) $
+                        seqE (IR.CVar l149P) (seqE (IR.CVar l149X) (IR.CVar l149Q))
+                  )
+                  (appE (IR.CCon (H.literal "Box")) (intLit 0))
+          )
+          (appsE (IR.CVar l149Fn) [IR.CBool True, intLit 9])
+      l149Facts = Fields.infer boxArities (A.analyze l149Term) l149Term
+  check "Wave 4C-2b-ii StrictFields.infer L149 tightening keeps blocked-prefix CLet Box field False"
+    (Just [False])
+    (lookupBox l149Facts)
+
+  -- 4b. Wave 4C v2 regressions: inferEvaluated (locals skipped), occursFreeId shadowing,
+  --     intervening CLet sinking/capture-refusal, and checkTailCall0 shadowing/non-tail guard.
+  check "Wave 4C-2b-ii StrictFields.inferEvaluated still marks recHole PSeq Box field True"
+    (Just [True])
+    (lookupBox (Fields.inferEvaluated boxArities (A.analyze recHoleTerm) recHoleTerm))
+  check "Wave 4C-2b-ii StrictFields.inferEvaluated still marks global PSeq Box field True"
+    (Just [True])
+    (lookupBox (Fields.inferEvaluated boxArities (A.analyze globalTerm) globalTerm))
+
+  let shOuter = name 4470
+      shInter = name 4471
+      shScrut = name 4472
+      shSinkPastLet =
+        lamE shScrut $
+          letE shOuter (prim T.PAddInt [IR.CVar shScrut, intLit 1]) $
+            letE shInter (prim T.PAddInt [IR.CVar shScrut, intLit 2]) $
+              caseE (IR.CVar shInter)
+                [ IR.CoreAlt (T.XConstructorPattern (H.literal "Box") [T.Nothing]) (IR.CVar shOuter),
+                  IR.CoreAlt (T.XConstructorPattern (H.literal "Empty") []) (intLit 0)
+                ]
+      sunkPastLet = Core.sinkSingleBranchLets True IS.empty shSinkPastLet
+  check "Wave 4C-2b-i sinks CLet past independent intervening CLet into unique CCase arm" True
+    (case sunkPastLet of
+      IR.CLam _ _ (IR.CLet b _ _ (IR.CCase _ _ _ [IR.CoreAlt _ arm0, _])) ->
+        X.nameId b == 4471 && containsLet 4470 arm0
+      _ -> False)
+
+  let shCapRefuse =
+        lamE shScrut $
+          lamE shInter $
+            letE shOuter (prim T.PAddInt [IR.CVar shInter, intLit 1]) $
+              letE shInter (prim T.PAddInt [IR.CVar shScrut, intLit 2]) $
+                caseE (IR.CVar shScrut)
+                  [ IR.CoreAlt (T.XConstructorPattern (H.literal "Box") [T.Nothing]) (IR.CVar shOuter),
+                    IR.CoreAlt (T.XConstructorPattern (H.literal "Empty") []) (intLit 0)
+                  ]
+      sunkCapRefuse = Core.sinkSingleBranchLets True IS.empty shCapRefuse
+  check "Wave 4C-2b-i refuses to sink CLet past intervening CLet that captures rhs free var" True
+    (case sunkCapRefuse of
+      IR.CLam _ _ (IR.CLam _ _ (IR.CLet n _ _ (IR.CLet b _ _ _))) ->
+        X.nameId n == 4470 && X.nameId b == 4471
+      _ -> False)
+
+  let ctFlag = name 4473
+      ctArg = name 4474
+      ctLet = name 4475
+      ctShadowedNonTail =
+        lamE ctFlag $
+          lamE ctArg $
+            letE ctLet (prim T.PQuotInt [IR.CVar ctArg, intLit 3]) $
+              ifE (IR.CVar ctFlag)
+                (IR.CVar ctLet)
+                (appE (lamE ctLet (prim T.PAddInt [IR.CVar ctLet, intLit 1])) (intLit 9))
+      ctShadowedOpt = Core.contifyCore True IR.JoinPure IS.empty ctShadowedNonTail
+  check "Wave 4C-2a checkTailCall0 respects CLam shadowing and contifies outer 0-arg tail let" True
+    (hasZeroArgJoin ctShadowedOpt)
+
+  let ctEscapes =
+        lamE ctFlag $
+          lamE ctArg $
+            letE ctLet (prim T.PQuotInt [IR.CVar ctArg, intLit 3]) $
+              ifE (IR.CVar ctFlag)
+                (IR.CVar ctLet)
+                (prim T.PAddInt [IR.CVar ctLet, intLit 1])
+      ctEscapesOpt = Core.contifyCore True IR.JoinPure IS.empty ctEscapes
+  check "Wave 4C-2a checkTailCall0 rejects non-tail use in sibling branch" False
+    (hasZeroArgJoin ctEscapesOpt)
+
+  -- 5. Wave 4C v2 Astra Max HOLD Closure Regressions:
+  -- 5a. P0: StrictFields.readyBeforeLet across 4097-instruction outline boundary (0-skip soundness).
+  let p0Xs = [name (fromIntegral (70000 + i)) | i <- [1 .. 9 :: Int]]
+      p0Pad = IR.CLetRec [(name (fromIntegral (71000 + i)), IR.RepPtr, intLit 1) | i <- [1 .. 2500 :: Int]] (intLit 0)
+      p0Y = name 70100
+      p0Z = name 70101
+      p0B = name 70102
+      p0SeqCore a b = IR.mkSeqCore IR.RepPtr a b
+      p0InnerCase =
+        caseE (IR.CVar p0Z)
+          [ IR.CoreAlt
+              (T.XConstructorPattern (H.literal "Box") [T.Just p0B])
+              (ifE (IR.CVar p0B) (intLit 7) (intLit 9))
+          ]
+      p0Seq70 = iterate (p0SeqCore (intLit 0)) p0InnerCase !! 70
+      p0R =
+        letE p0Y (prim T.PEqInt [IR.CVar (name 70001), intLit 1]) $
+          letE p0Z (appE (IR.CCon (H.literal "Box")) (IR.CVar p0Y)) $
+            foldr (\x acc -> p0SeqCore (IR.CVar x) acc) (p0SeqCore (IR.CVar p0Y) p0Seq70) p0Xs
+      p0Outer = foldr (\x acc -> p0SeqCore (IR.CVar x) acc) (p0SeqCore p0Pad p0R) p0Xs
+      p0Prog = foldr (\(i, x) acc -> letE x (intLit (fromIntegral i)) acc) p0Outer (zip [1 :: Int ..] p0Xs)
+  check "Wave 4C P0 StrictFields.infer rejects non-first readyBeforeLet across outline boundary"
+    (Just [False])
+    (lookupBox (Fields.infer boxArities (A.analyze p0Prog) p0Prog))
+  check "Wave 4C P0 StrictFields.inferEvaluated also rejects non-first readyBeforeLet"
+    (Just [False])
+    (lookupBox (Fields.inferEvaluated boxArities (A.analyze p0Prog) p0Prog))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty p0Prog of
+    T.Left err -> fail ("Wave 4C P0 outline-boundary codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          splitFns [] = []
+          splitFns (l : rest)
+            | "define private ptr @mlf.code." `isPrefixOf` l =
+                let (body, after) = span (/= "}") rest
+                 in unlines (l : body) : splitFns after
+            | otherwise = splitFns rest
+          outlinedFns =
+            filter
+              (\fn -> "inttoptr (i64 6 to ptr)" `isInfixOf` fn && "inttoptr (i64 15 to ptr)" `isInfixOf` fn)
+              (splitFns (lines ir))
+          hasForceBetweenLoadAndCmp fn =
+            let ls = lines fn
+                afterCase = dropWhile (not . ("case." `isPrefixOf`)) ls
+                beforeCmp = takeWhile (not . ("icmp eq ptr " `isInfixOf`)) afterCase
+             in any ("load ptr, ptr " `isInfixOf`) beforeCmp && any ("call ptr @mlf.force(" `isInfixOf`) beforeCmp
+      check "Wave 4C P0 outlines R and forces Box field before Bool icmp" True
+        (not (null outlinedFns) && all hasForceBetweenLoadAndCmp outlinedFns)
+
+  -- 5b. Test Hardening: conditional-branch-only-demanded worker param PSeq + bare lambda Fields.infer.
+  let condBoxFn = name 70200
+      condBoxFlag = name 70201
+      condBoxX = name 70202
+      condBoxTerm =
+        letE condBoxFn
+          ( lamE condBoxFlag $
+              lamE condBoxX $
+                ifE (IR.CVar condBoxFlag)
+                  (seqE (IR.CVar condBoxX) (appE (IR.CCon (H.literal "Box")) (IR.CVar condBoxX)))
+                  (appE (IR.CCon (H.literal "Box")) (intLit 0))
+          )
+          (appsE (IR.CVar condBoxFn) [IR.CBool True, intLit 1])
+      bareLamX = name 70203
+      bareLamTerm = lamE bareLamX (seqE (IR.CVar bareLamX) (appE (IR.CCon (H.literal "Box")) (IR.CVar bareLamX)))
+  check "Wave 4C StrictFields.infer marks conditional-branch-only-demanded worker param PSeq Box field True"
+    (Just [True])
+    (lookupBox (Fields.infer boxArities (A.analyze condBoxTerm) condBoxTerm))
+  check "Wave 4C StrictFields.infer marks bare lambda (fs = empty) local PSeq Box field True"
+    (Just [True])
+    (lookupBox (Fields.infer boxArities M.empty bareLamTerm))
+
+  -- 5c. P1 #1: contifyCore avoids forcing body' on deep branchless CLet chains (O(1) stack).
+  let mkBranchlessLets nDepth =
+        let go i acc
+              | i <= 0 = acc
+              | otherwise =
+                  let cur = name (fromIntegral (80000 + i))
+                      prev = if i == 1 then intLit 0 else IR.CVar (name (fromIntegral (80000 + i - 1)))
+                   in go (i - 1) (letE cur (prim T.PAddInt [prev, intLit 1]) acc)
+         in go nDepth (IR.CVar (name (fromIntegral (80000 + nDepth))))
+      branchlessContified = Core.contifyCore True IR.JoinPure IS.empty (mkBranchlessLets (65536 :: Int))
+      isHeadLet (IR.CLet _ _ _ _) = True
+      isHeadLet _ = False
+  check "Wave 4C P1 #1 contifyCore handles 65536 branchless CLets cleanly" True
+    (isHeadLet branchlessContified && Core.maxCoreIdentity branchlessContified >= 145536)
+
+  -- 5d. P1 #2: bounded node budgets refuse oversized sinkSingleBranchLets and 0-arg contifyCore conservatively.
+  let mkBigExpr depth
+        | depth <= 0 = intLit 1
+        | otherwise =
+            let sub = mkBigExpr (depth - 1)
+             in prim T.PAddInt [sub, sub]
+      bigArm = mkBigExpr (11 :: Int) -- 2048+ nodes (> 2048 sink budget)
+      bigFlag = name 70300
+      bigLet = name 70301
+      bigSinkIf =
+        lamE bigFlag $
+          letE bigLet (prim T.PAddInt [IR.CVar bigFlag, intLit 1]) $
+            ifE (IR.CVar bigFlag) (prim T.PAddInt [bigArm, IR.CVar bigLet]) (intLit 0)
+      bigSinkCase =
+        lamE bigFlag $
+          letE bigLet (prim T.PAddInt [IR.CVar bigFlag, intLit 1]) $
+            caseE (IR.CVar bigFlag)
+              [ IR.CoreAlt (T.XConstructorPattern (H.literal "Box") [T.Nothing]) (prim T.PAddInt [bigArm, IR.CVar bigLet]),
+                IR.CoreAlt (T.XConstructorPattern (H.literal "Empty") []) (intLit 0)
+              ]
+      bigContifyArm = mkBigExpr (12 :: Int) -- 4096+ nodes (> 4096 contify budget)
+      bigContifyTerm =
+        lamE bigFlag $
+          letE bigLet (prim T.PQuotInt [IR.CVar bigFlag, intLit 3]) $
+            ifE (IR.CVar bigFlag) bigContifyArm (IR.CVar bigLet)
+      keepsOuterLet term =
+        case term of
+          IR.CLam _ _ (IR.CLet n _ _ _) -> X.nameId n == 70301
+          _ -> False
+  check "Wave 4C P1 #2 sinkSingleBranchLets conservatively refuses oversized PIfThenElse arm" True
+    (keepsOuterLet (Core.sinkSingleBranchLets True IS.empty bigSinkIf))
+  check "Wave 4C P1 #2 sinkSingleBranchLets conservatively refuses oversized CCase arm" True
+    (keepsOuterLet (Core.sinkSingleBranchLets True IS.empty bigSinkCase))
+  check "Wave 4C P1 #2 contifyCore conservatively refuses oversized 0-arg branch" False
+    (hasZeroArgJoin (Core.contifyCore True IR.JoinPure IS.empty bigContifyTerm))
+
+  -- 5e. P1 #3: StrictFields.infer evaluates locals strictly across deep CLam chains.
+  let mkDeepLams nDepth =
+        let p1 = name 90001
+            body = seqE (IR.CVar p1) (appE (IR.CCon (H.literal "Box")) (IR.CVar p1))
+            go i acc
+              | i <= 0 = acc
+              | otherwise = go (i - 1) (lamE (name (fromIntegral (90000 + i))) acc)
+         in go nDepth body
+  check "Wave 4C P1 #3 StrictFields.infer handles 32768 nested CLams without locals thunk blowup"
+    (Just [True])
+    (lookupBox (Fields.infer boxArities M.empty (mkDeepLams (32768 :: Int))))
+
 run :: IO ()
-run = wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

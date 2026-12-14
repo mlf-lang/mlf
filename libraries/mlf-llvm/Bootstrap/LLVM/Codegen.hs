@@ -5795,14 +5795,39 @@ module Bootstrap.LLVM.Codegen where {
       Just (CGUnboxedProd _ _) -> True;
       Just binding -> evaluated binding || M.member compareString (operand binding) known
     };
-  nextDemandIs :: IntSet -> Map XName CGBinding -> Map String String -> XName -> [] XName -> Bool;
-  nextDemandIs whnf scope known binder names = case names of {
-    [] -> False;
-    (:) first rest ->
-      if O.eqName binder first then True
-      else if readyName whnf scope known first then nextDemandIs whnf scope known binder rest
-      else False
-  };
+  -- Find the ordered non-ready local names that must be forced before `binder`
+  -- along the barrier-free demand prefix `entry`. Bounded to 8 names so a single
+  -- let never duplicates long force chains; every name must be in lexical `scope`.
+  demandForcePrefix :: IntSet -> Map XName CGBinding -> Map String String -> XName -> [] XName -> Maybe ([] XName);
+  demandForcePrefix whnf scope known binder names =
+    let {
+      go count revAcc remaining =
+        case remaining of {
+          [] -> Nothing;
+          (:) first rest ->
+            if O.eqName binder first then Just (L.reverse revAcc)
+            else if readyName whnf scope known first then go count revAcc rest
+            else if count >= 8 then Nothing
+            else case M.lookup O.compareName first scope of {
+              Nothing -> Nothing;
+              Just _ -> go (count + 1) ((:) first revAcc) rest
+            }
+        }
+    } in go 0 [] names;
+  forcePrefixInScope :: Map XName CGBinding -> [] XName -> Build (Map XName CGBinding);
+  forcePrefixInScope scope names =
+    case names of {
+      [] -> cgPure scope;
+      (:) p rest ->
+        case M.lookup O.compareName p scope of {
+          Nothing -> forcePrefixInScope scope rest;
+          Just binding -> do {
+            val <- forceBinding binding;
+            scope' <- markForcedScope p val scope;
+            forcePrefixInScope scope' rest
+          }
+        }
+    };
   emitDemandedLet :: forall a. Maybe A.LetDemands -> Map XName A.WorkerFunction ->
     Map XName CGBinding -> XName -> IR.CoreExpr -> IR.CoreExpr ->
     (Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build a) -> Build a;
@@ -5825,21 +5850,32 @@ module Bootstrap.LLVM.Codegen where {
     };
     case demands of { A.LetDemands entry rest -> do {
       known <- gets forcedValues;
-      -- Skip only earlier forces that succeeded on this dominating path.
+      -- Skip only earlier forces that succeeded on this dominating path, or
+      -- force a bounded (<= 8) barrier-free local prefix in exact demand order.
       -- Crate factories only register roots and store unforced thunks; initializing
       -- them in dependency order ensures direct cross-crate workers see ready globals.
-      let { strict = isFactory || nextDemandIs whnf scope known binder (A.demandNames entry) };
-      if strict && L.not isFactory && SH.canUnboxDoubleParam (scalarHints state) True (O.nameId binder)
-      then do {
-        d <- evaluateDouble scope rhs;
-        continue rest (M.insert O.compareName binder (CGUnboxedDouble d) scope) body
-      } else do {
-        pair <-
-          if strict
-          then do { v <- evaluate scope rhs; cgPure ((,) v True) }
-          else thunkWithReady scope rhs;
-        let { value = L.fst pair; ready = L.snd pair || isStaticConstantOperand value };
-        continue rest (M.insert O.compareName binder (CGBinding value ready) scope) body
+      let {
+        prefixOpt =
+          if isFactory then Just []
+          else demandForcePrefix whnf scope known binder (A.demandNames entry)
+      };
+      case prefixOpt of {
+        Just toForce -> do {
+          scope' <- forcePrefixInScope scope toForce;
+          if L.not isFactory && SH.canUnboxDoubleParam (scalarHints state) True (O.nameId binder)
+          then do {
+            d <- evaluateDouble scope' rhs;
+            continue rest (M.insert O.compareName binder (CGUnboxedDouble d) scope') body
+          } else do {
+            v <- evaluate scope' rhs;
+            continue rest (M.insert O.compareName binder (CGBinding v True) scope') body
+          }
+        };
+        Nothing -> do {
+          pair <- thunkWithReady scope rhs;
+          let { value = L.fst pair; ready = L.snd pair || isStaticConstantOperand value };
+          continue rest (M.insert O.compareName binder (CGBinding value ready) scope) body
+        }
       }
     } }
   };
