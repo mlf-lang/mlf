@@ -31,13 +31,14 @@ static MlfValue *counted(MlfEnv *env, MlfValue *argument) {
 }
 
 /* Use the public generated-code layout, independently of the accessors.
- * ABI v9 WHNF pointers carry Bit-3 tag (raw + 8). */
+ * ABI v10 WHNF pointers carry Bit-3 tag (raw + 8), which is fields[0]! */
 static void *base_of(MlfValue *value) {
     return (void *)((uintptr_t)value & ~(uintptr_t)15u);
 }
 
 static unsigned char *fields_of(MlfValue *value) {
-    return (unsigned char *)base_of(value) + 24;
+    unsigned char *base = (unsigned char *)base_of(value);
+    return base + (base[0] == 28u ? 16u : 8u);
 }
 
 static MlfValue *field_at(unsigned char *fields, size_t index) {
@@ -205,8 +206,8 @@ static void check_granules_and_atomic(int expect_no_interior) {
             ctor2_root = mlf_constructor2(13, mlf_integer("1"), leaf);
             MlfValue *a = mlf_constructor_new(17, 4);
             MlfValue *b = mlf_constructor_new(18, 4);
-            put_field(fields_of(a), 0, mlf_integer("24"));
-            put_field(fields_of(b), 1, mlf_integer("32"));
+            put_field(fields_of(a), 2, mlf_integer("24"));
+            put_field(fields_of(b), 3, mlf_integer("32"));
             disp24_root = (unsigned char *)base_of(a) + 24;
             disp32_root = (unsigned char *)base_of(b) + 32;
             a = NULL; b = NULL; leaf = NULL;

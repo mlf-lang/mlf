@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -650,8 +651,32 @@ def resolve_archiver(clang):
     raise RuntimeError("archiver (llvm-ar or ar) not found")
 
 
+def verify_runtime_umbrella_digest():
+    """Verify Package/RuntimeLibs.hs standardUmbrellaSha256 matches runtime/mlf_runtime.c (LF)."""
+    rt_libs_hs = ROOT / "libraries/mlf-package-core/Package/RuntimeLibs.hs"
+    hs_text = rt_libs_hs.read_text(encoding="utf-8")
+    m = re.search(r'standardUmbrellaSha256\s*=\s*"([0-9a-f]{64})"', hs_text)
+    if not m:
+        raise RuntimeError(f"standardUmbrellaSha256 literal not found in {rt_libs_hs}")
+    pinned = m.group(1)
+    raw = RUNTIME_C.read_text(encoding="utf-8").replace("\r\n", "\n")
+    actual = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    if pinned != actual:
+        raise RuntimeError(
+            f"Package/RuntimeLibs.hs standardUmbrellaSha256 drift: pinned={pinned} actual={actual}"
+        )
+    # Negative drift control: mutating the umbrella ABI entry must fail the pinned check.
+    mutated = raw.replace("mlf_require_runtime_v10_abi", "mlf_require_runtime_v9_abi")
+    if mutated == raw:
+        raise RuntimeError("expected mlf_require_runtime_v10_abi in runtime/mlf_runtime.c")
+    mutated_sha = hashlib.sha256(mutated.encode("utf-8")).hexdigest()
+    if mutated_sha == pinned:
+        raise RuntimeError("negative drift control failed: mutated umbrella matched pinned digest")
+    return 2
+
+
 def run_split_archives_case(clang, out_dir, dep_cflags, dep_libs):
-    checks = 0
+    checks = verify_runtime_umbrella_digest()
     archiver = resolve_archiver(clang)
     split_dir = out_dir / "split-archives"
     split_dir.mkdir(parents=True, exist_ok=True)

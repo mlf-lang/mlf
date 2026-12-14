@@ -3257,15 +3257,15 @@ knownConstructorFoldChecks = do
         let ir = unlines (map H.unpack chunks)
             defined symbol = ("define private ptr @" ++ symbol ++ "(") `isInfixOf` ir
             expectedTag
-              | arity == 1 = "{ i32 12, i32 0, i64 31, ptr inttoptr (i64 7 to ptr), i64 0 }, align 16"
-              | arity == 2 = "{ i32 13, i32 0, i64 31, ptr inttoptr (i64 7 to ptr), ptr inttoptr (i64 7 to ptr) }, align 16"
-              | arity > 2  = "{ i32 28, i32 0, i64 31, i64 " ++ show arity ++ ", [" ++ show arity ++ " x ptr]"
+              | arity == 1 = "{ i64 " ++ show (31 * 65536 + 268 :: Int) ++ ", ptr inttoptr (i64 7 to ptr) }, align 16"
+              | arity == 2 = "{ i64 " ++ show (31 * 65536 + 524 :: Int) ++ ", ptr inttoptr (i64 7 to ptr), ptr inttoptr (i64 7 to ptr), i64 0 }, align 16"
+              | arity > 2  = "{ i64 " ++ show (31 * 65536 + arity * 256 + 12 :: Int) ++ ", [" ++ show arity ++ " x ptr]"
               | otherwise  = ""
         check "closed constant constructors emit no dynamic allocator" False (defined "mlf.allocate.constructor")
         check "closed non-nullary constructors emit static .rodata globals" (arity > 0)
           ("= private local_unnamed_addr constant " `isInfixOf` ir && "@mlf.ctor.const." `isInfixOf` ir)
         if arity > 0
-          then check "closed static constructor uses exact ABI v9 tag and align 16" True
+          then check "closed static constructor uses exact ABI v10 header and align 16" True
                  (expectedTag `isInfixOf` ir && "getelementptr inbounds (i8, ptr @mlf.ctor.const." `isInfixOf` ir)
           else pure ()
   let staticTable = M.fromList H.v_compareString [("Box",(31,1)),("Pair",(32,2))]

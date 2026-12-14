@@ -69,7 +69,8 @@ module Bootstrap.LLVM.Codegen where {
   familyDispatch cs names = case L.mapM (\name -> M.lookup compareString name cs) names of {
     Just ((:) first rest) -> let {
       members = (:) first rest;
-      valid entry = L.fst entry >= 0 && L.fst entry < 1152921504606846976 && L.snd entry >= 0;
+      valid entry = L.fst entry >= 0 && L.snd entry >= 0 &&
+        (if L.snd entry == 0 then L.fst entry < 1152921504606846976 else L.fst entry < 140737488355328);
       select plan = L.map (\entry -> (,) (L.fst entry) ((,,) (L.fst first) (L.length members) plan)) members
     } in if L.not (L.all valid members) then [] else case rest of {
       [] -> select SingleCase;
@@ -644,21 +645,29 @@ module Bootstrap.LLVM.Codegen where {
           let {
             row = case fields of {
               [a] ->
+                let { hdr = showInt ((tag * 65536) + 268) } in
                 concatStringList
-                  [symbol, " = private local_unnamed_addr constant { i32, i32, i64, ptr, i64 } { i32 12, i32 0, i64 ",
-                   showInt tag, ", ptr ", a, ", i64 0 }, align 16"];
+                  [symbol, " = private local_unnamed_addr constant { i64, ptr } { i64 ",
+                   hdr, ", ptr ", a, " }, align 16"];
               [a, b] ->
+                let { hdr = showInt ((tag * 65536) + 524) } in
                 concatStringList
-                  [symbol, " = private local_unnamed_addr constant { i32, i32, i64, ptr, ptr } { i32 13, i32 0, i64 ",
-                   showInt tag, ", ptr ", a, ", ptr ", b, " }, align 16"];
+                  [symbol, " = private local_unnamed_addr constant { i64, ptr, ptr, i64 } { i64 ",
+                   hdr, ", ptr ", a, ", ptr ", b, ", i64 0 }, align 16"];
               _ -> let {
                 count = L.length fields;
                 countText = showInt count;
                 elems = L.intercalate ", " (L.map (\field -> "ptr " ++ field) fields)
-              } in concatStringList
-                [symbol, " = private local_unnamed_addr constant { i32, i32, i64, i64, [",
-                 countText, " x ptr] } { i32 28, i32 0, i64 ", showInt tag,
-                 ", i64 ", countText, ", [", countText, " x ptr] [", elems, "] }, align 16"]
+              } in if count <= 255 then
+                let { hdr = showInt ((tag * 65536) + (count * 256) + 12) } in
+                concatStringList
+                  [symbol, " = private local_unnamed_addr constant { i64, [",
+                   countText, " x ptr] } { i64 ", hdr, ", [", countText, " x ptr] [", elems, "] }, align 16"]
+              else
+                let { hdr = showInt ((tag * 65536) + 28) } in
+                concatStringList
+                  [symbol, " = private local_unnamed_addr constant { i64, i64, [",
+                   countText, " x ptr] } { i64 ", hdr, ", i64 ", countText, ", [", countText, " x ptr] [", elems, "] }, align 16"]
             };
             tagged = "getelementptr inbounds (i8, ptr " ++ symbol ++ ", i64 8)"
           };
@@ -1565,7 +1574,7 @@ module Bootstrap.LLVM.Codegen where {
     state <- get;
     (,) _ arity <- lookupConstructor ctor;
     let {
-      baseOffset = if arity <= 2 then 16 else 24;
+      baseOffset = if arity <= 255 then 8 else 16;
       ctorFlags = M.findWithDefault compareString [] ctor (constructorFacts state);
       live = L.filter isLiveProdField fields;
       loadOne acc ((,,) fIdx _ _) = do {
@@ -2346,7 +2355,7 @@ module Bootstrap.LLVM.Codegen where {
   packBoxedIntoCpr retShape val =
     case retShape of {
       WW.ReturnProd2 _ [(,) _ r0] -> do {
-        raw0 <- loadWhnfAt "ptr" val 16;
+        raw0 <- loadWhnfAt "ptr" val 8;
         v0 <- case r0 of {
           IR.RepDouble -> do { f0 <- forceValue raw0; unboxDoublePtr f0 };
           IR.RepInt -> do { f0 <- forceValue raw0; unboxInt64Ptr f0 };
@@ -2355,8 +2364,8 @@ module Bootstrap.LLVM.Codegen where {
         retTyped (Core.coreRepLlvmType r0) v0
       };
       WW.ReturnProd2 _ [(,) _ r0, (,) _ r1] -> do {
-        raw0 <- loadWhnfAt "ptr" val 16;
-        raw1 <- loadWhnfAt "ptr" val 24;
+        raw0 <- loadWhnfAt "ptr" val 8;
+        raw1 <- loadWhnfAt "ptr" val 16;
         v0 <- case r0 of {
           IR.RepDouble -> do { f0 <- forceValue raw0; unboxDoublePtr f0 };
           IR.RepInt -> do { f0 <- forceValue raw0; unboxInt64Ptr f0 };
@@ -2374,8 +2383,8 @@ module Bootstrap.LLVM.Codegen where {
         bits <- result ("ptrtoint ptr " ++ (val ++ " to i64"));
         low <- result ("and i64 " ++ (bits ++ ", 7"));
         isNullary <- result ("icmp eq i64 " ++ (low ++ ", 4"));
-        tag <- choose "i64" isNullary (result ("lshr i64 " ++ (bits ++ ", 3"))) (loadWhnfAt "i64" val 8);
-        payload <- choose "ptr" isNullary (cgPure "null") (loadWhnfAt "ptr" val 16);
+        tag <- choose "i64" isNullary (result ("lshr i64 " ++ (bits ++ ", 3"))) (loadCtorIdentity val);
+        payload <- choose "ptr" isNullary (cgPure "null") (loadWhnfAt "ptr" val 8);
         packed <- cprPack2 "i64" tag "ptr" payload;
         retTyped "{ i64, ptr }" packed
       };
@@ -5108,7 +5117,7 @@ module Bootstrap.LLVM.Codegen where {
         Nothing -> do {
           value <- call (if width <= 28 then "@mlf.allocate.thunk" else "@mlf_thunk_new")
             (args2 (pointer code) (number width));
-          env <- loadRawAt "ptr" value 16;
+          env <- result ("getelementptr inbounds i8, ptr " ++ (value ++ ", i64 8"));
           storeCaptureNames scope env width captures;
           cgPure value
         }
@@ -5586,7 +5595,7 @@ module Bootstrap.LLVM.Codegen where {
     first <- evaluate scope subject;
     flags <- gets (\state -> M.findWithDefault compareString [] constructor (constructorFacts state));
     let { strict field = L.fromMaybe False (L.at field flags);
-          offset field = 16 + 8 * field };
+          offset field = 8 + 8 * field };
     saved <- get;
     entry <- gets block;
     loop <- fresh "spine.loop."; matched <- fresh "spine.match.";
@@ -5743,7 +5752,7 @@ module Bootstrap.LLVM.Codegen where {
         } in if width /= L.length arms || distinct /= width || L.not (L.all member rest) ||
           L.isJust (caseFallback labelled) then generic else case plan of {
           SingleCase -> emit ("  br label %" ++ target tag);
-          HeapCases -> do { key <- loadWhnfAt "i64" value 8; emitCaseSwitch key fallback arms };
+          HeapCases -> do { key <- loadCtorIdentity value; emitCaseSwitch key fallback arms };
           ImmediateCases -> do {
             bits <- result ("ptrtoint ptr " ++ value ++ " to i64");
             emitCaseSwitch bits fallback (L.map (\((,) n dest) -> (,) (n * 8 + 4) dest) arms)
@@ -5812,7 +5821,7 @@ module Bootstrap.LLVM.Codegen where {
               if L.null fields
               then cgPure baseScope
               else do {
-                     L.foldM (bindField flags value (if (arity <= 2) then 16 else 24)) baseScope fields
+                     L.foldM (bindField flags value (if arity <= 255 then 8 else 16)) baseScope fields
                    }
           }
         }
@@ -7078,15 +7087,19 @@ module Bootstrap.LLVM.Codegen where {
      "  br i1 %heap, label %tagged, label %ordinary",
      "tagged:",
      "  %tag.slot = getelementptr inbounds i8, ptr %ready, i64 -8",
-     "  %tag = load i32, ptr %tag.slot, align 4",
-     "  %closure = icmp eq i32 %tag, 5",
-     "  %multi = icmp eq i32 %tag, 41",
+     "  %tag = load i8, ptr %tag.slot, align 1",
+     "  %closure = icmp eq i8 %tag, 5",
+     "  %multi = icmp eq i8 %tag, 41",
      "  %callable = or i1 %closure, %multi",
      "  br i1 %callable, label %enter, label %ordinary",
      "enter:",
      "  %code = load ptr, ptr %ready, align 8",
+     "  %aux.slot = getelementptr inbounds i8, ptr %ready, i64 -6",
+     "  %aux = load i16, ptr %aux.slot, align 2",
+     "  %compact = icmp ne i16 %aux, 0",
      "  %env.slot = getelementptr inbounds i8, ptr %ready, i64 8",
-     "  %env = load ptr, ptr %env.slot, align 8",
+     "  %std_env = load ptr, ptr %env.slot, align 8",
+     "  %env = select i1 %compact, ptr %ready, ptr %std_env",
      "  %returned = call ptr %code(ptr %env, ptr %argument)",
      "  %result = tail call ptr @mlf.force(ptr %returned)",
      "  ret ptr %result",
@@ -7114,23 +7127,36 @@ module Bootstrap.LLVM.Codegen where {
       "  %null = icmp eq ptr %value, null",
       "  br i1 %null, label %slow, label %tagged",
       "tagged:",
-      "  %tag = load i32, ptr %value, align 4"],
+      "  %tag = load i8, ptr %value, align 1"],
      forceForwardingBlocks,
      forceEnterOrFallback,
      ["define private ptr @mlf.force.worker(ptr %value) alwaysinline {"],
      forceReadyBlocks,
      ["define private ptr @mlf.force.enter(ptr %value) noinline {",
       "entry:",
-      "  %code.slot = getelementptr i8, ptr %value, i64 8",
-      "  %env.slot = getelementptr i8, ptr %value, i64 16",
+      "  %code.slot = getelementptr inbounds i8, ptr %value, i64 8",
       "  %code = load ptr, ptr %code.slot, align 8",
+      "  %aux.slot = getelementptr inbounds i8, ptr %value, i64 2",
+      "  %aux = load i16, ptr %aux.slot, align 2",
+      "  %compact = icmp ne i16 %aux, 0",
+      "  br i1 %compact, label %enter_compact, label %enter_std",
+      "enter_compact:",
+      "  store i8 1, ptr %value, align 1",
+      "  store ptr null, ptr %code.slot, align 8",
+      "  %ret_c = call ptr %code(ptr %code.slot, ptr null)",
+      "  br label %finish",
+      "enter_std:",
+      "  %env.slot = getelementptr inbounds i8, ptr %value, i64 16",
       "  %env = load ptr, ptr %env.slot, align 8",
-      "  store i32 1, ptr %value, align 4",
+      "  store i8 1, ptr %value, align 1",
       "  store ptr null, ptr %code.slot, align 8",
       "  store ptr null, ptr %env.slot, align 8",
-      "  %returned = call ptr %code(ptr %env, ptr null)",
+      "  %ret_s = call ptr %code(ptr %env, ptr null)",
+      "  br label %finish",
+      "finish:",
+      "  %returned = phi ptr [ %ret_c, %enter_compact ], [ %ret_s, %enter_std ]",
       "  %canonical = call ptr @mlf.force(ptr %returned)",
-      "  store i32 2, ptr %value, align 4",
+      "  store i64 2, ptr %value, align 8",
       "  store ptr %canonical, ptr %code.slot, align 8",
       "  call void @mlf.wb.slot(ptr %value, ptr %code.slot, ptr %canonical)",
       "  ret ptr %canonical",
@@ -7175,10 +7201,10 @@ module Bootstrap.LLVM.Codegen where {
      "}"];
   forceForwardingBlocks :: [] String;
   forceForwardingBlocks =
-    ["  %isthunk = icmp eq i32 %tag, 3",
+    ["  %isthunk = icmp eq i8 %tag, 3",
      "  br i1 %isthunk, label %enter, label %indirect",
      "indirect:",
-     "  %forwarded = icmp eq i32 %tag, 2",
+     "  %forwarded = icmp eq i8 %tag, 2",
      "  br i1 %forwarded, label %next, label %slow",
      "next:",
      "  %slot = getelementptr inbounds i8, ptr %value, i64 8",
@@ -7429,57 +7455,54 @@ module Bootstrap.LLVM.Codegen where {
   unaryConstructor = [
     "define private ptr @mlf.construct.1(i64 %identity, ptr %a) noinline {",
     "entry:",
-    "  %value = call ptr @mlf.allocate.constructor(i64 %identity, i64 1, i64 24)",
-    "  store i64 12, ptr %value, align 8",
-    "  %id = getelementptr i8, ptr %value, i64 8",
-    "  store i64 %identity, ptr %id, align 8",
-    "  %first = getelementptr i8, ptr %value, i64 16",
+    "  %value = call ptr @mlf.allocate.constructor(i64 %identity, i64 1, i64 16)",
+    "  %id_hi = shl i64 %identity, 16",
+    "  %hdr = or i64 %id_hi, 268",
+    "  store i64 %hdr, ptr %value, align 8",
+    "  %first = getelementptr inbounds i8, ptr %value, i64 8",
     "  store ptr %a, ptr %first, align 8",
-    "  %tagged = getelementptr inbounds i8, ptr %value, i64 8",
-    "  ret ptr %tagged",
+    "  ret ptr %first",
     "}"
   ];
   binaryConstructor :: [] String;
   binaryConstructor = [
     "define private ptr @mlf.construct.2(i64 %identity, ptr %a, ptr %b) noinline {",
     "entry:",
-    "  %value = call ptr @mlf.allocate.constructor(i64 %identity, i64 2, i64 32)",
-    "  store i64 13, ptr %value, align 8",
-    "  %id = getelementptr i8, ptr %value, i64 8",
-    "  store i64 %identity, ptr %id, align 8",
-    "  %first = getelementptr i8, ptr %value, i64 16",
+    "  %value = call ptr @mlf.allocate.constructor(i64 %identity, i64 2, i64 24)",
+    "  %id_hi = shl i64 %identity, 16",
+    "  %hdr = or i64 %id_hi, 524",
+    "  store i64 %hdr, ptr %value, align 8",
+    "  %first = getelementptr inbounds i8, ptr %value, i64 8",
     "  store ptr %a, ptr %first, align 8",
-    "  %second = getelementptr i8, ptr %value, i64 24",
+    "  %second = getelementptr inbounds i8, ptr %value, i64 16",
     "  store ptr %b, ptr %second, align 8",
-    "  %tagged = getelementptr inbounds i8, ptr %value, i64 8",
-    "  ret ptr %tagged",
+    "  ret ptr %first",
     "}"
   ];
   wideConstructor :: [] String;
   wideConstructor = [
     "define private ptr @mlf.construct.wide(i64 %identity, i64 %count) noinline {",
     "entry:",
-    "  %fields = mul i64 %count, 8",
-    "  %size = add i64 %fields, 24",
+    "  %fields = shl i64 %count, 3",
+    "  %size = add i64 %fields, 8",
     "  %value = call ptr @mlf.allocate.constructor(i64 %identity, i64 %count, i64 %size)",
-    "  store i64 28, ptr %value, align 8",
-    "  %id = getelementptr i8, ptr %value, i64 8",
-    "  store i64 %identity, ptr %id, align 8",
-    "  %arity = getelementptr i8, ptr %value, i64 16",
-    "  store i64 %count, ptr %arity, align 8",
+    "  %arity_sh = shl i64 %count, 8",
+    "  %id_sh = shl i64 %identity, 16",
+    "  %h1 = or i64 %id_sh, %arity_sh",
+    "  %hdr = or i64 %h1, 12",
+    "  store i64 %hdr, ptr %value, align 8",
     "  %tagged = getelementptr inbounds i8, ptr %value, i64 8",
     "  ret ptr %tagged",
     "}"
   ];
-  -- Only positive capture counts up to 28 reach this helper (size <= 256B <= 512B).
-  -- Fast path bumps the active nursery block directly, sets start_bits, clears trailing
-  -- 8-byte alignment padding, and writes the 64-bit THUNK header + embedded env count.
+  -- Only positive capture counts up to 28 reach this helper (size <= 240B <= 512B).
+  -- ABI v10: 8B packed header (tag=3, aux=count) + 8B code + count*8B inline slots at +16.
   thunkAllocationDefinition :: [] String;
   thunkAllocationDefinition = [
     "define private ptr @mlf.allocate.thunk(ptr %code, i64 %count) {",
     "entry:",
     "  %cap_bytes = shl i64 %count, 3",
-    "  %size = add i64 %cap_bytes, 32",
+    "  %size = add i64 %cap_bytes, 16",
     "  %sz_pad = add i64 %size, 15",
     "  %aligned = and i64 %sz_pad, -16",
     "  %cur = load ptr, ptr @mlf_nursery_fast, align 8",
@@ -7510,14 +7533,11 @@ module Bootstrap.LLVM.Codegen where {
     "  %tail_o = sub i64 %aligned, 8",
     "  %tail_p = getelementptr i8, ptr %cur, i64 %tail_o",
     "  store i64 0, ptr %tail_p, align 8",
-    "  store i64 3, ptr %cur, align 8",
+    "  %w_sh = shl i64 %count, 16",
+    "  %hdr = or i64 %w_sh, 3",
+    "  store i64 %hdr, ptr %cur, align 8",
     "  %function = getelementptr i8, ptr %cur, i64 8",
     "  store ptr %code, ptr %function, align 8",
-    "  %environment = getelementptr i8, ptr %cur, i64 24",
-    "  %capture = getelementptr i8, ptr %cur, i64 16",
-    "  store ptr %environment, ptr %capture, align 8",
-    "  %tagged = or i64 %count, 4994023603390382080",
-    "  store i64 %tagged, ptr %environment, align 8",
     "  ret ptr %cur",
     "slow:",
     "  %allocated = call ptr @mlf_thunk_new(ptr %code, i64 %count)",
@@ -7532,23 +7552,20 @@ module Bootstrap.LLVM.Codegen where {
   thunkCaptureDefinitions :: (String -> Bool) -> [] String;
   thunkCaptureDefinitions needs = L.concatMap (\width ->
     if needs (thunkCaptureHelper width) then thunkCaptureDefinition width else []) (L.range 1 compactThunkWidth);
-  -- The compact and runtime allocation paths both install the environment
-  -- pointer. Load that pointer before writing capture slots in source order.
+  -- ABI v10: inline capture slots start directly at %thunk + 16 (no env pointer load).
   thunkCaptureDefinition :: Int -> [] String;
   thunkCaptureDefinition width = let {
     indices = L.range 1 width;
     name prefix i = prefix ++ showInt i;
     formals = L.intercalate ", " ((:) "ptr %code" (L.map (\i -> pointer (name "%capture" i)) indices));
     store i = let { slot = name "%slot" i; value = name "%capture" i } in [
-      "  " ++ slot ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * i),
+      "  " ++ slot ++ " = getelementptr inbounds i8, ptr %thunk, i64 " ++ showInt (8 + 8 * i),
       "  store ptr " ++ value ++ ", ptr " ++ slot ++ ", align 8, !tbaa !3"
     ]
   } in L.concat [
     ["define private ptr " ++ thunkCaptureHelper width ++ "(" ++ formals ++ ") noinline {",
      "entry:",
-     "  %thunk = call ptr @mlf.allocate.thunk(ptr %code, i64 " ++ showInt width ++ ")",
-     "  %env.slot = getelementptr i8, ptr %thunk, i64 16",
-     "  %env = load ptr, ptr %env.slot, align 8, !tbaa !3"],
+     "  %thunk = call ptr @mlf.allocate.thunk(ptr %code, i64 " ++ showInt width ++ ")"],
     L.concatMap store indices,
     ["  ret ptr %thunk", "}"]
   ];
@@ -7674,14 +7691,15 @@ module Bootstrap.LLVM.Codegen where {
     "  ret ptr %allocated",
     "}"
   ];
-  -- Compact multi-capture closure allocator (w = 2..7), mirroring @mlf.allocate.thunk.
-  -- Returns canonical Bit-3 WHNF tagged pointer (raw + 8).
+  -- Compact multi-capture closure allocator (w = 2..7), ABI v10: 8B packed header
+  -- (tag=5, aux=count) + 8B code + count*8B inline slots at +16.
+  -- Returns canonical Bit-3 WHNF tagged pointer (raw + 8), which is also %env.
   closureAllocationDefinition :: Bool -> [] String;
   closureAllocationDefinition needed = if L.not needed then [] else [
     "define private ptr @mlf.allocate.closure(ptr %code, i64 %count) {",
     "entry:",
     "  %cap_bytes = shl i64 %count, 3",
-    "  %size = add i64 %cap_bytes, 32",
+    "  %size = add i64 %cap_bytes, 16",
     "  %sz_pad = add i64 %size, 15",
     "  %aligned = and i64 %sz_pad, -16",
     "  %cur = load ptr, ptr @mlf_nursery_fast, align 8",
@@ -7712,16 +7730,12 @@ module Bootstrap.LLVM.Codegen where {
     "  %tail_o = sub i64 %aligned, 8",
     "  %tail_p = getelementptr i8, ptr %cur, i64 %tail_o",
     "  store i64 0, ptr %tail_p, align 8",
-    "  store i64 5, ptr %cur, align 8",
-    "  %function = getelementptr i8, ptr %cur, i64 8",
+    "  %w_sh = shl i64 %count, 16",
+    "  %hdr = or i64 %w_sh, 5",
+    "  store i64 %hdr, ptr %cur, align 8",
+    "  %function = getelementptr inbounds i8, ptr %cur, i64 8",
     "  store ptr %code, ptr %function, align 8",
-    "  %environment = getelementptr i8, ptr %cur, i64 24",
-    "  %capture = getelementptr i8, ptr %cur, i64 16",
-    "  store ptr %environment, ptr %capture, align 8",
-    "  %tagged_env = or i64 %count, 4994023603390382080",
-    "  store i64 %tagged_env, ptr %environment, align 8",
-    "  %tagged = getelementptr inbounds i8, ptr %cur, i64 8",
-    "  ret ptr %tagged",
+    "  ret ptr %function",
     "slow:",
     "  %allocated = call ptr @mlf_closure_new(ptr %code, i64 %count)",
     "  ret ptr %allocated",
@@ -7740,15 +7754,13 @@ module Bootstrap.LLVM.Codegen where {
     name prefix i = prefix ++ showInt i;
     formals = L.intercalate ", " ((:) "ptr %code" (L.map (\i -> pointer (name "%capture" i)) indices));
     store i = let { slot = name "%slot" i; value = name "%capture" i } in [
-      "  " ++ slot ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * i),
+      "  " ++ slot ++ " = getelementptr inbounds i8, ptr %closure, i64 " ++ showInt (8 * i),
       "  store ptr " ++ value ++ ", ptr " ++ slot ++ ", align 8, !tbaa !3"
     ]
   } in L.concat [
     ["define private ptr " ++ closureCaptureHelper width ++ "(" ++ formals ++ ") noinline {",
      "entry:",
-     "  %closure = call ptr @mlf.allocate.closure(ptr %code, i64 " ++ showInt width ++ ")",
-     "  %env.slot = getelementptr inbounds i8, ptr %closure, i64 8",
-     "  %env = load ptr, ptr %env.slot, align 8, !tbaa !3"],
+     "  %closure = call ptr @mlf.allocate.closure(ptr %code, i64 " ++ showInt width ++ ")"],
     L.concatMap store indices,
     ["  ret ptr %closure", "}"]
   ]

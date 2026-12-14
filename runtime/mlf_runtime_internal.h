@@ -104,7 +104,7 @@ struct kh_mlf_tagged_s;
 typedef enum {
     HOLE, BUSY, INDIRECT, THUNK, APPLICATION, CLOSURE,
     INTEGER, MLF_BOOLEAN, STRING, CONSTRUCTOR, PRIMITIVE, ACTION,
-    CONSTRUCTOR_1, CONSTRUCTOR_2, DOUBLE, INT_ARRAY, DOUBLE_ARRAY,
+    CONSTRUCTOR_PACKED, CONSTRUCTOR_2_RESERVED, DOUBLE, INT_ARRAY, DOUBLE_ARRAY,
     WRITE_INT_ACTION, WRITE_DOUBLE_ACTION, NATIVE_IO,
     BYTE_ARRAY, WRITE_BYTE_ACTION, PUT_BYTES_ACTION, INT_TABLE, WRITE_TABLE_ACTION,
     SMALL_INT_TABLE, ST_ACTION, ST_ARRAY, CONSTRUCTOR_WIDE,
@@ -151,8 +151,40 @@ struct MlfEnv {
 
 typedef struct MlfObj MlfObj;
 
+/* ABI v10 unified 8-byte little-endian header (bit 63 == 0 ALWAYS for all MlfObj):
+ *   Non-constructor MlfObj:
+ *     offset 0:    uint8_t  tag    (0..42)
+ *     offset 1:    uint8_t  flags  (0)
+ *     offset 2..3: uint16_t aux    (THUNK/BUSY/CLOSURE inline capture width 0..65535; else 0)
+ *     offset 4..7: uint32_t pad0   (0; bit 63 == 0)
+ *   CONSTRUCTOR_PACKED (tag = 12, arity 1..255):
+ *     bits  0..7 : u8  tag = 12
+ *     bits  8..15: u8  arity (1..255)
+ *     bits 16..62: u47 identity (0 .. 2^47 - 1, covers full 47-bit crateConstructorTags!)
+ *     bit  63    : 0   (strictly disjoint from bit-63-set FWD_TAG & ENV_STANDALONE_TAG)
+ *   CONSTRUCTOR_WIDE (tag = 28, cold fallback ONLY for arity >= 256):
+ *     bits  0..7 : u8  tag = 28
+ *     bits  8..15: u8  0
+ *     bits 16..62: u47 identity (0 .. 2^47 - 1 -> same `w0 >> 16` load as PACKED!)
+ *     bit  63    : 0
+ *     offset 8..15: uint64_t count (arity >= 256)
+ *     offset 16.. : MlfValue *fields[count]
+ * Note: 16-byte CONSTRUCTOR_PACKED (arity == 1) allocates only 16 bytes (header + fields[0]);
+ * never access bytes [16..31] on a CONSTRUCTOR_PACKED with arity == 1! */
+#define MLF_MAX_CTOR_IDENTITY     (UINT64_C(1) << 47)
+#define MLF_PACKED_CTOR_MAX_ARITY 255u
+
+typedef struct WideConstructor {
+    uint64_t header;
+    uint64_t count;
+    MlfValue *fields[];
+} WideConstructor;
+
 struct MlfObj {
-    MLF_ALIGNAS(16) Tag tag;
+    MLF_ALIGNAS(16) uint8_t tag;
+    uint8_t flags;
+    uint16_t aux;
+    uint32_t pad0;
     union {
         MlfValue *indirect;
         struct { MlfCode code; MlfEnv *env; } closure;
@@ -171,12 +203,8 @@ struct MlfObj {
         struct { size_t length; char *bytes; size_t *indices; } string;
         struct {
             int64_t identity, arity;
-            union {
-                MlfEnv *fields;
-                MlfValue *wide_first;
-            };
+            MlfEnv *fields;
         } constructor;
-        struct { int64_t identity; MlfValue *fields[2]; } packed;
         struct { Primitive identity; MlfEnv *arguments; } primitive;
         struct { Primitive operation; MlfValue *first, *second; } action;
         struct MlfCompletionScope *async_scope;
@@ -184,6 +212,42 @@ struct MlfObj {
         struct { struct MlfCompletionResume *resume; int rejected; } subscription;
     } as;
 };
+
+_Static_assert(offsetof(MlfObj, tag) == 0 && offsetof(MlfObj, flags) == 1 &&
+               offsetof(MlfObj, aux) == 2 && offsetof(MlfObj, pad0) == 4 &&
+               offsetof(MlfObj, as) == 8 && sizeof(MlfObj) == 32,
+               "ABI v10 unified 8-byte header layout mismatch");
+_Static_assert(offsetof(WideConstructor, header) == 0 &&
+               offsetof(WideConstructor, count) == 8 &&
+               offsetof(WideConstructor, fields) == 16,
+               "ABI v10 WideConstructor layout mismatch");
+
+static inline uint64_t mlf_pack_obj_header(Tag tag, uint16_t aux) {
+    return (uint64_t)(uint8_t)tag | ((uint64_t)aux << 16);
+}
+static inline uint64_t mlf_pack_ctor_header(Tag tag, uint8_t arity_byte, uint64_t identity) {
+    return (uint64_t)(uint8_t)tag
+         | ((uint64_t)arity_byte << 8)
+         | (identity << 16);
+}
+static inline uint64_t mlf_ctor_identity_from_w0(uint64_t w0) {
+    return w0 >> 16;
+}
+static inline uint8_t mlf_packed_ctor_arity_from_w0(uint64_t w0) {
+    return (uint8_t)(w0 >> 8);
+}
+static inline MlfValue **ctor_fields_ptr(MlfObj *o) {
+    return (MlfValue **)((char *)o + 8);
+}
+static inline MlfValue *const *ctor_fields_const(const MlfObj *o) {
+    return (MlfValue *const *)((const char *)o + 8);
+}
+static inline MlfValue **compact_slots_ptr(MlfObj *o) {
+    return (MlfValue **)((char *)o + 16);
+}
+static inline MlfValue *const *compact_slots_const(const MlfObj *o) {
+    return (MlfValue *const *)((const char *)o + 16);
+}
 
 /* Opaque external handle (MlfValue *) vs internal raw header (MlfObj *) boundary.
  * Struct MlfValue is intentionally never defined so direct field dereference on

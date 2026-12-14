@@ -1110,13 +1110,20 @@ module Bootstrap.LLVM.Build where {
           }
       }
     };
+  loadCtorIdentity :: String -> Build String;
+  loadCtorIdentity value =
+    do {
+      address <- result ("getelementptr inbounds i8, ptr " ++ (value ++ ", i64 -8"));
+      hdr <- result ("load i64, ptr " ++ (address ++ ", align 8, !tbaa !3"));
+      result ("lshr i64 " ++ (hdr ++ ", 16"))
+    };
   constructorTag :: String -> Build String;
   constructorTag value =
     do {
       bits <- result ("ptrtoint ptr " ++ (value ++ " to i64"));
       low <- result ("and i64 " ++ (bits ++ ", 7"));
       nullary <- result ("icmp eq i64 " ++ (low ++ ", 4"));
-      choose "i64" nullary (result ("lshr i64 " ++ (bits ++ ", 3"))) (loadWhnfAt "i64" value 8)
+      choose "i64" nullary (result ("lshr i64 " ++ (bits ++ ", 3"))) (loadCtorIdentity value)
     };
   integerOperation :: Primitive -> String -> String -> Build String;
   integerOperation p a b =
@@ -1338,24 +1345,49 @@ module Bootstrap.LLVM.Build where {
       (:) a [] -> callConstructor "@mlf.construct.1" (args2 (number tag) (pointer a));
       (:) a ((:) b []) -> callConstructor "@mlf.construct.2" (args3 (number tag) (pointer a) (pointer b));
       _ ->
-        do {
-          value <- callConstructor "@mlf.construct.wide" (args2 (number tag) (number (L.length fields)));
-          L.mapM_
-            (\entry ->
-               case entry of {
-                 (,) index field ->
-                   do {
-                     address <-
-                       result
-                         ("getelementptr inbounds i8, ptr " ++
-                          (value ++ (", i64 " ++ showInt (16 + (8 * index)))));
-                     emit
-                       ("  store ptr " ++
-                        (field ++ (", ptr " ++ (address ++ ", align 8, !tbaa !3"))))
-                   }
-               })
-            (L.zip (L.range 0 (L.length fields - 1)) fields);
-          cgPure value
-        }
+        let { count = L.length fields } in
+        if count <= 255 then
+          do {
+            value <- callConstructor "@mlf.construct.wide" (args2 (number tag) (number count));
+            L.mapM_
+              (\entry ->
+                 case entry of {
+                   (,) index field ->
+                     if index == 0 then
+                       emit ("  store ptr " ++ (field ++ (", ptr " ++ (value ++ ", align 8, !tbaa !3"))))
+                     else
+                       do {
+                         address <-
+                           result
+                             ("getelementptr inbounds i8, ptr " ++
+                              (value ++ (", i64 " ++ showInt (8 * index))));
+                         emit
+                           ("  store ptr " ++
+                            (field ++ (", ptr " ++ (address ++ ", align 8, !tbaa !3"))))
+                       }
+                 })
+              (L.zip (L.range 0 (count - 1)) fields);
+            cgPure value
+          }
+        else
+          do {
+            value <- call "@mlf_constructor_new" (args2 (number tag) (number count));
+            L.mapM_
+              (\entry ->
+                 case entry of {
+                   (,) index field ->
+                     do {
+                       address <-
+                         result
+                           ("getelementptr inbounds i8, ptr " ++
+                            (value ++ (", i64 " ++ showInt (8 + (8 * index)))));
+                       emit
+                         ("  store ptr " ++
+                          (field ++ (", ptr " ++ (address ++ ", align 8, !tbaa !3"))))
+                     }
+                 })
+              (L.zip (L.range 0 (count - 1)) fields);
+            cgPure value
+          }
     }
 }

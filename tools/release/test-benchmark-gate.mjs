@@ -150,7 +150,7 @@ function buildArchiveInputs(system = 'Darwin') {
    gmp:{flags:['-lgmp'],headers:{},libraries:{}},
    machine:'arm64',
    native_environment:{CPATH:'',C_INCLUDE_PATH:'',LIBRARY_PATH:'',MACOSX_DEPLOYMENT_TARGET:'',SDKROOT:''},
-   runtime_abi:'mlf_require_runtime_v9_abi',
+   runtime_abi:'mlf_require_runtime_v10_abi',
    runtime_entry:{path:runtimes.mlf,sha256:fingerprints[runtimes.mlf]},
    runtime_sources:{...fingerprints},
    system,
@@ -162,7 +162,7 @@ const archiveFp = createHash('sha256').update(canonicalJson(archiveInputs)).dige
 const hdrPath = path.join(directory, 'runtime', 'mlf_runtime.h');
 const archiveManifest = {
  format:'MLF-RUNTIME-LIBS-2',
- runtime_abi:'mlf_require_runtime_v9_abi',
+ runtime_abi:'mlf_require_runtime_v10_abi',
  input_fingerprint:archiveFp,
  inputs:archiveInputs,
  header_dependencies:{[hdrPath]:fingerprints[hdrPath]},

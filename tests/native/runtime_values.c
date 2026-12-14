@@ -96,15 +96,15 @@ static void general_fields(MlfValue *entry, MlfValue **expected, unsigned count)
     /* Use the public generated-code ABI, independently of runtime accessors.
      * memcpy avoids adding alignment or C aliasing assumptions to the test. */
     MlfEnv *env;
-    uint32_t tag;
+    uint8_t tag;
     unsigned char *base = base_of(entry);
     memcpy(&tag, base, sizeof tag);
-    require(tag == 9 || tag == 28, "unexpected general constructor tag");
-    if (tag == 28) env = (MlfEnv *)(base + 24);
+    require(tag == 9 || tag == 12, "unexpected general constructor tag");
+    if (tag == 12) env = (MlfEnv *)(base + 8);
     else memcpy(&env, base + 24, sizeof env);
     for (unsigned i = 0; i < count; ++i) {
         MlfValue *field;
-        memcpy(&field, (const unsigned char *)env + (tag == 28 ? 0 : 8) + 8 * i, sizeof field);
+        memcpy(&field, (const unsigned char *)env + (tag == 12 ? 0 : 8) + 8 * i, sizeof field);
         require(field == expected[i], "general constructor field layout changed");
         require(field == mlf_field(entry, i), "direct field load disagrees with accessor");
     }
@@ -184,8 +184,9 @@ static MlfValue *consume_captures(MlfEnv *env, MlfValue *argument) {
     require(argument == NULL, "thunk received an argument");
     ++calls;
     if (!private_count) { require(env == NULL, "empty capture environment"); return mlf_integer("42"); }
-    MlfValue *first = mlf_env_get(env, 0);
-    MlfValue *last = mlf_env_get(env, private_count - 1);
+    MlfValue *first = NULL, *last = NULL;
+    memcpy(&first, (const unsigned char *)env + 8, sizeof first);
+    memcpy(&last, (const unsigned char *)env + 8 + (private_count - 1) * sizeof(MlfValue *), sizeof last);
     /* Model the generated callback: retain loaded values, then clear slots
      * before allocating/collecting. Unused captures remain unevaluated. */
     memset((unsigned char *)env + 8, 0, private_count * sizeof(MlfValue *));
@@ -198,12 +199,13 @@ static void private_thunks(void) {
     for (unsigned c = 0; c < sizeof counts / sizeof *counts; ++c) {
         private_count = counts[c]; calls = 0;
         MlfValue *entry = mlf_thunk_new(consume_captures, private_count);
-        MlfEnv *env;
-        memcpy(&env, (const unsigned char *)entry + 16, sizeof env);
+        unsigned char *slots_base = (unsigned char *)entry + 16;
         MlfValue *answer = mlf_integer("9223372036854775807");
         require(((uintptr_t)answer & 3u) == 0u && (uintptr_t)answer > 6u, "private capture payload is not boxed");
-        for (unsigned i = 0; i < private_count; ++i)
-            mlf_env_set(env, i, i == 0 || i + 1 == private_count ? answer : mlf_thunk(poison, NULL));
+        for (unsigned i = 0; i < private_count; ++i) {
+            MlfValue *v = i == 0 || i + 1 == private_count ? answer : mlf_thunk(poison, NULL);
+            memcpy(slots_base + i * sizeof v, &v, sizeof v);
+        }
         mlf_gc_collect();
         MlfValue *result = mlf_force(entry);
         require(calls == 1 && mlf_force(entry) == result, "private thunk was reexecuted");
@@ -211,7 +213,7 @@ static void private_thunks(void) {
             require(mlf_field(result, 0) == answer && mlf_field(result, 1) == answer, "private captures lost across collection");
             for (unsigned i = 0; i < private_count; ++i) {
                 MlfValue *slot;
-                memcpy(&slot, (const unsigned char *)env + 8 + i * sizeof slot, sizeof slot);
+                memcpy(&slot, slots_base + i * sizeof slot, sizeof slot);
                 require(slot == NULL, "consumed private capture retained");
             }
         }
@@ -432,8 +434,16 @@ void mlf_bench_constructed_node(int64_t identity) {
  * including its 512-byte inline limit, oversized slow-path fallback, trailing
  * padding clear, and audit builds where mlf_nursery_fast stays disabled. */
 static MlfValue *generated_constructor(int64_t identity, size_t count) {
-    size_t offset = count <= 2 ? 16 : 24;
-    size_t bytes = offset + 8 * count;
+    if (count > 255u) {
+        MlfValue *val = mlf_constructor_new(identity, count);
+        void *base = (char *)val - 8;
+        for (size_t i = 0; i < count; ++i) {
+            MlfValue *entry = mlf_constructor1(900, mlf_integer("71"));
+            memcpy((char *)base + 16 + 8 * i, &entry, sizeof entry);
+        }
+        return val;
+    }
+    size_t bytes = 8 + 8 * count;
     void *memory = NULL;
     if (bytes <= 512) {
         size_t aligned = (bytes + 15u) & ~(size_t)15u;
@@ -449,13 +459,11 @@ static MlfValue *generated_constructor(int64_t identity, size_t count) {
         }
     }
     if (!memory) memory = mlf_constructor_allocate(identity, count);
-    uint64_t kind = count == 1 ? 12u : count == 2 ? 13u : 28u;
-    memcpy(memory, &kind, sizeof kind);
-    memcpy((char *)memory + 8, &identity, 8);
-    if (count > 2) memcpy((char *)memory + 16, &count, 8);
+    uint64_t hdr = 12u | ((uint64_t)count << 8) | ((uint64_t)identity << 16);
+    memcpy(memory, &hdr, sizeof hdr);
     for (size_t i = 0; i < count; ++i) {
         MlfValue *entry = mlf_constructor1(900, mlf_integer("71"));
-        memcpy((char *)memory + offset + 8 * i, &entry, sizeof entry);
+        memcpy((char *)memory + 8 + 8 * i, &entry, sizeof entry);
     }
     return (MlfValue *)((char *)memory + 8);
 }

@@ -276,7 +276,7 @@ module Package.RuntimeLibs where {
     else [coreArchive, sysArchive, coreArchive];
 
   standardUmbrellaSha256 :: String;
-  standardUmbrellaSha256 = "f3ad64cfbd06e63189dbdbd8e6d62794a0d2ce097709460ad767bf7c653ef513";
+  standardUmbrellaSha256 = "e79f2c4b18c85f7682d486bb7b59302702e8780a868850d5fef76131d272ae13";
 
   isStandardSplitEntry :: String -> IO Bool;
   isStandardSplitEntry runtimePath =

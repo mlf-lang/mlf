@@ -64,7 +64,7 @@ function verifyRuntimeMode(report, runtimeSourceMap, runtimes) {
   const libs = report.runtime_libs;
   assert.ok(isPlainObject(libs), 'missing runtime_libs manifest');
   assert.equal(libs.format, 'MLF-RUNTIME-LIBS-2', 'runtime_libs format mismatch');
-  assert.equal(libs.runtime_abi, 'mlf_require_runtime_v9_abi', 'runtime_libs runtime_abi mismatch');
+  assert.equal(libs.runtime_abi, 'mlf_require_runtime_v10_abi', 'runtime_libs runtime_abi mismatch');
   sha(libs.input_fingerprint);
   const inputs = libs.inputs;
   assert.ok(isPlainObject(inputs), 'missing runtime_libs inputs');
@@ -75,7 +75,7 @@ function verifyRuntimeMode(report, runtimeSourceMap, runtimes) {
     assert.ok(requiredRuntimeInputKeys.includes(key), `unexpected runtime_libs.inputs.${key}`);
   }
   assert.equal(inputs.format, 'MLF-RUNTIME-LIBS-2', 'runtime_libs.inputs.format mismatch');
-  assert.equal(inputs.runtime_abi, 'mlf_require_runtime_v9_abi', 'runtime_libs.inputs.runtime_abi mismatch');
+  assert.equal(inputs.runtime_abi, 'mlf_require_runtime_v10_abi', 'runtime_libs.inputs.runtime_abi mismatch');
   for (const toolKey of ['archiver', 'clang', 'runtime_entry']) {
     assert.ok(isPlainObject(inputs[toolKey]), `invalid runtime_libs.inputs.${toolKey}`);
     nonEmptyString(inputs[toolKey].path, `missing runtime_libs.inputs.${toolKey}.path`);

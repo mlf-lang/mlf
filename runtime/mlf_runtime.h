@@ -4,13 +4,21 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Compact 64-bit native runtime ABI. Low bits encode immediate integers, booleans
- * and nullary constructors. Heap value tags start at byte 0; payloads at
- * byte 8, packed fields at byte 16, wide fields at byte 24 and environment
- * slots at byte 8. The boundary includes signed Int64, GMP Integer, unit
- * tag 1, tuple arities 2..64, stack frames and evidence, and primitive IDs
- * 0..137. Generated modules require this exact symbol. */
-void mlf_require_runtime_v9_abi(void);
+/* Compact 64-bit native runtime ABI v10. Low bits encode immediate integers,
+ * booleans and nullary constructors. Heap objects start with a unified 8-byte
+ * header word at byte 0 (bit 63 == 0; forwarding and standalone-env sentinels
+ * set bit 63 == 1). Saturated constructors with arity 1..255
+ * (CONSTRUCTOR_PACKED, tag 12) pack tag (u8 @ bits 0..7), arity (u8 @ bits
+ * 8..15), and identity (u47 < 2^47 @ bits 16..62), with fields contiguously
+ * at byte 8 (whnf + 0); arity >= 256 falls back to 16-byte header
+ * CONSTRUCTOR_WIDE (tag 28, same u47 identity @ bits 16..62, count at byte 8,
+ * fields at byte 16). Other objects pack tag (u8 @ bits 0..7) and aux (u16 @
+ * bits 16..31). Compact THUNK (tag 3) / BUSY (tag 1) / CLOSURE (tag 5) with
+ * 1..65535 inline captures (aux > 0) store code at byte 8 and capture slots at
+ * byte 16.. (invoked with pseudo-env = base + 8); 0-capture values use the
+ * standard 32-byte layout (env == NULL). Generated modules require this exact
+ * symbol. */
+void mlf_require_runtime_v10_abi(void);
 void mlf_register_roots(void *low, void *high);
 
 typedef struct MlfValue MlfValue;
@@ -56,8 +64,12 @@ MlfEnv *mlf_env_new(uint64_t count);
 void mlf_env_set(MlfEnv *env, uint64_t index, MlfValue *value);
 MlfValue *mlf_env_get(MlfEnv *env, uint64_t index);
 /* Private captures for a single-entry callback. The caller initializes every
- * slot before publishing the thunk. The callback loads, then clears its slots
- * before evaluating its body. Environment pointer: byte 16. */
+ * slot before publishing the thunk/closure. For 1..65535 captures (compact
+ * layout), inline capture slots start at byte 16 and callbacks receive
+ * pseudo-env = base + 8 (so env->slots[i] maps to byte 16 + 8*i). Zero
+ * captures use the standard 32-byte layout (env == NULL). Counts > 65535 are
+ * explicitly rejected ("environment too large"); callers needing > 65535
+ * captures should allocate a standalone MlfEnv via mlf_env_new(). */
 MlfValue *mlf_thunk_new(MlfCode code, uint64_t count);
 MlfValue *mlf_closure_new(MlfCode code, uint64_t count);
 MlfValue *mlf_thunk(MlfCode code, MlfEnv *env);

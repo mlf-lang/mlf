@@ -72,7 +72,7 @@ static MlfValue *run_io_capture(MlfValue *action) {
 }
 
 static void run_core_only(void) {
-    mlf_require_runtime_v9_abi();
+    mlf_require_runtime_v10_abi();
     /* Basic pure IO + IntTable + ByteArray equality + GC without sys runtime. */
     MlfValue *argc_val = run_io_capture(mlf_primitive(PRIM_GET_ARG_COUNT));
     require(mlf_truth(mlf_prim2(PRIM_EQ_INT, argc_val, s_int(0))) ||
@@ -96,7 +96,7 @@ static void run_core_only(void) {
 }
 
 static void run_full_sys(const char *work_dir) {
-    mlf_require_runtime_v9_abi();
+    mlf_require_runtime_v10_abi();
     run_core_only();
 
     /* Environment variables */

@@ -114,7 +114,7 @@ main=do
        in userCode (concatMap P.textToChars (right (emitLibrary l sp)))
      emitRootCase d fn = userCode (concatMap P.textToChars
        (right (N.emitCrateProgram [] (right (C.check (T.XWithData [d] fn))))))
-     noGeneric s = not (", 7\n" `isInfixOf` s) && not ("lshr i64 " `isInfixOf` s)
+     noGeneric s = not (", 7\n" `isInfixOf` s) && not (", 3\n" `isInfixOf` s)
      libOne = emitLibCase one (T.XCon "One" []) oneFn
      libOpt = emitLibCase opt (T.XCon "Opt" []) optFn
      libTri = emitLibCase tri (T.XCon "Tri" []) triFn

@@ -81,7 +81,7 @@ def main():
             forced=out/'llp64-runtime.c'
             if core_path.exists():
                 (out/'llp64-runtime-core.c').write_text(patched)
-                forced.write_text('#define MLF_RUNTIME_SINGLE_TU 1\n#include "llp64-runtime-core.c"\nvoid mlf_require_runtime_v9_abi(void) {}\n#include "mlf_runtime_sys.c"\n')
+                forced.write_text('#define MLF_RUNTIME_SINGLE_TU 1\n#include "llp64-runtime-core.c"\nvoid mlf_require_runtime_v10_abi(void) {}\n#include "mlf_runtime_sys.c"\n')
             else:
                 forced.write_text(patched)
             # Only the conditional adapter branch is forced; all production

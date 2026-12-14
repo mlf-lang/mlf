@@ -677,7 +677,8 @@ def verify_named_hotspot_workers(contract, llvm_text):
         cname, cbody = m_cp.group(1), m_cp.group(2)
         const_ctor_refs[cname] = set(re.findall(r'@mlf\.(?:closure|ctor)\.const\.\d+', cbody))
         _op = r'(?:getelementptr inbounds \(i8, ptr [^)]+\)|inttoptr \([^)]+\)|@\S+|null)'
-        m_p2 = re.match(rf'^\{{ i32 13, i32 0, i64 4, ptr ({_op}), ptr ({_op}) \}}$', cbody)
+        # ABI v10 static binary Pair (tag=4, arity=2): 4*65536 + 2*256 + 12 = 262668.
+        m_p2 = re.match(rf'^\{{ i64 262668, ptr ({_op}), ptr ({_op}), i64 0 \}}$', cbody)
         if m_p2:
             def _norm_c(tok):
                 mc = re.search(r'@mlf\.(?:closure|ctor)\.const\.\d+', tok)
