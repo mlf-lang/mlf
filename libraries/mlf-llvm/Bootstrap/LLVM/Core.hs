@@ -25,6 +25,7 @@ module Bootstrap.LLVM.Core (
   analyzeDirectIOWorkers,
   containsDirectIOBind,
   contifyCore,
+  sinkSingleBranchLets,
   alphaEqCore,
   freshenCore,
   simplifyCore,
@@ -1026,6 +1027,290 @@ module Bootstrap.LLVM.Core (
       _ -> False
     };
 
+  patBindsId :: Int -> XPattern -> Bool;
+  patBindsId target pat =
+    case pat of {
+      XConstructorPattern _ fields ->
+        L.any (\opt -> case opt of { Just p -> X.nameId p == target; Nothing -> False }) fields;
+      XDefaultPattern opt ->
+        case opt of { Just p -> X.nameId p == target; Nothing -> False }
+    };
+
+  -- Bounded zero-allocation short-circuiting free-variable check for a single nameId.
+  -- Correctly handles shadowing for all CoreExpr binders (CLam, CLet, CLetRec,
+  -- CJoin, CJoinRec, CCase scrutinee binder & pattern binders).
+  -- Returns `(0, Nothing)` when `budget` is exhausted; callers MUST treat `Nothing`
+  -- conservatively (never as "does not occur").
+  occursFreeIdBounded :: Int -> Int -> CoreExpr -> (,) Int (Maybe Bool);
+  occursFreeIdBounded budget target expr =
+    seq budget
+      (if budget <= 0 then (,) 0 Nothing
+       else let {
+         b1 = budget - 1;
+         goList b xs =
+           seq b
+             (case xs of {
+               [] -> (,) b (Just False);
+               (:) x rest ->
+                 case occursFreeIdBounded b target x of {
+                   (,) b' (Just False) -> goList b' rest;
+                   res -> res
+                 }
+             });
+         goDefs b ds =
+           seq b
+             (case ds of {
+               [] -> (,) b (Just False);
+               (:) ((,,) _ _ rhs) rest ->
+                 case occursFreeIdBounded b target rhs of {
+                   (,) b' (Just False) -> goDefs b' rest;
+                   res -> res
+                 }
+             });
+         goJoinDefs b ds =
+           seq b
+             (case ds of {
+               [] -> (,) b (Just False);
+               (:) ((,,) _ ps rhs) rest ->
+                 if L.any (\((,) _ p) -> X.nameId p == target) ps then goJoinDefs b rest
+                 else case occursFreeIdBounded b target rhs of {
+                   (,) b' (Just False) -> goJoinDefs b' rest;
+                   res -> res
+                 }
+             });
+         goAlts b alts =
+           seq b
+             (case alts of {
+               [] -> (,) b (Just False);
+               (:) (CoreAlt pat arm) rest ->
+                 if patBindsId target pat then goAlts b rest
+                 else case occursFreeIdBounded b target arm of {
+                   (,) b' (Just False) -> goAlts b' rest;
+                   res -> res
+                 }
+             })
+       } in seq b1
+         (case expr of {
+           CVar n -> (,) b1 (Just (X.nameId n == target));
+           CLam p _ body ->
+             if X.nameId p == target then (,) b1 (Just False)
+             else occursFreeIdBounded b1 target body;
+           CApp fn arg ->
+             case occursFreeIdBounded b1 target fn of {
+               (,) b2 (Just False) -> occursFreeIdBounded b2 target arg;
+               res -> res
+             };
+           CLet n _ rhs body ->
+             case occursFreeIdBounded b1 target rhs of {
+               (,) b2 (Just False) ->
+                 if X.nameId n == target then (,) b2 (Just False)
+                 else occursFreeIdBounded b2 target body;
+               res -> res
+             };
+           CLetRec defs body ->
+             if L.any (\((,,) n _ _) -> X.nameId n == target) defs then (,) b1 (Just False)
+             else case goDefs b1 defs of {
+               (,) b2 (Just False) -> occursFreeIdBounded b2 target body;
+               res -> res
+             };
+           CJoin _ j ps rhs body ->
+             let {
+               rhsRes =
+                 if L.any (\((,) _ p) -> X.nameId p == target) ps then (,) b1 (Just False)
+                 else occursFreeIdBounded b1 target rhs
+             } in case rhsRes of {
+               (,) b2 (Just False) ->
+                 if X.nameId j == target then (,) b2 (Just False)
+                 else occursFreeIdBounded b2 target body;
+               res -> res
+             };
+           CJoinRec _ defs body ->
+             if L.any (\((,,) j _ _) -> X.nameId j == target) defs then (,) b1 (Just False)
+             else case goJoinDefs b1 defs of {
+               (,) b2 (Just False) -> occursFreeIdBounded b2 target body;
+               res -> res
+             };
+           CJump j args ->
+             if X.nameId j == target then (,) b1 (Just True)
+             else goList b1 args;
+           CCase scrut mb _ alts ->
+             case occursFreeIdBounded b1 target scrut of {
+               (,) b2 (Just False) ->
+                 case mb of {
+                   Just n ->
+                     if X.nameId n == target then (,) b2 (Just False)
+                     else goAlts b2 alts;
+                   Nothing -> goAlts b2 alts
+                 };
+               res -> res
+             };
+           _ -> (,) b1 (Just False)
+         }));
+
+  -- Bounded zero-allocation single-pass tail-call checker for a single 0-arg JoinPure
+  -- candidate `nId`. Short-circuits immediately on the first non-tail occurrence or
+  -- when `budget` is exhausted (returning `Nothing` so the caller keeps the CLet).
+  checkTailCall0Bounded :: Int -> Int -> CoreExpr -> Maybe ((,) Int Int);
+  checkTailCall0Bounded budget0 nId expr = let {
+    checkFree b sub =
+      case occursFreeIdBounded b nId sub of {
+        (,) b' (Just False) -> Just b';
+        _ -> Nothing
+      };
+    checkFreeDefs b ds =
+      seq b
+        (case ds of {
+          [] -> Just b;
+          (:) ((,,) _ _ rhs) rest ->
+            case checkFree b rhs of {
+              Nothing -> Nothing;
+              Just b' -> checkFreeDefs b' rest
+            }
+        });
+    checkFreeList b xs =
+      seq b
+        (case xs of {
+          [] -> Just b;
+          (:) x rest ->
+            case checkFree b x of {
+              Nothing -> Nothing;
+              Just b' -> checkFreeList b' rest
+            }
+        });
+    goAlts b acc alts =
+      seq b
+        (seq acc
+          (case alts of {
+            [] -> Just ((,) b acc);
+            (:) (CoreAlt pat arm) rest ->
+              if patBindsId nId pat then goAlts b acc rest
+              else case go b arm of {
+                Nothing -> Nothing;
+                Just ((,) b' c) ->
+                  let { acc' = acc + c } in
+                  seq acc' (goAlts b' acc' rest)
+              }
+          }));
+    goJoinDefs b acc defs =
+      seq b
+        (seq acc
+          (case defs of {
+            [] -> Just ((,) b acc);
+            (:) ((,,) _ ps rhs) rest ->
+              if L.any (\((,) _ p) -> X.nameId p == nId) ps then goJoinDefs b acc rest
+              else case go b rhs of {
+                Nothing -> Nothing;
+                Just ((,) b' c) ->
+                  let { acc' = acc + c } in
+                  seq acc' (goJoinDefs b' acc' rest)
+              }
+          }));
+    go b term =
+      seq b
+        (if b <= 0 then Nothing
+         else let { b1 = b - 1 } in
+         seq b1
+           (case term of {
+             CVar n -> Just ((,) b1 (if X.nameId n == nId then 1 else 0));
+             CInt _ -> Just ((,) b1 0);
+             CDouble _ -> Just ((,) b1 0);
+             CBool _ -> Just ((,) b1 0);
+             CString _ -> Just ((,) b1 0);
+             CPrim _ -> Just ((,) b1 0);
+             CCon _ -> Just ((,) b1 0);
+             CHole _ -> Just ((,) b1 0);
+             CLam p _ body ->
+               if X.nameId p == nId then Just ((,) b1 0)
+               else case checkFree b1 body of {
+                 Nothing -> Nothing;
+                 Just b2 -> Just ((,) b2 0)
+               };
+             CLet n _ rhs body ->
+               case checkFree b1 rhs of {
+                 Nothing -> Nothing;
+                 Just b2 ->
+                   if X.nameId n == nId then Just ((,) b2 0)
+                   else go b2 body
+               };
+             CLetRec defs body ->
+               if L.any (\((,,) n _ _) -> X.nameId n == nId) defs then Just ((,) b1 0)
+               else case checkFreeDefs b1 defs of {
+                 Nothing -> Nothing;
+                 Just b2 -> go b2 body
+               };
+             CJoin kind j ps rhs body ->
+               if L.not (eqJoinKind kind JoinPure) then
+                 case checkFree b term of {
+                   Nothing -> Nothing;
+                   Just b2 -> Just ((,) b2 0)
+                 }
+               else
+                 let {
+                   rhsRes =
+                     if L.any (\((,) _ p) -> X.nameId p == nId) ps then Just ((,) b1 0)
+                     else go b1 rhs
+                 } in case rhsRes of {
+                   Nothing -> Nothing;
+                   Just ((,) b2 c1) ->
+                     if X.nameId j == nId then Just ((,) b2 c1)
+                     else case go b2 body of {
+                       Nothing -> Nothing;
+                       Just ((,) b3 c2) -> let { s = c1 + c2 } in seq s (Just ((,) b3 s))
+                     }
+                 };
+             CJoinRec kind defs body ->
+               if L.not (eqJoinKind kind JoinPure) then
+                 case checkFree b term of {
+                   Nothing -> Nothing;
+                   Just b2 -> Just ((,) b2 0)
+                 }
+               else if L.any (\((,,) j _ _) -> X.nameId j == nId) defs then Just ((,) b1 0)
+               else case go b1 body of {
+                 Nothing -> Nothing;
+                 Just ((,) b2 c0) -> goJoinDefs b2 c0 defs
+               };
+             CJump j args ->
+               if X.nameId j == nId then Nothing
+               else case checkFreeList b1 args of {
+                 Nothing -> Nothing;
+                 Just b2 -> Just ((,) b2 0)
+               };
+             CCase scrut mb _ alts ->
+               case checkFree b1 scrut of {
+                 Nothing -> Nothing;
+                 Just b2 ->
+                   case mb of {
+                     Just binder ->
+                       if X.nameId binder == nId then Just ((,) b2 0)
+                       else goAlts b2 0 alts;
+                     Nothing -> goAlts b2 0 alts
+                   }
+               };
+             CApp (CApp (CApp (CPrim PIfThenElse) cond) yes) no ->
+               case checkFree b1 cond of {
+                 Nothing -> Nothing;
+                 Just b2 ->
+                   case go b2 yes of {
+                     Nothing -> Nothing;
+                     Just ((,) b3 c1) ->
+                       case go b3 no of {
+                         Nothing -> Nothing;
+                         Just ((,) b4 c2) -> let { s = c1 + c2 } in seq s (Just ((,) b4 s))
+                       }
+                   }
+               };
+             CApp fn arg ->
+               case checkFree b1 fn of {
+                 Nothing -> Nothing;
+                 Just b2 ->
+                   case checkFree b2 arg of {
+                     Nothing -> Nothing;
+                     Just b3 -> Just ((,) b3 0)
+                   }
+               }
+           }))
+  } in go budget0 expr;
+
   -- Check if all occurrences of targets in expr are saturated tail calls under ctx.
   -- Returns Nothing if any target escapes or is called non-tail/unsaturated;
   -- otherwise Just count of tail calls found.
@@ -1043,7 +1328,11 @@ module Bootstrap.LLVM.Core (
     go m term =
       if IM.null m then Just 0
       else case term of {
-        CVar n -> if IM.member (X.nameId n) m then Nothing else Just 0;
+        CVar n ->
+          case IM.lookup (X.nameId n) m of {
+            Just arity -> if arity == 0 then Just 1 else Nothing;
+            Nothing -> Just 0
+          };
         CInt _ -> Just 0;
         CDouble _ -> Just 0;
         CBool _ -> Just 0;
@@ -1134,6 +1423,7 @@ module Bootstrap.LLVM.Core (
       go s term =
         if IS.null s then term
         else case term of {
+          CVar n -> if IS.member (X.nameId n) s then CJump n [] else term;
           CLet n rep rhs body -> CLet n rep rhs (go (IS.delete (X.nameId n) s) body);
           CLetRec defs body -> CLetRec defs (go (dropIds (L.map (\((,,) n _ _) -> n) defs) s) body);
           CJoin kind j ps rhs body ->
@@ -1300,6 +1590,247 @@ module Bootstrap.LLVM.Core (
       }
   } in go tSet expr;
 
+  worthContifyingZero :: CoreExpr -> Bool;
+  worthContifyingZero expr =
+    case expr of {
+      CVar _ -> False;
+      CInt _ -> False;
+      CDouble _ -> False;
+      CBool _ -> False;
+      CString _ -> False;
+      CPrim _ -> False;
+      CCon _ -> False;
+      CHole _ -> False;
+      CLam _ _ _ -> False;
+      _ -> True
+    };
+
+  -- O(1) bounded peek: a 0-arg CLet only benefits from contification when its
+  -- body actually reaches a control-flow branch within a bounded let spine.
+  hasTailBranch :: Int -> CoreExpr -> Bool;
+  hasTailBranch fuel expr =
+    if fuel <= 0 then False
+    else case expr of {
+      CCase _ _ _ _ -> True;
+      CJoin _ _ _ _ _ -> True;
+      CJoinRec _ _ _ -> True;
+      CLet _ _ _ body -> hasTailBranch (fuel - 1) body;
+      CLetRec _ body -> hasTailBranch (fuel - 1) body;
+      CApp (CApp (CApp (CPrim PIfThenElse) _) _) _ -> True;
+      _ -> False
+    };
+
+  -- Loop-safe single-branch CLet sinking (Wave 4C-2b-i):
+  -- Strictly sinks non-recursive pure CLets ONLY into a unique CCase arm or
+  -- PIfThenElse branch (never into CLam, CLetRec, CJoin, or CJoinRec), with
+  -- explicit capture-avoidance against case/pattern binders and O(N) time /
+  -- O(1) stack on arbitrarily deep CLet spines via iterative spine peeling.
+  sinkSingleBranchLets :: Bool -> IntSet -> CoreExpr -> CoreExpr;
+  sinkSingleBranchLets insideFn protected expr =
+    let {
+      hasNearbyBranch fuel term =
+        if fuel <= 0 then False
+        else case term of {
+          CCase _ _ _ _ -> True;
+          CLet _ _ _ b -> hasNearbyBranch (fuel - 1) b;
+          CApp (CApp (CApp (CPrim PIfThenElse) _) _) _ -> True;
+          _ -> False
+        };
+      patHasBinder pat =
+        case pat of {
+          XConstructorPattern _ fields ->
+            L.any (\opt -> case opt of { Just _ -> True; Nothing -> False }) fields;
+          XDefaultPattern opt ->
+            case opt of { Just _ -> True; Nothing -> False }
+        };
+      patIntersects set pat =
+        case pat of {
+          XConstructorPattern _ fields ->
+            L.any (\opt -> case opt of { Just p -> IS.member (X.nameId p) set; Nothing -> False }) fields;
+          XDefaultPattern opt ->
+            case opt of { Just p -> IS.member (X.nameId p) set; Nothing -> False }
+        };
+      trySink depth scanBudget nId mRhsFree n rep rhs term =
+        if depth <= 0 || scanBudget <= 0 then Nothing
+        else case term of {
+          CCase scrut mb resRep alts ->
+            if (case mb of { Just b -> X.nameId b == nId; Nothing -> False })
+            then Nothing
+            else case occursFreeIdBounded scanBudget nId scrut of {
+              (,) b1 (Just False) ->
+                let {
+                  findUnique idx b found xs =
+                    seq b
+                      (case xs of {
+                        [] -> Just ((,) b found);
+                        (:) (CoreAlt pat arm) rest ->
+                          if patBindsId nId pat then findUnique (idx + 1) b found rest
+                          else case occursFreeIdBounded b nId arm of {
+                            (,) _ Nothing -> Nothing;
+                            (,) b' (Just False) -> findUnique (idx + 1) b' found rest;
+                            (,) b' (Just True) ->
+                              case found of {
+                                Nothing -> findUnique (idx + 1) b' (Just idx) rest;
+                                Just _ -> Nothing
+                              }
+                          }
+                      })
+                } in case findUnique 0 b1 Nothing alts of {
+                  Just ((,) b2 (Just targetIdx)) ->
+                    let {
+                      updateAlts idx xs =
+                        case xs of {
+                          [] -> Nothing;
+                          (:) (CoreAlt pat arm) rest ->
+                            if idx == targetIdx then
+                              if (case mb of { Just _ -> False; Nothing -> True }) && L.not (patHasBinder pat) then
+                                let {
+                                  arm' = case trySink (depth - 1) b2 nId mRhsFree n rep rhs arm of {
+                                    Just sunk -> sunk;
+                                    Nothing -> CLet n rep rhs arm
+                                  }
+                                } in Just ((:) (CoreAlt pat arm') rest)
+                              else
+                                let {
+                                  rhsFree =
+                                    case mRhsFree of {
+                                      Just s -> s;
+                                      Nothing -> freeCoreIds IS.empty IS.empty rhs
+                                    }
+                                } in
+                                if L.not (case mb of { Just bName -> IS.member (X.nameId bName) rhsFree; Nothing -> False })
+                                  && L.not (patIntersects rhsFree pat)
+                                then let {
+                                  arm' = case trySink (depth - 1) b2 nId (Just rhsFree) n rep rhs arm of {
+                                    Just sunk -> sunk;
+                                    Nothing -> CLet n rep rhs arm
+                                  }
+                                } in Just ((:) (CoreAlt pat arm') rest)
+                                else Nothing
+                            else case updateAlts (idx + 1) rest of {
+                              Just rest' -> Just ((:) (CoreAlt pat arm) rest');
+                              Nothing -> Nothing
+                            }
+                        }
+                    } in case updateAlts 0 alts of {
+                      Just alts' -> Just (CCase scrut mb resRep alts');
+                      Nothing -> Nothing
+                    };
+                  _ -> Nothing
+                };
+              _ -> Nothing
+            };
+          CLet b bRep bRhs bBody ->
+            let { bId = X.nameId b } in
+            if bId == nId then Nothing
+            else case occursFreeIdBounded scanBudget nId bRhs of {
+              (,) b1 (Just False) ->
+                let {
+                  safeB =
+                    case mRhsFree of {
+                      Just s -> if IS.member bId s then Nothing else Just b1;
+                      Nothing ->
+                        case occursFreeIdBounded b1 bId rhs of {
+                          (,) b2 (Just False) -> Just b2;
+                          _ -> Nothing
+                        }
+                    }
+                } in case safeB of {
+                  Nothing -> Nothing;
+                  Just b2 ->
+                    case trySink (depth - 1) b2 nId mRhsFree n rep rhs bBody of {
+                      Just bBody' -> Just (CLet b bRep bRhs bBody');
+                      Nothing -> Nothing
+                    }
+                };
+              _ -> Nothing
+            };
+          CApp (CApp (CApp (CPrim PIfThenElse) cond) yes) no ->
+            case occursFreeIdBounded scanBudget nId cond of {
+              (,) b1 (Just False) ->
+                case occursFreeIdBounded b1 nId yes of {
+                  (,) b2 (Just inYes) ->
+                    case occursFreeIdBounded b2 nId no of {
+                      (,) b3 (Just inNo) ->
+                        if inYes && L.not inNo then
+                          let {
+                            yes' = case trySink (depth - 1) b3 nId mRhsFree n rep rhs yes of {
+                              Just sunk -> sunk;
+                              Nothing -> CLet n rep rhs yes
+                            }
+                          } in Just (CApp (CApp (CApp (CPrim PIfThenElse) cond) yes') no)
+                        else if inNo && L.not inYes then
+                          let {
+                            no' = case trySink (depth - 1) b3 nId mRhsFree n rep rhs no of {
+                              Just sunk -> sunk;
+                              Nothing -> CLet n rep rhs no
+                            }
+                          } in Just (CApp (CApp (CApp (CPrim PIfThenElse) cond) yes) no')
+                        else Nothing;
+                      _ -> Nothing
+                    };
+                  _ -> Nothing
+                };
+              _ -> Nothing
+            };
+          _ -> Nothing
+        };
+      peelLets acc term =
+        seq acc
+          (case term of {
+            CLet n rep rhs body -> peelLets ((:) ((,,) n rep rhs) acc) body;
+            _ -> (,) acc term
+          });
+      rebuildLets budget xs acc =
+        seq budget
+          (seq acc
+            (case xs of {
+              [] -> acc;
+              (:) ((,,) n rep rhs) rest ->
+                let {
+                  nId = X.nameId n;
+                  rhs' = go True rhs;
+                  canAttempt =
+                    budget > 0
+                      && worthContifyingZero rhs'
+                      && hasNearbyBranch 4 acc
+                      && L.not (IS.member nId protected)
+                      && remainingCoreSize 1024 rhs' >= 0
+                } in
+                if canAttempt then
+                  case trySink 4 2048 nId Nothing n rep rhs' acc of {
+                    Just sunk -> rebuildLets (budget - 1) rest sunk;
+                    Nothing -> rebuildLets budget rest (CLet n rep rhs' acc)
+                  }
+                else rebuildLets budget rest (CLet n rep rhs' acc)
+            }));
+      go inFn term =
+        case term of {
+          CLam p rep body -> CLam p rep (go True body);
+          CLet _ _ _ _ ->
+            case peelLets [] term of {
+              (,) revLets leaf ->
+                rebuildLets (if inFn then 32 else 0) revLets (go inFn leaf)
+            };
+          CLetRec defs body ->
+            CLetRec
+              (L.map (\((,,) n rep rhs) -> (,,) n rep (go True rhs)) defs)
+              (go inFn body);
+          CJoin kind j ps rhs body ->
+            CJoin kind j ps (go True rhs) (go True body);
+          CJoinRec kind defs body ->
+            CJoinRec kind
+              (L.map (\((,,) j ps rhs) -> (,,) j ps (go True rhs)) defs)
+              (go True body);
+          CJump j args -> CJump j (L.map (go True) args);
+          CCase scrut mb resRep alts ->
+            CCase (go True scrut) mb resRep
+              (L.map (\(CoreAlt pat b) -> CoreAlt pat (go inFn b)) alts);
+          CApp fn arg -> CApp (go True fn) (go True arg);
+          _ -> term
+        }
+    } in go insideFn expr;
+
   -- Contification: lift non-escaping tail-called local CLet/CLetRec into CJoin/CJoinRec.
   -- Also sinks single-call-site self-tail-recursive CLetRec groups into their unique call site.
   -- protected holds Native.hs kernel identities that must remain top-level workers in M1.
@@ -1310,13 +1841,11 @@ module Bootstrap.LLVM.Core (
   } in case expr of {
     CLam p rep body -> CLam p rep (contifyCore True JoinPure protected body);
       CLet n rep rhs body ->
-        let {
-          body' = visit body
-        } in
         if insideFn && L.not (IS.member (X.nameId n) protected)
         then case lambdasWithRep rhs of {
           (,) ps@((:) _ _) lamBody ->
             let {
+              body' = visit body;
               tMap = IM.singleton (X.nameId n) (L.length ps);
               tSet = IS.singleton (X.nameId n)
             } in case checkTailCalls ctx tMap body' of {
@@ -1337,8 +1866,24 @@ module Bootstrap.LLVM.Core (
                   _ -> CLet n rep (visitNonTail rhs) body'
                 }
             };
-          _ -> CLet n rep (visitNonTail rhs) body'
-        } else CLet n rep (visitNonTail rhs) body';
+          _ ->
+            if eqJoinKind ctx JoinPure
+              && worthContifyingZero rhs
+              && hasTailBranch 8 body
+            then let {
+              body' = visit body
+            } in case checkTailCall0Bounded 4096 (X.nameId n) body' of {
+              Just ((,) _ count) ->
+                if count == 0 then body'
+                else if remainingCoreSize 2048 rhs >= 0 && remainingCoreSize 4096 body' >= 0
+                then CJoin JoinPure n []
+                  (contifyCore True JoinPure protected rhs)
+                  (rewriteTailToJumps JoinPure (IS.singleton (X.nameId n)) body')
+                else CLet n rep (visitNonTail rhs) body';
+              Nothing -> CLet n rep (visitNonTail rhs) body'
+            }
+            else CLet n rep (visitNonTail rhs) (visit body)
+        } else CLet n rep (visitNonTail rhs) (visit body);
       CLetRec defs body ->
         let {
           body' = visit body;
@@ -1842,6 +2387,58 @@ module Bootstrap.LLVM.Core (
     };
 
   -- Inline a single-use 0-arg or 1-arg JoinPure at its sole CJump site.
+  -- Verify that inlining `rhs` at the single CJump to `jid` will not capture any
+  -- free variable of `rhs` under an intervening binder in `expr`.
+  safeInlineSingleJoin :: Int -> IntSet -> CoreExpr -> Bool;
+  safeInlineSingleJoin jid rhsFree expr =
+    let {
+      go shadowed term =
+        case term of {
+          CJump j _ ->
+            if X.nameId j == jid then IS.null (IS.intersection shadowed rhsFree) else True;
+          CLet n _ _ b ->
+            if X.nameId n == jid then True else go (IS.insert (X.nameId n) shadowed) b;
+          CLetRec ds b ->
+            if L.any (\((,,) n _ _) -> X.nameId n == jid) ds then True
+            else go (L.foldlStrict (\s ((,,) n _ _) -> IS.insert (X.nameId n) s) shadowed ds) b;
+          CJoin _ j ps r b ->
+            let {
+              rhsOk =
+                if L.any (\((,) _ p) -> X.nameId p == jid) ps then True
+                else go (L.foldlStrict (\s ((,) _ p) -> IS.insert (X.nameId p) s) shadowed ps) r;
+              bodyOk =
+                if X.nameId j == jid then True else go (IS.insert (X.nameId j) shadowed) b
+            } in rhsOk && bodyOk;
+          CJoinRec _ ds b ->
+            if L.any (\((,,) j _ _) -> X.nameId j == jid) ds then True
+            else let {
+              baseShadow = L.foldlStrict (\s ((,,) j _ _) -> IS.insert (X.nameId j) s) shadowed ds;
+              defOk ((,,) _ ps r) =
+                if L.any (\((,) _ p) -> X.nameId p == jid) ps then True
+                else go (L.foldlStrict (\s ((,) _ p) -> IS.insert (X.nameId p) s) baseShadow ps) r
+            } in L.all defOk ds && go baseShadow b;
+          CCase _ mb _ alts ->
+            let {
+              mbShadowed =
+                case mb of {
+                  Just n -> X.nameId n == jid;
+                  Nothing -> False
+                };
+              baseShadow =
+                case mb of {
+                  Just n -> IS.insert (X.nameId n) shadowed;
+                  Nothing -> shadowed
+                };
+              altOk (CoreAlt pat b) =
+                let { pNames = X.patternNames pat } in
+                if L.any (\n -> X.nameId n == jid) pNames then True
+                else go (L.foldlStrict (\s n -> IS.insert (X.nameId n) s) baseShadow pNames) b
+            } in if mbShadowed then True else L.all altOk alts;
+          CApp (CApp (CApp (CPrim PIfThenElse) _) y) n -> go shadowed y && go shadowed n;
+          _ -> True
+        }
+    } in go IS.empty expr;
+
   inlineSingleJoin :: Int -> [] XName -> CoreExpr -> CoreExpr -> CoreExpr;
   inlineSingleJoin jid params rhs expr = let {
     go term =
@@ -2309,6 +2906,10 @@ module Bootstrap.LLVM.Core (
               let { uses = countJumps (X.nameId j) body' } in
               if uses == 0 then (,) (L.advanceIdentity s2 1) body'
               else if uses == 1 && eqJoinKind jKind JoinPure && L.null (L.drop 1 ps)
+                && safeInlineSingleJoin (X.nameId j)
+                  (IS.difference (freeCoreIds IS.empty IS.empty rhs')
+                    (L.foldlStrict (\s ((,) _ p) -> IS.insert (X.nameId p) s) IS.empty ps))
+                  body'
               then (,) (L.advanceIdentity s2 1) (inlineSingleJoin (X.nameId j) (L.map L.snd ps) rhs' body')
               else (,) s2 (CJoin jKind j ps rhs' body')
           }
@@ -2564,12 +3165,17 @@ module Bootstrap.LLVM.Core (
       seed0 = L.advanceIdentity (maxCoreIdentity expr) 1;
       optimizeUnit insideFn s0 term =
         if isStaticDataCore term then (,) s0 term
-        else let { c1 = contifyCore insideFn JoinPure protected term } in
+        else let {
+          t0 = sinkSingleBranchLets insideFn protected term;
+          c1 = contifyCore insideFn JoinPure protected t0
+        } in
           case simplifyCoreWith strictReps JoinPure s0 c1 of {
             (,) s1 m1 ->
               if s1 == s0 then
-                if hasJoin m1 then (,) s1 m1 else (,) s0 term
-              else let { c2 = contifyCore insideFn JoinPure protected m1 } in
+                if hasJoin m1 then (,) s1 m1 else (,) s0 t0
+              else let {
+                c2 = contifyCore insideFn JoinPure protected m1
+              } in
                 simplifyCoreWith strictReps JoinPure s1 c2
           };
       optimizeTop s0 term =
@@ -2617,13 +3223,16 @@ module Bootstrap.LLVM.Core (
     if isStaticDataCore expr then (,) seed expr
     else let {
       strictReps = hasWriteSTArrayCore expr;
-      c1 = contifyCore True JoinPure protected expr
+      t0 = sinkSingleBranchLets True protected expr;
+      c1 = contifyCore True JoinPure protected t0
     } in
       case simplifyCoreWith strictReps JoinPure seed c1 of {
         (,) s1 m1 ->
           if s1 == seed then
-            if hasJoin m1 then (,) s1 m1 else (,) seed expr
-          else let { c2 = contifyCore True JoinPure protected m1 } in
+            if hasJoin m1 then (,) s1 m1 else (,) seed t0
+          else let {
+            c2 = contifyCore True JoinPure protected m1
+          } in
             simplifyCoreWith strictReps JoinPure s1 c2
       };
 
