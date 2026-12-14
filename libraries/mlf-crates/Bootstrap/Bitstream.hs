@@ -1829,8 +1829,8 @@ module Bootstrap.Bitstream (
     if index == end then ioReturn (Just (textFromChars (reverse chars))) else do {
       code <- readByteArray bytes index;
       if code < 128
-      then let { nextIndex = index + 1; nextChars = (:) (charFromCode code) chars } in
-        seq nextIndex (seq nextChars (alignedAscii bytes nextIndex end nextChars))
+      then let { ch = charFromCode code; nextIndex = index + 1; nextChars = (:) ch chars } in
+        seq ch (seq nextIndex (seq nextChars (alignedAscii bytes nextIndex end nextChars)))
       else ioReturn Nothing
     };
   -- Both readers use the same scalar widths, leading-bit masks and canonical
@@ -1846,13 +1846,14 @@ module Bootstrap.Bitstream (
   getUtf8At remaining chars =
     if remaining == 0 then returnRead (textFromChars (reverse chars)) else do {
       first <- getBits 8;
-      if first < 128 then getUtf8At (remaining - 1) ((:) (charFromCode first) chars) else do {
+      if first < 128 then let { ch = charFromCode first } in seq ch (getUtf8At (remaining - 1) ((:) ch chars)) else do {
         let { width = utf8Width first };
         checkRead (width > 0) "invalid binary UTF-8 leading byte";
         checkRead (remaining >= width) "truncated binary UTF-8 scalar";
         code <- getContinuation (width - 1) (utf8Lead first width);
         checkRead (canonicalScalar width code) "noncanonical binary UTF-8 scalar";
-        getUtf8At (remaining - width) ((:) (charFromCode code) chars)
+        let { ch = charFromCode code };
+        seq ch (getUtf8At (remaining - width) ((:) ch chars))
       }
     };
   -- Flat Direct-IO strict UTF-8 decoder: verifies ASCII in a zero-allocation
@@ -1870,8 +1871,8 @@ module Bootstrap.Bitstream (
   asciiChunkBackIO bytes lo hi acc =
     if hi < lo then ioReturn (textFromChars acc) else do {
       code <- readByteArray bytes hi;
-      let { nextHi = hi - 1; nextAcc = (:) (charFromCode code) acc };
-      seq nextHi (seq nextAcc (asciiChunkBackIO bytes lo nextHi nextAcc))
+      let { ch = charFromCode code; nextHi = hi - 1; nextAcc = (:) ch acc };
+      seq ch (seq nextHi (seq nextAcc (asciiChunkBackIO bytes lo nextHi nextAcc)))
     };
   readUtf8ContIO :: ByteArray -> Int -> Int -> Int -> IO Int;
   readUtf8ContIO bytes index remaining code =

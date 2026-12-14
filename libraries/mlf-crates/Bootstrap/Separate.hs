@@ -740,7 +740,11 @@ module Bootstrap.Separate where {
     if (i >= stringLength text)
     then (showInt a ++ ("-" ++ showInt b))
     else if (i == 0)
-         then fingerprintChars (textToChars text) a b
+         then if canonicalSeed a b
+              then case canonicalFingerprintText text 0 (stringLength text) a b of {
+                (,) ha hb -> showInt ha ++ ("-" ++ showInt hb)
+              }
+              else fingerprintChars (textToChars text) a b
          else fingerprintIndexedFrom text i a b;
   -- Complete traversals use the existing scalar-character stream. Keep the
   -- indexed path for every nonzero start: negative indices retain their exact
@@ -902,7 +906,9 @@ module Bootstrap.Separate where {
     if (i >= stringLength text)
     then (,) a b
     else if (i == 0)
-         then fingerprintStateChars (textToChars text) a b
+         then if canonicalSeed a b
+              then canonicalFingerprintText text 0 (stringLength text) a b
+              else fingerprintStateChars (textToChars text) a b
          else fingerprintIndexedStateFrom text i a b;
   fingerprintIndexedStateFrom :: String -> Int -> Int -> Int -> (,) Int Int;
   fingerprintIndexedStateFrom text i a b =

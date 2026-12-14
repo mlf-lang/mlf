@@ -7,7 +7,6 @@ module Bootstrap.Graph.Solver where {
   import qualified Bootstrap.Graph.ScopeIndex as Scope;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
-  import qualified Bootstrap.ST as ST;
   import qualified Bootstrap.IntMap as IM;
   import qualified Bootstrap.IntSet as IS;
   import qualified Bootstrap.IntTree as IT;
@@ -119,12 +118,15 @@ module Bootstrap.Graph.Solver where {
       insertRow rows n key = stBind (G.readDense low rows key) (\old -> let {
         next = IS.ascInsert old n
       } in seq next (G.writeDense low rows key next));
-      add ((,) n v) = do {
-        ST.map_ (insertRow parents n) (G.children (G.tag v));
-        case G.binder v of {
-          Nothing -> stReturn ();
-          Just b -> insertRow descendants n b
-        }
+      insertRows rows n keys = case keys of {
+        [] -> stReturn ();
+        (:) key rest -> stBind (insertRow rows n key) (\_ -> insertRows rows n rest)
+      };
+      addAll items = case items of {
+        [] -> stReturn ();
+        (:) ((,) n v) rest -> stBind (insertRows parents n (G.children (G.tag v))) (\_ ->
+          stBind (case G.binder v of { Nothing -> stReturn (); Just b -> insertRow descendants n b })
+            (\_ -> addAll rest))
       };
       finish rows = stBind (freezeSTArray rows) (\at -> stReturn
         (IM.mapMaybeWithKey (\n _ -> case at (n - low) of {
@@ -132,7 +134,7 @@ module Bootstrap.Graph.Solver where {
           row -> let { slots = IS.finishAsc row } in seq (forceIntSet slots) (Just slots)
         }) (G.nodes graph)))
     };
-    ST.map_ add entries;
+    addAll entries;
     structural <- finish parents;
     binding <- finish descendants;
     stReturn (mkSolver graph structural binding scopes)
