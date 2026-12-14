@@ -48,7 +48,7 @@ rejected fixtures name = do
  let file = fixtures ++ "/" ++ name ++ ".emlf"
  source <- readFile file
  expected <- readFile (fixtures ++ "/" ++ name ++ ".stderr")
- compilation <- C.compile file source
+ compilation <- C.compile ("tests/pr-smoke/" ++ name ++ ".emlf") source
  case compilation of
   Left error -> do
    require (case C.phase error of { Inference -> True; _ -> False }) (name ++ ": wrong rejection phase")

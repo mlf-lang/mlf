@@ -41,16 +41,16 @@ module Bootstrap.CompilerCore where {
       Right a -> Right a
     };
   finishCompilation :: (,) SProgram (Map String String) -> Either CompileError Compilation;
-  finishCompilation = finishCompilationWith C.generateProgram;
+  finishCompilation = finishCompilationWith C.generateProgramPretty;
   finishCompilationWith generate = finishCompilationUsing (\program -> do {
     constraints <- generate program;
-    solved <- C.solvePrepared constraints;
+    solved <- C.solvePreparedPretty constraints;
     Right ((,) constraints solved)
   });
   finishFileCompilation :: (,) SProgram (Map String String) -> Either CompileError Compilation;
   finishFileCompilation = finishFileCompilationWith False;
   finishFileCompilationWith :: Bool -> (,) SProgram (Map String String) -> Either CompileError Compilation;
-  finishFileCompilationWith groundOnly = finishCompilationUsingWith groundOnly C.generateAndSolveFileProgram;
+  finishFileCompilationWith groundOnly = finishCompilationUsingWith groundOnly C.generateAndSolveFileProgramPretty;
   finishCompilationUsing = finishCompilationUsingWith False;
   finishCompilationUsingWith groundOnly = finishSolvedCompilationWith groundOnly E.prepareSolvedTypes;
   finishSolvedCompilation :: (Solver -> E.TypeContext) ->

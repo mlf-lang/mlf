@@ -1076,6 +1076,165 @@ module Bootstrap.Graph where {
   typeMismatch :: GTag -> GTag -> Either String ((,) GTag ([] ((,) Int Int)));
   typeMismatch a b =
     Left ("type constructor mismatch: " ++ (tagDescription a ++ (" versus " ++ tagDescription b)));
+  data PrettyState = PrettyState (IntMap String) Int (IntMap String) Int Int;
+  prettyNodeBudget :: Int;
+  prettyNodeBudget = 64;
+  emptyPrettyState :: PrettyState;
+  emptyPrettyState = PrettyState IM.empty 0 IM.empty 0 prettyNodeBudget;
+  withPrettyBudget :: Int -> PrettyState -> PrettyState;
+  withPrettyBudget limit (PrettyState vars nextVar skolems nextSkolem _) =
+    PrettyState vars nextVar skolems nextSkolem limit;
+  prettyBudget :: PrettyState -> Int;
+  prettyBudget (PrettyState _ _ _ _ remaining) = remaining;
+  consumePrettyBudget :: PrettyState -> Maybe PrettyState;
+  consumePrettyBudget (PrettyState vars nextVar skolems nextSkolem remaining) =
+    if remaining <= 0 then Nothing
+    else Just (PrettyState vars nextVar skolems nextSkolem (remaining - 1));
+  prettyLetter :: Int -> String;
+  prettyLetter index =
+    let {
+      base = stringFromCode (97 + remInt index 26);
+      round = quotInt index 26
+    } in if round == 0 then base else base ++ showInt round;
+  nameBottom :: Int -> PrettyState -> (,) String PrettyState;
+  nameBottom identity state@(PrettyState vars nextVar skolems nextSkolem remaining) =
+    case IM.lookup identity vars of {
+      Just name -> (,) name state;
+      Nothing ->
+        let { name = prettyLetter nextVar } in
+        (,) name (PrettyState (IM.insert identity name vars) (nextVar + 1) skolems nextSkolem remaining)
+    };
+  nameSkolem :: Int -> PrettyState -> (,) String PrettyState;
+  nameSkolem identity state@(PrettyState vars nextVar skolems nextSkolem remaining) =
+    case IM.lookup identity skolems of {
+      Just name -> (,) ("Skolem " ++ name) state;
+      Nothing ->
+        let { name = prettyLetter nextSkolem } in
+        (,) ("Skolem " ++ name) (PrettyState vars nextVar (IM.insert identity name skolems) (nextSkolem + 1) remaining)
+    };
+  allCommas :: String -> Int -> Int -> Bool;
+  allCommas text index stop =
+    if index >= stop then True
+    else stringCodeAt text index == 44 && allCommas text (index + 1) stop;
+  isTupleCon :: String -> Bool;
+  isTupleCon name =
+    let { size = stringLength name } in
+    size >= 3 && stringCodeAt name 0 == 40 && stringCodeAt name (size - 1) == 41 && allCommas name 1 (size - 1);
+  collectTyAppSpine :: Graph -> IntSet -> Int -> Int -> [] Int -> (,,) Int ([] Int) IntSet;
+  collectTyAppSpine graph visited depth rawId args =
+    let { rep = resolve graph rawId } in
+    if depth <= 0 || IS.member rep visited then (,,) rep args visited
+    else case IM.lookup rep (nodes graph) of {
+      Just node -> case tag node of {
+        GTyApp f x -> collectTyAppSpine graph (IS.insert rep visited) (depth - 1) f ((:) x args);
+        GGen body -> collectTyAppSpine graph (IS.insert rep visited) (depth - 1) body args;
+        _ -> (,,) rep args visited
+      };
+      Nothing -> (,,) rep args visited
+    };
+  prettyNodes :: Graph -> IntSet -> Int -> Int -> PrettyState -> [] Int -> (,) ([] String) PrettyState;
+  prettyNodes graph visited depth prec state items =
+    case items of {
+      [] -> (,) [] state;
+      (:) first rest ->
+        if prettyBudget state <= 0
+        then (,) ((:) "..." []) state
+        else case prettyNode graph visited depth prec state first of {
+          (,) rendered s1 ->
+            case prettyNodes graph visited depth prec s1 rest of {
+              (,) more s2 -> (,) ((:) rendered more) s2
+            }
+        }
+    };
+  prettyConApp :: Graph -> IntSet -> Int -> Int -> PrettyState -> String -> [] Int -> (,) String PrettyState;
+  prettyConApp graph visited depth prec state name args =
+    if eqString name "[]" && L.length args == 1
+    then case args of {
+      (:) elemId _ ->
+        case prettyNode graph visited depth 0 state elemId of {
+          (,) elemStr s1 -> (,) ("[" ++ (elemStr ++ "]")) s1
+        };
+      [] -> (,) "[]" state
+    }
+    else if isTupleCon name && L.length args == stringLength name - 1
+    then case prettyNodes graph visited depth 0 state args of {
+      (,) elemStrs s1 -> (,) ("(" ++ (L.intercalate ", " elemStrs ++ ")")) s1
+    }
+    else if L.null args
+    then (,) name state
+    else case prettyNodes graph visited depth 2 state args of {
+      (,) argStrs s1 ->
+        let { rendered = name ++ (" " ++ L.intercalate " " argStrs) } in
+        (,) (if prec >= 2 then "(" ++ (rendered ++ ")") else rendered) s1
+    };
+  prettyNode :: Graph -> IntSet -> Int -> Int -> PrettyState -> Int -> (,) String PrettyState;
+  prettyNode graph visited depth prec state rawId =
+    let { rep = resolve graph rawId } in
+    if depth <= 0 then (,) "..." state
+    else if IS.member rep visited then (,) "<cycle>" state
+    else case consumePrettyBudget state of {
+      Nothing -> (,) "..." state;
+      Just nextState -> case IM.lookup rep (nodes graph) of {
+        Nothing -> (,) ("_" ++ showInt rep) nextState;
+        Just node ->
+          let {
+            nextVisited = IS.insert rep visited;
+            nextDepth = depth - 1
+          } in case tag node of {
+            GBot -> nameBottom rep nextState;
+            GBotK _ -> nameBottom rep nextState;
+            GSkolem sid _ ->
+              case nameSkolem sid nextState of {
+                (,) label s1 ->
+                  (,) (if prec >= 2 then "(" ++ (label ++ ")") else label) s1
+              };
+            GGen body -> prettyNode graph nextVisited nextDepth prec nextState body;
+            GArr dom cod ->
+              case prettyNode graph nextVisited nextDepth 1 nextState dom of {
+                (,) domStr s1 ->
+                  case prettyNode graph nextVisited nextDepth 0 s1 cod of {
+                    (,) codStr s2 ->
+                      let { rendered = domStr ++ (" -> " ++ codStr) } in
+                      (,) (if prec >= 1 then "(" ++ (rendered ++ ")") else rendered) s2
+                  }
+              };
+            GTyCon name _ -> (,) name nextState;
+            GCon name args -> prettyConApp graph nextVisited nextDepth prec nextState name args;
+            GTyApp fn arg ->
+              case collectTyAppSpine graph nextVisited nextDepth fn ((:) arg []) of {
+                (,,) headId argIds spineVisited ->
+                  let {
+                    renderApp =
+                      case prettyNode graph spineVisited nextDepth 2 nextState headId of {
+                        (,) headStr s1 ->
+                          case prettyNodes graph spineVisited nextDepth 2 s1 argIds of {
+                            (,) argStrs s2 ->
+                              let { rendered = L.intercalate " " ((:) headStr argStrs) } in
+                              (,) (if prec >= 2 && L.not (L.null argIds) then "(" ++ (rendered ++ ")") else rendered) s2
+                          }
+                      }
+                  } in case IM.lookup headId (nodes graph) of {
+                    Just headNode -> case tag headNode of {
+                      GTyCon name _ -> prettyConApp graph spineVisited nextDepth prec nextState name argIds;
+                      GCon name baseArgs -> prettyConApp graph spineVisited nextDepth prec nextState name (L.append baseArgs argIds);
+                      _ -> renderApp
+                    };
+                    Nothing -> renderApp
+                  }
+              }
+          }
+      }
+    };
+  prettyGraphType :: Graph -> Int -> String;
+  prettyGraphType graph nodeId = L.fst (prettyNode graph IS.empty 32 0 emptyPrettyState nodeId);
+  prettyGraphMismatch :: Graph -> Int -> Int -> Either String ((,) GTag ([] ((,) Int Int)));
+  prettyGraphMismatch graph leftId rightId =
+    case prettyNode graph IS.empty 32 0 emptyPrettyState leftId of {
+      (,) leftStr s1 ->
+        case prettyNode graph IS.empty 32 0 (withPrettyBudget prettyNodeBudget s1) rightId of {
+          (,) rightStr _ -> Left ("type constructor mismatch: " ++ (leftStr ++ (" versus " ++ rightStr)))
+        }
+    };
   tagEquations :: GTag -> GTag -> Either String ((,) GTag ([] ((,) Int Int)));
   tagEquations = tagEquationsWith typeMismatch;
   tagEquationsWith :: (GTag -> GTag -> Either String ((,) GTag ([] ((,) Int Int)))) ->
@@ -1126,9 +1285,15 @@ module Bootstrap.Graph where {
                    };
   firstOrder :: IntMap Kind -> Graph -> (,) Int Int -> Either String Graph;
   firstOrder = firstOrderWith typeMismatch;
+  firstOrderPretty :: IntMap Kind -> Graph -> (,) Int Int -> Either String Graph;
+  firstOrderPretty = firstOrderCore prettyGraphMismatch prettyKind;
   firstOrderWith :: (GTag -> GTag -> Either String ((,) GTag ([] ((,) Int Int)))) ->
     IntMap Kind -> Graph -> (,) Int Int -> Either String Graph;
-  firstOrderWith mismatch kinds graph ((,) left right) =
+  firstOrderWith mismatch =
+    firstOrderCore (\g a b -> mismatch (tag (nodeAtRepresentative g a a)) (tag (nodeAtRepresentative g b b))) kindDescription;
+  firstOrderCore :: (Graph -> Int -> Int -> Either String ((,) GTag ([] ((,) Int Int)))) ->
+    (Kind -> String) -> IntMap Kind -> Graph -> (,) Int Int -> Either String Graph;
+  firstOrderCore mismatch formatKind kinds graph ((,) left right) =
     let {
       a = resolve graph left
     } in
@@ -1146,8 +1311,8 @@ module Bootstrap.Graph where {
                  if L.not (equalKind ka kb)
                  then Left
                         ("kind mismatch during unification: " ++
-                         (kindDescription ka ++ (" versus " ++ kindDescription kb)))
-                 else bindE (tagEquationsWith mismatch (tag (nodeAtRepresentative graph a a)) (tag (nodeAtRepresentative graph b b)))
+                         (formatKind ka ++ (" versus " ++ formatKind kb)))
+                 else bindE (tagEquationsWith (\_ _ -> mismatch graph a b) (tag (nodeAtRepresentative graph a a)) (tag (nodeAtRepresentative graph b b)))
                         (\answer ->
                            case answer of {
                              (,) newTag equations ->
@@ -1168,7 +1333,7 @@ module Bootstrap.Graph where {
                                      (IM.insert loser winner (links graph))
                                      (nextId graph)
                                } in
-                               foldE (firstOrderWith mismatch kinds) next equations
+                               foldE (firstOrderCore mismatch formatKind kinds) next equations
                            })
              }
          };
@@ -1245,9 +1410,17 @@ module Bootstrap.Graph where {
   simpleKinds (IntMap tree) = simpleKindTree tree;
   firstOrderValidated :: Graph -> Graph -> (,) Int Int -> Either String Graph;
   firstOrderValidated = firstOrderKindsUsing typeMismatch validatedKind;
+  firstOrderValidatedPretty :: Graph -> Graph -> (,) Int Int -> Either String Graph;
+  firstOrderValidatedPretty = firstOrderKindsPretty validatedKind;
+  firstOrderKindsPretty :: (Graph -> Int -> Either String Kind) -> Graph -> Graph -> (,) Int Int -> Either String Graph;
+  firstOrderKindsPretty = firstOrderKindsCore prettyGraphMismatch prettyKind;
   firstOrderKindsUsing :: (GTag -> GTag -> Either String ((,) GTag ([] ((,) Int Int)))) ->
     (Graph -> Int -> Either String Kind) -> Graph -> Graph -> (,) Int Int -> Either String Graph;
-  firstOrderKindsUsing mismatch lookupKind original graph ((,) left right) =
+  firstOrderKindsUsing mismatch =
+    firstOrderKindsCore (\g a b -> mismatch (tag (nodeAtRepresentative g a a)) (tag (nodeAtRepresentative g b b))) kindDescription;
+  firstOrderKindsCore :: (Graph -> Int -> Int -> Either String ((,) GTag ([] ((,) Int Int)))) ->
+    (Kind -> String) -> (Graph -> Int -> Either String Kind) -> Graph -> Graph -> (,) Int Int -> Either String Graph;
+  firstOrderKindsCore mismatch formatKind lookupKind original graph ((,) left right) =
     let {
       a = resolve graph left
     } in
@@ -1263,8 +1436,8 @@ module Bootstrap.Graph where {
                    if L.not (equalKind ka kb)
                    then Left
                           ("kind mismatch during unification: " ++
-                           (kindDescription ka ++ (" versus " ++ kindDescription kb)))
-                   else bindE (tagEquationsWith mismatch (tag (nodeAtRepresentative graph a a)) (tag (nodeAtRepresentative graph b b)))
+                           (formatKind ka ++ (" versus " ++ formatKind kb)))
+                   else bindE (tagEquationsWith (\_ _ -> mismatch graph a b) (tag (nodeAtRepresentative graph a a)) (tag (nodeAtRepresentative graph b b)))
                           (\answer ->
                              case answer of {
                                (,) newTag equations ->
@@ -1285,24 +1458,30 @@ module Bootstrap.Graph where {
                                        (IM.insert loser winner (links graph))
                                        (nextId graph)
                                  } in
-                                 foldE (firstOrderKindsUsing mismatch lookupKind original) next equations
+                                 foldE (firstOrderKindsCore mismatch formatKind lookupKind original) next equations
                              })));
   checkedFirstOrder :: [] ((,) Int Int) -> Graph -> Either String Graph;
+  checkedFirstOrder = checkedFirstOrderUsing False;
+  checkedFirstOrderUsing :: Bool -> [] ((,) Int Int) -> Graph -> Either String Graph;
   -- The preceding eager kind traversal checks every input identity before
   -- any merge. Preserve that error priority even when an earlier pair would
   -- fail constructor/kind equality. All structural premises were validated.
-  checkedFirstOrder equations before =
+  checkedFirstOrderUsing pretty equations before =
     if (IM.null (links before) && simpleKinds (nodes before))
     then bindE
            (mapE_ (\n -> bindE (require before n) (\ignored -> Right ()))
               (L.concatMap equationNodes equations))
-           (\checked -> foldE (firstOrderValidated before) before equations)
+           (\checked -> foldE (if pretty then firstOrderValidatedPretty before else firstOrderValidated before) before equations)
     else bindE (kindsAt before (L.concatMap equationNodes equations))
-           (\kinds -> foldE (firstOrder kinds) before equations);
+           (\kinds -> foldE (if pretty then firstOrderPretty kinds else firstOrder kinds) before equations);
   unify :: [] ((,) Int Int) -> Graph -> Either String Graph;
-  unify equations before =
+  unify = unifyUsing False;
+  unifyPretty :: [] ((,) Int Int) -> Graph -> Either String Graph;
+  unifyPretty = unifyUsing True;
+  unifyUsing :: Bool -> [] ((,) Int Int) -> Graph -> Either String Graph;
+  unifyUsing pretty equations before =
     bindE (validateGraph before)
-      (\ignored -> bindE (checkedFirstOrder equations before) (finishUnification before));
+      (\ignored -> bindE (checkedFirstOrderUsing pretty equations before) (finishUnification before));
   finishUnification :: Graph -> Graph -> Either String Graph;
   finishUnification before skeleton =
     bindE (rebind before (canonicalize skeleton))

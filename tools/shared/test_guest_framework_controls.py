@@ -37,8 +37,10 @@ class GateControls(unittest.TestCase):
     def test_success_receipt(self):
         gate.verify_run({'complete':True,'exit_code':0,'reason':None},0,'')
     def test_expected_rejection(self):
-        gate.verify_run({'complete':False,'exit_code':1,'reason':None},1,
-                        gate.NEGATIVE_DIAGNOSTIC)
+        for text in [gate.NEGATIVE_DIAGNOSTIC,
+                     'Resolution: /tmp/fixtures/Distinct.emlf:14:29: ' + gate.NEGATIVE_REASON]:
+            with self.subTest(text=text):
+                gate.verify_run({'complete':False,'exit_code':1,'reason':None},1,text)
     def test_resource_failure_not_rejection(self):
         for receipt in [dict(complete=False,exit_code=1,reason='wall-time limit'),
                         dict(complete=False,exit_code=-9,reason=None),

@@ -617,14 +617,46 @@ module Bootstrap.Crate where {
     IO (Either String a);
   compilePreparedWith complete spec interfaces prepared =
     compilePreparedWithEncoding False complete spec interfaces prepared;
+  memberFileLookupFrom :: String -> [] ((,) String String) -> [] ((,) String Modules.Renamed) -> String -> Maybe String;
+  memberFileLookupFrom identity sources units = let {
+    sourceMap = M.fromList compareString sources;
+    symbolMap = M.fromList compareString (concatMap (\((,) modName renamed) ->
+      case M.lookup compareString modName sourceMap of {
+        Just path -> if Query.isRealSourceFile path
+          then map (\name -> (,) name path) (Modules.renamedValueNames renamed)
+          else [];
+        Nothing -> []
+      }) units);
+    instancePrefixes = mapMaybe (\((,) modName path) ->
+      if Query.isRealSourceFile path
+      then Just ((,) ("instance_" ++ (Separate.encoded identity ++ ("z_" ++ (Separate.encoded modName ++ "z_")))) path)
+      else Nothing) sources;
+    fallback = case sources of {
+      [(,) _ path] -> if Query.isRealSourceFile path then Just path else Nothing;
+      _ -> Nothing
+    }
+  } in \name -> case M.lookup compareString name symbolMap of {
+    Just path -> Just path;
+    Nothing -> case find (\((,) prefix _) -> Query.startsWithText prefix name) instancePrefixes of {
+      Just ((,) _ path) -> Just path;
+      Nothing -> fallback
+    }
+  };
   -- Historical encoding oracles explicitly select this parsed-source path.
   -- Both modes retain their original payload and demand behavior.
   compilePreparedWithEncoding :: forall a. Bool ->
     (Artifact.CrateObject -> String -> Query.QueryReport -> a) ->
     CrateSpec -> [] ((,) String Artifact.CrateInterface) -> PreparedCrate ->
     IO (Either String a);
-  compilePreparedWithEncoding shareEncoding = compilePreparedUsing
-    (if shareEncoding then Query.compileParsedSourceGroups else Query.compileSourceGroups);
+  compilePreparedWithEncoding shareEncoding complete spec interfaces prepared =
+    let {
+      units = map (\r -> (,) (Modules.moduleIdentity (Modules.resolvedSource r)) (Modules.resolvedContents r))
+        (Modules.resolvedCrateModules (preparedResolution prepared));
+      memberFile = memberFileLookupFrom (specIdentity spec) (specSources spec) units;
+      compileGroups = if shareEncoding
+        then Query.compileParsedSourceGroupsWithFiles memberFile
+        else Query.compileSourceGroupsWithFiles memberFile
+    } in compilePreparedUsing compileGroups complete spec interfaces prepared;
   compilePreparedUsing compileGroups complete spec interfaces prepared =
     do {
       let {

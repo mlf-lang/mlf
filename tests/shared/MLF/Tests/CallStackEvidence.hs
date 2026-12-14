@@ -229,7 +229,7 @@ module MLF.Tests.CallStackEvidence where {
       "class HasCallStack => C a where { c :: a -> Int }\nmain = 0\n";
     checkRejected "managed constraint cannot be instance context" Inference "HasCallStack is not permitted in an instance context"
       "class C a where { c :: a -> Int }\ninstance HasCallStack => C Int where { c x = x }\nmain = 0\n";
-    checkRejected "method result remains type checked" Inference "type constructor mismatch: Con \"Int\" [] versus Skolem"
+    checkRejected "method result remains type checked" Inference "type constructor mismatch: Int versus Skolem"
       ("data Box a = Box a\ninstance Functor Box where { fmap f (Box x) = Box (f x) }\ninstance Applicative Box where { pure = Box; (<*>) (Box f) (Box x) = Box (f x) }\ninstance Monad Box where { (>>=) (Box x) f = f x }\ninstance MonadFail Box where { fail message = Box 42 }\nmain = 0\n");
     ioReturn ()
   };

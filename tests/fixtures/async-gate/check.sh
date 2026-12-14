@@ -42,19 +42,18 @@ for source in "$root"/negative/*.emlf; do
   # The imported explicit-alias annotation currently fails closed in
   # elaboration. Preserve this known diagnostic gap rather than counting an
   # arbitrary parse/module error as evidence of type safety.
+  loc="[^\\r\\n]+/${name}\\.emlf:(?:[0-9]+:[0-9]+:| in [a-zA-Z0-9_.]+:) "
   case "$name" in
     io-generalize-alias)
-      expected='(?:Inference: cannot raise a protected type variable|Elaboration: unbound type variable [0-9]+)' ;;
+      expected="(?:Inference: ${loc}cannot raise a protected type variable|Elaboration: ${loc}unbound type variable [0-9]+)" ;;
     io-generalize-allocated|st-escape|st-closure-escape)
-      expected='Inference: cannot raise a protected type variable' ;;
+      expected="Inference: ${loc}cannot raise a protected type variable" ;;
     io-impredicative-overwrite)
-      expected='Inference: cannot instantiate a rigid or protected type variable' ;;
+      expected="Inference: ${loc}cannot instantiate a rigid or protected type variable" ;;
     io-alias-widening|io-mixed-values|io-polymorphic-reference)
-      expected='Inference: type constructor mismatch: (?:Con "String" \[\] versus Con "Int" \[\]|Con "Int" \[\] versus Con "String" \[\])' ;;
+      expected="Inference: ${loc}type constructor mismatch: (?:String versus Int|Int versus String)" ;;
     st-in-io|st-in-io-callback)
-      app='TyApp [0-9]+ [0-9]+'
-      io='TyCon "IO" \(\* -> \*\)'
-      expected="Inference: type constructor mismatch: (?:$app versus $io|$io versus $app)" ;;
+      expected="Inference: ${loc}type constructor mismatch: (?:ST [a-z0-9]+ versus IO|IO versus ST [a-z0-9]+)" ;;
     *) printf 'Missing expected diagnostic for %s\n' "$name" >&2; exit 1 ;;
   esac
   bash "$project/tools/testing/compiler-diagnostics.sh" < "$work/$name.stderr" > "$work/$name.diagnostics"

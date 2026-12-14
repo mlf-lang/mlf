@@ -44,13 +44,14 @@ def check_diagnostics(folder: Path, compiler: Path, reference: Path | None = Non
     (folder / "A.emlf").write_text("module A (value) where\nvalue = 41\n")
     (folder / "B.emlf").write_text("module B (value) where\nvalue = True\n")
     main = folder / "Test.emlf"
-    mismatch = b'Inference: type constructor mismatch: Con "Bool" [] versus Con "Int" []\n'
+    mismatch_shadow = f"Inference: {main}:3:19: type constructor mismatch: Bool versus Int\n".encode()
+    mismatch_dict = f"Inference: {main}: type constructor mismatch: Bool versus Int\n".encode()
     cases = [
         ("ambiguous imports", "import A\nimport B\nmain = value\n",
          f"ModuleResolution: {main}: ambiguous name value: A.value, B.value\n".encode()),
-        ("local shadow", "import qualified A as X\nmain = (\\value -> addInt (X.value) value) True\n", mismatch),
+        ("local shadow", "import qualified A as X\nmain = (\\value -> addInt (X.value) value) True\n", mismatch_shadow),
         ("generated dictionary", "class Tag a where { tag :: a -> Int }\n"
-         "instance Tag Bool where { tag x = x }\nmain = tag True\n", mismatch),
+         "instance Tag Bool where { tag x = x }\nmain = tag True\n", mismatch_dict),
         ("unresolved spelling", "import qualified A as X\nmain = X.missing\n",
          f"ModuleResolution: {main}: name is not in scope: X.missing\n".encode()),
         ("source location", "main = (1 + ) +\n", f"Parsing: {main}:2:13: unexpected ); expected False\n".encode()),
@@ -77,9 +78,9 @@ def check_diagnostics(folder: Path, compiler: Path, reference: Path | None = Non
               '["a","first"] -> 1; ["b","second"] -> False; _ -> ')
     for label, fallback, expected in [
         ("ground pattern first mismatch", "False",
-         b'Inference: type constructor mismatch: Con "Int" [] versus Con "Bool" []\n'),
+         f"Inference: {shared}:4:42: type constructor mismatch: Int versus Bool\n".encode()),
         ("ground pattern original graph IDs", r"\x -> x",
-         b'Inference: type constructor mismatch: Con "Bool" [] versus Arr 3 3\n'),
+         f"Inference: {shared}:4:42: type constructor mismatch: Bool versus a -> a\n".encode()),
     ]:
         shared.write_text(header + fallback + " }; main = pick }\n")
         expect(shared, label, expected)

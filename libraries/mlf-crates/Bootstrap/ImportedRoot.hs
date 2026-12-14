@@ -262,7 +262,7 @@ module Bootstrap.ImportedRoot
       lowered <- Surface.lowerExpression expression;
       C.validateAnnotations datatypes lowered;
       if null signatures then do {
-        result <- C.startGenerationWithCache memo (C.build datatypes M.empty Nothing M.empty (C.desugar lowered));
+        result <- C.startGenerationWithCacheUsing True memo (C.build datatypes M.empty Nothing M.empty (C.desugar lowered));
         case result of { (,,) typed (C.Generation graph equalities steps) cache -> do {
           validate graph;
           Right ((,,,) (Constraints graph typed (reverse equalities) (reverse steps)) [] [] cache)
@@ -277,7 +277,7 @@ module Bootstrap.ImportedRoot
             "direct import contract is not closed") signatures;
           definitions <- traverseEither parameter parameters;
           let { admitted = case (,) compact ids of { (,) True (Just actual) -> evidenceOnly actual signatures inner; _ -> M.empty } };
-          result <- C.startGenerationWithCache memo (buildImported admitted datatypes ids definitions inner);
+          result <- C.startGenerationWithCacheUsing True memo (buildImported admitted datatypes ids definitions inner);
           case result of {
             (,,) ((,,) typed imports allocated) (C.Generation graph equalities steps) cache -> do {
               validate graph;
@@ -304,7 +304,7 @@ module Bootstrap.ImportedRoot
     ImportedEvidence key name actual -> verify key name actual
   };
   finishUsing = finishUsingChecked Checked.check;
-  finishUsingChecked = finishUsingSolver C.solvePrepared;
+  finishUsingChecked = finishUsingSolver C.solvePreparedPretty;
   finishUsingSolver solveConstraints check generateInputs signatures lowered =
     finishUsingCachedSolver (\_ -> solveConstraints) check
       (\program -> mapEither (\((,,) c i k) -> (,,,) c i k C.NoFlushCache) (generateInputs program))
@@ -386,7 +386,7 @@ module Bootstrap.ImportedRoot
   finishFileImportsUsing groundOnly compact known memo ((,) slots signatures) lowered = do {
     let { check = case known of { Nothing -> Checked.check; Just env -> Open.checkClosedIn env };
           issue phase reason = FileImportFailure (Core.prettyError (CompileError phase reason)) };
-    result <- finishUsingCachedSolverHandling issue NonGroundLocalEvidence groundOnly C.solveFileConstraintsWithCache check
+    result <- finishUsingCachedSolverHandling issue NonGroundLocalEvidence groundOnly C.solveFileConstraintsWithCachePretty check
       (generateUsingWithCache compact known memo False slots signatures) signatures lowered;
     let { parts = case Checked.term (checkedWrapper result) of {
       XWithData ds body -> (,) ds body; body -> (,) [] body

@@ -222,7 +222,7 @@ checkCase fixture c = do
           reason = if protected then "cannot raise a protected type variable" else "type constructor mismatch:"
           diagnostic = H.unpack (C.diagnostic e)
       ensure (reason `L.isInfixOf` diagnostic) ("wrong rejection reason: " ++ diagnostic)
-      ensure (protected || ("Con \"Bool\" []" `L.isInfixOf` diagnostic && "Con \"Int\" []" `L.isInfixOf` diagnostic)) "expected Int/Bool conflict"
+      ensure (protected || ("Bool" `L.isInfixOf` diagnostic && "Int" `L.isInfixOf` diagnostic && not ("Con \"" `L.isInfixOf` diagnostic))) "expected Int/Bool conflict"
     T.Right result -> ensure (boolean "expected_acceptance" c) "expected rejection" >> checkOutput result
 xtype j = case list (J.values j) of
   [tag] | text tag == "XBot" -> T.XBot

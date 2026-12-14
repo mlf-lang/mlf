@@ -18,6 +18,7 @@ module Bootstrap.SourceCrate
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.Crate as Crate;
   import qualified Bootstrap.CrateArtifact as Artifact;
+  import qualified Bootstrap.CrateGraph as CrateGraph;
   import qualified Bootstrap.CrateSession as Session;
   import qualified Bootstrap.Separate as Separate;
   import qualified Bootstrap.X.Checked as Checked;
@@ -101,6 +102,11 @@ module Bootstrap.SourceCrate
       (SLetRec []) source);
     (,,) names headers ((,) lowered dictionaries) <- mapLeft (\err -> case err of {
       CompileError ModuleResolution message -> CompileError ModuleResolution (Modules.sourcePath source ++ ": " ++ message);
+      CompileError Inference message ->
+        let { path = Modules.sourcePath source } in
+        if CrateGraph.isRealSourceFile path && not (CrateGraph.startsWithText (path ++ ":") message)
+        then CompileError Inference (path ++ (": " ++ message))
+        else err;
       _ -> err
     }) (lower program);
     case lowered of {
@@ -123,7 +129,7 @@ module Bootstrap.SourceCrate
   } of {
     Left error -> ioReturn (Left error);
     Right ((,,) names headers lowered) ->
-      Session.compileExpressionRoot storage identity owner entry names interfaces headers lowered
+      Session.compileExpressionRootWithPath storage (Modules.sourcePath source) identity owner entry names interfaces headers lowered
   } };
 
   insertScriptEntry :: String -> SExpr -> Either String SExpr;

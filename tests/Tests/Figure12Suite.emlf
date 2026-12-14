@@ -35,7 +35,7 @@ testCase c source = do
    let protected = S.elem eqString (caseId c) ((:) "A8" ((:) "E1a" []))
    let reason = if protected then "cannot raise a protected type variable" else "type constructor mismatch:"
    A.assert (H.contains reason (diagnostic err)) ("wrong rejection reason: " ++ prettyError err)
-   A.assert (protected || H.contains "Con \"Bool\" []" (diagnostic err) && H.contains "Con \"Int\" []" (diagnostic err)) "expected Int/Bool conflict"
+   A.assert (protected || H.contains "Bool" (diagnostic err) && H.contains "Int" (diagnostic err) && S.not (H.contains "Con \"" (diagnostic err))) "expected Int/Bool conflict"
    return "rejected"
   Right result -> do
    A.assert (expectedAcceptance c) ("expected rejection: " ++ prettyType (inferredType result))

@@ -33,6 +33,7 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.SourceEquality as SourceEquality;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.Compiler as C;
+  import qualified Bootstrap.CompilerCore as Core;
   import qualified Bootstrap.SourceCrate as SourceCrate;
   import qualified Bootstrap.BuiltinPreludeContext as BuiltinContext;
   import qualified Bootstrap.Constraint as Constraint;
@@ -345,6 +346,15 @@ module MLF.Tests.SharedFrontend where {
     if stringLength text < stringLength suffix then False
     else eqString (stringSlice text (stringLength text - stringLength suffix)
                    (stringLength suffix)) suffix;
+  recursiveContains :: String -> String -> Bool;
+  recursiveContains needle haystack = let {
+    nLen = stringLength needle;
+    hLen = stringLength haystack;
+    go i =
+      if i + nLen > hLen then False
+      else if eqString needle (stringSlice haystack i nLen) then True
+      else go (i + 1)
+  } in go 0;
   recursiveRejected :: String -> String -> String -> IO ();
   recursiveRejected label program diagnostic = do {
     compilation <- C.compile "RecursiveInference.emlf" program;
@@ -352,8 +362,10 @@ module MLF.Tests.SharedFrontend where {
       Left error -> do {
         check (label ++ " inference phase")
           (case C.phase error of { Inference -> True; _ -> False });
+        let { msg = C.diagnostic error };
         check (label ++ " diagnostic")
-          (recursiveStartsWith diagnostic (C.diagnostic error))
+          (recursiveStartsWith diagnostic msg ||
+           (recursiveStartsWith "RecursiveInference.emlf:" msg && recursiveContains diagnostic msg))
       };
       Right _ -> check (label ++ " unexpectedly accepted") False
     }
@@ -489,7 +501,9 @@ module MLF.Tests.SharedFrontend where {
           suffix = "ambiguous uses need a type annotation"
         };
         check (label ++ " missing or ambiguous evidence")
-          (recursiveStartsWith prefix message && recursiveEndsWith suffix message)
+          ((recursiveStartsWith prefix message ||
+            (recursiveStartsWith "RecursiveInference.emlf:" message && recursiveContains prefix message)) &&
+           recursiveEndsWith suffix message)
       };
       Right _ -> check (label ++ " unexpectedly accepted") False
     }
@@ -1136,7 +1150,7 @@ module MLF.Tests.SharedFrontend where {
     check "live alias forall constructor remains explicit residual"
       (case compilation of {
         Left error -> (case C.phase error of { Verification -> True; _ -> False }) &&
-          eqString "elaboration changed the inferred type" (C.diagnostic error);
+          eqString "FrontendRepair.emlf: elaboration changed the inferred type" (C.diagnostic error);
         Right _ -> False
       });
     frontendRepairSourceFieldPureChecks
@@ -2768,9 +2782,11 @@ module MLF.Tests.SharedFrontend where {
               (mlfHeader ++ "module Main where\nimport MLF.Primitive\n" ++ classDecl ++ text);
             case result of {
               Left err -> let { message = C.prettyError err;
-                    missingInstance = "Resolution: no instance or given constraint for " } in
-                check (text ++ " / " ++ message) (recursiveStartsWith missingInstance message ||
-                  recursiveStartsWith ("Verification: " ++ missingInstance) message);
+                    missingInstance = "no instance or given constraint for " } in
+                check (text ++ " / " ++ message)
+                  ((recursiveStartsWith "Resolution: Main.emlf:" message ||
+                    recursiveStartsWith "Verification: Resolution: " message) &&
+                   recursiveContains missingInstance message);
               Right _ -> check ("missing C () accepted for " ++ text) False
             }
           } };
@@ -3335,10 +3351,11 @@ module MLF.Tests.SharedFrontend where {
          Left err ->
            let {
              message = C.prettyError err;
-             missingInstance = "Resolution: no instance or given constraint for "
+             missingInstance = "no instance or given constraint for "
            } in
-           recursiveStartsWith missingInstance message ||
-             recursiveStartsWith ("Verification: " ++ missingInstance) message;
+           (recursiveStartsWith "Resolution: script.emlf:" message ||
+            recursiveStartsWith "Verification: Resolution: " message) &&
+             recursiveContains missingInstance message;
          Right _ -> False
        });
     noPreludeEq <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "script.emlf"
@@ -3423,14 +3440,14 @@ module MLF.Tests.SharedFrontend where {
       (mlfHeader ++ "import MLF.Primitive\ndata Maybe a = Nothing | Just a\n(\\(Just x) -> x) (Just 1)");
     check "refutable single-clause constructor lambda stays statically non-exhaustive"
       (case refutableCtorLambda of {
-         Left (CompileError Inference message) -> recursiveStartsWith "non-exhaustive case; missing: Nothing" message;
+         Left (CompileError Inference message) -> recursiveStartsWith "script.emlf:4:15: non-exhaustive case; missing: Nothing" message;
          _ -> False
        });
     refutableRank2CtorLambda <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
       (mlfHeader ++ "import MLF.Primitive\ndata Maybe a = Nothing | Just a\n(\\(f :: forall a. a -> a) (Just x) -> f x) (\\z -> z) (Just 1)");
     check "Rank-2 annotated + refutable constructor lambda stays statically non-exhaustive"
       (case refutableRank2CtorLambda of {
-         Left (CompileError Inference message) -> recursiveStartsWith "non-exhaustive case; missing: Nothing" message;
+         Left (CompileError Inference message) -> recursiveStartsWith "script.emlf:4:39: non-exhaustive case; missing: Nothing" message;
          _ -> False
        });
     refutableLitLambda <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
@@ -3603,7 +3620,9 @@ module MLF.Tests.SharedFrontend where {
     expectFail label mode text expectedPhase expectedSub = do {
       result <- compileScript mode text;
       check label (case result of {
-        Left (CompileError p message) -> eqString (showPhase p) (showPhase expectedPhase) && recursiveStartsWith expectedSub message;
+        Left (CompileError p message) -> eqString (showPhase p) (showPhase expectedPhase) &&
+          (recursiveStartsWith expectedSub message ||
+           (recursiveStartsWith "script.emlf:" message && recursiveContains expectedSub message));
         Right _ -> False
       })
     };
@@ -5257,6 +5276,178 @@ module MLF.Tests.SharedFrontend where {
          "main = let { w@(a :: Int) = 42 } in w",
          "data R = R Int\nmain = let { R { f = x } = R 1 } in x"])
   };
+  readableDiagnosticsChecks :: IO ();
+  readableDiagnosticsChecks = let {
+    containsText needle haystack = let {
+      nLen = stringLength needle;
+      hLen = stringLength haystack;
+      go i =
+        if i + nLen > hLen then False
+        else if eqString needle (stringSlice haystack i nLen) then True
+        else go (i + 1)
+    } in go 0;
+    noRawTokens msg =
+      not (containsText "Con \"" msg) &&
+      not (containsText "Arr " msg) &&
+      not (containsText "TyApp " msg) &&
+      not (containsText "TyCon \"" msg) &&
+      not (containsText "KArrow" msg) &&
+      not (containsText "Star" msg) &&
+      not (containsText "Module_c1_" msg) &&
+      not (containsText "instance_" msg);
+    checkDiag label path body expectedParts = do {
+      result <- C.compileModulesWithPrelude ImplicitPrelude M.empty path (mlfHeader ++ body);
+      check label (case result of {
+        Left (CompileError Inference msg) ->
+          noRawTokens msg && all (\part -> containsText part msg) expectedParts;
+        _ -> False
+      })
+    }
+  } in do {
+    checkDiag "readable Bool vs Int with file:line:col" "demo/Mismatch.emlf"
+      "module Mismatch where\nmain = addInt 1 True\n"
+      ["demo/Mismatch.emlf:3:8: ", "type constructor mismatch:", "Bool versus Int"];
+    checkDiag "readable arrow vs Double with parens" "demo/Arrow.emlf"
+      "module Arrow where\nf :: Double\nf = \\x -> x + 1\nmain = f\n"
+      ["demo/Arrow.emlf:4:", "type constructor mismatch:", "Int -> Int", "Double"];
+    checkDiag "readable polymorphic arrow vs Bool" "demo/PolyArrow.emlf"
+      "module PolyArrow where\nf :: Bool\nf = (\\x -> x)\nmain = f\n"
+      ["demo/PolyArrow.emlf:4:", "type constructor mismatch:", "Bool", "a -> a"];
+    checkDiag "readable list sugar [Int] vs Bool" "demo/ListSugar.emlf"
+      "module ListSugar where\nf :: [Int]\nf = True\nmain = f\n"
+      ["demo/ListSugar.emlf: in ListSugar.f: ", "type constructor mismatch: Bool versus [Int]"];
+    checkDiag "readable tuple sugar (Int, Bool) vs Int" "demo/TupleSugar.emlf"
+      "module TupleSugar where\nf :: (Int, Bool)\nf = 42\nmain = f\n"
+      ["demo/TupleSugar.emlf: in TupleSugar.f: ", "type constructor mismatch: Int versus (Int, Bool)"];
+    checkDiag "readable Skolem mismatch without raw numeric id" "demo/Skolem.emlf"
+      "module Skolem where\nf :: forall a. a -> Int\nf x = x\nmain = f 1\n"
+      ["demo/Skolem.emlf:4:", "type constructor mismatch:", "Skolem a", "Int"];
+    checkDiag "readable distinct Skolems a vs b" "demo/TwoSkolems.emlf"
+      "module TwoSkolems where\nf :: forall a b. a -> b\nf x = x\nmain = f 1\n"
+      ["demo/TwoSkolems.emlf:4:", "type constructor mismatch:", "Skolem a", "Skolem b"];
+    checkDiag "readable ST a vs IO higher-kinded mismatch" "demo/STvsIO.emlf"
+      "module STvsIO where\nmain :: IO Int\nmain = stReturn 1\n"
+      ["demo/STvsIO.emlf:4:", "type constructor mismatch:", "ST a", "IO"];
+    checkDiag "higher-kinded application mismatch renders readable types with location" "demo/KindMismatch.emlf"
+      "module KindMismatch where\ndata Box a = Box a\nf :: forall (f :: * -> *). f Int -> Int\nf _ = 0\nmain = f (1 :: Int)\n"
+      ["demo/KindMismatch.emlf:6:", "type constructor mismatch:"];
+    checkDiag "upper-layer kind mismatch renders * and * -> * with location" "demo/KindErr.emlf"
+      "module KindErr where\ndata Box a = Box a\nmain :: Box IO\nmain = panic \"unused\"\n"
+      ["demo/KindErr.emlf:", "kind mismatch:", "*", "* -> *"];
+    checkDiag "literal-only failing decl gets file: in <decl>: fallback" "demo/LiteralOnly.emlf"
+      "module LiteralOnly where\nbad :: Int\nbad = True\nmain = bad\n"
+      ["demo/LiteralOnly.emlf: in LiteralOnly.bad: ", "type constructor mismatch: Bool versus Int"];
+    do {
+      let {
+        libSource = mlfHeader ++ "module Lib where\nbad :: Int\nbad = True\n";
+        mainSource = mlfHeader ++ "module Main where\nimport Lib\nmain = bad\n";
+        libs = M.fromList compareString [(,) "Lib" ((,) "demo/Lib.emlf" libSource)]
+      };
+      multiResult <- C.compileModulesWithPrelude ImplicitPrelude libs "demo/Main.emlf" mainSource;
+      check "cross-module literal-only failure attributes to defining Lib.emlf, not Main.emlf"
+        (case multiResult of {
+          Left (CompileError Inference msg) ->
+            noRawTokens msg &&
+            containsText "demo/Lib.emlf: in Lib.bad: " msg &&
+            containsText "type constructor mismatch: Bool versus Int" msg &&
+            not (containsText "demo/Main.emlf" msg);
+          _ -> False
+        })
+    };
+    checkDiag "standalone script fallback omits internal crate-entry name" "demo/Script.emlf"
+      "(\\x -> 42) :: forall a. a -> a\n"
+      ["demo/Script.emlf: cannot instantiate a rigid or protected type variable"];
+    checkDiag "instance method mismatch never leaks internal instance_ prefix" "demo/InstDict.emlf"
+      "module InstDict where\nclass Tag a where { tag :: a -> Int }\ninstance Tag Bool where { tag x = x }\nmain = tag True\n"
+      ["demo/InstDict.emlf: type constructor mismatch:", "Bool versus Int"];
+    check "direct-AST CompilerCore.finishCompilation stays readable with zero fake file"
+      (case Core.finishCompilation ((,) (SProgram [] (SAnn (SBoolLit True) (SAnnotation [] (SCon "Int" [])))) M.empty) of {
+        Left (CompileError Inference msg) ->
+          eqString msg "type constructor mismatch: Bool versus Int" && noRawTokens msg;
+        _ -> False
+      });
+    do {
+      let {
+        badAnn = SAnn (SBoolLit True) (SAnnotation [] (SCon "Int" []));
+        recProg = SProgram [] (SLetRec [(,,) "bad" InferRecursive badAnn] (SVar "bad"));
+        isPrettyBoolInt res = case res of {
+          Left (CompileError Inference msg) ->
+            containsText "type constructor mismatch:" msg &&
+            containsText "Bool" msg &&
+            containsText "Int" msg &&
+            noRawTokens msg;
+          _ -> False
+        }
+      };
+      compiledRec <- C.compileProgram recProg;
+      check "SLetRec early-flush errors stay readable across CompilerCore, compileProgram and generateProgramPretty while raw generateProgram preserves oracle"
+        (isPrettyBoolInt (Core.finishCompilation ((,) recProg M.empty)) &&
+         isPrettyBoolInt compiledRec &&
+         (case Constraint.generateProgramPretty recProg of {
+            Left msg ->
+              containsText "type constructor mismatch:" msg &&
+              containsText "Bool" msg &&
+              containsText "Int" msg &&
+              noRawTokens msg;
+            _ -> False
+          }) &&
+         (case Constraint.generateProgram recProg of {
+            Left msg -> containsText "Con \"Bool\" []" msg && containsText "Con \"Int\" []" msg;
+            _ -> False
+          }))
+    };
+    check "shared arrow DAG (30 levels, 2^30 leaves) stays bounded with ... in Graph.unifyPretty"
+      (let {
+         buildDag i acc =
+           if i > 32 then acc
+           else buildDag (i + 1) ((:) ((,) i (Graph.mkNode (GArr (i - 1) (i - 1)) (Just 0) Flexible)) acc);
+         dagNodes = IM.fromList (buildDag 3
+           [(,) 0 (Graph.mkNode (GGen 33) Nothing Flexible),
+            (,) 1 (Graph.mkNode (GCon "Bool" []) (Just 0) Flexible),
+            (,) 2 (Graph.mkNode (GCon "Int" []) (Just 0) Flexible),
+            (,) 33 (Graph.mkNode (GArr 1 32) (Just 0) Flexible)]);
+         gDag = Graph.mkGraph dagNodes IM.empty 34;
+         isBoundedDag res = case res of {
+           Left msg ->
+             stringLength msg < 1024 &&
+             containsText "type constructor mismatch:" msg &&
+             containsText "Bool" msg &&
+             containsText "Int" msg &&
+             containsText "..." msg &&
+             noRawTokens msg;
+           _ -> False
+         }
+       } in
+       isBoundedDag (Graph.unifyPretty [(,) 1 32] gDag) &&
+       isBoundedDag (Graph.unifyPretty [(,) 32 1] gDag));
+    check "Graph.unifyPretty renders readable kind mismatch (* versus * -> *) while Graph.unify preserves oracle format"
+      (let {
+         gKind = Graph.mkGraph
+           (IM.fromList [(0, Graph.mkNode (GGen 3) Nothing Flexible),
+                         (1, Graph.mkNode GBot (Just 0) Flexible),
+                         (2, Graph.mkNode (GBotK (KArrow Star Star)) (Just 0) Flexible),
+                         (3, Graph.mkNode (GTyApp 2 1) (Just 0) Flexible)])
+           IM.empty 4;
+         gCon = Graph.mkGraph
+           (IM.fromList [(0, Graph.mkNode (GGen 3) Nothing Flexible),
+                         (1, Graph.mkNode (GCon "Bool" []) (Just 0) Flexible),
+                         (2, Graph.mkNode (GCon "Int" []) (Just 0) Flexible),
+                         (3, Graph.mkNode (GArr 1 2) (Just 0) Flexible)])
+           IM.empty 4
+       } in
+       (case Graph.unifyPretty [(1, 2)] gKind of {
+          Left msg -> eqString msg "kind mismatch during unification: * versus * -> *";
+          _ -> False
+        }) &&
+       (case Graph.unify [(1, 2)] gKind of {
+          Left msg -> eqString msg "kind mismatch during unification: Star versus KArrow Star Star";
+          _ -> False
+        }) &&
+       (case Graph.unify [(1, 2)] gCon of {
+          Left msg -> eqString msg "type constructor mismatch: Con \"Bool\" [] versus Con \"Int\" []";
+          _ -> False
+        }))
+  };
   frontendChecks :: IO ();
   frontendChecks =
     do {
@@ -5265,6 +5456,7 @@ module MLF.Tests.SharedFrontend where {
       mlfWhereChecks;
       mlfPatternChecks;
       sharedWhereAndLetPatternChecks;
+      readableDiagnosticsChecks;
       mlfRangeChecks;
       mlfOperatorChecks;
       mlfOperatorInterfaceChecks;
