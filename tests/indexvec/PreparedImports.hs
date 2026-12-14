@@ -76,6 +76,15 @@ mlfPreparedScriptChecks = do
   checkScript "mlf-deriving-eq" T.ImplicitPrelude
     (mlf "data Color = Red | Blue deriving Eq\nmain = if Red == Red && Red /= Blue then 42 else 0\n")
     42 True True
+  checkScript "mlf-deriving-eq-field" T.ImplicitPrelude
+    (mlf "data AuditBox a = AuditBox a deriving Eq\nmain = if AuditBox (42 :: Int) == AuditBox 42 then 42 else 0\n")
+    42 True True
+  checkScript "mlf-deriving-ord-show-field" T.ImplicitPrelude
+    (mlf "data Phantom a = Phantom deriving (Eq, Ord, Show)\ndata Wrap a = Wrap (Phantom a) deriving (Eq, Ord, Show)\ndata NoInst = NoInst\ndata AuditBox a = AuditBox a deriving (Eq, Ord, Show)\nw :: Wrap NoInst\nw = Wrap Phantom\nmain = if compare (AuditBox (1 :: Int)) (AuditBox 2) == LT && eqString (textFromChars (show (AuditBox (42 :: Int)))) \"AuditBox 42\" && compare w w == EQ && eqString (textFromChars (show w)) \"Wrap Phantom\" then 42 else 0\n")
+    42 True True
+  checkScript "mlf-deriving-ord-zero-field-super" T.ImplicitPrelude
+    (mlf "data Flag a = Flag deriving Ord\ninstance Eq a => Eq (Flag a) where\n  (==) _ _ = True\nmain = if compare (Flag :: Flag Int) Flag == EQ then 42 else 0\n")
+    42 True True
   checkScript "mlf-where-ranges-strings" T.ImplicitPrelude
     (mlf "sumList xs = case xs of\n  [] -> 0\n  x : rest -> x + sumList rest\nmain = if \"ab\" ++ \"c\" == \"abc\" then sumList [1..9] - delta else 0 where\n  delta = 3\n")
     42 True True

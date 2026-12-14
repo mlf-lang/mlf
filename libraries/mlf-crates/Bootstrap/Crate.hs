@@ -512,17 +512,6 @@ module Bootstrap.Crate where {
       body <- mapLeft (\message -> CompileError ModuleResolution (Modules.displayNames sourceNames message)) (fst parts);
       mapLeft (CompileError Inference) (do {
             let {
-              localRows = concatMap (\unit -> map (\inst -> (,) (compilationName unit) inst)
-                (Modules.resolvedInstances (compilationContents unit))) resolved;
-              describe ((,) owner row) = let { inst = R.namedInstance (Dependency.symbolName symbols) row } in
-                (,) owner ((,) (Artifact.instanceName (specIdentity spec) owner inst) inst);
-              localInstances = map describe localRows
-            };
-            inheritedInstances <- sequenceEither (externalInstanceOwners interfaces);
-            let {
-              instances = append inheritedInstances localInstances
-            };
-            let {
               externalReach =
                 M.fromList compareString
                   (concatMap
@@ -536,6 +525,30 @@ module Bootstrap.Crate where {
             };
             let {
               reach = Modules.moduleReach direct
+            };
+            let {
+              allData = append (concatMap (\p -> Artifact.crateData (snd p)) interfaces) ownData
+            };
+            let {
+              allClasses =
+                append (concatMap (\p -> Artifact.crateClasses (snd p)) interfaces) ownClasses
+            };
+            inheritedInstances <- sequenceEither (externalInstanceOwners interfaces);
+            let {
+              localRows = concatMap (\unit -> map (\inst -> (,) (compilationName unit) inst)
+                (Modules.resolvedInstances (compilationContents unit))) resolved;
+              localNamed = map (\((,) owner row) -> (,) owner (R.namedInstance (Dependency.symbolName symbols) row)) localRows
+            };
+            localSimplified <-
+              Surface.simplifyDerivedInstances allClasses
+                (map (\((,) owner ((,) _ inst)) -> (,) owner inst) inheritedInstances)
+                reach
+                localNamed;
+            let {
+              localInstances =
+                map (\((,) owner inst) -> (,) owner ((,) (Artifact.instanceName (specIdentity spec) owner inst) inst))
+                  localSimplified;
+              instances = append inheritedInstances localInstances
             };
             let {
               candidates =
@@ -552,13 +565,6 @@ module Bootstrap.Crate where {
                 } in (,) name (append (map Dependency.boundId (compilationBindings unit)) extra)
                 } in Dependency.indexedModuleScopes symbols (map group resolved) (map fst instances) candidates
               }
-            };
-            let {
-              allData = append (concatMap (\p -> Artifact.crateData (snd p)) interfaces) ownData
-            };
-            let {
-              allClasses =
-                append (concatMap (\p -> Artifact.crateClasses (snd p)) interfaces) ownClasses
             };
             let {
               dictionaries =
@@ -591,8 +597,12 @@ module Bootstrap.Crate where {
                     memberMap = M.fromList compareString (map (\m -> (,) (Modules.valueName m) m) members) };
               importedInstances <- traverseEither (\((,) _ ((,) name inst)) ->
                 mapEither ((,) name) (Surface.closeSourceInstance members memberMap inst)) inheritedInstances;
-              let { closeLocal = Surface.closeIndexedInstance (Surface.helperEdgeScope edges) };
-              local <- traverseEither (\((,) metadata row) -> mapEither ((,) (fst (snd metadata))) (closeLocal (snd row)))
+              let {
+                closeLocal = Surface.closeIndexedInstance (Surface.helperEdgeScope edges);
+                replaceContext (SInstanceDecl _ ctx _ _ _) (R.Instance vs _ c h ms) = R.Instance vs ctx c h ms
+              };
+              local <- traverseEither (\((,) metadata row) ->
+                mapEither ((,) (fst (snd metadata))) (closeLocal (replaceContext (snd (snd metadata)) (snd row))))
                 (zip localInstances localRows);
               buildPlan allNewtypes conventions body (snd parts) imported allData allClasses (map snd instances)
                 (append importedInstances local) valueScopes (map (\((,) owner _) -> candidates owner) instances)

@@ -1653,5 +1653,310 @@ module Bootstrap.Surface where {
              (reverse (nubBy eqLiteral patterns))
          };
   choose :: SExpr -> SExpr -> SExpr -> SExpr;
-  choose condition yes no = SApp (SApp (SApp (SPrimitive PIfThenElse) condition) yes) no
+  choose condition yes no = SApp (SApp (SApp (SPrimitive PIfThenElse) condition) yes) no;
+  -- Simplify raw field constraints on derived instances (marked by the
+  -- explicit "$MLF.Derived" origin sentinel) against visible instances
+  -- (builtin, external, and co-derived local instances) to minimal
+  -- Haskell 2010 variable contexts.
+  isDerivedOrigin :: SPredicate -> Bool;
+  isDerivedOrigin (SPredicate cls args) = eqString cls "$MLF.Derived" && null args;
+  isDerivedInstance :: SInstanceDecl -> Bool;
+  isDerivedInstance (SInstanceDecl _ ctx _ _ _) = any isDerivedOrigin ctx;
+  eqSTypeBasic :: SType -> SType -> Bool;
+  eqSTypeBasic a b =
+    case (,) a b of {
+      (,) (STVar x) (STVar y) -> eqString x y;
+      (,) SBottom SBottom -> True;
+      (,) (SCon n1 xs) (SCon n2 ys) -> eqString n1 n2 && eqList eqSTypeBasic xs ys;
+      (,) (STypeApp f1 a1) (STypeApp f2 a2) -> eqSTypeBasic f1 f2 && eqSTypeBasic a1 a2;
+      (,) (SArrow a1 b1) (SArrow a2 b2) -> eqSTypeBasic a1 a2 && eqSTypeBasic b1 b2;
+      _ -> False
+    };
+  eqSPredBasic :: SPredicate -> SPredicate -> Bool;
+  eqSPredBasic (SPredicate c1 as1) (SPredicate c2 as2) =
+    eqString c1 c2 && eqList eqSTypeBasic as1 as2;
+  compareListBy :: forall a. (a -> a -> Int) -> [] a -> [] a -> Int;
+  compareListBy cmp xs ys =
+    case (,) xs ys of {
+      (,) [] [] -> 0;
+      (,) [] _ -> 0 - 1;
+      (,) _ [] -> 1;
+      (,) ((:) a ar) ((:) b br) ->
+        let { c = cmp a b } in
+        if c == 0 then compareListBy cmp ar br else c
+    };
+  compareSTypeBasic :: Map String Int -> SType -> SType -> Int;
+  compareSTypeBasic varOrder a b =
+    let {
+      tag ty =
+        case ty of {
+          STVar _ -> 0;
+          SBottom -> 1;
+          SCon _ _ -> 2;
+          STypeApp _ _ -> 3;
+          SArrow _ _ -> 4;
+          _ -> 5
+        };
+      ta = tag a;
+      tb = tag b
+    } in
+    if ta /= tb then compareInt ta tb
+    else case (,) a b of {
+           (,) (STVar x) (STVar y) ->
+             let {
+               ox = M.findWithDefault compareString (0 - 1) x varOrder;
+               oy = M.findWithDefault compareString (0 - 1) y varOrder
+             } in
+             if ox /= oy then compareInt ox oy else compareString x y;
+           (,) (SCon n1 xs) (SCon n2 ys) ->
+             let { cn = compareString n1 n2 } in
+             if cn /= 0 then cn else compareListBy (compareSTypeBasic varOrder) xs ys;
+           (,) (STypeApp f1 a1) (STypeApp f2 a2) ->
+             let { cf = compareSTypeBasic varOrder f1 f2 } in
+             if cf /= 0 then cf else compareSTypeBasic varOrder a1 a2;
+           (,) (SArrow a1 b1) (SArrow a2 b2) ->
+             let { ca = compareSTypeBasic varOrder a1 a2 } in
+             if ca /= 0 then ca else compareSTypeBasic varOrder b1 b2;
+           _ -> 0
+         };
+  compareSPredBasic :: Map String Int -> SPredicate -> SPredicate -> Int;
+  compareSPredBasic varOrder (SPredicate c1 as1) (SPredicate c2 as2) =
+    let { cc = compareString c1 c2 } in
+    if cc /= 0 then cc else compareListBy (compareSTypeBasic varOrder) as1 as2;
+  matchHeadType :: Map String SType -> SType -> SType -> Maybe (Map String SType);
+  matchHeadType subst pat target =
+    case pat of {
+      STVar v ->
+        case M.lookup compareString v subst of {
+          Nothing -> Just (M.insert compareString v target subst);
+          Just prev -> if eqSTypeBasic prev target then Just subst else Nothing
+        };
+      SBottom -> case target of { SBottom -> Just subst; _ -> Nothing };
+      SCon n1 as1 ->
+        case target of {
+          SCon n2 as2 ->
+            if eqString n1 n2 && length as1 == length as2
+            then matchHeadTypes subst as1 as2
+            else Nothing;
+          _ -> Nothing
+        };
+      STypeApp f1 a1 ->
+        case target of {
+          STypeApp f2 a2 ->
+            case matchHeadType subst f1 f2 of {
+              Nothing -> Nothing;
+              Just s1 -> matchHeadType s1 a1 a2
+            };
+          _ -> Nothing
+        };
+      SArrow a1 b1 ->
+        case target of {
+          SArrow a2 b2 ->
+            case matchHeadType subst a1 a2 of {
+              Nothing -> Nothing;
+              Just s1 -> matchHeadType s1 b1 b2
+            };
+          _ -> Nothing
+        };
+      _ -> Nothing
+    };
+  matchHeadTypes :: Map String SType -> [] SType -> [] SType -> Maybe (Map String SType);
+  matchHeadTypes subst ps ts =
+    case (,) ps ts of {
+      (,) [] [] -> Just subst;
+      (,) ((:) p pr) ((:) t tr) ->
+        case matchHeadType subst p t of {
+          Nothing -> Nothing;
+          Just s1 -> matchHeadTypes s1 pr tr
+        };
+      _ -> Nothing
+    };
+  substSTypeBasic :: Map String SType -> SType -> SType;
+  substSTypeBasic subst ty =
+    case ty of {
+      STVar v -> M.findWithDefault compareString ty v subst;
+      SArrow a b -> SArrow (substSTypeBasic subst a) (substSTypeBasic subst b);
+      SCon n as -> SCon n (map (substSTypeBasic subst) as);
+      STypeApp f a -> STypeApp (substSTypeBasic subst f) (substSTypeBasic subst a);
+      SForall fl v b body ->
+        let { s' = M.delete compareString v subst } in
+        SForall fl v (substSTypeBasic subst b) (substSTypeBasic s' body);
+      SQualified ps body ->
+        SQualified (map (\(SPredicate c as) -> SPredicate c (map (substSTypeBasic subst) as)) ps)
+          (substSTypeBasic subst body);
+      _ -> ty
+    };
+  directSupers :: Map String SClassDecl -> SPredicate -> [] SPredicate;
+  directSupers classMap (SPredicate c args) =
+    case M.lookup compareString c classMap of {
+      Just (SClassDecl _ params supers _) ->
+        if length params == length args
+        then let { s = M.fromList compareString (zip (map fst params) args) } in
+             map (\(SPredicate sc sargs) -> SPredicate sc (map (substSTypeBasic s) sargs)) supers
+        else [];
+      Nothing -> []
+    };
+  strictSuperClosure :: Map String SClassDecl -> SPredicate -> [] SPredicate;
+  strictSuperClosure classMap seed =
+    let {
+      go budget seen acc work =
+        if budget <= 0
+        then acc
+        else case work of {
+               [] -> acc;
+               (:) p rest ->
+                 if elem eqSPredBasic p seen
+                 then go budget seen acc rest
+                 else go (budget - 1) ((:) p seen) ((:) p acc) (append (directSupers classMap p) rest)
+             }
+    } in go 256 ((:) seed []) [] (directSupers classMap seed);
+  pruneEntailedPredicates :: Map String SClassDecl -> [] SPredicate -> [] SPredicate;
+  pruneEntailedPredicates classMap preds =
+    let {
+      unique = nubBy eqSPredBasic preds;
+      supersOf = map (\p -> (,) p (strictSuperClosure classMap p)) unique;
+      entails q p =
+        case find (\((,) x _) -> eqSPredBasic x q) supersOf of {
+          Just ((,) _ ps) -> elem eqSPredBasic p ps;
+          Nothing -> False
+        };
+      go kept remaining =
+        case remaining of {
+          [] -> reverse kept;
+          (:) p rest ->
+            if any (\other -> entails other p) (append kept rest)
+            then go kept rest
+            else go ((:) p kept) rest
+        }
+    } in go [] unique;
+  simplifyDerivedInstances :: [] SClassDecl ->
+                              [] ((,) String SInstanceDecl) ->
+                              Map String (Set String) ->
+                              [] ((,) String SInstanceDecl) ->
+                              Either String ([] ((,) String SInstanceDecl));
+  simplifyDerivedInstances classes externalInstances reach localInstances =
+    if not (any (\((,) _ inst) -> isDerivedInstance inst) localInstances)
+    then Right localInstances
+    else let {
+      classMap = M.fromList compareString (map (\d@(SClassDecl n _ _ _) -> (,) n d) classes);
+      visible owner target =
+        if M.null reach then True
+        else Set.member compareString target (M.findWithDefault compareString (Set.singleton owner) owner reach);
+      isParamVar paramSet ty =
+        case ty of {
+          STVar v -> Set.member compareString v paramSet;
+          _ -> False
+        };
+      meta =
+        map
+          (\((,) owner inst@(SInstanceDecl _ ctx cls headArgs _)) ->
+             let { isDer = isDerivedInstance inst } in
+             (,,,) owner inst isDer
+               (if isDer
+                then append (filter (\p -> not (isDerivedOrigin p)) ctx)
+                       (strictSuperClosure classMap (SPredicate cls headArgs))
+                else []))
+          localInstances;
+      initialCtxs =
+        map (\((,,,) _ (SInstanceDecl _ ctx _ _ _) isDer _) -> if isDer then [] else ctx) meta;
+      findMatch avail cls args =
+        case avail of {
+          [] -> Nothing;
+          (:) (SInstanceDecl _ cctx ccls chead _) rest ->
+            if eqString ccls cls && length chead == length args
+            then case matchHeadTypes M.empty chead args of {
+                   Just subst -> Just ((,) cctx subst);
+                   Nothing -> findMatch rest cls args
+                 }
+            else findMatch rest cls args
+        };
+      reduceWork stepsLeft paramSet avail seen acc work =
+        case work of {
+          [] -> Right acc;
+          (:) ((,) depth p@(SPredicate cls args)) rest ->
+            if elem eqSPredBasic p seen
+            then reduceWork stepsLeft paramSet avail seen acc rest
+            else if stepsLeft <= 0 || depth > 64
+            then Left ("derived instance context simplification exceeded reduction limit for " ++ cls)
+            else let { seen' = (:) p seen } in
+                 if not (null args) && all (isParamVar paramSet) args
+                 then let { acc' = if elem eqSPredBasic p acc then acc else (:) p acc } in
+                      reduceWork stepsLeft paramSet avail seen' acc' rest
+                 else case findMatch avail cls args of {
+                        Just ((,) cctx subst) ->
+                          let {
+                            expanded =
+                              map (\(SPredicate pc pas) -> (,) (depth + 1) (SPredicate pc (map (substSTypeBasic subst) pas))) cctx
+                          } in
+                          reduceWork (stepsLeft - 1) paramSet avail seen' acc (append expanded rest);
+                        Nothing -> reduceWork stepsLeft paramSet avail seen' acc rest
+                      }
+        };
+      orderPreds vars preds =
+        let {
+          pruned = pruneEntailedPredicates classMap (nubBy eqSPredBasic preds);
+          varOrder =
+            M.fromList compareString
+              (zip (map fst vars) (if null vars then [] else range 0 (length vars - 1)));
+          varSet = Set.fromList compareString (map fst vars);
+          isSingleParam p =
+            case p of {
+              SPredicate _ ((:) (STVar w) []) -> Set.member compareString w varSet;
+              _ -> False
+            };
+          forParam ((,) v _) =
+            sortBy (\(SPredicate c1 _) (SPredicate c2 _) -> compareString c1 c2)
+              (filter (\p -> case p of { SPredicate _ ((:) (STVar w) []) -> eqString v w; _ -> False }) pruned);
+          multi =
+            sortBy (compareSPredBasic varOrder)
+              (filter (\p -> not (isSingleParam p)) pruned)
+        } in append (concatMap forParam vars) multi;
+      derivedCount = length (filter (\((,,,) _ _ isDer _) -> isDer) meta);
+      varBudget =
+        sum (map (\((,,,) _ (SInstanceDecl vs _ _ _ _) isDer _) -> if isDer then max 1 (length vs) else 0) meta);
+      fixLimit = max 64 (varBudget * max 1 (length classes) * 4 + derivedCount * 4 + 16);
+      iterateFix limit currentCtxs =
+        do {
+          let {
+            currentLocals =
+              zipWith
+                (\((,,,) owner (SInstanceDecl vars _ cls headArgs methods) _ _) ctx ->
+                   (,) owner (SInstanceDecl vars ctx cls headArgs methods))
+                meta
+                currentCtxs;
+            allPool = append externalInstances currentLocals
+          };
+          nextCtxs <-
+            traverseEither
+              (\((,) ((,,,) owner (SInstanceDecl vars _ _ _ _) isDer rawWanted) oldCtx) ->
+                 if not isDer
+                 then Right oldCtx
+                 else do {
+                   let {
+                     paramSet = Set.fromList compareString (map fst vars);
+                     avail = map snd (filter (\((,) instOwner _) -> visible owner instOwner) allPool);
+                     stepLimit = max 512 (length rawWanted * 16)
+                   };
+                   reduced <- reduceWork stepLimit paramSet avail [] [] (map (\p -> (,) 0 p) rawWanted);
+                   Right (orderPreds vars reduced)
+                 })
+              (zip meta currentCtxs);
+          if eqList (eqList eqSPredBasic) currentCtxs nextCtxs
+          then Right nextCtxs
+          else if limit <= 0
+          then Left "derived instance context simplification did not converge"
+          else iterateFix (limit - 1) nextCtxs
+        }
+    } in
+    mapEither
+      (\finalCtxs ->
+         zipWith
+           (\((,,,) owner (SInstanceDecl vars _ cls headArgs methods) _ _) ctx ->
+              (,) owner (SInstanceDecl vars ctx cls headArgs methods))
+           meta
+           finalCtxs)
+      (iterateFix fixLimit initialCtxs);
+  simplifyProgramDerivedInstances :: [] SClassDecl -> [] SInstanceDecl -> Either String ([] SInstanceDecl);
+  simplifyProgramDerivedInstances classes instances =
+    mapEither (map snd) (simplifyDerivedInstances classes [] M.empty (map (\i -> (,) "" i) instances))
 }

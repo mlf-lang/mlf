@@ -1,7 +1,7 @@
 {
   "format": 1,
   "source_syntax": "shared-haskell-v1",
-  "frontend_semantics": "mlf-frontend/shared-haskell-v1/13",
+  "frontend_semantics": "mlf-frontend/shared-haskell-v1/14",
   "primitive_abi": "mlf-primitive-138-v13",
   "source_roots": [
     "libraries/mlf-async",
@@ -905,5 +905,5 @@
     "host/ghc/app/source-smoke/Main.hs",
     "host/ghc/app/builtin-prelude/Main.hs"
   ],
-  "builtin_interface": "mlf-primitive/shared-haskell-v1/18"
+  "builtin_interface": "mlf-primitive/shared-haskell-v1/19"
 }

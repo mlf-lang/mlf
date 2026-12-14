@@ -1335,9 +1335,16 @@ module Bootstrap.InferenceUnit where {
   -- the graph elaborator, including replacement of a lexical given frame.
   groundWanted = groundWantedUsing (\_ -> Nothing);
   groundWantedUsing select datatypes scoped givens globals names refs dictionary state = do {
-    ensure (not scoped || all (\((,) _ ref) -> hasDeclRef ref) refs) "lexical binding in module evidence environment";
+    let { matched = if scoped then select refs else Nothing };
+    case matched of {
+      Just _ -> Right ();
+      Nothing -> ensure (not scoped || all (\((,) _ ref) -> hasDeclRef ref) refs) "lexical binding in module evidence environment"
+    };
     declaration <- Data.lookupDatatype datatypes dictionary;
-    candidates <- traverseEither (groundCandidateReference globals names) refs;
+    candidates <- case matched of {
+      Just _ -> Right [];
+      Nothing -> traverseEither (groundCandidateReference globals names) refs
+    };
     (,) arguments next <- groundParameters state (Data.datatypeParameters declaration);
     let {
       wanted = GroundCon dictionary arguments;
@@ -1351,10 +1358,14 @@ module Bootstrap.InferenceUnit where {
           locals <- types givens;
           mapLeft Evidence.evidenceFailureMessage (resolveFrom gamma locals ty)
         } };
-        if scoped then case select refs of {
+        case matched of {
           Just prepared -> inScope prepared;
-          Nothing -> do { authorized <- types candidates; inScope (Evidence.scopedResolver datatypes authorized) }
-        } else do { authorized <- types candidates; Evidence.resolveDictionary datatypes gamma authorized ty }
+          Nothing -> do {
+            authorized <- types candidates;
+            if scoped then inScope (Evidence.scopedResolver datatypes authorized)
+            else Evidence.resolveDictionary datatypes gamma authorized ty
+          }
+        }
       }
     };
     Right ((,,) (GroundWanted resolve) wanted next)

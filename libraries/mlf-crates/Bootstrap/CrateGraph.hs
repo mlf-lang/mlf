@@ -1700,10 +1700,10 @@ module Bootstrap.CrateGraph where {
         Left e -> ioReturn (Left e);
         Right aliases -> let {
           refs = evidencePayloadReads dependencies;
-          enabled = not trial && length candidates <= 64;
+          enabled = not trial && length candidates <= 128;
           retained = if enabled then evidenceForBatch memo refs candidates aliases else Nothing;
           group = groupIdentity slots;
-          resolver = Evidence.resolveDictionaryDetailed (Open.dataEnvironment env) M.empty
+          resolver = Evidence.indexedResolver (Open.dataEnvironment env) M.empty
             (map Boundary.candidateTriple candidates);
           walk proofMemo remaining active = case remaining of {
             [] -> ioReturn (Right ((,,,) [] [] active (case proofMemo of {

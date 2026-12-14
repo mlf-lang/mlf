@@ -199,6 +199,13 @@ module Bootstrap.Standalone where {
         Right (SClassProgram datatypes' classes' instances' body')
       }
     };
+  simplifyPreparedInstances :: [] SClassDecl -> [] SInstanceDecl -> [] SInstanceDecl -> Either String ([] SInstanceDecl);
+  simplifyPreparedInstances classes builtinInstances localInstances =
+    mapEither (map snd)
+      (Surface.simplifyDerivedInstances classes
+         (map (\i -> (,) "" i) builtinInstances)
+         M.empty
+         (map (\i -> (,) "" i) localInstances));
   normalizeWithScope = normalizeRoot LegacyEmlfV1;
   normalizeRoot :: SourceSyntax -> Bool -> PreludeMode -> SProgram -> Either String (Maybe ((,,) (Set String) SProgram (Map String String)));
   normalizeRoot syntax wholeScope mode original = do {
@@ -227,10 +234,15 @@ module Bootstrap.Standalone where {
           (Modules.renamedBindings selected)
       };
       bound <- Surface.bindResolved (Dependency.BoundValues symbols values) expression;
+      let {
+        allClasses = append (Modules.renamedClasses selected) cs;
+        builtinInstances = Modules.renamedInstances selected
+      };
+      simplifiedIns <- simplifyPreparedInstances allClasses builtinInstances ins;
       Right (Just ((,,) (Set.fromList compareString (map Modules.className (Modules.renamedClasses selected)))
         (SClassProgram (append (Modules.renamedDatatypes selected) ds)
-          (append (Modules.renamedClasses selected) cs)
-          (append (Modules.renamedInstances selected) ins) bound) (rewrittenDisplay root)))
+          allClasses
+          (append builtinInstances simplifiedIns) bound) (rewrittenDisplay root)))
     }
   };
   displayMap bindings typeRenames constructorRenames = let { names = Modules.canonicalEntries bindings } in
@@ -294,15 +306,19 @@ module Bootstrap.Standalone where {
       _ -> Nothing
     }
     else Nothing;
-  trustedMethod scope name = do {
-    entity <- checked (Modules.lookupEntity Modules.Terms name (scopeInterface scope));
-    case Modules.role entity of {
-      Modules.Method _ -> if eqString (Modules.owner entity) "MLF.Primitive"
-        then do { expression <- checked (Modules.resolveVariable (scopeNames scope) entity); changed expression }
-        else reject ("unrecognized compiler-generated method: " ++ name);
-      _ -> reject ("unrecognized compiler-generated method: " ++ name)
-    }
-  };
+  trustedMethod scope name =
+    case Modules.trustedPrimitiveTerm name of {
+      Just entity -> do { expression <- checked (Modules.resolveVariable (scopeNames scope) entity); changed expression };
+      Nothing -> do {
+        entity <- checked (Modules.lookupEntity Modules.Terms name (scopeInterface scope));
+        case Modules.role entity of {
+          Modules.Method _ -> if eqString (Modules.owner entity) "MLF.Primitive"
+            then do { expression <- checked (Modules.resolveVariable (scopeNames scope) entity); changed expression }
+            else reject ("unrecognized compiler-generated method: " ++ name);
+          _ -> reject ("unrecognized compiler-generated method: " ++ name)
+        }
+      }
+    };
   variable :: Scope -> Set String -> String -> Rewrite SExpr;
   variable scope bound name =
     if eqString name "$MLF.Stack.callStack" then changed (SVar name)
@@ -340,44 +356,65 @@ module Bootstrap.Standalone where {
     constructorName scope name
   };
   constructorName scope name =
-    if hasName name (localTerms scope)
-    then do { renamed <- localConstructorName scope name; unchanged (SConstructor renamed) }
-    else if D.sourceBuiltinConstructor name
-    then unchanged (SConstructor name)
-    else case facadeEntity scope Modules.Terms name of {
-      Nothing -> if mlfScope scope then reject ("constructor is not in scope: " ++ name) else unchanged (SConstructor name);
-      Just entity -> do { value <- checked (Modules.resolveConstructor (scopeNames scope) entity); changed value }
+    case Modules.trustedPrimitiveConstructor name of {
+      Just entity -> do { value <- checked (Modules.resolveConstructor (scopeNames scope) entity); changed value };
+      Nothing ->
+        if hasName name (localTerms scope)
+        then do { renamed <- localConstructorName scope name; unchanged (SConstructor renamed) }
+        else if D.sourceBuiltinConstructor name
+        then unchanged (SConstructor name)
+        else case facadeEntity scope Modules.Terms name of {
+          Nothing -> if mlfScope scope then reject ("constructor is not in scope: " ++ name) else unchanged (SConstructor name);
+          Just entity -> do { value <- checked (Modules.resolveConstructor (scopeNames scope) entity); changed value }
+        }
     };
   typeName scope input = do {
     name <- sourceReference input;
     resolvedTypeName scope name
   };
   resolvedTypeName scope name =
-    if hasName name (localTypes scope) then localTypeName scope name
-    else if D.sourceBuiltinType name then unchanged name
-    else case facadeEntity scope Modules.Types name of {
-      Nothing -> unavailableType scope name;
-      Just entity -> if Modules.isRole Modules.Class entity || Modules.isRole Modules.ManagedConstraint entity
-        then reject ("class used as a type constructor: " ++ name)
-        else do {
-          renamed <- checked (Modules.bindingSpelling (scopeNames scope) entity);
-          if eqString name renamed then unchanged name else changed renamed
+    case Modules.trustedPrimitiveType name of {
+      Just entity -> do { renamed <- checked (Modules.bindingSpelling (scopeNames scope) entity); changed renamed };
+      Nothing ->
+        if hasName name (localTypes scope) then localTypeName scope name
+        else if D.sourceBuiltinType name then unchanged name
+        else case facadeEntity scope Modules.Types name of {
+          Nothing -> unavailableType scope name;
+          Just entity -> if Modules.isRole Modules.Class entity || Modules.isRole Modules.ManagedConstraint entity
+            then reject ("class used as a type constructor: " ++ name)
+            else do {
+              renamed <- checked (Modules.bindingSpelling (scopeNames scope) entity);
+              if eqString name renamed then unchanged name else changed renamed
+            }
         }
     };
   unavailableType scope name =
     if mlfScope scope then reject ("name is not in scope: " ++ name) else unchanged name;
   predicateName scope name =
-    if eqString name "$MLF.Primitive.Eq"
-    then do {
-      renamed <- checked (Modules.bindingSpelling (scopeNames scope) (Modules.Entity "MLF.Primitive" "Eq" Modules.Class));
-      changed renamed
-    }
-    else if hasName name (localTypes scope) then localTypeName scope name
-    else case facadeEntity scope Modules.Types name of {
-      Nothing -> unavailableType scope name;
-      Just entity -> if Modules.isRole Modules.Class entity || Modules.isRole Modules.ManagedConstraint entity
-        then do { renamed <- checked (Modules.bindingSpelling (scopeNames scope) entity); changed renamed }
-        else reject ("not a class: " ++ name)
+    case Modules.trustedPrimitiveClass name of {
+      Just entity -> do {
+        renamed <- checked (Modules.bindingSpelling (scopeNames scope) entity);
+        changed renamed
+      };
+      Nothing ->
+        case Modules.derivingClassName name of {
+          Just raw ->
+            case facadeEntity scope Modules.Types raw of {
+              Nothing -> unavailableType scope raw;
+              Just entity -> if Modules.isRole Modules.Class entity && eqString (Modules.owner entity) "MLF.Primitive" &&
+                elem eqString (Modules.spelling entity) ["Eq", "Ord", "Show"]
+                then do { renamed <- checked (Modules.bindingSpelling (scopeNames scope) entity); changed renamed }
+                else reject ("deriving only supports MLF.Primitive Eq, Ord, and Show: " ++ raw)
+            };
+          Nothing ->
+            if hasName name (localTypes scope) then localTypeName scope name
+            else case facadeEntity scope Modules.Types name of {
+              Nothing -> unavailableType scope name;
+              Just entity -> if Modules.isRole Modules.Class entity || Modules.isRole Modules.ManagedConstraint entity
+                then do { renamed <- checked (Modules.bindingSpelling (scopeNames scope) entity); changed renamed }
+                else reject ("not a class: " ++ name)
+            }
+        }
     };
   rewriteType :: Scope -> SType -> Rewrite SType;
   rewriteType scope ty = case ty of {
@@ -389,11 +426,14 @@ module Bootstrap.Standalone where {
     _ -> unchanged ty
   };
   rewritePredicate :: Scope -> SPredicate -> Rewrite SPredicate;
-  rewritePredicate scope (SPredicate name arguments) = do {
-    name' <- predicateName scope name;
-    arguments' <- mapM (rewriteType scope) arguments;
-    unchanged (SPredicate name' arguments')
-  };
+  rewritePredicate scope (SPredicate name arguments) =
+    if eqString name "$MLF.Derived" && null arguments
+    then changed (SPredicate name [])
+    else do {
+      name' <- predicateName scope name;
+      arguments' <- mapM (rewriteType scope) arguments;
+      unchanged (SPredicate name' arguments')
+    };
   rewriteAnnotation :: Scope -> SAnnotation -> Rewrite SAnnotation;
   rewriteAnnotation scope (SAnnotation variables ty) = do { ty' <- rewriteType scope ty; unchanged (SAnnotation variables ty') };
   rewriteOptionalAnnotation :: Scope -> Maybe SAnnotation -> Rewrite (Maybe SAnnotation);
@@ -433,10 +473,19 @@ module Bootstrap.Standalone where {
     context' <- mapM (rewritePredicate scope) context;
     name' <- predicateName scope name;
     head' <- mapM (rewriteType scope) head;
-    methods' <- case if eqString name "$MLF.Primitive.Eq"
-      then Just (Modules.Entity "MLF.Primitive" "Eq" Modules.Class)
-      else if hasName name (localTypes scope) then Nothing else facadeEntity scope Modules.Types name of {
+    let { derivedPrimitive = isJust (Modules.trustedPrimitiveClass name) || isJust (Modules.derivingClassName name) };
+    methods' <- case case Modules.trustedPrimitiveClass name of {
+        Just entity -> Just entity;
+        Nothing -> case Modules.derivingClassName name of {
+          Just raw -> facadeEntity scope Modules.Types raw;
+          Nothing -> if hasName name (localTypes scope) then Nothing else facadeEntity scope Modules.Types name
+        }
+      } of {
       Just entity -> if Modules.isRole Modules.Class entity then do {
+        when (not derivedPrimitive && eqString (Modules.owner entity) "MLF.Primitive" &&
+              eqString (Modules.spelling entity) "Show" &&
+              any (\m -> eqString (fst m) "showsPrec") methods)
+          (reject "instance method is not visible: showsPrec");
         defaults <- checked (Prelude.standardDefaults (Modules.spelling entity) methods);
         mapM (\((,) method body) -> do {
           method' <- checked (Modules.bindingSpelling (scopeNames scope)

@@ -36,7 +36,7 @@ MLF_HASKELL_PRAGMA = (
     '{-# OPTIONS_GHC -Wno-star-is-type #-}\n'
 )
 ALLOWED_PRIMITIVE_HIDING = {
-    'Tests.Helpers': frozenset({'Eq', 'fail', 'fmap'}),
+    'Tests.Helpers': frozenset({'Eq', 'Ord', 'compare', 'Show', 'show', 'fail', 'fmap'}),
     'Tests.Oracle': frozenset({'fail'}),
 }
 LEGACY_RESERVED_WORDS = frozenset({'true', 'false', 'Unit', 'rec'})
@@ -227,7 +227,7 @@ def host_source(module, source):
     if profile != 'legacy-emlf-v1':
         raise ValueError('unsupported parity fixture syntax profile: ' + profile)
     source = re.sub(r'^import Prelude hiding .*\n', '', source, flags=re.MULTILINE)
-    hidden = {'Tests.Helpers': ' hiding (Eq, fail, fmap)', 'Tests.Oracle': ' hiding (fail)'}
+    hidden = {'Tests.Helpers': ' hiding (Eq, Ord, compare, Show, show, fail, fmap)', 'Tests.Oracle': ' hiding (fail)'}
     imports = 'import MLF.Primitive' + hidden.get(module, '') + '\n'
     if module == 'Tests.Helpers':
         imports += 'import Data.Kind (Type)\n'

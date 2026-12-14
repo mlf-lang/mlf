@@ -1,6 +1,6 @@
 -- mlf:syntax mlf-haskell-v1
 module Tests.Helpers where
-import MLF.Primitive hiding (Eq, fail, fmap)
+import MLF.Primitive hiding (Eq, Ord, compare, Show, show, fail, fmap)
 import Bootstrap.Types hiding (Core(..))
 import Bootstrap.RuntimeIR
 import qualified Bootstrap.Std as S

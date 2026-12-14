@@ -139,10 +139,13 @@ lowerPreparedConstraints syntax parsed fallbackImports fallbackDisplay fallbackP
        let signatures = M.fromList compareString (Artifact.crateBindings iface)
        (,) ownData ownClasses <- S.mapLeft (Modules.displayNames display)
         (Classes.canonicalSourceHeaders Set.empty builtinData builtinClasses ds cs)
+       simplifiedInstances <- S.mapLeft (Modules.displayNames display)
+        (Standalone.simplifyPreparedInstances (S.append builtinClasses ownClasses)
+         (S.map S.snd builtinInstances) instances)
        lowered <- S.mapLeft (Modules.displayNames display)
         (Classes.lowerSeparateClasses externals instanceNames
          (SClassProgram (S.append builtinData ownData) (S.append builtinClasses ownClasses)
-          (S.append (S.map S.snd builtinInstances) instances) body))
+          (S.append (S.map S.snd builtinInstances) simplifiedInstances) body))
        (,) ((,) selectedProgram _) selected <- Parameters.selectNamed (Parameters.namedImports signatures) lowered
        generateImportedConstraints (Parameters.namedEntries selected) selectedProgram
 

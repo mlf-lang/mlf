@@ -4,7 +4,7 @@
 -- Ordinary Haskell syntax uses the standard class identities and desugaring.
 -- Only value representations and primitive operations are host adaptations.
 module MLF.Primitive
-  ( Int, Integer, Bool(..), Double, Char, IO, IOError, String, ST, STArray, IOWorld, Functor(..), Applicative(..), Monad(..), MonadFail(..), IsString(..), Eq(..), IntArray, DoubleArray, ByteArray, IntTable, AsyncScope, Completion, AsyncSubscription
+  ( Int, Integer, Bool(..), Double, Char, IO, IOError, String, ST, STArray, IOWorld, Ordering(..), Functor(..), Applicative(..), Monad(..), MonadFail(..), IsString(..), Eq(..), Ord(compare), Show(show, showList), IntArray, DoubleArray, ByteArray, IntTable, AsyncScope, Completion, AsyncSubscription
   , HasCallStack, CallStack, callStack, prettyCallStack
   , textToChars, textFromChars, charCode, charFromCode
   , userError, ioError, catchIOError, ioeGetErrorString
@@ -29,7 +29,7 @@ module MLF.Primitive
   ) where
 
 import qualified Prelude as P
-import Prelude (Functor(..), Applicative(..), Monad(..), Eq(..), Char, IOError, ($))
+import Prelude (Ordering(..), Functor(..), Applicative(..), Monad(..), Eq(..), Ord(compare), Show(show, showList), Char, IOError, ($))
 import Control.Monad.Fail (MonadFail(..))
 import qualified Control.Monad.ST as HostST
 import GHC.Exts (RealWorld)
