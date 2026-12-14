@@ -11,6 +11,7 @@ module Bootstrap.LLVM.Library
    emitClosedCrateLibraryWithDirectAndFacts,
    emitCrateLibrary, emitCrateProgram, emitCrateExecutable, emitCrateExecutableWithFactories,
    emitCrateExecutableWithDirectFallbacks, emitCrateExecutableWithDirectFallbacksAndFacts,
+   emitCrateExecutableWithDirectWorkersAndFacts,
    crateConstructorTags) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -630,21 +631,64 @@ module Bootstrap.LLVM.Library
     [] ((,,) ExportLayout String Int) ->
     [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
   emitCrateExecutableWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds =
-    emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds T.checkExecutableType;
+    emitCrateExecutableWithDirectWorkersAndFacts strictRows newtypeRows localKeyIds IM.empty;
+  emitCrateExecutableWithDirectWorkersAndFacts ::
+    [] ((,,) String ([] Bool) String) ->
+    [] ((,,) String String String) ->
+    [] ((,) String Int) ->
+    IntMap Build.DirectWorker ->
+    [] ((,,) ExportLayout String Int) ->
+    [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
+  emitCrateExecutableWithDirectWorkersAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers =
+    emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers T.checkExecutableType;
   emitCrateRoot :: (XType -> Either String ()) -> [] ((,) ExportLayout String) -> Checked.CheckedTerm -> Either String ([] String);
   emitCrateRoot validate selected = emitCrateRootWithFactories validate (map (\((,) layout key) -> (,,) layout key 0) selected);
   emitCrateRootWithFactories :: (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) -> Checked.CheckedTerm -> Either String ([] String);
   emitCrateRootWithFactories validate selected = emitCrateRootWithDirectFallbacks validate selected [] M.empty;
   emitCrateRootWithDirectFallbacks :: (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) ->
     [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
-  emitCrateRootWithDirectFallbacks = emitCrateRootWithDirectFallbacksAndFacts [] [] [];
+  emitCrateRootWithDirectFallbacks = emitCrateRootWithDirectFallbacksAndFacts [] [] [] IM.empty;
+  -- Only route a root-executable local binding through static direct workers
+  -- when every occurrence is a saturated application. Unsaturated uses need
+  -- normal closure capture, which staticExcluded intentionally omits.
+  saturatedDirectOnly :: IntMap Build.DirectWorker -> IR.CoreExpr -> IntMap Build.DirectWorker;
+  saturatedDirectOnly initial root =
+    if IM.null initial then IM.empty
+    else let {
+      dropVar m n = IM.delete (Optimize.nameId n) m;
+      go m work = case work of {
+        [] -> m;
+        (:) expr rest -> if IM.null m then IM.empty else case expr of {
+          IR.CVar n -> go (dropVar m n) rest;
+          IR.CApp _ _ -> case Optimize.applications expr of {
+            (,) (IR.CVar n) args -> case IM.lookup (Optimize.nameId n) m of {
+              Just dw ->
+                if length args >= Build.directWorkerArity dw
+                then go m (append args rest)
+                else go (dropVar m n) (append args rest);
+              Nothing -> go m (append args rest)
+            };
+            (,) head args -> go m ((:) head (append args rest))
+          };
+          IR.CLam _ _ b -> go m ((:) b rest);
+          IR.CLet _ _ rhs b -> go m ((:) rhs ((:) b rest));
+          IR.CLetRec defs b -> go m (foldr (\((,,) _ _ rhs) acc -> (:) rhs acc) ((:) b rest) defs);
+          IR.CJoin _ _ _ rhs b -> go m ((:) rhs ((:) b rest));
+          IR.CJoinRec _ defs b -> go m (foldr (\((,,) _ _ rhs) acc -> (:) rhs acc) ((:) b rest) defs);
+          IR.CJump _ args -> go m (append args rest);
+          IR.CCase s _ _ alts -> go m ((:) s (foldr (\(IR.CoreAlt _ b) acc -> (:) b acc) rest alts));
+          _ -> go m rest
+        }
+      }
+    } in go initial [root];
   emitCrateRootWithDirectFallbacksAndFacts ::
     [] ((,,) String ([] Bool) String) ->
     [] ((,,) String String String) ->
     [] ((,) String Int) ->
+    IntMap Build.DirectWorker ->
     (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) ->
     [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
-  emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds validate selected fallbackStubs factoryFallbacks checked = do {
+  emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers validate selected fallbackStubs factoryFallbacks checked = do {
     let { plain = map (\((,,) layout key _) -> (,) layout key) selected;
           arities = map (\((,,) _ _ arity) -> arity) selected;
           parts = checkedParts checked; ds = fst parts; body = snd parts;
@@ -663,7 +707,7 @@ module Bootstrap.LLVM.Library
     let { checkedTerm = Checked.term checked;
           ctorFacts = CF.fromDeclarations ds tags strictRows newtypeRows;
           rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
-          trackedIds = IM.keysSet rawLocalWrappers;
+          trackedIds = IS.union (IM.keysSet rawLocalWrappers) (IM.keysSet rawDirectWorkers);
           optPair =
             seq ctorFacts
               (seq rawLocalWrappers
@@ -671,13 +715,22 @@ module Bootstrap.LLVM.Library
                     (Optimize.optimizeCheckedWithTrackedOrigins trackedIds (X.erase checkedTerm))));
           optimized = fst optPair;
           origins = snd optPair;
+          directMap =
+            if IM.null rawDirectWorkers then IM.empty
+            else foldlStrict (\acc ((,) newId origId) ->
+              case IM.lookup origId rawDirectWorkers of {
+                Nothing -> acc;
+                Just dw -> let { next = IM.insert newId dw acc } in seq next next
+              }) IM.empty (IM.toList origins);
           plans = crateFamilyPlans tags ds;
           families = crateExhaustiveness ds;
           codegenFacts =
             finishLibraryCodegenFacts ctorFacts rawLocalWrappers IM.empty
               IM.empty [] origins };
     if all (\arity -> arity == 0) arities then do {
-      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts Build.NoStaticBindings families False S.empty tags plans optimized;
+      let { safeDirect = saturatedDirectOnly directMap optimized;
+            static = Build.staticBindingsWithDirect IM.empty IM.empty safeDirect IM.empty };
+      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts static families False S.empty tags plans optimized;
       Right (chunks (concat [crateHeader, snd generated,
         rootAdapter (map crateSymbol (M.elems layouts)) [] [] (fst generated) imports (LLVM.ioType result)]))
     } else do {
@@ -697,7 +750,8 @@ module Bootstrap.LLVM.Library
                 Just pairs -> if null pairs then Nothing else Just ((,) (Optimize.nameId binder) pairs)
               }) factoryRows);
             finalTerm = IR.mkLam (map (\n -> (,) n IR.RepPtr) (map fst zeroRows)) stripped;
-            static = Build.staticBindingsWithDirect IM.empty factoryMap IM.empty fallbackMap };
+            safeDirect = saturatedDirectOnly directMap finalTerm;
+            static = Build.staticBindingsWithDirect IM.empty factoryMap safeDirect fallbackMap };
       generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts static families False S.empty tags plans finalTerm;
       Right (chunks (concat [crateHeader, snd generated,
         rootAdapter getSymbols initSymbols fallbackStubs (fst generated) zeroImports (LLVM.ioType result)]))

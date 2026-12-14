@@ -439,7 +439,13 @@ module Bootstrap.LLVM.Native where {
   numericValue scope name =
     case M.lookup O.compareName name scope of {
       Just value -> cgPure value;
-      Nothing -> failure ("LLVM numeric region unbound identity: " ++ showInt (O.nameId name))
+      Nothing -> do {
+        state <- get;
+        case lookupStaticString state name of {
+          Just text -> scalarAtom (IR.CString text);
+          Nothing -> failure ("LLVM numeric region unbound identity: " ++ showInt (O.nameId name))
+        }
+      }
     };
   numericBoxed :: Map XName Scalar -> XName -> Build String;
   numericBoxed scope name =

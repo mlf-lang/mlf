@@ -7,6 +7,7 @@ module Bootstrap.LLVM.Kernel where {
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as M;
+  import qualified Bootstrap.IntSet as IS;
   import qualified Bootstrap.Set as S;
   import qualified Bootstrap.Primitive as P;
   import qualified Bootstrap.RuntimeIR as IR;
@@ -62,22 +63,26 @@ module Bootstrap.LLVM.Kernel where {
       _ -> False
     };
   scalar :: Map XName A.WorkerFunction -> IR.CoreExpr -> Bool;
-  scalar fs expression = scalarSeenWith True fs S.empty expression;
+  scalar fs expression = scalarSeenWith True IS.empty fs S.empty expression;
+  scalarExcluding :: IntSet -> Map XName A.WorkerFunction -> IR.CoreExpr -> Bool;
+  scalarExcluding blocked fs expression = scalarSeenWith True blocked fs S.empty expression;
   totalScalar :: Map XName A.WorkerFunction -> IR.CoreExpr -> Bool;
-  totalScalar fs expression = scalarSeenWith False fs S.empty expression;
+  totalScalar fs expression = scalarSeenWith False IS.empty fs S.empty expression;
+  totalScalarExcluding :: IntSet -> Map XName A.WorkerFunction -> IR.CoreExpr -> Bool;
+  totalScalarExcluding blocked fs expression = scalarSeenWith False blocked fs S.empty expression;
   scalarSeen :: Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Bool;
-  scalarSeen fs seen expression = scalarSeenWith True fs seen expression;
-  scalarSeenWith :: Bool -> Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Bool;
-  scalarSeenWith allowNegOne fs seen expression =
+  scalarSeen fs seen expression = scalarSeenWith True IS.empty fs seen expression;
+  scalarSeenWith :: Bool -> IntSet -> Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Bool;
+  scalarSeenWith allowNegOne blocked fs seen expression =
     case expression of {
-      IR.CVar n -> L.not (M.member IR.compareXName n fs);
+      IR.CVar n -> L.not (M.member IR.compareXName n fs) && L.not (IS.member (IR.xNameId n) blocked);
       IR.CInt _ -> True;
       IR.CDouble _ -> True;
       IR.CBool _ -> True;
       IR.CString _ -> True;
       IR.CCon _ -> True;
       IR.CLet _ _ a b ->
-        (scalarSeenWith False fs seen a && scalarSeenWith allowNegOne fs seen b);
+        (scalarSeenWith False blocked fs seen a && scalarSeenWith allowNegOne blocked fs seen b);
       IR.CJoin _ _ _ _ _ -> False;
       IR.CJoinRec _ _ _ -> False;
       IR.CJump _ _ -> False;
@@ -86,9 +91,9 @@ module Bootstrap.LLVM.Kernel where {
         case IR.applications expression of {
           (,) (IR.CPrim p) args ->
             ((L.length args == P.primitiveArity p) &&
-             (L.all (scalarSeenWith allowNegOne fs seen) args &&
+             (L.all (scalarSeenWith allowNegOne blocked fs seen) args &&
               (safeScalarPrimitive p || safeQuotientWith allowNegOne p args)));
-          (,) (IR.CCon c) args -> L.all (scalarSeenWith False fs seen) args;
+          (,) (IR.CCon c) args -> L.all (scalarSeenWith False blocked fs seen) args;
           (,) (IR.CVar n) args ->
             case M.lookup IR.compareXName n fs of {
               Nothing -> False;
@@ -96,8 +101,8 @@ module Bootstrap.LLVM.Kernel where {
                 ((L.length args == L.length (A.parameters f)) &&
                  (L.not (S.member IR.compareXName n seen) &&
                   (L.not (IR.hasJoin (A.functionBody f)) &&
-                   (L.all (scalarSeenWith False fs seen) args &&
-                    scalarSeenWith allowNegOne fs (S.insert IR.compareXName n seen) (A.functionBody f)))))
+                   (L.all (scalarSeenWith False blocked fs seen) args &&
+                    scalarSeenWith allowNegOne blocked fs (S.insert IR.compareXName n seen) (A.functionBody f)))))
             };
           _ -> False
         }
@@ -180,12 +185,14 @@ module Bootstrap.LLVM.Kernel where {
     AnchorGraph roots callers -> visit callers S.empty roots
   };
   eligible :: Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Bool;
-  eligible fs names expression =
+  eligible = eligibleExcluding IS.empty;
+  eligibleExcluding :: IntSet -> Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Bool;
+  eligibleExcluding blocked fs names expression =
     case expression of {
-      IR.CLet _ _ a b -> (totalScalar fs a && eligible fs names b);
+      IR.CLet _ _ a b -> (totalScalarExcluding blocked fs a && eligibleExcluding blocked fs names b);
       IR.CLetRec ds b ->
         (L.all (\((,,) n _ _) -> M.member IR.compareXName n fs) ds &&
-         eligible fs names b);
+         eligibleExcluding blocked fs names b);
       IR.CJoin _ _ _ _ _ -> False;
       IR.CJoinRec _ _ _ -> False;
       IR.CJump _ _ -> False;
@@ -194,80 +201,86 @@ module Bootstrap.LLVM.Kernel where {
         case IR.applications expression of {
           (,) (IR.CPrim PIOBind) ((:) a ((:) cont [])) ->
             case cont of {
-              IR.CLam _ _ b -> (eligible fs names a && eligible fs names b);
+              IR.CLam _ _ b -> (eligibleExcluding blocked fs names a && eligibleExcluding blocked fs names b);
               _ -> False
             };
-          (,) (IR.CPrim PIOReturn) ((:) a []) -> totalScalar fs a;
+          (,) (IR.CPrim PIOReturn) ((:) a []) -> totalScalarExcluding blocked fs a;
           (,) (IR.CPrim PIfThenElse) ((:) c ((:) a ((:) b []))) ->
-            (scalar fs c && (eligible fs names a && eligible fs names b));
+            (scalarExcluding blocked fs c && (eligibleExcluding blocked fs names a && eligibleExcluding blocked fs names b));
           (,) (IR.CPrim PIOBind) _ -> False;
           (,) (IR.CPrim PIOReturn) _ -> False;
-          (,) (IR.CPrim p) args -> eligibleOperationArgs fs p args;
+          (,) (IR.CPrim p) args -> eligibleOperationArgsExcluding blocked fs p args;
           (,) (IR.CVar n) args ->
             case M.lookup IR.compareXName n fs of {
               Nothing -> False;
               Just f ->
                 (S.member IR.compareXName n names &&
-                 ((L.length args == L.length (A.parameters f)) && L.all (totalScalar fs) args))
+                 ((L.length args == L.length (A.parameters f)) && L.all (totalScalarExcluding blocked fs) args))
             };
           _ -> False
         }
     };
   eligibleOperationArgs :: Map XName A.WorkerFunction -> Primitive -> [] IR.CoreExpr -> Bool;
-  eligibleOperationArgs fs p args =
+  eligibleOperationArgs = eligibleOperationArgsExcluding IS.empty;
+  eligibleOperationArgsExcluding :: IntSet -> Map XName A.WorkerFunction -> Primitive -> [] IR.CoreExpr -> Bool;
+  eligibleOperationArgsExcluding blocked fs p args =
     case p of {
       PWriteIntArray ->
         case args of {
           (:) arr ((:) idx ((:) val [])) ->
-            (totalScalar fs arr && (scalar fs idx && scalar fs val));
+            (totalScalarExcluding blocked fs arr && (scalarExcluding blocked fs idx && scalarExcluding blocked fs val));
           _ -> False
         };
       PWriteDoubleArray ->
         case args of {
           (:) arr ((:) idx ((:) val [])) ->
-            (totalScalar fs arr && (scalar fs idx && scalar fs val));
+            (totalScalarExcluding blocked fs arr && (scalarExcluding blocked fs idx && scalarExcluding blocked fs val));
           _ -> False
         };
       PWriteByteArray ->
         case args of {
           (:) arr ((:) idx ((:) val [])) ->
-            (totalScalar fs arr && (scalar fs idx && scalar fs val));
+            (totalScalarExcluding blocked fs arr && (scalarExcluding blocked fs idx && scalarExcluding blocked fs val));
           _ -> False
         };
       PReadIntArray ->
         case args of {
-          (:) arr ((:) idx []) -> (totalScalar fs arr && scalar fs idx);
+          (:) arr ((:) idx []) -> (totalScalarExcluding blocked fs arr && scalarExcluding blocked fs idx);
           _ -> False
         };
       PReadDoubleArray ->
         case args of {
-          (:) arr ((:) idx []) -> (totalScalar fs arr && scalar fs idx);
+          (:) arr ((:) idx []) -> (totalScalarExcluding blocked fs arr && scalarExcluding blocked fs idx);
           _ -> False
         };
       PReadByteArray ->
         case args of {
-          (:) arr ((:) idx []) -> (totalScalar fs arr && scalar fs idx);
+          (:) arr ((:) idx []) -> (totalScalarExcluding blocked fs arr && scalarExcluding blocked fs idx);
           _ -> False
         };
       _ ->
-        (operation p && ((L.length args == P.primitiveArity p) && L.all (totalScalar fs) args))
+        (operation p && ((L.length args == P.primitiveArity p) && L.all (totalScalarExcluding blocked fs) args))
     };
   kernelFixed :: Map XName A.WorkerFunction -> Set XName -> Set XName;
-  kernelFixed fs names =
+  kernelFixed = kernelFixedExcluding IS.empty;
+  kernelFixedExcluding :: IntSet -> Map XName A.WorkerFunction -> Set XName -> Set XName;
+  kernelFixedExcluding blocked fs names =
     let {
       next =
         S.filter
           (\name ->
              case M.lookup IR.compareXName name fs of {
                Nothing -> False;
-               Just f -> L.not (IR.hasJoin (A.functionBody f)) && eligible fs names (A.functionBody f)
+               Just f -> L.not (IR.hasJoin (A.functionBody f)) && eligibleExcluding blocked fs names (A.functionBody f)
              })
           names
     } in
-    if A.sameNames (S.toList names) (S.toList next) then names else kernelFixed fs next;
+    if A.sameNames (S.toList names) (S.toList next) then names else kernelFixedExcluding blocked fs next;
   kernels :: Map XName A.WorkerFunction -> Set XName;
-  kernels fs =
-    kernelFixed fs (anchoredWorkers fs);
+  kernels = kernelsExcluding IS.empty;
+  kernelsExcluding :: IntSet -> Map XName A.WorkerFunction -> Set XName;
+  kernelsExcluding blocked fs =
+    kernelFixedExcluding blocked fs (anchoredWorkers fs);
   allocation :: Primitive -> Bool;
   allocation p =
     case p of {

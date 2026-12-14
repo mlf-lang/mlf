@@ -408,28 +408,79 @@ module Bootstrap.NativeCrate
     (,) (builtinPrimitiveKey "++") ((,) stringBinaryType BuiltinConcatString)];
   builtinNegateKey :: String;
   builtinNegateKey = builtinPrimitiveKey "negate";
+  builtinIsStringClassName :: String;
+  builtinIsStringClassName =
+    A.definitionName A.builtinCrateIdentity (Modules.Entity "MLF.Primitive" "IsString" Modules.Class);
+  builtinFromStringKey :: String;
+  builtinFromStringKey =
+    "select_" ++ A.definitionName A.builtinCrateIdentity
+      (Modules.Entity "MLF.Primitive" "fromString" (Modules.Method "IsString"));
+  builtinIsStringDictCon :: String;
+  builtinIsStringDictCon = "Dict_" ++ builtinIsStringClassName;
+  fromStringSelectorType :: XType;
+  fromStringSelectorType =
+    XForall (XTyVar 0) XBot
+      (XArrow (XCon builtinIsStringDictCon [XVar (XTyVar 0)])
+        (XArrow (XCon "[]" [XCon "Char" []]) (XVar (XTyVar 0))));
+  stringIsStringDictType :: XType;
+  stringIsStringDictType = XCon builtinIsStringDictCon [stringType];
+  builtinStringIsStringKey :: Map String A.CrateInterface -> Maybe String;
+  builtinStringIsStringKey byName =
+    case M.lookup compareString A.builtinCrateIdentity byName of {
+      Nothing -> Nothing;
+      Just iface -> case find (\((,) _ inst) -> case inst of {
+        SInstanceDecl [] [] cls [SCon "String" []] _ -> eqString cls builtinIsStringClassName;
+        _ -> False
+      }) (A.crateInstances iface) of {
+        Just ((,) instKey _) -> Just instKey;
+        Nothing -> Nothing
+      }
+    };
   isLoweredBuiltinKey :: String -> Bool;
   isLoweredBuiltinKey key = M.member compareString key builtinBinaryTable || eqString key builtinNegateKey;
-  data BuiltinOps = BuiltinOps (IntMap BuiltinBinaryOp) (IntMap BuiltinUnaryOp);
+  data BuiltinOps = BuiltinOps (IntMap BuiltinBinaryOp) (IntMap BuiltinUnaryOp) (Maybe ((,) Int Int));
+  builtinOpsFromKeyed :: Bool -> Maybe String -> [] ((,) String ((,) XName XType)) -> BuiltinOps;
+  builtinOpsFromKeyed enabled stringDictKey entries =
+    if not enabled then BuiltinOps IM.empty IM.empty Nothing
+    else let {
+      step ((,,,) bins uns selOpt dictOpt) ((,) key ((,) name ty)) =
+        case M.lookup compareString key builtinBinaryTable of {
+          Just ((,) expected op) -> if T.alphaEq ty expected
+            then (,,,) (IM.insert (X.nameId name) op bins) uns selOpt dictOpt
+            else (,,,) bins uns selOpt dictOpt;
+          Nothing -> if eqString key builtinNegateKey && T.alphaEq ty intUnaryType
+            then (,,,) bins (IM.insert (X.nameId name) BuiltinNegateInt uns) selOpt dictOpt
+            else if eqString key builtinFromStringKey && T.alphaEq ty fromStringSelectorType
+            then (,,,) bins uns (Just (X.nameId name)) dictOpt
+            else case stringDictKey of {
+              Just dk -> if eqString key dk && T.alphaEq ty stringIsStringDictType
+                then (,,,) bins uns selOpt (Just (X.nameId name))
+                else (,,,) bins uns selOpt dictOpt;
+              Nothing -> (,,,) bins uns selOpt dictOpt
+            }
+        }
+    } in case foldlStrict step ((,,,) IM.empty IM.empty Nothing Nothing) entries of {
+      (,,,) bins uns selOpt dictOpt ->
+        let { fsOpt = case (,) selOpt dictOpt of { (,) (Just s) (Just d) -> Just ((,) s d); _ -> Nothing } }
+        in BuiltinOps bins uns fsOpt
+    };
   builtinOpsFromParams :: Bool -> [] ((,) XName XType) -> BuiltinOps;
   builtinOpsFromParams enabled params =
-    if not enabled then BuiltinOps IM.empty IM.empty
-    else foldlStrict (\((BuiltinOps bins uns)) ((,) name ty) -> let { key = X.nameHint name } in
-      case M.lookup compareString key builtinBinaryTable of {
-        Just ((,) expected op) -> if T.alphaEq ty expected
-          then BuiltinOps (IM.insert (X.nameId name) op bins) uns
-          else BuiltinOps bins uns;
-        Nothing -> if eqString key builtinNegateKey && T.alphaEq ty intUnaryType
-          then BuiltinOps bins (IM.insert (X.nameId name) BuiltinNegateInt uns)
-          else BuiltinOps bins uns
-      }) (BuiltinOps IM.empty IM.empty) params;
+    builtinOpsFromKeyed enabled Nothing (map (\p -> (,) (X.nameHint (fst p)) p) params);
   builtinOps :: Map String A.CrateInterface -> [] ((,) String ((,) XName XType)) -> BuiltinOps;
   builtinOps byName imports =
-    builtinOpsFromParams (M.member compareString A.builtinCrateIdentity byName) (map snd imports);
+    builtinOpsFromKeyed (M.member compareString A.builtinCrateIdentity byName)
+      (builtinStringIsStringKey byName) imports;
   plainBuiltinVar :: XTerm -> Maybe XName;
   plainBuiltinVar term = case term of {
     XVarTerm n -> Just n;
     XTypeApp inner XRefl -> plainBuiltinVar inner;
+    _ -> Nothing
+  };
+  instantiatedBuiltinVar :: XTerm -> Maybe XName;
+  instantiatedBuiltinVar term = case term of {
+    XVarTerm n -> Just n;
+    XTypeApp inner _ -> instantiatedBuiltinVar inner;
     _ -> Nothing
   };
   applyBuiltinBinary :: BuiltinBinaryOp -> XTerm -> XTerm -> XTerm;
@@ -457,46 +508,67 @@ module Bootstrap.NativeCrate
     BuiltinNegateInt -> XApp (XApp (XPrimitive PSubInt []) (XIntTerm 0)) a
   };
   lowerBuiltinPrimitives :: BuiltinOps -> IntSet -> XTerm -> XTerm;
-  lowerBuiltinPrimitives (BuiltinOps binaries unaries) protected term =
-    if IM.null binaries && IM.null unaries then term else let {
-    dropId n bins uns = (,) (IM.delete (X.nameId n) bins) (IM.delete (X.nameId n) uns);
-    dropIds ns bins uns = foldlStrict (\((,) bs us) n -> dropId n bs us) ((,) bins uns) ns;
-    walk bins uns expr = case expr of {
-      XApp (XApp fn first) second -> case plainBuiltinVar fn of {
-        Just n -> case IM.lookup (X.nameId n) bins of {
-          Just op -> applyBuiltinBinary op (walk bins uns first) (walk bins uns second);
-          Nothing -> XApp (walk bins uns (XApp fn first)) (walk bins uns second)
-        };
-        Nothing -> XApp (walk bins uns (XApp fn first)) (walk bins uns second)
+  lowerBuiltinPrimitives (BuiltinOps binaries unaries fromStringInit) protected term =
+    if IM.null binaries && IM.null unaries && (case fromStringInit of { Nothing -> True; Just _ -> False }) then term else let {
+    dropFs n fs = case fs of {
+      Just ((,) s d) -> if X.nameId n == s || X.nameId n == d then Nothing else fs;
+      Nothing -> Nothing
+    };
+    dropId n bins uns fs = (,,) (IM.delete (X.nameId n) bins) (IM.delete (X.nameId n) uns) (dropFs n fs);
+    dropIds ns bins uns fs = foldlStrict (\((,,) bs us f) n -> dropId n bs us f) ((,,) bins uns fs) ns;
+    isFromStringDict fs fn arg = case fs of {
+      Just ((,) s d) -> case (,) (instantiatedBuiltinVar fn) (plainBuiltinVar arg) of {
+        (,) (Just sn) (Just dn) -> X.nameId sn == s && X.nameId dn == d;
+        _ -> False
       };
-      XApp fn arg -> case plainBuiltinVar fn of {
-        Just n -> case IM.lookup (X.nameId n) uns of {
-          Just op -> applyBuiltinUnary op (walk bins uns arg);
-          Nothing -> XApp (walk bins uns fn) (walk bins uns arg)
+      Nothing -> False
+    };
+    walk bins uns fs expr = case expr of {
+      XApp (XApp fn first) second ->
+        if isFromStringDict fs fn first
+        then XApp (XPrimitive PTextFromChars []) (walk bins uns fs second)
+        else case plainBuiltinVar fn of {
+          Just n -> case IM.lookup (X.nameId n) bins of {
+            Just op -> applyBuiltinBinary op (walk bins uns fs first) (walk bins uns fs second);
+            Nothing -> XApp (walk bins uns fs (XApp fn first)) (walk bins uns fs second)
+          };
+          Nothing -> XApp (walk bins uns fs (XApp fn first)) (walk bins uns fs second)
         };
-        Nothing -> XApp (walk bins uns fn) (walk bins uns arg)
+      XApp fn arg ->
+        if isFromStringDict fs fn arg then XPrimitive PTextFromChars []
+        else case plainBuiltinVar fn of {
+          Just n -> case IM.lookup (X.nameId n) uns of {
+            Just op -> applyBuiltinUnary op (walk bins uns fs arg);
+            Nothing -> XApp (walk bins uns fs fn) (walk bins uns fs arg)
+          };
+          Nothing -> XApp (walk bins uns fs fn) (walk bins uns fs arg)
+        };
+      XAbs n ty body -> case dropId n bins uns fs of { (,,) bs us f -> XAbs n ty (walk bs us f body) };
+      XTypeAbs tv bound body -> XTypeAbs tv bound (walk bins uns fs body);
+      XTypeApp body proof -> XTypeApp (walk bins uns fs body) proof;
+      XInstantiationSpine head rows -> case (,) fs rows of {
+        (,) (Just ((,) s d)) ((:) ((,,) _ _ firstArg) rest) ->
+          if X.nameId head == s && (case plainBuiltinVar firstArg of { Just dn -> X.nameId dn == d; Nothing -> False })
+          then foldl (\acc ((,,) _ _ arg) -> XApp acc (walk bins uns fs arg)) (XPrimitive PTextFromChars []) rest
+          else XInstantiationSpine head (map (\((,,) c r arg) -> (,,) c r (walk bins uns fs arg)) rows);
+        _ -> XInstantiationSpine head (map (\((,,) c r arg) -> (,,) c r (walk bins uns fs arg)) rows)
       };
-      XAbs n ty body -> case dropId n bins uns of { (,) bs us -> XAbs n ty (walk bs us body) };
-      XTypeAbs tv bound body -> XTypeAbs tv bound (walk bins uns body);
-      XTypeApp body proof -> XTypeApp (walk bins uns body) proof;
-      XInstantiationSpine head rows -> XInstantiationSpine head
-        (map (\((,,) c r arg) -> (,,) c r (walk bins uns arg)) rows);
       XLet n rhs body -> if IS.member (X.nameId n) protected
-        then XLet n (walk bins uns rhs) (walk bins uns body)
-        else case dropId n bins uns of {
-          (,) bs us -> XLet n (walk bins uns rhs) (walk bs us body)
+        then XLet n (walk bins uns fs rhs) (walk bins uns fs body)
+        else case dropId n bins uns fs of {
+          (,,) bs us f -> XLet n (walk bins uns fs rhs) (walk bs us f body)
         };
-      XLetRec defs body -> case dropIds (map (\((,,) n _ _) -> n) defs) bins uns of {
-        (,) bs us -> XLetRec (map (\((,,) n ty rhs) -> (,,) n ty (walk bs us rhs)) defs) (walk bs us body)
+      XLetRec defs body -> case dropIds (filter (\n -> not (IS.member (X.nameId n) protected)) (map (\((,,) n _ _) -> n) defs)) bins uns fs of {
+        (,,) bs us f -> XLetRec (map (\((,,) n ty rhs) -> (,,) n ty (walk bs us f rhs)) defs) (walk bs us f body)
       };
-      XCase subject ty arms -> XCase (walk bins uns subject) ty
-        (map (\(XAlternative pat rhs) -> case dropIds (X.patternNames pat) bins uns of {
-          (,) bs us -> XAlternative pat (walk bs us rhs)
+      XCase subject ty arms -> XCase (walk bins uns fs subject) ty
+        (map (\(XAlternative pat rhs) -> case dropIds (X.patternNames pat) bins uns fs of {
+          (,,) bs us f -> XAlternative pat (walk bs us f rhs)
         }) arms);
-      XWithData ds body -> XWithData ds (walk bins uns body);
+      XWithData ds body -> XWithData ds (walk bins uns fs body);
       _ -> expr
     }
-  } in walk binaries unaries term;
+  } in walk binaries unaries fromStringInit term;
   unfoldingRequests :: A.CrateObject -> Set String;
   unfoldingRequests object = case object of {
     A.OpenCrateObject _ package -> S.fromList compareString (filter (compose not isLoweredBuiltinKey) (concatMap
@@ -1564,16 +1636,19 @@ module Bootstrap.NativeCrate
       Right (XVarTerm name)
     }) (contractImports c);
     let { product = XName serial "nativeCrateProduct";
+          zeroArgs = null args;
+          productSource = if zeroArgs then XVarTerm binder else XVarTerm product;
+          firstProj = if zeroArgs then serial else serial + 1;
           selected = filter (\row -> case M.lookup compareString (fst row) ids of {
             Nothing -> False; Just d -> IS.member (V.toInt d) needed }) (contractExports c);
           project ((,,) next table definitions) ((,) key ty) = do {
-            (,) end rhs <- ABI.projectExport (products c) key next (XVarTerm product);
+            (,) end rhs <- ABI.projectExport (products c) key next productSource;
             let { name = XName end (C.targetNameHint key) };
             Right ((,,) (end + 1) (M.insert compareString key ((,) name ty) table) ((:) ((,) name rhs) definitions))
           } };
-    (,,) end table defs <- foldEither project ((,,) (serial + 1) bindings []) selected;
+    (,,) end table defs <- foldEither project ((,,) firstProj bindings []) selected;
     let { tail = foldl (\rest ((,) name rhs) -> XLet name rhs rest) (XConstructor "()" []) defs;
-          spine = XLet product (foldl XApp (XVarTerm binder) args) tail };
+          spine = if zeroArgs then tail else XLet product (foldl XApp (XVarTerm binder) args) tail };
     Right (A.FragmentState end table ((:) spine bodies) ds groups)
   };
   data ProgramAttempt = MissingBodies ([] String) | ProgramAttempt (Set String) (Set String) (Either String ([] String));
@@ -1703,10 +1778,27 @@ module Bootstrap.NativeCrate
       let {
         strictRows = concatMap (\i -> Modules.frontendStrictFields (A.crateFrontend i)) ordered;
         newtypeRows = concatMap (\i -> Modules.frontendNewtypes (A.crateFrontend i)) ordered;
-        localKeyIds = map (\((,) key ((,) n _)) -> (,) key (X.nameId n)) linkedBindings
+        localKeyIds = map (\((,) key ((,) n _)) -> (,) key (X.nameId n)) linkedBindings;
+        bindingMap = A.fragmentBindings linked;
+        rootDirectWorkers =
+          foldlStrict (\acc c -> let {
+            exportKeys = IM.fromList (map (\((,) slot ((,) key _)) -> (,) slot key) (indexed (contractExports c)));
+            cid = contractIdentity c
+          } in foldlStrict (\m dw -> let { slot = Codegen.directExportSlot dw } in
+            case IM.lookup slot exportKeys of {
+              Nothing -> m;
+              Just key -> case M.lookup compareString key bindingMap of {
+                Nothing -> m;
+                Just ((,) n _) -> let {
+                  sym = "@mlf_crate_" ++ cid ++ "_w_" ++ showInt slot;
+                  next = IM.insert (X.nameId n)
+                    (Build.DirectWorker sym (Codegen.directExportArity dw) (Codegen.directExportStrictOrder dw)) m
+                } in seq next next
+              }
+            }) acc (contractDirectWorkers c)) IM.empty selected
       };
-      ABI.emitCrateExecutableWithDirectFallbacksAndFacts
-        strictRows newtypeRows localKeyIds
+      ABI.emitCrateExecutableWithDirectWorkersAndFacts
+        strictRows newtypeRows localKeyIds rootDirectWorkers
         (map (\c -> (,,) (physical c) (factoryKey c) (length (contractImports c))) selected)
         (reverse stubsRev) (M.map reverse byFactory) checked
     }
