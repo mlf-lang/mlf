@@ -115,9 +115,10 @@ Each measured compilation uses a new directory and runtime object. MLF source
 compilation overlaps runtime compilation. LLVM compilation starts when emission
 finishes; linking waits for both objects. The full boundary includes all four
 stages. The candidate emits native LLVM using the historical -gc
-CLI spelling and links GMP against the built-in generational runtime. GMP flags
-and library/header identities are recorded in collector.json and the integrity
-fingerprints. C uses the manifest's unchanged flags.
+CLI spelling and links GMP against the built-in generational runtime. The runner
+writes GMP flags to `gmp.flags` in its output directory and records hashes of
+resolved GMP headers and libraries in `results.json` under `fingerprints`. C
+uses the manifest's unchanged flags.
 Historical standard-layout measurements remain historical; new compact-GC
 measurements are a separate comparison series. The critical path is approximately
 `max(frontend + LLVM, runtime C) + link`, plus process and scheduling overhead;

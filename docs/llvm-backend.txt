@@ -254,12 +254,15 @@ earlier byte arrays, and unused trailing input.
 
 The built-in generational collector traces native stack frames as well as global
 and heap roots. Collection can occur during long pure computations. Pointer-bearing
-objects include boxed arrays, environments and hash tables; scalar buffers and
-GMP limbs are atomic allocations. Memoized thunks and consumed continuation
-slots clear obsolete references. Auxiliary evaluation stacks are released at
-normal exit or a reported runtime error. The runtime is single threaded and
-is not an embedding API for concurrent callers. GC_DEBUG and allocation-audit
-builds exercise the same ABI. Every benchmark sample builds fresh runtime C.
+objects include boxed arrays, environments and hash tables; scalar buffers are
+non-pointer runtime allocations and GMP limbs use tracked external allocation
+accounting. Memoized thunks and consumed continuation slots clear obsolete
+references. Auxiliary evaluation stacks are released at normal exit or a
+reported runtime error. The runtime is single threaded and is not an embedding
+API for concurrent callers. MLF_GC_VERIFY and allocation-audit builds exercise
+the same ABI. Release benchmarks default to precompiled static runtime archives
+(verified before linking each sample), while `fresh-source-compile` mode builds
+fresh runtime C per sample.
 
 Input/output uses POSIX getline and stdio. getLine preserves a final partial
 line, fails at EOF with no data, and rejects malformed UTF-8. Output preserves

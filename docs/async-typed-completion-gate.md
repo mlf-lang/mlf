@@ -80,7 +80,7 @@ clang -O2 -std=c11 -Wall -Wextra -Werror \
 ```
 
 Observed result: **1,330 checks, 133 callbacks passed**. This command uses the
-normal compact-BDWGC runtime, including real `MlfValue` closures and payloads.
+built-in generational compact-GC runtime, including real `MlfValue` closures and payloads.
 
 ## What the type experiments establish
 

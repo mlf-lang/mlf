@@ -115,10 +115,11 @@ MLF_USE_BDWGC, and MLF_COMPACT_BDWGC are retired. Do not install GMP memory
 hooks before runtime initialization.
 
 Every pointer-bearing allocation, including closure environments, evaluation
-stacks, arrays and hash tables, belongs to the collector. GMP limbs use atomic
-collector allocations. Memoized thunks and popped continuation slots clear
-obsolete references. Native stack support preserves suspended evaluations and
-recursive binding holes. GC_DEBUG and MLF_ALLOCATION_AUDIT remain supported.
+stacks, arrays and hash tables, belongs to the collector. GMP limbs use
+malloc/realloc with tracked external allocation accounting. Memoized thunks and
+popped continuation slots clear obsolete references. Native stack support
+preserves suspended evaluations and recursive binding holes. MLF_GC_VERIFY and
+MLF_ALLOCATION_AUDIT remain supported.
 
 All LLVM command spellings emit compact-GC; -gc spellings are aliases.
 Standalone entries, native libraries and their callers require the same
