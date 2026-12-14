@@ -577,11 +577,16 @@ coreAndSpecializationChecks = do
   check "C2 multi-use lambda: exact value 41" 41 (evalInt c2Spec)
 
   -- 5. C3: Local let function capturing variable shadowed by inner binder with SAME ID!
+  -- 1-pos opaqueOnly is rejected (0 bloat, evaluates to 32); 2-pos with inline f + shadowed g
+  -- specializes safely via StaticOpaqueVar (reads outer k=1, NOT inner k=99)!
   let impC3 = name 630 "imp_c3_fold"
+      impC3Two = name 6300 "imp_c3_comb"
       nK = name 631 "k" -- Intentionally reused ID 631 for inner shadow!
       nF = name 632 "f"
       pC3a = name 633 "a"
       pC3x = name 634 "x"
+      nG = name 635 "g"
+      pC3y = name 636 "y"
       fBody = lamPtr pC3a (lamPtr pC3x (prim T.PAddInt [IR.CVar pC3a, prim T.PAddInt [IR.CVar pC3x, IR.CVar nK]]))
       c3Prog =
         letPtr nK (IR.CInt 1)
@@ -590,9 +595,27 @@ coreAndSpecializationChecks = do
               (apps (IR.CVar impC3) [IR.CVar nF, IR.CInt 0, mkListExpr [IR.CInt 10, IR.CInt 20]])))
       c3Ref = letPtr impC3 (CC.ihtBody foldlStrictTemplate) c3Prog
       (c3Spec, c3Stats) = CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impC3) foldlStrictTemplate) IM.empty c3Prog
-  check "C3 shadowed capture: specialized via StaticOpaqueVar (0 capture)" 1 (CC.ccsSpecCount c3Stats)
-  check "C3 shadowed capture: interpreter reads outer k=1 (32, NOT 228)" 32 (evalInt c3Spec)
-  check "C3 shadowed capture: parity with ref" (evalInt c3Ref) (evalInt c3Spec)
+      c3SpecClosed = letPtr impC3 (CC.ihtBody foldlStrictTemplate) c3Spec
+      gBody = lamPtr pC3y (prim T.PAddInt [IR.CVar pC3y, IR.CVar nK])
+      c3TwoProg =
+        letPtr nK (IR.CInt 1)
+          (letPtr nG gBody
+            (letPtr nK (IR.CInt 99)
+              (apps (IR.CVar impC3Two)
+                [ lamPtr pC3a (lamPtr pC3x (prim T.PAddInt [IR.CVar pC3a, IR.CVar pC3x]))
+                , IR.CVar nG
+                , IR.CInt 0
+                , mkListExpr [IR.CInt 10, IR.CInt 20]
+                ])))
+      c3TwoRef = letPtr impC3Two (CC.ihtBody combineFoldDirect2PosTemplate) c3TwoProg
+      (c3TwoSpec, c3TwoStats) =
+        CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impC3Two) combineFoldDirect2PosTemplate) IM.empty c3TwoProg
+  check "C3 1-pos shadowed capture: rejected as opaqueOnly (0 bloat)" 0 (CC.ccsSpecCount c3Stats)
+  check "C3 1-pos shadowed capture: interpreter reads outer k=1 (32)" 32 (evalInt c3SpecClosed)
+  check "C3 1-pos shadowed capture: parity with ref" (evalInt c3Ref) (evalInt c3SpecClosed)
+  check "C3 2-pos inline+shadowed: specialized via StaticOpaqueVar (0 capture)" 1 (CC.ccsSpecCount c3TwoStats)
+  check "C3 2-pos inline+shadowed: interpreter reads outer k=1 (32, NOT 228)" 32 (evalInt c3TwoSpec)
+  check "C3 2-pos inline+shadowed: parity with ref" (evalInt c3TwoRef) (evalInt c3TwoSpec)
 
   -- 6. C4: Polymorphic RepPtr template x monomorphic RepDouble lambda
   let (ref3, spec3, stats3) = buildNativeCase3Double
@@ -681,16 +704,30 @@ coreAndSpecializationChecks = do
   check "C7 determinism: shuffled IntMap yields structurally & binder-ID identical CoreExpr" True
     (IR.equalCoreWith (\p q -> P.primitiveCode p == P.primitiveCode q) True specAB specBA)
 
-  -- C7 4096-node budget cap check (large 80-node template x 60 sites with workerCount=5000 -> specCap=64, capped by 4096!)
-  let tplHeavy = CC.ImportedHofTemplate "Heavy.fold" 3 85 (IS.singleton 0) (CC.ihtBody foldlStrictTemplate)
+  -- C7 4096-node budget cap check (4 distinct heavy 85-node templates x 15 sites = 60 sites <= perTemplateCap 16 each,
+  -- with workerCount=5000 -> specCap=64, so 4096-node cap fires independently of perTemplateCap!)
+  let impHv1 = name 652 "imp_heavy_1"
+      impHv2 = name 653 "imp_heavy_2"
+      impHv3 = name 654 "imp_heavy_3"
+      impHv4 = name 655 "imp_heavy_4"
+      mkHeavy k = CC.ImportedHofTemplate k 3 85 (IS.singleton 0) (CC.ihtBody foldlStrictTemplate)
+      heavyMap = IM.fromList
+        [ (IR.xNameId impHv1, mkHeavy "Heavy1.fold")
+        , (IR.xNameId impHv2, mkHeavy "Heavy2.fold")
+        , (IR.xNameId impHv3, mkHeavy "Heavy3.fold")
+        , (IR.xNameId impHv4, mkHeavy "Heavy4.fold")
+        ]
+      heavyCycle idx = case mod idx 4 of { 0 -> impHv1; 1 -> impHv2; 2 -> impHv3; _ -> impHv4 }
       sixtySites =
-        foldl (\acc idx -> prim T.PAddInt [acc, mkSite impH1 idx]) (IR.CInt 0) [1 .. 60]
-      (_, statsHeavy) = CC.specializeCrossCrate 5000 (IM.singleton (IR.xNameId impH1) tplHeavy) IM.empty sixtySites
+        foldl (\acc idx -> prim T.PAddInt [acc, mkSite (heavyCycle idx) idx]) (IR.CInt 0) [1 .. 60]
+      (_, statsHeavy) = CC.specializeCrossCrate 5000 heavyMap IM.empty sixtySites
   check "C7 4096-node cap: addedNodes <= 4096" True (CC.ccsAddedNodes statsHeavy <= 4096)
   check "C7 4096-node cap: skippedByBudget > 0" True (CC.ccsSkippedByBudget statsHeavy > 0)
-  check "C7 4096-node cap: specCount < 60" True (CC.ccsSpecCount statsHeavy < 60)
+  check "C7 4096-node cap: specCount > 32 and < 60 (hit node cap, not perTemplateCap)" True
+    (CC.ccsSpecCount statsHeavy > 32 && CC.ccsSpecCount statsHeavy < 60)
 
-  -- C7 Loop priority check: 1 site inside CLetRec MUST beat 10 non-loop sites under cap=8!
+  -- C7 Loop priority + perTemplateCap check: 1 impH2 inside CLetRec MUST beat 10 impH1 outside
+  -- (cap=8, perTemplateCap=6 -> 1 impH2 + 6 impH1 = 7 specs)!
   let nLoop = name 660 "loopFn"
       pLn = name 661 "ln"
       loopProg =
@@ -698,7 +735,7 @@ coreAndSpecializationChecks = do
           [(nLoop, IR.RepPtr, lamPtr pLn (prim T.PAddInt [IR.CVar pLn, mkSite impH2 99]))]
           (foldl (\acc idx -> prim T.PAddInt [acc, mkSite impH1 idx]) (app (IR.CVar nLoop) (IR.CInt 0)) [1 .. 10])
       (specLoop, statsLoop) = CC.specializeCrossCrate 10 tplMapAB IM.empty loopProg
-  check "C7 loop priority: specCount == 8" 8 (CC.ccsSpecCount statsLoop)
+  check "C7 loop priority + perTemplateCap: specCount == 7 (1 loop + 6 cap)" 7 (CC.ccsSpecCount statsLoop)
   -- impH2 only appeared inside the CLetRec loop, so its free var MUST be completely eliminated!
   check "C7 loop priority: loop-internal impH2 won budget and disappeared from free vars" False
     (S.member IR.compareXName impH2 (IR.free specLoop))
@@ -804,20 +841,37 @@ coreAndSpecializationChecks = do
        check ("C10 dirty template rejected (" ++ lbl ++ ")") 0 (CC.ccsSpecCount st))
     dirtyTemplates
 
-  -- 12. Verify imported WHNF function via ImportDemandSummary (arity >= 1) as static arg (0 @mlf_apply1 direct call)
+  -- 12. Verify opaqueOnly 1-pos calls are rejected (anti-@mlf_apply1 bloat), while 2-pos calls
+  --     with an inline lambda + ImportDemandSummary (arity >= 1) admit impFn as secondary static arg!
   let impHof = name 710 "imp_fold_with_impfn"
+      impComb2 = name 7100 "imp_comb_with_impfn"
       impFn = name 711 "imp_add"
       impCaf = name 712 "imp_caf"
+      p12a = name 713 "a12"
+      p12x = name 714 "x12"
+      inlineF12 = lamPtr p12a (lamPtr p12x (prim T.PAddInt [IR.CVar p12a, IR.CVar p12x]))
       callWithImpFn = apps (IR.CVar impHof) [IR.CVar impFn, IR.CInt 0, mkListExpr [IR.CInt 1, IR.CInt 2]]
       callWithImpCaf = apps (IR.CVar impHof) [IR.CVar impCaf, IR.CInt 0, mkListExpr [IR.CInt 1, IR.CInt 2]]
+      call2PosImpFn = apps (IR.CVar impComb2) [inlineF12, IR.CVar impFn, IR.CInt 0, mkListExpr [IR.CInt 1, IR.CInt 2]]
+      call2PosImpCaf = apps (IR.CVar impComb2) [inlineF12, IR.CVar impCaf, IR.CInt 0, mkListExpr [IR.CInt 1, IR.CInt 2]]
       impDemands = IM.fromList
         [ (IR.xNameId impFn, CC.ImportDemandSummary 2 [0, 1])
         , (IR.xNameId impCaf, CC.ImportDemandSummary 0 [])
         ]
       (_, stImpFn) = CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impHof) foldlStrictTemplate) impDemands callWithImpFn
       (_, stImpCaf) = CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impHof) foldlStrictTemplate) impDemands callWithImpCaf
-  check "ImportDemandSummary arity>=1 admitted as WHNF static arg" 1 (CC.ccsSpecCount stImpFn)
-  check "ImportDemandSummary arity==0 CAF rejected as static arg" 0 (CC.ccsSpecCount stImpCaf)
+      (spec2PosFn, st2PosFn) =
+        CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impComb2) combineFoldDirect2PosTemplate) impDemands call2PosImpFn
+      (spec2PosCaf, st2PosCaf) =
+        CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impComb2) combineFoldDirect2PosTemplate) impDemands call2PosImpCaf
+      -- For impFn (admitted as static arg), outer CLet does NOT bind g; for impCaf (not WHNF), outer CLet binds g!
+      countOuterLets e = case e of { IR.CLet _ _ _ b -> 1 + countOuterLets b; _ -> 0 :: Int }
+  check "1-pos opaqueOnly ImportDemandSummary rejected (no @mlf_apply1 bloat)" 0 (CC.ccsSpecCount stImpFn)
+  check "1-pos ImportDemandSummary arity==0 CAF rejected" 0 (CC.ccsSpecCount stImpCaf)
+  check "2-pos inlineLam + ImportDemandSummary arity>=1 specialized" 1 (CC.ccsSpecCount st2PosFn)
+  check "2-pos inlineLam + ImportDemandSummary arity==0 still specializes pos 0, keeps CAF dynamic" 1 (CC.ccsSpecCount st2PosCaf)
+  check "2-pos impFn admitted statically (fewer dyn CLets than impCaf)" True
+    (countOuterLets spec2PosFn < countOuterLets spec2PosCaf)
 
   -- 13. Smoke-check Library re-exports and type alignment
   let _reExportCheck :: Library.ImportDemandSummary -> Library.ImportedHofTemplate -> Library.CrossCrateStats -> H.Int
@@ -964,10 +1018,19 @@ coreAndSpecializationChecks = do
           (apps (IR.CVar impAliasHof) [IR.CVar nImpAliasG, IR.CInt 0, mkListExpr [IR.CInt 1, IR.CInt 2]])
       (_, impAliasStats) =
         CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impAliasHof) foldlStrictTemplate) impDemands impAliasProg
+      impAlias2PosProg =
+        letPtr nImpAliasG (IR.CVar impFn)
+          (apps (IR.CVar impComb2) [inlineF12, IR.CVar nImpAliasG, IR.CInt 0, mkListExpr [IR.CInt 1, IR.CInt 2]])
+      (impAlias2PosSpec, impAlias2PosStats) =
+        CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impComb2) combineFoldDirect2PosTemplate) impDemands impAlias2PosProg
   check "CVar WHNF local alias let g = f: specCount == 1" 1 (CC.ccsSpecCount localAliasStats)
   check "CVar WHNF local alias let g = f: exact value 10" 10 (evalInt localAliasSpec)
   check "CVar WHNF local alias let g = f: parity with ref" (evalInt localAliasRef) (evalInt localAliasSpec)
-  check "CVar WHNF imported alias let g = impFn: specCount == 1" 1 (CC.ccsSpecCount impAliasStats)
+  check "CVar WHNF 1-pos imported alias let g = impFn: rejected as opaqueOnly" 0 (CC.ccsSpecCount impAliasStats)
+  check "CVar WHNF 2-pos imported alias let g = impFn: admitted statically" 1 (CC.ccsSpecCount impAlias2PosStats)
+  check "CVar WHNF 2-pos imported alias: impAliasG substituted statically (same dyn lets as impFn)"
+    (countOuterLets spec2PosFn)
+    (case impAlias2PosSpec of { IR.CLet _ _ _ body -> countOuterLets body; _ -> 999 })
 
   -- 16. #184 8 MiB stack safety: N = 262,144 deep CLet chain through specializeCrossCrate in O(1) stack!
   let impDeep = name 760 "imp_deep_fold"
@@ -991,6 +1054,82 @@ coreAndSpecializationChecks = do
       (_, deepStats) =
         CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impDeep) foldlStrictTemplate) IM.empty deepProg
   check "#184 deep CLet (N=262144): specCount == 1 under 8 MiB stack" 1 (CC.ccsSpecCount deepStats)
+
+  -- 17. Tail-recursive priority over non-tail-recursive Std.map + perTemplateCap anti-monopoly
+  let impSmallMap = name 770 "imp_std_map"
+      impTailFold = name 771 "imp_tail_fold"
+      pMf = name 772 "mf"
+      nMgo = name 773 "mgo"
+      pMxs = name 774 "mxs"
+      pMh = name 775 "mh"
+      pMt = name 776 "mt"
+      -- Tiny (~14 nodes) non-tail-recursive Std.map template (recursive call inside M3Cons!)
+      smallMapBody =
+        lamPtr pMf
+          (IR.CLetRec
+            [ ( nMgo
+              , IR.RepPtr
+              , lamPtr pMxs
+                  (IR.CCase (IR.CVar pMxs) Nothing IR.RepPtr
+                    [ IR.CoreAlt (T.XConstructorPattern "M3Nil" []) (ctorApp "M3Nil" [])
+                    , IR.CoreAlt (T.XConstructorPattern "M3Cons" [Just pMh, Just pMt])
+                        (ctorApp "M3Cons" [app (IR.CVar pMf) (IR.CVar pMh), app (IR.CVar nMgo) (IR.CVar pMt)])
+                    ])
+              )
+            ]
+            (IR.CVar nMgo))
+      smallMapTpl = CC.ImportedHofTemplate "Std.map" 2 (96 - IR.remainingSize 96 smallMapBody) (IS.singleton 0) smallMapBody
+      mkMapSite idx =
+        let px = name (8100 + idx) "mx"
+         in apps (IR.CVar impSmallMap) [lamPtr px (prim T.PAddInt [IR.CVar px, IR.CInt idx]), ctorApp "M3Nil" []]
+      mkFoldSite idx =
+        let pa = name (8200 + idx * 2) "fa"
+            px = name (8201 + idx * 2) "fx"
+         in apps (IR.CVar impTailFold) [lamPtr pa (lamPtr px (prim T.PAddInt [IR.CVar pa, IR.CVar px])), IR.CInt idx, ctorApp "M3Nil" []]
+      -- 12 tiny Std.map sites + 4 larger tail-recursive foldlStrict sites under cap=8:
+      -- ALL 4 tail-recursive foldlStrict sites MUST win (eliminating impTailFold from free vars)!
+      prioProg =
+        foldl (\acc idx -> ctorApp "M3Pair" [acc, mkMapSite idx])
+          (foldl (\acc idx -> prim T.PAddInt [acc, mkFoldSite idx]) (IR.CInt 0) [1 .. 4])
+          [1 .. 12]
+      prioTpls = IM.fromList [(IR.xNameId impSmallMap, smallMapTpl), (IR.xNameId impTailFold, foldlStrictTemplate)]
+      (prioSpec, prioStats) = CC.specializeCrossCrate 10 prioTpls IM.empty prioProg
+      -- Single template anti-monopoly: 20 sites of Std.map alone under cap=8 -> capped at perTemplateCap(8) = 6!
+      monopolyProg =
+        foldl (\acc idx -> ctorApp "M3Pair" [acc, mkMapSite idx]) (IR.CInt 0) [1 .. 20]
+      (_, monopolyStats) = CC.specializeCrossCrate 10 (IM.singleton (IR.xNameId impSmallMap) smallMapTpl) IM.empty monopolyProg
+  check "perTemplateCap(8) == 6" 6 (CC.perTemplateCap 8)
+  check "perTemplateCap(64) == 16" 16 (CC.perTemplateCap 64)
+  check "Tail-rec beats tiny non-tail Std.map: specCount == 8" 8 (CC.ccsSpecCount prioStats)
+  check "Tail-rec beats tiny non-tail Std.map: all 4 foldlStrict sites specialized (impTailFold gone)" False
+    (S.member IR.compareXName impTailFold (IR.free prioSpec))
+  check "perTemplateCap anti-monopoly: 20 Std.map sites capped at 6 (not 8)" 6 (CC.ccsSpecCount monopolyStats)
+
+  -- 18. Top-level global CLet bindings excluded from local capture limit (<= 6), while 7 true local captures rejected!
+  let impCapFold = name 780 "imp_cap_fold"
+      gNames = [name (8300 + i) ("g" ++ show i) | i <- [1 .. 7]]
+      l1 = name 8401 "l1"
+      l2 = name 8402 "l2"
+      lNames = [l1, l2, name 8403 "l3", name 8404 "l4", name 8405 "l5", name 8406 "l6", name 8407 "l7"]
+      pCa = name 8500 "ca"
+      pCx = name 8501 "cx"
+      -- Sum 7 top-level globals + 2 local params (9 total free vars > 6, only 2 local captures <= 6, ~39 nodes <= 48 -> MUST PASS!)
+      sumVars vs = foldl (\acc v -> prim T.PAddInt [acc, IR.CVar v]) (IR.CVar pCa) vs
+      globalRefLam = lamPtr pCa (lamPtr pCx (prim T.PAddInt [sumVars (gNames ++ [l1, l2]), IR.CVar pCx]))
+      globalRefProg =
+        foldr (\g acc -> letPtr g (IR.CInt 1) acc)
+          (lamPtr l1 (lamPtr l2 (apps (IR.CVar impCapFold) [globalRefLam, IR.CInt 0, ctorApp "M3Nil" []])))
+          gNames
+      (_, globalRefStats) =
+        CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impCapFold) foldlStrictTemplate) IM.empty globalRefProg
+      -- Capture 7 true local CLam params (~31 nodes <= 48, 7 local captures > 6) -> MUST BE REJECTED!
+      sevenLocalLam = lamPtr pCa (lamPtr pCx (prim T.PAddInt [sumVars lNames, IR.CVar pCx]))
+      sevenLocalProg =
+        foldr lamPtr (apps (IR.CVar impCapFold) [sevenLocalLam, IR.CInt 0, ctorApp "M3Nil" []]) lNames
+      (_, sevenLocalStats) =
+        CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impCapFold) foldlStrictTemplate) IM.empty sevenLocalProg
+  check "Top-level globals excluded from local captures (7 globals + 2 locals <= 6): specialized" 1 (CC.ccsSpecCount globalRefStats)
+  check "7 true local CLam captures (> 6): rejected" 0 (CC.ccsSpecCount sevenLocalStats)
 
 emitNativeSuite :: FilePath -> IO ()
 emitNativeSuite outDir = do

@@ -1463,7 +1463,7 @@ module Bootstrap.NativeCrate
     prepare acc@((,,,,) next aliases dictAliases defs hofs) ((,) key ((,) name ty)) =
       case M.lookup compareString key templates of {
         Just (Unfolding (Just (UnfoldingRecursiveHof minArity mask)) _ rhs) ->
-          if not factory && IS.size mask == 1 && IS.member 0 mask
+          if IS.size mask == 1 && IS.member 0 mask
           then (,,,,) next aliases dictAliases defs
                  (IM.insert (X.nameId name) ((,,) ty rhs minArity) hofs)
           else acc;

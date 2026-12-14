@@ -8,11 +8,12 @@ module Bootstrap.LLVM.CrossCrate
    ihtStaticMask, ihtStaticPositions, ihtBody,
    CrossCrateStats(..), ccsSpecCount, ccsAddedNodes, ccsSkippedByBudget,
    maxTemplateNodes, maxStaticArgNodes, maxStaticArgCaptures,
-   maxCrateAddedNodes, maxStaticParams, crateSpecCap,
+   maxCrateAddedNodes, maxStaticParams, crateSpecCap, perTemplateCap,
    sanitizeImportDemandSummary, specializeCrossCrate) where {
   import MLF.Primitive;
   import Bootstrap.Types hiding (Core(..));
   import qualified Bootstrap.Std as L;
+  import qualified Bootstrap.Map as M;
   import qualified Bootstrap.IntMap as IM;
   import qualified Bootstrap.IntSet as IS;
   import qualified Bootstrap.Set as S;
@@ -79,6 +80,10 @@ module Bootstrap.LLVM.CrossCrate
   crateSpecCap :: Int -> Int;
   crateSpecCap workerCount =
     L.min 64 (L.max 8 (quotInt (L.max 0 workerCount * 3) 100));
+
+  perTemplateCap :: Int -> Int;
+  perTemplateCap specCap =
+    L.max 6 (quotInt specCap 4);
 
   -- Validate ImportDemandSummary fail-closed: arity must be > 0, and
   -- strict_order stops at the first invalid index (matching barrier semantics)
@@ -169,28 +174,154 @@ module Bootstrap.LLVM.CrossCrate
         }
     } in go initialTargets IM.empty root;
 
+  -- Statically detect whether a validated template contains a tail-recursive
+  -- CLetRec group (all recursive calls in tail position, contifiable to CJoinRec).
+  -- Distinguishes folds/searches (foldlStrict, any, all, find, lookup) from
+  -- non-tail list constructors (map, filter, foldr, zipWith).
+  isTailRecGroup :: [] ((,,) XName IR.RuntimeRep IR.CoreExpr) -> Bool;
+  isTailRecGroup defs =
+    if L.null defs
+    then False
+    else let {
+      dropIds ns ids = L.foldlStrict (\s n -> IS.delete (IR.xNameId n) s) ids ns;
+      arities =
+        IM.fromList
+          (L.map
+             (\((,,) n _ rhs) -> (,) (IR.xNameId n) (L.length (L.fst (IR.lambdasWithRep rhs))))
+             defs);
+      recIds = IM.keysSet arities;
+      noRefs ids expr =
+        if IS.null ids
+        then True
+        else case expr of {
+          IR.CVar n -> L.not (IS.member (IR.xNameId n) ids);
+          IR.CLam p _ b -> noRefs (IS.delete (IR.xNameId p) ids) b;
+          IR.CApp fn arg -> noRefs ids fn && noRefs ids arg;
+          IR.CLet n _ r b -> noRefs ids r && noRefs (IS.delete (IR.xNameId n) ids) b;
+          IR.CLetRec innerDefs b ->
+            let { innerIds = dropIds (L.map (\((,,) n _ _) -> n) innerDefs) ids } in
+            L.all (\((,,) _ _ r) -> noRefs innerIds r) innerDefs && noRefs innerIds b;
+          IR.CJoin _ j ps r b ->
+            noRefs (dropIds (L.map L.snd ps) ids) r && noRefs (IS.delete (IR.xNameId j) ids) b;
+          IR.CJoinRec _ jDefs b ->
+            let { baseIds = dropIds (L.map (\((,,) j _ _) -> j) jDefs) ids } in
+            L.all (\((,,) _ ps r) -> noRefs (dropIds (L.map L.snd ps) baseIds) r) jDefs && noRefs baseIds b;
+          IR.CJump _ args -> L.all (noRefs ids) args;
+          IR.CCase scrut mb _ alts ->
+            let {
+              baseIds =
+                case mb of {
+                  Nothing -> ids;
+                  Just n -> IS.delete (IR.xNameId n) ids
+                }
+            } in noRefs ids scrut
+              && L.all (\(IR.CoreAlt pat armB) -> noRefs (dropIds (IR.patternNames pat) baseIds) armB) alts;
+          _ -> True
+        };
+      checkTail ids expr =
+        if IS.null ids
+        then (,) False True
+        else case expr of {
+          IR.CVar n ->
+            if IS.member (IR.xNameId n) ids then (,) True False else (,) False True;
+          IR.CApp _ _ ->
+            case IR.applications expr of {
+              (,) fn args ->
+                if L.not (L.all (noRefs ids) args)
+                then (,) True False
+                else case fn of {
+                  IR.CVar fName ->
+                    let { fid = IR.xNameId fName } in
+                    if IS.member fid ids
+                    then let { need = IM.findWithDefault 1 fid arities } in
+                      (,) True (need >= 1 && L.length args >= need)
+                    else (,) False True;
+                  _ ->
+                    if noRefs ids fn then (,) False True else (,) True False
+                }
+            };
+          IR.CLet n _ r b ->
+            if L.not (noRefs ids r)
+            then (,) True False
+            else checkTail (IS.delete (IR.xNameId n) ids) b;
+          IR.CLetRec innerDefs b ->
+            let { innerIds = dropIds (L.map (\((,,) n _ _) -> n) innerDefs) ids } in
+            if L.not (L.all (\((,,) _ _ r) -> noRefs innerIds r) innerDefs)
+            then (,) True False
+            else checkTail innerIds b;
+          IR.CCase scrut mb _ alts ->
+            if L.not (noRefs ids scrut)
+            then (,) True False
+            else let {
+              baseIds =
+                case mb of {
+                  Nothing -> ids;
+                  Just n -> IS.delete (IR.xNameId n) ids
+                };
+              step ((,) anySeen allOk) (IR.CoreAlt pat armB) =
+                if L.not allOk
+                then (,) anySeen False
+                else case checkTail (dropIds (IR.patternNames pat) baseIds) armB of {
+                  (,) a1 ok1 -> (,) (anySeen || a1) (allOk && ok1)
+                }
+            } in L.foldlStrict step ((,) False True) alts;
+          _ ->
+            if noRefs ids expr then (,) False True else (,) True False
+        };
+      checkDef ((,,) _ _ rhs) =
+        case IR.lambdasWithRep rhs of {
+          (,) ps lamBody ->
+            if L.null ps
+            then (,) False False
+            else checkTail recIds lamBody
+        };
+      combined =
+        L.foldlStrict
+          (\((,) anySeen allOk) def ->
+             if L.not allOk
+             then (,) anySeen False
+             else case checkDef def of {
+               (,) a1 ok1 -> (,) (anySeen || a1) (allOk && ok1)
+             })
+          ((,) False True)
+          defs
+    } in L.fst combined && L.snd combined;
+
+  templateIsTailRec :: IR.CoreExpr -> Bool;
+  templateIsTailRec expr =
+    case expr of {
+      IR.CLam _ _ b -> templateIsTailRec b;
+      IR.CLet _ _ r b -> templateIsTailRec r || templateIsTailRec b;
+      IR.CLetRec defs b -> isTailRecGroup defs || templateIsTailRec b;
+      IR.CCase _ _ _ alts -> L.any (\(IR.CoreAlt _ armB) -> templateIsTailRec armB) alts;
+      _ -> False
+    };
+
   -- Validated imported HOF template after fail-closed defense-in-depth checks.
-  -- Fields: key, arity, effectiveNodeCount, staticMask, paramUsesByPos, body.
+  -- Fields: key, arity, effectiveNodeCount, staticMask, paramUsesByPos, isTailRec, body.
   data ValidTemplate =
-    ValidTemplate String Int Int IntSet (IntMap Int) IR.CoreExpr;
+    ValidTemplate String Int Int IntSet (IntMap Int) Bool IR.CoreExpr;
 
   vtKey :: ValidTemplate -> String;
-  vtKey (ValidTemplate key _ _ _ _ _) = key;
+  vtKey (ValidTemplate key _ _ _ _ _ _) = key;
 
   vtArity :: ValidTemplate -> Int;
-  vtArity (ValidTemplate _ arity _ _ _ _) = arity;
+  vtArity (ValidTemplate _ arity _ _ _ _ _) = arity;
 
   vtNodeCount :: ValidTemplate -> Int;
-  vtNodeCount (ValidTemplate _ _ count _ _ _) = count;
+  vtNodeCount (ValidTemplate _ _ count _ _ _ _) = count;
 
   vtMask :: ValidTemplate -> IntSet;
-  vtMask (ValidTemplate _ _ _ mask _ _) = mask;
+  vtMask (ValidTemplate _ _ _ mask _ _ _) = mask;
 
   vtParamUses :: ValidTemplate -> IntMap Int;
-  vtParamUses (ValidTemplate _ _ _ _ uses _) = uses;
+  vtParamUses (ValidTemplate _ _ _ _ uses _ _) = uses;
+
+  vtIsTailRec :: ValidTemplate -> Bool;
+  vtIsTailRec (ValidTemplate _ _ _ _ _ isTail _) = isTail;
 
   vtBody :: ValidTemplate -> IR.CoreExpr;
-  vtBody (ValidTemplate _ _ _ _ _ body) = body;
+  vtBody (ValidTemplate _ _ _ _ _ _ body) = body;
 
   validateTemplate :: ImportedHofTemplate -> Maybe ValidTemplate;
   validateTemplate (ImportedHofTemplate key arity claimedNodes mask body) =
@@ -228,44 +359,59 @@ module Bootstrap.LLVM.CrossCrate
               (L.map
                  (\((,) idx ((,) p _)) ->
                     (,) idx (IM.findWithDefault 0 (IR.xNameId p) rawCounts))
-                 trackedStatic)
-        } in Just (ValidTemplate key arity effNodes mask usesByPos body)
+                 trackedStatic);
+          isTail = templateIsTailRec innerBody
+        } in Just (ValidTemplate key arity effNodes mask usesByPos isTail body)
     };
 
-  -- Lexical tracking for local WHNF functions and capture-avoidance generations.
+  -- Lexical tracking for local WHNF functions, true local captures, and capture-avoidance generations.
   data LocalWhnf
     = LocalInlineAtom IR.CoreExpr
     | LocalInlineLam IR.CoreExpr Int IntSet Int
     | LocalWhnfOpaque;
 
+  -- Fields: shadowed, gen, shadowGen, localWhnf, localBound, insideFn, inLoop.
   data ScanEnv =
-    ScanEnv IntSet Int (IntMap Int) (IntMap LocalWhnf) Bool;
+    ScanEnv IntSet Int (IntMap Int) (IntMap LocalWhnf) IntSet Bool Bool;
 
   emptyScanEnv :: ScanEnv;
-  emptyScanEnv = ScanEnv IS.empty 0 IM.empty IM.empty False;
+  emptyScanEnv = ScanEnv IS.empty 0 IM.empty IM.empty IS.empty False False;
 
   bindOpaqueNames :: [] XName -> ScanEnv -> ScanEnv;
-  bindOpaqueNames names (ScanEnv shadowed gen shadowGen localWhnf inLoop) =
+  bindOpaqueNames names (ScanEnv shadowed gen shadowGen localWhnf localBound insideFn inLoop) =
     let {
-      step ((,,,) sh g sg lw) n =
+      step ((,,,,) sh g sg lw lb) n =
         let {
           nid = IR.xNameId n;
           g1 = g + 1;
           sh1 = IS.insert nid sh;
           sg1 = IM.insert nid g1 sg;
-          lw1 = IM.delete nid lw
-        } in seq g1 (seq sh1 (seq sg1 (seq lw1 ((,,,) sh1 g1 sg1 lw1))))
-    } in case L.foldlStrict step ((,,,) shadowed gen shadowGen localWhnf) names of {
-      (,,,) sh' g' sg' lw' -> ScanEnv sh' g' sg' lw' inLoop
+          lw1 = IM.delete nid lw;
+          lb1 = IS.insert nid lb
+        } in seq g1 (seq sh1 (seq sg1 (seq lw1 (seq lb1 ((,,,,) sh1 g1 sg1 lw1 lb1)))))
+    } in case L.foldlStrict step ((,,,,) shadowed gen shadowGen localWhnf localBound) names of {
+      (,,,,) sh' g' sg' lw' lb' -> ScanEnv sh' g' sg' lw' lb' insideFn inLoop
     };
 
+  bindLamParam :: XName -> ScanEnv -> ScanEnv;
+  bindLamParam p (ScanEnv shadowed gen shadowGen localWhnf localBound _ inLoop) =
+    let {
+      nid = IR.xNameId p;
+      g1 = gen + 1;
+      sh1 = IS.insert nid shadowed;
+      sg1 = IM.insert nid g1 shadowGen;
+      lw1 = IM.delete nid localWhnf;
+      lb1 = IS.insert nid localBound
+    } in seq g1 (seq sh1 (seq sg1 (seq lw1 (seq lb1 (ScanEnv sh1 g1 sg1 lw1 lb1 True inLoop)))));
+
   bindLetName :: IntMap ImportDemandSummary -> XName -> IR.CoreExpr -> ScanEnv -> ScanEnv;
-  bindLetName importDemands name rhs (ScanEnv shadowed gen shadowGen localWhnf inLoop) =
+  bindLetName importDemands name rhs (ScanEnv shadowed gen shadowGen localWhnf localBound insideFn inLoop) =
     let {
       nid = IR.xNameId name;
       g1 = gen + 1;
       sh1 = IS.insert nid shadowed;
       sg1 = IM.insert nid g1 shadowGen;
+      lb1 = if insideFn then IS.insert nid localBound else localBound;
       lw1 =
         case rhs of {
           IR.CPrim _ -> IM.insert nid (LocalInlineAtom rhs) localWhnf;
@@ -273,9 +419,10 @@ module Bootstrap.LLVM.CrossCrate
           IR.CLam _ _ _ ->
             let {
               remBudget = IR.remainingSize maxStaticArgNodes rhs;
-              fvs = Core.freeCoreIds IS.empty IS.empty rhs
+              fvs = Core.freeCoreIds IS.empty IS.empty rhs;
+              localCaps = IS.intersection fvs localBound
             } in
-            if remBudget >= 0 && IS.size fvs <= maxStaticArgCaptures && L.not (IR.hasJoin rhs)
+            if remBudget >= 0 && IS.size localCaps <= maxStaticArgCaptures && L.not (IR.hasJoin rhs)
             then IM.insert nid (LocalInlineLam rhs (maxStaticArgNodes - remBudget) fvs gen) localWhnf
             else IM.insert nid LocalWhnfOpaque localWhnf;
           IR.CVar v ->
@@ -299,17 +446,18 @@ module Bootstrap.LLVM.CrossCrate
             };
           _ -> IM.delete nid localWhnf
         }
-    } in seq g1 (seq sh1 (seq sg1 (seq lw1 (ScanEnv sh1 g1 sg1 lw1 inLoop))));
+    } in seq g1 (seq sh1 (seq sg1 (seq lw1 (seq lb1 (ScanEnv sh1 g1 sg1 lw1 lb1 insideFn inLoop)))));
 
   bindLetRecNames :: [] ((,,) XName IR.RuntimeRep IR.CoreExpr) -> ScanEnv -> ScanEnv;
-  bindLetRecNames defs (ScanEnv shadowed gen shadowGen localWhnf inLoop) =
+  bindLetRecNames defs (ScanEnv shadowed gen shadowGen localWhnf localBound insideFn inLoop) =
     let {
-      step ((,,,) sh g sg lw) ((,,) n _ rhs) =
+      step ((,,,,) sh g sg lw lb) ((,,) n _ rhs) =
         let {
           nid = IR.xNameId n;
           g1 = g + 1;
           sh1 = IS.insert nid sh;
           sg1 = IM.insert nid g1 sg;
+          lb1 = if insideFn then IS.insert nid lb else lb;
           lw1 =
             case rhs of {
               IR.CLam _ _ _ -> IM.insert nid LocalWhnfOpaque lw;
@@ -317,14 +465,14 @@ module Bootstrap.LLVM.CrossCrate
               IR.CCon _ -> IM.insert nid LocalWhnfOpaque lw;
               _ -> IM.delete nid lw
             }
-        } in seq g1 (seq sh1 (seq sg1 (seq lw1 ((,,,) sh1 g1 sg1 lw1))))
-    } in case L.foldlStrict step ((,,,) shadowed gen shadowGen localWhnf) defs of {
-      (,,,) sh' g' sg' lw' -> ScanEnv sh' g' sg' lw' inLoop
+        } in seq g1 (seq sh1 (seq sg1 (seq lw1 (seq lb1 ((,,,,) sh1 g1 sg1 lw1 lb1)))))
+    } in case L.foldlStrict step ((,,,,) shadowed gen shadowGen localWhnf localBound) defs of {
+      (,,,,) sh' g' sg' lw' lb' -> ScanEnv sh' g' sg' lw' lb' insideFn inLoop
     };
 
   withInLoop :: Bool -> ScanEnv -> ScanEnv;
-  withInLoop flag (ScanEnv shadowed gen shadowGen localWhnf _) =
-    ScanEnv shadowed gen shadowGen localWhnf flag;
+  withInLoop flag (ScanEnv shadowed gen shadowGen localWhnf localBound insideFn _) =
+    ScanEnv shadowed gen shadowGen localWhnf localBound insideFn flag;
 
   -- Admissible WHNF static argument classification.
   data StaticArg
@@ -333,16 +481,17 @@ module Bootstrap.LLVM.CrossCrate
     | StaticOpaqueVar XName;
 
   classifyStaticArg :: ScanEnv -> IntMap ImportDemandSummary -> IR.CoreExpr -> Maybe StaticArg;
-  classifyStaticArg (ScanEnv shadowed _ shadowGen localWhnf _) importDemands arg =
+  classifyStaticArg (ScanEnv shadowed _ shadowGen localWhnf localBound _ _) importDemands arg =
     case arg of {
       IR.CPrim _ -> Just (StaticAtom arg);
       IR.CCon _ -> Just (StaticAtom arg);
       IR.CLam _ _ _ ->
         let {
           remBudget = IR.remainingSize maxStaticArgNodes arg;
-          fvs = Core.freeCoreIds IS.empty IS.empty arg
+          fvs = Core.freeCoreIds IS.empty IS.empty arg;
+          localCaps = IS.intersection fvs localBound
         } in
-        if remBudget >= 0 && IS.size fvs <= maxStaticArgCaptures && L.not (IR.hasJoin arg)
+        if remBudget >= 0 && IS.size localCaps <= maxStaticArgCaptures && L.not (IR.hasJoin arg)
         then Just (StaticInlineLam Nothing arg (maxStaticArgNodes - remBudget))
         else Nothing;
       IR.CVar v ->
@@ -370,6 +519,27 @@ module Bootstrap.LLVM.CrossCrate
         };
       _ -> Nothing
     };
+
+  hasInlineLam :: IntMap StaticArg -> Bool;
+  hasInlineLam matched =
+    L.any
+      (\sArg ->
+         case sArg of {
+           StaticInlineLam _ _ _ -> True;
+           _ -> False
+         })
+      (IM.elems matched);
+
+  countInlineLams :: IntMap StaticArg -> Int;
+  countInlineLams matched =
+    L.foldlStrict
+      (\acc sArg ->
+         case sArg of {
+           StaticInlineLam _ _ _ -> acc + 1;
+           _ -> acc
+         })
+      0
+      (IM.elems matched);
 
   matchStaticArgs :: ScanEnv -> IntMap ImportDemandSummary -> ValidTemplate -> [] IR.CoreExpr -> IntMap StaticArg;
   matchStaticArgs env importDemands vtpl args =
@@ -436,10 +606,10 @@ module Bootstrap.LLVM.CrossCrate
               (,) id1 rev1 -> goAlts env id1 rev1 rest
             }
         };
-      go env@(ScanEnv shadowed _ _ _ inLoop) nextId rev expr =
+      go env@(ScanEnv shadowed _ _ _ _ _ inLoop) nextId rev expr =
         case expr of {
           IR.CLam p _ body ->
-            go (bindOpaqueNames [p] env) nextId rev body;
+            go (bindLamParam p env) nextId rev body;
           IR.CLet n _ rhs body ->
             case go env nextId rev rhs of {
               (,) id1 rev1 ->
@@ -505,12 +675,14 @@ module Bootstrap.LLVM.CrossCrate
                       Just vtpl ->
                         if L.length args >= vtArity vtpl
                         then let { matched = matchStaticArgs env importDemands vtpl args } in
-                          if IM.null matched
+                          if L.not (hasInlineLam matched)
                           then goList env nextId rev args
                           else let {
                             loopWeight = if inLoop then 4 else 1;
-                            matchedCount = IM.size matched;
-                            score = loopWeight * (100 * matchedCount + L.max 1 (maxTemplateNodes - vtNodeCount vtpl));
+                            tailBonus = if vtIsTailRec vtpl then 1000 else 100;
+                            inlineLamBonus = 200 * countInlineLams matched;
+                            multiPosBonus = if IM.size matched >= 2 then 300 else 0;
+                            score = loopWeight * (tailBonus + inlineLamBonus + multiPosBonus);
                             estNodes = estimateAddedNodes vtpl matched;
                             cand = Candidate nextId (vtKey vtpl) score estNodes;
                             id1 = nextId + 1
@@ -1205,18 +1377,24 @@ module Bootstrap.LLVM.CrossCrate
     else let {
       sorted = L.sortBy compareCandidate candidates;
       specCap = crateSpecCap crateWorkerCount;
-      selectLoop specCount addedNodes skipped selected remaining =
-        seq specCount (seq addedNodes (seq skipped (seq selected (
+      tplCap = perTemplateCap specCap;
+      selectLoop specCount addedNodes skipped keyCounts selected remaining =
+        seq specCount (seq addedNodes (seq skipped (seq keyCounts (seq selected (
           case remaining of {
             [] -> (,,) selected addedNodes skipped;
-            (:) (Candidate siteId _ _ estNodes) rest ->
+            (:) (Candidate siteId key _ estNodes) rest ->
+              let { usedForKey = M.findWithDefault compareString 0 key keyCounts } in
               if specCount >= specCap
-              then selectLoop specCount addedNodes (skipped + 1) selected rest
-              else if addedNodes + estNodes > maxCrateAddedNodes
-                   then selectLoop specCount addedNodes (skipped + 1) selected rest
-                   else selectLoop (specCount + 1) (addedNodes + estNodes) skipped (IS.insert siteId selected) rest
-          }))));
-      selection = selectLoop 0 0 0 IS.empty sorted;
+              then selectLoop specCount addedNodes (skipped + 1) keyCounts selected rest
+              else if usedForKey >= tplCap
+                   then selectLoop specCount addedNodes (skipped + 1) keyCounts selected rest
+                   else if addedNodes + estNodes > maxCrateAddedNodes
+                        then selectLoop specCount addedNodes (skipped + 1) keyCounts selected rest
+                        else let {
+                          nextKeyCounts = M.insert compareString key (usedForKey + 1) keyCounts
+                        } in selectLoop (specCount + 1) (addedNodes + estNodes) skipped nextKeyCounts (IS.insert siteId selected) rest
+          })))));
+      selection = selectLoop 0 0 0 M.empty IS.empty sorted;
       selectedIds = case selection of { (,,) sel _ _ -> sel };
       skippedCount = case selection of { (,,) _ _ sk -> sk }
     } in
@@ -1301,10 +1479,10 @@ module Bootstrap.LLVM.CrossCrate
                      frames)
             }
         };
-      rw preEnv@(ScanEnv shadowed _ _ _ _) postEnv st expr =
+      rw preEnv@(ScanEnv shadowed _ _ _ _ _ _) postEnv st expr =
         case expr of {
           IR.CLam p rep body ->
-            case rw (bindOpaqueNames [p] preEnv) (bindOpaqueNames [p] postEnv) st body of {
+            case rw (bindLamParam p preEnv) (bindLamParam p postEnv) st body of {
               (,) st1 body' -> (,) st1 (IR.CLam p rep body')
             };
           IR.CLet _ _ _ _ ->
@@ -1374,7 +1552,7 @@ module Bootstrap.LLVM.CrossCrate
                       Just vtpl ->
                         if L.length args >= vtArity vtpl
                         then let { preMatched = matchStaticArgs preEnv importDemands vtpl args } in
-                          if IM.null preMatched
+                          if L.not (hasInlineLam preMatched)
                           then case rwList preEnv postEnv st args of {
                             (,) st1 args' -> (,) st1 (IR.mkApp fn args')
                           }
@@ -1387,7 +1565,7 @@ module Bootstrap.LLVM.CrossCrate
                                 (,) (RewriteState id2 s2 sp2 ad2) args' ->
                                   if IS.member siteId selectedIds
                                   then let { postMatched = matchStaticArgs postEnv importDemands vtpl args' } in
-                                    if IM.null postMatched
+                                    if L.not (hasInlineLam postMatched)
                                     then (,) (RewriteState id2 s2 sp2 ad2) (IR.mkApp fn args')
                                     else case instantiateTemplate s2 vtpl postMatched args' of {
                                       (,) s3 specExpr ->
