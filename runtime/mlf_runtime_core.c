@@ -169,6 +169,7 @@ KHASH_INIT(mlf_tagged, MlfValue *, MlfValue *, 1, tagged_hash, tagged_equal)
 _Static_assert(CLOSURE == 5, "compact closure tag ABI");
 _Static_assert(CLOSURE_MULTI == 41, "compact multi-argument closure tag ABI");
 _Static_assert(ST_WRITE_ACTION == 42 && ST_WRITE_ACTION > CLOSURE, "private ST_WRITE_ACTION WHNF tag");
+_Static_assert(NATIVE_ST == 43 && NATIVE_ST > CLOSURE, "private NATIVE_ST WHNF tag");
 _Static_assert(sizeof(MlfObj) == 32u, "ST_ACTION / ST_WRITE_ACTION 32B layout");
 _Static_assert(offsetof(MlfObj, as.action.operation) == 8u &&
                offsetof(MlfObj, as.action.first) == 16u &&
@@ -1319,13 +1320,13 @@ static MLF_NOINLINE MlfValue *evacuate_nursery_slow(MlfValue *p, MlfObj *raw, ui
         return canon;
     }
 
-    if ((tag == THUNK || tag == BUSY || tag == CLOSURE) && aux > 0u) {
+    if ((tag == THUNK || tag == BUSY || tag == CLOSURE || tag == NATIVE_ST) && aux > 0u) {
         size_t sz = 16u + (size_t)aux * sizeof(MlfValue *);
         MlfObj *dst = (sz <= 32u)
             ? (MlfObj *)nursery_promote_obj32(sz)
             : (MlfObj *)nursery_promote_obj(sz);
         memcpy(dst, raw, sz);
-        MlfValue *canon = (tag == CLOSURE) ? mlf_tag_whnf(dst) : mlf_tag_deferred(dst);
+        MlfValue *canon = (tag >= CLOSURE) ? mlf_tag_whnf(dst) : mlf_tag_deferred(dst);
         nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
         nursery_write_ptr((char *)raw + 8, canon);
         work_push(dst, WORK_VALUE);
@@ -1602,6 +1603,14 @@ static void trace_value_common(void *owner, MlfObj *v) {
     case NATIVE_IO_VALUE:
         trace_closure_env_or_value_slot(owner, &v->as.closure.env);
         break;
+    case NATIVE_ST:
+        if (v->aux > 0u) {
+            MlfValue **slots = compact_slots_ptr(v);
+            for (size_t i = 0; i < (size_t)v->aux; ++i) trace_value_slot(owner, &slots[i]);
+        } else {
+            trace_closure_env_or_value_slot(owner, &v->as.closure.env);
+        }
+        break;
     case CLOSURE_MULTI:
         trace_closure_env_or_value_slot(owner, &v->as.closure_multi.env);
         break;
@@ -1820,7 +1829,7 @@ static void nursery_verify_invariants(int allow_fresh_old_value) {
                  * actively read the owner's tag so 0xDD poison (VERIFY=1) or PROT_NONE
                  * (VERIFY=2) immediately traps any unpruned dead Old-Gen owner. */
                 MlfObj *v = (MlfObj *)f.owner;
-                if ((unsigned)v->tag > (unsigned)ST_WRITE_ACTION) {
+                if ((unsigned)v->tag > (unsigned)NATIVE_ST) {
                     fprintf(stderr, "MLF_GC_VERIFY FAIL: corrupted FRESH_OLD_VALUE owner %p (tag=%u)\n",
                             f.owner, (unsigned)v->tag);
                     abort();
@@ -2296,6 +2305,14 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
     case NATIVE_IO:
     case NATIVE_IO_VALUE:
         old_mark_env_or_obj_ptr(v->as.closure.env);
+        break;
+    case NATIVE_ST:
+        if (v->aux > 0u) {
+            MlfValue *const *slots = compact_slots_const(v);
+            for (size_t i = 0; i < (size_t)v->aux; ++i) old_mark_val_outline(slots[i]);
+        } else {
+            old_mark_env_or_obj_ptr(v->as.closure.env);
+        }
         break;
     case CALL_STACK:
         old_mark_val_outline(v->as.application.function);
@@ -2871,7 +2888,7 @@ static inline size_t value_alloc_size(Tag tag) {
     case CONSTRUCTOR_PACKED:
         return 16u;
     case HOLE: case BUSY: case INDIRECT: case THUNK: case APPLICATION:
-    case CLOSURE: case INTEGER: case BIG_INTEGER: case DOUBLE: case PRIMITIVE: case NATIVE_IO: case NATIVE_IO_VALUE:
+    case CLOSURE: case INTEGER: case BIG_INTEGER: case DOUBLE: case PRIMITIVE: case NATIVE_IO: case NATIVE_IO_VALUE: case NATIVE_ST:
     case INT_ARRAY: case DOUBLE_ARRAY: case BYTE_ARRAY:
     case INT_TABLE: case SMALL_INT_TABLE: case ST_ARRAY:
     case ASYNC_SCOPE: case COMPLETION: case ASYNC_SUBSCRIPTION: case ASYNC_ACTION:
@@ -3031,6 +3048,12 @@ MlfValue *mlf_closure_multi(MlfCode code, MlfEnv *env, const MlfMultiDesc *desc)
 }
 MlfValue *mlf_native_io(MlfCode code, MlfEnv *env) { return code_value(NATIVE_IO, code, env); }
 MlfValue *mlf_native_io_value(MlfCode code, MlfEnv *env) { return code_value(NATIVE_IO_VALUE, code, env); }
+MlfValue *mlf_native_st(MlfCode code, MlfEnv *env) { return code_value(NATIVE_ST, code, env); }
+MlfValue *mlf_native_st_new(MlfCode code, uint64_t count) {
+    if (!code) fail("missing native code");
+    if (!count) return code_value(NATIVE_ST, code, NULL);
+    return mlf_tag_whnf(alloc_compact_code_value(NATIVE_ST, code, count));
+}
 MlfValue *mlf_hole(void) { return mlf_tag_deferred(value(HOLE)); }
 
 void mlf_fill(MlfValue *hole, MlfValue *entry) {
@@ -5327,10 +5350,17 @@ static inline MlfObj *expect_st_action(MlfValue *entry) {
     MlfValue *val = force_fast(entry);
     if (MLF_UNLIKELY(is_immediate(val))) fail("invalid value for runtime operation");
     MlfObj *obj = mlf_untag(val);
-    if (MLF_UNLIKELY(obj->tag != ST_ACTION && obj->tag != ST_WRITE_ACTION))
+    if (MLF_UNLIKELY(obj->tag != ST_ACTION && obj->tag != ST_WRITE_ACTION && obj->tag != NATIVE_ST))
         fail("invalid value for runtime operation");
     return obj;
 }
+
+/* Active nested direct NATIVE_ST C-stack depth (single-threaded mutator; ST has
+ * no catchable exceptions and fail() is _Noreturn, so ++/-- never leaks). Once
+ * depth reaches 2, run_st() passes non-NULL immediate sentinel (uintptr_t)1 to
+ * ask @mlf.st.enter.<f> for a single boxed ST_ACTION step so arbitrarily deep
+ * non-tail ST recursion trampolines in O(1) C stack on run_st()'s heap stack. */
+static uint32_t mlf_st_native_depth = 0u;
 
 static MlfValue *run_st(MlfValue *root) {
     Stack continuations = {0};
@@ -5338,7 +5368,17 @@ static MlfValue *run_st(MlfValue *root) {
     for (;;) {
         MlfObj *operation = expect_st_action(current);
         MlfValue *result;
-        if (operation->tag == ST_WRITE_ACTION) {
+        if (operation->tag == NATIVE_ST) {
+            if (MLF_LIKELY(mlf_st_native_depth < 2u)) {
+                mlf_st_native_depth++;
+                result = operation->as.closure.code(closure_env_arg(operation), NULL);
+                mlf_st_native_depth--;
+            } else {
+                current = operation->as.closure.code(closure_env_arg(operation),
+                                                     (MlfValue *)(uintptr_t)1);
+                continue;
+            }
+        } else if (operation->tag == ST_WRITE_ACTION) {
             result = mlf_st_write_array(operation->as.array_write.array,
                                         operation->as.array_write.index,
                                         operation->as.array_write.entry);
@@ -5376,7 +5416,22 @@ static MlfValue *run_st(MlfValue *root) {
     }
 }
 
-MlfValue *mlf_execute_st_lazy(MlfValue *action) { return run_st(action); }
+MlfValue *mlf_execute_st_lazy(MlfValue *action) {
+    if (MLF_LIKELY(mlf_st_native_depth < 2u)) {
+        MlfValue *val = force_fast(action);
+        if (MLF_LIKELY(!is_immediate(val))) {
+            MlfObj *obj = mlf_untag(val);
+            if (obj->tag == NATIVE_ST) {
+                mlf_st_native_depth++;
+                MlfValue *res = obj->as.closure.code(closure_env_arg(obj), NULL);
+                mlf_st_native_depth--;
+                return res;
+            }
+        }
+        return run_st(val);
+    }
+    return run_st(action);
+}
 
 MlfValue *mlf_new_array(int64_t p, MlfValue *size, MlfValue *initial) {
     size_t n = (size_t)bounded_integer(size,INT64_MAX / 8,"invalid array length");

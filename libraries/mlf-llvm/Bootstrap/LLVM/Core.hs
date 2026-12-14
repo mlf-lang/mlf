@@ -24,6 +24,12 @@ module Bootstrap.LLVM.Core (
   isDirectIOActionWith,
   analyzeDirectIOWorkers,
   containsDirectIOBind,
+  isDirectSTPrimitive,
+  DirectSTMode(..),
+  eqDirectSTMode,
+  hasLeftNestedSTBindCore,
+  rightAssociateMonadicBind,
+  analyzeDirectSTWorkers,
   contifyCore,
   alphaEqCore,
   freshenCore,
@@ -1026,6 +1032,617 @@ module Bootstrap.LLVM.Core (
       _ -> False
     };
 
+  -- Local mutable ST array primitives that actually benefit from Direct-ST lowering
+  -- (avoiding heap-allocated ST_BIND / READ_ST_ARRAY / WRITE_ST_ARRAY thunks).
+  isSTArrayPrimitive :: Primitive -> Int -> Bool;
+  isSTArrayPrimitive p arity =
+    case p of {
+      PNewSTArray -> arity == 2;
+      PReadSTArray -> arity == 2;
+      PWriteSTArray -> arity == 3;
+      PLengthSTArray -> arity == 1;
+      PFreezeSTArray -> arity == 1;
+      _ -> False
+    };
+
+  -- Direct-executable leaf ST primitives (excluding PSTBind which is handled structurally,
+  -- and excluding PRunST / PSTToIO which return non-ST values).
+  isDirectSTPrimitive :: Primitive -> Int -> Bool;
+  isDirectSTPrimitive p arity =
+    case p of {
+      PSTReturn -> arity == 1;
+      _ -> isSTArrayPrimitive p arity
+    };
+
+  -- Fast O(1)-stack, zero-map pre-check: does a worker's ST control spine contain
+  -- any concrete ST primitive (PSTBind / isDirectSTPrimitive)?
+  -- Enables O(1) skip of analyzeDirectSTWorkers on 0-ST crates without building
+  -- localArities / trackedIds / rawST maps.
+  hasConcreteSTSpine :: CoreExpr -> Bool;
+  hasConcreteSTSpine root =
+    let {
+      go todo =
+        case todo of {
+          [] -> False;
+          (:) expr rest ->
+            case expr of {
+              CLet _ _ _ body -> go ((:) body rest);
+              CLetRec _ body -> go ((:) body rest);
+              CJoin kind _ _ rhs body ->
+                if eqJoinKind kind JoinST || eqJoinKind kind JoinPure
+                then go ((:) rhs ((:) body rest))
+                else go rest;
+              CJoinRec kind defs body ->
+                if eqJoinKind kind JoinST || eqJoinKind kind JoinPure
+                then go (L.foldlStrict (\w ((,,) _ _ rhs) -> (:) rhs w) ((:) body rest) defs)
+                else go rest;
+              CCase _ _ _ alts ->
+                go (L.foldlStrict (\w (CoreAlt _ b) -> (:) b w) rest alts);
+              CPrim p ->
+                if isDirectSTPrimitive p 0 then True else go rest;
+              CApp _ _ ->
+                case applications expr of {
+                  (,) (CPrim PIfThenElse) ((:) _ ((:) y ((:) n []))) ->
+                    go ((:) y ((:) n rest));
+                  (,) (CPrim PSeq) ((:) _ ((:) next [])) ->
+                    go ((:) next rest);
+                  (,) (CPrim PSTBind) ((:) _ ((:) _ [])) -> True;
+                  (,) (CPrim p) args ->
+                    if isDirectSTPrimitive p (L.length args) then True else go rest;
+                  _ -> go rest
+                };
+              _ -> go rest
+            }
+        }
+    } in go ((:) root []);
+
+  -- Two-mode Direct-ST classification (pure CoreExpr, ZERO XType, O(1) compile-time stack):
+  -- DirectSTSafe: guaranteed O(1) C stack without fuel checks (no opaque ST calls, no non-tail
+  --   or unequal-arity tail recursion cycles).
+  -- DirectSTFuel: valid ST worker with non-tail recursion or opaque ST calls that reaches >= 1
+  --   local mutable ST array primitive (PNewSTArray/PReadSTArray/PWriteSTArray/PLengthSTArray/
+  --   PFreezeSTArray) within its own body or transitive local Direct-ST call graph; runs natively
+  --   with fuel + NATIVE_ST boxed entry and falls back to @mlf.st.boxed.<id> on fuel exhaustion
+  --   or run_st re-entry cap.
+  data DirectSTMode = DirectSTSafe | DirectSTFuel;
+
+  eqDirectSTMode :: DirectSTMode -> DirectSTMode -> Bool;
+  eqDirectSTMode a b =
+    case (,) a b of {
+      (,) DirectSTSafe DirectSTSafe -> True;
+      (,) DirectSTFuel DirectSTFuel -> True;
+      _ -> False
+    };
+
+  -- STSummary hasConcrete hasArray totalArity hasOpaque tailDeps nonTailDeps
+  data STSummary = STSummary Bool Bool Int Bool IntSet IntSet;
+
+  -- Analyze local workers into DirectSTSafe / DirectSTFuel purely from CoreExpr
+  -- (zero XType, strictly O(1) compile-time stack).
+  -- Each worker tuple is (nameId, paramArity, totalArity, functionBody).
+  analyzeDirectSTWorkers :: [] ((,,,) Int Int Int CoreExpr) -> IntMap DirectSTMode;
+  analyzeDirectSTWorkers workers =
+    if L.not (L.any (\((,,,) _ _ _ body) -> hasConcreteSTSpine body) workers)
+    then IM.empty
+    else let {
+      localArities =
+        L.foldlStrict
+          (\m ((,,,) wid pArity tArity _) ->
+             let { next = IM.insert wid ((,) pArity tArity) m } in seq next next)
+          IM.empty
+          workers;
+      trackedIds = IM.map (\_ -> ()) localArities;
+      scanST tArity root =
+        let {
+          go concrete hasArray hasOpaque tDeps ntDeps todo =
+            case todo of {
+              [] ->
+                if concrete || L.not (IS.null tDeps) || L.not (IS.null ntDeps)
+                then Just (STSummary concrete hasArray tArity hasOpaque tDeps ntDeps)
+                else Nothing;
+              (:) ((,,,) inTail sh joins expr) rest ->
+                case expr of {
+                  CInt _ -> Nothing;
+                  CDouble _ -> Nothing;
+                  CBool _ -> Nothing;
+                  CString _ -> Nothing;
+                  CCon _ -> Nothing;
+                  CLam _ _ _ -> Nothing;
+                  CHole _ -> Nothing;
+                  CLet n _ _ body ->
+                    let { sh' = shadowIfTracked trackedIds sh n } in
+                    seq sh' (go concrete hasArray hasOpaque tDeps ntDeps ((:) ((,,,) inTail sh' joins body) rest));
+                  CLetRec defs body ->
+                    let {
+                      sh' = L.foldlStrict (\s ((,,) n _ _) -> shadowIfTracked trackedIds s n) sh defs
+                    } in seq sh' (go concrete hasArray hasOpaque tDeps ntDeps ((:) ((,,,) inTail sh' joins body) rest));
+                  CJoin kind j params rhs body ->
+                    if eqJoinKind kind JoinST || eqJoinKind kind JoinPure then
+                      let {
+                        joins' = IS.insert (X.nameId j) joins;
+                        shRhs = L.foldlStrict (\s ((,) _ p) -> shadowIfTracked trackedIds s p) sh params
+                      } in seq joins' (seq shRhs
+                        (go concrete hasArray hasOpaque tDeps ntDeps
+                          ((:) ((,,,) inTail shRhs joins rhs) ((:) ((,,,) inTail sh joins' body) rest))))
+                    else Nothing;
+                  CJoinRec kind defs body ->
+                    if eqJoinKind kind JoinST || eqJoinKind kind JoinPure then
+                      let {
+                        joins' = L.foldlStrict (\s ((,,) j _ _) -> IS.insert (X.nameId j) s) joins defs;
+                        nextTodo =
+                          L.foldlStrict
+                            (\w ((,,) _ params rhs) ->
+                               let { shRhs = L.foldlStrict (\s ((,) _ p) -> shadowIfTracked trackedIds s p) sh params } in
+                               seq shRhs ((:) ((,,,) inTail shRhs joins' rhs) w))
+                            ((:) ((,,,) inTail sh joins' body) rest)
+                            defs
+                      } in seq joins' (go concrete hasArray hasOpaque tDeps ntDeps nextTodo)
+                    else Nothing;
+                  CJump j _ ->
+                    if IS.member (X.nameId j) joins then go concrete hasArray hasOpaque tDeps ntDeps rest else Nothing;
+                  CCase _ mb _ alts ->
+                    if L.null alts then Nothing
+                    else let {
+                      nextTodo =
+                        L.foldlStrict
+                          (\w (CoreAlt pat b) ->
+                             let { sh' = shadowPatIfTracked trackedIds sh mb pat } in
+                             seq sh' ((:) ((,,,) inTail sh' joins b) w))
+                          rest
+                          alts
+                    } in go concrete hasArray hasOpaque tDeps ntDeps nextTodo;
+                  CPrim p ->
+                    if isDirectSTPrimitive p 0 then
+                      let { arr' = hasArray || isSTArrayPrimitive p 0 } in
+                      seq arr' (go True arr' hasOpaque tDeps ntDeps rest)
+                    else Nothing;
+                  CVar v ->
+                    let { vid = X.nameId v } in
+                    if IS.notMember vid sh && IM.member vid localArities
+                    then Nothing
+                    else go concrete hasArray True tDeps ntDeps rest;
+                  CApp _ _ ->
+                    case applications expr of {
+                      (,) (CCon _) _ -> Nothing;
+                      (,) (CInt _) _ -> Nothing;
+                      (,) (CDouble _) _ -> Nothing;
+                      (,) (CBool _) _ -> Nothing;
+                      (,) (CString _) _ -> Nothing;
+                      (,) (CHole _) _ -> Nothing;
+                      (,) (CPrim PIfThenElse) ((:) _ ((:) y ((:) n []))) ->
+                        go concrete hasArray hasOpaque tDeps ntDeps
+                          ((:) ((,,,) inTail sh joins y) ((:) ((,,,) inTail sh joins n) rest));
+                      (,) (CPrim PSeq) ((:) _ ((:) next [])) ->
+                        go concrete hasArray hasOpaque tDeps ntDeps ((:) ((,,,) inTail sh joins next) rest);
+                      (,) (CPrim PPanic) ((:) _ []) ->
+                        go concrete hasArray hasOpaque tDeps ntDeps rest;
+                      (,) (CPrim PSTBind) ((:) act ((:) contExpr [])) ->
+                        let {
+                          lhsItem = (,,,) False sh IS.empty act;
+                          peelCont shC cExpr =
+                            case cExpr of {
+                              CLet n _ _ inner ->
+                                let { shC' = shadowIfTracked trackedIds shC n } in
+                                seq shC' (peelCont shC' inner);
+                              CLetRec defs inner ->
+                                let { shC' = L.foldlStrict (\s ((,,) n _ _) -> shadowIfTracked trackedIds s n) shC defs } in
+                                seq shC' (peelCont shC' inner);
+                              CLam x _ next ->
+                                let { sh' = shadowIfTracked trackedIds shC x } in
+                                seq sh' (go True hasArray hasOpaque tDeps ntDeps
+                                  ((:) lhsItem ((:) ((,,,) inTail sh' joins next) rest)));
+                              _ ->
+                                case applications cExpr of {
+                                  (,) (CVar fn) cArgs ->
+                                    let { fid = X.nameId fn; nArgs = L.length cArgs + 1 } in
+                                    if IS.notMember fid shC then
+                                      case IM.lookup fid localArities of {
+                                        Just ((,) pArity _) ->
+                                          if nArgs == pArity then
+                                            if inTail then
+                                              let { tDeps' = IS.insert fid tDeps } in
+                                              seq tDeps' (go True hasArray hasOpaque tDeps' ntDeps ((:) lhsItem rest))
+                                            else
+                                              let { ntDeps' = IS.insert fid ntDeps } in
+                                              seq ntDeps' (go True hasArray hasOpaque tDeps ntDeps' ((:) lhsItem rest))
+                                          else go True hasArray True tDeps ntDeps ((:) lhsItem rest);
+                                        Nothing -> go True hasArray True tDeps ntDeps ((:) lhsItem rest)
+                                      }
+                                    else go True hasArray True tDeps ntDeps ((:) lhsItem rest);
+                                  _ -> go True hasArray True tDeps ntDeps ((:) lhsItem rest)
+                                }
+                            }
+                        } in peelCont sh contExpr;
+                      (,) (CPrim p) args ->
+                        let { nArgs = L.length args } in
+                        if isDirectSTPrimitive p nArgs then
+                          let { arr' = hasArray || isSTArrayPrimitive p nArgs } in
+                          seq arr' (go True arr' hasOpaque tDeps ntDeps rest)
+                        else Nothing;
+                      (,) (CVar fn) args ->
+                        let { fid = X.nameId fn; nArgs = L.length args } in
+                        if IS.member fid sh then go concrete hasArray True tDeps ntDeps rest
+                        else case IM.lookup fid localArities of {
+                          Just ((,) pArity _) ->
+                            if nArgs == pArity then
+                              if inTail then
+                                let { tDeps' = IS.insert fid tDeps } in
+                                seq tDeps' (go concrete hasArray hasOpaque tDeps' ntDeps rest)
+                              else
+                                let { ntDeps' = IS.insert fid ntDeps } in
+                                seq ntDeps' (go concrete hasArray hasOpaque tDeps ntDeps' rest)
+                            else if nArgs < pArity then Nothing
+                            else go concrete hasArray True tDeps ntDeps rest;
+                          Nothing -> go concrete hasArray True tDeps ntDeps rest
+                        };
+                      _ -> go concrete hasArray True tDeps ntDeps rest
+                    }
+                }
+            }
+        } in go False False False IS.empty IS.empty ((:) ((,,,) True IS.empty IS.empty root) []);
+      rawScan =
+        L.foldlStrict
+          (\((,) m found) ((,,,) wid _ tArity body) ->
+             case scanST tArity body of {
+               Nothing -> (,) m found;
+               Just summary@(STSummary concrete _ _ _ _ _) ->
+                 let { next = IM.insert wid summary m; found' = found || concrete } in
+                 seq next (seq found' ((,) next found'))
+             })
+          ((,) IM.empty False)
+          workers;
+      rawST = L.fst rawScan;
+      anyConcrete = L.snd rawScan;
+      closeST live =
+        let {
+          keep (STSummary _ _ _ _ tDeps ntDeps) =
+            L.all (\d -> IM.member d live) (IS.toList tDeps) &&
+            L.all (\d -> IM.member d live) (IS.toList ntDeps);
+          next = IM.filter keep live
+        } in if IM.size next == IM.size live then live else closeST next;
+      prodFilterST live =
+        let {
+          liveList = IM.toList live;
+          seedProd =
+            L.foldlStrict
+              (\s ((,) wid (STSummary concrete _ _ _ _ _)) ->
+                 if concrete then let { next = IS.insert wid s } in seq next next else s)
+              IS.empty
+              liveList;
+          grow prod =
+            let {
+              next =
+                L.foldlStrict
+                  (\s ((,) wid (STSummary _ _ _ _ tDeps ntDeps)) ->
+                     if IS.member wid s then s
+                     else if L.any (\d -> IS.member d s) (IS.toList tDeps) ||
+                             L.any (\d -> IS.member d s) (IS.toList ntDeps)
+                     then let { s' = IS.insert wid s } in seq s' s'
+                     else s)
+                  prod
+                  liveList
+            } in if IS.size next == IS.size prod then prod else grow next;
+          good = grow seedProd
+        } in IM.filterWithKey (\wid _ -> IS.member wid good) live;
+      canReachST live start target =
+        let {
+          bfs seen queue =
+            case queue of {
+              [] -> False;
+              (:) cur rest ->
+                if cur == target then True
+                else if IS.member cur seen then bfs seen rest
+                else let { seen' = IS.insert cur seen } in
+                  case IM.lookup cur live of {
+                    Nothing -> seq seen' (bfs seen' rest);
+                    Just (STSummary _ _ _ _ tDeps ntDeps) ->
+                      let {
+                        q1 = L.foldlStrict (\q d -> (:) d q) rest (IS.toList tDeps);
+                        q2 = L.foldlStrict (\q d -> (:) d q) q1 (IS.toList ntDeps)
+                      } in seq seen' (bfs seen' q2)
+                  }
+            }
+        } in bfs IS.empty ((:) start []);
+      isStackUnsafeST live wid (STSummary _ _ tArity hasOpaque tDeps ntDeps) =
+        hasOpaque ||
+        L.any (\d -> canReachST live d wid) (IS.toList ntDeps) ||
+        L.any
+          (\d ->
+             case IM.lookup d live of {
+               Just (STSummary _ _ dArity _ _ _) -> dArity /= tArity && canReachST live d wid;
+               Nothing -> False
+             })
+          (IS.toList tDeps);
+      safeFilter live =
+        let {
+          step1 = IM.filterWithKey (\wid s -> L.not (isStackUnsafeST live wid s)) live;
+          next = closeST step1
+        } in if IM.size next == IM.size live then live else safeFilter next;
+      arrayReachFilter live =
+        let {
+          liveList = IM.toList live;
+          seedArr =
+            L.foldlStrict
+              (\s ((,) wid (STSummary _ hasArr _ _ _ _)) ->
+                 if hasArr then let { next = IS.insert wid s } in seq next next else s)
+              IS.empty
+              liveList;
+          growArr reach =
+            let {
+              next =
+                L.foldlStrict
+                  (\s ((,) wid (STSummary _ _ _ _ tDeps ntDeps)) ->
+                     if IS.member wid s then s
+                     else if L.any (\d -> IS.member d s) (IS.toList tDeps) ||
+                             L.any (\d -> IS.member d s) (IS.toList ntDeps)
+                     then let { s' = IS.insert wid s } in seq s' s'
+                     else s)
+                  reach
+                  liveList
+            } in if IS.size next == IS.size reach then reach else growArr next
+        } in growArr seedArr
+    } in if L.not anyConcrete then IM.empty
+    else let {
+      closedST0 = closeST rawST;
+      liveST = closeST (prodFilterST closedST0);
+      safeST = safeFilter liveST;
+      arrayReachST = arrayReachFilter liveST
+    } in L.foldlStrict
+      (\m ((,) wid (STSummary _ hasArr _ hasOpaque _ _)) ->
+         if IM.member wid safeST then
+           let { next = IM.insert wid DirectSTSafe m } in seq next next
+         else if IS.member wid arrayReachST && (L.not hasOpaque || hasArr) then
+           let { next = IM.insert wid DirectSTFuel m } in seq next next
+         else m)
+      IM.empty
+      (IM.toList liveST);
+
+  -- Fast O(1)-stack pre-check for left-nested stBind (stBind a f) g.
+  hasLeftNestedSTBindCore :: CoreExpr -> Bool;
+  hasLeftNestedSTBindCore root =
+    let {
+      go todo =
+        case todo of {
+          [] -> False;
+          (:) expr rest ->
+            case expr of {
+              CApp (CApp (CPrim PSTBind) (CApp (CApp (CPrim PSTBind) _) _)) _ -> True;
+              CApp fn arg -> go ((:) fn ((:) arg rest));
+              CLam _ _ body -> go ((:) body rest);
+              CLet _ _ rhs body -> go ((:) rhs ((:) body rest));
+              CLetRec defs body ->
+                go (L.foldlStrict (\w ((,,) _ _ rhs) -> (:) rhs w) ((:) body rest) defs);
+              CJoin _ _ _ rhs body -> go ((:) rhs ((:) body rest));
+              CJoinRec _ defs body ->
+                go (L.foldlStrict (\w ((,,) _ _ rhs) -> (:) rhs w) ((:) body rest) defs);
+              CJump _ args ->
+                go (L.foldlStrict (\w a -> (:) a w) rest args);
+              CCase scrut _ _ alts ->
+                go (L.foldlStrict (\w (CoreAlt _ b) -> (:) b w) ((:) scrut rest) alts);
+              _ -> go rest
+            }
+        }
+    } in go ((:) root []);
+
+  -- O(1)-stack iterative free variable ID collector.
+  freeCoreIdsIter :: CoreExpr -> IntSet;
+  freeCoreIdsIter root =
+    let {
+      go acc todo =
+        case todo of {
+          [] -> acc;
+          (:) ((,) bound expr) rest ->
+            case expr of {
+              CVar n ->
+                let { nid = X.nameId n } in
+                if IS.member nid bound then go acc rest
+                else let { acc' = IS.insert nid acc } in seq acc' (go acc' rest);
+              CLam p _ body ->
+                let { bound' = IS.insert (X.nameId p) bound } in
+                seq bound' (go acc ((:) ((,) bound' body) rest));
+              CApp fn arg ->
+                go acc ((:) ((,) bound fn) ((:) ((,) bound arg) rest));
+              CLet n _ rhs body ->
+                let { bound' = IS.insert (X.nameId n) bound } in
+                seq bound' (go acc ((:) ((,) bound rhs) ((:) ((,) bound' body) rest)));
+              CLetRec defs body ->
+                let {
+                  bound' = L.foldlStrict (\b ((,,) n _ _) -> IS.insert (X.nameId n) b) bound defs;
+                  nextTodo = L.foldlStrict (\w ((,,) _ _ rhs) -> (:) ((,) bound' rhs) w) ((:) ((,) bound' body) rest) defs
+                } in seq bound' (go acc nextTodo);
+              CJoin _ j ps rhs body ->
+                let {
+                  bRhs = L.foldlStrict (\b ((,) _ p) -> IS.insert (X.nameId p) b) bound ps;
+                  bBody = IS.insert (X.nameId j) bound
+                } in seq bRhs (seq bBody (go acc ((:) ((,) bRhs rhs) ((:) ((,) bBody body) rest))));
+              CJoinRec _ defs body ->
+                let {
+                  bBase = L.foldlStrict (\b ((,,) j _ _) -> IS.insert (X.nameId j) b) bound defs;
+                  nextTodo =
+                    L.foldlStrict
+                      (\w ((,,) _ ps rhs) ->
+                         let { bRhs = L.foldlStrict (\b ((,) _ p) -> IS.insert (X.nameId p) b) bBase ps } in
+                         seq bRhs ((:) ((,) bRhs rhs) w))
+                      ((:) ((,) bBase body) rest)
+                      defs
+                } in seq bBase (go acc nextTodo);
+              CJump j args ->
+                let {
+                  jid = X.nameId j;
+                  acc' = if IS.member jid bound then acc else IS.insert jid acc;
+                  nextTodo = L.foldlStrict (\w a -> (:) ((,) bound a) w) rest args
+                } in seq acc' (go acc' nextTodo);
+              CCase scrut mb _ alts ->
+                let {
+                  baseBound = case mb of { Nothing -> bound; Just n -> IS.insert (X.nameId n) bound };
+                  nextTodo =
+                    L.foldlStrict
+                      (\w (CoreAlt pat b) ->
+                         let { bAlt = L.foldlStrict (\s p -> IS.insert (X.nameId p) s) baseBound (X.patternNames pat) } in
+                         seq bAlt ((:) ((,) bAlt b) w))
+                      ((:) ((,) bound scrut) rest)
+                      alts
+                } in seq baseBound (go acc nextTodo);
+              _ -> go acc rest
+            }
+        }
+    } in go IS.empty ((:) ((,) IS.empty root) []);
+
+  data BindFrame
+    = BFAppL CoreExpr
+    | BFAppR CoreExpr
+    | BFLam XName RuntimeRep
+    | BFLetRhs XName RuntimeRep CoreExpr
+    | BFLetBody XName RuntimeRep CoreExpr
+    | BFLetRecDef ([] ((,,) XName RuntimeRep CoreExpr)) XName RuntimeRep ([] ((,,) XName RuntimeRep CoreExpr)) CoreExpr
+    | BFLetRecBody ([] ((,,) XName RuntimeRep CoreExpr))
+    | BFJoinRhs JoinKind XName ([] ((,) RuntimeRep XName)) CoreExpr
+    | BFJoinBody JoinKind XName ([] ((,) RuntimeRep XName)) CoreExpr
+    | BFJoinRecDef JoinKind ([] ((,,) XName ([] ((,) RuntimeRep XName)) CoreExpr)) XName ([] ((,) RuntimeRep XName)) ([] ((,,) XName ([] ((,) RuntimeRep XName)) CoreExpr)) CoreExpr
+    | BFJoinRecBody JoinKind ([] ((,,) XName ([] ((,) RuntimeRep XName)) CoreExpr))
+    | BFJumpArg XName ([] CoreExpr) ([] CoreExpr)
+    | BFCaseScrut (Maybe XName) RuntimeRep ([] CoreAlt)
+    | BFCaseAlt CoreExpr (Maybe XName) RuntimeRep ([] CoreAlt) XPattern ([] CoreAlt);
+
+  -- O(1)-stack capture-avoiding right-association for left-nested stBind chains:
+  --   stBind (stBind a (\x -> b)) g  ==>  stBind a (\x -> stBind b g)
+  --   stBind (stBind a f) g          ==>  stBind a (\v -> stBind (f v) g)
+  -- Preserves strictness, laziness, and CoreLint invariants; skips rebuilding when
+  -- hasLeftNestedSTBindCore is False.
+  rightAssociateMonadicBind :: Int -> CoreExpr -> (,) Int CoreExpr;
+  rightAssociateMonadicBind seed0 root =
+    if L.not (hasLeftNestedSTBindCore root) then (,) seed0 root
+    else let {
+      peelSTBind expr conts =
+        case expr of {
+          CApp (CApp (CPrim PSTBind) lhs) rhs -> peelSTBind lhs ((:) rhs conts);
+          _ -> (,) expr conts
+        };
+      rebuildChain s acc accFree revConts =
+        case revConts of {
+          [] -> (,) s acc;
+          (:) fi more ->
+            case fi of {
+              CLam xi ri bi ->
+                if IS.notMember (X.nameId xi) accFree then
+                  let {
+                    biFree = IS.delete (X.nameId xi) (freeCoreIdsIter bi);
+                    nextFree = IS.union biFree accFree;
+                    nextAcc = CLam xi ri (CApp (CApp (CPrim PSTBind) bi) acc)
+                  } in seq nextFree (rebuildChain s nextAcc nextFree more)
+                else
+                  let {
+                    xi' = XName s (X.nameHint xi);
+                    s1 = L.advanceIdentity s 1
+                  } in case freshenCore s1 (IM.singleton (X.nameId xi) xi') bi of {
+                    (,) s2 bi' ->
+                      let {
+                        biFree = IS.delete (X.nameId xi') (freeCoreIdsIter bi');
+                        nextFree = IS.union biFree accFree;
+                        nextAcc = CLam xi' ri (CApp (CApp (CPrim PSTBind) bi') acc)
+                      } in seq nextFree (rebuildChain s2 nextAcc nextFree more)
+                  };
+              _ ->
+                let {
+                  v = XName s "st.bind";
+                  s1 = L.advanceIdentity s 1;
+                  nextFree = IS.union (freeCoreIdsIter fi) accFree;
+                  nextAcc = CLam v RepPtr (CApp (CApp (CPrim PSTBind) (CApp fi (CVar v))) acc)
+                } in seq s1 (seq nextFree (rebuildChain s1 nextAcc nextFree more))
+            }
+        };
+      down s frames expr =
+        case expr of {
+          CApp fn@(CApp (CPrim PSTBind) (CApp (CApp (CPrim PSTBind) _) _)) arg ->
+            if hasJoin expr then down s ((:) (BFAppL arg) frames) fn
+            else case peelSTBind expr [] of {
+              (,) base conts ->
+                case L.reverse conts of {
+                  (:) lastCont initRev ->
+                    case rebuildChain s lastCont (freeCoreIdsIter lastCont) initRev of {
+                      (,) s1 combined ->
+                        down s1 frames (CApp (CApp (CPrim PSTBind) base) combined)
+                    };
+                  [] -> up s frames base
+                }
+            };
+          CApp fn arg -> down s ((:) (BFAppL arg) frames) fn;
+          CLam p rep body -> down s ((:) (BFLam p rep) frames) body;
+          CLet n rep rhs body -> down s ((:) (BFLetRhs n rep body) frames) rhs;
+          CLetRec defs body ->
+            case defs of {
+              [] -> down s ((:) (BFLetRecBody []) frames) body;
+              (:) ((,,) n rep rhs) rest ->
+                down s ((:) (BFLetRecDef [] n rep rest body) frames) rhs
+            };
+          CJoin kind j ps rhs body ->
+            down s ((:) (BFJoinRhs kind j ps body) frames) rhs;
+          CJoinRec kind defs body ->
+            case defs of {
+              [] -> down s ((:) (BFJoinRecBody kind []) frames) body;
+              (:) ((,,) j ps rhs) rest ->
+                down s ((:) (BFJoinRecDef kind [] j ps rest body) frames) rhs
+            };
+          CJump j args ->
+            case args of {
+              [] -> up s frames expr;
+              (:) a rest -> down s ((:) (BFJumpArg j [] rest) frames) a
+            };
+          CCase scrut mb resRep alts ->
+            down s ((:) (BFCaseScrut mb resRep alts) frames) scrut;
+          _ -> up s frames expr
+        };
+      up s frames val =
+        case frames of {
+          [] -> (,) s val;
+          (:) fr rest ->
+            case fr of {
+              BFAppL arg -> down s ((:) (BFAppR val) rest) arg;
+              BFAppR fn' -> up s rest (CApp fn' val);
+              BFLam p rep -> up s rest (CLam p rep val);
+              BFLetRhs n rep body -> down s ((:) (BFLetBody n rep val) rest) body;
+              BFLetBody n rep rhs' -> up s rest (CLet n rep rhs' val);
+              BFLetRecDef done n rep more body ->
+                let { done' = (:) ((,,) n rep val) done } in
+                case more of {
+                  [] -> down s ((:) (BFLetRecBody (L.reverse done')) rest) body;
+                  (:) ((,,) n2 rep2 rhs2) more2 ->
+                    down s ((:) (BFLetRecDef done' n2 rep2 more2 body) rest) rhs2
+                };
+              BFLetRecBody defs' -> up s rest (CLetRec defs' val);
+              BFJoinRhs kind j ps body -> down s ((:) (BFJoinBody kind j ps val) rest) body;
+              BFJoinBody kind j ps rhs' -> up s rest (CJoin kind j ps rhs' val);
+              BFJoinRecDef kind done j ps more body ->
+                let { done' = (:) ((,,) j ps val) done } in
+                case more of {
+                  [] -> down s ((:) (BFJoinRecBody kind (L.reverse done')) rest) body;
+                  (:) ((,,) j2 ps2 rhs2) more2 ->
+                    down s ((:) (BFJoinRecDef kind done' j2 ps2 more2 body) rest) rhs2
+                };
+              BFJoinRecBody kind defs' -> up s rest (CJoinRec kind defs' val);
+              BFJumpArg j done more ->
+                let { done' = (:) val done } in
+                case more of {
+                  [] -> up s rest (CJump j (L.reverse done'));
+                  (:) a2 more2 -> down s ((:) (BFJumpArg j done' more2) rest) a2
+                };
+              BFCaseScrut mb resRep alts ->
+                case alts of {
+                  [] -> up s rest (CCase val mb resRep []);
+                  (:) (CoreAlt pat b) more ->
+                    down s ((:) (BFCaseAlt val mb resRep [] pat more) rest) b
+                };
+              BFCaseAlt scrut' mb resRep done pat more ->
+                let { done' = (:) (CoreAlt pat val) done } in
+                case more of {
+                  [] -> up s rest (CCase scrut' mb resRep (L.reverse done'));
+                  (:) (CoreAlt pat2 b2) more2 ->
+                    down s ((:) (BFCaseAlt scrut' mb resRep done' pat2 more2) rest) b2
+                }
+            }
+        }
+    } in down seed0 [] root;
+
   -- Check if all occurrences of targets in expr are saturated tail calls under ctx.
   -- Returns Nothing if any target escapes or is called non-tail/unsaturated;
   -- otherwise Just count of tail calls found.
@@ -1486,30 +2103,36 @@ module Bootstrap.LLVM.Core (
   -- O(1)-stack check for PWriteSTArray (mirrors Bootstrap.LLVM.erasedHasWriteSTArray).
   -- Used by optimizeCore so fallthrough join sharing stays 100% symmetric with
   -- LLVM.hs cache keys when no write-barrier hints are active.
-  hasWriteSTArrayCore :: CoreExpr -> Bool;
-  hasWriteSTArrayCore root =
+  -- Single-pass O(1)-stack scan returning (hasWriteSTArray, hasLeftNestedSTBind)
+  -- so 0-ST crates skip rightAssociateMonadicBind in O(1) without a second AST traversal.
+  scanSTOptimizeFlagsCore :: CoreExpr -> (,) Bool Bool;
+  scanSTOptimizeFlagsCore root =
     let {
-      go work =
-        case work of {
-          [] -> False;
+      go hasWrite hasLeftBind work =
+        if hasWrite && hasLeftBind then (,) True True
+        else case work of {
+          [] -> (,) hasWrite hasLeftBind;
           (:) expr rest ->
             case expr of {
-              CPrim PWriteSTArray -> True;
-              CLam _ _ body -> go ((:) body rest);
-              CApp f arg -> go ((:) f ((:) arg rest));
-              CLet _ _ rhs body -> go ((:) rhs ((:) body rest));
+              CPrim PWriteSTArray -> go True hasLeftBind rest;
+              CApp f@(CApp (CPrim PSTBind) (CApp (CApp (CPrim PSTBind) _) _)) arg ->
+                if hasWrite then (,) True True
+                else go hasWrite True ((:) f ((:) arg rest));
+              CLam _ _ body -> go hasWrite hasLeftBind ((:) body rest);
+              CApp f arg -> go hasWrite hasLeftBind ((:) f ((:) arg rest));
+              CLet _ _ rhs body -> go hasWrite hasLeftBind ((:) rhs ((:) body rest));
               CLetRec defs body ->
-                go (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
-              CJoin _ _ _ rhs body -> go ((:) rhs ((:) body rest));
+                go hasWrite hasLeftBind (L.foldlStrict (\w ((,,) _ _ rhs) -> (:) rhs w) ((:) body rest) defs);
+              CJoin _ _ _ rhs body -> go hasWrite hasLeftBind ((:) rhs ((:) body rest));
               CJoinRec _ defs body ->
-                go (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
-              CJump _ args -> go (L.append args rest);
+                go hasWrite hasLeftBind (L.foldlStrict (\w ((,,) _ _ rhs) -> (:) rhs w) ((:) body rest) defs);
+              CJump _ args -> go hasWrite hasLeftBind (L.foldlStrict (\w a -> (:) a w) rest args);
               CCase scrut _ _ alts ->
-                go ((:) scrut (L.foldr (\(CoreAlt _ b) w -> (:) b w) rest alts));
-              _ -> go rest
+                go hasWrite hasLeftBind (L.foldlStrict (\w (CoreAlt _ b) -> (:) b w) ((:) scrut rest) alts);
+              _ -> go hasWrite hasLeftBind rest
             }
         }
-    } in go ((:) root []);
+    } in go False False ((:) root []);
 
   -- Alpha-equivalence check for CoreExpr (used by shareFallthroughCore).
   -- Compares double literals by IEEE bit pattern so -0.0 and +0.0 stay distinct.
@@ -2560,18 +3183,23 @@ module Bootstrap.LLVM.Core (
   optimizeCore :: IntSet -> CoreExpr -> CoreExpr;
   optimizeCore protected expr =
     let {
-      strictReps = hasWriteSTArrayCore expr;
+      stFlags = scanSTOptimizeFlagsCore expr;
+      strictReps = L.fst stFlags;
+      hasLeftST = L.snd stFlags;
       seed0 = L.advanceIdentity (maxCoreIdentity expr) 1;
       optimizeUnit insideFn s0 term =
         if isStaticDataCore term then (,) s0 term
-        else let { c1 = contifyCore insideFn JoinPure protected term } in
-          case simplifyCoreWith strictReps JoinPure s0 c1 of {
-            (,) s1 m1 ->
-              if s1 == s0 then
-                if hasJoin m1 then (,) s1 m1 else (,) s0 term
-              else let { c2 = contifyCore insideFn JoinPure protected m1 } in
-                simplifyCoreWith strictReps JoinPure s1 c2
-          };
+        else case (if hasLeftST then rightAssociateMonadicBind s0 term else (,) s0 term) of {
+          (,) s0' term0 ->
+            let { c1 = contifyCore insideFn JoinPure protected term0 } in
+            case simplifyCoreWith strictReps JoinPure s0' c1 of {
+              (,) s1 m1 ->
+                if s1 == s0' then
+                  if hasJoin m1 then (,) s1 m1 else (,) s0' term0
+                else let { c2 = contifyCore insideFn JoinPure protected m1 } in
+                  simplifyCoreWith strictReps JoinPure s1 c2
+            }
+        };
       optimizeTop s0 term =
         case term of {
           CLet n rep rhs body ->
@@ -2616,16 +3244,22 @@ module Bootstrap.LLVM.Core (
   optimizeWorkerBodyCore protected seed expr =
     if isStaticDataCore expr then (,) seed expr
     else let {
-      strictReps = hasWriteSTArrayCore expr;
-      c1 = contifyCore True JoinPure protected expr
-    } in
-      case simplifyCoreWith strictReps JoinPure seed c1 of {
-        (,) s1 m1 ->
-          if s1 == seed then
-            if hasJoin m1 then (,) s1 m1 else (,) seed expr
-          else let { c2 = contifyCore True JoinPure protected m1 } in
-            simplifyCoreWith strictReps JoinPure s1 c2
-      };
+      stFlags = scanSTOptimizeFlagsCore expr;
+      strictReps = L.fst stFlags;
+      hasLeftST = L.snd stFlags
+    } in case (if hasLeftST then rightAssociateMonadicBind seed expr else (,) seed expr) of {
+      (,) s0 expr0 ->
+        let {
+          c1 = contifyCore True JoinPure protected expr0
+        } in
+          case simplifyCoreWith strictReps JoinPure s0 c1 of {
+            (,) s1 m1 ->
+              if s1 == s0 then
+                if hasJoin m1 then (,) s1 m1 else (,) s0 expr0
+              else let { c2 = contifyCore True JoinPure protected m1 } in
+                simplifyCoreWith strictReps JoinPure s1 c2
+          }
+    };
 
   -- Unified top-level CoreExpr optimizer + optional CoreLint verification.
   -- Skips pure static data RHSs (e.g. 10 MiB BuiltinPreludeData) with zero extra

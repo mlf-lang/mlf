@@ -111,7 +111,7 @@ typedef enum {
     ASYNC_SCOPE, COMPLETION, ASYNC_SUBSCRIPTION, ASYNC_ACTION,
     IO_ERROR_VALUE, IO_CATCH_FRAME, IO_ASYNC_FINISH_FRAME,
     CALL_STACK, IO_HANDLER_FRAME, BIG_INTEGER, NATIVE_IO_VALUE, CRC32_ACTION,
-    CLOSURE_MULTI, ST_WRITE_ACTION
+    CLOSURE_MULTI, ST_WRITE_ACTION, NATIVE_ST
 } Tag;
 
 /* These numbers are shared with primitiveCode in MLF.LLVM. */
@@ -153,9 +153,9 @@ typedef struct MlfObj MlfObj;
 
 /* ABI v10 unified 8-byte little-endian header (bit 63 == 0 ALWAYS for all MlfObj):
  *   Non-constructor MlfObj:
- *     offset 0:    uint8_t  tag    (0..42)
+ *     offset 0:    uint8_t  tag    (0..43)
  *     offset 1:    uint8_t  flags  (0)
- *     offset 2..3: uint16_t aux    (THUNK/BUSY/CLOSURE inline capture width 0..65535; else 0)
+ *     offset 2..3: uint16_t aux    (THUNK/BUSY/CLOSURE/NATIVE_ST inline capture width 0..65535; else 0)
  *     offset 4..7: uint32_t pad0   (0; bit 63 == 0)
  *   CONSTRUCTOR_PACKED (tag = 12, arity 1..255):
  *     bits  0..7 : u8  tag = 12

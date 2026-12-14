@@ -3960,7 +3960,7 @@ wave4b1DirectIOAndSTJoinChecks = do
         (not (null stWorkerIR))
       check "Wave 4B-1 stateWorker with JoinPure emits inline state.valid and preserves @mlf.wb.slot" True
         ("state.valid." `isInfixOf` stWorkerIR && "call void @mlf.wb.slot(" `isInfixOf` stWorkerIR)
-      check "Wave 4B-1 stateWorker with JoinPure retains fuel check (not aborted on IR.hasJoin)" True
+      check "Wave 4B-2 DirectSTSafe stateWorker with JoinPure omits redundant fuel check" False
         ("icmp eq i64 %st.fuel, 0" `isInfixOf` stWorkerIR)
       let jpDefs =
             [ takeWhile (/= ' ') (drop 2 l)
@@ -3968,14 +3968,286 @@ wave4b1DirectIOAndSTJoinChecks = do
               "  %jp." `isPrefixOf` l,
               " = phi " `isInfixOf` l
             ]
-      check "Wave 4B-1 stateWorker with parameterized JoinPure emits unique %jp. phi defs (no double-emit in exhausted branch)" True
+      check "Wave 4B-1 stateWorker with parameterized JoinPure emits unique %jp. phi defs (no double-emit)" True
         (not (null jpDefs) && length jpDefs == Set.size (Set.fromList jpDefs))
-      check "Wave 4B-1 stateWorker exhausted branch delegates via @mlf.worker.4300 (single body emit)" True
-        ("call ptr @mlf.worker.4300(" `isInfixOf` stWorkerIR &&
-         "call ptr @mlf_execute_st_lazy(" `isInfixOf` stWorkerIR)
+
+wave4b2DirectSTChecks :: IO ()
+wave4b2DirectSTChecks = do
+  let appsE = foldl appE
+      cs = M.fromList H.v_compareString
+        [ ("()", (0, 0)),
+          ("Pair", (1, 2)),
+          ("Nothing", (2, 0)),
+          ("Just", (3, 1)),
+          ("DenseState", (4, 2))
+        ]
+      stRet v = appE (IR.CPrim T.PSTReturn) v
+      stBind a f = appsE (IR.CPrim T.PSTBind) [a, f]
+      readST arr idx = appsE (IR.CPrim T.PReadSTArray) [arr, idx]
+      writeST arr idx val = appsE (IR.CPrim T.PWriteSTArray) [arr, idx, val]
+      runSTApp act = appE (IR.CPrim T.PRunST) act
+      ifE c y n = appsE (IR.CPrim T.PIfThenElse) [c, y, n]
+      extractFn prefix txt =
+        let ls = lines txt
+            go [] = []
+            go (l:rest)
+              | prefix `isInfixOf` l = l : takeWhile (/= "}") rest
+              | otherwise = go rest
+         in unlines (go ls)
+
+  -- 1. rightAssociateMonadicBind: basic chain, non-CLam continuation, shadowed capture-avoidance, deep 2000-chain
+  let a0 = stRet (intLit 1)
+      x1 = name 5001
+      x2 = name 5002
+      x3 = name 5003
+      left3 =
+        stBind
+          (stBind
+            (stBind a0 (lamE x1 (stRet (prim T.PAddInt [IR.CVar x1, intLit 2]))))
+            (lamE x2 (stRet (prim T.PAddInt [IR.CVar x2, intLit 3]))))
+          (lamE x3 (stRet (prim T.PAddInt [IR.CVar x3, intLit 4])))
+      (_, right3) = Core.rightAssociateMonadicBind 5100 left3
+  check "Wave 4B-2 hasLeftNestedSTBindCore detects left-nested chain" True (Core.hasLeftNestedSTBindCore left3)
+  check "Wave 4B-2 rightAssociateMonadicBind eliminates left-nesting" False (Core.hasLeftNestedSTBindCore right3)
+  check "Wave 4B-2 rightAssociateMonadicBind preserves CoreLint" True
+    (case Core.coreLint (runSTApp right3) of { T.Right () -> True; T.Left _ -> False })
+
+  let fnVar = name 5010
+      gVar = name 5011
+      nonLamLeft = stBind (stBind a0 (IR.CVar fnVar)) (IR.CVar gVar)
+      (seedAfterNonLam, nonLamRight) = Core.rightAssociateMonadicBind 5200 nonLamLeft
+  check "Wave 4B-2 rightAssociateMonadicBind handles non-CLam continuation" False
+    (Core.hasLeftNestedSTBindCore nonLamRight)
+  check "Wave 4B-2 rightAssociateMonadicBind allocates fresh binder for non-CLam" True
+    (seedAfterNonLam > 5200)
+  check "Wave 4B-2 non-CLam right-associated chain passes CoreLint" True
+    (case Core.coreLint (runSTApp nonLamRight) of { T.Right () -> True; T.Left _ -> False })
+
+  -- Shadowed capture-avoidance: inner lambda binds x1, outer continuation references free x1.
+  let shadowedLeft =
+        stBind
+          (stBind a0 (lamE x1 (stRet (prim T.PAddInt [IR.CVar x1, intLit 10]))))
+          (lamE x2 (stRet (prim T.PAddInt [IR.CVar x2, IR.CVar x1])))
+      (seedAfterShadow, shadowedRight) = Core.rightAssociateMonadicBind 5300 shadowedLeft
+  check "Wave 4B-2 rightAssociateMonadicBind freshens shadowed binder to avoid capture" True
+    (seedAfterShadow > 5300 && not (Core.hasLeftNestedSTBindCore shadowedRight))
+  check "Wave 4B-2 shadowed right-associated chain preserves free outer x1" True
+    (IS.member 5001 (Core.freeCoreIds IS.empty IS.empty shadowedRight))
+
+  -- Deep 2000-level left-nested chain (O(1) stack).
+  let mkDeepLeft :: H.Int -> IR.CoreExpr -> IR.CoreExpr
+      mkDeepLeft 0 acc = acc
+      mkDeepLeft k acc =
+        let v = name (6000 + k)
+         in mkDeepLeft (k - 1) (stBind acc (lamE v (stRet (prim T.PAddInt [IR.CVar v, intLit 1]))))
+      deepLeft = mkDeepLeft 2000 a0
+      (_, deepRight) = Core.rightAssociateMonadicBind 9000 deepLeft
+  check "Wave 4B-2 deep 2000-level left-nested stBind flattens in O(1) stack" False
+    (Core.hasLeftNestedSTBindCore deepRight)
+
+  -- 2. analyzeDirectSTWorkers classification (pure CoreExpr, ZERO XType)
+  let rdArr = name 5401; rdIdx = name 5402; rdLow = name 5403
+      readDenseBody = readST (IR.CVar rdArr) (prim T.PSubInt [IR.CVar rdIdx, IR.CVar rdLow])
+      dtLow = name 5411; dtTbl = name 5412; dtN = name 5413; dtEntry = name 5414; dtVal = name 5415
+      denseTableBody =
+        stBind (appsE (IR.CVar (name 5400)) [IR.CVar dtLow, IR.CVar dtTbl, IR.CVar dtN])
+          (lamE dtEntry
+            (caseE (IR.CVar dtEntry)
+              [ IR.CoreAlt (T.XConstructorPattern "Nothing" []) (appE (IR.CPrim T.PPanic) (strLit "missing")),
+                IR.CoreAlt (T.XConstructorPattern "Just" [T.Just dtVal]) (stRet (IR.CVar dtVal))
+              ]))
+      fillArr = name 5421; fillI = name 5422; fillN = name 5423; fillU = name 5424
+      fillBody =
+        ifE (prim T.PEqInt [IR.CVar fillI, IR.CVar fillN])
+          (stRet (IR.CVar fillN))
+          (stBind (writeST (IR.CVar fillArr) (IR.CVar fillI) (appsE (IR.CCon "Pair") [IR.CVar fillI, IR.CVar fillN]))
+            (lamE fillU (appsE (IR.CVar (name 5420)) [IR.CVar fillArr, prim T.PAddInt [IR.CVar fillI, intLit 1], IR.CVar fillN])))
+      -- Mutual non-tail normalInert (5430) <-> normalAllInert (5431) with partial-app stBind continuation
+      niState = name 5432; niN = name 5433; niArr = name 5434; niRows = name 5435; niS = name 5436
+      niBody =
+        caseE (IR.CVar niState)
+          [ IR.CoreAlt (T.XConstructorPattern "DenseState" [T.Just niArr, T.Just niRows])
+              (stBind (readST (IR.CVar niArr) (IR.CVar niN))
+                (lamE niS
+                  (ifE (prim T.PEqInt [IR.CVar niS, intLit 0])
+                    (stBind (readST (IR.CVar niRows) (IR.CVar niN)) (appE (IR.CVar (name 5431)) (IR.CVar niState)))
+                    (stRet (IR.CBool True)))))
+          ]
+      naState = name 5437; naN = name 5438; naOk = name 5439
+      naBody =
+        ifE (prim T.PEqInt [IR.CVar naN, intLit 0])
+          (stRet (IR.CBool True))
+          (stBind (appsE (IR.CVar (name 5430)) [IR.CVar naState, IR.CVar naN])
+            (lamE naOk
+              (ifE (IR.CVar naOk)
+                (appsE (IR.CVar (name 5431)) [IR.CVar naState, prim T.PSubInt [IR.CVar naN, intLit 1]])
+                (stRet (IR.CBool False)))))
+      -- Let-floated stBind continuation (readBucket-style: stBind (readSTArray ...) (let c = ... in \x -> ...)) -> DirectSTSafe!
+      lbArr = name 5416; lbK = name 5417; lbC = name 5418; lbX = name 5419
+      letFloatedBody =
+        stBind (readST (IR.CVar lbArr) (intLit 0))
+          (IR.CLet lbC IR.RepPtr (prim T.PAddInt [IR.CVar lbK, intLit 1])
+            (lamE lbX (stRet (prim T.PAddInt [IR.CVar lbX, IR.CVar lbC]))))
+      -- Non-tail self-recursive 0-array leftNestST (5440) -> excluded from DirectSTFuel
+      lnN = name 5441; lnX = name 5442
+      lnBody =
+        ifE (prim T.PEqInt [IR.CVar lnN, intLit 0])
+          (stRet (intLit 0))
+          (stBind (appE (IR.CVar (name 5440)) (prim T.PSubInt [IR.CVar lnN, intLit 1]))
+            (lamE lnX (stRet (prim T.PAddInt [IR.CVar lnX, intLit 1]))))
+      -- Non-tail self-recursive array-reading leftNestArrayST (5445) -> DirectSTFuel (reaches PReadSTArray)
+      lnaArr = name 5446; lnaN = name 5447; lnaX = name 5448
+      lnaBody =
+        ifE (prim T.PEqInt [IR.CVar lnaN, intLit 0])
+          (readST (IR.CVar lnaArr) (intLit 0))
+          (stBind (appE (IR.CVar (name 5445)) (prim T.PSubInt [IR.CVar lnaN, intLit 1]))
+            (lamE lnaX (stRet (prim T.PAddInt [IR.CVar lnaX, intLit 1]))))
+      -- Higher-order 0-array ST.map_-style worker (5450) -> excluded from DirectSTFuel
+      hmF = name 5451; hmN = name 5452; hmU = name 5453
+      hmBody =
+        ifE (prim T.PEqInt [IR.CVar hmN, intLit 0])
+          (stRet (IR.CCon "()"))
+          (stBind (appE (IR.CVar hmF) (IR.CVar hmN))
+            (lamE hmU (appsE (IR.CVar (name 5450)) [IR.CVar hmF, prim T.PSubInt [IR.CVar hmN, intLit 1]])))
+      -- Thin 0-array opaque cross-crate wrapper (5455, CrateSession-style) -> excluded from DirectSTFuel
+      thinExt = name 5456; thinArg = name 5457; thinRes = name 5458
+      thinOpaqueBody =
+        stBind (appE (IR.CVar thinExt) (IR.CVar thinArg))
+          (lamE thinRes (stRet (IR.CVar thinRes)))
+      -- Non-ST exclusions: pure add (5460), runST wrapper (5461), stToIO wrapper (5462), infinite loop (5463), panic only (5464)
+      pureBody = prim T.PAddInt [IR.CVar (name 5465), intLit 1]
+      runStWrapBody = runSTApp (stRet (IR.CVar (name 5466)))
+      stToIoWrapBody = appE (IR.CPrim T.PSTToIO) (stRet (IR.CVar (name 5467)))
+      infLoopBody = appE (IR.CVar (name 5463)) (IR.CVar (name 5468))
+      panicOnlyBody = appE (IR.CPrim T.PPanic) (strLit "boom")
+      stClassified =
+        Core.analyzeDirectSTWorkers
+          [ (5400, 3, 3, readDenseBody),
+            (5410, 3, 3, denseTableBody),
+            (5415, 2, 2, letFloatedBody),
+            (5420, 3, 3, fillBody),
+            (5430, 2, 2, niBody),
+            (5431, 2, 2, naBody),
+            (5440, 1, 1, lnBody),
+            (5445, 1, 2, lnaBody),
+            (5450, 2, 2, hmBody),
+            (5455, 1, 1, thinOpaqueBody),
+            (5460, 1, 1, pureBody),
+            (5461, 1, 1, runStWrapBody),
+            (5462, 1, 1, stToIoWrapBody),
+            (5463, 1, 1, infLoopBody),
+            (5464, 1, 1, panicOnlyBody)
+          ]
+      stTag m = case m of
+        T.Nothing -> "none"
+        T.Just Core.DirectSTSafe -> "safe"
+        T.Just Core.DirectSTFuel -> "fuel"
+  check "Wave 4B-2 analyzeDirectSTWorkers: 0-ST crate fast-skip returns empty" True
+    (IM.null (Core.analyzeDirectSTWorkers [(5460, 1, 1, pureBody), (5461, 1, 1, runStWrapBody), (5463, 1, 1, infLoopBody)]))
+  check "Wave 4B-2 analyzeDirectSTWorkers: readDense -> DirectSTSafe" "safe" (stTag (IM.lookup 5400 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: denseTableNode (with PPanic arm) -> DirectSTSafe" "safe" (stTag (IM.lookup 5410 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: let-floated stBind continuation (readBucket-style) -> DirectSTSafe" "safe" (stTag (IM.lookup 5415 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: tail-rec fillST -> DirectSTSafe" "safe" (stTag (IM.lookup 5420 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: mutual non-tail normalInert (direct readSTArray) -> DirectSTFuel" "fuel" (stTag (IM.lookup 5430 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: mutual non-tail normalAllInert (transitive readSTArray) -> DirectSTFuel" "fuel" (stTag (IM.lookup 5431 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: 0-array non-tail leftNestST -> excluded" "none" (stTag (IM.lookup 5440 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: array-reading non-tail leftNestArrayST -> DirectSTFuel" "fuel" (stTag (IM.lookup 5445 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: 0-array higher-order ST.map_ -> excluded" "none" (stTag (IM.lookup 5450 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: 0-array thin opaque CrateSession wrapper -> excluded" "none" (stTag (IM.lookup 5455 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: pure Int worker -> excluded" "none" (stTag (IM.lookup 5460 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: runST wrapper -> excluded" "none" (stTag (IM.lookup 5461 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: stToIO wrapper -> excluded" "none" (stTag (IM.lookup 5462 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: pure infinite loop -> excluded" "none" (stTag (IM.lookup 5463 stClassified))
+  check "Wave 4B-2 analyzeDirectSTWorkers: panic-only worker -> excluded" "none" (stTag (IM.lookup 5464 stClassified))
+
+  -- 3. Codegen IR checks: NATIVE_ST boxed entries, @mlf.st.enter.*, @mlf.st.boxed.*, musttail, wb.slot, 0 memset
+  let stExportProg =
+        IR.CLetRec
+          [ (name 5400, IR.RepPtr, lamE rdLow (lamE rdArr (lamE rdIdx readDenseBody))),
+            (name 5410, IR.RepPtr, lamE dtLow (lamE dtTbl (lamE dtN denseTableBody))),
+            (name 5415, IR.RepPtr, lamE lbArr (lamE lbK letFloatedBody)),
+            (name 5420, IR.RepPtr, lamE fillArr (lamE fillI (lamE fillN fillBody))),
+            (name 5430, IR.RepPtr, lamE niState (lamE niN niBody)),
+            (name 5431, IR.RepPtr, lamE naState (lamE naN naBody)),
+            (name 5445, IR.RepPtr, lamE lnaArr
+              (ifE (prim T.PEqInt [IR.CVar lnaArr, intLit 0])
+                (readST (IR.CVar lnaArr) (intLit 0))
+                (stBind (appE (IR.CVar (name 5445)) (prim T.PSubInt [IR.CVar lnaArr, intLit 1]))
+                  (lamE lnaX (stRet (prim T.PAddInt [IR.CVar lnaX, intLit 1])))))),
+            (name 5455, IR.RepPtr, lamE thinExt (lamE thinArg thinOpaqueBody))
+          ]
+          (appsE (IR.CCon "Pair")
+            [ appsE (IR.CCon "Pair") [IR.CVar (name 5400), appsE (IR.CCon "Pair") [IR.CVar (name 5410), IR.CVar (name 5415)]],
+              appsE (IR.CCon "Pair")
+                [ appsE (IR.CCon "Pair") [IR.CVar (name 5420), IR.CVar (name 5430)],
+                  appsE (IR.CCon "Pair") [IR.CVar (name 5445), IR.CVar (name 5455)]
+                ]
+            ])
+      families = Codegen.familyExhaustiveness [["DenseState"], ["Nothing", "Just"], ["Pair"], ["()"]]
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings families
+         False S.empty cs M.empty stExportProg of
+    T.Left err -> fail ("Wave 4B-2 DirectST codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          rdWorker = extractFn "define private ptr @mlf.worker.5400(" ir
+          rdEnter = extractFn "define private ptr @mlf.st.enter.5400(" ir
+          rdStW = extractFn "define private ptr @mlf.st.worker.5400(" ir
+          lbStW = extractFn "define private ptr @mlf.st.worker.5415(" ir
+          fillStW = extractFn "define private ptr @mlf.st.worker.5420(" ir
+          niWorker = extractFn "define private ptr @mlf.worker.5430(" ir
+          niEnter = extractFn "define private ptr @mlf.st.enter.5430(" ir
+          niStW = extractFn "define private ptr @mlf.st.worker.5430(" ir
+          lnaWorker = extractFn "define private ptr @mlf.worker.5445(" ir
+          lnaEnter = extractFn "define private ptr @mlf.st.enter.5445(" ir
+          lnaStW = extractFn "define private ptr @mlf.st.worker.5445(" ir
+          thinWorker = extractFn "define private ptr @mlf.worker.5455(" ir
+      check "Wave 4B-2 readDense boxed entry returns NATIVE_ST via @mlf_native_st_new (3 captures)" True
+        ("call ptr @mlf_native_st_new(ptr @mlf.st.enter.5400, i64 3)" `isInfixOf` rdWorker &&
+         not ("@mlf_prim2(i64 70" `isInfixOf` rdWorker))
+      check "Wave 4B-2 readDense @mlf.st.enter.5400 is multi-shot safe (0 memset) and supports mode != null" True
+        (not (null rdEnter) &&
+         "call ptr @mlf.st.worker.5400(i64 4096," `isInfixOf` rdEnter &&
+         "icmp ne ptr %mode, null" `isInfixOf` rdEnter &&
+         not ("@llvm.memset" `isInfixOf` rdEnter))
+      check "Wave 4B-2 DirectSTSafe readDense @mlf.st.worker.5400 omits fuel check and inlines readSTArray" True
+        (not (null rdStW) &&
+         "state.valid." `isInfixOf` rdStW &&
+         not ("icmp eq i64 %st.fuel, 0" `isInfixOf` rdStW))
+      check "Wave 4B-2 DirectSTSafe let-floated stBind @mlf.st.worker.5415 peels CLet with 0 @mlf_execute_st_lazy and 0 fuel check" True
+        (not (null lbStW) &&
+         "state.valid." `isInfixOf` lbStW &&
+         not ("@mlf_execute_st_lazy" `isInfixOf` lbStW) &&
+         not ("@mlf.application.inline" `isInfixOf` lbStW) &&
+         not ("icmp eq i64 %st.fuel, 0" `isInfixOf` lbStW))
+      check "Wave 4B-2 DirectSTSafe fillST emits musttail without fuel decrement and preserves @mlf.wb.slot" True
+        ("musttail call ptr @mlf.st.worker.5420(i64 %st.fuel," `isInfixOf` fillStW &&
+         "call void @mlf.wb.slot(" `isInfixOf` fillStW &&
+         not ("icmp eq i64 %st.fuel, 0" `isInfixOf` fillStW))
+      check "Wave 4B-2 normalInert (single-ctor DenseState param) takes DirectST NATIVE_ST priority over WW" True
+        ("call ptr @mlf_native_st_new(ptr @mlf.st.enter.5430, i64 2)" `isInfixOf` niWorker &&
+         not ("@mlf.result.5430" `isInfixOf` niWorker))
+      check "Wave 4B-2 normalInert partial-app stBind continuation lowers to musttail @mlf.st.worker.5431 without fuel decrement" True
+        ("musttail call ptr @mlf.st.worker.5431(i64 %st.fuel," `isInfixOf` niStW &&
+         not ("@mlf.application.inline" `isInfixOf` niStW))
+      check "Wave 4B-2 normalInert @mlf.st.enter.5430 dispatches mode != null to @mlf.st.boxed.5430 (0 memset)" True
+        ("icmp ne ptr %mode, null" `isInfixOf` niEnter &&
+         "call ptr @mlf.st.boxed.5430(" `isInfixOf` niEnter &&
+         "call ptr @mlf.st.worker.5430(i64 64," `isInfixOf` niEnter &&
+         not ("@llvm.memset" `isInfixOf` niEnter))
+      check "Wave 4B-2 leftNestArrayST (1 capture, reads STArray) uses @mlf_native_st directly and exhausted branch calls @mlf.st.boxed.5445" True
+        ("call ptr @mlf_native_st(ptr @mlf.st.enter.5445," `isInfixOf` lnaWorker &&
+         "call ptr @mlf.st.boxed.5445(" `isInfixOf` lnaEnter &&
+         "icmp eq i64 %st.fuel, 0" `isInfixOf` lnaStW &&
+         "call ptr @mlf.st.boxed.5445(" `isInfixOf` lnaStW &&
+         not ("call ptr @mlf.worker.5445(" `isInfixOf` lnaStW))
+      check "Wave 4B-2 thin 0-array opaque wrapper (5455) emits no NATIVE_ST / @mlf.st.enter / @mlf.st.boxed" True
+        (not (null thinWorker) &&
+         not ("@mlf_native_st" `isInfixOf` thinWorker) &&
+         not ("@mlf.st.enter.5455" `isInfixOf` ir) &&
+         not ("@mlf.st.boxed.5455" `isInfixOf` ir))
 
 run :: IO ()
-run = wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = wave4b2DirectSTChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

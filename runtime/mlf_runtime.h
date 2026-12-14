@@ -81,6 +81,20 @@ MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a
 MlfValue *mlf_apply4(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3);
 MlfValue *mlf_native_io(MlfCode code, MlfEnv *env);
 MlfValue *mlf_native_io_value(MlfCode code, MlfEnv *env);
+/* First-class native ST action (tag 43, WHNF, Multi-Shot safe: callbacks must
+ * NOT clear capture slots). mlf_native_st mirrors mlf_native_io_value (NULL,
+ * single-capture MlfValue *, or standalone MlfEnv *); mlf_native_st_new uses
+ * the ABI v10 compact inline-capture layout (1..65535 slots at byte 16,
+ * invoked with pseudo-env = base + 8).
+ * Callback argument `arg` is a mode sentinel (never a heap MlfValue *):
+ *   - NULL: direct execution mode — run the ST body and return the (unforced)
+ *     result value.
+ *   - (MlfValue *)(uintptr_t)1 (non-NULL immediate sentinel, used when nested
+ *     direct-ST depth >= 2): trampoline mode — return one boxed ST action step
+ *     (e.g. ST_BIND / ST_RETURN) for run_st() to execute on its heap stack in
+ *     O(1) C stack space. */
+MlfValue *mlf_native_st(MlfCode code, MlfEnv *env);
+MlfValue *mlf_native_st_new(MlfCode code, uint64_t count);
 MlfValue *mlf_peek(MlfValue *value);
 _Noreturn void mlf_bounds_failure(void);
 MlfValue *mlf_application(MlfValue *function, MlfValue *argument);

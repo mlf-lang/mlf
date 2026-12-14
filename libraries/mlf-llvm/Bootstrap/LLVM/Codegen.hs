@@ -283,9 +283,15 @@ module Bootstrap.LLVM.Codegen where {
             IM.mapWithKey
               (\wid mode -> (,) (IM.findWithDefault 0 wid localIoArities) mode)
               localIoModes;
+          localStModes = Core.analyzeDirectSTWorkers ioCandidates;
+          localStWithArity =
+            IM.mapWithKey
+              (\wid mode -> (,) (IM.findWithDefault 0 wid localIoArities) mode)
+              localStModes;
           baseScope = FunctionScope fs (A.lambdaFreeTable coreTerm) Nothing;
           withDirectIOScope = if IM.null localIoWithArity then baseScope else DirectIOScope localIoWithArity baseScope;
-          withFamiliesScope = if M.null families then withDirectIOScope else FamilyScope families withDirectIOScope;
+          withDirectSTScope = if IM.null localStWithArity then withDirectIOScope else DirectSTScope localStWithArity withDirectIOScope;
+          withFamiliesScope = if M.null families then withDirectSTScope else FamilyScope families withDirectSTScope;
           scope = case static' of { NoStaticBindings -> withFamiliesScope; _ -> StaticScope static' withFamiliesScope };
           output =
             Output 0 (emptyInstructions "") "entry" [] [] (ConstructorLayout cs plans)
@@ -1382,12 +1388,24 @@ module Bootstrap.LLVM.Codegen where {
       Nothing -> False
     };
 
+  lookupDirectSTMode :: Output -> XName -> Maybe Core.DirectSTMode;
+  lookupDirectSTMode state name =
+    case IM.lookup (O.nameId name) (directSTModes state) of {
+      Just ((,) _ mode) -> Just mode;
+      Nothing -> Nothing
+    };
+
+  isDirectSTEntry :: Output -> XName -> Bool;
+  isDirectSTEntry state name = L.isJust (lookupDirectSTMode state name);
+
   -- Direct non-case callers route through @mlf.result.<id> for ReturnDouble or
   -- unboxed-parameter ReturnBoxed workers. Pure CPR (ReturnProd2/ReturnSum1)
   -- stays case-driven so zero-CPR callers never emit dead @mlf.result.* code.
+  -- Direct-ST workers keep NATIVE_ST boxed entries rather than boxed WW wrappers.
   lookupDirectWWSpec :: Output -> XName -> Maybe WW.WorkerSpec;
   lookupDirectWWSpec state name =
-    case WW.lookupWorkerSpec (workerWrapperPlan state) name of {
+    if isDirectSTEntry state name then Nothing
+    else case WW.lookupWorkerSpec (workerWrapperPlan state) name of {
       Just spec ->
         case WW.wsReturn spec of {
           WW.ReturnDouble -> Just spec;
@@ -3432,7 +3450,7 @@ module Bootstrap.LLVM.Codegen where {
     logical f = L.length (A.captures f) + L.length (A.parameters f);
     widths = M.foldlWithKeyStrict (\m name f -> IM.insert (canonical name) (logical f) m) IM.empty functionsHere;
     add m name f = let { key = canonical name } in
-      if isDirectWWEntry state name then IM.insertWith L.append key [] m
+      if isDirectWWEntry state name || isDirectSTEntry state name then IM.insertWith L.append key [] m
       else IM.insertWith L.append key (workerTailEdges state canonical (A.functionBody f)) m;
     edges = M.foldlWithKeyStrict add IM.empty functionsHere;
     point m from to = IM.insertWith L.append from [to] m;
@@ -3546,17 +3564,21 @@ module Bootstrap.LLVM.Codegen where {
              definitionBodyForWorker linkage keepWorker "ptr" symbol formals
                (case deferred of {
                  Nothing ->
-                   case lookupDirectWWSpec state name of {
-                     Just spec -> do {
-                       raw <- invokeWW scope name f spec (L.map IR.CVar (A.parameters f));
-                       val <- case WW.wsReturn spec of {
-                         WW.ReturnDouble -> boxDoubleVal raw;
-                         _ -> cgPure raw
-                       };
-                       emit ("  ret ptr " ++ val)
-                     };
+                   case lookupDirectSTMode state name of {
+                     Just stMode -> emitDirectSTWorkerBody name f stMode scope;
                      Nothing ->
-                       finishWorkerSized ((,) logical (logical + extra)) scope (A.functionBody f)
+                       case lookupDirectWWSpec state name of {
+                         Just spec -> do {
+                           raw <- invokeWW scope name f spec (L.map IR.CVar (A.parameters f));
+                           val <- case WW.wsReturn spec of {
+                             WW.ReturnDouble -> boxDoubleVal raw;
+                             _ -> cgPure raw
+                           };
+                           emit ("  ret ptr " ++ val)
+                         };
+                         Nothing ->
+                           finishWorkerSized ((,) logical (logical + extra)) scope (A.functionBody f)
+                       }
                    };
                  Just parameter ->
                    finishTransfer (Just ((,,) name parameter symbol))
@@ -3921,6 +3943,44 @@ module Bootstrap.LLVM.Codegen where {
       Nothing -> executeSTFallback scope fallbackExpr
     };
 
+  canPeelDirectSTCont :: Map XName A.WorkerFunction -> Set XName -> IR.CoreExpr -> Bool;
+  canPeelDirectSTCont fs shadowed expr =
+    case expr of {
+      IR.CLet n _ _ inner -> canPeelDirectSTCont fs (S.insert O.compareName n shadowed) inner;
+      IR.CLetRec defs inner ->
+        let { sh' = L.foldlStrict (\s ((,,) n _ _) -> S.insert O.compareName n s) shadowed defs } in
+        canPeelDirectSTCont fs sh' inner;
+      IR.CLam _ _ _ -> True;
+      _ ->
+        case O.applications expr of {
+          (,) (IR.CVar fn) cArgs ->
+            if S.member O.compareName fn shadowed then False
+            else case M.lookup O.compareName fn fs of {
+              Just g -> L.length cArgs + 1 == L.length (A.parameters g);
+              Nothing -> False
+            };
+          _ -> False
+        }
+    };
+
+  bindSTContLets :: forall a. Map XName A.WorkerFunction -> Map XName CGBinding -> IR.CoreExpr ->
+    (Map XName CGBinding -> IR.CoreExpr -> Build a) -> Build a;
+  bindSTContLets fs scope expr continue =
+    case expr of {
+      IR.CLet n _ rhs inner ->
+        if M.member O.compareName n fs then bindSTContLets fs scope inner continue
+        else do {
+          pair <- thunkWithReady scope rhs;
+          let { val = L.fst pair; ready = L.snd pair || isStaticConstantOperand val };
+          bindSTContLets fs (M.insert O.compareName n (CGBinding val ready) scope) inner continue
+        };
+      IR.CLetRec defs inner -> do {
+        recursive <- recursiveBindings scope defs inner;
+        bindSTContLets fs recursive inner continue
+      };
+      _ -> continue scope expr
+    };
+
   executeSTDirectVal :: String -> Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build String;
   executeSTDirectVal fuel demands scope expression =
     case expression of {
@@ -3956,15 +4016,32 @@ module Bootstrap.LLVM.Codegen where {
           (,) (IR.CPrim PSTReturn) ((:) value []) -> thunk scope value;
           (,) (IR.CPrim PSTBind) ((:) action ((:) next [])) -> do {
             value <- executeSTDirectVal fuel Nothing scope action;
-            case next of {
-              IR.CLam n _ body ->
-                executeSTDirectVal fuel Nothing (M.insert O.compareName n (CGBinding value (stActionProducesWhnf action)) scope) body;
-              _ -> do {
-                continuation <- thunk scope next;
-                following <-
-                  callPrivateHelper "@mlf.application.inline" (args2 (pointer continuation) (pointer value));
-                call "@mlf_execute_st_lazy" (args1 (pointer following))
-              }
+            if canPeelDirectSTCont fs S.empty next then
+              bindSTContLets fs scope next (\contScope peeled ->
+                case peeled of {
+                  IR.CLam n _ body ->
+                    executeSTDirectVal fuel Nothing
+                      (M.insert O.compareName n (CGBinding value (stActionProducesWhnf action)) contScope) body;
+                  _ ->
+                    case O.applications peeled of {
+                      (,) (IR.CVar fn) cArgs ->
+                        case M.lookup O.compareName fn fs of {
+                          Just g -> do {
+                            symbol <- stateWorker fn g;
+                            preparedArguments <- workerArgumentsWithExtra contScope g cArgs value (stActionProducesWhnf action);
+                            let { captured = L.fst preparedArguments; values = L.snd preparedArguments };
+                            call symbol ((:) ("i64 " ++ fuel) (L.map pointer (L.append captured values)))
+                          };
+                          Nothing -> failure "LLVM internal error: peeled Direct-ST worker missing"
+                        };
+                      _ -> failure "LLVM internal error: peeled Direct-ST continuation malformed"
+                    }
+                })
+            else do {
+              continuation <- thunk scope next;
+              following <-
+                callPrivateHelper "@mlf.application.inline" (args2 (pointer continuation) (pointer value));
+              call "@mlf_execute_st_lazy" (args1 (pointer following))
             }
           };
           (,) (IR.CPrim PIfThenElse) ((:) condition ((:) yes ((:) no []))) -> do {
@@ -4100,22 +4177,54 @@ module Bootstrap.LLVM.Codegen where {
             scope' <- markForcedExpr first v scope;
             executeSTCoreCont tailInfo fuel Nothing cont scope' next
           };
-          (,) (IR.CPrim PSTBind) ((:) act ((:) contExpr [])) ->
-            case contExpr of {
-              IR.CLam x _ next -> do {
-                v <- executeSTVal fuel scope act;
-                executeSTCoreCont tailInfo fuel Nothing cont
-                  (M.insert O.compareName x (CGBinding v (stActionProducesWhnf act)) scope) next
-              };
-              _ -> do {
-                v <- executeSTVal fuel scope act;
-                continuation <- thunk scope contExpr;
-                following <-
-                  callPrivateHelper "@mlf.application.inline" (args2 (pointer continuation) (pointer v));
-                r <- call "@mlf_execute_st_lazy" (args1 (pointer following));
-                cont r
-              }
-            };
+          (,) (IR.CPrim PSTBind) ((:) act ((:) contExpr [])) -> do {
+            v <- executeSTVal fuel scope act;
+            if canPeelDirectSTCont fs S.empty contExpr then
+              bindSTContLets fs scope contExpr (\contScope peeled ->
+                case peeled of {
+                  IR.CLam x _ next ->
+                    executeSTCoreCont tailInfo fuel Nothing cont
+                      (M.insert O.compareName x (CGBinding v (stActionProducesWhnf act)) contScope) next;
+                  _ ->
+                    case O.applications peeled of {
+                      (,) (IR.CVar fn) cArgs ->
+                        case M.lookup O.compareName fn fs of {
+                          Just g -> do {
+                            symbol <- stateWorker fn g;
+                            preparedArguments <- workerArgumentsWithExtra contScope g cArgs v (stActionProducesWhnf act);
+                            let {
+                              captured = L.fst preparedArguments;
+                              values = L.snd preparedArguments;
+                              total = L.length captured + L.length values
+                            };
+                            case tailInfo of {
+                              Just ((,) arity tailFuel) ->
+                                if total == arity then do {
+                                  res <- mustTailPointer symbol ((:) ("i64 " ++ tailFuel) (L.map pointer (L.append captured values)));
+                                  emit ("  ret ptr " ++ res)
+                                } else do {
+                                  res <- call symbol ((:) ("i64 " ++ fuel) (L.map pointer (L.append captured values)));
+                                  cont res
+                                };
+                              Nothing -> do {
+                                res <- call symbol ((:) ("i64 " ++ fuel) (L.map pointer (L.append captured values)));
+                                cont res
+                              }
+                            }
+                          };
+                          Nothing -> failure "LLVM internal error: peeled Direct-ST worker missing"
+                        };
+                      _ -> failure "LLVM internal error: peeled Direct-ST continuation malformed"
+                    }
+                })
+            else do {
+              continuation <- thunk scope contExpr;
+              following <-
+                callPrivateHelper "@mlf.application.inline" (args2 (pointer continuation) (pointer v));
+              r <- call "@mlf_execute_st_lazy" (args1 (pointer following));
+              cont r
+            }
+          };
           (,) (IR.CPrim PSTReturn) ((:) val []) -> do {
             v <- thunk scope val;
             cont v
@@ -5412,6 +5521,39 @@ module Bootstrap.LLVM.Codegen where {
         Nothing -> thunk scope argument
       }
     }) (L.zip (A.parameters f) args);
+    cgPure ((,) captured values)
+  };
+  workerArgumentsWithExtra :: Map XName CGBinding -> A.WorkerFunction -> [] IR.CoreExpr -> String -> Bool ->
+                              Build ((,) ([] String) ([] String));
+  workerArgumentsWithExtra scope f args extraVal extraWhnf = do {
+    let {
+      taggedArgs = L.append (L.map Right args) ((:) (Left ((,) extraVal extraWhnf)) []);
+      parameters = M.fromList O.compareName (L.zip (A.parameters f) taggedArgs)
+    };
+    prepared <- L.foldM (\known name -> do {
+      value <- case M.lookup O.compareName name parameters of {
+        Just (Right argument) -> evaluate scope argument;
+        Just (Left ((,) v ready)) -> if ready then cgPure v else forceBinding (CGBinding v False);
+        Nothing -> if L.elem O.eqName name (A.captures f) then do {
+          binding <- lookupName scope name;
+          forceBinding binding
+        } else failure "LLVM invalid worker demand prefix"
+      };
+      cgPure (M.insert O.compareName name value known)
+    }) M.empty (A.entryOrder f);
+    captured <- L.mapM (\name -> case M.lookup O.compareName name prepared of {
+      Just value -> cgPure value;
+      Nothing -> do { binding <- lookupName scope name; bindingOperand binding }
+    }) (A.captures f);
+    values <- L.mapM (\binding -> case binding of {
+      (,) name argOrExtra -> case M.lookup O.compareName name prepared of {
+        Just value -> cgPure value;
+        Nothing -> case argOrExtra of {
+          Right argument -> thunk scope argument;
+          Left ((,) v _) -> cgPure v
+        }
+      }
+    }) (L.zip (A.parameters f) taggedArgs);
     cgPure ((,) captured values)
   };
   -- Only returned values contribute. Ordered effects and failures keep their
@@ -6942,6 +7084,115 @@ module Bootstrap.LLVM.Codegen where {
         }
       }
     };
+  -- Boxed entry body for intra-crate Direct-ST workers: allocates one first-class
+  -- NATIVE_ST (tag 43) carrying captures + parameters without clearing capture slots.
+  emitDirectSTWorkerBody :: XName -> A.WorkerFunction -> Core.DirectSTMode -> Map XName CGBinding -> Build ();
+  emitDirectSTWorkerBody name f stMode scope = do {
+    enterSym <- stateEnterWorker name f stMode;
+    let {
+      names = L.append (A.captures f) (A.parameters f);
+      width = L.length names
+    };
+    if width == 0 then do {
+      value <- call "@mlf_native_st" (args2 (pointer enterSym) "ptr null");
+      emit ("  ret ptr " ++ value)
+    } else if width == 1 then do {
+      env <- nativeIOEnv scope names;
+      value <- call "@mlf_native_st" (args2 (pointer enterSym) (pointer env));
+      emit ("  ret ptr " ++ value)
+    } else if width <= 65535 then do {
+      st <- call "@mlf_native_st_new" (args2 (pointer enterSym) (number width));
+      L.mapM_
+        (\((,) index capName) -> do {
+          binding <- lookupName scope capName;
+          val <- bindingOperand binding;
+          slot <- result ("getelementptr inbounds i8, ptr " ++ st ++ ", i64 " ++ showInt (8 * (index + 1)));
+          emit ("  store ptr " ++ val ++ ", ptr " ++ slot ++ ", align 8, !tbaa !3")
+        })
+        (L.zip (L.range 0 (width - 1)) names);
+      emit ("  ret ptr " ++ st)
+    } else do {
+      env <- nativeIOEnv scope names;
+      value <- call "@mlf_native_st" (args2 (pointer enterSym) (pointer env));
+      emit ("  ret ptr " ++ value)
+    }
+  };
+  -- Private boxed fallback emitted lazily only for DirectSTFuel workers when
+  -- fuel hits 0 or run_st() requests a single boxed ST step (mode != NULL).
+  stateBoxedWorker :: XName -> A.WorkerFunction -> Build String;
+  stateBoxedWorker name f = do {
+    let {
+      symbol = "@mlf.st.boxed." ++ showInt (O.nameId name);
+      names = L.append (A.captures f) (A.parameters f);
+      logical = L.length names;
+      registers = L.map (\i -> "%a" ++ showInt i) (L.range 0 (logical - 1))
+    };
+    seen <- gets (\state -> S.member compareString symbol (workers state));
+    if seen then cgPure ()
+    else do {
+      modify (\state -> withWorkers (S.insert compareString symbol (workers state)) state);
+      let {
+        scope =
+          M.fromList O.compareName
+            (L.zipWith
+               (\n register ->
+                  (,) n (CGWorkerArgument register (S.member O.compareName n (A.strict f))))
+               names
+               registers)
+      };
+      definitionBody symbol (L.map pointer registers)
+        (finishWorkerSized ((,) logical logical) scope (A.functionBody f))
+    };
+    cgPure symbol
+  };
+  -- Multi-shot-safe NATIVE_ST entry callback:
+  --   %mode == null: execute @mlf.st.worker.<id> natively and return lazy value a.
+  --   %mode != null: trampoline mode for run_st() when nested depth >= cap —
+  --     return one boxed ST action step (O(1) C stack).
+  stateEnterWorker :: XName -> A.WorkerFunction -> Core.DirectSTMode -> Build String;
+  stateEnterWorker name f stMode = do {
+    let {
+      symbol = "@mlf.st.enter." ++ showInt (O.nameId name);
+      names = L.append (A.captures f) (A.parameters f)
+    };
+    seen <- gets (\state -> S.member compareString symbol (workers state));
+    if seen then cgPure ()
+    else do {
+      modify (\state -> withWorkers (S.insert compareString symbol (workers state)) state);
+      definitionBody symbol (args2 "ptr %env" "ptr %mode") (do {
+        saved <- readClosureEnvironment True names;
+        argRegs <- L.mapM (\n -> do { b <- lookupName saved n; bindingOperand b }) names;
+        case stMode of {
+          Core.DirectSTSafe -> do {
+            workerSym <- stateWorker name f;
+            val <- call workerSym ((:) "i64 4096" (L.map pointer argRegs));
+            boxed <- result "icmp ne ptr %mode, null";
+            finishChoice boxed
+              (do {
+                act <- call "@mlf_prim1" (args2 (number (P.primitiveCode PSTReturn)) (pointer val));
+                emit ("  ret ptr " ++ act)
+              })
+              (emit ("  ret ptr " ++ val))
+          };
+          Core.DirectSTFuel -> do {
+            boxed <- result "icmp ne ptr %mode, null";
+            finishChoice boxed
+              (do {
+                boxedSym <- stateBoxedWorker name f;
+                act <- call boxedSym (L.map pointer argRegs);
+                emit ("  ret ptr " ++ act)
+              })
+              (do {
+                workerSym <- stateWorker name f;
+                val <- call workerSym ((:) "i64 64" (L.map pointer argRegs));
+                emit ("  ret ptr " ++ val)
+              })
+          }
+        }
+      })
+    };
+    cgPure symbol
+  };
   stateWorker :: XName -> A.WorkerFunction -> Build String;
   -- Preserve the explicit runtime stack for arbitrarily deep state binds.
   stateWorker name f =
@@ -6971,20 +7222,41 @@ module Bootstrap.LLVM.Codegen where {
                       names
                       registers)
              };
+             stMode <- gets (\state -> lookupDirectSTMode state name);
              definitionBody symbol ((:) "i64 %st.fuel" (L.map pointer registers))
-               (do {
-                  exhausted <- result "icmp eq i64 %st.fuel, 0";
-                  finishChoice exhausted
-                    (do {
-                       action <- invokeBoxedWorker scope name f (L.map IR.CVar (A.parameters f));
-                       value <- call "@mlf_execute_st_lazy" (args1 (pointer action));
-                       emit ("  ret ptr " ++ value)
-                     })
-                    (do {
-                       fuel <- result "sub i64 %st.fuel, 1";
-                       executeSTCoreCont (Just ((,) (L.length names) "%st.fuel")) fuel Nothing
-                         (\v -> emit ("  ret ptr " ++ v)) scope (A.functionBody f)
-                     })
+               (case stMode of {
+                  Just Core.DirectSTSafe ->
+                    executeSTCoreCont (Just ((,) (L.length names) "%st.fuel")) "%st.fuel" Nothing
+                      (\v -> emit ("  ret ptr " ++ v)) scope (A.functionBody f);
+                  Just Core.DirectSTFuel -> do {
+                    exhausted <- result "icmp eq i64 %st.fuel, 0";
+                    finishChoice exhausted
+                      (do {
+                         boxedSym <- stateBoxedWorker name f;
+                         action <- call boxedSym (L.map pointer registers);
+                         value <- call "@mlf_execute_st_lazy" (args1 (pointer action));
+                         emit ("  ret ptr " ++ value)
+                       })
+                      (do {
+                         fuel <- result "sub i64 %st.fuel, 1";
+                         executeSTCoreCont (Just ((,) (L.length names) "%st.fuel")) fuel Nothing
+                           (\v -> emit ("  ret ptr " ++ v)) scope (A.functionBody f)
+                       })
+                  };
+                  Nothing -> do {
+                    exhausted <- result "icmp eq i64 %st.fuel, 0";
+                    finishChoice exhausted
+                      (do {
+                         action <- invokeBoxedWorker scope name f (L.map IR.CVar (A.parameters f));
+                         value <- call "@mlf_execute_st_lazy" (args1 (pointer action));
+                         emit ("  ret ptr " ++ value)
+                       })
+                      (do {
+                         fuel <- result "sub i64 %st.fuel, 1";
+                         executeSTCoreCont (Just ((,) (L.length names) "%st.fuel")) fuel Nothing
+                           (\v -> emit ("  ret ptr " ++ v)) scope (A.functionBody f)
+                       })
+                  }
                 })
            };
       cgPure symbol
@@ -6999,7 +7271,7 @@ module Bootstrap.LLVM.Codegen where {
     name <- fresh "@mlf.st.io.";
     definition name (args2 "ptr %env" "ptr %arg") (do {
       saved <- readEnvironment captures;
-      executeSTVal "512" saved action
+      executeSTVal "4096" saved action
     });
     env <- environment scope captures;
     call "@mlf_native_io_value" (args2 (pointer name) (pointer env))
@@ -7104,7 +7376,7 @@ module Bootstrap.LLVM.Codegen where {
           };
         (,) (IR.CPrim PRunST) ((:) action []) ->
           do {
-            value <- executeSTVal "512" scope action;
+            value <- executeSTVal "4096" scope action;
             forceBinding (CGBinding value False)
           };
         (,) (IR.CPrim PIOBind) ((:) act ((:) contExpr [])) ->
@@ -7780,7 +8052,7 @@ module Bootstrap.LLVM.Codegen where {
                                                                                                    ((:)
                                                                                                       "declare ptr @mlf_peek(ptr)"
                                                                                                       ((:)
-                                                                                                         "declare ptr @mlf_native_io(ptr, ptr)\ndeclare ptr @mlf_native_io_value(ptr, ptr)"
+                                                                                                         "declare ptr @mlf_native_io(ptr, ptr)\ndeclare ptr @mlf_native_io_value(ptr, ptr)\ndeclare ptr @mlf_native_st(ptr, ptr)\ndeclare ptr @mlf_native_st_new(ptr, i64)"
                                                                                                          ((:)
                                                                                                             "declare void @mlf_bounds_failure() noreturn"
                                                                                                             ((:)

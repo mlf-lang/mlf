@@ -2763,6 +2763,281 @@ static NOINLINE void test28_abi_v10_packed_ctor_16b_compact_busy_and_guards(void
 #endif
 }
 
+/* Test 29: Wave 4B-2 NATIVE_ST (tag 43) ABI v10 contract:
+ *   - 0-capture (NULL), 1-capture direct MlfValue *, standalone MlfEnv *, and
+ *     ABI v10 compact inline-capture (mlf_native_st_new, pseudo-env = base + 8);
+ *   - Multi-Shot execution across Minor + Major GC (inline slots MUST NOT be cleared);
+ *   - Seamless interoperability with mlf_execute_st_lazy, ST_BIND continuations, and RUN_ST;
+ *   - Clean failure guards on NULL code and count > 65535. */
+static MlfValue *t29_st_zero_cb(MlfEnv *env, MlfValue *arg) {
+    (void)env; (void)arg;
+    return mk_small(777);
+}
+static MlfValue *t29_st_single_cb(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    MlfValue *box = (MlfValue *)env;
+    return mlf_field(box, 0);
+}
+static MlfValue *t29_st_env_cb(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    /* Works for both standalone MlfEnv * and ABI v10 pseudo-env = base + 8
+     * (slots start at (char *)env + 8, identical to LLVM readClosureEnvironment True). */
+    MlfValue *const *slots = (MlfValue *const *)((const char *)env + 8);
+    MlfValue *a = mlf_field(slots[0], 0);
+    MlfValue *b = mlf_field(slots[1], 0);
+    MlfValue *c = mlf_field(slots[2], 0);
+    return mlf_add_int(mlf_add_int(a, b), c);
+}
+static int t29_lazy_thunk_calls = 0;
+static MlfValue *t29_lazy_thunk_cb(MlfEnv *env, MlfValue *arg) {
+    (void)env; (void)arg;
+    t29_lazy_thunk_calls++;
+    return mk_small(888);
+}
+static MlfValue *t29_st_ret_captured_lazy_cb(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    return (MlfValue *)env;
+}
+static MlfValue *t29_st_gc_mid_cb(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    MlfValue *const *slots = (MlfValue *const *)((const char *)env + 8);
+    MlfValue *a = mlf_field(slots[0], 0);
+    /* Trigger Minor + Major GC mid-callback while only `env` (standalone or
+     * ABI v10 pseudo-env = base + 8) is live in register/stack. */
+    for (int i = 0; i < 64; ++i) (void)mlf_constructor2(23, mk_small(i), mk_small(i + 1));
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    MlfValue *b = mlf_field(slots[1], 0);
+    MlfValue *c = mlf_field(slots[2], 0);
+    return mlf_add_int(mlf_add_int(a, b), c);
+}
+#if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+static MlfValue *t29_io_check_600_cb(MlfEnv *env, MlfValue *arg) {
+    (void)env;
+    if (mlf_force(arg) != mk_small(600)) _exit(42);
+    return mlf_prim1(0, mk_small(0)); /* IO_RETURN = 0 */
+}
+#endif
+static int t29_trampoline_boxed_hits = 0;
+static MlfValue *t29_add1_cont_cb(MlfEnv *env, MlfValue *arg) {
+    (void)env;
+    return mlf_prim1(66, mlf_add_int(arg, mk_small(1))); /* ST_RETURN(arg + 1) */
+}
+static MlfValue *t29_left_nest_cb(MlfEnv *env, MlfValue *mode) {
+    int64_t n = rd_small((MlfValue *)env);
+    if (n <= 0) {
+        return mode ? mlf_prim1(66, mk_small(0)) : mk_small(0);
+    }
+    MlfValue *sub = mlf_native_st(t29_left_nest_cb, (MlfEnv *)mk_small(n - 1));
+    MlfValue *step = mlf_prim2(67, sub, mlf_closure(t29_add1_cont_cb, NULL)); /* ST_BIND */
+    if (mode) {
+        t29_trampoline_boxed_hits++;
+        return step;
+    }
+    return mlf_execute_st_lazy(step);
+}
+static MlfValue *t29_st_bind_cont_cb(MlfEnv *env, MlfValue *arg) {
+    MlfValue *bonus = (MlfValue *)env;
+    MlfValue *sum = mlf_add_int(arg, bonus);
+    return mlf_native_st(t29_st_single_cb, (MlfEnv *)mlf_constructor1(17, sum));
+}
+static void test29_native_st_abi_v10_multishot_and_gc(void) {
+    /* 1. 0-capture NATIVE_ST: WHNF bit-3 tagged, Multi-Shot across GC. */
+    MlfValue *st0 = mlf_native_st(t29_st_zero_cb, NULL);
+    require(((uintptr_t)st0 & 15u) == 8u, "test29 st0 must be WHNF Bit-3 tagged");
+    require(mlf_execute_st_lazy(st0) == mk_small(777), "test29 st0 exec #1");
+    g_roots[0] = st0;
+    st0 = NULL;
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    require(mlf_execute_st_lazy(g_roots[0]) == mk_small(777), "test29 st0 exec #2 post-GC");
+    require(mlf_execute_st_lazy(g_roots[0]) == mk_small(777), "test29 st0 exec #3 multi-shot");
+
+    /* 2. 1-capture direct MlfValue * (boxed ctor in Nursery -> promoted across GC). */
+    MlfValue *cap1 = mlf_constructor1(19, mk_small(1234));
+    MlfValue *st1 = mlf_native_st(t29_st_single_cb, (MlfEnv *)cap1);
+    require(((uintptr_t)st1 & 15u) == 8u, "test29 st1 must be WHNF Bit-3 tagged");
+    g_roots[1] = st1;
+    st1 = NULL; cap1 = NULL;
+    require(mlf_execute_st_lazy(g_roots[1]) == mk_small(1234), "test29 st1 exec #1");
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    require(mlf_execute_st_lazy(g_roots[1]) == mk_small(1234), "test29 st1 exec #2 post-GC");
+    require(mlf_execute_st_lazy(g_roots[1]) == mk_small(1234), "test29 st1 exec #3 multi-shot");
+
+    /* 3. Standalone MlfEnv * multi-capture across Minor + Major GC. */
+    MlfEnv *env = mlf_env_new(3);
+    mlf_env_set(env, 0, mlf_constructor1(21, mk_small(10)));
+    mlf_env_set(env, 1, mlf_constructor1(21, mk_small(20)));
+    mlf_env_set(env, 2, mlf_constructor1(21, mk_small(30)));
+    MlfValue *st_env = mlf_native_st(t29_st_env_cb, env);
+    g_roots[2] = st_env;
+    st_env = NULL; env = NULL;
+    require(mlf_execute_st_lazy(g_roots[2]) == mk_small(60), "test29 st_env exec #1");
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    require(mlf_execute_st_lazy(g_roots[2]) == mk_small(60), "test29 st_env exec #2 post-GC");
+    require(mlf_execute_st_lazy(g_roots[2]) == mk_small(60), "test29 st_env exec #3 multi-shot");
+
+    /* 4. ABI v10 compact inline-capture NATIVE_ST (mlf_native_st_new, aux=3, pseudo-env=base+8).
+     * Allocate capture values BEFORE mlf_native_st_new so no GC runs while slots are uninit. */
+    MlfValue *c4_0 = mlf_constructor1(22, mk_small(100));
+    MlfValue *c4_1 = mlf_constructor1(22, mk_small(200));
+    MlfValue *c4_2 = mlf_constructor1(22, mk_small(300));
+    MlfValue *st_cmp = mlf_native_st_new(t29_st_env_cb, 3);
+    require(((uintptr_t)st_cmp & 15u) == 8u, "test29 st_cmp must be WHNF Bit-3 tagged");
+    MlfValue **slots = (MlfValue **)((char *)st_cmp + 8); /* base+16 = (base+8)+8 */
+    slots[0] = c4_0;
+    slots[1] = c4_1;
+    slots[2] = c4_2;
+    c4_0 = c4_1 = c4_2 = NULL;
+    g_roots[3] = st_cmp;
+    st_cmp = NULL; slots = NULL;
+    require(mlf_execute_st_lazy(g_roots[3]) == mk_small(600), "test29 st_cmp exec #1");
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    /* Multi-Shot after Minor + Major GC proves compact inline slots were promoted, traced, and NEVER cleared! */
+    require(mlf_execute_st_lazy(g_roots[3]) == mk_small(600), "test29 st_cmp exec #2 post-GC");
+    require(mlf_execute_st_lazy(g_roots[3]) == mk_small(600), "test29 st_cmp exec #3 multi-shot");
+
+    /* 5. Mid-callback GC rooting (both standalone MlfEnv * and compact pseudo-env = base + 8)
+     * plus Multi-Shot reuse afterwards. */
+    {
+        MlfValue *m0 = mlf_constructor1(24, mk_small(11));
+        MlfValue *m1 = mlf_constructor1(24, mk_small(22));
+        MlfValue *m2 = mlf_constructor1(24, mk_small(33));
+        MlfValue *st_mid = mlf_native_st_new(t29_st_gc_mid_cb, 3);
+        MlfValue **mslots = (MlfValue **)((char *)st_mid + 8);
+        mslots[0] = m0;
+        mslots[1] = m1;
+        mslots[2] = m2;
+        m0 = m1 = m2 = NULL;
+        g_roots[4] = st_mid;
+        st_mid = NULL; mslots = NULL;
+        require(mlf_execute_st_lazy(g_roots[4]) == mk_small(66), "test29 mid-GC compact #1");
+        require(mlf_execute_st_lazy(g_roots[4]) == mk_small(66), "test29 mid-GC compact #2 multi-shot");
+    }
+
+    /* 6. Result laziness: mlf_execute_st_lazy MUST NOT force the returned value;
+     * RUN_ST (68) forces the final result to WHNF. */
+    {
+        t29_lazy_thunk_calls = 0;
+        MlfValue *lazy_th = mlf_thunk(t29_lazy_thunk_cb, NULL);
+        MlfValue *st_lazy = mlf_native_st(t29_st_ret_captured_lazy_cb, (MlfEnv *)lazy_th);
+        MlfValue *res_lazy = mlf_execute_st_lazy(st_lazy);
+        require(res_lazy == lazy_th && t29_lazy_thunk_calls == 0,
+                "test29 mlf_execute_st_lazy must preserve unforced thunk result");
+        require(mlf_prim1(68, st_lazy) == mk_small(888) && t29_lazy_thunk_calls == 1,
+                "test29 RUN_ST(NATIVE_ST) must force returned thunk to WHNF");
+    }
+
+    /* 7. ST_BIND (67) + RUN_ST (68) interoperability: run_st executes NATIVE_ST on left,
+     * passes result to continuation returning NATIVE_ST, and RUN_ST forces final result. */
+    MlfValue *cont = mlf_closure(t29_st_bind_cont_cb, (MlfEnv *)mk_small(7));
+    MlfValue *bound = mlf_prim2(67, g_roots[3], cont); /* ST_BIND(st_cmp=600, +7) -> 607 */
+    g_roots[4] = bound;
+    bound = NULL; cont = NULL;
+    require(mlf_prim1(68, g_roots[4]) == mk_small(607), "test29 RUN_ST(ST_BIND(NATIVE_ST)) #1");
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    require(mlf_prim1(68, g_roots[4]) == mk_small(607), "test29 RUN_ST(ST_BIND(NATIVE_ST)) #2 post-GC");
+
+    /* 8. Depth-bounded trampoline (mlf_st_native_depth < 2): 5000-deep left-nested
+     * non-tail NATIVE_ST must hit mode != NULL boxed-step trampoline and run in O(1)
+     * C stack without overflowing, returning exact sum 5000. */
+    {
+        t29_trampoline_boxed_hits = 0;
+        MlfValue *deep_st = mlf_native_st(t29_left_nest_cb, (MlfEnv *)mk_small(5000));
+        MlfValue *deep_res = mlf_prim1(68, deep_st); /* RUN_ST */
+        require(rd_small(deep_res) == 5000, "test29 5000-deep left-nested NATIVE_ST sum == 5000");
+        require(t29_trampoline_boxed_hits >= 4990,
+                "test29 5000-deep left-nested NATIVE_ST must engage boxed-step trampoline");
+    }
+
+    /* 9. ST_TO_IO (133): mlf_run(IO_BIND(ST_TO_IO(NATIVE_ST), check_600), 1) in child
+     * so mlf_run's cleanup() does not affect the parent test process. */
+#if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+    {
+        fflush(stdout); fflush(stderr);
+        pid_t pid = fork();
+        require(pid >= 0, "test29 st_to_io fork failed");
+        if (pid == 0) {
+            MlfValue *st_io = mlf_prim1(133, g_roots[3]); /* ST_TO_IO = 133 */
+            MlfValue *io_k = mlf_closure(t29_io_check_600_cb, NULL);
+            MlfValue *io_prog = mlf_prim2(1, st_io, io_k); /* IO_BIND = 1 */
+            _exit(mlf_run(io_prog, 1));
+        }
+        int status = 0;
+        require(waitpid(pid, &status, 0) == pid, "test29 st_to_io waitpid failed");
+        require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                "test29 mlf_run(IO_BIND(ST_TO_IO(NATIVE_ST), check_600), 1) must return 0");
+    }
+#endif
+
+    MlfValue *st_zero_new = mlf_native_st_new(t29_st_zero_cb, 0);
+    require(((uintptr_t)st_zero_new & 15u) == 8u, "test29 st_zero_new WHNF");
+    require(mlf_execute_st_lazy(st_zero_new) == mk_small(777), "test29 st_zero_new exec");
+
+    g_roots[0] = g_roots[1] = g_roots[2] = g_roots[3] = g_roots[4] = NULL;
+
+#if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+    /* 6. Guard checks: NULL code & count > 65535 fail cleanly. */
+    {
+        int pfd[2];
+        require(pipe(pfd) == 0, "test29 null-code pipe failed");
+        fflush(stdout); fflush(stderr);
+        pid_t pid = fork();
+        require(pid >= 0, "test29 null-code fork failed");
+        if (pid == 0) {
+            close(pfd[0]);
+            (void)dup2(pfd[1], STDERR_FILENO);
+            close(pfd[1]);
+            (void)mlf_native_st(NULL, NULL);
+            _exit(0);
+        }
+        close(pfd[1]);
+        char buf[256];
+        ssize_t n = read(pfd[0], buf, sizeof buf - 1);
+        close(pfd[0]);
+        buf[n > 0 ? n : 0] = '\0';
+        int status = 0;
+        require(waitpid(pid, &status, 0) == pid, "test29 null-code waitpid failed");
+        require(WIFEXITED(status) && WEXITSTATUS(status) != 0 &&
+                strstr(buf, "missing native code") != NULL,
+                "test29 mlf_native_st(NULL, NULL) must fail cleanly");
+    }
+    {
+        int pfd[2];
+        require(pipe(pfd) == 0, "test29 cap-limit pipe failed");
+        fflush(stdout); fflush(stderr);
+        pid_t pid = fork();
+        require(pid >= 0, "test29 cap-limit fork failed");
+        if (pid == 0) {
+            close(pfd[0]);
+            (void)dup2(pfd[1], STDERR_FILENO);
+            close(pfd[1]);
+            (void)mlf_native_st_new(t29_st_zero_cb, 65536u);
+            _exit(0);
+        }
+        close(pfd[1]);
+        char buf[256];
+        ssize_t n = read(pfd[0], buf, sizeof buf - 1);
+        close(pfd[0]);
+        buf[n > 0 ? n : 0] = '\0';
+        int status = 0;
+        require(waitpid(pid, &status, 0) == pid, "test29 cap-limit waitpid failed");
+        require(WIFEXITED(status) && WEXITSTATUS(status) != 0 &&
+                strstr(buf, "environment too large") != NULL,
+                "test29 mlf_native_st_new(65536) must fail cleanly");
+    }
+#endif
+}
+
 int main(void) {
     mlf_require_runtime_v10_abi();
     const char *leak_env = getenv("MLF_OLDGEN_LEAK_TEST");
@@ -2805,6 +3080,7 @@ int main(void) {
     test26_gc_fast_paths_wide_env_and_lazy_clear();
     test27_string_fast_paths_swar_concat_pack_and_gc_fallback();
     test28_abi_v10_packed_ctor_16b_compact_busy_and_guards();
+    test29_native_st_abi_v10_multishot_and_gc();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
