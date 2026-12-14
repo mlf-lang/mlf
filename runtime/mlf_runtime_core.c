@@ -168,8 +168,6 @@ KHASH_INIT(mlf_tagged, MlfValue *, MlfValue *, 1, tagged_hash, tagged_equal)
 /* A demanded closure application in generated code uses this ABI. */
 _Static_assert(CLOSURE == 5, "compact closure tag ABI");
 _Static_assert(CLOSURE_MULTI == 41, "compact multi-argument closure tag ABI");
-_Static_assert(ST_WRITE_ACTION == 42 && ST_WRITE_ACTION > CLOSURE, "private ST_WRITE_ACTION WHNF tag");
-_Static_assert(sizeof(MlfObj) == 32u, "ST_ACTION / ST_WRITE_ACTION 32B layout");
 _Static_assert(offsetof(MlfObj, as.action.operation) == 8u &&
                offsetof(MlfObj, as.action.first) == 16u &&
                offsetof(MlfObj, as.action.second) == 24u, "compact action 32B layout");
@@ -1615,7 +1613,6 @@ static void trace_value_common(void *owner, MlfObj *v) {
         trace_env_slot(owner, &v->as.primitive.arguments);
         break;
     case ACTION:
-    case ST_ACTION:
         trace_value_slot(owner, &v->as.action.first);
         trace_value_slot(owner, &v->as.action.second);
         break;
@@ -1639,7 +1636,6 @@ static void trace_value_common(void *owner, MlfObj *v) {
     case PUT_BYTES_ACTION:
     case WRITE_TABLE_ACTION:
     case CRC32_ACTION:
-    case ST_WRITE_ACTION:
         trace_value_slot(owner, &v->as.array_write.array);
         trace_value_slot(owner, &v->as.array_write.index);
         trace_value_slot(owner, &v->as.array_write.entry);
@@ -1820,7 +1816,7 @@ static void nursery_verify_invariants(int allow_fresh_old_value) {
                  * actively read the owner's tag so 0xDD poison (VERIFY=1) or PROT_NONE
                  * (VERIFY=2) immediately traps any unpruned dead Old-Gen owner. */
                 MlfObj *v = (MlfObj *)f.owner;
-                if ((unsigned)v->tag > (unsigned)ST_WRITE_ACTION) {
+                if ((unsigned)v->tag > (unsigned)CLOSURE_MULTI) {
                     fprintf(stderr, "MLF_GC_VERIFY FAIL: corrupted FRESH_OLD_VALUE owner %p (tag=%u)\n",
                             f.owner, (unsigned)v->tag);
                     abort();
@@ -2314,7 +2310,6 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
         old_mark_env_ptr(v->as.primitive.arguments);
         break;
     case ACTION:
-    case ST_ACTION:
         old_mark_val_outline(v->as.action.first);
         old_mark_val_outline(v->as.action.second);
         break;
@@ -2334,7 +2329,6 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
     case PUT_BYTES_ACTION:
     case WRITE_TABLE_ACTION:
     case CRC32_ACTION:
-    case ST_WRITE_ACTION:
         old_mark_val_outline(v->as.array_write.array);
         old_mark_val_outline(v->as.array_write.index);
         old_mark_val_outline(v->as.array_write.entry);
@@ -4535,24 +4529,27 @@ static MlfValue *tagged_action(Tag tag, Primitive operation, size_t count,
     return mlf_tag_whnf(result);
 }
 
-static MlfValue *st_action_inline(Primitive operation, size_t count,
-                                  MlfValue *first, MlfValue *second) {
-    if (MLF_UNLIKELY(!first || (count > 1u && !second)))
-        fail("invalid environment write");
-    MlfObj *result = value_uninit(ST_ACTION);
-    nursery_write_u64((char *)result + offsetof(MlfObj, as.action.operation),
-                      (uint64_t)(uint32_t)operation);
-    result->as.action.first = first;
-    result->as.action.second = (count > 1u) ? second : NULL;
-    return mlf_tag_whnf(result);
+static MlfValue *st_return_code(MlfEnv *e, MlfValue *t) { (void)t; return e->slots[0]; }
+static MlfValue *st_new_array_code(MlfEnv *e, MlfValue *t) { (void)t; return mlf_st_new_array(e->slots[0], e->slots[1]); }
+static MlfValue *st_read_array_code(MlfEnv *e, MlfValue *t) { (void)t; return mlf_st_read_array(e->slots[0], e->slots[1]); }
+static MlfValue *st_write_array_code(MlfEnv *e, MlfValue *t) { (void)t; return mlf_st_write_array(e->slots[0], e->slots[1], e->slots[2]); }
+static MlfValue *st_length_array_code(MlfEnv *e, MlfValue *t) { (void)t; return mlf_st_length_array(e->slots[0]); }
+static MlfValue *st_freeze_array_code(MlfEnv *e, MlfValue *t) { (void)t; return mlf_st_freeze_array(e->slots[0]); }
+static MlfValue *st_bind_code(MlfEnv *e, MlfValue *t) { (void)t; return mlf_execute_st_lazy(mlf_apply1(e->slots[1], mlf_execute_st_lazy(e->slots[0]))); }
+static MlfValue *st_closure(MlfCode code, size_t n, MlfValue *a, MlfValue *b, MlfValue *c) {
+    if (MLF_UNLIKELY(!a || (n > 1u && !b) || (n > 2u && !c))) fail("invalid environment write");
+    MlfObj *o = alloc_compact_code_value(CLOSURE, code, n);
+    MlfValue **s = compact_slots_ptr(o);
+    s[0] = a;
+    if (n > 1u) s[1] = b;
+    if (n > 2u) s[2] = c;
+    return mlf_tag_whnf(o);
 }
 
 static MlfValue *async_action(Primitive operation, size_t count,
                               MlfValue *a, MlfValue *b, MlfValue *c) {
     return tagged_action(ASYNC_ACTION, operation, count, a, b, c);
 }
-
-static MlfValue *run_st(MlfValue *root);
 
 static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValue *c) {
     switch (p) {
@@ -4561,14 +4558,16 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case ASYNC_SCOPE_NEW: case ASYNC_RESOLVE_COMPLETION: case ASYNC_SUBSCRIBE_COMPLETION:
     case ASYNC_ENQUEUE: case ASYNC_WAIT: return async_action(p,2,a,b,NULL);
     case ASYNC_NEW_COMPLETION: case ASYNC_READ_COMPLETION: case ASYNC_DELAY: return async_action(p,3,a,b,c);
-    case ST_RETURN: case LENGTH_ST_ARRAY: case FREEZE_ST_ARRAY: return st_action_inline(p,1,a,NULL);
-    case ST_BIND: case NEW_ST_ARRAY: case READ_ST_ARRAY: return st_action_inline(p,2,a,b);
-    case WRITE_ST_ARRAY:
-        if (MLF_UNLIKELY(!a || !b || !c)) fail("invalid environment write");
-        return array_write_action(ST_WRITE_ACTION,a,b,c);
+    case ST_RETURN: return st_closure(st_return_code,1u,a,NULL,NULL);
+    case LENGTH_ST_ARRAY: return st_closure(st_length_array_code,1u,a,NULL,NULL);
+    case FREEZE_ST_ARRAY: return st_closure(st_freeze_array_code,1u,a,NULL,NULL);
+    case ST_BIND: return st_closure(st_bind_code,2u,a,b,NULL);
+    case NEW_ST_ARRAY: return st_closure(st_new_array_code,2u,a,b,NULL);
+    case READ_ST_ARRAY: return st_closure(st_read_array_code,2u,a,b,NULL);
+    case WRITE_ST_ARRAY: return st_closure(st_write_array_code,3u,a,b,c);
     /* Codegen.evaluate promises canonical WHNF for a saturated pure result.
      * The executor itself preserves the laziness of values passed to binds. */
-    case RUN_ST: return force(run_st(a));
+    case RUN_ST: return force(mlf_execute_st_lazy(a));
     case IO_ERROR: case CATCH_IO_ERROR: case IO_ERROR_WITH_STACK:
     case IO_RETURN: case IO_BIND: case ST_TO_IO: case PUT_STR: case PUT_STR_LN: case GET_LINE: case PRINT_INT:
     case NEW_INT_ARRAY: case READ_INT_ARRAY: case LENGTH_INT_ARRAY:
@@ -5319,64 +5318,39 @@ MlfValue *mlf_st_freeze_array(MlfValue *array) {
     return mlf_closure(snapshot_lookup, cells);
 }
 
-/* ST has no process-global current action or mutable store: each call owns
- * its continuation stack, while boxed arrays keep ordinary heap reachability.
- * Do not explicitly collect here. Pure generated frames do not register every
- * live root with the ordinary collector; BDWGC scans the native stack itself. */
-static inline MlfObj *expect_st_action(MlfValue *entry) {
+/* ST actions are ABI v10 compact CLOSUREs taking a State# token (NULL) and
+ * returning an unforced value; deep left-nested stBind unwinds iteratively. */
+static inline MlfObj *expect_st_closure(MlfValue *entry) {
     MlfValue *val = force_fast(entry);
     if (MLF_UNLIKELY(is_immediate(val))) fail("invalid value for runtime operation");
-    MlfObj *obj = mlf_untag(val);
-    if (MLF_UNLIKELY(obj->tag != ST_ACTION && obj->tag != ST_WRITE_ACTION))
-        fail("invalid value for runtime operation");
-    return obj;
+    MlfObj *fn = mlf_untag(val);
+    if (MLF_UNLIKELY(fn->tag != CLOSURE)) fail("invalid value for runtime operation");
+    return fn;
 }
 
-static MlfValue *run_st(MlfValue *root) {
+static MLF_NOINLINE MlfValue *execute_st_bind_loop(MlfObj *fn) {
     Stack continuations = {0};
-    MlfValue *current = root;
     for (;;) {
-        MlfObj *operation = expect_st_action(current);
-        MlfValue *result;
-        if (operation->tag == ST_WRITE_ACTION) {
-            result = mlf_st_write_array(operation->as.array_write.array,
-                                        operation->as.array_write.index,
-                                        operation->as.array_write.entry);
-        } else {
-            switch (operation->as.action.operation) {
-            case ST_BIND:
-                push(&continuations, operation->as.action.second);
-                current = operation->as.action.first;
-                continue;
-            case ST_RETURN:
-                result = operation->as.action.first;
-                break;
-            case NEW_ST_ARRAY:
-                result = mlf_st_new_array(operation->as.action.first, operation->as.action.second);
-                break;
-            case READ_ST_ARRAY:
-                result = mlf_st_read_array(operation->as.action.first, operation->as.action.second);
-                break;
-            case FREEZE_ST_ARRAY:
-                result = mlf_st_freeze_array(operation->as.action.first);
-                break;
-            case LENGTH_ST_ARRAY:
-                result = mlf_st_length_array(operation->as.action.first);
-                break;
-            default: fail("invalid ST action");
-            }
+        if (fn->as.closure.code == st_bind_code) {
+            MlfValue *const *s = compact_slots_const(fn);
+            MlfValue *first = s[0];
+            push(&continuations, s[1]);
+            fn = expect_st_closure(first);
+            continue;
         }
-        if (!continuations.count) {
-            release_stack(&continuations);
-            return result;
-        }
+        MlfValue *result = fn->as.closure.code(closure_env_arg(fn), NULL);
+        if (!continuations.count) { release_stack(&continuations); return result; }
         MlfValue *next = continuations.items[--continuations.count];
         continuations.items[continuations.count] = NULL;
-        current = mlf_apply1(next, result);
+        fn = expect_st_closure(mlf_apply1(next, result));
     }
 }
 
-MlfValue *mlf_execute_st_lazy(MlfValue *action) { return run_st(action); }
+MlfValue *mlf_execute_st_lazy(MlfValue *action) {
+    MlfObj *fn = expect_st_closure(action);
+    if (fn->as.closure.code == st_bind_code) return execute_st_bind_loop(fn);
+    return fn->as.closure.code(closure_env_arg(fn), NULL);
+}
 
 MlfValue *mlf_new_array(int64_t p, MlfValue *size, MlfValue *initial) {
     size_t n = (size_t)bounded_integer(size,INT64_MAX / 8,"invalid array length");
@@ -5548,7 +5522,7 @@ int32_t mlf_run(MlfValue *root, int64_t is_io) {
             current = operation->as.action.first;
             continue;
         case IO_RETURN: result = operation->as.action.first; break;
-        case ST_TO_IO: result = run_st(operation->as.action.first); break;
+        case ST_TO_IO: result = mlf_execute_st_lazy(operation->as.action.first); break;
         case GET_LINE: result = read_line(); break;
         case BYTE_ARRAY_EQUAL:
             result = byte_array_equal(operation->as.action.first, operation->as.action.second); break;
