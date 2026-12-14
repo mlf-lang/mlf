@@ -14,7 +14,7 @@
 #define MLF_RUNTIME_SINGLE_TU 1
 #include "mlf_runtime_core.c"
 
-void mlf_require_runtime_v9_abi(void) {}
+void mlf_require_runtime_v10_abi(void) {}
 
 #if !defined(MLF_RUNTIME_EXTERNAL_SYS)
 #include "mlf_runtime_sys.c"

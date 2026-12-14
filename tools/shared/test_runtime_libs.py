@@ -79,7 +79,7 @@ def verify_manifest(libs_dir: Path, runtime_dir: Path) -> dict:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     require(manifest["format"] == "MLF-RUNTIME-LIBS-2", f"unexpected format: {manifest.get('format')}")
     require("gc" not in manifest["inputs"], f"unexpected legacy gc input in manifest: {manifest['inputs'].keys()}")
-    require(manifest["runtime_abi"] == "mlf_require_runtime_v9_abi", f"unexpected abi: {manifest.get('runtime_abi')}")
+    require(manifest["runtime_abi"] == "mlf_require_runtime_v10_abi", f"unexpected abi: {manifest.get('runtime_abi')}")
 
     expected_fp = hashlib.sha256(canonical_json(manifest["inputs"]).encode("utf-8")).hexdigest()
     require(manifest["input_fingerprint"] == expected_fp, "input_fingerprint does not match canonical inputs")

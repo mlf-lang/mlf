@@ -118,7 +118,7 @@ static void ready_values_and_applications(void) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    mlf_require_runtime_v9_abi();
+    mlf_require_runtime_v10_abi();
     if (!strcmp(argv[1], "null")) { probe_force(NULL); return 99; }
     if (!strcmp(argv[1], "failure-order")) {
         probe_force(mlf_thunk(failed, NULL));

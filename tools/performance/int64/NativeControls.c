@@ -29,7 +29,7 @@ static MlfValue *failure(const char *message) {
     return mlf_thunk(panic_argument,env);
 }
 int main(int argc, char **argv) {
-    mlf_require_runtime_v9_abi();
+    mlf_require_runtime_v10_abi();
     if (argc == 2 && !strcmp(argv[1],"--unsigned-allocation")) {
         MlfValue *zero = mlf_integer("0"), *negative = mlf_integer("-1");
         MlfValue *sign = mlf_integer("-9223372036854775808");

@@ -649,7 +649,7 @@ demandedApplicationChecks = do
     (isInfixOf allocated branch && not (isInfixOf demanded branch))
   check "a demanded unknown call uses the closure entry" True (isInfixOf demanded single)
   check "demanded application fast-paths CLOSURE_MULTI (tag 41) alongside CLOSURE (tag 5)" True
-    ("icmp eq i32 %tag, 5" `isInfixOf` single && "icmp eq i32 %tag, 41" `isInfixOf` single)
+    ("icmp eq i8 %tag, 5" `isInfixOf` single && "icmp eq i8 %tag, 41" `isInfixOf` single)
   check "each demanded operand in a curried spine is applied" 2
     (length (filter (isInfixOf demanded) (lines double)))
   check "a suspended application still has its sharing cell" True (isInfixOf allocated suspended)
@@ -2513,11 +2513,10 @@ m2CodegenChecks = do
       hasFieldLoadForceCmp :: String -> Bool
       hasFieldLoadForceCmp text =
         let assigns = [p | Just p <- map parseAssign (lines text)]
-            fieldAddrs = Set.fromList
+            gepAddrs = Set.fromList
               [ lhs
               | (lhs, rhs) <- assigns
               , "getelementptr inbounds i8, ptr " `isPrefixOf` rhs
-              , ", i64 8" `isSuffixOf` rhs
               ]
             loadedFields = Set.fromList
               [ lhs
@@ -2525,7 +2524,7 @@ m2CodegenChecks = do
               , Just afterLoad <- [stripPrefix "load ptr, ptr " rhs]
               , let (addr, tailStr) = break (== ',') afterLoad
               , tailStr == ", align 8, !tbaa !3"
-              , Set.member addr fieldAddrs
+              , not (Set.member addr gepAddrs)
               ]
             forcedFields = Set.fromList
               [ lhs
@@ -2547,11 +2546,10 @@ m2CodegenChecks = do
       stripFieldForces text =
         let ls = lines text
             assigns = [p | Just p <- map parseAssign ls]
-            fieldAddrs = Set.fromList
+            gepAddrs = Set.fromList
               [ lhs
               | (lhs, rhs) <- assigns
               , "getelementptr inbounds i8, ptr " `isPrefixOf` rhs
-              , ", i64 8" `isSuffixOf` rhs
               ]
             loadedFields = Set.fromList
               [ lhs
@@ -2559,7 +2557,7 @@ m2CodegenChecks = do
               , Just afterLoad <- [stripPrefix "load ptr, ptr " rhs]
               , let (addr, tailStr) = break (== ',') afterLoad
               , tailStr == ", align 8, !tbaa !3"
-              , Set.member addr fieldAddrs
+              , not (Set.member addr gepAddrs)
               ]
             isFieldForce line =
               case parseAssign line of

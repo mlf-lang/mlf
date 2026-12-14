@@ -397,8 +397,8 @@ abiV9Parity = H.withScratch (\directory -> do
  eDiag <- sourceDiagnostics directory (directory ++ "/err")
  H.assert (eCode == 0 && eqString eDiag "") ("ABI v9 LLVM emit failed: " ++ eErr)
  O.require
-  (H.contains "mlf_require_runtime_v9_abi" llOut &&
-   S.not (H.contains "mlf_require_runtime_v8_abi" llOut) &&
+  (H.contains "mlf_require_runtime_v10_abi" llOut &&
+   S.not (H.contains "mlf_require_runtime_v9_abi" llOut) &&
    S.not (H.contains "@mlf.force.heap" llOut) &&
    H.contains "define private ptr @mlf.force(ptr %value) {" llOut &&
    H.contains "define private ptr @mlf.force.deferred(ptr %value) cold noinline {" llOut &&
@@ -409,16 +409,16 @@ abiV9Parity = H.withScratch (\directory -> do
    H.contains "getelementptr inbounds (i8, ptr @mlf.closure.const." llOut &&
    H.contains "getelementptr inbounds (i8, ptr @mlf.ctor.const." llOut &&
    H.contains "getelementptr inbounds (i8, ptr @mlf.double.const." llOut &&
-   H.contains "{ i32 12, i32 0," llOut &&
-   H.contains "{ i32 13, i32 0," llOut &&
-   H.contains "{ i32 28, i32 0," llOut &&
+   H.contains "constant { i64, ptr } { i64 " llOut &&
+   H.contains "constant { i64, ptr, ptr, i64 } { i64 " llOut &&
+   H.contains "constant { i64, [4 x ptr] } { i64 " llOut &&
    H.contains "{ i32 14, i32 0," llOut &&
    H.contains "@mlf.closure.capture.5(" llOut &&
    H.contains "@mlf.closure.inline(" llOut &&
    H.contains "@mlf.closure.multi.inline(" llOut &&
    H.contains "@mlf.thunk.inline(" llOut &&
    H.contains "@mlf.application.inline(" llOut)
-  "missing ABI v9 Bit-3 WHNF / compact closure / inline bump LLVM contracts"
+  "missing ABI v10 packed header / Bit-3 WHNF / compact closure / inline bump LLVM contracts"
  let llPath = directory ++ "/v9.ll"
  writeFile llPath llOut
  let libraries = S.append gmp ((:) "-lm" [])

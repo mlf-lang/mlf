@@ -1134,6 +1134,26 @@ static inline void *old_alloc_small_uninit(OldSpanKind kind, size_t size, size_t
     return p;
 }
 
+/* Fast 16-byte OLD_SPAN_OBJ class-0 allocator for Minor GC promotion of
+ * 1-field CONSTRUCTOR_PACKED (16B): skips size-class LUT and per-object
+ * watermark checks (caller batch-accounts before Minor GC exits). */
+static inline void *old_promote_obj16_uninit(void) {
+    OldPoolCursor *cur = &old_pools[OLD_SPAN_OBJ][0].active;
+    if (MLF_LIKELY(cur->mode == 1u && cur->bump_ptr < cur->bump_end)) {
+        void *p = cur->bump_ptr;
+        cur->bump_ptr += 16u;
+        return p;
+    }
+    if (MLF_LIKELY(cur->mode == 2u && cur->free_head != NULL)) {
+        void *p = cur->free_head;
+        void *next = NULL;
+        memcpy(&next, p, sizeof next);
+        cur->free_head = next;
+        return p;
+    }
+    return old_alloc_small_refill_uninit(OLD_SPAN_OBJ, 0u);
+}
+
 /* Fast 32-byte OLD_SPAN_OBJ class-1 allocator for Minor GC promotion:
  * skips size-class LUT, *72 pool indexing, and per-object watermark checks
  * (caller batch-accounts old_bytes_since_gc & old_stats.total_alloc_bytes
@@ -1280,15 +1300,9 @@ static MLF_UNUSED_OK void *old_alloc_obj(size_t size) {
 }
 
 static inline void *old_promote_obj_uninit(size_t size) {
-    /* P0-3: promotion caller immediately memcpy's valid object bytes; still zero
-     * trailing padding when size < slot_sz and slot_sz >= 48 (avoid stale +24 tag). */
+    /* P0-3: promotion caller immediately memcpy's valid object bytes. */
     if (MLF_UNLIKELY(size > OLD_MAX_SMALL_SIZE)) return old_alloc_large(OLD_SPAN_OBJ, size, 0u, 1);
-    size_t slot_sz = 0;
-    void *p = old_alloc_small_uninit(OLD_SPAN_OBJ, size, &slot_sz);
-    if (MLF_UNLIKELY(slot_sz >= 48u && size < 32u)) {
-        memset((char *)p + 24, 0, 8u);
-    }
-    return p;
+    return old_alloc_small_uninit(OLD_SPAN_OBJ, size, NULL);
 }
 
 static MLF_UNUSED_OK void *old_alloc_env(size_t size) {
@@ -1435,9 +1449,18 @@ static inline void old_mark_obj_ptr(const void *raw_ptr) {
     }
 }
 
+static MLF_NOINLINE MLF_COLD _Noreturn void old_verify_env_ptr_fail(const void *env_ptr) {
+    fprintf(stderr, "MLF_GC_VERIFY FAIL: old_mark_env_ptr non-standalone/unaligned env %p\n", env_ptr);
+    abort();
+}
+
 static inline void old_mark_env_ptr(const void *env_ptr) {
     uintptr_t raw = (uintptr_t)env_ptr;
-    if (!raw || (raw & 15u) != 0u) return;
+    if (!raw || (raw & 7u) != 0u) return;
+    if (MLF_UNLIKELY((raw & 15u) != 0u)) {
+        if (MLF_UNLIKELY(old_verify >= 1)) old_verify_env_ptr_fail(env_ptr);
+        return;
+    }
     if (raw - old_min_addr >= old_addr_span) return;
     uint8_t d = old_dir_lookup_inbounds(raw);
     if (d == OLD_DIR_CHUNK) {
@@ -1579,7 +1602,7 @@ static void old_mark_conservative_word(uintptr_t w) {
             return;
         case OLD_SPAN_OBJ:
             if ((disp & 7u) != 0u) return;
-            /* 32B: {0, 8, 16, 24}; >=48B: any 8B-aligned disp < slot_size */
+            /* 16B: {0, 8}; 32B: {0, 8, 16, 24}; >=48B: any 8B-aligned disp < slot_size */
             break;
         case OLD_SPAN_ENV:
             if ((disp & 7u) != 0u) return;
