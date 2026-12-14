@@ -40,9 +40,15 @@ module Bootstrap.Constraint where {
     SeparateEnvironments -> SeparateEnvironments
   };
   data FlushCache = NoFlushCache | FlushedSolver Solver Int ([] Int);
+  data GraphSolver = GraphSolver
+    (Graph -> [] ((,) Int Int) -> [] SolveStep -> Either String Solver)
+    (Solver -> [] Int -> Graph -> [] ((,) Int Int) -> [] SolveStep -> Either String Solver);
+  rawGeneratedSolver = GraphSolver Solver.solveGenerated Solver.continueFileGraph;
+  rawFileSolver = GraphSolver Solver.solveFileGraph Solver.continueFileGraph;
+  prettyGeneratedSolver = GraphSolver Solver.solveGeneratedPretty Solver.continueFileGraphPretty;
+  prettyFileSolver = GraphSolver Solver.solveFileGraphPretty Solver.continueFileGraphPretty;
   data Generate a = Generate (Generation -> Either String ((,) a Generation)) |
-    WithCandidates (Bool ->
-      (Graph -> [] ((,) Int Int) -> [] SolveStep -> Either String Solver) ->
+    WithCandidates (Bool -> GraphSolver ->
       CandidateMemo -> FlushCache -> Generation ->
       Either String ((,,,) a Generation CandidateMemo FlushCache));
   runWithSolver incremental solveGraph memo cache action state = case action of {
@@ -52,7 +58,7 @@ module Bootstrap.Constraint where {
     };
     WithCandidates f -> f incremental solveGraph memo cache state
   };
-  runWithCandidates memo action state = case runWithSolver False Solver.solveGenerated memo NoFlushCache action state of {
+  runWithCandidates memo action state = case runWithSolver False rawGeneratedSolver memo NoFlushCache action state of {
     Left message -> Left message;
     Right ((,,,) value after memo2 _) -> Right ((,,) value after memo2)
   };
@@ -63,21 +69,25 @@ module Bootstrap.Constraint where {
     Left message -> Left message;
     Right ((,,) value after _) -> Right ((,) value after)
   };
-  startGenerationWithCache memo action = let {
+  startGenerationWithCache = startGenerationWithCacheUsing False;
+  startGenerationWithCacheUsing pretty memo action = let {
     incremental = case memo of {
       SeparateEnvironments -> False;
       SharedEnvironments _ -> True;
       BatchedEnvironments _ -> True
     };
-    solveGraph = if incremental then Solver.solveFileGraph else Solver.solveGenerated
+    solveGraph = if incremental
+      then (if pretty then prettyFileSolver else rawFileSolver)
+      else (if pretty then prettyGeneratedSolver else rawGeneratedSolver)
   } in case runWithSolver incremental solveGraph memo NoFlushCache action (Generation G.emptyGraph [] []) of {
     Left message -> Left message;
     Right ((,,,) value after _ cache) -> Right ((,,) value after cache)
   };
-  runUsing incremental solveGraph memo action state = case runWithSolver incremental solveGraph memo NoFlushCache action state of {
-    Left message -> Left message;
-    Right ((,,,) value after _ _) -> Right ((,) value after)
-  };
+  runUsing incremental solveGraph memo action state =
+    case runWithSolver incremental (GraphSolver solveGraph Solver.continueFileGraph) memo NoFlushCache action state of {
+      Left message -> Left message;
+      Right ((,,,) value after _ _) -> Right ((,) value after)
+    };
   runGenerate action state = runGeneration SeparateEnvironments action state;
   generatePure :: forall a. a -> Generate a;
   generatePure value = Generate (\state -> Right ((,) value state));
@@ -228,12 +238,12 @@ module Bootstrap.Constraint where {
   -- or frozen exports. Recursive assumptions contribute equalities only.
   -- Keep the surrounding unfinished graph unnormalized across this boundary.
   flushGeneration :: Generate ();
-  flushGeneration = WithCandidates (\incremental solveGraph memo cache state -> case state of {
+  flushGeneration = WithCandidates (\incremental (GraphSolver solveGraph continueGraph) memo cache state -> case state of {
     Generation graph eqs es -> if incremental then do {
       solved <- case cache of {
         NoFlushCache -> solveGraph graph (reverse eqs) (reverse es);
         FlushedSolver previous _ exports ->
-          Solver.continueFileGraph previous exports graph (reverse eqs) (reverse es)
+          continueGraph previous exports graph (reverse eqs) (reverse es)
       };
       let {
         nextGraph = Solver.solverGraph solved;
@@ -419,22 +429,31 @@ module Bootstrap.Constraint where {
   generate expression = generateProgram (SProgram [] expression);
   generateProgram :: SProgram -> Either String Constraints;
   generateProgram = generateProgramWith SeparateEnvironments;
+  generateProgramPretty :: SProgram -> Either String Constraints;
+  generateProgramPretty = generateProgramWithUsing True SeparateEnvironments;
   generateFileProgram = generateProgramWith (SharedEnvironments emptyScopeOwnerTable);
-  generateProgramWith memo program = do {
-    constraints <- generateUncheckedProgramWith memo program;
+  generateProgramWith memo program = generateProgramWithUsing False memo program;
+  generateProgramWithUsing pretty memo program = do {
+    constraints <- generateUncheckedProgramWithUsing pretty memo program;
     G.validateGraph (initialGraph constraints);
     Right constraints
   };
   -- This entry point immediately solves the generated constraints. The
   -- solver prepares and validates the same initial graph before using it.
   generateAndSolveFileProgram :: SProgram -> Either String ((,) Constraints Solver);
-  generateAndSolveFileProgram program = do {
-    (,) constraints cache <- generateUncheckedProgramWithCache (SharedEnvironments emptyScopeOwnerTable) program;
-    solved <- solveFileConstraintsWithCache cache constraints;
+  generateAndSolveFileProgram = generateAndSolveFileProgramUsing False;
+  generateAndSolveFileProgramPretty :: SProgram -> Either String ((,) Constraints Solver);
+  generateAndSolveFileProgramPretty = generateAndSolveFileProgramUsing True;
+  generateAndSolveFileProgramUsing pretty program = do {
+    (,) constraints cache <- generateUncheckedProgramWithCacheUsing pretty (SharedEnvironments emptyScopeOwnerTable) program;
+    solved <- solveFileConstraintsWithCacheUsing pretty cache constraints;
     Right ((,) constraints solved)
   };
-  generateUncheckedProgramWith memo program = mapEither fst (generateUncheckedProgramWithCache memo program);
-  generateUncheckedProgramWithCache memo program =
+  generateUncheckedProgramWith memo program = generateUncheckedProgramWithUsing False memo program;
+  generateUncheckedProgramWithUsing pretty memo program =
+    mapEither fst (generateUncheckedProgramWithCacheUsing pretty memo program);
+  generateUncheckedProgramWithCache = generateUncheckedProgramWithCacheUsing False;
+  generateUncheckedProgramWithCacheUsing pretty memo program =
     case program of {
       SClassProgram _ _ _ _ ->
         Left "class declarations must be translated before constraint generation";
@@ -444,7 +463,7 @@ module Bootstrap.Constraint where {
           lowered <- Surface.lowerExpression expression;
           validateAnnotations datatypes lowered;
           result <-
-            startGenerationWithCache memo (build datatypes M.empty Nothing M.empty (desugar lowered));
+            startGenerationWithCacheUsing pretty memo (build datatypes M.empty Nothing M.empty (desugar lowered));
           case result of {
             (,,) typed (Generation graph eqs es) cache ->
               Right ((,) (Constraints graph typed (reverse eqs) (reverse es)) cache)
@@ -2309,13 +2328,21 @@ module Bootstrap.Constraint where {
   -- validity-preserving transformation, then shares the finished indexes.
   solvePrepared :: Constraints -> Either String Solver;
   solvePrepared = solveConstraintsUsing Solver.solveGenerated;
+  solvePreparedPretty :: Constraints -> Either String Solver;
+  solvePreparedPretty = solveConstraintsUsing Solver.solveGeneratedPretty;
   solveFileConstraints = solveConstraintsUsing Solver.solveFileGraph;
   solveFileConstraintsWithCache :: FlushCache -> Constraints -> Either String Solver;
-  solveFileConstraintsWithCache cache constraints = do {
+  solveFileConstraintsWithCache = solveFileConstraintsWithCacheUsing False;
+  solveFileConstraintsWithCachePretty :: FlushCache -> Constraints -> Either String Solver;
+  solveFileConstraintsWithCachePretty = solveFileConstraintsWithCacheUsing True;
+  solveFileConstraintsWithCacheUsing :: Bool -> FlushCache -> Constraints -> Either String Solver;
+  solveFileConstraintsWithCacheUsing pretty cache constraints = do {
     solved <- case cache of {
-      NoFlushCache -> Solver.solveFileGraph (initialGraph constraints) (equalities constraints) (solveSteps constraints);
+      NoFlushCache -> (if pretty then Solver.solveFileGraphPretty else Solver.solveFileGraph)
+        (initialGraph constraints) (equalities constraints) (solveSteps constraints);
       FlushedSolver previous _ exports ->
-        Solver.continueFileGraph previous exports (initialGraph constraints) (equalities constraints) (solveSteps constraints)
+        (if pretty then Solver.continueFileGraphPretty else Solver.continueFileGraph)
+          previous exports (initialGraph constraints) (equalities constraints) (solveSteps constraints)
     };
     Solver.finishNormalized solved
   };

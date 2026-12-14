@@ -1136,13 +1136,17 @@ module Bootstrap.CrateGraph where {
   openFileQueries directory = G.begin (directory ++ "/query-graph-v3");
   compile = compileWithData Q.requiredDataIn;
   compileFile verify crateId compiler directory = compileFileQueries (openFileQueries directory) verify crateId compiler;
-  compileFileQueries begin = compileGroupsReading begin True
+  noMemberFile :: String -> Maybe String;
+  noMemberFile _ = Nothing;
+  compileFileQueries = compileFileQueriesWithFiles noMemberFile;
+  compileFileQueriesWithFiles memberFile begin = compileGroupsReadingWithFiles memberFile begin True
     Dependency.fileLastValueOccurrences Dependency.fileDeclarationOccurrences Q.requiredFileDataIn;
   compileWithData = compileUsing (Dependency.valueOccurrences True) (Dependency.valueOccurrences True False);
   compileUsing = compileReading False;
   compileReading owned occurrences declarationReads selectData verify crateId compilerHash directory =
     compileGroupsReading (openFileQueries directory) owned occurrences declarationReads selectData verify crateId compilerHash;
-  compileGroupsReading begin owned occurrences declarationReads selectData verify crateId compilerHash imports protected originalPlan =
+  compileGroupsReading = compileGroupsReadingWithFiles noMemberFile;
+  compileGroupsReadingWithFiles memberFile begin owned occurrences declarationReads selectData verify crateId compilerHash imports protected originalPlan =
     case do {
       (,) plan open <- Source.protectedQueryPlanReading declarationReads originalPlan protected;
       inventory <- Q.prepareData (Source.planData plan);
@@ -1152,7 +1156,7 @@ module Bootstrap.CrateGraph where {
       Right ((,,,) plan inventory checked steps)
     } of {
       Left e -> ioReturn (Left e);
-      Right ((,,,) plan inventory checked steps) -> startGroupWith (Source.planNewtypes plan) Nothing begin owned occurrences declarationReads selectData verify crateId compilerHash
+      Right ((,,,) plan inventory checked steps) -> startGroupWithFiles memberFile (Source.planNewtypes plan) Nothing begin owned occurrences declarationReads selectData verify crateId compilerHash
         "source" inventory (Source.planData plan) checked steps
     };
   -- The already-lowered fallback has no unsigned-root evidence finalization.
@@ -1162,7 +1166,8 @@ module Bootstrap.CrateGraph where {
   -- Standalone named callers own no resolver or class-lowering table.
   compileLowered verify crateId compilerHash cacheDir =
     compileNamedQueries Nothing (openFileQueries cacheDir) verify crateId compilerHash;
-  compileNamedQueries scriptEntry begin verify crateId compilerHash imports datatypes members =
+  compileNamedQueries = compileNamedQueriesWithFiles noMemberFile;
+  compileNamedQueriesWithFiles memberFile scriptEntry begin verify crateId compilerHash imports datatypes members =
     case Dependency.declarationGroups members of {
       Left e -> ioReturn (Left e);
       Right groups -> let {
@@ -1170,7 +1175,7 @@ module Bootstrap.CrateGraph where {
         ids = V.indices (Dependency.symbolNodes base);
         scope = Source.declarationScope base ids [] (concatMap (compose (map fst) Separate.unitBindings) imports)
       } in case traverseEither (traverseEither (Source.requireDecl scope)) groups of {
-        Left e -> ioReturn (Left e); Right grouped -> startLoweredQueries scriptEntry begin scope (zip ids members) grouped
+        Left e -> ioReturn (Left e); Right grouped -> startLoweredQueriesWithFiles memberFile scriptEntry begin scope (zip ids members) grouped
           verify crateId compilerHash imports datatypes
       }
     };
@@ -1179,21 +1184,23 @@ module Bootstrap.CrateGraph where {
   -- that exact table and traverses the final, rewritten expression edges.
   compileLoweredIn lowered verify crateId compilerHash directory =
     compileLoweredQueries (openFileQueries directory) lowered verify crateId compilerHash;
-  compileLoweredQueries begin lowered verify crateId compilerHash imports = case Inference.loweredDeclarationTable lowered of {
-    Nothing -> compileNamedQueries (case lowered of { Inference.ScriptDeclarations entry _ -> Just entry; _ -> Nothing })
+  compileLoweredQueries = compileLoweredQueriesWithFiles noMemberFile;
+  compileLoweredQueriesWithFiles memberFile begin lowered verify crateId compilerHash imports = case Inference.loweredDeclarationTable lowered of {
+    Nothing -> compileNamedQueriesWithFiles memberFile (case lowered of { Inference.ScriptDeclarations entry _ -> Just entry; _ -> Nothing })
       begin verify crateId compilerHash imports
       (Inference.loweredData lowered) (Inference.loweredValues lowered);
     Just generation -> let { entries = Inference.loweredIdValues lowered;
       scope = Source.loweredScope generation (map fst entries)
     } in case Surface.indexedMemberGroups entries of {
       Left e -> ioReturn (Left e);
-      Right grouped -> startLoweredQueries Nothing begin scope entries grouped verify crateId compilerHash imports
+      Right grouped -> startLoweredQueriesWithFiles memberFile Nothing begin scope entries grouped verify crateId compilerHash imports
         (Inference.loweredData lowered)
     }
   };
   startLowered scope entries grouped verify crateId compilerHash directory =
     startLoweredQueries Nothing (openFileQueries directory) scope entries grouped verify crateId compilerHash;
-  startLoweredQueries scriptEntry begin scope entries grouped verify crateId compilerHash imports datatypes = case do {
+  startLoweredQueries = startLoweredQueriesWithFiles noMemberFile;
+  startLoweredQueriesWithFiles memberFile scriptEntry begin scope entries grouped verify crateId compilerHash imports datatypes = case do {
     inventory <- Q.prepareData datatypes;
     types <- foldM Inference.mergeExternal M.empty (concatMap Separate.unitBindings imports);
     checked <- Source.installContracts scope (M.map (\ty -> Source.SourceContract ty [] True) types);
@@ -1208,7 +1215,7 @@ module Bootstrap.CrateGraph where {
     };
     Right ((,,) inventory checked (map (\ids -> (,) ids (prepare ids)) grouped))
   } of { Left e -> ioReturn (Left e); Right ((,,) inventory checked steps) ->
-    startGroupWith Set.empty scriptEntry begin False (Dependency.valueOccurrences True) (Dependency.valueOccurrences True False)
+    startGroupWithFiles memberFile Set.empty scriptEntry begin False (Dependency.valueOccurrences True) (Dependency.valueOccurrences True False)
       Q.requiredDataIn verify crateId compilerHash (case scriptEntry of { Nothing -> "lowered"; Just _ -> "script-expression" }) inventory datatypes checked steps
   };
   start = startWithData Q.requiredDataIn;
@@ -1216,7 +1223,8 @@ module Bootstrap.CrateGraph where {
   startUsing = startGroupUsing False;
   startGroupUsing owned occurrences declarationReads selectData verify crateId compilerHash directory =
     startGroupWith Set.empty Nothing (openFileQueries directory) owned occurrences declarationReads selectData verify crateId compilerHash;
-  startGroupWith newtypes scriptEntry begin owned occurrences declarationReads selectData verify crateId compilerHash flavor inventory datatypes contracts groups = do {
+  startGroupWith = startGroupWithFiles noMemberFile;
+  startGroupWithFiles memberFile newtypes scriptEntry begin owned occurrences declarationReads selectData verify crateId compilerHash flavor inventory datatypes contracts groups = do {
         statistics <- G.profile;
         graphStarted <- G.clock statistics;
         auditSetting <- getEnv "MLF_QUERY_SEMANTIC_AUDIT";
@@ -1225,7 +1233,7 @@ module Bootstrap.CrateGraph where {
         case started of { Left e -> ioReturn (Left e); Right session -> do {
           let { initial = Source.checkedIndexed contracts };
           G.elapsed statistics 0 graphStarted;
-          runCheckedGroups newtypes scriptEntry owned occurrences declarationReads selectData verify (eqString auditSetting "1") (Separate.compactOpenGroupName crateId) inventory initial ((,) Nothing Nothing) groups
+          runCheckedGroupsWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify (eqString auditSetting "1") (Separate.compactOpenGroupName crateId) inventory initial ((,) Nothing Nothing) groups
             (State session contracts (InferenceCaches M.empty M.empty M.empty Nothing Nothing Nothing) [] 0 0 [] statistics)
         } }
     };
@@ -1237,16 +1245,25 @@ module Bootstrap.CrateGraph where {
   data CheckedStep = ReplayOrdinary |
     RefinedSteps ([] ((,) ([] (V.Index Declaration)) (Source.CheckedContracts -> Either String Source.PreparedGroup))) |
     CheckedStep ((,) (Maybe RebuiltHash) (Maybe RebuiltHash)) State;
+  -- Diagnostic source locations are shared with Bootstrap.CrateQuery so both
+  -- open-group CrateSession and legacy Crate producers emit identical locations.
+  isRealSourceFile :: String -> Bool;
+  isRealSourceFile = Q.isRealSourceFile;
+  startsWithText :: String -> String -> Bool;
+  startsWithText = Q.startsWithText;
+  attachDiagnosticLocation :: (String -> Maybe String) -> Maybe String -> Source.PreparedGroup -> String -> String;
+  attachDiagnosticLocation = Q.attachDiagnosticLocation;
   -- Rejection is a source/evidence decision. Cache, hash, input and publication
   -- errors remain errors on both paths. A rejected step never returns its
   -- session or its pending raw/evidence payloads to the caller.
   rejectedStep trial message = if trial then ioReturn (Right ReplayOrdinary) else ioReturn (Left message);
-  runCheckedGroups newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes groups state = case groups of {
+  runCheckedGroups = runCheckedGroupsWithFiles noMemberFile;
+  runCheckedGroupsWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes groups state = case groups of {
     [] -> ioReturn (Right state);
     (:) ((,) owners prepare) rest -> case state of {
       State _ contracts _ _ _ _ _ _ -> let {
         readGroup input = bindEither (prepare input) (Source.slotPreparedWith (occurrences False) contracts owners);
-        step = runOneCheckedGroup newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state;
+        step = runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state;
         try route candidate fallback = do {
           result <- step route candidate;
           case result of { Right ReplayOrdinary -> fallback; _ -> ioReturn result }
@@ -1288,14 +1305,15 @@ module Bootstrap.CrateGraph where {
         case result of {
           Left e -> ioReturn (Left e);
           Right ReplayOrdinary -> ioReturn (Left "ordinary checking requested a replay");
-          Right (RefinedSteps steps) -> runCheckedGroups newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes (append steps rest) state;
-          Right (CheckedStep hashes next) -> runCheckedGroups newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial hashes rest next
+          Right (RefinedSteps steps) -> runCheckedGroupsWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes (append steps rest) state;
+          Right (CheckedStep hashes next) -> runCheckedGroupsWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial hashes rest next
         }
       }
     }
   };
 
-  runOneCheckedGroup newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state route ((,) slots prepared) =
+  runOneCheckedGroup = runOneCheckedGroupWithFiles noMemberFile;
+  runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state route ((,) slots prepared) =
     let { trial = case route of { OrdinaryCheck -> False; _ -> True };
           grouped = case route of { GroupedRootCheck -> True; _ -> False };
           argumentTrial = case route of { SharedArgumentCheck -> True; _ -> False };
@@ -1407,7 +1425,8 @@ module Bootstrap.CrateGraph where {
                               Right ((,) canonical (snd inferredResult))
                             }
                           } };
-                        case raw of { Left e -> rejectedStep trial e; Right ((,) fragment nextTemplates) -> do {
+                        let { rejectDiagnostic msg = rejectedStep trial (if trial then msg else attachDiagnosticLocation memberFile scriptEntry prepared msg) };
+                        case raw of { Left e -> rejectDiagnostic e; Right ((,) fragment nextTemplates) -> do {
                           recorded <- if hit then case previous of {
                             Just node -> ioReturn (Right ((,) ((,) node active) payloads));
                             Nothing -> ioReturn (Left "missing validated source query")
@@ -1416,13 +1435,13 @@ module Bootstrap.CrateGraph where {
                           finishStarted <- G.clock statistics;
                           case recorded of { Left e -> ioReturn (Left e); Right ((,) ((,) rawNode fourth) nextPayloads) ->
                             case Source.prepareOpenFinish slots contracts prepared fragment of {
-                              Left e -> rejectedStep trial e;
+                              Left e -> rejectDiagnostic e;
                               Right finish -> do {
                                 evidence <- resolveRequestsBatch evidenceMemo trial env slots ((:) (G.edge scopeNode) (map G.edge dataNodes))
                                   (Source.openFinishRequestBatch finish) fourth;
-                                case evidence of { Left e -> ioReturn (Left e); Right ((,,,) answers evidenceReads afterEvidence nextEvidenceMemo) ->
+                                case evidence of { Left e -> ioReturn (Left (if trial then e else attachDiagnosticLocation memberFile scriptEntry prepared e)); Right ((,,,) answers evidenceReads afterEvidence nextEvidenceMemo) ->
                                 case Source.completeOpenFinish contracts finish answers of {
-                                Left e -> rejectedStep trial e;
+                                Left e -> rejectDiagnostic e;
                                 Right completed@(Source.OpenFinalGroup body delta) ->
                                   if (argumentTrial && not (Source.fullyDischarged completed)) ||
                                      (unsignedLocalTrial && not (Source.localUnsignedDischarged completed))

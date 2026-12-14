@@ -6,7 +6,7 @@
 module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, compileSpecFileWithVerification, compileSpecFileUsingInstaller, compileSources,
     CompiledCrate, compiledObject, compiledInterfaces, compiledMetadata, compiledCompilerDigest, PlanInputs(..), compilerImageDigest,
     CompilationSession, freshSession, newRetainedSession, recordCompiled, recordPublishedMetadata, loadPlan, compileInSession, sessionObjects,
-    QueryStorage(..), SourceRoot, compileSourceRoot, compileExpressionRoot, rootObject, rootDisplayNames, rootDictionaryNames, rootNames,
+    QueryStorage(..), SourceRoot, compileSourceRoot, compileExpressionRoot, compileExpressionRootWithPath, rootObject, rootDisplayNames, rootDictionaryNames, rootNames,
     compileSpecFileRetainedUsingInstaller, compileSpecFileRetainedInPlan) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -356,14 +356,19 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
         else ioReturn ()
     }
   };
+  memberFileLookup :: String -> [] ((,) String String) -> Crate.CompilationModules -> String -> Maybe String;
+  memberFileLookup identity sources (Crate.CompilationModules _ units _) =
+    Crate.memberFileLookupFrom identity sources
+      (map (\(Crate.CompilationModule modName renamed _ _ _) -> (,) modName renamed) units);
   checkCrateGroups begin compiler verify spec interfaces prepared complete = do {
     auditPlanRoute (specIdentity spec) (fileInput prepared);
     let { imported = map (\((,) _ iface) -> Separate.UnitInterface (Artifact.crateId iface)
           [] [] [] [] [] (Artifact.crateBindings iface) "metadata") interfaces;
-      protected = M.fromList compareString (concatMap (compose Artifact.crateProtection snd) interfaces) };
+      protected = M.fromList compareString (concatMap (compose Artifact.crateProtection snd) interfaces);
+      memberFile = memberFileLookup (specIdentity spec) (Crate.specSources spec) (fileModules prepared) };
     compiled <- case fileInput prepared of {
-      PlannedCrate source -> CrateGraph.compileFileQueries begin verify (specIdentity spec) compiler imported protected source;
-      LoweredScript lowered -> CrateGraph.compileLoweredQueries begin lowered verify (specIdentity spec) compiler imported
+      PlannedCrate source -> CrateGraph.compileFileQueriesWithFiles memberFile begin verify (specIdentity spec) compiler imported protected source;
+      LoweredScript lowered -> CrateGraph.compileLoweredQueriesWithFiles memberFile begin lowered verify (specIdentity spec) compiler imported
     };
     case compiled of {
       Left message -> ioReturn (Left message);
@@ -555,7 +560,11 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
   compileExpressionRoot :: QueryStorage -> String -> String -> String -> Map String String ->
     [] ((,) String Artifact.CrateInterface) -> ((,) ([] DataDecl) ([] SClassDecl)) ->
     Inference.LoweredDeclarations -> IO (Either CompileError SourceRoot);
-  compileExpressionRoot storage identity owner entry names interfaces ((,) ownData ownClasses) lowered = let {
+  compileExpressionRoot storage = compileExpressionRootWithPath storage "";
+  compileExpressionRootWithPath :: QueryStorage -> String -> String -> String -> String -> Map String String ->
+    [] ((,) String Artifact.CrateInterface) -> ((,) ([] DataDecl) ([] SClassDecl)) ->
+    Inference.LoweredDeclarations -> IO (Either CompileError SourceRoot);
+  compileExpressionRootWithPath storage path identity owner entry names interfaces ((,) ownData ownClasses) lowered = let {
     membersByName = map Source.sourceName (Inference.loweredValues lowered);
     symbols = Dependency.symbols (map (\n -> (,) n False) membersByName);
     ids = V.indices (Dependency.symbolNodes symbols);
@@ -567,7 +576,8 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
     reach = M.singleton owner (Set.fromList compareString
       (concatMap (compose Artifact.crateModules snd) interfaces));
     modules slot = Crate.CompilationModules (Modules.Bindings symbols M.empty) [moduleRow slot] reach;
-    spec = Crate.CrateSpec identity owner NoImplicitPrelude [] (map fst interfaces) "" ""
+    sourceList = if CrateGraph.isRealSourceFile path then [(,) owner path] else [];
+    spec = Crate.CrateSpec identity owner NoImplicitPrelude sourceList (map fst interfaces) "" ""
   } in case lookup eqString entry (zip membersByName ids) of {
     Nothing -> ioReturn (Left (CompileError Inference "class lowering lost the script entry declaration"));
     Just slot -> compilePreparedSourceRoot storage spec interfaces names
@@ -576,8 +586,8 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
 
   finishCompilation :: (,) SProgram (Map String String) -> Either CompileError Compiler.Compilation;
   finishCompilation = Compiler.finishSolvedCompilation E.prepareValidatedSolvedTypes (\program -> do {
-    constraints <- C.generateProgram program;
-    solved <- solveGenerated constraints;
+    constraints <- C.generateProgramPretty program;
+    solved <- solveGeneratedPretty constraints;
     Right ((,) constraints solved)
   });
 
@@ -653,20 +663,32 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
   solveGenerated :: Constraints -> Either String Solver;
   solveGenerated constraints =
     solvePreparedGraph (prepareValidatedGraph (C.initialGraph constraints)) constraints;
+  solveGeneratedPretty :: Constraints -> Either String Solver;
+  solveGeneratedPretty constraints =
+    solvePreparedGraphWith G.unifyPretty (prepareValidatedGraph (C.initialGraph constraints)) constraints;
   solvePreparedGraph :: Either String Graph -> Constraints -> Either String Solver;
-  solvePreparedGraph prepared constraints = G.bindE prepared
+  solvePreparedGraph = solvePreparedGraphWith G.unify;
+  solvePreparedGraphWith :: ([] ((,) Int Int) -> Graph -> Either String Graph) ->
+    Either String Graph -> Constraints -> Either String Solver;
+  solvePreparedGraphWith unifyGraph prepared constraints = G.bindE prepared
     (\canonical -> runST
       (stBind (openPreparedSession canonical)
-        (\initial -> ST.bindE (solverUnify (C.equalities constraints) initial)
-          (\unified -> ST.bindE (evaluateSteps unified (C.solveSteps constraints))
+        (\initial -> ST.bindE (solverUnifyUsing unifyGraph (C.equalities constraints) initial)
+          (\unified -> ST.bindE (evaluateStepsUsing unifyGraph unified (C.solveSteps constraints))
             finishNormalized))));
   evaluateStep :: forall s. Session s -> SolveStep -> ST s (Either String (Session s));
-  evaluateStep state step = case step of {
-    Instantiate edge -> instantiateClosed (C.fromGen edge) (C.toNode edge) state;
+  evaluateStep = evaluateStepUsing G.unify;
+  evaluateStepUsing :: forall s. ([] ((,) Int Int) -> Graph -> Either String Graph) ->
+    Session s -> SolveStep -> ST s (Either String (Session s));
+  evaluateStepUsing unifyGraph state step = case step of {
+    Instantiate edge -> instantiateClosedUsing unifyGraph (C.fromGen edge) (C.toNode edge) state;
     ProjectCase fields -> projectCaseFields fields state
   };
   evaluateSteps :: forall s. Session s -> [] SolveStep -> ST s (Either String (Session s));
-  evaluateSteps initial steps = ST.foldE evaluateStep initial steps;
+  evaluateSteps = evaluateStepsUsing G.unify;
+  evaluateStepsUsing :: forall s. ([] ((,) Int Int) -> Graph -> Either String Graph) ->
+    Session s -> [] SolveStep -> ST s (Either String (Session s));
+  evaluateStepsUsing unifyGraph initial steps = ST.foldE (evaluateStepUsing unifyGraph) initial steps;
   addNode :: forall s. Session s -> (,) Int Node -> ST s (Session s);
   addNode state ((,) identity node) =
     commit (L.append
@@ -750,7 +772,11 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
 
   unifyProjection :: [] ((,) Int Int) -> Graph -> ScopeIndex -> IntMap Node -> IntSet ->
     Either String ((,,,) ([] ((,) Int Node)) (Rank.MapIndex Node) Int Graph);
-  unifyProjection equations current scopeValue connected boundaries =
+  unifyProjection = unifyProjectionUsing G.unify;
+  unifyProjectionUsing :: ([] ((,) Int Int) -> Graph -> Either String Graph) ->
+    [] ((,) Int Int) -> Graph -> ScopeIndex -> IntMap Node -> IntSet ->
+    Either String ((,,,) ([] ((,) Int Node)) (Rank.MapIndex Node) Int Graph);
+  unifyProjectionUsing unifyGraph equations current scopeValue connected boundaries =
          let {
            old = current
          } in
@@ -828,7 +854,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
                (count + L.length hiddenRoots)
          } in
          G.bindE
-           (G.unify
+           (unifyGraph
               (L.map
                  (\entry ->
                     case entry of {
@@ -905,15 +931,21 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
       (\((,,) patched removed changed) -> stBind (patchIndexedNodes state removed changed)
         (\indexed -> ST.pureE (withGraph patched indexed)));
   unifyDistinct :: forall s. [] ((,) Int Int) -> Session s -> ST s (Either String (Session s));
-  unifyDistinct equations state =
+  unifyDistinct = unifyDistinctUsing G.unify;
+  unifyDistinctUsing :: forall s. ([] ((,) Int Int) -> Graph -> Either String Graph) ->
+    [] ((,) Int Int) -> Session s -> ST s (Either String (Session s));
+  unifyDistinctUsing unifyGraph equations state =
     ST.bindE (componentCanonicalNodesVisit state IM.empty IS.empty
       (L.map (G.resolve (graph state)) (L.concatMap G.equationNodes equations)))
       (\((,) connected boundaries) ->
-        ST.bindE (stReturn (unifyProjection equations (graph state) (scopeIndex state) connected boundaries))
+        ST.bindE (stReturn (unifyProjectionUsing unifyGraph equations (graph state) (scopeIndex state) connected boundaries))
           (\((,,,) originals backward count solved) ->
             restoreProjection state originals backward count solved));
   solverUnify :: forall s. [] ((,) Int Int) -> Session s -> ST s (Either String (Session s));
-  solverUnify equations state =
+  solverUnify = solverUnifyUsing G.unify;
+  solverUnifyUsing :: forall s. ([] ((,) Int Int) -> Graph -> Either String Graph) ->
+    [] ((,) Int Int) -> Session s -> ST s (Either String (Session s));
+  solverUnifyUsing unifyGraph equations state =
     let { old = graph state;
           canonical = L.map (\((,) a b) -> (,) (G.resolve old a) (G.resolve old b)) equations } in
     ST.bindE (stReturn
@@ -923,7 +955,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
         let { pending = L.filter (\((,) a b) -> L.not (a == b)) canonical } in
         case pending of {
           [] -> ST.pureE state;
-          (:) first rest -> unifyDistinct pending state
+          (:) first rest -> unifyDistinctUsing unifyGraph pending state
         });
   expanded :: forall s. Int -> Int -> Session s ->
     ST s (Either String ((,,,) Int (IntMap Int) ([] ((,) Int Int)) (Session s)));
@@ -1408,7 +1440,11 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
   -- fresh nodes directly to the same ascending projection used by solverUnify.
   expandedFallbackPlan :: forall s. [] ((,) Int Int) -> Session s -> Graph -> Int ->
     [] ((,) Int Node) -> ST s (Either String ((,,) Graph ([] ((,) Int Node)) ([] ((,) Int Node))));
-  expandedFallbackPlan equations state current first fresh =
+  expandedFallbackPlan = expandedFallbackPlanUsing G.unify;
+  expandedFallbackPlanUsing :: forall s. ([] ((,) Int Int) -> Graph -> Either String Graph) ->
+    [] ((,) Int Int) -> Session s -> Graph -> Int ->
+    [] ((,) Int Node) -> ST s (Either String ((,,) Graph ([] ((,) Int Node)) ([] ((,) Int Node))));
+  expandedFallbackPlanUsing unifyGraph equations state current first fresh =
     let { canonical = L.map (\((,) a b) -> (,) (G.resolve current a) (G.resolve current b)) equations } in
     ST.bindE (stReturn
       (G.mapE_ (\n -> G.check (IM.member n (G.nodes current)) ("missing graph node " ++ showInt n))
@@ -1422,7 +1458,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
               (L.append (L.filter (\n -> n < first) (L.concatMap G.equationNodes pending))
                 (S.expandedOldSeeds first fresh)))
               (\((,) connected boundaries) -> stReturn
-                (G.bindE (unifyProjection pending current (scopeIndex state)
+                (G.bindE (unifyProjectionUsing unifyGraph pending current (scopeIndex state)
                   (IM.union connected (G.nodesFromDistinctAscList fresh)) boundaries)
                   (\((,,,) originals backward count solved) ->
                     restoreProjectionPlan current originals backward count solved)))
@@ -1454,8 +1490,12 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
   };
   unifyExpandedFallback :: forall s. [] ((,) Int Int) -> Session s -> Graph -> Int ->
     [] ((,) Int Node) -> ST s (Either String (Session s));
-  unifyExpandedFallback equations state current first fresh =
-    stBind (expandedFallbackPlan equations state current first fresh)
+  unifyExpandedFallback = unifyExpandedFallbackUsing G.unify;
+  unifyExpandedFallbackUsing :: forall s. ([] ((,) Int Int) -> Graph -> Either String Graph) ->
+    [] ((,) Int Int) -> Session s -> Graph -> Int ->
+    [] ((,) Int Node) -> ST s (Either String (Session s));
+  unifyExpandedFallbackUsing unifyGraph equations state current first fresh =
+    stBind (expandedFallbackPlanUsing unifyGraph equations state current first fresh)
       (\answer -> case answer of {
         -- Legacy expansion already published fresh edges before a rejection.
         -- Preserve that failure epoch, including callers' old Store handles.
@@ -1473,7 +1513,10 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
               (\indexed -> ST.pureE (withGraph patched indexed))))
       });
   instantiateWithFreshBottom :: forall s. Int -> Int -> Session s -> ST s (Either String (Session s));
-  instantiateWithFreshBottom source target state =
+  instantiateWithFreshBottom = instantiateWithFreshBottomUsing G.unify;
+  instantiateWithFreshBottomUsing :: forall s. ([] ((,) Int Int) -> Graph -> Either String Graph) ->
+    Int -> Int -> Session s -> ST s (Either String (Session s));
+  instantiateWithFreshBottomUsing unifyGraph source target state =
     ST.bindE (expandedGraph source target state)
       (\((,,,) root copies frontier current) ->
         let { first = G.nextId (graph state);
@@ -1484,7 +1527,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
             (\next -> stBind (expansionBottomGraft first target root frontier next)
               (\answer -> case answer of {
                 Just grafted -> ST.pureE grafted;
-                Nothing -> solverUnify equations next
+                Nothing -> solverUnifyUsing unifyGraph equations next
               }))
         } in
         case fresh of {
@@ -1498,16 +1541,19 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
                     S.fallbackPrefixRejected current first
                       (IM.fromList (L.map (\((,) original proxy) -> (,) proxy original) frontier))
                       ((:) ((,) root oldTarget) [])
-                 then unifyExpandedFallback equations state current first fresh
+                 then unifyExpandedFallbackUsing unifyGraph equations state current first fresh
                  else ordinary)))
         });
   instantiateClosed :: forall s. Int -> Int -> Session s -> ST s (Either String (Session s));
-  instantiateClosed source target state =
+  instantiateClosed = instantiateClosedUsing G.unify;
+  instantiateClosedUsing :: forall s. ([] ((,) Int Int) -> Graph -> Either String Graph) ->
+    Int -> Int -> Session s -> ST s (Either String (Session s));
+  instantiateClosedUsing unifyGraph source target state =
     stBind (groundGraft source target state)
       (\answer -> case answer of {
         Just grafted -> ST.pureE grafted;
         Nothing -> if S.groundInstance (graph state) source target
-          then ST.pureE state else instantiateWithFreshBottom source target state
+          then ST.pureE state else instantiateWithFreshBottomUsing unifyGraph source target state
       });
 
 }

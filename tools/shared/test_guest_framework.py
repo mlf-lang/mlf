@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from test_direct import authenticate_build
@@ -47,7 +48,11 @@ instance Monad Box where {
 main : Box Int
 main = do { x <- Box 1; Box x }
 '''
-NEGATIVE_DIAGNOSTIC = 'Resolution: no instance or given constraint for MLF.Primitive.Monad Distinct.Box; ambiguous uses need a type annotation'
+NEGATIVE_REASON = 'no instance or given constraint for MLF.Primitive.Monad Distinct.Box; ambiguous uses need a type annotation'
+NEGATIVE_DIAGNOSTIC = 'Resolution: ' + NEGATIVE_REASON
+NEGATIVE_DIAGNOSTIC_RE = re.compile(
+    r'\AResolution: (?:[^\r\n]+?:\d+:\d+: )?' + re.escape(NEGATIVE_REASON) + r'\Z'
+)
 
 
 def require(value, message):
@@ -85,7 +90,7 @@ def verify_run(resource, status, log):
     require(resource.get('exit_code') == status, 'unexpected compiler status')
     require(resource.get('complete') is (status == 0), 'inconsistent resource receipt')
     if status != 0:
-        require(status == 1 and log.strip() == NEGATIVE_DIAGNOSTIC,
+        require(status == 1 and NEGATIVE_DIAGNOSTIC_RE.fullmatch(log.strip()) is not None,
                 'negative control rejected for the wrong reason')
 
 def main():

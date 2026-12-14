@@ -1,1 +1,1 @@
-Inference: type constructor mismatch: Con "Bool" [] versus Con "Int" []
+Inference: tests/pr-smoke/monomorphic-mismatch.emlf:4:15: type constructor mismatch: Bool versus Int

@@ -1031,7 +1031,9 @@ module Bootstrap.Graph.Solver where {
               }));
   unifyDistinct :: [] ((,) Int Int) -> Solver -> Either String Solver;
   -- Original positions precede the fresh placeholder positions.
-  unifyDistinct equations solver =
+  unifyDistinct = unifyDistinctUsing False;
+  unifyDistinctUsing :: Bool -> [] ((,) Int Int) -> Solver -> Either String Solver;
+  unifyDistinctUsing pretty equations solver =
     G.bindE
       (componentCanonicalNodesVisit solver IM.empty IS.empty
          (L.map (G.resolve (graph solver)) (L.concatMap G.equationNodes equations)))
@@ -1050,12 +1052,14 @@ module Bootstrap.Graph.Solver where {
                connected
                (IM.keys scopes)
          } in
-         case unifyDenseIdentities equations solver scopes selected of {
+         case unifyDenseIdentitiesUsing pretty equations solver scopes selected of {
            Right result -> Right result;
-           Left _ -> unifyCompactIdentities equations solver old scopes selected
+           Left _ -> unifyCompactIdentitiesUsing pretty equations solver old scopes selected
          });
   unifyCompactIdentities :: [] ((,) Int Int) -> Solver -> Graph -> IntMap (Maybe Int) -> IntMap Node -> Either String Solver;
-  unifyCompactIdentities equations solver old scopes selected =
+  unifyCompactIdentities = unifyCompactIdentitiesUsing False;
+  unifyCompactIdentitiesUsing :: Bool -> [] ((,) Int Int) -> Solver -> Graph -> IntMap (Maybe Int) -> IntMap Node -> Either String Solver;
+  unifyCompactIdentitiesUsing pretty equations solver old scopes selected =
     let {
       originals = IM.toList selected
     } in
@@ -1119,7 +1123,7 @@ module Bootstrap.Graph.Solver where {
           (count + L.length hiddenRoots)
     } in
     G.bindE
-      (G.unify
+      ((if pretty then G.unifyPretty else G.unify)
          (L.map
             (\entry ->
                case entry of {
@@ -1144,7 +1148,9 @@ module Bootstrap.Graph.Solver where {
   -- scope rows need edits; all other nodes retain their fields. A decline runs
   -- the existing compact projection, including its error order.
   unifyDenseIdentities :: [] ((,) Int Int) -> Solver -> IntMap (Maybe Int) -> IntMap Node -> Either String Solver;
-  unifyDenseIdentities equations solver scopes selected = do {
+  unifyDenseIdentities = unifyDenseIdentitiesUsing False;
+  unifyDenseIdentitiesUsing :: Bool -> [] ((,) Int Int) -> Solver -> IntMap (Maybe Int) -> IntMap Node -> Either String Solver;
+  unifyDenseIdentitiesUsing pretty equations solver scopes selected = do {
     let { old = graph solver; count = IM.size selected };
     _ <- G.check (count >= 64) "small local component";
     low <- case IM.lookupMin selected of { Nothing -> Left "empty local component"; Just ((,) n _) -> Right n };
@@ -1164,7 +1170,7 @@ module Bootstrap.Graph.Solver where {
       local = G.mkGraph (IM.union existing placeholders) IM.empty (firstStub + L.length hidden)
     };
     let { canonical = L.map (\((,) a b) -> (,) (G.resolve old a) (G.resolve old b)) equations };
-    solved <- G.unify canonical local;
+    solved <- (if pretty then G.unifyPretty else G.unify) canonical local;
     _ <- G.mapE_ (\stub -> G.check (matchesNode (G.nodes solved) stub (G.nodeAt local stub) &&
       G.resolve solved stub == stub) "local unification changed a hidden scope root") (IM.elems stubs);
     _ <- G.mapE_ (\((,) n parent) -> case IM.lookup n (G.nodes solved) of {
@@ -1194,7 +1200,11 @@ module Bootstrap.Graph.Solver where {
     }
   };
   solverUnify :: [] ((,) Int Int) -> Solver -> Either String Solver;
-  solverUnify equations solver =
+  solverUnify = solverUnifyUsing False;
+  solverUnifyPretty :: [] ((,) Int Int) -> Solver -> Either String Solver;
+  solverUnifyPretty = solverUnifyUsing True;
+  solverUnifyUsing :: Bool -> [] ((,) Int Int) -> Solver -> Either String Solver;
+  solverUnifyUsing pretty equations solver =
     let {
       old = graph solver
     } in
@@ -1222,7 +1232,7 @@ module Bootstrap.Graph.Solver where {
          } in
          case pending of {
            [] -> Right solver;
-           (:) first rest -> unifyDistinct pending solver
+           (:) first rest -> unifyDistinctUsing pretty pending solver
          });
   unify :: [] ((,) Int Int) -> Solver -> Either String Solver;
   unify equations solver = solverUnify equations solver;
@@ -2374,7 +2384,8 @@ module Bootstrap.Graph.Solver where {
   -- survivors thereafter cannot introduce a new payload demand.
   sourcePayloads graph = SourcePayloads
     (L.foldlStrict (\_ node -> seq (G.equalNode node node) ()) () (IM.elems (G.nodes graph)));
-  solveLocalExpansionDemand demand prepared scopeLift projectedErrors equations solver current fresh = do {
+  solveLocalExpansionDemand = solveLocalExpansionDemandUsing False;
+  solveLocalExpansionDemandUsing pretty demand prepared scopeLift projectedErrors equations solver current fresh = do {
     let {
       before = G.mkGraph (G.nodes current) IM.empty (G.nextId current);
       canonical = L.map (\((,) a b) -> (,) (G.resolve current a) (G.resolve current b)) equations;
@@ -2397,7 +2408,12 @@ module Bootstrap.Graph.Solver where {
       -- Every congruence class contains only members of one kind. The fresh
       -- copy and the immutable pre-quotient graph provide that original kind.
       -- The resulting quotient still undergoes its full cycle and kind check.
-      quotient = if prepared then
+      quotient = if pretty then
+        (if prepared then
+           G.foldE (G.firstOrderKindsPretty (G.validatedKindUsing True) before) before canonical
+         else G.bindE (G.kindsAt before (L.concatMap G.equationNodes canonical))
+           (\kinds -> G.foldE (G.firstOrderPretty kinds) before canonical))
+        else if prepared then
         G.foldE (G.firstOrderKindsUsing mismatch (G.validatedKindUsing True) before) before canonical
         else G.bindE (G.kindsAt before (L.concatMap G.equationNodes canonical))
           (\kinds -> G.foldE (G.firstOrderWith mismatch kinds) before canonical)
@@ -2740,8 +2756,12 @@ module Bootstrap.Graph.Solver where {
     (unifyPreparedFallbackWith Uncached equations solver current first fresh);
   unifyPreparedFallbackWith :: UnificationCache -> [] ((,) Int Int) -> Solver -> Graph -> Int ->
     [] ((,) Int Node) -> Either String ((,) Solver UnificationCache);
-  unifyPreparedFallbackWith cache equations solver current first fresh =
-    unifyPreparedComponentWith cache equations solver current first fresh
+  unifyPreparedFallbackWith = unifyPreparedFallbackUsing G.unify;
+  unifyPreparedFallbackUsing :: ([] ((,) Int Int) -> Graph -> Either String Graph) ->
+    UnificationCache -> [] ((,) Int Int) -> Solver -> Graph -> Int ->
+    [] ((,) Int Node) -> Either String ((,) Solver UnificationCache);
+  unifyPreparedFallbackUsing solve cache equations solver current first fresh =
+    unifyPreparedComponentWithUnify solve Nothing cache equations solver current first fresh
       (preparedFallbackProjection solver current first fresh);
   unifyPreparedFromQuotient :: UnificationCache -> [] ((,) Int Int) -> Solver -> Graph -> Int ->
     [] ((,) Int Node) -> Graph -> Either String ((,) Solver UnificationCache);
@@ -2759,7 +2779,14 @@ module Bootstrap.Graph.Solver where {
                                   ((,,,) Graph ([] ((,) Int Int)) ([] ((,) Int Node))
                                     ((,,) (Rank.MapIndex Node) (IntMap (Maybe Int)) (IntMap Int)))) ->
     Either String ((,) Solver UnificationCache);
-  unifyPreparedComponentUsing quotient cache equations solver current first fresh project =
+  unifyPreparedComponentUsing = unifyPreparedComponentWithUnify G.unify;
+  unifyPreparedComponentWithUnify :: ([] ((,) Int Int) -> Graph -> Either String Graph) ->
+    Maybe Graph -> UnificationCache -> [] ((,) Int Int) -> Solver -> Graph -> Int ->
+    [] ((,) Int Node) -> ([] ((,) Int Int) -> Either String
+                                  ((,,,) Graph ([] ((,) Int Int)) ([] ((,) Int Node))
+                                    ((,,) (Rank.MapIndex Node) (IntMap (Maybe Int)) (IntMap Int)))) ->
+    Either String ((,) Solver UnificationCache);
+  unifyPreparedComponentWithUnify solve quotient cache equations solver current first fresh project =
     let { canonical = L.map
       (\((,) a b) -> (,) (G.resolve current a) (G.resolve current b)) equations } in
     G.bindE
@@ -2773,7 +2800,7 @@ module Bootstrap.Graph.Solver where {
             (project pending)
             (\((,,,) local localEquations originals ((,,) forward scopes stubs)) -> let {
               solvedComponent = case quotient of {
-                Nothing -> solveProjected cache localEquations local;
+                Nothing -> solveProjectedUsing solve cache localEquations local;
                 Just skeleton -> solveProjectedUsing
                   (\_ projected -> G.bindE (G.validateGraph projected)
                     (\_ -> G.finishUnification projected
@@ -2906,13 +2933,19 @@ module Bootstrap.Graph.Solver where {
   solveFileGraph input equations steps = L.mapEither L.fst (runInstantiation (SolveFileGraph input equations steps));
   continueFileGraph previous exports input equations steps = L.mapEither L.fst
     (runInstantiation (ContinueFileGraph previous exports input equations steps));
+  solveGeneratedPretty input equations steps = L.mapEither L.fst (runInstantiationUsing True (SolveGenerated input equations steps));
+  solveFileGraphPretty input equations steps = L.mapEither L.fst (runInstantiationUsing True (SolveFileGraph input equations steps));
+  continueFileGraphPretty previous exports input equations steps = L.mapEither L.fst
+    (runInstantiationUsing True (ContinueFileGraph previous exports input equations steps));
   data InstantiationRequest = ExpandOne UnificationCache Int Int Solver | CloseOne UnificationCache Int Int Solver |
     SolveGenerated Graph ([] ((,) Int Int)) ([] SolveStep) | SolveFileGraph Graph ([] ((,) Int Int)) ([] SolveStep) |
     ContinueFileGraph Solver ([] Int) Graph ([] ((,) Int Int)) ([] SolveStep);
   data InstantiationInput = Supplied Solver | Generated Solver SurvivorDemand;
   -- Only the generated request prepares a graph and can enter the certified fold.
   -- Every step preserves the original generalization scopes and their binders.
-  runInstantiation request = let {
+  runInstantiation = runInstantiationUsing False;
+  runInstantiationUsing pretty request = let {
+    unifyGraph = if pretty then G.unifyPretty else G.unify;
     current input = case input of { Supplied s -> s; Generated s _ -> s };
     closed input cache source target = let { solver = current input } in case groundGraft source target solver of {
       Just grafted -> Right ((,) grafted cache);
@@ -2947,13 +2980,13 @@ module Bootstrap.Graph.Solver where {
                 fragmentCheck root scope fresh (G.nextId current);
               Nothing -> False
             };
-            component = unifyPreparedFallbackWith cache equations solver current first fresh;
+            component = unifyPreparedFallbackUsing unifyGraph cache equations solver current first fresh;
             -- Admission is decided before any equation is processed. In an
             -- admitted copy both the root and structural frontier are types:
             -- prepare has already ruled out Gen nodes as structural children.
             plan destination = if L.not (localExpansionAdmissible fragmentCheck current destination fresh root)
               then component else do {
-                result <- solveLocalExpansionDemand demand checkedKinds scopeLift True equations solver current fresh;
+                result <- solveLocalExpansionDemandUsing pretty demand checkedKinds scopeLift True equations solver current fresh;
                 case result of {
                   LocalRejected message -> Left message;
                   LocalSolved solved -> Right ((,) solved cache);
@@ -2994,7 +3027,7 @@ module Bootstrap.Graph.Solver where {
              else ordinary));
     generated demandFor input equations steps = do {
       prepared <- prepare input;
-      initial <- solverUnify equations prepared;
+      initial <- solverUnifyUsing pretty equations prepared;
       G.foldE (advance (demandFor (graph initial))) ((,) initial emptyUnificationCache) steps
     }
   } in case request of {
@@ -3008,7 +3041,7 @@ module Bootstrap.Graph.Solver where {
     } in if prevCount >= 256 && addedCount >= 0 && addedCount * 4 <= prevCount
       then case prepareContinuation previous exports input of {
         Right prepared -> do {
-          initial <- solverUnify equations prepared;
+          initial <- solverUnifyUsing pretty equations prepared;
           G.foldE (advance (sourcePayloads (graph initial))) ((,) initial emptyUnificationCache) steps
         };
         Left _ -> generated sourcePayloads input equations steps

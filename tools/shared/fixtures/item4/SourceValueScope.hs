@@ -31,7 +31,7 @@ reject label source = do
   putStrLn ("BEGIN " ++ label)
   outcome <- compile source
   case outcome of
-    Left "Inference: unbound variable: hidden" -> putStrLn ("PASS " ++ label)
+    Left "Inference: SourceValueScope.emlf: unbound variable: hidden" -> putStrLn ("PASS " ++ label)
     Left message -> error (label ++ ": " ++ message)
     Right _ -> error (label ++ ": unexpectedly accepted")
 header = "class C a where { c :: a -> Int };\n"

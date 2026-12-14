@@ -2378,7 +2378,137 @@ module Bootstrap.CrateQuery where {
     objects inferred reused results =
     runSourceGroupsPublishing DirectRecords encodings datatypeContext contractEncodings ownedContext readWindow
       crateId compilerHash cacheDir inventory plan groups contracts objects inferred reused results;
+  -- Diagnostic source locations are computed lazily on rejection only so the
+  -- happy path allocates nothing and changes no query-graph keys or hashes.
+  isRealSourceFile :: String -> Bool;
+  isRealSourceFile path =
+    stringLength path > 0 && not (eqString path "<generated>") && not (eqString path "<direct-ast>");
+  realSpan :: SourceSpan -> Maybe SourceSpan;
+  realSpan span@(SourceSpan _ _ file sl _ _ _) =
+    if sl > 0 && isRealSourceFile file then Just span else Nothing;
+  firstSpanInList :: forall a. (a -> Maybe SourceSpan) -> [] a -> Maybe SourceSpan;
+  firstSpanInList f items = case items of {
+    [] -> Nothing;
+    (:) x rest -> case f x of {
+      Just found -> Just found;
+      Nothing -> firstSpanInList f rest
+    }
+  };
+  firstSpanOr :: Maybe SourceSpan -> Maybe SourceSpan -> Maybe SourceSpan;
+  firstSpanOr a b = case a of { Just _ -> a; Nothing -> b };
+  firstRealSpan :: SExpr -> Maybe SourceSpan;
+  firstRealSpan expr = case expr of {
+    SCallSite _ span inner -> firstSpanOr (realSpan span) (firstRealSpan inner);
+    SLocalLambda _ _ body -> firstRealSpan body;
+    SLocalLet _ rhs body -> firstSpanOr (firstRealSpan rhs) (firstRealSpan body);
+    SDeclScope _ body -> firstRealSpan body;
+    SGivenScope _ body -> firstRealSpan body;
+    SLam _ _ body -> firstRealSpan body;
+    SApp fn arg -> firstSpanOr (firstRealSpan fn) (firstRealSpan arg);
+    SBindDictionaries _ body -> firstRealSpan body;
+    SLet _ rhs body -> firstSpanOr (firstRealSpan rhs) (firstRealSpan body);
+    SAnn inner _ -> firstRealSpan inner;
+    SSignature inner _ -> firstRealSpan inner;
+    SCase scrut alts -> firstSpanOr (firstRealSpan scrut)
+      (firstSpanInList (\(SAlternative _ body) -> firstRealSpan body) alts);
+    SDo stmts final -> firstSpanOr
+      (firstSpanInList (\stmt -> case stmt of {
+        SDoBind _ rhs -> firstRealSpan rhs;
+        SDoThen inner -> firstRealSpan inner;
+        SDoLet _ _ rhs -> firstRealSpan rhs;
+        SDoLetRec defs -> firstSpanInList (\((,,) _ _ rhs) -> firstRealSpan rhs) defs
+      }) stmts)
+      (firstRealSpan final);
+    SEquations eqs -> firstSpanInList (\((,) _ body) -> firstRealSpan body) eqs;
+    SLetRec defs body -> firstSpanOr
+      (firstSpanInList (\((,,) _ _ rhs) -> firstRealSpan rhs) defs)
+      (firstRealSpan body);
+    SLocalRec defs body -> firstSpanOr
+      (firstSpanInList (\((,,) _ _ rhs) -> firstRealSpan rhs) defs)
+      (firstRealSpan body);
+    SChecked _ body -> firstRealSpan body;
+    SSourceDefinition body -> firstRealSpan body;
+    SSharedBind _ rhs body ok fail -> firstSpanOr (firstRealSpan rhs)
+      (firstSpanOr (firstRealSpan body) (firstSpanOr (firstRealSpan ok) (firstRealSpan fail)));
+    SInfixChain head items -> firstSpanOr (firstRealSpan head)
+      (firstSpanInList (\((,) (SInfixItem _ _ span) rhs) ->
+        firstSpanOr (case span of { Just s -> realSpan s; Nothing -> Nothing }) (firstRealSpan rhs)) items);
+    SLeftSection lhs (SInfixItem _ _ span) ->
+      firstSpanOr (firstRealSpan lhs) (case span of { Just s -> realSpan s; Nothing -> Nothing });
+    SRightSection (SInfixItem _ _ span) rhs ->
+      firstSpanOr (case span of { Just s -> realSpan s; Nothing -> Nothing }) (firstRealSpan rhs);
+    SUnaryNeg inner -> firstRealSpan inner;
+    SRecordConstruct _ fields -> firstSpanInList (\((,) _ rhs) -> firstRealSpan rhs) fields;
+    SRecordUpdate base fields -> firstSpanOr (firstRealSpan base)
+      (firstSpanInList (\((,) _ rhs) -> firstRealSpan rhs) fields);
+    SGuard cond body fallback -> firstSpanOr (firstRealSpan cond)
+      (firstSpanOr (firstRealSpan body) (firstRealSpan fallback));
+    SFixityScope _ body -> firstRealSpan body;
+    _ -> Nothing
+  };
+  firstGroupSpan :: Source.PreparedGroup -> Maybe SourceSpan;
+  firstGroupSpan prepared = firstSpanOr
+    (firstSpanInList (\((,,) _ _ body) -> firstRealSpan body) (Source.groupOriginal prepared))
+    (firstSpanInList (\((,,) _ _ body) -> firstRealSpan body) (Source.groupMembers prepared));
+  isUserMemberName :: Maybe String -> String -> Bool;
+  isUserMemberName scriptEntry name =
+    stringLength name > 0 &&
+    not (eqString name "<crate-entry>") &&
+    not (stringCodeAt name 0 == 36) &&
+    not (startsWithText "instance_" name) &&
+    not (startsWithText "select_" name) &&
+    not (startsWithText "super_" name) &&
+    (case scriptEntry of { Just entry -> not (eqString name entry); Nothing -> True });
+  startsWithText :: String -> String -> Bool;
+  startsWithText prefix text =
+    let { width = stringLength prefix } in
+    width <= stringLength text && eqString prefix (stringSlice text 0 width);
+  splitDiagnosticPhase :: String -> (,) String String;
+  splitDiagnosticPhase message = let {
+    scan prefixes = case prefixes of {
+      [] -> (,) "" message;
+      (:) prefix rest ->
+        if startsWithText prefix message
+        then let { width = stringLength prefix } in
+          (,) prefix (stringSlice message width (stringLength message - width))
+        else scan rest
+    }
+  } in scan ["Inference: ","Resolution: ","Elaboration: ","Verification: ","Parsing: ","ModuleResolution: "];
+  attachDiagnosticLocation :: (String -> Maybe String) -> Maybe String -> Source.PreparedGroup -> String -> String;
+  attachDiagnosticLocation memberFile scriptEntry prepared message = let {
+    location = case firstGroupSpan prepared of {
+      Just (SourceSpan _ _ file sl sc _ _) ->
+        Just ((,) file (file ++ (":" ++ (showInt sl ++ (":" ++ (showInt sc ++ ": "))))));
+      Nothing ->
+        let { members = case Source.groupOriginal prepared of { [] -> Source.groupMembers prepared; xs -> xs } } in
+        case members of {
+          [] -> Nothing;
+          (:) ((,,) memberName _ _) _ -> case memberFile memberName of {
+            Just file -> if isRealSourceFile file then
+              let { label = if isUserMemberName scriptEntry memberName
+                      then file ++ (": in " ++ (memberName ++ ": "))
+                      else file ++ ": " } in
+              Just ((,) file label)
+              else Nothing;
+            Nothing -> Nothing
+          }
+        }
+    }
+  } in case location of {
+    Nothing -> message;
+    Just ((,) file prefix) -> case splitDiagnosticPhase message of {
+      (,) phasePrefix rest ->
+        if startsWithText (file ++ ":") rest then message
+        else phasePrefix ++ (prefix ++ rest)
+    }
+  };
+  noMemberFile :: String -> Maybe String;
+  noMemberFile _ = Nothing;
   runSourceGroupsPublishing publisher encodings datatypeContext contractEncodings ownedContext readWindow crateId compilerHash cacheDir inventory plan groups contracts
+    objects inferred reused results =
+    runSourceGroupsPublishingWithFiles noMemberFile publisher encodings datatypeContext contractEncodings ownedContext readWindow crateId compilerHash cacheDir inventory plan groups contracts
+      objects inferred reused results;
+  runSourceGroupsPublishingWithFiles memberFile publisher encodings datatypeContext contractEncodings ownedContext readWindow crateId compilerHash cacheDir inventory plan groups contracts
     objects inferred reused results = case groups of {
     [] -> ioReturn (Right ((,,) (reverse objects)
       (QueryReport inferred reused (reverse results)) contracts));
@@ -2438,9 +2568,9 @@ module Bootstrap.CrateQuery where {
           }) encodings prepared name datatypes)
         } };
         case raw of {
-          Left error -> ioReturn (Left error);
+          Left error -> ioReturn (Left (attachDiagnosticLocation memberFile Nothing prepared error));
           Right ((,) hit unit) -> case Source.finishSourceUnit prepared unit of {
-            Left error -> ioReturn (Left error);
+            Left error -> ioReturn (Left (attachDiagnosticLocation memberFile Nothing prepared error));
             Right finalized -> do {
               saved <- if hit then ioReturn (Right ())
                 else writeSourceRecordWith publisher encodings cacheDir destination digest (fst context) (Unit.object unit);
@@ -2451,7 +2581,7 @@ module Bootstrap.CrateQuery where {
                   let { finalContracts = Source.finalGroupContracts finalized };
                   let { semantic = Separate.fingerprint (list encodeBinding
                     (Separate.unitBindings (Separate.objectInterface finalObject))) };
-                  runSourceGroupsPublishing publisher encodings (snd context) (case contractEncodings of {
+                  runSourceGroupsPublishingWithFiles memberFile publisher encodings (snd context) (case contractEncodings of {
                     Nothing -> Nothing;
                     Just pool -> Just (extendSourceContractEncodings finalContracts pool)
                   }) (case ownedContext of {
@@ -2476,18 +2606,33 @@ module Bootstrap.CrateQuery where {
     Map String Bool -> Source.SourcePlan ->
     IO (Either String ((,,) ([] Separate.UnitObject) QueryReport (Map String Source.SourceContract)));
   compileSourceGroups crateId directory imports protected originalPlan =
-    compileSourceGroupsWithEncoding False crateId directory imports protected originalPlan;
+    compileSourceGroupsWithEncodingAndFiles False noMemberFile crateId directory imports protected originalPlan;
+  compileSourceGroupsWithFiles :: (String -> Maybe String) -> String -> String -> [] Separate.UnitInterface ->
+    Map String Bool -> Source.SourcePlan ->
+    IO (Either String ((,,) ([] Separate.UnitObject) QueryReport (Map String Source.SourceContract)));
+  compileSourceGroupsWithFiles memberFile crateId directory imports protected originalPlan =
+    compileSourceGroupsWithEncodingAndFiles False memberFile crateId directory imports protected originalPlan;
   -- Internal file-producer entry: the plan was built from finite parsed source
   -- and decoded dependencies. Keep the original API independent of any pool.
   compileParsedSourceGroups :: String -> String -> [] Separate.UnitInterface ->
     Map String Bool -> Source.SourcePlan ->
     IO (Either String ((,,) ([] Separate.UnitObject) QueryReport (Map String Source.SourceContract)));
   compileParsedSourceGroups crateId directory imports protected originalPlan =
-    compileSourceGroupsWithEncoding True crateId directory imports protected originalPlan;
+    compileSourceGroupsWithEncodingAndFiles True noMemberFile crateId directory imports protected originalPlan;
+  compileParsedSourceGroupsWithFiles :: (String -> Maybe String) -> String -> String -> [] Separate.UnitInterface ->
+    Map String Bool -> Source.SourcePlan ->
+    IO (Either String ((,,) ([] Separate.UnitObject) QueryReport (Map String Source.SourceContract)));
+  compileParsedSourceGroupsWithFiles memberFile crateId directory imports protected originalPlan =
+    compileSourceGroupsWithEncodingAndFiles True memberFile crateId directory imports protected originalPlan;
   compileSourceGroupsWithEncoding :: Bool -> String -> String -> [] Separate.UnitInterface ->
     Map String Bool -> Source.SourcePlan ->
     IO (Either String ((,,) ([] Separate.UnitObject) QueryReport (Map String Source.SourceContract)));
-  compileSourceGroupsWithEncoding shareEncoding crateId directory imports protected originalPlan =
+  compileSourceGroupsWithEncoding shareEncoding =
+    compileSourceGroupsWithEncodingAndFiles shareEncoding noMemberFile;
+  compileSourceGroupsWithEncodingAndFiles :: Bool -> (String -> Maybe String) -> String -> String -> [] Separate.UnitInterface ->
+    Map String Bool -> Source.SourcePlan ->
+    IO (Either String ((,,) ([] Separate.UnitObject) QueryReport (Map String Source.SourceContract)));
+  compileSourceGroupsWithEncodingAndFiles shareEncoding memberFile crateId directory imports protected originalPlan =
     case Source.initializeProtection originalPlan protected of {
       Left error -> ioReturn (Left error);
       Right plan -> case prepareData (Source.planData plan) of {
@@ -2511,7 +2656,7 @@ module Bootstrap.CrateQuery where {
                       then Just (prepareSourceEncodings (Source.planData plan)) else Nothing };
                 result <- if not (validSourceContextDigest compilerHash)
                   then ioReturn (Left "cannot fingerprint source query compiler")
-                  else withSourcePublisher cacheDir (\publisher -> runSourceGroupsPublishing publisher encodings (case encodings of {
+                  else withSourcePublisher cacheDir (\publisher -> runSourceGroupsPublishingWithFiles memberFile publisher encodings (case encodings of {
                   Nothing -> Nothing;
                   Just pool -> Just (emptyDatatypeContextEncoding pool)
                 }) (if shareEncoding then Just (prepareSourceContractEncodings contracts) else Nothing)

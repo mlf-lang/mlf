@@ -53,7 +53,7 @@ module MLF.Tests.PRQuickMain where {
       };
       source <- A.liftIO (readFile file);
       expected <- A.liftIO (readFile (fixtures ++ ("/" ++ (name ++ ".stderr"))));
-      compilation <- A.liftIO (C.compile file source);
+      compilation <- A.liftIO (C.compile ("tests/pr-smoke/" ++ (name ++ ".emlf")) source);
       case compilation of {
         Left error -> do {
           A.assert (case C.phase error of { Inference -> True; _ -> False }) "wrong rejection phase";

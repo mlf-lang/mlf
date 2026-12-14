@@ -95,7 +95,7 @@ rejection() {
   run "$label" /dev/null "$@" || status=$?
   test "$status" -eq 1 || fail "$label returned $status instead of rejection status 1"
   test ! -s "$work/$label.stdout" || fail "$label produced output before rejecting"
-  "$diagnostics" < "$work/$label.stderr" | cmp "$expected" - || fail "$label rejected for the wrong reason"
+  "$diagnostics" < "$work/$label.stderr" | FIXTURES_PREFIX="$fixtures/" perl -pe 's/\Q$ENV{FIXTURES_PREFIX}\E/tests\/pr-smoke\//g' | cmp "$expected" - || fail "$label rejected for the wrong reason"
 }
 
 for name in polymorphic-let impredicative-self-application; do

@@ -186,12 +186,12 @@ allChecks = do
     T.Right (R.RBoolean False) -> check "generated equality ignores same-basename user class" True
     T.Left e -> error (B.unpack e)
     _ -> error "wrong canonical equality"
-  reject "user Monad class cannot satisfy generated bind" ["Inference: type constructor mismatch","\"Int\""] T.ImplicitPrelude
+  reject "user Monad class cannot satisfy generated bind" ["Inference: type constructor mismatch","Int"] T.ImplicitPrelude
     (T.SClassProgram [] (ls [localMonad]) (ls [localMonadInstance])
       (app (app (v "$MLF.Primitive.>>=") (lit 1)) (lam "x" (lit 2))))
   reject "unknown generated method fails closed" ["name is not in scope: notAReviewedHook"] T.NoImplicitPrelude
     (program (v "$MLF.Primitive.notAReviewedHook"))
-  reject "abstract List is not canonical list alias" ["Inference: type constructor mismatch","\"[]\"","\"List\""] T.ImplicitPrelude
+  reject "abstract List is not canonical list alias" ["Inference: type constructor mismatch","[]","List"] T.ImplicitPrelude
     (program (withMarker (T.SAnn (T.SConstructor "[]") (ann (ty "List" [ty "Int" []])))))
   let used = ["ModuleEntity"++show n | n<-[0..250::Int]] ++ ["moduleEntity"++show n | n<-[0..250::Int]]
       guarded = foldr (\name e -> T.SLam (str name) (T.Just (ann (ty name []))) e) (text "ok") used
@@ -240,7 +240,7 @@ allChecks = do
         [T.SAlternative (T.SConstructorPattern "Unit" []) (lit 42)]
   integer "user Unit is an ordinary distinct datatype" T.ImplicitPrelude
     (T.SProgram [ownUnit] (withMarker ownUnitBody)) 42
-  reject "canonical unit cannot become user Unit" ["Inference: type constructor mismatch","\"()\"","\"Unit\""] T.ImplicitPrelude
+  reject "canonical unit cannot become user Unit" ["Inference: type constructor mismatch","()","Unit"] T.ImplicitPrelude
     (T.SProgram [ownUnit] (withMarker (T.SAnn (T.SConstructor "()") (ann (ty "Unit" [])))))
   let ownTombstone = T.DataDecl "MLFLegacyUnit" [] [T.ConstructorDecl "MLFLegacyUnit" []]
       ownTombstoneBody = T.SCase (T.SAnn (T.SConstructor "MLFLegacyUnit") (ann (ty "MLFLegacyUnit" [])))

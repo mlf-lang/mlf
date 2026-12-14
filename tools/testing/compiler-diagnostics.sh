@@ -19,7 +19,7 @@ mlf_async_rejection_diagnostic() {
     opaque-task|opaque-internal-task) constructor=T.Task ;;
     opaque-handle) constructor=ProcessHandle ;;
     opaque-scope) constructor=ProcessScope ;;
-    mixed-fiber) printf '%s\n' 'Inference: type constructor mismatch: Con "String" [] versus Con "Int" []'; return ;;
+    mixed-fiber) printf 'Inference: %s:4:8: type constructor mismatch: String versus Int\n' "${2#ModuleResolution: }"; return ;;
     *) return 1 ;;
   esac
   printf '%s: name is not in scope: %s\n' "$2" "$constructor"

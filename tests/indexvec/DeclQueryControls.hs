@@ -1321,7 +1321,7 @@ mixedInference directory = do
     let (_,newWarm,_,_) = CG.checkedResult warmInferred
     check "refined groups all reuse" (Q.inferredCount newWarm == 0 && Q.reusedCount newWarm == Q.inferredCount newReport)
     let missing = "Resolution: no instance or given constraint for Dict_C Int; ambiguous uses need a type annotation"
-        mismatch = "Inference: type constructor mismatch: Con \"Int\" [] versus Con \"Bool\" []"
+        mismatch = "Inference: type constructor mismatch: Int versus Bool"
         inferredHead = directory ++ flavor ++ "/inferred/query-graph-v3/CURRENT"
     committed <- Bytes.readFile inferredHead
     forM_ [(visible,bad,mismatch),(IS.empty,inst,missing),(IS.empty,bad,missing)] $ \(mask,definition,first) -> do

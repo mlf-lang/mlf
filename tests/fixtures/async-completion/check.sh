@@ -145,7 +145,7 @@ for source in "$fixtures"/negative/*.emlf; do
   case "$name" in
     forge-*) expected='(cannot redefine|primitive type)' ;;
     wrong-kind) expected='(kind|arity)' ;;
-    generalize-allocated) expected='^Inference: cannot raise a protected type variable' ;;
+    generalize-allocated) expected='^Inference: [^:]+:([0-9]+:[0-9]+:| in [A-Za-z0-9_.]+:) cannot raise a protected type variable' ;;
     *) expected='^Inference:' ;;
   esac
   mlf_compiler_diagnostics < "$work/$label.stderr" > "$work/$label.diagnostics"

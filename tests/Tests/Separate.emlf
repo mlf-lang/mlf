@@ -163,6 +163,11 @@ matchesSlotDiagnostic slots slot body message = case S.lookup eqString slot slot
   Just path -> eqString message (path ++ ": " ++ body)
   Nothing -> False
 
+matchesPhaseSlotDiagnostic :: [] ((,) String String) -> String -> String -> String -> String -> Bool
+matchesPhaseSlotDiagnostic slots phasePrefix slot suffix message = case S.lookup eqString slot slots of
+  Just path -> eqString message (phasePrefix ++ path ++ suffix)
+  Nothing -> False
+
 -- Submit the fixture through the on-disk crate protocol. The module suite
 -- checks its in-memory loader; this suite checks the declared source slots,
 -- compiler rejection and absence of published interfaces and objects.
@@ -177,12 +182,19 @@ crateRejection (ModuleRejection name libraries source phase moduleReason) = (,) 
                       (,) "explicit reexport conflict" "Both: conflicting declarations or exports for x",
                       (,) "unknown module reexport" "cannot re-export unimported module Missing",
                       (,) "primitive type cannot be redefined" "Main: cannot redefine a primitive type: Int",
-                      (,) "ordinary Unit constructor is not builtin unit" "Inference: type constructor mismatch: Con \"Main.Foo\" [] versus Con \"()\" []",
                       (,) "recursive signature error names the source function" "recursive definition Main.loop requires an explicit closed signature",
                       (,) "cyclic reexports cannot invent a missing identity" "name is not in scope: missing",
                       (,) "unknown import selection" "name is not in scope: missing",
                       (,) "unknown hidden name" "name is not in scope: missing",
                       (,) "export list cannot name missing value" "name is not in scope: missing"]
+  let phaseSlotReasons = [(,) "ordinary Unit constructor is not builtin unit"
+                            ((,,) "Inference: " "Main" ": in main: type constructor mismatch: Main.Foo versus ()"),
+                          (,) "downstream orphan cannot leak into an import cycle"
+                            ((,,) "Resolution: " "A" ": in A.text: no instance or given constraint for A.Render Int; ambiguous uses need a type annotation"),
+                          (,) "instance not visible in imported signed definition"
+                            ((,,) "Resolution: " "Bad" ": in Bad.text: no instance or given constraint for Render.Render Int; ambiguous uses need a type annotation"),
+                          (,) "instance not visible in another instance"
+                            ((,,) "Resolution: " "Bad" ": no instance or given constraint for A.Second Int; ambiguous uses need a type annotation")]
   let slotExactReasons = [(,) "distinct imports are ambiguous" ((,) "Main" "ambiguous name x: A.x, B.x"),
                           (,) "top-level import collision requires hiding" ((,) "Main" "ambiguous name x: A.x, Main.x"),
                           (,) "cyclic private constructor remains hidden" ((,) "B" "name is not in scope: T"),
@@ -215,14 +227,16 @@ crateRejection (ModuleRejection name libraries source phase moduleReason) = (,) 
             Nothing -> False
           Nothing -> case S.lookup eqString name exactReasons of
             Just expected -> eqString message expected
-            Nothing -> case S.lookup eqString name slotExactReasons of
-              Just ((,) slot expected) -> matchesSlotDiagnostic slots slot expected message
-              Nothing -> case stripPrefix "not in scope: " moduleReason of
-                Just _ -> matchesSlotDiagnostic slots entry ("name is " ++ moduleReason) message
-                Nothing -> case phase of
-                  Resolution -> eqString message ("Resolution: " ++ moduleReason ++ "; ambiguous uses need a type annotation") || eqString message ("Resolution: " ++ moduleReason)
-                  Inference -> eqString message ("Inference: " ++ moduleReason)
-                  _ -> eqString message moduleReason
+            Nothing -> case S.lookup eqString name phaseSlotReasons of
+              Just ((,,) phasePrefix slot suffix) -> matchesPhaseSlotDiagnostic slots phasePrefix slot suffix message
+              Nothing -> case S.lookup eqString name slotExactReasons of
+                Just ((,) slot expected) -> matchesSlotDiagnostic slots slot expected message
+                Nothing -> case stripPrefix "not in scope: " moduleReason of
+                  Just _ -> matchesSlotDiagnostic slots entry ("name is " ++ moduleReason) message
+                  Nothing -> case phase of
+                    Resolution -> eqString message ("Resolution: " ++ moduleReason ++ "; ambiguous uses need a type annotation") || eqString message ("Resolution: " ++ moduleReason)
+                    Inference -> eqString message ("Inference: " ++ moduleReason)
+                    _ -> eqString message moduleReason
   case result of
     Right _ -> A.fail ("accepted invalid crate: " ++ name)
     Left message -> A.assert (matchesDiagnostic message) (name ++ ": unexpected crate diagnostic " ++ message)
