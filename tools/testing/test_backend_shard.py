@@ -268,11 +268,11 @@ class HostedBackendTests(unittest.TestCase):
         by_id = {family["id"]: family for family in families}
         order = {family["id"]: idx for idx, family in enumerate(families)}
         source = Path("tests/Tests/CompilerTests.hs").read_text()
-        block = re.search(r"backendShardFamilies :: String -> \[\] String;.*?backendsShard ::", source, re.S)
+        block = re.search(r"backendShardFamilies :: String -> (?:\[\]\s*String|\[String\]);?.*?backendsShard ::", source, re.S)
         self.assertIsNotNone(block)
         shards = {}
         for shard_num in ("1", "2", "3", "4"):
-            m = re.search(rf'eqString shard "{shard_num}"\s+then O\.words\s+"([^"]+)"', block.group(0))
+            m = re.search(rf'eqString shard "{shard_num}"\s+then\s+O\.words\s+"([^"]+)"', block.group(0))
             self.assertIsNotNone(m, f"missing shard {shard_num} in CompilerTests.hs")
             ids = m.group(1).split()
             self.assertGreater(len(ids), 0)
@@ -291,9 +291,9 @@ class HostedBackendTests(unittest.TestCase):
         families = [family for family in catalog["families"] if family["unit"] == "backends"]
         by_id = {family["id"]: family for family in families}
         source = Path("tests/Tests/CompilerTests.hs").read_text()
-        block = re.search(r"backendShardFamilies :: String -> \[\] String;.*?backendsShard ::", source, re.S)
+        block = re.search(r"backendShardFamilies :: String -> (?:\[\]\s*String|\[String\]);?.*?backendsShard ::", source, re.S)
         shards = {
-            s: re.search(rf'eqString shard "{s}"\s+then O\.words\s+"([^"]+)"', block.group(0)).group(1).split()
+            s: re.search(rf'eqString shard "{s}"\s+then\s+O\.words\s+"([^"]+)"', block.group(0)).group(1).split()
             for s in ("1", "2", "3", "4")
         }
 
