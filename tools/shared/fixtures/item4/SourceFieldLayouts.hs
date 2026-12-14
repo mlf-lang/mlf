@@ -267,7 +267,8 @@ forgeryChecks base check selected = do
 -- its SourcePlan, generated dictionary inventory and legacy lowering recipe.
 freshSourceClassChecks check selected base builtinPath savedBuiltin = do
   let body = unlines
-        ["class SourceTag a where { leading :: forall dead. a -> Int; nested :: a -> (forall unused. Int) }",
+        ["import MLF.Primitive (Int)",
+         "class SourceTag a where { leading :: forall dead. a -> Int; nested :: a -> (forall unused. Int) }",
          "instance SourceTag Int where { leading x = x; nested x = x }",
          "answer = leading (nested 42)"]
       ordinaryMethod = T.SArrow (T.STVar "a") (T.SCon "Int" [])
@@ -356,7 +357,8 @@ forgeryCase label =
 
 producerChecks check selected base builtinPath savedBuiltin = do
   let producerBody = unlines
-        ["data V = V (forall a. Int)",
+        ["import MLF.Primitive (Int)",
+         "data V = V (forall a. Int)",
          "made = V 42", "constructor = V",
          "extract v = case v of { V n -> n }",
          "extracted = extract made"]
@@ -448,7 +450,8 @@ legacyChecks check selected base builtinPath savedBuiltin = do
     (map U.prettyClass (A.crateClasses legacyIface) == [U.prettyClass legacyClass] &&
       containsLayout legacyDictionary (A.crateLoweredData legacyIface))
   let mixedBody = unlines
-        ["import Legacy", "data Local = Local (forall unused. Int)",
+        ["import MLF.Primitive (Int)",
+         "import Legacy", "data Local = Local (forall unused. Int)",
          "wrap = Local 42", "extractLocal v = case v of { Local n -> n }",
          "main = extractLocal wrap", "old = legacyValue"]
   (mixedSpec,mixedImports,mixedPrepared) <- prepare base "Mixed" "Mixed" mixedBody [legacyPath,builtinPath]

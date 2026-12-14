@@ -55,7 +55,7 @@ module Bootstrap.Standalone where {
   hasName name names = Set.member compareString name names;
 
   normalize :: PreludeMode -> SProgram -> Either String (Maybe ((,,) (Set String) SProgram (Map String String)));
-  normalize = normalizeWithProfile LegacyEmlfV1;
+  normalize = normalizeWithProfile MlfHaskellV1;
   normalizeWithProfile syntax = normalizeRoot syntax True;
   normalizeDemanded :: PreludeMode -> SProgram -> Either String (Maybe ((,,) (Set String) SProgram (Map String String)));
   normalizeDemanded = normalizeWithScope False;
@@ -72,7 +72,7 @@ module Bootstrap.Standalone where {
   };
   rewriteRootWithNames :: PreludeMode -> Modules.Names -> Modules.Interface -> SProgram -> Either String RewrittenRoot;
   rewriteRootWithNames mode names = rewriteRootWithBindings mode (Modules.resolveNames names);
-  rewriteRootWithBindings = rewriteRootForProfile LegacyEmlfV1;
+  rewriteRootWithBindings = rewriteRootForProfile MlfHaskellV1;
   rewriteRootForProfile syntax mode names env original = do {
     let {
       parts = Prelude.programParts original;
@@ -206,7 +206,7 @@ module Bootstrap.Standalone where {
          (map (\i -> (,) "" i) builtinInstances)
          M.empty
          (map (\i -> (,) "" i) localInstances));
-  normalizeWithScope = normalizeRoot LegacyEmlfV1;
+  normalizeWithScope = normalizeRoot MlfHaskellV1;
   normalizeRoot :: SourceSyntax -> Bool -> PreludeMode -> SProgram -> Either String (Maybe ((,,) (Set String) SProgram (Map String String)));
   normalizeRoot syntax wholeScope mode original = do {
     (,,) names env builtin <- Modules.standaloneBuiltinScope (programNames original);
@@ -231,12 +231,14 @@ module Bootstrap.Standalone where {
         selected = if wholeScope then builtin else demandedBuiltin builtin (Set.fromList compareString (programNames rewritten));
         symbols = Modules.renamedSymbols selected;
         values = filter (\b -> not (eqString (Dependency.symbolName symbols (Dependency.boundId b)) "mlfCallStack"))
-          (Modules.renamedBindings selected)
+          (Modules.renamedBindings selected);
+        bindings = Dependency.BoundValues symbols values
       };
-      bound <- Surface.bindResolved (Dependency.BoundValues symbols values) expression;
+      bound <- Surface.bindResolved bindings expression;
+      builtinInstances <- mapM (Surface.closeResolvedInstance (Surface.helperScope bindings))
+        (Modules.resolvedInstances selected);
       let {
-        allClasses = append (Modules.renamedClasses selected) cs;
-        builtinInstances = Modules.renamedInstances selected
+        allClasses = append (Modules.renamedClasses selected) cs
       };
       simplifiedIns <- simplifyPreparedInstances allClasses builtinInstances ins;
       Right (Just ((,,) (Set.fromList compareString (map Modules.className (Modules.renamedClasses selected)))
@@ -294,8 +296,8 @@ module Bootstrap.Standalone where {
     Nothing -> unchanged name;
     Just renamed -> changed renamed
   };
-  facadeName scope name = let {
-    prefix = if mlfScope scope then "MLF.Primitive." else "Prelude.";
+  facadeName _ name = let {
+    prefix = "MLF.Primitive.";
     width = stringLength prefix
   } in if Lexer.textStartsAt name 0 prefix
     then stringSlice name width (stringLength name - width) else name;

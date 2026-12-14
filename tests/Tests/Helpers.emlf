@@ -270,9 +270,13 @@ showKindArgument k = "(" ++ showKindDerived k ++ ")"
 
 -- Layout changes physical source positions. Keep call-site labels, owners,
 -- wrappers and every syntax field; erase only filenames and coordinates.
+layoutSpan :: SourceSpan -> SourceSpan
+layoutSpan (SourceSpan package owner _ _ _ _ _) = SourceSpan package owner "" 0 0 0 0
+layoutInfixItem :: SInfixItem -> SInfixItem
+layoutInfixItem (SInfixItem op isCon span) = SInfixItem op isCon (case span of { Nothing -> Nothing; Just s -> Just (layoutSpan s) })
 layoutExpr :: SExpr -> SExpr
 layoutExpr expression = case expression of
- SCallSite label (SourceSpan package owner _ _ _ _ _) body -> SCallSite label (SourceSpan package owner "" 0 0 0 0) (layoutExpr body)
+ SCallSite label span body -> SCallSite label (layoutSpan span) (layoutExpr body)
  SSourceDefinition body -> SSourceDefinition (layoutExpr body)
  SLam name annotation body -> SLam name annotation (layoutExpr body)
  SApp function argument -> SApp (layoutExpr function) (layoutExpr argument)
@@ -285,6 +289,14 @@ layoutExpr expression = case expression of
  SLetRec bindings body -> SLetRec (S.map layoutBinding bindings) (layoutExpr body)
  SChecked ty body -> SChecked ty (layoutExpr body)
  SSharedBind pattern action continuation binding failure -> SSharedBind pattern (layoutExpr action) (layoutExpr continuation) (layoutExpr binding) (layoutExpr failure)
+ SGuard condition branch fallback -> SGuard (layoutExpr condition) (layoutExpr branch) (layoutExpr fallback)
+ SInfixChain first items -> SInfixChain (layoutExpr first) (S.map (\((,) item rhs) -> (,) (layoutInfixItem item) (layoutExpr rhs)) items)
+ SLeftSection lhs item -> SLeftSection (layoutExpr lhs) (layoutInfixItem item)
+ SRightSection item rhs -> SRightSection (layoutInfixItem item) (layoutExpr rhs)
+ SUnaryNeg inner -> SUnaryNeg (layoutExpr inner)
+ SFixityScope fixities body -> SFixityScope fixities (layoutExpr body)
+ SRecordConstruct ctor fields -> SRecordConstruct ctor (S.map (\((,) name val) -> (,) name (layoutExpr val)) fields)
+ SRecordUpdate base fields -> SRecordUpdate (layoutExpr base) (S.map (\((,) name val) -> (,) name (layoutExpr val)) fields)
  _ -> expression
 layoutBinding :: (,,) String RecursiveMode SExpr -> (,,) String RecursiveMode SExpr
 layoutBinding ((,,) name mode body) = (,,) name mode (layoutExpr body)

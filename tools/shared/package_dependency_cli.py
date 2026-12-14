@@ -1100,7 +1100,7 @@ def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, runn
         'data Ring = Cell Int Ring\n'
         'next x = case x of { Cell _ t -> t }\n'
         'hd x = case x of { Cell n _ -> n }\n'
-        'ring = let rec { a : Ring; a = Cell 71234 b; b : Ring; b = Cell 81234 a } in a\n'
+        'ring = let { a :: Ring; a = Cell 71234 b; b :: Ring; b = Cell 81234 a } in a\n'
         'value = hd (next ring)\n'
         'publicValue = value\n'
         'pick x y = if eqInt value 81234 then x else y\n')

@@ -92,8 +92,10 @@ mlfPreparedScriptChecks = do
     (mlf "f x | otherwise = x\nf 42\n") 42 True True
   checkScript "mlf-no-prelude-used" T.ImplicitPrelude
     (mlf "main = 42\n") 42 False False
-  checkScript "legacy-primitive-script" T.ImplicitPrelude
-    "main = 20 + 22\n" 42 False False
+  checkScript "default-mlf-primitive-script" T.ImplicitPrelude
+    "main = 20 + 22\n" 42 True True
+  checkReject "retired-legacy-header" T.ImplicitPrelude
+    "-- mlf:syntax legacy-emlf-v1\nmain = 20 + 22\n" T.Parsing
   checkReject "mlf-redefine-false" T.ImplicitPrelude
     (mlf "data Bit = False | True\nmain = 0\n") T.ModuleResolution
   checkReject "mlf-unbound-var" T.ImplicitPrelude

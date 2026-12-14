@@ -72,12 +72,13 @@ class SourcePrologueTests(unittest.TestCase):
             ('M.hs', MARKER + APPROVED + BODY, 'shared-haskell-v1'),
             ('M.emlf', '{- {- nested -} -}\n' + mlf + BODY, 'mlf-haskell-v1'),
             ('M.emlf', APPROVED + MARKER + BODY, 'shared-haskell-v1'),
-            ('M.emlf', '{- ' + mlf + '-}\n' + BODY, 'legacy-emlf-v1'),
-            ('M.emlf', 'text = "' + mlf.rstrip() + '"', 'legacy-emlf-v1'),
+            ('M.emlf', '{- ' + mlf + '-}\n' + BODY, 'mlf-haskell-v1'),
+            ('M.emlf', 'text = "' + mlf.rstrip() + '"', 'mlf-haskell-v1'),
         ]:
             with self.subTest(path=path, source=source):
                 self.assertEqual(NATIVE.source_profile(path, source.encode()), profile)
         for path, source in [('M.hs', mlf + BODY), ('M.hs', BODY), ('M.emlf', mlf + MARKER + BODY),
+                             ('M.emlf', '-- mlf:syntax legacy-emlf-v1\n' + BODY),
                              ('M.hs', MARKER + BODY), ('M.hs', MARKER + APPROVED * 2 + BODY),
                              ('M.emlf', mlf + '{-# LANGUAGE Unsupported #-}\n' + BODY),
                              ('M.emlf', '-- mlf:syntax internal-metadata-v2\n' + BODY),
@@ -91,15 +92,16 @@ class SourcePrologueTests(unittest.TestCase):
         body = b'module M where {}\n'
         pragmas = APPROVED.encode()
         for name, source, expected in [
-            ('M.emlf', b'-- ordinary\r' + new + body, 'legacy-emlf-v1'),
+            ('M.emlf', b'-- ordinary\r' + new + body, 'mlf-haskell-v1'),
             ('M.hs', b'-- ordinary\r' + shared + pragmas + body, 'requires a shared'),
-            ('M.emlf', b'--\x1cmlf:syntax mlf-haskell-v1\n' + body, 'legacy-emlf-v1'),
+            ('M.emlf', b'--\x1cmlf:syntax mlf-haskell-v1\n' + body, 'mlf-haskell-v1'),
             ('M.emlf', body + new, 'occur in the prologue'),
-            ('M.emlf', body + b'{- outer {- ' + new + b'-} -}', 'legacy-emlf-v1'),
+            ('M.emlf', body + b'{- outer {- ' + new + b'-} -}', 'mlf-haskell-v1'),
             ('M.emlf', new + body + b'x = "\\"-- mlf:syntax late"', 'mlf-haskell-v1'),
             ('M.emlf', new + body + b'x = "gap\\\n\\\" -- mlf:syntax late', 'occur in the prologue'),
             ('M.emlf', new + body + b'-- mlf:syntax legacy-emlf-v1', 'occur in the prologue'),
-            ('M.emlf', body + b'-- mlf:syntax legacy-emlf-v1', 'legacy-emlf-v1'),
+            ('M.emlf', body + b'-- mlf:syntax legacy-emlf-v1', 'occur in the prologue'),
+            ('M.emlf', b'-- mlf:syntax legacy-emlf-v1\n' + body, 'retired'),
             ('M.hs', shared + pragmas + body + new, 'occur in the prologue'),
         ]:
             with self.subTest(name=name, source=source), tempfile.TemporaryDirectory() as tmp:
@@ -122,8 +124,8 @@ class SourcePrologueTests(unittest.TestCase):
             self.assertEqual(NATIVE.read_crate_source(path, digest), ('Real.Name', 'mlf-haskell-v1'))
             qualified = b'module Real {- trivia -} . Name where {}'
             path.write_bytes(qualified)
-            self.assertEqual(NATIVE.read_crate_source(path, hashlib.sha256(qualified).hexdigest()),
-                             ('Real.Name', 'legacy-emlf-v1'))
+            with self.assertRaisesRegex(ValueError, 'qualified names must not contain whitespace'):
+                NATIVE.read_crate_source(path, hashlib.sha256(qualified).hexdigest())
             path.write_bytes(marker + qualified)
             with self.assertRaisesRegex(ValueError, 'qualified names must not contain whitespace'):
                 NATIVE.read_crate_source(path, hashlib.sha256(path.read_bytes()).hexdigest())
@@ -139,13 +141,11 @@ class SourcePrologueTests(unittest.TestCase):
 
     def test_module_segments_use_the_compiler_unicode_and_reserved_words(self):
         for profile, name, valid in [
-            ('legacy-emlf-v1', 'ǅ', True), ('legacy-emlf-v1', 'ǅǆ.P½', True),
-            ('legacy-emlf-v1', 'Ⅰ', False), ('legacy-emlf-v1', 'AⅠ', True),
-            ('legacy-emlf-v1', 'A\u0301', False), ('mlf-haskell-v1', 'ǅ', False),
-            ('shared-haskell-v1', 'Aǅ', False), ('legacy-emlf-v1', 'True', False),
+            ('mlf-haskell-v1', 'ǅ', False), ('mlf-haskell-v1', 'A\u0301', False),
+            ('shared-haskell-v1', 'Aǅ', False),
             ('shared-haskell-v1', 'A.False.B', False), ('mlf-haskell-v1', 'False', False),
-            ('mlf-haskell-v1', 'Mk.Unit', False), ('shared-haskell-v1', 'Unit', True),
-            ('legacy-emlf-v1', 'Unit', True), ('mlf-haskell-v1', "True'.False_1", True),
+            ('mlf-haskell-v1', 'True', False), ('mlf-haskell-v1', 'Mk.Unit', True),
+            ('shared-haskell-v1', 'Unit', True), ('mlf-haskell-v1', "True'.False_1", True),
         ]:
             with self.subTest(profile=profile, name=name), tempfile.TemporaryDirectory() as directory:
                 shared = profile == 'shared-haskell-v1'

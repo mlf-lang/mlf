@@ -134,8 +134,8 @@ module MLF.Tests.SharedFrontend where {
       _ -> False
     };
   legacyScope =
-    case P.parseExpr "legacy.hs" "let x = 1 in let x = x + 1 in x" of {
-      Right (SLet _ (SIntLit 1) (SLet _ _ _)) -> True;
+    case P.parseExpr "mlf.emlf" "let x = 1 in let x = x + 1 in x" of {
+      Right (SLet _ (SIntLit 1) (SLetRec _ _)) -> True;
       _ -> False
     };
   mixedGraph =
@@ -477,9 +477,9 @@ module MLF.Tests.SharedFrontend where {
   recursiveDictionaryScopeControl :: IO ();
   recursiveDictionaryScopeControl = do {
     original <- recursiveAccepted "generated recursive dictionary target"
-      ("class Inspect a where { inspect : a -> Bool }; " ++
-       "instance Inspect Int where { inspect = \\x -> true }; " ++
-       "let rec { f x = if inspect x then true else f x } in f 0") recursiveBool;
+      ("class Inspect a where { inspect :: a -> Bool }; " ++
+       "instance Inspect Int where { inspect = \\x -> True }; " ++
+       "let { f x = if inspect x then True else f x } in f 0") recursiveBool;
     let { parameters = generatedDictionaryParameters original };
     check "dictionary scope mutation has a generated parameter" (not (null parameters));
     let { malformed = removeDictionaryAbstractions parameters original };
@@ -511,101 +511,101 @@ module MLF.Tests.SharedFrontend where {
   qualifiedRecursiveChecks :: IO ();
   qualifiedRecursiveChecks = do {
     let {
-      inspectClass = "class Inspect a where { inspect : a -> Bool }; ";
-      inspectInt = "instance Inspect Int where { inspect = \\x -> true }; ";
+      inspectClass = "class Inspect a where { inspect :: a -> Bool }; ";
+      inspectInt = "instance Inspect Int where { inspect = \\x -> True }; ";
       inspectBool = "instance Inspect Bool where { inspect = \\x -> x }; ";
       inspectInstances = inspectClass ++ inspectInt ++ inspectBool;
-      strongClass = "class Inspect a => Strong a where { strong : a -> Bool }; ";
+      strongClass = "class Inspect a => Strong a where { strong :: a -> Bool }; ";
       strongInstances = inspectInstances ++ strongClass ++
-        "instance Strong Int where { strong = \\x -> true }; " ++
+        "instance Strong Int where { strong = \\x -> True }; " ++
         "instance Strong Bool where { strong = \\x -> x }; "
     };
     recursiveAccepted "unsigned recursive class interface generalized"
       (inspectInstances ++
-       "let rec { f x = if true then inspect x else f x } in let b = f 0 in f true")
+       "let { f x = if True then inspect x else f x } in let b = f 0 in f True")
       recursiveBool;
     recursiveAccepted "mutual unsigned class interfaces generalized"
       (inspectInstances ++
-       "let rec { f x = if inspect x then true else g x; g y = f y } in let b = f 0 in g true")
+       "let { f x = if inspect x then True else g x; g y = f y } in let b = f 0 in g True")
       recursiveBool;
     recursiveAccepted "recursive qualified function passed as first class argument"
       (inspectInstances ++
-       "let rec { f x = if inspect x then true else (\\h -> h x) f } in let b = f 0 in f true")
+       "let { f x = if inspect x then True else (\\h -> h x) f } in let b = f 0 in f True")
       recursiveBool;
     recursiveAccepted "recursive multiparameter demands retain argument order"
-      ("class C a b where { compareC : a -> b -> Bool }; " ++
+      ("class C a b where { compareC :: a -> b -> Bool }; " ++
        "instance C Int Bool where { compareC = \\x y -> y }; " ++
        "instance C Bool Int where { compareC = \\x y -> x }; " ++
-       "let rec { f x y = if compareC x y then compareC y x else f x y } in let b = f 0 true in f false 1")
+       "let { f x y = if compareC x y then compareC y x else f x y } in let b = f 0 True in f False 1")
       recursiveBool;
     recursiveAccepted "recursive higher kind dictionary slot varies constructor"
       ("data Box a = Box a; data Wrap a = Wrap a; " ++
-       "class InspectF (f : * -> *) where { inspectF : forall a. f a -> Bool }; " ++
-       "instance InspectF Box where { inspectF = \\x -> true }; " ++
-       "instance InspectF Wrap where { inspectF = \\x -> false }; " ++
-       "let rec { visit x = if inspectF x then true else visit x } in let b = visit (Box 0) in visit (Wrap true)")
+       "class InspectF (f :: * -> *) where { inspectF :: forall a. f a -> Bool }; " ++
+       "instance InspectF Box where { inspectF = \\x -> True }; " ++
+       "instance InspectF Wrap where { inspectF = \\x -> False }; " ++
+       "let { visit x = if inspectF x then True else visit x } in let b = visit (Box 0) in visit (Wrap True)")
       recursiveBool;
     recursiveAccepted "recursive same class demands keep distinct arguments"
       (inspectInstances ++
-       "let rec { f x y = if inspect x then inspect y else f x y } in let b = f 0 true in f false 1")
+       "let { f x y = if inspect x then inspect y else f x y } in let b = f 0 True in f False 1")
       recursiveBool;
     recursiveAccepted "recursive class planner retains no leaf demand cycle"
-      (inspectClass ++ "let rec { f x = g x; g x = f x } in true")
+      (inspectClass ++ "let { f x = g x; g x = f x } in True")
       recursiveBool;
     recursiveAccepted "recursive unused lexical let does not export peer demand"
       (inspectClass ++
-       "let rec { f x = if inspect x then true else g x; g y = let k = f in true } in g 0")
+       "let { f x = if inspect x then True else g x; g y = let k = f in True } in g 0")
       recursiveBool;
     recursiveAccepted "recursive captured predicate preserves independent argument generalization"
       (inspectInstances ++
-       "let choose = \\y -> let rec { f x = if inspect y then true else f x } in let b = f 0 in f true in let b = choose 0 in choose true")
+       "let choose = \\y -> let { f x = if inspect y then True else f x } in let b = f 0 in f True in let b = choose 0 in choose True")
       recursiveBool;
     recursiveAccepted "nested recursive class demand feeds outer recursion"
       (inspectInstances ++
-       "let rec { f n = let rec { h x = if inspect x then f 0 else h x } in if h true then h 0 else f n } in f 1")
+       "let { f n = let { h x = if inspect x then f 0 else h x } in if h True then h 0 else f n } in f 1")
       recursiveBool;
     let {
       genericBox = inspectClass ++ "data Box a = Box a; " ++
-        "instance Inspect (Box a) where { inspect = \\x -> true }; ";
+        "instance Inspect (Box a) where { inspect = \\x -> True }; ";
       boxRecursion =
-        "let rec { f (Box x) = if inspect (Box x) then true else f (Box x) } in "
+        "let { f (Box x) = if inspect (Box x) then True else f (Box x) } in "
     };
     recursiveAccepted "recursive generic instance retains polymorphic Box export"
       (genericBox ++ boxRecursion ++ "f")
       (XForall (XTyVar 0) XBot
         (XArrow (XCon "Box" ((:) (XVar (XTyVar 0)) [])) recursiveBool));
     recursiveAccepted "recursive generic instance accepts Box Int and Box Bool"
-      (genericBox ++ boxRecursion ++ "let b = f (Box 0) in f (Box true)")
+      (genericBox ++ boxRecursion ++ "let b = f (Box 0) in f (Box True)")
       recursiveBool;
     recursiveAccepted "mixed signed unsigned qualified recursion"
       (inspectInstances ++
-       "let rec { f : forall a. Inspect a => a -> Bool; f x = if inspect x then true else g x; g y = f y } in let b = f 0 in g true")
+       "let { f :: forall a. Inspect a => a -> Bool; f x = if inspect x then True else g x; g y = f y } in let b = f 0 in g True")
       recursiveBool;
     recursiveAccepted "mixed qualified recursion uses superclass given"
       (strongInstances ++
-       "let rec { f : forall a. Strong a => a -> Bool; f x = if inspect x then g x else strong x; g y = f y } in let b = f 0 in g true")
+       "let { f :: forall a. Strong a => a -> Bool; f x = if inspect x then g x else strong x; g y = f y } in let b = f 0 in g True")
       recursiveBool;
     recursiveAccepted "unsigned recursion preserves captured superclass given"
       (inspectClass ++ strongClass ++
-       "let outer : forall a. Strong a => a -> Bool = \\y -> let rec { f x = if inspect y then true else f x } in f 0 in true")
+       "let { outer :: forall a. Strong a => a -> Bool; outer = \\y -> let { f x = if inspect y then True else f x } in f 0 } in True")
       recursiveBool;
     recursiveAccepted "mutual recursive demands preserve superclass and subclass"
       (strongInstances ++
-       "let rec { f x = if strong x then true else g x; g y = if inspect y then true else f y } in let b = f 0 in g true")
+       "let { f x = if strong x then True else g x; g y = if inspect y then True else f y } in let b = f 0 in g True")
       recursiveBool;
     recursiveResolutionRejected "recursive ambiguity never defaults to sole instance"
       (inspectClass ++ inspectInt ++
-       "let rec { f x = if inspect x then true else f x } in f");
+       "let { f x = if inspect x then True else f x } in f");
     recursiveResolutionRejected "recursive class demand rejects missing concrete instance"
       (inspectClass ++ inspectInt ++
-       "let rec { f x = if inspect x then true else f x } in f true");
+       "let { f x = if inspect x then True else f x } in f True");
     recursiveResolutionRejected "unsigned peer cannot invent a signed given"
       (inspectClass ++
-       "let rec { f : forall a. a -> Bool; f x = g x; g y = if inspect y then true else f y } in true");
+       "let { f :: forall a. a -> Bool; f x = g x; g y = if inspect y then True else f y } in True");
     recursiveResolutionRejected "recursive output ambiguity never picks sole instance"
-      ("class Convert a b where { convert : a -> b }; " ++
-       "instance Convert Int Bool where { convert = \\x -> true }; " ++
-       "let rec { f x = if true then convert x else f x } in f 0");
+      ("class Convert a b where { convert :: a -> b }; " ++
+       "instance Convert Int Bool where { convert = \\x -> True }; " ++
+       "let { f x = if True then convert x else f x } in f 0");
     putStrLn "shared frontend: qualified recursive inference checks passed"
   };
   -- Declaration provenance and declared-field schemes are independent repairs.
@@ -624,9 +624,9 @@ module MLF.Tests.SharedFrontend where {
   frontendRepairProvenanceChecks :: IO ();
   frontendRepairProvenanceChecks = do {
     declaration <- recursiveRight "parse declaration provenance"
-      (P.parseExpr "FrontendRepair.emlf" "let id : forall a. a -> a = \\x -> x in id");
+      (P.parseExpr "FrontendRepair.emlf" "let { id :: forall a. a -> a; id = \\x -> x } in id");
     annotation <- recursiveRight "parse expression annotation provenance"
-      (P.parseExpr "FrontendRepair.emlf" "let id = ((\\x -> x) : forall a. a -> a) in id");
+      (P.parseExpr "FrontendRepair.emlf" "let id = ((\\x -> x) :: forall a. a -> a) in id");
     check "declaration parser retains SSignature"
       (case declaration of { SLet _ (SSignature _ _) _ -> True; _ -> False });
     check "expression parser retains SAnn"
@@ -648,8 +648,9 @@ module MLF.Tests.SharedFrontend where {
         (SLam "x" (Just (SAnnotation [] (STVar variable)))
           (SAnn (SVar "x") (SAnnotation [] (STVar variable))))
     };
-    rhs <- recursiveRight "parse separate rank two body"
-      (P.parseExpr "FrontendRepair.emlf" "\\g -> let n = g 1 in g true");
+    let {
+      rhs = SLam "g" Nothing (SLet "n" (SApp (SVar "g") (SIntLit 1)) (SApp (SVar "g") (SBoolLit True)))
+    };
     declared <- recursiveRight "extract declaration signature"
       (Inference.extractLoweredDeclarations
         (SLet "use" (SSignature rhs signature) (SConstructor "()")));
@@ -704,36 +705,36 @@ module MLF.Tests.SharedFrontend where {
   frontendTransparentLetChecks :: IO ();
   frontendTransparentLetChecks = do {
     let {
-      declared = "let use : (forall a. a -> a) -> Bool = let marker = true in \\g -> let n = g 1 in g true in use (\\x -> x)";
-      dummy = "class Dummy a where { dummy : a -> Bool }; "
+      declared = "let { use :: (forall a. a -> a) -> Bool; use = let marker = True in \\g -> let n = g 1 in g True } in use (\\x -> x)";
+      dummy = "class Dummy a where { dummy :: a -> Bool }; "
     };
     recursiveAccepted "checked signature crosses transparent let" declared recursiveBool;
     recursiveAccepted "checked signature crosses transparent let with unused class"
       (dummy ++ declared) recursiveBool;
     recursiveAccepted "checked transparent let retains ordinary rhs generalization"
-      "let use : (forall a. a -> a) -> Bool = let id = \\x -> x in let n = id 1 in \\g -> let b = id true in let m = g 1 in g true in use (\\x -> x)"
+      "let { use :: (forall a. a -> a) -> Bool; use = let id = \\x -> x in let n = id 1 in \\g -> let b = id True in let m = g 1 in g True } in use (\\x -> x)"
       recursiveBool;
     recursiveRejected "checked transparent let does not generalize captured environment"
-      "\\y -> let use : (forall a. a -> a) -> Bool = let n : Int = y in \\g -> (y :: Bool) in use (\\x -> x)"
+      "\\y -> let { use :: (forall a. a -> a) -> Bool; use = let { n :: Int; n = y } in \\g -> (y :: Bool) } in use (\\x -> x)"
       "type constructor mismatch";
     recursiveRejected "checked transparent let preserves expected skolem"
-      "let use : forall p. (forall a. a -> a) -> p = let marker = true in \\g -> true in use"
+      "let { use :: forall p. (forall a. a -> a) -> p; use = let marker = True in \\g -> True } in use"
       "type constructor mismatch";
     recursiveRejected "checked transparent let preserves explicit lambda annotation"
-      "let use : (forall a. a -> a) -> Bool = let marker = true in \\(g :: Int -> Int) -> g true in use"
+      "let { use :: (forall a. a -> a) -> Bool; use = let marker = True in \\(g :: Int -> Int) -> g True } in use"
       "type constructor mismatch";
     recursiveRejected "transparent let expression annotation remains a coercion"
-      "let use = ((let marker = true in \\g -> let n = g 1 in g true) :: (forall a. a -> a) -> Bool) in use (\\x -> x)"
+      "let use = ((let marker = True in \\g -> let n = g 1 in g True) :: (forall a. a -> a) -> Bool) in use (\\x -> x)"
       "type constructor mismatch"
   };
   frontendRepairSignatureChecks :: IO ();
   frontendRepairSignatureChecks = do {
     frontendTransparentLetChecks;
     let {
-      dummy = "class Dummy a where { dummy : a -> Bool }; ";
-      declaration = "let use : (forall a. a -> a) -> Bool = \\g -> let n = g 1 in g true in use (\\x -> x)";
-      annotation = "let use = ((\\g -> let n = g 1 in g true) : (forall a. a -> a) -> Bool) in use (\\x -> x)";
-      invalid = "let id : forall a. a -> a = \\x -> 1 in id true";
+      dummy = "class Dummy a where { dummy :: a -> Bool }; ";
+      declaration = "let { use :: (forall a. a -> a) -> Bool; use = \\g -> let n = g 1 in g True } in use (\\x -> x)";
+      annotation = "let use = ((\\g -> let n = g 1 in g True) :: (forall a. a -> a) -> Bool) in use (\\x -> x)";
+      invalid = "let { id :: forall a. a -> a; id = \\x -> 1 } in id True";
       sharedDeclaration = "use :: (forall a. a -> a) -> Bool\nuse g = let { n = g 1 } in g True\nmain = use (\\x -> x)";
       sharedLocal = "main = let { use :: (forall a. a -> a) -> Bool; use g = let { n = g 1 } in g True } in use (\\x -> x)";
       sharedAnnotation = "main = let { use = ((\\g -> let { n = g 1 } in g True) :: (forall a. a -> a) -> Bool) } in use (\\x -> x)"
@@ -745,21 +746,21 @@ module MLF.Tests.SharedFrontend where {
     recursiveRejected "invalid universal declaration without classes" invalid "type constructor mismatch";
     recursiveRejected "invalid universal declaration with unused class" (dummy ++ invalid) "type constructor mismatch";
     recursiveAccepted "declaration signature scopes parameter type variable"
-      "let f : forall a. a -> a = \\(x :: a) -> x in f" recursiveIdentity;
+      "let { f :: forall a. a -> a; f = \\(x :: a) -> x } in f" recursiveIdentity;
     recursiveAccepted "declaration signature scopes parameter type variable with unused class"
-      (dummy ++ "let f : forall a. a -> a = \\(x :: a) -> x in f") recursiveIdentity;
+      (dummy ++ "let { f :: forall a. a -> a; f = \\(x :: a) -> x } in f") recursiveIdentity;
     recursiveAccepted "recursive declaration signature scopes parameter type variable"
-      "let rec { f : forall a. a -> a; f = \\(x :: a) -> x } in f" recursiveIdentity;
+      "let { f :: forall a. a -> a; f = \\(x :: a) -> x } in f" recursiveIdentity;
     recursiveAccepted "recursive declaration signature scopes parameter type variable with unused class"
-      (dummy ++ "let rec { f : forall a. a -> a; f = \\(x :: a) -> x } in f") recursiveIdentity;
+      (dummy ++ "let { f :: forall a. a -> a; f = \\(x :: a) -> x } in f") recursiveIdentity;
     recursiveAccepted "qualified expression annotation retains dictionary arity"
-      "class C a where { method : a -> Int }; instance C Int where { method x = x }; let f = ((\\x -> method x) : forall a. C a => a -> Int) in f 1"
+      "class C a where { method :: a -> Int }; instance C Int where { method x = x }; let f = ((\\x -> method x) :: forall a. C a => a -> Int) in f 1"
       recursiveInt;
     recursiveAccepted "raw do declaration preserves rank two checking"
-      "do { let use : (forall a. a -> a) -> Bool = \\g -> let n = g 1 in g true; use (\\x -> x) }"
+      "do { let { use :: (forall a. a -> a) -> Bool; use = \\g -> let n = g 1 in g True }; use (\\x -> x) }"
       recursiveBool;
     recursiveRejected "raw do expression annotation preserves inference"
-      "do { let use = ((\\g -> let n = g 1 in g true) : (forall a. a -> a) -> Bool); use (\\x -> x) }"
+      "do { let use = ((\\g -> let n = g 1 in g True) :: (forall a. a -> a) -> Bool); use (\\x -> x) }"
       "type constructor mismatch";
     recursiveAccepted "shared top declaration preserves rank two checking"
       (source sharedDeclaration) recursiveBool;
@@ -769,7 +770,7 @@ module MLF.Tests.SharedFrontend where {
       (source sharedAnnotation) "type constructor mismatch";
     recursiveModulesAccepted "cross module declaration preserves rank two checking"
       (M.singleton "Use" ((,) "Use.emlf"
-        "module Use where\nuse : (forall a. a -> a) -> Bool\nuse g = let n = g 1 in g true\n"))
+        "module Use where\nuse :: (forall a. a -> a) -> Bool\nuse g = let n = g 1 in g True\n"))
       "module Main where\nimport Use\nmain = use (\\x -> x)\n" recursiveBool;
     recursiveModulesAccepted "shared cross module declaration preserves rank two checking"
       (M.singleton "Use" ((,) "Use.hs" (prologue ++
@@ -791,53 +792,53 @@ module MLF.Tests.SharedFrontend where {
       (poly ++ "\\p -> case p of { Poly g -> g 1 }")
       (XArrow polyType recursiveInt);
     recursiveAccepted "declared forall field independent Int and Bool instances"
-      (poly ++ "\\p -> case p of { Poly g -> let n = g 1 in g true }")
+      (poly ++ "\\p -> case p of { Poly g -> let n = g 1 in g True }")
       (XArrow polyType recursiveBool);
     recursiveAccepted "declared forall field captured by mutual recursion"
-      (poly ++ "\\p -> case p of { Poly g -> let rec { f n = if eqInt n 0 then g true else h (g n); h n = f n } in f 1 }")
+      (poly ++ "\\p -> case p of { Poly g -> let { f n = if eqInt n 0 then g True else h (g n); h n = f n } in f 1 }")
       (XArrow polyType recursiveBool);
     recursiveAccepted "declared forall field preserves captured result parameter"
-      "data H a = H (forall b. b -> a); \\x -> case H (\\z -> x) of { H f -> let n = f 1 in f true }"
+      "data H a = H (forall b. b -> a); \\x -> case H (\\z -> x) of { H f -> let n = f 1 in f True }"
       recursiveIdentity;
     recursiveRejected "declared forall field cannot generalize captured result parameter"
-      "data H a = H (forall b. b -> a); \\x -> case H (\\z -> x) of { H f -> let n : Int = f 1 in (f true :: Bool) }"
+      "data H a = H (forall b. b -> a); \\x -> case H (\\z -> x) of { H f -> let { n :: Int; n = f 1 } in (f True :: Bool) }"
       "type constructor mismatch";
     recursiveAccepted "declared forall field shadows datatype parameter"
-      "data Shadow a = Shadow (forall a. a -> a); \\p -> case p of { Shadow f -> let n = f 1 in f true }"
+      "data Shadow a = Shadow (forall a. a -> a); \\p -> case p of { Shadow f -> let n = f 1 in f True }"
       (XForall (XTyVar 0) XBot
         (XArrow (XCon "Shadow" ((:) (XVar (XTyVar 0)) [])) recursiveBool));
     recursiveAccepted "declared forall fields retain independent schemes"
-      "data P = P (forall a. a -> a) (forall a. a -> a); \\p -> case p of { P f g -> let n = f 1 in let b = g true in let m = g 2 in f false }"
+      "data P = P (forall a. a -> a) (forall a. a -> a); \\p -> case p of { P f g -> let n = f 1 in let b = g True in let m = g 2 in f False }"
       (XArrow (XCon "P" []) recursiveBool);
     recursiveAccepted "declared forall field nested pattern extraction"
-      "data P = P (forall a. a -> a); data Outer = Outer P; \\o -> case o of { Outer (P f) -> let n = f 1 in f true }"
+      "data P = P (forall a. a -> a); data Outer = Outer P; \\o -> case o of { Outer (P f) -> let n = f 1 in f True }"
       (XArrow (XCon "Outer" []) recursiveBool);
     recursiveAccepted "declared forall field term shadowing retains lexical scope"
-      "data P = P (forall a. a -> a); \\p -> case p of { P f -> let f = \\x -> 1 in f true }"
+      "data P = P (forall a. a -> a); \\p -> case p of { P f -> let f = \\x -> 1 in f True }"
       (XArrow (XCon "P" []) recursiveInt);
     recursiveAccepted "declared forall field preserves nested rank"
-      "data P = P (forall t. (forall a. a -> a) -> t -> t); \\p -> case p of { P f -> let n = f (\\x -> x) 1 in f (\\x -> x) true }"
+      "data P = P (forall t. (forall a. a -> a) -> t -> t); \\p -> case p of { P f -> let n = f (\\x -> x) 1 in f (\\x -> x) True }"
       (XArrow (XCon "P" []) recursiveBool);
     recursiveAccepted "ordinary field preserves existing nested rank"
       "data Use = Use ((forall a. a -> a) -> Bool); \\v -> case v of { Use k -> k (\\x -> x) }"
       (XArrow (XCon "Use" []) recursiveBool);
     recursiveAccepted "declared forall field independently instantiates higher kinds"
       (maybe ++ list ++
-       "data HK = HK (forall (f : * -> *) a. f a -> f a); \\v -> case v of { HK k -> let n = k (Just 1) in k (Cons true Nil) }")
+       "data HK = HK (forall (f :: * -> *) a. f a -> f a); \\v -> case v of { HK k -> let n = k (Just 1) in k (Cons True Nil) }")
       (XArrow (XCon "HK" []) (XCon "List" ((:) recursiveBool [])));
     recursiveAccepted "declared forall field preserves captured higher kind"
       (maybe ++
-       "data Wrap (f : * -> *) = Wrap (forall a. f a -> f a); \\v -> case v of { Wrap k -> let n = k (Just 1) in k (Just true) }")
+       "data Wrap (f :: * -> *) = Wrap (forall a. f a -> f a); \\v -> case v of { Wrap k -> let n = k (Just 1) in k (Just True) }")
       (XArrow (XCon "Wrap" ((:) (XCon "Maybe" []) [])) maybeBool);
     recursiveRejected "declared forall field cannot generalize captured higher kind"
       (maybe ++ list ++
-       "data Wrap (f : * -> *) = Wrap (forall a. f a -> f a); \\v -> case v of { Wrap k -> let n = k (Just 1) in k (Cons true Nil) }")
+       "data Wrap (f :: * -> *) = Wrap (forall a. f a -> f a); \\v -> case v of { Wrap k -> let n = k (Just 1) in k (Cons True Nil) }")
       "type constructor mismatch";
     recursiveRejected "ordinary unknown field remains monomorphic"
-      "data Box a = Box a; case Box (\\x -> x) of { Box f -> let n = f 1 in f true }"
+      "data Box a = Box a; case Box (\\x -> x) of { Box f -> let n = f 1 in f True }"
       "type constructor mismatch";
     recursiveAccepted "scrutinee annotated polymorphic datatype argument"
-      "data Box a = Box a; case (Box (\\x -> x) :: Box (forall a. a -> a)) of { Box f -> let n = f 1 in f true }"
+      "data Box a = Box a; case (Box (\\x -> x) :: Box (forall a. a -> a)) of { Box f -> let n = f 1 in f True }"
       recursiveBool;
     recursiveRejected "declared universal field still checks constructor argument"
       "data P = P (forall a. a -> a); P (\\x -> 1)"
@@ -859,10 +860,10 @@ module MLF.Tests.SharedFrontend where {
       boxType = \field -> XCon "Box" ((:) field []);
       boxIdentity = boxType recursiveIdentity;
       boxToBool = XArrow boxIdentity recursiveBool;
-      useIdentity = "case box of { Box f -> let n = f 1 in f true }";
+      useIdentity = "case box of { Box f -> let n = f 1 in f True }";
       choice = "data Choice a = L a | R a; ";
       chosen = "case (L (\\x -> x) :: Choice (forall a. a -> a)) of { ";
-      recursivePrefix = "let rec { loop x = loop x } in ";
+      recursivePrefix = "let { loop x = loop x } in ";
       maybe = "data Maybe a = Nothing | Just a; ";
       list = "data List a = Nil | Cons a (List a); ";
       maybeBool = XCon "Maybe" ((:) recursiveBool []);
@@ -872,7 +873,7 @@ module MLF.Tests.SharedFrontend where {
       capturedResult = XForall (XTyVar 1) XBot (XArrow argument parameter);
       capturedOuter = box ++ "data Outer p = Outer (Box (forall b. b -> p)); ";
       capturedHigher = box ++ maybe ++ list ++
-        "data Higher (f : * -> *) = Higher (Box (forall a. f a -> f a)); ";
+        "data Higher (f :: * -> *) = Higher (Box (forall a. f a -> f a)); ";
       applied = XApply parameter argument;
       higherIdentity = XForall (XTyVar 0) (XBotKind (KArrow Star Star))
         (XForall (XTyVar 1) XBot (XArrow applied applied));
@@ -881,69 +882,69 @@ module MLF.Tests.SharedFrontend where {
       capturedHigherIdentity = XForall (XTyVar 1) XBot (XArrow applied applied)
     };
     recursiveAccepted "known parameter field from annotated lambda"
-      (box ++ "\\(box : Box (forall a. a -> a)) -> " ++ useIdentity) boxToBool;
+      (box ++ "\\(box :: Box (forall a. a -> a)) -> " ++ useIdentity) boxToBool;
     recursiveAccepted "known parameter field from directly checked signed lambda"
-      (box ++ "let use : Box (forall a. a -> a) -> Bool = \\box -> " ++
-       useIdentity ++ " in use") boxToBool;
+      (box ++ "let { use :: Box (forall a. a -> a) -> Bool; use = \\box -> " ++
+       useIdentity ++ " } in use") boxToBool;
     recursiveAccepted "checked signature reaches known parameter field through ordinary let"
-      (box ++ "let use : Box (forall a. a -> a) -> Bool = let marker = true in \\box -> " ++
-       useIdentity ++ " in use") boxToBool;
+      (box ++ "let { use :: Box (forall a. a -> a) -> Bool; use = let marker = True in \\box -> " ++
+       useIdentity ++ " } in use") boxToBool;
     recursiveAccepted "known parameter field passed first class"
-      (box ++ "let use : (forall a. a -> a) -> Bool = \\g -> let n = g 1 in g true in " ++
-       "\\(box : Box (forall a. a -> a)) -> case box of { Box f -> use f }") boxToBool;
+      (box ++ "let { use :: (forall a. a -> a) -> Bool; use = \\g -> let n = g 1 in g True } in " ++
+       "\\(box :: Box (forall a. a -> a)) -> case box of { Box f -> use f }") boxToBool;
     recursiveAccepted "known parameter fields share interface not instantiations"
-      "data Pair a = Pair a a; \\(pair : Pair (forall a. a -> a)) -> case pair of { Pair f g -> let n = f 1 in let b = g true in let m = g 2 in f false }"
+      "data Pair a = Pair a a; \\(pair :: Pair (forall a. a -> a)) -> case pair of { Pair f g -> let n = f 1 in let b = g True in let m = g 2 in f False }"
       (XArrow (XCon "Pair" ((:) recursiveIdentity [])) recursiveBool);
     recursiveAccepted "known parameter field nested constructor pattern"
-      (box ++ "\\(outer : Box (Box (forall a. a -> a))) -> case outer of { Box (Box f) -> let n = f 1 in f true }")
+      (box ++ "\\(outer :: Box (Box (forall a. a -> a))) -> case outer of { Box (Box f) -> let n = f 1 in f True }")
       (XArrow (boxType boxIdentity) recursiveBool);
     recursiveAccepted "known parameter field nested case preserves local barrier"
-      (box ++ "\\(outer : Box (Box (forall a. a -> a))) -> case outer of { Box inner -> case inner of { Box f -> let n = f 1 in f true } }")
+      (box ++ "\\(outer :: Box (Box (forall a. a -> a))) -> case outer of { Box inner -> case inner of { Box f -> let n = f 1 in f True } }")
       (XArrow (boxType boxIdentity) recursiveBool);
     recursiveAccepted "known parameter field term shadowing retains lexical scope"
-      (box ++ "\\(box : Box (forall a. a -> a)) -> case box of { Box f -> let n = f 1 in let f = \\x -> 1 in f true }")
+      (box ++ "\\(box :: Box (forall a. a -> a)) -> case box of { Box f -> let n = f 1 in let f = \\x -> 1 in f True }")
       (XArrow boxIdentity recursiveInt);
     recursiveAccepted "known parameter field preserves captured outer variable"
-      (capturedOuter ++ "\\outer -> case outer of { Outer box -> case box of { Box f -> let n = f 1 in f true } }")
+      (capturedOuter ++ "\\outer -> case outer of { Outer box -> case box of { Box f -> let n = f 1 in f True } }")
       (XForall (XTyVar 0) XBot
         (XArrow (XCon "Outer" ((:) parameter [])) parameter));
     recursiveRejected "known parameter field cannot generalize captured outer variable"
-      (capturedOuter ++ "\\outer -> case outer of { Outer box -> case box of { Box f -> let n : Int = f 1 in (f true :: Bool) } }")
+      (capturedOuter ++ "\\outer -> case outer of { Outer box -> case box of { Box f -> let { n :: Int; n = f 1 } in (f True :: Bool) } }")
       "type constructor mismatch";
     recursiveAccepted "known parameter field preserves captured skolem identity"
-      (box ++ "let use : forall p. Box (forall b. b -> p) -> p = \\box -> " ++
-       useIdentity ++ " in use")
+      (box ++ "let { use :: forall p. Box (forall b. b -> p) -> p; use = \\box -> " ++
+       useIdentity ++ " } in use")
       (XForall (XTyVar 0) XBot (XArrow (boxType capturedResult) parameter));
     recursiveRejected "known parameter field cannot instantiate captured skolem"
-      (box ++ "let use : forall p. Box (forall b. b -> p) -> Bool = \\box -> case box of { Box f -> let n : Int = f 1 in (f true :: Bool) } in use")
+      (box ++ "let { use :: forall p. Box (forall b. b -> p) -> Bool; use = \\box -> case box of { Box f -> let { n :: Int; n = f 1 } in (f True :: Bool) } } in use")
       "type constructor mismatch: Skolem";
     recursiveRejected "abstract parameter is not its polymorphic lower bound"
-      (box ++ "let use : forall p. Box p -> Bool = \\box -> case box of { Box f -> let n = f 1 in f true } in use")
+      (box ++ "let { use :: forall p. Box p -> Bool; use = \\box -> case box of { Box f -> let n = f 1 in f True } } in use")
       "type constructor mismatch: Skolem";
     recursiveAccepted "known parameter field independently instantiates higher kinds"
       (box ++ maybe ++ list ++
-       "\\(box : Box (forall (f : * -> *) a. f a -> f a)) -> case box of { Box k -> let n = k (Just 1) in k (Cons true Nil) }")
+       "\\(box :: Box (forall (f :: * -> *) a. f a -> f a)) -> case box of { Box k -> let n = k (Just 1) in k (Cons True Nil) }")
       (XArrow (boxType higherIdentity) listBool);
     recursiveAccepted "known parameter field preserves captured higher kind skolem"
-      (box ++ "let use : forall (f : * -> *). Box (forall a. f a -> f a) -> f Int -> f Bool -> f Bool = " ++
-       "\\box x y -> case box of { Box k -> let n = k x in k y } in use")
+      (box ++ "let { use :: forall (f :: * -> *). Box (forall a. f a -> f a) -> f Int -> f Bool -> f Bool; use = " ++
+       "\\box x y -> case box of { Box k -> let n = k x in k y } } in use")
       (XForall (XTyVar 0) (XBotKind (KArrow Star Star))
         (XArrow (boxType capturedHigherIdentity)
           (XArrow appliedInt (XArrow appliedBool appliedBool))));
     recursiveAccepted "known parameter field preserves captured higher kind constructor"
-      (capturedHigher ++ "\\outer -> case outer of { Higher box -> case box of { Box k -> let n = k (Just 1) in k (Just true) } }")
+      (capturedHigher ++ "\\outer -> case outer of { Higher box -> case box of { Box k -> let n = k (Just 1) in k (Just True) } }")
       (XArrow (XCon "Higher" ((:) (XCon "Maybe" []) [])) maybeBool);
     recursiveRejected "known parameter field cannot generalize captured higher kind"
-      (capturedHigher ++ "\\outer -> case outer of { Higher box -> case box of { Box k -> let n = k (Just 1) in k (Cons true Nil) } }")
+      (capturedHigher ++ "\\outer -> case outer of { Higher box -> case box of { Box k -> let n = k (Just 1) in k (Cons True Nil) } }")
       "type constructor mismatch";
     recursiveAccepted "known parameter field exact rigid bottom"
-      (box ++ "\\(box : Box (forall a. a)) -> case box of { Box f -> let n = addInt f 1 in if f then true else false }")
+      (box ++ "\\(box :: Box (forall a. a)) -> case box of { Box f -> let n = addInt f 1 in if f then True else False }")
       (XArrow (boxType XBot) recursiveBool);
     recursiveRejected "unknown parameter field is not exact bottom"
-      (box ++ "\\box -> case box of { Box f -> let n = addInt f 1 in if f then true else false }")
+      (box ++ "\\box -> case box of { Box f -> let n = addInt f 1 in if f then True else False }")
       "type constructor mismatch";
     recursiveAccepted "parameter field nested rank alone does not require projection"
-      (box ++ "\\(box : Box ((forall a. a -> a) -> Bool)) -> case box of { Box f -> f (\\x -> x) }")
+      (box ++ "\\(box :: Box ((forall a. a -> a) -> Bool)) -> case box of { Box f -> f (\\x -> x) }")
       (XArrow (boxType (XArrow recursiveIdentity recursiveBool)) recursiveBool);
     recursiveAccepted "unknown parameter field ordinary extraction"
       (box ++ "\\box -> case box of { Box value -> value }")
@@ -964,17 +965,17 @@ module MLF.Tests.SharedFrontend where {
     -- flush generation through an unsigned recursive group, even before use.
     recursiveAccepted "known parameter fields prepared before first branch recursive flush"
       (choice ++ chosen ++ "L f -> " ++ recursivePrefix ++
-       "let n = f 1 in f true; R g -> let n = g 2 in g false }") recursiveBool;
+       "let n = f 1 in f True; R g -> let n = g 2 in g False }") recursiveBool;
     recursiveAccepted "known parameter fields prepared before reversed branch recursive flush"
       (choice ++ chosen ++ "R g -> " ++ recursivePrefix ++
-       "let n = g 2 in g false; L f -> let n = f 1 in f true }") recursiveBool;
+       "let n = g 2 in g False; L f -> let n = f 1 in f True }") recursiveBool;
     recursiveAccepted "known parameter fields prepared before nested case recursive flush"
       (choice ++ "data Unit = Unit; " ++ chosen ++
        "L f -> case Unit of { Unit -> " ++ recursivePrefix ++
-       "let n = f 1 in f true }; R g -> let n = g 2 in g false }") recursiveBool;
+       "let n = f 1 in f True }; R g -> let n = g 2 in g False }") recursiveBool;
     recursiveAccepted "known parameter fields prepared before nested recursive group flush"
-      (choice ++ chosen ++ "L f -> let rec { outer x = let rec { inner y = inner y } in outer x } in " ++
-       "let n = f 1 in f true; R g -> let n = g 2 in g false }") recursiveBool;
+      (choice ++ chosen ++ "L f -> let { outer x = let { inner y = inner y } in outer x } in " ++
+       "let n = f 1 in f True; R g -> let n = g 2 in g False }") recursiveBool;
     ioReturn ()
   };
   frontendCanonicalField :: String -> Field -> Field -> IO ();
@@ -1100,7 +1101,7 @@ module MLF.Tests.SharedFrontend where {
     recursiveAccepted "vacuous forall constructor explicitly quantified payload"
       (vacuous ++ "V (1 :: forall a. Int)") v;
     recursiveAccepted "vacuous forall constructor signed local payload"
-      (vacuous ++ "let n : forall a. Int = 1 in V n") v;
+      (vacuous ++ "let { n :: forall a. Int; n = 1 } in V n") v;
     recursiveAccepted "vacuous forall constructor let alias"
       (vacuous ++ "let make = V in make 1") v;
     recursiveAccepted "vacuous forall constructor partial application"
@@ -1125,25 +1126,29 @@ module MLF.Tests.SharedFrontend where {
       "data Shadow = Shadow (forall a. forall a. a -> a); Shadow"
       (XArrow recursiveIdentity (XCon "Shadow" []));
     recursiveAccepted "vacuous forall constructor drops higher kind dead binder"
-      "data Higher = Higher (forall (f : * -> *) a. Int); Higher 1"
+      "data Higher = Higher (forall (f :: * -> *) a. Int); Higher 1"
       (XCon "Higher" []);
     recursiveAccepted "vacuous forall constructor preserves live higher rank field"
       "data Mixed = Mixed (forall a b. a -> a); Mixed"
       (XArrow recursiveIdentity (XCon "Mixed" []));
     recursiveRejected "vacuous forall constructor rejects wrong payload"
-      (vacuous ++ "V true") "type constructor mismatch";
+      (vacuous ++ "V True") "type constructor mismatch";
     recursiveRejected "vacuous forall captured parameter is not generalized"
-      "data Captured p = Captured (forall a. p); \\v -> case v of { Captured x -> let n : Int = x in (x :: Bool) }"
+      "data Captured p = Captured (forall a. p); \\v -> case v of { Captured x -> let { n :: Int; n = x } in (x :: Bool) }"
       "type constructor mismatch";
     recursiveRejected "source normalization rejects raw unbound field"
-      "data Unbound = Unbound (forall a. missing); true"
+      "data Unbound = Unbound (forall a. missing); True"
       "unbound data type parameter: missing";
     recursiveRejected "source normalization rejects raw ill kinded field"
-      "data IllKinded (f : * -> *) = IllKinded (forall a. f); true"
+      "data IllKinded (f :: * -> *) = IllKinded (forall a. f); True"
       "constructor field must have kind *";
-    recursiveRejected "source normalization rejects raw unknown field constructor"
-      "data Unknown = Unknown (forall a. Missing); true"
-      "unknown field type: Missing";
+    unknownField <- C.compile "FrontendRepair.emlf" "data Unknown = Unknown (forall a. Missing); True";
+    check "source normalization rejects raw unknown field constructor"
+      (case unknownField of {
+        Left error -> (case C.phase error of { ModuleResolution -> True; _ -> False }) &&
+          recursiveContains "name is not in scope: Missing" (C.diagnostic error);
+        Right _ -> False
+      });
     -- A live alias forall is not empty. Its graph/target agreement limitation
     -- remains unresolved and must not be hidden by dropping the binder.
     compilation <- C.compile "FrontendRepair.emlf" "data Abs = Abs (forall a. a); Abs";
@@ -1328,65 +1333,65 @@ module MLF.Tests.SharedFrontend where {
   frontendRepairSourceClassChecks = do {
     let {
       instanceInt = "instance Ignore Int where { ignore = \\x -> x }; ignore 1";
-      parent = "class Parent a where { parent : a -> Int }; ";
+      parent = "class Parent a where { parent :: a -> Int }; ";
       boundedDiagnostic =
         "class methods require ordinary forall signatures without bounded or nested class constraints"
     };
     recursiveAccepted "ordinary class method normalization control"
-      ("class Ignore a where { ignore : a -> Int }; " ++ instanceInt) recursiveInt;
+      ("class Ignore a where { ignore :: a -> Int }; " ++ instanceInt) recursiveInt;
     recursiveAccepted "source class drops leading dead method forall"
-      ("class Ignore a where { ignore : forall b. a -> Int }; " ++ instanceInt) recursiveInt;
+      ("class Ignore a where { ignore :: forall b. a -> Int }; " ++ instanceInt) recursiveInt;
     recursiveAccepted "source class drops dead method result forall"
-      ("class Ignore a where { ignore : a -> (forall b. Int) }; " ++ instanceInt) recursiveInt;
+      ("class Ignore a where { ignore :: a -> (forall b. Int) }; " ++ instanceInt) recursiveInt;
     recursiveAccepted "source class drops dead method argument forall"
-      ("class Ignore a where { ignore : a -> (forall b. Int) -> Int }; " ++
+      ("class Ignore a where { ignore :: a -> (forall b. Int) -> Int }; " ++
        "instance Ignore Int where { ignore = \\x n -> n }; ignore 0 1") recursiveInt;
     recursiveAccepted "source class drops dead forall inside nominal method result"
       ("data Maybe a = Nothing | Just a; " ++
-       "class Build a where { build : a -> Maybe (forall b. Int) }; " ++
+       "class Build a where { build :: a -> Maybe (forall b. Int) }; " ++
        "instance Build Int where { build x = Just x }; build 1")
       (XCon "Maybe" ((:) recursiveInt []));
     recursiveAccepted "source class drops higher kind dead method forall"
-      ("class Ignore a where { ignore : forall (f : * -> *) b. a -> Int }; " ++ instanceInt)
+      ("class Ignore a where { ignore :: forall (f :: * -> *) b. a -> Int }; " ++ instanceInt)
       recursiveInt;
     recursiveAccepted "source class retains captured higher kind parameter"
       ("data Box a = Box a; " ++
-       "class IgnoreF (f : * -> *) where { ignoreF : forall b. f Int -> Int }; " ++
+       "class IgnoreF (f :: * -> *) where { ignoreF :: forall b. f Int -> Int }; " ++
        "instance IgnoreF Box where { ignoreF = \\x -> 1 }; ignoreF (Box 0)") recursiveInt;
     recursiveAccepted "source class retains live method forall beside dead binder"
-      ("class Keep a where { keep : forall b c. a -> b -> b }; " ++
-       "instance Keep Int where { keep = \\x y -> y }; keep 0 true") recursiveBool;
+      ("class Keep a where { keep :: forall b c. a -> b -> b }; " ++
+       "instance Keep Int where { keep = \\x y -> y }; keep 0 True") recursiveBool;
     recursiveAccepted "source class normalizes superclass argument and preserves given projection"
-      (parent ++ "class Parent (forall b. a) => Child a where { child : a -> Int }; " ++
+      (parent ++ "class Parent (forall b. a) => Child a where { child :: a -> Int }; " ++
        "instance Parent Int where { parent = \\x -> x }; " ++
        "instance Child Int where { child = \\x -> x }; " ++
-       "let use : forall a. Child a => a -> Int = \\x -> parent x in use (child 1)") recursiveInt;
+       "let { use :: forall a. Child a => a -> Int; use = \\x -> parent x } in use (child 1)") recursiveInt;
     recursiveRejected "source class rejects raw dead bounded method forall"
-      "class Invalid a where { invalid : forall (b >= Int). a -> Int }; true"
+      "class Invalid a where { invalid :: forall (b >= Int). a -> Int }; True"
       boundedDiagnostic;
     recursiveRejected "source class rejects raw dead rigid method forall"
-      "class Invalid a where { invalid : forall (b = Int). a -> Int }; true"
+      "class Invalid a where { invalid :: forall (b = Int). a -> Int }; True"
       boundedDiagnostic;
     recursiveRejected "source class rejects raw higher kind method result"
-      "class Invalid (f : * -> *) where { invalid : forall b. f }; true"
+      "class Invalid (f :: * -> *) where { invalid :: forall b. f }; True"
       "term annotation must have kind *";
     recursiveRejected "source class rejects raw dead bounded superclass forall"
-      (parent ++ "class Parent (forall (b >= Int). a) => Invalid a where { invalid : a -> Int }; true")
+      (parent ++ "class Parent (forall (b >= Int). a) => Invalid a where { invalid :: a -> Int }; True")
       boundedDiagnostic;
     recursiveRejected "source class rejects free variable in dead superclass bound"
-      (parent ++ "class Parent (forall (b >= missing). a) => Invalid a where { invalid : a -> Int }; true")
+      (parent ++ "class Parent (forall (b >= missing). a) => Invalid a where { invalid :: a -> Int }; True")
       "unbound annotation type variable: missing";
     recursiveRejected "source class rejects kind error in dead superclass bound"
-      (parent ++ "class Parent (forall (b >= Int Bool). a) => Invalid a where { invalid : a -> Int }; true")
+      (parent ++ "class Parent (forall (b >= Int Bool). a) => Invalid a where { invalid :: a -> Int }; True")
       "invalid type constructor arity: a type of kind * cannot be applied";
     recursiveRejected "source class captured parameter cannot become another result type"
-      ("class Keep a where { keep : forall b. a -> a }; " ++
-       "instance Keep Int where { keep = \\x -> true }; keep 1")
+      ("class Keep a where { keep :: forall b. a -> a }; " ++
+       "instance Keep Int where { keep = \\x -> True }; keep 1")
       "type constructor mismatch";
     -- Qualified predicate liveness above is a pure normalization contract,
     -- not support for ordinary constrained methods in the source language.
     recursiveRejected "source class ordinary constrained methods remain unsupported"
-      (parent ++ "class Invalid a where { invalid : forall b. Parent b => a -> Int }; true")
+      (parent ++ "class Invalid a where { invalid :: forall b. Parent b => a -> Int }; True")
       "only managed HasCallStack constraints are supported in class methods";
     frontendRepairSourceClassTypeChecks;
     frontendRepairSourceClassHeaderChecks
@@ -1402,110 +1407,110 @@ module MLF.Tests.SharedFrontend where {
   recursiveInferenceChecks = do {
     recursiveRight "recursive class demand planner" ClassDemandTests.checkAll;
     recursiveAccepted "ordinary unsigned factorial"
-      "let rec { fact n = if eqInt n 0 then 1 else mulInt n (fact (subInt n 1)) } in fact"
+      "let { fact n = if eqInt n 0 then 1 else mulInt n (fact (subInt n 1)) } in fact"
       (XArrow recursiveInt recursiveInt);
     let {
-      evenDefinition = "even n = if eqInt n 0 then true else odd (subInt n 1)";
-      oddDefinition = "odd n = if eqInt n 0 then false else even (subInt n 1)"
+      evenDefinition = "even n = if eqInt n 0 then True else odd (subInt n 1)";
+      oddDefinition = "odd n = if eqInt n 0 then False else even (subInt n 1)"
     };
     mutual <- recursiveAccepted "mutual unsigned even odd"
-      ("let rec { " ++ (evenDefinition ++ ("; " ++ (oddDefinition ++ " } in even"))))
+      ("let { " ++ (evenDefinition ++ ("; " ++ (oddDefinition ++ " } in even"))))
       (XArrow recursiveInt recursiveBool);
     recursiveOrder "mutual source order retains one runtime knot"
       ((:) "even" ((:) "odd" [])) mutual;
     reordered <- recursiveAccepted "mutual declaration reordering"
-      ("let rec { " ++ (oddDefinition ++ ("; " ++ (evenDefinition ++ " } in even"))))
+      ("let { " ++ (oddDefinition ++ ("; " ++ (evenDefinition ++ " } in even"))))
       (XArrow recursiveInt recursiveBool);
     recursiveOrder "reordered source retains one runtime knot"
-      ((:) "odd" ((:) "even" [])) reordered;
+      ((:) "even" ((:) "odd" [])) reordered;
     recursiveAccepted "recursive identity generalized export"
-      "let rec { f x = if true then x else f x } in f" recursiveIdentity;
+      "let { f x = if True then x else f x } in f" recursiveIdentity;
     recursiveAccepted "recursive higher rank parameter annotation"
-      "let rec { f = \\(g : forall a. a -> a) -> \\n -> if eqInt n 0 then let x : Int = g 1 in (g true :: Bool) else f g (subInt n 1) } in f"
+      "let { f = \\(g :: forall a. a -> a) -> \\n -> if eqInt n 0 then let { x :: Int; x = g 1 } in (g True :: Bool) else f g (subInt n 1) } in f"
       (XArrow recursiveIdentity (XArrow recursiveInt recursiveBool));
     recursiveRejected "recursive unannotated parameter stays monomorphic"
-      "let rec { f = \\g -> \\n -> if eqInt n 0 then let x : Int = g 1 in (g true :: Bool) else f g (subInt n 1) } in f"
+      "let { f = \\g -> \\n -> if eqInt n 0 then let { x :: Int; x = g 1 } in (g True :: Bool) else f g (subInt n 1) } in f"
       "type constructor mismatch";
     recursiveAccepted "recursive export used at Int and Bool"
-      "let rec { f x = if true then x else f x } in let n : Int = f 1 in (f true :: Bool)"
+      "let { f x = if True then x else f x } in let { n :: Int; n = f 1 } in (f True :: Bool)"
       recursiveBool;
     recursiveAccepted "mutual SCC generalized only after solving"
-      "let rec { f x = if true then x else g x; g y = f y } in let n : Int = f 1 in (g true :: Bool)"
+      "let { f x = if True then x else g x; g y = f y } in let { n :: Int; n = f 1 } in (g True :: Bool)"
       recursiveBool;
     recursiveAccepted "mutual SCC exports independent instances"
-      "let rec { f x = if true then x else g x; g y = f y } in let n : Int = g 1 in (f true :: Bool)"
+      "let { f x = if True then x else g x; g y = f y } in let { n :: Int; n = g 1 } in (f True :: Bool)"
       recursiveBool;
     mixed <- recursiveAccepted "mixed signed polymorphic cycle"
-      "let rec { f : forall a. a -> a; f x = g x; g x = f x } in let n : Int = f 1 in (g true :: Bool)"
+      "let { f :: forall a. a -> a; f x = g x; g x = f x } in let { n :: Int; n = f 1 } in (g True :: Bool)"
       recursiveBool;
     recursiveOrder "mixed signed source order retains one runtime knot"
       ((:) "f" ((:) "g" [])) mixed;
     recursiveAccepted "mixed signed cycle exports unsigned polymorphism"
-      "let rec { g x = f x; f : forall a. a -> a; f x = g x } in g"
+      "let { g x = f x; f :: forall a. a -> a; f x = g x } in g"
       recursiveIdentity;
     let {
       nest = "data Nest a = Tip a | Step (Nest (Nest a)); ";
       depth = "depth n = case n of { Tip x -> 0; Step ns -> addInt 1 (depth ns) }"
     };
     recursiveAccepted "signed Nest polymorphic recursion preserved"
-      (nest ++ ("let rec { depth : forall a. Nest a -> Int; " ++ (depth ++ " } in depth")))
+      (nest ++ ("let { depth :: forall a. Nest a -> Int; " ++ (depth ++ " } in depth")))
       (XForall (XTyVar 0) XBot
         (XArrow (XCon "Nest" ((:) (XVar (XTyVar 0)) [])) recursiveInt));
     recursiveRejected "unsigned Nest polymorphic recursion rejected"
-      (nest ++ ("let rec { " ++ (depth ++ " } in depth"))) "cyclic structure/binding dependencies";
+      (nest ++ ("let { " ++ (depth ++ " } in depth"))) "cyclic structure/binding dependencies";
     recursiveAccepted "nonrecursive capture still generalizes independent argument"
-      "\\z -> let f = \\n -> z in let i = f 0 in f true" recursiveIdentity;
+      "\\z -> let f = \\n -> z in let i = f 0 in f True" recursiveIdentity;
     recursiveRejected "nonrecursive capture cannot generalize environment"
-      "\\z -> let f = \\n -> z in let i : Int = f 0 in (f true :: Bool)"
+      "\\z -> let f = \\n -> z in let { i :: Int; i = f 0 } in (f True :: Bool)"
       "type constructor mismatch";
     recursiveAccepted "recursive entire root remains environment owned"
-      "\\z -> let rec { f = if true then z else f } in f" recursiveIdentity;
+      "\\z -> let { f = if True then z else f } in f" recursiveIdentity;
     recursiveRejected "recursive entire root cannot generalize environment"
-      "\\z -> let rec { f = if true then z else f } in let i : Int = f in (f :: Bool)"
+      "\\z -> let { f = if True then z else f } in let { i :: Int; i = f } in (f :: Bool)"
       "type constructor mismatch";
     recursiveAccepted "recursive capture generalizes independent argument"
-      "\\z -> let rec { f n y = if eqInt n 0 then z else f (subInt n 1) y } in let i = f 0 true in f 1 0"
+      "\\z -> let { f n y = if eqInt n 0 then z else f (subInt n 1) y } in let i = f 0 True in f 1 0"
       recursiveIdentity;
     recursiveRejected "recursive capture cannot generalize environment"
-      "\\z -> let rec { f n = if eqInt n 0 then z else f (subInt n 1) } in let i : Int = f 0 in (f 1 :: Bool)"
+      "\\z -> let { f n = if eqInt n 0 then z else f (subInt n 1) } in let { i :: Int; i = f 0 } in (f 1 :: Bool)"
       "type constructor mismatch";
     recursiveAccepted "mutual capture preserves environment sharing"
-      "\\z -> let rec { f n = if eqInt n 0 then g n else f (subInt n 1); g n = if eqInt n 0 then z else f (subInt n 1) } in f 1"
+      "\\z -> let { f n = if eqInt n 0 then g n else f (subInt n 1); g n = if eqInt n 0 then z else f (subInt n 1) } in f 1"
       recursiveIdentity;
     recursiveRejected "indirect recursive capture cannot generalize environment"
-      "\\z -> let rec { f n = if eqInt n 0 then g n else f (subInt n 1); g n = if eqInt n 0 then z else f (subInt n 1) } in let i : Int = f 0 in (g 1 :: Bool)"
+      "\\z -> let { f n = if eqInt n 0 then g n else f (subInt n 1); g n = if eqInt n 0 then z else f (subInt n 1) } in let { i :: Int; i = f 0 } in (g 1 :: Bool)"
       "type constructor mismatch";
     recursiveRejected "recursive self application occurs check"
-      "let rec { f x = f f } in f" "cyclic structure/binding dependencies";
+      "let { f x = f f } in f" "cyclic structure/binding dependencies";
     recursiveRejected "recursive shared uses conflict at Int and Bool"
-      "let rec { f x = if true then x else let n : Int = f 1 in (f true :: Bool) } in f"
+      "let { f x = if True then x else let { n :: Int; n = f 1 } in (f True :: Bool) } in f"
       "type constructor mismatch";
     recursiveRejected "mutual SCC cannot generalize early"
-      "let rec { f x = if true then x else g x; g y = let n : Int = f 1 in (f true :: Bool) } in f"
+      "let { f x = if True then x else g x; g y = let { n :: Int; n = f 1 } in (f True :: Bool) } in f"
       "type constructor mismatch";
     recursiveRejected "mixed signed universal contract still checked"
-      "let rec { f : forall a. a -> a; f x = g x; g y = if true then 1 else f y } in f"
+      "let { f :: forall a. a -> a; f x = g x; g y = if True then 1 else f y } in f"
       "type constructor mismatch: Skolem";
     recursiveAccepted "nested group captures outer recursive binder"
-      "let rec { f n = let rec { g m = if eqInt m 0 then f 0 else g (subInt m 1) } in if eqInt n 0 then 0 else g (subInt n 1) } in f"
+      "let { f n = let { g m = if eqInt m 0 then f 0 else g (subInt m 1) } in if eqInt n 0 then 0 else g (subInt n 1) } in f"
       (XArrow recursiveInt recursiveInt);
     recursiveAccepted "peer only variables retain recursive evidence scope"
-      "let rec { f x y = if g x then y else f x y; g x = let k = f x in true } in let b : Bool = f 0 true in let n : Int = f true 0 in g 0"
+      "let { f x y = if g x then y else f x y; g x = let k = f x in True } in let { b :: Bool; b = f 0 True } in let { n :: Int; n = f True 0 } in g 0"
       recursiveBool;
     -- Both wants are concrete, but belong to distinct instances of one class.
     -- This does not ask the unsigned SCC to invent a generalized dictionary API.
     recursiveAccepted "recursive concrete class wants retain distinct instances"
-      ("class Inspect a where { inspect : a -> Bool }; " ++
-       "instance Inspect Int where { inspect = \\x -> true }; " ++
+      ("class Inspect a where { inspect :: a -> Bool }; " ++
+       "instance Inspect Int where { inspect = \\x -> True }; " ++
        "instance Inspect Bool where { inspect = \\x -> x }; " ++
-       "let rec { f n = if eqInt n 0 then inspect n else if inspect true then f (subInt n 1) else false } in f")
+       "let { f n = if eqInt n 0 then inspect n else if inspect True then f (subInt n 1) else False } in f")
       (XArrow recursiveInt recursiveBool);
     let {
       divergentModules = M.fromList compareString
         ((:) ((,) "A" ((,) "A.emlf" "module A where\nimport qualified B\nf x = B.g x\n"))
         ((:) ((,) "B" ((,) "B.emlf" "module B where\nimport qualified A\ng x = A.f x\n")) []));
       identityModules = M.fromList compareString
-        ((:) ((,) "A" ((,) "A.emlf" "module A where\nimport qualified B\nf x = if true then x else B.g x\n"))
+        ((:) ((,) "A" ((,) "A.emlf" "module A where\nimport qualified B\nf x = if True then x else B.g x\n"))
         ((:) ((,) "B" ((,) "B.emlf" "module B where\nimport qualified A\ng x = A.f x\n")) []))
     };
     -- This original source diverges. Compile and check it, never evaluate it.
@@ -1515,11 +1520,11 @@ module MLF.Tests.SharedFrontend where {
       identityModules "module Main where\nimport A\nmain = f\n" recursiveIdentity;
     recursiveModulesAccepted "cross module unsigned exports used at Int and Bool"
       identityModules
-      "module Main where\nimport A\nmain = let n : Int = f 1 in (f true :: Bool)\n" recursiveBool;
+      "module Main where\nimport A\nmain = let { n :: Int; n = f 1 } in (f True :: Bool)\n" recursiveBool;
     let {
       transitiveInstances = M.fromList compareString
-        ((:) ((,) "Inspect" ((,) "Inspect.emlf" "module Inspect where\nclass Inspect a where { inspect : a -> Bool }\n"))
-        ((:) ((,) "Instances" ((,) "Instances.emlf" "module Instances () where\nimport Inspect\ninstance Inspect Int where { inspect = \\x -> true }\n"))
+        ((:) ((,) "Inspect" ((,) "Inspect.emlf" "module Inspect where\nclass Inspect a where { inspect :: a -> Bool }\n"))
+        ((:) ((,) "Instances" ((,) "Instances.emlf" "module Instances () where\nimport Inspect\ninstance Inspect Int where { inspect = \\x -> True }\n"))
         ((:) ((,) "Bridge" ((,) "Bridge.emlf" "module Bridge () where\nimport Instances ()\n"))
         ((:) ((,) "A" ((,) "A.emlf" "module A (f) where\nimport Inspect\nimport Bridge ()\nimport qualified B\nf n = if eqInt n 0 then inspect n else B.g (subInt n 1)\n"))
         ((:) ((,) "B" ((,) "B.emlf" "module B (g) where\nimport qualified A\ng n = A.f n\n")) [])))))
@@ -2672,7 +2677,7 @@ module MLF.Tests.SharedFrontend where {
       ["f","(","x",",","y",")"],["x","::","Int"],["x","+",")"],["x","}"],
       ["f","0xff","3.25","9e-2"],["x","(","let","{","x","=","1","}","in","x",")"],
       ["M",".","f","x"],["x",":::", "y"],["f","(","(","g","x",")",")","x",")"]];
-    profiles = [SharedHaskellV1,LegacyEmlfV1,MetadataSyntax, MlfHaskellV1]
+    profiles = [SharedHaskellV1, MetadataSyntax, MlfHaskellV1]
   } in do {
     check "application tree, residual tokens and committed failures"
       (all (\syntax -> all (agrees reference P.application syntax) examples) profiles);
@@ -2990,6 +2995,9 @@ module MLF.Tests.SharedFrontend where {
         }) &&
        (case P.parseExprWithProfile SharedHaskellV1 "Expr.hs" "(+ 1)" of {
           Left msg -> Lexer.textStartsAt msg 0 "Expr.hs:"; Right _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Expr.hs" "x < y == z && q" of {
+          Left msg -> Lexer.textStartsAt msg 0 "Expr.hs:"; Right _ -> False
         }));
     let { sharedShadowBad = C.compile "ShadowEqBad.hs" (source "main = let { (==) a b = True } in (1 == 2 == 3)");
           sharedShadowOk = C.compile "ShadowEqOk.hs" (source "main = let { (==) a b = a < 4 && b < 4 } in if (1 + 2 == 3) then 42 else 0");
@@ -3044,7 +3052,56 @@ module MLF.Tests.SharedFrontend where {
       isLeft (Storage.admit [Storage.AdmitMethods [(,) name (STVar "a")]]) &&
       isLeft (Storage.admit [Storage.AdmitMethodNames [(,) name (SIntLit 0)]]) &&
       isLeft (P.parseMetadataModule "meta" ("class C a where { (" ++ name ++ ") : a }")))
-      ["->","<-","=>","::","..","|","=","\\","~","@",":+:","--"])
+      ["->","<-","=>","::","..","|","=","\\","~","@",":+:","--"]);
+    mapM_ (\param -> do {
+      let { metaText = "module CrateMetadata where { data Box " ++ param ++ " = Box " ++ param ++ "; }";
+            probeSource = "module Probe where { data Box " ++ param ++ " = Box " ++ param ++ "; unbox :: forall " ++ param ++ ". Box " ++ param ++ " -> " ++ param ++ "; unbox (Box x) = x }";
+            clientSource = "module Main where { import Probe (Box(..), unbox); main = unbox (Box 42) }" };
+      check ("metadata parses lifted type parameter " ++ param) (isRight (P.parseMetadataModule "meta" metaText));
+      probeMod <- recursiveRight ("parse lifted type parameter producer " ++ param) (parse "Probe" probeSource);
+      probeBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude ("probe-" ++ param) "" [probeMod] base;
+      probeRoot <- recursiveRight ("compile lifted type parameter producer " ++ param) (mapLeft C.prettyError probeBuilt);
+      let { probeObj = Session.rootObject probeRoot; probeIface = Artifact.objectInterface probeObj };
+      probeTextIface <- recursiveRight ("decode textual metadata for " ++ param) (Artifact.decodeInterface (Artifact.encodeInterface probeIface));
+      check ("textual metadata round-trip for " ++ param) (Artifact.sameInterface probeIface probeTextIface);
+      let { probeClosedObj = Artifact.legacyObject probeObj };
+      probeClosedIface <- recursiveRight ("decode closed textual metadata for " ++ param)
+        (Artifact.decodeInterface (Artifact.encodeInterface (Artifact.objectInterface probeClosedObj)));
+      probeTextObj <- recursiveRight ("decode textual object for " ++ param)
+        (Artifact.decodeObject probeClosedIface (Artifact.encodeObject probeClosedObj));
+      probeIfaceWire <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields probeIface)];
+      probeIfaceBytes <- recursiveRight ("seal binary interface for " ++ param) probeIfaceWire;
+      probeBinIfaceRead <- Artifact.decodeInterfaceBytes probeIfaceBytes;
+      probeBinIface <- recursiveRight ("admit binary interface for " ++ param) probeBinIfaceRead;
+      check ("binary interface round-trip for " ++ param) (Artifact.sameInterface probeIface probeBinIface);
+      probeObjWire <- Storage.encode 4 [Structure.toCrateObjectFields (Artifact.binaryObjectFields probeClosedObj)];
+      probeObjBytes <- recursiveRight ("seal binary object for " ++ param) probeObjWire;
+      probeObjDecoded <- Storage.decode 4 probeObjBytes;
+      probeBinObj <- recursiveRight ("admit binary object for " ++ param)
+        (bindEither probeObjDecoded (\input -> case input of {
+           Storage.BinaryInput graph -> Artifact.decodeBinaryObject probeClosedIface graph;
+           Storage.LegacyText text -> Artifact.decodeObject probeClosedIface text
+         }));
+      probeClientMod <- recursiveRight ("parse downstream client for " ++ param) (parse "Main" clientSource);
+      probeClientBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude ("client-" ++ param) "Main" [probeClientMod]
+        ((,) "/probe.mlfci" probeBinIface : base);
+      probeClientRoot <- recursiveRight ("compile downstream client for " ++ param) (mapLeft C.prettyError probeClientBuilt);
+      probeLinked <- recursiveRight ("link downstream client for " ++ param)
+        (Artifact.linkObjects [Session.rootObject probeClientRoot, probeBinObj, builtin] ("client-" ++ param));
+      groundLocalInt ("evaluate downstream client using " ++ param) probeLinked 42;
+      _ <- recursiveRight ("link textual object for " ++ param)
+        (Artifact.linkObjects [Session.rootObject probeClientRoot, probeTextObj, builtin] ("client-" ++ param));
+      ioReturn ()
+    }) ["rec", "true", "false"];
+    check "xMLF boolean literals and bot/exists data parameter reservations remain intact"
+      ((case XP.parseTerm "<bool-t>" "true" of { Right (XBoolTerm True) -> True; _ -> False }) &&
+       (case XP.parseTerm "<bool-f>" "false" of { Right (XBoolTerm False) -> True; _ -> False }) &&
+       all (\bad ->
+         let { decl = DataDecl "Box" [bad] [ConstructorDecl "Box" [Parameter bad]] } in
+         isLeft (Data.validateDeclarations [decl]) &&
+         isLeft (Storage.admit [Storage.AdmitData True [decl]]) &&
+         isLeft (Storage.admit [Storage.AdmitData False [decl]]))
+         ["bot", "exists"])
   };
   mlfGrammarChecks = do {
     let { positive text = case mlfParse text of {
@@ -3076,11 +3133,11 @@ module MLF.Tests.SharedFrontend where {
       "main = case if | otherwise -> True of { True -> 1; False -> 2 }",
       "main = let { x = if | otherwise -> 1 } in x",
       "main = if\n  | False -> do\n      ioReturn 0\n  | otherwise -> do\n      ioReturn 1",
-      "main = if True then if { | otherwise -> 1 } else 2"];
+      "main = if True then if { | otherwise -> 1 } else 2",
+      "let true = 1 in true", "false = 1\nfalse", "rec = 1\nrec", "data Value = Unit\nUnit"];
     mapM_ negative [
       "main : Int\nmain = 2", "f x :: Int = x", "main = \\x . x",
-      "main = \955x -> x", "let true = 1 in true", "false = 1",
-      "rec = 1", "data Value = Unit", "Unit", "True : forall a. a", "\\(f : forall a. a) -> f",
+      "main = \955x -> x", "True : forall a. a", "\\(f : forall a. a) -> f",
       "\\((x,y) :: (Int,Int)) -> x", "f :: exists a a. a\nf = 1",
       "f :: exists. Int\nf = 1", "f :: exists a. \nf = 1", "f :: exists A. Int\nf = 1",
       "f :: forall exists. Int\nf = 1", "f :: forall bot. Int\nf = 1",
@@ -3158,21 +3215,19 @@ module MLF.Tests.SharedFrontend where {
         }));
     check "mlf-haskell-v1 fast paths preserve reserved words, records, and where"
       (all (\s -> isLeft (mlfParse s))
-         ["f x = true", "f x = false", "f x = Unit", "f x = rec", "f true = 1", "f rec = 1"] &&
+         ["f x = where", "f x = case", "f x = newtype", "f where = 1", "f in = 1"] &&
        all (\s -> isRight (mlfParse s))
-         ["data R = R { a :: Int }\nf x = R { a = x }",
+         ["f x = true", "f x = false", "f x = Unit", "f x = rec", "f true = 1", "f rec = 1",
+          "data R = R { a :: Int }\nf x = R { a = x }",
           "f x y = g (h x y) 42",
           "f x = g x where { g n = n }"]);
-    check "legacy syntax rejects symbolic variable patterns and unseparated guard-if"
-      (all (\s -> isLeft (P.parseModule "Legacy.emlf" s)) [
-        "main = if { | true -> 31 | otherwise -> 0 }",
-        "-- mlf:syntax legacy-emlf-v1\nmain = if { | true -> 31 | otherwise -> 0 }",
-        "f (%%) = 1\nmain = f addInt",
-        "main = (\\(%%) -> 1) addInt",
-        "main = case 1 of { (%%) -> 1 }",
-        "main = case 1 of { (%%)@op -> 1 }",
-        "main = case 1 of { op@(%%) -> 1 }",
-        "main = (\\((%%) :: Int -> Int -> Int) -> 1) addInt"]);
+    check "retired legacy-emlf-v1 marker is explicitly rejected"
+      (case P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nmain = 1" of {
+         Left msg -> Lexer.textStartsAt msg 0 "legacy-emlf-v1 is retired";
+         Right _ -> False
+       });
+    mlfInt "let { true = 10; false = 20; rec = 12 } in true + false + rec" 42;
+    mlfScriptInt "data Unit = Unit\ncase Unit of { Unit -> 42 }" 42;
     mlfInt "if | True -> 31 | otherwise -> 0" 31;
     mlfInt "if | False -> 1 | True -> 31 | otherwise -> 0" 31;
     mlfInt "let { ((%%), n) = (addInt, 17) } in 14 %% n" 31;
@@ -3194,7 +3249,7 @@ module MLF.Tests.SharedFrontend where {
       isRight (Lexer.sourceSyntax "M.emlf" (mlfHeader ++ "x = \"{-# LANGUAGE GADTs #-}\"\n")) &&
       isRight (Lexer.sourceSyntax "M.emlf" "x = 1\n{- -- mlf:syntax mlf-haskell-v1 -}\n") &&
       isRight (Lexer.sourceSyntax "M.emlf" (mlfHeader ++ "x = 1\n{- {- nested -} {-# LANGUAGE GADTs #-} -}\n")) &&
-      isRight (Lexer.sourceSyntax "M.emlf" "x = 1\n{-# LANGUAGE GADTs #-}\n") &&
+      isLeft (Lexer.sourceSyntax "M.emlf" "x = 1\n{-# LANGUAGE GADTs #-}\n") &&
       isLeft (Lexer.sourceSyntax "M.emlf" (mlfHeader ++ "x = 1\n-- mlf:syntax legacy-emlf-v1\n")) &&
       isLeft (Lexer.sourceSyntax "M.emlf" (mlfHeader ++ "x = 1\n{-# LANGUAGE RankNTypes #-}\n")) &&
       isLeft (Lexer.sourceSyntax "M.emlf" "x = 1\n{- unterminated") &&
@@ -3216,7 +3271,7 @@ module MLF.Tests.SharedFrontend where {
        isLeft (P.parseModuleWithProfile MlfHaskellV1 "M.hs" (mlfHeader ++ "1")) &&
        isLeft (P.parseModuleSelectedInPackage "test" MlfHaskellV1 "M.hs" (mlfHeader ++ "module M where {}")) &&
        isLeft (P.parseModuleWithProfile SharedHaskellV1 "Unmarked.hs" "module M where {}"));
-    check "public file selection requires an MLF marker" (isLeft
+    check "unmarked emlf selects MlfHaskellV1 while MetadataSyntax is never public" (isRight
       (P.parseModuleWithProfile MlfHaskellV1 "M.emlf" "1") &&
       isLeft (P.parseModuleWithProfile MetadataSyntax "M.emlf" "1"));
     check "nested prologue comments and marker-shaped strings" (case
@@ -3224,20 +3279,20 @@ module MLF.Tests.SharedFrontend where {
         Right (SourceModule _ _ _ _ _ _ _ _ _ MlfHaskellV1 _) -> True; _ -> False
       });
     check "leading spaces before an MLF marker" (isRight (P.parseModule "M.emlf" (" \n  " ++ mlfHeader ++ "1")));
-    check "unmarked emlf remains legacy" (case P.parseModule "M.emlf" "true" of {
-      Right (SourceModule _ _ _ _ _ _ _ _ _ LegacyEmlfV1 _) -> True; _ -> False
+    check "unmarked emlf defaults to MlfHaskellV1" (case P.parseModule "M.emlf" "True" of {
+      Right (SourceModule _ _ _ _ _ _ _ _ _ MlfHaskellV1 _) -> True; _ -> False
     });
-    let { late = "true\n-- mlf:syntax mlf-haskell-v1\n" };
+    let { late = "True\n-- mlf:syntax mlf-haskell-v1\n" };
     check "misplaced marker is rejected by module, selector and package identity"
       (isLeft (P.parseModule "M.emlf" late) && isLeft (Lexer.sourceSyntax "M.emlf" late) &&
-       isLeft (Lexer.validateProfileSelection LegacyEmlfV1 "M.emlf" late));
-    check "historical late legacy marker remains an ordinary comment"
-      (isRight (Lexer.validateProfileSelection LegacyEmlfV1 "M.emlf" "true\n-- mlf:syntax legacy-emlf-v1"));
+       isLeft (Lexer.validateProfileSelection MlfHaskellV1 "M.emlf" late));
+    check "late legacy marker is also rejected as a misplaced marker"
+      (isLeft (Lexer.validateProfileSelection MlfHaskellV1 "M.emlf" "True\n-- mlf:syntax legacy-emlf-v1"));
     check "MLF extension list and duplicate markers" (isLeft (mlfParse "{-# LANGUAGE GADTs #-}\n1") &&
       isLeft (mlfParse (mlfHeader ++ "1")))
   };
   mlfIdentityChecks = let {
-    profiles = [(,) LegacyEmlfV1 200, (,) SharedHaskellV1 201, (,) MetadataSyntax 202, (,) MlfHaskellV1 216];
+    profiles = [(,) SharedHaskellV1 201, (,) MetadataSyntax 202, (,) MlfHaskellV1 216];
     source name syntax = SourceModule "same.emlf" (Just name) Nothing [] [] [] [] [] Nothing syntax emptySourceFrontendDecls;
     key deps root = SourceCrate.sourceProfileKey (append deps [source "Main" root]);
     graphRead reader node = do {
@@ -3262,9 +3317,9 @@ module MLF.Tests.SharedFrontend where {
     }
   } in do {
     mapM_ test profiles;
-    mapM_ (\node -> check "malformed source syntax in both readers"
+    mapM_ (\node -> check "malformed or retired source syntax in both readers"
       (isLeft (Structure.fromSourceSyntax node) && isLeft (graphRead Structure.fromGraphSourceSyntax node)))
-      [Wire.VNode 216 [Wire.VInt 0], Wire.VNode 217 [], Wire.VNode 203 []];
+      [Wire.VNode 200 [], Wire.VNode 216 [Wire.VInt 0], Wire.VNode 217 [], Wire.VNode 203 []];
     let { newModule = source "A" MlfHaskellV1; tree = Structure.toSourceModule newModule;
           moduleMatches actual = case actual of {
             Right loaded -> SourceEquality.eqSourceModule newModule loaded; Left _ -> False
@@ -3286,7 +3341,7 @@ module MLF.Tests.SharedFrontend where {
     case BuiltinContext.prepareFresh "syntax-test" of {
       Right (BuiltinContext.RawPrelude ident count iface term available serial names env values protected contracts
              ((:) (SourceModule path owner exports imports ds cs ins bs body _ frontend) more)) -> let {
-        witness = SourceModule path owner exports imports ds cs ins bs body MlfHaskellV1 frontend;
+        witness = SourceModule path owner exports imports ds cs ins bs body SharedHaskellV1 frontend;
         altered = BuiltinContext.RawPrelude ident count iface term available serial names env values protected contracts ((:) witness more)
       } in check "changing only the builtin witness profile invalidates preparation"
         (case BuiltinContext.checkCompilerPrelude altered of {
@@ -3294,10 +3349,10 @@ module MLF.Tests.SharedFrontend where {
         });
       _ -> check "canonical builtin preparation for the witness control" False
     };
-    let { a = newModule; b = source "B" LegacyEmlfV1 };
+    let { a = newModule; b = source "B" SharedHaskellV1 };
     check "source cache binds root and every dependency profile" (
       not (eqString (key [a,b] MlfHaskellV1) (key [a,b] SharedHaskellV1)) &&
-      not (eqString (key [a,b] MlfHaskellV1) (key [source "A" LegacyEmlfV1,b] MlfHaskellV1)) &&
+      not (eqString (key [a,b] MlfHaskellV1) (key [source "A" SharedHaskellV1,b] MlfHaskellV1)) &&
       eqString (key [a,b] MlfHaskellV1) (key [b,a] MlfHaskellV1))
   };
   mlfScopeChecks = let {
@@ -3408,9 +3463,9 @@ module MLF.Tests.SharedFrontend where {
       mapM_ (\name -> refused both (mlfHeader ++ prefix ++ "data T = " ++ name ++ "\nmain = " ++ name)
         ("cannot redefine a primitive constructor: " ++ name)) ["True", "False"]
     }) ["","import qualified Via\n","module App where\n"];
-    accepted "data T = True\nmain = True" "Bool";
-    accepted "data T = False\nmain = False" "Bool";
-    accepted "main = ((\\x -> x) :: Ghost -> Ghost)" "Ghost -> Ghost";
+    refused both "data T = True\nmain = True" "cannot redefine a primitive constructor: True";
+    refused both "data T = False\nmain = False" "cannot redefine a primitive constructor: False";
+    refused both "main = ((\\x -> x) :: Ghost -> Ghost)" "name is not in scope: Ghost";
     check "private owner is not an importable or manifest module name" (isLeft (Separate.validModuleName owner));
     check "only an actual checked entry may own the private module"
       (isRight (Artifact.validateInterface (iface [owner] [(,) owner [owner]] (entry owner))) &&
@@ -3568,10 +3623,10 @@ module MLF.Tests.SharedFrontend where {
       (mlfHeader ++ "import MLF.Primitive\ndata T = T deriving Eq\ninstance Eq T where { (==) _ _ = True }\nT == T");
     check "duplicate manual and derived Eq instance is rejected"
       (isLeft duplicateDerivedEq);
-    check "shared accepts deriving (Eq, Ord, Show) and legacy does not synthesize derived instances"
+    check "shared and unmarked emlf accept deriving (Eq, Ord, Show)"
       (accept "data T = T deriving (Eq, Ord, Show)\nmain = if T == T && compare T T == EQ then show T else []" &&
-       case P.parseModule "Legacy.emlf" "data T = T deriving Eq\nmain = 1" of {
-         Right (SourceModule _ _ _ _ _ _ [] _ _ LegacyEmlfV1 _) -> True;
+       case P.parseModule "Default.emlf" "data T = T deriving Eq\nmain = 1" of {
+         Right (SourceModule _ _ _ _ _ _ [(SInstanceDecl _ _ _ _ _)] _ _ MlfHaskellV1 _) -> True;
          _ -> False
        });
     -- 2b. Builtin Ordering / Ord / Show & deriving (Ord, Show) semantics and hygiene
@@ -4279,10 +4334,10 @@ module MLF.Tests.SharedFrontend where {
         "f x | x, = 1", "case 0 of { n | True, -> n }", "f x | True, , x = 1",
         "f x | True, y <- x = y", "case 1 of { n | True, let { x = n }, x > 0 -> x }",
         "if { | True, False -> 0; | otherwise -> 1 }"]);
-    check "comma guards stay out of shared, legacy and unmarked source"
+    check "comma guards stay out of shared and retired legacy marker"
       (reject "f x | x, True = 1 | otherwise = 0" &&
-       isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nf x | x, true = 1 | otherwise = 0") &&
-       isLeft (P.parseModule "Default.emlf" "f x | x, true = 1 | otherwise = 0"));
+       isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nf x | x, True = 1 | otherwise = 0") &&
+       isRight (P.parseModule "Default.emlf" "f x | x, True = 1 | otherwise = 0"));
 
     -- Refutable unary constructor pattern guards in mlf-haskell-v1 (A06).
     mlfScriptInt
@@ -4356,13 +4411,13 @@ module MLF.Tests.SharedFrontend where {
         "f x | Pair a b <- x = a",
         "f x | Just (Just y) <- x = y",
         "f x | Just _ <- x = 1"]);
-    check "pattern guards stay out of shared, legacy and unmarked source"
+    check "pattern guards stay out of shared and retired legacy marker"
       (reject "f x | Just y <- x = y | otherwise = 0" &&
        isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nf x | Just y <- x = y | otherwise = 0") &&
-       isLeft (P.parseModule "Default.emlf" "f x | Just y <- x = y | otherwise = 0"));
+       isRight (P.parseModule "Default.emlf" "f x | Just y <- x = y | otherwise = 0"));
 
-    -- Shared & legacy syntax boundaries remain intact
-    check "shared syntax still rejects guarded equations and legacy keeps parse-time otherwise rule"
+    -- Shared syntax boundary remains intact
+    check "shared syntax still rejects guarded equations and retired legacy marker fails"
       (reject "f x | x > 0 = 1 | otherwise = 2\nmain = f 1" &&
        isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nchoose x | x > 0 = x\nmain = choose 1\n"))
   };
@@ -4590,16 +4645,10 @@ module MLF.Tests.SharedFrontend where {
         _ -> False
       });
 
-    -- 8. Legacy and shared syntax isolation
-    check "legacy syntax never interprets infix* or type as mlf-haskell-v1 declarations"
-      ((case P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\ninfixl 6 + 1\n" of {
-          Right m -> isEmptySourceFrontendDecls (Modules.sourceFrontendDecls m);
-          Left _ -> False
-        }) &&
-       (case P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\ntype T = Int\n1\n" of {
-          Right m -> isEmptySourceFrontendDecls (Modules.sourceFrontendDecls m);
-          Left _ -> False
-        }));
+    -- 8. Retired legacy marker and shared syntax isolation
+    check "retired legacy marker is rejected for fixity and type declarations"
+      (isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\ninfixl 6 + 1\n") &&
+       isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\ntype T = Int\n1\n"));
     check "shared-haskell-v1 rejects top-level/local fixity and type synonym declarations"
       (reject "infixl 6 +\nmain = 1" &&
        reject "type T = Int\nmain = 1" &&
@@ -4832,11 +4881,8 @@ module MLF.Tests.SharedFrontend where {
         Left err -> check ("shared-haskell-v1 positional strict field forces strict argument: " ++ C.prettyError err) False
       }
     };
-    check "legacy syntax never interprets newtype as mlf-haskell-v1 declaration"
-      (case P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nnewtype 1\n" of {
-        Right m -> isEmptySourceFrontendDecls (Modules.sourceFrontendDecls m);
-        Left _ -> False
-      });
+    check "retired legacy marker is rejected for newtype"
+      (isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nnewtype 1\n"));
 
     -- 6. Three-crate sealed .mlfci/.mlfco round-trip (CrateA -> CrateB -> CrateC)
     pBuiltin <- recursiveRight "prepare builtin prelude for PR 3 crates" Artifact.builtinPrelude;
@@ -5982,11 +6028,11 @@ module MLF.Tests.SharedFrontend where {
       templateGroupChecks;
       sourceCandidateChecks;
       rebuiltHashChecks;
-      check "legacy malformed pragma comment"
-        (isRight
+      check "mlf malformed pragma rejected"
+        (isLeft
            (P.parseModule "Legacy.emlf" "{-# LANGUAGE X, #-}\nmodule Legacy where\nmain = 1\n"));
-      check "legacy pragma-shaped ordinary comment"
-        (isRight
+      check "mlf pragma-shaped comment rejected"
+        (isLeft
            (P.parseModule "Legacy.emlf"
               "{-# arbitrary legacy comment -}\nmodule Legacy where\nmain = 1\n"));
       check "shared malformed pragma rejected"
@@ -6105,7 +6151,7 @@ module MLF.Tests.SharedFrontend where {
               (prologue ++
                "{-# LANGUAGE Strict #-}\nmodule Example where\nimport MLF.Primitive\nmain = 1\n")));
       check "profile mismatch rejected"
-        (isLeft (P.parseModuleWithProfile LegacyEmlfV1 "Example.hs" (source "main = 1")));
+        (isLeft (P.parseModuleWithProfile MlfHaskellV1 "Example.hs" (source "main = 1")));
       check "facade import optional"
         (isRight (P.parseModule "Example.hs" (prologue ++ "module Example where\nmain = 1\n")));
       check "selective facade accepted"

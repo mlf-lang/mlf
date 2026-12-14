@@ -708,7 +708,7 @@ lexicalQueryWith (compileSpec, linkFile) directory = do
   root <- makeAbsolute (directory ++ "/parsed")
   createDirectoryIfMissing True root
   let name path = fromString (root ++ "/" ++ path)
-      source = "module Main where\ndata Parcel = Parcel Int\nbox = \\x -> Parcel x\nopen (Parcel x) = x\nclass Score a where { score : a -> Int }\ninstance Score Int where { score x = pick x 9 }\npick = \\outer -> \\inner -> outer\nsecond = \\x -> \\x -> x\ntwice = \\f -> \\x -> f (f x)\npoly = let id = \\x -> x in id id\napplyScore = \\arg -> score arg\nsignedLetScore : Int -> Int\nsignedLetScore = \\x -> let v = x in score v\nsignedMethodAlias : Int -> Int\nsignedMethodAlias = \\x -> let method = score in method x\nletScore = \\arg -> let arg = arg in score arg\ntypedScore = \\(v :: Int) -> score v\nscoped : forall a. a -> a\nscoped = \\(v :: a) -> v\nmain = if scoped (poly true) then open (box (poly (typedScore (letScore (applyScore (twice (\\v -> v) (pick (signedMethodAlias (signedLetScore 35)) (second 5 11)))))))) else 0\n"
+      source = "module Main where\nimport MLF.Primitive (Int, Bool(..))\ndata Parcel = Parcel Int\nbox = \\x -> Parcel x\nopen (Parcel x) = x\nclass Score a where { score :: a -> Int }\ninstance Score Int where { score x = pick x 9 }\npick = \\outer -> \\inner -> outer\nsecond = \\x -> \\x -> x\ntwice = \\f -> \\x -> f (f x)\npoly = let id = \\x -> x in id id\napplyScore = \\arg -> score arg\nsignedLetScore :: Int -> Int\nsignedLetScore = \\x -> let v = x in score v\nsignedMethodAlias :: Int -> Int\nsignedMethodAlias = \\x -> let method = score in method x\nletScore = \\arg -> let v = arg in score v\ntypedScore = \\(v :: Int) -> score v\nscoped :: forall a. a -> a\nscoped = \\(v :: a) -> v\nmain = if scoped (poly True) then open (box (poly (typedScore (letScore (applyScore (twice (\\v -> v) (pick (signedMethodAlias (signedLetScore 35)) (second 5 11)))))))) else 0\n"
       capture _ _ _ _ plan _ _ = plan
       bodyTag (T.SCallSite _ _ body) = bodyTag body
       bodyTag (T.SSignature body _) = bodyTag body
@@ -815,7 +815,7 @@ lexicalQueryWith (compileSpec, linkFile) directory = do
   Host.v_writeFile (name "Main.emlf") source
   (restored,reused) <- fileRun
   check "restoring the checked layout reuses the complete graph" (restored == 35 && and reused)
-  let editedCall line = if line == "applyScore = \\arg -> score arg" then "applyScore : Int -> Int\napplyScore = \\arg -> score false" else line
+  let editedCall line = if line == "applyScore = \\arg -> score arg" then "applyScore :: Int -> Int\napplyScore = \\arg -> score False" else line
   Host.v_writeFile (name "Main.emlf") (fromString (unlines (map editedCall (lines (HostText.unpack source)))))
   badCall <- compileSpec (name "spec") (name "checked")
   case badCall of
@@ -828,11 +828,12 @@ lexicalQueryWith (compileSpec, linkFile) directory = do
   -- The as-pattern reads that binding through its own lexical slot.
   writeFile (root ++ "/Main.emlf") (unlines
         [ "module Main where"
+        , "import MLF.Primitive (Int)"
         , "data Parcel = Parcel Int"
-        , "class Wrap a where { wrap : a -> Parcel }"
+        , "class Wrap a where { wrap :: a -> Parcel }"
         , "instance Wrap Int where { wrap x = Parcel x }"
         , "open (Parcel n) = n"
-        , "choose : Int -> Int"
+        , "choose :: Int -> Int"
         , "choose = \\x -> case wrap x of { p@(Parcel _) -> open p }"
         , "main = choose 35"
         ])
@@ -842,7 +843,8 @@ lexicalQueryWith (compileSpec, linkFile) directory = do
     (aliasValue == 35 && aliasWarm == 35 && and aliasHits)
   let writeProbe outer inner used = writeFile (root ++ "/Main.emlf") (unlines
         [ "module Main where"
-        , "class Score a where { score : a -> Int }"
+        , "import MLF.Primitive (Int, addInt)"
+        , "class Score a where { score :: a -> Int }"
         , "instance Score Int where { score n = n }"
         , "probe = \\step -> \\" ++ outer ++ " -> let " ++ inner ++ " = step " ++ outer ++ " in score " ++ used
         , "main = probe (\\n -> addInt n 24) (11 :: Int)"
@@ -851,11 +853,11 @@ lexicalQueryWith (compileSpec, linkFile) directory = do
         writeProbe outer inner used
         (value,hits) <- fileRun
         pure (value,length (filter not hits))
-  (initial,_) <- probe "x" "x" "x"
-  both <- probe "y" "y" "y"
-  inner <- probe "y" "z" "z"
-  capture <- probe "y" "z" "y"
-  replay <- probe "y" "z" "y"
+  (initial,_) <- probe "a" "x" "x"
+  both <- probe "b" "y" "y"
+  inner <- probe "b" "z" "z"
+  capture <- probe "b" "z" "b"
+  replay <- probe "b" "z" "b"
   check "renamed local call sites reuse all groups and rebinding invalidates probe and main"
     (initial == 35 && [both,inner,capture,replay] == [(35,0),(35,0),(11,2),(11,0)])
   published <- Bytes.readFile headFile
@@ -2532,7 +2534,7 @@ p0AuditRegressions directory = do
   check "ArtifactStructure roundtrip preserves outer local capture across inner named SCase" (vCase == 35)
 
   -- P0-3: ordinaryRecursiveSource and methodScopeReads cover SLocal* uniformly with named nodes
-  raw3 <- expect (Parser.parseModule "Main.emlf" "module Main where\nf = \\x -> let { g :: Int -> Int; g y = y } in g x\nmain = f 7\n")
+  raw3 <- expect (Parser.parseModule "Main.emlf" "module Main where\nimport MLF.Primitive (Int)\nf = \\x -> let { g :: Int -> Int; g y = y } in g x\nmain = f 7\n")
   clean3 <- expect (Separate.cleanParsedReserving False raw3)
   plan3 <- expect (Crate.prepareFileCrate (\_ _ _ _ p _ _ -> p) spec [] [clean3])
   let fRow@(_, _, fRhs) = case [r | r@(n, _, _) <- Source.planSourceInputs plan3, n == owner] of
@@ -3144,7 +3146,7 @@ p0AuditRegressions directory = do
   let inner = "let { f :: forall a. C a => a -> a; f x = x } in 35"
       moduleFor e = fromString ("module Main where\nclass C a where { m :: a -> Int }\nmain = printInt (" ++ e ++ ")\n")
   forM_ [inner,"let result = (" ++ inner ++ ") in result",
-         "let result = (let rec { f :: forall a. C a => a -> a; f x = if true then x else f x } in 35) in result",
+         "let result = (let { f :: forall a. C a => a -> a; f x = if True then x else f x } in 35) in result",
          "let result = ((\\n -> n) (" ++ inner ++ ")) in result",
          "let apply = (\\u -> let result = (" ++ inner ++ ") in result) in apply 0"] $ \e -> do
     compiled <- Compiler.compile "Main.emlf" (moduleFor e)
@@ -3682,7 +3684,7 @@ p0AuditRegressions directory = do
         (i1 == 2 && r1 == 0 && i2 == 0 && r2 == 2 && i3 == 2 && r3 == 0 && b1 == b2 && b2 == b3 && not (null b1))
     let mkMod mName imps cls insts vals body =
           T.SourceModule (fromString (HostText.unpack mName ++ ".emlf")) (T.Just mName) T.Nothing imps [] cls insts
-            [(n, T.Nothing, e) | (n, e) <- vals] body T.LegacyEmlfV1 T.emptySourceFrontendDecls
+            [(n, T.Nothing, e) | (n, e) <- vals] body T.MlfHaskellV1 T.emptySourceFrontendDecls
         libMod = mkMod "LibA11" [] [] [] [(sentinel, T.SIntLit 35)] T.Nothing
         libPrimMod = mkMod "LibA11P" [] [] [] [("$MLF.Primitive.free-local:x", T.SIntLit 35)] T.Nothing
         impLib sel = T.Import "LibA11" False T.Nothing sel
@@ -3704,17 +3706,18 @@ p0AuditRegressions directory = do
               T.Right (de, _) -> case Runtime.integer (Runtime.evaluate de (Runtime.REnv M.empty) (X.erase (Compiler.compiledTerm out))) of
                 T.Left e -> Left (HostText.unpack e)
                 T.Right n -> Right n
+        impPrim = T.Import "MLF.Primitive" False T.Nothing T.Everything
         clsA11 = T.SClassDecl "CA11" [("a", T.Star)] [] [(sentinel, ar10 (T.STVar "a") intTy10)]
         instA11 = T.SInstanceDecl [] [] "CA11" [intTy10] [(sentinel, T.SLam "u" T.Nothing (T.SIntLit 35))]
         extCls = T.SClassDecl "CA11E" [("a", T.Star)] [] [("pickA11", ar10 (T.STVar "a") intTy10)]
-        libCls = mkMod "LibA11" [] [extCls] [] [(sentinel, T.SIntLit 35)] T.Nothing
+        libCls = mkMod "LibA11" [impPrim] [extCls] [] [(sentinel, T.SIntLit 35)] T.Nothing
         modCases =
           [ ("explicit-import", [libMod], \e -> mkMod "MainA11" [impLib (T.Only [T.ExportValue sentinel])] [] [] [] (T.Just e), True),
             ("open-import", [libMod], \e -> mkMod "MainA11" [impLib T.Everything] [] [] [] (T.Just e), True),
             ("hidden-import", [libMod], \e -> mkMod "MainA11" [impLib (T.Hiding [T.ExportValue sentinel])] [] [] [] (T.Just e), False),
-            ("instance-import", [libCls], \e -> mkMod "MainA11" [impLib T.Everything] [] [T.SInstanceDecl [] [] "CA11E" [intTy10] [("pickA11", T.SLam "p" T.Nothing e)]] [] (T.Just (T.SApp (T.SVar "pickA11") (T.SIntLit 0))), True),
+            ("instance-import", [libCls], \e -> mkMod "MainA11" [impPrim, impLib T.Everything] [] [T.SInstanceDecl [] [] "CA11E" [intTy10] [("pickA11", T.SLam "p" T.Nothing e)]] [] (T.Just (T.SApp (T.SVar "pickA11") (T.SIntLit 0))), True),
             ("own-value", [], \e -> mkMod "MainA11" [] [] [] [(sentinel, T.SIntLit 35)] (T.Just e), True),
-            ("own-class", [], \e -> mkMod "MainA11" [] [clsA11] [instA11] [] (T.Just (T.SApp e (T.SIntLit 0))), True)
+            ("own-class", [], \e -> mkMod "MainA11" [impPrim] [clsA11] [instA11] [] (T.Just (T.SApp e (T.SIntLit 0))), True)
           ]
     forM_ modCases $ \(tag, envMods, buildM, lexOk) -> do
       let mBad = buildM missA11
@@ -4082,7 +4085,7 @@ p0AuditRegressions directory = do
                   else matchExpr
                 withConv = T.SLet "conv" (T.SLam "s" T.Nothing (T.SIntLit 7)) body
                 root = extraLet falseFn withConv
-            in T.SourceModule "Main.emlf" (T.Just "Main") T.Nothing [qPrimImport] [] [] [] [] (T.Just root) T.LegacyEmlfV1 T.emptySourceFrontendDecls
+            in T.SourceModule "Main.emlf" (T.Just "Main") T.Nothing [qPrimImport] [] [] [] [] (T.Just root) T.MlfHaskellV1 T.emptySourceFrontendDecls
           evalLinkedProg lm lower = case Classes.canonicalSourceProgram Set.empty (Modules.linkedProgram lm) of
             T.Left err -> Left (HostText.unpack err)
             T.Right modCanonical -> case lower modCanonical of
@@ -4157,7 +4160,7 @@ p0AuditRegressions directory = do
                      T.SAlternative (T.SDefaultPattern T.Nothing) (T.SIntLit 11)])
                   idBind (T.SAnn (T.SIntLit 0) (T.SAnnotation [] (T.STVar "a")))
             in T.SourceModule "Main.emlf" (T.Just "Main") T.Nothing [qPrimImport] [] [] [] []
-              (T.Just (T.SLet "textFromChars" badConv body)) T.LegacyEmlfV1 T.emptySourceFrontendDecls
+              (T.Just (T.SLet "textFromChars" badConv body)) T.MlfHaskellV1 T.emptySourceFrontendDecls
       mQualLocalW <- rtMod mQualLocal
       mQualFallbackW <- rtMod mQualFallback
       mConvShadowW <- rtMod mConvShadow
@@ -4401,7 +4404,7 @@ p0AuditRegressions directory = do
               (T.SCase (T.SStringLit "x")
                 [T.SAlternative (T.SOverloadedStringPattern (T.CharString [120]) "P.eqString" "P.textFromChars") (T.SVar "answer"),
                  T.SAlternative (T.SDefaultPattern T.Nothing) (T.SIntLit 11)])))
-            T.LegacyEmlfV1 T.emptySourceFrontendDecls
+            T.MlfHaskellV1 T.emptySourceFrontendDecls
           maxSlotCheck = case Modules.resolveSourceRoot T.NoImplicitPrelude [maxSlotMod] of
             T.Left _ -> False
             T.Right crate ->

@@ -53,12 +53,13 @@ def check_crates(run, work, compiler, reference=None):
     # variable beyond C's first argument. The client must pass both classes.
     provider = work / "Provider.emlf"
     provider.write_text("module Provider where\n"
-                        "class C a where { c : a -> Bool }\n"
-                        "class D a where { d : a -> Bool }\n"
+                        "import MLF.Primitive (Bool)\n"
+                        "class C a where { c :: a -> Bool }\n"
+                        "class D a where { d :: a -> Bool }\n"
                         "run f g x = if c x then f (g x) else if d (g x) then g x else f (g x)\n")
     client = work / "Main.emlf"
-    client.write_text("module Main where\nimport Provider\n"
-                      "instance C Int where { c x = true }\ninstance D Int where { d x = true }\n"
+    client.write_text("module Main where\nimport MLF.Primitive (Int, Bool(..), addInt, printInt)\nimport Provider\n"
+                      "instance C Int where { c x = True }\ninstance D Int where { d x = True }\n"
                       "main = printInt (run (\\n -> n) (\\n -> addInt n 1) (41 :: Int))\n")
     compile_unit(reference or compiler, "qualified-library", provider, "provider", "", [], no_prelude=True)
     compile_unit(compiler, "qualified-client", client, "client", "Main", [str(work / "qualified-library.mlfci")],

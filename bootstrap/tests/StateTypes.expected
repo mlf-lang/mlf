@@ -45,11 +45,11 @@ repackage-action-as-region-polymorphic	REJECT	Inference
 existential-coercion-escape	REJECT	Inference
 opaque-package-read-attack	REJECT	Inference
 opaque-package-write-attack	REJECT	Inference
-redefine-st	REJECT	Inference
-redefine-array	REJECT	Inference
-construct-opaque-st	REJECT	Inference
-construct-opaque-array	REJECT	Inference
-pattern-opaque-st	REJECT	Inference
+redefine-st	REJECT	ModuleResolution
+redefine-array	REJECT	ModuleResolution
+construct-opaque-st	REJECT	ModuleResolution
+construct-opaque-array	REJECT	ModuleResolution
+pattern-opaque-st	REJECT	ModuleResolution
 st-wrong-arity	REJECT	Inference
 array-wrong-arity	REJECT	Inference
 st-region-wrong-kind	REJECT	Inference

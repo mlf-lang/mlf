@@ -196,7 +196,7 @@ module Bootstrap.Parsec where {
       Right a -> pPure a
     };
   runParser :: forall a. Parser a -> String -> Scanned -> Either String a;
-  runParser = runParserWithProfile LegacyEmlfV1;
+  runParser = runParserWithProfile MlfHaskellV1;
   runParserWithProfile :: forall a. SourceSyntax ->
                                     Parser a -> String -> Scanned -> Either String a;
   runParserWithProfile = runParserWithProfileInPackage "main";
@@ -294,13 +294,11 @@ module Bootstrap.Parsec where {
            ParseState _ _ _ syntax _ _ _ -> PSuccess syntax state False
          });
   pBySyntax :: forall a. Parser a -> Parser a -> Parser a;
-  pBySyntax shared legacy =
-    byProfile isSharedSyntax shared legacy;
+  pBySyntax shared other =
+    byProfile isSharedSyntax shared other;
   byProfile :: forall a. (SourceSyntax -> Bool) -> Parser a -> Parser a -> Parser a;
   byProfile predicate yes no =
     pBind pSourceSyntax (\syntax -> if predicate syntax then yes else no);
-  bySurface :: forall a. Parser a -> Parser a -> Parser a;
-  bySurface = byProfile isHaskellSurfaceSyntax;
   byMlfHaskell :: forall a. Parser a -> Parser a -> Parser a;
   byMlfHaskell = byProfile isMlfHaskellSyntax
 }

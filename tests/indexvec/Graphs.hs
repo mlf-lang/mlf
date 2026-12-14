@@ -408,12 +408,12 @@ lastFileReadOrderChecks = do
 capturedGivenChecks :: IO ()
 capturedGivenChecks = do
   let source = H.literal (unlines
-        ["class Score a where { score : a -> Int };"
+        ["class Score a where { score :: a -> Int };"
         ,"instance Score Int where { score = \\n -> addInt n 10 };"
         ,"instance Score Bool where { score = \\b -> if b then 100 else 0 };"
-        ,"let rec { loop fuel x = if eqInt fuel 0 then score x else"
+        ,"let { loop fuel x = if eqInt fuel 0 then score x else"
         ,"  let helper = \\y -> addInt (score y) (loop (subInt fuel 1) x) in"
-        ,"  addInt (helper 1) (helper true) } in loop 1 3"])
+        ,"  addInt (helper 1) (helper True) } in loop 1 3"])
   compiled <- Compiler.compile "CapturedGivens.emlf" source >>= \outcome -> case outcome of
     T.Left err -> fail (H.unpack (CompilerCore.prettyError err))
     T.Right result -> pure result
@@ -1129,11 +1129,11 @@ packageChecks = do
       identityCheck iface = case Artifact.validateBuiltinOwnership iface of
         T.Left message -> Left (H.unpack message)
         T.Right _ -> Right ()
-  check "current IO-world builtin identity admitted" (Right ())
-    (identityCheck (builtin "mlf:builtin-shared-haskell-v1:15" ["MLF.Primitive","Prelude"]))
+  check "current builtin identity admitted" (Right ())
+    (identityCheck (builtin "mlf:builtin-shared-haskell-v1:16" ["MLF.Primitive"]))
   check "preceding builtin identity rejected" (Left "stale or forged builtin crate identity")
-    (identityCheck (builtin "mlf:builtin-shared-haskell-v1:12" ["MLF.Primitive","Prelude"]))
-  let bogus = builtin "wrong" ["Prelude","MLF.Primitive"]
+    (identityCheck (builtin "mlf:builtin-shared-haskell-v1:15" ["MLF.Primitive","Prelude"]))
+  let bogus = builtin "wrong" ["MLF.Primitive"]
       source = T.SourceModule "Shared.hs" (T.Just "Shared") T.Nothing [] [] [] [] [] T.Nothing T.SharedHaskellV1 T.emptySourceFrontendDecls
       noLoad _ = error "invalid dependency reached the loader or installer"
       spec = Crate.CrateSpec "example" "" T.NoImplicitPrelude [] [] "cache" "prelude"
@@ -1142,8 +1142,10 @@ packageChecks = do
     (T.Left expected,T.Left actual) -> check "caller supplied Prelude metadata receives full validation"
       (H.unpack expected) (H.unpack actual)
     _ -> fail "invalid caller supplied Prelude metadata was accepted"
-  check "incomplete current builtin rejected" (Left "builtin crate must own exactly Prelude and MLF.Primitive")
-    (identityCheck (builtin "mlf:builtin-shared-haskell-v1:15" ["Prelude"]))
+  check "retired Prelude ownership rejected" (Left "builtin crate must own exactly MLF.Primitive")
+    (identityCheck (builtin "mlf:builtin-shared-haskell-v1:16" ["Prelude"]))
+  check "extra Prelude ownership rejected" (Left "builtin crate must own exactly MLF.Primitive")
+    (identityCheck (builtin "mlf:builtin-shared-haskell-v1:16" ["MLF.Primitive","Prelude"]))
   let direct = M.fromList H.v_compareString
                  [(H.literal k,S.fromList H.v_compareString (map H.literal ns))
                   | (k,ns) <- [("A",["B","External"]),("B",["A"]),("Alone",[])]]
@@ -1152,12 +1154,12 @@ packageChecks = do
     [(H.unpack k, map H.unpack (S.toList ns)) | (k,ns) <- M.toList (Modules.moduleReach direct)]
 
 methodOwnerChecks = do
-  let primitive = T.SourceModule "<MLF.Primitive>" (T.Just "MLF.Primitive") T.Nothing [] [] [] [] [] T.Nothing T.LegacyEmlfV1 T.emptySourceFrontendDecls
+  let primitive = T.SourceModule "<MLF.Primitive>" (T.Just "MLF.Primitive") T.Nothing [] [] [] [] [] T.Nothing T.MlfHaskellV1 T.emptySourceFrontendDecls
       right (T.Right value) = pure value
       right (T.Left message) = fail (H.unpack message)
-  source <- right (Parser.parseModule "Owner.emlf" (H.literal (unlines ["module Owner where","class Inspect a where { inspect : a -> Bool }",
-    "class Mark a where { mark : a -> Bool }","instance Inspect Bool where { inspect x = x }",
-    "instance Mark Bool where { mark x = inspect x }","use : Bool -> Bool","use x = inspect x"])))
+  source <- right (Parser.parseModule "Owner.emlf" (H.literal (unlines ["module Owner where","import MLF.Primitive","class Inspect a where { inspect :: a -> Bool }",
+    "class Mark a where { mark :: a -> Bool }","instance Inspect Bool where { inspect x = x }",
+    "instance Mark Bool where { mark x = inspect x }","use :: Bool -> Bool","use x = inspect x"])))
   plan <- right (Crate.prepareFileCrate (\_ _ _ _ plan _ _ -> plan)
     (Crate.CrateSpec "owner" "" T.NoImplicitPrelude [] [] "" "") [] [primitive,source])
   protectedPlan <- right (Source.initializeProtection plan M.empty)
@@ -1877,11 +1879,11 @@ resolverChecks = do
     (True,True,True) (moduleOf 1 /= Nothing,moduleOf 1 == moduleOf 4,moduleOf 1 /= moduleOf 0)
   check "unnamed positional masks retain the caller's fallback" (Nothing :: Maybe String)
     (case D.lookupInstanceScope visibility 0 of { T.Nothing -> Nothing; T.Just _ -> Just "unexpected owner" })
-  let primitive = T.SourceModule "<MLF.Primitive>" (T.Just "MLF.Primitive") T.Nothing [] [] [] [] [] T.Nothing T.LegacyEmlfV1 T.emptySourceFrontendDecls
+  let primitive = T.SourceModule "<MLF.Primitive>" (T.Just "MLF.Primitive") T.Nothing [] [] [] [] [] T.Nothing T.MlfHaskellV1 T.emptySourceFrontendDecls
   ownerModules <- mapM parsed
-    [("Api","module Api where\nclass Inspect a where { inspect : a -> Bool }\n"),
-     ("Only","module Only () where\nimport Api\ninstance Inspect Int where { inspect x = true }\ninstance Inspect Bool where { inspect x = x }\n"),
-     ("Mixed","module Mixed where\nimport Api\ndata Box = Box\ninstance Inspect Box where { inspect x = true }\nuse = inspect Box\n")]
+    [("Api","module Api where\nimport MLF.Primitive\nclass Inspect a where { inspect :: a -> Bool }\n"),
+     ("Only","module Only () where\nimport MLF.Primitive\nimport Api\ninstance Inspect Int where { inspect x = True }\ninstance Inspect Bool where { inspect x = x }\n"),
+     ("Mixed","module Mixed where\nimport MLF.Primitive\nimport Api\ndata Box = Box\ninstance Inspect Box where { inspect x = True }\nuse = inspect Box\n")]
   ownerCrate <- right (Modules.resolveCrate T.NoImplicitPrelude M.empty mangle (primitive:ownerModules))
   let localModules = filter ((=="Mixed") . H.unpack . Modules.moduleIdentity . Modules.resolvedSource)
         (Modules.resolvedCrateModules ownerCrate)
@@ -1898,10 +1900,10 @@ resolverChecks = do
         (case D.scopeAt owned v of { T.Just n -> Just n; T.Nothing -> Nothing })
     _ -> error "instance-owner inventory no longer follows resolved declarations"
   let runScoped imports = do
-        modules <- mapM parsed [("Inspect","module Inspect where\nclass Inspect a where { inspect : a -> Bool }\n"),
-          ("Inst","module Inst () where\nimport Inspect\ninstance Inspect Int where { inspect = \\x -> true }\n"),
-          ("A","module A (f) where\nimport Inspect\n" ++ imports ++ "f :: Bool\nf = inspect (1 :: Int)\n"),
-          ("Main","module Main where\nimport A\nimport Inst ()\nmain = f\n")]
+        modules <- mapM parsed [("Inspect","module Inspect where\nimport MLF.Primitive\nclass Inspect a where { inspect :: a -> Bool }\n"),
+          ("Inst","module Inst () where\nimport MLF.Primitive\nimport Inspect\ninstance Inspect Int where { inspect = \\x -> True }\n"),
+          ("A","module A (f) where\nimport MLF.Primitive\nimport Inspect\n" ++ imports ++ "f :: Bool\nf = inspect (1 :: Int)\n"),
+          ("Main","module Main where\nimport MLF.Primitive\nimport A\nimport Inst ()\nmain = f\n")]
         Compiler.compileLinked T.NoImplicitPrelude (primitive:modules)
   visible <- runScoped "import Inst ()\n"
   case visible of
@@ -1909,7 +1911,7 @@ resolverChecks = do
   hidden <- runScoped ""
   case hidden of
     T.Left _ -> pure (); T.Right _ -> error "importer granted an instance to a different defining module"
-  dictSource <- parsed ("DictRec",unlines ["module DictRec where",
+  dictSource <- parsed ("DictRec",unlines ["module DictRec where","import MLF.Primitive",
     "class Tag a where { tag :: a -> Int }","instance Tag Int where { tag x = getName x }",
     "getName :: Int -> Int","getName x = tag x","untouched x = x"])
   dictPlan <- right (Crate.prepareFileCrate (\_ _ _ _ plan _ _ -> plan)
@@ -1921,7 +1923,7 @@ resolverChecks = do
   unless (not (null dictGroups) && not (any mixedDictGroup dictGroups) &&
           not (any (Source.isCopied . Source.sourceRhs) (Source.planSources dictPlan)))
     (error "copied helper incorrectly merged a source and dictionary SCC")
-  headerLib <- parsed ("HeaderLib","module HeaderLib (value) where\nvalue :: Int\nvalue = 4\nprivate = 8\n")
+  headerLib <- parsed ("HeaderLib","module HeaderLib (value) where\nimport MLF.Primitive\nvalue :: Int\nvalue = 4\nprivate = 8\n")
   headerVia <- parsed ("HeaderVia","module HeaderVia (module L) where\nimport HeaderLib as L\n")
   headerMain <- parsed ("Main","module Main (main) where\nimport HeaderVia\nmain = value\n")
   let preparedInput count = H.v_concatStringList (replicate count "λ😀:0")
@@ -3682,7 +3684,7 @@ layoutTokenChecks = do
       let frames = Layout.Explicit delimiter:outer
           t = token 3 text
           previous = T.Just (Lexer.Token "first" 2 1 2 6)
-      forM_ [T.SharedHaskellV1,T.LegacyEmlfV1,T.MlfHaskellV1] $ \shared ->
+      forM_ [T.SharedHaskellV1,T.MlfHaskellV1] $ \shared ->
         check "one-token layout agrees with the ordinary frame rules"
           (map view (Layout.normalLayout shared frames previous t follow end))
           (map view (Layout.normal shared frames previous t follow end))

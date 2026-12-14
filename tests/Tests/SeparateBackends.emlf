@@ -69,16 +69,19 @@ cliProgram backends (Quint _ mode libraries source expected) = withScratch (\dir
   compiler <- selectedCompiler
   root <- B.rightCase (parseModule "Main.emlf" source)
   graph <- B.rightCase (loadModuleMap (M.fromList (S.map (\((,) n text) -> (,) n ((,) (n ++ ".emlf") text)) libraries)) root)
-  let originals = M.insert "Main" source (M.fromList libraries)
+  let rootId = moduleIdentity root
+  let specEntry = if eqString rootId "<script>" then "Main" else rootId
+  let originals = M.insert rootId source (M.fromList libraries)
   paths <- S.mapM (\m -> do
     let name = moduleIdentity m
-    let path = directory ++ "/sources/" ++ H.stringMap (\c -> if c == 46 then 47 else c) name ++ ".emlf"
+    let slot = if eqString name "<script>" then "Main" else name
+    let path = directory ++ "/sources/" ++ H.stringMap (\c -> if c == 46 then 47 else c) slot ++ ".emlf"
     text <- S.maybe (B.failCase ("fixture missing " ++ name)) return (M.lookup name originals)
     O.mkdir (O.parent path)
     writeFile path text
-    return ((,) name path)) graph
+    return ((,) slot path)) graph
   let prefix = directory ++ "/main"
-  spec <- writeSpec directory fixtureIdentity "Main" mode paths [] prefix
+  spec <- writeSpec directory fixtureIdentity specEntry mode paths [] prefix
   compileSpec compiler spec prefix
   iface <- bind (Artifact.readInterface (prefix ++ ".mlfci")) B.rightCase
   _ <- bind (Artifact.readObject (prefix ++ ".mlfco") iface) B.rightCase

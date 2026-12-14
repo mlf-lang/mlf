@@ -75,9 +75,9 @@ main = do
         check ("decoded Prelude Eq/IsString/Monad consumer " ++ name) (not (null (A.crateBindings (A.objectInterface obj))))
         pure obj
   _ <- checkFacade "ViaDefault" T.ImplicitPrelude "" [(bp,builtin)]
-  _ <- checkFacade "ViaSelective" T.NoImplicitPrelude "import Prelude (IO, Int, Char, Monad, return, (>>=), Eq, (==), IsString, fromString)" [(bp,builtin)]
-  _ <- checkFacade "ViaHiding" T.NoImplicitPrelude "import Prelude hiding (Monad, return, bind)\nimport MLF.Primitive (Monad, return, bind)" [(bp,builtin)]
-  facade <- compileText base "Facade" "" T.NoImplicitPrelude "module Facade (module P) where\nimport Prelude as P\n" [(bp,builtin)]
+  _ <- checkFacade "ViaSelective" T.NoImplicitPrelude "import MLF.Primitive (IO, Int, Char, Monad, return, (>>=), Eq, (==), IsString, fromString)" [(bp,builtin)]
+  _ <- checkFacade "ViaHiding" T.NoImplicitPrelude "import MLF.Primitive hiding (bind)\nimport MLF.Primitive (bind)" [(bp,builtin)]
+  facade <- compileText base "Facade" "" T.NoImplicitPrelude "module Facade (module P) where\nimport MLF.Primitive as P\n" [(bp,builtin)]
   _ <- checkFacade "ViaReexport" T.NoImplicitPrelude "import Facade" [(bp,builtin),(B.literal (base ++ "/Facade.mlfci"),facade)]
   putStrLn "BEGIN compile producer"
   provider <- compile base "Provider" "" " (who, Choice(Only), makeOther)"

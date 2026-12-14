@@ -113,7 +113,7 @@ module Bootstrap.PreparedLibraries
     (interfaces raw));
   validateRegistry raw@(RawLibrary identity schema _ sources objects witnesses) = do {
     ensure (digest identity && eqString schema librarySchema) "prepared library build identity is stale";
-    ensure (eqList SourceEquality.eqSourceModule witnesses [Modules.preludeSource, Modules.primitiveSource])
+    ensure (eqList SourceEquality.eqSourceModule witnesses [Modules.primitiveSource])
       "prepared library canonical builtin source witness is stale";
     ensure (not (null sources) && not (null objects)) "prepared library inventory is empty";
     Artifact.uniqueNames "prepared library source" (map sourceName sources);
@@ -187,7 +187,7 @@ module Bootstrap.PreparedLibraries
   };
   prepareFresh :: String -> PreludeMode -> [] LibrarySource -> [] LibraryObject -> IO (Either String RawLibrary);
   prepareFresh identity mode sources objects = do {
-    let { raw = RawLibrary identity librarySchema mode sources objects [Modules.preludeSource, Modules.primitiveSource] };
+    let { raw = RawLibrary identity librarySchema mode sources objects [Modules.primitiveSource] };
     admitted <- admitLibrary raw;
     ioReturn (mapEither (\_ -> raw) admitted)
   };

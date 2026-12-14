@@ -14,7 +14,7 @@ import qualified MLF.Host.Base as B
 expect x=case x of T.Left e->error(B.unpack e);T.Right y->pure y
 check n b=if b then putStrLn("PASS "++n) else error n
 main=do
- resolution<-expect(Mod.resolveCrate T.NoImplicitPrelude M.empty Sep.stableName [Mod.preludeSource,Mod.primitiveSource])
+ resolution<-expect(Mod.resolveCrate T.NoImplicitPrelude M.empty Sep.stableName [Mod.primitiveSource])
  let modules=Mod.resolvedCrateModules resolution
      values=concatMap (Mod.renamedValues.Mod.resolvedContents) modules
      classes=concatMap (Mod.renamedClasses.Mod.resolvedContents) modules

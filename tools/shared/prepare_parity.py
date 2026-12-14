@@ -27,8 +27,6 @@ IDENTITY = 'MLF/shared-haskell-v1 GHC'
 CORPUS = ('Tests.Helpers', 'Tests.Map', 'Tests.Set', 'Tests.Figure12',
           'Tests.Oracle', 'Tests.Corpus', 'CorpusMain')
 
-PRAGMA = ('{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, '
-          'FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings, KindSignatures #-}\n')
 MLF_HASKELL_PRAGMA = (
     '{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, '
     'FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings, '
@@ -39,35 +37,6 @@ ALLOWED_PRIMITIVE_HIDING = {
     'Tests.Helpers': frozenset({'Eq', 'Ord', 'compare', 'Show', 'show', 'fail', 'fmap'}),
     'Tests.Oracle': frozenset({'fail'}),
 }
-LEGACY_RESERVED_WORDS = frozenset({'true', 'false', 'Unit', 'rec'})
-MLF_HASKELL_SCAN = re.compile(
-    r'"|\{-|'
-    r"(?<![\w'])'(?:[^'\\\r\n]|\\(?:" + STRING_ESCAPE.pattern + r"))'|"
-    r'[' + re.escape(OPERATORS) + r']+|'
-    r"(?<![\w'])[A-Za-z_][A-Za-z0-9_']*(?![\w'])"
-)
-# Consume comments and strings whole before matching legacy boolean literals
-# and type annotations. In particular, keep embedded guest programs intact.
-TOKENS = re.compile(
-    r'--[^\n]*|"(?:[^"\\]|\\.)*"|\b(?:true|false)\b|'
-    r'(?P<recursive>\blet[ \t]+rec\b)|'
-    r"\((?P<binder>[a-z][\w']*)[ \t]+:[ \t]+\*[ \t]*->[ \t]*\*\)|"
-    r'(?:^[ ]*|(?<=[{;] ))[a-z][A-Za-z0-9_]* +:(?= +)',
-    re.MULTILINE,
-)
-
-
-def host_token(match):
-    token = match[0]
-    if match.group('recursive'):
-        return 'let'
-    if match.group('binder'):
-        return '(' + match.group('binder') + ' :: Type -> Type)'
-    if token in ('true', 'false'):
-        return token.capitalize()
-    if token.endswith(':') and not token.startswith(('--', '"')):
-        return token + ':'
-    return token
 
 
 def parse_import_spec(source, open_pos):
@@ -195,26 +164,6 @@ def validate_mlf_haskell_parity_fixture(module, source, start):
     if not has_direct_primitive:
         raise ValueError('mlf-haskell-v1 parity fixture requires direct import MLF.Primitive')
 
-    pos = body_start
-    while match := MLF_HASKELL_SCAN.search(source, pos):
-        token = match[0]
-        if token == '"':
-            pos = quoted_end(source, match.start())
-        elif token == '{-':
-            pos = block_end(source, match.start())
-        elif token.startswith("'"):
-            pos = match.end()
-        elif token[0] in OPERATORS:
-            if token.startswith('--') and set(token) == {'-'}:
-                nl = source.find('\n', match.end())
-                pos = len(source) if nl < 0 else nl + 1
-            else:
-                pos = match.end()
-        else:
-            if token in LEGACY_RESERVED_WORDS:
-                raise ValueError('reserved legacy keyword in mlf-haskell-v1: ' + token)
-            pos = match.end()
-
 
 def host_source(module, source):
     profile, start = inspect_source(Path(*module.split('.')).with_suffix('.emlf'), source)
@@ -224,18 +173,7 @@ def host_source(module, source):
         # under GHC without source rewriting or synthetic import injection.
         validate_mlf_haskell_parity_fixture(module, source, start)
         return MLF_HASKELL_PRAGMA + source
-    if profile != 'legacy-emlf-v1':
-        raise ValueError('unsupported parity fixture syntax profile: ' + profile)
-    source = re.sub(r'^import Prelude hiding .*\n', '', source, flags=re.MULTILINE)
-    hidden = {'Tests.Helpers': ' hiding (Eq, Ord, compare, Show, show, fail, fmap)', 'Tests.Oracle': ' hiding (fail)'}
-    imports = 'import MLF.Primitive' + hidden.get(module, '') + '\n'
-    if module == 'Tests.Helpers':
-        imports += 'import Data.Kind (Type)\n'
-    declaration = re.compile(r'^module[ \t]+' + re.escape(module) + r'[ \t]+where[ \t]*$', re.MULTILINE)
-    source, count = declaration.subn(lambda match: match[0] + '\n' + imports, source)
-    if count != 1:
-        raise ValueError('expected a single module declaration for ' + module)
-    return PRAGMA + TOKENS.sub(host_token, source)
+    raise ValueError('unsupported parity fixture syntax profile: ' + profile)
 
 
 def verify_local_ghc(build, producer):

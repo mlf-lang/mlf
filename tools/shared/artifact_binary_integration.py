@@ -249,7 +249,7 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
     if selection is not None and not selection.startswith(('distribution-', 'release-materialize-')):
         return
     distro=output/'distribution';distro.mkdir();distribution=[]
-    builtin_id='mlf:builtin-shared-haskell-v1:15';root_id='binary-package/1/library'
+    builtin_id='mlf:builtin-shared-haskell-v1:16';root_id='binary-package/1/library'
     identities=(builtin_id,root_id)
     def pair_at(prefix):return tuple(prefix.with_suffix(suffix).read_bytes() for suffix in ('.mlfci','.mlfco'))
     def interface_summary(pair,dependencies=()):
@@ -284,8 +284,8 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
     semantic=original_dependencies[0][2]
     original_builtin_summary=interface_summary(original_builtin_pair)
     require(original_builtin_summary['identity']==builtin_id and original_builtin_summary['dependencies']==[] and
-            original_builtin_summary['entry']=='' and 'Prelude' in original_builtin_summary['modules'] and
-            'MLF.Primitive' in original_builtin_summary['modules'],'actual builtin leaf identity/dependency inventory')
+            original_builtin_summary['entry']=='' and original_builtin_summary['modules']==['MLF.Primitive'],
+            'actual builtin leaf identity/dependency inventory')
     require(interface_summary(legacy_pair)==original_summary,'Session legacy export preserves complete dependency edge')
     published=seed/'release-binary'
     published_manifest=json.loads((published/'release.json').read_bytes())

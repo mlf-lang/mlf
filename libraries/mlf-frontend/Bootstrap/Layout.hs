@@ -12,10 +12,10 @@ module Bootstrap.Layout where {
   data Frame = Layout LayoutKind Int | Explicit String | Marker LayoutMark Int;
   data Pending = Open LayoutKind | AfterLet Int;
   layoutTokens :: Bool -> String -> String -> Either String Scanned;
-  layoutTokens = layoutTokensWithScanner scanTokens;
+  layoutTokens = layoutTokensUsing MetadataSyntax scanTokens;
   layoutTokensWithScanner :: (String -> String -> Either String Scanned) ->
                              Bool -> String -> String -> Either String Scanned;
-  layoutTokensWithScanner = layoutTokensUsing LegacyEmlfV1;
+  layoutTokensWithScanner = layoutTokensUsing MlfHaskellV1;
   layoutTokensUsing :: SourceSyntax -> (String -> String -> Either String Scanned) ->
                        Bool -> String -> String -> Either String Scanned;
   layoutTokensUsing syntax scanner program file source =
@@ -508,9 +508,9 @@ module Bootstrap.Layout where {
       (:) (Layout _ _) rest -> ("}" ++ closes rest);
       (:) _ rest -> closes rest
     };
-  -- Shared Haskell layout opens let bindings on the same line as well as
+  -- Haskell surface layout opens let bindings on the same line as well as
   -- subsequent lines. Inline do/of/where use the same indentation and
-  -- delimiter closures as multiline blocks; legacy let remains sequential.
+  -- delimiter closures as multiline blocks.
   -- No virtual token is emitted without a layout frame or a pending opener.
   -- When the top level and each layout keyword have explicit braces, the
   -- validated scanner tokens are already the arranged stream.
@@ -526,10 +526,7 @@ module Bootstrap.Layout where {
       case arranged of { Scanned ordered _ -> validateArranged True file [] Nothing ordered };
       Right arranged
     } else if not (isSharedSyntax syntax)
-    then case syntax of {
-           MetadataSyntax -> layoutTokens program file source;
-           _ -> layoutTokensWithScanner scanSourceTokens program file source
-         }
+    then layoutTokens program file source
     else scanSharedWithLayout (\tokens finish blocks -> let { scanned = Scanned tokens finish } in
       if explicitLayoutStart program tokens && blocks then Right scanned else do {
         arranged <- layoutTokensUsing SharedHaskellV1 (\_ _ -> Right scanned) program file source;

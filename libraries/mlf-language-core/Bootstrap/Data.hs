@@ -319,7 +319,7 @@ upper what name =
 
 keywords :: [String]
 keywords =
-  ["data", "class", "instance", "where", "case", "of", "do", "let", "in", "forall", "exists", "true", "false", "bot"]
+  ["data", "class", "instance", "where", "case", "of", "do", "let", "in", "forall", "exists", "bot"]
 
 memberString :: String -> [String] -> Bool
 memberString name names = any (eqString name) names

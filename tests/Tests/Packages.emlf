@@ -444,8 +444,8 @@ checkManifestSymlinkDrift mode manifestPath targetName dir = do
    c1 <- O.exec dir ((:) "/bin/ln" ((:) "-sfn" ((:) "C.emlf" ((:) "link1.emlf" [])))) "" (dir ++ "/ln.out") (dir ++ "/ln.err") 30
    H.assert (c1 == 0) "ln -sfn failed for repoint"
   else do
-   c1 <- O.exec dir ((:) "/bin/ln" ((:) "-sfn" ((:) "B.emlf" ((:) "link1.emlf" [])))) "" (dir ++ "/ln1.out") (dir ++ "/ln1.err") 30
-   c2 <- O.exec dir ((:) "/bin/ln" ((:) "-sfn" ((:) "A.emlf" ((:) "link2.emlf" [])))) "" (dir ++ "/ln2.out") (dir ++ "/ln2.err") 30
+   c1 <- O.exec dir ((:) "/bin/ln" ((:) "-sfn" ((:) "B.hs" ((:) "link1.emlf" [])))) "" (dir ++ "/ln1.out") (dir ++ "/ln1.err") 30
+   c2 <- O.exec dir ((:) "/bin/ln" ((:) "-sfn" ((:) "A.emlf" ((:) "link2.hs" [])))) "" (dir ++ "/ln2.out") (dir ++ "/ln2.err") 30
    H.assert (c1 == 0 && c2 == 0) "ln -sfn failed for swap"
  if eqString mode "repoint-target" || eqString mode "swap-target"
   then do { _ <- M.targetCrateModules graph root target; ioReturn () }
@@ -480,6 +480,23 @@ manifestAdmissionCases parent = do
  expect c ((:) "plan" []) False ""
  writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport A\nmain = printInt x\n"
  expect c ((:) "plan" []) True ""
+ let probeMain = directory ++ "/app/ProbeMain.emlf"
+ writeFile probeMain "module Main where\nmain = printInt 1\n"
+ let probeExec syntax = obj ((:) (field "main" (text "ProbeMain.emlf")) ((:) (field "source-syntax" (text syntax)) []))
+ let rootLegacyOverridden = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "source-syntax" (text "legacy-emlf-v1")) ((:) (field "executables" (obj ((:) (field "probe" (probeExec "mlf-haskell-v1")) []))) [])))))
+ J.write (directory ++ "/app/mlf-package.json") rootLegacyOverridden
+ expect c ((:) "plan" []) False "legacy-emlf-v1 is retired"
+ let rootLegacyCommandOnly = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "source-syntax" (text "legacy-emlf-v1")) ((:) (field "tests" (obj ((:) (field "cmd" (obj ((:) (field "command" (J.Array ((:) (text "true") []))) []))) []))) [])))))
+ J.write (directory ++ "/app/mlf-package.json") rootLegacyCommandOnly
+ expect c ((:) "plan" []) False "legacy-emlf-v1 is retired"
+ let targetOnlyLegacy = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "executables" (obj ((:) (field "probe" (probeExec "legacy-emlf-v1")) []))) []))))
+ J.write (directory ++ "/app/mlf-package.json") targetOnlyLegacy
+ expect c ((:) "plan" []) False "legacy-emlf-v1 is retired"
+ let validRootOverridden = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "source-syntax" (text "shared-haskell-v1")) ((:) (field "executables" (obj ((:) (field "probe" (probeExec "mlf-haskell-v1")) []))) [])))))
+ J.write (directory ++ "/app/mlf-package.json") validRootOverridden
+ expect c ((:) "plan" []) True ""
+ J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (obj ((:) (field "hello" withStdout) [])) emlfLib)
+ expect c ((:) "plan" []) True ""
  testRunner <- getExecutablePath
  let checkDrift mode path restoreText = do
       code <- O.exec directory ((:) testRunner ((:) "--manifest-drift-check" ((:) mode ((:) (directory ++ "/app/mlf-package.json") ((:) path []))))) "" (directory ++ "/drift.out") (directory ++ "/drift.err") 60
@@ -495,17 +512,18 @@ manifestAdmissionCases parent = do
  if windows parent then ioReturn () else do
   let symDir = directory ++ "/sym"
   O.mkdir symDir
+  let sharedHeader = "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE FlexibleContexts, FlexibleInstances, KindSignatures, MultiParamTypeClasses, NoImplicitPrelude, NoMonomorphismRestriction, OverloadedStrings, RankNTypes #-}\n"
   writeFile (symDir ++ "/A.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nmain = printInt 1\n"
-  writeFile (symDir ++ "/B.emlf") "-- mlf:syntax legacy-emlf-v1\nmodule Main where\nmain = printInt 2\n"
+  writeFile (symDir ++ "/B.hs") (sharedHeader ++ "module Main where\nimport MLF.Primitive\nmain = printInt 2\n")
   writeFile (symDir ++ "/C.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nmain = printInt 3\n"
   let execOne = obj ((:) (field "main" (text "link1.emlf")) ((:) (field "source-syntax" (text "mlf-haskell-v1")) []))
-  let execTwo = obj ((:) (field "main" (text "link2.emlf")) ((:) (field "source-syntax" (text "legacy-emlf-v1")) []))
+  let execTwo = obj ((:) (field "main" (text "link2.hs")) ((:) (field "source-syntax" (text "shared-haskell-v1")) []))
   let repointManifest = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "sym-repoint")) ((:) (field "version" (text "0.1.0")) ((:) (field "executables" (obj ((:) (field "first" execOne) []))) []))))
   let swapManifest = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "sym-swap")) ((:) (field "version" (text "0.1.0")) ((:) (field "executables" (obj ((:) (field "first" execOne) ((:) (field "second" execTwo) [])))) []))))
   let checkSym mode manifestJson targetName = do
        J.write (symDir ++ "/mlf-package.json") manifestJson
        r1 <- O.exec symDir ((:) "/bin/ln" ((:) "-sfn" ((:) "A.emlf" ((:) "link1.emlf" [])))) "" (symDir ++ "/r1.out") (symDir ++ "/r1.err") 30
-       r2 <- O.exec symDir ((:) "/bin/ln" ((:) "-sfn" ((:) "B.emlf" ((:) "link2.emlf" [])))) "" (symDir ++ "/r2.out") (symDir ++ "/r2.err") 30
+       r2 <- O.exec symDir ((:) "/bin/ln" ((:) "-sfn" ((:) "B.hs" ((:) "link2.hs" [])))) "" (symDir ++ "/r2.out") (symDir ++ "/r2.err") 30
        H.assert (r1 == 0 && r2 == 0) "symlink setup failed"
        code <- O.exec symDir ((:) testRunner ((:) "--manifest-symlink-drift" ((:) mode ((:) (symDir ++ "/mlf-package.json") ((:) targetName ((:) symDir [])))))) "" (symDir ++ "/sym.out") (symDir ++ "/sym.err") 60
        err <- readFile (symDir ++ "/sym.err")
@@ -562,7 +580,7 @@ crateCases parent = do
  let executable = obj ((:) (field "main" (text "Main.emlf")) [])
  let target = obj ((:) (field "main" (text "Main.emlf")) ((:) (field "stdout" (text "42\n")) []))
  J.write (directory ++ "/app/mlf-package.json") (obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "crate-composition")) ((:) (field "version" (text "0.1.0")) ((:) (field "library" library) ((:) (field "executables" (obj ((:) (field "hello" executable) []))) ((:) (field "tests" (obj ((:) (field "hello" target) []))) [])))))))
- let originalA = "module A (value, unchanged) where\nimport qualified B\nvalue = B.g\nunchanged = 7\nprivateIdentity : Int -> Int\nprivateIdentity x = x\n"
+ let originalA = "module A (value, unchanged) where\nimport qualified B\nvalue = B.g\nunchanged = 7\nprivateIdentity :: Int -> Int\nprivateIdentity x = x\n"
  writeFile (directory ++ "/app/A.emlf") originalA
  writeFile (directory ++ "/app/B.emlf") "module B (g) where\nimport qualified A\ng = 41\n"
  writeFile (directory ++ "/app/Main.emlf") "module Main where\nimport A\nmain = printInt (value + 1)\n"
@@ -589,7 +607,7 @@ crateCases parent = do
  H.assert (S.length (J.values (J.get "codegen" changed)) == 1 && S.all (\row -> S.not (J.getBool "input_reused" True (J.get "queries" row))) (J.values (J.get "codegen" changed))) "changed live dependency reused entry code generation"
  passed "declaration caches preserve unaffected groups and downstream schemes"
  before <- fileDigest (program c)
- writeFile (directory ++ "/app/A.emlf") (O.replace "privateIdentity : Int -> Int" "privateIdentity : Bool -> Bool" originalA)
+ writeFile (directory ++ "/app/A.emlf") (O.replace "privateIdentity :: Int -> Int" "privateIdentity :: Bool -> Bool" originalA)
  expect c ((:) "build" []) True ""
  erased <- report c
  let stages = J.values (J.get "builds" erased)
@@ -601,8 +619,8 @@ crateCases parent = do
  after <- fileDigest (program c)
  H.assert (eqString before after) "type-only annotation change altered erased executable"
  runBinary c "43\n"
- let annotatedA = O.replace "privateIdentity : Int -> Int" "privateIdentity : Bool -> Bool" originalA
- writeFile (directory ++ "/app/A.emlf") (O.replace "unchanged = 7" "unchanged = 9" (O.replace "privateIdentity x = x" "privateIdentity x = if x then false else true" annotatedA))
+ let annotatedA = O.replace "privateIdentity :: Int -> Int" "privateIdentity :: Bool -> Bool" originalA
+ writeFile (directory ++ "/app/A.emlf") (O.replace "unchanged = 7" "unchanged = 9" (O.replace "privateIdentity x = x" "privateIdentity x = if x then False else True" annotatedA))
  expect c ((:) "build" []) True ""
  irrelevant <- report c
  let entryQueries = J.get "queries" (codegenRow "crate-composition/0.1.0/target-hello" irrelevant)

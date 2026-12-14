@@ -87,7 +87,7 @@ FIXTURES = {
         'main = ioBind (getArg 0) (\\flag -> '
         'let condition = eqString flag "skip" in let value = panic "conditional sibling" in '
         'seq (if condition then 0 else value) '
-        '(printInt (choose true (if condition then addInt value 1 else 8))))\n', [
+        '(printInt (choose True (if condition then addInt value 1 else 8))))\n', [
             ('conditional-sibling-not-a-fact', ['skip'], b'7\n', b''),
             ('conditional-taken-force', ['take'], b'', b'Runtime: conditional sibling\n'),
         ]),
@@ -108,7 +108,7 @@ FIXTURES = {
         'choose flag value = if flag then 7 else value\n'
         'main = ioBind (getArg 0) (\\flag -> let value = panic "branch operand" in '
         'seq (if eqString flag "take" then value else 0) '
-        '(printInt (choose true (addInt value 1))))\n', [
+        '(printInt (choose True (addInt value 1))))\n', [
             ('sibling-force-not-a-fact', ['skip'], b'7\n', b''),
             ('taken-force', ['take'], b'', b'Runtime: branch operand\n'),
         ]),
@@ -363,7 +363,7 @@ def main():
         programs = {}
         for label, (source, _) in FIXTURES.items():
             fixture = output / (label + '.emlf')
-            fixture.write_text(source)
+            fixture.write_text(source if '-- mlf:syntax' in source or 'import MLF.Primitive' in source else 'import MLF.Primitive\n' + source)
             record['artifacts'][str(fixture)] = sha(fixture)
             result = runner.run('emit-' + label, [compiler, '--no-prelude', '--emit-llvm-gc', fixture], timeout=180)
             llvm = output / (label + '.ll')

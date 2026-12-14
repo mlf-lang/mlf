@@ -592,9 +592,9 @@ module Bootstrap.ArtifactStructure where {
   fromEntity :: W.Value -> Either String Modules.Entity;
   fromEntity value = S.bindEither (decodeValue ShapeEntity value) expectEntity;
 
+  -- Tag 200 is permanently retired (former LegacyEmlfV1) and must never be reused.
   toSourceSyntax :: SourceSyntax -> W.Value;
   toSourceSyntax value = case value of {
-    LegacyEmlfV1 -> W.VNode 200 [];
     SharedHaskellV1 -> W.VNode 201 [];
     MetadataSyntax -> W.VNode 202 [];
     MlfHaskellV1 -> W.VNode 216 []
@@ -3089,11 +3089,7 @@ module Bootstrap.ArtifactStructure where {
     };
     ShapeSourceSyntax -> case value of {
       ViewNode tag fields ->
-        if tag == 200 then case fields of {
-          [] ->
-            scheduleFields remaining 200 [] rest values memo;
-          _ -> malformed "LegacyEmlfV1 arity"
-        }
+        if tag == 200 then Left "legacy-emlf-v1 artifacts are retired (reserved tag 200)"
         else if tag == 201 then case fields of {
           [] ->
             scheduleFields remaining 201 [] rest values memo;
@@ -4391,10 +4387,7 @@ module Bootstrap.ArtifactStructure where {
       };
       _ -> malformed "typed Modules.Entity assembly"
     }
-    else if tag == 200 then case fields of {
-      [] -> Right (DecodedSourceSyntax LegacyEmlfV1);
-      _ -> malformed "typed LegacyEmlfV1 assembly"
-    }
+    else if tag == 200 then Left "legacy-emlf-v1 artifacts are retired (reserved tag 200)"
     else if tag == 201 then case fields of {
       [] -> Right (DecodedSourceSyntax SharedHaskellV1);
       _ -> malformed "typed SharedHaskellV1 assembly"

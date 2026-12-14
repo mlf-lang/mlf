@@ -32,8 +32,9 @@ MULTI_STACK = FIXTURE.with_name('StackArg.emlf')
 CAPTURED_STEP = FIXTURE.with_name('captured-step.emlf')
 GC_DRIVER = ROOT / 'tools/shared/fixtures/native/ordinary_tail_gc.c'
 FORCE_DRIVER = GC_DRIVER.with_name('force_worker_gc.c')
-NONRETURNING = 'let rec { loop x = loop x } in do { putStrLn "forcing"; printInt (loop 0) }'
-MULTI_DEMAND = """data Box = Box (Int -> Int -> Int)
+NONRETURNING = 'let { loop x = loop x } in do { putStrLn "forcing"; printInt (loop 0) }'
+MULTI_DEMAND = """import MLF.Primitive
+data Box = Box (Int -> Int -> Int)
 
 applyOne box a b =
   case box of {

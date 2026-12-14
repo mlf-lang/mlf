@@ -20,32 +20,31 @@ from receipt_selection import identity, select
 
 WATCHDOG = ROOT / 'tools/shared/resource_watchdog.py'
 STANDARD = '''module Standard where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
-main : Either String Int
+main :: Either String Int
 main = do { x <- Right 1; Right x }
 '''
 IMPLICIT = '''module Legacy where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
-main : Either String Int
+main :: Either String Int
 main = do { x <- Right 1; Right x }
 '''
 DISTINCT = '''module Distinct where
-import Prelude hiding (Monad, return, bind)
+import MLF.Primitive hiding (Monad, return, bind)
 -- This local class is intentionally NOT the canonical standard Monad.
 data Box a = Box a
-class Monad (m : * -> *) where {
- return : forall a. a -> m a;
- bind : forall a b. m a -> (a -> m b) -> m b
+class Monad (m :: * -> *) where {
+ return :: forall a. a -> m a;
+ bind :: forall a b. m a -> (a -> m b) -> m b
 }
 instance Monad Box where {
  return x = Box x;
  bind (Box x) f = f x
 }
-main : Box Int
+main :: Box Int
 main = do { x <- Box 1; Box x }
 '''
 NEGATIVE_REASON = 'no instance or given constraint for MLF.Primitive.Monad Distinct.Box; ambiguous uses need a type annotation'

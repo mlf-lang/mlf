@@ -31,18 +31,17 @@ main = do
   iface <- expect "decode builtin interface" (A.decodeInterface (A.encodeInterface (A.objectInterface object)))
   let exports name = S.fromMaybe [] (S.lookup P.eqString name (A.crateExports iface))
       reach name = S.fromMaybe [] (S.lookup P.eqString name (A.crateImports iface))
-  check "decoded Prelude exports exact canonical facade entities" (not (null (exports "Prelude")) && S.eqList (\a b -> M.compareEntity a b == 0) (exports "Prelude") (exports "MLF.Primitive"))
-  check "decoded Prelude reach includes canonical instance owner" (S.elem P.eqString "MLF.Primitive" (reach "Prelude"))
-  check "decoded Prelude carries canonical public class identities" (all (\name -> any (\entity -> P.eqString (M.owner entity) "MLF.Primitive" && P.eqString (M.spelling entity) name && M.isRole M.Class entity) (exports "Prelude")) ["Eq", "IsString", "Monad"])
-  check "decoded facade does not expose private stack authority" (all (\entity -> all (\private -> not (P.eqString (M.spelling entity) private)) ["MLFStackEvidence", "MLFStackFrame", "MLFLegacyUnit"]) (exports "Prelude"))
+  check "decoded MLF.Primitive exports canonical facade entities" (not (null (exports "MLF.Primitive")))
+  check "decoded MLF.Primitive carries canonical public class identities" (all (\name -> any (\entity -> P.eqString (M.owner entity) "MLF.Primitive" && P.eqString (M.spelling entity) name && M.isRole M.Class entity) (exports "MLF.Primitive")) ["Eq", "IsString", "Monad"])
+  check "decoded facade does not expose private stack authority" (all (\entity -> all (\private -> not (P.eqString (M.spelling entity) private)) ["MLFStackEvidence", "MLFStackFrame", "MLFLegacyUnit"]) (exports "MLF.Primitive"))
   let changeIdentity name modules (A.CrateInterface _ deps _ es reach ds cs instances lowered bindings entry objectHash protection frontend) = A.CrateInterface name deps modules es reach ds cs instances lowered bindings entry objectHash protection frontend
       rejects label diagnostic mutated = check label (case A.decodeInterface (A.encodeInterface mutated) of { T.Left message -> P.eqString message diagnostic; T.Right _ -> False })
   rejects "stale builtin7 rejected on metadata decode" "stale or forged builtin crate identity" (changeIdentity "mlf:builtin-shared-haskell-v1:7" (A.crateModules iface) iface)
   rejects "stale builtin8 rejected on metadata decode" "stale or forged builtin crate identity" (changeIdentity "mlf:builtin-shared-haskell-v1:8" (A.crateModules iface) iface)
   rejects "user crate cannot own builtin modules" "stale or forged builtin crate identity" (changeIdentity "user-forgery" (A.crateModules iface) iface)
-  rejects "builtin missing owner rejected" "builtin crate must own exactly Prelude and MLF.Primitive" (changeIdentity A.builtinCrateIdentity ["Prelude"] iface)
-  rejects "builtin extra owner rejected" "builtin crate must own exactly Prelude and MLF.Primitive" (changeIdentity A.builtinCrateIdentity ["Prelude", "MLF.Primitive", "User"] iface)
-  source <- expect "parse decoded facade dependency consumer" (Parser.parseModule "Consumer.emlf" "module Consumer where\nimport Prelude\nmain = 42\n")
+  rejects "builtin missing owner rejected" "builtin crate must own exactly MLF.Primitive" (changeIdentity A.builtinCrateIdentity ["Prelude"] iface)
+  rejects "builtin extra owner rejected" "builtin crate must own exactly MLF.Primitive" (changeIdentity A.builtinCrateIdentity ["MLF.Primitive", "User"] iface)
+  source <- expect "parse decoded facade dependency consumer" (Parser.parseModule "Consumer.emlf" "module Consumer where\nimport MLF.Primitive\nmain = 42\n")
   let stale = changeIdentity "mlf:builtin-shared-haskell-v1:8" (A.crateModules iface) iface
       spec = C.CrateSpec "consumer" "Consumer" T.NoImplicitPrelude [] ["not-opened.mlfci"] "not-used" "not-used"
   staleSelection <- C.withPrelude spec [source] [("not-opened.mlfci", stale)]

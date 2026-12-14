@@ -24,6 +24,7 @@ refs e=case e of
  T.SEquations rs->H.concatMap (\((,) ps x)->H.concatMap pat (list ps)++refs x) (list rs)
  T.SCase x bs->refs x++H.concatMap (\(T.SAlternative p y)->pat p++refs y) (list bs)
  T.SSharedBind p x y b f->pat p++refs x++refs y++refs b++refs f
+ T.SInfixChain h xs->refs h++H.concatMap (\((,) (T.SInfixItem op _ _) rhs)->text op:refs rhs) (list xs)
  T.SDo _ _->["OLD-DO"]
  _->[]
 pat p=case p of
@@ -75,4 +76,4 @@ run profile=do
  check profile "tuple64 saturated type" ("main :: ("++H.replicate 63 ','++") "++H.unwords(H.replicate 64 "Int")++"; main = ("++H.replicate 63 ','++");") ["("++H.replicate 63 ','++")"]
  reject profile
 main :: IO ()
-main=run T.SharedHaskellV1 H.>> run T.LegacyEmlfV1 H.>> run T.MlfHaskellV1
+main=run T.SharedHaskellV1 H.>> run T.MlfHaskellV1

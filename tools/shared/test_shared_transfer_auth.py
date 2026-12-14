@@ -142,7 +142,7 @@ class SharedTransferFixture:
         # Parity fixture sources expected by prepare_parity.py.
         for mod in (*parity_module.CORPUS, 'CheckTarget'):
             rel = Path('tests') / Path(*mod.split('.')).with_suffix('.emlf')
-            self.write_repo_file(str(rel), f'module {mod} where\nmain = ()\n')
+            self.write_repo_file(str(rel), f'module {mod} where\nimport MLF.Primitive\nmain = ()\n')
 
         # Pinned GHC prefix files (identical across images).
         self.ghc_info_source = self.ghc_prefix / 'info-fixture.txt'

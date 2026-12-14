@@ -228,11 +228,11 @@ edgeControls=do
 
 programs :: [(B.String,Bool)]
 programs=[("\\x -> x",True),("\\x -> x x",False),("\\f x -> f x",True),
- ("let id = \\x -> x in let a = id 42 in id true",True),
- ("(\\(f : forall a. a -> a) -> f f) (\\x -> x)",True),
- ("let choose = ((\\x y -> x) : forall a. a -> a -> a) in let id = \\x -> x in let g = choose id in g g",True),
- ("(\\x -> x) : forall (a >= forall b. b -> b). a -> a",True),
- ("(\\x -> x) : Int -> Bool",False)]
+ ("let id = \\x -> x in let a = id 42 in id (\\y -> y)",True),
+ ("(\\(f :: forall a. a -> a) -> f f) (\\x -> x)",True),
+ ("let choose = ((\\x y -> x) :: forall a. a -> a -> a) in let id = \\x -> x in let g = choose id in g g",True),
+ ("(\\x -> x) :: forall (a >= forall b. b -> b). a -> a",True),
+ ("(\\x -> x) :: Int -> Bool",False)]
 parsedConstraints :: IO ()
 parsedConstraints=do
  forM_(zip[0::Int ..]programs)$ \(i,(source,wanted))->do
