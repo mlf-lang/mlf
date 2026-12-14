@@ -199,7 +199,7 @@ corruption = System.withScratch (\directory -> do
 opaque :: IO ()
 opaque = System.withScratch (\directory -> do
   let path = directory ++ "/Main.emlf"
-  writeFile path "module Main where\nimport qualified Bootstrap.LLVM as Private\nmain = Private.PreparedEntry\n"
+  writeFile path "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport qualified Bootstrap.LLVM as Private\nmain = Private.PreparedEntry\n"
   result <- Compiler.compileFile (O.words "libraries/mlf-foundation libraries/mlf-language-core libraries/mlf-frontend libraries/mlf-xmlf libraries/mlf-inference libraries/mlf-interpreter libraries/mlf-llvm libraries/mlf-crates") path
   case result of
     Left (CompileError ModuleResolution message) -> H.assert (H.contains "not in scope" message || H.contains "not exported" message) message
@@ -210,8 +210,9 @@ opaque = System.withScratch (\directory -> do
 compileFixture :: String -> String -> String -> [] String -> String -> String -> String -> IO ()
 compileFixture directory identity entry dependencies prefix moduleName text = do
   let path = prefix ++ ".emlf"
-  writeFile path text
-  source <- H.right (Parser.parseModule path text)
+  let body = if O.starts "-- mlf:syntax " text then text else "-- mlf:syntax mlf-haskell-v1\n" ++ text
+  writeFile path body
+  source <- H.right (Parser.parseModule path body)
   loaded <- Artifact.loadInterfaces dependencies
   interfaces <- H.right loaded
   let spec = Crate.CrateSpec identity entry NoImplicitPrelude ((:) ((,) moduleName path) []) dependencies (directory ++ "/queries/" ++ identity) (directory ++ "/builtin")
@@ -347,9 +348,9 @@ pooledFailures prefix iface payload = do
     _ -> H.fail "invalid pooled object test fixture"
 
 visibilityLibrary :: String -> String -> String -> String
-visibilityLibrary exports value hidden = "module A (" ++ exports ++ ") where\ndata Box = Box Int\nclass Render a where { render : a -> Int }\ninstance Render Int where { render x = x }\nf = " ++ value ++ "\nhidden = " ++ hidden ++ "\n"
+visibilityLibrary exports value hidden = "module A (" ++ exports ++ ") where\nimport MLF.Primitive\ndata Box = Box Int\nclass Render a where { render :: a -> Int }\ninstance Render Int where { render x = x }\nf = " ++ value ++ "\nhidden = " ++ hidden ++ "\n"
 publicOnlyLibrary :: String -> String -> String
-publicOnlyLibrary exports value = "module A (" ++ exports ++ ") where\ndata Box = Box Int\nf = " ++ value ++ "\n"
+publicOnlyLibrary exports value = "module A (" ++ exports ++ ") where\nimport MLF.Primitive\ndata Box = Box Int\nf = " ++ value ++ "\n"
 publicWithHiddenLibrary :: String -> String -> String -> String
 publicWithHiddenLibrary exports value hidden = publicOnlyLibrary exports value ++ "hidden = " ++ hidden ++ "\n"
 linkFixture :: String -> IO ()
@@ -476,18 +477,18 @@ staleVisibility scratch = do
   linkFixture (legacy ++ ".mlfci")
   -- These change implementation objects and a private scheme, while every
   -- consumed public scheme, layout and source permission remains unchanged.
-  buildLibrary public "43" "true"
+  buildLibrary public "43" "True"
   linkFixture (consumer ++ ".mlfci")
   old <- Artifact.linkCheckedFile (legacy ++ ".mlfci")
   expectOpenFailure (legacy ++ ".mlfco: open crate interface mismatch") old
   -- Keep the definitions, schemes and layouts. Only source visibility changes;
   -- constructor references have no imported term parameter to check instead.
   S.mapM_ (\exports -> do
-    buildLibrary exports "43" "true"
+    buildLibrary exports "43" "True"
     result <- Artifact.linkCheckedFile (consumer ++ ".mlfci")
     expectOpenFailure "stale crate dependency interface: visibility-consumer requires a different visibility-library; recompile visibility-consumer" result)
     ((:) "Box(..), Render(..)" ((:) "f, Box, Render(..)" ((:) "f, Box(..), Render" [])))
-  buildLibrary public "43" "true"
+  buildLibrary public "43" "True"
   let facade = directory ++ "/facade"
   let facadeConsumer = directory ++ "/facade-consumer"
   compileFixture directory "visibility-facade" "" ((:) dependency []) facade "Facade"
@@ -513,9 +514,9 @@ staleVisibility scratch = do
   linkFixture (pubConsumer ++ ".mlfci")
   compileFixture directory "visibility-public-only-library" "" [] pubLib "A" (publicWithHiddenLibrary pubExports "43" "0")
   linkFixture (pubConsumer ++ ".mlfci")
-  compileFixture directory "visibility-public-only-library" "" [] pubLib "A" (publicWithHiddenLibrary pubExports "44" "true")
+  compileFixture directory "visibility-public-only-library" "" [] pubLib "A" (publicWithHiddenLibrary pubExports "44" "True")
   linkFixture (pubConsumer ++ ".mlfci")
-  compileFixture directory "visibility-public-only-library" "" [] pubLib "A" (publicWithHiddenLibrary "Box(..)" "44" "true")
+  compileFixture directory "visibility-public-only-library" "" [] pubLib "A" (publicWithHiddenLibrary "Box(..)" "44" "True")
   revoked <- Artifact.linkCheckedFile (pubConsumer ++ ".mlfci")
   expectOpenFailure "stale crate dependency interface: visibility-public-only-consumer requires a different visibility-public-only-library; recompile visibility-public-only-consumer" revoked
   -- Mixed two-dependency closure: the coincidence boundary applies to the
@@ -527,32 +528,32 @@ staleVisibility scratch = do
   let allPubA = directory ++ "/closure-all-public-a"
   let allPubB = directory ++ "/closure-all-public-b"
   let allPubConsumer = directory ++ "/closure-all-public-consumer"
-  compileFixture directory "visibility-closure-all-public-a" "" [] allPubA "A" "module A (f) where\nf = 42\n"
+  compileFixture directory "visibility-closure-all-public-a" "" [] allPubA "A" "module A (f) where\nimport MLF.Primitive\nf = 42\n"
   compileFixture directory "visibility-closure-all-public-b" "" [] allPubB "B" "module B (g) where\ng = 1\n"
   compileFixture directory "visibility-closure-all-public-consumer" "Main" ((:) (allPubA ++ ".mlfci") ((:) (allPubB ++ ".mlfci") [])) allPubConsumer "Main"
-    "module Main where\nimport A\nimport B\nmain = f + g\n"
+    "module Main where\nimport MLF.Primitive\nimport A\nimport B\nmain = f + g\n"
   assertCoincidentAssociation allPubConsumer
   linkFixture (allPubConsumer ++ ".mlfci")
-  compileFixture directory "visibility-closure-all-public-a" "" [] allPubA "A" "module A (f) where\nf = 42\nprivateA = 0\n"
+  compileFixture directory "visibility-closure-all-public-a" "" [] allPubA "A" "module A (f) where\nimport MLF.Primitive\nf = 42\nprivateA = 0\n"
   linkFixture (allPubConsumer ++ ".mlfci")
-  compileFixture directory "visibility-closure-all-public-a" "" [] allPubA "A" "module A (f) where\nf = 42\nprivateA = true\n"
+  compileFixture directory "visibility-closure-all-public-a" "" [] allPubA "A" "module A (f) where\nimport MLF.Primitive\nf = 42\nprivateA = True\n"
   linkFixture (allPubConsumer ++ ".mlfci")
   let mixA = directory ++ "/closure-mixed-a"
   let mixB = directory ++ "/closure-mixed-b"
   let mixConsumer = directory ++ "/closure-mixed-consumer"
   let mixLegacy = directory ++ "/closure-mixed-legacy"
-  compileFixture directory "visibility-closure-mixed-a" "" [] mixA "A" "module A (f) where\nf = 42\n"
-  compileFixture directory "visibility-closure-mixed-b" "" [] mixB "B" "module B (g) where\ng = 1\nsecret = true\n"
+  compileFixture directory "visibility-closure-mixed-a" "" [] mixA "A" "module A (f) where\nimport MLF.Primitive\nf = 42\n"
+  compileFixture directory "visibility-closure-mixed-b" "" [] mixB "B" "module B (g) where\nimport MLF.Primitive\ng = 1\nsecret = True\n"
   compileFixture directory "visibility-closure-mixed-consumer" "Main" ((:) (mixA ++ ".mlfci") ((:) (mixB ++ ".mlfci") [])) mixConsumer "Main"
-    "module Main where\nimport A\nimport B\nmain = f + g\n"
+    "module Main where\nimport MLF.Primitive\nimport A\nimport B\nmain = f + g\n"
   writeLegacyObject mixConsumer mixLegacy
   linkFixture (mixConsumer ++ ".mlfci")
   linkFixture (mixLegacy ++ ".mlfci")
-  compileFixture directory "visibility-closure-mixed-a" "" [] mixA "A" "module A (f) where\nf = 42\nprivateA = 0\n"
+  compileFixture directory "visibility-closure-mixed-a" "" [] mixA "A" "module A (f) where\nimport MLF.Primitive\nf = 42\nprivateA = 0\n"
   linkFixture (mixConsumer ++ ".mlfci")
   mixOld1 <- Artifact.linkCheckedFile (mixLegacy ++ ".mlfci")
   expectOpenFailure (mixLegacy ++ ".mlfco: open crate interface mismatch") mixOld1
-  compileFixture directory "visibility-closure-mixed-a" "" [] mixA "A" "module A (f) where\nf = 42\nprivateA = true\n"
+  compileFixture directory "visibility-closure-mixed-a" "" [] mixA "A" "module A (f) where\nimport MLF.Primitive\nf = 42\nprivateA = True\n"
   linkFixture (mixConsumer ++ ".mlfci")
   mixOld2 <- Artifact.linkCheckedFile (mixLegacy ++ ".mlfci")
   expectOpenFailure (mixLegacy ++ ".mlfco: open crate interface mismatch") mixOld2

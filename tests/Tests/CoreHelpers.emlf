@@ -299,7 +299,7 @@ chooseId :: XType
 chooseId = (allT 1 identity (XArrow (v 1) (v 1)))
 
 choosePrefix :: String
-choosePrefix = "let choose = ((\\x y -> x) : forall a. a -> a -> a) in let id = \\x -> x in "
+choosePrefix = "let choose = ((\\x y -> x) :: forall a. a -> a -> a) in let id = \\x -> x in "
 
 sameType :: XType -> XType -> IO ()
 sameType actual expected = A.orExit (assertSameType actual expected)
