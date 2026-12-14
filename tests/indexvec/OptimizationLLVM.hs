@@ -4524,8 +4524,281 @@ wave4cChecks = do
     (Just [True])
     (lookupBox (Fields.infer boxArities M.empty (mkDeepLams (32768 :: Int))))
 
+wave5aChecks :: IO ()
+wave5aChecks = do
+  let intLit = IR.CInt
+      dblLit = IR.CDouble
+      lamE p b = IR.CLam p IR.RepPtr b
+      letE n r b = IR.CLet n IR.RepPtr r b
+      appE = IR.CApp
+      appsE = foldl appE
+      prim p = appsE (IR.CPrim p)
+      seqE a b = prim T.PSeq [a, b]
+      caseE s alts = IR.CCase s T.Nothing IR.RepPtr alts
+      cs =
+        M.fromList
+          H.v_compareString
+          [ (H.literal "Pair", (1, 2)),
+            (H.literal "SPair", (2, 2)),
+            (H.literal "Box", (3, 1)),
+            (H.literal "Empty", (4, 0))
+          ]
+      families =
+        Codegen.familyExhaustiveness
+          [ [H.literal "Pair"],
+            [H.literal "SPair"],
+            [H.literal "Box", H.literal "Empty"]
+          ]
+      extractFn prefix txt =
+        let ls = lines txt
+            go [] = []
+            go (l : rest)
+              | prefix `isInfixOf` l = l : takeWhile (/= "}") rest
+              | otherwise = go rest
+         in unlines (go ls)
+      extractWorker nId txt =
+        let ww = extractFn ("define private ptr @mlf.worker.$w." ++ show nId ++ "(") txt
+         in if null ww then extractFn ("define private ptr @mlf.worker." ++ show nId ++ "(") txt else ww
+      hasThunk txt =
+        "@mlf.thunk.inline" `isInfixOf` txt || "@mlf.allocate.thunk" `isInfixOf` txt || "@mlf_thunk" `isInfixOf` txt
+
+  -- 1. FunctionPolicy: zero-alloc <= 512 (e.g. IntTree.nomatch ~202 IR lines) and <= 2 alloc <= 256 drop optnone.
+  let mkPolicyFacts nIns nAllocs =
+        let base = iterate Policy.instruction (Policy.empty "@mlf.worker.nomatch") !! nIns
+         in iterate (Policy.pointerCall "@mlf.construct.2") base !! nAllocs
+  check "Wave 5A FunctionPolicy 0-alloc 250-insn OrdinaryWorker drops optnone"
+    " noinline"
+    (H.unpack (Policy.workerAttributes True False (mkPolicyFacts 250 0)))
+  check "Wave 5A FunctionPolicy 0-alloc 512-insn OrdinaryWorker drops optnone"
+    " noinline"
+    (H.unpack (Policy.workerAttributes True False (mkPolicyFacts 512 0)))
+  check "Wave 5A FunctionPolicy 0-alloc 513-insn OrdinaryWorker keeps optnone"
+    " noinline optnone"
+    (H.unpack (Policy.workerAttributes True False (mkPolicyFacts 513 0)))
+  check "Wave 5A FunctionPolicy 2-alloc 256-insn OrdinaryWorker drops optnone"
+    " noinline"
+    (H.unpack (Policy.workerAttributes True False (mkPolicyFacts 256 2)))
+  check "Wave 5A FunctionPolicy 2-alloc 257-insn OrdinaryWorker keeps optnone"
+    " noinline optnone"
+    (H.unpack (Policy.workerAttributes True False (mkPolicyFacts 257 2)))
+  check "Wave 5A FunctionPolicy 3-alloc 80-insn OrdinaryWorker keeps optnone"
+    " noinline optnone"
+    (H.unpack (Policy.workerAttributes True False (mkPolicyFacts 80 3)))
+
+  -- 2. Channel A: single-constructor exhaustive CCase field projection (positive + 3 negative guardrails).
+  let fProjPos = name 95000
+      pArg = name 95001
+      aBind = name 95002
+      projPosProg =
+        letE fProjPos
+          ( lamE pArg $
+              seqE (IR.CVar pArg) $
+                appE (IR.CCon (H.literal "Box")) $
+                  caseE (IR.CVar pArg)
+                    [ IR.CoreAlt (T.XConstructorPattern (H.literal "Pair") [T.Just aBind, T.Nothing]) (IR.CVar aBind)
+                    ]
+          )
+          (appE (IR.CVar fProjPos) (appsE (IR.CCon (H.literal "Pair")) [intLit 1, intLit 2]))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings families False S.empty cs M.empty projPosProg of
+    T.Left err -> fail ("Wave 5A Channel A positive codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          w = extractWorker (95000 :: Int) ir
+          afterLoad = dropWhile (not . ("load ptr, ptr" `isInfixOf`)) (lines w)
+      check "Wave 5A Channel A projects ready single-ctor field with zero thunk" False (hasThunk w)
+      check "Wave 5A Channel A loads projected lazy field without forcing it" True
+        (not (null afterLoad) && not (any ("@mlf.force" `isInfixOf`) (drop 1 afterLoad)))
+
+  -- Negative A1: multi-constructor family ("Box" in ["Box", "Empty"]) MUST NOT project without tag dispatch.
+  let fProjMulti = name 95010
+      bArg = name 95011
+      xBind = name 95012
+      projMultiProg =
+        letE fProjMulti
+          ( lamE bArg $
+              seqE (IR.CVar bArg) $
+                appsE (IR.CCon (H.literal "Pair"))
+                  [ caseE (IR.CVar bArg)
+                      [ IR.CoreAlt (T.XConstructorPattern (H.literal "Box") [T.Just xBind]) (IR.CVar xBind)
+                      ],
+                    intLit 0
+                  ]
+          )
+          (appE (IR.CVar fProjMulti) (appE (IR.CCon (H.literal "Box")) (intLit 7)))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings families False S.empty cs M.empty projMultiProg of
+    T.Left err -> fail ("Wave 5A Channel A multi-ctor negative codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          w = extractWorker (95010 :: Int) ir
+      check "Wave 5A Channel A refuses to project multi-ctor family without tag check" True (hasThunk w)
+
+  -- Negative A2: unforced single-ctor scrutinee MUST NOT project.
+  let fProjLazy = name 95020
+      pLazy = name 95021
+      aLazy = name 95022
+      projLazyProg =
+        letE fProjLazy
+          ( lamE pLazy $
+              appE (IR.CCon (H.literal "Box")) $
+                caseE (IR.CVar pLazy)
+                  [ IR.CoreAlt (T.XConstructorPattern (H.literal "Pair") [T.Just aLazy, T.Nothing]) (IR.CVar aLazy)
+                  ]
+          )
+          (appE (IR.CVar fProjLazy) (appsE (IR.CCon (H.literal "Pair")) [intLit 1, intLit 2]))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings families False S.empty cs M.empty projLazyProg of
+    T.Left err -> fail ("Wave 5A Channel A unforced scrutinee negative codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          w = extractWorker (95020 :: Int) ir
+      check "Wave 5A Channel A refuses to project unforced single-ctor scrutinee" True (hasThunk w)
+
+  -- 3. Channel B: WW.matchStrictWrapper inside thunkWithReady (positive + negative).
+  let sWrap = name 95030
+      sWrapA = name 95038
+      sWrapB = name 95039
+      bindSWrap =
+        letE sWrap
+          ( lamE sWrapA $
+              lamE sWrapB $
+                seqE (IR.CVar sWrapA) (appsE (IR.CCon (H.literal "SPair")) [IR.CVar sWrapA, IR.CVar sWrapB])
+          )
+      fWrapPos = name 95031
+      wX = name 95032
+      wFacts =
+        WW.CodegenFacts
+          CF.emptyFacts
+          (IM.singleton 95030 (H.literal "SPair", [True, False]))
+          IM.empty
+      wrapPosProg =
+        bindSWrap $
+          letE fWrapPos
+            ( lamE wX $
+                seqE (IR.CVar wX) $
+                  appE (IR.CCon (H.literal "Box")) $
+                    appsE (IR.CVar sWrap) [prim T.PAddInt [IR.CVar wX, intLit 1], prim T.PQuotInt [IR.CVar wX, intLit 0]]
+            )
+            (appE (IR.CVar fWrapPos) (intLit 5))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts wFacts B.NoStaticBindings families False S.empty cs M.empty wrapPosProg of
+    T.Left err -> fail ("Wave 5A Channel B positive codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          w = extractWorker (95031 :: Int) ir
+      check "Wave 5A Channel B inlines StrictCtorCall with readyTotal strict field while keeping lazy field thunked" True
+        ("@mlf.construct.2(i64 2," `isInfixOf` w && hasThunk w && not ("@mlf_quot_int(" `isInfixOf` w))
+
+  let fWrapNeg = name 95035
+      wNegX = name 95036
+      wrapNegProg =
+        bindSWrap $
+          letE fWrapNeg
+            ( lamE wNegX $
+                seqE (IR.CVar wNegX) $
+                  appE (IR.CCon (H.literal "Box")) $
+                    appsE (IR.CVar sWrap) [prim T.PQuotInt [IR.CVar wNegX, intLit 0], intLit 1]
+            )
+            (appE (IR.CVar fWrapNeg) (intLit 5))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts wFacts B.NoStaticBindings families False S.empty cs M.empty wrapNegProg of
+    T.Left err -> fail ("Wave 5A Channel B negative codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          w = extractWorker (95035 :: Int) ir
+      check "Wave 5A Channel B refuses StrictCtorCall with non-readyTotal strict field (quotInt x 0)" True
+        (hasThunk w && not ("@mlf.construct.2(i64 2," `isInfixOf` w))
+
+  -- 4. Channel C: invokeDirectWorker & prepareWWArguments propagate forced strict arg into scope for lazy args.
+  let extFn = name 95040
+      fDirCaller = name 95041
+      dX = name 95042
+      dirStatic =
+        B.staticBindingsWithDirect
+          (IM.singleton 95040 (H.literal "@ext_slot_0"))
+          IM.empty
+          (IM.singleton 95040 (B.DirectWorker (H.literal "@ext_w_0") 2 [0]))
+          IM.empty
+      dirProg =
+        letE fDirCaller
+          ( lamE dX $
+              appsE (IR.CVar extFn) [IR.CVar dX, prim T.PAddInt [IR.CVar dX, intLit 1]]
+          )
+          (appE (IR.CVar fDirCaller) (intLit 9))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts dirStatic families False S.empty cs M.empty dirProg of
+    T.Left err -> fail ("Wave 5A Channel C invokeDirectWorker codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          w = extractWorker (95041 :: Int) ir
+      check "Wave 5A Channel C invokeDirectWorker propagates forced arg 0 to eliminate thunk on lazy arg 1" True
+        ("@ext_w_0(" `isInfixOf` w && not (hasThunk w))
+
+  let fWwCallee = name 95045
+      wwA = name 95046
+      wwB = name 95047
+      fWwCaller = name 95048
+      wwX = name 95049
+      wwProg =
+        letE fWwCallee
+          ( lamE wwA $
+              lamE wwB $
+                seqE (IR.CVar wwA) (appE (IR.CCon (H.literal "Box")) (IR.CVar wwB))
+          ) $
+          letE fWwCaller
+            ( lamE wwX $
+                appsE (IR.CVar fWwCallee) [IR.CVar wwX, prim T.PAddInt [IR.CVar wwX, intLit 1]]
+            )
+            (appE (IR.CVar fWwCaller) (intLit 9))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings families False S.empty cs M.empty wwProg of
+    T.Left err -> fail ("Wave 5A Channel C prepareWWArguments codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          w = extractWorker (95048 :: Int) ir
+      check "Wave 5A Channel C prepareWWArguments propagates forced strict arg to lazy arg" False (hasThunk w)
+
+  -- 5. Channel D: O(1) totalReadyPrimitive positive (PStringUtf8Length/PCharCode/PDivDouble) + negative (PQuotInt x 0).
+  let fPrimPos = name 95050
+      pS = name 95051
+      pC = name 95052
+      pD = name 95053
+      primPosProg =
+        letE fPrimPos
+          ( lamE pS $
+              lamE pC $
+                lamE pD $
+                  seqE (IR.CVar pS) $
+                    seqE (IR.CVar pC) $
+                      seqE (IR.CVar pD) $
+                        appsE (IR.CCon (H.literal "Pair"))
+                          [ prim T.PStringUtf8Length [IR.CVar pS],
+                            appsE (IR.CCon (H.literal "Pair"))
+                              [ prim T.PCharCode [IR.CVar pC],
+                                prim T.PDivDouble [IR.CVar pD, dblLit 2.0]
+                              ]
+                          ]
+          )
+          (appsE (IR.CVar fPrimPos) [IR.CString (H.literal "hi"), intLit 65, dblLit 4.0])
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings families False S.empty cs M.empty primPosProg of
+    T.Left err -> fail ("Wave 5A Channel D positive codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          w = extractWorker (95050 :: Int) ir
+      check "Wave 5A Channel D evaluates ready O(1) total primitives inline with zero thunk" False (hasThunk w)
+
+  let fPrimNeg = name 95055
+      pN = name 95056
+      primNegProg =
+        letE fPrimNeg
+          ( lamE pN $
+              seqE (IR.CVar pN) $
+                appE (IR.CCon (H.literal "Box")) (prim T.PQuotInt [IR.CVar pN, intLit 0])
+          )
+          (appE (IR.CVar fPrimNeg) (intLit 7))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings families False S.empty cs M.empty primNegProg of
+    T.Left err -> fail ("Wave 5A Channel D negative codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          w = extractWorker (95055 :: Int) ir
+      check "Wave 5A Channel D keeps PQuotInt with divisor 0 suspended" True (hasThunk w)
+
 run :: IO ()
-run = wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = wave5aChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

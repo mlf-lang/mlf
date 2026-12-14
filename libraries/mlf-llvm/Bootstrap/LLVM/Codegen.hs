@@ -1731,59 +1731,68 @@ module Bootstrap.LLVM.Codegen where {
       paramMap = IM.fromList (L.zip (L.range 0 (L.length args - 1)) args);
       specByIdx = IM.fromList (L.map (\pl -> (,) (paramLoweringIndex pl) pl) (WW.wsParams spec));
       capByIdx = IM.fromList (L.zip (L.range 0 (L.length (A.captures f) - 1)) (A.captures f));
-      runStep ((,) fCaps pParams) step =
+      runStep ((,,) sc fCaps pParams) step =
         case step of {
           D.ForceCapture cIdx ->
             case IM.lookup cIdx capByIdx of {
-              Nothing -> cgPure ((,) fCaps pParams);
+              Nothing -> cgPure ((,,) sc fCaps pParams);
               Just capName -> do {
-                b <- lookupName scope capName;
+                b <- lookupName sc capName;
                 v <- forceBinding b;
-                cgPure ((,) (M.insert O.compareName capName v fCaps) pParams)
+                sc' <- markForcedScope capName v sc;
+                let { fCaps' = M.insert O.compareName capName v fCaps };
+                seq sc' (seq fCaps' (cgPure ((,,) sc' fCaps' pParams)))
               }
             };
           D.ForceParam idx ->
             case IM.lookup idx paramMap of {
-              Nothing -> cgPure ((,) fCaps pParams);
+              Nothing -> cgPure ((,,) sc fCaps pParams);
               Just arg ->
                 case IM.lookup idx specByIdx of {
                   Just (WW.ParamUnboxedDouble _ _) -> do {
-                    d <- evaluateDouble scope arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGUnboxedDouble d) pParams))
+                    d <- evaluateDouble sc arg;
+                    let { pParams' = IM.insert idx (CGUnboxedDouble d) pParams };
+                    seq pParams' (cgPure ((,,) sc fCaps pParams'))
                   };
                   Just (WW.ParamUnboxedProd _ _ ctor fields) -> do {
-                    fMap <- unpackProdArg scope ctor fields [] arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGUnboxedProd ctor fMap) pParams))
+                    fMap <- unpackProdArg sc ctor fields [] arg;
+                    let { pParams' = IM.insert idx (CGUnboxedProd ctor fMap) pParams };
+                    seq pParams' (cgPure ((,,) sc fCaps pParams'))
                   };
                   _ -> do {
-                    v <- evaluate scope arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGBinding v True) pParams))
+                    v <- evaluate sc arg;
+                    sc' <- markForcedExpr arg v sc;
+                    let { pParams' = IM.insert idx (CGBinding v True) pParams };
+                    seq sc' (seq pParams' (cgPure ((,,) sc' fCaps pParams')))
                   }
                 }
             };
           D.UnpackParam idx _ _ fieldOrder ->
             case IM.lookup idx paramMap of {
-              Nothing -> cgPure ((,) fCaps pParams);
+              Nothing -> cgPure ((,,) sc fCaps pParams);
               Just arg ->
                 case IM.lookup idx specByIdx of {
                   Just (WW.ParamUnboxedProd _ _ ctor fields) -> do {
-                    fMap <- unpackProdArg scope ctor fields fieldOrder arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGUnboxedProd ctor fMap) pParams))
+                    fMap <- unpackProdArg sc ctor fields fieldOrder arg;
+                    let { pParams' = IM.insert idx (CGUnboxedProd ctor fMap) pParams };
+                    seq pParams' (cgPure ((,,) sc fCaps pParams'))
                   };
                   _ -> do {
-                    v <- evaluate scope arg;
-                    cgPure ((,) fCaps (IM.insert idx (CGBinding v True) pParams))
+                    v <- evaluate sc arg;
+                    sc' <- markForcedExpr arg v sc;
+                    let { pParams' = IM.insert idx (CGBinding v True) pParams };
+                    seq sc' (seq pParams' (cgPure ((,,) sc' fCaps pParams')))
                   }
                 }
             }
         }
     };
-    (,) forcedCaps preparedParams <- L.foldM runStep ((,) M.empty IM.empty) (WW.wsEvalOrder spec);
+    (,,) scope' forcedCaps preparedParams <- L.foldM runStep ((,,) scope M.empty IM.empty) (WW.wsEvalOrder spec);
     capOps <- L.mapM (\capName ->
       case M.lookup O.compareName capName forcedCaps of {
         Just v -> cgPure (pointer v);
         Nothing -> do {
-          b <- lookupName scope capName;
+          b <- lookupName scope' capName;
           v <- bindingOperand b;
           cgPure (pointer v)
         }
@@ -1798,7 +1807,7 @@ module Bootstrap.LLVM.Codegen where {
               Nothing ->
                 case IM.lookup idx paramMap of {
                   Nothing -> failure "LLVM missing WW lazy parameter";
-                  Just arg -> do { v <- thunk scope arg; cgPure [pointer v] }
+                  Just arg -> do { v <- thunk scope' arg; cgPure [pointer v] }
                 }
             };
           WW.ParamBoxedStrict idx _ ->
@@ -1807,7 +1816,7 @@ module Bootstrap.LLVM.Codegen where {
               Nothing ->
                 case IM.lookup idx paramMap of {
                   Nothing -> failure "LLVM missing WW strict parameter";
-                  Just arg -> do { v <- evaluate scope arg; cgPure [pointer v] }
+                  Just arg -> do { v <- evaluate scope' arg; cgPure [pointer v] }
                 }
             };
           WW.ParamUnboxedDouble idx _ ->
@@ -1817,7 +1826,7 @@ module Bootstrap.LLVM.Codegen where {
               Nothing ->
                 case IM.lookup idx paramMap of {
                   Nothing -> failure "LLVM missing WW double parameter";
-                  Just arg -> do { d <- evaluateDouble scope arg; cgPure [floatingArg d] }
+                  Just arg -> do { d <- evaluateDouble scope' arg; cgPure [floatingArg d] }
                 }
             };
           WW.ParamUnboxedProd idx _ ctor fields -> do {
@@ -1826,7 +1835,7 @@ module Bootstrap.LLVM.Codegen where {
               _ ->
                 case IM.lookup idx paramMap of {
                   Nothing -> failure "LLVM missing WW product parameter";
-                  Just arg -> unpackProdArg scope ctor fields [] arg
+                  Just arg -> unpackProdArg scope' ctor fields [] arg
                 }
             };
             emitUnpackedProdOperands fields fMap
@@ -5725,6 +5734,17 @@ module Bootstrap.LLVM.Codegen where {
     PCountLeadingZerosInt -> True;
     PCountTrailingZerosInt -> True;
     PPopCountInt -> True;
+    PCharCode -> True;
+    PStringUtf8Length -> True;
+    PIntToDouble -> True;
+    PAddDouble -> True;
+    PSubDouble -> True;
+    PMulDouble -> True;
+    PDivDouble -> True;
+    PEqDouble -> True;
+    PLtDouble -> True;
+    PDoubleToBits -> True;
+    PDoubleFromBits -> True;
     _ -> False
   };
   readyStaticConstant :: Map String ((,) Int Int) -> Int -> IR.CoreExpr -> Bool;
@@ -5879,6 +5899,79 @@ module Bootstrap.LLVM.Codegen where {
       }
     } }
   };
+  -- Channel A (Wave 5A): project a single field from an already-WHNF
+  -- single-constructor exhaustive CCase without forcing the loaded field.
+  projectReadySingleCtorField :: Map XName CGBinding -> IR.CoreExpr -> Build (Maybe ((,) String Bool));
+  projectReadySingleCtorField scope expression =
+    case expression of {
+      IR.CCase (IR.CVar scrutName) mb _ [IR.CoreAlt (XConstructorPattern ctor fields) (IR.CVar resultName)] -> do {
+        state <- get;
+        let {
+          whnf = staticWhnf state;
+          known = forcedValues state;
+          mbConflict = case mb of { Just b -> O.eqName b resultName; Nothing -> False }
+        };
+        if mbConflict || L.not (readyName whnf scope known scrutName)
+        then cgPure Nothing
+        else case M.lookup compareString ctor (constructorFamilies state) of {
+          Just ((,) _ 1) ->
+            case M.lookup compareString ctor (constructors state) of {
+              Just ((,) _ arity) ->
+                if arity <= 0 || L.length fields /= arity then cgPure Nothing
+                else let {
+                  matches = L.filter (\((,) _ opt) -> case opt of {
+                    Just n -> O.eqName n resultName;
+                    Nothing -> False
+                  }) (L.zip (L.range 0 (arity - 1)) fields)
+                } in case matches of {
+                  [(,) idx _] -> do {
+                    let {
+                      flags = M.findWithDefault compareString [] ctor (constructorFacts state);
+                      fieldReady = L.fromMaybe False (L.at idx flags)
+                    };
+                    case M.lookup O.compareName scrutName scope of {
+                      Just (CGUnboxedProd ctor' fMap) ->
+                        if eqString ctor ctor' then
+                          case IM.lookup idx fMap of {
+                            Just (CGBinding v ev) -> cgPure (Just ((,) v (ev || fieldReady)));
+                            Just (CGWorkerArgument v ev) -> cgPure (Just ((,) v (ev || fieldReady)));
+                            _ -> cgPure Nothing
+                          }
+                        else cgPure Nothing;
+                      Just (CGUnboxedDouble _) -> cgPure Nothing;
+                      Just (CGUnboxedInt _) -> cgPure Nothing;
+                      _ -> do {
+                        binding <- lookupName scope scrutName;
+                        let {
+                          baseOpt =
+                            if evaluated binding then Just (operand binding)
+                            else case M.lookup compareString (operand binding) known of {
+                              Just forcedVal -> Just forcedVal;
+                              Nothing ->
+                                if IS.member (O.nameId scrutName) whnf then Just (operand binding)
+                                else Nothing
+                            }
+                        };
+                        case baseOpt of {
+                          Nothing -> cgPure Nothing;
+                          Just baseVal -> do {
+                            let { offset = (if arity <= 255 then 8 else 16) + (8 * idx) };
+                            fieldVal <- loadWhnfAt "ptr" baseVal offset;
+                            cgPure (Just ((,) fieldVal fieldReady))
+                          }
+                        }
+                      }
+                    }
+                  };
+                  _ -> cgPure Nothing
+                };
+              Nothing -> cgPure Nothing
+            };
+          _ -> cgPure Nothing
+        }
+      };
+      _ -> cgPure Nothing
+    };
   thunk :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   thunk scope expression =
     do {
@@ -5906,25 +5999,49 @@ module Bootstrap.LLVM.Codegen where {
       _ ->
         case staticStringLiteral expression of {
           Just text -> do { val <- staticStringValue text; cgPure ((,) val True) };
-          Nothing ->
-            case O.applications expression of {
-              (,) (IR.CCon c) args ->
-                do {
-                  constructor <- lookupConstructor c;
-                  if (L.length args == L.snd constructor)
-                  then do { val <- evaluate scope expression; cgPure ((,) val True) }
-                  else do { val <- suspended scope expression; cgPure ((,) val False) }
-                };
-              _ -> do {
+          Nothing -> do {
+            projected <- projectReadySingleCtorField scope expression;
+            case projected of {
+              Just pair -> cgPure pair;
+              Nothing -> do {
                 state <- get;
                 let { known = forcedValues state; whnf = staticWhnf state; cs = constructors state };
-                -- Facts are scoped to dominated uses by Build's branch/definition
-                -- boundaries. Reuse only those facts; never force another leaf.
-                if readyTotal cs whnf scope known expression && L.not (IR.hasJoin expression)
-                then do { val <- evaluate scope expression; cgPure ((,) val True) }
-                else do { val <- suspended scope expression; cgPure ((,) val False) }
+                case WW.matchStrictWrapper (strictWrappers state) expression of {
+                  Just (WW.StrictCtorCall ctor strictBits cArgs) -> do {
+                    constructor <- lookupConstructor ctor;
+                    case constructor of {
+                      (,) tag arity ->
+                        if L.length cArgs == arity && L.length strictBits == arity &&
+                           L.all (\((,) isStrict arg) ->
+                             L.not isStrict || (readyTotal cs whnf scope known arg && L.not (IR.hasJoin arg)))
+                             (L.zip strictBits cArgs)
+                        then do {
+                          val <- constructFieldsWithStrict scope ctor tag strictBits cArgs;
+                          cgPure ((,) val True)
+                        }
+                        else do { val <- suspended scope expression; cgPure ((,) val False) }
+                    }
+                  };
+                  Nothing ->
+                    case O.applications expression of {
+                      (,) (IR.CCon c) args ->
+                        do {
+                          constructor <- lookupConstructor c;
+                          if (L.length args == L.snd constructor)
+                          then do { val <- evaluate scope expression; cgPure ((,) val True) }
+                          else do { val <- suspended scope expression; cgPure ((,) val False) }
+                        };
+                      _ ->
+                        -- Facts are scoped to dominated uses by Build's branch/definition
+                        -- boundaries. Reuse only those facts; never force another leaf.
+                        if readyTotal cs whnf scope known expression && L.not (IR.hasJoin expression)
+                        then do { val <- evaluate scope expression; cgPure ((,) val True) }
+                        else do { val <- suspended scope expression; cgPure ((,) val False) }
+                    }
+                }
               }
             }
+          }
         }
     };
   evaluate :: Map XName CGBinding -> IR.CoreExpr -> Build String;
@@ -7080,16 +7197,18 @@ module Bootstrap.LLVM.Codegen where {
   invokeDirectWorker scope dw args = do {
     let { sym = directWorkerSymbol dw; arity = directWorkerArity dw; order = directWorkerStrictOrder dw };
     recordDirectWorkerCall sym arity;
-    prepared <- L.foldM (\known idx -> case L.at idx args of {
+    (,) scope' prepared <- L.foldM (\((,) sc known) idx -> case L.at idx args of {
       Nothing -> failure "LLVM invalid direct worker strict index";
       Just argument -> do {
-        value <- evaluate scope argument;
-        cgPure (IM.insert idx value known)
+        value <- evaluate sc argument;
+        sc' <- markForcedExpr argument value sc;
+        let { known' = IM.insert idx value known };
+        seq sc' (seq known' (cgPure ((,) sc' known')))
       }
-    }) IM.empty order;
+    }) ((,) scope IM.empty) order;
     values <- L.mapM (\((,) idx argument) -> case IM.lookup idx prepared of {
       Just value -> cgPure value;
-      Nothing -> thunk scope argument
+      Nothing -> thunk scope' argument
     }) (L.zip (L.range 0 (arity - 1)) args);
     call sym (L.map pointer values)
   };

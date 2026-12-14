@@ -5079,9 +5079,12 @@ reviewBoundaryChecks = do
       tailCall = Policy.markTail (withAllocs 3 small)
   check "worker threshold below 64" "" (policy (withInstructions 63 small))
   check "small pure worker at 64 optimizes with noinline" " noinline" (policy (withInstructions 64 small))
-  check "small pure worker at 128 and 2 allocations optimizes with noinline" " noinline"
-    (policy (withAllocs 2 (withInstructions 128 small)))
-  check "ordinary worker above 128 stays optnone" " noinline optnone" (policy (withInstructions 129 small))
+  check "small pure worker at 256 and 2 allocations optimizes with noinline" " noinline"
+    (policy (withAllocs 2 (withInstructions 256 small)))
+  check "ordinary zero-alloc worker at 512 optimizes with noinline" " noinline" (policy (withInstructions 512 small))
+  check "ordinary zero-alloc worker above 512 stays optnone" " noinline optnone" (policy (withInstructions 513 small))
+  check "ordinary 2-alloc worker above 256 stays optnone" " noinline optnone"
+    (policy (withAllocs 2 (withInstructions 257 small)))
   check "ordinary worker with 3 allocations stays optnone" " noinline optnone"
     (policy (withAllocs 3 (withInstructions 64 small)))
   check "allocating musttail" " noinline optnone" (policy tailCall)
@@ -5089,14 +5092,14 @@ reviewBoundaryChecks = do
   let largePolicy = H.unpack . Policy.attributes True False False name
       keptPolicy = H.unpack . Policy.attributes False True False name
   check "small pure helpers in large modules optimize with noinline" " noinline" (largePolicy small)
-  check "small pure helpers at 128 and 2 allocations in large modules optimize with noinline" " noinline"
-    (largePolicy (withAllocs 2 (withInstructions 128 small)))
+  check "small pure helpers at 256 and 2 allocations in large modules optimize with noinline" " noinline"
+    (largePolicy (withAllocs 2 (withInstructions 256 small)))
   check "allocating ordinary helpers in large modules stay optnone" " noinline optnone"
     (largePolicy (withAllocs 3 small))
   check "large ordinary helpers in large modules stay optnone" " noinline optnone"
-    (largePolicy (withInstructions 129 small))
+    (largePolicy (withInstructions 513 small))
   check "kept small pure helpers optimize with noinline" " noinline" (keptPolicy small)
-  check "kept large ordinary helpers stay optnone" " noinline optnone" (keptPolicy (withInstructions 129 small))
+  check "kept large ordinary helpers stay optnone" " noinline optnone" (keptPolicy (withInstructions 513 small))
   check "a recursive worker in the same module stays optimizable" "" (largePolicy (Policy.markTail small))
   check "boxed worker calls keep the closure out of the optimizer" " noinline optnone"
     (H.unpack (Policy.attributes False False False "@mlf.code.x" (Policy.pointerCall name small)))

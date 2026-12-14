@@ -34,10 +34,12 @@ module Bootstrap.LLVM.FunctionPolicy where {
     OptimizableWorker -> if boundary then " noinline" else "";
     LazyTailWorker -> " noinline optnone";
     -- Large link units can contain thousands of ordinary boxed helpers.
-    -- Allow small low-allocation helpers to optimize under noinline while
-    -- keeping larger or allocating ordinary helpers out of the optimizer.
+    -- Allow zero-allocation helpers up to 512 instructions and low-allocation
+    -- helpers up to 256 instructions to optimize under noinline while keeping
+    -- larger or allocating ordinary helpers out of the optimizer.
     OrdinaryWorker ->
-      if instructionCount facts <= 128 && allocationCount facts <= 2
+      if (allocationCount facts == 0 && instructionCount facts <= 512) ||
+         (allocationCount facts <= 2 && instructionCount facts <= 256)
       then if largeModule || boundary then " noinline" else ""
       else if largeModule || boundary then " noinline optnone" else ""
   };
