@@ -49,7 +49,7 @@ select backends = do
 
 independentType :: String -> XType -> A.Test ()
 independentType source expected = do
- compiled <- A.andThen (A.liftIO (C.compile "<PR smoke independent target>" source)) (A.right C.prettyError)
+ compiled <- A.andThen (A.liftIO (C.compile "<PR smoke independent target>" (H.append "-- mlf:syntax mlf-haskell-v1\n" source))) (A.right C.prettyError)
  term <- A.right (\error -> error) (Parser.parseTerm "<PR smoke serialized target>" (Pretty.prettyTerm (C.compiledTerm compiled)))
  actual <- A.right (\error -> error) (Independent.checkClosed term)
  A.equal IndependentType.alphaEq Pretty.prettyType "independent target type" expected actual
@@ -59,7 +59,7 @@ identityType = XForall (XTyVar 0) XBot (XArrow (XVar (XTyVar 0)) (XVar (XTyVar 0
 
 independentControls =
  (:) (control "polymorphic-identity" (independentType "\\x -> x" identityType))
- ((:) (control "polymorphic-let" (independentType "let id = \\x -> x in if id true then id 42 else 0" (XCon "Int" [])))
+ ((:) (control "polymorphic-let" (independentType "let id = \\x -> x in if id True then id 42 else 0" (XCon "Int" [])))
  ((:) (control "io-type" (independentType "putStrLn \"checked\"" (XCon "IO" ((:) (XCon "()" []) []))))
  ((:) (control "malformed-before-effects"
   (let malformed = XApp (XPrimitive PPutStrLn []) (XIntTerm 42) in
