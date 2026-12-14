@@ -5193,6 +5193,7 @@ main = do
   manualSurvivorDemand
   declarationMergeAndPrettyChecks
   prettyTypeEquivalenceChecks
+  intSetStrictInsertChecks
   identifierTailChecks
   reviewBoundaryChecks
   permissionMemoPages
@@ -5453,3 +5454,20 @@ prettyTypeEquivalenceChecks = do
   forM_ samples $ \ty ->
     check "prettyType matches independent typeAt 0 byte oracle across all 9 XType forms"
       (H.unpack (Pretty.typeAt 0 ty)) (H.unpack (Pretty.prettyType ty))
+
+intSetStrictInsertChecks :: IO ()
+intSetStrictInsertChecks = do
+  let expectKeyError :: String -> a -> IO ()
+      expectKeyError tag val = do
+        res <- try (evaluate val >> pure ()) :: IO (Either ErrorCall ())
+        case res of
+          Left err ->
+            unless (tag `isInfixOf` displayException err) $
+              fail ("expected key error " ++ tag ++ ", got: " ++ displayException err)
+          Right _ -> fail ("expected strict evaluation for " ++ tag)
+      badKey = error "strict-intset-key" :: H.Int
+  expectKeyError "strict-intset-key" (IntSet.singleton badKey)
+  expectKeyError "strict-intset-key" (IntSet.insert badKey IntSet.empty)
+  expectKeyError "strict-intset-set" (IntSet.insert badKey (error "strict-intset-set"))
+  check "IntSet.member empty stays lazy in key" False (IntSet.member badKey IntSet.empty)
+  check "IntSet.delete empty stays lazy in key" True (IntSet.null (IntSet.delete badKey IntSet.empty))
