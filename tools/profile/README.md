@@ -99,6 +99,15 @@ compiler has SHA-256
 
 ## Diagnostic profiling
 
+> Retired notice: The BDWGC-era diagnostic drivers (`Main.emlf`, `Force.emlf`,
+> `Simple.emlf`, `Stages.emlf`, `Instances.emlf`, `Unification.emlf`,
+> `UnifyTrace.emlf`, `ModuleNames.emlf`, `Workers.emlf`) and their helper
+> scripts/manifests (`mlf-package.json`, `build.sh`, `build-stages.sh`,
+> `build-names.sh`, `name-workers.awk`, `runtime.c`) were retired after
+> BDWGC and `legacy-emlf-v1` deprecation; use `phase-probe.json` /
+> `PhaseProbe.emlf` for live compiler phase inspection. The historical notes
+> below are preserved for context.
+
 This diagnostic driver uses the production parser, module linker, class
 translation, solver, elaborator, independent xMLF checker and LLVM backend.
 `Force.emlf` traverses the complete result of each phase before recording its
