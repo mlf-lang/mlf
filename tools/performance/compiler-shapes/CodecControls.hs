@@ -133,11 +133,11 @@ indexControls = do
        C.EText n -> L.EText n
        C.ENode tag refs -> L.ENode tag refs
      step (current,frozen,next) entry =
-       case (C.internNodeKey entry current,L.intern L.compareEntry (legacy entry) frozen) of
-        (C.ExistingNode actual,L.Found expected) -> do
+       case (C.internNodeInsert entry next current,L.intern L.compareEntry (legacy entry) frozen) of
+        (T.Left actual,L.Found expected) -> do
           need "exact indexed node identity" (actual==expected)
           pure (current,frozen,next)
-        (C.MissingNode insert,L.Inserted fill) -> pure (insert next,fill next,next+1)
+        (T.Right updated,L.Inserted fill) -> pure (updated,fill next,next+1)
         _ -> fail "indexed node equality differs from frozen structural comparison"
  _ <- foldM step (C.emptyNodeIndex,M.empty,0) (entries ++ reverse entries ++ entries)
  pure ()
@@ -245,19 +245,22 @@ main = do
  -- prefixes and all four entry kinds. Then check the ordinary hash route too.
  let entries = [C.EInt (-1),C.EBits (-1),C.EText 0,C.ENode 0 [],C.ENode 0 [0],C.ENode 0 [0,1]] ++
        [C.ENode 9 [0,fromIntegral i] | i <- [1..128::Int]]
-     insert index (key,entry) = case C.internIndexedAt 0 entry index of
-      C.ExistingEntry _ -> fail "unexpected equal collision entry"
-      C.MissingEntry fill -> pure (fill key)
- collisions <- foldM insert C.emptyEntryIndex (zip [0..] entries)
- forM_ (zip [0..] entries) $ \(wanted,entry) -> case C.internIndexedAt 0 entry collisions of
-  C.ExistingEntry actual -> need "exact equality in balanced collision bucket" (actual == wanted)
-  _ -> fail "lost colliding entry"
+     insert index (key,entry) =
+       if C.lookupBucketInt 0 entry index >= 0
+       then fail "unexpected equal collision entry"
+       else pure (C.insertBucket 0 entry key index)
+ collisions <- foldM insert C.KeyEmpty (zip [0..] entries)
+ forM_ (zip [0..] entries) $ \(wanted,entry) ->
+  let actual = C.lookupBucketInt 0 entry collisions
+  in if actual >= 0
+     then need "exact equality in balanced collision bucket" (actual == wanted)
+     else fail "lost colliding entry"
  let sameHash = [C.EInt (C.mixEntry 1 0),C.EBits (C.mixEntry 2 0),C.EText (C.mixEntry 3 0)]
  need "authored hash collision" (all ((== 0) . C.entryHash) sameHash)
- natural <- foldM (\index (key,entry) -> case C.internIndexed entry index of
-    C.MissingEntry fill -> pure (fill key)
+ natural <- foldM (\index (key,entry) -> case C.internIndexedInsert entry key index of
+    T.Right updated -> pure updated
     _ -> fail "hash used as equality") C.emptyEntryIndex (zip [0..] sameHash)
- forM_ (zip [0..] sameHash) $ \(wanted,entry) -> case C.internIndexed entry natural of
-  C.ExistingEntry actual -> need "ordinary hash collision lookup" (actual == wanted)
+ forM_ (zip [0..] sameHash) $ \(wanted,entry) -> case C.internIndexedInsert entry (-1) natural of
+  T.Left actual -> need "ordinary hash collision lookup" (actual == wanted)
   _ -> fail "lost natural collision"
  putStrLn "PASS frozen wire bytes, reference widths, expanded work and exact hash collisions"

@@ -33,8 +33,8 @@ module Main where {
     };
     bytes <- newByteArray total 211;
     end <- if eqString mode "sizes"
-      then putOwnedSymbolSizes bytes (start * 8) values
-      else putOwnedSymbols bytes (start * 8) values;
+      then putOwnedSymbolSizes bytes start values
+      else putOwnedSymbols bytes start values;
     printInt end;
     byteArrayDigest bytes >>= putStrLn
   }

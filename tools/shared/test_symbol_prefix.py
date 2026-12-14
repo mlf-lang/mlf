@@ -42,8 +42,8 @@ def expected(case):
 
 def extract(text):
     ranges = [('  putBits ::', '  putText ::'),
-              ('  packedBits bytes', '  packedRefs bytes'),
-              ('  putOwnedSymbolSizes bytes position symbols =', '  data Cursor')]
+              ('  packWriterState ::', '  packedRefs ::'),
+              ('  putOwnedSymbolSizes ::', '  data Cursor')]
     parts = []
     for start, end in ranges:
         starts = list(re.finditer('^' + re.escape(start), text, re.M))
