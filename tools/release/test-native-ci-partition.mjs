@@ -480,7 +480,7 @@ function verifyPartition(value) {
   for (const name of optimized) assert.ok(entry.steps.indexOf(command(value,name))<entry.steps.indexOf(indexvec));
   assert.ok(entry.steps.indexOf(command(value,'--suite controls'))<entry.steps.indexOf(indexvec));
   assert.ok(entry.steps.indexOf(command(value,'tools/shared/test_io_action_sharing.py'))<entry.steps.indexOf(command(value,'tools/shared/test_artifact_binary.py')));
-  assert.deepEqual(argvCalls(indexvec).map(call=>call.argv),[['python3','-B','tests/indexvec/run.py','--compiler','.mlf-build/shared-ghc/bin/emlf','--output','.mlf-build/indexvec-controls']]);
+  assert.deepEqual(argvCalls(indexvec).map(call=>call.argv),[['python3','-B','tests/indexvec/run.py','--compiler','.mlf-build/shared-ghc/bin/emlf','--build-receipt','.mlf-build/shared-ghc/receipt.json','--output','.mlf-build/indexvec-controls']]);
   const upload=actionStep(entry,'actions/upload-artifact');
   assert.equal(upload.with['include-hidden-files'],true);
   assert.equal(selected(upload,{failure:()=>true,cancelled:()=>true,success:()=>false}),true);
