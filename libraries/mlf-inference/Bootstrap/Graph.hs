@@ -788,16 +788,15 @@ module Bootstrap.Graph where {
       Nothing -> validateSparse graph;
       Just ((,) low high) -> validateDense graph low high
     };
+  data DenseKindState = DenseUnvisited | DenseActive | DenseStar | DenseKind Kind;
+  -- Binding-tree children are linked intrusively by 0-based slot index (n - low,
+  -- sentinel -1 so signed negative node IDs remain valid): firstChild[p] holds
+  -- the head child slot, and ends[c] holds c's next sibling slot during Pass 1
+  -- before denseBindingVisitSlot reads nextSib and overwrites ends[c] with c's
+  -- DFS finish position (strictly disjoint lifetimes). states merges colour and
+  -- cached Kind so common Star nodes allocate nothing.
   data DenseValidation s =
-    DenseValidation Graph Int Int (STArray s (IntMapTree Node)) (STArray s ([] Int)) (STArray s
-                                                                                   Int) (STArray s
-                                                                                         Kind) (STArray
-                                                                                                s
-                                                                                                Int) (STArray
-                                                                                                      s
-                                                                                                      Int) (STArray
-                                                                                                            s
-                                                                                                            Int);
+    DenseValidation Graph Int Int (STArray s (IntMapTree Node)) (STArray s Int) (STArray s DenseKindState) (STArray s Int) (STArray s Int);
   validateDense :: Graph -> Int -> Int -> Either String ();
   validateDense graph low high = runST (denseValidation graph low high);
   denseValidation :: forall s. Graph -> Int -> Int -> ST s (Either String ());
@@ -807,33 +806,25 @@ module Bootstrap.Graph where {
     } in
     stBind (newSTArray count IntMapNil)
       (\table ->
-         stBind (newSTArray count [])
-           (\descendants ->
-              stBind (newSTArray count 0)
-                (\colours ->
-                   stBind (newSTArray count Star)
-                     (\kinds ->
+         stBind (newSTArray count (0 - 1))
+           (\firstChild ->
+              stBind (newSTArray count DenseUnvisited)
+                (\states ->
+                   stBind (newSTArray count (0 - 1))
+                     (\starts ->
                         stBind (newSTArray count (0 - 1))
-                          (\starts ->
-                             stBind (newSTArray count (0 - 1))
-                               (\ends ->
-                                  stBind (newSTArray count (0 - 1))
-                                    (\visited ->
-                                       let {
-                                         state =
-                                           DenseValidation graph low high table descendants colours
-                                             kinds
-                                             starts
-                                             ends
-                                             visited
-                                       } in
-                                       case nodes graph of {
-                                         IntMap tree -> stBind (denseLoadValidationTree low table DenseNoRoot tree)
-                                           (\roots -> ST.bindE (denseValidateBindingTreeOf state roots tree)
-                                             (\_ -> denseKindTree state tree))
-                                       })))))));
+                          (\ends ->
+                             let {
+                               state =
+                                 DenseValidation graph low high table firstChild states starts ends
+                             } in
+                             case nodes graph of {
+                               IntMap tree -> stBind (denseLoadValidationTree low table DenseNoRoot tree)
+                                 (\roots -> ST.bindE (denseValidateBindingTreeOf state roots tree)
+                                   (\_ -> denseKindTree state tree))
+                             })))));
   denseGetNode :: forall s. DenseValidation s -> Int -> ST s (Maybe Node);
-  denseGetNode (DenseValidation graph low high table descendants colours kinds starts ends visited) n =
+  denseGetNode (DenseValidation graph low high table _ _ _ _) n =
     if ((n < low) || (high < n)) then stReturn Nothing else
       stBind (readDense low table n) (\entry -> case entry of {
         IntMapTip _ value -> stReturn (Just value);
@@ -847,75 +838,46 @@ module Bootstrap.Graph where {
            Nothing -> ST.failE ("missing graph node " ++ showInt n);
            Just value -> ST.pureE value
          });
-  denseCheckBinder :: forall s. DenseValidation s -> (,) Int Node -> ST s (Either String ());
-  denseCheckBinder state ((,) n v) =
-    case binder v of {
-      Nothing -> ST.pureE ();
-      Just b ->
-        stBind (denseGetNode state b)
-          (\answer ->
-             case answer of {
-               Nothing -> ST.failE "missing binder";
-               Just ignored -> ST.pureE ()
-             })
-    };
-  denseAddDescendant :: forall s. DenseValidation s -> (,) Int Node -> ST s ();
-  denseAddDescendant (DenseValidation graph low high table descendants colours kinds starts ends visited) ((,) n v) =
-    case binder v of {
-      Nothing -> stReturn ();
-      Just b ->
-        stBind (readDense low descendants b)
-          (\previous -> writeDense low descendants b ((:) n previous))
-    };
-  denseBindingVisit :: forall s. DenseValidation s -> Int -> Int -> ST s Int;
-  denseBindingVisit state n position =
-    case state of {
-      DenseValidation graph low high table descendants colours kinds starts ends visited ->
-        stBind (writeDenseInt low starts n position)
-          (\ignored ->
-             stBind (readDense low descendants n)
-               (\children ->
-                  stBind (denseBindingChildren state (position + 1) children)
-                    (\end -> stBind (writeDenseInt low ends n end) (\written -> stReturn end))))
-    };
+  denseBindingVisitSlot :: forall s. DenseValidation s -> Int -> Int -> ST s Int;
+  denseBindingVisitSlot state@(DenseValidation _ _ _ _ firstChild _ starts ends) slot position =
+    stBind (writeDenseInt 0 starts slot position)
+      (\_ ->
+         stBind (readSTArray firstChild slot)
+           (\child ->
+              stBind (denseBindingSiblings state (position + 1) child)
+                (\end -> stBind (writeDenseInt 0 ends slot end) (\_ -> stReturn end))));
+  denseBindingSiblings :: forall s. DenseValidation s -> Int -> Int -> ST s Int;
+  denseBindingSiblings state@(DenseValidation _ _ _ _ _ _ _ ends) position childSlot =
+    if childSlot < 0
+    then stReturn position
+    else stBind (readSTArray ends childSlot)
+           (\nextSibling ->
+              stBind (denseBindingVisitSlot state childSlot position)
+                (\nextPos -> denseBindingSiblings state nextPos nextSibling));
   denseContains :: forall s. DenseValidation s -> Int -> Int -> ST s Bool;
-  denseContains (DenseValidation graph low high table descendants colours kinds starts ends visited) ancestor n =
+  denseContains (DenseValidation _ low _ _ _ _ starts ends) ancestor n =
     stBind (readDense low starts ancestor)
       (\a ->
          stBind (readDense low ends ancestor)
            (\b -> stBind (readDense low starts n) (\p -> stReturn ((a <= p) && (p < b)))));
   denseStructurally :: forall s. DenseValidation s ->
-                                 Int -> Int -> [] Int -> ST s (Either String Bool);
-  denseStructurally state wanted stamp pending =
+                                 Int -> IntSet -> [] Int -> ST s (Either String Bool);
+  denseStructurally state@(DenseValidation graph _ _ _ _ _ _ _) wanted seen pending =
     case pending of {
       [] -> ST.pureE False;
       (:) original rest ->
-        case state of {
-          DenseValidation graph low high table descendants colours kinds starts ends visited ->
-            let {
-              n = resolve graph original
-            } in
-            if (n == wanted)
-            then ST.pureE True
-            else ST.bindE (denseRequire state n)
-                   (\v ->
-                      stBind (readDense low visited n)
-                        (\mark ->
-                           if (mark == stamp)
-                           then denseStructurally state wanted stamp rest
-                           else stBind (writeDenseInt low visited n stamp)
-                                  (\written ->
-                                     denseStructurally state wanted stamp
-                                       (L.append (children (tag v)) rest))))
-        }
+        let {
+          n = resolve graph original
+        } in
+        if (n == wanted)
+        then ST.pureE True
+        else ST.bindE (denseRequire state n)
+               (\v ->
+                  if IS.member n seen
+                  then denseStructurally state wanted seen rest
+                  else denseStructurally state wanted (IS.insert n seen)
+                         (L.append (children (tag v)) rest))
     };
-  denseValidateEntries :: forall s. DenseValidation s ->
-                                    [] ((,) Int Node) -> ST s (Either String ());
-  denseValidateEntries state entries = denseValidateEntriesWith (denseKindEntries state entries) state entries;
-  denseValidateEntriesWith :: forall s. ST s (Either String ()) -> DenseValidation s ->
-    [] ((,) Int Node) -> ST s (Either String ());
-  denseValidateEntriesWith checkKinds state entries =
-    ST.bindE (denseValidateBindingTree state entries) (\_ -> checkKinds);
   data DenseRoots = DenseNoRoot | DenseOneRoot Int | DenseManyRoots;
   denseRecordRoot :: DenseRoots -> Int -> Node -> DenseRoots;
   denseRecordRoot roots n node = case binder node of {
@@ -926,57 +888,33 @@ module Bootstrap.Graph where {
     Just _ -> roots
   };
   denseValidateBindingTreeOf :: forall s. DenseValidation s -> DenseRoots -> IntMapTree Node -> ST s (Either String ());
-  denseValidateBindingTreeOf state roots tree = case roots of {
+  denseValidateBindingTreeOf state@(DenseValidation _ low _ _ _ _ _ _) roots tree = case roots of {
     DenseOneRoot root -> ST.bindE (denseValidateDescendantsTree state tree) (\size ->
-      stBind (denseBindingVisit state root 0) (\count ->
+      stBind (denseBindingVisitSlot state (root - low) 0) (\count ->
         if count == size
         then ST.pureE ()
         else ST.failE "cyclic binding tree"));
     _ -> ST.failE "graph must have one binding root"
   };
-  denseValidateBindingTree :: forall s. DenseValidation s -> [] ((,) Int Node) -> ST s (Either String ());
-  denseValidateBindingTree state entries =
-    case L.filter
-           (\entry ->
-              case entry of {
-                (,) n v ->
-                  case binder v of {
-                    Nothing -> True;
-                    Just ignored -> False
-                  }
-              })
-           entries of {
-      (:) ((,) root value) [] ->
-        ST.bindE (denseValidateDescendants state entries)
-          (\size -> stBind (denseBindingVisit state root 0)
-            (\count ->
-               if (count == size)
-               then ST.pureE ()
-               else ST.failE "cyclic binding tree"));
-      _ -> ST.failE "graph must have one binding root"
-    };
   -- Each structural edge is checked even if the child's kind is already cached.
-  denseChild :: forall s. DenseValidation s -> Int -> Int -> ST s (Either String Kind);
-  denseChild state parent original =
-    case state of {
-      DenseValidation graph low high table descendants colours kinds starts ends visited ->
-        let {
-          n = resolve graph original
-        } in
-        ST.bindE (denseRequire state n)
-          (\v ->
-             if isGen (tag v)
-             then ST.failE "gen nodes cannot be structural children"
-             else case binder v of {
-                    Nothing -> ST.failE "structural child has no binder";
-                    Just b ->
-                      stBind (denseContains state b parent)
-                        (\dominated ->
-                           if dominated
-                           then denseKind state n v
-                           else ST.failE "ill-dominated type graph")
-                  })
-    };
+  denseChild :: forall s. DenseValidation s -> Int -> Int -> ST s (Either String DenseKindState);
+  denseChild state@(DenseValidation graph _ _ _ _ _ _ _) parent original =
+    let {
+      n = resolve graph original
+    } in
+    ST.bindE (denseRequire state n)
+      (\v ->
+         if isGen (tag v)
+         then ST.failE "gen nodes cannot be structural children"
+         else case binder v of {
+                Nothing -> ST.failE "structural child has no binder";
+                Just b ->
+                  stBind (denseContains state b parent)
+                    (\dominated ->
+                       if dominated
+                       then denseKind state n v
+                       else ST.failE "ill-dominated type graph")
+              });
   denseKindBinder :: forall s. DenseValidation s -> Int -> Node -> ST s (Either String ());
   denseKindBinder state n v =
     case binder v of {
@@ -987,46 +925,57 @@ module Bootstrap.Graph where {
              if isGen (tag parent)
              then ST.pureE ()
              else case state of {
-                    DenseValidation graph low high table descendants colours kinds starts ends visited ->
-                      -- An open colour denotes a structural ancestor on this
+                    DenseValidation graph low _ _ _ states _ _ ->
+                      -- An open state denotes a structural ancestor on this
                       -- DFS stack. That path already witnesses containment.
-                      stBind (readDense low colours b)
-                        (\colour ->
-                           if colour == 1 || L.any (\child -> resolve graph child == n) (children (tag parent))
+                      stBind (readDense low states b)
+                        (\st ->
+                           let {
+                             active = case st of { DenseActive -> True; _ -> False }
+                           } in
+                           if active || L.any (\child -> resolve graph child == n) (children (tag parent))
                            then ST.pureE ()
-                           else stBind (readDense low starts n)
-                                  (\stamp -> ST.bindE (denseStructurally state n stamp ((:) b []))
-                                     (\found -> ST.check found typeBinderContainmentError)))
+                           else ST.bindE (denseStructurally state n IS.empty ((:) b []))
+                                  (\found -> ST.check found typeBinderContainmentError))
                   })
     };
-  denseKind :: forall s. DenseValidation s -> Int -> Node -> ST s (Either String Kind);
-  denseKind state n v =
+  denseKindValue :: DenseKindState -> Kind;
+  denseKindValue state =
     case state of {
-      DenseValidation graph low high table descendants colours kinds starts ends visited ->
-        stBind (readDense low colours n)
-          (\colour ->
-             if (colour == 1)
-             then ST.failE "infinite type (occurs check)"
-             else if (colour == 2)
-                  then ST.liftE (readDense low kinds n)
-                  else stBind (writeDenseInt low colours n 1)
-                         (\active ->
-                            ST.bindE (denseKindBinder state n v)
-                              (\bound ->
-                                 ST.bindE (denseTagKind state n v)
-                                   (\kind ->
-                                      stBind (writeDense low kinds n kind)
-                                        (\stored ->
-                                           stBind (writeDenseInt low colours n 2)
-                                             (\complete -> ST.pureE kind))))))
+      DenseKind kind -> kind;
+      _ -> Star
     };
-  denseTagKind :: forall s. DenseValidation s -> Int -> Node -> ST s (Either String Kind);
+  denseIsStar :: DenseKindState -> Bool;
+  denseIsStar state =
+    case state of {
+      DenseStar -> True;
+      DenseKind kind -> equalKind kind Star;
+      _ -> False
+    };
+  denseKind :: forall s. DenseValidation s -> Int -> Node -> ST s (Either String DenseKindState);
+  denseKind state@(DenseValidation _ low _ _ _ states _ _) n v =
+    stBind (readDense low states n)
+      (\st ->
+         case st of {
+           DenseActive -> ST.failE "infinite type (occurs check)";
+           DenseUnvisited ->
+             stBind (writeDense low states n DenseActive)
+               (\_ ->
+                  ST.bindE (denseKindBinder state n v)
+                    (\_ ->
+                       ST.bindE (denseTagKind state n v)
+                         (\done ->
+                            stBind (writeDense low states n done)
+                              (\_ -> ST.pureE done))));
+           _ -> ST.pureE st
+         });
+  denseTagKind :: forall s. DenseValidation s -> Int -> Node -> ST s (Either String DenseKindState);
   denseTagKind state n v =
     case tag v of {
-      GBot -> ST.pureE Star;
-      GBotK kind -> ST.pureE kind;
-      GTyCon name kind -> ST.pureE kind;
-      GSkolem identity kind -> ST.pureE kind;
+      GBot -> ST.pureE DenseStar;
+      GBotK kind -> ST.pureE (DenseKind kind);
+      GTyCon name kind -> ST.pureE (DenseKind kind);
+      GSkolem identity kind -> ST.pureE (DenseKind kind);
       GGen child ->
         if equalFlag (flag v) Flexible
         then denseChild state n child
@@ -1036,18 +985,20 @@ module Bootstrap.Graph where {
           (\ka ->
              ST.bindE (denseChild state n b)
                (\kb ->
-                  if (equalKind ka Star && equalKind kb Star)
-                  then ST.pureE Star
+                  if (denseIsStar ka && denseIsStar kb)
+                  then ST.pureE DenseStar
                   else ST.failE "function types require kind * arguments"));
       GCon name children ->
-        ST.bindE (denseChildKinds state n children)
-          (\kinds ->
-             if L.all (\kind -> equalKind kind Star) kinds
-             then ST.pureE Star
-             else ST.failE "legacy type constructor has a non-* argument");
+        denseAllStarChildren state n [] children;
       GTyApp function argument ->
         ST.bindE (denseChild state n function)
-          (\kf -> ST.bindE (denseChild state n argument) (\ka -> stReturn (applyKind kf ka)))
+          (\kf ->
+             ST.bindE (denseChild state n argument)
+               (\ka ->
+                  case applyKind (denseKindValue kf) (denseKindValue ka) of {
+                    Left err -> ST.failE err;
+                    Right kind -> ST.pureE (DenseKind kind)
+                  }))
     };
   validateSparse :: Graph -> Either String ();
   validateSparse graph =
@@ -1707,6 +1658,7 @@ module Bootstrap.Graph where {
   -- Each finished binding-tree entry records its depth and component root.
   -- densePlace finishes every candidate before reading either field.
   data BinderLevel = BinderLevel Int Int;
+  -- marks packs bit 0 = grafted (0|1) and bits 1..2 = placement colour (0|1|2).
   data DenseRebinding s =
     DenseRebinding Graph Graph Int Int (STArray s (Maybe Node)) (STArray s (Maybe Node)) (STArray s
                                                                                           Int) (STArray
@@ -1726,13 +1678,11 @@ module Bootstrap.Graph where {
                                                                                                                                      s
                                                                                                                                      Int) (STArray
                                                                                                                                            s
-                                                                                                                                           Int) (STArray
-                                                                                                                                                 s
-                                                                                                                                                 (Maybe
-                                                                                                                                                  Int)) (STArray
-                                                                                                                                                         s
-                                                                                                                                                         (Maybe
-                                                                                                                                                          Int));
+                                                                                                                                           (Maybe
+                                                                                                                                            Int)) (STArray
+                                                                                                                                                   s
+                                                                                                                                                   (Maybe
+                                                                                                                                                    Int));
   rebindDense :: Graph -> Graph -> Int -> Int -> Either String Graph;
   rebindDense old skeleton low high = runST (denseRebinding old skeleton low high);
   denseRebinding :: forall s. Graph -> Graph -> Int -> Int -> ST s (Either String Graph);
@@ -1757,106 +1707,103 @@ module Bootstrap.Graph where {
                                        stBind (newSTArray count (BinderLevel 0 low))
                                          (\depths ->
                                             stBind (newSTArray count 0)
-                                              (\colours ->
-                                                 stBind (newSTArray count 0)
-                                                   (\grafted ->
+                                              (\marks ->
+                                                 stBind (newSTArray count Nothing)
+                                                   (\oldBinders ->
                                                       stBind (newSTArray count Nothing)
-                                                        (\oldBinders ->
-                                                           stBind (newSTArray count Nothing)
-                                                             (\raised ->
-                                                                let {
-                                                                  state =
-                                                                    DenseRebinding old skeleton low
-                                                                      high
-                                                                      oldNodes
-                                                                      newNodes
-                                                                      images
-                                                                      classes
-                                                                      flags
-                                                                      parents
-                                                                      tree
-                                                                      depths
-                                                                      colours
-                                                                      grafted
-                                                                      oldBinders
-                                                                      raised
-                                                                } in
-                                                                let {
-                                                                  originals = IM.toList (nodes old)
-                                                                } in
-                                                                let {
-                                                                  remaining =
-                                                                    IM.toList (nodes skeleton)
-                                                                } in
+                                                        (\raised ->
+                                                           let {
+                                                             state =
+                                                               DenseRebinding old skeleton low
+                                                                 high
+                                                                 oldNodes
+                                                                 newNodes
+                                                                 images
+                                                                 classes
+                                                                 flags
+                                                                 parents
+                                                                 tree
+                                                                 depths
+                                                                 marks
+                                                                 oldBinders
+                                                                 raised
+                                                           } in
+                                                           let {
+                                                             originals = IM.toList (nodes old)
+                                                           } in
+                                                           let {
+                                                             remaining =
+                                                               IM.toList (nodes skeleton)
+                                                           } in
+                                                           stBind
+                                                             (denseLoadOriginals state
+                                                                originals)
+                                                             (\loadedOld ->
                                                                 stBind
-                                                                  (denseLoadOriginals state
-                                                                     originals)
-                                                                  (\loadedOld ->
+                                                                  (denseLoadRemainings state
+                                                                     remaining)
+                                                                  (\loadedNew ->
                                                                      stBind
-                                                                       (denseLoadRemainings state
-                                                                          remaining)
-                                                                       (\loadedNew ->
-                                                                          stBind
-                                                                            (denseMarkOriginals
+                                                                       (denseMarkOriginals
+                                                                          state
+                                                                          originals)
+                                                                       (\marked ->
+                                                                          ST.bindE
+                                                                            (densePlaceEntries
                                                                                state
-                                                                               originals)
-                                                                            (\marked ->
+                                                                               remaining)
+                                                                            (\placed ->
                                                                                ST.bindE
-                                                                                 (densePlaceEntries
+                                                                                 (denseFinalNodes
                                                                                     state
                                                                                     remaining)
-                                                                                 (\placed ->
+                                                                                 (\final ->
                                                                                     ST.bindE
-                                                                                      (denseFinalNodes
+                                                                                      (denseRaiseBinders
                                                                                          state
-                                                                                         remaining)
-                                                                                      (\final ->
-                                                                                         ST.bindE
-                                                                                           (denseRaiseBinders
-                                                                                              state
+                                                                                         originals)
+                                                                                      (\up ->
+                                                                                         stBind
+                                                                                           (newDensePermissions
+                                                                                              low
+                                                                                              high
+                                                                                              oldNodes
+                                                                                              oldBinders
                                                                                               originals)
-                                                                                           (\up ->
+                                                                                           (\oldPermissions ->
                                                                                               stBind
-                                                                                                (newDensePermissions
+                                                                                                (raisedDensePermissions
+                                                                                                   oldPermissions
                                                                                                    low
                                                                                                    high
                                                                                                    oldNodes
                                                                                                    oldBinders
+                                                                                                   raised
                                                                                                    originals)
-                                                                                                (\oldPermissions ->
-                                                                                                   stBind
-                                                                                                     (raisedDensePermissions
+                                                                                                (\raisedPermissions ->
+                                                                                                   ST.bindE
+                                                                                                     (denseCheckOriginals
+                                                                                                        state
                                                                                                         oldPermissions
-                                                                                                        low
-                                                                                                        high
-                                                                                                        oldNodes
-                                                                                                        oldBinders
-                                                                                                        raised
+                                                                                                        raisedPermissions
                                                                                                         originals)
-                                                                                                     (\raisedPermissions ->
+                                                                                                     (\checked ->
                                                                                                         ST.bindE
-                                                                                                          (denseCheckOriginals
-                                                                                                             state
-                                                                                                             oldPermissions
+                                                                                                          (denseCheckMergeEntriesWith denseCheckClassMerges
+                                                                                                             low
+                                                                                                             classes
+                                                                                                             raised
                                                                                                              raisedPermissions
-                                                                                                             originals)
-                                                                                                          (\checked ->
-                                                                                                             ST.bindE
-                                                                                                               (denseCheckMergeEntriesWith denseCheckClassMerges
-                                                                                                                  low
-                                                                                                                  classes
-                                                                                                                  raised
-                                                                                                                  raisedPermissions
-                                                                                                                  remaining)
-                                                                                                               (\merged ->
-                                                                                                                  ST.pureE
-                                                                                                                    (mkGraph
-                                                                                                                       (nodesFromDistinctAscList
-                                                                                                                          final)
-                                                                                                                       (links
-                                                                                                                          skeleton)
-                                                                                                                       (nextId
-                                                                                                                          skeleton))))))))))))))))))))))));
+                                                                                                             remaining)
+                                                                                                          (\merged ->
+                                                                                                             ST.pureE
+                                                                                                               (mkGraph
+                                                                                                                  (nodesFromDistinctAscList
+                                                                                                                     final)
+                                                                                                                  (links
+                                                                                                                     skeleton)
+                                                                                                                  (nextId
+                                                                                                                     skeleton)))))))))))))))))))))));
   denseTableNode :: forall s. Int -> STArray s (Maybe Node) -> Int -> ST s Node;
   denseTableNode low table n =
     stBind (readDense low table n)
@@ -1868,7 +1815,7 @@ module Bootstrap.Graph where {
   denseLoadOriginal :: forall s. DenseRebinding s -> (,) Int Node -> ST s ();
   denseLoadOriginal state ((,) n v) =
     case state of {
-      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths colours grafted oldBinders raised ->
+      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths marks oldBinders raised ->
         let {
           image = resolve skeleton n
         } in
@@ -1889,7 +1836,7 @@ module Bootstrap.Graph where {
   denseLoadRemaining :: forall s. DenseRebinding s -> (,) Int Node -> ST s ();
   denseLoadRemaining state ((,) n v) =
     case state of {
-      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths colours grafted oldBinders raised ->
+      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths marks oldBinders raised ->
         stBind (writeDense low newNodes n (Just v))
           (\node -> denseLoadParents low parents n (children (tag v)))
     };
@@ -1900,7 +1847,7 @@ module Bootstrap.Graph where {
     if L.not (isBottom (tag v))
     then stReturn ()
     else case state of {
-           DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths colours grafted oldBinders raised ->
+           DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths marks oldBinders raised ->
              stBind (readDense low images n)
                (\image ->
                   stBind (denseTableNode low newNodes image)
@@ -1909,11 +1856,11 @@ module Bootstrap.Graph where {
   denseMark :: forall s. DenseRebinding s -> Int -> ST s ();
   denseMark state n =
     case state of {
-      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths colours grafted oldBinders raised ->
-        stBind (readDense low grafted n)
-          (\seen ->
-             if (seen == 0)
-             then stBind (writeDenseInt low grafted n 1)
+      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths marks oldBinders raised ->
+        stBind (readDense low marks n)
+          (\m ->
+             if (andInt m 1 == 0)
+             then stBind (writeDenseInt low marks n (orInt m 1))
                     (\marked ->
                        stBind (denseTableNode low newNodes n)
                          (\v -> denseMarks state (children (tag v))))
@@ -1925,7 +1872,7 @@ module Bootstrap.Graph where {
       [] -> stReturn [];
       (:) n rest ->
         case state of {
-          DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths colours grafted oldBinders raised ->
+          DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths marks oldBinders raised ->
             stBind (readDense low oldBinders n)
               (\original ->
                  case original of {
@@ -1941,7 +1888,7 @@ module Bootstrap.Graph where {
   denseParent :: forall s. DenseRebinding s -> Int -> ST s (Either String Int);
   denseParent state n =
     case state of {
-      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths colours grafted oldBinders raised ->
+      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths marks oldBinders raised ->
         stBind (readDense low tree n)
           (\parent ->
              case parent of {
@@ -1954,7 +1901,7 @@ module Bootstrap.Graph where {
     if (a == b)
     then ST.pureE a
     else case state of {
-      DenseRebinding _ _ low _ _ _ _ _ _ _ _ levels _ _ _ _ ->
+      DenseRebinding _ _ low _ _ _ _ _ _ _ _ levels _ _ _ ->
         stBind (readDense low levels a) (\left ->
           stBind (readDense low levels b) (\right ->
             case left of {
@@ -1994,58 +1941,60 @@ module Bootstrap.Graph where {
   densePlace :: forall s. DenseRebinding s -> Int -> ST s (Either String ());
   densePlace state n =
     case state of {
-      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths colours grafted oldBinders raised ->
-        stBind (readDense low colours n)
-          (\colour ->
+      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths marks oldBinders raised ->
+        stBind (readDense low marks n)
+          (\m ->
+             let {
+               colour = unsignedShiftRInt m 1;
+               graft = andInt m 1
+             } in
              if (colour == 1)
              then ST.failE "cyclic structure/binding dependencies"
              else if (colour == 2)
                   then ST.pureE ()
-                  else stBind (writeDenseInt low colours n 1)
+                  else stBind (writeDenseInt low marks n (orInt graft 2))
                          (\active ->
-                            stBind (readDense low grafted n)
-                              (\graft ->
-                                 stBind (readDense low parents n)
-                                   (\ps ->
-                                      stBind (readDense low classes n)
-                                        (\members ->
-                                           stBind (denseCandidates state members)
-                                             (\originals ->
-                                                let {
-                                                  candidates =
-                                                    L.append originals
-                                                      (if (graft == 0) then [] else ps)
-                                                } in
-                                                ST.bindE (densePlaces state candidates)
-                                                  (\placedCandidates ->
-                                                     ST.bindE (densePlaces state ps)
-                                                       (\placedParents ->
-                                                          ST.bindE
-                                                            (denseCommonMany state candidates)
-                                                            (\parent ->
+                            stBind (readDense low parents n)
+                              (\ps ->
+                                 stBind (readDense low classes n)
+                                   (\members ->
+                                      stBind (denseCandidates state members)
+                                        (\originals ->
+                                           let {
+                                             candidates =
+                                               L.append originals
+                                                 (if (graft == 0) then [] else ps)
+                                           } in
+                                           ST.bindE (densePlaces state candidates)
+                                             (\placedCandidates ->
+                                                ST.bindE (densePlaces state ps)
+                                                  (\placedParents ->
+                                                     ST.bindE
+                                                       (denseCommonMany state candidates)
+                                                       (\parent ->
+                                                          stBind
+                                                            (denseBinderLevel low depths n parent)
+                                                            (\level ->
                                                                stBind
-                                                                 (denseBinderLevel low depths n parent)
-                                                                 (\level ->
+                                                                 (writeDense low tree n parent)
+                                                                 (\bound ->
                                                                     stBind
-                                                                      (writeDense low tree n parent)
-                                                                      (\bound ->
+                                                                      (seq level (writeDense low depths n level))
+                                                                      (\measured ->
                                                                          stBind
-                                                                           (seq level (writeDense low depths n level))
-                                                                           (\measured ->
-                                                                              stBind
-                                                                                (writeDenseInt low
-                                                                                   colours
-                                                                                   n
-                                                                                   2)
-                                                                                (\complete ->
-                                                                                   ST.pureE
-                                                                                     ())))))))))))))
+                                                                           (writeDenseInt low
+                                                                              marks
+                                                                              n
+                                                                              (orInt graft 4))
+                                                                           (\complete ->
+                                                                              ST.pureE
+                                                                                ()))))))))))))
     };
   denseFinalNode :: forall s. DenseRebinding s ->
                               (,) Int Node -> ST s (Either String ((,) Int Node));
   denseFinalNode state ((,) n v) =
     case state of {
-      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths colours grafted oldBinders raised ->
+      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths marks oldBinders raised ->
         stBind (readDense low tree n)
           (\parent ->
              stBind (readDense low flags n)
@@ -2062,7 +2011,7 @@ module Bootstrap.Graph where {
       Nothing -> ST.failE "a node's binder cannot be lowered";
       Just b ->
         case state of {
-          DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths colours grafted oldBinders raised ->
+          DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths marks oldBinders raised ->
             stBind (readDense low images b)
               (\image ->
                  if (image == wanted)
@@ -2074,7 +2023,7 @@ module Bootstrap.Graph where {
   denseRaiseOriginal :: forall s. DenseRebinding s -> (,) Int Node -> ST s (Either String ());
   denseRaiseOriginal state ((,) n v) =
     case state of {
-      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths colours grafted oldBinders raised ->
+      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths marks oldBinders raised ->
         stBind (readDense low images n)
           (\image ->
              stBind (readDense low tree image)
@@ -2092,29 +2041,37 @@ module Bootstrap.Graph where {
   -- finishes, so the lookup returns the nearest strict ancestor on this path.
   denseRaiseBinders :: forall s. DenseRebinding s -> [] ((,) Int Node) -> ST s (Either String ());
   denseRaiseBinders state originals = case state of {
-    DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths colours grafted oldBinders raised ->
+    DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths marks oldBinders raised ->
       if IM.size (nodes old) <= 64 || IM.null (links skeleton)
       then denseRaiseOriginals state originals
       else let {
         width = (high - low) + 1;
-        -- The old graph has already validated each binder against this range.
-        addChild children ((,) child node) = case binder node of {
+        -- Intrusive 0-based slot links (sentinel -1) avoid allocating per-node
+        -- cons lists while preserving signed negative node IDs.
+        addChild childHead childNext ((,) child node) = case binder node of {
           Nothing -> stReturn ();
-          Just parent -> stBind (readDense low children parent)
-            (\previous -> writeDense low children parent ((:) child previous))
+          Just parent ->
+            let { parentSlot = parent - low; childSlot = child - low } in
+            stBind (readSTArray childHead parentSlot)
+              (\previous -> stBind (writeSTArray childNext childSlot previous)
+                (\_ -> writeSTArray childHead parentSlot childSlot))
         };
-        visit children nearest count n = stBind (readDense low images n) (\image ->
+        visitSiblings childHead childNext nearest count childSlot =
+          if childSlot < 0 then ST.pureE count
+          else stBind (readSTArray childNext childSlot) (\nextSib ->
+            ST.bindE (visit childHead childNext nearest count (childSlot + low)) (\mid ->
+              visitSiblings childHead childNext nearest mid nextSib));
+        visit childHead childNext nearest count n = stBind (readDense low images n) (\image ->
           stBind (readDense low tree image) (\wanted ->
             let {
               descend up = stBind (writeDense low raised n up) (\_ ->
                 let { next = count + 1 } in seq next
-                  (stBind (readDense low children n) (\descendants -> case descendants of {
-                    [] -> ST.pureE next;
-                    _ -> stBind (readDense low nearest image) (\previous ->
+                  (stBind (readSTArray childHead (n - low)) (\firstChild ->
+                    if firstChild < 0 then ST.pureE next
+                    else stBind (readDense low nearest image) (\previous ->
                       stBind (writeDense low nearest image (Just n)) (\_ ->
-                        stBind (ST.foldE (visit children nearest) next descendants) (\answer ->
-                          stBind (writeDense low nearest image previous) (\_ -> stReturn answer))))
-                  })))
+                        stBind (visitSiblings childHead childNext nearest next firstChild) (\answer ->
+                          stBind (writeDense low nearest image previous) (\_ -> stReturn answer)))))))
             } in case wanted of {
               Nothing -> descend Nothing;
               Just target -> stBind (readDense low nearest target) (\up -> case up of {
@@ -2122,18 +2079,19 @@ module Bootstrap.Graph where {
                 Just _ -> descend up
               })
             }));
-        root children nearest count ((,) n v) = case binder v of {
-          Nothing -> visit children nearest count n;
+        root childHead childNext nearest count ((,) n v) = case binder v of {
+          Nothing -> visit childHead childNext nearest count n;
           Just _ -> ST.pureE count
         }
-      } in stBind (newSTArray width []) (\children ->
-        stBind (ST.map_ (addChild children) originals) (\_ ->
-          stBind (newSTArray width Nothing) (\nearest ->
-            stBind (ST.foldE (root children nearest) 0 originals) (\answer -> case answer of {
-              Right count -> if count == IM.size (nodes old) then ST.pureE ()
-                             else denseRaiseOriginals state originals;
-              Left _ -> denseRaiseOriginals state originals
-            }))))
+      } in stBind (newSTArray width (0 - 1)) (\childHead ->
+        stBind (newSTArray width (0 - 1)) (\childNext ->
+          stBind (ST.map_ (addChild childHead childNext) originals) (\_ ->
+            stBind (newSTArray width Nothing) (\nearest ->
+              stBind (ST.foldE (root childHead childNext nearest) 0 originals) (\answer -> case answer of {
+                Right count -> if count == IM.size (nodes old) then ST.pureE ()
+                               else denseRaiseOriginals state originals;
+                Left _ -> denseRaiseOriginals state originals
+              })))))
   };
   -- Permission components are memoized on demand, matching the seed's lazy
   -- immutable array knot without exporting mutable state out of runST.
@@ -2165,9 +2123,28 @@ module Bootstrap.Graph where {
             stBind (writeSTArray cells offset value) (\_ -> writeSTArray pages key (Just cells)))
         })
   };
+  -- Packed 7-bit permission memo per slot (initial 0):
+  --   bits 0..1: inertness  (0 = unknown, 1 = False, 2 = True)
+  --   bits 2..3: flex path  (0 = unknown, 1 = False, 2 = True)
+  --   bits 4..6: permission (0 = unknown, 1 = Inert, 2 = Orange, 3 = Green, 4 = Red)
+  -- Intrusive flexible-child links (descHead / descNext) store 0-based slot
+  -- indices (n - low) with sentinel -1 to avoid per-node cons allocations.
+  packPermissionCode :: Permission -> Int;
+  packPermissionCode perm = case perm of {
+    Inert -> 1;
+    Orange -> 2;
+    Green -> 3;
+    Red -> 4
+  };
+  unpackPermissionCode :: Int -> Permission;
+  unpackPermissionCode code = case code of {
+    1 -> Inert;
+    2 -> Orange;
+    3 -> Green;
+    _ -> Red
+  };
   data DensePermissions s = DensePermissions Int (STArray s (Maybe Node))
-    (STArray s (Maybe Int)) (STArray s ([] Int)) (PermissionMemo s Int)
-    (PermissionMemo s Int) (PermissionMemo s (Maybe Permission));
+    (STArray s (Maybe Int)) (STArray s Int) (STArray s Int) (PermissionMemo s Int);
   newDensePermissions :: forall s. Int ->
                                    Int ->
                                    STArray s (Maybe Node) ->
@@ -2177,19 +2154,15 @@ module Bootstrap.Graph where {
     let {
       count = ((high - low) + 1)
     } in
-    stBind (newSTArray count [])
-      (\descendants ->
-         stBind (newPermissionMemo count (0 - 1))
-           (\inertness ->
-              stBind (newPermissionMemo count (0 - 1))
-                (\paths ->
-                   stBind (newPermissionMemo count Nothing)
-                     (\permissions ->
-                        stBind (densePermissionChildren low binding descendants entries)
-                          (\loaded ->
-                             stReturn
-                               (DensePermissions low table binding descendants inertness paths
-                                  permissions))))));
+    stBind (newSTArray count (0 - 1))
+      (\descHead ->
+         stBind (newSTArray count (0 - 1))
+           (\descNext ->
+              stBind (newPermissionMemo count 0)
+                (\memo ->
+                   stBind (densePermissionChildren low binding descHead descNext entries)
+                     (\loaded ->
+                        stReturn (DensePermissions low table binding descHead descNext memo)))));
   -- Rigid binding edges are ignored by both permission components: inertness
   -- follows flexible children, and flexible paths stop at rigid nodes. The old
   -- view has already loaded every flexible parent. Inspect raised parents in
@@ -2217,90 +2190,89 @@ module Bootstrap.Graph where {
     stBind (sameDensePermissionBindings low before after entries)
       (\unchanged -> if unchanged then stReturn previous
         else newDensePermissions low high table after entries);
-  denseAllInert :: forall s. DensePermissions s -> [] Int -> ST s Bool;
-  denseAllInert state pending =
-    case pending of {
-      [] -> stReturn True;
-      (:) n rest ->
-        stBind (denseInert state n)
-          (\answer -> if answer then denseAllInert state rest else stReturn False)
-    };
+  denseAllInertSiblings :: forall s. DensePermissions s -> Int -> ST s Bool;
+  denseAllInertSiblings state@(DensePermissions low _ _ _ descNext _) childSlot =
+    if childSlot < 0 then stReturn True
+    else stBind (denseInert state (childSlot + low))
+           (\answer -> if answer
+             then stBind (readSTArray descNext childSlot) (denseAllInertSiblings state)
+             else stReturn False);
   denseInert :: forall s. DensePermissions s -> Int -> ST s Bool;
-  denseInert state n =
-    case state of {
-      DensePermissions low table binding descendants inertness paths permissions ->
-        stBind (readPermissionMemo inertness (n - low))
-          (\cached ->
-             if (cached >= 0)
-             then stReturn (cached == 1)
-             else stBind (denseTableNode low table n)
-                    (\v ->
-                       stBind
-                         (if isBottom (tag v)
-                          then stReturn False
-                          else stBind (readDense low descendants n)
-                                 (\descendants -> denseAllInert state descendants))
-                         (\answer ->
-                            stBind (let { mark = if answer then 1 else 0 } in seq mark (writePermissionMemo inertness (n - low) mark))
-                              (\stored -> stReturn answer))))
-    };
+  denseInert state@(DensePermissions low table binding descHead descNext memo) n =
+    let { slot = n - low } in
+    stBind (readPermissionMemo memo slot)
+      (\packed ->
+         let { cached = andInt packed 3 } in
+         if cached /= 0
+         then stReturn (cached == 2)
+         else stBind (denseTableNode low table n)
+                (\v ->
+                   stBind
+                     (if isBottom (tag v)
+                      then stReturn False
+                      else stBind (readSTArray descHead slot) (denseAllInertSiblings state))
+                     (\answer ->
+                        stBind (readPermissionMemo memo slot)
+                          (\cur ->
+                             let { next = orInt cur (if answer then 2 else 1) } in
+                             seq next (stBind (writePermissionMemo memo slot next) (\_ -> stReturn answer))))));
   denseFlexiblePath :: forall s. DensePermissions s -> Int -> ST s Bool;
-  denseFlexiblePath state n =
-    case state of {
-      DensePermissions low table binding descendants inertness paths permissions ->
-        stBind (readPermissionMemo paths (n - low))
-          (\cached ->
-             if (cached >= 0)
-             then stReturn (cached == 1)
-             else stBind (denseTableNode low table n)
-                    (\v ->
-                       stBind
-                         (if isGen (tag v)
-                          then stReturn True
-                          else if equalFlag (flag v) Rigid
-                               then stReturn False
-                               else stBind (readDense low binding n)
-                                      (\parent ->
-                                         case parent of {
-                                           Nothing -> stReturn True;
-                                           Just b -> denseFlexiblePath state b
-                                         }))
-                         (\answer ->
-                            stBind (let { mark = if answer then 1 else 0 } in seq mark (writePermissionMemo paths (n - low) mark))
-                              (\stored -> stReturn answer))))
-    };
+  denseFlexiblePath state@(DensePermissions low table binding _ _ memo) n =
+    let { slot = n - low } in
+    stBind (readPermissionMemo memo slot)
+      (\packed ->
+         let { cached = andInt (unsignedShiftRInt packed 2) 3 } in
+         if cached /= 0
+         then stReturn (cached == 2)
+         else stBind (denseTableNode low table n)
+                (\v ->
+                   stBind
+                     (if isGen (tag v)
+                      then stReturn True
+                      else if equalFlag (flag v) Rigid
+                           then stReturn False
+                           else stBind (readDense low binding n)
+                                  (\parent ->
+                                     case parent of {
+                                       Nothing -> stReturn True;
+                                       Just b -> denseFlexiblePath state b
+                                     }))
+                     (\answer ->
+                        stBind (readPermissionMemo memo slot)
+                          (\cur ->
+                             let { next = orInt cur (if answer then 8 else 4) } in
+                             seq next (stBind (writePermissionMemo memo slot next) (\_ -> stReturn answer))))));
   densePermission :: forall s. DensePermissions s -> Int -> ST s Permission;
-  densePermission state n =
-    case state of {
-      DensePermissions low table binding descendants inertness paths permissions ->
-        stBind (readPermissionMemo permissions (n - low))
-          (\cached ->
-             case cached of {
-               Just value -> stReturn value;
-               Nothing ->
-                 stBind (denseInert state n)
-                   (\inert ->
-                      stBind
-                        (if inert
-                         then stReturn Inert
-                         else stBind (denseTableNode low table n)
-                                (\v ->
-                                   if equalFlag (flag v) Rigid
-                                   then stReturn Orange
-                                   else stBind (denseFlexiblePath state n)
-                                          (\flexible ->
-                                             stReturn (if flexible then Green else Red))))
-                        (\answer ->
-                           stBind (writePermissionMemo permissions (n - low) (Just answer))
-                             (\stored -> stReturn answer)))
-             })
-    };
+  densePermission state@(DensePermissions low table _ _ _ memo) n =
+    let { slot = n - low } in
+    stBind (readPermissionMemo memo slot)
+      (\packed ->
+         let { cached = andInt (unsignedShiftRInt packed 4) 7 } in
+         if cached /= 0
+         then stReturn (unpackPermissionCode cached)
+         else stBind (denseInert state n)
+                (\inert ->
+                   stBind
+                     (if inert
+                      then stReturn Inert
+                      else stBind (denseTableNode low table n)
+                             (\v ->
+                                if equalFlag (flag v) Rigid
+                                then stReturn Orange
+                                else stBind (denseFlexiblePath state n)
+                                       (\flexible ->
+                                          stReturn (if flexible then Green else Red))))
+                     (\answer ->
+                        stBind (readPermissionMemo memo slot)
+                          (\cur ->
+                             let { next = orInt cur (shiftLInt (packPermissionCode answer) 4) } in
+                             seq next (stBind (writePermissionMemo memo slot next) (\_ -> stReturn answer))))));
   denseCheckOriginal :: forall s. DenseRebinding s ->
                                   DensePermissions s ->
                                   DensePermissions s -> (,) Int Node -> ST s (Either String ());
   denseCheckOriginal state oldPermissions raisedPermissions ((,) n v) =
     case state of {
-      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths colours grafted oldBinders raised ->
+      DenseRebinding old skeleton low high oldNodes newNodes images classes flags parents tree depths marks oldBinders raised ->
         stBind (readDense low images n)
           (\image ->
              ST.bindE
@@ -3334,24 +3306,25 @@ module Bootstrap.Graph where {
         (\mid -> denseLoadValidationTree low table mid second)
     } in if IT.signBranch prefix then visit right left else visit left right
   });
-  denseLoadValidation :: forall s. Int -> STArray s (IntMapTree Node) -> IntMapTree Node -> ST s ();
-  denseLoadValidation low table tree = stBind (denseLoadValidationTree low table DenseNoRoot tree) (\_ -> stReturn ());
-  -- Populate the local reverse index and count actual leaves while checking
-  -- binders in signed ascending key order, matching denseValidateDescendants
-  -- on IM.toList without allocating an intermediate entry list or trusting
-  -- cached IntMapBin counts.
+  -- Populate the intrusive reverse index and count actual leaves while checking
+  -- binders in signed ascending key order without allocating cons cells or
+  -- trusting cached IntMapBin counts. Each node has at most one binder, so
+  -- ends[n - low] safely holds its nextSibling slot until DFS overwrites it.
   denseValidateDescendantsTree :: forall s. DenseValidation s -> IntMapTree Node -> ST s (Either String Int);
   denseValidateDescendantsTree state tree = case state of {
-    DenseValidation _ low _ _ descendants _ _ _ _ _ -> let {
+    DenseValidation _ low _ _ firstChild _ _ ends -> let {
       visit count subtree = seq count (case subtree of {
         IntMapNil -> ST.pureE count;
         IntMapTip n node -> let { next = count + 1 } in case binder node of {
           Nothing -> seq next (ST.pureE next);
           Just parent -> stBind (denseGetNode state parent) (\found -> case found of {
             Nothing -> ST.failE "missing binder";
-            Just _ -> stBind (readDense low descendants parent) (\previous ->
-              stBind (writeDense low descendants parent ((:) n previous)) (\_ ->
-                seq next (ST.pureE next)))
+            Just _ ->
+              let { parentSlot = parent - low; childSlot = n - low } in
+              stBind (readSTArray firstChild parentSlot) (\previous ->
+                stBind (writeSTArray ends childSlot previous) (\_ ->
+                  stBind (writeSTArray firstChild parentSlot childSlot) (\_ ->
+                    seq next (ST.pureE next))))
           })
         };
         IntMapBin _ prefix left right -> let {
@@ -3359,39 +3332,6 @@ module Bootstrap.Graph where {
         } in if IT.signBranch prefix then step right left else step left right
       })
     } in visit 0 tree
-  };
-  denseCheckBinders :: forall s. DenseValidation s ->
-                                 [] ((,) Int Node) -> ST s (Either String ());
-  denseCheckBinders state values =
-    case values of {
-      [] -> ST.pureE ();
-      (:) entry rest ->
-        ST.bindE (denseCheckBinder state entry) (\ignored -> denseCheckBinders state rest)
-    };
-  denseAddDescendants :: forall s. DenseValidation s -> [] ((,) Int Node) -> ST s ();
-  denseAddDescendants state values =
-    case values of {
-      [] -> stReturn ();
-      (:) entry rest ->
-        stBind (denseAddDescendant state entry) (\ignored -> denseAddDescendants state rest)
-    };
-  -- Populate the local reverse index while checking binders in the same order.
-  -- An error still leaves only private scratch state, and may not reach DFS.
-  denseValidateDescendants :: forall s. DenseValidation s -> [] ((,) Int Node) -> ST s (Either String Int);
-  denseValidateDescendants state rows = case state of {
-    DenseValidation _ low _ _ descendants _ _ _ _ _ -> let {
-      visit entries size = case entries of {
-        [] -> ST.pureE size;
-        (:) ((,) n node) rest -> let { next = size + 1 } in seq next (case binder node of {
-          Nothing -> visit rest next;
-          Just parent -> stBind (denseGetNode state parent) (\found -> case found of {
-            Nothing -> ST.failE "missing binder";
-            Just _ -> stBind (readDense low descendants parent) (\previous ->
-              stBind (writeDense low descendants parent ((:) n previous)) (\updated -> visit rest next))
-          })
-        })
-      }
-    } in visit rows 0
   };
   -- The full graph already owns the keys in signed ascending order. Reading
   -- them here lets the earlier table-loading pass release its entry list.
@@ -3403,35 +3343,21 @@ module Bootstrap.Graph where {
       visit first second = ST.bindE (denseKindTree state first) (\_ -> denseKindTree state second)
     } in if IT.signBranch prefix then visit right left else visit left right
   };
-  denseKindEntries :: forall s. DenseValidation s ->
-                                [] ((,) Int Node) -> ST s (Either String ());
-  denseKindEntries state values =
+  denseAllStarChildren :: forall s. DenseValidation s -> Int -> [] Kind -> [] Int -> ST s (Either String DenseKindState);
+  denseAllStarChildren state n deferred values =
     case values of {
-      [] -> ST.pureE ();
-      (:) entry rest ->
-        ST.bindE
-          (case entry of {
-             (,) n v -> denseKind state n v
-           })
-          (\ignored -> denseKindEntries state rest)
-    };
-  denseBindingChildren :: forall s. DenseValidation s -> Int -> [] Int -> ST s Int;
-  denseBindingChildren state position children =
-    case children of {
-      [] -> stReturn position;
-      (:) child rest ->
-        stBind (denseBindingVisit state child position)
-          (\next -> denseBindingChildren state next rest)
-    };
-  denseChildKinds :: forall s. DenseValidation s ->
-                               Int -> [] Int -> ST s (Either String ([] Kind));
-  denseChildKinds state n values =
-    case values of {
-      [] -> ST.pureE [];
+      [] ->
+        if L.all (\kind -> equalKind kind Star) (L.reverse deferred)
+        then ST.pureE DenseStar
+        else ST.failE "legacy type constructor has a non-* argument";
       (:) entry rest ->
         ST.bindE (denseChild state n entry)
           (\answer ->
-             ST.bindE (denseChildKinds state n rest) (\answers -> ST.pureE ((:) answer answers)))
+             case answer of {
+               DenseStar -> denseAllStarChildren state n deferred rest;
+               DenseKind kind -> denseAllStarChildren state n ((:) kind deferred) rest;
+               _ -> denseAllStarChildren state n deferred rest
+             })
     };
   denseLoadOriginals :: forall s. DenseRebinding s -> [] ((,) Int Node) -> ST s ();
   denseLoadOriginals state values =
@@ -3544,26 +3470,25 @@ module Bootstrap.Graph where {
     };
   densePermissionChildren :: forall s. Int ->
                                        STArray s (Maybe Int) ->
-                                       STArray s ([] Int) -> [] ((,) Int Node) -> ST s ();
-  densePermissionChildren low binding descendants values =
+                                       STArray s Int -> STArray s Int -> [] ((,) Int Node) -> ST s ();
+  densePermissionChildren low binding descHead descNext values =
     case values of {
       [] -> stReturn ();
-      (:) entry rest ->
+      (:) ((,) n v) rest ->
         stBind
-          (case entry of {
-             (,) n v ->
-               if equalFlag (flag v) Rigid
-               then stReturn ()
-               else stBind (readDense low binding n)
-                      (\parent ->
-                         case parent of {
-                           Nothing -> stReturn ();
-                           Just b ->
-                             stBind (readDense low descendants b)
-                               (\previous -> writeDense low descendants b ((:) n previous))
-                         })
-           })
-          (\ignored -> densePermissionChildren low binding descendants rest)
+          (if equalFlag (flag v) Rigid
+           then stReturn ()
+           else stBind (readDense low binding n)
+                  (\parent ->
+                     case parent of {
+                       Nothing -> stReturn ();
+                       Just b ->
+                         let { parentSlot = b - low; childSlot = n - low } in
+                         stBind (readSTArray descHead parentSlot)
+                           (\previous -> stBind (writeSTArray descNext childSlot previous)
+                             (\_ -> writeSTArray descHead parentSlot childSlot))
+                     }))
+          (\ignored -> densePermissionChildren low binding descHead descNext rest)
     };
   denseCheckMergeRest :: forall s. Int ->
                                    STArray s (Maybe Int) ->
