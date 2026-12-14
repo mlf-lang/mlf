@@ -1463,7 +1463,7 @@ module Bootstrap.NativeCrate
     prepare acc@((,,,,) next aliases dictAliases defs hofs) ((,) key ((,) name ty)) =
       case M.lookup compareString key templates of {
         Just (Unfolding (Just (UnfoldingRecursiveHof minArity mask)) _ rhs) ->
-          if IS.size mask == 1 && IS.member 0 mask
+          if not factory && IS.size mask == 1 && IS.member 0 mask
           then (,,,,) next aliases dictAliases defs
                  (IM.insert (X.nameId name) ((,,) ty rhs minArity) hofs)
           else acc;
@@ -1979,9 +1979,16 @@ module Bootstrap.NativeCrate
                 strictRows = concatMap (\i -> Modules.frontendStrictFields (A.crateFrontend i)) ordered;
                 newtypeRows = concatMap (\i -> Modules.frontendNewtypes (A.crateFrontend i)) ordered;
                 importKeys = IM.fromList (map (\((,) impSlot ((,) key _)) -> (,) impSlot key) (indexed (contractImports c)));
-                localKeyIds = map (\((,) key ((,) n _)) -> (,) key (X.nameId n)) (M.toList (A.fragmentBindings state))
+                localKeyIds = map (\((,) key ((,) n _)) -> (,) key (X.nameId n)) (M.toList (A.fragmentBindings state));
+                hofTemplates =
+                  IM.map (\(PreparedHofTemplate k a n m b) -> ABI.ImportedHofTemplate k a n m b)
+                    (prepareImportedHofTemplates ds templates (indexed (contractImports c)));
+                importDemands =
+                  IM.map (\(PreparedImportDemand a o) -> ABI.ImportDemandSummary a o)
+                    (prepareImportDemandSummaries matchedDirect)
               };
-              (,,) chunks exportedDirect usedDecls <- ABI.emitClosedCrateLibraryWithDirectAndFacts
+              (,,) chunks exportedDirect usedDecls <- ABI.emitClosedCrateLibraryWithCrossCrate
+                hofTemplates importDemands
                 strictRows newtypeRows importKeys localKeyIds
                 (length imports) (length (contractExports c)) (null imports) directByImport closed;
               let { usedImports = mapMaybe (\((,,) _ dw use) ->

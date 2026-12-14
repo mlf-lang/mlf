@@ -254,13 +254,13 @@ module Bootstrap.LLVM.CrossCrate
           sh1 = IS.insert nid sh;
           sg1 = IM.insert nid g1 sg;
           lw1 = IM.delete nid lw
-        } in seq g1 ((,,,) sh1 g1 sg1 lw1)
+        } in seq g1 (seq sh1 (seq sg1 (seq lw1 ((,,,) sh1 g1 sg1 lw1))))
     } in case L.foldlStrict step ((,,,) shadowed gen shadowGen localWhnf) names of {
       (,,,) sh' g' sg' lw' -> ScanEnv sh' g' sg' lw' inLoop
     };
 
-  bindLetName :: XName -> IR.CoreExpr -> ScanEnv -> ScanEnv;
-  bindLetName name rhs (ScanEnv shadowed gen shadowGen localWhnf inLoop) =
+  bindLetName :: IntMap ImportDemandSummary -> XName -> IR.CoreExpr -> ScanEnv -> ScanEnv;
+  bindLetName importDemands name rhs (ScanEnv shadowed gen shadowGen localWhnf inLoop) =
     let {
       nid = IR.xNameId name;
       g1 = gen + 1;
@@ -278,9 +278,28 @@ module Bootstrap.LLVM.CrossCrate
             if remBudget >= 0 && IS.size fvs <= maxStaticArgCaptures && L.not (IR.hasJoin rhs)
             then IM.insert nid (LocalInlineLam rhs (maxStaticArgNodes - remBudget) fvs gen) localWhnf
             else IM.insert nid LocalWhnfOpaque localWhnf;
+          IR.CVar v ->
+            let { vid = IR.xNameId v } in
+            if IS.member vid shadowed
+            then case IM.lookup vid localWhnf of {
+              Just (LocalInlineAtom atom) -> IM.insert nid (LocalInlineAtom atom) localWhnf;
+              Just LocalWhnfOpaque -> IM.insert nid LocalWhnfOpaque localWhnf;
+              Just (LocalInlineLam lamExpr lamNodes fvs defGen) ->
+                if L.all (\fv -> IM.findWithDefault 0 fv shadowGen <= defGen) (IS.toList fvs)
+                then IM.insert nid (LocalInlineLam lamExpr lamNodes fvs defGen) localWhnf
+                else IM.insert nid LocalWhnfOpaque localWhnf;
+              Nothing -> IM.delete nid localWhnf
+            }
+            else case IM.lookup vid importDemands of {
+              Just summary ->
+                if idsArity summary >= 1
+                then IM.insert nid LocalWhnfOpaque localWhnf
+                else IM.delete nid localWhnf;
+              Nothing -> IM.delete nid localWhnf
+            };
           _ -> IM.delete nid localWhnf
         }
-    } in seq g1 (ScanEnv sh1 g1 sg1 lw1 inLoop);
+    } in seq g1 (seq sh1 (seq sg1 (seq lw1 (ScanEnv sh1 g1 sg1 lw1 inLoop))));
 
   bindLetRecNames :: [] ((,,) XName IR.RuntimeRep IR.CoreExpr) -> ScanEnv -> ScanEnv;
   bindLetRecNames defs (ScanEnv shadowed gen shadowGen localWhnf inLoop) =
@@ -298,7 +317,7 @@ module Bootstrap.LLVM.CrossCrate
               IR.CCon _ -> IM.insert nid LocalWhnfOpaque lw;
               _ -> IM.delete nid lw
             }
-        } in seq g1 ((,,,) sh1 g1 sg1 lw1)
+        } in seq g1 (seq sh1 (seq sg1 (seq lw1 ((,,,) sh1 g1 sg1 lw1))))
     } in case L.foldlStrict step ((,,,) shadowed gen shadowGen localWhnf) defs of {
       (,,,) sh' g' sg' lw' -> ScanEnv sh' g' sg' lw' inLoop
     };
@@ -423,7 +442,9 @@ module Bootstrap.LLVM.CrossCrate
             go (bindOpaqueNames [p] env) nextId rev body;
           IR.CLet n _ rhs body ->
             case go env nextId rev rhs of {
-              (,) id1 rev1 -> go (bindLetName n rhs env) id1 rev1 body
+              (,) id1 rev1 ->
+                let { env1 = bindLetName importDemands n rhs env } in
+                seq env1 (seq id1 (go env1 id1 rev1 body))
             };
           IR.CLetRec defs body ->
             let {
@@ -706,6 +727,394 @@ module Bootstrap.LLVM.CrossCrate
       _ -> IR.mkApp expr trailing
     };
 
+  -- Bind escaped inline static lambdas once outside the specialized body.
+  wrapEscaped :: Int -> [] ((,) XName IR.CoreExpr) -> IR.CoreExpr -> (,) Int IR.CoreExpr;
+  wrapEscaped curSeed pairs innerExpr =
+    case pairs of {
+      [] -> (,) curSeed innerExpr;
+      (:) ((,) pName lamExpr) rest ->
+        case Core.freshenCore curSeed IM.empty lamExpr of {
+          (,) sNext freshEscLam ->
+            case wrapEscaped sNext rest innerExpr of {
+              (,) sFinal wrapped ->
+                (,) sFinal (IR.CLet pName IR.RepPtr freshEscLam wrapped)
+            }
+        }
+    };
+
+  maxAdapterArgNodes :: Int;
+  maxAdapterArgNodes = 64;
+
+  -- Classify an argument to a single-use forwarding helper inside a freshly instantiated template.
+  classifyAdapterArg :: IntMap IR.CoreExpr -> IntSet -> IR.CoreExpr -> Maybe StaticArg;
+  classifyAdapterArg localLams boundInPath arg =
+    case arg of {
+      IR.CPrim _ -> Just (StaticAtom arg);
+      IR.CCon _ -> Just (StaticAtom arg);
+      IR.CLam _ _ _ ->
+        let { remBudget = IR.remainingSize maxAdapterArgNodes arg } in
+        if remBudget >= 0 && L.not (IR.hasJoin arg)
+        then Just (StaticInlineLam Nothing arg (maxAdapterArgNodes - remBudget))
+        else Nothing;
+      IR.CVar v ->
+        let { vid = IR.xNameId v } in
+        if IS.member vid boundInPath
+        then Nothing
+        else case IM.lookup vid localLams of {
+          Nothing -> Nothing;
+          Just boundExpr ->
+            case boundExpr of {
+              IR.CPrim _ -> Just (StaticAtom boundExpr);
+              IR.CCon _ -> Just (StaticAtom boundExpr);
+              IR.CLam _ _ _ ->
+                let {
+                  remBudget = IR.remainingSize maxAdapterArgNodes boundExpr;
+                  fvs = Core.freeCoreIds IS.empty IS.empty boundExpr
+                } in
+                if remBudget >= 0
+                  && L.not (IR.hasJoin boundExpr)
+                  && IS.null (IS.intersection boundInPath fvs)
+                then Just (StaticInlineLam (Just v) boundExpr (maxAdapterArgNodes - remBudget))
+                else Nothing;
+              _ -> Nothing
+            }
+        };
+      _ -> Nothing
+    };
+
+  -- Inline one single-use non-recursive CLet helper when called saturated with an
+  -- adapter CLam/CPrim/CCon (or tracked local lambda) argument (e.g. Map.foldl -> foldlWithKey).
+  tryInlineSingleHelperCall ::
+    Int ->
+    IntMap IR.CoreExpr ->
+    Int ->
+    Int ->
+    IR.CoreExpr ->
+    IntSet ->
+    IR.CoreExpr ->
+    Maybe ((,) Int IR.CoreExpr);
+  tryInlineSingleHelperCall initSeed localLams hId hArity hRhs hFvs bodyExpr =
+    let {
+      addNames s ns = L.foldlStrict (\acc n -> IS.insert (IR.xNameId n) acc) s ns;
+      walkList bound found s xs =
+        case xs of {
+          [] -> Just ((,,) found s []);
+          (:) item rest ->
+            case walk bound found s item of {
+              Nothing -> Nothing;
+              Just ((,,) f1 s1 item') ->
+                case walkList bound f1 s1 rest of {
+                  Nothing -> Nothing;
+                  Just ((,,) f2 s2 rest') -> Just ((,,) f2 s2 ((:) item' rest'))
+                }
+            }
+        };
+      walkDefs bound found s defs =
+        case defs of {
+          [] -> Just ((,,) found s []);
+          (:) ((,,) n rep rhs) rest ->
+            case walk bound found s rhs of {
+              Nothing -> Nothing;
+              Just ((,,) f1 s1 rhs') ->
+                case walkDefs bound f1 s1 rest of {
+                  Nothing -> Nothing;
+                  Just ((,,) f2 s2 rest') -> Just ((,,) f2 s2 ((:) ((,,) n rep rhs') rest'))
+                }
+            }
+        };
+      walkJoinDefs baseBound found s defs =
+        case defs of {
+          [] -> Just ((,,) found s []);
+          (:) ((,,) j ps rhs) rest ->
+            let { rhsBound = addNames baseBound (L.map L.snd ps) } in
+            case walk rhsBound found s rhs of {
+              Nothing -> Nothing;
+              Just ((,,) f1 s1 rhs') ->
+                case walkJoinDefs baseBound f1 s1 rest of {
+                  Nothing -> Nothing;
+                  Just ((,,) f2 s2 rest') -> Just ((,,) f2 s2 ((:) ((,,) j ps rhs') rest'))
+                }
+            }
+        };
+      walkAlts baseBound found s alts =
+        case alts of {
+          [] -> Just ((,,) found s []);
+          (:) (IR.CoreAlt pat armBody) rest ->
+            let { armBound = addNames baseBound (IR.patternNames pat) } in
+            case walk armBound found s armBody of {
+              Nothing -> Nothing;
+              Just ((,,) f1 s1 armBody') ->
+                case walkAlts baseBound f1 s1 rest of {
+                  Nothing -> Nothing;
+                  Just ((,,) f2 s2 rest') -> Just ((,,) f2 s2 ((:) (IR.CoreAlt pat armBody') rest'))
+                }
+            }
+        };
+      walk bound found s expr =
+        case expr of {
+          IR.CVar n ->
+            if IR.xNameId n == hId && L.not (IS.member hId bound)
+            then Nothing
+            else Just ((,,) found s expr);
+          IR.CLam p rep b ->
+            case walk (IS.insert (IR.xNameId p) bound) found s b of {
+              Nothing -> Nothing;
+              Just ((,,) f1 s1 b') -> Just ((,,) f1 s1 (IR.CLam p rep b'))
+            };
+          IR.CLet n rep r b ->
+            case walk bound found s r of {
+              Nothing -> Nothing;
+              Just ((,,) f1 s1 r') ->
+                case walk (IS.insert (IR.xNameId n) bound) f1 s1 b of {
+                  Nothing -> Nothing;
+                  Just ((,,) f2 s2 b') -> Just ((,,) f2 s2 (IR.CLet n rep r' b'))
+                }
+            };
+          IR.CLetRec defs b ->
+            let { innerBound = addNames bound (L.map (\((,,) n _ _) -> n) defs) } in
+            case walkDefs innerBound found s defs of {
+              Nothing -> Nothing;
+              Just ((,,) f1 s1 defs') ->
+                case walk innerBound f1 s1 b of {
+                  Nothing -> Nothing;
+                  Just ((,,) f2 s2 b') -> Just ((,,) f2 s2 (IR.CLetRec defs' b'))
+                }
+            };
+          IR.CJoin kind j ps r b ->
+            let { rhsBound = addNames bound (L.map L.snd ps) } in
+            case walk rhsBound found s r of {
+              Nothing -> Nothing;
+              Just ((,,) f1 s1 r') ->
+                case walk (IS.insert (IR.xNameId j) bound) f1 s1 b of {
+                  Nothing -> Nothing;
+                  Just ((,,) f2 s2 b') -> Just ((,,) f2 s2 (IR.CJoin kind j ps r' b'))
+                }
+            };
+          IR.CJoinRec kind defs b ->
+            let { baseBound = addNames bound (L.map (\((,,) j _ _) -> j) defs) } in
+            case walkJoinDefs baseBound found s defs of {
+              Nothing -> Nothing;
+              Just ((,,) f1 s1 defs') ->
+                case walk baseBound f1 s1 b of {
+                  Nothing -> Nothing;
+                  Just ((,,) f2 s2 b') -> Just ((,,) f2 s2 (IR.CJoinRec kind defs' b'))
+                }
+            };
+          IR.CJump j args ->
+            case walkList bound found s args of {
+              Nothing -> Nothing;
+              Just ((,,) f1 s1 args') -> Just ((,,) f1 s1 (IR.CJump j args'))
+            };
+          IR.CCase scrut mb resRep alts ->
+            case walk bound found s scrut of {
+              Nothing -> Nothing;
+              Just ((,,) f1 s1 scrut') ->
+                let {
+                  baseBound =
+                    case mb of {
+                      Nothing -> bound;
+                      Just n -> IS.insert (IR.xNameId n) bound
+                    }
+                } in case walkAlts baseBound f1 s1 alts of {
+                  Nothing -> Nothing;
+                  Just ((,,) f2 s2 alts') -> Just ((,,) f2 s2 (IR.CCase scrut' mb resRep alts'))
+                }
+            };
+          IR.CApp _ _ ->
+            case IR.applications expr of {
+              (,) fn callArgs ->
+                case fn of {
+                  IR.CVar fName ->
+                    if IR.xNameId fName == hId && L.not (IS.member hId bound)
+                    then if found || L.length callArgs < hArity || L.not (IS.null (IS.intersection bound hFvs))
+                         then Nothing
+                         else case L.splitAt hArity callArgs of {
+                           (,) satArgs extraArgs ->
+                             let { classified = L.map (classifyAdapterArg localLams bound) satArgs } in
+                             if L.not (L.any L.isJust classified)
+                             then Nothing
+                             else case Core.freshenCore s IM.empty hRhs of {
+                               (,) s1 freshRhs ->
+                                 case peelLeadingLams hArity freshRhs of {
+                                   (,) freshParams freshInner ->
+                                     if L.length freshParams /= hArity
+                                     then Nothing
+                                     else let {
+                                       partitioned =
+                                         L.foldr
+                                           (\((,) ((,) pName pRep) ((,) argExpr mbSArg)) ((,) sMap dList) ->
+                                              case mbSArg of {
+                                                Just sArg ->
+                                                  (,) (IM.insert (IR.xNameId pName) ((,) pName sArg) sMap) dList;
+                                                Nothing ->
+                                                  (,) sMap ((:) ((,,) pName pRep argExpr) dList)
+                                              })
+                                           ((,) IM.empty [])
+                                           (L.zip freshParams (L.zip satArgs classified));
+                                       staticByParamId = L.fst partitioned;
+                                       dynBindings = L.snd partitioned
+                                     } in case betaReduceStatics s1 staticByParamId freshInner of {
+                                       (,,) s2 reducedInner escapedInlineIds ->
+                                         let {
+                                           appliedInner = applyTrailingIntoSpine reducedInner extraArgs;
+                                           escInlineBindings =
+                                             L.mapMaybe
+                                               (\((,) _ ((,) pName sArg)) ->
+                                                  case sArg of {
+                                                    StaticInlineLam Nothing lamExpr _ ->
+                                                      if IS.member (IR.xNameId pName) escapedInlineIds
+                                                      then Just ((,) pName lamExpr)
+                                                      else Nothing;
+                                                    _ -> Nothing
+                                                  })
+                                               (IM.toAscList staticByParamId)
+                                         } in case wrapEscaped s2 escInlineBindings appliedInner of {
+                                           (,) s3 withEscaped ->
+                                             let {
+                                               withDyn =
+                                                 L.foldr
+                                                   (\((,,) dName dRep dArg) acc -> IR.CLet dName dRep dArg acc)
+                                                   withEscaped
+                                                   dynBindings
+                                             } in Just ((,,) True s3 withDyn)
+                                         }
+                                     }
+                                 }
+                             }
+                         }
+                    else case walkList bound found s callArgs of {
+                      Nothing -> Nothing;
+                      Just ((,,) f1 s1 args') -> Just ((,,) f1 s1 (IR.mkApp fn args'))
+                    };
+                  _ ->
+                    case walk bound found s fn of {
+                      Nothing -> Nothing;
+                      Just ((,,) f1 s1 fn') ->
+                        case walkList bound f1 s1 callArgs of {
+                          Nothing -> Nothing;
+                          Just ((,,) f2 s2 args') -> Just ((,,) f2 s2 (IR.mkApp fn' args'))
+                        }
+                    }
+                }
+            };
+          _ -> Just ((,,) found s expr)
+        }
+    } in case walk IS.empty False initSeed bodyExpr of {
+      Just ((,,) True sFinal body') -> Just ((,) sFinal body');
+      _ -> Nothing
+    };
+
+  -- Bounded forwarding-let elimination inside freshly instantiated templates (fuel <= 3).
+  -- Catches CLam-adapter wrapper chains like Map.foldl -> foldlWithKey -> foldlTree.
+  inlineForwardingTemplateLets :: Int -> Int -> IR.CoreExpr -> (,) Int IR.CoreExpr;
+  inlineForwardingTemplateLets initFuel initSeed rootExpr =
+    let {
+      rememberLocalLam n rhs localLams =
+        let { nid = IR.xNameId n } in
+        case rhs of {
+          IR.CPrim _ -> IM.insert nid rhs localLams;
+          IR.CCon _ -> IM.insert nid rhs localLams;
+          IR.CLam _ _ _ ->
+            if IR.remainingSize maxAdapterArgNodes rhs >= 0 && L.not (IR.hasJoin rhs)
+            then IM.insert nid rhs localLams
+            else IM.delete nid localLams;
+          _ -> IM.delete nid localLams
+        };
+      dropLams ns localLams =
+        L.foldlStrict (\m n -> IM.delete (IR.xNameId n) m) localLams ns;
+      goDefs fuel s localLams defs =
+        case defs of {
+          [] -> (,,) fuel s [];
+          (:) ((,,) n rep rhs) rest ->
+            case go fuel s localLams rhs of {
+              (,,) f1 s1 rhs' ->
+                case goDefs f1 s1 localLams rest of {
+                  (,,) f2 s2 rest' -> (,,) f2 s2 ((:) ((,,) n rep rhs') rest')
+                }
+            }
+        };
+      goAlts fuel s localLams alts =
+        case alts of {
+          [] -> (,,) fuel s [];
+          (:) (IR.CoreAlt pat armBody) rest ->
+            let { armLams = dropLams (IR.patternNames pat) localLams } in
+            case go fuel s armLams armBody of {
+              (,,) f1 s1 armBody' ->
+                case goAlts f1 s1 localLams rest of {
+                  (,,) f2 s2 rest' -> (,,) f2 s2 ((:) (IR.CoreAlt pat armBody') rest')
+                }
+            }
+        };
+      go fuel s localLams expr =
+        if fuel <= 0
+        then (,,) fuel s expr
+        else case expr of {
+          IR.CLet h rep rhs body ->
+            let {
+              hId = IR.xNameId h;
+              hArity = L.length (L.fst (IR.lambdasWithRep rhs));
+              eligible =
+                hArity >= 1
+                  && IR.remainingSize maxTemplateNodes rhs >= 0
+                  && L.not (IR.hasJoin rhs)
+                  && IM.findWithDefault 0 hId (countTrackedUses (IS.singleton hId) body) == 1
+            } in
+            if eligible
+            then case tryInlineSingleHelperCall s localLams hId hArity rhs (Core.freeCoreIds IS.empty IS.empty rhs) body of {
+              Just ((,) s1 inlinedBody) ->
+                go (fuel - 1) s1 localLams inlinedBody;
+              Nothing ->
+                case go fuel s localLams rhs of {
+                  (,,) f1 s1 rhs' ->
+                    case go f1 s1 (rememberLocalLam h rhs' localLams) body of {
+                      (,,) f2 s2 body' -> (,,) f2 s2 (IR.CLet h rep rhs' body')
+                    }
+                }
+            }
+            else case go fuel s localLams rhs of {
+              (,,) f1 s1 rhs' ->
+                case go f1 s1 (rememberLocalLam h rhs' localLams) body of {
+                  (,,) f2 s2 body' -> (,,) f2 s2 (IR.CLet h rep rhs' body')
+                }
+            };
+          IR.CLam p rep b ->
+            case go fuel s (IM.delete (IR.xNameId p) localLams) b of {
+              (,,) f1 s1 b' -> (,,) f1 s1 (IR.CLam p rep b')
+            };
+          IR.CLetRec defs b ->
+            let { innerLams = dropLams (L.map (\((,,) n _ _) -> n) defs) localLams } in
+            case goDefs fuel s innerLams defs of {
+              (,,) f1 s1 defs' ->
+                case go f1 s1 innerLams b of {
+                  (,,) f2 s2 b' -> (,,) f2 s2 (IR.CLetRec defs' b')
+                }
+            };
+          IR.CApp fn arg ->
+            case go fuel s localLams fn of {
+              (,,) f1 s1 fn' ->
+                case go f1 s1 localLams arg of {
+                  (,,) f2 s2 arg' -> (,,) f2 s2 (IR.CApp fn' arg')
+                }
+            };
+          IR.CCase scrut mb resRep alts ->
+            case go fuel s localLams scrut of {
+              (,,) f1 s1 scrut' ->
+                let {
+                  baseLams =
+                    case mb of {
+                      Nothing -> localLams;
+                      Just n -> IM.delete (IR.xNameId n) localLams
+                    }
+                } in case goAlts f1 s1 baseLams alts of {
+                  (,,) f2 s2 alts' -> (,,) f2 s2 (IR.CCase scrut' mb resRep alts')
+                }
+            };
+          _ -> (,,) fuel s expr
+        }
+    } in case go initFuel initSeed IM.empty rootExpr of {
+      (,,) _ sFinal exprFinal -> (,) sFinal exprFinal
+    };
+
   -- Instantiate one validated template at a call site using already-visited args.
   instantiateTemplate :: Int -> ValidTemplate -> IntMap StaticArg -> [] IR.CoreExpr -> (,) Int IR.CoreExpr;
   instantiateTemplate seed0 vtpl matchedStatics args =
@@ -750,28 +1159,19 @@ module Bootstrap.LLVM.CrossCrate
                              else Nothing;
                            _ -> Nothing
                          })
-                      (IM.toAscList staticByParamId);
-                  wrapEscaped curSeed pairs innerExpr =
-                    case pairs of {
-                      [] -> (,) curSeed innerExpr;
-                      (:) ((,) pName lamExpr) rest ->
-                        case Core.freshenCore curSeed IM.empty lamExpr of {
-                          (,) sNext freshEscLam ->
-                            case wrapEscaped sNext rest innerExpr of {
-                              (,) sFinal wrapped ->
-                                (,) sFinal (IR.CLet pName IR.RepPtr freshEscLam wrapped)
-                            }
-                        }
-                    }
+                      (IM.toAscList staticByParamId)
                 } in case wrapEscaped seed2 escInlineBindings appliedCore of {
                   (,) seed3 withEscaped ->
-                    let {
-                      withDyn =
-                        L.foldr
-                          (\((,,) dName dRep dArg) acc -> IR.CLet dName dRep dArg acc)
-                          withEscaped
-                          dynBindings
-                    } in (,) seed3 (IR.mkApp withDyn overTrailing)
+                    case inlineForwardingTemplateLets 3 seed3 withEscaped of {
+                      (,) seed4 forwarded ->
+                        let {
+                          withDyn =
+                            L.foldr
+                              (\((,,) dName dRep dArg) acc -> IR.CLet dName dRep dArg acc)
+                              forwarded
+                              dynBindings
+                        } in (,) seed4 (IR.mkApp withDyn overTrailing)
+                    }
                 }
             }
         }
@@ -779,6 +1179,9 @@ module Bootstrap.LLVM.CrossCrate
 
   -- Pass 2 state: (nextPreorderId, nextFreshSeed, appliedSpecCount, addedNodeCount).
   data RewriteState = RewriteState Int Int Int Int;
+
+  -- Explicit frame for O(1)-stack tail-recursive CLet unwinding in Pass 2 (#184).
+  data LetFrame = LetFrame XName IR.RuntimeRep IR.CoreExpr;
 
   -- Public entry: two-pass cross-crate HOF specialization with hard anti-bloat budgets
   -- and pure deterministic tie-breaker (negate score, ihtKey, callSitePreorderId).
@@ -803,15 +1206,16 @@ module Bootstrap.LLVM.CrossCrate
       sorted = L.sortBy compareCandidate candidates;
       specCap = crateSpecCap crateWorkerCount;
       selectLoop specCount addedNodes skipped selected remaining =
-        case remaining of {
-          [] -> (,,) selected addedNodes skipped;
-          (:) (Candidate siteId _ _ estNodes) rest ->
-            if specCount >= specCap
-            then selectLoop specCount addedNodes (skipped + 1) selected rest
-            else if addedNodes + estNodes > maxCrateAddedNodes
-                 then selectLoop specCount addedNodes (skipped + 1) selected rest
-                 else selectLoop (specCount + 1) (addedNodes + estNodes) skipped (IS.insert siteId selected) rest
-        };
+        seq specCount (seq addedNodes (seq skipped (seq selected (
+          case remaining of {
+            [] -> (,,) selected addedNodes skipped;
+            (:) (Candidate siteId _ _ estNodes) rest ->
+              if specCount >= specCap
+              then selectLoop specCount addedNodes (skipped + 1) selected rest
+              else if addedNodes + estNodes > maxCrateAddedNodes
+                   then selectLoop specCount addedNodes (skipped + 1) selected rest
+                   else selectLoop (specCount + 1) (addedNodes + estNodes) skipped (IS.insert siteId selected) rest
+          }))));
       selection = selectLoop 0 0 0 IS.empty sorted;
       selectedIds = case selection of { (,,) sel _ _ -> sel };
       skippedCount = case selection of { (,,) _ _ sk -> sk }
@@ -876,19 +1280,35 @@ module Bootstrap.LLVM.CrossCrate
                 }
             }
         };
+      unwindLet curPre curPost curSt frames curExpr =
+        case curExpr of {
+          IR.CLet n rep rhs body ->
+            case rw curPre curPost curSt rhs of {
+              (,) st1 rhs' ->
+                let {
+                  pre1 = bindLetName importDemands n rhs curPre;
+                  post1 = bindLetName importDemands n rhs' curPost;
+                  frames1 = (:) (LetFrame n rep rhs') frames
+                } in seq pre1 (seq post1 (seq st1 (unwindLet pre1 post1 st1 frames1 body)))
+            };
+          _ ->
+            case rw curPre curPost curSt curExpr of {
+              (,) stEnd body' ->
+                (,) stEnd
+                  (L.foldlStrict
+                     (\acc (LetFrame n rep rhs') -> IR.CLet n rep rhs' acc)
+                     body'
+                     frames)
+            }
+        };
       rw preEnv@(ScanEnv shadowed _ _ _ _) postEnv st expr =
         case expr of {
           IR.CLam p rep body ->
             case rw (bindOpaqueNames [p] preEnv) (bindOpaqueNames [p] postEnv) st body of {
               (,) st1 body' -> (,) st1 (IR.CLam p rep body')
             };
-          IR.CLet n rep rhs body ->
-            case rw preEnv postEnv st rhs of {
-              (,) st1 rhs' ->
-                case rw (bindLetName n rhs preEnv) (bindLetName n rhs' postEnv) st1 body of {
-                  (,) st2 body' -> (,) st2 (IR.CLet n rep rhs' body')
-                }
-            };
+          IR.CLet _ _ _ _ ->
+            unwindLet preEnv postEnv st [] expr;
           IR.CLetRec defs body ->
             let {
               preRec = bindLetRecNames defs preEnv;

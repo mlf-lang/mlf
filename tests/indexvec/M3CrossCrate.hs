@@ -825,6 +825,173 @@ coreAndSpecializationChecks = do
   check "Library re-exports match CrossCrate types" 4
     (_reExportCheck (Library.ImportDemandSummary 1 [0]) foldlStrictTemplate (Library.CrossCrateStats 0 0 0))
 
+  -- 14. 2-hop CLam-adapter wrapper template (Map.foldl -> foldlWithKey (\acc _ v -> f acc v) -> foldlLoop)
+  -- Verifies inlineForwardingTemplateLets eliminates BOTH wrapper CLets and fuses into CJoinRec with 0 @mlf_apply1!
+  let impMapFoldl = name 720 "imp_map_foldl"
+      mF = name 721 "f"
+      mZ = name 722 "z"
+      mM = name 723 "m"
+      mFoldlWithKey = name 724 "foldlWithKey"
+      mG1 = name 725 "g1"
+      mZ1 = name 726 "z1"
+      mM1 = name 727 "m1"
+      mFoldlLoop = name 728 "foldlLoop"
+      mG2 = name 729 "g2"
+      mZ2 = name 730 "z2"
+      mM2 = name 731 "m2"
+      mGo = name 732 "go"
+      mAcc = name 733 "acc"
+      mXs = name 734 "xs"
+      mP = name 735 "p"
+      mT = name 736 "t"
+      mK = name 737 "k"
+      mV = name 738 "v"
+      mNext = name 739 "next"
+      mAdAcc = name 740 "aAcc"
+      mAdK = name 741 "aK"
+      mAdV = name 742 "aV"
+      foldlLoopRhs =
+        lamPtr mG2
+          (lamPtr mZ2
+            (lamPtr mM2
+              (IR.CLetRec
+                [ ( mGo
+                  , IR.RepPtr
+                  , lamPtr mAcc
+                      (lamPtr mXs
+                        (IR.CCase (IR.CVar mXs) Nothing IR.RepPtr
+                          [ IR.CoreAlt (T.XConstructorPattern "M3Nil" []) (IR.CVar mAcc)
+                          , IR.CoreAlt (T.XConstructorPattern "M3Cons" [Just mP, Just mT])
+                              (IR.CCase (IR.CVar mP) Nothing IR.RepPtr
+                                [ IR.CoreAlt (T.XConstructorPattern "M3Pair" [Just mK, Just mV])
+                                    (letPtr mNext
+                                      (apps (IR.CVar mG2) [IR.CVar mAcc, IR.CVar mK, IR.CVar mV])
+                                      (IR.mkSeqCore IR.RepPtr (IR.CVar mNext)
+                                        (apps (IR.CVar mGo) [IR.CVar mNext, IR.CVar mT])))
+                                ])
+                          ]))
+                  )
+                ]
+                (apps (IR.CVar mGo) [IR.CVar mZ2, IR.CVar mM2]))))
+      foldlWithKeyRhs =
+        lamPtr mG1
+          (lamPtr mZ1
+            (lamPtr mM1
+              (letPtr mFoldlLoop foldlLoopRhs
+                (apps (IR.CVar mFoldlLoop) [IR.CVar mG1, IR.CVar mZ1, IR.CVar mM1]))))
+      adapterLam =
+        lamPtr mAdAcc
+          (lamPtr mAdK
+            (lamPtr mAdV (apps (IR.CVar mF) [IR.CVar mAdAcc, IR.CVar mAdV])))
+      mapFoldlBody =
+        lamPtr mF
+          (lamPtr mZ
+            (lamPtr mM
+              (letPtr mFoldlWithKey foldlWithKeyRhs
+                (apps (IR.CVar mFoldlWithKey) [adapterLam, IR.CVar mZ, IR.CVar mM]))))
+      mapFoldlNodes = 96 - IR.remainingSize 96 mapFoldlBody
+      mapFoldlTpl = CC.ImportedHofTemplate "Map.foldl" 3 mapFoldlNodes (IS.singleton 0) mapFoldlBody
+      pUserA = name 743 "ua"
+      pUserV = name 744 "uv"
+      userStepLam =
+        lamPtr pUserA
+          (lamPtr pUserV (prim T.PAddInt [IR.CVar pUserA, prim T.PMulInt [IR.CVar pUserV, IR.CInt 3]]))
+      nBuildPairs = name 745 "buildPairs"
+      pBpLo = name 746 "bpLo"
+      pBpHi = name 747 "bpHi"
+      pBpAcc = name 748 "bpAcc"
+      nRunMap = name 749 "runMap"
+      pRunN = name 7490 "runN"
+      buildPairsRhs =
+        lamPtr pBpLo
+          (lamPtr pBpHi
+            (lamPtr pBpAcc
+              (prim T.PIfThenElse
+                [ prim T.PLtInt [IR.CVar pBpHi, IR.CVar pBpLo]
+                , IR.CVar pBpAcc
+                , apps (IR.CVar nBuildPairs)
+                    [ IR.CVar pBpLo
+                    , prim T.PSubInt [IR.CVar pBpHi, IR.CInt 1]
+                    , ctorApp "M3Cons" [ctorApp "M3Pair" [IR.CVar pBpHi, IR.CVar pBpHi], IR.CVar pBpAcc]
+                    ]
+                ])))
+      mapCall =
+        IR.CLetRec [(nBuildPairs, IR.RepPtr, buildPairsRhs)]
+          (letPtr nRunMap
+            (lamPtr pRunN
+              (apps (IR.CVar impMapFoldl)
+                [ userStepLam
+                , IR.CInt 10
+                , apps (IR.CVar nBuildPairs) [IR.CInt 1, IR.CVar pRunN, ctorApp "M3Nil" []]
+                ]))
+            (app (IR.CVar nRunMap) (IR.CInt 100)))
+      mapRef = letPtr impMapFoldl mapFoldlBody mapCall
+      (mapSpec, mapStats) =
+        CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impMapFoldl) mapFoldlTpl) IM.empty mapCall
+  check "2-hop CLam-adapter Map.foldl: template fits <= 96 nodes" True (mapFoldlNodes <= 96)
+  check "2-hop CLam-adapter Map.foldl: specCount == 1" 1 (CC.ccsSpecCount mapStats)
+  check "2-hop CLam-adapter Map.foldl: closed after spec" True (S.null (IR.free mapSpec))
+  check "2-hop CLam-adapter Map.foldl: 0 duplicate binder IDs" [] (collectDuplicateBinderIds mapSpec)
+  case Core.optimizeProgramCore True IS.empty mapSpec of
+    Left err -> fail ("2-hop CLam-adapter Map.foldl CoreLint failed: " ++ H.unpack err)
+    Right optMap ->
+      check "2-hop CLam-adapter Map.foldl: fused into CJoinRec" True (IR.hasJoinRec optMap)
+  case emitStandaloneLL False WW.emptyCodegenFacts mapSpec of
+    Left err -> fail ("2-hop CLam-adapter Map.foldl LLVM codegen failed: " ++ err)
+    Right irMap -> do
+      check "2-hop CLam-adapter Map.foldl: LLVM IR has joinrec loop" True (isInfixOf "joinrec." irMap)
+      check "2-hop CLam-adapter Map.foldl: 0 @mlf_apply1 calls" 0 (countOccurrences "call ptr @mlf_apply1(" irMap)
+  -- 10 + 3 * (100 * 101 / 2) = 15160
+  check "2-hop CLam-adapter Map.foldl: interpreter parity (15160)" (evalInt mapRef) (evalInt mapSpec)
+  check "2-hop CLam-adapter Map.foldl: exact value 15160" 15160 (evalInt mapSpec)
+
+  -- 15. bindLetName CVar WHNF propagation (local alias let g = f and imported alias let g = impFn)
+  let impAliasHof = name 750 "imp_alias_fold"
+      nLocalF = name 751 "localF"
+      nLocalG = name 752 "localG"
+      pLa = name 753 "la"
+      pLx = name 754 "lx"
+      localAliasProg =
+        letPtr nLocalF (lamPtr pLa (lamPtr pLx (prim T.PAddInt [IR.CVar pLa, IR.CVar pLx])))
+          (letPtr nLocalG (IR.CVar nLocalF)
+            (apps (IR.CVar impAliasHof) [IR.CVar nLocalG, IR.CInt 0, mkListExpr [IR.CInt 4, IR.CInt 6]]))
+      localAliasRef = letPtr impAliasHof (CC.ihtBody foldlStrictTemplate) localAliasProg
+      (localAliasSpec, localAliasStats) =
+        CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impAliasHof) foldlStrictTemplate) IM.empty localAliasProg
+      nImpAliasG = name 755 "impAliasG"
+      impAliasProg =
+        letPtr nImpAliasG (IR.CVar impFn)
+          (apps (IR.CVar impAliasHof) [IR.CVar nImpAliasG, IR.CInt 0, mkListExpr [IR.CInt 1, IR.CInt 2]])
+      (_, impAliasStats) =
+        CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impAliasHof) foldlStrictTemplate) impDemands impAliasProg
+  check "CVar WHNF local alias let g = f: specCount == 1" 1 (CC.ccsSpecCount localAliasStats)
+  check "CVar WHNF local alias let g = f: exact value 10" 10 (evalInt localAliasSpec)
+  check "CVar WHNF local alias let g = f: parity with ref" (evalInt localAliasRef) (evalInt localAliasSpec)
+  check "CVar WHNF imported alias let g = impFn: specCount == 1" 1 (CC.ccsSpecCount impAliasStats)
+
+  -- 16. #184 8 MiB stack safety: N = 262,144 deep CLet chain through specializeCrossCrate in O(1) stack!
+  let impDeep = name 760 "imp_deep_fold"
+      pDa = name 761 "da"
+      pDx = name 762 "dx"
+      deepCall =
+        apps (IR.CVar impDeep)
+          [ lamPtr pDa (lamPtr pDx (prim T.PAddInt [IR.CVar pDa, IR.CVar pDx]))
+          , IR.CInt 0
+          , ctorApp "M3Nil" []
+          ]
+      buildDeepLet :: H.Int -> IR.CoreExpr -> IR.CoreExpr
+      buildDeepLet total inner = go 0 inner
+        where
+          go k acc
+            | k >= total = acc
+            | otherwise =
+                let next = IR.CLet (name (100000 + k) "d") IR.RepInt (IR.CInt k) acc
+                 in next `seq` go (k + 1) next
+      deepProg = buildDeepLet 262144 deepCall
+      (_, deepStats) =
+        CC.specializeCrossCrate 4 (IM.singleton (IR.xNameId impDeep) foldlStrictTemplate) IM.empty deepProg
+  check "#184 deep CLet (N=262144): specCount == 1 under 8 MiB stack" 1 (CC.ccsSpecCount deepStats)
+
 emitNativeSuite :: FilePath -> IO ()
 emitNativeSuite outDir = do
   let (_, spec1, _) = buildNativeCase1
