@@ -2089,6 +2089,15 @@ module Bootstrap.SourceInference where {
     OpenFinalGroup _ [(,) _ (SourceContract ty [] False)] -> Boundary.ground ty;
     _ -> False
   };
+  -- Method keys are always in the union; only unshadowed method targets occur
+  -- there. contractOverloads is a key-preserving M.mapWithKey over contracts,
+  -- so checking contract membership directly avoids forcing contractOverloads
+  -- on every indexed SCC.
+  sourceContractEnvironmentNames contracts _ methods _ suffix =
+    append (M.keys methods)
+      (append (concatMap (\((,) name entry) ->
+        if M.member compareString name contracts then [] else [fst entry])
+        (M.toList methods)) suffix);
   prepareWithChecked = prepareCheckedReading (Dependency.valueOccurrences True False);
   prepareCheckedReading references supplied owners selectBindings reserved knownOwner eligible (SourcePlan base graph count used _ _ supportProtection)
     contracts names original support overloads protected = do {
@@ -2182,7 +2191,7 @@ module Bootstrap.SourceInference where {
             lowered <- (case reserved of {
               Nothing -> lower references
                 (\_ _ env suffix -> Classes.sourceEnvironmentNames env suffix) owner;
-              Just _ -> lower references Classes.sourceOwnedEnvironmentNames owner
+              Just _ -> lower references (sourceContractEnvironmentNames contracts) owner
             }) inventory overloads protected name rhs;
             case lowered of { Classes.SourceRootLowering originalBody issued candidates protected -> do {
               let { compacted = case checked of {
@@ -2225,7 +2234,7 @@ module Bootstrap.SourceInference where {
             lowered <- (case reserved of {
               Nothing -> lower references
                 (\_ _ env suffix -> Classes.sourceEnvironmentNames env suffix) owner;
-              Just _ -> lower references Classes.sourceOwnedEnvironmentNames owner
+              Just _ -> lower references (sourceContractEnvironmentNames contracts) owner
             }) inventory overloads protected name (SSignature rhs annotation);
             case lowered of { Classes.SourceRootLowering body labels _ _ -> do {
               freshLift (ensure (null labels) "signed source root leaked ordinary obligations");
@@ -2244,7 +2253,7 @@ module Bootstrap.SourceInference where {
             (freshFail "local evidence trial skips unsigned multi-member groups");
           let { environmentNames = case reserved of {
             Nothing -> \_ _ env suffix -> Classes.sourceEnvironmentNames env suffix;
-            Just _ -> Classes.sourceOwnedEnvironmentNames
+            Just _ -> sourceContractEnvironmentNames contracts
           } };
           let { lowerGroup = if localEvidence then Classes.lowerSourceGroupDirect else Classes.lowerSourceGroupUsingSlots };
           lowered <- lowerGroup environmentNames memberOrder inventory overloads protected selected;
