@@ -17,7 +17,7 @@ int main(int argc, char **argv){
  MlfValue *big=mlf_integer("9223372036854775808");
  unit(mlf_write_int_table(t,big,small(8)));
  MlfValue *st=mlf_st_new_array(small(1),small(0));unit(mlf_st_write_array(st,small(0),small(2)));
- unit(run_st(mlf_prim3(WRITE_ST_ARRAY,st,small(0),small(3))));
+ unit(mlf_execute_st_lazy(mlf_prim3(WRITE_ST_ARRAY,st,small(0),small(3))));
  MlfValue *key=mlf_string("MLF_ITEM4_V3_UNIT_TEST",22),*empty=mlf_string("",0);
  unit(os_setEnv(key,empty));unit(os_unsetEnv(key));
  run(action(WRITE_FILE,mlf_string(argv[1],strlen(argv[1])),empty));

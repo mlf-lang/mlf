@@ -127,8 +127,10 @@ MlfValue *mlf_write_int_table(MlfValue *table, MlfValue *key, MlfValue *entry);
 /* Native-region ABI: all three operands have checked types and are values. */
 MlfValue *mlf_add_int_table(MlfValue *table, MlfValue *key, MlfValue *delta);
 /* Execution-only ST helpers. Array elements and executor results stay lazy;
- * the enclosing checked runST expression forces only its final result. These
- * functions never perform the ordinary collector's explicit IO-boundary GC. */
+ * the enclosing checked runST expression forces only its final result. C
+ * callers of mlf_execute_st_lazy must pass a valid ST action (ordinary
+ * single-argument CLOSUREs share tag CLOSURE and would be invoked with a NULL
+ * token). These functions never perform explicit IO-boundary GC. */
 MlfValue *mlf_execute_st_lazy(MlfValue *action);
 MlfValue *mlf_st_new_array(MlfValue *size, MlfValue *initial);
 MlfValue *mlf_st_read_array(MlfValue *array, MlfValue *index);

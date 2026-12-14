@@ -92,9 +92,11 @@ effects, nested runST calls have independent local continuation stacks, and a
 shared pure runST expression follows ordinary call-by-need memoization. Its
 saturated primitive returns canonical WHNF while preserving lazy result fields.
 
-The native runtime has separate ST action/array tags, boxed GC-visible cells,
-and a local continuation loop. It never explicitly collects inside unrooted
-pure frames; the runtime collector traces live roots automatically. Both reference interpreters
+The native runtime represents ST actions as ABI v10 compact CLOSURE values taking
+a State# token (NULL) alongside a dedicated ST array tag, boxed GC-visible cells,
+and an iterative bind continuation loop (C callers must pass a valid ST action, as
+ordinary single-argument closures share tag CLOSURE and would receive a NULL token).
+It never explicitly collects inside unrooted pure frames; the runtime collector traces live roots automatically. Both reference interpreters
 use independent persistent stores with lazy cells and no unsafe host IO.
 StateCases/StateTypes/StateRuntime and bootstrap/tests/StateRuntime check region
 typing, independent target checking, semantics and both backends. runtime_st.c

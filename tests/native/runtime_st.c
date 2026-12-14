@@ -254,7 +254,7 @@ static MlfValue *compact_st_step(MlfEnv *env, MlfValue *argument) {
 }
 
 static void compact_action_gc_cases(void) {
-    /* P2-1: Stress 32B ST_ACTION (1-2 args) and ST_WRITE_ACTION (3 args) across
+    /* Stress ABI v10 compact State# CLOSURE ST actions (1-3 inline slots) across
      * Minor GC promotion, Major GC precise marking, and deep ST_BIND chains. */
     MlfValue *arr = run(mlf_prim2(NEW_ST_ARRAY, integer("2"), integer("0")));
     MlfValue *nurs_val = mlf_constructor2(88, integer("99"), mlf_string("payload-99", 10));
@@ -264,8 +264,19 @@ static void compact_action_gc_cases(void) {
     mlf_nursery_collect_for_test();
     mlf_gc_collect();
     MlfValue *got = run(b_act);
-    require(mlf_tag(got) == 88, "compact ST_WRITE_ACTION / ST_ACTION lost nursery payload across GC");
+    require(mlf_tag(got) == 88, "compact ST closure lost nursery payload across GC");
     number(mlf_field(got, 0), "99");
+
+    /* Cold writeSTArray closure: constructing it must not evaluate its operands or
+     * mutate the array, and its 3 inline slots must survive Minor + Major GC. */
+    MlfValue *cold_w = write_at(arr, "0", mlf_constructor2(89, integer("123"), mlf_string("cold-write", 10)));
+    number(mlf_st_read_array(arr, integer("0")), "0");
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    (void)run(cold_w);
+    MlfValue *cold_got = mlf_st_read_array(arr, integer("0"));
+    require(mlf_tag(cold_got) == 89, "cold writeSTArray compact closure lost nursery payload");
+    number(mlf_field(cold_got, 0), "123");
 
     MlfValue *chain = ret(integer("0"));
     MlfValue *step_fn = closure(compact_st_step, env1(arr));
@@ -277,7 +288,7 @@ static void compact_action_gc_cases(void) {
     MlfValue *final_n = run(chain);
     number(final_n, "400");
     MlfValue *stored = mlf_st_read_array(arr, integer("0"));
-    require(mlf_tag(stored) == 77, "compact ST_WRITE_ACTION final cell lost");
+    require(mlf_tag(stored) == 77, "compact ST closure final cell lost");
     number(mlf_field(stored, 0), "400");
 }
 
