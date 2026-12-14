@@ -153,7 +153,7 @@ crateInputDependencies directory = do
   H.assert (Cache.inputReused second) "entry-independent recursive body reran the optimizer"
   sameCode (Cache.codeChunks first) second
   key <- H.right (LLVM.crateInputKey False original)
-  H.assert (H.contains "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1" key) "crate input key omits its format"
+  H.assert (H.contains "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE5C2-1" key) "crate input key omits its format"
   checkedKey <- H.right (LLVM.checkedInputKey False original)
   prepared <- H.right (LLVM.prepareChecked False original)
   H.assert (S.all (H.contains "mlf_require_runtime_v10_abi") ((:) key ((:) checkedKey ((:) (LLVM.preparedKey prepared) [])))) "code generation key omits the current runtime ABI"

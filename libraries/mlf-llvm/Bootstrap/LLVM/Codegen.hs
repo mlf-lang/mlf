@@ -212,6 +212,7 @@ module Bootstrap.LLVM.Codegen where {
                   (\pl -> case pl of {
                     WW.ParamBoxedStrict _ p -> Just p;
                     WW.ParamUnboxedDouble _ p -> Just p;
+                    WW.ParamUnboxedInt _ p -> Just p;
                     WW.ParamUnboxedProd _ p _ _ -> Just p;
                     WW.ParamBoxedLazy _ _ -> Nothing;
                     WW.ParamAbsent _ _ -> Nothing
@@ -337,6 +338,7 @@ module Bootstrap.LLVM.Codegen where {
               thunkInlineDefinition (needs "@mlf.thunk.inline"),
               applicationInlineDefinition needsApplicationInline,
               eqStringDefinition needsEqString, compareStringDefinition needsCompareString,
+              boxInt64Definition (needs "@mlf.box.int64"), unboxInt64Definition (needs "@mlf.unbox.int64"),
               closureAllocationDefinition needsClosureAllocate, closureCaptureDefinitions needs,
               thunkAllocationDefinition, thunkCaptureDefinitions needs, closureChainDefinition needs,
               writeBarrierDefinition, forceDefinition,
@@ -1371,6 +1373,7 @@ module Bootstrap.LLVM.Codegen where {
       WW.ParamBoxedLazy idx _ -> idx;
       WW.ParamBoxedStrict idx _ -> idx;
       WW.ParamUnboxedDouble idx _ -> idx;
+      WW.ParamUnboxedInt idx _ -> idx;
       WW.ParamUnboxedProd idx _ _ _ -> idx;
       WW.ParamAbsent idx _ -> idx
     };
@@ -1421,6 +1424,7 @@ module Bootstrap.LLVM.Codegen where {
           WW.ParamBoxedLazy idx _ -> (:) ((,) "ptr" ("%p" ++ showInt idx)) [];
           WW.ParamBoxedStrict idx _ -> (:) ((,) "ptr" ("%p" ++ showInt idx)) [];
           WW.ParamUnboxedDouble idx _ -> (:) ((,) "double" ("%d" ++ showInt idx)) [];
+          WW.ParamUnboxedInt idx _ -> (:) ((,) "i64" ("%i" ++ showInt idx)) [];
           WW.ParamUnboxedProd idx _ _ fields ->
             L.map (\((,,) fIdx _ fRep) ->
               (,) (Core.coreRepLlvmType fRep) ("%p" ++ showInt idx ++ ".f" ++ showInt fIdx))
@@ -1445,6 +1449,8 @@ module Bootstrap.LLVM.Codegen where {
             M.insert O.compareName pName (CGWorkerArgument ("%p" ++ showInt idx) True) acc;
           WW.ParamUnboxedDouble idx pName ->
             M.insert O.compareName pName (CGUnboxedDouble ("%d" ++ showInt idx)) acc;
+          WW.ParamUnboxedInt idx pName ->
+            M.insert O.compareName pName (CGUnboxedInt ("%i" ++ showInt idx)) acc;
           WW.ParamUnboxedProd idx pName ctor fields ->
             let {
               live = L.filter isLiveProdField fields;
@@ -1496,7 +1502,7 @@ module Bootstrap.LLVM.Codegen where {
   evalProdFieldByRep scope fRep cArg =
     case fRep of {
       IR.RepDouble -> do { d <- evaluateDouble scope cArg; cgPure (CGUnboxedDouble d) };
-      IR.RepInt -> do { p <- evaluate scope cArg; i <- unboxInt64Ptr p; cgPure (CGUnboxedInt i) };
+      IR.RepInt -> do { i <- evaluateInt64 scope cArg; cgPure (CGUnboxedInt i) };
       _ -> do { p <- evaluate scope cArg; cgPure (CGBinding p True) }
     };
 
@@ -1751,6 +1757,10 @@ module Bootstrap.LLVM.Codegen where {
                     d <- evaluateDouble scope arg;
                     cgPure ((,) fCaps (IM.insert idx (CGUnboxedDouble d) pParams))
                   };
+                  Just (WW.ParamUnboxedInt _ _) -> do {
+                    i <- evaluateInt64 scope arg;
+                    cgPure ((,) fCaps (IM.insert idx (CGUnboxedInt i) pParams))
+                  };
                   Just (WW.ParamUnboxedProd _ _ ctor fields) -> do {
                     fMap <- unpackProdArg scope ctor fields [] arg;
                     cgPure ((,) fCaps (IM.insert idx (CGUnboxedProd ctor fMap) pParams))
@@ -1818,6 +1828,16 @@ module Bootstrap.LLVM.Codegen where {
                 case IM.lookup idx paramMap of {
                   Nothing -> failure "LLVM missing WW double parameter";
                   Just arg -> do { d <- evaluateDouble scope arg; cgPure [floatingArg d] }
+                }
+            };
+          WW.ParamUnboxedInt idx _ ->
+            case IM.lookup idx preparedParams of {
+              Just (CGUnboxedInt i) -> cgPure [intArg i];
+              Just b -> do { p <- forceBinding b; i <- unboxInt64Ptr p; cgPure [intArg i] };
+              Nothing ->
+                case IM.lookup idx paramMap of {
+                  Nothing -> failure "LLVM missing WW int parameter";
+                  Just arg -> do { i <- evaluateInt64 scope arg; cgPure [intArg i] }
                 }
             };
           WW.ParamUnboxedProd idx _ ctor fields -> do {
@@ -1938,135 +1958,204 @@ module Bootstrap.LLVM.Codegen where {
       _ -> Nothing
     };
 
+  -- Shared control-flow spine for unboxed scalar (Double / Int64) evaluation.
+  evaluateScalarControl :: String -> (Map XName CGBinding -> IR.CoreExpr -> Build String) ->
+                           (Map XName CGBinding -> IR.CoreExpr -> Build String) ->
+                           Map XName CGBinding -> IR.CoreExpr -> Build String;
+  evaluateScalarControl ty rec evalLeaf scope expr =
+    let {
+      evalSeq first next = case first of {
+        IR.CVar x -> if isUnboxedVarBinding scope x then rec scope next
+          else do { v <- evaluate scope first; scope' <- markForcedExpr first v scope; rec scope' next };
+        _ -> do { v <- evaluate scope first; scope' <- markForcedExpr first v scope; rec scope' next }
+      }
+    } in case expr of {
+      IR.CLet n _ rhs body -> do {
+        state <- get;
+        let { fs = functions state };
+        if M.member O.compareName n fs then rec scope body
+        else case matchLetCprCase state n rhs body of {
+          Just match -> evaluateLetCprCase ty rec scope match;
+          Nothing -> emitDemandedLet Nothing fs scope n rhs body (\_ s b -> rec s b)
+        }
+      };
+      IR.CLetRec bindings body -> do { recursive <- recursiveBindings scope bindings body; rec recursive body };
+      IR.CCase scrutinee mb _ alternatives -> case IR.isSeqCore expr of {
+        Just ((,) first next) -> evalSeq first next;
+        Nothing -> case lookupUnboxedProd scope scrutinee of {
+          Just ((,) ctor fMap) -> dispatchUnboxedProd rec scope ctor fMap mb alternatives;
+          Nothing -> do {
+            state <- get;
+            case mb of {
+              Nothing -> case matchCprCase state scrutinee alternatives of {
+                Just match -> evaluateScrutineeCprCase ty rec scope match alternatives;
+                Nothing -> evaluateCaseTyped ty rec scope scrutinee Nothing alternatives
+              };
+              Just _ -> evaluateCaseTyped ty rec scope scrutinee mb alternatives
+            }
+          }
+        }
+      };
+      _ -> case O.applications expr of {
+        (,) (IR.CPrim PIfThenElse) [cond, yes, no] -> do {
+          c <- evaluate scope cond;
+          test <- result ("icmp eq ptr " ++ (c ++ (", " ++ immediate 6)));
+          choose ty test (rec scope yes) (rec scope no)
+        };
+        (,) (IR.CPrim PSeq) [first, next] -> evalSeq first next;
+        _ -> evalLeaf scope expr
+      }
+    };
+
   -- Direct unboxed Double evaluation (zero @mlf_double allocation across arithmetic trees).
   evaluateDouble :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   evaluateDouble scope expr =
     if hasTailJoin expr then do {
       saved <- get;
       (,,) exitId exitLbl exitReg <- allocateJoinExitTyped "double";
-      let {
-        jumpExit v = do {
-          predBlock <- gets block;
-          recordJoinIncoming exitId predBlock ((:) v []);
-          emit ("  br label %" ++ exitLbl)
-        }
-      };
-      finishDouble Nothing jumpExit scope expr;
+      finishDouble Nothing (\v -> do { b <- gets block; recordJoinIncoming exitId b [v]; emit ("  br label %" ++ exitLbl) }) scope expr;
       modify (restoreBranchCaches saved);
       label exitLbl;
       emitJoinPhiPlaceholder exitId;
       cgPure exitReg
-    } else case expr of {
+    } else evaluateScalarControl "double" evaluateDouble evaluateDoubleLeaf scope expr;
+
+  evaluateDoubleLeaf :: Map XName CGBinding -> IR.CoreExpr -> Build String;
+  evaluateDoubleLeaf scope expr =
+    case expr of {
       IR.CDouble d -> cgPure (doubleLiteral d);
-      IR.CVar n ->
-        case M.lookup O.compareName n scope of {
-          Just (CGUnboxedDouble reg) -> cgPure reg;
-          _ -> do { p <- evaluate scope expr; unboxDoublePtr p }
-        };
-      IR.CLet n _ rhs body -> do {
-        state <- get;
-        let { fs = functions state };
-        if M.member O.compareName n fs then evaluateDouble scope body
-        else case matchLetCprCase state n rhs body of {
-          Just match -> evaluateLetCprCase "double" evaluateDouble scope match;
-          Nothing -> emitDemandedLet Nothing fs scope n rhs body (\_ s b -> evaluateDouble s b)
-        }
+      IR.CVar n -> case M.lookup O.compareName n scope of {
+        Just (CGUnboxedDouble reg) -> cgPure reg;
+        _ -> do { p <- evaluate scope expr; unboxDoublePtr p }
       };
-      IR.CLetRec bindings body -> do {
-        recursive <- recursiveBindings scope bindings body;
-        evaluateDouble recursive body
-      };
-      IR.CCase scrutinee mb _ alternatives ->
-        case IR.isSeqCore expr of {
-          Just ((,) first next) ->
-            case first of {
-              IR.CVar x ->
-                if isUnboxedVarBinding scope x then evaluateDouble scope next
-                else do {
-                  v <- evaluate scope first;
-                  scope' <- markForcedExpr first v scope;
-                  evaluateDouble scope' next
-                };
-              _ -> do {
-                v <- evaluate scope first;
-                scope' <- markForcedExpr first v scope;
-                evaluateDouble scope' next
-              }
-            };
-          Nothing ->
-            case lookupUnboxedProd scope scrutinee of {
-              Just ((,) ctor fMap) -> dispatchUnboxedProd evaluateDouble scope ctor fMap mb alternatives;
-              Nothing -> do {
-                state <- get;
-                case mb of {
-                  Nothing ->
-                    case matchCprCase state scrutinee alternatives of {
-                      Just match -> evaluateScrutineeCprCase "double" evaluateDouble scope match alternatives;
-                      Nothing -> evaluateCaseTyped "double" evaluateDouble scope scrutinee Nothing alternatives
-                    };
-                  Just _ -> evaluateCaseTyped "double" evaluateDouble scope scrutinee mb alternatives
-                }
-              }
-            }
+      _ -> case O.applications expr of {
+        (,) (IR.CPrim p) [a, b] -> case p of {
+          PAddDouble -> do { x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y };
+          PSubDouble -> do { x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y };
+          PMulDouble -> do { x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y };
+          PDivDouble -> do { x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y };
+          _ -> do { val <- evaluate scope expr; unboxDoublePtr val }
         };
-      _ ->
-        case O.applications expr of {
-          (,) (IR.CPrim PIfThenElse) [cond, yes, no] -> do {
-            c <- evaluate scope cond;
-            test <- result ("icmp eq ptr " ++ (c ++ (", " ++ immediate 6)));
-            choose "double" test (evaluateDouble scope yes) (evaluateDouble scope no)
-          };
-          (,) (IR.CPrim PSeq) [first, next] ->
-            case first of {
-              IR.CVar x ->
-                if isUnboxedVarBinding scope x then evaluateDouble scope next
-                else do {
-                  v <- evaluate scope first;
-                  scope' <- markForcedExpr first v scope;
-                  evaluateDouble scope' next
-                };
-              _ -> do {
-                v <- evaluate scope first;
-                scope' <- markForcedExpr first v scope;
-                evaluateDouble scope' next
-              }
-            };
-          (,) (IR.CPrim p) [a, b] ->
-            case p of {
-              PAddDouble -> do { x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y };
-              PSubDouble -> do { x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y };
-              PMulDouble -> do { x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y };
-              PDivDouble -> do { x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y };
-              _ -> do { val <- evaluate scope expr; unboxDoublePtr val }
-            };
-          (,) (IR.CPrim PSqrtDouble) [a] -> do {
-            x <- evaluateDouble scope a;
-            result ("call double @llvm.sqrt.f64(double " ++ (x ++ ")"))
-          };
-          (,) (IR.CPrim PIntToDouble) [a] -> do {
-            x <- evaluate scope a;
-            intToDoubleUnboxed x
-          };
-          (,) (IR.CVar callee) args -> do {
-            state <- get;
-            case M.lookup O.compareName callee (functions state) of {
-              Just f ->
-                if L.length args == L.length (A.parameters f) then
-                  case WW.lookupWorkerSpec (workerWrapperPlan state) callee of {
-                    Just spec ->
-                      case WW.wsReturn spec of {
-                        WW.ReturnDouble -> invokeWW scope callee f spec args;
-                        _ -> do { p <- evaluate scope expr; unboxDoublePtr p }
-                      };
-                    Nothing -> do { p <- evaluate scope expr; unboxDoublePtr p }
-                  }
-                else do { p <- evaluate scope expr; unboxDoublePtr p };
+        (,) (IR.CPrim PSqrtDouble) [a] -> do { x <- evaluateDouble scope a; result ("call double @llvm.sqrt.f64(double " ++ (x ++ ")")) };
+        (,) (IR.CPrim PIntToDouble) [a] ->
+          if exprUsesUnboxedInt scope a then do { i <- evaluateInt64 scope a; result ("sitofp i64 " ++ (i ++ " to double")) }
+          else do { x <- evaluate scope a; intToDoubleUnboxed x };
+        (,) (IR.CVar callee) args -> do {
+          state <- get;
+          case M.lookup O.compareName callee (functions state) of {
+            Just f -> if L.length args == L.length (A.parameters f) then case WW.lookupWorkerSpec (workerWrapperPlan state) callee of {
+              Just spec -> case WW.wsReturn spec of { WW.ReturnDouble -> invokeWW scope callee f spec args; _ -> do { p <- evaluate scope expr; unboxDoublePtr p } };
               Nothing -> do { p <- evaluate scope expr; unboxDoublePtr p }
-            }
-          };
-          _ -> do { p <- evaluate scope expr; unboxDoublePtr p }
-        }
+            } else do { p <- evaluate scope expr; unboxDoublePtr p };
+            Nothing -> do { p <- evaluate scope expr; unboxDoublePtr p }
+          }
+        };
+        _ -> do { p <- evaluate scope expr; unboxDoublePtr p }
+      }
     };
+
+  exprUsesUnboxedInt :: Map XName CGBinding -> IR.CoreExpr -> Bool;
+  exprUsesUnboxedInt scope expr =
+    let {
+      go b e = if b <= 0 then False else case e of {
+        IR.CVar n -> case M.lookup O.compareName n scope of { Just (CGUnboxedInt _) -> True; _ -> False };
+        IR.CApp f a -> go (b - 1) f || go (b - 1) a;
+        IR.CLet _ _ rhs body -> go (b - 1) rhs || go (b - 1) body;
+        IR.CCase s _ _ alts -> go (b - 1) s || L.any (\(IR.CoreAlt _ arm) -> go (b - 1) arm) alts;
+        _ -> False
+      }
+    } in go 12 expr;
+
+  -- Direct unboxed 64-bit signed Int evaluation (lossless 64-bit range, UB-free div/shift).
+  evaluateInt64 :: Map XName CGBinding -> IR.CoreExpr -> Build String;
+  evaluateInt64 scope expr =
+    if hasTailJoin expr then do { p <- evaluate scope expr; unboxInt64Ptr p }
+    else evaluateScalarControl "i64" evaluateInt64 evaluateInt64Leaf scope expr;
+
+  fallbackInt64Prim :: Primitive -> String -> String -> Build String;
+  fallbackInt64Prim p x y = do { bx <- boxInt64Val x; by <- boxInt64Val y; r <- primitiveCall p [bx, by]; unboxInt64Ptr r };
+
+  evaluateInt64Leaf :: Map XName CGBinding -> IR.CoreExpr -> Build String;
+  evaluateInt64Leaf scope expr =
+    case expr of {
+      IR.CInt n -> cgPure (showInt n);
+      IR.CVar n -> case M.lookup O.compareName n scope of {
+        Just (CGUnboxedInt reg) -> cgPure reg;
+        _ -> do { p <- evaluate scope expr; unboxInt64Ptr p }
+      };
+      _ -> case O.applications expr of {
+        (,) (IR.CPrim p) [a, b] -> case p of {
+          PAddInt -> do { x <- evaluateInt64 scope a; y <- evaluateInt64 scope b; intArithUnboxed p x y };
+          PSubInt -> do { x <- evaluateInt64 scope a; y <- evaluateInt64 scope b; intArithUnboxed p x y };
+          PMulInt -> do { x <- evaluateInt64 scope a; y <- evaluateInt64 scope b; intArithUnboxed p x y };
+          PAndInt -> do { x <- evaluateInt64 scope a; y <- evaluateInt64 scope b; intArithUnboxed p x y };
+          POrInt -> do { x <- evaluateInt64 scope a; y <- evaluateInt64 scope b; intArithUnboxed p x y };
+          PXorInt -> do { x <- evaluateInt64 scope a; y <- evaluateInt64 scope b; intArithUnboxed p x y };
+          PShiftLInt -> evaluateInt64Shift scope p "shl" a b;
+          PShiftRInt -> evaluateInt64Shift scope p "ashr" a b;
+          PUnsignedShiftRInt -> evaluateInt64Shift scope p "lshr" a b;
+          PQuotInt -> evaluateInt64Div scope p "sdiv" a b;
+          PRemInt -> evaluateInt64Div scope p "srem" a b;
+          PStringCodeAt -> stringCodeAtInt64 scope a b;
+          _ -> do { val <- evaluate scope expr; unboxInt64Ptr val }
+        };
+        (,) (IR.CPrim p) [a] -> case p of {
+          PCountLeadingZerosInt -> do { x <- evaluateInt64 scope a; result ("call i64 @llvm.ctlz.i64(i64 " ++ (x ++ ", i1 false)")) };
+          PCountTrailingZerosInt -> do { x <- evaluateInt64 scope a; result ("call i64 @llvm.cttz.i64(i64 " ++ (x ++ ", i1 false)")) };
+          PPopCountInt -> do { x <- evaluateInt64 scope a; result ("call i64 @llvm.ctpop.i64(i64 " ++ (x ++ ")")) };
+          _ -> do { val <- evaluate scope expr; unboxInt64Ptr val }
+        };
+        _ -> do { p <- evaluate scope expr; unboxInt64Ptr p }
+      }
+    };
+
+  evaluateInt64Shift :: Map XName CGBinding -> Primitive -> String -> IR.CoreExpr -> IR.CoreExpr -> Build String;
+  evaluateInt64Shift scope p op a b =
+    let {
+      isMasked = case O.applications b of {
+        (,) (IR.CPrim PAndInt) [_, IR.CInt m] -> m >= 0 && m <= 63;
+        (,) (IR.CPrim PAndInt) [IR.CInt m, _] -> m >= 0 && m <= 63;
+        _ -> False
+      }
+    } in case b of {
+      IR.CInt k ->
+        if k >= 0 && k <= 63 then do { x <- evaluateInt64 scope a; result (op ++ (" i64 " ++ (x ++ (", " ++ showInt k)))) }
+        else if k >= 64 then do { x <- evaluateInt64 scope a; if eqString op "ashr" then result ("ashr i64 " ++ (x ++ ", 63")) else cgPure "0" }
+        else do { x <- evaluateInt64 scope a; y <- evaluateInt64 scope b; fallbackInt64Prim p x y };
+      _ -> do {
+        x <- evaluateInt64 scope a; y <- evaluateInt64 scope b;
+        if isMasked then result (op ++ (" i64 " ++ (x ++ (", " ++ y))))
+        else do { ok <- result ("icmp ult i64 " ++ (y ++ ", 64")); choose "i64" ok (result (op ++ (" i64 " ++ (x ++ (", " ++ y))))) (fallbackInt64Prim p x y) }
+      }
+    };
+
+  evaluateInt64Div :: Map XName CGBinding -> Primitive -> String -> IR.CoreExpr -> IR.CoreExpr -> Build String;
+  evaluateInt64Div scope p op a b = case b of {
+    IR.CInt k -> if k /= 0 && k /= (0 - 1) then do { x <- evaluateInt64 scope a; result (op ++ (" i64 " ++ (x ++ (", " ++ showInt k)))) }
+      else do { x <- evaluateInt64 scope a; y <- evaluateInt64 scope b; fallbackInt64Prim p x y };
+    _ -> do {
+      x <- evaluateInt64 scope a; y <- evaluateInt64 scope b;
+      nz <- result ("icmp ne i64 " ++ (y ++ ", 0"));
+      isMin <- result ("icmp eq i64 " ++ (x ++ ", -9223372036854775808"));
+      isNeg1 <- result ("icmp eq i64 " ++ (y ++ ", -1"));
+      ovf <- result ("and i1 " ++ (isMin ++ (", " ++ isNeg1)));
+      noOvf <- result ("xor i1 " ++ (ovf ++ ", true"));
+      ok <- result ("and i1 " ++ (nz ++ (", " ++ noOvf)));
+      choose "i64" ok (result (op ++ (" i64 " ++ (x ++ (", " ++ y))))) (fallbackInt64Prim p x y)
+    }
+  };
+
+  stringCodeAtInt64 :: Map XName CGBinding -> IR.CoreExpr -> IR.CoreExpr -> Build String;
+  stringCodeAtInt64 scope textExpr idxExpr = do {
+    text <- evaluate scope textExpr; offset <- evaluateInt64 scope idxExpr;
+    indices <- loadWhnfAt "ptr" text 24; ascii <- result ("icmp eq ptr " ++ (indices ++ ", @mlf_ascii_string_indices"));
+    len <- loadWhnfAt "i64" text 8; inside <- result ("icmp ult i64 " ++ (offset ++ (", " ++ len)));
+    fast <- result ("and i1 " ++ (ascii ++ (", " ++ inside)));
+    choose "i64" fast
+      (do { bytes <- loadWhnfAt "ptr" text 16; addr <- result ("getelementptr i8, ptr " ++ (bytes ++ (", i64 " ++ offset)));
+            byte <- result ("load i8, ptr " ++ (addr ++ ", align 1")); result ("zext i8 " ++ (byte ++ " to i64")) })
+      (do { bIdx <- boxInt64Val offset; res <- call "@mlf_string_code_at" (args2 (pointer text) (pointer bIdx)); unboxInt64Ptr res })
+  };
 
   isCoreReturnAlias :: XName -> IR.CoreExpr -> Bool;
   isCoreReturnAlias n body =
@@ -2177,11 +2266,15 @@ module Bootstrap.LLVM.Codegen where {
         };
       _ ->
         case O.applications expr of {
-          (,) (IR.CPrim PIfThenElse) [cond, yes, no] -> do {
-            c <- evaluate scope cond;
-            test <- result ("icmp eq ptr " ++ (c ++ (", " ++ immediate 6)));
-            finishChoice test (finish scope yes) (finish scope no)
-          };
+          (,) (IR.CPrim PIfThenElse) [cond, yes, no] ->
+            case integerCases cond yes no of {
+              Just ((,,) name arms fallback) -> finishIntegerCases finish scope name arms fallback;
+              Nothing -> do {
+                c <- evaluate scope cond;
+                test <- result ("icmp eq ptr " ++ (c ++ (", " ++ immediate 6)));
+                finishChoice test (finish scope yes) (finish scope no)
+              }
+            };
           (,) (IR.CPrim PSeq) [first, next] ->
             case first of {
               IR.CVar x ->
@@ -2324,11 +2417,15 @@ module Bootstrap.LLVM.Codegen where {
         };
       _ ->
         case O.applications expr of {
-          (,) (IR.CPrim PIfThenElse) [cond, yes, no] -> do {
-            c <- evaluate scope cond;
-            test <- result ("icmp eq ptr " ++ (c ++ (", " ++ immediate 6)));
-            finishChoice test (finish scope yes) (finish scope no)
-          };
+          (,) (IR.CPrim PIfThenElse) [cond, yes, no] ->
+            case integerCases cond yes no of {
+              Just ((,,) name arms fallback) -> finishIntegerCases finish scope name arms fallback;
+              Nothing -> do {
+                c <- evaluate scope cond;
+                test <- result ("icmp eq ptr " ++ (c ++ (", " ++ immediate 6)));
+                finishChoice test (finish scope yes) (finish scope no)
+              }
+            };
           (,) (IR.CPrim PSeq) [first, next] ->
             case first of {
               IR.CVar x ->
@@ -2370,7 +2467,7 @@ module Bootstrap.LLVM.Codegen where {
   packCprProd2Field scope isStrict ((,) _ rep) arg =
     case rep of {
       IR.RepDouble -> evaluateDouble scope arg;
-      IR.RepInt -> do { p <- evaluate scope arg; unboxInt64Ptr p };
+      IR.RepInt -> evaluateInt64 scope arg;
       _ -> if isStrict then evaluate scope arg else thunk scope arg
     };
 
@@ -2571,11 +2668,15 @@ module Bootstrap.LLVM.Codegen where {
             case O.applications expression of {
               (,) (IR.CCon c) args ->
                 emitCprCtor scope retShape c (L.replicate (L.length args) False) args;
-              (,) (IR.CPrim PIfThenElse) [condition, yes, no] -> do {
-                value <- evaluate scope condition;
-                test <- result ("icmp eq ptr " ++ (value ++ (", " ++ immediate 6)));
-                finishChoice test (finish scope yes) (finish scope no)
-              };
+              (,) (IR.CPrim PIfThenElse) [condition, yes, no] ->
+                case integerCases condition yes no of {
+                  Just ((,,) name arms fallback) -> finishIntegerCases finish scope name arms fallback;
+                  Nothing -> do {
+                    value <- evaluate scope condition;
+                    test <- result ("icmp eq ptr " ++ (value ++ (", " ++ immediate 6)));
+                    finishChoice test (finish scope yes) (finish scope no)
+                  }
+                };
               (,) (IR.CPrim PSeq) [first, next] ->
                 case first of {
                   IR.CVar x ->
@@ -3641,7 +3742,7 @@ module Bootstrap.LLVM.Codegen where {
     let {
       evalByType ty arg =
         if eqString ty "double" then evaluateDouble scope arg
-        else if eqString ty "i64" then do { p <- evaluate scope arg; unboxInt64Ptr p }
+        else if eqString ty "i64" then evaluateInt64 scope arg
         else evaluate scope arg
     };
     evaluatedMap <- L.foldM
@@ -5866,6 +5967,10 @@ module Bootstrap.LLVM.Codegen where {
           then do {
             d <- evaluateDouble scope' rhs;
             continue rest (M.insert O.compareName binder (CGUnboxedDouble d) scope') body
+          } else if L.not isFactory && SH.canUnboxIntParam (scalarHints state) True (O.nameId binder) && exprUsesUnboxedInt scope' rhs
+          then do {
+            i <- evaluateInt64 scope' rhs;
+            continue rest (M.insert O.compareName binder (CGUnboxedInt i) scope') body
           } else do {
             v <- evaluate scope' rhs;
             continue rest (M.insert O.compareName binder (CGBinding v True) scope') body
@@ -6727,7 +6832,9 @@ module Bootstrap.LLVM.Codegen where {
     Map XName CGBinding -> XName -> [] ((,) Int IR.CoreExpr) -> IR.CoreExpr -> Build ();
   finishIntegerCases finish scope name arms fallback =
     let { ordinary = finishIntegerSwitch finish scope name arms fallback } in
-    if M.member O.compareName caseString scope then ordinary else do {
+    if M.member O.compareName caseString scope ||
+       (case M.lookup O.compareName name scope of { Just (CGUnboxedInt _) -> True; _ -> False })
+    then ordinary else do {
       state <- get;
       case largestStringCaseRun state arms of {
         Just run@(DenseStringRun offset start count body expected texts) ->
@@ -6883,12 +6990,17 @@ module Bootstrap.LLVM.Codegen where {
   };
   finishIntegerSwitch :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
     Map XName CGBinding -> XName -> [] ((,) Int IR.CoreExpr) -> IR.CoreExpr -> Build ();
-  finishIntegerSwitch finish scope name arms fallback = do {
-    value <- evaluate scope (IR.CVar name);
-    bits <- result ("ptrtoint ptr " ++ value ++ " to i64");
-    let { strict = M.insert O.compareName name (CGBinding value True) scope };
-    emitIntegerSwitch finish strict bits arms fallback
-  };
+  finishIntegerSwitch finish scope name arms fallback =
+    case M.lookup O.compareName name scope of {
+      Just (CGUnboxedInt raw) ->
+        emitIntegerSwitch finish scope raw (L.map (\((,) key body) -> (,) (shiftRInt key 1) body) arms) fallback;
+      _ -> do {
+        value <- evaluate scope (IR.CVar name);
+        bits <- result ("ptrtoint ptr " ++ value ++ " to i64");
+        let { strict = M.insert O.compareName name (CGBinding value True) scope };
+        emitIntegerSwitch finish strict bits arms fallback
+      }
+    };
   emitIntegerSwitch :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
     Map XName CGBinding -> String -> [] ((,) Int IR.CoreExpr) -> IR.CoreExpr -> Build ();
   emitIntegerSwitch finish strict bits arms fallback = do {
@@ -7346,6 +7458,7 @@ module Bootstrap.LLVM.Codegen where {
       inline <- gets inlinePrimitives;
       case (,) inline args of {
         (,) True [argA, argB] ->
+          let { unboxedIntPair = exprUsesUnboxedInt scope argA || exprUsesUnboxedInt scope argB } in
           case p of {
             PAddDouble -> do { x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; r <- doubleArithUnboxed p x y; boxDoubleVal r };
             PSubDouble -> do { x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; r <- doubleArithUnboxed p x y; boxDoubleVal r };
@@ -7353,13 +7466,17 @@ module Bootstrap.LLVM.Codegen where {
             PDivDouble -> do { x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; r <- doubleArithUnboxed p x y; boxDoubleVal r };
             PEqDouble -> do { x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; doubleCompareUnboxed p x y };
             PLtDouble -> do { x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; doubleCompareUnboxed p x y };
-            _ -> primitiveApplicationBoxed inline scope p args
+            PEqInt -> if unboxedIntPair then do { x <- evaluateInt64 scope argA; y <- evaluateInt64 scope argB; intCompareUnboxed p x y } else primitiveApplicationBoxed inline scope p args;
+            PLtInt -> if unboxedIntPair then do { x <- evaluateInt64 scope argA; y <- evaluateInt64 scope argB; intCompareUnboxed p x y } else primitiveApplicationBoxed inline scope p args;
+            PUnsignedLtInt -> if unboxedIntPair then do { x <- evaluateInt64 scope argA; y <- evaluateInt64 scope argB; intCompareUnboxed p x y } else primitiveApplicationBoxed inline scope p args;
+            PStringCodeAt -> if exprUsesUnboxedInt scope argB then do { r <- stringCodeAtInt64 scope argA argB; boxInt64Val r } else primitiveApplicationBoxed inline scope p args;
+            _ -> if unboxedIntPair && SH.isIntOperandPrim p then do { r <- evaluateInt64 scope (IR.CApp (IR.CApp (IR.CPrim p) argA) argB); boxInt64Val r } else primitiveApplicationBoxed inline scope p args
           };
         (,) True [argA] ->
           case p of {
             PSqrtDouble -> do { x <- evaluateDouble scope argA; r <- result ("call double @llvm.sqrt.f64(double " ++ (x ++ ")")); boxDoubleVal r };
-            PIntToDouble -> do { x <- evaluate scope argA; r <- intToDoubleUnboxed x; boxDoubleVal r };
-            _ -> primitiveApplicationBoxed inline scope p args
+            PIntToDouble -> if exprUsesUnboxedInt scope argA then do { i <- evaluateInt64 scope argA; r <- result ("sitofp i64 " ++ (i ++ " to double")); boxDoubleVal r } else do { x <- evaluate scope argA; r <- intToDoubleUnboxed x; boxDoubleVal r };
+            _ -> if exprUsesUnboxedInt scope argA && SH.isIntOperandPrim p then do { r <- evaluateInt64 scope (IR.CApp (IR.CPrim p) argA); boxInt64Val r } else primitiveApplicationBoxed inline scope p args
           };
         _ -> primitiveApplicationBoxed inline scope p args
       }
@@ -8298,6 +8415,12 @@ module Bootstrap.LLVM.Codegen where {
     "  ret ptr inttoptr (i64 1 to ptr)",
     "}"
   ];
+  boxInt64Definition :: Bool -> [] String;
+  boxInt64Definition needed = if L.not needed then [] else
+    ["define private ptr @mlf.box.int64(i64 %x) {\nentry:\n  %shl = shl i64 %x, 1\n  %back = ashr i64 %shl, 1\n  %fits = icmp eq i64 %back, %x\n  br i1 %fits, label %fast, label %slow\nfast:\n  %tagged = or i64 %shl, 1\n  %res = inttoptr i64 %tagged to ptr\n  ret ptr %res\nslow:\n  %neg = icmp slt i64 %x, 0\n  br i1 %neg, label %slow.neg, label %slow.pos\nslow.neg:\n  %b = add i64 %x, 4611686018427387904\n  %b.shl = shl i64 %b, 1\n  %b.tag = or i64 %b.shl, 1\n  %b.ptr = inttoptr i64 %b.tag to ptr\n  %r.neg = tail call ptr @mlf_add_int(ptr inttoptr (i64 -9223372036854775807 to ptr), ptr %b.ptr)\n  ret ptr %r.neg\nslow.pos:\n  %a = sub i64 %x, 4611686018427387904\n  %a.shl = shl i64 %a, 1\n  %a.tag = or i64 %a.shl, 1\n  %a.ptr = inttoptr i64 %a.tag to ptr\n  %r.pos = tail call ptr @mlf_sub_int(ptr %a.ptr, ptr inttoptr (i64 -9223372036854775807 to ptr))\n  ret ptr %r.pos\n}"];
+  unboxInt64Definition :: Bool -> [] String;
+  unboxInt64Definition needed = if L.not needed then [] else
+    ["define private i64 @mlf.unbox.int64(ptr %p) {\nentry:\n  %bits = ptrtoint ptr %p to i64\n  %low = and i64 %bits, 1\n  %small = icmp ne i64 %low, 0\n  br i1 %small, label %fast, label %slow\nfast:\n  %v = ashr i64 %bits, 1\n  ret i64 %v\nslow:\n  %boxed = load i64, ptr %p, align 8, !tbaa !3\n  ret i64 %boxed\n}"];
   -- Compact multi-capture closure allocator (w = 2..7), ABI v10: 8B packed header
   -- (tag=5, aux=count) + 8B code + count*8B inline slots at +16.
   -- Returns canonical Bit-3 WHNF tagged pointer (raw + 8), which is also %env.

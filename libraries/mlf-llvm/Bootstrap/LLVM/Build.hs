@@ -728,6 +728,8 @@ module Bootstrap.LLVM.Build where {
   typedOperand ty value = ty ++ (" " ++ value);
   floatingArg :: String -> String;
   floatingArg value = "double " ++ value;
+  intArg :: String -> String;
+  intArg value = "i64 " ++ value;
   boxDoubleVal :: String -> Build String;
   boxDoubleVal val = call "@mlf_double" (args1 (floatingArg val));
   unboxDoublePtr :: String -> Build String;
@@ -743,9 +745,27 @@ module Bootstrap.LLVM.Build where {
     }
   };
   boxInt64Val :: String -> Build String;
-  boxInt64Val val = result ("inttoptr i64 " ++ (val ++ " to ptr"));
+  boxInt64Val val = callPrivateHelper "@mlf.box.int64" (args1 (intArg val));
   unboxInt64Ptr :: String -> Build String;
-  unboxInt64Ptr ptrVal = result ("ptrtoint ptr " ++ (ptrVal ++ " to i64"));
+  unboxInt64Ptr ptrVal = do {
+    facts <- gets scalarRanges;
+    if M.member compareString ptrVal facts
+    then do {
+      bits <- result ("ptrtoint ptr " ++ (ptrVal ++ " to i64"));
+      result ("ashr i64 " ++ (bits ++ ", 1"))
+    }
+    else callPrivateHelperTyped "i64" "@mlf.unbox.int64" (args1 (pointer ptrVal))
+  };
+  intArithUnboxed :: Primitive -> String -> String -> Build String;
+  intArithUnboxed p x y =
+    let { op = case p of { PAddInt -> "add"; PSubInt -> "sub"; PMulInt -> "mul"; PAndInt -> "and"; POrInt -> "or"; _ -> "xor" } }
+    in result (op ++ (" i64 " ++ (x ++ (", " ++ y))));
+  intCompareUnboxed :: Primitive -> String -> String -> Build String;
+  intCompareUnboxed p x y = do {
+    let { pred = case p of { PEqInt -> "eq"; PLtInt -> "slt"; _ -> "ult" } };
+    c <- result ("icmp " ++ (pred ++ (" i64 " ++ (x ++ (", " ++ y)))));
+    result ("select i1 " ++ (c ++ (", ptr " ++ (immediate 6 ++ (", ptr " ++ immediate 2)))))
+  };
   boxUnboxedProd :: String -> IntMap CGBinding -> Build String;
   boxUnboxedProd ctor fieldMap = do {
     (,) tag arity <- lookupConstructor ctor;
@@ -1357,10 +1377,12 @@ module Bootstrap.LLVM.Build where {
   callCompactAllocation :: String -> [] String -> Build String;
   callCompactAllocation = callPrivateHelper;
   callPrivateHelper :: String -> [] String -> Build String;
-  callPrivateHelper symbol arguments = do {
+  callPrivateHelper symbol arguments = callPrivateHelperTyped "ptr" symbol arguments;
+  callPrivateHelperTyped :: String -> String -> [] String -> Build String;
+  callPrivateHelperTyped ty symbol arguments = do {
     modify (\state -> let { known = workers state } in if S.member compareString symbol known
       then state else withWorkers (S.insert compareString symbol known) state);
-    call symbol arguments
+    callTyped ty symbol arguments
   };
   callConstructor :: String -> [] String -> Build String;
   callConstructor = callCompactAllocation;

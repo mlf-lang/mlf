@@ -8,7 +8,7 @@ module Bootstrap.LLVM.ScalarHint
    extractCheckedHints, remapHints, copyHint,
    primitiveReturnHint, primitiveActionResultHint,
    exprHint, collectCoreRepHints, inferErasedHintsWithConTable, inferErasedHints,
-   canSkipWriteBarrier, canUnboxDoubleParam, canUnboxDoubleReturn) where {
+   canSkipWriteBarrier, isIntOperandPrim, canUnboxDoubleParam, canUnboxIntParam, canUnboxDoubleReturn) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
@@ -444,6 +444,11 @@ module Bootstrap.LLVM.ScalarHint
       _ -> False
     };
 
+  isIntOperandPrim :: Primitive -> Bool;
+  isIntOperandPrim p =
+    let { c = P.primitiveCode p } in
+    (c >= 8 && c <= 11) || (c >= 14 && c <= 16) || c == 25 || c == 45 || (c >= 108 && c <= 115) || c == 128;
+
   -- Single O(1)-stack refinement pass over CoreExpr reading in-place RuntimeRep,
   -- ConTable field reps, monadic bind yields, and let/case propagation.
   inferErasedHintsWithConTable :: IR.ConTable ->
@@ -523,17 +528,13 @@ module Bootstrap.LLVM.ScalarHint
                        };
                      (,) (IR.CPrim p) args ->
                        let {
-                         hints1 =
-                           if isDoubleOperandPrim p && L.length args == P.primitiveArity p
-                           then L.foldlStrict
-                             (\h arg ->
-                                case arg of {
-                                  IR.CVar n -> addHint (X.nameId n) (Just HintDouble) h;
-                                  _ -> h
-                                })
-                             hints
-                             args
-                           else hints
+                         oh = if L.length args /= P.primitiveArity p then Nothing
+                              else if isDoubleOperandPrim p then Just HintDouble
+                              else if isIntOperandPrim p then Just HintInt else Nothing;
+                         hints1 = case oh of {
+                           Just h0 -> L.foldlStrict (\h a -> case a of { IR.CVar n -> addHint (X.nameId n) (Just h0) h; _ -> h }) hints args;
+                           Nothing -> hints
+                         }
                        } in go hints1 (L.append args rest);
                      (,) head args ->
                        let {
@@ -567,14 +568,15 @@ module Bootstrap.LLVM.ScalarHint
       Just hint -> isNurseryExemptHint hint
     };
 
+  canUnboxScalarParam :: ScalarHint -> IntMap ScalarHint -> Bool -> Int -> Bool;
+  canUnboxScalarParam expected hints isStrictInPrefix paramId =
+    isStrictInPrefix && case IM.lookup paramId hints of { Just h -> eqScalarHint h expected; Nothing -> False };
+
   canUnboxDoubleParam :: IntMap ScalarHint -> Bool -> Int -> Bool;
-  canUnboxDoubleParam hints isStrictInPrefix paramId =
-    if L.not isStrictInPrefix
-    then False
-    else case IM.lookup paramId hints of {
-      Just HintDouble -> True;
-      _ -> False
-    };
+  canUnboxDoubleParam = canUnboxScalarParam HintDouble;
+
+  canUnboxIntParam :: IntMap ScalarHint -> Bool -> Int -> Bool;
+  canUnboxIntParam = canUnboxScalarParam HintInt;
 
   canUnboxDoubleReturn :: Map String ((,) Int Int) ->
                           Map String ((,) Int Int) ->

@@ -28,6 +28,7 @@ module Bootstrap.LLVM.WorkerWrapper
   import qualified Bootstrap.LLVM.ConstructorFacts as CF;
   import qualified Bootstrap.LLVM.Demand as D;
   import qualified Bootstrap.LLVM.ScalarHint as SH;
+  import qualified Bootstrap.X.Syntax as X;
 
   -- Side-channel M2 facts passed from NativeCrate / Library / Optimize into Codegen
   -- without modifying .mlfco or existing Codegen.generate* signatures.
@@ -55,6 +56,7 @@ module Bootstrap.LLVM.WorkerWrapper
     = ParamBoxedLazy Int XName
     | ParamBoxedStrict Int XName
     | ParamUnboxedDouble Int XName
+    | ParamUnboxedInt Int XName
     | ParamUnboxedProd Int XName String ([] ((,,) Int D.FieldDemand IR.RuntimeRep))
     | ParamAbsent Int XName;
 
@@ -304,6 +306,7 @@ module Bootstrap.LLVM.WorkerWrapper
       ParamBoxedLazy _ _ -> (:) IR.RepPtr [];
       ParamBoxedStrict _ _ -> (:) IR.RepPtr [];
       ParamUnboxedDouble _ _ -> (:) IR.RepDouble [];
+      ParamUnboxedInt _ _ -> (:) IR.RepInt [];
       ParamUnboxedProd _ _ _ fields -> L.map (\((,,) _ _ rep) -> rep) fields;
       ParamAbsent _ _ -> []
     };
@@ -319,16 +322,21 @@ module Bootstrap.LLVM.WorkerWrapper
 
   lowerPrivateParam :: CF.ConstructorFieldFacts ->
                        Map String ((,) Int Int) -> Map String ((,) Int Int) ->
-                       IntMap SH.ScalarHint -> IR.CoreExpr -> IntSet ->
+                       IntMap SH.ScalarHint -> IR.CoreExpr -> IntSet -> IntSet ->
                        Int -> XName -> D.ArgDemand -> ParamLowering;
-  lowerPrivateParam ctorFacts constructors families hints body doubleIdxSet idx p demand =
+  lowerPrivateParam ctorFacts constructors families hints body doubleIdxSet intIdxSet idx p demand =
     case demand of {
       D.Abs -> ParamAbsent idx p;
-      D.Lazy -> ParamBoxedLazy idx p;
+      D.Lazy ->
+        if IS.member idx intIdxSet
+        then ParamUnboxedInt idx p
+        else ParamBoxedLazy idx p;
       D.HeadStrict ->
         if IS.member idx doubleIdxSet
         then ParamUnboxedDouble idx p
-        else ParamBoxedStrict idx p;
+        else if IS.member idx intIdxSet
+             then ParamUnboxedInt idx p
+             else ParamBoxedStrict idx p;
       D.ProdUnpack ctor fieldDemands _ ->
         let {
           fieldBinders =
@@ -360,79 +368,137 @@ module Bootstrap.LLVM.WorkerWrapper
         } in ParamUnboxedProd idx p ctor activeFields
     };
 
-  -- O(1)-stack linear traversal collecting worker IDs that have at least one
-  -- saturated/direct call site inside the crate (including self-recursion).
-  collectInternalCalledIds :: Map XName A.WorkerFunction -> IR.CoreExpr -> IntSet;
-  collectInternalCalledIds fs termView =
-    if M.null fs || Core.isStaticDataCore termView
-    then IS.empty
+  -- Single O(1)-stack scan of a worker body: returns (usedIntParamIds, eligibleForIntUnbox).
+  -- Caps body size at 512 AST nodes (matching Demand.hs CPR) and excludes LazyTailWorker
+  -- shapes (non-loop with >= 3 ctor/closure allocations) and allocating non-recursive
+  -- helpers so ParamUnboxedInt targets hot loops and pure numeric helpers without
+  -- stripping `optnone` or bypassing finishTransfer outlining.
+  analyzeIntBody :: XName -> IR.CoreExpr -> (,) IntSet Bool;
+  analyzeIntBody selfName body =
+    if IR.remainingSize 512 body < 0 then (,) IS.empty False else
+    let {
+      selfId = IR.xNameId selfName;
+      isSmall = IR.remainingSize 48 body >= 0;
+      addArg acc e = case e of { IR.CVar n -> IS.insert (IR.xNameId n) acc; _ -> acc };
+      go used rec loop allocs work = seq used (seq allocs (case work of {
+        [] -> (,) used (if rec then loop || allocs < 3 else isSmall && allocs == 0);
+        (:) expr rest -> case expr of {
+          IR.CVar n -> go used (rec || IR.xNameId n == selfId) loop allocs rest;
+          IR.CLam _ _ b -> go used rec loop (allocs + 1) ((:) b rest);
+          IR.CLet _ _ rhs b -> go used rec loop allocs ((:) rhs ((:) b rest));
+          IR.CLetRec defs b -> go used rec loop allocs (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) b rest) defs);
+          IR.CJoin _ _ _ rhs b -> go used rec loop allocs ((:) rhs ((:) b rest));
+          IR.CJoinRec _ defs b -> go used True True allocs (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) b rest) defs);
+          IR.CJump _ args -> go used rec loop allocs (L.append args rest);
+          IR.CCase s _ _ alts -> go used rec loop allocs ((:) s (L.foldr (\(IR.CoreAlt _ b) w -> (:) b w) rest alts));
+          IR.CApp _ _ -> case IR.applications expr of {
+            (,) (IR.CPrim p) args ->
+              let { u1 = if SH.isIntOperandPrim p then L.foldlStrict addArg used args
+                         else case (,) p args of { (,) PStringCodeAt [_, idx] -> addArg used idx; _ -> used } }
+              in go u1 rec loop allocs (L.append args rest);
+            (,) (IR.CCon _) args -> go used rec loop (allocs + 1) (L.append args rest);
+            (,) h args -> go used rec loop allocs (case h of { IR.CApp _ _ -> L.append args rest; _ -> (:) h (L.append args rest) })
+          };
+          _ -> go used rec loop allocs rest
+        }
+      }))
+    } in go IS.empty False False 0 ((:) body []);
+
+  -- Single O(1)-stack traversal collecting both internalCalledIds and always-WHNF
+  -- private non-escaping worker parameters (solved via bounded GFP).
+  data CallArgWhnf = ArgKnownWhnf | ArgFromCaller Int Int | ArgNotWhnf;
+
+  collectCallSiteFacts :: IntSet -> IntSet -> Map XName D.WorkerDemand ->
+                          Map XName A.WorkerFunction -> IR.CoreExpr -> (,) IntSet (IntMap IntSet);
+  collectCallSiteFacts staticWhnf blockedIds demands fs termView =
+    if M.null fs || Core.isStaticDataCore termView then (,) IS.empty IM.empty
     else let {
-      workerArities =
-        L.foldlStrict
-          (\acc ((,) name f) ->
-             let { next = IM.insert (IR.xNameId name) (L.length (A.parameters f)) acc } in
-             seq next next)
-          IM.empty
-          (M.toList fs);
-      pushList xs rest = L.foldr (:) rest xs;
-      go acc work =
-        seq acc
-          (case work of {
-             [] -> acc;
-             (:) expr rest ->
-               case expr of {
-                 IR.CLam _ _ b -> go acc ((:) b rest);
-                 IR.CLet _ _ rhs b -> go acc ((:) rhs ((:) b rest));
-                 IR.CLetRec defs b ->
-                   go acc (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) b rest) defs);
-                 IR.CJoin _ _ _ rhs b -> go acc ((:) rhs ((:) b rest));
-                 IR.CJoinRec _ defs b ->
-                   go acc (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) b rest) defs);
-                 IR.CJump _ args -> go acc (pushList args rest);
-                 IR.CCase scrut _ _ alts ->
-                   go acc
-                     ((:) scrut
-                        (L.foldr (\(IR.CoreAlt _ armBody) w -> (:) armBody w) rest alts));
-                 IR.CApp _ _ ->
-                   case IR.applications expr of {
-                     (,) headExpr args ->
-                       let {
-                         nextAcc =
-                           case headExpr of {
-                             IR.CVar callee ->
-                               case IM.lookup (IR.xNameId callee) workerArities of {
-                                 Just arity ->
-                                   if arity >= 1 && L.length args >= arity
-                                   then IS.insert (IR.xNameId callee) acc
-                                   else acc;
-                                 Nothing -> acc
-                               };
-                             _ -> acc
-                           };
-                         nextWork =
-                           case headExpr of {
-                             IR.CVar _ -> pushList args rest;
-                             _ -> (:) headExpr (pushList args rest)
-                           }
-                       } in go nextAcc nextWork
-                   };
-                 IR.CVar _ -> go acc rest;
-                 IR.CInt _ -> go acc rest;
-                 IR.CDouble _ -> go acc rest;
-                 IR.CBool _ -> go acc rest;
-                 IR.CString _ -> go acc rest;
-                 IR.CPrim _ -> go acc rest;
-                 IR.CCon _ -> go acc rest;
-                 IR.CHole _ -> go acc rest
-               }
-           })
-    } in go IS.empty ((:) termView []);
+      workerInfo = L.foldlStrict (\acc ((,) name f) ->
+        let {
+          ps = A.parameters f;
+          pfx = case M.lookup IR.compareXName name demands of { Just d -> IS.fromList (L.map IR.xNameId (D.wdOrderedPrefix d)); Nothing -> IS.empty };
+          pMap = L.foldlStrict (\m ((,) i p) -> IM.insert (IR.xNameId p) i m) IM.empty (L.zip (L.range 0 (L.length ps - 1)) ps)
+        } in IM.insert (IR.xNameId name) ((,,) (L.length ps) (IS.union staticWhnf pfx) pMap) acc) IM.empty (M.toList fs);
+      classifyArg cid lW cP arg = case arg of {
+        IR.CInt _ -> ArgKnownWhnf;
+        IR.CVar v -> let { vid = IR.xNameId v } in if IS.member vid lW then ArgKnownWhnf
+          else case IM.lookup vid cP of { Just k -> ArgFromCaller cid k; Nothing -> ArgNotWhnf };
+        _ -> ArgNotWhnf
+      };
+      stripLams n e = if n <= 0 then e else case e of { IR.CLam _ _ b -> stripLams (n - 1) b; _ -> e };
+      enterDef n rhs cid lW cP = let { nid = IR.xNameId n } in case IM.lookup nid workerInfo of {
+        Just ((,,) ar pfx pMap) -> (,,,) nid pfx pMap (stripLams ar rhs);
+        Nothing -> (,,,) cid lW cP rhs
+      };
+      walk called esc ext cm work = seq called (case work of {
+        [] -> (,,,) called esc ext cm;
+        (:) ((,,,) cid lW cP expr) rest -> let {
+          push e w = (:) ((,,,) cid lW cP e) w;
+          pushL xs w = L.foldr push w xs;
+          delW ids = L.foldlStrict (\s i -> IS.delete i s) lW ids;
+          delP ids = L.foldlStrict (\m i -> IM.delete i m) cP ids;
+          seqW first next = let { nw = case first of { IR.CVar x -> IS.insert (IR.xNameId x) lW; _ -> lW } }
+            in walk called esc ext cm (push first ((:) ((,,,) cid nw cP next) rest))
+        } in case expr of {
+          IR.CVar n -> let { nid = IR.xNameId n } in walk called (if IM.member nid workerInfo then IS.insert nid esc else esc) ext cm rest;
+          IR.CLam p _ b -> let { pid = IR.xNameId p } in walk called esc ext cm ((:) ((,,,) cid (IS.delete pid lW) (IM.delete pid cP) b) rest);
+          IR.CLet n _ rhs b -> let { nid = IR.xNameId n; bW = case rhs of { IR.CInt _ -> IS.insert nid lW; _ -> IS.delete nid lW } }
+            in walk called esc ext cm ((:) (enterDef n rhs cid lW cP) ((:) ((,,,) cid bW (IM.delete nid cP) b) rest));
+          IR.CLetRec defs b -> let { ids = L.map (\((,,) n _ _) -> IR.xNameId n) defs }
+            in walk called esc ext cm (L.append (L.map (\((,,) n _ rhs) -> enterDef n rhs cid lW cP) defs) ((:) ((,,,) cid (delW ids) (delP ids) b) rest));
+          IR.CJoin _ _ ps rhs b -> let { ids = L.map (\((,) _ p) -> IR.xNameId p) ps }
+            in walk called esc ext cm ((:) ((,,,) cid (delW ids) (delP ids) rhs) (push b rest));
+          IR.CJoinRec _ defs b -> walk called esc ext cm
+            (L.append (L.map (\((,,) _ ps rhs) -> let { ids = L.map (\((,) _ p) -> IR.xNameId p) ps } in (,,,) cid (delW ids) (delP ids) rhs) defs) (push b rest));
+          IR.CJump _ args -> walk called esc ext cm (pushL args rest);
+          IR.CCase s mb _ alts -> case IR.isSeqCore expr of {
+            Just ((,) first next) -> seqW first next;
+            Nothing -> let {
+              w0 = case s of { IR.CVar x -> IS.insert (IR.xNameId x) lW; _ -> lW };
+              w1 = case mb of { Just m -> IS.insert (IR.xNameId m) w0; Nothing -> w0 };
+              p1 = case mb of { Just m -> IM.delete (IR.xNameId m) cP; Nothing -> cP };
+              arm (IR.CoreAlt pat b) = (,,,) cid (case pat of { XDefaultPattern (Just d) -> IS.insert (IR.xNameId d) w1; _ -> w1 })
+                (L.foldlStrict (\m pn -> IM.delete (IR.xNameId pn) m) p1 (X.patternNames pat)) b
+            } in walk called esc ext cm (push s (L.append (L.map arm alts) rest))
+          };
+          IR.CApp _ _ -> case IR.applications expr of {
+            (,) (IR.CPrim PSeq) [first, next] -> seqW first next;
+            (,) (IR.CVar callee) args -> let { cId = IR.xNameId callee } in case IM.lookup cId workerInfo of {
+              Just ((,,) ar _ _) -> if ar >= 1 && L.length args >= ar
+                then let {
+                  (,,) esc' ext' cm' = if L.length args == ar
+                    then (,,) esc (if cid /= cId then IS.insert cId ext else ext) (IM.insertWith L.append cId [L.map (classifyArg cid lW cP) args] cm)
+                    else (,,) (IS.insert cId esc) ext cm
+                } in walk (IS.insert cId called) esc' ext' cm' (pushL args rest)
+                else walk called (IS.insert cId esc) ext cm (pushL args rest);
+              Nothing -> walk called esc ext cm (pushL args rest)
+            };
+            (,) h args -> walk called esc ext cm (case h of { IR.CApp _ _ -> pushL args rest; _ -> push h (pushL args rest) })
+          };
+          _ -> walk called esc ext cm rest
+        }
+      });
+      (,,,) called esc ext cm = walk IS.empty IS.empty IS.empty IM.empty [((,,,) 0 staticWhnf IM.empty termView)];
+      initMap = IM.foldlWithKey (\acc nid ((,,) ar _ _) ->
+        if ar >= 1 && L.not (IS.member nid blockedIds) && L.not (IS.member nid esc) && IS.member nid ext
+        then IM.insert nid (IS.fromList (L.range 0 (ar - 1))) acc else acc) IM.empty workerInfo;
+      holds cur orig = case orig of {
+        ArgKnownWhnf -> True; ArgNotWhnf -> False;
+        ArgFromCaller c k -> case IM.lookup c cur of { Just s -> IS.member k s; Nothing -> False }
+      };
+      step cur = IM.foldlWithKey (\((,) ch acc) nid idxSet -> let {
+          sites = IM.findWithDefault [] nid cm;
+          nextSet = IS.fromList (L.filter (\idx -> L.all (\os -> case L.at idx os of { Just o -> holds cur o; Nothing -> False }) sites) (IS.toList idxSet))
+        } in (,) (ch || IS.size nextSet /= IS.size idxSet) (if IS.null nextSet then acc else IM.insert nid nextSet acc)) ((,) False IM.empty) cur;
+      solve fuel cur = if fuel <= 0 || IM.null cur then cur
+        else case step cur of { (,) True next -> solve (fuel - 1) next; (,) False next -> next }
+    } in (,) called (solve 16 initMap);
 
   buildWorkerSpec :: CF.ConstructorFieldFacts ->
                      Map String ((,) Int Int) -> Map String ((,) Int Int) ->
-                     IntSet -> IntSet -> IntSet -> IntMap SH.ScalarHint ->
+                     IntSet -> IntSet -> IntSet -> IntMap IntSet -> IntMap SH.ScalarHint ->
                      XName -> A.WorkerFunction -> D.WorkerDemand -> WorkerSpec;
-  buildWorkerSpec ctorFacts constructors families lockedIds exportIds internalCalledIds hints name f demand =
+  buildWorkerSpec ctorFacts constructors families lockedIds exportIds internalCalledIds alwaysWhnfMap hints name f demand =
     let {
       nid = IR.xNameId name;
       isPublic = IS.member nid exportIds;
@@ -440,12 +506,28 @@ module Bootstrap.LLVM.WorkerWrapper
       allowUnbox = L.not isPublic || IS.member nid internalCalledIds;
       params = A.parameters f;
       prefixIds = IS.fromList (L.map IR.xNameId (D.wdOrderedPrefix demand));
+      alwaysWhnfIdxs = IM.findWithDefault IS.empty nid alwaysWhnfMap;
       indexedParams = L.zip (L.range 0 (L.length params - 1)) params;
       hasCore = True;
       evalSteps = D.callSiteEvalPlanWithCaptures (A.captures f) params demand;
       body = A.functionBody f;
       boxedParams = L.map (\((,) idx p) -> lowerBoxedParam prefixIds idx p) indexedParams;
-      boxedReps = flattenParamReps boxedParams
+      boxedReps = flattenParamReps boxedParams;
+      hasInternalCall = IS.member nid internalCalledIds;
+      (,) usedIntIds intBodyEligible =
+        if isLocked || L.not hasInternalCall then (,) IS.empty False else analyzeIntBody name body;
+      intIdxSet =
+        if isLocked || L.not hasInternalCall || IS.null usedIntIds
+        then IS.empty
+        else IS.fromList
+          (L.mapMaybe
+             (\((,) idx p) ->
+                let { pid = IR.xNameId p } in
+                if (IS.member pid prefixIds || IS.member idx alwaysWhnfIdxs) &&
+                   SH.canUnboxIntParam hints True pid && IS.member pid usedIntIds
+                then Just idx
+                else Nothing)
+             indexedParams)
     } in
     if isLocked
     then WorkerSpec name isPublic demand boxedParams evalSteps boxedReps ReturnBoxed hasCore
@@ -455,7 +537,17 @@ module Bootstrap.LLVM.WorkerWrapper
          } in WorkerSpec name isPublic demand boxedParams evalSteps boxedReps ret hasCore
          else case D.planPrivateUnbox lockedIds hints name f demand of {
            Nothing ->
-             let {
+             if L.not (IS.null intIdxSet) && intBodyEligible
+             then let {
+               loweredParams =
+                 L.zipWith
+                   (\((,) idx p) ad -> lowerPrivateParam ctorFacts constructors families hints body IS.empty intIdxSet idx p ad)
+                   indexedParams
+                   (D.wdArgs demand);
+               reps = flattenParamReps loweredParams;
+               ret = lowerReturn name (L.length params) True constructors families hints body (D.wdReturn demand)
+             } in WorkerSpec name isPublic demand loweredParams evalSteps reps ret hasCore
+             else let {
                ret = lowerReturn name (L.length params) True constructors families hints body (D.wdReturn demand)
              } in WorkerSpec name isPublic demand boxedParams evalSteps boxedReps ret hasCore;
            Just (D.UnboxPlan argDemands steps doubleIndices retCpr) ->
@@ -463,7 +555,7 @@ module Bootstrap.LLVM.WorkerWrapper
                doubleSet = IS.fromList doubleIndices;
                loweredParams =
                  L.zipWith
-                   (\((,) idx p) ad -> lowerPrivateParam ctorFacts constructors families hints body doubleSet idx p ad)
+                   (\((,) idx p) ad -> lowerPrivateParam ctorFacts constructors families hints body doubleSet intIdxSet idx p ad)
                    indexedParams
                    argDemands;
                reps = flattenParamReps loweredParams;
@@ -501,7 +593,8 @@ module Bootstrap.LLVM.WorkerWrapper
           D.PureValue staticWhnf constructors families directDemands
           ctorFacts strictWrappers refinedHints fs;
       lockedIds = IS.union kernelIds excluded;
-      internalCalledIds = collectInternalCalledIds fs termView;
+      (,) internalCalledIds alwaysWhnfMap =
+        collectCallSiteFacts staticWhnf (IS.union exportIds lockedIds) demands fs termView;
       specs =
         M.mapWithKey
           (\name f ->
@@ -513,7 +606,7 @@ module Bootstrap.LLVM.WorkerWrapper
                    demands
              } in
              buildWorkerSpec ctorFacts constructors families lockedIds exportIds internalCalledIds
-               refinedHints name f demand)
+               alwaysWhnfMap refinedHints name f demand)
           fs
     } in WorkerWrapperPlan specs demands ctorFacts strictWrappers refinedHints;
 
@@ -543,6 +636,7 @@ module Bootstrap.LLVM.WorkerWrapper
       ParamBoxedLazy _ _ -> False;
       ParamBoxedStrict _ _ -> False;
       ParamUnboxedDouble _ _ -> True;
+      ParamUnboxedInt _ _ -> True;
       ParamUnboxedProd _ _ _ _ -> True;
       ParamAbsent _ _ -> True
     };

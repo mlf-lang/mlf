@@ -1559,7 +1559,7 @@ cprResultChecks = do
     ("define private { i64, ptr } @mlf.result.100(" `isInfixOf` irSink)
   let sinkLines = lines irSink
       idxOf needle = findIndex (needle `isInfixOf`) sinkLines
-      firstSideIdx = idxOf "call ptr @mlf.worker.101("
+      firstSideIdx = idxOf "call ptr @mlf.result.101("
       firstResIdx = idxOf "call { i64, ptr } @mlf.result.100("
   check "consumer-side sinking evaluates PSeq side-step strictly BEFORE invokeResult (never hoisted)" True
     (case (firstSideIdx, firstResIdx) of
@@ -1615,7 +1615,7 @@ cprResultChecks = do
     Nothing -> fail "missing production-side PSeq+CLetRec @mlf.result.124"
     Just body -> do
       check "production-side PSeq evaluates first operand in @mlf.result.124" True
-        ("call ptr @mlf.worker.121(" `isInfixOf` body)
+        ("call ptr @mlf.result.121(" `isInfixOf` body)
       check "production-side CLetRec emits hole/fill for non-worker binding in @mlf.result.124" True
         ("@mlf_hole" `isInfixOf` body && "@mlf_fill" `isInfixOf` body)
   -- 16. On-demand @mlf.result.* emission: zero-call worker emits zero dead @mlf.result.* definitions.
@@ -1789,25 +1789,55 @@ directExportWorkerPromotionChecks = do
       check "promoted recursive export has no @mlf.worker.950 definition" False
         ("define private ptr @mlf.worker.950(" `isInfixOf` ir)
       case functionBlock "define ptr @mlf_crate_promo_w_0(" ir of
-        Nothing -> fail "missing promoted worker @mlf_crate_promo_w_0"
-        Just body -> do
-          check "promoted recursive export retains @llvm.sideeffect()" True
+        Nothing -> fail "missing promoted wrapper @mlf_crate_promo_w_0"
+        Just body ->
+          check "promoted recursive Int export wrapper retains @llvm.sideeffect()" True
             ("call void @llvm.sideeffect()" `isInfixOf` body)
-          check "promoted recursive export self-tail-calls @_w_0" True
-            ("musttail call ptr @mlf_crate_promo_w_0(" `isInfixOf` body)
+      case functionBlock "define private ptr @mlf.result.950(" ir of
+        Nothing -> fail "missing unboxed i64 worker @mlf.result.950"
+        Just body ->
+          check "promoted recursive Int export self-tail-calls @mlf.result.950(i64)" True
+            ("musttail call ptr @mlf.result.950(i64 " `isInfixOf` body)
+  -- 1b. Non-WW boxed direct-exported recursive worker emits directly under @_w_0 with self musttail and no trampoline.
+  let recBoxFn = name 955
+      argXs = name 956
+      argTl = name 957
+      recBoxProg =
+        letRecE
+          [ ( recBoxFn,
+              lamE argXs
+                (caseE (IR.CVar argXs)
+                  [ IR.CoreAlt (T.XConstructorPattern "Pair" [T.Nothing, T.Just argTl]) (appE (IR.CVar recBoxFn) (IR.CVar argTl)),
+                    IR.CoreAlt (T.XConstructorPattern "Nil" []) (IR.CCon "Nil")
+                  ])
+            )
+          ]
+          (IR.CVar recBoxFn)
+  case Codegen.generateWorkerProgramWithDirect B.NoStaticBindings "mlf_crate_promo_box" [(0, recBoxFn)] False (\_ -> M.empty) True S.empty cs M.empty recBoxProg of
+    T.Left err -> fail ("directExportWorkerPromotionChecks recBox failed: " ++ H.unpack err)
+    T.Right ((,,,) _ chunks _ _) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "promoted boxed recursive export has no @mlf.worker.955 definition" False
+        ("define private ptr @mlf.worker.955(" `isInfixOf` ir)
+      case functionBlock "define ptr @mlf_crate_promo_box_w_0(" ir of
+        Nothing -> fail "missing promoted worker @mlf_crate_promo_box_w_0"
+        Just body -> do
+          check "promoted boxed recursive export retains @llvm.sideeffect()" True
+            ("call void @llvm.sideeffect()" `isInfixOf` body)
+          check "promoted boxed recursive export self-tail-calls @_w_0" True
+            ("musttail call ptr @mlf_crate_promo_box_w_0(" `isInfixOf` body)
   -- 2. Two exported slots aliased to the same canonical worker emit slot 0 directly and slot 1 as musttail trampoline.
   let fA = name 960
       fB = name 962
-      mkLoop fn p =
+      mkLoop fn p tl =
         lamE p
-          (prim T.PIfThenElse
-            [ prim T.PEqInt [IR.CVar p, intLit 0],
-              intLit 1,
-              appE (IR.CVar fn) (prim T.PSubInt [IR.CVar p, intLit 1])
+          (caseE (IR.CVar p)
+            [ IR.CoreAlt (T.XConstructorPattern "Pair" [T.Nothing, T.Just tl]) (appE (IR.CVar fn) (IR.CVar tl)),
+              IR.CoreAlt (T.XConstructorPattern "Nil" []) (IR.CCon "Nil")
             ])
       aliasProg =
-        letRecE [(fA, mkLoop fA (name 961))]
-          (letRecE [(fB, mkLoop fB (name 963))]
+        letRecE [(fA, mkLoop fA (name 961) (name 964))]
+          (letRecE [(fB, mkLoop fB (name 963) (name 965))]
             (appE (appE (IR.CCon "Pair") (IR.CVar fA)) (IR.CVar fB)))
   case Codegen.generateWorkerProgramWithDirect B.NoStaticBindings "mlf_crate_alias" [(0, fA), (1, fB)] False Codegen.recursiveWorkerAliases True S.empty cs M.empty aliasProg of
     T.Left err -> fail ("directExportWorkerPromotionChecks alias failed: " ++ H.unpack err)
@@ -2239,17 +2269,61 @@ m2CodegenChecks = do
     T.Left err -> fail ("m2CodegenChecks P1 #3 mixed SCC failed: " ++ H.unpack err)
     T.Right (_, chunks) -> do
       let ir = unlines (map H.unpack chunks)
-      check "P1 #3 mixed SCC demotes f out of @mlf.result.1080" False ("define private ptr @mlf.result.1080(" `isInfixOf` ir)
-      case functionBlock "define private ptr @mlf.worker.1080(" ir of
-        Nothing -> fail "P1 #3 missing demoted boxed @mlf.worker.1080"
+      case functionBlock "define private ptr @mlf.result.1080(" ir of
+        Nothing -> fail "P1 #3 missing matching unboxed @mlf.result.1080(i64)"
         Just bodyF ->
-          check "P1 #3 f -> g emits musttail call ptr @mlf.worker.1081" True
-            ("musttail call ptr @mlf.worker.1081(" `isInfixOf` bodyF)
-      case functionBlock "define private ptr @mlf.worker.1081(" ir of
-        Nothing -> fail "P1 #3 missing padded boxed @mlf.worker.1081"
+          check "P1 #3 matched i64 SCC f -> g emits musttail call ptr @mlf.result.1081" True
+            ("musttail call ptr @mlf.result.1081(i64 " `isInfixOf` bodyF)
+      case functionBlock "define private ptr @mlf.result.1081(" ir of
+        Nothing -> fail "P1 #3 missing matching unboxed @mlf.result.1081(i64)"
         Just bodyG ->
-          check "P1 #3 g -> f emits musttail call ptr @mlf.worker.1080" True
-            ("musttail call ptr @mlf.worker.1080(" `isInfixOf` bodyG)
+          check "P1 #3 matched i64 SCC g -> f emits musttail call ptr @mlf.result.1080" True
+            ("musttail call ptr @mlf.result.1080(i64 " `isInfixOf` bodyG)
+  -- 8b. P1 #3 genuinely mixed tail-recursive SCC (`f2 n1 n2 dead <-> g2 n1`, different unboxed arities)
+  --     demotes out of WW so both edges emit O(1)-stack musttail on padded boxed workers.
+  let mutF2 = name 1085
+      mutG2 = name 1086
+      mutA = name 1087
+      mutB = name 1088
+      mutDead2 = name 1089
+      mutC = name 1079
+      mutProgMixed =
+        letRecE
+          [ ( mutF2,
+              lamE mutA
+                (lamE mutB
+                  (lamE mutDead2
+                    (prim T.PIfThenElse
+                      [ prim T.PEqInt [var 1087, intLit 0],
+                        var 1088,
+                        appE (var 1086) (prim T.PSubInt [var 1087, intLit 1])
+                      ])))
+            ),
+            ( mutG2,
+              lamE mutC
+                (prim T.PIfThenElse
+                  [ prim T.PEqInt [var 1079, intLit 0],
+                    intLit 2,
+                    appE (appE (appE (var 1085) (prim T.PSubInt [var 1079, intLit 1])) (var 1079)) (intLit 0)
+                  ])
+            )
+          ]
+          (appE (appE (appE (var 1085) (intLit 100)) (intLit 1)) (intLit 0))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty mutProgMixed of
+    T.Left err -> fail ("m2CodegenChecks P1 #3b mixed SCC failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "P1 #3 mixed SCC demotes f2 out of @mlf.result.1085" False ("define private ptr @mlf.result.1085(" `isInfixOf` ir)
+      case functionBlock "define private ptr @mlf.worker.1085(" ir of
+        Nothing -> fail "P1 #3 missing demoted boxed @mlf.worker.1085"
+        Just bodyF ->
+          check "P1 #3 f2 -> g2 emits musttail call ptr @mlf.worker.1086" True
+            ("musttail call ptr @mlf.worker.1086(" `isInfixOf` bodyF)
+      case functionBlock "define private ptr @mlf.worker.1086(" ir of
+        Nothing -> fail "P1 #3 missing padded boxed @mlf.worker.1086"
+        Just bodyG ->
+          check "P1 #3 g2 -> f2 emits musttail call ptr @mlf.worker.1085" True
+            ("musttail call ptr @mlf.worker.1085(" `isInfixOf` bodyG)
   -- 9. P0 #7: `unboxedDoubles` cache resets across `evaluateCaseTyped` arms and join (zero non-dominating SSA refs).
   let csAB = M.fromList H.v_compareString [("A", (0, 0)), ("B", (1, 0))]
       dblCaseFn = name 1090
@@ -2675,17 +2749,16 @@ m2CodegenChecks = do
     T.Left err -> fail ("m2CodegenChecks Astra R2 P1 #1a mutAliasProg failed: " ++ H.unpack err)
     T.Right (_, chunks) -> do
       let ir = unlines (map H.unpack chunks)
-      check "Astra R2 P1 #1a mutAliasProg demotes f out of @mlf.result.1160" False ("define private ptr @mlf.result.1160(" `isInfixOf` ir)
-      case functionBlock "define private ptr @mlf.worker.1160(" ir of
-        Nothing -> fail "Astra R2 P1 #1a missing @mlf.worker.1160"
+      case functionBlock "define private ptr @mlf.result.1160(" ir of
+        Nothing -> fail "Astra R2 P1 #1a missing @mlf.result.1160(i64)"
         Just bodyF ->
-          check "Astra R2 P1 #1a f -> (let r = g (n-1) in r) emits musttail call ptr @mlf.worker.1161" True
-            ("musttail call ptr @mlf.worker.1161(" `isInfixOf` bodyF)
-      case functionBlock "define private ptr @mlf.worker.1161(" ir of
-        Nothing -> fail "Astra R2 P1 #1a missing padded @mlf.worker.1161"
+          check "Astra R2 P1 #1a f -> (let r = g (n-1) in r) emits musttail call ptr @mlf.result.1161" True
+            ("musttail call ptr @mlf.result.1161(i64 " `isInfixOf` bodyF)
+      case functionBlock "define private ptr @mlf.result.1161(" ir of
+        Nothing -> fail "Astra R2 P1 #1a missing @mlf.result.1161(i64)"
         Just bodyG ->
-          check "Astra R2 P1 #1a g -> f emits musttail call ptr @mlf.worker.1160" True
-            ("musttail call ptr @mlf.worker.1160(" `isInfixOf` bodyG)
+          check "Astra R2 P1 #1a g -> f emits musttail call ptr @mlf.result.1160" True
+            ("musttail call ptr @mlf.result.1160(i64 " `isInfixOf` bodyG)
   -- 17b. Astra R2 pre-review P1 #1b: Mixed-arity mutual tail SCC where `f n dead` calls `g (n - 1)` inside a `JoinRec` body
   -- must pad `g` via `workerTailEdges` so BOTH `f -> g` and `g -> f` emit `musttail`.
   let mutJF = name 1170
@@ -2730,17 +2803,16 @@ m2CodegenChecks = do
     T.Left err -> fail ("m2CodegenChecks Astra R2 P1 #1b mutJoinProg failed: " ++ H.unpack err)
     T.Right (_, chunks) -> do
       let ir = unlines (map H.unpack chunks)
-      check "Astra R2 P1 #1b mutJoinProg demotes f out of @mlf.result.1170" False ("define private ptr @mlf.result.1170(" `isInfixOf` ir)
-      case functionBlock "define private ptr @mlf.worker.1170(" ir of
-        Nothing -> fail "Astra R2 P1 #1b missing @mlf.worker.1170"
+      case functionBlock "define private ptr @mlf.result.1170(" ir of
+        Nothing -> fail "Astra R2 P1 #1b missing @mlf.result.1170(i64)"
         Just bodyF ->
-          check "Astra R2 P1 #1b f (JoinRec) -> g emits musttail call ptr @mlf.worker.1171" True
-            ("musttail call ptr @mlf.worker.1171(" `isInfixOf` bodyF)
-      case functionBlock "define private ptr @mlf.worker.1171(" ir of
-        Nothing -> fail "Astra R2 P1 #1b missing padded @mlf.worker.1171"
+          check "Astra R2 P1 #1b f (JoinRec) -> g emits musttail call ptr @mlf.result.1171" True
+            ("musttail call ptr @mlf.result.1171(i64 " `isInfixOf` bodyF)
+      case functionBlock "define private ptr @mlf.result.1171(" ir of
+        Nothing -> fail "Astra R2 P1 #1b missing @mlf.result.1171(i64)"
         Just bodyG ->
-          check "Astra R2 P1 #1b g -> f emits musttail call ptr @mlf.worker.1170" True
-            ("musttail call ptr @mlf.worker.1170(" `isInfixOf` bodyG)
+          check "Astra R2 P1 #1b g -> f emits musttail call ptr @mlf.result.1170" True
+            ("musttail call ptr @mlf.result.1170(i64 " `isInfixOf` bodyG)
 
 -- Wave 4B-1 unified executeSTCore: stToIO action with local JoinPure loop/recursion
 -- executes directly inside @mlf.st.io.* via executeSTVal/executeSTCoreCont (preserving
@@ -4004,7 +4076,10 @@ wave4cChecks = do
          in unlines (go ls)
       extractWorker nId txt =
         let ww = extractFn ("define private ptr @mlf.worker.$w." ++ show nId ++ "(") txt
-         in if null ww then extractFn ("define private ptr @mlf.worker." ++ show nId ++ "(") txt else ww
+            res = extractFn ("define private ptr @mlf.result." ++ show nId ++ "(") txt
+         in if not (null ww)
+              then ww
+              else if not (null res) then res else extractFn ("define private ptr @mlf.worker." ++ show nId ++ "(") txt
       hasThunk txt =
         "@mlf.thunk.inline" `isInfixOf` txt || "@mlf_thunk" `isInfixOf` txt
       hasZeroArgJoin term =
@@ -4058,7 +4133,7 @@ wave4cChecks = do
           mainWorker = extractFn "define private ptr @mlf.worker.4402(" ir
       check "Wave 4C-1 emits @mlf.worker.4402" True (not (null mainWorker))
       check "Wave 4C-1 eliminates blocked-order thunk for lBind" False (hasThunk mainWorker)
-      check "Wave 4C-1 directly calls @mlf.worker.4400" True ("@mlf.worker.4400(" `isInfixOf` mainWorker)
+      check "Wave 4C-1 directly calls @mlf.result.4400" True ("@mlf.result.4400(" `isInfixOf` mainWorker)
 
   -- 1b. Wave 4C-1 Astra D5 Guardrail: CGSlot (recursive hole) in demand prefix
   --     forces slot cleanly, stores canonical WHNF back to slot, and directly calls fHelp for yBind.
@@ -4117,7 +4192,7 @@ wave4cChecks = do
                                       | argReg == vReg ->
                                           let afterStore = dropWhile (\l -> parseSlotStore l /= Just (fReg, slotPtr)) rest2
                                            in case afterStore of
-                                                (_ : rest3) -> any ("@mlf.worker.4400(" `isInfixOf`) rest3
+                                                (_ : rest3) -> any (\l -> "@mlf.worker.4400(" `isInfixOf` l || "@mlf.result.4400(" `isInfixOf` l) rest3
                                                 [] -> False
                                     _ -> False
                                 [] -> False
@@ -4148,7 +4223,7 @@ wave4cChecks = do
       let ir = unlines (map H.unpack chunks)
           errWorker = extractWorker (4417 :: Int) ir
       check "Wave 4C-1 first-error order suspends bErr behind error A barrier" True
-        (hasThunk errWorker && "@mlf_prim1(i64 55," `isInfixOf` errWorker && not ("@mlf_quot_int(" `isInfixOf` errWorker))
+        (hasThunk errWorker && "@mlf_prim1(i64 55," `isInfixOf` errWorker && not ("@mlf_quot_int(" `isInfixOf` errWorker) && not ("sdiv " `isInfixOf` errWorker))
 
   -- 2. Wave 4C-2a: 0-arg pure tail-let contification lifts multi-branch tail let
   --    to `CJoin JoinPure j []` with CoreLint pass, zero empty PHI, and zero thunk.
@@ -4524,8 +4599,145 @@ wave4cChecks = do
     (Just [True])
     (lookupBox (Fields.infer boxArities M.empty (mkDeepLams (32768 :: Int))))
 
+wave5c2Checks :: IO ()
+wave5c2Checks = do
+  let pairCs = M.fromList H.v_compareString [(H.literal "Pair", (0, 2)), (H.literal "Box", (1, 1))]
+      pairFam = M.fromList H.v_compareString [(H.literal "Pair", (0, 1)), (H.literal "Box", (1, 1))]
+      lamI n b = IR.CLam n IR.RepInt b
+      lamP n b = IR.CLam n IR.RepPtr b
+      letI n r b = IR.CLet n IR.RepInt r b
+      letP n r b = IR.CLet n IR.RepPtr r b
+      ifE c y n = prim T.PIfThenElse [c, y, n]
+      seqE a b = prim T.PSeq [a, b]
+      appsE = foldl IR.CApp
+      emitIr facts prog =
+        case Codegen.generatePreparedProgramWithStaticFamiliesFacts facts B.NoStaticBindings pairFam True S.empty pairCs M.empty prog of
+          T.Left err -> fail ("Wave 5C-2 codegen failed: " ++ H.unpack err)
+          T.Right (_, chunks) -> pure (unlines (map H.unpack chunks))
+      fnBlocks txt =
+        let go [] = []
+            go (l : ls)
+              | "define " `isPrefixOf` l =
+                  let (body, rest) = break (== "}") ls
+                   in unlines (l : body ++ ["}"]) : go (drop 1 rest)
+              | otherwise = go ls
+         in go (lines txt)
+      findDef prefix ir = find (prefix `isPrefixOf`) (fnBlocks ir)
+
+  -- 1. Fingerprint-style loop: i, size HeadStrict + ha, hb alwaysWhnf via caller seq -> all 4 unboxed i64, 0 @mlf_add_int/@mlf_prim2!
+  let fpLoop = name 75000
+      fpTxt = name 75001
+      fpI = name 75002
+      fpSize = name 75003
+      fpHa = name 75004
+      fpHb = name 75005
+      fpX0 = name 75006
+      fpNextI = name 75007
+      fpRawA = name 75008
+      fpNextA = name 75009
+      fpNextB = name 75010
+      fpWrap = name 75011
+      fpW0 = name 75012
+      fpW1 = name 75013
+      fpW2 = name 75014
+      fpW3 = name 75015
+      fpW4 = name 75016
+      fpLoopBody =
+        ifE (prim T.PLtInt [prim T.PSubInt [IR.CVar fpSize, IR.CVar fpI], intLit 1])
+          (appsE (IR.CCon (H.literal "Pair")) [IR.CVar fpHa, IR.CVar fpHb])
+          (letI fpX0 (prim T.PStringCodeAt [IR.CVar fpTxt, IR.CVar fpI]) $
+            seqE (IR.CVar fpX0) $
+            letI fpNextI (prim T.PAddInt [IR.CVar fpI, intLit 1]) $
+            letI fpRawA (prim T.PAddInt [prim T.PMulInt [IR.CVar fpHa, intLit 65599], IR.CVar fpX0]) $
+            letI fpNextA (prim T.PAddInt [prim T.PUnsignedShiftRInt [IR.CVar fpRawA, intLit 31], prim T.PAndInt [IR.CVar fpRawA, intLit 2147483647]]) $
+            letI fpNextB (prim T.PXorInt [IR.CVar fpHb, IR.CVar fpX0]) $
+            seqE (IR.CVar fpNextI) $ seqE (IR.CVar fpRawA) $ seqE (IR.CVar fpNextA) $ seqE (IR.CVar fpNextB) $
+              appsE (IR.CVar fpLoop) [IR.CVar fpTxt, IR.CVar fpNextI, IR.CVar fpSize, IR.CVar fpNextA, IR.CVar fpNextB])
+      fpProg =
+        IR.CLetRec
+          [ (fpLoop, IR.RepPtr, lamP fpTxt (lamI fpI (lamI fpSize (lamI fpHa (lamI fpHb fpLoopBody))))) ]
+          (letP fpWrap
+            (lamP fpW0 (lamI fpW1 (lamI fpW2 (lamI fpW3 (lamI fpW4
+              (seqE (IR.CVar fpW1) (seqE (IR.CVar fpW2) (seqE (IR.CVar fpW3) (seqE (IR.CVar fpW4)
+                (appsE (IR.CVar fpLoop) [IR.CVar fpW0, IR.CVar fpW1, IR.CVar fpW2, IR.CVar fpW3, IR.CVar fpW4]))))))))))
+            (caseE (appsE (IR.CVar fpWrap) [IR.CString (H.literal "abc"), intLit 0, intLit 3, intLit 0, intLit 1])
+              [IR.CoreAlt (T.XConstructorPattern (H.literal "Pair") [T.Just (name 75017), T.Nothing]) (IR.CVar (name 75017))]))
+      fpHints = SH.inferErasedHints pairCs pairFam IM.empty fpProg
+  fpIr <- emitIr (WW.CodegenFacts CF.emptyFacts IM.empty fpHints) fpProg
+  case findDef "define private { ptr, ptr } @mlf.result.75000(" fpIr of
+    Nothing -> fail ("Wave 5C-2 expected CPR @mlf.result.75000, got:\n" ++ take 600 fpIr)
+    Just fnIr -> do
+      check "Wave 5C-2 fpLoop unboxes all 4 Int params (i, size, ha, hb) to i64" True
+        ("define private { ptr, ptr } @mlf.result.75000(ptr %p0, i64 %i1, i64 %i2, i64 %i3, i64 %i4)" `isPrefixOf` fnIr)
+      check "Wave 5C-2 fpLoop emits pure musttail call { ptr, ptr } @mlf.result.75000" True
+        ("musttail call { ptr, ptr } @mlf.result.75000(" `isInfixOf` fnIr)
+      check "Wave 5C-2 fpLoop has 0 @mlf_add_int calls" False ("@mlf_add_int" `isInfixOf` fnIr)
+      check "Wave 5C-2 fpLoop has 0 @mlf_sub_int calls" False ("@mlf_sub_int" `isInfixOf` fnIr)
+      check "Wave 5C-2 fpLoop has 0 @mlf_prim2 calls" False ("@mlf_prim2" `isInfixOf` fnIr)
+      check "Wave 5C-2 fpLoop uses lossless @mlf.box.int64 when escaping into Pair" True
+        ("call ptr @mlf.box.int64(" `isInfixOf` fnIr)
+  check "Wave 5C-2 module emits lossless @mlf.box.int64 slow-path boundary helper" True
+    ("define private ptr @mlf.box.int64(i64 %x)" `isInfixOf` fpIr && "-9223372036854775807" `isInfixOf` fpIr)
+
+  -- 2. Polymorphic / pass-through / lazy-caller negative controls MUST NOT unbox!
+  let polyFn = name 75100; polyX = name 75101
+      passFn = name 75110; passX = name 75111
+      lazyFn = name 75120; lazyA = name 75121; lazyB = name 75122
+      negProg =
+        letP polyFn (lamP polyX (seqE (IR.CVar polyX) (IR.CVar polyX))) $
+        letP passFn (lamI passX (seqE (IR.CVar passX) (appE (IR.CCon (H.literal "Box")) (IR.CVar passX)))) $
+        letP lazyFn (lamI lazyA (lamI lazyB (ifE (prim T.PEqInt [IR.CVar lazyA, intLit 0]) (intLit 0) (prim T.PAddInt [IR.CVar lazyB, intLit 1])))) $
+          appsE (IR.CCon (H.literal "Pair"))
+            [ appE (IR.CVar polyFn) (appE (IR.CVar passFn) (intLit 7)),
+              appsE (IR.CVar lazyFn) [intLit 0, prim T.PQuotInt [intLit 1, intLit 0]]
+            ]
+      negHints = SH.inferErasedHints pairCs pairFam IM.empty negProg
+  negIr <- emitIr (WW.CodegenFacts CF.emptyFacts IM.empty negHints) negProg
+  check "Wave 5C-2 neg-ctrl: polymorphic strict id NEVER unboxes" Nothing (findDef "define private ptr @mlf.result.75100(" negIr)
+  check "Wave 5C-2 neg-ctrl: pass-through Int->Box NEVER unboxes" Nothing (findDef "define private ptr @mlf.result.75110(" negIr)
+  case findDef "define private ptr @mlf.result.75120(" negIr of
+    Nothing -> fail "Wave 5C-2 expected @mlf.result.75120 with lazyA unboxed and lazyB boxed"
+    Just fnIr ->
+      check "Wave 5C-2 neg-ctrl: lazyB called with non-WHNF thunk stays boxed ptr %p1" True
+        ("define private ptr @mlf.result.75120(i64 %i0, ptr %p1)" `isPrefixOf` fnIr)
+
+  -- 3. UB-free div/rem and shift guardrails in unboxed i64 path (variable div, minBound/-1, variable shift, neg shift vs safe const).
+  let guardFn = name 75200; gX = name 75201; gY = name 75202; gD = name 75203; gK = name 75204
+      guardProg =
+        letP guardFn
+          (lamI gX (lamI gY (lamI gD (lamI gK
+            (prim T.PAddInt
+              [ prim T.PQuotInt [IR.CVar gX, IR.CVar gY],
+                prim T.PAddInt
+                  [ prim T.PRemInt [IR.CVar gX, intLit 2147483647],
+                    prim T.PAddInt
+                      [ prim T.PShiftLInt [IR.CVar gD, IR.CVar gK],
+                        prim T.PAddInt
+                          [ prim T.PUnsignedShiftRInt [IR.CVar gD, intLit 31],
+                            prim T.PShiftLInt [IR.CVar gX, intLit (-1)]
+                          ]
+                      ]
+                  ]
+              ])))))
+          (appsE (IR.CVar guardFn) [intLit 10, intLit 2, intLit 100, intLit 3])
+      guardHints = SH.inferErasedHints pairCs pairFam IM.empty guardProg
+  guardIr <- emitIr (WW.CodegenFacts CF.emptyFacts IM.empty guardHints) guardProg
+  case findDef "define private ptr @mlf.result.75200(" guardIr of
+    Nothing -> fail "Wave 5C-2 expected @mlf.result.75200 for guardrails"
+    Just fnIr -> do
+      check "Wave 5C-2 guard: variable quotInt checks minBound (-9223372036854775808)" True
+        ("-9223372036854775808" `isInfixOf` fnIr)
+      check "Wave 5C-2 guard: safe const remInt 2147483647 emits direct srem i64" True
+        ("srem i64 " `isInfixOf` fnIr && ", 2147483647" `isInfixOf` fnIr)
+      check "Wave 5C-2 guard: variable shiftLInt checks icmp ult i64 ..., 64" True
+        ("icmp ult i64 " `isInfixOf` fnIr && ", 64" `isInfixOf` fnIr)
+      check "Wave 5C-2 guard: safe const unsignedShiftRInt 31 emits direct lshr i64 ..., 31" True
+        ("lshr i64 " `isInfixOf` fnIr && ", 31" `isInfixOf` fnIr)
+      check "Wave 5C-2 guard: negative const shiftLInt (-1) routes to @mlf_prim2 (never shl ..., -1 UB)" True
+        ("@mlf_prim2(i64 110," `isInfixOf` fnIr && not (", -1\n" `isInfixOf` fnIr && "shl i64 " `isInfixOf` fnIr && "shl i64 %i0, -1" `isInfixOf` fnIr))
+
 run :: IO ()
-run = wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = wave5c2Checks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

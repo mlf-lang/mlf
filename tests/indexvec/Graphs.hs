@@ -2954,7 +2954,7 @@ checkedFallthroughSharingChecks = do
       T.Right ((,,,) _ chunks _ _) ->
         let ir = unlines (map H.unpack chunks)
          in check ("P1-1 (" ++ tag ++ ") preserves musttail on recursive worker with local JoinRec arg") True
-              ("musttail call ptr @mlf.worker.930(" `isInfixOf` ir)
+              ("musttail call ptr @mlf.result.930(i64 " `isInfixOf` ir)
   -- P1 #5: CoreTailWW (ParamAbsent ReturnBoxed) and ReturnDouble preserve self musttail when a tail-call arg contains JoinRec.
   let p15BoxedProg =
         IR.CLetRec

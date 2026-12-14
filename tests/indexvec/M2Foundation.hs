@@ -1206,8 +1206,8 @@ m25bTypedRepAndPolymorphicSoundnessChecks = do
     34 (IM.size nestedForcedHints)
   check "M2.5b v5 P1 horizontal RepPtr chain N=4096 exprHint returns Nothing in O(1) stack"
     "Nothing" (showHint (SH.exprHint M.empty M.empty (IM.singleton 996 SH.HintInt) horizChainL))
-  check "M2.5b v5 P1 horizontal RepPtr chain N=4096 inferErasedHints infers only z in O(1) stack"
-    1 (IM.size horizHints)
+  check "M2.5b v5 P1 horizontal RepPtr chain N=4096 inferErasedHints infers only z and PAddInt operand r in O(1) stack"
+    2 (IM.size horizHints)
 
 isInfixOf :: String -> String -> Bool
 isInfixOf needle haystack
