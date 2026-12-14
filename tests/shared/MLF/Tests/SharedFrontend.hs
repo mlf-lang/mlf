@@ -3379,8 +3379,8 @@ module MLF.Tests.SharedFrontend where {
     -- Cross-crate sealed .mlfci round-trip for deriving Eq (zero MLFCI-5 change)
     let {
       parseMod name text = P.parseModule (name ++ ".emlf") (mlfHeader ++ text);
-      producerMod = "module Palette where { data Color = Red | Green deriving Eq }";
-      clientMod = "module Main where { import Palette (Color(..)); main = if Red == Red && Red /= Green then 42 else 0 }"
+      producerMod = "module Palette where { data Color = Red | Green | Blue deriving (Eq, Ord, Show) }";
+      clientMod = "module Main where { import Palette (Color(..)); main = if Red == Red && Red /= Green && compare Red Blue == LT && compare Green Red == GT && eqString (textFromChars (show Blue)) \"Blue\" then 42 else 0 }"
     };
     paletteMod <- recursiveRight "parse deriving Eq producer" (parseMod "Palette" producerMod);
     builtin <- recursiveRight "builtin dependency for deriving Eq" Artifact.builtinPrelude;
@@ -3402,14 +3402,20 @@ module MLF.Tests.SharedFrontend where {
     groundLocalInt "cross-crate deriving Eq evaluation" linkedDerived 42;
     check "deriving negative parse cases"
       (all (\s -> isLeft (mlfParse s))
-         ["data T = T deriving Ord\n1",
-          "data T = T deriving Show\n1",
-          "data T = T deriving (Eq, Ord)\n1",
-          "data T = T deriving Unknown\n1",
+         ["data T = T deriving Unknown\n1",
           "data T = T deriving (Eq, Eq)\n1",
+          "data T = T deriving (Ord, Ord)\n1",
+          "data T = T deriving (Show, Show)\n1",
+          "data T = T deriving (Eq, Ord, MLF.Primitive.Ord)\n1",
           "data Fn = Fn (Int -> Int) deriving Eq\n1",
+          "data Fn = Fn (Int -> Int) deriving Ord\n1",
+          "data Fn = Fn (Int -> Int) deriving Show\n1",
           "data Poly = Poly (forall a. a -> a) deriving Eq\n1",
-          "data Wrap (f :: * -> *) a = Wrap (f a) deriving Eq\n1"]);
+          "data Poly = Poly (forall a. a -> a) deriving Ord\n1",
+          "data Poly = Poly (forall a. a -> a) deriving Show\n1",
+          "data Wrap (f :: * -> *) a = Wrap (f a) deriving Eq\n1",
+          "data Wrap (f :: * -> *) a = Wrap (f a) deriving Ord\n1",
+          "data Wrap (f :: * -> *) a = Wrap (f a) deriving Show\n1"]);
     missingFieldEq <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
       (mlfHeader ++ "import MLF.Primitive\ndata NoEq = NoEq\ndata Box = Box NoEq deriving Eq\nBox NoEq == Box NoEq");
     check "deriving Eq with non-Eq field fails Resolution"
@@ -3417,16 +3423,380 @@ module MLF.Tests.SharedFrontend where {
          Left (CompileError Resolution _) -> True;
          _ -> False
        });
+    missingOrdSuperclass <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata OnlyOrd = OnlyOrd deriving Ord\ncompare OnlyOrd OnlyOrd");
+    check "deriving Ord without Eq superclass fails"
+      (isLeft missingOrdSuperclass);
+    missingFieldShow <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata NoShow = NoShow\ndata Box = Box NoShow deriving Show\nshow (Box NoShow)");
+    check "deriving Show with non-Show field fails Resolution"
+      (case missingFieldShow of {
+         Left (CompileError Resolution _) -> True;
+         _ -> False
+       });
     duplicateDerivedEq <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
       (mlfHeader ++ "import MLF.Primitive\ndata T = T deriving Eq\ninstance Eq T where { (==) _ _ = True }\nT == T");
     check "duplicate manual and derived Eq instance is rejected"
       (isLeft duplicateDerivedEq);
-    check "shared rejects deriving and legacy does not synthesize derived instances"
-      (reject "data T = T deriving Eq\nmain = 1" &&
+    check "shared accepts deriving (Eq, Ord, Show) and legacy does not synthesize derived instances"
+      (accept "data T = T deriving (Eq, Ord, Show)\nmain = if T == T && compare T T == EQ then show T else []" &&
        case P.parseModule "Legacy.emlf" "data T = T deriving Eq\nmain = 1" of {
          Right (SourceModule _ _ _ _ _ _ [] _ _ LegacyEmlfV1 _) -> True;
          _ -> False
        });
+    -- 2b. Builtin Ordering / Ord / Show & deriving (Ord, Show) semantics and hygiene
+    mlfInt
+      ("data Color = Red | Green | Blue | Yellow deriving (Eq, Ord, Show)\n" ++
+       "data Tree a = Leaf | Node (Tree a) a (Tree a) deriving (Eq, Ord, Show)\n" ++
+       "data Point a = Point { px :: a, py :: a } deriving (Eq, Ord, Show)\n" ++
+       "newtype Box a = Box { unBox :: a } deriving (Eq, Ord, Show)\n" ++
+       "data Phantom a = Phantom deriving (Eq, Ord, Show)\n" ++
+       "data Wrap a = Wrap (Phantom a) deriving (Eq, Ord, Show)\n" ++
+       "newtype NWrap a = NWrap (Phantom a) deriving (Eq, Ord, Show)\n" ++
+       "data Needs a = Needs [a] deriving (Eq, Ord, Show)\n" ++
+       "data ShowWrap a = ShowWrap a deriving (Eq, Ord, Show)\n" ++
+       "data DBox = DBox Double deriving (Eq, Ord, Show)\n" ++
+       "data NoInst = NoInst\n" ++
+       "data RevInt = RevInt Int deriving (Eq, Show)\n" ++
+       "instance Ord RevInt where { compare (RevInt a) (RevInt b) = compare b a }\n" ++
+       "data ByShow = ByShow Int\n" ++
+       "instance Show ByShow where { show (ByShow n) = textToChars (\"ByShow#\" ++ showInt n) }\n" ++
+       "max a b = if a < b then b else a\n" ++
+       "wrapNoInst :: Wrap NoInst\n" ++
+       "wrapNoInst = Wrap Phantom\n" ++
+       "nwrapNoInst :: NWrap NoInst\n" ++
+       "nwrapNoInst = NWrap Phantom\n" ++
+       "ok = compare (1 :: Int) 2 == LT && compare (\"a\" :: String) \"b\" == LT && " ++
+       "  compare False True == LT && compare ([1, 2] :: [Int]) [1, 3] == LT && " ++
+       "  compare ((1 :: Int), (\"a\" :: String)) (1, \"b\") == LT && max 3 1 == 3 && 1 < 2 && " ++
+       "  compare Red Yellow == LT && compare Yellow Blue == GT && compare Red Green == LT && " ++
+       "  compare (Node Leaf (1 :: Int) Leaf) (Node Leaf 2 Leaf) == LT && " ++
+       "  compare (Phantom :: Phantom NoInst) Phantom == EQ && " ++
+       "  compare wrapNoInst wrapNoInst == EQ && wrapNoInst == wrapNoInst && " ++
+       "  eqString (textFromChars (show wrapNoInst)) \"Wrap Phantom\" && " ++
+       "  compare nwrapNoInst nwrapNoInst == EQ && eqString (textFromChars (show nwrapNoInst)) \"NWrap Phantom\" && " ++
+       "  eqString (textFromChars (show (Needs [1 :: Int, 2]))) \"Needs [1,2]\" && " ++
+       "  compare (RevInt 1) (RevInt 2) == GT && compare (RevInt 2) (RevInt 1) == LT && " ++
+       "  eqString (textFromChars (show (ShowWrap (negate (5 :: Int))))) \"ShowWrap (-5)\" && " ++
+       "  eqString (textFromChars (show (1.5 :: Double))) \"1.5\" && " ++
+       "  eqString (textFromChars (show (0.01 :: Double))) \"1.0e-2\" && " ++
+       "  eqString (textFromChars (show (0.1 :: Double))) \"0.1\" && " ++
+       "  eqString (textFromChars (show (10000000.0 :: Double))) \"1.0e7\" && " ++
+       "  eqString (textFromChars (show (doubleFromBits 1))) \"5.0e-324\" && " ++
+       "  eqString (textFromChars (show (divDouble 1.0 3.0))) \"0.3333333333333333\" && " ++
+       "  eqString (textFromChars (show (divDouble 1.0 10000000000000000.0))) \"1.0e-16\" && " ++
+       "  eqString (textFromChars (show (DBox (doubleFromBits 1)))) \"DBox 5.0e-324\" && " ++
+       "  eqString (textFromChars (show (DBox (subDouble 0.0 0.01)))) \"DBox (-1.0e-2)\" && " ++
+       "  eqString (textFromChars (show (\"hi\\n\" :: String))) \"\\\"hi\\\\n\\\"\" && " ++
+       "  eqString (textFromChars (show (Node Leaf (negate (5 :: Int)) Leaf))) \"Node Leaf (-5) Leaf\" && " ++
+       "  eqString (textFromChars (show (ShowWrap (Point (1 :: Int) 2)))) \"ShowWrap (Point {px = 1, py = 2})\" && " ++
+       "  eqString (textFromChars (show (Point (Node Leaf (negate (1 :: Int)) Leaf) Leaf))) \"Point {px = Node Leaf (-1) Leaf, py = Leaf}\" && " ++
+       "  eqString (textFromChars (show (Box (negate (7 :: Int))))) \"Box {unBox = -7}\" && " ++
+       "  eqString (textFromChars (show [ByShow 1, ByShow 2])) \"[ByShow#1,ByShow#2]\"\n" ++
+       "if ok then 42 else 0")
+      42;
+    hidingOrdShow <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++
+       "import MLF.Primitive hiding (Ordering(..), Char, compare, show)\n" ++
+       "import qualified MLF.Primitive as P\n" ++
+       "data Dir = North | South | East deriving (Eq, Ord, Show)\n" ++
+       "if P.compare North East == P.LT && eqString (textFromChars (P.show South)) \"South\" then 42 else 0");
+    case hidingOrdShow of {
+      Left err -> check ("hiding Ordering/Char/Ord/Show methods deriving hygiene: " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "hiding Ordering/Char/Ord/Show methods deriving hygiene" (C.compiledTerm compiled) 42
+    };
+    noPreludeOrdShow <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++
+       "import MLF.Primitive (Int, Bool, String, textFromChars, eqString)\n" ++
+       "import qualified MLF.Primitive as P\n" ++
+       "data Flag = On | Off | Mid deriving (Eq, Ord, Show)\n" ++
+       "if (P.&&) ((P.&&) ((P.==) (P.compare On Mid) P.LT) ((P.==) (P.compare Mid Off) P.GT)) (eqString (textFromChars (P.show Mid)) \"Mid\") then 42 else 0");
+    case noPreludeOrdShow of {
+      Left err -> check ("NoImplicitPrelude deriving (Eq, Ord, Show) without Char: " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "NoImplicitPrelude deriving (Eq, Ord, Show) without Char" (C.compiledTerm compiled) 42
+    };
+    standaloneOrdShow <- C.compileWithPrelude ImplicitPrelude "StandaloneOrdShow.emlf"
+      (mlfHeader ++
+       "data MyOrd = LT | EQ | GT\n" ++
+       "data Dir = N | S | E | W deriving (Eq, Ord, Show)\n" ++
+       "data ShowWrap a = ShowWrap a deriving (Eq, Ord, Show)\n" ++
+       "data Phantom a = Phantom deriving (Eq, Ord, Show)\n" ++
+       "data Wrap a = Wrap (Phantom a) deriving (Eq, Ord, Show)\n" ++
+       "data NoInst = NoInst\n" ++
+       "w :: Wrap NoInst\n" ++
+       "w = Wrap Phantom\n" ++
+       "nan = divDouble 0.0 0.0\n" ++
+       "inf = divDouble 1.0 0.0\n" ++
+       "ninf = subDouble 0.0 inf\n" ++
+       "nzero = mulDouble (subDouble 0.0 1.0) 0.0\n" ++
+       "s1 = [charFromCode 14, charFromCode 72]\n" ++
+       "s2 = [charFromCode 128, charFromCode 48]\n" ++
+       "ok = eqString (textFromChars (show (compare N W))) \"LT\" && " ++
+       "  eqString (textFromChars (show (compare W S))) \"GT\" && " ++
+       "  eqString (textFromChars (show (compare nan 1.0))) \"GT\" && " ++
+       "  eqString (textFromChars (show (compare nzero 0.0))) \"EQ\" && " ++
+       "  eqString (textFromChars (show E)) \"E\" && " ++
+       "  eqString (textFromChars (show w)) \"Wrap Phantom\" && " ++
+       "  eqString (textFromChars (show (compare w w))) \"EQ\" && " ++
+       "  eqString (textFromChars (show (ShowWrap nan))) \"ShowWrap NaN\" && " ++
+       "  eqString (textFromChars (show (ShowWrap ninf))) \"ShowWrap (-Infinity)\" && " ++
+       "  eqString (textFromChars (show (ShowWrap nzero))) \"ShowWrap (-0.0)\" && " ++
+       "  eqString (textFromChars (show (doubleFromBits 1))) \"5.0e-324\" && " ++
+       "  eqString (textFromChars (show inf)) \"Infinity\" && " ++
+       "  eqString (textFromChars (show s1)) \"\\\"\\\\SO\\\\&H\\\"\" && " ++
+       "  eqString (textFromChars (show s2)) \"\\\"\\\\128\\\\&0\\\"\"\n" ++
+       "if ok then 42 else 0");
+    case standaloneOrdShow of {
+      Left err -> check ("standalone deriving (Eq, Ord, Show) hygiene & Double/Char edges: " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "standalone deriving (Eq, Ord, Show) hygiene & Double/Char edges" (C.compiledTerm compiled) 42
+    };
+    emptyOrdRejected <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata T = T deriving Eq\ninstance Ord T where {}\ncompare T T");
+    check "empty Ord instance is rejected" (isLeft emptyOrdRejected);
+    emptyShowRejected <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata T = T\ninstance Show T where {}\nshow T");
+    check "empty Show instance is rejected" (isLeft emptyShowRejected);
+    let {
+      sharedPrologue =
+        "-- mlf:syntax shared-haskell-v1\n" ++
+        "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n" ++
+        "             KindSignatures, FlexibleContexts, FlexibleInstances,\n" ++
+        "             MultiParamTypeClasses, OverloadedStrings #-}\n"
+    };
+    showsPrecCallRejected <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "SharedShowsPrec.hs"
+      (sharedPrologue ++ "module Main where {\n  import MLF.Primitive;\n  render :: Int -> Bool -> [Char];\n  render d x = showsPrec d x [];\n  main = render 7 True\n}\n");
+    check "shared hides showsPrec to prevent Int64 vs Prelude.Int divergence"
+      (case showsPrecCallRejected of { Left (CompileError ModuleResolution _) -> True; _ -> False });
+    showsPrecInstanceRejected <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "SharedShowsPrecInst.hs"
+      (sharedPrologue ++ "module Main where {\n  import MLF.Primitive;\n  data T = T;\n  instance Show T where { showsPrec d x s = s };\n  main = show T\n}\n");
+    check "shared rejects manual showsPrec instance method"
+      (case showsPrecInstanceRejected of { Left (CompileError ModuleResolution _) -> True; _ -> False });
+    mlfShowsPrecInstRejected <- C.compileModulesWithPrelude ImplicitPrelude M.empty "MlfShowsPrecInst.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata T = T\ninstance Show T where { showsPrec d x s = s }\nshow T");
+    check "mlf-haskell-v1 rejects manual showsPrec instance method"
+      (case mlfShowsPrecInstRejected of { Left (CompileError ModuleResolution _) -> True; _ -> False });
+    needsNoInstShowRejected <- C.compileModulesWithPrelude ImplicitPrelude M.empty "NeedsNoInstShow.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata NoInst = NoInst\ndata Needs a = Needs [a] deriving (Eq, Ord, Show)\nshow (Needs [NoInst])");
+    check "derived Show on Needs [a] still requires element Show dictionary"
+      (case needsNoInstShowRejected of { Left err -> recursiveContains "no instance or given constraint" (C.prettyError err); _ -> False });
+    needsNoInstOrdRejected <- C.compileModulesWithPrelude ImplicitPrelude M.empty "NeedsNoInstOrd.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata NoInst = NoInst\ndata Needs a = Needs [a] deriving (Eq, Ord, Show)\ncompare (Needs [NoInst]) (Needs [NoInst])");
+    check "derived Ord on Needs [a] still requires element Ord dictionary"
+      (case needsNoInstOrdRejected of { Left err -> recursiveContains "no instance or given constraint" (C.prettyError err); _ -> False });
+    sharedQualifiedDeriving <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "SharedQualDerive.hs"
+      (sharedPrologue ++ "module Main where {\n  import qualified MLF.Primitive as P;\n  data Q = Q deriving (P.Eq, P.Ord, P.Show);\n  main = P.show Q\n}\n");
+    check "shared accepts qualified deriving (P.Eq, P.Ord, P.Show)" (isRight sharedQualifiedDeriving);
+    sharedUnqualifiedHiddenDeriving <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "SharedHiddenDerive.hs"
+      (sharedPrologue ++ "module Main where {\n  import qualified MLF.Primitive as P;\n  data Q = Q deriving Show;\n  main = P.show Q\n}\n");
+    check "shared rejects unqualified deriving Show when Show is not in scope"
+      (case sharedUnqualifiedHiddenDeriving of { Left (CompileError ModuleResolution _) -> True; _ -> False });
+    doubleTieModule <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "DoubleTies.hs"
+      (sharedPrologue ++
+       "module Main where {\n" ++
+       "  import MLF.Primitive;\n" ++
+       "  data DBox = DBox Double deriving (Eq, Ord, Show);\n" ++
+       "  d1 = doubleFromBits 4950912855330343670;\n" ++
+       "  d2 = doubleFromBits 4850873199050653698;\n" ++
+       "  d3 = doubleFromBits 4850873199050653704;\n" ++
+       "  ok = eqString (textFromChars (show d1)) \"9.999999999999999e22\" &&\n" ++
+       "    eqString (textFromChars (show d2)) \"2.0000000000000008e16\" &&\n" ++
+       "    eqString (textFromChars (show d3)) \"2.0000000000000032e16\" &&\n" ++
+       "    eqString (textFromChars (show (DBox d1))) \"DBox 9.999999999999999e22\" &&\n" ++
+       "    eqString (textFromChars (show (DBox d2))) \"DBox 2.0000000000000008e16\" &&\n" ++
+       "    eqString (textFromChars (show (DBox d3))) \"DBox 2.0000000000000032e16\";\n" ++
+       "  main = if ok then 42 else 0\n" ++
+       "}\n");
+    case doubleTieModule of {
+      Left err -> check ("Show Double half-ULP tie boundaries match GHC 9.14.1: " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "Show Double half-ULP tie boundaries match GHC 9.14.1" (C.compiledTerm compiled) 42
+    };
+    rotPos <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "RotPos.hs"
+      (sharedPrologue ++
+       "module Main where {\n" ++
+       "  import MLF.Primitive;\n" ++
+       "  data Rot a b c d e = Stop a | Step (Rot b c d e a) deriving Show;\n" ++
+       "  v :: Rot Bool Char Double Ordering Int;\n" ++
+       "  v = Step (Step (Step (Step (Stop 42))));\n" ++
+       "  main = if eqString (textFromChars (show v)) \"Step (Step (Step (Step (Stop 42))))\" then 42 else 0\n" ++
+       "}\n");
+    case rotPos of {
+      Left err -> check ("Rot a b c d e deriving Show fixed point positive: " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "Rot a b c d e deriving Show fixed point positive" (C.compiledTerm compiled) 42
+    };
+    rotNeg <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "RotNeg.hs"
+      (sharedPrologue ++
+       "module Main where {\n" ++
+       "  import MLF.Primitive;\n" ++
+       "  data NoShow = NoShow;\n" ++
+       "  data Rot a b c d e = Stop a | Step (Rot b c d e a) deriving Show;\n" ++
+       "  v :: Rot Bool Char Double Int NoShow;\n" ++
+       "  v = Stop True;\n" ++
+       "  main = show v\n" ++
+       "}\n");
+    check "Rot a b c d e deriving Show still requires Show e"
+      (case rotNeg of { Left err -> recursiveContains "no instance or given constraint" (C.prettyError err); _ -> False });
+    let {
+      manyFieldDecls =
+        foldr (++) "" (map (\i -> "  data F" ++ showInt i ++ " = F" ++ showInt i ++ " deriving Show;\n") (range 1 66));
+      manyFieldTypes =
+        foldr (++) "" (map (\i -> " F" ++ showInt i) (range 1 66));
+      manyFieldVals =
+        foldr (++) "" (map (\i -> " F" ++ showInt i) (range 1 66))
+    };
+    manyFieldsPos <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "ManyFieldsPos.hs"
+      (sharedPrologue ++
+       "module Main where {\n" ++
+       "  import MLF.Primitive;\n" ++
+       manyFieldDecls ++
+       "  data Many a = Many" ++ manyFieldTypes ++ " a deriving Show;\n" ++
+       "  v :: Many Int;\n" ++
+       "  v = Many" ++ manyFieldVals ++ " 42;\n" ++
+       "  main = case show v of { [] -> 0; (:) _ _ -> 42 }\n" ++
+       "}\n");
+    case manyFieldsPos of {
+      Left err -> check ("deriving Show with >64 matched fields preserves trailing a (positive): " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "deriving Show with >64 matched fields preserves trailing a (positive)" (C.compiledTerm compiled) 42
+    };
+    manyFieldsNeg <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "ManyFieldsNeg.hs"
+      (sharedPrologue ++
+       "module Main where {\n" ++
+       "  import MLF.Primitive;\n" ++
+       manyFieldDecls ++
+       "  data NoShow = NoShow;\n" ++
+       "  data Many a = Many" ++ manyFieldTypes ++ " a deriving Show;\n" ++
+       "  v :: Many NoShow;\n" ++
+       "  v = Many" ++ manyFieldVals ++ " NoShow;\n" ++
+       "  main = show v\n" ++
+       "}\n");
+    check "deriving Show with >64 matched fields does not drop trailing Show a"
+      (case manyFieldsNeg of { Left err -> recursiveContains "no instance or given constraint" (C.prettyError err); _ -> False });
+    let {
+      loopClass = SClassDecl "Show" ((:) ((,) "a" Star) []) [] [];
+      loopInst =
+        SInstanceDecl ((:) ((,) "a" Star) [])
+          ((:) (SPredicate "Show" ((:) (SCon "[]" ((:) (SCon "[]" ((:) (STVar "a") [])) [])) [])) [])
+          "Show" ((:) (SCon "[]" ((:) (STVar "a") [])) []) [];
+      loopDerived =
+        SInstanceDecl ((:) ((,) "a" Star) [])
+          ((:) (SPredicate "$MLF.Derived" [])
+             ((:) (SPredicate "Show" ((:) (SCon "[]" ((:) (STVar "a") [])) [])) []))
+          "Show" ((:) (SCon "Loop" ((:) (STVar "a") [])) []) []
+    };
+    check "simplifyDerivedInstances fails explicitly when reduction budget is exhausted"
+      (case Surface.simplifyDerivedInstances ((:) loopClass []) ((:) ((,) "Ext" loopInst) []) M.empty ((:) ((,) "Main" loopDerived) []) of {
+         Left err -> recursiveContains "exceeded reduction limit" err;
+         Right _ -> False
+       });
+    duoPos <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "DuoPos.hs"
+      (sharedPrologue ++
+       "module Main where {\n" ++
+       "  import MLF.Primitive;\n" ++
+       "  data Tag a = Tag deriving Show;\n" ++
+       "  class Show (Tag a) => Cap a where { cap :: a -> Bool };\n" ++
+       "  data W a = W a;\n" ++
+       "  instance Cap a => Show (W a) where { show _ = \"W\" };\n" ++
+       "  data Duo a = Duo a (W a) deriving Show;\n" ++
+       "  instance Cap Int where { cap _ = True };\n" ++
+       "  main = if eqString (textFromChars (show (Duo (7 :: Int) (W 7)))) \"Duo 7 W\" then 42 else 0\n" ++
+       "}\n");
+    case duoPos of {
+      Left err -> check ("superclass Show (Tag a) => Cap a does not falsely prune Show a (positive): " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "superclass Show (Tag a) => Cap a does not falsely prune Show a (positive)" (C.compiledTerm compiled) 42
+    };
+    duoNeg <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "DuoNeg.hs"
+      (sharedPrologue ++
+       "module Main where {\n" ++
+       "  import MLF.Primitive;\n" ++
+       "  data Tag a = Tag deriving Show;\n" ++
+       "  class Show (Tag a) => Cap a where { cap :: a -> Bool };\n" ++
+       "  data W a = W a;\n" ++
+       "  instance Cap a => Show (W a) where { show _ = \"W\" };\n" ++
+       "  data Duo a = Duo a (W a) deriving Show;\n" ++
+       "  data CapOnly = CapOnly;\n" ++
+       "  instance Cap CapOnly where { cap _ = True };\n" ++
+       "  main = show (Duo CapOnly (W CapOnly))\n" ++
+       "}\n");
+    check "superclass Show (Tag a) => Cap a preserves Show a requirement on Duo"
+      (case duoNeg of { Left err -> recursiveContains "no instance or given constraint" (C.prettyError err); _ -> False });
+    flagZeroPos <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "FlagZeroPos.hs"
+      (sharedPrologue ++
+       "module Main where {\n" ++
+       "  import MLF.Primitive;\n" ++
+       "  data Flag a = Flag deriving Ord;\n" ++
+       "  instance Eq a => Eq (Flag a) where { (==) _ _ = True };\n" ++
+       "  f :: Flag Int;\n" ++
+       "  f = Flag;\n" ++
+       "  main = if compare f f == EQ then 42 else 0\n" ++
+       "}\n");
+    case flagZeroPos of {
+      Left err -> check ("zero-field data Flag a = Flag deriving Ord infers Eq a (positive): " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "zero-field data Flag a = Flag deriving Ord infers Eq a (positive)" (C.compiledTerm compiled) 42
+    };
+    flagZeroNeg <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "FlagZeroNeg.hs"
+      (sharedPrologue ++
+       "module Main where {\n" ++
+       "  import MLF.Primitive;\n" ++
+       "  data NoEq = NoEq;\n" ++
+       "  data Flag a = Flag deriving Ord;\n" ++
+       "  instance Eq a => Eq (Flag a) where { (==) _ _ = True };\n" ++
+       "  f :: Flag NoEq;\n" ++
+       "  f = Flag;\n" ++
+       "  main = compare f f\n" ++
+       "}\n");
+    check "zero-field data Flag a = Flag deriving Ord requires Eq a via Eq (Flag a)"
+      (case flagZeroNeg of { Left err -> recursiveContains "no instance or given constraint" (C.prettyError err); _ -> False });
+    let {
+      chainModuleHeader ctors =
+        sharedPrologue ++
+        "module Main where {\n" ++
+        "  import MLF.Primitive;\n" ++
+        "  class Rel a b where { rel :: a -> b -> Bool };\n" ++
+        "  data Mark a b = Mark a b;\n" ++
+        "  instance (Rel a b, Rel b a) => Show (Mark a b) where { show _ = \"M\" };\n" ++
+        "  data Chain a b = " ++ ctors ++ " deriving Show;\n"
+    };
+    chainRecFirstPos <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "ChainRecFirstPos.hs"
+      (chainModuleHeader "Step (Chain a b) | End (Mark a b)" ++
+       "  instance Rel Int Bool where { rel _ _ = True };\n" ++
+       "  instance Rel Bool Int where { rel _ _ = True };\n" ++
+       "  v :: Chain Int Bool;\n" ++
+       "  v = Step (End (Mark 1 True));\n" ++
+       "  main = if eqString (textFromChars (show v)) \"Step (End M)\" then 42 else 0\n" ++
+       "}\n");
+    case chainRecFirstPos of {
+      Left err -> check ("recursive field first with symmetric multi-param predicates converges (positive): " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "recursive field first with symmetric multi-param predicates converges (positive)" (C.compiledTerm compiled) 42
+    };
+    chainEndFirstPos <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "ChainEndFirstPos.hs"
+      (chainModuleHeader "End (Mark a b) | Step (Chain a b)" ++
+       "  instance Rel Int Bool where { rel _ _ = True };\n" ++
+       "  instance Rel Bool Int where { rel _ _ = True };\n" ++
+       "  v :: Chain Int Bool;\n" ++
+       "  v = Step (End (Mark 1 True));\n" ++
+       "  main = if eqString (textFromChars (show v)) \"Step (End M)\" then 42 else 0\n" ++
+       "}\n");
+    case chainEndFirstPos of {
+      Left err -> check ("recursive field second with symmetric multi-param predicates converges (positive): " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "recursive field second with symmetric multi-param predicates converges (positive)" (C.compiledTerm compiled) 42
+    };
+    chainMissingRev <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "ChainMissingRev.hs"
+      (chainModuleHeader "Step (Chain a b) | End (Mark a b)" ++
+       "  instance Rel Int Bool where { rel _ _ = True };\n" ++
+       "  v :: Chain Int Bool;\n" ++
+       "  v = Step (End (Mark 1 True));\n" ++
+       "  main = show v\n" ++
+       "}\n");
+    check "Chain deriving Show preserves Rel b a when only Rel a b is provided"
+      (case chainMissingRev of { Left err -> recursiveContains "no instance or given constraint" (C.prettyError err); _ -> False });
+    chainMissingFwd <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "ChainMissingFwd.hs"
+      (chainModuleHeader "Step (Chain a b) | End (Mark a b)" ++
+       "  instance Rel Bool Int where { rel _ _ = True };\n" ++
+       "  v :: Chain Int Bool;\n" ++
+       "  v = Step (End (Mark 1 True));\n" ++
+       "  main = show v\n" ++
+       "}\n");
+    check "Chain deriving Show preserves Rel a b when only Rel b a is provided"
+      (case chainMissingFwd of { Left err -> recursiveContains "no instance or given constraint" (C.prettyError err); _ -> False });
 
     -- 3. Mixed Rank-2 annotated + pattern lambdas & static exhaustiveness
     mlfInt "(\\(f :: forall a. a -> a) (x, y) -> if f True then f x + y else 0) (\\z -> z) (40, 2)" 42;

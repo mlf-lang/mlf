@@ -639,7 +639,7 @@ module Bootstrap.Module where {
   preludeSource =
     SourceModule "<Prelude>" (Just "Prelude")
       (Just ((:) (ExportModule "MLF.Primitive") []))
-      ((:) (Import "MLF.Primitive" False Nothing Everything) [])
+      ((:) (Import "MLF.Primitive" False Nothing (Hiding [ExportType "Ordering" AllMembers, ExportType "Ord" AllMembers, ExportType "Show" AllMembers])) [])
       [] [] [] [] Nothing LegacyEmlfV1 emptySourceFrontendDecls;
   -- These are ordinary bindings with the same fixities and class identities as
   -- the GHC facade. Primitive nominal types retain their stable runtime identity.
@@ -653,9 +653,9 @@ module Bootstrap.Module where {
     apply = SLam "$function" Nothing (SLam "$argument" Nothing
       (SApp (SVar "$function") (SVar "$argument")))
   } in
-    SourceModule "<MLF.Primitive>" (Just "MLF.Primitive") Nothing [] []
+    SourceModule "<MLF.Primitive>" (Just "MLF.Primitive") Nothing [] ((:) Prelude.orderingData [])
       Prelude.sharedClasses Prelude.sharedInstances
-      (append ((:) ((,,) "$" Nothing apply) Prelude.stackFacadeValues)
+      (append ((:) ((,,) "$" Nothing apply) (append Prelude.stackFacadeValues Prelude.internalFacadeValues))
         (filter (\((,,) name _ _) -> not (eqString name "==" || eqString name "/="))
 ((:) ((,,) "otherwise" Nothing (SBoolLit True)) ((:) ((,,) "implementationHost" Nothing (SStringLit "native-MLF")) ((:) ((,,) "bind" Nothing (SVar "$MLF.Primitive.>>=")) ((:) ((,,) "negate" Nothing (SLam "$x" Nothing (SApp (SApp (SPrimitive PSubInt) (SIntLit 0)) (SVar "$x")))) ((:) ((,,) "+" Nothing (SPrimitive PAddInt)) ((:) ((,,) "-" Nothing (SPrimitive PSubInt)) ((:) ((,,) "*" Nothing (SPrimitive PMulInt)) ((:) ((,,) "/" Nothing (SPrimitive PQuotInt)) ((:) ((,,) "%" Nothing (SPrimitive PRemInt)) ((:) ((,,) "==" Nothing (SPrimitive PEqInt)) ((:) ((,,) "<" Nothing (SPrimitive PLtInt)) ((:) ((,,) "++" Nothing (SPrimitive PConcatString)) ((:) ((,,) "/=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PEqInt) (SVar "$a")) (SVar "$b")))))) ((:) ((,,) "<=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PLtInt) (SVar "$b")) (SVar "$a")))))) ((:) ((,,) ">" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (SApp (SApp (SPrimitive PLtInt) (SVar "$b")) (SVar "$a"))))) ((:) ((,,) ">=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PLtInt) (SVar "$a")) (SVar "$b")))))) ((:) ((,,) "&&" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.conditional (SVar "$a") (SVar "$b") (SBoolLit False))))) ((:) ((,,) "||" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.conditional (SVar "$a") (SBoolLit True) (SVar "$b"))))) ([]))))))))))))))))))))) Nothing LegacyEmlfV1 emptySourceFrontendDecls;
   validateLocalDatatypes :: String -> [] DataDecl -> Either String ();
@@ -827,7 +827,10 @@ module Bootstrap.Module where {
                    Nothing -> Left ("unknown imported module " ++ importedModule entry);
                    Just env -> Right env
                  };
-               selected <- selectImport available (importSelection entry);
+               selected <-
+                 if isBuiltinModule (moduleIdentity source)
+                 then Right (partialImport available (importSelection entry))
+                 else selectImport available (importSelection entry);
                Right (importedScope (implicitMlfFacade mode source) local entry selected)
              })
           (importsFor mode source);
@@ -954,9 +957,21 @@ module Bootstrap.Module where {
   hasDot :: String -> Int -> Bool;
   hasDot name index =
     ((index < stringLength name) && ((stringCodeAt name index == 46) || hasDot name (index + 1)));
+  isHiddenPrimitiveEntity :: Entity -> Bool;
+  isHiddenPrimitiveEntity e =
+    eqString (owner e) "MLF.Primitive" && eqString (spelling e) "showsPrec";
+  publicPrimitiveInterface :: Interface -> Interface;
+  publicPrimitiveInterface (Interface entries) =
+    Interface
+      (M.mapMaybe
+         (\entities ->
+            let {
+              kept = Set.filter (\e -> not (isHiddenPrimitiveEntity e)) entities
+            } in if Set.null kept then Nothing else Just kept)
+         entries);
   exportsFor mode source local env =
     case sourceExports source of {
-      Nothing -> Right local;
+      Nothing -> Right (if eqString (moduleIdentity source) "MLF.Primitive" then publicPrimitiveInterface local else local);
       Just items ->
         do {
           let {
@@ -1099,7 +1114,7 @@ module Bootstrap.Module where {
     Interface (M.union compareKey (interfaceMap declared) (interfaceMap builtins));
   partialExports mode source local env =
     case sourceExports source of {
-      Nothing -> local;
+      Nothing -> if eqString (moduleIdentity source) "MLF.Primitive" then publicPrimitiveInterface local else local;
       Just items ->
         foldl
           (\acc item ->
@@ -1271,7 +1286,7 @@ module Bootstrap.Module where {
     let { used = Set.fromList compareString (append userNames (sourceUsed primitiveSource)) };
     let { names = resolveNames (allocateEntities used (visible env)) };
     renamed <- renameModule names env env primitiveSource;
-    Right ((,,) names env renamed)
+    Right ((,,) names (publicPrimitiveInterface env) renamed)
   };
   resolvedName (Names names) entity =
     case M.lookup compareEntity entity names of {
@@ -1424,7 +1439,12 @@ module Bootstrap.Module where {
             SCon constructor [] ->
               if D.sourceBuiltinType constructor
               then Right ((,) (SCon constructor args') exp1)
-              else do {
+              else case trustedPrimitiveType constructor of {
+                Just entity -> do {
+                  renamed <- bindingSpelling bindings entity;
+                  Right ((,) (SCon renamed args') exp1)
+                };
+                Nothing -> do {
                      entity <- lookupEntity Types constructor env;
                      if (isRole Class entity || isRole ManagedConstraint entity)
                      then Left ("class used as a type constructor: " ++ constructor)
@@ -1479,7 +1499,7 @@ module Bootstrap.Module where {
                                  renamed <- bindingSpelling bindings entity;
                                  Right ((,) (SCon renamed args') exp1)
                                }
-                   };
+                   } };
             _ ->
               do {
                 (,) head' exp2 <- resolveTypeDfs bindings rawLocals env avoid visiting exp1 headTy;
@@ -1502,12 +1522,15 @@ module Bootstrap.Module where {
           name <-
             if D.sourceBuiltinType constructor
             then Right constructor
-            else do {
+            else case trustedPrimitiveType constructor of {
+              Just entity -> bindingSpelling names entity;
+              Nothing -> do {
                    entity <- lookupEntity Types constructor env;
                    if (isRole Class entity || isRole ManagedConstraint entity)
                    then Left ("class used as a type constructor: " ++ constructor)
                    else bindingSpelling names entity
-                 };
+                 }
+            };
           arguments' <- mapM (resolveType names env) arguments;
           Right (SCon name arguments')
         };
@@ -1537,16 +1560,59 @@ module Bootstrap.Module where {
     then resolveType names env ty
     else mapEither fst
            (resolveTypeDfs names M.empty env avoid Set.empty (contextSynonyms ctx) ty);
+  trustedPrimitiveClass :: String -> Maybe Entity;
+  trustedPrimitiveClass name =
+    if eqString name "$MLF.Primitive.Eq" then Just (Entity "MLF.Primitive" "Eq" Class)
+    else if eqString name "$MLF.Primitive.Ord" then Just (Entity "MLF.Primitive" "Ord" Class)
+    else if eqString name "$MLF.Primitive.Show" then Just (Entity "MLF.Primitive" "Show" Class)
+    else Nothing;
+  derivingClassName :: String -> Maybe String;
+  derivingClassName name =
+    if Lexer.textStartsAt name 0 "$MLF.Deriving."
+    then Just (stringSlice name 14 (stringLength name - 14))
+    else Nothing;
+  trustedPrimitiveType :: String -> Maybe Entity;
+  trustedPrimitiveType name =
+    if eqString name "$MLF.Primitive.Ordering" then Just (Entity "MLF.Primitive" "Ordering" Datatype)
+    else if eqString name "$MLF.Primitive.Char" then Just (Entity "Prelude" "Char" BuiltinType)
+    else Nothing;
+  trustedPrimitiveConstructor :: String -> Maybe Entity;
+  trustedPrimitiveConstructor name =
+    if eqString name "$MLF.Primitive.LT" then Just (Entity "MLF.Primitive" "LT" (Constructor "Ordering"))
+    else if eqString name "$MLF.Primitive.EQ" then Just (Entity "MLF.Primitive" "EQ" (Constructor "Ordering"))
+    else if eqString name "$MLF.Primitive.GT" then Just (Entity "MLF.Primitive" "GT" (Constructor "Ordering"))
+    else Nothing;
+  trustedPrimitiveTerm :: String -> Maybe Entity;
+  trustedPrimitiveTerm name =
+    if eqString name "$showAppend" || eqString name "$showListWith" || eqString name "$showLitChar" || eqString name "$showSigned" || eqString name "$showDouble" || eqString name "$collectionMap" || eqString name "$collectionBind" || eqString name "$collectionEq"
+    then Just (Entity "MLF.Primitive" name Value)
+    else if eqString name "showsPrec"
+    then Just (Entity "MLF.Primitive" "showsPrec" (Method "Show"))
+    else Nothing;
   lookupClassEntity :: String -> Interface -> Either String Entity;
   lookupClassEntity name env =
-    if eqString name "$MLF.Primitive.Eq"
-    then Right (Entity "MLF.Primitive" "Eq" Class)
-    else lookupEntity Types name env;
+    case trustedPrimitiveClass name of {
+      Just entity -> Right entity;
+      Nothing ->
+        case derivingClassName name of {
+          Just raw -> do {
+            entity <- lookupEntity Types raw env;
+            ensure
+              (isRole Class entity && eqString (owner entity) "MLF.Primitive" &&
+               elem eqString (spelling entity) ["Eq", "Ord", "Show"])
+              ("deriving only supports MLF.Primitive Eq, Ord, and Show: " ++ raw);
+            Right entity
+          };
+          Nothing -> lookupEntity Types name env
+        }
+    };
   resolvePredicate :: Bindings -> Interface -> SPredicate -> Either String SPredicate;
   resolvePredicate names env predicate =
     case predicate of {
       SPredicate name arguments ->
-        do {
+        if eqString name "$MLF.Derived" && null arguments
+        then Right (SPredicate name [])
+        else do {
           entity <- lookupClassEntity name env;
           unless (isRole Class entity || isRole ManagedConstraint entity) (Left ("not a class: " ++ name));
           when (isRole ManagedConstraint entity && not (null arguments))
@@ -1562,7 +1628,9 @@ module Bootstrap.Module where {
     then resolvePredicate names env predicate
     else case predicate of {
            SPredicate name arguments ->
-             do {
+             if eqString name "$MLF.Derived" && null arguments
+             then Right (SPredicate name [])
+             else do {
                entity <- lookupClassEntity name env;
                unless (isRole Class entity || isRole ManagedConstraint entity) (Left ("not a class: " ++ name));
                when (isRole ManagedConstraint entity && not (null arguments))
@@ -1742,7 +1810,10 @@ module Bootstrap.Module where {
     if eqString name "$MLF.Stack.callStack" then Left ("not a string pattern hook: " ++ name)
     else if Lexer.textStartsAt name 0 "$MLF.Primitive."
     then let { method = stringSlice name 15 (stringLength name - 15) } in
-      hookVariable bindings (Entity "MLF.Primitive" method (Method (Prelude.standardMethodClass method)))
+      case trustedPrimitiveTerm method of {
+        Just entity -> hookVariable bindings entity;
+        Nothing -> hookVariable bindings (Entity "MLF.Primitive" method (Method (Prelude.standardMethodClass method)))
+      }
     else if Lexer.textStartsAt name 0 "$MLF.Infix." then do {
       let { op = stringSlice name 11 (stringLength name - 11);
             invalid = "shared infix use requires a canonical MLF.Primitive binding; use the symbolic binding in prefix form" };
@@ -1784,10 +1855,14 @@ module Bootstrap.Module where {
   resolvePattern = resolvePatternWith emptyFrontendContext;
   resolvePatternWith ctx bindings env bound pattern = let {
     child = resolvePatternWith ctx bindings env bound;
-    constructorName name = if D.sourceBuiltinConstructor name then Right name else do {
-      entity <- lookupEntity Terms name env;
-      case role entity of { Constructor _ -> bindingSpelling bindings entity; _ -> Left ("not a constructor pattern: " ++ name) }
-    }
+    constructorName name = if D.sourceBuiltinConstructor name then Right name
+      else case trustedPrimitiveConstructor name of {
+        Just entity -> bindingSpelling bindings entity;
+        Nothing -> do {
+          entity <- lookupEntity Terms name env;
+          case role entity of { Constructor _ -> bindingSpelling bindings entity; _ -> Left ("not a constructor pattern: " ++ name) }
+        }
+      }
   } in case pattern of {
     SAsPattern name inner -> do { binder <- newBinder name; fmap (R.AsPattern binder) (child inner) };
     SLazyPattern inner -> fmap R.LazyPattern (child inner);
@@ -1806,14 +1881,18 @@ module Bootstrap.Module where {
     });
     SConstructorPattern name fields -> let {
       withFields n = fmap (R.ConstructorPattern n) (mapM optionalBinder fields)
-    } in if D.sourceBuiltinConstructor name then withFields name else do {
-      entity <- Fresh.freshLift (lookupEntity Terms name env);
-      case role entity of {
-        Constructor _ -> do { n <- Fresh.freshLift (bindingSpelling bindings entity); withFields n };
-        Boolean b -> if null fields then return (R.BoolPattern b) else Fresh.freshFail ("not a constructor pattern: " ++ name);
-        _ -> Fresh.freshFail ("not a constructor pattern: " ++ name)
-      }
-    };
+    } in if D.sourceBuiltinConstructor name then withFields name
+      else case trustedPrimitiveConstructor name of {
+        Just entity -> do { n <- Fresh.freshLift (bindingSpelling bindings entity); withFields n };
+        Nothing -> do {
+          entity <- Fresh.freshLift (lookupEntity Terms name env);
+          case role entity of {
+            Constructor _ -> do { n <- Fresh.freshLift (bindingSpelling bindings entity); withFields n };
+            Boolean b -> if null fields then return (R.BoolPattern b) else Fresh.freshFail ("not a constructor pattern: " ++ name);
+            _ -> Fresh.freshFail ("not a constructor pattern: " ++ name)
+          }
+        }
+      };
     SNestedPattern name patterns -> do {
       n <- Fresh.freshLift (constructorName name); fmap (R.NestedPattern n) (mapM child patterns)
     };
@@ -2284,7 +2363,10 @@ module Bootstrap.Module where {
       if eqString name "$MLF.Stack.callStack" then Right R.CallStack
       else if Lexer.textStartsAt name 0 "$MLF.Primitive."
       then let { method = stringSlice name 15 (stringLength name - 15) } in
-        variable bindings (Entity "MLF.Primitive" method (Method (Prelude.standardMethodClass method)))
+        case trustedPrimitiveTerm method of {
+          Just entity -> variable bindings entity;
+          Nothing -> variable bindings (Entity "MLF.Primitive" method (Method (Prelude.standardMethodClass method)))
+        }
       else if Lexer.textStartsAt name 0 "$MLF.Infix." then do {
         let { op = stringSlice name 11 (stringLength name - 11);
               invalid = "shared infix use requires a canonical MLF.Primitive binding; use the symbolic binding in prefix form" };
@@ -2296,7 +2378,10 @@ module Bootstrap.Module where {
         Just binder -> Right (R.Local binder); Nothing -> bindEither (lookupEntity Terms name env) (variable bindings)
       });
     SConstructor name -> if D.sourceBuiltinConstructor name then return (R.Constructor name)
-      else Fresh.freshLift (bindEither (lookupEntity Terms name env) (constructorIn ctx bindings));
+      else case trustedPrimitiveConstructor name of {
+        Just entity -> Fresh.freshLift (constructorIn ctx bindings entity);
+        Nothing -> Fresh.freshLift (bindEither (lookupEntity Terms name env) (constructorIn ctx bindings))
+      };
     SIntLit n -> return (R.IntLit n); SDoubleLit n -> return (R.DoubleLit n);
     SStringLit s -> return (R.StringLit s); SBoolLit b -> return (R.BoolLit b); SPrimitive p -> return (R.Prim p);
     SLam n a b -> do {
@@ -2685,9 +2770,13 @@ module Bootstrap.Module where {
     renameInstanceWithMethodsIn emptyFrontendContext resolveExpr visibleMethods names env inst;
   renameInstanceWithMethodsIn ctx readExpr visibleMethods names env inst =
     do {
-      let { derivedPrimitive = eqString (instanceClass inst) "$MLF.Primitive.Eq" };
+      let { derivedPrimitive = isJust (trustedPrimitiveClass (instanceClass inst)) || isJust (derivingClassName (instanceClass inst)) };
       klass <- lookupClassEntity (instanceClass inst) env;
       unless (isRole Class klass) (Left ("not a class: " ++ instanceClass inst));
+      when (not derivedPrimitive && eqString (owner klass) "MLF.Primitive" && eqString (spelling klass) "Show" &&
+            not (Set.member compareEntity (Entity "MLF.Primitive" "showsPrec" (Method "Show")) (visible env)) &&
+            any (\m -> eqString (fst m) "showsPrec") (instanceMethods inst))
+        (Left "instance method is not visible: showsPrec");
       case if derivedPrimitive then Nothing else visibleMethods of {
         Nothing -> Right ();
         Just methods -> mapM_ (\method ->
@@ -3855,12 +3944,14 @@ module Bootstrap.Module where {
       entry <- entryExpr crate entryModule;
       body <- mapLeft (displayNames publicNames) (bind bindings entry);
       instances' <- mapLeft (displayNames publicNames) (mapM
-        (compose (close (Surface.helperScope bindings)) snd) instances);
+        (\((,) owner inst) -> mapEither ((,) owner) (close (Surface.helperScope bindings) inst)) instances);
+      simplifiedInstances <- mapLeft (displayNames publicNames)
+        (mapEither (map snd) (Surface.simplifyDerivedInstances cs [] (resolvedCrateReach crate) instances'));
       let {
         program =
-          if (null cs && null instances')
+          if (null cs && null simplifiedInstances)
           then SProgram ds body
-          else SClassProgram ds cs instances' body
+          else SClassProgram ds cs simplifiedInstances body
       };
       Right ((,) (LinkedModule program publicNames (Dependency.namedScopes scopes) (resolvedCrateInstanceScopes crate)) scopes)
     };

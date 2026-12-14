@@ -1163,7 +1163,20 @@ module Bootstrap.CrateArtifact where {
       let {
         values = concatMap (\r -> Modules.renamedValues (Modules.resolvedContents r)) modules
       };
-      let { bindings = Modules.boundIn resolution modules; closeLocal = Surface.closeResolvedInstance (Surface.helperScope bindings) };
+      let {
+        bindings = Modules.boundIn resolution modules;
+        hoistedNames = Set.fromList compareString
+          (map (\n -> definitionName identity (Modules.Entity "MLF.Primitive" n Modules.Value))
+            ["$showAppend", "$showListWith", "$showLitChar", "$showSigned", "$showDouble", "$collectionMap", "$collectionBind", "$collectionEq"]);
+        (,) hoistedBindings ordinaryBindings = case bindings of {
+          Dependency.BoundValues symbols members ->
+            let {
+              isHoisted b = Set.member compareString (Dependency.symbolName symbols (Dependency.boundId b)) hoistedNames
+            } in (,) (Dependency.BoundValues symbols (filter isHoisted members))
+                     (Dependency.BoundValues symbols (filter (\b -> not (isHoisted b)) members))
+        };
+        closeLocal = Surface.closeResolvedInstance (Surface.helperScope ordinaryBindings)
+      };
       instances <-
         traverseEither
           (\((,) owner inst) ->
@@ -1172,18 +1185,25 @@ module Bootstrap.CrateArtifact where {
                Right ((,) (instanceName identity owner (Modules.instanceValue resolution inst)) closed)
              })
           (Modules.resolvedInstanceRows resolution);
-      body <- Surface.bindResolved bindings (SConstructor "()");
+      fullBody <- Surface.bindResolved bindings (SConstructor "()");
+      ordinaryBody <- Surface.bindResolved ordinaryBindings (SConstructor "()");
       let { protectionConfig = Just ((,) M.empty (map fst instances)) };
       protection <- Classes.withValidatedClasses protectionConfig Set.empty M.empty Nothing
-        sourceData classes (map snd instances) body
+        sourceData classes (map snd instances) fullBody
         (\base declarations -> do {
           inventory <- Classes.prepareClassesBody protectionConfig Set.empty M.empty Nothing
             sourceData (map snd instances) base declarations;
           Fresh.freshLift (Classes.inventorySourceProtection inventory instances values)
         });
-      lowered <-
+      loweredInner <-
         Classes.lowerSeparateClasses M.empty (map fst instances)
-          (SClassProgram sourceData classes (map snd instances) body);
+          (SClassProgram sourceData classes (map snd instances) ordinaryBody);
+      lowered <- case loweredInner of {
+        (,) (SProgram loweredData loweredBody) display ->
+          mapEither (\wrapped -> (,) (SProgram loweredData wrapped) display)
+            (Surface.bindResolved hoistedBindings loweredBody);
+        _ -> Right loweredInner
+      };
       compiled <- mapLeft Compiler.prettyError (Compiler.finishCompilation lowered);
       let {
         term = Compiler.compiledTerm compiled

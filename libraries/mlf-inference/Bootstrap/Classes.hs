@@ -440,7 +440,7 @@ module Bootstrap.Classes where {
           Right ((,) (finishPlainSeparate datatypes externals generation body) generation)
         else withValidatedClasses (Just ((,) externals names)) S.empty M.empty (Just masks)
           datatypes classes instances body (\base validated -> do {
-            inventory <- prepareClassesWithHeaders (declaredHeaders body) conventions (Just ((,) externals names)) S.empty scopes (Just masks)
+            inventory <- prepareClassesInBody S.empty (Just body) (declaredHeaders body) conventions (Just ((,) externals names)) S.empty scopes (Just masks)
               datatypes instances base validated;
             lowered <- finishClassesBody inventory body;
             freshPure ((,) lowered (inventoryDeclarations inventory))
@@ -579,7 +579,7 @@ module Bootstrap.Classes where {
           withValidatedClasses (Just ((,) externals instanceNames)) S.empty M.empty
             (Just instanceScopes) ds declarations instances body
             (\base classes -> do {
-              inventory <- prepareClassesWithHeadersAndNewtypes newtypes (declaredHeaders body) conventions (Just ((,) externals instanceNames)) S.empty
+              inventory <- prepareClassesInBody newtypes (Just body) (declaredHeaders body) conventions (Just ((,) externals instanceNames)) S.empty
                 valueScopes (Just instanceScopes) ds instances base classes;
               action body inventory
             });
@@ -690,7 +690,8 @@ module Bootstrap.Classes where {
   } in seq headers (\i -> IM.lookup (V.toInt i) headers);
   prepareClassesWithImports = prepareClassesWithHeaders (\_ -> Nothing);
   prepareClassesWithHeaders = prepareClassesWithHeadersAndNewtypes S.empty;
-  prepareClassesWithHeadersAndNewtypes newtypes signature conventions config imported valueIndices instanceIndices datatypes instances base classes =
+  prepareClassesWithHeadersAndNewtypes newtypes = prepareClassesInBody newtypes Nothing;
+  prepareClassesInBody newtypes bodyOpt signature conventions config imported valueIndices instanceIndices datatypes instances base classes =
     seq signature (do {
       entries <-
         mapM
@@ -750,16 +751,6 @@ module Bootstrap.Classes where {
         globalCandidates = append (map (\n -> (,) InstanceEvidence n) names) supers
       };
       let {
-        select = selectCandidates names supers
-      };
-      let {
-        instanceScopes =
-          case instanceIndices of {
-            Nothing -> replicate (length instances) globalCandidates;
-            Just scopes -> map select scopes
-          }
-      };
-      let {
         externalSchemes =
           case config of {
             Nothing -> M.empty;
@@ -787,6 +778,18 @@ module Bootstrap.Classes where {
               };
               facts = M.foldlWithKeyStrict remember IM.empty externalSchemes
             } in Dependency.ClassContext table False (\i -> IM.lookup (V.toInt i) facts)) generation;
+            restrict = case bodyOpt of {
+              Nothing -> \mask -> mask;
+              Just rootBody -> if null checkedInstances then \mask -> mask else let {
+                activeMask = activeInstanceMask entries checkedInstances names externalSchemes methodEnv generation context rootBody
+              } in \mask -> I.intersection activeMask mask
+            };
+            select = \mask -> selectCandidates names supers (restrict mask);
+            instanceScopes =
+              case instanceIndices of {
+                Nothing -> replicate (length instances) globalCandidates;
+                Just scopes -> map select scopes
+              };
             -- Import contracts and declared source headers are available on
             -- the first pass. A deferred method adds solved source arities
             -- before its definition-site evidence is elaborated.
@@ -808,6 +811,7 @@ module Bootstrap.Classes where {
               (\identity mask -> wantedIn generation (mapOptional ModuleScope identity) (select mask)) valueIndices)
       };
       let { instancesWithScopes = zip (range 0 (length names - 1)) (zip (zip names checkedInstances) instanceScopes);
+            localInstancesWithScopes = filter (\((,) _ ((,) ((,) name _) _)) -> not (M.member compareString name externalSchemes)) instancesWithScopes;
             availableAt offset available = fromMaybe (wantedIn generation (Just (InstanceScope (V.fromInt offset))) available)
               (case instanceIndices of { Nothing -> Nothing; Just _ -> Dependency.lookupInstanceScope wantedScopes offset });
             definition ((,) offset ((,) ((,) name inst) available)) inferred =
@@ -822,10 +826,10 @@ module Bootstrap.Classes where {
               mapOptional (\i -> (,) (V.toInt i) (DeferredMethod (map V.fromInt peers) candidates (definition entry)))
                 (Dependency.generatedNameId table name);
             deferred = case generation of {
-              Nothing -> IM.empty; Just table -> IM.fromList (mapMaybe (pending table) instancesWithScopes)
+              Nothing -> IM.empty; Just table -> IM.fromList (mapMaybe (pending table) localInstancesWithScopes)
             }
       };
-      definitions <- mapM (\entry -> definition entry IM.empty) instancesWithScopes;
+      definitions <- mapM (\entry -> definition entry IM.empty) localInstancesWithScopes;
       let {
         bindings =
           map
@@ -855,14 +859,157 @@ module Bootstrap.Classes where {
           -- role mapping. Every scope selects from these shared ID values.
           let { ids = M.fromList compareString pairs;
             instanceIds = map (\name -> M.get compareString name ids) names;
-            superIds = map (\((,) _ name) -> M.get compareString name ids) supers };
+            superIds = map (\((,) _ name) -> M.get compareString name ids) supers;
+            selectValues = selectCandidateValues instanceIds superIds };
           freshPure (Dependency.withScopeContext context
-            (Dependency.mapScopes (selectCandidateValues instanceIds superIds) valueIndices))
+            (Dependency.mapScopes (\mask -> selectValues (restrict mask)) valueIndices))
         }
       };
       freshPure (ClassInventory (append datatypes dictionaries) ds infos valueScopes
         globalCandidates baseMethodEnv (ClassSupports localBindings generation candidateIds conventions wantedScopes deferred newtypes) display externalSchemes)
     });
+  -- Sound over-approximation of classes reachable from this crate's body and
+  -- local instances. Dropping instances of unreferenced classes prevents
+  -- stdlib growth from inflating every group's candidate environment.
+  activeInstanceMask entries checkedInstances names externalSchemes methodEnv generation context rootBody = let {
+    dictToClass = M.fromList compareString (map (\((,) cls (Info _ dict _ _ _)) -> (,) dict cls) entries);
+    addAll acc xs = foldlStrict (\set item -> S.insert compareString item set) acc xs;
+    varClasses name = case M.lookup compareString name methodEnv of {
+      Just ((,) _ cs) -> cs;
+      Nothing -> []
+    };
+    slotClasses i name = let {
+      fromName = varClasses name;
+      fromSym = case generation of {
+        Just table -> varClasses (Dependency.symbolName (Dependency.generatedSymbols table) i);
+        Nothing -> []
+      };
+      fromCtx = case context of {
+        Just (Dependency.ClassContext _ _ read) -> case read i of {
+          Just ((,) cs _) -> cs;
+          Nothing -> []
+        };
+        Nothing -> []
+      }
+    } in append fromName (append fromSym fromCtx);
+    refClasses ref = case ref of {
+      LexicalRef n -> varClasses n;
+      DeclRef i n -> slotClasses i n;
+      LocalRef _ -> []
+    };
+    typePredicates ty = case ty of {
+      SArrow a b -> append (typePredicates a) (typePredicates b);
+      SCon _ ts -> concatMap typePredicates ts;
+      STypeApp a b -> append (typePredicates a) (typePredicates b);
+      SForall _ _ b t -> append (typePredicates b) (typePredicates t);
+      SQualified ps t -> append (concatMap (\(SPredicate c ts) -> (:) c (concatMap typePredicates ts)) ps) (typePredicates t);
+      _ -> []
+    };
+    annPredicates (SAnnotation _ ty) = typePredicates ty;
+    maybeAnnPredicates ann = case ann of { Nothing -> []; Just a -> annPredicates a };
+    modePredicates mode = case mode of { InferRecursive -> []; CheckRecursive a -> annPredicates a };
+    patternClasses pat = case pat of {
+      SOverloadedStringPattern _ eqName fromName -> append (varClasses eqName) (varClasses fromName);
+      SIndexedStringPattern _ eqRef fromRef -> append (refClasses eqRef) (refClasses fromRef);
+      SAnnotatedPattern _ a -> annPredicates a;
+      SLocalAnnotatedPattern _ a -> annPredicates a;
+      SAsPattern _ inner -> patternClasses inner;
+      SLocalAsPattern _ inner -> patternClasses inner;
+      SLazyPattern inner -> patternClasses inner;
+      SNestedPattern _ ps -> concatMap patternClasses ps;
+      SInfixPatternChain first items -> append (patternClasses first) (concatMap (\((,) _ p) -> patternClasses p) items);
+      SRecordPattern _ fields -> concatMap (\((,) _ p) -> patternClasses p) fields;
+      _ -> []
+    };
+    walk acc pending = case pending of {
+      [] -> acc;
+      (:) expr rest -> case expr of {
+        SVar n -> walk (addAll acc (varClasses n)) rest;
+        SGlobal i n -> walk (addAll acc (slotClasses i n)) rest;
+        SApp a b -> walk acc ((:) a ((:) b rest));
+        SLet _ a b -> walk acc ((:) a ((:) b rest));
+        SLocalLet _ a b -> walk acc ((:) a ((:) b rest));
+        SLam _ ann b -> walk (addAll acc (maybeAnnPredicates ann)) ((:) b rest);
+        SLocalLambda _ ann b -> walk (addAll acc (maybeAnnPredicates ann)) ((:) b rest);
+        SAnn b ann -> walk (addAll acc (annPredicates ann)) ((:) b rest);
+        SSignature b ann -> walk (addAll acc (annPredicates ann)) ((:) b rest);
+        SChecked ty b -> walk (addAll acc (typePredicates ty)) ((:) b rest);
+        SLetRec defs b -> let {
+          acc1 = foldlStrict (\s ((,,) _ mode _) -> addAll s (modePredicates mode)) acc defs;
+          next = foldr (\((,,) _ _ rhs) tl -> (:) rhs tl) ((:) b rest) defs
+        } in walk acc1 next;
+        SLocalRec defs b -> let {
+          acc1 = foldlStrict (\s ((,,) _ mode _) -> addAll s (modePredicates mode)) acc defs;
+          next = foldr (\((,,) _ _ rhs) tl -> (:) rhs tl) ((:) b rest) defs
+        } in walk acc1 next;
+        SCase subj alts -> let {
+          acc1 = foldlStrict (\s (SAlternative p _) -> addAll s (patternClasses p)) acc alts;
+          next = foldr (\(SAlternative _ b) tl -> (:) b tl) rest alts
+        } in walk acc1 ((:) subj next);
+        SEquations rows -> let {
+          acc1 = foldlStrict (\s ((,) ps _) -> addAll s (concatMap patternClasses ps)) acc rows;
+          next = foldr (\((,) _ b) tl -> (:) b tl) rest rows
+        } in walk acc1 next;
+        SWanted dict _ -> walk (case M.lookup compareString dict dictToClass of { Just c -> S.insert compareString c acc; Nothing -> acc }) rest;
+        SWantedRefs dict _ -> walk (case M.lookup compareString dict dictToClass of { Just c -> S.insert compareString c acc; Nothing -> acc }) rest;
+        SWantedScope dict _ -> walk (case M.lookup compareString dict dictToClass of { Just c -> S.insert compareString c acc; Nothing -> acc }) rest;
+        SApplyDictionaries fn dicts -> let {
+          acc1 = addAll acc (refClasses fn);
+          acc2 = foldlStrict (\s d -> case M.lookup compareString d dictToClass of { Just c -> S.insert compareString c s; Nothing -> s }) acc1 dicts
+        } in walk acc2 rest;
+        SSharedBind pat a c m f -> walk (addAll acc (patternClasses pat)) ((:) a ((:) c ((:) m ((:) f rest))));
+        SDo stmts b -> let {
+          acc0 = if null stmts then acc else addAll acc (append (varClasses ">>=") (append (varClasses ">>") (append (varClasses "return") (varClasses "fail"))));
+          step ((,) s stk) stmt = case stmt of {
+            SDoBind pat e -> (,) (addAll s (patternClasses pat)) ((:) e stk);
+            SDoThen e -> (,) s ((:) e stk);
+            SDoLet _ ann e -> (,) (addAll s (maybeAnnPredicates ann)) ((:) e stk);
+            SDoLetRec defs -> (,) (foldlStrict (\t ((,,) _ mode _) -> addAll t (modePredicates mode)) s defs)
+              (foldr (\((,,) _ _ rhs) tl -> (:) rhs tl) stk defs)
+          };
+          pair = foldlStrict step ((,) acc0 ((:) b rest)) stmts
+        } in walk (fst pair) (snd pair);
+        SInfixChain a items -> let {
+          acc1 = foldlStrict (\s ((,) (SInfixItem op _ _) _) -> addAll s (varClasses op)) acc items
+        } in walk acc1 ((:) a (foldr (\((,) _ rhs) tl -> (:) rhs tl) rest items));
+        SLeftSection a (SInfixItem op _ _) -> walk (addAll acc (varClasses op)) ((:) a rest);
+        SRightSection (SInfixItem op _ _) a -> walk (addAll acc (varClasses op)) ((:) a rest);
+        SUnaryNeg a -> walk acc ((:) a rest);
+        SRecordConstruct _ fields -> walk acc (foldr (\((,) _ e) tl -> (:) e tl) rest fields);
+        SRecordUpdate a fields -> walk acc ((:) a (foldr (\((,) _ e) tl -> (:) e tl) rest fields));
+        SGuard c b f -> walk acc ((:) c ((:) b ((:) f rest)));
+        SBindDictionaries _ b -> walk acc ((:) b rest);
+        SGivenScope _ b -> walk acc ((:) b rest);
+        SDeclScope _ b -> walk acc ((:) b rest);
+        SSourceDefinition b -> walk acc ((:) b rest);
+        SCallSite _ _ b -> walk acc ((:) b rest);
+        SFixityScope _ b -> walk acc ((:) b rest);
+        _ -> walk acc rest
+      }
+    };
+    localSeeds = foldlStrict (\acc ((,) name inst) ->
+      if M.member compareString name externalSchemes then acc
+      else let {
+        acc1 = addAll (S.insert compareString (instanceClass inst) acc) (concatMap typePredicates (instanceHead inst));
+        acc2 = foldlStrict (\s (SPredicate c ts) -> S.insert compareString c (addAll s (concatMap typePredicates ts))) acc1 (instanceContext inst)
+      } in walk acc2 (map snd (instanceMethods inst))) S.empty (zip names checkedInstances);
+    initialActive = walk localSeeds [rootBody];
+    closeStep current = let {
+      afterSupers = foldlStrict (\acc ((,) cls (Info decl _ _ _ _)) ->
+        if S.member compareString cls acc
+        then let {
+          acc1 = foldlStrict (\s (SPredicate sc ts) -> S.insert compareString sc (addAll s (concatMap typePredicates ts))) acc (superclasses decl)
+        } in addAll acc1 (concatMap (\((,) _ ty) -> typePredicates ty) (classMethods decl))
+        else acc) current entries;
+      afterInsts = foldlStrict (\acc inst ->
+        if S.member compareString (instanceClass inst) acc
+        then foldlStrict (\s (SPredicate pc ts) -> S.insert compareString pc (addAll s (concatMap typePredicates ts))) acc (instanceContext inst)
+        else acc) afterSupers checkedInstances
+    } in if S.size afterInsts == S.size current then current else closeStep afterInsts;
+    active = closeStep initialActive
+  } in I.fromList (mapMaybe (\((,) idx inst) ->
+    if S.member compareString (instanceClass inst) active then Just idx else Nothing)
+    (zip (range 0 (length checkedInstances - 1)) checkedInstances));
   lowerClassesBody :: Maybe ((,) (Map String SType) ([] String)) ->
                       Set String ->
                       Dependency.ValueScopes IntSet ->
@@ -874,7 +1021,7 @@ module Bootstrap.Classes where {
   lowerClassesBody = lowerClassesBodyWithImports M.empty;
   lowerClassesBodyWithImports conventions config imported valueIndices instanceIndices datatypes instances body base classes =
     do {
-      inventory <- prepareClassesWithHeaders (declaredHeaders body) conventions config imported valueIndices instanceIndices
+      inventory <- prepareClassesInBody S.empty (Just body) (declaredHeaders body) conventions config imported valueIndices instanceIndices
         datatypes instances base classes;
       finishClassesBody inventory body
     };

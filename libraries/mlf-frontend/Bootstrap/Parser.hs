@@ -2258,7 +2258,8 @@ module Bootstrap.Parser where {
         strictFields = concatMap (\((,,) _ s _) -> s) constructorRows;
         recordFields = concatMap (\((,,) _ _ r) -> r) constructorRows
       };
-      derivedNames <- byMlfHaskell derivingClause (pPure []);
+      derivedNames <- bySurface derivingClause (pPure []);
+      sharedSyntax <- byMlfHaskell (pPure False) (pPure True);
       let {
         decl =
           if all
@@ -2271,7 +2272,7 @@ module Bootstrap.Parser where {
           then DataDecl name (map (\((,) n _) -> n) parameters) constructors
           else DataDeclK name parameters constructors
       };
-      derived <- pEither (buildDerivedInstances name parameters constructors derivedNames);
+      derived <- pEither (buildDerivedInstances sharedSyntax name parameters constructors recordFields derivedNames);
       pPure ((,,,) decl derived strictFields recordFields)
     };
   newtypeDeclaration :: Parser ((,,,) DataDecl ([] SInstanceDecl) ((,) String String) ([] RecordFieldDecl));
@@ -2311,6 +2312,7 @@ module Bootstrap.Parser where {
         (pLook (pChoices ((:) (pToken "deriving") ((:) (pToken ";") ((:) (pToken "}") [])))))
         (pFail "newtype declarations must have exactly one constructor with one field");
       derivedNames <- derivingClause;
+      sharedSyntax <- byMlfHaskell (pPure False) (pPure True);
       let {
         constructors = (:) (ConstructorDecl ctor ((:) field [])) [];
         decl =
@@ -2324,7 +2326,7 @@ module Bootstrap.Parser where {
           then DataDecl name (map (\((,) n _) -> n) parameters) constructors
           else DataDeclK name parameters constructors
       };
-      derived <- pEither (buildDerivedInstances name parameters constructors derivedNames);
+      derived <- pEither (buildDerivedInstances sharedSyntax name parameters constructors recordFields derivedNames);
       pPure ((,,,) decl derived ((,) name ctor) recordFields)
     };
   derivingClause :: Parser ([] String);
@@ -2335,73 +2337,94 @@ module Bootstrap.Parser where {
          pChoice (pParens (pSepBy upperReference (pToken ",")))
            (pMap (\n -> (:) n []) upperReference)
        });
-  buildDerivedInstances :: String ->
+  buildDerivedInstances :: Bool ->
+                           String ->
                            [] ((,) String Kind) ->
                            [] ConstructorDecl ->
+                           [] RecordFieldDecl ->
                            [] String -> Either String ([] SInstanceDecl);
-  buildDerivedInstances name parameters constructors classes =
+  buildDerivedInstances sharedSyntax name parameters constructors recordFields classes =
     case classes of {
       [] -> Right [];
       _ ->
         let {
           normalize cls =
-            if (eqString cls "Eq" || eqString cls "MLF.Primitive.Eq")
-            then Right "Eq"
-            else Left ("deriving only supports Eq in mlf-haskell-v1; unsupported class: " ++ cls)
+            let { leaf = referenceLeaf cls } in
+            if (eqString leaf "Eq" || (eqString leaf "Ord" || eqString leaf "Show"))
+            then let {
+              classRef =
+                if not sharedSyntax && (eqString cls leaf || eqString cls ("MLF.Primitive." ++ leaf))
+                then "$MLF.Primitive." ++ leaf
+                else "$MLF.Deriving." ++ cls
+            } in Right ((,) leaf classRef)
+            else Left ("deriving supports Eq, Ord, and Show; unsupported class: " ++ cls);
+          checkUnique seen rest =
+            case rest of {
+              [] -> Right ();
+              (:) ((,) cls _) more ->
+                if Set.member compareString cls seen
+                then Left ("duplicate derived class: " ++ cls)
+                else checkUnique (Set.insert compareString cls seen) more
+            };
+          recordMap =
+            M.fromList compareString
+              (map (\(RecordFieldDecl _ ctor fields) -> (,) ctor fields) recordFields);
+          buildOne ((,) leaf classRef) =
+            if eqString leaf "Eq"
+            then deriveEqInstance classRef name parameters constructors
+            else if eqString leaf "Ord"
+                 then deriveOrdInstance classRef name parameters constructors
+                 else deriveShowInstance classRef name parameters constructors recordMap
         } in
         do {
           normalized <- traverseEither normalize classes;
-          if length normalized /= Set.size (Set.fromList compareString normalized)
-          then Left "duplicate derived class: Eq"
-          else do {
-                 inst <- deriveEqInstance name parameters constructors;
-                 Right ((:) inst [])
-               }
+          checkUnique Set.empty normalized;
+          traverseEither buildOne normalized
         }
     };
-  collectDerivedEqVars :: Map String Kind -> Field -> Either String ([] String);
-  collectDerivedEqVars kinds field =
+  fieldToDerivedSType :: String -> Map String Kind -> Field -> Either String SType;
+  fieldToDerivedSType cls kinds field =
     case field of {
       Parameter n ->
         case M.lookup compareString n kinds of {
-          Nothing -> Right [];
-          Just Star -> Right ((:) n []);
-          Just _ -> Left ("cannot derive Eq for higher-kinded type parameter: " ++ n)
+          Just Star -> Right (STVar n);
+          Nothing -> Right (STVar n);
+          Just _ -> Left ("cannot derive " ++ (cls ++ (" for higher-kinded type parameter: " ++ n)))
         };
-      Applied _ fields -> mapEither concat (traverseEither (collectDerivedEqVars kinds) fields);
+      Applied ctor fields -> mapEither (SCon ctor) (traverseEither (fieldToDerivedSType cls kinds) fields);
       Application f a ->
         do {
-          left <- collectDerivedEqVars kinds f;
-          right <- collectDerivedEqVars kinds a;
-          Right (append left right)
+          left <- fieldToDerivedSType cls kinds f;
+          right <- fieldToDerivedSType cls kinds a;
+          Right (STypeApp left right)
         };
-      Function _ _ -> Left "cannot derive Eq for datatype with function or quantified field";
-      Quantified _ _ _ -> Left "cannot derive Eq for datatype with function or quantified field"
+      Function _ _ -> Left ("cannot derive " ++ (cls ++ " for datatype with function or quantified field"));
+      Quantified _ _ _ -> Left ("cannot derive " ++ (cls ++ " for datatype with function or quantified field"))
     };
-  deriveEqInstance :: String ->
-                      [] ((,) String Kind) ->
-                      [] ConstructorDecl -> Either String SInstanceDecl;
-  deriveEqInstance name parameters constructors =
+  derivedContextPredicates :: String ->
+                              [] ((,) String Kind) ->
+                              [] ConstructorDecl -> Either String ([] SPredicate);
+  derivedContextPredicates cls parameters constructors =
     let {
       kinds = M.fromList compareString parameters;
-      allFields = concatMap (\(ConstructorDecl _ fields) -> fields) constructors
+      allFields = concatMap (\(ConstructorDecl _ fields) -> fields) constructors;
+      tag = "$MLF.Primitive." ++ cls
     } in
+    mapEither (\tys -> (:) (SPredicate "$MLF.Derived" []) (map (\ty -> SPredicate tag ((:) ty [])) tys))
+      (traverseEither (fieldToDerivedSType cls kinds) allFields);
+  deriveEqInstance :: String ->
+                      String ->
+                      [] ((,) String Kind) ->
+                      [] ConstructorDecl -> Either String SInstanceDecl;
+  deriveEqInstance classRef name parameters constructors =
     do {
-      referenced <- mapEither concat (traverseEither (collectDerivedEqVars kinds) allFields);
+      contextPreds <- derivedContextPredicates "Eq" parameters constructors;
       let {
-        usedSet = Set.fromList compareString referenced;
-        contextPreds =
-          concatMap
-            (\((,) param _) ->
-               if Set.member compareString param usedSet
-               then (:) (SPredicate "$MLF.Primitive.Eq" ((:) (STVar param) [])) []
-               else [])
-            parameters;
         headType = SCon name (map (\((,) param _) -> STVar param) parameters);
         method = derivedEqMethod constructors
       };
       Right
-        (SInstanceDecl parameters contextPreds "$MLF.Primitive.Eq" ((:) headType [])
+        (SInstanceDecl parameters contextPreds classRef ((:) headType [])
            ((:) ((,) "==" method) []))
     };
   derivedEqMethod :: [] ConstructorDecl -> SExpr;
@@ -2439,6 +2462,156 @@ module Bootstrap.Parser where {
              (derivedEqFields rest))
           (SBoolLit False)
     };
+  deriveOrdInstance :: String ->
+                       String ->
+                       [] ((,) String Kind) ->
+                       [] ConstructorDecl -> Either String SInstanceDecl;
+  deriveOrdInstance classRef name parameters constructors =
+    do {
+      contextPreds <- derivedContextPredicates "Ord" parameters constructors;
+      let {
+        headType = SCon name (map (\((,) param _) -> STVar param) parameters);
+        method = derivedOrdMethod constructors
+      };
+      Right
+        (SInstanceDecl parameters contextPreds classRef ((:) headType [])
+           ((:) ((,) "compare" method) []))
+    };
+  derivedOrdMethod :: [] ConstructorDecl -> SExpr;
+  derivedOrdMethod constructors =
+    let {
+      count = length constructors;
+      indexed = if count == 0 then [] else zip (range 0 (count - 1)) constructors;
+      tagFn =
+        SLam "$ordVal" Nothing
+          (SCase (SVar "$ordVal")
+             (map (\((,) idx (ConstructorDecl ctor fields)) ->
+                     SAlternative (SConstructorPattern ctor (replicate (length fields) Nothing)) (SIntLit idx))
+                indexed));
+      branch ((,) idx (ConstructorDecl ctor fields)) =
+        let {
+          arity = length fields;
+          indices = if arity == 0 then [] else range 0 (arity - 1);
+          leftVars = map (\i -> "$ordL" ++ showInt i) indices;
+          rightVars = map (\i -> "$ordR" ++ showInt i) indices;
+          matchRight =
+            SAlternative (SConstructorPattern ctor (map Just rightVars))
+              (derivedOrdFields (zip leftVars rightVars));
+          mismatchExpr =
+            if idx == 0
+            then SConstructor "$MLF.Primitive.LT"
+            else if idx == count - 1
+                 then SConstructor "$MLF.Primitive.GT"
+                 else SApp
+                        (SApp
+                           (SApp (SPrimitive PIfThenElse)
+                              (SApp (SApp (SPrimitive PLtInt) (SIntLit idx))
+                                 (SApp (SVar "$ordTag") (SVar "$ordRight"))))
+                           (SConstructor "$MLF.Primitive.LT"))
+                        (SConstructor "$MLF.Primitive.GT");
+          rightArms =
+            if count == 1
+            then (:) matchRight []
+            else (:) matchRight ((:) (SAlternative (SDefaultPattern Nothing) mismatchExpr) [])
+        } in
+        SAlternative (SConstructorPattern ctor (map Just leftVars))
+          (SCase (SVar "$ordRight") rightArms);
+      body = SCase (SVar "$ordLeft") (map branch indexed);
+      wrapped = if count >= 3 then SLet "$ordTag" tagFn body else body
+    } in
+    SLam "$ordLeft" Nothing (SLam "$ordRight" Nothing wrapped);
+  derivedOrdFields :: [] ((,) String String) -> SExpr;
+  derivedOrdFields pairs =
+    case pairs of {
+      [] -> SConstructor "$MLF.Primitive.EQ";
+      (:) ((,) l r) [] -> SApp (SApp (SVar "$MLF.Primitive.compare") (SVar l)) (SVar r);
+      (:) ((,) l r) rest ->
+        SCase (SApp (SApp (SVar "$MLF.Primitive.compare") (SVar l)) (SVar r))
+          ((:) (SAlternative (SConstructorPattern "$MLF.Primitive.EQ" []) (derivedOrdFields rest))
+             ((:) (SAlternative (SDefaultPattern (Just "$ordStep")) (SVar "$ordStep")) []))
+    };
+  derivedConsChar :: Int -> SExpr -> SExpr;
+  derivedConsChar code rest = SApp (SApp (SConstructor ":") (SApp (SPrimitive PCharFromCode) (SIntLit code))) rest;
+  derivedPrependChars :: String -> SExpr -> SExpr;
+  derivedPrependChars text rest =
+    let {
+      go i acc =
+        if i < 0 then acc
+        else go (i - 1) (derivedConsChar (stringCodeAt text i) acc)
+    } in go (stringLength text - 1) rest;
+  deriveShowInstance :: String ->
+                        String ->
+                        [] ((,) String Kind) ->
+                        [] ConstructorDecl ->
+                        Map String ([] String) -> Either String SInstanceDecl;
+  deriveShowInstance classRef name parameters constructors recordMap =
+    do {
+      contextPreds <- derivedContextPredicates "Show" parameters constructors;
+      let {
+        headType = SCon name (map (\((,) param _) -> STVar param) parameters);
+        method = derivedShowMethod constructors recordMap
+      };
+      Right
+        (SInstanceDecl parameters contextPreds classRef ((:) headType [])
+           ((:) ((,) "showsPrec" method) []))
+    };
+  derivedShowMethod :: [] ConstructorDecl -> Map String ([] String) -> SExpr;
+  derivedShowMethod constructors recordMap =
+    let {
+      hasNonNullary = any (\(ConstructorDecl _ fields) -> not (null fields)) constructors;
+      showParenFn =
+        SLam "$showCond" Nothing (SLam "$showBody" Nothing (SLam "$showTail" Nothing
+          (SApp
+             (SApp
+                (SApp (SPrimitive PIfThenElse) (SVar "$showCond"))
+                (derivedConsChar 40 (SApp (SVar "$showBody") (derivedConsChar 41 (SVar "$showTail")))))
+             (SApp (SVar "$showBody") (SVar "$showTail")))));
+      showPosFields vars endExpr =
+        case vars of {
+          [] -> endExpr;
+          (:) v rest ->
+            derivedConsChar 32
+              (SApp (SApp (SApp (SVar "$MLF.Primitive.showsPrec") (SIntLit 11)) (SVar v))
+                 (showPosFields rest endExpr))
+        };
+      showRecFields first pairs endExpr =
+        case pairs of {
+          [] -> derivedPrependChars "}" endExpr;
+          (:) ((,) fname v) rest ->
+            let { prefix = if first then fname ++ " = " else ", " ++ (fname ++ " = ") } in
+            derivedPrependChars prefix
+              (SApp (SApp (SApp (SVar "$MLF.Primitive.showsPrec") (SIntLit 0)) (SVar v))
+                 (showRecFields False rest endExpr))
+        };
+      branch (ConstructorDecl ctor fields) =
+        let {
+          arity = length fields;
+          indices = if arity == 0 then [] else range 0 (arity - 1);
+          vars = map (\i -> "$showF" ++ showInt i) indices;
+          rhs =
+            if arity == 0
+            then derivedPrependChars ctor (SVar "$showRest")
+            else let {
+                   inner =
+                     case M.lookup compareString ctor recordMap of {
+                       Just fnames ->
+                         if length fnames == arity
+                         then derivedPrependChars (ctor ++ " {") (showRecFields True (zip fnames vars) (SVar "$showOut"))
+                         else derivedPrependChars ctor (showPosFields vars (SVar "$showOut"));
+                       Nothing -> derivedPrependChars ctor (showPosFields vars (SVar "$showOut"))
+                     }
+                 } in
+                 SApp
+                   (SApp
+                      (SApp (SVar "$showParen") (SApp (SApp (SPrimitive PLtInt) (SIntLit 10)) (SVar "$showPrec")))
+                      (SLam "$showOut" Nothing inner))
+                   (SVar "$showRest")
+        } in
+        SAlternative (SConstructorPattern ctor (map Just vars)) rhs;
+      body = SCase (SVar "$showVal") (map branch constructors);
+      wrapped = if hasNonNullary then SLet "$showParen" showParenFn body else body
+    } in
+    SLam "$showPrec" Nothing (SLam "$showVal" Nothing (SLam "$showRest" Nothing wrapped));
   fieldType :: Parser Field;
   fieldType =
     pChoice

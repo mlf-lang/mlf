@@ -164,6 +164,12 @@ v_charFromCode n = chr (bounded "invalid Char codepoint" 0x10ffff n)
 instance Eq String where
   (==) = v_eqString
 
+instance Ord String where
+  compare (String a _ _) (String b _ _) = compare a b
+
+instance Show String where
+  showsPrec d (String a _ _) = showsPrec d a
+
 instance TextLiteral.IsString String where
   fromString = literal
 v_ioReturn :: a -> IO a

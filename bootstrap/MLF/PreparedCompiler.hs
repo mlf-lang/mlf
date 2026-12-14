@@ -1100,6 +1100,15 @@ lowerPrepared context root program = do
       Inference
       root
       (Classes.canonicalSourceHeaders S.empty builtinData builtinClasses ds cs)
+  simplifiedInstances <-
+    sourcePhase
+      Inference
+      root
+      ( Standalone.simplifyPreparedInstances
+          (append builtinClasses ownClasses)
+          (map snd builtinInstances)
+          instances
+      )
   lowered <-
     sourcePhase
       Inference
@@ -1110,7 +1119,7 @@ lowerPrepared context root program = do
           ( SClassProgram
               (append builtinData ownData)
               (append builtinClasses ownClasses)
-              (append (map snd builtinInstances) instances)
+              (append (map snd builtinInstances) simplifiedInstances)
               body
           )
       )
