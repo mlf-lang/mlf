@@ -208,13 +208,6 @@ module Bootstrap.Bitstream (
       Just page -> V.at page (V.fromInt (63 - andInt ordinal 63));
       Nothing -> panic "missing ordinal in writer directory"
     };
-  internPlanned entry keys count entries pages = let {
-    child = case entry of { ENode _ [a] -> a; ENode _ [a,b] -> max a b; _ -> (-1) };
-    ordinal = child + 1
-  } in if child < 0 then internNodeKey entry keys else
-    if ordinal == count then MissingNode (\_ -> keys)
-    else if compareEntry (plannedEntry ordinal count entries pages) entry == 0 then ExistingNode ordinal
-    else internNodeKey entry keys;
   -- Descriptors name common generated shapes. A hit reuses only a
   -- completely admitted node with the same tags and scalar payloads.
   data AtomShapes = AtomShapes Int Int Int Int Int | NamedAtomShapes Int Int Int Int Int Int |
@@ -272,7 +265,6 @@ module Bootstrap.Bitstream (
       else keyBranch prefix left (keyInsert key value right)
   };
   data EntryIndex = EntryIndex (KeyIndex EntryBucket);
-  data EntryLookup = ExistingEntry Int | MissingEntry (Int -> EntryIndex);
   emptyEntryIndex = EntryIndex KeyEmpty;
   mixEntry hash word = xorInt (hash * 1099511628211) word;
   entryHash entry = case entry of {
@@ -281,25 +273,58 @@ module Bootstrap.Bitstream (
     EText value -> mixEntry 3 value;
     ENode tag children -> foldlStrict mixEntry (mixEntry 4 tag) children
   };
-  internIndexed entry index = internIndexedAt (entryHash entry) entry index;
-  internIndexedAt hash entry (EntryIndex buckets) =
-    let { insert bucket = EntryIndex (keyInsert hash bucket buckets) } in
-    case keyLookup hash buckets of {
-      Nothing -> MissingEntry (\value -> insert (UniqueEntry entry value));
-      Just (UniqueEntry old value) -> if compareEntry entry old == 0 then ExistingEntry value
-        else MissingEntry (\next -> insert (CollidingEntries
-          (M.insert compareEntry entry next (M.singleton old value))));
-      Just (CollidingEntries entries) -> case intern compareEntry entry entries of {
-        Found value -> ExistingEntry value;
-        Inserted fill -> MissingEntry (\value -> insert (CollidingEntries (fill value)))
-      }
-    };
+  keyLookupInt :: Int -> KeyIndex Int -> Int;
+  keyLookupInt key tree = case tree of {
+    KeyEmpty -> 0 - 1;
+    KeyTip previous value -> if key == previous then value else 0 - 1;
+    KeyBranch prefix left right ->
+      if KeyBits.left key prefix then keyLookupInt key left else keyLookupInt key right
+  };
+  lookupBucketInt :: Int -> Entry -> KeyIndex EntryBucket -> Int;
+  lookupBucketInt hash entry tree = case tree of {
+    KeyEmpty -> 0 - 1;
+    KeyTip previous bucket ->
+      if hash /= previous then 0 - 1
+      else case bucket of {
+        UniqueEntry old value -> if compareEntry entry old == 0 then value else 0 - 1;
+        CollidingEntries entries -> case M.lookup compareEntry entry entries of {
+          Nothing -> 0 - 1;
+          Just value -> value
+        }
+      };
+    KeyBranch prefix left right ->
+      if KeyBits.left hash prefix then lookupBucketInt hash entry left else lookupBucketInt hash entry right
+  };
+  insertBucket :: Int -> Entry -> Int -> KeyIndex EntryBucket -> KeyIndex EntryBucket;
+  insertBucket hash entry index tree = case tree of {
+    KeyEmpty -> keyTip hash (UniqueEntry entry index);
+    KeyTip previous bucket ->
+      if hash /= previous
+      then keyLink hash (keyTip hash (UniqueEntry entry index)) previous tree
+      else case bucket of {
+        UniqueEntry old value ->
+          if compareEntry entry old == 0 then keyTip hash (UniqueEntry entry index)
+          else keyTip hash (CollidingEntries
+            (M.insert compareEntry entry index (M.singleton old value)));
+        CollidingEntries entries ->
+          keyTip hash (CollidingEntries (M.insert compareEntry entry index entries))
+      };
+    KeyBranch prefix left right ->
+      if KeyBits.nomatch hash prefix
+      then keyLink hash (keyTip hash (UniqueEntry entry index)) prefix tree
+      else if KeyBits.left hash prefix then keyBranch prefix (insertBucket hash entry index left) right
+      else keyBranch prefix left (insertBucket hash entry index right)
+  };
+  internIndexedInsert :: Entry -> Int -> EntryIndex -> Either Int EntryIndex;
+  internIndexedInsert entry index (EntryIndex buckets) =
+    let { hash = entryHash entry; found = seq hash (lookupBucketInt hash entry buckets) } in
+    if found >= 0 then Left found
+    else Right (EntryIndex (insertBucket hash entry index buckets));
   -- Scalar keys and bounded shallow constructors have an exact integer
   -- identity. Other constructors keep hash-narrowed, full-key comparison.
   -- Packed keys use two arity bits, disjoint fixed-width tag/child fields,
   -- and at most 63 bits. These are indexes only; wire entries are unchanged.
   data NodeIndex = NodeIndex (KeyIndex Int) (KeyIndex Int) (KeyIndex Int) (KeyIndex Int) EntryIndex;
-  data NodeLookup = ExistingNode Int | MissingNode (Int -> NodeIndex);
   emptyNodeIndex = NodeIndex KeyEmpty KeyEmpty KeyEmpty KeyEmpty emptyEntryIndex;
   shortNodeKey tag children =
     if tag < 0 || tag >= 65536 then Nothing else case children of {
@@ -313,27 +338,28 @@ module Bootstrap.Bitstream (
           (orInt (shiftLInt a 12) (orInt (shiftLInt b 29) (shiftLInt c 46))))) else Nothing;
       _ -> Nothing
     };
-  internNodeKey entry (NodeIndex ints bits texts short constructors) = case entry of {
-    EInt key -> case keyLookup key ints of {
-      Just value -> ExistingNode value;
-      Nothing -> MissingNode (\value -> NodeIndex (keyInsert key value ints) bits texts short constructors)
-    };
-    EBits key -> case keyLookup key bits of {
-      Just value -> ExistingNode value;
-      Nothing -> MissingNode (\value -> NodeIndex ints (keyInsert key value bits) texts short constructors)
-    };
-    EText key -> case keyLookup key texts of {
-      Just value -> ExistingNode value;
-      Nothing -> MissingNode (\value -> NodeIndex ints bits (keyInsert key value texts) short constructors)
-    };
+  internNodeInsert :: Entry -> Int -> NodeIndex -> Either Int NodeIndex;
+  internNodeInsert entry value (NodeIndex ints bits texts short constructors) = case entry of {
+    EInt key ->
+      let { found = keyLookupInt key ints } in
+      if found >= 0 then Left found
+      else Right (NodeIndex (keyInsert key value ints) bits texts short constructors);
+    EBits key ->
+      let { found = keyLookupInt key bits } in
+      if found >= 0 then Left found
+      else Right (NodeIndex ints (keyInsert key value bits) texts short constructors);
+    EText key ->
+      let { found = keyLookupInt key texts } in
+      if found >= 0 then Left found
+      else Right (NodeIndex ints bits (keyInsert key value texts) short constructors);
     ENode tag children -> case shortNodeKey tag children of {
-      Just key -> case keyLookup key short of {
-        Just value -> ExistingNode value;
-        Nothing -> MissingNode (\value -> NodeIndex ints bits texts (keyInsert key value short) constructors)
-      };
-      Nothing -> case internIndexed entry constructors of {
-        ExistingEntry value -> ExistingNode value;
-        MissingEntry following -> MissingNode (\value -> NodeIndex ints bits texts short (following value))
+      Just key ->
+        let { found = keyLookupInt key short } in
+        if found >= 0 then Left found
+        else Right (NodeIndex ints bits texts (keyInsert key value short) constructors);
+      Nothing -> case internIndexedInsert entry value constructors of {
+        Left old -> Left old;
+        Right next -> Right (NodeIndex ints bits texts short next)
       }
     }
   };
@@ -422,19 +448,27 @@ module Bootstrap.Bitstream (
     };
   entryEdges :: Entry -> Int;
   entryEdges entry = case entry of { ENode _ children -> length children; _ -> 0 };
+  internPlannedDirect :: Entry -> NodeIndex -> Int -> [] Entry -> KeyIndex (V.IndexVec Int Entry) -> Either Int NodeIndex;
+  internPlannedDirect entry keys count entries pages = let {
+    child = case entry of { ENode _ [a] -> a; ENode _ [a,b] -> max a b; _ -> (0 - 1) };
+    ordinal = child + 1
+  } in if child < 0 then internNodeInsert entry count keys else
+    if ordinal == count then Right keys
+    else if compareEntry (plannedEntry ordinal count entries pages) entry == 0 then Left ordinal
+    else internNodeInsert entry count keys;
   planEntry :: Limits -> [] EncodeTask -> [] Int -> Entry -> PlanState ->
     Either String PlanProgress;
   planEntry limits tasks stack entry state@(PlanState symbols (Nodes keys entries count edges saved pages) work) =
-    case internPlanned entry keys count entries pages of {
-      ExistingNode index -> planId limits tasks stack index state;
-      MissingNode following -> do {
+    case internPlannedDirect entry keys count entries pages of {
+      Left index -> planId limits tasks stack index state;
+      Right updatedKeys -> do {
         ensure (count < maxNodes limits) "binary node count limit exceeded";
         let { arity = entryEdges entry };
         ensure (arity <= maxEdges limits - edges) "binary edge count limit exceeded";
         let {
           nextCount = count + 1;
           nextEdges = edges + arity;
-          nextNodes = pushNode (following count) entry entries nextCount nextEdges saved pages
+          nextNodes = pushNode updatedKeys entry entries nextCount nextEdges saved pages
         };
         seq nextCount (seq nextEdges (planId limits tasks stack count
           (PlanState symbols nextNodes work)))
@@ -1197,92 +1231,120 @@ module Bootstrap.Bitstream (
         Right geometry -> encodeTablesOwned schema geometry tables
       }
     };
-  -- The owned encoder can retain a partially filled byte across fields.
-  -- Flush each complete byte once; public putBits keeps its read/modify/write
-  -- semantics for callers writing into an existing buffer. The continuation
-  -- carries byte index, occupied bits and pending byte without an IO tuple.
-  -- Planning has admitted finite field values. Force the computed byte here
-  -- so each step carries a scalar instead of a thunk capturing the bit state.
-  -- At most 56 source bits plus seven pending bits fit in a nonnegative
-  -- Int64. Merge once, then flush complete bytes without rebuilding each
-  -- byte from the original field. Wider fields retain the bounded split.
+  -- The owned encoder retains a partially filled byte across fields without
+  -- CPS closures or IO tuples by packing (byteIndex, usedBits, pendingByte)
+  -- into a single nonnegative Int: (index << 11) | (used << 8) | pending.
+  -- This keeps every hot write loop strictly inside Core.isDirectIOPrimitive
+  -- (writeByteArray / ioReturn / ioBind) on both GHC and native MLF.
+  -- Thin CPS wrappers packedBits/packedByte/packedVar/packedEntry/packedFinish
+  -- delegate directly to the flat Direct-IO writers for test compatibility.
   packedBits :: forall a. ByteArray -> Int -> Int -> Int -> Int -> Int ->
     (Int -> Int -> Int -> IO a) -> IO a;
-  packedBits bytes index used pending width bits next =
-    if width == 0 then next index used pending
+  packedBits bytes index used pending width bits next = do {
+    st <- writeBitsIO bytes index used pending width bits;
+    next (writerIndex st) (writerUsed st) (writerPending st)
+  };
+  packedByte :: forall a. ByteArray -> Int -> Int -> Int -> Int ->
+    (Int -> Int -> Int -> IO a) -> IO a;
+  packedByte bytes index used pending bits next = do {
+    st <- writeByteIO bytes index used pending bits;
+    next (writerIndex st) (writerUsed st) (writerPending st)
+  };
+  packedVar :: forall a. ByteArray -> Int -> Int -> Int -> Int ->
+    (Int -> Int -> Int -> IO a) -> IO a;
+  packedVar bytes index used pending bits next = do {
+    st <- writeVarIO bytes index used pending bits;
+    next (writerIndex st) (writerUsed st) (writerPending st)
+  };
+  packWriterState :: Int -> Int -> Int -> Int;
+  packWriterState index used pending =
+    orInt (shiftLInt index 11) (orInt (shiftLInt used 8) pending);
+  writerIndex :: Int -> Int;
+  writerIndex st = unsignedShiftRInt st 11;
+  writerUsed :: Int -> Int;
+  writerUsed st = andInt (unsignedShiftRInt st 8) 7;
+  writerPending :: Int -> Int;
+  writerPending st = andInt st 255;
+  writeFieldIO :: ByteArray -> Int -> Int -> Int -> IO Int;
+  writeFieldIO bytes index width bits =
+    if width >= 16 then do {
+      writeByteArray bytes index (andInt bits 255);
+      writeByteArray bytes (index + 1) (andInt (unsignedShiftRInt bits 8) 255);
+      let { nextIdx = index + 2; nextW = width - 16; rest = unsignedShiftRInt bits 16 };
+      seq nextIdx (seq nextW (seq rest (writeFieldIO bytes nextIdx nextW rest)))
+    } else if width < 8 then
+      let { st = packWriterState index width bits } in seq st (ioReturn st)
+    else do {
+      writeByteArray bytes index (andInt bits 255);
+      let { st = packWriterState (index + 1) (width - 8) (unsignedShiftRInt bits 8) };
+      seq st (ioReturn st)
+    };
+  writeBitsIO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO Int;
+  writeBitsIO bytes index used pending width bits =
+    if width == 0 then let { st = packWriterState index used pending } in seq st (ioReturn st)
     else if width <= 56 then let {
       mask = shiftLInt 1 width - 1;
-      field = orInt pending (shiftLInt (andInt bits mask) used)
-    } in seq field (packedField bytes index (used + width) field next)
+      field = orInt pending (shiftLInt (andInt bits mask) used);
+      totalWidth = used + width
+    } in seq field (seq totalWidth (writeFieldIO bytes index totalWidth field))
     else let {
       room = 8 - used;
       amount = min room width;
       mask = shiftLInt 1 amount - 1;
       byte = orInt pending (shiftLInt (andInt bits mask) used)
-    } in seq byte (if width < room then next index (used + width) byte else do {
+    } in seq byte (if width < room then
+      let { st = packWriterState index (used + width) byte } in seq st (ioReturn st)
+    else do {
       writeByteArray bytes index byte;
-      packedBits bytes (index + 1) 0 0 (width - room) (unsignedShiftRInt bits room) next
+      let { nextIdx = index + 1; nextW = width - room; nextBits = unsignedShiftRInt bits room };
+      seq nextIdx (seq nextW (seq nextBits (writeBitsIO bytes nextIdx 0 0 nextW nextBits)))
     });
-  packedField :: forall a. ByteArray -> Int -> Int -> Int ->
-    (Int -> Int -> Int -> IO a) -> IO a;
-  packedField bytes index width bits next =
-    if width >= 16 then do {
-      writeByteArray bytes index (andInt bits 255);
-      writeByteArray bytes (index + 1) (andInt (unsignedShiftRInt bits 8) 255);
-      let { rest = unsignedShiftRInt bits 16 };
-      seq rest (packedField bytes (index + 2) (width - 16) rest next)
-    } else if width < 8 then next index width bits else do {
-      writeByteArray bytes index (andInt bits 255);
-      let { rest = unsignedShiftRInt bits 8 };
-      seq rest (packedField bytes (index + 1) (width - 8) rest next)
-    };
-  -- A varint emits an already bounded byte. Across any pending-bit offset,
-  -- that byte flushes exactly one output byte and preserves the offset.
-  -- Avoid reentering the general-width writer for its remaining high bits.
-  packedByte :: forall a. ByteArray -> Int -> Int -> Int -> Int ->
-    (Int -> Int -> Int -> IO a) -> IO a;
-  packedByte bytes index used pending bits next = let {
+  writeByteIO :: ByteArray -> Int -> Int -> Int -> Int -> IO Int;
+  writeByteIO bytes index used pending bits = let {
     byte = andInt (orInt pending (shiftLInt bits used)) 255;
-    following = unsignedShiftRInt bits (8 - used)
-  } in seq byte (do {
+    following = unsignedShiftRInt bits (8 - used);
+    st = packWriterState (index + 1) used following
+  } in seq byte (seq st (do {
     writeByteArray bytes index byte;
-    seq following (next (index + 1) used following)
-  });
-  -- The final varint byte can use the caller's continuation directly.
-  packedVar :: forall a. ByteArray -> Int -> Int -> Int -> Int ->
-    (Int -> Int -> Int -> IO a) -> IO a;
-  packedVar bytes index used pending bits next =
-    if unsignedLtInt bits 128 then packedByte bytes index used pending bits next
-    else packedByte bytes index used pending (orInt (andInt bits 127) 128)
-      (\i u p -> packedVar bytes i u p (unsignedShiftRInt bits 7) next);
-  -- Two bounded references fit the general writer's 56-bit field. Keep the
-  -- low reference within its own width, including when testing raw values.
-  packedRefs :: forall a. ByteArray -> Int -> [] Int -> Int -> Int -> Int ->
-    (Int -> Int -> Int -> IO a) -> IO a;
-  packedRefs bytes width references index used pending next = case references of {
-    [] -> next index used pending;
+    ioReturn st
+  }));
+  writeVarIO :: ByteArray -> Int -> Int -> Int -> Int -> IO Int;
+  writeVarIO bytes index used pending bits =
+    if unsignedLtInt bits 128 then writeByteIO bytes index used pending bits
+    else do {
+      st <- writeByteIO bytes index used pending (orInt (andInt bits 127) 128);
+      let { rest = unsignedShiftRInt bits 7 };
+      seq rest (writeVarIO bytes (writerIndex st) (writerUsed st) (writerPending st) rest)
+    };
+  writeFinishIO :: ByteArray -> Int -> IO Int;
+  writeFinishIO bytes st =
+    let { index = writerIndex st; used = writerUsed st; pending = writerPending st } in
+    seq index (seq used (seq pending (do {
+      if used == 0 then ioReturn () else writeByteArray bytes index pending;
+      ioReturn (index * 8 + used)
+    })));
+  packedRefs :: ByteArray -> Int -> [] Int -> Int -> IO Int;
+  packedRefs bytes width references st = case references of {
+    [] -> ioReturn st;
     (:) first more -> case more of {
-      [] -> packedBits bytes index used pending width first next;
+      [] -> writeBitsIO bytes (writerIndex st) (writerUsed st) (writerPending st) width first;
       (:) second rest -> if width > 0 && width <= 28 then let {
         low = andInt first (shiftLInt 1 width - 1);
         pair = orInt low (shiftLInt second width)
-      } in packedBits bytes index used pending (width + width) pair
-        (\i u p -> packedRefs bytes width rest i u p next)
-      else packedBits bytes index used pending width first
-        (\i u p -> packedRefs bytes width more i u p next)
+      } in seq pair (do {
+        nextSt <- writeBitsIO bytes (writerIndex st) (writerUsed st) (writerPending st) (width + width) pair;
+        packedRefs bytes width rest nextSt
+      })
+      else do {
+        nextSt <- writeBitsIO bytes (writerIndex st) (writerUsed st) (writerPending st) width first;
+        packedRefs bytes width more nextSt
+      }
     }
   };
-  -- An owned node's kind, tag varint and arity are contiguous little-endian
-  -- fields. When the tag takes one or two bytes and arity takes one, append
-  -- the entire header before emitting the children.
-  -- Most constructor entries fit in one machine field, including their
-  -- references. Put their complete little-endian field through one flush.
-  -- Wider entries use the same split header and reference writer.
-  packedEntry :: forall a. ByteArray -> Int -> Int -> Entry -> Int -> Int -> Int ->
-    (Int -> Int -> Int -> IO a) -> IO a;
-  packedEntry bytes nodeWidth symbolWidth entry index used pending next = let {
-    field width value = packedBits bytes index used pending width value next;
-    old = packedEntryFields bytes nodeWidth symbolWidth entry index used pending next;
+  writeEntryIO :: ByteArray -> Int -> Int -> Entry -> Int -> Int -> Int -> IO Int;
+  writeEntryIO bytes nodeWidth symbolWidth entry index used pending = let {
+    field width value = writeBitsIO bytes index used pending width value;
+    old = writeEntryFieldsIO bytes nodeWidth symbolWidth entry index used pending;
     var x = orInt (orInt (andInt x 127) 128) (shiftLInt (unsignedShiftRInt x 7) 8);
     node tag arity = orInt 3 (orInt (shiftLInt tag 2) (shiftLInt arity 10))
   } in case entry of {
@@ -1301,45 +1363,59 @@ module Bootstrap.Bitstream (
     EText symbol -> field (2 + symbolWidth) (orInt 2 (shiftLInt symbol 2));
     EBits _ -> old
   };
-  packedEntryFields :: forall a. ByteArray -> Int -> Int -> Entry -> Int -> Int -> Int ->
+  packedEntry :: forall a. ByteArray -> Int -> Int -> Entry -> Int -> Int -> Int ->
     (Int -> Int -> Int -> IO a) -> IO a;
-  packedEntryFields bytes nodeWidth symbolWidth entry index used pending next = case entry of {
-    ENode tag children -> let {
-      arity = length children;
-      refs = \i u p -> packedRefs bytes nodeWidth children i u p next
-    } in if unsignedLtInt tag 16384 && arity < 128 then let {
-      single = tag < 128;
-      arityShift = if single then 10 else 18;
-      encoded = if single then tag else
-        orInt (orInt (andInt tag 127) 128) (shiftLInt (unsignedShiftRInt tag 7) 8);
-      header = orInt 3 (orInt (shiftLInt encoded 2) (shiftLInt arity arityShift))
-    } in packedBits bytes index used pending (arityShift + 8) header refs
-    else packedBits bytes index used pending 2 3 (\i u p ->
-      packedVar bytes i u p tag (\j v q -> packedVar bytes j v q arity refs));
-    EInt value -> packedBits bytes index used pending 2 0 (\i u p ->
-      packedVar bytes i u p (zigzag value) next);
-    EBits bits -> packedBits bytes index used pending 2 1 (\i u p ->
-      packedBits bytes i u p 64 bits next);
-    EText symbol -> packedBits bytes index used pending 2 2 (\i u p ->
-      packedBits bytes i u p symbolWidth symbol next)
+  packedEntry bytes nodeWidth symbolWidth entry index used pending next = do {
+    st <- writeEntryIO bytes nodeWidth symbolWidth entry index used pending;
+    next (writerIndex st) (writerUsed st) (writerPending st)
   };
-  packedEntries :: forall a. ByteArray -> Int -> Int -> [] Entry -> Int -> Int -> Int ->
-    (Int -> Int -> Int -> IO a) -> IO a;
-  packedEntries bytes nodeWidth symbolWidth entries index used pending next = case entries of {
-    [] -> next index used pending;
-    (:) entry rest -> packedEntry bytes nodeWidth symbolWidth entry index used pending
-      (\i u p -> packedEntries bytes nodeWidth symbolWidth rest i u p next)
+  writeEntryFieldsIO :: ByteArray -> Int -> Int -> Entry -> Int -> Int -> Int -> IO Int;
+  writeEntryFieldsIO bytes nodeWidth symbolWidth entry index used pending = case entry of {
+    ENode tag children -> let { arity = length children } in
+      if unsignedLtInt tag 16384 && arity < 128 then let {
+        single = tag < 128;
+        arityShift = if single then 10 else 18;
+        encoded = if single then tag else
+          orInt (orInt (andInt tag 127) 128) (shiftLInt (unsignedShiftRInt tag 7) 8);
+        header = orInt 3 (orInt (shiftLInt encoded 2) (shiftLInt arity arityShift))
+      } in do {
+        st1 <- writeBitsIO bytes index used pending (arityShift + 8) header;
+        packedRefs bytes nodeWidth children st1
+      } else do {
+        st1 <- writeBitsIO bytes index used pending 2 3;
+        st2 <- writeVarIO bytes (writerIndex st1) (writerUsed st1) (writerPending st1) tag;
+        st3 <- writeVarIO bytes (writerIndex st2) (writerUsed st2) (writerPending st2) arity;
+        packedRefs bytes nodeWidth children st3
+      };
+    EInt value -> do {
+      st1 <- writeBitsIO bytes index used pending 2 0;
+      writeVarIO bytes (writerIndex st1) (writerUsed st1) (writerPending st1) (zigzag value)
+    };
+    EBits bits -> do {
+      st1 <- writeBitsIO bytes index used pending 2 1;
+      writeBitsIO bytes (writerIndex st1) (writerUsed st1) (writerPending st1) 64 bits
+    };
+    EText symbol -> do {
+      st1 <- writeBitsIO bytes index used pending 2 2;
+      writeBitsIO bytes (writerIndex st1) (writerUsed st1) (writerPending st1) symbolWidth symbol
+    }
   };
-  packedFinish bytes index used pending = do {
-    if used == 0 then ioReturn () else writeByteArray bytes index pending;
-    ioReturn (index * 8 + used)
+  packedEntries :: ByteArray -> Int -> Int -> [] Entry -> Int -> IO Int;
+  packedEntries bytes nodeWidth symbolWidth entries st = case entries of {
+    [] -> ioReturn st;
+    (:) entry rest -> do {
+      nextSt <- writeEntryIO bytes nodeWidth symbolWidth entry (writerIndex st) (writerUsed st) (writerPending st);
+      packedEntries bytes nodeWidth symbolWidth rest nextSt
+    }
   };
+  packedFinish bytes index used pending =
+    writeFinishIO bytes (packWriterState index used pending);
   encodeTables :: Int -> Layout -> Tables -> IO (Either String ByteArray);
   encodeTables schema geometry tables = case geometry of {
     Layout total _ _ _ nodeOffset _ _ _ rootOffset _ nodeWidth symbolWidth ->
       case tables of {
         Tables symbols entries roots _ _ _ _ ->
-          if total >= rootOffset && rootOffset >= nodeOffset && nodeOffset >= 80 &&
+          if total <= 2147483647 && total >= rootOffset && rootOffset >= nodeOffset && nodeOffset >= 80 &&
              nodeWidth >= 0 && nodeWidth <= 56 && symbolWidth >= 0 && symbolWidth <= 54 &&
              ownedSymbolsMatch 80 symbols nodeOffset
           then encodeTablesOwned schema geometry tables
@@ -1379,10 +1455,12 @@ module Bootstrap.Bitstream (
             ((:) zero80 (symbolChunks symbols (zeroChunks (total - nodeOffset)))))
             else newByteArray total 0;
           headerEnd <- putHeader bytes schema geometry;
-          symbolEnd <- if bulk then putOwnedSymbolSizes bytes 640 symbols
-            else putOwnedSymbols bytes 640 symbols;
-          nodeEnd <- packedEntries bytes nodeWidth symbolWidth entries nodeOffset 0 0 (packedFinish bytes);
-          rootEnd <- packedRefs bytes nodeWidth roots rootOffset 0 0 (packedFinish bytes);
+          symbolEnd <- if bulk then putOwnedSymbolSizes bytes 80 symbols
+            else putOwnedSymbols bytes 80 symbols;
+          nodeSt <- packedEntries bytes nodeWidth symbolWidth entries (packWriterState nodeOffset 0 0);
+          nodeEnd <- writeFinishIO bytes nodeSt;
+          rootSt <- packedRefs bytes nodeWidth roots (packWriterState rootOffset 0 0);
+          rootEnd <- writeFinishIO bytes rootSt;
           if headerEnd /= 640 || symbolEnd /= nodeOffset * 8 ||
              bytesForBits nodeEnd /= rootOffset || bytesForBits rootEnd /= total
           then ioReturn (Left "binary encoder internal measured-size mismatch") else do {
@@ -1429,11 +1507,14 @@ module Bootstrap.Bitstream (
     (:) (Symbol text size) rest -> (:) (zeroSmall (varBytes size)) ((:) text (symbolChunks rest tailChunks))
   };
   -- Symbol prefixes begin on a byte boundary in the completed owned layout.
-  putOwnedSymbolSizes bytes position symbols = case symbols of {
-    [] -> ioReturn position;
-    (:) (Symbol _ size) rest ->
-      packedVar bytes (position / 8) 0 0 size (\index _ _ ->
-        putOwnedSymbolSizes bytes ((index + size) * 8) rest)
+  putOwnedSymbolSizes :: ByteArray -> Int -> [] Symbol -> IO Int;
+  putOwnedSymbolSizes bytes bytePos symbols = case symbols of {
+    [] -> ioReturn (bytePos * 8);
+    (:) (Symbol _ size) rest -> do {
+      st <- writeVarIO bytes bytePos 0 0 size;
+      let { nextByte = writerIndex st + size };
+      seq nextByte (putOwnedSymbolSizes bytes nextByte rest)
+    }
   };
 
   -- The owned writer follows a completed finite plan. Keep its loop decisions
@@ -1449,13 +1530,15 @@ module Bootstrap.Bitstream (
       next <- putScalar bytes (byteIndex * 8) code;
       putOwnedText bytes (next / 8) text (index + 1)
     });
-  putOwnedSymbols bytes position symbols = case symbols of {
-    [] -> ioReturn position;
-    (:) (Symbol text size) rest ->
-      packedVar bytes (position / 8) 0 0 size (\index _ _ -> do {
-        more <- putOwnedText bytes index text 0;
-        putOwnedSymbols bytes more rest
-      })
+  putOwnedSymbols :: ByteArray -> Int -> [] Symbol -> IO Int;
+  putOwnedSymbols bytes bytePos symbols = case symbols of {
+    [] -> ioReturn (bytePos * 8);
+    (:) (Symbol text size) rest -> do {
+      st <- writeVarIO bytes bytePos 0 0 size;
+      more <- putOwnedText bytes (writerIndex st) text 0;
+      let { nextByte = unsignedShiftRInt more 3 };
+      seq nextByte (putOwnedSymbols bytes nextByte rest)
+    }
   };
 
   data Cursor = Cursor ByteArray Int Int;
@@ -1529,17 +1612,29 @@ module Bootstrap.Bitstream (
   };
   readSmallBitsIO :: ByteArray -> Int -> Int -> IO Int;
   readSmallBitsIO bytes position width =
-    let { index = position / 8; offset = position % 8;
+    let { index = unsignedShiftRInt position 3; offset = andInt position 7;
       available = 8 - offset; mask = shiftLInt 1 width - 1 } in
     seq index (seq offset (seq available (seq mask
       (if width <= available then readBits1IO bytes index offset mask
        else if width <= available + 8 then readBits2IO bytes index offset available mask
        else readBits3IO bytes index offset available mask))));
+  readByteBitsIO :: ByteArray -> Int -> IO Int;
+  readByteBitsIO bytes position =
+    let { index = unsignedShiftRInt position 3; offset = andInt position 7 } in
+    seq index (seq offset (if offset == 0 then readByteArray bytes index else do {
+      first <- readByteArray bytes index;
+      let { index1 = index + 1; avail = 8 - offset };
+      seq index1 (seq avail (do {
+        second <- readByteArray bytes index1;
+        let { s1 = unsignedShiftRInt first offset; s2 = shiftLInt second avail };
+        seq s1 (seq s2 (let { res = andInt (orInt s1 s2) 255 } in seq res (ioReturn res)))
+      }))
+    }));
   readBitsAtRawIO :: ByteArray -> Int -> Int -> Int -> Int -> IO Int;
   readBitsAtRawIO bytes position remaining consumed result =
     if remaining == 0 then ioReturn result else do {
-      let { offset = position % 8; take = min remaining (8 - offset); mask = shiftLInt 1 take - 1;
-            byteIndex = position / 8 };
+      let { offset = andInt position 7; take = min remaining (8 - offset); mask = shiftLInt 1 take - 1;
+            byteIndex = unsignedShiftRInt position 3 };
       seq offset (seq take (seq mask (seq byteIndex (do {
         byte <- readByteArray bytes byteIndex;
         let { shifted = unsignedShiftRInt byte offset };
@@ -1645,6 +1740,53 @@ module Bootstrap.Bitstream (
     returnRead (Header (Layout total symbols symbolLength nodes nodeOffset nodeLength
       edges roots rootOffset rootLength nodeWidth symbolWidth) crc)
   };
+  readWord32LEIO :: ByteArray -> Int -> IO Int;
+  readWord32LEIO bytes offset = do {
+    b0 <- readByteArray bytes offset;
+    b1 <- readByteArray bytes (offset + 1);
+    b2 <- readByteArray bytes (offset + 2);
+    b3 <- readByteArray bytes (offset + 3);
+    let { w = orInt b0 (orInt (shiftLInt b1 8) (orInt (shiftLInt b2 16) (shiftLInt b3 24))) };
+    seq w (ioReturn w)
+  };
+  readHeaderIO :: Limits -> Int -> Int -> ByteArray -> IO (Either String Header);
+  readHeaderIO limits schema actualSize bytes = do {
+    version <- readWord32LEIO bytes 8;
+    flags <- readWord32LEIO bytes 12;
+    storedSchema <- readWord32LEIO bytes 16;
+    headerSize <- readWord32LEIO bytes 20;
+    total <- readWord32LEIO bytes 24;
+    symbols <- readWord32LEIO bytes 28;
+    symbolOffset <- readWord32LEIO bytes 32;
+    symbolLength <- readWord32LEIO bytes 36;
+    nodes <- readWord32LEIO bytes 40;
+    nodeOffset <- readWord32LEIO bytes 44;
+    nodeLength <- readWord32LEIO bytes 48;
+    edges <- readWord32LEIO bytes 52;
+    roots <- readWord32LEIO bytes 56;
+    rootOffset <- readWord32LEIO bytes 60;
+    rootLength <- readWord32LEIO bytes 64;
+    nodeWidth <- readWord32LEIO bytes 68;
+    symbolWidth <- readWord32LEIO bytes 72;
+    crc <- readWord32LEIO bytes 76;
+    if not (version == 1) then ioReturn (Left "unsupported binary format version")
+    else if not (flags == 0) then ioReturn (Left "unknown binary mandatory flags")
+    else if not (storedSchema == schema) then ioReturn (Left "binary artifact schema mismatch")
+    else if not (headerSize == 80 && total == actualSize) then ioReturn (Left "binary file/header length mismatch")
+    else if not (symbols <= maxSymbols limits && nodes <= maxNodes limits &&
+        edges <= maxEdges limits && roots <= maxEdges limits) then ioReturn (Left "binary table count limit exceeded")
+    else if not (symbolOffset == 80 && nodeOffset == 80 + symbolLength &&
+        rootOffset == nodeOffset + nodeLength && total == rootOffset + rootLength)
+      then ioReturn (Left "binary sections overlap, have gaps, or contain trailing bytes")
+    else if not (symbols <= symbolLength && bytesForBits (nodes * 2) <= nodeLength)
+      then ioReturn (Left "binary section count exceeds its byte length")
+    else if not (nodeWidth == referenceWidth nodes && symbolWidth == referenceWidth symbols)
+      then ioReturn (Left "noncanonical binary reference width")
+    else if not (rootLength == bytesForBits (roots * nodeWidth))
+      then ioReturn (Left "binary root section length mismatch")
+    else ioReturn (Right (Header (Layout total symbols symbolLength nodes nodeOffset nodeLength
+      edges roots rootOffset rootLength nodeWidth symbolWidth) crc))
+  };
 
   -- UTF-8 is decoded without a permissive host replacement-character path.
   -- Reject overlong encodings, isolated continuations, surrogates and >U+10FFFF.
@@ -1713,6 +1855,79 @@ module Bootstrap.Bitstream (
         getUtf8At (remaining - width) ((:) (charFromCode code) chars)
       }
     };
+  -- Flat Direct-IO strict UTF-8 decoder: verifies ASCII in a zero-allocation
+  -- scan and materializes in bounded 4096-byte backward chunks (zero reverse,
+  -- zero Read/Cursor/Either per byte, zero Old-Gen [Char] promotion).
+  isAllAsciiIO :: ByteArray -> Int -> Int -> IO Bool;
+  isAllAsciiIO bytes index stop =
+    if index == stop then ioReturn True else do {
+      code <- readByteArray bytes index;
+      if code < 128
+      then let { next = index + 1 } in seq next (isAllAsciiIO bytes next stop)
+      else ioReturn False
+    };
+  asciiChunkBackIO :: ByteArray -> Int -> Int -> [] Char -> IO String;
+  asciiChunkBackIO bytes lo hi acc =
+    if hi < lo then ioReturn (textFromChars acc) else do {
+      code <- readByteArray bytes hi;
+      let { nextHi = hi - 1; nextAcc = (:) (charFromCode code) acc };
+      seq nextHi (seq nextAcc (asciiChunkBackIO bytes lo nextHi nextAcc))
+    };
+  readUtf8ContIO :: ByteArray -> Int -> Int -> Int -> IO Int;
+  readUtf8ContIO bytes index remaining code =
+    if remaining == 0 then ioReturn code else do {
+      byte <- readByteArray bytes index;
+      if byte >= 128 && byte <= 191
+      then let { nextCode = orInt (shiftLInt code 6) (andInt byte 63); nextIdx = index + 1; nextRem = remaining - 1 } in
+        seq nextCode (seq nextIdx (seq nextRem (readUtf8ContIO bytes nextIdx nextRem nextCode)))
+      else ioReturn (0 - 1)
+    };
+  readUtf8SlowIO :: ByteArray -> Int -> Int -> [] Char -> Int -> [] String -> IO (Either String String);
+  readUtf8SlowIO bytes index stop chars count chunks =
+    if index == stop then
+      let { tailText = textFromChars (reverse chars) } in
+      case chunks of {
+        [] -> ioReturn (Right tailText);
+        _ -> ioReturn (Right (concatStringList (reverse ((:) tailText chunks))))
+      }
+    else if count >= 4096 then
+      let { chunk = textFromChars (reverse chars); nextChunks = (:) chunk chunks } in
+      seq chunk (seq nextChunks (readUtf8SlowIO bytes index stop [] 0 nextChunks))
+    else do {
+      first <- readByteArray bytes index;
+      if first < 128 then
+        let { nextIdx = index + 1; nextChars = (:) (charFromCode first) chars; nextCnt = count + 1 } in
+        seq nextIdx (seq nextChars (seq nextCnt (readUtf8SlowIO bytes nextIdx stop nextChars nextCnt chunks)))
+      else let { width = utf8Width first; remaining = stop - index } in
+        if not (width > 0) then ioReturn (Left "invalid binary UTF-8 leading byte")
+        else if not (remaining >= width) then ioReturn (Left "truncated binary UTF-8 scalar")
+        else do {
+          code <- readUtf8ContIO bytes (index + 1) (width - 1) (utf8Lead first width);
+          if code < 0 then ioReturn (Left "invalid binary UTF-8 continuation")
+          else if not (canonicalScalar width code) then ioReturn (Left "noncanonical binary UTF-8 scalar")
+          else let { nextIdx = index + width; nextChars = (:) (charFromCode code) chars; nextCnt = count + 1 } in
+            seq nextIdx (seq nextChars (seq nextCnt (readUtf8SlowIO bytes nextIdx stop nextChars nextCnt chunks)))
+        }
+    };
+  asciiChunksStrictIO :: ByteArray -> Int -> Int -> [] String -> IO (Either String String);
+  asciiChunksStrictIO bytes pos stop chunks =
+    if pos >= stop then case chunks of {
+      [] -> ioReturn (Right "");
+      [single] -> ioReturn (Right single);
+      _ -> ioReturn (Right (concatStringList (reverse chunks)))
+    } else let { chunkEnd = min stop (pos + 4096) } in
+      seq chunkEnd (do {
+        ascii <- isAllAsciiIO bytes pos chunkEnd;
+        if ascii then do {
+          chunk <- asciiChunkBackIO bytes pos (chunkEnd - 1) [];
+          let { nextChunks = (:) chunk chunks };
+          seq chunk (seq nextChunks (asciiChunksStrictIO bytes chunkEnd stop nextChunks))
+        } else readUtf8SlowIO bytes pos stop [] 0 chunks
+      });
+  readUtf8StrictIO :: ByteArray -> Int -> Int -> IO (Either String String);
+  readUtf8StrictIO bytes start stop =
+    if stop <= start then ioReturn (Right "")
+    else asciiChunksStrictIO bytes start stop [];
   -- Legacy dispatch may need a strict UTF-8 bridge after raw bounded IO.
   -- The storage layer must check hasMagic FIRST: a recognized new-format
   -- file that fails decode must never be retried as legacy textual input.
@@ -1724,7 +1939,7 @@ module Bootstrap.Bitstream (
     if limit < 0 || limit > 2147483647 then ioReturn (Left "invalid UTF-8 byte limit") else do {
       size <- lengthByteArray bytes;
       if size > limit then ioReturn (Left "UTF-8 file byte limit exceeded")
-      else runSection bytes 0 size (getUtf8 size)
+      else readUtf8StrictIO bytes 0 size
     };
   getSymbols :: Limits -> Int -> Read (IntMap Symbol);
   getSymbols limits count = getSymbolsAt limits count 0 0 M.empty IM.empty;
@@ -1832,9 +2047,9 @@ module Bootstrap.Bitstream (
       Nothing -> Left "binary graph node index out of range";
       Just parsed -> Right (parsedDepth parsed)
     };
-    DenseGraph _ nodes _ _ -> case denseLookup nodes index of {
+    DenseGraph _ nodes _ -> case denseLookup nodes index of {
       Nothing -> Left "binary graph node index out of range";
-      Just (DenseInput _ depth _ _) -> Right depth
+      Just node -> Right (denseInputDepth node)
     }
   };
   -- Only plan/prepareGraphPlan can call this private path. Their first-use
@@ -1847,7 +2062,7 @@ module Bootstrap.Bitstream (
     nodes <- runST (stBind (V.fixedFilled nodeCount (panic "uninitialized binary graph node")) (\builder ->
       materializePlanEntries limits table builder entries 0));
     graphPlanRoots limits nodes rootCount roots 0 0;
-    Right (DenseGraph (indexesText limits) nodes roots (denseMaterialize (V.toList nodes)))
+    Right (DenseGraph (indexesText limits) nodes roots)
   };
   -- Planner entries have the same dense postorder as decoded wire entries.
   -- Each child is initialized before its parent. Freeze after all entries
@@ -1868,7 +2083,7 @@ module Bootstrap.Bitstream (
       ensure (index < count) "binary root count mismatch";
       case denseLookup nodes root of {
         Nothing -> Left "binary root reference out of range";
-        Just (DenseInput _ _ used _) -> do {
+        Just node -> let { used = denseInputWork node } in do {
           ensure (used <= maxExpandedWork limits - work) "binary expanded root-work limit exceeded";
           nextIndex <- measuredAdd index 1;
           nextWork <- measuredAdd work used;
@@ -1979,9 +2194,9 @@ module Bootstrap.Bitstream (
           Nothing -> Left "binary resource root has no node";
           Just parsed -> Right (parsedWork parsed)
         };
-        DenseGraph _ nodes _ _ -> case denseLookup nodes index of {
+        DenseGraph _ nodes _ -> case denseLookup nodes index of {
           Nothing -> Left "binary resource root has no node";
-          Just (DenseInput _ _ used _) -> Right used
+          Just node -> Right (denseInputWork node)
         }
       };
       next <- measuredAdd total work;
@@ -2026,25 +2241,27 @@ module Bootstrap.Bitstream (
   -- instead of repeatedly reconstructing a shared subtree through Value.
   data DecodeId = DecodeId;
   data Graph = Graph Bool (IntMap Parsed) ([] Int) |
-    DenseGraph Bool (V.IndexVec DecodeId DenseInput) ([] Int) (V.IndexVec DecodeId Parsed);
+    DenseGraph Bool (V.IndexVec DecodeId DenseInput) ([] Int);
   graphIndexesText :: Graph -> Bool;
-  graphIndexesText graph = case graph of { Graph indexed _ _ -> indexed; DenseGraph indexed _ _ _ -> indexed };
+  graphIndexesText graph = case graph of { Graph indexed _ _ -> indexed; DenseGraph indexed _ _ -> indexed };
   data GraphNode = GInt Int | GBits Int | GText String | GNode Int ([] Int);
   graphRoots :: Graph -> [] Int;
-  graphRoots graph = case graph of { Graph _ _ roots -> roots; DenseGraph _ _ roots _ -> roots };
+  graphRoots graph = case graph of { Graph _ _ roots -> roots; DenseGraph _ _ roots -> roots };
   graphNodeCount :: Graph -> Int;
-  graphNodeCount graph = case graph of { Graph _ nodes _ -> IM.size nodes; DenseGraph _ nodes _ _ -> V.count nodes };
+  graphNodeCount graph = case graph of { Graph _ nodes _ -> IM.size nodes; DenseGraph _ nodes _ -> V.count nodes };
   graphMap :: Graph -> IntMap Parsed;
   graphMap graph = case graph of {
     Graph _ nodes _ -> nodes;
-    DenseGraph _ _ _ nodes -> IM.fromDistinctAscList (zip (range 0 (V.count nodes - 1)) (V.toList nodes))
+    DenseGraph _ inputs _ -> let { nodes = denseMaterialize (V.toList inputs) } in
+      IM.fromDistinctAscList (zip (range 0 (V.count nodes - 1)) (V.toList nodes))
   };
   denseLookup :: forall a. V.IndexVec DecodeId a -> Int -> Maybe a;
   denseLookup nodes index =
     if index < 0 || index >= V.count nodes then Nothing else Just (V.at nodes (V.fromInt index));
   graphParsed :: Graph -> Int -> Maybe Parsed;
   graphParsed graph index = case graph of {
-    Graph _ nodes _ -> IM.lookup index nodes; DenseGraph _ _ _ nodes -> denseLookup nodes index
+    Graph _ nodes _ -> IM.lookup index nodes;
+    DenseGraph _ inputs _ -> denseLookup (denseMaterialize (V.toList inputs)) index
   };
   lookupGraphNode :: Graph -> Int -> Either String GraphNode;
   lookupGraphNode graph index = case graph of {
@@ -2060,13 +2277,16 @@ module Bootstrap.Bitstream (
         }
       }
     };
-    DenseGraph _ nodes _ _ -> case denseLookup nodes index of {
+    DenseGraph _ nodes _ -> case denseLookup nodes index of {
       Nothing -> Left "binary graph node index out of range";
-      Just (DenseInput entry _ _ text) -> case entry of {
-        EInt integer -> Right (GInt integer);
-        EBits bits -> Right (GBits bits);
-        ENode tag children -> Right (GNode tag children);
-        EText _ -> Right (GText text)
+      Just node -> case node of {
+        DenseNode entry _ _ -> case entry of {
+          EInt integer -> Right (GInt integer);
+          EBits bits -> Right (GBits bits);
+          ENode tag children -> Right (GNode tag children);
+          EText _ -> Left "binary graph internal text-node invariant failure"
+        };
+        DenseText _ _ _ text -> Right (GText text)
       }
     }
   };
@@ -2222,13 +2442,18 @@ module Bootstrap.Bitstream (
       Just parsed -> collectRoots nodes rest ((:) (parsedValue parsed) values)
     }
   };
-  collectGraphRoots :: Graph -> [] Int -> [] Value -> Either String ([] Value);
-  collectGraphRoots graph roots values = case roots of {
+  collectDenseRoots :: V.IndexVec DecodeId Parsed -> [] Int -> [] Value -> Either String ([] Value);
+  collectDenseRoots nodes roots values = case roots of {
     [] -> Right (reverse values);
-    (:) index rest -> case graphParsed graph index of {
+    (:) index rest -> case denseLookup nodes index of {
       Nothing -> Left "binary root has no decoded node";
-      Just parsed -> collectGraphRoots graph rest ((:) (parsedValue parsed) values)
+      Just parsed -> collectDenseRoots nodes rest ((:) (parsedValue parsed) values)
     }
+  };
+  collectGraphRoots :: Graph -> [] Int -> [] Value -> Either String ([] Value);
+  collectGraphRoots graph roots values = case graph of {
+    Graph _ nodes _ -> collectRoots nodes roots values;
+    DenseGraph _ inputs _ -> collectDenseRoots (denseMaterialize (V.toList inputs)) roots values
   };
   decode :: Limits -> Int -> ByteArray -> IO (Either String ([] Value));
   decode limits schema bytes = catchIOError (decodeChecked limits schema bytes)
@@ -2292,7 +2517,7 @@ module Bootstrap.Bitstream (
       else do {
         recognized <- hasMagic bytes;
         if not recognized then ioReturn (Left "binary magic mismatch") else do {
-          header <- runSection bytes 8 72 (getHeader limits schema size);
+          header <- readHeaderIO limits schema size bytes;
           case header of {
             Left message -> ioReturn (Left message);
             Right (Header geometry expectedCRC) -> do {
@@ -2317,10 +2542,51 @@ module Bootstrap.Bitstream (
   -- Direct cursor-threading IO readers for dense graph decoding. Public Read
   -- helpers and decodeTables keep their original wrappers unchanged while
   -- sharing the exact bit extraction, error order and section-padding rules.
+  -- A single 1-slot IntArray bit-cursor eliminates per-field Either/tuple
+  -- boxing on the hot decode path while staying strictly inside Direct-IO.
+  natErrorMessage :: Int -> String;
+  natErrorMessage code =
+    if code == (0 - 1) then "truncated binary bitstream"
+    else if code == (0 - 2) then "binary varint overflows 64 bits"
+    else if code == (0 - 3) then "noncanonical binary varint"
+    else "binary unsigned quantity exceeds its limit";
+  readNatVarLoopIO :: ByteArray -> IntArray -> Int -> Int -> Int -> Int -> Int -> IO Int;
+  readNatVarLoopIO bytes posRef position end bound index result =
+    if 8 > end - position then ioReturn (0 - 1) else do {
+      byte <- readByteBitsIO bytes position;
+      let { nextPos = position + 8; payload = andInt byte 127; continuing = andInt byte 128 /= 0 };
+      seq nextPos (seq payload (if not (index < 9 || (not continuing && payload <= 1))
+        then ioReturn (0 - 2)
+        else if not (continuing || index == 0 || payload /= 0)
+          then ioReturn (0 - 3)
+          else if index == 9 then do {
+            writeIntArray posRef 0 nextPos;
+            ioReturn (0 - 4)
+          } else let { shiftAmt = index * 7 } in
+            seq shiftAmt (let { shifted = shiftLInt payload shiftAmt } in
+              seq shifted (let { next = orInt result shifted; nextIndex = index + 1 } in
+                seq next (seq nextIndex
+                  (if continuing then readNatVarLoopIO bytes posRef nextPos end bound nextIndex next
+                   else do {
+                     writeIntArray posRef 0 nextPos;
+                     if next >= 0 && next <= bound then ioReturn next else ioReturn (0 - 4)
+                   }))))))
+    };
+  readNatAtIO :: ByteArray -> IntArray -> Int -> Int -> Int -> IO Int;
+  readNatAtIO bytes posRef position end bound =
+    if 8 > end - position then ioReturn (0 - 1) else do {
+      byte <- readByteBitsIO bytes position;
+      let { nextPos = position + 8 };
+      seq nextPos (if byte < 128 then do {
+        writeIntArray posRef 0 nextPos;
+        if byte <= bound then ioReturn byte else ioReturn (0 - 4)
+      } else let { payload = andInt byte 127 } in
+        seq payload (readNatVarLoopIO bytes posRef nextPos end bound 1 payload))
+    };
   readVarIO :: ByteArray -> Int -> Int -> Int -> Int -> IO (Either String ((,) Int Int));
   readVarIO bytes position end index result =
     if 8 > end - position then ioReturn (Left "truncated binary bitstream") else do {
-      byte <- readSmallBitsIO bytes position 8;
+      byte <- readByteBitsIO bytes position;
       let { nextPos = position + 8 };
       seq nextPos (if index == 0 && byte < 128
         then ioReturn (Right ((,) byte nextPos))
@@ -2336,16 +2602,6 @@ module Bootstrap.Bitstream (
                       (if continuing then readVarIO bytes nextPos end nextIndex next
                        else ioReturn (Right ((,) next nextPos))))))))
     };
-  readNatIO :: ByteArray -> Int -> Int -> Int -> IO (Either String ((,) Int Int));
-  readNatIO bytes position end bound = do {
-    decoded <- readVarIO bytes position end 0 0;
-    case decoded of {
-      Left message -> ioReturn (Left message);
-      Right ((,) value nextPos) ->
-        if value >= 0 && value <= bound then ioReturn (Right ((,) value nextPos))
-        else ioReturn (Left "binary unsigned quantity exceeds its limit")
-    }
-  };
   finishSectionIO :: ByteArray -> Int -> Int -> IO (Either String ());
   finishSectionIO bytes position end =
     let { remaining = end - position } in
@@ -2373,67 +2629,59 @@ module Bootstrap.Bitstream (
         }
       }
     }));
-  readUtf8WithIO :: ByteArray -> Int -> Int -> [] String -> Int -> IO (Either String ((,) String Int));
+  readUtf8WithIO :: ByteArray -> Int -> Int -> [] String -> Int -> IO (Either String String);
   readUtf8WithIO bytes position end hints size =
-    let { ordinary = \ignored -> case getUtf8At size [] of {
-            Read parse -> do {
-              res <- parse (Cursor bytes position end);
-              case res of {
-                Left message -> ioReturn (Left message);
-                Right ((,) value (Cursor _ afterPos _)) -> ioReturn (Right ((,) value afterPos))
-              }
-            }
-          } } in
-    if position < 0 || position % 8 /= 0 || size < 0 || size > (end - position) / 8
-    then ordinary () else do {
-      let { start = position / 8; stop = start + size };
-      seq start (seq stop (do {
-        text <- case find (\hint -> stringLength hint == size) hints of {
-          Just hint -> do {
-            matches <- sameAscii bytes start hint size 0;
-            if matches then ioReturn (Just hint) else alignedAscii bytes start stop []
-          };
-          Nothing -> alignedAscii bytes start stop []
-        };
-        case text of {
-          Nothing -> ordinary ();
-          Just value -> let { nextPos = position + size * 8 } in
-            seq nextPos (ioReturn (Right ((,) value nextPos)))
+    if position < 0 || position > end || andInt position 7 /= 0 || size < 0 || size > unsignedShiftRInt (end - position) 3
+    then case getUtf8At size [] of {
+      Read parse -> do {
+        res <- parse (Cursor bytes position end);
+        case res of {
+          Left message -> ioReturn (Left message);
+          Right ((,) value _) -> ioReturn (Right value)
         }
-      }))
-    };
-  getSymbolsIO :: [] String -> Limits -> ByteArray -> Int -> Int -> Int -> Int -> Int ->
+      }
+    }
+    else let { start = unsignedShiftRInt position 3; stop = start + size } in
+      seq start (seq stop (case find (\hint -> stringLength hint == size) hints of {
+        Just hint -> do {
+          matches <- sameAscii bytes start hint size 0;
+          if matches then ioReturn (Right hint) else readUtf8StrictIO bytes start stop
+        };
+        Nothing -> readUtf8StrictIO bytes start stop
+      }));
+  getSymbolsIO :: [] String -> Limits -> ByteArray -> IntArray -> Int -> Int -> Int -> Int -> Int ->
     Map String Int -> IntMap Symbol -> IO (Either String ((,) (IntMap Symbol) Int));
-  getSymbolsIO hints limits bytes position end count index total names symbols =
+  getSymbolsIO hints limits bytes posRef position end count index total names symbols =
     if index == count then ioReturn (Right ((,) symbols position)) else do {
-      sizeResult <- readNatIO bytes position end (maxSymbolBytes limits);
-      case sizeResult of {
-        Left message -> ioReturn (Left message);
-        Right ((,) size pos1) ->
-          let { remaining = end - pos1 } in
-          seq remaining (if not (size <= remaining / 8) then ioReturn (Left "truncated binary symbol")
-            else if not (size <= maxTotalSymbolBytes limits - total)
-              then ioReturn (Left "binary total symbol byte limit exceeded")
-              else do {
-                textResult <- readUtf8WithIO bytes pos1 end hints size;
-                case textResult of {
-                  Left message -> ioReturn (Left message);
-                  Right ((,) text pos2) -> case intern compareString text names of {
-                    Found _ -> ioReturn (Left "duplicate binary symbol");
-                    Inserted fill ->
-                      let { nextNames = fill index; nextTotal = total + size; nextIndex = index + 1;
-                            nextSymbols = IM.insert index (Symbol text size) symbols } in
-                      seq nextTotal (seq nextNames (seq nextSymbols (seq nextIndex
-                        (getSymbolsIO hints limits bytes pos2 end count nextIndex nextTotal nextNames nextSymbols))))
-                  }
+      size <- readNatAtIO bytes posRef position end (maxSymbolBytes limits);
+      if size < 0 then ioReturn (Left (natErrorMessage size)) else do {
+        pos1 <- readIntArray posRef 0;
+        let { remaining = end - pos1 };
+        seq remaining (if not (remaining >= 0 && size <= unsignedShiftRInt remaining 3) then ioReturn (Left "truncated binary symbol")
+          else if not (size <= maxTotalSymbolBytes limits - total)
+            then ioReturn (Left "binary total symbol byte limit exceeded")
+            else do {
+              textResult <- readUtf8WithIO bytes pos1 end hints size;
+              case textResult of {
+                Left message -> ioReturn (Left message);
+                Right text -> case intern compareString text names of {
+                  Found _ -> ioReturn (Left "duplicate binary symbol");
+                  Inserted fill ->
+                    let { pos2 = pos1 + shiftLInt size 3; nextNames = fill index; nextTotal = total + size;
+                          nextIndex = index + 1; nextSymbols = IM.insert index (Symbol text size) symbols } in
+                    seq pos2 (seq nextTotal (seq nextNames (seq nextSymbols (seq nextIndex
+                      (getSymbolsIO hints limits bytes posRef pos2 end count nextIndex nextTotal nextNames nextSymbols)))))
                 }
-              })
+              }
+            })
       }
     };
-  readChildIdsIO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> [] Int -> IO (Either String ((,) ([] Int) Int));
-  readChildIdsIO bytes position end width parent remaining acc =
-    if remaining == 0 then ioReturn (Right ((,) (reverse acc) position))
-    else if width < 0 || width > 64 || width > end - position
+  readChildIdsCursorIO :: ByteArray -> IntArray -> Int -> Int -> Int -> Int -> Int -> [] Int -> IO (Either String ([] Int));
+  readChildIdsCursorIO bytes posRef position end width parent remaining acc =
+    if remaining == 0 then do {
+      writeIntArray posRef 0 position;
+      ioReturn (Right (reverse acc))
+    } else if width < 0 || width > 64 || width > end - position
       then ioReturn (Left "truncated binary bitstream")
       else do {
         index <- readBitsRawIO bytes position width;
@@ -2441,118 +2689,150 @@ module Bootstrap.Bitstream (
         then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
         else let { nextPos = position + width; nextRem = remaining - 1; nextAcc = (:) index acc } in
           seq nextPos (seq nextRem (seq nextAcc
-            (readChildIdsIO bytes nextPos end width parent nextRem nextAcc)))
+            (readChildIdsCursorIO bytes posRef nextPos end width parent nextRem nextAcc)))
       };
-  readNodeChildren1IO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO (Either String ((,) Entry Int));
-  readNodeChildren1IO bytes position end width parent tag =
-    if width < 0 || width > 64 || width > end - position
-    then ioReturn (Left "truncated binary bitstream")
-    else do {
-      a <- readBitsRawIO bytes position width;
-      if not (a < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
-      else let { pos1 = position + width } in seq pos1 (ioReturn (Right ((,) (ENode tag [a]) pos1)))
-    };
-  readNodeChildren2IO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO (Either String ((,) Entry Int));
-  readNodeChildren2IO bytes position end width parent tag =
-    if width < 0 || width > 64 || width > end - position
-    then ioReturn (Left "truncated binary bitstream")
-    else do {
-      a <- readBitsRawIO bytes position width;
-      if not (a < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
-      else let { pos1 = position + width } in seq pos1 (if width > end - pos1
-        then ioReturn (Left "truncated binary bitstream")
-        else do {
-          b <- readBitsRawIO bytes pos1 width;
-          if not (b < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
-          else let { pos2 = pos1 + width } in seq pos2 (ioReturn (Right ((,) (ENode tag [a, b]) pos2)))
-        })
-    };
-  readNodeChildren3IO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO (Either String ((,) Entry Int));
-  readNodeChildren3IO bytes position end width parent tag =
-    if width < 0 || width > 64 || width > end - position
-    then ioReturn (Left "truncated binary bitstream")
-    else do {
-      a <- readBitsRawIO bytes position width;
-      if not (a < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
-      else let { pos1 = position + width } in seq pos1 (if width > end - pos1
-        then ioReturn (Left "truncated binary bitstream")
-        else do {
-          b <- readBitsRawIO bytes pos1 width;
-          if not (b < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
-          else let { pos2 = pos1 + width } in seq pos2 (if width > end - pos2
-            then ioReturn (Left "truncated binary bitstream")
+  readNodeChildrenAfterArityIO :: ByteArray -> IntArray -> Int -> Int -> Int -> Int -> Int -> Int -> IO (Either String Entry);
+  readNodeChildrenAfterArityIO bytes posRef pos3 end nodeWidth parent tag arity =
+    let { remaining = end - pos3 } in
+    seq remaining (if not (arity <= remaining / nodeWidth)
+      then ioReturn (Left "truncated binary child references")
+      else case arity of {
+        0 -> do {
+          writeIntArray posRef 0 pos3;
+          ioReturn (Right (ENode tag []))
+        };
+        1 -> if nodeWidth < 0 || nodeWidth > 64 || nodeWidth > remaining
+          then ioReturn (Left "truncated binary bitstream")
+          else do {
+            a <- readBitsRawIO bytes pos3 nodeWidth;
+            if not (a < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
             else do {
-              c <- readBitsRawIO bytes pos2 width;
-              if not (c < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
-              else let { pos3 = pos2 + width } in seq pos3 (ioReturn (Right ((,) (ENode tag [a, b, c]) pos3)))
-            })
-        })
-    };
-  readNodeEntryIO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO (Either String ((,) Entry Int));
-  readNodeEntryIO bytes pos1 end nodeWidth parent remainingEdges = do {
-    tagResult <- readNatIO bytes pos1 end 2147483647;
-    case tagResult of {
-      Left message -> ioReturn (Left message);
-      Right ((,) tag pos2) -> do {
-        arityResult <- readNatIO bytes pos2 end remainingEdges;
-        case arityResult of {
-          Left message -> ioReturn (Left message);
-          Right ((,) arity pos3) ->
-            let { remaining = end - pos3 } in
-            seq remaining (if not (arity <= remaining / nodeWidth)
-              then ioReturn (Left "truncated binary child references")
-              else case arity of {
-                0 -> ioReturn (Right ((,) (ENode tag []) pos3));
-                1 -> readNodeChildren1IO bytes pos3 end nodeWidth parent tag;
-                2 -> readNodeChildren2IO bytes pos3 end nodeWidth parent tag;
-                3 -> readNodeChildren3IO bytes pos3 end nodeWidth parent tag;
-                _ -> do {
-                  childrenResult <- readChildIdsIO bytes pos3 end nodeWidth parent arity [];
-                  case childrenResult of {
-                    Left message -> ioReturn (Left message);
-                    Right ((,) children pos4) -> ioReturn (Right ((,) (ENode tag children) pos4))
-                  }
+              let { pos4 = pos3 + nodeWidth };
+              seq pos4 (writeIntArray posRef 0 pos4);
+              ioReturn (Right (ENode tag [a]))
+            }
+          };
+        2 -> if nodeWidth < 0 || nodeWidth > 64 || nodeWidth > remaining
+          then ioReturn (Left "truncated binary bitstream")
+          else do {
+            a <- readBitsRawIO bytes pos3 nodeWidth;
+            if not (a < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
+            else let { pos4 = pos3 + nodeWidth } in seq pos4 (if nodeWidth > end - pos4
+              then ioReturn (Left "truncated binary bitstream")
+              else do {
+                b <- readBitsRawIO bytes pos4 nodeWidth;
+                if not (b < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
+                else do {
+                  let { pos5 = pos4 + nodeWidth };
+                  seq pos5 (writeIntArray posRef 0 pos5);
+                  ioReturn (Right (ENode tag [a, b]))
                 }
               })
+          };
+        3 -> if nodeWidth < 0 || nodeWidth > 64 || nodeWidth > remaining
+          then ioReturn (Left "truncated binary bitstream")
+          else do {
+            a <- readBitsRawIO bytes pos3 nodeWidth;
+            if not (a < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
+            else let { pos4 = pos3 + nodeWidth } in seq pos4 (if nodeWidth > end - pos4
+              then ioReturn (Left "truncated binary bitstream")
+              else do {
+                b <- readBitsRawIO bytes pos4 nodeWidth;
+                if not (b < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
+                else let { pos5 = pos4 + nodeWidth } in seq pos5 (if nodeWidth > end - pos5
+                  then ioReturn (Left "truncated binary bitstream")
+                  else do {
+                    c <- readBitsRawIO bytes pos5 nodeWidth;
+                    if not (c < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
+                    else do {
+                      let { pos6 = pos5 + nodeWidth };
+                      seq pos6 (writeIntArray posRef 0 pos6);
+                      ioReturn (Right (ENode tag [a, b, c]))
+                    }
+                  })
+              })
+          };
+        _ -> do {
+          childrenResult <- readChildIdsCursorIO bytes posRef pos3 end nodeWidth parent arity [];
+          case childrenResult of {
+            Left message -> ioReturn (Left message);
+            Right children -> ioReturn (Right (ENode tag children))
+          }
+        }
+      });
+  readNodeAfterTagIO :: ByteArray -> IntArray -> Int -> Int -> Int -> Int -> Int -> Int -> IO (Either String Entry);
+  readNodeAfterTagIO bytes posRef pos2 end nodeWidth parent remainingEdges tag =
+    if 8 > end - pos2 then ioReturn (Left "truncated binary bitstream") else do {
+      ab <- readByteBitsIO bytes pos2;
+      if ab < 128 then
+        if ab <= remainingEdges
+        then let { pos3 = pos2 + 8 } in seq pos3 (readNodeChildrenAfterArityIO bytes posRef pos3 end nodeWidth parent tag ab)
+        else ioReturn (Left "binary unsigned quantity exceeds its limit")
+      else do {
+        arity <- readNatVarLoopIO bytes posRef (pos2 + 8) end remainingEdges 1 (andInt ab 127);
+        if arity < 0 then ioReturn (Left (natErrorMessage arity)) else do {
+          pos3 <- readIntArray posRef 0;
+          readNodeChildrenAfterArityIO bytes posRef pos3 end nodeWidth parent tag arity
         }
       }
-    }
-  };
-  readEntryIO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> IO (Either String ((,) Entry Int));
-  readEntryIO bytes position end nodeWidth symbolWidth parent symbols remainingEdges =
+    };
+  readNodeEntryCursorIO :: ByteArray -> IntArray -> Int -> Int -> Int -> Int -> Int -> IO (Either String Entry);
+  readNodeEntryCursorIO bytes posRef pos1 end nodeWidth parent remainingEdges =
+    if 8 > end - pos1 then ioReturn (Left "truncated binary bitstream") else do {
+      tb <- readByteBitsIO bytes pos1;
+      if tb < 128 then
+        let { pos2 = pos1 + 8 } in seq pos2 (readNodeAfterTagIO bytes posRef pos2 end nodeWidth parent remainingEdges tb)
+      else do {
+        tag <- readNatVarLoopIO bytes posRef (pos1 + 8) end 2147483647 1 (andInt tb 127);
+        if tag < 0 then ioReturn (Left (natErrorMessage tag)) else do {
+          pos2 <- readIntArray posRef 0;
+          readNodeAfterTagIO bytes posRef pos2 end nodeWidth parent remainingEdges tag
+        }
+      }
+    };
+  readEntryCursorIO :: ByteArray -> IntArray -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> IO (Either String Entry);
+  readEntryCursorIO bytes posRef position end nodeWidth symbolWidth parent symbols remainingEdges =
     if 2 > end - position then ioReturn (Left "truncated binary bitstream") else do {
       kind <- readSmallBitsIO bytes position 2;
       let { pos1 = position + 2 };
-      seq pos1 (if kind == 0 then do {
-          varResult <- readVarIO bytes pos1 end 0 0;
-          case varResult of {
-            Left message -> ioReturn (Left message);
-            Right ((,) bits pos2) -> let { value = unzigzag bits } in
-              seq value (ioReturn (Right ((,) (EInt value) pos2)))
-          }
-        } else if kind == 1 then
-          if 64 > end - pos1 then ioReturn (Left "truncated binary bitstream")
-          else do {
-            bits <- readBitsAtRawIO bytes pos1 64 0 0;
-            let { pos2 = pos1 + 64 };
-            seq pos2 (ioReturn (Right ((,) (EBits bits) pos2)))
-          }
+      seq pos1 (if kind == 3
+        then readNodeEntryCursorIO bytes posRef pos1 end nodeWidth parent remainingEdges
         else if kind == 2 then
           if symbolWidth < 0 || symbolWidth > 64 || symbolWidth > end - pos1
           then ioReturn (Left "truncated binary bitstream")
           else do {
             symbol <- readBitsRawIO bytes pos1 symbolWidth;
             if not (symbol < symbols) then ioReturn (Left "binary symbol reference out of range")
-            else let { pos2 = pos1 + symbolWidth } in
-              seq pos2 (ioReturn (Right ((,) (EText symbol) pos2)))
+            else do {
+              let { pos2 = pos1 + symbolWidth };
+              seq pos2 (writeIntArray posRef 0 pos2);
+              ioReturn (Right (EText symbol))
+            }
           }
-        else readNodeEntryIO bytes pos1 end nodeWidth parent remainingEdges)
+        else if kind == 0 then do {
+          varResult <- readVarIO bytes pos1 end 0 0;
+          case varResult of {
+            Left message -> ioReturn (Left message);
+            Right ((,) bits pos2) -> do {
+              writeIntArray posRef 0 pos2;
+              let { value = unzigzag bits };
+              seq value (ioReturn (Right (EInt value)))
+            }
+          }
+        } else if 64 > end - pos1 then ioReturn (Left "truncated binary bitstream")
+          else do {
+            bits <- readBitsAtRawIO bytes pos1 64 0 0;
+            let { pos2 = pos1 + 64 };
+            seq pos2 (writeIntArray posRef 0 pos2);
+            ioReturn (Right (EBits bits))
+          })
     };
   decodeGraphTables :: [] String -> Limits -> Int -> ByteArray -> Layout -> IO (Either String Graph);
   decodeGraphTables hints limits aggregate bytes geometry = case geometry of {
     Layout _ symbolCount symbolLength _ _ _ _ _ _ _ _ _ -> do {
+      posRef <- newIntArray 1 0;
       symbolResult <- runSectionIO bytes 80 symbolLength (\start end ->
-        getSymbolsIO (filter (\t -> stringLength t >= 256) (take 9 hints)) limits bytes start end symbolCount 0 0 M.empty IM.empty);
+        getSymbolsIO (filter (\t -> stringLength t >= 256) (take 9 hints)) limits bytes posRef start end symbolCount 0 0 M.empty IM.empty);
       case symbolResult of {
         Left message -> ioReturn (Left message);
         Right symbols -> decodeDenseNodesAndRoots limits aggregate bytes geometry symbols
@@ -2591,70 +2871,83 @@ module Bootstrap.Bitstream (
   };
   -- The verified wire layout supplies exact dense slots. Keep the mutable
   -- builder inside decoding and publish only its frozen, checked snapshot.
-  data DenseInput = DenseInput Entry Int Int String;
-  liftReadIO :: forall a. IO a -> Read a;
-  liftReadIO action = Read (\cursor -> do {
-    value <- action; ioReturn (Right ((,) value cursor))
-  });
+  -- Non-text nodes omit the empty String slot (saving one word per node while
+  -- preserving unboxed/shared small Int depth and work fields).
+  data DenseInput
+    = DenseNode Entry Int Int
+    | DenseText Entry Int Int String;
+  denseInputEntry :: DenseInput -> Entry;
+  denseInputEntry node = case node of {
+    DenseNode entry _ _ -> entry;
+    DenseText entry _ _ _ -> entry
+  };
+  denseInputDepth :: DenseInput -> Int;
+  denseInputDepth node = case node of {
+    DenseNode _ depth _ -> depth;
+    DenseText _ depth _ _ -> depth
+  };
+  denseInputWork :: DenseInput -> Int;
+  denseInputWork node = case node of {
+    DenseNode _ _ work -> work;
+    DenseText _ _ work _ -> work
+  };
   -- Keep every read of one entry and its write in the same world-state
   -- action, rather than crossing the IO boundary for each child edge.
   denseChildrenMeta :: forall s. Limits -> V.FixedBuilder s DecodeId DenseInput -> [] Int -> Int -> Int -> ST s (Either String ((,) Int Int));
   denseChildrenMeta limits nodes children depth work = case children of {
     [] -> stReturn (Right ((,) depth work));
     (:) index rest -> stBind (V.fixedGet nodes (V.fromInt index)) (\checked ->
-      case checked of { DenseInput _ childDepth childWork _ ->
-        if childWork > maxExpandedWork limits - work then stReturn (Left "binary expanded-work limit exceeded")
-        else let { nextDepth = max depth (childDepth + 1); nextWork = work + childWork } in
-          if nextDepth > maxDepth limits then stReturn (Left "binary graph depth limit exceeded")
-          else seq nextDepth (seq nextWork (denseChildrenMeta limits nodes rest nextDepth nextWork))
-      })
+      let { childDepth = denseInputDepth checked; childWork = denseInputWork checked } in
+      if childWork > maxExpandedWork limits - work then stReturn (Left "binary expanded-work limit exceeded")
+      else let { nextDepth = max depth (childDepth + 1); nextWork = work + childWork } in
+        if nextDepth > maxDepth limits then stReturn (Left "binary graph depth limit exceeded")
+        else seq nextDepth (seq nextWork (denseChildrenMeta limits nodes rest nextDepth nextWork)))
   };
   denseInsert :: forall s. Limits -> IntMap Symbol -> V.FixedBuilder s DecodeId DenseInput -> Int -> Entry -> ST s (Either String ());
   denseInsert limits symbols nodes index entry =
-    let { write depth work text = stBind (V.fixedSet nodes (V.fromInt index) (DenseInput entry depth work text))
-            (\_ -> stReturn (Right ())) } in
+    let {
+      maxWork = maxExpandedWork limits;
+      maxD = maxDepth limits;
+      writeNode depth work =
+        seq depth (seq work (stBind (V.fixedSet nodes (V.fromInt index) (DenseNode entry depth work))
+          (\_ -> stReturn (Right ()))))
+    } in
     case entry of {
-      EInt _ -> if maxExpandedWork limits < 1 then stReturn (Left "binary expanded-work limit exceeded") else write 1 1 "";
-      EBits _ -> if maxExpandedWork limits < 1 then stReturn (Left "binary expanded-work limit exceeded") else write 1 1 "";
+      EInt _ -> if maxWork < 1 then stReturn (Left "binary expanded-work limit exceeded") else writeNode 1 1;
+      EBits _ -> if maxWork < 1 then stReturn (Left "binary expanded-work limit exceeded") else writeNode 1 1;
       EText symbol -> case IM.lookup symbol symbols of {
         Nothing -> stReturn (Left "binary symbol reference has no symbol");
         Just (Symbol text size) -> let { textWork = textOccurrenceWork limits size } in
-          if textWork >= maxExpandedWork limits then stReturn (Left "binary expanded-work limit exceeded")
-          else write 1 (1 + textWork) text
+          if textWork >= maxWork then stReturn (Left "binary expanded-work limit exceeded")
+          else let { work = 1 + textWork } in
+            seq work (stBind (V.fixedSet nodes (V.fromInt index) (DenseText entry 1 work text))
+              (\_ -> stReturn (Right ())))
       };
-      ENode _ children -> if maxExpandedWork limits < 1 then stReturn (Left "binary expanded-work limit exceeded")
-        else stBind (denseChildrenMeta limits nodes children 1 1) (\measured -> case measured of {
-          Left message -> stReturn (Left message);
-          Right ((,) depth work) -> write depth work ""
-        })
-    };
-  getDenseNodes :: Limits -> Layout -> IntMap Symbol -> V.FixedBuilder IOWorld DecodeId DenseInput -> Read ();
-  getDenseNodes limits (Layout _ symbolCount _ count _ _ edges _ _ _ nodeWidth symbolWidth) symbols nodes =
-    getDenseNodesAt limits symbols nodes symbolCount count nodeWidth symbolWidth 0 0 edges emptyEntryIndex;
-  getDenseNodesAt :: Limits -> IntMap Symbol -> V.FixedBuilder IOWorld DecodeId DenseInput -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> EntryIndex -> Read ();
-  getDenseNodesAt limits symbols nodes symbolCount count nodeWidth symbolWidth index nextSymbol remainingEdges keys =
-    if index == count then do {
-      checkRead (remainingEdges == 0) "binary edge count mismatch";
-      checkRead (nextSymbol == symbolCount) "unused binary symbol table entries";
-      returnRead ()
-    } else do {
-      entry <- getEntry limits nodeWidth symbolWidth index symbolCount remainingEdges;
-      nextKeys <- case internIndexed entry keys of {
-        ExistingEntry _ -> failRead "duplicate binary structural node"; MissingEntry fill -> returnRead (fill index)
-      };
-      followingSymbol <- case entry of {
-        EText symbol -> do {
-          checkRead (symbol == nextSymbol) "noncanonical binary symbol first-use order";
-          returnRead (nextSymbol + 1)
-        };
-        _ -> returnRead nextSymbol
-      };
-      stored <- liftReadIO (stToIO (denseInsert limits symbols nodes index entry));
-      _ <- liftEither stored;
-      let { nextEdges = remainingEdges - entryEdges entry };
-      seq nextKeys (seq nextEdges
-        (getDenseNodesAt limits symbols nodes symbolCount count nodeWidth symbolWidth (index + 1)
-          followingSymbol nextEdges nextKeys))
+      ENode _ children -> if maxWork < 1 then stReturn (Left "binary expanded-work limit exceeded")
+        else case children of {
+          [] -> writeNode 1 1;
+          [a] -> stBind (V.fixedGet nodes (V.fromInt a)) (\ca ->
+            let { da = denseInputDepth ca; wa = denseInputWork ca } in
+            if wa > maxWork - 1 then stReturn (Left "binary expanded-work limit exceeded")
+            else let { d = da + 1; w = 1 + wa } in
+              if d > maxD then stReturn (Left "binary graph depth limit exceeded")
+              else writeNode d w);
+          [a, b] -> stBind (V.fixedGet nodes (V.fromInt a)) (\ca ->
+            let { da = denseInputDepth ca; wa = denseInputWork ca } in
+            if wa > maxWork - 1 then stReturn (Left "binary expanded-work limit exceeded")
+            else let { d1 = da + 1; w1 = 1 + wa } in
+              if d1 > maxD then stReturn (Left "binary graph depth limit exceeded")
+              else stBind (V.fixedGet nodes (V.fromInt b)) (\cb ->
+                let { db = denseInputDepth cb; wb = denseInputWork cb } in
+                if wb > maxWork - w1 then stReturn (Left "binary expanded-work limit exceeded")
+                else let { d2 = max d1 (db + 1); w2 = w1 + wb } in
+                  if d2 > maxD then stReturn (Left "binary graph depth limit exceeded")
+                  else writeNode d2 w2));
+          _ -> stBind (denseChildrenMeta limits nodes children 1 1) (\measured -> case measured of {
+            Left message -> stReturn (Left message);
+            Right ((,) depth work) -> writeNode depth work
+          })
+        }
     };
   denseChildren :: forall s. V.Builder s DecodeId Parsed -> [] Int -> [] Value -> ST s ([] Value);
   denseChildren nodes children acc = case children of {
@@ -2665,34 +2958,26 @@ module Bootstrap.Bitstream (
   denseFill :: forall s. V.Builder s DecodeId Parsed -> Int -> [] DenseInput -> ST s ();
   denseFill nodes index entries = case entries of {
     [] -> stReturn ();
-    (:) (DenseInput entry depth work text) rest ->
-      let { finish value = stBind (V.set nodes (V.fromInt index) (Parsed entry value depth work)) (\_ ->
-              denseFill nodes (index + 1) rest) } in
-      case entry of {
-        EInt n -> finish (VInt n);
-        EBits n -> finish (VBits n);
-        EText _ -> finish (VText text);
-        ENode tag children -> stBind (denseChildren nodes children []) (\values -> finish (VNode tag values))
+    (:) item rest ->
+      let {
+        entry = denseInputEntry item;
+        depth = denseInputDepth item;
+        work = denseInputWork item;
+        finish value = stBind (V.set nodes (V.fromInt index) (Parsed entry value depth work)) (\_ ->
+          denseFill nodes (index + 1) rest)
+      } in case item of {
+        DenseText _ _ _ text -> finish (VText text);
+        DenseNode _ _ _ -> case entry of {
+          EInt n -> finish (VInt n);
+          EBits n -> finish (VBits n);
+          EText _ -> finish (VText "");
+          ENode tag children -> stBind (denseChildren nodes children []) (\values -> finish (VNode tag values))
+        }
       }
   };
   denseMaterialize :: [] DenseInput -> V.IndexVec DecodeId Parsed;
   denseMaterialize entries = runST (stBind (V.filled (length entries) (panic "uninitialized binary graph node")) (\nodes ->
     stBind (denseFill nodes 0 entries) (\_ -> V.freeze nodes)));
-  getDenseRoots :: Limits -> V.IndexVec DecodeId DenseInput -> Int -> Int -> Read ([] Int);
-  getDenseRoots limits nodes width count = getDenseRootsAt limits nodes width count 0 [];
-  getDenseRootsAt :: Limits -> V.IndexVec DecodeId DenseInput -> Int -> Int -> Int -> [] Int -> Read ([] Int);
-  getDenseRootsAt limits nodes width remaining work roots =
-    if remaining == 0 then returnRead (reverse roots) else do {
-      index <- getBits width;
-      case denseLookup nodes index of {
-        Nothing -> failRead "binary root reference out of range";
-        Just (DenseInput _ _ rootWork _) -> do {
-          checkRead (rootWork <= maxExpandedWork limits - work) "binary expanded root-work limit exceeded";
-          let { nextWork = work + rootWork };
-          seq nextWork (getDenseRootsAt limits nodes width (remaining - 1) nextWork ((:) index roots))
-        }
-      }
-    };
   canonicalDense :: V.IndexVec DecodeId DenseInput -> [] Int -> Either String ();
   canonicalDense nodes roots = canonicalDenseTasks nodes 0 ((:) (WalkIds roots) []);
   canonicalDenseTasks :: V.IndexVec DecodeId DenseInput -> Int -> [] CanonicalTask -> Either String ();
@@ -2707,7 +2992,7 @@ module Bootstrap.Bitstream (
           then canonicalDenseTasks nodes next ((:) (WalkIds more) rest)
           else case denseLookup nodes index of {
             Nothing -> Left "binary graph contains an absent node";
-            Just (DenseInput entry _ _ _) -> case entry of {
+            Just item -> case denseInputEntry item of {
               ENode _ children -> canonicalDenseTasks nodes next
                 ((:) (WalkIds children) ((:) (CloseId index) ((:) (WalkIds more) rest)));
               _ -> canonicalDenseTasks nodes next ((:) (CloseId index) ((:) (WalkIds more) rest))
@@ -2717,46 +3002,46 @@ module Bootstrap.Bitstream (
     }
   };
   getDenseNodesIO :: Limits -> IntMap Symbol -> V.FixedBuilder IOWorld DecodeId DenseInput ->
-    ByteArray -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> EntryIndex ->
+    IntArray -> ByteArray -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> NodeIndex ->
     IO (Either String ((,) () Int));
-  getDenseNodesIO limits symbols nodes bytes position end symbolCount count nodeWidth symbolWidth index nextSymbol remainingEdges keys =
+  getDenseNodesIO limits symbols builder posRef bytes position end symbolCount count nodeWidth symbolWidth index nextSymbol remainingEdges keys =
     if index == count then
       if remainingEdges /= 0 then ioReturn (Left "binary edge count mismatch")
       else if nextSymbol /= symbolCount then ioReturn (Left "unused binary symbol table entries")
       else ioReturn (Right ((,) () position))
     else do {
-      entryResult <- readEntryIO bytes position end nodeWidth symbolWidth index symbolCount remainingEdges;
+      entryResult <- readEntryCursorIO bytes posRef position end nodeWidth symbolWidth index symbolCount remainingEdges;
       case entryResult of {
         Left message -> ioReturn (Left message);
-        Right ((,) entry nextPos) -> case internIndexed entry keys of {
-          ExistingEntry _ -> ioReturn (Left "duplicate binary structural node");
-          MissingEntry fill -> let { nextKeys = fill index } in
+        Right entry -> case internNodeInsert entry index keys of {
+          Left _ -> ioReturn (Left "duplicate binary structural node");
+          Right nextKeys -> do {
+            nextPos <- readIntArray posRef 0;
+            let {
+              nextEdges = remainingEdges - entryEdges entry;
+              step followingSymbol = do {
+                stored <- stToIO (denseInsert limits symbols builder index entry);
+                case stored of {
+                  Left message -> ioReturn (Left message);
+                  Right _ ->
+                    let { nextIndex = index + 1 } in
+                    seq nextKeys (seq followingSymbol (seq nextEdges (seq nextIndex (seq nextPos
+                      (getDenseNodesIO limits symbols builder posRef bytes nextPos end
+                        symbolCount count nodeWidth symbolWidth nextIndex followingSymbol nextEdges nextKeys)))))
+                }
+              }
+            };
             case entry of {
               EText symbol ->
-                if symbol /= nextSymbol then ioReturn (Left "noncanonical binary symbol first-use order")
-                else let { followingSymbol = nextSymbol + 1 } in
-                  seq followingSymbol (finishDenseNodeIO limits symbols nodes bytes nextPos end
-                    symbolCount count nodeWidth symbolWidth index followingSymbol remainingEdges nextKeys entry);
-              _ -> finishDenseNodeIO limits symbols nodes bytes nextPos end
-                symbolCount count nodeWidth symbolWidth index nextSymbol remainingEdges nextKeys entry
+                if symbol /= nextSymbol
+                then ioReturn (Left "noncanonical binary symbol first-use order")
+                else step (nextSymbol + 1);
+              _ -> step nextSymbol
             }
+          }
         }
       }
     };
-  finishDenseNodeIO :: Limits -> IntMap Symbol -> V.FixedBuilder IOWorld DecodeId DenseInput ->
-    ByteArray -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> EntryIndex -> Entry ->
-    IO (Either String ((,) () Int));
-  finishDenseNodeIO limits symbols nodes bytes nextPos end symbolCount count nodeWidth symbolWidth index followingSymbol remainingEdges nextKeys entry = do {
-    stored <- stToIO (denseInsert limits symbols nodes index entry);
-    case stored of {
-      Left message -> ioReturn (Left message);
-      Right () ->
-        let { nextIndex = index + 1; nextEdges = remainingEdges - entryEdges entry } in
-        seq nextKeys (seq nextEdges (seq nextIndex (seq nextPos
-          (getDenseNodesIO limits symbols nodes bytes nextPos end symbolCount count
-            nodeWidth symbolWidth nextIndex followingSymbol nextEdges nextKeys))))
-    }
-  };
   getDenseRootsIO :: Limits -> V.IndexVec DecodeId DenseInput -> ByteArray -> Int -> Int ->
     Int -> Int -> Int -> [] Int -> IO (Either String ((,) ([] Int) Int));
   getDenseRootsIO limits nodes bytes position end width remaining work roots =
@@ -2768,7 +3053,7 @@ module Bootstrap.Bitstream (
         let { nextPos = position + width };
         case denseLookup nodes index of {
           Nothing -> ioReturn (Left "binary root reference out of range");
-          Just (DenseInput _ _ rootWork _) ->
+          Just node -> let { rootWork = denseInputWork node } in
             if not (rootWork <= maxExpandedWork limits - work)
             then ioReturn (Left "binary expanded root-work limit exceeded")
             else let { nextWork = work + rootWork; nextRem = remaining - 1; nextRoots = (:) index roots } in
@@ -2779,21 +3064,21 @@ module Bootstrap.Bitstream (
   decodeDenseNodesAndRoots :: Limits -> Int -> ByteArray -> Layout -> IntMap Symbol -> IO (Either String Graph);
   decodeDenseNodesAndRoots limits aggregate bytes geometry symbols = case geometry of {
     Layout _ symbolCount _ nodeCount nodeOffset nodeLength edges rootCount rootOffset rootLength nodeWidth symbolWidth -> do {
+      posRef <- newIntArray 1 0;
       builder <- stToIO (V.fixedFilled nodeCount (panic "uninitialized binary graph node"));
       result <- runSectionIO bytes nodeOffset nodeLength (\start end ->
-        getDenseNodesIO limits symbols builder bytes start end symbolCount nodeCount nodeWidth symbolWidth 0 0 edges emptyEntryIndex);
+        getDenseNodesIO limits symbols builder posRef bytes start end symbolCount nodeCount nodeWidth symbolWidth 0 0 edges emptyNodeIndex);
       case result of {
         Left message -> ioReturn (Left message);
         Right _ -> do {
           inputs <- stToIO (V.fixedFreeze builder);
-          let { nodes = denseMaterialize (V.toList inputs) };
           rootResult <- runSectionIO bytes rootOffset rootLength (\start end ->
             getDenseRootsIO (withExpandedWork limits aggregate) inputs bytes start end nodeWidth rootCount 0 []);
           case rootResult of {
             Left message -> ioReturn (Left message);
             Right roots -> ioReturn (do {
               canonicalDense inputs roots;
-              Right (DenseGraph (indexesText limits) inputs roots nodes)
+              Right (DenseGraph (indexesText limits) inputs roots)
             })
           }
         }
