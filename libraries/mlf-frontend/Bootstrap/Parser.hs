@@ -78,6 +78,18 @@ module Bootstrap.Parser where {
   mlfReservedSet = Set.union compareString sharedReservedSet
     (Set.fromList compareString ["true", "false", "Unit", "rec"]);
   sharedOperatorSet = Set.fromList compareString sharedValueOperators;
+  sharedOperatorFixities :: Map String Fixity;
+  sharedOperatorFixities =
+    M.fromList compareString
+      [ (,) "*" (InfixLeft 7), (,) "/" (InfixLeft 7), (,) "%" (InfixLeft 7),
+        (,) "+" (InfixLeft 6), (,) "-" (InfixLeft 6),
+        (,) "++" (InfixRight 5),
+        (,) "==" (InfixNone 4), (,) "/=" (InfixNone 4),
+        (,) "<" (InfixNone 4), (,) "<=" (InfixNone 4), (,) ">" (InfixNone 4), (,) ">=" (InfixNone 4),
+        (,) "<$" (InfixLeft 4), (,) "<*>" (InfixLeft 4), (,) "*>" (InfixLeft 4), (,) "<*" (InfixLeft 4),
+        (,) "&&" (InfixRight 3), (,) "||" (InfixRight 2),
+        (,) ">>=" (InfixLeft 1), (,) ">>" (InfixLeft 1),
+        (,) "$" (InfixRight 0) ];
   identifier :: Parser String;
   identifier = namedIdentifier U.isAlpha "identifier";
   upperIdentifier :: Parser String;
@@ -182,9 +194,7 @@ module Bootstrap.Parser where {
   };
   parseAnnotationWithProfile syntax source = do {
     tokens <- layoutTokensWithProfile syntax False "<type>" source;
-    result <- runParserWithProfile syntax annotation "<type>" tokens;
-    when (isSharedSyntax syntax) (validateSharedAnnotation result);
-    Right result
+    runParserWithProfile syntax annotation "<type>" tokens
   };
   parseLayout :: forall a. Bool -> Parser a -> String -> String -> Either String a;
   parseLayout program parser file source =
@@ -248,12 +258,6 @@ module Bootstrap.Parser where {
       });
       if isSharedSyntax syntax
       then do {
-             -- groupValues has checked names; validate top-level signatures here
-             -- while preserving validateSharedModule's synthetic-AST tests.
-             case result of {
-               SourceModule _ _ _ _ _ _ _ values _ _ _ ->
-                 mapM_ (\((,,) _ ann _) -> case ann of { Nothing -> Right (); Just a -> validateSharedAnnotation a }) values
-             };
              validateSharedModuleSyntax result;
              Right result
            }
@@ -1137,7 +1141,7 @@ module Bootstrap.Parser where {
   expr :: Parser SExpr;
   expr = do {
     start <- pState;
-    e <- byMlfHaskell mlfFlatInfixExpr (bySurface sharedApplyExpr disjunction);
+    e <- bySurface surfaceInfixExpr disjunction;
     expressionAnnotation start e
   };
   expressionAnnotation start e = pOption e (do {
@@ -1768,7 +1772,7 @@ module Bootstrap.Parser where {
   });
   groupedExpression = pBind (collectionItems ")" expr)
     (sourceTupleValue (SConstructor "()") (\name fields -> foldl SApp (SConstructor name) fields));
-  parenthesizedAtom = byMlfHaskell mlfParenthesizedAtom (Parser (\state -> case state of {
+  parenthesizedAtom = bySurface mlfParenthesizedAtom (Parser (\state -> case state of {
     ParseState _ ((:) token _) _ _ _ _ _ -> let { text = tokenText token; first = stringCodeAt text 0 } in
       if stringLength text > 0 && ((first >= 97 && first <= 122) || (first >= 48 && first <= 57) ||
         first == 40 || first == 41) then pRun groupedExpression state else pRun parenthesizedAtomChoices state;
@@ -2020,14 +2024,19 @@ module Bootstrap.Parser where {
   annotation =
     do {
       syntax <- pSourceSyntax;
-      variables <-
-        if isSharedSyntax syntax
-        then pPure []
-        else pOption [] (pThen (pToken "exists")
+      if isSharedSyntax syntax
+      then do {
+             ty <- typ;
+             pEither (validateSharedScheme ty);
+             pPure (SAnnotation [] ty)
+           }
+      else do {
+             variables <- pOption [] (pThen (pToken "exists")
                (pBefore (pSome (byMlfHaskell typeVariable identifier)) (pToken ".")));
-      if (length variables /= length (nubBy eqString variables))
-      then pFail "duplicate existential variable"
-      else pMap (SAnnotation variables) typ
+             if (length variables /= length (nubBy eqString variables))
+             then pFail "duplicate existential variable"
+             else pMap (SAnnotation variables) typ
+           }
     };
   typeVariable :: Parser String;
   typeVariable = do {
@@ -2644,8 +2653,14 @@ module Bootstrap.Parser where {
     else if (stringCodeAt name i == 46)
          then stringSlice name (i + 1) ((stringLength name - i) - 1)
          else referenceLeafAt name (i - 1);
+  validateSharedOperator :: String -> Either String ();
+  validateSharedOperator name =
+    let { leaf = operatorLeaf name } in
+    if mlfValueOperator leaf && not (Set.member compareString leaf sharedOperatorSet)
+    then Left ("operator is outside shared-haskell-v1: " ++ name)
+    else Right ();
   validateSharedBinding :: String -> Either String ();
-  validateSharedBinding _ = Right ();
+  validateSharedBinding = validateSharedOperator;
   validateSharedAnnotation :: SAnnotation -> Either String ();
   validateSharedAnnotation (SAnnotation variables ty) = do {
     unless (null variables) (Left "existential annotations are outside shared-haskell-v1");
@@ -2770,14 +2785,19 @@ module Bootstrap.Parser where {
            do {
              mapM_ (\(SPredicate _ args) -> mapM_ validateSharedMonotype args) context;
              mapM_ validateSharedMonotype head;
-             mapM_ (\((,) _ expression) -> validateSharedExpression expression) methods
+             mapM_ (\((,) n expression) -> do { validateSharedBinding n; validateSharedExpression expression }) methods
            })
         instances
     };
-  validateSharedImportItem :: Export -> Either String ();
-  validateSharedImportItem _ = Right ();
   validateSharedImport :: Import -> Either String ();
-  validateSharedImport = validateSurfaceImport SharedHaskellV1;
+  validateSharedImport imp@(Import _ _ _ selection) = do {
+    validateSurfaceImport SharedHaskellV1 imp;
+    case selection of {
+      Only items -> mapM_ validateSharedExport items;
+      Hiding items -> mapM_ validateSharedExport items;
+      Everything -> Right ()
+    }
+  };
   validateSurfaceImport :: SourceSyntax -> Import -> Either String ();
   validateSurfaceImport syntax (Import name _ _ _) = do {
     when (eqString name "Prelude") (Left (if isMlfHaskellSyntax syntax
@@ -2787,7 +2807,11 @@ module Bootstrap.Parser where {
       (Left "shared modules use MLF.Primitive rather than host adapter internals")
   };
   validateSharedExport :: Export -> Either String ();
-  validateSharedExport _ = Right ();
+  validateSharedExport item = case item of {
+    ExportValue name -> validateSharedOperator name;
+    ExportType _ (Members names) -> mapM_ validateSharedOperator names;
+    _ -> Right ()
+  };
   validateSharedPattern :: SPattern -> Either String ();
   validateSharedPattern pattern =
     do {
@@ -2813,7 +2837,7 @@ module Bootstrap.Parser where {
         validateSharedPattern pattern;
         mapM_ validateSharedExpression ((:) action ((:) continuation ((:) bind ((:) failure []))))
       };
-      SVar _ -> Right ();
+      SVar name -> validateSharedOperator name;
       SBindDictionaries _ _ -> Left "dictionary binders are reserved for class translation";
       SLam name annotation body ->
         do {
@@ -2990,10 +3014,8 @@ module Bootstrap.Parser where {
       Parameter _ -> Right ()
     };
 
-  -- Only this fixed operator vocabulary is supported. The bindings themselves
-  -- resolve normally; these are the ordinary facade fixities, not primitives.
   operatorName :: Parser String;
-  operatorName = byMlfHaskell mlfOperatorName
+  operatorName = bySurface mlfOperatorName
     (pSatisfy (\name -> Set.member compareString name sharedOperatorSet) "supported value operator");
   mlfOperatorName = pSatisfy mlfValueOperator "value operator";
   operatorReference :: Parser String;
@@ -3038,44 +3060,17 @@ module Bootstrap.Parser where {
       (sourceOrMetadata operatorName mlfOperatorName));
   valueReference :: Parser String;
   valueReference = pChoice lowerReference (pParens operatorReference);
-  sharedInfix :: [] String -> Parser String;
-  sharedInfix choices = pTry (do {
-    name <- operatorReference;
-    if elem eqString (referenceLeaf name) choices then pPure name else pFail "operator at another precedence"
-  });
   namedOperator name a b = SApp (SApp (SVar (sourceOperatorName name)) a) b;
   sourceOperatorName :: String -> String;
   sourceOperatorName name =
     if elem eqString (referenceLeaf name) ((:) "==" ((:) "/=" []))
     then name else "$MLF.Infix." ++ name;
   sharedSourceName name = if elem eqString name ((:) "True" ((:) "False" [])) then "$MLF.Source." ++ name else name;
-  -- A successful infix ends at the operator token, including the suffix
-  -- left when a qualifier consumes the dot of a combined token such as ".+".
-  sharedOperatorParser choices = pTry (do {
-    located <- operatorReferenceSpan;
-    case located of { (,) location operator -> let { leaf = referenceLeaf operator } in
-      if elem eqString leaf choices then pPure (\a b ->
-        SApp (SApp (SCallSite leaf location (SVar (sourceOperatorName operator))) a) b)
-      else pFail "operator at another precedence"
-    }
-  });
   -- Prefix minus has the fixity of infixl 6. Keep the enclosing operator
   -- while reading its operand, so a sign after a tighter operator is rejected.
   precedence fixity = case fixity of {
     InfixLeft n -> n; InfixRight n -> n; InfixNone n -> n
   };
-  operatorFixity name =
-    if eqString name "." then InfixRight 9
-    else if elem eqString name ["*","/","%"] then InfixLeft 7
-    else if elem eqString name ["+","-"] then InfixLeft 6
-    else if eqString name "<>" then InfixRight 6
-    else if elem eqString name [":","++"] then InfixRight 5
-    else if elem eqString name sharedComparisons then InfixNone 4
-    else if elem eqString name ["<$>","<*>","<$","*>","<*"] then InfixLeft 4
-    else if eqString name "&&" then InfixRight 3
-    else if eqString name "||" then InfixRight 2
-    else if elem eqString name [">>=",">>"] then InfixLeft 1
-    else if eqString name "$" then InfixRight 0 else InfixLeft 9;
   bindsToRight :: Fixity -> Fixity -> Either String Bool;
   bindsToRight enclosing next =
     if precedence enclosing /= precedence next then Right (precedence enclosing < precedence next)
@@ -3120,9 +3115,103 @@ module Bootstrap.Parser where {
            Nothing -> SVar name;
            Just location -> SCallSite (operatorLeaf name) location (SVar name)
          };
+  sharedInfixItemExpr :: SInfixItem -> SExpr;
+  sharedInfixItemExpr (SInfixItem name isCon span) =
+    if isCon
+    then SConstructor name
+    else let {
+           leaf = operatorLeaf name;
+           target = SVar (sourceOperatorName name);
+           isLevel4 = case M.lookup compareString leaf sharedOperatorFixities of {
+             Just f -> precedence f == 4;
+             Nothing -> False
+           }
+         } in
+      if isLevel4
+      then target
+      else case span of {
+             Nothing -> target;
+             Just location -> SCallSite leaf location target
+           };
+  lookupSharedFixity :: SInfixItem -> Either String Fixity;
+  lookupSharedFixity (SInfixItem op isCon _) =
+    if isCon && eqString op ":"
+    then Right (InfixRight 5)
+    else case M.lookup compareString (operatorLeaf op) sharedOperatorFixities of {
+           Just f -> Right f;
+           Nothing -> Left ("operator is outside shared-haskell-v1: " ++ op)
+         };
+  resolveInfixChainWith ::
+    Bool ->
+    (SInfixItem -> Either String Fixity) ->
+    (SInfixItem -> SExpr) ->
+    (SExpr -> Either String SExpr) ->
+    Fixity ->
+    SExpr ->
+    [] ((,) SInfixItem SExpr) ->
+    Either String ((,,) SExpr (Maybe Fixity) ([] ((,) SInfixItem SExpr)));
+  resolveInfixChainWith allowUnaryNeg lookupFixity itemExpr resolveSub =
+    let {
+      headStep enclosing first rest =
+        case first of {
+          SUnaryNeg inner ->
+            if not allowUnaryNeg
+            then Left "unary negation is outside shared-haskell-v1"
+            else if precedence enclosing < 6
+                 then do {
+                        (,,) value _ remaining <- headStep (InfixLeft 6) inner rest;
+                        tailStep enclosing (negateOperand value) (Just (InfixLeft 6)) remaining
+                      }
+                 else Left "prefix minus requires parentheses after this operator";
+          _ ->
+            do {
+              first' <- resolveSub first;
+              tailStep enclosing first' Nothing rest
+            }
+        };
+      tailStep enclosing left topFixity rest =
+        case rest of {
+          [] -> Right ((,,) left topFixity []);
+          (:) ((,) item nextHead) more ->
+            do {
+              fixity <- lookupFixity item;
+              shift <- bindsToRight enclosing fixity;
+              if shift
+              then do {
+                     (,,) right _ after <- headStep fixity nextHead more;
+                     tailStep enclosing (SApp (SApp (itemExpr item) left) right) (Just fixity) after
+                   }
+              else Right ((,,) left topFixity rest)
+            }
+        }
+    } in headStep;
+  resolveSharedInfix :: SExpr -> Either String SExpr;
+  resolveSharedInfix expression =
+    case expression of {
+      SInfixChain first items ->
+        do {
+          (,,) result _ leftover <-
+            resolveInfixChainWith False lookupSharedFixity sharedInfixItemExpr Right (InfixLeft (-1)) first items;
+          unless (null leftover) (Left "malformed infix expression");
+          Right result
+        };
+      SUnaryNeg _ -> Left "unary negation is outside shared-haskell-v1";
+      _ -> Right expression
+    };
+  surfaceInfixExpr :: Parser SExpr;
+  surfaceInfixExpr = do {
+    syntax <- pSourceSyntax;
+    raw <- mlfFlatInfixExpr;
+    if isSharedSyntax syntax then pEither (resolveSharedInfix raw) else pPure raw
+  };
   mlfSignedOperand :: Parser SExpr;
-  mlfSignedOperand =
-    pChoice (pThen (pToken "-") (pMap SUnaryNeg mlfSignedOperand)) operand;
+  mlfSignedOperand = Parser (\state -> case state of {
+    ParseState _ ((:) token _) _ _ _ _ _ ->
+      if eqString (tokenText token) "-"
+      then pRun (pThen (pToken "-") (pMap SUnaryNeg mlfSignedOperand)) state
+      else pRun operand state;
+    _ -> pRun operand state
+  });
   buildInfixChain :: SExpr -> [] ((,) SInfixItem SExpr) -> SExpr;
   buildInfixChain first items =
     case items of {
@@ -3137,16 +3226,20 @@ module Bootstrap.Parser where {
       _ -> value
     };
   mlfFlatInfixExpr :: Parser SExpr;
-  mlfFlatInfixExpr =
-    do {
-      first <- mlfSignedOperand;
-      items <- pMany (do {
-        item <- pTry mlfInfixItem;
-        rhs <- mlfSignedOperand;
-        pPure ((,) item rhs)
-      });
-      pPure (buildInfixChain first items)
-    };
+  mlfFlatInfixExpr = pBind mlfSignedOperand (\first -> Parser (\state -> case state of {
+    ParseState _ [] _ _ _ _ _ -> PSuccess first state False;
+    ParseState _ ((:) token _) _ _ _ _ _ ->
+      if closesExpression (tokenText token)
+      then PSuccess first state False
+      else pRun (do {
+        items <- pMany (do {
+          item <- pTry mlfInfixItem;
+          rhs <- mlfSignedOperand;
+          pPure ((,) item rhs)
+        });
+        pPure (buildInfixChain first items)
+      }) state
+  }));
   mlfFlatInfixTailWithSection :: SExpr -> [] ((,) SInfixItem SExpr) -> Parser (Either SExpr SExpr);
   mlfFlatInfixTailWithSection first acc =
     do {
@@ -3167,78 +3260,50 @@ module Bootstrap.Parser where {
     SDoubleLit d -> SDoubleLit (SharedSyntax.negateDouble d);
     _ -> negateValue value
   };
-  mlfParenthesizedAtom = pChoices [
+  mlfParenthesizedExpr = do {
+    syntax <- pSourceSyntax;
+    start <- pState;
+    first <- mlfSignedOperand;
+    part <- mlfFlatInfixTailWithSection first [];
+    case part of {
+      Left sectionExpr ->
+        if isSharedSyntax syntax
+        then pFail "operator sections are outside shared-haskell-v1"
+        else pPure sectionExpr;
+      Right raw -> do {
+        value <- if isSharedSyntax syntax then pEither (resolveSharedInfix raw) else pPure raw;
+        annotated <- expressionAnnotation start value;
+        rest <- collectionRest ")" expr;
+        if null rest
+        then pPure (if isSharedSyntax syntax then annotated else parenthesizeInfix annotated)
+        else sourceTupleValue (SConstructor "()") (\n fields -> foldl SApp (SConstructor n) fields) (annotated : rest)
+      }
+    }
+  };
+  mlfParenthesizedAtom = Parser (\state -> case state of {
+    ParseState _ ((:) token _) _ _ _ _ _ -> let { text = tokenText token; first = stringCodeAt text 0 } in
+      if stringLength text > 0 && ((first >= 97 && first <= 122) || (first >= 48 && first <= 57) || first == 40)
+      then pRun mlfParenthesizedExpr state
+      else pRun mlfParenthesizedAtomChoices state;
+    _ -> pRun mlfParenthesizedAtomChoices state
+  });
+  mlfParenthesizedAtomChoices = pChoices [
     pThen (pLook (pToken ")")) (pPure (SConstructor "()")),
     pBind (pSome (pToken ",")) (\cs -> pMap SConstructor (sourceTupleName (1 + length cs))),
     pMap infixItemExpr (pTry (pBefore mlfInfixItem (pLook (pToken ")")))),
+    pTry (do {
+      syntax <- pSourceSyntax;
+      unless (isSharedSyntax syntax) (pFail "not shared");
+      pBefore (pMap SIntLit (pThen (pToken "-") (pMap (\n -> 0 - n) naturalLiteral))) (pLook (pToken ")"))
+    }),
     pThen (pNot (pToken "-")) (do {
+      syntax <- pSourceSyntax;
       item <- pTry mlfInfixItem;
       right <- mlfFlatInfixExpr;
       pLook (pToken ")");
-      pPure (SRightSection item right)
+      if isSharedSyntax syntax
+      then pFail "operator sections are outside shared-haskell-v1"
+      else pPure (SRightSection item right)
     }),
-    do {
-      start <- pState;
-      first <- mlfSignedOperand;
-      part <- mlfFlatInfixTailWithSection first [];
-      case part of {
-        Left sectionExpr -> pPure sectionExpr;
-        Right raw -> do {
-          annotated <- expressionAnnotation start raw;
-          rest <- collectionRest ")" expr;
-          if null rest
-          then pPure (parenthesizeInfix annotated)
-          else sourceTupleValue (SConstructor "()") (\n fields -> foldl SApp (SConstructor n) fields) (annotated : rest)
-        }
-      }
-    }];
-  sharedApplyExpr :: Parser SExpr;
-  sharedApplyExpr = pChainr sharedBindExpr (sharedOperatorParser ["$"]);
-  sharedBindExpr :: Parser SExpr;
-  sharedBindExpr = pBind operand (\first -> Parser (\state -> case state of {
-    ParseState _ [] _ _ _ _ _ -> PSuccess first state False;
-    ParseState _ ((:) token _) _ _ _ _ _ -> if closesExpression (tokenText token)
-      then PSuccess first state False else pRun (sharedAfterOperand first) state
-  }));
-  -- The first operand is already parsed. Resume at the tightest level when
-  -- the next token can continue an expression.
-  sharedAfterOperand first = do {
-    product <- sharedMultiplyTail first;
-    sum <- sharedAddTail product;
-    joined <- sharedConcatTail sum;
-    compared <- sharedLevel4Tail joined;
-    conjunction <- sharedAndTail compared;
-    disjunction <- sharedOrTail conjunction;
-    pChainlRest sharedOrExpr (sharedOperatorParser [">>=",">>"]) disjunction
-  };
-  sharedRightTail parser operator first =
-    pChoice (pBind operator (\f -> pMap (f first) parser)) (pPure first);
-  sharedOrExpr :: Parser SExpr;
-  sharedOrExpr = pBind sharedAndExpr sharedOrTail;
-  sharedOrTail first = sharedRightTail sharedOrExpr (sharedOperatorParser ["||"]) first;
-  sharedAndExpr :: Parser SExpr;
-  sharedAndExpr = pBind sharedLevel4 sharedAndTail;
-  sharedAndTail first = sharedRightTail sharedAndExpr (sharedOperatorParser ["&&"]) first;
-  sharedComparisons :: [] String;
-  sharedComparisons = (:) ("==") ((:) ("/=") ((:) ("<") ((:) ("<=") ((:) (">") ((:) (">=") ([]))))));
-  sharedLevel4Operators :: [] String;
-  sharedLevel4Operators = append sharedComparisons ((:) "<*>" ((:) "<$" ((:) "*>" ((:) "<*" []))));
-  sharedLevel4 :: Parser SExpr;
-  sharedLevel4 = pBind sharedConcatExpr sharedLevel4Tail;
-  sharedLevel4Tail first = do {
-    rest <- pMany (do { op <- sharedInfix sharedLevel4Operators; value <- sharedConcatExpr; pPure ((,) op value) });
-    when (length rest > 1 && any (\entry -> elem eqString (referenceLeaf (fst entry)) sharedComparisons) rest)
-      (pFail "ambiguous use of a non-associative comparison operator");
-    pPure (foldl (\left entry -> namedOperator (fst entry) left (snd entry)) first rest)
-  };
-  sharedConcatExpr :: Parser SExpr;
-  sharedConcatExpr = pBind sharedAddExpr sharedConcatTail;
-  sharedConcatTail first = sharedRightTail sharedConcatExpr
-    (pChoice (pMap (\_ -> sourceConsExpression) (pToken ":")) (sharedOperatorParser ["++"])) first;
-  sharedAddExpr :: Parser SExpr;
-  sharedAddExpr = pBind sharedMultiplyExpr sharedAddTail;
-  sharedAddTail first = pChainlRest sharedMultiplyExpr (sharedOperatorParser ["+","-"]) first;
-  sharedMultiplyExpr :: Parser SExpr;
-  sharedMultiplyExpr = pBind operand sharedMultiplyTail;
-  sharedMultiplyTail first = pChainlRest operand (sharedOperatorParser ["*","/","%"]) first
+    mlfParenthesizedExpr]
 }
