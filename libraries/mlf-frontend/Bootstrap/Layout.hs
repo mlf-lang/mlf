@@ -116,7 +116,7 @@ module Bootstrap.Layout where {
       (,) ((:) (Marker IfMark _) outer) ((:) next _) ->
         if eqString (tokenText token) "if" && eqString (tokenText next) "{"
         then arrange syntax outer Nothing (Just token) rest finish
-        else if isMlfHaskellSyntax syntax && eqString (tokenText token) "if" && eqString (tokenText next) "|"
+        else if isHaskellSurfaceSyntax syntax && eqString (tokenText token) "if" && eqString (tokenText next) "|"
              then arrange syntax outer (Just (Open LayoutGuards)) (Just token) rest finish
              else arrange syntax stack (keyword syntax token) (Just token) rest finish;
       _ -> arrange syntax stack (keyword syntax token) (Just token) rest finish
@@ -132,7 +132,7 @@ module Bootstrap.Layout where {
     (elem eqString token continuationTokens ||
      (eqString previous "$" || elem eqString previous continuationPrevious));
   syntaxContinuation syntax token previous = continuation token previous ||
-    (isMlfHaskellSyntax syntax && (mlfValueOperator previous ||
+    (isHaskellSurfaceSyntax syntax && (mlfValueOperator previous ||
       (mlfValueOperator token && not (eqString token "-"))));
   continuationTokens :: [] String;
   continuationTokens =
@@ -201,7 +201,7 @@ module Bootstrap.Layout where {
       else case stringCodeAt text 0 of {
         40 -> continue ((:) (Explicit text) stack);
         91 -> continue ((:) (Explicit text) stack);
-        123 -> continue ((:) (Explicit (if isMlfHaskellSyntax syntax then "record" else text)) stack);
+        123 -> continue ((:) (Explicit (if isHaskellSurfaceSyntax syntax then "record" else text)) stack);
         41 -> close "("; 93 -> close "["; 125 -> close "{";
         44 -> normalLayout syntax stack previous token rest finish;
         _ -> continue stack
@@ -278,14 +278,14 @@ module Bootstrap.Layout where {
     if (eqString text "(" || eqString text "[")
     then (:) (Explicit text) frames
     else if eqString text "{"
-         then (:) (Explicit (if isMlfHaskellSyntax syntax then "record" else text)) frames
+         then (:) (Explicit (if isHaskellSurfaceSyntax syntax then "record" else text)) frames
     else if eqString text "let"
          then (:) (Marker LetMark (tokenColumn token)) frames
          else if eqString text "if"
               then (:) (Marker IfMark (tokenColumn token)) frames
               else if (isHaskellSurfaceSyntax syntax && eqString text "case")
                    then (:) (Marker CaseMark (tokenColumn token)) frames
-                   else if (isMlfHaskellSyntax syntax && elem eqString text ["infix","infixl","infixr"])
+                   else if (isHaskellSurfaceSyntax syntax && elem eqString text ["infix","infixl","infixr"])
                         then (:) (Marker FixityMark (tokenColumn token)) frames
                         else frames;
   dropFixity :: [] Frame -> [] Frame;
@@ -518,15 +518,6 @@ module Bootstrap.Layout where {
     [] -> False;
     (:) first _ -> eqString (tokenText first) "module" || eqString (tokenText first) "{"
   };
-  explicitLayout program tokens = let {
-    blocks input = case input of {
-      [] -> True;
-      (:) token rest -> if sharedLayoutKeyword (tokenText token) then case rest of {
-        (:) brace more -> eqString (tokenText brace) "{" && blocks more;
-        [] -> False
-      } else blocks rest
-    }
-  } in explicitLayoutStart program tokens && blocks tokens;
   layoutTokensWithProfile :: SourceSyntax -> Bool -> String -> String -> Either String Scanned;
   layoutTokensWithProfile syntax program file source =
     if isMlfHaskellSyntax syntax then do {
@@ -542,31 +533,12 @@ module Bootstrap.Layout where {
     else scanSharedWithLayout (\tokens finish blocks -> let { scanned = Scanned tokens finish } in
       if explicitLayoutStart program tokens && blocks then Right scanned else do {
         arranged <- layoutTokensUsing SharedHaskellV1 (\_ _ -> Right scanned) program file source;
-        case arranged of { Scanned ordered _ -> validateSharedArranged file [] Nothing ordered };
+        case arranged of { Scanned ordered _ -> validateArranged False file [] Nothing ordered };
         Right arranged
       }) file source;
   virtualToken :: Token -> Bool;
   virtualToken token =
     ((tokenLine token == tokenEndLine token) && (tokenColumn token == tokenEndColumn token));
-  sharedOperator :: String -> Bool;
-  sharedOperator text =
-    elem eqString text
-      ((:) "+"
-         ((:) "-"
-            ((:) "*"
-               ((:) "/"
-                  ((:) "%"
-                     ((:) "++"
-                        ((:) "=="
-                           ((:) "/="
-                              ((:) "<"
-                                 ((:) "<="
-                                    ((:) ">"
-                                       ((:) ">="
-                                          ((:) "&&"
-                                             ((:) "||" ((:) "::" ((:) "|" []))))))))))))))));
-  validateSharedArranged :: String -> [] Frame -> Maybe Token -> [] Token -> Either String ();
-  validateSharedArranged = validateArranged False;
   validateArranged mlf file frames previous tokens =
     case tokens of {
       [] -> Right ();
