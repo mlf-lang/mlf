@@ -45,14 +45,14 @@ suite :: [] ((,) String (IO ()))
 suite = (:) ((,) "strict unary representation requires whole-program evaluated fields" proofs) []
 
 observe backends source input expected = do
- compilation <- ioBind (C.compile "<strict wrappers>" source) (B.rightCase)
+ compilation <- ioBind (C.compile "<strict wrappers>" (H.append "-- mlf:syntax mlf-haskell-v1\n" source)) (B.rightCase)
  result <- B.execute backends B.IOEntry (B.Input input False) (C.compiledTerm compilation)
  _ <- B.rightCase (B.outcome result)
  B.assertCase (eqString (B.output result) expected) "strict wrapper lowering changed output"
 
 backendTests :: B.Backends -> [] ((,) String (IO ()))
 backendTests backends = L.map (\((,,) label source expected) -> (,) ("strict unary representation: " ++ label) (observe backends source "7\n" expected))
- ((:) ((,,) "evaluated recursive producer" "data Box = Box Int; box : Int -> Int -> Box; box n x = if n == 0 then seq x (Box x) else box (n - 1) x; main = do { line <- getLine; case box 3 (readInt line) of { Box x -> printInt x } }" "7\n")
- ((:) ((,,) "lazy poison remains unforced" "data Box = Box Int; box : Int -> Box; box n = if n == 0 then Box (quotInt 1 0) else box (n - 1); main = case box 3 of { Box unused -> printInt 1 }" "1\n")
- ((:) ((,,) "mixed and escaping constructor" "data Box = Box Int; choose : Bool -> (Int -> Box); choose flag = if flag then Box else (\\x -> Box (quotInt x 0)); main = do { line <- getLine; case choose true (readInt line) of { Box x -> printInt x } }" "7\n")
- ((:) ((,,) "recursive lazy field" "data Box = Box Box; loop : Box; loop = Box loop; main = case loop of { Box child -> case child of { Box next -> printInt 1 } }" "1\n") []))))
+ ((:) ((,,) "evaluated recursive producer" "data Box = Box Int; box :: Int -> Int -> Box; box n x = if n == 0 then seq x (Box x) else box (n - 1) x; main = do { line <- getLine; case box 3 (readInt line) of { Box x -> printInt x } }" "7\n")
+ ((:) ((,,) "lazy poison remains unforced" "data Box = Box Int; box :: Int -> Box; box n = if n == 0 then Box (quotInt 1 0) else box (n - 1); main = case box 3 of { Box unused -> printInt 1 }" "1\n")
+ ((:) ((,,) "mixed and escaping constructor" "data Box = Box Int; choose :: Bool -> (Int -> Box); choose flag = if flag then Box else (\\x -> Box (quotInt x 0)); main = do { line <- getLine; case choose True (readInt line) of { Box x -> printInt x } }" "7\n")
+ ((:) ((,,) "recursive lazy field" "data Box = Box Box; loop :: Box; loop = Box loop; main = case loop of { Box child -> case child of { Box next -> printInt 1 } }" "1\n") []))))
