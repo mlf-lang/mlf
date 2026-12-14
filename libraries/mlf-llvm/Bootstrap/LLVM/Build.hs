@@ -84,7 +84,8 @@ module Bootstrap.LLVM.Build where {
     (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes)
     | PaddedWorkerScope (IntMap Int) FunctionScope
     | StaticScope StaticBindings FunctionScope
-    | FamilyScope (Map String ((,) Int Int)) FunctionScope;
+    | FamilyScope (Map String ((,) Int Int)) FunctionScope
+    | DirectIOScope (IntMap ((,) Int Core.DirectIOMode)) FunctionScope;
   workerPadding :: Output -> Int -> Int;
   workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopePadding scope key;
   scopePadding :: FunctionScope -> Int -> Int;
@@ -92,6 +93,7 @@ module Bootstrap.LLVM.Build where {
     PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes;
     StaticScope _ inner -> scopePadding inner key;
     FamilyScope _ inner -> scopePadding inner key;
+    DirectIOScope _ inner -> scopePadding inner key;
     _ -> 0
   };
   withWorkerPadding :: IntMap Int -> Output -> Output;
@@ -101,8 +103,26 @@ module Bootstrap.LLVM.Build where {
   addScopePadding sizes scope = case scope of {
     StaticScope bindings inner -> StaticScope bindings (addScopePadding sizes inner);
     FamilyScope families inner -> FamilyScope families (addScopePadding sizes inner);
+    DirectIOScope ioModes inner -> DirectIOScope ioModes (addScopePadding sizes inner);
     _ -> PaddedWorkerScope sizes scope
   };
+  directIOModes :: Output -> IntMap ((,) Int Core.DirectIOMode);
+  directIOModes (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = scopeDirectIO scope;
+  scopeDirectIO :: FunctionScope -> IntMap ((,) Int Core.DirectIOMode);
+  scopeDirectIO scope = case scope of {
+    DirectIOScope ioModes _ -> ioModes;
+    StaticScope _ inner -> scopeDirectIO inner;
+    PaddedWorkerScope _ inner -> scopeDirectIO inner;
+    FamilyScope _ inner -> scopeDirectIO inner;
+    _ -> IM.empty
+  };
+  withDirectIOModes :: IntMap ((,) Int Core.DirectIOMode) -> Output -> Output;
+  withDirectIOModes ioModes state =
+    if IM.null ioModes then state
+    else case state of {
+      Output a b c d e f scope h i j k l m n o p q r s t u v ->
+        Output a b c d e f (DirectIOScope ioModes scope) h i j k l m n o p q r s t u v
+    };
   withStaticBindings :: StaticBindings -> Output -> Output;
   withStaticBindings bindings state = case bindings of {
     NoStaticBindings -> state;
@@ -118,6 +138,7 @@ module Bootstrap.LLVM.Build where {
     StaticScope bindings _ -> bindings;
     PaddedWorkerScope _ inner -> scopeStatic inner;
     FamilyScope _ inner -> scopeStatic inner;
+    DirectIOScope _ inner -> scopeStatic inner;
     _ -> NoStaticBindings
   };
   constructorFamilies :: Output -> Map String ((,) Int Int);
@@ -127,6 +148,7 @@ module Bootstrap.LLVM.Build where {
     FamilyScope families _ -> families;
     StaticScope _ inner -> scopeFamilies inner;
     PaddedWorkerScope _ inner -> scopeFamilies inner;
+    DirectIOScope _ inner -> scopeFamilies inner;
     _ -> M.empty
   };
   staticExcluded :: Output -> IntSet;
@@ -448,6 +470,7 @@ module Bootstrap.LLVM.Build where {
   functionMap (PaddedWorkerScope _ scope) = functionMap scope;
   functionMap (StaticScope _ scope) = functionMap scope;
   functionMap (FamilyScope _ scope) = functionMap scope;
+  functionMap (DirectIOScope _ scope) = functionMap scope;
   largeWorkerModule state = M.size (functions state) > 128;
   withFunctions :: Map XName A.WorkerFunction -> Output -> Output;
   withFunctions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) =
@@ -457,6 +480,7 @@ module Bootstrap.LLVM.Build where {
   replaceFunctionMap value (PaddedWorkerScope sizes scope) = PaddedWorkerScope sizes (replaceFunctionMap value scope);
   replaceFunctionMap value (StaticScope bindings scope) = StaticScope bindings (replaceFunctionMap value scope);
   replaceFunctionMap value (FamilyScope families scope) = FamilyScope families (replaceFunctionMap value scope);
+  replaceFunctionMap value (DirectIOScope ioModes scope) = DirectIOScope ioModes (replaceFunctionMap value scope);
   workerEscapeIndex :: Output -> Maybe WorkerEscapes;
   workerEscapeIndex (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = escapeIndex scope;
   escapeIndex :: FunctionScope -> Maybe WorkerEscapes;
@@ -464,6 +488,7 @@ module Bootstrap.LLVM.Build where {
   escapeIndex (PaddedWorkerScope _ scope) = escapeIndex scope;
   escapeIndex (StaticScope _ scope) = escapeIndex scope;
   escapeIndex (FamilyScope _ scope) = escapeIndex scope;
+  escapeIndex (DirectIOScope _ scope) = escapeIndex scope;
   callbackNames :: Output -> XName -> IR.CoreExpr -> [] XName;
   callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body =
     scopeNames (scopeStatic scope) scope binder body;
@@ -475,6 +500,7 @@ module Bootstrap.LLVM.Build where {
   scopeNames bindings (PaddedWorkerScope _ scope) binder body = scopeNames bindings scope binder body;
   scopeNames bindings (StaticScope _ scope) binder body = scopeNames bindings scope binder body;
   scopeNames bindings (FamilyScope _ scope) binder body = scopeNames bindings scope binder body;
+  scopeNames bindings (DirectIOScope _ scope) binder body = scopeNames bindings scope binder body;
 
   workers :: Output -> Set String;
   workers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21) = f7;
