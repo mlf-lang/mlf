@@ -3,257 +3,236 @@
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.LLVM.ConstructorFacts
-  (ConstructorFieldFacts, emptyFacts, nullFacts, factMap, wrapperMap,
-   fromFrontendMetadata, fromStrictMap, mergeFacts, intersectFacts,
-   fieldFlags, isFieldStrict, hasStrictField,
-   lookupWrapper, resolveWrapperIds, remapWrapperIds) where {
+  (ConstructorFieldFacts, emptyFacts, fromDeclarations, fromFrontendMetadata,
+   mergeFacts, intersectFacts, isFieldStrict, hasStrictField,
+   constructorStrictBits, fieldRep, conTable,
+   lookupWrapper, resolveWrapperIds, remapWrapperIds,
+   factMap, wrapperMap) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.IntMap as IM;
+  import qualified Bootstrap.RuntimeIR as IR;
 
-  -- Single source of truth for proven stored canonical-WHNF constructor fields
-  -- and exact frontend strict-wrapper identities (zero "$strict$" prefix heuristics).
-  -- Facts come from two independently sound sources:
-  --   1. Cross-crate frontend strict-field (!T) and newtype wrappers recorded
-  --      in .mlfci (frontendStrictFields / frontendNewtypes), paired with
-  --      canonical-WHNF enforcement at PSeq / Core.isSeqCase / constructFields.
-  --   2. Closed-world all-site StrictFields.infer proofs on whole programs.
-  data ConstructorFieldFacts =
-    ConstructorFieldFacts (Map String ([] Bool)) (Map String ((,) String ([] Bool)));
+  -- Single Source of Truth (SSOT) for constructor field strictness, monomorphic
+  -- field RuntimeReps, and exact frontend $strict$/$newtype$ wrapper keys,
+  -- backed directly by unit-level read-only Bootstrap.RuntimeIR.ConTable.
+  data ConstructorFieldFacts = ConstructorFieldFacts IR.ConTable;
 
   emptyFacts :: ConstructorFieldFacts;
-  emptyFacts = ConstructorFieldFacts M.empty M.empty;
+  emptyFacts = ConstructorFieldFacts IR.emptyConTable;
 
-  nullFacts :: ConstructorFieldFacts -> Bool;
-  nullFacts (ConstructorFieldFacts facts wrappers) = M.null facts && M.null wrappers;
+  conTable :: ConstructorFieldFacts -> IR.ConTable;
+  conTable (ConstructorFieldFacts tbl) = tbl;
 
-  factMap :: ConstructorFieldFacts -> Map String ([] Bool);
-  factMap (ConstructorFieldFacts facts _) = facts;
-
-  wrapperMap :: ConstructorFieldFacts -> Map String ((,) String ([] Bool));
-  wrapperMap (ConstructorFieldFacts _ wrappers) = wrappers;
-
-  meetFlags :: [] Bool -> [] Bool -> [] Bool;
-  meetFlags xs ys =
+  eqBoolList :: [] Bool -> [] Bool -> Bool;
+  eqBoolList xs ys =
     case xs of {
-      [] -> [];
-      (:) x xrest ->
+      [] ->
         case ys of {
-          [] -> [];
-          (:) y yrest -> (:) (x && y) (meetFlags xrest yrest)
+          [] -> True;
+          _ -> False
+        };
+      (:) a ar ->
+        case ys of {
+          [] -> False;
+          (:) b br -> (a == b) && eqBoolList ar br
         }
     };
 
-  joinFlags :: [] Bool -> [] Bool -> [] Bool;
-  joinFlags xs ys =
-    case xs of {
-      [] -> [];
-      (:) x xrest ->
-        case ys of {
-          [] -> [];
-          (:) y yrest -> (:) (x || y) (joinFlags xrest yrest)
-        }
-    };
+  mergeStrictBits :: [] Bool -> [] Bool -> [] Bool;
+  mergeStrictBits left right =
+    if L.length left == L.length right
+    then L.zipWith (||) left right
+    else if L.null left then right else left;
 
-  anyTrue :: [] Bool -> Bool;
-  anyTrue flags =
-    case flags of {
-      [] -> False;
-      (:) flag rest -> if flag then True else anyTrue rest
-    };
-
-  validForConstructor :: Map String ((,) Int Int) -> String -> [] Bool -> Bool;
-  validForConstructor constructors ctor flags =
+  validateBits :: Map String ((,) Int Int) -> String -> [] Bool -> Maybe ([] Bool);
+  validateBits constructors ctor bits =
     case M.lookup compareString ctor constructors of {
-      Nothing -> False;
-      Just ((,) _ arity) -> L.length flags == arity && arity > 0
+      Nothing -> Nothing;
+      Just ((,) _ arity) ->
+        if L.length bits == arity
+        then Just bits
+        else Nothing
     };
 
-  insertValidatedMeet :: Map String ((,) Int Int) -> Map String ([] Bool) ->
-                         String -> [] Bool -> Map String ([] Bool);
-  insertValidatedMeet constructors acc ctor flags =
-    if validForConstructor constructors ctor flags && anyTrue flags
-    then let {
-      next = M.insertWith compareString meetFlags ctor flags acc
-    } in seq next next
-    else acc;
+  recordStrictRow :: Map String ((,) Int Int) ->
+                     (,) (Map String ([] Bool)) (Map String ((,) String ([] Bool))) ->
+                     (,,) String ([] Bool) String ->
+                     (,) (Map String ([] Bool)) (Map String ((,) String ([] Bool)));
+  recordStrictRow constructors acc@((,) byCtor byWrapper) ((,,) ctor bits wrapperKey) =
+    case validateBits constructors ctor bits of {
+      Nothing -> acc;
+      Just validBits ->
+        let {
+          nextByCtor =
+            case M.lookup compareString ctor byCtor of {
+              Nothing -> M.insert compareString ctor validBits byCtor;
+              Just prev ->
+                if eqBoolList prev validBits
+                then byCtor
+                else M.insert compareString ctor (L.zipWith (&&) prev validBits) byCtor
+            };
+          nextByWrapper =
+            if eqString wrapperKey ""
+            then byWrapper
+            else M.insert compareString wrapperKey ((,) ctor validBits) byWrapper
+        } in seq nextByCtor (seq nextByWrapper ((,) nextByCtor nextByWrapper))
+    };
 
-  insertValidatedJoin :: Map String ((,) Int Int) -> Map String ([] Bool) ->
-                         String -> [] Bool -> Map String ([] Bool);
-  insertValidatedJoin constructors acc ctor flags =
-    if validForConstructor constructors ctor flags && anyTrue flags
-    then let {
-      next = M.insertWith compareString joinFlags ctor flags acc
-    } in seq next next
-    else acc;
+  recordNewtypeRow :: Map String ((,) Int Int) ->
+                      (,) (Map String ([] Bool)) (Map String ((,) String ([] Bool))) ->
+                      (,,) String String String ->
+                      (,) (Map String ([] Bool)) (Map String ((,) String ([] Bool)));
+  recordNewtypeRow constructors acc@((,) byCtor byWrapper) ((,,) _ ctor wrapperKey) =
+    case M.lookup compareString ctor constructors of {
+      Just ((,) _ 1) ->
+        let {
+          bits = (:) True [];
+          nextByCtor = M.insertWith compareString mergeStrictBits ctor bits byCtor;
+          nextByWrapper =
+            if eqString wrapperKey ""
+            then byWrapper
+            else M.insert compareString wrapperKey ((,) ctor bits) byWrapper
+        } in seq nextByCtor (seq nextByWrapper ((,) nextByCtor nextByWrapper));
+      _ -> acc
+    };
 
-  insertWrapperMeet :: Map String ((,) Int Int) ->
-                       Map String ((,) String ([] Bool)) ->
-                       String -> String -> [] Bool ->
-                       Map String ((,) String ([] Bool));
-  insertWrapperMeet constructors acc wrapper ctor flags =
-    if stringLength wrapper > 0 && validForConstructor constructors ctor flags && anyTrue flags
-    then case M.lookup compareString wrapper acc of {
-      Nothing ->
-        let { next = M.insert compareString wrapper ((,) ctor flags) acc } in seq next next;
-      Just ((,) prevCtor prevFlags) ->
-        if eqString prevCtor ctor
-        then let {
-          merged = meetFlags prevFlags flags
-        } in if anyTrue merged
-          then let { next = M.insert compareString wrapper ((,) ctor merged) acc } in seq next next
-          else M.delete compareString wrapper acc
-        else M.delete compareString wrapper acc
-    }
-    else acc;
+  -- Build unit-level ConTable once from DataDecls + .mlfci frontendStrictFields
+  -- and frontendNewtypes metadata.
+  fromDeclarations :: [] DataDecl ->
+                      Map String ((,) Int Int) ->
+                      [] ((,,) String ([] Bool) String) ->
+                      [] ((,,) String String String) ->
+                      ConstructorFieldFacts;
+  fromDeclarations decls constructors strictRows newtypeRows =
+    let {
+      afterStrict =
+        L.foldlStrict (recordStrictRow constructors) ((,) M.empty M.empty) strictRows;
+      afterAll =
+        L.foldlStrict (recordNewtypeRow constructors) afterStrict newtypeRows
+    } in
+    case afterAll of {
+      (,) byCtor byWrapper ->
+        ConstructorFieldFacts (IR.buildConTable decls byCtor byWrapper)
+    };
 
-  -- Build validated cross-crate facts and exact wrapper lookup table from
-  -- .mlfci FrontendMetadata rows (zero "$strict$" string-prefix heuristics).
-  -- Duplicate entries for the same constructor meet conservatively (&&).
   fromFrontendMetadata :: Map String ((,) Int Int) ->
                           [] ((,,) String ([] Bool) String) ->
                           [] ((,,) String String String) ->
                           ConstructorFieldFacts;
-  fromFrontendMetadata constructors strictRows newtypeRows =
-    let {
-      withStricts =
-        L.foldlStrict
-          (\((,) fs ws) ((,,) ctor bits wrapper) ->
-             let {
-               fs' = insertValidatedMeet constructors fs ctor bits;
-               ws' = insertWrapperMeet constructors ws wrapper ctor bits
-             } in seq fs' (seq ws' ((,) fs' ws')))
-          ((,) M.empty M.empty)
-          strictRows;
-      withNewtypes =
-        L.foldlStrict
-          (\((,) fs ws) ((,,) _ ctor wrapper) ->
-             let {
-               oneStrict = (:) True [];
-               fs' = insertValidatedMeet constructors fs ctor oneStrict;
-               ws' = insertWrapperMeet constructors ws wrapper ctor oneStrict
-             } in seq fs' (seq ws' ((,) fs' ws')))
-          withStricts
-          newtypeRows
-    } in case withNewtypes of {
-      (,) fs ws -> ConstructorFieldFacts fs ws
-    };
+  fromFrontendMetadata = fromDeclarations [];
 
-  fromStrictMap :: Map String ((,) Int Int) -> Map String ([] Bool) -> ConstructorFieldFacts;
-  fromStrictMap constructors raw =
-    let {
-      validated =
-        M.foldlWithKeyStrict
-          (\acc ctor flags -> insertValidatedMeet constructors acc ctor flags)
-          M.empty
-          raw
-    } in seq validated (ConstructorFieldFacts validated M.empty);
-
-  -- Combine frontend-certified strict fields with closed-world StrictFields
-  -- inference. Either proof independently guarantees canonical WHNF storage,
-  -- so fields combine by disjunction (||) after arity validation.
+  -- Merge whole-program inferred strictness facts with frontend ConTable
+  -- (strictly strengthening strictBits while preserving DataDecl fieldReps).
   mergeFacts :: Map String ((,) Int Int) ->
                 ConstructorFieldFacts ->
                 Map String ([] Bool) ->
                 ConstructorFieldFacts;
-  mergeFacts constructors (ConstructorFieldFacts base wrappers) inferred =
+  mergeFacts constructors (ConstructorFieldFacts tbl) inferred =
     let {
-      combined =
-        M.foldlWithKeyStrict
-          (\acc ctor flags -> insertValidatedJoin constructors acc ctor flags)
-          base
-          inferred
-    } in seq combined (ConstructorFieldFacts combined wrappers);
+      validInferred =
+        L.foldlStrict
+          (\acc ((,) ctor bits) ->
+             case validateBits constructors ctor bits of {
+               Nothing -> acc;
+               Just validBits ->
+                 let { next = M.insert compareString ctor validBits acc } in seq next next
+             })
+          M.empty
+          (M.toList inferred)
+    } in ConstructorFieldFacts (IR.mergeConTableStrict validInferred tbl);
 
-  -- Conservative intersection (&&) of two fact tables.
   intersectFacts :: ConstructorFieldFacts -> ConstructorFieldFacts -> ConstructorFieldFacts;
-  intersectFacts (ConstructorFieldFacts left lWrappers) (ConstructorFieldFacts right rWrappers) =
+  intersectFacts (ConstructorFieldFacts (IR.ConTable leftInfos leftWrappers))
+                 (ConstructorFieldFacts (IR.ConTable rightInfos rightWrappers)) =
     let {
-      common =
-        M.foldlWithKeyStrict
-          (\acc ctor lflags ->
-             case M.lookup compareString ctor right of {
-               Nothing -> acc;
-               Just rflags ->
-                 let {
-                   merged = meetFlags lflags rflags
-                 } in
-                 if anyTrue merged
-                 then let { next = M.insert compareString ctor merged acc } in seq next next
-                 else acc
+      interInfos =
+        L.foldlStrict
+          (\acc ((,) ctor (IR.ConInfo a1 b1 r1)) ->
+             case M.lookup compareString ctor rightInfos of {
+               Just (IR.ConInfo a2 b2 r2) ->
+                 if a1 == a2
+                 then let {
+                   interBits = L.zipWith (&&) b1 b2;
+                   interReps = L.zipWith (\x y -> if IR.eqRuntimeRep x y then x else IR.RepPtr) r1 r2;
+                   next = M.insert compareString ctor (IR.ConInfo a1 interBits interReps) acc
+                 } in seq next next
+                 else acc;
+               Nothing -> acc
              })
           M.empty
-          left;
-      commonWrappers =
-        M.foldlWithKeyStrict
-          (\acc wrapper ((,) lCtor lFlags) ->
-             case M.lookup compareString wrapper rWrappers of {
-               Nothing -> acc;
-               Just ((,) rCtor rFlags) ->
-                 if eqString lCtor rCtor
-                 then let { merged = meetFlags lFlags rFlags } in
-                   if anyTrue merged
-                   then let { next = M.insert compareString wrapper ((,) lCtor merged) acc } in seq next next
-                   else acc
-                 else acc
+          (M.toList leftInfos);
+      interWrappers =
+        L.foldlStrict
+          (\acc ((,) key entry@((,) c1 b1)) ->
+             case M.lookup compareString key rightWrappers of {
+               Just ((,) c2 b2) ->
+                 if eqString c1 c2 && eqBoolList b1 b2
+                 then let { next = M.insert compareString key entry acc } in seq next next
+                 else acc;
+               Nothing -> acc
              })
           M.empty
-          lWrappers
-    } in seq common (seq commonWrappers (ConstructorFieldFacts common commonWrappers));
-
-  fieldFlags :: ConstructorFieldFacts -> String -> [] Bool;
-  fieldFlags (ConstructorFieldFacts facts _) ctor =
-    M.findWithDefault compareString [] ctor facts;
+          (M.toList leftWrappers)
+    } in ConstructorFieldFacts (IR.ConTable interInfos interWrappers);
 
   isFieldStrict :: ConstructorFieldFacts -> String -> Int -> Bool;
-  isFieldStrict facts ctor index =
-    if index < 0
-    then False
-    else L.fromMaybe False (L.at index (fieldFlags facts ctor));
+  isFieldStrict (ConstructorFieldFacts tbl) ctor idx = IR.conFieldStrict tbl ctor idx;
 
   hasStrictField :: ConstructorFieldFacts -> String -> Bool;
-  hasStrictField facts ctor = anyTrue (fieldFlags facts ctor);
+  hasStrictField facts ctor = L.any (\b -> b) (constructorStrictBits facts ctor);
 
-  -- Exact table lookup by .mlfci wrapperName (no "$strict$" prefix matching).
+  fieldRep :: ConstructorFieldFacts -> String -> Int -> IR.RuntimeRep;
+  fieldRep (ConstructorFieldFacts tbl) ctor idx = IR.conFieldRep tbl ctor idx;
+
+  constructorStrictBits :: ConstructorFieldFacts -> String -> [] Bool;
+  constructorStrictBits (ConstructorFieldFacts tbl) ctor =
+    case IR.lookupConInfo tbl ctor of {
+      Nothing -> [];
+      Just info -> IR.conInfoStrictBits info
+    };
+
   lookupWrapper :: ConstructorFieldFacts -> String -> Maybe ((,) String ([] Bool));
-  lookupWrapper (ConstructorFieldFacts _ wrappers) wrapperName =
-    M.lookup compareString wrapperName wrappers;
+  lookupWrapper (ConstructorFieldFacts tbl) key = IR.lookupConWrapper tbl key;
 
-  -- Resolve exact (symbolKey, binderId) pairs from NativeCrate / Library symbol
-  -- tables into IntMap (ctorName, strictBits).
   resolveWrapperIds :: ConstructorFieldFacts -> [] ((,) String Int) -> IntMap ((,) String ([] Bool));
-  resolveWrapperIds facts pairs =
+  resolveWrapperIds facts keyIds =
     L.foldlStrict
-      (\acc ((,) key bid) ->
+      (\acc ((,) key nid) ->
          case lookupWrapper facts key of {
            Nothing -> acc;
            Just entry ->
-             let { next = IM.insert bid entry acc } in seq next next
+             let { next = IM.insert nid entry acc } in seq next next
          })
       IM.empty
-      pairs;
+      keyIds;
 
-  -- Remap wrapperIds across Optimize.hs copyInt renumbering (keyed by newId -> oldId,
-  -- matching ScalarHint.remapHints so cloned binders preserve exact wrapper identity).
   remapWrapperIds :: IntMap Int -> IntMap ((,) String ([] Bool)) -> IntMap ((,) String ([] Bool));
-  remapWrapperIds (IntMap tree) wrappers =
-    if IM.null wrappers
+  remapWrapperIds (IntMap tree) oldWrappers =
+    if IM.null oldWrappers
     then IM.empty
     else let {
       walk acc node =
         seq acc
           (case node of {
-            IntMapNil -> acc;
-            IntMapTip newId oldId ->
-              case IM.lookup oldId wrappers of {
-                Nothing -> acc;
-                Just entry ->
-                  let { inserted = IM.insert newId entry acc } in seq inserted inserted
-              };
-            IntMapBin _ _ left right ->
-              let { acc1 = walk acc left } in seq acc1 (walk acc1 right)
-          })
-    } in walk IM.empty tree
+             IntMapNil -> acc;
+             IntMapTip newId oldId ->
+               case IM.lookup oldId oldWrappers of {
+                 Nothing -> acc;
+                 Just entry ->
+                   let { next = IM.insert newId entry acc } in seq next next
+               };
+             IntMapBin _ _ left right ->
+               let { acc1 = walk acc left } in seq acc1 (walk acc1 right)
+           })
+    } in walk IM.empty tree;
+
+  factMap :: ConstructorFieldFacts -> Map String ([] Bool);
+  factMap (ConstructorFieldFacts tbl) =
+    M.map IR.conInfoStrictBits (IR.conTableInfos tbl);
+
+  wrapperMap :: ConstructorFieldFacts -> Map String ((,) String ([] Bool));
+  wrapperMap (ConstructorFieldFacts tbl) = IR.conTableWrappers tbl
 }

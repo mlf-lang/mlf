@@ -291,6 +291,7 @@ module Bootstrap.LLVM.Core (
       RepInt ->
         case arg of {
           CDouble _ -> Left "CoreLint: RepInt jump argument cannot be CDouble";
+          CBool _ -> Left "CoreLint: RepInt jump argument cannot be CBool";
           CString _ -> Left "CoreLint: RepInt jump argument cannot be CString";
           CLam _ _ _ -> Left "CoreLint: RepInt jump argument cannot be CLam";
           CCon _ -> Left "CoreLint: RepInt jump argument cannot be CCon";
@@ -995,10 +996,44 @@ module Bootstrap.LLVM.Core (
     _ -> expr
   };
 
+  -- O(1)-stack check for PWriteSTArray (mirrors Bootstrap.LLVM.erasedHasWriteSTArray).
+  -- Used by optimizeCore so fallthrough join sharing stays 100% symmetric with
+  -- LLVM.hs cache keys when no write-barrier hints are active.
+  hasWriteSTArrayCore :: CoreExpr -> Bool;
+  hasWriteSTArrayCore root =
+    let {
+      go work =
+        case work of {
+          [] -> False;
+          (:) expr rest ->
+            case expr of {
+              CPrim PWriteSTArray -> True;
+              CLam _ _ body -> go ((:) body rest);
+              CApp f arg -> go ((:) f ((:) arg rest));
+              CLet _ _ rhs body -> go ((:) rhs ((:) body rest));
+              CLetRec defs body ->
+                go (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+              CJoin _ _ _ rhs body -> go ((:) rhs ((:) body rest));
+              CJoinRec _ defs body ->
+                go (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+              CJump _ args -> go (L.append args rest);
+              CCase scrut _ _ alts ->
+                go ((:) scrut (L.foldr (\(CoreAlt _ b) w -> (:) b w) rest alts));
+              _ -> go rest
+            }
+        }
+    } in go ((:) root []);
+
   -- Alpha-equivalence check for CoreExpr (used by shareFallthroughCore).
   -- Compares double literals by IEEE bit pattern so -0.0 and +0.0 stay distinct.
-  alphaEqCore :: CoreExpr -> CoreExpr -> Bool;
-  alphaEqCore left right = let {
+  -- When strictReps is False (unit has no PWriteSTArray), distinguish only
+  -- RepDouble vs non-RepDouble, matching LLVM.hs needsHintInputKey symmetry.
+  alphaEqCoreForSharing :: Bool -> CoreExpr -> CoreExpr -> Bool;
+  alphaEqCoreForSharing strictReps left right = let {
+    sameRep r1 r2 =
+      if strictReps
+      then eqRuntimeRep r1 r2
+      else eqRuntimeRep r1 RepDouble == eqRuntimeRep r2 RepDouble;
     go depth envL envR a b =
       case (,) a b of {
         (,) (CVar x) (CVar y) ->
@@ -1017,10 +1052,10 @@ module Bootstrap.LLVM.Core (
         (,) (CApp f1 a1) (CApp f2 a2) ->
           go depth envL envR f1 f2 && go depth envL envR a1 a2;
         (,) (CLam x1 r1 b1) (CLam x2 r2 b2) ->
-          eqRuntimeRep r1 r2 &&
+          sameRep r1 r2 &&
           go (depth + 1) (IM.insert (X.nameId x1) depth envL) (IM.insert (X.nameId x2) depth envR) b1 b2;
         (,) (CLet x1 rep1 r1 b1) (CLet x2 rep2 r2 b2) ->
-          eqRuntimeRep rep1 rep2 &&
+          sameRep rep1 rep2 &&
           go depth envL envR r1 r2 &&
           go (depth + 1) (IM.insert (X.nameId x1) depth envL) (IM.insert (X.nameId x2) depth envR) b1 b2;
         (,) (CJump j1 as1) (CJump j2 as2) ->
@@ -1032,7 +1067,7 @@ module Bootstrap.LLVM.Core (
           }) &&
           L.all (\((,) x y) -> go depth envL envR x y) (L.zip as1 as2);
         (,) (CCase s1 mb1 rep1 as1) (CCase s2 mb2 rep2 as2) ->
-          eqRuntimeRep rep1 rep2 &&
+          sameRep rep1 rep2 &&
           L.length as1 == L.length as2 && go depth envL envR s1 s2 &&
           case (,) mb1 mb2 of {
             (,) Nothing Nothing ->
@@ -1071,6 +1106,9 @@ module Bootstrap.LLVM.Core (
         _ -> False
       }
   } in go 0 IM.empty IM.empty left right;
+
+  alphaEqCore :: CoreExpr -> CoreExpr -> Bool;
+  alphaEqCore = alphaEqCoreForSharing True;
 
   -- Freshen bound identities in a CoreExpr to preserve unique binders when cloning small arms.
   freshenCore :: Int -> IntMap XName -> CoreExpr -> (,) Int CoreExpr;
@@ -1603,11 +1641,11 @@ module Bootstrap.LLVM.Core (
 
   -- Share duplicated fallthrough branch via 0-arg CJoin (subsumes Optimize.shareFallthrough,
   -- emitting a local LLVM basic block instead of a separate @mlf.worker.* function).
-  replaceFallthroughCore :: Int -> CoreExpr -> XName -> CoreExpr -> Maybe CoreExpr;
-  replaceFallthroughCore fuel target failName expr =
-    if alphaEqCore target expr then Just (CJump failName [])
+  replaceFallthroughCore :: Bool -> Int -> CoreExpr -> XName -> CoreExpr -> Maybe CoreExpr;
+  replaceFallthroughCore strictReps fuel target failName expr =
+    if alphaEqCoreForSharing strictReps target expr then Just (CJump failName [])
     else if fuel <= 0 then Nothing
-    else let { child = replaceFallthroughCore (fuel - 1) target failName } in
+    else let { child = replaceFallthroughCore strictReps (fuel - 1) target failName } in
       case expr of {
         CCase scrut mb resRep alts ->
           case replaceFallthroughAlts child alts of {
@@ -1705,12 +1743,16 @@ module Bootstrap.LLVM.Core (
   -- 4. Fallthrough sharing via 0-arg CJoin
   -- 5. Dead/single-use join cleanup
   simplifyCore :: JoinKind -> Int -> CoreExpr -> (,) Int CoreExpr;
-  simplifyCore kind seed expr = let {
+  simplifyCore = simplifyCoreWith True;
+
+  simplifyCoreWith :: Bool -> JoinKind -> Int -> CoreExpr -> (,) Int CoreExpr;
+  simplifyCoreWith strictReps kind seed expr = let {
+    recur = simplifyCoreWith strictReps;
     goList k s xs =
       case xs of {
         [] -> (,) s [];
         (:) x rest ->
-          case simplifyCore k s x of {
+          case recur k s x of {
             (,) s1 x' ->
               case goList k s1 rest of {
                 (,) s2 rest' -> (,) s2 ((:) x' rest')
@@ -1721,7 +1763,7 @@ module Bootstrap.LLVM.Core (
       case as of {
         [] -> (,) s [];
         (:) (CoreAlt pat b) rest ->
-          case simplifyCore k s b of {
+          case recur k s b of {
             (,) s1 b' ->
               case goAlts k s1 rest of {
                 (,) s2 rest' -> (,) s2 ((:) (CoreAlt pat b') rest')
@@ -1738,18 +1780,18 @@ module Bootstrap.LLVM.Core (
         && (eqJoinKind kind JoinPure || L.not (hasJoin s'))
   } in case expr of {
     CLam p rep body ->
-      case simplifyCore JoinPure seed body of { (,) s1 b' -> (,) s1 (CLam p rep b') };
+      case recur JoinPure seed body of { (,) s1 b' -> (,) s1 (CLam p rep b') };
     CLet n rep rhs body ->
-      case (if isStaticDataCore rhs then (,) seed rhs else simplifyCore JoinPure seed rhs) of {
+      case (if isStaticDataCore rhs then (,) seed rhs else recur JoinPure seed rhs) of {
         (,) s1 rhs' ->
-          case simplifyCore kind s1 body of {
+          case recur kind s1 body of {
             (,) s2 body' ->
               case body' of {
                 CCase (CVar v) mb resRep alts ->
                   if X.nameId v == X.nameId n
                     && IS.notMember (X.nameId n) (freeCoreIds IS.empty IS.empty (CCase (CHole 0) mb resRep alts))
                     && (isKnownCtorCore rhs' || canCaseOfCase rhs' alts)
-                  then simplifyCore kind (L.advanceIdentity s2 1) (CCase rhs' mb resRep alts)
+                  then recur kind (L.advanceIdentity s2 1) (CCase rhs' mb resRep alts)
                   else (,) s2 (CLet n rep rhs' body');
                 _ -> (,) s2 (CLet n rep rhs' body')
               }
@@ -1761,7 +1803,7 @@ module Bootstrap.LLVM.Core (
           case ds of {
             [] -> (,) s [];
             (:) ((,,) n rep rhs) rest ->
-              case (if isStaticDataCore rhs then (,) s rhs else simplifyCore JoinPure s rhs) of {
+              case (if isStaticDataCore rhs then (,) s rhs else recur JoinPure s rhs) of {
                 (,) s1 rhs' ->
                   case goDefs s1 rest of {
                     (,) s2 rest' -> (,) s2 ((:) ((,,) n rep rhs') rest')
@@ -1770,12 +1812,12 @@ module Bootstrap.LLVM.Core (
           }
       } in case goDefs seed defs of {
         (,) s1 defs' ->
-          case simplifyCore kind s1 body of { (,) s2 body' -> (,) s2 (CLetRec defs' body') }
+          case recur kind s1 body of { (,) s2 body' -> (,) s2 (CLetRec defs' body') }
       };
     CJoin jKind j ps rhs body ->
-      case simplifyCore jKind seed rhs of {
+      case recur jKind seed rhs of {
         (,) s1 rhs' ->
-          case simplifyCore jKind s1 body of {
+          case recur jKind s1 body of {
             (,) s2 body' ->
               let { uses = countJumps (X.nameId j) body' } in
               if uses == 0 then (,) (L.advanceIdentity s2 1) body'
@@ -1790,7 +1832,7 @@ module Bootstrap.LLVM.Core (
           case ds of {
             [] -> (,) s [];
             (:) ((,,) j ps rhs) rest ->
-              case simplifyCore jKind s rhs of {
+              case recur jKind s rhs of {
                 (,) s1 rhs' ->
                   case goDefs s1 rest of {
                     (,) s2 rest' -> (,) s2 ((:) ((,,) j ps rhs') rest')
@@ -1799,7 +1841,7 @@ module Bootstrap.LLVM.Core (
           }
       } in case goDefs seed defs of {
         (,) s1 defs' ->
-          case simplifyCore jKind s1 body of {
+          case recur jKind s1 body of {
             (,) s2 body' ->
               let {
                 pruned = pruneJoinRec jKind defs' body';
@@ -1814,7 +1856,7 @@ module Bootstrap.LLVM.Core (
     CJump j args ->
       case goList JoinPure seed args of { (,) s1 args' -> (,) s1 (CJump j args') };
     CCase scrut mb resRep alts ->
-      case simplifyCore JoinPure seed scrut of {
+      case recur JoinPure seed scrut of {
         (,) s1 scrut' ->
           case goAlts kind s1 alts of {
             (,) s2 alts' ->
@@ -1823,7 +1865,7 @@ module Bootstrap.LLVM.Core (
                 CJump j args -> (,) (L.advanceIdentity s2 1) (CJump j args);
                 _ ->
                   case selectKnownCore scrut' mb alts' of {
-                    Just reduced -> simplifyCore kind (L.advanceIdentity s2 1) reduced;
+                    Just reduced -> recur kind (L.advanceIdentity s2 1) reduced;
                     Nothing ->
                       if canCaseOfCase scrut' alts' then
                         let {
@@ -1864,11 +1906,11 @@ module Bootstrap.LLVM.Core (
           }
       };
     CApp (CApp (CApp (CPrim PIfThenElse) cond) y) n ->
-      case simplifyCore JoinPure seed cond of {
+      case recur JoinPure seed cond of {
         (,) s1 cond' ->
-          case simplifyCore kind s1 y of {
+          case recur kind s1 y of {
             (,) s2 y' ->
-              case simplifyCore kind s2 n of {
+              case recur kind s2 n of {
                 (,) s3 n' ->
                   case cond' of {
                     CJump j jargs -> (,) (L.advanceIdentity s3 1) (CJump j jargs);
@@ -1879,7 +1921,7 @@ module Bootstrap.LLVM.Core (
                         let {
                           failName = XName s3 "join.fail";
                           s4 = L.advanceIdentity s3 1
-                        } in case replaceFallthroughCore 4 n' failName y' of {
+                        } in case replaceFallthroughCore strictReps 4 n' failName y' of {
                           Just y'' ->
                             (,) s4 (CJoin kind failName [] n'
                               (CApp (CApp (CApp (CPrim PIfThenElse) cond') y'') (CJump failName [])));
@@ -1891,25 +1933,25 @@ module Bootstrap.LLVM.Core (
           }
       };
     CApp (CPrim PRunST) act ->
-      case simplifyCore JoinST seed act of {
+      case recur JoinST seed act of {
         (,) s1 act' -> (,) s1 (CApp (CPrim PRunST) act')
       };
     CApp (CApp (CPrim PSTBind) act) (CLam x xRep next) ->
       let { stKind = if eqJoinKind kind JoinST then JoinST else JoinPure } in
-      case simplifyCore stKind seed act of {
+      case recur stKind seed act of {
         (,) s1 act' ->
-          case simplifyCore stKind s1 next of {
+          case recur stKind s1 next of {
             (,) s2 next' ->
               (,) s2 (CApp (CApp (CPrim PSTBind) act') (CLam x xRep next'))
           }
       };
     CApp (CApp (CPrim PIOBind) act) (CLam x xRep next) ->
       let { wasDirect = eqJoinKind kind JoinIO && isDirectIOAction act } in
-      case simplifyCore JoinPure seed act of {
+      case recur JoinPure seed act of {
         (,) s1 act0 ->
           case (if wasDirect && L.not (isDirectIOAction act0) then (,) seed act else (,) s1 act0) of {
             (,) s1' act' ->
-              case simplifyCore JoinIO s1' next of {
+              case recur JoinIO s1' next of {
                 (,) s2 next' ->
                   (,) s2 (CApp (CApp (CPrim PIOBind) act') (CLam x xRep next'))
               }
@@ -1918,7 +1960,7 @@ module Bootstrap.LLVM.Core (
     CApp _ _ ->
       case applications expr of {
         (,) fn args ->
-          case simplifyCore JoinPure seed fn of {
+          case recur JoinPure seed fn of {
             (,) s1 fn' ->
               case goList JoinPure s1 args of {
                 (,) s2 args' ->
@@ -2031,16 +2073,17 @@ module Bootstrap.LLVM.Core (
   optimizeCore :: IntSet -> CoreExpr -> CoreExpr;
   optimizeCore protected expr =
     let {
+      strictReps = hasWriteSTArrayCore expr;
       seed0 = L.advanceIdentity (maxCoreIdentity expr) 1;
       optimizeUnit insideFn s0 term =
         if isStaticDataCore term then (,) s0 term
         else let { c1 = contifyCore insideFn JoinPure protected term } in
-          case simplifyCore JoinPure s0 c1 of {
+          case simplifyCoreWith strictReps JoinPure s0 c1 of {
             (,) s1 m1 ->
               if s1 == s0 then
                 if hasJoin m1 then (,) s1 m1 else (,) s0 term
               else let { c2 = contifyCore insideFn JoinPure protected m1 } in
-                simplifyCore JoinPure s1 c2
+                simplifyCoreWith strictReps JoinPure s1 c2
           };
       optimizeTop s0 term =
         case term of {
@@ -2052,7 +2095,7 @@ module Bootstrap.LLVM.Core (
                     case body' of {
                       CCase (CVar v) _ _ _ ->
                         if X.nameId v == X.nameId n
-                        then simplifyCore JoinPure s2 (CLet n rep rhs' body')
+                        then simplifyCoreWith strictReps JoinPure s2 (CLet n rep rhs' body')
                         else (,) s2 (CLet n rep rhs' body');
                       _ -> (,) s2 (CLet n rep rhs' body')
                     }
@@ -2085,13 +2128,16 @@ module Bootstrap.LLVM.Core (
   optimizeWorkerBodyCore :: IntSet -> Int -> CoreExpr -> (,) Int CoreExpr;
   optimizeWorkerBodyCore protected seed expr =
     if isStaticDataCore expr then (,) seed expr
-    else let { c1 = contifyCore True JoinPure protected expr } in
-      case simplifyCore JoinPure seed c1 of {
+    else let {
+      strictReps = hasWriteSTArrayCore expr;
+      c1 = contifyCore True JoinPure protected expr
+    } in
+      case simplifyCoreWith strictReps JoinPure seed c1 of {
         (,) s1 m1 ->
           if s1 == seed then
             if hasJoin m1 then (,) s1 m1 else (,) seed expr
           else let { c2 = contifyCore True JoinPure protected m1 } in
-            simplifyCore JoinPure s1 c2
+            simplifyCoreWith strictReps JoinPure s1 c2
       };
 
   -- Unified top-level CoreExpr optimizer + optional CoreLint verification.

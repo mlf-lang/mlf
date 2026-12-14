@@ -193,22 +193,18 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
          } in
          let {
            constructors = entryConstructors declarations;
-           rawHints = ScalarHint.extractCheckedHints declarations term;
+           ctorFacts = CF.fromDeclarations declarations constructors [] [];
            erased = X.erase term
          } in
          seq declarations
-           (seq (demandHintMap rawHints)
+           (seq ctorFacts
               (seq (demandErased erased)
                  (let {
-                    optPair = Optimize.optimizeCheckedWithTrackedOrigins (IM.keysSet rawHints) erased;
-                    optimized = L.fst optPair;
-                    origins = L.snd optPair;
-                    remappedHints = ScalarHint.remapHints origins rawHints;
-                    codegenFacts = WW.CodegenFacts CF.emptyFacts IM.empty remappedHints;
+                    optimized = Optimize.optimizeChecked erased;
+                    codegenFacts = WW.CodegenFacts ctorFacts IM.empty IM.empty;
                     lowered = Optimize.compactStaticRecursion (Wrappers.optimize declarations constructors optimized)
                   } in
-                  seq (demandHintMap remappedHints)
-                    (Right (PreparedEntry (ioType ty) constructors (entryFamilies declarations) codegenFacts lowered)))));
+                  Right (PreparedEntry (ioType ty) constructors (entryFamilies declarations) codegenFacts lowered))));
   emitPreparedChunks :: PreparedEntry -> Either String ([] String);
   emitPreparedChunks (PreparedEntry executeIO constructors families codegenFacts lowered) =
     let { plans = Codegen.familyPlans constructors families;
@@ -476,9 +472,75 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
          })
       False
       hints;
+  erasedHasDoubleCase :: IR.CoreExpr -> Bool;
+  erasedHasDoubleCase root =
+    let {
+      go work =
+        case work of {
+          [] -> False;
+          (:) expr rest ->
+            case expr of {
+              IR.CCase scrut _ resRep alts ->
+                case resRep of {
+                  IR.RepDouble -> True;
+                  _ ->
+                    go ((:) scrut (L.foldr (\(IR.CoreAlt _ b) w -> (:) b w) rest alts))
+                };
+              IR.CLam _ _ body -> go ((:) body rest);
+              IR.CApp f arg -> go ((:) f ((:) arg rest));
+              IR.CLet _ _ rhs body -> go ((:) rhs ((:) body rest));
+              IR.CLetRec defs body ->
+                go (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+              IR.CJoin _ _ _ rhs body -> go ((:) rhs ((:) body rest));
+              IR.CJoinRec _ defs body ->
+                go (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+              IR.CJump _ args -> go (L.append args rest);
+              _ -> go rest
+            }
+        }
+    } in go ((:) root []);
+  caseResultRepsKey :: IR.CoreExpr -> String;
+  caseResultRepsKey root =
+    let {
+      go ord acc work =
+        seq ord
+          (seq acc
+             (case work of {
+                [] ->
+                  case acc of {
+                    [] -> "";
+                    _ -> runtimePack (L.reverse acc)
+                  };
+                (:) expr rest ->
+                  case expr of {
+                    IR.CCase scrut _ resRep alts ->
+                      let {
+                        nextOrd = ord + 1;
+                        nextAcc =
+                          case resRep of {
+                            IR.RepPtr -> acc;
+                            _ ->
+                              (:) (runtimePack ((:) (showInt ord) ((:) (runtimeRepTag resRep) []))) acc
+                          };
+                        nextWork =
+                          (:) scrut (L.foldr (\(IR.CoreAlt _ b) w -> (:) b w) rest alts)
+                      } in go nextOrd nextAcc nextWork;
+                    IR.CLam _ _ body -> go ord acc ((:) body rest);
+                    IR.CApp f arg -> go ord acc ((:) f ((:) arg rest));
+                    IR.CLet _ _ rhs body -> go ord acc ((:) rhs ((:) body rest));
+                    IR.CLetRec defs body ->
+                      go ord acc (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+                    IR.CJoin _ _ _ rhs body -> go ord acc ((:) rhs ((:) body rest));
+                    IR.CJoinRec _ defs body ->
+                      go ord acc (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+                    IR.CJump _ args -> go ord acc (L.append args rest);
+                    _ -> go ord acc rest
+                  }
+              }))
+    } in go 0 [] ((:) root []);
   needsHintInputKey :: IR.CoreExpr -> IntMap ScalarHint.ScalarHint -> Bool;
   needsHintInputKey erased hints =
-    erasedHasWriteSTArray erased || hintsHaveDouble hints;
+    erasedHasWriteSTArray erased || hintsHaveDouble hints || erasedHasDoubleCase erased;
   checkedInputKey :: Bool -> Checked.CheckedTerm -> Either String String;
   checkedInputKey requireIO checked =
     if (requireIO && L.not (ioType (Checked.typeOf checked)))
@@ -490,26 +552,30 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
                XWithData ds _ -> ds;
                _ -> []
              };
+           constructors = entryConstructors declarations;
+           conTable = CF.conTable (CF.fromDeclarations declarations constructors [] []);
            erased = X.erase term;
-           rawHints = ScalarHint.extractCheckedHints declarations term;
            baseFields =
              (:) "MLF-CODEGEN-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-3-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-1-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3"
                ((:) runtimeAbi
                   ((:) (runtimeBool (ioType (Checked.typeOf checked)))
-                     ((:) (constructorKey (entryConstructors declarations))
+                     ((:) (constructorKey constructors)
                         ((:) (runtimePack (L.map D.prettyDeclaration declarations)) []))))
          } in
-         if L.not (needsHintInputKey erased rawHints)
-         then Right (runtimePack (L.append baseFields ((:) (canonicalErasedKey erased) [])))
-         else case Optimize.copyIntTracked False (IM.keysSet rawHints) IM.empty 0 IM.empty erased of {
-           (,,) normalized _ canonOrigins ->
+         case Optimize.runFresh (Optimize.copy M.empty erased) 0 of {
+           (,) normalized _ ->
              let {
-               canonHints = ScalarHint.remapHints canonOrigins rawHints
+               canonHints = ScalarHint.collectCoreRepHints conTable normalized;
+               erasedKey = runtimeErased normalized
              } in
-             Right
+             if L.not (needsHintInputKey normalized canonHints)
+             then Right (runtimePack (L.append baseFields ((:) erasedKey [])))
+             else Right
                (runtimePack
                   (L.append baseFields
-                     ((:) (runtimeErased normalized) ((:) (scalarHintsKey canonHints) []))))
+                     ((:) erasedKey
+                        ((:) (scalarHintsKey canonHints)
+                           ((:) (caseResultRepsKey normalized) [])))))
          };
   scalarHintTag :: ScalarHint.ScalarHint -> String;
   scalarHintTag hint =
@@ -528,12 +594,16 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
          (IM.toList hints));
   preparedKey (PreparedEntry executeIO constructors families facts lowered) =
     let {
-      hints = WW.cgfScalarHints facts
+      hints = WW.cgfScalarHints facts;
+      conTable = CF.conTable (WW.cgfConstructorFacts facts)
     } in
     case Optimize.copyIntTracked False (IM.keysSet hints) IM.empty 0 IM.empty lowered of {
       (,,) normalized _ canonOrigins ->
         let {
-          canonHints = ScalarHint.remapHints canonOrigins hints
+          canonHints =
+            IM.union
+              (ScalarHint.remapHints canonOrigins hints)
+              (ScalarHint.collectCoreRepHints conTable normalized)
         } in
         runtimePack
           ((:) "MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-3-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-1-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3"
@@ -541,7 +611,8 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
                 ((:) (runtimeBool executeIO)
                    ((:) (constructorKey constructors) ((:) (runtimePack (L.map runtimePack families))
                       ((:) (scalarHintsKey canonHints)
-                         ((:) (runtimeErased normalized) [])))))))
+                         ((:) (caseResultRepsKey normalized)
+                            ((:) (runtimeErased normalized) []))))))))
     };
   -- A crate links all checked fragments, including declarations outside the
   -- entry's dependency closure. Their bodies are not inputs to its execution.
@@ -582,7 +653,9 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
     };
   entryMask :: Set XName -> (,,) XName IR.RuntimeRep IR.CoreExpr -> (,,) XName IR.RuntimeRep IR.CoreExpr;
   entryMask live ((,,) name rep rhs) =
-    (,,) name rep (if Set.member Optimize.compareName name live then rhs else IR.CInt 0);
+    if Set.member Optimize.compareName name live
+    then (,,) name rep rhs
+    else (,,) name IR.RepPtr (IR.CInt 0);
   entryGroup :: Set XName -> EntryGroup -> IR.CoreExpr -> IR.CoreExpr;
   entryGroup live group body =
     case group of {
@@ -592,37 +665,29 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
         };
       EntryRec bindings -> IR.CLetRec (L.map (entryMask live) bindings) body
     };
-  entryRuntimeKeyWithHints :: IntMap ScalarHint.ScalarHint -> IR.CoreExpr -> (,) String (Maybe String);
+  entryRuntimeKeyWithConTable :: IR.ConTable -> IR.CoreExpr -> (,) String (Maybe String);
   -- Freshen identities before constructing the dependency map, independently
   -- of their original allocation, then normalize again after masking so
   -- binder allocations inside an irrelevant body cannot move live identities.
-  entryRuntimeKeyWithHints rawHints expression =
-    case Optimize.copyIntTracked False (IM.keysSet rawHints) IM.empty 0 IM.empty expression of {
-      (,,) unique _ origins1 ->
-        let {
-          hints1 = ScalarHint.remapHints origins1 rawHints
-        } in
+  entryRuntimeKeyWithConTable conTable expression =
+    case Optimize.runFresh (Optimize.copy M.empty expression) 0 of {
+      (,) unique _ ->
         case entrySpine [] unique of {
           (,) groups entry ->
             let {
               definitions = M.fromList Optimize.compareName (L.concatMap entryBindings groups);
               live = entryReach definitions Set.empty (Set.toList (Optimize.free entry));
-              deadIds =
-                IS.fromList
-                  (L.map (\((,) n _) -> Optimize.nameId n)
-                     (L.filter (\((,) n _) -> L.not (Set.member Optimize.compareName n live))
-                        (L.concatMap entryBindings groups)));
-              liveHints1 = IM.filterWithKey (\k _ -> L.not (IS.member k deadIds)) hints1;
               masked = L.foldr (entryGroup live) entry groups
             } in
-            case Optimize.copyIntTracked False (IM.keysSet liveHints1) IM.empty 0 IM.empty masked of {
-              (,,) normalized _ origins2 ->
+            case Optimize.runFresh (Optimize.copy M.empty masked) 0 of {
+              (,) normalized _ ->
                 let {
-                  canonHints = ScalarHint.remapHints origins2 liveHints1;
+                  canonHints = ScalarHint.collectCoreRepHints conTable normalized;
                   erasedKey = runtimeErased normalized
                 } in
                 if needsHintInputKey normalized canonHints
-                then (,) erasedKey (Just (scalarHintsKey canonHints))
+                then (,) erasedKey
+                  (Just (runtimePack ((:) (scalarHintsKey canonHints) ((:) (caseResultRepsKey normalized) []))))
                 else (,) erasedKey Nothing
             }
         }
@@ -638,13 +703,14 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
                XWithData ds _ -> ds;
                _ -> []
              };
-           rawHints = ScalarHint.extractCheckedHints declarations term;
-           keyPair = entryRuntimeKeyWithHints rawHints (X.erase term);
+           constructors = entryConstructors declarations;
+           conTable = CF.conTable (CF.fromDeclarations declarations constructors [] []);
+           keyPair = entryRuntimeKeyWithConTable conTable (X.erase term);
            baseFields =
              (:) "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-3-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-1-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3"
                ((:) runtimeAbi
                   ((:) (runtimeBool (ioType (Checked.typeOf checked)))
-                     ((:) (constructorKey (entryConstructors declarations))
+                     ((:) (constructorKey constructors)
                         ((:) (runtimePack (L.map D.prettyDeclaration declarations))
                            ((:) (L.fst keyPair) [])))))
          } in
