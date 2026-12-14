@@ -259,6 +259,37 @@ validStrictOrder arity seen items = case items of
         && validStrictOrder arity (idx : seen) rest
     Nothing -> False
 
+tagNaturalValue :: J.Json -> Maybe Int
+tagNaturalValue value = case value of
+  J.Number text ->
+    let len = stringLength text
+     in if len > 0 && len < 19 && allDigits text 0 len then Just (readInt text) else Nothing
+  _ -> Nothing
+
+validCprReturn :: J.Json -> Bool
+validCprReturn value = case value of
+  J.Null -> True
+  J.Object _ -> case J.get "kind" value of
+    J.String "prod2" -> nonempty (J.get "ctor" value) && S.isJust (tagNaturalValue (J.get "tag" value))
+    J.String "sum1" -> case J.get "ctors" value of
+      J.Array [row1, row2] -> case (row1, row2) of
+        (J.Object _, J.Object _) ->
+          let c1 = J.getText "name" "" row1
+              c2 = J.getText "name" "" row2
+           in nonempty (J.get "name" row1)
+                && nonempty (J.get "name" row2)
+                && compareString c1 c2
+                < 0
+                && ( case (tagNaturalValue (J.get "tag" row1), naturalValue (J.get "arity" row1), tagNaturalValue (J.get "tag" row2), naturalValue (J.get "arity" row2)) of
+                       (Just t1, Just a1, Just t2, Just a2) ->
+                         t1 /= t2 && (a1 == 0 || a1 == 1) && (a2 == 0 || a2 == 1) && (a1 + a2 >= 1)
+                       _ -> False
+                   )
+        _ -> False
+      _ -> False
+    _ -> False
+  _ -> False
+
 validDirectWorkers :: Int -> J.Json -> Bool
 validDirectWorkers exportCount value =
   let walk prev rows = case rows of
@@ -276,6 +307,7 @@ validDirectWorkers exportCount value =
                        J.Array items -> validStrictOrder arity [] items
                        _ -> False
                    )
+                && validCprReturn (J.get "cpr_return" row)
                 && walk slot rest
             _ -> False
           _ -> False
@@ -305,6 +337,7 @@ validDirectImports importCount value =
                                 J.Array items -> validStrictOrder arity [] items
                                 _ -> False
                             )
+                         && validCprReturn (J.get "cpr_return" row)
                          && walk impSlot rest
                      _ -> False
                  )

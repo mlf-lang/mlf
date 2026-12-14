@@ -38,8 +38,8 @@ module Bootstrap.NativeCrate
 
   nativeABI :: String;
   nativeABI = "mlf-crate-boxed/2";
-  data DirectProviderWorker = DirectProviderWorker String String Int Int ([] Int);
-  data DirectImportUse = DirectImportUse String String Int Int Int ([] Int);
+  data DirectProviderWorker = DirectProviderWorker String String Int Int ([] Int) (Maybe Build.DirectCprReturn);
+  data DirectImportUse = DirectImportUse String String Int Int Int ([] Int) (Maybe Build.DirectCprReturn);
   -- The public product slots and factory arguments both use stable symbol order.
   -- A library has one physical getter slot containing this pure factory.
   data Contract = Contract String ABI.ExportLayout ABI.ExportLayout ([] ((,) String XType))
@@ -1550,12 +1550,17 @@ module Bootstrap.NativeCrate
                 matchedDirect = mapMaybe (\((,) impSlot ((,) key _)) ->
                   case M.lookup compareString key directProviders of {
                     Nothing -> Nothing;
-                    Just (DirectProviderWorker pCrate pId pSlot arity order) ->
+                    Just (DirectProviderWorker pCrate pId pSlot arity order cprOpt) ->
                       case M.lookup compareString key ownerByKey of {
                         Just actualOwner -> if eqString actualOwner pCrate then let {
-                          sym = "@mlf_crate_" ++ pId ++ "_w_" ++ showInt pSlot
-                        } in Just ((,,) impSlot (Build.DirectWorker sym arity order)
-                              (DirectImportUse pCrate pId pSlot impSlot arity order))
+                          sym = "@mlf_crate_" ++ pId ++ "_w_" ++ showInt pSlot;
+                          dw = case cprOpt of {
+                            Nothing -> Build.DirectWorker sym arity order;
+                            Just dcpr -> Build.DirectCprWorker sym arity order
+                              ("@mlf_crate_" ++ pId ++ "_c_" ++ showInt pSlot) dcpr
+                          }
+                        } in Just ((,,) impSlot dw
+                              (DirectImportUse pCrate pId pSlot impSlot arity order cprOpt))
                         else Nothing;
                         Nothing -> Nothing
                       }
@@ -1585,11 +1590,20 @@ module Bootstrap.NativeCrate
               (,,) chunks exportedDirect usedDecls <- ABI.emitClosedCrateLibraryWithDirectAndFacts
                 strictRows newtypeRows importKeys localKeyIds
                 (length imports) (length (contractExports c)) (null imports) directByImport closed;
-              let { usedImports = mapMaybe (\((,,) _ dw use) ->
-                      if S.member compareString
-                        (Build.directWorkerDeclaration (Build.directWorkerSymbol dw) (Build.directWorkerArity dw))
-                        usedDecls
-                      then Just use else Nothing) matchedDirect };
+              let { usedImports = mapMaybe (\((,,) _ dw (DirectImportUse pCrate pId pSlot impSlot arity order _)) ->
+                      let {
+                        usedBoxed = S.member compareString
+                          (Build.directWorkerDeclaration (Build.directWorkerSymbol dw) (Build.directWorkerArity dw))
+                          usedDecls;
+                        usedCpr = case Build.directWorkerCpr dw of {
+                          Nothing -> Nothing;
+                          Just ((,) cprSym dcpr) ->
+                            if S.member compareString (Build.directCprDeclaration cprSym dcpr arity) usedDecls
+                            then Just dcpr else Nothing
+                        }
+                      } in if usedBoxed || isJust usedCpr
+                        then Just (DirectImportUse pCrate pId pSlot impSlot arity order usedCpr)
+                        else Nothing) matchedDirect };
               Right (Right ((,) chunks (withContractDirect exportedDirect usedImports c)))
             }
           }
@@ -1737,17 +1751,24 @@ module Bootstrap.NativeCrate
       T.checkExecutableType (Checked.typeOf checked);
       LLVM.emitCheckedChunks False checked
     } else let {
+      cprMatches req actual = case req of {
+        Nothing -> True;
+        Just reqCpr -> case actual of {
+          Just actCpr -> Build.eqDirectCprReturn reqCpr actCpr;
+          Nothing -> False
+        }
+      };
       workerTable c = IM.fromList (map (\dw -> (,) (Codegen.directExportSlot dw)
-        ((,) (Codegen.directExportArity dw) (Codegen.directExportStrictOrder dw))) (contractDirectWorkers c));
+        ((,,) (Codegen.directExportArity dw) (Codegen.directExportStrictOrder dw) (Codegen.directExportCpr dw))) (contractDirectWorkers c));
       selectedWorkers = M.fromList compareString
         (map (\c -> (,) (contractCrate c) ((,) (contractIdentity c) (workerTable c))) selected);
-      addFallback acc@((,,,) nextIdx stubsBySym stubsRev byFactory) consumer
-        (DirectImportUse pCrate pId pSlot impSlot arity order) =
+      addFallback acc@((,,) ((,,) nextIdx stubsBySym stubsRev) ((,) cprBySym cprStubsRev) byFactory) consumer
+        (DirectImportUse pCrate pId pSlot impSlot arity order useCpr) =
         case M.lookup compareString pCrate selectedWorkers of {
           Just ((,) actualId workers) ->
             case IM.lookup pSlot workers of {
-              Just ((,) wArity wOrder) ->
-                if eqString actualId pId && wArity == arity && eqList (\a b -> a == b) wOrder order
+              Just ((,,) wArity wOrder wCpr) ->
+                if eqString actualId pId && wArity == arity && eqList (\a b -> a == b) wOrder order && cprMatches useCpr wCpr
                 then Right acc
                 else Left ("native direct worker ABI mismatch: " ++ contractCrate consumer ++ " expects " ++ pCrate);
               Nothing -> Left ("missing native direct worker: " ++ contractCrate consumer ++ " expects " ++ pCrate)
@@ -1758,23 +1779,39 @@ module Bootstrap.NativeCrate
             addEntry idx tbl = let {
               prev = M.findWithDefault compareString [] consumerPrefix tbl;
               nextList = (:) ((,) impSlot idx) prev
-            } in seq nextList (M.insert compareString consumerPrefix nextList tbl)
-          } in case M.lookup compareString sym stubsBySym of {
-            Just idx -> let { nextByFactory = addEntry idx byFactory } in
-              seq nextByFactory (Right ((,,,) nextIdx stubsBySym stubsRev nextByFactory));
-            Nothing -> let {
-              next = nextIdx + 1;
-              nextStubsBySym = M.insert compareString sym nextIdx stubsBySym;
-              nextStubsRev = (:) ((,) sym arity) stubsRev;
-              nextByFactory = addEntry nextIdx byFactory
-            } in seq next (seq nextStubsBySym (seq nextStubsRev (seq nextByFactory
-              (Right ((,,,) next nextStubsBySym nextStubsRev nextByFactory)))))
+            } in seq nextList (M.insert compareString consumerPrefix nextList tbl);
+            baseSlot = case M.lookup compareString sym stubsBySym of {
+              Just idx -> (,,,) idx nextIdx stubsBySym stubsRev;
+              Nothing -> let {
+                next = nextIdx + 1;
+                nextStubsBySym = M.insert compareString sym nextIdx stubsBySym;
+                nextStubsRev = (:) ((,) sym arity) stubsRev
+              } in seq next (seq nextStubsBySym (seq nextStubsRev ((,,,) nextIdx next nextStubsBySym nextStubsRev)))
+            }
+          } in case baseSlot of {
+            (,,,) idx nextIdx' stubsBySym' stubsRev' ->
+              let { nextByFactory = addEntry idx byFactory } in
+              seq nextByFactory (case useCpr of {
+                Nothing -> Right ((,,) ((,,) nextIdx' stubsBySym' stubsRev') ((,) cprBySym cprStubsRev) nextByFactory);
+                Just dcpr -> let { cprSym = "@mlf_crate_" ++ pId ++ "_c_" ++ showInt pSlot } in
+                  case M.lookup compareString cprSym cprBySym of {
+                    Just prevCpr ->
+                      if Build.eqDirectCprReturn prevCpr dcpr
+                      then Right ((,,) ((,,) nextIdx' stubsBySym' stubsRev') ((,) cprBySym cprStubsRev) nextByFactory)
+                      else Left ("conflicting native direct CPR fallback ABI: " ++ cprSym);
+                    Nothing -> let {
+                      nextCprBySym = M.insert compareString cprSym dcpr cprBySym;
+                      nextCprStubsRev = (:) ((,,,) idx cprSym arity dcpr) cprStubsRev
+                    } in seq nextCprBySym (seq nextCprStubsRev
+                      (Right ((,,) ((,,) nextIdx' stubsBySym' stubsRev') ((,) nextCprBySym nextCprStubsRev) nextByFactory)))
+                  }
+              })
           }
         }
     } in do {
-      (,,,) _ _ stubsRev byFactory <- foldEither
+      (,,) ((,,) _ _ stubsRev) ((,) _ cprStubsRev) byFactory <- foldEither
         (\acc c -> foldEither (\st use -> addFallback st c use) acc (contractDirectImports c))
-        ((,,,) 0 M.empty [] M.empty) selected;
+        ((,,) ((,,) 0 M.empty []) ((,) M.empty []) M.empty) selected;
       let {
         strictRows = concatMap (\i -> Modules.frontendStrictFields (A.crateFrontend i)) ordered;
         newtypeRows = concatMap (\i -> Modules.frontendNewtypes (A.crateFrontend i)) ordered;
@@ -1791,16 +1828,22 @@ module Bootstrap.NativeCrate
                 Nothing -> m;
                 Just ((,) n _) -> let {
                   sym = "@mlf_crate_" ++ cid ++ "_w_" ++ showInt slot;
-                  next = IM.insert (X.nameId n)
-                    (Build.DirectWorker sym (Codegen.directExportArity dw) (Codegen.directExportStrictOrder dw)) m
+                  arity = Codegen.directExportArity dw;
+                  order = Codegen.directExportStrictOrder dw;
+                  workerSpec = case Codegen.directExportCpr dw of {
+                    Nothing -> Build.DirectWorker sym arity order;
+                    Just dcpr -> Build.DirectCprWorker sym arity order
+                      ("@mlf_crate_" ++ cid ++ "_c_" ++ showInt slot) dcpr
+                  };
+                  next = IM.insert (X.nameId n) workerSpec m
                 } in seq next next
               }
             }) acc (contractDirectWorkers c)) IM.empty selected
       };
-      ABI.emitCrateExecutableWithDirectWorkersAndFacts
+      ABI.emitCrateExecutableWithDirectCprFallbacksAndFacts
         strictRows newtypeRows localKeyIds rootDirectWorkers
         (map (\c -> (,,) (physical c) (factoryKey c) (length (contractImports c))) selected)
-        (reverse stubsRev) (M.map reverse byFactory) checked
+        (reverse stubsRev) (reverse cprStubsRev) (M.map reverse byFactory) checked
     }
     }))
   };
@@ -1920,14 +1963,21 @@ module Bootstrap.NativeCrate
             rawRejections = rejectionReasons choices;
             eligibleWorkers = M.fromList compareString (map (\c -> (,) (contractCrate c)
               ((,) (contractIdentity c) (IM.fromList (map (\dw -> (,) (Codegen.directExportSlot dw)
-                ((,) (Codegen.directExportArity dw) (Codegen.directExportStrictOrder dw)))
+                ((,,) (Codegen.directExportArity dw) (Codegen.directExportStrictOrder dw) (Codegen.directExportCpr dw)))
                 (contractDirectWorkers c))))) rawEligible);
-            directImportMismatch (DirectImportUse pCrate pId pSlot _ arity order) =
+            cprCompatible req actual = case req of {
+              Nothing -> True;
+              Just reqCpr -> case actual of {
+                Just actCpr -> Build.eqDirectCprReturn reqCpr actCpr;
+                Nothing -> False
+              }
+            };
+            directImportMismatch (DirectImportUse pCrate pId pSlot _ arity order useCpr) =
               case M.lookup compareString pCrate eligibleWorkers of {
                 Nothing -> Nothing;
                 Just ((,) actualId workers) -> case IM.lookup pSlot workers of {
-                  Just ((,) wArity wOrder) ->
-                    if eqString actualId pId && wArity == arity && eqList (\a b -> a == b) wOrder order
+                  Just ((,,) wArity wOrder wCpr) ->
+                    if eqString actualId pId && wArity == arity && eqList (\a b -> a == b) wOrder order && cprCompatible useCpr wCpr
                     then Nothing
                     else Just ("native direct worker ABI mismatch with " ++ pCrate);
                   Nothing -> Just ("missing native direct worker in " ++ pCrate)

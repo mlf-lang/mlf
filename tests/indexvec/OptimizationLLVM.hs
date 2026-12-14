@@ -38,7 +38,10 @@ import qualified Bootstrap.Set as S
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.X.Syntax as X
+import qualified MLF.CrateNativeCommand as CrateNativeCommand
 import qualified MLF.Host.Base as H
+import qualified Package.Json as J
+import qualified Package.NativeArtifact as NativeArtifact
 
 check :: (Eq a, Show a) => String -> a -> a -> IO ()
 check label expected actual = unless (expected == actual) $
@@ -1502,8 +1505,9 @@ cprResultChecks = do
                 check "direct export eliminates redundant private @mlf.worker.80 trampoline" False
                   ("define private ptr @mlf.worker.80(" `isInfixOf` ir ||
                    "musttail call ptr @mlf.worker.80(" `isInfixOf` body)
-                check "direct export respects Iron Law 1 (no @mlf.result.80)" False
-                  ("@mlf.result.80(" `isInfixOf` ir)
+                check "direct export emits companion @_c_0 musttailing @mlf.result.80 while @_w_0 stays boxed" True
+                  ("define { i64, ptr } @mlf_crate_cpr_c_0(ptr %p0)" `isInfixOf` ir &&
+                   "musttail call { i64, ptr } @mlf.result.80(ptr %p0)" `isInfixOf` ir)
             case functionBlock "define private ptr @mlf.worker.81(" ir of
               Nothing -> fail "missing ordinary recursive worker @mlf.worker.81"
               Just body -> do
@@ -5312,8 +5316,594 @@ wave5bChecks = do
         False
         (unusedSym `isInfixOf` ir)
 
+wave5c3Checks :: IO ()
+wave5c3Checks = do
+  let appsE f xs = foldl appE f xs
+      ifE c t e = appsE (IR.CPrim T.PIfThenElse) [c, t, e]
+      errE msg = prim T.PPanic [strLit msg]
+      extractFn prefix txt =
+        let ls = lines txt
+            go [] = []
+            go (l : rest)
+              | prefix `isInfixOf` l = l : takeWhile (/= "}") rest
+              | otherwise = go rest
+         in unlines (go ls)
+      cs =
+        M.fromList
+          H.v_compareString
+          [ (H.literal "Nothing", (10, 0)),
+            (H.literal "Just", (11, 1)),
+            (H.literal "Left", (20, 1)),
+            (H.literal "Right", (21, 1)),
+            (H.literal "Pair", (30, 2)),
+            (H.literal "Box", (31, 1))
+          ]
+      isMaybeCpr (T.Just (B.DirectCprSum1 c1 t1 a1 c2 t2 a2)) =
+        H.unpack c1 == "Just" && t1 == 11 && a1 == 1 &&
+        H.unpack c2 == "Nothing" && t2 == 10 && a2 == 0
+      isMaybeCpr _ = False
+      isEitherCpr (T.Just (B.DirectCprSum1 c1 t1 a1 c2 t2 a2)) =
+        H.unpack c1 == "Left" && t1 == 20 && a1 == 1 &&
+        H.unpack c2 == "Right" && t2 == 21 && a2 == 1
+      isEitherCpr _ = False
+      isPairCpr (T.Just (B.DirectCprProd2 ctor tag)) =
+        H.unpack ctor == "Pair" && tag == 30
+      isPairCpr _ = False
+      isNoCpr T.Nothing = True
+      isNoCpr _ = False
+      findSlot s = find (\dw -> Codegen.directExportSlot dw == s)
+
+  -- 1. Provider dual-entry export (@_w_<slot> + @_c_<slot>) & negative export controls.
+  let fMaybe = name 96001
+      aMaybe = name 96002
+      fEither = name 96003
+      aEither = name 96004
+      fPair = name 96005
+      aPair = name 96006
+      bPair = name 96007
+      fDbl = name 96008
+      aDbl = name 96009
+      fAbs = name 96010
+      aAbs1 = name 96011
+      aAbs2 = name 96012
+      fBox = name 96013
+      aBox = name 96014
+      fUnpackOk = name 96015
+      uKey = name 96016
+      uBox = name 96017
+      uInner = name 96018
+      fInvertErr = name 96019
+      iA = name 96020
+      iBox = name 96021
+      iInner = name 96022
+      provTerm =
+        letE fMaybe
+          (lamE aMaybe
+            (ifE (prim T.PEqInt [IR.CVar aMaybe, intLit 0])
+              (IR.CCon (H.literal "Nothing"))
+              (appE (IR.CCon (H.literal "Just")) (prim T.PAddInt [IR.CVar aMaybe, intLit 1])))) $
+        letE fEither
+          (lamE aEither
+            (ifE (prim T.PEqInt [IR.CVar aEither, intLit 0])
+              (appE (IR.CCon (H.literal "Left")) (strLit "zero"))
+              (appE (IR.CCon (H.literal "Right")) (IR.CVar aEither)))) $
+        letE fPair
+          (lamE aPair (lamE bPair (appsE (IR.CCon (H.literal "Pair")) [IR.CVar aPair, IR.CVar bPair]))) $
+        letE fDbl
+          (lamE aDbl
+            (ifE (prim T.PEqDouble [IR.CVar aDbl, dblLit 0.0])
+              (IR.CCon (H.literal "Nothing"))
+              (appE (IR.CCon (H.literal "Just")) (prim T.PAddDouble [IR.CVar aDbl, dblLit 1.0])))) $
+        letE fAbs
+          (lamE aAbs1 (lamE aAbs2 (appsE (IR.CCon (H.literal "Pair")) [IR.CVar aAbs2, intLit 1]))) $
+        letE fBox
+          (lamE aBox (appE (IR.CCon (H.literal "Box")) (IR.CVar aBox))) $
+        -- IntMap.lookup shape: ParamUnboxedProd on arg 1 (last in strict_order [1]) -> safely emits @_c_6 via invokeWW!
+        letE fUnpackOk
+          (lamE uKey
+            (lamE uBox
+              (caseE (IR.CVar uBox)
+                [ IR.CoreAlt (T.XConstructorPattern (H.literal "Box") [T.Just uInner])
+                    (ifE (prim T.PEqInt [IR.CVar uInner, intLit 0])
+                      (IR.CCon (H.literal "Nothing"))
+                      (appE (IR.CCon (H.literal "Just")) (prim T.PAddInt [IR.CVar uKey, IR.CVar uInner])))
+                ]))) $
+        -- First-error inversion negative control: Box's strict field uInner is forced BEFORE arg 0 (iA),
+        -- while expOrder = [1, 0] would force iA before uInner -> MUST reject @_c_7!
+        letE fInvertErr
+          (lamE iA
+            (lamE iBox
+              (caseE (IR.CVar iBox)
+                [ IR.CoreAlt (T.XConstructorPattern (H.literal "Box") [T.Just iInner])
+                    (prim T.PSeq [IR.CVar iInner,
+                      prim T.PSeq [IR.CVar iA,
+                        ifE (prim T.PEqInt [IR.CVar iInner, intLit 0])
+                          (IR.CCon (H.literal "Nothing"))
+                          (appE (IR.CCon (H.literal "Just")) (prim T.PAddInt [IR.CVar iA, IR.CVar iInner]))]])
+                ]))) $
+          appsE (IR.CCon (H.literal "Pair"))
+            [ appsE (IR.CCon (H.literal "Pair"))
+                [ appsE (IR.CCon (H.literal "Pair")) [IR.CVar fMaybe, IR.CVar fEither],
+                  appsE (IR.CCon (H.literal "Pair")) [IR.CVar fPair, IR.CVar fBox]
+                ],
+              appsE (IR.CCon (H.literal "Pair"))
+                [ appsE (IR.CCon (H.literal "Pair")) [appE (IR.CVar fDbl) (dblLit 1.5), appsE (IR.CVar fAbs) [intLit 1, intLit 2]],
+                  appsE (IR.CCon (H.literal "Pair"))
+                    [ appsE (IR.CVar fUnpackOk) [intLit 3, appE (IR.CCon (H.literal "Box")) (intLit 4)],
+                      appsE (IR.CVar fInvertErr) [intLit 5, appE (IR.CCon (H.literal "Box")) (intLit 6)]
+                    ]
+                ]
+            ]
+      exportSlots =
+        [ (0, fMaybe),
+          (1, fEither),
+          (2, fPair),
+          (3, fDbl),
+          (4, fAbs),
+          (5, fBox),
+          (6, fUnpackOk),
+          (7, fInvertErr)
+        ]
+      provPrefix = H.literal "mlf_crate_prov5c3"
+      families5c3 = M.fromList H.v_compareString [(H.literal "Pair", (30, 2)), (H.literal "Box", (31, 1))]
+  case Codegen.generatePreparedProgramWithDirectFamiliesFacts
+      WW.emptyCodegenFacts B.NoStaticBindings families5c3 provPrefix exportSlots False S.empty cs M.empty provTerm of
+    T.Left err -> fail ("Wave 5C-3 provider export codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks, exports, _) -> do
+      let ir = unlines (map H.unpack chunks)
+          c0 = extractFn "define { i64, ptr } @mlf_crate_prov5c3_c_0(" ir
+          c1 = extractFn "define { i64, ptr } @mlf_crate_prov5c3_c_1(" ir
+          c2 = extractFn "define { ptr, ptr } @mlf_crate_prov5c3_c_2(" ir
+          c3 = extractFn "define { i64, ptr } @mlf_crate_prov5c3_c_3(" ir
+          c4 = extractFn "define { ptr, ptr } @mlf_crate_prov5c3_c_4(" ir
+          c6 = extractFn "define { i64, ptr } @mlf_crate_prov5c3_c_6(" ir
+      check "Wave 5C-3 exports dual @_w_0 + @_c_0 for Maybe ReturnSum1 with musttail call" True
+        ("define ptr @mlf_crate_prov5c3_w_0(" `isInfixOf` ir &&
+         "musttail call { i64, ptr } @mlf.result.96001(ptr %p0)" `isInfixOf` c0 &&
+         maybe False (isMaybeCpr . Codegen.directExportCpr) (findSlot 0 exports))
+      check "Wave 5C-3 exports dual @_w_1 + @_c_1 for Either ReturnSum1 with musttail call" True
+        ("define ptr @mlf_crate_prov5c3_w_1(" `isInfixOf` ir &&
+         "musttail call { i64, ptr } @mlf.result.96003(ptr %p0)" `isInfixOf` c1 &&
+         maybe False (isEitherCpr . Codegen.directExportCpr) (findSlot 1 exports))
+      check "Wave 5C-3 exports dual @_w_2 + @_c_2 for Pair ReturnProd2 with musttail call" True
+        ("define ptr @mlf_crate_prov5c3_w_2(" `isInfixOf` ir &&
+         "musttail call { ptr, ptr } @mlf.result.96005(ptr %p0, ptr %p1)" `isInfixOf` c2 &&
+         maybe False (isPairCpr . Codegen.directExportCpr) (findSlot 2 exports))
+      check "Wave 5C-3 ParamUnboxedDouble safely emits @_c_3 adapter calling @mlf.result.96008" True
+        ("define ptr @mlf_crate_prov5c3_w_3(" `isInfixOf` ir &&
+         "call { i64, ptr } @mlf.result.96008(double " `isInfixOf` c3 &&
+         maybe False (isMaybeCpr . Codegen.directExportCpr) (findSlot 3 exports))
+      check "Wave 5C-3 ParamAbsent safely emits @_c_4 adapter calling @mlf.result.96010" True
+        ("define ptr @mlf_crate_prov5c3_w_4(" `isInfixOf` ir &&
+         "call { ptr, ptr } @mlf.result.96010(ptr %p1)" `isInfixOf` c4 &&
+         maybe False (isPairCpr . Codegen.directExportCpr) (findSlot 4 exports))
+      check "Wave 5C-3 negative: 1-field ReturnProd2 (Box) keeps @_w_5 only and omits @_c_5" True
+        ("define ptr @mlf_crate_prov5c3_w_5(" `isInfixOf` ir &&
+         not ("@mlf_crate_prov5c3_c_5(" `isInfixOf` ir) &&
+         maybe False (isNoCpr . Codegen.directExportCpr) (findSlot 5 exports))
+      check "Wave 5C-3 IntMap.lookup shape (ParamUnboxedProd) unpacks %p1 in @_c_6 adapter" True
+        ("define ptr @mlf_crate_prov5c3_w_6(" `isInfixOf` ir &&
+         "load ptr, ptr %p1," `isInfixOf` c6 &&
+         "call { i64, ptr } @mlf.result.96015(" `isInfixOf` c6 &&
+         maybe False (isMaybeCpr . Codegen.directExportCpr) (findSlot 6 exports))
+      check "Wave 5C-3 first-error order: strict unpacked Box field keeps strict_order=[1] (never forces iA before Box field)" True
+        ("define ptr @mlf_crate_prov5c3_w_7(" `isInfixOf` ir &&
+         maybe False (\dw -> Codegen.directExportStrictOrder dw == [1]) (findSlot 7 exports))
+
+  -- 2. Consumer cross-crate CPR calls (direct case + let-sunk case) + usedDirect tracking.
+  let impMaybe = name 96100
+      impEither = name 96101
+      impPair = name 96102
+      impStrictRev = name 96103
+      cArg = name 96110
+      cVal = name 96111
+      cLetR = name 96112
+      cFst = name 96113
+      cSnd = name 96114
+      cFn1 = name 96120
+      cFn2 = name 96121
+      cFn3 = name 96122
+      cFn4 = name 96123
+      cFn5 = name 96124
+      maybeCpr = B.DirectCprSum1 (H.literal "Just") 11 1 (H.literal "Nothing") 10 0
+      eitherCpr = B.DirectCprSum1 (H.literal "Left") 20 1 (H.literal "Right") 21 1
+      pairCpr = B.DirectCprProd2 (H.literal "Pair") 30
+      directMap5c3 =
+        IM.fromList
+          [ (96100, B.DirectCprWorker (H.literal "@mlf_crate_p_w_0") 1 [0] (H.literal "@mlf_crate_p_c_0") maybeCpr),
+            (96101, B.DirectCprWorker (H.literal "@mlf_crate_p_w_1") 1 [0] (H.literal "@mlf_crate_p_c_1") eitherCpr),
+            (96102, B.DirectCprWorker (H.literal "@mlf_crate_p_w_2") 2 [] (H.literal "@mlf_crate_p_c_2") pairCpr),
+            (96103, B.DirectCprWorker (H.literal "@mlf_crate_p_w_3") 2 [1, 0] (H.literal "@mlf_crate_p_c_3") pairCpr)
+          ]
+      static5c3 = B.staticBindingsWithDirect IM.empty IM.empty directMap5c3 IM.empty
+      consTerm =
+        -- Direct case on Maybe (@_c_0)
+        letE cFn1
+          (lamE cArg
+            (caseE (appE (IR.CVar impMaybe) (IR.CVar cArg))
+              [ IR.CoreAlt (T.XConstructorPattern (H.literal "Nothing") []) (intLit 0),
+                IR.CoreAlt (T.XConstructorPattern (H.literal "Just") [T.Just cVal]) (IR.CVar cVal)
+              ])) $
+        -- Let-sunk case on Either (@_c_1)
+        letE cFn2
+          (lamE cArg
+            (letE cLetR (appE (IR.CVar impEither) (IR.CVar cArg))
+              (caseE (IR.CVar cLetR)
+                [ IR.CoreAlt (T.XConstructorPattern (H.literal "Left") [T.Nothing]) (intLit 0),
+                  IR.CoreAlt (T.XConstructorPattern (H.literal "Right") [T.Just cVal]) (IR.CVar cVal)
+                ]))) $
+        -- Conservative lazy Pair: return snd only (MUST NOT force fst!)
+        letE cFn3
+          (lamE cArg
+            (caseE (appsE (IR.CVar impPair) [errE "lazy-fst", IR.CVar cArg])
+              [ IR.CoreAlt (T.XConstructorPattern (H.literal "Pair") [T.Just cFst, T.Just cSnd]) (IR.CVar cSnd)
+              ])) $
+        -- Conservative lazy Pair: use fst in addInt (MUST @mlf.force fst, never assume WHNF!)
+        letE cFn4
+          (lamE cArg
+            (caseE (appsE (IR.CVar impPair) [IR.CVar cArg, intLit 9])
+              [ IR.CoreAlt (T.XConstructorPattern (H.literal "Pair") [T.Just cFst, T.Just cSnd])
+                  (prim T.PAddInt [IR.CVar cFst, intLit 1])
+              ])) $
+        -- Strict order [1, 0]: forces arg 1 (quotInt cArg 5) before arg 0 (quotInt cArg 3) before @_c_3.
+        letE cFn5
+          (lamE cArg
+            (caseE (appsE (IR.CVar impStrictRev) [prim T.PQuotInt [IR.CVar cArg, intLit 3], prim T.PQuotInt [IR.CVar cArg, intLit 5]])
+              [ IR.CoreAlt (T.XConstructorPattern (H.literal "Pair") [T.Just cFst, T.Just cSnd]) (IR.CVar cFst)
+              ])) $
+          prim T.PAddInt
+            [ appE (IR.CVar cFn1) (intLit 1),
+              prim T.PAddInt
+                [ appE (IR.CVar cFn2) (intLit 2),
+                  prim T.PAddInt
+                    [ appE (IR.CVar cFn3) (intLit 3),
+                      prim T.PAddInt [appE (IR.CVar cFn4) (intLit 4), appE (IR.CVar cFn5) (intLit 5)]
+                    ]
+                ]
+            ]
+  case Codegen.generatePreparedProgramWithDirectFamiliesFacts
+      WW.emptyCodegenFacts static5c3 M.empty (H.literal "") [] False S.empty cs M.empty consTerm of
+    T.Left err -> fail ("Wave 5C-3 consumer codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks, _, usedDirect) -> do
+      let ir = unlines (map H.unpack chunks)
+          fn1 = extractFn "define private ptr @mlf.worker.96120(" ir
+          fn2 = extractFn "define private ptr @mlf.worker.96121(" ir
+          fn3 = extractFn "define private ptr @mlf.worker.96122(" ir
+          fn4 = extractFn "define private ptr @mlf.worker.96123(" ir
+          fn5 = extractFn "define private ptr @mlf.worker.96124(" ir
+          decl0 = B.directCprDeclaration (H.literal "@mlf_crate_p_c_0") maybeCpr 1
+          decl1 = B.directCprDeclaration (H.literal "@mlf_crate_p_c_1") eitherCpr 1
+          decl2 = B.directCprDeclaration (H.literal "@mlf_crate_p_c_2") pairCpr 2
+      check "Wave 5C-3 consumer emits direct @_c_0 call for Maybe case" True
+        ("call { i64, ptr } @mlf_crate_p_c_0(" `isInfixOf` fn1 && not ("@mlf_crate_p_w_0(" `isInfixOf` fn1))
+      check "Wave 5C-3 consumer emits let-sunk @_c_1 call for Either case" True
+        ("call { i64, ptr } @mlf_crate_p_c_1(" `isInfixOf` fn2 && not ("@mlf_crate_p_w_1(" `isInfixOf` fn2))
+      check "Wave 5C-3 conservative ReturnProd2: unused lazy fst is NOT forced" True
+        ("call { ptr, ptr } @mlf_crate_p_c_2(" `isInfixOf` fn3 && not ("@mlf_prim1(i64 55," `isInfixOf` fn3))
+      check "Wave 5C-3 conservative ReturnProd2: used fst IS forced via @mlf.force (D.CprUnknown)" True
+        ("call { ptr, ptr } @mlf_crate_p_c_2(" `isInfixOf` fn4 && "call ptr @mlf.force(" `isInfixOf` fn4)
+      check "Wave 5C-3 usedDirect tracks { i64, ptr } and { ptr, ptr } declarations" True
+        (S.member H.v_compareString decl0 usedDirect &&
+         S.member H.v_compareString decl1 usedDirect &&
+         S.member H.v_compareString decl2 usedDirect)
+      let fn5Lines = lines fn5
+          idxArg1 = findIndex ("inttoptr (i64 11 to ptr)" `isInfixOf`) fn5Lines
+          idxArg0 = findIndex ("inttoptr (i64 7 to ptr)" `isInfixOf`) fn5Lines
+          idxCall3 = findIndex ("call { ptr, ptr } @mlf_crate_p_c_3(" `isInfixOf`) fn5Lines
+      check "Wave 5C-3 strict_order [1, 0] evaluates arg 1 before arg 0 before @_c_3" True
+        (case (idxArg1, idxArg0, idxCall3) of
+          (Just i1, Just i0, Just ic) -> i1 < i0 && i0 < ic
+          _ -> False)
+
+  -- 3. Consumer tag-mismatch negative control: mismatched local constructor tag falls back to @_w_0.
+  let wrongTagCs =
+        M.fromList
+          H.v_compareString
+          [ (H.literal "Nothing", (10, 0)),
+            (H.literal "Just", (999, 1))
+          ]
+      mismatchTerm =
+        letE cFn1
+          (lamE cArg
+            (caseE (appE (IR.CVar impMaybe) (IR.CVar cArg))
+              [ IR.CoreAlt (T.XConstructorPattern (H.literal "Nothing") []) (intLit 0),
+                IR.CoreAlt (T.XConstructorPattern (H.literal "Just") [T.Just cVal]) (IR.CVar cVal)
+              ]))
+          (appE (IR.CVar cFn1) (intLit 1))
+  case Codegen.generatePreparedProgramWithDirectFamiliesFacts
+      WW.emptyCodegenFacts static5c3 M.empty (H.literal "") [] False S.empty wrongTagCs M.empty mismatchTerm of
+    T.Left err -> fail ("Wave 5C-3 tag-mismatch fallback codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks, _, usedDirect) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Wave 5C-3 negative: tag mismatch falls back cleanly to @_w_0 with zero @_c_0" True
+        ("call ptr @mlf_crate_p_w_0(" `isInfixOf` ir &&
+         not ("@mlf_crate_p_c_0" `isInfixOf` ir) &&
+         S.member H.v_compareString (B.directWorkerDeclaration (H.literal "@mlf_crate_p_w_0") 1) usedDirect)
+
+  -- 4. Root executable CPR + mixed-saturated drop + CPR fallback stub IR check.
+  let intTy = T.XCon (H.literal "Int") []
+      unitTy = T.XCon (H.literal "()") []
+      ioUnitTy = T.XCon (H.literal "IO") [unitTy]
+      maybeDecl = T.DataDecl (H.literal "Opt") [H.literal "a"]
+        [ T.ConstructorDecl (H.literal "None") [],
+          T.ConstructorDecl (H.literal "Some") [T.Parameter (H.literal "a")]
+        ]
+      pairDecl = T.DataDecl (H.literal "Tup") [H.literal "a", H.literal "b"]
+        [ T.ConstructorDecl (H.literal "Tup") [T.Parameter (H.literal "a"), T.Parameter (H.literal "b")]
+        ]
+      optIntTy = T.XCon (H.literal "Opt") [intTy]
+      tupIntTy = T.XCon (H.literal "Tup") [intTy, intTy]
+      fnOptTy = T.XArrow intTy optIntTy
+      fnTupTy = T.XArrow intTy (T.XArrow intTy tupIntTy)
+      returnUnitAfter expr =
+        T.XApp (T.XApp (T.XPrimitive T.PSeq [intTy, ioUnitTy]) expr)
+          (T.XApp (T.XPrimitive T.PIOReturn [unitTy]) (T.XConstructor (H.literal "()") []))
+      digest64 c = H.literal (replicate 64 c)
+      mkCrateIface cid deps mods ds cls insts loweredDs bs entry objFp =
+        Artifact.CrateInterface cid deps mods
+          (map (\m -> (m, [])) mods)
+          (map (\m -> (m, [])) mods)
+          ds cls insts loweredDs bs entry objFp
+          (map (\(k, _) -> (k, False)) bs)
+          Modules.emptyFrontendMetadata
+      depOf iface = (Artifact.crateId iface, H.literal (H.unpack (Artifact.crateId iface) ++ ".mlfci"), Artifact.semanticFingerprint iface)
+  -- Build a real multi-crate provider -> consumer -> root graph with NativeCrate!
+  let provId = H.literal "cpr-prov"
+      consId = H.literal "cpr-cons"
+      rootId = H.literal "cpr-root"
+      optKey = Artifact.definitionName provId (Modules.Entity (H.literal "Prov") (H.literal "mkOpt") Modules.Value)
+      tupKey = Artifact.definitionName provId (Modules.Entity (H.literal "Prov") (H.literal "mkTup") Modules.Value)
+      rootOptKey = Artifact.definitionName provId (Modules.Entity (H.literal "Prov") (H.literal "mkRootOpt") Modules.Value)
+      optFnN = T.XName 97001 optKey
+      optArgN = T.XName 97002 (H.literal "n")
+      tupFnN = T.XName 97003 tupKey
+      tupA = T.XName 97004 (H.literal "a")
+      tupB = T.XName 97005 (H.literal "b")
+      rootOptFnN = T.XName 97006 rootOptKey
+      rootOptArgN = T.XName 97007 (H.literal "m")
+      provBody =
+        T.XLet optFnN
+          (T.XAbs optArgN intTy
+            (T.XApp (T.XApp (T.XApp (T.XPrimitive T.PIfThenElse [optIntTy])
+              (T.XApp (T.XApp (T.XPrimitive T.PEqInt []) (T.XVarTerm optArgN)) (T.XIntTerm 0)))
+              (T.XConstructor (H.literal "None") [intTy]))
+              (T.XApp (T.XConstructor (H.literal "Some") [intTy]) (T.XVarTerm optArgN))))
+        (T.XLet tupFnN
+          (T.XAbs tupA intTy (T.XAbs tupB intTy
+            (T.XApp (T.XApp (T.XConstructor (H.literal "Tup") [intTy, intTy]) (T.XVarTerm tupA)) (T.XVarTerm tupB))))
+        (T.XLet rootOptFnN
+          (T.XAbs rootOptArgN intTy
+            (T.XApp (T.XApp (T.XApp (T.XPrimitive T.PIfThenElse [optIntTy])
+              (T.XApp (T.XApp (T.XPrimitive T.PEqInt []) (T.XVarTerm rootOptArgN)) (T.XIntTerm 0)))
+              (T.XConstructor (H.literal "None") [intTy]))
+              (T.XApp (T.XConstructor (H.literal "Some") [intTy]) (T.XVarTerm rootOptArgN))))
+          (T.XConstructor (H.literal "()") [])))
+  provEnv <- case Open.environment [maybeDecl, pairDecl] of
+    T.Left err -> fail ("Wave 5C-3 prov Open.environment failed: " ++ H.unpack err)
+    T.Right e -> pure e
+  provFrag <- case Open.check provEnv [] provBody of
+    T.Left err -> fail ("Wave 5C-3 prov Open.check failed: " ++ H.unpack err)
+    T.Right f -> pure f
+  provPkgRes <- Open.makePackage provId (H.literal "") [(H.literal "Prov", provFrag)]
+  provPkg <- case provPkgRes of
+    T.Left err -> fail ("Wave 5C-3 prov makePackage failed: " ++ H.unpack err)
+    T.Right p -> pure p
+  let provIface = mkCrateIface provId [] [H.literal "Prov"] [maybeDecl, pairDecl] [] [] [maybeDecl, pairDecl]
+        [(optKey, fnOptTy), (tupKey, fnTupTy), (rootOptKey, fnOptTy)] (H.literal "") (Open.packageHash provPkg)
+      provObj = Artifact.OpenCrateObject provIface provPkg
+  (_, provContract) <- case NativeCrate.emitLibrary (digest64 '1') [provIface] provObj of
+    T.Left err -> fail ("Wave 5C-3 prov emitLibrary failed: " ++ H.unpack err)
+    T.Right (T.Left why) -> fail ("Wave 5C-3 prov emitLibrary rejected: " ++ H.unpack why)
+    T.Right (T.Right res) -> pure res
+  let provWorkers = NativeCrate.contractDirectWorkers provContract
+      optDw = findSlot 0 provWorkers
+      tupDw = findSlot 1 provWorkers
+  check "Wave 5C-3 NativeCrate provider contract exports DirectCprSum1 + DirectCprProd2" True
+    (maybe False (\dw -> case Codegen.directExportCpr dw of { T.Just (B.DirectCprSum1 _ _ _ _ _ _) -> True; _ -> False }) optDw &&
+     maybe False (\dw -> case Codegen.directExportCpr dw of { T.Just (B.DirectCprProd2 _ _) -> True; _ -> False }) tupDw)
+
+  -- Consumer crate calls mkOpt in case (@_c_0) and non-case (@_w_0), and mkTup in case (@_c_1) + escaping closure!
+  let consUseKey = Artifact.definitionName consId (Modules.Entity (H.literal "Cons") (H.literal "useBoth") Modules.Value)
+      consEscKey = Artifact.definitionName consId (Modules.Entity (H.literal "Cons") (H.literal "escOpt") Modules.Value)
+      consImpOpt = T.XName 97100 optKey
+      consImpTup = T.XName 97101 tupKey
+      consUseN = T.XName 97102 consUseKey
+      consEscN = T.XName 97103 consEscKey
+      consN = T.XName 97104 (H.literal "n")
+      consV = T.XName 97105 (H.literal "v")
+      consX = T.XName 97106 (H.literal "x")
+      consY = T.XName 97107 (H.literal "y")
+      consBody =
+        T.XLet consUseN
+          (T.XAbs consN intTy
+            (T.XCase (T.XApp (T.XVarTerm consImpOpt) (T.XVarTerm consN)) intTy
+              [ T.XAlternative (T.XConstructorPattern (H.literal "None") []) (T.XIntTerm 0),
+                T.XAlternative (T.XConstructorPattern (H.literal "Some") [T.Just consV])
+                  (T.XCase (T.XApp (T.XApp (T.XVarTerm consImpTup) (T.XVarTerm consV)) (T.XIntTerm 7)) intTy
+                    [ T.XAlternative (T.XConstructorPattern (H.literal "Tup") [T.Just consX, T.Just consY])
+                        (T.XApp (T.XApp (T.XPrimitive T.PAddInt []) (T.XVarTerm consX)) (T.XVarTerm consY))
+                    ])
+              ]))
+        (T.XLet consEscN (T.XVarTerm consImpOpt)
+          (T.XConstructor (H.literal "()") []))
+  consFrag <- case Open.check provEnv [(consImpOpt, fnOptTy), (consImpTup, fnTupTy)] consBody of
+    T.Left err -> fail ("Wave 5C-3 cons Open.check failed: " ++ H.unpack err)
+    T.Right f -> pure f
+  consPkgRes <- Open.makePackage consId (H.literal "") [(H.literal "Cons", consFrag)]
+  consPkg <- case consPkgRes of
+    T.Left err -> fail ("Wave 5C-3 cons makePackage failed: " ++ H.unpack err)
+    T.Right p -> pure p
+  let consIface = mkCrateIface consId [depOf provIface] [H.literal "Cons"] [] [] [] []
+        [(consUseKey, T.XArrow intTy intTy), (consEscKey, fnOptTy)] (H.literal "") (Open.packageHash consPkg)
+      consObj = Artifact.OpenCrateObject consIface consPkg
+      provDirectMap = M.fromList H.v_compareString
+        (concatMap (\dw ->
+          let s = Codegen.directExportSlot dw
+              k = if s == 0 then optKey else if s == 1 then tupKey else rootOptKey
+           in [(k, NativeCrate.DirectProviderWorker provId (NativeCrate.contractIdentity provContract) s
+                    (Codegen.directExportArity dw) (Codegen.directExportStrictOrder dw) (Codegen.directExportCpr dw))])
+          provWorkers)
+  (consChunks, consContract) <- case NativeCrate.emitLibraryWithDirect M.empty provDirectMap (digest64 '2') [provIface, consIface] consObj of
+    T.Left err -> fail ("Wave 5C-3 cons emitLibraryWithDirect failed: " ++ H.unpack err)
+    T.Right (T.Left why) -> fail ("Wave 5C-3 cons emitLibraryWithDirect rejected: " ++ H.unpack why)
+    T.Right (T.Right res) -> pure res
+  let consIr = unlines (map H.unpack consChunks)
+      provCid = H.unpack (NativeCrate.contractIdentity provContract)
+      cprSym0 = "@mlf_crate_" ++ provCid ++ "_c_0"
+      cprSym1 = "@mlf_crate_" ++ provCid ++ "_c_1"
+      cprSym2 = "@mlf_crate_" ++ provCid ++ "_c_2"
+  check "Wave 5C-3 consumer library emits cross-crate @_c_0 and @_c_1 alongside escaping closure" True
+    (("call { i64, ptr } " ++ cprSym0 ++ "(") `isInfixOf` consIr &&
+     ("call { ptr, ptr } " ++ cprSym1 ++ "(") `isInfixOf` consIr &&
+     length (NativeCrate.contractDirectImports consContract) == 2 &&
+     all (\(NativeCrate.DirectImportUse _ _ _ _ _ _ cOpt) -> case cOpt of { T.Just _ -> True; T.Nothing -> False })
+       (NativeCrate.contractDirectImports consContract))
+
+  -- Root crate calls cons.useBoth and prov.mkRootOpt directly (all-saturated @_c_2).
+  let rootEntryKey = Artifact.definitionName rootId (Modules.Entity (H.literal "Main") (H.literal "<crate-entry>") Modules.Value)
+      rootMainN = T.XName 97200 rootEntryKey
+      rootUseImp = T.XName 97201 consUseKey
+      rootOptImp = T.XName 97202 rootOptKey
+      rootV = T.XName 97203 (H.literal "v")
+      rootBody =
+        T.XLet rootMainN
+          (returnUnitAfter
+            (T.XApp (T.XApp (T.XPrimitive T.PAddInt [])
+              (T.XApp (T.XVarTerm rootUseImp) (T.XIntTerm 5)))
+              (T.XCase (T.XApp (T.XVarTerm rootOptImp) (T.XIntTerm 3)) intTy
+                [ T.XAlternative (T.XConstructorPattern (H.literal "None") []) (T.XIntTerm 0),
+                  T.XAlternative (T.XConstructorPattern (H.literal "Some") [T.Just rootV]) (T.XVarTerm rootV)
+                ])))
+          (T.XConstructor (H.literal "()") [])
+  rootFrag <- case Open.check provEnv [(rootUseImp, T.XArrow intTy intTy), (rootOptImp, fnOptTy)] rootBody of
+    T.Left err -> fail ("Wave 5C-3 root Open.check failed: " ++ H.unpack err)
+    T.Right f -> pure f
+  rootPkgRes <- Open.makePackage rootId rootEntryKey [(H.literal "Main", rootFrag)]
+  rootPkg <- case rootPkgRes of
+    T.Left err -> fail ("Wave 5C-3 root makePackage failed: " ++ H.unpack err)
+    T.Right p -> pure p
+  let rootIface = mkCrateIface rootId [depOf provIface, depOf consIface] [H.literal "Main"] [] [] [] []
+        [(rootEntryKey, ioUnitTy)] rootEntryKey (Open.packageHash rootPkg)
+      rootObj = Artifact.OpenCrateObject rootIface rootPkg
+      mkReq c = (NativeCrate.contractCrate c, NativeCrate.contractIdentity c, map fst (NativeCrate.contractImports c),
+        (NativeCrate.contractDirectWorkers c, NativeCrate.contractDirectImports c))
+
+  -- 4a. Both prov and cons native -> root calls prov @_c_2 directly!
+  case NativeCrate.emitProgramFromInterfacesWithDirect M.empty (\_ -> T.Right ())
+      [mkReq provContract, mkReq consContract]
+      [provIface, consIface, rootIface]
+      [provObj, consObj, rootObj]
+      rootId of
+    T.Left err -> fail ("Wave 5C-3 native root emit failed: " ++ H.unpack err)
+    T.Right (T.Left missing) -> fail ("Wave 5C-3 native root missing bodies: " ++ show (length missing))
+    T.Right (T.Right (chunks, _)) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Wave 5C-3 root executable directly calls provider @_c_2" True
+        (("declare { i64, ptr } " ++ cprSym2 ++ "(ptr)") `isInfixOf` ir &&
+         ("call { i64, ptr } " ++ cprSym2 ++ "(") `isInfixOf` ir)
+
+  -- 4b. Provider downgraded to IR (omitted from native requests), consumer still native ->
+  --     root MUST emit BOTH @_w_ and @_c_ CPR fallback stubs backed by @mlf_direct_fallback!
+  case NativeCrate.emitProgramFromInterfacesWithDirect M.empty (\_ -> T.Right ())
+      [mkReq consContract]
+      [provIface, consIface, rootIface]
+      [provObj, consObj, rootObj]
+      rootId of
+    T.Left err -> fail ("Wave 5C-3 downgraded-provider fallback emit failed: " ++ H.unpack err)
+    T.Right (T.Left missing) -> fail ("Wave 5C-3 downgraded-provider missing bodies: " ++ show (length missing))
+    T.Right (T.Right (chunks, decisions)) -> do
+      let ir = unlines (map H.unpack chunks)
+          consNative = any (\(c, m, _) -> H.unpack c == "cpr-cons" && H.unpack m == "native") decisions
+          provIr = any (\(c, m, _) -> H.unpack c == "cpr-prov" && H.unpack m == "ir") decisions
+      check "Wave 5C-3 provider-downgraded-to-IR keeps cons native and emits @_c_0 + @_c_1 fallback stubs" True
+        (consNative && provIr &&
+         ("define { i64, ptr } " ++ cprSym0 ++ "(ptr %p0)") `isInfixOf` ir &&
+         ("define { ptr, ptr } " ++ cprSym1 ++ "(ptr %p0, ptr %p1)") `isInfixOf` ir &&
+         "@mlf_direct_fallback" `isInfixOf` ir &&
+         "%val = call ptr @mlf_force(" `isInfixOf` ir)
+
+  -- 4c. directImportMismatch negative control & backward compatibility (cpr=Nothing accepted).
+  let badConsImports =
+        map (\(NativeCrate.DirectImportUse pc pi ps islot a o _) ->
+          NativeCrate.DirectImportUse pc pi ps islot a o (T.Just (B.DirectCprProd2 (H.literal "Bogus") 999)))
+          (NativeCrate.contractDirectImports consContract)
+      compatConsImports =
+        map (\(NativeCrate.DirectImportUse pc pi ps islot a o _) ->
+          NativeCrate.DirectImportUse pc pi ps islot a o T.Nothing)
+          (NativeCrate.contractDirectImports consContract)
+      mkReqWith c imps = (NativeCrate.contractCrate c, NativeCrate.contractIdentity c, map fst (NativeCrate.contractImports c),
+        (NativeCrate.contractDirectWorkers c, imps))
+  case NativeCrate.emitProgramFromInterfacesWithDirect M.empty (\_ -> T.Right ())
+      [mkReq provContract, mkReqWith consContract badConsImports]
+      [provIface, consIface, rootIface]
+      [provObj, consObj, rootObj]
+      rootId of
+    T.Left err -> fail ("Wave 5C-3 mismatch emit failed: " ++ H.unpack err)
+    T.Right (T.Left missing) -> fail ("Wave 5C-3 mismatch missing bodies: " ++ show (length missing))
+    T.Right (T.Right (_, decisions)) -> do
+      let consRejected = any (\(c, m, r) -> H.unpack c == "cpr-cons" && H.unpack m == "ir" && "ABI mismatch" `isInfixOf` H.unpack r) decisions
+      check "Wave 5C-3 negative: mismatched cpr_return rejects consumer cleanly to IR" True consRejected
+  case NativeCrate.emitProgramFromInterfacesWithDirect M.empty (\_ -> T.Right ())
+      [mkReq provContract, mkReqWith consContract compatConsImports]
+      [provIface, consIface, rootIface]
+      [provObj, consObj, rootObj]
+      rootId of
+    T.Left err -> fail ("Wave 5C-3 compat emit failed: " ++ H.unpack err)
+    T.Right (T.Left missing) -> fail ("Wave 5C-3 compat missing bodies: " ++ show (length missing))
+    T.Right (T.Right (_, decisions)) -> do
+      let consAccepted = any (\(c, m, _) -> H.unpack c == "cpr-cons" && H.unpack m == "native") decisions
+      check "Wave 5C-3 backward compat: consumer with cpr=Nothing accepts CPR provider" True consAccepted
+
+  -- 5. NativeArtifact JSON schema & CrateNativeCommand.nativeContract roundtrip/malformed negative controls.
+  let provJson = CrateNativeCommand.nativeContract provContract
+      consJson = CrateNativeCommand.nativeContract consContract
+  check "Wave 5C-3 CrateNativeCommand.nativeContract preserves nativeABI and passes NativeArtifact.validDirectWorkers" True
+    (H.unpack NativeCrate.nativeABI == "mlf-crate-boxed/2" &&
+     NativeArtifact.validDirectWorkers 3 (J.get (H.literal "direct_workers") provJson))
+  check "Wave 5C-3 CrateNativeCommand.nativeContract passes NativeArtifact.validDirectImports" True
+    (NativeArtifact.validDirectImports 2 (J.get (H.literal "direct_imports") consJson))
+  check "Wave 5C-3 validCprReturn accepts Null (omitted) and 15-digit hashed user tags" True
+    (NativeArtifact.validCprReturn J.Null &&
+     NativeArtifact.validCprReturn
+       (J.object [(H.literal "kind", J.str (H.literal "prod2")), (H.literal "ctor", J.str (H.literal "Pair")), (H.literal "tag", J.num 140737488355212)]) &&
+     NativeArtifact.validCprReturn
+       (J.object
+         [ (H.literal "kind", J.str (H.literal "sum1")),
+           (H.literal "ctors", J.array
+             [ J.object [(H.literal "name", J.str (H.literal "Just")), (H.literal "tag", J.num 140737488355201), (H.literal "arity", J.num 1)],
+               J.object [(H.literal "name", J.str (H.literal "Nothing")), (H.literal "tag", J.num 140737488355200), (H.literal "arity", J.num 0)]
+             ])
+         ]))
+  check "Wave 5C-3 negative: validCprReturn rejects equal tags, both arity 0, unsorted ctors, bad kind, and 19-digit tag" True
+    (not (NativeArtifact.validCprReturn (J.object [(H.literal "kind", J.str (H.literal "unknown"))])) &&
+     not (NativeArtifact.validCprReturn (J.object [(H.literal "kind", J.str (H.literal "prod2")), (H.literal "ctor", J.str (H.literal "Pair")), (H.literal "tag", J.Number (H.literal "1234567890123456789"))])) &&
+     not (NativeArtifact.validCprReturn
+       (J.object
+         [ (H.literal "kind", J.str (H.literal "sum1")),
+           (H.literal "ctors", J.array
+             [ J.object [(H.literal "name", J.str (H.literal "Just")), (H.literal "tag", J.num 5), (H.literal "arity", J.num 1)],
+               J.object [(H.literal "name", J.str (H.literal "Nothing")), (H.literal "tag", J.num 5), (H.literal "arity", J.num 0)]
+             ])
+         ])) &&
+     not (NativeArtifact.validCprReturn
+       (J.object
+         [ (H.literal "kind", J.str (H.literal "sum1")),
+           (H.literal "ctors", J.array
+             [ J.object [(H.literal "name", J.str (H.literal "A")), (H.literal "tag", J.num 1), (H.literal "arity", J.num 0)],
+               J.object [(H.literal "name", J.str (H.literal "B")), (H.literal "tag", J.num 2), (H.literal "arity", J.num 0)]
+             ])
+         ])) &&
+     not (NativeArtifact.validCprReturn
+       (J.object
+         [ (H.literal "kind", J.str (H.literal "sum1")),
+           (H.literal "ctors", J.array
+             [ J.object [(H.literal "name", J.str (H.literal "Nothing")), (H.literal "tag", J.num 1), (H.literal "arity", J.num 0)],
+               J.object [(H.literal "name", J.str (H.literal "Just")), (H.literal "tag", J.num 2), (H.literal "arity", J.num 1)]
+             ])
+         ])))
+
 run :: IO ()
-run = wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = wave5c3Checks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

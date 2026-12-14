@@ -12,6 +12,7 @@ module Bootstrap.LLVM.Library
    emitCrateLibrary, emitCrateProgram, emitCrateExecutable, emitCrateExecutableWithFactories,
    emitCrateExecutableWithDirectFallbacks, emitCrateExecutableWithDirectFallbacksAndFacts,
    emitCrateExecutableWithDirectWorkersAndFacts,
+   emitCrateExecutableWithDirectCprFallbacksAndFacts,
    crateConstructorTags) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -639,7 +640,18 @@ module Bootstrap.LLVM.Library
     IntMap Build.DirectWorker ->
     [] ((,,) ExportLayout String Int) ->
     [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
-  emitCrateExecutableWithDirectWorkersAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers =
+  emitCrateExecutableWithDirectWorkersAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers selected fallbackStubs factoryFallbacks =
+    emitCrateExecutableWithDirectCprFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers selected fallbackStubs [] factoryFallbacks;
+  emitCrateExecutableWithDirectCprFallbacksAndFacts ::
+    [] ((,,) String ([] Bool) String) ->
+    [] ((,,) String String String) ->
+    [] ((,) String Int) ->
+    IntMap Build.DirectWorker ->
+    [] ((,,) ExportLayout String Int) ->
+    [] ((,) String Int) ->
+    [] ((,,,) Int String Int Build.DirectCprReturn) ->
+    Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
+  emitCrateExecutableWithDirectCprFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers =
     emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers T.checkExecutableType;
   emitCrateRoot :: (XType -> Either String ()) -> [] ((,) ExportLayout String) -> Checked.CheckedTerm -> Either String ([] String);
   emitCrateRoot validate selected = emitCrateRootWithFactories validate (map (\((,) layout key) -> (,,) layout key 0) selected);
@@ -647,7 +659,8 @@ module Bootstrap.LLVM.Library
   emitCrateRootWithFactories validate selected = emitCrateRootWithDirectFallbacks validate selected [] M.empty;
   emitCrateRootWithDirectFallbacks :: (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) ->
     [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
-  emitCrateRootWithDirectFallbacks = emitCrateRootWithDirectFallbacksAndFacts [] [] [] IM.empty;
+  emitCrateRootWithDirectFallbacks validate selected fallbackStubs factoryFallbacks =
+    emitCrateRootWithDirectFallbacksAndFacts [] [] [] IM.empty validate selected fallbackStubs [] factoryFallbacks;
   -- Only route a root-executable local binding through static direct workers
   -- when every occurrence is a saturated application. Unsaturated uses need
   -- normal closure capture, which staticExcluded intentionally omits.
@@ -663,7 +676,7 @@ module Bootstrap.LLVM.Library
           IR.CApp _ _ -> case Optimize.applications expr of {
             (,) (IR.CVar n) args -> case IM.lookup (Optimize.nameId n) m of {
               Just dw ->
-                if length args >= Build.directWorkerArity dw
+                if length args == Build.directWorkerArity dw
                 then go m (append args rest)
                 else go (dropVar m n) (append args rest);
               Nothing -> go m (append args rest)
@@ -687,8 +700,10 @@ module Bootstrap.LLVM.Library
     [] ((,) String Int) ->
     IntMap Build.DirectWorker ->
     (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) ->
-    [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
-  emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers validate selected fallbackStubs factoryFallbacks checked = do {
+    [] ((,) String Int) ->
+    [] ((,,,) Int String Int Build.DirectCprReturn) ->
+    Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
+  emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers validate selected fallbackStubs cprFallbackStubs factoryFallbacks checked = do {
     let { plain = map (\((,,) layout key _) -> (,) layout key) selected;
           arities = map (\((,,) _ _ arity) -> arity) selected;
           parts = checkedParts checked; ds = fst parts; body = snd parts;
@@ -732,7 +747,7 @@ module Bootstrap.LLVM.Library
             static = Build.staticBindingsWithDirect IM.empty IM.empty safeDirect IM.empty };
       generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts static families False S.empty tags plans optimized;
       Right (chunks (concat [crateHeader, snd generated,
-        rootAdapter (map crateSymbol (M.elems layouts)) [] [] (fst generated) imports (LLVM.ioType result)]))
+        rootAdapter (map crateSymbol (M.elems layouts)) [] [] [] (fst generated) imports (LLVM.ioType result)]))
     } else do {
       (,) binders stripped <- stripOuterAbs (length plain) optimized;
       let { rows = zip binders (zip imports arities);
@@ -754,7 +769,7 @@ module Bootstrap.LLVM.Library
             static = Build.staticBindingsWithDirect IM.empty factoryMap safeDirect fallbackMap };
       generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts static families False S.empty tags plans finalTerm;
       Right (chunks (concat [crateHeader, snd generated,
-        rootAdapter getSymbols initSymbols fallbackStubs (fst generated) zeroImports (LLVM.ioType result)]))
+        rootAdapter getSymbols initSymbols fallbackStubs cprFallbackStubs (fst generated) zeroImports (LLVM.ioType result)]))
     }
   };
   libraryAdapter :: String -> Int -> Int -> [] Int -> String -> [] ((,) Int ([] Int)) -> [] String;
@@ -821,28 +836,29 @@ module Bootstrap.LLVM.Library
   } in append steps ["  " ++ local ++ "_slot = getelementptr inbounds " ++ gTy ++ ", ptr @" ++ prefix ++
       "_globals, i32 0, i32 2, i64 " ++ showInt slot,
       "  store ptr " ++ value ++ ", ptr " ++ local ++ "_slot, align 8"];
+  fallbackApplyStep :: Bool -> String -> Int -> [] String -> (,) String ([] String);
+  fallbackApplyStep allowTail fn regIdx args = let {
+    prefix = if allowTail then "tail call ptr " else "call ptr "
+  } in case args of {
+    [] -> (,) fn [];
+    [a0] -> let { out = "%r" ++ showInt regIdx } in
+      (,) out ["  " ++ out ++ " = " ++ prefix ++ "@mlf_apply1(ptr " ++ fn ++ ", ptr " ++ a0 ++ ")"];
+    [a0, a1] -> let { out = "%r" ++ showInt regIdx } in
+      (,) out ["  " ++ out ++ " = " ++ prefix ++ "@mlf_apply2(ptr " ++ fn ++ ", ptr " ++ a0 ++ ", ptr " ++ a1 ++ ")"];
+    [a0, a1, a2] -> let { out = "%r" ++ showInt regIdx } in
+      (,) out ["  " ++ out ++ " = " ++ prefix ++ "@mlf_apply3(ptr " ++ fn ++ ", ptr " ++ a0 ++ ", ptr " ++ a1 ++ ", ptr " ++ a2 ++ ")"];
+    [a0, a1, a2, a3] -> let { out = "%r" ++ showInt regIdx } in
+      (,) out ["  " ++ out ++ " = " ++ prefix ++ "@mlf_apply4(ptr " ++ fn ++ ", ptr " ++ a0 ++ ", ptr " ++ a1 ++ ", ptr " ++ a2 ++ ", ptr " ++ a3 ++ ")"];
+    _ -> let {
+      first = fallbackApplyStep False fn regIdx (take 4 args);
+      rest = fallbackApplyStep allowTail (fst first) (regIdx + 1) (drop 4 args)
+    } in (,) (fst rest) (append (snd first) (snd rest))
+  };
   fallbackStubCode :: Int -> (,) String Int -> [] String;
   fallbackStubCode idx ((,) sym arity) = let {
     paramRegs = map (\i -> "%p" ++ showInt i) (range 0 (arity - 1));
     formals = intercalate ", " (map (\r -> "ptr " ++ r) paramRegs);
-    applyStep isFinal fn regIdx args = let {
-      prefix = if isFinal then "tail call ptr " else "call ptr "
-    } in case args of {
-      [] -> (,) fn [];
-      [a0] -> let { out = "%r" ++ showInt regIdx } in
-        (,) out ["  " ++ out ++ " = " ++ prefix ++ "@mlf_apply1(ptr " ++ fn ++ ", ptr " ++ a0 ++ ")"];
-      [a0, a1] -> let { out = "%r" ++ showInt regIdx } in
-        (,) out ["  " ++ out ++ " = " ++ prefix ++ "@mlf_apply2(ptr " ++ fn ++ ", ptr " ++ a0 ++ ", ptr " ++ a1 ++ ")"];
-      [a0, a1, a2] -> let { out = "%r" ++ showInt regIdx } in
-        (,) out ["  " ++ out ++ " = " ++ prefix ++ "@mlf_apply3(ptr " ++ fn ++ ", ptr " ++ a0 ++ ", ptr " ++ a1 ++ ", ptr " ++ a2 ++ ")"];
-      [a0, a1, a2, a3] -> let { out = "%r" ++ showInt regIdx } in
-        (,) out ["  " ++ out ++ " = " ++ prefix ++ "@mlf_apply4(ptr " ++ fn ++ ", ptr " ++ a0 ++ ", ptr " ++ a1 ++ ", ptr " ++ a2 ++ ", ptr " ++ a3 ++ ")"];
-      _ -> let {
-        first = applyStep False fn regIdx (take 4 args);
-        rest = applyStep isFinal (fst first) (regIdx + 1) (drop 4 args)
-      } in (,) (fst rest) (append (snd first) (snd rest))
-    };
-    applied = applyStep True "%fn" 0 paramRegs
+    applied = fallbackApplyStep True "%fn" 0 paramRegs
   } in concat [
     ["define ptr " ++ sym ++ "(" ++ formals ++ ") {",
      "entry:",
@@ -851,8 +867,51 @@ module Bootstrap.LLVM.Library
     snd applied,
     ["  ret ptr " ++ fst applied, "}"]
   ];
-  rootAdapter :: [] String -> [] String -> [] ((,) String Int) -> String -> [] ((,) String Int) -> Bool -> [] String;
-  rootAdapter getSymbols initSymbols fallbackStubs entry imports executeIO = let {
+  cprFallbackStubCode :: (,,,) Int String Int Build.DirectCprReturn -> [] String;
+  cprFallbackStubCode ((,,,) idx sym arity dcpr) = let {
+    paramRegs = map (\i -> "%p" ++ showInt i) (range 0 (arity - 1));
+    formals = intercalate ", " (map (\r -> "ptr " ++ r) paramRegs);
+    applied = fallbackApplyStep False "%fn" 0 paramRegs;
+    retTy = Build.directCprLlvmType dcpr;
+    unpack = case dcpr of {
+      Build.DirectCprProd2 _ _ ->
+        ["  %f0 = load ptr, ptr %val, align 8",
+         "  %f1p = getelementptr inbounds i8, ptr %val, i64 8",
+         "  %f1 = load ptr, ptr %f1p, align 8",
+         "  %agg0 = insertvalue { ptr, ptr } poison, ptr %f0, 0",
+         "  %agg1 = insertvalue { ptr, ptr } %agg0, ptr %f1, 1",
+         "  ret { ptr, ptr } %agg1"];
+      Build.DirectCprSum1 _ _ _ _ _ _ ->
+        ["  %bits = ptrtoint ptr %val to i64",
+         "  %low = and i64 %bits, 7",
+         "  %is.null = icmp eq i64 %low, 4",
+         "  br i1 %is.null, label %nullary, label %boxed",
+         "nullary:",
+         "  %ntag = lshr i64 %bits, 3",
+         "  %nagg0 = insertvalue { i64, ptr } poison, i64 %ntag, 0",
+         "  %nagg1 = insertvalue { i64, ptr } %nagg0, ptr null, 1",
+         "  ret { i64, ptr } %nagg1",
+         "boxed:",
+         "  %hdrp = getelementptr inbounds i8, ptr %val, i64 -8",
+         "  %hdr = load i64, ptr %hdrp, align 8",
+         "  %btag = lshr i64 %hdr, 16",
+         "  %bf0 = load ptr, ptr %val, align 8",
+         "  %bagg0 = insertvalue { i64, ptr } poison, i64 %btag, 0",
+         "  %bagg1 = insertvalue { i64, ptr } %bagg0, ptr %bf0, 1",
+         "  ret { i64, ptr } %bagg1"]
+    }
+  } in concat [
+    ["define " ++ retTy ++ " " ++ sym ++ "(" ++ formals ++ ") {",
+     "entry:",
+     "  %fb.slot = getelementptr ptr, ptr @mlf_direct_fallback, i64 " ++ showInt idx,
+     "  %fn = load ptr, ptr %fb.slot, align 8"],
+    snd applied,
+    ["  %val = call ptr @mlf_force(ptr " ++ fst applied ++ ")"],
+    unpack,
+    ["}"]
+  ];
+  rootAdapter :: [] String -> [] String -> [] ((,) String Int) -> [] ((,,,) Int String Int Build.DirectCprReturn) -> String -> [] ((,) String Int) -> Bool -> [] String;
+  rootAdapter getSymbols initSymbols fallbackStubs cprFallbackStubs entry imports executeIO = let {
     fbCount = length fallbackStubs;
     fbGlobals = if fbCount == 0 then [] else
       [LLVM.rootsDeclaration,
@@ -860,7 +919,8 @@ module Bootstrap.LLVM.Library
     fbRegister = if fbCount == 0 then [] else
       ["  %fb.end = getelementptr [" ++ showInt fbCount ++ " x ptr], ptr @mlf_direct_fallback, i64 1",
        "  call void @mlf_register_roots(ptr @mlf_direct_fallback, ptr %fb.end)"];
-    fbDefs = concat (zipWith fallbackStubCode (range 0 (fbCount - 1)) fallbackStubs)
+    fbDefs = append (concat (zipWith fallbackStubCode (range 0 (fbCount - 1)) fallbackStubs))
+      (concatMap cprFallbackStubCode cprFallbackStubs)
   } in
     concat [[LLVM.abiDeclaration], fbGlobals,
       map (\prefix -> "declare ptr @" ++ prefix ++ "_get(i64)") getSymbols,

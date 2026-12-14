@@ -89,13 +89,15 @@ module Bootstrap.LLVM.Codegen where {
   generateWithWorkerAliases :: (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generateWithWorkerAliases = generateWorkerProgram False;
-  data DirectWorkerExport = DirectWorkerExport Int Int ([] Int);
+  data DirectWorkerExport = DirectWorkerExport Int Int ([] Int) (Maybe DirectCprReturn);
   directExportSlot :: DirectWorkerExport -> Int;
-  directExportSlot (DirectWorkerExport slot _ _) = slot;
+  directExportSlot (DirectWorkerExport slot _ _ _) = slot;
   directExportArity :: DirectWorkerExport -> Int;
-  directExportArity (DirectWorkerExport _ arity _) = arity;
+  directExportArity (DirectWorkerExport _ arity _ _) = arity;
   directExportStrictOrder :: DirectWorkerExport -> [] Int;
-  directExportStrictOrder (DirectWorkerExport _ _ order) = order;
+  directExportStrictOrder (DirectWorkerExport _ _ order _) = order;
+  directExportCpr :: DirectWorkerExport -> Maybe DirectCprReturn;
+  directExportCpr (DirectWorkerExport _ _ _ cpr) = cpr;
   -- Only prepared checked terms have canonical binders. Raw clients keep their
   -- established erased-term lowering and their original worker symbol policy.
   generatePreparedProgram :: Bool -> Set String -> Map String ((,) Int Int) ->
@@ -318,7 +320,7 @@ module Bootstrap.LLVM.Codegen where {
           Left error -> Left error;
           Right ((,) ((,) entry exported) out) -> let {
             needs symbol = S.member compareString symbol (workers out);
-            usedDirect = S.filter (startsWith "declare ptr @mlf_crate_") (workers out);
+            usedDirect = S.filter isDirectWorkerDeclaration (workers out);
             clearDeclaration = if needs clearSlotsIntrinsic
               then ["declare void " ++ clearSlotsIntrinsic ++ "(ptr, i8, i64, i1 immarg)"] else [];
             copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
@@ -398,6 +400,78 @@ module Bootstrap.LLVM.Codegen where {
                 else assigned
             }
       }) M.empty entries;
+  directCprExportSpec :: Output -> XName -> A.WorkerFunction -> [] Int -> Maybe ((,,) WW.WorkerSpec DirectCprReturn Bool);
+  directCprExportSpec state name f expOrder =
+    let {
+      arity = L.length (A.parameters f);
+      expSet = IS.fromList expOrder;
+      cs = constructors state;
+      hasCtor c tag a = case M.lookup compareString c cs of {
+        Just ((,) t ar) -> t == tag && ar == a;
+        Nothing -> False
+      };
+      allBoxedAligned spec =
+        L.length (wwFormalParams f spec) == arity &&
+        L.all (\pl -> case pl of {
+          WW.ParamBoxedLazy _ _ -> True;
+          WW.ParamBoxedStrict idx _ -> IS.member idx expSet;
+          _ -> False
+        }) (WW.wsParams spec);
+      paramsAligned spec =
+        L.all (\pl -> case pl of {
+          WW.ParamBoxedLazy _ _ -> True;
+          WW.ParamAbsent _ _ -> True;
+          WW.ParamBoxedStrict idx _ -> IS.member idx expSet;
+          WW.ParamUnboxedDouble idx _ -> IS.member idx expSet;
+          WW.ParamUnboxedProd idx _ _ _ -> IS.member idx expSet
+        }) (WW.wsParams spec);
+      hasCallerForce steps = L.any (\st -> case st of {
+        D.ForceParam j -> IS.member j expSet;
+        D.UnpackParam j _ _ _ -> IS.member j expSet;
+        D.ForceCapture _ -> False
+      }) steps;
+      -- Caller forces expSet in expOrder before @_c_ entry; unpacking a product
+      -- with strict fields inside @_c_ preserves first-error order only if no
+      -- later eval step was already eagerly forced by the caller.
+      evalOrderSafe steps = case steps of {
+        [] -> True;
+        (:) (D.ForceCapture _) _ -> False;
+        (:) (D.UnpackParam idx _ _ fieldOrder) rest ->
+          IS.member idx expSet &&
+          (L.null fieldOrder || L.not (hasCallerForce rest)) &&
+          evalOrderSafe rest;
+        (:) (D.ForceParam idx) rest ->
+          IS.member idx expSet && evalOrderSafe rest
+      }
+    } in
+    if L.not (L.null (A.captures f)) || arity <= 0 || S.member O.compareName name (numericKernels state)
+    then Nothing
+    else case WW.lookupWorkerSpec (workerWrapperPlan state) name of {
+      Nothing -> Nothing;
+      Just spec ->
+        let { canMustTail = allBoxedAligned spec } in
+        if L.not canMustTail && L.not (paramsAligned spec && evalOrderSafe (WW.wsEvalOrder spec))
+        then Nothing
+        else case WW.wsReturn spec of {
+          WW.ReturnProd2 ctor [(,) _ r0, (,) _ r1] ->
+            if eqString (Core.coreRepLlvmType r0) "ptr" && eqString (Core.coreRepLlvmType r1) "ptr"
+            then case M.lookup compareString ctor cs of {
+              Just ((,) tag 2) -> Just ((,,) spec (DirectCprProd2 ctor tag) canMustTail);
+              _ -> Nothing
+            } else Nothing;
+          WW.ReturnSum1 [(,) c1 ((,) t1 a1), (,) c2 ((,) t2 a2)] ->
+            if t1 /= t2 && L.not (eqString c1 c2) &&
+               (a1 == 0 || a1 == 1) && (a2 == 0 || a2 == 1) && (a1 + a2 >= 1) &&
+               hasCtor c1 t1 a1 && hasCtor c2 t2 a2
+            then let {
+              dcpr = if compareString c1 c2 < 0
+                then DirectCprSum1 c1 t1 a1 c2 t2 a2
+                else DirectCprSum1 c2 t2 a2 c1 t1 a1
+            } in Just ((,,) spec dcpr canMustTail)
+            else Nothing;
+          _ -> Nothing
+        }
+    };
   emitDirectWorkerExports :: String -> [] ((,) Int XName) -> Build ([] DirectWorkerExport);
   emitDirectWorkerExports prefix entries = let {
     emitOne acc ((,) slot name) = do {
@@ -413,7 +487,11 @@ module Bootstrap.LLVM.Codegen where {
             canDirectMustTail = directMustTailEligible state name f;
             symbol = "@" ++ prefix ++ "_w_" ++ showInt slot;
             paramRegs = L.map (\i -> "%p" ++ showInt i) (L.range 0 (arity - 1));
-            formals = L.map pointer paramRegs
+            formals = L.map pointer paramRegs;
+            strictSet = IS.fromList order;
+            exportScope = M.fromList O.compareName (L.zipWith
+              (\((,) idx p) reg -> (,) p (CGBinding reg (IS.member idx strictSet)))
+              (L.zip (L.range 0 (arity - 1)) params) paramRegs)
           };
           if canDirectMustTail then do {
             target <- worker name f;
@@ -422,16 +500,25 @@ module Bootstrap.LLVM.Codegen where {
               value <- mustTailPointer target (L.map pointer paramRegs);
               emit ("  ret ptr " ++ value)
             })
-          } else do {
-            let {
-              strictSet = IS.fromList order;
-              scope = M.fromList O.compareName (L.zipWith
-                (\((,) idx p) reg -> (,) p (CGBinding reg (IS.member idx strictSet)))
-                (L.zip (L.range 0 (arity - 1)) params) paramRegs)
-            };
-            publicDefinition symbol formals (invoke scope name f (L.map IR.CVar params))
+          } else publicDefinition symbol formals (invoke exportScope name f (L.map IR.CVar params));
+          cprExport <- case directCprExportSpec state name f order of {
+            Nothing -> cgPure Nothing;
+            Just ((,,) spec dcpr canMustTail) -> do {
+              let { cprSym = "@" ++ prefix ++ "_c_" ++ showInt slot; retTy = directCprLlvmType dcpr };
+              if canMustTail then do {
+                target <- wwWorker name f spec;
+                publicDefinitionBodyTyped retTy cprSym formals (do {
+                  value <- mustTailTyped retTy target (L.map pointer paramRegs);
+                  retTyped retTy value
+                })
+              } else publicDefinitionBodyTyped retTy cprSym formals (do {
+                value <- invokeWW exportScope name f spec (L.map IR.CVar params);
+                retTyped retTy value
+              });
+              cgPure (Just dcpr)
+            }
           };
-          cgPure ((:) (DirectWorkerExport slot arity order) acc)
+          cgPure ((:) (DirectWorkerExport slot arity order cprExport) acc)
         }
       }
     }
@@ -2831,26 +2918,83 @@ module Bootstrap.LLVM.Codegen where {
       _ -> False
     };
 
-  data CprCaseMatch
-    = CprCaseMatch ([] CprWrapperFrame) XName A.WorkerFunction WW.WorkerSpec ([] IR.CoreExpr);
+  data CprCallee
+    = CprLocal XName A.WorkerFunction WW.WorkerSpec
+    | CprDirect DirectWorker String DirectCprReturn WW.ReturnLowering;
 
-  data LetCprCaseMatch
-    = LetCprCaseMatch ([] CprWrapperFrame) ([] CprWrapperFrame) XName A.WorkerFunction WW.WorkerSpec ([] IR.CoreExpr) ([] IR.CoreAlt);
+  cprCalleeReturn :: CprCallee -> WW.ReturnLowering;
+  cprCalleeReturn callee =
+    case callee of {
+      CprLocal _ _ spec -> WW.wsReturn spec;
+      CprDirect _ _ _ retShape -> retShape
+    };
 
-  matchCprCall :: Output -> IR.CoreExpr -> [] IR.CoreAlt ->
-                  Maybe ((,,,) XName A.WorkerFunction WW.WorkerSpec ([] IR.CoreExpr));
-  matchCprCall state expr alternatives =
-    case O.applications expr of {
-      (,) (IR.CVar name) args ->
-        case lookupCprWWSpec state name of {
-          Just spec ->
-            case M.lookup O.compareName name (functions state) of {
-              Just f ->
-                if L.length args == L.length (A.parameters f) && cprAlternativesMatch (WW.wsReturn spec) alternatives
-                then Just ((,,,) name f spec args)
+  directCprMatchesConstructors :: Map String ((,) Int Int) -> DirectCprReturn -> Bool;
+  directCprMatchesConstructors cs dcpr =
+    let {
+      matches c tag a = case M.lookup compareString c cs of {
+        Just ((,) t ar) -> t == tag && ar == a;
+        Nothing -> False
+      }
+    } in case dcpr of {
+      DirectCprProd2 ctor tag -> matches ctor tag 2;
+      DirectCprSum1 c1 t1 a1 c2 t2 a2 ->
+        t1 /= t2 && L.not (eqString c1 c2) &&
+        (a1 == 0 || a1 == 1) && (a2 == 0 || a2 == 1) && (a1 + a2 >= 1) &&
+        matches c1 t1 a1 && matches c2 t2 a2
+    };
+
+  -- Conservative ReturnProd2 fields (D.CprUnknown, RepPtr) ensure cross-crate
+  -- consumers never assume WHNF on lazy product fields unless proven by their
+  -- own datatype constructorFacts.
+  directCprReturnLowering :: DirectCprReturn -> WW.ReturnLowering;
+  directCprReturnLowering dcpr =
+    case dcpr of {
+      DirectCprProd2 ctor _ -> WW.ReturnProd2 ctor [(,) D.CprUnknown IR.RepPtr, (,) D.CprUnknown IR.RepPtr];
+      DirectCprSum1 c1 t1 a1 c2 t2 a2 -> WW.ReturnSum1 [(,) c1 ((,) t1 a1), (,) c2 ((,) t2 a2)]
+    };
+
+  matchCprCallee :: Output -> XName -> [] IR.CoreExpr -> Maybe CprCallee;
+  matchCprCallee state name args =
+    case lookupCprWWSpec state name of {
+      Just spec ->
+        case M.lookup O.compareName name (functions state) of {
+          Just f ->
+            if L.length args == L.length (A.parameters f)
+            then Just (CprLocal name f spec)
+            else Nothing;
+          Nothing -> Nothing
+        };
+      Nothing ->
+        case lookupDirectWorker state name of {
+          Just dw ->
+            case directWorkerCpr dw of {
+              Just ((,) cprSym dcpr) ->
+                if L.length args == directWorkerArity dw && directCprMatchesConstructors (constructors state) dcpr
+                then Just (CprDirect dw cprSym dcpr (directCprReturnLowering dcpr))
                 else Nothing;
               Nothing -> Nothing
             };
+          Nothing -> Nothing
+        }
+    };
+
+  data CprCaseMatch
+    = CprCaseMatch ([] CprWrapperFrame) CprCallee ([] IR.CoreExpr);
+
+  data LetCprCaseMatch
+    = LetCprCaseMatch ([] CprWrapperFrame) ([] CprWrapperFrame) CprCallee ([] IR.CoreExpr) ([] IR.CoreAlt);
+
+  matchCprCall :: Output -> IR.CoreExpr -> [] IR.CoreAlt ->
+                  Maybe ((,) CprCallee ([] IR.CoreExpr));
+  matchCprCall state expr alternatives =
+    case O.applications expr of {
+      (,) (IR.CVar name) args ->
+        case matchCprCallee state name args of {
+          Just callee ->
+            if cprAlternativesMatch (cprCalleeReturn callee) alternatives
+            then Just ((,) callee args)
+            else Nothing;
           Nothing -> Nothing
         };
       _ -> Nothing
@@ -2862,7 +3006,7 @@ module Bootstrap.LLVM.Codegen where {
     else case unwrapCprScrutinee alternatives scrutinee of {
       (,) frames inner ->
         case matchCprCall state inner alternatives of {
-          Just ((,,,) name f spec args) -> Just (CprCaseMatch frames name f spec args);
+          Just ((,) callee args) -> Just (CprCaseMatch frames callee args);
           Nothing -> Nothing
         }
     };
@@ -2874,18 +3018,13 @@ module Bootstrap.LLVM.Codegen where {
       (,) rhsFrames innerRhs ->
         case O.applications innerRhs of {
           (,) (IR.CVar name) args ->
-            case lookupCprWWSpec state name of {
-              Just spec ->
-                case M.lookup O.compareName name (functions state) of {
-                  Just f ->
-                    if L.length args /= L.length (A.parameters f) then Nothing
-                    else case unwrapCprConsumerCase binder body of {
-                      Just ((,) consumerFrames alternatives) ->
-                        if cprAlternativesMatch (WW.wsReturn spec) alternatives
-                        then Just (LetCprCaseMatch consumerFrames rhsFrames name f spec args alternatives)
-                        else Nothing;
-                      Nothing -> Nothing
-                    };
+            case matchCprCallee state name args of {
+              Just callee ->
+                case unwrapCprConsumerCase binder body of {
+                  Just ((,) consumerFrames alternatives) ->
+                    if cprAlternativesMatch (cprCalleeReturn callee) alternatives
+                    then Just (LetCprCaseMatch consumerFrames rhsFrames callee args alternatives)
+                    else Nothing;
                   Nothing -> Nothing
                 };
               Nothing -> Nothing
@@ -2962,31 +3101,31 @@ module Bootstrap.LLVM.Codegen where {
 
   evaluateScrutineeCprCase :: String -> (Map XName CGBinding -> IR.CoreExpr -> Build String) ->
                               Map XName CGBinding -> CprCaseMatch -> [] IR.CoreAlt -> Build String;
-  evaluateScrutineeCprCase retTy finish scope (CprCaseMatch frames name f spec args) alternatives =
+  evaluateScrutineeCprCase retTy finish scope (CprCaseMatch frames callee args) alternatives =
     emitCprWrapperFrames scope frames (\callScope ->
-      evaluateCprCase retTy finish callScope scope name f spec args alternatives);
+      evaluateCprCase retTy finish callScope scope callee args alternatives);
 
   evaluateLetCprCase :: String -> (Map XName CGBinding -> IR.CoreExpr -> Build String) ->
                         Map XName CGBinding -> LetCprCaseMatch -> Build String;
-  evaluateLetCprCase retTy finish scopeAtLet (LetCprCaseMatch consumerFrames rhsFrames name f spec args alternatives) =
-    -- Sink invokeWW (evaluated in scopeAtLet) down through consumerFrames
+  evaluateLetCprCase retTy finish scopeAtLet (LetCprCaseMatch consumerFrames rhsFrames callee args alternatives) =
+    -- Sink invokeCprCallee (evaluated in scopeAtLet) down through consumerFrames
     -- to the CCase site; never hoist it above consumerFrames.
     emitCprWrapperFrames scopeAtLet consumerFrames (\scopeAtCase ->
       emitCprWrapperFrames scopeAtLet rhsFrames (\callScope ->
-        evaluateCprCase retTy finish callScope scopeAtCase name f spec args alternatives));
+        evaluateCprCase retTy finish callScope scopeAtCase callee args alternatives));
 
   finishScrutineeCprCase :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
                             Map XName CGBinding -> CprCaseMatch -> [] IR.CoreAlt -> Build ();
-  finishScrutineeCprCase finish scope (CprCaseMatch frames name f spec args) alternatives =
+  finishScrutineeCprCase finish scope (CprCaseMatch frames callee args) alternatives =
     emitCprWrapperFrames scope frames (\callScope ->
-      finishCprCase finish callScope scope name f spec args alternatives);
+      finishCprCase finish callScope scope callee args alternatives);
 
   finishLetCprCase :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
                       Map XName CGBinding -> LetCprCaseMatch -> Build ();
-  finishLetCprCase finish scopeAtLet (LetCprCaseMatch consumerFrames rhsFrames name f spec args alternatives) =
+  finishLetCprCase finish scopeAtLet (LetCprCaseMatch consumerFrames rhsFrames callee args alternatives) =
     emitCprWrapperFrames scopeAtLet consumerFrames (\scopeAtCase ->
       emitCprWrapperFrames scopeAtLet rhsFrames (\callScope ->
-        finishCprCase finish callScope scopeAtCase name f spec args alternatives));
+        finishCprCase finish callScope scopeAtCase callee args alternatives));
 
   bindCprField :: Map XName A.WorkerFunction -> Map String ([] Bool) -> String -> Int ->
                   (,) D.FieldCpr IR.RuntimeRep -> Maybe XName -> String -> IR.CoreExpr ->
@@ -3037,15 +3176,22 @@ module Bootstrap.LLVM.Codegen where {
       _ -> failure "LLVM invalid admitted product CPR pattern"
     };
 
+  invokeCprCallee :: Map XName CGBinding -> CprCallee -> [] IR.CoreExpr -> Build String;
+  invokeCprCallee scope callee args =
+    case callee of {
+      CprLocal name f spec -> invokeWW scope name f spec args;
+      CprDirect dw cprSym dcpr _ -> invokeDirectCprWorker scope dw cprSym dcpr args
+    };
+
   evaluateCprCase :: String -> (Map XName CGBinding -> IR.CoreExpr -> Build String) ->
-                     Map XName CGBinding -> Map XName CGBinding -> XName -> A.WorkerFunction -> WW.WorkerSpec ->
+                     Map XName CGBinding -> Map XName CGBinding -> CprCallee ->
                      [] IR.CoreExpr -> [] IR.CoreAlt -> Build String;
-  evaluateCprCase retTy finish callScope altScope name f spec args alternatives =
-    case WW.wsReturn spec of {
+  evaluateCprCase retTy finish callScope altScope callee args alternatives =
+    case cprCalleeReturn callee of {
       WW.ReturnProd2 _ [spec0] ->
         case alternatives of {
           (:) (IR.CoreAlt (XConstructorPattern constructor [opt0]) body) [] -> do {
-            onlyVal <- invokeWW callScope name f spec args;
+            onlyVal <- invokeCprCallee callScope callee args;
             fs <- gets functions;
             facts <- gets constructorFacts;
             let { local = bindCprField fs facts constructor 0 spec0 opt0 onlyVal body altScope };
@@ -3056,8 +3202,8 @@ module Bootstrap.LLVM.Codegen where {
       WW.ReturnProd2 _ [spec0, spec1] ->
         case alternatives of {
           (:) (IR.CoreAlt pattern body) [] -> do {
-            aggregate <- invokeWW callScope name f spec args;
-            let { aggTy = WW.cprLlvmType (WW.wsReturn spec) };
+            aggregate <- invokeCprCallee callScope callee args;
+            let { aggTy = WW.cprLlvmType (cprCalleeReturn callee) };
             firstVal <- cprExtract aggTy aggregate 0;
             secondVal <- cprExtract aggTy aggregate 1;
             local <- cprProd2CaseScope altScope spec0 spec1 firstVal secondVal pattern body;
@@ -3066,7 +3212,7 @@ module Bootstrap.LLVM.Codegen where {
           _ -> failure "LLVM invalid admitted product CPR alternatives"
         };
       WW.ReturnSum1 _ -> do {
-        aggregate <- invokeWW callScope name f spec args;
+        aggregate <- invokeCprCallee callScope callee args;
         tag <- cprExtract "{ i64, ptr }" aggregate 0;
         payload <- cprExtract "{ i64, ptr }" aggregate 1;
         labelled <- L.mapM (\alternative -> do { target <- fresh "result.case."; cgPure ((,) target alternative) }) alternatives;
@@ -3102,14 +3248,14 @@ module Bootstrap.LLVM.Codegen where {
     };
 
   finishCprCase :: (Map XName CGBinding -> IR.CoreExpr -> Build ()) ->
-                   Map XName CGBinding -> Map XName CGBinding -> XName -> A.WorkerFunction -> WW.WorkerSpec ->
+                   Map XName CGBinding -> Map XName CGBinding -> CprCallee ->
                    [] IR.CoreExpr -> [] IR.CoreAlt -> Build ();
-  finishCprCase finish callScope altScope name f spec args alternatives =
-    case WW.wsReturn spec of {
+  finishCprCase finish callScope altScope callee args alternatives =
+    case cprCalleeReturn callee of {
       WW.ReturnProd2 _ [spec0] ->
         case alternatives of {
           (:) (IR.CoreAlt (XConstructorPattern constructor [opt0]) body) [] -> do {
-            onlyVal <- invokeWW callScope name f spec args;
+            onlyVal <- invokeCprCallee callScope callee args;
             fs <- gets functions;
             facts <- gets constructorFacts;
             let { local = bindCprField fs facts constructor 0 spec0 opt0 onlyVal body altScope };
@@ -3120,8 +3266,8 @@ module Bootstrap.LLVM.Codegen where {
       WW.ReturnProd2 _ [spec0, spec1] ->
         case alternatives of {
           (:) (IR.CoreAlt pattern body) [] -> do {
-            aggregate <- invokeWW callScope name f spec args;
-            let { aggTy = WW.cprLlvmType (WW.wsReturn spec) };
+            aggregate <- invokeCprCallee callScope callee args;
+            let { aggTy = WW.cprLlvmType (cprCalleeReturn callee) };
             firstVal <- cprExtract aggTy aggregate 0;
             secondVal <- cprExtract aggTy aggregate 1;
             local <- cprProd2CaseScope altScope spec0 spec1 firstVal secondVal pattern body;
@@ -3130,7 +3276,7 @@ module Bootstrap.LLVM.Codegen where {
           _ -> failure "LLVM invalid admitted product CPR alternatives"
         };
       WW.ReturnSum1 _ -> do {
-        aggregate <- invokeWW callScope name f spec args;
+        aggregate <- invokeCprCallee callScope callee args;
         tag <- cprExtract "{ i64, ptr }" aggregate 0;
         payload <- cprExtract "{ i64, ptr }" aggregate 1;
         labelled <- L.mapM (\alternative -> do { target <- fresh "result.case."; cgPure ((,) target alternative) }) alternatives;
@@ -6984,10 +7130,9 @@ module Bootstrap.LLVM.Codegen where {
       call code (args2 (pointer env) "ptr null")
     }
   };
-  invokeDirectWorker :: Map XName CGBinding -> DirectWorker -> [] IR.CoreExpr -> Build String;
-  invokeDirectWorker scope dw args = do {
-    let { sym = directWorkerSymbol dw; arity = directWorkerArity dw; order = directWorkerStrictOrder dw };
-    recordDirectWorkerCall sym arity;
+  prepareDirectArgs :: Map XName CGBinding -> DirectWorker -> [] IR.CoreExpr -> Build ([] String);
+  prepareDirectArgs scope dw args = do {
+    let { arity = directWorkerArity dw; order = directWorkerStrictOrder dw };
     prepared <- L.foldM (\known idx -> case L.at idx args of {
       Nothing -> failure "LLVM invalid direct worker strict index";
       Just argument -> do {
@@ -6995,11 +7140,22 @@ module Bootstrap.LLVM.Codegen where {
         cgPure (IM.insert idx value known)
       }
     }) IM.empty order;
-    values <- L.mapM (\((,) idx argument) -> case IM.lookup idx prepared of {
+    L.mapM (\((,) idx argument) -> case IM.lookup idx prepared of {
       Just value -> cgPure value;
       Nothing -> thunk scope argument
-    }) (L.zip (L.range 0 (arity - 1)) args);
-    call sym (L.map pointer values)
+    }) (L.zip (L.range 0 (arity - 1)) args)
+  };
+  invokeDirectWorker :: Map XName CGBinding -> DirectWorker -> [] IR.CoreExpr -> Build String;
+  invokeDirectWorker scope dw args = do {
+    recordDirectWorkerCall (directWorkerSymbol dw) (directWorkerArity dw);
+    values <- prepareDirectArgs scope dw args;
+    call (directWorkerSymbol dw) (L.map pointer values)
+  };
+  invokeDirectCprWorker :: Map XName CGBinding -> DirectWorker -> String -> DirectCprReturn -> [] IR.CoreExpr -> Build String;
+  invokeDirectCprWorker scope dw cprSym dcpr args = do {
+    recordDirectCprCall cprSym dcpr (directWorkerArity dw);
+    values <- prepareDirectArgs scope dw args;
+    callTyped (directCprLlvmType dcpr) cprSym (L.map pointer values)
   };
   application :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   -- Checked Bool values in WHNF use the canonical immediates 2 and 6.

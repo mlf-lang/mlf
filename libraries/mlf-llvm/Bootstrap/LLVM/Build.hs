@@ -31,13 +31,44 @@ module Bootstrap.LLVM.Build where {
   data Scalar = Boxed String | Floating String;
   data NativeMode = General | UnboxedDouble | NonnegativeInt | SmallIndex;
   data WorkerEscapes = WorkerEscapes IntSet IntSet IntSet;
-  data DirectWorker = DirectWorker String Int ([] Int);
+  data DirectCprReturn
+    = DirectCprProd2 String Int
+    | DirectCprSum1 String Int Int String Int Int;
+  eqDirectCprReturn :: DirectCprReturn -> DirectCprReturn -> Bool;
+  eqDirectCprReturn a b = case (,) a b of {
+    (,) (DirectCprProd2 c1 t1) (DirectCprProd2 c2 t2) -> eqString c1 c2 && t1 == t2;
+    (,) (DirectCprSum1 c1 t1 a1 d1 u1 b1) (DirectCprSum1 c2 t2 a2 d2 u2 b2) ->
+      eqString c1 c2 && t1 == t2 && a1 == a2 && eqString d1 d2 && u1 == u2 && b1 == b2;
+    _ -> False
+  };
+  directCprLlvmType :: DirectCprReturn -> String;
+  directCprLlvmType cpr = case cpr of {
+    DirectCprProd2 _ _ -> "{ ptr, ptr }";
+    DirectCprSum1 _ _ _ _ _ _ -> "{ i64, ptr }"
+  };
+  data DirectWorker
+    = DirectWorker String Int ([] Int)
+    | DirectCprWorker String Int ([] Int) String DirectCprReturn;
   directWorkerSymbol :: DirectWorker -> String;
-  directWorkerSymbol (DirectWorker symbol _ _) = symbol;
+  directWorkerSymbol dw = case dw of {
+    DirectWorker symbol _ _ -> symbol;
+    DirectCprWorker symbol _ _ _ _ -> symbol
+  };
   directWorkerArity :: DirectWorker -> Int;
-  directWorkerArity (DirectWorker _ arity _) = arity;
+  directWorkerArity dw = case dw of {
+    DirectWorker _ arity _ -> arity;
+    DirectCprWorker _ arity _ _ _ -> arity
+  };
   directWorkerStrictOrder :: DirectWorker -> [] Int;
-  directWorkerStrictOrder (DirectWorker _ _ order) = order;
+  directWorkerStrictOrder dw = case dw of {
+    DirectWorker _ _ order -> order;
+    DirectCprWorker _ _ order _ _ -> order
+  };
+  directWorkerCpr :: DirectWorker -> Maybe ((,) String DirectCprReturn);
+  directWorkerCpr dw = case dw of {
+    DirectWorker _ _ _ -> Nothing;
+    DirectCprWorker _ _ _ cprSym cpr -> Just ((,) cprSym cpr)
+  };
   data StaticBindings = NoStaticBindings
     | StaticBindings IntSet (IntMap String) (IntMap ((,) String Int))
       (IntMap DirectWorker) (IntMap ([] ((,) Int Int))) (IntMap String);
@@ -186,9 +217,23 @@ module Bootstrap.LLVM.Build where {
   directWorkerDeclaration :: String -> Int -> String;
   directWorkerDeclaration symbol arity =
     "declare ptr " ++ symbol ++ "(" ++ L.intercalate ", " (L.replicate arity "ptr") ++ ")";
+  directCprDeclaration :: String -> DirectCprReturn -> Int -> String;
+  directCprDeclaration symbol cpr arity =
+    "declare " ++ directCprLlvmType cpr ++ " " ++ symbol ++ "(" ++ L.intercalate ", " (L.replicate arity "ptr") ++ ")";
+  isDirectWorkerDeclaration :: String -> Bool;
+  isDirectWorkerDeclaration decl =
+    startsWith "declare ptr @mlf_crate_" decl ||
+    startsWith "declare { i64, ptr } @mlf_crate_" decl ||
+    startsWith "declare { ptr, ptr } @mlf_crate_" decl;
   recordDirectWorkerCall :: String -> Int -> Build ();
   recordDirectWorkerCall symbol arity = let {
     decl = directWorkerDeclaration symbol arity
+  } in modify (\state -> let { known = workers state } in
+    if S.member compareString decl known then state
+    else withWorkers (S.insert compareString decl known) state);
+  recordDirectCprCall :: String -> DirectCprReturn -> Int -> Build ();
+  recordDirectCprCall symbol cpr arity = let {
+    decl = directCprDeclaration symbol cpr arity
   } in modify (\state -> let { known = workers state } in
     if S.member compareString decl known then state
     else withWorkers (S.insert compareString decl known) state);
@@ -900,6 +945,8 @@ module Bootstrap.LLVM.Build where {
        });
   publicDefinitionBody :: String -> [] String -> Build () -> Build ();
   publicDefinitionBody name args body = definitionBodyWithLinkage "define " False "ptr" name args body;
+  publicDefinitionBodyTyped :: String -> String -> [] String -> Build () -> Build ();
+  publicDefinitionBodyTyped = definitionBodyWithLinkage "define " False;
   definitionBody :: String -> [] String -> Build () -> Build ();
   definitionBody name args body = definitionBodyTyped "ptr" name args body;
   definitionBodyTyped :: String -> String -> [] String -> Build () -> Build ();

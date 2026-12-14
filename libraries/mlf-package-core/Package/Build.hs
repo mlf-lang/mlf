@@ -2593,13 +2593,18 @@ directProvidersFromChoices rows =
                         else
                           if expSlot == target
                             then
-                              J.object
-                                [ ("key", J.get "key" expRow),
-                                  ("slot", J.get "slot" dw),
-                                  ("arity", J.get "arity" dw),
-                                  ("strict_order", J.get "strict_order" dw)
-                                ]
-                                : mergeWorkers restExp restDw
+                              let baseWorker =
+                                    J.object
+                                      [ ("key", J.get "key" expRow),
+                                        ("slot", J.get "slot" dw),
+                                        ("arity", J.get "arity" dw),
+                                        ("strict_order", J.get "strict_order" dw)
+                                      ]
+                                  workerObj =
+                                    if J.has "cpr_return" dw
+                                      then J.set "cpr_return" (J.get "cpr_return" dw) baseWorker
+                                      else baseWorker
+                               in workerObj : mergeWorkers restExp restDw
                             else mergeWorkers exports restDw
       provider row =
         if S.not (eligibleNative row)

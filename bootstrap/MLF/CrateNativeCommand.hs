@@ -33,6 +33,7 @@ import qualified Bootstrap.Bitstream as W
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as CrateCodegen
 import qualified Bootstrap.LLVM as LLVM
+import qualified Bootstrap.LLVM.Build as Build
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.Map as SourceMap
 import qualified Bootstrap.NativeCrate as NativeCrate
@@ -149,21 +150,47 @@ nativeContract contract =
             ("tag", J.num index),
             ("arity", J.num arity)
           ]
+      encodeCprReturn cpr = case cpr of
+        Build.DirectCprProd2 ctor ctorTag ->
+          J.object
+            [ ("kind", J.str "prod2"),
+              ("ctor", J.str ctor),
+              ("tag", J.num ctorTag)
+            ]
+        Build.DirectCprSum1 c1 t1 a1 c2 t2 a2 ->
+          J.object
+            [ ("kind", J.str "sum1"),
+              ( "ctors",
+                J.array
+                  [ J.object [("name", J.str c1), ("tag", J.num t1), ("arity", J.num a1)],
+                    J.object [("name", J.str c2), ("tag", J.num t2), ("arity", J.num a2)]
+                  ]
+              )
+            ]
+      withOptionalCpr cprOpt obj = case cprOpt of
+        Nothing -> obj
+        Just dcpr -> J.set "cpr_return" (encodeCprReturn dcpr) obj
       directWorker dw =
-        J.object
-          [ ("slot", J.num (Codegen.directExportSlot dw)),
-            ("arity", J.num (Codegen.directExportArity dw)),
-            ("strict_order", J.array (L.map J.num (Codegen.directExportStrictOrder dw)))
-          ]
-      directImport (NativeCrate.DirectImportUse crate depId slot impSlot arity order) =
-        J.object
-          [ ("crate", J.str crate),
-            ("identity", J.str depId),
-            ("slot", J.num slot),
-            ("import_slot", J.num impSlot),
-            ("arity", J.num arity),
-            ("strict_order", J.array (L.map J.num order))
-          ]
+        withOptionalCpr
+          (Codegen.directExportCpr dw)
+          ( J.object
+              [ ("slot", J.num (Codegen.directExportSlot dw)),
+                ("arity", J.num (Codegen.directExportArity dw)),
+                ("strict_order", J.array (L.map J.num (Codegen.directExportStrictOrder dw)))
+              ]
+          )
+      directImport (NativeCrate.DirectImportUse crate depId slot impSlot arity order cprOpt) =
+        withOptionalCpr
+          cprOpt
+          ( J.object
+              [ ("crate", J.str crate),
+                ("identity", J.str depId),
+                ("slot", J.num slot),
+                ("import_slot", J.num impSlot),
+                ("arity", J.num arity),
+                ("strict_order", J.array (L.map J.num order))
+              ]
+          )
       header = nativeContractHeader (NativeCrate.contractCrate contract) (NativeCrate.contractIdentity contract)
       base =
         J.set
@@ -210,6 +237,49 @@ parseStrictOrder arity value = case value of
     Right indices
   _ -> Left "invalid direct worker strict_order"
 
+parseTagNatural :: J.Json -> Either String Int
+parseTagNatural value = case value of
+  J.Number text ->
+    if stringLength text
+      > 0
+      && stringLength text
+      < 19
+      && L.all (\i -> let c = stringCodeAt text i in c >= 48 && c <= 57) (L.range 0 (stringLength text - 1))
+      then Right (readInt text)
+      else Left "invalid tag number in direct worker cpr_return"
+  _ -> Left "expected tag number in direct worker cpr_return"
+
+parseCprReturn :: J.Json -> Either String (Maybe Build.DirectCprReturn)
+parseCprReturn value = case value of
+  J.Null -> Right Nothing
+  J.Object _ -> case J.get "kind" value of
+    J.String "prod2" -> do
+      ctor <- NativeArtifact.pinText "ctor" value
+      ctorTag <- parseTagNatural (J.get "tag" value)
+      Right (Just (Build.DirectCprProd2 ctor ctorTag))
+    J.String "sum1" -> case J.get "ctors" value of
+      J.Array [row1, row2] -> do
+        c1 <- NativeArtifact.pinText "name" row1
+        t1 <- parseTagNatural (J.get "tag" row1)
+        a1 <- parseNatural (J.get "arity" row1)
+        c2 <- NativeArtifact.pinText "name" row2
+        t2 <- parseTagNatural (J.get "tag" row2)
+        a2 <- parseNatural (J.get "arity" row2)
+        L.ensure
+          ( compareString c1 c2
+              < 0
+              && t1
+              /= t2
+              && (a1 == 0 || a1 == 1)
+              && (a2 == 0 || a2 == 1)
+              && (a1 + a2 >= 1)
+          )
+          "invalid sum1 cpr_return metadata"
+        Right (Just (Build.DirectCprSum1 c1 t1 a1 c2 t2 a2))
+      _ -> Left "invalid sum1 cpr_return ctors"
+    _ -> Left "invalid direct worker cpr_return kind"
+  _ -> Left "invalid direct worker cpr_return"
+
 parseDirectProviders :: J.Json -> Either String (Map String NativeCrate.DirectProviderWorker)
 parseDirectProviders value = case value of
   J.Null -> Right SourceMap.empty
@@ -220,7 +290,8 @@ parseDirectProviders value = case value of
           arity <- parseNatural (J.get "arity" row)
           L.ensure (arity >= 1) "invalid direct worker arity"
           order <- parseStrictOrder arity (J.get "strict_order" row)
-          Right (key, NativeCrate.DirectProviderWorker crate depId slot arity order)
+          cprOpt <- parseCprReturn (J.get "cpr_return" row)
+          Right (key, NativeCrate.DirectProviderWorker crate depId slot arity order cprOpt)
         parseProvider row = do
           crate <- NativeArtifact.pinText "crate_id" row
           depId <- NativeArtifact.pinText "identity" row
@@ -243,7 +314,8 @@ parseDirectWorkers saved = case J.get "direct_workers" saved of
           arity <- parseNatural (J.get "arity" row)
           L.ensure (arity >= 1) "invalid direct worker arity"
           order <- parseStrictOrder arity (J.get "strict_order" row)
-          Right (Codegen.DirectWorkerExport slot arity order)
+          cprOpt <- parseCprReturn (J.get "cpr_return" row)
+          Right (Codegen.DirectWorkerExport slot arity order cprOpt)
       )
       rows
   _ -> Left "invalid direct_workers array"
@@ -264,7 +336,8 @@ parseDirectImports saved = case J.get "direct_imports" saved of
           order <- case J.get "strict_order" row of
             J.Null -> Right []
             other -> parseStrictOrder arity other
-          Right (NativeCrate.DirectImportUse crate depId slot impSlot arity order)
+          cprOpt <- parseCprReturn (J.get "cpr_return" row)
+          Right (NativeCrate.DirectImportUse crate depId slot impSlot arity order cprOpt)
       )
       rows
   _ -> Left "invalid direct_imports array"
