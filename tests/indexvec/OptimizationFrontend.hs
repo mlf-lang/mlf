@@ -121,13 +121,11 @@ spanChecks = do
 
 oldPrefix = Parsec.pBind
   (oldSpan (Parsec.pBefore Parser.operatorReference (Parsec.pLook (Parsec.pToken ")")))) Parser.referenceAt
-oldInfix choices = Parsec.pTry $ do
-  (location, operator) <- oldSpan Parser.operatorReference
-  let leaf = Parser.referenceLeaf operator
-  if Std.elem Prim.eqString leaf choices
-    then Parsec.pPure (\a b -> T.SApp
-      (T.SApp (T.SCallSite leaf location (T.SVar (Parser.sourceOperatorName operator))) a) b)
-    else Parsec.pFail "operator at another precedence"
+oldInfix = Parsec.pChoice
+  (Parsec.pThen (Parsec.pToken ":") (Parsec.pPure (T.SInfixItem ":" True T.Nothing)))
+  (do
+    (location, operator) <- oldSpan Parser.operatorReference
+    Parsec.pPure (T.SInfixItem operator False (T.Just location)))
 
 operatorChecks :: IO ()
 operatorChecks = do
@@ -145,10 +143,10 @@ operatorChecks = do
         check ("operator prefix preserves full parse result: " ++ show (take 8 input))
           (sameResult (Parsec.pRun (attempt oldPrefix) state)
             (Parsec.pRun (attempt Parser.parenthesizedOperatorReference) state))
-      let applied parser = Parsec.pMap (\f -> f (T.SVar "left") (T.SVar "right")) parser
-      check ("infix endpoints preserve precedence failures: " ++ show (take 8 input))
-        (sameResult (Parsec.pRun (applied (oldInfix ["+","-"])) state)
-          (Parsec.pRun (applied (Parser.sharedOperatorParser ["+","-"])) state))
+      let applied parser = Parsec.pMap Parser.infixItemExpr parser
+      check ("infix endpoints preserve item spans: " ++ show (take 8 input))
+        (sameResult (Parsec.pRun (applied oldInfix) state)
+          (Parsec.pRun (applied Parser.mlfInfixItem) state))
 
   -- Independently pin the original whole-token endpoint when pSymbolPrefix
   -- splits a qualifier's dot from the final '.++' token.

@@ -396,28 +396,21 @@ module Bootstrap.Module where {
   emptyOwnFrontendTables = OwnFrontendTables M.empty M.empty M.empty M.empty M.empty M.empty;
   builtinEntityFixities :: Map Entity Fixity;
   builtinEntityFixities =
+    let {
+      entry name entityRole =
+        (,) (Entity "MLF.Primitive" name entityRole)
+          (M.findWithDefault compareString (InfixLeft 9) name Parser.sharedOperatorFixities)
+    } in
     M.fromList compareEntity
-      [ (,) (Entity "MLF.Primitive" "*" Value) (InfixLeft 7),
-        (,) (Entity "MLF.Primitive" "/" Value) (InfixLeft 7),
-        (,) (Entity "MLF.Primitive" "%" Value) (InfixLeft 7),
-        (,) (Entity "MLF.Primitive" "+" Value) (InfixLeft 6),
-        (,) (Entity "MLF.Primitive" "-" Value) (InfixLeft 6),
-        (,) (Entity "MLF.Primitive" "++" Value) (InfixRight 5),
-        (,) (Entity "MLF.Primitive" "==" (Method "Eq")) (InfixNone 4),
-        (,) (Entity "MLF.Primitive" "/=" (Method "Eq")) (InfixNone 4),
-        (,) (Entity "MLF.Primitive" "<" Value) (InfixNone 4),
-        (,) (Entity "MLF.Primitive" "<=" Value) (InfixNone 4),
-        (,) (Entity "MLF.Primitive" ">" Value) (InfixNone 4),
-        (,) (Entity "MLF.Primitive" ">=" Value) (InfixNone 4),
-        (,) (Entity "MLF.Primitive" "<$" (Method "Functor")) (InfixLeft 4),
-        (,) (Entity "MLF.Primitive" "<*>" (Method "Applicative")) (InfixLeft 4),
-        (,) (Entity "MLF.Primitive" "*>" (Method "Applicative")) (InfixLeft 4),
-        (,) (Entity "MLF.Primitive" "<*" (Method "Applicative")) (InfixLeft 4),
-        (,) (Entity "MLF.Primitive" "&&" Value) (InfixRight 3),
-        (,) (Entity "MLF.Primitive" "||" Value) (InfixRight 2),
-        (,) (Entity "MLF.Primitive" ">>=" (Method "Monad")) (InfixLeft 1),
-        (,) (Entity "MLF.Primitive" ">>" (Method "Monad")) (InfixLeft 1),
-        (,) (Entity "MLF.Primitive" "$" Value) (InfixRight 0) ];
+      [ entry "*" Value, entry "/" Value, entry "%" Value,
+        entry "+" Value, entry "-" Value, entry "++" Value,
+        entry "==" (Method "Eq"), entry "/=" (Method "Eq"),
+        entry "<" Value, entry "<=" Value, entry ">" Value, entry ">=" Value,
+        entry "<$" (Method "Functor"),
+        entry "<*>" (Method "Applicative"), entry "*>" (Method "Applicative"), entry "<*" (Method "Applicative"),
+        entry "&&" Value, entry "||" Value,
+        entry ">>=" (Method "Monad"), entry ">>" (Method "Monad"),
+        entry "$" Value ];
   emptyFrontendContext :: FrontendContext;
   emptyFrontendContext =
     FrontendContext builtinEntityFixities M.empty M.empty Set.empty M.empty M.empty M.empty M.empty M.empty;
@@ -2047,37 +2040,8 @@ module Bootstrap.Module where {
       walk local pending expr =
         let {
           sub = walk local M.empty;
-          parseInfixHead enclosing first rest =
-            case first of {
-              SUnaryNeg inner ->
-                if Parser.precedence enclosing < 6
-                then do {
-                       (,,) value _ remaining <- parseInfixHead (InfixLeft 6) inner rest;
-                       parseInfixTail enclosing (Parser.negateOperand value) (Just (InfixLeft 6)) remaining
-                     }
-                else Left "prefix minus requires parentheses after this operator";
-              _ ->
-                do {
-                  first' <- sub first;
-                  parseInfixTail enclosing first' Nothing rest
-                }
-            };
-          parseInfixTail enclosing left topFixity rest =
-            case rest of {
-              [] -> Right ((,,) left topFixity []);
-              (:) ((,) item nextHead) more ->
-                do {
-                  fixity <- lookupOpFixity env entityFixities local item;
-                  shift <- Parser.bindsToRight enclosing fixity;
-                  if shift
-                  then do {
-                         (,,) right _ after <- parseInfixHead fixity nextHead more;
-                         let { combined = SApp (SApp (Parser.infixItemExpr item) left) right };
-                         parseInfixTail enclosing combined (Just fixity) after
-                       }
-                  else Right ((,,) left topFixity rest)
-                }
-            };
+          parseInfixHead =
+            Parser.resolveInfixChainWith True (lookupOpFixity env entityFixities local) Parser.infixItemExpr sub;
           checkLeftSectionTop secFixity mTop =
             case mTop of {
               Nothing -> Right ();

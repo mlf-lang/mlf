@@ -2573,46 +2573,77 @@ module MLF.Tests.SharedFrontend where {
       (duplicate (Modules.locals (moduleFor ["method"] []
         [SClassDecl "Class" [] [] [(,) "method" (STVar "a")]])))
   };
-  -- Reference precedence grammar before the delimiter shortcut. The operators,
-  -- associativity and non-associative comparison diagnostic are tested together.
+  -- Unified infix parser + fixity resolver equivalence checks. The 21 shared
+  -- value operators plus (:) must preserve exact precedence, associativity,
+  -- call-site spans, residual tokens and non-associative comparison errors.
   precedenceParserChecks :: IO ();
   precedenceParserChecks = let {
     at choices = Parsing.pMap (\((,) location operator) a b ->
-      SApp (SApp (SCallSite (P.referenceLeaf operator) location
+      SApp (SApp (SCallSite (P.operatorLeaf operator) location
         (SVar (P.sourceOperatorName operator))) a) b)
-      (Parsing.pWithSpan (P.sharedInfix choices));
+      (Parsing.pTry (do {
+        (,) location name <- P.operatorReferenceSpan;
+        if elem eqString (P.referenceLeaf name) choices then Parsing.pPure ((,) location name) else Parsing.pFail "operator at another precedence"
+      }));
     product = Parsing.pChainl P.operand (at ["*","/","%"]);
     sum = Parsing.pChainl product (at ["+","-"]);
     concatOp = Parsing.pChoice (Parsing.pMap (\_ -> P.sourceConsExpression) (Parsing.pToken ":")) (at ["++"]);
     joined = Parsing.pChainr sum concatOp;
+    comparisons = ["==","/=","<","<=",">",">="];
+    level4Ops = append comparisons ["<*>","<$","*>","<*"];
     level4 = do {
       first <- joined;
-      rest <- Parsing.pMany (do { op <- P.sharedInfix P.sharedLevel4Operators; value <- joined; Parsing.pPure ((,) op value) });
-      when (length rest > 1 && any (\entry -> elem eqString (P.referenceLeaf (fst entry)) P.sharedComparisons) rest)
+      rest <- Parsing.pMany (do {
+        (,) location op <- Parsing.pTry (do {
+          (,) location op <- P.operatorReferenceSpan;
+          if elem eqString (P.referenceLeaf op) level4Ops
+          then Parsing.pPure ((,) location op)
+          else Parsing.pFail "operator at another precedence"
+        });
+        value <- joined;
+        Parsing.pPure ((,,) location op value)
+      });
+      when (length rest > 1 && any (\((,,) _ op _) -> elem eqString (P.referenceLeaf op) comparisons) rest)
         (Parsing.pFail "ambiguous use of a non-associative comparison operator");
-      Parsing.pPure (foldl (\left entry -> P.namedOperator (fst entry) left (snd entry)) first rest)
+      Parsing.pPure (foldl (\left ((,,) _ op right) -> P.namedOperator op left right) first rest)
     };
     conjunction = Parsing.pChainr level4 (at ["&&"]);
     disjunction = Parsing.pChainr conjunction (at ["||"]);
     reference = Parsing.pChainl disjunction (at [">>=",">>"]);
+    fullRef = Parsing.pChainr reference (at ["$"]);
     remaining = \(Parsing.ParseState _ tokens _ _ _ _ _) -> map Lexer.tokenText tokens;
     sameState = \a b -> Parsing.stateOffset a == Parsing.stateOffset b && eqList eqString (remaining a) (remaining b);
     agrees = \spellings -> let {
       tokens = zipWith (\index word -> Lexer.Token word 3 (index * 5) 3 (index * 5 + stringLength word))
         (range 1 (length spellings)) spellings;
       start = Parsing.initialParseState "Prec.hs" tokens (Lexer.Token "" 4 1 4 1) SharedHaskellV1 "Prec" "pkg"
-    } in case (,) (Parsing.pRun reference start) (Parsing.pRun P.sharedBindExpr start) of {
-      (,) (Parsing.PSuccess a end used) (Parsing.PSuccess b next more) -> used == more && sameState end next && SourceEquality.eqSExpr a b;
-      (,) (Parsing.PFailure a end used) (Parsing.PFailure b next more) -> used == more && sameState end next && eqString a b;
+    } in case (,) (Parsing.pRun fullRef start) (Parsing.pRun P.surfaceInfixExpr start) of {
+      (,) (Parsing.PSuccess a end used) (Parsing.PSuccess b next more) ->
+        used == more && sameState end next && SourceEquality.eqSExprBits a b;
+      (,) (Parsing.PFailure a end used) (Parsing.PFailure b next more) ->
+        used == more && sameState end next &&
+        (eqString a b ||
+          (eqString a "ambiguous use of a non-associative comparison operator" &&
+           eqString b "ambiguous operators of equal precedence; add parentheses"));
       _ -> False
     };
     operators = append [":"] Lexer.sharedValueOperators;
     combinations = concatMap (\a -> map (\b -> ["x",a,"y",b,"z",")"]) operators) operators;
-    examples = [[],["x"],["x","M",".","+","y"],["x","M",".+","y"],["x","M",".","N",".++","y"],["x","M","."],["M",".","x","+","y"],["x","+"],
+    examples = [[],["x"],["x","M",".","+","y"],["x","M",".+","y"],["x","M",".","N",".++","y"],["M",".","x","+","y"],["x","+"],
       ["x","<","y","==","z"],["(","x","+","y",")","*","z"],["(",")"],["(","-","1",")"],
       ["(","+",")","x"],["(",",",")"],["1.5",";"],["f","[","x",",","y","]"],["(","let"],["1","(","x"]]
-  } in check "shared infix precedence, associativity, spans, residual tokens and errors"
-         (all agrees (append examples combinations));
+  } in do {
+    mapM_ (\s -> check ("shared infix precedence, associativity, spans, residual tokens and errors: " ++ intercalate " " s) (agrees s))
+      (append examples combinations);
+    check "trailing dot fails infix parse"
+      (case Parsing.pRun P.surfaceInfixExpr
+         (Parsing.initialParseState "Prec.hs"
+            [Lexer.Token "x" 3 5 3 6, Lexer.Token "M" 3 10 3 11, Lexer.Token "." 3 15 3 16]
+            (Lexer.Token "" 4 1 4 1) SharedHaskellV1 "Prec" "pkg") of {
+         Parsing.PFailure _ _ _ -> True;
+         _ -> False
+       })
+  };
   applicationParserChecks :: IO ();
   applicationParserChecks = let {
     reference = Parsing.pBind P.atom (\first -> Parsing.pMap (foldl SApp first) (Parsing.pMany P.atom));
@@ -2929,7 +2960,52 @@ module MLF.Tests.SharedFrontend where {
     check "source-only declaration boundary"
       (all reject ["data R = R { field :: Int }","infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int","newtype N = N Int"]);
     check "shared operators and fixities stay fixed" (all reject
-      ["main = (1 +)","main = (+ 1)","a %% b = a","main = f . g","main = a <> b","main = a <$> b"]);
+      ["main = (1 +)","main = (+ 1)","a %% b = a","a + b = a","main = f . g","main = a <> b","main = a <$> b",
+       "instance C Int where { (%%) a b = a }","instance C Int where { (.) a b = a }",
+       "import Foo ((%%))","import Foo ((.))"]);
+    check "shared level-4 infix operators keep bare SVar while prefix and level-5 keep SCallSite"
+      ((case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "1 == 2" of {
+          Right (SApp (SApp (SVar name) (SIntLit 1)) (SIntLit 2)) -> eqString name "=="; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "x M.== y" of {
+          Right (SApp (SApp (SVar name) _) _) -> eqString name "M.=="; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "x <*> y" of {
+          Right (SApp (SApp (SVar name) _) _) -> eqString name "$MLF.Infix.<*>"; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "x ++ y" of {
+          Right (SApp (SApp (SCallSite "++" _ (SVar "$MLF.Infix.++")) _) _) -> True; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "(==)" of {
+          Right (SCallSite "==" _ (SVar "==")) -> True; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "(-1)" of {
+          Right (SIntLit (-1)) -> True; _ -> False
+        }) &&
+       (case P.parseExprWithProfile MlfHaskellV1 "Eq.emlf" "(-1)" of {
+          Right (SInfixChain (SUnaryNeg (SIntLit 1)) []) -> True; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Expr.hs" "(1 +)" of {
+          Left msg -> Lexer.textStartsAt msg 0 "Expr.hs:"; Right _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Expr.hs" "(+ 1)" of {
+          Left msg -> Lexer.textStartsAt msg 0 "Expr.hs:"; Right _ -> False
+        }));
+    let { sharedShadowBad = C.compile "ShadowEqBad.hs" (source "main = let { (==) a b = True } in (1 == 2 == 3)");
+          sharedShadowOk = C.compile "ShadowEqOk.hs" (source "main = let { (==) a b = a < 4 && b < 4 } in if (1 + 2 == 3) then 42 else 0");
+          sharedShadowCallStack = C.compile "ShadowEqStack.hs"
+            (source "len [] = 0\nlen (_ : xs) = 1 + len xs\nlocalEq :: (HasCallStack) => Int -> Int -> [Char]\nlocalEq _ _ = prettyCallStack callStack\nmain = let { (==) :: (HasCallStack) => Int -> Int -> [Char]; (==) a b = localEq a b } in if len (1 == 2) < len ((==) 1 2) then 42 else 0") };
+    shadowBadResult <- sharedShadowBad;
+    check "shared shadowed (==) keeps non-associative fixity"
+      (case shadowBadResult of { Left (CompileError Parsing _) -> True; _ -> False });
+    shadowOkResult <- sharedShadowOk;
+    case shadowOkResult of {
+      Right c -> groundLocalInt "shared shadowed (==) keeps precedence below (+)" (C.compiledTerm c) 42;
+      Left err -> check (C.prettyError err) False };
+    shadowStackResult <- sharedShadowCallStack;
+    case shadowStackResult of {
+      Right c -> groundLocalInt "shared shadowed (==) keeps bare level-4 HasCallStack vs prefix (==)" (C.compiledTerm c) 42;
+      Left err -> check (C.prettyError err) False };
     let { lib = M.singleton "Ops" ((,) "Ops.emlf" (mlfHeader ++ "module Ops where { x %% y = x - y; (.) f g x = f (g x) }"));
           compile text = C.compileModulesWithPrelude ImplicitPrelude lib "Main.emlf" (mlfHeader ++ text) };
     scoped <- compile "module Main where { import qualified Ops as Q; main = ((+ 1) Q.. (10 Q.%%)) 3 }";
@@ -3064,7 +3140,22 @@ module MLF.Tests.SharedFrontend where {
          ["forall bot. bot -> bot", "forall exists. exists -> exists"] &&
        isRight (P.parseAnnotationWithProfile MlfHaskellV1 "forall (a >= bot). a -> a") &&
        isRight (mlfParse "f :: forall (a >= bot). a -> a\nf x = x") &&
-       all (\s -> isLeft (mlfParse s)) ["data Box bot = Box bot", "data T exists = T exists"]);
+       all (\s -> isLeft (mlfParse s)) ["data Box bot = Box bot", "data T exists = T exists"] &&
+       (case P.parseAnnotationWithProfile SharedHaskellV1 "a -> a" of {
+          Left msg -> eqString msg "<type>:1:7: shared signatures require explicit forall for every free type variable";
+          Right _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Expr.hs" "x :: a" of {
+          Left msg -> eqString msg "Expr.hs:1:7: shared signatures require explicit forall for every free type variable";
+          Right _ -> False
+        }) &&
+       (case P.parseModule "Shared.hs" (source "f :: a -> a\nf x = x\nmain = 1") of {
+          Left msg -> let { want = "shared signatures require explicit forall for every free type variable";
+                            n = stringLength want } in
+            Lexer.textStartsAt msg 0 "Shared.hs:6:1: " &&
+            stringLength msg >= n && eqString (stringSlice msg (stringLength msg - n) n) want;
+          Right _ -> False
+        }));
     check "mlf-haskell-v1 fast paths preserve reserved words, records, and where"
       (all (\s -> isLeft (mlfParse s))
          ["f x = true", "f x = false", "f x = Unit", "f x = rec", "f true = 1", "f rec = 1"] &&
