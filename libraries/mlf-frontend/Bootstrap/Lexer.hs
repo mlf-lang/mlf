@@ -1088,11 +1088,7 @@ module Bootstrap.Lexer where {
   adjacentTokens a b = tokenEndLine a == tokenLine b && tokenEndColumn a == tokenColumn b;
   scanMlfTokens file source = do {
     scanned@(Scanned tokens _) <- scanSourceTokens file source;
-    let { validate rest = case rest of {
-      [] -> Right ();
-      (:) t ts -> do { validateSurfaceToken True file t ts; validate ts }
-    } };
-    validate tokens;
+    validateSurfaceTokens True file tokens;
     Right scanned
   };
   sharedPunctuation :: [] String;
@@ -1116,10 +1112,12 @@ module Bootstrap.Lexer where {
     else if sharedIdentifierFirst first then sharedIdentifier text
     else Set.member compareString text sharedPunctuationSet || sharedQualifiedOperator text;
   validateSharedTokens :: String -> [] Token -> Either String ();
-  validateSharedTokens file tokens = case tokens of {
+  validateSharedTokens = validateSurfaceTokens False;
+  validateSurfaceTokens :: Bool -> String -> [] Token -> Either String ();
+  validateSurfaceTokens mlf file tokens = case tokens of {
     [] -> Right ();
-    (:) token rest -> case validateSharedAt file token rest of {
-      Left err -> Left err; Right _ -> validateSharedTokens file rest
+    (:) token rest -> case validateSurfaceToken mlf file token rest of {
+      Left err -> Left err; Right _ -> validateSurfaceTokens mlf file rest
     }
   };
   validateSharedAt = validateSurfaceToken False;

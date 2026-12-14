@@ -176,11 +176,15 @@ module Bootstrap.Parser where {
   -- the grammar, while complete source files always go through the prologue.
   parseExprWithProfile syntax file source = do {
     tokens <- layoutTokensWithProfile syntax False file source;
-    runParserWithProfile syntax expr file tokens
+    result <- runParserWithProfile syntax expr file tokens;
+    when (isSharedSyntax syntax) (validateSharedExpression result);
+    Right result
   };
   parseAnnotationWithProfile syntax source = do {
     tokens <- layoutTokensWithProfile syntax False "<type>" source;
-    runParserWithProfile syntax annotation "<type>" tokens
+    result <- runParserWithProfile syntax annotation "<type>" tokens;
+    when (isSharedSyntax syntax) (validateSharedAnnotation result);
+    Right result
   };
   parseLayout :: forall a. Bool -> Parser a -> String -> String -> Either String a;
   parseLayout program parser file source =
@@ -244,8 +248,12 @@ module Bootstrap.Parser where {
       });
       if isSharedSyntax syntax
       then do {
-             -- groupValues has checked names and shared annotations have empty
-             -- existential binder lists, so every dependency group is bindable.
+             -- groupValues has checked names; validate top-level signatures here
+             -- while preserving validateSharedModule's synthetic-AST tests.
+             case result of {
+               SourceModule _ _ _ _ _ _ _ values _ _ _ ->
+                 mapM_ (\((,,) _ ann _) -> case ann of { Nothing -> Right (); Just a -> validateSharedAnnotation a }) values
+             };
              validateSharedModuleSyntax result;
              Right result
            }
@@ -492,13 +500,13 @@ module Bootstrap.Parser where {
   topDeclarationWith rhs =
     pChoices
       ((:) (pMap (\((,,,) decl derived stricts recs) -> DataTop decl derived stricts recs) dataDeclaration)
-         ((:) (byMlfHaskell
+         ((:) (bySurface
                  (pMap (\((,,,) decl derived pair recs) -> NewtypeTop decl derived pair recs) newtypeDeclaration)
-                 (pFail "newtype declarations are outside shared-haskell-v1"))
+                 (pFail "newtype declarations are outside legacy-emlf-v1"))
             ((:) (pMap (\((,,) decl fs defs) -> ClassTop decl fs defs) classDeclaration)
                ((:) (pMap InstanceTop instanceDeclaration)
-                  ((:) (byMlfHaskell (pMap TypeTop typeSynonymDeclaration) (pFail "type synonyms are outside shared-haskell-v1"))
-                     ((:) (byMlfHaskell (pMap FixityTop fixityDeclaration) (pFail "fixity declarations are outside shared-haskell-v1"))
+                  ((:) (bySurface (pMap TypeTop typeSynonymDeclaration) (pFail "type synonyms are outside legacy-emlf-v1"))
+                     ((:) (bySurface (pMap FixityTop fixityDeclaration) (pFail "fixity declarations are outside legacy-emlf-v1"))
                         ((:) (pMap ValueTop (valueDeclarationWith rhs)) [])))))));
   fixityDeclaration :: Parser FixityDecl;
   fixityDeclaration =
@@ -553,7 +561,7 @@ module Bootstrap.Parser where {
     pChoice
       (pTry
          (do {
-            names <- byMlfHaskell (pSepBy1 bindingName (pToken ",")) (pMap (\n -> (:) n []) bindingName);
+            names <- bySurface (pSepBy1 bindingName (pToken ",")) (pMap (\n -> (:) n []) bindingName);
             annotationSymbol;
             ty <- annotation;
             pLook (pChoice (pToken ";") (pToken "}"));
@@ -573,8 +581,7 @@ module Bootstrap.Parser where {
     };
   equationRhs rhs = do {
     body <- pChoice (pThen (pToken "=") rhs)
-      (pBySyntax (pFail "guarded equations are outside shared-haskell-v1; use ordinary if/case")
-        (byMlfHaskell (mlfGuardedBranches "=") (guardedBranches "=")));
+      (bySurface (mlfGuardedBranches "=") (guardedBranches "="));
     equationWhere body
   };
   equationWhere body = bySurface (pOption body (do {
@@ -656,6 +663,42 @@ module Bootstrap.Parser where {
         entries;
       Right values
     };
+  groupEquationRows :: String -> [] SPattern -> Maybe SAnnotation -> SExpr -> [] Value ->
+                       Either String ((,) ((,,) String (Maybe SAnnotation) SExpr) ([] Value));
+  groupEquationRows name args resultType body rest =
+    case span
+           (\v ->
+              case v of {
+                Equation n _ _ _ -> eqString n name;
+                _ -> False
+              })
+           rest of {
+      (,) more remaining ->
+        let {
+          rows =
+            (:) ((,) args body)
+              (map
+                 (\v ->
+                    case v of {
+                      Equation _ ps _ rhs -> (,) ps rhs;
+                      _ -> (,) [] body
+                    })
+                 more)
+        } in
+        if any
+             (\v ->
+                case v of {
+                  Equation _ _ (Just _) _ -> True;
+                  _ -> False
+                })
+             more
+        then Left ("duplicate signature for " ++ name)
+        else if (not (null more) && null args)
+             then Left "multiple equations require function parameters"
+             else if any (\((,) ps _) -> (length ps /= length args)) rows
+                  then Left "function equations have different arities"
+                  else Right ((,) ((,,) name resultType (Surface.function rows)) remaining)
+    };
   collectMlfValues :: Map String SAnnotation ->
                       [] Value -> Either String ([] ((,,) String (Maybe SAnnotation) SExpr));
   collectMlfValues signatures values =
@@ -664,8 +707,8 @@ module Bootstrap.Parser where {
       (:) (Signature _ _) rest -> collectMlfValues signatures rest;
       (:) (Signatures _ _) rest -> collectMlfValues signatures rest;
       (:) (Equation name args inline body) rest ->
-        let {
-          ty =
+        do {
+          resultType <-
             case M.lookup compareString name signatures of {
               Nothing -> Right inline;
               Just signedType ->
@@ -673,49 +716,9 @@ module Bootstrap.Parser where {
                   Just _ -> Left ("duplicate signature for " ++ name);
                   Nothing -> Right (Just signedType)
                 }
-            }
-        } in
-        case ty of {
-          Left e -> Left e;
-          Right resultType ->
-            case span
-                   (\v ->
-                      case v of {
-                        Equation n _ _ _ -> eqString n name;
-                        _ -> False
-                      })
-                   rest of {
-              (,) more remaining ->
-                let {
-                  rows =
-                    (:) ((,) args body)
-                      (map
-                         (\v ->
-                            case v of {
-                              Equation _ ps _ rhs -> (,) ps rhs;
-                              _ -> (,) [] body
-                            })
-                         more)
-                } in
-                if any
-                     (\v ->
-                        case v of {
-                          Equation _ _ (Just _) _ -> True;
-                          _ -> False
-                        })
-                     more
-                then Left ("duplicate signature for " ++ name)
-                else if (not (null more) && null args)
-                     then Left "multiple equations require function parameters"
-                     else if any (\((,) ps _) -> (length ps /= length args)) rows
-                          then Left "function equations have different arities"
-                          else case collectMlfValues signatures remaining of {
-                                 Left e -> Left e;
-                                 Right suffix ->
-                                   Right
-                                     ((:) ((,,) name resultType (Surface.function rows)) suffix)
-                               }
-            }
+            };
+          (,) entry remaining <- groupEquationRows name args resultType body rest;
+          mapEither ((:) entry) (collectMlfValues signatures remaining)
         }
     };
   collectValues :: Maybe ((,) String SAnnotation) ->
@@ -735,8 +738,8 @@ module Bootstrap.Parser where {
         };
       (:) (Signatures _ _) _ -> Left "multi-name signatures are outside shared-haskell-v1";
       (:) (Equation name args inline body) rest ->
-        let {
-          ty =
+        do {
+          resultType <-
             case signature of {
               Nothing -> Right inline;
               Just ((,) signedName signedType) ->
@@ -746,49 +749,9 @@ module Bootstrap.Parser where {
                        Just _ -> Left ("duplicate signature for " ++ name);
                        Nothing -> Right (Just signedType)
                      }
-            }
-        } in
-        case ty of {
-          Left e -> Left e;
-          Right resultType ->
-            case span
-                   (\v ->
-                      case v of {
-                        Equation n _ _ _ -> eqString n name;
-                        _ -> False
-                      })
-                   rest of {
-              (,) more remaining ->
-                let {
-                  rows =
-                    (:) ((,) args body)
-                      (map
-                         (\v ->
-                            case v of {
-                              Equation _ ps _ rhs -> (,) ps rhs;
-                              _ -> (,) [] body
-                            })
-                         more)
-                } in
-                if any
-                     (\v ->
-                        case v of {
-                          Equation _ _ (Just _) _ -> True;
-                          _ -> False
-                        })
-                     more
-                then Left ("duplicate signature for " ++ name)
-                else if (not (null more) && null args)
-                     then Left "multiple equations require function parameters"
-                     else if any (\((,) ps _) -> (length ps /= length args)) rows
-                          then Left "function equations have different arities"
-                          else case collectValues Nothing remaining of {
-                                 Left e -> Left e;
-                                 Right suffix ->
-                                   Right
-                                     ((:) ((,,) name resultType (Surface.function rows)) suffix)
-                               }
-            }
+            };
+          (,) entry remaining <- groupEquationRows name args resultType body rest;
+          mapEither ((:) entry) (collectValues Nothing remaining)
         }
     };
   valueBlock :: Parser ([] ((,,) String (Maybe SAnnotation) SExpr));
@@ -873,7 +836,7 @@ module Bootstrap.Parser where {
     };
   localDeclaration =
     pChoice
-      (byMlfHaskell (pMap LocalFixity fixityDeclaration) (pFail "fixity declarations are outside shared-haskell-v1"))
+      (bySurface (pMap LocalFixity fixityDeclaration) (pFail "fixity declarations are outside legacy-emlf-v1"))
       (pChoice (pMap LocalValue valueDeclaration) (do {
         pattern <- patternP;
         pToken "=";
@@ -981,9 +944,12 @@ module Bootstrap.Parser where {
   classMethodGroup :: Parser ([] ((,) String SType));
   classMethodGroup =
     do {
-      names <- byMlfHaskell (pSepBy1 bindingName (pToken ",")) (pMap (\n -> (:) n []) bindingName);
+      syntax <- pSourceSyntax;
+      names <- bySurface (pSepBy1 bindingName (pToken ",")) (pMap (\n -> (:) n []) bindingName);
       annotationSymbol;
       t <- typ;
+      when (isSharedSyntax syntax && length names > 1)
+        (pFail "multi-name signatures are outside shared-haskell-v1");
       if length names == Set.size (Set.fromList compareString names)
       then pPure (map (\n -> (,) n t) names)
       else pFail "duplicate class method signature"
@@ -1011,7 +977,7 @@ module Bootstrap.Parser where {
       items <-
         pBraces
           (pSepEndBy
-             (byMlfHaskell
+             (bySurface
                 (pChoices
                    ((:) (pMap ClassFixityItem fixityDeclaration)
                       ((:) (pTry (pMap ClassSigItem classMethodGroup))
@@ -1067,7 +1033,7 @@ module Bootstrap.Parser where {
       declarations <-
         pBraces
           (pSepEndBy
-             (byMlfHaskell
+             (bySurface
                 (pChoice
                    (do {
                       pSatisfy (\word -> elem eqString word ["infix","infixl","infixr"]) "fixity declaration";
@@ -1120,7 +1086,9 @@ module Bootstrap.Parser where {
   -- choosing a diagnostic. Only source scanned by the module reader has
   -- fully defined token positions. Manual token streams retain that demand.
   equationExpressionWith scanned = Parser (\state -> case state of {
-    ParseState file tokens end SharedHaskellV1 owner packageName previous -> let {
+    ParseState file tokens end syntax owner packageName previous ->
+      if not (isHaskellSurfaceSyntax syntax) then pRun expr state else let {
+      words = case syntax of { MlfHaskellV1 -> mlfReservedSet; _ -> sharedReservedSet };
       appendAtom prior atom = case prior of { Nothing -> atom; Just f -> SApp f atom };
       -- Several nested applications can end at consecutive closing tokens.
       -- Collapse these frames directly, retaining the first following token.
@@ -1150,7 +1118,7 @@ module Bootstrap.Parser where {
               then SCallSite name (SourceSpan packageName owner file sl sc el ec) leaf else leaf)
           } in case M.lookup compareString name known of {
             Just leaf -> reference known leaf;
-            Nothing -> if sharedIdentifier name && not (Set.member compareString name sharedReservedSet) then let {
+            Nothing -> if sharedIdentifier name && not (Set.member compareString name words) then let {
               leaf = if lower then SVar name else SConstructor (sharedSourceName name);
               next = if M.size known < 64 then M.insert compareString name leaf known else known
             } in reference next leaf else Nothing
@@ -1161,11 +1129,10 @@ module Bootstrap.Parser where {
       };
       finishAt groups current endpoint remaining = case (,) groups current of {
         (,) [] (Just body) -> Just (PSuccess body
-          (ParseState file remaining end SharedHaskellV1 owner packageName endpoint) True);
+          (ParseState file remaining end syntax owner packageName endpoint) True);
         _ -> Nothing
       }
-    } in case scan M.empty [] Nothing previous tokens of { Just result -> result; Nothing -> pRun expr state };
-    _ -> pRun expr state
+    } in case scan M.empty [] Nothing previous tokens of { Just result -> result; Nothing -> pRun expr state }
   });
   expr :: Parser SExpr;
   expr = do {
@@ -1393,7 +1360,7 @@ module Bootstrap.Parser where {
       pToken "if";
       pChoice
         (pBySyntax (pFail "shared guard-if syntax is not supported")
-           (pBind (pBraces (byMlfHaskell
+           (pBind (pBraces (bySurface
              (pMany (pBefore (guardBranch "->") (pOptional (pToken ";"))))
              (pSepEndBy (guardBranch "->") (pToken ";"))))
               (\rows -> pEither (guarded rows))))
@@ -1506,7 +1473,7 @@ module Bootstrap.Parser where {
     do {
       pattern <- patternP;
       let { plain = pThen (pToken "->") expr };
-      value <- byMlfHaskell (pChoice plain (mlfGuardedBranches "->")) plain;
+      value <- bySurface (pChoice plain (mlfGuardedBranches "->")) plain;
       pPure (SAlternative pattern value)
     };
   patternP :: Parser SPattern;
@@ -1528,7 +1495,7 @@ module Bootstrap.Parser where {
          (do {
             name <- sourceOrMetadata
               (pChoice upperReference (pTry canonicalPatternName)) upperReference;
-            byMlfHaskell (pNot pExplicitOpenBrace) (pPure ());
+            bySurface (pNot pExplicitOpenBrace) (pPure ());
             fields <- pMany patternAtom;
             sourceOrMetadata (pPure (constructorPattern (sharedSourceName name) fields)) (pPure (constructorPattern name fields))
           }))
@@ -1564,9 +1531,11 @@ module Bootstrap.Parser where {
   sharedPatternAtom = Parser (\state -> let {
     ordinary = pRun generalSharedPatternAtom state
   } in case state of {
-    ParseState file tokens@((:) (Token name _ _ _ _) rest) end SharedHaskellV1 owner pkg _ -> let {
+    ParseState file tokens@((:) (Token name _ _ _ _) rest) end syntax owner pkg _ ->
+      if not (isHaskellSurfaceSyntax syntax) then ordinary else let {
+      words = case syntax of { MlfHaskellV1 -> mlfReservedSet; _ -> sharedReservedSet };
       accept variable = PSuccess (SDefaultPattern variable)
-        (ParseState file rest end SharedHaskellV1 owner pkg tokens) True;
+        (ParseState file rest end syntax owner pkg tokens) True;
       first = if stringLength name == 0 then 0 else stringCodeAt name 0;
       asPattern = case rest of {
         (:) (Token next _ _ _ _) _ -> eqString next "@";
@@ -1574,15 +1543,15 @@ module Bootstrap.Parser where {
       }
     } in if eqString name "_" then accept Nothing
       else if first >= 97 && first <= 122 && sharedIdentifier name &&
-              not (Set.member compareString name sharedReservedSet || asPattern)
+              not (Set.member compareString name words || asPattern)
       then accept (Just name) else ordinary;
     _ -> ordinary
   });
   generalSharedPatternAtom =
     pChoice (pTry (do {
       name <- pChoice lowerIdentifier
-        (byMlfHaskell (pParens mlfOperatorName)
-          (pFail "symbolic variable patterns are outside shared-haskell-v1"));
+        (bySurface (pParens mlfOperatorName)
+          (pFail "symbolic variable patterns are outside legacy-emlf-v1"));
       pToken "@";
       pMap (SAsPattern name) sharedPatternAtom
     }))
@@ -1596,13 +1565,13 @@ module Bootstrap.Parser where {
               (pTry (pBefore
                 (pChoices
                   ((:) (pTry (pBefore negativeIntPattern (pLook (pToken ")"))))
-                     ((:) (byMlfHaskell
+                     ((:) (bySurface
                             (pTry (pBefore (pMap (\op -> SDefaultPattern (Just op)) mlfOperatorName) (pLook (pToken ")"))))
-                            (pFail "symbolic variable patterns are outside shared-haskell-v1"))
+                            (pFail "symbolic variable patterns are outside legacy-emlf-v1"))
                         ((:) (pBind (collectionItems ")" patternP)
                                (sourceTupleValue (SConstructorPattern "()" []) constructorPattern)) []))))
                 (pLook (pToken ")"))))
-              (pBySyntax (pFail "typed patterns are outside shared-haskell-v1") annotatedVariable)))
+              annotatedVariable))
          ((:)
             (pMap (foldr (\a b -> constructorPattern ":" ((:) a ((:) b [])))
                          (constructorPattern "[]" []))
@@ -1610,7 +1579,7 @@ module Bootstrap.Parser where {
             ((:) (bySurface (pMap (\b -> SConstructorPattern (sharedSourceName (if b then "True" else "False")) []) booleanLiteral) (pMap SBoolPattern booleanLiteral))
                ((:) (pMap (\text -> SOverloadedStringPattern text "$MLF.Primitive.==" "$MLF.Primitive.fromString") sourceStringLiteral)
                ((:) (bySurface (pMap SIntPattern naturalLiteral) (pMap SIntPattern (pTry integerLiteral)))
-                  ((:) (byMlfHaskell
+                  ((:) (bySurface
                           (do {
                              con <- pTry (do { c <- upperReference; pExplicitOpenBrace; pPure c });
                              fields <-
@@ -1627,7 +1596,7 @@ module Bootstrap.Parser where {
                              then pPure (SRecordPattern (sharedSourceName con) fields)
                              else pFail "duplicate field in record pattern"
                            })
-                          (pFail "record patterns are outside shared-haskell-v1"))
+                          (pFail "record patterns are outside legacy-emlf-v1"))
                      ((:) (pMap (\n -> SConstructorPattern (sharedSourceName n) []) upperReference)
                         ((:) (pMap SDefaultPattern patternField) []))))))));
   legacyPatternAtom :: Parser SPattern;
@@ -1652,9 +1621,9 @@ module Bootstrap.Parser where {
   annotatedVariable =
     pTry
       (do {
-         n <- byMlfHaskell (pChoice lowerIdentifier (pParens mlfOperatorName)) annotatedName;
+         n <- bySurface (pChoice lowerIdentifier (pParens mlfOperatorName)) annotatedName;
          let { standard = pThen (pToken "::") annotation };
-         a <- byMlfHaskell standard (pChoice standard (pThen (pToken ":") legacyAnnotation));
+         a <- bySurface standard (pChoice standard (pThen (pToken ":") legacyAnnotation));
          pLook (pToken ")");
          pPure (SAnnotatedPattern n a)
        });
@@ -1752,21 +1721,26 @@ module Bootstrap.Parser where {
            }
       else pPure base
     };
-  mlfAtom :: Parser SExpr;
-  mlfAtom =
-    do {
-      tok <- referenceToken;
-      let {
-        t = tokenText tok;
-        bareCtor =
-          stringLength t > 0 &&
-          let { c = stringCodeAt t 0 } in c >= 65 && c <= 90
-      };
-      base <- sharedAtom;
-      mlfRecordSuffixes bareCtor base
+  surfaceAtom :: Parser SExpr;
+  surfaceAtom = Parser (\state -> case pRun sharedAtom state of {
+    PSuccess base nextState used -> case nextState of {
+      ParseState _ ((:) tok _) _ syntax _ _ _ ->
+        let { t = tokenText tok } in
+        if isHaskellSurfaceSyntax syntax && stringLength t == 1 && stringCodeAt t 0 == 123 && not (isVirtualToken tok)
+        then let {
+          first = tokenText (stateToken state);
+          bareCtor = stringLength first > 0 && let { c = stringCodeAt first 0 } in c >= 65 && c <= 90
+        } in case pRun (mlfRecordSuffixes bareCtor base) nextState of {
+          PSuccess updated final more -> PSuccess updated final (used || more);
+          PFailure message end more -> PFailure message end (used || more)
+        }
+        else PSuccess base nextState used;
+      _ -> PSuccess base nextState used
     };
+    failure -> failure
+  });
   atom :: Parser SExpr;
-  atom = sourceOrMetadata (byMlfHaskell mlfAtom sharedAtom) legacyAtom;
+  atom = sourceOrMetadata surfaceAtom legacyAtom;
   sharedAtom :: Parser SExpr;
   -- An ordinary lower-case identifier can only succeed as a reference.
   -- Keep the full alternative ordering for reserved words and failed parses.
@@ -2044,18 +2018,13 @@ module Bootstrap.Parser where {
       (\s -> pEither (stringValue s));
   annotation :: Parser SAnnotation;
   annotation =
-    pBySyntax
-      (do {
-         ty <- typ;
-         pEither (validateSharedScheme ty);
-         pPure (SAnnotation [] ty)
-       })
-      legacyAnnotationParser;
-  legacyAnnotationParser :: Parser SAnnotation;
-  legacyAnnotationParser =
     do {
-      variables <- pOption [] (pThen (pToken "exists")
-        (pBefore (pSome (byMlfHaskell typeVariable identifier)) (pToken ".")));
+      syntax <- pSourceSyntax;
+      variables <-
+        if isSharedSyntax syntax
+        then pPure []
+        else pOption [] (pThen (pToken "exists")
+               (pBefore (pSome (byMlfHaskell typeVariable identifier)) (pToken ".")));
       if (length variables /= length (nubBy eqString variables))
       then pFail "duplicate existential variable"
       else pMap (SAnnotation variables) typ
@@ -2154,9 +2123,8 @@ module Bootstrap.Parser where {
             ((:) (pThen (pToken "[") (pBefore
                       (pChoice (pThen (pLook (pToken "]")) (pPure (SCon "[]" [])))
                          (pMap (\ty -> SCon "[]" ((:) ty [])) typ)) (pToken "]")))
-               ((:) (byMlfHaskell
-                      (pChoice (pThen (pToken "bot") (pPure SBottom)) (pMap STVar typeVariable))
-                      (pMap STVar lowerIdentifier))
+               ((:) (byMlfHaskell (pChoice (pThen (pToken "bot") (pPure SBottom)) (pMap STVar typeVariable))
+                       (pMap STVar typeVariable))
                   ((:) (pMap (\n -> SCon (sharedSourceName n) []) upperReference) [])))))
       legacyTypeAtom;
   legacyTypeAtom :: Parser SType;
@@ -2217,41 +2185,37 @@ module Bootstrap.Parser where {
         pSepBy1
           (do {
              n <- declarationIdentifier;
-             byMlfHaskell
-               (pChoice
-                  (do {
-                     pExplicitOpenBrace;
-                     groups <- pSepBy (recordFieldDeclGroup True) (pToken ",");
-                     pToken "}";
-                     let {
-                       entries = concat groups;
-                       fnames = map (\((,,) f _ _) -> f) entries;
-                       bits = map (\((,,) _ s _) -> s) entries;
-                       fields = map (\((,,) _ _ t) -> t) entries;
-                       strictEntry = if any (\b -> b) bits then (:) ((,) n bits) [] else [];
-                       recEntry = (:) (RecordFieldDecl name n fnames) []
-                     };
-                     if length fnames == Set.size (Set.fromList compareString fnames)
-                     then pPure ((,,) (ConstructorDecl n fields) strictEntry recEntry)
-                     else pFail ("duplicate record field in constructor " ++ n)
-                   })
-                  (do {
-                     fields <- pMany fieldWithStrict;
-                     let {
-                       bits = map fst fields;
-                       strictEntry = if any (\b -> b) bits then (:) ((,) n bits) [] else []
-                     };
-                     pPure ((,,) (ConstructorDecl n (map snd fields)) strictEntry [])
-                   }))
-               (do {
+              let {
+                positionalFields = do {
                   fields <- pMany fieldWithStrict;
                   let {
                     bits = map fst fields;
                     strictEntry = if any (\b -> b) bits then (:) ((,) n bits) [] else []
                   };
                   pPure ((,,) (ConstructorDecl n (map snd fields)) strictEntry [])
-                })
-           })
+                }
+              };
+              bySurface
+                (pChoice
+                   (do {
+                      pExplicitOpenBrace;
+                      groups <- pSepBy (recordFieldDeclGroup True) (pToken ",");
+                      pToken "}";
+                      let {
+                        entries = concat groups;
+                        fnames = map (\((,,) f _ _) -> f) entries;
+                        bits = map (\((,,) _ s _) -> s) entries;
+                        fields = map (\((,,) _ _ t) -> t) entries;
+                        strictEntry = if any (\b -> b) bits then (:) ((,) n bits) [] else [];
+                        recEntry = (:) (RecordFieldDecl name n fnames) []
+                      };
+                      if length fnames == Set.size (Set.fromList compareString fnames)
+                      then pPure ((,,) (ConstructorDecl n fields) strictEntry recEntry)
+                      else pFail ("duplicate record field in constructor " ++ n)
+                    })
+                   positionalFields)
+                positionalFields
+            })
           (pToken "|");
       let {
         constructors = map (\((,,) c _ _) -> c) constructorRows;
@@ -2259,7 +2223,7 @@ module Bootstrap.Parser where {
         recordFields = concatMap (\((,,) _ _ r) -> r) constructorRows
       };
       derivedNames <- bySurface derivingClause (pPure []);
-      sharedSyntax <- byMlfHaskell (pPure False) (pPure True);
+      sharedSyntax <- pMap isSharedSyntax pSourceSyntax;
       let {
         decl =
           if all
@@ -2312,7 +2276,7 @@ module Bootstrap.Parser where {
         (pLook (pChoices ((:) (pToken "deriving") ((:) (pToken ";") ((:) (pToken "}") [])))))
         (pFail "newtype declarations must have exactly one constructor with one field");
       derivedNames <- derivingClause;
-      sharedSyntax <- byMlfHaskell (pPure False) (pPure True);
+      sharedSyntax <- pMap isSharedSyntax pSourceSyntax;
       let {
         constructors = (:) (ConstructorDecl ctor ((:) field [])) [];
         decl =
@@ -2682,6 +2646,11 @@ module Bootstrap.Parser where {
          else referenceLeafAt name (i - 1);
   validateSharedBinding :: String -> Either String ();
   validateSharedBinding _ = Right ();
+  validateSharedAnnotation :: SAnnotation -> Either String ();
+  validateSharedAnnotation (SAnnotation variables ty) = do {
+    unless (null variables) (Left "existential annotations are outside shared-haskell-v1");
+    validateSharedScheme ty
+  };
   validateSharedScheme :: SType -> Either String ();
   validateSharedScheme ty =
     do {
@@ -2822,7 +2791,9 @@ module Bootstrap.Parser where {
   validateSharedPattern :: SPattern -> Either String ();
   validateSharedPattern pattern =
     do {
-      mapM_ validateSharedBinding (Surface.patternVariables pattern);
+      let { vars = Surface.patternVariables pattern };
+      when (any mlfValueOperator vars) (Left "symbolic variable patterns are outside shared-haskell-v1");
+      mapM_ validateSharedBinding vars;
       case pattern of {
         SStringPattern _ -> Left "string patterns are outside shared-haskell-v1";
         SAnnotatedPattern _ _ -> Left "typed patterns are outside shared-haskell-v1";
@@ -2846,6 +2817,7 @@ module Bootstrap.Parser where {
       SBindDictionaries _ _ -> Left "dictionary binders are reserved for class translation";
       SLam name annotation body ->
         do {
+          when (mlfValueOperator name) (Left "symbolic variable patterns are outside shared-haskell-v1");
           validateSharedBinding name;
           when (isJust annotation) (Left "typed lambda patterns are outside shared-haskell-v1");
           validateSharedExpression body
@@ -2861,16 +2833,14 @@ module Bootstrap.Parser where {
           validateSharedExpression a;
           validateSharedExpression b
         };
-      SAnn e (SAnnotation variables ty) ->
+      SAnn e ann ->
         do {
-          unless (null variables) (Left "existential annotations are outside shared-haskell-v1");
-          validateSharedScheme ty;
+          validateSharedAnnotation ann;
           validateSharedExpression e
         };
-      SSignature e (SAnnotation variables ty) ->
+      SSignature e ann ->
         do {
-          unless (null variables) (Left "existential annotations are outside shared-haskell-v1");
-          validateSharedScheme ty;
+          validateSharedAnnotation ann;
           validateSharedExpression e
         };
       SCase value branches ->
@@ -2920,11 +2890,7 @@ module Bootstrap.Parser where {
   validateSharedRecursiveMode mode =
     case mode of {
       InferRecursive -> Right ();
-      CheckRecursive (SAnnotation variables ty) ->
-        do {
-          unless (null variables) (Left "existential annotations are outside shared-haskell-v1");
-          validateSharedScheme ty
-        }
+      CheckRecursive ann -> validateSharedAnnotation ann
     };
   sharedDoExpr :: Parser SExpr;
   sharedDoExpr =

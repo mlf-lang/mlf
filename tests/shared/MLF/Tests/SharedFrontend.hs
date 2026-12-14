@@ -3032,7 +3032,46 @@ module MLF.Tests.SharedFrontend where {
         "main = let { ((%%), n) = (addInt, 17) } in n",
         "f ((%%)@op) = 1",
         "f (op@(%%)) = 1",
-        "f ((%%) :: Int -> Int -> Int) = 1"]);
+        "f ((%%) :: Int -> Int -> Int) = 1",
+        "f (+) = 1",
+        "main = (\\(+) -> 1) addInt",
+        "main = let { ((+), n) = (addInt, 17) } in n",
+        "f ((+)@op) = 1",
+        "f (op@(+)) = 1",
+        "main = case 1 of { (+) -> 1 }",
+        "f ((+) :: Int -> Int -> Int) = 1"]);
+    check "shared post-parse validator catches unified Haskell surface forms"
+      (all reject [
+        "data R = R {}\nmain = 1",
+        "infixl 6 +\nmain = 1",
+        "main = let { infixl 6 +; (+) x y = x } in 1",
+        "class C a where { infixl 6 +; (+) :: a -> a -> a }\nmain = 1",
+        "class C a where { m :: a -> Int }\ninstance C Int where { infixl 6 + }\nmain = 1",
+        "f :: bot -> bot\nf x = x\nmain = 1",
+        "f :: forall (a >= bot). a -> a\nf x = x\nmain = 1",
+        "main = let rec = 1 in rec",
+        "main = case 1 of { x | x == 1 -> 1; _ -> 0 }"] &&
+       all (\e -> isLeft (P.parseExprWithProfile SharedHaskellV1 "Expr.hs" e))
+         ["R { a = 1 }", "case 1 of { x | x == 1 -> 1 }", "\\(+) -> 1", "\\(x :: Int) -> x"] &&
+       all (\a -> isLeft (P.parseAnnotationWithProfile SharedHaskellV1 a))
+         ["exists a. a -> a", "forall (a >= bot). a -> a", "forall (a >= Int). a -> a",
+          "forall (a = Int). a -> a", "bot -> Int", "a -> a"] &&
+       all (\a -> isRight (P.parseAnnotationWithProfile SharedHaskellV1 a))
+         ["forall bot. bot -> bot", "forall exists. exists -> exists", "forall (a :: *). a -> a"] &&
+       all (\s -> isRight (P.parseModule "Shared.hs" (source s)))
+         ["data Box bot = Box bot\ndata T exists = T exists\nf :: forall bot. bot -> bot\nf x = x\nmain = let { rec = 1 } in if rec >= 1 then 42 else 0"] &&
+       all (\a -> isLeft (P.parseAnnotationWithProfile MlfHaskellV1 a))
+         ["forall bot. bot -> bot", "forall exists. exists -> exists"] &&
+       isRight (P.parseAnnotationWithProfile MlfHaskellV1 "forall (a >= bot). a -> a") &&
+       isRight (mlfParse "f :: forall (a >= bot). a -> a\nf x = x") &&
+       all (\s -> isLeft (mlfParse s)) ["data Box bot = Box bot", "data T exists = T exists"]);
+    check "mlf-haskell-v1 fast paths preserve reserved words, records, and where"
+      (all (\s -> isLeft (mlfParse s))
+         ["f x = true", "f x = false", "f x = Unit", "f x = rec", "f true = 1", "f rec = 1"] &&
+       all (\s -> isRight (mlfParse s))
+         ["data R = R { a :: Int }\nf x = R { a = x }",
+          "f x y = g (h x y) 42",
+          "f x = g x where { g n = n }"]);
     check "legacy syntax rejects symbolic variable patterns and unseparated guard-if"
       (all (\s -> isLeft (P.parseModule "Legacy.emlf" s)) [
         "main = if { | true -> 31 | otherwise -> 0 }",
