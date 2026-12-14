@@ -2742,12 +2742,11 @@ m2CodegenChecks = do
           check "Astra R2 P1 #1b g -> f emits musttail call ptr @mlf.worker.1170" True
             ("musttail call ptr @mlf.worker.1170(" `isInfixOf` bodyG)
 
--- M2.5a Astra P0 #1: stToIO action with local JoinPure loop/recursion must
--- NOT be routed to executeSTCore (which requires JoinST); instead @mlf.st.io.*
--- evaluates the pure expression inside the IO callback and invokes
--- @mlf_execute_st_lazy lazily on execution, preserving all 4 scenarios:
--- (1) lazy construction, (2) ignored bottom return, (3) direct recursive loop,
--- (4) stBind nesting.
+-- Wave 4B-1 unified executeSTCore: stToIO action with local JoinPure loop/recursion
+-- executes directly inside @mlf.st.io.* via executeSTVal/executeSTCoreCont (preserving
+-- JoinPure loop branches without aborting to @mlf_execute_st_lazy), while still
+-- preserving all 4 scenarios: (1) lazy construction, (2) ignored bottom return,
+-- (3) direct recursive loop, (4) stBind nesting.
 stToIOJoinPureChecks :: IO ()
 stToIOJoinPureChecks = do
   let cs = M.fromList H.v_compareString [("Unit", (0, 0))]
@@ -2772,8 +2771,8 @@ stToIOJoinPureChecks = do
             check (label ++ ": defines @mlf.st.io. callback") True (hasStToIOCallbackDef ir)
             check (label ++ ": calls @mlf_native_io_value with @mlf.st.io. callback") True (hasNativeIOCallbackCall ir)
             when expectJoinRec $ do
-              check (label ++ ": emits joinrec. pure loop branch") True (hasJoinRecBranch ir)
-              check (label ++ ": calls @mlf_execute_st_lazy(") True (hasExecuteStLazyCall ir)
+              check (label ++ ": emits joinrec. loop branch") True (hasJoinRecBranch ir)
+              check (label ++ ": eliminates @mlf_execute_st_lazy fallback in unified executeSTCore") False (hasExecuteStLazyCall ir)
         case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty prog of
           T.Left err -> fail (label ++ ": generatePreparedProgramWithStaticFamiliesFacts failed: " ++ H.unpack err)
           T.Right (_, chunks) -> do
@@ -2781,13 +2780,10 @@ stToIOJoinPureChecks = do
             check (label ++ " (prepared): defines @mlf.st.io. callback") True (hasStToIOCallbackDef ir)
             check (label ++ " (prepared): calls @mlf_native_io_value with @mlf.st.io. callback") True (hasNativeIOCallbackCall ir)
             when expectJoinRec $ do
-              check (label ++ " (prepared): emits joinrec. pure loop branch") True (hasJoinRecBranch ir)
-              check (label ++ " (prepared): calls @mlf_execute_st_lazy(") True (hasExecuteStLazyCall ir)
+              check (label ++ " (prepared): emits joinrec. loop branch") True (hasJoinRecBranch ir)
+              check (label ++ " (prepared): eliminates @mlf_execute_st_lazy fallback in unified executeSTCore") False (hasExecuteStLazyCall ir)
               -- Negative control: dropping call sites while preserving declare lines must fail the checks.
-              let noLazyCall = dropMatchingLines "call ptr @mlf_execute_st_lazy(" ir
-                  noIoCall = dropMatchingLines "call ptr @mlf_native_io_value(" ir
-              check (label ++ " (neg-ctrl): declare alone retains @mlf_execute_st_lazy") True ("declare ptr @mlf_execute_st_lazy(" `isInfixOf` noLazyCall)
-              check (label ++ " (neg-ctrl): declare alone rejected by hasExecuteStLazyCall") False (hasExecuteStLazyCall noLazyCall)
+              let noIoCall = dropMatchingLines "call ptr @mlf_native_io_value(" ir
               check (label ++ " (neg-ctrl): declare alone retains @mlf_native_io_value") True ("declare ptr @mlf_native_io_value(" `isInfixOf` noIoCall)
               check (label ++ " (neg-ctrl): declare alone rejected by hasNativeIOCallbackCall") False (hasNativeIOCallbackCall noIoCall)
       -- (1) Lazy construction: let act = stToIO (panic "never") in seq act 42
@@ -3660,8 +3656,326 @@ wave4aChecks = do
   check "Wave4A Kernel.kernels excludes putBytes a (-1) (quotInt x (-1)) first-error loop" False (S.member IR.compareXName kLoopName (K.kernels (A.collect (mkAllocOpLoop T.PPutBytes [IR.CVar kArr, intLit (-1), prim T.PQuotInt [IR.CVar kX, intLit (-1)]]))))
   check "Wave4A Kernel.kernels retains readIntArray a (quotInt x (-1)) loop" True (S.member IR.compareXName kLoopName (K.kernels (A.collect (mkAllocOpLoop T.PReadIntArray [IR.CVar kArr, prim T.PQuotInt [IR.CVar kX, intLit (-1)]]))))
 
+wave4b1DirectIOAndSTJoinChecks :: IO ()
+wave4b1DirectIOAndSTJoinChecks = do
+  let cs = M.fromList H.v_compareString [("Unit", (0, 0)), ("Pair", (1, 2))]
+      appsE = foldl appE
+      ioBind a k = appE (appE (IR.CPrim T.PIOBind) a) k
+      ioRet v = appE (IR.CPrim T.PIOReturn) v
+      stBind a k = appE (appE (IR.CPrim T.PSTBind) a) k
+      stRet v = appE (IR.CPrim T.PSTReturn) v
+      runSTApp a = appE (IR.CPrim T.PRunST) a
+      readByte arr idx = prim T.PReadByteArray [arr, idx]
+      writeByte arr idx val = prim T.PWriteByteArray [arr, idx, val]
+      readST arr idx = prim T.PReadSTArray [arr, idx]
+      writeST arr idx val = prim T.PWriteSTArray [arr, idx, val]
+      ifE c y n = prim T.PIfThenElse [c, y, n]
+      -- 1. Core.analyzeDirectIOWorkers classification checks:
+      --    (a) tail-recursive DirectIOVal (readByteArray sum loop)
+      --    (b) pure infinite loop (must NOT be classified)
+      --    (c) non-tail recursive IO (must NOT be DirectIOVal for #184 stack safety)
+      --    (d) Bitstream.packedField-style CPS DirectIOAct
+      --    (e) packedVar tail-calling packedField -> propagated DirectIOAct
+      --    (f) pure add -> NOT classified
+      --    (g) IOError branch + writeByteArray -> DirectIOAct (NOT DirectIOVal)
+      sumArr = name 4101
+      sumIdx = name 4102
+      sumAcc = name 4103
+      sumB = name 4104
+      sumBody =
+        ifE (prim T.PLtInt [IR.CVar sumIdx, intLit 0])
+          (ioRet (IR.CVar sumAcc))
+          (ioBind (readByte (IR.CVar sumArr) (IR.CVar sumIdx))
+            (lamE sumB
+              (appsE (IR.CVar (name 4100))
+                [IR.CVar sumArr, prim T.PSubInt [IR.CVar sumIdx, intLit 1],
+                 prim T.POrInt [prim T.PShiftLInt [IR.CVar sumAcc, intLit 8], IR.CVar sumB]])))
+      infX = name 4111
+      infBody = appE (IR.CVar (name 4110)) (IR.CVar infX)
+      ntN = name 4121
+      ntR = name 4122
+      ntBody =
+        ifE (prim T.PEqInt [IR.CVar ntN, intLit 0])
+          (ioRet (intLit 0))
+          (ioBind (appE (IR.CVar (name 4120)) (prim T.PSubInt [IR.CVar ntN, intLit 1]))
+            (lamE ntR (ioRet (prim T.PAddInt [IR.CVar ntR, intLit 1]))))
+      pfArr = name 4131
+      pfIdx = name 4132
+      pfW = name 4133
+      pfBits = name 4134
+      pfNext = name 4135
+      pfU1 = name 4136
+      pfU2 = name 4137
+      pfBody =
+        ifE (prim T.PLtInt [IR.CVar pfW, intLit 8])
+          (appsE (IR.CVar pfNext) [IR.CVar pfIdx, IR.CVar pfW, IR.CVar pfBits])
+          (ioBind (writeByte (IR.CVar pfArr) (IR.CVar pfIdx) (prim T.PAndInt [IR.CVar pfBits, intLit 255]))
+            (lamE pfU1
+              (ioBind (writeByte (IR.CVar pfArr) (prim T.PAddInt [IR.CVar pfIdx, intLit 1]) (intLit 0))
+                (lamE pfU2
+                  (appsE (IR.CVar (name 4130))
+                    [IR.CVar pfArr, prim T.PAddInt [IR.CVar pfIdx, intLit 2],
+                     prim T.PSubInt [IR.CVar pfW, intLit 8], prim T.PUnsignedShiftRInt [IR.CVar pfBits, intLit 8],
+                     IR.CVar pfNext])))))
+      pvArr = name 4141
+      pvIdx = name 4142
+      pvW = name 4143
+      pvBits = name 4144
+      pvNext = name 4145
+      pvBody = appsE (IR.CVar (name 4130)) [IR.CVar pvArr, IR.CVar pvIdx, IR.CVar pvW, IR.CVar pvBits, IR.CVar pvNext]
+      addA = name 4151
+      addB = name 4152
+      addBody = prim T.PAddInt [IR.CVar addA, IR.CVar addB]
+      errArr = name 4161
+      errFlag = name 4162
+      errU = name 4163
+      errBody =
+        ifE (prim T.PEqInt [IR.CVar errFlag, intLit 0])
+          (appE (IR.CPrim T.PIOError) (appE (IR.CPrim T.PUserError) (strLit "boom")))
+          (ioBind (writeByte (IR.CVar errArr) (intLit 0) (intLit 7))
+            (lamE errU (ioRet (intLit 7))))
+      classified =
+        Core.analyzeDirectIOWorkers
+          [ (4100, 3, 3, sumBody),
+            (4110, 1, 1, infBody),
+            (4120, 1, 1, ntBody),
+            (4130, 5, 5, pfBody),
+            (4140, 5, 5, pvBody),
+            (4150, 2, 2, addBody),
+            (4160, 2, 2, errBody)
+          ]
+      modeTag m = case m of
+        T.Nothing -> "none"
+        T.Just Core.DirectIOVal -> "val"
+        T.Just Core.DirectIOAct -> "act"
+      extractFn prefix txt =
+        let ls = lines txt
+            go [] = []
+            go (l:rest)
+              | prefix `isInfixOf` l = l : takeWhile (/= "}") rest
+              | otherwise = go rest
+         in unlines (go ls)
+  check "Wave 4B-1 analyzeDirectIOWorkers: tail-rec readByteArray sum -> DirectIOVal"
+    "val" (modeTag (IM.lookup 4100 classified))
+  check "Wave 4B-1 analyzeDirectIOWorkers: pure infinite loop -> excluded"
+    "none" (modeTag (IM.lookup 4110 classified))
+  check "Wave 4B-1 analyzeDirectIOWorkers: non-tail recursive IO -> excluded from DirectIOVal (#184)"
+    "none" (modeTag (IM.lookup 4120 classified))
+  check "Wave 4B-1 analyzeDirectIOWorkers: Bitstream.packedField CPS -> DirectIOAct"
+    "act" (modeTag (IM.lookup 4130 classified))
+  check "Wave 4B-1 analyzeDirectIOWorkers: packedVar -> packedField propagated DirectIOAct"
+    "act" (modeTag (IM.lookup 4140 classified))
+  check "Wave 4B-1 analyzeDirectIOWorkers: pure add -> excluded"
+    "none" (modeTag (IM.lookup 4150 classified))
+  check "Wave 4B-1 analyzeDirectIOWorkers: writeByteArray + IOError -> DirectIOAct (not Val)"
+    "act" (modeTag (IM.lookup 4160 classified))
+
+  -- 1b. Negative controls: unequal-arity mutual recursion cycle & non-direct prefix
+  let ua1Arr = name 4171; ua1I = name 4172; ua1B = name 4173
+      ua1Body =
+        ifE (prim T.PEqInt [IR.CVar ua1I, intLit 0])
+          (ioRet (intLit 0))
+          (ioBind (readByte (IR.CVar ua1Arr) (IR.CVar ua1I))
+            (lamE ua1B (appsE (IR.CVar (name 4175)) [IR.CVar ua1Arr, prim T.PSubInt [IR.CVar ua1I, intLit 1], IR.CVar ua1B])))
+      ua2Arr = name 4176; ua2I = name 4177; ua2Acc = name 4178; ua2B = name 4179
+      ua2Body =
+        ioBind (readByte (IR.CVar ua2Arr) (IR.CVar ua2I))
+          (lamE ua2B (appsE (IR.CVar (name 4170)) [IR.CVar ua2Arr, prim T.PAddInt [IR.CVar ua2Acc, IR.CVar ua2B]]))
+      ndPath = name 4181; ndArr = name 4182; ndS = name 4183
+      ndBody =
+        ioBind (appE (IR.CPrim T.PReadFile) (IR.CVar ndPath))
+          (lamE ndS (writeByte (IR.CVar ndArr) (intLit 0) (intLit 1)))
+      negClassified =
+        Core.analyzeDirectIOWorkers
+          [ (4170, 2, 2, ua1Body),
+            (4175, 3, 3, ua2Body),
+            (4180, 2, 2, ndBody)
+          ]
+  check "Wave 4B-1 unequal-arity mutual cycle 4170 excluded from DirectIOVal (#184)"
+    False (modeTag (IM.lookup 4170 negClassified) == "val")
+  check "Wave 4B-1 unequal-arity mutual cycle 4175 excluded from DirectIOVal (#184)"
+    False (modeTag (IM.lookup 4175 negClassified) == "val")
+  check "Wave 4B-1 non-direct readFile prefix blocks DirectIO classification"
+    "none" (modeTag (IM.lookup 4180 negClassified))
+
+  -- 1c. Astra P1 #2: large independent Val (N=2000) and Act (N=2000) families (strict folds)
+  let largeValWorkers =
+        [ (fromIntegral (10000 + i), 1, 1, ioRet (intLit (fromIntegral i)))
+        | i <- [1 .. 2000 :: Int]
+        ]
+      largeValClassified = Core.analyzeDirectIOWorkers largeValWorkers
+      largeActWorkers =
+        [ let a = name (fromIntegral (20000 + i * 3))
+              k = name (fromIntegral (20000 + i * 3 + 1))
+              u = name (fromIntegral (20000 + i * 3 + 2))
+           in (fromIntegral (30000 + i), 2, 2, ioBind (writeByte (IR.CVar a) (intLit 0) (intLit 1)) (lamE u (IR.CVar k)))
+        | i <- [1 .. 2000 :: Int]
+        ]
+      largeActClassified = Core.analyzeDirectIOWorkers largeActWorkers
+  check "Wave 4B-1 P1 #2 strict fold classifies 2000 independent DirectIOVal workers"
+    2000 (IM.size largeValClassified)
+  check "Wave 4B-1 P1 #2 strict fold classifies 2000 independent DirectIOAct workers"
+    2000 (IM.size largeActClassified)
+
+  -- 2. Codegen IR checks scoped strictly to target function bodies
+  let sumFn = name 4100
+      pfFn = name 4130
+      exportProg =
+        IR.CLetRec
+          [ (sumFn, IR.RepPtr, lamE sumArr (lamE sumIdx (lamE sumAcc sumBody))),
+            (pfFn, IR.RepPtr, lamE pfArr (lamE pfIdx (lamE pfW (lamE pfBits (lamE pfNext pfBody)))))
+          ]
+          (appsE (IR.CCon "Pair") [IR.CVar sumFn, IR.CVar pfFn])
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty
+         False S.empty cs M.empty exportProg of
+    T.Left err -> fail ("Wave 4B-1 DirectIO codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          val4100IR = extractFn "define private ptr @mlf.io.val.4100(" ir
+          act4130IR = extractFn "define private ptr @mlf.io.act.4130(" ir
+          valEntryIR = extractFn "define private ptr @mlf.io.val.entry." ir
+          actEntryIR = extractFn "define private ptr @mlf.io.act.entry." ir
+      check "Wave 4B-1 @mlf.io.val.4100 emits self musttail and inline load i8" True
+        (not (null val4100IR) &&
+         "musttail call ptr @mlf.io.val.4100(" `isInfixOf` val4100IR &&
+         "load i8, ptr " `isInfixOf` val4100IR)
+      check "Wave 4B-1 @mlf.io.act.4130 emits self musttail and inline store i8" True
+        (not (null act4130IR) &&
+         "musttail call ptr @mlf.io.act.4130(" `isInfixOf` act4130IR &&
+         "store i8 " `isInfixOf` act4130IR)
+      check "Wave 4B-1 boxed entries use @mlf_native_io_value / @mlf_native_io and target entries have 0 memset" True
+        ("call ptr @mlf_native_io_value(" `isInfixOf` ir &&
+         "call ptr @mlf_native_io(" `isInfixOf` ir &&
+         not (null valEntryIR) && not ("@llvm.memset" `isInfixOf` valEntryIR) &&
+         not (null actEntryIR) && not ("@llvm.memset" `isInfixOf` actEntryIR))
+
+  -- 3. Guardrail A: PIOReturn laziness in DirectIOVal (non-empty body + thunked panic vs forced control)
+  let uIgn = name 4201
+      lazyRetProg =
+        ioBind (ioRet (prim T.PPanic [strLit "unused"]))
+          (lamE uIgn (ioRet (intLit 42)))
+      uUsed = name 4202
+      forcedRetProg =
+        ioBind (ioRet (prim T.PPanic [strLit "used"]))
+          (lamE uUsed (prim T.PSeq [IR.CVar uUsed, ioRet (intLit 42)]))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty lazyRetProg of
+    T.Left err -> fail ("Wave 4B-1 Guardrail A codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          valEntryBody = extractFn "define private ptr @mlf.io.val.entry." ir
+      check "Wave 4B-1 Guardrail A emits non-empty @mlf.io.val.entry.* via NATIVE_IO_VALUE" True
+        ("call ptr @mlf_native_io_value(" `isInfixOf` ir && not (null valEntryBody))
+      check "Wave 4B-1 Guardrail A defers unused panic into a thunk and does NOT eagerly call panic" True
+        (not ("call ptr @mlf_prim1(i64 55," `isInfixOf` valEntryBody) &&
+         ("@mlf.thunk.inline" `isInfixOf` valEntryBody ||
+          "@mlf.allocate.thunk" `isInfixOf` valEntryBody ||
+          "@mlf_thunk" `isInfixOf` valEntryBody))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty forcedRetProg of
+    T.Left err -> fail ("Wave 4B-1 Guardrail A forced control codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          forcedEntryBody = extractFn "define private ptr @mlf.io.val.entry." ir
+      check "Wave 4B-1 Guardrail A forced control DOES force the bound value inside @mlf.io.val.entry.*" True
+        (not (null forcedEntryBody) &&
+         ("call ptr @mlf.force(" `isInfixOf` forcedEntryBody ||
+          "call ptr @mlf_prim1(i64 55," `isInfixOf` forcedEntryBody))
+
+  -- 3b. Astra P1 #1: unfolded long join-free ST & IO bind chains (linear, no Theta(n^2) IR.hasJoin rescan)
+  let mkUnfoldedSTChain :: Int -> IR.CoreExpr -> IR.CoreExpr
+      mkUnfoldedSTChain 0 arr = stRet (intLit 0)
+      mkUnfoldedSTChain k arr =
+        let v = name (fromIntegral (44000 + k))
+         in stBind (readST arr (intLit 0)) (lamE v (mkUnfoldedSTChain (k - 1) arr))
+      stChainArr = name 44000
+      stChainProg =
+        runSTApp
+          (stBind (prim T.PNewSTArray [intLit 4, intLit 1])
+            (lamE stChainArr (mkUnfoldedSTChain 500 (IR.CVar stChainArr))))
+      mkUnfoldedIOChain :: Int -> IR.CoreExpr -> IR.CoreExpr
+      mkUnfoldedIOChain 0 arr = ioRet (intLit 42)
+      mkUnfoldedIOChain k arr =
+        let v = name (fromIntegral (45000 + k))
+         in ioBind (readByte arr (intLit 0)) (lamE v (mkUnfoldedIOChain (k - 1) arr))
+      ioChainArr = name 45000
+      ioChainProg =
+        ioBind (appsE (IR.CPrim T.PNewByteArray) [intLit 4, intLit 1])
+          (lamE ioChainArr (mkUnfoldedIOChain 500 (IR.CVar ioChainArr)))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty False S.empty cs M.empty stChainProg of
+    T.Left err -> fail ("Wave 4B-1 P1 #1 unfolded ST bind chain failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Wave 4B-1 P1 #1 unfolded 500-step ST bind chain emits inline state.valid." True
+        ("state.valid." `isInfixOf` ir)
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty ioChainProg of
+    T.Left err -> fail ("Wave 4B-1 P1 #1 unfolded IO bind chain failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "Wave 4B-1 P1 #1 unfolded 500-step IO bind chain emits NATIVE_IO_VALUE + inline load i8" True
+        ("call ptr @mlf_native_io_value(" `isInfixOf` ir && "load i8, ptr " `isInfixOf` ir)
+
+  -- 4. Unified executeSTCore: stateWorker whose body has IR.hasJoin == True
+  --    (via a contified JoinPure loop + branching-if join.fail) alongside
+  --    PReadSTArray + PWriteSTArray of a lazy nursery Pair -> MUST NOT abort to
+  --    @mlf_execute_st_lazy, MUST emit inline state.valid and preserve @mlf.wb.slot!
+  let stFn = name 4300
+      stArr = name 4301
+      stIdx = name 4302
+      stFlag = name 4303
+      stVal = name 4304
+      stReadV = name 4309
+      stW = name 4311
+      stJoin = name 4312
+      stJoinArg = name 4313
+      stWorkerBody =
+        IR.CJoin IR.JoinPure stJoin [(IR.RepPtr, stJoinArg)]
+          (stBind (readST (IR.CVar stArr) (IR.CVar stIdx))
+            (lamE stReadV
+              (stBind (writeST (IR.CVar stArr) (IR.CVar stIdx) (appsE (IR.CCon "Pair") [IR.CVar stReadV, IR.CVar stJoinArg]))
+                (lamE stW (stRet (IR.CVar stJoinArg))))))
+          (ifE (prim T.PEqInt [IR.CVar stFlag, intLit 0])
+            (IR.CJump stJoin [prim T.PAddInt [IR.CVar stVal, intLit 1]])
+            (ifE (prim T.PEqInt [IR.CVar stFlag, intLit 1])
+              (IR.CJump stJoin [prim T.PSubInt [IR.CVar stVal, intLit 1]])
+              (stRet (intLit 1))))
+      stProg =
+        IR.CLetRec
+          [ (stFn, IR.RepPtr, lamE stArr (lamE stIdx (lamE stFlag (lamE stVal stWorkerBody)))) ]
+          (runSTApp
+            (stBind (prim T.PNewSTArray [intLit 4, intLit 0])
+              (lamE (name 4310)
+                (appsE (IR.CVar stFn) [IR.CVar (name 4310), intLit 3, intLit 0, intLit 9]))))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty stProg of
+    T.Left err -> fail ("Wave 4B-1 unified executeSTCore stateWorker codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          extractFn prefix txt =
+            let ls = lines txt
+                go [] = []
+                go (l:rest)
+                  | prefix `isInfixOf` l = l : takeWhile (/= "}") rest
+                  | otherwise = go rest
+             in unlines (go ls)
+          stWorkerIR = extractFn "define private ptr @mlf.st.worker.4300(" ir
+      check "Wave 4B-1 stateWorker with JoinPure emits @mlf.st.worker.4300" True
+        (not (null stWorkerIR))
+      check "Wave 4B-1 stateWorker with JoinPure emits inline state.valid and preserves @mlf.wb.slot" True
+        ("state.valid." `isInfixOf` stWorkerIR && "call void @mlf.wb.slot(" `isInfixOf` stWorkerIR)
+      check "Wave 4B-1 stateWorker with JoinPure retains fuel check (not aborted on IR.hasJoin)" True
+        ("icmp eq i64 %st.fuel, 0" `isInfixOf` stWorkerIR)
+      let jpDefs =
+            [ takeWhile (/= ' ') (drop 2 l)
+            | l <- lines stWorkerIR,
+              "  %jp." `isPrefixOf` l,
+              " = phi " `isInfixOf` l
+            ]
+      check "Wave 4B-1 stateWorker with parameterized JoinPure emits unique %jp. phi defs (no double-emit in exhausted branch)" True
+        (not (null jpDefs) && length jpDefs == Set.size (Set.fromList jpDefs))
+      check "Wave 4B-1 stateWorker exhausted branch delegates via @mlf.worker.4300 (single body emit)" True
+        ("call ptr @mlf.worker.4300(" `isInfixOf` stWorkerIR &&
+         "call ptr @mlf_execute_st_lazy(" `isInfixOf` stWorkerIR)
+
 run :: IO ()
-run = wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

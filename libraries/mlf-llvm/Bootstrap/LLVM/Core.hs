@@ -19,6 +19,10 @@ module Bootstrap.LLVM.Core (
   coreLintWithReps,
   isDirectIOPrimitive,
   isDirectIOAction,
+  DirectIOMode(..),
+  eqDirectIOMode,
+  isDirectIOActionWith,
+  analyzeDirectIOWorkers,
   containsDirectIOBind,
   contifyCore,
   alphaEqCore,
@@ -522,6 +526,489 @@ module Bootstrap.LLVM.Core (
       CPrim p -> isDirectIOPrimitive p 0;
       _ -> False
     };
+
+  -- Two-mode Direct-IO classification (pure CoreExpr, ZERO XType).
+  -- DirectIOVal: every returning path executes direct-IO primitives / DirectIOVal
+  --   callees and returns the resulting value a (boxed via NATIVE_IO_VALUE).
+  --   Stack-safe: no non-tail recursion cycles and all tail cycles have equal
+  --   arity (musttail O(1) stack).
+  -- DirectIOAct: executes leading direct-IO steps inline and returns the tail
+  --   IO a action (CPS next, IOError, Catch, Async, file IO) to mlf_run's
+  --   NATIVE_IO trampoline without touching the IO exception stack.
+  data DirectIOMode = DirectIOVal | DirectIOAct;
+
+  eqDirectIOMode :: DirectIOMode -> DirectIOMode -> Bool;
+  eqDirectIOMode a b =
+    case (,) a b of {
+      (,) DirectIOVal DirectIOVal -> True;
+      (,) DirectIOAct DirectIOAct -> True;
+      _ -> False
+    };
+
+  shadowIfTracked :: forall a. IntMap a -> IntSet -> XName -> IntSet;
+  shadowIfTracked tracked sh name =
+    let { nid = X.nameId name } in
+    if IM.member nid tracked then IS.insert nid sh else sh;
+
+  shadowPatIfTracked :: forall a. IntMap a -> IntSet -> Maybe XName -> XPattern -> IntSet;
+  shadowPatIfTracked tracked sh0 mb pat =
+    let {
+      sh1 = case mb of { Nothing -> sh0; Just m -> shadowIfTracked tracked sh0 m }
+    } in L.foldlStrict (shadowIfTracked tracked) sh1 (X.patternNames pat);
+
+  -- O(1)-stack iterative check whether expr is a pure Direct-IO value action
+  -- under the given DirectIO worker map (nameId -> (paramArity, mode)).
+  isDirectIOActionWith :: IntMap ((,) Int DirectIOMode) -> CoreExpr -> Bool;
+  isDirectIOActionWith ioModes root =
+    let {
+      go todo =
+        case todo of {
+          [] -> True;
+          (:) ((,,) sh joins expr) rest ->
+            case expr of {
+              CLet n _ _ body ->
+                let { sh' = shadowIfTracked ioModes sh n } in
+                seq sh' (go ((:) ((,,) sh' joins body) rest));
+              CLetRec defs body ->
+                let {
+                  sh' = L.foldlStrict (\s ((,,) n _ _) -> shadowIfTracked ioModes s n) sh defs
+                } in seq sh' (go ((:) ((,,) sh' joins body) rest));
+              CJoin kind j params rhs body ->
+                if eqJoinKind kind JoinIO || eqJoinKind kind JoinPure then
+                  let {
+                    joins' = IS.insert (X.nameId j) joins;
+                    shRhs = L.foldlStrict (\s ((,) _ p) -> shadowIfTracked ioModes s p) sh params
+                  } in seq joins' (seq shRhs
+                    (go ((:) ((,,) shRhs joins rhs) ((:) ((,,) sh joins' body) rest))))
+                else False;
+              CJoinRec kind defs body ->
+                if eqJoinKind kind JoinIO || eqJoinKind kind JoinPure then
+                  let {
+                    joins' = L.foldlStrict (\s ((,,) j _ _) -> IS.insert (X.nameId j) s) joins defs;
+                    nextTodo =
+                      L.foldlStrict
+                        (\w ((,,) _ params rhs) ->
+                           let { shRhs = L.foldlStrict (\s ((,) _ p) -> shadowIfTracked ioModes s p) sh params } in
+                           seq shRhs ((:) ((,,) shRhs joins' rhs) w))
+                        ((:) ((,,) sh joins' body) rest)
+                        defs
+                  } in seq joins' (go nextTodo)
+                else False;
+              CJump j _ ->
+                if IS.member (X.nameId j) joins then go rest else False;
+              CCase _ mb _ alts ->
+                if L.null alts then False
+                else let {
+                  nextTodo =
+                    L.foldlStrict
+                      (\w (CoreAlt pat b) ->
+                         let { sh' = shadowPatIfTracked ioModes sh mb pat } in
+                         seq sh' ((:) ((,,) sh' joins b) w))
+                      rest
+                      alts
+                } in go nextTodo;
+              CPrim p ->
+                if isDirectIOPrimitive p 0 then go rest else False;
+              CApp _ _ ->
+                case applications expr of {
+                  (,) (CPrim PIfThenElse) ((:) _ ((:) y ((:) n []))) ->
+                    go ((:) ((,,) sh joins y) ((:) ((,,) sh joins n) rest));
+                  (,) (CPrim PSeq) ((:) _ ((:) next [])) ->
+                    go ((:) ((,,) sh joins next) rest);
+                  (,) (CPrim PIOBind) ((:) act ((:) (CLam x _ next) [])) ->
+                    let { sh' = shadowIfTracked ioModes sh x } in
+                    seq sh' (go ((:) ((,,) sh IS.empty act) ((:) ((,,) sh' joins next) rest)));
+                  (,) (CPrim p) args ->
+                    if isDirectIOPrimitive p (L.length args) then go rest else False;
+                  (,) (CVar fn) args ->
+                    let { fid = X.nameId fn } in
+                    if IS.member fid sh then False
+                    else case IM.lookup fid ioModes of {
+                      Just ((,) arity DirectIOVal) ->
+                        if L.length args == arity then go rest else False;
+                      _ -> False
+                    };
+                  _ -> False
+                };
+              _ -> False
+            }
+        }
+    } in go ((:) ((,,) IS.empty IS.empty root) []);
+
+  data ValSummary = ValSummary Bool Int IntSet IntSet;
+  data ActSummary = ActSummary Bool IntSet;
+
+  -- Primitives that definitely return a non-IO pure/ST value (never IO a).
+  isNonIOPrimitive :: Primitive -> Bool;
+  isNonIOPrimitive p =
+    case p of {
+      PAddInt -> True; PSubInt -> True; PMulInt -> True; PQuotInt -> True; PRemInt -> True;
+      PEqInt -> True; PLtInt -> True; PUnsignedLtInt -> True;
+      PAndInt -> True; POrInt -> True; PXorInt -> True;
+      PShiftLInt -> True; PShiftRInt -> True; PUnsignedShiftRInt -> True;
+      PCountLeadingZerosInt -> True; PCountTrailingZerosInt -> True; PPopCountInt -> True;
+      PAddDouble -> True; PSubDouble -> True; PMulDouble -> True; PDivDouble -> True;
+      PSqrtDouble -> True; PEqDouble -> True; PLtDouble -> True;
+      PIntToDouble -> True; PFormatDouble -> True; PReadDouble -> True;
+      PDoubleToBits -> True; PDoubleFromBits -> True;
+      PShowInt -> True; PReadInt -> True; PConcatString -> True; PEqString -> True;
+      PStringLength -> True; PStringUtf8Length -> True; PStringCodeAt -> True;
+      PStringSlice -> True; PStringFromCode -> True; PCompareString -> True;
+      PConcatStringList -> True; PPackStringFields -> True;
+      PTextToChars -> True; PTextFromChars -> True; PCharCode -> True; PCharFromCode -> True;
+      PIntToInteger -> True; PIntegerToInt -> True; PAddInteger -> True; PSubInteger -> True;
+      PMulInteger -> True; PQuotInteger -> True; PRemInteger -> True; PEqInteger -> True;
+      PLtInteger -> True; PShowInteger -> True; PReadInteger -> True; PIntegerToDouble -> True;
+      PSTReturn -> True; PSTBind -> True; PNewSTArray -> True; PReadSTArray -> True;
+      PWriteSTArray -> True; PLengthSTArray -> True; PFreezeSTArray -> True;
+      PIOErrorString -> True; PEmptyCallStack -> True; PPushCallStack -> True;
+      PPrettyCallStack -> True;
+      _ -> False
+    };
+
+  -- Analyze local workers into DirectIOVal / DirectIOAct purely from CoreExpr
+  -- (zero XType, strictly O(1) compile-time stack).
+  -- Each worker tuple is (nameId, paramArity, totalArity, functionBody).
+  analyzeDirectIOWorkers :: [] ((,,,) Int Int Int CoreExpr) -> IntMap DirectIOMode;
+  analyzeDirectIOWorkers workers =
+    let {
+      localArities =
+        L.foldlStrict
+          (\m ((,,,) wid pArity tArity _) ->
+             let { next = IM.insert wid ((,) pArity tArity) m } in seq next next)
+          IM.empty
+          workers;
+      trackedIds = IM.map (\_ -> ()) localArities;
+      -- Phase 1: single O(1)-stack walk per worker to build ValSummary.
+      scanVal tArity root =
+        let {
+          go concrete tDeps ntDeps todo =
+            case todo of {
+              [] -> Just (ValSummary concrete tArity tDeps ntDeps);
+              (:) ((,,,) inTail sh joins expr) rest ->
+                case expr of {
+                  CLet n _ _ body ->
+                    let { sh' = shadowIfTracked trackedIds sh n } in
+                    seq sh' (go concrete tDeps ntDeps ((:) ((,,,) inTail sh' joins body) rest));
+                  CLetRec defs body ->
+                    let {
+                      sh' = L.foldlStrict (\s ((,,) n _ _) -> shadowIfTracked trackedIds s n) sh defs
+                    } in seq sh' (go concrete tDeps ntDeps ((:) ((,,,) inTail sh' joins body) rest));
+                  CJoin kind j params rhs body ->
+                    if eqJoinKind kind JoinIO || eqJoinKind kind JoinPure then
+                      let {
+                        joins' = IS.insert (X.nameId j) joins;
+                        shRhs = L.foldlStrict (\s ((,) _ p) -> shadowIfTracked trackedIds s p) sh params
+                      } in seq joins' (seq shRhs
+                        (go concrete tDeps ntDeps
+                          ((:) ((,,,) inTail shRhs joins rhs) ((:) ((,,,) inTail sh joins' body) rest))))
+                    else Nothing;
+                  CJoinRec kind defs body ->
+                    if eqJoinKind kind JoinIO || eqJoinKind kind JoinPure then
+                      let {
+                        joins' = L.foldlStrict (\s ((,,) j _ _) -> IS.insert (X.nameId j) s) joins defs;
+                        nextTodo =
+                          L.foldlStrict
+                            (\w ((,,) _ params rhs) ->
+                               let { shRhs = L.foldlStrict (\s ((,) _ p) -> shadowIfTracked trackedIds s p) sh params } in
+                               seq shRhs ((:) ((,,,) inTail shRhs joins' rhs) w))
+                            ((:) ((,,,) inTail sh joins' body) rest)
+                            defs
+                      } in seq joins' (go concrete tDeps ntDeps nextTodo)
+                    else Nothing;
+                  CJump j _ ->
+                    if IS.member (X.nameId j) joins then go concrete tDeps ntDeps rest else Nothing;
+                  CCase _ mb _ alts ->
+                    if L.null alts then Nothing
+                    else let {
+                      nextTodo =
+                        L.foldlStrict
+                          (\w (CoreAlt pat b) ->
+                             let { sh' = shadowPatIfTracked trackedIds sh mb pat } in
+                             seq sh' ((:) ((,,,) inTail sh' joins b) w))
+                          rest
+                          alts
+                    } in go concrete tDeps ntDeps nextTodo;
+                  CPrim p ->
+                    if isDirectIOPrimitive p 0 then go True tDeps ntDeps rest else Nothing;
+                  CApp _ _ ->
+                    case applications expr of {
+                      (,) (CPrim PIfThenElse) ((:) _ ((:) y ((:) n []))) ->
+                        go concrete tDeps ntDeps
+                          ((:) ((,,,) inTail sh joins y) ((:) ((,,,) inTail sh joins n) rest));
+                      (,) (CPrim PSeq) ((:) _ ((:) next [])) ->
+                        go concrete tDeps ntDeps ((:) ((,,,) inTail sh joins next) rest);
+                      (,) (CPrim PIOBind) ((:) act ((:) (CLam x _ next) [])) ->
+                        let { sh' = shadowIfTracked trackedIds sh x } in
+                        seq sh' (go concrete tDeps ntDeps
+                          ((:) ((,,,) False sh IS.empty act) ((:) ((,,,) inTail sh' joins next) rest)));
+                      (,) (CPrim p) args ->
+                        if isDirectIOPrimitive p (L.length args)
+                        then go True tDeps ntDeps rest
+                        else Nothing;
+                      (,) (CVar fn) args ->
+                        let { fid = X.nameId fn; nArgs = L.length args } in
+                        if IS.member fid sh then Nothing
+                        else case IM.lookup fid localArities of {
+                          Just ((,) pArity _) ->
+                            if nArgs == pArity then
+                              if inTail then
+                                let { tDeps' = IS.insert fid tDeps } in
+                                seq tDeps' (go concrete tDeps' ntDeps rest)
+                              else
+                                let { ntDeps' = IS.insert fid ntDeps } in
+                                seq ntDeps' (go concrete tDeps ntDeps' rest)
+                            else Nothing;
+                          Nothing -> Nothing
+                        };
+                      _ -> Nothing
+                    };
+                  _ -> Nothing
+                }
+            }
+        } in go False IS.empty IS.empty ((:) ((,,,) True IS.empty IS.empty root) []);
+      rawVals =
+        L.foldlStrict
+          (\m ((,,,) wid _ tArity body) ->
+             case scanVal tArity body of {
+               Nothing -> m;
+               Just summary -> let { next = IM.insert wid summary m } in seq next next
+             })
+          IM.empty
+          workers;
+      -- Closure filter: drop workers whose callees are no longer in live.
+      closeVals live =
+        let {
+          keep (ValSummary _ _ tDeps ntDeps) =
+            L.all (\d -> IM.member d live) (IS.toList tDeps) &&
+            L.all (\d -> IM.member d live) (IS.toList ntDeps);
+          next = IM.filter keep live
+        } in if IM.size next == IM.size live then live else closeVals next;
+      closedVals0 = closeVals rawVals;
+      -- Productivity filter: keep only workers that reach a concrete direct-IO primitive
+      -- (excludes pure infinite loops `loop x = loop x`).
+      prodFilter live =
+        let {
+          seedProd =
+            L.foldlStrict
+              (\s ((,) wid (ValSummary concrete _ _ _)) ->
+                 if concrete then let { next = IS.insert wid s } in seq next next else s)
+              IS.empty
+              (IM.toList live);
+          grow prod =
+            let {
+              next =
+                L.foldlStrict
+                  (\s ((,) wid (ValSummary _ _ tDeps ntDeps)) ->
+                     if IS.member wid s then s
+                     else if L.any (\d -> IS.member d s) (IS.toList tDeps) ||
+                             L.any (\d -> IS.member d s) (IS.toList ntDeps)
+                     then let { s' = IS.insert wid s } in seq s' s'
+                     else s)
+                  prod
+                  (IM.toList live)
+            } in if IS.size next == IS.size prod then prod else grow next;
+          good = grow seedProd
+        } in IM.filterWithKey (\wid _ -> IS.member wid good) live;
+      prodVals = closeVals (prodFilter closedVals0);
+      -- Stack-safety filter (#184 O(1) C stack theorem):
+      -- Drop any worker participating in a cycle with a non-tail call or unequal-arity
+      -- tail call (it will be safely handled as DirectIOAct via mlf_run continuations).
+      canReach live start target =
+        let {
+          bfs seen queue =
+            case queue of {
+              [] -> False;
+              (:) cur rest ->
+                if cur == target then True
+                else if IS.member cur seen then bfs seen rest
+                else let { seen' = IS.insert cur seen } in
+                  case IM.lookup cur live of {
+                    Nothing -> seq seen' (bfs seen' rest);
+                    Just (ValSummary _ _ tDeps ntDeps) ->
+                      let {
+                        q1 = L.foldlStrict (\q d -> (:) d q) rest (IS.toList tDeps);
+                        q2 = L.foldlStrict (\q d -> (:) d q) q1 (IS.toList ntDeps)
+                      } in seq seen' (bfs seen' q2)
+                  }
+            }
+        } in bfs IS.empty ((:) start []);
+      isStackUnsafe live wid (ValSummary _ tArity tDeps ntDeps) =
+        let {
+          badNonTail = L.any (\d -> canReach live d wid) (IS.toList ntDeps);
+          badTail =
+            L.any
+              (\d ->
+                 case IM.lookup d live of {
+                   Just (ValSummary _ dArity _ _) -> dArity /= tArity && canReach live d wid;
+                   Nothing -> False
+                 })
+              (IS.toList tDeps)
+        } in badNonTail || badTail;
+      stackSafeFilter live =
+        let {
+          next = IM.filterWithKey (\wid s -> L.not (isStackUnsafe live wid s)) live
+        } in if IM.size next == IM.size live then live
+             else stackSafeFilter (closeVals (prodFilter next));
+      liveVals = stackSafeFilter prodVals;
+      -- Local DirectIOVal map for Phase 2 (DirectIOAct).
+      localValModes =
+        IM.mapWithKey
+          (\wid _ ->
+             case IM.lookup wid localArities of {
+               Just ((,) pArity _) -> (,) pArity DirectIOVal;
+               Nothing -> (,) 0 DirectIOVal
+             })
+          liveVals;
+      -- Phase 2: single O(1)-stack walk per remaining worker for DirectIOAct.
+      scanAct root =
+        let {
+          go hasDirect actDeps todo =
+            case todo of {
+              [] -> Just (ActSummary hasDirect actDeps);
+              (:) ((,,) sh joins expr) rest ->
+                case expr of {
+                  CInt _ -> Nothing;
+                  CDouble _ -> Nothing;
+                  CBool _ -> Nothing;
+                  CString _ -> Nothing;
+                  CCon _ -> Nothing;
+                  CLam _ _ _ -> Nothing;
+                  CHole _ -> Nothing;
+                  CLet n _ _ body ->
+                    let { sh' = shadowIfTracked trackedIds sh n } in
+                    seq sh' (go hasDirect actDeps ((:) ((,,) sh' joins body) rest));
+                  CLetRec defs body ->
+                    let {
+                      sh' = L.foldlStrict (\s ((,,) n _ _) -> shadowIfTracked trackedIds s n) sh defs
+                    } in seq sh' (go hasDirect actDeps ((:) ((,,) sh' joins body) rest));
+                  CJoin kind j params rhs body ->
+                    if eqJoinKind kind JoinIO || eqJoinKind kind JoinPure then
+                      let {
+                        hasDirect' = hasDirect || eqJoinKind kind JoinIO;
+                        joins' = IS.insert (X.nameId j) joins;
+                        shRhs = L.foldlStrict (\s ((,) _ p) -> shadowIfTracked trackedIds s p) sh params
+                      } in seq hasDirect' (seq joins' (seq shRhs
+                        (go hasDirect' actDeps
+                          ((:) ((,,) shRhs joins rhs) ((:) ((,,) sh joins' body) rest)))))
+                    else Nothing;
+                  CJoinRec kind defs body ->
+                    if eqJoinKind kind JoinIO || eqJoinKind kind JoinPure then
+                      let {
+                        hasDirect' = hasDirect || eqJoinKind kind JoinIO;
+                        joins' = L.foldlStrict (\s ((,,) j _ _) -> IS.insert (X.nameId j) s) joins defs;
+                        nextTodo =
+                          L.foldlStrict
+                            (\w ((,,) _ params rhs) ->
+                               let { shRhs = L.foldlStrict (\s ((,) _ p) -> shadowIfTracked trackedIds s p) sh params } in
+                               seq shRhs ((:) ((,,) shRhs joins' rhs) w))
+                            ((:) ((,,) sh joins' body) rest)
+                            defs
+                      } in seq hasDirect' (seq joins' (go hasDirect' actDeps nextTodo))
+                    else Nothing;
+                  CJump j _ ->
+                    if IS.member (X.nameId j) joins then go hasDirect actDeps rest else Nothing;
+                  CCase _ mb _ alts ->
+                    if L.null alts then Nothing
+                    else let {
+                      nextTodo =
+                        L.foldlStrict
+                          (\w (CoreAlt pat b) ->
+                             let { sh' = shadowPatIfTracked trackedIds sh mb pat } in
+                             seq sh' ((:) ((,,) sh' joins b) w))
+                          rest
+                          alts
+                    } in go hasDirect actDeps nextTodo;
+                  CPrim p ->
+                    if isNonIOPrimitive p then Nothing
+                    else if isDirectIOPrimitive p 0 then go True actDeps rest
+                    else go hasDirect actDeps rest;
+                  CVar _ ->
+                    -- Opaque IO variable tail (e.g., passed-in IO action).
+                    go hasDirect actDeps rest;
+                  CApp _ _ ->
+                    case applications expr of {
+                      (,) (CCon _) _ -> Nothing;
+                      (,) (CInt _) _ -> Nothing;
+                      (,) (CDouble _) _ -> Nothing;
+                      (,) (CBool _) _ -> Nothing;
+                      (,) (CString _) _ -> Nothing;
+                      (,) (CPrim PIfThenElse) ((:) _ ((:) y ((:) n []))) ->
+                        go hasDirect actDeps ((:) ((,,) sh joins y) ((:) ((,,) sh joins n) rest));
+                      (,) (CPrim PSeq) ((:) _ ((:) next [])) ->
+                        go hasDirect actDeps ((:) ((,,) sh joins next) rest);
+                      (,) (CPrim PIOBind) ((:) act ((:) (CLam x _ next) [])) ->
+                        if isDirectIOActionWith localValModes act then
+                          let { sh' = shadowIfTracked trackedIds sh x } in
+                          seq sh' (go True actDeps ((:) ((,,) sh' joins next) rest))
+                        else
+                          -- Non-direct LHS blocks leading inline execution; valid IO tail
+                          -- (handed to mlf_run via emitIOBindCore), do not count as direct step.
+                          go hasDirect actDeps rest;
+                      (,) (CPrim PIOReturn) ((:) _ []) ->
+                        go hasDirect actDeps rest;
+                      (,) (CPrim p) args ->
+                        if isNonIOPrimitive p then Nothing
+                        else if isDirectIOPrimitive p (L.length args) then go True actDeps rest
+                        else go hasDirect actDeps rest;
+                      (,) (CVar fn) args ->
+                        let { fid = X.nameId fn; nArgs = L.length args } in
+                        if IS.member fid sh then go hasDirect actDeps rest
+                        else case IM.lookup fid localValModes of {
+                          Just ((,) pArity _) ->
+                            if nArgs == pArity then go True actDeps rest
+                            else go hasDirect actDeps rest;
+                          Nothing ->
+                            case IM.lookup fid localArities of {
+                              Just ((,) pArity _) ->
+                                if nArgs == pArity then
+                                  let { actDeps' = IS.insert fid actDeps } in
+                                  seq actDeps' (go hasDirect actDeps' rest)
+                                else go hasDirect actDeps rest;
+                              Nothing -> go hasDirect actDeps rest
+                            }
+                        };
+                      _ -> go hasDirect actDeps rest
+                    }
+                }
+            }
+        } in go False IS.empty ((:) ((,,) IS.empty IS.empty root) []);
+      rawActs =
+        L.foldlStrict
+          (\m ((,,,) wid _ _ body) ->
+             if IM.member wid liveVals then m
+             else case scanAct body of {
+               Nothing -> m;
+               Just summary -> let { next = IM.insert wid summary m } in seq next next
+             })
+          IM.empty
+          workers;
+      seedActs =
+        L.foldlStrict
+          (\s ((,) wid (ActSummary hasDirect _)) ->
+             if hasDirect then let { next = IS.insert wid s } in seq next next else s)
+          IS.empty
+          (IM.toList rawActs);
+      growActs live =
+        let {
+          next =
+            L.foldlStrict
+              (\s ((,) wid (ActSummary _ actDeps)) ->
+                 if IS.member wid s then s
+                 else if L.any (\d -> IS.member d s) (IS.toList actDeps)
+                 then let { s' = IS.insert wid s } in seq s' s'
+                 else s)
+              live
+              (IM.toList rawActs)
+        } in if IS.size next == IS.size live then live else growActs next;
+      liveActs = growActs seedActs;
+      valModes = IM.map (\_ -> DirectIOVal) liveVals;
+      actModes =
+        L.foldlStrict
+          (\m wid -> let { next = IM.insert wid DirectIOAct m } in seq next next)
+          IM.empty
+          (IS.toList liveActs)
+    } in IM.union valModes actModes;
 
   containsDirectIOBind :: CoreExpr -> Bool;
   containsDirectIOBind expr =

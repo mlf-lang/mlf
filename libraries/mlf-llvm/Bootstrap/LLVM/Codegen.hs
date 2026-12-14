@@ -266,8 +266,26 @@ module Bootstrap.LLVM.Codegen where {
             } in demoteMixedTailSccWW fs ks rawWwPlan;
           mergedFacts = M.unionWith compareString mergeStrictFlags
             (CF.factMap (WW.cgfConstructorFacts codegenFacts)) inferredFacts;
+          ioCandidates =
+            L.mapMaybe
+              (\((,) n f) ->
+                 if S.member O.compareName n ks then Nothing
+                 else Just ((,,,) (O.nameId n) (L.length (A.parameters f))
+                   (L.length (A.captures f) + L.length (A.parameters f)) (A.functionBody f)))
+              (M.toList fs);
+          localIoArities =
+            L.foldlStrict
+              (\m ((,,,) wid pArity _ _) -> let { next = IM.insert wid pArity m } in seq next next)
+              IM.empty
+              ioCandidates;
+          localIoModes = Core.analyzeDirectIOWorkers ioCandidates;
+          localIoWithArity =
+            IM.mapWithKey
+              (\wid mode -> (,) (IM.findWithDefault 0 wid localIoArities) mode)
+              localIoModes;
           baseScope = FunctionScope fs (A.lambdaFreeTable coreTerm) Nothing;
-          withFamiliesScope = if M.null families then baseScope else FamilyScope families baseScope;
+          withDirectIOScope = if IM.null localIoWithArity then baseScope else DirectIOScope localIoWithArity baseScope;
+          withFamiliesScope = if M.null families then withDirectIOScope else FamilyScope families withDirectIOScope;
           scope = case static' of { NoStaticBindings -> withFamiliesScope; _ -> StaticScope static' withFamiliesScope };
           output =
             Output 0 (emptyInstructions "") "entry" [] [] (ConstructorLayout cs plans)
@@ -3852,10 +3870,12 @@ module Bootstrap.LLVM.Codegen where {
         }
     };
 
-  -- Immediate ST execution with first-class JoinST / CJoinRec JoinST.
-  executeSTCoreVal :: Map XName CGBinding -> IR.CoreExpr -> Build String;
-  executeSTCoreVal scope expr =
-    if L.not (IR.hasJoin expr) then executeST "512" scope expr
+  -- Unified immediate ST execution supporting first-class JoinST / JoinPure
+  -- join points, inline state-array helpers (with conditional write barriers),
+  -- local stateWorker calls, and equal-arity musttail transfers.
+  executeSTVal :: String -> Map XName CGBinding -> IR.CoreExpr -> Build String;
+  executeSTVal fuel scope expr =
+    if L.not (IR.hasJoin expr) then executeSTDirectVal fuel Nothing scope expr
     else do {
       saved <- get;
       (,,) exitId exitLbl exitReg <- allocateJoinExit;
@@ -3866,139 +3886,408 @@ module Bootstrap.LLVM.Codegen where {
           emit ("  br label %" ++ exitLbl)
         }
       };
-      executeSTCore jumpExit scope expr;
+      executeSTCoreCont Nothing fuel Nothing jumpExit scope expr;
       modify (restoreBranchCaches saved);
       label exitLbl;
       emitJoinPhiPlaceholder exitId;
       cgPure exitReg
     };
 
-  executeSTCore :: (String -> Build ()) -> Map XName CGBinding -> IR.CoreExpr -> Build ();
-  executeSTCore cont scope expr = executeSTCoreWith False Nothing cont scope expr;
+  executeSTPrim :: Map XName CGBinding -> Primitive -> [] IR.CoreExpr -> IR.CoreExpr -> Build String;
+  executeSTPrim scope p args fallbackExpr =
+    case stateHelper p of {
+      Just ((,) symbol strict) ->
+        if L.length args == L.length strict
+        then do {
+          values <-
+            L.mapM
+              (\entry ->
+                 case entry of {
+                   (,) demanded argument ->
+                     if demanded then evaluate scope argument else thunk scope argument
+                 })
+              (L.zip strict args);
+          case p of {
+            PReadSTArray -> stateArray p values;
+            PWriteSTArray -> do {
+              skipWb <- canSkipSTWriteBarrier scope args;
+              stateArrayWithWb skipWb p values
+            };
+            PLengthSTArray -> stateArray p values;
+            _ -> call symbol (L.map pointer values)
+          }
+        }
+        else executeSTFallback scope fallbackExpr;
+      Nothing -> executeSTFallback scope fallbackExpr
+    };
 
-  executeSTCoreWith :: Bool -> Maybe A.LetDemands -> (String -> Build ()) -> Map XName CGBinding -> IR.CoreExpr -> Build ();
-  executeSTCoreWith inChain pending cont scope expr =
-    if L.not inChain && L.not (IR.hasJoin expr) then do {
-      v <- executeST "512" scope expr;
-      cont v
-    } else case expr of {
-      IR.CJoin IR.JoinST j params rhs body -> do {
-        saved <- get;
-        jLbl <- fresh "join.st.";
-        pRegs <- L.mapM (\_ -> fresh "%jp.") params;
-        let {
-          pNames = L.map L.snd params;
-          sOrder = Core.joinStrictOrder pNames rhs;
-          strictSet = IS.fromList sOrder;
-          typedParams = joinTypedParams strictSet params pRegs
+  executeSTDirectVal :: String -> Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build String;
+  executeSTDirectVal fuel demands scope expression =
+    case expression of {
+      IR.CLet n _ rhs body ->
+        case O.applications body of {
+          (,) (IR.CPrim PSTBind) [IR.CVar use, next] ->
+            if O.eqName n use && L.not (S.member O.compareName n (O.free next))
+            then executeSTDirectVal fuel Nothing scope (IR.CApp (IR.CApp (IR.CPrim PSTBind) rhs) next)
+            else executeSTDirectLet fuel demands scope n rhs body;
+          _ -> case body of {
+            IR.CVar use ->
+              if O.eqName n use then executeSTDirectVal fuel Nothing scope rhs
+              else executeSTDirectLet fuel demands scope n rhs body;
+            _ -> executeSTDirectLet fuel demands scope n rhs body
+          }
         };
-        registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
-        executeSTCoreWith False Nothing cont scope body;
-        cnt <- joinIncomingCount (O.nameId j);
-        if cnt > 0 then do {
-          modify (restoreBranchCaches saved);
-          label jLbl;
-          if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
-          let { rhsScope = bindJoinParamsTyped scope params pRegs strictSet };
-          executeSTCoreWith False Nothing cont rhsScope rhs
-        } else cgPure ()
+      IR.CLetRec bindings body -> do {
+        recursive <- recursiveBindings scope bindings body;
+        executeSTDirectVal fuel Nothing recursive body
       };
-      IR.CJoinRec IR.JoinST defs body -> do {
-        saved <- get;
-        plans <- L.mapM (\((,,) j params rhs) -> do {
-          jLbl <- fresh "joinrec.st.";
-          pRegs <- L.mapM (\_ -> fresh "%jp.") params;
-          let {
-            pNames = L.map L.snd params;
-            sOrder = Core.joinStrictOrder pNames rhs;
-            typedParams = joinTypedParams (IS.fromList sOrder) params pRegs
+      IR.CCase scrutinee mb _ alternatives ->
+        case IR.isSeqCore expression of {
+          Just ((,) first next) -> do {
+            v <- evaluate scope first;
+            scope' <- markForcedExpr first v scope;
+            executeSTDirectVal fuel Nothing scope' next
           };
-          registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
-          cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
-        }) defs;
-        executeSTCoreWith False Nothing cont scope body;
-        L.mapM_ (\((,,,,) j params rhs jLbl ((,) pRegs sOrder)) -> do {
-          modify (restoreBranchCaches saved);
-          loopLabel jLbl;
-          if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
-          let { rhsScope = bindJoinParamsTyped scope params pRegs (IS.fromList sOrder) };
-          executeSTCoreWith False Nothing cont rhsScope rhs
-        }) plans
-      };
-      IR.CJoin IR.JoinPure _ _ _ _ ->
-        failure "LLVM internal error: JoinPure inside runST context";
-      IR.CJoinRec IR.JoinPure _ _ ->
-        failure "LLVM internal error: JoinRec Pure inside runST context";
-      IR.CJoin IR.JoinIO _ _ _ _ ->
-        failure "LLVM internal error: JoinIO inside runST context";
-      IR.CJoinRec IR.JoinIO _ _ ->
-        failure "LLVM internal error: JoinRec IO inside runST context";
-      IR.CJump j args -> emitCoreJump scope j args;
-      IR.CLet n _ rhs body -> do {
+          Nothing -> evaluateCase (executeSTDirectVal fuel Nothing) scope scrutinee mb alternatives
+        };
+      _ -> do {
         fs <- gets functions;
-        if M.member O.compareName n fs
-        then executeSTCoreWith True (popPendingDemands pending) cont scope body
-        else emitDemandedLet pending fs scope n rhs body (\rest sc b -> executeSTCoreWith True rest cont sc b)
-      };
+        case O.applications expression of {
+          (,) (IR.CPrim PSTReturn) ((:) value []) -> thunk scope value;
+          (,) (IR.CPrim PSTBind) ((:) action ((:) next [])) -> do {
+            value <- executeSTDirectVal fuel Nothing scope action;
+            case next of {
+              IR.CLam n _ body ->
+                executeSTDirectVal fuel Nothing (M.insert O.compareName n (CGBinding value (stActionProducesWhnf action)) scope) body;
+              _ -> do {
+                continuation <- thunk scope next;
+                following <-
+                  callPrivateHelper "@mlf.application.inline" (args2 (pointer continuation) (pointer value));
+                call "@mlf_execute_st_lazy" (args1 (pointer following))
+              }
+            }
+          };
+          (,) (IR.CPrim PIfThenElse) ((:) condition ((:) yes ((:) no []))) -> do {
+            value <- evaluate scope condition;
+            test <- result ("icmp eq ptr " ++ (value ++ (", " ++ immediate 6)));
+            choose "ptr" test (executeSTDirectVal fuel Nothing scope yes) (executeSTDirectVal fuel Nothing scope no)
+          };
+          (,) (IR.CPrim PSeq) ((:) first ((:) next [])) -> do {
+            v <- evaluate scope first;
+            scope' <- markForcedExpr first v scope;
+            executeSTDirectVal fuel Nothing scope' next
+          };
+          (,) (IR.CVar n) args ->
+            case M.lookup O.compareName n fs of {
+              Just f ->
+                if L.length args == L.length (A.parameters f) then do {
+                  symbol <- stateWorker n f;
+                  preparedArguments <- workerArguments scope f args;
+                  let { captured = L.fst preparedArguments; values = L.snd preparedArguments };
+                  call symbol ((:) ("i64 " ++ fuel) (L.map pointer (L.append captured values)))
+                } else executeSTFallback scope expression;
+              Nothing -> executeSTFallback scope expression
+            };
+          (,) (IR.CPrim p) args -> executeSTPrim scope p args expression;
+          _ -> executeSTFallback scope expression
+        }
+      }
+    };
+
+  executeSTDirectLet :: String -> Maybe A.LetDemands -> Map XName CGBinding -> XName -> IR.CoreExpr -> IR.CoreExpr -> Build String;
+  executeSTDirectLet fuel demands scope n rhs body = do {
+    fs <- gets functions;
+    if M.member O.compareName n fs
+    then executeSTDirectVal fuel Nothing scope body
+    else emitDemandedLet demands fs scope n rhs body (executeSTDirectVal fuel)
+  };
+
+  executeSTCoreCont :: Maybe ((,) Int String) -> String -> Maybe A.LetDemands -> (String -> Build ()) ->
+    Map XName CGBinding -> IR.CoreExpr -> Build ();
+  executeSTCoreCont tailInfo fuel pending cont scope expr =
+    case expr of {
+      IR.CJoin kind j params rhs body ->
+        case kind of {
+          IR.JoinIO -> failure "LLVM internal error: JoinIO inside runST context";
+          _ -> do {
+            saved <- get;
+            jLbl <- fresh "join.st.";
+            pRegs <- L.mapM (\_ -> fresh "%jp.") params;
+            let {
+              pNames = L.map L.snd params;
+              sOrder = Core.joinStrictOrder pNames rhs;
+              strictSet = IS.fromList sOrder;
+              typedParams = joinTypedParams strictSet params pRegs
+            };
+            registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
+            executeSTCoreCont tailInfo fuel Nothing cont scope body;
+            cnt <- joinIncomingCount (O.nameId j);
+            if cnt > 0 then do {
+              modify (restoreBranchCaches saved);
+              label jLbl;
+              if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
+              let { rhsScope = bindJoinParamsTyped scope params pRegs strictSet };
+              executeSTCoreCont tailInfo fuel Nothing cont rhsScope rhs
+            } else cgPure ()
+          }
+        };
+      IR.CJoinRec kind defs body ->
+        case kind of {
+          IR.JoinIO -> failure "LLVM internal error: JoinRec IO inside runST context";
+          _ -> do {
+            saved <- get;
+            plans <- L.mapM (\((,,) j params rhs) -> do {
+              jLbl <- fresh "joinrec.st.";
+              pRegs <- L.mapM (\_ -> fresh "%jp.") params;
+              let {
+                pNames = L.map L.snd params;
+                sOrder = Core.joinStrictOrder pNames rhs;
+                typedParams = joinTypedParams (IS.fromList sOrder) params pRegs
+              };
+              registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
+              cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
+            }) defs;
+            executeSTCoreCont tailInfo fuel Nothing cont scope body;
+            L.mapM_ (\((,,,,) j params rhs jLbl ((,) pRegs sOrder)) -> do {
+              modify (restoreBranchCaches saved);
+              loopLabel jLbl;
+              if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
+              let { rhsScope = bindJoinParamsTyped scope params pRegs (IS.fromList sOrder) };
+              executeSTCoreCont tailInfo fuel Nothing cont rhsScope rhs
+            }) plans
+          }
+        };
+      IR.CJump j args -> emitCoreJump scope j args;
+      IR.CLet n _ rhs body ->
+        case O.applications body of {
+          (,) (IR.CPrim PSTBind) [IR.CVar use, next] ->
+            if O.eqName n use && L.not (S.member O.compareName n (O.free next))
+            then executeSTCoreCont tailInfo fuel Nothing cont scope
+              (IR.CApp (IR.CApp (IR.CPrim PSTBind) rhs) next)
+            else executeSTCoreLet tailInfo fuel pending cont scope n rhs body;
+          _ -> case body of {
+            IR.CVar use ->
+              if O.eqName n use then executeSTCoreCont tailInfo fuel Nothing cont scope rhs
+              else executeSTCoreLet tailInfo fuel pending cont scope n rhs body;
+            _ -> executeSTCoreLet tailInfo fuel pending cont scope n rhs body
+          }
+        };
       IR.CLetRec defs body -> do {
         recursive <- recursiveBindings scope defs body;
-        executeSTCoreWith False Nothing cont recursive body
+        executeSTCoreCont tailInfo fuel Nothing cont recursive body
       };
       IR.CCase scrut mb _ alts ->
-        if inChain && L.not (IR.hasJoin expr) then do {
-          v <- executeST "512" scope expr;
-          cont v
-        } else case IR.isSeqCore expr of {
+        case IR.isSeqCore expr of {
           Just ((,) first second) -> do {
             v <- evaluate scope first;
             scope' <- markForcedExpr first v scope;
-            executeSTCoreWith False Nothing cont scope' second
+            executeSTCoreCont tailInfo fuel Nothing cont scope' second
           };
-          Nothing -> finishCase (executeSTCoreWith False Nothing cont) scope scrut mb alts
+          Nothing -> finishCase (executeSTCoreCont tailInfo fuel Nothing cont) scope scrut mb alts
         };
-      _ ->
-        if inChain && L.not (IR.hasJoin expr) then do {
-          v <- executeST "512" scope expr;
-          cont v
-        } else case O.applications expr of {
+      _ -> do {
+        fs <- gets functions;
+        case O.applications expr of {
           (,) (IR.CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) -> do {
             v <- evaluate scope cond;
             test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
-            finishChoice test (executeSTCoreWith False Nothing cont scope yes) (executeSTCoreWith False Nothing cont scope no)
+            finishChoice test
+              (executeSTCoreCont tailInfo fuel Nothing cont scope yes)
+              (executeSTCoreCont tailInfo fuel Nothing cont scope no)
+          };
+          (,) (IR.CPrim PSeq) ((:) first ((:) next [])) -> do {
+            v <- evaluate scope first;
+            scope' <- markForcedExpr first v scope;
+            executeSTCoreCont tailInfo fuel Nothing cont scope' next
           };
           (,) (IR.CPrim PSTBind) ((:) act ((:) contExpr [])) ->
             case contExpr of {
               IR.CLam x _ next -> do {
-                v <- executeSTCoreVal scope act;
-                executeSTCoreWith False Nothing cont (M.insert O.compareName x (CGBinding v False) scope) next
+                v <- executeSTVal fuel scope act;
+                executeSTCoreCont tailInfo fuel Nothing cont
+                  (M.insert O.compareName x (CGBinding v (stActionProducesWhnf act)) scope) next
               };
               _ -> do {
-                actVal <- evaluate scope expr;
-                v <- call "@mlf_execute_st_lazy" (args1 (pointer actVal));
-                cont v
+                v <- executeSTVal fuel scope act;
+                continuation <- thunk scope contExpr;
+                following <-
+                  callPrivateHelper "@mlf.application.inline" (args2 (pointer continuation) (pointer v));
+                r <- call "@mlf_execute_st_lazy" (args1 (pointer following));
+                cont r
               }
             };
           (,) (IR.CPrim PSTReturn) ((:) val []) -> do {
             v <- thunk scope val;
             cont v
           };
+          (,) (IR.CVar n) args ->
+            case M.lookup O.compareName n fs of {
+              Just f ->
+                if L.length args == L.length (A.parameters f) then do {
+                  symbol <- stateWorker n f;
+                  preparedArguments <- workerArguments scope f args;
+                  let {
+                    captured = L.fst preparedArguments;
+                    values = L.snd preparedArguments;
+                    total = L.length captured + L.length values
+                  };
+                  case tailInfo of {
+                    Just ((,) arity tailFuel) ->
+                      if total == arity then do {
+                        value <-
+                          mustTailPointer symbol ((:) ("i64 " ++ tailFuel) (L.map pointer (L.append captured values)));
+                        emit ("  ret ptr " ++ value)
+                      } else do {
+                        value <- call symbol ((:) ("i64 " ++ fuel) (L.map pointer (L.append captured values)));
+                        cont value
+                      };
+                    Nothing -> do {
+                      value <- call symbol ((:) ("i64 " ++ fuel) (L.map pointer (L.append captured values)));
+                      cont value
+                    }
+                  }
+                } else do {
+                  v <- executeSTFallback scope expr;
+                  cont v
+                };
+              Nothing -> do {
+                v <- executeSTFallback scope expr;
+                cont v
+              }
+            };
+          (,) (IR.CPrim p) args -> do {
+            v <- executeSTPrim scope p args expr;
+            cont v
+          };
           _ -> do {
-            act <- evaluate scope expr;
-            v <- call "@mlf_execute_st_lazy" (args1 (pointer act));
+            v <- executeSTFallback scope expr;
             cont v
           }
         }
+      }
     };
 
-  -- Lower PIOBind act (\x -> next) so the continuation closure runs inside
-  -- mlf_run's IO_BIND step via executeIOActionCore (JoinIO), never under pure seq.
+  executeSTCoreLet :: Maybe ((,) Int String) -> String -> Maybe A.LetDemands -> (String -> Build ()) ->
+    Map XName CGBinding -> XName -> IR.CoreExpr -> IR.CoreExpr -> Build ();
+  executeSTCoreLet tailInfo fuel pending cont scope n rhs body = do {
+    fs <- gets functions;
+    if M.member O.compareName n fs
+    then executeSTCoreCont tailInfo fuel (popPendingDemands pending) cont scope body
+    else emitDemandedLet pending fs scope n rhs body
+      (\rest sc b -> executeSTCoreCont tailInfo fuel rest cont sc b)
+  };
+
+  -- Multi-shot-safe environment builder for NATIVE_IO / NATIVE_IO_VALUE.
+  -- Paired with readClosureEnvironment True (never clears env slots).
+  nativeIOEnv :: Map XName CGBinding -> [] XName -> Build String;
+  nativeIOEnv scope captures =
+    case captures of {
+      [] -> cgPure "null";
+      [only] -> do {
+        binding <- lookupName scope only;
+        bindingOperand binding
+      };
+      _ -> environment scope captures
+    };
+
+  -- Mode 1 Direct-IO Value worker: executes direct-IO primitives / DirectIOVal
+  -- callees directly and returns the resulting value a (PIOReturn stays lazy).
+  ioValWorker :: XName -> A.WorkerFunction -> Build String;
+  ioValWorker name f = do {
+    let {
+      symbol = "@mlf.io.val." ++ showInt (O.nameId name);
+      names = L.append (A.captures f) (A.parameters f);
+      registers = L.map (\i -> "%a" ++ showInt i) (L.range 0 (L.length names - 1))
+    };
+    seen <- gets (\state -> S.member compareString symbol (workers state));
+    if seen then cgPure ()
+    else do {
+      modify (\state -> withWorkers (S.insert compareString symbol (workers state)) state);
+      let {
+        scope =
+          M.fromList O.compareName
+            (L.zipWith
+               (\n register ->
+                  (,) n (CGWorkerArgument register (S.member O.compareName n (A.strict f))))
+               names
+               registers)
+      };
+      definitionBody symbol (L.map pointer registers)
+        (executeIOValCoreCont (Just (L.length names)) Nothing (\v -> emit ("  ret ptr " ++ v))
+           scope (A.functionBody f))
+    };
+    cgPure symbol
+  };
+
+  -- Mode 2 Direct-IO Action/CPS worker: executes leading direct-IO steps inline
+  -- (with equal-arity musttail) and returns the tail IO a action to mlf_run's
+  -- NATIVE_IO trampoline without modifying the IO exception stack.
+  ioActWorker :: XName -> A.WorkerFunction -> Build String;
+  ioActWorker name f = do {
+    let {
+      symbol = "@mlf.io.act." ++ showInt (O.nameId name);
+      names = L.append (A.captures f) (A.parameters f);
+      registers = L.map (\i -> "%a" ++ showInt i) (L.range 0 (L.length names - 1))
+    };
+    seen <- gets (\state -> S.member compareString symbol (workers state));
+    if seen then cgPure ()
+    else do {
+      modify (\state -> withWorkers (S.insert compareString symbol (workers state)) state);
+      let {
+        scope =
+          M.fromList O.compareName
+            (L.zipWith
+               (\n register ->
+                  (,) n (CGWorkerArgument register (S.member O.compareName n (A.strict f))))
+               names
+               registers)
+      };
+      definitionBody symbol (L.map pointer registers)
+        (executeIOActionCoreWith (Just (L.length names)) Nothing scope (A.functionBody f))
+    };
+    cgPure symbol
+  };
+
+  -- Lower PIOBind act (\x -> next):
+  --   1) Both act and next are DirectIOVal -> 1 NATIVE_IO_VALUE (multi-shot safe)
+  --   2) act is DirectIOVal, next is general/CPS/JoinIO -> 1 NATIVE_IO (multi-shot safe)
+  --   3) act is non-direct (e.g. readFile / catchIOError) -> IO_BIND act (\x -> executeIOActionCore next)
   emitIOBindCore :: Map XName CGBinding -> IR.CoreExpr -> XName -> IR.CoreExpr -> Build String;
   emitIOBindCore scope act x next = do {
     state <- get;
-    let { activeIds = joinTargetIds state };
-    if Core.hasJumpTo activeIds next
+    let {
+      activeIds = joinTargetIds state;
+      ioModes = directIOModes state
+    };
+    if Core.hasJumpTo activeIds act || Core.hasJumpTo activeIds next
     then failure "LLVM internal error: PIOBind continuation captures enclosing join target"
-    else do {
+    else if Core.isDirectIOActionWith ioModes act then do {
+      let {
+        freeAll = S.union O.compareName (IR.free act) (S.delete O.compareName x (IR.free next));
+        captures = S.toList (A.neededFreeExcluding (staticExcluded state) (functions state) freeAll)
+      };
+      if Core.isDirectIOActionWith ioModes next then do {
+        code <- fresh "@mlf.io.val.entry.";
+        definitionBody code (args2 "ptr %env" "ptr %arg") (do {
+          savedScope <- readClosureEnvironment True captures;
+          v <- executeIOValCoreVal savedScope act;
+          let { local = M.insert O.compareName x (CGBinding v False) savedScope };
+          executeIOValCoreCont Nothing Nothing (\r -> emit ("  ret ptr " ++ r)) local next
+        });
+        env <- nativeIOEnv scope captures;
+        call "@mlf_native_io_value" (args2 (pointer code) (pointer env))
+      } else do {
+        code <- fresh "@mlf.io.act.entry.";
+        definitionBody code (args2 "ptr %env" "ptr %arg") (do {
+          savedScope <- readClosureEnvironment True captures;
+          v <- executeIOValCoreVal savedScope act;
+          let { local = M.insert O.compareName x (CGBinding v False) savedScope };
+          executeIOActionCoreWith Nothing Nothing local next
+        });
+        env <- nativeIOEnv scope captures;
+        call "@mlf_native_io" (args2 (pointer code) (pointer env))
+      }
+    } else do {
       actVal <- thunk scope act;
       let {
         captures = S.toList (A.neededFreeExcluding (staticExcluded state) (functions state)
@@ -4008,7 +4297,7 @@ module Bootstrap.LLVM.Codegen where {
       definitionBody code (args2 "ptr %env" "ptr %arg") (do {
         savedScope <- readClosureEnvironment True captures;
         let { local = M.insert O.compareName x (CGBinding "%arg" False) savedScope };
-        executeIOActionCore local next
+        executeIOActionCoreWith Nothing Nothing local next
       });
       contClosure <-
         if L.null captures then staticClosureConstant code
@@ -4018,95 +4307,117 @@ module Bootstrap.LLVM.Codegen where {
   };
 
   executeIOActionCore :: Map XName CGBinding -> IR.CoreExpr -> Build ();
-  executeIOActionCore = executeIOActionCoreWith Nothing;
+  executeIOActionCore = executeIOActionCoreWith Nothing Nothing;
 
-  executeIOActionCoreWith :: Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build ();
-  executeIOActionCoreWith pending scope expr =
+  executeIOActionCoreWith :: Maybe Int -> Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build ();
+  executeIOActionCoreWith tailArity pending scope expr =
     case expr of {
-      IR.CJoin IR.JoinIO j params rhs body -> do {
-        saved <- get;
-        jLbl <- fresh "join.io.";
-        pRegs <- L.mapM (\_ -> fresh "%jp.") params;
-        let {
-          pNames = L.map L.snd params;
-          sOrder = Core.joinStrictOrder pNames rhs;
-          strictSet = IS.fromList sOrder;
-          typedParams = joinTypedParams strictSet params pRegs
+      IR.CJoin kind j params rhs body ->
+        case kind of {
+          IR.JoinST -> failure "LLVM internal error: JoinST inside JoinIO context";
+          _ -> do {
+            saved <- get;
+            jLbl <- fresh "join.io.";
+            pRegs <- L.mapM (\_ -> fresh "%jp.") params;
+            let {
+              pNames = L.map L.snd params;
+              sOrder = Core.joinStrictOrder pNames rhs;
+              strictSet = IS.fromList sOrder;
+              typedParams = joinTypedParams strictSet params pRegs
+            };
+            registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
+            executeIOActionCoreWith tailArity Nothing scope body;
+            cnt <- joinIncomingCount (O.nameId j);
+            if cnt > 0 then do {
+              modify (restoreBranchCaches saved);
+              label jLbl;
+              if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
+              let { rhsScope = bindJoinParamsTyped scope params pRegs strictSet };
+              executeIOActionCoreWith tailArity Nothing rhsScope rhs
+            } else cgPure ()
+          }
         };
-        registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
-        executeIOActionCoreWith Nothing scope body;
-        cnt <- joinIncomingCount (O.nameId j);
-        if cnt > 0 then do {
-          modify (restoreBranchCaches saved);
-          label jLbl;
-          if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
-          let { rhsScope = bindJoinParamsTyped scope params pRegs strictSet };
-          executeIOActionCoreWith Nothing rhsScope rhs
-        } else cgPure ()
-      };
-      IR.CJoinRec IR.JoinIO defs body -> do {
-        saved <- get;
-        plans <- L.mapM (\((,,) j params rhs) -> do {
-          jLbl <- fresh "joinrec.io.";
-          pRegs <- L.mapM (\_ -> fresh "%jp.") params;
-          let {
-            pNames = L.map L.snd params;
-            sOrder = Core.joinStrictOrder pNames rhs;
-            typedParams = joinTypedParams (IS.fromList sOrder) params pRegs
-          };
-          registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
-          cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
-        }) defs;
-        executeIOActionCoreWith Nothing scope body;
-        L.mapM_ (\((,,,,) j params rhs jLbl ((,) pRegs sOrder)) -> do {
-          modify (restoreBranchCaches saved);
-          loopLabel jLbl;
-          if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
-          let { rhsScope = bindJoinParamsTyped scope params pRegs (IS.fromList sOrder) };
-          executeIOActionCoreWith Nothing rhsScope rhs
-        }) plans
-      };
-      IR.CJoin IR.JoinPure _ _ _ _ ->
-        failure "LLVM internal error: JoinPure inside JoinIO context";
-      IR.CJoinRec IR.JoinPure _ _ ->
-        failure "LLVM internal error: JoinRec Pure inside JoinIO context";
-      IR.CJoin IR.JoinST _ _ _ _ ->
-        failure "LLVM internal error: JoinST inside JoinIO context";
-      IR.CJoinRec IR.JoinST _ _ ->
-        failure "LLVM internal error: JoinRec ST inside JoinIO context";
+      IR.CJoinRec kind defs body ->
+        case kind of {
+          IR.JoinST -> failure "LLVM internal error: JoinRec ST inside JoinIO context";
+          _ -> do {
+            saved <- get;
+            plans <- L.mapM (\((,,) j params rhs) -> do {
+              jLbl <- fresh "joinrec.io.";
+              pRegs <- L.mapM (\_ -> fresh "%jp.") params;
+              let {
+                pNames = L.map L.snd params;
+                sOrder = Core.joinStrictOrder pNames rhs;
+                typedParams = joinTypedParams (IS.fromList sOrder) params pRegs
+              };
+              registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
+              cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
+            }) defs;
+            executeIOActionCoreWith tailArity Nothing scope body;
+            L.mapM_ (\((,,,,) j params rhs jLbl ((,) pRegs sOrder)) -> do {
+              modify (restoreBranchCaches saved);
+              loopLabel jLbl;
+              if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
+              let { rhsScope = bindJoinParamsTyped scope params pRegs (IS.fromList sOrder) };
+              executeIOActionCoreWith tailArity Nothing rhsScope rhs
+            }) plans
+          }
+        };
       IR.CJump j args -> emitCoreJump scope j args;
       IR.CLet n _ rhs body -> do {
         fs <- gets functions;
         if M.member O.compareName n fs
-        then executeIOActionCoreWith (popPendingDemands pending) scope body
-        else emitDemandedLet pending fs scope n rhs body executeIOActionCoreWith
+        then executeIOActionCoreWith tailArity (popPendingDemands pending) scope body
+        else emitDemandedLet pending fs scope n rhs body (executeIOActionCoreWith tailArity)
       };
       IR.CLetRec defs body -> do {
         recursive <- recursiveBindings scope defs body;
-        executeIOActionCore recursive body
+        executeIOActionCoreWith tailArity Nothing recursive body
       };
       IR.CCase scrut mb _ alts ->
         case IR.isSeqCore expr of {
           Just ((,) first second) -> do {
             v <- evaluate scope first;
             scope' <- markForcedExpr first v scope;
-            executeIOActionCore scope' second
+            executeIOActionCoreWith tailArity Nothing scope' second
           };
-          Nothing -> finishCase executeIOActionCore scope scrut mb alts
+          Nothing -> finishCase (executeIOActionCoreWith tailArity Nothing) scope scrut mb alts
         };
-      _ ->
+      IR.CPrim p ->
+        if Core.isDirectIOPrimitive p 0 then do {
+          v <- executeIOValPrim scope p [];
+          res <- call "@mlf_prim1" (args2 (number (P.primitiveCode PIOReturn)) (pointer v));
+          emit ("  ret ptr " ++ res)
+        } else do {
+          actVal <- evaluate scope expr;
+          emit ("  ret ptr " ++ actVal)
+        };
+      _ -> do {
+        state <- get;
+        let {
+          fs = functions state;
+          ioModes = directIOModes state
+        };
         case O.applications expr of {
           (,) (IR.CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) -> do {
             v <- evaluate scope cond;
             test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
-            finishChoice test (executeIOActionCore scope yes) (executeIOActionCore scope no)
+            finishChoice test
+              (executeIOActionCoreWith tailArity Nothing scope yes)
+              (executeIOActionCoreWith tailArity Nothing scope no)
+          };
+          (,) (IR.CPrim PSeq) ((:) first ((:) next [])) -> do {
+            v <- evaluate scope first;
+            scope' <- markForcedExpr first v scope;
+            executeIOActionCoreWith tailArity Nothing scope' next
           };
           (,) (IR.CPrim PIOBind) ((:) act ((:) contExpr [])) ->
             case contExpr of {
               IR.CLam x _ next ->
-                if Core.isDirectIOAction act then do {
-                  v <- executeIOValCore scope act;
-                  executeIOActionCore (M.insert O.compareName x (CGBinding v False) scope) next
+                if Core.isDirectIOActionWith ioModes act then do {
+                  v <- executeIOValCoreVal scope act;
+                  executeIOActionCoreWith tailArity Nothing
+                    (M.insert O.compareName x (CGBinding v (ioActionProducesWhnf act)) scope) next
                 } else do {
                   actVal <- emitIOBindCore scope act x next;
                   emit ("  ret ptr " ++ actVal)
@@ -4121,11 +4432,72 @@ module Bootstrap.LLVM.Codegen where {
             res <- call "@mlf_prim1" (args2 (number (P.primitiveCode PIOReturn)) (pointer v));
             emit ("  ret ptr " ++ res)
           };
+          (,) (IR.CPrim p) args ->
+            if Core.isDirectIOPrimitive p (L.length args) then do {
+              v <- executeIOValPrim scope p args;
+              res <- call "@mlf_prim1" (args2 (number (P.primitiveCode PIOReturn)) (pointer v));
+              emit ("  ret ptr " ++ res)
+            } else do {
+              actVal <- evaluate scope expr;
+              emit ("  ret ptr " ++ actVal)
+            };
+          (,) (IR.CVar n) args ->
+            case M.lookup O.compareName n fs of {
+              Just g ->
+                if L.length args == L.length (A.parameters g) then
+                  case IM.lookup (O.nameId n) ioModes of {
+                    Just ((,) _ Core.DirectIOAct) -> do {
+                      let { total = L.length (A.captures g) + L.length args };
+                      case tailArity of {
+                        Just ar ->
+                          if ar == total then do {
+                            symbol <- ioActWorker n g;
+                            prepared <- workerArguments scope g args;
+                            let { allArgs = L.map pointer (L.append (L.fst prepared) (L.snd prepared)) };
+                            v <- mustTailPointer symbol allArgs;
+                            emit ("  ret ptr " ++ v)
+                          } else do {
+                            -- Unequal arity: return to mlf_run NATIVE_IO trampoline for O(1) stack.
+                            actVal <- evaluate scope expr;
+                            emit ("  ret ptr " ++ actVal)
+                          };
+                        Nothing -> do {
+                          symbol <- ioActWorker n g;
+                          prepared <- workerArguments scope g args;
+                          let { allArgs = L.map pointer (L.append (L.fst prepared) (L.snd prepared)) };
+                          v <- call symbol allArgs;
+                          emit ("  ret ptr " ++ v)
+                        }
+                      }
+                    };
+                    Just ((,) _ Core.DirectIOVal) -> do {
+                      symbol <- ioValWorker n g;
+                      prepared <- workerArguments scope g args;
+                      let { allArgs = L.map pointer (L.append (L.fst prepared) (L.snd prepared)) };
+                      v <- call symbol allArgs;
+                      res <- call "@mlf_prim1" (args2 (number (P.primitiveCode PIOReturn)) (pointer v));
+                      emit ("  ret ptr " ++ res)
+                    };
+                    Nothing -> do {
+                      actVal <- evaluate scope expr;
+                      emit ("  ret ptr " ++ actVal)
+                    }
+                  }
+                else do {
+                  actVal <- evaluate scope expr;
+                  emit ("  ret ptr " ++ actVal)
+                };
+              Nothing -> do {
+                actVal <- evaluate scope expr;
+                emit ("  ret ptr " ++ actVal)
+              }
+            };
           _ -> do {
             actVal <- evaluate scope expr;
             emit ("  ret ptr " ++ actVal)
           }
         }
+      }
     };
 
   executeIOArrayCore :: Map XName CGBinding -> Primitive -> [] IR.CoreExpr -> Build String;
@@ -4206,8 +4578,44 @@ module Bootstrap.LLVM.Codegen where {
     }
   };
 
+  executeIOValPrim :: Map XName CGBinding -> Primitive -> [] IR.CoreExpr -> Build String;
+  executeIOValPrim scope p args =
+    if N.arrayOperation p then executeIOArrayCore scope p args
+    else case p of {
+      PGetByteLine -> call "@mlf_get_byte_line" [];
+      PNewIntTable -> call "@mlf_new_int_table" [];
+      PNewByteArray -> do { vs <- L.mapM (thunk scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
+      PNewIntArray -> do { vs <- L.mapM (thunk scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
+      PNewDoubleArray -> do { vs <- L.mapM (thunk scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
+      PByteArrayFromString -> do { vs <- L.mapM (evaluate scope) args; call "@mlf_bytes_from_string" (L.map pointer vs) };
+      PPutBytes -> do { vs <- L.mapM (thunk scope) args; call "@mlf_put_bytes" (L.map pointer vs) };
+      PReadIntTable -> do { vs <- L.mapM (thunk scope) args; call "@mlf_read_int_table" (L.map pointer vs) };
+      PWriteIntTable -> do { vs <- L.mapM (thunk scope) args; call "@mlf_write_int_table" (L.map pointer vs) };
+      _ -> failure "LLVM unsupported direct IO primitive"
+    };
+
+  executeIOValCoreVal :: Map XName CGBinding -> IR.CoreExpr -> Build String;
+  executeIOValCoreVal scope expr =
+    if L.not (IR.hasJoin expr) then executeIOValCoreWith Nothing scope expr
+    else do {
+      saved <- get;
+      (,,) exitId exitLbl exitReg <- allocateJoinExit;
+      let {
+        jumpExit v = do {
+          predBlock <- gets block;
+          recordJoinIncoming exitId predBlock ((:) v []);
+          emit ("  br label %" ++ exitLbl)
+        }
+      };
+      executeIOValCoreCont Nothing Nothing jumpExit scope expr;
+      modify (restoreBranchCaches saved);
+      label exitLbl;
+      emitJoinPhiPlaceholder exitId;
+      cgPure exitReg
+    };
+
   executeIOValCore :: Map XName CGBinding -> IR.CoreExpr -> Build String;
-  executeIOValCore = executeIOValCoreWith Nothing;
+  executeIOValCore = executeIOValCoreVal;
 
   executeIOValCoreWith :: Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build String;
   executeIOValCoreWith pending scope expr =
@@ -4220,21 +4628,21 @@ module Bootstrap.LLVM.Codegen where {
       };
       IR.CLetRec defs body -> do {
         recursive <- recursiveBindings scope defs body;
-        executeIOValCore recursive body
+        executeIOValCoreWith Nothing recursive body
       };
       IR.CCase scrut mb _ alts ->
         case IR.isSeqCore expr of {
           Just ((,) first second) -> do {
             v <- evaluate scope first;
             scope' <- markForcedExpr first v scope;
-            executeIOValCore scope' second
+            executeIOValCoreWith Nothing scope' second
           };
           Nothing -> do {
             saved <- get;
             (,,) exitId exitLbl exitReg <- allocateJoinExit;
             let {
               jumpArm s b = do {
-                v <- executeIOValCore s b;
+                v <- executeIOValCoreWith Nothing s b;
                 predBlock <- gets block;
                 recordJoinIncoming exitId predBlock ((:) v []);
                 emit ("  br label %" ++ exitLbl)
@@ -4247,38 +4655,207 @@ module Bootstrap.LLVM.Codegen where {
             cgPure exitReg
           }
         };
-      IR.CPrim PGetByteLine -> call "@mlf_get_byte_line" [];
-      IR.CPrim PNewIntTable -> call "@mlf_new_int_table" [];
-      _ ->
+      IR.CPrim p -> executeIOValPrim scope p [];
+      _ -> do {
+        state <- get;
+        let {
+          fs = functions state;
+          ioModes = directIOModes state
+        };
         case O.applications expr of {
           (,) (IR.CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) -> do {
             v <- evaluate scope cond;
             test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
-            choose "ptr" test (executeIOValCore scope yes) (executeIOValCore scope no)
+            choose "ptr" test (executeIOValCoreWith Nothing scope yes) (executeIOValCoreWith Nothing scope no)
+          };
+          (,) (IR.CPrim PSeq) ((:) first ((:) next [])) -> do {
+            v <- evaluate scope first;
+            scope' <- markForcedExpr first v scope;
+            executeIOValCoreWith Nothing scope' next
           };
           (,) (IR.CPrim PIOBind) ((:) act ((:) contExpr [])) ->
             case contExpr of {
               IR.CLam x _ next -> do {
-                v <- executeIOValCore scope act;
-                executeIOValCore (M.insert O.compareName x (CGBinding v False) scope) next
+                v <- executeIOValCoreWith Nothing scope act;
+                executeIOValCoreWith Nothing (M.insert O.compareName x (CGBinding v (ioActionProducesWhnf act)) scope) next
               };
               _ -> failure "LLVM unsupported direct IO bind continuation"
             };
+          -- Guardrail A: PIOReturn preserves lazy operand semantics (thunk, never eager evaluate).
           (,) (IR.CPrim PIOReturn) ((:) val []) -> thunk scope val;
-          (,) (IR.CPrim p) args ->
-            if N.arrayOperation p then executeIOArrayCore scope p args
-            else case p of {
-              PNewByteArray -> do { vs <- L.mapM (thunk scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
-              PNewIntArray -> do { vs <- L.mapM (thunk scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
-              PNewDoubleArray -> do { vs <- L.mapM (thunk scope) args; call "@mlf_new_array" ((:) (number (P.primitiveCode p)) (L.map pointer vs)) };
-              PByteArrayFromString -> do { vs <- L.mapM (evaluate scope) args; call "@mlf_bytes_from_string" (L.map pointer vs) };
-              PPutBytes -> do { vs <- L.mapM (thunk scope) args; call "@mlf_put_bytes" (L.map pointer vs) };
-              PReadIntTable -> do { vs <- L.mapM (thunk scope) args; call "@mlf_read_int_table" (L.map pointer vs) };
-              PWriteIntTable -> do { vs <- L.mapM (thunk scope) args; call "@mlf_write_int_table" (L.map pointer vs) };
-              _ -> failure "LLVM unsupported direct IO primitive"
+          (,) (IR.CPrim p) args -> executeIOValPrim scope p args;
+          (,) (IR.CVar n) args ->
+            case M.lookup O.compareName n fs of {
+              Just g ->
+                if L.length args == L.length (A.parameters g) then
+                  case IM.lookup (O.nameId n) ioModes of {
+                    Just ((,) _ Core.DirectIOVal) -> do {
+                      symbol <- ioValWorker n g;
+                      prepared <- workerArguments scope g args;
+                      call symbol (L.map pointer (L.append (L.fst prepared) (L.snd prepared)))
+                    };
+                    _ -> failure "LLVM unsupported direct IO value call"
+                  }
+                else failure "LLVM unsaturated direct IO value call";
+              Nothing -> failure "LLVM unsupported direct IO value expression"
             };
           _ -> failure "LLVM unsupported direct IO value expression"
         }
+      }
+    };
+
+  executeIOValCoreCont :: Maybe Int -> Maybe A.LetDemands -> (String -> Build ()) ->
+    Map XName CGBinding -> IR.CoreExpr -> Build ();
+  executeIOValCoreCont tailArity pending cont scope expr =
+    case expr of {
+      IR.CJoin kind j params rhs body ->
+        case kind of {
+          IR.JoinST -> failure "LLVM internal error: JoinST inside direct IO value context";
+          _ -> do {
+            saved <- get;
+            jLbl <- fresh "join.io.";
+            pRegs <- L.mapM (\_ -> fresh "%jp.") params;
+            let {
+              pNames = L.map L.snd params;
+              sOrder = Core.joinStrictOrder pNames rhs;
+              strictSet = IS.fromList sOrder;
+              typedParams = joinTypedParams strictSet params pRegs
+            };
+            registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
+            executeIOValCoreCont tailArity Nothing cont scope body;
+            cnt <- joinIncomingCount (O.nameId j);
+            if cnt > 0 then do {
+              modify (restoreBranchCaches saved);
+              label jLbl;
+              if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
+              let { rhsScope = bindJoinParamsTyped scope params pRegs strictSet };
+              executeIOValCoreCont tailArity Nothing cont rhsScope rhs
+            } else cgPure ()
+          }
+        };
+      IR.CJoinRec kind defs body ->
+        case kind of {
+          IR.JoinST -> failure "LLVM internal error: JoinRec ST inside direct IO value context";
+          _ -> do {
+            saved <- get;
+            plans <- L.mapM (\((,,) j params rhs) -> do {
+              jLbl <- fresh "joinrec.io.";
+              pRegs <- L.mapM (\_ -> fresh "%jp.") params;
+              let {
+                pNames = L.map L.snd params;
+                sOrder = Core.joinStrictOrder pNames rhs;
+                typedParams = joinTypedParams (IS.fromList sOrder) params pRegs
+              };
+              registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
+              cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
+            }) defs;
+            executeIOValCoreCont tailArity Nothing cont scope body;
+            L.mapM_ (\((,,,,) j params rhs jLbl ((,) pRegs sOrder)) -> do {
+              modify (restoreBranchCaches saved);
+              loopLabel jLbl;
+              if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
+              let { rhsScope = bindJoinParamsTyped scope params pRegs (IS.fromList sOrder) };
+              executeIOValCoreCont tailArity Nothing cont rhsScope rhs
+            }) plans
+          }
+        };
+      IR.CJump j args -> emitCoreJump scope j args;
+      IR.CLet n _ rhs body -> do {
+        fs <- gets functions;
+        if M.member O.compareName n fs
+        then executeIOValCoreCont tailArity (popPendingDemands pending) cont scope body
+        else emitDemandedLet pending fs scope n rhs body
+          (\rest sc b -> executeIOValCoreCont tailArity rest cont sc b)
+      };
+      IR.CLetRec defs body -> do {
+        recursive <- recursiveBindings scope defs body;
+        executeIOValCoreCont tailArity Nothing cont recursive body
+      };
+      IR.CCase scrut mb _ alts ->
+        case IR.isSeqCore expr of {
+          Just ((,) first second) -> do {
+            v <- evaluate scope first;
+            scope' <- markForcedExpr first v scope;
+            executeIOValCoreCont tailArity Nothing cont scope' second
+          };
+          Nothing -> finishCase (executeIOValCoreCont tailArity Nothing cont) scope scrut mb alts
+        };
+      IR.CPrim p -> do {
+        v <- executeIOValPrim scope p [];
+        cont v
+      };
+      _ -> do {
+        state <- get;
+        let {
+          fs = functions state;
+          ioModes = directIOModes state
+        };
+        case O.applications expr of {
+          (,) (IR.CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) -> do {
+            v <- evaluate scope cond;
+            test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
+            finishChoice test
+              (executeIOValCoreCont tailArity Nothing cont scope yes)
+              (executeIOValCoreCont tailArity Nothing cont scope no)
+          };
+          (,) (IR.CPrim PSeq) ((:) first ((:) next [])) -> do {
+            v <- evaluate scope first;
+            scope' <- markForcedExpr first v scope;
+            executeIOValCoreCont tailArity Nothing cont scope' next
+          };
+          (,) (IR.CPrim PIOBind) ((:) act ((:) contExpr [])) ->
+            case contExpr of {
+              IR.CLam x _ next -> do {
+                v <- executeIOValCoreVal scope act;
+                executeIOValCoreCont tailArity Nothing cont
+                  (M.insert O.compareName x (CGBinding v (ioActionProducesWhnf act)) scope) next
+              };
+              _ -> failure "LLVM unsupported direct IO bind continuation"
+            };
+          -- Guardrail A: PIOReturn preserves lazy operand semantics (thunk, never eager evaluate).
+          (,) (IR.CPrim PIOReturn) ((:) val []) -> do {
+            v <- thunk scope val;
+            cont v
+          };
+          (,) (IR.CPrim p) args -> do {
+            v <- executeIOValPrim scope p args;
+            cont v
+          };
+          (,) (IR.CVar n) args ->
+            case M.lookup O.compareName n fs of {
+              Just g ->
+                if L.length args == L.length (A.parameters g) then
+                  case IM.lookup (O.nameId n) ioModes of {
+                    Just ((,) _ Core.DirectIOVal) -> do {
+                      symbol <- ioValWorker n g;
+                      prepared <- workerArguments scope g args;
+                      let {
+                        allVals = L.append (L.fst prepared) (L.snd prepared);
+                        total = L.length allVals
+                      };
+                      case tailArity of {
+                        Just ar ->
+                          if ar == total then do {
+                            v <- mustTailPointer symbol (L.map pointer allVals);
+                            emit ("  ret ptr " ++ v)
+                          } else do {
+                            v <- call symbol (L.map pointer allVals);
+                            cont v
+                          };
+                        Nothing -> do {
+                          v <- call symbol (L.map pointer allVals);
+                          cont v
+                        }
+                      }
+                    };
+                    _ -> failure "LLVM unsupported direct IO value call"
+                  }
+                else failure "LLVM unsaturated direct IO value call";
+              Nothing -> failure "LLVM unsupported direct IO value expression"
+            };
+          _ -> failure "LLVM unsupported direct IO value expression"
+        }
+      }
     };
 
   -- Keep the environment, closure and unary constructor allocations together.
@@ -5905,118 +6482,7 @@ module Bootstrap.LLVM.Codegen where {
                env)
         }
     };
-  -- Entered only where checked runST/STBind requires an ST action. Results
-  -- remain lazy; the enclosing runST is the boundary that demands WHNF.
-  -- Ordinary worker and let demands still produce the action description before
-  -- execution. Bind results stay lazy, including results returned by helpers.
-  executeST :: String -> Map XName CGBinding -> IR.CoreExpr -> Build String;
-  executeST fuel = executeSTWithDemands fuel Nothing;
-  executeSTWithDemands fuel demands scope expression =
-    case expression of {
-      IR.CLet n _ rhs body ->
-        case O.applications body of {
-          (,) (IR.CPrim PSTBind) [IR.CVar use, next] ->
-            if (O.eqName n use && L.not (S.member O.compareName n (O.free next)))
-            then executeST fuel scope (IR.CApp (IR.CApp (IR.CPrim PSTBind) rhs) next)
-            else executeSTLet fuel demands scope n rhs body;
-          _ -> case body of {
-            IR.CVar use ->
-              if O.eqName n use then executeST fuel scope rhs else executeSTLet fuel demands scope n rhs body;
-            _ -> executeSTLet fuel demands scope n rhs body
-          }
-        };
-      IR.CLetRec bindings body ->
-        do {
-          recursive <- recursiveBindings scope bindings body;
-          executeST fuel recursive body
-        };
-      IR.CCase scrutinee mb _ alternatives ->
-        case IR.isSeqCore expression of {
-          Just ((,) first next) -> do {
-            v <- evaluate scope first;
-            scope' <- markForcedExpr first v scope;
-            executeST fuel scope' next
-          };
-          Nothing -> evaluateCase (executeST fuel) scope scrutinee mb alternatives
-        };
-      _ ->
-        do {
-          fs <- gets functions;
-          case O.applications expression of {
-            (,) (IR.CPrim PSTReturn) ((:) value []) -> thunk scope value;
-            (,) (IR.CPrim PSTBind) ((:) action ((:) next [])) ->
-              do {
-                value <- executeST fuel scope action;
-                case next of {
-                  IR.CLam n _ body ->
-                    executeST fuel (M.insert O.compareName n (CGBinding value (stActionProducesWhnf action)) scope) body;
-                  _ ->
-                    do {
-                      continuation <- thunk scope next;
-                      following <-
-                        callPrivateHelper "@mlf.application.inline" (args2 (pointer continuation) (pointer value));
-                      call "@mlf_execute_st_lazy" (args1 (pointer following))
-                    }
-                }
-              };
-            (,) (IR.CPrim PIfThenElse) ((:) condition ((:) yes ((:) no []))) ->
-              do {
-                value <- evaluate scope condition;
-                test <- result ("icmp eq ptr " ++ (value ++ (", " ++ immediate 6)));
-                choose "ptr" test (executeST fuel scope yes) (executeST fuel scope no)
-              };
-            (,) (IR.CPrim PSeq) ((:) first ((:) next [])) ->
-              do {
-                v <- evaluate scope first;
-                scope' <- markForcedExpr first v scope;
-                executeST fuel scope' next
-              };
-            (,) (IR.CVar n) args ->
-              case M.lookup O.compareName n fs of {
-                Just f ->
-                  if (L.length args == L.length (A.parameters f))
-                  then do {
-                         symbol <- stateWorker n f;
-                         preparedArguments <- workerArguments scope f args;
-                         let { captured = L.fst preparedArguments; values = L.snd preparedArguments };
-                         call symbol
-                           ((:) ("i64 " ++ fuel) (L.map pointer (L.append captured values)))
-                       }
-                  else executeSTFallback scope expression;
-                Nothing -> executeSTFallback scope expression
-              };
-            (,) (IR.CPrim p) args ->
-              case stateHelper p of {
-                Just ((,) symbol strict) ->
-                  if (L.length args == L.length strict)
-                  then do {
-                         values <-
-                           L.mapM
-                             (\entry ->
-                                case entry of {
-                                  (,) demanded argument ->
-                                    if demanded
-                                    then evaluate scope argument
-                                    else thunk scope argument
-                                })
-                             (L.zip strict args);
-                         case p of {
-                           PReadSTArray -> stateArray p values;
-                           PWriteSTArray -> do {
-                             skipWb <- canSkipSTWriteBarrier scope args;
-                             stateArrayWithWb skipWb p values
-                           };
-                           PLengthSTArray -> stateArray p values;
-                           _ -> call symbol (L.map pointer values)
-                         }
-                       }
-                  else executeSTFallback scope expression;
-                Nothing -> executeSTFallback scope expression
-              };
-            _ -> executeSTFallback scope expression
-          }
-        }
-    };
+  -- Fallback path for opaque or fuel-exhausted ST actions.
   executeSTFallback :: Map XName CGBinding -> IR.CoreExpr -> Build String;
   executeSTFallback scope expression =
     do {
@@ -6030,6 +6496,14 @@ module Bootstrap.LLVM.Codegen where {
       (,) (IR.CPrim PNewSTArray) [_, _] -> True;
       (,) (IR.CPrim PWriteSTArray) [_, _, _] -> True;
       (,) (IR.CPrim PFreezeSTArray) [_] -> True;
+      _ -> False
+    };
+  ioActionProducesWhnf :: IR.CoreExpr -> Bool;
+  ioActionProducesWhnf action =
+    case O.applications action of {
+      (,) (IR.CPrim p) args ->
+        P.primitiveCode p /= P.primitiveCode PIOReturn &&
+        Core.isDirectIOPrimitive p (L.length args);
       _ -> False
     };
   stateHelper :: Primitive -> Maybe ((,) String ([] Bool));
@@ -6180,114 +6654,6 @@ module Bootstrap.LLVM.Codegen where {
               }
           }
         }
-    };
-  -- Single-use action aliases remain in the execution context above; ordinary
-  -- values retain the same demand and sharing rules as ordinary code generation.
-  executeSTLet :: String -> Maybe A.LetDemands -> Map XName CGBinding -> XName -> IR.CoreExpr -> IR.CoreExpr -> Build String;
-  executeSTLet fuel demands scope n rhs body =
-    do {
-      fs <- gets functions;
-      if M.member O.compareName n fs
-      then executeST fuel scope body
-      else emitDemandedLet demands fs scope n rhs body (executeSTWithDemands fuel)
-    };
-  -- Tail transfers preserve the current frame's budget. Only equal worker
-  -- signatures use musttail; non-tail calls still consume bounded fuel.
-  executeSTTail :: Int -> String -> String -> Map XName CGBinding -> IR.CoreExpr -> Build ();
-  executeSTTail arity tailFuel fuel = executeSTTailWithDemands arity tailFuel fuel Nothing;
-  executeSTTailWithDemands arity tailFuel fuel demands scope expression =
-    case expression of {
-      IR.CLet n _ rhs body ->
-        case O.applications body of {
-          (,) (IR.CPrim PSTBind) [IR.CVar use, next] ->
-            if (O.eqName n use && L.not (S.member O.compareName n (O.free next)))
-            then executeSTTail arity tailFuel fuel scope
-                   (IR.CApp (IR.CApp (IR.CPrim PSTBind) rhs) next)
-            else executeSTTailLet arity tailFuel fuel demands scope n rhs body;
-          _ -> case body of {
-            IR.CVar use ->
-              if O.eqName n use
-              then executeSTTail arity tailFuel fuel scope rhs
-              else executeSTTailLet arity tailFuel fuel demands scope n rhs body;
-            _ -> executeSTTailLet arity tailFuel fuel demands scope n rhs body
-          }
-        };
-      IR.CLetRec bindings body ->
-        do {
-          recursive <- recursiveBindings scope bindings body;
-          executeSTTail arity tailFuel fuel recursive body
-        };
-      IR.CCase scrutinee mb _ alternatives ->
-        case IR.isSeqCore expression of {
-          Just ((,) first next) -> do {
-            v <- evaluate scope first;
-            scope' <- markForcedExpr first v scope;
-            executeSTTail arity tailFuel fuel scope' next
-          };
-          Nothing -> finishCase (executeSTTail arity tailFuel fuel) scope scrutinee mb alternatives
-        };
-      _ ->
-        do {
-          fs <- gets functions;
-          case O.applications expression of {
-            (,) (IR.CPrim PSTBind) ((:) action ((:) contExpr [])) ->
-              case contExpr of {
-                IR.CLam n _ body -> do {
-                  value <- executeST fuel scope action;
-                  executeSTTail arity tailFuel fuel
-                    (M.insert O.compareName n (CGBinding value (stActionProducesWhnf action)) scope)
-                    body
-                };
-                _ -> finishST fuel scope expression
-              };
-            (,) (IR.CPrim PIfThenElse) ((:) condition ((:) yes ((:) no []))) ->
-              do {
-                value <- evaluate scope condition;
-                test <- result ("icmp eq ptr " ++ (value ++ (", " ++ immediate 6)));
-                finishChoice test (executeSTTail arity tailFuel fuel scope yes)
-                  (executeSTTail arity tailFuel fuel scope no)
-              };
-            (,) (IR.CPrim PSeq) ((:) first ((:) next [])) ->
-              do {
-                v <- evaluate scope first;
-                scope' <- markForcedExpr first v scope;
-                executeSTTail arity tailFuel fuel scope' next
-              };
-            (,) (IR.CVar n) args ->
-              case M.lookup O.compareName n fs of {
-                Just f ->
-                  if ((L.length args == L.length (A.parameters f)) &&
-                      ((L.length (A.captures f) + L.length args) == arity))
-                  then do {
-                         symbol <- stateWorker n f;
-                         preparedArguments <- workerArguments scope f args;
-                         let { captured = L.fst preparedArguments; values = L.snd preparedArguments };
-                         value <-
-                           mustTailPointer symbol ((:) ("i64 " ++ tailFuel) (L.map pointer (L.append captured values)));
-                         emit ("  ret ptr " ++ value)
-                       }
-                  else finishST fuel scope expression;
-                Nothing -> finishST fuel scope expression
-              };
-            _ -> finishST fuel scope expression
-          }
-        }
-    };
-  executeSTTailLet :: Int ->
-                      String ->
-                      String -> Maybe A.LetDemands -> Map XName CGBinding -> XName -> IR.CoreExpr -> IR.CoreExpr -> Build ();
-  executeSTTailLet arity tailFuel fuel demands scope n rhs body =
-    do {
-      fs <- gets functions;
-      if M.member O.compareName n fs
-      then executeSTTail arity tailFuel fuel scope body
-      else emitDemandedLet demands fs scope n rhs body (executeSTTailWithDemands arity tailFuel fuel)
-    };
-  finishST :: String -> Map XName CGBinding -> IR.CoreExpr -> Build ();
-  finishST fuel scope expression =
-    do {
-      value <- executeST fuel scope expression;
-      emit ("  ret ptr " ++ value)
     };
   -- Branch cache restore helper lives in Bootstrap.LLVM.Build (restoreBranchCaches).
   -- Source literal cases are lowered to nested equalities. An Int in the
@@ -6606,20 +6972,18 @@ module Bootstrap.LLVM.Codegen where {
                       registers)
              };
              definitionBody symbol ((:) "i64 %st.fuel" (L.map pointer registers))
-               (if IR.hasJoin (A.functionBody f) then do {
-                  action <- evaluate scope (A.functionBody f);
-                  value <- call "@mlf_execute_st_lazy" (args1 (pointer action));
-                  emit ("  ret ptr " ++ value)
-                } else do {
+               (do {
                   exhausted <- result "icmp eq i64 %st.fuel, 0";
                   finishChoice exhausted
                     (do {
-                       value <- executeSTFallback scope (A.functionBody f);
+                       action <- invokeBoxedWorker scope name f (L.map IR.CVar (A.parameters f));
+                       value <- call "@mlf_execute_st_lazy" (args1 (pointer action));
                        emit ("  ret ptr " ++ value)
                      })
                     (do {
                        fuel <- result "sub i64 %st.fuel, 1";
-                       executeSTTail (L.length names) "%st.fuel" fuel scope (A.functionBody f)
+                       executeSTCoreCont (Just ((,) (L.length names) "%st.fuel")) fuel Nothing
+                         (\v -> emit ("  ret ptr " ++ v)) scope (A.functionBody f)
                      })
                 })
            };
@@ -6635,10 +6999,7 @@ module Bootstrap.LLVM.Codegen where {
     name <- fresh "@mlf.st.io.";
     definition name (args2 "ptr %env" "ptr %arg") (do {
       saved <- readEnvironment captures;
-      if IR.hasJoin action then do {
-        actVal <- evaluate saved action;
-        call "@mlf_execute_st_lazy" (args1 (pointer actVal))
-      } else executeST "512" saved action
+      executeSTVal "512" saved action
     });
     env <- environment scope captures;
     call "@mlf_native_io_value" (args2 (pointer name) (pointer env))
@@ -6743,13 +7104,13 @@ module Bootstrap.LLVM.Codegen where {
           };
         (,) (IR.CPrim PRunST) ((:) action []) ->
           do {
-            value <- if IR.hasJoin action then executeSTCoreVal scope action else executeST "512" scope action;
+            value <- executeSTVal "512" scope action;
             forceBinding (CGBinding value False)
           };
         (,) (IR.CPrim PIOBind) ((:) act ((:) contExpr [])) ->
           case contExpr of {
             IR.CLam x _ next ->
-              if IR.hasJoin next
+              if IR.hasJoin next || Core.isDirectIOActionWith (directIOModes state) act
               then emitIOBindCore scope act x next
               else primitiveApplication scope PIOBind [act, contExpr];
             _ -> primitiveApplication scope PIOBind [act, contExpr]
