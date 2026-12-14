@@ -15,11 +15,14 @@ import Tests.GraphValidation (smallGraphs)
 import Tests.GraphUnificationReference (referenceUnify)
 import qualified Tests.Graph as G
 
+mlfSource :: String -> String
+mlfSource source = if OS.starts "-- mlf:syntax" source then source else H.append "-- mlf:syntax mlf-haskell-v1\n" source
+
 graphUnificationTests :: [] ((,) String (IO ()))
 graphUnificationTests =
  (:) ((,) "indexed unification and identity renaming agree with map-based reference" unificationAndRenaming)
  ((:) ((,) "indexed unification agrees on successive scoped expansions" (do { H.forM_ programs (\((,) source accepted) -> do
-  c <- H.right (sourceConstraints "<unification reference>" source)
+  c <- H.right (sourceConstraints "<unification reference>" (mlfSource source))
   initial <- compareUnifiers (initialGraph c) (equalities c)
   result <- S.foldM solveStep initial (solveSteps c)
   H.assert (H.eq (S.isRight result) accepted) ("unexpected reference outcome: " ++ source)); projectionPrograms }))
@@ -73,9 +76,9 @@ solveStep result action = case action of
      return (Right after)
 
 projectionPrograms :: IO ()
-projectionPrograms = H.forM_ ((:) ((,) "data Box a = Box a\ncase ((Box (\\x -> x)) : Box (forall a. a -> a)) of { Box f -> let a = f 42 in f true }" True)
- ((:) ((,) "data Box a = Box a\n\\box -> case box of { Box f -> let a = f 42 in f true }" False) [])) (\((,) source accepted) -> do
-  c <- H.right (sourceConstraints "<case projection reference>" source)
+projectionPrograms = H.forM_ ((:) ((,) "data Box a = Box a\ncase ((Box (\\x -> x)) :: Box (forall a. a -> a)) of { Box f -> let a = f 42 in f True }" True)
+ ((:) ((,) "data Box a = Box a\n\\box -> case box of { Box f -> let a = f 42 in f True }" False) [])) (\((,) source accepted) -> do
+  c <- H.right (sourceConstraints "<case projection reference>" (mlfSource source))
   H.assert (S.any (\step -> case step of { Instantiate _ -> False; ProjectCase _ -> True }) (solveSteps c)) "case projection replay fixture has no barrier"
   initial <- compareUnifiers (initialGraph c) (equalities c)
   result <- S.foldM solveStep initial (solveSteps c)
@@ -100,4 +103,4 @@ renameGraph :: ( Int -> Int ) -> Graph -> Graph
 renameGraph f g = (let { renameTag t = (case t of { (GArr a b) -> (GArr (f a) (f b)); (GCon c ns) -> (GCon c (S.map f ns)); (GTyApp a b) -> (GTyApp (f a) (f b)); (GGen n) -> (GGen (f n)); _ -> t }) } in (Graph (IM.fromList (S.concatMap (\((,) n v) -> ((:) ((,) (f n) (Node (renameTag (tag v)) (S.mapOptional f (binder v)) (G.flag v))) [])) (IM.toList (nodes g)))) (IM.fromList (S.concatMap (\((,) n p) -> ((:) ((,) (f n) (f p)) [])) (IM.toList (links g)))) (f (nextId g))))
 
 programs :: ([] ( ((,) (String) (Bool)) ))
-programs = ((:) ((,) "\\x -> x" True) ((:) ((,) "\\x -> x x" False) ((:) ((,) "\\f x -> f x" True) ((:) ((,) "let id = \\x -> x in let a = id 42 in id true" True) ((:) ((,) "(\\(f : forall a. a -> a) -> f f) (\\x -> x)" True) ((:) ((,) "let choose = ((\\x y -> x) : forall a. a -> a -> a) in let id = \\x -> x in let g = choose id in g g" True) ((:) ((,) "(\\x -> x) : forall (a >= forall b. b -> b). a -> a" True) ((:) ((,) "(\\x -> x) : Int -> Bool" False) []))))))))
+programs = ((:) ((,) "\\x -> x" True) ((:) ((,) "\\x -> x x" False) ((:) ((,) "\\f x -> f x" True) ((:) ((,) "let id = \\x -> x in let a = id 42 in id True" True) ((:) ((,) "(\\(f :: forall a. a -> a) -> f f) (\\x -> x)" True) ((:) ((,) "let choose = ((\\x y -> x) :: forall a. a -> a -> a) in let id = \\x -> x in let g = choose id in g g" True) ((:) ((,) "(\\x -> x) :: forall (a >= forall b. b -> b). a -> a" True) ((:) ((,) "(\\x -> x) :: Int -> Bool" False) []))))))))

@@ -60,20 +60,20 @@ checkGraph jobs saved = do
   let child = findTask tasks (identity job)
   H.assert (S.not (ltDouble (seconds "started_seconds" child) (seconds "finished_seconds" parent))) ("scheduler ran before dependency completed: " ++ identity job)) (J.getStrings "dependencies" job)) plan
 
-leftSource = "module Left where\nimport Base\nleft = addInt value 1\n"
+leftSource = "-- mlf:syntax mlf-haskell-v1\nmodule Left where\nimport MLF.Primitive\nimport Base\nleft = addInt value 1\n"
 -- The branch name base-no deliberately collides with base plus the no-prelude
 -- suffix under the old ambiguous job-ID encoding.
 fixture directory = do
  S.mapM_ (\name -> O.mkdir (directory ++ "/app/" ++ name)) (O.words "base left base-no diamond")
  writeFile (directory ++ "/app/base/mlf-package.json") "{\"format\":1,\"name\":\"base\",\"version\":\"0.1.0\",\"library\":{\"modules\":{\"Base\":\"Base.emlf\"}}}"
- writeFile (directory ++ "/app/base/Base.emlf") "module Base where\nvalue = 20\n"
+ writeFile (directory ++ "/app/base/Base.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Base where\nvalue = 20\n"
  writeFile (directory ++ "/app/left/mlf-package.json") "{\"format\":1,\"name\":\"left\",\"version\":\"0.1.0\",\"dependencies\":{\"base\":{\"path\":\"../base\"}},\"library\":{\"modules\":{\"Left\":\"Left.emlf\"}}}"
  writeFile (directory ++ "/app/left/Left.emlf") leftSource
  writeFile (directory ++ "/app/base-no/mlf-package.json") "{\"format\":1,\"name\":\"base-no\",\"version\":\"0.1.0\",\"dependencies\":{\"base\":{\"path\":\"../base\"}},\"library\":{\"modules\":{\"Right\":\"Right.emlf\"}}}"
- writeFile (directory ++ "/app/base-no/Right.emlf") "module Right where\nimport Base\nright = addInt value 1\n"
+ writeFile (directory ++ "/app/base-no/Right.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Right where\nimport MLF.Primitive\nimport Base\nright = addInt value 1\n"
  writeFile (directory ++ "/app/diamond/mlf-package.json") "{\"format\":1,\"name\":\"diamond\",\"version\":\"0.1.0\",\"dependencies\":{\"left\":{\"path\":\"../left\"},\"base-no\":{\"path\":\"../base-no\"}},\"library\":{\"modules\":{\"Diamond\":\"Diamond.emlf\"}}}"
- writeFile (directory ++ "/app/diamond/Diamond.emlf") "module Diamond where\nimport Left\nimport Right\nanswer = addInt left right\n"
- writeFile (directory ++ "/app/Main.emlf") "module Main where\nimport Diamond\nmain = printInt answer\n"
+ writeFile (directory ++ "/app/diamond/Diamond.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Diamond where\nimport MLF.Primitive\nimport Left\nimport Right\nanswer = addInt left right\n"
+ writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport MLF.Primitive\nimport Diamond\nmain = printInt answer\n"
  writeFile (directory ++ "/app/mlf-package.json") "{\"format\":1,\"name\":\"scheduler-diamond\",\"version\":\"0.1.0\",\"dependencies\":{\"diamond\":{\"path\":\"diamond\"}},\"executables\":{\"normal\":{\"main\":\"Main.emlf\"},\"bare\":{\"main\":\"Main.emlf\",\"no-prelude\":true}}}"
 
 -- These are independent coordinators, each with its own build lock and logs.
@@ -124,7 +124,7 @@ edgeCases parent = do
  let command = J.set "command" (J.stringArray ((:) (P.manager parent) ((:) "--version" []))) J.empty
  let manifest = J.set "tests" (J.set "command-only" command J.empty) (J.set "library" (J.set "modules" (J.set "Unused" (J.str "Unused.emlf") J.empty) J.empty) (J.set "format" (J.num 1) (J.set "name" (J.str "empty-graph") (J.set "version" (J.str "0.1.0") J.empty))))
  J.write (directory ++ "/app/mlf-package.json") manifest
- writeFile (directory ++ "/app/Unused.emlf") "module Unused where\nbroken : Int\nbroken = true\n"
+ writeFile (directory ++ "/app/Unused.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Unused where\nbroken :: Int\nbroken = True\n"
  P.expect empty (O.words "--jobs 4 test") True ""
  saved <- P.report empty
  H.assert (J.getBool "complete" False saved && S.null (rows "builds" saved) && S.null (rows "jobs" (S.head (rows "scheduler" saved))) && S.null (rows "tasks" (S.head (rows "scheduler_results" saved)))) "command-only test compiled unused code"
@@ -134,8 +134,8 @@ edgeCases parent = do
  let required = J.set "requires" (J.stringArray ((:) "test-foo" [])) command
  let targets = J.set "executables" (J.set "test-foo" executable J.empty) (J.set "tests" (J.set "foo" native (J.set "needs" required J.empty)) (J.set "library" J.empty manifest))
  J.write (directory ++ "/app/mlf-package.json") targets
- writeFile (directory ++ "/app/Main.emlf") "module Main where\nmain = printInt 42\n"
- writeFile (directory ++ "/app/Other.emlf") "module Other where\nmain = printInt 43\n"
+ writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nmain = printInt 42\n"
+ writeFile (directory ++ "/app/Other.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Other where\nmain = printInt 43\n"
  P.expect collision (O.words "--jobs 4 test") True ""
  tested <- P.report collision
  let tasks = rows "tasks" (S.head (rows "scheduler_results" tested))
@@ -152,8 +152,8 @@ tamperBeforeFinish parent = do
  writeFile helperSource "#include <stdio.h>\nint main(int argc, char **argv) { if (argc != 2) return 2; FILE *f = fopen(argv[1], \"wb\"); if (!f) return 3; fputs(\"tampered-after-schedule\", f); return fclose(f) ? 4 : 0; }\n"
  O.run directory ((:) "clang" ((:) helperSource ((:) "-o" ((:) helperBin []))))
  writeFile (directory ++ "/app/base/mlf-package.json") "{\"format\":1,\"name\":\"base\",\"version\":\"0.1.0\",\"library\":{\"modules\":{\"Base\":\"Base.emlf\"}}}"
- writeFile (directory ++ "/app/base/Base.emlf") "module Base where\nvalue = 42\n"
- writeFile (directory ++ "/app/Main.emlf") "module Main where\nimport Base\nmain = printInt value\n"
+ writeFile (directory ++ "/app/base/Base.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Base where\nvalue = 42\n"
+ writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport Base\nmain = printInt value\n"
  let baseManifest = J.Object ((:) ((,) "format" (J.num 1)) ((:) ((,) "name" (J.str "tamper-finish")) ((:) ((,) "version" (J.str "0.1.0")) ((:) ((,) "dependencies" (J.Object ((:) ((,) "base" (J.Object ((:) ((,) "path" (J.str "base")) []))) []))) ((:) ((,) "executables" (J.Object ((:) ((,) "app" (J.Object ((:) ((,) "main" (J.str "Main.emlf")) []))) []))) [])))))
  J.write (directory ++ "/app/mlf-package.json") baseManifest
  P.expect c (arguments cache 1) True ""
@@ -192,7 +192,7 @@ integration = H.withScratch (\directory -> do
   H.assert (J.equal (keys initial) (keys saved) && J.equal (J.Object original) (J.Object hashes)) "worker count changed artifact keys or binary bytes"
   H.assert (S.all (J.getBool "cached" False) (rows "builds" saved)) "warm scheduler invocation rebuilt an artifact"
   S.mapM_ (\name -> runBinary parallel name "42\n") (O.words "normal bare")) ((:) 2 ((:) 4 []))
- writeFile (directory ++ "/app/left/Left.emlf") "module Left where\nimport Base\nleft : Int\nleft = true\n"
+ writeFile (directory ++ "/app/left/Left.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Left where\nimport MLF.Primitive\nimport Base\nleft :: Int\nleft = True\n"
  P.expect serial (arguments cache 1) False ""
  failedSerial <- P.report serial
  preservedSerial <- digests serial
