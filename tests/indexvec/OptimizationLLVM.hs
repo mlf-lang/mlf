@@ -3904,8 +3904,9 @@ wave4b1DirectIOAndSTJoinChecks = do
     T.Left err -> fail ("Wave 4B-1 P1 #1 unfolded ST bind chain failed: " ++ H.unpack err)
     T.Right (_, chunks) -> do
       let ir = unlines (map H.unpack chunks)
-      check "Wave 4B-1 P1 #1 unfolded 500-step ST bind chain emits inline state.valid." True
-        ("state.valid." `isInfixOf` ir)
+          joinExitCount = length [l | l <- lines ir, "join.exit." `isPrefixOf` l]
+      check "Wave 4B-1 P1 #1 unfolded 500-step ST bind chain emits inline state.valid. with <= 1 join.exit (direct CPS, O(N))" True
+        ("state.valid." `isInfixOf` ir && joinExitCount <= 1)
   case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty ioChainProg of
     T.Left err -> fail ("Wave 4B-1 P1 #1 unfolded IO bind chain failed: " ++ H.unpack err)
     T.Right (_, chunks) -> do
@@ -3973,6 +3974,209 @@ wave4b1DirectIOAndSTJoinChecks = do
       check "Wave 4B-1 stateWorker exhausted branch delegates via @mlf.worker.4300 (single body emit)" True
         ("call ptr @mlf.worker.4300(" `isInfixOf` stWorkerIR &&
          "call ptr @mlf_execute_st_lazy(" `isInfixOf` stWorkerIR)
+
+  -- 4b. State# RFC Step 2: CLet/CLetRec-floated stBind continuation peeling, branching LHS
+  --     PHI predecessor verification, forced-vs-lazy CLet RHS control, bounded single-use alias
+  --     chain + true-capture negative control, and deep literal CLet continuation stack check.
+  let peelFn = name 4320
+      peelArr = name 4321
+      peelK = name 4322
+      peelC = name 4323
+      peelX = name 4324
+      peelY = name 4325
+      peelDead = name 4326
+      mkPeelBody forceDead =
+        stBind (readST (IR.CVar peelArr) (intLit 0))
+          (IR.CLet peelC IR.RepPtr (prim T.PAddInt [IR.CVar peelK, intLit 1])
+            (lamE peelX
+              (stBind (ifE (prim T.PEqInt [IR.CVar peelX, intLit 0])
+                        (readST (IR.CVar peelArr) (IR.CVar peelC))
+                        (readST (IR.CVar peelArr) (intLit 1)))
+                (IR.CLet peelDead IR.RepPtr (appE (IR.CPrim T.PPanic) (prim T.PShowInt [IR.CVar peelK]))
+                  (lamE peelY
+                    (let res = prim T.PAddInt [IR.CVar peelX, IR.CVar peelY]
+                      in stRet (if forceDead then prim T.PSeq [IR.CVar peelDead, res] else res)))))))
+      peelProg =
+        IR.CLetRec
+          [ (peelFn, IR.RepPtr, lamE peelArr (lamE peelK (mkPeelBody False))) ]
+          (runSTApp
+            (stBind (prim T.PNewSTArray [intLit 4, intLit 7])
+              (lamE (name 4329) (appsE (IR.CVar peelFn) [IR.CVar (name 4329), intLit 2]))))
+      peelForcedFn = name 4327
+      peelForcedProg =
+        IR.CLetRec
+          [ (peelForcedFn, IR.RepPtr, lamE peelArr (lamE peelK (mkPeelBody True))) ]
+          (runSTApp
+            (stBind (prim T.PNewSTArray [intLit 4, intLit 7])
+              (lamE (name 4328) (appsE (IR.CVar peelForcedFn) [IR.CVar (name 4328), intLit 2]))))
+      extractFnBody prefix txt =
+        let ls = lines txt
+            go [] = []
+            go (l:rest)
+              | prefix `isInfixOf` l = l : takeWhile (/= "}") rest
+              | otherwise = go rest
+         in unlines (go ls)
+      extractPhiPreds phiLine =
+        let go [] = []
+            go s = case dropWhile (/= '%') s of
+              [] -> []
+              (_:rest) ->
+                let tok = takeWhile (\c -> c /= ' ' && c /= ']' && c /= ',') rest
+                 in tok : go (drop (length tok) rest)
+            -- Drop the LHS result register, keep every second %tok after '[' (i.e. %val, %pred)
+            afterEq = drop 1 (dropWhile (/= '=') phiLine)
+            bracketed [] = []
+            bracketed s = case dropWhile (/= '[') s of
+              [] -> []
+              (_:rest) ->
+                let seg = takeWhile (/= ']') rest
+                    rem' = drop (length seg) rest
+                    toks = go seg
+                 in case reverse toks of
+                      (predLbl:_) -> predLbl : bracketed rem'
+                      [] -> bracketed rem'
+         in bracketed afterEq
+      blockLastInstr lbl fnLines =
+        let after = drop 1 (dropWhile (\l -> l /= (lbl ++ ":")) fnLines)
+            body = takeWhile (\l -> case l of { "" -> True; (' ':_) -> True; _ -> False }) after
+         in case reverse (filter (not . null) body) of
+              (lastL:_) -> lastL
+              [] -> ""
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty peelProg of
+    T.Left err -> fail ("State# Step 2 CLet-floated stBind continuation peeling failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          peelIR = extractFnBody "define private ptr @mlf.st.worker.4320(" ir
+          peelLines = lines peelIR
+          execLazyCount = length [l | l <- peelLines, "call ptr @mlf_execute_st_lazy(" `isInfixOf` l]
+          joinExits = [takeWhile (/= ':') l | l <- peelLines, "join.exit." `isPrefixOf` l]
+          postJoinLines = drop 1 (dropWhile (\l -> not ("join.exit." `isPrefixOf` l)) peelLines)
+          deadThunkRegs =
+            [ takeWhile (/= ' ') (drop 2 l)
+            | l <- postJoinLines,
+              " = call ptr @mlf.thunk.inline(" `isInfixOf` l ||
+              " = call ptr @mlf.allocate.thunk" `isInfixOf` l ||
+              " = call ptr @mlf_thunk(" `isInfixOf` l
+            ]
+          deadForced = any (\r -> any (\l -> ("call ptr @mlf.force(ptr " ++ r ++ ")") `isInfixOf` l) peelLines) deadThunkRegs
+      check "State# Step 2 CLet-floated stBind emits @mlf.st.worker.4320 with inline state.valid." True
+        (not (null peelIR) && "state.valid." `isInfixOf` peelIR)
+      check "State# Step 2 CLet-floated stBind avoids @mlf.application.inline and extra @mlf_execute_st_lazy" True
+        (not ("@mlf.application.inline" `isInfixOf` peelIR) && execLazyCount == 1)
+      check "State# Step 2 unused CLet panic RHS is deferred (no @mlf_prim1(i64 55,), dead thunk not eagerly forced)" True
+        (not ("call ptr @mlf_prim1(i64 55," `isInfixOf` peelIR) && not (null deadThunkRegs) && not deadForced)
+      case joinExits of
+        [exitLbl] -> do
+          let exitPhiLines = take 1 [l | l <- drop 1 (dropWhile (\x -> x /= (exitLbl ++ ":")) peelLines), " = phi ptr " `isInfixOf` l]
+              preds = concatMap extractPhiPreds exitPhiLines
+              distinctPreds = Set.toList (Set.fromList preds)
+              predsValid =
+                length distinctPreds == 2 &&
+                all (\p -> any (== (p ++ ":")) peelLines &&
+                           (("br label %" ++ exitLbl) `isInfixOf` blockLastInstr p peelLines)) distinctPreds
+          check "State# Step 2 branching stBind LHS merges once via join.exit. with 2 real predecessor blocks" True predsValid
+        _ -> check "State# Step 2 branching stBind LHS emits exactly one join.exit. block" True False
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty peelForcedProg of
+    T.Left err -> fail ("State# Step 2 forced CLet RHS positive control failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          forcedIR = extractFnBody "define private ptr @mlf.st.worker.4327(" ir
+      check "State# Step 2 forced CLet panic RHS positive control DOES emit @mlf_prim1(i64 55, or @mlf.force" True
+        (not (null forcedIR) &&
+         ("call ptr @mlf_prim1(i64 55," `isInfixOf` forcedIR || "call ptr @mlf.force(" `isInfixOf` forcedIR))
+
+  -- 4c. State# Step 2: CLetRec-wrapped continuation with outer capture
+  let peelRecFn = name 4330
+      peelRecArr = name 4331
+      peelRecCap = name 4332
+      peelRecHelper = name 4333
+      peelRecP = name 4334
+      peelRecX = name 4335
+      peelRecBody =
+        stBind (readST (IR.CVar peelRecArr) (intLit 0))
+          (IR.CLetRec
+            [ (peelRecHelper, IR.RepPtr,
+                lamE peelRecP
+                  (ifE (prim T.PEqInt [IR.CVar peelRecP, intLit 0])
+                    (IR.CVar peelRecCap)
+                    (prim T.PAddInt
+                      [ intLit 1
+                      , appE (IR.CVar peelRecHelper) (prim T.PSubInt [IR.CVar peelRecP, intLit 1])
+                      ])))
+            ]
+            (lamE peelRecX
+              (stRet (prim T.PAddInt [IR.CVar peelRecX, appE (IR.CVar peelRecHelper) (intLit 3)]))))
+      peelRecProg =
+        IR.CLetRec
+          [ (peelRecFn, IR.RepPtr, lamE peelRecArr (lamE peelRecCap peelRecBody)) ]
+          (runSTApp
+            (stBind (prim T.PNewSTArray [intLit 2, intLit 5])
+              (lamE (name 4336) (appsE (IR.CVar peelRecFn) [IR.CVar (name 4336), intLit 10]))))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty peelRecProg of
+    T.Left err -> fail ("State# Step 2 CLetRec-wrapped continuation with capture failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          recIR = extractFnBody "define private ptr @mlf.st.worker.4330(" ir
+          recExecLazy = length [l | l <- lines recIR, "call ptr @mlf_execute_st_lazy(" `isInfixOf` l]
+      check "State# Step 2 CLetRec-wrapped continuation with capture emits direct ST worker without @mlf.application.inline" True
+        (not (null recIR) && "state.valid." `isInfixOf` recIR &&
+         not ("@mlf.application.inline" `isInfixOf` recIR) && recExecLazy == 1)
+
+  -- 4d. State# Step 2 Astra P1-a/P1-b: bounded single-use alias chain + true-capture negative control
+  --     + deep literal CLet-wrapped continuation stack test.
+  let mkAliasChain :: Int -> IR.CoreExpr -> IR.CoreExpr -> IR.CoreExpr
+      mkAliasChain 0 _ s = stRet s
+      mkAliasChain k arr s =
+        let ak = name (fromIntegral (46000 + 3 * k))
+            bk = name (fromIntegral (46001 + 3 * k))
+            xk = name (fromIntegral (46002 + 3 * k))
+         in IR.CLet ak IR.RepPtr (readST arr (intLit 0))
+              (stBind (IR.CVar ak)
+                (IR.CLet bk IR.RepPtr (prim T.PQuotInt [prim T.PAddInt [s, intLit 1], intLit 2])
+                  (lamE xk (mkAliasChain (k - 1) arr (prim T.PAddInt [IR.CVar xk, IR.CVar bk])))))
+      aliasArr = name 46000
+      aliasChainProg =
+        runSTApp
+          (stBind (prim T.PNewSTArray [intLit 2, intLit 3])
+            (lamE aliasArr (mkAliasChain 500 (IR.CVar aliasArr) (intLit 1))))
+      capAct = name 47990
+      capA1 = name 47991
+      capA2 = name 47992
+      capAliasProg =
+        runSTApp
+          (IR.CLet capAct IR.RepPtr (prim T.PNewSTArray [intLit 1, intLit 7])
+            (stBind (IR.CVar capAct)
+              (lamE capA1
+                (stBind (IR.CVar capAct)
+                  (lamE capA2 (readST (IR.CVar capA2) (intLit 0)))))))
+      mkDeepLitLets :: Int -> IR.CoreExpr -> IR.CoreExpr
+      mkDeepLitLets 0 inner = inner
+      mkDeepLitLets k inner =
+        IR.CLet (name (fromIntegral (50000 + k))) IR.RepPtr (intLit (fromIntegral k)) (mkDeepLitLets (k - 1) inner)
+      deepX = name 50000
+      deepLetProg =
+        runSTApp
+          (stBind (stRet (intLit 7))
+            (mkDeepLitLets 8192 (lamE deepX (stRet (IR.CVar deepX)))))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty False S.empty cs M.empty aliasChainProg of
+    T.Left err -> fail ("State# Step 2 P1-a bounded alias chain failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "State# Step 2 P1-a 500-step single-use alias chain compiles cleanly with inline state.valid." True
+        ("state.valid." `isInfixOf` ir)
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty False S.empty cs M.empty capAliasProg of
+    T.Left err -> fail ("State# Step 2 P1-a true-capture alias negative control failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          newArrCount = length [l | l <- lines ir, "call ptr @mlf_st_new_array(" `isInfixOf` l]
+      check "State# Step 2 P1-a true-capture alias does NOT inline/duplicate newSTArray action" True
+        (newArrCount == 0 && "call ptr @mlf_execute_st_lazy(" `isInfixOf` ir)
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty False S.empty cs M.empty deepLetProg of
+    T.Left err -> fail ("State# Step 2 P1-b 8192-deep literal CLet-wrapped continuation failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "State# Step 2 P1-b 8192-deep literal CLet-wrapped continuation peels cleanly with 0 @mlf.application.inline" True
+        (not ("@mlf.application.inline" `isInfixOf` ir) && not ("call ptr @mlf_execute_st_lazy(" `isInfixOf` ir))
 
 wave4cChecks :: IO ()
 wave4cChecks = do
