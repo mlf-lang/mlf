@@ -85,6 +85,14 @@ operator names in import/export lists and qualified symbolic syntax where
 supported. `MLF.Primitive` remains the only reserved native builtin module and
 handwritten host facade, not a per-source generated import overlay.
 
+### Positional newtypes
+
+Shared modules can declare a distinct type with one constructor and one
+positional field, for example `newtype Build a = Build (Int -> (a, Int))`.
+The field follows the shared datatype rules and cannot carry a strictness
+mark. Record syntax remains outside the shared subset. The constructor,
+pattern and export rules are described in the [language reference](../reference.md).
+
 ### Let, recursion, signatures and layout
 
 Shared `let` uses ordinary Haskell recursive scope, including within a group.

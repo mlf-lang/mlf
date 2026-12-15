@@ -2968,7 +2968,7 @@ module MLF.Tests.SharedFrontend where {
       ["f a = a\n  %% 2", "f a = a %%\n  2"] &&
       all (\s -> isLeft (mlfParse s)) ["f a = a\n%% 2","f a = a %%\n2"]);
     check "source-only declaration boundary"
-      (all reject ["data R = R { field :: Int }","infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int","newtype N = N Int"]);
+      (all reject ["data R = R { field :: Int }","infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int","newtype N = N { unN :: Int }"]);
     check "shared operators and fixities stay fixed" (all reject
       ["main = (1 +)","main = (+ 1)","a %% b = a","a + b = a","main = f . g","main = a <> b","main = a <$> b",
        "instance C Int where { (%%) a b = a }","instance C Int where { (.) a b = a }",
@@ -4859,9 +4859,42 @@ module MLF.Tests.SharedFrontend where {
       "data Maybe a = Nothing | Just a\ndata T = T (Maybe !Int)\n1" Parsing "";
     expectPhase "strictness bang in type synonym rejected" ImplicitPrelude M.empty
       "type S = !Int\n1" Parsing "";
-    check "shared-haskell-v1 rejects newtype, bang operator and nested strict field bang while accepting positional strict fields"
-      (reject "newtype N = MkN Int\nmain = 1" &&
-       reject "main = 1 ! 2" &&
+    check "shared newtypes require one constructor with one positional field and no bang"
+      (all reject ["newtype N = A Int | B Int", "newtype N = N", "newtype N = N Int Int",
+                   "newtype N = N !Int", "newtype N = N Int\ntype Alias = N"]);
+    let {
+      wrappers = prologue ++ unlines
+        [ "module Wrappers (Build(..), Tree(..), IntMap(..), Hidden) where"
+        , "import MLF.Primitive"
+        , "newtype Build a = Build (Int -> (a, Int))"
+        , "data Tree a = Leaf a"
+        , "newtype IntMap a = IntMap (Tree a)"
+        , "newtype Hidden = Secret Int"
+        ];
+      consumer body = C.compileModulesWithPrelude NoImplicitPrelude
+        (M.singleton "Wrappers" ("Wrappers.hs", wrappers)) "Example.hs"
+        (source ("import qualified Wrappers as W\n" ++ body))
+    };
+    lazyResult <- consumer (unlines
+      [ "run (W.Build f) = f 40"
+      , "wrap ctor x = ctor (W.Leaf x)"
+      , "ignore (W.IntMap _) = seq W.IntMap 2"
+      , "main = case run (W.Build (\\n -> (wrap W.IntMap n, panic \"unused\"))) of"
+      , "  (W.IntMap (W.Leaf x), _) -> seq (W.Leaf (panic \"data\")) (x + ignore (panic \"lazy\"))"
+      ]);
+    lazyCompiled <- recursiveRight "shared imported newtypes" (mapLeft C.prettyError lazyResult);
+    groundLocalInt "shared higher-order constructors and lazy newtype patterns" (C.compiledTerm lazyCompiled) 42;
+    strictResult <- consumer "apply f x = f x\nmain = seq (apply W.IntMap (panic \"forced\")) 1";
+    strictCompiled <- recursiveRight "shared newtype seq" (mapLeft C.prettyError strictResult);
+    expectTermPanic "seq forces the wrapped field through an unapplied constructor" (C.compiledTerm strictCompiled) "forced";
+    hiddenResult <- consumer "main = W.Secret 1";
+    check "shared newtype exports preserve constructor hiding"
+      (case hiddenResult of { Left (CompileError ModuleResolution _) -> True; _ -> False });
+    nominalResult <- consumer "main :: W.Tree Int\nmain = W.IntMap (W.Leaf 1)";
+    check "shared newtypes are distinct from their representation"
+      (case nominalResult of { Left (CompileError Inference _) -> True; _ -> False });
+    check "shared-haskell-v1 rejects bang operator and nested strict field bang while accepting positional strict fields"
+      (reject "main = 1 ! 2" &&
        reject "data M a = M a\ndata S = S (M !Int)\nmain = 1" &&
        isLeft (P.parseModule "LegacyStrict.emlf" "-- mlf:syntax legacy-emlf-v1\ndata S = S !Int\nmain = 1\n") &&
        (case parse "data S a = S !Int a\nmain = 1" of {
