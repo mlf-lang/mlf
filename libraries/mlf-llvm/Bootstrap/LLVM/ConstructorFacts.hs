@@ -23,28 +23,37 @@ module Bootstrap.LLVM.ConstructorFacts
     lookupWrapper,
     resolveWrapperIds,
     remapWrapperIds,
+    isNewtypeCtor,
+    lookupNewtypeWrapper,
+    erasedNewtypeCtors,
+    nullNewtypes,
+    resolveNewtypeWrapperIds,
     factMap,
     wrapperMap,
   )
 where
 
 import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.RuntimeIR as IR
+import qualified Bootstrap.Set as S
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
 
 -- Single Source of Truth (SSOT) for constructor field strictness, monomorphic
--- field RuntimeReps, and exact frontend $strict$/$newtype$ wrapper keys,
--- backed directly by unit-level read-only Bootstrap.RuntimeIR.ConTable.
-data ConstructorFieldFacts = ConstructorFieldFacts IR.ConTable
+-- field RuntimeReps, exact frontend $strict$ wrapper keys (backed directly by
+-- unit-level read-only Bootstrap.RuntimeIR.ConTable), and cleanly separated
+-- erased newtype constructors/wrappers (never mixed into strictWrappers).
+data ConstructorFieldFacts
+  = ConstructorFieldFacts IR.ConTable (Map String String) (Set String)
 
 emptyFacts :: ConstructorFieldFacts
-emptyFacts = ConstructorFieldFacts IR.emptyConTable
+emptyFacts = ConstructorFieldFacts IR.emptyConTable M.empty S.empty
 
 conTable :: ConstructorFieldFacts -> IR.ConTable
-conTable (ConstructorFieldFacts tbl) = tbl
+conTable (ConstructorFieldFacts tbl _ _) = tbl
 
 eqBoolList :: [Bool] -> [Bool] -> Bool
 eqBoolList xs ys =
@@ -57,12 +66,6 @@ eqBoolList xs ys =
       case ys of
         [] -> False
         b : br -> (a == b) && eqBoolList ar br
-
-mergeStrictBits :: [Bool] -> [Bool] -> [Bool]
-mergeStrictBits left right =
-  if L.length left == L.length right
-    then L.zipWith (||) left right
-    else if L.null left then right else left
 
 validateBits :: Map String (Int, Int) -> String -> [Bool] -> Maybe [Bool]
 validateBits constructors ctor bits =
@@ -97,23 +100,22 @@ recordStrictRow constructors acc@(byCtor, byWrapper) (ctor, bits, wrapperKey) =
 
 recordNewtypeRow ::
   Map String (Int, Int) ->
-  (Map String [Bool], Map String (String, [Bool])) ->
+  (Map String String, Set String) ->
   (String, String, String) ->
-  (Map String [Bool], Map String (String, [Bool]))
-recordNewtypeRow constructors acc@(byCtor, byWrapper) (_, ctor, wrapperKey) =
+  (Map String String, Set String)
+recordNewtypeRow constructors acc@(byWrapper, ctors) (_, ctor, wrapperKey) =
   case M.lookup compareString ctor constructors of
     Just (_, 1) ->
-      let bits = [True]
-          nextByCtor = M.insertWith compareString mergeStrictBits ctor bits byCtor
+      let nextCtors = S.insert compareString ctor ctors
           nextByWrapper =
             if eqString wrapperKey ""
               then byWrapper
-              else M.insert compareString wrapperKey (ctor, bits) byWrapper
-       in seq nextByCtor (seq nextByWrapper (nextByCtor, nextByWrapper))
+              else M.insert compareString wrapperKey ctor byWrapper
+       in seq nextCtors (seq nextByWrapper (nextByWrapper, nextCtors))
     _ -> acc
 
--- Build unit-level ConTable once from DataDecls + .mlfci frontendStrictFields
--- and frontendNewtypes metadata.
+-- Build unit-level ConTable once from DataDecls + .mlfci frontendStrictFields,
+-- keeping frontendNewtypes strictly separated from boxed strictWrappers.
 fromDeclarations ::
   [DataDecl] ->
   Map String (Int, Int) ->
@@ -123,11 +125,11 @@ fromDeclarations ::
 fromDeclarations decls constructors strictRows newtypeRows =
   let afterStrict =
         L.foldlStrict (recordStrictRow constructors) (M.empty, M.empty) strictRows
-      afterAll =
-        L.foldlStrict (recordNewtypeRow constructors) afterStrict newtypeRows
-   in case afterAll of
-        (byCtor, byWrapper) ->
-          ConstructorFieldFacts (IR.buildConTable decls byCtor byWrapper)
+      afterNewtypes =
+        L.foldlStrict (recordNewtypeRow constructors) (M.empty, S.empty) newtypeRows
+   in case (afterStrict, afterNewtypes) of
+        ((byCtor, byWrapper), (ntWrappers, ntCtors)) ->
+          ConstructorFieldFacts (IR.buildConTable decls byCtor byWrapper) ntWrappers ntCtors
 
 fromFrontendMetadata ::
   Map String (Int, Int) ->
@@ -137,29 +139,32 @@ fromFrontendMetadata ::
 fromFrontendMetadata = fromDeclarations []
 
 -- Merge whole-program inferred strictness facts with frontend ConTable
--- (strictly strengthening strictBits while preserving DataDecl fieldReps).
+-- (strictly strengthening strictBits while preserving DataDecl fieldReps
+-- and keeping erased newtype constructors separated).
 mergeFacts ::
   Map String (Int, Int) ->
   ConstructorFieldFacts ->
   Map String [Bool] ->
   ConstructorFieldFacts
-mergeFacts constructors (ConstructorFieldFacts tbl) inferred =
+mergeFacts constructors (ConstructorFieldFacts tbl ntWrappers ntCtors) inferred =
   let validInferred =
         L.foldlStrict
           ( \acc (ctor, bits) ->
-              case validateBits constructors ctor bits of
-                Nothing -> acc
-                Just validBits ->
-                  let next = M.insert compareString ctor validBits acc in seq next next
+              if S.member compareString ctor ntCtors
+                then acc
+                else case validateBits constructors ctor bits of
+                  Nothing -> acc
+                  Just validBits ->
+                    let next = M.insert compareString ctor validBits acc in seq next next
           )
           M.empty
           (M.toList inferred)
-   in ConstructorFieldFacts (IR.mergeConTableStrict validInferred tbl)
+   in ConstructorFieldFacts (IR.mergeConTableStrict validInferred tbl) ntWrappers ntCtors
 
 intersectFacts :: ConstructorFieldFacts -> ConstructorFieldFacts -> ConstructorFieldFacts
 intersectFacts
-  (ConstructorFieldFacts (IR.ConTable leftInfos leftWrappers))
-  (ConstructorFieldFacts (IR.ConTable rightInfos rightWrappers)) =
+  (ConstructorFieldFacts (IR.ConTable leftInfos leftWrappers) leftNtWrappers leftNtCtors)
+  (ConstructorFieldFacts (IR.ConTable rightInfos rightWrappers) rightNtWrappers rightNtCtors) =
     let interInfos =
           L.foldlStrict
             ( \acc (ctor, IR.ConInfo a1 b1 r1) ->
@@ -188,25 +193,71 @@ intersectFacts
             )
             M.empty
             (M.toList leftWrappers)
-     in ConstructorFieldFacts (IR.ConTable interInfos interWrappers)
+        interNtWrappers =
+          L.foldlStrict
+            ( \acc (key, c1) ->
+                case M.lookup compareString key rightNtWrappers of
+                  Just c2 ->
+                    if eqString c1 c2
+                      then let next = M.insert compareString key c1 acc in seq next next
+                      else acc
+                  Nothing -> acc
+            )
+            M.empty
+            (M.toList leftNtWrappers)
+        interNtCtors =
+          S.fromList
+            compareString
+            (L.filter (\c -> S.member compareString c rightNtCtors) (S.toList leftNtCtors))
+     in ConstructorFieldFacts (IR.ConTable interInfos interWrappers) interNtWrappers interNtCtors
 
 isFieldStrict :: ConstructorFieldFacts -> String -> Int -> Bool
-isFieldStrict (ConstructorFieldFacts tbl) ctor idx = IR.conFieldStrict tbl ctor idx
+isFieldStrict (ConstructorFieldFacts tbl _ _) ctor idx = IR.conFieldStrict tbl ctor idx
 
 hasStrictField :: ConstructorFieldFacts -> String -> Bool
 hasStrictField facts ctor = L.any (\b -> b) (constructorStrictBits facts ctor)
 
 fieldRep :: ConstructorFieldFacts -> String -> Int -> IR.RuntimeRep
-fieldRep (ConstructorFieldFacts tbl) ctor idx = IR.conFieldRep tbl ctor idx
+fieldRep (ConstructorFieldFacts tbl _ _) ctor idx = IR.conFieldRep tbl ctor idx
 
 constructorStrictBits :: ConstructorFieldFacts -> String -> [Bool]
-constructorStrictBits (ConstructorFieldFacts tbl) ctor =
+constructorStrictBits (ConstructorFieldFacts tbl _ _) ctor =
   case IR.lookupConInfo tbl ctor of
     Nothing -> []
     Just info -> IR.conInfoStrictBits info
 
 lookupWrapper :: ConstructorFieldFacts -> String -> Maybe (String, [Bool])
-lookupWrapper (ConstructorFieldFacts tbl) key = IR.lookupConWrapper tbl key
+lookupWrapper (ConstructorFieldFacts tbl _ _) key = IR.lookupConWrapper tbl key
+
+isNewtypeCtor :: ConstructorFieldFacts -> String -> Bool
+isNewtypeCtor (ConstructorFieldFacts _ _ ntCtors) ctor =
+  S.member compareString ctor ntCtors
+
+lookupNewtypeWrapper :: ConstructorFieldFacts -> String -> Maybe String
+lookupNewtypeWrapper (ConstructorFieldFacts _ ntWrappers _) key =
+  M.lookup compareString key ntWrappers
+
+erasedNewtypeCtors :: ConstructorFieldFacts -> Set String
+erasedNewtypeCtors (ConstructorFieldFacts _ _ ntCtors) = ntCtors
+
+nullNewtypes :: ConstructorFieldFacts -> Bool
+nullNewtypes (ConstructorFieldFacts _ ntWrappers ntCtors) =
+  M.null ntWrappers && S.null ntCtors
+
+resolveNewtypeWrapperIds :: ConstructorFieldFacts -> [(String, Int)] -> IntSet
+resolveNewtypeWrapperIds facts keyIds =
+  if nullNewtypes facts
+    then IS.empty
+    else
+      L.foldlStrict
+        ( \acc (key, nid) ->
+            case lookupNewtypeWrapper facts key of
+              Nothing -> acc
+              Just _ ->
+                let next = IS.insert nid acc in seq next next
+        )
+        IS.empty
+        keyIds
 
 resolveWrapperIds :: ConstructorFieldFacts -> [(String, Int)] -> IntMap (String, [Bool])
 resolveWrapperIds facts keyIds =
@@ -241,8 +292,8 @@ remapWrapperIds (IntMap tree) oldWrappers =
        in walk IM.empty tree
 
 factMap :: ConstructorFieldFacts -> Map String [Bool]
-factMap (ConstructorFieldFacts tbl) =
+factMap (ConstructorFieldFacts tbl _ _) =
   M.map IR.conInfoStrictBits (IR.conTableInfos tbl)
 
 wrapperMap :: ConstructorFieldFacts -> Map String (String, [Bool])
-wrapperMap (ConstructorFieldFacts tbl) = IR.conTableWrappers tbl
+wrapperMap (ConstructorFieldFacts tbl _ _) = IR.conTableWrappers tbl

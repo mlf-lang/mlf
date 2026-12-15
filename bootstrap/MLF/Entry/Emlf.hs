@@ -159,13 +159,14 @@ requireResult result = case result of
 compileCrateLLVMInSession session verifyAll file prefix emission = do
   compiled <- ioBind (CrateSession.compileInSession session verifyAll Prepared.installCompilerPrelude file prefix) requireResult
   let retained = CrateSession.sessionObjects session
+      newtypeRows = Prepared.compiledNewtypes compiled
       link = ioBind (Prepared.linkCompiledCrateRetaining retained compiled) requireResult
   case emission of
-    DirectLLVM -> do checked <- link; printLLVM (emitExecutable checked)
+    DirectLLVM -> do checked <- link; printLLVM (emitExecutableWithNewtypes newtypeRows checked)
     CachedLLVM cache report -> do
       checked <- link
       emitCachedCrateUsing
-        (CrateCodegen.emitCrateCheckedUsing (ioReturn (CrateSession.compiledCompilerDigest compiled)))
+        (CrateCodegen.emitCrateCheckedWithNewtypesUsing newtypeRows (ioReturn (CrateSession.compiledCompilerDigest compiled)))
         cache
         (Just report)
         checked
@@ -238,7 +239,7 @@ buildCommand mode paths arguments = case arguments of
     PlanBuild.runDag contextPath invocation resultFile reportFile
   _ ->
     if L.elem eqString "--plan" arguments
-      then PlanBuild.run emitExecutable arguments
+      then PlanBuild.run emitExecutableWithNewtypes arguments
       else NativeBuild.run mode paths arguments
 
 verifiedBuild arguments = case arguments of
@@ -355,10 +356,11 @@ checkSharedFiles files =
 -- All CLI crate routes use the same admitted Prelude and closed-program
 -- linking path, so retained and disk roots share exact codegen cache keys.
 cachedCrateUsing cache file report = do
-  linked <- Prepared.linkCrateFile file
+  linked <- Prepared.linkCrateFileWithNewtypes file
   case linked of
     Left message -> fatal message
-    Right checked -> emitCachedCrate cache report checked
+    Right (checked, newtypeRows) ->
+      emitCachedCrateUsing (CrateCodegen.emitCrateCheckedWithNewtypes newtypeRows) cache report checked
 
 emitCachedCrate = emitCachedCrateUsing CrateCodegen.emitCrateChecked
 
@@ -397,10 +399,10 @@ crateCommand command args file = do
             "reference_validate_ms",
             "fragment_validate_ms"
           ]
-  result <- Host.phaseIO profile "other_ms" (Prepared.linkCrateFileProfiled profile file)
+  result <- Host.phaseIO profile "other_ms" (Prepared.linkCrateFileWithNewtypesProfiled profile file)
   case result of
     Left message -> do Host.writePhaseProfile profilePath profile; fatal message
-    Right checked -> case command of
+    Right (checked, newtypeRows) -> case command of
       PrintSource _ -> do
         putStrLn (Pretty.prettyTerm (Checked.term checked))
         Host.writePhaseProfile profilePath profile
@@ -408,7 +410,7 @@ crateCommand command args file = do
       EmitSource -> do
         prepared <- case checkExecutable checked of
           Left message -> ioReturn (Left message)
-          Right () -> LLVM.prepareCheckedProfiled profile False checked
+          Right () -> LLVM.prepareCheckedWithNewtypesProfiled newtypeRows profile False checked
         case prepared of
           Left message -> do Host.writePhaseProfile profilePath profile; fatal message
           Right entry -> do
@@ -444,7 +446,7 @@ sourceCommand mode paths command args arguments = case parseSource True argument
           putStrLn ("-- type: " ++ Prepared.sourceType result)
           putStrLn (Pretty.prettyTerm (Prepared.compiledTerm result))
         RunSource -> runExecutable args (Prepared.checkedTerm result)
-        EmitSource -> printLLVM (emitExecutable (Prepared.checkedTerm result))
+        EmitSource -> printLLVM (emitExecutableWithNewtypes (Prepared.frontendNewtypes result) (Prepared.checkedTerm result))
         _ -> fatal "invalid source command"
 
 -- Use the normal file compiler, printer and target checker with each row's
@@ -546,9 +548,12 @@ checkExecutable :: Checked.CheckedTerm -> Either String ()
 checkExecutable checked = TargetType.checkExecutableType (Checked.typeOf checked)
 
 emitExecutable :: Checked.CheckedTerm -> Either String [String]
-emitExecutable checked = do
+emitExecutable = emitExecutableWithNewtypes []
+
+emitExecutableWithNewtypes :: [(String, String, String)] -> Checked.CheckedTerm -> Either String [String]
+emitExecutableWithNewtypes newtypeRows checked = do
   checkExecutable checked
-  LLVM.emitCheckedChunks False checked
+  LLVM.emitCheckedChunksWithNewtypes newtypeRows False checked
 
 runExecutable :: [String] -> Checked.CheckedTerm -> IO ()
 runExecutable args checked = do

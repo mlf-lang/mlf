@@ -8,11 +8,12 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module Bootstrap.SourceCrate (Compilation, compile, compileClosed, compileScriptWith, sourceProfileKey, needsBuiltin, close, finish, checkedTerm, sourceType, dictionaryIdentities, nameMap) where
+module Bootstrap.SourceCrate (Compilation, compile, compileClosed, compileScriptWith, sourceProfileKey, needsBuiltin, close, finish, finishWithNewtypes, checkedTerm, sourceType, dictionaryIdentities, nameMap, frontendNewtypes) where
 
 import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.Crate as Crate
 import qualified Bootstrap.CrateArtifact as Artifact
+import qualified Bootstrap.CrateCodegen as CrateCodegen
 import qualified Bootstrap.CrateGraph as CrateGraph
 import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.ImportParameters as Parameters
@@ -175,18 +176,25 @@ insertScriptEntry entry expression = case expression of
   SLetRec members body -> mapEither (SLetRec members) (insertScriptEntry entry body)
   _ -> Left "class lowering lost the script expression boundary"
 
-data Compilation = Compilation Checked.CheckedTerm String (Map String String) Modules.Names
+data Compilation = Compilation Checked.CheckedTerm String (Map String String) Modules.Names [(String, String, String)]
 
-checkedTerm (Compilation checked _ _ _) = checked
+checkedTerm (Compilation checked _ _ _ _) = checked
 
-sourceType (Compilation _ rendered _ _) = rendered
+sourceType (Compilation _ rendered _ _ _) = rendered
 
-dictionaryIdentities (Compilation _ _ names _) = names
+dictionaryIdentities (Compilation _ _ names _ _) = names
 
-nameMap (Compilation _ _ _ (Modules.Names names)) = names
+nameMap (Compilation _ _ _ (Modules.Names names) _) = names
+
+frontendNewtypes (Compilation _ _ _ _ newtypes) = newtypes
 
 finish :: Session.SourceRoot -> Checked.CheckedTerm -> Compilation
 finish root checked =
+  let ownNewtypes = CrateCodegen.interfaceNewtypeRows (Artifact.objectInterface (Session.rootObject root))
+   in finishWithNewtypes ownNewtypes root checked
+
+finishWithNewtypes :: [(String, String, String)] -> Session.SourceRoot -> Checked.CheckedTerm -> Compilation
+finishWithNewtypes newtypes root checked =
   let display = Modules.displayNames (Session.rootDisplayNames root)
       dictionaries = Session.rootDictionaryNames root
    in Compilation
@@ -194,11 +202,13 @@ finish root checked =
         (display (Classes.prettyQualified dictionaries (Checked.typeOf checked)))
         dictionaries
         (Session.rootNames root)
+        newtypes
 
 close :: [Artifact.CrateObject] -> Session.SourceRoot -> Either CompileError Compilation
 close dependencies root = do
   let object = Session.rootObject root
       iface = Artifact.objectInterface object
       objects = if null (Artifact.crateDependencies iface) then [object] else object : dependencies
+      newtypes = CrateCodegen.closureNewtypeRows (map Artifact.objectInterface objects)
   checked <- Compiler.atPhase Verification (Artifact.linkCheckedObjects objects (Artifact.crateId iface))
-  Right (finish root checked)
+  Right (finishWithNewtypes newtypes root checked)

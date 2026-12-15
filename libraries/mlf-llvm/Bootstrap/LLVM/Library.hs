@@ -30,6 +30,7 @@ module Bootstrap.LLVM.Library
   import qualified Bootstrap.LLVM.Build as Build;
   import qualified Bootstrap.LLVM.Codegen as Codegen;
   import qualified Bootstrap.LLVM.ConstructorFacts as CF;
+  import qualified Bootstrap.LLVM.NewtypeErasure as NE;
   import qualified Bootstrap.LLVM.Optimize as Optimize;
   import qualified Bootstrap.LLVM.ScalarHint as SH;
   import qualified Bootstrap.LLVM.WorkerWrapper as WW;
@@ -342,44 +343,6 @@ module Bootstrap.LLVM.Library
   importSlotExpr prefix importCount exportCount index =
     "getelementptr inbounds (" ++ globalsType importCount exportCount ++ ", ptr @" ++ prefix ++
     "_globals, i32 0, i32 1, i64 " ++ showInt index ++ ")";
-  maxErasedNameId :: IR.CoreExpr -> Int;
-  maxErasedNameId root = let {
-    patMax acc pat = case pat of {
-      XConstructorPattern _ fields -> foldlStrict (\m opt -> case opt of {
-        Nothing -> m; Just n -> max m (Optimize.nameId n)
-      }) acc fields;
-      XDefaultPattern (Just n) -> max acc (Optimize.nameId n);
-      XDefaultPattern Nothing -> acc
-    };
-    go acc todo = case todo of {
-      [] -> acc;
-      (:) term rest -> case term of {
-        IR.CVar n -> let { next = max acc (Optimize.nameId n) } in seq next (go next rest);
-        IR.CLam n _ body -> let { next = max acc (Optimize.nameId n) } in seq next (go next ((:) body rest));
-        IR.CApp f arg -> go acc ((:) f ((:) arg rest));
-        IR.CLet n _ rhs body -> let { next = max acc (Optimize.nameId n) } in seq next (go next ((:) rhs ((:) body rest)));
-        IR.CLetRec defs body -> let {
-          next = foldlStrict (\m ((,,) n _ _) -> max m (Optimize.nameId n)) acc defs;
-          more = foldlStrict (\xs ((,,) _ _ rhs) -> (:) rhs xs) ((:) body rest) defs
-        } in seq next (go next more);
-        IR.CJoin _ j params rhs body -> let {
-          next = foldlStrict (\m ((,) _ p) -> max m (Optimize.nameId p)) (max acc (Optimize.nameId j)) params
-        } in seq next (go next ((:) rhs ((:) body rest)));
-        IR.CJoinRec _ defs body -> let {
-          next = foldlStrict (\m ((,,) j params _) ->
-            foldlStrict (\k ((,) _ p) -> max k (Optimize.nameId p)) (max m (Optimize.nameId j)) params) acc defs;
-          more = foldlStrict (\xs ((,,) _ _ rhs) -> (:) rhs xs) ((:) body rest) defs
-        } in seq next (go next more);
-        IR.CJump j args -> let { next = max acc (Optimize.nameId j) } in seq next (go next (append args rest));
-        IR.CCase scrutinee mb _ arms -> let {
-          a0 = case mb of { Nothing -> acc; Just n -> max acc (Optimize.nameId n) };
-          next = foldlStrict (\m (IR.CoreAlt p _) -> patMax m p) a0 arms;
-          more = foldlStrict (\xs (IR.CoreAlt _ b) -> (:) b xs) ((:) scrutinee rest) arms
-        } in seq next (go next more);
-        _ -> go acc rest
-      }
-    }
-  } in go 0 [root];
   data SpineFrame
     = FrameLet XName IR.RuntimeRep IR.CoreExpr
     | FrameLetRec ([] ((,,) XName IR.RuntimeRep IR.CoreExpr));
@@ -448,7 +411,7 @@ module Bootstrap.LLVM.Library
   liftExportLeaves :: Int -> Bool -> IR.CoreExpr -> (,) IR.CoreExpr ([] ((,) Int XName));
   liftExportLeaves logicalCount hasOuterFactory body =
     if logicalCount <= 0 then (,) body [] else let {
-      startId = maxErasedNameId body + 1;
+      startId = NE.maxCoreNameId body + 1;
       applyLogical expr = case liftLogicalProduct startId logicalCount expr of {
         (,,,) _ liftedRev expr' slots ->
           (,) (foldlStrict (\rest ((,) n rhs) -> IR.CLet n IR.RepPtr rhs rest) expr' liftedRev) slots
@@ -531,6 +494,52 @@ module Bootstrap.LLVM.Library
     emitClosedCrateLibraryWithDirectAndFacts [] [] IM.empty []
       importCount logicalExportCount hasOuterFactory directByImport closed;
 
+  -- Both a library factory and an executable root put import lambdas
+  -- outside the definition spine. Resolve each slot from its actual binder
+  -- before walking the spine, keeping its original runtime representation.
+  eraseWithImports ::
+    CF.ConstructorFieldFacts -> IntSet -> [] (Maybe String) -> IR.CoreExpr -> IR.CoreExpr;
+  eraseWithImports facts locals keys term = let {
+    go imports frames remaining body = case remaining of {
+      [] -> foldlStrict (\inner ((,) n rep) -> IR.CLam n rep inner)
+              (NE.eraseNewtypesWithDefs facts locals imports body) frames;
+      (:) opt rest -> case body of {
+        IR.CLam n rep inner -> let {
+          next = case opt of {
+            Nothing -> imports;
+            Just key -> case CF.lookupNewtypeWrapper facts key of {
+              Nothing -> imports;
+              Just _ -> IS.insert (Optimize.nameId n) imports
+            }
+          }
+        } in seq next (go next ((:) ((,) n rep) frames) rest inner);
+        _ -> NE.eraseNewtypesWithDefs facts locals IS.empty term
+      }
+    }
+  } in go IS.empty [] keys term;
+
+  eraseLibraryCore ::
+    CF.ConstructorFieldFacts -> Int -> IntMap String -> IntSet -> IR.CoreExpr -> IR.CoreExpr;
+  eraseLibraryCore facts count keys locals term =
+    if CF.nullNewtypes facts then term
+    else let {
+      ordinary = NE.eraseNewtypesWithDefs facts locals IS.empty term;
+      factory = eraseWithImports facts locals (map (\i -> IM.lookup i keys) (range 0 (count - 1)))
+    } in if count <= 0 then ordinary
+    else case term of {
+      IR.CLet f rep rhs body ->
+        case matchPair2 body of {
+          Just ((,) (IR.CCon "()") (IR.CVar used)) ->
+            if Optimize.eqName f used then IR.CLet f rep (factory rhs) body else ordinary;
+          _ -> ordinary
+        };
+      _ -> case matchPair2 term of {
+        Just ((,) (IR.CCon "()") rhs) ->
+          IR.CApp (IR.CApp (IR.CCon "(,)") (IR.CCon "()")) (factory rhs);
+        _ -> ordinary
+      }
+    };
+
   emitClosedCrateLibraryWithDirectAndFacts ::
     [] ((,,) String ([] Bool) String) ->
     [] ((,,) String String String) ->
@@ -559,11 +568,14 @@ module Bootstrap.LLVM.Library
             ctorFacts = CF.fromDeclarations ds tags strictRows newtypeRows;
             rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
             trackedIds = IM.keysSet rawLocalWrappers;
+            rawErased = X.erase checkedTerm;
+            localNewtypeIds = CF.resolveNewtypeWrapperIds ctorFacts localKeyIds;
+            erased = eraseLibraryCore ctorFacts importCount importKeys localNewtypeIds rawErased;
             optPair =
               seq ctorFacts
                 (seq rawLocalWrappers
                    (seq trackedIds
-                      (Optimize.optimizeCheckedWithTrackedOrigins trackedIds (X.erase checkedTerm))));
+                      (Optimize.optimizeCheckedWithTrackedOrigins trackedIds erased)));
             optimized = fst optPair;
             origins = snd optPair };
       unwrapped <- if importCount <= 0 then Right optimized else unwrapFactoryWrapper optimized;
@@ -708,11 +720,15 @@ module Bootstrap.LLVM.Library
           ctorFacts = CF.fromDeclarations ds tags strictRows newtypeRows;
           rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
           trackedIds = IS.union (IM.keysSet rawLocalWrappers) (IM.keysSet rawDirectWorkers);
+          rawErased = X.erase checkedTerm;
+          localNewtypeIds = CF.resolveNewtypeWrapperIds ctorFacts localKeyIds;
+          erased = if CF.nullNewtypes ctorFacts then rawErased
+                   else eraseWithImports ctorFacts localNewtypeIds (map (\p -> Just (snd p)) plain) rawErased;
           optPair =
             seq ctorFacts
               (seq rawLocalWrappers
                  (seq trackedIds
-                    (Optimize.optimizeCheckedWithTrackedOrigins trackedIds (X.erase checkedTerm))));
+                    (Optimize.optimizeCheckedWithTrackedOrigins trackedIds erased)));
           optimized = fst optPair;
           origins = snd optPair;
           directMap =

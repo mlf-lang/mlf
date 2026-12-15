@@ -272,7 +272,7 @@ runStandalone selected roots sourceText outputText requestedBuild = do
       let sourceInputs = Prepared.compiledInputs value
       protect output (S.map S.fst sourceInputs)
       _ <- validateSources sourceInputs
-      case LLVM.emitCheckedChunks True (Prepared.checkedTerm value) of
+      case LLVM.emitCheckedChunksWithNewtypes (Prepared.frontendNewtypes value) True (Prepared.checkedTerm value) of
         Left msg -> fatal msg
         Right chunks -> do
           let selectedBuild =

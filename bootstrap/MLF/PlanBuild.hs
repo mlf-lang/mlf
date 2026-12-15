@@ -140,7 +140,7 @@ emitFused emit b session native root deps = do
           _ -> O.fatal "invalid generated native request"
       else do
         checked <- ioBind (Prepared.linkCompiledCrateRetaining (Session.sessionObjects session) compiled) requireResult
-        requireResult (emit checked)
+        requireResult (emit (Prepared.compiledNewtypes compiled) checked)
   writeFile (dir ++ "/program.ll") (S.concatStrings chunks)
   choices <- if native then J.read report else ioReturn B.emptyNativeReport
   inventory <- B.nativeLinkInventory rows choices
@@ -275,10 +275,11 @@ runEmitLLVMInterface fullArgs rest output = case rest of
     writeOutputChunks output chunks
     ioReturn (Right ())
   [metadataFile, "--cache", cache, "--query-report", report] -> do
-    linked <- Prepared.linkCrateFile metadataFile
+    linked <- Prepared.linkCrateFileWithNewtypes metadataFile
     case linked of
       Left message -> ioReturn (Left message)
-      Right checked -> emitCachedOutput CrateCodegen.emitCrateChecked cache report checked output
+      Right (checked, newtypeRows) ->
+        emitCachedOutput (CrateCodegen.emitCrateCheckedWithNewtypes newtypeRows) cache report checked output
   _ -> unsupportedCommand fullArgs
 
 runEmitLLVMSpec :: Session.CompilationSession -> [String] -> String -> String -> [String] -> String -> IO (Either String ())
@@ -309,7 +310,7 @@ runEmitLLVMSpec session fullArgs spec prefix opts output = case opts of
           Left message -> ioReturn (Left message)
           Right checked ->
             emitCachedOutput
-              (CrateCodegen.emitCrateCheckedUsing (ioReturn (Session.compiledCompilerDigest compiled)))
+              (CrateCodegen.emitCrateCheckedWithNewtypesUsing (Prepared.compiledNewtypes compiled) (ioReturn (Session.compiledCompilerDigest compiled)))
               cache
               report
               checked
@@ -399,7 +400,7 @@ compileTarget emit b pkg name target strategy =
     else compileInPlan emit b pkg name target strategy
 
 compileInPlan ::
-  (Checked.CheckedTerm -> Either String [String]) ->
+  ([(String, String, String)] -> Checked.CheckedTerm -> Either String [String]) ->
   B.Builder ->
   M.Package ->
   String ->

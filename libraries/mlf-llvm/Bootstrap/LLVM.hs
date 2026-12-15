@@ -2,7 +2,7 @@
 {-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
-module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, ioType, dataConstructors, constructorEntry, entryConstructors, entryFamilies, emitEntry, emitEntryChunks, emitCheckedChunks, entryCode, runtimeAbi, abiDeclaration, abiCall, rootsDeclaration, PreparedEntry, prepareChecked, prepareCheckedProfiled, emitPreparedChunks, preparedKey, checkedInputKey, crateInputKey, canonicalErasedKey) where {
+module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, ioType, dataConstructors, constructorEntry, entryConstructors, entryFamilies, emitEntry, emitEntryChunks, emitCheckedChunks, emitCheckedChunksWithNewtypes, entryCode, runtimeAbi, abiDeclaration, abiCall, rootsDeclaration, PreparedEntry, prepareChecked, prepareCheckedWithNewtypes, prepareCheckedProfiled, prepareCheckedWithNewtypesProfiled, emitPreparedChunks, preparedKey, checkedInputKey, checkedInputKeyWithNewtypes, crateInputKey, crateInputKeyWithNewtypes, canonicalErasedKey) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.RuntimeIR as IR;
@@ -10,7 +10,6 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   import qualified Bootstrap.Host as Host;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.IntMap as IM;
-  import qualified Bootstrap.IntSet as IS;
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.Data as D;
   import qualified Bootstrap.Primitive as P;
@@ -18,6 +17,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   import qualified Bootstrap.X.Syntax as X;
   import qualified Bootstrap.LLVM.Codegen as Codegen;
   import qualified Bootstrap.LLVM.ConstructorFacts as CF;
+  import qualified Bootstrap.LLVM.NewtypeErasure as NE;
   import qualified Bootstrap.LLVM.Optimize as Optimize;
   import qualified Bootstrap.LLVM.ScalarHint as ScalarHint;
   import qualified Bootstrap.LLVM.StrictWrappers as Wrappers;
@@ -58,9 +58,11 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   -- Only an opaque successful check can enter this path. Raw xMLF entry points
   -- above always check, including terms deserialized from outside the compiler.
   emitCheckedChunks :: Bool -> Checked.CheckedTerm -> Either String ([] String);
-  emitCheckedChunks requireIO checked =
+  emitCheckedChunks = emitCheckedChunksWithNewtypes [];
+  emitCheckedChunksWithNewtypes :: [] ((,,) String String String) -> Bool -> Checked.CheckedTerm -> Either String ([] String);
+  emitCheckedChunksWithNewtypes newtypeRows requireIO checked =
     do {
-      prepared <- prepareChecked requireIO checked;
+      prepared <- prepareCheckedWithNewtypes newtypeRows requireIO checked;
       emitPreparedChunks prepared
     };
   -- The constructor remains private: a cached emission query can only prepare
@@ -149,9 +151,10 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
         (seq (WW.cgfConstructorFacts facts)
           (seq (WW.cgfStrictWrappers facts)
             (seq (demandHintMap (WW.cgfScalarHints facts)) (demandErased term))))));
-  prepareCheckedProfiled profile requireIO checked =
+  prepareCheckedProfiled = prepareCheckedWithNewtypesProfiled [];
+  prepareCheckedWithNewtypesProfiled newtypeRows profile requireIO checked =
     Host.phaseValue profile "optimize_ms" (Host.phaseEither demandPrepared)
-      (prepareChecked requireIO checked);
+      (prepareCheckedWithNewtypes newtypeRows requireIO checked);
   entryConstructors declarations =
     let {
       -- Boundary v3 reserves tags 0..68 for the runtime constructors.
@@ -175,7 +178,9 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   } in L.filter (\group -> L.not (L.any (\name -> Set.member compareString name overlaps) group))
     (L.append builtins users);
   prepareChecked :: Bool -> Checked.CheckedTerm -> Either String PreparedEntry;
-  prepareChecked requireIO checked =
+  prepareChecked = prepareCheckedWithNewtypes [];
+  prepareCheckedWithNewtypes :: [] ((,,) String String String) -> Bool -> Checked.CheckedTerm -> Either String PreparedEntry;
+  prepareCheckedWithNewtypes newtypeRows requireIO checked =
     let {
       term = Checked.term checked
     } in
@@ -193,8 +198,9 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
          } in
          let {
            constructors = entryConstructors declarations;
-           ctorFacts = CF.fromDeclarations declarations constructors [] [];
-           erased = X.erase term
+           ctorFacts = CF.fromDeclarations declarations constructors [] newtypeRows;
+           rawErased = X.erase term;
+           erased = NE.eraseNewtypesSpine ctorFacts rawErased
          } in
          seq declarations
            (seq ctorFacts
@@ -541,8 +547,23 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   needsHintInputKey :: IR.CoreExpr -> IntMap ScalarHint.ScalarHint -> Bool;
   needsHintInputKey erased hints =
     erasedHasWriteSTArray erased || hintsHaveDouble hints || erasedHasDoubleCase erased;
+  compareNewtypeRow :: (,,) String String String -> (,,) String String String -> Int;
+  compareNewtypeRow ((,,) t1 c1 w1) ((,,) t2 c2 w2) =
+    let { cTy = compareString t1 t2 } in
+    if cTy /= 0
+    then cTy
+    else let { cCtor = compareString c1 c2 } in
+         if cCtor /= 0 then cCtor else compareString w1 w2;
+  newtypeRowsKey :: [] ((,,) String String String) -> String;
+  newtypeRowsKey rows =
+    runtimePack
+      (L.map
+         (\((,,) ty ctor wrapper) -> runtimePack ((:) ty ((:) ctor ((:) wrapper []))))
+         (L.sortBy compareNewtypeRow rows));
   checkedInputKey :: Bool -> Checked.CheckedTerm -> Either String String;
-  checkedInputKey requireIO checked =
+  checkedInputKey = checkedInputKeyWithNewtypes [];
+  checkedInputKeyWithNewtypes :: [] ((,,) String String String) -> Bool -> Checked.CheckedTerm -> Either String String;
+  checkedInputKeyWithNewtypes newtypeRows requireIO checked =
     if (requireIO && L.not (ioType (Checked.typeOf checked)))
     then Left "program must have type IO a to run"
     else let {
@@ -553,14 +574,19 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
                _ -> []
              };
            constructors = entryConstructors declarations;
-           conTable = CF.conTable (CF.fromDeclarations declarations constructors [] []);
-           erased = X.erase term;
-           baseFields =
-             (:) "MLF-CODEGEN-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1"
+           ctorFacts = CF.fromDeclarations declarations constructors [] newtypeRows;
+           conTable = CF.conTable ctorFacts;
+           erased = NE.eraseNewtypesSpine ctorFacts (X.erase term);
+           headerFields =
+             (:) "MLF-CODEGEN-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1-STEP3B1A-1"
                ((:) runtimeAbi
                   ((:) (runtimeBool (ioType (Checked.typeOf checked)))
                      ((:) (constructorKey constructors)
-                        ((:) (runtimePack (L.map D.prettyDeclaration declarations)) []))))
+                        ((:) (runtimePack (L.map D.prettyDeclaration declarations)) []))));
+           baseFields =
+             if L.null newtypeRows
+             then headerFields
+             else L.append headerFields ((:) (newtypeRowsKey newtypeRows) [])
          } in
          case Optimize.runFresh (Optimize.copy M.empty erased) 0 of {
            (,) normalized _ ->
@@ -606,7 +632,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
               (ScalarHint.collectCoreRepHints conTable normalized)
         } in
         runtimePack
-          ((:) "MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1"
+          ((:) "MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1-STEP3B1A-1"
              ((:) runtimeAbi
                 ((:) (runtimeBool executeIO)
                    ((:) (constructorKey constructors) ((:) (runtimePack (L.map runtimePack families))
@@ -693,7 +719,9 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
         }
     };
   crateInputKey :: Bool -> Checked.CheckedTerm -> Either String String;
-  crateInputKey requireIO checked =
+  crateInputKey = crateInputKeyWithNewtypes [];
+  crateInputKeyWithNewtypes :: [] ((,,) String String String) -> Bool -> Checked.CheckedTerm -> Either String String;
+  crateInputKeyWithNewtypes newtypeRows requireIO checked =
     if (requireIO && L.not (ioType (Checked.typeOf checked)))
     then Left "program must have type IO a to run"
     else let {
@@ -704,15 +732,20 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
                _ -> []
              };
            constructors = entryConstructors declarations;
-           conTable = CF.conTable (CF.fromDeclarations declarations constructors [] []);
-           keyPair = entryRuntimeKeyWithConTable conTable (X.erase term);
-           baseFields =
-             (:) "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1"
+           ctorFacts = CF.fromDeclarations declarations constructors [] newtypeRows;
+           conTable = CF.conTable ctorFacts;
+           keyPair = entryRuntimeKeyWithConTable conTable (NE.eraseNewtypesSpine ctorFacts (X.erase term));
+           headerFields =
+             (:) "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1-STEP3B1A-1"
                ((:) runtimeAbi
                   ((:) (runtimeBool (ioType (Checked.typeOf checked)))
                      ((:) (constructorKey constructors)
                         ((:) (runtimePack (L.map D.prettyDeclaration declarations))
-                           ((:) (L.fst keyPair) [])))))
+                           ((:) (L.fst keyPair) [])))));
+           baseFields =
+             if L.null newtypeRows
+             then headerFields
+             else L.append headerFields ((:) (newtypeRowsKey newtypeRows) [])
          } in
          case L.snd keyPair of {
            Nothing -> Right (runtimePack baseFields);
