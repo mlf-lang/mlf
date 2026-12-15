@@ -8,10 +8,10 @@ module Bootstrap.LLVM.Library
    exportProduct, exportProductType, projectExport, ClosedCrate, closeCrateTypes, closedCrateTypes,
    buildLibraryCodegenFacts,
    emitClosedCrateLibrary, emitClosedCrateLibraryWithImports, emitClosedCrateLibraryWithDirect,
-   emitClosedCrateLibraryWithDirectAndFacts,
+   emitClosedCrateLibraryWithDirectAndFacts, emitClosedCrateLibraryWithDirectAndFactsCC,
    emitCrateLibrary, emitCrateProgram, emitCrateExecutable, emitCrateExecutableWithFactories,
    emitCrateExecutableWithDirectFallbacks, emitCrateExecutableWithDirectFallbacksAndFacts,
-   emitCrateExecutableWithDirectWorkersAndFacts,
+   emitCrateExecutableWithDirectWorkersAndFacts, emitCrateExecutableWithDirectWorkersAndFactsCC,
    crateConstructorTags) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -538,7 +538,17 @@ module Bootstrap.LLVM.Library
     [] ((,) String Int) ->
     Int -> Int -> Bool -> IntMap Build.DirectWorker -> ClosedCrate ->
     Either String ((,,) ([] String) ([] Codegen.DirectWorkerExport) (Set String));
-  emitClosedCrateLibraryWithDirectAndFacts strictRows newtypeRows importKeys localKeyIds
+  emitClosedCrateLibraryWithDirectAndFacts = emitClosedCrateLibraryWithDirectAndFactsCC False;
+
+  emitClosedCrateLibraryWithDirectAndFactsCC ::
+    Bool ->
+    [] ((,,) String ([] Bool) String) ->
+    [] ((,,) String String String) ->
+    IntMap String ->
+    [] ((,) String Int) ->
+    Int -> Int -> Bool -> IntMap Build.DirectWorker -> ClosedCrate ->
+    Either String ((,,) ([] String) ([] Codegen.DirectWorkerExport) (Set String));
+  emitClosedCrateLibraryWithDirectAndFactsCC usePreserveMost strictRows newtypeRows importKeys localKeyIds
     importCount logicalExportCount hasOuterFactory directByImport (ClosedCrate layout checked names) = do {
     case layout of {
       ExportLayout _ _ _ Nothing -> Right ();
@@ -588,7 +598,7 @@ module Bootstrap.LLVM.Library
               finishLibraryCodegenFacts ctorFacts rawLocalWrappers IM.empty
                 importKeys liveIndexed origins };
       (,,,) entry llvm exportedDirect usedDirect <-
-        Codegen.generatePreparedProgramWithDirectFamiliesFacts codegenFacts static families prefix exportSlots False S.empty tags plans body;
+        Codegen.generatePreparedProgramWithDirectFamiliesFactsCC usePreserveMost codegenFacts static families prefix exportSlots False S.empty tags plans body;
       Right ((,,) (chunks (concat [crateHeader, llvm, [LLVM.abiDeclaration, LLVM.rootsDeclaration],
         libraryAdapter prefix importCount exportCount (map fst liveIndexed) entry effectivePaths]))
         exportedDirect usedDirect)
@@ -639,8 +649,17 @@ module Bootstrap.LLVM.Library
     IntMap Build.DirectWorker ->
     [] ((,,) ExportLayout String Int) ->
     [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
-  emitCrateExecutableWithDirectWorkersAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers =
-    emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers T.checkExecutableType;
+  emitCrateExecutableWithDirectWorkersAndFacts = emitCrateExecutableWithDirectWorkersAndFactsCC False;
+  emitCrateExecutableWithDirectWorkersAndFactsCC ::
+    Bool ->
+    [] ((,,) String ([] Bool) String) ->
+    [] ((,,) String String String) ->
+    [] ((,) String Int) ->
+    IntMap Build.DirectWorker ->
+    [] ((,,) ExportLayout String Int) ->
+    [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
+  emitCrateExecutableWithDirectWorkersAndFactsCC usePreserveMost strictRows newtypeRows localKeyIds rawDirectWorkers =
+    emitCrateRootWithDirectFallbacksAndFactsCC usePreserveMost strictRows newtypeRows localKeyIds rawDirectWorkers T.checkExecutableType;
   emitCrateRoot :: (XType -> Either String ()) -> [] ((,) ExportLayout String) -> Checked.CheckedTerm -> Either String ([] String);
   emitCrateRoot validate selected = emitCrateRootWithFactories validate (map (\((,) layout key) -> (,,) layout key 0) selected);
   emitCrateRootWithFactories :: (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) -> Checked.CheckedTerm -> Either String ([] String);
@@ -688,7 +707,16 @@ module Bootstrap.LLVM.Library
     IntMap Build.DirectWorker ->
     (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) ->
     [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
-  emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers validate selected fallbackStubs factoryFallbacks checked = do {
+  emitCrateRootWithDirectFallbacksAndFacts = emitCrateRootWithDirectFallbacksAndFactsCC False;
+  emitCrateRootWithDirectFallbacksAndFactsCC ::
+    Bool ->
+    [] ((,,) String ([] Bool) String) ->
+    [] ((,,) String String String) ->
+    [] ((,) String Int) ->
+    IntMap Build.DirectWorker ->
+    (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) ->
+    [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
+  emitCrateRootWithDirectFallbacksAndFactsCC usePreserveMost strictRows newtypeRows localKeyIds rawDirectWorkers validate selected fallbackStubs factoryFallbacks checked = do {
     let { plain = map (\((,,) layout key _) -> (,) layout key) selected;
           arities = map (\((,,) _ _ arity) -> arity) selected;
           parts = checkedParts checked; ds = fst parts; body = snd parts;
@@ -730,7 +758,7 @@ module Bootstrap.LLVM.Library
     if all (\arity -> arity == 0) arities then do {
       let { safeDirect = saturatedDirectOnly directMap optimized;
             static = Build.staticBindingsWithDirect IM.empty IM.empty safeDirect IM.empty };
-      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts static families False S.empty tags plans optimized;
+      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFactsCC usePreserveMost codegenFacts static families False S.empty tags plans optimized;
       Right (chunks (concat [crateHeader, snd generated,
         rootAdapter (map crateSymbol (M.elems layouts)) [] [] (fst generated) imports (LLVM.ioType result)]))
     } else do {
@@ -752,7 +780,7 @@ module Bootstrap.LLVM.Library
             finalTerm = IR.mkLam (map (\n -> (,) n IR.RepPtr) (map fst zeroRows)) stripped;
             safeDirect = saturatedDirectOnly directMap finalTerm;
             static = Build.staticBindingsWithDirect IM.empty factoryMap safeDirect fallbackMap };
-      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts static families False S.empty tags plans finalTerm;
+      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFactsCC usePreserveMost codegenFacts static families False S.empty tags plans finalTerm;
       Right (chunks (concat [crateHeader, snd generated,
         rootAdapter getSymbols initSymbols fallbackStubs (fst generated) zeroImports (LLVM.ioType result)]))
     }

@@ -206,7 +206,7 @@ runEmitLibraryCompiled ::
   String ->
   IO (Either String ())
 runEmitLibraryCompiled retainObjects pendingSlot session spec prefix request report output = do
-  Native.LibraryRequest identity contract supplied providers unfoldingsOut unfoldingTables <-
+  Native.LibraryRequest identity contract supplied providers unfoldingsOut unfoldingTables targetTriple <-
     Native.libraryRequest request
   compiledRes <- Session.compileInSession session False Prepared.installCompilerPrelude spec prefix
   case compiledRes of
@@ -218,7 +218,7 @@ runEmitLibraryCompiled retainObjects pendingSlot session spec prefix request rep
       proof <- case report of
         Nothing -> ioReturn supplied
         Just path -> Native.recordedLibraryProof path metadata rows supplied providers unfoldingTables
-      chunks <- Native.emitLibraryUsing (ioReturn (Right (rows, root))) identity contract proof providers unfoldingsOut unfoldingTables
+      chunks <- Native.emitLibraryUsing (ioReturn (Right (rows, root))) identity contract proof providers unfoldingsOut unfoldingTables targetTriple
       writeOutputChunks output chunks
       savePendingCrate retainObjects pendingSlot compiled
       ioReturn (Right ())
@@ -254,9 +254,9 @@ runEmitLibrary ::
   IO (Either String ())
 runEmitLibrary retainObjects pendingSlot session fullArgs rest output = case rest of
   [metadataFile, "--native-request", request] -> do
-    Native.LibraryRequest identity contract proof providers unfoldingsOut unfoldingTables <-
+    Native.LibraryRequest identity contract proof providers unfoldingsOut unfoldingTables targetTriple <-
       Native.libraryRequest request
-    chunks <- Native.emitLibrary metadataFile identity contract proof providers unfoldingsOut unfoldingTables
+    chunks <- Native.emitLibrary metadataFile identity contract proof providers unfoldingsOut unfoldingTables targetTriple
     writeOutputChunks output chunks
     ioReturn (Right ())
   spec : "-o" : prefix : opts -> case opts of

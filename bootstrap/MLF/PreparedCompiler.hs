@@ -446,7 +446,7 @@ emitNativeRoot installed graph (CompiledRoot root dependencies admission input i
           )
           choices
    in do
-        emitted <- NativeCommand.emitDependencies pins headers load initial
+        emitted <- NativeCommand.emitDependenciesWithCC (LLVM.supportsPreserveMostCC NativeData.targetTriple) pins headers load initial
         ioReturn
           ( do
               program <- Core.atPhase Verification emitted

@@ -5681,8 +5681,223 @@ p2aChecks = do
     (\(triple, expected) ->
       check ("P2-A nativeTargetFlags " ++ triple) expected (map H.unpack (OS.nativeTargetFlags (H.literal triple))))
 
+p2bPreserveMostChecks :: IO ()
+p2bPreserveMostChecks = do
+  let positives =
+        [ "x86_64-unknown-linux-gnu",
+          "x86_64-pc-linux-gnu",
+          "x86_64-pc-linux-musl",
+          "x86_64-linux-gnu",
+          "x86_64-linux-musl",
+          "x86_64-unknown-linux",
+          "x86_64-pc-linux",
+          "x86_64-linux",
+          "arm64-apple-darwin",
+          "arm64-apple-darwin24.3.0",
+          "aarch64-apple-darwin23.6.0",
+          "arm64-apple-macos15.0",
+          "aarch64-apple-macos",
+          "X86_64-Unknown-Linux-GNU"
+        ]
+      negatives =
+        [ "",
+          "x86_64-pc-windows-gnu",
+          "x86_64-pc-windows-msvc",
+          "x86_64-w64-mingw32",
+          "x86_64-pc-windows-linux",
+          "x86_64-windows-linux",
+          "x86_64-linux-windows",
+          "aarch64-unknown-linux-gnu",
+          "arm64-unknown-linux-gnu",
+          "arm64-linux-gnu",
+          "x86_64-apple-darwin",
+          "arm64-apple-ios17.0",
+          "wasm32-unknown-wasi",
+          "x86_64--linux-gnu"
+        ]
+  forM_ positives $ \triple ->
+    check ("P2-B supportsPreserveMostCC positive (" ++ triple ++ ")") True (Codegen.supportsPreserveMostCC (H.literal triple))
+  forM_ negatives $ \triple ->
+    check ("P2-B supportsPreserveMostCC negative (" ++ triple ++ ")") False (Codegen.supportsPreserveMostCC (H.literal triple))
+
+  let tInt = T.XCon "Int" []
+      tFn a b = T.XArrow a b
+      boxDecl = T.DataDecl "P2BBox" ["a"] [T.ConstructorDecl "P2BBox" [T.Parameter "a"]]
+      nA = T.XName 7101 "a"
+      nB = T.XName 7102 "b"
+      nC = T.XName 7103 "c"
+      nD = T.XName 7104 "d"
+      nF = T.XName 7105 "f"
+      nG = T.XName 7106 "g"
+      nH = T.XName 7107 "h"
+      nK = T.XName 7108 "k"
+      nX = T.XName 7109 "x"
+      nY = T.XName 7110 "y"
+      nZ = T.XName 7111 "z"
+      nTh = T.XName 7112 "th"
+      nAp = T.XName 7113 "ap"
+      nU = T.XName 7114 "u"
+      add2 e1 e2 = T.XApp (T.XApp (T.XPrimitive T.PAddInt []) e1) e2
+      -- Exercise constructor, thunk, single-capture closure, multi-closure,
+      -- compact 2-capture closure, application, force, and write barrier.
+      p2bTerm =
+        T.XWithData
+          [boxDecl]
+          ( T.XLet
+              nA
+              (T.XIntTerm 10)
+              ( T.XLet
+                  nB
+                  (T.XIntTerm 20)
+                  ( T.XLet
+                      nC
+                      (T.XIntTerm 30)
+                      ( T.XLet
+                          nD
+                          (T.XApp (T.XConstructor "P2BBox" [tInt]) (add2 (T.XVarTerm nA) (T.XVarTerm nB)))
+                          ( T.XLet
+                              nF
+                              ( T.XAbs
+                                  nX
+                                  tInt
+                                  ( T.XAbs
+                                      nY
+                                      tInt
+                                      (add2 (T.XVarTerm nA) (add2 (T.XVarTerm nX) (T.XVarTerm nY)))
+                                  )
+                              )
+                              ( T.XLet
+                                  nG
+                                  ( T.XAbs
+                                      nZ
+                                      tInt
+                                      (add2 (T.XVarTerm nA) (add2 (T.XVarTerm nB) (T.XVarTerm nZ)))
+                                  )
+                                  ( T.XLet
+                                      nH
+                                      (T.XAbs nK (tFn tInt tInt) (T.XApp (T.XVarTerm nK) (T.XIntTerm 5)))
+                                      ( T.XLet
+                                          nTh
+                                          (add2 (T.XVarTerm nC) (T.XIntTerm 7))
+                                          ( T.XLet
+                                              nAp
+                                              (T.XApp (T.XVarTerm nH) (T.XApp (T.XVarTerm nF) (T.XVarTerm nTh)))
+                                              ( T.XCase
+                                                  (T.XVarTerm nD)
+                                                  (T.XCon "P2BBox" [tInt])
+                                                  [ T.XAlternative
+                                                      (T.XConstructorPattern "P2BBox" [T.Just nU])
+                                                      (T.XApp (T.XConstructor "P2BBox" [tInt]) (add2 (T.XVarTerm nU) (add2 (T.XVarTerm nAp) (T.XApp (T.XVarTerm nG) (T.XIntTerm 1)))))
+                                                  ]
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+  case Checked.check p2bTerm of
+    T.Left err -> fail ("P2-B term check failed: " ++ H.unpack err)
+    T.Right checked -> do
+      case (LLVM.emitCheckedChunksWithCC True False checked, LLVM.emitCheckedChunksWithCC False False checked) of
+        (T.Right chunksPM, T.Right chunksCCC) -> do
+          let irPM = concatMap H.unpack chunksPM
+              irCCC = concatMap H.unpack chunksCCC
+              pmLines = lines irPM
+          check "P2-B default/Win64 IR has zero preserve_mostcc" False ("preserve_mostcc" `isInfixOf` irCCC)
+          check "P2-B default/Win64 IR has zero .slow wrappers" False (".slow(" `isInfixOf` irCCC)
+          check "P2-B pm_cold_only @mlf.force.deferred is preserve_mostcc cold noinline" True
+            ("define private preserve_mostcc ptr @mlf.force.deferred(ptr %value) cold noinline {" `isInfixOf` irPM)
+          check "P2-B pm_cold_only @mlf.force.enter is preserve_mostcc cold noinline" True
+            ("define private preserve_mostcc ptr @mlf.force.enter(ptr %value) cold noinline {" `isInfixOf` irPM)
+          check "P2-B pm_cold_only @mlf.wb.slot.slow is preserve_mostcc cold noinline" True
+            ("define private preserve_mostcc void @mlf.wb.slot.slow(ptr %owner, ptr %slot, ptr %val) cold noinline {" `isInfixOf` irPM)
+          check "P2-B pm_cold_only @mlf.allocate.thunk.slow is preserve_mostcc cold noinline" True
+            ("define private preserve_mostcc ptr @mlf.allocate.thunk.slow(ptr %code, i64 %count) cold noinline {" `isInfixOf` irPM)
+          check "P2-B pm_cold_only @mlf.allocate.constructor.slow is preserve_mostcc cold noinline" True
+            ("define private preserve_mostcc ptr @mlf.allocate.constructor.slow(i64 %identity, i64 %count) cold noinline {" `isInfixOf` irPM)
+          check "P2-B pm_cold_only @mlf.force.deferred call site uses preserve_mostcc" True
+            ("tail call preserve_mostcc ptr @mlf.force.deferred(ptr %value)" `isInfixOf` irPM)
+          check "P2-B pm_cold_only @mlf.force.enter call site uses preserve_mostcc" True
+            ("tail call preserve_mostcc ptr @mlf.force.enter(ptr %value)" `isInfixOf` irPM)
+          check "P2-B pm_cold_only @mlf.wb.slot.slow call site uses preserve_mostcc" True
+            ("tail call preserve_mostcc void @mlf.wb.slot.slow(ptr %owner, ptr %slot, ptr %val)" `isInfixOf` irPM)
+          check "P2-B zero musttail on any preserve_mostcc call" True
+            (null [l | l <- pmLines, "musttail" `isInfixOf` l && "preserve_mostcc" `isInfixOf` l])
+          check "P2-B hot helpers stay ccc (not pm_aggressive)" True
+            ( "define private ptr @mlf.force(ptr %value) {" `isInfixOf` irPM
+                && "define private void @mlf.wb.slot(ptr %owner, ptr %slot, ptr %val) {" `isInfixOf` irPM
+                && not ("define private preserve_mostcc ptr @mlf.construct." `isInfixOf` irPM)
+                && not ("define private preserve_mostcc ptr @mlf.closure.inline(" `isInfixOf` irPM)
+                && not ("define private preserve_mostcc ptr @mlf.closure.multi.inline(" `isInfixOf` irPM)
+                && not ("define private preserve_mostcc ptr @mlf.thunk.inline(" `isInfixOf` irPM)
+                && not ("define private preserve_mostcc ptr @mlf.application.inline(" `isInfixOf` irPM)
+            )
+        _ -> fail "P2-B emitCheckedChunksWithCC failed"
+      case (LLVM.checkedInputKeyWithCC False False checked, LLVM.checkedInputKeyWithCC True False checked) of
+        (T.Right kF, T.Right kT) -> do
+          check "P2-B checkedInputKey carries -P2B-1" True ("-P2B-1" `isInfixOf` H.unpack kF)
+          check "P2-B checkedInputKey separates preserve_mostcc flag" False (kF == kT)
+        _ -> fail "P2-B checkedInputKeyWithCC failed"
+      case (LLVM.crateInputKeyWithCC False False checked, LLVM.crateInputKeyWithCC True False checked) of
+        (T.Right kF, T.Right kT) -> do
+          check "P2-B crateInputKey carries -P2B-1" True ("-P2B-1" `isInfixOf` H.unpack kF)
+          check "P2-B crateInputKey separates preserve_mostcc flag" False (kF == kT)
+        _ -> fail "P2-B crateInputKeyWithCC failed"
+      case LLVM.prepareChecked False checked of
+        T.Right prep -> do
+          let kF = LLVM.preparedKeyWithCC False prep
+              kT = LLVM.preparedKeyWithCC True prep
+          check "P2-B preparedKey carries -P2B-1" True ("-P2B-1" `isInfixOf` H.unpack kF)
+          check "P2-B preparedKey separates preserve_mostcc flag" False (kF == kT)
+        T.Left err -> fail ("P2-B prepareChecked failed: " ++ H.unpack err)
+
+  -- Also verify the remaining 5 conditional stubs (allocate.closure.slow and
+  -- {closure,closure.multi,thunk,application}.inline.slow) directly via Codegen helpers.
+  let condStubs =
+        unlines
+          ( map
+              H.unpack
+              ( concat
+                  [ Codegen.closureAllocationDefinition True True,
+                    Codegen.closureInlineDefinition True True,
+                    Codegen.closureMultiInlineDefinition True True,
+                    Codegen.thunkInlineDefinition True True,
+                    Codegen.applicationInlineDefinition True True
+                  ]
+              )
+          )
+      condStubsOff =
+        unlines
+          ( map
+              H.unpack
+              ( concat
+                  [ Codegen.closureAllocationDefinition False True,
+                    Codegen.closureInlineDefinition False True,
+                    Codegen.closureMultiInlineDefinition False True,
+                    Codegen.thunkInlineDefinition False True,
+                    Codegen.applicationInlineDefinition False True
+                  ]
+              )
+          )
+  check "P2-B conditional @mlf.allocate.closure.slow present when enabled" True
+    ("define private preserve_mostcc ptr @mlf.allocate.closure.slow(ptr %code, i64 %count) cold noinline {" `isInfixOf` condStubs)
+  check "P2-B conditional @mlf.closure.inline.slow present when enabled" True
+    ("define private preserve_mostcc ptr @mlf.closure.inline.slow(ptr %code, ptr %env) cold noinline {" `isInfixOf` condStubs)
+  check "P2-B conditional @mlf.closure.multi.inline.slow present when enabled" True
+    ("define private preserve_mostcc ptr @mlf.closure.multi.inline.slow(ptr %code, ptr %env, ptr %desc) cold noinline {" `isInfixOf` condStubs)
+  check "P2-B conditional @mlf.thunk.inline.slow present when enabled" True
+    ("define private preserve_mostcc ptr @mlf.thunk.inline.slow(ptr %code, ptr %env) cold noinline {" `isInfixOf` condStubs)
+  check "P2-B conditional @mlf.application.inline.slow present when enabled" True
+    ("define private preserve_mostcc ptr @mlf.application.inline.slow(ptr %fn, ptr %arg) cold noinline {" `isInfixOf` condStubs)
+  check "P2-B conditional helpers emit zero preserve_mostcc when disabled" False
+    ("preserve_mostcc" `isInfixOf` condStubsOff)
+
 run :: IO ()
-run = p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = p2bPreserveMostChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

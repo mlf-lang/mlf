@@ -25,6 +25,59 @@ module Bootstrap.LLVM.Codegen where {
   import qualified Bootstrap.LLVM.ScalarHint as SH;
   import qualified Bootstrap.LLVM.WorkerWrapper as WW;
   import qualified Bootstrap.X.Syntax as X;
+  asciiLower :: String -> String;
+  asciiLower text = let {
+    n = stringLength text;
+    lowerTbl = "abcdefghijklmnopqrstuvwxyz";
+    go i acc =
+      if i >= n then L.concatStrings (L.reverse acc)
+      else let { c = stringCodeAt text i } in
+        if c >= 65 && c <= 90
+        then go (i + 1) ((:) (stringSlice lowerTbl (c - 65) 1) acc)
+        else let {
+          scan j = if j >= n then j else let { d = stringCodeAt text j } in if d >= 65 && d <= 90 then j else scan (j + 1);
+          end = scan (i + 1)
+        } in go end ((:) (stringSlice text i (end - i)) acc)
+  } in go 0 [];
+  splitDash :: String -> [] String;
+  splitDash text = let {
+    n = stringLength text;
+    go begin i acc =
+      if i >= n then L.reverse ((:) (stringSlice text begin (n - begin)) acc)
+      else if stringCodeAt text i == 45
+      then go (i + 1) (i + 1) ((:) (stringSlice text begin (i - begin)) acc)
+      else go begin (i + 1) acc
+  } in if n == 0 then [] else go 0 0 [];
+  -- Restrict preserve_mostcc cold stubs to Linux x86_64 and Apple arm64/aarch64
+  -- (darwin*/macos*). Empty triples, Win64, Linux arm64, and malformed triples
+  -- stay on default ccc.
+  supportsPreserveMostCC :: String -> Bool;
+  supportsPreserveMostCC raw = let {
+    parts = splitDash (asciiLower raw);
+    isAppleArch a = eqString a "arm64" || eqString a "aarch64";
+    isAppleOs s = startsWith "darwin" s || startsWith "macos" s;
+    isLinuxOs s = eqString s "linux";
+    isNonLinuxOs s =
+      startsWith "windows" s || startsWith "win32" s || startsWith "mingw" s ||
+      startsWith "msvc" s || startsWith "cygwin" s || startsWith "darwin" s ||
+      startsWith "macos" s || startsWith "ios" s || startsWith "freebsd" s ||
+      startsWith "openbsd" s || startsWith "netbsd" s || startsWith "wasi" s ||
+      startsWith "none" s;
+    nonEmpty s = stringLength s > 0
+  } in case parts of {
+    [arch, os] ->
+      eqString arch "x86_64" && isLinuxOs os;
+    [arch, p1, p2] ->
+      (isAppleArch arch && eqString p1 "apple" && isAppleOs p2) ||
+      (eqString arch "x86_64" &&
+        ((isLinuxOs p1 && nonEmpty p2 && L.not (isNonLinuxOs p2)) ||
+         (nonEmpty p1 && L.not (isNonLinuxOs p1) && isLinuxOs p2)));
+    [arch, vendor, os, env] ->
+      (isAppleArch arch && eqString vendor "apple" && isAppleOs os && nonEmpty env && L.not (isNonLinuxOs env)) ||
+      (eqString arch "x86_64" && nonEmpty vendor && L.not (isNonLinuxOs vendor) &&
+        isLinuxOs os && nonEmpty env && L.not (isNonLinuxOs env));
+    _ -> False
+  };
   splitLastApp :: IR.CoreExpr -> Maybe ((,) IR.CoreExpr IR.CoreExpr);
   splitLastApp expression =
     case expression of {
@@ -106,9 +159,12 @@ module Bootstrap.LLVM.Codegen where {
   generatePreparedProgramWithFamilies = generatePreparedProgramWithFamiliesFacts WW.emptyCodegenFacts;
   generatePreparedProgramWithFamiliesFacts :: WW.CodegenFacts -> Map String ((,) Int Int) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
-  generatePreparedProgramWithFamiliesFacts facts families closed names cs plans term =
+  generatePreparedProgramWithFamiliesFacts = generatePreparedProgramWithFamiliesFactsCC False;
+  generatePreparedProgramWithFamiliesFactsCC :: Bool -> WW.CodegenFacts -> Map String ((,) Int Int) -> Bool -> Set String -> Map String ((,) Int Int) ->
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
+  generatePreparedProgramWithFamiliesFactsCC usePreserveMost facts families closed names cs plans term =
     L.mapEither (\((,,,) entry code _ _) -> (,) entry code)
-      (generateWorkerProgramWithLintFacts facts False NoStaticBindings families "" [] True recursiveWorkerAliases closed names cs plans term);
+      (generateWorkerProgramWithLintFactsCC usePreserveMost facts False NoStaticBindings families "" [] True recursiveWorkerAliases closed names cs plans term);
   generatePreparedProgramWithStatic :: StaticBindings -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generatePreparedProgramWithStatic static = generatePreparedProgramWithStaticFamilies static M.empty;
@@ -117,9 +173,12 @@ module Bootstrap.LLVM.Codegen where {
   generatePreparedProgramWithStaticFamilies = generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts;
   generatePreparedProgramWithStaticFamiliesFacts :: WW.CodegenFacts -> StaticBindings -> Map String ((,) Int Int) -> Bool -> Set String ->
     Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
-  generatePreparedProgramWithStaticFamiliesFacts facts static families closed names cs plans term =
+  generatePreparedProgramWithStaticFamiliesFacts = generatePreparedProgramWithStaticFamiliesFactsCC False;
+  generatePreparedProgramWithStaticFamiliesFactsCC :: Bool -> WW.CodegenFacts -> StaticBindings -> Map String ((,) Int Int) -> Bool -> Set String ->
+    Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
+  generatePreparedProgramWithStaticFamiliesFactsCC usePreserveMost facts static families closed names cs plans term =
     L.mapEither (\((,,,) entry code _ _) -> (,) entry code)
-      (generateWorkerProgramWithLintFacts facts False static families "" [] True recursiveWorkerAliases closed names cs plans term);
+      (generateWorkerProgramWithLintFactsCC usePreserveMost facts False static families "" [] True recursiveWorkerAliases closed names cs plans term);
   generatePreparedProgramWithDirect :: StaticBindings -> String -> [] ((,) Int XName) ->
     Bool -> Set String -> Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) ->
     IR.CoreExpr -> Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
@@ -132,8 +191,12 @@ module Bootstrap.LLVM.Codegen where {
   generatePreparedProgramWithDirectFamiliesFacts :: WW.CodegenFacts -> StaticBindings -> Map String ((,) Int Int) -> String ->
     [] ((,) Int XName) -> Bool -> Set String -> Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) ->
     IR.CoreExpr -> Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
-  generatePreparedProgramWithDirectFamiliesFacts facts static families prefix exportSlots =
-    generateWorkerProgramWithLintFacts facts False static families prefix exportSlots True recursiveWorkerAliases;
+  generatePreparedProgramWithDirectFamiliesFacts = generatePreparedProgramWithDirectFamiliesFactsCC False;
+  generatePreparedProgramWithDirectFamiliesFactsCC :: Bool -> WW.CodegenFacts -> StaticBindings -> Map String ((,) Int Int) -> String ->
+    [] ((,) Int XName) -> Bool -> Set String -> Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) ->
+    IR.CoreExpr -> Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
+  generatePreparedProgramWithDirectFamiliesFactsCC usePreserveMost facts static families prefix exportSlots =
+    generateWorkerProgramWithLintFactsCC usePreserveMost facts False static families prefix exportSlots True recursiveWorkerAliases;
   generateWorkerProgram :: Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr -> Either String ((,) String ([] String));
   generateWorkerProgram = generateWorkerProgramWithStatic NoStaticBindings;
@@ -180,7 +243,12 @@ module Bootstrap.LLVM.Codegen where {
     Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr ->
     Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
-  generateWorkerProgramWithLintFacts codegenFacts runLint static families directPrefix directExports chains aliases closed names cs plans term =
+  generateWorkerProgramWithLintFacts = generateWorkerProgramWithLintFactsCC False;
+  generateWorkerProgramWithLintFactsCC :: Bool -> WW.CodegenFacts -> Bool -> StaticBindings -> Map String ((,) Int Int) -> String -> [] ((,) Int XName) ->
+    Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
+    Map Int ((,,) Int Int CaseDispatch) -> IR.CoreExpr ->
+    Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
+  generateWorkerProgramWithLintFactsCC usePreserveMost codegenFacts runLint static families directPrefix directExports chains aliases closed names cs plans term =
     let {
       baseExcluded = staticExcludedSet static;
       staticStrings = topLevelStaticStrings baseExcluded term;
@@ -332,15 +400,15 @@ module Bootstrap.LLVM.Codegen where {
             needsBump32 = needsClosureInline || needs "@mlf.closure.multi.inline" ||
               needs "@mlf.thunk.inline" || needsApplicationInline;
             needsClosureAllocate = L.any (\w -> needs (closureCaptureHelper w)) (L.range 2 compactClosureWidth);
-            support = L.concat [clearDeclaration, copyDeclaration, memcmpDeclaration, S.toList usedDirect, constructorDefinitions needs,
-              bump32Definition needsBump32, closureInlineDefinition needsClosureInline,
-              closureMultiInlineDefinition (needs "@mlf.closure.multi.inline"),
-              thunkInlineDefinition (needs "@mlf.thunk.inline"),
-              applicationInlineDefinition needsApplicationInline,
+            support = L.concat [clearDeclaration, copyDeclaration, memcmpDeclaration, S.toList usedDirect, constructorDefinitions usePreserveMost needs,
+              bump32Definition needsBump32, closureInlineDefinition usePreserveMost needsClosureInline,
+              closureMultiInlineDefinition usePreserveMost (needs "@mlf.closure.multi.inline"),
+              thunkInlineDefinition usePreserveMost (needs "@mlf.thunk.inline"),
+              applicationInlineDefinition usePreserveMost needsApplicationInline,
               eqStringDefinition needsEqString, compareStringDefinition needsCompareString,
-              closureAllocationDefinition needsClosureAllocate, closureCaptureDefinitions needs,
-              thunkAllocationDefinition, thunkCaptureDefinitions needs, closureChainDefinition needs,
-              writeBarrierDefinition, forceDefinition,
+              closureAllocationDefinition usePreserveMost needsClosureAllocate, closureCaptureDefinitions needs,
+              thunkAllocationDefinition usePreserveMost, thunkCaptureDefinitions needs, closureChainDefinition needs,
+              writeBarrierDefinition usePreserveMost, forceDefinition usePreserveMost,
               if needs forcedApplicationSymbol then forcedApplicationDefinition else []]
           } in
             Right
@@ -7542,21 +7610,37 @@ module Bootstrap.LLVM.Codegen where {
   -- optnone functions untouched (preventing AlwaysInliner CFG/RSS blowup).
   -- Mark @mlf.force.deferred cold noinline with 2000:1 branch weights so slow
   -- paths stay out of line and register spills sink to cold blocks.
-  forceDefinition :: [] String;
-  forceDefinition = L.concat
+  coldCC :: Bool -> String;
+  coldCC usePreserveMost = if usePreserveMost then "preserve_mostcc " else "";
+  coldStubWrapper :: String -> String -> String -> String -> String -> [] String;
+  coldStubWrapper retTy stubName cName formals args =
+    if eqString retTy "void" then
+      ["define private preserve_mostcc void " ++ stubName ++ "(" ++ formals ++ ") cold noinline {",
+       "entry:",
+       "  call void " ++ cName ++ "(" ++ args ++ ")",
+       "  ret void",
+       "}"]
+    else
+      ["define private preserve_mostcc " ++ retTy ++ " " ++ stubName ++ "(" ++ formals ++ ") cold noinline {",
+       "entry:",
+       "  %allocated = call " ++ retTy ++ " " ++ cName ++ "(" ++ args ++ ")",
+       "  ret " ++ retTy ++ " %allocated",
+       "}"];
+  forceDefinition :: Bool -> [] String;
+  forceDefinition usePreserveMost = let { cc = coldCC usePreserveMost } in L.concat
     [["define private ptr @mlf.force(ptr %value) {"],
-     forceReadyBlocks,
-     ["define private ptr @mlf.force.deferred(ptr %value) cold noinline {",
+     forceReadyBlocks usePreserveMost,
+     ["define private " ++ cc ++ "ptr @mlf.force.deferred(ptr %value) cold noinline {",
       "entry:",
       "  %null = icmp eq ptr %value, null",
       "  br i1 %null, label %slow, label %tagged",
       "tagged:",
       "  %tag = load i8, ptr %value, align 1"],
      forceForwardingBlocks,
-     forceEnterOrFallback,
+     forceEnterOrFallback usePreserveMost,
      ["define private ptr @mlf.force.worker(ptr %value) alwaysinline {"],
-     forceReadyBlocks,
-     ["define private ptr @mlf.force.enter(ptr %value) noinline {",
+     forceReadyBlocks usePreserveMost,
+     ["define private " ++ cc ++ "ptr @mlf.force.enter(ptr %value) " ++ (if usePreserveMost then "cold noinline" else "noinline") ++ " {",
       "entry:",
       "  %code.slot = getelementptr inbounds i8, ptr %value, i64 8",
       "  %code = load ptr, ptr %code.slot, align 8",
@@ -7585,8 +7669,8 @@ module Bootstrap.LLVM.Codegen where {
       "  call void @mlf.wb.slot(ptr %value, ptr %code.slot, ptr %canonical)",
       "  ret ptr %canonical",
       "}"]];
-  writeBarrierDefinition :: [] String;
-  writeBarrierDefinition =
+  writeBarrierDefinition :: Bool -> [] String;
+  writeBarrierDefinition usePreserveMost = L.append
     ["define private void @mlf.wb.slot(ptr %owner, ptr %slot, ptr %val) {",
      "entry:",
      "  %v = ptrtoint ptr %val to i64",
@@ -7605,13 +7689,19 @@ module Bootstrap.LLVM.Codegen where {
      "  %onurs = icmp ult i64 %ooff, %span",
      "  br i1 %onurs, label %done, label %slow",
      "slow:",
-     "  tail call void @mlf_wb_slot_slow(ptr %owner, ptr %slot, ptr %val)",
+     if usePreserveMost
+       then "  tail call preserve_mostcc void @mlf.wb.slot.slow(ptr %owner, ptr %slot, ptr %val)"
+       else "  tail call void @mlf_wb_slot_slow(ptr %owner, ptr %slot, ptr %val)",
      "  ret void",
      "done:",
      "  ret void",
-     "}"];
-  forceReadyBlocks :: [] String;
-  forceReadyBlocks =
+     "}"]
+    (if usePreserveMost
+      then coldStubWrapper "void" "@mlf.wb.slot.slow" "@mlf_wb_slot_slow"
+        "ptr %owner, ptr %slot, ptr %val" "ptr %owner, ptr %slot, ptr %val"
+      else []);
+  forceReadyBlocks :: Bool -> [] String;
+  forceReadyBlocks usePreserveMost =
     ["entry:",
      "  %bits = ptrtoint ptr %value to i64",
      "  %kind = and i64 %bits, 15",
@@ -7620,7 +7710,7 @@ module Bootstrap.LLVM.Codegen where {
      "done:",
      "  ret ptr %value",
      "deferred:",
-     "  %deferred.result = tail call ptr @mlf.force.deferred(ptr %value)",
+     "  %deferred.result = tail call " ++ coldCC usePreserveMost ++ "ptr @mlf.force.deferred(ptr %value)",
      "  ret ptr %deferred.result",
      "}"];
   forceForwardingBlocks :: [] String;
@@ -7639,10 +7729,10 @@ module Bootstrap.LLVM.Codegen where {
      "  br i1 %pready, label %forward, label %slow",
      "forward:",
      "  ret ptr %p"];
-  forceEnterOrFallback :: [] String;
-  forceEnterOrFallback =
+  forceEnterOrFallback :: Bool -> [] String;
+  forceEnterOrFallback usePreserveMost =
     ["enter:",
-     "  %entered = tail call ptr @mlf.force.enter(ptr %value)",
+     "  %entered = tail call " ++ coldCC usePreserveMost ++ "ptr @mlf.force.enter(ptr %value)",
      "  ret ptr %entered",
      "slow:",
      "  %result = tail call ptr @mlf_force(ptr %value)",
@@ -7782,9 +7872,9 @@ module Bootstrap.LLVM.Codegen where {
   -- them at each construction site. Managed field parameters remain live
   -- across allocation until the initialized object contains those fields.
   allocationDefinition :: [] String;
-  allocationDefinition = constructorDefinitions (\_ -> True);
-  constructorDefinitions :: (String -> Bool) -> [] String;
-  constructorDefinitions needs = let {
+  allocationDefinition = constructorDefinitions False (\_ -> True);
+  constructorDefinitions :: Bool -> (String -> Bool) -> [] String;
+  constructorDefinitions usePreserveMost needs = let {
     unaryRows = needs "@mlf.construct.rows.1";
     binaryRows = needs "@mlf.construct.rows.2";
     unaryStride = needs "@mlf.construct.strides.1";
@@ -7793,7 +7883,7 @@ module Bootstrap.LLVM.Codegen where {
     binary = needs "@mlf.construct.2" || unaryRows || binaryRows || unaryStride || binaryStride;
     wide = needs "@mlf.construct.wide"
   } in if unary || binary || wide then L.concat [
-    constructorAllocator, if unary then unaryConstructor else [],
+    constructorAllocator usePreserveMost, if unary then unaryConstructor else [],
     if binary then binaryConstructor else [], if wide then wideConstructor else [],
     if unaryRows then literalRowDefinition False False else [], if binaryRows then literalRowDefinition True False else [],
     if unaryStride then literalRowDefinition False True else [], if binaryStride then literalRowDefinition True True else []
@@ -7831,8 +7921,8 @@ module Bootstrap.LLVM.Codegen where {
      "  br i1 %done, label %exit, label %loop",
      "exit:", "  ret ptr %cell", "}"]
   ];
-  constructorAllocator :: [] String;
-  constructorAllocator = [
+  constructorAllocator :: Bool -> [] String;
+  constructorAllocator usePreserveMost = L.append [
     "declare dso_local ptr @mlf_constructor_allocate(i64, i64)",
     "define private ptr @mlf.allocate.constructor(i64 %identity, i64 %count, i64 %size) {",
     "entry:",
@@ -7871,10 +7961,15 @@ module Bootstrap.LLVM.Codegen where {
     "  store i64 0, ptr %tail_p, align 8",
     "  ret ptr %cur",
     "slow:",
-    "  %allocated = call ptr @mlf_constructor_allocate(i64 %identity, i64 %count)",
+    if usePreserveMost
+      then "  %allocated = call preserve_mostcc ptr @mlf.allocate.constructor.slow(i64 %identity, i64 %count)"
+      else "  %allocated = call ptr @mlf_constructor_allocate(i64 %identity, i64 %count)",
     "  ret ptr %allocated",
     "}"
-  ];
+  ] (if usePreserveMost
+      then coldStubWrapper "ptr" "@mlf.allocate.constructor.slow" "@mlf_constructor_allocate"
+        "i64 %identity, i64 %count" "i64 %identity, i64 %count"
+      else []);
   unaryConstructor :: [] String;
   unaryConstructor = [
     "define private ptr @mlf.construct.1(i64 %identity, ptr %a) noinline {",
@@ -7921,8 +8016,8 @@ module Bootstrap.LLVM.Codegen where {
   ];
   -- Only positive capture counts up to 28 reach this helper (size <= 240B <= 512B).
   -- ABI v10: 8B packed header (tag=3, aux=count) + 8B code + count*8B inline slots at +16.
-  thunkAllocationDefinition :: [] String;
-  thunkAllocationDefinition = [
+  thunkAllocationDefinition :: Bool -> [] String;
+  thunkAllocationDefinition usePreserveMost = L.append [
     "define private ptr @mlf.allocate.thunk(ptr %code, i64 %count) {",
     "entry:",
     "  %cap_bytes = shl i64 %count, 3",
@@ -7964,10 +8059,15 @@ module Bootstrap.LLVM.Codegen where {
     "  store ptr %code, ptr %function, align 8",
     "  ret ptr %cur",
     "slow:",
-    "  %allocated = call ptr @mlf_thunk_new(ptr %code, i64 %count)",
+    if usePreserveMost
+      then "  %allocated = call preserve_mostcc ptr @mlf.allocate.thunk.slow(ptr %code, i64 %count)"
+      else "  %allocated = call ptr @mlf_thunk_new(ptr %code, i64 %count)",
     "  ret ptr %allocated",
     "}"
-  ];
+  ] (if usePreserveMost
+      then coldStubWrapper "ptr" "@mlf.allocate.thunk.slow" "@mlf_thunk_new"
+        "ptr %code, i64 %count" "ptr %code, i64 %count"
+      else []);
   -- Wider frames can use the existing bulk-copy path at eight captures.
   compactThunkWidth :: Int;
   compactThunkWidth = 7;
@@ -8029,8 +8129,8 @@ module Bootstrap.LLVM.Codegen where {
     "  ret ptr null",
     "}"
   ];
-  closureInlineDefinition :: Bool -> [] String;
-  closureInlineDefinition needed = if L.not needed then [] else [
+  closureInlineDefinition :: Bool -> Bool -> [] String;
+  closureInlineDefinition usePreserveMost needed = if L.not needed then [] else L.append [
     "define private ptr @mlf.closure.inline(ptr %code, ptr %env) noinline {",
     "entry:",
     "  %cur = call ptr @mlf.bump.32()",
@@ -8047,12 +8147,17 @@ module Bootstrap.LLVM.Codegen where {
     "  %tagged = getelementptr inbounds i8, ptr %cur, i64 8",
     "  ret ptr %tagged",
     "slow:",
-    "  %allocated = tail call ptr @mlf_closure(ptr %code, ptr %env)",
+    if usePreserveMost
+      then "  %allocated = tail call preserve_mostcc ptr @mlf.closure.inline.slow(ptr %code, ptr %env)"
+      else "  %allocated = tail call ptr @mlf_closure(ptr %code, ptr %env)",
     "  ret ptr %allocated",
     "}"
-  ];
-  closureMultiInlineDefinition :: Bool -> [] String;
-  closureMultiInlineDefinition needed = if L.not needed then [] else [
+  ] (if usePreserveMost
+      then coldStubWrapper "ptr" "@mlf.closure.inline.slow" "@mlf_closure"
+        "ptr %code, ptr %env" "ptr %code, ptr %env"
+      else []);
+  closureMultiInlineDefinition :: Bool -> Bool -> [] String;
+  closureMultiInlineDefinition usePreserveMost needed = if L.not needed then [] else L.append [
     "define private ptr @mlf.closure.multi.inline(ptr %code, ptr %env, ptr %desc) noinline {",
     "entry:",
     "  %cur = call ptr @mlf.bump.32()",
@@ -8069,12 +8174,17 @@ module Bootstrap.LLVM.Codegen where {
     "  %tagged = getelementptr inbounds i8, ptr %cur, i64 8",
     "  ret ptr %tagged",
     "slow:",
-    "  %allocated = tail call ptr @mlf_closure_multi(ptr %code, ptr %env, ptr %desc)",
+    if usePreserveMost
+      then "  %allocated = tail call preserve_mostcc ptr @mlf.closure.multi.inline.slow(ptr %code, ptr %env, ptr %desc)"
+      else "  %allocated = tail call ptr @mlf_closure_multi(ptr %code, ptr %env, ptr %desc)",
     "  ret ptr %allocated",
     "}"
-  ];
-  thunkInlineDefinition :: Bool -> [] String;
-  thunkInlineDefinition needed = if L.not needed then [] else [
+  ] (if usePreserveMost
+      then coldStubWrapper "ptr" "@mlf.closure.multi.inline.slow" "@mlf_closure_multi"
+        "ptr %code, ptr %env, ptr %desc" "ptr %code, ptr %env, ptr %desc"
+      else []);
+  thunkInlineDefinition :: Bool -> Bool -> [] String;
+  thunkInlineDefinition usePreserveMost needed = if L.not needed then [] else L.append [
     "define private ptr @mlf.thunk.inline(ptr %code, ptr %env) noinline {",
     "entry:",
     "  %cur = call ptr @mlf.bump.32()",
@@ -8090,12 +8200,17 @@ module Bootstrap.LLVM.Codegen where {
     "  store i64 0, ptr %p3, align 8",
     "  ret ptr %cur",
     "slow:",
-    "  %allocated = tail call ptr @mlf_thunk(ptr %code, ptr %env)",
+    if usePreserveMost
+      then "  %allocated = tail call preserve_mostcc ptr @mlf.thunk.inline.slow(ptr %code, ptr %env)"
+      else "  %allocated = tail call ptr @mlf_thunk(ptr %code, ptr %env)",
     "  ret ptr %allocated",
     "}"
-  ];
-  applicationInlineDefinition :: Bool -> [] String;
-  applicationInlineDefinition needed = if L.not needed then [] else [
+  ] (if usePreserveMost
+      then coldStubWrapper "ptr" "@mlf.thunk.inline.slow" "@mlf_thunk"
+        "ptr %code, ptr %env" "ptr %code, ptr %env"
+      else []);
+  applicationInlineDefinition :: Bool -> Bool -> [] String;
+  applicationInlineDefinition usePreserveMost needed = if L.not needed then [] else L.append [
     "define private ptr @mlf.application.inline(ptr %fn, ptr %arg) noinline {",
     "entry:",
     "  %cur = call ptr @mlf.bump.32()",
@@ -8111,10 +8226,15 @@ module Bootstrap.LLVM.Codegen where {
     "  store i64 0, ptr %p3, align 8",
     "  ret ptr %cur",
     "slow:",
-    "  %allocated = tail call ptr @mlf_application(ptr %fn, ptr %arg)",
+    if usePreserveMost
+      then "  %allocated = tail call preserve_mostcc ptr @mlf.application.inline.slow(ptr %fn, ptr %arg)"
+      else "  %allocated = tail call ptr @mlf_application(ptr %fn, ptr %arg)",
     "  ret ptr %allocated",
     "}"
-  ];
+  ] (if usePreserveMost
+      then coldStubWrapper "ptr" "@mlf.application.inline.slow" "@mlf_application"
+        "ptr %fn, ptr %arg" "ptr %fn, ptr %arg"
+      else []);
   eqStringDefinition :: Bool -> [] String;
   eqStringDefinition needed = if L.not needed then [] else [
     "define private ptr @mlf.eq.string(ptr %a, ptr %b) noinline {",
@@ -8209,8 +8329,8 @@ module Bootstrap.LLVM.Codegen where {
   -- Compact multi-capture closure allocator (w = 2..7), ABI v10: 8B packed header
   -- (tag=5, aux=count) + 8B code + count*8B inline slots at +16.
   -- Returns canonical Bit-3 WHNF tagged pointer (raw + 8), which is also %env.
-  closureAllocationDefinition :: Bool -> [] String;
-  closureAllocationDefinition needed = if L.not needed then [] else [
+  closureAllocationDefinition :: Bool -> Bool -> [] String;
+  closureAllocationDefinition usePreserveMost needed = if L.not needed then [] else L.append [
     "define private ptr @mlf.allocate.closure(ptr %code, i64 %count) {",
     "entry:",
     "  %cap_bytes = shl i64 %count, 3",
@@ -8252,10 +8372,15 @@ module Bootstrap.LLVM.Codegen where {
     "  store ptr %code, ptr %function, align 8",
     "  ret ptr %function",
     "slow:",
-    "  %allocated = call ptr @mlf_closure_new(ptr %code, i64 %count)",
+    if usePreserveMost
+      then "  %allocated = call preserve_mostcc ptr @mlf.allocate.closure.slow(ptr %code, i64 %count)"
+      else "  %allocated = call ptr @mlf_closure_new(ptr %code, i64 %count)",
     "  ret ptr %allocated",
     "}"
-  ];
+  ] (if usePreserveMost
+      then coldStubWrapper "ptr" "@mlf.allocate.closure.slow" "@mlf_closure_new"
+        "ptr %code, i64 %count" "ptr %code, i64 %count"
+      else []);
   compactClosureWidth :: Int;
   compactClosureWidth = 7;
   closureCaptureHelper :: Int -> String;

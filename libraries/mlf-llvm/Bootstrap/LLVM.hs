@@ -2,7 +2,7 @@
 {-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
-module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, ioType, dataConstructors, constructorEntry, entryConstructors, entryFamilies, emitEntry, emitEntryChunks, emitCheckedChunks, entryCode, runtimeAbi, abiDeclaration, abiCall, rootsDeclaration, PreparedEntry, prepareChecked, prepareCheckedProfiled, emitPreparedChunks, preparedKey, checkedInputKey, crateInputKey, canonicalErasedKey) where {
+module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, ioType, dataConstructors, constructorEntry, entryConstructors, entryFamilies, emitEntry, emitEntryChunks, emitCheckedChunks, emitCheckedChunksWithCC, supportsPreserveMostCC, entryCode, runtimeAbi, abiDeclaration, abiCall, rootsDeclaration, PreparedEntry, prepareChecked, prepareCheckedProfiled, emitPreparedChunks, emitPreparedChunksWithCC, preparedKey, preparedKeyWithCC, checkedInputKey, checkedInputKeyWithCC, crateInputKey, crateInputKeyWithCC, canonicalErasedKey) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.RuntimeIR as IR;
@@ -57,11 +57,15 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
     };
   -- Only an opaque successful check can enter this path. Raw xMLF entry points
   -- above always check, including terms deserialized from outside the compiler.
+  supportsPreserveMostCC :: String -> Bool;
+  supportsPreserveMostCC = Codegen.supportsPreserveMostCC;
   emitCheckedChunks :: Bool -> Checked.CheckedTerm -> Either String ([] String);
-  emitCheckedChunks requireIO checked =
+  emitCheckedChunks = emitCheckedChunksWithCC False;
+  emitCheckedChunksWithCC :: Bool -> Bool -> Checked.CheckedTerm -> Either String ([] String);
+  emitCheckedChunksWithCC usePreserveMost requireIO checked =
     do {
       prepared <- prepareChecked requireIO checked;
-      emitPreparedChunks prepared
+      emitPreparedChunksWithCC usePreserveMost prepared
     };
   -- The constructor remains private: a cached emission query can only prepare
   -- runtime code from an independently checked term, and cannot replace its
@@ -206,10 +210,12 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
                   } in
                   Right (PreparedEntry (ioType ty) constructors (entryFamilies declarations) codegenFacts lowered))));
   emitPreparedChunks :: PreparedEntry -> Either String ([] String);
-  emitPreparedChunks (PreparedEntry executeIO constructors families codegenFacts lowered) =
+  emitPreparedChunks = emitPreparedChunksWithCC False;
+  emitPreparedChunksWithCC :: Bool -> PreparedEntry -> Either String ([] String);
+  emitPreparedChunksWithCC usePreserveMost (PreparedEntry executeIO constructors families codegenFacts lowered) =
     let { plans = Codegen.familyPlans constructors families;
           exhaustiveness = Codegen.familyExhaustiveness families } in
-    case Codegen.generatePreparedProgramWithFamiliesFacts codegenFacts exhaustiveness True Set.empty constructors plans lowered of {
+    case Codegen.generatePreparedProgramWithFamiliesFactsCC usePreserveMost codegenFacts exhaustiveness True Set.empty constructors plans lowered of {
       Left error -> Left error;
       Right ((,) entry code) ->
         let {
@@ -542,7 +548,9 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   needsHintInputKey erased hints =
     erasedHasWriteSTArray erased || hintsHaveDouble hints || erasedHasDoubleCase erased;
   checkedInputKey :: Bool -> Checked.CheckedTerm -> Either String String;
-  checkedInputKey requireIO checked =
+  checkedInputKey = checkedInputKeyWithCC False;
+  checkedInputKeyWithCC :: Bool -> Bool -> Checked.CheckedTerm -> Either String String;
+  checkedInputKeyWithCC usePreserveMost requireIO checked =
     if (requireIO && L.not (ioType (Checked.typeOf checked)))
     then Left "program must have type IO a to run"
     else let {
@@ -556,11 +564,12 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
            conTable = CF.conTable (CF.fromDeclarations declarations constructors [] []);
            erased = X.erase term;
            baseFields =
-             (:) "MLF-CODEGEN-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1"
+             (:) "MLF-CODEGEN-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2B-1"
                ((:) runtimeAbi
-                  ((:) (runtimeBool (ioType (Checked.typeOf checked)))
-                     ((:) (constructorKey constructors)
-                        ((:) (runtimePack (L.map D.prettyDeclaration declarations)) []))))
+                  ((:) (runtimeBool usePreserveMost)
+                     ((:) (runtimeBool (ioType (Checked.typeOf checked)))
+                        ((:) (constructorKey constructors)
+                           ((:) (runtimePack (L.map D.prettyDeclaration declarations)) [])))))
          } in
          case Optimize.runFresh (Optimize.copy M.empty erased) 0 of {
            (,) normalized _ ->
@@ -592,7 +601,10 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
       (L.map
          (\((,) nid hint) -> runtimePack ((:) (showInt nid) ((:) (scalarHintTag hint) [])))
          (IM.toList hints));
-  preparedKey (PreparedEntry executeIO constructors families facts lowered) =
+  preparedKey :: PreparedEntry -> String;
+  preparedKey = preparedKeyWithCC False;
+  preparedKeyWithCC :: Bool -> PreparedEntry -> String;
+  preparedKeyWithCC usePreserveMost (PreparedEntry executeIO constructors families facts lowered) =
     let {
       hints = WW.cgfScalarHints facts;
       conTable = CF.conTable (WW.cgfConstructorFacts facts)
@@ -606,13 +618,14 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
               (ScalarHint.collectCoreRepHints conTable normalized)
         } in
         runtimePack
-          ((:) "MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1"
+          ((:) "MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2B-1"
              ((:) runtimeAbi
-                ((:) (runtimeBool executeIO)
-                   ((:) (constructorKey constructors) ((:) (runtimePack (L.map runtimePack families))
-                      ((:) (scalarHintsKey canonHints)
-                         ((:) (caseResultRepsKey normalized)
-                            ((:) (runtimeErased normalized) []))))))))
+                ((:) (runtimeBool usePreserveMost)
+                   ((:) (runtimeBool executeIO)
+                      ((:) (constructorKey constructors) ((:) (runtimePack (L.map runtimePack families))
+                         ((:) (scalarHintsKey canonHints)
+                            ((:) (caseResultRepsKey normalized)
+                               ((:) (runtimeErased normalized) [])))))))))
     };
   -- A crate links all checked fragments, including declarations outside the
   -- entry's dependency closure. Their bodies are not inputs to its execution.
@@ -693,7 +706,9 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
         }
     };
   crateInputKey :: Bool -> Checked.CheckedTerm -> Either String String;
-  crateInputKey requireIO checked =
+  crateInputKey = crateInputKeyWithCC False;
+  crateInputKeyWithCC :: Bool -> Bool -> Checked.CheckedTerm -> Either String String;
+  crateInputKeyWithCC usePreserveMost requireIO checked =
     if (requireIO && L.not (ioType (Checked.typeOf checked)))
     then Left "program must have type IO a to run"
     else let {
@@ -707,12 +722,13 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
            conTable = CF.conTable (CF.fromDeclarations declarations constructors [] []);
            keyPair = entryRuntimeKeyWithConTable conTable (X.erase term);
            baseFields =
-             (:) "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1"
+             (:) "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2B-1"
                ((:) runtimeAbi
-                  ((:) (runtimeBool (ioType (Checked.typeOf checked)))
-                     ((:) (constructorKey constructors)
-                        ((:) (runtimePack (L.map D.prettyDeclaration declarations))
-                           ((:) (L.fst keyPair) [])))))
+                  ((:) (runtimeBool usePreserveMost)
+                     ((:) (runtimeBool (ioType (Checked.typeOf checked)))
+                        ((:) (constructorKey constructors)
+                           ((:) (runtimePack (L.map D.prettyDeclaration declarations))
+                              ((:) (L.fst keyPair) []))))))
          } in
          case L.snd keyPair of {
            Nothing -> Right (runtimePack baseFields);

@@ -25,6 +25,7 @@ module MLF.CrateNativeCommand
     programObjects,
     programDecisions,
     emitDependencies,
+    emitDependenciesWithCC,
   )
 where
 
@@ -58,7 +59,7 @@ requireResult result = case result of Left message -> fatal message; Right value
 
 data Plan = Plan String String String J.Json J.Json
 
-data LibraryRequest = LibraryRequest String String J.Json J.Json (Maybe String) J.Json
+data LibraryRequest = LibraryRequest String String J.Json J.Json (Maybe String) J.Json String
 
 readRequest kind path = do
   value <- ioBind (NativeArtifact.readJson path) requireResult
@@ -95,6 +96,14 @@ parseOptionalUnfoldingsOut value = case value of
     Right (Just path)
   _ -> Left "invalid unfoldings output path"
 
+parseOptionalTargetTriple :: J.Json -> Either String String
+parseOptionalTargetTriple value = case value of
+  J.Null -> Right ""
+  J.String triple -> do
+    L.ensure (L.not (Storage.hasNul triple 0)) "invalid target_triple"
+    Right triple
+  _ -> Left "invalid target_triple"
+
 programRequest path = do
   request <- readRequest "program" path
   requireResult
@@ -115,6 +124,7 @@ libraryRequest path = do
         contract <- NativeArtifact.pinText "contract" request
         unfoldingsOut <- parseOptionalUnfoldingsOut (J.get "unfoldings" request)
         tables <- parseUnfoldingTables (J.get "unfolding_tables" request)
+        targetTriple <- parseOptionalTargetTriple (J.get "target_triple" request)
         Right
           ( LibraryRequest
               identity
@@ -123,6 +133,7 @@ libraryRequest path = do
               (J.get "direct_providers" request)
               unfoldingsOut
               tables
+              targetTriple
           )
     )
 
@@ -523,13 +534,22 @@ recordedLibraryProof report metadata rows supplied providers unfoldingTables = d
 
 emitLibrary file = emitLibraryUsing (CrateCodegen.loadNativeFile file)
 
-emitLibraryUsing load identity report proof providersJson unfoldingsOut unfoldingTablesJson = do
+emitLibraryUsing load identity report proof providersJson unfoldingsOut unfoldingTablesJson targetTriple = do
   if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity"
   providers <- requireResult (parseDirectProviders providersJson)
   (rows, root) <- ioBind load requireResult
   let owner = Artifact.crateId (Artifact.objectInterface root)
   (templates, poolKnown) <- loadUnfoldings proof unfoldingTablesJson SourceMap.empty rows root
-  result <- requireResult (NativeCrate.emitLibraryWithDirect templates providers identity (L.map L.snd rows) root)
+  result <-
+    requireResult
+      ( NativeCrate.emitLibraryWithDirectCC
+          (LLVM.supportsPreserveMostCC targetTriple)
+          templates
+          providers
+          identity
+          (L.map L.snd rows)
+          root
+      )
   case result of
     Left reason -> do
       J.write
@@ -675,7 +695,12 @@ emitPinned (Plan path digest target proof unfoldingTables) report retained rows 
         )
     _ -> ioReturn []
   (templates, _) <- loadUnfoldings proof unfoldingTables retained rows initial
-  result <- ioBind (emitDependenciesUsing templates pins headers load initial) requireResult
+  targetJson <- ioBind (NativeArtifact.readJson target) requireResult
+  targetTriple <- requireResult (NativeArtifact.pinText "target_triple" targetJson)
+  result <-
+    ioBind
+      (emitDependenciesUsingCC (LLVM.supportsPreserveMostCC targetTriple) templates pins headers load initial)
+      requireResult
   saveProgram report result
 
 -- Disk package plans and installed compiler registries differ only in how
@@ -687,9 +712,18 @@ emitDependencies ::
   ((String, String) -> IO (Either String Artifact.CrateObject)) ->
   Artifact.CrateObject ->
   IO (Either String Program)
-emitDependencies = emitDependenciesUsing SourceMap.empty
+emitDependencies = emitDependenciesWithCC False
 
-emitDependenciesUsing templates pins headers load initial =
+emitDependenciesWithCC ::
+  Bool ->
+  [NativeArtifact.Pinned] ->
+  [Artifact.CrateInterface] ->
+  ((String, String) -> IO (Either String Artifact.CrateObject)) ->
+  Artifact.CrateObject ->
+  IO (Either String Program)
+emitDependenciesWithCC usePreserveMost = emitDependenciesUsingCC usePreserveMost SourceMap.empty
+
+emitDependenciesUsingCC usePreserveMost templates pins headers load initial =
   let root = Artifact.crateId (Artifact.objectInterface initial)
       byCrate = SourceMap.fromList compareString (L.map (\pin -> (NativeArtifact.pinnedCrate pin, pin)) pins)
       findPin crate = SourceMap.lookup compareString crate byCrate
@@ -747,7 +781,7 @@ emitDependenciesUsing templates pins headers load initial =
               later <- allBodies rest
               ioReturn (L.mapEither ((:) (row, body)) later)
       run bodies loadedCrates = do
-        case NativeCrate.emitProgramFromInterfacesWithDirect templates verify requests headers bodies root of
+        case NativeCrate.emitProgramFromInterfacesWithDirectCC usePreserveMost templates verify requests headers bodies root of
           Left message -> ioReturn (Left message)
           Right step -> case step of
             Right (chunks, decisions) -> do

@@ -193,7 +193,7 @@ emitLLVMStage arguments = case arguments of
   _ -> compileCrateLLVMCommand False arguments
 
 emitCheckedLibrary spec prefix request report = do
-  NativeCommand.LibraryRequest identity contract supplied providers unfoldingsOut unfoldingTables <- NativeCommand.libraryRequest request
+  NativeCommand.LibraryRequest identity contract supplied providers unfoldingsOut unfoldingTables targetTriple <- NativeCommand.libraryRequest request
   compiled <-
     ioBind
       ( CrateSession.compileInSession
@@ -213,7 +213,7 @@ emitCheckedLibrary spec prefix request report = do
   proof <- case report of
     Nothing -> ioReturn supplied
     Just path -> NativeCommand.recordedLibraryProof path metadata rows supplied providers unfoldingTables
-  ioBind (NativeCommand.emitLibraryUsing (ioReturn (Right (rows, root))) identity contract proof providers unfoldingsOut unfoldingTables) printChunks
+  ioBind (NativeCommand.emitLibraryUsing (ioReturn (Right (rows, root))) identity contract proof providers unfoldingsOut unfoldingTables targetTriple) printChunks
 
 emitLibraryStage arguments = case arguments of
   [spec, "-o", prefix, "--native-request", request] ->
@@ -221,8 +221,8 @@ emitLibraryStage arguments = case arguments of
   [spec, "-o", prefix, "--native-request", request, "--closure-report", report] ->
     emitCheckedLibrary spec prefix request (Just report)
   [file, "--native-request", request] -> do
-    NativeCommand.LibraryRequest identity contract proof providers unfoldingsOut unfoldingTables <- NativeCommand.libraryRequest request
-    ioBind (NativeCommand.emitLibrary file identity contract proof providers unfoldingsOut unfoldingTables) printChunks
+    NativeCommand.LibraryRequest identity contract proof providers unfoldingsOut unfoldingTables targetTriple <- NativeCommand.libraryRequest request
+    ioBind (NativeCommand.emitLibrary file identity contract proof providers unfoldingsOut unfoldingTables targetTriple) printChunks
   _ -> fatal crateUsage
 
 emitStage :: String -> [String] -> IO ()

@@ -401,7 +401,19 @@ abiV9Parity = H.withScratch (\directory -> do
    S.not (H.contains "mlf_require_runtime_v9_abi" llOut) &&
    S.not (H.contains "@mlf.force.heap" llOut) &&
    H.contains "define private ptr @mlf.force(ptr %value) {" llOut &&
-   H.contains "define private ptr @mlf.force.deferred(ptr %value) cold noinline {" llOut &&
+   (H.contains "define private ptr @mlf.force.deferred(ptr %value) cold noinline {" llOut ||
+    H.contains "define private preserve_mostcc ptr @mlf.force.deferred(ptr %value) cold noinline {" llOut) &&
+   S.not (H.contains "preserve_mostcc" llOut) &&
+   LLVM.supportsPreserveMostCC "x86_64-unknown-linux-gnu" &&
+   LLVM.supportsPreserveMostCC "x86_64-linux-gnu" &&
+   LLVM.supportsPreserveMostCC "x86_64-unknown-linux" &&
+   LLVM.supportsPreserveMostCC "arm64-apple-darwin24.3.0" &&
+   LLVM.supportsPreserveMostCC "aarch64-apple-macos15.0" &&
+   S.not (LLVM.supportsPreserveMostCC "") &&
+   S.not (LLVM.supportsPreserveMostCC "x86_64-pc-windows-gnu") &&
+   S.not (LLVM.supportsPreserveMostCC "x86_64-pc-windows-msvc") &&
+   S.not (LLVM.supportsPreserveMostCC "x86_64-pc-windows-linux") &&
+   S.not (LLVM.supportsPreserveMostCC "aarch64-unknown-linux-gnu") &&
    H.contains "!prof !5" llOut &&
    H.contains "and i64 %bits, 15" llOut &&
    H.contains "private local_unnamed_addr constant" llOut &&

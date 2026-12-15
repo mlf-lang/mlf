@@ -9,8 +9,8 @@ module Bootstrap.NativeCrate
    Unfolding, unfoldingRequests, tailUnfoldingRequests, crateForeignKeys,
    collectUnfoldings, collectUnfoldingsWithDepth,
    extractUnfoldingTable, unfoldingsFromTable, allUnfoldingsFromTable,
-   emitLibraryWithDirect, emitLibraryWithUnfoldings, emitLibraryFromObjects, emitLibrary,
-   emitProgramFromInterfaces, emitProgramFromInterfacesWithDirect) where {
+   emitLibraryWithDirect, emitLibraryWithDirectCC, emitLibraryWithUnfoldings, emitLibraryFromObjects, emitLibrary,
+   emitProgramFromInterfaces, emitProgramFromInterfacesWithDirect, emitProgramFromInterfacesWithDirectCC) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.Primitive as P;
@@ -1533,7 +1533,8 @@ module Bootstrap.NativeCrate
     templates = if S.null wanted then M.empty else foldlStrict add M.empty objects
   } in emitLibraryWithUnfoldings templates identity (map A.objectInterface objects) object;
   emitLibraryWithUnfoldings templates = emitLibraryWithDirect templates M.empty;
-  emitLibraryWithDirect templates directProviders identity headers object = do {
+  emitLibraryWithDirect = emitLibraryWithDirectCC False;
+  emitLibraryWithDirectCC usePreserveMost templates directProviders identity headers object = do {
     let { target = A.objectInterface object; crate = A.crateId target };
     context <- prepareContext headers [object] crate;
     case context of { A.EnvelopeKnownObjects ordered byName _ _ layouts -> do {
@@ -1582,8 +1583,8 @@ module Bootstrap.NativeCrate
                 importKeys = IM.fromList (map (\((,) impSlot ((,) key _)) -> (,) impSlot key) (indexed (contractImports c)));
                 localKeyIds = map (\((,) key ((,) n _)) -> (,) key (X.nameId n)) (M.toList (A.fragmentBindings state))
               };
-              (,,) chunks exportedDirect usedDecls <- ABI.emitClosedCrateLibraryWithDirectAndFacts
-                strictRows newtypeRows importKeys localKeyIds
+              (,,) chunks exportedDirect usedDecls <- ABI.emitClosedCrateLibraryWithDirectAndFactsCC
+                usePreserveMost strictRows newtypeRows importKeys localKeyIds
                 (length imports) (length (contractExports c)) (null imports) directByImport closed;
               let { usedImports = mapMaybe (\((,,) _ dw use) ->
                       if S.member compareString
@@ -1669,7 +1670,7 @@ module Bootstrap.NativeCrate
   uniqueRequest crate identity owners identities = ensure
     (M.findWithDefault compareString 0 crate owners == 1 && M.findWithDefault compareString 0 identity identities == 1)
     "duplicate native crate or ABI identity";
-  emitMixed templates (A.EnvelopeKnownObjects ordered byName objectMap admitted layouts) index@(A.OpenIndex ids _ _ _) root contracts = do {
+  emitMixed usePreserveMost templates (A.EnvelopeKnownObjects ordered byName objectMap admitted layouts) index@(A.OpenIndex ids _ _ _) root contracts = do {
     iface <- requireKey root byName;
     ensure (not (eqString (A.crateEntry iface) "")) "native program requires a crate entry";
     let { actual = mapMaybe (\i -> M.lookup compareString (A.crateId i) objectMap) ordered;
@@ -1735,7 +1736,7 @@ module Bootstrap.NativeCrate
     checked <- Checked.check (XWithData (A.fragmentData linked) wrapped);
     if null selected then do {
       T.checkExecutableType (Checked.typeOf checked);
-      LLVM.emitCheckedChunks False checked
+      LLVM.emitCheckedChunksWithCC usePreserveMost False checked
     } else let {
       workerTable c = IM.fromList (map (\dw -> (,) (Codegen.directExportSlot dw)
         ((,) (Codegen.directExportArity dw) (Codegen.directExportStrictOrder dw))) (contractDirectWorkers c));
@@ -1797,8 +1798,8 @@ module Bootstrap.NativeCrate
               }
             }) acc (contractDirectWorkers c)) IM.empty selected
       };
-      ABI.emitCrateExecutableWithDirectWorkersAndFacts
-        strictRows newtypeRows localKeyIds rootDirectWorkers
+      ABI.emitCrateExecutableWithDirectWorkersAndFactsCC
+        usePreserveMost strictRows newtypeRows localKeyIds rootDirectWorkers
         (map (\c -> (,,) (physical c) (factoryKey c) (length (contractImports c))) selected)
         (reverse stubsRev) (M.map reverse byFactory) checked
     }
@@ -1898,7 +1899,12 @@ module Bootstrap.NativeCrate
     [] ((,,,) String String ([] String) ((,) ([] Codegen.DirectWorkerExport) ([] DirectImportUse))) ->
     [] A.CrateInterface -> [] A.CrateObject -> String ->
     Either String (Either ([] ((,) String String)) ((,) ([] String) ([] ((,,) String String String))));
-  emitProgramFromInterfacesWithDirect templates verify requests headers objects root = do {
+  emitProgramFromInterfacesWithDirect = emitProgramFromInterfacesWithDirectCC False;
+  emitProgramFromInterfacesWithDirectCC :: Bool -> Map String Unfolding -> (Contract -> Either String ()) ->
+    [] ((,,,) String String ([] String) ((,) ([] Codegen.DirectWorkerExport) ([] DirectImportUse))) ->
+    [] A.CrateInterface -> [] A.CrateObject -> String ->
+    Either String (Either ([] ((,) String String)) ((,) ([] String) ([] ((,,) String String String))));
+  emitProgramFromInterfacesWithDirectCC usePreserveMost templates verify requests headers objects root = do {
     context <- prepareContext headers objects root;
     case context of { A.EnvelopeKnownObjects ordered byName objectMap _ _ -> do {
       let { closure = S.fromList compareString (map A.crateId ordered);
@@ -1942,7 +1948,7 @@ module Bootstrap.NativeCrate
             eligible = reverse (fst filtered);
             rejections = snd filtered };
       index <- A.openIndex ordered actual;
-      selectProgram (emitMixed templates context index root) objectMap eligible rejections (reportOwners owners root ordered)
+      selectProgram (emitMixed usePreserveMost templates context index root) objectMap eligible rejections (reportOwners owners root ordered)
     } }
   }
 }

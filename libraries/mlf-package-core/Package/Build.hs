@@ -1980,7 +1980,7 @@ compileCrateResultWithLibrary retained codegenIdentity b p kind entry modules de
                       scratch <- lazyScratch b slot
                       symbol <- nativeSymbol b identity
                       (providers, unfoldingTables) <- nativeProvidersForMetadata b (S.map (\path -> path ++ "/unit.mlfci") dependencies)
-                      options <- libraryRequestOptions scratch symbol J.empty providers unfoldingTables
+                      options <- libraryRequestOptions b scratch symbol J.empty providers unfoldingTables
                       runCompilerCommand
                         b
                         work
@@ -2671,8 +2671,9 @@ unfoldingTablesDigest tables = case tables of
     digest <- ioBind (byteArrayFromString (J.render tables)) byteArrayDigest
     ioReturn (J.str digest)
 
-libraryRequestOptions work identity closure providers unfoldingTables =
-  let base =
+libraryRequestOptions b work identity closure providers unfoldingTables =
+  let triple = J.getText "target_triple" "" (J.get "native-crate-target" (tools b))
+      base =
         J.object
           [ ("kind", J.str "library"),
             ("identity", J.str identity),
@@ -2680,7 +2681,8 @@ libraryRequestOptions work identity closure providers unfoldingTables =
             ("unfoldings", J.str (work ++ "/unfoldings.mlfu")),
             ("checked_closure", closure)
           ]
-      withProviders = case providers of J.Null -> base; _ -> J.set "direct_providers" providers base
+      withTarget = if eqString triple "" then base else J.set "target_triple" (J.str triple) base
+      withProviders = case providers of J.Null -> withTarget; _ -> J.set "direct_providers" providers withTarget
       full = case unfoldingTables of
         J.Null -> withProviders
         J.Object [] -> withProviders
@@ -2752,7 +2754,7 @@ buildNativeLibraryWithProviders retained b metadata inputs providers providersDi
               contract = work ++ "/contract.json"
               unfoldings = work ++ "/unfoldings.mlfu"
           let fromFile = do
-                options <- libraryRequestOptions work identity (J.get "checked_closure" inputs) providers unfoldingTables
+                options <- libraryRequestOptions b work identity (J.get "checked_closure" inputs) providers unfoldingTables
                 runCompilerCommand b work (S.append ["build", "--emit", "library-llvm", metadata] options) ir
           case retained of
             Nothing -> fromFile
