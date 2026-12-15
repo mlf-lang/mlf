@@ -14,17 +14,20 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-BSD--3--Clause-3f4854?style=flat-square&labelColor=1c2128" alt="BSD-3-Clause License"></a>
 </p>
 
-Hindley–Milner type inference reaches a fundamental ceiling at first-class, impredicative polymorphism: once polymorphic functions are passed as arguments, stored inside data structures, or returned from higher-order combinators with the expressiveness of System F, principal type inference without pervasive annotations is traditionally lost. **MLF**—graphical second-order polymorphism, introduced by Didier Rémy and Boris Yakobowski—proved that principal inference survives beyond Hindley–Milner when polymorphic types and binding bounds are represented as **directed acyclic graphs** rather than syntax trees.
+**MLF is a lazy functional language with Haskell-style syntax and first-class
+polymorphism.** You can pass a polymorphic function as an argument or store it
+in a data structure without fixing the type at which it will be used.
 
-**`mlf-lang/mlf`** brings that theory from paper into a practical, **self-hosting native programming language** built on a **Haskell 2010 surface baseline**. Its compiler (`emlf`) performs graph-based inference and type-class dictionary resolution, elaborates every program into explicit, **independently type-checked `xMLF`**, and compiles to native code through **LLVM IR** and a compact C11 runtime—paired with **`mlfpkg`**, a native crate package manager written in MLF itself.
-
----
+The compiler, `emlf`, infers types with a graph solver and translates eMLF
+source to **xMLF**, an explicit language with its own type checker. You can
+inspect the translation, interpret an `IO` program, or compile it to native
+code through LLVM. Both MLF and GHC can build the compiler and package
+manager (`mlfpkg`) from the [same core sources](libraries/).
 
 ## A Taste of MLF
 
-Unannotated programs infer principal types exactly as in Hindley–Milner, while minimal local annotations unlock full first-class impredicative polymorphism without call-site ceremony.
-
-**Higher-order impredicative application** ([`examples/choose-id.emlf`](examples/choose-id.emlf) and [`examples/impredicative.emlf`](examples/impredicative.emlf)):
+In [`choose-id.emlf`](examples/choose-id.emlf), `choose` takes two arguments
+of the same type and returns the first. What type does `choose id` have?
 
 ```haskell
 -- mlf:syntax mlf-haskell-v1
@@ -33,7 +36,14 @@ let choose = (\x y -> x) :: forall a. a -> a -> a
  in choose id
 ```
 
-In Hindley–Milner, applying `choose` to `id` forces `a` to instantiate to a monotype. MLF instead shares `(forall b. b -> b)` as a flexible graph bound (`forall (a >= forall b. b -> b). a -> a`), and permits higher-rank parameters to apply polymorphically to themselves:
+MLF infers `forall (b >= forall a. a -> a). b -> b` (up to variable names).
+The caller can choose the polymorphic identity type itself for `b`, or an
+instance such as `Int -> Int`. The [self-application test](tests/pr-smoke/impredicative-self-application.emlf)
+binds `g = choose id` and checks that `g g id 42` has type `Int`.
+
+The compiler rejects `\f -> f f` without an annotation. In
+[`impredicative.emlf`](examples/impredicative.emlf), the annotation on `f`
+lets each occurrence use a different instance of its type:
 
 ```haskell
 -- mlf:syntax mlf-haskell-v1
@@ -42,104 +52,124 @@ let id = \x -> x
  in use id
 ```
 
-**First-class polymorphic values in algebraic data types & partial annotations** ([`examples/polymorphic-data.emlf`](examples/polymorphic-data.emlf) and [`examples/partial-annotation.emlf`](examples/partial-annotation.emlf)):
-
-```haskell
--- mlf:syntax mlf-haskell-v1
-data Box a = Box a
-
-let boxed = Box (\x -> x) :: Box (forall a. a -> a)
- in case boxed of
-  Box f ->
-    let id = f :: forall a. a -> a
-        number = id 42
-    in id True
-```
-
-```haskell
--- mlf:syntax mlf-haskell-v1
--- The existential argument type is inferred; the result remains polymorphic.
-((\x -> \y -> y) :: exists a. a -> (forall b. b -> b)) 42
-```
-
----
-
-## Architecture at a Glance
-
-```text
-eMLF Source ──▶ Graph Inference ──▶ Explicit xMLF ──▶ xMLF Checker ──▶ LLVM / C11
-(.emlf/.hs)     & Class Lowering    (coercions Λ)     (α-equiv/erase)  or Interp
-```
-
-- **Graphical Inference & Verifiable Core** — `Bootstrap.Graph` and `Bootstrap.Constraint` embed source terms and partial annotations (`forall`, `exists`) into a graphical constraint DAG, solve unification and instance edges in dependency order, and elaborate post-inference into explicit `xMLF`. Before any backend runs, a standalone checker (`Bootstrap.X.Check`) verifies all eight `xMLF` type-computation rules using only alpha-equivalence and confirms that erasing types and computations yields the exact resolved source term.
-- **Haskell 2010–Based Surface Language** — Algebraic data types, single- and multi-parameter type classes with contextual recursive instances, module namespaces with qualified and selective imports, layout-sensitive `do` notation, local mutable state, console/file `IO`, and cooperative scoped fibers (`Async.Task`).
-- **LLVM Native Backend & Dual Execution** — Checked `xMLF` lowers after type erasure to native closures and saturated workers compiled via Clang/LLVM (`-O2`), backed by a small C11 runtime supporting call-by-need thunks, tagged 64-bit `Int` and nullary constructors, GMP-backed unbounded `Integer`, length-delimited UTF-8 strings, and a built-in generational collector (nursery + mark-sweep old-gen). An `xMLF` interpreter executes the same checked target programs directly, and backend tests require identical outcomes and ordered `IO` traces across both backends.
-- **Self-Hosting Crate Toolchain (`mlfpkg`)** — Both `emlf` and `mlfpkg` are implemented in MLF across shared crates under [`libraries/mlf-*/`](libraries/) and verified to a fresh LLVM self-hosting fixed point on **macOS ARM64**, **Linux x64**, and **Windows x64** (native `.exe` executables without WSL or MSYS). `mlfpkg` compiles each library or executable as a crate: modules within a crate may import one another cyclically, value declarations are inferred in deterministic dependency SCCs, and builds emit versioned `.mlfci` interface metadata (enabling downstream inference without upstream source) alongside `.mlfco` checked SCC objects.
-
----
+See also [a box holding a polymorphic function](examples/polymorphic-data.emlf)
+and [an annotation with an inferred argument type](examples/partial-annotation.emlf).
 
 ## Install & Quickstart
 
-Developer-preview native archives for **macOS ARM64**, **Linux x64**, and **Windows x64** (with `SHA256SUMS`) are documented in [Versions and releases](docs/releases.md) and published under [GitHub Releases](https://github.com/mlf-lang/mlf/releases).
+On Linux or macOS, start at the root of a Git checkout. You need **GHC 9.14.1**,
+Python 3, a C compiler, Clang/LLVM, the GMP development files and `pkg-config`.
 
-With an installed `emlf` and `mlfpkg` toolchain:
+The [GHC-hosted build](tools/shared/prepared-build.md) installs the compiler,
+standard library and native runtime in a **fresh** directory. Skip this step
+if you already have a matching installation on your `PATH`.
 
 ```sh
-# Print the inferred source type (including class constraints)
-emlf --type examples/choose-id.emlf
-
-# Interpret a multi-module IO program directly (prints 25)
-emlf --run examples/modules/Main.emlf
-
-# Compile eMLF through checked xMLF and LLVM IR to a native executable
-emlf examples/snake.emlf -o snake
-
-# Emit and independently verify explicit xMLF without invoking inference
-emlf examples/choose-id.emlf > choose-id.xmlf
-emlf --check choose-id.xmlf
-
-# Build, link, and run a manifest-driven package target
-mlfpkg --manifest examples/packages/mlf-package.json run hello
+python3 tools/dev.py build-host --build-dir .mlf-build/host
+export PATH="$PWD/.mlf-build/host/bin:$PATH"
 ```
+
+Try the same [two-module program](examples/modules/Main.emlf) in the interpreter
+and as a native executable. Both print `25`.
+
+```sh
+mkdir -p .mlf-build
+emlf --run examples/modules/Main.emlf
+emlf examples/modules/Main.emlf -o .mlf-build/points
+./.mlf-build/points
+```
+
+You can also inspect the type of `choose id` and check its translation:
+
+```sh
+emlf --type examples/choose-id.emlf
+emlf examples/choose-id.emlf > .mlf-build/choose-id.xmlf
+emlf --check .mlf-build/choose-id.xmlf
+```
+
+`--type` prints the inferred source type. With no action flag, `emlf` writes
+the xMLF term. `--check` prints its target type without repeating inference.
+For interactive examples, try `emlf --run examples/io-hello.emlf` or
+[Snake](docs/reference.md#snake-example) with `emlf --run examples/snake.emlf`.
+
+For packaged tools, the [release guide](docs/releases.md) covers macOS ARM64,
+Linux x64 and Windows x64. Check [GitHub Releases](https://github.com/mlf-lang/mlf/releases)
+for available archives and checksums. On Windows, follow the
+[PowerShell and MinGW Clang instructions](docs/windows.md).
 
 ## Build and run
 
-Native builds require **Clang/LLVM**, **GMP**, and **`pkg-config`**. Creating a fresh stage-0 bootstrap seed from source additionally uses **GHC 9.14.1** and **Python 3** (for native Windows `.exe` bootstrap via PowerShell and `mlfpkg.ps1` / `mlfpkg.cmd`, see [`docs/windows.md`](docs/windows.md); for unified developer entry points, see [`CONTRIBUTING.md`](CONTRIBUTING.md#developer-commands)).
-
-From the repository root, build the stage-1 native seed, compile the native `emlf` and `mlfpkg` tools, and verify sample programs:
+To build the compiler **with MLF itself**, use the same prerequisites but
+start here instead of running the quickstart. The
+[bootstrap script](docs/shared-source/Bootstrap-and-CI.md#current-temporary-seed)
+uses GHC-hosted tools to build the native stage-1 compiler and package manager.
+Clang builds the C runner. The seed directory must be fresh.
 
 ```sh
 python3 -B tools/shared/build_native_seed.py .mlf-build/native-stage1
 export MLF_COMPILER="$PWD/.mlf-build/native-stage1/bin/emlf"
 export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/native-stage1/bin/mlfpkg"
-./mlfpkg --compiler "$MLF_COMPILER" --timeout 21600 build
-export EMLF_BIN="$PWD/.mlf-build/bin/emlf"
-"$EMLF_BIN" --type examples/choose-id.emlf
-printf 'Ada\n' | "$EMLF_BIN" --run examples/io-hello.emlf
-"$EMLF_BIN" --run examples/modules/Main.emlf
 ```
 
-Only initial seed creation requires GHC and Python. With an existing qualified stage-1 `MLF_COMPILER` and `MLF_PACKAGE_MANAGER` pair kept in their separate seed directory, rebuild native tools directly with `./mlfpkg --locked build` (pass `--jobs N` before `build` to bound concurrent build actions).
-
-Run an individual native test target or all six verification groups (`unit`, `packages`, `self-host`, `parity`, `backends`, and `port`):
+If you already have matching stage-1 tools, set the two variables to their
+absolute paths instead. Keep the runner beside the manager and the stage-1
+tools separate from the output in `.mlf-build/bin/`. The checkout's `./mlfpkg`
+launcher runs the selected manager.
 
 ```sh
-./mlfpkg --compiler "$MLF_COMPILER" --timeout 21600 test --target unit
-./mlfpkg --compiler "$MLF_COMPILER" --timeout 21600 test
+./mlfpkg --timeout 21600 --locked build
+./.mlf-build/bin/emlf --run examples/modules/Main.emlf
+./mlfpkg --manifest examples/packages/mlf-package.json run hello
 ```
 
----
+The [local package example](examples/packages/mlf-package.json) prints
+`Hello, local packages!`. For a focused test, run
+`./mlfpkg --timeout 21600 test --target unit`. Omit `--target unit` for all
+[root test targets](mlf-package.json), including the six compiler campaigns
+and both tuple/list targets. The `self-host` campaign checks a fresh rebuild
+for a fixed point. The `packages` campaign uses `llvm-profdata`, and
+`tuple-list-native` uses Python 3.
+
+## Architecture at a Glance
+
+- **Source.** Unmarked `.emlf` files use `mlf-haskell-v1`. The marker in the
+  examples is optional. Use `::` for annotations and `:` for list cons.
+  The compiler's shared `.hs` files require `shared-haskell-v1`.
+  [Source syntax](docs/package-manager.md#select-a-source-syntax)
+- **Inference.** Files, expressions and packages use the same crate compiler.
+  It infers mutually dependent declarations together. Ordinary recursion
+  needs no signature. Polymorphic recursion needs a declared interface.
+  Algebraic data types can hold polymorphic fields; GADTs and existential
+  fields are not supported. [Recursive bindings](docs/reference.md#recursive-bindings)
+  · [Data types](docs/reference.md#algebraic-data-types)
+- **Execution.** After xMLF checking, the LLVM backend erases types and
+  removes [`newtype` wrappers](libraries/mlf-llvm/Bootstrap/LLVM/NewtypeErasure.hs)
+  before optimization. The C runtime uses call-by-need evaluation and
+  generational garbage collection. The [backend tests](tests/README.md)
+  compare interpreter and native results, including the order of IO actions.
+- **Reuse.** File builds can reuse checked declaration groups under
+  `.mlf-build/cache/source-roots/`. Packages expose `.mlfci` interfaces and
+  `.mlfco` checked objects. A native executable can link compatible native
+  objects alongside checked IR. [Compilation and caching](docs/compiler-entry-unification.md)
+- **Scheduling.** [`mlfpkg build`](docs/package-manager.md#build-strategies)
+  defaults to multiple crates and a split schedule, preferring native objects
+  when eligible. [`emlf build --plan`](docs/compiler-entry-unification.md#building-a-planned-target)
+  defaults to multiple crates, a fused schedule and IR linking when neither
+  the plan nor the command specifies a strategy.
 
 ## Documentation & Deep Dive
 
-- **[Language & Implementation Reference](docs/reference.md)** — Source syntax profiles, layout rules, standard prelude, `xMLF` checking rules, thesis correspondence table, and historical verification records.
-- **[Installation & Releases](docs/releases.md)** — Platform archives (`macos-arm64`, `linux-x64`, `windows-x64`), runtime dependencies, checksums, and release qualification gates.
-- **[Package Manager (`mlfpkg`)](docs/package-manager.md)** & **[Crate Compilation](docs/crate-compilation.md)** — `mlf-package.json` manifest schema, `.mlfci` / `.mlfco` artifacts, SCC inference queries, and crate linking.
-- **[Native Windows Toolchain](docs/windows.md)** — Native `.exe` compiler and package manager setup, MinGW Clang linking, and SDK activation.
-- **[Cooperative Typed Tasks](docs/async-task.md)** — Scoped fibers, typed completion endpoints, monotonic timers, and subprocess supervision (`Async.Task` & `Async.Process`).
-- **[Test Suites & Conformance](tests/README.md)** — Native test harness, independent Algorithm W typability oracle, *A Quick Look at Impredicativity* Figure 12 suite, and interpreter/LLVM parity checks.
-- **[Contributing & Benchmarks](CONTRIBUTING.md)** — `python3 tools/dev.py` workflow, shared-source conventions, and paired compiler-shape benchmarks.
-- **[Foundational Thesis](papers/these-finale-english.txt)** — Boris Yakobowski, *Graphical types and constraints — second-order polymorphism and inference* (2008).
+- [Language reference](docs/reference.md): modules, classes, pattern matching,
+  `do` notation, local state and IO.
+- [Package manager](docs/package-manager.md) and [crate compilation](docs/crate-compilation.md):
+  manifests, dependencies, caching and linking.
+- [Cooperative tasks](docs/async-task.md): typed fibers, timers and process scopes.
+- [Contributing](CONTRIBUTING.md#developer-commands) and [CI](docs/ci.md#reading-the-pr-gate):
+  developer commands, PR checks and native qualification.
+- [Compiler benchmarks](tools/performance/full-compiler/README.md):
+  compare cold builds on the same runner, separately from trend reports.
+- [Theory and implementation](docs/reference.md#implementation-and-thesis-correspondence):
+  how the compiler follows [Boris Yakobowski's thesis](papers/these-finale-english.txt).
 
 ## License
 
