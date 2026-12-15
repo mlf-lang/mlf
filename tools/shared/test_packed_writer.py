@@ -3,8 +3,8 @@
 from pathlib import Path
 import argparse
 import json
-import re
 
+import bitstream_fixture as fixture_source
 from default_stdlib import configuration
 from test_direct import CommandRunner, authenticate_build, sha
 
@@ -78,27 +78,18 @@ def main():
         fields_fixture = ROOT / 'tools/shared/fixtures/PackedFieldControls.hs'
         template = ROOT / 'tools/shared/fixtures/PackedWriterNative.hs.txt'
         inputs = [receipt, source, fixture, fields_fixture, template, Path(__file__).resolve(),
-                  ROOT / 'tools/shared/test_direct.py', ROOT / 'tools/shared/default_stdlib.py',
+                  Path(fixture_source.__file__).resolve(), ROOT / 'tools/shared/test_direct.py',
+                  ROOT / 'tools/shared/default_stdlib.py',
                   ROOT / 'runtime/mlf_runtime.c', *sorted((ROOT / 'runtime').glob('*.h')),
                   Path(native['clang']), build / 'host.o', build / 'supervisor.o']
         inputs += [Path(p) for p in native['link_args'] if Path(p).is_absolute()]
         record['inputs'] = {str(p): sha(p) for p in inputs}
         text = source.read_text()
         candidate = output / 'CandidateWire.hs'
-        renamed, count = re.subn(r'module Bootstrap.Bitstream\s*\(.*?\) where \{',
-                                'module CandidateWire where {', text, count=1, flags=re.S)
-        if count != 1:
-            raise ValueError('codec module boundary changed')
-        candidate.write_text(renamed)
-        first = text[text.index('  packedBits ::'):text.index('  packedRefs ::')]
-        last = text[text.index('  packedFinish bytes'):text.index('  encodeTables ::')]
-        if first.count('  packedByte bytes') != 1 or first.count('  packedVar bytes') != 1:
-            raise ValueError('packed writer extraction boundary changed')
+        candidate.write_text(fixture_source.candidate_wire(text))
         portable = output / 'PackedNative.hs'
-        body = template.read_text()
-        if body.count('  -- INSERT_ACTUAL_PACKED_WRITERS') != 1:
-            raise ValueError('packed fixture insertion boundary changed')
-        portable.write_text(body.replace('  -- INSERT_ACTUAL_PACKED_WRITERS', first + last))
+        portable.write_text(fixture_source.insert_writers(
+            template.read_text(), '-- INSERT_ACTUAL_PACKED_WRITERS', fixture_source.packed_writers(text)))
         flags = ['-O2', '-fpedantic-bottoms', '-fno-state-hack', '-dcore-lint',
                  '-package-env', '-', '-clear-package-db', '-global-package-db',
                  '-no-user-package-db', '-hide-all-packages']
