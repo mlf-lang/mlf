@@ -223,6 +223,31 @@ C runtime/headers, trace source, native environment, host toolchain and O2
 producer binaries) before any shard starts. This optional warm step can fail
 independently of the backend suite build.
 
+### Diagnose the optimizer-graphs probes
+
+From the checkout root, after preparing the matching GHC SDK and the shared
+GHC `-O2` producer, use the same index-vector test entry point as
+[`optimizer-graphs`](../.github/workflows/ci.yml):
+
+```sh
+python3 -B tools/testing/run.py indexvec -- \
+  --compiler .mlf-build/shared-ghc/bin/emlf \
+  --build-receipt .mlf-build/shared-ghc/receipt.json \
+  --output .mlf-build/indexvec-controls
+```
+
+Use a fresh output directory outside the producer tree. The receipt must
+match the compiler. The runner authenticates and reuses the producer's
+objects and interfaces read-only; the local probe modules still compile
+with `-O0`. Omitting `--build-receipt` instead rebuilds host probe dependencies
+with `-O0`, so that run does not reproduce the optimization settings of CI.
+
+When a timeout names `DeclQueryControls/probe` with the cache-directory
+argument, the linked probe was running. That is distinct from a timeout
+in the preceding GHC compile or link command.
+
+### Backend shards
+
 All four backend shards require `ghc-o2` and `backends-suite` to succeed.
 Shards 1 (`routine`) and 4 (`backends-4`) can then start independently of
 `routine-checks` (`checks-routine`). Shard 2 also needs the parity receipt.

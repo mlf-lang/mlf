@@ -20,3 +20,4 @@ pauses. Sum recorded minutes to calculate the daily total. See the
 | 2026-12-11 | Document failed Benchmark Game limit rows | 08:55:26–08:56:01 MYT (UTC+08:00) | 1 | Verified the report and artifact paths, four jq report controls, and the static benchmark migration contract. |
 | 2026-12-13 | Link local compiler research to the frozen CI matrix | 08:27:05–08:27:19 MYT (UTC+08:00) | 1 | Checked both benchmark CLI help commands, the rendered CI anchor and 69 offline frozen-build tests. |
 | 2026-12-14 | Distinguish planned and package build strategies | 08:45:26–08:45:43 MYT (UTC+08:00) | 1 | Checked both rendered links, the build-strategies help, and the merged scheduler PR's hosted strategy check. |
+| 2026-12-15 | Document the receipt-backed optimizer-graphs probes | 09:13:55–09:14:25 MYT (UTC+08:00) | 1 | Matched the workflow command; checked probe help, 170 case IDs, 8 codec controls, and 28 CI partition checks. |
