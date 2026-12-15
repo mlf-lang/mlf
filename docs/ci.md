@@ -152,9 +152,19 @@ round, `matrix.rounds` records order, endpoints, absolute wall and CPU time,
 kernel peak RSS, sampled process-tree RSS, and matched ratios to GHC, by
 producer and by route. Direct plans report stage times and split reports
 contain `package_evidence.scheduler_tasks`. Sampled RSS can double-count shared
-pages. Native `GC_PRINT_STATS` allocation excludes the final tail after the
-last collection. Failed legs retain a status and unmeasured legs remain missing.
+pages. Failed legs retain a status and unmeasured legs remain missing.
 Incomplete matrices fail validation.
+
+The native [runtime](../runtime/mlf_runtime_core.c) uses MLF's generational
+collector. In older reports, the BDWGC version in `collector_version` identifies
+a build dependency, not necessarily the collector used.
+
+With `GC_PRINT_STATS` enabled, the [old generation](../runtime/mlf_oldgen.h)
+emits a zero-time allocation record at exit if no major collection ran. The
+[benchmark parser](../tools/performance/frozen-build/native.py) counts this
+record in `collection_count`. The allocation sum is a lower bound: it omits
+any unreported tail after the last collection and is not directly comparable
+to GHC RTS allocation.
 
 Successful main runs send a compact result to [mlf-perf](https://github.com/mlf-lang/mlf-perf)
 using the existing `PERF_REPO_DISPATCH_TOKEN`. The dashboard links back to the
