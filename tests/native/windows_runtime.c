@@ -76,6 +76,33 @@ static void long_paths(MlfValue *self) {
     host_command("remove","windows-long-paths",NULL);
     require(!mlf_truth(os_directoryExists(text(directory))),"long recursive removal");
 }
+static int ps_ok(MlfValue *reply) {
+    const MlfObj *o = mlf_untag_const(reply);
+    return o->as.string.length == 2 && o->as.string.bytes[0] == '0' && o->as.string.bytes[1] == '\0';
+}
+static void native_fs_ops(void) {
+    const char *mk[] = {"MLF-PROCESS-1","mkdir-p","win-native-fs/a/b","win-native-fs/c","win-native-fs/dsrc","win-native-fs/ddst",NULL};
+    require(ps_ok(mlf_process_request(packed(mk))),"win mkdir-p create");
+    require(ps_ok(mlf_process_request(packed(mk))),"win mkdir-p idempotent");
+    require(mlf_truth(os_directoryExists(text("win-native-fs/a/b"))),"win mkdir-p nested exists");
+    write_file(text("win-native-fs/a/b/src.tmp"),text("v2"));
+    write_file(text("win-native-fs/a/b/dst.txt"),text("v1"));
+    const char *rn[] = {"MLF-PROCESS-1","rename","win-native-fs/a/b/src.tmp","win-native-fs/a/b/dst.txt",NULL};
+    require(ps_ok(mlf_process_request(packed(rn))),"win rename replace");
+    require(eq(read_file(text("win-native-fs/a/b/dst.txt")),"v2"),"win rename contents");
+    write_file(text("win-native-fs/dsrc/keep.txt"),text("dir-keep"));
+    const char *rn_dir[] = {"MLF-PROCESS-1","rename","win-native-fs/dsrc","win-native-fs/ddst",NULL};
+    require(!ps_ok(mlf_process_request(packed(rn_dir))),"win rename rejects existing empty dir");
+    require(mlf_truth(file_exists(text("win-native-fs/dsrc/keep.txt"))),"win failed dir rename keeps source");
+    const char *rn_new[] = {"MLF-PROCESS-1","rename","win-native-fs/dsrc","win-native-fs/dnew",NULL};
+    require(ps_ok(mlf_process_request(packed(rn_new))),"win rename dir -> new dst");
+    require(eq(read_file(text("win-native-fs/dnew/keep.txt")),"dir-keep"),"win dir rename moved marker");
+    write_file(text("win-native-fs/a/b/one.tmp"),text("111"));
+    const char *rb[] = {"MLF-PROCESS-1","rename-batch","win-native-fs","a/b/one.tmp","c/one.out",NULL};
+    require(ps_ok(mlf_process_request(packed(rb))),"win rename-batch relative");
+    require(eq(read_file(text("win-native-fs/c/one.out")),"111"),"win rename-batch contents");
+    host_command("remove","win-native-fs",NULL);
+}
 int main(int argc, char **argv) {
     mlf_set_args(argc,argv);
     if (argument_count && !strcmp(argument_values[0],"--echo")) {
@@ -136,5 +163,6 @@ int main(int argc, char **argv) {
     CloseHandle(child.hThread); CloseHandle(child.hProcess);
     require(eq(read_file(text("windows-lock.out")),"acquired"),"file lock handoff");
     long_paths(self);
+    native_fs_ops();
     puts("Windows runtime regressions passed"); return 0;
 }

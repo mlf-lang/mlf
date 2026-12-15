@@ -80,10 +80,8 @@ module Bootstrap.ArtifactStorage where {
         case written of {
           Left error -> ioReturn (Left error);
           Right _ -> do {
-            arguments <- Host.hostArguments ["/bin/mv", "-f", destination ++ ".new", destination];
-            code <- runProcess "" (concatMapString (\field -> field ++ stringFromCode 0)
-              (append ["1800", "", "", ""] arguments));
-            ioReturn (if code == 0 then Right () else Left "cannot publish binary artifact")
+            status <- Host.renameNative (destination ++ ".new") destination;
+            ioReturn (if eqString status "" then Right () else Left "cannot publish binary artifact")
           }
         }
       }
@@ -850,10 +848,8 @@ module Bootstrap.ArtifactStorage where {
           case written of {
             Left error -> ioReturn (Left error);
             Right _ -> do {
-              arguments <- Host.hostArguments ["/bin/mv", "-f", destination ++ ".new", destination];
-              code <- runProcess "" (concatMapString (\field -> field ++ stringFromCode 0)
-                (append ["1800", "", "", ""] arguments));
-              ioReturn (if code == 0 then Right () else Left "cannot publish binary artifact")
+              status <- Host.renameNative (destination ++ ".new") destination;
+              ioReturn (if eqString status "" then Right () else Left "cannot publish binary artifact")
             }
           }
         }

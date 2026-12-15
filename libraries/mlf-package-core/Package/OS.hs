@@ -318,7 +318,9 @@ mkdir path =
     present <- directoryExists path
     if present
       then ioReturn ()
-      else run "" ["/bin/mkdir", "-p", path]
+      else do
+        ok <- Host.mkdirNative [path]
+        require ok ("command failed (mkdir -p): " ++ path)
 
 copy source destination =
   do
@@ -326,7 +328,14 @@ copy source destination =
     run "" ["/bin/cp", "-p", source, destination]
 
 move source destination =
-  run "" ["/bin/mv", "-f", source, destination]
+  do
+    status <- Host.renameNative source destination
+    if eqString status ""
+      then ioReturn ()
+      else
+        if eqString status "exdev"
+          then run "" ["/bin/mv", "-f", source, destination]
+          else fatal ("command failed (rename): " ++ (source ++ (" -> " ++ destination)))
 
 remove path =
   do
