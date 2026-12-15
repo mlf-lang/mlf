@@ -127,10 +127,16 @@ def build_commands(builder, root, build, manifest, receipt):
         flags += ['-package', package]
     require(receipt.get('flags') == flags, 'build flags differ from current build driver')
     shared = [str(root / row['path']) for row in manifest['modules']]
-    rows = [('shared-compile', [ghc, '--make', '-j1', '-fforce-recomp', '-v', '-ddump-types',
-                              '-no-link', *builder.EXHAUSTIVENESS_FLAGS, *flags, *shared])]
-    if receipt.get('object_cache', {}).get('status') == 'reused':
-        rows = builder.shared_compile_commands(ghc, flags, shared, '-no-link', True)
+    jobs = receipt.get('ghc_jobs', 1)
+    require(type(jobs) is int and jobs in (1, 2, 4), 'invalid GHC job count')
+    reused = receipt.get('object_cache', {}).get('status') == 'reused'
+    if jobs != 1 or reused:
+        # Archived producers predate the optional job count.
+        options = {'jobs': jobs} if 'ghc_jobs' in receipt else {}
+        rows = builder.shared_compile_commands(ghc, flags, shared, '-no-link', reused, **options)
+    else:
+        rows = [('shared-compile', [ghc, '--make', '-j1', '-fforce-recomp', '-v', '-ddump-types',
+                                    '-no-link', *builder.EXHAUSTIVENESS_FLAGS, *flags, *shared])]
     objects = []
     for label, source in [('host', 'host/ghc/cbits/host.c'), ('supervisor', 'runtime/mlf_process_supervisor.c')]:
         obj = str(build / (label + '.o'))
@@ -238,15 +244,19 @@ def authenticate_build(verifier, root, path, snapshot):
         logs[label] = log
     compile_log = logs['shared-compile'].read_text()
     expected_resolution = {**expected_shared, **expected_host}
-    seen = set()
-    for name, source in re.findall(r'Compiling\s+([\w.]+)\s+\(\s*([^,\n]+),', compile_log):
-        require(name in expected_resolution and name not in seen, 'unexpected or duplicate compiled module')
-        resolved = Path(source.strip())
-        if not resolved.is_absolute():
-            resolved = root / resolved
-        require(resolved.resolve() == expected_resolution[name].resolve(), 'compiled source path differs: ' + name)
-        seen.add(name)
-    require(seen == set(expected_resolution), 'compile log omitted source modules')
+    full_logs = [compile_log]
+    if 'shared-codegen' in logs and receipt.get('object_cache', {}).get('status') != 'reused':
+        full_logs.append(logs['shared-codegen'].read_text())
+    for log in full_logs:
+        seen = set()
+        for name, source in re.findall(r'Compiling\s+([\w.]+)\s+\(\s*([^,\n]+),', log):
+            require(name in expected_resolution and name not in seen, 'unexpected or duplicate compiled module')
+            resolved = Path(source.strip())
+            if not resolved.is_absolute():
+                resolved = root / resolved
+            require(resolved.resolve() == expected_resolution[name].resolve(), 'compiled source path differs: ' + name)
+            seen.add(name)
+        require(seen == set(expected_resolution), 'compile log omitted source modules')
     require(builder.audit_inferred_interfaces(compile_log, shared) == receipt.get('inferred_shared_interfaces'),
             'inferred shared interfaces differ from successful compile log')
     banner = 'MLF/shared-haskell-v1 GHC'

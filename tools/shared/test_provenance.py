@@ -90,8 +90,7 @@ class FrontendExecutionBudget(unittest.TestCase):
                 for line in body.splitlines():
                     if 'tools/testing/run.py framework-direct -- ' in line:
                         owners.append((step.get('if'), line.split('--suite ', 1)[1]))
-            self.assertCountEqual(owners, [("matrix.preparation == 'routine'", 'all --suite-timeout 900'),
-                                           ("matrix.optimizer_shard == 'shapes'", 'controls')])
+            self.assertEqual(owners, [("matrix.optimizer_shard == 'graphs'", 'all --suite-timeout 900')])
 
     def test_unknown_or_untyped_optimization_is_rejected(self):
         for value in ['1', '', None, 0, 2, False, {}, {'optimization': '0'}]:
@@ -226,6 +225,18 @@ class InferredSchemeEvidence(unittest.TestCase):
     def test_absent_dump_fails_closed(self):
         with self.assertRaises(RuntimeError):
             build.audit_inferred_interfaces('[1 of 1] Compiling Example ( Example.hs, nothing )\n', {'Example': {}})
+
+    def test_codegen_checks_each_path_and_only_cache_hits_may_omit_modules(self):
+        expected = {'Example': build.ROOT / 'Example.hs'}
+        line = '[1 of 1] Compiling Example ( Example.hs, objects/Example.o )\n'
+        self.assertEqual(build.compiled_modules(line, expected, complete=True), expected)
+        self.assertEqual(build.compiled_modules('', expected, complete=False), {})
+        with self.assertRaisesRegex(RuntimeError, 'lacks direct-input provenance'):
+            build.compiled_modules('', expected, complete=True)
+        for bad in (line + line, line.replace('Example.hs', 'Overlay.hs'), line.replace('Example ', 'Unexpected ')):
+            for complete in (True, False):
+                with self.subTest(bad=bad, complete=complete), self.assertRaises(RuntimeError):
+                    build.compiled_modules(bad, expected, complete=complete)
 
     def test_value_module_needs_schemes(self):
         with self.assertRaises(RuntimeError):

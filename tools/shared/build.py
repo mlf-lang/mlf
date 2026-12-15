@@ -810,6 +810,8 @@ def restore_module_objects(cache, receipt, sources, output):
     previous = json.loads((cache / 'receipt.json').read_text())
     if not isinstance(previous, dict) or previous.get('complete') is not True or previous.get('typecheck_only') is not False:
         raise ValueError('incomplete cached producer')
+    if previous.get('ghc_jobs', 1) != receipt.get('ghc_jobs', 1):
+        return {'status': 'miss', 'reason': 'changed ghc_jobs'}
     compatible = ('producer_host', 'optimization', 'flags', 'ghc', 'cc', 'toolchain', 'ghc_settings',
                   'ghc_info_sha256', 'package_database_sha256', 'installed_dependencies', 'build_driver',
                   'configuration_inputs', 'prepared_verification', 'primitive_abi')
@@ -844,23 +846,48 @@ def restore_module_objects(cache, receipt, sources, output):
     return {'status': 'reused' if reused else 'miss', 'candidates': sorted(reused)}
 
 
-def shared_compile_commands(ghc, flags, sources, mode, incremental):
+def compiled_modules(log, expected_resolution, *, complete):
+    seen = {}
+    for name, path in re.findall(r'Compiling\s+([\w.]+)\s+\(\s*([^,\n]+),', log):
+        if name not in expected_resolution:
+            raise RuntimeError('GHC compiled an unlisted source module: ' + name)
+        if name in seen:
+            raise RuntimeError('GHC compiled duplicate module identity: ' + name)
+        resolved = Path(path.strip())
+        if not resolved.is_absolute():
+            resolved = ROOT / resolved
+        if resolved.resolve() != expected_resolution[name].resolve():
+            raise RuntimeError('GHC resolved an overlay for ' + name + ': ' + str(resolved))
+        seen[name] = resolved
+    missing = expected_resolution.keys() - seen.keys()
+    if missing and complete:
+        raise RuntimeError('GHC log lacks direct-input provenance: ' + ', '.join(sorted(missing)))
+    return seen
+
+
+def shared_compile_commands(ghc, flags, sources, mode, incremental, jobs=1):
+    # Parallel GHC retains verbose per-module diagnostics until they can be
+    # printed in order. Keep the full dump serial and use the same isolated
+    # type audit as a cache hit before parallel code generation.
     audit = [ghc, '--make', '-j1', '-fforce-recomp', '-v', '-ddump-types']
-    if incremental:
-        # -fno-code emits no .hi/.o for these non-TH sources. Use an isolated
-        # directory even if a future GHC generates auxiliary interfaces.
-        audit_flags = list(flags)
-        audit_dir = Path(flags[flags.index('-odir') + 1]).parent / 'type-audit'
-        for flag in ('-odir', '-hidir'):
-            audit_flags[audit_flags.index(flag) + 1] = str(audit_dir)
-        return [('shared-compile', [*audit, '-fno-code', *EXHAUSTIVENESS_FLAGS, *audit_flags, *sources]),
-                ('shared-codegen', [ghc, '--make', '-j1', '-v', mode, *EXHAUSTIVENESS_FLAGS, *flags, *sources])]
-    return [('shared-compile', [*audit, mode, *EXHAUSTIVENESS_FLAGS, *flags, *sources])]
+    if not incremental and (jobs == 1 or mode == '-fno-code'):
+        return [('shared-compile', [*audit, mode, *EXHAUSTIVENESS_FLAGS, *flags, *sources])]
+    audit_flags = list(flags)
+    audit_dir = Path(flags[flags.index('-odir') + 1]).parent / 'type-audit'
+    for flag in ('-odir', '-hidir'):
+        audit_flags[audit_flags.index(flag) + 1] = str(audit_dir)
+    codegen = [ghc, '--make', f'-j{jobs}']
+    if not incremental:
+        codegen.append('-fforce-recomp')
+    return [('shared-compile', [*audit, '-fno-code', *EXHAUSTIVENESS_FLAGS, *audit_flags, *sources]),
+            ('shared-codegen', [*codegen, mode, *EXHAUSTIVENESS_FLAGS, *flags, *sources])]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ghc', default='ghc')
+    parser.add_argument('--ghc-jobs', type=int, choices=(1, 2, 4), default=1,
+                        help='GHC module workers for compiler and library preparation (default: 1)')
     parser.add_argument('--cc', default=os.environ.get('CC', 'cc'))
     parser.add_argument('--optimization', choices=['0', '2'], default=None)
     parser.add_argument('--build-dir', type=Path, default=ROOT / '.mlf-build/shared-ghc')
@@ -938,7 +965,7 @@ def main():
                'ghc_settings': identified(settings), 'installed_dependencies': installed_inputs,
                'package_database_sha256': sha(output / 'packages.txt'),
                'manifest_sha256': sha(ROOT / 'shared-sources.json'), 'optimization': options.optimization,
-               'shared_inputs': inputs,
+               'shared_inputs': inputs, 'ghc_jobs': options.ghc_jobs,
                'configuration_inputs': {str(p.relative_to(ROOT)): identified(p) for p in configuration_paths},
                'host_inputs': {str(p.relative_to(ROOT)): identified(p) for p in host_paths},
                'builtin_verification_helpers': {path: identified(ROOT / path) for path in BUILTIN_VERIFICATION_HELPERS},
@@ -997,32 +1024,20 @@ def main():
             (output / 'objects').mkdir()
             receipt['object_cache'] = {'status': 'miss', 'reason': str(error)}
     incremental = receipt.get('object_cache', {}).get('status') == 'reused'
-    commands = shared_compile_commands(ghc, flags, [ROOT / item['path'] for item in manifest['modules']], mode, incremental)
+    commands = shared_compile_commands(ghc, flags, [ROOT / item['path'] for item in manifest['modules']],
+                                       mode, incremental, options.ghc_jobs)
     label, argv = commands[0]
     log = run(argv, label)
-    seen = set()
     receipt['resolved_host_modules'] = {}
-    for name, path in re.findall(r'Compiling\s+([\w.]+)\s+\(\s*([^,\n]+),', log):
-        if name not in expected_resolution:
-            raise RuntimeError('GHC compiled an unlisted source module: ' + name)
-        if name in seen:
-            raise RuntimeError('GHC compiled duplicate module identity: ' + name)
-        seen.add(name)
-        resolved = Path(path.strip())
-        if not resolved.is_absolute():
-            resolved = ROOT / resolved
-        if resolved.resolve() != expected_resolution[name].resolve():
-            raise RuntimeError('GHC resolved an overlay for ' + name + ': ' + str(resolved))
+    for name, path in compiled_modules(log, expected_resolution, complete=True).items():
         key = 'resolved_modules' if name in inputs else 'resolved_host_modules'
-        receipt[key][name] = identified(resolved)
-    missing = set(expected_resolution) - seen
-    if missing:
-        raise RuntimeError('GHC log lacks direct-input provenance: ' + ', '.join(sorted(missing)))
+        receipt[key][name] = identified(path)
     receipt['inferred_shared_interfaces'] = audit_inferred_interfaces(log, inputs)
-    if incremental:
+    if len(commands) == 2:
         label, argv = commands[1]
-        codegen = run(argv, label)
-        receipt['object_cache']['recompiled'] = sorted(set(re.findall(r'Compiling\s+([\w.]+)\s+\(', codegen)))
+        compiled = compiled_modules(run(argv, label), expected_resolution, complete=not incremental)
+        if incremental:
+            receipt['object_cache']['recompiled'] = sorted(compiled)
     save()
     if not options.typecheck_only:
         c_objects = []

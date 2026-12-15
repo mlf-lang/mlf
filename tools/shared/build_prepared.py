@@ -78,6 +78,7 @@ def main():
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--native-config', type=Path, help='install fixed native library/runtime from exact JSON toolchain flags')
     p.add_argument('--ghc', default='ghc')
+    p.add_argument('--ghc-jobs', type=int, choices=(1, 2, 4), default=1)
     p.add_argument('--cc', default='cc')
     a = p.parse_args()
     if a.standard_library:
@@ -107,7 +108,7 @@ def main():
     ghc, cc = shutil.which(a.ghc), shutil.which(a.cc)
     if not ghc or not cc:
         raise ValueError('GHC and C compiler must be installed')
-    run([tool / 'build.py', '--job', job, '--ghc', ghc, '--cc', cc, '--generate-only'])
+    run([tool / 'build.py', '--job', job, '--ghc', ghc, '--cc', cc, '--ghc-jobs', a.ghc_jobs, '--generate-only'])
     run([tool / 'regenerate.py', '--job', job])
     if a.native_config:
         run([owned / 'tools/shared/native_install.py', '--job', job, '--config', a.native_config.resolve()])
@@ -117,7 +118,7 @@ def main():
         # its distinct public receipt. No verifier treats this as a compiler proof.
         (job / 'preparation-receipt.json').write_bytes((job / 'receipt.json').read_bytes())
     run([owned / 'tools/shared/build.py', '--bootstrap-only', '--ghc', ghc, '--cc', cc,
-         '--optimization', a.compiler_optimization, '--build-dir', compiler])
+         '--ghc-jobs', a.ghc_jobs, '--optimization', a.compiler_optimization, '--build-dir', compiler])
     print(compiler / 'receipt.json')
 
 if __name__ == '__main__':

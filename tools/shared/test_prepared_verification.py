@@ -212,6 +212,28 @@ class VerificationTests(unittest.TestCase):
                 V.verify(self.root)
         path.write_bytes(before)
 
+    def test_parallelism_must_match_both_generator_builds(self):
+        first = self.job / 'build/receipt.json'
+        second = self.job / 'regeneration/receipt.json'
+        record = V.read(first)
+        record['ghc_jobs'] = 4
+        dump(first, record)
+        with self.assertRaisesRegex(ValueError, 'producer argv'):
+            V.verify(self.root)
+        for path in (first, second):
+            record = V.read(path)
+            argv = next(row['argv'] for row in record['commands'] if '-j1' in row['argv'])
+            argv[argv.index('-j1')] = '-j4'
+            dump(path, record)
+            if path == first:
+                with self.assertRaisesRegex(ValueError, 'regeneration argv'):
+                    V.verify(self.root)
+        V.verify(self.root)
+        for jobs in (0, True, '4', 8):
+            dump(first, dict(V.read(first), ghc_jobs=jobs))
+            with self.assertRaisesRegex(ValueError, 'job count'):
+                V.verify(self.root)
+
     def test_regeneration_argv_mismatch(self):
         path = self.job / 'regeneration/receipt.json'
         receipt = V.read(path)

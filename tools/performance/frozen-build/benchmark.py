@@ -764,6 +764,7 @@ def build_base_producer(
     cc: Path,
     helper: Any,
     base_source: Path,
+    ghc_jobs: int = 1,
 ) -> tuple[Path, Path, dict[str, Any]]:
     """Build an authenticated O2 GHC-hosted producer from the selected base."""
     base_producer = work_dir / 'base-producer'
@@ -782,6 +783,15 @@ def build_base_producer(
         '--build-dir',
         str(base_producer),
     ]
+    # Only prepare the live tool here. Older bases have a serial-only driver.
+    if type(ghc_jobs) is not int or ghc_jobs not in (1, 2, 4):
+        raise ContractError('invalid producer job count')
+    if ghc_jobs != 1:
+        help_text = subprocess.check_output(
+            [*cmd[:3], '--help'], cwd=base_source, env=benchmark_env(), text=True, timeout=30,
+        )
+        if '--ghc-jobs' in help_text:
+            cmd.extend(['--ghc-jobs', str(ghc_jobs)])
     print(f'+ building live base O2 producer at {base_sha[:12]} ...', flush=True)
     start = time.monotonic()
     with log_path.open('wb') as log_f:
@@ -2158,6 +2168,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             else:
                 base_source, base_producer, base_auth = build_base_producer(
                     base_source=base_source,
+                    ghc_jobs=head_auth.get('ghc_jobs', 1),
                     base_sha=base_info['base_sha'],
                     work_dir=setup_root,
                     ghc=ghc,

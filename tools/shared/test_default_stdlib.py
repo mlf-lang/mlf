@@ -24,7 +24,7 @@ class Defaults(unittest.TestCase):
         config = self.root / 'native.json'
         config.write_text('{}')
         self.options = types.SimpleNamespace(build_dir=self.root/'install',ghc='ghc',cc='cc',
-                                             optimization='0',native_config=config,clang='clang')
+                                             optimization='0',native_config=config,clang='clang',ghc_jobs=4)
 
     def test_full_inventory_dispatch_and_public_layout(self):
         with patch.object(D.subprocess,'run') as run:
@@ -34,6 +34,7 @@ class Defaults(unittest.TestCase):
         self.assertNotIn('--module',argv)
         self.assertIn('--compiler-at-root',argv)
         self.assertEqual(argv[argv.index('--compiler-optimization')+1],'0')
+        self.assertEqual(argv[argv.index('--ghc-jobs')+1],'4')
         self.assertEqual(argv[argv.index('--lexical-root')+1],str(self.options.build_dir/'sources/libraries/mlf-foundation'))
         self.assertEqual(argv[argv.index('--output')+1],str(self.options.build_dir))
 
