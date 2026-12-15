@@ -18,3 +18,4 @@ pauses. Sum recorded minutes to calculate the daily total. See the
 | 2026-12-10 | Clarify collector attribution in frozen-build reports | 08:26:47–08:27:14 MYT (UTC+08:00) | 1 | Passed 61 frozen-build offline checks; verified collector selection, exit records, and three documentation links. |
 | 2026-12-13 | Link local compiler research to the frozen CI matrix | 08:27:05–08:27:19 MYT (UTC+08:00) | 1 | Checked both benchmark CLI help commands, the rendered CI anchor and 69 offline frozen-build tests. |
 | 2026-12-14 | Distinguish planned and package build strategies | 08:45:26–08:45:43 MYT (UTC+08:00) | 1 | Checked both rendered links, the build-strategies help, and the merged scheduler PR's hosted strategy check. |
+| 2026-12-15 | Document the receipt-backed optimizer-graphs probes | 09:13:55–09:14:25 MYT (UTC+08:00) | 1 | Matched the workflow command; checked probe help, 170 case IDs, 8 codec controls, and 28 CI partition checks. |
