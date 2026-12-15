@@ -47,7 +47,7 @@ jobs:
         run: |
           objects=()
           if [[ "$VERIFIED_OBJECTS" == true ]]; then objects+=(--object-cache "$RUNNER_TEMP/prior-objects"); fi
-          python3 tools/shared/build.py --bootstrap-only --optimization 2 --build-dir .mlf-build/shared-ghc "${objects[@]}"
+          python3 tools/shared/build.py --bootstrap-only --optimization 2 --ghc-jobs 4 --build-dir .mlf-build/shared-ghc "${objects[@]}"
       - name: Run same-machine cold builds on frozen MLF source
         env:
           BENCH_MODE: ${{ inputs.mode || 'trend' }}
