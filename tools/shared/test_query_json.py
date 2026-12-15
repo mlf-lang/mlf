@@ -104,19 +104,19 @@ def main():
             artifact(directory / 'probe')
             runner.run('host-O' + optimization, [directory / 'probe'], expected=expected, timeout=180)
         text = SOURCE.read_text()
-        start = text.index('  data GroupResult =')
-        end = text.index('  data QueryState =', start)
-        boolean_start = text.index('  boolean :: Bool -> String;')
-        boolean_end = text.index('  encodeKind ::', boolean_start)
+        start = text.index('\ndata GroupResult =') + 1
+        end = text.index('\ndata QueryState\n', start) + 1
+        boolean_start = text.index('\nboolean :: Bool -> String\n') + 1
+        boolean_end = text.index('\nencodeKind ::', boolean_start) + 1
         functions = text[boolean_start:boolean_end] + text[start:end]
         template = TEMPLATE.read_text()
-        assert template.count('  -- INSERT_EXACT_QUERY_JSON_FUNCTIONS\n') == 1
+        assert template.count('-- INSERT_EXACT_QUERY_JSON_FUNCTIONS\n') == 1
         fixture = output / 'QueryJson.hs'
-        fixture.write_text(template.replace('  -- INSERT_EXACT_QUERY_JSON_FUNCTIONS\n', functions))
+        fixture.write_text(template.replace('-- INSERT_EXACT_QUERY_JSON_FUNCTIONS\n', functions))
         artifact(fixture)
-        record['native_extraction'] = {'source': str(SOURCE), 'start_marker': '  data GroupResult =',
-                                      'end_marker': '  data QueryState =',
-                                      'dependency_markers': ['  boolean :: Bool -> String;', '  encodeKind ::'],
+        record['native_extraction'] = {'source': str(SOURCE), 'start_marker': 'data GroupResult =',
+                                      'end_marker': 'data QueryState',
+                                      'dependency_markers': ['boolean :: Bool -> String', 'encodeKind ::'],
                                       'sha256': sha(SOURCE)}
         emitted = runner.run('emit-native', [build / 'bin/emlf', '-i', ROOT / 'libraries/mlf-foundation',
                              '--emit-llvm-gc', fixture], timeout=300)
