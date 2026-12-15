@@ -324,62 +324,68 @@ reports xMLF emission, LLVM IR emission, and complete native builds separately.
 
 ## Source language
 
-Unmarked `.emlf` files use `legacy-emlf-v1`. The grammar sketch below uses
-that profile and shows the separators that indentation can supply. To use
-`mlf-haskell-v1`, start the file with `-- mlf:syntax mlf-haskell-v1` before
-any code. See [Select a source syntax](package-manager.md#select-a-source-syntax).
+Unmarked `.emlf` files use `mlf-haskell-v1`. Starting an `.emlf` file with
+`-- mlf:syntax mlf-haskell-v1` before any code remains accepted as an explicit
+compatibility marker; `legacy-emlf-v1` is retired and rejected. The grammar
+sketch below summarizes `mlf-haskell-v1` and shows the separators that
+indentation can supply. See
+[Select a source syntax](package-manager.md#select-a-source-syntax).
 
 ```text
 program ::= (declaration ";")* e
           | (declaration ";")* value-declaration [";"]
-declaration ::= data-declaration | class-declaration | instance-declaration
+declaration ::= data-declaration | newtype-declaration | type-declaration
+              | class-declaration | instance-declaration | fixity-declaration
               | value-declaration
-value-declaration ::= [x ":" annotation ";"] x pattern-atom ... [":" annotation] rhs
-rhs ::= = e | ("|" e = e)* "|" otherwise = e
+value-declaration ::= [x ("," x)* "::" annotation ";"] x pattern-atom ... rhs
+rhs ::= = e | ("|" guard-qualifier ("," guard-qualifier)* = e)+
+guard-qualifier ::= e | Constructor x <- e
 binding-block ::= value-declaration | { value-declaration; ... }
 
-e ::= x | integer | double | string | true | false | ()
+e ::= x | integer | double | string | True | False | ()
     | \pattern-atom ... -> e
-    | e e | let [rec] binding-block in e | (e : annotation)
-    | if e then e else e | e operator e | -e | +e
+    | e e | let binding-block in e | (e :: annotation)
+    | if e then e else e | e operator e | -e
     | if { ("|" e -> e;)* "|" otherwise -> e [;] }
     | Constructor | case e of { pattern -> e; ... }
     | do { statement; ...; e }
-    | (e, e [, e [, e]]) | [e, ...] | e : e | (e :: annotation)
+    | (e, e, ...) | [e, ...] | e : e
 
-statement ::= pattern <- e | e | let [rec] binding-block
+statement ::= pattern <- e | e | let binding-block
 
 data-declaration ::= data TypeName parameter ... = Constructor field ... | ...
-parameter ::= a | (a : kind)
+parameter ::= a | (a :: kind)
 kind ::= * | kind -> kind
 pattern ::= Constructor pattern-atom ... | pattern-atom | pattern : pattern
-pattern-atom ::= x | _ | Constructor | integer | string | true | false | ()
-               | (pattern) | (x : annotation)
-               | (pattern, pattern [, pattern [, pattern]]) | [pattern, ...]
+pattern-atom ::= x | _ | Constructor | integer | string | True | False | ()
+               | (pattern) | (x :: annotation)
+               | (pattern, pattern, ...) | [pattern, ...]
 
-class-declaration ::= class [context =>] ClassName parameter ... where { method : type; ... }
+class-declaration ::= class [context =>] ClassName parameter ... where { method :: type; ... }
 instance-declaration ::= instance [forall parameter ... .] [context =>]
                          ClassName type-atom ... where { value-declaration; ... }
 context ::= ClassName type-atom ... | (ClassName type-atom ..., ...)
-type-atom ::= a | Constructor | (type) | (type, type [, type [, type]]) | [type]
+type-atom ::= a | Constructor | (type) | (type, type, ...) | [type]
 
 annotation ::= type | exists a ... . type
 
 type ::= a | bot | type -> type | type type
        | forall a ... . type
-       | forall (a : kind) ... . type
+       | forall (a :: kind) ... . type
        | forall (a >= type) ... . type
        | forall (a = type) ... . type
        | context => type
 ```
 
-Use parentheses to group expressions and types. `\x y -> e`, `λx. e`,
-`forall (a > type). type`, and `let x : annotation = e in e` are also accepted.
-`forall a.` abbreviates `forall (a >= bot).`. Type constructor names start
-with an uppercase letter. Annotations must be closed except for their explicit
-existentials, whose values are inferred. Comments use `--` or nested `{- -}`.
+Use parentheses to group expressions and types. `\x y -> e` and
+`let { x :: annotation; x = e } in e` are accepted (`:` is reserved for list
+cons, while `::` introduces type and kind annotations). `forall a.` abbreviates
+`forall (a >= bot).`. Type constructor names start with an uppercase letter.
+Annotations must be closed except for their explicit existentials, whose values
+are inferred. Comments use `--` or nested `{- -}`.
 
-The source includes lambda, application, nonrecursive let, expression and
+The source includes lambda, application, recursive and nonrecursive local `let`
+groups (with `rec` available as an ordinary identifier), expression and
 parameter annotations, integer/Double/Boolean/string literals, algebraic data types, and
 type classes with multiple and higher-kinded parameters, `do` blocks,
 function equations, nested patterns, typed recursive bindings, layout,
@@ -458,17 +464,19 @@ is checked using the instances visible in its defining module; importing it
 alongside another instance does not retroactively change that scope.
 Overlapping instances remain an error.
 
-In `mlf-haskell-v1`, any explicit import of `MLF.Primitive`, including a
-qualified import, suppresses its default implicit import.
-
-Modules using `legacy-emlf-v1` implicitly import the built-in `Prelude`.
-Any explicit `import Prelude`, including `qualified` or `()`, suppresses that
-implicit import for that file. For example, `import Prelude hiding (return)`
-permits a local `return`. Prelude exports the existing primitives, builtin types, `Monad`,
-and its `IO` instance. `--no-prelude` disables implicit class imports across the
-graph; explicit Prelude imports still work, and files without one retain the
-existing primitive fallback. Literals, unit syntax, fixed operators, and `if`
-remain built-in syntax.
+Modules using `mlf-haskell-v1` implicitly import the built-in `MLF.Primitive`.
+Any explicit `import MLF.Primitive`, including `qualified`, selective, `hiding`,
+or `()`, suppresses that implicit import for that file. For example,
+`import MLF.Primitive hiding (return)` permits a local `return`.
+`MLF.Primitive` exports standard primitives, built-in types, `Eq`, `Ord`,
+`Show`, `IsString`, `Functor`, `Applicative`, `Monad`, `MonadFail`, and their
+built-in instances (including `IO` and `ST s`). `--no-prelude` disables the
+implicit `MLF.Primitive` import across the graph; explicit `import MLF.Primitive`
+imports still work (without an explicit import, names from `MLF.Primitive` such
+as `True`, `False`, `ioReturn`, `stReturn`, and `stBind` are not in scope).
+Literals (`Int`, `Double`, `String`), unit/list/tuple syntax (`()`, `[]`, `:`,
+tuples), and `if` remain built-in syntax. The module names `MLF.Primitive` and
+`Prelude` are reserved and cannot be defined by user code.
 
 Modules using `shared-haskell-v1` bring standard names into scope with
 explicit imports such as `import MLF.Primitive`.
@@ -488,12 +496,14 @@ must declare the requested module name. Put search options before the command:
 
 For API users, `parseModule` preserves declarations and imports.
 `compileFile searchRoots path` loads a graph from disk; `compileModules sources
-path input` is pure and takes a `Map moduleName (filePath, sourceText)`.
+path input` takes an in-memory `Map moduleName (filePath, sourceText)`.
 Both have `WithPrelude` variants, and `compileSourceWithImports` loads imports
-for an entry supplied as text. `compile` remains pure: it accepts standalone
-modules and builtin Prelude imports, but external imports require one of those
-graph-loading APIs. `parseProgram` and `compileProgram` remain the closed-program
-APIs used by existing clients.
+for an entry supplied as text. All of these compilation APIs (including
+`compile`, `compileProgram`, and `compileExpr`) return
+`IO (Either CompileError Compilation)`. `compile` accepts standalone
+modules and built-in `MLF.Primitive` imports, while external imports require one
+of the graph-loading APIs. `parseProgram` and `compileProgram` remain the
+closed-program APIs used by existing clients.
 
 The source commands resolve all reachable modules as one crate. Package builds
 also persist generated crate metadata and checked implementation fragments:
@@ -548,7 +558,7 @@ Top-level values and functions use aligned or semicolon-separated declarations. 
 without a final expression evaluates its `main` binding:
 
 ```haskell
-scale : Int -> Int -> Int
+scale :: Int -> Int -> Int
 scale x y = x * 4 + y
 
 main = do
@@ -556,19 +566,15 @@ main = do
   if result == 42 then putStrLn "forty-two" else printInt result
 ```
 
-In `mlf-haskell-v1`, a signature such as `x, y :: Int` can cover several
-bindings in the same group.
-
-In `legacy-emlf-v1`, a separate signature immediately precedes its definition.
-An inline signature such as `scale x y : Int -> Int -> Int = x * 4 + y`
-annotates the whole function. Parameters may have annotations, for example
-`apply (f : forall a. a -> a) = f f`. Function parameters also work in local
-bindings (`let inc x = x + 1 in inc 41`), `do` declarations
+A separate signature such as `x, y :: Int` precedes its definitions and can
+cover several bindings in the same group. Parameters may have annotations, for
+example `apply (f :: forall a. a -> a) = f f`. Function parameters also work in
+local bindings (`let inc x = x + 1 in inc 41`), `do` declarations
 (`do { let inc x = x + 1; printInt (inc 41) }`), and instance methods.
 
 Declaration signatures retain their own checking mode independently of class
 declarations, so a known higher-rank argument interface can guide the function
-body. An annotation on an expression, such as `(value : Type)`, remains an
+body. An annotation on an expression, such as `(value :: Type)`, remains an
 expression coercion rather than silently becoming a declaration signature.
 
 Top-level values can refer forward to other values. The compiler orders
@@ -615,7 +621,7 @@ move direction (Position x y) =
     East -> Position (x + 1) y
 ```
 
-A `let` or `let rec` followed by a newline introduces an aligned group of
+A `let` followed by a newline introduces an aligned group of
 local declarations, ending at `in` or the next `do` statement. Inline
 `let x = value in body` and `do { let x = value; action }` remain available.
 Explicit braces and semicolons can be mixed with layout; use braces for
@@ -636,12 +642,11 @@ factorial n = n * factorial (n - 1)
 main = printInt (factorial 6)
 ```
 
-An ordinary local `let` keeps its nonrecursive meaning. Use `let rec` for
-local recursion, including inside `do`:
+Local `let` groups (including inside `do`) also support recursion directly:
 
 ```haskell
 main = do
-  let rec
+  let
     countdown 0 = putStrLn "done"
     countdown n = do
       printInt n
@@ -651,7 +656,7 @@ main = do
 
 Local groups also infer unsigned ordinary recursion, including qualified
 (class-constrained) interfaces. Signed and unsigned members can coexist. A
-signature such as `forall (m : * -> *) a. Monad m => Int -> m a -> m a` supplies
+signature such as `forall (m :: * -> *) a. Monad m => Int -> m a -> m a` supplies
 a fixed interface: its body is checked against that scheme, and recursive
 uses can instantiate it independently. Free annotation variables and
 existential signatures are not closed recursive interfaces.
@@ -670,11 +675,11 @@ branch types. It evaluates only the selected branch, including when the
 branches are IO actions. An `else` belongs to the nearest unmatched `if`.
 Use parentheses to pass a conditional as a function argument.
 
-In `mlf-haskell-v1`, a function equation or `case` alternative can test
-several Boolean expressions in one guard.
+In `mlf-haskell-v1`, a function equation or `case` alternative can guard its
+right-hand side with one or more comma-separated qualifiers: Boolean tests and
+refutable unary data-constructor pattern guards (`Ctor x <- e`).
 
 ```haskell
--- mlf:syntax mlf-haskell-v1
 digit x | x > 0, x < 10 = 1
 digit _ = 0
 
@@ -682,108 +687,97 @@ classify x = case x of
   n | n > 0, n < 10 -> 1
     | n == 0 -> 2
   _ -> 0
-```
 
-Tests run from left to right. The first `False` skips the remaining tests
-and the result, then tries the next `|` on the same row. If no branch
-succeeds, matching continues with the next equation or alternative.
-All tests must typecheck as `Bool`, including skipped ones. Commas introduce
-no bindings and work independently of any local definition of `&&`.
-Pattern guards (`p <- e`) and `let` qualifiers are unsupported.
-
-An equation's `where` bindings scope over all its tests and results.
-`otherwise` follows ordinary name resolution. For static coverage, every
-test in a list must be a literal `True` or resolve to the primitive
-`otherwise` for the branch to count as unconditional. The compiler rejects
-incomplete matches and unreachable branches. Guarded `if` expressions still
-accept only one condition per branch.
-
-In `legacy-emlf-v1`, guarded right-hand sides use the following rules.
-
-```haskell
-sign n
-  | n < 0 = -1
-  | n == 0 = 0
-  | otherwise = 1
-
-main = printInt (sign (-5))
+extract x
+  | Just y <- x, y > 10 = y
+  | Just y <- x = y + 30
+  | otherwise = 0
 ```
 
 Each `|` starts a branch; function guards use `=` and need no semicolons
-between branches. They work on top-level bindings, local `let`/`let rec`
-bindings, `do`-local bindings, and instance methods. Existing signature and
-recursion rules still apply. A binding without parameters can use guards too.
+between branches, and work on top-level bindings, local `let` bindings,
+`do`-local bindings, and instance methods (including bindings without
+parameters). Qualifiers run from left to right. A `False` Boolean test or a
+non-matching constructor pattern guard skips the remaining qualifiers and result
+and tries the next `|` on the same row. If no guard branch succeeds, matching
+falls through to the next equation or `case` alternative.
 
-The expression form uses explicit braces, semicolon-separated branches, and
-`->`, like `case`. Its braces are required, even across lines:
+Boolean tests must typecheck as `Bool` (including skipped ones), and comma
+sequencing works independently of any local definition of `&&`. Pattern guards
+are restricted to bare unary constructors of multi-constructor `data` types
+(`Just y <- x`); irrefutable single-constructor `data` types, `newtype`
+constructors, nested/wrapped patterns, and `let` guard qualifiers are rejected.
+Pattern-guard binders scope only over later qualifiers and the result of that
+same guard branch.
+
+An equation's `where` bindings scope over all its tests and results. In
+equation and `case` guards, `otherwise` follows ordinary name resolution and
+can be shadowed by local bindings or parameters. For static exhaustiveness, a
+branch counts as unconditional only when every qualifier is a literal `True` or
+resolves to `MLF.Primitive.otherwise` (a refutable pattern guard is never
+unconditional). The compiler statically rejects incomplete matches and
+unreachable branches/equations.
+
+Guarded `if` expressions accept a single Boolean condition per branch and use
+either layout or explicit braces and semicolons with `->`:
 
 ```haskell
 printInt (if { | score >= 90 -> 3; | score >= 70 -> 2; | otherwise -> 1 })
+
+grade score = if
+  | score >= 90 -> 3
+  | score >= 70 -> 2
+  | otherwise -> 1
 ```
 
-Conditions have type `Bool` and are tested in source order. The first true
-condition selects its result; later conditions and all unselected results are
-not evaluated. Each reached condition occurs once in the nested conditional
-translation. Results follow ordinary lazy evaluation, and an IO result executes
-only when sequenced. All results, including the fallback, must have compatible
-types and are checked even if an earlier condition is literally `true`.
-
-Every guard block requires exactly one final `otherwise` branch, including a
-block whose Boolean conditions appear exhaustive. An `otherwise`-only block
-is allowed. There is no implicit error, unit result, or fallthrough to another
-function equation. Function argument patterns select the equation first; its
-guard block is total within that equation. Existing pattern coverage and
-unreachable-equation checks still apply: a fallback within `f (Just x)` does
-not cover `f Nothing`. Pattern-bound variables are available in that equation's
-conditions and results, and cannot escape into another equation.
-
-`otherwise` is contextual syntax only when bare and immediately followed by
-the branch's `=` or `->`. It cannot be shadowed in that position. Elsewhere it
-remains an ordinary identifier; use `(otherwise)` to test an existing Boolean
-variable with that name. Guards do not introduce bindings, pattern guards
-(`p <- e`), comma-separated qualifiers, or guarded `case` alternatives. Use
-`&&`, `let`, or `case` inside a condition when needed. Both guard forms lower
-to the same primitive conditional as ordinary `if`, preserving its type rules
-and resistance to shadowing of `ifThenElse`.
+In a guarded `if` expression, conditions have type `Bool` and are tested in
+source order; results follow lazy evaluation, and every branch result must have
+a compatible type. Every guarded `if` requires a final `otherwise` branch
+(bare `| otherwise ->` is contextual syntax in guarded `if`, cannot be shadowed
+there, and an `otherwise`-only block is allowed).
 
 Operators have the following precedence, from highest to lowest:
 
 | Operators | Associativity | Meaning |
 | --- | --- | --- |
 | Function application | Left | `f x y` |
-| Prefix `-`, `+` | Prefix | Negation and unary plus |
 | `*`, `/`, `%` | Left | Integer multiplication, quotient, remainder |
-| `+`, `-` | Left | Integer addition, subtraction |
+| `+`, `-` | Left | Integer addition, subtraction (and prefix `-` negation) |
 | `++`, `:` | Right | String concatenation, list cons |
-| `==`, `/=`, `<`, `<=`, `>`, `>=` | None | Integer comparisons |
+| `==`, `/=`, `<`, `<=`, `>`, `>=` | None | `Eq` equality (`==`, `/=`), integer order comparisons |
 | `&&` | Right | Short-circuit Boolean conjunction |
 | `\|\|` | Right | Short-circuit Boolean disjunction |
+| `$` | Right | Function application (precedence 0) |
 
 For example, `f x * 4 + y` means `(f x * 4) + y`, and
 `x < 0 || x >= width && enabled` means `x < 0 || (x >= width && enabled)`.
 Comparisons cannot be chained: write `x < y && y < z`. An expression annotation
-binds below the operators, so `x + 1 : Int` annotates the sum.
-The annotation/cons distinction for `:` is described below; `::` always
-introduces an annotation.
+binds below every infix operator, so `x + 1 :: Int` annotates the sum.
+Single `:` is always list cons; `::` always introduces an annotation.
 
-Arithmetic and comparisons use signed 64-bit `Int`
-primitives. `/` truncates toward zero and `%` has the dividend's sign.
-They are not overloaded: use `addDouble`, `ltDouble`, or `eqString` for other
-types. Signed `Double` literals such as `-2.5e-2` remain supported; negating a
-`Double` variable uses `subDouble 0.0 x`. Operators and `if` lower to primitive
-identities, so local names such as `addInt` or `ifThenElse` cannot capture them.
-Explicit calls to those names still follow ordinary lexical scoping.
+Arithmetic (`+`, `-`, `*`, `/`, `%`) and order comparisons (`<`, `<=`, `>`, `>=`)
+use signed 64-bit `Int` primitives (`/` truncates toward zero and `%` has the
+dividend's sign; use `addDouble`, `ltDouble`, or `compare` for other types).
+`==` and `/=` are overloaded `Eq` class methods. Signed `Double` literals such
+as `-2.5e-2` remain supported; negating a `Double` variable uses `subDouble 0.0 x`.
+Built-in operators and `if` preserve their canonical semantics independently of
+local helper shadowing.
 
-Signs now participate in expression syntax: `f -1` and `f - 1` both mean
-subtraction. Parenthesize negative arguments as `f (-1)` or `f (-2.5)`.
-`--` still begins a comment; write `x - (-1)` or `x - -1` for subtraction of a
-negative value. The words `if`, `then`, `else`, and `rec` are reserved.
+Unary `+` is not supported (`+1` is rejected). Prefix `-` has precedence 6
+(binding looser than `*`, `/`, `%`), so `-x * y` groups as `-(x * y)`; write
+`(-x) * y` to negate `x` before multiplying. Signs participate in expression
+syntax: `f -1` and `f - 1` both mean subtraction. Parenthesize negative
+arguments and right-hand operands of high-precedence operators as `f (-1)`,
+`f (-2.5)`, `x - (-1)`, `x + (-y)`, `x * (-y)`, and `- (-x)` (`x - -1`,
+`x + -y`, `x * -y`, and `- - x` are rejected; `--` still begins a comment).
+The words `if`, `then`, and `else` are reserved; `rec`, `true`, `false`, and
+`Unit` are ordinary identifiers.
 
 For example, this retains the MLF instance bound, rather than specializing the
 identity function to a monotype:
 
 ```haskell
-let choose = (\x y -> x) : forall a. a -> a -> a in
+let choose = (\x y -> x) :: forall a. a -> a -> a in
 let id = \x -> x in
 choose id
 ```
@@ -796,7 +790,7 @@ constant function `\x y -> x` has a more general type.
 Annotated self-application is accepted:
 
 ```haskell
-\(f : forall a. a -> a) -> f f
+\(f :: forall a. a -> a) -> f f
 ```
 
 Its type is `forall (b >= forall a. a -> a). (forall a. a -> a) -> b`.
@@ -823,10 +817,11 @@ This program has type `Int`. Constructors are ordinary curried values, so
 `Just` has type `forall a. a -> Maybe a` and can be passed to functions,
 partially applied, or let-bound. Datatype and constructor names start with an
 uppercase letter; type parameters and term variables start with a lowercase
-letter. Declared names are unique throughout the program. `Int`, `Bool`,
-`String`, `Unit`, and `IO` are built-in types. `True`, `False`, and `Unit`
-retain their primitive meanings. `Unit` and its constructor are supplied by
-the language; omit a separate `data Unit = Unit` declaration.
+letter. Declared names are unique throughout the program. `Int`, `Double`, `Bool`,
+`String`, `()`, `[]`, tuple types `(,)` through 64-tuples, `IO`, and `ST` are
+built-in types. `True` and `False` are provided by `MLF.Primitive`; `()`, `[]`,
+`:`, and tuple constructors are wired built-in identities. `Unit` is an ordinary
+user-definable identifier, not a built-in type.
 
 Declarations may be recursive or mutually recursive:
 
@@ -842,7 +837,7 @@ or `Poly (forall a. a -> a)`. Parameters default to kind `*`; write an explicit
 kind for a higher-kinded parameter:
 
 ```haskell
-data Wrap (f : * -> *) a = Wrap (f a);
+data Wrap (f :: * -> *) a = Wrap (f a)
 ```
 
 `data` requires at least one constructor. GADTs and existential fields
@@ -869,9 +864,10 @@ A record pattern such as `Rec { mx = x }` can omit fields. Construction must
 supply every strict field. Reading an omitted lazy field raises a runtime
 error.
 
-For both `data` and `newtype`, the only supported derived class is `Eq`.
-Write `deriving Eq` or `deriving (Eq)`. Function and explicitly quantified
-fields prevent derivation. An empty `deriving ()` generates no instance.
+For both `data` and `newtype`, the supported derived classes are `Eq`, `Ord`,
+and `Show`. Write `deriving Eq`, `deriving (Eq, Ord, Show)`, or `deriving ()`
+(which generates no instance). Function and explicitly quantified fields
+prevent derivation.
 
 Cases use layout or explicit braces and semicolons. Positional patterns
 must supply every field. Use `_` to ignore a field. Cases must cover every
@@ -883,11 +879,10 @@ duplicate variables, and non-exhaustive matches are rejected.
 MLF can instantiate datatype parameters with polymorphic types:
 
 ```haskell
-data Box a = Box a;
-let boxed = Box (\x -> x) : Box (forall a. a -> a) in
-case boxed of {
-  Box f -> let number = f 42 in f true
-}
+data Box a = Box a
+boxed = Box (\x -> x) :: Box (forall a. a -> a)
+main = case boxed of
+  Box f -> let number = f 42 in f True
 ```
 
 Ordinary unknown pattern fields are not implicitly generalized. When the
@@ -897,8 +892,8 @@ remain shared. A field whose declaration itself begins with `forall` also
 supplies an interface and is instantiated automatically at each use:
 
 ```haskell
-data Poly = Poly (forall a. a -> a);
-case Poly (\x -> x) of { Poly f -> let number = f 42 in f true }
+data Poly = Poly (forall a. a -> a)
+main = case Poly (\x -> x) of { Poly f -> let number = f 42 in f True }
 ```
 
 Fresh source datatypes and class signatures are validated before unused
@@ -919,32 +914,42 @@ case structure while removing declarations and type arguments.
 
 ## Standard prelude
 
-By default, standalone `legacy-emlf-v1` entry points normalize against the
-current builtin `MLF.Primitive` facade (via `Bootstrap.Standalone`), where
-`return` and `(>>=)` are overloaded `Monad` methods, `bind` is a compatibility
-function aliasing `(>>=)`, and `pure` is an overloaded `Applicative` method.
-[`Bootstrap.Prelude`](../libraries/mlf-frontend/Bootstrap/Prelude.hs) retains the
-legacy fallback two-method `Monad` class and `IO` instance shown below; the
-fallback module also defines an instance for local state, `Monad (ST s)`.
+By default, standalone `mlf-haskell-v1` entry points normalize against the
+built-in `MLF.Primitive` facade (via `Bootstrap.Standalone`), which provides the
+standard `Functor` → `Applicative` → `Monad` / `MonadFail` hierarchy (plus `Eq`,
+`Ord`, `Show`, `IsString`, and built-in instances for `IO` and `ST s`):
 
 ```haskell
-class Monad (m : * -> *) where {
-  return : forall a. a -> m a;
-  bind : forall a b. m a -> (a -> m b) -> m b
-};
+class Functor (f :: * -> *) where
+  fmap :: forall a b. (a -> b) -> f a -> f b
 
-instance Monad IO where {
-  return = ioReturn;
-  bind = ioBind
-};
+class Functor f => Applicative (f :: * -> *) where
+  pure :: forall a. a -> f a
+  (<*>) :: forall a b. f (a -> b) -> f a -> f b
+
+class Applicative m => Monad (m :: * -> *) where
+  (>>=) :: forall a b. m a -> (a -> m b) -> m b
+  (>>) :: forall a b. m a -> m b -> m b
+  return :: forall a. a -> m a
+
+class Monad m => MonadFail (m :: * -> *) where
+  fail :: forall a. HasCallStack => [Char] -> m a
 ```
+
+Here `return` defaults to `pure`, `bind` is a compatibility function aliasing
+`(>>=)`, and `IO` / `ST s` provide built-in `Functor`/`Applicative`/`Monad`
+instances (`IO` also implements `MonadFail`).
+[`Bootstrap.Prelude`](../libraries/mlf-frontend/Bootstrap/Prelude.hs) remains a
+separate low-level AST helper retaining a minimal two-method `Monad` fallback
+(`return`/`bind`) used only when direct AST callers bypass
+`Bootstrap.Standalone`.
 
 Programs can use `Monad` constraints, declare instances for their own types,
 and sequence IO with `do` without repeating those declarations. For example:
 
 ```haskell
-let twice : forall (m : * -> *) a. Monad m => m a -> m a =
-  \action -> do { action; value <- action; return value }
+let { twice :: forall (m :: * -> *) a. Monad m => m a -> m a;
+      twice = \action -> do { action; value <- action; return value } }
 in twice (putStrLn "Hello!")
 ```
 
@@ -952,9 +957,9 @@ in twice (putStrLn "Hello!")
 standalone `return 42` or `pure 42` leaves its type constructor undetermined
 (for example, `--type --expr 'pure 42'` fails with an unresolved
 `MLF.Primitive.Applicative` constraint). To select `IO`, write an explicit
-signature such as `let action : IO Int = return 42 in action` (or `pure 42` at
-`IO Int`), or use `ioReturn 42`. Dictionary resolution does not guess a type
-from the available instances. `ioReturn` and `ioBind` remain available as
+signature such as `let { action :: IO Int; action = return 42 } in action` (or
+`pure 42 :: IO Int`), or use `ioReturn 42`. Dictionary resolution does not guess
+a type from the available instances. `ioReturn` and `ioBind` remain available as
 IO-specific primitive operations.
 
 In module-free scripts, ordinary lexical bindings and locally declared class
@@ -965,21 +970,24 @@ the imported class are rejected by the normal overlap check. Named modules use
 the explicit import rules above: hide an imported class or method before
 reusing its unqualified name at the top level.
 
-To disable the implicit prelude, put `--no-prelude` before other CLI options:
+To disable the implicit `MLF.Primitive` import, put `--no-prelude` before other CLI options:
 
 ```sh
 "$EMLF_BIN" --no-prelude --type --expr 'return 42'
 ```
 
-This command reports that `return` is out of scope. With the same options,
-`ioReturn 42` has type `IO Int`.
+This command reports that `return` is not in scope. With `--no-prelude`, names
+from `MLF.Primitive` (such as `True`, `False`, `ioReturn`, `stReturn`, and
+`stBind`) must be imported explicitly (for example,
+`import MLF.Primitive (ioReturn)`), while built-in literals and syntax
+continue to work without any import.
 
 The library exposes `compileWithPrelude`, `compileExprWithPrelude`, and
 `compileProgramWithPrelude`, each taking `ImplicitPrelude` or
 `NoImplicitPrelude` as its first argument. The existing `compile`,
-`compileExpr`, and `compileProgram` functions enable the prelude by default.
-Disabling it keeps the built-in types and primitives. Parsing and low-level constraint
-generation alone do not import the prelude.
+`compileExpr`, and `compileProgram` functions enable the implicit
+`MLF.Primitive` import by default. Parsing and low-level constraint
+generation alone do not import it.
 
 Unused prelude declarations are omitted using lexical name and class-reference
 analysis. Programs that do not use the prelude retain their previous graphs
@@ -1009,22 +1017,29 @@ instance Greet Bool where
 if greet2 (0 :: Int) == 42 && greet2 True == 12 then 42 else 0
 ```
 
-The next example illustrates the two-method legacy fallback `Monad` class
-described under [Standard prelude](#standard-prelude).
+The next example implements the standard `Functor` → `Applicative` → `Monad`
+hierarchy from `MLF.Primitive` for a user `Maybe` datatype (`(>>=)` is the
+required `Monad` method; `return` defaults to `pure`, and `bind` aliases `(>>=)`).
 
 ```haskell
-data Maybe a = Nothing | Just a;
+data Maybe a = Nothing | Just a
 
-instance Monad Maybe where {
-  return = Just;
-  bind = \value f -> case value of {
-    Nothing -> Nothing;
+instance Functor Maybe where
+  fmap f value = case value of { Nothing -> Nothing; Just x -> Just (f x) }
+
+instance Applicative Maybe where
+  pure = Just
+  (<*>) mf mx = case mf of
+    Nothing -> Nothing
+    Just f -> case mx of { Nothing -> Nothing; Just x -> Just (f x) }
+
+instance Monad Maybe where
+  (>>=) value f = case value of
+    Nothing -> Nothing
     Just x -> f x
-  }
-};
 
-let roundTrip : forall (m : * -> *) a. Monad m => m a -> m a =
-  \value -> bind value (\x -> return x)
+let { roundTrip :: forall (m :: * -> *) a. Monad m => m a -> m a;
+      roundTrip = \value -> bind value (\x -> return x) }
 in roundTrip (Just 42)
 ```
 
@@ -1074,14 +1089,14 @@ For example, a class can relate an input type to an output type:
 
 ```haskell
 class Convert a b where {
-  convert : a -> b
-};
+  convert :: a -> b
+}
 
 instance Convert Int Bool where {
-  convert = \value -> true
-};
+  convert = \value -> True
+}
 
-convert 42 : Bool
+main = convert 42 :: Bool
 ```
 
 Instance selection checks the whole argument list. `Convert Int Bool` and
@@ -1107,39 +1122,43 @@ do
   return saved
 ```
 
-`value <- action` translates to `bind action (\value -> ...)`. A statement
-without `<-` also uses `bind` and discards its result. `_ <- action` discards
-the result explicitly. Local `let` statements are nonrecursive, support
-annotations, and generalize like ordinary lets; `let rec` introduces a typed
-recursive group. A block must end with an
-expression; that expression is used directly, without inserting `return`.
-Nested blocks and an optional trailing semicolon are accepted.
+`value <- action` desugars through canonical `MLF.Primitive.>>=` (with
+refutable patterns dispatching failures through `MLF.Primitive.fail`). A
+statement without `<-` desugars through `MLF.Primitive.>>` and discards its
+result. `_ <- action` discards the result explicitly. Local `let` statements
+support annotations, generalization, and recursive binding groups. A block must
+end with an expression; that expression is used directly, without inserting
+`return`. Nested blocks and an optional trailing semicolon are accepted.
 
-`bind` is the function in lexical scope, normally the prelude's `Monad` method.
-With `--no-prelude`, its built-in fallback is IO-specific. This lets
-`do` work with the existing class machinery or an ordinary local `bind`
-function. The translation generates fresh temporary names so discarded results
+Because `do` desugars to canonical `MLF.Primitive.>>=` / `MLF.Primitive.>>`
+(and `MLF.Primitive.fail` for refutable `<-` patterns), it resolves against the
+built-in `Monad` / `MonadFail` hierarchy independently of local lexical
+shadowing. The translation generates fresh temporary names so discarded results
 and pattern matching cannot capture user variables. Nested constructor patterns
-are supported when exhaustive, for example `Pair x (Pair y z) <- action` for a
-single-constructor `Pair` datatype. Refutable patterns require an explicit
-`case`; there is no implicit `MonadFail` operation.
+are supported: irrefutable patterns (such as `Pair x (Pair y z) <- action` for a
+single-constructor `Pair` datatype) require only `Monad`, whereas refutable
+patterns (such as `Just x <- action`) require a `MonadFail` instance and call
+`MLF.Primitive.fail` on `"Pattern match failure in do expression"` (converted
+to `[Char]`) on mismatch.
 
 [`monad-state-do.emlf`](../examples/monad-state-do.emlf) defines
-`class Monad m => MonadState s (m : * -> *)` and a `State s` instance. Its
+`class Monad m => MonadState s (m :: * -> *)` and a `State s` instance. Its
 generic `replace` function uses `get`, `put`, and `do` under a single
-`MonadState s m` constraint; `bind` and `return` are obtained from the `Monad`
-superclass. The complete program compiles to `Pair Int Int`.
+`MonadState s m` constraint; `(>>=)` / `(>>)` and `return` are obtained from the
+`Monad` superclass. The complete program compiles to `Pair Int Int`.
 
 ## Local mutable state
 
 `ST s a` describes a local computation producing `a`; `STArray s a` is an opaque
 array whose elements can have any type. Both types have kind `* -> * -> *`.
-`runST : forall a. (forall s. ST s a) -> a` runs an action with a fresh state
+`runST :: forall a. (forall s. ST s a) -> a` runs an action with a fresh state
 scope. Its nested quantifier prevents an array, usable state action, or mutating
-closure from escaping that scope. There is no conversion between `ST` and `IO`.
+closure from escaping that scope. Arbitrary `ST s a` actions cannot be converted
+to `IO`; only `IOWorld`-indexed actions can be lifted via the restricted
+`stToIO :: forall a. ST IOWorld a -> IO a`.
 
 ```haskell
-answer : forall s. ST s Int
+answer :: forall s. ST s Int
 answer = do
   cells <- newSTArray 2 0
   writeSTArray cells 1 42
@@ -1150,15 +1169,18 @@ main = printInt (runST answer)
 
 Use the explicit `forall s` action signature with `do`, as above. The current
 dictionary inference does not infer that scope for an inline `runST (do ...)`.
-Direct `stReturn` and `stBind` operations also work without the implicit prelude.
+Direct `stReturn` and `stBind` operations are also exported by `MLF.Primitive`
+(when `--no-prelude` is active, import them explicitly via
+`import MLF.Primitive (stReturn, stBind)`).
 
 | Operation | Type |
 | --- | --- |
 | `stReturn` | `forall s a. a -> ST s a` |
 | `stBind` | `forall s a b. ST s a -> (a -> ST s b) -> ST s b` |
+| `stToIO` | `forall a. ST IOWorld a -> IO a` |
 | `newSTArray` | `forall s a. Int -> a -> ST s (STArray s a)` |
 | `readSTArray` | `forall s a. STArray s a -> Int -> ST s a` |
-| `writeSTArray` | `forall s a. STArray s a -> Int -> a -> ST s Unit` |
+| `writeSTArray` | `forall s a. STArray s a -> Int -> a -> ST s ()` |
 | `lengthSTArray` | `forall s a. STArray s a -> ST s Int` |
 
 Elements remain lazy and shared. A read captures the value stored when that
@@ -1171,7 +1193,7 @@ head normal form, preserving lazy constructor fields.
 
 `IO` is an opaque type of kind `* -> *`. An `IO a` value describes an action
 that produces an `a`; creating or returning an action does not execute it.
-The following complete program has type `IO Unit`:
+The following complete program has type `IO ()`:
 
 ```haskell
 do {
@@ -1193,9 +1215,9 @@ before the next action.
 | `ioReturn` | `forall a. a -> IO a` |
 | `ioBind` | `forall a b. IO a -> (a -> IO b) -> IO b` |
 | `getLine` | `IO String` |
-| `putStr` | `String -> IO Unit` |
-| `putStrLn` | `String -> IO Unit` |
-| `printInt` | `Int -> IO Unit` |
+| `putStr` | `String -> IO ()` |
+| `putStrLn` | `String -> IO ()` |
+| `printInt` | `Int -> IO ()` |
 | `concatString` | `String -> String -> String` |
 | `showInt` | `Int -> String` |
 | `addInt`, `subInt`, `mulInt`, `quotInt`, `remInt`, `andInt` | `Int -> Int -> Int` |
@@ -1208,22 +1230,22 @@ before the next action.
 | `formatDouble` | `Int -> Double -> String` |
 | `newIntArray` | `Int -> Int -> IO IntArray` |
 | `readIntArray` | `IntArray -> Int -> IO Int` |
-| `writeIntArray` | `IntArray -> Int -> Int -> IO Unit` |
+| `writeIntArray` | `IntArray -> Int -> Int -> IO ()` |
 | `lengthIntArray` | `IntArray -> IO Int` |
 | `newDoubleArray` | `Int -> Double -> IO DoubleArray` |
 | `readDoubleArray` | `DoubleArray -> Int -> IO Double` |
-| `writeDoubleArray` | `DoubleArray -> Int -> Double -> IO Unit` |
+| `writeDoubleArray` | `DoubleArray -> Int -> Double -> IO ()` |
 | `lengthDoubleArray` | `DoubleArray -> IO Int` |
 | `newByteArray` | `Int -> Int -> IO ByteArray` |
 | `readByteArray` | `ByteArray -> Int -> IO Int` |
-| `writeByteArray` | `ByteArray -> Int -> Int -> IO Unit` |
+| `writeByteArray` | `ByteArray -> Int -> Int -> IO ()` |
 | `lengthByteArray` | `ByteArray -> IO Int` |
 | `byteArrayFromString` | `String -> IO ByteArray` |
-| `putBytes` | `ByteArray -> Int -> Int -> IO Unit` |
+| `putBytes` | `ByteArray -> Int -> Int -> IO ()` |
 | `getByteLine` | `IO ByteArray` |
 | `newIntTable` | `IO IntTable` |
 | `readIntTable` | `IntTable -> Int -> IO Int` |
-| `writeIntTable` | `IntTable -> Int -> Int -> IO Unit` |
+| `writeIntTable` | `IntTable -> Int -> Int -> IO ()` |
 | `eqString` | `String -> String -> Bool` |
 | `ifThenElse` | `forall a. Bool -> a -> a -> a` |
 
@@ -1285,9 +1307,10 @@ values. Missing keys read as zero; writes insert or replace. Reads return
 snapshots, and each execution of `newIntTable` creates a fresh table.
 These operations are available in both backends.
 
-The standard prelude connects `return` and `bind` to these operations through
-its `Monad IO` instance. `pure` is an IO-specific alias for `ioReturn` in this
-minimal prelude. Local bindings and source class methods take precedence.
+The built-in `MLF.Primitive` facade connects `pure` (`Applicative`),
+`(>>=)`/`(>>)`/`return` (`Monad`), `fail` (`MonadFail`), and `bind` (alias for
+`(>>=)`) to `IO` through its standard `Functor`/`Applicative`/`Monad`/`MonadFail`
+instances. Local bindings and source class methods take precedence.
 
 [`monad-io.emlf`](../examples/monad-io.emlf) uses the imported class and instance
 in a generic `twice` function with `do`. Running it prints the greeting twice.
@@ -1295,44 +1318,42 @@ Programs that define their own `Monad` class can provide their own IO instance
 using `ioReturn` and `ioBind`.
 
 Strings use double quotes, Unicode characters, and Haskell-style escapes such
-as `\n`, `\t`, `\"`, and `\\`. `()` is an alias for the `Unit` constructor
-in expressions and patterns, and for the `Unit` type in annotations.
+as `\n`, `\t`, `\"`, and `\\`. `()` is the wired built-in unit type and value
+constructor (independent of any user-declared `Unit` datatype).
 
 ### Tuple and list syntax
 
-Tuple and list notation is sugar for ordinary algebraic datatypes. The names
-must be declared or imported into unqualified scope; the implicit Prelude does
-not supply them. Existing constructor declarations and their lazy evaluation,
-type checking, module visibility and pattern coverage rules still apply.
+`()`, `[]` (with constructors `[]` and `:`), and tuple types of arity 2 through
+64 (`(,)`, `(,,)`, ..., up to 63 commas) are wired built-in algebraic datatypes
+with independent compiler identities. They are always available without user
+declarations or `MLF.Primitive` imports, and they never collide with user-defined
+datatypes named `Unit`, `List`, or `Pair`. Lazy evaluation, type checking, and
+pattern coverage rules apply identically to built-in and user datatypes.
 
 ```haskell
-data Pair a b = Pair a b
-data List a = Nil | Cons a (List a)
-
-first : forall a b. (a, b) -> a
+first :: forall a b. (a, b) -> a
 first (x, _) = x
 
-sum : [Int] -> Int
+sum :: [Int] -> Int
 sum [] = 0
 sum (x : xs) = x + sum xs
 
-main = printInt (first (sum [10, 20, 12], true))
+main = printInt (first (sum [10, 20, 12], True))
 ```
 
-`(x, y)`, `(x, y, z)` and `(w, x, y, z)` mean applications of `Pair`,
-`Triple` and `Quad`, respectively. Their type and pattern forms use the same
-names. `(x)` remains grouping and `()` remains `Unit`. This initial version
-supports two through four components; larger tuples, tuple sections and trailing
-commas are rejected. It does not add singleton tuples or tuple-constructor
-sections such as `(,)`.
+`(x, y)`, `(x, y, z)`, ... through 64 components use the wired tuple types and
+constructors `(,)`, `(,,)`, ...; prefix tuple constructors such as `(,)` and
+`(,,)` work in expressions, types, and patterns. `(x)` remains grouping, and
+`()` is the built-in unit type and constructor. Singleton tuples, tuple
+sections, and trailing commas are rejected.
 
-`[]` means `Nil`; `[x, y]` means `Cons x (Cons y Nil)`. A list type `[A]`
-means `List A`. List and tuple types also work in datatype fields, for example
-`data Batch a = Batch [a] (a, a)`. List patterns have exact length; `(x : xs)`
-matches a nonempty list and binds its tail. Cons patterns associate right and
-bind less tightly than constructor application. Parenthesize cons patterns in
-function or lambda parameters. Nested patterns and do-bind patterns use the
-same ordinary pattern compiler.
+`[]` is the built-in empty list constructor; `[x, y]` is `x : y : []`, and
+`[A]` is the built-in list type `[] A`. List and tuple types also work in
+datatype fields, for example `data Batch a = Batch [a] (a, a)`. List patterns
+have exact length; `(x : xs)` matches a nonempty list and binds its tail. Cons
+patterns associate right and bind less tightly than constructor application.
+Parenthesize cons patterns in function or lambda parameters. Nested patterns
+and do-bind patterns use the same ordinary pattern compiler.
 
 Both `mlf-haskell-v1` and `shared-haskell-v1` support list comprehensions such as
 `[x * 2 | Just x <- values, x > 0]`. Generators run from left to right, skip
@@ -1343,28 +1364,15 @@ and `[start, next ..]`. An open range stops at the `Int` boundary in its
 direction of travel, and a zero step repeats the start. Only `mlf-haskell-v1`
 also accepts bounded `Int` ranges such as `[1..3]` and `[1,3..6]`. The latter
 produces `[1,3,5]`. The `MLF.Primitive` operator `$`
-groups to the right with precedence 0. Legacy `.emlf` retains its existing
-collection and operator syntax.
+groups to the right with precedence 0.
 
-`legacy-emlf-v1` uses `:` for annotations. To preserve valid existing annotations,
-an expression's single colon retains that meaning when its complete right side
-is syntactically a closed type (including explicit existential variables), or
-contains type-only syntax such as an arrow, `forall`, a constraint or `bot`.
-Otherwise it is cons. Thus `x : xs` is cons, `1 : 2 : []` associates right,
-and `1 + 2 : []` means `(1 + 2) : []`. But `x : Nil` retains its historical
-annotation meaning, even if a constructor named `Nil` exists; use `x : []` or
-`Cons x Nil` for that tail. Similarly, use explicit `Cons` when a constructor
-tail also spells a closed type. This decision uses syntax, never inferred types
-or constructor lookup.
-
-Use `expression :: annotation` to request an annotation explicitly. Both `:`
-and `::` work in value signatures, inline signatures, class method signatures
-and parenthesized variable annotations. Kind signatures retain `:`. For
-parenthesized patterns the same legacy annotation rule applies to a variable;
-`(x : Int)` is an annotated parameter and `(x : xs)` is a cons pattern.
-Unparenthesized case and do-bind patterns interpret `:` as cons. Expression
-annotations bind below every infix operator, so `1 : [] :: [Int]` annotates the
-whole list. `++` remains string concatenation; it is not list append.
+In `mlf-haskell-v1`, single `:` is always the list cons constructor (`x : xs`,
+`1 : 2 : []`, `(x : xs)` in patterns) and `::` is always used for type and kind
+annotations (`expression :: annotation`, value and class method signatures,
+`(x :: Int)` parameter annotations, and `(m :: * -> *)` kind signatures).
+Expression annotations bind below every infix operator, so `1 : [] :: [Int]`
+annotates the whole list. `++` remains string concatenation; it is not list
+append.
 
 Use a file or `--expr` when the program reads interactive input:
 
@@ -1420,11 +1428,12 @@ for a command on every turn.
 The example uses layout, function equations, nested patterns, `if` expressions,
 and infix operators,
 with ADTs for positions, directions, commands, a nonempty snake,
-game state, and outcomes. The standard prelude's `Monad IO` instance supplies
-`bind` and `return` to the `do` blocks for drawing, input, and the game loop.
-Typed recursive functions implement the list helpers and game loop, and local
-`let rec` groups implement the food scan and row renderer. The example needs
-no `Rec` datatype, explicit fixed-point function, braces, or semicolons.
+game state, and outcomes. The built-in `MLF.Primitive` `Monad IO` instance
+supplies `(>>=)`, `(>>)`, and `return` to the `do` blocks for drawing, input,
+and the game loop. Typed recursive functions implement the list helpers and game
+loop, and local `let` groups implement the food scan and row renderer. The
+example needs no `Rec` datatype, explicit fixed-point function, braces, or
+semicolons.
 Movement and food placement are pure functions; only the interface uses IO.
 
 ### Native Haskell baseline
@@ -1628,8 +1637,8 @@ Every successful compilation checks both:
 2. Erasing its types and computations gives exactly the resolved source term
    after annotation desugaring (§15.3.14).
 
-The MLF API is `Bootstrap.Compiler.compile : String -> String -> Either
-CompileError Compilation`. Use `compileProgram` for an `SProgram` AST containing
+The MLF API is `Bootstrap.Compiler.compile :: String -> String -> IO (Either
+CompileError Compilation)`. Use `compileProgram` for an `SProgram` AST containing
 declarations, or `compileExpr` for an expression without declarations. Use
 `Bootstrap.Parser.parseProgram` for closed programs, or `parseModule` with the
 module-aware APIs described above for imports. A `Compilation`
