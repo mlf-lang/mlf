@@ -222,9 +222,10 @@ def main():
         folder.mkdir()
         source = folder / 'App.hs'; cache = folder / 'cache'; specfile = folder / 'crate.spec'
         specfile.write_text(spec(source, cache, builtin))
-        def compile(label, *, options=(), env=None, success=True):
+        def compile(label, *, options=(), trailing=(), env=None, success=True):
             prefix = folder / label
-            result = execute(binary, [*options, 'build', '--emit', 'checked', specfile, '-o', prefix], env=env, success=success)
+            result = execute(binary, [*options, 'build', '--emit', 'checked', specfile, '-o', prefix, *trailing],
+                             env=env, success=success)
             prefix.with_suffix('.stdout').write_bytes(result.stdout)
             prefix.with_suffix('.stderr').write_bytes(result.stderr)
             return prefix
@@ -255,13 +256,20 @@ def main():
                       for p in cache.rglob('*') if p.is_file() and p.name != '.lock'}
             warm = compile(f'{version}-warm')
             warm_report = json.loads(warm.with_suffix('.queries').read_text())
-            assert warm_report['inferred_groups'] == 0
-            assert warm_report['reused_groups'] == len(warm_report['groups'])
+            expected_warm = dict(report, inferred_groups=0, reused_groups=len(report['groups']),
+                                 groups=[dict(g, cached=True) for g in report['groups']])
+            require(warm_report == expected_warm, f'{name}/{version}: expected full warm reuse')
             assert outputs(inc) == outputs(warm), (name, version, 'warm output')
             after = {str(p.relative_to(cache)): (sha(p.read_bytes()), p.stat().st_mtime_ns)
                      for p in cache.rglob('*') if p.is_file() and p.name != '.lock'}
             assert before == after, (name, version, 'unchanged generation was rewritten')
-            strict = compile(f'{version}-ich', options=['-Zincremental-verify-ich'])
+            ich = ['-Zincremental-verify-ich']
+            if version == 0:
+                strict = compile(f'{version}-ich', options=ich)
+            else:
+                strict = compile(f'{version}-ich', trailing=ich)
+            strict_report = json.loads(strict.with_suffix('.queries').read_text())
+            require(strict_report == expected_warm, f'{name}/{version}: ICH changed warm reuse')
             audit = compile(f'{version}-audit', env={'MLF_QUERY_SEMANTIC_AUDIT': '1'})
             assert outputs(inc) == outputs(strict) == outputs(audit)
             assert json.loads(audit.with_suffix('.queries').read_text())['inferred_groups'] == 0

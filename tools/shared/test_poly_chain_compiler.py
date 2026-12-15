@@ -159,8 +159,10 @@ def main():
     payload = graph / 'results' / (victim + '.mlfqr')
     damaged = bytearray(payload.read_bytes()); damaged[-1] ^= 1; payload.write_bytes(damaged)
     repaired = compile('repair-shared-payload')
-    check('corruption rechecks every dependent declaration',
-          repaired['inferred_groups'] == users and repaired['reused_groups'] == count-users)
+    # The first owner refills the shared payload for later owners in this session.
+    misses = [g['query_key'] for g in repaired['groups'] if not g['cached']]
+    check('one owner refills the damaged payload and all other groups hit',
+          misses == [victim] and repaired['inferred_groups'] == 1 and repaired['reused_groups'] == count - 1)
     check('one repaired payload restores its exact address', sha(payload) == victim)
     check('repair restores checked artifacts', artifacts() == original)
     execute('repaired-value', '16\n')

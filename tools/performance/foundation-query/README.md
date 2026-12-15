@@ -64,7 +64,7 @@ rewritten terms and checksums. The binary reader indexes exact decode shapes
 by validated node ID. Small complete keys are forced and hashed in memory
 under the usual cache lock.
 
-The query writer hashes and patches one canonical record template. POSIX
+In this comparison the query writer hashes and patches one canonical record template. POSIX
 writers stage at most 32 checked records in a newly claimed private directory
 under the cache lock and publish them with ordinary same-filesystem renames.
 Failure flushes preceding successful SCCs. An occupied staging name and
@@ -73,7 +73,12 @@ generator emits the two ordinary binary artifacts. The official build
 independently regenerates both from the checked builtin. A normal installation
 hit compares the exact bytes of both bounded files under the lock. A mismatch
 takes the formal reader and repair path. Full ICH mode retains that formal
-installation check. [Source fingerprint format](../source-fingerprints/README.md).
+installation check. See the [historical source fingerprint format](https://github.com/mlf-lang/mlf/blob/3283899e8ab03af048a674ee41988e454dca813a/tools/performance/source-fingerprints/README.md).
+
+The [current CLI](../../../docs/crate-query-graph.md#实现对应关系) publishes a
+query graph after writing the formal outputs. It switches `CURRENT` only once
+the results and generation index are in place. A failed build leaves the
+previous generation active.
 
 On the GHC host the right operand of strict integer operations depends on
 the left, preserving error order while allowing direct arithmetic and branches.

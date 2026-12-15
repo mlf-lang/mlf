@@ -137,8 +137,11 @@ and <=2147483647; decode expects an exact match. Recognized binary magic
 plus any decode error is terminal and must never fall back to legacy text.
 
 Schema 2 includes exact-key query roots 300/301 and local fingerprint
-roots 302/303 and addressed result-slot roots 305/306. The source SCC input, result checksum, sampling policy and
-old-record migration are specified in [Source query fingerprints](../source-fingerprints/README.md).
+roots 302/303 and addressed result-slot roots 305/306. The
+[historical source fingerprint specification](https://github.com/mlf-lang/mlf/blob/3283899e8ab03af048a674ee41988e454dca813a/tools/performance/source-fingerprints/README.md)
+describes the input keys, result checksums and sampling policy for these records.
+The [current checked CLI](../../../docs/crate-query-graph.md#实现对应关系)
+uses schema 6 for the generation pointer, index and content-addressed results.
 
 The additive Graph reader reuses the exact validated postorder table and
 root IDs. It performs the same checksum, framing, canonicality and resource
