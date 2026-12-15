@@ -121,8 +121,14 @@ If you already have a matching native pair, set those two variables to its
 absolute paths. Keep `mlf-build-runner` beside the manager. Leave the seed
 separate from the new tools in `.mlf-build/bin`, even when rebuilding.
 
+On Linux, use the [native CI stack setting](tools/release/native-environment.sh)
+for self-compilation. The subshell leaves your shell's stack limit unchanged.
+
 ```sh
-./mlfpkg --timeout 21600 --locked build
+(
+  if [ "$(uname -s)" = Linux ]; then ulimit -s unlimited || exit 1; fi
+  ./mlfpkg --timeout 21600 --locked build
+)
 .mlf-build/bin/emlf --run examples/modules/Main.emlf
 ./mlfpkg --manifest examples/packages/mlf-package.json run hello
 ```
