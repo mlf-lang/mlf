@@ -812,9 +812,9 @@ def main():
             env=pkg_env,
         )
         # 7f. Sibling <prefix>/lib/mlf-runtime auto-discovery without --runtime-libs
-        # (both in-session without --timeout and runner-supervised with --timeout),
+        # (default split, explicit fused session and supervised default with --timeout),
         # silent tampered fallback (checked across parent + *.stderr), relative
-        # --runtime-libs / MLF_RUNTIME_LIBS_DIR under default fused schedule, and
+        # --runtime-libs / MLF_RUNTIME_LIBS_DIR under the default schedule, and
         # external CPATH header-binding isolation on auto-discovered mismatch.
         auto_prefix = work / "auto-prefix"
         (auto_prefix / "bin").mkdir(parents=True)
@@ -822,13 +822,27 @@ def main():
         shutil.copy2(compiler, auto_compiler)
         auto_libs = auto_prefix / "lib" / "mlf-runtime"
         shutil.copytree(libs_dir, auto_libs)
-        for label, extra_flags in (("in-session", []), ("timeout-runner", ["--timeout", "180"])):
+
+        def check_auto_route(report, label):
+            session = label == "in-session"
+            require(any(c.get("in_session") for c in report["commands"]) == session,
+                    f"{label}: unexpected compiler session")
+            tasks = report["scheduler_results"][0]["tasks"]
+            require(tasks and all(t["pid"] > 0 if label == "timeout-runner" else t["pid"] == 0 for t in tasks),
+                    f"{label}: unexpected worker PIDs {tasks}")
+
+        auto_routes = (
+            ("default", [], []),
+            ("in-session", [], ["--schedule", "fused"]),
+            ("timeout-runner", ["--timeout", "180"], []),
+        )
+        for label, extra_flags, strategy in auto_routes:
             pkg_auto_hit = work / f"pkg-auto-hit-{label}"
             run_checked(
                 [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_compiler,
                  "--clang", args.clang, "--runtime", runtime_c,
                  "--cache-dir", work / f"auto-cache-hit-{label}", "--build-dir", pkg_auto_hit,
-                 "--jobs", "1", *extra_flags, "build", "--target", "hello"],
+                 "--jobs", "1", *extra_flags, "build", "--target", "hello", *strategy],
                 cwd=ROOT,
                 env=pkg_env,
             )
@@ -838,12 +852,7 @@ def main():
             require(not any("-c" in c.get("argv", []) and str(runtime_c) in c.get("argv", [])
                             for c in rep_auto_hit.get("commands", [])),
                     f"auto-discovered runtime-libs unexpectedly compiled runtime.c ({label})")
-            if label == "in-session":
-                require(any(c.get("in_session") for c in rep_auto_hit.get("commands", [])),
-                        f"expected in_session commands for {label}: {rep_auto_hit.get('commands')}")
-            else:
-                require(all(t.get("pid", 0) > 0 for t in rep_auto_hit["scheduler_results"][0]["tasks"]),
-                        f"expected real mlf-build-runner worker PIDs (>0) for {label}: {rep_auto_hit['scheduler_results'][0]['tasks']}")
+            check_auto_route(rep_auto_hit, label)
 
         (auto_libs / "libmlf_runtime_core.a").write_bytes(b"TAMPERED-AUTO-ARCHIVE")
         pkg_auto_fb = work / "pkg-auto-fallback"
@@ -862,7 +871,7 @@ def main():
         require("runtime-libs verification failed" not in auto_fb_all_err,
                 f"tampered auto-discovered fallback should stay quiet on stderr/*.stderr: {auto_fb_all_err}")
 
-        # Relative --runtime-libs ./rel-libs and MLF_RUNTIME_LIBS_DIR=./rel-libs under default fused schedule
+        # Relative --runtime-libs ./rel-libs and MLF_RUNTIME_LIBS_DIR=./rel-libs under the default schedule
         rel_cwd = work / "rel-cwd"
         rel_cwd.mkdir()
         rel_libs = rel_cwd / "rel-libs"
@@ -882,7 +891,7 @@ def main():
             )
             rep_rel = json.loads((pkg_rel / "build-report.json").read_text(encoding="utf-8"))
             rel_rows = [r for r in rep_rel["builds"] if r["kind"] == "runtime archives"]
-            require(len(rel_rows) == 1, f"{label} did not reuse relative runtime-libs under default fused schedule: {rep_rel['builds']}")
+            require(len(rel_rows) == 1, f"{label} did not reuse relative runtime-libs under the default schedule: {rep_rel['builds']}")
 
         # Auto-discovered mismatch with external CPATH header mutation v1 -> v2 -> v3 must not reuse stale v2 runtime.o
         auto_cpath_dir = work / "auto-cpath-inc"
@@ -1010,13 +1019,13 @@ def main():
             shutil.copytree(libs_dir, bs_auto_libs)
             bs_nonpgo_cwd = work / "bs-nonpgo-cwd"
             bs_nonpgo_cwd.mkdir()
-            for label, extra_flags in (("in-session", []), ("timeout-runner", ["--timeout", "180"])):
+            for label, extra_flags, strategy in auto_routes:
                 rel_out = f"out\\dir-{label}"
                 run_checked(
                     [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", bs_auto_compiler,
                      "--clang", args.clang, "--runtime", runtime_c,
                      "--cache-dir", work / f"bs-nonpgo-cache-{label}", "--build-dir", rel_out,
-                     "--jobs", "1", *extra_flags, "build", "--target", "hello"],
+                     "--jobs", "1", *extra_flags, "build", "--target", "hello", *strategy],
                     cwd=bs_nonpgo_cwd,
                     env=pkg_env,
                 )
@@ -1030,12 +1039,7 @@ def main():
                 np_obj = [r for r in rep_np["builds"] if r["kind"] == "runtime object"]
                 require(len(np_arch) == 1 and len(np_obj) == 0,
                         f"expected non-PGO backslash runtime archives hit ({label}): {rep_np['builds']}")
-                if label == "in-session":
-                    require(any(c.get("in_session") for c in rep_np.get("commands", [])),
-                            f"expected in_session commands for non-PGO backslash ({label})")
-                else:
-                    require(all(t.get("pid", 0) > 0 for t in rep_np["scheduler_results"][0]["tasks"]),
-                            f"expected runner worker PIDs (>0) for non-PGO backslash ({label})")
+                check_auto_route(rep_np, label)
 
             (bs_auto_libs / "libmlf_runtime_core.a").write_bytes(b"TAMPERED-BS-AUTO-ARCHIVE")
             rel_fb_out = "out\\dir-fallback"

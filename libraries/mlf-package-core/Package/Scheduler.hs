@@ -97,6 +97,9 @@ strategyArguments config =
     )
     strategyKeys
 
+buildSchedule :: J.Json -> String
+buildSchedule config = J.getText "schedule" "split" config
+
 effectiveStrategy b selected =
   let config = B.config b
       pkg = M.rootPackage (B.graph b)
@@ -105,7 +108,7 @@ effectiveStrategy b selected =
       strategy =
         J.object
           [ ("crate-layout", J.getOr "crate-layout" (J.str "multi") config),
-            ("schedule", J.getOr "schedule" (J.str "fused") config),
+            ("schedule", J.str (buildSchedule config)),
             ("link-mode", J.getOr "link-mode" (J.str (if useNative then "native" else "ir")) config)
           ]
    in strategy
@@ -1131,7 +1134,7 @@ execute b buildExecutables libraryOnly requests =
             O.require (S.not (strategy && libraryOnly)) "a strategy build requires an executable target"
             let config = B.config b
                 singleLayout = eqString (J.getText "crate-layout" "multi" config) "single"
-                fusedSchedule = eqString (J.getText "schedule" "fused" config) "fused"
+                fusedSchedule = eqString (buildSchedule config) "fused"
                 delegated = buildExecutables && S.not libraryOnly && singleLayout
                 explicitNative = eqString (J.getText "link-mode" "" config) "native"
             O.require
@@ -1217,8 +1220,10 @@ execute b buildExecutables libraryOnly requests =
                       [("helper", helper), ("plan", J.str planPath), ("plan_digest", J.str digest), ("jobs", J.Array jobs)]
                   )
               )
-            let fusedTimeoutSupervised = fusedSchedule && J.has "timeout" config
-            if (readInt limit == 1) && (S.not delegated && S.not fusedTimeoutSupervised)
+            -- An explicit split keeps its command timeouts. Omitted and fused
+            -- schedules keep runner supervision for an explicit action deadline.
+            let supervisedTimeout = J.has "timeout" config && (S.not (J.has "schedule" config) || fusedSchedule)
+            if (readInt limit == 1) && (S.not delegated && S.not supervisedTimeout)
               then do
                 useFusedSession <-
                   if fusedSchedule && (S.not libraryOnly && B.supportsUnifiedDagSession b)
