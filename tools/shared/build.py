@@ -846,7 +846,7 @@ def restore_module_objects(cache, receipt, sources, output):
     return {'status': 'reused' if reused else 'miss', 'candidates': sorted(reused)}
 
 
-def compiled_modules(log, expected_resolution, *, complete):
+def compiled_modules(log, expected_resolution, *, restored=()):
     seen = {}
     for name, path in re.findall(r'Compiling\s+([\w.]+)\s+\(\s*([^,\n]+),', log):
         if name not in expected_resolution:
@@ -859,8 +859,9 @@ def compiled_modules(log, expected_resolution, *, complete):
         if resolved.resolve() != expected_resolution[name].resolve():
             raise RuntimeError('GHC resolved an overlay for ' + name + ': ' + str(resolved))
         seen[name] = resolved
-    missing = expected_resolution.keys() - seen.keys()
-    if missing and complete:
+    # GHC may also recompile a restored module when an imported ABI changes.
+    missing = expected_resolution.keys() - seen.keys() - set(restored)
+    if missing:
         raise RuntimeError('GHC log lacks direct-input provenance: ' + ', '.join(sorted(missing)))
     return seen
 
@@ -1029,13 +1030,14 @@ def main():
     label, argv = commands[0]
     log = run(argv, label)
     receipt['resolved_host_modules'] = {}
-    for name, path in compiled_modules(log, expected_resolution, complete=True).items():
+    for name, path in compiled_modules(log, expected_resolution).items():
         key = 'resolved_modules' if name in inputs else 'resolved_host_modules'
         receipt[key][name] = identified(path)
     receipt['inferred_shared_interfaces'] = audit_inferred_interfaces(log, inputs)
     if len(commands) == 2:
         label, argv = commands[1]
-        compiled = compiled_modules(run(argv, label), expected_resolution, complete=not incremental)
+        restored = receipt['object_cache']['candidates'] if incremental else ()
+        compiled = compiled_modules(run(argv, label), expected_resolution, restored=restored)
         if incremental:
             receipt['object_cache']['recompiled'] = sorted(compiled)
     save()

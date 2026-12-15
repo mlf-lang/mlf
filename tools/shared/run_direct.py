@@ -13,6 +13,9 @@ from direct_managed import ManagedRunner
 sys.path.insert(0, str(test_direct.ROOT / 'tools'))
 from developer.process import wait_for_group
 
+# Bound the final wait after SIGKILL separately from the shared work budget.
+FRONTEND_REAP_TIMEOUT = 5
+
 
 def frontend_groups(runner, binary, timeout):
     """Run disjoint parts as one case with one deadline and one receipt writer."""
@@ -38,7 +41,12 @@ def frontend_groups(runner, binary, timeout):
         with out.open('xb') as stdout, err.open('xb') as stderr:
             child = subprocess.Popen(part['argv'], cwd=runner.root, start_new_session=True,
                                      stdout=stdout, stderr=stderr)
-            status = wait_for_group(child, cancelled, cancellation_grace=0)
+            try:
+                status = wait_for_group(child, cancelled, cancellation_grace=0,
+                                        reap_timeout=FRONTEND_REAP_TIMEOUT)
+            except subprocess.TimeoutExpired as error:
+                part.update(seconds=time.monotonic() - start, pid=child.pid, reap_confirmed=False)
+                raise RuntimeError(f"could not confirm reaping {part['name']} frontend checks") from error
         part.update(seconds=time.monotonic() - start, exit_code=status,
                     stdout_sha256=test_direct.sha(out), stderr_sha256=test_direct.sha(err))
         marker = ('completed ' + part['argv'][1] + '\n').encode()

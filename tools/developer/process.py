@@ -38,7 +38,7 @@ def signal_group(pid, sig):
             raise
 
 
-def wait_for_group(child, cancelled, cancellation_grace=0.5, *, cleanup_on_exit=True):
+def wait_for_group(child, cancelled, cancellation_grace=0.5, *, cleanup_on_exit=True, reap_timeout=None):
     """Supervise an owned session with its leader PID reserved until cleanup."""
     exited = False
     try:
@@ -56,7 +56,7 @@ def wait_for_group(child, cancelled, cancellation_grace=0.5, *, cleanup_on_exit=
                 if cleanup_on_exit or cancelled or not exited:
                     signal_group(child.pid, signal.SIGKILL)
             finally:
-                child.wait()
+                child.wait(timeout=reap_timeout)
     return child.returncode
 
 

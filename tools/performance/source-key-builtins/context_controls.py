@@ -1,5 +1,6 @@
 """Build and run the three independent named-query control programs."""
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
@@ -38,7 +39,7 @@ def read_datatype(receipt, digest, record):
     path = guard.regular(receipt)
     guard.require(guard.sha(path) == digest, 'datatype receipt digest mismatch')
     prior = guard.load(path)
-    guard.require(prior.get('complete') is True and prior.get('suite') == 'datatype-context'
+    guard.require(prior.get('complete') is True and 'error' not in prior and prior.get('suite') == 'datatype-context'
                   and [item['optimization'] for item in prior['checks']] == list(LEVELS),
                   'completed datatype controls required')
     for field in ('inputs', 'ordinary_object_producer', 'compilation'):
@@ -59,6 +60,19 @@ def import_pairs(base, pairs, label, destination):
         shutil.copy2(source / name, target)
         guard.require(guard.sha(target) == actual[name], 'changed context object during copy')
     return len(actual) // 2
+
+
+@contextmanager
+def control_receipt(path, record):
+    guard.save(path, record)
+    try:
+        yield
+        # Publish success only after releasing the lock. A failed final write
+        # must leave the in-progress record incomplete for the error handler.
+        guard.save(path, dict(record, complete=True))
+    except BaseException as error:
+        guard.save(path, dict(record, complete=False, error=repr(error)))
+        raise
 
 
 def run(script, suite, banner, description):
@@ -99,8 +113,7 @@ def run(script, suite, banner, description):
     record = dict(complete=False, performance_samples=0, suite=suite, inputs=pins, checks=[],
                   compilation=dict(flags=flags, environment=environment), module_pairs={})
     receipt = out / 'receipt.json'
-    guard.save(receipt, record)
-    try:
+    with control_receipt(receipt, record):
         build_dir = ROOT / '.mlf-build'
         build_dir.mkdir(exist_ok=True)
         with guard.SerialLock(build_dir):
@@ -134,9 +147,3 @@ def run(script, suite, banner, description):
                 print(stdout.strip(), flush=True)
             guard.check_pins(pins)
             guard.require(authenticate() == auth, 'unchanged ordinary object producer')
-            record['complete'] = True
-            guard.save(receipt, record)
-    except BaseException as error:
-        record['error'] = repr(error)
-        guard.save(receipt, record)
-        raise

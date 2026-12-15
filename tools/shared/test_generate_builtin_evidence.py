@@ -72,7 +72,7 @@ class Pins:
 
 class MemoryBuild:
     """Exercise production authentication without allocating source/log files."""
-    def __init__(self):
+    def __init__(self, *, cache=None):
         self.root = Path('/__builtin_fixture__/source')
         self.build = self.root / '.mlf-build/test'
         self.path = self.build / 'receipt.json'
@@ -136,11 +136,15 @@ class MemoryBuild:
             *['-i' + str(self.root / p) for p in self.manifest['source_roots']], '-odir', str(self.build / 'objects'),
             '-hidir', str(self.build / 'objects'), '-package', 'base']
         compiled = {**r['resolved_modules'], **r['resolved_host_modules']}
+        if cache is not None:
+            self.builder.shared_compile_commands = g.load_source(HELPER.with_name('build.py')).shared_compile_commands
+            r.update(ghc_jobs=4, object_cache=cache)
         for label, argv in g.build_commands(self.builder, self.root, self.build, self.manifest, r):
             data = b'ok\n'
-            if label == 'shared-compile':
-                data = ''.join('Compiling ' + name + ' ( ' + row['path'] + ', object )\n'
-                               for name, row in compiled.items()).encode()
+            if label in ('shared-compile', 'shared-codegen'):
+                names = compiled if label == 'shared-compile' else cache['recompiled']
+                data = ''.join('Compiling ' + name + ' ( ' + compiled[name]['path'] + ', object )\n'
+                               for name in names).encode()
             if label == 'implementation-identity':
                 data = b'MLF/shared-haskell-v1 GHC\n'
             log = self.build / (label + '.log')
@@ -195,6 +199,23 @@ class MemoryBuild:
 
 
 class BuildAuthenticationTests(unittest.TestCase):
+    def test_partial_codegen_covers_misses_and_matches_recorded_recompilation(self):
+        modules = sorted([*g.HOST_MODULES, 'MLF.Entry.BuiltinPrelude', 'MLF.BuiltinPreludeData'])
+        for restored, compiled in [(modules, []), (modules[1:], modules[:1]), (modules[1:], modules[:2])]:
+            with self.subTest(restored=restored, compiled=compiled):
+                MemoryBuild(cache=dict(status='reused', candidates=restored, recompiled=compiled)).authenticate()
+        # Even a matching empty log and empty recompiled list cannot omit a cache miss.
+        missing = MemoryBuild(cache=dict(status='reused', candidates=modules[1:], recompiled=[]))
+        with self.assertRaisesRegex(ValueError, 'omitted source modules'):
+            missing.authenticate()
+        for field, value in [('recompiled', []), ('recompiled', modules[:2]),
+                             ('candidates', modules + ['Unknown']), ('candidates', modules + modules[:1])]:
+            with self.subTest(field=field, value=value):
+                f = MemoryBuild(cache=dict(status='reused', candidates=modules[1:], recompiled=modules[:1]))
+                f.receipt['object_cache'][field] = value
+                with self.assertRaises(ValueError):
+                    f.authenticate()
+
     def test_accepts_incomplete_runtime_without_unsaved_identity(self):
         f = MemoryBuild()
         ref, opt, pins = f.authenticate()
