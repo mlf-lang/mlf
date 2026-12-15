@@ -15,6 +15,15 @@ including ordered contracts, canonical binders and a shared evidence-scope table
 The suites check the ordered builtin declarations against their schema-1 digest
 and exercise the model's named-only domain with undefined indexed payloads.
 
+The three programs use the same module search path and compile separate
+`Main.hs` files. On the graphs shard, the datatype step builds fresh O0 and
+O2 modules. The two later steps receive its receipt path and SHA-256 through
+`--reuse-datatype`. Each checks the finished run, compiler, job, flags, source
+pins and module digests before using the matching level's non-entry pairs
+in a fresh directory. GHC still resolves dependencies. Every program links
+and runs at both levels with its own watchdog and receipt. There is no
+cross-job store. Omit the option for standalone builds and focused reruns.
+
 ## Wire contract
 
 The first of the nine length-framed key fields now represents the exact builtin

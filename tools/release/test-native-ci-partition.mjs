@@ -82,6 +82,29 @@ const fixtureProgram = (root, name, variables=[]) => {
   fs.chmodSync(filename,0o755);
 };
 
+function verifyContextInputs(value) {
+  const entry=native(value);
+  const datatype=command(value,'tools/performance/datatype-context/run_controls.py');
+  const digest='a'.repeat(64);
+  const receipt='.mlf-build/datatype-context/receipt.json';
+  inFixture(root=>{
+    const output=path.join(root,'outputs');
+    const options={env:{GITHUB_OUTPUT:output},
+      stubs:'sha256sum() { [[ "$1" == "'+receipt+'" ]] && echo "'+digest+'  $1"; }'};
+    const calls=argvCalls(datatype,{},options);
+    assert.equal(fs.readFileSync(output,'utf8').trim(),'receipt='+digest);
+    requireFailurePropagation(datatype.run,options,calls);
+  });
+  for(const suite of ['contract-context','sparse-contracts']) {
+    const consumer=command(value,'tools/performance/'+suite+'/run_controls.py');
+    assert.ok(entry.steps.indexOf(datatype)<entry.steps.indexOf(consumer));
+    const actual=render(consumer.env.DATATYPE_DIGEST,{steps:{[datatype.id]:{outputs:{receipt:digest}}}});
+    const calls=argvCalls(consumer,{},{env:{DATATYPE_DIGEST:actual}});
+    assert.equal(calls.length,1);
+    assert.deepEqual(calls[0].argv.slice(-3),['--reuse-datatype',receipt,digest]);
+  }
+}
+
 function verifyPartition(value) {
   const entry = native(value);
   enclosingSeconds(value);
@@ -341,6 +364,9 @@ function verifyPartition(value) {
     'tools/shared/run_direct.py','tools/shared/test_figure12_direct.py','tools/release/test-tuple-list.sh',
     'tools/release/native-ci.sh pr-smoke','tools/shared/test_build_strategies.py'];
   const optimizedShards={
+    'tools/performance/datatype-context/run_controls.py':'graphs',
+    'tools/performance/contract-context/run_controls.py':'graphs',
+    'tools/performance/sparse-contracts/run_controls.py':'graphs',
     'tools/performance/patricia/run_suite.py':'patricia',
     'tools/performance/int64/run_llp64.py':'patricia',
     'tools/performance/int64/run_controls.py':'patricia',
@@ -356,6 +382,7 @@ function verifyPartition(value) {
     'tools/shared/test_header_validation_adapter.py':'graphs',
   };
   const optimized=Object.keys(optimizedShards);
+  verifyContextInputs(value);
   for (const leg of legs) {
     for (const name of routine) assert.equal(selected(command(value,name),{matrix:leg}),leg.preparation==='routine',name);
     for (const [name,shard] of Object.entries(optimizedShards)) {

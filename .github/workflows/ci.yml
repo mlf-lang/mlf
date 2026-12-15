@@ -447,17 +447,26 @@ jobs:
             python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 ".mlf-build/int64-$suite-guard" python3 -B tools/testing/run.py --inherit-process-group int64-controls -- --suite "$suite" --producer .mlf-build/shared-ghc --output ".mlf-build/int64-$suite" --gmp-prefix /usr
           done
       - name: Check complete datatype context reuse against the named query model
+        id: datatype_context
         if: matrix.optimizer_shard == 'graphs'
         run: |
+          set -euo pipefail
+          python3 -B tools/testing/run.py python-context-objects
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/datatype-context-guard python3 -B tools/testing/run.py --inherit-process-group datatype-context -- --producer .mlf-build/shared-ghc --output .mlf-build/datatype-context
+          digest=$(sha256sum .mlf-build/datatype-context/receipt.json)
+          echo "receipt=${digest%% *}" >> "$GITHUB_OUTPUT"
       - name: Check contract encoding reuse against the named query model
-        if: matrix.optimizer_shard == 'shapes'
+        if: matrix.optimizer_shard == 'graphs'
+        env:
+          DATATYPE_DIGEST: ${{ steps.datatype_context.outputs.receipt }}
         run: |
-          python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/contract-context-guard python3 -B tools/testing/run.py --inherit-process-group contract-context -- --producer .mlf-build/shared-ghc --output .mlf-build/contract-context
+          python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/contract-context-guard python3 -B tools/testing/run.py --inherit-process-group contract-context -- --producer .mlf-build/shared-ghc --output .mlf-build/contract-context --reuse-datatype .mlf-build/datatype-context/receipt.json "$DATATYPE_DIGEST"
       - name: Check owned source views and reservations against frozen paths
-        if: matrix.optimizer_shard == 'shapes'
+        if: matrix.optimizer_shard == 'graphs'
+        env:
+          DATATYPE_DIGEST: ${{ steps.datatype_context.outputs.receipt }}
         run: |
-          python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/owned-source-context-guard python3 -B tools/testing/run.py --inherit-process-group owned-source-context -- --producer .mlf-build/shared-ghc --output .mlf-build/owned-source-context
+          python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/owned-source-context-guard python3 -B tools/testing/run.py --inherit-process-group owned-source-context -- --producer .mlf-build/shared-ghc --output .mlf-build/owned-source-context --reuse-datatype .mlf-build/datatype-context/receipt.json "$DATATYPE_DIGEST"
       - name: Check Map balance tree and demand semantics
         if: matrix.optimizer_shard == 'shapes'
         run: |
