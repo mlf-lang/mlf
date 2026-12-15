@@ -393,6 +393,19 @@ check('native-and-publishing', () => {
   assert.equal(frozenBench.concurrency['cancel-in-progress'], false);
   const benchCi = job(ci, 'frozen-build-benchmark');
   const benchMain = job(frozenBench, 'benchmark');
+  // A different worker count makes the builder discard verified O2 objects.
+  for (const hit of ['', 'false', 'true']) {
+    const prepare = owner => {
+      const restore = actionSteps(owner, './.github/actions/shared-ghc-cache')
+        .find(s => s.with.kind === 'objects' && s.with.operation === 'restore');
+      assert.equal(restore.with.optimization, '2');
+      const step = commandStep(owner, 'tools/shared/build.py --bootstrap-only');
+      const verified = render(step.env.VERIFIED_OBJECTS, {steps: {[restore.id]: {outputs: {hit}}}});
+      return successfulCalls(step.run, {env: {VERIFIED_OBJECTS: verified}});
+    };
+    const published = prepare(job(ci, 'ghc-o2'));
+    for (const consumer of [benchCi, benchMain]) assert.deepEqual(prepare(consumer), published);
+  }
   const gate = commandStep(benchCi, 'tools/performance/frozen-build/benchmark.py');
   assert.ok(!gate.run.includes('--full-matrix'), 'Keep the matrix off the PR gate');
   const mainRun = commandStep(benchMain, 'tools/performance/frozen-build/benchmark.py');
