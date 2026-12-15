@@ -724,9 +724,9 @@ multiApplyChecks = do
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` w2) &&
      "private unnamed_addr constant { i64, ptr } { i64 2, ptr @mlf.multi." `isInfixOf` w2 &&
      "(ptr %env, ptr %a0, ptr %a1) noinline {" `isInfixOf` w2)
-  check "4-arg capture-free escaping worker emits static .rodata CLOSURE_MULTI constant with align 16" True
-    ("private local_unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.curry." `isInfixOf` w4 &&
-     ", ptr null, ptr @mlf.multi.desc." `isInfixOf` w4 &&
+  check "4-arg capture-free escaping worker emits static .rodata CLOSURE_MULTI constant with align 16 and shared curry step0" True
+    ("private local_unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.curry.step0.compact, ptr @mlf.curry.desc." `isInfixOf` w4 &&
+     ", ptr @mlf.multi.desc." `isInfixOf` w4 &&
      "}, align 16" `isInfixOf` w4 &&
      not ("call ptr @mlf_closure_multi(" `isInfixOf` w4) &&
      not ("call ptr @mlf.closure.multi.inline(" `isInfixOf` w4) &&
@@ -765,31 +765,29 @@ multiApplyChecks = do
        _ -> False)
   check "wide captures exceeding 4 total args fall back to ordinary closure" False
     ("call ptr @mlf_closure_multi(" `isInfixOf` wide3 || "call ptr @mlf.closure.multi.inline(" `isInfixOf` wide3)
-  check "1-arg 1-capture escaping worker stays on direct-env @mlf.closure.inline without @mlf_env_new(1)" True
+  check "1-arg 1-capture escaping worker uses compact shared curry without @mlf_env_new(1)" True
     (not ("call ptr @mlf_closure_multi(" `isInfixOf` w1) &&
      not ("call ptr @mlf.closure.multi.inline(" `isInfixOf` w1) &&
-     "call ptr @mlf.closure.inline(" `isInfixOf` w1 &&
+     "call ptr @mlf.closure.capture.2(ptr @mlf.curry.term.2." `isInfixOf` w1 &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` w1))
-  check "5-arg 1-capture escaping worker avoids @mlf.closure.chain on width=1 direct env" True
+  check "5-arg 1-capture escaping worker uses shared compact curry chain without @mlf_env_new(1)" True
     (not ("call ptr @mlf_closure_multi(" `isInfixOf` w5) &&
      not ("call ptr @mlf.closure.multi.inline(" `isInfixOf` w5) &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` w5) &&
-     not ("@mlf.closure.chain(ptr %env, ptr %arg, i64 1," `isInfixOf` w5))
-  check "0-capture 2-arg anonymous CLam emits static .rodata CLOSURE_MULTI constant with align 16" True
-    ("private local_unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.code." `isInfixOf` a2 &&
-     ", ptr null, ptr @mlf.multi.desc." `isInfixOf` a2 &&
+     "call ptr @mlf.closure.capture.2(ptr @mlf.curry.compact.step.2, ptr @mlf.curry.desc." `isInfixOf` w5)
+  check "0-capture 2-arg anonymous CLam emits static .rodata CLOSURE_MULTI constant with align 16 and shared curry step0" True
+    ("private local_unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.curry.step0.2, ptr @mlf.curry.desc." `isInfixOf` a2 &&
+     ", ptr @mlf.multi.desc." `isInfixOf` a2 &&
      "}, align 16" `isInfixOf` a2 &&
      not ("call ptr @mlf_closure_multi(" `isInfixOf` a2) &&
      not ("call ptr @mlf.closure.multi.inline(" `isInfixOf` a2) &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` a2) &&
      "private unnamed_addr constant { i64, ptr } { i64 2, ptr @mlf.code." `isInfixOf` a2)
-  check "1-capture 2-arg anonymous CLam emits direct-env @mlf.closure.multi.inline with musttail entry and zero load from %env" True
+  check "1-capture 2-arg anonymous CLam emits direct-env @mlf.closure.multi.inline with direct bodySym entry and zero @mlf.multi trampoline" True
     ("call ptr @mlf.closure.multi.inline(" `isInfixOf` a2c1 &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` a2c1) &&
-     case entries a2c1 of
-       [body] -> any ("musttail call ptr @mlf.code." `isInfixOf`) body &&
-                 not (any ("getelementptr i8, ptr %env" `isInfixOf`) body)
-       _ -> False)
+     null (entries a2c1) &&
+     "private unnamed_addr constant { i64, ptr } { i64 2, ptr @mlf.code." `isInfixOf` a2c1)
   check "2-capture anonymous CLam stays on ordinary/compact closure" False
     ("call ptr @mlf_closure_multi(" `isInfixOf` a2c2 || "call ptr @mlf.closure.multi.inline(" `isInfixOf` a2c2)
   check "5-arg 0-capture anonymous CLam emits static .rodata CLOSURE constant and preserves width=0 closure chain" True
@@ -799,8 +797,10 @@ multiApplyChecks = do
      not ("call ptr @mlf_closure_multi(" `isInfixOf` a5) &&
      not ("call ptr @mlf.closure.multi.inline(" `isInfixOf` a5))
   anon5Cap1 <- irBox (lamE (name 1) (appE (IR.CCon "Box") (lams [2,3,4,5,6] (sumVars [1,2,3,4,5,6]))))
-  check "5-arg 1-capture anonymous CLam excludes width=1 from @mlf.closure.chain and skips @mlf_env_new(1)" True
-    (not ("@mlf.closure.chain(ptr %env, ptr %arg, i64 1," `isInfixOf` anon5Cap1) &&
+  check "5-arg 1-capture anonymous CLam uses unambiguous direct1 (-1) @mlf.closure.chain and skips @mlf_env_new(1)" True
+    ("@mlf.closure.chain(ptr %env, ptr %arg, i64 -1," `isInfixOf` anon5Cap1 &&
+     "copy1:" `isInfixOf` anon5Cap1 &&
+     "%direct1 = icmp slt i64 %width, 0" `isInfixOf` anon5Cap1 &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` anon5Cap1))
   anon1Zero <- ir (lamE (name 1) (add (var 1) (intLit 1)))
   check "1-arg 0-capture anonymous CLam emits static .rodata CLOSURE constant without @mlf.closure.inline" True
@@ -809,12 +809,13 @@ multiApplyChecks = do
      not ("call ptr @mlf_closure(" `isInfixOf` anon1Zero) &&
      not ("call ptr @mlf.closure.inline(" `isInfixOf` anon1Zero))
   worker2Zero <- ir (letE (name 20) (lams [30,31] (add (var 30) (var 31))) (var 20))
-  check "0-capture 2-arg worker emits static .rodata CLOSURE_MULTI and direct 0->1 curry without @mlf_env_new(1)" True
-    ("private local_unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.curry." `isInfixOf` worker2Zero &&
-     ", ptr null, ptr @mlf.multi.desc." `isInfixOf` worker2Zero &&
+  check "0-capture 2-arg worker emits static .rodata CLOSURE_MULTI and shared @mlf.curry.step0.2 without per-worker @mlf.curry.N or @mlf_env_new(1)" True
+    ("private local_unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.curry.step0.2, ptr @mlf.curry.desc." `isInfixOf` worker2Zero &&
+     ", ptr @mlf.multi.desc." `isInfixOf` worker2Zero &&
      "}, align 16" `isInfixOf` worker2Zero &&
-     "call ptr @mlf.closure.inline(ptr @mlf.curry." `isInfixOf` worker2Zero &&
-     ", ptr %arg)" `isInfixOf` worker2Zero &&
+     "define private ptr @mlf.curry.step0.2(ptr %env, ptr %arg) noinline {" `isInfixOf` worker2Zero &&
+     "define private ptr @mlf.curry.term.2." `isInfixOf` worker2Zero &&
+     not ("define private ptr @mlf.curry.0(" `isInfixOf` worker2Zero) &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` worker2Zero))
   check "demanded 1-arg generic call emits @mlf_apply1 without @mlf_application" True
     ("call ptr @mlf_apply1(" `isInfixOf` c1 && not ("call ptr @mlf_application(" `isInfixOf` c1) && not ("call ptr @mlf.application.inline(" `isInfixOf` c1))
@@ -5681,8 +5682,494 @@ p2aChecks = do
     (\(triple, expected) ->
       check ("P2-A nativeTargetFlags " ++ triple) expected (map H.unpack (OS.nativeTargetFlags (H.literal triple))))
 
+step3a1aCurryCollapseChecks :: IO ()
+step3a1aCurryCollapseChecks = do
+  let add a b = prim T.PAddInt [a, b]
+      appsE = foldl appE
+      extractAllDefs output = go (lines output)
+        where
+          go [] = []
+          go (l : rest)
+            | "define " `isPrefixOf` l =
+                let (body, after) = break (== "}") rest
+                 in (l, body) : go (drop 1 after)
+            | otherwise = go rest
+      trimSpaces = reverse . dropWhile (== ' ') . reverse . dropWhile (== ' ')
+      splitByChar sep = foldr step [""]
+        where
+          step c acc
+            | c == sep = "" : acc
+            | otherwise = case acc of
+                [] -> [[c]]
+                x : xs -> (c : x) : xs
+      parseAssign line =
+        let s = trimSpaces line
+         in case break (== '=') s of
+              (lhs, '=' : rhs) -> Just (trimSpaces lhs, trimSpaces rhs)
+              _ -> Nothing
+      verifySharedCurryTerminal termSym totalArity expectedOrder output =
+        let header = "define private ptr " ++ termSym ++ "(ptr %env, ptr %arg)"
+            bodyLines = case find (\(h, _) -> header `isPrefixOf` h) (extractAllDefs output) of
+              Just (_, ls) -> ls
+              Nothing -> []
+            assigns = [(lhs, rhs) | Just (lhs, rhs) <- map parseAssign bodyLines]
+            gepEnvOffsets =
+              Map.fromList
+                [ (lhs, read offStr :: Int)
+                  | (lhs, rhs) <- assigns,
+                    Just offStr <-
+                      [ case stripPrefix "getelementptr i8, ptr %env, i64 " rhs of
+                          Just s -> Just s
+                          Nothing -> stripPrefix "getelementptr inbounds i8, ptr %env, i64 " rhs
+                      ]
+                ]
+            slotLoads =
+              Map.fromList
+                [ (off `div` 8 - 1, lhs)
+                  | (lhs, rhs) <- assigns,
+                    Just rest <- [stripPrefix "load ptr, ptr " rhs],
+                    let ptrReg = takeWhile (/= ',') rest,
+                    Just off <- [Map.lookup ptrReg gepEnvOffsets],
+                    off >= 8,
+                    off `mod` 8 == 0
+                ]
+            forcedCalls =
+              [ (argReg, lhs)
+                | (lhs, rhs) <- assigns,
+                  Just rest <- [stripPrefix "call ptr @mlf.force(ptr " rhs],
+                  let argReg = takeWhile (/= ')') rest
+              ]
+            forcedMap = Map.fromList forcedCalls
+            tailCalls =
+              [ (lhs, targetReg, map trimSpaces (splitByChar ',' argsPart))
+                | (lhs, rhs) <- assigns,
+                  Just rest <- [stripPrefix "tail call ptr " rhs],
+                  let (targetReg, parenRest) = break (== '(') rest,
+                  '(' : afterOpen <- [parenRest],
+                  let argsPart = takeWhile (/= ')') afterOpen
+              ]
+            retRegs =
+              [ trimSpaces r
+                | l <- bodyLines,
+                  Just r <- [stripPrefix "ret ptr " (trimSpaces l)]
+              ]
+            matchesUniqueTailRet expectedTarget expectedArgs =
+              case tailCalls of
+                [(callRes, targetReg, args)] ->
+                  targetReg == expectedTarget && args == expectedArgs && retRegs == [callRes]
+                _ -> False
+         in if null bodyLines
+              then False
+              else
+                if totalArity == 1
+                  then
+                    let targetRegs = [lhs | (lhs, rhs) <- assigns, rhs == "load ptr, ptr %env, align 8"]
+                        noForceEnv = not (any (\(a, _) -> a == "%env") forcedCalls)
+                     in case (targetRegs, expectedOrder) of
+                          ([targetReg], []) ->
+                            noForceEnv
+                              && null forcedCalls
+                              && matchesUniqueTailRet targetReg ["ptr %arg"]
+                          ([targetReg], [0]) ->
+                            noForceEnv
+                              && case forcedCalls of
+                                [("%arg", forcedArg)] -> matchesUniqueTailRet targetReg ["ptr " ++ forcedArg]
+                                _ -> False
+                          _ -> False
+                  else
+                    case Map.lookup 0 slotLoads of
+                      Nothing -> False
+                      Just descReg ->
+                        let savedMaybes = [Map.lookup s slotLoads | s <- [1 .. totalArity - 1]]
+                            rawRegs = [r | Just r <- savedMaybes] ++ ["%arg"]
+                            allSlotsLoaded = length rawRegs == totalArity
+                            noForceSlot0 = not (any (\(a, _) -> a == descReg || a == "%env") forcedCalls)
+                            expectedForceInputs = [rawRegs !! idx | idx <- expectedOrder]
+                            exactForceOrder = map fst forcedCalls == expectedForceInputs
+                            targetLoadMatch =
+                              [ lhs
+                                | (lhs, rhs) <- assigns,
+                                  rhs == "load ptr, ptr " ++ descReg ++ ", align 8"
+                              ]
+                            expectedArgs =
+                              [ "ptr " ++ maybe r id (Map.lookup r forcedMap)
+                                | (idx, r) <- zip [0 ..] rawRegs,
+                                  let _ = idx
+                              ]
+                            forcedOnlyOrdered =
+                              all (\(a, _) -> a `elem` expectedForceInputs) forcedCalls
+                            descNeverPassed = not (("ptr " ++ descReg) `elem` expectedArgs)
+                         in allSlotsLoaded
+                              && noForceSlot0
+                              && exactForceOrder
+                              && forcedOnlyOrdered
+                              && descNeverPassed
+                              && case targetLoadMatch of
+                                [targetReg] -> matchesUniqueTailRet targetReg expectedArgs
+                                _ -> False
+      sumVars (x : xs) = foldl add (var x) (map var xs)
+      sumVars [] = intLit 0
+      seqChain [] body = body
+      seqChain (x : xs) body = prim T.PSeq [var x, seqChain xs body]
+      lams ids body = IR.mkLam [(name i, IR.RepPtr) | i <- ids] body
+      cs = M.fromList H.v_compareString [("Box", (17, 1)), ("Pair", (18, 2))]
+      ir term = case Codegen.generatePreparedProgram True S.empty cs M.empty term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_, chunks) -> pure (unlines (map H.unpack chunks))
+      perWorkerCurries output =
+        [ l
+          | l <- lines output,
+            "define private ptr @mlf.curry." `isPrefixOf` l,
+            not ("define private ptr @mlf.curry.step0." `isPrefixOf` l),
+            not ("define private ptr @mlf.curry.compact.step." `isPrefixOf` l),
+            not ("define private ptr @mlf.curry.env.step(" `isPrefixOf` l),
+            not ("define private ptr @mlf.curry.term." `isPrefixOf` l)
+        ]
+      multiTrampolines output =
+        [l | l <- lines output, "define private ptr @mlf.multi." `isPrefixOf` l]
+      curryDescLines output =
+        [l | l <- lines output, "@mlf.curry.desc." `isPrefixOf` l]
+      hasCallTo sym output =
+        any (\(_, body) -> any ((sym ++ "(") `isInfixOf`) body) (extractAllDefs output)
+
+  -- 1. width == 0, arity = 1, 2, 3, 4, 7, 9: per-definition trace of slot 0 -> target,
+  --    slot 1..k -> force (never forcing slot 0), final tail-call args, align 16 desc, 0 per-worker curry.
+  ir1Lazy <- ir (letE (name 7001) (lams [7101] (appE (IR.CCon "Box") (var 7101))) (var 7001))
+  ir1Strict <- ir (letE (name 7002) (lams [7102] (add (var 7102) (intLit 1))) (var 7002))
+  ir2 <- ir (letE (name 7003) (lams [7103, 7104] (add (var 7103) (var 7104))) (var 7003))
+  ir3 <- ir (letE (name 7004) (lams [7105, 7106, 7107] (sumVars [7105, 7106, 7107])) (var 7004))
+  ir4 <- ir (letE (name 7005) (lams [7108, 7109, 7110, 7111] (sumVars [7108, 7109, 7110, 7111])) (var 7005))
+  ir7 <- ir (letE (name 7006) (lams [7112 .. 7118] (sumVars [7112 .. 7118])) (var 7006))
+  ir9 <- ir (letE (name 7007) (lams [7120 .. 7128] (sumVars [7120 .. 7128])) (var 7007))
+  check "Step 3A-1a width=0 arity=1 lazy traces @mlf.curry.term.1.lazy (no force, slot 0 -> target) with align 16 desc" True
+    ( null (perWorkerCurries ir1Lazy)
+        && verifySharedCurryTerminal "@mlf.curry.term.1.lazy" 1 [] ir1Lazy
+        && any (\l -> "{ ptr @mlf.worker.7001, ptr @mlf.curry.term.1.lazy, i64 1 }, align 16" `isInfixOf` l) (curryDescLines ir1Lazy)
+    )
+  check "Step 3A-1a width=0 arity=1 strict traces @mlf.curry.term.1.0 (forces %arg, never %env)" True
+    ( null (perWorkerCurries ir1Strict)
+        && verifySharedCurryTerminal "@mlf.curry.term.1.0" 1 [0] ir1Strict
+    )
+  check "Step 3A-1a width=0 arity=2 traces @mlf.curry.term.2.0_1 (slot 0 -> target, slot 1 -> force, 0 per-worker curry)" True
+    ( null (perWorkerCurries ir2)
+        && "define private ptr @mlf.curry.step0.2(" `isInfixOf` ir2
+        && verifySharedCurryTerminal "@mlf.curry.term.2.0_1" 2 [0, 1] ir2
+        && "call ptr @mlf.closure.capture.2(" `isInfixOf` ir2
+    )
+  check "Step 3A-1a width=0 arity=3 traces @mlf.curry.term.3.0_1_2 + compact step.2 with 0 per-worker curry" True
+    ( null (perWorkerCurries ir3)
+        && "define private ptr @mlf.curry.step0.compact(" `isInfixOf` ir3
+        && "define private ptr @mlf.curry.compact.step.2(" `isInfixOf` ir3
+        && verifySharedCurryTerminal "@mlf.curry.term.3.0_1_2" 3 [0, 1, 2] ir3
+    )
+  check "Step 3A-1a width=0 arity=4 traces @mlf.curry.term.4.0_1_2_3 + compact step.3 with 0 per-worker curry" True
+    ( null (perWorkerCurries ir4)
+        && "define private ptr @mlf.curry.compact.step.3(" `isInfixOf` ir4
+        && verifySharedCurryTerminal "@mlf.curry.term.4.0_1_2_3" 4 [0, 1, 2, 3] ir4
+    )
+  check "Step 3A-1a width=0 arity=7 fits compactClosureWidth=7 with 0 @mlf_env_new calls, 0 env.step, and exact term.7 trace" True
+    ( null (perWorkerCurries ir7)
+        && "define private ptr @mlf.curry.compact.step.6(" `isInfixOf` ir7
+        && verifySharedCurryTerminal "@mlf.curry.term.7.0_1_2_3_4_5_6" 7 [0 .. 6] ir7
+        && not ("@mlf.curry.env.step" `isInfixOf` ir7)
+        && not (hasCallTo "@mlf_env_new" ir7)
+    )
+  check "Step 3A-1a width=0 arity=9 uses @mlf.curry.step0.env + env.step + exact term.9 trace with 0 per-worker curry" True
+    ( null (perWorkerCurries ir9)
+        && "define private ptr @mlf.curry.step0.env(" `isInfixOf` ir9
+        && "define private ptr @mlf.curry.env.step(" `isInfixOf` ir9
+        && verifySharedCurryTerminal "@mlf.curry.term.9.0_1_2_3_4_5_6_7_8" 9 [0 .. 8] ir9
+    )
+
+  -- 2. entryOrder preservation: forcing second parameter BEFORE first parameter (exact slot trace).
+  irRevOrder <-
+    ir
+      ( letE
+          (name 7008)
+          (lams [7130, 7131] (prim T.PSeq [var 7131, prim T.PSeq [var 7130, add (var 7130) (var 7131)]]))
+          (var 7008)
+      )
+  check "Step 3A-1a reverse entryOrder traces @mlf.curry.term.2.1_0 (forces %arg before slot 1, passes [slot1, %arg], never forces slot 0)" True
+    ( null (perWorkerCurries irRevOrder)
+        && verifySharedCurryTerminal "@mlf.curry.term.2.1_0" 2 [1, 0] irRevOrder
+    )
+
+  -- 3. width == 1 workerMultiDesc: all-lazy points directly to @mlf.worker (0 @mlf.multi.*); strict keeps @mlf.multi.*.
+  irCap1Lazy <-
+    ir
+      ( lams [7201]
+          ( letE
+              (name 7009)
+              (lams [7202, 7203] (appE (appE (IR.CCon "Pair") (var 7201)) (var 7202)))
+              (var 7009)
+          )
+      )
+  irCap1Strict <-
+    ir
+      ( lams [7210]
+          ( letE
+              (name 7010)
+              (lams [7211, 7212] (add (var 7210) (var 7211)))
+              (var 7010)
+          )
+      )
+  check "Step 3A-1a width=1 all-lazy workerMultiDesc links @mlf.worker directly with 0 @mlf.multi.*" True
+    ( null (multiTrampolines irCap1Lazy)
+        && "private unnamed_addr constant { i64, ptr } { i64 2, ptr @mlf.worker.7009 }" `isInfixOf` irCap1Lazy
+    )
+  check "Step 3A-1a width=1 strict workerMultiDesc retains @mlf.multi.* with musttail" True
+    ( length (multiTrampolines irCap1Strict) == 1
+        && "musttail call ptr @mlf.worker.7010(" `isInfixOf` irCap1Strict
+    )
+
+  -- 4. Negative controls: numericKernel and workerPadding > 0 (bound to exact function 7012).
+  let kernelLoop =
+        letRecE
+          [ ( name 7011,
+              lams [7220, 7221]
+                ( prim T.PIfThenElse
+                    [ prim T.PEqInt [var 7220, intLit 0],
+                      prim T.PIOReturn [var 7221],
+                      appsE (var 7011) [prim T.PSubInt [var 7220, intLit 1], add (var 7221) (var 7220)]
+                    ]
+                )
+            )
+          ]
+          (var 7011)
+  irKernel <- ir kernelLoop
+  check "Step 3A-1a numericKernel negative control keeps ordinary per-worker wrapper" True
+    ("@mlf.numeric." `isInfixOf` irKernel && not (null (perWorkerCurries irKernel)) && not ("@mlf.curry.desc." `isInfixOf` irKernel))
+  let paddedScc =
+        letRecE
+          [ ( name 7012,
+              lams [7230]
+                ( prim T.PIfThenElse
+                    [ prim T.PEqInt [var 7230, intLit 0],
+                      intLit 1,
+                      appsE (var 7013) [prim T.PSubInt [var 7230, intLit 1], intLit 2, intLit 3]
+                    ]
+                )
+            ),
+            ( name 7013,
+              lams [7231, 7232, 7233]
+                ( prim T.PIfThenElse
+                    [ prim T.PEqInt [var 7231, intLit 0],
+                      add (var 7232) (var 7233),
+                      appE (var 7012) (prim T.PSubInt [var 7231, intLit 1])
+                    ]
+                )
+            )
+          ]
+          (appE (appE (IR.CCon "Pair") (var 7012)) (var 7013))
+  irPadded <- ir paddedScc
+  let padded7012Wrappers =
+        [ (h, body)
+          | (h, body) <- extractAllDefs irPadded,
+            "define private ptr @mlf.curry." `isPrefixOf` h,
+            not ("define private ptr @mlf.curry.term." `isPrefixOf` h),
+            any (\l -> "call ptr @mlf.worker.7012(" `isInfixOf` l && "ptr null, ptr null)" `isInfixOf` l) body
+        ]
+      descMentions7012 = any ("@mlf.worker.7012" `isInfixOf`) (curryDescLines irPadded)
+  check "Step 3A-1a workerPadding > 0 negative control binds padded null args and per-worker wrapper to exact worker 7012" True
+    (length padded7012Wrappers == 1 && not descMentions7012)
+
+  -- 5. Regression (a): same-shape different-target interleaving shares one dispatcher via distinct descriptors.
+  irInterleave <-
+    ir
+      ( letE
+          (name 7020)
+          (lams [7301, 7302, 7303] (add (add (var 7301) (var 7302)) (var 7303)))
+          ( letE
+              (name 7021)
+              (lams [7304, 7305, 7306] (prim T.PSubInt [prim T.PSubInt [var 7304, var 7305], var 7306]))
+              (appE (appE (IR.CCon "Pair") (var 7020)) (var 7021))
+          )
+      )
+  let interleaveDescs = curryDescLines irInterleave
+      descFor target = [takeWhile (/= ' ') l | l <- interleaveDescs, ("{ ptr " ++ target ++ ", ptr @mlf.curry.term.3.0_1_2, i64 3 }, align 16") `isInfixOf` l]
+      desc7020 = descFor "@mlf.worker.7020"
+      desc7021 = descFor "@mlf.worker.7021"
+      countDefs prefix output = length [h | (h, _) <- extractAllDefs output, prefix `isPrefixOf` h]
+      closureConstFor descSym output =
+        [ takeWhile (/= ' ') l
+          | l <- lines output,
+            "@mlf.closure.const." `isPrefixOf` l,
+            ("ptr @mlf.curry.step0.compact, ptr " ++ descSym ++ ",") `isInfixOf` l
+        ]
+      cc7020 = if length desc7020 == 1 then closureConstFor (head desc7020) irInterleave else []
+      cc7021 = if length desc7021 == 1 then closureConstFor (head desc7021) irInterleave else []
+      pairBindsOrdered leftCC rightCC output =
+        let leftRef = "ptr getelementptr inbounds (i8, ptr " ++ leftCC ++ ", i64 8)"
+            rightRef = "ptr getelementptr inbounds (i8, ptr " ++ rightCC ++ ", i64 8)"
+            staticPair = "{ i64 1180172, " ++ leftRef ++ ", " ++ rightRef ++ ", i64 0 }"
+            dynPair = "call ptr @mlf.construct.2(i64 18, " ++ leftRef ++ ", " ++ rightRef ++ ")"
+         in staticPair `isInfixOf` output || dynPair `isInfixOf` output
+  check "Step 3A-1a same-shape different-target workers share one dispatcher with Pair left=7020 and right=7021 bound to distinct descriptors" True
+    ( null (perWorkerCurries irInterleave)
+        && length desc7020 == 1
+        && length desc7021 == 1
+        && desc7020 /= desc7021
+        && length cc7020 == 1
+        && length cc7021 == 1
+        && cc7020 /= cc7021
+        && pairBindsOrdered (head cc7020) (head cc7021) irInterleave
+        && not (pairBindsOrdered (head cc7021) (head cc7020) irInterleave)
+        && countDefs "define private ptr @mlf.curry.step0.compact(" irInterleave == 1
+        && countDefs "define private ptr @mlf.curry.compact.step.2(" irInterleave == 1
+        && countDefs "define private ptr @mlf.curry.term.3.0_1_2(" irInterleave == 1
+        && verifySharedCurryTerminal "@mlf.curry.term.3.0_1_2" 3 [0, 1, 2] irInterleave
+    )
+
+  -- 6. Regression (b): boundary total width T=7 (compact) vs T=8 (env) + width >= 16 zero dead desc/term.
+  let bindCaps srcId ids inner =
+        foldr (\i acc -> letE (name i) (appE (var srcId) (intLit i)) acc) inner ids
+  irCapT7 <-
+    ir
+      ( lams [7497]
+          ( bindCaps 7497 [7401, 7402, 7403]
+              ( letE
+                  (name 7022)
+                  (lams [7404, 7405, 7406, 7407] (sumVars [7401 .. 7407]))
+                  (var 7022)
+              )
+          )
+      )
+  irCapT8 <-
+    ir
+      ( lams [7498]
+          ( bindCaps 7498 [7411, 7412, 7413]
+              ( letE
+                  (name 7023)
+                  (lams [7414, 7415, 7416, 7417, 7418] (sumVars [7411 .. 7418]))
+                  (var 7023)
+              )
+          )
+      )
+  irWidth16 <-
+    ir
+      ( lams [7499]
+          ( bindCaps 7499 [7501 .. 7516]
+              ( letE
+                  (name 7024)
+                  (lams [7520, 7521] (sumVars ([7501 .. 7516] ++ [7520, 7521])))
+                  (var 7024)
+              )
+          )
+      )
+  check "Step 3A-1a captured T=7 (width=3, arity=4) stays compact with 0 @mlf_env_new calls and exact term.7 trace" True
+    ( null (perWorkerCurries irCapT7)
+        && "call ptr @mlf.closure.capture.4(" `isInfixOf` irCapT7
+        && "define private ptr @mlf.curry.compact.step.4(" `isInfixOf` irCapT7
+        && "define private ptr @mlf.curry.compact.step.6(" `isInfixOf` irCapT7
+        && verifySharedCurryTerminal "@mlf.curry.term.7.0_1_2_3_4_5_6" 7 [0 .. 6] irCapT7
+        && not (hasCallTo "@mlf_env_new" irCapT7)
+        && not ("@mlf.curry.env.step" `isInfixOf` irCapT7)
+    )
+  check "Step 3A-1a captured T=8 (width=3, arity=5) uses independent env path with exact term.8 trace" True
+    ( null (perWorkerCurries irCapT8)
+        && "call ptr @mlf_env_new(i64 4)" `isInfixOf` irCapT8
+        && "define private ptr @mlf.curry.env.step(" `isInfixOf` irCapT8
+        && verifySharedCurryTerminal "@mlf.curry.term.8.0_1_2_3_4_5_6_7" 8 [0 .. 7] irCapT8
+        && not ("define private ptr @mlf.curry.compact.step." `isInfixOf` irCapT8)
+    )
+  check "Step 3A-1a width=16 negative control falls back to per-worker wrapper with 0 dead desc and 0 dead term" True
+    ( not (null (perWorkerCurries irWidth16))
+        && null (curryDescLines irWidth16)
+        && not ("@mlf.curry.term." `isInfixOf` irWidth16)
+    )
+
+  -- 7. Regression (c): interleaved capture/param first-error order + wide forward & reverse strict order (IntMap lookup).
+  irCapInterleave <-
+    ir
+      ( lams [7601, 7602]
+          ( letE
+              (name 7025)
+              (lams [7603, 7604] (seqChain [7604, 7602, 7603, 7601] (sumVars [7601, 7602, 7603, 7604])))
+              (var 7025)
+          )
+      )
+  irWideFwd <-
+    ir
+      ( letE
+          (name 7026)
+          (lams [7610 .. 7619] (seqChain [7610 .. 7619] (sumVars [7610 .. 7619])))
+          (var 7026)
+      )
+  irWideRev <-
+    ir
+      ( letE
+          (name 7027)
+          (lams [7620 .. 7629] (seqChain (reverse [7620 .. 7629]) (sumVars [7620 .. 7629])))
+          (var 7027)
+      )
+  check "Step 3A-1a capture/param interleaved order traces @mlf.curry.term.4.3_1_2_0 (exact force sequence, never forces slot 0)" True
+    ( verifySharedCurryTerminal "@mlf.curry.term.4.3_1_2_0" 4 [3, 1, 2, 0] irCapInterleave
+    )
+  check "Step 3A-1a wide arity=10 forward strict order traces @mlf.curry.term.10.0_1_2_3_4_5_6_7_8_9" True
+    ( null (perWorkerCurries irWideFwd)
+        && verifySharedCurryTerminal "@mlf.curry.term.10.0_1_2_3_4_5_6_7_8_9" 10 [0 .. 9] irWideFwd
+    )
+  check "Step 3A-1a wide arity=10 reverse strict order traces @mlf.curry.term.10.9_8_7_6_5_4_3_2_1_0 (IntMap preserves entryOrder)" True
+    ( null (perWorkerCurries irWideRev)
+        && verifySharedCurryTerminal "@mlf.curry.term.10.9_8_7_6_5_4_3_2_1_0" 10 (reverse [0 .. 9]) irWideRev
+    )
+
+  -- 8. Regression (d): PAP reuse (same partial application saturated twice with all remaining args on compact & env paths).
+  let opaqueApply fn arg = appE (appE (var 7700) fn) arg
+      opaqueApplyAll = foldl opaqueApply
+  irPapReuse <-
+    ir
+      ( lams [7700]
+          ( letE
+              (name 7028)
+              (lams [7701, 7702, 7703, 7704] (sumVars [7701, 7702, 7703, 7704]))
+              ( letE
+                  (name 7029)
+                  (lams [7711 .. 7718] (sumVars [7711 .. 7718]))
+                  ( letE
+                      (name 7730)
+                      (opaqueApplyAll (var 7028) [intLit 10, intLit 20])
+                      ( letE
+                          (name 7731)
+                          (opaqueApplyAll (var 7029) [intLit 100, intLit 200, intLit 300])
+                          ( appE
+                              ( appE (IR.CCon "Pair")
+                                  ( appE
+                                      (appE (IR.CCon "Pair") (opaqueApplyAll (var 7730) [intLit 1, intLit 2]))
+                                      (opaqueApplyAll (var 7730) [intLit 3, intLit 4])
+                                  )
+                              )
+                              ( appE
+                                  (appE (IR.CCon "Pair") (opaqueApplyAll (var 7731) [intLit 1, intLit 2, intLit 3, intLit 4, intLit 5]))
+                                  (opaqueApplyAll (var 7731) [intLit 6, intLit 7, intLit 8, intLit 9, intLit 10])
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  check "Step 3A-1a PAP reuse emits shared compact term.4 and env term.8 with 0 per-worker curry" True
+    ( null (perWorkerCurries irPapReuse)
+        && "define private ptr @mlf.curry.step0.compact(" `isInfixOf` irPapReuse
+        && "define private ptr @mlf.curry.step0.env(" `isInfixOf` irPapReuse
+        && verifySharedCurryTerminal "@mlf.curry.term.4.0_1_2_3" 4 [0 .. 3] irPapReuse
+        && verifySharedCurryTerminal "@mlf.curry.term.8.0_1_2_3_4_5_6_7" 8 [0 .. 7] irPapReuse
+    )
+
+  -- 9. Cache key bump -P2A-1-STEP3A1A-1 verification.
+  case Checked.check (T.XIntTerm 42) of
+    T.Left err -> fail ("Step 3A-1a check failed: " ++ H.unpack err)
+    T.Right checked -> do
+      case (LLVM.checkedInputKey False checked, LLVM.crateInputKey False checked, LLVM.prepareChecked False checked) of
+        (T.Right ck, T.Right crk, T.Right prep) -> do
+          check "Step 3A-1a checkedInputKey carries -P2A-1-STEP3A1A-1" True ("-P2A-1-STEP3A1A-1" `isInfixOf` H.unpack ck)
+          check "Step 3A-1a crateInputKey carries -P2A-1-STEP3A1A-1" True ("-P2A-1-STEP3A1A-1" `isInfixOf` H.unpack crk)
+          check "Step 3A-1a preparedKey carries -P2A-1-STEP3A1A-1" True ("-P2A-1-STEP3A1A-1" `isInfixOf` H.unpack (LLVM.preparedKey prep))
+        _ -> fail "Step 3A-1a cache key check failed"
+
 run :: IO ()
-run = p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

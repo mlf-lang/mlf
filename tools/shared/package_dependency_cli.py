@@ -14,6 +14,7 @@ from source_root_cli import UNIFIED_SOURCE
 LLVM_SYM_END = r'(?![-A-Za-z$._0-9])'
 PROMOTED_WORKER_SYM = r'@mlf_crate_[0-9a-f]+_w_\d+'
 LLVM_FUNC_REF_RE = re.compile(rf'(?:@mlf\.[a-z]+\.\d+|{PROMOTED_WORKER_SYM}){LLVM_SYM_END}')
+CURRY_DESC_REF_RE = re.compile(r'@mlf\.curry\.desc\.[^\s,)\]}"]+')
 
 
 def find_worker_defs(llvm_text, *, allow_result=False):
@@ -50,7 +51,7 @@ def check_worker_regex_controls():
     promoted = lambda n: f'@mlf_crate_{ident}_w_{n}'
     worker = lambda n: f'@mlf.worker.{n}'
 
-    def mk_fn(name, dst, private, must=True, inner_joinrec=False, local_joinrec=False, dso_local=False):
+    def mk_fn(name, dst, private, must=True, inner_joinrec=False, local_joinrec=False, dso_local=False, mixed_self=False):
         linkage = 'private ' if private else ('dso_local ' if dso_local else '')
         if local_joinrec:
             body = (
@@ -75,6 +76,8 @@ def check_worker_regex_controls():
                 '  br i1 %kc, label %after_inner, label %joinrec.510\n'
                 'after_inner:\n'
             )
+        if mixed_self and dst:
+            prefix += f'  %bad = call ptr {dst}(ptr %p)\n'
         transfer = (f'  %v = {"musttail " if must else ""}call ptr {dst}(ptr %p)\n  ret ptr %v\n'
                     if dst else '  ret ptr %p\n')
         return f'define {linkage}ptr {name}(ptr %p) {{\nentry:\n  call void @llvm.sideeffect()\n{prefix}{transfer}}}\n'
@@ -112,13 +115,46 @@ def check_worker_regex_controls():
     contract = {'identity': ident, 'exports': [{'slot': i, 'key': f'{len(s)}z3az{s}5z3azvalue'} for i, s in enumerate(names)]}
 
     def mk_graph(suffix='', lost=False, mut=True, hide_promoted=False,
-                 inner_joinrec_idx=None, lost_non_musttail_idx=None, local_joinrec_idx=None):
+                 inner_joinrec_idx=None, lost_non_musttail_idx=None, local_joinrec_idx=None,
+                 shared_curry=False, extra_unused_desc_on_idx=None,
+                 extra_unused_const_on_idx=None, mixed_self_idx=None, desc_suffix=''):
         ir = ('declare ptr @mlf.construct.2(i64,ptr,ptr)\n'
               'declare ptr @mlf_closure(ptr,ptr)\n'
-              'declare void @llvm.sideeffect()\n'
-              'define private ptr @mlf.code.0(ptr %x, ptr %y) {\nentry:\n')
+              'declare ptr @mlf_env_new(i64)\n'
+              'declare void @llvm.sideeffect()\n')
+        if shared_curry:
+            for i in range(9):
+                s = promoted(i)
+                target = s + (suffix if i == 0 else '')
+                ir += (f'@mlf.curry.desc.{i} = private unnamed_addr constant {{ ptr, ptr, i64 }} '
+                       f'{{ ptr {target}, ptr @mlf.curry.term.2.0_1, i64 2 }}, align 16\n')
+                if desc_suffix and i == 0:
+                    bad_sym = worker(11)
+                    ir += (f'@mlf.curry.desc.{i}{desc_suffix} = private unnamed_addr constant {{ ptr, ptr, i64 }} '
+                           f'{{ ptr {bad_sym}, ptr @mlf.curry.term.2.0_1, i64 2 }}, align 16\n')
+                if i < 6:
+                    dname = f'@mlf.curry.desc.{i}{desc_suffix if i == 0 else ""}'
+                    ir += (f'@mlf.closure.const.{i} = private local_unnamed_addr constant {{ i32, i32, ptr, ptr, ptr }} '
+                           f'{{ i32 41, i32 0, ptr @mlf.curry.step0.2, ptr {dname}, ptr @mlf.multi.desc.{i} }}, align 16\n')
+            if extra_unused_desc_on_idx is not None or extra_unused_const_on_idx is not None:
+                ir += (f'@mlf.curry.desc.10 = private unnamed_addr constant {{ ptr, ptr, i64 }} '
+                       f'{{ ptr {worker(10)}, ptr @mlf.curry.term.2.0_1, i64 2 }}, align 16\n')
+            if extra_unused_const_on_idx is not None:
+                ir += ('@mlf.closure.const.10 = private local_unnamed_addr constant { i32, i32, ptr, ptr, ptr } '
+                       '{ i32 41, i32 0, ptr @mlf.curry.step0.2, ptr @mlf.curry.desc.10, ptr @mlf.multi.desc.10 }, align 16\n')
+        ir += 'define private ptr @mlf.code.0(ptr %x, ptr %y) {\nentry:\n'
         for i in range(9):
-            ir += f'  %l{i} = call ptr @mlf_closure(ptr @mlf.curry.{i}, ptr null)\n'
+            if shared_curry and i < 6:
+                ir += f'  %l{i} = bitcast ptr getelementptr inbounds (i8, ptr @mlf.closure.const.{i}, i64 8) to ptr\n'
+            elif shared_curry and i == 6:
+                ir += f'  %l{i} = call ptr @mlf.closure.capture.2(ptr @mlf.curry.term.2.0_1, ptr @mlf.curry.desc.{i}, ptr %x)\n'
+            elif shared_curry and i == 7:
+                ir += (f'  %e{i} = call ptr @mlf_env_new(i64 2)\n'
+                       f'  %ep{i} = getelementptr i8, ptr %e{i}, i64 8\n'
+                       f'  store ptr @mlf.curry.desc.{i}, ptr %ep{i}, align 8\n'
+                       f'  %l{i} = call ptr @mlf_closure(ptr @mlf.curry.env.step, ptr %e{i})\n')
+            else:
+                ir += f'  %l{i} = call ptr @mlf_closure(ptr @mlf.curry.{i}, ptr null)\n'
         last = '%l8'
         for i in range(7, -1, -1):
             ir += f'  %p{i} = call ptr @mlf.construct.2(i64 4, ptr %l{i}, ptr {last})\n'
@@ -127,34 +163,87 @@ def check_worker_regex_controls():
         for i in range(9):
             s = promoted(i)
             target = s + (suffix if i == 0 else '')
-            ir += f'define private ptr @mlf.curry.{i}(ptr %env, ptr %x) {{\nentry:\n  %v = call ptr {target}(ptr %x)\n  ret ptr %v\n}}\n'
+            if shared_curry and i == 8:
+                ir += (f'define private ptr @mlf.curry.{i}(ptr %env, ptr %x) {{\nentry:\n'
+                       f'  %v = tail call ptr @mlf.closure.capture.3(ptr @mlf.curry.term.3.0_1_2, ptr @mlf.curry.desc.{i}, ptr %env, ptr %x)\n'
+                       f'  ret ptr %v\n}}\n')
+            elif not shared_curry:
+                ir += f'define private ptr @mlf.curry.{i}(ptr %env, ptr %x) {{\nentry:\n  %v = call ptr {target}(ptr %x)\n  ret ptr %v\n}}\n'
             dst = None if lost and i == 0 else (worker(9) if i == 8 else s)
             must = i != lost_non_musttail_idx
-            ir += mk_fn(s, dst, hide_promoted and i == 0, must=must,
-                        inner_joinrec=(i == inner_joinrec_idx),
-                        local_joinrec=(i == local_joinrec_idx))
+            fn_ir = mk_fn(s, dst, hide_promoted and i == 0, must=must,
+                          inner_joinrec=(i == inner_joinrec_idx),
+                          local_joinrec=(i == local_joinrec_idx),
+                          mixed_self=(i == mixed_self_idx))
+            if extra_unused_desc_on_idx == i:
+                fn_ir = fn_ir.replace(
+                    '  call void @llvm.sideeffect()\n',
+                    '  call void @llvm.sideeffect()\n'
+                    '  %unused = call ptr @mlf.closure.capture.2(ptr @mlf.curry.term.2.0_1, ptr @mlf.curry.desc.10, ptr %p)\n',
+                    1,
+                )
+            if extra_unused_const_on_idx == i:
+                fn_ir = fn_ir.replace(
+                    '  call void @llvm.sideeffect()\n',
+                    '  call void @llvm.sideeffect()\n'
+                    '  %unused = call ptr @mlf.construct.2(i64 4, ptr getelementptr inbounds (i8, ptr @mlf.closure.const.10, i64 8), ptr %p)\n',
+                    1,
+                )
+            ir += fn_ir
             if target != s:
                 ir += mk_fn(target, None, True)
+        if shared_curry and (extra_unused_desc_on_idx is not None or extra_unused_const_on_idx is not None):
+            ir += mk_fn(worker(10), worker(10), True, must=True)
+        if shared_curry and desc_suffix:
+            ir += mk_fn(worker(11), None, True, must=False)
         ir += mk_fn(worker(9), promoted(8) if mut else None, True)
         return ir
 
-    verify_named_hotspot_workers(contract, mk_graph())
-    verify_named_hotspot_workers(contract, mk_graph(local_joinrec_idx=3))
-    for desc, kwargs in (
-        ('lost self tail', {'lost': True}),
-        ('lost self tail with unrelated inner joinrec on top-level worker', {'lost': True, 'inner_joinrec_idx': 0}),
-        ('non-musttail self call with unrelated inner joinrec on local-loop worker', {'lost_non_musttail_idx': 3, 'inner_joinrec_idx': 3}),
-        ('lost mutual cycle', {'mut': False}),
-        ('hidden private promoted export', {'hide_promoted': True}),
-        ('suffix .other must not alias _w_0', {'suffix': '.other'}),
-        ('suffix .resume must not alias _w_0', {'suffix': '.resume'}),
-        ('suffix .application.resume must not alias _w_0', {'suffix': '.application.resume'}),
-    ):
+    positive_controls = (
+        ('legacy baseline', {}),
+        ('legacy local joinrec', {'local_joinrec_idx': 3}),
+        ('shared curry baseline', {'shared_curry': True}),
+        ('shared curry local joinrec', {'shared_curry': True, 'local_joinrec_idx': 3}),
+    )
+    for _, kwargs in positive_controls:
+        verify_named_hotspot_workers(contract, mk_graph(**kwargs))
+    negative_controls = (
+        ('lost self tail', {'lost': True}, None),
+        ('lost self tail with unrelated inner joinrec on top-level worker', {'lost': True, 'inner_joinrec_idx': 0}, None),
+        ('non-musttail self call with unrelated inner joinrec on local-loop worker', {'lost_non_musttail_idx': 3, 'inner_joinrec_idx': 3}, None),
+        ('lost mutual cycle', {'mut': False}, None),
+        ('hidden private promoted export', {'hide_promoted': True}, None),
+        ('suffix .other must not alias _w_0', {'suffix': '.other'}, None),
+        ('suffix .resume must not alias _w_0', {'suffix': '.resume'}, None),
+        ('suffix .application.resume must not alias _w_0', {'suffix': '.application.resume'}, None),
+        ('shared curry desc lost self tail', {'shared_curry': True, 'lost': True}, 'scanOr'),
+        ('shared curry desc non-musttail with unrelated inner joinrec', {'shared_curry': True, 'lost_non_musttail_idx': 3, 'inner_joinrec_idx': 3}, 'bindLoop'),
+        ('shared curry desc lost mutual cycle', {'shared_curry': True, 'mut': False}, 'doMutLoop'),
+        ('shared curry desc hidden private promoted export', {'shared_curry': True, 'hide_promoted': True}, 'scanOr'),
+        ('shared curry desc suffix .other must not alias _w_0', {'shared_curry': True, 'suffix': '.other'}, 'scanOr'),
+        ('shared curry desc suffix .resume must not alias _w_0', {'shared_curry': True, 'suffix': '.resume'}, 'scanOr'),
+        ('shared curry unused captured desc inside broken non-musttail worker must not vouch for _w_0',
+         {'shared_curry': True, 'lost_non_musttail_idx': 0, 'extra_unused_desc_on_idx': 0}, 'scanOr'),
+        ('shared curry unused captured desc inside lost-tail worker must not vouch for _w_0',
+         {'shared_curry': True, 'lost': True, 'extra_unused_desc_on_idx': 0}, 'scanOr'),
+        ('shared curry unused static closure.const inside broken non-musttail worker must not vouch for _w_0',
+         {'shared_curry': True, 'lost_non_musttail_idx': 0, 'extra_unused_const_on_idx': 0}, 'scanOr'),
+        ('shared curry unused static closure.const inside lost-tail worker must not vouch for _w_0',
+         {'shared_curry': True, 'lost': True, 'extra_unused_const_on_idx': 0}, 'scanOr'),
+        ('shared curry mixed musttail and non-musttail self call inside _w_0 must fail',
+         {'shared_curry': True, 'mixed_self_idx': 0}, 'scanOr'),
+        ('shared curry desc.0.resume must not truncate to desc.0',
+         {'shared_curry': True, 'desc_suffix': '.resume'}, 'scanOr'),
+    )
+    for desc, kwargs, expected_token in negative_controls:
         try:
             verify_named_hotspot_workers(contract, mk_graph(**kwargs))
-        except ValueError:
+        except ValueError as err:
+            if expected_token and expected_token not in str(err):
+                raise ValueError(f'negative control {desc!r} failed for unexpected reason: {err}') from err
             continue
         raise ValueError(f'verify_named_hotspot_workers failed to reject negative control: {desc}')
+    return {'positive': len(positive_controls), 'negative': len(negative_controls)}
 
 
 def check_package_dependencies(runner, tools, root, clang):
@@ -669,10 +758,21 @@ def verify_named_hotspot_workers(contract, llvm_text):
         m.group(1): m.group(2)
         for m in re.finditer(r'(@mlf\.curry\.layout\.\d+) = [^\n]*ptr (@mlf\.[a-z]+\.\d+)', llvm_text)
     }
-    const_closures = {
+    curry_descs = {
         m.group(1): m.group(2)
-        for m in re.finditer(r'(@mlf\.closure\.const\.\d+) = [^\n]*ptr (@mlf\.[a-z]+\.\d+)', llvm_text)
+        for m in re.finditer(
+            rf'^(@mlf\.curry\.desc\.\d+) = [^\n]*\{{ ptr (@mlf\.[a-z]+\.\d+|{PROMOTED_WORKER_SYM}), ptr ',
+            llvm_text, re.MULTILINE)
     }
+    const_closures = {}
+    for m_cc in re.finditer(r'^(@mlf\.closure\.const\.\d+) = [^\n]+$', llvm_text, re.MULTILINE):
+        cname, cline = m_cc.group(1), m_cc.group(0)
+        targets = set(LLVM_FUNC_REF_RE.findall(cline))
+        for dref in CURRY_DESC_REF_RE.findall(cline):
+            if dref in curry_descs:
+                targets.add(curry_descs[dref])
+        if targets:
+            const_closures[cname] = targets
     const_pairs = {}
     const_ctor_refs = {}
     for m_cp in re.finditer(
@@ -699,7 +799,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
                 continue
             seen_c.add(sym)
             if sym in const_closures:
-                out.add(const_closures[sym])
+                out.update(const_closures[sym])
             for nxt in const_ctor_refs.get(sym, ()):
                 if nxt not in seen_c:
                     stk.append(nxt)
@@ -721,13 +821,17 @@ def verify_named_hotspot_workers(contract, llvm_text):
         if layout_m:
             cur = layouts[layout_m.group(0)]
             continue
+        desc_refs = CURRY_DESC_REF_RE.findall(body)
+        if len(desc_refs) == 1 and desc_refs[0] in curry_descs and not has_pair_builder(body):
+            cur = curry_descs[desc_refs[0]]
+            continue
         closures = re.findall(r'call ptr @(?:mlf_closure(?:_multi)?|mlf\.closure\.(?:inline|multi\.inline|capture\.\d+))\(ptr (@mlf\.[a-z]+\.\d+)', body)
         if len(closures) == 1 and not has_pair_builder(body):
             cur = closures[0]
             continue
         ret_const = re.findall(r'ret ptr (?:getelementptr inbounds \(i8, ptr )?(@mlf\.closure\.const\.\d+)', body)
-        if len(ret_const) == 1 and ret_const[0] in const_closures and not has_pair_builder(body):
-            cur = const_closures[ret_const[0]]
+        if len(ret_const) == 1 and len(const_closures.get(ret_const[0], ())) == 1 and not has_pair_builder(body):
+            cur = next(iter(const_closures[ret_const[0]]))
             continue
         tails = re.findall(r'tail call ptr (@mlf\.[a-z]+\.\d+)\(', body)
         if len(tails) == 1 and not has_pair_builder(body):
@@ -759,7 +863,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
         if m_gep:
             ssa_deps[m_gep.group(1)] = {m_gep.group(2)}
             continue
-        m_store = re.match(r'^store ptr (%\S+|getelementptr inbounds \(i8, ptr @mlf\.(?:closure|ctor)\.const\.\d+, i64 8\)), ptr (%\S+),', s)
+        m_store = re.match(r'^store ptr (%\S+|@mlf\.curry\.desc\.[^\s,)\]}"]+|getelementptr inbounds \(i8, ptr @mlf\.(?:closure|ctor)\.const\.\d+, i64 8\)), ptr (%\S+),', s)
         if m_store:
             val, ptr = m_store.group(1), m_store.group(2)
             mc = re.search(r'@mlf\.(?:closure|ctor)\.const\.\d+', val)
@@ -775,9 +879,12 @@ def verify_named_hotspot_workers(contract, llvm_text):
             for lref in re.findall(r'@mlf\.curry\.layout\.\d+', rhs):
                 if lref in layouts:
                     ssa_funcs[lhs].add(layouts[lref])
+            for dref in CURRY_DESC_REF_RE.findall(rhs):
+                if dref in curry_descs:
+                    ssa_funcs[lhs].add(curry_descs[dref])
             for cref in re.findall(r'@mlf\.closure\.const\.\d+', rhs):
                 if cref in const_closures:
-                    ssa_funcs[lhs].add(const_closures[cref])
+                    ssa_funcs[lhs].update(const_closures[cref])
             for kref in re.findall(r'@mlf\.ctor\.const\.\d+', rhs):
                 ssa_funcs[lhs].update(expand_const_ctor_fns(kref))
             ssa_deps[lhs] = set(re.findall(r'%[A-Za-z0-9_.]+', rhs))
@@ -804,22 +911,39 @@ def verify_named_hotspot_workers(contract, llvm_text):
     if len(leaves) != len(exports):
         raise ValueError(f'export tree leaf count {len(leaves)} != contract exports {len(exports)}')
 
+    def is_worker_fn(sym):
+        return (sym.startswith('@mlf.worker.') or sym.startswith('@mlf.result.')
+                or bool(re.fullmatch(PROMOTED_WORKER_SYM, sym)))
+
+    worker_direct_call_re = re.compile(
+        rf'(?:musttail |tail )?call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) (@mlf\.[a-z]+\.\d+|{PROMOTED_WORKER_SYM})\('
+    )
+
     # Build static call/closure/thunk reference graph across all LLVM functions.
+    # For already-reached workers, follow ONLY direct call instructions; never
+    # turn closure/constructor/descriptor/layout constants or bare function
+    # addresses inside a worker into execution-reachable edges.
     fn_edges = {}
     for fn, body in defs.items():
-        refs = set(LLVM_FUNC_REF_RE.findall(body))
-        for lref in re.findall(r'@mlf\.curry\.layout\.\d+', body):
-            if lref in layouts:
-                refs.add(layouts[lref])
-        for cref in re.findall(r'@mlf\.closure\.const\.\d+', body):
-            if cref in const_closures:
-                refs.add(const_closures[cref])
-        for kref in re.findall(r'@mlf\.ctor\.const\.\d+', body):
-            refs.update(expand_const_ctor_fns(kref))
+        if is_worker_fn(fn):
+            refs = set(worker_direct_call_re.findall(body))
+        else:
+            refs = set(LLVM_FUNC_REF_RE.findall(body))
+            for lref in re.findall(r'@mlf\.curry\.layout\.\d+', body):
+                if lref in layouts:
+                    refs.add(layouts[lref])
+            for dref in CURRY_DESC_REF_RE.findall(body):
+                if dref in curry_descs:
+                    refs.add(curry_descs[dref])
+            for cref in re.findall(r'@mlf\.closure\.const\.\d+', body):
+                if cref in const_closures:
+                    refs.update(const_closures[cref])
+            for kref in re.findall(r'@mlf\.ctor\.const\.\d+', body):
+                refs.update(expand_const_ctor_fns(kref))
         refs.discard(fn)
         fn_edges[fn] = refs
 
-    def reachable_workers_for_export(name):
+    def reachable_workers_for_export(name, *, direct_entry_only=False):
         token = f'{len(name)}z3az{name}5z3azvalue'
         matches = [row['slot'] for row in exports if token in row['key']]
         if len(matches) != 1:
@@ -834,7 +958,9 @@ def verify_named_hotspot_workers(contract, llvm_text):
                 continue
             seen_ssa.add(reg)
             if reg in const_closures:
-                seed_fns.add(const_closures[reg])
+                seed_fns.update(const_closures[reg])
+            if reg in curry_descs:
+                seed_fns.add(curry_descs[reg])
             if reg in const_ctor_refs:
                 seed_fns.update(expand_const_ctor_fns(reg))
             seed_fns.update(ssa_funcs.get(reg, ()))
@@ -851,21 +977,25 @@ def verify_named_hotspot_workers(contract, llvm_text):
             if fn in seen_fns or fn not in defs:
                 continue
             seen_fns.add(fn)
+            if direct_entry_only and is_worker_fn(fn):
+                continue
             for nxt in fn_edges.get(fn, ()):
                 if nxt not in seen_fns:
                     fstack.append(nxt)
-        return {fn for fn in seen_fns
-                if fn.startswith('@mlf.worker.') or fn.startswith('@mlf.result.')
-                or bool(re.fullmatch(PROMOTED_WORKER_SYM, fn))}
+        return {fn for fn in seen_fns if is_worker_fn(fn)}
+
+    def has_non_musttail_self_call(w):
+        return bool(re.search(rf'(?<!musttail )call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[w]))
 
     def has_self_musttail(w):
-        return bool(re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[w]))
+        return (not has_non_musttail_self_call(w)) and bool(
+            re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[w]))
 
     def has_self_joinrec_loop(w):
         body = defs[w]
         # A recursive worker that makes a non-musttail self call has lost its own tail call
         # and must not be excused by an unrelated inner joinrec countdown loop.
-        if re.search(rf'(?<!musttail )call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', body):
+        if has_non_musttail_self_call(w):
             return False
         blocks = {}
         succs = {}
@@ -922,8 +1052,10 @@ def verify_named_hotspot_workers(contract, llvm_text):
                 return True
         return False
 
-    required_musttail = (
+    direct_self_musttail = (
         'scanOr', 'scanAnd', 'sumDown',
+    )
+    required_musttail = direct_self_musttail + (
         'doLoop', 'doExportedLoop', 'doAliasLoop',
     )
     required_local_loop = (
@@ -932,7 +1064,10 @@ def verify_named_hotspot_workers(contract, llvm_text):
     required_self_tail = required_musttail + required_local_loop
     self_workers_by_export = {}
     for export_name in required_self_tail:
-        workers = reachable_workers_for_export(export_name)
+        workers = reachable_workers_for_export(
+            export_name,
+            direct_entry_only=(export_name in direct_self_musttail),
+        )
         if export_name in required_local_loop:
             self_workers = [w for w in workers if has_self_musttail(w) or has_self_joinrec_loop(w)]
         else:

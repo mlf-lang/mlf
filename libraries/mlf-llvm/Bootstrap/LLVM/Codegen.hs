@@ -319,27 +319,46 @@ module Bootstrap.LLVM.Codegen where {
           Right ((,) ((,) entry exported) out) -> let {
             needs symbol = S.member compareString symbol (workers out);
             usedDirect = S.filter (startsWith "declare dso_local ptr @mlf_crate_") (workers out);
+            needsClosureStep02 = needs "@mlf.curry.step0.2";
+            needsClosureStep0Compact = needs "@mlf.curry.step0.compact";
+            needsClosureStep0Env = needs "@mlf.curry.step0.env";
+            needCompactStep2 = needs "@mlf.curry.compact.step.2" || needsClosureStep0Compact;
+            needCompactStep3 = needs "@mlf.curry.compact.step.3" || needCompactStep2;
+            needCompactStep4 = needs "@mlf.curry.compact.step.4" || needCompactStep3;
+            needCompactStep5 = needs "@mlf.curry.compact.step.5" || needCompactStep4;
+            needCompactStep6 = needs "@mlf.curry.compact.step.6" || needCompactStep5;
+            needCurryEnvStep = needs "@mlf.curry.env.step" || needsClosureStep0Env;
+            captureNeeds sym =
+              needs sym ||
+              (eqString sym (closureCaptureHelper 2) && (needsClosureStep02 || needsClosureStep0Compact)) ||
+              (eqString sym (closureCaptureHelper 3) && needCompactStep2) ||
+              (eqString sym (closureCaptureHelper 4) && needCompactStep3) ||
+              (eqString sym (closureCaptureHelper 5) && needCompactStep4) ||
+              (eqString sym (closureCaptureHelper 6) && needCompactStep5) ||
+              (eqString sym (closureCaptureHelper 7) && needCompactStep6);
             clearDeclaration = if needs clearSlotsIntrinsic
               then ["declare void " ++ clearSlotsIntrinsic ++ "(ptr, i8, i64, i1 immarg)"] else [];
-            copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
+            copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain" || needCurryEnvStep
               then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
             needsEqString = needs "@mlf.eq.string";
             needsCompareString = needs "@mlf.compare.string";
             memcmpDeclaration = if needsEqString || needsCompareString
               then ["declare i32 @memcmp(ptr, ptr, i64)"] else [];
-            needsClosureInline = needs "@mlf.closure.inline" || needs "@mlf.closure.chain";
+            needsClosureInline = needs "@mlf.closure.inline" || needs "@mlf.closure.chain" || needCurryEnvStep;
             needsApplicationInline = needs "@mlf.application.inline" || needs forcedApplicationSymbol;
             needsBump32 = needsClosureInline || needs "@mlf.closure.multi.inline" ||
               needs "@mlf.thunk.inline" || needsApplicationInline;
-            needsClosureAllocate = L.any (\w -> needs (closureCaptureHelper w)) (L.range 2 compactClosureWidth);
+            needsClosureAllocate = L.any (\w -> captureNeeds (closureCaptureHelper w)) (L.range 2 compactClosureWidth);
             support = L.concat [clearDeclaration, copyDeclaration, memcmpDeclaration, S.toList usedDirect, constructorDefinitions needs,
               bump32Definition needsBump32, closureInlineDefinition needsClosureInline,
               closureMultiInlineDefinition (needs "@mlf.closure.multi.inline"),
               thunkInlineDefinition (needs "@mlf.thunk.inline"),
               applicationInlineDefinition needsApplicationInline,
               eqStringDefinition needsEqString, compareStringDefinition needsCompareString,
-              closureAllocationDefinition needsClosureAllocate, closureCaptureDefinitions needs,
+              closureAllocationDefinition needsClosureAllocate, closureCaptureDefinitions captureNeeds,
               thunkAllocationDefinition, thunkCaptureDefinitions needs, closureChainDefinition needs,
+              sharedCurryDefinitions needsClosureStep02 needsClosureStep0Compact needsClosureStep0Env
+                needCompactStep2 needCompactStep3 needCompactStep4 needCompactStep5 needCompactStep6 needCurryEnvStep,
               writeBarrierDefinition, forceDefinition,
               if needs forcedApplicationSymbol then forcedApplicationDefinition else []]
           } in
@@ -463,25 +482,60 @@ module Bootstrap.LLVM.Codegen where {
                     Nothing -> failure ("LLVM unbound identity: " ++ showInt (O.nameId name));
                     Just f ->
                       do {
-                        code <- wrapper name f;
-                        current <- get;
-                        let { captures = A.captures f };
-                        value <-
-                          if L.null captures then
-                            if multiWorkerAvailable current name f
-                            then do {
-                              desc <- workerMultiDesc name f;
-                              staticClosureMultiConstant code desc
-                            }
-                            else staticClosureConstant code
-                          else if multiWorkerAvailable current name f
-                          then do {
-                            env <- closureEnvironment scope captures;
-                            desc <- workerMultiDesc name f;
-                            callPrivateHelper "@mlf.closure.multi.inline" (args3 (pointer code) (pointer env) (pointer desc))
+                        current0 <- get;
+                        let {
+                          captures = A.captures f;
+                          width = L.length captures;
+                          arity = L.length (A.parameters f);
+                          totalArity = width + arity
+                        };
+                        case sharedCurryOrder current0 name f of {
+                          Just order -> do {
+                            target <- worker name f;
+                            current <- get;
+                            termSym <- sharedCurryTerminal False totalArity order;
+                            desc <- curryDescriptor target termSym totalArity;
+                            value <-
+                              if L.null captures then
+                                let { code = sharedCurryStep0 arity termSym } in do {
+                                  markSharedCurryStep0 arity;
+                                  if multiWorkerAvailable current name f
+                                  then do {
+                                    multiDesc <- workerMultiDesc name f;
+                                    staticClosureMultiConstantWithEnv code desc multiDesc
+                                  }
+                                  else staticClosureConstantWithEnv code desc
+                                }
+                              else if multiWorkerAvailable current name f then do {
+                                code <- startCompactCurryWorker name width arity desc termSym;
+                                env <- closureEnvironment scope captures;
+                                multiDesc <- workerMultiDesc name f;
+                                callPrivateHelper "@mlf.closure.multi.inline" (args3 (pointer code) (pointer env) (pointer multiDesc))
+                              } else
+                                emitSharedCapturedCurry scope captures width arity totalArity desc termSym;
+                            cgPure (CGBinding value True)
+                          };
+                          Nothing -> do {
+                            code <- wrapper name f;
+                            current <- get;
+                            value <-
+                              if L.null captures then
+                                if multiWorkerAvailable current name f
+                                then do {
+                                  desc <- workerMultiDesc name f;
+                                  staticClosureMultiConstant code desc
+                                }
+                                else staticClosureConstant code
+                              else if multiWorkerAvailable current name f
+                              then do {
+                                env <- closureEnvironment scope captures;
+                                desc <- workerMultiDesc name f;
+                                callPrivateHelper "@mlf.closure.multi.inline" (args3 (pointer code) (pointer env) (pointer desc))
+                              }
+                              else emitClosure scope code captures;
+                            cgPure (CGBinding value True)
                           }
-                          else emitClosure scope code captures;
-                        cgPure (CGBinding value True)
+                        }
                       }
                   }
               }
@@ -489,9 +543,11 @@ module Bootstrap.LLVM.Codegen where {
         }
     };
   staticClosureConstant :: String -> Build String;
-  staticClosureConstant code = do {
+  staticClosureConstant code = staticClosureConstantWithEnv code "null";
+  staticClosureConstantWithEnv :: String -> String -> Build String;
+  staticClosureConstantWithEnv code env = do {
     state <- get;
-    let { key = ["static-closure", code] };
+    let { key = ["static-closure", code, env] };
     case M.lookup (L.compareList compareString) key (callbacks state) of {
       Just found -> cgPure found;
       Nothing -> do {
@@ -499,7 +555,7 @@ module Bootstrap.LLVM.Codegen where {
         let {
           row =
             symbol ++ " = private local_unnamed_addr constant { i32, i32, ptr, ptr, i64 } { i32 5, i32 0, ptr " ++
-            code ++ ", ptr null, i64 0 }, align 16";
+            code ++ ", ptr " ++ env ++ ", i64 0 }, align 16";
           tagged = "getelementptr inbounds (i8, ptr " ++ symbol ++ ", i64 8)"
         };
         modify (\current -> withConstants ((:) row (constants current))
@@ -509,9 +565,11 @@ module Bootstrap.LLVM.Codegen where {
     }
   };
   staticClosureMultiConstant :: String -> String -> Build String;
-  staticClosureMultiConstant code desc = do {
+  staticClosureMultiConstant code desc = staticClosureMultiConstantWithEnv code "null" desc;
+  staticClosureMultiConstantWithEnv :: String -> String -> String -> Build String;
+  staticClosureMultiConstantWithEnv code env desc = do {
     state <- get;
-    let { key = ["static-closure-multi", code, desc] };
+    let { key = ["static-closure-multi", code, env, desc] };
     case M.lookup (L.compareList compareString) key (callbacks state) of {
       Just found -> cgPure found;
       Nothing -> do {
@@ -519,7 +577,7 @@ module Bootstrap.LLVM.Codegen where {
         let {
           row =
             symbol ++ " = private local_unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr " ++
-            code ++ ", ptr null, ptr " ++ desc ++ " }, align 16";
+            code ++ ", ptr " ++ env ++ ", ptr " ++ desc ++ " }, align 16";
           tagged = "getelementptr inbounds (i8, ptr " ++ symbol ++ ", i64 8)"
         };
         modify (\current -> withConstants ((:) row (constants current))
@@ -1009,7 +1067,7 @@ module Bootstrap.LLVM.Codegen where {
   closureChainsEnabled :: Output -> Bool;
   closureChainsEnabled state = S.member compareString closureChainPolicy (workers state);
   useClosureChain :: Int -> Int -> Bool;
-  useClosureChain width stages = stages >= 2 && (width >= 4 || (width /= 1 && stages >= 4));
+  useClosureChain _ stages = stages >= 2;
   -- Each accepted lambda adds just its supplied argument to the child's
   -- complete ordered captures. Stop at the first change of layout.
   extensionTail :: Output -> [] XName -> XName -> IR.CoreExpr -> (,,) ([] XName) XName IR.CoreExpr;
@@ -1025,12 +1083,15 @@ module Bootstrap.LLVM.Codegen where {
   startClosureChain :: String -> Int -> Int -> String -> Build ();
   startClosureChain symbol width end terminal = do {
     descriptor <- fresh "@mlf.curry.layout.";
-    let { dataRow = descriptor ++ " = private unnamed_addr constant { ptr, i64 } { ptr " ++
-      terminal ++ ", i64 " ++ showInt end ++ " }, align 8" };
+    let {
+      encodedWidth = if width == 1 then (-1) else width;
+      dataRow = descriptor ++ " = private unnamed_addr constant { ptr, i64 } { ptr " ++
+        terminal ++ ", i64 " ++ showInt end ++ " }, align 16"
+    };
     modify (\state -> withConstants ((:) dataRow (constants state))
       (withWorkers (S.insert compareString "@mlf.closure.chain" (workers state)) state));
     definition symbol (args2 "ptr %env" "ptr %arg") (result
-      ("tail call ptr @mlf.closure.chain(ptr %env, ptr %arg, i64 " ++ showInt width ++ ", ptr " ++ descriptor ++ ")"))
+      ("tail call ptr @mlf.closure.chain(ptr %env, ptr %arg, i64 " ++ showInt encodedWidth ++ ", ptr " ++ descriptor ++ ")"))
   };
   closureChainDefinition :: (String -> Bool) -> [] String;
   closureChainDefinition needs = if needs "@mlf.closure.chain" then [
@@ -1046,23 +1107,30 @@ module Bootstrap.LLVM.Codegen where {
     "}",
     "define private ptr @mlf.closure.chain(ptr %parent, ptr %arg, i64 %width, ptr %layout) noinline {",
     "entry:",
+    "  %direct1 = icmp slt i64 %width, 0",
+    "  %eff = select i1 %direct1, i64 1, i64 %width",
     "  %endptr = getelementptr i8, ptr %layout, i64 8",
     "  %end = load i64, ptr %endptr, align 8",
-    "  %count = add i64 %width, 1",
+    "  %count = add i64 %eff, 1",
     "  %last = icmp eq i64 %count, %end",
     "  %extra = add i64 %count, 1",
     "  %slots = select i1 %last, i64 %count, i64 %extra",
     "  %next = call ptr @mlf_env_new(i64 %slots)",
     "  %destination = getelementptr i8, ptr %next, i64 8",
-    "  %empty = icmp eq i64 %width, 0",
+    "  br i1 %direct1, label %copy1, label %env_check",
+    "env_check:",
+    "  %empty = icmp eq i64 %eff, 0",
     "  br i1 %empty, label %append, label %copy",
+    "copy1:",
+    "  store ptr %parent, ptr %destination, align 8",
+    "  br label %append",
     "copy:",
     "  %source = getelementptr i8, ptr %parent, i64 8",
-    "  %bytes = shl i64 %width, 3",
+    "  %bytes = shl i64 %eff, 3",
     "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %destination, ptr align 8 %source, i64 %bytes, i1 false)",
     "  br label %append",
     "append:",
-    "  %slot = getelementptr ptr, ptr %destination, i64 %width",
+    "  %slot = getelementptr ptr, ptr %destination, i64 %eff",
     "  store ptr %arg, ptr %slot, align 8",
     "  br i1 %last, label %finish, label %continue",
     "finish:",
@@ -1075,6 +1143,251 @@ module Bootstrap.LLVM.Codegen where {
     "  %partial = tail call ptr @mlf.closure.inline(ptr @mlf.closure.chain.next, ptr %next)",
     "  ret ptr %partial",
     "}"] else [];
+  -- Data-driven shared currying (Step 3A-1a, 0 runtime changes, ABI v10):
+  -- Every align-16 .rodata descriptor { ptr target, ptr terminal, i64 endSlots }
+  -- stays strictly private to closure env/slot 0 and is ignored by minor/major GC.
+  sharedCurryOrder :: Output -> XName -> A.WorkerFunction -> Maybe ([] Int);
+  sharedCurryOrder state name f =
+    if L.not (closureChainsEnabled state) ||
+       S.member O.compareName name (numericKernels state) ||
+       workerPadding state (O.nameId name) /= 0 ||
+       L.length (A.captures f) >= 16 ||
+       L.null (A.parameters f)
+    then Nothing
+    else let {
+      allNames = L.append (A.captures f) (A.parameters f);
+      idxMap = M.fromList O.compareName (L.zip allNames (L.range 0 (L.length allNames - 1)))
+    } in case L.mapM (\n -> M.lookup O.compareName n idxMap) (A.entryOrder f) of {
+      Just indices ->
+        if L.length indices == IS.size (IS.fromList indices) then Just indices else Nothing;
+      Nothing -> Nothing
+    };
+  curryOrderKey :: [] Int -> String;
+  curryOrderKey order = if L.null order then "lazy" else L.intercalate "_" (L.map showInt order);
+  curryDescriptor :: String -> String -> Int -> Build String;
+  curryDescriptor target terminal endSlots = do {
+    state <- get;
+    let { key = ["curry-desc", target, terminal, showInt endSlots] };
+    case M.lookup (L.compareList compareString) key (callbacks state) of {
+      Just found -> cgPure found;
+      Nothing -> do {
+        symbol <- fresh "@mlf.curry.desc.";
+        let {
+          row =
+            symbol ++ " = private unnamed_addr constant { ptr, ptr, i64 } { ptr " ++
+            target ++ ", ptr " ++ terminal ++ ", i64 " ++ showInt endSlots ++ " }, align 16"
+        };
+        modify (\current -> withConstants ((:) row (constants current))
+          (withCallbacks (M.insert (L.compareList compareString) key symbol (callbacks current)) current));
+        cgPure symbol
+      }
+    }
+  };
+  sharedCurryStep0 :: Int -> String -> String;
+  sharedCurryStep0 arity termSym =
+    if arity <= 1 then termSym
+    else if arity == 2 then "@mlf.curry.step0.2"
+    else if arity <= compactClosureWidth then "@mlf.curry.step0.compact"
+    else "@mlf.curry.step0.env";
+  markSharedCurryWorker :: String -> Build ();
+  markSharedCurryWorker sym =
+    modify (\state -> withWorkers (S.insert compareString sym (workers state)) state);
+  markSharedCurryStep0 :: Int -> Build ();
+  markSharedCurryStep0 arity =
+    if arity <= 1 then cgPure ()
+    else if arity == 2 then markSharedCurryWorker "@mlf.curry.step0.2"
+    else if arity <= compactClosureWidth then markSharedCurryWorker "@mlf.curry.step0.compact"
+    else markSharedCurryWorker "@mlf.curry.step0.env";
+  sharedCurryCompactStep :: Int -> String;
+  sharedCurryCompactStep k = "@mlf.curry.compact.step." ++ showInt k;
+  sharedCurryTerminal :: Bool -> Int -> [] Int -> Build String;
+  sharedCurryTerminal passNullEnv totalArity order = do {
+    state <- get;
+    let {
+      oKey = curryOrderKey order;
+      sym =
+        if passNullEnv then "@mlf.curry.term.nullenv." ++ showInt totalArity
+        else "@mlf.curry.term." ++ showInt totalArity ++ "." ++ oKey;
+      key = ["curry-term", sym]
+    };
+    case M.lookup (L.compareList compareString) key (callbacks state) of {
+      Just found -> cgPure found;
+      Nothing -> do {
+        modify (\current -> withCallbacks (M.insert (L.compareList compareString) key sym (callbacks current)) current);
+        definition sym (args2 "ptr %env" "ptr %arg") (do {
+          if totalArity == 1 && L.not passNullEnv then do {
+            argVal <- if L.null order then cgPure "%arg" else call "@mlf.force" (args1 (pointer "%arg"));
+            target <- result "load ptr, ptr %env, align 8";
+            result ("tail call ptr " ++ target ++ "(ptr " ++ argVal ++ ")")
+          } else do {
+            desc <- loadEnvironment "%env" 0;
+            saved <- L.mapM (loadEnvironment "%env") (L.range 1 (totalArity - 1));
+            let {
+              rawRegs = L.snoc saved "%arg";
+              rawRegMap = IM.fromList (L.zip (L.range 0 (totalArity - 1)) rawRegs)
+            };
+            forcedMap <- L.foldM (\acc idx ->
+              case IM.lookup idx rawRegMap of {
+                Nothing -> failure "LLVM invalid shared curry demand index";
+                Just reg -> do {
+                  forced <- call "@mlf.force" (args1 (pointer reg));
+                  let { next = IM.insert idx forced acc };
+                  seq next (cgPure next)
+                }
+              }) IM.empty order;
+            let {
+              finalRegs = L.zipWith (\idx reg -> IM.findWithDefault reg idx forcedMap) (L.range 0 (totalArity - 1)) rawRegs;
+              argOperands = L.map pointer finalRegs;
+              operands = if passNullEnv then (:) "ptr null" argOperands else argOperands
+            };
+            target <- result ("load ptr, ptr " ++ desc ++ ", align 8");
+            result ("tail call ptr " ++ target ++ "(" ++ L.intercalate ", " operands ++ ")")
+          }
+        });
+        cgPure sym
+      }
+    }
+  };
+  startCompactCurryWorker :: XName -> Int -> Int -> String -> String -> Build String;
+  startCompactCurryWorker name width arity desc termSym = do {
+    state <- get;
+    let { key = ["compact-curry-entry", showInt (O.nameId name)] };
+    case M.lookup (L.compareList compareString) key (callbacks state) of {
+      Just found -> cgPure found;
+      Nothing -> do {
+        sym <- fresh "@mlf.curry.";
+        modify (\current -> withCallbacks (M.insert (L.compareList compareString) key sym (callbacks current)) current);
+        emitCompactCurryEntry sym width arity desc termSym;
+        cgPure sym
+      }
+    }
+  };
+  emitCompactCurryEntry :: String -> Int -> Int -> String -> String -> Build ();
+  emitCompactCurryEntry sym width arity desc termSym = do {
+    let {
+      nextSlots = width + 2;
+      nextCode = if arity == 2 then termSym else sharedCurryCompactStep nextSlots
+    };
+    if arity > 2 then markSharedCurryWorker nextCode else cgPure ();
+    definition sym (args2 "ptr %env" "ptr %arg") (do {
+      capRegs <- loadClosureRegisters width;
+      let { allRegs = (:) desc (L.snoc capRegs "%arg") };
+      callCompactAllocation (closureCaptureHelper nextSlots) ((:) (pointer nextCode) (L.map pointer allRegs))
+    })
+  };
+  emitSharedCapturedCurry :: Map XName CGBinding -> [] XName -> Int -> Int -> Int -> String -> String -> Build String;
+  emitSharedCapturedCurry scope captures width arity totalArity desc termSym = do {
+    capVals <- L.mapM (\n -> do { binding <- lookupName scope n; bindingOperand binding }) captures;
+    let { initSlots = width + 1 };
+    if totalArity <= compactClosureWidth then do {
+      let { code = if arity == 1 then termSym else sharedCurryCompactStep initSlots };
+      if arity > 1 then markSharedCurryWorker code else cgPure ();
+      callCompactAllocation (closureCaptureHelper initSlots) ((:) (pointer code) ((:) (pointer desc) (L.map pointer capVals)))
+    } else do {
+      let { code = if arity == 1 then termSym else "@mlf.curry.env.step" };
+      if arity > 1 then markSharedCurryWorker "@mlf.curry.env.step" else cgPure ();
+      env <- call "@mlf_env_new" (args1 (number initSlots));
+      storeEnvironment env 0 desc;
+      L.mapM_ (\((,) idx val) -> storeEnvironment env idx val) (L.zip (L.range 1 width) capVals);
+      callPrivateHelper "@mlf.closure.inline" (args2 (pointer code) (pointer env))
+    }
+  };
+  sharedCurryCompactStepDef :: Int -> [] String;
+  sharedCurryCompactStepDef k = let {
+    nextK = k + 1;
+    indices = L.range 1 (k - 1);
+    loadSlot i = [
+      "  %p" ++ showInt i ++ " = getelementptr inbounds i8, ptr %env, i64 " ++ showInt (8 * (i + 1)),
+      "  %v" ++ showInt i ++ " = load ptr, ptr %p" ++ showInt i ++ ", align 8"
+    ];
+    forwarded = L.map (\i -> "ptr %v" ++ showInt i) indices;
+    callArgs codeReg = L.intercalate ", " ((:) ("ptr " ++ codeReg) ((:) "ptr %desc" (L.snoc forwarded "ptr %arg")));
+    tailBody =
+      if k >= compactClosureWidth - 1 then [
+        "  %term.p = getelementptr inbounds i8, ptr %desc, i64 8",
+        "  %term = load ptr, ptr %term.p, align 8",
+        "  %cl = tail call ptr " ++ closureCaptureHelper nextK ++ "(" ++ callArgs "%term" ++ ")",
+        "  ret ptr %cl",
+        "}"
+      ] else [
+        "  %end.p = getelementptr inbounds i8, ptr %desc, i64 16",
+        "  %end = load i64, ptr %end.p, align 8",
+        "  %last = icmp eq i64 " ++ showInt nextK ++ ", %end",
+        "  %term.p = getelementptr inbounds i8, ptr %desc, i64 8",
+        "  %term = load ptr, ptr %term.p, align 8",
+        "  %next = select i1 %last, ptr %term, ptr " ++ sharedCurryCompactStep nextK,
+        "  %cl = tail call ptr " ++ closureCaptureHelper nextK ++ "(" ++ callArgs "%next" ++ ")",
+        "  ret ptr %cl",
+        "}"
+      ]
+  } in L.concat [
+    ["define private ptr " ++ sharedCurryCompactStep k ++ "(ptr %env, ptr %arg) noinline {",
+     "entry:",
+     "  %p0 = getelementptr inbounds i8, ptr %env, i64 8",
+     "  %desc = load ptr, ptr %p0, align 8"],
+    L.concatMap loadSlot indices,
+    tailBody
+  ];
+  sharedCurryDefinitions :: Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> [] String;
+  sharedCurryDefinitions s02 s0c s0e c2 c3 c4 c5 c6 envStep = L.concat [
+    if s02 then [
+      "define private ptr @mlf.curry.step0.2(ptr %env, ptr %arg) noinline {",
+      "entry:",
+      "  %term.p = getelementptr inbounds i8, ptr %env, i64 8",
+      "  %term = load ptr, ptr %term.p, align 8",
+      "  %cl = tail call ptr @mlf.closure.capture.2(ptr %term, ptr %env, ptr %arg)",
+      "  ret ptr %cl",
+      "}"
+    ] else [],
+    if s0c then [
+      "define private ptr @mlf.curry.step0.compact(ptr %env, ptr %arg) noinline {",
+      "entry:",
+      "  %cl = tail call ptr @mlf.closure.capture.2(ptr @mlf.curry.compact.step.2, ptr %env, ptr %arg)",
+      "  ret ptr %cl",
+      "}"
+    ] else [],
+    if s0e then [
+      "define private ptr @mlf.curry.step0.env(ptr %env, ptr %arg) noinline {",
+      "entry:",
+      "  %next = call ptr @mlf_env_new(i64 2)",
+      "  %s0 = getelementptr inbounds i8, ptr %next, i64 8",
+      "  store ptr %env, ptr %s0, align 8",
+      "  %s1 = getelementptr inbounds i8, ptr %next, i64 16",
+      "  store ptr %arg, ptr %s1, align 8",
+      "  %cl = tail call ptr @mlf.closure.inline(ptr @mlf.curry.env.step, ptr %next)",
+      "  ret ptr %cl",
+      "}"
+    ] else [],
+    if c2 then sharedCurryCompactStepDef 2 else [],
+    if c3 then sharedCurryCompactStepDef 3 else [],
+    if c4 then sharedCurryCompactStepDef 4 else [],
+    if c5 then sharedCurryCompactStepDef 5 else [],
+    if c6 then sharedCurryCompactStepDef 6 else [],
+    if envStep then [
+      "define private ptr @mlf.curry.env.step(ptr %env, ptr %arg) noinline {",
+      "entry:",
+      "  %raw = load i64, ptr %env, align 8",
+      "  %size = and i64 %raw, 4294967295",
+      "  %desc.p = getelementptr inbounds i8, ptr %env, i64 8",
+      "  %desc = load ptr, ptr %desc.p, align 8",
+      "  %end.p = getelementptr inbounds i8, ptr %desc, i64 16",
+      "  %end = load i64, ptr %end.p, align 8",
+      "  %count = add i64 %size, 1",
+      "  %next = call ptr @mlf_env_new(i64 %count)",
+      "  %dst = getelementptr inbounds i8, ptr %next, i64 8",
+      "  %bytes = shl i64 %size, 3",
+      "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %desc.p, i64 %bytes, i1 false)",
+      "  %slot = getelementptr ptr, ptr %dst, i64 %size",
+      "  store ptr %arg, ptr %slot, align 8",
+      "  %last = icmp eq i64 %count, %end",
+      "  %term.p = getelementptr inbounds i8, ptr %desc, i64 8",
+      "  %term = load ptr, ptr %term.p, align 8",
+      "  %code = select i1 %last, ptr %term, ptr @mlf.curry.env.step",
+      "  %cl = tail call ptr @mlf.closure.inline(ptr %code, ptr %next)",
+      "  ret ptr %cl",
+      "}"
+    ] else []
+  ];
   multiDescriptorNamed :: String -> Int -> String -> Build String;
   multiDescriptorNamed name arity enter = do {
     let {
@@ -1110,32 +1423,40 @@ module Bootstrap.LLVM.Codegen where {
         descName <- fresh "@mlf.multi.desc.";
         modify (\current -> withCallbacks
           (M.insert (L.compareList compareString) key descName (callbacks current)) current);
-        enter <- fresh "@mlf.multi.";
         let {
           params = A.parameters f;
           arity = L.length params;
-          paramRegs = L.map (\i -> "%a" ++ showInt i) (L.range 0 (arity - 1));
-          formals = (:) "ptr %env" (L.map pointer paramRegs)
+          target = canonicalWorkerSymbol state name
         };
-        definition enter formals (do {
-          saved <- readClosureEnvironment False (A.captures f);
+        -- A single-capture all-lazy worker already matches MlfMultiCode{2,3,4}
+        -- (ptr %env, ptr %a0, ...) directly with zero trampoline.
+        if L.length (A.captures f) == 1 && L.null (A.entryOrder f)
+        then multiDescriptorNamed descName arity target
+        else do {
+          enter <- fresh "@mlf.multi.";
           let {
-            scope = L.foldl
-              (\acc entry -> case entry of {
-                (,) p reg -> M.insert O.compareName p (CGBinding reg False) acc
-              })
-              saved (L.zip params paramRegs)
+            paramRegs = L.map (\i -> "%a" ++ showInt i) (L.range 0 (arity - 1));
+            formals = (:) "ptr %env" (L.map pointer paramRegs)
           };
-          prepared <- workerArguments scope f (L.map IR.CVar params);
-          let { operands = L.map pointer (L.append (L.fst prepared) (L.snd prepared));
-                target = canonicalWorkerSymbol state name };
-          -- One capture replaces %env in the worker's all-pointer signature.
-          -- Zero captures or (width=2, arity=2) pass at most 4 register args on Win64.
-          if L.length (A.captures f) == 1
-          then mustTailPointer target operands
-          else result ("tail call ptr " ++ target ++ "(" ++ L.intercalate ", " operands ++ ")")
-        });
-        multiDescriptorNamed descName arity enter
+          definition enter formals (do {
+            saved <- readClosureEnvironment False (A.captures f);
+            let {
+              scope = L.foldl
+                (\acc entry -> case entry of {
+                  (,) p reg -> M.insert O.compareName p (CGBinding reg False) acc
+                })
+                saved (L.zip params paramRegs)
+            };
+            prepared <- workerArguments scope f (L.map IR.CVar params);
+            let { operands = L.map pointer (L.append (L.fst prepared) (L.snd prepared)) };
+            -- One capture replaces %env in the worker's all-pointer signature.
+            -- Zero captures or (width=2, arity=2) pass at most 4 register args on Win64.
+            if L.length (A.captures f) == 1
+            then mustTailPointer target operands
+            else result ("tail call ptr " ++ target ++ "(" ++ L.intercalate ", " operands ++ ")")
+          });
+          multiDescriptorNamed descName arity enter
+        }
       }
     }
   };
@@ -1146,18 +1467,6 @@ module Bootstrap.LLVM.Codegen where {
   };
   distinctNames :: [] XName -> Bool;
   distinctNames names = S.size (S.fromList O.compareName names) == L.length names;
-  packRegisters :: [] String -> Build String;
-  packRegisters regs = do {
-    env <- call "@mlf_env_new" (args1 (number (L.length regs)));
-    L.mapM_ (\entry -> case entry of { (,) index value -> storeEnvironment env index value })
-      (L.zip (L.range 0 (L.length regs - 1)) regs);
-    cgPure env
-  };
-  packClosureRegisters :: [] String -> Build String;
-  packClosureRegisters regs = case regs of {
-    [only] -> cgPure only;
-    _ -> packRegisters regs
-  };
   loadClosureRegisters :: Int -> Build ([] String);
   loadClosureRegisters count = case count of {
     0 -> cgPure [];
@@ -1165,51 +1474,25 @@ module Bootstrap.LLVM.Codegen where {
     _ -> L.mapM (loadEnvironment "%env") (L.range 0 (count - 1))
   };
   multiLambdaEntry :: String -> Int -> Int -> Build String;
-  multiLambdaEntry bodySym capCount remArity = do {
-    enter <- fresh "@mlf.multi.";
-    let {
-      argRegs = L.map (\i -> "%a" ++ showInt i) (L.range 0 (remArity - 1));
-      formals = (:) "ptr %env" (L.map pointer argRegs)
-    };
-    definition enter formals (do {
-      capRegs <- loadClosureRegisters capCount;
-      let { operands = L.map pointer (L.append capRegs argRegs) };
-      if capCount == 1
-      then mustTailPointer bodySym operands
-      else result ("tail call ptr " ++ bodySym ++ "(" ++ L.intercalate ", " operands ++ ")")
-    });
-    descName <- fresh "@mlf.multi.desc.";
-    multiDescriptorNamed descName remArity enter
-  };
-  multiLambdaStep :: Bool -> String -> Int -> Int -> Build String;
-  multiLambdaStep passNullEnv bodySym capCount remArity =
-    if remArity == 1 then do {
-      sym <- fresh "@mlf.code.";
-      definition sym (args2 "ptr %env" "ptr %arg") (do {
+  multiLambdaEntry bodySym capCount remArity =
+    if capCount == 1 then do {
+      descName <- fresh "@mlf.multi.desc.";
+      multiDescriptorNamed descName remArity bodySym
+    } else do {
+      enter <- fresh "@mlf.multi.";
+      let {
+        argRegs = L.map (\i -> "%a" ++ showInt i) (L.range 0 (remArity - 1));
+        formals = (:) "ptr %env" (L.map pointer argRegs)
+      };
+      definition enter formals (do {
         capRegs <- loadClosureRegisters capCount;
-        let {
-          argOperands = L.map pointer (L.snoc capRegs "%arg");
-          operands = if passNullEnv then (:) "ptr null" argOperands else argOperands
-        };
+        let { operands = L.map pointer (L.append capRegs argRegs) };
         result ("tail call ptr " ++ bodySym ++ "(" ++ L.intercalate ", " operands ++ ")")
       });
-      cgPure sym
-    } else do {
-      nextCode <- multiLambdaStep passNullEnv bodySym (capCount + 1) (remArity - 1);
-      sym <- fresh "@mlf.code.";
-      definition sym (args2 "ptr %env" "ptr %arg") (do {
-        capRegs <- loadClosureRegisters capCount;
-        let { nextRegs = L.snoc capRegs "%arg"; nextWidth = L.length nextRegs };
-        if nextWidth >= 2 && nextWidth <= compactClosureWidth
-        then callCompactAllocation (closureCaptureHelper nextWidth) ((:) (pointer nextCode) (L.map pointer nextRegs))
-        else do {
-          env <- packClosureRegisters nextRegs;
-          callPrivateHelper "@mlf.closure.inline" (args2 (pointer nextCode) (pointer env))
-        }
-      });
-      cgPure sym
+      descName <- fresh "@mlf.multi.desc.";
+      multiDescriptorNamed descName remArity enter
     };
-  multiLambdaPair :: [] XName -> [] XName -> XName -> IR.CoreExpr -> IR.CoreExpr -> Build ((,) String String);
+  multiLambdaPair :: [] XName -> [] XName -> XName -> IR.CoreExpr -> IR.CoreExpr -> Build ((,,) String String String);
   multiLambdaPair captures params firstParam firstBody inner = do {
     state <- get;
     let {
@@ -1227,10 +1510,13 @@ module Bootstrap.LLVM.Codegen where {
               (L.zipWith (\v reg -> (,) v (CGBinding reg False)) params argRegs)
           };
           definition bodySym ((:) "ptr %env" (L.map pointer argRegs)) (continuationClosure bodyScope inner);
-          code0 <- multiLambdaStep True bodySym 0 arity;
+          termSym <- sharedCurryTerminal True arity [];
+          curryDesc <- curryDescriptor bodySym termSym arity;
+          let { code0 = sharedCurryStep0 arity termSym };
+          markSharedCurryStep0 arity;
           descName <- fresh "@mlf.multi.desc.";
           desc0 <- multiDescriptorNamed descName arity bodySym;
-          cgPure ((,) code0 desc0)
+          cgPure ((,,) code0 curryDesc desc0)
         } else do {
           let {
             allNames = L.append captures params;
@@ -1239,26 +1525,36 @@ module Bootstrap.LLVM.Codegen where {
               (L.zipWith (\v reg -> (,) v (CGBinding reg False)) allNames allRegs)
           };
           definition bodySym (L.map pointer allRegs) (continuationClosure bodyScope inner);
-          code0 <- multiLambdaStep False bodySym width arity;
+          termSym <- sharedCurryTerminal False (width + arity) [];
+          curryDesc <- curryDescriptor bodySym termSym (width + arity);
+          code0 <- fresh "@mlf.code.";
+          emitCompactCurryEntry code0 width arity curryDesc termSym;
           desc0 <- multiLambdaEntry bodySym width arity;
-          cgPure ((,) code0 desc0)
+          cgPure ((,,) code0 "" desc0)
         }
       }
     };
     case key of {
       Just fields -> let {
         codeKey = (:) "multi-abs-code" fields;
+        envKey = (:) "multi-abs-env" fields;
         descKey = (:) "multi-abs-desc" fields
-      } in case (,) (M.lookup (L.compareList compareString) codeKey (callbacks state))
-                    (M.lookup (L.compareList compareString) descKey (callbacks state)) of {
-        (,) (Just code0) (Just desc0) -> cgPure ((,) code0 desc0);
+      } in case (,,) (M.lookup (L.compareList compareString) codeKey (callbacks state))
+                     (M.lookup (L.compareList compareString) envKey (callbacks state))
+                     (M.lookup (L.compareList compareString) descKey (callbacks state)) of {
+        (,,) (Just code0) (Just env0) (Just desc0) -> cgPure ((,,) code0 env0 desc0);
         _ -> do {
-          pair <- buildPair;
-          modify (\current -> withCallbacks
-            (M.insert (L.compareList compareString) codeKey (L.fst pair)
-              (M.insert (L.compareList compareString) descKey (L.snd pair) (callbacks current)))
-            current);
-          cgPure pair
+          triple <- buildPair;
+          case triple of {
+            (,,) code0 env0 desc0 -> do {
+              modify (\current -> withCallbacks
+                (M.insert (L.compareList compareString) codeKey code0
+                  (M.insert (L.compareList compareString) envKey env0
+                    (M.insert (L.compareList compareString) descKey desc0 (callbacks current))))
+                current);
+              cgPure triple
+            }
+          }
         }
       };
       Nothing -> buildPair
@@ -5939,12 +6235,12 @@ module Bootstrap.LLVM.Codegen where {
               distinctNames (L.append captures params)
           };
           if useMulti then do {
-            pair <- multiLambdaPair captures params n body inner;
+            (,,) code0 env0 desc0 <- multiLambdaPair captures params n body inner;
             if L.null captures
-            then staticClosureMultiConstant (L.fst pair) (L.snd pair)
+            then staticClosureMultiConstantWithEnv code0 env0 desc0
             else do {
               env <- closureEnvironment scope captures;
-              callPrivateHelper "@mlf.closure.multi.inline" (args3 (pointer (L.fst pair)) (pointer env) (pointer (L.snd pair)))
+              callPrivateHelper "@mlf.closure.multi.inline" (args3 (pointer code0) (pointer env) (pointer desc0))
             }
           } else do {
             code <- callback captures (Just n) body;
