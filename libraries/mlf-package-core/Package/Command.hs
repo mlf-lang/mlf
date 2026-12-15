@@ -403,7 +403,7 @@ buildRuntimeLibs config outputDir = do
                         present <- fileExists "runtime/mlf_runtime.c"
                         O.require present "missing --runtime PATH for runtime-libs"
                         canonicalPath "runtime/mlf_runtime.c"
-          let cflags = RuntimeLibs.compileFlags system (J.getStrings "flags" gmp)
+          let cflags = RuntimeLibs.compileFlags system machine (J.getStrings "flags" gmp)
           ioReturn ((runtimePath, cflags), (gmp, system, machine))
       )
   _ <- RuntimeLibs.build resolvedOut clangPath runtimePath cflags gmp system machine

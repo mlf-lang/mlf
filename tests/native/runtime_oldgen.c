@@ -6,6 +6,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#define MLF_OLDGEN_TEST_HOOKS 1
 #include "mlf_oldgen.h"
 
 #include <assert.h>
@@ -932,7 +933,166 @@ static MLF_NOINLINE void test_external_bytes_accounting(void) {
     printf("    PASS (exact external accounting, saturation, cap, and monotonic max-heap tightening)\n");
 }
 
-MLF_NO_ASAN int main(int argc, char **argv) {
+MLF_NO_ASAN static MLF_NOINLINE void test_large_pool_phase1_dirty(void) {
+    root_clear();
+    for (int i = 0; i < 8; ++i) {
+        uint8_t *p = (uint8_t *)old_alloc_raw(40u * 1024u);
+        memset(p, 0xAB, 40u * 1024u);
+        MLF_KEEP_ALIVE(p);
+    }
+}
+
+static MLF_NOINLINE void test_large_pool_phase2_reuse_zeroed(void) {
+    root_clear();
+    for (int i = 0; i < 8; ++i) {
+        uint8_t *p = (uint8_t *)old_alloc_obj(40u * 1024u);
+        for (size_t k = 0u; k < 40u * 1024u; ++k) {
+            assert(p[k] == 0u);
+        }
+        MLF_KEEP_ALIVE(p);
+    }
+}
+
+static MLF_NOINLINE void test_large_pool_tight_cap_alloc(void) {
+    /* P1 #1: under a hard cap, large objects MUST retain exact old_os_page_size
+     * granularity (e.g., 20 KiB on 4 KiB Linux for 16,392 B payload), never failing
+     * due to 16 KiB pool rounding. */
+    size_t payload = 16392u;
+    size_t exact_map = old_align_up(sizeof(OldLargeHeader) + payload, old_os_page_size);
+    size_t tight_cap = (size_t)old_stats.mapped_bytes + exact_map;
+    old_set_max_heap_bytes(tight_cap);
+    void *p = old_alloc_raw(payload);
+    assert(p != NULL);
+    OldLargeHeader *hdr = (OldLargeHeader *)((char *)p - sizeof(OldLargeHeader));
+    assert(hdr->map_bytes == exact_map);
+    assert(old_large_pool_bytes == 0u);
+    MLF_KEEP_ALIVE(p);
+    old_set_max_heap_bytes(0u);
+}
+
+static MLF_NOINLINE void test_large_pool_fill_all_chunks(void) {
+    /* Consume all remaining free spans in existing chunks so the next
+     * old_acquire_free_span() MUST call old_create_chunk(). */
+    for (OldChunkHeader *ch = old_chunks_head; ch; ch = ch->next) {
+        while (ch->free_span_count > 0u) {
+            OldSpanMeta *sp = old_acquire_free_span(OLD_SPAN_RAW, 0u);
+            assert(sp != NULL);
+            /* Mark span allocated with a live dummy bit so sweep will later reclaim it
+             * once we stop rooting it. */
+            OldChunkHeader *owner = old_span_chunk(sp);
+            void *slot = old_span_start(owner, sp->span_idx);
+            size_t g = ((uintptr_t)slot - (uintptr_t)owner) >> OLD_GRANULE_SHIFT;
+            owner->alloc_bits[g >> 6] |= (UINT64_C(1) << (g & 63u));
+            (void)sp;
+        }
+    }
+    old_free_chunk_hint = NULL;
+}
+
+static MLF_NOINLINE void test_large_object_reuse_pool(void) {
+    printf("[10] Testing >16 KiB Large-Object reuse pool, cap invariants, and chunk-fail drain...\n");
+    root_clear();
+    /* Flush any prior pooled entries so baseline is exact. */
+    clean_collect();
+    clean_collect();
+    clean_collect();
+    assert(old_large_pool_bytes == 0u);
+
+    /* (10b) P1 #1: tight hard cap preserves exact OS-page granularity in ALL verify modes. */
+    test_large_pool_tight_cap_alloc();
+    scrub_stack_frame();
+    clean_collect();
+
+    uint64_t hits_before = old_stats.large_pool_hits;
+    uint64_t unmapped_before = old_stats.unmapped_bytes;
+    test_large_pool_phase1_dirty();
+    scrub_stack_frame();
+    clean_collect();
+
+    if (old_verify >= 2 || old_os_page_size > OLD_LARGE_POOL_STEP) {
+        assert(old_large_pool_bytes == 0u);
+        assert(old_stats.large_pool_hits == hits_before);
+        printf("    PASS (VERIFY>=2 or >16KiB page: tight-cap ok, pool bypassed cleanly)\n");
+        return;
+    }
+
+    /* (10a) Reuse hit, zero_init hygiene, and 2-GC idle eviction. */
+    /* 40 KiB + 48 B header aligns to 48 KiB (3 x 16 KiB bin). */
+    const size_t expected_pool_bytes = 8u * 49152u;
+    assert(old_large_pool_bytes >= expected_pool_bytes);
+    assert(old_stats.unmapped_bytes == unmapped_before);
+
+    test_large_pool_phase2_reuse_zeroed();
+    assert(old_stats.large_pool_hits - hits_before >= 8u);
+    scrub_stack_frame();
+
+    /* GC+0: back to pool (idle=0); GC+1: MADV_FREE (idle=1); GC+2: munmap (idle=2). */
+    clean_collect();
+    assert(old_large_pool_bytes >= expected_pool_bytes);
+    clean_collect();
+    assert(old_large_pool_bytes >= expected_pool_bytes);
+    clean_collect();
+    assert(old_large_pool_bytes == 0u);
+    assert(old_stats.unmapped_bytes - unmapped_before >= expected_pool_bytes);
+
+    /* (10c) P1 #2: dynamic cap tightening immediately drains pool and forbids pop bypass. */
+    test_large_pool_phase1_dirty();
+    scrub_stack_frame();
+    clean_collect();
+    assert(old_large_pool_bytes >= expected_pool_bytes);
+    old_set_max_heap_bytes(16u * 1024u);
+    assert(old_large_pool_bytes == 0u);
+    assert(old_large_pool_pop(2u) == NULL);
+    assert(old_would_exceed_max_heap(49152u) == 1);
+    old_set_max_heap_bytes(0u);
+
+    /* (10d) P1 #3: old_create_chunk() OS failure drains pool and retries on BOTH
+     * normal path and promotion path (old_in_nursery_gc=1), plus sustained failure negative control. */
+    test_large_pool_phase1_dirty();
+    scrub_stack_frame();
+    clean_collect();
+    assert(old_large_pool_bytes >= expected_pool_bytes);
+    test_large_pool_fill_all_chunks();
+    old_test_fail_chunk_allocs = 1;
+    OldSpanMeta *sp_norm = old_acquire_free_span(OLD_SPAN_RAW, 0u);
+    assert(sp_norm != NULL);
+    assert(old_test_fail_chunk_allocs == 0);
+    assert(old_large_pool_bytes == 0u);
+    clean_collect();
+
+    /* Promotion path (old_in_nursery_gc = 1): emergency GC disabled, drain+retry must still succeed! */
+    test_large_pool_phase1_dirty();
+    scrub_stack_frame();
+    clean_collect();
+    assert(old_large_pool_bytes >= expected_pool_bytes);
+    test_large_pool_fill_all_chunks();
+    old_in_nursery_gc = 1;
+    old_test_fail_chunk_allocs = 1;
+    OldSpanMeta *sp_promo = old_acquire_free_span(OLD_SPAN_OBJ, 0u);
+    old_in_nursery_gc = 0;
+    assert(sp_promo != NULL);
+    assert(old_test_fail_chunk_allocs == 0);
+    assert(old_large_pool_bytes == 0u);
+    clean_collect();
+
+    /* Sustained failure negative control (both attempts fail -> pool drained, returns NULL). */
+    test_large_pool_phase1_dirty();
+    scrub_stack_frame();
+    clean_collect();
+    assert(old_large_pool_bytes >= expected_pool_bytes);
+    test_large_pool_fill_all_chunks();
+    old_test_fail_chunk_allocs = 2;
+    OldSpanMeta *sp_fail = old_acquire_free_span(OLD_SPAN_RAW, 0u);
+    assert(sp_fail == NULL);
+    assert(old_test_fail_chunk_allocs == 0);
+    assert(old_large_pool_bytes == 0u);
+    clean_collect();
+
+    printf("    PASS (hits=+%" PRIu64 ", tight-cap + cap-drain + chunk-fail normal/promo/neg ok)\n",
+           old_stats.large_pool_hits - hits_before);
+}
+
+int main(int argc, char **argv) {
     OldGenHooks hooks;
     memset(&hooks, 0, sizeof hooks);
     hooks.trace_roots = hook_trace_roots;
@@ -993,6 +1153,8 @@ MLF_NO_ASAN int main(int argc, char **argv) {
     test_verify_poison_and_prot_none();
     scrub_stack_frame();
     test_external_bytes_accounting();
+    scrub_stack_frame();
+    test_large_object_reuse_pool();
     clean_collect();
     assert(old_stats.live_bytes == 0u);
     assert(g_pre_major_calls > 0u);

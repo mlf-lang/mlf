@@ -1071,6 +1071,10 @@ static void nursery_init(void) {
         (void)VirtualFree(raw_region, 0, MEM_RELEASE);
         fail("out of memory");
     }
+#elif defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (nursery_verify < 2 && init_span >= (2u << 20)) {
+        (void)madvise((void *)aligned, init_span, MADV_HUGEPAGE);
+    }
 #endif
     mlf_nursery_base = aligned;
     mlf_nursery_span = init_span;
@@ -1142,16 +1146,21 @@ static void nursery_grow_to(size_t target_blocks) {
     }
     if (target_blocks <= nursery_block_count) return;
     size_t old_blocks = nursery_block_count;
+    size_t old_span = mlf_nursery_span;
     size_t new_span = target_blocks << nursery_block_shift;
     size_t old_pages = nursery_os_page_count;
     size_t new_pages = new_span / nursery_os_page_size;
 #if defined(_WIN32)
-    size_t old_span = mlf_nursery_span;
     if (!VirtualAlloc((void *)(mlf_nursery_base + old_span), new_span - old_span,
                       MEM_COMMIT, PAGE_READWRITE)) {
         return;
     }
+#elif defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (nursery_verify < 2 && new_span > old_span && (new_span - old_span) >= (2u << 20)) {
+        (void)madvise((void *)(mlf_nursery_base + old_span), new_span - old_span, MADV_HUGEPAGE);
+    }
 #endif
+    (void)old_span;
     memset(&nursery_blocks[old_blocks], 0, (target_blocks - old_blocks) * sizeof(NurseryBlock));
     memset(&nursery_block_state[old_blocks], BLOCK_FREE, target_blocks - old_blocks);
     memset(&nursery_page_protected[old_pages], 0, new_pages - old_pages);
@@ -2698,9 +2707,11 @@ static int nursery_acquire_block(size_t aligned) {
         ? nursery_alloc_block_limit : nursery_block_count;
     if (MLF_UNLIKELY(alloc_limit == 0u)) {
         if (old_would_exceed_max_heap(0u)) {
-            if (!old_in_gc && !old_in_nursery_gc) {
+            if (old_large_pool_bytes > 0u) old_large_pool_drain_all();
+            if (old_would_exceed_max_heap(0u) && !old_in_gc && !old_in_nursery_gc) {
                 old_collect();
             }
+            if (old_large_pool_bytes > 0u) old_large_pool_drain_all();
             if (old_would_exceed_max_heap(0u)) {
                 old_oom("out of memory");
             }
@@ -3362,6 +3373,7 @@ MlfValue *mlf_primitive(int64_t identity) {
 }
 
 static MlfValue *force(MlfValue *entry);
+static inline MlfValue *force_fast(MlfValue *entry);
 static MlfValue *expect_value(MlfValue *entry, Tag tag) {
     MlfValue *result = mlf_force(entry);
     if (is_immediate(result)) {
@@ -4567,7 +4579,7 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case WRITE_ST_ARRAY: return st_closure(st_write_array_code,3u,a,b,c);
     /* Codegen.evaluate promises canonical WHNF for a saturated pure result.
      * The executor itself preserves the laziness of values passed to binds. */
-    case RUN_ST: return force(mlf_execute_st_lazy(a));
+    case RUN_ST: return force_fast(mlf_execute_st_lazy(a));
     case IO_ERROR: case CATCH_IO_ERROR: case IO_ERROR_WITH_STACK:
     case IO_RETURN: case IO_BIND: case ST_TO_IO: case PUT_STR: case PUT_STR_LN: case GET_LINE: case PRINT_INT:
     case NEW_INT_ARRAY: case READ_INT_ARRAY: case LENGTH_INT_ARRAY:
@@ -4629,7 +4641,7 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case READ_DOUBLE: return read_double(a);
     case DOUBLE_TO_BITS: return double_to_bits(a);
     case DOUBLE_FROM_BITS: return double_from_bits(a);
-    case SEQ: (void)force(a); return b;
+    case SEQ: (void)force_fast(a); return b;
     case PANIC: {
         MlfObj *oa = expect(a,STRING);
         fprintf(stderr,"Runtime: ");
@@ -4735,7 +4747,7 @@ static MlfValue *apply_forced(MlfValue *function, MlfValue *argument) {
 }
 
 static MlfValue *apply(MlfValue *function, MlfValue *argument) {
-    return apply_forced(force(function), argument);
+    return apply_forced(force_fast(function), argument);
 }
 
 /* Follow tail applications/indirections iteratively and update every thunk

@@ -290,7 +290,7 @@ main = do
    machText <- Build.raw directory (two "/usr/bin/uname" "-m")
    let system = O.trim sysText
    let machine = O.trim machText
-   let archiveCflags = RuntimeLibs.compileFlags system gmpFlags
+   let archiveCflags = RuntimeLibs.compileFlags system machine gmpFlags
    runtimeChoice <-
     if eqString freshSetting "1"
      then return (Left "MLF_BENCH_FRESH_RUNTIME=1")

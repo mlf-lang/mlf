@@ -336,7 +336,7 @@ runStandalone selected roots sourceText outputText requestedBuild = do
           gmp <- Build.flagIdentity gmpFlags
           runtime <- findStandaloneRuntime compiler cwd
           let libraries = gmpFlags
-              cflags = RuntimeLibs.compileFlags system libraries
+              cflags = RuntimeLibs.compileFlags system machine libraries
               runtimeDir = O.parent runtime
           runtimeEntries <- O.entries runtimeDir
           let runtimeFiles =

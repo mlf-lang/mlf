@@ -460,14 +460,23 @@ parseDepfile baseDir depText =
       tokens = parseDepfileTokens rhs 0 "" []
    in S.nubBy eqString (S.map (O.join baseDir) tokens)
 
-compileFlags :: String -> [String] -> [String]
-compileFlags system extraFlags =
+linuxX86RuntimeFlags :: String -> String -> [String]
+linuxX86RuntimeFlags system machine =
+  if eqString system "Linux" && (eqString machine "x86_64" || eqString machine "amd64")
+    then ["-fno-plt", "-march=x86-64-v3"]
+    else []
+
+compileFlags :: String -> String -> [String] -> [String]
+compileFlags system machine extraFlags =
   S.append
     ( S.append
         ["-O2", "-std=c11"]
         (S.filter (\f -> (O.starts "-I" f || O.starts "-D" f)) extraFlags)
     )
-    (if eqString system "Windows" then ["-mno-incremental-linker-compatible"] else [])
+    ( S.append
+        (if eqString system "Windows" then ["-mno-incremental-linker-compatible"] else [])
+        (linuxX86RuntimeFlags system machine)
+    )
 
 runCommand :: String -> [String] -> String -> String -> IO ()
 runCommand cwd argv outPath errPath =
