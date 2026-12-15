@@ -849,7 +849,14 @@ A `newtype` defines a distinct type with exactly one constructor and one
 field, as in `newtype Age = Age { unAge :: Int } deriving Eq`. Only `data`
 fields can carry a strictness mark, as in `data P a b = P !a b`.
 
-Both `data` and `newtype` support records in this profile. This script
+Both profiles accept positional declarations such as `newtype Box a = Box a`
+and `newtype Build a = Build (Int -> (a, Int))`. You can pass `Box` as a
+function. Matching `Box _` leaves its argument unevaluated. Forcing
+`Box x` with `seq` forces `x` to weak head normal form, while forcing
+an ordinary lazy `data` constructor leaves its field unevaluated.
+Export `Box(..)` to expose the constructor or `Box` to keep it private.
+
+Only `mlf-haskell-v1` supports records for `data` and `newtype`. This script
 updates one field and uses the selectors `mx` and `my` to compute `42`.
 
 ```haskell

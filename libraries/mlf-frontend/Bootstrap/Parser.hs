@@ -2831,7 +2831,8 @@ validateSharedModule source =
 sharedFrontendDeclsAllowed :: SourceFrontendDecls -> Bool
 sharedFrontendDeclsAllowed decls =
   case decls of
-    SourceFrontendDecls [] [] [] _ [] [] -> True
+    -- Positional newtypes and strict data fields share the ordinary datatype checks.
+    SourceFrontendDecls [] [] _ _ [] [] -> True
     _ -> False
 
 validateSharedModuleSyntax :: SourceModule -> Either String ()
