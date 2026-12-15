@@ -2291,9 +2291,13 @@ runtimeObjectWithPgoResult :: Builder -> J.Json -> IO J.Json
 -- the build directory. Ordinary builds retain their original invocation.
 runtimeObjectWithPgoResult b profile =
   do
+    let system = J.getText "system" "" (tools b)
+    let machine = J.getText "machine" "" (tools b)
     let allFlags = J.getStrings "flags" (J.get "gmp" (tools b))
     let cflags =
-          S.append (S.filter (\f -> (O.starts "-I" f || O.starts "-D" f)) allFlags) (objectFlags b)
+          S.append
+            (S.filter (\f -> (O.starts "-I" f || O.starts "-D" f)) allFlags)
+            (S.append (objectFlags b) (RuntimeLibs.linuxX86RuntimeFlags system machine))
     let inputs =
           info
             ( S.append
@@ -2340,7 +2344,7 @@ runtimeObjectWithPgoResult b profile =
       else do
         let system = J.getText "system" "" (tools b)
             machine = J.getText "machine" "" (tools b)
-            archiveCflags = RuntimeLibs.compileFlags system allFlags
+            archiveCflags = RuntimeLibs.compileFlags system machine allFlags
             probeDir = directory b ++ "/runtime-libs-probe"
         verified <-
           RuntimeLibs.verify

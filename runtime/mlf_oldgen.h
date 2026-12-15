@@ -208,6 +208,16 @@ static inline uint64_t old_now_ns(void) {
 #define OLD_NUM_CLASSES       33u
 #define OLD_MAX_CACHED_EMPTY_CHUNKS 8u                           /* 16 MiB warm */
 
+/* Bounded reuse pool for >16 KiB .. 256 KiB Large Objects (eliminates Linux 4 KiB
+ * mmap/munmap + clear_page_erms churn while bounding RSS via 2-GC idle MADV_FREE/evict).
+ * 16 KiB step matches macOS page size exactly (zero extra padding) and bounds Linux
+ * quantization padding to <16 KiB across 16 bins (16..256 KiB). */
+#define OLD_LARGE_POOL_STEP       16384u                         /* 16 KiB quantized bins */
+#define OLD_LARGE_POOL_BINS       16u                            /* 16..256 KiB */
+#define OLD_LARGE_POOL_MAX_BYTES  (OLD_LARGE_POOL_STEP * OLD_LARGE_POOL_BINS) /* 256 KiB */
+#define OLD_LARGE_POOL_BIN_CAP    16u
+#define OLD_LARGE_POOL_MAX_TOTAL  (16u * 1024u * 1024u)          /* 16 MiB hard cap */
+
 #define OLD_DIR_L1_BITS       14u                                /* bits [47:34] */
 #define OLD_DIR_L2_BITS       13u                                /* bits [33:21] */
 #define OLD_DIR_L1_SIZE       (1u << OLD_DIR_L1_BITS)            /* 16,384 */
@@ -342,6 +352,7 @@ typedef struct OldGenStats {
     uint64_t peak_live_bytes;
     uint64_t large_allocs;
     uint64_t large_freed;
+    uint64_t large_pool_hits;
     uint64_t mark_overflows;
     double total_mark_ms;
     double total_sweep_ms;
@@ -400,6 +411,22 @@ static OldLargeHeader **old_large_index;
 static size_t old_large_index_cap;
 static size_t old_large_index_count;
 static int old_large_index_dirty;
+
+/* Out-of-band BSS pool metadata so MADV_FREE on 100% of a pooled mapping can never
+ * discard intrusive linked-list pointers if the OS reclaims page 0 under pressure. */
+typedef struct OldLargePoolEntry {
+    void *ptr;
+    uint32_t map_bytes;
+    uint8_t idle_cycles;
+    uint8_t advised;
+} OldLargePoolEntry;
+
+static OldLargePoolEntry old_large_pool[OLD_LARGE_POOL_BINS][OLD_LARGE_POOL_BIN_CAP];
+static uint32_t old_large_pool_len[OLD_LARGE_POOL_BINS];
+static size_t old_large_pool_bytes;
+#if defined(MLF_OLDGEN_TEST_HOOKS)
+static int old_test_fail_chunk_allocs;
+#endif
 
 /* Segregated pools */
 static OldSizePool old_pools[OLD_SPAN_KIND_COUNT][OLD_NUM_CLASSES];
@@ -704,6 +731,12 @@ static void old_os_advise_unused(void *start, size_t bytes) {
 }
 
 static OldChunkHeader *old_os_alloc_chunk(void) {
+#if defined(MLF_OLDGEN_TEST_HOOKS)
+    if (old_test_fail_chunk_allocs > 0) {
+        --old_test_fail_chunk_allocs;
+        return NULL;
+    }
+#endif
 #if defined(_WIN32)
     /* OPT-4: Pure VirtualAlloc 2 MiB alignment, zero VirtualAlloc2 / OneCore.lib. */
     for (int attempt = 0; attempt < 4; ++attempt) {
@@ -742,6 +775,11 @@ static OldChunkHeader *old_os_alloc_chunk(void) {
     size_t tail = (size_t)((base + req) - (aligned + OLD_CHUNK_SIZE));
     if (head > 0u) (void)munmap((void *)base, head);
     if (tail > 0u) (void)munmap((void *)(aligned + OLD_CHUNK_SIZE), tail);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (old_verify < 2) {
+        (void)madvise((void *)aligned, (size_t)OLD_CHUNK_SIZE, MADV_HUGEPAGE);
+    }
+#endif
     OldChunkHeader *ch = (OldChunkHeader *)aligned;
     ch->raw_reservation_base = (void *)aligned;
     return ch;
@@ -773,6 +811,72 @@ static void old_os_free_large_raw(void *p, size_t map_bytes) {
 #else
     (void)munmap(p, map_bytes);
 #endif
+}
+
+static size_t old_large_pool_budget(void) {
+    if (old_verify >= 2 || old_max_heap_bytes > 0u) return 0u;
+    return OLD_LARGE_POOL_MAX_TOTAL;
+}
+
+static void old_large_pool_drain_all(void) {
+    for (size_t b = 0u; b < OLD_LARGE_POOL_BINS; ++b) {
+        while (old_large_pool_len[b] > 0u) {
+            OldLargePoolEntry e = old_large_pool[b][--old_large_pool_len[b]];
+            old_large_pool_bytes -= (size_t)e.map_bytes;
+            old_stats.mapped_bytes -= (size_t)e.map_bytes;
+            old_stats.unmapped_bytes += (size_t)e.map_bytes;
+            old_os_free_large_raw(e.ptr, (size_t)e.map_bytes);
+        }
+    }
+}
+
+static void *old_large_pool_pop(size_t bin) {
+    if (old_verify >= 2 || old_max_heap_bytes > 0u) return NULL;
+    if (bin >= OLD_LARGE_POOL_BINS || old_large_pool_len[bin] == 0u) return NULL;
+    OldLargePoolEntry e = old_large_pool[bin][--old_large_pool_len[bin]];
+    old_large_pool_bytes -= (size_t)e.map_bytes;
+    ++old_stats.large_pool_hits;
+    return e.ptr;
+}
+
+static int old_large_pool_try_push(void *ptr, size_t map_bytes, size_t budget) {
+    if (old_verify >= 2 || old_max_heap_bytes > 0u || old_os_page_size > OLD_LARGE_POOL_STEP) return 0;
+    if (map_bytes < OLD_LARGE_POOL_STEP || map_bytes > OLD_LARGE_POOL_MAX_BYTES) return 0;
+    if ((map_bytes % OLD_LARGE_POOL_STEP) != 0u) return 0;
+    size_t bin = (map_bytes / OLD_LARGE_POOL_STEP) - 1u;
+    if (bin >= OLD_LARGE_POOL_BINS || old_large_pool_len[bin] >= OLD_LARGE_POOL_BIN_CAP) return 0;
+    if (old_large_pool_bytes + map_bytes > budget) return 0;
+    OldLargePoolEntry *slot = &old_large_pool[bin][old_large_pool_len[bin]++];
+    slot->ptr = ptr;
+    slot->map_bytes = (uint32_t)map_bytes;
+    slot->idle_cycles = 0u;
+    slot->advised = 0u;
+    old_large_pool_bytes += map_bytes;
+    return 1;
+}
+
+static void old_large_pool_age_and_evict(size_t budget) {
+    for (size_t b = 0u; b < OLD_LARGE_POOL_BINS; ++b) {
+        uint32_t out = 0u;
+        uint32_t len = old_large_pool_len[b];
+        for (uint32_t i = 0u; i < len; ++i) {
+            OldLargePoolEntry e = old_large_pool[b][i];
+            if (e.idle_cycles < 255u) ++e.idle_cycles;
+            if (old_verify >= 2 || e.idle_cycles >= 2u || old_large_pool_bytes > budget) {
+                old_large_pool_bytes -= (size_t)e.map_bytes;
+                old_stats.mapped_bytes -= (size_t)e.map_bytes;
+                old_stats.unmapped_bytes += (size_t)e.map_bytes;
+                old_os_free_large_raw(e.ptr, (size_t)e.map_bytes);
+            } else {
+                if (e.idle_cycles == 1u && !e.advised) {
+                    old_os_advise_unused(e.ptr, (size_t)e.map_bytes);
+                    e.advised = 1u;
+                }
+                old_large_pool[b][out++] = e;
+            }
+        }
+        old_large_pool_len[b] = out;
+    }
 }
 
 /* Portable C stack bounds [low, high) (zero BDWGC dependency; ASan fake-stack safe). */
@@ -955,9 +1059,16 @@ static OldSpanMeta *old_acquire_free_span(OldSpanKind kind, uint8_t size_class) 
     }
     if (!target) {
         if (old_would_exceed_max_heap(OLD_CHUNK_SIZE)) {
-            return NULL;
+            old_large_pool_drain_all();
+            if (old_would_exceed_max_heap(OLD_CHUNK_SIZE)) {
+                return NULL;
+            }
         }
         target = old_create_chunk();
+        if (!target && old_large_pool_bytes > 0u) {
+            old_large_pool_drain_all();
+            target = old_create_chunk();
+        }
         if (!target) return NULL;
     }
     old_free_chunk_hint = target;
@@ -1180,39 +1291,63 @@ static inline void *old_promote_obj32_uninit(void) {
  * ============================================================================ */
 
 static void *old_alloc_large(OldSpanKind kind, size_t payload_bytes, size_t aux_count, int zero_init) {
-    if (payload_bytes > SIZE_MAX - sizeof(OldLargeHeader) - old_os_page_size)
+    size_t align_pad = old_os_page_size > OLD_LARGE_POOL_STEP ? old_os_page_size : OLD_LARGE_POOL_STEP;
+    if (payload_bytes > SIZE_MAX - sizeof(OldLargeHeader) - align_pad)
         old_oom("allocation too large");
     size_t total = sizeof(OldLargeHeader) + payload_bytes;
-    size_t map_bytes = old_align_up(total, old_os_page_size);
+    int poolable = (old_verify < 2 && old_max_heap_bytes == 0u &&
+                    old_os_page_size <= OLD_LARGE_POOL_STEP &&
+                    total <= OLD_LARGE_POOL_MAX_BYTES);
+    size_t map_bytes = poolable ? old_align_up(total, OLD_LARGE_POOL_STEP)
+                                : old_align_up(total, old_os_page_size);
+    size_t pool_bin = poolable ? ((map_bytes / OLD_LARGE_POOL_STEP) - 1u) : OLD_LARGE_POOL_BINS;
 
     /* Watermark / max-heap check before large OS mapping (P0-5 safe) */
+    int has_cached = (poolable && old_large_pool_len[pool_bin] > 0u);
     if (!old_in_gc && !old_in_nursery_gc &&
         ((!old_suppress_direct_gc &&
           (map_bytes >= old_next_gc_bytes ||
            old_bytes_since_gc >= old_next_gc_bytes - map_bytes ||
            old_external_due())) ||
-         old_would_exceed_max_heap(map_bytes))) {
+         (!has_cached && old_would_exceed_max_heap(map_bytes)))) {
         if (old_hooks.pre_major_gc) old_hooks.pre_major_gc();
         old_collect_internal();
     }
-    if (old_would_exceed_max_heap(map_bytes)) {
-        old_oom("out of memory");
-    }
 
-    OldLargeHeader *hdr = (OldLargeHeader *)old_os_alloc_large_raw(map_bytes);
-    if (!hdr) {
-        if (!old_in_gc && !old_in_nursery_gc) {
-            if (old_hooks.pre_major_gc) old_hooks.pre_major_gc();
-            old_collect_internal();
+    int from_pool = 0;
+    OldLargeHeader *hdr = poolable ? (OldLargeHeader *)old_large_pool_pop(pool_bin) : NULL;
+    if (hdr) {
+        from_pool = 1;
+    } else {
+        if (old_would_exceed_max_heap(map_bytes)) {
+            old_large_pool_drain_all();
             if (old_would_exceed_max_heap(map_bytes)) {
                 old_oom("out of memory");
             }
+        }
+        hdr = (OldLargeHeader *)old_os_alloc_large_raw(map_bytes);
+        if (!hdr) {
+            old_large_pool_drain_all();
             hdr = (OldLargeHeader *)old_os_alloc_large_raw(map_bytes);
         }
-        if (!hdr) old_oom("out of memory");
+        if (!hdr) {
+            if (!old_in_gc && !old_in_nursery_gc) {
+                if (old_hooks.pre_major_gc) old_hooks.pre_major_gc();
+                old_collect_internal();
+                old_large_pool_drain_all();
+                if (old_would_exceed_max_heap(map_bytes)) {
+                    old_oom("out of memory");
+                }
+                hdr = (OldLargeHeader *)old_os_alloc_large_raw(map_bytes);
+            }
+            if (!hdr) old_oom("out of memory");
+        }
     }
-    /* Fresh mmap/VirtualAlloc pages are already OS-zeroed; zero_init is satisfied! */
-    (void)zero_init;
+    /* Fresh mmap/VirtualAlloc pages are already OS-zeroed; recycled pool blocks
+     * MUST be explicitly zeroed whenever the caller requests zero_init. */
+    if (from_pool && zero_init) {
+        memset((char *)hdr + sizeof(OldLargeHeader), 0, payload_bytes);
+    }
 
     hdr->prev = NULL;
     hdr->next = old_large_head;
@@ -1235,7 +1370,7 @@ static void *old_alloc_large(OldSpanKind kind, size_t payload_bytes, size_t aux_
 
     old_bytes_since_gc += map_bytes;
     old_stats.total_alloc_bytes += map_bytes;
-    old_stats.mapped_bytes += map_bytes;
+    if (!from_pool) old_stats.mapped_bytes += map_bytes;
     old_stats.meta_bytes += sizeof(OldLargeHeader);
     ++old_stats.large_allocs;
     if (old_stats.mapped_bytes > old_stats.peak_mapped_bytes)
@@ -2102,7 +2237,11 @@ static void old_collect_internal(void) {
         ch = next_ch;
     }
 
-    /* 8. Sweep Large Objects (P0-2: clear freed slots, then re-stamp ALL surviving large objs!). */
+    /* 8. Sweep Large Objects (P0-2: clear freed slots, then re-stamp ALL surviving large objs!).
+     * Age existing reuse-pool entries first (GC+1: MADV_FREE; GC+2: munmap) before caching
+     * newly freed <=256 KiB mappings at idle_cycles=0. */
+    size_t large_pool_budget = old_large_pool_budget();
+    old_large_pool_age_and_evict(large_pool_budget);
     int any_large_freed = 0;
     OldLargeHeader *lh = old_large_head;
     while (lh) {
@@ -2120,11 +2259,13 @@ static void old_collect_internal(void) {
             uintptr_t hi = lo + lh->map_bytes;
             old_dir_set_range(lo, hi, OLD_DIR_NONE, 1);
             freed_bytes += lh->map_bytes;
-            old_stats.mapped_bytes -= lh->map_bytes;
             old_stats.meta_bytes -= sizeof(OldLargeHeader);
-            old_stats.unmapped_bytes += lh->map_bytes;
             ++old_stats.large_freed;
-            old_os_free_large_raw(lh, lh->map_bytes);
+            if (!old_large_pool_try_push(lh, lh->map_bytes, large_pool_budget)) {
+                old_stats.mapped_bytes -= lh->map_bytes;
+                old_stats.unmapped_bytes += lh->map_bytes;
+                old_os_free_large_raw(lh, lh->map_bytes);
+            }
         }
         lh = next_lh;
     }
@@ -2308,6 +2449,9 @@ static MLF_UNUSED_OK void old_init(const OldGenHooks *hooks, uintptr_t stack_bot
 
 static MLF_UNUSED_OK void old_set_max_heap_bytes(size_t bytes) {
     old_max_heap_bytes = bytes;
+    if (bytes > 0u && old_large_pool_bytes > 0u) {
+        old_large_pool_drain_all();
+    }
     if (bytes > 0u && bytes >= 512u * 1024u) {
         if (old_next_gc_bytes > bytes / 2u) {
             old_next_gc_bytes = bytes / 2u;
