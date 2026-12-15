@@ -4,7 +4,9 @@ module SessionGraftFixtures where
 
 import Control.Monad (forM_, unless)
 import qualified OracleTypes as T
+import qualified Bootstrap.Types as Raw
 import qualified GraphModel as G
+import qualified SessionOracle as Oracle
 import qualified Bootstrap.Graph.Solver as S
 import qualified SolverModel as OldS
 import qualified Bootstrap.IntMap as IM
@@ -38,9 +40,11 @@ sameOutcome label expected actual = case (expected, actual) of
     unless (B.v_eqString first second) (fail (label ++ ": changed rejection: " ++ B.unpack first ++ " / " ++ B.unpack second))
   (T.Right first, T.Right second) -> do
     unless (sameGraph first second) (fail (label ++ ": changed full graph, aliases, binders, flags or fresh counter"))
-    _ <- right (label ++ " validate reference") (G.validateGraph first)
-    _ <- right (label ++ " validate candidate") (G.validateGraph second)
-    pure ()
+    right (label ++ " validate reference") (G.validateGraph first)
+    -- Equal entries alone do not prove equivalent lookups. Reuse the pure
+    -- validation only for identical trees, including routing and counts.
+    unless (Oracle.sameGraphPhysical first second) $
+      right (label ++ " validate candidate") (G.validateGraph second)
   (T.Left message, T.Right _) -> fail (label ++ ": accepted rejected input: " ++ B.unpack message)
   (T.Right _, T.Left message) -> fail (label ++ ": rejected accepted input: " ++ B.unpack message)
 
@@ -321,6 +325,14 @@ fragmentValidationControls = do
 
 guardControls :: IO ()
 guardControls = do
+  -- A corrupted routing prefix can leave the entire enumeration intact.
+  -- Such a candidate must still take its own validation path.
+  case poly of
+    T.Graph (Raw.IntMap (Raw.IntMapBin n p l r)) links next -> do
+      let changed = T.Graph (Raw.IntMap (Raw.IntMapBin n (p + 1) l r)) links next
+      unless (sameGraph poly changed && not (Oracle.sameGraphPhysical poly changed))
+        (fail "logical graph equality masked a changed Patricia prefix")
+    _ -> fail "expected a branching graph for the routing control"
   initial <- right "guard prepare" (S.prepare poly)
   (root, _, frontier, expanded) <- right "guard expansion" (S.expanded 2 8 initial)
   let graph = S.graph expanded
