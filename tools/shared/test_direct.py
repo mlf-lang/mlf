@@ -22,14 +22,16 @@ except ImportError:
     resource = None
 
 ROOT = Path(__file__).resolve().parents[2]
+# In the serial command the parser banner follows the recursive cases. The
+# parallel route must return those same bytes, in the same order.
+FRONTEND_PARTS = (
+    ('programs', b'shared frontend: qualified recursive inference checks passed\n'),
+    ('declarations', b'shared frontend: declaration provenance and declared forall field checks passed\n'
+                     b'shared frontend: recursive inference checks passed\n'),
+    ('grammar', b'shared frontend: parser and namespace checks passed\n'),
+)
 FRONTEND_CASES = [
-    # --frontend runs the maintained recursive/evidence checks before its
-    # final parser success banner. Require every banner in order, not only the suffix.
-    ('frontend', '--frontend',
-     b'shared frontend: qualified recursive inference checks passed\n'
-     b'shared frontend: declaration provenance and declared forall field checks passed\n'
-     b'shared frontend: recursive inference checks passed\n'
-     b'shared frontend: parser and namespace checks passed\n'),
+    ('frontend', '--frontend', b''.join(output for _, output in FRONTEND_PARTS)),
     ('native-first', '--native-first', b'shared frontend: first native semantics checks passed\n'),
     ('native-second', '--native-second', b'shared frontend: checks passed\n'),
 ]
@@ -554,7 +556,7 @@ class CommandRunner:
             self.save()
 
 
-def main(*, runner_factory=CommandRunner):
+def main(*, runner_factory=CommandRunner, frontend_groups=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, required=True)
     parser.add_argument('--build-receipt', type=Path)
@@ -615,6 +617,9 @@ def main(*, runner_factory=CommandRunner):
             raise RuntimeError('panic failed for unrelated reason')
         runner.run('panic-child-reaped', [process_helper, 'assert-gone', work / 'panic.pid'])
         for name, option, expected in FRONTEND_CASES:
+            if name == 'frontend' and producer['optimization'] == '2' and frontend_groups is not None:
+                frontend_groups(runner, binaries / 'shared-frontend', budgets[name])
+                continue
             runner.run('shared-frontend-' + name, [binaries / 'shared-frontend', option], expected=expected,
                        timeout=budgets[name])
         runner.run('ordered-map', [sys.executable, '-B', ROOT / 'tools/shared/test_ordered_map.py',
