@@ -492,7 +492,7 @@ def main():
                 manifest['builtin_interface'] == 'mlf-primitive/shared-haskell-v1/19',
                 'this finite suite requires the UTF-8 byte-length primitive ABI')
         lexer = (source / 'libraries/mlf-frontend/Bootstrap/Lexer.hs').read_text()
-        require(re.findall(r'^  primitiveAbi = "([^"]+)"', lexer, re.MULTILINE) == [manifest['primitive_abi']],
+        require(re.findall(r'^primitiveAbi = "([^"]+)"', lexer, re.MULTILINE) == [manifest['primitive_abi']],
                 'package native primitive ABI differs from the source inventory')
         objects = producer.get('object_inputs', {})
         require(objects, 'producer object/interface inventory missing')
