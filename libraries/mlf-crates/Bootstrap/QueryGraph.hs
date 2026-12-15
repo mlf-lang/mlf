@@ -33,12 +33,6 @@ module Bootstrap.QueryGraph where {
   validHash text = stringLength text == 64 && validHashFrom text 0;
   validHashFrom text index = if index == 64 then True else let { c = stringCodeAt text index } in
     ((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) && validHashFrom text (index + 1);
-  command = commandIn "";
-  commandIn directory args = do {
-    actual <- Host.hostArguments args;
-    runProcess directory (concatMapString (\field -> field ++ stringFromCode 0)
-      (append ["1800","","",""] actual))
-  };
   encodeHashed = encodeHashedUsing W.defaultLimits;
   encodeHashedUsing limits value = do {
     result <- W.encodeAtoms A.termAtomShapes limits 6 [value];
@@ -56,8 +50,8 @@ module Bootstrap.QueryGraph where {
   beginMemory configuration = ioReturn (Right (Session MemoryStore configuration "" M.empty M.empty M.empty));
   begin :: String -> String -> IO (Either String Session);
   begin path configuration = do {
-    code <- command ["/bin/mkdir","-p",path ++ "/results",path ++ "/generations",path ++ "/staging"];
-    if code /= 0 then ioReturn (Left "cannot create query graph directory") else do {
+    made <- Host.mkdirNative [path ++ "/results",path ++ "/generations",path ++ "/staging"];
+    if not made then ioReturn (Left "cannot create query graph directory") else do {
       let { empty = Session (DirectoryStore path) configuration "" M.empty M.empty M.empty };
       pointer <- readValue (path ++ "/CURRENT") Nothing;
       case pointer of {
@@ -541,7 +535,7 @@ module Bootstrap.QueryGraph where {
   -- long first path forms a one-file batch, so the split always makes progress.
   moveBatch remaining count paths = case paths of {
     [] -> (,) [] [];
-    (:) path rest -> let { cost = 4 * (stringLength (fst path) + 1) } in
+    (:) path rest -> let { cost = 4 * (stringLength (fst path) + stringLength (snd path) + 2) } in
       if count == 0 || (count < 64 && cost > remaining) then (,) [] paths else
         let { next = moveBatch (remaining - cost) (count - 1) rest }
         in (,) ((:) path (fst next)) (snd next)
@@ -550,28 +544,12 @@ module Bootstrap.QueryGraph where {
   moveResults failpoint directory paths = case paths of {
     [] -> ioReturn (Right ());
     _ -> do {
-      -- The native Windows helper accepts one source and an exact target file;
-      -- POSIX mv also accepts multiple sources followed by their target directory.
-      windows <- Host.isWindows;
-      moveResultsMode windows failpoint directory paths
-    }
-  };
-  moveResultsMode :: Bool -> String -> String -> [] ((,) String String) -> IO (Either String ());
-  moveResultsMode windows failpoint directory paths = case paths of {
-    [] -> ioReturn (Right ());
-    (:) first rest -> do {
-      let { batch = if windows then (,) [first] rest else moveBatch 32768 64 paths;
-        absolute path = if Host.absolutePath path then path else "./" ++ path;
-        destinations = if windows then [absolute (snd first)] else ["results"] };
-      -- Resolve generated names beneath the same cache directory. Keeping the
-      -- common prefix out of argv lets the unchanged byte/count bounds batch
-      -- equally well in short and long checkout paths.
-      code <- commandIn directory (append ["/bin/mv","-f"]
-        (append (map (compose absolute fst) (fst batch)) destinations));
-      if code /= 0 then ioReturn (Left "cannot publish query result batch") else
+      let { batch = moveBatch 32768 64 paths };
+      ok <- Host.renameBatchNative directory (fst batch);
+      if not ok then ioReturn (Left "cannot publish query result batch") else
         if eqString failpoint "after-result-batch"
           then ioReturn (Left "query publication interrupted after a result batch")
-          else moveResultsMode windows failpoint directory (snd batch)
+          else moveResults failpoint directory (snd batch)
     }
   };
   data QueryId = QueryId;

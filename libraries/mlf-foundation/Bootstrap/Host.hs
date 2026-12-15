@@ -163,3 +163,49 @@ hostArguments argv =
       else do
         host <- windowsHost
         ioReturn (argumentsFor True host argv)
+
+hasNul :: String -> Int -> Bool
+hasNul text index =
+  if index >= stringLength text
+    then False
+    else stringCodeAt text index == 0 || hasNul text (index + 1)
+
+packProcessFields :: [String] -> String
+packProcessFields fields = concatMapString (\field -> field ++ stringFromCode 0) fields
+
+mkdirNative :: [String] -> IO Bool
+mkdirNative paths =
+  if null paths || any (\p -> eqString p "" || hasNul p 0) paths
+    then ioReturn False
+    else do
+      reply <- processSupervisor (packProcessFields ("MLF-PROCESS-1" : "mkdir-p" : paths))
+      ioReturn (eqString reply "0\0")
+
+-- Returns "" on success, "exdev" on cross-device rename, "error" otherwise.
+renameNative :: String -> String -> IO String
+renameNative source destination =
+  if eqString source "" || eqString destination "" || hasNul source 0 || hasNul destination 0
+    then ioReturn "error"
+    else do
+      reply <- processSupervisor (packProcessFields ["MLF-PROCESS-1", "rename", source, destination])
+      if eqString reply "0\0"
+        then ioReturn ""
+        else
+          if stringLength reply >= 7 && eqString (stringSlice reply (stringLength reply - 7) 7) "\0exdev\0"
+            then ioReturn "exdev"
+            else ioReturn "error"
+
+renameBatchNative :: String -> [(String, String)] -> IO Bool
+renameBatchNative directory pairs =
+  if null pairs
+    then ioReturn True
+    else
+      if hasNul directory 0
+        || any (\(src, dst) -> eqString src "" || eqString dst "" || hasNul src 0 || hasNul dst 0) pairs
+        then ioReturn False
+        else do
+          let flattened = concatMap (\(src, dst) -> [src, dst]) pairs
+          reply <-
+            processSupervisor
+              (packProcessFields ("MLF-PROCESS-1" : "rename-batch" : directory : flattened))
+          ioReturn (eqString reply "0\0")
