@@ -4,8 +4,8 @@ from pathlib import Path
 import argparse
 import hashlib
 import json
-import re
 
+import bitstream_fixture as fixture_source
 from default_stdlib import configuration
 from test_direct import CommandRunner, authenticate_build, sha
 
@@ -40,20 +40,6 @@ def expected(case):
     return f'{end}\n{hashlib.sha256(result).hexdigest()}\n'.encode()
 
 
-def extract(text):
-    ranges = [('  putBits ::', '  putText ::'),
-              ('  packWriterState ::', '  packedRefs ::'),
-              ('  putOwnedSymbolSizes ::', '  data Cursor')]
-    parts = []
-    for start, end in ranges:
-        starts = list(re.finditer('^' + re.escape(start), text, re.M))
-        ends = list(re.finditer('^' + re.escape(end), text, re.M))
-        if len(starts) != 1 or len(ends) != 1 or starts[0].start() >= ends[0].start():
-            raise ValueError('symbol writer extraction boundary changed')
-        parts.append(text[starts[0].start():ends[0].start()])
-    return '\n'.join(parts)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-receipt', type=Path, required=True)
@@ -80,16 +66,16 @@ def main():
         source = ROOT / 'libraries/mlf-crates/Bootstrap/Bitstream.hs'
         template = ROOT / 'tools/shared/fixtures/SymbolPrefixNative.hs.txt'
         inputs = [receipt, source, template, Path(__file__).resolve(),
-                  ROOT / 'tools/shared/test_direct.py', ROOT / 'tools/shared/default_stdlib.py',
+                  Path(fixture_source.__file__).resolve(), ROOT / 'tools/shared/test_direct.py',
+                  ROOT / 'tools/shared/default_stdlib.py',
                   ROOT / 'runtime/mlf_runtime.c', *sorted((ROOT / 'runtime').glob('*.h')),
                   Path(native['clang']), build / 'bin/emlf']
         inputs += [Path(p) for p in native['link_args'] if Path(p).is_absolute()]
         record['inputs'] = {str(p): sha(p) for p in inputs}
-        body = template.read_text()
-        if body.count('  -- INSERT_ACTUAL_SYMBOL_WRITERS') != 1:
-            raise ValueError('symbol fixture insertion boundary changed')
         portable = output / 'SymbolNative.hs'
-        portable.write_text(body.replace('  -- INSERT_ACTUAL_SYMBOL_WRITERS', extract(source.read_text())))
+        portable.write_text(fixture_source.insert_writers(
+            template.read_text(), '-- INSERT_ACTUAL_SYMBOL_WRITERS',
+            fixture_source.symbol_writers(source.read_text())))
         include = ['-i', ROOT / 'libraries/mlf-foundation']
         emitted = runner.run('emit-native', [build / 'bin/emlf', *include,
                              '--emit-llvm-gc', portable], timeout=300)

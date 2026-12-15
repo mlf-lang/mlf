@@ -848,6 +848,7 @@
     "command": [
       "python3",
       "-B",
+      "tools/shared/test_fixture_extraction.py",
       "tools/shared/test_framework_controls.py",
       "tools/shared/test_framework_policy.py",
       "tools/shared/test_generated_string_pool.py",

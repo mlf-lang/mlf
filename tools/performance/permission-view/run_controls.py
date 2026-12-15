@@ -26,6 +26,15 @@ from receipt_selection import inventory_json, select
 PREFIX = 'permission-view/'
 
 
+def candidate_graph(raw):
+    lines = raw.splitlines(keepends=True)
+    headers = [i for i, line in enumerate(lines) if line.startswith(b'module ')]
+    if len(headers) != 1 or lines[headers[0]] != b'module Bootstrap.Graph where\n':
+        raise ValueError('expected a unique Bootstrap.Graph layout header')
+    lines[headers[0]] = b'module CandidateGraph where\n'
+    return b''.join(lines)
+
+
 def main():
     checks = [line.removeprefix('PASS ') for line in EXPECTED.decode().splitlines()]
     if sys.argv[1:2] == ['--framework-list']:
@@ -58,10 +67,8 @@ def main():
         with H.SerialLock(ROOT/'.mlf-build'):
             auth = H.authenticate(producer, a.producer_source)
             raw = (ROOT / MODULE).read_bytes()
-            header = b'module Bootstrap.Graph where {'
-            H.require(raw.count(header) == 1, 'unique candidate module header')
             candidate = out / 'CandidateGraph.hs'
-            candidate.write_bytes(raw.replace(header, b'module CandidateGraph where {'))
+            candidate.write_bytes(candidate_graph(raw))
             sources = [*MODEL_SOURCES, candidate, HERE / 'Main.hs']
             objects = out/'objects'; shutil.copytree(producer/'objects', objects)
             for suffix in ['.o', '.hi']: (objects/('Main'+suffix)).unlink(missing_ok=True)
