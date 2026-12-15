@@ -118,6 +118,7 @@ class VerifierTests(unittest.TestCase):
         invalid = b'not a binary payload'
         cases = [
             (digest, payload[:-1] + bytes([payload[-1] ^ 1]), 'query payload SHA256'),
+            (digest, tree_document([n(77, integer(4))], schema=6), 'query payload SHA256'),
             (v.sha(invalid), invalid, 'file length cap/header'),
         ]
         for expected, raw, reason in cases:
