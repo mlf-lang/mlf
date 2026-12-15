@@ -6,6 +6,7 @@ import Bootstrap.Types hiding (Core(..))
 import Bootstrap.RuntimeIR
 import qualified Package.OS as O
 import qualified Bootstrap.Std as S
+import qualified Bootstrap.Set as Set
 import qualified Bootstrap.Map as BootstrapMap
 import qualified Bootstrap.Compiler as Compiler
 import qualified Bootstrap.Module as Modules
@@ -18,7 +19,9 @@ import qualified Bootstrap.Data as Data
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.CrateCodegen as Cache
+import qualified Bootstrap.NativeCrate as NativeCrate
 import qualified Bootstrap.LLVM as LLVM
+import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.X.Pretty as Pretty
 import qualified Tests.Helpers as H
@@ -153,7 +156,7 @@ crateInputDependencies directory = do
   H.assert (Cache.inputReused second) "entry-independent recursive body reran the optimizer"
   sameCode (Cache.codeChunks first) second
   key <- H.right (LLVM.crateInputKey False original)
-  H.assert (H.contains "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1" key) "crate input key omits its format"
+  H.assert (H.contains "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1-STEP3B1A-1" key) "crate input key omits its format"
   checkedKey <- H.right (LLVM.checkedInputKey False original)
   prepared <- H.right (LLVM.prepareChecked False original)
   H.assert (S.all (H.contains "mlf_require_runtime_v10_abi") ((:) key ((:) checkedKey ((:) (LLVM.preparedKey prepared) [])))) "code generation key omits the current runtime ABI"
@@ -205,10 +208,217 @@ opaque = System.withScratch (\directory -> do
     Left (CompileError ModuleResolution message) -> H.assert (H.contains "not in scope" message || H.contains "not exported" message) message
     _ -> H.fail "private prepared entry constructor escaped module resolution"
   System.removeFile path
+  crossCrateNewtypeErasure directory
   staleVisibility directory)
 
-compileFixture :: String -> String -> String -> [] String -> String -> String -> String -> IO ()
-compileFixture directory identity entry dependencies prefix moduleName text = do
+crossCrateNewtypeErasure :: String -> IO ()
+crossCrateNewtypeErasure directory = do
+  let prov = directory ++ "/nt-provider"
+  let cons = directory ++ "/nt-consumer"
+  let hidden = directory ++ "/nt-hidden"
+  let plain = directory ++ "/nt-plain"
+  let mainOnly = directory ++ "/nt-mainonly"
+  let badVis = directory ++ "/nt-badvis"
+  let provDep = prov ++ ".mlfci"
+  let hiddenDep = hidden ++ ".mlfci"
+  compileFixture directory "nt-provider" "" [] prov "NtProv"
+    ( "module NtProv (BoxInt(..), WrapFn(..), mkBox, unBox, applyWrap) where\n"
+        ++ "import MLF.Primitive\n"
+        ++ "newtype BoxInt = BoxInt Int\n"
+        ++ "newtype WrapFn a = WrapFn (Int -> a)\n"
+        ++ "mkBox :: Int -> BoxInt\n"
+        ++ "mkBox n = BoxInt n\n"
+        ++ "unBox :: BoxInt -> Int\n"
+        ++ "unBox (BoxInt n) = n\n"
+        ++ "applyWrap :: forall a. WrapFn a -> Int -> a\n"
+        ++ "applyWrap (WrapFn f) n = f n\n"
+    )
+  compileFixture directory "nt-hidden" "" [] hidden "NtHidden"
+    ( "module NtHidden (Secret, mkSecret, unSecret, dropSecret) where\n"
+        ++ "import MLF.Primitive\n"
+        ++ "newtype Secret = MkSecret Int\n"
+        ++ "mkSecret :: Int -> Secret\n"
+        ++ "mkSecret n = MkSecret n\n"
+        ++ "unSecret :: Secret -> Int\n"
+        ++ "unSecret (MkSecret n) = n\n"
+        ++ "dropSecret :: Secret -> Int\n"
+        ++ "dropSecret (MkSecret _) = 42\n"
+    )
+  compileFixture directory "nt-plain" "" [] plain "NtPlain"
+    ( "module NtPlain (Secret, mkPlain, unPlain) where\n"
+        ++ "import MLF.Primitive\n"
+        ++ "data Secret = MkSecret Int\n"
+        ++ "mkPlain :: Int -> Secret\n"
+        ++ "mkPlain n = MkSecret n\n"
+        ++ "unPlain :: Secret -> Int\n"
+        ++ "unPlain (MkSecret n) = n\n"
+    )
+  compileFixture directory "nt-mainonly" "NtMainOnly" [] mainOnly "NtMainOnly"
+    ( "module NtMainOnly (main) where\n"
+        ++ "import MLF.Primitive\n"
+        ++ "newtype Priv = MkPriv Int\n"
+        ++ "main = case MkPriv 7 of { MkPriv x -> x }\n"
+    )
+  compileFixture directory "nt-consumer" "" ((:) provDep ((:) hiddenDep [])) cons "NtCons"
+    ( "module NtCons (satRoundtrip, hoMap, hoUnsat, botLazy, botStrict, applyFn, useHidden) where\n"
+        ++ "import MLF.Primitive\n"
+        ++ "import NtProv\n"
+        ++ "import NtHidden\n"
+        ++ "mapWith :: forall a b. (a -> b) -> [] a -> [] b\n"
+        ++ "mapWith f xs = case xs of { [] -> []; (:) x rest -> (:) (f x) (mapWith f rest) }\n"
+        ++ "satRoundtrip :: Int -> Int\n"
+        ++ "satRoundtrip n = case BoxInt (n + 1) of { BoxInt x -> x }\n"
+        ++ "hoMap :: [] Int -> [] BoxInt\n"
+        ++ "hoMap xs = mapWith BoxInt xs\n"
+        ++ "hoUnsat :: Int -> BoxInt\n"
+        ++ "hoUnsat n = let { f = BoxInt } in f n\n"
+        ++ "botLazy :: Int\n"
+        ++ "botLazy = case panic \"bot\" of { BoxInt _ -> 42 }\n"
+        ++ "botStrict :: Int\n"
+        ++ "botStrict = seq (BoxInt (panic \"bot\")) 1\n"
+        ++ "applyFn :: Int -> Int\n"
+        ++ "applyFn k = applyWrap (WrapFn (\\x -> x + k)) 10\n"
+        ++ "useHidden :: Int -> Int\n"
+        ++ "useHidden n = unSecret (mkSecret n) + dropSecret (panic \"bot\")\n"
+    )
+  -- Visibility isolation negative control: hidden constructor MkSecret MUST NOT leak downstream.
+  let badPath = badVis ++ ".emlf"
+  let prefixSource = "-- mlf:syntax mlf-haskell-v1\nmodule NtBad where\nimport NtHidden\nmain = "
+  badCompiled <- tryCompileFixture directory "nt-badvis" "NtBad" ((:) hiddenDep []) badVis "NtBad" (prefixSource ++ "MkSecret 1\n")
+  case badCompiled of
+    Left msg -> H.assert (eqString msg (badPath ++ ": name is not in scope: MkSecret")) msg
+    Right _ -> H.fail "hidden newtype constructor MkSecret leaked into downstream module scope"
+
+  goodCompiled <- tryCompileFixture directory "nt-badvis" "NtBad" ((:) hiddenDep []) badVis "NtBad" (prefixSource ++ "mkSecret 1\n")
+  _ <- H.right goodCompiled
+
+  builtinObj <- H.right Artifact.builtinPrelude
+  provMetaRes <- Artifact.readInterface provDep
+  provMeta <- H.right provMetaRes
+  provObjRes <- Artifact.readObject (prov ++ ".mlfco") provMeta
+  provObj <- H.right provObjRes
+  hiddenMetaRes <- Artifact.readInterface hiddenDep
+  hiddenMeta <- H.right hiddenMetaRes
+  hiddenObjRes <- Artifact.readObject (hidden ++ ".mlfco") hiddenMeta
+  hiddenObj <- H.right hiddenObjRes
+  plainMetaRes <- Artifact.readInterface (plain ++ ".mlfci")
+  plainMeta <- H.right plainMetaRes
+  plainObjRes <- Artifact.readObject (plain ++ ".mlfco") plainMeta
+  plainObj <- H.right plainObjRes
+  mainOnlyMetaRes <- Artifact.readInterface (mainOnly ++ ".mlfci")
+  mainOnlyMeta <- H.right mainOnlyMetaRes
+  mainOnlyObjRes <- Artifact.readObject (mainOnly ++ ".mlfco") mainOnlyMeta
+  mainOnlyObj <- H.right mainOnlyObjRes
+  consMetaRes <- Artifact.readInterface (cons ++ ".mlfci")
+  consMeta <- H.right consMetaRes
+  consObjRes <- Artifact.readObject (cons ++ ".mlfco") consMeta
+  consObj <- H.right consObjRes
+
+  -- P1-2: hidden constructor stays absent from public .mlfci frontendNewtypes, yet recovered for owner erasure.
+  H.assert (S.null (Modules.frontendNewtypes (Artifact.crateFrontend hiddenMeta))) "hidden newtype leaked into public .mlfci frontendNewtypes"
+  let secretKey = Artifact.definitionName "nt-hidden" (Modules.Entity "NtHidden" "$newtype$MkSecret" Modules.Value)
+  case Cache.interfaceNewtypeRows hiddenMeta of
+    (:) ((,,) _ _ key) [] -> H.assert (eqString key secretKey) "owner recovered the wrong hidden wrapper"
+    _ -> H.fail "owner failed to recover hidden newtype MkSecret"
+  H.assert (S.not (Set.member compareString secretKey (Artifact.exportedBindingNames hiddenMeta))) "private wrapper exposed as a public binding"
+  H.assert (S.null (Modules.frontendNewtypes (Artifact.crateFrontend mainOnlyMeta))) "main-only newtype leaked into public .mlfci frontendNewtypes"
+  H.assert (S.length (Cache.interfaceNewtypeRows mainOnlyMeta) == 1) "main-only owner failed to recover private newtype MkPriv"
+  H.assert (S.null (Cache.interfaceNewtypeRows plainMeta)) "ordinary 1-field data NtPlain.Secret misclassified as newtype"
+
+  let checkPrivate = \ifaces -> case Cache.closureNewtypeRows ifaces of
+        (:) ((,,) _ _ key) [] -> H.assert (eqString key secretKey) "same-spelling ordinary data captured the wrapper"
+        _ -> H.fail "unexpected number of private newtype rows"
+  checkPrivate ((:) hiddenMeta ((:) plainMeta []))
+  checkPrivate ((:) plainMeta ((:) hiddenMeta []))
+  case hiddenMeta of
+    Artifact.CrateInterface cid deps mods exports imports ds cs inst layouts bs entry fp protection frontend -> do
+      let altered = \owners -> \decls -> Artifact.CrateInterface cid deps owners exports imports ds cs inst decls bs entry fp protection frontend
+      H.assert (S.null (Cache.interfaceNewtypeRows (altered [] layouts))) "accepted wrapper owner outside crate modules"
+      let wrongParent = Artifact.definitionName cid (Modules.Entity "NtHidden" "Other" Modules.Datatype)
+      let ctor = Artifact.definitionName cid (Modules.Entity "NtHidden" "MkSecret" (Modules.Constructor "Secret"))
+      let stale = DataDecl wrongParent [] ((:) (ConstructorDecl ctor ((:) (Applied "Int" []) [])) [])
+      H.assert (S.null (Cache.interfaceNewtypeRows (altered mods ((:) stale [])))) "accepted mismatched constructor parent"
+
+  -- Provider, hidden-ctor owner, main-only, and plain-data control emission assertions.
+  let provSha = "0000000000000000000000000000000000000000000000000000000000000001"
+  let hiddenSha = "0000000000000000000000000000000000000000000000000000000000000002"
+  let plainSha = "0000000000000000000000000000000000000000000000000000000000000003"
+  let consSha = "0000000000000000000000000000000000000000000000000000000000000004"
+  provOuter <- H.right (NativeCrate.emitLibraryFromObjects provSha ((:) builtinObj ((:) provObj [])) provObj)
+  provEmitted <- H.right provOuter
+  let provLL = S.concatStrings (S.fst provEmitted)
+  let provContract = S.snd provEmitted
+  H.assert (S.not (H.contains "@mlf.construct.1(" provLL)) "provider newtype library still allocates unary constructor"
+  hiddenOuter <- H.right (NativeCrate.emitLibraryFromObjects hiddenSha ((:) builtinObj ((:) hiddenObj [])) hiddenObj)
+  hiddenEmitted <- H.right hiddenOuter
+  let hiddenLL = S.concatStrings (S.fst hiddenEmitted)
+  H.assert (S.not (H.contains "@mlf.construct.1(" hiddenLL)) "hidden-ctor owner library still allocates unary constructor for escaping mkSecret"
+  plainOuter <- H.right (NativeCrate.emitLibraryFromObjects plainSha ((:) builtinObj ((:) plainObj [])) plainObj)
+  plainEmitted <- H.right plainOuter
+  let plainLL = S.concatStrings (S.fst plainEmitted)
+  H.assert (H.contains "@mlf.construct.1(" plainLL) "negative control: ordinary 1-field data NtPlain.Secret did not emit @mlf.construct.1("
+
+  -- Main-only checked emission (IR path) erases private MkPriv.
+  mainOnlyChecked <- H.right (Artifact.linkCheckedObjects ((:) builtinObj ((:) mainOnlyObj [])) "nt-mainonly")
+  mainOnlyChunks <- H.right (LLVM.emitCheckedChunksWithNewtypes (Cache.interfaceNewtypeRows mainOnlyMeta) False mainOnlyChecked)
+  H.assert (S.not (H.contains "@mlf.construct.1(" (S.concatStrings mainOnlyChunks))) "main-only IR emission still allocates private newtype MkPriv"
+
+  -- Keep the consumer with unfoldings, then exercise direct imports without inlining.
+  let objects = (:) builtinObj ((:) provObj ((:) hiddenObj ((:) consObj [])))
+  consOuter <- H.right (NativeCrate.emitLibraryFromObjects consSha objects consObj)
+  consEmitted <- H.right consOuter
+  let provNtKeys = S.map (\((,,) _ _ w) -> w) (Modules.frontendNewtypes (Artifact.crateFrontend provMeta))
+  checkConsumerSlots provNtKeys (S.concatStrings (S.fst consEmitted)) (S.snd consEmitted)
+  checkDirectConsumer provContract provNtKeys consSha (S.map Artifact.objectInterface objects) consObj
+
+checkDirectConsumer :: NativeCrate.Contract -> [] String -> String -> [] Artifact.CrateInterface -> Artifact.CrateObject -> IO ()
+checkDirectConsumer provContract provNtKeys consSha headers consObj = do
+  let owner = NativeCrate.contractCrate provContract
+  let provSha = NativeCrate.contractIdentity provContract
+  let exports = NativeCrate.contractExports provContract
+  let provider = \(Codegen.DirectWorkerExport slot arity order) ->
+        (,) (S.fst (S.index exports slot)) (NativeCrate.DirectProviderWorker owner provSha slot arity order)
+  let providers = BootstrapMap.fromList compareString (S.map provider (NativeCrate.contractDirectWorkers provContract))
+  let provNtSlots = S.filter (\((,) _ ((,) key _)) -> S.elem eqString key provNtKeys) (S.mapIndexed (,) exports)
+  H.assert (S.length provNtSlots == 2) "expected 2 provider export slots for $newtype$BoxInt and $newtype$WrapFn"
+  outer <- H.right (NativeCrate.emitLibraryWithDirect BootstrapMap.empty providers consSha headers consObj)
+  (,) chunks contract <- H.right outer
+  let consLL = S.concatStrings chunks
+  let symbol = \slot -> "@mlf_crate_" ++ provSha ++ "_w_" ++ showInt slot ++ "("
+  let applyKey = Artifact.definitionName owner (Modules.Entity "NtProv" "applyWrap" Modules.Value)
+  case NativeCrate.contractDirectImports contract of
+    (:) (NativeCrate.DirectImportUse crate identity slot impSlot arity _) [] -> do
+      H.assert (eqString crate owner && eqString identity provSha && arity == 2
+        && eqString (S.fst (S.index exports slot)) applyKey
+        && eqString (S.fst (S.index (NativeCrate.contractImports contract) impSlot)) applyKey)
+        "expected direct import of NtProv.applyWrap"
+      H.assert (H.contains ("call ptr " ++ symbol slot) consLL) "missing direct call to NtProv.applyWrap"
+    _ -> H.fail "expected only NtProv.applyWrap as a direct import"
+  S.mapM_ (\((,) slot ((,) key _)) -> do
+    case BootstrapMap.lookup compareString key providers of
+      Just (NativeCrate.DirectProviderWorker _ _ actual 1 _) -> H.assert (actual == slot) ("wrong direct worker slot for " ++ key)
+      _ -> H.fail ("missing unary direct worker for " ++ key)
+    H.assert (S.not (H.contains (symbol slot) consLL)) ("consumer library directly called provider newtype wrapper slot: " ++ symbol slot)) provNtSlots
+  checkConsumerSlots provNtKeys consLL contract
+
+checkConsumerSlots :: [] String -> String -> NativeCrate.Contract -> IO ()
+checkConsumerSlots provNtKeys consLL contract = do
+  H.assert (S.not (H.contains "@mlf.construct.1(" consLL)) "consumer newtype library still allocates unary constructor for BoxInt/WrapFn"
+  -- Also verify consumer does not keep live loads/stores for imported newtype wrapper slots.
+  let consImports = S.mapIndexed (,) (NativeCrate.contractImports contract)
+  let consNtImpSlots = S.filter (\((,) _ ((,) key _)) -> S.elem eqString key provNtKeys) consImports
+  H.assert (S.length consNtImpSlots == 2) "expected 2 consumer import slots for $newtype$BoxInt and $newtype$WrapFn"
+  S.mapM_ (\((,) impIdx _) -> do
+    let gepStatic = "_globals, i32 0, i32 1, i64 " ++ showInt impIdx ++ ")"
+    let gepInit = "_globals, i32 0, i32 1, i64 " ++ showInt impIdx ++ "\n"
+    let loadInit = "load ptr, ptr %imp.src." ++ showInt impIdx ++ ","
+    H.assert (S.not (H.contains gepStatic consLL)) ("consumer body kept static load of imported newtype wrapper slot " ++ showInt impIdx)
+    H.assert (S.not (H.contains gepInit consLL)) ("consumer adapter kept live store of imported newtype wrapper slot " ++ showInt impIdx)
+    H.assert (S.not (H.contains loadInit consLL)) ("consumer adapter kept live load of imported newtype wrapper slot " ++ showInt impIdx)) consNtImpSlots
+  return ()
+
+tryCompileFixture :: String -> String -> String -> [] String -> String -> String -> String -> IO (Either String ())
+tryCompileFixture directory identity entry dependencies prefix moduleName text = do
   let path = prefix ++ ".emlf"
   let body = if O.starts "-- mlf:syntax " text then text else "-- mlf:syntax mlf-haskell-v1\n" ++ text
   writeFile path body
@@ -217,8 +427,13 @@ compileFixture directory identity entry dependencies prefix moduleName text = do
   interfaces <- H.right loaded
   let spec = Crate.CrateSpec identity entry NoImplicitPrelude ((:) ((,) moduleName path) []) dependencies (directory ++ "/queries/" ++ identity) (directory ++ "/builtin")
   compiled <- Session.compileSources spec ((:) source []) interfaces prefix
-  _ <- H.right compiled
   System.removeFile path
+  ioReturn compiled
+
+compileFixture :: String -> String -> String -> [] String -> String -> String -> String -> IO ()
+compileFixture directory identity entry dependencies prefix moduleName text = do
+  compiled <- tryCompileFixture directory identity entry dependencies prefix moduleName text
+  _ <- H.right compiled
   metadata <- Artifact.readInterface (prefix ++ ".mlfci")
   storedInterface <- H.right metadata
   loadedObject <- Artifact.readObject (prefix ++ ".mlfco") storedInterface

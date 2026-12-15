@@ -40,6 +40,7 @@ where
 
 import qualified Bootstrap.Constraint as C
 import qualified Bootstrap.CrateArtifact as A
+import qualified Bootstrap.CrateCodegen as CrateCodegen
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
@@ -1830,7 +1831,7 @@ emitLibraryWithDirect templates directProviders identity headers object = do
             Left reason -> Right (Left reason)
             Right closed -> do
               let strictRows = concatMap (\i -> Modules.frontendStrictFields (A.crateFrontend i)) ordered
-                  newtypeRows = concatMap (\i -> Modules.frontendNewtypes (A.crateFrontend i)) ordered
+                  newtypeRows = CrateCodegen.closureNewtypeRows ordered
                   importKeys = IM.fromList (map (\(impSlot, (key, _)) -> (impSlot, key)) (indexed (contractImports c)))
                   localKeyIds = map (\(key, (n, _)) -> (key, X.nameId n)) (M.toList (A.fragmentBindings state))
               (chunks, exportedDirect, usedDecls) <-
@@ -2081,8 +2082,9 @@ emitMixed templates (A.EnvelopeKnownObjects ordered byName objectMap admitted la
                 checked <- Checked.check (XWithData (A.fragmentData linked) wrapped)
                 if null selected
                   then do
+                    let newtypeRows = CrateCodegen.closureNewtypeRows ordered
                     T.checkExecutableType (Checked.typeOf checked)
-                    LLVM.emitCheckedChunks False checked
+                    LLVM.emitCheckedChunksWithNewtypes newtypeRows False checked
                   else
                     let workerTable c = IM.fromList (map (\dw -> (Codegen.directExportSlot dw, (Codegen.directExportArity dw, Codegen.directExportStrictOrder dw))) (contractDirectWorkers c))
                         selectedWorkers =
@@ -2136,7 +2138,7 @@ emitMixed templates (A.EnvelopeKnownObjects ordered byName objectMap admitted la
                               (0, M.empty, [], M.empty)
                               selected
                           let strictRows = concatMap (\i -> Modules.frontendStrictFields (A.crateFrontend i)) ordered
-                              newtypeRows = concatMap (\i -> Modules.frontendNewtypes (A.crateFrontend i)) ordered
+                              newtypeRows = CrateCodegen.closureNewtypeRows ordered
                               localKeyIds = map (\(key, (n, _)) -> (key, X.nameId n)) linkedBindings
                               bindingMap = A.fragmentBindings linked
                               rootDirectWorkers =

@@ -29,6 +29,7 @@ import qualified Bootstrap.LLVM.Demand as D
 import qualified Bootstrap.LLVM.Kernel as K
 import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
+import qualified Bootstrap.LLVM.NewtypeErasure as NE
 import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.IntMap as IM
@@ -2853,6 +2854,24 @@ stToIOJoinPureChecks = do
   checkStToIO "stToIO direct-recursive-loop" directLoopProg True
   checkStToIO "stToIO nested-stBind-loop" nestedBindProg True
 
+withTempCache :: String -> (FilePath -> IO a) -> IO a
+withTempCache tag action =
+  bracket
+    (do base <- getTemporaryDirectory
+        (stamp, handle) <- openBinaryTempFile base ("mlf-llvm-cache-" ++ tag ++ "-")
+        hClose handle
+        pure stamp)
+    (\stamp -> do
+       stampExists <- doesFileExist stamp
+       when stampExists (removeFile stamp))
+    (\stamp ->
+       bracket
+         (let dir = stamp ++ ".d" in createDirectory dir >> pure dir)
+         (\dir -> do
+            dirExists <- doesDirectoryExist dir
+            when dirExists (removeDirectoryRecursive dir))
+         action)
+
 m25bV2AstraAuditChecks :: IO ()
 m25bV2AstraAuditChecks = do
   -- Helpers matching #12 state.valid.* same-slot/same-value write-barrier audit.
@@ -3120,25 +3139,7 @@ m25bV2AstraAuditChecks = do
           check "M2.5b v3 P0 pos-ctrl: same double @mlf.result. function contains joinrec." True
             ("joinrec." `isInfixOf` fnIr)
 
-  -- Unique isolated temp scratch helper (openBinaryTempFile + createDirectory,
-  -- never deletes pre-existing paths; safe for concurrent runs).
-  let withTempCache tag action =
-        bracket
-          (do base <- getTemporaryDirectory
-              (stamp, handle) <- openBinaryTempFile base ("mlf-m25b-v3-cache-" ++ tag ++ "-")
-              hClose handle
-              pure stamp)
-          (\stamp -> do
-             stampExists <- doesFileExist stamp
-             when stampExists (removeFile stamp))
-          (\stamp ->
-             bracket
-               (let dir = stamp ++ ".d" in createDirectory dir >> pure dir)
-               (\dir -> do
-                  dirExists <- doesDirectoryExist dir
-                  when dirExists (removeDirectoryRecursive dir))
-               action)
-      runEmitChecked dir checked = do
+  let runEmitChecked dir checked = do
         res <- CrateCodegen.emitChecked (H.literal dir) False checked
         case res of
           T.Left err -> fail ("emitChecked failed: " ++ H.unpack err)
@@ -6157,19 +6158,520 @@ step3a1aCurryCollapseChecks = do
         && verifySharedCurryTerminal "@mlf.curry.term.8.0_1_2_3_4_5_6_7" 8 [0 .. 7] irPapReuse
     )
 
-  -- 9. Cache key bump -P2A-1-STEP3A1A-1 verification.
+  -- 9. Cache key bump -P2A-1-STEP3A1A-1-STEP3B1A-1 verification.
   case Checked.check (T.XIntTerm 42) of
     T.Left err -> fail ("Step 3A-1a check failed: " ++ H.unpack err)
     T.Right checked -> do
       case (LLVM.checkedInputKey False checked, LLVM.crateInputKey False checked, LLVM.prepareChecked False checked) of
         (T.Right ck, T.Right crk, T.Right prep) -> do
-          check "Step 3A-1a checkedInputKey carries -P2A-1-STEP3A1A-1" True ("-P2A-1-STEP3A1A-1" `isInfixOf` H.unpack ck)
-          check "Step 3A-1a crateInputKey carries -P2A-1-STEP3A1A-1" True ("-P2A-1-STEP3A1A-1" `isInfixOf` H.unpack crk)
-          check "Step 3A-1a preparedKey carries -P2A-1-STEP3A1A-1" True ("-P2A-1-STEP3A1A-1" `isInfixOf` H.unpack (LLVM.preparedKey prep))
+          check "Step 3A-1a checkedInputKey carries -P2A-1-STEP3A1A-1-STEP3B1A-1" True ("-P2A-1-STEP3A1A-1-STEP3B1A-1" `isInfixOf` H.unpack ck)
+          check "Step 3A-1a crateInputKey carries -P2A-1-STEP3A1A-1-STEP3B1A-1" True ("-P2A-1-STEP3A1A-1-STEP3B1A-1" `isInfixOf` H.unpack crk)
+          check "Step 3A-1a preparedKey carries -P2A-1-STEP3A1A-1-STEP3B1A-1" True ("-P2A-1-STEP3A1A-1-STEP3B1A-1" `isInfixOf` H.unpack (LLVM.preparedKey prep))
         _ -> fail "Step 3A-1a cache key check failed"
 
+step3b1aNewtypeErasureChecks :: IO ()
+step3b1aNewtypeErasureChecks = do
+  let name i = T.XName i (H.literal ("n" ++ show i))
+      named i s = T.XName i (H.literal s)
+      var i = IR.CVar (name i)
+      intLit = IR.CInt
+      dblLit = IR.CDouble
+      appE = IR.CApp
+      lamE n = IR.CLam n IR.RepPtr
+      letE n rhs body = IR.CLet n IR.RepPtr rhs body
+      wrapper x ctor = lamE (name x) (IR.mkSeqCore IR.RepPtr (var x) (appE (IR.CCon ctor) (var x)))
+      cs =
+        M.fromList
+          H.v_compareString
+          [ ("MkN", (500, 1)),
+            ("Meter", (501, 1)),
+            ("Fix", (502, 1)),
+            ("Loop", (503, 1)),
+            ("BoxInt", (504, 1)),
+            ("StrictBox", (505, 1)),
+            ("Pair", (506, 2))
+          ]
+      decls =
+        [ T.DataDecl "MkN" [] [T.ConstructorDecl "MkN" [T.Applied "Int" []]],
+          T.DataDecl "Meter" [] [T.ConstructorDecl "Meter" [T.Applied "Double" []]],
+          T.DataDecl "Fix" ["f"] [T.ConstructorDecl "Fix" [T.Application (T.Parameter "f") (T.Applied "Fix" [T.Parameter "f"])]],
+          T.DataDecl "Loop" [] [T.ConstructorDecl "Loop" [T.Applied "Loop" []]],
+          T.DataDecl "BoxInt" [] [T.ConstructorDecl "BoxInt" [T.Applied "Int" []]],
+          T.DataDecl "StrictBox" [] [T.ConstructorDecl "StrictBox" [T.Applied "BoxInt" []]],
+          T.DataDecl "Pair" ["a", "b"] [T.ConstructorDecl "Pair" [T.Parameter "a", T.Parameter "b"]]
+        ]
+      strictRows = [("StrictBox", [True], "Mod:$strict$StrictBox")]
+      newtypeRows =
+        [ ("MkNTy", "MkN", "Mod:$newtype$MkN"),
+          ("MeterTy", "Meter", "Mod:$newtype$Meter"),
+          ("FixTy", "Fix", "Mod:$newtype$Fix"),
+          ("LoopTy", "Loop", "Mod:$newtype$Loop"),
+          ("BoxIntTy", "BoxInt", "Mod:$newtype$BoxInt")
+        ]
+      ctorFacts = CF.fromDeclarations decls cs strictRows newtypeRows
+      families = M.fromList H.v_compareString [("MkN", (0, 1)), ("Meter", (1, 1)), ("BoxInt", (2, 1)), ("StrictBox", (3, 1)), ("Pair", (4, 2))]
+      plans = Codegen.familyPlans cs [["MkN"], ["Meter"], ["BoxInt"], ["StrictBox"], ["Pair"]]
+      irWithFacts term =
+        let opt = O.optimizeChecked term
+            cgFacts = WW.CodegenFacts ctorFacts (CF.resolveWrapperIds ctorFacts [("Mod:$strict$StrictBox", 8005)]) IM.empty
+         in case Codegen.generatePreparedProgramWithFamiliesFacts cgFacts families False S.empty cs plans opt of
+              T.Left err -> fail ("Step 3B-1a codegen failed: " ++ H.unpack err)
+              T.Right (entry, ls) -> pure (H.unpack entry, unlines (map H.unpack ls))
+      requireFnBody fnName irText =
+        let needle = (if "@" `isPrefixOf` fnName then fnName else "@" ++ fnName) ++ "("
+            matches (hdr : _) = "define " `isPrefixOf` hdr && needle `isInfixOf` hdr
+            matches [] = False
+         in case filter matches (tails (lines irText)) of
+              [hdr : rest] -> case break (== "}") rest of
+                (body, "}" : _) -> pure (unlines (hdr : body))
+                _ -> fail ("unterminated LLVM function " ++ fnName)
+              _ -> fail ("expected exactly one LLVM definition for " ++ fnName)
+      entryBody label ir = do
+        adapter <- requireFnBody "mlf_entry" ir
+        case [takeWhile (/= '(') target | ln <- lines adapter, Just target <- [stripPrefix ("  %" ++ label ++ " = call ptr ") ln]] of
+          [symbol] -> requireFnBody symbol ir
+          _ -> fail ("missing or ambiguous entry target " ++ label)
+      pure42 body =
+        [ln | ln <- lines body, "  ret " `isPrefixOf` ln] == ["  ret ptr inttoptr (i64 85 to ptr)"]
+          && all (\ln -> not ("call " `isInfixOf` ln) || "call void @llvm.sideeffect()" `isInfixOf` ln) (lines body)
+      joinChunks xs = concatMap H.unpack xs
+
+  -- 1. Separation contract + ScalarHint 0 HintSingleProd + negative control on un-erased wrapper.
+  check "Step 3B-1a separation: strict wrapper present, newtype wrappers absent from strictWrappers" True
+    ( case CF.lookupWrapper ctorFacts "Mod:$strict$StrictBox" of { T.Just _ -> True; T.Nothing -> False }
+        && case CF.lookupWrapper ctorFacts "Mod:$newtype$MkN" of { T.Nothing -> True; T.Just _ -> False }
+        && CF.isNewtypeCtor ctorFacts "MkN"
+        && CF.isNewtypeCtor ctorFacts "Meter"
+        && not (CF.isNewtypeCtor ctorFacts "StrictBox")
+    )
+  let rawBoxTerm =
+        letE
+          (named 8000 "Mod:$newtype$MkN")
+          (wrapper 8001 "MkN")
+          (letE (name 8002) (appE (IR.CVar (named 8000 "Mod:$newtype$MkN")) (intLit 42)) (var 8002))
+      erasedBoxTerm = NE.eraseNewtypesSpine ctorFacts rawBoxTerm
+      hintsAfter = SH.inferErasedHintsWithConTable (CF.conTable ctorFacts) cs families IM.empty erasedBoxTerm
+      hasNewtypeSingleProd =
+        any
+          ( \(_, h) -> case h of
+              SH.HintSingleProd c _ -> H.unpack c == "MkN"
+              _ -> False
+          )
+          (IM.toList hintsAfter)
+  check "Step 3B-1a ScalarHint produces 0 HintSingleProd for erased newtype" False hasNewtypeSingleProd
+  (satEntry, irSat) <- irWithFacts erasedBoxTerm
+  satBody <- requireFnBody satEntry irSat
+  check "Step 3B-1a saturated newtype entry returns 42 (tagged 85) with 0 @mlf.construct.* and 0 wrapper call" True
+    (pure42 satBody)
+  -- Negative control: un-erased rawBoxDyn (taking runtime arg) DOES emit MkN construction (tag 500)!
+  let rawBoxDyn =
+        letE
+          (named 8000 "Mod:$newtype$MkN")
+          (wrapper 8001 "MkN")
+          (lamE (name 8003) (appE (IR.CVar (named 8000 "Mod:$newtype$MkN")) (var 8003)))
+  (_, irRaw) <- irWithFacts rawBoxDyn
+  (_, irErasedDyn) <- irWithFacts (NE.eraseNewtypesSpine ctorFacts rawBoxDyn)
+  check "Step 3B-1a negative control: un-erased rawBoxDyn DOES emit @mlf.construct.1(i64 500, while erased emits 0" True
+    ("@mlf.construct.1(i64 500," `isInfixOf` irRaw && not ("@mlf.construct." `isInfixOf` irErasedDyn) && not ("i64 500" `isInfixOf` irErasedDyn))
+
+  -- 2. Saturated priority over unsaturated + imported unsaturated vs local bound.
+  let impW = named 8010 "Dep:$newtype$MkN"
+      satAndUnsat =
+        appE
+          (appE (IR.CCon "Pair") (appE (IR.CVar impW) (intLit 7)))
+          (appE (appE (IR.CCon "Pair") (appE (IR.CCon "MkN") (intLit 9))) (IR.CVar impW))
+      erasedSatUnsat = NE.eraseNewtypesWithDefs ctorFacts IS.empty (IS.singleton 8010) satAndUnsat
+  check "Step 3B-1a saturated CApp (CVar impW) 7 and CApp (CCon MkN) 9 erase directly with 0 redundant (\\x -> x) arg" True
+    ( case erasedSatUnsat of
+        IR.CApp (IR.CApp (IR.CCon "Pair") (IR.CInt 7)) (IR.CApp (IR.CApp (IR.CCon "Pair") (IR.CInt 9)) (IR.CLam p IR.RepPtr (IR.CVar v))) ->
+          IR.eqXName p v
+        _ -> False
+    )
+
+  -- 3. P1-1 Astra counterexample: disjoint-scope ID reuse, same-hint inner shadowing, CLetRec shadowing, & cache parity.
+  let buildDisjointTerm kId =
+        letE
+          (name 1)
+          (letE (name kId) (lamE (name 2) (intLit 42)) (appE (var kId) (intLit 41)))
+          ( letE
+              (named 7 "Mod:$newtype$MkN")
+              (wrapper 3 "MkN")
+              (var 1)
+          )
+      erasedDisjoint7 = NE.eraseNewtypesSpine ctorFacts (buildDisjointTerm 7)
+      erasedDisjoint8 = NE.eraseNewtypesSpine ctorFacts (buildDisjointTerm 8)
+  (d7Entry, irD7) <- irWithFacts erasedDisjoint7
+  d7Body <- requireFnBody d7Entry irD7
+  (d8Entry, irD8) <- irWithFacts erasedDisjoint8
+  d8Body <- requireFnBody d8Entry irD8
+  check "Step 3B-1a P1-1 disjoint-scope ID reuse k#7 vs W#7 preserves k#7 41 == 42 (tagged 85, NOT 83)" True
+    ("ret ptr inttoptr (i64 85 to ptr)" `isInfixOf` d7Body && not ("ret ptr inttoptr (i64 83 to ptr)" `isInfixOf` d7Body))
+  check "Step 3B-1a P1-1 disjoint-scope k#8 matches k#7 (both return 42)" True
+    ("ret ptr inttoptr (i64 85 to ptr)" `isInfixOf` d8Body)
+
+  let sameHintInnerShadow =
+        letE
+          (named 7 "Mod:$newtype$MkN")
+          (wrapper 3 "MkN")
+          ( appE
+              ( lamE
+                  (name 10)
+                  (letE (named 7 "Mod:$newtype$MkN") (lamE (name 11) (intLit 42)) (appE (IR.CVar (named 7 "Mod:$newtype$MkN")) (intLit 41)))
+              )
+              (intLit 0)
+          )
+      erasedSameHint = NE.eraseNewtypesSpine ctorFacts sameHintInnerShadow
+  (shEntry, irSH) <- irWithFacts erasedSameHint
+  shBody <- requireFnBody shEntry irSH
+  check "Step 3B-1a P1-1 inner non-spine CLet with same hint+ID shadows outer wrapper and returns 42" True
+    ("ret ptr inttoptr (i64 85 to ptr)" `isInfixOf` shBody)
+
+  let recShadowTerm =
+        IR.CLetRec
+          [ (named 7 "Mod:$newtype$MkN", IR.RepPtr, wrapper 3 "MkN"),
+            (name 12, IR.RepPtr, lamE (name 13) (appE (IR.CVar (named 7 "Mod:$newtype$MkN")) (var 13)))
+          ]
+          ( appE
+              (lamE (name 7) (appE (var 7) (intLit 41)))
+              (lamE (name 14) (intLit 42))
+          )
+      erasedRecShadow = NE.eraseNewtypesSpine ctorFacts recShadowTerm
+  check "Step 3B-1a recursive sibling RHS uses the active wrapper" True
+    (case erasedRecShadow of
+       IR.CLetRec [(_, _, IR.CLam x _ (IR.CVar y)), (_, _, IR.CLam u _ (IR.CVar v))] _ ->
+         IR.eqXName x y && IR.eqXName u v
+       _ -> False)
+  (rsEntry, irRS) <- irWithFacts erasedRecShadow
+  rsBody <- requireFnBody rsEntry irRS
+  check "Step 3B-1a P1-1 CLetRec wrapper active in sibling RHS and shadowed by inner CLam returns 42" True
+    ("ret ptr inttoptr (i64 85 to ptr)" `isInfixOf` rsBody)
+
+  -- 4. Lazy CCase: 0 @mlf.force in extracted entry + eager negative control + p@(MkN x) + trailing/leading Default + isSeqCore.
+  let botExpr = appE (IR.CPrim T.PPanic) (IR.CString "bot")
+      caseWild =
+        IR.CCase botExpr T.Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "MkN" [T.Nothing]) (intLit 42),
+            IR.CoreAlt (T.XDefaultPattern T.Nothing) (intLit 99)
+          ]
+      erasedWild = NE.eraseNewtypesSpine ctorFacts caseWild
+  check "Step 3B-1a lazy CCase drops trailing dead Default and returns 42 without forcing bot" True
+    (case erasedWild of IR.CInt 42 -> True; _ -> False)
+  (wildEntry, irWild) <- irWithFacts erasedWild
+  wildBody <- requireFnBody wildEntry irWild
+  check "Step 3B-1a lazy CCase extracted entry has 0 @mlf.force calls, 0 panic, and returns 42 (tagged 85)" True
+    (pure42 wildBody)
+  forM_ ["  %f = call ptr @mlf.force(ptr %arg)", "  %w = call ptr @mlf.worker.9(ptr %arg)", "  ret ptr inttoptr (i64 83 to ptr)"] $ \bad ->
+    check ("Step 3B-1a reject extra force, wrapper or wrong return: " ++ bad) False (pure42 (unlines [bad, wildBody]))
+  -- Negative control: non-newtype StrictBox CCase on bot DOES emit panic/force in extracted entry!
+  let eagerStrictCase =
+        IR.CCase botExpr T.Nothing IR.RepPtr
+          [IR.CoreAlt (T.XConstructorPattern "StrictBox" [T.Nothing]) (intLit 42)]
+  (eagerEntry, irEager) <- irWithFacts (NE.eraseNewtypesSpine ctorFacts eagerStrictCase)
+  eagerBody <- requireFnBody eagerEntry irEager
+  check "Step 3B-1a negative control: ordinary StrictBox CCase on bot DOES emit panic in extracted entry" True
+    ("@mlf_prim1(i64 55," `isInfixOf` eagerBody)
+
+  let caseAs =
+        lamE
+          (name 8020)
+          ( IR.CCase (var 8020) (T.Just (name 8021)) IR.RepPtr
+              [IR.CoreAlt (T.XConstructorPattern "MkN" [T.Just (name 8022)]) (appE (appE (IR.CCon "Pair") (var 8021)) (var 8022))]
+          )
+      erasedAs = NE.eraseNewtypesSpine ctorFacts caseAs
+  check "Step 3B-1a p@(MkN x) binds both p and x lazily with IR.RepPtr and 0 mkSeqCore" True
+    ( case erasedAs of
+        IR.CLam _ _ (IR.CLet s IR.RepPtr (IR.CVar _) (IR.CLet f IR.RepPtr (IR.CVar sRef) _)) ->
+          IR.eqXName s sRef && IR.eqXName s (name 8021) && IR.eqXName f (name 8022)
+        _ -> False
+    )
+
+  let caseLeadDefault =
+        IR.CCase botExpr T.Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XDefaultPattern T.Nothing) (intLit 77),
+            IR.CoreAlt (T.XConstructorPattern "MkN" [T.Nothing]) (intLit 42)
+          ]
+      erasedLead = NE.eraseNewtypesSpine ctorFacts caseLeadDefault
+  check "Step 3B-1a leading XDefaultPattern before newtype alt selects default arm" True
+    (case erasedLead of IR.CInt 77 -> True; _ -> False)
+
+  let seqTerm = IR.mkSeqCore IR.RepPtr (var 8020) (intLit 1)
+      erasedSeq = NE.eraseNewtypesSpine ctorFacts seqTerm
+  check "Step 3B-1a IR.isSeqCore is never swallowed by newtype erasure" True
+    (case IR.isSeqCore erasedSeq of T.Just _ -> True; T.Nothing -> False)
+
+  -- 5. Technical-expert Pitfall #1: newtype Meter = Meter Double uses IR.RepPtr on CLet and unboxes cleanly to fadd double.
+  let meterTerm =
+        letE
+          (named 8030 "Mod:$newtype$Meter")
+          (wrapper 8031 "Meter")
+          ( letE
+              (name 8032)
+              ( lamE (name 8033)
+                  ( lamE (name 8034)
+                      ( IR.CCase (var 8033) T.Nothing IR.RepPtr
+                          [ IR.CoreAlt (T.XConstructorPattern "Meter" [T.Just (name 8035)])
+                              ( IR.CCase (var 8034) T.Nothing IR.RepPtr
+                                  [ IR.CoreAlt (T.XConstructorPattern "Meter" [T.Just (name 8036)])
+                                      (appE (IR.CVar (named 8030 "Mod:$newtype$Meter")) (appE (appE (IR.CPrim T.PAddDouble) (var 8035)) (var 8036)))
+                                  ]
+                              )
+                          ]
+                      )
+                  )
+              )
+              (appE (appE (var 8032) (appE (IR.CVar (named 8030 "Mod:$newtype$Meter")) (dblLit 1.5))) (appE (IR.CVar (named 8030 "Mod:$newtype$Meter")) (dblLit 2.5)))
+          )
+      erasedMeter = NE.eraseNewtypesSpine ctorFacts meterTerm
+  (meterEntry, irMeter) <- irWithFacts erasedMeter
+  meterBody <- requireFnBody meterEntry irMeter
+  check "Step 3B-1a Meter Double erases with 0 @mlf.construct.* and emits valid fadd double" True
+    (not ("@mlf.construct." `isInfixOf` irMeter) && "fadd double" `isInfixOf` irMeter && not (null meterBody))
+
+  -- 6. Recursive newtype Fix / Loop + StrictBox !BoxInt interaction.
+  let recNT =
+        IR.CLetRec
+          [(name 8040, IR.RepPtr, appE (IR.CCon "Loop") (var 8040))]
+          ( IR.CCase (var 8040) T.Nothing IR.RepPtr
+              [IR.CoreAlt (T.XConstructorPattern "Loop" [T.Nothing]) (appE (IR.CCon "Fix") (intLit 11))]
+          )
+      erasedRecNT = NE.eraseNewtypesSpine ctorFacts recNT
+  check "Step 3B-1a recursive Loop/Fix newtypes terminate cleanly and erase to 11" True
+    ( case erasedRecNT of
+        IR.CLetRec [(_, _, IR.CVar v)] (IR.CInt 11) -> IR.eqXName v (name 8040)
+        _ -> False
+    )
+
+  let strictBoxTerm =
+        letE
+          (named 8005 "Mod:$strict$StrictBox")
+          (wrapper 8050 "StrictBox")
+          ( letE
+              (named 8051 "Mod:$newtype$BoxInt")
+              (wrapper 8052 "BoxInt")
+              ( lamE
+                  (name 8053)
+                  (appE (IR.CVar (named 8005 "Mod:$strict$StrictBox")) (appE (IR.CVar (named 8051 "Mod:$newtype$BoxInt")) (var 8053)))
+              )
+          )
+      erasedStrictBox = NE.eraseNewtypesSpine ctorFacts strictBoxTerm
+  (_, irStrictBox) <- irWithFacts erasedStrictBox
+  check "Step 3B-1a StrictBox !BoxInt allocates StrictBox (tag 505) with 0 BoxInt (tag 504) construction" True
+    ("i64 505" `isInfixOf` irStrictBox && not ("i64 504" `isInfixOf` irStrictBox))
+
+  -- 7. Warning #4: deep spine (8192 CLets) + wide CLetRec (2048 defs) stack stress test.
+  let wideDefs =
+        (named 90000 "Mod:$newtype$MkN", IR.RepPtr, wrapper 90001 "MkN")
+          : [(name (90100 + i), IR.RepPtr, intLit i) | i <- [0 .. 2046]]
+      deepBody =
+        foldr
+          (\i acc -> letE (name (10000 + i)) (intLit i) acc)
+          (IR.CLetRec wideDefs (appE (IR.CVar (named 90000 "Mod:$newtype$MkN")) (intLit 777)))
+          [0 .. 8191]
+      erasedDeep = NE.eraseNewtypesSpine ctorFacts deepBody
+      walkToLeaf e = case e of
+        IR.CLet _ _ _ b -> walkToLeaf b
+        IR.CLetRec _ b -> b
+        other -> other
+  check "Step 3B-1a deep spine (8192) + wide CLetRec (2048) completes without stack overflow and erases leaf to 777" True
+    (case walkToLeaf erasedDeep of IR.CInt 777 -> True; _ -> False)
+
+  -- 8. Real checked + crate cache key & same-directory bidirectional warm cache test (incl. P1-1 disjoint k#7/k#8).
+  let tyInt = T.XCon "Int" []
+      tyMkN = T.XCon "MkN" []
+      mkNDecl = T.DataDecl "MkN" [] [T.ConstructorDecl "MkN" [T.Applied "Int" []]]
+      mkDisjointChecked kId wHint =
+        Checked.check
+          ( T.XWithData
+              [mkNDecl]
+              ( T.XLet
+                  (name 1)
+                  ( T.XLet
+                      (name kId)
+                      (T.XAbs (name 2) tyInt (T.XIntTerm 42))
+                      (T.XApp (T.XVarTerm (name kId)) (T.XIntTerm 41))
+                  )
+                  ( T.XLet
+                      (named 7 wHint)
+                      ( T.XAbs
+                          (name 3)
+                          tyInt
+                          (T.XApp (T.XApp (T.XPrimitive T.PSeq [tyInt, tyMkN]) (T.XVarTerm (name 3))) (T.XApp (T.XConstructor "MkN" []) (T.XVarTerm (name 3))))
+                      )
+                      (T.XVarTerm (name 1))
+                  )
+              )
+          )
+      ntRowsReal = [("MkN", "MkN", "Mod:$newtype$MkN")]
+      -- Hints are not binding identities. The second function even has
+      -- the wrapper's type and strictness, but returns a different field.
+      w = named 8 "Mod:$newtype$MkN"
+      k = named 7 "Mod:$newtype$MkN"
+      fnTy = T.XArrow tyInt tyMkN
+      maker x field = T.XAbs x tyInt
+        (T.XApp (T.XApp (T.XPrimitive T.PSeq [tyInt, tyMkN]) (T.XVarTerm x)) (T.XApp (T.XConstructor "MkN" []) field))
+      wrapperRhs = maker (name 2) (T.XVarTerm (name 2))
+      constantRhs = maker (name 3) (T.XIntTerm 42)
+      consume = T.XCase (T.XApp (T.XVarTerm k) (T.XIntTerm 41)) tyInt
+        [T.XAlternative (T.XConstructorPattern "MkN" [T.Just (name 4)]) (T.XVarTerm (name 4))]
+      collisions =
+        [ ("k before wrapper", T.XLet k constantRhs (T.XLet w wrapperRhs consume)),
+          ("wrapper before k", T.XLet w wrapperRhs (T.XLet k constantRhs consume)),
+          ("recursive group", T.XLetRec [(k, fnTy, constantRhs), (w, fnTy, wrapperRhs)] consume)
+        ]
+  forM_ collisions $ \(label, expr) -> do
+    T.Right checked <- pure (Checked.check (T.XWithData [mkNDecl] expr))
+    T.Right chunks <- pure (LLVM.emitCheckedChunksWithNewtypes ntRowsReal False checked)
+    body <- entryBody "root" (joinChunks chunks)
+    check ("Step 3B-1a same outer hint, " ++ label ++ " returns 42") True (pure42 body)
+  case (mkDisjointChecked 7 "Mod:$newtype$MkN", mkDisjointChecked 8 "Mod:$newtype$MkN") of
+    (T.Right chk7, T.Right chk8) -> do
+      let emitters = [("checked", CrateCodegen.emitCheckedWithNewtypes), ("crate", CrateCodegen.emitCrateCheckedWithNewtypes)]
+      forM_ emitters $ \(kind, emit) -> do
+        forM_ [("7-8", chk7, chk8), ("8-7", chk8, chk7)] $ \(order, first, second) ->
+          withTempCache (kind ++ order) $ \dir -> do
+            T.Right cold <- emit ntRowsReal (H.literal dir) False first
+            T.Right warm <- emit ntRowsReal (H.literal dir) False second
+            let ir = joinChunks (CrateCodegen.codeChunks cold)
+            body <- entryBody "root" ir
+            check ("Step 3B-1a " ++ kind ++ " " ++ order ++ " cold and warm entry return 42") True
+              (not (CrateCodegen.inputReused cold) && CrateCodegen.inputReused warm
+                && CrateCodegen.inputDigest cold == CrateCodegen.inputDigest warm
+                && ir == joinChunks (CrateCodegen.codeChunks warm) && pure42 body)
+      let mkSpineUseTerm wHint =
+            Checked.check
+              ( T.XWithData
+                  [mkNDecl]
+                  ( T.XLet
+                      (named 70 wHint)
+                      ( T.XAbs
+                          (name 71)
+                          tyInt
+                          (T.XApp (T.XApp (T.XPrimitive T.PSeq [tyInt, tyMkN]) (T.XVarTerm (name 71))) (T.XApp (T.XConstructor "MkN" []) (T.XVarTerm (name 71))))
+                      )
+                      (T.XCase (T.XApp (T.XVarTerm (named 70 wHint)) (T.XIntTerm 9)) tyInt [T.XAlternative (T.XConstructorPattern "MkN" [T.Just (name 72)]) (T.XVarTerm (name 72))])
+                  )
+              )
+      case (mkSpineUseTerm "Mod:$newtype$MkN", mkSpineUseTerm "ordinary") of
+        (T.Right useChk, T.Right ordChk) -> do
+          forM_ emitters $ \(kind, emit) -> do
+            let ordinary = (ntRowsReal, ordChk)
+                wrapped = (ntRowsReal, useChk)
+                noFacts = ([], useChk)
+                runEmit dir (rows, term) = do
+                  T.Right result <- emit rows (H.literal dir) False term
+                  pure result
+            forM_ [("hint", ordinary, wrapped), ("facts", noFacts, wrapped)] $ \(label, left, right) -> do
+              let tag = kind ++ "-" ++ label
+              withTempCache tag $ \dir1 -> withTempCache tag $ \dir2 -> do
+                a <- runEmit dir1 left
+                b <- runEmit dir2 right
+                bAfterA <- runEmit dir1 right
+                aAfterB <- runEmit dir2 left
+                let ir = joinChunks . CrateCodegen.codeChunks
+                check ("Step 3B-1a " ++ tag ++ " distinct input keys, both orders agree with cold output") True
+                  (all (not . CrateCodegen.inputReused) [a, b, bAfterA, aAfterB]
+                    && CrateCodegen.inputDigest a /= CrateCodegen.inputDigest b
+                    && ir a == ir aAfterB && ir b == ir bAfterA && not ("@mlf.construct." `isInfixOf` ir b))
+        _ -> fail "Step 3B-1a useChk/ordChk failed"
+    _ -> fail "Step 3B-1a P1-1 disjoint checked term construction failed"
+
+  -- 9. Direct unit tests on BOTH Library.hs root paths:
+  --    (a) direct `plain` import of a `$newtype$` wrapper (arity 0);
+  --    (b) factory-projected `localKeyIds` root (arity > 0) projecting `$newtype$` wrapper from factory.
+  let unitTy = T.XCon "()" []
+      ioUnitTy = T.XCon "IO" [unitTy]
+      ntFnTy = T.XArrow tyInt tyMkN
+      ntKey = H.literal "Mod:$newtype$MkN"
+      rootProvSha = H.literal (replicate 64 'c')
+      returnUnitAfter expr =
+        T.XApp (T.XApp (T.XPrimitive T.PSeq [tyInt, ioUnitTy]) expr)
+          (T.XApp (T.XPrimitive T.PIOReturn [unitTy]) (T.XConstructor "()" []))
+  plainRootLayout <- case Lib.prepareLayout rootProvSha [(ntKey, H.literal "$newtype$MkN", ntFnTy)] [mkNDecl] of
+    T.Left err -> fail ("Step 3B-1a root plain prepareLayout failed: " ++ H.unpack err)
+    T.Right l -> pure l
+  let plainRootImp = named 95000 "$newtype$MkN"
+      plainRootBody =
+        T.XWithData [mkNDecl]
+          ( T.XAbs plainRootImp ntFnTy
+              ( returnUnitAfter
+                  ( T.XCase
+                      (T.XApp (T.XVarTerm plainRootImp) (T.XIntTerm 17))
+                      tyInt
+                      [T.XAlternative (T.XConstructorPattern "MkN" [T.Just (name 95001)]) (T.XVarTerm (name 95001))]
+                  )
+              )
+          )
+  plainRootChecked <- case Checked.check plainRootBody of
+    T.Left err -> fail ("Step 3B-1a root plain check failed: " ++ H.unpack err)
+    T.Right c -> pure c
+  let mlfUserBodies irText =
+        let go [] = []
+            go (ln : rest)
+              | "define " `isPrefixOf` ln && ("@mlf.code." `isInfixOf` ln || "@mlf.worker." `isInfixOf` ln) =
+                  let (body, after) = span (/= "}") rest
+                   in unlines (ln : body) : go after
+              | otherwise = go rest
+         in unlines (go (lines irText))
+  case Lib.emitCrateExecutableWithDirectWorkersAndFacts [] ntRowsReal [] IM.empty [(plainRootLayout, ntKey, 0)] [] M.empty plainRootChecked of
+    T.Left err -> fail ("Step 3B-1a root plain emit failed: " ++ H.unpack err)
+    T.Right chunks -> do
+      let ir = unlines (map H.unpack chunks)
+          bodies = mlfUserBodies ir
+      rootBody <- entryBody "wrapper" ir
+      check "Step 3B-1a Library.hs plain-import root erases imported $newtype$ wrapper with 0 @mlf.construct.1( and 0 wrapper apply" True
+        ("  ret ptr " `isInfixOf` rootBody && not (null bodies) && not ("@mlf.construct.1(" `isInfixOf` bodies) && not ("@mlf_apply1(" `isInfixOf` bodies))
+  -- Negative control: without ntRowsReal, the same plain-import root calls the imported wrapper via @mlf_apply1.
+  case Lib.emitCrateExecutableWithDirectWorkersAndFacts [] [] [] IM.empty [(plainRootLayout, ntKey, 0)] [] M.empty plainRootChecked of
+    T.Left err -> fail ("Step 3B-1a root plain negative control failed: " ++ H.unpack err)
+    T.Right chunks -> do
+      let ir = unlines (map H.unpack chunks)
+          bodies = mlfUserBodies ir
+      check "Step 3B-1a negative control: plain-import root without newtypeRows retains imported wrapper apply" True
+        ("@mlf_apply1(" `isInfixOf` bodies)
+
+  let facKey = H.literal ("mlf_crate_factory_" ++ replicate 64 'd')
+      facSha = H.literal (replicate 64 'd')
+      facTy = T.XArrow tyInt ntFnTy
+  facLayout <- case Lib.prepareLayout facSha [(facKey, facKey, facTy)] [mkNDecl] of
+    T.Left err -> fail ("Step 3B-1a root factory prepareLayout failed: " ++ H.unpack err)
+    T.Right l -> pure l
+  let facBinder = T.XName 95100 facKey
+      projWrapper = named 95101 "Mod:$newtype$MkN"
+      facRootBody =
+        T.XWithData [mkNDecl]
+          ( T.XAbs facBinder facTy
+              ( T.XLet projWrapper (T.XApp (T.XVarTerm facBinder) (T.XIntTerm 0))
+                  ( returnUnitAfter
+                      ( T.XCase
+                          (T.XApp (T.XVarTerm projWrapper) (T.XIntTerm 23))
+                          tyInt
+                          [T.XAlternative (T.XConstructorPattern "MkN" [T.Just (name 95102)]) (T.XVarTerm (name 95102))]
+                      )
+                  )
+              )
+          )
+  facRootChecked <- case Checked.check facRootBody of
+    T.Left err -> fail ("Step 3B-1a root factory check failed: " ++ H.unpack err)
+    T.Right c -> pure c
+  case Lib.emitCrateExecutableWithDirectWorkersAndFacts [] ntRowsReal [(ntKey, 95101)] IM.empty [(facLayout, facKey, 1)] [] M.empty facRootChecked of
+    T.Left err -> fail ("Step 3B-1a root factory emit failed: " ++ H.unpack err)
+    T.Right chunks -> do
+      let ir = unlines (map H.unpack chunks)
+          bodies = mlfUserBodies ir
+      rootBody <- entryBody "wrapper" ir
+      check "Step 3B-1a Library.hs factory-projected localKeyIds root erases $newtype$ wrapper with 0 @mlf.construct.1( and 0 wrapper apply" True
+        ("  ret ptr " `isInfixOf` rootBody && not (null bodies) && not ("@mlf.construct.1(" `isInfixOf` bodies) && not ("@mlf_apply1(" `isInfixOf` bodies))
+  -- Negative control: without ntRowsReal/localKeyIds, factory-projected root retains wrapper apply.
+  case Lib.emitCrateExecutableWithDirectWorkersAndFacts [] [] [] IM.empty [(facLayout, facKey, 1)] [] M.empty facRootChecked of
+    T.Left err -> fail ("Step 3B-1a root factory negative control failed: " ++ H.unpack err)
+    T.Right chunks -> do
+      let ir = unlines (map H.unpack chunks)
+          bodies = mlfUserBodies ir
+      check "Step 3B-1a negative control: factory-projected root without newtypeRows retains wrapper apply" True
+        ("@mlf_apply1(" `isInfixOf` bodies)
+
 run :: IO ()
-run = step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

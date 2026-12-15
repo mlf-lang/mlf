@@ -116,7 +116,8 @@ constructorFactsChecks = do
       facts = CF.fromFrontendMetadata cs strictRows newtypeRows
   check "CF: StrictPair field 0 is strict" True (CF.isFieldStrict facts "StrictPair" 0)
   check "CF: StrictPair field 1 meets conservatively to False" False (CF.isFieldStrict facts "StrictPair" 1)
-  check "CF: NewInt field 0 is strict" True (CF.isFieldStrict facts "NewInt" 0)
+  check "CF: NewInt is separated from strictBits into erasedNewtypeCtors" True
+    (not (CF.isFieldStrict facts "NewInt" 0) && CF.isNewtypeCtor facts "NewInt" && not (CF.isNewtypeCtor facts "StrictPair"))
   check "CF: unknown constructor rejected" False (CF.hasStrictField facts "UnknownCtor")
   check "CF: mismatched arity rejected" False (CF.hasStrictField facts "LazyPair")
   check "CF: negative index returns False" False (CF.isFieldStrict facts "StrictPair" (-1))
@@ -693,18 +694,52 @@ wrapperIdsAndOptimizeRemapChecks = do
         [ ("StrictPair", (70, 2))
         , ("NewInt", (71, 1))
         , ("FakePair", (72, 2))
+        , ("OnlyLeft", (73, 1))
+        , ("OnlyRight", (74, 1))
+        , ("AltUnary", (75, 1))
         ]
       facts = CF.fromFrontendMetadata cs
         [ ("StrictPair", [True, False], "Mod:$strict$StrictPair") ]
-        [ ("NewIntTy", "NewInt", "Mod:$newtype$NewInt") ]
+        [ ("NewIntTy", "NewInt", "Mod:$newtype$NewInt")
+        , ("OnlyLeftTy", "OnlyLeft", "Mod:$newtype$OnlyLeft")
+        , ("ConflictTy", "NewInt", "Mod:$newtype$ConflictKey")
+        ]
   check "exact wrapper lookup matches .mlfci strict wrapper" True
     (case CF.lookupWrapper facts "Mod:$strict$StrictPair" of
        Just (c, [True, False]) -> H.unpack c == "StrictPair"
        _ -> False)
-  check "exact wrapper lookup matches .mlfci newtype wrapper" True
-    (case CF.lookupWrapper facts "Mod:$newtype$NewInt" of
-       Just (c, [True]) -> H.unpack c == "NewInt"
-       _ -> False)
+  check "Step 3B-1a: newtype wrapper is cleanly separated from strictWrappers" True
+    (case CF.lookupWrapper facts "Mod:$newtype$NewInt" of { Nothing -> True; Just _ -> False })
+  check "Step 3B-1a: exact lookupNewtypeWrapper matches .mlfci newtype wrapper" True
+    (case CF.lookupNewtypeWrapper facts "Mod:$newtype$NewInt" of
+       Just c -> H.unpack c == "NewInt"
+       Nothing -> False)
+  check "Step 3B-1a: isNewtypeCtor recognizes validated newtype and excludes strict/ordinary ctors" True
+    (CF.isNewtypeCtor facts "NewInt"
+      && not (CF.isNewtypeCtor facts "StrictPair")
+      && not (CF.isFieldStrict facts "NewInt" 0))
+  let merged = CF.mergeFacts cs facts (M.fromList H.v_compareString [("NewInt", [True]), ("FakePair", [True, False])])
+  check "Step 3B-1a: mergeFacts keeps erased newtype out of strictBits while strengthening ordinary ctors" True
+    (not (CF.isFieldStrict merged "NewInt" 0)
+      && CF.isNewtypeCtor merged "NewInt"
+      && CF.isFieldStrict merged "FakePair" 0)
+  let factsOther = CF.fromFrontendMetadata cs
+        [ ("StrictPair", [True, False], "Mod:$strict$StrictPair") ]
+        [ ("NewIntTy", "NewInt", "Mod:$newtype$NewInt")
+        , ("OnlyRightTy", "OnlyRight", "Mod:$newtype$OnlyRight")
+        , ("ConflictTy", "AltUnary", "Mod:$newtype$ConflictKey")
+        ]
+      inter = CF.intersectFacts facts factsOther
+  check "Step 3B-1a: intersectFacts retains shared unary newtype, drops one-sided unary rows, same-key different-target, and both-missing" True
+    (CF.isNewtypeCtor inter "NewInt"
+      && (case CF.lookupNewtypeWrapper inter "Mod:$newtype$NewInt" of { Just c -> H.unpack c == "NewInt"; Nothing -> False })
+      && not (CF.isNewtypeCtor inter "OnlyLeft")
+      && not (CF.isNewtypeCtor inter "OnlyRight")
+      && (case CF.lookupNewtypeWrapper inter "Mod:$newtype$OnlyLeft" of { Nothing -> True; Just _ -> False })
+      && (case CF.lookupNewtypeWrapper inter "Mod:$newtype$OnlyRight" of { Nothing -> True; Just _ -> False })
+      && (case CF.lookupNewtypeWrapper inter "Mod:$newtype$ConflictKey" of { Nothing -> True; Just _ -> False })
+      && not (CF.isNewtypeCtor inter "MissingCtor")
+      && (case CF.lookupNewtypeWrapper inter "Mod:$newtype$MissingKey" of { Nothing -> True; Just _ -> False }))
   check "zero $strict$ string-prefix heuristic: unlisted $strict$ name rejected" True
     (case CF.lookupWrapper facts "Mod:$strict$FakePair" of { Nothing -> True; Just _ -> False })
 

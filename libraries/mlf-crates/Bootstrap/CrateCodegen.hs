@@ -14,11 +14,62 @@ import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateQuery as Query
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.NameEncoding as NameEncoding
 import qualified Bootstrap.Separate as Separate
+import qualified Bootstrap.Set as Set
 import Bootstrap.Std
 import Bootstrap.Types
 import qualified Bootstrap.X.Checked as Checked
 import MLF.Primitive
+
+-- Recover both publicly exported frontendNewtypes and owner-private newtypes
+-- (hidden constructors in `module M (T, mk, un) where`) strictly from the
+-- crate's own lowered DataDecls and owned binding keys without expanding
+-- public .mlfci exports or leaking hidden wrappers into downstream scope.
+interfaceNewtypeRows :: Artifact.CrateInterface -> [(String, String, String)]
+interfaceNewtypeRows iface =
+  let publicRows = Modules.frontendNewtypes (Artifact.crateFrontend iface)
+      publicCtors = Set.fromList compareString (map (\(_, ctor, _) -> ctor) publicRows)
+      encodedId = Separate.compactName (Artifact.crateId iface)
+      definition = Artifact.definitionNameEncoded encodedId
+      owners = Set.fromList compareString (Artifact.crateModules iface)
+      tyPrefix = "Module_c1_" ++ encodedId ++ "_"
+      prefixLen = stringLength tyPrefix
+      ownBindingKeys = Set.fromList compareString (map fst (Artifact.crateBindings iface))
+      checkCtor tyName ctorName =
+        if Set.member compareString ctorName publicCtors || not (Artifact.startsWith tyPrefix ctorName)
+          then Nothing
+          else case NameEncoding.decodeCompactName (stringSlice ctorName prefixLen (stringLength ctorName - prefixLen)) of
+            Nothing -> Nothing
+            Just packed ->
+              case Separate.decodeEntity packed of
+                Right entity@(Modules.Entity owner rawCtor (Modules.Constructor parent)) ->
+                  let wrapperKey = definition (Modules.Entity owner ("$newtype$" ++ rawCtor) Modules.Value)
+                   in if Set.member compareString owner owners
+                        && eqString (definition (Modules.Entity owner parent Modules.Datatype)) tyName
+                        && eqString (definition entity) ctorName
+                        && Set.member compareString wrapperKey ownBindingKeys
+                        then Just (tyName, ctorName, wrapperKey)
+                        else Nothing
+                _ -> Nothing
+      recover decl =
+        case decl of
+          DataDecl tyName _ [ConstructorDecl ctorName [_]] -> checkCtor tyName ctorName
+          DataDeclK tyName _ [ConstructorDecl ctorName [_]] -> checkCtor tyName ctorName
+          _ -> Nothing
+      privateRows = mapMaybe recover (Artifact.crateLoweredData iface)
+   in append publicRows privateRows
+
+closureNewtypeRows :: [Artifact.CrateInterface] -> [(String, String, String)]
+closureNewtypeRows interfaces =
+  let step (seen, revRows) row@(_, ctor, _) =
+        if Set.member compareString ctor seen
+          then (seen, revRows)
+          else
+            let seen' = Set.insert compareString ctor seen
+             in seq seen' (seen', row : revRows)
+   in reverse (snd (foldlStrict step (Set.empty, []) (concatMap interfaceNewtypeRows interfaces)))
 
 -- The producer checks its own implementation. Foreign factory arguments
 -- and their data layouts need only the authenticated dependency interfaces.
@@ -173,7 +224,7 @@ saveReport path result =
     saved <- Query.writeCache path (reportJSON result)
     ioReturn (mapEither (\_ -> result) saved)
 
-emitLocked directory compiler requireIO checked inputKey =
+emitLocked newtypeRows directory compiler requireIO checked inputKey =
   do
     let input = saltedKey compiler inputKey
     inputId <- digestKey directory input
@@ -183,7 +234,7 @@ emitLocked directory compiler requireIO checked inputKey =
       Right (chunks, _, optimizedId) ->
         ioReturn (Right (CodegenResult chunks True False inputId optimizedId compiler))
       Left _ ->
-        case LLVM.prepareChecked requireIO checked of
+        case LLVM.prepareCheckedWithNewtypes newtypeRows requireIO checked of
           Left error -> ioReturn (Left error)
           Right prepared ->
             do
@@ -235,14 +286,23 @@ emitLocked directory compiler requireIO checked inputKey =
                           (Right (CodegenResult chunks False hit inputId optimizedId compiler))
 
 emitChecked :: String -> Bool -> Checked.CheckedTerm -> IO (Either String CodegenResult)
-emitChecked directory requireIO checked =
-  emitWithKey directory requireIO checked (LLVM.checkedInputKey requireIO checked)
+emitChecked = emitCheckedWithNewtypes []
+
+emitCheckedWithNewtypes :: [(String, String, String)] -> String -> Bool -> Checked.CheckedTerm -> IO (Either String CodegenResult)
+emitCheckedWithNewtypes newtypeRows directory requireIO checked =
+  emitWithFacts newtypeRows (ioBind getExecutablePath fileDigest) directory requireIO checked (LLVM.checkedInputKeyWithNewtypes newtypeRows requireIO checked)
 
 emitCrateChecked :: String -> Bool -> Checked.CheckedTerm -> IO (Either String CodegenResult)
-emitCrateChecked = emitCrateCheckedUsing (ioBind getExecutablePath fileDigest)
+emitCrateChecked = emitCrateCheckedWithNewtypes []
+
+emitCrateCheckedWithNewtypes :: [(String, String, String)] -> String -> Bool -> Checked.CheckedTerm -> IO (Either String CodegenResult)
+emitCrateCheckedWithNewtypes newtypeRows = emitCrateCheckedWithNewtypesUsing newtypeRows (ioBind getExecutablePath fileDigest)
 
 emitCrateCheckedUsing compiler directory requireIO checked =
-  emitWithKeyUsing compiler directory requireIO checked (LLVM.crateInputKey requireIO checked)
+  emitCrateCheckedWithNewtypesUsing [] compiler directory requireIO checked
+
+emitCrateCheckedWithNewtypesUsing newtypeRows compiler directory requireIO checked =
+  emitWithFacts newtypeRows compiler directory requireIO checked (LLVM.crateInputKeyWithNewtypes newtypeRows requireIO checked)
 
 emitWithKey ::
   String ->
@@ -253,6 +313,9 @@ emitWithKey ::
 emitWithKey = emitWithKeyUsing (ioBind getExecutablePath fileDigest)
 
 emitWithKeyUsing readCompiler directory requireIO checked key =
+  emitWithFacts [] readCompiler directory requireIO checked key
+
+emitWithFacts newtypeRows readCompiler directory requireIO checked key =
   case key of
     Left error -> ioReturn (Left error)
     Right inputKey ->
@@ -269,7 +332,7 @@ emitWithKeyUsing readCompiler directory requireIO checked key =
             else do
               compiler <- readCompiler
               lock <- acquireFileLock (cache ++ "/.lock")
-              result <- emitLocked cache compiler requireIO checked inputKey
+              result <- emitLocked newtypeRows cache compiler requireIO checked inputKey
               releaseFileLock lock
               ioReturn result
 
@@ -283,12 +346,16 @@ emitCheckedChunks directory requireIO checked =
 -- races after the emission lock has been released.
 emitFileResult directory requireIO path =
   do
-    checked <- Artifact.linkCheckedFile path
-    case checked of
+    loaded <- Artifact.loadInterfaces [path]
+    case loaded of
       Left error -> ioReturn (Left error)
-      Right term ->
-        do
-          emitCrateChecked directory requireIO term
+      Right interfaces -> do
+        let newtypeRows = closureNewtypeRows (map snd interfaces)
+        checked <- Artifact.linkCheckedClosure Nothing (\_ _ -> ioReturn Nothing) M.empty interfaces Nothing
+        case checked of
+          Left error -> ioReturn (Left error)
+          Right term ->
+            emitCrateCheckedWithNewtypes newtypeRows directory requireIO term
 
 emitFile directory requireIO path =
   do

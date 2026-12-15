@@ -23,6 +23,7 @@
       "Bootstrap.LLVM.Codegen": "Bootstrap/LLVM/Codegen.hs",
       "Bootstrap.LLVM.Kernel": "Bootstrap/LLVM/Kernel.hs",
       "Bootstrap.LLVM.Native": "Bootstrap/LLVM/Native.hs",
+      "Bootstrap.LLVM.NewtypeErasure": "Bootstrap/LLVM/NewtypeErasure.hs",
       "Bootstrap.LLVM.Optimize": "Bootstrap/LLVM/Optimize.hs",
       "Bootstrap.LLVM.StrictFields": "Bootstrap/LLVM/StrictFields.hs",
       "Bootstrap.LLVM.StrictWrappers": "Bootstrap/LLVM/StrictWrappers.hs",
