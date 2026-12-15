@@ -167,6 +167,41 @@ def git(cwd: Path, *args: str) -> str:
 
 
 class ColdnessAndCacheGuardsTest(unittest.TestCase):
+    def test_base_tool_build_uses_only_supported_preparation_jobs(self) -> None:
+        class Helper:
+            @staticmethod
+            def authenticate(producer, source):
+                return json.loads((producer / 'argv.json').read_text())
+
+        for supported, jobs, expected in [(False, 4, 1), (True, 4, 4), (True, 1, 1)]:
+            with self.subTest(supported=supported, jobs=jobs), tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                script = root / 'tools/shared/build.py'
+                script.parent.mkdir(parents=True)
+                script.write_text(f"""
+import argparse, json
+from pathlib import Path
+parser = argparse.ArgumentParser()
+parser.add_argument('--bootstrap-only', action='store_true')
+parser.add_argument('--optimization')
+parser.add_argument('--ghc')
+parser.add_argument('--cc')
+parser.add_argument('--build-dir', type=Path)
+if {supported}:
+    parser.add_argument('--ghc-jobs', type=int, default=1)
+args = parser.parse_args()
+args.build_dir.mkdir()
+(args.build_dir / 'argv.json').write_text(json.dumps({{
+    'jobs': getattr(args, 'ghc_jobs', 1), 'bootstrap': args.bootstrap_only, 'level': args.optimization
+}}))
+""")
+                _, _, result = benchmark.build_base_producer(
+                    base_sha='a' * 40, work_dir=root, ghc=Path('ghc'), cc=Path('cc'),
+                    helper=Helper, base_source=root, ghc_jobs=jobs,
+                )
+                self.assertEqual(result, {'jobs': expected, 'bootstrap': True, 'level': '2'})
+                self.assertEqual(benchmark.benchmark_env()['MAKEFLAGS'], '-j1')
+
     def test_ensure_cold_directory_rejects_preexisting_empty_and_nonempty_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()

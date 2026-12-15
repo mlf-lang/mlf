@@ -27,6 +27,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", type=Path, required=True)
     parser.add_argument("--ghc", type=Path, required=True)
+    parser.add_argument("--ghc-jobs", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--cc", type=Path, required=True)
     parser.add_argument("--generate-only", action="store_true")
     args = parser.parse_args()
@@ -44,7 +45,7 @@ def main() -> None:
     tool = snapshot / "tools/experimental/prepared-libraries"
     receipt = {"format": "MLF-PREPARED-LIBRARY-BUILD-1", "complete": False,
                "input_identity": json.loads((job / "request.json").read_text())["input_identity"],
-               "tools": {str(ghc): sha(ghc), str(cc): sha(cc)}, "commands": [],
+               "ghc_jobs": args.ghc_jobs, "tools": {str(ghc): sha(ghc), str(cc): sha(cc)}, "commands": [],
                "production_source_changed": False, "native_qualification": False,
                "native_object_reuse": False, "user_program_cache": False,
                "performance_assertions": False}
@@ -76,7 +77,7 @@ def main() -> None:
         for package in ["base", "array", "bytestring", "text", "containers", "directory"]:
             flags += ["-package", package]
         executable = build / name
-        run("build-" + name, [ghc, "--make", "-j1", *flags, tool / source,
+        run("build-" + name, [ghc, "--make", f"-j{args.ghc_jobs}", *flags, tool / source,
                               build / "host.o", build / "supervisor.o", "-o", executable])
         return executable
 

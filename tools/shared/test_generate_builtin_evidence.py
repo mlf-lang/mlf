@@ -229,6 +229,32 @@ class BuildAuthenticationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     g.build_commands(fixture.builder, fixture.root, fixture.build, fixture.manifest, receipt)
 
+    def test_bounded_module_jobs_preserve_forced_audit_and_serial_links(self):
+        fixture = MemoryBuild()
+        driver = g.load_source(HELPER.with_name('build.py'))
+        fixture.builder.shared_compile_commands = driver.shared_compile_commands
+        for jobs in (1, 2, 4):
+            for status in ('miss', 'reused'):
+                receipt = dict(fixture.receipt, ghc_jobs=jobs, object_cache={'status': status})
+                rows = dict(g.build_commands(fixture.builder, fixture.root, fixture.build, fixture.manifest, receipt))
+                self.assertEqual(rows['shared-compile'][2], '-j1')
+                self.assertIn('-fforce-recomp', rows['shared-compile'])
+                self.assertIn('-ddump-types', rows['shared-compile'])
+                if status == 'reused' or jobs != 1:
+                    self.assertIn('-fno-code', rows['shared-compile'])
+                    self.assertEqual(rows['shared-codegen'][2], '-j' + str(jobs))
+                    self.assertEqual('-fforce-recomp' in rows['shared-codegen'], status == 'miss')
+                    self.assertNotIn('-v', rows['shared-codegen'])
+                else:
+                    self.assertNotIn('shared-codegen', rows)
+                for name, argv in rows.items():
+                    if name.startswith('link-'):
+                        self.assertEqual(argv[2], '-j1')
+        for jobs in (0, True, '2', 8):
+            with self.assertRaisesRegex(ValueError, 'job count'):
+                g.build_commands(fixture.builder, fixture.root, fixture.build, fixture.manifest,
+                                 dict(fixture.receipt, ghc_jobs=jobs))
+
     def test_reconstructs_earlier_per_executable_link_policy(self):
         fixture = MemoryBuild()
         fixture.builder.executable_link_flags = lambda name: [*fixture.builder.LINK_FLAGS, '-with-rtsopts=-F4'] \

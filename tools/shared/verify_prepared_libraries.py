@@ -28,8 +28,9 @@ def require(condition, message):
     if not condition:
         raise ValueError('prepared library verification: ' + message)
 
-def producer_commands(root, job, manifest, ghc, cc):
+def producer_commands(root, job, manifest, ghc, cc, jobs=1):
     """The canonical producer command contract shared by validation controls."""
+    require(type(jobs) is int and jobs in (1, 2, 4), 'invalid GHC job count')
     build = job / 'build'
     objects = build / 'generate-prepared-libraries-objects'
     flags = ['-XHaskell2010', '-package-env', '-', '-clear-package-db', '-global-package-db',
@@ -43,7 +44,7 @@ def producer_commands(root, job, manifest, ghc, cc):
     commands = {}
     for name, source in [('host', 'host/ghc/cbits/host.c'), ('supervisor', 'runtime/mlf_process_supervisor.c')]:
         commands[name] = [cc, '-O2', '-std=c11', '-I' + str(root / 'runtime'), '-c', str(root / source), '-o', str(build / (name + '.o'))]
-    commands['build-generate-prepared-libraries'] = [ghc, '--make', '-j1', *flags,
+    commands['build-generate-prepared-libraries'] = [ghc, '--make', f'-j{jobs}', *flags,
         str(root / 'tools/experimental/prepared-libraries/Generate.hs'), str(build / 'host.o'),
         str(build / 'supervisor.o'), '-o', str(build / 'generate-prepared-libraries')]
     commands['generate'] = [str(build / 'generate-prepared-libraries'), str(job / 'request.json')]
@@ -127,7 +128,7 @@ def verify(root):
     ghc = command_map['build-generate-prepared-libraries'][0]
     cc = command_map['host'][0]
     require(set(first['tools']) == {ghc, cc}, 'producer tool inventory mismatch')
-    expected_commands = producer_commands(root, job, manifest, ghc, cc)
+    expected_commands = producer_commands(root, job, manifest, ghc, cc, first.get('ghc_jobs', 1))
     require(command_map == expected_commands, 'producer argv differs from canonical source build')
     fresh_commands = {row['label']: row['argv'] for row in second['commands']}
     require(len(fresh_commands) == len(second['commands']) == 4 and fresh_commands == regeneration_commands(job, expected_commands), 'regeneration argv differs from fresh canonical producer')

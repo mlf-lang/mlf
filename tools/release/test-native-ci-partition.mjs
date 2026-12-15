@@ -328,7 +328,7 @@ function verifyPartition(value) {
       const actual=render(built.env.VERIFIED_OBJECTS,{steps:{[restore.id]:{outputs:{hit}}}});
       const options={env:{RUNNER_TEMP:'/tmp/cache',VERIFIED_OBJECTS:actual,ASYNC_O2_PILOT:pilot},commands:['python3']};
       const calls=argvCalls(built,{},options);
-      const args=['python3','tools/shared/build.py','--bootstrap-only','--optimization',level,
+      const args=['python3','tools/shared/build.py','--bootstrap-only','--optimization',level,'--ghc-jobs','4',
         '--build-dir','.mlf-build/shared-ghc'];
       assert.deepEqual(calls,[{argv:hit==='true'?[...args,'--object-cache','/tmp/cache/prior-objects']:args}]);
       requireFailurePropagation(built.run,options,calls);
@@ -388,23 +388,20 @@ function verifyPartition(value) {
     for (const [name,shard] of Object.entries(optimizedShards)) {
       assert.equal(selected(command(value,name),{matrix:leg}),leg.optimizer_shard===shard,name);
     }
-    if (!['checks-routine','optimizer-shapes'].includes(leg.suite)) continue;
-    const isRoutine=leg.suite==='checks-routine';
-    const framework=command(value,'--output .mlf-build/framework-direct --suite '+(isRoutine?'all':'controls'));
-    assert.equal(selected(framework,{matrix:leg}),true);
-    const expected=['python3','tools/shared/test_framework_direct.py','--build-receipt','.mlf-build/shared-ghc/receipt.json',
-      '--output','.mlf-build/framework-direct','--suite',isRoutine?'all':'controls'];
-    const calls=argvCalls(framework,{matrix:leg});
-    assert.equal(calls.length,1);
-    const argv=[...calls[0].argv];
-    if (isRoutine) {
-      assert.ok(positive(option(argv,'--suite-timeout'),'Framework timeout') < enclosingSeconds(value,framework),
-        'The framework must finish before its enclosing timeout');
-      argv.splice(argv.indexOf('--suite-timeout'),2);
-    }
-    assert.deepEqual(argv,expected);
-    for (const other of legs.filter(other=>other!==leg)) assert.equal(selected(framework,{matrix:other}),false);
   }
+  // The full invocation includes host classes, tuple CLI and producer receipts.
+  // Keep exactly one owner, including after a shard or display name change.
+  const framework=command(value,'tools/shared/test_framework_direct.py');
+  for (const leg of legs) assert.equal(selected(framework,{matrix:leg}),leg.optimizer_shard==='graphs');
+  const frameworkCalls=argvCalls(framework,{matrix:legs.find(leg=>leg.optimizer_shard==='graphs')});
+  assert.equal(frameworkCalls.length,1);
+  const frameworkArgv=[...frameworkCalls[0].argv];
+  assert.ok(positive(option(frameworkArgv,'--suite-timeout'),'Framework timeout') < enclosingSeconds(value,framework),
+    'The framework must finish before its enclosing timeout');
+  frameworkArgv.splice(frameworkArgv.indexOf('--suite-timeout'),2);
+  assert.deepEqual(frameworkArgv,['python3','tools/shared/test_framework_direct.py',
+    '--build-receipt','.mlf-build/shared-ghc/receipt.json','--output','.mlf-build/framework-direct','--suite','all']);
+  requireFailurePropagation(framework.run,{},frameworkCalls);
   for (const script of ['tools/shared/test_artifact_binary_modular.py']) {
     const step=command(value,script);
     const calls=argvCalls(step);
@@ -505,7 +502,6 @@ function verifyPartition(value) {
   assert.ok(entry.steps.indexOf(campaign)<entry.steps.indexOf(parity) && entry.steps.indexOf(parity)<entry.steps.indexOf(lifecycle) && entry.steps.indexOf(lifecycle)<entry.steps.indexOf(coreSolver) && entry.steps.indexOf(coreSolver)<entry.steps.indexOf(backends));
   assert.ok(entry.steps.indexOf(command(value,'tools/shared/test_figure12_direct.py'))<entry.steps.indexOf(lifecycle));
   for (const name of optimized) assert.ok(entry.steps.indexOf(command(value,name))<entry.steps.indexOf(indexvec));
-  assert.ok(entry.steps.indexOf(command(value,'--suite controls'))<entry.steps.indexOf(indexvec));
   assert.ok(entry.steps.indexOf(command(value,'tools/shared/test_io_action_sharing.py'))<entry.steps.indexOf(command(value,'tools/shared/test_artifact_binary.py')));
   assert.deepEqual(argvCalls(indexvec).map(call=>call.argv),[['python3','-B','tests/indexvec/run.py','--compiler','.mlf-build/shared-ghc/bin/emlf','--build-receipt','.mlf-build/shared-ghc/receipt.json','--output','.mlf-build/indexvec-controls']]);
   const upload=actionStep(entry,'actions/upload-artifact');
@@ -522,7 +518,8 @@ function verifyPartition(value) {
   assert.ok(entry.steps.indexOf(receipt)<entry.steps.indexOf(upload),
     'Publish the completed role before its diagnostic upload can fail');
   for (const step of allRoleSteps) assert.ok(entry.steps.indexOf(step)<entry.steps.indexOf(receipt));
-  for (const step of [...routine.map(name=>command(value,name)),command(value,'--suite all')]) {
+  assert.ok(entry.steps.indexOf(framework)<entry.steps.indexOf(indexvec));
+  for (const step of routine.map(name=>command(value,name))) {
     assert.ok(entry.steps.indexOf(step)<entry.steps.indexOf(drivers),'Preserve the routine checks’ original cache state');
   }
 }
@@ -993,7 +990,7 @@ const verify=value=>{
 };
 const mutate=(value,change,validate=verify)=>{const changed=clone(value);change(changed);assert.throws(()=>validate(changed));};
 const findAdapter=(value,adapter)=>{
-  const matches=steps(native(value)).filter(step=>new RegExp('tools/testing/run[.]py (?:--inherit-process-group )?'+adapter+'(?=\\s|$)').test(step.run || '') && (adapter!=='framework-direct' || step.run.includes('--suite all')));
+  const matches=steps(native(value)).filter(step=>new RegExp('tools/testing/run[.]py (?:--inherit-process-group )?'+adapter+'(?=\\s|$)').test(step.run || ''));
   assert.equal(matches.length,1,'Exactly one adapter step: '+adapter);return matches[0];
 };
 const suite='release-native-ci-partition', prefix='release/native-ci-partition/';

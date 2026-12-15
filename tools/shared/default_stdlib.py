@@ -46,7 +46,8 @@ def build(root, options):
     command = [sys.executable, str(root / 'tools/shared/build_prepared.py'),
         '--library-manifest', str(manifest), '--standard-library',
         '--lexical-root', str(output / 'sources/libraries/mlf-foundation'),
-        '--ghc', options.ghc, '--cc', options.cc, '--compiler-optimization', options.optimization,
+        '--ghc', options.ghc, '--ghc-jobs', str(options.ghc_jobs), '--cc', options.cc,
+        '--compiler-optimization', options.optimization,
         '--compiler-at-root', '--output', str(output)]
     if options.native_config:
         subprocess.run(command + ['--native-config', str(options.native_config.resolve(strict=True))], check=True, cwd=root)
