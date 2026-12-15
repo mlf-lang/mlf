@@ -784,7 +784,7 @@ module Bootstrap.LLVM.Library
       ["@" ++ prefix ++ "_globals = private global " ++ gTy ++ " zeroinitializer, align 16",
        "@" ++ prefix ++ "_state = private global i32 0, align 4",
        "declare void @llvm.trap()",
-       "define ptr @" ++ prefix ++ "_init(ptr %imports) {", "entry:",
+       "define dso_local ptr @" ++ prefix ++ "_init(ptr %imports) {", "entry:",
        "  %state = load i32, ptr @" ++ prefix ++ "_state, align 4",
        "  switch i32 %state, label %cycle [ i32 0, label %start i32 2, label %done ]",
        "cycle:", "  call void @llvm.trap()", "  unreachable", "start:"],
@@ -804,7 +804,7 @@ module Bootstrap.LLVM.Library
        "  %out.slot = getelementptr inbounds " ++ gTy ++ ", ptr @" ++ prefix ++ "_globals, i32 0, i32 0",
        "  %out = load ptr, ptr %out.slot, align 8",
        "  ret ptr %out", "}",
-       "define ptr @" ++ prefix ++ "_get(i64 %index) {", "entry:"],
+       "define dso_local ptr @" ++ prefix ++ "_get(i64 %index) {", "entry:"],
       getterEntry,
       ["invalid:", "  call void @llvm.trap()", "  unreachable", "read:",
        "  %slot = getelementptr inbounds " ++ gTy ++ ", ptr @" ++ prefix ++ "_globals, i32 0, i32 2, i64 %index",
@@ -844,7 +844,7 @@ module Bootstrap.LLVM.Library
     };
     applied = applyStep True "%fn" 0 paramRegs
   } in concat [
-    ["define ptr " ++ sym ++ "(" ++ formals ++ ") {",
+    ["define dso_local ptr " ++ sym ++ "(" ++ formals ++ ") {",
      "entry:",
      "  %fb.slot = getelementptr ptr, ptr @mlf_direct_fallback, i64 " ++ showInt idx,
      "  %fn = load ptr, ptr %fb.slot, align 8"],
@@ -863,10 +863,10 @@ module Bootstrap.LLVM.Library
     fbDefs = concat (zipWith fallbackStubCode (range 0 (fbCount - 1)) fallbackStubs)
   } in
     concat [[LLVM.abiDeclaration], fbGlobals,
-      map (\prefix -> "declare ptr @" ++ prefix ++ "_get(i64)") getSymbols,
-      map (\prefix -> "declare ptr @" ++ prefix ++ "_init(ptr)") initSymbols,
+      map (\prefix -> "declare dso_local ptr @" ++ prefix ++ "_get(i64)") getSymbols,
+      map (\prefix -> "declare dso_local ptr @" ++ prefix ++ "_init(ptr)") initSymbols,
       fbDefs,
-      ["define ptr @mlf_entry() {", "entry:",
+      ["define dso_local ptr @mlf_entry() {", "entry:",
        LLVM.abiCall],
       fbRegister,
       ["  %wrapper = call ptr " ++ entry ++ "(ptr null, ptr null)"],
@@ -877,7 +877,7 @@ module Bootstrap.LLVM.Library
          ", ptr %import" ++ showInt index ++ ")"]) (range 0 (length imports - 1)) imports),
       ["  %result = call ptr @mlf_force(ptr " ++
          (if null imports then "%wrapper" else "%apply" ++ showInt (length imports - 1)) ++ ")",
-       "  ret ptr %result", "}", "define i32 @main(i32 %argc, ptr %argv) {", "entry:",
+       "  ret ptr %result", "}", "define dso_local i32 @main(i32 %argc, ptr %argv) {", "entry:",
        "  call void @mlf_set_args(i32 %argc, ptr %argv)", "  %root = call ptr @mlf_entry()",
        "  %status = call i32 @mlf_run(ptr %root, i64 " ++ (if executeIO then "1" else "0") ++ ")",
        "  ret i32 %status", "}"]];

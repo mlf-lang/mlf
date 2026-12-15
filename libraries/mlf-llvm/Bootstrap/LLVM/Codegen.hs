@@ -318,7 +318,7 @@ module Bootstrap.LLVM.Codegen where {
           Left error -> Left error;
           Right ((,) ((,) entry exported) out) -> let {
             needs symbol = S.member compareString symbol (workers out);
-            usedDirect = S.filter (startsWith "declare ptr @mlf_crate_") (workers out);
+            usedDirect = S.filter (startsWith "declare dso_local ptr @mlf_crate_") (workers out);
             clearDeclaration = if needs clearSlotsIntrinsic
               then ["declare void " ++ clearSlotsIntrinsic ++ "(ptr, i8, i64, i1 immarg)"] else [];
             copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
@@ -346,8 +346,8 @@ module Bootstrap.LLVM.Codegen where {
             Right
               ((,,,) entry
                  (L.concat
-                    ((:) ((:) "declare ptr @mlf_thunk_new(ptr, i64)"
-                            ((:) "declare ptr @mlf_closure_new(ptr, i64)" runtimeDeclarations))
+                    ((:) ((:) "declare dso_local ptr @mlf_thunk_new(ptr, i64)"
+                            ((:) "declare dso_local ptr @mlf_closure_new(ptr, i64)" runtimeDeclarations))
                        (args4
                           support
                           aliasMetadata
@@ -3541,7 +3541,7 @@ module Bootstrap.LLVM.Codegen where {
                formals = if extra == 0 then L.map pointer registers else L.append (L.map pointer registers)
                  (L.map (\i -> "ptr %pad" ++ showInt i) (L.range 0 (extra - 1)));
                linkage = case deferred of {
-                 Nothing -> if startsWith "@mlf.worker." symbol then "define private " else "define ";
+                 Nothing -> if startsWith "@mlf.worker." symbol then "define private " else "define dso_local ";
                  Just _ -> "define private "
                } };
              definitionBodyForWorker linkage keepWorker "ptr" symbol formals
@@ -7658,109 +7658,109 @@ module Bootstrap.LLVM.Codegen where {
                   ((:) "!5 = !{!\"branch_weights\", i32 2000, i32 1}" [])))));
   runtimeDeclarations :: [] String;
   runtimeDeclarations =
-    L.append ["declare void @llvm.sideeffect()", "declare ptr @mlf_st_freeze_array(ptr)", "@mlf_ascii_string_indices = external global i64",
-      "@mlf_nursery_base = external global i64",
-      "@mlf_nursery_span = external global i64",
-      "@mlf_nursery_fast = external global { ptr, ptr, ptr, ptr }",
-      "declare void @mlf_wb_slot_slow(ptr, ptr, ptr)",
-      "declare ptr @mlf_string_utf8_length(ptr)",
-      "declare ptr @mlf_string_length(ptr)", "declare ptr @mlf_string_code_at(ptr, ptr)",
-      "declare ptr @mlf_concat_string_list(ptr)",
-      "declare ptr @mlf_pack_string_fields(ptr)",
-      "declare ptr @mlf_closure_multi(ptr, ptr, ptr)",
-      "declare ptr @mlf_apply1(ptr, ptr)",
-      "declare ptr @mlf_apply2(ptr, ptr, ptr)",
-      "declare ptr @mlf_apply3(ptr, ptr, ptr, ptr)",
-      "declare ptr @mlf_apply4(ptr, ptr, ptr, ptr, ptr)"]
+    L.append ["declare void @llvm.sideeffect()", "declare dso_local ptr @mlf_st_freeze_array(ptr)", "@mlf_ascii_string_indices = external dso_local global i64",
+      "@mlf_nursery_base = external dso_local global i64",
+      "@mlf_nursery_span = external dso_local global i64",
+      "@mlf_nursery_fast = external dso_local global { ptr, ptr, ptr, ptr }",
+      "declare dso_local void @mlf_wb_slot_slow(ptr, ptr, ptr)",
+      "declare dso_local ptr @mlf_string_utf8_length(ptr)",
+      "declare dso_local ptr @mlf_string_length(ptr)", "declare dso_local ptr @mlf_string_code_at(ptr, ptr)",
+      "declare dso_local ptr @mlf_concat_string_list(ptr)",
+      "declare dso_local ptr @mlf_pack_string_fields(ptr)",
+      "declare dso_local ptr @mlf_closure_multi(ptr, ptr, ptr)",
+      "declare dso_local ptr @mlf_apply1(ptr, ptr)",
+      "declare dso_local ptr @mlf_apply2(ptr, ptr, ptr)",
+      "declare dso_local ptr @mlf_apply3(ptr, ptr, ptr, ptr)",
+      "declare dso_local ptr @mlf_apply4(ptr, ptr, ptr, ptr, ptr)"]
       runtimeBaseDeclarations;
   runtimeBaseDeclarations :: [] String;
   runtimeBaseDeclarations =
-    (:) "declare ptr @mlf_execute_st_lazy(ptr)"
-      ((:) "declare ptr @mlf_st_new_array(ptr, ptr)"
-         ((:) "declare ptr @mlf_st_read_array(ptr, ptr)"
-            ((:) "declare ptr @mlf_st_write_array(ptr, ptr, ptr)"
-               ((:) "declare ptr @mlf_st_length_array(ptr)"
-                  ((:) "declare void @mlf_set_args(i32, ptr)"
-                     ((:) "declare ptr @mlf_env_new(i64)"
-                        ((:) "declare void @mlf_env_set(ptr, i64, ptr)"
-                           ((:) "declare ptr @mlf_env_get(ptr, i64)"
-                              ((:) "declare ptr @mlf_thunk(ptr, ptr)"
-                                 ((:) "declare ptr @mlf_closure(ptr, ptr)"
-                                    ((:) "declare ptr @mlf_application(ptr, ptr)"
-                                       ((:) "declare ptr @mlf_hole()"
-                                          ((:) "declare void @mlf_fill(ptr, ptr)"
-                                             ((:) "declare ptr @mlf_integer(ptr)"
-                                                ((:) "declare ptr @mlf_string(ptr, i64)"
-                                                   ((:) "declare ptr @mlf_double(double)"
+    (:) "declare dso_local ptr @mlf_execute_st_lazy(ptr)"
+      ((:) "declare dso_local ptr @mlf_st_new_array(ptr, ptr)"
+         ((:) "declare dso_local ptr @mlf_st_read_array(ptr, ptr)"
+            ((:) "declare dso_local ptr @mlf_st_write_array(ptr, ptr, ptr)"
+               ((:) "declare dso_local ptr @mlf_st_length_array(ptr)"
+                  ((:) "declare dso_local void @mlf_set_args(i32, ptr)"
+                     ((:) "declare dso_local ptr @mlf_env_new(i64)"
+                        ((:) "declare dso_local void @mlf_env_set(ptr, i64, ptr)"
+                           ((:) "declare dso_local ptr @mlf_env_get(ptr, i64)"
+                              ((:) "declare dso_local ptr @mlf_thunk(ptr, ptr)"
+                                 ((:) "declare dso_local ptr @mlf_closure(ptr, ptr)"
+                                    ((:) "declare dso_local ptr @mlf_application(ptr, ptr)"
+                                       ((:) "declare dso_local ptr @mlf_hole()"
+                                          ((:) "declare dso_local void @mlf_fill(ptr, ptr)"
+                                             ((:) "declare dso_local ptr @mlf_integer(ptr)"
+                                                ((:) "declare dso_local ptr @mlf_string(ptr, i64)"
+                                                   ((:) "declare dso_local ptr @mlf_double(double)"
                                                       ((:) "declare double @llvm.sqrt.f64(double)"
                                                          ((:)
-                                                            "declare double @mlf_int_to_double(ptr)"
+                                                            "declare dso_local double @mlf_int_to_double(ptr)"
                                                             ((:)
-                                                               "declare ptr @mlf_read_int_table(ptr, ptr)"
+                                                               "declare dso_local ptr @mlf_read_int_table(ptr, ptr)"
                                                                ((:)
-                                                                  "declare ptr @mlf_write_int_table(ptr, ptr, ptr)"
+                                                                  "declare dso_local ptr @mlf_write_int_table(ptr, ptr, ptr)"
                                                                   ((:)
-                                                                     "declare ptr @mlf_add_int_table(ptr, ptr, ptr)"
+                                                                     "declare dso_local ptr @mlf_add_int_table(ptr, ptr, ptr)"
                                                                      ((:)
-                                                                        "declare void @mlf_roots_enter(ptr, i64, ptr)"
+                                                                        "declare dso_local void @mlf_roots_enter(ptr, i64, ptr)"
                                                                         ((:)
-                                                                           "declare void @mlf_roots_leave(ptr)"
+                                                                           "declare dso_local void @mlf_roots_leave(ptr)"
                                                                            ((:)
-                                                                              "declare void @mlf_gc_check(i64, ptr)"
+                                                                              "declare dso_local void @mlf_gc_check(i64, ptr)"
                                                                               ((:)
-                                                                                 "declare ptr @mlf_get_byte_line()"
+                                                                                 "declare dso_local ptr @mlf_get_byte_line()"
                                                                                  ((:)
-                                                                                    "declare ptr @mlf_new_array(i64, ptr, ptr)"
+                                                                                    "declare dso_local ptr @mlf_new_array(i64, ptr, ptr)"
                                                                                     ((:)
-                                                                                       "declare ptr @mlf_bytes_from_string(ptr)"
+                                                                                       "declare dso_local ptr @mlf_bytes_from_string(ptr)"
                                                                                        ((:)
-                                                                                          "declare ptr @mlf_put_bytes(ptr, ptr, ptr)"
+                                                                                          "declare dso_local ptr @mlf_put_bytes(ptr, ptr, ptr)"
                                                                                           ((:)
-                                                                                             "declare ptr @mlf_new_int_table()"
+                                                                                             "declare dso_local ptr @mlf_new_int_table()"
                                                                                              ((:)
                                                                                                 "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)"
                                                                                                 ((:)
-                                                                                                   "declare i8 @mlf_byte(ptr)"
+                                                                                                   "declare dso_local i8 @mlf_byte(ptr)"
                                                                                                    ((:)
-                                                                                                      "declare ptr @mlf_peek(ptr)"
+                                                                                                      "declare dso_local ptr @mlf_peek(ptr)"
                                                                                                       ((:)
-                                                                                                         "declare ptr @mlf_native_io(ptr, ptr)\ndeclare ptr @mlf_native_io_value(ptr, ptr)"
+                                                                                                         "declare dso_local ptr @mlf_native_io(ptr, ptr)\ndeclare dso_local ptr @mlf_native_io_value(ptr, ptr)"
                                                                                                          ((:)
-                                                                                                            "declare void @mlf_bounds_failure() noreturn"
+                                                                                                            "declare dso_local void @mlf_bounds_failure() noreturn"
                                                                                                             ((:)
-                                                                                                               "declare ptr @mlf_primitive(i64)"
+                                                                                                               "declare dso_local ptr @mlf_primitive(i64)"
                                                                                                                ((:)
-                                                                                                                  "declare ptr @mlf_prim1(i64, ptr)"
+                                                                                                                  "declare dso_local ptr @mlf_prim1(i64, ptr)"
                                                                                                                   ((:)
-                                                                                                                     "declare ptr @mlf_prim2(i64, ptr, ptr)"
+                                                                                                                     "declare dso_local ptr @mlf_prim2(i64, ptr, ptr)"
                                                                                                                      ((:)
-                                                                                                                        "declare i64 @mlf_truth(ptr)"
+                                                                                                                        "declare dso_local i64 @mlf_truth(ptr)"
                                                                                                                         ((:)
-                                                                                                                           "declare ptr @mlf_prim3(i64, ptr, ptr, ptr)"
+                                                                                                                           "declare dso_local ptr @mlf_prim3(i64, ptr, ptr, ptr)"
                                                                                                                            ((:)
-                                                                                                                              "declare ptr @mlf_force(ptr)"
+                                                                                                                              "declare dso_local ptr @mlf_force(ptr)"
                                                                                                                               ((:)
-                                                                                                                                 "declare ptr @mlf_add_int(ptr, ptr)"
+                                                                                                                                 "declare dso_local ptr @mlf_add_int(ptr, ptr)"
                                                                                                                                  ((:)
-                                                                                                                                    "declare ptr @mlf_sub_int(ptr, ptr)"
+                                                                                                                                    "declare dso_local ptr @mlf_sub_int(ptr, ptr)"
                                                                                                                                     ((:)
-                                                                                                                                       "declare ptr @mlf_eq_int(ptr, ptr)"
+                                                                                                                                       "declare dso_local ptr @mlf_eq_int(ptr, ptr)"
                                                                                                                                        ((:)
-                                                                                                                                          "declare ptr @mlf_lt_int(ptr, ptr)"
+                                                                                                                                          "declare dso_local ptr @mlf_lt_int(ptr, ptr)"
                                                                                                                                           ((:)
-                                                                                                                                             "declare ptr @mlf_constructor(i64, i64)"
+                                                                                                                                             "declare dso_local ptr @mlf_constructor(i64, i64)"
                                                                                                                                              ((:)
-                                                                                                                                                "declare ptr @mlf_constructor1(i64, ptr)"
+                                                                                                                                                "declare dso_local ptr @mlf_constructor1(i64, ptr)"
                                                                                                                                                 ((:)
-                                                                                                                                                   "declare ptr @mlf_constructor2(i64, ptr, ptr)"
+                                                                                                                                                   "declare dso_local ptr @mlf_constructor2(i64, ptr, ptr)"
                                                                                                                                                    ((:)
-                                                                                                                                                      "declare ptr @mlf_constructor_fields(i64, ptr)"
+                                                                                                                                                      "declare dso_local ptr @mlf_constructor_fields(i64, ptr)"
                                                                                                                                                       ((:)
-                                                                                                                                                         "declare ptr @mlf_constructor_new(i64, i64)"
+                                                                                                                                                         "declare dso_local ptr @mlf_constructor_new(i64, i64)"
                                                                                                                                                          ((:)
-                                                                                                                                                            "declare ptr @mlf_field(ptr, i64)"
+                                                                                                                                                            "declare dso_local ptr @mlf_field(ptr, i64)"
                                                                                                                                                             ((:)
-                                                                                                                                                               "declare void @mlf_match_failure() noreturn"
+                                                                                                                                                               "declare dso_local void @mlf_match_failure() noreturn"
                                                                                                                                                                ((:)
                                                                                                                                                                   "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)"
                                                                                                                                                                   ((:)
@@ -7774,7 +7774,7 @@ module Bootstrap.LLVM.Codegen where {
                                                                                                                                                                               ((:)
                                                                                                                                                                                  "declare i64 @llvm.ctpop.i64(i64)"
                                                                                                                                                                                  ((:)
-                                                                                                                                                                                    "declare i32 @mlf_run(ptr, i64)"
+                                                                                                                                                                                    "declare dso_local i32 @mlf_run(ptr, i64)"
                                                                                                                                                                                     ((:)
                                                                                                                                                                                        ""
                                                                                                                                                                                        [])))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
@@ -7833,7 +7833,7 @@ module Bootstrap.LLVM.Codegen where {
   ];
   constructorAllocator :: [] String;
   constructorAllocator = [
-    "declare ptr @mlf_constructor_allocate(i64, i64)",
+    "declare dso_local ptr @mlf_constructor_allocate(i64, i64)",
     "define private ptr @mlf.allocate.constructor(i64 %identity, i64 %count, i64 %size) {",
     "entry:",
     "  %small = icmp ule i64 %size, 512",

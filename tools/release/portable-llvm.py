@@ -49,9 +49,10 @@ def sha256_file(path):
 def verify_portable_ir(path, label, *, expected_sha=None, expected_library_id=None):
     regular_file(path, label)
     require(path.stat().st_size > 0, f"empty LLVM IR file: {label}")
-    expected_define = (f"define ptr @mlf_crate_{expected_library_id}_get(i64 ".encode("ascii")
-                       if expected_library_id is not None else None)
-    saw_define = expected_define is None
+    expected_defines = ((f"define ptr @mlf_crate_{expected_library_id}_get(i64 ".encode("ascii"),
+                         f"define dso_local ptr @mlf_crate_{expected_library_id}_get(i64 ".encode("ascii"))
+                        if expected_library_id is not None else None)
+    saw_define = expected_defines is None
     bad_target_line = None
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -59,7 +60,7 @@ def verify_portable_ir(path, label, *, expected_sha=None, expected_library_id=No
             digest.update(line)
             if bad_target_line is None and TARGET_DIRECTIVE.match(line):
                 bad_target_line = line_no
-            if not saw_define and line.startswith(expected_define):
+            if not saw_define and line.startswith(expected_defines):
                 saw_define = True
     actual_sha = digest.hexdigest()
     if expected_sha is not None:

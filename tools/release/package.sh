@@ -225,9 +225,13 @@ else
 cat > "$bundle/README.md" <<'README'
 # MLF native developer preview
 
-This archive supports Linux x64 with glibc, built on Ubuntu 24.04. Install the
-native runtimes with `sudo apt-get install libgmp10`. Native linking and package
-builds additionally need Clang, pkg-config, and GMP headers:
+This archive supports Linux x64 with glibc on a full cumulative x86-64-v3 psABI
+CPU with OS AVX support (v2/v3 features including AVX2, BMI1, BMI2, F16C, FMA,
+LZCNT/ABM, MOVBE, and POPCNT; Intel Haswell / AMD Excavator or newer), built on
+Ubuntu 24.04. Before installing on Linux x86_64, install.sh probes glibc ld.so
+hwcaps (`x86-64-v3 (supported)`) and every processor in /proc/cpuinfo. Install
+the native runtimes with `sudo apt-get install libgmp10`. Native linking and
+package builds additionally need Clang, pkg-config, and GMP headers:
 `sudo apt-get install clang pkg-config libgmp-dev`.
 release.json records the build host's glibc version; musl systems are unsupported.
 The launchers raise this command's stack limit for native compiler recursion.

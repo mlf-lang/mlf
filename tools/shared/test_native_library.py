@@ -75,12 +75,12 @@ def verify_root_shape(source, count):
     required = [f'@{PREFIX}_globals = private global {globals_ty} zeroinitializer, align 16',
                 f'@{PREFIX}_state = private global i32 0, align 4',
                 'call void @mlf_register_roots(',
-                f'define ptr @{PREFIX}_init(ptr %imports)',
-                f'define ptr @{PREFIX}_get(i64 %index)',
+                f'define dso_local ptr @{PREFIX}_init(ptr %imports)',
+                f'define dso_local ptr @{PREFIX}_get(i64 %index)',
                 f'%valid = icmp ult i64 %index, {count}']
     if any(fragment not in source for fragment in required):
         raise ValueError('native exported roots/getter shape changed')
-    getter = source.split(f'define ptr @{PREFIX}_get(i64 %index)', 1)[1]
+    getter = source.split(f'define dso_local ptr @{PREFIX}_get(i64 %index)', 1)[1]
     if 'call ptr @mlf_force(' in getter:
         raise ValueError('getter forces lazy exported leaves')
 

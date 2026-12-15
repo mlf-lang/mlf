@@ -130,6 +130,7 @@ class StageControls(unittest.TestCase):
         self.log = self.file('stage/commands/0.log', b'ok')
         self.plan = self.file('stage/invocations/plan.bin', b'plan')
         self.base_tools = {'clang': self.identity(self.clang), 'system': 'Linux', 'machine': 'x86_64',
+                           'ir-flags': ['-fno-plt', '-march=x86-64-v3'],
                            'native_environment': {}, 'gmp': {'flags': ['-lgmp'], 'libraries': {}, 'headers': {}},
                            'runtime': self.runtime, 'runtime-path': str(self.root/'runtime.c')}
         self.runtime_hash = self.digest(b'runtime object')
@@ -145,7 +146,7 @@ class StageControls(unittest.TestCase):
                           {'unit.mlfci': b'meta', 'unit.mlfco': b'xmlf'})
             self.artifact(31+n*10, 'LLVM emission', {'compiler': self.identity(self.pair/'emlf'),
                           'crate-path': str(crate_path), 'metadata': self.digest(b'meta'), 'object': self.digest(b'xmlf')}, {'program.ll': llvm})
-            self.artifact(1+n*3, 'LLVM object', {**self.base_tools, 'llvm': llvm_hash, 'flags': ['-O2','-Wno-override-module','-c']}, {'program.o': obj})
+            self.artifact(1+n*3, 'LLVM object', {**self.base_tools, 'llvm': llvm_hash, 'flags': ['-O2','-Wno-override-module','-c','-fno-plt','-march=x86-64-v3']}, {'program.o': obj})
             self.artifact(2+n*3, 'native link', {**self.base_tools, 'llvm-object': obj_hash, 'runtime-object': self.runtime_hash, 'flags': ['-O2','-Wno-override-module','-lgmp','-lm']}, {'program': native})
             self.artifact(3+n*3, 'executable mlf-compiler:' + target,
                           {'target': self.targets[target], 'crate-path': str(crate_path), 'llvm': llvm_hash, 'binary': native_hash,
@@ -161,10 +162,24 @@ class StageControls(unittest.TestCase):
                 {'id': 'assemble-'+target, 'kind': 'assemble', 'crate': 'crate-'+target, 'emitted': 'emit-'+target,
                  'linked': 'link-'+target, 'dependencies': ['crate-'+target,'emit-'+target,'link-'+target], 'selection': {'name': target, 'target': self.targets[target]}}])
         self.file('stage/bin/mlf-build-runner', b'helper')
+        self.crate_target = {
+            'target_triple': 'x86_64-unknown-linux-gnu',
+            'data_layout': 'e-m:e-i64:64-f80:128-n8:16:32:64-S128',
+            'export_abi': 'mlf-crate-boxed/2',
+            'runtime_abi': 'mlf_require_runtime_v10_abi',
+            'flags': ['-O2', '-Wno-override-module', '-c', '-fno-plt', '-march=x86-64-v3'],
+            'profile': {},
+            'compiler': self.identity(self.pair/'emlf'),
+            'clang': self.identity(self.clang),
+            'system': 'Linux',
+            'machine': 'x86_64',
+            'runtime': self.runtime,
+        }
         self.report = {'complete': True, 'implementation': 'MLF',
                        'toolchain': {**self.base_tools, 'compiler': self.identity(self.pair/'emlf'),
                                      'manager': self.identity(self.pair/'mlfpkg'), 'pkg-config': self.identity(self.clang),
-                                     'clang': self.identity(self.clang), 'runtime': self.runtime},
+                                     'clang': self.identity(self.clang), 'runtime': self.runtime,
+                                     'native-crate-target': self.crate_target},
                        'scheduler': [{'helper': self.identity(self.helper), 'plan': str(self.plan),
                                       'plan_digest': b.sha(self.plan)}],
                        'commands': [{'exit_code': 0, 'stdout': str(self.log), 'stderr': str(self.log)}],
@@ -234,6 +249,86 @@ class StageControls(unittest.TestCase):
     def test_valid_mock_stage_and_fixedpoint(self):
         result = self.verify()
         self.assertEqual(set(b.compare_stages(result, result)), set(b.TARGETS))
+
+    def test_wrong_linux_ir_flags_rejected(self):
+        self.report['toolchain']['ir-flags'] = []
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'current Linux non-PGO route'):
+            self.verify()
+
+    def test_non_list_ir_flags_rejected_on_aarch64_linux(self):
+        # Even when expected ir_flags is [] (aarch64 Linux), non-list or absent
+        # toolchain.ir-flags must be rejected by the toolchain gate itself.
+        self.report['toolchain']['native-crate-target']['target_triple'] = 'aarch64-unknown-linux-gnu'
+        self.report['toolchain']['native-crate-target']['flags'] = ['-O2', '-Wno-override-module', '-c']
+        for bad in (None, False):
+            with self.subTest(ir_flags=bad):
+                self.report['toolchain']['ir-flags'] = bad
+                self.save()
+                with self.assertRaisesRegex(ValueError, 'current Linux non-PGO route'):
+                    self.verify()
+        del self.report['toolchain']['ir-flags']
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'current Linux non-PGO route'):
+            self.verify()
+
+    def test_target_triple_ir_flags_mismatch_rejected(self):
+        # 1) Clang triple is aarch64 Linux while ir-flags still carries x86-64-v3.
+        self.report['toolchain']['native-crate-target']['target_triple'] = 'aarch64-unknown-linux-gnu'
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'current Linux non-PGO route'):
+            self.verify()
+        # 2) Spoofed non-Linux triples ending in -linux rejected at the triple check.
+        for bad_triple in ('x86_64-windows-linux', 'x86_64-pc-windows-linux'):
+            with self.subTest(triple=bad_triple):
+                self.report['toolchain']['native-crate-target']['target_triple'] = bad_triple
+                self.save()
+                with self.assertRaisesRegex(ValueError, 'Linux Clang targets'):
+                    self.verify()
+
+    def test_library_target_flags_missing_ir_flags_rejected(self):
+        # Program LLVM object flags and toolchain ir-flags remain valid, while ONLY
+        # the library's native-crate-target flags omit -fno-plt / -march=x86-64-v3.
+        self.report['toolchain']['native-crate-target']['flags'] = ['-O2', '-Wno-override-module', '-c']
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'current Linux non-PGO route'):
+            self.verify()
+
+    def test_native_crate_library_artifact_target_flags_mismatch_rejected(self):
+        # Even if toolchain native-crate-target is valid, a native crate library
+        # artifact whose recorded inputs.target.flags omits x86-64-v3 flags must fail.
+        bad_target = {**self.crate_target, 'flags': ['-O2', '-Wno-override-module', '-c']}
+        self.artifact(99, 'native crate library', {'crate_id': 'mlf-foundation/0.3.0/library', 'target': bad_target},
+                      {'unit.o': b'lib obj'})
+        lib_row = self.rows[-1]
+        last_job_id = self.jobs[-1]['id']
+        worker_report_path = self.stage/'invocations/jobs'/last_job_id/'build-report.json'
+        wr = b.read(worker_report_path)
+        wr['builds'].append(lib_row.copy())
+        worker_report_path.write_text(json.dumps(wr))
+        res_path = self.stage/'invocations/jobs'/last_job_id/'result.json'
+        rr = b.read(res_path)
+        rr['report'] = wr
+        res_path.write_text(json.dumps(rr))
+        lib_row['job_id'] = last_job_id
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'native crate library target/flags'): self.verify()
+
+    def test_linux_expected_ir_flags_by_target_triple(self):
+        self.assertEqual(b.expected_linux_ir_flags('x86_64-unknown-linux-gnu'), ['-fno-plt', '-march=x86-64-v3'])
+        self.assertEqual(b.expected_linux_ir_flags('x86_64-pc-linux-gnu'), ['-fno-plt', '-march=x86-64-v3'])
+        self.assertEqual(b.expected_linux_ir_flags('x86_64-linux-gnu'), ['-fno-plt', '-march=x86-64-v3'])
+        self.assertEqual(b.expected_linux_ir_flags('x86_64-unknown-linux'), ['-fno-plt', '-march=x86-64-v3'])
+        self.assertEqual(b.expected_linux_ir_flags('x86_64-pc-linux'), ['-fno-plt', '-march=x86-64-v3'])
+        self.assertEqual(b.expected_linux_ir_flags('amd64-unknown-linux-musl'), ['-fno-plt', '-march=x86-64-v3'])
+        self.assertEqual(b.expected_linux_ir_flags('aarch64-unknown-linux-gnu'), [])
+        self.assertEqual(b.expected_linux_ir_flags('aarch64-unknown-linux'), [])
+        with self.assertRaisesRegex(ValueError, 'Linux Clang targets'):
+            b.expected_linux_ir_flags('x86_64-windows-linux')
+        with self.assertRaisesRegex(ValueError, 'Linux Clang targets'):
+            b.expected_linux_ir_flags('x86_64-pc-windows-linux')
+        with self.assertRaisesRegex(ValueError, 'Linux Clang targets'):
+            b.expected_linux_ir_flags('arm64-apple-darwin25.6.0')
 
     def test_missing_language_pragma_rejected(self):
         source = self.file('Missing.hs', b'-- mlf:syntax shared-haskell-v1\nmodule Missing where {}\n')

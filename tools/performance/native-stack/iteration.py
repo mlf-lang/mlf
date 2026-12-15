@@ -78,7 +78,7 @@ def build(opts, out, fixture):
     if opts.gc_stress:
         driver = root / 'tools/shared/fixtures/native/ordinary_tail_gc.c'
         # The existing root-checking driver keeps the normal code body intact.
-        ir, count = re.subn(r'^define i32 @main\(', 'define i32 @tail_program_main(',
+        ir, count = re.subn(r'^define (?:dso_local )?i32 @main\(', 'define dso_local i32 @tail_program_main(',
                             llvm.read_text(), flags=re.M)
         if count != 1:
             raise ValueError('missing unique native main')

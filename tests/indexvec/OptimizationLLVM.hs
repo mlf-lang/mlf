@@ -42,6 +42,7 @@ import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.X.Syntax as X
 import qualified MLF.Host.Base as H
 import qualified MLF.Primitive as Prim
+import qualified Package.OS as OS
 
 check :: (Eq a, Show a) => String -> a -> a -> IO ()
 check label expected actual = unless (expected == actual) $
@@ -1497,7 +1498,7 @@ cprResultChecks = do
     T.Right (_, chunks, _, _) ->
       let ir = unlines (map H.unpack chunks)
        in do
-            case functionBlock "define ptr @mlf_crate_cpr_w_0(" ir of
+            case functionBlock "define dso_local ptr @mlf_crate_cpr_w_0(" ir of
               Nothing -> fail "missing direct crate export @mlf_crate_cpr_w_0"
               Just body -> do
                 check "direct export emits worker directly under @_w_0 with sideeffect" True
@@ -1651,7 +1652,7 @@ staticStringExportChecks = do
         [(0, 1, [0])]
         (map (\e -> (Codegen.directExportSlot e, Codegen.directExportArity e, Codegen.directExportStrictOrder e)) exported)
       check "static string direct worker emits public wrapper without closure capture" True
-        ("define ptr @mlf_crate_test_w_0(" `isInfixOf` ir &&
+        ("define dso_local ptr @mlf_crate_test_w_0(" `isInfixOf` ir &&
          not ("call ptr @mlf_closure(" `isInfixOf` ir) &&
          not ("call ptr @mlf.closure.inline(" `isInfixOf` ir))
   -- Top-level CLetRec static string skips mlf_hole / mlf_fill (P1-3).
@@ -1797,7 +1798,7 @@ directExportWorkerPromotionChecks = do
       let ir = unlines (map H.unpack chunks)
       check "promoted recursive export has no @mlf.worker.950 definition" False
         ("define private ptr @mlf.worker.950(" `isInfixOf` ir)
-      case functionBlock "define ptr @mlf_crate_promo_w_0(" ir of
+      case functionBlock "define dso_local ptr @mlf_crate_promo_w_0(" ir of
         Nothing -> fail "missing promoted worker @mlf_crate_promo_w_0"
         Just body -> do
           check "promoted recursive export retains @llvm.sideeffect()" True
@@ -1826,7 +1827,7 @@ directExportWorkerPromotionChecks = do
         ("define private ptr @mlf.worker.960(" `isInfixOf` ir)
       check "aliased slot 1 has no private @mlf.worker.962" False
         ("define private ptr @mlf.worker.962(" `isInfixOf` ir)
-      case functionBlock "define ptr @mlf_crate_alias_w_1(" ir of
+      case functionBlock "define dso_local ptr @mlf_crate_alias_w_1(" ir of
         Nothing -> fail "missing aliased trampoline @mlf_crate_alias_w_1"
         Just body ->
           check "aliased slot 1 musttail-forwards directly to @_w_0" True
@@ -1851,7 +1852,7 @@ directExportWorkerPromotionChecks = do
     T.Right ((,,,) _ chunks _ _) -> do
       let ir = unlines (map H.unpack chunks)
       check "promoted LazyTailWorker preserves noinline optnone policy" True
-        ("define ptr @mlf_crate_lazy_w_0(ptr %a0) noinline optnone {" `isInfixOf` ir)
+        ("define dso_local ptr @mlf_crate_lazy_w_0(ptr %a0) noinline optnone {" `isInfixOf` ir)
 
 writeIntArrayZeroWbChecks :: IO ()
 writeIntArrayZeroWbChecks = do
@@ -2064,7 +2065,7 @@ m2CodegenChecks = do
     T.Left err -> fail ("m2CodegenChecks exported CPR failed: " ++ H.unpack err)
     T.Right (_, chunks, _, _) -> do
       let ir = unlines (map H.unpack chunks)
-      case functionBlock "define ptr @mlf_crate_m2_cpr_w_0(" ir of
+      case functionBlock "define dso_local ptr @mlf_crate_m2_cpr_w_0(" ir of
         Nothing -> fail "missing public boxed export @mlf_crate_m2_cpr_w_0"
         Just body -> do
           check "exported CPR keeps public @_w_0 with sideeffect" True
@@ -2107,7 +2108,7 @@ m2CodegenChecks = do
     T.Left err -> fail ("m2CodegenChecks exported ReturnDouble failed: " ++ H.unpack err)
     T.Right (_, chunks, _, _) -> do
       let ir = unlines (map H.unpack chunks)
-      case functionBlock "define ptr @mlf_crate_m2_ww_w_0(" ir of
+      case functionBlock "define dso_local ptr @mlf_crate_m2_ww_w_0(" ir of
         Nothing -> fail "missing public boxed export @mlf_crate_m2_ww_w_0"
         Just body -> do
           check "exported ReturnDouble keeps public @_w_0 with sideeffect" True
@@ -2793,7 +2794,7 @@ stToIOJoinPureChecks = do
               check (label ++ " (prepared): eliminates @mlf_execute_st_lazy fallback in unified executeSTCore") False (hasExecuteStLazyCall ir)
               -- Negative control: dropping call sites while preserving declare lines must fail the checks.
               let noIoCall = dropMatchingLines "call ptr @mlf_native_io_value(" ir
-              check (label ++ " (neg-ctrl): declare alone retains @mlf_native_io_value") True ("declare ptr @mlf_native_io_value(" `isInfixOf` noIoCall)
+              check (label ++ " (neg-ctrl): declare alone retains @mlf_native_io_value") True ("declare dso_local ptr @mlf_native_io_value(" `isInfixOf` noIoCall)
               check (label ++ " (neg-ctrl): declare alone rejected by hasNativeIOCallbackCall") False (hasNativeIOCallbackCall noIoCall)
       -- (1) Lazy construction: let act = stToIO (panic "never") in seq act 42
       actName = T.XName 2001 "act"
@@ -4888,7 +4889,7 @@ wave5bChecks = do
       let ir = unlines (map H.unpack chunks)
       check "Wave 5B root directMap invokes @mlf_crate_test_w_0 directly in case branch without application.inline"
         True
-        ("declare ptr @mlf_crate_test_w_0(ptr, ptr)" `isInfixOf` ir &&
+        ("declare dso_local ptr @mlf_crate_test_w_0(ptr, ptr)" `isInfixOf` ir &&
          "call ptr @mlf_crate_test_w_0(" `isInfixOf` ir &&
          not ("call ptr @mlf.application.inline(" `isInfixOf` ir))
 
@@ -5095,7 +5096,7 @@ wave5bChecks = do
       let ir = unlines (map H.unpack chunks)
       check "Wave 5B v2 8a: all-saturated root call emits direct @mlf_crate_prov_w_0"
         True
-        (("declare ptr " ++ provSym ++ "(ptr, ptr)") `isInfixOf` ir &&
+        (("declare dso_local ptr " ++ provSym ++ "(ptr, ptr)") `isInfixOf` ir &&
          ("call ptr " ++ provSym ++ "(") `isInfixOf` ir)
   case Lib.emitCrateExecutableWithDirectWorkersAndFacts [] [] [] libDirectMap [(provLayout, libImpKey, 0)] [] M.empty mixedChecked of
     T.Left err -> fail ("Wave 5B v2 8a mixed emitCrateExecutable failed: " ++ H.unpack err)
@@ -5309,7 +5310,7 @@ wave5bChecks = do
         (usedNative && unusedOmitted)
       check "Wave 5B v2 8c: selected provider direct worker is declared and called"
         True
-        (("declare ptr " ++ usedSym ++ "(ptr, ptr)") `isInfixOf` ir &&
+        (("declare dso_local ptr " ++ usedSym ++ "(ptr, ptr)") `isInfixOf` ir &&
          ("call ptr " ++ usedSym ++ "(") `isInfixOf` ir)
       check "Wave 5B v2 8c: unselected provider direct worker is NOT declared in root IR"
         False
@@ -5551,8 +5552,137 @@ wave6aChecks = do
         T.Right (got, _) ->
           check ("Wave 6A 6 Bitstream.getUtf8At parity (" ++ take 16 s ++ ")") s (H.unpack got)
 
+p2aChecks :: IO ()
+p2aChecks = do
+  -- 1. Whole-program IR dso_local positive & negative controls (including @memcmp & @llvm.* exclusions).
+  let eqProg =
+        T.XApp
+          (T.XApp (T.XPrimitive T.PEqString []) (T.XStringTerm (H.literal "alpha")))
+          (T.XStringTerm (H.literal "beta"))
+  eqChecked <- case Checked.check eqProg of
+    T.Left err -> fail ("P2-A eqProg check failed: " ++ H.unpack err)
+    T.Right c -> pure c
+  wholeIR <- case LLVM.emitCheckedChunks False eqChecked of
+    T.Left err -> fail ("P2-A emitCheckedChunks failed: " ++ H.unpack err)
+    T.Right chunks -> pure (unlines (map H.unpack chunks))
+  let wholeLines = lines wholeIR
+  forM_
+    [ "@mlf_ascii_string_indices = external dso_local global i64",
+      "@mlf_nursery_base = external dso_local global i64",
+      "@mlf_nursery_span = external dso_local global i64",
+      "@mlf_nursery_fast = external dso_local global { ptr, ptr, ptr, ptr }",
+      "declare dso_local void @mlf_require_runtime_v10_abi()",
+      "declare dso_local ptr @mlf_force(ptr)",
+      "declare dso_local ptr @mlf_thunk_new(ptr, i64)",
+      "declare dso_local ptr @mlf_closure_new(ptr, i64)",
+      "declare dso_local ptr @mlf_native_io(ptr, ptr)",
+      "declare dso_local ptr @mlf_native_io_value(ptr, ptr)",
+      "define dso_local ptr @mlf_entry() {",
+      "define dso_local i32 @main(i32 %argc, ptr %argv) {"
+    ]
+    (\needle -> check ("P2-A whole-program positive: " ++ needle) True (needle `elem` wholeLines))
+  check "P2-A negative: @memcmp stays non-dso_local" True ("declare i32 @memcmp(ptr, ptr, i64)" `elem` wholeLines)
+  check "P2-A negative: no dso_local on @memcmp" False ("declare dso_local i32 @memcmp" `isInfixOf` wholeIR)
+  check "P2-A negative: @llvm.sideeffect stays non-dso_local" True ("declare void @llvm.sideeffect()" `elem` wholeLines)
+  check "P2-A negative: no dso_local on any @llvm.* intrinsic"
+    []
+    [l | l <- wholeLines, "dso_local" `isInfixOf` l, "@llvm." `isInfixOf` l]
+  check "P2-A invariant: every @mlf_* declare has dso_local"
+    []
+    [l | l <- wholeLines, "declare " `isPrefixOf` l, "@mlf_" `isInfixOf` l, not ("declare dso_local " `isPrefixOf` l)]
+  check "P2-A invariant: every external global has dso_local"
+    []
+    [l | l <- wholeLines, "external global" `isInfixOf` l]
+
+  -- 2. Crate library & root adapter dso_local positive & negative controls.
+  let intTy = T.XCon (H.literal "Int") []
+      unitTy = T.XCon (H.literal "()") []
+      idTy = T.XArrow intTy intTy
+      ioUnitTy = T.XCon (H.literal "IO") [unitTy]
+      idName = T.XName 94000 (H.literal "idInt")
+      idArg = T.XName 94001 (H.literal "x")
+      libSha = H.literal (replicate 64 'c')
+      libKey = H.literal "p2a.idInt"
+      libPrefix = "mlf_crate_" ++ replicate 64 'c'
+      libTerm = T.XAbs idArg intTy (T.XVarTerm idArg)
+  libLayout <- case Lib.prepareLayout libSha [(libKey, H.literal "idInt", idTy)] [] of
+    T.Left err -> fail ("P2-A prepareLayout failed: " ++ H.unpack err)
+    T.Right l -> pure l
+  libProd <- case Lib.exportProduct libLayout (M.singleton libKey (idName, idTy)) of
+    T.Left err -> fail ("P2-A exportProduct failed: " ++ H.unpack err)
+    T.Right p -> pure p
+  libChecked <- case Checked.check (T.XLet idName libTerm libProd) of
+    T.Left err -> fail ("P2-A libTerm check failed: " ++ H.unpack err)
+    T.Right c -> pure c
+  libIR <- case Lib.emitCrateLibrary libLayout libChecked of
+    T.Left err -> fail ("P2-A emitCrateLibrary failed: " ++ H.unpack err)
+    T.Right chunks -> pure (unlines (map H.unpack chunks))
+  let libLines = lines libIR
+  forM_
+    [ "declare dso_local void @mlf_require_runtime_v10_abi()",
+      "declare dso_local void @mlf_register_roots(ptr, ptr)",
+      "define dso_local ptr @" ++ libPrefix ++ "_init(ptr %imports) {",
+      "define dso_local ptr @" ++ libPrefix ++ "_get(i64 %index) {",
+      "declare void @llvm.trap()"
+    ]
+    (\needle -> check ("P2-A crate library: " ++ needle) True (needle `elem` libLines))
+  check "P2-A crate library negative: no dso_local on @llvm.*"
+    []
+    [l | l <- libLines, "dso_local" `isInfixOf` l, "@llvm." `isInfixOf` l]
+  let impVar = T.XName 94002 (H.literal "idInt")
+      facVar = T.XName 94003 (H.literal "facInt")
+      facSha = H.literal (replicate 64 'd')
+      facKey = H.literal "p2a.facInt"
+      facPrefix = "mlf_crate_" ++ replicate 64 'd'
+  facLayout <- case Lib.prepareLayout facSha [(facKey, H.literal "facInt", idTy)] [] of
+    T.Left err -> fail ("P2-A fac prepareLayout failed: " ++ H.unpack err)
+    T.Right l -> pure l
+  let exeTerm =
+        T.XAbs impVar idTy
+          (T.XAbs facVar idTy
+            (T.XApp
+              (T.XApp (T.XPrimitive T.PSeq [intTy, ioUnitTy])
+                (T.XApp (T.XVarTerm facVar) (T.XApp (T.XVarTerm impVar) (T.XIntTerm 7))))
+              (T.XApp (T.XPrimitive T.PIOReturn [unitTy]) (T.XConstructor (H.literal "()") []))))
+  exeChecked <- case Checked.check exeTerm of
+    T.Left err -> fail ("P2-A exeTerm check failed: " ++ H.unpack err)
+    T.Right c -> pure c
+  exeIR <- case Lib.emitCrateExecutableWithDirectFallbacks [(libLayout, libKey, 0), (facLayout, facKey, 1)] [(H.literal ("@" ++ libPrefix ++ "_w_0"), 1)] M.empty exeChecked of
+    T.Left err -> fail ("P2-A emitCrateExecutableWithDirectFallbacks failed: " ++ H.unpack err)
+    T.Right chunks -> pure (unlines (map H.unpack chunks))
+  let exeLines = lines exeIR
+  forM_
+    [ "declare dso_local ptr @" ++ libPrefix ++ "_get(i64)",
+      "declare dso_local ptr @" ++ facPrefix ++ "_init(ptr)",
+      "define dso_local ptr @" ++ libPrefix ++ "_w_0(ptr %p0) {",
+      "define dso_local ptr @mlf_entry() {",
+      "define dso_local i32 @main(i32 %argc, ptr %argv) {"
+    ]
+    (\needle -> check ("P2-A crate executable: " ++ needle) True (needle `elem` exeLines))
+
+  -- 3. Package.OS.nativeTargetFlags 4-way platform triple matrix.
+  forM_
+    [ ("x86_64-unknown-linux-gnu", ["-fno-plt", "-march=x86-64-v3"]),
+      ("x86_64-pc-linux-gnu", ["-fno-plt", "-march=x86-64-v3"]),
+      ("x86_64-linux-gnu", ["-fno-plt", "-march=x86-64-v3"]),
+      ("x86_64-unknown-linux", ["-fno-plt", "-march=x86-64-v3"]),
+      ("x86_64-pc-linux", ["-fno-plt", "-march=x86-64-v3"]),
+      ("amd64-unknown-linux-musl", ["-fno-plt", "-march=x86-64-v3"]),
+      ("arm64-apple-darwin25.6.0", ["-mno-outline"]),
+      ("aarch64-apple-macos15", ["-mno-outline"]),
+      ("aarch64-unknown-linux-gnu", []),
+      ("aarch64-unknown-linux", []),
+      ("x86_64-pc-windows-gnu", []),
+      ("x86_64-windows-linux", []),
+      ("x86_64-pc-windows-linux", []),
+      ("x86_64-apple-darwin24.0.0", []),
+      ("", [])
+    ]
+    (\(triple, expected) ->
+      check ("P2-A nativeTargetFlags " ++ triple) expected (map H.unpack (OS.nativeTargetFlags (H.literal triple))))
+
 run :: IO ()
-run = wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

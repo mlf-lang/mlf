@@ -63,15 +63,44 @@ starts prefix text =
       && eqString (stringSlice text 0 (stringLength prefix)) prefix
   )
 
+isNonLinuxOs :: String -> Bool
+isNonLinuxOs segment =
+  starts "windows" segment
+    || starts "darwin" segment
+    || starts "macos" segment
+    || starts "freebsd" segment
+    || starts "openbsd" segment
+    || starts "netbsd" segment
+    || starts "mingw" segment
+    || starts "cygwin" segment
+    || starts "solaris" segment
+    || starts "ios" segment
+    || starts "tvos" segment
+    || starts "watchos" segment
+
 nativeTargetFlags :: String -> [String]
 nativeTargetFlags triple =
   case split 45 triple of
-    arch : vendor : system : _ ->
-      if (eqString arch "arm64" || eqString arch "aarch64")
-        && eqString vendor "apple"
-        && (starts "darwin" system || starts "macos" system)
-        then ["-mno-outline"]
-        else []
+    [arch, second, third] ->
+      if (eqString arch "x86_64" || eqString arch "amd64")
+        && (starts "linux" second || (starts "linux" third && S.not (isNonLinuxOs second)))
+        then ["-fno-plt", "-march=x86-64-v3"]
+        else
+          if (eqString arch "arm64" || eqString arch "aarch64")
+            && eqString second "apple"
+            && (starts "darwin" third || starts "macos" third)
+            then ["-mno-outline"]
+            else []
+    arch : vendor : system : _ : _ ->
+      if (eqString arch "x86_64" || eqString arch "amd64")
+        && starts "linux" system
+        then ["-fno-plt", "-march=x86-64-v3"]
+        else
+          if (eqString arch "arm64" || eqString arch "aarch64")
+            && eqString vendor "apple"
+            && (starts "darwin" system || starts "macos" system)
+            then ["-mno-outline"]
+            else []
     _ -> []
 
 ends suffix text =

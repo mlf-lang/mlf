@@ -259,7 +259,7 @@ def check_source_root(runner, compiler):
     runner.run('run-target', [compiler, '--run-xmlf', target], expected=b'42\n')
     llvm = file_run('file-llvm', ['--emit-llvm', entry]).stdout
     require_source(runner, 'file-llvm', 'Even', 'Odd')
-    require(b'define i32 @main(' in llvm and b'dependency ' not in llvm, 'expected standalone LLVM on stdout')
+    require(b'define dso_local i32 @main(' in llvm and b'dependency ' not in llvm, 'expected standalone LLVM on stdout')
     file_run('file-llvm-warm', ['--emit-llvm-gc', entry], expected=llvm)
     require_source(runner, 'file-llvm-warm', 'Even', 'Odd')
     cold = published_queries(cache)
@@ -311,7 +311,7 @@ def check_installed_root(runner, compiler):
     includes = [arg for path in installation['source_roots'] for arg in ('-i', path)]
     checked = runner.run('installed-standalone-llvm', [*argv, *includes, '--emit-llvm', entry]).stdout
     checked_rows = require_source(runner, 'installed-standalone-llvm', 'Main', 'Local')
-    require(b'define i32 @main(' in checked and b'dependency ' not in checked,
+    require(b'define dso_local i32 @main(' in checked and b'dependency ' not in checked,
             'standalone LLVM includes invalid text or has no entry')
     runner.run('build-installed-file', [*argv, entry, '-o', executable, '--build-dir', 'native-build'],
                overrides={'MLF_SOURCE_CACHE_DIR': ''}, expected=(str(receipt) + '\n').encode())

@@ -604,8 +604,8 @@ def main():
         record['worker_edges'] = worker_edges(result.stdout.decode())
         for fixture in (MULTI_STACK, CAPTURED_STEP):
             check_win64_multi_transfer(runner, compiler, clang, fixture)
-        gc_text, count = re.subn(r'(?m)^define i32 @main\(',
-                                 'define i32 @tail_program_main(', result.stdout.decode())
+        gc_text, count = re.subn(r'(?m)^define (?:dso_local )?i32 @main\(',
+                                 'define dso_local i32 @tail_program_main(', result.stdout.decode())
         require(count == 1, 'GC harness could not isolate the native main symbol')
         gc_llvm = output / 'gc.ll'
         gc_llvm.write_text(gc_text)
@@ -626,7 +626,7 @@ define ptr @audit_force(ptr %operand) {
         mixed = runner.run('emit-padded', [compiler, '--no-prelude', '--emit-llvm-gc', PADDED],
                            timeout=240).stdout.decode()
         check_padded_workers(mixed)
-        mixed, found = re.subn(r'(?m)^define i32 @main\(', 'define i32 @tail_program_main(', mixed)
+        mixed, found = re.subn(r'(?m)^define (?:dso_local )?i32 @main\(', 'define dso_local i32 @tail_program_main(', mixed)
         require(found == 1, 'mixed-arity program main')
         padded.write_text(mixed)
         divergent = output / 'nonreturning.ll'
