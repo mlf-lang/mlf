@@ -315,8 +315,8 @@ of the same package.
 
 Modules within a crate may import one another cyclically. Library modules are public to direct dependencies. Function/type visibility
 still follows MLF module export lists. Importing a transitive dependency directly
-requires adding it to `dependencies`. `Prelude` is built in and cannot be
-redefined. Module names in manifests use ASCII Haskell-style names, such as
+requires adding it to `dependencies`. `MLF.Primitive` is built in and cannot be
+redefined (`Prelude` is also reserved). Module names in manifests use ASCII Haskell-style names, such as
 `Geometry.Point`. Source files, including symlink targets, must stay within their
 declaring package. Local dependency paths can point outside the root package.
 
@@ -352,13 +352,17 @@ in the package you selected.
 
 ### Select a source syntax
 
-Source syntax is selected per file. An unmarked `.emlf` file uses
-`legacy-emlf-v1`. To opt a new `.emlf` file into the MLF Haskell-style
-syntax, start the file with this line, before its module header or code:
+Source syntax is selected per file. An unmarked `.emlf` file defaults to
+`mlf-haskell-v1`. Starting an `.emlf` file with the explicit compatibility
+marker before its module header or code remains accepted:
 
 ```haskell
 -- mlf:syntax mlf-haskell-v1
 ```
+
+`legacy-emlf-v1` is retired and rejected both as a file marker
+(`-- mlf:syntax legacy-emlf-v1`) and as a manifest `"source-syntax"` value
+(at package root or target level).
 
 This profile is separate from `shared-haskell-v1`, the profile required
 for `.hs` files shared with GHC. See the
@@ -366,11 +370,14 @@ for `.hs` files shared with GHC. See the
 for that profile's constraints.
 
 The optional manifest field `"source-syntax"` checks the selected syntax;
-it does not select it. At package level it applies to library modules
-and is the default for executable and native test targets. A target can
-override it for its main file and private modules. If the expectation
-and the file's actual profile differ, the package manager rejects that
-source. The runtime `"profile"` field is independent of source syntax.
+it does not select it. Valid values are `"mlf-haskell-v1"` and
+`"shared-haskell-v1"`. At package level it is validated immediately (even if
+overridden by targets or used in a command-test-only package), applies to
+library modules, and serves as the default for executable and native test
+targets. A target can override it for its main file and private modules. If
+the expectation and the file's actual profile differ, the package manager
+rejects that source. The runtime `"profile"` field is independent of source
+syntax.
 
 ## Caching and locks
 
