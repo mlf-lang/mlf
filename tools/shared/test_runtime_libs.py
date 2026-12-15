@@ -809,7 +809,117 @@ def main():
             cwd=ROOT,
             env=pkg_env,
         )
-        print("[PASS] 7. mlfpkg --runtime-libs reuse, bad-JSON fallback, external-header cache isolation, and stray-.a resistance passed")
+        # 7f. Sibling <prefix>/lib/mlf-runtime auto-discovery without --runtime-libs,
+        # silent tampered fallback (checked across parent + runner stderr), relative
+        # --runtime-libs/MLF_RUNTIME_LIBS_DIR under default fused schedule, and external
+        # CPATH header-binding isolation on auto-discovered mismatch.
+        auto_prefix = work / "auto-prefix"
+        (auto_prefix / "bin").mkdir(parents=True)
+        auto_compiler = auto_prefix / "bin" / compiler.name
+        shutil.copy2(compiler, auto_compiler)
+        auto_libs = auto_prefix / "lib" / "mlf-runtime"
+        shutil.copytree(libs_dir, auto_libs)
+        pkg_auto_hit = work / "pkg-auto-hit"
+        run_checked(
+            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_compiler,
+             "--clang", args.clang, "--runtime", runtime_c,
+             "--cache-dir", work / "auto-cache-hit", "--build-dir", pkg_auto_hit, "--jobs", "1", "--timeout", "180",
+             "build", "--target", "hello"],
+            cwd=ROOT,
+            env=pkg_env,
+        )
+        rep_auto_hit = json.loads((pkg_auto_hit / "build-report.json").read_text(encoding="utf-8"))
+        auto_arch_rows = [r for r in rep_auto_hit["builds"] if r["kind"] == "runtime archives"]
+        require(len(auto_arch_rows) == 1, f"expected auto-discovered runtime archives reuse: {rep_auto_hit['builds']}")
+        require(not any("-c" in c.get("argv", []) and str(runtime_c) in c.get("argv", [])
+                        for c in rep_auto_hit.get("commands", [])),
+                "auto-discovered runtime-libs unexpectedly compiled runtime.c")
+
+        (auto_libs / "libmlf_runtime_core.a").write_bytes(b"TAMPERED-AUTO-ARCHIVE")
+        pkg_auto_fb = work / "pkg-auto-fallback"
+        auto_fb_proc = run_checked(
+            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_compiler,
+             "--clang", args.clang, "--runtime", runtime_c,
+             "--cache-dir", work / "auto-cache-fb", "--build-dir", pkg_auto_fb, "--jobs", "1", "--timeout", "180",
+             "build", "--target", "hello"],
+            cwd=ROOT,
+            env=pkg_env,
+        )
+        rep_auto_fb = json.loads((pkg_auto_fb / "build-report.json").read_text(encoding="utf-8"))
+        auto_fb_rows = [r for r in rep_auto_fb["builds"] if r["kind"] == "runtime object"]
+        require(len(auto_fb_rows) == 1, f"tampered auto-discovered runtime-libs did not fall back to runtime object: {rep_auto_fb['builds']}")
+        auto_fb_all_err = collect_err(auto_fb_proc, pkg_auto_fb)
+        require("runtime-libs verification failed" not in auto_fb_all_err,
+                f"tampered auto-discovered fallback should stay quiet on stderr/*.stderr: {auto_fb_all_err}")
+
+        # Relative --runtime-libs ./rel-libs and MLF_RUNTIME_LIBS_DIR=./rel-libs under default fused schedule
+        rel_cwd = work / "rel-cwd"
+        rel_cwd.mkdir()
+        rel_libs = rel_cwd / "rel-libs"
+        shutil.copytree(libs_dir, rel_libs)
+        for label, extra_args, extra_env in (
+            ("rel-flag", ["--runtime-libs", "./rel-libs"], pkg_env),
+            ("rel-env", [], dict(pkg_env, MLF_RUNTIME_LIBS_DIR="./rel-libs")),
+        ):
+            pkg_rel = work / f"pkg-{label}"
+            run_checked(
+                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+                 "--clang", args.clang, "--runtime", runtime_c, *extra_args,
+                 "--cache-dir", work / f"cache-{label}", "--build-dir", pkg_rel, "--jobs", "1", "--timeout", "180",
+                 "build", "--target", "hello"],
+                cwd=rel_cwd,
+                env=extra_env,
+            )
+            rep_rel = json.loads((pkg_rel / "build-report.json").read_text(encoding="utf-8"))
+            rel_rows = [r for r in rep_rel["builds"] if r["kind"] == "runtime archives"]
+            require(len(rel_rows) == 1, f"{label} did not reuse relative runtime-libs under default fused schedule: {rep_rel['builds']}")
+
+        # Auto-discovered mismatch with external CPATH header mutation v1 -> v2 -> v3 must not reuse stale v2 runtime.o
+        auto_cpath_dir = work / "auto-cpath-inc"
+        auto_cpath_dir.mkdir()
+        auto_cpath_hdr = auto_cpath_dir / "limits.h"
+        auto_cpath_hdr.write_text("#include_next <limits.h>\n/* auto-v1 */\n", encoding="utf-8")
+        auto_cpath_env = dict(pkg_env, CPATH=str(auto_cpath_dir))
+        auto_cpath_prefix = work / "auto-cpath-prefix"
+        (auto_cpath_prefix / "bin").mkdir(parents=True)
+        auto_cpath_compiler = auto_cpath_prefix / "bin" / compiler.name
+        shutil.copy2(compiler, auto_cpath_compiler)
+        auto_cpath_libs = auto_cpath_prefix / "lib" / "mlf-runtime"
+        run_checked(
+            [manager, "--clang", args.clang, "--runtime", runtime_c, "runtime-libs", auto_cpath_libs],
+            cwd=ROOT,
+            env=auto_cpath_env,
+        )
+        auto_shared_cache = work / "auto-cpath-shared-cache"
+        auto_cpath_hdr.write_text("#include_next <limits.h>\n/* auto-v2 */\n", encoding="utf-8")
+        pkg_auto_v2 = work / "pkg-auto-v2"
+        run_checked(
+            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_cpath_compiler,
+             "--clang", args.clang, "--runtime", runtime_c,
+             "--cache-dir", auto_shared_cache, "--build-dir", pkg_auto_v2, "--jobs", "1", "--timeout", "180",
+             "build", "--target", "hello"],
+            cwd=ROOT,
+            env=auto_cpath_env,
+        )
+        rep_auto_v2 = json.loads((pkg_auto_v2 / "build-report.json").read_text(encoding="utf-8"))
+        v2_rows = [r for r in rep_auto_v2["builds"] if r["kind"] == "runtime object"]
+        require(len(v2_rows) == 1 and v2_rows[0]["cached"] is False, f"expected v2 runtime object fallback compile: {v2_rows}")
+
+        auto_cpath_hdr.write_text("#include_next <limits.h>\n/* auto-v3 */\n", encoding="utf-8")
+        pkg_auto_v3 = work / "pkg-auto-v3"
+        run_checked(
+            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_cpath_compiler,
+             "--clang", args.clang, "--runtime", runtime_c,
+             "--cache-dir", auto_shared_cache, "--build-dir", pkg_auto_v3, "--jobs", "1", "--timeout", "180",
+             "build", "--target", "hello"],
+            cwd=ROOT,
+            env=auto_cpath_env,
+        )
+        rep_auto_v3 = json.loads((pkg_auto_v3 / "build-report.json").read_text(encoding="utf-8"))
+        v3_rows = [r for r in rep_auto_v3["builds"] if r["kind"] == "runtime object"]
+        require(len(v3_rows) == 1 and v3_rows[0]["cached"] is False, f"v3 wrongly reused stale v2 runtime.o: {v3_rows}")
+        require(v3_rows[0]["key"] != v2_rows[0]["key"], "v3 reused v2 runtime object cache key after CPATH header change")
+        print("[PASS] 7. mlfpkg --runtime-libs reuse, sibling auto-discovery, relative paths, CPATH fallback binding, bad-JSON fallback, external-header cache isolation, and stray-.a resistance passed")
 
     print("All MLF-RUNTIME-LIBS-2 end-to-end checks passed.")
 

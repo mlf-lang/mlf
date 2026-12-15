@@ -386,11 +386,15 @@ findPrefixed prefix lines =
        in if eqString value "" then findPrefixed prefix rest else value
 
 probeTarget :: String -> String -> IO (String, String)
-probeTarget scratchDir clangPath =
+probeTarget = probeTargetWithTimeout 120
+
+probeTargetWithTimeout :: Int -> String -> String -> IO (String, String)
+probeTargetWithTimeout timeoutSeconds scratchDir clangPath =
   do
     let emptyC = O.join scratchDir "target-probe.c"
         targetLL = O.join scratchDir "target-probe.ll"
         probeErr = O.join scratchDir "target-probe.err"
+        bound = S.max 1 (S.min 120 timeoutSeconds)
     writeFile emptyC "typedef int mlf_target_probe;\n"
     code <-
       O.exec
@@ -399,8 +403,10 @@ probeTarget scratchDir clangPath =
         ""
         ""
         probeErr
-        120
-    O.require (code == 0) ("clang target probe failed; see " ++ probeErr)
+        bound
+    if code == 124
+      then O.fatal ("command failed (124): clang target probe timed out; see " ++ probeErr)
+      else O.require (code == 0) ("clang target probe failed; see " ++ probeErr)
     text <- readFileStrictUtf8OrFatal targetLL
     let rows = O.lines text
         triple = findPrefixed "target triple = \"" rows
@@ -479,13 +485,22 @@ compileFlags system machine extraFlags =
     )
 
 runCommand :: String -> [String] -> String -> String -> IO ()
-runCommand cwd argv outPath errPath =
+runCommand = runCommandWithTimeout 600
+
+runCommandWithTimeout :: Int -> String -> [String] -> String -> String -> IO ()
+runCommandWithTimeout timeoutSeconds cwd argv outPath errPath =
   do
-    code <- O.exec cwd argv "" outPath errPath 600
-    O.require (code == 0) ("runtime archive command failed (" ++ (showInt code ++ ("): " ++ errPath)))
+    let bound = S.max 1 (S.min 2147483647 timeoutSeconds)
+    code <- O.exec cwd argv "" outPath errPath bound
+    if code == 124
+      then O.fatal ("command failed (124): " ++ (S.intercalate " " argv ++ ("; see " ++ errPath)))
+      else O.require (code == 0) ("runtime archive command failed (" ++ (showInt code ++ ("): " ++ errPath)))
 
 probeSplitDepBindings :: String -> String -> String -> [String] -> IO (J.Json, J.Json)
-probeSplitDepBindings workDir clangResolved runtimeDir cflags =
+probeSplitDepBindings = probeSplitDepBindingsWithTimeout 600
+
+probeSplitDepBindingsWithTimeout :: Int -> String -> String -> String -> [String] -> IO (J.Json, J.Json)
+probeSplitDepBindingsWithTimeout timeoutSeconds workDir clangResolved runtimeDir cflags =
   do
     let includeFlag = "-I" ++ runtimeDir
         commonFlags = S.append cflags [includeFlag]
@@ -510,9 +525,9 @@ probeSplitDepBindings workDir clangResolved runtimeDir cflags =
           S.append
             [clangResolved]
             (S.append commonFlags ["-M", "-MT", "sup.o", "-MF", supDep, supSource])
-    runCommand workDir coreCmd (O.join workDir "probe-core.out") (O.join workDir "probe-core.err")
-    runCommand workDir sysCmd (O.join workDir "probe-sys.out") (O.join workDir "probe-sys.err")
-    runCommand workDir supCmd (O.join workDir "probe-sup.out") (O.join workDir "probe-sup.err")
+    runCommandWithTimeout timeoutSeconds workDir coreCmd (O.join workDir "probe-core.out") (O.join workDir "probe-core.err")
+    runCommandWithTimeout timeoutSeconds workDir sysCmd (O.join workDir "probe-sys.out") (O.join workDir "probe-sys.err")
+    runCommandWithTimeout timeoutSeconds workDir supCmd (O.join workDir "probe-sup.out") (O.join workDir "probe-sup.err")
     coreDepText <- readFileStrictUtf8OrFatal coreDep
     sysDepText <- readFileStrictUtf8OrFatal sysDep
     supDepText <- readFileStrictUtf8OrFatal supDep
@@ -526,11 +541,14 @@ probeSplitDepBindings workDir clangResolved runtimeDir cflags =
     hashDepBindings depPaths
 
 probeSingleDepBindings :: String -> String -> String -> [String] -> IO J.Json
-probeSingleDepBindings workDir clangResolved runtimeResolved options =
+probeSingleDepBindings = probeSingleDepBindingsWithTimeout 600
+
+probeSingleDepBindingsWithTimeout :: Int -> String -> String -> String -> [String] -> IO J.Json
+probeSingleDepBindingsWithTimeout timeoutSeconds workDir clangResolved runtimeResolved options =
   do
     let depFile = O.join workDir "probe-single.d"
         cmd = S.append [clangResolved] (S.append options ["-M", "-MT", "runtime.o", "-MF", depFile, runtimeResolved])
-    runCommand workDir cmd (O.join workDir "probe-single.out") (O.join workDir "probe-single.err")
+    runCommandWithTimeout timeoutSeconds workDir cmd (O.join workDir "probe-single.out") (O.join workDir "probe-single.err")
     depText <- readFileStrictUtf8OrFatal depFile
     (_, bindings) <- hashDepBindings (parseDepfile workDir depText)
     ioReturn bindings
@@ -827,7 +845,20 @@ verify ::
   String ->
   String ->
   IO (Either String VerifiedRuntimeLibs)
-verify dir scratchDir clangPath runtimePath cflags gmpIdentity system machine =
+verify = verifyWithTimeout 600
+
+verifyWithTimeout ::
+  Int ->
+  String ->
+  String ->
+  String ->
+  String ->
+  [String] ->
+  J.Json ->
+  String ->
+  String ->
+  IO (Either String VerifiedRuntimeLibs)
+verifyWithTimeout timeoutSeconds dir scratchDir clangPath runtimePath cflags gmpIdentity system machine =
   do
     caught <-
       O.catchAnyFatal
@@ -875,7 +906,7 @@ verify dir scratchDir clangPath runtimePath cflags gmpIdentity system machine =
                                             (O.join resolvedScratch ".mlf-runtime-libs-verify-")
                                             ( \probeDir ->
                                                 do
-                                                  (triple, layout) <- probeTarget probeDir clangResolved
+                                                  (triple, layout) <- probeTargetWithTimeout timeoutSeconds probeDir clangResolved
                                                   (expectedFp, expectedInputs, _, _) <-
                                                     computeInputs
                                                       runtimeResolved
@@ -891,7 +922,8 @@ verify dir scratchDir clangPath runtimePath cflags gmpIdentity system machine =
                                                     then ioReturn (Left "runtime-libs.json input fingerprint mismatch")
                                                     else do
                                                       (actualHeaders, actualBindings) <-
-                                                        probeSplitDepBindings
+                                                        probeSplitDepBindingsWithTimeout
+                                                          timeoutSeconds
                                                           probeDir
                                                           clangResolved
                                                           (O.parent runtimeResolved)
@@ -923,6 +955,9 @@ verify dir scratchDir clangPath runtimePath cflags gmpIdentity system machine =
                                             )
         )
     case caught of
-      Left (O.FatalError message) -> ioReturn (Left message)
+      Left (O.FatalError message) ->
+        if O.starts "command failed (124):" message
+          then O.fatal message
+          else ioReturn (Left message)
       Left (O.RawIOError err) -> ioReturn (Left (textFromChars (ioeGetErrorString err)))
       Right result -> ioReturn result

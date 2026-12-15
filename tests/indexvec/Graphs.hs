@@ -5198,6 +5198,7 @@ main = do
   intSetStrictInsertChecks
   sourceContractAndReserveChecks
   denseLoadValidationTreeStrictnessChecks
+  fusedSupervisionChecks
   identifierTailChecks
   reviewBoundaryChecks
   permissionMemoPages
@@ -5539,3 +5540,27 @@ denseLoadValidationTreeStrictnessChecks = do
   expectErr "CONT" (evaluate contErrVal)
   expectErr "BINDER" (evaluate forcedRootsVal)
   expectErr "BINDER" (evaluate validateDenseVal)
+
+fusedSupervisionChecks :: IO ()
+fusedSupervisionChecks = do
+  let okWait = ["0", "1", "1", "0", "0", "0", "0", "0", "0"]
+      cleanupErrWait = ["0", "1", "1", "0", "0", "0", "0", "5", "0"]
+      timeoutWait = ["0", "1", "1", "0", "3", "124", "0", "0", "0"]
+      sigkillWait = ["0", "1", "1", "0", "1", "9", "0", "0", "0"]
+      exit124Wait = ["0", "1", "1", "0", "0", "124", "0", "0", "0"]
+      badWait = ["0", "malformed"]
+      closeOk = ["0"]
+      closeFail = ["1", "system"]
+      asStd res = case res of
+        T.Left err -> Left (H.unpack err)
+        T.Right code -> Right code
+  check "interpretFusedWait accepts clean exit 0" (Right (0 :: H.Int)) (asStd (Jobs.interpretFusedWait okWait closeOk))
+  check "interpretFusedWait turns cleanup_error into 126" (Right (126 :: H.Int)) (asStd (Jobs.interpretFusedWait cleanupErrWait closeOk))
+  check "interpretFusedWait turns failed scope close into 126" (Right (126 :: H.Int)) (asStd (Jobs.interpretFusedWait okWait closeFail))
+  check "interpretFusedWait maps timeout kind 3 to 124" (Right (124 :: H.Int)) (asStd (Jobs.interpretFusedWait timeoutWait closeOk))
+  check "interpretFusedWait maps SIGKILL kind 1 sig 9 to 137" (Right (137 :: H.Int)) (asStd (Jobs.interpretFusedWait sigkillWait closeOk))
+  check "interpretFusedWait preserves ordinary exit 124" (Right (124 :: H.Int)) (asStd (Jobs.interpretFusedWait exit124Wait closeOk))
+  check "interpretFusedWait rejects malformed wait reply" True (case asStd (Jobs.interpretFusedWait badWait closeOk) of Left _ -> True; Right _ -> False)
+  check "actionExceededDeadline allows under-budget action" False (Jobs.actionExceededDeadline 1000 999)
+  check "actionExceededDeadline rejects exact-budget action" True (Jobs.actionExceededDeadline 1000 1000)
+  check "actionExceededDeadline rejects over-budget action" True (Jobs.actionExceededDeadline 1000 1070)

@@ -429,7 +429,10 @@ run args =
       (parsed, command) ->
         do
           config <-
-            if Scheduler.hasStrategy parsed || case command of ["plan"] -> True; _ -> False
+            if Scheduler.hasStrategy parsed
+              || case command of
+                action : _ -> S.elem eqString action ["plan", "build", "test", "run"]
+                [] -> False
               then do cwd <- canonicalPath "."; ioReturn (planPaths cwd parsed)
               else ioReturn parsed
           O.require

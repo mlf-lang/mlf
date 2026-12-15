@@ -105,7 +105,7 @@ effectiveStrategy b selected =
       strategy =
         J.object
           [ ("crate-layout", J.getOr "crate-layout" (J.str "multi") config),
-            ("schedule", J.getOr "schedule" (J.str "split") config),
+            ("schedule", J.getOr "schedule" (J.str "fused") config),
             ("link-mode", J.getOr "link-mode" (J.str (if useNative then "native" else "ir")) config)
           ]
    in strategy
@@ -752,7 +752,10 @@ data InProcessState
       (Map String J.Json)
       (Set String)
       Int
-      Bool
+      Int
+
+actionExceededDeadline :: Int -> Int -> Bool
+actionExceededDeadline budgetMs elapsedMs = (budgetMs > 0) && (elapsedMs >= budgetMs)
 
 runInProcessLoop ::
   B.Builder ->
@@ -760,10 +763,12 @@ runInProcessLoop ::
   String ->
   [J.Json] ->
   Int ->
+  Int ->
+  String ->
   InProcessState ->
   IO InProcessState
-runInProcessLoop b directory invocation jobs t0 state@(InProcessState doneResults doneReports taskStates succeeded lastEnd failed) =
-  if failed || (Map.size taskStates == S.length jobs)
+runInProcessLoop b directory invocation jobs t0 budgetMs timeoutLabel state@(InProcessState doneResults doneReports taskStates succeeded lastEnd failedCode) =
+  if (failedCode /= 0) || (Map.size taskStates == S.length jobs)
     then ioReturn state
     else case S.find
       ( \row ->
@@ -779,6 +784,7 @@ runInProcessLoop b directory invocation jobs t0 state@(InProcessState doneResult
           let identity = jobId selected
               private = jobDirectory directory identity
           s0 <- Host.phaseClock
+          writeFile (private ++ "/started") (showInt s0 ++ "\n")
           let startedMs = S.max lastEnd (s0 - t0)
           w <- B.isolateWithCache b private
           let dependency key =
@@ -787,48 +793,81 @@ runInProcessLoop b directory invocation jobs t0 state@(InProcessState doneResult
                   Nothing -> O.fatal ("missing target prerequisite: " ++ key)
           outcome <- O.catchAnyFatal (executeAction w dependency selected)
           e0 <- Host.phaseClock
-          let finishedMs = S.max startedMs (e0 - t0)
+          let elapsedMs = e0 - s0
+              finishedMs = S.max startedMs (e0 - t0)
+              timedOut = actionExceededDeadline budgetMs elapsedMs
           case outcome of
             Right result ->
-              do
-                report <- B.flushAndReadReport w
-                J.write
-                  (resultPath directory identity)
-                  ( B.info
-                      [("complete", J.Boolean True), ("id", J.str identity), ("invocation_id", J.str invocation), ("result", result), ("report", report)]
-                  )
-                runInProcessLoop
-                  b
-                  directory
-                  invocation
-                  jobs
-                  t0
-                  ( InProcessState
-                      (Map.insert compareString identity result doneResults)
-                      (Map.insert compareString identity report doneReports)
-                      ( Map.insert
+              if timedOut
+                then do
+                  report <- B.flushAndReadReport w
+                  writeFile
+                    (private ++ "/worker.stderr")
+                    ("mlfpkg: build action timed out after " ++ (timeoutLabel ++ "s\n"))
+                  let withFailed =
+                        Map.insert
                           compareString
                           identity
-                          (taskJson identity "succeeded" 0 startedMs finishedMs)
+                          (taskJson identity "failed" 124 startedMs finishedMs)
                           taskStates
-                      )
-                      (Set.insert compareString identity succeeded)
-                      finishedMs
-                      False
-                  )
+                      finalTasks =
+                        propagateBlocked jobs (Set.insert compareString identity Set.empty) withFailed
+                  ioReturn
+                    ( InProcessState
+                        doneResults
+                        (Map.insert compareString identity report doneReports)
+                        finalTasks
+                        succeeded
+                        finishedMs
+                        124
+                    )
+                else do
+                  report <- B.flushAndReadReport w
+                  J.write
+                    (resultPath directory identity)
+                    ( B.info
+                        [("complete", J.Boolean True), ("id", J.str identity), ("invocation_id", J.str invocation), ("result", result), ("report", report), ("started_ms", J.num startedMs), ("finished_ms", J.num finishedMs)]
+                    )
+                  runInProcessLoop
+                    b
+                    directory
+                    invocation
+                    jobs
+                    t0
+                    budgetMs
+                    timeoutLabel
+                    ( InProcessState
+                        (Map.insert compareString identity result doneResults)
+                        (Map.insert compareString identity report doneReports)
+                        ( Map.insert
+                            compareString
+                            identity
+                            (taskJson identity "succeeded" 0 startedMs finishedMs)
+                            taskStates
+                        )
+                        (Set.insert compareString identity succeeded)
+                        finishedMs
+                        0
+                    )
             Left caught ->
               do
                 report <- B.flushAndReadReport w
-                let errText =
+                let (errText, failExit) =
                       case caught of
-                        O.FatalError message -> ("mlfpkg: " ++ (message ++ "\n"))
-                        O.RawIOError error -> (textFromChars (ioeGetErrorString error) ++ "\n")
+                        O.FatalError message ->
+                          ( "mlfpkg: " ++ (message ++ "\n"),
+                            if timedOut || O.starts "command failed (124):" message then 124 else 1
+                          )
+                        O.RawIOError error ->
+                          ( textFromChars (ioeGetErrorString error) ++ "\n",
+                            if timedOut then 124 else 1
+                          )
                 writeFile (private ++ "/worker.stderr") errText
                 let withFailed =
                       Map.insert
                         compareString
                         identity
-                        (taskJson identity "failed" 1 startedMs finishedMs)
+                        (taskJson identity "failed" failExit startedMs finishedMs)
                         taskStates
                     finalTasks =
                       propagateBlocked jobs (Set.insert compareString identity Set.empty) withFailed
@@ -839,7 +878,7 @@ runInProcessLoop b directory invocation jobs t0 state@(InProcessState doneResult
                       finalTasks
                       succeeded
                       finishedMs
-                      True
+                      failExit
                   )
 
 executeInProcess ::
@@ -855,21 +894,24 @@ executeInProcess ::
 executeInProcess b helper directory invocation digest resultFile jobs requests =
   do
     t0 <- Host.phaseClock
-    InProcessState doneResults doneReports finalTasks _ lastEnd failed <-
+    let timeoutLabel = J.getText "timeout" "1800" (B.config b)
+    InProcessState doneResults doneReports finalTasks _ lastEnd failedCode <-
       runInProcessLoop
         b
         directory
         invocation
         jobs
         t0
-        (InProcessState Map.empty Map.empty Map.empty Set.empty 0 False)
+        0
+        timeoutLabel
+        (InProcessState Map.empty Map.empty Map.empty Set.empty 0 0)
     tEnd <- Host.phaseClock
     let totalWall = S.max lastEnd (tEnd - t0)
         maxParallel = if S.null jobs then 0 else 1
         orderedTasks = S.map (\row -> Map.get compareString (jobId row) finalTasks) jobs
         outcome =
           B.info
-            [("protocol_version", J.num 1), ("invocation_id", J.str invocation), ("plan_digest", J.str digest), ("complete", J.Boolean True), ("exit_code", J.num (if failed then 1 else 0)), ("jobs", J.num 1), ("maximum_parallel_jobs", J.num maxParallel), ("wall_seconds", secondsJson totalWall), ("aggregate_peak_rss_bytes", J.num 0), ("memory_sample_interval_seconds", J.Number "0.05"), ("tasks", J.Array orderedTasks)]
+            [("protocol_version", J.num 1), ("invocation_id", J.str invocation), ("plan_digest", J.str digest), ("complete", J.Boolean True), ("exit_code", J.num failedCode), ("jobs", J.num 1), ("maximum_parallel_jobs", J.num maxParallel), ("wall_seconds", secondsJson totalWall), ("aggregate_peak_rss_bytes", J.num 0), ("memory_sample_interval_seconds", J.Number "0.05"), ("tasks", J.Array orderedTasks)]
     J.write resultFile outcome
     B.record b "scheduler_results" outcome
     S.mapM_
@@ -879,7 +921,7 @@ executeInProcess b helper directory invocation digest resultFile jobs requests =
             Nothing -> ioReturn ()
       )
       jobs
-    if failed
+    if failedCode /= 0
       then do
         failures <-
           S.mapM
@@ -937,7 +979,11 @@ executeDagWithHook makeHook contextPath invocation resultFile reportFile = do
       config = J.get "config" context
       tools = J.get "tools" context
       initial = J.get "initial" context
-      base = B.Builder graph config directory tools initial
+      timeoutLabel = J.getText "timeout" "1800" config
+      perJob = S.max 1 (S.min 2147483 (readInt timeoutLabel))
+      budgetMs = perJob * 1000
+      innerConfig = J.set "timeout" (J.str (showInt (S.min 2147483647 (perJob + 60)))) config
+      base = B.Builder graph innerConfig directory tools initial
       retainObjects =
         S.any (\row -> isCompileJob row && eqString (J.getText "link-mode" "" row) "ir") jobs
           || eqString (J.getText "link-mode" "" config) "ir"
@@ -949,24 +995,26 @@ executeDagWithHook makeHook contextPath invocation resultFile reportFile = do
     wired
     ( do
         t0 <- Host.phaseClock
-        InProcessState _ doneReports finalTasks _ lastEnd failed <-
+        InProcessState _ doneReports finalTasks _ lastEnd failedCode <-
           runInProcessLoop
             wired
             directory
             invocation
             jobs
             t0
-            (InProcessState Map.empty Map.empty Map.empty Set.empty 0 False)
+            budgetMs
+            timeoutLabel
+            (InProcessState Map.empty Map.empty Map.empty Set.empty 0 0)
         tEnd <- Host.phaseClock
         let totalWall = S.max lastEnd (tEnd - t0)
             maxParallel = if S.null jobs then 0 else 1
             orderedTasks = S.map (\row -> Map.get compareString (jobId row) finalTasks) jobs
             outcome =
               B.info
-                [("protocol_version", J.num 1), ("invocation_id", J.str invocation), ("plan_digest", J.str planDigest), ("complete", J.Boolean True), ("exit_code", J.num (if failed then 1 else 0)), ("jobs", J.num 1), ("maximum_parallel_jobs", J.num maxParallel), ("wall_seconds", secondsJson totalWall), ("aggregate_peak_rss_bytes", J.num 0), ("memory_sample_interval_seconds", J.Number "0.05"), ("tasks", J.Array orderedTasks)]
+                [("protocol_version", J.num 1), ("invocation_id", J.str invocation), ("plan_digest", J.str planDigest), ("complete", J.Boolean True), ("exit_code", J.num failedCode), ("jobs", J.num 1), ("maximum_parallel_jobs", J.num maxParallel), ("wall_seconds", secondsJson totalWall), ("aggregate_peak_rss_bytes", J.num 0), ("memory_sample_interval_seconds", J.Number "0.05"), ("tasks", J.Array orderedTasks)]
         J.write reportFile (J.Object (Map.toList doneReports))
         J.write resultFile outcome
-        if failed then exitWith 1 else ioReturn ()
+        if failedCode /= 0 then exitWith failedCode else ioReturn ()
     )
 
 mergeFailedTaskReports :: B.Builder -> String -> String -> [J.Json] -> IO ()
@@ -1005,6 +1053,152 @@ verifyAndMergeRunnerJob b directory invocation row = do
   ignored <- checkedArtifactWith b identity res
   mergeReport b identity rep
 
+nonNegativeDigits :: String -> Bool
+nonNegativeDigits text =
+  (stringLength text > 0)
+    && (S.all M.digit (M.codes text) && (stringLength text < 19))
+
+activeFusedJob :: String -> [J.Json] -> IO (Maybe (String, Int))
+activeFusedJob directory jobs =
+  case jobs of
+    [] -> ioReturn Nothing
+    row : rest -> do
+      let identity = jobId row
+      done <- fileExists (resultPath directory identity)
+      if done
+        then activeFusedJob directory rest
+        else do
+          let markerPath = jobDirectory directory identity ++ "/started"
+          started <- fileExists markerPath
+          if started
+            then do
+              raw <- O.readOptional markerPath
+              let trimmed = O.trim raw
+              if O.ends "\n" raw && nonNegativeDigits trimmed
+                then ioReturn (Just (identity, readInt trimmed))
+                else activeFusedJob directory rest
+            else activeFusedJob directory rest
+
+psRequest :: [String] -> IO [String]
+psRequest fields = do
+  reply <- processSupervisor (O.pack ("MLF-PROCESS-1" : fields))
+  ioReturn (O.unpack reply)
+
+interpretFusedWait :: [String] -> [String] -> Either String Int
+interpretFusedWait waited closed =
+  case waited of
+    ["0", _, _, _, kind, codeStr, _, cleanupErr, _] ->
+      let closeOk = case closed of ["0"] -> True; _ -> False
+          cleanupOk = eqString cleanupErr "0"
+       in if eqString kind "0"
+            then
+              let code = readInt codeStr
+               in if code == 0 && (S.not cleanupOk || S.not closeOk)
+                    then Right 126
+                    else Right code
+            else
+              if eqString kind "3"
+                then Right 124
+                else
+                  if eqString kind "1"
+                    then Right (128 + readInt codeStr)
+                    else Right 1
+    _ -> Left "fused DAG process supervision failed"
+
+superviseFusedCompiler ::
+  String ->
+  [String] ->
+  [J.Json] ->
+  Int ->
+  Int ->
+  IO (Either (String, Int, Int, Int, Bool) Int)
+superviseFusedCompiler directory argv jobs perJob totalTimeout = do
+  timedArgv <- O.timedArguments argv
+  cmd <- O.hostArguments timedArgv
+  O.require (S.not (S.null cmd)) "empty fused DAG compiler command"
+  let executable = S.head cmd
+      perJobMs = if perJob > 2147483 then 2147483647 else perJob * 1000
+      totalMs = if totalTimeout > 2147483 then 2147483647 else totalTimeout * 1000
+  previous <- getEnv "MLF_INTERNAL_CATCH_FATAL"
+  if eqString previous "" then ioReturn () else unsetEnv "MLF_INTERNAL_CATCH_FATAL"
+  created <- psRequest ["create", "1", "1", "1"]
+  case created of
+    ["0", scope] -> do
+      let submitFields =
+            S.append
+              [ "submit",
+                scope,
+                executable,
+                directory,
+                "",
+                directory ++ "/runner.stdout",
+                directory ++ "/runner.stderr",
+                "0",
+                showInt totalMs,
+                showInt totalMs,
+                showInt (S.length cmd)
+              ]
+              (S.append cmd ["0"])
+      submitted <- psRequest submitFields
+      case submitted of
+        ["0", hScope, hGen, hSlot] -> do
+          t0 <- Host.phaseClock
+          let pollLoop = do
+                waited <- psRequest ["wait", scope, "50"]
+                case waited of
+                  "10" : _ -> do
+                    active <- activeFusedJob directory jobs
+                    now <- Host.phaseClock
+                    case active of
+                      Just (activeId, startMs) ->
+                        if actionExceededDeadline perJobMs (now - startMs)
+                          then do
+                            _ <- psRequest ["cancel", scope, hScope, hGen, hSlot, "124"]
+                            closed <- psRequest ["close", scope, "1"]
+                            O.restoreCatchFatal previous
+                            let closeOk = case closed of ["0"] -> True; _ -> False
+                            ioReturn (Left (activeId, startMs, t0, now, closeOk))
+                          else pollLoop
+                      Nothing -> pollLoop
+                  _ -> do
+                    closed <- psRequest ["close", scope, "0"]
+                    O.restoreCatchFatal previous
+                    case interpretFusedWait waited closed of
+                      Right code -> ioReturn (Right code)
+                      Left msg -> O.fatal msg
+          pollLoop
+        _ -> do
+          _ <- psRequest ["close", scope, "1"]
+          O.restoreCatchFatal previous
+          O.fatal "failed to launch fused DAG compiler worker"
+    _ -> do
+      O.restoreCatchFatal previous
+      O.fatal "failed to create fused DAG process supervision scope"
+
+jsonInt :: String -> Int -> J.Json -> Int
+jsonInt key fallback value =
+  case J.get key value of
+    J.Number text -> if nonNegativeDigits text then readInt text else fallback
+    _ -> fallback
+
+collectSucceededFusedTasks :: String -> [J.Json] -> Map String J.Json -> IO (Map String J.Json)
+collectSucceededFusedTasks directory jobs acc =
+  case jobs of
+    [] -> ioReturn acc
+    row : rest -> do
+      let identity = jobId row
+          path = resultPath directory identity
+      done <- fileExists path
+      nextAcc <-
+        if done
+          then do
+            rec <- J.read path
+            let sMs = jsonInt "started_ms" 0 rec
+                fMs = S.max sMs (jsonInt "finished_ms" sMs rec)
+            ioReturn (Map.insert compareString identity (taskJson identity "succeeded" 0 sMs fMs) acc)
+          else ioReturn acc
+      collectSucceededFusedTasks directory rest nextAcc
+
 executeFusedInCompiler ::
   B.Builder ->
   J.Json ->
@@ -1020,17 +1214,40 @@ executeFusedInCompiler ::
 executeFusedInCompiler b helper directory contextPath invocation digest resultFile timeout jobs requests = do
   let reportFile = directory ++ "/dag-reports.json"
       perJob = S.max 1 (S.min 2147483647 (readInt timeout))
-  code <-
-    O.exec
-      directory
-      [B.compiler b, "build", "--execute-dag", contextPath, invocation, resultFile, reportFile]
-      ""
-      (directory ++ "/runner.stdout")
-      (directory ++ "/runner.stderr")
-      perJob
-  O.require (code /= 124) ("fused DAG compiler worker timed out (124); see " ++ directory)
+      totalTimeout = S.min 2147483647 ((perJob * S.max 1 (S.length jobs)) + 60)
+      compilerArgv = [B.compiler b, "build", "--execute-dag", contextPath, invocation, resultFile, reportFile]
+  supervised <- superviseFusedCompiler directory compilerArgv jobs perJob totalTimeout
+  code <- case supervised of
+    Left (victim, victimStartMs, t0, tEnd, closeOk) -> do
+      succeededMap <- collectSucceededFusedTasks directory jobs Map.empty
+      let failExit = if closeOk then 124 else 126
+      if S.not (eqString victim "") && S.not (Map.member compareString victim succeededMap)
+        then do
+          let wallMs = S.max 0 (tEnd - t0)
+              victimStarted = S.max 0 (victimStartMs - t0)
+              victimFinished = S.max victimStarted (tEnd - t0)
+              timeoutMsg =
+                "mlfpkg: build action timed out after "
+                  ++ (timeout ++ (if closeOk then "s\n" else "s (session cleanup failed: 126)\n"))
+          writeFile (jobDirectory directory victim ++ "/worker.stderr") timeoutMsg
+          let withFailed =
+                Map.insert compareString victim (taskJson victim "failed" 124 victimStarted victimFinished) succeededMap
+              finalTasks = propagateBlocked jobs (Set.insert compareString victim Set.empty) withFailed
+              orderedTasks = S.map (\row -> Map.get compareString (jobId row) finalTasks) jobs
+              outcome =
+                B.info
+                  [("protocol_version", J.num 1), ("invocation_id", J.str invocation), ("plan_digest", J.str digest), ("complete", J.Boolean True), ("exit_code", J.num failExit), ("jobs", J.num 1), ("maximum_parallel_jobs", J.num (if S.null jobs then 0 else 1)), ("wall_seconds", secondsJson wallMs), ("aggregate_peak_rss_bytes", J.num 0), ("memory_sample_interval_seconds", J.Number "0.05"), ("tasks", J.Array orderedTasks)]
+          J.write resultFile outcome
+          ioReturn failExit
+        else ioReturn failExit
+    Right exitCode -> ioReturn exitCode
   present <- fileExists resultFile
-  O.require present ("fused DAG compiler worker did not produce a result; see " ++ directory)
+  if S.not present
+    then
+      if code == 124
+        then O.fatal ("fused DAG compiler worker timed out (124); see " ++ directory)
+        else O.fatal ("fused DAG compiler worker exited abnormally (" ++ (showInt code ++ ("); see " ++ directory)))
+    else ioReturn ()
   outcome <- J.read resultFile
   O.require
     ( J.equal (J.get "protocol_version" outcome) (J.num 1)
@@ -1072,7 +1289,9 @@ executeFusedInCompiler b helper directory contextPath invocation digest resultFi
                 else ioReturn ""
           )
           states
-      O.fatal ("build actions failed; see " ++ (resultFile ++ ("\n" ++ S.concatStrings failures)))
+      if code == 126 && J.equal (J.get "exit_code" outcome) (J.num 0)
+        then O.fatal ("fused DAG session cleanup failed (126); see " ++ resultFile)
+        else O.fatal ("build actions failed; see " ++ (resultFile ++ ("\n" ++ S.concatStrings failures)))
     else do
       let compilerTool = J.get "compiler" (B.tools b)
       actualCompiler <- fileDigest (J.getText "path" "" compilerTool)
@@ -1129,7 +1348,7 @@ execute b buildExecutables libraryOnly requests =
             O.require (S.not (strategy && libraryOnly)) "a strategy build requires an executable target"
             let config = B.config b
                 singleLayout = eqString (J.getText "crate-layout" "multi" config) "single"
-                fusedSchedule = eqString (J.getText "schedule" "split" config) "fused"
+                fusedSchedule = eqString (J.getText "schedule" "fused" config) "fused"
                 delegated = buildExecutables && S.not libraryOnly && singleLayout
                 explicitNative = eqString (J.getText "link-mode" "" config) "native"
             O.require
@@ -1215,8 +1434,77 @@ execute b buildExecutables libraryOnly requests =
                       [("helper", helper), ("plan", J.str planPath), ("plan_digest", J.str digest), ("jobs", J.Array jobs)]
                   )
               )
-            let fusedTimeoutSupervised = fusedSchedule && J.has "timeout" config
-            if (readInt limit == 1) && (S.not delegated && S.not fusedTimeoutSupervised)
+            let runWithRunner = do
+                  code <-
+                    O.exec
+                      directory
+                      [J.getText "path" "" helper, planPath, resultFile]
+                      ""
+                      (directory ++ "/runner.stdout")
+                      (directory ++ "/runner.stderr")
+                      (S.min 2147483647 ((readInt timeout * S.max 1 (S.length jobs)) + 60))
+                  present <- fileExists resultFile
+                  O.require present ("build runner did not produce a result; see " ++ directory)
+                  outcome <- J.read resultFile
+                  O.require
+                    ( J.equal (J.get "protocol_version" outcome) (J.num 1)
+                        && ( J.getBool "complete" False outcome
+                               && ( eqString (J.getText "invocation_id" "" outcome) invocation
+                                      && ( eqString (J.getText "plan_digest" "" outcome) digest
+                                             && J.equal (J.get "jobs" outcome) (J.num (readInt limit))
+                                         )
+                                  )
+                           )
+                    )
+                    "invalid or stale build runner result"
+                  let states = J.values (J.get "tasks" outcome)
+                  O.require
+                    ( (S.length states == S.length jobs)
+                        && J.equal (J.stringArray (S.map jobId states)) (J.stringArray (S.map jobId jobs))
+                    )
+                    "incomplete or reordered build runner result"
+                  B.record b "scheduler_results" outcome
+                  let allSucceeded =
+                        (code == 0)
+                          && ( J.equal (J.get "exit_code" outcome) (J.num 0)
+                                 && S.all
+                                   ( \row ->
+                                       ( eqString (J.getText "state" "" row) "succeeded"
+                                           && J.equal (J.get "exit_code" row) (J.num 0)
+                                       )
+                                   )
+                                   states
+                             )
+                  if S.not allSucceeded
+                    then do
+                      mergeFailedTaskReports b directory invocation states
+                      failures <-
+                        S.mapM
+                          ( \row ->
+                              if eqString (J.getText "state" "" row) "failed"
+                                then O.readOptional (jobDirectory directory (jobId row) ++ "/worker.stderr")
+                                else ioReturn ""
+                          )
+                          states
+                      O.fatal ("build actions failed; see " ++ (resultFile ++ ("\n" ++ S.concatStrings failures)))
+                    else do
+                      actualHelper <- fileDigest (J.getText "path" "" helper)
+                      O.require
+                        (eqString actualHelper (J.getText "sha256" "" helper))
+                        "build runner changed during invocation"
+                      S.mapM_ (verifyAndMergeRunnerJob b directory invocation) jobs
+                      S.mapM
+                        ( \selected ->
+                            do
+                              let name = J.getText "name" "" selected
+                              artifact <- artifactOfWith b directory invocation ("assemble-" ++ requestKey selected)
+                              if J.getBool "publish" False selected
+                                then B.queuePublication b name artifact
+                                else ioReturn ()
+                              ioReturn (requestKey selected, artifact)
+                        )
+                        requests
+            if (readInt limit == 1) && S.not delegated
               then do
                 useFusedSession <-
                   if fusedSchedule && (S.not libraryOnly && B.supportsUnifiedDagSession b)
@@ -1224,76 +1512,10 @@ execute b buildExecutables libraryOnly requests =
                     else ioReturn False
                 if useFusedSession
                   then executeFusedInCompiler b helper directory contextPath invocation digest resultFile timeout jobs requests
-                  else executeInProcess b helper directory invocation digest resultFile jobs requests
-              else do
-                code <-
-                  O.exec
-                    directory
-                    [J.getText "path" "" helper, planPath, resultFile]
-                    ""
-                    (directory ++ "/runner.stdout")
-                    (directory ++ "/runner.stderr")
-                    (S.min 2147483647 ((readInt timeout * S.max 1 (S.length jobs)) + 60))
-                present <- fileExists resultFile
-                O.require present ("build runner did not produce a result; see " ++ directory)
-                outcome <- J.read resultFile
-                O.require
-                  ( J.equal (J.get "protocol_version" outcome) (J.num 1)
-                      && ( J.getBool "complete" False outcome
-                             && ( eqString (J.getText "invocation_id" "" outcome) invocation
-                                    && ( eqString (J.getText "plan_digest" "" outcome) digest
-                                           && J.equal (J.get "jobs" outcome) (J.num (readInt limit))
-                                       )
-                                )
-                         )
-                  )
-                  "invalid or stale build runner result"
-                let states = J.values (J.get "tasks" outcome)
-                O.require
-                  ( (S.length states == S.length jobs)
-                      && J.equal (J.stringArray (S.map jobId states)) (J.stringArray (S.map jobId jobs))
-                  )
-                  "incomplete or reordered build runner result"
-                B.record b "scheduler_results" outcome
-                let allSucceeded =
-                      (code == 0)
-                        && ( J.equal (J.get "exit_code" outcome) (J.num 0)
-                               && S.all
-                                 ( \row ->
-                                     ( eqString (J.getText "state" "" row) "succeeded"
-                                         && J.equal (J.get "exit_code" row) (J.num 0)
-                                     )
-                                 )
-                                 states
-                           )
-                if S.not allSucceeded
-                  then do
-                    mergeFailedTaskReports b directory invocation states
-                    failures <-
-                      S.mapM
-                        ( \row ->
-                            if eqString (J.getText "state" "" row) "failed"
-                              then O.readOptional (jobDirectory directory (jobId row) ++ "/worker.stderr")
-                              else ioReturn ""
-                        )
-                        states
-                    O.fatal ("build actions failed; see " ++ (resultFile ++ ("\n" ++ S.concatStrings failures)))
-                  else do
-                    actualHelper <- fileDigest (J.getText "path" "" helper)
-                    O.require
-                      (eqString actualHelper (J.getText "sha256" "" helper))
-                      "build runner changed during invocation"
-                    S.mapM_ (verifyAndMergeRunnerJob b directory invocation) jobs
-                    S.mapM
-                      ( \selected ->
-                          do
-                            let name = J.getText "name" "" selected
-                            artifact <- artifactOfWith b directory invocation ("assemble-" ++ requestKey selected)
-                            if J.getBool "publish" False selected
-                              then B.queuePublication b name artifact
-                              else ioReturn ()
-                            ioReturn (requestKey selected, artifact)
-                      )
-                      requests
+                  else
+                    if fusedSchedule && J.has "timeout" config
+                      then runWithRunner
+                      else executeInProcess b helper directory invocation digest resultFile jobs requests
+              else runWithRunner
         )
     )

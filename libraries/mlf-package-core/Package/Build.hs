@@ -2339,16 +2339,28 @@ runtimeObjectWithPgoResult b profile =
                   O.require present "C compiler did not produce runtime object"
             )
         requestedLibs = J.getText "runtime-libs" "" (config b)
-    if profiled || eqString requestedLibs ""
+        siblingLibs = O.join (O.parent (O.parent (compiler b))) "lib/mlf-runtime"
+    (resolvedLibs, explicitLibs) <-
+      if profiled
+        then ioReturn ("", False)
+        else
+          if S.not (eqString requestedLibs "")
+            then ioReturn (requestedLibs, True)
+            else do
+              hasSibling <- fileExists (O.join siblingLibs RuntimeLibs.manifestName)
+              ioReturn (if hasSibling then (siblingLibs, False) else ("", False))
+    if profiled || eqString resolvedLibs ""
       then compileFresh
       else do
         let system = J.getText "system" "" (tools b)
             machine = J.getText "machine" "" (tools b)
             archiveCflags = RuntimeLibs.compileFlags system machine allFlags
             probeDir = directory b ++ "/runtime-libs-probe"
+            actionTimeout = readInt (J.getText "timeout" "1800" (config b))
         verified <-
-          RuntimeLibs.verify
-            requestedLibs
+          RuntimeLibs.verifyWithTimeout
+            actionTimeout
+            resolvedLibs
             probeDir
             (clang b)
             runtime
@@ -2442,10 +2454,13 @@ runtimeObjectWithPgoResult b profile =
                     )
           Left reason ->
             do
-              putErr
-                ( "mlfpkg: runtime-libs verification failed ("
-                    ++ (reason ++ "); falling back to source compile\n")
-                )
+              if explicitLibs
+                then
+                  putErr
+                    ( "mlfpkg: runtime-libs verification failed ("
+                        ++ (reason ++ "); falling back to source compile\n")
+                    )
+                else ioReturn ()
               O.mkdir probeDir
               resolvedProbe <- canonicalPath probeDir
               preDeps <-
@@ -2453,7 +2468,7 @@ runtimeObjectWithPgoResult b profile =
                   (resolvedProbe ++ ".lock")
                   (O.join resolvedProbe ".mlf-runtime-fallback-")
                   ( \workDir ->
-                      RuntimeLibs.probeSingleDepBindings workDir (clang b) runtime options
+                      RuntimeLibs.probeSingleDepBindingsWithTimeout actionTimeout workDir (clang b) runtime options
                   )
               record b "runtime_header_bindings" (J.Object [("bindings", preDeps)])
               let fallbackInputs = J.set "runtime-header-bindings" preDeps nativeInputs
@@ -2498,7 +2513,7 @@ runtimeObjectWithPgoResult b profile =
                           (resolvedProbe ++ ".lock")
                           (O.join resolvedProbe ".mlf-runtime-fallback-post-")
                           ( \workDir ->
-                              RuntimeLibs.probeSingleDepBindings workDir (clang b) runtime options
+                              RuntimeLibs.probeSingleDepBindingsWithTimeout actionTimeout workDir (clang b) runtime options
                           )
                       O.require
                         (J.equal preDeps actualDeps && J.equal preDeps postDeps)
@@ -2541,7 +2556,7 @@ nativeLibraryInputs b metadata = do
       (cachedDigestFile b)
       (J.get "native-crate-target" (tools b))
       metadata
-  case result of { Left message -> O.fatal message; Right inputs -> ioReturn inputs }
+  case result of Left message -> O.fatal message; Right inputs -> ioReturn inputs
 
 primeNativeLibrary b metadata = ensureNativeLibrary b metadata False
 
@@ -2578,8 +2593,7 @@ ensureNativeLibraryUsing retained b metadata cached = do
       else ioReturn False
   if existing
     then ioReturn ()
-    else
-      buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest unfoldingTables unfoldingsDigest
+    else buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest unfoldingTables unfoldingsDigest
 
 directProvidersFromChoices :: [J.Json] -> J.Json
 directProvidersFromChoices rows =
@@ -2788,7 +2802,7 @@ buildNativeLibraryWithProviders retained b metadata inputs providers providersDi
                 (eqString (J.getText "status" "" status) "unsupported")
                 "invalid native crate producer status"
           published <- Native.publish work inputs identity
-          case published of { Left message -> O.fatal message; Right _ -> ioReturn () }
+          case published of Left message -> O.fatal message; Right _ -> ioReturn ()
       )
   ioReturn ()
 
@@ -3257,8 +3271,7 @@ emitCrateResultUsing b targetIdentity crate metadataHash objectHash choices =
                     then do
                       O.copy (crate ++ "/retained.ll") (work ++ "/program.ll")
                       O.copy (crate ++ "/retained-codegen-query.json") report
-                    else
-                      runCompilerCommand b work arguments (work ++ "/program.ll")
+                    else runCompilerCommand b work arguments (work ++ "/program.ll")
               present <- fileExists report
               O.require present "compiler did not report the LLVM cache query"
         )
