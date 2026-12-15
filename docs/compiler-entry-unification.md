@@ -48,8 +48,9 @@ For a saved plan without strategy options, `emlf build` defaults to multi-crate,
 fused, whole-program IR compilation. Explicit CLI options override the saved options.
 Change one option at a time on the same target when comparing strategies.
 For a plan with no strategy overrides, `emlf build --plan` uses
-`multi/fused/ir`. The ordinary package build defaults to `multi/split` and
-uses native library objects when the toolchain and selected profile support them.
+`multi/fused/ir`. The ordinary package build defaults to `multi/fused` and
+uses native library objects when the toolchain and selected profile support them
+(explicit `--schedule split` remains supported).
 `--build-dir DIR` selects a fresh working directory, `--cache-dir DIR` selects
 the compiled artifact cache, and `--build-report FILE` records the selected strategies
 and build result. The default report is `build-report.json` in the work directory.

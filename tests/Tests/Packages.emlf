@@ -10,6 +10,7 @@ import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Package.OS as O
 import qualified Package.Json as J
 import qualified Package.Build as B
+import qualified Package.Command as Cmd
 import qualified Package.Manifest as M
 import qualified Tests.Basic as H
 import qualified Tests.Basic as Sys
@@ -68,6 +69,39 @@ dependencyPathShapes = do
  S.mapM_ (\path -> do
   A.assert (S.not (B.validDependencyShape (receipt path))) ("relative dependency path accepted: " ++ path)
   case B.mergeDependencyProof J.empty (receipt path) of {Left _ -> A.succeed (); Right _ -> A.fail "relative path entered a dependency proof"}) relative
+ -- Windows UNC + drive-letter vs POSIX literal-backslash path controls.
+ let checkPath label expected actual = A.assert (eqString expected actual) (label ++ ": expected " ++ expected ++ ", got " ++ actual)
+ checkPath "normalize unc mixed" "//server/share/ws" (O.normalize "//server/share\\ws")
+ checkPath "normalize unc backslash" "//server/share/ws" (O.normalize "\\\\server\\share\\ws")
+ checkPath "normalize drive" "D:/cache" (O.normalize "D:\\cache")
+ checkPath "normalize posix literal backslash" "/tmp/out\\dir" (O.normalize "/tmp/out\\dir")
+ checkPath "join unc + drive slash" "D:/cache" (O.join "//server/share/ws" "D:/cache")
+ checkPath "join unc + drive backslash" "D:/cache" (O.join "//server/share/ws" "D:\\cache")
+ checkPath "join unc + unc backslash" "//second/share/libs" (O.join "//server/share/ws" "\\\\second\\share\\libs")
+ checkPath "join unc + unc slash" "//second/share/libs" (O.join "//server/share/ws" "//second/share/libs")
+ checkPath "join unc + relative backslash" "//server/share/ws/rel/libs" (O.join "//server/share/ws" "rel\\libs")
+ checkPath "join unc + relative slash" "//server/share/ws/rel/libs" (O.join "//server/share/ws" "rel/libs")
+ checkPath "join drive + drive" "D:/cache" (O.join "C:\\ws" "D:\\cache")
+ checkPath "join drive + unc" "//second/share/libs" (O.join "C:\\ws" "\\\\second\\share\\libs")
+ checkPath "join drive + relative" "C:/ws/rel/libs" (O.join "C:\\ws" "rel\\libs")
+ checkPath "join posix + relative backslash" "/tmp/ws/out\\dir" (O.join "/tmp/ws" "out\\dir")
+ checkPath "join posix + abs backslash" "/abs\\dir" (O.join "/tmp/ws" "/abs\\dir")
+ checkPath "join posix + double slash" "//abs/dir" (O.join "/tmp/ws" "//abs/dir")
+ checkPath "join posix root + backslash" "/out\\dir" (O.join "/" "out\\dir")
+ checkPath "parent posix literal backslash" "/tmp/out\\dir" (O.parent "/tmp/out\\dir/file")
+ checkPath "base posix literal backslash" "a\\b" (O.base "/tmp/out\\dir/a\\b")
+ let uncPlan = Cmd.planPaths "//server/share/ws" (obj ((:) (field "cache-dir" (text "D:/cache")) ((:) (field "build-dir" (text "D:\\out")) ((:) (field "runtime-libs" (text "\\\\second\\share\\libs")) ((:) (field "pgo-use" (text "rel\\prof")) [])))))
+ checkPath "planPaths unc cache-dir" "D:/cache" (J.getText "cache-dir" "" uncPlan)
+ checkPath "planPaths unc build-dir" "D:/out" (J.getText "build-dir" "" uncPlan)
+ checkPath "planPaths unc runtime-libs" "//second/share/libs" (J.getText "runtime-libs" "" uncPlan)
+ checkPath "planPaths unc pgo-use" "//server/share/ws/rel/prof" (J.getText "pgo-use" "" uncPlan)
+ checkPath "resolveRuntimeLibsPath unc drive slash" "D:/libs" (J.getText "runtime-libs" "" (Cmd.resolveRuntimeLibsPath "//server/share/ws" (obj ((:) (field "runtime-libs" (text "D:/libs")) []))))
+ checkPath "resolveRuntimeLibsPath unc drive backslash" "D:/libs" (J.getText "runtime-libs" "" (Cmd.resolveRuntimeLibsPath "//server/share/ws" (obj ((:) (field "runtime-libs" (text "D:\\libs")) []))))
+ checkPath "resolveRuntimeLibsPath unc second" "//second/share/libs" (J.getText "runtime-libs" "" (Cmd.resolveRuntimeLibsPath "//server/share/ws" (obj ((:) (field "runtime-libs" (text "\\\\second\\share\\libs")) []))))
+ checkPath "resolveRuntimeLibsPath unc relative" "//server/share/ws/rel/libs" (J.getText "runtime-libs" "" (Cmd.resolveRuntimeLibsPath "//server/share/ws" (obj ((:) (field "runtime-libs" (text "rel\\libs")) []))))
+ let posixCfg = Cmd.resolveRuntimeLibsPath "/tmp/ws" (obj ((:) (field "runtime-libs" (text "rel\\libs")) ((:) (field "pgo-use" (text "p\\one.profdata")) [])))
+ checkPath "resolveRuntimeLibsPath posix backslash" "/tmp/ws/rel\\libs" (J.getText "runtime-libs" "" posixCfg)
+ checkPath "resolveRuntimeLibsPath preserves pgo-use" "p\\one.profdata" (J.getText "pgo-use" "" posixCfg)
 -- The result belongs to the action that produced it even after another
 -- worker records a different cache hit. Reports merge only when requested by
 -- the coordinator, in the order supplied rather than completion order.

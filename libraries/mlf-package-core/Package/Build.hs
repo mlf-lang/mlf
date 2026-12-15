@@ -2339,7 +2339,17 @@ runtimeObjectWithPgoResult b profile =
                   O.require present "C compiler did not produce runtime object"
             )
         requestedLibs = J.getText "runtime-libs" "" (config b)
-    if profiled || eqString requestedLibs ""
+        siblingLibs = O.join (O.parent (O.parent (compiler b))) "lib/mlf-runtime"
+    (resolvedLibs, explicitLibs) <-
+      if profiled
+        then ioReturn ("", False)
+        else
+          if S.not (eqString requestedLibs "")
+            then ioReturn (requestedLibs, True)
+            else do
+              hasSibling <- fileExists (O.join siblingLibs RuntimeLibs.manifestName)
+              ioReturn (if hasSibling then (siblingLibs, False) else ("", False))
+    if profiled || eqString resolvedLibs ""
       then compileFresh
       else do
         let system = J.getText "system" "" (tools b)
@@ -2348,7 +2358,7 @@ runtimeObjectWithPgoResult b profile =
             probeDir = directory b ++ "/runtime-libs-probe"
         verified <-
           RuntimeLibs.verify
-            requestedLibs
+            resolvedLibs
             probeDir
             (clang b)
             runtime
@@ -2442,10 +2452,13 @@ runtimeObjectWithPgoResult b profile =
                     )
           Left reason ->
             do
-              putErr
-                ( "mlfpkg: runtime-libs verification failed ("
-                    ++ (reason ++ "); falling back to source compile\n")
-                )
+              if explicitLibs
+                then
+                  putErr
+                    ( "mlfpkg: runtime-libs verification failed ("
+                        ++ (reason ++ "); falling back to source compile\n")
+                    )
+                else ioReturn ()
               O.mkdir probeDir
               resolvedProbe <- canonicalPath probeDir
               preDeps <-
