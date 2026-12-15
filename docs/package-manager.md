@@ -176,15 +176,17 @@ Select a strategy for an executable using the ordinary package command:
   --crate-layout multi --schedule fused --link-mode ir
 ```
 
-The package manager defaults to a multi-crate split build. It selects native
+The package manager defaults to a multi-crate fused build (explicit `--schedule split`
+remains supported). It selects native
 library linking when the compiler supports it and the target has no whole-program
 PGO profile. Otherwise it uses IR linking. The package supervisor and `emlf build`
 share the multi-crate dependency DAG and content-addressed artifact cache across
 both `--schedule split` and `--schedule fused`. With `--jobs 1` and no explicit
 `--timeout`, multi-crate `--schedule fused` retains compiled dependency interfaces
-in one compiler session while writing the same checked artifacts; parallel `--jobs`
-or explicit `--timeout` runs the same unified DAG through `mlf-build-runner` with
-per-action timeout supervision. Single-crate selections (`--crate-layout single`)
+in one compiler session (under a scaled whole-graph ceiling of `(1800 * actions + 60)` seconds)
+while writing the same checked artifacts; parallel `--jobs` or explicit `--timeout`
+runs the same unified DAG through `mlf-build-runner` with per-action timeout supervision
+(pass explicit `--timeout N` or `--schedule split` for custom per-action limits on long builds). Single-crate selections (`--crate-layout single`)
 run through `emlf build --plan` for each selected target. To reuse the same inputs
 in comparisons, save the output of
 `mlfpkg plan` once and execute it directly with the compiler.

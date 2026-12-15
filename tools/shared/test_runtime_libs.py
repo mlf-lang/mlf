@@ -25,7 +25,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -809,7 +811,342 @@ def main():
             cwd=ROOT,
             env=pkg_env,
         )
-        print("[PASS] 7. mlfpkg --runtime-libs reuse, bad-JSON fallback, external-header cache isolation, and stray-.a resistance passed")
+        # 7f. Sibling <prefix>/lib/mlf-runtime auto-discovery without --runtime-libs
+        # (both in-session without --timeout and runner-supervised with --timeout),
+        # silent tampered fallback (checked across parent + *.stderr), relative
+        # --runtime-libs / MLF_RUNTIME_LIBS_DIR under default fused schedule, and
+        # external CPATH header-binding isolation on auto-discovered mismatch.
+        auto_prefix = work / "auto-prefix"
+        (auto_prefix / "bin").mkdir(parents=True)
+        auto_compiler = auto_prefix / "bin" / compiler.name
+        shutil.copy2(compiler, auto_compiler)
+        auto_libs = auto_prefix / "lib" / "mlf-runtime"
+        shutil.copytree(libs_dir, auto_libs)
+        for label, extra_flags in (("in-session", []), ("timeout-runner", ["--timeout", "180"])):
+            pkg_auto_hit = work / f"pkg-auto-hit-{label}"
+            run_checked(
+                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_compiler,
+                 "--clang", args.clang, "--runtime", runtime_c,
+                 "--cache-dir", work / f"auto-cache-hit-{label}", "--build-dir", pkg_auto_hit,
+                 "--jobs", "1", *extra_flags, "build", "--target", "hello"],
+                cwd=ROOT,
+                env=pkg_env,
+            )
+            rep_auto_hit = json.loads((pkg_auto_hit / "build-report.json").read_text(encoding="utf-8"))
+            auto_arch_rows = [r for r in rep_auto_hit["builds"] if r["kind"] == "runtime archives"]
+            require(len(auto_arch_rows) == 1, f"expected auto-discovered runtime archives reuse ({label}): {rep_auto_hit['builds']}")
+            require(not any("-c" in c.get("argv", []) and str(runtime_c) in c.get("argv", [])
+                            for c in rep_auto_hit.get("commands", [])),
+                    f"auto-discovered runtime-libs unexpectedly compiled runtime.c ({label})")
+            if label == "in-session":
+                require(any(c.get("in_session") for c in rep_auto_hit.get("commands", [])),
+                        f"expected in_session commands for {label}: {rep_auto_hit.get('commands')}")
+            else:
+                require(all(t.get("pid", 0) > 0 for t in rep_auto_hit["scheduler_results"][0]["tasks"]),
+                        f"expected real mlf-build-runner worker PIDs (>0) for {label}: {rep_auto_hit['scheduler_results'][0]['tasks']}")
+
+        (auto_libs / "libmlf_runtime_core.a").write_bytes(b"TAMPERED-AUTO-ARCHIVE")
+        pkg_auto_fb = work / "pkg-auto-fallback"
+        auto_fb_proc = run_checked(
+            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_compiler,
+             "--clang", args.clang, "--runtime", runtime_c,
+             "--cache-dir", work / "auto-cache-fb", "--build-dir", pkg_auto_fb, "--jobs", "1",
+             "build", "--target", "hello"],
+            cwd=ROOT,
+            env=pkg_env,
+        )
+        rep_auto_fb = json.loads((pkg_auto_fb / "build-report.json").read_text(encoding="utf-8"))
+        auto_fb_rows = [r for r in rep_auto_fb["builds"] if r["kind"] == "runtime object"]
+        require(len(auto_fb_rows) == 1, f"tampered auto-discovered runtime-libs did not fall back to runtime object: {rep_auto_fb['builds']}")
+        auto_fb_all_err = collect_err(auto_fb_proc, pkg_auto_fb)
+        require("runtime-libs verification failed" not in auto_fb_all_err,
+                f"tampered auto-discovered fallback should stay quiet on stderr/*.stderr: {auto_fb_all_err}")
+
+        # Relative --runtime-libs ./rel-libs and MLF_RUNTIME_LIBS_DIR=./rel-libs under default fused schedule
+        rel_cwd = work / "rel-cwd"
+        rel_cwd.mkdir()
+        rel_libs = rel_cwd / "rel-libs"
+        shutil.copytree(libs_dir, rel_libs)
+        for label, extra_args, extra_env in (
+            ("rel-flag", ["--runtime-libs", "./rel-libs"], pkg_env),
+            ("rel-env", [], dict(pkg_env, MLF_RUNTIME_LIBS_DIR="./rel-libs")),
+        ):
+            pkg_rel = work / f"pkg-{label}"
+            run_checked(
+                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+                 "--clang", args.clang, "--runtime", runtime_c, *extra_args,
+                 "--cache-dir", work / f"cache-{label}", "--build-dir", pkg_rel, "--jobs", "1",
+                 "build", "--target", "hello"],
+                cwd=rel_cwd,
+                env=extra_env,
+            )
+            rep_rel = json.loads((pkg_rel / "build-report.json").read_text(encoding="utf-8"))
+            rel_rows = [r for r in rep_rel["builds"] if r["kind"] == "runtime archives"]
+            require(len(rel_rows) == 1, f"{label} did not reuse relative runtime-libs under default fused schedule: {rep_rel['builds']}")
+
+        # Auto-discovered mismatch with external CPATH header mutation v1 -> v2 -> v3 must not reuse stale v2 runtime.o
+        auto_cpath_dir = work / "auto-cpath-inc"
+        auto_cpath_dir.mkdir()
+        auto_cpath_hdr = auto_cpath_dir / "limits.h"
+        auto_cpath_hdr.write_text("#include_next <limits.h>\n/* auto-v1 */\n", encoding="utf-8")
+        auto_cpath_env = dict(pkg_env, CPATH=str(auto_cpath_dir))
+        auto_cpath_prefix = work / "auto-cpath-prefix"
+        (auto_cpath_prefix / "bin").mkdir(parents=True)
+        auto_cpath_compiler = auto_cpath_prefix / "bin" / compiler.name
+        shutil.copy2(compiler, auto_cpath_compiler)
+        auto_cpath_libs = auto_cpath_prefix / "lib" / "mlf-runtime"
+        run_checked(
+            [manager, "--clang", args.clang, "--runtime", runtime_c, "runtime-libs", auto_cpath_libs],
+            cwd=ROOT,
+            env=auto_cpath_env,
+        )
+        auto_shared_cache = work / "auto-cpath-shared-cache"
+        auto_cpath_hdr.write_text("#include_next <limits.h>\n/* auto-v2 */\n", encoding="utf-8")
+        pkg_auto_v2 = work / "pkg-auto-v2"
+        run_checked(
+            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_cpath_compiler,
+             "--clang", args.clang, "--runtime", runtime_c,
+             "--cache-dir", auto_shared_cache, "--build-dir", pkg_auto_v2, "--jobs", "1",
+             "build", "--target", "hello"],
+            cwd=ROOT,
+            env=auto_cpath_env,
+        )
+        rep_auto_v2 = json.loads((pkg_auto_v2 / "build-report.json").read_text(encoding="utf-8"))
+        v2_rows = [r for r in rep_auto_v2["builds"] if r["kind"] == "runtime object"]
+        require(len(v2_rows) == 1 and v2_rows[0]["cached"] is False, f"expected v2 runtime object fallback compile: {v2_rows}")
+
+        auto_cpath_hdr.write_text("#include_next <limits.h>\n/* auto-v3 */\n", encoding="utf-8")
+        pkg_auto_v3 = work / "pkg-auto-v3"
+        run_checked(
+            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_cpath_compiler,
+             "--clang", args.clang, "--runtime", runtime_c,
+             "--cache-dir", auto_shared_cache, "--build-dir", pkg_auto_v3, "--jobs", "1",
+             "build", "--target", "hello"],
+            cwd=ROOT,
+            env=auto_cpath_env,
+        )
+        rep_auto_v3 = json.loads((pkg_auto_v3 / "build-report.json").read_text(encoding="utf-8"))
+        v3_rows = [r for r in rep_auto_v3["builds"] if r["kind"] == "runtime object"]
+        require(len(v3_rows) == 1 and v3_rows[0]["cached"] is False, f"v3 wrongly reused stale v2 runtime.o: {v3_rows}")
+        require(v3_rows[0]["key"] != v2_rows[0]["key"], "v3 reused v2 runtime object cache key after CPATH header change")
+
+        if os.name == "posix":
+            # POSIX backslash literal preservation on ordinary build (--pgo-use & --build-dir must not rewrite \ to /)
+            bs_cwd = work / "bs-pgo-cwd"
+            (bs_cwd / "p").mkdir(parents=True)
+            bs_prof = bs_cwd / "p\\one.profdata"
+            sl_prof = bs_cwd / "p/one.profdata"
+            bs_prof.write_bytes(b"LITERAL-BACKSLASH-PGO-V1\n")
+            sl_prof.write_bytes(b"SLASH-DECOY-PGO\n")
+            bs_sha_v1 = sha256_file(bs_prof)
+            sl_sha = sha256_file(sl_prof)
+            require(bs_sha_v1 != sl_sha, "test setup expected distinct profile digests")
+            real_clang_path = shutil.which(args.clang) or str(args.clang)
+            strip_pgo_clang = work / "strip-pgo-clang.py"
+            strip_pgo_clang.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "args = [a for a in sys.argv[1:] if not a.startswith('-fprofile-use=')]\n"
+                f"os.execv({real_clang_path!r}, [{real_clang_path!r}, *args])\n",
+                encoding="utf-8",
+            )
+            strip_pgo_clang.chmod(strip_pgo_clang.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            bs_cache = work / "bs-pgo-cache"
+            run_checked(
+                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+                 "--clang", strip_pgo_clang, "--runtime", runtime_c,
+                 "--pgo-target", "hello", "--pgo-use", "p\\one.profdata",
+                 "--cache-dir", bs_cache, "--build-dir", "out\\dir", "--jobs", "1",
+                 "build", "--target", "hello"],
+                cwd=bs_cwd,
+                env=pkg_env,
+            )
+            bs_out_dir = bs_cwd / "out\\dir"
+            require((bs_out_dir / "bin" / "hello").is_file(), f"literal backslash --build-dir missing binary: {bs_out_dir}")
+            require(not (bs_cwd / "out" / "dir").exists(), "backslash --build-dir was wrongly rewritten to out/dir")
+            rep_bs1 = json.loads((bs_out_dir / "build-report.json").read_text(encoding="utf-8"))
+            exe_bs1 = [r for r in rep_bs1["builds"] if r["kind"].startswith("executable ") and r["kind"].endswith(":hello")]
+            require(len(exe_bs1) == 1, f"expected executable build row in bs1: {rep_bs1['builds']}")
+            rt_bs1 = [r for r in rep_bs1["builds"] if r["kind"] == "runtime object"]
+            require(len(rt_bs1) == 1, f"expected runtime object build row under PGO: {rep_bs1['builds']}")
+            # Verify literal p\one.profdata path & sha256 bound (not decoy p/one.profdata)
+            pgo_cfg = rep_bs1.get("config", {}).get("native-pgo", {}).get("profile", {})
+            if pgo_cfg:
+                require(pgo_cfg.get("sha256") == bs_sha_v1 and pgo_cfg.get("path", "").endswith("p\\one.profdata"),
+                        f"PGO config used wrong profile: {pgo_cfg}")
+            # Mutate ONLY literal p\one.profdata and verify cache key changes (proving literal file was hashed)
+            bs_prof.write_bytes(b"LITERAL-BACKSLASH-PGO-V2\n")
+            run_checked(
+                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+                 "--clang", strip_pgo_clang, "--runtime", runtime_c,
+                 "--pgo-target", "hello", "--pgo-use", "p\\one.profdata",
+                 "--cache-dir", bs_cache, "--build-dir", "out\\dir-v2", "--jobs", "1",
+                 "build", "--target", "hello"],
+                cwd=bs_cwd,
+                env=pkg_env,
+            )
+            rep_bs2 = json.loads((bs_cwd / "out\\dir-v2" / "build-report.json").read_text(encoding="utf-8"))
+            rt_bs2 = [r for r in rep_bs2["builds"] if r["kind"] == "runtime object"]
+            require(len(rt_bs2) == 1 and rt_bs2[0]["key"] != rt_bs1[0]["key"],
+                    f"mutating literal p\\one.profdata did not invalidate PGO runtime cache key: {rt_bs1} vs {rt_bs2}")
+
+            # Non-PGO POSIX literal backslash --build-dir (out\dir) through both sibling
+            # archive verification (in-session + timeout runner) and tampered source fallback.
+            def leftover_exclusive_dirs(root_dir):
+                return [
+                    str(p) for p in root_dir.rglob("*")
+                    if p.is_dir() and (
+                        p.name.startswith(".mlf-runtime-libs-verify-")
+                        or p.name.startswith(".mlf-runtime-fallback-")
+                        or p.name.startswith(".mlf-runtime-libs-work-")
+                    )
+                ]
+
+            bs_auto_prefix = work / "bs-auto-prefix"
+            (bs_auto_prefix / "bin").mkdir(parents=True)
+            bs_auto_compiler = bs_auto_prefix / "bin" / compiler.name
+            shutil.copy2(compiler, bs_auto_compiler)
+            bs_auto_libs = bs_auto_prefix / "lib" / "mlf-runtime"
+            shutil.copytree(libs_dir, bs_auto_libs)
+            bs_nonpgo_cwd = work / "bs-nonpgo-cwd"
+            bs_nonpgo_cwd.mkdir()
+            for label, extra_flags in (("in-session", []), ("timeout-runner", ["--timeout", "180"])):
+                rel_out = f"out\\dir-{label}"
+                run_checked(
+                    [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", bs_auto_compiler,
+                     "--clang", args.clang, "--runtime", runtime_c,
+                     "--cache-dir", work / f"bs-nonpgo-cache-{label}", "--build-dir", rel_out,
+                     "--jobs", "1", *extra_flags, "build", "--target", "hello"],
+                    cwd=bs_nonpgo_cwd,
+                    env=pkg_env,
+                )
+                out_dir = bs_nonpgo_cwd / rel_out
+                require((out_dir / "bin" / "hello").is_file(), f"non-PGO backslash build missing binary ({label}): {out_dir}")
+                require(not (bs_nonpgo_cwd / "out").exists(), f"non-PGO backslash --build-dir wrongly created out/ ({label})")
+                require(not leftover_exclusive_dirs(out_dir),
+                        f"leftover exclusive temp dirs in non-PGO backslash hit ({label}): {leftover_exclusive_dirs(out_dir)}")
+                rep_np = json.loads((out_dir / "build-report.json").read_text(encoding="utf-8"))
+                np_arch = [r for r in rep_np["builds"] if r["kind"] == "runtime archives"]
+                np_obj = [r for r in rep_np["builds"] if r["kind"] == "runtime object"]
+                require(len(np_arch) == 1 and len(np_obj) == 0,
+                        f"expected non-PGO backslash runtime archives hit ({label}): {rep_np['builds']}")
+                if label == "in-session":
+                    require(any(c.get("in_session") for c in rep_np.get("commands", [])),
+                            f"expected in_session commands for non-PGO backslash ({label})")
+                else:
+                    require(all(t.get("pid", 0) > 0 for t in rep_np["scheduler_results"][0]["tasks"]),
+                            f"expected runner worker PIDs (>0) for non-PGO backslash ({label})")
+
+            (bs_auto_libs / "libmlf_runtime_core.a").write_bytes(b"TAMPERED-BS-AUTO-ARCHIVE")
+            rel_fb_out = "out\\dir-fallback"
+            bs_fb_proc = run_checked(
+                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", bs_auto_compiler,
+                 "--clang", args.clang, "--runtime", runtime_c,
+                 "--cache-dir", work / "bs-nonpgo-cache-fb", "--build-dir", rel_fb_out,
+                 "--jobs", "1", "build", "--target", "hello"],
+                cwd=bs_nonpgo_cwd,
+                env=pkg_env,
+            )
+            fb_out_dir = bs_nonpgo_cwd / rel_fb_out
+            require((fb_out_dir / "bin" / "hello").is_file(), f"non-PGO backslash fallback missing binary: {fb_out_dir}")
+            require(not (bs_nonpgo_cwd / "out").exists(), "non-PGO backslash fallback wrongly created out/")
+            require(not leftover_exclusive_dirs(fb_out_dir),
+                    f"leftover exclusive temp dirs in non-PGO backslash fallback: {leftover_exclusive_dirs(fb_out_dir)}")
+            rep_np_fb = json.loads((fb_out_dir / "build-report.json").read_text(encoding="utf-8"))
+            require(len([r for r in rep_np_fb["builds"] if r["kind"] == "runtime object"]) == 1
+                    and len([r for r in rep_np_fb["builds"] if r["kind"] == "runtime archives"]) == 0,
+                    f"non-PGO backslash tampered archive did not fall back cleanly: {rep_np_fb['builds']}")
+            require("runtime-libs verification failed" not in collect_err(bs_fb_proc, fb_out_dir),
+                    "non-PGO backslash auto-discovered fallback should stay quiet")
+
+            # 3-way runner-supervised slow-probe contrast (in-budget success, over-budget 124, genuine SIGKILL 137)
+            probe_hook_clang = work / "clang-probe-hook.sh"
+            probe_hook_clang.write_text(
+                "#!/bin/sh\n"
+                "is_probe=0\n"
+                "for arg in \"$@\"; do\n"
+                "  case \"$arg\" in\n"
+                "    *target-probe.c) is_probe=1 ;;\n"
+                "  esac\n"
+                "done\n"
+                "if [ \"$is_probe\" = \"1\" ]; then\n"
+                "  case \"${MLF_TEST_PROBE_MODE:-pass}\" in\n"
+                "    sleep12) /bin/sleep 1.2 ;;\n"
+                "    sleep15) exec /bin/sleep 15 ;;\n"
+                "    sigkill) kill -9 \"$PPID\"; exit 1 ;;\n"
+                "  esac\n"
+                "fi\n"
+                f"exec {shlex.quote(real_clang_path)} \"$@\"\n",
+                encoding="utf-8",
+            )
+            probe_hook_clang.chmod(probe_hook_clang.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            probe_prefix = work / "probe-prefix"
+            (probe_prefix / "bin").mkdir(parents=True)
+            probe_compiler = probe_prefix / "bin" / compiler.name
+            shutil.copy2(compiler, probe_compiler)
+            probe_libs = probe_prefix / "lib" / "mlf-runtime"
+            run_checked(
+                [manager, "--clang", probe_hook_clang, "--runtime", runtime_c, "runtime-libs", probe_libs],
+                cwd=ROOT,
+                env=pkg_env,
+            )
+            # (a) In-budget slow target-probe.c (1.2s under --timeout 60) succeeds reusing runtime archives
+            pkg_probe_ok = work / "pkg-probe-ok"
+            probe_cache_ok = work / "probe-cache-ok"
+            run_checked(
+                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", probe_compiler,
+                 "--clang", probe_hook_clang, "--runtime", runtime_c,
+                 "--cache-dir", probe_cache_ok, "--build-dir", pkg_probe_ok,
+                 "--jobs", "1", "--timeout", "60", "build", "--target", "hello"],
+                cwd=ROOT,
+                env=dict(pkg_env, MLF_TEST_PROBE_MODE="sleep12"),
+            )
+            rep_pok = json.loads((pkg_probe_ok / "build-report.json").read_text(encoding="utf-8"))
+            pok_rt = [r for r in rep_pok["builds"] if r["kind"] == "runtime archives"]
+            require(len(pok_rt) == 1, f"in-budget slow probe did not reuse runtime archives: {rep_pok['builds']}")
+            # (b) Over-budget slow target-probe.c (15s under --timeout 6) -> runner records runtime-* failed 124 + blocked
+            probe_cache_to = work / "probe-cache-to"
+            shutil.copytree(probe_cache_ok, probe_cache_to)
+            shutil.rmtree(probe_cache_to / pok_rt[0]["key"], ignore_errors=True)
+            pkg_probe_to = work / "pkg-probe-to"
+            res_pto = run_cmd(
+                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", probe_compiler,
+                 "--clang", probe_hook_clang, "--runtime", runtime_c,
+                 "--cache-dir", probe_cache_to, "--build-dir", pkg_probe_to,
+                 "--jobs", "1", "--timeout", "6", "build", "--target", "hello"],
+                cwd=ROOT,
+                env=dict(pkg_env, MLF_TEST_PROBE_MODE="sleep15"),
+            )
+            require(res_pto.returncode != 0, "over-budget slow probe unexpectedly succeeded")
+            rep_pto = json.loads((pkg_probe_to / "build-report.json").read_text(encoding="utf-8"))
+            sched_pto = rep_pto["scheduler_results"][-1]
+            failed_pto = [t for t in sched_pto["tasks"] if t["state"] == "failed"]
+            blocked_pto = [t for t in sched_pto["tasks"] if t["state"] == "blocked"]
+            require(sched_pto["exit_code"] == 124 and len(failed_pto) == 1
+                    and failed_pto[0]["id"].startswith("runtime-") and failed_pto[0]["exit_code"] == 124
+                    and len(blocked_pto) > 0,
+                    f"expected runner 124 timeout on runtime-* task with blocked downstream, got {sched_pto}")
+            # (c) Genuine SIGKILL during target-probe.c under --timeout 60 -> runner records runtime-* failed 137
+            probe_cache_kill = work / "probe-cache-kill"
+            shutil.copytree(probe_cache_ok, probe_cache_kill)
+            shutil.rmtree(probe_cache_kill / pok_rt[0]["key"], ignore_errors=True)
+            pkg_probe_kill = work / "pkg-probe-kill"
+            res_pkill = run_cmd(
+                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", probe_compiler,
+                 "--clang", probe_hook_clang, "--runtime", runtime_c,
+                 "--cache-dir", probe_cache_kill, "--build-dir", pkg_probe_kill,
+                 "--jobs", "1", "--timeout", "60", "build", "--target", "hello"],
+                cwd=ROOT,
+                env=dict(pkg_env, MLF_TEST_PROBE_MODE="sigkill"),
+            )
+            require(res_pkill.returncode != 0, "SIGKILL probe unexpectedly succeeded")
+            rep_pkill = json.loads((pkg_probe_kill / "build-report.json").read_text(encoding="utf-8"))
+            sched_pkill = rep_pkill["scheduler_results"][-1]
+            failed_pkill = [t for t in sched_pkill["tasks"] if t["state"] == "failed"]
+            require(sched_pkill["exit_code"] == 137 and len(failed_pkill) == 1
+                    and failed_pkill[0]["id"].startswith("runtime-") and failed_pkill[0]["exit_code"] == 137,
+                    f"expected runner 137 SIGKILL on runtime-* task, got {sched_pkill}")
+        print("[PASS] 7. mlfpkg --runtime-libs reuse, sibling auto-discovery, relative/backslash paths, supervised slow-probe 3-way contrast, CPATH fallback binding, bad-JSON fallback, external-header cache isolation, and stray-.a resistance passed")
 
     print("All MLF-RUNTIME-LIBS-2 end-to-end checks passed.")
 

@@ -164,7 +164,10 @@ replaceAt old new text i =
             then suffix
             else scan i i []
 
-normalize path = replace "\\" "/" path
+isPosixAbsolute :: String -> Bool
+isPosixAbsolute path = starts "/" path && S.not (Host.uncRoot path)
+
+normalize path = if isPosixAbsolute path then path else replace "\\" "/" path
 
 drivePath path = ((stringLength path >= 2) && eqString (char path 1) ":")
 
@@ -174,9 +177,18 @@ absolute path =
   )
 
 join a b =
-  let left = normalize a
-   in let right = normalize b
-       in if absolute right then right else if eqString left "" then right else (left ++ ("/" ++ right))
+  if isPosixAbsolute a
+    then
+      if starts "/" b
+        then b
+        else
+          if eqString b ""
+            then a
+            else if ends "/" a then a ++ b else (a ++ ("/" ++ b))
+    else
+      let left = normalize a
+       in let right = normalize b
+           in if absolute right then right else if eqString left "" then right else (left ++ ("/" ++ right))
 
 parent path =
   let clean = normalize path
@@ -297,18 +309,24 @@ exec cwd argv input output errors timeout =
     command <- hostArguments timed
     previous <- getEnv "MLF_INTERNAL_CATCH_FATAL"
     if eqString previous "" then ioReturn () else unsetEnv "MLF_INTERNAL_CATCH_FATAL"
+    supervised <- getEnv "MLF_RUNNER_TASK_SUPERVISED"
+    if eqString supervised "" then ioReturn () else unsetEnv "MLF_RUNNER_TASK_SUPERVISED"
+    let effectiveTimeout = if eqString supervised "1" then 2147483647 else timeout
+        restoreEnv = do
+          restoreCatchFatal previous
+          if eqString supervised "" then ioReturn () else setEnv "MLF_RUNNER_TASK_SUPERVISED" supervised
     code <-
       catchIOError
         ( runProcess
             cwd
-            (pack (showInt timeout : input : output : errors : command))
+            (pack (showInt effectiveTimeout : input : output : errors : command))
         )
         ( \error ->
             do
-              restoreCatchFatal previous
+              restoreEnv
               ioError error
         )
-    restoreCatchFatal previous
+    restoreEnv
     ioReturn code
 
 run cwd argv =

@@ -96,6 +96,13 @@ buildOptions config reversed args = case args of
       else O.fatal usage
   _ -> O.fatal usage
 
+resolveRuntimeLibsPath :: String -> J.Json -> J.Json
+resolveRuntimeLibsPath cwd config =
+  let value = J.getText "runtime-libs" "" config
+   in if eqString value ""
+        then config
+        else J.set "runtime-libs" (J.str (O.join cwd value)) config
+
 -- A saved plan can be executed from another working directory. Explicit
 -- relative input paths retain their meaning; bare tool names stay on PATH.
 planPaths cwd config =
@@ -428,10 +435,16 @@ run args =
     case boundValueShared27 of
       (parsed, command) ->
         do
+          unsetEnv "MLF_RUNNER_TASK_SUPERVISED"
           config <-
             if Scheduler.hasStrategy parsed || case command of ["plan"] -> True; _ -> False
               then do cwd <- canonicalPath "."; ioReturn (planPaths cwd parsed)
-              else ioReturn parsed
+              else
+                if case command of
+                  action : _ -> S.elem eqString action ["build", "test", "run"]
+                  [] -> False
+                  then do cwd <- canonicalPath "."; ioReturn (resolveRuntimeLibsPath cwd parsed)
+                  else ioReturn parsed
           O.require
             ( S.not (Scheduler.hasStrategy config) || case command of
                 action : _ -> S.elem eqString action ["build", "plan"]

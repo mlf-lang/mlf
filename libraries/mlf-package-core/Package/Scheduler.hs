@@ -105,7 +105,7 @@ effectiveStrategy b selected =
       strategy =
         J.object
           [ ("crate-layout", J.getOr "crate-layout" (J.str "multi") config),
-            ("schedule", J.getOr "schedule" (J.str "split") config),
+            ("schedule", J.getOr "schedule" (J.str "fused") config),
             ("link-mode", J.getOr "link-mode" (J.str (if useNative then "native" else "ir")) config)
           ]
    in strategy
@@ -618,6 +618,7 @@ executeSplitTargetWithHook b hook name target native = do
 -- for non-crate actions. No worker infers readiness from file existence.
 worker contextPath invocation identity =
   do
+    setEnv "MLF_RUNNER_TASK_SUPERVISED" "1"
     context <- readVerifiedContext contextPath invocation
     let jobs = J.values (J.get "jobs" context)
     let selected =
@@ -1020,6 +1021,7 @@ executeFusedInCompiler ::
 executeFusedInCompiler b helper directory contextPath invocation digest resultFile timeout jobs requests = do
   let reportFile = directory ++ "/dag-reports.json"
       perJob = S.max 1 (S.min 2147483647 (readInt timeout))
+      totalTimeout = S.min 2147483647 ((perJob * S.max 1 (S.length jobs)) + 60)
   code <-
     O.exec
       directory
@@ -1027,7 +1029,7 @@ executeFusedInCompiler b helper directory contextPath invocation digest resultFi
       ""
       (directory ++ "/runner.stdout")
       (directory ++ "/runner.stderr")
-      perJob
+      totalTimeout
   O.require (code /= 124) ("fused DAG compiler worker timed out (124); see " ++ directory)
   present <- fileExists resultFile
   O.require present ("fused DAG compiler worker did not produce a result; see " ++ directory)
@@ -1129,7 +1131,7 @@ execute b buildExecutables libraryOnly requests =
             O.require (S.not (strategy && libraryOnly)) "a strategy build requires an executable target"
             let config = B.config b
                 singleLayout = eqString (J.getText "crate-layout" "multi" config) "single"
-                fusedSchedule = eqString (J.getText "schedule" "split" config) "fused"
+                fusedSchedule = eqString (J.getText "schedule" "fused" config) "fused"
                 delegated = buildExecutables && S.not libraryOnly && singleLayout
                 explicitNative = eqString (J.getText "link-mode" "" config) "native"
             O.require
