@@ -469,7 +469,7 @@ class DirectProducerReceipt(unittest.TestCase):
 
 
 class FrontendTimeoutSelection(unittest.TestCase):
-    def run_dispatch(self, extra, optimization="2"):
+    def run_dispatch(self, extra, optimization="2", frontend_groups=None):
         # Exercise the real CLI/default and dispatch loop, not a copied timeout
         # expression. Mock process execution and provenance only in this test.
         with tempfile.TemporaryDirectory(prefix='mlf-timeout-selection-') as temporary:
@@ -492,9 +492,21 @@ class FrontendTimeoutSelection(unittest.TestCase):
                     patch.object(direct, 'authenticate_build', return_value={'producer_host': 'GHC', 'optimization': optimization}), \
                     patch.object(direct.shutil, 'which', return_value=sys.executable), \
                     patch.object(direct, 'sha', return_value='0' * 64):
-                direct.main(runner_factory=RecordingRunner)
+                direct.main(runner_factory=RecordingRunner, frontend_groups=frontend_groups)
             return {name: options['timeout'] for name, _, options in calls
                     if name.startswith('shared-frontend-')}
+
+    def test_only_authenticated_o2_dispatches_groups_with_one_budget(self):
+        calls = []
+        def groups(runner, binary, timeout):
+            calls.append((binary.name, timeout))
+
+        serial = self.run_dispatch([], optimization='0', frontend_groups=groups)
+        self.assertEqual(serial['shared-frontend-frontend'], 3600)
+        remaining = self.run_dispatch(['--frontend-timeout', '333'], frontend_groups=groups)
+        self.assertEqual(calls, [('shared-frontend', 333)])
+        self.assertEqual(remaining, {'shared-frontend-native-first': 180,
+                                     'shared-frontend-native-second': 120})
 
     def test_default_frontend_budget_and_mode_specific_native_budgets(self):
         self.assertEqual(self.run_dispatch([]), {

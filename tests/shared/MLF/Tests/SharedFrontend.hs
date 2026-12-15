@@ -1404,7 +1404,9 @@ module MLF.Tests.SharedFrontend where {
     putStrLn "shared frontend: declaration provenance and declared forall field checks passed"
   };
   recursiveInferenceChecks :: IO ();
-  recursiveInferenceChecks = do {
+  recursiveInferenceChecks = do { recursiveProgramChecks; recursiveDeclarationChecks };
+  recursiveProgramChecks :: IO ();
+  recursiveProgramChecks = do {
     recursiveRight "recursive class demand planner" ClassDemandTests.checkAll;
     recursiveAccepted "ordinary unsigned factorial"
       "let { fact n = if eqInt n 0 then 1 else mulInt n (fact (subInt n 1)) } in fact"
@@ -1533,7 +1535,10 @@ module MLF.Tests.SharedFrontend where {
       transitiveInstances "module Main where\nimport A\nmain = f 1\n" recursiveBool;
     recursiveDictionaryScopeControl;
     qualifiedRecursiveChecks;
-    recursiveProjectionChecks;
+    recursiveProjectionChecks
+  };
+  recursiveDeclarationChecks :: IO ();
+  recursiveDeclarationChecks = do {
     frontendRepairChecks;
     let {
       f = XName 1 "f";
@@ -5995,7 +6000,11 @@ module MLF.Tests.SharedFrontend where {
         }))
   };
   frontendChecks :: IO ();
-  frontendChecks =
+  frontendChecks = do { frontendGrammarChecks; recursiveInferenceChecks; frontendPassed };
+  frontendPassed :: IO ();
+  frontendPassed = putStrLn "shared frontend: parser and namespace checks passed";
+  frontendGrammarChecks :: IO ();
+  frontendGrammarChecks =
     do {
       mlfGrammarChecks;
       mlfMinusChecks;
@@ -6225,10 +6234,7 @@ module MLF.Tests.SharedFrontend where {
       check "valid hint preserved λ" (eqString (Constraint.targetNameHint "λ") "λ");
       check "valid hint preserved let" (eqString (Constraint.targetNameHint "let") "let");
       check "valid hint preserved mlfInternal_36_102" (eqString (Constraint.targetNameHint "mlfInternal_36_102") "mlfInternal_36_102");
-      checkIO "default and generated-name capture roundtrip" (sourceRoundTrip captureDefaults);
-
-      recursiveInferenceChecks;
-      putStrLn "shared frontend: parser and namespace checks passed"
+      checkIO "default and generated-name capture roundtrip" (sourceRoundTrip captureDefaults)
     };
   listExpressionChecks :: IO ();
   listExpressionChecks =
@@ -6365,6 +6371,12 @@ module MLF.Tests.SharedFrontend where {
       rest <- argumentsFrom (index + 1) count;
       ioReturn ((:) arg rest)
     };
+  -- Private subdivisions of the single frontend case. A part is complete
+  -- only after its last action, even if an earlier check emitted a banner.
+  frontendPart mode action = do {
+    A.orExit (recoverFrontend action);
+    putStrLn ("completed " ++ mode)
+  };
   main :: IO ();
   main = do {
     count <- getArgCount;
@@ -6377,7 +6389,13 @@ module MLF.Tests.SharedFrontend where {
           legacy = if recursiveStartsWith "--" mode then find (\entry -> eqString (Case.id entry)
             ("shared-frontend/" ++ (stringSlice mode 2 (stringLength mode - 2)))) frontendRegistry else Nothing
         } in
-        if selects then do {
+        if count == 1 && eqString mode "--frontend-grammar" then
+          frontendPart mode (do { frontendGrammarChecks; frontendPassed })
+        else if count == 1 && eqString mode "--frontend-programs" then
+          frontendPart mode recursiveProgramChecks
+        else if count == 1 && eqString mode "--frontend-declarations" then
+          frontendPart mode recursiveDeclarationChecks
+        else if selects then do {
           code <- Runner.run args frontendRegistry;
           if code == 0 then ioReturn () else exitWith code
         } else

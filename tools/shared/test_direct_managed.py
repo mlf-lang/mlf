@@ -13,6 +13,99 @@ import unittest
 from unittest import mock
 
 import direct_managed as E
+import run_direct
+
+
+class FrontendGroups(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.binary = self.root / 'shared-frontend'
+        self.runner = E.ManagedRunner(self.root, self.root, {'commands': []}, lambda: None)
+        self.target = self.root / 'shared-frontend-frontend.stdout'
+
+    def fixture(self, behavior=''):
+        # Every worker waits for its peers. A serial implementation cannot pass.
+        self.binary.write_text(f'''#!/usr/bin/env python3
+import os, signal, sys, time
+from pathlib import Path
+flag = sys.argv[1]
+part = flag.removeprefix('--frontend-')
+outputs = {dict(E.direct.FRONTEND_PARTS)!r}
+Path(part + '.pid').write_text(str(os.getpid()))
+while not all(Path(p + '.pid').exists() for p in outputs):
+    time.sleep(.01)
+data = outputs[part] + ('completed ' + flag + '\\n').encode()
+{behavior}
+sys.stdout.buffer.write(data)
+''')
+        self.binary.chmod(0o755)
+
+    def test_concurrent_children_keep_one_ordered_case(self):
+        self.fixture("if part == 'programs': time.sleep(.1)")
+        run_direct.frontend_groups(self.runner, self.binary, 10)
+        entry, = self.runner.receipt['commands']
+        self.assertEqual(entry['name'], 'shared-frontend-frontend')
+        self.assertEqual(entry['state'], 'passed')
+        self.assertEqual(entry['timeout_seconds'], 10)
+        self.assertEqual([p['name'] for p in entry['parts']], ['programs', 'declarations', 'grammar'])
+        self.assertEqual([p['exit_code'] for p in entry['parts']], [0, 0, 0])
+        self.assertEqual(self.target.read_bytes(), E.direct.FRONTEND_CASES[0][2])
+        self.assertEqual(entry['stdout_sha256'], E.direct.sha(self.target))
+
+    def test_partial_or_misattributed_output_never_passes(self):
+        for problem in ["data = outputs[part]", "data += data", "data = outputs['grammar']",
+                        "data = data.replace(b'--frontend-programs', b'--frontend-grammar')",
+                        "print('unexpected', file=sys.stderr)", "sys.exit(3)"]:
+            with self.subTest(problem=problem), tempfile.TemporaryDirectory() as directory:
+                self.runner.output = self.runner.root = Path(directory)
+                self.fixture("if part == 'programs': " + problem)
+                with self.assertRaisesRegex(RuntimeError, 'programs frontend checks failed'):
+                    run_direct.frontend_groups(self.runner, self.binary, 10)
+                self.assertEqual(self.runner.receipt['commands'][-1]['state'], 'failed')
+                self.assertFalse((self.runner.output / self.target.name).exists())
+
+    def assert_stopped(self):
+        self.assertEqual(self.runner.receipt['commands'][-1]['state'], 'failed')
+        self.assertFalse(self.target.exists())
+        for marker in self.root.glob('*.pid'):
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(marker.read_text()), 0)
+
+    def test_timeout_reaps_workers(self):
+        self.fixture("time.sleep(30)")
+        with self.assertRaisesRegex(RuntimeError, 'exceeded'):
+            run_direct.frontend_groups(self.runner, self.binary, .35)
+        self.assertTrue(self.runner.receipt['commands'][-1]['timed_out'])
+        self.assert_stopped()
+
+    def test_cancel_reaps_workers_and_restores_handlers(self):
+        before = signal.getsignal(signal.SIGTERM)
+        self.fixture("if part == 'grammar': os.kill(os.getppid(), signal.SIGTERM)\ntime.sleep(30)")
+        with self.assertRaisesRegex(KeyboardInterrupt, 'cancelled'):
+            run_direct.frontend_groups(self.runner, self.binary, 10)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+        self.assertEqual(len(list(self.root.glob('*.pid'))), 3)
+        self.assert_stopped()
+
+    def test_failed_part_cancels_blocked_peers(self):
+        self.fixture("if part != 'grammar': time.sleep(30)\nsys.exit(1)")
+        with self.assertRaisesRegex(RuntimeError, 'grammar frontend checks failed'):
+            run_direct.frontend_groups(self.runner, self.binary, 10)
+        self.assert_stopped()
+
+    def test_small_host_preserves_serial_execution(self):
+        with mock.patch.dict(os.environ, {'MLF_TEST_EXACT': ''}), \
+                mock.patch.object(E.direct, 'main') as call:
+            for n in [1, 2, 3, 8]:
+                with mock.patch.object(os, 'sched_getaffinity', return_value=set(range(n)), create=True):
+                    run_direct.main()
+                self.assertIs(call.call_args.kwargs['frontend_groups'],
+                              None if n < 3 else run_direct.frontend_groups)
+            with mock.patch.object(os, 'sched_getaffinity', side_effect=OSError, create=True):
+                run_direct.main()
+            self.assertIsNone(call.call_args.kwargs['frontend_groups'])
 
 
 class EntryControls(unittest.TestCase):
