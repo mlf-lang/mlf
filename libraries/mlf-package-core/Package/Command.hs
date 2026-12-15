@@ -23,7 +23,9 @@ import qualified Package.Scheduler as Scheduler
 
 usage :: String
 usage =
-  "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n"
+  "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage builds default to --schedule "
+    ++ Scheduler.buildSchedule J.empty
+    ++ ".\nFor multi-crate builds with --jobs 1 and --timeout, the runner limits each action unless --schedule split is explicit. Explicit split limits individual commands.\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n"
 
 -- Plans and build caches keep the full snapshot. Only fetched packages
 -- have a resolution identity independent of the working tree.

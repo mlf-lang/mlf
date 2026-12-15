@@ -79,7 +79,8 @@ shared library variants are built once per invocation, and ready jobs launch
 as capacity becomes available. Inference inside each crate and arbitrary test
 commands remain serial. Failed jobs stop new launches, cancel active job scopes,
 and leave the report incomplete and previously published binaries intact.
-`--timeout` applies to each build action. `build-report.json` records the plan,
+See [build strategies](#build-strategies) for timeout scope.
+`build-report.json` records the plan,
 predecessors, states, artifact locations, cache results, and runner timings.
 Each invocation keeps a fresh directory under `invocations/`, so late worker
 writes after a coordinator crash cannot overwrite a subsequent build's evidence.
@@ -169,6 +170,8 @@ LLVM. The timeout above allows the complete suite to finish while each
 fixture keeps its original execution limit. See
 [the verified native coverage](../tests/README.md).
 
+### Build strategies
+
 Select a strategy for an executable using the ordinary package command:
 
 ```sh
@@ -176,19 +179,34 @@ Select a strategy for an executable using the ordinary package command:
   --crate-layout multi --schedule fused --link-mode ir
 ```
 
-The package manager defaults to a multi-crate fused build (explicit `--schedule split`
-remains supported). It selects native
-library linking when the compiler supports it and the target has no whole-program
-PGO profile. Otherwise it uses IR linking. The package supervisor and `emlf build`
-share the multi-crate dependency DAG and content-addressed artifact cache across
-both `--schedule split` and `--schedule fused`. With `--jobs 1` and no explicit
-`--timeout`, multi-crate `--schedule fused` retains compiled dependency interfaces
-in one compiler session (under a scaled whole-graph ceiling of `(1800 * actions + 60)` seconds)
-while writing the same checked artifacts; parallel `--jobs` or explicit `--timeout`
-runs the same unified DAG through `mlf-build-runner` with per-action timeout supervision
-(pass explicit `--timeout N` or `--schedule split` for custom per-action limits on long builds). Single-crate selections (`--crate-layout single`)
-run through `emlf build --plan` for each selected target. To reuse the same inputs
-in comparisons, save the output of
+The package manager defaults to `--crate-layout multi` and `--schedule split`.
+It selects native library linking when the compiler supports it and the target
+has no whole-program PGO profile. Otherwise it uses IR linking. Specifying
+`--crate-layout multi --link-mode native` leaves the schedule at `split` and
+pins the link mode on compilation jobs. Omitting all three options lets the
+manager select the link mode without adding that override to the jobs.
+
+Both schedules use the same multi-crate dependency DAG and artifact cache.
+For multi-crate builds with `--jobs 1`:
+
+| Schedule option | Without `--timeout` | With `--timeout N` |
+|---|---|---|
+| Omitted | Manager runs split commands | Runner supervises each split action for N seconds |
+| `--schedule split` | Manager runs split commands | Manager applies N seconds to individual build commands |
+| `--schedule fused` | One compiler session when supported | Runner supervises each action for N seconds |
+
+The serial manager starts separate compiler processes. A fused session requires
+a compatible compiler whose executable matches the selected image. Otherwise
+the manager uses separate commands. The session has a whole-graph limit of
+`1800 * actions + 60` seconds, capped at 2147483647. Parallel builds use
+`mlf-build-runner` with per-action limits. Single-crate builds delegate each
+target to `emlf build --plan` through the runner.
+
+`build_strategies` records the selected schedule. Check `in_session` on compiler
+commands and worker PIDs in `scheduler_results` for actual execution. Both
+serial manager execution and a retained session report task PID zero.
+
+To reuse the same inputs in comparisons, save the output of
 `mlfpkg plan` once and execute it directly with the compiler.
 [Compiler strategy options](compiler-entry-unification.md#building-a-planned-target)
 

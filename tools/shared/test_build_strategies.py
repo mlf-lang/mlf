@@ -473,38 +473,40 @@ def check_unified_dag_fused(compiler, manager, output):
             require((b_timeout / f'bin/one{exe}').read_bytes() == prior_one,
                     f'runner tamper {mode} modified previously published binary')
 
-        # 7e. Omitted --schedule defaults to fused: --jobs 1 without --timeout uses
-        # in-session fused DAG, while explicit --timeout routes cleanly through mlf-build-runner.
-        b_default_fused = case / 'build-default-fused'
-        run([manager, '--manifest', root, '--compiler', compiler, '--offline',
-             '--jobs', '1', '--locked',
-             '--cache-dir', case / 'default-fused-cache', '--build-dir', b_default_fused,
-             'build', '--target', 'one'], case)
-        require(run([b_default_fused / f'bin/one{exe}'], case).stdout == b'41\n',
-                'default-schedule build produced wrong output')
-        rep_df = json.loads((b_default_fused / 'build-report.json').read_bytes())
-        require(rep_df['complete'], 'default-schedule build report incomplete')
-        require(rep_df['build_strategies'][0]['schedule'] == 'fused',
-                f'expected default schedule fused, got {rep_df["build_strategies"]}')
-        require(any(c.get('in_session') for c in rep_df.get('commands', [])),
-                'default-schedule --jobs 1 (no --timeout) did not use in-session fused DAG')
-        require(all(t.get('pid', -1) == 0 for t in rep_df['scheduler_results'][0]['tasks']),
-                f'expected in-session fused tasks with pid 0, got {rep_df["scheduler_results"][0]["tasks"]}')
-
-        b_default_to = case / 'build-default-fused-timeout'
-        run([manager, '--manifest', root, '--compiler', compiler, '--offline',
-             '--jobs', '1', '--timeout', '60', '--locked',
-             '--cache-dir', case / 'default-fused-timeout-cache', '--build-dir', b_default_to,
-             'build', '--target', 'one'], case)
-        require(run([b_default_to / f'bin/one{exe}'], case).stdout == b'41\n',
-                'default-schedule --timeout 60 build produced wrong output')
-        rep_dft = json.loads((b_default_to / 'build-report.json').read_bytes())
-        require(rep_dft['complete'] and rep_dft['build_strategies'][0]['schedule'] == 'fused',
-                f'expected default schedule fused under --timeout, got {rep_dft["build_strategies"]}')
-        require(not any(c.get('in_session') for c in rep_dft.get('commands', [])),
-                'explicit --timeout must remain supervised by mlf-build-runner')
-        require(all(t.get('pid', 0) > 0 for t in rep_dft['scheduler_results'][0]['tasks']),
-                f'expected real mlf-build-runner worker PIDs (>0) under --timeout, got {rep_dft["scheduler_results"][0]["tasks"]}')
+    # Check the reported strategy and actual execution independently. Both serial
+    # routes report PID zero. Only a retained compiler marks its emits in_session.
+    require(b'default to --schedule split' in run([manager, '--help'], case).stdout,
+            'package help must identify the default schedule')
+    for label, flags, timeout, schedule, route in (
+        ('default', [], False, 'split', 'commands'),
+        ('layout-link', ['--crate-layout', 'multi', '--link-mode', 'native'], False, 'split', 'commands'),
+        ('fused', ['--schedule', 'fused'], False, 'fused', 'session'),
+        ('default-timeout', [], True, 'split', 'runner'),
+        ('split-timeout', ['--schedule', 'split'], True, 'split', 'commands'),
+        ('fused-timeout', ['--schedule', 'fused'], True, 'fused', 'runner'),
+    ):
+        directory = case / f'route-{label}'
+        limit = ['--timeout', '60'] if timeout else []
+        run([*common, '--locked', *limit, '--cache-dir', directory / 'cache',
+             '--build-dir', directory, 'build', '--target', 'one', *flags], case)
+        require(run([directory / f'bin/one{exe}'], case).stdout == b'41\n', f'{label}: wrong output')
+        report = json.loads((directory / 'build-report.json').read_bytes())
+        expected = {'target': 'one', 'crate-layout': 'multi', 'schedule': schedule, 'link-mode': 'native'}
+        require(report['complete'] and report['build_strategies'] == [expected],
+                f'{label}: unexpected reported strategy {report["build_strategies"]}')
+        jobs = report['scheduler'][0]['jobs']
+        compile_jobs = [j for j in jobs if j['kind'] in ('library', 'target', 'emit')]
+        require(compile_jobs and all(j.get('link-mode') == ('native' if '--link-mode' in flags else None)
+                                     for j in compile_jobs), f'{label}: unexpected link overrides')
+        require(any(row['stage'] == 'link' and row['mode'] == 'native' and
+                    row['dependency'] == 'shared-lib/0.1.0/library' for row in report['dependency_modes']),
+                f'{label}: shared library was not linked natively')
+        emits = [c for c in report['commands'] if c['argv'][1:3] == ['build', '--emit']]
+        require(emits and all(c.get('in_session', False) == (route == 'session') for c in emits),
+                f'{label}: unexpected compiler route')
+        tasks = report['scheduler_results'][0]['tasks']
+        require(tasks and all(t['pid'] > 0 if route == 'runner' else t['pid'] == 0 for t in tasks),
+                f'{label}: unexpected worker PIDs {tasks}')
 
     # 8. Fail-closed: forged invocation digest passed to --execute-dag is rejected
     fake_ctx = case / 'fake-context.json'

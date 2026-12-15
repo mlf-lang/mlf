@@ -44,13 +44,13 @@ emlf build --plan plan.json --target app --crate-layout multi --schedule fused -
 | `--schedule split\|fused` | Exchange checked artifacts between compiler processes, or retain them in one compiler session. Fused compilation also writes checked artifacts. |
 | `--link-mode ir\|native` | Compose checked implementations into whole-program LLVM, or select eligible native library objects and use checked IR for remaining dependencies. |
 
-For a saved plan without strategy options, `emlf build` defaults to multi-crate,
-fused, whole-program IR compilation. Explicit CLI options override the saved options.
-Change one option at a time on the same target when comparing strategies.
-For a plan with no strategy overrides, `emlf build --plan` uses
-`multi/fused/ir`. The ordinary package build defaults to `multi/fused` and
-uses native library objects when the toolchain and selected profile support them
-(explicit `--schedule split` remains supported).
+For a saved plan without strategy options, `emlf build --plan` defaults to
+`multi/fused/ir`. Explicit CLI options override the saved options.
+Ordinary `mlfpkg build` defaults to `multi/split` and selects native library
+objects when the compiler and target profile support them. See the
+[package build strategies](package-manager.md#build-strategies) for session
+selection and timeout behavior.
+
 `--build-dir DIR` selects a fresh working directory, `--cache-dir DIR` selects
 the compiled artifact cache, and `--build-report FILE` records the selected strategies
 and build result. The default report is `build-report.json` in the work directory.
