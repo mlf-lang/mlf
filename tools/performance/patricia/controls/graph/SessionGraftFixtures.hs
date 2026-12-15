@@ -2,6 +2,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module SessionGraftFixtures where
 
+import qualified Control.Exception as E
 import Control.Monad (forM_, unless)
 import qualified OracleTypes as T
 import qualified Bootstrap.Types as Raw
@@ -332,6 +333,12 @@ guardControls = do
       let changed = T.Graph (Raw.IntMap (Raw.IntMapBin n (p + 1) l r)) links next
       unless (sameGraph poly changed && not (Oracle.sameGraphPhysical poly changed))
         (fail "logical graph equality masked a changed Patricia prefix")
+      result <- E.try (sameOutcome "bad routing" (T.Right poly) (T.Right changed))
+      case result of
+        Left err -> case lines (E.displayException (err :: E.ErrorCall)) of
+          "oracle bridge: invalid Patricia map" : _ -> pure ()
+          _ -> E.throwIO err
+        Right () -> fail "candidate validation skipped a changed Patricia prefix"
     _ -> fail "expected a branching graph for the routing control"
   initial <- right "guard prepare" (S.prepare poly)
   (root, _, frontier, expanded) <- right "guard expansion" (S.expanded 2 8 initial)

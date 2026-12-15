@@ -244,10 +244,8 @@ def authenticate_build(verifier, root, path, snapshot):
         logs[label] = log
     compile_log = logs['shared-compile'].read_text()
     expected_resolution = {**expected_shared, **expected_host}
-    full_logs = [compile_log]
-    if 'shared-codegen' in logs and receipt.get('object_cache', {}).get('status') != 'reused':
-        full_logs.append(logs['shared-codegen'].read_text())
-    for log in full_logs:
+
+    def compiled(log):
         seen = set()
         for name, source in re.findall(r'Compiling\s+([\w.]+)\s+\(\s*([^,\n]+),', log):
             require(name in expected_resolution and name not in seen, 'unexpected or duplicate compiled module')
@@ -256,7 +254,20 @@ def authenticate_build(verifier, root, path, snapshot):
                 resolved = root / resolved
             require(resolved.resolve() == expected_resolution[name].resolve(), 'compiled source path differs: ' + name)
             seen.add(name)
-        require(seen == set(expected_resolution), 'compile log omitted source modules')
+        return seen
+
+    require(compiled(compile_log) == expected_resolution.keys(), 'compile log omitted source modules')
+    if 'shared-codegen' in logs:
+        seen = compiled(logs['shared-codegen'].read_text())
+        cache = receipt.get('object_cache', {})
+        if cache.get('status') == 'reused':
+            candidates = cache.get('candidates')
+            require(isinstance(candidates, list) and candidates
+                    and all(isinstance(n, str) and n in expected_resolution for n in candidates)
+                    and candidates == sorted(set(candidates)), 'invalid restored module list')
+            require(cache.get('recompiled') == sorted(seen), 'recompiled modules differ from code generation log')
+            seen.update(candidates)
+        require(seen == expected_resolution.keys(), 'code generation log omitted source modules')
     require(builder.audit_inferred_interfaces(compile_log, shared) == receipt.get('inferred_shared_interfaces'),
             'inferred shared interfaces differ from successful compile log')
     banner = 'MLF/shared-haskell-v1 GHC'

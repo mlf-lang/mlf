@@ -2,6 +2,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import context_controls as controls
 
@@ -55,6 +56,28 @@ class ContextObjects(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'completed datatype'):
                     self.stage()
                 self.data[key] = original
+
+    def test_failed_final_save_cannot_publish_success(self):
+        save = controls.guard.save
+        calls = []
+
+        def fail_once(path, record):
+            calls.append(record['complete'])
+            if len(calls) == 2:
+                raise OSError('final write')
+            save(path, record)
+
+        with mock.patch.object(controls.guard, 'save', fail_once), self.assertRaisesRegex(OSError, 'final write'):
+            with controls.control_receipt(self.receipt, dict(self.data, complete=False)):
+                pass
+        self.assertEqual(calls, [False, True, False])
+        failed = controls.guard.load(self.receipt)
+        self.assertIs(failed['complete'], False)
+        self.assertIn('final write', failed['error'])
+        self.data['error'] = failed['error']
+        self.digest = self.save()
+        with self.assertRaisesRegex(RuntimeError, 'completed datatype'):
+            self.stage()
 
     def test_requires_identical_inputs_producer_flags_and_job(self):
         for key in self.inputs:

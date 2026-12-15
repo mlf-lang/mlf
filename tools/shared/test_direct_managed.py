@@ -54,6 +54,22 @@ sys.stdout.buffer.write(data)
         self.assertEqual(self.target.read_bytes(), E.direct.FRONTEND_CASES[0][2])
         self.assertEqual(entry['stdout_sha256'], E.direct.sha(self.target))
 
+    def test_unconfirmed_reap_fails_with_a_bounded_wait(self):
+        child = mock.Mock(pid=123)
+        child.wait.side_effect = subprocess.TimeoutExpired('fixture', run_direct.FRONTEND_REAP_TIMEOUT)
+        with mock.patch.object(subprocess, 'Popen', return_value=child), \
+             mock.patch('developer.process.wait_for_exit'), mock.patch('developer.process.signal_group'):
+            with self.assertRaisesRegex(RuntimeError, 'could not confirm reaping'):
+                run_direct.frontend_groups(self.runner, self.binary, 10)
+        entry, = self.runner.receipt['commands']
+        self.assertEqual(entry['state'], 'failed')
+        self.assertGreater(run_direct.FRONTEND_REAP_TIMEOUT, 0)
+        for part in entry['parts']:
+            self.assertIs(part['reap_confirmed'], False)
+            self.assertEqual(part['pid'], child.pid)
+        child.wait.assert_called_with(timeout=run_direct.FRONTEND_REAP_TIMEOUT)
+        self.assertFalse(self.target.exists())
+
     def test_partial_or_misattributed_output_never_passes(self):
         for problem in ["data = outputs[part]", "data += data", "data = outputs['grammar']",
                         "data = data.replace(b'--frontend-programs', b'--frontend-grammar')",

@@ -229,14 +229,20 @@ class InferredSchemeEvidence(unittest.TestCase):
     def test_codegen_checks_each_path_and_only_cache_hits_may_omit_modules(self):
         expected = {'Example': build.ROOT / 'Example.hs'}
         line = '[1 of 1] Compiling Example ( Example.hs, objects/Example.o )\n'
-        self.assertEqual(build.compiled_modules(line, expected, complete=True), expected)
-        self.assertEqual(build.compiled_modules('', expected, complete=False), {})
+        self.assertEqual(build.compiled_modules(line, expected), expected)
+        self.assertEqual(build.compiled_modules('', expected, restored=['Example']), {})
         with self.assertRaisesRegex(RuntimeError, 'lacks direct-input provenance'):
-            build.compiled_modules('', expected, complete=True)
+            build.compiled_modules('', expected)
+        partial = dict(expected, Cached=build.ROOT / 'Cached.hs')
+        with self.assertRaisesRegex(RuntimeError, 'lacks direct-input provenance: Example'):
+            build.compiled_modules('', partial, restored=['Cached'])
+        self.assertEqual(build.compiled_modules(line, partial, restored=['Cached']), expected)
+        both = line + line.replace('Example', 'Cached')
+        self.assertEqual(build.compiled_modules(both, partial, restored=['Cached']), partial)
         for bad in (line + line, line.replace('Example.hs', 'Overlay.hs'), line.replace('Example ', 'Unexpected ')):
-            for complete in (True, False):
-                with self.subTest(bad=bad, complete=complete), self.assertRaises(RuntimeError):
-                    build.compiled_modules(bad, expected, complete=complete)
+            for restored in ([], ['Example']):
+                with self.subTest(bad=bad, restored=restored), self.assertRaises(RuntimeError):
+                    build.compiled_modules(bad, expected, restored=restored)
 
     def test_value_module_needs_schemes(self):
         with self.assertRaises(RuntimeError):
