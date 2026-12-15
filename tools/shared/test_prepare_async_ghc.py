@@ -194,9 +194,9 @@ class CurrentAsyncAbiGuard(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('check_async_abi', path)
         self.abi = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.abi)
-        self.declaration = b'declare void @mlf_require_runtime_v10_abi()'
+        self.declaration = b'declare dso_local void @mlf_require_runtime_v10_abi()'
         self.call = b'  call void @mlf_require_runtime_v10_abi()'
-        self.valid = b'\n'.join([self.declaration, b'define ptr @mlf_entry() {',
+        self.valid = b'\n'.join([self.declaration, b'define dso_local ptr @mlf_entry() {',
                                  self.call, b'  ret ptr null', b'}', b''])
 
     def test_exact_current_contract(self):
@@ -210,10 +210,13 @@ class CurrentAsyncAbiGuard(unittest.TestCase):
         for altered in (
             self.valid.replace(b'runtime_v10', b'haskell_boundary_v4'),
             self.valid.replace(b'runtime_v10', b'runtime_v9'),
-            self.valid.replace(b'define ptr @mlf_entry()', b'define ptr @unrelated()'),
+            self.valid.replace(b'define dso_local ptr @mlf_entry()', b'define dso_local ptr @unrelated()'),
+            self.valid.replace(b'dso_local ', b''),
+            self.valid + b'define ptr @mlf_entry() {\n  ret ptr null\n}\n',
             self.valid.replace(self.call, b'  %root = call ptr @evaluate()\n' + self.call),
             self.valid + self.declaration + b'\n',
             b'declare void @mlf_require_haskell_boundary_v4_abi()\n' + self.valid,
+            b'declare dso_local void @mlf_require_haskell_boundary_v4_abi()\n' + self.valid,
             self.valid.replace(self.call, self.call + b'\n  call void @mlf_require_haskell_boundary_v4_abi()'),
             self.declaration + b'\n' + self.call,
         ):

@@ -41,11 +41,17 @@ linking needs a MinGW-targeting Clang. PowerShell is used by activation and
 build helpers; the compiler and manager are native `.exe` files and do not
 require WSL, Cygwin or an MSYS shell.
 
-Linux x64 builds target Ubuntu 24.04 (glibc 2.39). Current builds require
+Linux x64 builds (`linux-x64`) target Ubuntu 24.04 (glibc 2.39) and require the
+full cumulative `x86-64-v3` psABI (including v2 and v3 extensions such as `AVX2`,
+`BMI1`, `BMI2`, `F16C`, `FMA`, `LZCNT`/`ABM`, `MOVBE`, `POPCNT`, and OS AVX /
+`XCR0` support; Intel Haswell / AMD Excavator or newer). Current builds require
 runtime dependency `libgmp10` and, for native linking, `clang libgmp-dev
 pkg-config` (historical `v0.3.0` releases also required `libgc1` and
 `libgc-dev`). Extract the Linux tarball, run `./install.sh "$HOME/.local"`, and
-add `$HOME/.local/bin` to `PATH`. The versioned installer checks file hashes,
+add `$HOME/.local/bin` to `PATH`. Before installing on Linux `x86_64`, the
+versioned installer probes glibc `ld.so --help` (for `x86-64-v3 (supported)`
+hwcaps, covering CPUID and OS AVX state) and every processor block in
+`/proc/cpuinfo` (for cumulative v1/v2/v3 CPU flags), then checks file hashes,
 supports repeat installation, and preserves unrelated commands.
 
 For Apple Silicon on macOS 26+, current post-0.3.0 builds require:

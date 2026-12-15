@@ -10,14 +10,15 @@ def check(data):
     # Match emitted lines, not mentions in comments, strings or old symbol names.
     # LLVM.hs entryCode emits this guard unconditionally, before evaluating root.
     lines = data.split(b'\n')
-    declaration = b'declare void @' + GUARD + b'()'
+    declaration = b'declare dso_local void @' + GUARD + b'()'
     call = b'  call void @' + GUARD + b'()'
-    if [line for line in lines if line.startswith(b'declare void @mlf_require_')] != [declaration]:
+    if [line for line in lines if line.startswith((b'declare void @mlf_require_', b'declare dso_local void @mlf_require_'))] != [declaration]:
         raise ValueError('expected one current ABI declaration: ' + GUARD.decode())
     if [line for line in lines if line.startswith(b'  call void @mlf_require_')] != [call]:
         raise ValueError('expected one current ABI call: ' + GUARD.decode())
-    prefix = [b'define ptr @mlf_entry() {', call]
-    if lines.count(prefix[0]) != 1:
+    prefix = [b'define dso_local ptr @mlf_entry() {', call]
+    entry_defs = [line for line in lines if line in (b'define ptr @mlf_entry() {', prefix[0])]
+    if entry_defs != [prefix[0]]:
         raise ValueError('missing or duplicate standalone mlf_entry')
     start = lines.index(prefix[0])
     if lines[start:start + len(prefix)] != prefix:

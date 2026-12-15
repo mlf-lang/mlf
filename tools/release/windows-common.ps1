@@ -114,12 +114,13 @@ function Assert-PortableLlvmIr([string]$Path, [string]$Label, [string]$ExpectedL
     Assert-Release ($info.Exists -and (($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)) "Expected regular non-symlink LLVM file: $Label"
     Assert-Release ($info.Length -gt 0) "Empty LLVM IR file: $Label"
     $expectedDefine = if ($ExpectedLibraryId) { "define ptr @mlf_crate_${ExpectedLibraryId}_get(i64 " } else { $null }
+    $expectedDsoDefine = if ($ExpectedLibraryId) { "define dso_local ptr @mlf_crate_${ExpectedLibraryId}_get(i64 " } else { $null }
     $sawDefine = ($null -eq $expectedDefine)
     $lineNo = 0
     foreach ($line in [IO.File]::ReadLines($Path)) {
         $lineNo++
         Assert-Release ($line -notmatch '^\s*target\s+(triple|datalayout)\s*=') "Target-specific LLVM directive in ${Label}:${lineNo}"
-        if (-not $sawDefine -and $line.StartsWith($expectedDefine, [StringComparison]::Ordinal)) {
+        if (-not $sawDefine -and ($line.StartsWith($expectedDefine, [StringComparison]::Ordinal) -or $line.StartsWith($expectedDsoDefine, [StringComparison]::Ordinal))) {
             $sawDefine = $true
         }
     }

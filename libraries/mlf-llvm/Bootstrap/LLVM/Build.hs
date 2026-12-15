@@ -185,7 +185,7 @@ module Bootstrap.LLVM.Build where {
   directWorkerDemands state = directWorkerDemandsFrom (staticBindings state);
   directWorkerDeclaration :: String -> Int -> String;
   directWorkerDeclaration symbol arity =
-    "declare ptr " ++ symbol ++ "(" ++ L.intercalate ", " (L.replicate arity "ptr") ++ ")";
+    "declare dso_local ptr " ++ symbol ++ "(" ++ L.intercalate ", " (L.replicate arity "ptr") ++ ")";
   recordDirectWorkerCall :: String -> Int -> Build ();
   recordDirectWorkerCall symbol arity = let {
     decl = directWorkerDeclaration symbol arity
@@ -899,7 +899,7 @@ module Bootstrap.LLVM.Build where {
          emit ("  ret ptr " ++ value)
        });
   publicDefinitionBody :: String -> [] String -> Build () -> Build ();
-  publicDefinitionBody name args body = definitionBodyWithLinkage "define " False "ptr" name args body;
+  publicDefinitionBody name args body = definitionBodyWithLinkage "define dso_local " False "ptr" name args body;
   definitionBody :: String -> [] String -> Build () -> Build ();
   definitionBody name args body = definitionBodyTyped "ptr" name args body;
   definitionBodyTyped :: String -> String -> [] String -> Build () -> Build ();

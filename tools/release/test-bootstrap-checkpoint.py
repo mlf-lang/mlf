@@ -400,5 +400,136 @@ class CheckpointTests(unittest.TestCase):
         self.checkpoint('pack', 'manager', error=True)
 
 
+class InstallCpuPreflightTests(unittest.TestCase):
+    FULL_V3_FLAGS = (
+        'cmov cx8 fpu fxsr lm mmx sse sse2 '
+        'cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2 '
+        'abm avx avx2 bmi1 bmi2 f16c fma movbe xsave'
+    )
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name).resolve()
+        self.pkg = self.root / 'pkg'
+        (self.pkg / 'bin').mkdir(parents=True)
+        write(self.pkg / 'VERSION', '0.3.0\n')
+        write(self.pkg / 'COMMIT', '0' * 40 + '\n')
+        for tool in ('emlf', 'mlfpkg'):
+            path = write(self.pkg / 'bin' / tool, '#!/bin/sh\nexit 0\n')
+            path.chmod(0o755)
+        installer = ROOT / 'tools/release/install.sh'
+        target_installer = self.pkg / 'install.sh'
+        shutil.copy2(installer, target_installer)
+        target_installer.chmod(0o755)
+        rows = []
+        for path in sorted(p for p in self.pkg.rglob('*') if p.is_file()):
+            rel = './' + path.relative_to(self.pkg).as_posix()
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            rows.append(f'{digest}  {rel}\n')
+        write(self.pkg / 'CHECKSUMS', ''.join(rows))
+        self.ldso_ok = write(
+            self.root / 'ldso-ok',
+            '#!/bin/sh\nprintf "  x86-64-v4\\n  x86-64-v3 (supported, searched)\\n  x86-64-v2 (supported, searched)\\n"\n',
+            executable=True,
+        )
+        self.ldso_unsupported = write(
+            self.root / 'ldso-no',
+            '#!/bin/sh\nprintf "  x86-64-v4\\n  x86-64-v3\\n  x86-64-v2 (supported, searched)\\n"\n',
+            executable=True,
+        )
+        self.no_ldso = self.root / 'missing-ldso'
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_install(self, prefix, **env_overrides):
+        env = {**os.environ, **env_overrides}
+        return subprocess.run(
+            ['/bin/sh', str(self.pkg / 'install.sh'), str(prefix)],
+            capture_output=True, text=True, env=env,
+        )
+
+    def test_linux_x86_64_v3_full_cpuinfo_and_ldso_passes(self):
+        cpuinfo = write(
+            self.root / 'cpuinfo-ok',
+            f'processor\t: 0\nflags\t\t: {self.FULL_V3_FLAGS}\n\n'
+            f'processor\t: 1\nflags\t\t: {self.FULL_V3_FLAGS}\n',
+        )
+        prefix = self.root / 'prefix-ok'
+        res = self.run_install(
+            prefix,
+            MLF_UNAME_S='Linux', MLF_UNAME_M='x86_64',
+            MLF_LDSO_PATH=str(self.ldso_ok), MLF_CPUINFO_PATH=str(cpuinfo),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((prefix / 'bin/emlf').is_file())
+        self.assertTrue((prefix / 'bin/mlfpkg').is_file())
+
+    def test_linux_x86_64_negative_controls_leave_prefix_untouched(self):
+        def without(drop, extra=''):
+            toks = [t for t in self.FULL_V3_FLAGS.split() if t not in drop]
+            if extra:
+                toks.extend(extra.split())
+            return ' '.join(toks)
+
+        full_block = f'processor\t: 0\nflags\t\t: {self.FULL_V3_FLAGS}\n'
+        cases = [
+            ('missing_f16c', self.ldso_ok,
+             f'processor\t: 0\nflags\t\t: {without({"f16c"})}\n', ('f16c',)),
+            ('missing_abm', self.ldso_ok,
+             f'processor\t: 0\nflags\t\t: {without({"abm"})}\n', ('abm',)),
+            ('empty_cpuinfo', self.ldso_ok, '', ('no CPU flags found',)),
+            ('processor_without_flags', self.ldso_ok,
+             'processor\t: 0\nmodel name\t: Fixture CPU\n', ('missing flags line',)),
+            ('second_core_missing_bmi2', self.ldso_ok,
+             full_block + f'\nprocessor\t: 1\nflags\t\t: {without({"bmi2"})}\n',
+             ('processor 1', 'bmi2')),
+            ('decoy_substrings_avx_fma4', self.ldso_ok,
+             f'processor\t: 0\nflags\t\t: {without({"avx2", "fma"}, extra="avx fma4")}\n',
+             ('avx2', 'fma')),
+            ('ldso_unsupported_despite_full_cpuinfo', self.ldso_unsupported,
+             full_block, ('x86-64-v3', 'XCR0')),
+        ]
+        for label, ldso_path, cpuinfo_text, expected_needles in cases:
+            with self.subTest(case=label):
+                cpuinfo = write(self.root / f'cpuinfo-{label}', cpuinfo_text)
+                prefix = self.root / f'prefix-{label}'
+                res = self.run_install(
+                    prefix,
+                    MLF_UNAME_S='Linux', MLF_UNAME_M='x86_64',
+                    MLF_LDSO_PATH=str(ldso_path), MLF_CPUINFO_PATH=str(cpuinfo),
+                )
+                self.assertNotEqual(res.returncode, 0, f'{label} unexpectedly succeeded')
+                for needle in expected_needles:
+                    self.assertIn(needle, res.stderr)
+                self.assertFalse(prefix.exists(), f'{label} created prefix directory on failure')
+
+    def test_linux_x86_64_no_verification_source_rejected(self):
+        prefix = self.root / 'prefix-unverifiable'
+        res = self.run_install(
+            prefix,
+            MLF_UNAME_S='Linux', MLF_UNAME_M='x86_64',
+            MLF_LDSO_PATH=str(self.no_ldso),
+            MLF_CPUINFO_PATH=str(self.root / 'missing-cpuinfo'),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('x86-64-v3', res.stderr)
+        self.assertFalse(prefix.exists())
+
+    def test_non_linux_or_non_x86_64_skips_cpuinfo_gate(self):
+        cpuinfo = write(self.root / 'cpuinfo-empty', '')
+        for os_name, arch in (('Darwin', 'arm64'), ('Linux', 'aarch64')):
+            with self.subTest(os=os_name, arch=arch):
+                prefix = self.root / f'prefix-{os_name}-{arch}'
+                res = self.run_install(
+                    prefix,
+                    MLF_UNAME_S=os_name, MLF_UNAME_M=arch,
+                    MLF_LDSO_PATH=str(self.ldso_unsupported),
+                    MLF_CPUINFO_PATH=str(cpuinfo),
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue((prefix / 'bin/emlf').is_file())
+
+
 if __name__ == '__main__':
     unittest.main()

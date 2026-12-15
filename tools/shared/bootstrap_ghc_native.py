@@ -160,9 +160,11 @@ def verify_native_dependencies(report, tools, artifacts, worker_results, crate, 
     plan = read(verified(emission / 'native-plan.json', emit_stamp['files']['native-plan.json']))
     outcome = read(verified(emission / 'native-report.json', emit_stamp['files']['native-report.json']))
     target = read(verified(emission / 'native-target.json', plan['target_sha256']))
+    expected_flags = ['-O2', '-Wno-override-module', '-c'] + expected_linux_ir_flags(target.get('target_triple'))
     require(plan['format'] == 'MLF-PINNED-NATIVE-DEPENDENCIES-1'
             and outcome['format'] == 'MLF-NATIVE-PROGRAM-1' and set(outcome['selected']) == set(selected)
             and target == tools['native-crate-target']
+            and target.get('flags') == expected_flags and not target.get('profile')
             and all(target[k] == tools[k] for k in ('compiler', 'clang', 'system', 'machine', 'runtime'))
             and target['target_triple'] and target['data_layout'], 'invalid native target or compiler selection')
     candidates = {r['crate_id']: r for r in plan['dependencies']}
@@ -181,7 +183,9 @@ def verify_native_dependencies(report, tools, artifacts, worker_results, crate, 
         expected = {**read(regular(checked / 'dependency-files.json')),
                     **{str(checked / f): checked_stamp['files'][f] for f in ('unit.mlfci', 'unit.mlfco')}}
         require(checked_stamp['inputs']['crate'] == owner == inputs['crate_id']
-                and inputs['target'] == target and inputs['checked_closure'] == expected
+                and inputs['target'] == target
+                and inputs['target'].get('flags') == expected_flags
+                and inputs['checked_closure'] == expected
                 and all(closure.get(path) == value for path, value in expected.items())
                 and sorted(pin['sha256'] for pin in candidate['interfaces']) ==
                     sorted(value for path, value in expected.items() if path.endswith('.mlfci')),
@@ -226,6 +230,33 @@ def read_crate_source(path, digest, *, entry=False):
     return source_header(path, data.decode('utf-8'), entry=entry)
 
 
+_NON_LINUX_OS_PREFIXES = (
+    'windows', 'darwin', 'macos', 'freebsd', 'openbsd', 'netbsd',
+    'mingw', 'cygwin', 'solaris', 'ios', 'tvos', 'watchos',
+)
+
+
+def expected_linux_ir_flags(target_triple):
+    require(isinstance(target_triple, str) and bool(target_triple),
+            'missing Clang target_triple in toolchain native-crate-target')
+    parts = target_triple.split('-')
+    if len(parts) == 3:
+        arch, second, third = parts
+        if second.startswith('linux'):
+            system = second
+        elif third.startswith('linux') and not second.startswith(_NON_LINUX_OS_PREFIXES):
+            system = third
+        else:
+            system = second
+    elif len(parts) >= 4:
+        arch, _, system = parts[0], parts[1], parts[2]
+    else:
+        raise ValueError('unsupported Linux Clang target triple: ' + target_triple)
+    require(system.startswith('linux'),
+            'this reviewed driver supports only Linux Clang targets: ' + target_triple)
+    return ['-fno-plt', '-march=x86-64-v3'] if arch in ('x86_64', 'amd64') else []
+
+
 def verify_stage(stage, cache, pair, helper, clang, runtime_inputs, expected_packages, expected_targets, pkg, expected_crates, source_root):
     report_file = regular(stage / 'build-report.json')
     report = read(report_file)
@@ -233,7 +264,17 @@ def verify_stage(stage, cache, pair, helper, clang, runtime_inputs, expected_pac
     require(report.get('cache_directory') == str(cache) and report.get('packages') == {'format': 1, 'packages': expected_packages},
             'stage package snapshot/cache mismatch')
     tools = report.get('toolchain', {})
-    require(tools.get('system') == 'Linux' and not tools.get('ir-flags') and 'windows' not in tools,
+    crate_target = tools.get('native-crate-target')
+    require(isinstance(crate_target, dict),
+            'this reviewed driver requires recorded Clang native-crate-target')
+    ir_flags = expected_linux_ir_flags(crate_target.get('target_triple'))
+    expected_llvm_object_flags = ['-O2', '-Wno-override-module', '-c'] + ir_flags
+    require(tools.get('system') == 'Linux'
+            and isinstance(tools.get('ir-flags'), list)
+            and tools['ir-flags'] == ir_flags
+            and crate_target.get('flags') == expected_llvm_object_flags
+            and not crate_target.get('profile')
+            and 'windows' not in tools,
             'this reviewed driver supports only the current Linux non-PGO route')
     for label, path in [('compiler', pair / 'emlf'), ('manager', pair / 'mlfpkg'), ('clang', clang), ('pkg-config', pkg)]:
         actual = tools.get(label, {})
@@ -423,13 +464,18 @@ def verify_stage(stage, cache, pair, helper, clang, runtime_inputs, expected_pac
                 keys += ['runtime', 'runtime-path']
             require(all(key in tools and native.get(key) == tools[key] for key in keys), 'native artifact tool/input mismatch')
             if row['kind'] == 'LLVM object':
-                flags = ['-O2', '-Wno-override-module', '-c']
+                flags = expected_llvm_object_flags
             else:
                 all_flags = tools['gmp']['flags']
                 flags = (['-O2', '-std=c11'] + [x for x in all_flags if x.startswith(('-I', '-D'))]
                          if row['kind'] == 'runtime object' else ['-O2', '-Wno-override-module'] + all_flags + ['-lm'])
             require(native.get('flags') == flags and not any('pgo' in key or 'profile' in key for key in native),
                     'unexpected native flags/PGO')
+        elif row.get('kind') == 'native crate library':
+            lib_target = native.get('target', {})
+            require(lib_target == crate_target and lib_target.get('flags') == expected_llvm_object_flags
+                    and not lib_target.get('profile'),
+                    'unexpected native crate library target/flags')
         dependencies(value.get('inputs', {}))
         artifacts.append((row, directory, value))
     outputs = {}
@@ -502,8 +548,16 @@ def verify_stage(stage, cache, pair, helper, clang, runtime_inputs, expected_pac
     evidence[str(published_helper)] = sha(published_helper)
     native_identity = {key: tools[key] for key in ('clang', 'pkg-config', 'system', 'machine',
                        'native_environment', 'runtime', 'runtime-path', 'gmp')}
-    native_identity['action_flags'] = sorted({json.dumps([row['kind'], value['inputs']['flags']])
-        for row, _, value in artifacts if row['kind'] in ('LLVM object', 'runtime object', 'native link')})
+    native_identity['target_triple'] = crate_target['target_triple']
+    native_identity['ir-flags'] = ir_flags
+    native_identity['native_crate_flags'] = crate_target['flags']
+    native_identity['action_flags'] = sorted({
+        json.dumps([row['kind'],
+                    value['inputs']['target']['flags'] if row['kind'] == 'native crate library'
+                    else value['inputs']['flags']])
+        for row, _, value in artifacts
+        if row['kind'] in ('LLVM object', 'runtime object', 'native link', 'native crate library')
+    })
     return {'report_sha256': sha(report_file), 'outputs': outputs, 'evidence': evidence,
             'native_input_signature': native_identity,
             'relocated_command_outputs': relocated_logs, 'dependency_path_bindings': dependency_bindings}

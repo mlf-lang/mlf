@@ -556,7 +556,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
            conTable = CF.conTable (CF.fromDeclarations declarations constructors [] []);
            erased = X.erase term;
            baseFields =
-             (:) "MLF-CODEGEN-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1"
+             (:) "MLF-CODEGEN-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1"
                ((:) runtimeAbi
                   ((:) (runtimeBool (ioType (Checked.typeOf checked)))
                      ((:) (constructorKey constructors)
@@ -606,7 +606,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
               (ScalarHint.collectCoreRepHints conTable normalized)
         } in
         runtimePack
-          ((:) "MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1"
+          ((:) "MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1"
              ((:) runtimeAbi
                 ((:) (runtimeBool executeIO)
                    ((:) (constructorKey constructors) ((:) (runtimePack (L.map runtimePack families))
@@ -707,7 +707,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
            conTable = CF.conTable (CF.fromDeclarations declarations constructors [] []);
            keyPair = entryRuntimeKeyWithConTable conTable (X.erase term);
            baseFields =
-             (:) "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1"
+             (:) "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1"
                ((:) runtimeAbi
                   ((:) (runtimeBool (ioType (Checked.typeOf checked)))
                      ((:) (constructorKey constructors)
@@ -724,16 +724,16 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   runtimeAbi :: String;
   runtimeAbi = "mlf_require_runtime_v10_abi";
   abiDeclaration :: String;
-  abiDeclaration = "declare void @" ++ runtimeAbi ++ "()";
+  abiDeclaration = "declare dso_local void @" ++ runtimeAbi ++ "()";
   abiCall :: String;
   abiCall = "  call void @" ++ runtimeAbi ++ "()";
   rootsDeclaration :: String;
-  rootsDeclaration = "declare void @mlf_register_roots(ptr, ptr)";
+  rootsDeclaration = "declare dso_local void @mlf_register_roots(ptr, ptr)";
   entryCode :: String -> Bool -> [] String;
   entryCode entry executeIO =
-    [abiDeclaration, "define ptr @mlf_entry() {", abiCall,
+    [abiDeclaration, "define dso_local ptr @mlf_entry() {", abiCall,
      "  %root = call ptr " ++ entry ++ "(ptr null, ptr null)", "  ret ptr %root", "}",
-     "define i32 @main(i32 %argc, ptr %argv) {",
+     "define dso_local i32 @main(i32 %argc, ptr %argv) {",
      "  call void @mlf_set_args(i32 %argc, ptr %argv)", "  %root = call ptr @mlf_entry()",
      "  %status = call i32 @mlf_run(ptr %root, i64 " ++ (if executeIO then "1" else "0") ++ ")",
      "  ret i32 %status", "}"]

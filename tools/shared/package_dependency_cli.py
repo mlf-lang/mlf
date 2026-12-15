@@ -24,7 +24,7 @@ def find_worker_defs(llvm_text, *, allow_result=False):
         private_head = r'private (?:ptr|\{ i64, ptr \}) (@mlf\.(?:worker|result)\.\d+)'
     else:
         private_head = r'private ptr (@mlf\.worker\.\d+)'
-    pattern = rf'^define (?:{private_head}|ptr ({PROMOTED_WORKER_SYM}))\([^\n]*\{{\n(.*?)^\}}'
+    pattern = rf'^define (?:{private_head}|(?:dso_local )?ptr ({PROMOTED_WORKER_SYM}))\([^\n]*\{{\n(.*?)^\}}'
     return [
         (m.group(1) or m.group(2), m.group(3))
         for m in re.finditer(pattern, llvm_text, re.MULTILINE | re.DOTALL)
@@ -36,7 +36,7 @@ def find_worker_def_body(llvm_text, target_symbol):
     if target_symbol.startswith('@mlf.worker.'):
         linkage = 'private '
     elif re.fullmatch(PROMOTED_WORKER_SYM, target_symbol):
-        linkage = ''
+        linkage = '(?:dso_local )?'
     else:
         return None
     m = re.search(rf'^define {linkage}ptr {re.escape(target_symbol)}\([^\n]*\{{\n(.*?)^\}}',
@@ -50,8 +50,8 @@ def check_worker_regex_controls():
     promoted = lambda n: f'@mlf_crate_{ident}_w_{n}'
     worker = lambda n: f'@mlf.worker.{n}'
 
-    def mk_fn(name, dst, private, must=True, inner_joinrec=False, local_joinrec=False):
-        linkage = 'private ' if private else ''
+    def mk_fn(name, dst, private, must=True, inner_joinrec=False, local_joinrec=False, dso_local=False):
+        linkage = 'private ' if private else ('dso_local ' if dso_local else '')
         if local_joinrec:
             body = (
                 'entry:\n'
@@ -83,7 +83,9 @@ def check_worker_regex_controls():
     for desc, ir, expected_count in (
         ('private workers', mk_fn(worker(0), worker(0), True) + mk_fn(worker(1), worker(1), True), 2),
         ('leaked public @mlf.worker.', mk_fn(worker(0), worker(0), False) + mk_fn(worker(1), worker(1), True), 1),
+        ('leaked dso_local @mlf.worker.', mk_fn(worker(0), worker(0), False, dso_local=True) + mk_fn(worker(1), worker(1), True), 1),
         ('promoted public @_w_', mk_fn(promoted(0), promoted(0), False) + mk_fn(promoted(1), promoted(1), False), 2),
+        ('promoted dso_local @_w_', mk_fn(promoted(0), promoted(0), False, dso_local=True) + mk_fn(promoted(1), promoted(1), False, dso_local=True), 2),
         ('hidden private @_w_', mk_fn(promoted(0), promoted(0), True) + mk_fn(promoted(1), promoted(1), False), 1),
         ('promoted .resume suffix ignored', mk_fn(promoted(0) + '.resume', promoted(0) + '.resume', False), 0),
     ):
@@ -92,13 +94,15 @@ def check_worker_regex_controls():
             raise ValueError(f'find_worker_defs control {desc!r}: expected {expected_count}, got {len(found)}')
 
     # 2) Paired linkage for trampoline body lookup (HOF export_inner_callees).
-    for desc, sym, private, should_find in (
-        ('private @mlf.worker.', worker(0), True, True),
-        ('leaked public @mlf.worker.', worker(0), False, False),
-        ('public promoted @_w_', promoted(0), False, True),
-        ('hidden private @_w_', promoted(0), True, False),
+    for desc, sym, private, dso_local, should_find in (
+        ('private @mlf.worker.', worker(0), True, False, True),
+        ('leaked public @mlf.worker.', worker(0), False, False, False),
+        ('leaked dso_local @mlf.worker.', worker(0), False, True, False),
+        ('public promoted @_w_', promoted(0), False, False, True),
+        ('dso_local promoted @_w_', promoted(0), False, True, True),
+        ('hidden private @_w_', promoted(0), True, False, False),
     ):
-        ir = mk_fn(sym, worker(2), private)
+        ir = mk_fn(sym, worker(2), private, dso_local=dso_local)
         found = find_worker_def_body(ir, sym) is not None
         if found != should_find:
             raise ValueError(f'find_worker_def_body control {desc!r}: expected {should_find}, got {found}')
@@ -658,7 +662,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
     defs = {
         (m.group(1) or m.group(2)): m.group(3)
         for m in re.finditer(
-            rf'^define (?:[^\n]*?(@mlf\.[a-z]+\.\d+)|ptr ({PROMOTED_WORKER_SYM}))\([^\n]*\{{\n(.*?)^\}}',
+            rf'^define (?:[^\n]*?(@mlf\.[a-z]+\.\d+)|(?:dso_local )?ptr ({PROMOTED_WORKER_SYM}))\([^\n]*\{{\n(.*?)^\}}',
             llvm_text, re.MULTILINE | re.DOTALL)
     }
     layouts = {
@@ -2397,7 +2401,7 @@ def check_direct_workers(runner, compiler, manager, root, clang, runner_path):
         raise ValueError(f'dw-mid direct_imports missing strict_order [1] for strictSecond: {di_by_slot}')
     if di_by_slot.get(sr['slot'], {}).get('strict_order') != [1, 0]:
         raise ValueError(f'dw-mid direct_imports missing strict_order [1, 0] for strictOrderRev: {di_by_slot}')
-    if f'declare ptr @{lib_prefix}_w_{ss["slot"]}(ptr, ptr)' not in mid_ll:
+    if f'declare dso_local ptr @{lib_prefix}_w_{ss["slot"]}(ptr, ptr)' not in mid_ll:
         raise ValueError('dw-mid did not declare called direct worker strictSecond')
     if f'call ptr @{lib_prefix}_w_{ss["slot"]}(' not in mid_ll:
         raise ValueError('dw-mid did not directly call strictSecond')
@@ -2832,7 +2836,7 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, r
     cons_slots = {e['key']: e['slot'] for e in cons_contract['exports']}
     def export_inner_callees(token):
         slot = cons_slots[next(k for k in cons_slots if token in k)]
-        m = re.search(rf'^define ptr @mlf_crate_{cons_id}_w_{slot}\([^\n]*\{{\n(.*?)^\}}',
+        m = re.search(rf'^define (?:dso_local )?ptr @mlf_crate_{cons_id}_w_{slot}\([^\n]*\{{\n(.*?)^\}}',
                       cons_ll, re.MULTILINE | re.DOTALL)
         if not m:
             raise ValueError(f'hof-cons missing direct export for {token}')
