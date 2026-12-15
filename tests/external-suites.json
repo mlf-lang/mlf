@@ -425,6 +425,16 @@
     "prefix": "python-c3-delayed-index-private-owner-headers/",
     "exact": true
   },
+  "python-context-objects": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/performance/source-key-builtins/test_context_controls.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-context-objects/",
+    "exact": true
+  },
   "python-crate-query-graph-verify": {
     "command": [
       "python3",
