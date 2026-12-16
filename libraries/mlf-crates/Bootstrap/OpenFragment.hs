@@ -44,7 +44,6 @@ module Bootstrap.OpenFragment
     makeCheckedPackage,
     readPackage,
     readPackageProfiled,
-    readPackageWithLegacyMetadata,
     packageFragments,
     packageBytes,
     packageHash,
@@ -1590,20 +1589,17 @@ validateReferencesMemo previous encode available references remaining checked =
 -- Both selected readers authenticate the complete original byte snapshot.
 readPackage = readPackageProfiled Nothing
 
-readPackageProfiled profile bytes expected compiler metadata =
-  readPackageWithLegacyMetadata profile bytes expected compiler metadata Nothing
-
-readPackageWithLegacyMetadata profile bytes expected compiler metadata legacyMetadata allBindings allDeclarations =
+readPackageProfiled profile bytes expected compiler metadata allBindings allDeclarations =
   Host.phaseIO
     profile
     "validate_ms"
     ( do
         schema <- packageSchema bytes
         if schema == 8 || schema == 9 || schema == 10 || schema == 11
-          then readPackage8Profiled schema profile bytes expected compiler metadata legacyMetadata allBindings allDeclarations
+          then readPackage8Profiled schema profile bytes expected compiler metadata allBindings allDeclarations
           else
             if schema == 7
-              then readPackage7Profiled profile bytes expected compiler metadata legacyMetadata allBindings allDeclarations
+              then readPackage7Profiled profile bytes expected compiler metadata allBindings allDeclarations
               else ioReturn (Left "unsupported open crate schema; rebuild object")
     )
 
@@ -1612,7 +1608,7 @@ readPackageWithLegacyMetadata profile bytes expected compiler metadata legacyMet
 -- schema still requires an exact match before admitting fragment references.
 data AssociatedHeader = AssociatedHeader W.Graph String Int Int Int [Int]
 
-readAssociatedHeader schema compiler metadata legacyMetadata decoded = case do
+readAssociatedHeader schema compiler metadata decoded = do
   graph <- decoded
   (header, entries) <- case W.graphRoots graph of
     first : rest ->
@@ -1632,22 +1628,9 @@ readAssociatedHeader schema compiler metadata legacyMetadata decoded = case do
         )
         "open crate checker/compiler version mismatch; rebuild object"
       association <- textAt graph m
+      ensure (eqString association metadata) "open crate interface mismatch; rebuild object"
       Right (AssociatedHeader graph association b d k entries)
-    _ -> Left "invalid open crate header" of
-  Left message -> ioReturn (Left message)
-  Right header@(AssociatedHeader _ association _ _ _ _) ->
-    if eqString association metadata
-      then ioReturn (Right header)
-      else case legacyMetadata of
-        Nothing -> ioReturn (Left "open crate interface mismatch")
-        Just legacy -> do
-          expected <- legacy
-          ioReturn
-            ( do
-                previous <- expected
-                ensure (eqString association previous) "open crate interface mismatch"
-                Right header
-            )
+    _ -> Left "invalid open crate header"
 
 data PackageHeader8
   = PackageHeader8
@@ -1659,7 +1642,7 @@ data PackageHeader8
       Int
       (Maybe (IntMap Structure.TermPattern))
 
-readPackage8Profiled schema profile bytes expected compiler metadata legacyMetadata allBindings allDeclarations = do
+readPackage8Profiled schema profile bytes expected compiler metadata allBindings allDeclarations = do
   auditSetting <- getEnv "MLF_QUERY_SEMANTIC_AUDIT"
   digest <- byteArrayDigest bytes
   if not (eqString digest expected)
@@ -1675,9 +1658,8 @@ readPackage8Profiled schema profile bytes expected compiler metadata legacyMetad
               schema
               bytes
           )
-      header <- readAssociatedHeader schema compiler metadata legacyMetadata decoded
       case do
-        AssociatedHeader graph metadata b d k entries <- header
+        AssociatedHeader graph metadata b d k entries <- readAssociatedHeader schema compiler metadata decoded
         countNode <- W.lookupGraphNode graph k
         savedCount <- case countNode of
           W.GInt count -> Right count
@@ -2069,16 +2051,15 @@ makePackageWith spines compiler metadata fragments = do
 
 -- Only an acquired immutable object snapshot, its paired interface checksum,
 -- and checked dependency metadata can restore final receipts. No AST enters.
-readPackage7Profiled profile bytes expected compiler metadata legacyMetadata allBindings allDeclarations = do
+readPackage7Profiled profile bytes expected compiler metadata allBindings allDeclarations = do
   auditSetting <- getEnv "MLF_QUERY_SEMANTIC_AUDIT"
   digest <- byteArrayDigest bytes
   if not (eqString digest expected)
     then ioReturn (Left "open crate SHA mismatch")
     else do
       decoded <- Host.phaseIO profile "wire_decode_ms" (W.decodeGraph W.defaultLimits 7 bytes)
-      header <- readAssociatedHeader 7 compiler metadata legacyMetadata decoded
       case do
-        AssociatedHeader graph metadata b d fs _ <- header
+        AssociatedHeader graph metadata b d fs _ <- readAssociatedHeader 7 compiler metadata decoded
         bindingRefs <- referenceList graph b
         declarations <- referenceList graph d
         entries <- nodeList graph fs
