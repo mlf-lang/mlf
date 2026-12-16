@@ -108,10 +108,13 @@ def main():
     ghc, cc = shutil.which(a.ghc), shutil.which(a.cc)
     if not ghc or not cc:
         raise ValueError('GHC and C compiler must be installed')
-    run([tool / 'build.py', '--job', job, '--ghc', ghc, '--cc', cc, '--ghc-jobs', a.ghc_jobs, '--generate-only'])
+    handoff = a.standard_library and a.native_config and sys.platform == 'linux'
+    run([tool / 'build.py', '--job', job, '--ghc', ghc, '--cc', cc, '--ghc-jobs', a.ghc_jobs, '--generate-only',
+         *(['--share-native-modules'] if handoff else [])])
     run([tool / 'regenerate.py', '--job', job])
     if a.native_config:
-        run([owned / 'tools/shared/native_install.py', '--job', job, '--config', a.native_config.resolve()])
+        run([owned / 'tools/shared/native_install.py', '--job', job, '--config', a.native_config.resolve(),
+             *(['--share-native-modules', ghc, cc] if handoff else [])])
     compiler = job if a.compiler_at_root else job / 'compiler'
     if a.compiler_at_root:
         # Preserve the original staging receipt before the normal builder writes

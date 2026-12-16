@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import time
@@ -71,7 +72,10 @@ def commands(root, job, request, generation, fresh):
     for flag in ['-odir', '-hidir']:
         command[command.index(flag) + 1] = str(work / 'objects')
     command[command.index('-o') + 1] = str(work / 'generate-native')
-    command.insert(1, '-fforce-recomp')
+    # Only the first producer can consult the current Generate.hs module pairs.
+    # Both independent rebuilds are still cold, even with valid candidates.
+    if fresh or 'native_module_seed' not in generation:
+        command.insert(1, '-fforce-recomp')
     result['producer'] = command
     result['generate'] = [str(work / 'generate-native'), str(native), str(native / 'metadata.json')]
     return result
@@ -210,7 +214,7 @@ def runtime_contract(manifest):
               'export_abi', 'providers', 'runtime', 'objects', 'clang', 'link_args', 'link_inputs', 'source_roots']
     return {field: manifest[field] for field in fields}
 
-def install(job, config):
+def install(job, config, module_tools=None):
     started = time.monotonic()
     root, native = job / 'sources', job / 'native'
     require(sha(root / DATA) == EMPTY_SHA256, 'producer source must have exact disabled native registry')
@@ -233,6 +237,7 @@ def install(job, config):
     dump(native / 'request.json', request)
     (native / 'target.ll').write_bytes(target.stdout)
     generation = read(job / 'build/receipt.json')
+    require(('native_module_seed' in generation) == bool(module_tools), 'module handoff scope changed')
     receipt = {'format': 'MLF-NATIVE-INSTALL-2', 'complete': False,
                'measurement_scope': 'installation only; concurrency not controlled; not a user-program benchmark',
                'request_sha256': sha(native / 'request.json'), 'source_inputs': producer_closure(root),
@@ -255,7 +260,19 @@ def install(job, config):
     try:
         for fresh in [False, True]:
             prefix = 'fresh' if fresh else 'first';work = native / prefix;(work / 'objects').mkdir(parents=True)
-            for label, argv in commands(root, job, request, generation, fresh).items(): run(prefix + '-' + label, argv)
+            if not fresh and 'native_module_seed' in generation:
+                before = time.monotonic()
+                handoff = runpy.run_path(str(root / 'tools/shared/generator_modules.py'))
+                receipt['module_seed_sha256'] = handoff['seed'](job, generation, work / 'objects', *module_tools)
+                receipt['module_seed_seconds'] = time.monotonic() - before
+            for label, argv in commands(root, job, request, generation, fresh).items():
+                run(prefix + '-' + label, argv)
+                if not fresh and label == 'producer' and module_tools:
+                    before = time.monotonic()
+                    expected = generation['native_module_seed']['toolchain_sha256']
+                    require(handoff['identity'](root, *(p.resolve(strict=True) for p in module_tools)) == expected,
+                            'toolchain changed during generator compilation')
+                    receipt['module_seed_seconds'] += time.monotonic() - before
             metadata = read(native / 'metadata.json')
             for label, argv in native_commands(native, request, metadata).items(): run(prefix + '-' + label, argv)
             import shlex
@@ -293,6 +310,25 @@ def install(job, config):
         receipt['installation_wall_seconds'] = time.monotonic() - started
         save()
     verify(root)
+    if 'module_seed_sha256' in receipt:
+        # This is a same-run observation, not an end-to-end speedup.
+        def compiled(prefix):
+            streams = [(native / (prefix + '-producer.' + suffix)).read_text(errors='replace')
+                       for suffix in ('stdout', 'stderr')]
+            return set(re.findall(r'Compiling\s+([\w.]+)\s+\(', '\n'.join(streams)))
+
+        initial, cold = compiled('first'), compiled('fresh')
+        candidates = set(generation['native_module_seed']['modules'])
+        print(json.dumps({'generator_handoff': {
+            'candidate_count': len(candidates),
+            'observed_first_compilations': sorted(initial),
+            'observed_fresh_compilations': sorted(cold),
+            'observed_cold_only_candidates': sorted((cold - initial) & candidates),
+            'capture_seconds': generation['native_module_capture_seconds'],
+            'validation_and_copy_seconds': receipt['module_seed_seconds'],
+            'producer_seconds': {r['label']: r['wall_seconds'] for r in receipt['commands']
+                                 if r['label'] in ('first-producer', 'fresh-producer')},
+            'byte_comparisons': len(receipt['comparisons'])}}, sort_keys=True))
 
 def verify(root):
     root = Path(root).resolve();data = root / DATA
@@ -305,10 +341,20 @@ def verify(root):
     require(receipt['helper_sha256'] == sha(root / 'tools/shared/native_install.py'), 'installer source changed')
     require(receipt['request_sha256'] == sha(native / 'request.json'), 'request changed')
     require(receipt['source_inputs'] == producer_closure(root), 'producer source closure changed')
+    generation = read(job / 'build/receipt.json')
+    if 'native_module_seed' in generation:
+        seed = generation['native_module_seed']
+        require(seed['modules'] and re.fullmatch('[0-9a-f]{64}', seed['toolchain_sha256']),
+                'incomplete module handoff')
+        require(receipt.get('module_seed_sha256') ==
+                hashlib.sha256(json.dumps(seed, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
+                'generator module handoff differs')
+    else:
+        require('module_seed_sha256' not in receipt, 'unexpected generator module handoff')
     expected = {}
     for fresh in [False, True]:
         prefix = 'fresh' if fresh else 'first'
-        expected.update({prefix + '-' + key: value for key,value in commands(root, job, request, read(job / 'build/receipt.json'), fresh).items()})
+        expected.update({prefix + '-' + key: value for key,value in commands(root, job, request, generation, fresh).items()})
         expected.update({prefix + '-' + key: value for key,value in native_commands(native, request, read(native / 'metadata.json')).items()})
         producer = receipt[prefix + '_producer']
         require(producer['path'] == str(native / prefix / 'generate-native') and sha(producer['path']) == producer['sha256'], 'producer executable changed')
@@ -345,6 +391,8 @@ def verify(root):
             'helper_sha256':sha(root / 'tools/shared/native_install.py')}
 
 if __name__ == '__main__':
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--job',type=Path);p.add_argument('--config',type=Path);p.add_argument('--verify',type=Path);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--job',type=Path);p.add_argument('--config',type=Path);p.add_argument('--verify',type=Path)
+    p.add_argument('--share-native-modules', nargs=2, type=Path, metavar=('GHC', 'CC'))
+    a=p.parse_args()
     if a.verify: print(json.dumps(verify(a.verify)))
-    else: install(a.job.resolve(strict=True),a.config.resolve(strict=True))
+    else: install(a.job.resolve(strict=True), a.config.resolve(strict=True), a.share_native_modules)
