@@ -69,6 +69,53 @@ class TimingTest(unittest.TestCase):
         self.assertIsNone(r["jobs"][4]["active_seconds"])
         self.assertIsNone(self.invoke()["gate"])
 
+
+    def test_timeline_anchors_steps_and_gate_to_creation(self):
+        self.run_info.update(created_at="2026-12-06T23:59:59Z")
+        def step(number, name, start, end, outcome="success"):
+            return dict(number=number, name=name, status="completed", conclusion=outcome,
+                        started_at=T + start + "Z", completed_at=T + end + "Z")
+
+        self.jobs[0]["steps"] = [step(1, "compile", "04", "06")]
+        self.jobs[1]["steps"] = [step(1, "compile", "03", "05"), step(2, "unused", "09", "08", "skipped")]
+        self.jobs[2]["steps"] = [step(1, "gate", "16", "17")]
+        # Job 4 finishes later but is not a predecessor. Job 5 is skipped.
+        args = ["--gate", "3", "--needs", "5", "2", "1"]
+        self.assertNotIn("timeline", self.invoke(*args))
+        report = self.invoke("--timeline", *args)
+        timeline = report["timeline"]
+        self.assertEqual(timeline["last_active_predecessor_ids"], [2, 1])
+        self.assertEqual(timeline["last_two_active_finish_gap_seconds"], 2)
+        self.assertEqual(report["gate"]["last_predecessor_end_to_gate_start_seconds"], 6)
+        self.assertEqual(timeline["creation_to_gate_completion_seconds"], 19)
+        self.assertEqual(timeline["jobs_without_steps"], [])
+        self.assertEqual([(s["job_id"], s["start_offset_seconds"], s["duration_seconds"])
+                          for s in timeline["steps"]], [(2, 4, 2), (1, 5, 2), (3, 17, 1)])
+        self.assertEqual(self.summarize([report])["report_count"], 1)
+        self.jobs[0]["steps"] *= 2
+        self.assertIn("duplicate step", self.invoke("--timeline", *args, error=True))
+
+    def test_timeline_unknowns_ties_and_reruns(self):
+        self.assertIn("gate ID", self.invoke("--timeline", error=True))
+        args = ["--timeline", "--gate", "3", "--needs", "1", "2", "5"]
+        self.jobs[0]["completed_at"] = self.jobs[1]["completed_at"]
+        self.run_info.update(created_at=T + "00Z", run_attempt=2)
+        for j in self.jobs:
+            j.update(run_attempt=2)
+        t = self.invoke(*args)["timeline"]
+        self.assertEqual(t["last_active_predecessor_ids"], [2, 1])
+        self.assertEqual(t["last_two_active_finish_gap_seconds"], 0)
+        self.assertEqual(t["jobs_without_steps"], [1, 2, 3])
+        self.assertIsNone(t["creation_to_gate_completion_seconds"])
+        self.assertIsNone(t["created_at"])
+        self.jobs[0].update(runner_id=None)
+        self.assertIsNone(self.invoke(*args)["timeline"]["last_active_predecessor_ids"])
+        self.jobs[0].update(runner_id=1, status="in_progress", conclusion=None)
+        self.assertIsNone(self.invoke(*args)["timeline"]["last_two_active_finish_gap_seconds"])
+        one = self.invoke("--timeline", "--gate", "3", "--needs", "2")["timeline"]
+        self.assertEqual(one["last_active_predecessor_ids"], [2])
+        self.assertIsNone(one["last_two_active_finish_gap_seconds"])
+
     def test_inventory_independent_of_ids_order_but_not_selection(self):
         old = self.invoke()["job_selection_sha256"]
         self.jobs[0]["id"] = 20
