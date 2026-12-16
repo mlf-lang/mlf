@@ -297,7 +297,7 @@ formal-seed formal-legacy shared-ghc-public-pair shared-native-public-pair
 formal-schema7 formal-closed query-index-pure query-index-publication
 formal-corrupt-3 formal-corrupt-4
  distribution-pack-binary distribution-format2-roundtrip distribution-format2-roundtrip-formal
- distribution-format1-compatibility distribution-format1-compatibility-formal
+ distribution-retired-text-envelope distribution-retired-envelope-current-payload
  distribution-repack-legacy distribution-format2-old-pair distribution-format2-old-pair-formal
  distribution-wrong-version distribution-missing-crate distribution-duplicate-crate
  distribution-extra-crate distribution-escaping-key distribution-unknown-envelope-field

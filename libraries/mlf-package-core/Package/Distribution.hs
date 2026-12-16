@@ -134,9 +134,8 @@ unpack asset destination expected =
   do
     envelope <- J.read asset
     J.fields envelope (O.words "format manifest crates") "checked release asset"
-    let legacy = J.equal (J.get "format" envelope) (J.num 1)
     O.require
-      (legacy || J.equal (J.get "format" envelope) (J.num 2))
+      (J.equal (J.get "format" envelope) (J.num 2))
       "unsupported checked release asset format"
     manifestText <- R.fieldText "manifest" envelope
     manifest <- R.checked (J.parse manifestText)
@@ -150,16 +149,11 @@ unpack asset destination expected =
           do
             J.fields
               entry
-              ( O.words
-                  ( if legacy
-                      then "key metadata object"
-                      else "key metadata_base64 object_base64"
-                  )
-              )
+              (O.words "key metadata_base64 object_base64")
               "release asset crate"
             key <- R.fieldText "key" entry
-            R.fieldText (if legacy then "metadata" else "metadata_base64") entry
-            R.fieldText (if legacy then "object" else "object_base64") entry
+            R.fieldText "metadata_base64" entry
+            R.fieldText "object_base64" entry
             O.require (R.validKey key) "invalid release asset crate key"
       )
       crates
@@ -183,22 +177,16 @@ unpack asset destination expected =
           do
             let prefix = R.bundlePrefix destination (R.rowKey entry)
             O.mkdir (O.parent prefix)
-            if legacy
-              then do
-                -- Format1 carries original text bytes authenticated by its manifest.
-                writeFile (prefix ++ ".mlfci") (J.getText "metadata" "" entry)
-                writeFile (prefix ++ ".mlfco") (J.getText "object" "" entry)
-              else do
-                metadata <-
-                  Storage.writeBase64
-                    (prefix ++ ".mlfci")
-                    (J.getText "metadata_base64" "" entry)
-                R.checked metadata
-                object <-
-                  Storage.writeBase64
-                    (prefix ++ ".mlfco")
-                    (J.getText "object_base64" "" entry)
-                R.checked object
+            metadata <-
+              Storage.writeBase64
+                (prefix ++ ".mlfci")
+                (J.getText "metadata_base64" "" entry)
+            R.checked metadata
+            object <-
+              Storage.writeBase64
+                (prefix ++ ".mlfco")
+                (J.getText "object_base64" "" entry)
+            R.checked object
       )
       crates
     R.readPinnedManifest destination expected
@@ -242,7 +230,10 @@ validCachedPath path =
          )
   )
 
-validBundle destination expected =
+-- Bind extracted files to the checked current asset as well as the release.
+-- Re-extract a retained, digest-checked current asset once if the receipt is
+-- stale, without downloading it or touching language/compilation caches.
+validBundle destination assetDigest expected =
   do
     present <- fileExists (destination ++ "/files.json")
     if S.not present
@@ -255,7 +246,8 @@ validBundle destination expected =
             case receipt of
               J.Object _ ->
                 if S.not
-                  ( J.equal (J.get "format" receipt) (J.num 1)
+                  ( J.equal (J.get "format" receipt) (J.num 2)
+                      && J.equal (J.get "asset_sha256" receipt) (J.str assetDigest)
                       && J.equal (J.get "manifest_sha256" receipt) (J.str expected)
                   )
                   then ioReturn False
@@ -285,7 +277,7 @@ validBundle destination expected =
                     _ -> ioReturn False
               _ -> ioReturn False
 
-saveBundleReceipt destination manifest expected =
+saveBundleReceipt destination manifest assetDigest expected =
   do
     let paths =
           "bundle/release.json"
@@ -306,7 +298,11 @@ saveBundleReceipt destination manifest expected =
     J.write
       (destination ++ "/files.json")
       ( J.Object
-          [("format", J.num 1), ("manifest_sha256", J.str expected), ("files", J.Object hashes)]
+          [ ("format", J.num 2),
+            ("asset_sha256", J.str assetDigest),
+            ("manifest_sha256", J.str expected),
+            ("files", J.Object hashes)
+          ]
       )
 
 fetch :: J.Json -> J.Json -> IO String
@@ -324,7 +320,7 @@ fetch options dependency =
     let asset = (destination ++ "/package.mlfr")
     lock <- acquireFileLock (cache ++ ("/.locks/download-" ++ digest))
     retained <- validAsset asset digest
-    complete <- if retained then validBundle destination expected else ioReturn False
+    complete <- if retained then validBundle destination digest expected else ioReturn False
     if complete
       then do
         R.readPinnedManifest (destination ++ "/bundle") expected
@@ -350,7 +346,7 @@ fetch options dependency =
         manifest <- unpack downloaded (work ++ "/bundle") expected
         verifiedAfter <- validAsset downloaded digest
         O.require verifiedAfter "GitHub release asset changed during extraction"
-        saveBundleReceipt work manifest expected
+        saveBundleReceipt work manifest digest expected
         O.remove destination
         O.move work destination
     releaseFileLock lock
