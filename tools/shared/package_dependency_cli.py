@@ -7,6 +7,8 @@ import shutil
 import zlib
 from pathlib import Path
 
+from artifact_binary_reference import read_document
+from artifact_binary_typed import pack, text, value_node
 from test_direct import dependency_diagnostics, sha
 from source_root_cli import UNIFIED_SOURCE
 
@@ -667,16 +669,46 @@ def check_pinned_link(runner, compiler, dep, package, linked, expected):
     emit('pinned-checked-fallback', 'ir')
 
 
+# Fixed schema-3/8 pairs. Keep the deliberately colliding binders, not
+# the retired group spelling: these inputs must reach LLVM emission.
 _ALPHA_WRAPPER_FIXTURES = {
-    ('distinct', 'mlfci'): 'eNrz9XFz8vTj5WJkgABmIA4A4gdAzAZlhwOxEBAvB2ILIFYBYpD6+1CaFapPvXLGR57E0pTMEqvijMSU/HLGNGbPvBLGPAaHVENzSwNDYxNjI1OjpFSjpBQD4zQLAwNLo5SklBRjI+MkyyTDZNNU8zTjlKRUgxSjNItkExPjNMOkFGNz09SUtEcMDIvTBCUeijI6iQkIHNVVKDjByMTmuZvxABNTE5B3g5Hp7FnZBAEnDkUd+QcMQKpFYFIUP5MgAFu9MIA=',
-    ('distinct', 'mlfco'): 'eNo9kU9LlFEUxt95p8mXctrkQtxopDQGb3P/33NfWkyJpuDoJPYBzv2HUk0yGm2C0JYSJLRwmdSiZX2DKRdtauMuImjXR2gXXTE68OO5cO59zsM93eWF20srzQu17KyKRC8xk2fZ6L/zIDWnk35KiknbidTOruZnej5xLtHZero30V1eKFd78yvl3Nqt9fmStd1GcPfDoKSdQDxDxYOnSiDqSINAEBZkNCYSo4OMISrQzlGhiFVMcxq91cEhUOb5nBKV4wx9MDyCYJwywaP0XjqwSCShVqI5tfbgAg1eSKmZTobRh2AFk6hqsaOjFMCVp5higEHFCNNSaCMxWqYcBBUs15EBSnSGoInSOOsg3YjOYa3fiUFEJoyNnpNgVZoJ0lvCPIFTB6E1BUe9NJDeE9A+xfXc0aiUYUbz61RV/z/qztrqvV5JKavwsd/cqbY30D96oipaRVr1LwvOGAihZKkApDBGk8YWDvBhfam/k7dm947gJM/ruHmxGP9cyxuDtJTjS+PZ7svW/rU/V96PTh0+KzoH1f7w7YOxqa/Tr9cnm4uvGh8n88MPd4fPj7u174v5xK8bMz9n203/4/fJcHt3pLj57aA+8uJN6+hd9qX4CzSMj5c=',
-    ('alias', 'mlfci'): 'eNrz9XFz8vTj5WJkgABmIA4A4gdAzAZlhwOxEBAvB2ILIFYBYpD6+1CaFaovydrRniexNCWzxKo4IzElv5wxjdkzr4Qxj8HBNC0l0cA8JdEo1Sw1xTzZwMQwzdAgxdDcBEgamxsYG6UZm1sYmZuYGxsmJ6UkGScnWaSkGRgYAnkWFkamxo8YGBanCUo8FGV0EhMQOKqrUHCCkYnNczfjASamJiDvBiPT2bOyCQJOHIo68g8YgFSLwKQofiZBAKQxLqg=',
-    ('alias', 'mlfco'): 'eNo9kbtrVEEUxu+968rmoTYKixY+grgJXDLPMzO32jUmIeS1xgjp5MyLBJM1rKu2amOhheQ/EMTaSrAQAgqChaDYKyjabmklToh44Mc3cGa+8zFneWnu8sLKsdE8O6xGopu4WGTZ+L/zIDUnkr5LeiPpdCK1s4niUI8mjiSu7v1+cXp5aa5c7c6ulDNrnfXZkk27zeBuhn5J24F4hsCDpyAQVaRBoBZWy2hMJEYFGUMErZyjAogFpjiN3qrgUFPm+QyIynGGPhgetWCcMsGj9F46bZFIQq1Ec2DttQs0eCGlYioZRh+CFUwi5LGtohSag6eYYmiDwAhTUigjMVoGTgcIlqvINEp0hqCJ0jjrdLoRncO8145BRCaMjZ6TYCHN1NJbwjzRBw5CKaod9dLo9J5o5VNczx2NAIYZxacoVP8/an5t9Xq3pJRVeMdvDarbm+hv3YOKVpFWvVNUaIDkwUhJJTeaGFBQ38U+7tQWeoOiNfnwmf5cFDXcGms03+dFvZ/W8vZ4M3vwtPX40p/zL8d/ni3Gnn+8cG7yTP0KH2l9ma99Wu8MH+2H7ZPDb7vX7sNe+9XrxZHBh8Va89cbMdz4mhcn7v7Y73xvjTannjT+AowUj7Q=',
-    ('dict-distinct', 'mlfci'): 'eNrz9XFz8vTj5WJkgABmIA4AYlagAAeUnQXEkkC8C4i9gFgXiEHqWRghNCtUn848hu88iaUpmSVWxRmJKfnlnC6ZySXxIanFJRyuZZkpqXnJqYxpzJ55JYx5DA4WRmZpJhbGackWSYlGluZJpsYmySZGpgZJKckGZsmmZhaWlqnGBsmmhgbGloaJpsnJySnGyQZGFkbmpiZmSSbmjxgYFp8TkHjYwLDpWAPH0waGx2mCAo7nlBYc0mbK1FVomBHrcGAtM8uty3XMDawsF2IcDpxlZsmYa31AoUXAKcLuAGOLwCHOhwc03rJKAACFWEIo',
-    ('dict-distinct', 'mlfco'): 'eNo9kLtrVEEUxu/eJLIxZhFUCBISRQKrsGTOmdeZW63GJIh5rCEWgiDzJIsYJQ+1EaMgYiMKChYWsbQU6xSiYGGhiPaikMIq/gPiSMSBH9/hzOF838zszNSpM3ODe2vF7qlnOpnbZVE0/tXv8mUz68Hc62bFTC6LW+Wu7sn0Zr7++rl9eHZmqjXfmZxrTSycXJxs4bhfiv5yXGlBO7KAVvEYQAlrdYIoLAlHMhmTmNFRppgUae9BKOYUag4pOB29JcDAJ5SoiHuUTHknLaTERdJGhQQmWgBptRRKGQdARjmHxLOH04oJwylZz4SopXaQyqkUeI4DmEIyHgl5sEo757xXUjjBUEhNjmIgZawDK7MfS0YQZ7XldooioTAub2HRKZPfIYNjGBg5VF5oDeQhSEPeMEY6JBKBe0g5HRrN+093/dqlxbi61ibPmQx5MGKe8oJY5BJRO291thZkfZJAaOTfPmDMAV1AsBpF0IAnQFX//3x6Yf58pwWAlV0P3bVqdcmGqzdUBVWCavkQMsUQiJNqgWQgOJLBvmt2xV6pT17vhrjsY9k8fvcFfS7LHtsdqA+9r5V93x8M1JsfarV95dvGUHHnkXj4cmT/5nCxc3+Db3z7fbRz4XW9eaCh+8Lo4MVne96Mls9fnSvGxsd2Zo/139zcerJBW+LTvR9ne75MjRxpr083htuPxdPt3o/9fwCIvqhx',
-    ('dict-alias', 'mlfci'): 'eNrz9XFz8vTj5WJkgABmIA4AYlagAAeUnQXEkkC8C4i9gFgXiEHqWRghNCtUn/mlXTk8iaUpmSVWxRmJKfnlnC6ZySXxIanFJRyuZZkpqXnJqYxpzJ55JYx5DA7mJslmBhamRpZJZqZppsnJhiapBklGKYnGiakGJkbG5qlmiYnGKYbmSUYWKUamKUZJpqbGhkaGloZmhgYpxolJjxgYFp8TkHjYwLDpWAPH0waGx2mCAo7nlBYc0mbK1FVomBHrcGAtM8uty3XMDawsF2IcDpxlZsmYa31AoUXAKcLuAGOLwCHOhwc03rJKAADp0kLP',
-    ('dict-alias', 'mlfco'): 'eNo9kLtrVEEUxu+9a8yuMSGoRRCxUozisnPOvG+1MW6imN0sIdYyT3d9rEsSH4jgAyFY+Crsk8LC/8BSTCFqF1EstPEvSGnpSMSBH9/hzOF830x7Ye7M+c74vjzbPdVEN3GvyLKJf/X7dHki6YHU6yXFRCqzu8Wu7k3sSWwOK1cOtxfm6ovdVqc+uzSz3Kpjw/WCuxpW6tAMxKMRNHgQzBgZITCjmFU8ah2JloHHEIWSzgETxAqUFKK3MjijAD2dFaxU1CEnwlluIEbKotTCR9DBAHAjORNCWwClhbWoaPKwUhCmqYrGEcby2PRcWBE9TXEAo4/aoULqjZDWWucEZ5YRZFwqq4JXQhsLhic/EjVTlOSDZgwsItM2bSHBCp3ewb0l6ImyKByTEpQDz7VymhAlfVTMUwcxpUMtae1s361dWg6ra03lKOE+DQZMU44pEihHlNYZmayZMi5yUKj53z5gSAGtRzASmZeAp0CU//98fmnxYrcOgKW56ftr5WrP+Bu3RQllhHJwkCKligou61JTmiByZGhWzPVq61bfh4ELxfTJR5tquygqpj9WnfqQFyO/noxVpz/n+f5ia2Iqe/iCPXtzdHLjSLaz/oC+vV9VX08Xnx5vtfPv85Vvr2Z21t/Fa4eaHy/U7nw5V/y83Dg+2WmMDzd+b2evn45Wuz9eVka7x9pe589rfwCIL6b3',
+    ('distinct', 'mlfci'): 'eNrz9XFz8vTj5WJkgABmIA4A4gdAzAZlhwOxEBAvB2ILIFYBYpD6+1CaFarvgsv7PzyJpSmZJVbFGYkp+eWMacyeeSWMeQwOxgaGZqmJKSZGlmYmacamRmmplpaWRhZpBslpacaJSRZmKQaJZmnJSYlpSWmGaSbmFslpBhYGSSZJKRYmaRYGaY8YGBanCUo8FGV0EhMQOKqrUHCCkYnNczfjASamJiDvBiPT2bOyCQJOHIo68g8YgFSLwKQofiZBAA96Mdo=',
+    ('distinct', 'mlfco'): 'eNo9kU1LlFEUx595psmhnFrYQtxoYDQunua+33MfWoyJpuDoKPYBzn1DqaYYDZcxuZQgoYXLpBator7BhIs2tchdRNCuj9AuvGJ44cf/wLn3f15uZ3nh3tJK40olOz/1RDch8iwb/R8PUnI66fekmLSVSOmM5ed6OXEpcX32w95EZ3mhWO3OrxRz67Mb8wVruc3gHoZ+QduBeIaKB0+VQNSRBoEgLMhoTCRGBxlDVKCdo0IRq5jmNHqrg0OgzPM5JUrHGfpgeATBOGWCR+m9dGCRSEKtRHNm7cEFGryQUjOdDKMPwQomUVViW0cpgCtPMbUBBhUjTEuhjcRomXIQVLBcRwYo0RmCJkrjrIN0IzqHlV47BhGZMDZ6ToJVqSZIbwnzBM4chNYUHPXSQHpPQPvUrueORqUMM5obqsqLRd1fX33QLdIwJT7zWzvl9ib6J7uMlFDyso+7tIwXUW9McMZACCULBSCFMZrUnmIfH1eXejt5c+bFEZzkeRW3rtbHv1TyWj/90fG18Wzwqrl/+9/Nj6NTh8/r7YNyf/ju0Y2pb9NvNiYbi69rnyfzw09rw73jTuXnYj7x586t3zOthv/192S4PRip3/1xUB15+bZ59D77Wj8FvbuUNQ==',
+    ('alias', 'mlfci'): 'eNrz9XFz8vTj5WJkgABmIA4A4gdAzAZlhwOxEBAvB2ILIFYBYpD6+1CaFaov0yTpEE9iaUpmiVVxRmJKfjljGrNnXgljHoODRaqFgZmRuWlKWqqFZZKhhaWlsbGFkbllYnJimoGpuWVKWqJBYkqqiaGxqbmBSbKhqblhUrKhibm5MVCNiYXFIwaGxWmCEg9FGZ3EBASO6ioUnGBkYvPczXiAiakJyLvByHT2rGyCgBOHoo78AwYg1SIwKYqfSRAA0PYuzg==',
+    ('alias', 'mlfco'): 'eNo9kTtrVEEUx++968rmoTYRFi18FW6ES+Y9Z261a0xCyGuJEezkzIsEkzWsq+nER2GhhfgNBEsLK8FCCFgIFoKP3oCi7X4AESdEMvDjf+DM/M9jlhZnL88vHxvNs4PTSHQTosiy8f/xo5S8kPRr0htJpxIpnbHiQI8mjiRe7f25d2ppcbZc6c4sl9OrnbWZkk259eBuhn5J24F4hooHT5VA1JEGgSAsyGhMJEYHGUNUoJ2jQhGrmOY0equDQ6DM82klKscZ+mB4BME4ZYJH6b10YJFIQq1Es2/twQUavJBSM50Mow/BCiZR5bGtoxTAlaeY2gCDihGmpdBGYrRMOQgqWK4jA5ToDEETpXHWQboRncO8145BRCaMjZ6TYFWqCdJbwjyBfQehNQVHvTSQ3hPQPrXruaNRKcOM5oaq6nBRc6sr17plGqbCO35jUN1eR39rh5EKKl71cYdW8TDqnaQClEqWjJRUcgPEKK3q29jHrdp8b1C0Jh++gC9FUcONsUbzQ17U++mX3h9vZg+etZ5c/Hvu9fivM8XYy0/nz06erl/hI61vc7XPa53h492wOTHc2756Xz1vv3m7MDL4uFBr/n4nhte/58WJuz93Oz9ao81LTxv/AHV3lQQ=',
+    ('dict-distinct', 'mlfci'): 'eNrz9XFz8vTj5WJkgABmIA4AYlagAAeUnQXEkkC8C4i9gFgXiEHqWRghNCtUn7nOEymexNKUzBKr4ozElPxyTpfM5JL4kNTiEg7XssyU1LzkVMY0Zs+8EsY8BgdzwxQTS2NLwxTT1BSTtKQ0c1PTxNQk42QTszQLixTj5JTkxJQUC8MkIN/QNNnEwjTVwtDQzCI5OcksKcnE3OIRA8PicwISDxsYNh1r4HjawPA4TVDA8ZzSgkPaTJm6Cg0zYh0OrGVmuXW5jrmBleVCjMOBs8wsGXOtDyi0CDhF2B1gbBE4xPnwgMZbVgkA5w5DXg==',
+    ('dict-distinct', 'mlfco'): 'eNo9UDtrlFEQ/fbLg40xiyBCkJAoIbAWS+7Mfc39qtWYBDWPNcRCEOQ+yRKMkofRLgoiggQFBQuLWFqKdQqxsLBQ1B8gCtb5BeIVJRcO5zB3mHNm5udmzl1YGDpSK/69ekYnY7csisZ//TV/NjOP51o3M2ZkWTwu/3F/Rm/GauPuxZPzczOtxc70Qmtq6ezydAsn/Ur0q3G9Be3IAlrFYwAlrNUJorAkHMlkTGJGR5liUqS9B6GYU6g5pOB09JYAA59SoiLuUTLlnbSQEhdJGxUSmGgBpNVSKGUcABnlHBLPHk4rJgynZD0TopbaQSqnUuA5DmAKyXgk5MEq7ZzzXknhBEMhNTmKgZSxDqzMfiwZQZzV1topioTCuDyFRadM3kMGxzAwcqi80BrIQ5CGvGGMdEgkAveQcjo0mg+c7/rN68txY7NNnjMZcmPE3OUFscglonbe6mwtyPokgdDIv3XAmAO6gGA1iqABDajq8OazS4tXOi0OWNmt0N2sNlZsuLmNrKKKV+t2G6p0qNZOIFMMgTipFkgGgiMZ7Ltl1+2N+vTtbohrPpbNM/df0Zey7LHdwfrwh1rZ9+PRYL35sVY7Wr5vDBf3nojd16PH9kaKg4c7fOf779Odq2/rzeMN3RfGhq696H83Vr58c7mYmJw4mB8fuLO3/2yH9sXnBz8v9XybGT3V3pptjLSfiue/ej8N/AHDXqri',
+    ('dict-alias', 'mlfci'): 'eNrz9XFz8vTj5WJkgABmIA4AYlagAAeUnQXEkkC8C4i9gFgXiEHqWRghNCtU3w21qPs8iaUpmSVWxRmJKfnlnC6ZySXxIanFJRyuZZkpqXnJqYxpzJ55JYx5DA4mpqaJSZZmhkZGluZGqUmJaYmJRkZmRompyUamyZYp5okWqUmWlsaJBkkGaabJKcYpRsaJqWappokmFibmxmYGjxgYFp8TkHjYwLDpWAPH0waGx2mCAo7nlBYc0mbK1FVomBHrcGAtM8uty3XMDawsF2IcDpxlZsmYa31AoUXAKcLuAGOLwCHOhwc03rJKAABJ30Ox',
+    ('dict-alias', 'mlfco'): 'eNo9kM1LlUEUxt/3vZmvmSLUQiqCoMigizNnvs68ba7Z1SKvXsTWMZ/dS3UTtWzXB4FI9LVob4sW/gctAxdRrTKKFrXpL5BWLZtQHPjxPJw5nOfMtGamLl6ZHTqUZ7unTLQTT4ssG97zX9Ll2aSnUq2TFBLJZuvFrh5MHEgc/7N54VhrZqo+127O1ifnJxaadRh3neBuhqU6bQTiwUgWPJXcGBVp4Aa5RRG1jkSrIGKIEpVzlEtiJShGo7cqOIMUPJuUvELmQBDprDA0Rsaj0tJHqoOhVBgluJTaUopaWgvIUoZVknDNMBpHOM9jwwtpZfQsrUMh+qgdIDBvpLLWOicFt5wAFwotBo9SG0uNSHkkao6M5L1GDDwC1zZNIcFKnd4hvCXgCVqQjitF0VEvNDpNCCofkXvmaEzbgVZs4FLXrVxfCMsrDXSMCJ8aA6Qux5EEJgCUdUalaI7GRUERtPhfpxDSgtYDNQq4VxQ0ldX+n0/Pz11r1xmFytz13ZVquWP8nVUgFVasWjKrtIr7rneEAWPIpFB1pRlLENW3aJbM7bJ5r+tDz4Vi7NzjN7hdFDXTHSxHP+RF3+/1wXLsc54fLraGR7NHL/nzzZMjGyeynbWH7N2DEr+dLz492WrlP6Zr319P7Ky9j7eONj5eHbj/9XLx68b4mZHZ8aHFjb/b2dtn/WX756taf/t0y+v8xcA/4VOsNQ==',
 }
+
+
+def _check_alpha_wrapper_input(fixture, metadata, body):
+    """Do not let equal outputs pass by accidentally comparing identical inputs."""
+    interface, = read_document(metadata, 3).values()
+    header, fragment = read_document(body, 8).values()
+    fields = value_node(interface, 242, 14)
+    owner, _, _, _, term, owned, _ = value_node(fragment, 401, 7)
+    members = pack([pack(['raw', name]) for name in ('f', 'n')])
+    if (text(fields[0]) != 'audit:shadow'
+            or text(fields[11]) != hashlib.sha256(body).hexdigest()
+            or value_node(header, 432, 6)[5] != ('int', 1)
+            or text(owner) != pack(['MLF-OPEN-GROUP-3', 'audit:shadow', members])):
+        raise ValueError(f'alpha-wrapper-{fixture}: wrong checked pair or owner')
+
+    # let f = (\param -> ...) in let n = f ... in (). The parameter
+    # shadows f's numeric ID only in the two alias controls.
+    f, wrapper, continuation = value_node(term, 75, 3)
+    param, argument_type, _ = value_node(wrapper, 71, 3)
+    n, _, _ = value_node(continuation, 75, 3)
+    param_id = 4 if fixture.endswith('distinct') else 1
+    expected_type = 'Dict_Test' if fixture.startswith('dict-') else 'Int'
+    if (value_node(f, 31, 2) != (('int', 1), ('text', 'f'))
+            or value_node(n, 31, 2) != (('int', 2), ('text', 'n'))
+            or value_node(owned, 1, 2) != (f, n)
+            or value_node(param, 31, 2) != (('int', param_id), ('text', 'param'))
+            or text(value_node(argument_type, 44, 2)[0]) != expected_type):
+        raise ValueError(f'alpha-wrapper-{fixture}: wrong binding, parameter or type')
 
 
 def check_alpha_wrapper_artifacts(runner, compiler):
@@ -689,6 +721,8 @@ def check_alpha_wrapper_artifacts(runner, compiler):
     outputs = {}
     contracts = {}
     for fixture in ('distinct', 'alias', 'dict-distinct', 'dict-alias'):
+        _check_alpha_wrapper_input(fixture, (work / f'{fixture}.mlfci').read_bytes(),
+                                   (work / f'{fixture}.mlfco').read_bytes())
         req = work / f'{fixture}.request.json'
         contract = work / f'{fixture}.contract.json'
         req.write_text(json.dumps({
