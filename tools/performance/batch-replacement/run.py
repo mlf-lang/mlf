@@ -73,7 +73,12 @@ def main():
             transformations = {}
             for name, source in originals.items():
                 original = source.read_bytes()
-                edits = [(b'module Bootstrap.LLVM.Optimize where {', ('module ' + name + ' where {').encode())]
+                # Only the pinned oracle still uses an explicit module body.
+                suffix = b' where {\n' if name == 'LegacyOptimize' else b' where\n'
+                header = b'module Bootstrap.LLVM.Optimize' + suffix
+                H.require([line for line in original.splitlines(keepends=True) if line.startswith(b'module ')] == [header],
+                          'expected a single optimizer module header')
+                edits = [(header, b'module ' + name.encode() + suffix)]
                 if name == 'LegacyOptimize':
                     edits += [
                         (b'import Bootstrap.Types;', b'import LegacyErasedAdapter;'),
