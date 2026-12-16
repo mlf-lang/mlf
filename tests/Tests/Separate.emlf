@@ -129,7 +129,7 @@ expect reason result = case result of
 closedFixtureObject objects = case S.find (\object -> H.eq (Artifact.crateId (Artifact.objectInterface object)) fixtureIdentity) objects of
   Nothing -> A.fail "missing fixture crate object"
   Just object -> do
-    let closed = Artifact.legacyObject object
+    let closed = Artifact.closedObjectProjection object
     _ <- A.right H.show (Artifact.linkObjects (replaceFixture closed objects) fixtureIdentity)
     return closed
 replaceFixture object objects = S.map (\old -> if H.eq (Artifact.crateId (Artifact.objectInterface old)) fixtureIdentity then object else old) objects

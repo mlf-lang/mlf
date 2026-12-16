@@ -79,11 +79,13 @@ reuses its digest and bounds check, while
 each query records its own key and dependency edges. Changed values receive the
 full checks before hashing.
 
-Open-fragment ownership uses a versioned length-framed crate identity and the
-complete sorted member names. These are wire strings rather than source-language
-identifiers, so they need no further decimal escaping. The reader verifies the
-full ownership set and still accepts the legacy owner encoding with its original
-checks. Ordinary separate-unit identifiers retain their existing encoding.
+Open packages use [version-3 group owners](compact-declaration-names.md#group-owners).
+Each fragment must bind at least one name. Its owner encodes the crate and the
+complete sorted names of those bindings. Both publication and loading check the
+owner, then compare the bindings in fragment order with the interface. Sorting
+within the owner does not permit reordering the interface. A library with no
+bindings can have zero fragments. Rebuild packages with older group owners;
+the standalone `Query_` identifier is unchanged and is not an open owner.
 
 A module import SCC does not require signatures. An actual recursive value
 SCC retains the compiler's existing requirement for closed signatures; this

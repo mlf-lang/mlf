@@ -318,8 +318,8 @@ module Main where {
           Crate.OpenCrateObject restored rereadPackage -> do {
             oldSchema <- readByteArray (Open.packageBytes package) 16;
             newSchema <- readByteArray (Open.packageBytes rereadPackage) 16;
-            require "retained audit rebuild uses schema 8"
-              ((oldSchema == 7 || oldSchema == 8) && newSchema == 8);
+            require "fixture audit reselects uncompressed schema 8"
+              ((oldSchema == 8 || oldSchema == 9) && newSchema == 8);
             require "retained checked rebuild preserves complete open semantics"
               (sameOpenMeaning original package restored rereadPackage);
             if oldSchema == 8 then do {

@@ -106,19 +106,21 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
     closed_pair=((seed/'closed.mlfci').read_bytes(),(seed/'closed.mlfco').read_bytes())
     dependency_interfaces=[(seed/'builtin.mlfci').read_bytes()]
     opened.inspect_pair(binary_pair,dependency_interfaces)
-    current_schema, _, old_fields = opened.open_document(binary_pair[1])
+    current_schema, _, fields8 = opened.open_document(binary_pair[1])
     require(current_schema == 8, 'current Session writer emits schema8')
-    old_fields = list(old_fields)
-    old_fields[0] = opened.string(opened.OPEN_FORMATS[7])
-    schema7_pair = opened.repinned(binary_pair, opened.open_bytes(7, old_fields))
-    opened.inspect_pair(schema7_pair, dependency_interfaces)
-    for suffix, data in zip(('.mlfci', '.mlfco'), schema7_pair):
-        (seed / ('schema7' + suffix)).write_bytes(data)
+    # Exercise a second supported storage family on identical logical
+    # fragments. The transfer must preserve its bytes; re-auditing may select
+    # the smaller schema 8 representation for this uncompressed fixture.
+    fields9 = [opened.string(opened.OPEN_FORMATS[9]), *fields8[1:]]
+    schema9_pair = opened.repinned(binary_pair, opened.open_bytes(9, fields9))
+    opened.inspect_pair(schema9_pair, dependency_interfaces)
+    for suffix, data in zip(('.mlfci', '.mlfco'), schema9_pair):
+        (seed / ('schema9' + suffix)).write_bytes(data)
     for schema,data in zip((3,4),closed_pair):typed.inspect_artifact(data,schema)
     require(not any(raw.startswith(ref.MAGIC) for raw in legacy_pair),'explicit old formal serialization really text')
     require(typed.unpack(legacy_pair[1].decode('utf-8'))[0]=='MLFCO-2',
             'legacy companion contains a complete ordinary payload, not an open summary')
-    for variant in ('seed','schema7','closed','legacy'):
+    for variant in ('seed','schema9','closed','legacy'):
         if not wants('formal-'+variant):
             continue
         require(invoke('formal-'+variant,'formal-check',seed/variant,'accept')==b'PASS formal-accept\n','actual formal reader '+variant)
@@ -132,11 +134,11 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
         legacy_rebuilt_pair=None
         # Bind genuine text to complete binary bytes before checksum comparison.
         for variant,expected_pair in (('closed',closed_pair),('legacy',closed_pair),
-                                      ('schema7',schema7_pair),('seed',binary_pair)):
+                                      ('schema9',schema9_pair),('seed',binary_pair)):
             label=backend+'-public-pair'+('' if variant=='seed' else '-'+variant)
             # Modern open-pair checks also need an independently rebuilt
             # historical companion from the same backend.
-            old_companion = variant == 'legacy' and selection in (backend+'-public-pair', backend+'-public-pair-schema7')
+            old_companion = variant == 'legacy' and selection in (backend+'-public-pair', backend+'-public-pair-schema9')
             if not wants(label) and not old_companion:
                 continue
             destination=output/label;destination.mkdir();prefix=destination/'unit'
@@ -144,12 +146,12 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
                        ('formal\n'+str(seed/variant)+'\n'+str(prefix)+'\n').encode())
             require(result==b'PASS shared-public-binary-pair\n','public pair exact completion')
             expected_files={'unit.mlfci','unit.mlfco'}
-            if variant in ('seed','schema7'):expected_files|={'unit-audited.mlfci','unit-audited.mlfco'}
+            if variant in ('seed','schema9'):expected_files|={'unit-audited.mlfci','unit-audited.mlfco'}
             require({p.name for p in destination.iterdir()}==expected_files,'public exact publication inventory/no staging')
             actual_pair=tuple(prefix.with_suffix(suffix).read_bytes() for suffix in ('.mlfci','.mlfco'))
             require(actual_pair==expected_pair,'cross-backend full pair exact bytes')
             if variant=='legacy':legacy_rebuilt_pair=actual_pair
-            if variant in ('seed','schema7'):
+            if variant in ('seed','schema9'):
                 audited_pair=tuple((destination/('unit-audited'+suffix)).read_bytes() for suffix in ('.mlfci','.mlfco'))
                 comparison=opened.compare_companion(closed_pair,expected_pair,dependency_interfaces,audited_pair,
                                                     legacy_pair,legacy_rebuilt_pair)
@@ -174,12 +176,6 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
         damaged=bytearray((bad/('unit'+suffix)).read_bytes());damaged[8:12]=(2).to_bytes(4,'little')
         damaged=ref.repair_crc(damaged)
         (bad/('unit'+suffix)).write_bytes(damaged)
-        if schema == 7:
-            # Open admission authenticates the paired object SHA before parsing.
-            # Rebind it so this control reaches the actual version check.
-            fields=list(typed.value_node(typed.inspect_artifact(binary_pair[0],3).values()[0],242,14))
-            fields[11]=typed.s(sha(damaged))
-            (bad/'unit.mlfci').write_bytes(ref.tree_document([typed.n(242,*fields)],schema=3))
         family='interface' if schema==3 else 'object'
         require(invoke('formal-corrupt-'+str(schema),'formal-check',bad/'unit','reject-'+family+'-version')==('PASS formal-'+family+'-version-reject\n').encode(),'formal exact binary-version diagnostic; no legacy fallback')
     if selection is None or any(selection.startswith(backend+'-') and 'open-' in selection for backend in ('formal', 'shared-ghc', 'shared-native')):
@@ -187,7 +183,7 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
         resource_cases, resource_witnesses = opened.resource_mutation_cases(
             binary_pair, dependency_interfaces)
         content_stamp_cases = [opened.content_stamp_mutation(pair)
-                               for pair in (binary_pair, schema7_pair)]
+                               for pair in (binary_pair, schema9_pair)]
         for _, damaged, _ in content_stamp_cases:
             # Must reach content binding, not fail an independent syntax/shape check.
             opened.inspect_pair(damaged, dependency_interfaces)
@@ -257,7 +253,7 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
         if metadata.startswith(ref.MAGIC):
             fields=typed.value_node(typed.inspect_artifact(metadata,3).values()[0],242,14)
             schema=int.from_bytes(body[16:20],'little')
-            if schema in (7,8):
+            if schema in opened.OPEN_FORMATS:
                 return opened.inspect_pair(pair,list(dependencies))['summary']
             require(schema==4,'explicit ordinary closed or current open object family')
             object_fields=typed.value_node(typed.inspect_artifact(body,4).values()[0],243,3)

@@ -212,15 +212,19 @@ class VerifierTests(unittest.TestCase):
         header8 = lambda count: n(432, s('MLF-OPEN-CRATE-2/checker-1'),
                                  s('compiler'), s('metadata'), l(), l(), integer(count))
         expected = {'group': final[2]}
-        for schema, roots in [(7, [header7([final])]), (8, [header8(1), final])]:
+        for schema in (8, 9, 10, 11):
+            header = n(432, s('MLF-OPEN-CRATE-%d/checker-1' % (schema - 6)),
+                       s('compiler'), s('metadata'), l(), l(), integer(1))
+            roots = [header, final]
             raw = tree_document(roots, schema=schema)
             self.assertEqual(package_fragments(raw), expected)
             damaged = raw[:-1] + bytes([raw[-1] ^ 1])
             with self.assertRaises((Invalid, OpenPairError)):
                 package_fragments(damaged)
-        cases = [(7, [header7([final]), final], 'exactly one schema7 open root'),
+        cases = [(7, [header7([final])], 'unsupported open schema'),
+                 (7, [header7([final]), final], 'unsupported open schema'),
                  (8, [header8(0), final], 'open fragment count mismatch'),
-                 (7, [header7([final, final])], 'duplicate open package fragment'),
+                 (7, [header7([final, final])], 'unsupported open schema'),
                  (8, [header8(2), final, final], 'duplicate open package fragment'),
                  (6, [header7([final])], 'unsupported open schema')]
         for schema, roots, reason in cases:

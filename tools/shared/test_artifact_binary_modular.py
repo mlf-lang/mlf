@@ -56,7 +56,8 @@ class ModularControls(unittest.TestCase):
         crate, members = 'crate/λ', ['a', 'bc']
         encoded = lambda value: ''.join(str(ord(c)) + '_' for c in value)
         legacy = 'Query_' + encoded(crate) + 'z_' + encoded(members[0])
-        owner = O.pack(['MLF-OPEN-GROUP-1', crate, O.pack(sorted(members))])
+        owner = O.pack(['MLF-OPEN-GROUP-3', crate,
+                        O.pack([O.pack(['raw', member]) for member in sorted(members)])])
         self.assertTrue(O.companion_group_matches(crate, legacy, owner, members))
         self.assertFalse(O.companion_group_matches('other', legacy, owner, members))
         self.assertFalse(O.companion_group_matches(crate, legacy, owner, ['a']))
@@ -66,26 +67,35 @@ class ModularControls(unittest.TestCase):
     def test_compact_owner_preserves_full_names_and_canonical_tags(self):
         import artifact_binary_open as O
         for crate in ('crate', 'crate/λ', '9:a\0😀'):
-            for version, encode, stem, separator in [
-                ('MLF-OPEN-GROUP-2', lambda s: ''.join(str(ord(c)) + '_' for c in s), '', 'z_'),
-                ('MLF-OPEN-GROUP-3', O.compact_name, 'c1_', '_'),
-            ]:
-                prefix = stem + encode(crate) + separator
+            encoded = lambda value: ''.join(str(ord(c)) + '_' for c in value)
+            current = 'c1_' + O.compact_name(crate) + '_'
+            for prefix in (current, encoded(crate) + 'z_'):
                 members = ['module_' + prefix + 'a', 'Module_' + prefix + 'T', 'raw:λ']
-                make = O.compact_group_owner_v2 if version.endswith('2') else O.compact_group_owner
-                owner = make(crate, members)
-                actual_version, actual_crate, body = O.unpack(owner)
-                self.assertEqual((actual_version, actual_crate), (version, crate))
-                prefixes = {'raw': '', 'value': 'module_' + prefix, 'type': 'Module_' + prefix}
-                expanded = [prefixes[tag] + suffix for tag, suffix in map(O.unpack, O.unpack(body))]
-                self.assertEqual(expanded, sorted(members))
-                encoded = lambda value: ''.join(str(ord(c)) + '_' for c in value)
-                legacy = 'Query_' + encoded(crate) + 'z_' + encoded(min(members))
-                self.assertTrue(O.companion_group_matches(crate, legacy, owner, members))
-                for changed in (members[:-1], members + ['extra'], [*members, members[0]]):
-                    self.assertFalse(O.companion_group_matches(crate, legacy, owner, changed))
-                self.assertFalse(O.companion_group_matches('other', legacy, owner, members))
-                self.assertFalse(O.companion_group_matches(crate, legacy, owner + 'x', members))
+                owner = O.compact_group_owner(crate, members)
+                version, actual_crate, body = O.unpack(owner)
+                self.assertEqual((version, actual_crate), ('MLF-OPEN-GROUP-3', crate))
+                prefixes = {'raw': '', 'value': 'module_' + current, 'type': 'Module_' + current}
+                parts = list(map(O.unpack, O.unpack(body)))
+                self.assertEqual([prefixes[tag] + suffix for tag, suffix in parts], sorted(members))
+                self.assertEqual([tag for tag, _ in parts],
+                                 ['type', 'value', 'raw'] if prefix == current else ['raw'] * 3)
+                closed = 'Query_' + encoded(crate) + 'z_' + encoded(min(members))
+                self.assertTrue(O.companion_group_matches(crate, closed, owner, members[::-1]))
+                for changed in ([], members[:-1], members + ['extra'], [*members, members[0]]):
+                    self.assertFalse(O.companion_group_matches(crate, closed, owner, changed))
+                self.assertFalse(O.companion_group_matches('other', closed, owner, members))
+                self.assertFalse(O.companion_group_matches(crate, closed, owner + 'x', members))
+                stale = dict(O.retired_group_owners(crate, members))
+                self.assertEqual(stale['open-retired-query-owner'], closed)
+                self.assertEqual(stale['open-retired-v1-owner'],
+                                 O.pack(['MLF-OPEN-GROUP-1', crate, O.pack(sorted(members))]))
+                old = O.unpack(stale['open-retired-v2-owner'])
+                self.assertEqual(old[:2], ['MLF-OPEN-GROUP-2', crate])
+                records = list(map(O.unpack, O.unpack(old[2])))
+                self.assertEqual([tag for tag, _ in records],
+                                 ['raw'] * 3 if prefix == current else ['type', 'value', 'raw'])
+                for old in stale.values():
+                    self.assertFalse(O.companion_group_matches(crate, closed, old, members))
 
     def test_ground_variable_preserves_evidence_and_utf8_work_at_each_use(self):
         import artifact_binary_open as O
@@ -191,7 +201,8 @@ class ModularControls(unittest.TestCase):
 
         name = n(31, ('int', 1), text('value'))
         body = n(75, name, n(77, ('int', 41)), n(82, text('()'), seq([])))
-        fragment = n(401, text('g'), text('0-1'), seq([]), seq([]), body,
+        owner = O.pack(['MLF-OPEN-GROUP-3', 'fixture', O.pack([O.pack(['raw', 'value'])])])
+        fragment = n(401, text(owner), text('0-1'), seq([]), seq([]), body,
                      seq([name]), seq([]))
         # Independent wire fixture, not a claim that the synthetic stamp proves the body.
         for identity in ('ordinary', 'mlf:builtin-shared-haskell-v1:16'):
@@ -276,17 +287,19 @@ class ModularControls(unittest.TestCase):
                       seq([]), seq([]), seq([]), seq([]), seq([]), seq([]),
                       seq([n(2, text('value'), ty)]), text('value'), text(''), seq([]), empty_frontend)
         body = n(75, name, n(77, ('int', 41)), n(82, text('()'), seq([])))
-        fragment = n(401, text('g'), text('0-1'), seq([]), seq([]), body,
+        owner = O.pack(['MLF-OPEN-GROUP-3', 'fixture', O.pack([O.pack(['raw', 'value'])])])
+        fragment = n(401, text(owner), text('0-1'), seq([]), seq([]), body,
                      seq([name]), seq([]))
         # Synthetic canonical syntax only: this stamp is not claimed to bind body.
-        for schema in (7, 8):
+        self.assertEqual(set(O.OPEN_FORMATS), {8, 9, 10, 11})
+        for schema in (8, 9, 10, 11):
             opened = [text(O.OPEN_FORMATS[schema]), text(O.compatibility_identity()),
                       text(O.pack([O.interface_association(interface)])),
                       seq([n(2, text('value'), text(O.fingerprint(ty)))]), seq([]), seq([fragment])]
             pair = O.repinned((O.tree_document([interface], 3), b''), O.open_bytes(schema, opened))
             O.inspect_pair(pair, [])
             label, changed, diagnostic = O.content_stamp_mutation(pair)
-            self.assertEqual(label, ('schema7-' if schema == 7 else '') + 'wrong-open-fragment-content-stamp')
+            self.assertEqual(label, ('' if schema == 8 else f'schema{schema}-') + 'wrong-open-fragment-content-stamp')
             self.assertEqual(diagnostic, 'open crate fragment fingerprint mismatch')
             O.inspect_pair(changed, [])  # semantic authentication is NOT Python's claim
             _, _, changed_fields = O.open_document(changed[1])
@@ -295,7 +308,41 @@ class ModularControls(unittest.TestCase):
             changed_fragment[1] = O.fields(fragment, 401, 7)[1]
             self.assertEqual(O.node(401, *changed_fragment), fragment)
             self.assertEqual(changed_fields[:5], tuple(opened[:5]))
-            malformed = next(row for row in O.mutation_cases(pair) if row[0] == 'wrong-open-fragment-stamp')
+            # Keep the current binder checks independent of the storage scheme.
+            for keys, reason in [([n(31, ('int', 3), text(''))], 'invalid fragment binder name'),
+                                 ([n(31, ('int', 1), text('value'))], 'overlapping parameter'),
+                                 ([n(31, ('int', 3), text('value')), n(31, ('int', 4), text('value'))],
+                                  'duplicate parameter binding')]:
+                invalid = list(opened)
+                broken = list(O.fields(fragment, 401, 7))
+                broken[3] = seq(keys)
+                invalid[5] = seq([n(401, *broken)])
+                with self.assertRaisesRegex(O.OpenPairError, reason):
+                    O.inspect_pair(O.repinned(pair, O.open_bytes(schema, invalid)), [])
+            mutations = O.mutation_cases(pair)
+            _, retired, why = next(row for row in mutations if row[0] == 'open-retired-schema7')
+            self.assertEqual(why, 'unsupported open crate schema; rebuild object')
+            self.assertEqual(retired, O.repinned(pair, O.tree_document(
+                [n(430, text('MLF-OPEN-CRATE-1/checker-1'), *opened[1:])], 7)))
+            with self.assertRaisesRegex(O.OpenPairError, '^unsupported open schema$'):
+                O.inspect_pair(retired, [])
+            with self.assertRaisesRegex(O.OpenPairError, '^unsupported fixture open schema$'):
+                O.open_bytes(7, opened)
+            stale = [(label, bad, reason) for label, bad, reason in mutations
+                     if label.startswith('open-retired-') and label.endswith('-owner')]
+            self.assertEqual({row[0] for row in stale},
+                             {'open-retired-query-owner', 'open-retired-v1-owner', 'open-retired-v2-owner'})
+            for label, bad, reason in stale:
+                with self.subTest(schema=schema, label=label):
+                    self.assertEqual(reason, 'open crate fragment owner mismatch')
+                    with self.assertRaisesRegex(O.OpenPairError, '^open crate fragment owner mismatch$'):
+                        O.inspect_pair(bad, [])
+                    _, _, damaged = O.open_document(bad[1])
+                    changed_owner = O.fields(O.items(damaged[5])[0], 401, 7)
+                    self.assertNotEqual(changed_owner[0], O.fields(fragment, 401, 7)[0])
+                    self.assertEqual(changed_owner[1:], O.fields(fragment, 401, 7)[1:])
+                    self.assertEqual(damaged[:5], tuple(opened[:5]))
+            malformed = next(row for row in mutations if row[0] == 'wrong-open-fragment-stamp')
             with self.assertRaisesRegex(O.OpenPairError, '^malformed open fragment stamp$'):
                 O.inspect_pair(malformed[1], [])
             if schema == 8:
@@ -313,7 +360,9 @@ class ModularControls(unittest.TestCase):
                 closed_iface = n(242, *(list(O.fields(interface, 242, 14))[:11] +
                                         [text('closed-fp')] +
                                         list(O.fields(interface, 242, 14))[12:]))
-                closed_unit = n(241, n(240, text('g'), seq([]), seq([]), seq([]), seq([]), seq([]),
+                encoded = lambda s: ''.join(str(ord(c)) + '_' for c in s)
+                unit_name = 'Query_' + encoded('fixture') + 'z_' + encoded('value')
+                closed_unit = n(241, n(240, text(unit_name), seq([]), seq([]), seq([]), seq([]), seq([]),
                                        seq([n(2, text('value'), ty)]), text('unit-fp')),
                                 n(84, seq([]), body))
                 closed_pair = (O.tree_document([closed_iface], 3),
@@ -321,7 +370,7 @@ class ModularControls(unittest.TestCase):
                 with self.assertRaisesRegex(O.OpenPairError, 'complete companion interface content changed'):
                     O.compare_companion(closed_pair, altered_pair, [], altered_pair, (b'', b''), (b'', b''))
                 unit_body = 'let value = 41 in ()'
-                unit_header = O.pack(['MLFI-4', 'g', '', '', '', '', '', O.legacy_fingerprint(unit_body)])
+                unit_header = O.pack(['MLFI-4', unit_name, '', '', '', '', '', O.legacy_fingerprint(unit_body)])
                 unit_record = O.pack(['', '', O.pack(['MLFF-2', unit_header, unit_body])])
                 legacy_payload = O.pack(['', O.pack([unit_record])])
                 legacy_mf = ['MLFCI-6', 'fixture', '', '', '', '', '', '', '', '', 'value',
@@ -339,11 +388,24 @@ class ModularControls(unittest.TestCase):
                     with self.subTest(legacy_mutation=label), self.assertRaisesRegex(O.OpenPairError, expected_err):
                         O.legacy_fingerprint_values(damaged_legacy)
 
+    def test_retired_schemas_and_owners_require_all_three_actual_readers(self):
+        expected = {backend + '-open-retired-' + variant
+                    for backend in ('formal', 'shared-ghc', 'shared-native')
+                    for variant in ('query-owner', 'v1-owner', 'v2-owner', 'schema7')}
+        self.assertEqual({key for key in M.CONTROL_COMMANDS if '-open-retired-' in key}, expected)
+        for name in expected:
+            rows = self.complete_commands()
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                M.require_control_commands([row for row in rows if row['name'] != name])
+            next(row for row in rows if row['name'] == name)['exit_code'] = 1
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                M.require_control_commands(rows)
+
     def test_both_stamp_schemas_require_all_three_actual_readers(self):
         expected = {backend + '-' + case
                     for backend in ('formal', 'shared-ghc', 'shared-native')
                     for case in ('wrong-open-fragment-stamp', 'wrong-open-fragment-content-stamp',
-                                 'schema7-wrong-open-fragment-content-stamp')}
+                                 'schema9-wrong-open-fragment-content-stamp', 'open-retired-schema7')}
         self.assertTrue(expected <= M.CONTROL_COMMANDS)
         for name in expected:
             rows = self.complete_commands()
@@ -511,11 +573,11 @@ class ModularControls(unittest.TestCase):
                 for name in sorted(M.CONTROL_COMMANDS)]
 
     def test_complete_control_inventory(self):
-        self.assertEqual(len(M.CONTROL_COMMANDS), 139)
+        self.assertEqual(len(M.CONTROL_COMMANDS), 151)
         self.assertEqual(len(M.CONTROL_REJECTIONS), 15)
         self.assertIn('shared-native-public-pair-closed', M.CONTROL_COMMANDS)
         self.assertIn('formal-corrupt-4', M.CONTROL_COMMANDS)
-        self.assertEqual(len(M.require_control_commands(self.complete_commands())), 139)
+        self.assertEqual(len(M.require_control_commands(self.complete_commands())), 151)
 
     def test_retired_transports_require_negative_process_status(self):
         for name in ('distribution-retired-text-envelope', 'distribution-retired-envelope-current-payload'):

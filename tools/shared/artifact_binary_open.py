@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Independent versioned open-pair inspection and explicit companion controls.
 
-The frozen wire/typed oracles remain unchanged. This validates complete raw
-syntax and reference identity, not proof evidence. Actual public readers plus
+The independent wire and typed primitives validate complete raw syntax and
+reference identities, not proof evidence. Actual public readers plus
 retained Open.audit results and their complete rebuilt bytes supply the
 separate production-checker evidence.
 """
@@ -31,22 +31,6 @@ def string(value):
 def sequence(values):
     return node(1, *values)
 
-def compact_group_owner_v2(crate, members):
-    """Version 2 factors only an exact decimal-scalar crate prefix.
-
-    Tags distinguish ordinary values, types and verbatim names. Canonical order
-    is the order of complete names, before factoring. No digest replaces a name.
-    """
-    encoded = ''.join(str(ord(char)) + '_' for char in crate) + 'z_'
-    prefixes = [('value', 'module_' + encoded), ('type', 'Module_' + encoded)]
-    def member(name):
-        for tag, prefix in prefixes:
-            if name.startswith(prefix):
-                return pack([tag, name[len(prefix):]])
-        return pack(['raw', name])
-    return pack(['MLF-OPEN-GROUP-2', crate, pack([member(n) for n in sorted(members)])])
-
-
 def compact_name(value):
     """Independent c1 identifier component: ASCII alphanumerics and z escapes."""
     return ''.join(char if char.isascii() and char.isalnum() and char != 'z'
@@ -63,13 +47,16 @@ def compact_group_owner(crate, members):
         return pack(['raw', name])
     return pack(['MLF-OPEN-GROUP-3', crate, pack([member(n) for n in sorted(members)])])
 
-def companion_group_matches(crate, legacy, opened, members):
-    if not members or len(set(members)) != len(members):
+def current_group_matches(crate, opened, members):
+    return (bool(members) and len(set(members)) == len(members) and
+            opened == compact_group_owner(crate, members))
+
+
+def companion_group_matches(crate, closed, opened, members):
+    if not current_group_matches(crate, opened, members):
         return False
     encoded = lambda value: ''.join(str(ord(char)) + '_' for char in value)
-    return (legacy == 'Query_' + encoded(crate) + 'z_' + encoded(sorted(members)[0]) and
-            opened in (pack(['MLF-OPEN-GROUP-1', crate, pack(sorted(members))]),
-                       compact_group_owner_v2(crate, members), compact_group_owner(crate, members)))
+    return closed == 'Query_' + encoded(crate) + 'z_' + encoded(min(members))
 
 def fingerprint(value):
     return hashlib.sha256(tree_document([value], 6)).hexdigest()
@@ -86,7 +73,7 @@ def decoded(raw, schema, family=None):
 
 OPEN_ROOT_WORK = 64 * 1024**2
 OPEN_PACKAGE_WORK = 256 * 1024**2
-OPEN_FORMATS = {7: 'MLF-OPEN-CRATE-1/checker-1', 8: 'MLF-OPEN-CRATE-2/checker-1',
+OPEN_FORMATS = {8: 'MLF-OPEN-CRATE-2/checker-1',
                 9: 'MLF-OPEN-CRATE-3/checker-1', 10: 'MLF-OPEN-CRATE-4/checker-1',
                 11: 'MLF-OPEN-CRATE-5/checker-1'}
 
@@ -290,11 +277,9 @@ def checked_open_document(raw):
     require(isinstance(raw, bytes) and len(raw) >= 20, 'complete open binary header')
     schema = int.from_bytes(raw[16:20], 'little')
     require(schema in OPEN_FORMATS, 'unsupported open schema')
-    limits = Limits() if schema == 7 else Limits(work=OPEN_PACKAGE_WORK)
-    document = read_document(raw, schema, limits)
-    if schema in (8, 9, 10, 11):
-        require(all(work <= OPEN_ROOT_WORK for work in document.expanded_work),
-                'open per-root expanded work cap')
+    document = read_document(raw, schema, Limits(work=OPEN_PACKAGE_WORK))
+    require(all(work <= OPEN_ROOT_WORK for work in document.expanded_work),
+            'open per-root expanded work cap')
     values = document.values()
     require(tree_document(values, schema) == raw, 'canonical whole open binary bytes')
     logical_work = 0
@@ -302,17 +287,13 @@ def checked_open_document(raw):
         physical_work = sum(document.expanded_work[i] for i in document.roots)
         values, logical_work = expand_application_document(
             document, OPEN_PACKAGE_WORK - physical_work, allow_ground=schema >= 10, allow_spines=schema == 11)
-    if schema == 7:
-        require(len(values) == 1, 'exactly one schema7 open root')
-        opened = fields(values[0], 430, 6)
-    else:
-        require(bool(values), 'open header root required')
-        header = fields(values[0], 432, 6)
-        require(header[5][0] == 'int' and header[5][1] == len(values) - 1,
-                'open fragment count mismatch')
-        for fragment in values[1:]:
-            fields(fragment, 401, 7)
-        opened = (*header[:5], sequence(values[1:]))
+    require(bool(values), 'open header root required')
+    header = fields(values[0], 432, 6)
+    require(header[5][0] == 'int' and header[5][1] == len(values) - 1,
+            'open fragment count mismatch')
+    for fragment in values[1:]:
+        fields(fragment, 401, 7)
+    opened = (*header[:5], sequence(values[1:]))
     return schema, document, opened, logical_work
 
 
@@ -323,8 +304,6 @@ def open_document(raw):
 def open_bytes(schema, opened, header_tag=None):
     """Fixture writer preserves the selected framing, including mutation cases."""
     require(schema in OPEN_FORMATS, 'unsupported fixture open schema')
-    if schema == 7:
-        return tree_document([node(430 if header_tag is None else header_tag, *opened)], 7)
     fragments = items(opened[5])
     header = node(432 if header_tag is None else header_tag,
                   *opened[:5], ('int', len(fragments)))
@@ -359,8 +338,8 @@ def compare_retained_audit(original, audited, dependency_interfaces):
     right = fields(after['interface'], 242, 14)
     require(all(syntax_equal(left[i], right[i]) for i in range(14) if i != 11),
             'retained audit changed complete interface semantics')
-    # Only the wire-family marker and paired object digest may change in 7 -> 8.
-    # This includes every ordered final field and every verified reference hash.
+    # Re-selecting a current storage scheme can change only the family
+    # marker and paired SHA. All ordered finals and reference hashes agree.
     require(syntax_equal(before['opened'][1:], after['opened'][1:]),
             'retained audit changed complete fragment semantics')
     exact = tuple(audited) == tuple(original)
@@ -669,16 +648,13 @@ def _inspect_pair(pair, dependency_interfaces):
             key = text(key)
             require(key in available, label + ' reference out of scope')
             value = encode(available[key])
-            if schema in (8, 9, 10, 11):
-                raw = tree_document([value], 6)
-                hashed = read_document(raw, 6)
-                used = sum(hashed.expanded_work[index] for index in hashed.roots)
-                require(used <= OPEN_PACKAGE_WORK - wire_work - reference_work,
-                        'open combined reference and wire work cap')
-                reference_work += used
-                actual = hashlib.sha256(raw).hexdigest()
-            else:
-                actual = fingerprint(value)
+            raw = tree_document([value], 6)
+            hashed = read_document(raw, 6)
+            used = sum(hashed.expanded_work[index] for index in hashed.roots)
+            require(used <= OPEN_PACKAGE_WORK - wire_work - reference_work,
+                    'open combined reference and wire work cap')
+            reference_work += used
+            actual = hashlib.sha256(raw).hexdigest()
             require(text(digest) == actual, label + ' reference hash')
         return keys
     binding_refs = references(opened[3], types, lambda value: value, 'binding')
@@ -696,11 +672,18 @@ def _inspect_pair(pair, dependency_interfaces):
         typed_value(body, 'XTerm')
         for value in (*items(parameters), *items(owned), *items(used)):
             typed_value(value, 'XName')
-            require(name(value)[0] >= 0, 'negative fragment binder identity')
+            number, hint = name(value)
+            require(number >= 0, 'negative fragment binder identity')
+            require(hint and '\0' not in hint, 'empty or invalid fragment binder name')
         params, owners, uses = list(items(parameters)), list(items(owned)), list(items(used))
         require(len({name(value)[0] for value in params}) == len(params), 'duplicate parameter identity')
         require(len({name(value)[0] for value in owners}) == len(owners), 'duplicate owned identity')
+        require(len({name(value)[1] for value in params}) == len(params), 'duplicate parameter binding')
+        require(not ({name(value)[0] for value in params} & {name(value)[0] for value in owners}),
+                'overlapping parameter and owned identities')
         require(owners == spine_names(body), 'complete ordered owned binder inventory')
+        require(current_group_matches(root, group, [name(value)[1] for value in owners]),
+                'open crate fragment owner mismatch')
         require(uses == free_names(body) and all(value in params for value in uses),
                 'complete exact used-reference inventory')
         for value in params + owners:
@@ -723,8 +706,8 @@ def _inspect_pair(pair, dependency_interfaces):
                         'dependencies': [tuple(text(x) for x in fields(row, 3, 3)) for row in items(header[1])],
                         'modules': [text(value) for value in items(header[2])], 'entry': text(header[10])},
             'accounting': {'schema': schema, 'wire_expanded_work': wire_work,
-                           'reference_hash_expanded_work': reference_work if schema in (8, 9, 10, 11) else None,
-                           'combined_expanded_work': wire_work + reference_work if schema in (8, 9, 10, 11) else None,
+                           'reference_hash_expanded_work': reference_work,
+                           'combined_expanded_work': wire_work + reference_work,
                            'fragment_count': len(fragments), 'binding_references': len(binding_refs),
                            'datatype_references': len(data_refs),
                            'metadata_sha256': hashlib.sha256(pair[0]).hexdigest(),
@@ -911,7 +894,7 @@ def compare_companion(closed_pair, open_pair, dependency_interfaces, audited_pai
                 'closed unit fingerprint mismatch: ' + str(index))
         group, receipt, data_names, parameters, body, owned, used = fields(fragment, 401, 7)
         members = [name(value)[1] for value in items(owned)]
-        require(group == hf[0] or companion_group_matches(text(cf[0]), text(hf[0]), text(group), members),
+        require(companion_group_matches(text(cf[0]), text(hf[0]), text(group), members),
                 'ordered companion fragment identity')
         require(all(hf[index] == sequence([]) for index in (1, 2, 4, 5)),
                 'unrepresented closed fragment metadata')
@@ -960,9 +943,27 @@ def content_stamp_mutation(pair):
     fragment[1] = string(different_content_stamp(text(fragment[1])))
     fragments[0] = node(401, *fragment)
     opened[5] = sequence(fragments)
-    label = ('schema7-' if schema == 7 else '') + 'wrong-open-fragment-content-stamp'
+    label = ('' if schema == 8 else f'schema{schema}-') + 'wrong-open-fragment-content-stamp'
     return (label, repinned(pair, open_bytes(schema, opened)),
             'open crate fragment fingerprint mismatch')
+
+
+def retired_group_owners(crate, members):
+    """Negative fixtures only. V2 used decimal scalar escapes, not c1."""
+    names = sorted(members)
+    require(names and len(names) == len(set(names)), 'expected distinct nonempty owner inventory')
+    encoded = lambda s: ''.join(str(ord(char)) + '_' for char in s)
+    prefix = encoded(crate) + 'z_'
+
+    def old_member(member):
+        for tag, start in (('value', 'module_' + prefix), ('type', 'Module_' + prefix)):
+            if member.startswith(start):
+                return pack([tag, member[len(start):]])
+        return pack(['raw', member])
+
+    return (('open-retired-query-owner', 'Query_' + prefix + encoded(names[0])),
+            ('open-retired-v1-owner', pack(['MLF-OPEN-GROUP-1', crate, pack(names)])),
+            ('open-retired-v2-owner', pack(['MLF-OPEN-GROUP-2', crate, pack([old_member(n) for n in names])])))
 
 
 def mutation_cases(pair):
@@ -973,7 +974,11 @@ def mutation_cases(pair):
         fields_ = list(opened)
         fields_[index] = value
         return open_bytes(schema, fields_)
-    cases = []
+    # Use a well-formed old envelope, not a damaged current one: the
+    # independently repaired CRC and paired SHA must reach schema rejection.
+    retired = tree_document([node(430, string('MLF-OPEN-CRATE-1/checker-1'), *opened[1:])], 7)
+    cases = [('open-retired-schema7', repinned(pair, retired),
+              'unsupported open crate schema; rebuild object')]
     wrong_format = change(0, string('MLF-OPEN-CRATE-999/checker-1'))
     cases.append(('wrong-open-family', repinned(pair, wrong_format),
                   'open crate checker/compiler version mismatch; rebuild object'))
@@ -1004,6 +1009,16 @@ def mutation_cases(pair):
     fragments = list(items(opened[5]))
     require(bool(fragments), 'nonempty fragment fingerprint mutation')
     fragment = list(fields(fragments[0], 401, 7))
+    # Change only the owner. The checked fragment and its content stamp are
+    # untouched; repair the MLFBIN CRC and pair SHA so admission reaches the
+    # owner check. The current producer must not itself emit a retired owner.
+    identity = text(fields(decoded(pair[0], 3, 'CrateInterfaceFields'), 242, 14)[0])
+    members = [name(value)[1] for value in items(fragment[5])]
+    require(current_group_matches(identity, text(fragment[0]), members), 'expected current open group')
+    for label, owner in retired_group_owners(identity, members):
+        changed = node(401, string(owner), *fragment[1:])
+        cases.append((label, repinned(pair, change(5, sequence([changed, *fragments[1:]]))),
+                      'open crate fragment owner mismatch'))
     fragment[1] = string(text(fragment[1]) + '-forged')
     fragments[0] = node(401, *fragment)
     cases.append(('wrong-open-fragment-stamp',

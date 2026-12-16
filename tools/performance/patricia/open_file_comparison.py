@@ -97,10 +97,10 @@ def current_dependency_decoded(raw):
                 seen.add(identity)
     return values[0]
 
-OPEN_FORMATS = {7: 'MLF-OPEN-CRATE-1/checker-1', 8: 'MLF-OPEN-CRATE-2/checker-1'}
+OPEN_FORMAT = 'MLF-OPEN-CRATE-2/checker-1'
 
 def open_document(raw):
-    """C4 same-format view, not a general schema7-to-8 migration checker.
+    """C4 reads the uncompressed schema emitted by these specific fixtures.
 
     The frozen independent codec's original 64 Mi-unit summed-work limit
     remains unchanged, including for these small schema8 C4 fixtures. This is
@@ -109,29 +109,23 @@ def open_document(raw):
     """
     require(isinstance(raw, bytes) and len(raw) >= 20, 'complete open binary header')
     schema = int.from_bytes(raw[16:20], 'little')
-    require(schema in OPEN_FORMATS, 'unsupported open schema')
+    require(schema == 8, 'C4 file controls require the current schema-8 writer')
     document = read_document(raw, schema)
     values = document.values()
     require(tree_document(values, schema) == raw, 'canonical whole open binary bytes')
-    if schema == 7:
-        require(len(values) == 1, 'exactly one schema7 open root')
-        opened = fields(values[0], 430, 6)
-    else:
-        require(bool(values), 'open header root required')
-        header = fields(values[0], 432, 6)
-        require(header[5][0] == 'int' and header[5][1] == len(values) - 1,
-                'open fragment count mismatch')
-        opened = (*header[:5], sequence(values[1:]))
-    require(text(opened[0]) == OPEN_FORMATS[schema], 'wrong open package family')
+    require(bool(values), 'open header root required')
+    header = fields(values[0], 432, 6)
+    require(header[5][0] == 'int' and header[5][1] == len(values) - 1,
+            'open fragment count mismatch')
+    opened = (*header[:5], sequence(values[1:]))
+    require(text(opened[0]) == OPEN_FORMAT, 'wrong open package family')
     for fragment in items(opened[5]):
         fields(fragment, 401, 7)
     return schema, opened
 
 def open_bytes(schema, opened):
     """Native-negative fixture writer; retain the original wire family."""
-    require(schema in OPEN_FORMATS, 'unsupported fixture open schema')
-    if schema == 7:
-        return tree_document([node(430, *opened)], 7)
+    require(schema == 8, 'unsupported fixture open schema')
     fragments = items(opened[5])
     header = node(432, *opened[:5], ('int', len(fragments)))
     return tree_document([header, *fragments], 8)
@@ -478,15 +472,6 @@ def select_original_linked(term, fragments, entry):
                       'only_unreachable_outer_declarations_omitted': True}
 
 
-def compare_open_file(closed_files, open_files, dependency_interfaces,
-                      audited_open_files, closed_linked_bytes, open_linked_bytes,
-                      entry_selection=False):
-    try:
-        return _compare(closed_files, open_files, dependency_interfaces,
-                        audited_open_files, closed_linked_bytes, open_linked_bytes, entry_selection)
-    except Invalid as error:
-        raise ComparisonError(str(error)) from error
-
 def compact_group_owner(crate, members):
     escaped = ''.join(c if c.isascii() and c.isalnum() and c != 'z' else
                       'zz' if c == 'z' else 'z' + format(ord(c), 'x') + 'z' for c in crate)
@@ -516,20 +501,6 @@ def fragment_equal(parameters, opened_parameters, closed, opened):
         return linked_equal(closed, opened)
     except ComparisonError as error:
         raise ComparisonError('complete original fragment body changed: ' + str(error)) from error
-
-
-def _compare(closed_files, open_files, dependency_interfaces,
-             audited_open_files, closed_linked_bytes, open_linked_bytes, entry_selection):
-    suffixes = {'.mlfci', '.mlfco'}
-    for values in (closed_files, open_files, audited_open_files):
-        require(set(values) == suffixes, 'complete exact artifact file inventory')
-    ci = decoded(closed_files['.mlfci'], 3, 'CrateInterfaceFields')
-    closed = fields(decoded(closed_files['.mlfco'], 4, 'CrateObjectFields'), 243, 3)
-    require(closed[0] == node(6), 'expected ordinary nonlegacy closed family')
-    require(closed[1] == ci, 'closed embedded/paired interface mismatch')
-    old_linked = decoded(closed_linked_bytes, 6, 'XTerm')
-    return compare_semantics(ci, items(closed[2]), old_linked, open_files, dependency_interfaces,
-                             audited_open_files, open_linked_bytes, entry_selection=entry_selection)
 
 
 def independent_reference(value):
@@ -562,26 +533,23 @@ def compare_frozen_file(oracle, open_files, dependency_interfaces, audited_open_
                                  independent_reference(oracle['units']),
                                  independent_reference(oracle['linked']),
                                  open_files, dependency_interfaces, audited_open_files, open_linked_bytes,
-                                 entry_selection=True, portable=True)
+                                 entry_selection=True)
     except Invalid as error:
         raise ComparisonError(str(error)) from error
 
 
 def compare_semantics(ci, units, old_linked, open_files, dependency_interfaces,
-                      audited_open_files, open_linked_bytes, *, entry_selection, portable=False):
+                      audited_open_files, open_linked_bytes, *, entry_selection):
     suffixes = {'.mlfci', '.mlfco'}
     require(set(open_files) == suffixes and set(audited_open_files) == suffixes,
             'complete exact artifact file inventory')
     oi = decoded(open_files['.mlfci'], 3, 'CrateInterfaceFields')
     open_schema, opened = open_document(open_files['.mlfco'])
     cf, of = fields(ci, 242, 14), fields(oi, 242, 14)
-    if portable:
-        require(open_schema == 8, 'C4 file controls require the current schema-8 writer')
-    interface_compare = fields(portable_interface(oi), 242, 14) if portable else of
+    interface_compare = fields(portable_interface(oi), 242, 14)
     require(all(cf[i] == interface_compare[i] for i in range(14) if i != 11),
             'complete interface content changed')
     require(text(of[11]) == hashlib.sha256(open_files['.mlfco']).hexdigest(), 'actual open object SHA mismatch')
-    require(text(opened[0]) == OPEN_FORMATS[open_schema], 'wrong open package family')
     compatibility = compatibility_identity()
     require(text(opened[1]) == compatibility, 'wrong checker/compiler compatibility identity')
     dependencies = [current_dependency_decoded(raw) for raw in dependency_interfaces]
@@ -628,8 +596,7 @@ def compare_semantics(ci, units, old_linked, open_files, dependency_interfaces,
         hf = fields(header, 240, 8)
         group, receipt, data_names, parameters, body, owned, used = fields(fragment, 401, 7)
         members = [name(value)[1] for value in items(owned)]
-        require((not portable and group == hf[0]) or
-                match_group_identity(rootid, text(hf[0]), text(group), members),
+        require(match_group_identity(rootid, text(hf[0]), text(group), members),
                 'ordered fragment identity changed')
         group_name = text(group)
         require(group_name not in groups, 'duplicate fragment group')
@@ -693,8 +660,8 @@ def compare_semantics(ci, units, old_linked, open_files, dependency_interfaces,
     if entry_selection:
         old_linked, selection = select_original_linked(old_linked, fragments, text(of[10]))
     linked = linked_equal(old_linked, new_linked)
-    return {'comparison': ('frozen-semantic-to-' if portable else 'explicit-schema-4-to-') + str(open_schema), 'open_wire_schema': open_schema,
-            'audit_scope': 'exact same-format pair; not schema7-to-8 migration', 'groups': group_reports,
+    return {'comparison': 'frozen-semantic-to-' + str(open_schema), 'open_wire_schema': open_schema,
+            'audit_scope': 'exact current schema-8 pair', 'groups': group_reports,
             'fragment_count': len(groups), 'group_count': len(groups), 'binding_reference_count': len(br),
             'datatype_reference_count': len(dr), 'compatibility_identity': compatibility,
             'interface_content_exact': True, 'all_original_fragment_bodies_exact': all_bodies_exact,
@@ -702,8 +669,7 @@ def compare_semantics(ci, units, old_linked, open_files, dependency_interfaces,
             'audited_rebuild_original_bytes_equal': True, 'linked': linked,
             'entry_selection': selection,
             'native_validation_required': ('Public read/link and Open.audit of the current pair; '
-                                           'retained reference from the authenticated historical linker.' if portable
-                                           else 'Public read/link of both originals, old checksums and Open.audit with returned fragments.')}
+                                           'retained reference from the authenticated historical linker.')}
 
 def current_open_mutations(open_files):
     """Mutations retain a valid binary frame and exclude unrelated inputs."""
@@ -756,28 +722,3 @@ def make_current_negatives(open_files):
          'required_error_fragment': None},
         {'name': 'object-sha-disagrees', 'files': checksum, 'expected_helper_exit': 1,
          'required_error_fragment': 'open crate SHA mismatch'}]
-
-
-def make_native_negatives(closed_files, open_files):
-    """Frozen cross-format comparison unit tests, not a production route."""
-    receipt, used = current_open_mutations(open_files)
-    ci = decoded(closed_files['.mlfci'], 3, 'CrateInterfaceFields')
-    co = list(fields(decoded(closed_files['.mlfco'], 4, 'CrateObjectFields'), 243, 3))
-    cif = list(fields(ci, 242, 14))
-    cif[11] = string(text(cif[11]) + ':c4-corrupt-checksum')
-    corrupt_interface = node(242, *cif)
-    co[1] = corrupt_interface
-    checksum = {'.mlfci': tree_document([corrupt_interface], 3),
-                '.mlfco': tree_document([node(243, *co)], 4)}
-    return [
-        {'name': 'receipt-sha-recomputed', 'closed_files': dict(closed_files),
-         'open_files': receipt, 'expected_helper_exit': 1,
-         'expected_compare_rejection': False,
-         'required_error_fragment': 'open crate fragment fingerprint mismatch'},
-        {'name': 'used-inventory-sha-recomputed', 'closed_files': dict(closed_files),
-         'open_files': used, 'expected_helper_exit': 0,
-         'expected_compare_rejection': True, 'required_error_fragment': None},
-        {'name': 'old-object-checksum', 'closed_files': checksum,
-         'open_files': dict(open_files), 'expected_helper_exit': 1,
-         'expected_compare_rejection': False,
-         'required_error_fragment': 'crate object checksum mismatch'}]

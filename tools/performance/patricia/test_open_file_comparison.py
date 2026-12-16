@@ -27,73 +27,107 @@ def linked(one=101, two=102):
     return N(84, L([]), N(75, X(one, 'main'), N(77, I(7)),
                  N(75, X(two, 'unused'), N(70, X(one, 'main')), N(70, X(one, 'main')))))
 
-def fixture(schema=7):
+def owner(member):
+    return C.pack(['MLF-OPEN-GROUP-3', 'fixture', C.pack([C.pack(['raw', member])])])
+
+
+def query(member):
+    encode = lambda value: ''.join(str(ord(ch)) + '_' for ch in value)
+    return 'Query_' + encode('fixture') + 'z_' + encode(member)
+
+
+def fixture():
     ci = iface('native-vetted-closed-checksum')
     explicit = N(27, S('Box'), L([N(2, S('a'), N(10))]),
                  L([N(25, S('Box'), L([N(20, S('a'))]))]))
     units, fragments = [], []
-    for group, own, value, params, uses in [
-            ('g-main', X(1, 'main'), N(77, I(7)), [], []),
-            ('g-unused', X(2, 'unused'), N(70, X(3, 'main')), [X(3, 'main')], [X(3, 'main')])]:
+    for member, own, value, params, uses in [
+            ('main', X(1, 'main'), N(77, I(7)), [], []),
+            ('unused', X(2, 'unused'), N(70, X(3, 'main')), [X(3, 'main')], [X(3, 'main')])]:
         body = N(75, own, value, UNIT)
         closed = body
         for parameter in reversed(params):
             closed = N(71, parameter, TY, closed)
-        header = N(240, S(group), L([]), L([]), L([explicit]), L([]), L([]),
+        header = N(240, S(query(member)), L([]), L([]), L([explicit]), L([]), L([]),
                    L([N(2, C.fields(own, 31, 2)[1], TY)]), S('native-vetted-fragment-checksum'))
         units.append(N(241, header, N(84, L([explicit]), closed)))
-        fragments.append(N(401, S(group), S('native-audited-receipt'), L([S('Box')]),
+        fragments.append(N(401, S(owner(member)), S('native-audited-receipt'), L([S('Box')]),
                            L(params), body, L([own]), L(uses)))
     simple = C.items(C.fields(ci, 242, 14)[8])[0]
-    package = N(430, S({7: 'MLF-OPEN-CRATE-1/checker-1', 8: 'MLF-OPEN-CRATE-2/checker-1'}[schema]), S(C.compatibility_identity()),
+    package = (S('MLF-OPEN-CRATE-2/checker-1'), S(C.compatibility_identity()),
         S(C.pack([C.interface_association(ci)])),
         L([N(2, S(key), S(C.fingerprint(TY))) for key in ['main', 'unused']]),
         L([N(2, S('Box'), S(C.fingerprint(C.declaration_hash_value(simple))))]), L(fragments))
     old = {'.mlfci': C.tree_document([ci], 3),
            '.mlfco': C.tree_document([N(243, N(6), ci, L(units))], 4)}
-    opened = refresh(package, schema=schema)
+    opened = refresh(package)
     return {'closed_files': old, 'open_files': opened, 'dependency_interfaces': [],
             'audited_open_files': dict(opened),
             'closed_linked_bytes': C.tree_document([linked()], 6),
             'open_linked_bytes': C.tree_document([linked(111, 112)], 6)}
 
-def refresh(package, interface=None, schema=7):
-    # Independent handwritten fixture framing, not the adapter under test.
-    fs = C.fields(package, 430, 6)
+def refresh(fs, interface=None):
+    # Independently authored current framing; the adapter is not the writer.
     fragments = C.items(fs[5])
-    raw = C.tree_document([package], 7) if schema == 7 else C.tree_document(
-        [N(432, *fs[:5], I(len(fragments))), *fragments], 8)
+    raw = C.tree_document([N(432, *fs[:5], I(len(fragments))), *fragments], 8)
+    return paired(raw, interface)
+
+
+def paired(raw, interface=None):
     interface = iface('') if interface is None else interface
     fields = list(C.fields(interface, 242, 14))
     fields[11] = S(hashlib.sha256(raw).hexdigest())
     return {'.mlfco': raw, '.mlfci': C.tree_document([N(242, *fields)], 3)}
 
 def fixture_package(raw):
-    # Test-only view for mutations, independent of C.open_document/open_bytes.
-    schema = int.from_bytes(raw[16:20], 'little')
-    roots = C.read_document(raw, schema).values()
-    if schema == 7:
-        return schema, roots[0]
+    roots = C.read_document(raw, 8).values()
     header = C.fields(roots[0], 432, 6)
-    return schema, N(430, *header[:5], L(roots[1:]))
+    return (*header[:5], L(roots[1:]))
+
+
+def retired_pair():
+    package = fixture_package(fixture()['open_files']['.mlfco'])
+    old = N(430, S('MLF-OPEN-CRATE-1/checker-1'), *package[1:])
+    return paired(C.tree_document([old], 7))
+
+
+def compare_current(closed_files, open_files, dependency_interfaces, audited_open_files,
+                    closed_linked_bytes, open_linked_bytes, entry_selection=False):
+    # Only this test synthesizes an explicit checked-closed companion.
+    # The production gate always consumes a frozen semantic reference.
+    try:
+        C.require(set(closed_files) == {'.mlfci', '.mlfco'}, 'complete exact artifact file inventory')
+        ci = C.decoded(closed_files['.mlfci'], 3, 'CrateInterfaceFields')
+        closed = C.fields(C.decoded(closed_files['.mlfco'], 4, 'CrateObjectFields'), 243, 3)
+        C.require(closed[0] == N(6), 'expected current closed family')
+        C.require(closed[1] == ci, 'closed embedded/paired interface mismatch')
+        semantic = C.portable_interface(ci)
+        wanted = list(C.fields(ci))
+        actual = list(C.fields(C.decoded(open_files['.mlfci'], 3)))
+        C.require(wanted[:11] + wanted[12:] == actual[:11] + actual[12:],
+                  'complete interface content changed')
+        linked_term = C.decoded(closed_linked_bytes, 6, 'XTerm')
+        return C.compare_semantics(semantic, C.items(closed[2]), linked_term, open_files,
+                                   dependency_interfaces, audited_open_files, open_linked_bytes,
+                                   entry_selection=entry_selection)
+    except C.Invalid as error:
+        raise C.ComparisonError(str(error)) from error
 
 def mutate(data, callback, audit=True):
     result = copy.deepcopy(data)
-    schema, package = fixture_package(result['open_files']['.mlfco'])
-    root = list(C.fields(package, 430, 6))
+    root = list(fixture_package(result['open_files']['.mlfco']))
     callback(root)
-    result['open_files'] = refresh(N(430, *root), schema=schema)
+    result['open_files'] = refresh(root)
     if audit:
         result['audited_open_files'] = dict(result['open_files'])
     return result
 
 class ComparatorControls(unittest.TestCase):
-    schema = 7
     def setUp(self):
-        self.data = fixture(self.schema)
+        self.data = fixture()
     def rejects(self, data, message=None):
         with self.assertRaises(C.ComparisonError) as error:
-            C.compare_open_file(**data)
+            compare_current(**data)
         if message:
             self.assertIn(message, str(error.exception))
     def test_own_artifacts_reject_dependency_only_primitive_codes(self):
@@ -106,30 +140,30 @@ class ComparatorControls(unittest.TestCase):
             data['closed_linked_bytes'] = raw
             data['open_linked_bytes'] = raw
             with self.assertRaisesRegex(C.ComparisonError, 'closed primitive ABI'):
-                C.compare_open_file(**data)
+                compare_current(**data)
         allowed = C.tree_document([N(81, N(32, I(131)), L([]))], 6)
         C.decoded(allowed, 6, 'XTerm')
 
 
     def test_positive_complete_private_body_and_linked_alpha(self):
-        result = C.compare_open_file(**self.data)
+        result = compare_current(**self.data)
         self.assertEqual(result['fragment_count'], 2)
-        self.assertEqual(result['open_wire_schema'], self.schema)
-        self.assertEqual(result['comparison'], 'explicit-schema-4-to-' + str(self.schema))
+        self.assertEqual(result['open_wire_schema'], 8)
+        self.assertEqual(result['comparison'], 'frozen-semantic-to-8')
         self.assertTrue(result['all_original_fragment_bodies_exact'])
         self.assertEqual(result['linked']['changed_identity_pairs'], [(101,111),(102,112)])
         self.assertEqual([g['all_star_representation_pairs'] for g in result['groups']], [1,1])
 
     def test_rejects_frontend_metadata_divergence(self):
         data = copy.deepcopy(self.data)
-        schema, package = fixture_package(data['open_files']['.mlfco'])
+        package = fixture_package(data['open_files']['.mlfco'])
         altered_fields = list(C.fields(C.decoded(data['open_files']['.mlfci'], 3), 242, 14))
         altered_fields[13] = N(220, L([]), L([]), L([N(3, S('Box'), S('Box'), S('wrap'))]),
                                L([]), L([]), L([]))
         altered_iface = N(242, *altered_fields)
-        package_fields = list(C.fields(package, 430, 6))
+        package_fields = list(package)
         package_fields[2] = S(C.pack([C.interface_association(altered_iface)]))
-        data['open_files'] = refresh(N(430, *package_fields), altered_iface, schema=schema)
+        data['open_files'] = refresh(package_fields, altered_iface)
         data['audited_open_files'] = dict(data['open_files'])
         self.rejects(data, 'complete interface content changed')
     def test_positive_external_scheme_alpha_and_negative_capture(self):
@@ -148,17 +182,17 @@ class ComparatorControls(unittest.TestCase):
         data = copy.deepcopy(self.data)
         data['open_linked_bytes'] = C.tree_document([
             N(84, L([]), N(75, X(111, 'main'), N(77, I(7)), N(70, X(111, 'main'))))], 6)
-        result = C.compare_open_file(**data, entry_selection=True)
-        self.assertEqual(result['entry_selection']['selected_groups'], ['g-main'])
-        self.assertEqual(result['entry_selection']['omitted_groups'], ['g-unused'])
+        result = compare_current(**data, entry_selection=True)
+        self.assertEqual(result['entry_selection']['selected_groups'], [owner('main')])
+        self.assertEqual(result['entry_selection']['omitted_groups'], [owner('unused')])
         self.assertEqual(result['entry_selection']['omitted_declarations'], ['unused'])
         self.assertTrue(result['all_original_fragment_bodies_exact'])
         # Keeping the unreachable binding or dropping the required entry both fail.
         with self.assertRaises(C.ComparisonError):
-            C.compare_open_file(**self.data, entry_selection=True)
+            compare_current(**self.data, entry_selection=True)
         data['open_linked_bytes'] = C.tree_document([N(84, L([]), N(70, X(111, 'main')))], 6)
         with self.assertRaises(C.ComparisonError):
-            C.compare_open_file(**data, entry_selection=True)
+            compare_current(**data, entry_selection=True)
 
     def test_selection_live_dependency_and_swapped_owner_rejected(self):
         own, imported, other = X(1, 'main'), X(3, 'unused'), X(2, 'unused')
@@ -201,8 +235,8 @@ class ComparatorControls(unittest.TestCase):
 
     def test_wrong_binary_family(self):
         data = copy.deepcopy(self.data)
-        schema, root = fixture_package(data['open_files']['.mlfco'])
-        data['open_files']['.mlfco'] = C.tree_document([root],4)
+        roots = C.read_document(data['open_files']['.mlfco'], 8).values()
+        data['open_files'] = paired(C.tree_document(roots, 4))
         data['audited_open_files'] = dict(data['open_files'])
         self.rejects(data)
     def test_wrong_declared_family(self):
@@ -222,16 +256,16 @@ class ComparatorControls(unittest.TestCase):
         self.rejects(mutate(self.data,change),'body changed')
     def test_interface_content_changed(self):
         data = copy.deepcopy(self.data)
-        schema, root = fixture_package(data['open_files']['.mlfco'])
+        root = fixture_package(data['open_files']['.mlfco'])
         fields = list(C.fields(C.decoded(data['open_files']['.mlfci'],3),242,14))
         fields[2] = L([S('Other')])
-        data['open_files'] = refresh(root,N(242,*fields),schema=schema)
+        data['open_files'] = refresh(root, N(242, *fields))
         data['audited_open_files'] = dict(data['open_files'])
         self.rejects(data,'interface content')
     def test_ownership_changed(self):
         def change(root):
             entries=list(C.items(root[5])); fs=list(C.fields(entries[1],401,7))
-            fs[5]=L([X(9,'main')]);entries[1]=N(401,*fs);root[5]=L(entries)
+            fs[5]=L([X(9,'unused')]);entries[1]=N(401,*fs);root[5]=L(entries)
         self.rejects(mutate(self.data,change),'owned binder')
     def test_duplicate_group(self):
         def change(root):
@@ -255,27 +289,28 @@ class ComparatorControls(unittest.TestCase):
     def test_interface_association(self):
         self.rejects(mutate(self.data,lambda root:root.__setitem__(2,S('changed'))),'association')
     def test_receipt_with_recomputed_outer_sha_requires_real_audit(self):
-        negative=C.make_native_negatives(self.data['closed_files'],self.data['open_files'])[0]
-        data=copy.deepcopy(self.data);data['open_files']=negative['open_files']
+        negative = C.make_current_negatives(self.data['open_files'])[0]
+        data = copy.deepcopy(self.data); data['open_files'] = negative['files']
         self.rejects(data,'audited rebuild')
         self.assertEqual(negative['expected_helper_exit'],1)
         self.assertEqual(negative['required_error_fragment'], 'open crate fragment fingerprint mismatch')
     def test_used_inventory_with_recomputed_sha_and_matching_audit(self):
-        negative=C.make_native_negatives(self.data['closed_files'],self.data['open_files'])[1]
-        data=copy.deepcopy(self.data);data['open_files']=negative['open_files']
+        negative = C.make_current_negatives(self.data['open_files'])[1]
+        data = copy.deepcopy(self.data); data['open_files'] = negative['files']
         data['audited_open_files']=dict(data['open_files'])
         self.rejects(data,'used-name inventory')
         self.assertEqual(negative['expected_helper_exit'],0)
-    def test_native_mutator_contract_and_old_checksum_outer_consistency(self):
-        negatives=C.make_native_negatives(self.data['closed_files'],self.data['open_files'])
-        self.assertEqual(len(negatives),3)
-        for case in negatives[:2]:
-            files=case['open_files'];fields=C.fields(C.decoded(files['.mlfci'],3),242,14)
-            self.assertEqual(C.text(fields[11]),hashlib.sha256(files['.mlfco']).hexdigest())
-        old=negatives[2]['closed_files'];ci=C.decoded(old['.mlfci'],3)
-        self.assertEqual(C.fields(C.decoded(old['.mlfco'],4),243,3)[1],ci)
-        self.assertNotEqual(old,self.data['closed_files'])
-        self.assertEqual(negatives[2]['expected_helper_exit'],1)
+    def test_checked_closed_companion_requires_current_mode_and_paired_metadata(self):
+        ci = C.decoded(self.data['closed_files']['.mlfci'], 3)
+        co = list(C.fields(C.decoded(self.data['closed_files']['.mlfco'], 4), 243, 3))
+        self.assertEqual(co[1], ci)
+        for index, value, reason in [(0, N(7), 'expected current closed family'),
+                                     (1, iface('different'), 'embedded/paired interface mismatch')]:
+            data = copy.deepcopy(self.data)
+            updated = list(co)
+            updated[index] = value
+            data['closed_files']['.mlfco'] = C.tree_document([N(243, *updated)], 4)
+            self.rejects(data, reason)
     def test_nonstar_declaration_is_not_erased(self):
         simple=C.items(C.fields(iface('x'),242,14)[8])[0]
         fs=list(C.fields(simple,26,3));fs[1]=L([N(2,S('a'),N(11,N(10),N(10)))])
@@ -309,15 +344,6 @@ class ComparatorControls(unittest.TestCase):
     def test_extra_artifact_file_rejected(self):
         data=copy.deepcopy(self.data);data['open_files']['extra']=b''
         self.rejects(data,'file inventory')
-
-
-class RootPackageComparatorControls(ComparatorControls):
-    """Every inherited semantic mutation also runs on handwritten schema8.
-
-    Historical schema7 remains a same-format synthetic boundary control.
-    Real schema7-to-8 migration belongs to the separate shared integration gate.
-    """
-    schema = 8
 
     def changed_roots(self, callback, schema=8):
         data = copy.deepcopy(self.data)
@@ -369,14 +395,11 @@ class RootPackageComparatorControls(ComparatorControls):
                 self.rejects(self.changed_roots(mutation))
 
     def test_schema_dispatch_marker_cross_mismatch_and_no_fallback(self):
-        self.rejects(self.changed_roots(lambda roots: None, schema=7))
-        old = fixture(7)
-        root = C.decoded(old['open_files']['.mlfco'], 7)
-        old['open_files']['.mlfco'] = C.tree_document([root, root], 7)
+        self.rejects(self.changed_roots(lambda roots: None, schema=7), 'schema-8 writer')
+        old = copy.deepcopy(self.data)
+        old['open_files'] = retired_pair()
         old['audited_open_files'] = dict(old['open_files'])
-        self.rejects(old, 'exactly one')
-        old = fixture(7)
-        self.rejects(mutate(old, lambda fs: fs.__setitem__(0, S('MLF-OPEN-CRATE-2/checker-1'))), 'family')
+        self.rejects(old, 'schema-8 writer')
         self.rejects(mutate(self.data, lambda fs: fs.__setitem__(0, S('MLF-OPEN-CRATE-1/checker-1'))), 'family')
 
     def test_complete_multi_root_roundtrip_retains_global_sharing(self):
@@ -404,10 +427,10 @@ class RootPackageComparatorControls(ComparatorControls):
 
     def test_native_mutators_keep_all_unmodified_header_and_final_fields(self):
         original = C.read_document(self.data['open_files']['.mlfco'], 8).values()
-        negatives = C.make_native_negatives(self.data['closed_files'], self.data['open_files'])
+        negatives = C.make_current_negatives(self.data['open_files'])
         self.assertEqual([case['expected_helper_exit'] for case in negatives], [1, 0, 1])
         for index, case in enumerate(negatives[:2]):
-            files = case['open_files']
+            files = case['files']
             document = C.read_document(files['.mlfco'], 8)
             roots = document.values()
             self.assertEqual(roots[0], original[0])
@@ -420,29 +443,19 @@ class RootPackageComparatorControls(ComparatorControls):
             self.assertEqual(C.tree_document(roots, 8), files['.mlfco'])
             ci = C.fields(C.decoded(files['.mlfci'], 3), 242, 14)
             self.assertEqual(C.text(ci[11]), hashlib.sha256(files['.mlfco']).hexdigest())
-        self.assertEqual(negatives[2]['open_files'], self.data['open_files'])
+        self.assertEqual(negatives[2]['files']['.mlfco'], self.data['open_files']['.mlfco'])
 
 class FrozenSessionControls(unittest.TestCase):
     """The real runner consumes a semantic reference and current owners only."""
 
     def setUp(self):
         import json
-        data = fixture(8)
+        data = fixture()
         _, _, units = C.fields(C.decoded(data['closed_files']['.mlfco'], 4), 243, 3)
-        _, package = fixture_package(data['open_files']['.mlfco'])
-        package = list(C.fields(package, 430, 6))
-        self.fragments, expected = [], []
-        encode = lambda value: ''.join(str(ord(ch)) + '_' for ch in value)
-        self.groups = []
-        for member, unit, fragment in zip(['main', 'unused'], C.items(units), C.items(package[5])):
-            header, term = C.fields(unit, 241, 2)
-            legacy = 'Query_' + encode('fixture') + 'z_' + encode(member)
-            expected.append(N(241, N(240, S(legacy), *C.fields(header, 240, 8)[1:]), term))
-            owner = C.pack(['MLF-OPEN-GROUP-3', 'fixture', C.pack([C.pack(['raw', member])])])
-            self.groups.append(owner)
-            self.fragments.append(N(401, S(owner), *C.fields(fragment, 401, 7)[1:]))
-        package[5] = L(self.fragments)
-        self.opened = refresh(N(430, *package), schema=8)
+        expected = C.items(units)
+        self.opened = data['open_files']
+        self.fragments = C.items(fixture_package(self.opened['.mlfco'])[5])
+        self.groups = [owner('main'), owner('unused')]
         self.reference = json.loads(json.dumps({'interface': iface(''), 'units': expected,
                                                'linked': linked()}))
         self.selected = C.tree_document([
@@ -474,17 +487,16 @@ class FrozenSessionControls(unittest.TestCase):
             self.compare(cases[2]['files'])
 
     def test_historical_owner_not_accepted_as_current(self):
-        _, package = fixture_package(self.opened['.mlfco'])
-        fs = list(C.fields(package))
+        fs = list(fixture_package(self.opened['.mlfco']))
         old = C.fields(C.fields(C.independent_reference(self.reference['units'][0]))[0])[0]
         for invalid in [old, S(C.pack(['MLF-OPEN-GROUP-1', 'fixture', C.pack(['main'])]))]:
             fs[5] = L([N(401, invalid, *C.fields(self.fragments[0])[1:]), self.fragments[1]])
             with self.assertRaisesRegex(C.ComparisonError, 'ordered fragment identity changed'):
-                self.compare(refresh(N(430, *fs), schema=8))
+                self.compare(refresh(fs))
 
     def test_old_wire_is_not_a_current_semantic_positive(self):
         with self.assertRaisesRegex(C.ComparisonError, 'schema-8 writer'):
-            self.compare(fixture(7)['open_files'])
+            self.compare(retired_pair())
 
     def test_dependency_location_only_exact_pinned_builtin(self):
         fs = list(C.fields(iface('')))
@@ -663,12 +675,12 @@ class CurrentDependencyV13Controls(unittest.TestCase):
         data['dependency_interfaces'] = [self.dependency([('MLF.Primitive', [self.entity(136)])])]
         with mock.patch.object(C, 'current_dependency_decoded', side_effect=C.ComparisonError('current dependency route')) as current:
             with self.assertRaisesRegex(C.ComparisonError, 'current dependency route'):
-                C.compare_open_file(**data)
+                compare_current(**data)
         current.assert_called_once_with(data['dependency_interfaces'][0])
 
     def test_complete_synthetic_136_dependency_closure_and_association(self):
         # Synthetic native-helper preconditions only, not a native admission
-        # claim. Exercise the entire comparator in both retained wire families.
+        # claim. Exercise the entire comparator on the exact current framing.
         dep_fields = list(C.fields(C.decoded(self.dependency(
             [('MLF.Primitive', [self.entity(136)])]), 3), 242, 14))
         dep_fields[0] = S('primitive-dependency')
@@ -679,38 +691,37 @@ class CurrentDependencyV13Controls(unittest.TestCase):
         dep = N(242, *dep_fields)
         dependency_bytes = C.tree_document([dep], 3)
         C.current_dependency_decoded(dependency_bytes)
-        for schema in (7, 8):
-            data = fixture(schema)
-            root_fields = list(C.fields(C.decoded(data['closed_files']['.mlfci'], 3), 242, 14))
-            root_fields[1] = L([N(3, S('primitive-dependency'),
-                                     S('synthetic-dependency-receipt'), S('synthetic-source-identity'))])
-            root = N(242, *root_fields)
-            closed = list(C.fields(C.decoded(data['closed_files']['.mlfco'], 4), 243, 3))
-            closed[1] = root
-            data['closed_files'] = {'.mlfci': C.tree_document([root], 3),
-                                    '.mlfco': C.tree_document([N(243, *closed)], 4)}
-            _, package = fixture_package(data['open_files']['.mlfco'])
-            package_fields = list(C.fields(package, 430, 6))
-            package_fields[2] = S(C.pack([C.interface_association(root), C.interface_association(dep)]))
-            data['open_files'] = refresh(N(430, *package_fields), root, schema=schema)
-            data['audited_open_files'] = dict(data['open_files'])
-            data['dependency_interfaces'] = [dependency_bytes]
-            result = C.compare_open_file(**data)
-            self.assertEqual(result['open_wire_schema'], schema)
-            self.assertEqual(result['fragment_count'], 2)
-            self.assertTrue(result['interface_content_exact'])
-            self.assertTrue(result['all_original_fragment_bodies_exact'])
-            self.assertTrue(result['audited_rebuild_original_bytes_equal'])
-            missing = copy.deepcopy(data)
-            missing['dependency_interfaces'] = []
-            with self.assertRaisesRegex(C.ComparisonError, 'missing complete dependency'):
-                C.compare_open_file(**missing)
-            stale = copy.deepcopy(data)
-            package_fields[2] = S(C.pack([C.interface_association(root)]))
-            stale['open_files'] = refresh(N(430, *package_fields), root, schema=schema)
-            stale['audited_open_files'] = dict(stale['open_files'])
-            with self.assertRaisesRegex(C.ComparisonError, 'complete interface association mismatch'):
-                C.compare_open_file(**stale)
+        data = fixture()
+        root_fields = list(C.fields(C.decoded(data['closed_files']['.mlfci'], 3), 242, 14))
+        root_fields[1] = L([N(3, S('primitive-dependency'),
+                                 S('synthetic-dependency-receipt'), S('synthetic-source-identity'))])
+        root = N(242, *root_fields)
+        closed = list(C.fields(C.decoded(data['closed_files']['.mlfco'], 4), 243, 3))
+        closed[1] = root
+        data['closed_files'] = {'.mlfci': C.tree_document([root], 3),
+                                '.mlfco': C.tree_document([N(243, *closed)], 4)}
+        package = fixture_package(data['open_files']['.mlfco'])
+        package_fields = list(package)
+        package_fields[2] = S(C.pack([C.interface_association(root), C.interface_association(dep)]))
+        data['open_files'] = refresh(package_fields, root)
+        data['audited_open_files'] = dict(data['open_files'])
+        data['dependency_interfaces'] = [dependency_bytes]
+        result = compare_current(**data)
+        self.assertEqual(result['open_wire_schema'], 8)
+        self.assertEqual(result['fragment_count'], 2)
+        self.assertTrue(result['interface_content_exact'])
+        self.assertTrue(result['all_original_fragment_bodies_exact'])
+        self.assertTrue(result['audited_rebuild_original_bytes_equal'])
+        missing = copy.deepcopy(data)
+        missing['dependency_interfaces'] = []
+        with self.assertRaisesRegex(C.ComparisonError, 'missing complete dependency'):
+            compare_current(**missing)
+        stale = copy.deepcopy(data)
+        package_fields[2] = S(C.pack([C.interface_association(root)]))
+        stale['open_files'] = refresh(package_fields, root)
+        stale['audited_open_files'] = dict(stale['open_files'])
+        with self.assertRaisesRegex(C.ComparisonError, 'complete interface association mismatch'):
+            compare_current(**stale)
 
 
 if __name__=='__main__':

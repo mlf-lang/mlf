@@ -38,12 +38,12 @@ capitalized prefix uses `pack(["type", suffix])`. All other names use
 recoverable. Membership, duplicates, namespace and original canonical ordering
 are preserved.
 
-Readers also recognize the exact version-2 decimal-prefix owner, version-1 full
-owner and legacy query owner for the same complete member inventory. This owner
-compatibility does not make old declaration names interchangeable with `c1`
-names. Dependencies compiled with the old definition-name convention must be
-rebuilt. The compiler rejects their inconsistent exports; it does not silently
-reinterpret their binders. Regenerate the builtin data and package lock when
+Both writing and reading require the exact version-3 owner for the crate and
+its complete, nonempty set of bindings. Rebuild objects with version-1 full,
+version-2 decimal-prefix or standalone `Query_` owners. `Query_` remains the
+standalone unit spelling, not an alternative spelling in an open package.
+The compiler rejects inconsistent declaration names rather than silently
+reinterpreting their binders. Regenerate the builtin data and package lock when
 changing the compiler sources.
 
 The MLFBIN layout, typed syntax tags and primitive codes are unchanged. The name
@@ -55,7 +55,8 @@ producer hashes still authenticate the actual builtin and cache inputs.
 `tools/shared/fixtures/OwnerEncodingControls.hs` checks the actual host APIs
 against an independent hexadecimal/scalar oracle, including ASCII, Unicode
 boundaries, NUL, literal escape-looking strings, namespace/parent identity,
-component separation, long inputs, rendering bounds and old/new owner forms.
+component separation, long inputs, rendering bounds, current owners and
+rejection of historical owner spellings.
 It runs in the signed-chain regression path.
 
 `tools/shared/test_compact_names.py` additionally isolates the exact production

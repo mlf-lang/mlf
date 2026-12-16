@@ -63,20 +63,24 @@ main = do
         names = [value ++ "a", ty ++ "T", "raw:λ", "module_c1_other_a", value ++ "b", legacy]
         c = B.literal crate
         encoded xs = S.compactOpenGroupName c (map B.literal xs)
-        matches xs owner = A.openGroupOwnerMatches c (map B.literal (sort xs)) owner
+        matches xs owner = A.openGroupOwnerMatches c (map B.literal xs) owner
     forM_ [[], take 1 names, take 2 names, names, reverse names, ["ab", "c"], ["a", "bc"]] $ \xs -> do
       let owner = encoded xs
       need "independent canonical owner bytes" (B.unpack owner == reference3 crate xs)
       need "exact compact owner admission" (matches xs owner == not (null xs))
-      need "v2 bytes remain independently specified"
-        (B.unpack (S.compactOpenGroupNameV2 c (map B.literal xs)) == reference2 crate xs)
-      if null xs then pure () else do
-        need "v2 owner still admitted" (matches xs (B.literal (reference2 crate xs)))
-        need "existing framed owner still admitted" (matches xs (S.openGroupName c (map B.literal xs)))
-        need "legacy owner still admitted" (matches xs (S.queryGroupName c (map B.literal (sort xs))))
-        need "trailing owner bytes rejected" (not (matches xs (B.literal (B.unpack owner ++ "x"))))
-        need "wrong crate rejected" (not (A.openGroupOwnerMatches "different crate" (map B.literal (sort xs)) owner))
-        need "changed complete inventory rejected" (not (matches (xs ++ ["extra"]) owner))
+      let v1 = frame ["MLF-OPEN-GROUP-1", crate, frame (sort xs)]
+          v2 = reference2 crate xs
+      need "v1 framed owner rejected" (not (matches xs (B.literal v1)))
+      need "v2 decimal-prefix owner rejected" (not (matches xs (B.literal v2)))
+      case sort xs of
+        [] -> pure ()
+        first : _ -> do
+          let unit = "Query_" ++ decimal crate ++ "z_" ++ decimal first
+          need "standalone unit encoding is unchanged" (B.unpack (S.queryGroupName c (map B.literal (sort xs))) == unit)
+          need "standalone unit is not an open owner" (not (matches xs (B.literal unit)))
+          need "trailing owner bytes rejected" (not (matches xs (B.literal (B.unpack owner ++ "x"))))
+          need "wrong crate rejected" (not (A.openGroupOwnerMatches "different crate" (map B.literal (sort xs)) owner))
+          need "changed complete inventory rejected" (not (matches (xs ++ ["extra"]) owner))
     need "sorting is before factoring" (encoded names `same` encoded (reverse names))
     need "framed inventories are injective" (not (encoded ["ab", "c"] `same` encoded ["a", "bc"]))
     need "duplicate member remains represented" (not (encoded names `same` encoded ((value ++ "a"):names)))
@@ -90,5 +94,5 @@ main = do
       (owner /= canonical && not (matches [value ++ "a"] (B.literal owner)))
   need "managed builtin identity" (B.unpack (A.definitionName "crate" (M.Entity "MLF.Primitive" "callStack" M.Value)) == "mlfCallStack")
   need "builtin type identity" (B.unpack (A.definitionName "crate" (M.Entity "Prelude" "Int" M.BuiltinType)) == "Int")
-  putStrLn "PASS compact declaration components, full identities, v3/v2 owners, Unicode, bounds and mutations"
+  putStrLn "PASS compact declaration components, full identities, v3-only owners, Unicode, bounds and mutations"
   where same a b = B.unpack a == B.unpack b

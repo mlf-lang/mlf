@@ -23,7 +23,9 @@ main = do
   let file = H.literal (dir ++ "/raw-record")
       int = T.XCon "Int" []
       a = T.XName 42 "a"; b = T.XName 2 "b"; owned = T.XName 4 "owner"
-      ps = [(V.fromInt 7,"a",int), (V.fromInt 3,"b",int)]
+      pa = (V.fromInt 7,"a",int)
+      pb = (V.fromInt 3,"b",int)
+      ps = [pa, pb]
       os = [(V.fromInt 12,"owner")]
       refs = [("binding:a","a version"),("binding:b","b version")]
   env <- ok (O.environment [])
@@ -36,8 +38,8 @@ main = do
   let load sha version stage group = O.decodeTrustedIds file sha version stage group env
   good <- load digest refs "raw" "group" ps os >>= ok
   unless (map fst (O.parameters good) `sameNames` [a,b]) (error "lost local binder order")
-  reject "missing" (load digest refs "raw" "group" (tail ps) os)
-  reject "extra" (load digest refs "raw" "group" (ps ++ [head ps]) os)
+  reject "missing" (load digest refs "raw" "group" [pb] os)
+  reject "extra" (load digest refs "raw" "group" (ps ++ [pa]) os)
   reject "reordered" (load digest refs "raw" "group" (reverse ps) os)
   reject "duplicate declaration" (load digest refs "raw" "group" ps [(V.fromInt 7,"owner")])
   reject "wrong owner" (load digest refs "raw" "another" ps os)
@@ -59,23 +61,37 @@ main = do
     W.VNode 401 [n,h,layouts,W.VNode 1 params,t,bs,used]]
     <- W.decode W.defaultLimits 8 body >>= ok
   let final changed = W.VNode 401 [n,h,layouts,W.VNode 1 changed,t,bs,used]
-      roots8 changed = [header, final changed]
-      roots7 changed = [W.VNode 430
-        [W.VText "MLF-OPEN-CRATE-1/checker-1",compiler,meta,bindings,ds,W.VNode 1 [final changed]]]
-      checkSchema schema roots = do
-        valid <- Store.encode schema (roots params) >>= ok
+      checkSchema schema hdr = do
+        valid <- Store.encode schema [hdr, final params] >>= ok
         validHash <- P.byteArrayDigest valid
         _ <- readFinal valid validHash "compiler" "metadata" types >>= ok
         let tryParams label changed = do
-              forged <- Store.encode schema (roots changed) >>= ok
+              forged <- Store.encode schema [hdr, final changed] >>= ok
               forgedHash <- P.byteArrayDigest forged
               reject ("schema " ++ show schema ++ " " ++ label)
                 (readFinal forged forgedHash "compiler" "metadata" types)
-        tryParams "final missing parameter" (tail params)
-        tryParams "final extra parameter" (params ++ [head params])
-        tryParams "final wrong order" (reverse params)
-  checkSchema 8 roots8
-  checkSchema 7 roots7
+        case params of
+          [] -> error "missing open parameter controls"
+          x : xs -> do
+            tryParams "final missing parameter" xs
+            tryParams "final extra parameter" (params ++ [x])
+            tryParams "final wrong order" (reverse params)
+      current marker = W.VNode 432 [W.VText marker,compiler,meta,bindings,ds,W.VInt 1]
+  checkSchema 8 header
+  checkSchema 9 (current "MLF-OPEN-CRATE-3/checker-1")
+  checkSchema 10 (current "MLF-OPEN-CRATE-4/checker-1")
+  checkSchema 11 (current "MLF-OPEN-CRATE-5/checker-1")
+  -- Re-encode the same valid fragment, compiler, contracts and metadata.
+  -- The checksum matches: it must be the retired schema that rejects it.
+  old <- Store.encode 7 [W.VNode 430
+    [W.VText "MLF-OPEN-CRATE-1/checker-1",compiler,meta,bindings,ds,W.VNode 1 [final params]]] >>= ok
+  oldHash <- P.byteArrayDigest old
+  oldFamily <- O.packageFamily old
+  unless oldFamily (error "retired package escaped open dispatch")
+  readFinal old oldHash "compiler" "metadata" types >>= \result -> case result of
+    T.Left actual | H.unpack actual == "unsupported open crate schema; rebuild object" -> pure ()
+    T.Left actual -> error ("wrong schema 7 rejection: " ++ H.unpack actual)
+    T.Right _ -> error "retired schema 7 accepted"
   let orderedLabels = ["z","a","m"] ++ ["row-" ++ show i | i <- [1..125 :: Int]]
       oneRow (i,label) = do
         let name = H.literal ("owned-" ++ label)

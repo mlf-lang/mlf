@@ -945,7 +945,7 @@ fromChecked checked = do
   owned <- Checked.declarationBindings checked
   Right (make env (fst split) (snd split) owned)
 
--- Compatibility/export adapter only. Query IO and the new crate format use
+-- Closed projection only. Query IO and the open crate format use
 -- body and explicit references directly, never this materialization.
 closedTerm fragment =
   XWithData
@@ -1430,6 +1430,8 @@ packageSchema bytes = do
       d <- readByteArray bytes 19
       ioReturn (if b == 0 && c == 0 && d == 0 then a else 0)
 
+-- Route the retired schema here only to refuse it unambiguously, never
+-- through closed-object decoding. No current package writer emits it.
 packageFamily bytes = do
   schema <- packageSchema bytes
   ioReturn (schema == 7 || schema == 8 || schema == 9 || schema == 10 || schema == 11)
@@ -1597,10 +1599,7 @@ readPackageProfiled profile bytes expected compiler metadata allBindings allDecl
         schema <- packageSchema bytes
         if schema == 8 || schema == 9 || schema == 10 || schema == 11
           then readPackage8Profiled schema profile bytes expected compiler metadata allBindings allDeclarations
-          else
-            if schema == 7
-              then readPackage7Profiled profile bytes expected compiler metadata allBindings allDeclarations
-              else ioReturn (Left "unsupported open crate schema; rebuild object")
+          else ioReturn (Left "unsupported open crate schema; rebuild object")
     )
 
 -- Read the association from the authenticated header. The caller
@@ -1611,19 +1610,16 @@ data AssociatedHeader = AssociatedHeader W.Graph String Int Int Int [Int]
 readAssociatedHeader schema compiler metadata decoded = do
   graph <- decoded
   (header, entries) <- case W.graphRoots graph of
-    first : rest ->
-      if schema == 7 && not (null rest)
-        then Left "open crate root count"
-        else Right (first, rest)
+    first : rest -> Right (first, rest)
     [] -> Left "open crate root count"
   node <- W.lookupGraphNode graph header
   case node of
     W.GNode tag [f, c, m, b, d, k] -> do
-      ensure (tag == (if schema == 7 then 430 else 432)) "invalid open crate header"
+      ensure (tag == 432) "invalid open crate header"
       format <- textAt graph f
       identity <- textAt graph c
       ensure
-        ( eqString format (if schema == 7 then packageFormat else applicationFormat schema)
+        ( eqString format (applicationFormat schema)
             && eqString identity compiler
         )
         "open crate checker/compiler version mismatch; rebuild object"
@@ -2016,7 +2012,8 @@ makePackageWith spines compiler metadata fragments = do
                       remaining
                       schema
                       (header format : (if stored then map final plans else map (encodeFinal False) fragments))
-                  legacy = do
+                  -- Uncompressed fragments are still written as schema 8.
+                  uncompressed = do
                     encoded <- write 8 wireFormat8 False
                     ioReturn (mapEither (\bytes -> (bytes, if spines then map publishedRawRow fragments else fragments)) encoded)
                   requiredSchema current entries = case entries of
@@ -2027,11 +2024,11 @@ makePackageWith spines compiler metadata fragments = do
                   schema = requiredSchema 8 plans
               encoded <-
                 if schema == 8
-                  then legacy
+                  then uncompressed
                   else do
                     candidate <- write schema (applicationFormat schema) True
                     case candidate of
-                      Left _ -> legacy
+                      Left _ -> uncompressed
                       Right bytes -> do
                         decoded <- W.decodeGraphRootBounded (packageLimits schema) remaining schema bytes
                         case bindEither
@@ -2041,55 +2038,13 @@ makePackageWith spines compiler metadata fragments = do
                               (plans, _) <- Structure.admitPatternsWith (schema >= 10) (schema == 11) graph (remaining - used)
                               Right (attachLinkViews graph plans fragments)
                           ) of
-                          Left _ -> legacy
+                          Left _ -> uncompressed
                           Right rows -> ioReturn (Right (bytes, rows))
               case encoded of
                 Left message -> ioReturn (Left message)
                 Right (bytes, rows) -> do
                   digest <- byteArrayDigest bytes
                   ioReturn (Right (Package metadata rows bytes digest Nothing))
-
--- Only an acquired immutable object snapshot, its paired interface checksum,
--- and checked dependency metadata can restore final receipts. No AST enters.
-readPackage7Profiled profile bytes expected compiler metadata allBindings allDeclarations = do
-  auditSetting <- getEnv "MLF_QUERY_SEMANTIC_AUDIT"
-  digest <- byteArrayDigest bytes
-  if not (eqString digest expected)
-    then ioReturn (Left "open crate SHA mismatch")
-    else do
-      decoded <- Host.phaseIO profile "wire_decode_ms" (W.decodeGraph W.defaultLimits 7 bytes)
-      case do
-        AssociatedHeader graph metadata b d fs _ <- readAssociatedHeader 7 compiler metadata decoded
-        bindingRefs <- referenceList graph b
-        declarations <- referenceList graph d
-        entries <- nodeList graph fs
-        Right (metadata, (graph, bindingRefs, declarations, entries)) of
-        Left e -> ioReturn (Left e)
-        Right (metadata, (graph, bindingRefs, declarations, entries)) -> do
-          bs <- validateReferences Structure.toXType allBindings bindingRefs
-          ds <- validateReferences declarationValue allDeclarations declarations
-          ioReturn
-            ( do
-                checkedBindings <- bs
-                checkedDeclarations <- ds
-                let rows = M.toList checkedBindings
-                    types = V.fromList (map snd rows)
-                    table = M.fromDistinctAscList (zip (map fst rows) (V.indices types))
-                fragments <- decodeFinals graph (table, types) checkedDeclarations M.empty entries
-                let usedKeys =
-                      S.fromList
-                        compareString
-                        ( concatMap
-                            ( \(_, fragment) ->
-                                map (compose X.nameHint fst) (append (parameters fragment) (bindings fragment))
-                            )
-                            fragments
-                        )
-                ensure (S.size usedKeys == length rows) "open crate binding reference inventory mismatch"
-                ensure (length fragments == length (nubBy eqString (map fst fragments))) "duplicate open crate fragment"
-                if eqString auditSetting "1" then mapM_ (compose audit snd) fragments else Right ()
-                Right (Package metadata fragments bytes digest Nothing)
-            )
 
 referenceList graph index = do
   values <-
@@ -2106,68 +2061,6 @@ referenceList graph index = do
 ascending names = case names of
   a : rest@(b : _) -> compareString a b < 0 && ascending rest
   _ -> True
-
-nodeList graph index = do
-  value <- W.lookupGraphNode graph index
-  case value of { W.GNode 1 entries -> Right entries; _ -> Left "expected open crate list" }
-
-validateReferences encode available references = do
-  checked <-
-    mapM
-      ( \(name, expected) -> case M.lookup compareString name available of
-          Nothing -> ioReturn (Left ("missing open crate reference: " ++ name))
-          Just value -> do
-            actual <- hashSyntax (encode value)
-            ioReturn
-              ( do
-                  digest <- actual
-                  ensure (eqString digest expected) ("open crate dependency changed: " ++ name)
-                  Right (name, value)
-              )
-      )
-      references
-  ioReturn
-    ( do
-        values <- sequenceEither checked
-        ensure (length values == length (nubBy eqString (map fst values))) "duplicate open crate reference"
-        Right (M.fromList compareString values)
-    )
-
-decodeFinals graph types declarations contexts entries = case entries of
-  [] -> Right []
-  index : rest -> do
-    value <- W.lookupGraphNode graph index
-    case value of
-      W.GNode 401 [n, h, ds, ps, t, bs, uses] -> do
-        name <- textAt graph n
-        savedStamp <- textAt graph h
-        rawData <- decodedList Structure.ShapeText graph ds
-        names <- traverseEither Structure.expectText rawData
-        let identity = Separate.pack names
-        env <- case M.lookup compareString identity contexts of
-          Just env -> Right env
-          Nothing -> do
-            values <-
-              traverseEither
-                ( \key -> case M.lookup compareString key declarations of
-                    Just d -> Right d
-                    Nothing -> Left "open crate datatype reference out of scope"
-                )
-                names
-            environment values
-        params <- finalBindings graph types ps
-        owned <- finalBindings graph types bs
-        source <- Structure.fromGraphXTerm graph t
-        usedValues <- decodedList Structure.ShapeXName graph uses
-        used <- traverseEither Structure.expectXName usedValues
-        validateBinders params owned used
-        -- Final objects retain the checked fingerprint of their own ordered
-        -- parameter list. The public interface only describes all exports.
-        ensure (eqString savedStamp (stamp env params source owned)) "open crate fragment fingerprint mismatch"
-        let fragment = fragmentWith env params source owned used savedStamp
-        next <- decodeFinals graph types declarations (M.insert compareString identity env contexts) rest
-        Right ((name, fragment) : next)
-      _ -> Left "invalid final open crate fragment"
 
 finalBindings :: W.Graph -> (Map String (V.Index Declaration), V.IndexVec Declaration XType) -> Int -> Either String [(XName, XType)]
 finalBindings graph (slots, types) index = do

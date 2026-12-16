@@ -2429,25 +2429,27 @@ module MLF.Tests.SharedFrontend where {
   };
   rebuiltHashChecks = do {
     check "open group owner uses exact framing"
-      (eqString (Separate.openGroupName "c" ["a","b"])
-        "16:MLF-OPEN-GROUP-11:c6:1:a1:b");
-    let { owners = map (\((,) crate members) -> Separate.openGroupName crate members)
+      (eqString (Separate.compactOpenGroupName "c" ["a","b"])
+        "16:MLF-OPEN-GROUP-31:c20:8:3:raw1:a8:3:raw1:b");
+    let { owners = map (\((,) crate members) -> Separate.compactOpenGroupName crate members)
           [(,) "c" ["a","b"],(,) "c" ["a","c"],(,) "c" ["a1:b"],
            (,) "c" ["ab"],(,) "c1:a" ["b"],(,) "d" ["a","b"],(,) "λ" ["a",""]] };
     check "open group owner retains crate, full membership, boundaries and Unicode"
       (length (nubBy eqString owners) == length owners);
     check "open group owner canonicalizes member order"
-      (eqString (Separate.openGroupName "c" ["a","b"]) (Separate.openGroupName "c" ["b","a"]));
-    check "open owner reader retains legacy admission"
-      (Artifact.openGroupOwnerMatches "c" ["a","b"] (Separate.queryGroupName "c" ["a","b"]));
+      (eqString (Separate.compactOpenGroupName "c" ["a","b"]) (Separate.compactOpenGroupName "c" ["b","a"]));
+    check "open owner reader rejects obsolete owners"
+      (all (\owner -> not (Artifact.openGroupOwnerMatches "c" ["a","b"] owner))
+        [Separate.queryGroupName "c" ["a","b"],"16:MLF-OPEN-GROUP-11:c6:1:a1:b",
+         "16:MLF-OPEN-GROUP-21:c20:8:3:raw1:a8:3:raw1:b"]);
     check "open owner reader admits exact new ownership"
-      (Artifact.openGroupOwnerMatches "c" ["a","b"] (Separate.openGroupName "c" ["a","b"]));
+      (Artifact.openGroupOwnerMatches "c" ["a","b"] (Separate.compactOpenGroupName "c" ["a","b"]));
     check "open owner reader rejects empty ownership"
-      (not (Artifact.openGroupOwnerMatches "c" [] (Separate.openGroupName "c" [])));
+      (not (Artifact.openGroupOwnerMatches "c" [] (Separate.compactOpenGroupName "c" [])));
     check "open owner reader rejects changed ownership"
       (all (\owner -> not (Artifact.openGroupOwnerMatches "c" ["a","b"] owner))
-        [Separate.openGroupName "d" ["a","b"],Separate.openGroupName "c" ["a"],
-         Separate.openGroupName "c" ["a","c"],Separate.openGroupName "c" ["a","b","c"]]);
+        [Separate.compactOpenGroupName "d" ["a","b"],Separate.compactOpenGroupName "c" ["a"],
+         Separate.compactOpenGroupName "c" ["a","c"],Separate.compactOpenGroupName "c" ["a","b","c"]]);
     let { prepared names original lowered metadata = Wire.VNode 421
             [Wire.VText "v",Structure.toList Structure.toText names,Wire.VText original,
              Wire.VText lowered,Structure.toList Structure.toText metadata];
@@ -3069,7 +3071,7 @@ module MLF.Tests.SharedFrontend where {
       let { probeObj = Session.rootObject probeRoot; probeIface = Artifact.objectInterface probeObj };
       probeTextIface <- recursiveRight ("decode textual metadata for " ++ param) (Artifact.decodeInterface (Artifact.encodeInterface probeIface));
       check ("textual metadata round-trip for " ++ param) (Artifact.sameInterface probeIface probeTextIface);
-      let { probeClosedObj = Artifact.legacyObject probeObj };
+      let { probeClosedObj = Artifact.closedObjectProjection probeObj };
       probeClosedIface <- recursiveRight ("decode closed textual metadata for " ++ param)
         (Artifact.decodeInterface (Artifact.encodeInterface (Artifact.objectInterface probeClosedObj)));
       probeTextObj <- recursiveRight ("decode textual object for " ++ param)
