@@ -1,10 +1,28 @@
-"""Exercise the same-job handoff without building a compiler."""
+"""Check the builtin mutation and same-job handoff without building a compiler."""
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
 
 import context_controls as controls
+from builtin_mutation import add_unit_constructor
+
+
+class BuiltinMutation(unittest.TestCase):
+    def test_live_unit_declaration(self):
+        source = (controls.ROOT / 'libraries/mlf-language-core/Bootstrap/Data.hs').read_text()
+        changed = add_unit_constructor(source)
+        extra = ', ConstructorDecl "ExtraUnit" []'
+        self.assertEqual(changed.count(extra), 1)
+        self.assertEqual(changed.replace(extra, ''), source)
+
+    def test_layout_and_invalid_targets(self):
+        unit = 'unitDeclaration =\n  DataDecl "MLFLegacyUnit" []\n    [ ConstructorDecl "MLFLegacyUnit" [] ]'
+        changed = add_unit_constructor(unit)
+        self.assertIn('ConstructorDecl "MLFLegacyUnit" [], ConstructorDecl "ExtraUnit" []', changed)
+        for source in ('', unit + '\n' + unit, changed, unit + '\nother = "ExtraUnit"'):
+            with self.assertRaisesRegex(ValueError, 'unitDeclaration'):
+                add_unit_constructor(source)
 
 
 class ContextObjects(unittest.TestCase):

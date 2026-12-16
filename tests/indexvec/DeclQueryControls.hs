@@ -1287,8 +1287,8 @@ mixedInference directory = do
     _ -> fail "accepted Bool in the Int-valued recursive instance"
   afterFailure <- Bytes.readFile headFile
   check "failed mixed inference retains the previous published generation" (afterFailure == previousHead)
-  -- The legacy file syntax can bind an existential at the declaration.
-  -- Its calling convention is inferred even when the signature is present.
+  -- Construct the existential annotation directly in the resolved fixture.
+  -- The calling convention is inferred even when the signature is present.
   let existential = T.Just (T.SAnnotation ["w"] (T.SArrow (T.STVar "w") int))
   forM_ [(T.Nothing,"/unsigned"),(existential,"/existential")] $ \(annotation,flavor) -> do
     let inferred = makeSource 73 annotation

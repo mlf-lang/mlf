@@ -123,9 +123,12 @@ spellings separate from both transient slots and persistent keys:
   continuation. Evidence selection and solving happen during
   inference/elaboration rather than parsing or renaming.
 
-**Semantic preservation across `legacy-emlf-v1` and `shared-haskell-v1`**
-(verified by executable controls in `DeclQueryControls.hs` including `--p0-audit`,
-`SeparateCrates.hs`, `SourceCrates.hs`, `SourceChecks.hs`, and `Graphs.hs`):
+**Semantic preservation in indexed resolution and lowering**
+
+These controls exercise parsed `mlf-haskell-v1` and `shared-haskell-v1`
+sources as well as directly constructed syntax trees.
+See `DeclQueryControls.hs` (including `--p0-audit`), `SeparateCrates.hs`,
+`SourceCrates.hs`, `SourceChecks.hs`, and `Graphs.hs`.
 
 - *Lossless internal AST wire tags, exact structural equality, and capture-free named projection*:
   `ArtifactStructure.toSExpr`/`fromSExpr` and `toSPattern`/`fromSPattern` preserve
@@ -200,8 +203,8 @@ spellings separate from both transient slots and persistent keys:
   `Classes.lowerSeparateClasses`. Owned dictionary batching (`SBindDictionaries`
   for eight or more owned dictionaries) applies uniformly to `SLocalLet` and
   `SLet`.
-- *Strict evaluation and first-error order*: Under the tested `legacy-emlf-v1`
-  and `shared-haskell-v1` controls, slot-addressed resolution and lowering
+- *Strict evaluation and first-error order*: In the cases covered by these
+  controls, slot-addressed resolution and lowering
   preserve left-to-right binding evaluation, case/equation row priority,
   irrefutable lazy-pattern demand order, and first-diagnostic order.
 - *Cache-key discrimination and packed-stream agreement*:
@@ -246,8 +249,8 @@ spellings separate from both transient slots and persistent keys:
 
 **Parsed mixed-SCC reachability and production file routing:**
 
-Neither text-profile parser (`legacy-emlf-v1` nor `shared-haskell-v1` in
-`Bootstrap.Parser`) emits `SSourceDefinition`. `Bootstrap.Module` delivers each
+`Bootstrap.Parser` emits no `SSourceDefinition` nodes when parsing either
+`mlf-haskell-v1` or `shared-haskell-v1`. `Bootstrap.Module` delivers each
 top-level user declaration RHS unchanged to the resolver; only instance-method
 closure attaches `SSourceDefinition`, and only inside instance method bodies:
 inherited instances run through `Surface.closeSourceInstance`, while local
