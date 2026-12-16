@@ -3423,7 +3423,7 @@
       ]
     ]
   ],
-  "crate_object_legacy_flag": "first field Bool; True=LegacyCrateObject, False=CrateObject",
+  "crate_object_reserved_flag": "first field Bool; only False is admissible in a checked crate",
   "neutral_crate_interface_fields": 14,
   "unit_interface_fields": 8
 }

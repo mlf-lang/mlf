@@ -170,7 +170,7 @@ data CrateInterfaceFields
   = CrateInterfaceFields String [(String, String, String)] [String] [(String, [Modules.Entity])] [(String, [String])] [DataDecl] [SClassDecl] [(String, SInstanceDecl)] [DataDecl] [(String, XType)] String String [(String, Bool)] Modules.FrontendMetadata
 
 -- Neutral model avoids a dependency cycle with Bootstrap.CrateArtifact.
--- First field is True for LegacyCrateObject and False for CrateObject.
+-- Reserved mode bit: the wire codec can report either value; only False is admissible.
 data CrateObjectFields
   = CrateObjectFields Bool CrateInterfaceFields [Separate.UnitObject]
 

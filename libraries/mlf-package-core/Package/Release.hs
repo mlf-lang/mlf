@@ -280,9 +280,7 @@ relocateObject locations object =
     case object of
       Artifact.OpenCrateObject _ package -> Right (Artifact.OpenCrateObject iface package)
       Artifact.CrateObject _ fragments -> Right (Artifact.CrateObject iface fragments)
-      Artifact.LegacyCrateObject _ fragments -> Right (Artifact.LegacyCrateObject iface fragments)
-      Artifact.EnvelopeCrateObject legacy _ fragments ->
-        Right (Artifact.EnvelopeCrateObject legacy iface fragments)
+      Artifact.EnvelopeCrateObject _ fragments -> Right (Artifact.EnvelopeCrateObject iface fragments)
 
 readObjects ::
   String ->
