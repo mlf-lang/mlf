@@ -20,13 +20,8 @@ SCHEMAS['RawUnitObject'] = {241: ('UnitInterface','XTerm')}
 SCHEMAS['DataContext'] = {244: (['list','DataDecl'],)}
 SCHEMAS['Primitive'] = {32: ('PrimitiveCode',)}
 SCHEMAS['Bool'] = {6: (), 7: ()}
-# Existing public open-object ABI, independently described by its 430/401
-# records (also consumed by crate-query-graph/finish_receipts.py).
-SCHEMAS['OpenFinal'] = {401: ('String', 'String', ['list','String'],
-    ['list','XName'], 'XTerm', ['list','XName'], ['list','XName'])}
-SCHEMAS['OpenPackage'] = {430: ('String', 'String', 'String',
-    ['list',['pair','String','String']], ['list',['pair','String','String']], ['list','OpenFinal'])}
-OPEN_FORMAT = 'MLF-OPEN-CRATE-1/checker-1'
+# Formal open objects are authenticated by artifact_binary_open with
+# whole-package, per-root and reconstructed work checks.
 
 
 def frozen(value):
@@ -167,9 +162,8 @@ def inspect_artifact(raw, schema):
     else:
         require(len(doc.roots)==1,'one artifact root')
         root = doc.roots[0]
-    if schema in (1,3,4,7):
-        validate_type(doc,root,{1:'DataContext',3:'CrateInterfaceFields',4:'CrateObjectFields',7:'OpenPackage'}[schema])
-        if schema == 7: inspect_open_package(doc)
+    if schema in (1,3,4):
+        validate_type(doc,root,{1:'DataContext',3:'CrateInterfaceFields',4:'CrateObjectFields'}[schema])
     else:
         require(schema == 2, 'closed artifact schema inventory')
         node=doc.nodes[root];require(node.kind==3,'query node root');tag,children=node.data
@@ -191,51 +185,6 @@ def inspect_artifact(raw, schema):
                 require(not list_values(value_node(fields[3],240,8)[3]), 'inline data in contextual header')
         else: raise Invalid('closed query envelope tag')
     return doc
-
-
-
-def inspect_open_package(doc):
-    """Validate open syntax and explicit reference identities, not a type proof."""
-    fmt, checker, association, bindings, datatypes, finals = value_node(doc.values()[0],430,6)
-    require(text(fmt) == OPEN_FORMAT, 'open package format')
-    expected = hashlib.sha256(tree_document([n(431,s('MLF/shared-haskell-v1'),s(OPEN_FORMAT),
-        l(*builtin_datatypes()))],schema=6)).hexdigest()
-    require(text(checker) == expected, 'open checker identity')
-    commitments = unpack(text(association))
-    require(commitments and all(re.fullmatch('[0-9a-f]{64}',x) for x in commitments),
-            'open interface association hashes')
-    def references(value):
-        rows = [(text(k),text(h)) for k,h in (value_node(x,2,2) for x in list_values(value))]
-        names = [name for name,_ in rows]
-        require(names == sorted(set(names)), 'open references strictly ordered')
-        require(all(re.fullmatch('[0-9a-f]{64}',h) for _,h in rows), 'open reference SHA256')
-        return set(names)
-    binding_keys, datatype_keys = references(bindings), references(datatypes)
-    def binder(value):
-        number,hint = value_node(value,31,2)
-        require(number[0] == 'int' and number[1] >= 0 and text(hint) and '\0' not in text(hint),
-                'open binder identity')
-        return number[1],text(hint)
-    groups, actual_keys = [], set()
-    for final in list_values(finals):
-        group,stamp,ds,ps,body,owned,used = value_node(final,401,7)
-        groups.append(text(group))
-        require(re.fullmatch('[0-9]+-[0-9]+',text(stamp)), 'open fragment stamp spelling')
-        names = [text(x) for x in list_values(ds)]
-        require(len(names) == len(set(names)) and set(names) <= datatype_keys, 'open datatype references')
-        params = [binder(x) for x in list_values(ps)]
-        exports = [binder(x) for x in list_values(owned)]
-        reads = [binder(x) for x in list_values(used)]
-        require(exports, 'open fragment owns declarations')
-        for values in (params,exports):
-            require(len(values) == len({hint for _,hint in values}), 'open duplicate binding reference')
-        both = params + exports
-        require(len(both) == len({i for i,_ in both}), 'open duplicate binder identity')
-        require(len(reads) == len({i for i,_ in reads}) and set(reads) <= set(params),
-                'open used parameter identity')
-        actual_keys.update(hint for _,hint in both)
-    require(len(groups) == len(set(groups)), 'open duplicate fragment')
-    require(actual_keys == binding_keys, 'open binding reference inventory')
 
 
 def inspect_closed_pair(metadata, body):

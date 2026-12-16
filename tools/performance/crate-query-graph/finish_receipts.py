@@ -34,7 +34,7 @@ def binder_name(binder):
 
 def package_fragments(raw):
     """Read committed schema dispatch, preserving each complete final record."""
-    # Reuse the independent schema8 aggregate/per-root budget and canonical
+    # Reuse the independent current aggregate/per-root budget and canonical
     # framing checks already used by the binary-artifact correctness suite.
     return package_bodies(raw)[0]
 

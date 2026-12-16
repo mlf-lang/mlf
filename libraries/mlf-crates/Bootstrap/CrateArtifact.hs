@@ -5368,9 +5368,9 @@ equalObjectEncodingsChecked expected actual = do
 
 openMarked object = case object of OpenCrateObject _ _ -> True; _ -> False
 
--- Explicit adapter for old native prepared-library literals. Production
--- query/object IO and reference linking never enter this compatibility path.
-legacyObject object = case object of
+-- Explicit closed companion for codec and link-equivalence controls.
+-- Production query/object IO and reference linking never project an open object.
+closedObjectProjection object = case object of
   OpenCrateObject iface package ->
     makeObject
       iface
@@ -5379,15 +5379,10 @@ legacyObject object = case object of
               let term = Open.closedTerm fragment
                   bindings = map (\(n, ty) -> (X.nameHint n, Separate.normalType ty)) (Open.bindings fragment)
                   members = sortStrings (map fst bindings)
-                  -- Open owners are wire text, whereas a legacy unit name must satisfy
-                  -- the compiled module-name grammar. Preserve already-legacy names and
-                  -- translate only an exact owner of this crate and its full binding set.
+                  -- This projection gives an admitted open group the standalone
+                  -- unit spelling. Query_ is not an open-ownership encoding.
                   unitName =
-                    if not (null members)
-                      && ( eqString name (Separate.openGroupName (crateId iface) members)
-                             || eqString name (Separate.compactOpenGroupName (crateId iface) members)
-                             || eqString name (Separate.compactOpenGroupNameV2 (crateId iface) members)
-                         )
+                    if openGroupOwnerMatches (crateId iface) members name
                       then Separate.queryGroupName (crateId iface) members
                       else name
                   metadata =
@@ -5526,7 +5521,13 @@ writeOpenObjectUsing publish prefix iface package = do
           && eqString (crateObjectFingerprint iface) (Open.packageHash package)
       )
       "open object interface association changed"
-    validateInterface iface of
+    validateInterface iface
+    validateOpenOwners iface package
+    -- validateInterface proved these names unique. A caller may still
+    -- omit, repeat or reorder groups. Compare in fragment order, not in
+    -- the canonical order used to encode each owner.
+    let names = concatMap (\(_, fragment) -> map (compose X.nameHint fst) (Open.bindings fragment)) (Open.packageFragments package)
+    ensure (eqList eqString names (map fst (crateBindings iface))) "open crate binding inventory mismatch" of
     Left e -> ioReturn (Left e)
     Right _ -> do
       written <- Storage.writeRawAtomic (prefix ++ ".mlfco") (Open.packageBytes package)
@@ -5624,26 +5625,30 @@ decodeOpenObjectProfiled profile bytes iface dependencies = do
                           (Open.bindings fragment)
                     )
                     (Open.packageFragments package)
-            mapM_
-              ( \(owner, fragment) ->
-                  let keys = sortStrings (map (compose X.nameHint fst) (Open.bindings fragment))
-                   in ensure
-                        (openGroupOwnerMatches (crateId iface) keys owner)
-                        "open crate fragment owner mismatch"
-              )
-              (Open.packageFragments package)
+            validateOpenOwners iface package
             uniqueNames "open crate binding" (map fst actual)
             ensure (eqList Separate.sameSignature actual (crateBindings iface)) "open crate ownership/type inventory mismatch"
             Right (OpenCrateObject iface package)
         )
 
-openGroupOwnerMatches crate keys owner =
-  not (null keys)
-    && ( eqString owner (Separate.compactOpenGroupName crate keys)
-           || eqString owner (Separate.compactOpenGroupNameV2 crate keys)
-           || eqString owner (Separate.openGroupName crate keys)
-           || eqString owner (Separate.queryGroupName crate (sortStrings keys))
-       )
+-- Open ownership always commits to the complete set of declarations. The
+-- v3 encoder sorts the full names before factoring out their crate prefix.
+openGroupOwnerMatches crate =
+  let encode = Separate.compactOpenGroupName crate
+   in \keys owner -> not (null keys) && eqString owner (encode keys)
+
+-- Check both admission and publication (including retained metadata) before
+-- exposing any bytes. Neither the fragment checksum nor a matching interface
+-- hash proves that the owner is still the current encoding of these names.
+validateOpenOwners iface package =
+  let matches = openGroupOwnerMatches (crateId iface)
+   in mapM_
+        ( \(owner, fragment) ->
+            ensure
+              (matches (map (compose X.nameHint fst) (Open.bindings fragment)) owner)
+              "open crate fragment owner mismatch"
+        )
+        (Open.packageFragments package)
 
 -- Object files name declarations by stable, crate-qualified identities. Only
 -- this link owns the slots below. Never reuse a producer's resolver slot.

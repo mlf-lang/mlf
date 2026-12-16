@@ -294,7 +294,7 @@ lowered-cold lowered-warm lowered-change lowered-changed-warm
 lowered-install-unsupported lowered-rebuild-unsupported lowered-rebuilt-warm
 lowered-identified-binary-corruption distribution-seed open-interface-controls
 formal-seed formal-legacy shared-ghc-public-pair shared-native-public-pair
-formal-schema7 formal-closed query-index-pure query-index-publication
+formal-schema9 formal-closed query-index-pure query-index-publication
 formal-corrupt-3 formal-corrupt-4
  distribution-pack-binary distribution-format2-roundtrip distribution-format2-roundtrip-formal
  distribution-retired-text-envelope distribution-retired-envelope-current-payload
@@ -308,14 +308,15 @@ release-builtin-branches release-forged-current release-materialize-cold release
 """.split()) | frozenset(
     backend + '-public-pair-' + variant
     for backend in ('shared-ghc', 'shared-native')
-    for variant in ('closed', 'legacy', 'schema7')) | frozenset(
+    for variant in ('closed', 'legacy', 'schema9')) | frozenset(
     backend + '-' + case
     for backend in ('formal', 'shared-ghc', 'shared-native')
     for case in """
 wrong-open-family open-checksum-priority open-sha-before-crc
 open-crc-with-matching-sha wrong-open-compatibility wrong-open-association
 wrong-open-header wrong-open-wire-version wrong-open-reference wrong-open-fragment-stamp
-wrong-open-fragment-content-stamp schema7-wrong-open-fragment-content-stamp
+wrong-open-fragment-content-stamp schema9-wrong-open-fragment-content-stamp open-retired-schema7
+open-retired-query-owner open-retired-v1-owner open-retired-v2-owner
 open-empty-roots open-wrong-fragment-count open-noninteger-fragment-count
 open-header-after-final open-duplicate-final open-wrong-final-envelope
 open-aggregate-unique-finals open-aggregate-repeated-root
@@ -714,7 +715,7 @@ def main():
         if selection is None:
             require(set(body['shared_backend_outputs']) == {'shared-ghc', 'shared-native'} and
                     set(body['shared_public_pairs']) == {'shared-ghc', 'shared-native'} and
-                    all(set(variants) == {'closed', 'legacy', 'schema7', 'seed'}
+                    all(set(variants) == {'closed', 'legacy', 'schema9', 'seed'}
                         for variants in body['shared_public_pairs'].values()),
                     'both actual hosts must qualify raw and full public artifacts')
         postcheck()

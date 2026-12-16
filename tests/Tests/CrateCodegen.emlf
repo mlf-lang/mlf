@@ -444,7 +444,7 @@ compileFixture directory identity entry dependencies prefix moduleName text = do
   -- Current crate files use the binary open-object format. Keep those files
   -- intact for the visibility links below; explicitly project their admitted
   -- contents to the ordinary closed representation for its pooled codec checks.
-  let closed = Artifact.legacyObject storedObject
+  let closed = Artifact.closedObjectProjection storedObject
   let iface = Artifact.objectInterface closed
   let input = Artifact.encodeObject closed
   object <- H.right (Artifact.decodeObject iface input)

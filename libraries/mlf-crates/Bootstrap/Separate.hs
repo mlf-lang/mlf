@@ -101,31 +101,8 @@ encodedChunks text i =
 
 compactName text = NameEncoding.compactName text
 
+-- Standalone compiled units need a module identifier, not an open owner.
 queryGroupName crateId members = "Query_" ++ encoded crateId ++ "z_" ++ encoded (head members)
-
--- Open-fragment owners are wire text, not generated source identifiers.
--- Frame the full canonical ownership set once instead of escaping its
--- already escaped declaration names. The legacy unit format stays separate.
-openGroupName crateId members = pack ["MLF-OPEN-GROUP-1", crateId, pack (sortBy compareString members)]
-
--- The previous owner spelling remains available for explicit admission.
-compactOpenGroupNameV2 crateId =
-  let suffix = encoded crateId ++ "z_"
-      valuePrefix = "module_" ++ suffix
-      typePrefix = "Module_" ++ suffix
-      begins prefix text =
-        stringLength text
-          >= stringLength prefix
-          && eqString prefix (stringSlice text 0 (stringLength prefix))
-      after prefix text = stringSlice text (stringLength prefix) (stringLength text - stringLength prefix)
-      member text =
-        if begins valuePrefix text
-          then pack ["value", after valuePrefix text]
-          else
-            if begins typePrefix text
-              then pack ["type", after typePrefix text]
-              else pack ["raw", text]
-   in \members -> pack ["MLF-OPEN-GROUP-2", crateId, pack (map member (sortBy compareString members))]
 
 -- Version 3 factors the compact declaration-name prefix. The complete crate
 -- and entity suffix remain; other names are framed verbatim. Sort before

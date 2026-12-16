@@ -1214,6 +1214,79 @@ formalError prefix message = do
     T.Right _ -> error "invalid open object accepted"
   putStrLn "PASS formal-open-reject"
 
+-- Exercise both publication routes before any interface or object bytes escape.
+refuseOpenWrites target expected iface package = do
+  let prefix = B.literal target
+      refused label outcome = do
+        case outcome of
+          T.Left reason -> need (label ++ ": " ++ B.unpack reason) (reason == B.literal expected)
+          T.Right _ -> error (label ++ ": invalid open package accepted")
+        forM_ [".mlfco",".mlfci"] $ \ext ->
+          doesPathExist (target ++ ext) >>= need (label ++ ": published " ++ ext) . not
+  CrateArtifact.writeOpenObject prefix iface package >>= refused "raw open publication"
+  CrateArtifact.writeOpenObjectRetaining prefix (CrateArtifact.OpenCrateObject iface package)
+    >>= refused "retained open publication"
+
+ownerWriterControls directory = do
+  env <- expect "owner environment" (Open.environment [])
+  let cid = "owner-fixture"
+      name key = CrateArtifact.definitionName cid (M.Entity "Main" key M.Value)
+      z = name "z"
+      a = name "a"
+      end = T.XConstructor "()" []
+      group n i = do
+        fragment <- expect "owned fragment" (Open.check env [] (T.XLet (T.XName i n) (T.XIntTerm i) end))
+        pure (U.compactOpenGroupName cid [n], fragment)
+      typed ty members rows = do
+        let iface = CrateArtifact.CrateInterface cid [] ["Main"] [("Main",[])] [("Main",[])]
+              [] [] [] [] [(n,ty) | n <- members] "" "pending"
+              [(n,False) | n <- members] M.emptyFrontendMetadata
+        object <- CrateArtifact.makeOpenObject iface [] rows >>= expect "construct fresh checked open package"
+        case object of
+          CrateArtifact.OpenCrateObject admitted package -> pure (admitted, package)
+          _ -> error "expected an open object"
+      make = typed (T.XCon "Int" [])
+      check label members rows = do
+        (iface,package) <- make members rows
+        let readPair target = do
+              actual <- CrateArtifact.readInterface (B.literal (target ++ ".mlfci")) >>= expect "owner interface"
+              need "writer preserves binding order" (map fst (CrateArtifact.crateBindings actual) == members)
+              restored <- CrateArtifact.readObject (B.literal (target ++ ".mlfco")) actual >>= expect "owner object"
+              case restored of
+                CrateArtifact.OpenCrateObject _ decoded ->
+                  Storage.sameBytes (Open.packageBytes decoded) (Open.packageBytes package)
+                    >>= need "unchanged open package bytes"
+                _ -> error "expected a current open object"
+            raw = directory ++ "/" ++ label ++ "-raw"
+            retained = directory ++ "/" ++ label ++ "-retained"
+        _ <- CrateArtifact.writeOpenObject (B.literal raw) iface package >>= expect "ordinary publication"
+        readPair raw
+        _ <- CrateArtifact.writeOpenObjectRetaining (B.literal retained) (CrateArtifact.OpenCrateObject iface package)
+          >>= expect "retaining publication"
+        readPair retained
+      refuse label reason members rows = do
+        (iface,package) <- make members rows
+        refuseOpenWrites (directory ++ "/" ++ label) reason iface package
+      mismatch = "open crate binding inventory mismatch"
+  first <- group z 1
+  second <- group a 2
+  empty <- expect "unowned fragment" (Open.check env [] end)
+  -- Zero groups is valid. A group with zero bindings is not.
+  check "empty-library" [] []
+  check "ordered-library" [z,a] [first,second]
+  -- Names alone are not type admission. Keep the Int body and owner but
+  -- recompute both the metadata and the outer SHA for a Bool interface.
+  (wrong,repinned) <- typed (T.XCon "Bool" []) [z] [first]
+  CrateArtifact.decodeOpenObject (Open.packageBytes repinned) wrong (T.Right []) >>= \outcome ->
+    case outcome of
+      T.Left message -> need "wrong type must reach reference validation"
+        (B.unpack message == "open crate dependency changed: " ++ B.unpack z)
+      T.Right _ -> error "open reader accepted a repinned binding with a different type"
+  refuse "empty-fragment" "open crate fragment owner mismatch" [] [(U.compactOpenGroupName cid [],empty)]
+  refuse "missing-binding" mismatch [z,a] [first]
+  refuse "duplicate-binding" mismatch [z,a] [first,first]
+  refuse "reordered-bindings" mismatch [z,a] [second,first]
+
 distributionSeed directory = do
   exists <- doesPathExist directory; need "fresh distribution seed" (not exists); createDirectory directory
   let sourcePath=directory ++ "/BinaryPackage.hs"
@@ -1240,11 +1313,27 @@ distributionSeed directory = do
     (CrateArtifact.crateId builtinIface == "mlf:builtin-shared-haskell-v1:16" && null (CrateArtifact.crateDependencies builtinIface) && CrateArtifact.crateEntry builtinIface == "")
   need "release fixture exact identity/module" (CrateArtifact.crateId iface == "binary-package/1/library" && CrateArtifact.crateModules iface == ["BinaryPackage"])
   need "actual Session keeps the open primary" (CrateArtifact.openMarked object)
-  -- The explicit companion adds old-format coverage. The original Session
+  ownerWriterControls directory
+  -- A repinned object and a matching interface are not proof of ownership.
+  -- Neither publication route may write a file on this failure.
+  case object of
+    CrateArtifact.OpenCrateObject _ package -> case Open.packageFragments package of
+      (_,fragment) : rest -> do
+        let members = CrateArtifact.sortStrings (map (X.nameHint . fst) (Open.bindings fragment))
+            stale = U.pack ["MLF-OPEN-GROUP-1",CrateArtifact.crateId iface,U.pack members]
+            target = directory ++ "/retired-owner"
+        compiler <- Open.compatibilityIdentity >>= expect "open identity for stale owner control"
+        bad <- Open.makeCheckedPackage compiler (Open.packageMetadata package) ((stale,fragment) : rest)
+          >>= expect "repin stale owner without corrupting the fragment"
+        let badIface = CrateArtifact.withObjectFingerprint iface (Open.packageHash bad)
+        refuseOpenWrites target "open crate fragment owner mismatch" badIface bad
+      [] -> error "empty current open package"
+    _ -> error "expected a current open object"
+  -- The explicit companion exercises the current closed representation. The original Session
   -- object remains the public-storage and binary-distribution primary.
-  let closed = CrateArtifact.legacyObject object
+  let closed = CrateArtifact.closedObjectProjection object
       closedIface = CrateArtifact.objectInterface closed
-  need "ordinary compatibility object is closed" (not (CrateArtifact.openMarked closed))
+  need "explicit companion is closed" (not (CrateArtifact.openMarked closed))
   _ <- expect "complete primary open linking"
     (CrateArtifact.linkCheckedObjects [builtinObject,object] (CrateArtifact.crateId iface))
   _ <- expect "complete closed companion linking"

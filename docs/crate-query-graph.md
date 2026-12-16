@@ -144,10 +144,10 @@ contract。加载时把依赖结果接入共享环境，复用调用方已有的
 第一版的引用链接会对最终装配的完整程序执行一次现有检查，尚未引入开放片段的组合证明。
 普通 query/对象加载不运行逐 body 的独立类型检查。安装库字面量现在保存接口及精确的
 `.mlfco` 字节映像，原生 producer 与普通 crate 共用 `MLF-NATIVE-CRATE-1` 协议，
-不再通过 `legacyObject` 恢复闭合包装。接口读取不解码 body；链接需要 IR 实现时，
+不再从开放片段重建闭合包装。接口读取不解码 body；链接需要 IR 实现时，
 由普通对象读取器验证字节摘要、接口与依赖环境并解码对应开放片段。
 字面量不再同时提供一份可能与字节映像不一致的独立 AST。
-`legacyObject` 仅保留在显式历史格式兼容控制中。
+`closedObjectProjection` 仅供对照测试生成当前的闭合对象，用于独立检查其编码和链接语义；它不是旧格式读取器。
 
 ## rustc 的参考边界
 
@@ -381,12 +381,15 @@ SCC 身份、有序读取边及其版本、收尾记录的 SHA-256 一并绑定�
 这个简化不跳过 `prepareOpenFinish`、`completeOpenFinish`、最终参数检查、ICH 或语义审计，
 也不改变最终制品。第 3 版索引按实际存在的节点编码，无须为省略的中间节点增设 wire 格式。
 
-新 `.mlfco` 使用 schema 7、对象 tag 430、final 片段 tag 401；`.mlfci` 保持 schema 3。
+开放式 `.mlfco` 使用 schema 8–11、首个根节点 tag 432 和独立的 final 片段根节点 tag 401；
+schema 7 的单根封包不再接受，须从源码重新构建。`.mlfci` 保持 schema 3。
 对象只保存 body 与引用，类型和声明从本地及外部配对接口恢复。对象内的兼容身份覆盖
 artifact ABI、checker 规则版本和实际 builtin 字典；它与 query 缓存的编译器可执行文件身份分开。
 同一次构建的 `emlf`、包管理工具和库生成器不是同一个可执行文件，仍须能互读正式产物。
-改变 checked-artifact 规则时必须更新 `packageFormat`，不能仅靠不同宿主可执行文件 SHA 判定兼容。
-接口关联覆盖完整本地及依赖语义 metadata，排除对象自身校验和和可迁移的物理路径。
+改变 checked-artifact 的语义检查规则时必须更新 `packageFormat`；它仍是当前检查器身份的
+一部分，并非允许读取已退役的单根封包。不能仅靠不同宿主可执行文件 SHA 判定兼容。
+接口关联覆盖完整的本地元数据和普通依赖的公开契约。编译器内置 Prelude 保持其精确的
+版本化身份及完整元数据；不计入对象自身校验和和可迁移的物理路径。
 
 普通文件生产入口（`CrateSession.compileSpecFile` / `compileSources` / `compileSourceRoot`）统一走
 `Crate.prepareFileCrate` → `CrateSession.PlannedCrate Source.SourcePlan` → `CrateGraph.compileFileQueries` 单管线，不再存在普通 source crate 的整包 lowering 回退。
