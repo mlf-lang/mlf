@@ -26,6 +26,25 @@ import run_native
 
 PREFIX = "patricia-controls/"
 
+# Classify the contract under test, independently of the compiler used to run it.
+# Keep cross-component stages together, including their setup and type checks.
+STAGE_PURPOSE = {
+    "native": "library",
+    "design": "integration",
+    "p123": "integration",
+    "graph": "integration",
+    "validation": "integration",
+    "builtin": "integration",
+    "fingerprint": "integration",
+    "files": "integration",
+}
+
+
+def purpose_of(stage, label):
+    if stage == "focused":
+        return run_controls.PURPOSES[label]
+    return STAGE_PURPOSE[stage]
+
 
 def sha256(path):
     digest = hashlib.sha256()
@@ -72,6 +91,7 @@ def stage_command(stage, args, out, builtin_prefix):
     python = [sys.executable, "-B"]
     if stage == "focused":
         return [*python, str(HERE / "run_controls.py"),
+                *(["--purpose", args.purpose] if args.purpose else []),
                 "--reference-source", ref_source,
                 "--reference-producer", ref_producer,
                 "--output", stage_out]
@@ -126,20 +146,31 @@ def stage_receipt_path(out, stage):
     return top
 
 
-def resolve_selected_stages(stages, raw_suites):
-    if not raw_suites:
-        return list(stages)
-    by_name = {name: entry for entry in stages for name in (entry[0],)}
+def resolve_selected_stages(stages, raw_suites, purpose=None):
+    names = {entry[0] for entry in stages}
     requested = set()
     for raw in raw_suites:
         parts = [part.strip() for part in raw.split(",")]
         if not parts or any(not part for part in parts):
             raise ValueError(f"empty Patricia suite selector: {raw!r}")
         for part in parts:
-            if part not in by_name:
+            if part not in names:
                 raise ValueError(f"unknown Patricia suite stage: {part}")
             requested.add(part)
-    return [entry for entry in stages if entry[0] in requested]
+    selected = []
+    for name, prefix, group, labels in stages:
+        if requested and name not in requested:
+            continue
+        if purpose is not None:
+            labels = [label for label in labels if purpose_of(name, label) == purpose]
+            if not labels:
+                if requested:
+                    raise ValueError(f"no {purpose} checks in Patricia stage {name}")
+                continue
+        selected.append((name, prefix, group, labels))
+    if not selected:
+        raise ValueError("empty Patricia selection")
+    return selected
 
 
 def execute_suite(args, all_stages, selected_stages, exact):
@@ -178,6 +209,8 @@ def execute_suite(args, all_stages, selected_stages, exact):
         "complete": False,
         "format": "patricia-controls-suite-v1",
         "mode": args.mode,
+        "scope": "partial" if args.purpose or args.suite or exact else "full",
+        "purpose": args.purpose,
         "selected_stages": [name for name, *_ in selected_stages],
         "planned_checks": planned,
         "checks": [],
@@ -233,7 +266,8 @@ def execute_suite(args, all_stages, selected_stages, exact):
             if not is_prereq or (exact is not None and not args.suite):
                 for child in observed:
                     if child in expected_children:
-                        entry = {"id": f"{group}/{child}", "passed": True, "stage": stage}
+                        entry = {"id": f"{group}/{child}", "passed": True, "stage": stage,
+                                 "purpose": purpose_of(stage, child)}
                         if is_prereq:
                             entry["prerequisite"] = True
                         record["checks"].append(entry)
@@ -264,6 +298,8 @@ def execute_suite(args, all_stages, selected_stages, exact):
 def build_parser(listing):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--framework-list", action="store_true")
+    parser.add_argument("--purpose", choices=("library", "compiler", "integration"),
+                        help="select checks by purpose within the requested stages")
     parser.add_argument("--suite", action="append", default=[],
                         help="run only the named stage(s) (repeatable or comma-separated)")
     parser.add_argument("--producer", type=Path, required=not listing)
@@ -283,7 +319,7 @@ def main(argv=None):
     listing = "--framework-list" in raw
     args = build_parser(listing).parse_args(raw)
     all_stages = stage_definitions(args.mode)
-    selected_stages = resolve_selected_stages(all_stages, args.suite)
+    selected_stages = resolve_selected_stages(all_stages, args.suite, args.purpose)
     all_labels = [f"{group}/{label}" for _, _, group, labels in selected_stages for label in labels]
     exact = select(PREFIX, all_labels)
     planned = [exact] if exact is not None else all_labels
