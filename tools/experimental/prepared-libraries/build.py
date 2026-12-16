@@ -30,7 +30,11 @@ def main() -> None:
     parser.add_argument("--ghc-jobs", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--cc", type=Path, required=True)
     parser.add_argument("--generate-only", action="store_true")
+    parser.add_argument("--share-native-modules", action="store_true",
+                        help="record local GHC module candidates for the first native generator")
     args = parser.parse_args()
+    if args.share_native_modules and not args.generate_only:
+        parser.error("module handoff requires --generate-only")
     job = args.job.resolve(strict=True)
     snapshot = job / "sources"
     pins = json.loads((job / "source-pins.json").read_text())
@@ -86,7 +90,16 @@ def main() -> None:
         for label, source in [("host", "host/ghc/cbits/host.c"), ("supervisor", "runtime/mlf_process_supervisor.c")]:
             run(label, [cc, "-O2", "-std=c11", "-I" + str(snapshot / "runtime"), "-c", snapshot / source,
                         "-o", build / (label + ".o")])
+        if args.share_native_modules:
+            handoff = runpy.run_path(str(snapshot / "tools/shared/generator_modules.py"))
+            before = time.monotonic()
+            identity = handoff["identity"](snapshot, ghc, cc)
+            capture_seconds = time.monotonic() - before
         generator = compile_tool("generate-prepared-libraries", "Generate.hs")
+        if args.share_native_modules:
+            before = time.monotonic()
+            receipt["native_module_seed"] = {"toolchain_sha256": identity, "modules": handoff["inventory"](job)}
+            receipt["native_module_capture_seconds"] = capture_seconds + time.monotonic() - before
         run("generate", [generator, job / "request.json"])
         product = json.loads((job / "artifacts/generation.json").read_text())
         generated = Path(product["generated_source"])

@@ -140,6 +140,16 @@ def main():
         ('producer path mutation', lambda r: r['first_producer'].__setitem__('path', '/untrusted/producer')),
         ('input inventory mutation', lambda r: r['inputs'].pop(next(iter(r['inputs'])))),
     ]
+    if 'module_seed_sha256' in N.read(receipt):
+        def drop_force(record):
+            fresh, = [r for r in record['commands'] if r['label'] == 'fresh-producer']
+            fresh['argv'].remove('-fforce-recomp')
+
+        edits += [
+            ('missing generator handoff', lambda r: r.pop('module_seed_sha256')),
+            ('changed generator handoff', lambda r: r.update(module_seed_sha256='0' * 64)),
+            ('non-independent generator replay', drop_force),
+        ]
     for label, edit in edits:
         with mutate_json(receipt, edit):
             rejects(label, lambda: N.verify(root))
