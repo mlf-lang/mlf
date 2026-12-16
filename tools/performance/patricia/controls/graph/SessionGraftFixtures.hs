@@ -3,6 +3,7 @@
 module SessionGraftFixtures where
 
 import qualified Control.Exception as E
+import System.Environment (getArgs)
 import Control.Monad (forM_, unless)
 import qualified OracleTypes as T
 import qualified Bootstrap.Types as Raw
@@ -241,8 +242,12 @@ congruenceControls = do
 -- reuse of overlapping subgraphs, rather than only small tree-shaped types.
 congruenceKindControls :: IO ()
 congruenceKindControls = do
-  let depth = 64
-      chain first parent childParent =
+  args <- getArgs
+  depth <- case args of
+    ["32"] -> pure 32
+    ["64"] -> pure 64
+    _ -> fail "expected graft depth 32 or 64"
+  let chain first parent childParent =
         [ (first + offset, node (T.GArr (first + depth)
             (if offset + 1 == depth then first + depth else first + offset + 1))
             (if offset == 0 then parent else childParent) T.Flexible)
@@ -260,6 +265,7 @@ congruenceKindControls = do
   check "congruence-long-shared-arrow-spine" True long 2 1000
   check "congruence-long-spine-aliases" True
     (T.Graph (G.nodes long) (IM.fromList [(2000,2),(2001,1000),(2002,2001)]) 2003) 2000 2002
+  putStrLn ("PASS shared arrow spines at depth " ++ show depth)
   check "congruence-higher-kind-instance" True higher 2 8
   check "congruence-higher-kind-instance-mismatch" False
     (replace 8 (node (T.GTyCon "Int" T.Star) 7 T.Rigid) higher) 2 8

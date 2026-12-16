@@ -164,6 +164,18 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
         (self.root / "stderr").write_bytes(b"unexpected error")
         self.assertFalse(controls.matches_output("containers", self.root))
 
+    def test_graft_depth_only_reaches_graph(self):
+        for depth in (32, 64):
+            options = [] if depth == 32 else ["--graft-depth", "64"]
+            args = run_suite.build_parser(False).parse_args([
+                "--producer", str(self.producer), "--output", str(self.output), *options])
+            for stage, *_ in run_suite.stage_definitions("standalone"):
+                argv = run_suite.stage_command(stage, args, self.output, self.root / "builtin")
+                if stage == "graph":
+                    self.assertEqual(argv[argv.index("--graft-depth") + 1], str(depth))
+                else:
+                    self.assertNotIn("--graft-depth", argv)
+
     def test_module_workers_only_apply_to_focused_and_design(self):
         for workers in (1, 2, 4):
             options = [] if workers == 1 else ["--ghc-jobs", str(workers)]

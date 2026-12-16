@@ -28,6 +28,7 @@ def main():
     listing = '--framework-list' in sys.argv[1:]
     p.add_argument('--framework-list', action='store_true')
     p.add_argument('--suite',choices=SUITES,required=not listing)
+    p.add_argument('--graft-depth',type=int,choices=(32,64),default=32)
     p.add_argument('--producer',type=Path,required=not listing)
     p.add_argument('--source',type=Path,default=ROOT)
     p.add_argument('--output',type=Path,required=not listing)
@@ -115,6 +116,8 @@ def main():
                 binary=out/(module+'-binary');extra=['-package','filepath'] if module=='P2Controls' else []
                 H.Runner(out,LIMITS).run([auth['ghc']['path'],'--make','-j1',*flags,*extra,'-rtsopts=ignoreAll',entry,producer/'host.o',producer/'supervisor.o','-o',binary],source,out/(module+'-build'))
                 args=[out/'fingerprint-output'] if module=='P2Controls' else [builtin] if module=='BinaryBuiltinControls' else []
+                if module=='PublicControls':
+                    args=[str(a.graft_depth)]
                 H.Runner(out,LIMITS).run([binary,*args],source,out/(module+'-run'))
                 stdout=(out/(module+'-run')/'stdout').read_bytes();stderr=(out/(module+'-run')/'stderr').read_bytes()
                 H.require(not stderr,'control stderr empty '+module)
@@ -135,7 +138,11 @@ def main():
                     record['builtin_controls']={'legacy_frozen_rejections':7,'binary_rejections':5,'original_default_files_remain_binary':True}
                     record['builtin_witness_pins']={str(builtin)+suffix:H.sha(str(builtin)+suffix) for suffix in ['.explicit-legacy.mlfci','.explicit-legacy.mlfco','.binary-negative-version','.binary-negative-crc','.binary-negative-pairing']}
                 if module=='BoundaryControls':H.require(stdout==b'PASS validation reuse: 20 authored programs, raw solver states, skeleton demand, 3 raw rejections, 4 partial-value orders\n','retained validation reuse boundary inventory')
-                if module=='PublicControls':record['public']=C.public_result(stdout,stderr)
+                if module=='PublicControls':
+                    marker=f'PASS shared arrow spines at depth {a.graft_depth}'.encode()
+                    H.require(stdout.splitlines().count(marker)==1,'both shared arrow spines at requested depth')
+                    record['public']=C.public_result(stdout,stderr)
+                    record['graft_depth']=a.graft_depth
                 if module=='C4TransactionControls':record['transaction']=C.transaction_result(stdout,stderr)
                 if module=='SessionTests':H.require(stdout==expectations['session_stdout'].encode(),'all original session cases')
                 if module=='AdmissionTests':H.require(stdout==expectations['admission_stdout'].encode(),'all original admission cases')
