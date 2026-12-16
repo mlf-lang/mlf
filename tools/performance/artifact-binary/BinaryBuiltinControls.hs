@@ -72,9 +72,7 @@ main = do
  -- Re-encode well-formed wire (including a fresh CRC) to reach semantic
  -- metadata/body pairing checks rather than accepting an unrelated wire error.
  let wrongIface = A.withObjectFingerprint iface "wrong-binary-object-fingerprint"
-     wrongObject = case object of
-       A.CrateObject _ fragments -> A.CrateObject wrongIface fragments
-       A.LegacyCrateObject _ fragments -> A.LegacyCrateObject wrongIface fragments
+     wrongObject = A.CrateObject wrongIface (A.objectFragments object)
      wrongPath = prefix ++ ".binary-negative-pairing"
  wrongBytes <- Storage.encode 4 [Structure.toCrateObjectFields (A.binaryObjectFields wrongObject)] >>= Frozen.right "encode semantic binary corruption"
  Storage.writeRaw (B.literal wrongPath) wrongBytes >>= Frozen.right "save semantic binary corruption"

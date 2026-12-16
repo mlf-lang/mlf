@@ -59,10 +59,12 @@ semanticEdges directory = do
   need "full source method bodies survive" (same (A.toSInstanceDecl full) (A.toSInstanceDecl original))
   reject "fullsource tag not interface metadata" (A.fromInterfaceInstance (A.toSInstanceDecl original))
   reject "interface metadata tag not fullsource" (A.fromSInstanceDecl (A.toInterfaceInstance original))
-  forM_ [False,True] $ \legacy -> do
-    let value = A.CrateObjectFields legacy (sampleCrateInterfaceFields 9) [sampleRawUnitObject 1,sampleRawUnitObject 2]
-    restored <- expect "legacy/modern crate flag" (A.fromCrateObjectFields (A.toCrateObjectFields value))
-    case restored of A.CrateObjectFields actual _ _ -> need "crate variant exact" (actual == legacy)
+  -- This is a structural round trip, not crate admission. The production
+  -- reader must reject a set bit even when the rest of the object is valid.
+  forM_ [False,True] $ \reserved -> do
+    let value = A.CrateObjectFields reserved (sampleCrateInterfaceFields 9) [sampleRawUnitObject 1,sampleRawUnitObject 2]
+    restored <- expect "raw crate mode bit" (A.fromCrateObjectFields (A.toCrateObjectFields value))
+    case restored of A.CrateObjectFields actual _ _ -> need "raw crate bit exact" (actual == reserved)
   let ds = [sampleDataDecl 1,sampleDataDecl 2,sampleDataDecl 1]
   context <- expect "data context" (A.fromDataContext (A.toDataContext ds))
   need "context order and duplicates" (same (A.toDataContext context) (W.VNode 244 [W.VNode 1 (map A.toDataDecl ds)]))

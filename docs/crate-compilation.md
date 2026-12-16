@@ -193,15 +193,17 @@ on import. Ordinary compiler artifact paths retain the contract above.
 The built-in Prelude has one canonical generated crate identity and artifact
 location shared by sibling dependencies. It cannot be redefined by user source.
 
-New objects use `MLFCO-2`: one sorted pool of canonical datatype declarations
-and, for each fragment, ordered references for its interface and actual term
+The canonical closed-object encoding uses `MLFCO-2`: one sorted pool of datatype
+declarations and, for each fragment, ordered references for its interface and actual term
 contexts. Keeping those two contexts separate lets linking detect a forged
 layout. `MLFF-2` stores the remaining fragment metadata and canonical body with
 a body checksum. Decoding restores the ordinary checked fragment and checks its
 closed term independently. The reader rejects invalid references, duplicate or
-unused pool entries, noncanonical encodings and checksum failures. Existing
-`MLFCO-1` objects remain readable with their original checksum rules; no old
-module compiler is retained.
+unused pool entries, noncanonical encodings and checksum failures. `MLFCO-1`
+objects and their alternate checksum rules are no longer supported. The
+schema-4 structural bit and the bounded envelope mode word are reserved and
+must be zero. Existing current binary files do not need a format conversion;
+rebuild obsolete inputs with the current compiler.
 
 The decoder retains the opaque `CheckedTerm` returned by the independent checker.
 Linking can reuse that result for the exact term; raw fragments still cross the
