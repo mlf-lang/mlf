@@ -442,7 +442,7 @@ compileFixture directory identity entry dependencies prefix moduleName text = do
   corruptStoredObject prefix storedInterface
   -- Current crate files use the binary open-object format. Keep those files
   -- intact for the visibility links below; explicitly project their admitted
-  -- contents to the legacy closed format for its pooled/text codec checks.
+  -- contents to the ordinary closed representation for its pooled codec checks.
   let closed = Artifact.legacyObject storedObject
   let iface = Artifact.objectInterface closed
   let input = Artifact.encodeObject closed
@@ -462,13 +462,12 @@ compileFixture directory identity entry dependencies prefix moduleName text = do
       H.assert (Separate.encodingLength (S.snd interface) == stringLength interfaceText && eqString (Separate.encodingFingerprint (S.snd interface)) (Separate.fingerprint interfaceText)) "interface summary differs from canonical bytes"
       H.assert (Separate.encodingLength summary == stringLength body) "fragment summary scalar length differs"
       H.assert (eqString (Separate.encodingFingerprint summary) (Separate.fingerprint body)) "fragment summary checksum differs") (S.zip fragments (S.snd summarized))
-  let legacyAggregate = Separate.fingerprint (Separate.pack (S.map Artifact.encodeFragment fragments))
-  H.assert (eqString legacyAggregate (Artifact.legacyFragmentFingerprint fragments)) "legacy streaming crate fingerprint differs from its canonical aggregate"
-  let legacyInterface = Artifact.withObjectFingerprint iface legacyAggregate
-  let legacy = Artifact.LegacyCrateObject legacyInterface fragments
-  let legacyInput = Artifact.encodeObject legacy
-  restoredLegacy <- H.right (Artifact.decodeObject legacyInterface legacyInput)
-  H.assert (eqString legacyInput (Artifact.encodeObject restoredLegacy)) "legacy crate object changed on roundtrip"
+  -- Reconstruct the old bytes independently with matching metadata and digest.
+  let pair = \fragment -> Separate.pairEncoding ((,) (Separate.encodeInterface (Separate.objectInterface fragment)) (Separate.encodeObject fragment))
+  let retiredBody = Separate.pack (S.map pair fragments)
+  let retiredIface = Artifact.withObjectFingerprint iface (Separate.fingerprint retiredBody)
+  let retiredFields = (:) "MLFCO-1" ((:) (Artifact.crateId retiredIface) ((:) (Separate.fingerprint (Artifact.encodeInterface retiredIface)) ((:) retiredBody [])))
+  expectOpenFailure "unsupported or malformed crate object (expected MLFCO-2)" (Artifact.decodeObject retiredIface (Separate.pack retiredFields))
   pooledFailures prefix iface (Artifact.encodePooledPayload fragments)
   expectOpenFailure "noncanonical crate object framing" (Artifact.decodeObject iface ("0" ++ input))
   return ()

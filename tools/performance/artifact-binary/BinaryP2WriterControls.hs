@@ -107,9 +107,10 @@ rawObject ref path expected = do
  root <- case Wire.graphRoots g of [v] -> pure v; _ -> fail "object roots"
  fields <- right "typed raw object" (Structure.fromGraphCrateObjectFields g root)
  object <- case fields of
-  Structure.CrateObjectFields legacy metadata fragments -> do
+  Structure.CrateObjectFields reserved metadata fragments -> do
+   unless (not reserved) (fail "writer set a reserved crate object bit")
    iface <- right "raw metadata" (A.fromBinaryInterfaceFields metadata)
-   pure (if legacy then A.LegacyCrateObject iface fragments else A.CrateObject iface fragments)
+   pure (A.CrateObject iface fragments)
  check ref "raw-object" path (H.utf8 (A.encodeObject object) == H.utf8 (A.encodeObject expected))
 publicRead ref prefix expected = do
  iface <- A.readInterface (H.literal (prefix ++ ".mlfci")) >>= right "public interface"
@@ -126,6 +127,45 @@ expectFailure ref label reason action = do
  check ref "publication-failure" label $ case result of
   Left err -> reason `isInfixOf` displayException err
   Right _ -> False
+-- The raw structural codec still represents the Boolean slot, but a set
+-- bit is no longer a semantic object. Use the original empty inventory's
+-- actual scalar checksum, not a broken metadata/body association.
+retiredModes ref directory = do
+ let iface = A.withObjectFingerprint (base "retired") (referenceDigest "")
+     text = S.pack ["MLFCO-1", A.crateId iface, referenceDigest (A.encodeInterface iface), ""]
+     raw = Structure.CrateObjectFields True (A.binaryInterfaceFields iface) []
+     path = directory </> "retired-flag.mlfco"
+ reject ref "retired text" "unsupported or malformed crate object (expected MLFCO-2)" (A.decodeObject iface text)
+ bytes <- Storage.encode 4 [Structure.toCrateObjectFields raw] >>= right "encode retired raw flag"
+ Storage.writeRaw (H.literal path) bytes >>= right "save retired raw flag"
+ rejected <- A.readObject (H.literal path) iface
+ reject ref "retired binary flag" (path ++ ": unsupported crate object mode") rejected
+
+-- Also force the bounded envelope on a non-empty shared declaration pool.
+-- Repair the CRC after each mode mutation to isolate the header check.
+envelopeModes ref root object = do
+ let path = root ++ "-envelope.mlfco"
+     iface = A.objectInterface object
+     replace raw at value = BS.take at raw <> value <> BS.drop (at+BS.length value) raw
+     le32 n = BS.pack [fromIntegral (n `shiftR` i) | i <- [0,8,16,24]]
+     checksum raw = crc32 (replace raw 60 (BS.replicate 4 0))
+ bytes <- A.envelopeEncode A.crateEnvelopeLimits object >>= right "encode pooled envelope"
+ Storage.writeRaw (H.literal path) bytes >>= right "save pooled envelope"
+ raw <- BS.readFile path
+ check ref "current-envelope" "header and checksum"
+  (BS.take 8 raw == BC.pack "MLFCR2\r\n" && word raw 52 == 0 && word raw 60 == toInteger (checksum raw))
+ decoded <- A.readObject (H.literal path) iface >>= right "read pooled envelope"
+ check ref "current-envelope" "semantic round trip" (A.envelopeMarked decoded && H.utf8 (A.encodeObject decoded) == H.utf8 (A.encodeObject object))
+ A.writeObject (H.literal (root ++ "-rewrite")) decoded
+ rewrite <- BS.readFile (root ++ "-rewrite.mlfco")
+ check ref "current-envelope" "byte round trip" (rewrite == raw)
+ forM_ [1,2 :: Word32] $ \mode -> do
+  let changed = replace raw 52 (le32 mode)
+      output = root ++ "-retired-mode-" ++ show mode
+  BS.writeFile output (replace changed 60 (le32 (checksum changed)))
+  rejected <- A.readObject (H.literal output) iface
+  reject ref ("retired envelope mode " ++ show mode) (output ++ ": unsupported crate envelope object mode") rejected
+
 main = do
  args <- getArgs
  output <- case args of [path] -> pure path; _ -> fail "binary writer output argument"
@@ -134,17 +174,18 @@ main = do
  createDirectory directory
  count <- newIORef Map.empty
  check count "crc-vector" "independent standard CRC vector" (crc32 (BC.pack "123456789") == 0xcbf43926)
+ retiredModes count directory
  let iface = base "write:λ\x1f642"
-     cases = [(label, expectedObject iface fragments, A.makeObject iface fragments) | (label,fragments) <- fragmentCases]
-     legacyIface = A.withObjectFingerprint (base "legacy") (A.legacyFragmentFingerprint [])
-     legacy = A.LegacyCrateObject legacyIface []
-     allCases = cases ++ [("legacy",legacy,legacy)]
-     -- Historical unequal header/body contexts are RAW wire cases only here.
-     -- They are not relabeled as successful semantic admission.
-     publicSuccess = ["empty","int","unicode","shared-layout","checked","legacy"]
+     independent = [unit "First" [declA] [declA] (T.XIntTerm 10),
+                    unit "Second" [declB] [declB] (T.XIntTerm 20)]
+     allCases = [(label, expectedObject iface fragments, A.makeObject iface fragments)
+                | (label,fragments) <- fragmentCases ++ [("independent-layouts",independent)]]
+     -- Unequal header/body contexts are RAW wire cases only here.
+     publicSuccess = ["empty","int","unicode","shared-layout","checked","independent-layouts"]
  forM_ (zip [0::Int ..] allCases) $ \(i,(label,expected,actual)) -> do
   let root = directory </> show i
       textPrefix = root ++ "-text"
+  if label == "shared-layout" then envelopeModes count root actual else pure ()
   BS.writeFile (textPrefix ++ ".mlfco") (H.utf8 (A.encodeObject expected))
   BS.writeFile (textPrefix ++ ".mlfci") (H.utf8 (A.encodeInterface (A.objectInterface expected)))
   forM_ [0::Int,1] $ \mode -> do
@@ -205,7 +246,7 @@ main = do
  observed <- readIORef count
  let expectedCounts = Map.fromList [("crc-vector",1),("independent-envelope",38),("raw-interface",18),
        ("raw-object",20),("new-wire-not-legacy",36),("paired-byte-equality",18),
-       ("public-interface",18),("public-object",18),("corruption-rejection",5),
+       ("public-interface",18),("public-object",18),("corruption-rejection",9),("current-envelope",3),
        ("publication-failure",6),("first-write-no-interface",2),("temporary-cleanup",4)]
  unless (observed == expectedCounts) (fail ("binary writer control inventory: " ++ show observed))
- putStrLn "PASS actual binary P2 writers: 184 checks; 9 raw cases, 6 public-reader successes, 5 corruptions, 6 publication failures; independent envelope/CRC and semantic round trips"
+ putStrLn "PASS actual binary P2 writers: 191 checks; 9 raw cases, 6 public-reader successes, 9 rejections, 6 publication failures; envelope/CRC and semantic round trips"

@@ -49,8 +49,7 @@ data CrateInterface
 
 data CrateObject
   = CrateObject CrateInterface [Separate.UnitObject]
-  | LegacyCrateObject CrateInterface [Separate.UnitObject]
-  | EnvelopeCrateObject Bool CrateInterface [Separate.UnitObject]
+  | EnvelopeCrateObject CrateInterface [Separate.UnitObject]
   | OpenCrateObject CrateInterface Open.Package
 
 crateId (CrateInterface n _ _ _ _ _ _ _ _ _ _ _ _ _) = n
@@ -82,13 +81,11 @@ crateProtection (CrateInterface _ _ _ _ _ _ _ _ _ _ _ _ protection _) = protecti
 crateFrontend (CrateInterface _ _ _ _ _ _ _ _ _ _ _ _ _ frontend) = frontend
 
 objectInterface (CrateObject i _) = i
-objectInterface (LegacyCrateObject i _) = i
-objectInterface (EnvelopeCrateObject _ i _) = i
+objectInterface (EnvelopeCrateObject i _) = i
 objectInterface (OpenCrateObject i _) = i
 
 objectFragments (CrateObject _ fs) = fs
-objectFragments (LegacyCrateObject _ fs) = fs
-objectFragments (EnvelopeCrateObject _ _ fs) = fs
+objectFragments (EnvelopeCrateObject _ fs) = fs
 objectFragments (OpenCrateObject _ _) = panic "open crate requires explicit fragment references"
 
 definitionName :: String -> Modules.Entity -> String
@@ -1169,35 +1166,6 @@ interfacePrefix fields =
     [a] -> []
     a : rest -> a : interfacePrefix rest
 
-encodeFragment fragment =
-  Separate.pairEncoding
-    (Separate.encodeInterface (Separate.objectInterface fragment), Separate.encodeObject fragment)
-
--- Hash the same length-framed bytes without retaining one concatenated copy
--- of every checked fragment and its datatype context.
-fingerprintPartFrom :: String -> Int -> Int -> Int -> (Int, Int)
-fingerprintPartFrom text index a b =
-  if (index == stringLength text)
-    then (a, b)
-    else
-      let code = stringCodeAt text index
-       in let nextA = (((a * 65599) + code) % 2147483647)
-           in let nextB = (((b * 131) + code) % 2147483629)
-               in seq nextA (seq nextB (fingerprintPartFrom text (index + 1) nextA nextB))
-
-fragmentFingerprintFrom :: [Separate.UnitObject] -> Int -> Int -> String
-fragmentFingerprintFrom fragments a b =
-  case fragments of
-    [] -> (showInt a ++ ("-" ++ showInt b))
-    fragment : rest ->
-      let text = encodeFragment fragment
-       in case fingerprintPartFrom (showInt (stringLength text) ++ ":") 0 a b of
-            (prefixA, prefixB) ->
-              case fingerprintPartFrom text 0 prefixA prefixB of
-                (nextA, nextB) -> seq nextA (seq nextB (fragmentFingerprintFrom rest nextA nextB))
-
-legacyFragmentFingerprint fragments = fragmentFingerprintFrom fragments 0 1
-
 -- Datatype contexts occur in thousands of SCC headers and payloads. Store
 -- each canonical declaration once, retaining separate ordered references for
 -- the header and payload so inconsistent objects remain invalid.
@@ -1325,8 +1293,7 @@ fragmentFingerprint fragments = Separate.fingerprint (encodePooledPayload fragme
 objectFingerprint object =
   case object of
     CrateObject _ fragments -> fragmentFingerprint fragments
-    LegacyCrateObject _ fragments -> legacyFragmentFingerprint fragments
-    EnvelopeCrateObject legacy _ fragments -> if legacy then legacyFragmentFingerprint fragments else fragmentFingerprint fragments
+    EnvelopeCrateObject _ fragments -> fragmentFingerprint fragments
     OpenCrateObject _ package -> Open.packageHash package
 
 withObjectFingerprint (CrateInterface n deps modules exports imports ds cs instances lowered bindings entry _ protection frontend) digest =
@@ -1580,13 +1547,8 @@ encodeObjectWithInterface object interfaceText =
   case object of
     CrateObject iface fragments ->
       encodePooledObject iface interfaceText (encodePooledPayload fragments)
-    LegacyCrateObject iface fragments ->
-      Separate.pack
-        ["MLFCO-1", crateId iface, Separate.fingerprint interfaceText, Separate.pack (map encodeFragment fragments)]
-    EnvelopeCrateObject legacy iface fragments ->
-      encodeObjectWithInterface
-        (if legacy then LegacyCrateObject iface fragments else CrateObject iface fragments)
-        interfaceText
+    EnvelopeCrateObject iface fragments ->
+      encodePooledObject iface interfaceText (encodePooledPayload fragments)
     OpenCrateObject iface package -> Separate.pack ["MLFCO-OPEN-1", interfaceText, Open.packageHash package]
 
 encodeObject object = encodeObjectWithInterface object (encodeInterface (objectInterface object))
@@ -1623,107 +1585,17 @@ canonicalFieldsFrom text start =
 
 canonicalFields text = canonicalFieldsFrom text 0
 
-decodeFragment text =
-  do
-    fields <- canonicalFields text
-    boundValueShared32 <-
-      case fields of
-        [metadata, body] -> Right (metadata, body)
-        _ -> Left "malformed crate fragment"
-    case boundValueShared32 of
-      (metadata, body) ->
-        do
-          iface <- Separate.decodeInterface metadata
-          fragment <- Separate.decodeObject iface body
-          ensure (eqString text (encodeFragment fragment)) "noncanonical crate fragment"
-          Right fragment
-
--- Repeated contexts share canonical declaration nodes. The interface and
--- independently checked payload retain their own declaration lists; sharing
--- replaces a node only after its canonical layout agrees with the pool.
-poolDeclarations ::
-  Map String (String, DataDecl) ->
-  [DataDecl] ->
-  Either String (Map String (String, DataDecl), [DataDecl])
-poolDeclarations pool declarations =
-  case declarations of
-    [] -> Right (pool, [])
-    declaration : rest ->
-      do
-        let name = D.datatypeName declaration
-        let encoded = D.prettyDeclaration declaration
-        boundValueShared34 <-
-          case M.lookup compareString name pool of
-            Nothing ->
-              Right
-                (M.insert compareString name (encoded, declaration) pool, declaration)
-            Just (expected, shared) ->
-              do
-                ensure
-                  (eqString encoded expected)
-                  ("inconsistent crate datatype context: " ++ name)
-                Right (pool, shared)
-        case boundValueShared34 of
-          (next, shared) ->
-            do
-              boundValueShared33 <- poolDeclarations next rest
-              case boundValueShared33 of
-                (final, pooled) ->
-                  do
-                    Right (final, shared : pooled)
-
-poolFragment pool fragment =
-  do
-    let iface = Separate.objectInterface fragment
-    boundValueShared37 <- poolDeclarations pool (Separate.unitData iface)
-    case boundValueShared37 of
-      (afterHeader, declarations) ->
-        do
-          boundValueShared36 <-
-            case Separate.objectTerm fragment of
-              XWithData context body ->
-                do
-                  boundValueShared35 <- poolDeclarations afterHeader context
-                  case boundValueShared35 of
-                    (afterBody, shared) ->
-                      do
-                        Right (afterBody, XWithData shared body)
-              term -> Right (afterHeader, term)
-          case boundValueShared36 of
-            (final, term) ->
-              do
-                let shared =
-                      Separate.UnitInterface
-                        (Separate.unitName iface)
-                        (Separate.unitDependencies iface)
-                        (Separate.unitExports iface)
-                        declarations
-                        (Separate.unitClasses iface)
-                        (Separate.unitInstances iface)
-                        (Separate.unitBindings iface)
-                        (Separate.unitObjectFingerprint iface)
-                Right (final, Separate.UnitObject shared term)
-
-decodeFragmentsFrom ::
-  String ->
-  Int ->
-  Map String (String, DataDecl) ->
-  [Separate.UnitObject] ->
-  Either String [Separate.UnitObject]
-decodeFragmentsFrom payload start pool done =
-  if (start == stringLength payload)
-    then Right (reverse done)
-    else do
-      boundValueShared39 <- canonicalFieldFrom payload start
-      case boundValueShared39 of
-        (text, next) ->
-          do
-            decoded <- decodeFragment text
-            boundValueShared38 <- poolFragment pool decoded
-            case boundValueShared38 of
-              (pooled, fragment) ->
-                do
-                  decodeFragmentsFrom payload next pooled (fragment : done)
+-- Current pooled fragments may repeat declarations across units, but the
+-- header and checked payload of every unit must agree on each name's layout.
+checkFragmentDeclaration :: Map String String -> DataDecl -> Either String (Map String String)
+checkFragmentDeclaration layouts declaration =
+  let name = D.datatypeName declaration
+      encoded = D.prettyDeclaration declaration
+   in case M.lookup compareString name layouts of
+        Nothing -> Right (M.insert compareString name encoded layouts)
+        Just expected -> do
+          ensure (eqString encoded expected) ("inconsistent crate datatype context: " ++ name)
+          Right layouts
 
 decodeTypePool :: String -> Either String (IntMap DataDecl)
 decodeTypePool input =
@@ -1893,97 +1765,20 @@ decodePooledPayload payload =
           _ -> Left "malformed pooled crate object payload"
 
 decodeObjectFields iface fields =
-  do
-    let matchValueShared42 = fields
-     in case matchValueShared42 of
-          matchValueShared43 : matchValueShared44 ->
-            if MLF.Primitive.eqString matchValueShared43 "MLFCO-2"
-              then case matchValueShared44 of
-                matchValueShared51 : matchValueShared52 ->
-                  case matchValueShared52 of
-                    matchValueShared53 : matchValueShared54 ->
-                      case matchValueShared54 of
-                        matchValueShared55 : matchValueShared56 ->
-                          case matchValueShared56 of
-                            [] ->
-                              let identity = matchValueShared51
-                               in let metadataHash = matchValueShared53
-                                   in let payload = matchValueShared55
-                                       in do
-                                            ensure
-                                              (eqString identity (crateId iface))
-                                              "crate object identity mismatch"
-                                            ensure
-                                              ( eqString
-                                                  metadataHash
-                                                  (Separate.fingerprint (encodeInterface iface))
-                                              )
-                                              "crate object metadata mismatch"
-                                            ensure
-                                              ( eqString
-                                                  (Separate.fingerprint payload)
-                                                  (crateObjectFingerprint iface)
-                                              )
-                                              "crate object checksum mismatch"
-                                            fragments <- decodePooledPayload payload
-                                            Right (CrateObject iface fragments)
-                            _ ->
-                              Left
-                                "unsupported or malformed crate object (expected MLFCO-2 or MLFCO-1)"
-                        _ ->
-                          Left
-                            "unsupported or malformed crate object (expected MLFCO-2 or MLFCO-1)"
-                    _ -> Left "unsupported or malformed crate object (expected MLFCO-2 or MLFCO-1)"
-                _ -> Left "unsupported or malformed crate object (expected MLFCO-2 or MLFCO-1)"
-              else
-                if MLF.Primitive.eqString matchValueShared43 "MLFCO-1"
-                  then case matchValueShared44 of
-                    matchValueShared45 : matchValueShared46 ->
-                      case matchValueShared46 of
-                        matchValueShared47 : matchValueShared48 ->
-                          case matchValueShared48 of
-                            matchValueShared49 : matchValueShared50 ->
-                              case matchValueShared50 of
-                                [] ->
-                                  let identity = matchValueShared45
-                                   in let metadataHash = matchValueShared47
-                                       in let payload = matchValueShared49
-                                           in do
-                                                ensure
-                                                  (eqString identity (crateId iface))
-                                                  "crate object identity mismatch"
-                                                ensure
-                                                  ( eqString
-                                                      metadataHash
-                                                      (Separate.fingerprint (encodeInterface iface))
-                                                  )
-                                                  "crate object metadata mismatch"
-                                                ensure
-                                                  ( eqString
-                                                      (Separate.fingerprint payload)
-                                                      (crateObjectFingerprint iface)
-                                                  )
-                                                  "crate object checksum mismatch"
-                                                boundValueShared41 <-
-                                                  poolDeclarations M.empty (crateLoweredData iface)
-                                                case boundValueShared41 of
-                                                  (pool, _) ->
-                                                    do
-                                                      fragments <- decodeFragmentsFrom payload 0 pool []
-                                                      Right (LegacyCrateObject iface fragments)
-                                _ ->
-                                  Left
-                                    "unsupported or malformed crate object (expected MLFCO-2 or MLFCO-1)"
-                            _ ->
-                              Left
-                                "unsupported or malformed crate object (expected MLFCO-2 or MLFCO-1)"
-                        _ ->
-                          Left
-                            "unsupported or malformed crate object (expected MLFCO-2 or MLFCO-1)"
-                    _ ->
-                      Left "unsupported or malformed crate object (expected MLFCO-2 or MLFCO-1)"
-                  else Left "unsupported or malformed crate object (expected MLFCO-2 or MLFCO-1)"
-          _ -> Left "unsupported or malformed crate object (expected MLFCO-2 or MLFCO-1)"
+  let unsupported = "unsupported or malformed crate object (expected MLFCO-2)"
+   in case fields of
+        [tag, identity, metadataHash, payload] -> do
+          ensure (eqString tag "MLFCO-2") unsupported
+          ensure (eqString identity (crateId iface)) "crate object identity mismatch"
+          ensure
+            (eqString metadataHash (Separate.fingerprint (encodeInterface iface)))
+            "crate object metadata mismatch"
+          ensure
+            (eqString (Separate.fingerprint payload) (crateObjectFingerprint iface))
+            "crate object checksum mismatch"
+          fragments <- decodePooledPayload payload
+          Right (CrateObject iface fragments)
+        _ -> Left unsupported
 
 decodeObject iface input = bindEither (canonicalFields input) (decodeObjectFields iface)
 
@@ -2325,8 +2120,7 @@ linkCrateWithSpineV1 interfaces allowedLayouts (state, initialProof) object =
           CrateObject _ _ ->
             let pair = fingerprintPooled fragments
              in (fst pair, zip fragments (map Just (snd pair)))
-          LegacyCrateObject _ _ -> (objectFingerprint object, map (\fragment -> (fragment, Nothing)) fragments)
-          EnvelopeCrateObject _ _ _ -> panic "crate envelope bounded link guard invariant"
+          EnvelopeCrateObject _ _ -> panic "crate envelope bounded link guard invariant"
           OpenCrateObject _ _ -> panic "open crate link dispatch invariant"
     ensure
       (eqString (fst prepared) (crateObjectFingerprint iface))
@@ -2390,8 +2184,7 @@ linkSelectedCrateWithSpineV1 selected interfaces allowedLayouts (state, initialP
           CrateObject _ _ ->
             let pair = fingerprintPooled fragments
              in (fst pair, zip fragments (map Just (snd pair)))
-          LegacyCrateObject _ _ -> (objectFingerprint object, map (\fragment -> (fragment, Nothing)) fragments)
-          EnvelopeCrateObject _ _ _ -> panic "crate envelope bounded link guard invariant"
+          EnvelopeCrateObject _ _ -> panic "crate envelope bounded link guard invariant"
           OpenCrateObject _ _ -> panic "open crate link dispatch invariant"
     ensure
       (eqString (fst prepared) (crateObjectFingerprint iface))
@@ -2704,7 +2497,7 @@ fromBinaryInterfaceFields (Structure.CrateInterfaceFields a b c d e f g h i j k 
 binaryObjectFields :: CrateObject -> Structure.CrateObjectFields
 binaryObjectFields object =
   Structure.CrateObjectFields
-    (envelopeLegacyObject object)
+    False
     (binaryInterfaceFields (objectInterface object))
     (objectFragments object)
 
@@ -2718,7 +2511,9 @@ decodeBinaryObject expected graph = case W.graphRoots graph of
   [value] -> do
     fields <- Structure.fromGraphCrateObjectFields graph value
     case fields of
-      Structure.CrateObjectFields legacy metadata raw -> do
+      Structure.CrateObjectFields reserved metadata raw -> do
+        -- Keep the deployed tag and arity. No current writer sets this bit.
+        ensure (not reserved) "unsupported crate object mode"
         actual <- fromBinaryInterfaceFields metadata
         validateInterface expected
         ensure (eqString (crateId actual) (crateId expected)) "crate object identity mismatch"
@@ -2726,25 +2521,15 @@ decodeBinaryObject expected graph = case W.graphRoots graph of
           (sameInterface actual expected)
           "crate object metadata mismatch"
         fragments <- traverseEither Storage.checkUnit raw
-        -- Preserve global datatype-name consistency from the old pooled and
-        -- legacy decoders, without reparsing the implementation's pretty text.
-        initial <-
-          if legacy
-            then poolDeclarations M.empty (crateLoweredData expected)
-            else Right (M.empty, [])
         _ <-
           foldEither
-            ( \pool fragment -> do
-                header <- poolDeclarations pool (Separate.unitData (Separate.objectInterface fragment))
-                body <- poolDeclarations (fst header) (Separate.objectContext fragment)
-                Right (fst body)
+            ( \layouts fragment -> do
+                header <- foldEither checkFragmentDeclaration layouts (Separate.unitData (Separate.objectInterface fragment))
+                foldEither checkFragmentDeclaration header (Separate.objectContext fragment)
             )
-            (fst initial)
+            M.empty
             fragments
-        let object =
-              if legacy
-                then LegacyCrateObject expected fragments
-                else CrateObject expected fragments
+        let object = CrateObject expected fragments
         ensure
           (eqString (objectFingerprint object) (crateObjectFingerprint expected))
           "crate object checksum mismatch"
@@ -3060,12 +2845,7 @@ renderInterface iface =
 
 -- BEGIN N7 CRATE ENVELOPE ADDITIONS
 -- This marker selects a policy; it is never typing/checksum authority.
-envelopeLegacyObject object = case object of
-  LegacyCrateObject _ _ -> True
-  EnvelopeCrateObject legacy _ _ -> legacy
-  _ -> False
-
-envelopeMarked object = case object of EnvelopeCrateObject _ _ _ -> True; _ -> False
+envelopeMarked object = case object of EnvelopeCrateObject _ _ -> True; _ -> False
 
 -- N7 crate-only inline envelope. CANDIDATE resource class: no claim of
 -- native/RSS/CPU qualification. Old v1 APIs/defaults remain independent.
@@ -3155,7 +2935,7 @@ envelopeEntryCount (EnvelopeEntry _ _ _ count _) = count
 
 envelopeEntrySchema (EnvelopeEntry _ _ _ _ schema) = schema
 
-data EnvelopeHeader = EnvelopeHeader Int Int Int Bool Int
+data EnvelopeHeader = EnvelopeHeader Int Int Int Int
 
 envelopeMatchPrefix bytes text count index =
   if index == count
@@ -3194,7 +2974,7 @@ envelopeReadHeader limits actual = do
   entryBytes <- W.getBits 32
   directoryBytes <- W.getBits 32
   payload <- W.getBits 32
-  legacy <- W.getBits 32
+  objectMode <- W.getBits 32
   reserved <- W.getBits 32
   crc <- W.getBits 32
   W.checkRead (version == 2) "unsupported crate envelope version"
@@ -3225,8 +3005,8 @@ envelopeReadHeader limits actual = do
   W.checkRead
     (directoryBytes == chunks * 32 && payload == 64 + directoryBytes && payload <= actual)
     "crate envelope directory length mismatch"
-  W.checkRead (legacy == 0 || legacy == 1) "crate envelope legacy flag mismatch"
-  W.returnRead (EnvelopeHeader chunks fragments payload (legacy == 1) crc)
+  W.checkRead (objectMode == 0) "unsupported crate envelope object mode"
+  W.returnRead (EnvelopeHeader chunks fragments payload crc)
 
 envelopeReadEntries total chunks fragments index offset first done =
   if index == chunks
@@ -3428,7 +3208,7 @@ envelopeDecodeChecked limits expected bytes = do
               header <- W.runSection bytes 8 56 (envelopeReadHeader limits size)
               case header of
                 Left message -> ioReturn (Left message)
-                Right (EnvelopeHeader chunks fragments payload legacy expectedCRC) -> do
+                Right (EnvelopeHeader chunks fragments payload expectedCRC) -> do
                   directory <-
                     W.runSection
                       bytes
@@ -3454,7 +3234,7 @@ envelopeDecodeChecked limits expected bytes = do
                                         envelopeFinishResources limits fragments resources
                                         case metadata of
                                           Nothing -> Left "crate envelope metadata missing"
-                                          Just actual -> envelopeAdmit limits legacy expected actual raw
+                                          Just actual -> envelopeAdmit limits expected actual raw
                                     )
                                 )
 
@@ -3648,7 +3428,6 @@ envelopeEncodeChecked limits object = case envelopePlan limits object of
   Left message -> ioReturn (Left message)
   Right (chunks, fragments) -> case envelopeAdmit
     limits
-    (envelopeLegacyObject object)
     (objectInterface object)
     (objectInterface object)
     (objectFragments object) of
@@ -3675,7 +3454,7 @@ envelopeEncodeChecked limits object = case envelopePlan limits object of
                   32,
                   count * 32,
                   payload,
-                  if (envelopeLegacyObject object) then 1 else 0,
+                  0,
                   0,
                   0
                 ]
@@ -4023,9 +3802,8 @@ data EnvelopeFragmentRecord
       Storage.RenderBounds
       Storage.RenderBounds
       Storage.RenderBounds
-      Storage.RenderBounds
 
-envelopePrepareFragments limits legacy raw pool budget done = case raw of
+envelopePrepareFragments limits raw pool budget done = case raw of
   [] -> Right (pool, budget, reverse done)
   fragment : rest -> do
     header <- envelopeRememberDeclarations limits (Separate.unitData (Separate.objectInterface fragment)) pool budget []
@@ -4038,27 +3816,14 @@ envelopePrepareFragments limits legacy raw pool budget done = case raw of
             charged <- envelopeChargeRender limits 0 full nextBudget
             contextBound <- envelopePrefixBounds limits nextPool (Separate.objectContext fragment)
             bodyBound <- envelopeBodyBounds full contextBound
-            let headerIface =
-                  if legacy
-                    then Separate.objectInterface fragment
-                    else Separate.withInterfaceData (Separate.objectInterface fragment) [] "0000000000-0000000000"
+            let headerIface = Separate.withInterfaceData (Separate.objectInterface fragment) [] "0000000000-0000000000"
             iface <- Storage.v2MeasureUnitInterface (envelopeMaxRender limits) (envelopeMaxRender limits) headerIface
-            prefix <-
-              if legacy
-                then
-                  Storage.v2MeasureUnitInterfacePrefix
-                    (envelopeMaxRender limits)
-                    (envelopeMaxRender limits)
-                    headerIface
-                else Right envelopeZeroBounds
-            prefixCharged <- if legacy then envelopeChargeRender limits 2 prefix charged else Right charged
             envelopePrepareFragments
               limits
-              legacy
               rest
               nextPool
-              prefixCharged
-              (EnvelopeFragmentRecord fragment headerRefs bodyRefs full bodyBound iface prefix : done)
+              charged
+              (EnvelopeFragmentRecord fragment headerRefs bodyRefs full bodyBound iface : done)
 
 envelopeDeclarationTexts (EnvelopeDeclarationPool _ texts _ _ _ _ _) = M.keys texts
 
@@ -4077,29 +3842,19 @@ envelopeReferenceBounds limits numbers texts = do
       texts
   envelopePackBounds limits entries
 
-envelopeRecordBounds limits legacy numbers (EnvelopeFragmentRecord fragment header body full bodyBound iface prefix) =
-  if legacy
-    then do
-      tag <- envelopeTextBounds limits "MLFO-1"
-      name <- envelopeTextBounds limits (Separate.unitName (Separate.objectInterface fragment))
-      object <- envelopePackBounds limits [tag, name, envelopeBounds 21 21, full]
-      envelopePackBounds limits [iface, object]
-    else do
-      headerRefs <- envelopeReferenceBounds limits numbers header
-      bodyRefs <- envelopeReferenceBounds limits numbers body
-      tag <- envelopeTextBounds limits "MLFF-2"
-      contents <- envelopePackBounds limits [tag, iface, bodyBound]
-      envelopePackBounds limits [headerRefs, bodyRefs, contents]
+envelopeRecordBounds limits numbers (EnvelopeFragmentRecord _ header body _ bodyBound iface) = do
+  headerRefs <- envelopeReferenceBounds limits numbers header
+  bodyRefs <- envelopeReferenceBounds limits numbers body
+  tag <- envelopeTextBounds limits "MLFF-2"
+  contents <- envelopePackBounds limits [tag, iface, bodyBound]
+  envelopePackBounds limits [headerRefs, bodyRefs, contents]
 
-envelopeObjectBounds limits legacy pool numbers records = do
-  encodedRecords <- traverseEither (envelopeRecordBounds limits legacy numbers) records
+envelopeObjectBounds limits pool numbers records = do
+  encodedRecords <- traverseEither (envelopeRecordBounds limits numbers) records
   packedRecords <- envelopePackBounds limits encodedRecords
-  if legacy
-    then Right packedRecords
-    else do
-      declarations <- traverseEither (envelopeTextBounds limits) (envelopeDeclarationTexts pool)
-      packedDeclarations <- envelopePackBounds limits declarations
-      envelopePackBounds limits [packedDeclarations, packedRecords]
+  declarations <- traverseEither (envelopeTextBounds limits) (envelopeDeclarationTexts pool)
+  packedDeclarations <- envelopePackBounds limits declarations
+  envelopePackBounds limits [packedDeclarations, packedRecords]
 
 envelopeRenderReferences limits numbers texts = do
   bounds <- envelopeReferenceBounds limits numbers texts
@@ -4112,43 +3867,22 @@ envelopeRenderReferences limits numbers texts = do
       texts
   Storage.v2SummaryPack bounds encoded
 
-envelopeCheckRecord limits legacy pool numbers record = case record of
-  EnvelopeFragmentRecord fragment headerRefs bodyRefs full bodyBound ifaceBound prefixBound -> do
+envelopeCheckRecord limits pool numbers record = case record of
+  EnvelopeFragmentRecord fragment headerRefs bodyRefs full bodyBound ifaceBound -> do
     checked <- Storage.v2CheckUnit full fragment
     case checked of
       (admitted, fullSummary) -> do
         bodySummary <- envelopeActualBodySummary limits pool full fragment fullSummary
         envelopeBoundsWithin bodyBound bodySummary
-        bounds <- envelopeRecordBounds limits legacy numbers record
-        summary <-
-          if legacy
-            then do
-              iface <- Storage.v2RenderUnitInterface ifaceBound (Separate.objectInterface fragment)
-              prefix <- Storage.v2RenderUnitInterfacePrefix prefixBound (Separate.objectInterface fragment)
-              tag <- envelopeLiteral limits "MLFO-1"
-              name <- envelopeLiteral limits (Separate.unitName (Separate.objectInterface fragment))
-              digest <- envelopeLiteral limits (envelopeDigest prefix)
-              let objectFields = [tag, name, digest, fullSummary]
-              objectBounds <-
-                envelopePackBounds
-                  limits
-                  [ envelopeBounds 6 6,
-                    envelopeBounds (Storage.renderSummaryScalars name) (Storage.renderSummaryUtf8 name),
-                    envelopeBounds 21 21,
-                    full
-                  ]
-              object <- Storage.v2SummaryPack objectBounds objectFields
-              Storage.v2SummaryPack bounds [iface, object]
-            else do
-              let body = bodySummary
-                  stripped = Separate.withInterfaceData (Separate.objectInterface fragment) [] (envelopeDigest body)
-              iface <- Storage.v2RenderUnitInterface ifaceBound stripped
-              tag <- envelopeLiteral limits "MLFF-2"
-              contentsBounds <- envelopePackBounds limits [envelopeBounds 6 6, ifaceBound, bodyBound]
-              contents <- Storage.v2SummaryPack contentsBounds [tag, iface, body]
-              header <- envelopeRenderReferences limits numbers headerRefs
-              context <- envelopeRenderReferences limits numbers bodyRefs
-              Storage.v2SummaryPack bounds [header, context, contents]
+        bounds <- envelopeRecordBounds limits numbers record
+        let stripped = Separate.withInterfaceData (Separate.objectInterface fragment) [] (envelopeDigest bodySummary)
+        iface <- Storage.v2RenderUnitInterface ifaceBound stripped
+        tag <- envelopeLiteral limits "MLFF-2"
+        contentsBounds <- envelopePackBounds limits [envelopeBounds 6 6, ifaceBound, bodyBound]
+        contents <- Storage.v2SummaryPack contentsBounds [tag, iface, bodySummary]
+        header <- envelopeRenderReferences limits numbers headerRefs
+        context <- envelopeRenderReferences limits numbers bodyRefs
+        summary <- Storage.v2SummaryPack bounds [header, context, contents]
         envelopeBoundsWithin bounds summary
         Right (admitted, summary, Storage.renderSummaryEncoding bodySummary)
 
@@ -4170,10 +3904,10 @@ envelopeAdmissionBudget (EnvelopeAdmission _ _ _ budget _) = budget
 
 envelopeAdmissionFingerprint (EnvelopeAdmission _ _ _ _ digest) = digest
 
-envelopeAdmit limits legacy expected actual raw =
-  mapEither envelopeAdmissionObject (envelopeAdmitDetailed limits legacy expected actual raw)
+envelopeAdmit limits expected actual raw =
+  mapEither envelopeAdmissionObject (envelopeAdmitDetailed limits expected actual raw)
 
-envelopeAdmitDetailed limits legacy expected actual raw = do
+envelopeAdmitDetailed limits expected actual raw = do
   envelopeExactMetadata expected actual
   metadataBounds <- envelopeMetadataBounds limits actual
   metadataBudget <- envelopeChargeRender limits 2 metadataBounds envelopeEmptyRenderBudget
@@ -4187,49 +3921,33 @@ envelopeAdmitDetailed limits legacy expected actual raw = do
   digestCount <- envelopeAdd "checksum display count" 2147483647 fragmentDigests 3
   digestBytes <- envelopeMultiply "checksum display reservation" (envelopeMaxRender limits) 21 digestCount
   initialBudget <- envelopeChargeRender limits 2 (envelopeBounds digestBytes digestBytes) metadataBudget
-  initial <-
-    if legacy
-      then
-        envelopeRememberDeclarations
-          limits
-          (crateLoweredData expected)
-          envelopeEmptyDeclarationPool
-          initialBudget
-          []
-      else Right (envelopeEmptyDeclarationPool, initialBudget, [])
-  prepared <- case initial of
-    (pool, budget, _) ->
-      envelopePrepareFragments limits legacy raw pool budget []
+  prepared <- envelopePrepareFragments limits raw envelopeEmptyDeclarationPool initialBudget []
   case prepared of
     (pool, budget, records) -> do
       let declarations = envelopeDeclarationTexts pool
           numbers = M.fromList compareString (zip declarations (range 0 (length declarations - 1)))
-      objectBounds <- envelopeObjectBounds limits legacy pool numbers records
+      objectBounds <- envelopeObjectBounds limits pool numbers records
       finalBudget <- envelopeChargeRender limits 1 objectBounds budget
       -- Every rendering reservation is now global and complete. No untrusted
       -- pretty/checkUnit/fingerprint path precedes its relevant reservation.
       seq finalBudget (Right ())
       _ <- fromBinaryInterfaceFields (binaryInterfaceFields actual)
       validateInterface expected
-      admitted <- traverseEither (envelopeCheckRecord limits legacy pool numbers) records
+      admitted <- traverseEither (envelopeCheckRecord limits pool numbers) records
       let fragments = map (\(fragment, _, _) -> fragment) admitted
           summaries = map (\(_, summary, _) -> summary) admitted
           encodedBodies = map (\(fragment, _, body) -> (fragment, Just body)) admitted
-      recordBounds <- traverseEither (envelopeRecordBounds limits legacy numbers) records
+      recordBounds <- traverseEither (envelopeRecordBounds limits numbers) records
       packedBounds <- envelopePackBounds limits recordBounds
       packed <- Storage.v2SummaryPack packedBounds summaries
-      complete <-
-        if legacy
-          then Right packed
-          else do
-            declarationSummaries <- traverseEither (envelopeDeclarationSummary pool) declarations
-            declarationBounds <- traverseEither (envelopeTextBounds limits) declarations
-            poolBounds <- envelopePackBounds limits declarationBounds
-            poolSummary <- Storage.v2SummaryPack poolBounds declarationSummaries
-            Storage.v2SummaryPack objectBounds [poolSummary, packed]
+      declarationSummaries <- traverseEither (envelopeDeclarationSummary pool) declarations
+      declarationBounds <- traverseEither (envelopeTextBounds limits) declarations
+      poolBounds <- envelopePackBounds limits declarationBounds
+      poolSummary <- Storage.v2SummaryPack poolBounds declarationSummaries
+      complete <- Storage.v2SummaryPack objectBounds [poolSummary, packed]
       envelopeBoundsWithin objectBounds complete
       ensure (eqString (envelopeDigest complete) (crateObjectFingerprint expected)) "crate object checksum mismatch"
-      Right (EnvelopeAdmission (EnvelopeCrateObject legacy expected fragments) pool encodedBodies finalBudget (envelopeDigest complete))
+      Right (EnvelopeAdmission (EnvelopeCrateObject expected fragments) pool encodedBodies finalBudget (envelopeDigest complete))
 
 -- Same two rolling hashes, not a new checksum. These summaries are derived
 -- only inside admission from the actual independently checked full term and
@@ -4388,7 +4106,6 @@ envelopePrepareMarkedLink limits object = do
   _ <- envelopePlan limits object
   envelopeAdmitDetailed
     limits
-    (envelopeLegacyObject object)
     (objectInterface object)
     (objectInterface object)
     (objectFragments object)
@@ -5630,7 +5347,6 @@ checkObjectEncodingInput object =
       _ <-
         envelopeAdmitDetailed
           crateEnvelopeLimits
-          (envelopeLegacyObject object)
           (objectInterface object)
           (objectInterface object)
           (objectFragments object)

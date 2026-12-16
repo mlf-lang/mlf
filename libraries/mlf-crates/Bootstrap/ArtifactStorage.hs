@@ -649,7 +649,7 @@ data V2RenderTask
   | V2ClassMethod (String, SType)
   | V2InstanceMethod (String, SExpr)
   | V2Entity Modules.Entity
-  | V2Interface Bool Separate.UnitInterface
+  | V2Interface Separate.UnitInterface
   | V2InterfaceBinding (String, XType)
   | V2NormalStart XType
   | V2NormalType Int (Map XTyVar XTyVar) XType
@@ -1042,8 +1042,8 @@ v2EntityParts (Modules.Entity owner name role) =
         Modules.FieldSelector parent -> [V2Text "field-selector", V2Text parent]
    in [V2Pack (V2Text owner : V2Text name : fields)]
 
-v2InterfaceParts :: Bool -> Separate.UnitInterface -> [V2RenderTask]
-v2InterfaceParts includeFingerprint iface =
+v2InterfaceParts :: Separate.UnitInterface -> [V2RenderTask]
+v2InterfaceParts iface =
   let fields =
         [ V2Text "MLFI-4",
           V2Text (Separate.unitName iface),
@@ -1058,7 +1058,7 @@ v2InterfaceParts includeFingerprint iface =
           V2Pack (map V2InterfaceBinding (Separate.unitBindings iface)),
           V2Text (Separate.unitObjectFingerprint iface)
         ]
-   in [V2Pack (if includeFingerprint then fields else take 7 fields)]
+   in [V2Pack fields]
 
 v2Parts :: V2RenderTask -> Either String [V2RenderTask]
 v2Parts task = case task of
@@ -1158,7 +1158,7 @@ v2Parts task = case task of
   V2ClassMethod (name, ty) -> Right [V2MethodName name, V2Text " : ", V2Surface ty]
   V2InstanceMethod (name, _) -> Right [V2MethodName name, V2Text " = panic \"interface method\""]
   V2Entity entity -> Right (v2EntityParts entity)
-  V2Interface includeFingerprint iface -> Right (v2InterfaceParts includeFingerprint iface)
+  V2Interface iface -> Right (v2InterfaceParts iface)
   V2InterfaceBinding (name, ty) -> Right [V2Pack [V2Text name, V2NormalStart ty]]
   _ -> Left "v2 render task invariant failure"
 
@@ -1196,10 +1196,7 @@ v2MeasureTerm :: Int -> Int -> XTerm -> Either String RenderBounds
 v2MeasureTerm scalars bytes term = v2Measure scalars bytes (V2Term 0 term)
 
 v2MeasureUnitInterface :: Int -> Int -> Separate.UnitInterface -> Either String RenderBounds
-v2MeasureUnitInterface scalars bytes iface = v2Measure scalars bytes (V2Interface True iface)
-
-v2MeasureUnitInterfacePrefix :: Int -> Int -> Separate.UnitInterface -> Either String RenderBounds
-v2MeasureUnitInterfacePrefix scalars bytes iface = v2Measure scalars bytes (V2Interface False iface)
+v2MeasureUnitInterface scalars bytes iface = v2Measure scalars bytes (V2Interface iface)
 
 v2MeasureDeclaration :: Int -> Int -> DataDecl -> Either String RenderBounds
 v2MeasureDeclaration scalars bytes declaration = v2Measure scalars bytes (V2Declaration declaration)
@@ -1208,10 +1205,7 @@ v2RenderTerm :: RenderBounds -> XTerm -> Either String RenderSummary
 v2RenderTerm bounds term = v2Render bounds (V2Term 0 term)
 
 v2RenderUnitInterface :: RenderBounds -> Separate.UnitInterface -> Either String RenderSummary
-v2RenderUnitInterface bounds iface = v2Render bounds (V2Interface True iface)
-
-v2RenderUnitInterfacePrefix :: RenderBounds -> Separate.UnitInterface -> Either String RenderSummary
-v2RenderUnitInterfacePrefix bounds iface = v2Render bounds (V2Interface False iface)
+v2RenderUnitInterface bounds iface = v2Render bounds (V2Interface iface)
 
 v2RenderDeclarationText :: RenderBounds -> DataDecl -> Either String (String, RenderSummary)
 v2RenderDeclarationText bounds declaration = do

@@ -81,11 +81,8 @@ closedObjectPiece value serial =
       rendered = case value of
         Artifact.OpenCrateObject _ _ -> panic "open literal dispatch invariant"
         Artifact.CrateObject iface _ -> L.application "CrateObject" [L.interface iface, L.pieceText units]
-        Artifact.LegacyCrateObject iface _ -> L.application "LegacyCrateObject" [L.interface iface, L.pieceText units]
-        Artifact.EnvelopeCrateObject legacy iface _ ->
-          L.application
-            "EnvelopeCrateObject"
-            [L.boolean legacy, L.interface iface, L.pieceText units]
+        Artifact.EnvelopeCrateObject iface _ ->
+          L.application "EnvelopeCrateObject" [L.interface iface, L.pieceText units]
       definition = label ++ " :: () -> CrateObject;\n" ++ label ++ " _ = " ++ rendered ++ ";\n"
    in L.TermPieces (L.pieceNext units + 1) (append (L.pieceDefinitions units) [definition]) ("(" ++ label ++ " ())")
 
@@ -246,7 +243,7 @@ objectValue value = case value of
   _ ->
     W.VNode
       243
-      [ Q.toBool (Artifact.envelopeLegacyObject value),
+      [ Q.toBool False,
         interfaceValue (Artifact.objectInterface value),
         Q.toList fragmentValue (Artifact.objectFragments value)
       ]
