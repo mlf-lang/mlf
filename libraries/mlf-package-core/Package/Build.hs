@@ -2247,9 +2247,6 @@ releasePackage b destination =
       (J.getText "version" "" (M.packageData p))
       destination
 
-runtimeObject :: Builder -> IO String
-runtimeObject b = runtimeObjectWithPgo b J.empty
-
 runtimeObjectWithPgo :: Builder -> J.Json -> IO String
 runtimeObjectWithPgo b profile =
   do
