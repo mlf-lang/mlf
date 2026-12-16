@@ -397,7 +397,9 @@ artifact ABI、checker 规则版本和实际 builtin 字典；它与 query 缓�
 `{"crate":...,"route":"source","reasons":[]}`；`LoweredScript` 跳过该审计行。
 
 兼容入口的保留范围与退出条件如下（不与普通生产路径混淆）：
-- The remaining usages of the retired in-memory source producer are tracked in [#72](https://github.com/mlf-lang/mlf/issues/72). The 55-check [source-field-layout gate](../tools/shared/test_source_field_layouts.py) uses the current file session. It compares the persisted metadata/object pair across cold and warm replay, checks the current open fragments in the production and independent frozen target checkers, checks exact checked imports and user-visible types, and keeps the bidirectional forgery controls. The handwritten quantified-selector sample is a current-format object; no backward wire compatibility is needed for that negative linker control.
+- `Bootstrap.Crate.prepareCrate` / `PreparedCrate` / `compilePrepared*` 已无生产调用点；测试迁移和入口退役由 [#72](https://github.com/mlf-lang/mlf/issues/72) 跟踪。
+  - `tests/indexvec/DeclQueryControls.hs` 使用当前文件入口，独立检查两个声明和生成的入口组的冷、暖命中、公开类型、擦除结果和制品字节。
+  - [source-field-layouts 的 55 项检查](../tools/shared/test_source_field_layouts.py) 使用当前文件会话，比对冷、暖两次落盘的元数据和对象，通过生产与独立冻结的目标检查器核验开放片段，并检查精确导入、用户可见类型和双向伪造拒绝。手写的带量化选择器示例以当前对象格式测试链接器拒绝，不依赖旧格式兼容。
 - `Bootstrap.CrateQuery.compileSourceGroups` / `compileParsedSourceGroups` / `compileLoweredFileGroups` / `compileGroups` 与 `Bootstrap.SourceInference.prepareSourcePlan` / `sourcePlanWith` / `indexedPlan` 保留用于独立单测、缓存与对比控件（如 `SourceSCC`、`SourceContextCache`、`P3Controls`、`DeclQueryControls`、`CrateQueries`）。
 - `Bootstrap.CrateSession` 中未导出的旧组执行/发布重复实现（原 `runSourceGroups*` / `compileParsedSourceGroups` / `compileLoweredGroup*`）已移除；其私有求解器辅助入口（`finishCompilation`、`openPreparedSession`、`solvePrepared`、`solveGenerated` 等）仅保留供 `patricia` graph/validation CI 门禁通过 `private_module_view` 检验。
 
