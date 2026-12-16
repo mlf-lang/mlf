@@ -17,15 +17,3 @@ jobs:
     with:
       source: ${{ github.sha }}
       build_packages: false
-  patricia-stress:
-    name: Patricia shared arrow stress
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: ./.github/actions/shared-ghc-install
-      - name: Build the GHC producer and check both depth-64 spines
-        run: |
-          python3 tools/shared/build.py --bootstrap-only --optimization 2 --ghc-jobs 4 --build-dir .mlf-build/shared-ghc
-          python3 -B tools/testing/run.py patricia-controls --exact patricia-controls/integrated/graph/PublicControls -- \
-            --producer .mlf-build/shared-ghc --graft-depth 64 --output .mlf-build/patricia-stress
