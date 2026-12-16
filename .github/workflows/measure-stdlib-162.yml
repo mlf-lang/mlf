@@ -1,0 +1,42 @@
+name: Installed compiler handoff screen (one pair)
+on:
+  push:
+    branches: ['ci/162-stdlib-screen-abe68e34']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  screen:
+    if: github.repository == 'mlf-lang/mlf' && github.run_attempt == '1'
+    name: Two complete installations at the same path, no cache publication
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    steps:
+      - name: Start the single-runner time budget
+        run: echo "STUDY_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Pin the exact base and the two diagnostic-only files
+        run: |
+          set -euo pipefail
+          test "$(nproc)" -ge 4
+          test "$(git rev-parse HEAD^)" = abe68e3458003ee3f7b3b5a3229241f2326b2bca
+          test "$(git rev-parse 'abe68e3458003ee3f7b3b5a3229241f2326b2bca^{tree}')" = 87deef21a8af3b4384a4a2bc12d6e37482c40fdf
+          git diff --name-only HEAD^ HEAD | diff -u - <(printf '%s\n' .github/diagnostics/stdlib_162.py .github/workflows/measure-stdlib-162.yml)
+      - uses: ./.github/actions/shared-ghc-install
+      - name: Install, run the complete consumer, verify mutations and compare bytes
+        run: |
+          set -euo pipefail
+          test "$(ghc --numeric-version)" = 9.14.1
+          python3 -B .github/diagnostics/stdlib_162.py abe68e3458003ee3f7b3b5a3229241f2326b2bca 87deef21a8af3b4384a4a2bc12d6e37482c40fdf
+      - name: Preserve evidence even if the candidate fails qualification
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: stdlib-compiler-screen-162
+          retention-days: 14
+          if-no-files-found: error
+          include-hidden-files: true
+          path: .mlf-build/study-stdlib/
