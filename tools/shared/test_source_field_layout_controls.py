@@ -16,7 +16,7 @@ import test_source_field_layouts as gate
 LABELS = [
     'fresh producer ownData has exactly canonical Int field',
     'source plan uses identical canonical ownData',
-    'legacy lowering recipe uses identical canonical ownData',
+    'open fragments use identical canonical ownData',
     'producer source SCC cache is cold',
     'producer public and lowered layouts agree exactly',
     'construction, constructor-as-value and extraction have canonical contracts',
@@ -24,10 +24,10 @@ LABELS = [
     'producer warm source cache reuses every fragment',
     'producer cold/warm objects are byte-identical',
     'saved producer preserves exact canonical layout',
-    'actual fallback query route has cold/warm reuse',
-    'fallback public/lowered layouts remain canonical',
-    'fallback constructor and extraction schemes equal source SCC schemes',
-    'fallback targets pass production/frozen/roundtrip/erasure and warm parity',
+    'independent file-session replay is cold then warm',
+    'independent replay emits the same interface and object bytes',
+    'independent replay warm bytes equal its own cold bytes',
+    'independent replay targets pass production/frozen/roundtrip/erasure',
     'metadata-only consumer uses unchanged imported layout',
     'consumer source SCC cache has cold/warm reuse',
     'consumer cold/warm bytes and imported schemes remain exact',
@@ -35,13 +35,13 @@ LABELS = [
     'manual legacy import retains quantified constructor contract',
     'manual legacy class signature and dictionary preserve dead quantifier',
     'mixed source boundary normalizes only its fresh local declaration',
-    'mixed fallback recipe also retains exact imported dictionary and datatype',
+    'mixed open contexts retain exact imported dictionary and datatype',
     'mixed exact-context source cache has cold/warm reuse',
     'mixed owned artifact does not re-export or rewrite imported layouts',
     'legacy selector entry adaptation rejects instead of rewriting checked ABI',
     'legacy/local saved library links with both exact checked layouts',
-    'mixed fallback query route has cold/warm reuse',
-    'mixed fallback preserves legacy ABI through checked library linking',
+    'mixed no-entry file-session has cold/warm reuse',
+    'mixed warm library preserves legacy ABI through checked linking',
     'imported metadata, semantic fingerprint and class ABI remain byte-exact',
     'ordinary imported-selector entry adaptation succeeds with exact checked ABI',
     'fresh-source canonicalizer validates original ill-kinded fields',
@@ -62,7 +62,7 @@ LABELS = [
     'fresh source class parser retains leading and nested dead method forall',
     'fresh source class own header is canonical before planning',
     'fresh source class plan dictionary is canonical before cache keys',
-    'fresh source class fallback dictionary uses the same canonical contract',
+    'fresh source class open context retains the canonical dictionary',
     'fresh source class producer cold/warm artifacts are byte-identical',
     'fresh source class emitted header dictionary and selector schemes agree',
     'fresh source class saved producer preserves canonical ABI',
@@ -70,7 +70,7 @@ LABELS = [
     'fresh source class consumer cold/warm artifacts are byte-identical',
     'fresh source class saved method applications check and evaluate to 42',
 ]
-TERMINAL = ('item4 source field layouts: passed (55 checks; source/fallback, '
+TERMINAL = ('item4 source field layouts: passed (55 checks; current file session, '
             'saved imports, cold/warm, exact legacy ABI, bidirectional forgery rejection, fresh source classes)')
 
 
@@ -83,6 +83,20 @@ class InventoryControls(unittest.TestCase):
         self.assertEqual(len(LABELS), 55)
         self.assertEqual(len(set(LABELS)), 55)
         gate.verify_inventory(wire())
+
+    def test_discovery_and_exact_selection_follow_the_reviewed_inventory(self):
+        manifest = gate.ROOT / 'tools/testing/language-suites.json'
+        spec = json.loads(manifest.read_text(encoding='utf-8'))['source-field-layouts']
+        self.assertEqual(spec['prefix'], 'source-field-layouts/')
+        self.assertTrue(spec['exact'])
+        self.assertEqual(spec['receipt']['inventory'], LABELS)
+        ids = [gate.identity(spec['prefix'], label) for label in LABELS]
+        self.assertEqual(len(set(ids)), 55)
+        for label, case in zip(LABELS, ids):
+            with self.subTest(case=case), patch.dict('os.environ', {
+                'MLF_TEST_ID_PREFIX': spec['prefix'], 'MLF_TEST_EXACT': case,
+            }):
+                self.assertEqual(gate.select(spec['prefix'], gate.EXPECTED_CHECKS), label)
 
     def test_missing_extra_duplicate_reordered_partial_and_banner_rejected(self):
         reordered = LABELS[:]
