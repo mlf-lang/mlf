@@ -7,6 +7,7 @@ import Data.List (intercalate)
 import System.Directory (canonicalizePath, createDirectory, doesFileExist, getTemporaryDirectory,
                          removeDirectoryRecursive, removeFile)
 import System.IO (hClose, openBinaryTempFile)
+import qualified Bootstrap.Bitstream as Wire
 import qualified Bootstrap.BuiltinPreludeLiteral as Literal
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateSession as Session
@@ -77,7 +78,16 @@ graphChecks :: FilePath -> IO ()
 graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scratch) removeDirectoryRecursive $ \dir -> do
   let file name = H.literal (dir ++ "/" ++ name ++ ".mlfci")
       iface name deps = Artifact.CrateInterface (H.literal name) deps [] [] [] [] [] [] [] [] "" "object" [] Modules.emptyFrontendMetadata
-      save name value = writeFile (H.unpack (file name)) (H.unpack (Artifact.encodeInterface value))
+      save name value = do
+        published <- Artifact.publishMetadata (file name) value
+        case published of
+          T.Left message -> fail (H.unpack message)
+          T.Right (Artifact.PublishedMetadata bytes admission) -> do
+            decoded <- Wire.decodeGraph Wire.defaultLimits 3 bytes
+            case decoded of
+              T.Left message -> fail (H.unpack message)
+              T.Right _ -> need "binary graph metadata changed its interface"
+                (observe admission == Right (H.unpack (Artifact.encodeInterface value)))
       dep name value = (Artifact.crateId value, file name, Artifact.semanticFingerprint value)
       load done names = do
         result <- Artifact.loadGraph [] done (map file names)

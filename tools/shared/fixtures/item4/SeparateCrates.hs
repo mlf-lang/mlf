@@ -5,6 +5,7 @@ import Prelude
 import Data.List (isInfixOf, isPrefixOf)
 import System.Environment (getArgs)
 import System.IO (hSetBuffering, stdout, BufferMode(LineBuffering))
+import qualified Bootstrap.Bitstream as Wire
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.Parser as P
 import qualified Bootstrap.Crate as C
@@ -65,7 +66,13 @@ main = do
       pp = B.literal (base ++ "/Provider.mlfci")
   let oldBuiltin (A.CrateInterface _ deps ms es reach ds cs instances lowered bindings entry objectHash protection frontend) = A.CrateInterface "mlf:builtin-shared-haskell-v1:8" deps ms es reach ds cs instances lowered bindings entry objectHash protection frontend
       stalePath = B.literal (base ++ "/stale-builtin8.mlfci")
-  writeFile (B.unpack stalePath) (B.unpack (A.encodeInterface (oldBuiltin (A.objectInterface builtin))))
+  -- Exercise ownership rejection, not a retired container's framing error.
+  A.PublishedMetadata staleBytes admission <-
+    A.publishMetadata stalePath (oldBuiltin (A.objectInterface builtin)) >>= expect "publish stale builtin"
+  _ <- Wire.decodeGraph Wire.defaultLimits 3 staleBytes >>= expect "stale builtin schema-3 graph"
+  case admission of
+    T.Left message | B.unpack message == "stale or forged builtin crate identity" -> pure ()
+    _ -> error "binary publication did not reject the stale builtin identity"
   staleLoaded <- A.loadInterfaces [stalePath]
   check "stale builtin8 dependency rejected by filesystem loader" (case staleLoaded of { T.Left message -> "stale or forged builtin crate identity" `isInfixOf` B.unpack message; T.Right _ -> False })
   -- All consumers use DECODED builtin metadata; no source facade is injected.
