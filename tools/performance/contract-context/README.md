@@ -4,7 +4,7 @@ The parsed-source drivers retain encodings of predecessor contracts alongside th
 
 Both parsed-source driver implementations carry the owned encoding pool. The public structural encoders retain their existing behavior, and the cache helpers fall back to structural encoding when an entry is absent. The encoding keeps the existing query key format and exact bytes, including ordered candidates, roles, classes, and protection flags. This change reuses encoding work, not inference results. It does not hardcode a candidate count such as 44. Repeated query-key file writes, digesting, and reads remain unchanged.
 
-The independent controls compare complete keys and contract encodings against the retained frozen encoder at O0 and O2. They exercise type and name variants, ordered and repeated candidates, roles and protection, lazy unused values, missing-entry fallbacks, a real prepared group and a successful finalized contract delta.
+At O0 and O2 the controls compare complete keys and contract encodings against the independent [named v7 query-key model](../source-key-builtins/NamedQueryModel.hs), compiled against the current AST. They exercise type and name variants, ordered and repeated candidates, roles and protection, lazy unused values, missing-entry fallbacks, a real prepared group and a successful finalized contract delta.
 
 From the repository root, with an authenticated ordinary producer and its source snapshot:
 

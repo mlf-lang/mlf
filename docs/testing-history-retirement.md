@@ -89,11 +89,14 @@ DeclId comparison scripts, machine-specific source-context launchers and
 historical runtime ABI matrix are archived at
 [0704d216](https://github.com/mlf-lang/mlf/tree/0704d216b8cf6d887d3737efa30a2eae3c152f0a).
 That tree also holds the removed execution logs and October benchmark reports.
-Current native LLVM and installed library manifests require
-`mlf_require_runtime_v5_abi`. The runtime exports that complete boundary guard.
-Regenerate native objects and installed libraries when switching to this
-compiler and runtime. Current ABI checks exercise successful builds and
-link-time rejection in both mismatch directions.
+
+The [LLVM entry point](../libraries/mlf-llvm/Bootstrap/LLVM.hs) calls
+`mlf_require_runtime_v10_abi`. The [runtime](../runtime/mlf_runtime.h)
+exports that symbol, and the [native installer](../tools/shared/native_install.py)
+checks the same ABI in library manifests. Regenerate LLVM IR, native objects
+and installed libraries built for a different runtime ABI. The
+[link checks](../tools/shared/test_item4_llvm.py) reject both a runtime
+missing the current symbol and a program requesting a retired symbol.
 
 The [Map balance experiment](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance/map-balance), [source cache studies](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance/source-query-context),
 [validation reuse experiment](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance/validation-reuse) and [offline artifact prototype](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/experimental/artifact-representation)
