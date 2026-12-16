@@ -1,13 +1,13 @@
-"""Current schema8 Session boundary; the original C4 byte gate is untouched.
-
-This gate requires exact same-format audit bytes, not schema7-to-8 migration.
-"""
+"""Current C4 file control runs and native public-reader evidence."""
 from pathlib import Path
+import gzip
+import hashlib
+import json
 import os
 import re
 
 import open_file_comparison as Comparison
-from file_cases import FIXTURE, load_cases
+from file_cases import FIXTURE, load_cases, pack
 
 HERE = Path(__file__).resolve().parent
 SUFFIXES = ('.mlfci', '.mlfco')
@@ -15,10 +15,6 @@ SUFFIXES = ('.mlfci', '.mlfco')
 
 def raw_files(prefix):
     return {suffix: Path(str(prefix) + suffix).read_bytes() for suffix in SUFFIXES}
-
-
-def pack(values):
-    return ''.join(str(len(value)) + ':' + value for value in values)
 
 
 def same_group_ownership(crate, expected, actual):
@@ -30,8 +26,7 @@ def same_group_ownership(crate, expected, actual):
         members = closed['members']
         if not members or members != opened['members'] or len(set(members)) != len(members):
             return False
-        # Uniqueness is canonical ownership, even if the two wire versions
-        # occur together. Do not admit two spellings of the same group.
+        # One current owner per complete member set; preserve the original order.
         owner = tuple(sorted(members))
         if not Comparison.match_group_identity(crate, closed['id'], opened['id'], members) or owner in seen:
             return False
@@ -126,39 +121,39 @@ def verify_compiled_controls(H, so, se, folder):
               'exact FileControls/Main compilation origins only; no production recompilation')
 
 
-def native_negative_controls(H, output, folder, viewer, source, closed_files, open_files,
+def dependency_snapshots(H, views, count):
+    paths = sorted(views.glob('dependency-*.mlfci'))
+    H.require({path.name for path in paths} ==
+              {'dependency-' + str(i) + '.mlfci' for i in range(count)},
+              'exact complete dependency snapshots')
+    return [path.read_bytes() for path in paths]
+
+
+def native_negative_controls(H, output, folder, viewer, source, oracle, open_files,
                              run, record, save):
     results = []
     record['native_negative_controls'] = results
-    cases = Comparison.make_native_negatives(closed_files, open_files)
+    cases = Comparison.make_current_negatives(open_files)
     H.require([case['name'] for case in cases] ==
-              ['receipt-sha-recomputed', 'used-inventory-sha-recomputed', 'old-object-checksum'],
-              'all three native boundary controls')
+              ['receipt-sha-recomputed', 'used-inventory-sha-recomputed', 'object-sha-disagrees'],
+              'all three current native boundary controls')
     for case in cases:
         destination = folder / ('negative-' + case['name'])
         destination.mkdir()
-        prefixes = {}
-        for side, files in [('closed', case['closed_files']), ('open', case['open_files'])]:
-            prefix = destination / side
-            prefixes[side] = prefix
-            H.require(set(files) == set(SUFFIXES), 'negative artifact pair')
-            for suffix, raw in files.items():
-                Path(str(prefix) + suffix).write_bytes(raw)
+        prefix = destination / 'unit'
+        H.require(set(case['files']) == set(SUFFIXES), 'negative checked pair')
+        for suffix, raw in case['files'].items():
+            Path(str(prefix) + suffix).write_bytes(raw)
         views = destination / 'views'
         views.mkdir()
         row = {'name': case['name'], 'complete': False,
                'expected_helper_exit': case['expected_helper_exit'],
-               'input_sha256': {side: {suffix: H.sha(str(prefix) + suffix)
-                                      for suffix in SUFFIXES}
-                                for side, prefix in prefixes.items()}}
+               'input_sha256': {suffix: H.sha(str(prefix) + suffix) for suffix in SUFFIXES}}
         results.append(row)
         save()
         so, se = run(str(destination.relative_to(output)) + '/command',
-                     [viewer, prefixes['closed'], prefixes['open'], views],
-                     source, expected_exit=case['expected_helper_exit'])
-        H.require(raw_files(prefixes['closed']) == case['closed_files'] and
-                  raw_files(prefixes['open']) == case['open_files'],
-                  'native negative inputs remained byte-for-byte unchanged')
+                     [viewer, prefix, views], source, expected_exit=case['expected_helper_exit'])
+        H.require(raw_files(prefix) == case['files'], 'negative inputs remained byte-for-byte unchanged')
         row.update(stdout=so.decode(), stderr=se.decode(),
                    outputs={p.name: H.sha(p) for p in sorted(views.iterdir()) if p.is_file()})
         save()
@@ -168,25 +163,19 @@ def native_negative_controls(H, output, folder, viewer, source, closed_files, op
         else:
             match = re.fullmatch(rb'PASS C4 public views ([0-9]+) ([0-9]+)\n', so)
             H.require(match is not None and se == b'', 'used-inventory native audit completed')
-            H.require(raw_files(views / 'audited-open') == open_files and
-                      raw_files(views / 'audited-open') != case['open_files'],
-                      'returned audited fragment reconstructs the exact original open bytes')
-            dependencies = sorted(views.glob('dependency-*.mlfci'))
-            H.require({p.name for p in dependencies} ==
-                      {'dependency-' + str(i) + '.mlfci' for i in range(int(match[2]))},
-                      'complete native negative dependency snapshots')
+            audited = raw_files(views / 'audited-open')
+            H.require(audited == open_files and audited != case['files'],
+                      'returned audit reconstructs the complete original checked pair')
             try:
-                Comparison.compare_open_file(
-                    case['closed_files'], case['open_files'],
-                    [p.read_bytes() for p in dependencies], raw_files(views / 'audited-open'),
-                    (views / 'crate.xterm-v6.bin').read_bytes(),
-                    (views / 'session.xterm-v6.bin').read_bytes(), entry_selection=True)
+                Comparison.compare_frozen_file(oracle, case['files'],
+                    dependency_snapshots(H, views, int(match[2])), audited,
+                    (views / 'session.xterm-v6.bin').read_bytes())
             except Comparison.ComparisonError as error:
                 H.require('used-name inventory' in str(error),
                           'independent used-name rejection is the intended failure')
                 row['comparison_rejection'] = str(error)
             else:
-                H.require(False, 'corrupt used-name inventory escaped the complete comparator')
+                H.require(False, 'corrupt used-name inventory passed the independent comparator')
         row['complete'] = True
         save()
     H.require(len(results) == 3 and all(row['complete'] for row in results),
@@ -221,24 +210,46 @@ def build_views(H, output, source, producer, auth, inputs, limits, run):
     return binary, immutable
 
 
-def run_session_files(H, output, record, inputs, binaries, producer, source,
+FROZEN = HERE / 'fixtures/c4-file-semantics.json.gz'
+FROZEN_REVISION = 'd9b7b26e84f5a115b787e3f9c9509c178a47cfd2'
+FROZEN_SHA256 = 'd6512d4124bd0cfe00bf23ac78e4740ad955da21a1489dcd0d27e6df26447b14'
+
+
+def frozen_cases(authored):
+    limit = 8 * 1024 * 1024
+    with FROZEN.open('rb') as stream:
+        if hashlib.sha256(stream.read(limit + 1)).hexdigest() != FROZEN_SHA256:
+            raise ValueError('unexpected C4 semantic reference digest')
+        stream.seek(0)
+        with gzip.GzipFile(fileobj=stream) as payload:
+            raw = payload.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError('frozen C4 oracle exceeds its fixed decompressed size bound')
+    frozen = json.loads(raw)
+    authored_key = hashlib.sha256(json.dumps(authored, sort_keys=True, ensure_ascii=True,
+        separators=(',', ':')).encode('ascii')).hexdigest()
+    if (frozen['format'] != 1 or frozen['revision'] != FROZEN_REVISION or
+            frozen['capture']['authored_case_payload_sha256'] != authored_key or
+            list(frozen['cases']) != [case['name'] for case in authored]):
+        raise ValueError('frozen file oracle does not cover the exact authored source inventory')
+    return frozen['cases']
+
+
+def run_session_files(H, output, record, inputs, binary, producer, source,
                       auth, builtin, save, limits, *, selected=None):
-    """Reuse the complete, already passed ordinary gate's exact sources/oracles."""
     output = output.resolve()
-    baseline = record['routes']['crate']['file_cases']
-    fixture_path = FIXTURE
     authored = load_cases()
+    oracles = frozen_cases(authored)
     cases = [case for case in authored if selected is None or case['name'] == selected]
-    H.require(cases and len(baseline) == len(cases) and
-              all(row['complete'] and row['actual_raw_artifact_bytes_equal']
-                  for row in baseline), 'the selected ordinary raw byte gate passed first')
+    H.require(cases, 'at least one authored case selected')
     reader_inputs = [Comparison.READER_DIRECTORY / name for name in
                      ('artifact_binary_reference.py', 'artifact_binary_typed.py', 'artifact_structure_contract.json')]
     for path in [*reader_inputs, Path(__file__), HERE / 'open_file_comparison.py',
-                 HERE / 'file_cases.py', fixture_path]:
+                 HERE / 'file_cases.py', FIXTURE, FROZEN]:
         inputs[str(path)] = H.sha(path)
-    rows = {'complete': False, 'scope': 'explicit closed/open boundary; complete content and '
-            'linked structures; exact same-format fresh/fresh, warm and audited bytes',
+    rows = {'complete': False, 'scope': 'independent frozen semantics and diagnostics; '
+            'exact current fresh/fresh, cold/warm and audit bytes',
+            'frozen_reference_revision': FROZEN_REVISION, 'frozen_reference_sha256': inputs[str(FROZEN)],
             'file_cases': [], 'commands': []}
     record['routes']['session'] = rows
     rows['independent_dependency_schema'] = {
@@ -253,81 +264,80 @@ def run_session_files(H, output, record, inputs, binaries, producer, source,
     def run(label, argv, cwd, expected_exit=0):
         log = output / label
         try:
-            result = H.Runner(output, limits).run(argv, cwd, log, expected_exit=expected_exit)
+            H.Runner(output, limits).run(argv, cwd, log, expected_exit=expected_exit)
         finally:
             if (log / 'command.json').exists():
                 rows['commands'].append(H.load(log / 'command.json'))
                 save()
         return (log / 'stdout').read_bytes(), (log / 'stderr').read_bytes()
 
-    viewer, immutable = build_views(H, output, source, producer, auth,
-                                    inputs, limits, run)
+    viewer, immutable = build_views(H, output, source, producer, auth, inputs, limits, run)
     comparison_root = output / 'compare-session'
     comparison_root.mkdir()
-    for case, original in zip(cases, baseline):
-        H.require(case['name'] == original['name'], 'original ordered case inventory')
-        expected = original['outcomes'][0]
-        H.require(expected['side'] == 'base', 'original reference outcome')
-        original_folder = output / 'compare-crate/files' / case['name'] / 'base'
-        closed_prefix = original_folder / 'unit'
-        original_spec = original_folder / 'crate.spec'
-        fields = unpack(original_spec.read_text())
-        H.require(len(fields) == 8 and fields[0] == 'MLF-CRATE-1' and
-                  fields[7] == str(builtin), 'unchanged original spec and builtin')
-        source_pairs = [unpack(value) for value in unpack(fields[4])]
-        H.require(all(len(pair) == 2 for pair in source_pairs), 'exact original source pairs')
-        missing = [Path(path) for module, path in source_pairs
-                   if module in case.get('missing_modules', [])]
-        H.require(all(not os.path.lexists(path) for path in missing), 'original missing files absent')
-        for suffix in SUFFIXES + ('.queries',):
-            path = Path(str(closed_prefix) + suffix)
-            if path.exists():
-                inputs[str(path)] = H.sha(path)
-        if case['expected_type'] != 'reject':
-            H.require({suffix: H.sha(str(closed_prefix) + suffix) for suffix in SUFFIXES}
-                      == expected['artifacts'], 'passed reference bytes still present')
+    for case in cases:
+        expected = oracles[case['name']]
         folder = comparison_root / case['name']
         folder.mkdir()
-        row = {'name': case['name'], 'complete': False, 'outcomes': [],
-               'baseline_prefix': str(closed_prefix)}
+        sources, missing = [], []
+        for module, contents in sorted(case['modules'].items()):
+            path = folder / 'src' / (module.replace('.', '/') + '.emlf')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if module not in case.get('missing_modules', []):
+                path.write_text(contents, encoding='utf-8')
+                inputs[str(path)] = H.sha(path)
+            else:
+                missing.append(path)
+            sources.append((module, str(path)))
+        identity = case.get('identity', 'session-control/' + case['name'])
+        fields = ['MLF-CRATE-1', identity, 'Main', 'true',
+                  pack([pack(pair) for pair in sources]), pack([]), '', str(builtin)]
+        row = {'name': case['name'], 'complete': False, 'outcomes': []}
         rows['file_cases'].append(row)
         save()
+        is_reject = case['expected_type'] == 'reject'
         cold_files = None
-        modes = ['cold'] if case['expected_type'] == 'reject' else ['cold', 'fresh-repeat', 'warm']
-        for mode in modes:
+        for mode in (['cold'] if is_reject else ['cold', 'fresh-repeat', 'warm']):
             destination = folder / mode
             destination.mkdir()
             prefix = destination / 'unit'
             cache = folder / ('cold-cache' if mode == 'cold' else 'repeat-cache')
-            if mode == 'warm':
-                H.require(cache.is_dir(), 'warm reuses the actual second session cache')
-            else:
-                H.require(not os.path.lexists(cache), 'genuinely fresh session cache')
-            actual_fields = list(fields)
-            actual_fields[6] = str(cache)
+            H.require(cache.is_dir() if mode == 'warm' else not os.path.lexists(cache),
+                      'warm reuses the second cache; both cold runs start empty')
             spec = destination / 'crate.spec'
-            spec.write_text(pack(actual_fields))
+            spec.write_text(pack([*fields[:6], str(cache), fields[7]]), encoding='utf-8')
             inputs[str(spec)] = H.sha(spec)
             H.require([value for i, value in enumerate(unpack(spec.read_text())) if i != 6] ==
                       [value for i, value in enumerate(fields) if i != 6],
-                      'only query cache location changes from the original spec')
+                      'only query cache location changes between modes')
             so, se = run(str(destination.relative_to(output)) + '/command',
-                         [binaries['session'], spec, prefix, case['expected_type']], destination)
+                         [binary, spec, prefix, case['expected_type']], destination)
             outcome = {'mode': mode, 'prefix': str(prefix), 'stdout': so.decode(),
                        'stderr': se.decode(), 'complete': False, 'artifacts': {}}
             row['outcomes'].append(outcome)
             for suffix in SUFFIXES:
                 path = Path(str(prefix) + suffix)
                 if path.exists():
-                    outcome['artifacts'][suffix] = {'bytes': path.stat().st_size,
-                                                    'sha256': H.sha(path)}
-            save()  # Keep actual outputs even when the next assertion fails.
-            H.require(so == expected['stdout'].encode() and se == b'',
-                      'complete original diagnostics and handwritten status/type oracle')
-            if case['expected_type'] == 'reject':
-                H.require(all(not os.path.lexists(str(prefix) + suffix) for suffix in SUFFIXES),
-                          'rejected case publishes no artifacts')
+                    outcome['artifacts'][suffix] = {'bytes': path.stat().st_size, 'sha256': H.sha(path)}
+            save()
+            frozen_stdout = expected['stdout']
+            for module, path in sources:
+                frozen_stdout = frozen_stdout.replace('{source:' + module + '}', path)
+            H.require(so == frozen_stdout.encode() and se == b'',
+                      'complete frozen diagnostics and handwritten status/type oracle')
+            if is_reject:
+                for fragment in case['required_error_fragments']:
+                    H.require(fragment.encode() in so, 'authored rejection fragment')
+                exact = case.get('exact_error', case.get('exact_error_template'))
+                if exact is not None:
+                    for module, path in sources:
+                        exact = exact.replace('{source:' + module + '}', path)
+                    H.require(so == ('REJECT ' + json.dumps(exact, ensure_ascii=False) + '\n').encode(),
+                              'authored exact error')
+                H.require(all(not os.path.lexists(str(prefix) + s) for s in [*SUFFIXES, '.queries']),
+                          'rejection publishes neither artifacts nor a query receipt')
             else:
+                H.require(so == ('PASS file checked ' + case['expected_type'] + '\n').encode(),
+                          'authored exact type')
                 report = H.load(str(prefix) + '.queries')
                 outcome['query_report'] = report
                 outcome['query_report_sha256'] = H.sha(str(prefix) + '.queries')
@@ -337,19 +347,18 @@ def run_session_files(H, output, record, inputs, binaries, producer, source,
                 H.require(type(inferred) is int and type(reused) is int, 'integer query counts')
                 if mode == 'warm':
                     H.require(inferred == 0 and reused > 0 and len(groups) == reused and
-                              all(group['cached'] is True for group in groups),
-                              'genuine complete warm reuse')
+                              all(group['cached'] is True for group in groups), 'genuine complete warm reuse')
                 else:
                     H.require(inferred > 0 and reused == 0 and len(groups) == inferred and
-                              all(group['cached'] is False for group in groups),
-                              'genuinely fresh inference')
-                H.require(report['crate'] == fields[1] and
-                          same_group_ownership(fields[1], expected['groups'], groups),
-                          'complete ordered original inference groups and exact owner formats')
+                              all(group['cached'] is False for group in groups), 'genuinely fresh inference')
+                H.require(report['crate'] == identity and same_group_ownership(identity, expected['groups'], groups),
+                          'exact original membership and current owners only')
                 actual = raw_files(prefix)
                 if mode == 'cold':
-                    cold_files = actual
-                    cold_prefix = prefix
+                    cold_files, cold_prefix = actual, prefix
+                    # The portable oracle has no machine-specific path. Every
+                    # positive case has exactly one direct, compiler-owned import.
+                    Comparison.check_builtin_path(actual, builtin)
                     for suffix in SUFFIXES:
                         inputs[str(Path(str(prefix) + suffix))] = H.sha(str(prefix) + suffix)
                 else:
@@ -357,48 +366,38 @@ def run_session_files(H, output, record, inputs, binaries, producer, source,
                     outcome['whole_artifact_bytes_equal'] = True
             outcome['complete'] = True
             save()
-        if case['expected_type'] != 'reject':
+        if not is_reject:
             views = folder / 'views'
             views.mkdir()
-            so, se = run(str(views.relative_to(output)) + '/command',
-                         [viewer, closed_prefix, cold_prefix, views], source)
-            row['public_view_stdout'] = so.decode()
-            row['public_view_stderr'] = se.decode()
-            row['view_files'] = {str(path.relative_to(views)): {'bytes': path.stat().st_size,
-                                  'sha256': H.sha(path)}
+            so, se = run(str(views.relative_to(output)) + '/command', [viewer, cold_prefix, views], source)
+            row['public_view_stdout'], row['public_view_stderr'] = so.decode(), se.decode()
+            row['view_files'] = {path.name: {'bytes': path.stat().st_size, 'sha256': H.sha(path)}
                                  for path in sorted(views.iterdir()) if path.is_file()}
             save()
             match = re.fullmatch(rb'PASS C4 public views ([0-9]+) ([0-9]+)\n', so)
             H.require(match is not None and se == b'', 'complete actual public reader/link/audit')
-            fragments, dependency_count = map(int, match.groups())
-            dependency_paths = sorted(views.glob('dependency-*.mlfci'))
-            H.require({path.name for path in dependency_paths} ==
-                      {'dependency-' + str(i) + '.mlfci' for i in range(dependency_count)},
-                      'exact complete dependency snapshots')
+            fragments, count = map(int, match.groups())
             audited = raw_files(views / 'audited-open')
             H.require(audited == cold_files, 'actual audit rebuild preserves all open bytes')
-            row['comparison'] = Comparison.compare_open_file(
-                raw_files(closed_prefix), cold_files,
-                [path.read_bytes() for path in dependency_paths], audited,
-                (views / 'crate.xterm-v6.bin').read_bytes(),
-                (views / 'session.xterm-v6.bin').read_bytes(), entry_selection=True)
-            H.require(row['comparison']['open_wire_schema'] == 8,
-                      'current Session C4 writer emits schema8')
-            H.require(row['comparison']['fragment_count'] == fragments,
-                      'public and independent complete fragment inventory')
-            row['cross_format_raw_bytes_equal'] = raw_files(closed_prefix) == cold_files
+            dependencies = dependency_snapshots(H, views, count)
+            H.require(dependencies == [Path(str(builtin) + '.mlfci').read_bytes()],
+                      'the actual dependency snapshot is the pinned builtin')
+            row['comparison'] = Comparison.compare_frozen_file(expected, cold_files,
+                dependencies, audited, (views / 'session.xterm-v6.bin').read_bytes())
+            H.require(row['comparison']['open_wire_schema'] == 8 and
+                      row['comparison']['fragment_count'] == fragments,
+                      'current schema-8 fixture and complete independent/public fragment inventory')
             row['same_format_fresh_fresh_and_warm_bytes_equal'] = True
             row['audited_open_complete_bytes_equal'] = True
             if case['name'] == authored[0]['name']:
-                native_negative_controls(H, output, folder, viewer, source,
-                                         raw_files(closed_prefix), cold_files, run, rows, save)
-        H.require(all(not os.path.lexists(path) for path in missing),
-                  'missing-source fixtures stayed absent after Session')
+                native_negative_controls(H, output, folder, viewer, source, expected, cold_files,
+                                         run, rows, save)
+        H.require(all(not os.path.lexists(path) for path in missing), 'missing-source fixtures stayed absent')
         H.check_pins(inputs)
         H.check_pins(immutable)
         row['complete'] = True
         save()
     H.require(len(rows['file_cases']) == len(cases) and all(row['complete'] for row in rows['file_cases']),
-              'all planned session cases completed')
+              'all planned current file cases completed')
     rows['complete'] = True
     save()

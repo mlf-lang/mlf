@@ -157,39 +157,44 @@ old 2^1024 value wraps to zero; unmatched Core must use signed Int64 primitive
 operations without the fusion call.
 
 `run_file_controls.py` retains all nine authored file cases and their frozen
-handwritten status/type/error expectations. The ordinary `Crate` route keeps
-the original complete raw-byte comparison against its authenticated reference.
-`CrateSession` already emitted an open schema-7 object at the fixed DeclId
-baseline, whereas `Crate` emitted a closed schema-4 object. Their bytes and
-object fingerprints necessarily differ. The explicit boundary comparison
-therefore checks every original fragment body, ordered parameter/owner/use and
-datatype inventories, interface fields, content hashes and complete linked
-terms. Step 14 deliberately links only entry-reachable local fragments. An
-independent closure over the already-compared ordered used-reference inventories
-selects the reference's outer declarations, requiring every original owner and
-the actual terminal entry identity. It retains all RHSs and lexical bindings;
-missing live groups, retained unreachable groups, owner swaps and local-shadow
-changes are negative controls. The receipt lists exactly selected and omitted
-groups. This is a finite C4 oracle over actual used references, not a general
-model of the production linker's additional parameter/support roots. Other
-representation allowances are external type alpha-renaming,
-all-Star datatype spelling, and capture-safe linked identity renaming. Actual
-public readers, linking, target checking and returned `Open.audit` fragments
-remain required. Separate fresh/fresh, warm-cache and audited-rebuild checks
-require complete open-artifact byte equality; three actual corrupted artifacts
-exercise the native admission/audit and independent comparison boundaries.
+handwritten status/type/error expectations. The live gate compiles only the
+public file session. The pre-retirement,
+independently authenticated C4 reference is stored as bounded compressed
+semantic JSON in `fixtures/c4-file-semantics.json.gz`, not as an artifact
+accepted by the current compiler. It was captured from revision
+`d9b7b26e84f5a115b787e3f9c9509c178a47cfd2` using GHC 9.14.1 -O0, the original
+`FileControls` route and a real public checked link. SHA-256 receipts in the
+snapshot name the original fixture, reader, producer, and original positive
+interface/object/linked bytes. Those old packets are not read or generated
+by the live gate. To reproduce the snapshot, run the original entry on the
+authored cases with an authenticated producer from the pinned revision, decode
+its interface and fragment tree with the independent reader there, and retain
+its publicly linked schema-6 XTerm. Only physical dependency paths and the
+reference object checksum are removed from the interface comparison; the
+actual current wire checksum, pinned builtin path, complete dependency bytes,
+and dependency association are checked separately. The frozen Query_ labels
+are reference data; only current v3 group owners are accepted in live results.
 
-`file_cases.py` executes the authored file cases through an ordinary function
-with explicit selection. `controls/files/FileControls.hs` and
-`fixtures/file-cases.json` contain the directly compiled test and its handwritten
-expectations. Each receipt records the maintained runner/control bytes used in
-that run; no historical Python function extraction or current-source hash
-allowlist is involved.
+Keep complete ordered parameter, owner, used-reference and datatype inventories,
+all original fragment bodies and complete linked terms. An independent closure
+over the compared used-reference inventories selects entry-reachable outer
+declarations, validating ownership and preserving all selected RHSs and lexical
+binding. Missing live groups, retained unreachable groups, owner swaps and
+local-shadow changes are still negative controls. This finite C4 oracle is not
+a model of the full linker's support roots. Narrow representation allowances
+remain external type alpha-renaming, all-Star datatype spelling, and
+capture-safe linked identity renaming.
 
-The independent Python reader, typed schema and wire-format checks live in
-`tools/shared`. Their input digests are recorded for each run. The closed/open
-comparison limits the fixture's own primitives to 0–131 and checks the exact
-additional Prelude identities 132–137 in dependencies.
+The current public reader, linker, checker, and returned `Open.audit` fragments
+are exercised, and fresh/fresh, warm-cache and audited-rebuild paths must emit
+byte-identical current pairs. Three genuinely corrupt current objects exercise
+receipt checking, independent used-reference rejection, and an interface pin
+that disagrees with unchanged object bytes. Exact full diagnostics and case IDs
+are unchanged. Source paths in the reference use named placeholders; each
+one is resolved to that case's exact path, including the missing source. The
+receipts pin the snapshot, source and independent reader plus toolchain
+artifacts. Dependency view checks keep the exact
+additional Prelude identities 132–137, and own/linked views use 0–131.
 
 ## Performance
 
