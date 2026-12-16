@@ -48,6 +48,64 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
         ):
             self.assertTrue(any(item.startswith(expected_prefix) for item in ids), expected_prefix)
 
+    def test_purposes_partition_each_mode_in_inventory_order(self):
+        def inventory(*args):
+            stream = io.StringIO()
+            with patch("sys.stdout", stream):
+                run_suite.main(["--framework-list", *args])
+            return json.loads(stream.getvalue())
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MLF_TEST_EXACT", None)
+            for mode in ("standalone", "installed", "both"):
+                with self.subTest(mode=mode):
+                    full = inventory("--mode", mode)
+                    library = inventory("--mode", mode, "--purpose", "library")
+                    compiler = inventory("--mode", mode, "--purpose", "compiler")
+                    integration = inventory("--mode", mode, "--purpose", "integration")
+                    self.assertEqual(library, [case for case in full if case.startswith(
+                        ("patricia-controls/focused/containers-", "patricia-controls/native/"))])
+                    self.assertEqual(compiler, [
+                        "patricia-controls/focused/compiler-O0",
+                        "patricia-controls/focused/compiler-O2",
+                        "patricia-controls/focused/full-compiler-source-typecheck",
+                    ])
+                    self.assertEqual(integration, [case for case in full if case not in library + compiler])
+                    self.assertCountEqual(library + compiler + integration, full)
+
+    def test_selected_focused_stage_forwards_purpose_and_rejects_extra_checks(self):
+        expected = ["containers-O0", "containers-O2"]
+
+        def fake_run(stage, argv, env):
+            self.assertEqual(stage, "focused")
+            self.assertEqual(argv[argv.index("--purpose") + 1], "library")
+            self.assertNotIn("MLF_TEST_EXACT", env)
+            self.write_stage_receipt(self.output / stage, expected + ["compiler-O2"])
+            return 0
+
+        with patch.object(run_suite, "run_stage_process", side_effect=fake_run), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MLF_TEST_EXACT", None)
+            with self.assertRaisesRegex(RuntimeError, "focused"):
+                run_suite.main(["--purpose", "library", "--suite", "focused",
+                                "--producer", str(self.producer), "--output", str(self.output)])
+        receipt = json.loads((self.output / "receipt.json").read_text())
+        self.assertEqual(receipt["planned_checks"], ["focused/" + label for label in expected])
+        self.assertEqual(receipt["scope"], "partial")
+        self.assertFalse(receipt["complete"])
+
+    def test_purpose_rejects_conflicting_selectors_before_execution(self):
+        with patch.object(run_suite, "run_stage_process") as launch, \
+                patch.dict(os.environ, {"MLF_TEST_ID_PREFIX": run_suite.PREFIX,
+                                       "MLF_TEST_EXACT": "patricia-controls/focused/compiler-O0"}):
+            args = ["--purpose", "library", "--producer", str(self.producer), "--output", str(self.output)]
+            with self.assertRaisesRegex(ValueError, "unknown or ambiguous"):
+                run_suite.main(args)
+            with self.assertRaisesRegex(ValueError, "no library checks"):
+                run_suite.main([*args, "--suite", "native,graph"])
+            launch.assert_not_called()
+        self.assertFalse(self.output.exists())
+
     def test_full_execution_runs_stages_in_order_and_wires_builtin_to_files(self):
         stages = run_suite.stage_definitions("standalone")
         expected_by_stage = {name: labels for name, _, _, labels in stages}
@@ -77,6 +135,8 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
         self.assertEqual([s for s, _, _ in seen], [name for name, _, _, _ in stages])
         receipt = json.loads((self.output / "receipt.json").read_text(encoding="utf-8"))
         self.assertTrue(receipt["complete"])
+        self.assertEqual(receipt["scope"], "full")
+        self.assertEqual({row["purpose"] for row in receipt["checks"]}, {"library", "compiler", "integration"})
         self.assertEqual([row["id"] for row in receipt["checks"]], receipt["planned_checks"])
 
     def test_exact_file_case_schedules_builtin_prerequisite_first(self):

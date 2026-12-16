@@ -17,6 +17,38 @@ The tests do not describe the old BST shape contract as unchanged.
 Patricia control stages under a unified receipt, while `python-patricia`
 discovers and runs all Python unit controls in this directory.
 
+### Local selection by purpose
+
+Use `--purpose` after the framework separator to filter by the contract under
+test. The same selector applies to discovery and execution. For example, to
+list the library checks and then run only the two host collection checks
+against an authenticated producer from this checkout, use
+
+```sh
+python3 -B tools/testing/run.py patricia-controls --list -- --purpose library
+python3 -B tools/testing/run.py patricia-controls -- --purpose library --suite focused \
+  --producer .mlf-build/shared-ghc --output .mlf-build/patricia-library-focused
+```
+
+Choose a fresh output directory for each run.
+
+| Purpose | Checks |
+| --- | --- |
+| `library` | Focused map/set models and the GHC and native collection probes |
+| `compiler` | Focused compiler controls at O0 and O2 and compiler source type checking |
+| `integration` | Graph routing, index design, P1–P3, graph, validation, builtin, fingerprint and file stages |
+
+Each ID has one primary purpose. Mixed integration stages stay together.
+The purpose describes what the test checks. A compiler change can also
+affect the native library probes. Keep the full suite for shared inputs,
+uncertain dependencies and CI qualification.
+
+An explicit stage must contain checks for the requested purpose. An exact
+ID must also belong to that selection. File checks retain the builtin
+prerequisite. The suite receipt records each check's purpose and marks
+filtered runs as `partial`, even when all selected checks pass. Omitting
+all selectors retains the full inventory for the chosen native mode.
+
 `run_controls.py` checks both optimization levels against independent
 `Data.IntMap`/`Data.IntSet` models and an independent bit/routing model. The
 kind-routing controls include malformed five-node prefix trees which would

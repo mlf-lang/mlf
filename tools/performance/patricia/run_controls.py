@@ -11,23 +11,32 @@ sys.path.insert(0, str(ROOT/'tools/testing'))
 from receipt_selection import inventory_json, select
 
 PREFIX = 'patricia-focused/'
-CONTROLS = [('containers', HERE/'Main.hs'),
-            ('compiler', ROOT/'tools/performance/int64/CompilerControls.hs'),
-            ('kind-routing', HERE/'KindRoutingControls.hs')]
+CONTROLS = [('containers', HERE/'Main.hs', 'library'),
+            ('compiler', ROOT/'tools/performance/int64/CompilerControls.hs', 'compiler'),
+            ('kind-routing', HERE/'KindRoutingControls.hs', 'integration')]
 OPTIMIZATIONS = ('O0', 'O2')
 TYPECHECK = 'full compiler source typecheck'
-LABELS = [name+'-'+opt for opt in OPTIMIZATIONS for name, _ in CONTROLS] + [TYPECHECK]
+LABELS = [name+'-'+opt for opt in OPTIMIZATIONS for name, _, _ in CONTROLS] + [TYPECHECK]
+PURPOSES = {name+'-'+opt: purpose for opt in OPTIMIZATIONS for name, _, purpose in CONTROLS}
+PURPOSES[TYPECHECK] = 'compiler'
+
+
+def labels_for(purpose):
+    return [label for label in LABELS if purpose is None or PURPOSES[label] == purpose]
+
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     listing = '--framework-list' in sys.argv[1:]
     p.add_argument('--framework-list', action='store_true')
+    p.add_argument('--purpose', choices=sorted(set(PURPOSES.values())))
     p.add_argument('--reference-source',type=Path,required=not listing)
     p.add_argument('--reference-producer',type=Path,required=not listing)
     p.add_argument('--output',type=Path,required=not listing)
     a=p.parse_args()
-    exact = select(PREFIX, LABELS)
-    planned = [exact] if exact is not None else LABELS
+    labels = labels_for(a.purpose)
+    exact = select(PREFIX, labels)
+    planned = [exact] if exact is not None else labels
     if a.framework_list:
         print(inventory_json(PREFIX, planned))
         return
@@ -57,7 +66,7 @@ def main():
     try:
         with H.SerialLock(ROOT/'.mlf-build'):
             for opt in OPTIMIZATIONS:
-                for name,source in CONTROLS:
+                for name,source,_ in CONTROLS:
                     label=name+'-'+opt
                     if label not in planned:
                         continue
