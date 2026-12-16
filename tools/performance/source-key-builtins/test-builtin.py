@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from builtin_mutation import add_unit_constructor
+
 if not __debug__:
     raise RuntimeError('mutation assertions require a normal Python invocation')
 here = Path(__file__).resolve().parent
@@ -15,12 +17,10 @@ cache = out/'cache'
 cache.mkdir()
 roots = json.loads((root/'shared-sources.json').read_text())['source_roots']
 source = (root/'libraries/mlf-language-core/Bootstrap/Data.hs').read_text()
-before = 'unitDeclaration = DataDecl "MLFLegacyUnit" [] ((:) (ConstructorDecl "MLFLegacyUnit" []) []);'
-after = 'unitDeclaration = DataDecl "MLFLegacyUnit" [] [ConstructorDecl "MLFLegacyUnit" [], ConstructorDecl "ExtraUnit" []];'
-assert source.count(before)==1
+mutated = add_unit_constructor(source)
 overlay = out/'changed/Bootstrap/Data.hs'
 overlay.parent.mkdir(parents=True)
-overlay.write_text(source.replace(before,after))
+overlay.write_text(mutated)
 for mode in ['original','changed']:
     d = out/mode
     d.mkdir(exist_ok=True)

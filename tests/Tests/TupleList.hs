@@ -398,7 +398,7 @@ tupleArityCheck arity =
     -- Exhaustive parsing is cheap; independently checked targets cover boundaries.
     if arity == 2 || arity == 3 || arity == 15 || arity == 16 || arity == 63 || arity == 64
       then do
-        accepted (label ++ " legacy profile") expression expected
+        accepted (label ++ " default mlf-haskell-v1 profile") expression expected
         accepted
           (label ++ " shared profile")
           ("-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\nmodule TupleArity where { import MLF.Primitive; main = " ++ (expression ++ "; }"))
