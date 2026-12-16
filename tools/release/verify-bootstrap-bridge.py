@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 
@@ -124,25 +125,95 @@ def check_report(directory, original, tools, inputs, producer):
             saved = read(directory / "cache" / key / "artifact.json")
             require(saved["key"] == key and saved["files"] == p["files"] and
                     digest(directory / "cache" / key / "program") == p["files"]["program"], "producer cache mismatch")
+    return report
 
 
-def check_native_inputs(report, source, repo):
-    """Check the active native tools and the system inputs identified by the manager."""
+def check_manager_sources(report, seed_report, repo):
+    """The bootstrap manager is a build-only invocation, not a test driver."""
+    for row, identity, targets in ((seed_report, GHC, ["emlf", "mlfpkg"]), (report, NATIVE, ["mlfpkg"])):
+        require(type(row["format"]) is int and row["format"] == 1 and
+                row["implementation"] == "MLF" and row["complete"] is True and
+                row["toolchain"]["implementation-identity"] == identity and row["tests"] == [] and
+                sorted(t["target"] for t in row["build_strategies"]) == targets and
+                sorted(t["name"] for t in row["pending-publications"]) == targets,
+                "unexpected bootstrap build scope")
+    snapshot = report["packages"]
+    require(snapshot == seed_report["packages"] and
+            type(snapshot["format"]) is int and snapshot["format"] == 1,
+            "bootstrap package snapshots differ")
+    [root] = [item for item in snapshot["packages"] if item["path"] == "."]
+    manifest = repo / "mlf-package.json"
+    entry = "package/MLF/Entry/Mlfpkg.hs"
+    require(root["name"] == "mlf-compiler" and root["manifest"] == digest(manifest) and
+            read(manifest)["executables"]["mlfpkg"]["main"] == entry and
+            root["sources"][entry] == digest(repo / entry), "wrong manager source")
+
+
+def gmp_identity(pkg_config):
+    # Mirror Package.Build.flagIdentity (including the first matching library).
+    # Start from the consumer's verified tool, not paths supplied by a receipt.
+    flags = shlex.split(subprocess.check_output(
+        [str(pkg_config), "--cflags", "--libs", "gmp"], text=True, timeout=30))
+    includes = [Path(f[2:]) for f in flags if f.startswith("-I")]
+    directories = [Path(f[2:]) for f in flags if f.startswith("-L")]
+    require(all(p.is_absolute() for p in includes + directories), "relative GMP search path")
+    headers = {str(h): digest(h) for p in includes for h in p.rglob("*.h") if h.is_file()}
+    libraries = {}
+    for f in flags:
+        if Path(f).is_absolute() and Path(f).is_file():
+            lib = Path(f)
+        elif f.startswith("-l"):
+            candidates = (p / ("lib" + f[2:] + suffix) for p in directories
+                          for suffix in (".dylib", ".so", ".dll.a", ".a"))
+            lib = next((p for p in candidates if p.is_file()), None)
+            require(lib is not None, "unresolved native library: " + f)
+        else:
+            continue
+        require(lib.is_absolute(), "relative native library")
+        libraries[str(lib.resolve(strict=True))] = digest(lib)
+    require(any(Path(h).name == "gmp.h" for h in headers) and
+            any(Path(p).name.startswith("libgmp.") for p in libraries),
+            "incomplete Darwin GMP evidence")
+    return {"flags": flags, "headers": headers, "libraries": libraries}
+
+
+def check_native_inputs(report, seed_report, source, repo):
+    """Authenticate the two producers and the selected native inputs on this host."""
+    check_manager_sources(report, seed_report, repo)
     toolchain = report["toolchain"]
     require(toolchain["system"] == "Darwin" and toolchain["machine"] == "arm64", "wrong native platform")
+    for key in ("system", "machine", "runtime-path", "runtime", "pkg-config", "gmp", "native_environment"):
+        require(toolchain[key] == seed_report["toolchain"][key], "different seed and manager " + key)
     pkg_config = shutil.which("pkg-config")
-    require(pkg_config and digest(Path(pkg_config)) == toolchain["pkg-config"]["sha256"],
-            "different consumer pkg-config")
-    require(all(os.environ.get(key, "") == value for key, value in toolchain["native_environment"].items()),
+    require(pkg_config, "missing consumer pkg-config")
+    pkg = Path(pkg_config).resolve(strict=True)
+    require(path_id(pkg, pkg) == toolchain["pkg-config"], "different consumer pkg-config")
+    keys = ("SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH")
+    require(toolchain["native_environment"] == {key: os.environ.get(key, "") for key in keys},
             "native build environment changed")
-    for recorded, expected in toolchain["runtime"].items():
-        relative = Path(recorded).relative_to(source)
-        require(".." not in relative.parts and digest(repo / relative) == expected,
-                "runtime input changed: " + recorded)
-    for dependency in [toolchain["gmp"], *report["native_inputs"]]:
-        for category in ("headers", "libraries"):
-            for name, expected in dependency[category].items():
-                require(digest(Path(name)) == expected, "native dependency changed: " + name)
+    runtime = {str(source / "runtime" / p.name): digest(p) for p in (repo / "runtime").iterdir()
+               if p.suffix in (".c", ".h")}
+    entry = str(source / "runtime/mlf_runtime.c")
+    require(entry in runtime and toolchain["runtime-path"] == entry and
+            toolchain["runtime"] == runtime, "runtime input changed")
+    require(toolchain["gmp"] == gmp_identity(pkg), "different native GMP inputs")
+
+    # Package.Build records these rows on demand. Only Tests.TestCompilation
+    # requests extra native dependencies, never the build-only bridge above.
+    # Never reinterpret an invalid or incomplete *present* record as absence.
+    for row in (seed_report, report):
+        if "native_inputs" not in row:
+            continue
+        rows = row["native_inputs"]
+        require(isinstance(rows, list) and rows, "invalid native input inventory")
+        for dependency in rows:
+            require(isinstance(dependency, dict) and
+                    all(isinstance(dependency.get(k), dict) for k in ("headers", "libraries")) and
+                    (dependency["headers"] or dependency["libraries"]), "invalid native dependency")
+            for category in ("headers", "libraries"):
+                for name, expected in dependency[category].items():
+                    require(Path(name).is_absolute() and digest(Path(name)) == expected,
+                            "native dependency changed: " + name)
 
 
 def verify(build, producer):
@@ -212,16 +283,18 @@ def verify(build, producer):
             bridge["seed_manager_sha256"] == pair["mlfpkg"]["sha256"] and bridge["manager_sha256"] == new_manager["sha256"] and
             bridge["build_report_sha256"] == digest(manager/"build-report.json") and
             bridge["build_runner_sha256"] == manager_runner, "native manager provenance mismatch")
-    check_report(seed, orig_seed, {"outputs":pair,"input_runner":s0["runner"]},
-                 {"implementation-identity":GHC,"compiler":s0["tools"]["emlf"],"manager":s0["tools"]["mlfpkg"],"clang":native["inputs"][0]}, producer)
-    manager_report = read(manager / "build-report.json")
-    check_native_inputs(manager_report, source, repo)
+    seed_report = check_report(
+        seed, orig_seed, {"outputs": pair, "input_runner": s0["runner"]},
+        {"implementation-identity": GHC, "compiler": s0["tools"]["emlf"],
+         "manager": s0["tools"]["mlfpkg"], "clang": native["inputs"][0]}, producer)
+    manager_report = check_report(
+        manager, orig_manager, {"outputs": {"mlfpkg": new_manager}, "input_runner": seed_runner},
+        {"implementation-identity": NATIVE, "compiler": pair["emlf"], "manager": pair["mlfpkg"]}, producer)
+    check_native_inputs(manager_report, seed_report, source, repo)
     manager_clang = manager_report["toolchain"]["clang"]
     require(manager_clang["path"] == str(original/"timing/bin/clang"), "manager used a different clang wrapper")
     if (timing/"bin/clang").exists():
         require(manager_clang["sha256"] == digest(timing/"bin/clang"), "changed original clang wrapper")
-    check_report(manager, orig_manager, {"outputs":{"mlfpkg":new_manager},"input_runner":seed_runner},
-                 {"implementation-identity":NATIVE,"compiler":pair["emlf"],"manager":pair["mlfpkg"]}, producer)
     for tool in (seed/"bin/emlf", seed/"bin/mlfpkg", manager/"bin/mlfpkg"):
         observe(tool, "--implementation-identity", NATIVE)
     for runner in (seed/"bin/mlf-build-runner", manager/"bin/mlf-build-runner"):
