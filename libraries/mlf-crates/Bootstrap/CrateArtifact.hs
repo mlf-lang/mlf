@@ -5873,39 +5873,30 @@ decodeOpenObjectProfiled profile bytes iface dependencies = do
     Left e -> ioReturn (Left e)
     Right (compiler, interfaces) -> do
       let imported = filter (\i -> not (eqString (crateId i) (crateId iface))) interfaces
-      metadata <- Host.phaseIO profile "metadata_hash_ms" (openPackageMetadataReceipt iface imported)
+      metadata <- Host.phaseIO profile "metadata_hash_ms" (openPackageMetadata iface imported)
       loaded <- case metadata of
         Left message -> ioReturn (Left message)
-        Right (digest, root) ->
-          let -- Earlier writers bound all private dependency schemes as well.
-              -- The reader asks for that exact digest only on a mismatch.
-              legacy =
-                if null imported
-                  then Nothing
-                  else
-                    Just
-                      (Host.phaseIO profile "metadata_hash_ms" (dependencyAssociation root imported openMetadata))
-           in Open.readPackageWithLegacyMetadata
-                profile
-                bytes
-                (crateObjectFingerprint iface)
-                compiler
-                digest
-                legacy
-                ( M.fromList
-                    compareString
-                    ( map
-                        (\(name, ty) -> (name, Separate.normalType ty))
-                        (concatMap crateBindings interfaces)
-                    )
+        Right digest ->
+          Open.readPackageProfiled
+            profile
+            bytes
+            (crateObjectFingerprint iface)
+            compiler
+            digest
+            ( M.fromList
+                compareString
+                ( map
+                    (\(name, ty) -> (name, Separate.normalType ty))
+                    (concatMap crateBindings interfaces)
                 )
-                ( M.fromList
-                    compareString
-                    ( map
-                        (\d -> (D.datatypeName d, d))
-                        (concatMap crateLoweredData interfaces)
-                    )
+            )
+            ( M.fromList
+                compareString
+                ( map
+                    (\d -> (D.datatypeName d, d))
+                    (concatMap crateLoweredData interfaces)
                 )
+            )
       ioReturn
         ( do
             package <- loaded

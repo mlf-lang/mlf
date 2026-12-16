@@ -465,6 +465,49 @@ def interface_association(iface):
     fs[11] = string('open-object')
     return fingerprint(node(242, *fs))
 
+def dependency_association(iface):
+    """Project only the imported binding/protection rows used by the current writer.
+
+    The owning root and the exact compiler-owned Prelude commit to every row.
+    An ordinary dependency exports local values, methods, record selectors and
+    front-end wrappers. Re-exports do not turn foreign values into local ones.
+    """
+    fs = list(fields(iface, 242, 14))
+    crate = text(fs[0])
+    if crate == 'mlf:builtin-shared-haskell-v1:16' or not (items(fs[9]) or items(fs[12])):
+        return interface_association(iface)
+
+    owners = {text(owner) for owner in items(fs[2])} | {'Prelude', 'MLF.Primitive'}
+
+    def decimal(value):
+        return ''.join(str(ord(c)) + '_' for c in value)
+
+    prefix = 'module_c1_' + compact_name(crate) + '_'
+    exported = set()
+    roles = {180: 'value', 184: 'method', 191: 'field-selector'}
+    for module in items(fs[3]):
+        _, entities = fields(module, 2, 2)
+        for entity in items(entities):
+            owner, spelling, role = fields(entity, 189, 3)
+            owner, spelling = text(owner), text(spelling)
+            kind = roles.get(role[1])
+            if not kind or owner not in owners:
+                continue
+            if owner == 'Prelude':
+                exported.add('module_' + decimal(owner) + 'z_' + decimal(spelling))
+            elif owner == 'MLF.Primitive' and kind == 'value' and spelling == 'callStack':
+                exported.add('mlfCallStack')
+            else:
+                parent = '' if kind == 'value' else text(fields(role, arity=1)[0])
+                exported.add(prefix + compact_name(pack([owner, spelling, kind, parent])))
+
+    frontend = fields(fs[13], 220, 6)
+    for wrappers in (frontend[2], frontend[4], frontend[5]):  # newtypes, defaults, strict fields
+        exported.update(text(fields(row, 3, 3)[2]) for row in items(wrappers))
+    for index in (9, 12):
+        fs[index] = sequence(row for row in items(fs[index]) if text(fields(row, 2, 2)[0]) in exported)
+    return interface_association(node(242, *fs))
+
 def compatibility_identity():
     return fingerprint(node(431, string('MLF/shared-haskell-v1'),
         string('MLF-OPEN-CRATE-1/checker-1'), sequence(builtin_datatypes())))
@@ -606,8 +649,8 @@ def _inspect_pair(pair, dependency_interfaces):
         visit(text(fields(row, 3, 3)[0]))
     require(reached == set(by_name), 'extra dependency interface')
     expected_association = pack([interface_association(interface)] +
-                               [interface_association(by_name[key]) for key in sorted(by_name)])
-    require(text(opened[2]) == expected_association, 'open complete interface association')
+                               [dependency_association(by_name[key]) for key in sorted(by_name)])
+    require(text(opened[2]) == expected_association, 'open interface association')
     interfaces = [interface, *dependencies]
     types = keyed([(text(key), value) for iface in interfaces for key, value in
                    (fields(row, 2, 2) for row in items(fields(iface, 242, 14)[9]))],
@@ -943,7 +986,7 @@ def mutation_cases(pair):
     cases.append(('wrong-open-compatibility', repinned(pair, change(1, string('0' * 64))),
                   'open crate checker/compiler version mismatch; rebuild object'))
     cases.append(('wrong-open-association', repinned(pair, change(2, string('wrong-association'))),
-                  'open crate interface mismatch'))
+                  'open crate interface mismatch; rebuild object'))
     wrong_header = open_bytes(schema, opened, header_tag=429)
     cases.append(('wrong-open-header', repinned(pair, wrong_header), 'invalid open crate header'))
     version = bytearray(pair[1])

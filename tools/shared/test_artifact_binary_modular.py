@@ -176,6 +176,87 @@ class ModularControls(unittest.TestCase):
             with self.subTest(n=n), self.assertRaises(O.OpenPairError):
                 O.expand_application_document(graph(n), bound, allow_ground=True, allow_spines=True)
 
+    def test_open_dependency_receipt_commits_to_public_contracts_only(self):
+        import artifact_binary_open as O
+        n, text, seq = O.node, O.string, O.sequence
+        ty = n(44, text('Int'), seq([]))
+        hidden = n(2, text('hidden'), ty)
+        protected = n(2, text('hidden'), n(6))
+        empty = n(220, *(seq([]) for _ in range(6)))
+
+        def dep(identity, bindings, protections):
+            return n(242, text(identity), seq([]), seq([text('D')]),
+                     seq([]), seq([]), seq([]), seq([]), seq([]), seq([]),
+                     seq(bindings), text(''), text('1' * 64), seq(protections), empty)
+
+        name = n(31, ('int', 1), text('value'))
+        body = n(75, name, n(77, ('int', 41)), n(82, text('()'), seq([])))
+        fragment = n(401, text('g'), text('0-1'), seq([]), seq([]), body,
+                     seq([name]), seq([]))
+        # Independent wire fixture, not a claim that the synthetic stamp proves the body.
+        for identity in ('ordinary', 'mlf:builtin-shared-haskell-v1:16'):
+            full, public = dep(identity, [hidden], [protected]), dep(identity, [], [])
+            root = list(O.fields(dep('fixture', [n(2, text('value'), ty)], []), 242, 14))
+            root[1] = seq([n(3, text(identity), text('D.mlfci'), text('semantic'))])
+            root = n(242, *root)
+            root_hash = O.interface_association(root)
+            full_hash, public_hash = map(O.interface_association, (full, public))
+            self.assertNotEqual(full_hash, public_hash)
+            current, wrong = ((public_hash, full_hash) if identity == 'ordinary'
+                              else (full_hash, public_hash))
+
+            def inspect(schema, dependency, digest):
+                opened = [text(O.OPEN_FORMATS[schema]), text(O.compatibility_identity()),
+                          text(O.pack([root_hash, digest])),
+                          seq([n(2, text('value'), text(O.fingerprint(ty)))]),
+                          seq([]), seq([fragment])]
+                pair = O.repinned((O.tree_document([root], 3), b''), O.open_bytes(schema, opened))
+                O.inspect_pair(pair, [O.tree_document([dependency], 3)])
+
+            for schema in O.OPEN_FORMATS:
+                with self.subTest(identity=identity, schema=schema):
+                    inspect(schema, full, current)
+                    with self.assertRaisesRegex(O.OpenPairError, 'interface association'):
+                        inspect(schema, full, wrong)
+                    # With no private rows the two digests are indistinguishable.
+                    inspect(schema, public, public_hash)
+                    if identity == 'ordinary':
+                        changed = dep(identity, [n(2, text('hidden'), n(44, text('Bool'), seq([])))],
+                                      [n(2, text('hidden'), n(7))])
+                        inspect(schema, changed, current)
+
+    def test_dependency_association_keeps_owned_exports_and_frontend_wrappers(self):
+        import artifact_binary_open as O
+        n, text, seq = O.node, O.string, O.sequence
+        # Spell wire identities independently of the export projection under test.
+        exported = ['module_c1_d_1z3azD2z3azzzz3bbz5z3azvalue0z3az',
+                    'module_c1_d_1z3azD1z3azm6z3azmethod1z3azA',
+                    'module_c1_d_1z3azD1z3azk14z3azfieldz2dzselector1z3azK',
+                    'module_80_114_101_108_117_100_101_z_120_', 'mlfCallStack',
+                    'newtype', 'default', 'strict']
+        foreign = 'module_c1_d_1z3azF1z3azv5z3azvalue0z3az'
+        entities = [n(189, text(owner), text(name), role) for owner, name, role in (
+            ('D', 'zλ', n(180)), ('D', 'm', n(184, text('A'))),
+            ('D', 'k', n(191, text('K'))), ('D', 'K', n(181)),
+            ('Prelude', 'x', n(180)), ('MLF.Primitive', 'callStack', n(180)),
+            ('F', 'v', n(180)))]
+        frontend = n(220, seq([]), seq([]), seq([n(3, text('N'), text('N'), text('newtype'))]),
+                     seq([]), seq([n(3, text('A'), text('m'), text('default'))]),
+                     seq([n(3, text('K'), seq([n(7)]), text('strict'))]))
+
+        def iface(keys):
+            bindings = seq(n(2, text(key), n(44, text('Int'), seq([]))) for key in keys)
+            protections = seq(n(2, text(key), n(6)) for key in reversed(keys))
+            return n(242, text('d'), seq([]), seq([text('D')]),
+                     seq([n(2, text('D'), seq(entities))]), seq([]), seq([]), seq([]), seq([]),
+                     seq([]), bindings, text(''), text('1' * 64), protections, frontend)
+        complete = iface([foreign, *exported, 'hidden'])
+        O.decoded(O.tree_document([complete], 3), 3, 'CrateInterfaceFields')
+        expected = O.interface_association(iface(exported))
+        self.assertEqual(O.dependency_association(complete), expected)
+        self.assertEqual(O.dependency_association(iface(exported)), expected)
+        self.assertNotEqual(O.interface_association(complete), expected)
+
     def test_stamp_syntax_and_semantic_mutations_remain_distinct(self):
         import artifact_binary_open as O
         for value in ('0-0', '0-1', '2147483646-2147483628'):
