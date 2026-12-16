@@ -1277,22 +1277,6 @@ validFilesWith digest destination saved =
         (J.items saved)
     ioReturn (S.not (S.null checks) && S.and checks)
 
-validFiles :: String -> J.Json -> IO Bool
-validFiles =
-  validFilesWith
-    ( \path ->
-        do
-          present <- fileExists path
-          if present
-            then do
-              actual <- fileDigest path
-              ioReturn (Just actual)
-            else ioReturn Nothing
-    )
-
-cachedValidFiles :: Builder -> String -> J.Json -> IO Bool
-cachedValidFiles b = validFilesWith (cachedFileDigestMaybe b)
-
 cacheValidWith ::
   (String -> IO (Maybe J.Json)) ->
   (String -> IO (Maybe String)) ->
@@ -1820,20 +1804,6 @@ crateQuerySummary saved =
     "group_count"
     (J.num (S.length (J.values (J.get "groups" saved))))
     (J.Object (S.filter (\(key, _) -> S.not (eqString key "groups")) (J.items saved)))
-
-compileCrate ::
-  Builder ->
-  M.Package ->
-  String ->
-  String ->
-  [M.Module] ->
-  [String] ->
-  Bool ->
-  IO String
-compileCrate b p kind entry modules dependencies noPrelude =
-  do
-    result <- compileCrateResult b p kind entry modules dependencies noPrelude
-    ioReturn (artifactPath result)
 
 compileCrateResult ::
   Builder ->
@@ -2518,12 +2488,6 @@ runtimeObjectWithPgoResult b profile =
                         "runtime headers changed during fallback compile"
                 )
 
-emitCrate :: Builder -> String -> String -> String -> IO String
-emitCrate b crate metadataHash objectHash =
-  do
-    result <- emitCrateResult b "legacy" crate metadataHash objectHash
-    ioReturn (artifactPath result)
-
 codegenDirectory :: Builder -> String -> IO String
 codegenDirectory b targetIdentity = do
   partition <- fingerprint b (J.str targetIdentity)
@@ -3077,10 +3041,6 @@ nativeChoiceKey row = J.Object (S.filter (\(key, _) -> S.not (eqString key "cont
 -- artifact receipt. File existence alone is not evidence that LLVM belongs
 -- to the current checked root and compiler. Older/checked-only artifacts
 -- continue through the independently cached disk emission path.
-validRetainedEmission :: Builder -> String -> String -> String -> IO Bool
-validRetainedEmission b crate metadataHash objectHash =
-  validRetainedFor b crate metadataHash objectHash []
-
 validRetainedFor b crate metadataHash objectHash native = do
   parsed <- cachedReadJsonMaybe b (crate ++ "/artifact.json")
   case parsed of
@@ -3367,9 +3327,6 @@ nativeLLVMObjectWithPgoResult b emitted profile =
             O.require present "LLVM compiler did not produce native object"
       )
 
-linkNative :: Builder -> String -> String -> IO String
-linkNative b llvm runtime = linkNativeWithPgo b llvm runtime J.empty
-
 linkNativeWithPgo :: Builder -> String -> String -> J.Json -> IO String
 linkNativeWithPgo b llvm runtime profile =
   do
@@ -3535,62 +3492,6 @@ linkNativeObjects b llvm runtime profile objects =
             O.require present "linker did not produce executable"
             copyWindowsFiles b work
       )
-
-buildTarget :: Builder -> M.Package -> String -> J.Json -> Bool -> IO (String, String)
-buildTarget b p name target publish =
-  do
-    boundValueShared3 <- M.targetCrateModules (graph b) p target
-    case boundValueShared3 of
-      (entry, ms) ->
-        do
-          let noPrelude = J.getBool "no-prelude" False target
-          built <- libraries b noPrelude
-          let dependencies =
-                S.nubBy
-                  eqString
-                  ( S.append
-                      ( S.mapMaybe
-                          (\n -> S.lookup eqString n built)
-                          (M.targetDependencyNames p target)
-                      )
-                      ( S.maybe
-                          []
-                          (\path -> [path])
-                          (S.lookup eqString (M.packageName p) built)
-                      )
-                  )
-          let profile = pgoForTarget b p name
-          compilation <-
-            compilePackageTarget
-              b
-              p
-              ("target-" ++ name)
-              (M.crateIdentity p ("target-" ++ name))
-              entry
-              ms
-              dependencies
-              noPrelude
-              profile
-          let crate = artifactPath compilation
-          metadataHash <- cachedFileDigest b (crate ++ "/unit.mlfci")
-          objectHash <- cachedFileDigest b (crate ++ "/unit.mlfco")
-          emission <-
-            emitPackageCrate
-              b
-              (M.crateIdentity p ("target-" ++ name))
-              crate
-              metadataHash
-              objectHash
-              profile
-          let emitted = artifactPath emission
-          llvm <- nativeLLVMObjectWithPgo b emitted profile
-          runtime <- runtimeObjectWithPgo b profile
-          link <- linkPackageResult b llvm runtime emitted profile
-          let linked = artifactPath link
-          result <- assembleTargetResult b p name target crate emitted linked profile
-          let artifact = artifactPath result
-          if publish then queuePublication b name artifact else ioReturn ()
-          ioReturn (executable b (artifact ++ "/program"), artifact)
 
 assembleTargetResult ::
   Builder ->
@@ -3764,9 +3665,6 @@ validateWorkerResultsWith :: Builder -> J.Json -> IO ()
 validateWorkerResultsWith b =
   validateWorkerResultsUsing (cachedFileDigest b) (cachedValidActionResult b)
 
-validateWorkerResults :: J.Json -> IO ()
-validateWorkerResults = validateWorkerResultsUsing fileDigest validActionResult
-
 -- Published names form one transaction, including shared DLLs and the manager's
 -- helper. Backups remain until every rename succeeds. Recovery runs under the
 -- build-directory lock before a later command overwrites its report.
@@ -3934,11 +3832,8 @@ publicationEntries transaction =
       "invalid publication recovery journal"
     ioReturn entries
 
-rollbackPublications :: String -> String -> [J.Json] -> IO Bool
 -- Validate all backups and destinations before restoring anything. A changed
 -- unrelated file is never overwritten by recovery; keep the journal instead.
-rollbackPublications buildDirectory = rollbackPublicationsAt (buildDirectory ++ "/bin")
-
 rollbackPublicationsAt destinationDir transaction entries =
   do
     checks <-
@@ -3999,9 +3894,6 @@ rollbackPublicationsAt destinationDir transaction entries =
             )
             (S.reverse entries)
         ioReturn (S.and restored)
-
-recoverPublication :: String -> String -> IO ()
-recoverPublication buildDirectory = recoverPublicationAt (buildDirectory ++ "/bin")
 
 recoverPublicationAt destinationDir transaction =
   do
