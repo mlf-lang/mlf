@@ -130,3 +130,51 @@ capture or verify the supplied dependency graph.
 Invalid timestamps, inconsistent durations or runner totals, duplicate job IDs
 and selection-fingerprint mismatches produce exit status 2 with no partial JSON.
 The regression command above covers both CLIs using small synthetic captures.
+
+## Installed standard library: inspect one complete run
+
+The `optimizer-stdlib` job exposes separate installation, read/runtime checks
+and mutation/restoration **steps**. Download its
+`source-smoke-evidence-ghc-O2-optimizer-stdlib` artifact for one attempt,
+verify the archive digest, and extract into an empty directory. Then run:
+
+```sh
+python3 -B tools/developer/ci_timing/stdlib.py evidence > stdlib.json
+python3 -B tools/developer/ci_timing/test_stdlib.py
+```
+
+The input can also be a local `.mlf-build` directory with those same receipts
+and one complete report for each verification suite. The reader does not run
+builds or tests, trust paths from the archive, or change the gate. It checks
+the installed compiler's recorded producer links and preserves planned and
+executed IDs. Mixed receipts, partial runs and multiple reports for the same
+suite are not timing samples. This is a consistency check, not authentication:
+retain the job, attempt, commit and original artifact. In particular,
+`shared-ghc/receipt.json` is *not* the compiler built with installed registries.
+
+- Use the Actions step intervals for elapsed time. Within the installation,
+  `library-prepare` and `native-prepare` cover building the two different
+  generators and their C support. `*-generate` runs them; `native-objects`
+  covers target, provider and runtime commands. The `-independent` rows
+  separate deliberate fresh builds and replays. `compiler` includes the type
+  audit, code generation, linking and profile checks. `controls` contains the
+  installed-library test commands, including expected nonzero exits.
+- Command seconds are **subtotals**, not step durations. File staging, hashing,
+  checks between calls and other overhead are not attributed to a command.
+  Untimed builtin checks are null, not zero. Native installation wall time
+  already includes its command times. Never add these numbers to job time
+  or treat them as the change in time to the PR gate.
+- Repetitions match exact argument vectors, or C compilation with only the
+  `-o` destination removed. Neither implies reusable inputs. In particular
+  the native replay intentionally compiles to the same paths; the two
+  invalid-entry CLI probes rewrite the same file with different programs.
+  Check input bytes, generated sources, headers, toolchain, ABI, environment,
+  work state and cold-build requirements before proposing reuse.
+
+[Run 49767818452](https://github.com/mlf-lang/mlf/actions/runs/49767818452/job/153320063728)
+illustrates the blind spot before the additional receipts: its combined step
+took 675 seconds in the Jobs API (about 674 between log markers). Only the
+installed controls' 112 commands, 41 cases
+and one separate provider-integrity test were available for this installation.
+The controls reported 40.95 seconds of command time, with 18 expected nonzero
+exits. The remaining elapsed time cannot be called redundant compilation.

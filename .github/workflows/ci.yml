@@ -639,15 +639,23 @@ jobs:
           python3 -B tools/testing/run.py python-shared-header-validation-adapter
           python3 -B tools/testing/run.py python-shared-header-validation-adapter --python-optimization
           python3 -B tools/testing/run.py native-library -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/native-library --clang clang
-      - name: Build and check the default installed standard library
+      - name: Build the default installed standard library
         if: matrix.optimizer_shard == 'stdlib'
         run: |
           set -euo pipefail
           PYTHONDONTWRITEBYTECODE=1 python3 -B tools/shared/build.py --optimization 2 --ghc-jobs 4 --build-dir .mlf-build/stdlib-default
+      - name: Check the installed standard library
+        if: matrix.optimizer_shard == 'stdlib'
+        run: |
+          set -euo pipefail
           PYTHONDONTWRITEBYTECODE=1 python3 -B tools/testing/run.py installed-native-library -- \
             --build-receipt .mlf-build/stdlib-default/receipt.json \
             --output .mlf-build/stdlib-default-controls --clang clang \
             --frontend-source-root .mlf-build/stdlib-default/sources/libraries/mlf-foundation
+      - name: Verify native installation mutations and restoration
+        if: matrix.optimizer_shard == 'stdlib'
+        run: |
+          set -euo pipefail
           # The prior suite has exited before this owned installation is mutated.
           PYTHONDONTWRITEBYTECODE=1 python3 -B tools/testing/run.py native-install-verification
       - name: Check actual MLF mixed-framework source acceptance
@@ -692,6 +700,11 @@ jobs:
             .mlf-build/native-library/header-validation/
             .mlf-build/native-library/*.stdout
             .mlf-build/native-library/*.stderr
+            .mlf-build/stdlib-default/build/receipt.json
+            .mlf-build/stdlib-default/regeneration/receipt.json
+            .mlf-build/stdlib-default/native/receipt.json
+            .mlf-build/stdlib-default/receipt.json
+            .mlf-build/stdlib-default/builtin-verification/receipt.json
             .mlf-build/stdlib-default-controls/receipt.json
             .mlf-build/stdlib-default-controls/header-validation/
             .mlf-build/stdlib-default-controls/*.stdout
