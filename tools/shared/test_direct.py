@@ -507,7 +507,9 @@ def compile_runtime(runner, producer, name, command, *, timeout):
     argv = list(map(str, command))
     raw = os.environ.get(RUNTIME_SESSION)
     source = ROOT / 'runtime/mlf_runtime.c'
-    if (not raw or len(argv) != 8 or argv[1] not in ('-O0', '-O2')
+    # With three O0 requests, probing and validating the service cost more
+    # than compiling directly. Only the six plain O2 requests share work.
+    if (not raw or len(argv) != 8 or argv[1] != '-O2'
             or argv[2:-1] != ['-std=c11', '-I' + str(ROOT / 'runtime'), '-c', str(source), '-o']):
         return runner.run(name, command, timeout=timeout)
     root = runner.output.parent
@@ -539,7 +541,7 @@ def compile_runtime(runner, producer, name, command, *, timeout):
 
 def command_diagnostics(argv, stderr):
     if (len(argv) == 7 and Path(argv[0]).name == 'compiler-tests' and argv[1] == 'prepare-direct-runtime'
-            and argv[-1] in ('-O0', '-O2') and stderr == RUNTIME_PROGRESS):
+            and argv[-1] == '-O2' and stderr == RUNTIME_PROGRESS):
         return [], b''  # checked_runtime_evidence matches this one line to a real miss
     return dependency_diagnostics(stderr) if source_compiler_command(argv) else ([], stderr)
 
