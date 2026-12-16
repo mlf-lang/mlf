@@ -2,7 +2,7 @@
 module Main where
 
 import qualified Data.ByteString as Bytes
-import Data.List (nub)
+import Data.List (nub, sort)
 import qualified Package.Json as Json
 import Control.Monad (foldM, forM_, unless)
 import System.Environment (getArgs)
@@ -138,6 +138,9 @@ main = do
     ["--lexical-query",directory] -> lexicalQuery directory
     ["--file-plan",directory] -> parsedInstanceCycle directory
     ["--string-patterns",directory] -> parsedStringPatternSlots directory
+    ["--file-query-reuse",directory] -> do
+      shared <- makeSharedSpecCompiler (directory ++ "/shared-builtin")
+      fileQueryReuse shared directory
     ["--declaration-fresh",directory] -> declarationFreshOrder directory
     ["--p0-audit",directory] -> p0AuditRegressions directory
     [directory] -> do
@@ -160,7 +163,7 @@ main = do
       parsedInstanceCycleWith shared (directory ++ "/parsed-instance-cycle")
       declarationFreshOrder (directory ++ "/declaration-fresh")
       copiedRoute (directory ++ "/top-copy")
-      legacyCrate (directory ++ "/crate")
+      fileQueryReuse shared (directory ++ "/crate")
       mutualOrder (directory ++ "/mutual")
       typedInputs
       scopeTransitions (directory ++ "/scope")
@@ -1735,23 +1738,43 @@ declarationFreshOrder directory = do
   check "constructor and overloaded list matches keep their fresh reservations"
     (all (`elem` reserved) ["matchValue3","matchValue6","patternHit5","patternHit8"])
 
--- Exercise the compatibility crate API with precisely the checked lowering
--- produced for this module. This selects its whole-lowered route explicitly.
-legacyCrate directory = do
-  source <- expect (Parser.parseModule "A.emlf" "module A (first, second) where\nfirst x = x\nsecond x = first x\n")
-  let Builtin.RawPrelude _ _ builtin _ _ _ _ _ _ _ _ _ = Literal.builtin
-      interfaces = [("builtin.mlfci", builtin)]
-      spec = Crate.CrateSpec "file-api" "" T.NoImplicitPrelude [("A","A.emlf")] ["builtin.mlfci"] (fromString directory) ""
-  prepared <- expect (Crate.prepareCrate spec interfaces [source])
-  let lowered = case prepared of
-        Crate.PreparedCrate resolution datatypes classes instances checked entry reach _ ->
-          Crate.PreparedCrate resolution datatypes classes instances checked entry reach T.Nothing
-      run share = Crate.compilePreparedWithEncoding share (\object _ report -> (Artifact.encodeObject object,report)) spec interfaces lowered >>= expect
-  (cold,c) <- run False
-  (warm,w) <- run True
-  check "both public encoding modes retain checked lowered declarations"
-    (cold == warm && Q.inferredCount c == 2 && Q.reusedCount w == 2)
-  putStrLn "PASS public crate compatibility API, indexed lowering and named cache reuse"
+-- Exercise the same source-file session as the package build. Membership,
+-- types and the erased entry result below come from the source, not another
+-- compiler route. The warm run must publish the same bytes and hit the two definitions plus the synthesized entry SCC.
+fileQueryReuse (compileSpec, linkFile) directory = do
+  root <- makeAbsolute directory
+  createDirectoryIfMissing True root
+  let file name = root ++ "/" ++ name
+      path = fromString . file
+      identity = "file-query-reuse"
+      owner n = Artifact.definitionName identity (Modules.Entity "Main" n Modules.Value)
+      members = sort [[owner "first"], [owner "main"], [owner "<crate-entry>"]]
+      a = T.XTyVar 0
+      idScheme = T.XForall a T.XBot (T.XArrow (T.XVar a) (T.XVar a))
+  writeFile (file "Main.emlf") "module Main (first, main) where\nfirst x = x\nmain = first 42\n"
+  Host.v_writeFile (path "spec") (Separate.pack ["MLF-CRATE-1",identity,"Main","true",
+    Separate.pack [Separate.pack ["Main",path "Main.emlf"]],Separate.pack [],path "cache",path "builtin"])
+  let run cached = do
+        _ <- compileSpec (path "spec") (path "checked") >>= expect
+        report <- Host.v_readFile (path "checked.queries") >>= expect . Json.parse
+        let rows = Json.values (Json.get "groups" report)
+        check "two public definitions and the synthesized entry have separate named SCCs"
+          (sort (map (Json.getStrings "members") rows) == members)
+        check "all three SCCs are newly inferred on cold and reused on warm"
+          (all ((== cached) . Json.bool . Json.get "cached") rows)
+        iface <- Artifact.readInterface (path "checked.mlfci") >>= expect
+        let binding n ty = maybe False (XT.alphaEq ty) (lookup (owner n) (Artifact.crateBindings iface))
+        check "the public identity has its polymorphic scheme and main has Int"
+          (binding "first" idScheme && binding "main" (T.XCon "Int" []))
+        term <- linkFile (path "checked.mlfci") >>= expect
+        (ds,_) <- expect (Runtime.prepare False term)
+        result <- expect (Runtime.integer (Runtime.evaluate ds (Runtime.REnv M.empty) (X.erase term)))
+        check "the erased published entry evaluates to 42" (result == 42)
+        (,) <$> Bytes.readFile (file "checked.mlfci") <*> Bytes.readFile (file "checked.mlfco")
+  cold <- run False
+  warm <- run True
+  check "cold and warm current-format interface and object are byte-identical" (cold == warm)
+  putStrLn "PASS source-file crate, named cache reuse, public schemes and erased entry"
 
 inferredDictionaryPrefix directory = do
   shared <- makeSharedSpecCompiler (directory ++ "/shared-builtin")
