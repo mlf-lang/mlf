@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shlex
 import stat
+import struct
 import subprocess
 import hashlib
 import json
@@ -33,6 +34,7 @@ from test_direct import authenticate_build
 DEFAULT_TIMEOUT = 600
 HOST_PROBES = (
     "Graphs",
+    "PreparedCache",
     "Vector",
     "World",
     "DeclQueryControls",
@@ -66,6 +68,8 @@ def inventory(wire_cases):
     return [
         *["packages", "crates", "interfaces", "link-diamond", "diagnostics"],
         *["host/" + name for name in ["graphs", "decl-query", "import-bindings", "prepared-imports", "fragments", "decl-core"]],
+        "host/prepared-cache",
+        *["prepared-equality/" + lane for lane in ("interpreter", "native-O0", "native-O2")],
         *["runtime-st/" + mode for mode in ["direct", "world-gc", "world-generic"]],
         *["vector/interpreter/" + name for name in ["success", "set-end", "snapshot-empty"]],
         *[f"vector/{backend}/{mode}" for backend in ("ghc", "llvm") for mode in ("success", *VECTOR_FAILURES)],
@@ -331,6 +335,25 @@ def check_codec_output(case, result):
             raise ValueError(f"native wire expected one rejection line: {case.name}, got {result[:200]!r}")
 
 
+def prepared_equality(command, modes):
+    # The host computes bit identity and numeric equality independently of MLF.
+    # Send a whole lane at once so the interpreter loads the module just once.
+    nan = 0x7FF8000000000001
+    inf = 0x7FF0000000000000
+    pairs = [(0, 0), (0, -(1 << 63)), (nan, nan), (nan, nan + 1), (inf, inf)]
+
+    def number(bits):
+        return struct.unpack(">d", struct.pack(">q", bits))[0]
+
+    args = []
+    expected = []
+    for mode in modes:
+        for a, b in pairs:
+            args.extend([mode, a, b])
+            expected.append(f"{int(a == b)}{int(number(a) == number(b))}\n")
+    run([*command, *args], expected="".join(expected).encode())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path)
@@ -405,6 +428,7 @@ def main():
         expected=b"1032 ordered SCC and reach comparisons, query DAG and package controls passed\n",
     )
 
+    observe("host/prepared-cache", run, [out / "PreparedCache/probe"], expected=b"prepared cache checks passed\n")
     observe("host/decl-query", run, [out / "DeclQueryControls/probe", out / "decl-query-cache"])
     observe("host/import-bindings", run, [out / "ImportBindings/probe"], expected=b"consumer import ID controls passed\n")
     observe("host/prepared-imports", run, [out / "PreparedImports/probe", out / "crates"],
@@ -416,6 +440,18 @@ def main():
 
     source = HERE / "Vector.hs"
     mlf = [emlf, "-i", ROOT / "libraries/mlf-foundation"]
+    equality = HERE / "PreparedEquality.hs"
+    compiler = [*mlf, "-i", ROOT / "libraries/mlf-crates", "-i", ROOT / "libraries/mlf-language-core"]
+    observe("prepared-equality/interpreter", prepared_equality,
+            [*compiler, "--run", equality, "--"], [0, 6, 13, 15, 17])
+    with (out / "equality.ll").open("wb") as ir:
+        run([*compiler, "--emit-llvm-gc", equality], stdout=ir)
+    for level in ("O0", "O2"):
+        binary = out / ("equality-" + level)
+        run(["clang", "-" + level, "-Wno-override-module", out / "equality.ll",
+             ROOT / "runtime/mlf_runtime.c", *flags, "-lm", "-o", binary])
+        observe("prepared-equality/native-" + level, prepared_equality, [binary], range(18))
+
     with (out / "vector.ll").open("wb") as ir:
         run([*mlf, "--emit-llvm", source], stdout=ir)
     run(

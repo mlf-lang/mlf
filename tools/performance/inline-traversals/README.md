@@ -1,5 +1,11 @@
 # Inlining traversal and alias-copy diagnostic
 
+This historical experiment targets the LLVM sources at
+[`7bf7ac6d`](https://github.com/mlf-lang/mlf/tree/7bf7ac6db5e3db2daff2e0a1c249e68ae0db2d0c/tools/performance/inline-traversals).
+Use that revision and its matching producer, checked dependencies and curve
+configuration to reproduce the measurements below. The current compiler
+has different source hashes. Keep the pins with the original experiment.
+
 This is a separate GHC diagnostic build of pinned production code. It does not
 change compiler modules, expose unchecked production entry points, or measure
 ordinary compiler performance. The ordinary producer is authenticated before
@@ -67,8 +73,7 @@ and records its SHA-256. It does not add an AST forcing/size traversal. Existing
 checked references are pinned inputs; this experiment does not measure source
 inference or regenerate those references.
 
-Run only after the source integration has completed and the diagnostic source
-has been reviewed:
+From the historical checkout with its inputs prepared, run:
 
 ```sh
 python3 -B tools/performance/inline-traversals/run.py \
@@ -80,7 +85,7 @@ existing serial guard enforces per-command 600-second, sampled RSS, disk, and
 available-memory limits. Every command is saved in the receipt, with `complete`
 remaining false on any failure. Source artifacts, checked references and
 the complete checked dependency closure are pinned. The source parser follows
-the exact `MLFCI-6` length framing solely to discover dependency paths; ordinary
+the checked interface framing of its revision solely to discover dependency paths; ordinary
 production code still validates checksums, object bindings, and checked terms.
 The ordinary producer's complete object inventory must exactly match its
 authenticated receipt before copying, with no unexpected files; C objects and
@@ -97,5 +102,10 @@ missing target counters, differing output bytes, unexpected producer objects,
 and complete/cyclic dependency discovery under both normal Python and `-O`:
 
 ```sh
-python3 -B tools/performance/inline-traversals/test_admission.py
+# From the current repository root, supply only the two pinned source files.
+sources=$(mktemp -d)
+git archive 7bf7ac6db5e3db2daff2e0a1c249e68ae0db2d0c \
+  libraries/mlf-llvm/Bootstrap/LLVM.hs \
+  libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs | tar -x -C "$sources"
+python3 -B tools/performance/inline-traversals/test_admission.py --source-root "$sources"
 ```

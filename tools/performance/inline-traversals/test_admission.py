@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tiny source/admission controls, including an optimized Python interpreter."""
+import argparse
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import run
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+SOURCE_ROOT = ROOT
 
 
 class AdmissionControls(unittest.TestCase):
@@ -19,7 +21,7 @@ class AdmissionControls(unittest.TestCase):
             ('libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs', instrument.optimize),
             ('libraries/mlf-llvm/Bootstrap/LLVM.hs', instrument.llvm),
         ]:
-            original = (ROOT / relative).read_bytes()
+            original = (SOURCE_ROOT / relative).read_bytes()
             adapted, edits = transform(original)
             self.assertNotEqual(adapted, original)
             self.assertTrue(edits)
@@ -94,9 +96,15 @@ class AdmissionControls(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    if '--child' in sys.argv:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source-root', type=Path, default=ROOT, help='root containing the two pinned LLVM sources')
+    parser.add_argument('--child', action='store_true', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    SOURCE_ROOT = args.source_root.resolve(strict=True)
+    if args.child:
         unittest.main(argv=[sys.argv[0]])
     else:
         for flags in ([], ['-O']):
-            subprocess.run([sys.executable, '-B', *flags, str(Path(__file__).resolve()), '--child'], check=True)
+            subprocess.run([sys.executable, '-B', *flags, str(Path(__file__).resolve()),
+                            '--child', '--source-root', str(SOURCE_ROOT)], check=True)
         print('Admission controls passed with normal Python and python -O; no compiler/workload execution.')
