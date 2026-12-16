@@ -49,6 +49,22 @@ prerequisite. The suite receipt records each check's purpose and marks
 filtered runs as `partial`, even when all selected checks pass. Omitting
 all selectors retains the full inventory for the chosen native mode.
 
+### Compilation and timing
+
+The focused programs share GHC dependencies within one fresh output
+directory per optimization level. Each program declares `Main`, so the
+runner removes the previous entry point's object and interface before
+the next build. Each binary runs separately with its own exact expected
+output and empty stderr. The focused receipt records build plus execution
+time per check in `command_seconds`. Shared compilation time is charged to
+the first program that needs it.
+
+`--ghc-jobs` accepts 1 (the default), 2 or 4 module workers for focused and
+design builds. CI uses four. The executables and source type checks still
+run serially. Design keeps separate fresh O0, O2 and O2-narrow builds.
+
+### Independent checks
+
 `run_controls.py` checks both optimization levels against independent
 `Data.IntMap`/`Data.IntSet` models and an independent bit/routing model. The
 kind-routing controls include malformed five-node prefix trees which would

@@ -89,14 +89,10 @@ def stage_command(stage, args, out, builtin_prefix):
     ref_source = str((args.reference_source or args.source).resolve())
     stage_out = str(out / stage)
     python = [sys.executable, "-B"]
-    if stage == "focused":
-        return [*python, str(HERE / "run_controls.py"),
-                *(["--purpose", args.purpose] if args.purpose else []),
-                "--reference-source", ref_source,
-                "--reference-producer", ref_producer,
-                "--output", stage_out]
-    if stage == "design":
-        return [*python, str(HERE / "run_design_controls.py"),
+    if stage in ("focused", "design"):
+        script = "run_controls.py" if stage == "focused" else "run_design_controls.py"
+        selection = ["--purpose", args.purpose] if stage == "focused" and args.purpose else []
+        return [*python, str(HERE / script), *selection, "--ghc-jobs", str(args.ghc_jobs),
                 "--reference-source", ref_source,
                 "--reference-producer", ref_producer,
                 "--output", stage_out]
@@ -209,6 +205,7 @@ def execute_suite(args, all_stages, selected_stages, exact):
         "complete": False,
         "format": "patricia-controls-suite-v1",
         "mode": args.mode,
+        "ghc_jobs": args.ghc_jobs,
         "scope": "partial" if args.purpose or args.suite or exact else "full",
         "purpose": args.purpose,
         "selected_stages": [name for name, *_ in selected_stages],
@@ -300,6 +297,8 @@ def build_parser(listing):
     parser.add_argument("--framework-list", action="store_true")
     parser.add_argument("--purpose", choices=("library", "compiler", "integration"),
                         help="select checks by purpose within the requested stages")
+    parser.add_argument("--ghc-jobs", type=int, choices=(1, 2, 4), default=1,
+                        help="GHC module workers for focused and design builds")
     parser.add_argument("--suite", action="append", default=[],
                         help="run only the named stage(s) (repeatable or comma-separated)")
     parser.add_argument("--producer", type=Path, required=not listing)

@@ -20,6 +20,32 @@ LABELS = [name+'-'+opt for opt in OPTIMIZATIONS for name, _, _ in CONTROLS] + [T
 PURPOSES = {name+'-'+opt: purpose for opt in OPTIMIZATIONS for name, _, purpose in CONTROLS}
 PURPOSES[TYPECHECK] = 'compiler'
 
+# Every executable declares Main. A generic PASS cannot distinguish these
+# binaries or detect a collection driver that only ran one of its models.
+EXPECTED = {
+    'containers': (
+        b'("PASS independent IntMap operations, lazy values, signed ordering, cached counts and rank/select",167)\n'
+        b'("PASS independent IntSet operations, signed ordering, bitmap boundaries, rank/select and demand",167)\n'),
+    'compiler': (
+        b'PASS compiler Int64 controls: counter and ground-graft exhaustion, sparse spans, scope depth, '
+        b'range termination, exact LLVM interval proofs, float formatting/negation, bounded identity parsing\n'),
+    'kind-routing': b'PASS sorted invalid-prefix graph retains full kind traversal diagnostic\n',
+}
+
+
+def prepare_objects(out, opt):
+    # Only this run's other builds at the same level use this directory.
+    # GHC checks the dependency graph again. Always replace the entry point,
+    # even when the new Main source file has an older timestamp.
+    objects = out / (opt + '-objects')
+    for suffix in ('.hi', '.o'):
+        (objects / ('Main' + suffix)).unlink(missing_ok=True)
+    return objects
+
+
+def matches_output(name, logs):
+    return (logs/'stdout').read_bytes() == EXPECTED[name] and not (logs/'stderr').read_bytes()
+
 
 def labels_for(purpose):
     return [label for label in LABELS if purpose is None or PURPOSES[label] == purpose]
@@ -30,6 +56,7 @@ def main():
     listing = '--framework-list' in sys.argv[1:]
     p.add_argument('--framework-list', action='store_true')
     p.add_argument('--purpose', choices=sorted(set(PURPOSES.values())))
+    p.add_argument('--ghc-jobs', type=int, choices=(1, 2, 4), default=1)
     p.add_argument('--reference-source',type=Path,required=not listing)
     p.add_argument('--reference-producer',type=Path,required=not listing)
     p.add_argument('--output',type=Path,required=not listing)
@@ -54,7 +81,8 @@ def main():
     for rel in ['host/ghc/cbits/host.c','runtime/mlf_process_supervisor.c']:
         H.require(H.sha(ROOT/rel)==H.sha(reference_source/rel),'borrowed C object source unchanged: '+rel)
     record=dict(complete=False,purpose='focused source correctness; candidate ordinary producer not yet built',
-                performance_samples=0,inputs=pins,reference_producer=auth,checks=[],planned_checks=planned)
+                performance_samples=0,inputs=pins,reference_producer=auth,checks=[],planned_checks=planned,
+                ghc_jobs=a.ghc_jobs,command_seconds={})
     limits=dict(address_space_per_process_bytes=6*1024**3,disk_free_floor_bytes=5*1024**3,
                 host_available_floor_bytes=3*1024**3,process_tree_rss_bytes=5*1024**3,
                 max_work_bytes=2*1024**3,wall_seconds=600)
@@ -70,16 +98,20 @@ def main():
                     label=name+'-'+opt
                     if label not in planned:
                         continue
-                    objects=out/(label+'-objects');binary=out/(label+'-binary')
-                    run(label+'-build',[ghc,'--make','-j1','-'+opt,*common,'-odir',objects,'-hidir',objects,
+                    objects=prepare_objects(out,opt)
+                    binary=out/(label+'-binary')
+                    build=run(label+'-build',[ghc,'--make',f'-j{a.ghc_jobs}','-'+opt,*common,'-odir',objects,'-hidir',objects,
                         source,reference/'host.o',reference/'supervisor.o','-o',binary])
-                    run(label+'-run',[binary])
-                    H.require('PASS' in (out/(label+'-run/stdout')).read_text(),'complete focused controls: '+label)
+                    result=run(label+'-run',[binary])
+                    H.require(matches_output(name,out/(label+'-run')),
+                              'complete focused controls: '+label)
+                    record['command_seconds'][label]=build['wall_seconds']+result['wall_seconds']
                     record['checks'].append(label);save()
             if TYPECHECK in planned:
                 entry=next(x for x in manifest['executables'] if x['name']=='emlf')
-                run('compiler-typecheck',[ghc,'--make','-j1','-O0','-fno-code',*common,
+                result=run('compiler-typecheck',[ghc,'--make','-j1','-O0','-fno-code',*common,
                     '-odir',out/'typecheck-objects','-hidir',out/'typecheck-objects',ROOT/entry['wrapper']])
+                record['command_seconds'][TYPECHECK]=result['wall_seconds']
                 record['checks'].append(TYPECHECK)
             H.check_pins(pins);H.authenticate(reference,reference_source)
             record['complete']=True;save()
