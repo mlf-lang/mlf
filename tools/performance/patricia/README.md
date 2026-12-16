@@ -17,21 +17,6 @@ The tests do not describe the old BST shape contract as unchanged.
 Patricia control stages under a unified receipt, while `python-patricia`
 discovers and runs all Python unit controls in this directory.
 
-### Shared arrow stress
-
-The graph stage compares both direct and aliased shared arrow chains against
-the raw and component references. Local runs default to depth 32. CI uses 64
-for foundation, inference, GHC host, Patricia or either workflow changes,
-manual dispatch and unavailable comparison bases. The nightly workflow runs
-the same graph program at 64. To reproduce it with an authenticated producer, run
-
-```sh
-python3 -B tools/testing/run.py patricia-controls --exact patricia-controls/integrated/graph/PublicControls -- \
-  --producer .mlf-build/shared-ghc --graft-depth 64 --output .mlf-build/patricia-stress
-```
-
-The graph receipt records `graft_depth` after both cases pass.
-
 ### Local selection by purpose
 
 Use `--purpose` after the framework separator to filter by the contract under

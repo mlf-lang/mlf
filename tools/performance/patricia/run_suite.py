@@ -109,7 +109,6 @@ def stage_command(stage, args, out, builtin_prefix):
     if stage in ("p123", "graph", "validation", "builtin"):
         return [*python, str(HERE / "run_integrated.py"),
                 "--suite", stage,
-                *(["--graft-depth", str(args.graft_depth)] if stage == "graph" else []),
                 "--producer", producer,
                 "--source", source,
                 "--output", stage_out]
@@ -207,7 +206,6 @@ def execute_suite(args, all_stages, selected_stages, exact):
         "format": "patricia-controls-suite-v1",
         "mode": args.mode,
         "ghc_jobs": args.ghc_jobs,
-        "graft_depth": args.graft_depth,
         "scope": "partial" if args.purpose or args.suite or exact else "full",
         "purpose": args.purpose,
         "selected_stages": [name for name, *_ in selected_stages],
@@ -299,8 +297,6 @@ def build_parser(listing):
     parser.add_argument("--framework-list", action="store_true")
     parser.add_argument("--purpose", choices=("library", "compiler", "integration"),
                         help="select checks by purpose within the requested stages")
-    parser.add_argument("--graft-depth", type=int, choices=(32, 64), default=32,
-                        help="shared arrow chain depth for graph PublicControls")
     parser.add_argument("--ghc-jobs", type=int, choices=(1, 2, 4), default=1,
                         help="GHC module workers for focused and design builds")
     parser.add_argument("--suite", action="append", default=[],
