@@ -63,7 +63,7 @@
   "executables": {
     "figure12": {
       "main": "Figure12SuiteMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.Figure12": "Tests/Figure12.emlf",
         "Tests.Figure12Suite": "Tests/Figure12Suite.emlf"
@@ -71,14 +71,14 @@
     },
     "figure12-oracle": {
       "main": "fixtures/Figure12Oracle.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.Figure12": "Tests/Figure12.emlf"
       }
     },
     "pr-smoke": {
       "main": "PRSmokeMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.PRSmoke": "Tests/PRSmoke.emlf",
         "Tests.IOTests": "Tests/IOTests.emlf",
@@ -94,7 +94,7 @@
     },
     "backends": {
       "main": "BackendSuiteMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.BackendCases": "Tests/BackendCases.emlf",
         "Tests.BackendSuite": "Tests/BackendSuite.emlf",
@@ -130,7 +130,7 @@
     },
     "packages": {
       "main": "PackagesMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.BuildScheduler": "Tests/BuildScheduler.emlf",
         "Tests.PackageReleases": "Tests/PackageReleases.emlf",
@@ -141,14 +141,14 @@
     },
     "port": {
       "main": "PortMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.PortSuite": "Tests/PortSuite.emlf"
       }
     },
     "references": {
       "main": "ReferencesMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.CoreHelpers": "Tests/CoreHelpers.emlf",
         "Tests.EmbeddingPruning": "Tests/EmbeddingPruning.emlf",
@@ -165,12 +165,12 @@
     },
     "check-target": {
       "main": "CheckTarget.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {}
     },
     "corpus": {
       "main": "CorpusMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.Corpus": "Tests/Corpus.emlf",
         "Tests.Figure12": "Tests/Figure12.emlf",
@@ -179,7 +179,7 @@
     },
     "harness": {
       "main": "HarnessMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.BenchmarkSuite": "Tests/BenchmarkSuite.emlf",
         "Tests.BootstrapSuite": "Tests/BootstrapSuite.emlf",
@@ -195,21 +195,21 @@
     },
     "regex": {
       "main": "RegexMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.Regex": "Tests/Regex.emlf"
       }
     },
     "int-set-unions": {
       "main": "IntSetUnionsMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.IntSetUnions": "Tests/IntSetUnions.emlf"
       }
     },
     "test-framework": {
       "main": "TestFrameworkMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.TestFramework": "Tests/TestFramework.emlf",
         "Tests.IntSetUnions": "Tests/IntSetUnions.emlf",
@@ -223,7 +223,7 @@
     },
     "core-crates": {
       "main": "CoreCratesMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.CheckedEmission": "Tests/CheckedEmission.emlf",
         "Tests.CoreCrates": "Tests/CoreCrates.emlf",
@@ -238,7 +238,7 @@
     },
     "core-solver": {
       "main": "CoreSolverMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.ComponentProjection": "Tests/ComponentProjection.emlf",
         "Tests.CoreHelpers": "Tests/CoreHelpers.emlf",
@@ -262,7 +262,7 @@
     },
     "core-language": {
       "main": "CoreLanguageMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.Computations": "Tests/Computations.emlf",
         "Tests.CoreHelpers": "Tests/CoreHelpers.emlf",
@@ -278,7 +278,7 @@
     },
     "core-modules": {
       "main": "CoreModulesMain.emlf",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.CoreHelpers": "Tests/CoreHelpers.emlf",
         "Tests.CoreModules": "Tests/CoreModules.emlf",

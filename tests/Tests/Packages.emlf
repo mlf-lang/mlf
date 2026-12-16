@@ -678,7 +678,10 @@ extraCases :: Context -> String -> IO ()
 extraCases c repository = do
  priorGC <- getEnv "MLF_GC_PREFIX"
  let dir = work c
- edit c (\doc -> J.set "executables" (J.set "hello" (J.set "profile" (text "compiler") (J.get "hello" (J.get "executables" doc))) (J.get "executables" doc)) doc)
+ let runtimeProfile profile doc = J.set "executables" (J.set "hello" (J.set "profile" (text profile) (J.get "hello" (J.get "executables" doc))) (J.get "executables" doc)) doc
+ edit c (runtimeProfile "compiler")
+ expect c ((:) "plan" []) False "invalid runtime profile; expected compact-gc or omit profile"
+ edit c (runtimeProfile "compact-gc")
  parent <- getExecutablePath
  let test = obj ((:) (field "requires" (J.stringArray ((:) "hello" []))) ((:) (field "command" (J.stringArray ((:) parent ((:) "--package-command-check" ((:) "{bin:hello}" []))))) []))
  edit c (J.set "tests" (obj ((:) (field "gc" test) [])))

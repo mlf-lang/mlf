@@ -611,12 +611,8 @@ validateTargetWith cache p testing entry =
           (S.elem eqString (J.getText "link" "separate" target) (O.words "separate source"))
           "invalid link mode"
         O.require
-          ( S.elem
-              eqString
-              (J.getText "profile" "compact-gc" target)
-              (O.words "compact-gc compiler")
-          )
-          "invalid runtime profile; expected compact-gc (compiler is a compatibility alias)"
+          (eqString (J.getText "profile" "compact-gc" target) "compact-gc")
+          "invalid runtime profile; expected compact-gc or omit profile"
         O.require
           (J.getBool "no-prelude" False target || S.not (J.getBool "no-prelude" False target))
           "invalid no-prelude"

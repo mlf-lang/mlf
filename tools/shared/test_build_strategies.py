@@ -107,7 +107,27 @@ def compile_case(compiler, plan, layout, schedule, link):
 
 
 
-def check_rejections(compiler, plans, output):
+def check_rejections(compiler, manager, plans, output):
+    # Test-target profiles use the same manifest check as executable profiles.
+    target = {'main': 'Main.emlf', 'stdout': '42\n'}
+    path = manifest(output / 'profiles', 'profiles', tests={'hello': target})
+    (path.parent / 'Main.emlf').write_text('module Main where\nmain = printInt 42\n')
+    command = [manager, '--manifest', path, '--offline', 'plan']
+    document = json.loads(path.read_bytes())
+    for profile in (None, 'compact-gc', 'compiler', 'unknown'):
+        if profile is not None:
+            document['tests']['hello']['profile'] = profile
+            path.write_text(json.dumps(document))
+        current = profile in (None, 'compact-gc')
+        result = run(command, path.parent, success=current)
+        if current:
+            require(json.loads(result.stdout)['build_plan']['format'] == 'mlf-build-plan-v1',
+                    f'no current test plan for profile {profile!r}')
+        else:
+            require(result.returncode == 1 and not result.stdout and
+                    result.stderr.splitlines() == [b'mlfpkg: invalid runtime profile; expected compact-gc or omit profile'],
+                    f'wrong test profile diagnostic for {profile!r}: {result.stderr!r}')
+
     external = plans['multi'].parent
     preserved = output / 'previous-program'
     preserved.write_bytes(b'previous successful output')
@@ -571,7 +591,7 @@ def exercise(manager, compiler, output):
         check_case(identity, compile_case, compiler, plans[layout], layout, schedule, link)
     check_case('build-strategies/unified-dag-fused', check_unified_dag_fused, compiler, manager, output)
     check_case('build-strategies/offline-release-cache', check_offline_release, compiler, manager, plans, output)
-    check_case('build-strategies/rejected-inputs', check_rejections, compiler, plans, output)
+    check_case('build-strategies/rejected-inputs', check_rejections, compiler, manager, plans, output)
 
 
 def main():
