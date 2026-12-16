@@ -114,6 +114,21 @@ class DirectRuntime(unittest.TestCase):
             E.direct.compile_runtime(self.runner, self.receipt, 'compile', argv, timeout=180)
             self.runner.run.assert_called_with('compile', argv, timeout=180)
 
+    def test_o0_bypasses_the_active_session_before_any_lookup(self):
+        argv = [self.argv[0], '-O0', *self.argv[2:]]
+        missing = self.receipt.with_name('unused.json')
+        name = 'compile-runtime-O0'
+        with mock.patch.object(E.direct, 'verify_file', side_effect=AssertionError('service lookup')):
+            E.direct.compile_runtime(self.runner, missing, name, argv, timeout=180)
+        self.runner.run.assert_called_once_with(name, argv, timeout=180)
+        self.assertNotIn('runtime_objects', self.runner.receipt)
+        self.assertFalse((self.out / (name + '.build')).exists())
+        self.assertEqual(list(self.cache.iterdir()), [])
+        service = [self.tool, 'prepare-direct-runtime', self.tool.parent / 'emlf',
+                   self.driver, self.cache, self.out, '-O0']
+        progress = E.direct.RUNTIME_PROGRESS
+        self.assertEqual(E.direct.command_diagnostics(service, progress), ([], progress))
+
     def test_reject_missing_and_changed_producer(self):
         self.receipt.write_text('{}')
         with self.assertRaises(ValueError):

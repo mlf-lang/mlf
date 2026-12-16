@@ -2738,12 +2738,12 @@ prepareFixture args = do
     _ -> O.fatal "fixture preparation requires checked|native and one source file"
 
 -- The managed direct campaign owns a fresh Package.Build store. Only the
--- two plain runtime variants are eligible. The consumer still owns each
+-- plain O2 runtime variant is eligible. The consumer still owns each
 -- suite-local copy, link, probe, oracle, deadline and executable invocation.
 prepareDirectRuntime :: [String] -> IO ()
 prepareDirectRuntime args = case args of
   [producer, clang, cache, directory, level] -> do
-    O.require (S.elem eqString level ["-O0", "-O2"]) "invalid direct runtime optimization"
+    O.require (eqString level "-O2") "direct runtime service requires -O2"
     root <- canonicalPath "."
     let settings =
           B.info
@@ -2785,7 +2785,7 @@ prepareDirectRuntime args = case args of
     B.record builder "runtime_objects" evidence
     O.copy (artifact ++ "/object.o") (directory ++ "/runtime.o")
     TC.finish service
-  _ -> O.fatal "prepare-direct-runtime requires compiler, clang, cache, directory and -O0|-O2"
+  _ -> O.fatal "prepare-direct-runtime requires compiler, clang, cache, directory and -O2"
 
 main :: [String] -> IO ()
 main args = case args of
