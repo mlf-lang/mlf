@@ -139,6 +139,43 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
         self.assertEqual({row["purpose"] for row in receipt["checks"]}, {"library", "compiler", "integration"})
         self.assertEqual([row["id"] for row in receipt["checks"]], receipt["planned_checks"])
 
+    def test_focused_reuse_keeps_only_dependencies_at_the_same_level(self):
+        controls = run_suite.run_controls
+        for opt in ("O0", "O2"):
+            directory = controls.prepare_objects(self.root, opt)
+            directory.mkdir()
+            for name in ("Main.hi", "Main.o", "MapControls.hi", "MapControls.o"):
+                (directory / name).write_bytes(b"fixture")
+        reused = controls.prepare_objects(self.root, "O0")
+        self.assertEqual({f.name for f in reused.iterdir()}, {"MapControls.hi", "MapControls.o"})
+        self.assertTrue((self.root / "O2-objects/Main.o").is_file())
+        self.assertTrue((self.root / "O2-objects/Main.hi").is_file())
+
+    def test_focused_output_rejects_swapped_binaries_and_incomplete_runs(self):
+        controls = run_suite.run_controls
+        (self.root / "stderr").write_bytes(b"")
+        for claimed, _, _ in controls.CONTROLS:
+            for actual, output in controls.EXPECTED.items():
+                (self.root / "stdout").write_bytes(output)
+                self.assertEqual(controls.matches_output(claimed, self.root), claimed == actual)
+        (self.root / "stdout").write_bytes(controls.EXPECTED["containers"].splitlines(keepends=True)[0])
+        self.assertFalse(controls.matches_output("containers", self.root))
+        (self.root / "stdout").write_bytes(controls.EXPECTED["containers"])
+        (self.root / "stderr").write_bytes(b"unexpected error")
+        self.assertFalse(controls.matches_output("containers", self.root))
+
+    def test_module_workers_only_apply_to_focused_and_design(self):
+        for workers in (1, 2, 4):
+            options = [] if workers == 1 else ["--ghc-jobs", str(workers)]
+            args = run_suite.build_parser(False).parse_args([
+                "--producer", str(self.producer), "--output", str(self.output), *options])
+            for stage, *_ in run_suite.stage_definitions("standalone"):
+                argv = run_suite.stage_command(stage, args, self.output, self.root / "builtin")
+                if stage in {"focused", "design"}:
+                    self.assertEqual(argv[argv.index("--ghc-jobs") + 1], str(workers))
+                else:
+                    self.assertNotIn("--ghc-jobs", argv)
+
     def test_exact_file_case_schedules_builtin_prerequisite_first(self):
         stages = run_suite.stage_definitions("standalone")
         files_labels = dict((name, labels) for name, _, _, labels in stages)["files"]

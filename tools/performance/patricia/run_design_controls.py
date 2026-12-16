@@ -28,6 +28,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     listing = '--framework-list' in sys.argv[1:]
     p.add_argument('--framework-list', action='store_true')
+    p.add_argument('--ghc-jobs', type=int, choices=(1, 2, 4), default=1)
     p.add_argument('--reference-producer', type=Path, required=not listing)
     p.add_argument('--reference-source', type=Path, required=not listing)
     p.add_argument('--output', type=Path, required=not listing)
@@ -38,7 +39,8 @@ def main():
         print(inventory_json(PREFIX, planned))
         return
     out = a.output.resolve(); out.mkdir(parents=True, exist_ok=False)
-    record = dict(complete=False, performance_samples=0, checks=[], planned_checks=planned, stage='created')
+    record = dict(complete=False, performance_samples=0, checks=[], planned_checks=planned, stage='created',
+                  ghc_jobs=a.ghc_jobs)
     save = lambda: (out/'receipt.json').write_text(json.dumps(record, indent=2)+'\n')
     save()
     run_stage(record, save, 'preflight-and-qualification', lambda: qualify(a, out, record, save))
@@ -104,7 +106,7 @@ def qualify(a, out, record, save):
                     *['-i'+str(ROOT/x) for x in manifest['source_roots']]]
                 run=lambda name,argv:H.Runner(out,limits).run(argv,ROOT,out/name,timed=False)
                 stage(label+'-build')
-                run(label+'-build',[auth['ghc']['path'],'--make','-j1',*flags,*common,
+                run(label+'-build',[auth['ghc']['path'],'--make',f'-j{a.ghc_jobs}',*flags,*common,
                     '-odir',objects,'-hidir',objects,controls/'Main.hs',
                     a.reference_producer/'host.o',a.reference_producer/'supervisor.o','-o',binary])
                 stage(label+'-run')

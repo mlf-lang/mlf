@@ -567,9 +567,14 @@ function verifyGuarded(value) {
         assert.deepEqual(matches.map(call=>option(call.argv,'--suite')).sort(),['host','legacy','native']);
       }
       if (script==='tools/performance/patricia/run_suite.py') {
-        assert.equal(option(matches[0].argv,'--mode'),'standalone');
-        assert.equal(option(matches[0].argv,'--producer'),'.mlf-build/shared-ghc');
-        assert.equal(option(matches[0].argv,'--source'),process.cwd());
+        const argv=matches[0].argv;
+        const args=argv.slice(argv.indexOf(script)+1);
+        assert.equal(option(args,'--mode'),'standalone');
+        assert.equal(option(args,'--producer'),'.mlf-build/shared-ghc');
+        assert.equal(option(args,'--source'),process.cwd());
+        assert.equal(option(args,'--ghc-jobs'),'4');
+        assert.equal(option(args,'--output'),'.mlf-build/patricia-controls');
+        assert.equal(args.length,10,'Run the complete Patricia inventory without local selectors');
       }
       if (script==='tools/shared/test_artifact_binary.py') {
         for (const [flag,expected] of [['--source-root',process.cwd()],['--build-receipt','.mlf-build/shared-ghc/receipt.json'],
@@ -1163,6 +1168,12 @@ const cases=[
   ['mutation/duplicate-shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include[1].backend_shard=1)],
   ['mutation/nonblocking%20failures',()=>mutate(workflow,value=>native(value)['continue-on-error']=true)],
   ['mutation/skipped-campaign',()=>mutate(workflow,value=>findAdapter(value,'direct-candidate').if=false)],
+  ['mutation/partial-patricia',()=>{
+    const value=projected(workflow);
+    const step=command(value,'tools/performance/patricia/run_suite.py');
+    step.run=step.run.replace('--mode standalone','--mode standalone --purpose library');
+    assert.throws(()=>verifyGuarded(value),/complete Patricia inventory/);
+  }],
   ['mutation/swallowed-failure',()=>{
     const value=projected(workflow),needle='tools/shared/run_direct.py';
     const step=command(value,needle);
