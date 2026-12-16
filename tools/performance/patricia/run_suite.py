@@ -119,8 +119,6 @@ def stage_command(stage, args, out, builtin_prefix):
                 "--output", stage_out]
     if stage == "files":
         return [*python, str(HERE / "run_file_controls.py"),
-                "--reference-source", ref_source,
-                "--reference-producer", ref_producer,
                 "--producer", producer,
                 "--source", source,
                 "--builtin-prefix", str(builtin_prefix),
