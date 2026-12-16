@@ -441,7 +441,106 @@ def dependency_diagnostics(stderr):
     return rows, b''.join(diagnostics)
 
 
+# The full Linux campaign owns this directory. Stand-alone, instrumented
+# and focused checks keep the original, independent Clang invocation.
+RUNTIME_SESSION = 'MLF_DIRECT_RUNTIME_SESSION'
+RUNTIME_PROGRESS = b'Building test driver C object\n'
+
+
+def checked_runtime_evidence(path, cache, argv, result):
+    """Verify the service actually used the requested variant, not a test pass."""
+    report = json.loads(path.read_bytes())
+    [row] = report['runtime_objects']
+    [build] = report['builds']
+    key = row['key']
+    if (report.get('complete') is not True or report.get('cache_directory') != str(cache)
+            or type(build.get('cached')) is not bool or type(row.get('cached')) is not bool
+            or not re.fullmatch('[0-9a-f]{64}', key)
+            or build != {'kind': 'test driver C object', 'key': key, 'cached': row['cached']}
+            or row.get('kind') != build['kind'] or row['directory'] != str(cache / key)):
+        raise ValueError('invalid direct runtime service receipt')
+    # The manager announces each miss, never a hit. Check the raw captures
+    # even for supervised workers, which return only filtered diagnostics.
+    progress = b'' if row['cached'] else RUNTIME_PROGRESS
+    if result.get('stderr_sha256') != hashlib.sha256(progress).hexdigest():
+        raise ValueError('direct runtime cache decision differs from its diagnostic')
+    compiler, *flags = argv[:-4]
+    source = argv[-3]
+    stamp_path = cache / key / 'artifact.json'
+    verify_file({'path': str(stamp_path), 'sha256': row['artifact_sha256']})
+    stamp = json.loads(stamp_path.read_bytes())
+    inputs = stamp['inputs']
+    variant = inputs['native']['direct-runtime-v1']
+    headers = inputs['compiler_dependencies']
+    if (stamp.get('key') != key or inputs.get('source') != source or inputs.get('flags') != flags
+            or inputs.get('clang') != identified(compiler)
+            or len(headers) < 2 or headers.get(source) != sha(source)
+            or not variant.get('target') or not variant.get('version')
+            or variant['preprocessed_sha256'] != sha(path.parent / 'runtime.i')):
+        raise ValueError('direct runtime input identity mismatch')
+    for file, digest in headers.items():
+        if sha(file) != digest:
+            raise ValueError('direct runtime dependency changed: ' + file)
+    # B.capture normally logs successful stderr rather than forwarding it.
+    # The original direct suites reject successful Clang diagnostics as well.
+    commands = report['commands']
+    if any(cmd.get('exit_code') != 0 or Path(cmd['stderr']).read_bytes() for cmd in commands):
+        raise ValueError('unexpected direct runtime compiler failure or diagnostic')
+    probes = [[compiler, '-dumpmachine'], [compiler, '--version'],
+              [compiler, *flags, '-E', '-dD', source],
+              [compiler, *flags, '-M', '-MT', 'test-driver', source]]
+    if ([cmd['argv'] for cmd in commands[:4]] != probes
+            or Path(commands[0]['stdout']).read_text().strip() != variant['target']
+            or Path(commands[1]['stdout']).read_text() != variant['version']
+            or len(commands) != (4 if row['cached'] else 5)
+            or (not row['cached'] and commands[-1]['argv'][:-1] != argv[:-1])):
+        raise ValueError('direct runtime command differs from its cache decision')
+    filename = path.parent / 'runtime.o'
+    files = {'object.o': sha(filename)}
+    if row['files'] != files or stamp['files'] != files or sha(cache / key / 'object.o') != files['object.o']:
+        raise ValueError('direct runtime object changed')
+    return dict(key=key, cached=row['cached'], sha256=files['object.o'],
+                target=variant['target'], input_count=len(headers), report=identified(path))
+
+
+def compile_runtime(runner, producer, name, command, *, timeout):
+    argv = list(map(str, command))
+    raw = os.environ.get(RUNTIME_SESSION)
+    source = ROOT / 'runtime/mlf_runtime.c'
+    if (not raw or len(argv) != 8 or argv[1] not in ('-O0', '-O2')
+            or argv[2:-1] != ['-std=c11', '-I' + str(ROOT / 'runtime'), '-c', str(source), '-o']):
+        return runner.run(name, command, timeout=timeout)
+    root = runner.output.parent
+    cache = root / 'runtime-objects'
+    if (str(root) != raw or cache.resolve(strict=True) != cache or not cache.is_dir()
+            or Path(argv[-1]).parent != runner.output or os.path.lexists(argv[-1])):
+        raise ValueError('expected fresh, campaign-owned direct runtime output')
+    build = producer.parent
+    session = json.loads((root / 'receipt.json').read_bytes())['producer']
+    verify_file(session, producer)
+    work = runner.output / (name + '.build')
+    work.mkdir()
+    # All workers authenticated this producer (including compiler-tests)
+    # before reaching the runtime compilation, and recheck it at completion.
+    tool = build / 'bin/compiler-tests'
+    recorded = json.loads(producer.read_bytes())['outputs']['compiler-tests']
+    verify_file(recorded, tool)
+    runner.run(name, [tool, 'prepare-direct-runtime', build / 'bin/emlf', argv[0], cache, work, argv[1]],
+               expected=b'', timeout=timeout)
+    verify_file(recorded, tool)
+    verify_file(session, producer)
+    info = checked_runtime_evidence(work / 'build-report.json', cache, argv, runner.receipt['commands'][-1])
+    with (work / 'runtime.o').open('rb') as src, Path(argv[-1]).open('xb') as dest:
+        shutil.copyfileobj(src, dest)
+    if sha(argv[-1]) != info['sha256']:
+        raise ValueError('direct runtime copy changed')
+    runner.receipt.setdefault('runtime_objects', []).append(dict(name=name, argv=argv, **info))
+
+
 def command_diagnostics(argv, stderr):
+    if (len(argv) == 7 and Path(argv[0]).name == 'compiler-tests' and argv[1] == 'prepare-direct-runtime'
+            and argv[-1] in ('-O0', '-O2') and stderr == RUNTIME_PROGRESS):
+        return [], b''  # checked_runtime_evidence matches this one line to a real miss
     return dependency_diagnostics(stderr) if source_compiler_command(argv) else ([], stderr)
 
 
@@ -556,7 +655,7 @@ class CommandRunner:
             self.save()
 
 
-def main(*, runner_factory=CommandRunner, frontend_groups=None):
+def main(*, runner_factory=CommandRunner, frontend_groups=None, runtime_service=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, required=True)
     parser.add_argument('--build-receipt', type=Path)
@@ -580,6 +679,7 @@ def main(*, runner_factory=CommandRunner, frontend_groups=None):
         temporary.replace(output / 'receipt.json')
 
     save()
+    previous = os.environ.pop(RUNTIME_SESSION, None)
     try:
         if os.name != 'posix':
             raise ValueError('direct async fixture qualification requires a POSIX host')
@@ -622,6 +722,9 @@ def main(*, runner_factory=CommandRunner, frontend_groups=None):
                 continue
             runner.run('shared-frontend-' + name, [binaries / 'shared-frontend', option], expected=expected,
                        timeout=budgets[name])
+        if runtime_service and sys.platform == 'linux':
+            (output / 'runtime-objects').mkdir()
+            os.environ[RUNTIME_SESSION] = str(output)
         runner.run('ordered-map', [sys.executable, '-B', ROOT / 'tools/shared/test_ordered_map.py',
                    '--build-receipt', build_receipt, '--clang', args.clang,
                    '--output', output / 'ordered-map'], timeout=600)
@@ -651,6 +754,9 @@ def main(*, runner_factory=CommandRunner, frontend_groups=None):
         receipt['error'] = {'type': type(error).__name__, 'message': str(error)}
         raise
     finally:
+        os.environ.pop(RUNTIME_SESSION, None)
+        if previous is not None:
+            os.environ[RUNTIME_SESSION] = previous
         save()
 
 

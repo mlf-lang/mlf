@@ -2737,8 +2737,59 @@ prepareFixture args = do
       TC.finish service
     _ -> O.fatal "fixture preparation requires checked|native and one source file"
 
+-- The managed direct campaign owns a fresh Package.Build store. Only the
+-- two plain runtime variants are eligible. The consumer still owns each
+-- suite-local copy, link, probe, oracle, deadline and executable invocation.
+prepareDirectRuntime :: [String] -> IO ()
+prepareDirectRuntime args = case args of
+  [producer, clang, cache, directory, level] -> do
+    O.require (S.elem eqString level ["-O0", "-O2"]) "invalid direct runtime optimization"
+    root <- canonicalPath "."
+    let settings =
+          B.info
+            [ ("compiler", J.str producer),
+              ("clang", J.str clang),
+              ("cache-dir", J.str cache)
+            ]
+        source = root ++ "/runtime/mlf_runtime.c"
+        flags = [level, "-std=c11", "-I" ++ root ++ "/runtime"]
+        preprocessed = directory ++ "/runtime.i"
+    service <- TC.openWith root settings directory
+    let builder = TC.builder service
+        driver = B.clang builder
+    target <- B.capture builder root [driver, "-dumpmachine"] "" ""
+    version <- B.capture builder root [driver, "--version"] "" ""
+    -- Include the expanded translation unit *and* the macro definitions.
+    -- TC.cObject also hashes all inputs in Clang's -M dependency closure.
+    _ <- B.capture builder root (S.append (driver : flags) ["-E", "-dD", source]) "" preprocessed
+    unitHash <- fileDigest preprocessed
+    native <- TC.nativeIdentity service []
+    let identity =
+          J.set
+            "direct-runtime-v1"
+            ( B.info
+                [ ("target", J.str (O.trim target)),
+                  ("version", J.str version),
+                  ("preprocessed_sha256", J.str unitHash)
+                ]
+            )
+            native
+    artifact <-
+      TC.cObject
+        service
+        identity
+        source
+        (J.get "runtime" (B.tools builder))
+        flags
+    evidence <- TC.receipt service artifact
+    B.record builder "runtime_objects" evidence
+    O.copy (artifact ++ "/object.o") (directory ++ "/runtime.o")
+    TC.finish service
+  _ -> O.fatal "prepare-direct-runtime requires compiler, clang, cache, directory and -O0|-O2"
+
 main :: [String] -> IO ()
 main args = case args of
+  "prepare-direct-runtime" : rest -> prepareDirectRuntime rest
   "prepare-fixture" : rest -> prepareFixture rest
   _ -> campaignMain args
 
