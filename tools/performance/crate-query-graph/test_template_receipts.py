@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 import verify  # Establish the existing independent-oracle import path.
-from artifact_binary_reference import Invalid, tree_document, read_document
+from artifact_binary_reference import Invalid, tree_document, read_document, require
 from artifact_binary_typed import n, s, l, pack, value_node as fields, list_values as items, unpack
 from artifact_binary_open import open_bytes, open_document
 from finish_receipts import check_receipts, wrong_template_stamp, forge_template_generation
@@ -123,12 +123,12 @@ def column_generation(nodes, owner, config='fixture'):
         if kind == 'Input':
             category, members = unpack(identity)
             if category == 'EmptyScopeInventory': return n(435)
-            assert category == 'Prepared' and members == pack([owner])
+            require(category == 'Prepared' and members == pack([owner]), 'unexpected prepared descriptor')
             return n(416, integer(0))
         if kind == 'EmptyScope':
-            assert identity == ''
+            require(identity == '', 'expected empty identity')
             return n(436)
-        assert identity == pack([owner])
+        require(identity == pack([owner]), 'expected owner identity')
         return n({'Scope': 418, 'InferScc': 419, 'FinishScc': 431}[kind], integer(0))
     columns = [[], [], [], [], []]
     for row, (key, record) in enumerate(sorted(nodes.items())):
@@ -136,7 +136,7 @@ def column_generation(nodes, owner, config='fixture'):
         columns[2].append(integer(len(record['reads'])))
         columns[3].extend(descriptor(key) for key, _ in record['reads'])
         if record['payload'] is not None:
-            assert record['payload'] == record['sha']
+            require(record['payload'] == record['sha'], 'fixture payload does not match digest')
             columns[4].append(integer(row))
     return tree_document([n(412, s('MLF-CRATE-QUERY-GRAPH-3'), s(config),
         l(*map(s, declarations)), l(l(integer(declarations.index(owner)))), l(), l(),

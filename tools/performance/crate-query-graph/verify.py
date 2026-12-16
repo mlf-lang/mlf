@@ -118,15 +118,34 @@ def check_payload_recovery(report, original, payload):
             'payload recovery changed unrelated groups, contracts or reuse counts')
 
 
+OUTPUT_SUFFIXES = ('.mlfci', '.mlfco')
+
+
+def outputs(prefix):
+    return tuple(prefix.with_suffix(ext).read_bytes() for ext in OUTPUT_SUFFIXES)
+
+
+def check_outputs(expected, actual):
+    for ext in OUTPUT_SUFFIXES:
+        reference, path = expected.with_suffix(ext), actual.with_suffix(ext)
+        require(path.read_bytes() == reference.read_bytes(), f'{path} differs from {reference}')
+
+
+def check_query_keys(incremental, clean):
+    require([g['query_key'] for g in incremental['groups']] == [g['query_key'] for g in clean['groups']],
+            'incremental and clean query keys differ')
+
+
 def execute(binary, argv, *, env=None, success=True):
     variables = dict(os.environ, GHCRTS='', GHC_ENVIRONMENT='-', LANG='C.UTF-8', LC_ALL='C.UTF-8', TZ='UTC')
     variables.update(env or {})
     result = subprocess.run([str(binary), *map(str, argv)], env=variables,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
     if success:
-        assert result.returncode == 0 and not result.stderr, (argv, result.returncode, result.stderr.decode(errors='replace'))
+        if result.returncode != 0 or result.stderr:
+            raise Invalid(f'{argv}: exit {result.returncode}: {result.stderr.decode(errors="replace")}')
     else:
-        assert result.returncode != 0, ('expected failure', argv, result.stdout)
+        require(result.returncode != 0, f'expected failure: {argv}')
     return result
 
 HEADER = '-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\nmodule App where {\nimport MLF.Primitive;\n'
@@ -209,7 +228,7 @@ def main():
         if args.resume and name in record.get('recovery', []): continue
         folder = output / name
         if folder.exists():
-            assert args.resume
+            require(args.resume, f'{folder} already exists without --resume')
             previous = output / ('failed-' + name + '-' + str(len(list(output.glob('failed-' + name + '-*')))))
             folder.rename(previous)
             (previous / 'attempt-results.json').write_text(json.dumps(record,indent=2)+'\n')
@@ -229,7 +248,6 @@ def main():
             prefix.with_suffix('.stdout').write_bytes(result.stdout)
             prefix.with_suffix('.stderr').write_bytes(result.stderr)
             return prefix
-        def outputs(prefix): return tuple(prefix.with_suffix(ext).read_bytes() for ext in ('.mlfci', '.mlfco'))
         for version, body in enumerate(versions):
             source.write_text(source_text(body))
             inc = compile(f'{version}-incremental')
@@ -247,11 +265,12 @@ def main():
                 previous_templates.append(dict(version=version, raw_sha256=template_hashes[0],
                                                groups=receipts['template_groups']))
             if name == 'scope-order' and version == 1:
-                assert receipts['rewritten'] > 0, 'expected a final evidence adapter'
+                require(receipts['rewritten'] > 0, 'expected a final evidence adapter')
             if name == 'recursive-dictionary':
                 idx = cache_directory(cache) / 'generations' / (current + '.mlfqg')
                 configuration = text(Generation(idx.read_bytes()).config)
-                assert unpack(configuration)[-1] == 'source', 'pure dictionary recursion should retain the source plan'
+                require(unpack(configuration)[-1] == 'source',
+                        'pure dictionary recursion should retain the source plan')
             before = {str(p.relative_to(cache)): (sha(p.read_bytes()), p.stat().st_mtime_ns)
                       for p in cache.rglob('*') if p.is_file() and p.name != '.lock'}
             warm = compile(f'{version}-warm')
@@ -259,10 +278,10 @@ def main():
             expected_warm = dict(report, inferred_groups=0, reused_groups=len(report['groups']),
                                  groups=[dict(g, cached=True) for g in report['groups']])
             require(warm_report == expected_warm, f'{name}/{version}: expected full warm reuse')
-            assert outputs(inc) == outputs(warm), (name, version, 'warm output')
+            check_outputs(inc, warm)
             after = {str(p.relative_to(cache)): (sha(p.read_bytes()), p.stat().st_mtime_ns)
                      for p in cache.rglob('*') if p.is_file() and p.name != '.lock'}
-            assert before == after, (name, version, 'unchanged generation was rewritten')
+            require(before == after, f'{name}/{version}: unchanged generation was rewritten')
             ich = ['-Zincremental-verify-ich']
             if version == 0:
                 strict = compile(f'{version}-ich', options=ich)
@@ -271,25 +290,26 @@ def main():
             strict_report = json.loads(strict.with_suffix('.queries').read_text())
             require(strict_report == expected_warm, f'{name}/{version}: ICH changed warm reuse')
             audit = compile(f'{version}-audit', env={'MLF_QUERY_SEMANTIC_AUDIT': '1'})
-            assert outputs(inc) == outputs(strict) == outputs(audit)
-            assert json.loads(audit.with_suffix('.queries').read_text())['inferred_groups'] == 0
+            check_outputs(inc, strict)
+            check_outputs(inc, audit)
+            require(json.loads(audit.with_suffix('.queries').read_text())['inferred_groups'] == 0,
+                    f'{audit}: semantic audit missed cached groups')
             cache.rename(folder / f'{version}-retained-cache')
             clean = compile(f'{version}-clean')
-            assert outputs(inc) == outputs(clean), (name, version, 'clean output')
+            check_outputs(inc, clean)
             clean_report = json.loads(clean.with_suffix('.queries').read_text())
-            assert clean_report['reused_groups'] == 0
-            for left, right in zip(report['groups'], clean_report['groups']):
-                assert left['query_key'] == right['query_key'], (name, version, 'raw result differs')
+            require(clean_report['reused_groups'] == 0, f'{clean}: clean build reused cached groups')
+            check_query_keys(report, clean_report)
             # No query cache can be consulted by a formal-object load/link.
             cache.rename(folder / f'{version}-clean-cache')
             linked = execute(binary, ['--link-crate', inc.with_suffix('.mlfci')])
-            assert linked.stdout, 'empty linked program'
+            require(linked.stdout, 'empty linked program')
             audited_link = execute(binary, ['--link-crate', inc.with_suffix('.mlfci')], env={'MLF_QUERY_SEMANTIC_AUDIT': '1'})
-            assert linked.stdout == audited_link.stdout
+            require(linked.stdout == audited_link.stdout, f'{inc}: semantic audit changed linked output')
             if receipts['template_groups']:
                 forged_pair = wrong_template_stamp(outputs(inc), receipts['template_groups'][0])
                 invalid = folder / f'{version}-wrong-template-stamp'
-                for extension, payload in zip(('.mlfci', '.mlfco'), forged_pair):
+                for extension, payload in zip(OUTPUT_SUFFIXES, forged_pair):
                     invalid.with_suffix(extension).write_bytes(payload)
                 for label, env in [('normal', {}), ('audit', {'MLF_QUERY_SEMANTIC_AUDIT': '1'})]:
                     rejected = execute(binary, ['--link-crate', invalid.with_suffix('.mlfci')], env=env, success=False)
@@ -317,9 +337,9 @@ def main():
             row = dict(case=name, version=version, inferred=report['inferred_groups'], reused=report['reused_groups'],
                        nodes=len(nodes), kinds=sorted({unpack(k)[0] for k in nodes}), generation=current,
                        artifact_sha256=[sha(x) for x in outputs(inc)])
-            record['cases'].append(row); save(); print('PASS', name, version, row['inferred'], row['reused'], flush=True)
             if name == 'body' and version == 1:
-                assert report['inferred_groups'] == 1, 'body edit should reuse same-contract callers'
+                require(report['inferred_groups'] == 1, 'body edit should reuse same-contract callers')
+            record['cases'].append(row); save(); print('PASS', name, version, row['inferred'], row['reused'], flush=True)
         # A corrupt/missing result is repaired; final output remains exact.
         # Multiple owners can share one content address. The first miss queues
         # checked bytes in the current session, so later owners can reuse them
@@ -354,32 +374,36 @@ def main():
         pointer = cache_directory(cache) / 'CURRENT'; old = pointer.read_bytes()
         source.write_text(source_text(versions[-1] + '\ninvalid = missingDefinition\n'))
         compile('source-failure', success=False)
-        assert pointer.read_bytes() == old
+        require(pointer.read_bytes() == old, 'source failure advanced CURRENT')
         # Enough distinct new results to cross the bounded rename batch. A
         # partly moved publication must leave the old graph fully readable.
         added = ''.join(f'\nnewValue{i} x = addInt x {i}\n' for i in range(96)) if name == 'body' else '\nnewValue x = x\n'
         source.write_text(source_text(versions[-1] + added))
         (folder / 'output-failure.mlfco').mkdir()
         compile('output-failure', success=False)
-        assert 'directory' in (folder / 'output-failure.stderr').read_text(), 'failure did not reach formal output'
-        assert pointer.read_bytes() == old
+        require('directory' in (folder / 'output-failure.stderr').read_text(),
+                'failure did not reach formal output')
+        require(pointer.read_bytes() == old, 'output failure advanced CURRENT')
         staged_before_move = None
         for point in ('before-results', 'after-result-staging', 'after-result-batch', 'before-index', 'before-current'):
             compile('failed-' + point, env={'MLF_QUERY_FAILPOINT': point}, success=False)
-            assert 'query publication interrupted' in (folder / ('failed-' + point + '.stderr')).read_text(), 'failure did not reach publication'
-            assert pointer.read_bytes() == old
+            require('query publication interrupted' in (folder / ('failed-' + point + '.stderr')).read_text(),
+                    'failure did not reach publication')
+            require(pointer.read_bytes() == old, f'{point}: interrupted publication advanced CURRENT')
             graph(cache)
             staged = set((cache_directory(cache) / 'staging').glob('*.mlfqr'))
             if point == 'after-result-staging':
-                assert staged, 'failpoint did not reach staged results'
+                require(staged, 'failpoint did not reach staged results')
                 staged_before_move = staged
             if point == 'after-result-batch' and name == 'body':
-                assert staged < staged_before_move and staged, 'expected a partially moved multi-batch publication'
+                require(staged < staged_before_move and staged,
+                        'expected a partially moved multi-batch publication')
                 record['partial_batch_preserves_previous_generation'] = True
         source.write_text(source_text(versions[-1]))
         resumed = compile('resumed')
-        assert json.loads(resumed.with_suffix('.queries').read_text())['inferred_groups'] == 0
-        assert outputs(resumed) == outputs(inc)
+        require(json.loads(resumed.with_suffix('.queries').read_text())['inferred_groups'] == 0,
+                f'{resumed}: lost reuse after publication failure')
+        check_outputs(inc, resumed)
         objectfile = resumed.with_suffix('.mlfco'); saved = objectfile.read_bytes()
         objectfile.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
         execute(binary, ['--link-crate', resumed.with_suffix('.mlfci')], success=False)
@@ -399,8 +423,9 @@ def main():
         (index.parent / (bad_hash + '.mlfqg')).write_bytes(bad_bytes)
         pointer.write_bytes(tree_document([('text',bad_hash)],schema=6))
         rebuilt = compile('dangling-generation')
-        assert json.loads(rebuilt.with_suffix('.queries').read_text())['reused_groups'] == 0
-        assert outputs(rebuilt) == outputs(inc)
+        require(json.loads(rebuilt.with_suffix('.queries').read_text())['reused_groups'] == 0,
+                f'{rebuilt}: reused groups from a dangling generation')
+        check_outputs(inc, rebuilt)
         graph(cache)
         if name == 'body':
             # A valid old-format generation and its pointer must still miss.
@@ -413,13 +438,16 @@ def main():
             pointer.write_bytes(tree_document([s(old_hash)], schema=6))
             replacement = compile('old-index-rebuild')
             old_report = json.loads(replacement.with_suffix('.queries').read_text())
-            assert old_report['reused_groups'] == 0 and old_report['inferred_groups'] == len(old_report['groups'])
-            assert outputs(replacement) == outputs(inc) and graph(cache)[0] != old_hash
-            assert old_index.read_bytes() == old_generation
+            require(old_report['reused_groups'] == 0 and old_report['inferred_groups'] == len(old_report['groups']),
+                    'old-format generation must miss every group')
+            check_outputs(inc, replacement)
+            require(graph(cache)[0] != old_hash, 'old-format generation remained active')
+            require(old_index.read_bytes() == old_generation, 'old-format generation was overwritten')
             warm = compile('old-index-rebuilt-warm')
             warm_report = json.loads(warm.with_suffix('.queries').read_text())
-            assert warm_report['inferred_groups'] == 0 and warm_report['reused_groups'] == len(warm_report['groups'])
-            assert outputs(warm) == outputs(replacement)
+            require(warm_report['inferred_groups'] == 0 and warm_report['reused_groups'] == len(warm_report['groups']),
+                    'rebuilt generation did not give full warm reuse')
+            check_outputs(replacement, warm)
             record['old_index_rejected_rebuilt_and_reused'] = True
 
             # Deliberately forge a *trusted* receipt with a valid byte SHA and
@@ -440,7 +468,7 @@ def main():
                 changed = [False]
                 forged = replace_literal(read(path, 6), changed)
                 if changed[0]: break
-            assert changed[0]
+            require(changed[0], 'no literal found for semantic audit fixture')
             raw = tree_document([forged],schema=6); forged_hash = sha(raw)
             (path.parent/(forged_hash+'.mlfqr')).write_bytes(raw)
             encoded = repin_generation(wire, key, forged_hash)
@@ -452,11 +480,13 @@ def main():
             pointer.write_bytes(tree_document([('text',forged_generation)],schema=6))
             graph(cache)
             trusted = compile('trusted-receipt', options=['-Zincremental-verify-ich'])
-            assert json.loads(trusted.with_suffix('.queries').read_text())['inferred_groups'] == 0
+            require(json.loads(trusted.with_suffix('.queries').read_text())['inferred_groups'] == 0,
+                    'ordinary build did not reuse the repinned result')
             execute(binary, ['--link-crate',trusted.with_suffix('.mlfci')], success=False)
             audited = compile('semantic-audit-repair', env={'MLF_QUERY_SEMANTIC_AUDIT':'1'})
-            assert json.loads(audited.with_suffix('.queries').read_text())['inferred_groups'] == 1
-            assert outputs(audited) == outputs(inc)
+            require(json.loads(audited.with_suffix('.queries').read_text())['inferred_groups'] == 1,
+                    'semantic audit should re-infer exactly one group')
+            check_outputs(inc, audited)
             record['receipt_ich_semantic_audit_separated'] = True
         # Shared small results are reconstructed from current checked metadata;
         # stable evidence can be recomputed without invalidating raw inference.
@@ -467,8 +497,9 @@ def main():
             if not matches: continue
             (cache_directory(cache) / 'results' / (matches[0] + '.mlfqr')).unlink()
             repaired = compile('repair-shared-' + kind)
-            assert outputs(repaired) == outputs(inc)
-            assert json.loads(repaired.with_suffix('.queries').read_text())['inferred_groups'] == 0
+            check_outputs(inc, repaired)
+            require(json.loads(repaired.with_suffix('.queries').read_text())['inferred_groups'] == 0,
+                    f'{repaired}: unexpected inference during repair')
             graph(cache); damaged_kinds.append(kind)
         record.setdefault('shared_repair', {})[name] = damaged_kinds
         if name == 'finish-receipts':
@@ -476,17 +507,20 @@ def main():
             require(sum(unpack(k)[0] == 'FinishScc' for k in nodes) >= 2,
                     'multi-member fixture must retain two finish receipts')
             target = next(n for k,n in nodes.items() if unpack(k)[0] == 'FinishScc')
-            assert target['payload'] is None, 'rebuilt finish receipt must not require a result file'
+            require(target['payload'] is None, 'rebuilt finish receipt must not require a result file')
             modes = ('swapped', 'stale', 'reordered', 'payload-row-range', 'finish-as-raw', 'previous-format')
             for mode in modes:
                 forged = forge_generation(cache, generation, mode)
                 if mode != 'payload-row-range':
-                    assert graph(cache)[0] == forged  # Valid checksums and dependency closure.
+                    require(graph(cache)[0] == forged,
+                            f'{mode}: invalid forged generation or dependency closure')
                 repaired = compile('repair-finish-' + mode)
-                assert graph(cache)[0] == generation and outputs(repaired) == outputs(inc)
+                require(graph(cache)[0] == generation, f'{mode}: did not restore finish generation')
+                check_outputs(inc, repaired)
                 report = json.loads(repaired.with_suffix('.queries').read_text())
                 expected = len(report['groups']) if mode in ('payload-row-range', 'previous-format') else int(mode == 'finish-as-raw')
-                assert report['inferred_groups'] == expected
+                require(report['inferred_groups'] == expected,
+                        f'{mode}: expected {expected} inferred groups after repair')
             record['finish_receipt_recovery'] = ['reconstructed', *modes]
         if name == 'body':
             generation, nodes = graph(cache)
@@ -503,8 +537,10 @@ def main():
             with ThreadPoolExecutor(max_workers=2) as pool:
                 writes = list(pool.map(compile, ['writer-a', 'writer-b']))
             reports = [json.loads(p.with_suffix('.queries').read_text()) for p in writes]
-            assert sorted((r['inferred_groups'],r['reused_groups']) for r in reports) == [(0,3),(3,0)]
-            assert all(outputs(p) == outputs(inc) for p in writes)
+            counts = sorted((r['inferred_groups'], r['reused_groups']) for r in reports)
+            require(counts == [(0, 3), (3, 0)], 'expected one cold writer and one warm writer')
+            for writer in writes:
+                check_outputs(inc, writer)
             graph(cache); record['serialized_writers'] = True
         record.setdefault('recovery', []).append(name); save()
     require(set(selected).issubset(record['recovery']), 'selected control did not finish')

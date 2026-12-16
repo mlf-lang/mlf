@@ -281,12 +281,13 @@ def forge_generation(cache, current, mode):
     rows = [value_node(row, 410, 4) for row in wire.rows]
     finishes = [(key, h, payload) for key, h, _, payload in rows if unpack(text(key))[0] == "FinishScc"]
     (key, original, _), (_, donor, donor_payload) = finishes[:2]
-    assert original != donor
+    require(original != donor, 'finish fixture requires distinct receipts')
     if mode == "finish-as-raw":
         key = next(k for k, _, _, _ in rows if unpack(text(k))[0] == "InferScc")
     if mode == "previous-format":
         fields = unpack(text(config))
-        assert fields[3] == "open-fragment-checker-1/finish-receipt-1"
+        require(fields[3] == "open-fragment-checker-1/finish-receipt-1",
+                'unexpected checker version for finish fixture')
         fields[3] = "open-fragment-checker-1"
         config = ("text", packed(fields))
     if mode == "stale":
@@ -321,7 +322,7 @@ def forge_generation(cache, current, mode):
                         ("int", len(list_values(columns[6]))))
         raw = tree_document([n(412, *columns)], 6)
     digest = sha(raw)
-    assert digest != current
+    require(digest != current, 'finish fixture did not change the generation')
     (directory / "generations" / (digest + ".mlfqg")).write_bytes(raw)
     (directory / "CURRENT").write_bytes(tree_document([("text", digest)], schema=6))
     return digest
