@@ -3,8 +3,10 @@
 from pathlib import Path
 import copy
 import re
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from test_template_receipts import TemplateReceiptTests
 from test_finish_receipts_latest import LatestReceiptTests
@@ -22,6 +24,45 @@ def integer(value):
 
 
 class VerifierTests(unittest.TestCase):
+    def test_output_comparison_rejects_one_bit_change_in_either_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            inc, warm = Path(folder) / 'incremental', Path(folder) / 'warm'
+            for prefix in (inc, warm):
+                prefix.with_suffix('.mlfci').write_bytes(b'interface')
+                prefix.with_suffix('.mlfco').write_bytes(b'object')
+            v.check_outputs(inc, warm)
+            for ext in ('.mlfci', '.mlfco'):
+                path = warm.with_suffix(ext)
+                original = path.read_bytes()
+                path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                with self.assertRaisesRegex(Invalid, re.escape(path.name)):
+                    v.check_outputs(inc, warm)
+                path.write_bytes(original)
+
+    def test_clean_query_keys_must_match_in_order_and_count(self):
+        def report(*keys):
+            return dict(groups=[dict(query_key=key) for key in keys])
+
+        inc = report(H1, H2)
+        v.check_query_keys(inc, report(H1, H2))
+        for clean in (report(H1), report(H1, H2, H3), report(H2, H1), report(H1, H3)):
+            with self.assertRaisesRegex(Invalid, 'query keys differ'):
+                v.check_query_keys(inc, clean)
+
+    def test_execute_checks_status_and_unexpected_stderr(self):
+        with mock.patch.object(v.subprocess, 'run') as run:
+            run.return_value = subprocess.CompletedProcess(['compiler'], 0, b'ok', b'')
+            v.execute('compiler', [])
+            with self.assertRaisesRegex(Invalid, 'expected failure'):
+                v.execute('compiler', [], success=False)
+            run.return_value = subprocess.CompletedProcess(['compiler'], 0, b'ok', b'unexpected')
+            with self.assertRaisesRegex(Invalid, 'unexpected'):
+                v.execute('compiler', [])
+            run.return_value = subprocess.CompletedProcess(['compiler'], 1, b'', b'')
+            with self.assertRaisesRegex(Invalid, 'exit 1'):
+                v.execute('compiler', [])
+            v.execute('compiler', [], success=False)
+
     def test_payload_recovery_checks_owners_contracts_and_counts(self):
         groups = [dict(id=name, members=[name], cached=False, query_key=payload,
                        semantic_fingerprint=name + '-contract')

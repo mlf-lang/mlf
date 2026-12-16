@@ -41,6 +41,11 @@ class GateControls(unittest.TestCase):
         path.write_text(json.dumps(self.gate))
         return b.authenticate_gate(path, b.sha(path), 'producer')
 
+    def expect_rejection(self, reason):
+        with self.assertRaises(ValueError) as caught:
+            self.check()
+        self.assertEqual(str(caught.exception), reason)
+
     def test_four_only(self):
         self.check()
 
@@ -56,35 +61,35 @@ class GateControls(unittest.TestCase):
 
     def test_missing_required(self):
         del self.gate['results']['mlf-frontend/0.3.0/library']
-        with self.assertRaises(Exception): self.check()
+        self.expect_rejection('incomplete foundational gate')
 
     def test_wrong_producer(self):
         self.gate['producer_receipt_sha256'] = 'old-producer'
-        with self.assertRaises(Exception): self.check()
+        self.expect_rejection('foundational gate is not passed for this producer')
 
     def test_failed_extra_command(self):
         self.add_crate('inference')
         self.gate['commands'][-1]['status'] = 'failed'
-        with self.assertRaises(Exception): self.check()
+        self.expect_rejection('failed foundational command')
 
     def test_failed_or_running_parent(self):
         for status in ['failed', 'running']:
             self.gate['status'] = status
-            with self.assertRaises(Exception): self.check()
+            self.expect_rejection('foundational gate is not passed for this producer')
 
     def test_extra_command_not_complete(self):
         self.add_crate('inference')
         self.gate['commands'][-1]['resource']['complete'] = False
-        with self.assertRaises(Exception): self.check()
+        self.expect_rejection('failed foundational command')
 
     def test_duplicate_command(self):
         self.gate['commands'][-1] = self.gate['commands'][0]
-        with self.assertRaises(Exception): self.check()
+        self.expect_rejection('gate commands do not match crate results')
 
     def test_reused_extra_row(self):
         self.add_crate('inference')
         self.gate['results']['mlf-inference/0.3.0/library']['reused_groups'] = 1
-        with self.assertRaises(Exception): self.check()
+        self.expect_rejection('foundational gate is not cold')
 
     def test_extra_evidence_drift(self):
         self.add_crate('inference')
@@ -92,7 +97,7 @@ class GateControls(unittest.TestCase):
         extra.write_text('original')
         self.gate['artifacts'][str(extra)] = b.sha(extra)
         extra.write_text('modified')
-        with self.assertRaises(Exception): self.check()
+        self.expect_rejection(f'hash mismatch: {extra}')
 
 
 class StageControls(unittest.TestCase):
