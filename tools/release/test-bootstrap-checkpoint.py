@@ -1,15 +1,19 @@
 """Test checkpoint transport using small, local control inputs, without releasing a candidate."""
+from copy import deepcopy
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import runpy
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -529,6 +533,147 @@ class InstallCpuPreflightTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertTrue((prefix / 'bin/emlf').is_file())
+
+
+class ManagerEvidenceTests(unittest.TestCase):
+    """Exercise the bridge verifier separately from checkpoint ZIP transport."""
+
+    def setUp(self):
+        self.verify = runpy.run_path(str(ROOT / 'tools/release/verify-bootstrap-bridge.py'))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve()
+        self.source = self.repo / 'producer'
+        self.entry = 'package/MLF/Entry/Mlfpkg.hs'
+        manifest = save(self.repo / 'mlf-package.json', {'executables': {'mlfpkg': {'main': self.entry}}})
+        manager = write(self.repo / self.entry, 'manager')
+        root = {'path': '.', 'name': 'mlf-compiler', 'manifest': identify(manifest)['sha256'],
+                'sources': {self.entry: identify(manager)['sha256']}}
+        header = write(self.repo / 'runtime/mlf_runtime.h', 'runtime header')
+        runtime = write(self.repo / 'runtime/mlf_runtime.c', 'runtime source')
+        self.pkg = write(self.repo / 'bin/pkg-config', 'producer pkg-config')
+        self.include = self.repo / 'GMP prefix/include'
+        self.libs = self.repo / 'GMP prefix/lib'
+        self.gmp = write(self.include / 'gmp.h', 'GMP')
+        self.gmpxx = write(self.include / 'gmpxx.h', 'GMP C++')
+        self.library = write(self.libs / 'libgmp.dylib', 'dynamic')
+        self.other = write(self.libs / 'libgmp.a', 'static')
+        self.flags = ['-I' + str(self.include), '-L' + str(self.libs), '-lgmp']
+        env = {k: '' for k in ['CPATH', 'SDKROOT', 'C_INCLUDE_PATH', 'LIBRARY_PATH', 'MACOSX_DEPLOYMENT_TARGET']}
+        self.tc = {
+            'implementation-identity': self.verify['NATIVE'], 'system': 'Darwin', 'machine': 'arm64',
+            'native_environment': env, 'pkg-config': identify(self.pkg),
+            'runtime-path': str(self.source / 'runtime/mlf_runtime.c'),
+            'runtime': {str(self.source / 'runtime' / p.name): identify(p)['sha256'] for p in (runtime, header)},
+            'gmp': {'flags': list(self.flags),
+                    'headers': {str(h): identify(h)['sha256'] for h in (self.gmp, self.gmpxx)},
+                    'libraries': {str(self.library): identify(self.library)['sha256']}},
+        }
+        self.report = {
+            'format': 1, 'implementation': 'MLF', 'complete': True, 'tests': [],
+            'packages': {'format': 1, 'packages': [root]}, 'toolchain': self.tc,
+            'build_strategies': [{'target': 'mlfpkg'}], 'pending-publications': [{'name': 'mlfpkg'}],
+        }
+        self.seed = deepcopy(self.report)
+        self.seed['toolchain']['implementation-identity'] = self.verify['GHC']
+        self.seed['build_strategies'].append({'target': 'emlf'})
+        self.seed['pending-publications'].append({'name': 'emlf'})
+        for patcher in (mock.patch.dict(os.environ, env), mock.patch.object(shutil, 'which', return_value=str(self.pkg))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def check(self):
+        with mock.patch.object(subprocess, 'check_output', return_value=shlex.join(self.flags)) as query:
+            self.verify['check_native_inputs'](self.report, self.seed, self.source, self.repo)
+            query.assert_called_once_with([str(self.pkg), '--cflags', '--libs', 'gmp'], text=True, timeout=30)
+
+    def test_build_only_manager_and_recorded_test_inputs(self):
+        self.check()
+        extra = write(self.repo / 'include/native-test.h', 'extra dependency')
+        self.report['native_inputs'] = [{'headers': {str(extra): identify(extra)['sha256']}, 'libraries': {}}]
+        self.check()
+        extra.write_text('tampered')
+        with self.assertRaisesRegex(ValueError, 'native dependency changed'):
+            self.check()
+
+    def test_no_missing_inventory_escape_for_wrong_producer_or_target(self):
+        for changed in ({'tests': [{'id': 'active'}]}, {'complete': False}, {'format': True},
+                        {'build_strategies': [{'target': 'emlf'}]},
+                        {'pending-publications': [{'name': 'mlfpkg'}, {'name': 'emlf'}]}):
+            with self.subTest(changed=changed), mock.patch.dict(self.report, changed), self.assertRaises(ValueError):
+                self.check()
+        with mock.patch.dict(self.tc, {'implementation-identity': self.verify['GHC']}), self.assertRaises(ValueError):
+            self.check()
+        del self.report['tests']
+        with self.assertRaises(KeyError):
+            self.check()
+
+    def test_wrong_source_even_when_reports_agree(self):
+        for path in (self.repo / 'mlf-package.json', self.repo / self.entry):
+            actual = path.read_bytes()
+            path.write_bytes(actual + b' ')
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'wrong manager source'):
+                self.check()
+            path.write_bytes(actual)
+
+    def test_present_invalid_inputs_are_not_absence(self):
+        for bad in (None, {}, [], ['wrong'], [{}], [{'libraries': {}, 'headers': []}],
+                    [{'libraries': {}, 'headers': {}}]):
+            with self.subTest(value=bad), mock.patch.dict(self.report, {'native_inputs': bad}), self.assertRaises(ValueError):
+                self.check()
+
+    def test_bad_system_inputs_even_when_reports_agree(self):
+        for bad in ('runtime', 'native_environment', 'gmp-headers', 'gmp-libraries', 'pkg-config'):
+            with self.subTest(bad=bad), mock.patch.dict(self.tc, deepcopy(self.tc)):
+                if bad == 'runtime':
+                    self.tc['runtime'].pop(str(self.source / 'runtime/mlf_runtime.h'))
+                elif bad == 'native_environment':
+                    del self.tc['native_environment']['CPATH']
+                elif bad == 'gmp-headers':
+                    del self.tc['gmp']['headers'][str(self.gmpxx)]
+                elif bad == 'gmp-libraries':
+                    self.tc['gmp']['libraries'] = {str(self.other): identify(self.other)['sha256']}
+                else:
+                    self.tc['pkg-config'] = identify(write(self.repo / 'elsewhere/pkg-config', self.pkg.read_text()))
+                with mock.patch.dict(self.seed['toolchain'], deepcopy({
+                        k: v for k, v in self.tc.items() if k != 'implementation-identity'})):
+                    with self.assertRaises(ValueError):
+                        self.check()
+
+    def test_wrong_same_named_files_and_changed_bytes(self):
+        other = write(self.repo / 'other/include/gmp.h', self.gmp.read_text())
+        with mock.patch.object(self, 'flags', ['-I' + str(other.parent)] + self.flags[1:]), self.assertRaises(ValueError):
+            self.check()
+        for path in (self.pkg, self.repo / 'runtime/mlf_runtime.c', self.gmp, self.library):
+            actual = path.read_bytes()
+            path.write_bytes(actual + b'!')
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.check()
+            path.write_bytes(actual)
+
+    def test_manager_report_must_use_the_pinned_seed_compiler(self):
+        seed = identify(write(self.repo / 'seed/bin/emlf', 'actual compiler'))
+        other = identify(write(self.repo / 'elsewhere/emlf', 'actual compiler'))
+        output = identify(write(self.repo / 'bin/mlfpkg', 'manager'))
+        build = self.repo / 'manager-bootstrap'
+        key = '1' * 64
+        cache = build / 'cache'
+        self.tc['compiler'] = seed
+        self.report.update({
+            'cache_directory': str(cache), 'scheduler': [{'helper': 'runner', 'invocation_id': 1}],
+            'scheduler_results': [{'invocation_id': 1, 'complete': True, 'exit_code': 0}],
+            'builds': [{'kind': 'executable mlf-compiler:mlfpkg', 'key': key}],
+            'pending-publications': [{'name': 'mlfpkg', 'key': key, 'artifact': str(cache / key),
+                                      'binary': str(cache / key / 'program'), 'files': {'program': output['sha256']}}],
+        })
+        def verify():
+            save(build / 'build-report.json', self.report)
+            return self.verify['check_report'](build, build, {'outputs': {'mlfpkg': output}, 'input_runner': 'runner'},
+                                               {'compiler': seed}, False)
+        self.assertEqual(verify(), self.report)
+        for changed in (other, {**seed, 'sha256': '0' * 64}):
+            with mock.patch.dict(self.tc, {'compiler': changed}), self.assertRaisesRegex(ValueError, 'incorrect build report'):
+                verify()
 
 
 if __name__ == '__main__':
