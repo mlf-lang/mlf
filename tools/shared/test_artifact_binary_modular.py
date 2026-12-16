@@ -512,10 +512,18 @@ class ModularControls(unittest.TestCase):
 
     def test_complete_control_inventory(self):
         self.assertEqual(len(M.CONTROL_COMMANDS), 139)
-        self.assertEqual(len(M.CONTROL_REJECTIONS), 13)
+        self.assertEqual(len(M.CONTROL_REJECTIONS), 15)
         self.assertIn('shared-native-public-pair-closed', M.CONTROL_COMMANDS)
         self.assertIn('formal-corrupt-4', M.CONTROL_COMMANDS)
         self.assertEqual(len(M.require_control_commands(self.complete_commands())), 139)
+
+    def test_retired_transports_require_negative_process_status(self):
+        for name in ('distribution-retired-text-envelope', 'distribution-retired-envelope-current-payload'):
+            with self.subTest(name=name):
+                row = {'name': name, 'state': 'passed', 'exit_code': 1}
+                self.assertEqual(M.require_control_commands([row], name), [name])
+                with self.assertRaisesRegex(ValueError, 'fixed exit-status oracle'):
+                    M.require_control_commands([dict(row, exit_code=0)], name)
 
     def test_controls_reject_omitted_materialization(self):
         rows = [row for row in self.complete_commands() if row['name'] != 'release-materialize-warm']
