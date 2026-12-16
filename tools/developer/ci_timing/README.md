@@ -83,6 +83,8 @@ selection separate. Different run IDs with the same grouping fields can be
 combined. Repeated `(run ID, attempt)` inputs are rejected, even if their
 contents differ: passing a capture twice must not bias the statistics. Reruns
 remain separate from first attempts and retain their null first-attempt span.
+For [incremental rerun work](retry.md), distinguish copied job intervals from
+newly executed jobs before adding runner-seconds across attempts.
 
 For an explicitly descriptive trend across revisions:
 
