@@ -286,6 +286,100 @@ def _verify_split_tools(report: dict[str, Any], setup: dict[str, Any]) -> None:
              'Split cold build lacks the final Clang -O2 link')
 
 
+def derive_split_projection(bench, frozen_root: Path, projection: Path, expected: dict) -> dict:
+    """Change one field on a verified benchmark copy, never on frozen source."""
+    root = projection / 'mlf-package.json'
+    source = frozen_root / root.name
+    _require(not projection.resolve().is_relative_to(frozen_root.resolve())
+             and not root.is_symlink() and root.stat().st_nlink == 1 and not root.samefile(source),
+             'Split projection must be a private benchmark copy')
+    original = bench.sha256_file(root)
+    data = bench.load_json_unique(root)
+    data['executables']['emlf']['profile'] = 'compact-gc'
+    encoded = (json.dumps(data, indent=2) + '\n').encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    # Pin both sides of the derivation, all projected package files, and
+    # the ordered crate/module inventory. Unknown input is not normalized.
+    files = sorted((path.relative_to(projection).as_posix(),
+                    digest if path == root else bench.sha256_file(path))
+                   for path in projection.rglob('mlf-package.json'))
+    receipt = {
+        'schema': 'frozen-split-projection-v2', 'profile': 'compact-gc',
+        'source_manifest_sha256': bench.sha256_file(source),
+        'unmodified_manifest_sha256': original,
+        'manifest_sha256': digest,
+        'manifests_sha256': hashlib.sha256(json.dumps(files, separators=(',', ':')).encode()).hexdigest(),
+        'workload_sha256': bench.sha256_file(projection / 'workload.json'),
+    }
+    _require(receipt == expected, 'Frozen split projection differs from the pinned derivation')
+    root.write_bytes(encoded)
+    _require(bench.sha256_file(root) == digest, 'Derived split manifest changed')
+    return receipt
+
+
+def _project_split(benchmark, repo_root, frozen_root, workload, crate_rows, cold_dir, config):
+    full_compiler = repo_root / 'tools/performance/full-compiler'
+    if str(full_compiler) not in sys.path:
+        sys.path.insert(0, str(full_compiler))
+    split_workload = benchmark.load_module(full_compiler / 'split_workload.py', 'frozen_native_projection')
+    rows, manifests = split_workload.partition(frozen_root, workload)
+    _require(rows == crate_rows, 'Split and direct lanes selected different frozen crates')
+    tree_hash = benchmark.compute_workload_tree_sha256(frozen_root, workload, manifests)
+    _require(tree_hash == config['frozen_source']['workload_tree_sha256'],
+             'Split projection input differs from the pinned frozen source')
+    projection = cold_dir / 'source'
+    identity = split_workload.project(frozen_root, projection, workload, rows, manifests)
+    split_workload.source_roots(projection, identity['modules'])
+    derivation = derive_split_projection(benchmark, frozen_root, projection, config['split_projection'])
+    projection_pins = {str(p): benchmark.sha256_file(p) for p in projection.rglob('*') if p.is_file()}
+
+    def verify_inputs():
+        _verify_pins(benchmark, projection_pins)
+        _require(benchmark.compute_workload_tree_sha256(frozen_root, workload, manifests) == tree_hash,
+                 'Frozen source changed during split measurement')
+
+    return projection, derivation, verify_inputs
+
+
+def verify_split_plan(plan, crate_rows, projection):
+    """Compare all libraries AND the separate executable crate, not just plan.modules."""
+    expected = [{
+        'crate': row['id'].replace('/target-e-emlf', '/target-emlf'),
+        'dependencies': row['dependencies'], 'modules': sorted(row['modules']),
+        'entry': 'MLF.Entry.Emlf' if row['id'].endswith('/target-e-emlf') else '',
+    } for row in crate_rows]
+    _require(plan['crates'] == expected, 'Frozen split plan changed the crate graph or module inventory')
+    options = plan['build_plan']['options']
+    _require(options['locked'] is True and options['crate-layout'] == 'multi'
+             and options['schedule'] == 'split' and options['link-mode'] == 'native',
+             'Frozen split plan changed the requested route')
+    roots = [p['manifest'] for p in plan['packages'] if p['path'] == '.']
+    _require(roots == [projection['manifest_sha256']], 'Frozen split plan used a different root manifest')
+
+
+def check_split_plan(bench, repo_root, frozen_root, workload, crate_rows, directory,
+                     producer, receipt, config, pin_cpu):
+    """Exercise the current package reader after the direct gate, without timing a build."""
+    projection, derived, verify_inputs = _project_split(
+        bench, repo_root, frozen_root, workload, crate_rows, directory, config)
+    manager = producer / 'bin/mlfpkg'
+    digest = receipt['outputs']['mlfpkg']['sha256']
+    _verify_pins(bench, {str(manager): digest})
+    command = [manager, '--manifest', projection / 'mlf-package.json', '--locked', '--jobs', '1',
+               '--crate-layout', 'multi', '--schedule', 'split', '--link-mode', 'native', 'plan']
+    cfg = {**config['gate'], 'wall_limit_seconds': 60,
+           'process_tree_rss_limit_mib': 768, 'address_space_limit_mib': 1024}
+    run = _run(bench, 'frozen-split-plan', command, cwd=projection, log_dir=directory,
+               env=bench.benchmark_env(), cfg=cfg, pin_cpu=pin_cpu)
+    _verify_pins(bench, {str(manager): digest})
+    verify_inputs()
+    plan = bench.load_json_unique(Path(run['stdout']))
+    verify_split_plan(plan, crate_rows, derived)
+    return {'split_projection': derived, 'manager_sha256': digest,
+            'plan_sha256': bench.sha256_file(Path(run['stdout'])),
+            'crate_count': len(plan['crates']), 'module_count': sum(len(c['modules']) for c in plan['crates'])}
+
+
 def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
                               frozen_root: Path, workload: dict[str, Any],
                               crate_rows: list[dict[str, Any]], split_setup: dict[str, Any],
@@ -306,20 +400,10 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
     label = label or ('cold-d-head' if hosted else 'cold-c-head')
     _verify_pins(benchmark, split_setup['input_sha256'])
     benchmark.verify_cold_directory_clean(cold_dir, label)
-    full_compiler = repo_root / 'tools/performance/full-compiler'
-    if str(full_compiler) not in sys.path:
-        sys.path.insert(0, str(full_compiler))
-    split_workload = benchmark.load_module(full_compiler / 'split_workload.py', 'frozen_native_projection')
-    fused_plan = benchmark.load_module(full_compiler / 'fused_plan.py', 'frozen_native_crates')
-    rows, manifests = split_workload.partition(frozen_root, workload)
-    _require(rows == crate_rows, 'Split and direct lanes selected different frozen crates')
-    tree_hash = benchmark.compute_workload_tree_sha256(frozen_root, workload, manifests)
-    _require(tree_hash == config['frozen_source']['workload_tree_sha256'],
-             'Split projection input differs from the pinned frozen source')
-    projection = cold_dir / 'source'
-    identity = split_workload.project(frozen_root, projection, workload, rows, manifests)
-    split_workload.source_roots(projection, identity['modules'])
-    projection_pins = {str(p): benchmark.sha256_file(p) for p in projection.rglob('*') if p.is_file()}
+    projection, derivation, verify_inputs = _project_split(
+        benchmark, repo_root, frozen_root, workload, crate_rows, cold_dir, config)
+    fused_plan = benchmark.load_module(repo_root / 'tools/performance/full-compiler/fused_plan.py',
+                                       'frozen_native_crates')
     cache = benchmark.ensure_cold_directory(cold_dir / 'cache', label + '-cache')
     products = benchmark.ensure_cold_directory(cold_dir / 'products', label + '-products')
     tools = split_setup['tools']
@@ -347,7 +431,7 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
              'Split cold build lacks scheduler provenance or action costs')
     # The package report contains compact query summaries. Read full immutable
     # query reports and independently inspect interfaces for exact module coverage.
-    expected = {r['id'].replace('/target-e-emlf', '/target-emlf'): r for r in rows}
+    expected = {r['id'].replace('/target-e-emlf', '/target-emlf'): r for r in crate_rows}
     actual = report['crates']
     _require(len(actual) == len(expected) and {r['crate'] for r in actual} == set(expected),
              'Split cold build did not cover the exact frozen crate inventory')
@@ -367,23 +451,21 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
     _require(len(publications) == 1 and publications[0]['name'] == 'emlf'
              and publications[0]['files']['program'] == benchmark.sha256_file(binary),
              'Split published emlf differs from the admitted artifact')
-    artifacts = {'emlf': _file(benchmark, binary), 'llvm': _llvm_inventory(benchmark, cache, len(rows))}
+    artifacts = {'emlf': _file(benchmark, binary), 'llvm': _llvm_inventory(benchmark, cache, len(crate_rows))}
     gc = {} if hosted else {
         'gc_environment': {k: env[k] for k in ('GC_PRINT_STATS', 'GC_FREE_SPACE_DIVISOR', 'GC_MARKERS')},
         'gc': collect_gc_stats(benchmark, report, products, Path(measured['stderr']), compiler),
     }
     cli = benchmark.check_cli_contract(binary, NATIVE_IDENTITY, cold_dir)
     _verify_pins(benchmark, split_setup['input_sha256'])
-    _verify_pins(benchmark, projection_pins)
-    _require(benchmark.compute_workload_tree_sha256(frozen_root, workload, manifests) == tree_hash,
-             'Frozen source changed during split measurement')
+    verify_inputs()
     return {
         'label': label, 'commit_sha': head_sha, 'passed': True,
         'endpoint': endpoint, 'schedule': 'split', 'crate_layout': 'multi', 'link_mode': 'native',
         'producer_sha256': tools['emlf']['sha256'], 'manager_sha256': tools['mlfpkg']['sha256'],
         'runtime_sha256': split_setup['runtime_sha256'],
         'cold_dir': str(cold_dir), 'cpu_pinned': pin_cpu, 'jobs': 1,
-        'crate_count': len(rows), 'crates': summaries, 'module_count': workload['module_count'],
+        'crate_count': len(crate_rows), 'crates': summaries, 'module_count': workload['module_count'],
         'fresh_groups': evidence['queries']['inferred_groups'],
         'reused_groups': evidence['queries']['reused_groups'], 'cache_hits': evidence['cache_hits'],
         'wall_seconds': measured['wall_seconds'], 'user_seconds': measured['user_seconds'],
@@ -395,5 +477,6 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
         **gc, 'artifacts': artifacts, 'cli_checks': cli, 'stages': [measured],
         'build_report': _file(benchmark, report_path),
         'workload': _file(benchmark, projection / 'workload.json'),
+        'split_projection': derivation,
         'package_evidence': evidence,
     }

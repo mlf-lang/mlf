@@ -248,6 +248,22 @@ class FrozenMatrixTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             dispatch.payload(report, report['head_sha'], '321')
 
+    def test_split_pairs_and_repeats_require_one_projection(self):
+        report = example(self.root, compare=True, repeats=2)
+        rounds = report['matrix']['rounds']
+        second = rounds[1]
+        for side, lane in product(('base', 'head'), ('native_split', 'hosted_split')):
+            with self.subTest(side=side, lane=lane):
+                bad = copy.deepcopy(second)
+                del bad[side][lane]['split_projection']
+                with self.assertRaisesRegex(ValueError, 'split projections'):
+                    matrix.ratios(bad)
+        for side, lane in product(('base', 'head'), ('native_split', 'hosted_split')):
+            second[side][lane]['split_projection']['manifest_sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'different frozen split projections'):
+            matrix.medians(rounds)
+        self.assertFalse(benchmark.evaluate_gate(report, CONFIG)['passed'])
+
     def test_reject_spliced_producer_route_workload_and_partial_link(self):
         baseline = example(self.root, compare=True, repeats=2)
         for field, value in [('producer_sha256', '1' * 64), ('endpoint', 'crate-plan-v1'),
@@ -300,6 +316,11 @@ class FrozenMatrixTest(unittest.TestCase):
         self.assertEqual(row['head']['native_split'], compact['cold_build_head_native_mlf'])
         self.assertEqual(row['head']['hosted_fused']['artifacts']['program_o']['bytes'], 123)
         self.assertEqual(set(row['head']), set(matrix.LANES))
+        self.assertEqual(compact['split_projection'], CONFIG['split_projection'])
+        for lane in ('native_split', 'hosted_split'):
+            report['matrix']['rounds'][0]['head'][lane]['split_projection']['manifest_sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'unexpected frozen split projection'):
+            dispatch.payload(report, report['head_sha'], '123')
         with self.assertRaises(ValueError):
             dispatch.payload(report, '0' * 40, '123')
 

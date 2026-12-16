@@ -34,10 +34,14 @@ def payload(report, sha, run_id):
             or not report['evaluation']['passed'] or not report['complete']):
         raise ValueError('only successful matched main trend reports can be dispatched')
     cohort, = report['matrix']['rounds']
+    projection = benchmark.matrix.split_projection(cohort)
+    if projection != benchmark.load_json_unique(benchmark.HERE / 'config.json')['split_projection']:
+        raise ValueError('unexpected frozen split projection')
     ghc = metrics(cohort['ghc'])
     head = {key: metrics(run) for key, run in cohort['head'].items()}
     compact = take(report, 'schema mode complete head_sha timestamp_utc frozen_source ratios')
     compact.update(
+        split_projection=projection,
         evaluation={'passed': True}, host=take(report['host'], 'cpu_pinned'),
         head_producer=take(report['head_producer'], 'ghc_version emlf_bytes'),
         native_producer=take(report['native_producer'], 'setup_wall_seconds'),

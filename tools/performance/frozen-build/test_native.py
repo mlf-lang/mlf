@@ -1,6 +1,7 @@
 """Offline regression controls for the production split frozen benchmark lanes."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -182,6 +183,70 @@ class NativeProducerAndArtifacts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'input changed'):
                 native._verify_pins(benchmark, pins)
 
+    def test_fixed_manifest_derivation_changes_only_the_split_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'frozen'
+            projection = Path(directory) / 'split'
+            source.mkdir()
+            (projection / 'lib').mkdir(parents=True)
+            root = projection / 'mlf-package.json'
+            original = source / root.name
+            other = projection / 'lib' / root.name
+            workload = projection / 'workload.json'
+            original.write_bytes(b'original frozen manifest')
+            other.write_bytes(b'library')
+            workload.write_bytes(b'workload')
+            old = b'{"executables":{"emlf":{"profile":"compiler","main":"Main.hs"}}}'
+            root.write_bytes(old)
+            new = {'executables': {'emlf': {'profile': 'compact-gc', 'main': 'Main.hs'}}}
+            encoded = (json.dumps(new, indent=2) + '\n').encode()
+            digest = hashlib.sha256(encoded).hexdigest()
+            files = [['lib/mlf-package.json', benchmark.sha256_file(other)], [root.name, digest]]
+            expected = {
+                'schema': 'frozen-split-projection-v2', 'profile': 'compact-gc',
+                'source_manifest_sha256': benchmark.sha256_file(original),
+                'unmodified_manifest_sha256': benchmark.sha256_file(root), 'manifest_sha256': digest,
+                'manifests_sha256': hashlib.sha256(json.dumps(files, separators=(',', ':')).encode()).hexdigest(),
+                'workload_sha256': benchmark.sha256_file(workload),
+            }
+            for file in (original, root, other, workload):
+                with self.subTest(file=file):
+                    before = file.read_bytes()
+                    file.write_bytes(before + b' ')
+                    with self.assertRaisesRegex(ValueError, 'pinned derivation'):
+                        native.derive_split_projection(benchmark, source, projection, expected)
+                    self.assertEqual(root.read_bytes(), old + (b' ' if file == root else b''))
+                    file.write_bytes(before)
+            with self.assertRaisesRegex(ValueError, 'private benchmark copy'):
+                native.derive_split_projection(benchmark, source, source, expected)
+            self.assertEqual(native.derive_split_projection(benchmark, source, projection, expected), expected)
+            self.assertEqual(root.read_bytes(), encoded)
+            self.assertEqual(original.read_bytes(), b'original frozen manifest')
+            self.assertEqual(other.read_bytes(), b'library')
+            self.assertEqual(workload.read_bytes(), b'workload')
+
+    def test_split_plan_checks_executable_libraries_options_and_manifest(self):
+        rows = [{'id': 'lib/1/library', 'dependencies': [], 'modules': {'Leaf': 'Leaf.hs'}},
+                {'id': 'app/1/target-e-emlf', 'dependencies': ['lib/1/library'],
+                 'modules': {'MLF.Entry.Emlf': 'Emlf.hs'}}]
+        plan = {
+            'build_plan': {'options': {'locked': True, 'schedule': 'split',
+                                       'crate-layout': 'multi', 'link-mode': 'native'}},
+            'crates': [{'crate': 'lib/1/library', 'dependencies': [], 'modules': ['Leaf'], 'entry': ''},
+                       {'crate': 'app/1/target-emlf', 'dependencies': ['lib/1/library'],
+                        'modules': ['MLF.Entry.Emlf'], 'entry': 'MLF.Entry.Emlf'}],
+            'packages': [{'path': '.', 'manifest': 'root'}],
+        }
+        derived = {'manifest_sha256': 'root'}
+        native.verify_split_plan(plan, rows, derived)
+        for obj, key, wrong in [(plan['crates'][0], 'modules', []), (plan['crates'][1], 'modules', []),
+                                (plan['crates'][1], 'dependencies', []),
+                                (plan['build_plan']['options'], 'schedule', 'fused'),
+                                (plan['build_plan']['options'], 'locked', False),
+                                (plan['packages'][0], 'manifest', 'stale')]:
+            with self.subTest(key=key), mock.patch.dict(obj, {key: wrong}), self.assertRaises(ValueError):
+                native.verify_split_plan(plan, rows, derived)
+
     def test_archive_projection_preserves_frozen_source_and_packages_without_git(self):
         full_compiler = HERE.parent / 'full-compiler'
         with mock.patch('sys.path', [str(full_compiler), *os.sys.path]):
@@ -219,7 +284,24 @@ class NativeProducerAndArtifacts(unittest.TestCase):
                 self.assertEqual((out / 'lib/Leaf.hs').read_bytes(), leaf.read_bytes())
                 self.assertFalse((source / '.git').exists())
                 projector.source_roots(out, identity['modules'])
+                (source / 'shared-sources.json').write_text('{}')
+                (source / 'host/ghc/app/emlf').mkdir(parents=True)
+                (source / 'host/ghc/app/emlf/Main.hs').write_text('module Main where')
+                tree = benchmark.compute_workload_tree_sha256(source, workload, [root_manifest, lib_manifest])
+                cfg = {'frozen_source': {'workload_tree_sha256': tree}, 'split_projection': {}}
+                # Isolate the post-run checks from the production-only manifest pins.
+                with mock.patch.object(native, 'derive_split_projection', return_value={}):
+                    projected, _, check = native._project_split(
+                        benchmark, HERE.parents[2], source, workload, rows, root / 'second', cfg)
+                check()
+                copy = projected / 'lib/Leaf.hs'
+                copy.write_text('changed projection')
+                with self.assertRaisesRegex(ValueError, 'input changed'):
+                    check()
+                copy.write_bytes(leaf.read_bytes())
                 leaf.write_text('changed after freeze')
+                with self.assertRaisesRegex(ValueError, 'Frozen source changed'):
+                    check()
                 with self.assertRaisesRegex(ValueError, 'changed source'):
                     projector.project(source, root / 'changed', workload, rows, [root_manifest, lib_manifest])
 

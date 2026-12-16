@@ -1582,6 +1582,9 @@ def _native_contract_ok(run: dict[str, Any], report: dict[str, Any], config: dic
         and run.get('crate_layout') == 'multi'
         and run.get('link_mode') == 'native'
         and run.get('jobs') == 1
+        and isinstance(run.get('split_projection'), dict)
+        and run['split_projection'].get('schema') == 'frozen-split-projection-v2'
+        and run['split_projection'] == config.get('split_projection')
         and run.get('crate_count') == config['frozen_source']['crate_count']
     )
     cold_ok = (
@@ -1933,6 +1936,15 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
         '',
     ]
 
+    if isinstance(cold_native.get('split_projection'), dict):
+        projection = cold_native['split_projection']
+        lines.extend([
+            f"- **Split projection**: `{projection.get('schema')}` (`{projection.get('profile')}`); "
+            f"projected root SHA-256 `{projection.get('unmodified_manifest_sha256')}` → "
+            f"`{projection.get('manifest_sha256')}`. Compare split times only within this projection.",
+            '',
+        ])
+
     if isinstance(report.get('matrix'), dict):
         lines.extend(matrix.summary(sys.modules[__name__], report['matrix']))
 
@@ -2262,6 +2274,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         cold_base = report.get('cold_build_base_hosted_mlf')
         cold_head = report['cold_build_head_hosted_mlf']
         cold_native = report.get('cold_build_head_native_mlf')
+
+        # The regular PR gate times direct builds only. Probe split input after
+        # every timed leg, so a stale projected manifest cannot first fail on main.
+        if args.mode == 'compare' and not args.include_native:
+            print('Frozen split plan: checking HEAD mlfpkg after timing (not a split build)', flush=True)
+            native_module = load_module(HERE / 'native.py', 'mlf_frozen_native')
+            report['split_plan_check'] = native_module.check_split_plan(
+                bench, repo_root, frozen_root, workload, crate_rows,
+                ensure_cold_directory(setup_root / 'split-plan', 'frozen-split-plan'),
+                head_producer, head_auth, config, pin_cpu)
+            print('Frozen split plan passed:', report['split_plan_check'], flush=True)
+            save_json_atomic(report_path, report)
 
         # 7. Verify frozen source and producers remained completely untouched.
         for path_str, expected_digest in frozen_pins.items():

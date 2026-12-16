@@ -126,6 +126,36 @@ Route ratios therefore cover the entire build strategy. All target directories
 are fresh. The runner checks query reuse, crate inventories, tool identities,
 artifacts and the linked compiler's response to a type query outside the timer.
 
+The split legs use **frozen-split-projection-v2**. The frozen commit, 108
+sources, 10 crate boundaries and source-tree digest do not change. After
+verifying the frozen tree and projecting the closure into a private directory,
+the benchmark sets only the projected root's `executables.emlf.profile` to
+`compact-gc`. The original spelling was an alias for the same runtime, not a
+different code generation option. The package reader still rejects that alias.
+All split legs, including both revisions in compare mode and the optional
+native lane, must match the same `split_projection` pins in `config.json`.
+
+For verification, hash `mlf-package.json` in the frozen archive, in the output
+of `full-compiler/split_workload.py` for that revision, and in the reported
+`cold-*/source/` respectively. The SHA-256 prefixes are `b6e5742a2ba0`,
+`e99285104c16` and `88dd1fa8c90a`. The manifest-set hash covers sorted
+`[relative POSIX path, SHA-256]` pairs encoded as compact JSON; the separate
+`workload.json` digest covers the ordered source and crate inventory.
+To replay the post-timing PR check from an isolated copy of the latter
+directory, use the authenticated HEAD manager:
+
+```sh
+"$producer/bin/mlfpkg" --manifest "$PWD/mlf-package.json" --locked --jobs 1 \
+  --crate-layout multi --schedule split --link-mode native plan
+```
+
+This checks the 100 library modules plus 8 executable modules without
+compiling them. It is not evidence that the full native build passed.
+Compare split times only when projection receipts match. Keep earlier points
+as historical results: they used different manifest bytes. Use the report
+artifact to identify this boundary; a dashboard keyed only by the frozen
+source digest cannot distinguish the two projections.
+
 Use manual dispatch on the candidate branch with mode `compare` and
 `base_ref=origin/main` (or an exact SHA) to run two interleaved rounds.
 Each round measures GHC and four base/candidate pairs. The second round reverses
