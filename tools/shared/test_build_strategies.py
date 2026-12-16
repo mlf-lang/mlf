@@ -183,6 +183,34 @@ def check_offline_release(compiler, manager, plans, output):
          '--build-dir', case / 'execution', '-o', program], case)
     require(run([program], case).stdout == b'42\n', 'offline release output')
     require(not (new_cache / '.downloads').exists(), 'compiler re-resolved the release in its output cache')
+    check_lock_snapshot(args, root, plan, remote=True)
+    local = sources / 'package/mlf-package.json'
+    check_lock_snapshot([manager, '--offline', '--manifest', local], local, plans['multi'], remote=False)
+
+
+def check_lock_snapshot(args, manifest_path, plan, *, remote):
+    work = plan.parent
+    lock = manifest_path.parent / 'mlf.lock'
+    result = json.loads(plan.read_bytes())
+    rows = result['packages']
+    require(result['format'] == 1 and len(rows) == 2 and
+            sum('source' in row for row in rows) == int(remote), 'unexpected input snapshot')
+    expected = {'format': 2, 'packages': [row for row in rows if 'source' in row]}
+    require((json.loads(lock.read_bytes()) == expected) if remote else not lock.exists(),
+            'initial dependency lock does not match the remote packages')
+
+    # Even the exact live graph, including unchanged remote identities, is not a lock.
+    retired = json.dumps({'format': result['format'], 'packages': rows}).encode()
+    lock.write_bytes(retired)
+    rejected = run([*args, '--locked', 'plan'], work, success=False)
+    require(rejected.returncode == 1 and not rejected.stdout and
+            rejected.stderr.splitlines() == [b'mlfpkg: mlf.lock is stale; run mlfpkg lock'] and
+            lock.read_bytes() == retired, f'retired lock accepted, changed, or misdiagnosed: {rejected.stderr!r}')
+    run([*args, 'lock'], work)
+    require((json.loads(lock.read_bytes()) == expected) if remote else not lock.exists(),
+            'offline lock did not restore the current remote-only resolution')
+    renewed = json.loads(run([*args, '--locked', 'plan'], work).stdout)
+    require(renewed['format'] == 1 and renewed['packages'] == rows, 'regeneration changed the input snapshot')
 
 
 def check_unified_dag_fused(compiler, manager, output):

@@ -216,10 +216,9 @@ def main():
         destination.unlink(missing_ok=True)
     elif not args.graph_only and destination.exists():
         saved = read(destination)
-        version = saved.get('format')
-        rows = saved.get('packages')
-        if (type(version) is not int or version not in (1, 2) or not isinstance(rows, list)
-                or (rows if version == 2 else any('source' in row for row in rows))):
+        # JSON floats and bools must not compare as integer lock versions.
+        if (not isinstance(saved, dict) or type(saved.get('format')) is not int
+                or saved != {'format': 2, 'packages': []}):
             raise ValueError('lock differs from local-only dependency graph')
     print(json.dumps({'static_only':True, 'packages':len(result['packages']),
                       'source_hashes':sum(len(p['sources']) for p in result['packages']),

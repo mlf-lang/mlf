@@ -42,11 +42,7 @@ checkDependencyLock path snapshot = do
   if exists
     then do
       saved <- J.read path
-      let actual =
-            if J.equal (J.get "format" saved) (J.num 1)
-              then remoteLock saved
-              else saved
-      O.require (J.equal actual expected) "mlf.lock is stale; run mlfpkg lock"
+      O.require (J.equal saved expected) "mlf.lock is stale; run mlfpkg lock"
     else
       O.require
         (S.null (J.values (J.get "packages" expected)))

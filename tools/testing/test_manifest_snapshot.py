@@ -36,35 +36,51 @@ class SnapshotControls(unittest.TestCase):
              '--manifest', str(self.manifest)], capture_output=True, text=True)
 
     def test_cli_compact_and_formatted_lock(self):
-        value = self.save()
+        self.save()
+        value = {'format': 2, 'packages': []}
         for raw in [json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n',
                     json.dumps(value, indent=2) + '\n']:
             with self.subTest(raw=raw[:20]):
                 result = self.lock_cli(raw)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_cli_legacy_local_digest_is_not_a_dependency_pin(self):
+    def test_cli_rejects_snapshot_as_lock(self):
         value = self.save()
+        self.assertEqual(value['format'], 1)
+        valid = json.dumps(value)
         value['packages'][0]['sources']['Main.emlf'] = '0' * 64
-        result = self.lock_cli(json.dumps(value))
-        self.assertEqual(result.returncode, 0, result.stderr)
+        for raw in [valid, json.dumps(value), '{"format":1,"packages":[]}']:
+            with self.subTest(raw=raw):
+                result = self.lock_cli(raw)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('lock differs', result.stderr)
+                self.assertEqual((self.root / 'mlf.lock').read_text(), raw)
+
+    def test_cli_rejects_noncanonical_local_lock_shapes(self):
+        value = self.save()
+        for saved in [dict(value, format=2), {'format': 2, 'packages': [], 'extra': False},
+                      {'format': 2, 'packages': {}}, {'format': 2}, []]:
+            with self.subTest(saved=saved):
+                result = self.lock_cli(json.dumps(saved))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('lock differs', result.stderr)
 
     def test_cli_duplicate_lock_key_refused(self):
-        value = self.save()
-        result = self.lock_cli('{"format":1,' + json.dumps(value)[1:])
+        self.save()
+        result = self.lock_cli('{"format":2,"format":2,"packages":[]}')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('duplicate JSON key', result.stderr)
 
     def test_cli_boolean_format_refused(self):
-        value = self.save()
-        value['format'] = True
+        self.save()
+        value = {'format': True, 'packages': []}
         result = self.lock_cli(json.dumps(value))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('lock differs', result.stderr)
 
     def test_cli_float_format_refused(self):
-        value = self.save()
-        value['format'] = 1.0
+        self.save()
+        value = {'format': 2.0, 'packages': []}
         result = self.lock_cli(json.dumps(value))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('lock differs', result.stderr)
