@@ -401,10 +401,11 @@ artifact ABI、checker 规则版本和实际 builtin 字典；它与 query 缓�
 启用 `MLF_RENAME_AUDIT=1` 时，普通文件 crate 在检查声明组前向标准错误写入
 `{"crate":...,"route":"source","reasons":[]}`；`LoweredScript` 跳过该审计行。
 
-兼容入口的保留范围与退出条件如下（不与普通生产路径混淆）：
-- `Bootstrap.Crate.prepareCrate` / `PreparedCrate` / `compilePrepared*` 已无生产调用点；测试迁移和入口退役由 [#72](https://github.com/mlf-lang/mlf/issues/72) 跟踪。
+旧入口的退役情况和独立检查范围如下（不与普通生产路径混淆）：
+- [#72](https://github.com/mlf-lang/mlf/issues/72) 已移除旧的解析后整包编译入口。原有三个控件均已改用当前文件会话：
   - `tests/indexvec/DeclQueryControls.hs` 使用当前文件入口，独立检查两个声明和生成的入口组的冷、暖命中、公开类型、擦除结果和制品字节。
   - [source-field-layouts 的 55 项检查](../tools/shared/test_source_field_layouts.py) 使用当前文件会话，比对冷、暖两次落盘的元数据和对象，通过生产与独立冻结的目标检查器核验开放片段，并检查精确导入、用户可见类型和双向伪造拒绝。手写的带量化选择器示例以当前对象格式测试链接器拒绝，不依赖旧格式兼容。
+  - [Patricia C4 文件控件](../tools/performance/patricia/controls/files/FileControls.hs) 以冻结语义结果核验 9 个场景（4 个接受、5 个拒绝），并检查冷构建、独立重建、暖缓存和 3 种损坏输入。
 - `Bootstrap.CrateQuery.compileSourceGroups` / `compileParsedSourceGroups` / `compileLoweredFileGroups` / `compileGroups` 与 `Bootstrap.SourceInference.prepareSourcePlan` / `sourcePlanWith` / `indexedPlan` 保留用于独立单测、缓存与对比控件（如 `SourceSCC`、`SourceContextCache`、`P3Controls`、`DeclQueryControls`、`CrateQueries`）。
 - `Bootstrap.CrateSession` 中未导出的旧组执行/发布重复实现（原 `runSourceGroups*` / `compileParsedSourceGroups` / `compileLoweredGroup*`）已移除；其私有求解器辅助入口（`finishCompilation`、`openPreparedSession`、`solvePrepared`、`solveGenerated` 等）仅保留供 `patricia` graph/validation CI 门禁通过 `private_module_view` 检验。
 

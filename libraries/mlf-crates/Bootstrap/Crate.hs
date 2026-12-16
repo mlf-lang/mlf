@@ -19,7 +19,6 @@ import qualified Bootstrap.Data as D
 import qualified Bootstrap.Dependency as Dependency
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.IndexVec as V
-import qualified Bootstrap.InferenceUnit as Inference
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
@@ -283,43 +282,6 @@ data CrateEntry = NoEntry | CrateEntry Dependency.Symbols (V.Index Declaration)
 entryName NoEntry = ""
 entryName (CrateEntry symbols i) = Dependency.symbolName symbols i
 
-data PreparedCrate
-  = PreparedCrate
-      Modules.ResolvedCrate
-      [DataDecl]
-      [SClassDecl]
-      [(String, SInstanceDecl)]
-      Inference.LoweredDeclarations
-      CrateEntry
-      (Map String (Set String))
-      (Maybe Source.SourcePlan)
-
-preparedResolution (PreparedCrate r _ _ _ _ _ _ _) = r
-
-preparedData (PreparedCrate _ ds _ _ _ _ _ _) = ds
-
-preparedClasses (PreparedCrate _ _ cs _ _ _ _ _) = cs
-
-preparedInstances (PreparedCrate _ _ _ instances _ _ _ _) = instances
-
-preparedLowered (PreparedCrate _ _ _ _ lowered _ _ _) = lowered
-
-preparedEntryId (PreparedCrate _ _ _ _ _ entry _ _) = entry
-
-preparedEntry prepared = entryName (preparedEntryId prepared)
-
-preparedReach (PreparedCrate _ _ _ _ _ _ reach _) = reach
-
-preparedSourcePlan (PreparedCrate _ _ _ _ _ _ _ plan) = plan
-
-preparedLayouts prepared = case preparedSourcePlan prepared of
-  Just plan -> Source.planData plan
-  Nothing -> Inference.loweredData (preparedLowered prepared)
-
-preparedNames prepared = case preparedSourcePlan prepared of
-  Just plan -> Source.planNames plan
-  Nothing -> Inference.loweredNames (preparedLowered prepared)
-
 entryBindings spec resolution =
   let modules = Modules.resolvedCrateModules resolution
       expression = case find (\r -> eqString (Modules.moduleIdentity (Modules.resolvedSource r)) (specEntry spec)) modules of
@@ -350,9 +312,7 @@ externalInstanceOwners interfaces =
     )
     interfaces
 
--- File compilation needs the checked export namespace and renamed
--- declarations. The public prepared-crate API also retains its source
--- modules for inspection.
+-- File compilation keeps the checked export namespace and renamed declarations.
 data CompilationModule
   = CompilationModule
       String
@@ -509,39 +469,6 @@ sourceCompilationNamesWithInterfaces entry interfaces sources modules =
     compareString
     (sourceCompilationNames entry sources modules)
     (hiddenInterfaceDisplayNames interfaces)
-
-prepareCrate =
-  prepareCrateUsing
-    (Source.resolvedPlanParts Source.indexedRoute)
-    compatibilityPlan
-    ( \mode external externalFrontend externalData definition sources -> do
-        full <- Modules.resolveCrateDefinitionsWithFrontendData mode external externalFrontend externalData definition sources
-        let row (isFirst, item) =
-              CompilationModule
-                (Modules.moduleIdentity (Modules.resolvedSource item))
-                (Modules.resolvedContents item)
-                (Modules.entryExpr full item)
-                (Modules.resolvedExports mode item)
-                (if isFirst then Modules.resolvedCrateFrontend full else Modules.emptyFrontendMetadata)
-            resolvedRows = Modules.resolvedCrateModules full
-            inputs =
-              CompilationModules
-                (Modules.resolvedCrateBindings full)
-                (map row (zip (True : replicate (length resolvedRows) False) resolvedRows))
-                (Modules.resolvedCrateReach full)
-        Right
-          ( inputs,
-            Modules.resolvedCrateNewtypes full,
-            \ds cs instances (lowered, route) entry reach ->
-              PreparedCrate full ds cs instances lowered entry reach (Source.routePlan route)
-          )
-    )
-
-compatibilityPlan newtypes conventions body graph imported ds cs instances closed scopes visibility = do
-  (route, legacy) <- Source.sourcePlanFromBodyWithNewtypes newtypes conventions body graph imported ds cs instances closed scopes visibility
-  case route of
-    Source.LoweredRoute _ -> mapEither (\lowered -> (lowered, route)) legacy
-    Source.SourceRoute _ -> Right (case legacy of Right lowered -> lowered; Left message -> panic message, route)
 
 prepareFileCrate finish = prepareCrateUsing Source.fileEdgePlanParts Source.filePlanFromBodyWithNewtypes (resolveFileCrate finish)
 
@@ -740,25 +667,6 @@ prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources = do
           )
     )
 
--- Retained low-level artifact-format oracles use this closed-fragment
--- compiler. Production source/file producers belong to CrateSession and
--- publish checked open groups. Upstream bodies never enter an inference key.
-compilePrepared spec interfaces prepared =
-  compilePreparedWith (\object _ report -> (object, report)) spec interfaces prepared
-
--- Preserve compilePrepared's public result while allowing the file producer
--- to carry the exact finalized pooled payload through its result builder.
--- The builder runs only after the same interface validation as before.
-compilePreparedWith ::
-  forall a.
-  (Artifact.CrateObject -> String -> Query.QueryReport -> a) ->
-  CrateSpec ->
-  [(String, Artifact.CrateInterface)] ->
-  PreparedCrate ->
-  IO (Either String a)
-compilePreparedWith complete spec interfaces prepared =
-  compilePreparedWithEncoding False complete spec interfaces prepared
-
 memberFileLookupFrom :: String -> [(String, String)] -> [(String, Modules.Renamed)] -> String -> Maybe String
 memberFileLookupFrom identity sources units =
   let sourceMap = M.fromList compareString sources
@@ -792,157 +700,6 @@ memberFileLookupFrom identity sources units =
         Nothing -> case find (\(prefix, _) -> Query.startsWithText prefix name) instancePrefixes of
           Just (_, path) -> Just path
           Nothing -> fallback
-
--- Historical encoding oracles explicitly select this parsed-source path.
--- Both modes retain their original payload and demand behavior.
-compilePreparedWithEncoding ::
-  forall a.
-  Bool ->
-  (Artifact.CrateObject -> String -> Query.QueryReport -> a) ->
-  CrateSpec ->
-  [(String, Artifact.CrateInterface)] ->
-  PreparedCrate ->
-  IO (Either String a)
-compilePreparedWithEncoding shareEncoding complete spec interfaces prepared =
-  let units =
-        map
-          (\r -> (Modules.moduleIdentity (Modules.resolvedSource r), Modules.resolvedContents r))
-          (Modules.resolvedCrateModules (preparedResolution prepared))
-      memberFile = memberFileLookupFrom (specIdentity spec) (specSources spec) units
-      compileGroups =
-        if shareEncoding
-          then Query.compileParsedSourceGroupsWithFiles memberFile
-          else Query.compileSourceGroupsWithFiles memberFile
-   in compilePreparedUsing compileGroups complete spec interfaces prepared
-
-compilePreparedUsing compileGroups complete spec interfaces prepared =
-  do
-    let lowered = preparedLowered prepared
-    let imported =
-          map
-            ( \(_, iface) ->
-                Separate.UnitInterface
-                  (Artifact.crateId iface)
-                  []
-                  []
-                  []
-                  []
-                  []
-                  (Artifact.crateBindings iface)
-                  "metadata"
-            )
-            interfaces
-    let protected =
-          foldl
-            ( \acc entry ->
-                M.insert
-                  compareString
-                  (fst entry)
-                  (snd entry || M.findWithDefault compareString False (fst entry) acc)
-                  acc
-            )
-            M.empty
-            (concatMap (\p -> Artifact.crateProtection (snd p)) interfaces)
-    compiled <- case preparedSourcePlan prepared of
-      Just plan -> compileGroups (specIdentity spec) (specCache spec) imported protected plan
-      Nothing -> do
-        result <- Query.compileLoweredFileGroups (specIdentity spec) (specCache spec) imported lowered
-        ioReturn
-          ( mapEither
-              ( \(fragments, report) ->
-                  ( fragments,
-                    report,
-                    M.fromList
-                      compareString
-                      ( map
-                          (\(name, ty) -> (name, Source.SourceContract ty [] True))
-                          (concatMap (\f -> Separate.unitBindings (Separate.objectInterface f)) fragments)
-                      )
-                  )
-              )
-              result
-          )
-    case compiled of
-      Left message -> ioReturn (Left message)
-      Right (fragments, report, contracts) ->
-        ioReturn
-          ( do
-              let resolved = Modules.resolvedCrateModules (preparedResolution prepared)
-              exports <-
-                traverseEither
-                  ( \r ->
-                      mapEither
-                        ( \scope ->
-                            (Modules.moduleIdentity (Modules.resolvedSource r), Set.toList (Modules.visible scope))
-                        )
-                        (Modules.resolvedExports (specMode spec) r)
-                  )
-                  resolved
-              let dependencies =
-                    map
-                      ( \path ->
-                          case find (\p -> eqString (fst p) path) interfaces of
-                            Nothing -> panic "missing direct crate metadata"
-                            Just (_, iface) ->
-                              (Artifact.crateId iface, path, Artifact.semanticFingerprint iface)
-                      )
-                      (specDependencies spec)
-              let externalLayouts =
-                    Set.fromList
-                      compareString
-                      ( concatMap
-                          (\(_, iface) -> map D.datatypeName (Artifact.crateLoweredData iface))
-                          interfaces
-                      )
-              let layouts =
-                    filter
-                      (\d -> not (Set.member compareString (D.datatypeName d) externalLayouts))
-                      (preparedLayouts prepared)
-              let modules = map (\r -> Modules.moduleIdentity (Modules.resolvedSource r)) resolved
-              let reach =
-                    map
-                      ( \name ->
-                          ( name,
-                            Set.toList
-                              ( M.findWithDefault
-                                  compareString
-                                  Set.empty
-                                  name
-                                  (preparedReach prepared)
-                              )
-                          )
-                      )
-                      modules
-              let bindings =
-                    concatMap (\f -> Separate.unitBindings (Separate.objectInterface f)) fragments
-              protection <-
-                traverseEither
-                  ( \(name, _) -> case M.lookup compareString name contracts of
-                      Just contract -> Right (name, Source.contractProtected contract)
-                      Nothing -> Left ("final source binding lacks a protection contract: " ++ name)
-                  )
-                  bindings
-              let iface =
-                    Artifact.CrateInterface
-                      (specIdentity spec)
-                      dependencies
-                      modules
-                      exports
-                      reach
-                      (preparedData prepared)
-                      (preparedClasses prepared)
-                      (preparedInstances prepared)
-                      layouts
-                      bindings
-                      (preparedEntry prepared)
-                      "pending"
-                      protection
-                      (Modules.resolvedCrateFrontend (preparedResolution prepared))
-              case Artifact.makeObjectWithPayload iface fragments of
-                (object, payload) -> do
-                  Artifact.validateInterface (Artifact.objectInterface object)
-                  Right (complete object payload report)
-          )
 
 parentDirectory path = Host.parentDirectory path
 
