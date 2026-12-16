@@ -41,7 +41,8 @@ def check_crates(run, work, compiler, reference=None):
 
     compilers = {"candidate": compiler}
     if reference is not None:
-        compilers = {"previous": reference.resolve(strict=True), **compilers}
+        reference = reference.resolve(strict=True)
+        compilers = {"previous": reference, **compilers}
     commands = {binary: crate_cli.stage(crate_cli.detect(binary), "checked") for binary in compilers.values()}
     for producer, client in itertools.product(compilers, repeat=2):
         compile_unit(compilers[producer], "library", lib, "lib", "", [])

@@ -49,11 +49,14 @@ uncached slots prepared =
           A.toList A.toText (Q.sourceGroupMetadataWith token candidate prepared)
         ]
 
-fixture owner stable registry protected role =
+fixture owner stable registry protected role = fixtureWithOriginal id owner stable registry protected role
+
+fixtureWithOriginal wrap owner stable registry protected role =
   let symbols = D.symbolsWithKeys [(owner, stable, False), ("dependency", "external-key", False)]
       scope = S.declarationScope symbols [V.fromInt 0] [] []
       slots = S.GroupSlots scope [V.fromInt 0] [V.fromInt 1] [V.fromInt 1]
-      members = [(owner, T.Nothing, T.SLam "arg" T.Nothing (T.SApp (T.SGlobal (V.fromInt 1) "dependency") (T.SVar "arg")))]
+      body = T.SLam "arg" T.Nothing (T.SApp (T.SGlobal (V.fromInt 1) "dependency") (T.SVar "arg"))
+      members expr = [(owner, T.Nothing, expr)]
       metadata =
         T.Just
           ( S.RootAuthority
@@ -65,8 +68,8 @@ fixture owner stable registry protected role =
           )
       prepared =
         S.PreparedGroup
-          members
-          members
+          (members (wrap body))
+          (members body)
           []
           (M.fromList P.compareString registry)
           [(owner, ["Class"], protected)]
@@ -174,6 +177,15 @@ metadataChecks = do
       (first, firstCache) = G.preparedValueCached T.Nothing firstSlots firstPrepared
   check "lowered field retained" (present firstCache)
   check "initial full value equals uncached fields" (same first (uncached firstSlots firstPrepared))
+  -- Keep the reference table and lowered syntax fixed across a warm hit.
+  let site = T.SCallSite "call" (T.SourceSpan "pkg" "m" "source.hs" 1 2 3 4)
+      (slotsWithSite, withSite) = fixtureWithOriginal site "owner" "local-key" [] False T.GivenEvidence
+      (warm, _) = G.preparedValueCached firstCache slotsWithSite withSite
+  check "warm full value keeps original before lowered" (same warm (uncached slotsWithSite withSite))
+  check "only original syntax changed" $ case (first, warm) of
+    (W.VNode 421 [_, refs, W.VText a, W.VText b, meta], W.VNode 421 [_, refs', W.VText x, W.VText y, meta']) ->
+      same refs refs' && same meta meta' && a /= x && b == y && x /= y
+    _ -> False
   forM_ (zip [0 :: Int ..] (tail cases)) $ \(i, (slots, prepared)) -> do
     let (actual, _) = G.preparedValueCached firstCache slots prepared
     check ("complete value preserves current metadata " ++ show i) (same actual (uncached slots prepared))
