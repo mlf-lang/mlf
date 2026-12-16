@@ -324,6 +324,7 @@ open-combined-binding-remainder-0 open-combined-declaration-remainder-0
 """.split()) | frozenset(
     backend + '-wrong-checked-receipt' for backend in ('shared-ghc', 'shared-native'))
 CONTROL_REJECTIONS = frozenset("""
+distribution-retired-text-envelope distribution-retired-envelope-current-payload
 distribution-wrong-version distribution-missing-crate distribution-duplicate-crate
  distribution-extra-crate distribution-escaping-key distribution-unknown-envelope-field
  distribution-mixed-payload-fields distribution-manifest-pin distribution-base64-padding
