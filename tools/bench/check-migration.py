@@ -44,7 +44,7 @@ require(regex['mlf_include_dirs'] == ['libraries/mlf-foundation'], 'regex depend
 package = json.loads((ROOT / 'tools/bench/mlf-package.json').read_text())
 for name in ['bench', 'build-backend', 'build-linker']:
     target = package['executables'][name]
-    require(target['link'] == 'source' and target['profile'] == 'compiler', name + ': source compiler profile required')
+    require(target['link'] == 'source' and target['profile'] == 'compact-gc', name + ': source link and compact-gc profile required')
     require((ROOT / 'tools/bench' / target['main']).is_file(), name + ': missing entry point')
 # CLI modes, optional dependency maps and report claims are exercised through
 # Package.Benchmark by Tests.BenchmarkSuite. Their source spelling is not a

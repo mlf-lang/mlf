@@ -19,7 +19,7 @@
   "executables": {
     "phase-probe": {
       "main": "PhaseProbe.emlf",
-      "profile": "compiler"
+      "profile": "compact-gc"
     }
   }
 }

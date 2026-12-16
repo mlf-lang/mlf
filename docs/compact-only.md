@@ -18,9 +18,9 @@ stress testing, generational nursery/old-gen collection and semantic regression
 coverage remain.
 
 `--emit-llvm`, `--xmlf-to-llvm[-io]` and `build --emit llvm --interface` emit compact-GC.
-The source and xMLF stages also accept their existing `-gc` spellings. Package profiles default to
-`compact-gc`; `compiler` remains a compatibility alias. An explicit `standard`
-manifest profile is rejected. Code generation cache keys identify the new fixed
+The source and xMLF stages also accept their existing `-gc` spellings. Omit the
+package profile or use `compact-gc`. Both `compiler` and `standard` are rejected
+as manifest profiles. Code generation cache keys identify the new fixed
 ABI and format, preventing reuse of the former selectable-layout cache entries.
 Old standard LLVM/object files require regeneration; their ABI guard fails to
 link against the new runtime. This audit establishes repository dependencies,

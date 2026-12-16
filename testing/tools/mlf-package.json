@@ -25,11 +25,11 @@
   "executables": {
     "mlf-test": {
       "main": "Main.emlf",
-      "profile": "compiler"
+      "profile": "compact-gc"
     },
     "test-lifecycle": {
       "main": "LifecycleMain.emlf",
-      "profile": "compiler"
+      "profile": "compact-gc"
     }
   },
   "tests": {

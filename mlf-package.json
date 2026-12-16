@@ -40,7 +40,7 @@
   "executables": {
     "tuple-list": {
       "main": "tests/MLF/Entry/TupleList.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.IndependentCheck": "tests/shared/Tests/IndependentCheck.hs",
         "Tests.IndependentType": "tests/shared/Tests/IndependentType.hs",
@@ -60,7 +60,7 @@
     },
     "emlf": {
       "main": "bootstrap/MLF/Entry/Emlf.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "dependencies": [
         "mlf-crates",
         "mlf-foundation",
@@ -85,7 +85,7 @@
     },
     "mlfpkg": {
       "main": "package/MLF/Entry/Mlfpkg.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "dependencies": [
         "mlf-foundation",
         "mlf-package-core"
@@ -94,7 +94,7 @@
     },
     "compiler-tests": {
       "main": "tests/MLF/Entry/CompilerTests.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "modules": {
         "Tests.CompilerTests": "tests/Tests/CompilerTests.hs",
         "Tests.CorePartitions": "tests/Tests/CorePartitions.hs",
@@ -118,7 +118,7 @@
     },
     "builtin-prelude": {
       "main": "bootstrap/MLF/Entry/BuiltinPrelude.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "dependencies": [
         "mlf-crates",
         "mlf-foundation"

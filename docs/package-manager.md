@@ -230,13 +230,13 @@ Libraries and targets compile as crates through generated `.mlfci` metadata and
 `.mlfco` checked fragments. Declaration SCC inference releases each solver graph
 before the next query and persists normalized closed schemes. The final linker
 independently checks consumed scheme/layout boundaries and the linked xMLF.
-The `compiler` profile selects the built-in generational runtime and a 256 MiB stack on
-Darwin. The old `link` values `separate` and `source` remain accepted manifest
-spellings; both select crate compilation. New manifests can omit `link`.
-See [crate compilation](crate-compilation.md) and
+The built-in generational runtime uses the `compact-gc` profile. Omit the field
+or set `"profile": "compact-gc"`; replace the retired `"compiler"` spelling before
+resolving a package. Native executables use a 256 MiB stack on Darwin and Windows.
+The `link` settings `separate` and `source` both select crate compilation. New
+manifests can omit `link`. See [crate compilation](crate-compilation.md) and
 [the validation ledger](crate-migration.md). Older bootstrap memory reports
 measure the retired per-module pipeline.
-Compiler profiles use a 256 MiB stack on Darwin and Windows.
 
 ## Native profile-guided construction
 
@@ -341,7 +341,7 @@ redefined (`Prelude` is also reserved). Module names in manifests use ASCII Hask
 declaring package. Local dependency paths can point outside the root package.
 
 Executables and native tests can declare private `modules` using the same map,
-and accept `link` (`separate` or `source`), `profile` (`compact-gc`, the default, or compatibility alias `compiler`),
+and accept `link` (`separate` or `source`), `profile` (`compact-gc`, the default),
 and `no-prelude` (boolean). An optional `dependencies` array selects direct package
 dependencies for that target, for example `"dependencies": ["mlf-crates"]`.
 Omitting it preserves the default of all package dependencies; `[]` selects none.

@@ -38,7 +38,7 @@
   "executables": {
     "shared-frontend": {
       "main": "MLF/Tests/SharedFrontend.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "dependencies": [
         "mlf-foundation",
         "mlf-frontend",
@@ -58,7 +58,7 @@
     },
     "async-task": {
       "main": "MLF/Tests/Async/TaskMain.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "dependencies": [
         "mlf-foundation",
         "mlf-async"
@@ -66,7 +66,7 @@
     },
     "async-task-processes": {
       "main": "MLF/Tests/Async/TaskProcesses.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "dependencies": [
         "mlf-foundation",
         "mlf-async"
@@ -74,7 +74,7 @@
     },
     "async-task-wait-graph": {
       "main": "MLF/Tests/Async/TaskWaitGraph.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "dependencies": [
         "mlf-foundation",
         "mlf-async"
@@ -82,7 +82,7 @@
     },
     "async-process": {
       "main": "MLF/Tests/Async/ProcessMain.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "dependencies": [
         "mlf-foundation",
         "mlf-async"
@@ -90,7 +90,7 @@
     },
     "async-process-panic": {
       "main": "MLF/Tests/Async/ProcessPanic.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "dependencies": [
         "mlf-foundation",
         "mlf-async"
@@ -98,7 +98,7 @@
     },
     "build-receipts": {
       "main": "MLF/Tests/BuildReceipts.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "dependencies": [
         "mlf-foundation",
         "mlf-package-core"
@@ -109,7 +109,7 @@
     },
     "source-smoke": {
       "main": "MLF/Tests/PRQuickMain.hs",
-      "profile": "compiler",
+      "profile": "compact-gc",
       "dependencies": [
         "mlf-foundation",
         "mlf-inference",
