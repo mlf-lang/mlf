@@ -147,10 +147,10 @@ reportCounts inferred reused report =
   && countToken "\"cached\":false," report == inferred
   && countToken "\"cached\":true," report == reused
   where
-    countToken token text
-      | null text = 0 :: Int
+    countToken _ [] = 0 :: Int
+    countToken token text@(_:rest)
       | token `isPrefixOf` text = 1 + countToken token (drop (length token) text)
-      | otherwise = countToken token (tail text)
+      | otherwise = countToken token rest
 
 cold object report = let n = length (openFragments object) in n > 0 && reportCounts n 0 report
 warm object report = let n = length (openFragments object) in n > 0 && reportCounts 0 n report
