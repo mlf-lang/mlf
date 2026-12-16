@@ -1,5 +1,12 @@
 # Temporary original seed artifact transport
 
+> **Historical, not a setup guide.** The pinned Actions archives below expired
+> on 2026-11-21. This recovery transport has been retired; no active seed uses
+> those archives or falls back to them. See the [current bootstrap
+> contract](shared-source/Bootstrap-and-CI.md) and the [archived transport
+> verifier](https://github.com/mlf-lang/mlf/blob/d692dd68292c0e31fbdd2b8028bc2792529f1953/tools/release/fetch-seed-artifact.py).
+> The original incident report follows unchanged.
+
 ## Reason and boundary
 
 PR #19 CI318 failed before compiler source smoke because the pinned official

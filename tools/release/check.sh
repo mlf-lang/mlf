@@ -59,7 +59,7 @@ python3 -B tools/testing/run.py --batch \
   release-setup-macos \
   release-package-publishing \
   release-fetch-seed \
-  release-seed-artifact \
+  release-pinned-seed \
   release-bootstrap-checkpoint \
   release-portable-llvm \
   release-pr-gate \

@@ -22,7 +22,17 @@ and the native build report. Fixed-point evidence comes from the native campaign
 Both must report `MLF/shared-haskell-v1 native-MLF`. Linux and Windows
 qualification first link the checked portable LLVM on the target host.
 The benchmark imports the checked native candidate from the same workflow run.
-Its independently pinned historical comparison is downloaded separately.
+Its comparison uses the independent C reference, not an archived bootstrap
+compiler.
+
+`tools/release/fetch-seed.sh DESTINATION PINS` is for an explicitly selected
+release, not the native producer. It requires both executable digests and a
+unique matching `SHA256SUMS` entry and checks the archive and source commit
+when pinned. Only `release` (the default) is supported. A failed download or
+a pin mismatch cannot select another transport or publish the tool paths.
+The [temporary Actions archive recovery](../seed-artifact-transport-20261106.md)
+expired in November 2026. This is separate from the current per-run candidate
+and checkpoint artifacts, which are still authenticated by the native jobs.
 
 ## Direct-GHC source smoke
 

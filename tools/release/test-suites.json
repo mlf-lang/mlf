@@ -626,15 +626,14 @@
       "release/ci/native-and-publishing"
     ]
   },
-  "release-seed-artifact": {
+  "release-pinned-seed": {
     "kind": "unittest",
     "command": [
       "python3",
       "-B",
-      "tools/release/test-fetch-seed-artifact.py"
+      "tools/release/test-pinned-seed.py"
     ],
-    "prefix": "release-seed-artifact/",
-    "allow_skip": true,
+    "prefix": "release-pinned-seed/",
     "exact": true
   },
   "release-bootstrap-checkpoint": {

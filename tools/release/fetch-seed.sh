@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
-# Historical comparisons select an explicit archive and executable pin.
+# Explicit release comparisons only. Bootstrap builds the seed from current source.
 # shellcheck disable=SC1090
 source "${2:?explicit seed pin file required}"
 destination=${1:?seed destination required}
-# Existing bootstrap callers retain their historical macOS archive by default.
+# The release archive defaults to macOS arm64.
 platform=${MLF_SEED_PLATFORM:-macos-arm64}
 case "$platform" in
   macos-arm64|linux-x64) ;;
@@ -16,22 +15,9 @@ destination=$(cd "$destination" && pwd)
 archive="mlf-$MLF_SEED_VERSION-$platform.tar.gz"
 case "${MLF_SEED_TRANSPORT:-release}" in
   release)
+    : "${MLF_SEED_COMPILER_SHA256:?release requires a compiler pin}"
+    : "${MLF_SEED_MANAGER_SHA256:?release requires a manager pin}"
     gh release download "v$MLF_SEED_VERSION" --repo mlf-lang/mlf --pattern "$archive" --pattern SHA256SUMS --dir "$destination"
-    ;;
-  github-actions-artifact)
-    # Temporary, explicitly pinned transport for the original release bytes.
-    # Never select a new artifact or fall back after a release download fails.
-    : "${MLF_SEED_SOURCE_COMMIT:?artifact transport requires a source pin}"
-    : "${MLF_SEED_ARCHIVE_SHA256:?artifact transport requires an archive pin}"
-    : "${MLF_SEED_COMPILER_SHA256:?artifact transport requires a compiler pin}"
-    : "${MLF_SEED_MANAGER_SHA256:?artifact transport requires a manager pin}"
-    python3 "$root/tools/release/fetch-seed-artifact.py" \
-      --run-id "${MLF_SEED_ARTIFACT_RUN_ID:?artifact run pin required}" \
-      --artifact-id "${MLF_SEED_ARTIFACT_ID:?artifact ID pin required}" \
-      --name "${MLF_SEED_ARTIFACT_NAME:?artifact name pin required}" \
-      --sha256 "${MLF_SEED_ARTIFACT_SHA256:?artifact ZIP digest pin required}" \
-      --source "$MLF_SEED_SOURCE_COMMIT" --archive "$archive" \
-      --archive-sha256 "$MLF_SEED_ARCHIVE_SHA256" --destination "$destination"
     ;;
   *) printf 'Unsupported seed transport: %s\n' "$MLF_SEED_TRANSPORT" >&2; exit 2 ;;
 esac
