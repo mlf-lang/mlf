@@ -584,7 +584,7 @@ validateTargetWith cache p testing entry =
       else do
         fields
           target
-          "main modules dependencies link profile source-syntax no-prelude arguments stdin stdout"
+          "main modules dependencies profile source-syntax no-prelude arguments stdin stdout"
           ("target " ++ name)
         let dependencies = targetDependencyNames p target
         O.require
@@ -607,9 +607,6 @@ validateTargetWith cache p testing entry =
             (packageRoot p)
             (packageName p)
             (J.getObject "modules" target)
-        O.require
-          (S.elem eqString (J.getText "link" "separate" target) (O.words "separate source"))
-          "invalid link mode"
         O.require
           (eqString (J.getText "profile" "compact-gc" target) "compact-gc")
           "invalid runtime profile; expected compact-gc or omit profile"

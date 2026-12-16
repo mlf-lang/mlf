@@ -128,6 +128,30 @@ def check_rejections(compiler, manager, plans, output):
                     result.stderr.splitlines() == [b'mlfpkg: invalid runtime profile; expected compact-gc or omit profile'],
                     f'wrong test profile diagnostic for {profile!r}: {result.stderr!r}')
 
+    # Neither spelling selects a build strategy. Reject the field itself,
+    # before emitting a plan, including when a producer writes a JSON null.
+    for kind in ('executables', 'tests'):
+        row = {'main': 'Main.emlf'}
+        if kind == 'tests':
+            row['stdout'] = '42\n'
+        doc = dict(format=1, name='profiles', version='0.1.0', **{kind: {'hello': row}})
+        path.write_text(json.dumps(doc))
+        current_plan = run(command, path.parent)
+        require(json.loads(current_plan.stdout)['build_plan']['format'] == 'mlf-build-plan-v1',
+                f'no current plan for {kind}')
+        for legacy in ('source', 'separate', None):
+            row['link'] = legacy
+            path.write_text(json.dumps(doc))
+            result = run(command, path.parent, success=False)
+            require(result.returncode == 1 and not result.stdout and
+                    result.stderr.splitlines() == [b'mlfpkg: target hello: unknown field link'],
+                    f'wrong link rejection for {kind} and {legacy!r}: {result.stderr!r}')
+        del row['link']
+        path.write_text(json.dumps(doc))
+        restored = run(command, path.parent)
+        require(json.loads(restored.stdout)['build_plan']['format'] == 'mlf-build-plan-v1',
+                f'current {kind} plan did not recover after removing link')
+
     external = plans['multi'].parent
     preserved = output / 'previous-program'
     preserved.write_bytes(b'previous successful output')

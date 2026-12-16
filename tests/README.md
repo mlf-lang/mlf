@@ -390,6 +390,11 @@ requires 79 package executions (22 resolver, 29 source-package and 28 release).
 The separate target-dependency and scheduler fixture still completes in addition
 to those IDs and must print its successful completion before the group can pass.
 
+Of the 29 source-package cases, the former target `link` acceptance case now
+checks rejection on executable and test targets, then rebuilds and runs the
+current manifest on both backends. Its reviewed label changes in both the
+catalog and the golden inventory; the number and order of cases do not.
+
 The inventory was transcribed from the verified baseline and existing source
 registries. A deliberate coverage change must update it separately with a
 reviewable explanation of added or removed executions and aliases. Never

@@ -16,18 +16,15 @@
   "executables": {
     "bench": {
       "main": "Main.emlf",
-      "profile": "compact-gc",
-      "link": "source"
+      "profile": "compact-gc"
     },
     "build-backend": {
       "main": "BuildBackend.emlf",
-      "profile": "compact-gc",
-      "link": "source"
+      "profile": "compact-gc"
     },
     "build-linker": {
       "main": "BuildLinker.emlf",
-      "profile": "compact-gc",
-      "link": "source"
+      "profile": "compact-gc"
     }
   }
 }
