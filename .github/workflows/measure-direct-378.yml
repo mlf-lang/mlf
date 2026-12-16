@@ -1,0 +1,43 @@
+name: Measure direct runtime C compilation at 65dfc9d
+on:
+  push:
+    branches: ['ci/162-direct-paired-65dfc9d']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    if: github.repository == 'mlf-lang/mlf' && github.run_attempt == '1'
+    name: Six fresh A/B/C blocks (diagnostic only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm the exact PR head and the two measurement-only files
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 65dfc9de3e249f2c5d3637a075ce889626de6996
+          test "$(git rev-parse '65dfc9de3e249f2c5d3637a075ce889626de6996^{tree}')" = 03ada4bd946dcea91d69e713e91a184026f411f6
+          git diff --name-only HEAD^ HEAD | diff -u - <(printf '%s\n' .github/diagnostics/runtime_378.py .github/workflows/measure-direct-378.yml)
+      - uses: ./.github/actions/shared-ghc-install
+      - name: Build a fresh local producer for all three variants
+        run: python3 -B tools/shared/build.py --bootstrap-only --optimization 2 --ghc-jobs 4 --build-dir .mlf-build/shared-ghc
+      - name: Compare distinct fresh sessions with rotated order
+        run: python3 -B .github/diagnostics/runtime_378.py
+      - name: Retain diagnostic results including any failure
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: direct-runtime-378-measurement
+          retention-days: 14
+          if-no-files-found: error
+          include-hidden-files: true
+          path: |
+            .mlf-build/measure-378/summary.json
+            .mlf-build/measure-378/*/*/commands.json
+            .mlf-build/measure-378/*/*/*.build/build-report.json
+            .mlf-build/measure-378/*/runtime-objects/*/artifact.json
+            .mlf-build/shared-ghc/receipt.json
