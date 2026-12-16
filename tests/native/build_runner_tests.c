@@ -33,7 +33,18 @@ static char *finish(test_process p,int code) {
 static void state(const char *text,const char *id,const char *expected) {
     char needle[300]; snprintf(needle,sizeof(needle),"{\"id\":\"%s\",\"state\":\"%s\"",id,expected); check(strstr(text,needle)!=NULL,needle);
 }
-static long read_pid(const char *file) { if(!test_await(file,10)) { fprintf(stderr,"missing process marker: %s\n",file); check(0,"process marker created"); } char *text=test_read(file); check(text!=NULL,"read process marker"); long pid=strtol(text,NULL,10); free(text); check(pid>0,"valid process pid"); return pid; }
+static long parse_pid(const char *text) {
+    if(*text<'1' || *text>'9') return 0;
+    char *end;
+    errno=0;
+    long pid=strtol(text,&end,10);
+    return !errno && pid>0 && !strcmp(end,"\n") ? pid : 0;
+}
+static long read_pid(const char *file) {
+    if(!test_await(file,10)) { fprintf(stderr,"missing process marker: %s\n",file); check(0,"process marker created"); }
+    char *text=test_read(file); check(text!=NULL,"read process marker");
+    long pid=parse_pid(text); free(text); check(pid>0,"valid process pid"); return pid;
+}
 static void stopped(long pid) { double start=test_now(); while(test_alive(pid) && test_now()-start<10) test_pause(); check(!test_alive(pid),"descendant stopped"); }
 static void tree_pids(const char *file,long pids[3]) {
     char nested[4200]; pids[0]=read_pid(file); snprintf(nested,sizeof(nested),"%s.child",file); pids[1]=read_pid(nested); snprintf(nested,sizeof(nested),"%s.grandchild",file); pids[2]=read_pid(nested);
@@ -90,7 +101,12 @@ static void crash(int coordinator) {
     long runner_id=0;
     if(coordinator) { check(!fclose(f),"close owner plan"); char *owner[]={(char *)fixture,"owner",(char *)runner,plan_path,result_path,runnerpid,NULL}; process=test_spawn(owner); runner_id=read_pid(runnerpid); }
     else process=start(f);
-    long pids[3]; tree_pids(pidfile,pids); test_kill(process); check(test_wait(process,10)!=0,"crashed process exits nonzero"); tree_stopped(pids); if(coordinator) stopped(runner_id); ++checks;
+    long pids[3]; tree_pids(pidfile,pids);
+    if(coordinator) {
+        check(runner_id!=(long)process.id && runner_id!=test_pid() && test_alive(runner_id),"live runner distinct from coordinator");
+        for(int i=0;i<3;++i) check(runner_id!=pids[i],"runner distinct from task tree");
+    }
+    test_kill(process); check(test_wait(process,10)!=0,"crashed process exits nonzero"); tree_stopped(pids); if(coordinator) stopped(runner_id); ++checks;
 }
 static void cancellation(void) {
 #ifndef _WIN32
@@ -183,7 +199,24 @@ static void protocol(void) {
     check(test_wait(test_spawn(version),10)==0,"protocol capability"); ++checks;
 }
 static void runner_death(void) { crash(0); }
-static void coordinator_death(void) { crash(1); }
+static void coordinator_death(void) {
+    /* Force both bad observation points without racing a second process. */
+    char marker[4096],*temporary;
+    path(marker,sizeof(marker),"pid-publication");
+    FILE *f=test_stage_pid(marker,&temporary);
+    check(f!=NULL,"open staged pid");
+    check(!fflush(f) && ftell(f)==0 && !test_exists(marker),"empty pid is not visible");
+    check(fputs("12",f)>=0 && !fflush(f) && ftell(f)==2 && !test_exists(marker),"partial pid is not visible");
+    check(!test_commit_pid(f,0,temporary,marker) && !test_exists(marker),"failed pid write stays private");
+    check(!test_exists(temporary),"failed pid staging file removed");
+    check(test_publish_pid(marker,12345),"publish complete pid");
+    check(!test_exists(temporary),"staged pid was renamed"); free(temporary);
+    char *text=test_read(marker);
+    check(text && !strcmp(text,"12345\n") && parse_pid(text)==12345,"complete pid visible immediately"); free(text);
+    check(!parse_pid("") && !parse_pid("12") && !parse_pid("0\n") && !parse_pid("12\n34"),"reject incomplete or malformed pid");
+    check(!parse_pid(" 1\n") && !parse_pid("+1\n") && !parse_pid("99999999999999999999999\n"),"reject noncanonical or overflowing pid");
+    crash(1);
+}
 static void run_case(const char *id, void (*action)(void)) {
     if (!mlf_case_selected(id)) return;
     mlf_case_start(id);

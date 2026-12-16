@@ -91,19 +91,44 @@ static inline int test_wait(test_process p,double bound) {
 }
 static inline int test_exists(const char *path) { FILE *f=test_open(path,"rb"); if(!f) return 0; fclose(f); return 1; }
 static inline void test_touch(const char *path) { FILE *f=test_open(path,"wb"); if(!f) abort(); fclose(f); }
-static inline void test_write_pid(const char *path) {
-    /* Readiness must never expose an empty/partially written process ID. */
-    size_t size=strlen(path)+40; char *temporary=malloc(size); if(!temporary) abort();
-    snprintf(temporary,size,"%s.%ld.tmp",path,test_pid());
-    FILE *f=test_open(temporary,"wb"); if(!f) abort();
-    if(fprintf(f,"%ld\n",test_pid())<0 || fclose(f)) abort();
+/* Readers take the marker's existence as readiness. Stage beside the final
+ * path, close even after a write error, and publish only a complete record.
+ * The caller owns *temporary, including on failure. */
+static inline FILE *test_stage_pid(const char *path,char **temporary) {
+    size_t size=strlen(path)+40;
+    *temporary=malloc(size);
+    if(!*temporary) return NULL;
+    int n=snprintf(*temporary,size,"%s.%ld.tmp",path,test_pid());
+    if(n<0 || (size_t)n>=size) return NULL;
+    return test_open(*temporary,"wb");
+}
+static inline int test_commit_pid(FILE *f,int written,const char *temporary,const char *path) {
+    int ok=written && !ferror(f);
+    if(fclose(f)) ok=0;
 #ifdef _WIN32
     wchar_t *from=test_wide(temporary),*to=test_wide(path);
-    if(!from || !to || _wrename(from,to)) abort(); free(from); free(to);
+    ok=ok && from && to && MoveFileExW(from,to,0);
+    if(!ok && from) (void)DeleteFileW(from);
+    free(from); free(to);
 #else
-    if(rename(temporary,path)) abort();
+    ok=ok && rename(temporary,path)==0;
+    if(!ok) (void)remove(temporary);
 #endif
+    return ok;
+}
+static inline int test_publish_pid(const char *path,unsigned long pid) {
+    char *temporary;
+    FILE *f=test_stage_pid(path,&temporary);
+    int ok=0;
+    if(f) {
+        int written=fprintf(f,"%lu\n",pid)>0;
+        ok=test_commit_pid(f,written,temporary,path);
+    }
     free(temporary);
+    return ok;
+}
+static inline void test_write_pid(const char *path) {
+    if(!test_publish_pid(path,(unsigned long)test_pid())) abort();
 }
 static inline int test_await(const char *path,double bound) { double start=test_now(); while(!test_exists(path)) { if(test_now()-start>bound) return 0; test_pause(); } return 1; }
 static inline char *test_read(const char *path) {

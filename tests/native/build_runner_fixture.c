@@ -27,7 +27,7 @@ static int fixture(int argc,char **argv) {
      * every task even when the runner itself receives no signal. */
     if(argc==6 && !strcmp(argv[1],"owner")) {
         char *child[]={argv[2],argv[3],argv[4],NULL}; test_process p=test_spawn(child);
-        FILE *f=test_open(argv[5],"wb"); if(!f) return 25; fprintf(f,"%lu\n",(unsigned long)p.id); fclose(f);
+        if(!test_publish_pid(argv[5],(unsigned long)p.id)) return 25;
         return test_wait(p,30);
     }
     return 64;
