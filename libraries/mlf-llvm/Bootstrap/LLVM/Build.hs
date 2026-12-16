@@ -259,21 +259,6 @@ data CaptureUses = CaptureUses Bool IntSet (Maybe Int) CaptureSnapshots
 -- supporting ptr, i64, double, and 2-register CPR aggregates ({ i64, ptr }, { ptr, ptr }, { i64, i64 }).
 data JoinTarget = JoinTarget String [(String, String)] [Int]
 
-joinTargetLabel :: JoinTarget -> String
-joinTargetLabel (JoinTarget lbl _ _) = lbl
-
-joinTargetTypedParams :: JoinTarget -> [(String, String)]
-joinTargetTypedParams (JoinTarget _ ps _) = ps
-
-joinTargetParamTypes :: JoinTarget -> [String]
-joinTargetParamTypes (JoinTarget _ ps _) = L.map L.fst ps
-
-joinTargetParams :: JoinTarget -> [String]
-joinTargetParams (JoinTarget _ ps _) = L.map L.snd ps
-
-joinTargetStrictOrder :: JoinTarget -> [Int]
-joinTargetStrictOrder (JoinTarget _ _ order) = order
-
 zeroValueForType :: String -> String
 zeroValueForType ty =
   if eqString ty "ptr"

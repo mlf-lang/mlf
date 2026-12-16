@@ -5543,18 +5543,6 @@ wrapsCapturedFunction state arguments expression = case O.applications expressio
       _ -> False
   _ -> False
 
-finishWorker :: Int -> Map XName CGBinding -> IR.CoreExpr -> Build ()
-finishWorker arity = finishWorkerSized (arity, arity)
-
-finishOrdinary :: Int -> Map XName CGBinding -> IR.CoreExpr -> Build ()
-finishOrdinary arity = finishOrdinarySized (arity, arity)
-
-finishOrdinaryWithDemands :: Int -> Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build ()
-finishOrdinaryWithDemands arity = finishOrdinaryWithDemandsSized (arity, arity)
-
-finishOrdinaryBody :: Int -> Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build ()
-finishOrdinaryBody arity = finishOrdinaryBodySized (arity, arity)
-
 finishWorkerSized :: (Int, Int) -> Map XName CGBinding -> IR.CoreExpr -> Build ()
 finishWorkerSized arity scope expression = do
   state <- get
@@ -5845,9 +5833,6 @@ finishOrdinaryValue :: Map XName CGBinding -> IR.CoreExpr -> Build ()
 finishOrdinaryValue scope expression = do
   value <- evaluateBody scope expression
   emit ("  ret ptr " ++ value)
-
-finishOrdinaryBodySized :: (Int, Int) -> Maybe A.LetDemands -> Map XName CGBinding -> IR.CoreExpr -> Build ()
-finishOrdinaryBodySized = finishTransferBody Nothing
 
 finishTransferBody deferred arity demands scope expression =
   let finish = finishTransfer deferred arity Nothing

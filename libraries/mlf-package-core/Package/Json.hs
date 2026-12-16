@@ -224,15 +224,6 @@ stringChunksAt source start i chunks =
                               (escaped : stringSlice source start (i - start) : chunks)
                     else stringChunksAt source start (i + 1) chunks
 
-escapeAt :: String -> Int -> String -> Either String (String, Int)
-escapeAt source i acc =
-  do
-    boundValueShared4 <- escapedAt source i
-    case boundValueShared4 of
-      (escaped, next) ->
-        do
-          stringChunksAt source next next [escaped, acc]
-
 escapedAt :: String -> Int -> Either String (String, Int)
 escapedAt source i =
   if (i >= stringLength source)
