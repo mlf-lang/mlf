@@ -1,0 +1,45 @@
+name: Query JSON GHC prep measurement at ea66ab8a
+on:
+  push:
+    branches: ['ci/162-query-host-ea66ab8a']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    if: github.repository == 'mlf-lang/mlf' && github.run_attempt == '1'
+    name: Four fresh AB/BA blocks (diagnostic only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm the exact main revision and the two measurement-only files
+        run: |
+          set -euo pipefail
+          test "$(nproc)" -ge 4
+          test -z "${MLF_DIRECT_RUNTIME_SESSION:-}"
+          test "$(git rev-parse HEAD^)" = ea66ab8a6e94b342082a9af312f2544cfe961015
+          test "$(git rev-parse 'ea66ab8a6e94b342082a9af312f2544cfe961015^{tree}')" = 6d611872c8964ac2468191644696109a062cc507
+          git diff --name-only HEAD^ HEAD | diff -u - <(printf '%s\n' .github/diagnostics/query_162.py .github/workflows/measure-query-162.yml)
+      - uses: ./.github/actions/shared-ghc-install
+      - name: Build a fresh local producer for both -j1 and -j4 trials
+        run: python3 -B tools/shared/build.py --bootstrap-only --optimization 2 --ghc-jobs 4 --build-dir .mlf-build/shared-ghc
+      - name: Compare distinct fresh sessions with rotated order
+        run: python3 -B .github/diagnostics/query_162.py
+      - name: Retain diagnostic results including any failure
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: query-host-162-measurement
+          retention-days: 14
+          if-no-files-found: error
+          include-hidden-files: true
+          path: |
+            .mlf-build/study-query/summary.json
+            .mlf-build/study-query/*/receipt.json
+            .mlf-build/study-query/*/build-host-O*.stdout
+            .mlf-build/study-query/*/build-host-O*.stderr
+            .mlf-build/shared-ghc/receipt.json
