@@ -1,6 +1,11 @@
 # Inlining traversal and alias-copy diagnostic
 
-This historical experiment targets the LLVM sources at
+[The archived diagnostic and its seven admission controls](https://github.com/mlf-lang/mlf/tree/3c1e7bccf0ae1e313c003d49eb139ac7ba3476d5/tools/performance/inline-traversals)
+run only with their pinned inputs. The commands here and in
+[RESULTS.md](RESULTS.md) refer to historical checkouts, not to today's
+test suite. The summary and its original digests remain unchanged.
+
+The original experiment targets the LLVM sources at
 [`7bf7ac6d`](https://github.com/mlf-lang/mlf/tree/7bf7ac6db5e3db2daff2e0a1c249e68ae0db2d0c/tools/performance/inline-traversals).
 Use that revision and its matching producer, checked dependencies and curve
 configuration to reproduce the measurements below. The current compiler
@@ -102,7 +107,8 @@ missing target counters, differing output bytes, unexpected producer objects,
 and complete/cyclic dependency discovery under both normal Python and `-O`:
 
 ```sh
-# From the current repository root, supply only the two pinned source files.
+# From the archived diagnostic checkout (3c1e7bcc),
+# supply the two pinned source files from the original experiment.
 sources=$(mktemp -d)
 git archive 7bf7ac6db5e3db2daff2e0a1c249e68ae0db2d0c \
   libraries/mlf-llvm/Bootstrap/LLVM.hs \
