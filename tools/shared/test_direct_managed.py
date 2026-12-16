@@ -16,6 +16,131 @@ import direct_managed as E
 import run_direct
 
 
+class DirectRuntime(unittest.TestCase):
+    """Exercise the reader boundary independently of the real manager in full CI."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.out = self.root / 'ordered-map'
+        self.cache = self.root / 'runtime-objects'
+        self.out.mkdir()
+        self.cache.mkdir()
+        self.source = self.root / 'runtime/mlf_runtime.c'
+        self.source.parent.mkdir()
+        self.source.write_bytes(b'#include "dep.h"\n')
+        self.header = self.source.with_name('dep.h')
+        self.header.write_bytes(b'#define V 1\n')
+        self.driver = self.root / 'clang'
+        self.driver.write_bytes(b'driver')
+        self.receipt = self.root / 'producer/receipt.json'
+        self.tool = self.receipt.parent / 'bin/compiler-tests'
+        self.tool.parent.mkdir(parents=True)
+        self.tool.write_bytes(b'tool')
+        self.receipt.write_text(json.dumps({'outputs': {'compiler-tests': E.direct.identified(self.tool)}}))
+        (self.root / 'receipt.json').write_text(json.dumps({'producer': E.direct.identified(self.receipt)}))
+        self.argv = [str(self.driver), '-O2', '-std=c11', '-I' + str(self.source.parent),
+                     '-c', str(self.source), '-o', str(self.out / 'runtime.o')]
+        self.runner = types.SimpleNamespace(output=self.out, receipt={'commands': []}, run=mock.Mock())
+        self.session = mock.patch.dict(os.environ, {E.direct.RUNTIME_SESSION: str(self.root)})
+        self.session.start()
+        self.addCleanup(self.session.stop)
+        patcher = mock.patch.object(E.direct, 'ROOT', self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def evidence(self, *, cached=True):
+        work = self.out / 'compile.build'
+        work.mkdir(exist_ok=True)
+        key = 'a' * 64
+        store = self.cache / key
+        store.mkdir(exist_ok=True)
+        (store / 'object.o').write_bytes(b'runtime')
+        (work / 'runtime.o').write_bytes(b'runtime')
+        (work / 'runtime.i').write_bytes(b'expanded')
+        files = {'object.o': E.direct.sha(work / 'runtime.o')}
+        variant = dict(target='triple', version='version', preprocessed_sha256=E.direct.sha(work / 'runtime.i'))
+        deps = {str(p): E.direct.sha(p) for p in [self.source, self.header]}
+        inputs = dict(clang=E.direct.identified(self.driver), flags=self.argv[1:4], source=str(self.source),
+                      native={'direct-runtime-v1': variant}, compiler_dependencies=deps)
+        stamp = store / 'artifact.json'
+        stamp.write_text(json.dumps(dict(key=key, files=files, inputs=inputs)))
+        build = dict(kind='test driver C object', cached=cached, key=key)
+        obj = dict(build, directory=str(store), files=files, artifact_sha256=E.direct.sha(stamp))
+        commands = []
+        prefix = self.argv[:4]
+        source = str(self.source)
+        args = [[str(self.driver), '-dumpmachine'], [str(self.driver), '--version'],
+                prefix + ['-E', '-dD', source], prefix + ['-M', '-MT', 'test-driver', source]]
+        if not cached:
+            args.append(self.argv[:-1] + [str(store / 'object.o')])
+        for i, argv in enumerate(args):
+            stdout, stderr = work / str(i), work / (str(i) + '.stderr')
+            stdout.write_text(['triple\n', 'version', '', '', ''][i])
+            stderr.write_bytes(b'')
+            commands.append(dict(argv=argv, stdout=str(stdout), stderr=str(stderr), exit_code=0))
+        report = work / 'build-report.json'
+        report.write_text(json.dumps(dict(complete=True, cache_directory=str(self.cache), builds=[build],
+                                          runtime_objects=[obj], commands=commands)))
+        raw = work / 'progress'
+        raw.write_bytes(b'' if cached else b'Building test driver C object\n')
+        result = {'stderr_sha256': E.direct.sha(raw)}
+        return report, result
+
+    def test_checked_copy_and_real_miss_diagnostic(self):
+        def prepare(name, command, **kwargs):
+            self.assertEqual((name, kwargs), ('compile', dict(expected=b'', timeout=120)))
+            self.assertEqual(command, [self.tool, 'prepare-direct-runtime', self.tool.parent / 'emlf',
+                                       str(self.driver), self.cache, self.out / 'compile.build', '-O2'])
+            report, result = self.evidence(cached=False)
+            self.runner.receipt['commands'].append(result)
+            self.assertEqual(E.direct.command_diagnostics(command, E.direct.RUNTIME_PROGRESS), ([], b''))
+            warning = E.direct.RUNTIME_PROGRESS + b'warning\n'
+            self.assertEqual(E.direct.command_diagnostics(command, warning), ([], warning))
+
+        self.runner.run.side_effect = prepare
+        E.direct.compile_runtime(self.runner, self.receipt, 'compile', self.argv, timeout=120)
+        self.assertEqual((self.out / 'runtime.o').read_bytes(), b'runtime')
+        self.assertIs(self.runner.receipt['runtime_objects'][0]['cached'], False)
+        with self.assertRaises(ValueError):
+            E.direct.compile_runtime(self.runner, self.receipt, 'compile', self.argv, timeout=120)
+
+    def test_standalone_and_instrumented_use_real_command(self):
+        for argv in [self.argv[:2] + ['-DTRACE=1'] + self.argv[2:],
+                     self.argv[:1] + ['-O3'] + self.argv[2:], self.argv]:
+            if argv == self.argv:
+                del os.environ[E.direct.RUNTIME_SESSION]
+            E.direct.compile_runtime(self.runner, self.receipt, 'compile', argv, timeout=180)
+            self.runner.run.assert_called_with('compile', argv, timeout=180)
+
+    def test_reject_missing_and_changed_producer(self):
+        self.receipt.write_text('{}')
+        with self.assertRaises(ValueError):
+            E.direct.compile_runtime(self.runner, self.receipt, 'compile', self.argv, timeout=120)
+        self.runner.run.assert_not_called()
+
+    def test_warm_requires_exact_identity_and_complete_diagnostics(self):
+        report, result = self.evidence()
+        read = E.direct.checked_runtime_evidence
+        self.assertIs(read(report, self.cache, self.argv, result)['cached'], True)
+        for change in [[self.argv[0], '-O0', *self.argv[2:]], self.argv[:2] + ['-DINSTRUMENT'] + self.argv[2:]]:
+            with self.assertRaises(ValueError):
+                read(report, self.cache, change, result)
+        with self.assertRaises(ValueError):
+            read(report, self.cache, self.argv, {'stderr_sha256': '0' * 64})
+        for target in [self.source, self.header, self.driver, report.parent / '0', report.parent / '1',
+                       report.parent / 'runtime.i', report.parent / '3.stderr', report.parent / 'runtime.o',
+                       self.cache / ('a' * 64) / 'object.o', self.cache / ('a' * 64) / 'artifact.json']:
+            old = target.read_bytes()
+            try:
+                target.write_bytes(old + b'x')
+                with self.subTest(target=target), self.assertRaises(ValueError):
+                    read(report, self.cache, self.argv, result)
+            finally:
+                target.write_bytes(old)
+
+
 class FrontendGroups(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

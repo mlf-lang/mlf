@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 from default_stdlib import configuration
-from test_direct import CommandRunner, authenticate_build, sha
+from test_direct import CommandRunner, authenticate_build, compile_runtime, sha
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = ROOT / 'tests/shared-host/QueryJsonProbe.hs'
@@ -133,7 +133,7 @@ def main():
         for optimization in ['0', '2']:
             program = output / ('native-O' + optimization)
             runtime = output / ('runtime-O' + optimization + '.o')
-            runner.run('compile-runtime-O' + optimization, [native['clang'], '-O' + optimization,
+            compile_runtime(runner, receipt, 'compile-runtime-O' + optimization, [native['clang'], '-O' + optimization,
                        '-std=c11', *native['runtime_flags'], '-I' + str(ROOT / 'runtime'),
                        '-c', ROOT / 'runtime/mlf_runtime.c', '-o', runtime], timeout=180)
             artifact(runtime)

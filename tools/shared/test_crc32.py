@@ -12,7 +12,7 @@ import shutil
 import sys
 
 from default_stdlib import configuration
-from test_direct import CommandRunner, authenticate_build, sha, verify_file
+from test_direct import CommandRunner, authenticate_build, compile_runtime, sha, verify_file
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = NATIVE = ROOT / 'tools/shared/fixtures/ByteArrayCRC32.hs'
@@ -101,7 +101,7 @@ def main():
         llvm = output / 'program.ll'
         llvm.write_bytes(emitted.stdout)
         artifact(llvm)
-        runner.run('compile-runtime', [native['clang'], '-O2', '-std=c11',
+        compile_runtime(runner, build_receipt, 'compile-runtime', [native['clang'], '-O2', '-std=c11',
                    *native['runtime_flags'], '-I' + str(ROOT / 'runtime'), '-c',
                    ROOT / 'runtime/mlf_runtime.c', '-o', output / 'runtime.o'], timeout=120)
         artifact(output / 'runtime.o')

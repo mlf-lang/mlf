@@ -112,7 +112,7 @@ def main():
         except OSError:
             cores = 1
         groups = frontend_groups if (cores or 1) >= len(test_direct.FRONTEND_PARTS) else None
-        test_direct.main(runner_factory=ManagedRunner, frontend_groups=groups)
+        test_direct.main(runner_factory=ManagedRunner, frontend_groups=groups, runtime_service=True)
 
 
 if __name__ == '__main__':

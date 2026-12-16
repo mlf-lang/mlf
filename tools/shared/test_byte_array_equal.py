@@ -10,7 +10,7 @@ import shutil
 import sys
 
 from default_stdlib import configuration
-from test_direct import CommandRunner, authenticate_build, sha, verify_file
+from test_direct import CommandRunner, authenticate_build, compile_runtime, sha, verify_file
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / 'tools/shared/fixtures/byte-array-equal'
@@ -130,7 +130,7 @@ def main():
         record['direct_runtime_cases'] = []
         for opt in ['0', '2']:
             runtime = output / ('runtime-O' + opt + '.o')
-            runner.run('compile-runtime-O' + opt, [native['clang'], '-O' + opt, '-std=c11',
+            compile_runtime(runner, receipt, 'compile-runtime-O' + opt, [native['clang'], '-O' + opt, '-std=c11',
                        *native['runtime_flags'], '-I' + str(ROOT / 'runtime'), '-c',
                        ROOT / 'runtime/mlf_runtime.c', '-o', runtime], timeout=120)
             artifact(runtime)

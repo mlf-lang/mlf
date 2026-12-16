@@ -6,7 +6,7 @@ import json
 import sys
 
 from default_stdlib import configuration
-from test_direct import CommandRunner, authenticate_build, sha
+from test_direct import CommandRunner, authenticate_build, compile_runtime, sha
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'libraries/mlf-inference/Bootstrap/Classes.hs'
@@ -79,7 +79,7 @@ def main(argv=None, *, runner_factory=CommandRunner, authenticate=authenticate_b
                              '--emit-llvm-gc', fixture], timeout=240)
         llvm = output / 'program.ll'; llvm.write_bytes(emitted.stdout)
         runtime = output / 'runtime.o'
-        runner.run('runtime', [native['clang'], '-O2', '-std=c11', *native['runtime_flags'],
+        compile_runtime(runner, receipt, 'runtime', [native['clang'], '-O2', '-std=c11', *native['runtime_flags'],
                    '-I' + str(ROOT / 'runtime'), '-c', ROOT / 'runtime/mlf_runtime.c', '-o', runtime], timeout=120)
         lanes = {'interpreter': [build / 'bin/emlf', '-i', ROOT / 'libraries/mlf-foundation', '--run', fixture, '--']}
         for optimization in ['0', '2']:
