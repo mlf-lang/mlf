@@ -60,12 +60,20 @@ mlfpkg pack ./greeting-release ./greeting.mlfr
 ```
 
 The command refuses an existing asset and prints its `asset_sha256` and the
-manifest's `sha256` as JSON. A `.mlfr` is a format-1 JSON envelope containing the
-exact `release.json` text and checked metadata/object text for each crate. There
-are no arbitrary filenames, executable permissions, links, or extraction hooks.
-The importer only writes `release.json` and fixed `crates/<128-hex-key>/unit.*`
-paths after validating the entire inventory. The first version is uncompressed;
-large libraries therefore trade download size for a small native implementation.
+manifest's `sha256` as JSON. A `.mlfr` is a format-2 JSON envelope containing the
+exact `release.json` text and canonical Base64 for both checked files per crate
+(`metadata_base64` and `object_base64`). There are no arbitrary filenames,
+executable permissions, links, compression, or extraction hooks. The importer
+only writes `release.json` and fixed `crates/<128-hex-key>/unit.*` paths after
+validating the entire inventory.
+
+The former format-1 **transport** is rejected. Repack a current, verified
+release directory; publish the new asset and update the consumer's asset digest
+and lock. Rebuild the directory first if its compiler or artifacts are stale,
+and update the manifest digest when its bytes change. The **release manifest**
+itself is still format 1. Fresh extraction receipts bind the asset and manifest
+digests. A stale receipt causes offline re-extraction from an intact current
+download, not a code rebuild or a forced download.
 
 After uploading that asset to an exact version tag, a consumer can declare:
 
@@ -151,7 +159,7 @@ required. Failed uploads leave the draft unpublished for inspection.
 
 ## Compiler compatibility
 
-Release format 1 requires the exact producing compiler SHA-256 and the same
+Release manifest format 1 requires the exact producing compiler SHA-256 and the same
 implicit-Prelude mode. Export currently uses the ordinary implicit-Prelude mode.
 The compiler path and package-manager path do not affect release compatibility.
 Exact compiler identity is intentionally conservative; cross-version or

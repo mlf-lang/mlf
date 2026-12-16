@@ -328,7 +328,7 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
     source,manifest,manifest_raw,keys=seed_bundle('binary-source',binary_closure,False)
     key=keys[1];release_root_pair=binary_closure[1]
     legacy_cases = {
-        'distribution-format1-compatibility', 'distribution-format1-compatibility-formal',
+        'distribution-retired-text-envelope',
         'distribution-repack-legacy', 'distribution-format2-old-pair', 'distribution-format2-old-pair-formal',
     }
     current_asset = selection is None or selection.startswith('distribution-') and selection not in legacy_cases
@@ -353,6 +353,9 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
         if error is not None:
             invoke('distribution-'+name,'distribution-unpack',source,destination,expected_digest,
                    expected_status=1,expected_stderr=('mlfpkg: '+error+'\n').encode())
+            if error == 'unsupported checked release asset format':
+                require(not destination.exists() and not (case/'manifest.json').exists(),
+                        'unsupported transport staged or published a release')
         else:
             decoded=json.loads(invoke('distribution-'+name,'distribution-unpack',source,destination,expected_digest))
             wanted=json.loads(env['manifest']);independent,_,wanted_keys=manifest_for(pairs,legacy)
@@ -373,7 +376,7 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
     if selection is None or selection in legacy_cases:
         _,old_manifest,old_raw,old_keys=seed_bundle('legacy-source',legacy_closure,True)
         legacy_envelope={'format':1,'manifest':old_raw.decode(),'crates':[{'key':k,'metadata':pair[0].decode('utf-8'),'object':pair[1].decode('utf-8')} for k,pair in zip(old_keys,legacy_closure)]}
-        unpack_case('format1-compatibility',legacy_envelope,sha(old_raw),legacy_closure,legacy=True)
+        unpack_case('retired-text-envelope',legacy_envelope,sha(old_raw),error='unsupported checked release asset format')
     if wants('distribution-repack-legacy', 'distribution-format2-old-pair', 'distribution-format2-old-pair-formal'):
         legacy_asset=distro/'legacy-repacked.mlfr'
         legacy_receipt=json.loads(invoke('distribution-repack-legacy','distribution-pack',distro/'legacy-source',legacy_asset))
@@ -387,6 +390,10 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
                 require(base64.b64decode(row[field],validate=True)==data and base64.b64encode(data).decode()==row[field],'repack preserves both old artifact pairs and canonical base64')
         unpack_case('format2-old-pair',legacy_repacked,sha(old_raw),legacy_closure,legacy=True)
     if current_asset:
+        # Neither an otherwise valid text asset nor a current payload with
+        # only the outer version downgraded can cross the extraction boundary.
+        old_version=copy.deepcopy(envelope);old_version['format']=1
+        unpack_case('retired-envelope-current-payload',old_version,sha(manifest_raw),error='unsupported checked release asset format')
         wrong=copy.deepcopy(envelope);wrong['format']=3
         unpack_case('wrong-version',wrong,sha(manifest_raw),error='unsupported checked release asset format')
         missing=copy.deepcopy(envelope);missing['crates']=[]

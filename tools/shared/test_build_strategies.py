@@ -174,6 +174,44 @@ def check_rejections(compiler, manager, plans, output):
     require(preserved.read_bytes() == b'previous successful output', 'stale plan replaced the old executable')
 
 
+def check_transport_receipts(manager, case, root, bundle, pins):
+    # Retain a complete, correctly pinned extraction and change only the asset.
+    # Neither the pre-binding receipt nor one for a different asset attests it.
+    active = json.loads((bundle / 'files.json').read_bytes())
+    require(active['format'] == 2 and active['manifest_sha256'] == pins['sha256'] and
+            active['asset_sha256'] == pins['asset_sha256'], 'receipt is not bound to both release pins')
+    stale = {'format': 1, 'manifest_sha256': pins['sha256'], 'files': active['files']}
+    retired = json.loads((bundle / 'package.mlfr').read_bytes())
+    require(retired['format'] == 2 and json.loads(retired['manifest'])['format'] == 1,
+            'release transport and manifest formats are distinct')
+    retired['format'] = 1
+    raw = json.dumps(retired).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    copied = bundle.parent / digest
+    shutil.copytree(bundle / 'bundle', copied / 'bundle')
+    (copied / 'package.mlfr').write_bytes(raw)
+    consumer = manifest(case / 'retired', 'consumer', dependencies={'numbers-lib': dict(pins, asset_sha256=digest)},
+                        executables={'hello': {'main': 'Main.emlf'}})
+    shutil.copyfile(root.parent / 'Main.emlf', consumer.parent / 'Main.emlf')
+    for receipt in (stale, active):
+        (copied / 'files.json').write_text(json.dumps(receipt))
+        result = run([manager, '--offline', '--manifest', consumer, '--cache-dir', bundle.parent.parent, 'plan'],
+                     case, success=False)
+        require(result.returncode == 1 and not result.stdout and
+                result.stderr.splitlines() == [b'mlfpkg: unsupported checked release asset format'],
+                f'cached retired asset did not reach the transport check: {result.stderr!r}')
+
+    # A retained format-2 asset can always repair a stale receipt offline.
+    stamp = bundle / 'files.json'
+    stamp.write_text(json.dumps(stale))
+    run([manager, '--offline', '--manifest', root, '--build-dir', case / 'planner', '--locked', 'plan'], case)
+    require(json.loads(stamp.read_bytes()) == active, 'offline receipt repair did not preserve the verified bundle')
+    # An equivalent JSON encoding distinguishes a true warm hit from re-extraction.
+    untouched = stamp.read_bytes() + b'\n'
+    stamp.write_bytes(untouched)
+    return untouched
+
+
 def check_offline_release(compiler, manager, plans, output):
     case = output / 'offline-release'
     case.mkdir()
@@ -194,8 +232,11 @@ def check_offline_release(compiler, manager, plans, output):
     shutil.copyfile(asset, bundle / 'package.mlfr')
     args = [manager, '--offline', '--manifest', root, '--build-dir', case / 'planner']
     run([*args, 'lock'], case)
+    untouched = check_transport_receipts(manager, case, root, bundle, pins)
     plan = case / 'release-plan.json'
     plan.write_bytes(run([*args, '--locked', 'plan'], case).stdout)
+    require((bundle / 'files.json').read_bytes() == untouched,
+            'valid current receipt was rewritten instead of reusing the warm extraction')
     require(json.loads(plan.read_bytes())['build_plan']['resolver-cache'] == str(resolver),
             'plan did not record the effective resolver cache from --build-dir')
     new_cache, program = case / 'compiler-cache', case / 'hello'

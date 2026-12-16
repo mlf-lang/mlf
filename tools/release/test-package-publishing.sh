@@ -16,7 +16,7 @@ cat > "$MLF_PACKAGE_MANAGER" <<'SH'
 set -euo pipefail
 test "$#" -eq 3 && test "$1" = pack
 test ! -e "$3"
-jq -n --rawfile manifest "$2/release.json" '{format:1,manifest:$manifest,crates:[]}' > "$3"
+jq -n --rawfile manifest "$2/release.json" '{format:2,manifest:$manifest,crates:[]}' > "$3"
 manifest=$(shasum -a 256 "$2/release.json" | awk '{print $1}')
 asset=$(shasum -a 256 "$3" | awk '{print $1}')
 jq -n --arg manifest "$manifest" --arg asset "$asset" '{sha256:$manifest,asset_sha256:$asset}'
