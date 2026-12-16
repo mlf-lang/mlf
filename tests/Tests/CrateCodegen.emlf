@@ -17,6 +17,7 @@ import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.OpenFragment as Open
 import qualified Bootstrap.Data as Data
 import qualified Bootstrap.ArtifactStorage as Storage
+import qualified Bootstrap.Bitstream as Wire
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.CrateCodegen as Cache
 import qualified Bootstrap.NativeCrate as NativeCrate
@@ -551,10 +552,25 @@ pooledFailures prefix iface payload = do
         Nothing -> return ()
         Just changed -> case pooledPacket iface (Separate.pack ((:) pool ((:) (Separate.pack changed) []))) of
           (,) declared packet -> do
-            _ <- H.right (Artifact.decodeObject declared packet)
+            forgedObject <- H.right (Artifact.decodeObject declared packet)
             let forged = prefix ++ ".bad-context"
-            writeFile (forged ++ ".mlfci") (Artifact.encodeInterface declared)
-            writeFile (forged ++ ".mlfco") packet
+            -- Preserve the exact poison through the current writer and reader.
+            -- A format or checksum rejection would not exercise the linker.
+            published <- Artifact.writeObjectEither forged forgedObject
+            _ <- H.right published
+            rawInterface <- Storage.readRaw (forged ++ ".mlfci")
+            interfaceBytes <- H.right rawInterface
+            metadataMagic <- Wire.hasMagic interfaceBytes
+            rawObject <- Storage.readRaw (forged ++ ".mlfco")
+            objectBytes <- H.right rawObject
+            graphMagic <- Wire.hasMagic objectBytes
+            envelope <- Artifact.envelopeHasFamily objectBytes
+            H.assert (metadataMagic && (graphMagic || envelope)) "expected current binary context fixture"
+            loaded <- Artifact.readInterface (forged ++ ".mlfci")
+            admitted <- H.right loaded
+            readBack <- Artifact.readObject (forged ++ ".mlfco") admitted
+            restored <- H.right readBack
+            H.assert (eqString (Artifact.encodeObject restored) packet) "binary admission changed the forged pooled context"
             linked <- Artifact.linkCheckedFile (forged ++ ".mlfci")
             case linked of
               Left message -> H.assert (H.contains "datatype context mismatch" message) message

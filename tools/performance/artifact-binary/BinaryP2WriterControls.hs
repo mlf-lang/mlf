@@ -127,6 +127,17 @@ expectFailure ref label reason action = do
  check ref "publication-failure" label $ case result of
   Left err -> reason `isInfixOf` displayException err
   Right _ -> False
+-- A valid schema and checksum, but a retired built-in identity. Confirm
+-- both immediate admission and a fresh disk read reach the ownership check.
+staleIdentity ref directory = do
+ let path = directory </> "stale-builtin8.mlfci"
+     reason = "stale or forged builtin crate identity"
+     stale = base "mlf:builtin-shared-haskell-v1:8"
+ A.PublishedMetadata _ admitted <- A.publishMetadata (H.literal path) stale >>= right "publish stale metadata"
+ BS.readFile path >>= frame ref "stale metadata" 3
+ reject ref "stale metadata admission" reason admitted
+ A.readInterface (H.literal path) >>= reject ref "stale metadata disk read" (path ++ ": " ++ reason)
+
 -- The raw structural codec still represents the Boolean slot, but a set
 -- bit is no longer a semantic object. Use the original empty inventory's
 -- actual scalar checksum, not a broken metadata/body association.
@@ -175,13 +186,14 @@ main = do
  count <- newIORef Map.empty
  check count "crc-vector" "independent standard CRC vector" (crc32 (BC.pack "123456789") == 0xcbf43926)
  retiredModes count directory
+ staleIdentity count directory
  let iface = base "write:λ\x1f642"
      independent = [unit "First" [declA] [declA] (T.XIntTerm 10),
                     unit "Second" [declB] [declB] (T.XIntTerm 20)]
      allCases = [(label, expectedObject iface fragments, A.makeObject iface fragments)
                 | (label,fragments) <- fragmentCases ++ [("independent-layouts",independent)]]
-     -- Unequal header/body contexts are RAW wire cases only here.
-     publicSuccess = ["empty","int","unicode","shared-layout","checked","independent-layouts"]
+     ordinary = ["empty","int","unicode","shared-layout","checked","independent-layouts"]
+     mismatched = ["different-header-body","header-only","body-only"]
  forM_ (zip [0::Int ..] allCases) $ \(i,(label,expected,actual)) -> do
   let root = directory </> show i
       textPrefix = root ++ "-text"
@@ -202,7 +214,16 @@ main = do
    first <- BS.readFile (root ++ "-0" ++ suffix)
    second <- BS.readFile (root ++ "-1" ++ suffix)
    check count "paired-byte-equality" label (first == second)
-  if label `elem` publicSuccess then forM_ [textPrefix,root ++ "-0",root ++ "-1"] $ \prefix -> publicRead count prefix expected else pure ()
+  if label `elem` ordinary
+   then forM_ [textPrefix,root ++ "-0",root ++ "-1"] $ \prefix -> publicRead count prefix expected
+   else do
+    unless (label `elem` mismatched) (fail ("unclassified public object: " ++ label))
+    -- Both writers emitted identical bytes. Read them through the public
+    -- path before proving that only the linker rejects the inconsistent data.
+    let prefix = root ++ "-0"
+    publicRead count prefix expected
+    linked <- A.linkCheckedFile (H.literal (prefix ++ ".mlfci"))
+    reject count label "inference fragment datatype context mismatch" linked
  let expected = expectedObject iface []
      actual = A.makeObject iface []
      baseline = directory </> "0-0"
@@ -244,9 +265,9 @@ main = do
  body <- A.readObject (H.literal (wrongPrefix ++ ".mlfco")) wrongIface
  reject count "body fingerprint" (wrongPrefix ++ ".mlfco: crate object checksum mismatch") body
  observed <- readIORef count
- let expectedCounts = Map.fromList [("crc-vector",1),("independent-envelope",38),("raw-interface",18),
+ let expectedCounts = Map.fromList [("crc-vector",1),("independent-envelope",39),("raw-interface",18),
        ("raw-object",20),("new-wire-not-legacy",36),("paired-byte-equality",18),
-       ("public-interface",18),("public-object",18),("corruption-rejection",9),("current-envelope",3),
+       ("public-interface",21),("public-object",21),("corruption-rejection",14),("current-envelope",3),
        ("publication-failure",6),("first-write-no-interface",2),("temporary-cleanup",4)]
  unless (observed == expectedCounts) (fail ("binary writer control inventory: " ++ show observed))
- putStrLn "PASS actual binary P2 writers: 191 checks; 9 raw cases, 6 public-reader successes, 9 rejections, 6 publication failures; envelope/CRC and semantic round trips"
+ putStrLn "PASS actual binary P2 writers: 203 checks; 9 raw cases, 9 binary public-reader successes, 14 rejections, 6 publication failures; envelope/CRC and semantic round trips"
