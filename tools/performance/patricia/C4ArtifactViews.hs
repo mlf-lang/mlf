@@ -32,19 +32,12 @@ main :: IO ()
 main = do
   arguments <- getArgs
   case arguments of
-    [closedPrefix, openPrefix, destination] -> do
-      closed <- readObject closedPrefix
+    [openPrefix, destination] -> do
       opened <- readObject openPrefix
-      unless (not (Artifact.openMarked closed) && Artifact.openMarked opened)
-        (errorWithoutStackTrace "expected closed reference and open candidate")
-      -- This compatibility view is retained as evidence, not a byte-equality
-      -- oracle or permission to discard metadata differences.
-      Artifact.writeObjectEither (B.literal (destination ++ "/" ++ "legacy"))
-        (Artifact.legacyObject opened) >>= right "write explicit legacy view"
-      oldLinked <- Artifact.linkCheckedFile (B.literal (closedPrefix ++ ".mlfci")) >>= right "link closed reference"
-      newLinked <- Artifact.linkCheckedFile (B.literal (openPrefix ++ ".mlfci")) >>= right "link open candidate"
-      saveLinked destination "crate" oldLinked
-      saveLinked destination "session" newLinked
+      unless (Artifact.openMarked opened)
+        (errorWithoutStackTrace "expected a current open artifact")
+      linked <- Artifact.linkCheckedFile (B.literal (openPrefix ++ ".mlfci")) >>= right "link open candidate"
+      saveLinked destination "session" linked
       case opened of
         Artifact.OpenCrateObject iface package -> do
           imported <- Artifact.loadInterfaces
@@ -64,4 +57,4 @@ main = do
               bytes >>= right "save actual dependency bytes") (zip ([0..] :: [Int]) imported)
           putStrLn ("PASS C4 public views " ++ show (length audited) ++ " " ++ show (length imported))
         _ -> errorWithoutStackTrace "unreachable non-open candidate"
-    _ -> errorWithoutStackTrace "usage: closed-prefix open-prefix fresh-view-directory"
+    _ -> errorWithoutStackTrace "usage: open-prefix fresh-view-directory"

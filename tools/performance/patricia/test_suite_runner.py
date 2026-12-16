@@ -117,6 +117,8 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
             out_idx = argv.index("--output") + 1
             stage_out = Path(argv[out_idx])
             if stage == "files":
+                self.assertNotIn("--reference-source", argv)
+                self.assertNotIn("--reference-producer", argv)
                 prefix_idx = argv.index("--builtin-prefix") + 1
                 self.assertEqual(Path(argv[prefix_idx]), self.output.resolve() / "builtin" / "builtin")
             self.write_stage_receipt(stage_out, expected_by_stage[stage], complete=True)

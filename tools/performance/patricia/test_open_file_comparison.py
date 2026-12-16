@@ -422,6 +422,81 @@ class RootPackageComparatorControls(ComparatorControls):
             self.assertEqual(C.text(ci[11]), hashlib.sha256(files['.mlfco']).hexdigest())
         self.assertEqual(negatives[2]['open_files'], self.data['open_files'])
 
+class FrozenSessionControls(unittest.TestCase):
+    """The real runner consumes a semantic reference and current owners only."""
+
+    def setUp(self):
+        import json
+        data = fixture(8)
+        _, _, units = C.fields(C.decoded(data['closed_files']['.mlfco'], 4), 243, 3)
+        _, package = fixture_package(data['open_files']['.mlfco'])
+        package = list(C.fields(package, 430, 6))
+        self.fragments, expected = [], []
+        encode = lambda value: ''.join(str(ord(ch)) + '_' for ch in value)
+        self.groups = []
+        for member, unit, fragment in zip(['main', 'unused'], C.items(units), C.items(package[5])):
+            header, term = C.fields(unit, 241, 2)
+            legacy = 'Query_' + encode('fixture') + 'z_' + encode(member)
+            expected.append(N(241, N(240, S(legacy), *C.fields(header, 240, 8)[1:]), term))
+            owner = C.pack(['MLF-OPEN-GROUP-3', 'fixture', C.pack([C.pack(['raw', member])])])
+            self.groups.append(owner)
+            self.fragments.append(N(401, S(owner), *C.fields(fragment, 401, 7)[1:]))
+        package[5] = L(self.fragments)
+        self.opened = refresh(N(430, *package), schema=8)
+        self.reference = json.loads(json.dumps({'interface': iface(''), 'units': expected,
+                                               'linked': linked()}))
+        self.selected = C.tree_document([
+            N(84, L([]), N(75, X(111, 'main'), N(77, I(7)), N(70, X(111, 'main'))))], 6)
+
+    def compare(self, opened):
+        return C.compare_frozen_file(self.reference, opened, [], opened, self.selected)
+
+    def test_current_owners_and_complete_projected_link(self):
+        report = self.compare(self.opened)
+        self.assertEqual(report['comparison'], 'frozen-semantic-to-8')
+        self.assertEqual(report['entry_selection']['selected_groups'], self.groups[:1])
+        self.assertEqual(report['entry_selection']['omitted_declarations'], ['unused'])
+        self.assertEqual(report['fragment_count'], 2)
+
+    def test_current_corruption_matrix_preserves_fault_boundaries(self):
+        cases = C.make_current_negatives(self.opened)
+        self.assertEqual([row['expected_helper_exit'] for row in cases], [1, 0, 1])
+        self.assertEqual([row['required_error_fragment'] for row in cases],
+                         ['open crate fragment fingerprint mismatch', None, 'open crate SHA mismatch'])
+        for row in cases[:2]:
+            self.assertNotEqual(row['files']['.mlfco'], self.opened['.mlfco'])
+            self.assertEqual(C.text(C.fields(C.decoded(row['files']['.mlfci'], 3))[11]),
+                             hashlib.sha256(row['files']['.mlfco']).hexdigest())
+        with self.assertRaisesRegex(C.ComparisonError, 'used-name inventory'):
+            self.compare(cases[1]['files'])
+        self.assertEqual(cases[2]['files']['.mlfco'], self.opened['.mlfco'])
+        with self.assertRaisesRegex(C.ComparisonError, 'open object SHA mismatch'):
+            self.compare(cases[2]['files'])
+
+    def test_historical_owner_not_accepted_as_current(self):
+        _, package = fixture_package(self.opened['.mlfco'])
+        fs = list(C.fields(package))
+        old = C.fields(C.fields(C.independent_reference(self.reference['units'][0]))[0])[0]
+        for invalid in [old, S(C.pack(['MLF-OPEN-GROUP-1', 'fixture', C.pack(['main'])]))]:
+            fs[5] = L([N(401, invalid, *C.fields(self.fragments[0])[1:]), self.fragments[1]])
+            with self.assertRaisesRegex(C.ComparisonError, 'ordered fragment identity changed'):
+                self.compare(refresh(N(430, *fs), schema=8))
+
+    def test_old_wire_is_not_a_current_semantic_positive(self):
+        with self.assertRaisesRegex(C.ComparisonError, 'schema-8 writer'):
+            self.compare(fixture(7)['open_files'])
+
+    def test_dependency_location_only_exact_pinned_builtin(self):
+        fs = list(C.fields(iface('')))
+        fs[1] = L([N(3, S('builtin'), S('/p/Builtin.mlfci'), S('stamp'))])
+        files = {'.mlfci': C.tree_document([N(242, *fs)], 3)}
+        C.check_builtin_path(files, '/p/Builtin')
+        with self.assertRaisesRegex(C.ComparisonError, 'pinned builtin path'):
+            C.check_builtin_path(files, '/different/Builtin')
+        with self.assertRaisesRegex(C.ComparisonError, 'pinned builtin path'):
+            C.check_builtin_path(self.opened, '/p/Builtin')
+
+
 class GroupIdentityControls(unittest.TestCase):
     def test_closed_and_open_owners_validate_full_ordered_membership(self):
         import run_open_file_controls as F
@@ -432,27 +507,29 @@ class GroupIdentityControls(unittest.TestCase):
         owner = F.pack(['MLF-OPEN-GROUP-1', crate, F.pack(sorted(members))])
         expected = [{'id': legacy, 'members': members}]
         actual = [{'id': owner, 'members': members, 'cached': False}]
-        self.assertTrue(F.same_group_ownership(crate, expected, actual))
+        self.assertFalse(F.same_group_ownership(crate, expected, actual))
         compact = [{'id': C.compact_group_owner(crate, members), 'members': members}]
         self.assertTrue(F.same_group_ownership(crate, expected, compact))
-        self.assertFalse(F.same_group_ownership(crate, expected + expected, actual + compact))
+        self.assertFalse(F.same_group_ownership(crate, expected + expected, compact + compact))
         for bad in [
-            [{'id': owner, 'members': ['a', 'changed']}],
-            [{'id': owner, 'members': list(reversed(members))}],
+            [{'id': compact[0]['id'], 'members': ['a', 'changed']}],
+            [{'id': compact[0]['id'], 'members': list(reversed(members))}],
             [{'id': F.pack(['MLF-OPEN-GROUP-1', 'other', F.pack(members)]), 'members': members}],
             [{'id': F.pack(['MLF-OPEN-GROUP-1', crate, F.pack(['a'])]), 'members': members}],
             [], actual + actual,
         ]:
             with self.subTest(bad=bad):
                 self.assertFalse(F.same_group_ownership(crate, expected, bad))
-        self.assertFalse(F.same_group_ownership(crate, [{'id': 'wrong', 'members': members}], actual))
+        self.assertFalse(F.same_group_ownership(crate, [{'id': 'wrong', 'members': members}], compact))
 
     def test_artifact_group_identity_requires_exact_crate_and_members(self):
         crate, members = 'crate/λ', ['a', 'bc']
         encoded = lambda value: ''.join(str(ord(c)) + '_' for c in value)
         legacy = 'Query_' + encoded(crate) + 'z_' + encoded(members[0])
         owner = C.pack(['MLF-OPEN-GROUP-1', crate, C.pack(sorted(members))])
-        self.assertTrue(C.match_group_identity(crate, legacy, owner, members))
+        v2 = C.pack(['MLF-OPEN-GROUP-2', crate, C.pack([C.pack(['raw', m]) for m in members])])
+        for retired in [owner, v2, legacy]:
+            self.assertFalse(C.match_group_identity(crate, legacy, retired, members))
         compact = C.compact_group_owner(crate, members)
         self.assertTrue(C.match_group_identity(crate, legacy, compact, members))
         self.assertFalse(C.match_group_identity(crate, legacy, compact, ['a']))

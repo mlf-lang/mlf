@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Strict C4 closed-to-open boundary comparison, not a general equivalence test.
+"""Independent C4 comparison of full fragment bodies and linked terms.
 
-The caller MUST first run the authenticated native helper: public read/link of
-both originals (including old object/fragment checksums), Open.audit retaining
-its returned fragments, and complete audited rebuild. This module independently
-checks content and format-specific metadata. Audit-byte equality is a separate
-production-boundary control, not independent codec or checker evidence.
+The live gate uses frozen semantic values, never historical wire packets.
+It also runs a native public read/link, Open.audit with returned fragments,
+and an exact same-format rebuild. Synthetic codec tests exercise the same
+comparator using separately authored closed-family terms.
 """
 from pathlib import Path
 import hashlib
@@ -488,17 +487,6 @@ def compare_open_file(closed_files, open_files, dependency_interfaces,
     except Invalid as error:
         raise ComparisonError(str(error)) from error
 
-def compact_group_owner_v2(crate, members):
-    # Historical owner framing over the unchanged frozen codec/schema oracle.
-    prefix = ''.join(str(ord(char)) + '_' for char in crate) + 'z_'
-    def member(name):
-        for tag, start in [('value', 'module_' + prefix), ('type', 'Module_' + prefix)]:
-            if name.startswith(start):
-                return pack([tag, name[len(start):]])
-        return pack(['raw', name])
-    return pack(['MLF-OPEN-GROUP-2', crate, pack([member(n) for n in sorted(members)])])
-
-
 def compact_group_owner(crate, members):
     escaped = ''.join(c if c.isascii() and c.isalnum() and c != 'z' else
                       'zz' if c == 'z' else 'z' + format(ord(c), 'x') + 'z' for c in crate)
@@ -515,9 +503,8 @@ def match_group_identity(crate, legacy, opened, members):
         return False
     encoded = lambda value: ''.join(str(ord(char)) + '_' for char in value)
     expected_legacy = 'Query_' + encoded(crate) + 'z_' + encoded(members[0])
-    expected_open = pack(['MLF-OPEN-GROUP-1', crate, pack(sorted(members))])
-    return legacy == expected_legacy and opened in (expected_open, compact_group_owner_v2(crate, members),
-                                                   compact_group_owner(crate, members))
+    # Query_ is the *frozen reference* label, never an accepted open owner.
+    return legacy == expected_legacy and opened == compact_group_owner(crate, members)
 
 
 def fragment_equal(parameters, opened_parameters, closed, opened):
@@ -537,13 +524,62 @@ def _compare(closed_files, open_files, dependency_interfaces,
     for values in (closed_files, open_files, audited_open_files):
         require(set(values) == suffixes, 'complete exact artifact file inventory')
     ci = decoded(closed_files['.mlfci'], 3, 'CrateInterfaceFields')
-    oi = decoded(open_files['.mlfci'], 3, 'CrateInterfaceFields')
     closed = fields(decoded(closed_files['.mlfco'], 4, 'CrateObjectFields'), 243, 3)
-    open_schema, opened = open_document(open_files['.mlfco'])
-    cf, of = fields(ci, 242, 14), fields(oi, 242, 14)
     require(closed[0] == node(6), 'expected ordinary nonlegacy closed family')
     require(closed[1] == ci, 'closed embedded/paired interface mismatch')
-    require(all(cf[i] == of[i] for i in range(14) if i != 11), 'complete interface content changed')
+    old_linked = decoded(closed_linked_bytes, 6, 'XTerm')
+    return compare_semantics(ci, items(closed[2]), old_linked, open_files, dependency_interfaces,
+                             audited_open_files, open_linked_bytes, entry_selection=entry_selection)
+
+
+def independent_reference(value):
+    """Restore immutable semantic nodes, not legacy wire packets."""
+    if isinstance(value, list):
+        return tuple(independent_reference(child) for child in value)
+    if type(value) in (str, int):
+        return value
+    raise ComparisonError('unexpected scalar in frozen semantic reference')
+
+
+def check_builtin_path(open_files, builtin):
+    """Validate the exact physical path that the portable fixture elides."""
+    iface = decoded(open_files['.mlfci'], 3, 'CrateInterfaceFields')
+    paths = [text(fields(dep, 3, 3)[1]) for dep in items(fields(iface, 242, 14)[1])]
+    require(paths == [str(builtin) + '.mlfci'], 'expected the single pinned builtin path')
+
+
+def portable_interface(iface):
+    fs = list(fields(iface, 242, 14))
+    fs[1] = sequence(node(3, key, string(''), stamp) for key, _, stamp in
+                     (fields(dep, 3, 3) for dep in items(fs[1])))
+    fs[11] = string('')
+    return node(242, *fs)
+
+
+def compare_frozen_file(oracle, open_files, dependency_interfaces, audited_open_files, open_linked_bytes):
+    try:
+        return compare_semantics(independent_reference(oracle['interface']),
+                                 independent_reference(oracle['units']),
+                                 independent_reference(oracle['linked']),
+                                 open_files, dependency_interfaces, audited_open_files, open_linked_bytes,
+                                 entry_selection=True, portable=True)
+    except Invalid as error:
+        raise ComparisonError(str(error)) from error
+
+
+def compare_semantics(ci, units, old_linked, open_files, dependency_interfaces,
+                      audited_open_files, open_linked_bytes, *, entry_selection, portable=False):
+    suffixes = {'.mlfci', '.mlfco'}
+    require(set(open_files) == suffixes and set(audited_open_files) == suffixes,
+            'complete exact artifact file inventory')
+    oi = decoded(open_files['.mlfci'], 3, 'CrateInterfaceFields')
+    open_schema, opened = open_document(open_files['.mlfco'])
+    cf, of = fields(ci, 242, 14), fields(oi, 242, 14)
+    if portable:
+        require(open_schema == 8, 'C4 file controls require the current schema-8 writer')
+    interface_compare = fields(portable_interface(oi), 242, 14) if portable else of
+    require(all(cf[i] == interface_compare[i] for i in range(14) if i != 11),
+            'complete interface content changed')
     require(text(of[11]) == hashlib.sha256(open_files['.mlfco']).hexdigest(), 'actual open object SHA mismatch')
     require(text(opened[0]) == OPEN_FORMATS[open_schema], 'wrong open package family')
     compatibility = compatibility_identity()
@@ -582,7 +618,7 @@ def _compare(closed_files, open_files, dependency_interfaces,
         return keys
     br = references(binding_refs, types, lambda x: x, 'binding')
     dr = references(data_refs, declarations, declaration_hash_value, 'datatype')
-    units, fragments = items(closed[2]), items(opened[5])
+    fragments = items(opened[5])
     require(len(units) == len(fragments) and len(units) > 0, 'fragment inventory changed')
     groups, used_bindings, used_data, exports = [], set(), set(), []
     group_reports = []
@@ -592,7 +628,8 @@ def _compare(closed_files, open_files, dependency_interfaces,
         hf = fields(header, 240, 8)
         group, receipt, data_names, parameters, body, owned, used = fields(fragment, 401, 7)
         members = [name(value)[1] for value in items(owned)]
-        require(group == hf[0] or match_group_identity(rootid, text(hf[0]), text(group), members),
+        require((not portable and group == hf[0]) or
+                match_group_identity(rootid, text(hf[0]), text(group), members),
                 'ordered fragment identity changed')
         group_name = text(group)
         require(group_name not in groups, 'duplicate fragment group')
@@ -651,13 +688,12 @@ def _compare(closed_files, open_files, dependency_interfaces,
     # interface. The helper must retain Open.audit's returned checked fragments.
     require(all(audited_open_files[k] == open_files[k] for k in suffixes),
             'native audited rebuild differs from original complete open bytes')
-    old_linked = decoded(closed_linked_bytes, 6, 'XTerm')
     new_linked = decoded(open_linked_bytes, 6, 'XTerm')
     selection = None
     if entry_selection:
         old_linked, selection = select_original_linked(old_linked, fragments, text(of[10]))
     linked = linked_equal(old_linked, new_linked)
-    return {'comparison': 'explicit-schema-4-to-' + str(open_schema), 'open_wire_schema': open_schema,
+    return {'comparison': ('frozen-semantic-to-' if portable else 'explicit-schema-4-to-') + str(open_schema), 'open_wire_schema': open_schema,
             'audit_scope': 'exact same-format pair; not schema7-to-8 migration', 'groups': group_reports,
             'fragment_count': len(groups), 'group_count': len(groups), 'binding_reference_count': len(br),
             'datatype_reference_count': len(dr), 'compatibility_identity': compatibility,
@@ -665,15 +701,12 @@ def _compare(closed_files, open_files, dependency_interfaces,
             'all_original_fragment_bodies_lexically_equivalent': True,
             'audited_rebuild_original_bytes_equal': True, 'linked': linked,
             'entry_selection': selection,
-            'native_validation_required': 'Public read/link of both originals, old checksums and Open.audit with returned fragments.'}
+            'native_validation_required': ('Public read/link and Open.audit of the current pair; '
+                                           'retained reference from the authenticated historical linker.' if portable
+                                           else 'Public read/link of both originals, old checksums and Open.audit with returned fragments.')}
 
-def make_native_negatives(closed_files, open_files):
-    """Three actual-helper controls; each retains valid outer wire framing.
-
-    Receipt and old-checksum cases must fail the native helper. The used-name
-    deletion must finish native audit/rebuild, then fail this comparator. The
-    caller must retain logs and run these controls in CI, not just unit tests.
-    """
+def current_open_mutations(open_files):
+    """Mutations retain a valid binary frame and exclude unrelated inputs."""
     open_schema, opened = open_document(open_files['.mlfco'])
     iface = decoded(open_files['.mlfci'], 3, 'CrateInterfaceFields')
     def changed_open(value):
@@ -704,6 +737,30 @@ def make_native_negatives(closed_files, open_files):
     used_fields = list(fs)
     used_fields[5] = sequence(used_entries)
     used = changed_open(used_fields)
+    return receipt, used
+
+
+def make_current_negatives(open_files):
+    receipt, used = current_open_mutations(open_files)
+    cif = list(fields(decoded(open_files['.mlfci'], 3, 'CrateInterfaceFields'), 242, 14))
+    digest = text(cif[11])
+    # Change only the expected object digest, keeping its lexical and binary
+    # shape valid and leaving the checked object's own bytes unchanged.
+    cif[11] = string(('0' if digest[0] != '0' else '1') + digest[1:])
+    checksum = {'.mlfci': tree_document([node(242, *cif)], 3),
+                '.mlfco': open_files['.mlfco']}
+    return [
+        {'name': 'receipt-sha-recomputed', 'files': receipt, 'expected_helper_exit': 1,
+         'required_error_fragment': 'open crate fragment fingerprint mismatch'},
+        {'name': 'used-inventory-sha-recomputed', 'files': used, 'expected_helper_exit': 0,
+         'required_error_fragment': None},
+        {'name': 'object-sha-disagrees', 'files': checksum, 'expected_helper_exit': 1,
+         'required_error_fragment': 'open crate SHA mismatch'}]
+
+
+def make_native_negatives(closed_files, open_files):
+    """Frozen cross-format comparison unit tests, not a production route."""
+    receipt, used = current_open_mutations(open_files)
     ci = decoded(closed_files['.mlfci'], 3, 'CrateInterfaceFields')
     co = list(fields(decoded(closed_files['.mlfco'], 4, 'CrateObjectFields'), 243, 3))
     cif = list(fields(ci, 242, 14))
