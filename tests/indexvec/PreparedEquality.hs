@@ -28,10 +28,18 @@ module Main where {
     if mode == 15 then SLetRec [(,,) "x" (CheckRecursive annotation) value] (SIntLit 0) else
     if mode == 16 then SChecked (SCon "Double" []) value else
     SDeclScope [V.fromInt 0] value;
+  vectors index count =
+    if index == count then ioReturn () else do {
+      mode <- getArg index;
+      first <- getArg (index + 1);
+      second <- getArg (index + 2);
+      let { a = wrap (readInt mode) (SDoubleLit (doubleFromBits (readInt first)));
+            b = wrap (readInt mode) (SDoubleLit (doubleFromBits (readInt second))) };
+      putStrLn ((if E.eqSExprBits a b then "1" else "0") ++ (if E.eqSExpr a b then "1" else "0"));
+      vectors (index + 3) count
+    };
   main = do {
-    mode <- getArg 0; first <- getArg 1; second <- getArg 2;
-    let { a = wrap (readInt mode) (SDoubleLit (doubleFromBits (readInt first)));
-          b = wrap (readInt mode) (SDoubleLit (doubleFromBits (readInt second))) };
-    putStrLn ((if E.eqSExprBits a b then "1" else "0") ++ (if E.eqSExpr a b then "1" else "0"))
+    count <- getArgCount;
+    vectors 0 count
   }
 }

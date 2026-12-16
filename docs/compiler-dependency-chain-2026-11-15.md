@@ -3186,10 +3186,11 @@ Earlier native O0 raw-codec long-symbol failures and the QuerySnapshotProbe
 gap remain unresolved. Source-path factoring is only a possible later study;
 no new span representation was implemented or measured in this follow-up.
 
-Reproduce the focused controls with:
-```sh
-python3 -B tools/shared/test_prepared_syntax.py --build-receipt BUILD/receipt.json --output FRESH_OUTPUT --clang /path/to/clang
-```
+The [original prepared-syntax checks](https://github.com/mlf-lang/mlf/blob/62258cee155d7b8c83213074beeb7b1db0638d5a/tools/shared/test_prepared_syntax.py)
+belong to that revision and its matching build. For current cache and IEEE
+checks, run the [indexvec suite](../tests/indexvec/run.py) with a current
+compiler and producer receipt. Its host probe checks cache behavior directly
+and leaves historical syntax decoding to the archived revision.
 
 Qualification SHA-256: `eac506322e5a44edaba1faa0444fadbd59180c860058efb161b5561082dc70ba`.
 

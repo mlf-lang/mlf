@@ -77,8 +77,9 @@ installation check. See the [historical source fingerprint format](https://githu
 
 The [current CLI](../../../docs/crate-query-graph.md#实现对应关系) publishes a
 query graph after writing the formal outputs. It switches `CURRENT` only once
-the results and generation index are in place. A failed build leaves the
-previous generation active.
+the results and generation index are in place. If the build fails before the switch,
+the previous generation remains active. An optional profile write can still
+fail after the new generation becomes active.
 
 On the GHC host the right operand of strict integer operations depends on
 the left, preserving error order while allowing direct arithmetic and branches.
