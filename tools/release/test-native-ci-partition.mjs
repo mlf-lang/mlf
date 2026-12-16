@@ -574,7 +574,21 @@ function verifyGuarded(value) {
         assert.equal(option(args,'--source'),process.cwd());
         assert.equal(option(args,'--ghc-jobs'),'4');
         assert.equal(option(args,'--output'),'.mlf-build/patricia-controls');
-        assert.equal(args.length,10,'Run the complete Patricia inventory without local selectors');
+        assert.equal(option(args,'--graft-depth'),'64','Missing base requires stress depth');
+        assert.equal(args.length,12,'Run the complete Patricia inventory without local selectors');
+        for (const [status,depth] of [[0,'32'],[1,'64'],[128,'64']]) {
+          const routed=argvCalls(step,{},{
+            env:{GRAFT_BASE:'base'},
+            stubs:options.stubs+'\ngit() { record git "$@"; return '+status+'; }',
+          });
+          assert.deepEqual(routed.find(call=>call.argv[0]==='git').argv,
+            ['git','diff','--quiet','--no-renames','base','HEAD','--',
+             'libraries/mlf-foundation','libraries/mlf-inference','host/ghc','tools/performance/patricia',
+             '.github/workflows/ci.yml','.github/workflows/nightly-qualification.yml']);
+          const expected=[...argv];
+          expected[expected.indexOf('--graft-depth')+1]=depth;
+          assert.deepEqual(routed.filter(call=>call.argv.includes(script)).map(call=>call.argv),[expected]);
+        }
       }
       if (script==='tools/shared/test_artifact_binary.py') {
         for (const [flag,expected] of [['--source-root',process.cwd()],['--build-receipt','.mlf-build/shared-ghc/receipt.json'],
