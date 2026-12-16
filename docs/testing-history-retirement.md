@@ -55,6 +55,18 @@ audits, source-projection/successor replay chains, migration ledgers,
 Obsolete A1 current-source adapters and C4 reproduction wrappers are also
 retired. Maintained finite controls use their direct fixtures.
 
+The November 1 inlining experiment is archived at
+[`3c1e7bcc`](https://github.com/mlf-lang/mlf/tree/3c1e7bccf0ae1e313c003d49eb139ac7ba3476d5/tools/performance/inline-traversals).
+Its instrumentation, counter driver, admission checks, old text dependency
+parser and report generator belonged to the same pinned LLVM source pair.
+The [batch mechanism wrapper](https://github.com/mlf-lang/mlf/blob/3c1e7bccf0ae1e313c003d49eb139ac7ba3476d5/tools/performance/batch-replacement/mechanism.py)
+and [original analyzer](https://github.com/mlf-lang/mlf/blob/3c1e7bccf0ae1e313c003d49eb139ac7ba3476d5/tools/performance/batch-replacement/analyze-v1.py)
+are archived with it. The [measurements](../tools/performance/inline-traversals/RESULTS.md)
+and [batch evidence](../tools/performance/batch-replacement/README.md)
+remain in the tree. Current CI still selects the twelve `batch-replacement/`
+checks through `run.py`, including the pinned optimizer comparison for
+frontend-produced IO terms.
+
 `tools/performance/artifact-binary` retains `BinaryBuiltinControls.hs`,
 `BinaryP2WriterControls.hs`, `API.md` and `WIRE.md`: these still support current
 semantic and binary compatibility checks. The rest of that directory's old

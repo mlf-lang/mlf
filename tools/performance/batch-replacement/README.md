@@ -8,7 +8,12 @@ A restricted owned optimizer records already-fresh-copied substitutions while un
 
 The fixed discovery window originally required both gains to be at least 5% and did not pass that historical rule. Its samples, frozen protocol and original analysis remain unchanged; `current_acceptance` in the result/qualification records separately applies the new user decision to the existing measurements. No confirmation window or additional performance samples were run. Positive point estimates meet the engineering threshold; they do not establish statistical significance or a stable, portable speedup.
 
-`analyze.py` uses the new strict-positive rule for future frozen plans. `analyze-v1.py` preserves the original analyzer byte for byte for historical reproduction. Future plans must pin the current analyzer; the old plan and its analyzer identity must not be rewritten. The rule uses unrounded ratios: both required `B/A < 1`; zero or negative gain fails. The existing guard threshold is unchanged.
+`analyze.py` applies the strict-positive rule to new frozen plans: both
+unrounded ratios must have `B/A < 1`; the guard threshold is unchanged.
+Pin that analyzer for new plans. For the original discovery window use
+[the archived v1 analyzer](https://github.com/mlf-lang/mlf/blob/3c1e7bccf0ae1e313c003d49eb139ac7ba3476d5/tools/performance/batch-replacement/analyze-v1.py)
+with its matching plan, not the current threshold. Its SHA-256 is still
+recorded in `results-20261101.json` under `discovery.analyzer_sha256`.
 
 ## Algorithm and obligations
 
@@ -36,6 +41,12 @@ Values are descriptive geometric times; no confidence interval or portability cl
 The two non-chain guard cells were added before the first sample because full witness scans and materialization may penalize sparse admissions or repeated fallback. Neither triggered the predefined regression rule (slower by both more than 5% and more than 0.1 second). That limited screen does not prove absence of regressions elsewhere.
 
 ## Historical mechanism evidence (2026-11-01)
+
+The [instrumentation wrapper](https://github.com/mlf-lang/mlf/blob/3c1e7bccf0ae1e313c003d49eb139ac7ba3476d5/tools/performance/batch-replacement/mechanism.py)
+adapted the [pinned traversal diagnostic](https://github.com/mlf-lang/mlf/tree/3c1e7bccf0ae1e313c003d49eb139ac7ba3476d5/tools/performance/inline-traversals).
+It ran against historical sources and checked artifacts, not the current
+compiler. The twelve selectable checks below use the separate `run.py`
+entry point and do not load this wrapper.
 
 Both chain families gave the following demanded diagnostic events. All eight diagnostic LLVM outputs exactly matched ordinary baseline LLVM bytes.
 
