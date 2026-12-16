@@ -63,6 +63,32 @@ class CodecOutputTests(unittest.TestCase):
                 check_codec_output(case, b"OK\n" + changed + digest)
 
 
+class ReferenceCompilerTests(unittest.TestCase):
+    def test_relative_reference_builds_both_providers(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            root = Path(tmp)
+            reference = root / "previous"
+            reference.touch()
+            candidate = root / "candidate"
+            producers = {}
+
+            def compile_or_run(argv, **kwargs):
+                if "-o" in argv:
+                    prefix = argv[-1]
+                    producers[prefix.name] = argv[0]
+                    for suffix in (".mlfci", ".mlfco", ".queries"):
+                        prefix.with_suffix(suffix).touch()
+
+            with mock.patch("crates.crate_cli.detect", return_value="build"):
+                indexvec_run.check_crates(
+                    compile_or_run, root / "checks", candidate, reference.relative_to(Path.cwd())
+                )
+            for name in ("qualified-library", "score-library"):
+                self.assertEqual(producers[name], reference.resolve())
+            for name in ("qualified-client", "score-client"):
+                self.assertEqual(producers[name], candidate)
+
+
 class ProducerReuseTests(unittest.TestCase):
     def _make_objects(self, root: Path):
         objects = root / "objects"
