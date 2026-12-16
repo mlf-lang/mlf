@@ -1397,6 +1397,7 @@ class NativeTrendIntegrationTest(unittest.TestCase):
     def sample(self):
         config = sample_config()
         config['native'] = {'endpoint': 'production-split-native-v1'}
+        config['split_projection'] = benchmark.load_json_unique(HERE / 'config.json')['split_projection']
         report = sample_compare_report()
         report['mode'] = 'trend'
         report['native_requested'] = True
@@ -1406,6 +1407,7 @@ class NativeTrendIntegrationTest(unittest.TestCase):
             'setup_wall_seconds': 42.0,
         }
         report['cold_build_head_native_mlf'] = {
+            'split_projection': dict(config['split_projection']),
             'passed': True, 'commit_sha': report['head_sha'],
             'endpoint': 'production-split-native-v1', 'schedule': 'split',
             'crate_layout': 'multi', 'link_mode': 'native', 'jobs': 1,
@@ -1443,6 +1445,17 @@ class NativeTrendIntegrationTest(unittest.TestCase):
         summary = benchmark.render_markdown_summary(report, config, evaluation)
         for text in ('Cold Build C', 'production split', 'lower bound', 'excluded', 'wait4', 'different metrics'):
             self.assertIn(text, summary)
+
+        self.assertIn('frozen-split-projection-v2', summary)
+
+    def test_optional_native_requires_the_pinned_manifest(self):
+        config, report = self.sample()
+        run = report['cold_build_head_native_mlf']
+        run['split_projection']['manifest_sha256'] = 'f' * 64
+        self.assertFalse(benchmark.evaluate_gate(report, config)['passed'])
+        del run['split_projection']
+        del config['split_projection']
+        self.assertFalse(benchmark.evaluate_gate(report, config)['passed'])
 
     def test_requested_native_leg_cannot_silently_disappear(self):
         config, report = self.sample()

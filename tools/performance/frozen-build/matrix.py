@@ -39,8 +39,20 @@ def plan(compare, repeats):
     return {'schema': SCHEMA, 'repeats': repeats, 'rounds': rounds}
 
 
+def split_projection(row):
+    """Different package inputs cannot form a matched C/D pair or ratio."""
+    expected = row['head']['native_split'].get('split_projection')
+    if (not isinstance(expected, dict) or expected.get('schema') != 'frozen-split-projection-v2'
+            or any(row[side][lane].get('split_projection') != expected
+                   for side in ('head', 'base') if side in row
+                   for lane in ('native_split', 'hosted_split'))):
+        raise ValueError('missing or mismatched frozen split projections')
+    return expected
+
+
 def ratios(row):
     """Only divide legs from this round on this host, including the GHC reference."""
+    split_projection(row)
     result = {}
     for side in ('head', 'base'):
         if side not in row:
@@ -63,6 +75,9 @@ def ratios(row):
 
 
 def medians(rounds):
+    expected = split_projection(rounds[0])
+    if any(split_projection(row) != expected for row in rounds[1:]):
+        raise ValueError('cannot combine rounds with different frozen split projections')
     return {side: {key: statistics.median(row['wall_ratios'][side][key] for row in rounds)
                    for key in group} for side, group in rounds[0]['wall_ratios'].items()}
 
@@ -176,6 +191,8 @@ def validate(bench, report, config):
         raise ValueError('matrix schema, cohort, CPU or repeat count mismatch')
     used = set()
     for i, row in enumerate(rounds):
+        if split_projection(row) != config['split_projection']:
+            raise ValueError('split projection differs from the pinned benchmark')
         expected = order(compare, i)
         if row['order'] != expected or ('base' in row) != compare:
             raise ValueError(f'round {i + 1} has missing or unordered measurements')
