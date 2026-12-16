@@ -86,6 +86,9 @@ remain separate from first attempts and retain their null first-attempt span.
 For [incremental rerun work](retry.md), distinguish copied job intervals from
 newly executed jobs before adding runner-seconds across attempts.
 
+For [merged queue chains](queue-chain.md), compare delivery time with each
+merge group's own gate and count assigned work that ran after that PR landed.
+
 For an explicitly descriptive trend across revisions:
 
 ```sh
