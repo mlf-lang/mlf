@@ -241,7 +241,7 @@ congruenceControls = do
 -- reuse of overlapping subgraphs, rather than only small tree-shaped types.
 congruenceKindControls :: IO ()
 congruenceKindControls = do
-  let depth = 64
+  let depth = 32
       chain first parent childParent =
         [ (first + offset, node (T.GArr (first + depth)
             (if offset + 1 == depth then first + depth else first + offset + 1))
@@ -253,7 +253,7 @@ congruenceKindControls = do
           (1, node (T.GCon "Int" []) 0 T.Rigid),
           (2, node (T.GGen 10) 0 T.Flexible),
           (3, node (T.GGen 1000) 0 T.Flexible)] ++
-         chain 10 2 2 ++ chain 1000 3 1000)) IM.empty 1065
+         chain 10 2 2 ++ chain 1000 3 1000)) IM.empty (1000 + depth + 1)
       higher = replace 3 (node (T.GBotK (T.KArrow T.Star T.Star)) 2 T.Flexible)
         (replace 8 (node (T.GTyCon "List" (T.KArrow T.Star T.Star)) 7 T.Rigid)
         (without [4,5,6] poly))

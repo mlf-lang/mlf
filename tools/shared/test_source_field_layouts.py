@@ -5,8 +5,9 @@ Compile only the fixture Main and independently rebuilt C transports. The
 producer's Haskell objects/interfaces stay read-only. These are focused host
 controls, not a native, full-corpus, bootstrap, or fixed-point qualification.
 The legacy vacuous-selector entry-adaptation rejection is explicit; a no-entry
-library preserves its exact ABI, and an ordinary-selector entry is a positive
-compatibility control. No generic import/cache/target repair is authorized.
+library preserves its exact ABI, and an ordinary-selector entry is a
+positive control. Both handwritten selector ABIs use current binary objects;
+the legacy closed-wire forgery controls remain separate.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ FIXTURE = ROOT / 'tools/shared/fixtures/item4/SourceFieldLayouts.hs'
 MAIN_CHECKS = [
     'fresh producer ownData has exactly canonical Int field',
     'source plan uses identical canonical ownData',
-    'legacy lowering recipe uses identical canonical ownData',
+    'open fragments use identical canonical ownData',
     'producer source SCC cache is cold',
     'producer public and lowered layouts agree exactly',
     'construction, constructor-as-value and extraction have canonical contracts',
@@ -36,10 +37,10 @@ MAIN_CHECKS = [
     'producer warm source cache reuses every fragment',
     'producer cold/warm objects are byte-identical',
     'saved producer preserves exact canonical layout',
-    'actual fallback query route has cold/warm reuse',
-    'fallback public/lowered layouts remain canonical',
-    'fallback constructor and extraction schemes equal source SCC schemes',
-    'fallback targets pass production/frozen/roundtrip/erasure and warm parity',
+    'independent file-session replay is cold then warm',
+    'independent replay emits the same interface and object bytes',
+    'independent replay warm bytes equal its own cold bytes',
+    'independent replay targets pass production/frozen/roundtrip/erasure',
     'metadata-only consumer uses unchanged imported layout',
     'consumer source SCC cache has cold/warm reuse',
     'consumer cold/warm bytes and imported schemes remain exact',
@@ -47,13 +48,13 @@ MAIN_CHECKS = [
     'manual legacy import retains quantified constructor contract',
     'manual legacy class signature and dictionary preserve dead quantifier',
     'mixed source boundary normalizes only its fresh local declaration',
-    'mixed fallback recipe also retains exact imported dictionary and datatype',
+    'mixed open contexts retain exact imported dictionary and datatype',
     'mixed exact-context source cache has cold/warm reuse',
     'mixed owned artifact does not re-export or rewrite imported layouts',
     'legacy selector entry adaptation rejects instead of rewriting checked ABI',
     'legacy/local saved library links with both exact checked layouts',
-    'mixed fallback query route has cold/warm reuse',
-    'mixed fallback preserves legacy ABI through checked library linking',
+    'mixed no-entry file-session has cold/warm reuse',
+    'mixed warm library preserves legacy ABI through checked linking',
     'imported metadata, semantic fingerprint and class ABI remain byte-exact',
     'ordinary imported-selector entry adaptation succeeds with exact checked ABI',
     'fresh-source canonicalizer validates original ill-kinded fields',
@@ -76,7 +77,7 @@ SOURCE_CLASS_CHECKS = [
     'fresh source class parser retains leading and nested dead method forall',
     'fresh source class own header is canonical before planning',
     'fresh source class plan dictionary is canonical before cache keys',
-    'fresh source class fallback dictionary uses the same canonical contract',
+    'fresh source class open context retains the canonical dictionary',
     'fresh source class producer cold/warm artifacts are byte-identical',
     'fresh source class emitted header dictionary and selector schemes agree',
     'fresh source class saved producer preserves canonical ABI',
@@ -85,7 +86,7 @@ SOURCE_CLASS_CHECKS = [
     'fresh source class saved method applications check and evaluate to 42',
 ]
 EXPECTED_CHECKS = MAIN_CHECKS + FORGERY_CHECKS + SOURCE_CLASS_CHECKS
-BANNER = ('item4 source field layouts: passed (55 checks; source/fallback, '
+BANNER = ('item4 source field layouts: passed (55 checks; current file session, '
           'saved imports, cold/warm, exact legacy ABI, bidirectional forgery rejection, fresh source classes)')
 
 
@@ -213,7 +214,7 @@ def main():
             record.update(passing_checks=55, passing_inventory=EXPECTED_CHECKS,
                           production_and_frozen_target_checks=True,
                           serialized_target_roundtrip_and_erasure=True,
-                          source_and_fallback_cold_warm_parity=True,
+                          file_session_and_replay_cold_warm_parity=True,
                           exact_legacy_imported_layouts=True,
                           legacy_selector_entry_rejection_explicit=True,
                           ordinary_selector_entry_success=True,
