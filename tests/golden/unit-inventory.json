@@ -989,7 +989,7 @@
         "compiler identity participates in cache keys",
         "locked build tracks local edits",
         "undeclared ambient imports fail before compilation",
-        "legacy source link setting uses crate metadata on both backends",
+        "retired target link is rejected and current targets run on both backends",
         "private target modules, program arguments, and stdin on both backends",
         "run forwards arguments and keeps program stdout clean",
         "external test exit status is propagated",

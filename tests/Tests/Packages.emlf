@@ -372,11 +372,17 @@ buildCases c root = do
  expect c ((:) "build" []) False "not declared"
  writeFile mainSource originalMain
  passed "undeclared ambient imports fail before compilation"
- edit c (\doc -> J.set "executables" (J.set "hello" (J.set "link" (text "source") (J.get "hello" (J.get "executables" doc))) (J.get "executables" doc)) (J.set "tests" (J.set "hello" (J.set "link" (text "source") (J.get "hello" (J.get "tests" doc))) (J.get "tests" doc)) doc))
+ currentTargets <- manifest c
+ let retiredLink section mode doc = J.set section (J.set "hello" (J.set "link" (text mode) (J.get "hello" (J.get section doc))) (J.get section doc)) doc
+ edit c (retiredLink "executables" "source")
+ expect c ((:) "build" []) False "target hello: unknown field link"
+ J.write (work c ++ "/app/mlf-package.json") (retiredLink "tests" "separate" currentTargets)
+ expect c ((:) "test" []) False "target hello: unknown field link"
+ J.write (work c ++ "/app/mlf-package.json") currentTargets
  expect c ((:) "build" []) True ""
  expect c ((:) "test" []) True ""
  runBinary c "Hello, local packages!\n"
- passed "legacy source link setting uses crate metadata on both backends"
+ passed "retired target link is rejected and current targets run on both backends"
  writeFile (dir ++ "/app/Echo.emlf") "module Echo where\nimport Private\nmain = do\n  prefix <- getArg 0\n  line <- getLine\n  putStrLn (identity (prefix ++ line))\n"
  writeFile (dir ++ "/app/Private.emlf") "module Private (identity) where\nidentity x = x\n"
  let echo = obj ((:) (field "main" (text "Echo.emlf")) ((:) (field "modules" (obj ((:) (field "Private" (text "Private.emlf")) []))) ((:) (field "arguments" (J.stringArray ((:) "prefix:" []))) ((:) (field "stdin" (text "hello\n")) ((:) (field "stdout" (text "prefix:hello\n")) [])))))
