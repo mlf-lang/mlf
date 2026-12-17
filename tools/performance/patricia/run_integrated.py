@@ -131,9 +131,9 @@ def main():
                               'all P2 serializer and summary controls')
                     record['native_compatibility_controls']=1243
                 if module=='BinaryBuiltinControls':
-                    H.require(stdout==b'PASS current builtin: canonical literal, full check, exact wire, 7 malformed/mismatch rejections\nPASS binary builtin: public readers, canonical bytes, fixed literal/full check, 5 binary rejections, separate frozen legacy 7\n','binary controls and all retained explicit legacy builtin controls')
-                    record['builtin_controls']={'legacy_frozen_rejections':7,'binary_rejections':5,'original_default_files_remain_binary':True}
-                    record['builtin_witness_pins']={str(builtin)+suffix:H.sha(str(builtin)+suffix) for suffix in ['.explicit-legacy.mlfci','.explicit-legacy.mlfco','.binary-negative-version','.binary-negative-crc','.binary-negative-pairing']}
+                    H.require(stdout==b'PASS current builtin: canonical literal, full check, exact scalar encoding, 7 malformed/mismatch rejections\nPASS binary builtin: public readers, canonical bytes, fixed literal/full check, 5 binary and 2 text transport rejections\n','binary, scalar and retired transport controls')
+                    record['builtin_controls']={'scalar_rejections':7,'binary_rejections':5,'text_transport_rejections':2,'original_default_files_remain_binary':True}
+                    record['builtin_witness_pins']={str(builtin)+suffix:H.sha(str(builtin)+suffix) for suffix in ['.retired-text.mlfci','.retired-text.mlfco','.binary-negative-version','.binary-negative-crc','.binary-negative-pairing']}
                 if module=='BoundaryControls':H.require(stdout==b'PASS validation reuse: 20 authored programs, raw solver states, skeleton demand, 3 raw rejections, 4 partial-value orders\n','retained validation reuse boundary inventory')
                 if module=='PublicControls':record['public']=C.public_result(stdout,stderr)
                 if module=='C4TransactionControls':record['transaction']=C.transaction_result(stdout,stderr)

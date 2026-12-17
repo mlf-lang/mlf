@@ -84,8 +84,7 @@ closed ds values parameters rhs=do
 decodeRawSourceCache keys cache digest final=do
  let iface=U.objectInterface final; ds=U.unitData iface; name=U.unitName iface
      file=B.literal(cache++"/"++B.unpack digest++".mlfq")
- input<-Storage.read 2 file >>= expect "raw record wire"
- graph<-case input of Storage.BinaryInput g->pure g; _->error "expected binary source record"
+ graph<-Storage.read 2 file >>= expect "raw record wire"
  query<-expect "shared source record"(Q.binaryQuery graph)
  (stored,result,ref,bodyIndex)<-case query of
   Q.LocalQuery key hash (Q.SharedPayload context _ body)->pure(key,hash,context,body)

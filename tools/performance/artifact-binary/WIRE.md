@@ -129,12 +129,14 @@ Public APIs:
 * `hasMagicPrefix :: String -> Bool` (exact full 8-byte ASCII prefix)
 * `hasMagic :: ByteArray -> IO Bool`
 * `strictUtf8 :: Int -> ByteArray -> IO (Either String String)` (bounded
-  strict legacy decoding only after new-magic dispatch)
+  text protocols only; not a fallback for binary artifacts)
 
 The second encode/decode argument is the artifact schema ID. Integration
 allocates 1=context, 2=query, 3=interface, 4=object. IDs must be nonnegative
-and <=2147483647; decode expects an exact match. Recognized binary magic
-plus any decode error is terminal and must never fall back to legacy text.
+and <=2147483647; decode expects an exact match. Crate files require a binary
+family. Metadata uses schema 3; objects use closed schema 4, the bounded
+`MLFCR2` envelope, or an open package (schemas 8–11). No decoder failure
+falls back to scalar text. Old cache records are misses, not alternate hits.
 
 Schema 2 includes exact-key query roots 300/301 and local fingerprint
 roots 302/303 and addressed result-slot roots 305/306. The

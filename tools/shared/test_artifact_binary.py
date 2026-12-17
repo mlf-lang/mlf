@@ -286,19 +286,24 @@ def native_crate_plan(rows, directory, source):
 
 
 # Explicit reviewed stages: these are not inferred from a successful receipt.
-CONTROL_COMMANDS = frozenset("""
+RETIRED_PAIR_REJECTIONS = frozenset(
+    'distribution-retired-' + phase + '-' + kind
+    for phase in ('pack', 'unpack', 'formal')
+    for kind in ('all-text', 'text-text', 'text-binary', 'binary-text'))
+CONTROL_COMMANDS = RETIRED_PAIR_REJECTIONS | frozenset("""
 wire-corpus constructors typed-bounds raw-ghc partial-write-ghc
 shared-ghc shared-ghc-typed shared-native shared-native-typed
 production-admission source-admission base64 audit-stamp
 lowered-cold lowered-warm lowered-change lowered-changed-warm
 lowered-install-unsupported lowered-rebuild-unsupported lowered-rebuilt-warm
 lowered-identified-binary-corruption distribution-seed open-interface-controls
-formal-seed formal-legacy shared-ghc-public-pair shared-native-public-pair
+formal-seed formal-scalar shared-ghc-public-pair shared-native-public-pair
 formal-schema9 formal-closed query-index-pure query-index-publication
 formal-corrupt-3 formal-corrupt-4
  distribution-pack-binary distribution-format2-roundtrip distribution-format2-roundtrip-formal
- distribution-retired-text-envelope distribution-retired-envelope-current-payload
- distribution-repack-legacy distribution-format2-old-pair distribution-format2-old-pair-formal
+ distribution-retired-text-envelope distribution-retired-envelope-current-payload distribution-retired-body-sha-priority
+ distribution-pack-closed distribution-format2-closed-pair distribution-format2-closed-pair-formal
+ distribution-pack-envelope distribution-format2-envelope-pair distribution-format2-envelope-pair-formal
  distribution-wrong-version distribution-missing-crate distribution-duplicate-crate
  distribution-extra-crate distribution-escaping-key distribution-unknown-envelope-field
  distribution-mixed-payload-fields distribution-manifest-pin distribution-base64-padding
@@ -308,10 +313,11 @@ release-builtin-branches release-forged-current release-materialize-cold release
 """.split()) | frozenset(
     backend + '-public-pair-' + variant
     for backend in ('shared-ghc', 'shared-native')
-    for variant in ('closed', 'legacy', 'schema9')) | frozenset(
+    for variant in ('closed', 'scalar', 'schema9')) | frozenset(
     backend + '-' + case
     for backend in ('formal', 'shared-ghc', 'shared-native')
     for case in """
+retired-text-text retired-text-binary retired-binary-text
 wrong-open-family open-checksum-priority open-sha-before-crc
 open-crc-with-matching-sha wrong-open-compatibility wrong-open-association
 wrong-open-header wrong-open-wire-version wrong-open-reference wrong-open-fragment-stamp
@@ -324,8 +330,8 @@ open-combined-binding-remainder-1 open-combined-declaration-remainder-1
 open-combined-binding-remainder-0 open-combined-declaration-remainder-0
 """.split()) | frozenset(
     backend + '-wrong-checked-receipt' for backend in ('shared-ghc', 'shared-native'))
-CONTROL_REJECTIONS = frozenset("""
-distribution-retired-text-envelope distribution-retired-envelope-current-payload
+CONTROL_REJECTIONS = RETIRED_PAIR_REJECTIONS | frozenset("""
+distribution-retired-text-envelope distribution-retired-envelope-current-payload distribution-retired-body-sha-priority
 distribution-wrong-version distribution-missing-crate distribution-duplicate-crate
  distribution-extra-crate distribution-escaping-key distribution-unknown-envelope-field
  distribution-mixed-payload-fields distribution-manifest-pin distribution-base64-padding
@@ -715,7 +721,7 @@ def main():
         if selection is None:
             require(set(body['shared_backend_outputs']) == {'shared-ghc', 'shared-native'} and
                     set(body['shared_public_pairs']) == {'shared-ghc', 'shared-native'} and
-                    all(set(variants) == {'closed', 'legacy', 'schema9', 'seed'}
+                    all(set(variants) == {'closed', 'scalar', 'schema9', 'seed'}
                         for variants in body['shared_public_pairs'].values()),
                     'both actual hosts must qualify raw and full public artifacts')
         postcheck()

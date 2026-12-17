@@ -11,6 +11,7 @@
 module Package.Distribution where
 
 import qualified Bootstrap.ArtifactStorage as Storage
+import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
 import MLF.Primitive
@@ -74,18 +75,30 @@ validateDependency dependency =
       (R.validDigest manifest && R.validDigest digest)
       "GitHub release requires manifest and asset lowercase SHA-256 pins"
 
+-- Keep exactly the bytes read for packing or decoded for staging.
+-- A transport marker only rules out retired scalar files. It does not
+-- replace the pinned manifest, object admission or checked linking.
 readPayload directory row =
   do
     let key = R.rowKey row
     let prefix = R.bundlePrefix directory key
     encodedMetadata <- Storage.readBase64 (prefix ++ ".mlfci")
     metadata <- R.checked encodedMetadata
-    encodedObject <- Storage.readBase64 (prefix ++ ".mlfco")
+    raw <- Storage.readRaw (prefix ++ ".mlfco")
+    bytes <- R.checked raw
+    binary <- Artifact.hasBinaryObjectMagic bytes
+    encodedObject <- Storage.encodeBase64 bytes
     object <- R.checked encodedObject
-    ioReturn
-      ( J.Object
-          [("key", J.str key), ("metadata_base64", J.str metadata), ("object_base64", J.str object)]
-      )
+    let payload =
+          J.Object
+            [("key", J.str key), ("metadata_base64", J.str metadata), ("object_base64", J.str object)]
+    ioReturn (payload, binary)
+
+retiredPayload directory payloads =
+  case S.find (\row -> S.not (S.snd row)) payloads of
+    Nothing -> Nothing
+    Just (entry, _) ->
+      Just (R.bundlePrefix directory (R.rowKey entry) ++ ".mlfco: binary magic mismatch")
 
 pack :: String -> String -> IO J.Json
 pack directory output =
@@ -115,8 +128,15 @@ pack directory output =
     R.stageBundle source work manifest
     saved <- R.readPinnedManifest work digest
     manifestText <- readFile (work ++ "/release.json")
-    crates <- S.mapM (readPayload work) (R.rows saved)
+    payloads <- S.mapM (readPayload work) (R.rows saved)
     R.readPinnedManifest work digest
+    case retiredPayload source payloads of
+      Nothing -> ioReturn ()
+      Just message -> do
+        O.remove work
+        releaseFileLock lock
+        O.fatal message
+    let crates = S.map S.fst payloads
     let envelope =
           J.Object
             [("format", J.num 2), ("manifest", J.str manifestText), ("crates", J.Array crates)]
@@ -172,24 +192,30 @@ unpack asset destination expected =
     O.require (eqString digest expected) "release asset manifest SHA-256 mismatch"
     O.mkdir destination
     O.move temporary (destination ++ "/release.json")
-    S.mapM_
-      ( \entry ->
-          do
-            let prefix = R.bundlePrefix destination (R.rowKey entry)
-            O.mkdir (O.parent prefix)
-            metadata <-
-              Storage.writeBase64
-                (prefix ++ ".mlfci")
-                (J.getText "metadata_base64" "" entry)
-            R.checked metadata
-            object <-
-              Storage.writeBase64
-                (prefix ++ ".mlfco")
-                (J.getText "object_base64" "" entry)
-            R.checked object
-      )
-      crates
-    R.readPinnedManifest destination expected
+    payloads <-
+      S.mapM
+        ( \entry ->
+            do
+              let prefix = R.bundlePrefix destination (R.rowKey entry)
+              O.mkdir (O.parent prefix)
+              metadata <-
+                Storage.writeBase64
+                  (prefix ++ ".mlfci")
+                  (J.getText "metadata_base64" "" entry)
+              R.checked metadata
+              decoded <- Storage.decodeBase64 (J.getText "object_base64" "" entry)
+              bytes <- R.checked decoded
+              object <- Storage.writeRaw (prefix ++ ".mlfco") bytes
+              R.checked object
+              binary <- Artifact.hasBinaryObjectMagic bytes
+              ioReturn (entry, binary)
+        )
+        crates
+    -- Never let the new transport check mask digest or metadata errors.
+    verified <- R.readPinnedManifest destination expected
+    case retiredPayload destination payloads of
+      Just message -> O.fatal message
+      Nothing -> ioReturn verified
 
 validAsset path expected =
   do

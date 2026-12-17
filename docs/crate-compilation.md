@@ -185,7 +185,10 @@ on import. Ordinary compiler artifact paths retain the contract above.
 The built-in Prelude has one canonical generated crate identity and artifact
 location shared by sibling dependencies. It cannot be redefined by user source.
 
-The canonical closed-object encoding uses `MLFCO-2`: one sorted pool of datatype
+Disk artifacts require binary metadata and objects; a scalar string is never
+an alternate file encoding, even with a current partner and matching hashes.
+The closed-object scalar codec used in canonical checks and fingerprints
+still uses `MLFCO-2`: one sorted pool of datatype
 declarations and, for each fragment, ordered references for its interface and actual term
 contexts. Keeping those two contexts separate lets linking detect a forged
 layout. `MLFF-2` stores the remaining fragment metadata and canonical body with
@@ -333,9 +336,9 @@ these counters. The current open-object reader reports:
 
 To compare the five broad phases, sum the four decode fields and, separately,
 the four artifact validation fields. Keep Prelude and final independent checking
-visible as additional validation costs. Legacy text/v1 formats retain their
-existing combined syntax/admission steps under `validate_ms`; the envelope
-fallback keeps its combined linking/checking under `link_ms`. A zero counter
+visible as additional validation costs. Ordinary closed objects retain their
+combined syntax/admission steps under `validate_ms`; the bounded envelope
+keeps its combined linking/checking under `link_ms`. A zero counter
 can mean work below the clock's resolution, or work included in a documented
 combined phase.
 

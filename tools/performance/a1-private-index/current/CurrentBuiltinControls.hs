@@ -4,7 +4,6 @@
 module CurrentBuiltinControls where
 import Prelude
 import Control.Monad (unless, foldM)
-import System.Environment (getArgs)
 import qualified MLF.Host.Base as B
 import qualified MLF.BuiltinPreludeData as Canonical
 import qualified Bootstrap.Types as T
@@ -65,20 +64,17 @@ reconstruct iface object = do
       (T.XWithData (A.fragmentData linked) body)
       (A.fragmentBindings linked) (A.fragmentSerial linked)
       names env values protected contracts witnesses)
-
-main :: IO ()
-main = do
- args <- getArgs
- prefix <- case args of [value] -> pure value; _ -> errorWithoutStackTrace "expected one builtin prefix"
- interfaceText <- B.literal <$> readFile (prefix ++ ".mlfci")
- objectText <- B.literal <$> readFile (prefix ++ ".mlfco")
+-- The scalar codec is still used for fingerprints. Its strings are not
+-- accepted as disk artifacts.
+checkScalars :: B.String -> B.String -> IO ()
+checkScalars interfaceText objectText = do
  iface <- right "read builtin interface" (A.decodeInterface interfaceText)
  object <- right "read builtin object" (A.decodeObject iface objectText)
  assert "noncanonical interface bytes" (B.v_eqString interfaceText (A.encodeInterface iface))
  assert "noncanonical object bytes" (B.v_eqString objectText (A.encodeObject object))
  raw <- right "reconstruct full builtin" (reconstruct iface object)
  right "admit full builtin" (validateRaw raw)
- -- Authored corruption probes exercise both wire readers, pairing/checksums,
+ -- Authored corruption probes exercise both scalar readers, pairing/checksums,
  -- and fixed structural admission; no expected data is learned from output.
  reject "malformed interface" "malformed module artifact framing" (A.decodeInterface "not-an-interface")
  reject "malformed object" "malformed crate object framing" (A.decodeObject iface "not-an-object")
@@ -105,4 +101,4 @@ main = do
    right "valid alternate term" (Check.checkClosed (C.rawTerm different))
    reject "valid but different declaration term" "decoded builtin differs from committed canonical literal" (validateRaw different)
    reject "different export inventory" "decoded builtin differs from committed canonical literal" (validateRaw missingExports)
- putStrLn "PASS current builtin: canonical literal, full check, exact wire, 7 malformed/mismatch rejections"
+ putStrLn "PASS current builtin: canonical literal, full check, exact scalar encoding, 7 malformed/mismatch rejections"

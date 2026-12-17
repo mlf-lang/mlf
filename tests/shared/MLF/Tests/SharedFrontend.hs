@@ -3085,10 +3085,7 @@ module MLF.Tests.SharedFrontend where {
       probeObjBytes <- recursiveRight ("seal binary object for " ++ param) probeObjWire;
       probeObjDecoded <- Storage.decode 4 probeObjBytes;
       probeBinObj <- recursiveRight ("admit binary object for " ++ param)
-        (bindEither probeObjDecoded (\input -> case input of {
-           Storage.BinaryInput graph -> Artifact.decodeBinaryObject probeClosedIface graph;
-           Storage.LegacyText text -> Artifact.decodeObject probeClosedIface text
-         }));
+        (bindEither probeObjDecoded (Artifact.decodeBinaryObject probeClosedIface));
       probeClientMod <- recursiveRight ("parse downstream client for " ++ param) (parse "Main" clientSource);
       probeClientBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude ("client-" ++ param) "Main" [probeClientMod]
         ((,) "/probe.mlfci" probeBinIface : base);

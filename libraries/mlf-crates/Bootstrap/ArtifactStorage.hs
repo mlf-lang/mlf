@@ -30,10 +30,6 @@ import qualified Bootstrap.X.Syntax as X
 import qualified Bootstrap.X.Type as T
 import MLF.Primitive
 
--- Byte arrays remain private immutable snapshots after the raw read. A new
--- binary magic commits to the binary decoder; corruption cannot downgrade.
-data Input = LegacyText String | BinaryInput W.Graph
-
 hasNul :: String -> Int -> Bool
 hasNul text index =
   if index >= stringLength text
@@ -52,29 +48,19 @@ readRaw path = do
           if eqString error "" then Right bytes else Left error
     )
 
-decode :: Int -> ByteArray -> IO (Either String Input)
-decode = decodeWithText []
-
-decodeWithText hints schema = decodeUsing (W.decodeGraphWithText hints W.defaultLimits schema)
-
-decodeUsing decodeGraph bytes = do
+-- Bounded, immutable file snapshots admit binary graphs only. Scalar
+-- fingerprints and text protocols use their own explicit codecs.
+decode :: Int -> ByteArray -> IO (Either String W.Graph)
+decode schema bytes = do
   binary <- W.hasMagic bytes
   if binary
-    then do
-      decoded <- decodeGraph bytes
-      ioReturn (mapEither BinaryInput decoded)
-    else do
-      decoded <- W.strictUtf8 maxBytes bytes
-      ioReturn (mapEither LegacyText decoded)
+    then W.decodeGraph W.defaultLimits schema bytes
+    else ioReturn (Left "binary magic mismatch")
 
-read :: Int -> String -> IO (Either String Input)
-read = readWithText []
-
-readWithText hints schema = readUsing (W.decodeGraphWithText hints W.defaultLimits schema)
-
-readUsing decodeGraph path = do
+read :: Int -> String -> IO (Either String W.Graph)
+read schema path = do
   raw <- readRaw path
-  case raw of { Left error -> ioReturn (Left error); Right bytes -> decodeUsing decodeGraph bytes }
+  case raw of { Left error -> ioReturn (Left error); Right bytes -> decode schema bytes }
 
 encode :: Int -> [W.Value] -> IO (Either String ByteArray)
 encode schema roots = W.encode W.defaultLimits schema roots

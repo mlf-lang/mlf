@@ -67,6 +67,13 @@ executable permissions, links, compression, or extraction hooks. The importer
 only writes `release.json` and fixed `crates/<128-hex-key>/unit.*` paths after
 validating the entire inventory.
 
+The inner files must be binary too. Recomputing hashes or wrapping scalar
+`.mlfci` or `.mlfco` bytes in Base64 does not make them acceptable. Packing
+and extraction check the object family on the same payload snapshots they
+transfer. This is a transport check only: a metadata-only plan is not proof
+of body validity. Import still decodes the objects and checks the linked
+closure before recording a verified installation.
+
 The former format-1 **transport** is rejected. Repack a current, verified
 release directory; publish the new asset and update the consumer's asset digest
 and lock. Rebuild the directory first if its compiler or artifacts are stale,

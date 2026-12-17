@@ -732,11 +732,10 @@ def legacy_fields(source, count=None):
 
 
 def legacy_fingerprint_values(legacy_pair):
-    """Validate actual old-format text framing and every declared text digest.
+    """Check framing and digests in a pure scalar witness, not a crate input.
 
-    This is not a text-to-AST oracle. Actual public readers must rebuild the
-    complete closed pair byte-for-byte; compare_companion requires that receipt.
-    The independent parsed comparison still handles complete open/closed bodies.
+    These fields are not a text-to-AST oracle. compare_companion separately
+    binds both bytes to a shared codec projection of the decoded binary pair.
     """
     require(len(legacy_pair) == 2 and all(isinstance(raw, bytes) for raw in legacy_pair),
             'actual complete legacy pair bytes')
@@ -783,6 +782,25 @@ def legacy_fingerprint_values(legacy_pair):
                       'header_data_count': len(header_indices), 'body_data_count': len(body_indices)})
     require(referenced == set(range(len(pool))), 'complete legacy datatype pool reference inventory')
     return {'identity': mf[1], 'crate_fingerprint': digest, 'units': units}
+
+
+def resigned_scalar_metadata(legacy_pair):
+    """Keep payload and all framing digests valid; change only frontend metadata."""
+    mf = legacy_fields(legacy_pair[0].decode('utf-8'), 15)
+    obj = legacy_fields(legacy_pair[1].decode('utf-8'), 4)
+    alternate = pack(['', '', pack([pack(['Box', 'Box', 'wrap'])]), '', '', ''])
+    mf[13] = alternate if mf[13] != alternate else pack([''] * 6)
+    mf[14] = legacy_fingerprint(pack(mf[:14]))
+    obj[2] = legacy_fingerprint(pack(mf))
+    return pack(mf).encode('utf-8'), pack(obj).encode('utf-8')
+
+
+def verify_scalar_projection(seed, projection):
+    """Bind both codec witnesses, independently written by the shared fixture."""
+    require(isinstance(projection, tuple) and len(projection) == 2 and
+            all(isinstance(raw, bytes) for raw in projection), 'complete scalar projection')
+    require(projection[0] == seed[0], 'scalar metadata differs from Session witness')
+    require(projection[1] == seed[1], 'scalar object differs from Session witness')
 
 
 def closed_fingerprint_mutations(closed_pair, legacy_pair):
@@ -866,12 +884,8 @@ def legacy_fingerprint_mutations(legacy_pair):
 
 
 def compare_companion(closed_pair, open_pair, dependency_interfaces, audited_pair,
-                      legacy_pair, legacy_rebuilt_pair):
-    """Complete parsed bodies plus actual-reader-bound legacy text fingerprints.
-
-    The independent text checks do not claim to parse text semantics. The caller
-    supplies the actual public legacy reader/writer output as a byte receipt.
-    """
+                      legacy_pair, scalar_rebuilt_pair, scalar_projection):
+    """Bind the decoded bodies, pure scalar witnesses and rebuilt binary pair."""
     observed = inspect_pair(open_pair, dependency_interfaces)
     ci = decoded(closed_pair[0], 3, 'CrateInterfaceFields')
     closed = fields(decoded(closed_pair[1], 4, 'CrateObjectFields'), 243, 3)
@@ -918,13 +932,14 @@ def compare_companion(closed_pair, open_pair, dependency_interfaces, audited_pai
                 'ordered datatype context')
         for key, declaration in zip(names, items(ds)):
             same_declaration(declaration, observed['declarations'][key])
-    require(tuple(legacy_rebuilt_pair) == closed_pair,
-            'actual public legacy reader/writer differs from complete closed pair')
+    verify_scalar_projection(legacy_pair, scalar_projection)
+    require(tuple(scalar_rebuilt_pair) == closed_pair,
+            'scalar codec rebuild differs from complete closed pair')
     audit = compare_retained_audit(open_pair, audited_pair, dependency_interfaces)
     return {**observed['accounting'], 'complete_companion_content': True,
-            **audit, 'legacy_public_rebuild_exact': True,
+            **audit, 'scalar_projection_rebuild_exact': True,
             'closed_crate_fingerprint_exact': True, 'closed_unit_fingerprints_exact': len(units),
-            'fingerprint_evidence': 'independent framed text digests, actual public text-to-binary receipt'}
+            'fingerprint_evidence': 'independent framed scalar digests, exact shared projection and binary rebuild'}
 
 
 def repinned(pair, body):
@@ -1172,10 +1187,10 @@ def resource_mutation_cases(pair, dependency_interfaces):
 
 
 def independent_controls(pair, closed_pair, dependency_interfaces, audited_pair,
-                         legacy_pair, legacy_rebuilt_pair):
+                         legacy_pair, scalar_rebuilt_pair, scalar_projection):
     """Run exact parser negatives against the real seed, without a target-derived oracle."""
     good = compare_companion(closed_pair, pair, dependency_interfaces, audited_pair,
-                             legacy_pair, legacy_rebuilt_pair)
+                             legacy_pair, scalar_rebuilt_pair, scalar_projection)
     # Structural admission deliberately cannot authenticate the term's pretty
     # serialization fingerprint. Require the semantic forgery to remain readable
     # and report it separately; integration runs all three production readers.
@@ -1185,7 +1200,7 @@ def independent_controls(pair, closed_pair, dependency_interfaces, audited_pair,
     for label, damaged, expected in closed_fingerprint_mutations(closed_pair, legacy_pair):
         try:
             compare_companion(damaged, pair, dependency_interfaces, audited_pair,
-                              legacy_pair, legacy_rebuilt_pair)
+                              legacy_pair, scalar_rebuilt_pair, scalar_projection)
         except OpenPairError as error:
             require(str(error) == expected, 'closed fingerprint negative stopped at wrong check: ' + label)
             rejected.append(label)
@@ -1194,12 +1209,24 @@ def independent_controls(pair, closed_pair, dependency_interfaces, audited_pair,
     for label, damaged, expected in legacy_fingerprint_mutations(legacy_pair):
         try:
             compare_companion(closed_pair, pair, dependency_interfaces, audited_pair,
-                              damaged, legacy_rebuilt_pair)
+                              damaged, scalar_rebuilt_pair, scalar_projection)
         except OpenPairError as error:
             require(str(error) == expected, 'legacy fingerprint negative stopped at wrong check: ' + label)
             rejected.append(label)
         else:
             raise OpenPairError('legacy fingerprint negative accepted: ' + label)
+    resigned = resigned_scalar_metadata(legacy_pair)
+    require(legacy_fingerprint_values(resigned) == legacy_fingerprint_values(legacy_pair),
+            'resigned metadata changed contextual fingerprints')
+    try:
+        compare_companion(closed_pair, pair, dependency_interfaces, audited_pair,
+                          resigned, scalar_rebuilt_pair, scalar_projection)
+    except OpenPairError as error:
+        require(str(error) == 'scalar metadata differs from Session witness',
+                'resigned metadata stopped at wrong check')
+        rejected.append('resigned-scalar-metadata')
+    else:
+        raise OpenPairError('resigned scalar metadata accepted')
     for label, damaged, _ in mutation_cases(pair):
         try:
             inspect_pair(damaged, dependency_interfaces)
@@ -1251,7 +1278,7 @@ def independent_controls(pair, closed_pair, dependency_interfaces, audited_pair,
     wrong_audit = (audited_pair[0], audited_pair[1] + b'\0')
     try:
         compare_companion(closed_pair, pair, dependency_interfaces, wrong_audit,
-                          legacy_pair, legacy_rebuilt_pair)
+                          legacy_pair, scalar_rebuilt_pair, scalar_projection)
     except OpenPairError:
         rejected.append('changed-audit-bytes')
     else:
