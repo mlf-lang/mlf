@@ -491,6 +491,16 @@
     "prefix": "python-process-readiness-linux-pidfd/",
     "exact": true
   },
+  "python-process-readiness-linux-transport": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/performance/process-readiness/test_linux_transport.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-process-readiness-linux-transport/",
+    "exact": true
+  },
   "python-process-spawn-runtime-protocol": {
     "command": [
       "python3",
