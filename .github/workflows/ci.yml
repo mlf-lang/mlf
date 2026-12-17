@@ -1075,6 +1075,19 @@ jobs:
           jq -e '.complete == true and .status == "pass" and (.expected_ids | length) == 21
                  and .expected_ids == .started_ids and .expected_ids == [.results[].id]
                  and all(.results[]; .status == "pass")' "$report"
+      - name: Check Linux host process and file transport
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          report=.mlf-build/test-framework/linux-transport.json
+          rows=.mlf-build/test-framework/linux-transport.jsonl
+          python3 -B tools/testing/run.py python-process-readiness-linux-transport --report "$report" > "$rows"
+          jq -e --slurpfile rows "$rows" '
+            .complete == true and .status == "pass" and (.expected_ids | length) == 20
+            and .expected_ids == .started_ids and .expected_ids == [.results[].id]
+            and all(.results[]; .status == "pass")
+            and [.expected_ids[] | split(".") | last] == [$rows[].case]
+            and all($rows[]; .probe_exit == 0)' "$report"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
