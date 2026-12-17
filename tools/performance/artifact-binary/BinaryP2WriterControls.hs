@@ -1,5 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
--- Current binary publication, public readers and the supported text encoding.
+-- Current binary publication, public readers and rejection of scalar files.
 module BinaryP2WriterControls where
 import Prelude
 import Control.Exception (SomeException, displayException, try)
@@ -11,7 +11,7 @@ import Data.IORef
 import Data.List (isInfixOf)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word32)
-import System.Directory (createDirectory, doesFileExist, doesPathExist)
+import System.Directory (canonicalizePath, createDirectory, doesFileExist, doesPathExist)
 import System.Environment (getArgs)
 import System.FilePath ((</>))
 import qualified Bootstrap.CrateArtifact as A
@@ -122,6 +122,25 @@ write mode prefix object = if mode == (0::Int) then A.writeObject (H.literal pre
 reject ref label wanted result = check ref "corruption-rejection" label $ case result of
  T.Left message -> H.unpack message == wanted
  T.Right _ -> False
+-- Raw scalar encodings still pin semantics, never the transport. A
+-- current partner must not route a retired file through a text decoder.
+rejectTextPairs ref root textPrefix expected = do
+ let path = textPrefix ++ ".mlfci"
+     body = textPrefix ++ ".mlfco"
+     magic file = file ++ ": binary magic mismatch"
+ A.readInterface (H.literal path) >>= reject ref "text metadata" (magic path)
+ A.readObject (H.literal body) (A.objectInterface expected) >>= reject ref "text object" (magic body)
+ forM_ [("text-text",True,True),("text-binary",True,False),("binary-text",False,True)] $
+  \(variant,metaText,bodyText) -> do
+   let prefix = root ++ "-" ++ variant
+       copy suffix isText = BS.readFile ((if isText then textPrefix else root ++ "-0") ++ suffix)
+                            >>= BS.writeFile (prefix ++ suffix)
+       bad = prefix ++ (if metaText then ".mlfci" else ".mlfco")
+   copy ".mlfci" metaText
+   copy ".mlfco" bodyText
+   -- The graph reader canonicalizes its input before reading either file.
+   absolute <- canonicalizePath bad
+   A.linkCheckedFile (H.literal (prefix ++ ".mlfci")) >>= reject ref variant (magic absolute)
 expectFailure ref label reason action = do
  result <- try action :: IO (Either SomeException ())
  check ref "publication-failure" label $ case result of
@@ -215,7 +234,9 @@ main = do
    second <- BS.readFile (root ++ "-1" ++ suffix)
    check count "paired-byte-equality" label (first == second)
   if label `elem` ordinary
-   then forM_ [textPrefix,root ++ "-0",root ++ "-1"] $ \prefix -> publicRead count prefix expected
+   then do
+    forM_ [root ++ "-0",root ++ "-1"] $ \prefix -> publicRead count prefix expected
+    rejectTextPairs count root textPrefix expected
    else do
     unless (label `elem` mismatched) (fail ("unclassified public object: " ++ label))
     -- Both writers emitted identical bytes. Read them through the public
@@ -267,7 +288,7 @@ main = do
  observed <- readIORef count
  let expectedCounts = Map.fromList [("crc-vector",1),("independent-envelope",39),("raw-interface",18),
        ("raw-object",20),("new-wire-not-legacy",36),("paired-byte-equality",18),
-       ("public-interface",21),("public-object",21),("corruption-rejection",14),("current-envelope",3),
+       ("public-interface",15),("public-object",15),("corruption-rejection",44),("current-envelope",3),
        ("publication-failure",6),("first-write-no-interface",2),("temporary-cleanup",4)]
  unless (observed == expectedCounts) (fail ("binary writer control inventory: " ++ show observed))
- putStrLn "PASS actual binary P2 writers: 203 checks; 9 raw cases, 9 binary public-reader successes, 14 rejections, 6 publication failures; envelope/CRC and semantic round trips"
+ putStrLn "PASS actual binary P2 writers: 221 checks; 9 raw cases, 9 binary public-reader successes, 44 rejections, 6 publication failures; envelope/CRC and semantic round trips"

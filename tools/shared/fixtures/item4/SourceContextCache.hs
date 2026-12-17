@@ -72,12 +72,9 @@ instance Eq Payload where
   Payload a b == Payload c d = valueEqual a c && valueEqual b d
 readRecord path = do
   bytes <- Storage.readRaw (literal path) >>= expect "actual query bytes"
-  input <- Storage.decode 2 bytes >>= expect "actual query wire decoder"
-  case input of
-    Storage.LegacyText text -> pure (LegacyInput text)
-    Storage.BinaryInput _ -> do
-      roots <- Wire.decode Wire.defaultLimits 2 bytes >>= expect "bounded fixture typed inspection"
-      pure (BinaryInput roots)
+  _ <- Storage.decode 2 bytes >>= expect "actual query wire decoder"
+  roots <- Wire.decode Wire.defaultLimits 2 bytes >>= expect "bounded fixture typed inspection"
+  pure (BinaryInput roots)
 saveRecord path record = case record of
   LegacyInput text -> save path text
   BinaryInput roots -> Storage.write 2 (literal path) roots >>= expect "write actual binary test record"
@@ -153,6 +150,12 @@ helperLocked directory = do
   let context = Q.encodeSourceDatatypes []
       key = keyFor context
       path = directory </> "record.mlfq"
+  -- Generic storage must not turn UTF-8 into a successful decode. The
+  -- cache itself retains the separate, stable unsupported-record reason.
+  bracket (save path (literal (replicate 96 'x'))) (\_ -> removeFile path) $ \_ -> do
+    retired <- Storage.read 2 (literal path)
+    _ <- exactLeft "retired UTF-8 transport" "binary magic mismatch" retired
+    pure ()
   unsupported <- readNew directory key (LegacyInput unsupportedRecord)
   _ <- exactLeft "unsupported source record" "unsupported source query cache format" unsupported
   need "noncanonical source key is not eligible" (case Q.sourceQueryContext ("0" P.++ key) of T.Nothing -> True; _ -> False)

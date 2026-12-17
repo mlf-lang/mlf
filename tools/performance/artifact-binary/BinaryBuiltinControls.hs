@@ -1,10 +1,10 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# OPTIONS_GHC -O0 #-}
--- Binary is the primary disk path. The frozen text controls run separately.
+-- Only binary disk artifacts are supported. Retain the scalar codec oracle.
 module BinaryBuiltinControls where
 import Prelude
 import Control.Monad (forM_)
-import System.Environment (getArgs, withArgs)
+import System.Environment (getArgs)
 import qualified MLF.Host.Base as B
 import qualified MLF.Primitive as P
 import qualified Bootstrap.Types as T
@@ -81,16 +81,22 @@ main = do
  body <- A.readObject (B.literal wrongPath) wrongIface
  Frozen.reject "binary body fingerprint" (wrongPath ++ ": crate object checksum mismatch") body
 
- -- Explicit legacy compatibility branch, not the primary path. The original
- -- fixture is copied unchanged and runs its exact seven frozen negative cases.
- -- These additional files neither replace nor rename the actual binary pair.
- let legacyPrefix = prefix ++ ".explicit-legacy"
- writeFile (legacyPrefix ++ ".mlfci") (B.unpack (A.encodeInterface iface))
- writeFile (legacyPrefix ++ ".mlfco") (B.unpack (A.encodeObject object))
- withArgs [legacyPrefix] Frozen.main
+ -- Exercise the pure scalar codec and the same seven independent checks.
+ -- Identical strings on disk must be refused by each public reader.
+ let interfaceText = A.encodeInterface iface
+     objectText = A.encodeObject object
+     textInterface = prefix ++ ".retired-text.mlfci"
+     textObject = prefix ++ ".retired-text.mlfco"
+ Frozen.checkScalars interfaceText objectText
+ writeFile textInterface (B.unpack interfaceText)
+ writeFile textObject (B.unpack objectText)
+ A.readInterface (B.literal textInterface) >>=
+   Frozen.reject "text interface" (textInterface ++ ": binary magic mismatch")
+ A.readObject (B.literal textObject) iface >>=
+   Frozen.reject "text object" (textObject ++ ": binary magic mismatch")
  -- Re-read original binary bytes after all probes: the input pair is immutable.
  afterInterface <- Storage.readRaw (B.literal interfacePath) >>= Frozen.right "original interface after probes"
  afterObject <- Storage.readRaw (B.literal objectPath) >>= Frozen.right "original object after probes"
  Storage.sameBytes interfaceBytes afterInterface >>= Frozen.assert "original binary interface changed"
  Storage.sameBytes objectBytes afterObject >>= Frozen.assert "original binary object changed"
- putStrLn "PASS binary builtin: public readers, canonical bytes, fixed literal/full check, 5 binary rejections, separate frozen legacy 7"
+ putStrLn "PASS binary builtin: public readers, canonical bytes, fixed literal/full check, 5 binary and 2 text transport rejections"

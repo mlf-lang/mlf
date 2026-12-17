@@ -368,7 +368,8 @@ class ModularControls(unittest.TestCase):
                 closed_pair = (O.tree_document([closed_iface], 3),
                                O.tree_document([n(243, n(6), closed_iface, seq([closed_unit]))], 4))
                 with self.assertRaisesRegex(O.OpenPairError, 'complete companion interface content changed'):
-                    O.compare_companion(closed_pair, altered_pair, [], altered_pair, (b'', b''), (b'', b''))
+                    O.compare_companion(closed_pair, altered_pair, [], altered_pair, (b'', b''),
+                                        (b'', b''), (b'', b''))
                 unit_body = 'let value = 41 in ()'
                 unit_header = O.pack(['MLFI-4', unit_name, '', '', '', '', '', O.legacy_fingerprint(unit_body)])
                 unit_record = O.pack(['', '', O.pack(['MLFF-2', unit_header, unit_body])])
@@ -382,6 +383,15 @@ class ModularControls(unittest.TestCase):
                 parsed_legacy = O.legacy_fingerprint_values(legacy_pair)
                 self.assertEqual(parsed_legacy['identity'], 'fixture')
                 self.assertEqual(len(parsed_legacy['units']), 1)
+                O.verify_scalar_projection(legacy_pair, legacy_pair)
+                changed_meta = O.resigned_scalar_metadata(legacy_pair)
+                self.assertNotEqual(changed_meta[0], legacy_pair[0])
+                self.assertNotEqual(changed_meta[1], legacy_pair[1])
+                self.assertEqual(O.legacy_fingerprint_values(changed_meta), parsed_legacy)
+                with self.assertRaisesRegex(O.OpenPairError, '^scalar metadata differs from Session witness$'):
+                    O.verify_scalar_projection(changed_meta, legacy_pair)
+                with self.assertRaisesRegex(O.OpenPairError, '^scalar object differs from Session witness$'):
+                    O.verify_scalar_projection(legacy_pair, (legacy_pair[0], changed_meta[1]))
                 mutated_legacy = O.legacy_fingerprint_mutations(legacy_pair)
                 self.assertEqual(len(mutated_legacy), 4)
                 for label, damaged_legacy, expected_err in mutated_legacy:
@@ -573,19 +583,34 @@ class ModularControls(unittest.TestCase):
                 for name in sorted(M.CONTROL_COMMANDS)]
 
     def test_complete_control_inventory(self):
-        self.assertEqual(len(M.CONTROL_COMMANDS), 151)
-        self.assertEqual(len(M.CONTROL_REJECTIONS), 15)
+        self.assertEqual(len(M.CONTROL_COMMANDS), 176)
+        self.assertEqual(len(M.CONTROL_REJECTIONS), 28)
         self.assertIn('shared-native-public-pair-closed', M.CONTROL_COMMANDS)
         self.assertIn('formal-corrupt-4', M.CONTROL_COMMANDS)
-        self.assertEqual(len(M.require_control_commands(self.complete_commands())), 151)
+        self.assertEqual(len(M.require_control_commands(self.complete_commands())), 176)
 
     def test_retired_transports_require_negative_process_status(self):
-        for name in ('distribution-retired-text-envelope', 'distribution-retired-envelope-current-payload'):
+        pairs = {f'distribution-retired-{phase}-{kind}'
+                 for kind in ('all-text', 'text-text', 'text-binary', 'binary-text')
+                 for phase in ('pack', 'unpack', 'formal')}
+        self.assertTrue(pairs <= M.CONTROL_REJECTIONS)
+        for name in sorted(pairs | {'distribution-retired-text-envelope', 'distribution-retired-envelope-current-payload',
+                                    'distribution-retired-body-sha-priority'}):
             with self.subTest(name=name):
                 row = {'name': name, 'state': 'passed', 'exit_code': 1}
                 self.assertEqual(M.require_control_commands([row], name), [name])
                 with self.assertRaisesRegex(ValueError, 'fixed exit-status oracle'):
                     M.require_control_commands([dict(row, exit_code=0)], name)
+
+    def test_retired_pairs_reach_self_checked_refusals(self):
+        for branch in ('formal', 'shared-ghc', 'shared-native'):
+            for kind in ('text-text', 'text-binary', 'binary-text'):
+                name = f'{branch}-retired-{kind}'
+                with self.subTest(name=name):
+                    row = {'name': name, 'state': 'passed', 'exit_code': 0}
+                    self.assertEqual(M.require_control_commands([row], name), [name])
+                    with self.assertRaisesRegex(ValueError, 'fixed exit-status oracle'):
+                        M.require_control_commands([dict(row, exit_code=1)], name)
 
     def test_controls_reject_omitted_materialization(self):
         rows = [row for row in self.complete_commands() if row['name'] != 'release-materialize-warm']

@@ -141,8 +141,27 @@ cliTests backends = withScratch (\directory -> do
   _ <- bind (Storage.writeRawAtomic (prefix ++ ".mlfco") corrupted) B.rightCase
   reject compiler ((:) "--link-crate" ((:) (mainPrefix ++ ".mlfci") [])) "open crate SHA mismatch"
   _ <- bind (Storage.writeRawAtomic (prefix ++ ".mlfco") originalObject) B.rightCase
+  -- Distinguish a malformed scalar from a full, checksum-correct wrong
+  -- epoch. Neither diagnostic is the transport-level file rejection.
+  case Artifact.decodeInterface "7:MLFCI-9" of
+    Left message -> B.assertCase (eqString message "unsupported or malformed crate metadata (expected MLFCI-6)") message
+    Right _ -> B.failCase "incomplete scalar metadata was admitted"
+  let scalar = Artifact.encodeInterface iface
+  fields <- B.rightCase (Framing.unpack scalar)
+  B.assertCase (S.length fields == 15) "scalar metadata field inventory"
+  case Artifact.interfacePrefix fields of
+    (:) tag rest -> do
+      B.assertCase (eqString tag "MLFCI-6") "current scalar metadata epoch"
+      let altered = (:) "MLFCI-9" rest
+      let epoch = Framing.pack (S.snoc altered (Framing.fingerprint (Framing.pack altered)))
+      case Artifact.decodeInterface epoch of
+        Left message -> B.assertCase (eqString message "unsupported crate metadata epoch (expected MLFCI-6)") message
+        Right _ -> B.failCase "unexpected scalar metadata epoch"
+    _ -> B.failCase "empty scalar metadata fields"
   writeFile (prefix ++ ".mlfci") "7:MLFCI-9"
-  reject compiler ((:) "--link-crate" ((:) (mainPrefix ++ ".mlfci") [])) "unsupported"
+  reject compiler ((:) "--link-crate" ((:) (mainPrefix ++ ".mlfci") [])) ".mlfci: binary magic mismatch"
+  writeFile (prefix ++ ".mlfci") scalar
+  reject compiler ((:) "--link-crate" ((:) (mainPrefix ++ ".mlfci") [])) ".mlfci: binary magic mismatch"
   _ <- bind (Storage.writeRawAtomic (prefix ++ ".mlfci") originalInterface) B.rightCase
   restored <- link
   runTarget backends "42\n" restored)

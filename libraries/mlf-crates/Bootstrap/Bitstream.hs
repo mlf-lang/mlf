@@ -2929,9 +2929,8 @@ readUtf8StrictIO bytes start stop =
     then ioReturn (Right "")
     else asciiChunksStrictIO bytes start stop []
 
--- Legacy dispatch may need a strict UTF-8 bridge after raw bounded IO.
--- The storage layer must check hasMagic FIRST: a recognized new-format
--- file that fails decode must never be retried as legacy textual input.
+-- Used for bounded text inputs such as package manifests, not as an
+-- alternative decoder for binary crate or cache files.
 strictUtf8 :: Int -> ByteArray -> IO (Either String String)
 strictUtf8 limit bytes =
   catchIOError

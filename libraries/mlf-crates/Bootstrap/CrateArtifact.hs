@@ -2548,14 +2548,7 @@ newPlanPrelude = do slot <- stToIO (newSTArray 1 M.empty); ioReturn (PlanPrelude
 
 decodeInterfaceBytes bytes = do
   input <- Storage.decode 3 bytes
-  ioReturn
-    ( bindEither
-        input
-        ( \decoded -> case decoded of
-            Storage.LegacyText text -> decodeInterface text
-            Storage.BinaryInput roots -> decodeBinaryInterface roots
-        )
-    )
+  ioReturn (bindEither input decodeBinaryInterface)
 
 readInterface = readInterfaceProfiled Nothing
 
@@ -2594,20 +2587,6 @@ readInterfaceWithPrelude profile prelude retained path =
                 exact <- Storage.sameBytes bytes published
                 if exact then ioReturn admitted else decode
         ioReturn (mapLeft (\error -> path ++ ": " ++ error) interface)
-    )
-
-readObjectV1 path iface = do
-  input <- Storage.read 4 path
-  ioReturn
-    ( mapLeft
-        (\error -> path ++ ": " ++ error)
-        ( bindEither
-            input
-            ( \decoded -> case decoded of
-                Storage.LegacyText text -> decodeObject iface text
-                Storage.BinaryInput roots -> decodeBinaryObject iface roots
-            )
-        )
     )
 
 objectPath path = (stringSlice path 0 (stringLength path - 6) ++ ".mlfco")
@@ -2946,7 +2925,18 @@ envelopeMatchPrefix bytes text count index =
         then ioReturn False
         else envelopeMatchPrefix bytes text count (index + 1)
 
--- The unique five-byte family prefix cannot be a canonical old text frame.
+-- Transport discriminator for pack/unpack, not semantic admission.
+-- Integrity, exact schema and linker checks still run at their own boundaries.
+hasBinaryObjectMagic :: ByteArray -> IO Bool
+hasBinaryObjectMagic bytes = do
+  binary <- W.hasMagic bytes
+  if binary
+    then ioReturn True
+    else do
+      size <- lengthByteArray bytes
+      if size < 8 then ioReturn False else envelopeMatchPrefix bytes envelopeMagic 8 0
+
+-- Preserve the five-byte family dispatch for precise envelope diagnostics.
 -- A recognized family is committed to this decoder, including truncations.
 envelopeHasFamily bytes = do
   size <- lengthByteArray bytes
@@ -5168,8 +5158,8 @@ linkKnownPreludeObjectWithSpine object initial = do
   linked <- envelopeFoldKnownObjects reserved initial
   case linked of { (state, proof, _) -> Right (state, proof) }
 
--- A complete new-family match commits to the envelope parser. Legacy/v1
--- decode receives the same immutable snapshot, never a second path read.
+-- Dispatch open, bounded and ordinary binary objects from the same
+-- immutable snapshot. No parser failure falls through to another codec.
 readObject :: String -> CrateInterface -> IO (Either String CrateObject)
 readObject path iface = readObjectWithOpenReader readOpenObject path iface
 
@@ -5232,14 +5222,7 @@ decodeObjectWithOpenReader profile openReader iface bytes = do
         then envelopeDecode crateEnvelopeLimits iface bytes
         else do
           input <- Host.phaseIO profile "decode_ms" (Storage.decode 4 bytes)
-          ioReturn
-            ( bindEither
-                input
-                ( \decoded -> case decoded of
-                    Storage.LegacyText text -> decodeObject iface text
-                    Storage.BinaryInput graph -> decodeBinaryObject iface graph
-                )
-            )
+          ioReturn (bindEither input (decodeBinaryObject iface))
 
 -- Hash and decode the same bytes even when the caller pins a fallback at a
 -- path other than the usual .mlfco adjacent to its interface.

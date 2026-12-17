@@ -1128,6 +1128,17 @@ loweredQuery directory resultFile value = do
   writeFile resultFile (B.unpack (U.pack (map U.encodeObject objects)))
   putStrLn (B.unpack (Q.reportJSON "binary-lowered" "test" report))
 
+-- Preserve the pure scalar round trip used by semantic fingerprints.
+-- Exercise it on an admitted binary pair, not as a public file decoder.
+scalarProjection object = do
+  let metadata = CrateArtifact.encodeInterface (CrateArtifact.objectInterface object)
+      body = CrateArtifact.encodeObject object
+  iface <- expect "scalar interface" (CrateArtifact.decodeInterface metadata)
+  projected <- expect "complete scalar payload" (CrateArtifact.decodeObject iface body)
+  need "complete scalar projection"
+    (CrateArtifact.encodeInterface iface == metadata && CrateArtifact.encodeObject projected == body)
+  pure projected
+
 formalCheck prefix expected = do
   result <- CrateArtifact.readInterface (B.literal (prefix ++ ".mlfci"))
   combined <- case result of
@@ -1135,6 +1146,13 @@ formalCheck prefix expected = do
     T.Right iface -> CrateArtifact.readObject (B.literal (prefix ++ ".mlfco")) iface
   case (expected,combined) of
     ("accept",T.Right _) -> putStrLn "PASS formal-accept"
+    ("accept-scalar",T.Right object) -> scalarProjection object >> putStrLn "PASS formal-accept"
+    ("retired-interface",T.Left message) -> do
+      need "text metadata reaches interface transport refusal" (message == B.literal (prefix ++ ".mlfci: binary magic mismatch"))
+      putStrLn "PASS formal-text-reject"
+    ("retired-object",T.Left message) -> do
+      need "text object reaches object transport refusal" (message == B.literal (prefix ++ ".mlfco: binary magic mismatch"))
+      putStrLn "PASS formal-text-reject"
     ("reject-interface-version",T.Left message) -> do
       need "recognized interface magic uses exact binary version refusal" (message == B.literal (prefix ++ ".mlfci: unsupported binary format version"))
       putStrLn "PASS formal-interface-version-reject"
@@ -1349,20 +1367,31 @@ distributionSeed directory = do
      CrateArtifact.encodeObject closed == CrateArtifact.encodeObject closedRead)
   writeFile (directory ++ "/legacy.mlfci") (B.unpack (CrateArtifact.encodeInterface closedIface))
   writeFile (directory ++ "/legacy.mlfco") (B.unpack (CrateArtifact.encodeObject closed))
-  legacyIface <- CrateArtifact.readInterface (B.literal (directory ++ "/legacy.mlfci"))
-    >>= expect "genuine legacy interface reader"
-  legacy <- CrateArtifact.readObject (B.literal (directory ++ "/legacy.mlfco")) legacyIface
-    >>= expect "genuine legacy complete payload reader"
-  _ <- expect "genuine legacy checked linking"
-    (CrateArtifact.linkCheckedObjects [builtinObject,legacy] (CrateArtifact.crateId legacyIface))
-  need "legacy text retains complete closed payload"
-    (CrateArtifact.encodeObject legacy == CrateArtifact.encodeObject closed)
+  scalar <- scalarProjection closedRead
+  _ <- expect "complete scalar linking"
+    (CrateArtifact.linkCheckedObjects [builtinObject,scalar] (CrateArtifact.crateId closedIface))
   -- Keep the original Session pair for the formal/public-pair oracles. Real
   -- Release.publish separately writes the complete binary portable closure.
   executable <- getExecutablePath
   compiler <- P.fileDigest (B.literal executable)
   Release.publish (B.literal (prefix ++ ".mlfci")) compiler True "binary-package" "1" (B.literal (directory ++ "/release-binary"))
-  -- Legacy bytes have different digest keys. Encode the canonical leaf first,
+  -- Current closed representations must both remain publishable with a
+  -- real, portable dependency edge to the exact current binary leaf.
+  currentMeta <- P.fileDigest builtinPath
+  currentBody <- P.fileDigest (CrateArtifact.objectPath builtinPath)
+  let currentPath = Release.virtualPath (Release.pairKey currentMeta currentBody)
+  portable <- expect "current root relocation"
+    (Release.relocateObject [(CrateArtifact.builtinCrateIdentity,currentPath)] closed)
+  let portableIface = CrateArtifact.objectInterface portable
+      envelope = CrateArtifact.EnvelopeCrateObject portableIface (CrateArtifact.objectFragments portable)
+  CrateArtifact.writeObjectEither (B.literal (directory ++ "/release-closed-root")) portable
+    >>= expect "ordinary closed release root"
+  CrateArtifact.writeObjectEither (B.literal (directory ++ "/release-envelope-root")) envelope
+    >>= expect "bounded closed release root"
+  -- Only the physical representation varies in the mixed transport probes.
+  writeFile (directory ++ "/release-retired-root.mlfci") (B.unpack (CrateArtifact.encodeInterface portableIface))
+  writeFile (directory ++ "/release-retired-root.mlfco") (B.unpack (CrateArtifact.encodeObject portable))
+  -- The all-text negative needs different digest keys. Encode the leaf first,
   -- then relocate the unchanged root through the production relocation helper.
   let legacyBuiltinPrefix = directory ++ "/release-legacy-builtin"
   writeFile (legacyBuiltinPrefix ++ ".mlfci") (B.unpack (CrateArtifact.encodeInterface builtinIface))
@@ -1376,7 +1405,7 @@ distributionSeed directory = do
       [("mlf:builtin-shared-haskell-v1:16",legacyPath,CrateArtifact.semanticFingerprint builtinIface)])
   writeFile (directory ++ "/release-legacy-root.mlfci") (B.unpack (CrateArtifact.encodeInterface (CrateArtifact.objectInterface portableLegacy)))
   writeFile (directory ++ "/release-legacy-root.mlfco") (B.unpack (CrateArtifact.encodeObject portableLegacy))
-  putStrLn "PASS actual-binary-library-and-legacy-formal"
+  putStrLn "PASS actual-binary-library-and-scalar-projection"
 
 -- Raw structural fidelity is intentionally broader than production parser
 -- admission. These negatives invoke the actual production checker with a
@@ -1667,7 +1696,7 @@ releaseReadPair prefix = do
 
 releaseBuiltinBranches directory = do
   binary <- releaseReadPair (directory ++ "/builtin")
-  legacy <- releaseReadPair (directory ++ "/release-legacy-builtin")
+  scalar <- scalarProjection binary
   root <- releaseReadPair (directory ++ "/seed")
   let current = CrateArtifact.builtinCrateIdentity
       compiler = B.literal (replicate 64 'c')
@@ -1686,7 +1715,7 @@ releaseBuiltinBranches directory = do
   need "ordinary localPrefix keeps release key cache"
     (Release.localPrefix "/cache" compiler (row "binary-package/1/library") == ("/cache/.releases/" P.++ compiler P.++ "/" P.++ key P.++ "/unit"))
   Release.verifyPrelude binary
-  Release.verifyPrelude legacy
+  Release.verifyPrelude scalar
   Release.verifyPrelude root
   ownership "obsolete prelude owner" "mlf:builtin-prelude:1" ["MLF.Primitive"] "stale or forged builtin crate identity"
   ownership "stale shared ABI owner" "mlf:builtin-shared-haskell-v1:10" ["MLF.Primitive"] "stale or forged builtin crate identity"
@@ -1694,7 +1723,7 @@ releaseBuiltinBranches directory = do
   ownership "ordinary forged owner" "other/library" ["MLF.Primitive"] "stale or forged builtin crate identity"
   ownership "retired prelude ownership" current ["Prelude"] "builtin crate must own exactly MLF.Primitive"
   ownership "extra builtin module" current ["MLF.Primitive","Prelude"] "builtin crate must own exactly MLF.Primitive"
-  putStrLn "PASS release-canonical-builtin-paths-ownership-binary-legacy"
+  putStrLn "PASS release-canonical-builtin-paths-ownership-binary-scalar"
 
 releaseForgedCurrent directory = do
   canonical <- releaseReadPair (directory ++ "/builtin")

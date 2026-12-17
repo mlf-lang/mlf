@@ -135,11 +135,7 @@ module Main where {
   right :: forall a. Either String a -> IO a;
   right value = case value of { Left message -> panic message; Right result -> return result };
   binaryGraph :: Int -> String -> IO W.Graph;
-  binaryGraph schema path = do {
-    input <- Storage.read schema path >>= right;
-    case input of { Storage.LegacyText _ -> panic "new typed storage unexpectedly text";
-      Storage.BinaryInput graph -> return graph }
-  };
+  binaryGraph schema path = Storage.read schema path >>= right;
   oneRoot :: W.Graph -> Int;
   oneRoot graph = case W.graphRoots graph of {
     (:) root [] -> root; _ -> panic "exactly one typed root required"
@@ -287,6 +283,45 @@ module Main where {
       Crate.encodeInterface (Crate.withObjectFingerprint restored "open-object") &&
     Open.packageMetadata package == Open.packageMetadata reread &&
     sameFragments (Open.packageFragments package) (Open.packageFragments reread);
+  -- A scalar projection is a codec oracle, not an admitted disk input.
+  scalarMain :: String -> String -> IO ();
+  scalarMain input output = do {
+    iface <- Crate.readInterface (input ++ ".mlfci") >>= right;
+    object <- Crate.readObject (input ++ ".mlfco") iface >>= right;
+    projected <- right (Crate.decodeInterface (Crate.encodeInterface iface));
+    rebuilt <- right (Crate.decodeObject projected (Crate.encodeObject object));
+    require "canonical scalar projection"
+      (Crate.encodeInterface projected == Crate.encodeInterface iface &&
+       Crate.encodeObject rebuilt == Crate.encodeObject object);
+    -- These pure codec witnesses are not crate files. Python compares both
+    -- against the separate Session seed, including the complete metadata.
+    metaWitness <- byteArrayFromString (Crate.encodeInterface projected);
+    bodyWitness <- byteArrayFromString (Crate.encodeObject rebuilt);
+    writeOkay (output ++ ".interface.scalar") metaWitness;
+    writeOkay (output ++ ".object.scalar") bodyWitness;
+    Crate.writeObjectEither output rebuilt >>= right;
+    reread <- Crate.readInterface (output ++ ".mlfci") >>= right;
+    restored <- Crate.readObject (output ++ ".mlfco") reread >>= right;
+    require "public re-emission preserves scalar projection"
+      (Crate.encodeInterface iface == Crate.encodeInterface reread &&
+       Crate.encodeObject object == Crate.encodeObject restored);
+    putStrLn "PASS shared-public-binary-pair"
+  };
+  retiredMain :: String -> Bool -> IO ();
+  retiredMain input textMetadata = do {
+    loaded <- Crate.readInterface (input ++ ".mlfci");
+    result <- case loaded of {
+      Left message -> return (Left message);
+      Right iface -> Crate.readObject (input ++ ".mlfco") iface
+    };
+    let { suffix = if textMetadata then ".mlfci" else ".mlfco" };
+    case result of {
+      Left message -> require "retired transport at expected reader"
+        (message == input ++ suffix ++ ": binary magic mismatch");
+      Right _ -> panic "retired text pair was admitted"
+    };
+    putStrLn "PASS shared-text-reject"
+  };
   formalMain :: String -> String -> IO ();
   formalMain input output = do {
     iface <- Crate.readInterface (input ++ ".mlfci") >>= right;
@@ -365,6 +400,12 @@ module Main where {
     mode <- getLine;
     if mode == "raw" then rawMain else if mode == "typed" then do {
       root <- getLine; typedMain root
+    } else if mode == "scalar" then do {
+      input <- getLine; output <- getLine; scalarMain input output
+    } else if mode == "retired-interface" then do {
+      input <- getLine; retiredMain input True
+    } else if mode == "retired-object" then do {
+      input <- getLine; retiredMain input False
     } else if mode == "formal" then do {
       input <- getLine; output <- getLine; formalMain input output
     } else if mode == "reject" then do {
