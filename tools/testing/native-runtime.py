@@ -269,31 +269,34 @@ def run_probe(binary, args, profile, *, expected_code=0, expected_out="", expect
     return res
 
 
+def compile_runtime_object(args, output):
+    res = subprocess.run([*args, "-o", str(output)], cwd=ROOT, capture_output=True, text=True, timeout=120)
+    if res.returncode != 0:
+        raise RuntimeError(f"failed to compile {args[-1]} for {output}:\n{res.stderr}")
+
+
 def compile_runtime_objects(clang, out_dir, dep_cflags, needed_profiles):
     obj_dir = out_dir / "runtime-objects"
     obj_dir.mkdir(parents=True, exist_ok=True)
     objects = {}
-
-    def build_one(profile):
+    builds = {}
+    for profile in sorted(needed_profiles):
         obj = obj_dir / f"mlf_runtime_{profile}.o"
-        cmd = [
-            clang,
-            *BASE_CFLAGS,
-            *PROFILES[profile],
-            *dep_cflags,
-            "-c",
-            str(RUNTIME_C),
-            "-o",
-            str(obj),
-        ]
-        res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=120)
-        if res.returncode != 0:
-            raise RuntimeError(f"failed to compile mlf_runtime.c ({profile}):\n{res.stderr}")
-        return profile, obj
+        objects[profile] = obj
+        args = (clang, *BASE_CFLAGS, *PROFILES[profile], *dep_cflags, "-c", str(RUNTIME_C))
+        builds.setdefault(args, []).append(obj)
 
-    with ThreadPoolExecutor(max_workers=min(4, len(needed_profiles))) as pool:
-        for profile, obj in pool.map(build_one, sorted(needed_profiles)):
-            objects[profile] = obj
+    def build_one(item):
+        args, outputs = item
+        compile_runtime_object(args, outputs[0])
+        for alias in outputs[1:]:
+            shutil.copyfile(outputs[0], alias)
+
+    # Profile names select execution environments; identical compile argv do
+    # not require a second compiler. Never consult pre-existing output files.
+    if builds:
+        with ThreadPoolExecutor(max_workers=min(4, len(builds))) as pool:
+            list(pool.map(build_one, builds.items()))
     return objects
 
 
@@ -682,8 +685,11 @@ def run_split_archives_case(clang, out_dir, dep_cflags, dep_libs):
     split_dir.mkdir(parents=True, exist_ok=True)
     is_darwin = platform.system() == "Darwin"
 
+    # Only this invocation, for its fixed checkout, compiler and environment.
+    compiled = {}
+
     def compile_obj(source_rel, obj_path, profile, extra_flags=()):
-        cmd = [
+        args = (
             clang,
             *BASE_CFLAGS,
             *PROFILES[profile],
@@ -691,12 +697,12 @@ def run_split_archives_case(clang, out_dir, dep_cflags, dep_libs):
             *extra_flags,
             "-c",
             str(ROOT / source_rel),
-            "-o",
-            str(obj_path),
-        ]
-        res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=120)
-        if res.returncode != 0:
-            raise RuntimeError(f"failed to compile {source_rel} ({profile}):\n{res.stderr}")
+        )
+        if args in compiled:
+            shutil.copyfile(compiled[args], obj_path)
+        else:
+            compile_runtime_object(args, obj_path)
+            compiled[args] = obj_path
         return obj_path
 
     def make_archive(archive_path, members):
@@ -1016,11 +1022,12 @@ def main():
         print("clang compiler not found", file=sys.stderr)
         return 2
     dep_cflags, dep_libs = resolve_native_flags()
-    needed_profiles = set()
-    for _, _, profiles, _, _, _ in selected:
-        needed_profiles.update(profiles)
-
-    runtime_objs = compile_runtime_objects(clang, out_dir, dep_cflags, needed_profiles)
+    needed_profiles = {profile for _, _, profiles, _, _, _ in selected for profile in profiles}
+    # The split-archive case builds its own providers, including its own
+    # macro-specific umbrellas. It never consumes an ordinary runtime object.
+    umbrella_profiles = {profile for case_id, _, profiles, _, _, _ in selected
+                         if case_id != "native-runtime/split-archives" for profile in profiles}
+    runtime_objs = compile_runtime_objects(clang, out_dir, dep_cflags, umbrella_profiles)
     results = {}
     errors = []
 
