@@ -396,29 +396,30 @@ abiV9Parity = H.withScratch (\directory -> do
  (,,) eCode llOut eErr <- capture directory [compiler, "--emit-llvm-gc", sourcePath] ""
  eDiag <- sourceDiagnostics directory (directory ++ "/err")
  H.assert (eCode == 0 && eqString eDiag "") ("ABI v9 LLVM emit failed: " ++ eErr)
- O.require
-  (H.contains "mlf_require_runtime_v10_abi" llOut &&
-   S.not (H.contains "mlf_require_runtime_v9_abi" llOut) &&
-   S.not (H.contains "@mlf.force.heap" llOut) &&
-   H.contains "define private ptr @mlf.force(ptr %value) {" llOut &&
-   H.contains "define private ptr @mlf.force.deferred(ptr %value) cold noinline {" llOut &&
-   H.contains "!prof !5" llOut &&
-   H.contains "and i64 %bits, 15" llOut &&
-   H.contains "private local_unnamed_addr constant" llOut &&
-   H.contains "align 16" llOut &&
-   H.contains "getelementptr inbounds (i8, ptr @mlf.closure.const." llOut &&
-   H.contains "getelementptr inbounds (i8, ptr @mlf.ctor.const." llOut &&
-   H.contains "getelementptr inbounds (i8, ptr @mlf.double.const." llOut &&
-   H.contains "constant { i64, ptr } { i64 " llOut &&
-   H.contains "constant { i64, ptr, ptr, i64 } { i64 " llOut &&
-   H.contains "constant { i64, [4 x ptr] } { i64 " llOut &&
-   H.contains "{ i32 14, i32 0," llOut &&
-   H.contains "@mlf.closure.capture.5(" llOut &&
-   H.contains "@mlf.closure.inline(" llOut &&
-   H.contains "@mlf.closure.multi.inline(" llOut &&
-   H.contains "@mlf.thunk.inline(" llOut &&
-   H.contains "@mlf.application.inline(" llOut)
-  "missing ABI v10 packed header / Bit-3 WHNF / compact closure / inline bump LLVM contracts"
+ let contract = "missing ABI v10 packed header / Bit-3 WHNF / compact closure / inline bump LLVM contracts"
+ let requirePart needle = O.require (H.contains needle llOut) (contract ++ ": expected " ++ needle)
+ let forbidPart needle = O.require (S.not (H.contains needle llOut)) (contract ++ ": unexpected " ++ needle)
+ requirePart "mlf_require_runtime_v10_abi"
+ forbidPart "mlf_require_runtime_v9_abi"
+ forbidPart "@mlf.force.heap"
+ requirePart "define private ptr @mlf.force(ptr %value) {"
+ requirePart "define private ptr @mlf.force.deferred(ptr %value) cold noinline {"
+ requirePart "!prof !5"
+ requirePart "and i64 %bits, 15"
+ requirePart "private local_unnamed_addr constant"
+ requirePart "align 16"
+ requirePart "getelementptr inbounds (i8, ptr @mlf.closure.const."
+ requirePart "getelementptr inbounds (i8, ptr @mlf.ctor.const."
+ requirePart "getelementptr inbounds (i8, ptr @mlf.double.const."
+ requirePart "constant { i64, ptr } { i64 "
+ requirePart "constant { i64, ptr, ptr, i64 } { i64 "
+ requirePart "constant { i64, [4 x ptr] } { i64 "
+ requirePart "{ i32 14, i32 0,"
+ requirePart "@mlf.closure.capture.5("
+ requirePart "@mlf.closure.inline("
+ requirePart "@mlf.closure.multi.inline("
+ requirePart "@mlf.thunk.inline("
+ requirePart "@mlf.application.inline("
  let llPath = directory ++ "/v9.ll"
  writeFile llPath llOut
  let libraries = S.append gmp ((:) "-lm" [])
