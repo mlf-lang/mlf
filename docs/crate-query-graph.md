@@ -108,9 +108,10 @@ contract。加载时把依赖结果接入共享环境，复用调用方已有的
 缓存准入与收尾读取显式环境，不把开放 body 填入旧的闭合 `CheckedTerm`。
 
 新查询格式只保存一份显式依赖描述，body 的自由引用与该描述独立核对。
-这一核对在建立 checked 结果时完成。旧格式中「接口 datatype context 与实际 term context 一致」的检查
-仍在旧格式准入边界保留，见
-[`validateCached`](https://github.com/mlf-lang/mlf/blob/3283899e8ab03af048a674ee41988e454dca813a/libraries/mlf-crates/Bootstrap/CrateQuery.hs#L768)。
+这一核对在建立 checked 结果时完成。作为对照，
+[早期的闭合检查](https://github.com/mlf-lang/mlf/blob/3283899e8ab03af048a674ee41988e454dca813a/libraries/mlf-crates/Bootstrap/CrateQuery.hs#L768)
+核对接口和实际 term 的 datatype context。当前 lowered 查询缓存的 `validateCached`
+仍对照预期声明分别检查这两处；闭合对象链接时也检查片段的 datatype context。
 新查询与新正式产物都不靠参数 lambda 或 `XWithData` 承载依赖。
 依赖验证的读取顺序、evidence 候选顺序、规范编码顺序和函数自身的参数顺序分别维护。
 
@@ -305,9 +306,10 @@ crate 的最终对象和正式输出照常处理，暖图不能使更改过的�
 
 新图索引和结果区使用独立版本。首次遇到只有旧 `.mlfq`、`.mlfqc` 的目录时冷建新图，
 不从旧记录猜测依赖，也不就地改写旧格式。
-新的开放片段 `.mlfco` 使用独立格式版本；旧产物经明确选择的旧读入与检查路径转换为新内存表示，
-新写出路径直接保存开放片段。未知版本拒绝，不能将新记录误当旧格式尝试读取。
-`.mlfci` 与对象配对的版本、身份及完整性校验必须同步适配。
+正式产物只接受[现行二进制格式](../tools/performance/artifact-binary/WIRE.md#resource-validation-and-apis)：
+`.mlfci` 使用 schema 3，`.mlfco` 使用闭合对象（schema 4）、有界封包（`MLFCR2`）
+或开放片段包（schema 8–11）。接口和对象仍须配对验证版本、身份和完整性。
+退役格式和未知版本直接拒绝；解码失败不回退到标量文本，也不转换旧文件。
 
 沿用已确定的信任模型：缓存目录可信、写者协作，允许以 SHA-256 判断内容相等并接受真实碰撞风险。
 可信编译器通过受控发布路径产生的本地缓存和正式产物允许复用其已有检查结论；
@@ -346,7 +348,7 @@ SHA 和校验和不证明生产者身份；这里复用结论依据的是既定�
 | `Bootstrap.CrateGraph` | SourcePlan 的输入与 query provider、共享环境、稳定 evidence 查询、raw 复用与收尾 |
 | `Bootstrap.OpenFragment` | 不透明开放片段及检查凭据、raw/final 编码、可信加载、显式审计 |
 | `Bootstrap.CrateSession` | 实际 CLI 的 crate 锁、正式输出和最后的缓存发布 |
-| `Bootstrap.CrateArtifact` | 新 `.mlfco` 的接口关联、依赖恢复、开放片段引用链接及旧格式分派 |
+| `Bootstrap.CrateArtifact` | 按现行二进制格式分派 `.mlfco`，拒绝退役格式，核对配对接口、恢复依赖并链接开放片段引用 |
 
 缓存路径为 `CACHE/query-graph-v3/`。`CURRENT`、`generations/SHA.mlfqg` 和
 `results/SHA.mlfqr` 使用 MLFBIN schema 6；列式索引 tag 412，raw tag 425/400，
@@ -376,8 +378,8 @@ SCC 身份、有序读取边及其版本、收尾记录的 SHA-256 一并绑定�
 当前收尾在所有检查成功后，对无 evidence、只有一个导出、保留 raw body，且最终内容摘要
 与有序环境引用都没有改变的组，直接记录 `Binding`。它读取原 `FinishScc` 的完整有序
 依赖，包括 raw、Prepared、Scope 和最终 binding；不会只留下 raw 的摘要。这样，原始
-函数体不变时的 protection 或其他 contract metadata 修改仍会更新导出结果。其余组继续
-使用 `FinishScc` 和 tag 427 收尾记录；`recordFinishCached` 兼容接口也保留原行为。
+函数体不变时的 protection 或其他 contract metadata 修改仍会更新导出结果。
+其余组通过 `recordFinishCached` 使用 `FinishScc` 和 tag 427 收尾记录。
 这个简化不跳过 `prepareOpenFinish`、`completeOpenFinish`、最终参数检查、ICH 或语义审计，
 也不改变最终制品。第 3 版索引按实际存在的节点编码，无须为省略的中间节点增设 wire 格式。
 
@@ -433,10 +435,10 @@ source query 和实际 `emlf build --emit checked SPEC -o PREFIX` 两条路径�
 每个变体都与同一源码状态的干净编译对照：按完整 SCC 成员核对重建后的规范 raw、
 最终 contracts、接口和对象，并在验收中独立检查其语义，另行走正常加载及链接路径。
 raw 对照覆盖开放 body、成员与外部引用映射、依赖类型和 datatype 环境；
-与旧基线对照时可在验收适配器中还原闭合表示，不要求查询加载路径做这次还原。
-新旧格式间比较规范化 body、依赖、接口语义和链接结果；对象编码改变导致的配对指纹变化应明确列出，
-不能要求新的 `.mlfco` 与旧文件逐字节一致。相同新编译器、输入与格式的干净/增量输出，
-`.mlfci` 和 `.mlfco` 仍须逐字节一致，不能把旧格式迁移当作放宽同格式确定性的理由。
+对照历史基线时，验收适配器可还原闭合表示，比较规范化 body、依赖、接口语义和链接结果。
+这不要求生产加载器读取旧文件。跨格式对照须列出对象编码变化引起的配对指纹差异，
+不要求不同格式的对象字节相同。同一编译器、输入与格式下，干净编译和增量编译输出的
+`.mlfci` 和 `.mlfco` 仍须逐字节一致。
 `.queries` 校验成员、推断/复用计数和来源，不要求冷暖报告字节相同。
 
 | 用例 | 必须观察到的结果 |
@@ -455,7 +457,7 @@ raw 对照覆盖开放 body、成员与外部引用映射、依赖类型和 data
 | 旧缓存、缺失或损坏结果、断裂或错类型引用 | 有界地拒绝并重算；恢复结果与干净编译一致 |
 | raw 被替换为 finalized 或 evidence 被篡改 | 阶段或内容完整性不符时正常加载拒绝；校验和自洽的语义错误记录由语义准入/审计拒绝 |
 | 可信暖缓存与可信正式对象加载 | 未变 body 的独立类型检查次数为零；新收尾变换的检查单列 |
-| 删除缓存后加载正式产物；新旧格式跨 crate 链接 | 仅依赖正式产物闭包；定义身份、类型、布局、所有权及运行结果正确 |
+| 删除缓存后加载正式产物；现行格式跨 crate 链接 | 仅依赖正式产物闭包；定义身份、类型、布局、所有权及运行结果正确；拒绝退役格式 |
 | 后续 SCC 失败、正式输出失败、发布中断 | 未切换的上一代保持完整；重启后无半代缓存可见 |
 | 暖编译、结果相同但依赖边变化、多个协作写者 | 纯暖编译沿用旧代；新边正确发布；锁保护完整快照 |
 
