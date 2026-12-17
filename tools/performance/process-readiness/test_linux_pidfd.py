@@ -53,13 +53,23 @@ class LinuxPidfdTests(unittest.TestCase):
         build('-D_DEFAULT_SOURCE=1', '-c', FIXTURES / 'Probe.c', FIXTURES / 'Faults.c',
               HERE.parent / 'process-spawn/SpawnUnavailable.c',
               RUNTIME / 'mlf_process_supervisor.c')
-        calls = ('fork', 'clock_gettime', 'syscall', 'waitpid', 'poll',
+        # A command-line -Dpoll renames glibc's fortified inline wrapper,
+        # not its redirect to the real poll. Include the system declaration
+        # with host.c's feature macros first, then redirect only call sites.
+        (cls.work / 'mock-poll.h').write_text(
+            '#if defined(__linux__) && !defined(_DEFAULT_SOURCE)\n'
+            '#define _DEFAULT_SOURCE 1\n#endif\n'
+            '#ifndef _XOPEN_SOURCE\n#define _XOPEN_SOURCE 700\n#endif\n'
+            '#include <poll.h>\n'
+            'extern int mlf_mock_poll(struct pollfd *, nfds_t, int);\n'
+            '#define poll mlf_mock_poll\n')
+        calls = ('fork', 'clock_gettime', 'syscall', 'waitpid',
                  'close', 'nanosleep', 'kill')
         mock = [f'-D{name}=mlf_mock_{name}' for name in calls]
         # On modern glibc, simulate ENOSYS at spawn to reach the existing
         # fork path with precisely the same process request, not a real child.
         mock += ['-Dsigaction(...)=mlf_mock_sigaction(__VA_ARGS__)',
-                 '-Dposix_spawnp=mlf_spawn_unavailable']
+                 '-Dposix_spawnp=mlf_spawn_unavailable', '-include', 'mock-poll.h']
         (cls.work / 'no-pidfd.h').write_text('#include <sys/syscall.h>\n#undef SYS_pidfd_open\n')
         missing = ['-D_DEFAULT_SOURCE=1', '-include', 'no-pidfd.h']
 
@@ -71,7 +81,10 @@ class LinuxPidfdTests(unittest.TestCase):
             names = {line.split()[0].partition('@')[0]
                      for line in table.splitlines() if line.split()}
             required = {'mlf_mock_fork', 'mlf_mock_waitpid', 'mlf_mock_kill'}
-            forbidden = {'fork', 'waitpid', 'kill', 'killpg', 'posix_spawnp', 'syscall'}
+            if obj == 'mock.o':
+                required.add('mlf_mock_poll')
+            forbidden = {'fork', 'waitpid', 'kill', 'killpg', 'posix_spawnp', 'syscall',
+                         'poll', '__poll', '__poll_alias', '__poll_chk', '__poll_chk_warn'}
             if required - names or forbidden & names:
                 raise RuntimeError(f'unsafe process mock: {obj}')
 
@@ -84,7 +97,7 @@ class LinuxPidfdTests(unittest.TestCase):
         hooks = ['Faults.o', 'SpawnUnavailable.o']
         probe('mock', mock, hooks)
         probe('missing', missing, [])
-        probe('missing-mock', missing + mock, hooks)
+        probe('missing-mock', mock + missing, hooks)
         (cls.work / 'cwd').write_bytes(b'')
         (cls.work / 'spec').write_bytes(b'1\0\0\0\0/bin/true\0')
 
