@@ -3511,6 +3511,35 @@ statsExactCount (CheckedStats base removed added) target =
         Nothing -> baseUses
         Just entries -> addEntries baseUses entries
 
+-- This query only sees trees indexed by the checked pass from erased
+-- syntax. Their counts are capped at two and queued substitutions have
+-- nonnegative multiplicity. Public spine operations and imported RHS
+-- caches may contain hand-built states and keep their original count.
+indexedSpineUseClass :: CheckedStats -> XName -> Int
+indexedSpineUseClass (CheckedStats base removed added) target =
+  let key = nameId target
+      start = if IS.member key removed then 0 else useCount target base
+      total count rows =
+        if count >= 2
+          then 2
+          else case rows of
+            [] -> count
+            (weight, tree) : rest ->
+              let uses = useCount target tree
+                  next =
+                    if weight == 0 || uses == 0
+                      then count
+                      else
+                        if weight >= 2
+                          then 2
+                          else L.min 2 (count + uses)
+               in seq next (total next rest)
+   in if start >= 2
+        then 2
+        else case IM.lookup key added of
+          Nothing -> start
+          Just rows -> total start rows
+
 statsCount :: CheckedStats -> XName -> Int
 statsCount (CheckedStats base removed added) target =
   let tid = nameId target
@@ -3891,7 +3920,10 @@ spineCannotSinkSingleUse name (CheckedSpine base frames replacements _ _) =
    in walk frames
 
 delayCheckedSpine :: XName -> RuntimeRep -> UseTree -> CheckedSpine -> Fresh CheckedSpine
-delayCheckedSpine name rep value spine@(CheckedSpine base frames replacements stats legacy) =
+delayCheckedSpine = delayCheckedSpineWith statsCount
+
+delayCheckedSpineWith :: (CheckedStats -> XName -> Int) -> XName -> RuntimeRep -> UseTree -> CheckedSpine -> Fresh CheckedSpine
+delayCheckedSpineWith classify name rep value spine@(CheckedSpine base frames replacements stats legacy) =
   let term = useTerm value
       nid = nameId name
       noShadowFor curRep curStats =
@@ -3899,7 +3931,7 @@ delayCheckedSpine name rep value spine@(CheckedSpine base frames replacements st
           && L.not (usesName name value)
           && intMapDisjoint curRep (countIndex value)
       noShadow = noShadowFor replacements stats
-      uses = if IM.null replacements && L.null frames then useCount name base else statsCount stats name
+      uses = if IM.null replacements && L.null frames then useCount name base else classify stats name
       queueEntryOn curBase curFrames curRep curStats entry count repTree nextLegacy =
         let nextReplacements = IM.insert nid entry curRep
             nextStats = updateStats nid count repTree curStats
@@ -3920,7 +3952,7 @@ delayCheckedSpine name rep value spine@(CheckedSpine base frames replacements st
                 ( case useChildren cur of
                     UseLet inner innerRep a b ->
                       if IS.notMember (nameId inner) (statsRemoved curStats)
-                        && statsCount curStats inner
+                        && classify curStats inner
                         == 0
                         && L.not (eqName inner name)
                         then peel (FrameLet inner innerRep a : revSteps) b
@@ -3931,8 +3963,8 @@ delayCheckedSpine name rep value spine@(CheckedSpine base frames replacements st
               (revSteps, leaf) ->
                 Fresh
                   ( \seed ->
-                      case runFresh (delayCheckedSpine name rep leaf curSpine) seed of
-                        (afterLeaf, seed1) -> foldSpineSteps revSteps afterLeaf seed1
+                      case runFresh (delayCheckedSpineWith classify name rep leaf curSpine) seed of
+                        (afterLeaf, seed1) -> foldSpineStepsWith classify revSteps afterLeaf seed1
                   )
       fallbackOn curSpine = do
         let materialized = materializeSpine curSpine
@@ -4003,7 +4035,7 @@ delayCheckedSpine name rep value spine@(CheckedSpine base frames replacements st
                     then case useChildren value of
                       UseLet inner _ _ _ ->
                         if IS.notMember (nameId inner) (statsRemoved curStats)
-                          && statsCount curStats inner
+                          && classify curStats inner
                           == 0
                           && L.not (eqName inner name)
                           then floatLetSpineOn curSpine value
@@ -4063,7 +4095,7 @@ delayCheckedSpine name rep value spine@(CheckedSpine base frames replacements st
                               then case useChildren value of
                                 UseLet inner _ _ _ ->
                                   if IS.notMember (nameId inner) (statsRemoved stats)
-                                    && statsCount stats inner
+                                    && classify stats inner
                                     == 0
                                     && L.not (eqName inner name)
                                     then floatLetSpineOn spine value
@@ -4091,7 +4123,7 @@ delayCheckedSpine name rep value spine@(CheckedSpine base frames replacements st
                             UseLet inner _ _ _ ->
                               if noShadow
                                 && IS.notMember (nameId inner) (statsRemoved stats)
-                                && statsCount stats inner
+                                && classify stats inner
                                 == 0
                                 && L.not (eqName inner name)
                                 then floatLetSpineOn spine value
@@ -4139,7 +4171,10 @@ queueExpandableBindings items spine =
                           )
 
 delayCheckedRecSpine :: [(XName, RuntimeRep, UseTree)] -> CheckedSpine -> Fresh CheckedSpine
-delayCheckedRecSpine bindings spine@(CheckedSpine base frames replacements stats legacy) =
+delayCheckedRecSpine = delayCheckedRecSpineWith statsCount
+
+delayCheckedRecSpineWith :: (CheckedStats -> XName -> Int) -> [(XName, RuntimeRep, UseTree)] -> CheckedSpine -> Fresh CheckedSpine
+delayCheckedRecSpineWith classify bindings spine@(CheckedSpine base frames replacements stats legacy) =
   if L.null bindings
     then freshPure spine
     else
@@ -4155,7 +4190,7 @@ delayCheckedRecSpine bindings spine@(CheckedSpine base frames replacements stats
           bindingUses name = L.foldlStrict (\acc (_, _, v) -> acc + useCount name v) 0 bindings
           isExpandable (name, _, value) =
             smallValue (useTerm value)
-              && (L.not (branchesToFreeValues value) || (statsCount stats name + bindingUses name < 2))
+              && (L.not (branchesToFreeValues value) || (classify stats name + bindingUses name < 2))
               && freeOfGroup value
           expandable = L.filter isExpandable bindings
        in if shadowed
@@ -4458,7 +4493,10 @@ passPendingWith checked begin delay expression = case expression of
     freshPure (begin result)
 
 foldSpineSteps :: [SpineFrame] -> CheckedSpine -> Int -> (CheckedSpine, Int)
-foldSpineSteps steps spine seed =
+foldSpineSteps = foldSpineStepsWith statsCount
+
+foldSpineStepsWith :: (CheckedStats -> XName -> Int) -> [SpineFrame] -> CheckedSpine -> Int -> (CheckedSpine, Int)
+foldSpineStepsWith classify steps spine seed =
   seq
     spine
     ( seq
@@ -4466,16 +4504,19 @@ foldSpineSteps steps spine seed =
         ( case steps of
             [] -> (spine, seed)
             FrameLet name rep normalized : rest ->
-              case runFresh (delayCheckedSpine name rep normalized spine) seed of
-                (next, after) -> foldSpineSteps rest next after
+              case runFresh (delayCheckedSpineWith classify name rep normalized spine) seed of
+                (next, after) -> foldSpineStepsWith classify rest next after
             FrameRec values : rest ->
-              case runFresh (delayCheckedRecSpine values spine) seed of
-                (next, after) -> foldSpineSteps rest next after
+              case runFresh (delayCheckedRecSpineWith classify values spine) seed of
+                (next, after) -> foldSpineStepsWith classify rest next after
         )
     )
 
 collectSpineChecked :: CoreExpr -> [SpineFrame] -> Int -> (CheckedSpine, Int)
-collectSpineChecked expression revSteps seed =
+collectSpineChecked = collectSpineCheckedWith statsCount
+
+collectSpineCheckedWith :: (CheckedStats -> XName -> Int) -> CoreExpr -> [SpineFrame] -> Int -> (CheckedSpine, Int)
+collectSpineCheckedWith classify expression revSteps seed =
   seq
     seed
     ( case expression of
@@ -4486,9 +4527,9 @@ collectSpineChecked expression revSteps seed =
                 UseAbs _ _ _ ->
                   case runFresh (shareLocalConditional name body) seed1 of
                     (following, seed2) ->
-                      collectSpineChecked following (FrameLet name rep normalized : revSteps) seed2
+                      collectSpineCheckedWith classify following (FrameLet name rep normalized : revSteps) seed2
                 _ ->
-                  collectSpineChecked body (FrameLet name rep normalized : revSteps) seed1
+                  collectSpineCheckedWith classify body (FrameLet name rep normalized : revSteps) seed1
         CLetRec bindings body ->
           case runFresh
             ( traverseFresh
@@ -4500,14 +4541,14 @@ collectSpineChecked expression revSteps seed =
             )
             seed of
             (values, seed1) ->
-              collectSpineChecked body (FrameRec values : revSteps) seed1
+              collectSpineCheckedWith classify body (FrameRec values : revSteps) seed1
         _ ->
           case runFresh (passOwnedFor True expression) seed of
-            (result, seed1) -> foldSpineSteps revSteps (beginSpine result) seed1
+            (result, seed1) -> foldSpineStepsWith classify revSteps (beginSpine result) seed1
     )
 
 passSpineChecked :: CoreExpr -> Fresh CheckedSpine
-passSpineChecked expression = Fresh (\seed -> collectSpineChecked expression [] seed)
+passSpineChecked expression = Fresh (\seed -> collectSpineCheckedWith indexedSpineUseClass expression [] seed)
 
 passOwnedRaw :: CoreExpr -> Fresh UseTree
 passOwnedRaw = passOwnedFor False
@@ -4928,12 +4969,20 @@ cachedFunctionBody ::
   IntMap StableRhs ->
   CoreExpr ->
   Fresh (UseTree, IntMap StableRhs)
-cachedFunctionBody previous current expression = case expression of
+cachedFunctionBody = cachedFunctionBodyWithUse statsCount
+
+cachedFunctionBodyWithUse ::
+  (CheckedStats -> XName -> Int) ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  Fresh (UseTree, IntMap StableRhs)
+cachedFunctionBodyWithUse classify previous current expression = case expression of
   CLam name rep body -> do
-    (normalized, cache) <- cachedFunctionBody previous current body
+    (normalized, cache) <- cachedFunctionBodyWithUse classify previous current body
     result <- rewriteUsedFor True (useAbsRep name rep normalized)
     freshPure (result, cache)
-  _ -> cachedDeclarationPass previous current expression
+  _ -> cachedDeclarationPassWithUse classify previous current expression
 
 normalizeStableRhs ::
   IntMap StableRhs ->
@@ -4941,7 +4990,16 @@ normalizeStableRhs ::
   XName ->
   CoreExpr ->
   Fresh (UseTree, IntMap StableRhs)
-normalizeStableRhs previous current name value =
+normalizeStableRhs = normalizeStableRhsWithUse statsCount
+
+normalizeStableRhsWithUse ::
+  (CheckedStats -> XName -> Int) ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  XName ->
+  CoreExpr ->
+  Fresh (UseTree, IntMap StableRhs)
+normalizeStableRhsWithUse classify previous current name value =
   let identity = nameId name
       save normalized entry =
         let indexed = IM.insert identity entry current
@@ -4954,7 +5012,7 @@ normalizeStableRhs previous current name value =
           then save normalized (StableRhs value normalized)
           else freshPure (normalized, current)
    in if longDeclarationFunction value
-        then cachedFunctionBody previous current value
+        then cachedFunctionBodyWithUse classify previous current value
         else case IM.lookup identity previous of
           Just entry@(StableRhs input normalized) ->
             if sameStableInput input value
@@ -4967,11 +5025,19 @@ stableBindingGroup ::
   IntMap StableRhs ->
   [(XName, RuntimeRep, CoreExpr)] ->
   Fresh ([(XName, RuntimeRep, UseTree)], IntMap StableRhs)
-stableBindingGroup previous current bindings = case bindings of
+stableBindingGroup = stableBindingGroupWithUse statsCount
+
+stableBindingGroupWithUse ::
+  (CheckedStats -> XName -> Int) ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  [(XName, RuntimeRep, CoreExpr)] ->
+  Fresh ([(XName, RuntimeRep, UseTree)], IntMap StableRhs)
+stableBindingGroupWithUse classify previous current bindings = case bindings of
   [] -> freshPure ([], current)
   (name, rep, value) : rest -> do
-    (normalized, found) <- normalizeStableRhs previous current name value
-    (following, cached) <- stableBindingGroup previous found rest
+    (normalized, found) <- normalizeStableRhsWithUse classify previous current name value
+    (following, cached) <- stableBindingGroupWithUse classify previous found rest
     freshPure ((name, rep, normalized) : following, cached)
 
 cachedDeclarationPass ::
@@ -4979,24 +5045,32 @@ cachedDeclarationPass ::
   IntMap StableRhs ->
   CoreExpr ->
   Fresh (UseTree, IntMap StableRhs)
-cachedDeclarationPass previous current expression = case expression of
+cachedDeclarationPass = cachedDeclarationPassWithUse statsCount
+
+cachedDeclarationPassWithUse ::
+  (CheckedStats -> XName -> Int) ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  Fresh (UseTree, IntMap StableRhs)
+cachedDeclarationPassWithUse classify previous current expression = case expression of
   CLam _ _ _ ->
     if longDeclarationFunction expression
-      then cachedFunctionBody previous current expression
+      then cachedFunctionBodyWithUse classify previous current expression
       else do normalized <- passOwnedFor True expression; freshPure (normalized, current)
   CApp function argument ->
     if longDeclarationFunction argument
       then do
         fn <- passOwnedFor True function
-        (arg, cache) <- cachedFunctionBody previous current argument
+        (arg, cache) <- cachedFunctionBodyWithUse classify previous current argument
         result <- rewriteUsedFor True (useApp fn arg)
         freshPure (result, cache)
       else do normalized <- passOwnedFor True expression; freshPure (normalized, current)
   CLet _ _ _ _ -> do
-    (spine, cached) <- cachedDeclarationSpine previous current expression
+    (spine, cached) <- cachedDeclarationSpineWithUse classify previous current expression
     freshPure (materializeSpine spine, cached)
   CLetRec _ _ -> do
-    (spine, cached) <- cachedDeclarationSpine previous current expression
+    (spine, cached) <- cachedDeclarationSpineWithUse classify previous current expression
     freshPure (materializeSpine spine, cached)
   _ -> do
     result <- passOwnedFor True expression
@@ -5007,15 +5081,23 @@ cachedDeclarationTerm ::
   IntMap StableRhs ->
   CoreExpr ->
   Fresh (CoreExpr, IntMap StableRhs)
-cachedDeclarationTerm previous current expression = case expression of
+cachedDeclarationTerm = cachedDeclarationTermWithUse statsCount
+
+cachedDeclarationTermWithUse ::
+  (CheckedStats -> XName -> Int) ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  Fresh (CoreExpr, IntMap StableRhs)
+cachedDeclarationTermWithUse classify previous current expression = case expression of
   CLet _ _ _ _ -> do
-    (spine, cached) <- cachedDeclarationSpine previous current expression
+    (spine, cached) <- cachedDeclarationSpineWithUse classify previous current expression
     freshPure (materializeSpineTerm spine, cached)
   CLetRec _ _ -> do
-    (spine, cached) <- cachedDeclarationSpine previous current expression
+    (spine, cached) <- cachedDeclarationSpineWithUse classify previous current expression
     freshPure (materializeSpineTerm spine, cached)
   _ -> do
-    (normalized, cached) <- cachedDeclarationPass previous current expression
+    (normalized, cached) <- cachedDeclarationPassWithUse classify previous current expression
     freshPure (useTerm normalized, cached)
 
 collectCachedDeclarationSpine ::
@@ -5025,45 +5107,58 @@ collectCachedDeclarationSpine ::
   [SpineFrame] ->
   Int ->
   ((CheckedSpine, IntMap StableRhs), Int)
-collectCachedDeclarationSpine previous current expression revSteps seed =
+collectCachedDeclarationSpine = collectCachedDeclarationSpineWithUse statsCount
+
+collectCachedDeclarationSpineWithUse ::
+  (CheckedStats -> XName -> Int) ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  [SpineFrame] ->
+  Int ->
+  ((CheckedSpine, IntMap StableRhs), Int)
+collectCachedDeclarationSpineWithUse classify previous current expression revSteps seed =
   seq
     current
     ( seq
         seed
         ( case expression of
             CLet name rep value body ->
-              case runFresh (normalizeStableRhs previous current name value) seed of
+              case runFresh (normalizeStableRhsWithUse classify previous current name value) seed of
                 ((normalized, found), seed1) ->
                   case useChildren normalized of
                     UseAbs _ _ _ ->
                       case runFresh (shareLocalConditional name body) seed1 of
                         (following, seed2) ->
-                          collectCachedDeclarationSpine
+                          collectCachedDeclarationSpineWithUse
+                            classify
                             previous
                             found
                             following
                             (FrameLet name rep normalized : revSteps)
                             seed2
                     _ ->
-                      collectCachedDeclarationSpine
+                      collectCachedDeclarationSpineWithUse
+                        classify
                         previous
                         found
                         body
                         (FrameLet name rep normalized : revSteps)
                         seed1
             CLetRec bindings body ->
-              case runFresh (stableBindingGroup previous current bindings) seed of
+              case runFresh (stableBindingGroupWithUse classify previous current bindings) seed of
                 ((normalized, found), seed1) ->
-                  collectCachedDeclarationSpine
+                  collectCachedDeclarationSpineWithUse
+                    classify
                     previous
                     found
                     body
                     (FrameRec normalized : revSteps)
                     seed1
             _ ->
-              case runFresh (cachedDeclarationPass previous current expression) seed of
+              case runFresh (cachedDeclarationPassWithUse classify previous current expression) seed of
                 ((result, cached), seed1) ->
-                  case foldSpineSteps revSteps (beginSpine result) seed1 of
+                  case foldSpineStepsWith classify revSteps (beginSpine result) seed1 of
                     (finalSpine, seed2) -> ((finalSpine, cached), seed2)
         )
     )
@@ -5073,8 +5168,16 @@ cachedDeclarationSpine ::
   IntMap StableRhs ->
   CoreExpr ->
   Fresh (CheckedSpine, IntMap StableRhs)
-cachedDeclarationSpine previous current expression =
-  Fresh (\seed -> collectCachedDeclarationSpine previous current expression [] seed)
+cachedDeclarationSpine = cachedDeclarationSpineWithUse statsCount
+
+cachedDeclarationSpineWithUse ::
+  (CheckedStats -> XName -> Int) ->
+  IntMap StableRhs ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  Fresh (CheckedSpine, IntMap StableRhs)
+cachedDeclarationSpineWithUse classify previous current expression =
+  Fresh (\seed -> collectCachedDeclarationSpineWithUse classify previous current expression [] seed)
 
 -- No projection can start in a subtree without a case whose original
 -- scrutinee names a known constructor. A later case can become eligible
@@ -5132,16 +5235,25 @@ stableDeclarationIterationsCached ::
   IntMap StableRhs ->
   CoreExpr ->
   Fresh (CoreExpr, IntMap StableRhs, Bool)
-stableDeclarationIterationsCached arities count previous expression =
+stableDeclarationIterationsCached = stableDeclarationIterationsCachedWithUse statsCount
+
+stableDeclarationIterationsCachedWithUse ::
+  (CheckedStats -> XName -> Int) ->
+  Map String (Maybe Int) ->
+  Int ->
+  IntMap StableRhs ->
+  CoreExpr ->
+  Fresh (CoreExpr, IntMap StableRhs, Bool)
+stableDeclarationIterationsCachedWithUse classify arities count previous expression =
   if count == 0
     then freshPure (expression, previous, False)
     else do
       let facts = collectConstructorFactsInt True arities IM.empty expression
       projected <- if IM.null facts then freshPure expression else projectDeclarationSpineInt facts expression
-      (next, cached) <- cachedDeclarationTerm previous IM.empty projected
+      (next, cached) <- cachedDeclarationTermWithUse classify previous IM.empty projected
       if X.equalErased expression next
         then freshPure (expression, cached, True)
-        else stableDeclarationIterationsCached arities (count - 1) cached next
+        else stableDeclarationIterationsCachedWithUse classify arities (count - 1) cached next
 
 stableDeclarationIterations :: Map String (Maybe Int) -> Int -> IntMap StableRhs -> CoreExpr -> Fresh CoreExpr
 stableDeclarationIterations arities count previous expression = do
@@ -5287,14 +5399,14 @@ optimizeLetSharing checked cleanInput expression =
     result <-
       if checked
         then do
-          (simple, cached, converged) <- stableDeclarationIterationsCached arities 16 IM.empty lifted
+          (simple, cached, converged) <- stableDeclarationIterationsCachedWithUse indexedSpineUseClass arities 16 IM.empty lifted
           beforeSpec <- freshSeed
           specialized <- specializeHigherOrder simple
           afterSpec <- freshSeed
           if converged && beforeSpec == afterSpec
             then freshPure specialized
             else do
-              (final, _, _) <- stableDeclarationIterationsCached arities 16 cached specialized
+              (final, _, _) <- stableDeclarationIterationsCachedWithUse indexedSpineUseClass arities 16 cached specialized
               freshPure final
         else do
           simple <- iterationsOwnedFor False arities 16 lifted
@@ -6051,7 +6163,7 @@ optimizeCheckedOriginsWith trackAll tracked expression =
                       recursive <- fixedPoints clean
                       let arities = constructorArities recursive
                       lifted <- liftConstructorFieldsFor True arities recursive
-                      (simple, cached, converged) <- stableDeclarationIterationsCached arities 16 IM.empty lifted
+                      (simple, cached, converged) <- stableDeclarationIterationsCachedWithUse indexedSpineUseClass arities 16 IM.empty lifted
                       beforeSpec <- freshSeed
                       specialized <- specializeHigherOrder simple
                       afterSpec <- freshSeed
@@ -6059,7 +6171,7 @@ optimizeCheckedOriginsWith trackAll tracked expression =
                         if converged && beforeSpec == afterSpec
                           then freshPure specialized
                           else do
-                            (final, _, _) <- stableDeclarationIterationsCached arities 16 cached specialized
+                            (final, _, _) <- stableDeclarationIterationsCachedWithUse indexedSpineUseClass arities 16 cached specialized
                             freshPure final
                       scopeSharedCalls False IM.empty result
                in case runFresh workAfterUnique seed1 of
