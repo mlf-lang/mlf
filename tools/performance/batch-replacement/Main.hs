@@ -16,6 +16,7 @@ import qualified Bootstrap.Compiler as Compiler
 import qualified MLF.Host.Base as B
 import qualified CandidateOptimize as C
 #ifdef AUTHORED_IO_REFERENCE
+import qualified AuthoredStages as Model
 import qualified LegacyErasedAdapter as LA
 import qualified LegacyOptimize as L
 #endif
@@ -104,6 +105,25 @@ authoredStages term seed =
  in Stages (LA.legacyToCore (L.useTerm tree),next) (LA.legacyToCore work,workNext) (LA.legacyToCore (L.optimize legacyTerm))
 #else
 authoredStages _ _ = errorWithoutStackTrace "authored IO exact check needs the reference optimizer"
+#endif
+
+-- During the independent cross-check, retain the authenticated answer for
+-- every candidate comparison. Compare models at each dynamic probe seed,
+-- including the canonical final tree (which uses a different starting ID).
+authoredCrossCheck :: String -> IR.CoreExpr -> B.Int -> Stages
+#ifdef AUTHORED_IO_REFERENCE
+authoredCrossCheck label input seed =
+ let old@(Stages (p,pNext) (w,wNext) t) = authoredStages input seed
+     ((mp,mpNext),(mw,mwNext),mt) = Model.stages input seed
+     changed phase = errorWithoutStackTrace (label ++ ": independent IO " ++ phase)
+ in if not (exactIgnoringRep p mp) then changed "pass tree/hints"
+    else if pNext /= mpNext then changed "pass next identity"
+    else if not (exactIgnoringRep w mw) then changed "work tree/hints"
+    else if wNext /= mwNext then changed "work next identity"
+    else if not (exactIgnoringRep t mt) then changed "final numbered tree/hints"
+    else old
+#else
+authoredCrossCheck _ = authoredStages
 #endif
 
 checkTerm :: String -> IR.CoreExpr -> (B.Int -> Stages) -> IO ()
@@ -371,13 +391,33 @@ main = do
   let expected = [\seed -> generatedStages k seed !! shape | k <- [0..39], shape <- [0..9]]
   ensure "generated shape inventory" (length expected == length generated)
   forM_ (zip3 [0::Int ..] generated expected) $ \(i,t,stages) -> term ("generated " ++ show i) t stages
-  -- The authored input is shared; the frozen baseline remains the oracle.
+  -- The original answers and the new model consume the very same erased terms.
+  when (wanted exactLabel) $ ensure "authored IO case inventory"
+    ([label | IOFixture.Case label _ _ _ <- IOFixture.cases] ==
+     ["ground-string-sharing",
+      "different-class-instances",
+      "common-call-unused-bottom",
+      "common-call-fresh-arrays",
+      "bare-do-loop",
+      "explicit-bind-loop",
+      "shared-action-twice",
+      "pure-construction-sharing",
+      "unused-bottom",
+      "early-failure-before-late-bottom",
+      "late-bottom-after-effect",
+      "seq-action-does-not-execute",
+      "partial-bind-stays-lazy",
+      "partial-sequence-stays-lazy",
+      "capture-avoiding-substitution",
+      "ignored-return-payload",
+      "custom-sequence-override",
+      "custom-sequence-ignores-first"])
   forM_ IOFixture.cases $ \(IOFixture.Case label body _ _) -> do
    outcome <- Compiler.compile (B.literal (label ++ ".hs")) (IOFixture.source body)
    case outcome of
     T.Left err -> fail (B.unpack (Compiler.prettyError err))
     T.Right result -> let t = X.erase (Compiler.compiledTerm result)
-                      in authoredTerm ("authored IO " ++ label) t (authoredStages t)
+                      in authoredTerm ("authored IO " ++ label) t (authoredCrossCheck label t)
   announce exactLabel
   announce countsLabel
  when (wanted implication || wanted nonvacuity) $ do
