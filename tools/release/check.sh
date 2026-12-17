@@ -40,6 +40,7 @@ if [ "${1:-}" = --fast-pr ]; then
     release-native-ci-partition \
     python-testing-backend-shard \
     python-testing-run-batch \
+    python-native-runtime-build-controls \
     release-shared-provenance \
     python-testing-manifest-snapshot \
     release-manifest-snapshot
@@ -68,6 +69,7 @@ python3 -B tools/testing/run.py --batch \
   python-testing-backend-shard \
   python-testing-backend-suite-cache \
   python-testing-run-batch \
+  python-native-runtime-build-controls \
   python-release-ghc-snapshot \
   release-native-ci-partition \
   release-macos-toolchain-workflow \
