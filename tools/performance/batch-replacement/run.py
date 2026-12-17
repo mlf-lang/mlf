@@ -97,7 +97,7 @@ def main():
                 transformed.append(target)
                 transformations[name] = {'source': str(source), 'sha256': H.sha(source),
                                          'replacement_only': 'module name' if name != 'LegacyOptimize' else 'module name and legacy erased adapter imports'}
-            adapter_sources = [HERE / 'LegacyErasedAdapter.hs'] if authored_reference else []
+            adapter_sources = [HERE / 'LegacyErasedAdapter.hs', HERE / 'AuthoredStages.hs'] if authored_reference else []
             fixture_source = ROOT / 'tools/shared/fixtures/native/IOActionSharing.hs'
             fixture = dest / 'IOFixture.hs'
             original_fixture = fixture_source.read_bytes()
