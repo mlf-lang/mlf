@@ -697,10 +697,12 @@ def _inspect_pair(pair, dependency_interfaces):
         used_data.update(names)
     require(binding_refs == sorted(used_bindings), 'complete binding reference inventory')
     require(data_refs == sorted(used_data), 'complete datatype reference inventory')
-    require(keyed(exports, 'owned fragment binding') ==
-            keyed([(text(key), value) for key, value in
-                   (fields(row, 2, 2) for row in items(header[9]))], 'interface binding'),
-            'complete crate ownership and type inventory')
+    ownership = keyed(exports, 'owned fragment binding')
+    expected = keyed([(text(key), value) for key, value in
+                      (fields(row, 2, 2) for row in items(header[9]))], 'interface binding')
+    require(ownership == expected, 'complete crate ownership and type inventory')
+    # Canonical owner tags sort members; the actual binding spine must not.
+    require(tuple(ownership) == tuple(expected), 'ordered crate binding inventory')
     return {'schema': schema, 'interface': interface, 'opened': opened, 'types': types, 'declarations': declarations,
             'summary': {'identity': root,
                         'dependencies': [tuple(text(x) for x in fields(row, 3, 3)) for row in items(header[1])],
