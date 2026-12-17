@@ -109,6 +109,16 @@
     ],
     "exact": true
   },
+  "python-native-runtime-build-controls": {
+    "kind": "unittest",
+    "command": [
+      "python3",
+      "-B",
+      "tools/testing/test_native_runtime_builds.py"
+    ],
+    "prefix": "python-native-runtime-build-controls/",
+    "exact": true
+  },
   "native-runtime-abi": {
     "kind": "events",
     "command": [
