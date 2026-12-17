@@ -162,10 +162,15 @@ class LinuxTransportTests(unittest.TestCase):
     def check_descendants(self, mode):
         # Tree.c checks the inner host timeout, the supervisor's exit result,
         # and ESRCH for both published PIDs after joining the scope.
+        # The ordinary test runner owns this adapter's session for cancellation.
+        # Keep the Tree parent in that group; only the fixture supervises its workers.
+        owner = os.getpid()
+        self.assertEqual((os.getsid(0), os.getpgrp()), (owner, owner),
+                         'descendant cleanup requires the ordinary isolated test adapter')
         leader = self.work / 'leader.pid'
         child = self.work / 'grandchild.pid'
         probe = subprocess.run([self.tree, 'parent', mode, leader, child],
-                               cwd=self.work, env=self.env, start_new_session=True,
+                               cwd=self.work, env=self.env,
                                capture_output=True, timeout=15)
         self.assertEqual(probe.returncode, 0, (probe.stdout, probe.stderr))
         self.assertEqual(probe.stdout, f'PASS {mode} timeout descendant cleanup\n'.encode())
