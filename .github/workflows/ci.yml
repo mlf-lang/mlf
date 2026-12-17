@@ -150,6 +150,36 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
+      - name: Check Linux GHC pidfd eligibility and the producer's emlf ABI
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        timeout-minutes: 4
+        env:
+          MLF_PIDFD_GHC_PRODUCER: ${{ github.workspace }}/.mlf-build/shared-ghc
+        shell: bash
+        run: |
+          report=.mlf-build/test-framework/linux-ghc-pidfd.json
+          rows=.mlf-build/test-framework/linux-ghc-pidfd.jsonl
+          mkdir -p "$(dirname "$report")"
+          python3 -B tools/testing/run.py python-process-readiness-linux-ghc-pidfd --report "$report" > "$rows"
+          jq -e --slurpfile rows "$rows" '
+            .complete == true and .status == "pass" and (.expected_ids | length) == 2
+            and .expected_ids == .started_ids and .expected_ids == [.results[].id]
+            and all(.results[]; .status == "pass")
+            and [.expected_ids[] | split(".") | last] == [$rows[].case]
+            and ($rows[0] | .attempts == 33 and .opened == 33 and .closed == 33
+                 and .cloexec == 33 and .eligible == 1 and .polls > 0
+                 and .fd_before > 0 and .fd_before == .fd_after)
+            and ($rows[1] | .pidfd_open_dynamic_symbol == false
+                 and .syscall_import == "syscall@GLIBC_2.2.5"
+                 and (.emlf_sha256 | test("^[a-f0-9]{64}$"))
+                 and (.producer_receipt_sha256 | test("^[a-f0-9]{64}$")))' "$report"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always() && runner.os == 'Linux' && runner.arch == 'X64'
+        with:
+          name: linux-ghc-pidfd-${{ github.run_attempt }}
+          path: .mlf-build/test-framework/linux-ghc-pidfd*
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Run fast PR compiler, package, and language feature smoke
         if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
         run: |
