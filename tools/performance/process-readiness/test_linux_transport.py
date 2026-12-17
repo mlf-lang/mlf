@@ -50,10 +50,18 @@ class LinuxTransportTests(unittest.TestCase):
         cls.env = dict(os.environ, LC_ALL='C.UTF-8')
         cls.env.pop('MLF_BUILD_SCOPE', None)
         cls.env.pop('MLF_WAIT_FAULT', None)
-        subprocess.run([cc, '-std=c11', '-O2', '-pthread', '-I', RUNTIME,
-                        HERE / 'fixtures/Probe.c', ROOT / 'host/ghc/cbits/host.c',
-                        RUNTIME / 'mlf_process_supervisor.c', '-o', cls.probe],
-                       cwd=cls.root, env=cls.env, check=True, timeout=30)
+        cls.tree = cls.root / 'tree'
+        # Both probes exercise the same freshly compiled host and supervisor.
+        flags = [cc, '-std=c11', '-O2', '-pthread', '-I', RUNTIME]
+        common = []
+        for source in (ROOT / 'host/ghc/cbits/host.c', RUNTIME / 'mlf_process_supervisor.c'):
+            obj = cls.root / (source.stem + '.o')
+            subprocess.run([*flags, '-c', source, '-o', obj], cwd=cls.root,
+                           env=cls.env, check=True, timeout=30)
+            common.append(obj)
+        for fixture, target in [('Probe.c', cls.probe), ('Tree.c', cls.tree)]:
+            subprocess.run([*flags, HERE / 'fixtures' / fixture, *common, '-o', target],
+                           cwd=cls.root, env=cls.env, check=True, timeout=30)
 
     def setUp(self):
         self.work = self.root / self._testMethodName
@@ -150,6 +158,30 @@ class LinuxTransportTests(unittest.TestCase):
 
     def test_20_write_nul_path(self):
         self.exchange(14, b'invalid\0name', CONTENTS, NUL_PATH)
+
+    def check_descendants(self, mode):
+        # Tree.c checks the inner host timeout, the supervisor's exit result,
+        # and ESRCH for both published PIDs after joining the scope.
+        leader = self.work / 'leader.pid'
+        child = self.work / 'grandchild.pid'
+        probe = subprocess.run([self.tree, 'parent', mode, leader, child],
+                               cwd=self.work, env=self.env, start_new_session=True,
+                               capture_output=True, timeout=15)
+        self.assertEqual(probe.returncode, 0, (probe.stdout, probe.stderr))
+        self.assertEqual(probe.stdout, f'PASS {mode} timeout descendant cleanup\n'.encode())
+        self.assertEqual(probe.stderr, b'')
+        pids = [int(path.read_text(encoding='ascii')) for path in (leader, child)]
+        self.assertTrue(all(pid > 1 for pid in pids))
+        self.assertNotEqual(*pids)
+        print(json.dumps({'case': self._testMethodName, 'mode': mode,
+                          'probe_exit': probe.returncode, 'distinct_pids': len(set(pids))},
+                         sort_keys=True), flush=True)
+
+    def test_21_supervised_descendant_cleanup(self):
+        self.check_descendants('supervised')
+
+    def test_22_unsupervised_descendant_cleanup(self):
+        self.check_descendants('unsupervised')
 
 
 if __name__ == '__main__':
