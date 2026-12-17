@@ -5642,6 +5642,18 @@ module MLF.Tests.SharedFrontend where {
         _ -> False
       });
 
+    -- The file driver rejects an unnamed non-entry before preparation. Exercise
+    -- preparation itself through the parsed-source API, with no library entry.
+    script <- recursiveRight "parse library body" (P.parseModule "Library.emlf" "42\n");
+    libraryBody <- Session.compileSourceRoot Session.MemoryQueries NoImplicitPrelude
+      "library-expression/0.1.0/library" "" [script] [];
+    check "a parsed non-entry body cannot be discarded"
+      (case libraryBody of {
+        Left (CompileError ModuleResolution message) ->
+          eqString message "imported module contains a top-level expression: <script>";
+        _ -> False
+      });
+
     -- 4. End-to-end direct and transitive cross-package unexported constructor diagnostics,
     --    backed strictly by admitted dependency interface metadata.
     builtin <- recursiveRight "builtin dependency for cross-package diagnostic test" Artifact.builtinPrelude;
