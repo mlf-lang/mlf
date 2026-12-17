@@ -1,9 +1,13 @@
 """Select and build the Git baseline for the candidate compiler."""
 import fcntl
+import json
+import math
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 import command_runner
 import crate_cli
@@ -107,39 +111,129 @@ def prepare_fixed_dependencies(setup, reference, output, helper=None):
     return {'setup': fixed, 'setup_file': str(output / 'setup.json'), 'inputs': inputs}
 
 
-def prepare(setup, selection, producer_ghc, fixed_output):
+class PreparationTiming:
+    """Best-effort observations, never part of a plan, cache entry or verdict."""
+
+    def __init__(self):
+        self.marks = {}
+        self.producer = None
+
+    def mark(self, key):
+        try:
+            if self.marks is not None:
+                self.marks[key] = time.monotonic_ns()
+        except Exception:
+            # A failed clock must not turn a miss into an apparent hit.
+            self.marks = None
+
+    def note_build(self, record):
+        """A hit has historical commands, not work executed in this cohort."""
+        try:
+            if not self.marks or 'checkout' not in self.marks:
+                return
+            ghc = record['ghc']['path']
+            jobs = record.get('ghc_jobs')
+            commands = [row['seconds'] for row in record['commands'] if row['argv'][0] == ghc]
+            if commands and all(type(s) in (int, float) and math.isfinite(s) and s >= 0 for s in commands):
+                self.producer = {'ghc_jobs': jobs if type(jobs) is int and jobs > 0 else None,
+                                 'ghc_commands': len(commands),
+                                 'ghc_command_seconds_sum': math.fsum(commands)}
+        except Exception:
+            # Missing producer statistics do not invalidate the measured wrapper.
+            pass
+
+    def save(self, out, plan, receipt):
+        """Only publish after all legs and original evidence writes have finished."""
+        try:
+            t = self.marks
+            if not t or not receipt['complete'] or not receipt['all_cases_passed']:
+                return
+            if any(type(v) is not int for v in t.values()) or list(t.values()) != sorted(t.values()):
+                return
+            miss = 'checkout' in t
+            phases = {
+                'selection': t['selected'] - t['select'],
+                'prepare_total': t['fixed'] - t['start'],
+                'identity_and_open': t['open'] - t['start'],
+                'lock_wait': t['locked'] - t['open'],
+                'lookup': t['lookup'] - t['locked'],
+                'checkout': t['checkout'] - t['lookup'] if miss else None,
+                'build_o2': t['built'] - t['checkout'] if miss else None,
+                'output_pins': t['loaded'] - t['built'] if miss else None,
+                'load_record': None if miss else t['loaded'] - t['lookup'],
+                'authenticate': t['verified'] - t['loaded'],
+                'publish_and_unlock': t['released'] - t['verified'],
+                'observer': t['dependencies'] - t['released'],
+                'fixed_dependencies': t['fixed'] - t['dependencies'],
+                'final_recheck': t['rechecked'] - t['recheck'],
+            }
+            ref = plan['compiler_reference']
+            runs = receipt['runs']
+            result = {'schema': 1, 'plan_sha256': receipt['plan_sha256'],
+                      'selection': plan['baseline_selection'], 'receipt_sha256': ref['receipt_sha256'],
+                      'emlf_sha256': ref['emlf_sha256'], 'producer_cache': 'miss' if miss else 'hit',
+                      'wall_ns': phases, 'current_build': self.producer,
+                      'timed_legs': {'parallel_compilers': plan['parallel_compilers'], 'count': len(runs),
+                                     'command_seconds_sum': math.fsum(r['command']['wall_seconds'] for r in runs)}}
+            with tempfile.NamedTemporaryFile('w', dir=out) as pending:
+                json.dump(result, pending, indent=2, allow_nan=False)
+                pending.write('\n')
+                pending.flush()
+                os.link(pending.name, out / 'reference-timing.json')
+        except Exception:
+            # An unavailable clock, full disk or pre-existing file is diagnostic-only.
+            pass
+
+
+def prepare(setup, selection, producer_ghc, fixed_output, *, timing=None):
     root = Path(setup['source']).resolve()
     commit = selection['commit']
     if commit is None:
         return None
+    if timing is None:
+        timing = PreparationTiming()
+    timing.mark('start')
     h = command_runner.load_helper()
     ghc = Path(producer_ghc).resolve()
     cache = root / '.mlf-build/compiler-shapes-head' / commit / h.sha(ghc)
     cache.mkdir(parents=True, exist_ok=True)
     ready = cache / 'reference.json'
     with (cache / 'prepare.lock').open('a') as lock:
+        timing.mark('open')
         fcntl.flock(lock, fcntl.LOCK_EX)
+        timing.mark('locked')
         if ready.exists():
+            timing.mark('lookup')
             reference = h.load(ready)
         else:
+            timing.mark('lookup')
             attempt = Path(tempfile.mkdtemp(prefix='build-', dir=cache))
             source, producer = attempt / 'source', attempt / 'producer'
             subprocess.run(['git', 'init', '--quiet', source], check=True)
             subprocess.run(['git', '-C', source, 'fetch', '--quiet', '--depth=1', root.as_uri(), commit], check=True)
             subprocess.run(['git', '-C', source, 'checkout', '--quiet', '--detach', commit], check=True)
+            timing.mark('checkout')
             with (attempt / 'build.log').open('w') as log:
                 result = subprocess.run([sys.executable, '-B', source / 'tools/shared/build.py',
                                          '--bootstrap-only', '--optimization', '2', '--ghc', ghc,
                                          '--build-dir', producer], cwd=source, stdout=log, stderr=log)
+            timing.mark('built')
             if result.returncode:
                 raise RuntimeError(f'Baseline compiler build failed (exit {result.returncode}): {log.name}')
             reference = {'commit': commit, 'source': str(source), 'producer': str(producer),
                          'emlf_sha256': h.sha(producer / 'bin/emlf'),
                          'receipt_sha256': h.sha(producer / 'receipt.json')}
+        timing.mark('loaded')
         if reference['commit'] != commit:
             raise ValueError('Baseline compiler cache revision changed')
-        authenticate(reference, h)
+        build = authenticate(reference, h)
+        timing.mark('verified')
         if not ready.exists():
             h.save(ready, reference)
+    timing.mark('released')
+    timing.note_build(build)
+    del build
+    timing.mark('dependencies')
     fixed = prepare_fixed_dependencies(setup, reference, fixed_output, h)
+    timing.mark('fixed')
     return {**reference, **selection, 'fixed_dependencies': fixed}

@@ -163,6 +163,28 @@ the committed compiler. A sweep fixes the baseline across its cells.
 The nine checks are reported against each control when enough sizes are
 available. Previously recorded two-compiler cohorts retain their GHC results.
 
+A successful cohort with a Git baseline can also leave
+`reference-timing.json` beside `plan.json`. This optional diagnostic is
+published only after the measured schedule, checks and receipt writes. It is
+not an input, cache key, validation record or substitute for the plan or
+receipt. Its absence is missing data. Match its plan digest, selection and
+producer hashes to the cohort before using it.
+
+- `producer_cache` describes the local Git baseline producer only. A hit still
+  loads and authenticates it and prepares fresh fixed dependencies. Checkout,
+  O2 build and pinning are null on hits, not zero-cost rebuilds.
+- In `wall_ns`, selection and the final recheck are outside `prepare_total`.
+  The latter spans helper and identity setup, lock acquisition, lookup,
+  load or checkout/build/pinning, authentication, publication and release,
+  observer bookkeeping and fixed dependencies (including their checks).
+  `build_o2` covers the entire bootstrap subprocess, not just the compiler.
+- On a miss, `current_build` can report the producer's cumulative GHC command
+  durations (including links) and its configured job limit. Those commands
+  are nested in the build; job counts are not measured parallelism.
+  `timed_legs` separately sums the benchmark's serial child command durations.
+  Neither sum is CPU time or end-to-end CI latency. Do not add them to
+  enclosing intervals or attribute a difference to one cause.
+
 ### Build performance checks
 
 The sweep, `bench.py run`, `bench.py all` and `bench.py analyze` report nine

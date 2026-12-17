@@ -129,7 +129,12 @@ def main():
     if args.sweep_reference:
         sweep_dir = out.parent.parent
         generated.extend([out.parent, sweep_dir/'summary.csv', sweep_dir/'summary.md', sweep_dir/'growth.json'])
+    timing = compiler_reference.PreparationTiming() if not args.pilot else None
+    if timing:
+        timing.mark('select')
     selection = compiler_reference.select_revision(source, generated) if not args.pilot else None
+    if timing:
+        timing.mark('selected')
     if args.sweep_reference and selection != json.loads(args.sweep_reference):
         raise ValueError('candidate revision or baseline changed during sweep')
     repeats=1 if args.pilot else args.repeats
@@ -138,7 +143,7 @@ def main():
     H.require(args.endpoint=='crate-plan-v1' or not any(worker.dependencies(c) for c in cases),
               'the cold dependency family requires crate-plan-v1')
     reference = compiler_reference.prepare(setup, selection, auth['ghc']['path'],
-                                           out/'reference-setup') if selection else None
+                                           out/'reference-setup', timing=timing) if selection else None
     seed=data['seed']; rng=random.Random(seed); order=list(cases);rng.shuffle(order)
     schedule=[]
     for index,case in enumerate(order):
@@ -332,12 +337,16 @@ def main():
         H.check_pins(inputs)
         H.require(H.authenticate(Path(setup['producer']),source)==auth,'ordinary producer unchanged')
         if reference:
+            timing.mark('recheck')
             compiler_reference.authenticate(reference, H)
+            timing.mark('rechecked')
     record.update(complete=True,all_cases_passed=not blocked,failed_cases=sorted(blocked));save()
     print('Completed; failures retained:',len(record['failures']),flush=True)
     if not args.pilot and not args.record_only:
         from analyze import save_recorded_growth
         print(save_recorded_growth(out), flush=True)
+    if reference:
+        timing.save(out, plan, record)
 
 
 if __name__=='__main__':main()
