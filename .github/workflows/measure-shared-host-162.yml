@@ -1,0 +1,65 @@
+name: Single shared-host duplicate-build screen
+on:
+  push:
+    branches: ['ci/162-shared-host-screen-c3c35402']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  screen:
+    if: github.repository == 'mlf-lang/mlf' && github.run_attempt == '1'
+    name: Retain all host and native oracles, stop if source or output bytes differ
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Start the single-runner budget
+        run: echo "MEASURE_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Pin parent, tree and diagnostic-only path set
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = c3c354022164f8bf2e1ef527b304e9b992645acb
+          test "$(git rev-parse 'c3c354022164f8bf2e1ef527b304e9b992645acb^{tree}')" = 26ee1ea9c7268ced66bd445e654c6f15af06d283
+          git diff --name-only HEAD^ HEAD | diff -u - <(printf '%s\n' .github/diagnostics/host_162/_pilot.py .github/diagnostics/host_162/measure.py .github/workflows/measure-shared-host-162.yml)
+          printf '%s\n' 'f2824f64ce75b64bac9399979d5e38d36b06ea8b625312f0f8f958f6e1b32ee8  .github/diagnostics/host_162/_pilot.py' 'cde09d14c144d3b8462c0a91a7e78fd4ae76d8a522acc9f828a4b0de5fe68fde  .github/diagnostics/host_162/measure.py' | sha256sum --check -
+      - name: Install host libraries
+        shell: bash
+        run: |
+          # Use Noble's Ubuntu sources without refreshing unrelated runner repositories.
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$sources"
+          apt_options=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=/dev/null)
+          sudo apt-get "${apt_options[@]}" update --error-on=any --no-list-cleanup
+          sudo apt-get "${apt_options[@]}" install -y build-essential clang libgmp-dev libnuma-dev libncurses-dev pkg-config xz-utils
+      - id: prefix
+        uses: ./.github/actions/shared-ghc-cache
+        with:
+          kind: prefix
+          optimization: '0'
+          operation: restore
+      - name: Require a verified prefix without writing a bindist cache
+        env:
+          PREFIX_VERIFIED: ${{ steps.prefix.outputs.hit }}
+        run: |
+          set -euo pipefail
+          test "$PREFIX_VERIFIED" = true
+          test "$("$RUNNER_TEMP/ghc/bin/ghc" --numeric-version)" = 9.14.1
+          echo "$RUNNER_TEMP/ghc/bin" >> "$GITHUB_PATH"
+      - name: Same-path isolated shared-host command, all IDs and compiler bodies
+        run: |
+          set -euo pipefail
+          source tools/release/native-environment.sh
+          test "$(ghc --numeric-version)" = 9.14.1
+          export MEASURE_BASE=c3c354022164f8bf2e1ef527b304e9b992645acb MEASURE_TREE=26ee1ea9c7268ced66bd445e654c6f15af06d283
+          python3 -B .github/diagnostics/host_162/measure.py
+      - name: Keep diagnostic evidence on success or stop
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: shared-host-screen-162
+          retention-days: 14
+          if-no-files-found: error
+          path: ${{ runner.temp }}/measurement-162-shared-host/records/
