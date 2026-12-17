@@ -17,6 +17,7 @@ import subprocess
 import time
 
 DATA = 'bootstrap/MLF/PreparedNativeData.hs'
+REPLAY_HELPER = 'tools/experimental/prepared-libraries/regenerate.py'
 EMPTY_SHA256 = '55dc609cf3911b383589f47d2e043af74b48b816c16774c4be4038b922541d6f'
 
 def sha(path):
@@ -214,6 +215,24 @@ def runtime_contract(manifest):
               'export_abi', 'providers', 'runtime', 'objects', 'clang', 'link_args', 'link_inputs', 'source_roots']
     return {field: manifest[field] for field in fields}
 
+def checked_replay_helper(job):
+    """Bind the executed helper to the staged snapshot, even when __file__ is owned."""
+    helper = job / 'sources' / REPLAY_HELPER
+    owner = read(job / 'owned-source.json')
+    request = read(job / 'request.json')
+    identity = read(job / 'identity-input.json')
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    require(key == owner['input_identity'] == request['input_identity'] and
+            request['library_identity'] == 'mlf:prepared-library:' + key, 'replay input identity changed')
+    pin = read(job / 'source-pins.json')[REPLAY_HELPER]
+    digest = identity['source_hashes'][REPLAY_HELPER]
+    require(helper.is_file() and helper.resolve(strict=True) == helper and helper.stat().st_nlink == 1 and
+            pin['snapshot'] == str(helper) and pin['bytes'] == helper.stat().st_size and
+            REPLAY_HELPER in owner['inventory'] and digest == pin['sha256'] == sha(helper),
+            'replay helper differs from pinned snapshot')
+    return helper, digest
+
+
 def install(job, config, module_tools=None):
     started = time.monotonic()
     root, native = job / 'sources', job / 'native'
@@ -235,7 +254,10 @@ def install(job, config, module_tools=None):
                'target_triple': re.search(r'target triple = "([^"]+)"', target_text).group(1),
                'data_layout': re.search(r'target datalayout = "([^"]+)"', target_text).group(1)}
     dump(native / 'request.json', request)
-    (native / 'target.ll').write_bytes(target.stdout)
+    # target.stdout above is the configuration probe. Leave target.ll
+    # absent until the required per-leg target command creates it.
+    helper, replay_hash = checked_replay_helper(job)
+    FirstOutputs = runpy.run_path(str(helper))['FirstOutputs']
     generation = read(job / 'build/receipt.json')
     require(('native_module_seed' in generation) == bool(module_tools), 'module handoff scope changed')
     receipt = {'format': 'MLF-NATIVE-INSTALL-2', 'complete': False,
@@ -246,6 +268,7 @@ def install(job, config, module_tools=None):
     inputs = {str(root / row['path']): sha(root / row['path']) for row in read(root / 'shared-sources.json')['modules']}
     inputs.update({str(p): sha(p) for p in (root / 'runtime').rglob('*') if p.is_file()})
     inputs.update(generation['tools']); inputs[str(clang)] = sha(clang)
+    inputs[str(root / REPLAY_HELPER)] = replay_hash
     receipt['native_tool_inputs'] = native_tool_inputs(clang)
     receipt['inputs'] = inputs
     receipt['link_inputs'] = {str(Path(p).resolve()): sha(p) for p in request['link_args'] if Path(p).is_absolute()}
@@ -266,6 +289,8 @@ def install(job, config, module_tools=None):
                 receipt['module_seed_sha256'] = handoff['seed'](job, generation, work / 'objects', *module_tools)
                 receipt['module_seed_seconds'] = time.monotonic() - before
             for label, argv in commands(root, job, request, generation, fresh).items():
+                if fresh and label == 'generate':
+                    originals.before_generation()
                 run(prefix + '-' + label, argv)
                 if not fresh and label == 'producer' and module_tools:
                     before = time.monotonic()
@@ -289,15 +314,19 @@ def install(job, config, module_tools=None):
             names = output_names(metadata)
             if fresh:
                 require(set(receipt['first_outputs']) == {str(native / name) for name in names}, 'fresh provider inventory changed')
+                originals.after_generation()
             for name in names:
                 path = native / name
                 if not fresh:
-                    backup = native / 'first' / name;shutil.copy2(path, backup);backup.chmod(0o444)
+                    backup = native / 'first' / name
                     receipt['first_outputs'][str(path)] = {'path': str(backup), 'sha256': sha(path)}
                 else:
                     saved = receipt['first_outputs'][str(path)]
                     require(path.read_bytes() == Path(saved['path']).read_bytes(), 'fresh regeneration differs: ' + name)
                     receipt['comparisons'].append({'path': str(path), 'sha256': sha(path), 'bytes_equal': True})
+            if not fresh:
+                originals = FirstOutputs(job, ((native / name, work / name, receipt['first_outputs'][str(native / name)]['sha256'])
+                                               for name in names))
             save()
         require(all(sha(p) == h for p,h in receipt['native_tool_inputs'].items()), 'native toolchain changed during installation')
         require(all(sha(p) == h for p,h in receipt['link_inputs'].items()), 'link dependencies changed during installation')
@@ -370,6 +399,7 @@ def verify(root):
     require(receipt['native_tool_inputs'] == native_tool_inputs(request['clang']['path']), 'native toolchain inventory changed')
     expected_inputs = {str(root / row['path']): sha(root / row['path']) for row in read(root / 'shared-sources.json')['modules']}
     expected_inputs[str(data)] = EMPTY_SHA256
+    expected_inputs[str(root / REPLAY_HELPER)] = sha(root / REPLAY_HELPER)
     expected_inputs.update({str(p): sha(p) for p in (root / 'runtime').rglob('*') if p.is_file()})
     expected_inputs.update(read(job / 'build/receipt.json')['tools']);expected_inputs[request['clang']['path']] = request['clang']['sha256']
     require(receipt['inputs'] == expected_inputs, 'native source/tool input inventory mismatch')

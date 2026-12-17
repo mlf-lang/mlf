@@ -5,6 +5,9 @@ import json
 import subprocess
 from pathlib import Path
 import tempfile
+import os
+import runpy
+from unittest.mock import patch
 import types
 import unittest
 
@@ -288,6 +291,257 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual((job / 'sources/tracked').read_bytes(), b'raw\r\nbytes')
             self.assertEqual((job / 'sources/untracked-tool').stat().st_mode & 0o777, 0o755)
             self.assertEqual(set(json.loads((job / 'source-pins.json').read_text())), set(names))
+
+class FreshLeg(unittest.TestCase):
+    """Stub only external production; exercise both regeneration loops and backups."""
+
+    def job(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        job = Path(tmp.name).resolve()
+        for folder in ['build', 'artifacts', 'sources/bootstrap/MLF', 'generated/MLF']:
+            (job / folder).mkdir(parents=True)
+        commands = [(n, ['cc', '-o', str(job / 'build' / (n + '.o'))]) for n in ['host', 'supervisor']]
+        commands += [('build-generate-prepared-libraries', ['ghc', '--make', '-odir', 'a', '-hidir', 'a', '-o', 'x']),
+                     ('generate', ['x'])]
+        first = {'commands': [dict(label=n, argv=a, exit_code=0) for n,a in commands],
+                 'tools': {}, 'complete': True, 'immutable_inputs_verified_after': True}
+        return job, first
+
+    def prepared(self, omit, bad_path=False):
+        script = HERE.parent / 'experimental/prepared-libraries/regenerate.py'
+        main = runpy.run_path(str(script))['main']
+        digest = main.__globals__['sha']
+        job, first = self.job()
+        directory = job / 'artifacts'
+        generated = job / 'generated/MLF/PreparedLibraryData.hs'
+        canonical = job / 'sources/bootstrap/MLF/PreparedLibraryData.hs'
+        canonical.write_bytes(b'pooled')
+        generated.write_bytes(b'raw')
+        request = dict(input_identity='test', output_directory=str(directory), generated_source=str(generated))
+        product = dict(generated_source=str(generated), generated_sha256=digest(generated), artifacts=[])
+        for prefix in ['builtin', 'library']:
+            artifact = {}
+            for label, ext in [('metadata', '.mlfci'), ('object', '.mlfco')]:
+                path = directory / (prefix + ext)
+                path.write_text(path.name)
+                artifact[label + '_path'] = str(path)
+                artifact[label + '_sha256'] = digest(path)
+            product['artifacts'].append(artifact)
+        if bad_path:
+            product['artifacts'][1].update(object_path=str(canonical), object_sha256=digest(canonical))
+        (directory / 'generation.json').write_text(json.dumps(product))
+        initial = {p:p.read_bytes() for p in [generated, *directory.iterdir()]}
+        tool = job / 'build/generate-prepared-libraries'
+        tool.write_bytes(b'first')
+        first.update(generated_product=product, canonical_snapshot_registry=str(canonical),
+                     canonical_string_pool=dict(pooled_sha256=digest(canonical)),
+                     generator=dict(path=str(tool),sha256=digest(tool)))
+        for name, data in [('source-pins.json',{}), ('request.json',request), ('build/receipt.json',first)]:
+            (job / name).write_text(json.dumps(data))
+
+        def run(argv, **kw):
+            if '-o' in argv:
+                Path(argv[argv.index('-o') + 1]).write_bytes(b'cold')
+            else:
+                self.assertEqual(argv[0],str(job / 'regeneration/generate-prepared-libraries'))
+                self.assertEqual(json.loads(Path(argv[1]).read_text())['query_directory'],
+                                 str(job / 'regeneration/fresh-queries'))
+                for path, data in initial.items():
+                    if omit not in ('all',path.name):
+                        if omit == 'different-json' and path.name == 'generation.json':
+                            data += b'\n'
+                        path.write_bytes(data)
+            return types.SimpleNamespace(returncode=0)
+
+        def call():
+            with patch.dict(main.__globals__, subprocess=types.SimpleNamespace(run=run), print=lambda *_: None), \
+                    patch('sys.argv',[str(script),'--job',str(job)]):
+                main()
+        return job, call, initial
+
+    def test_prepared_must_emit_every_file(self):
+        for omit in [None, 'all', 'generation.json', 'different-json', 'builtin.mlfci',
+                     'builtin.mlfco', 'library.mlfci', 'library.mlfco', 'PreparedLibraryData.hs']:
+            with self.subTest(omit=omit):
+                job, call, initial = self.prepared(omit)
+                if omit == 'different-json':
+                    with self.assertRaisesRegex(ValueError,'same-path regeneration changed generation.json'):
+                        call()
+                    regenerated = job / 'artifacts/generation.json'
+                    self.assertEqual(json.loads(regenerated.read_bytes()),json.loads(initial[regenerated]))
+                    self.assertNotEqual(regenerated.read_bytes(),initial[regenerated])
+                elif omit:
+                    with self.assertRaisesRegex(ValueError,'missing or aliased'):
+                        call()
+                else:
+                    call()
+                r = json.loads((job / 'regeneration/receipt.json').read_text())
+                self.assertIs(r['complete'],omit is None)
+                self.assertEqual(len(r['first_outputs']),5)
+                self.assertEqual(r['commands'][-1]['exit_code'],0)
+                self.assertEqual(len(r['comparisons']),0 if omit else 5)
+                for path, data in initial.items():
+                    backup = (job / 'regeneration/first/artifacts-generation.json'
+                              if path.name == 'generation.json' else Path(r['first_outputs'][str(path)]['path']))
+                    self.assertEqual(backup.read_bytes(),data)
+                self.assertEqual((job / 'sources/bootstrap/MLF/PreparedLibraryData.hs').read_bytes(),b'pooled')
+
+    def test_prepared_rejects_unowned_or_aliased_paths_before_moving_anything(self):
+        for mode in ['registry', 'symlink', 'hardlink']:
+            with self.subTest(mode=mode):
+                job, call, initial = self.prepared(None,mode=='registry')
+                if mode != 'registry':
+                    src = job / 'artifacts/library.mlfco'
+                    alias = job / 'unrelated'
+                    src.rename(alias)
+                    if mode=='hardlink':
+                        os.link(alias,src)
+                    else:
+                        src.symlink_to(alias)
+                with self.assertRaisesRegex(ValueError,'unexpected first artifact path|missing or aliased'):
+                    call()
+                self.assertEqual({p:p.read_bytes() for p in initial},initial)
+
+    def test_refuse_stale_destination_and_changed_or_overlapping_backup(self):
+        cls = runpy.run_path(str(HERE.parent / 'experimental/prepared-libraries/regenerate.py'))['FirstOutputs']
+        for flaw in ['existing', 'stale', 'tampered', 'alias']:
+            with self.subTest(flaw=flaw):
+                job, _ = self.job()
+                src, backup = job / 'src', job / 'backup'
+                src.write_bytes(b'first')
+                rows = [(src, backup, hashlib.sha256(b'first').hexdigest())]
+                if flaw=='existing':
+                    backup.write_bytes(b'other')
+                    with self.assertRaisesRegex(ValueError,'unexpected backup path'):
+                        cls(job,rows)
+                    self.assertEqual(src.read_bytes(),b'first')
+                    self.assertEqual(backup.read_bytes(),b'other')
+                    continue
+                saved = cls(job,rows)
+                if flaw=='alias':
+                    saved.before_generation()
+                    os.link(backup,src)
+                    with self.assertRaisesRegex(ValueError,'missing or aliased'):
+                        saved.after_generation()
+                else:
+                    if flaw=='stale':
+                        src.write_bytes(b'first')
+                    else:
+                        backup.chmod(0o644)
+                        backup.write_bytes(b'other')
+                    with self.assertRaisesRegex(ValueError,'stale output or changed first bytes'):
+                        saved.before_generation()
+
+    def native(self, omit):
+        install = runpy.run_path(str(HERE / 'native_install.py'))['install']
+        g = install.__globals__
+        job, first = self.job()
+        source, native = job / 'sources', job / 'native'
+        (job / 'build/receipt.json').write_text(json.dumps(first))
+        (source / 'shared-sources.json').write_text('{"modules":[]}')
+        (source / 'tools/shared').mkdir(parents=True)
+        (source / 'tools/shared/native_install.py').write_bytes(b'fixture')
+        helper = 'tools/experimental/prepared-libraries/regenerate.py'
+        (source / helper).parent.mkdir(parents=True)
+        (source / helper).write_bytes((HERE.parents[1] / helper).read_bytes())
+        identity = {'source_hashes': {helper: g['sha'](source / helper)}}
+        key = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        pin = dict(snapshot=str(source / helper), bytes=(source / helper).stat().st_size,
+                   sha256=identity['source_hashes'][helper])
+        for name, data in [('source-pins.json',{helper:pin}), ('identity-input.json',identity),
+                           ('owned-source.json',dict(input_identity=key,inventory=[helper])),
+                           ('request.json',dict(input_identity=key,library_identity='mlf:prepared-library:'+key))]:
+            (job / name).write_text(json.dumps(data))
+        (source / g['DATA']).write_bytes(b'disabled')
+        clang, config = job / 'clang', job / 'native-config.json'
+        clang.write_bytes(b'fixture')
+        config.write_text(json.dumps(dict(clang=str(clang),runtime_flags=[],link_args=[])))
+        abi = dict(export_abi='mlf-crate-boxed/2',runtime_abi='mlf_require_runtime_v10_abi')
+        contract = dict(abi,format='MLF-NATIVE-CRATE-1',crate_id='main',identity='a'*64,
+                        status='eligible',imports=[],exports=[],constructor_tags=[])
+        meta = dict(abi,format='MLF-NATIVE-INSTALLATION-1',
+                    providers=[dict(contract=contract,llvm='library-0.ll')])
+        seen = []
+
+        def run(argv, **kw):
+            if argv[-2:]==['-o','-']:
+                return types.SimpleNamespace(stdout=b'target triple = "test"\ntarget datalayout = "test"\n')
+            if Path(argv[0]).name=='generate-native':
+                seen.append(Path(argv[0]).parent.name)
+                self.assertEqual(argv[1:],[str(native),str(native/'metadata.json')])
+                outputs = {'metadata.json':json.dumps(meta),'library-0.ll':'IR'}
+            else:
+                dest = Path(argv[argv.index('-o')+1])
+                if dest.parent!=native:
+                    dest.write_bytes(b'cold')
+                    return types.SimpleNamespace(returncode=0)
+                outputs = {dest.name:dest.name}
+                if '-MF' in argv:
+                    outputs['runtime.d'] = 'runtime.o: shared-sources.json'
+            for name, data in outputs.items():
+                if len(seen)!=2 or omit not in ('all',name):
+                    (native / name).write_text(data)
+            return types.SimpleNamespace(returncode=0)
+
+        def call():
+            with patch.dict(g, EMPTY_SHA256=g['sha'](source / g['DATA']),
+                            subprocess=types.SimpleNamespace(run=run,PIPE=-1),
+                            producer_closure=lambda _: {}, native_tool_inputs=lambda _: {},
+                            manifest_for=lambda *_: {}, runtime_contract=lambda _: {},
+                            registry=lambda *_: b'installed',verify=lambda _: None):
+                install(job, config)
+        return job, call, seen
+
+    def test_native_replay_helper_requires_staged_pin_and_request_identity(self):
+        for fault in ['same-size', 'forged-pin', 'foreign-identity', 'wrong-snapshot']:
+            with self.subTest(fault=fault):
+                job, call, seen = self.native(None)
+                helper = 'tools/experimental/prepared-libraries/regenerate.py'
+                script = job / 'sources' / helper
+                pins = job / 'source-pins.json'
+                content = json.loads(pins.read_text())
+                if fault == 'same-size':
+                    script.write_bytes(b'#' * script.stat().st_size)
+                elif fault == 'forged-pin':
+                    script.write_bytes(script.read_bytes() + b'\n')
+                    content[helper].update(bytes=script.stat().st_size,
+                                           sha256=hashlib.sha256(script.read_bytes()).hexdigest())
+                elif fault == 'foreign-identity':
+                    target = job / 'identity-input.json'
+                    target.write_text(json.dumps(dict(json.loads(target.read_text()),unexpected=True)))
+                else:
+                    content[helper]['snapshot'] = str(HERE.parents[1] / helper)
+                pins.write_text(json.dumps(content))
+                with self.assertRaisesRegex(ValueError, 'replay (helper|input identity)'):
+                    call()
+                self.assertEqual(seen,[])
+                self.assertFalse((job / 'native/first').exists())
+                self.assertEqual((job / 'sources/bootstrap/MLF/PreparedNativeData.hs').read_bytes(),b'disabled')
+
+    def test_native_partial_and_total_noops_fail_before_installing(self):
+        for omit in [None, 'all', 'metadata.json', 'target.ll', 'library-0.ll',
+                     'library-0.o', 'runtime.d', 'runtime.o']:
+            with self.subTest(omit=omit):
+                job, call, seen = self.native(omit)
+                if omit:
+                    with self.assertRaises((ValueError, FileNotFoundError)):
+                        call()
+                else:
+                    call()
+                self.assertEqual(seen,['first','fresh'])
+                r = json.loads((job / 'native/receipt.json').read_text())
+                self.assertIs(r['complete'],omit is None)
+                self.assertEqual(len(r['first_outputs']),9)
+                self.assertTrue(all(row['exit_code']==0 for row in r['commands']))
+                self.assertEqual(len(r['comparisons']),0 if omit else 9)
+                for path, row in r['first_outputs'].items():
+                    backup = job / 'native/first' / Path(path).name
+                    self.assertEqual(Path(row['path']),backup)
+                    self.assertTrue(backup.is_file())
+                self.assertEqual((job / 'sources/bootstrap/MLF/PreparedNativeData.hs').read_bytes(),
+                                 b'disabled' if omit else b'installed')
+
 
 if __name__ == '__main__':
     unittest.main()
