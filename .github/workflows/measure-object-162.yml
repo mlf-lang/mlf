@@ -1,0 +1,54 @@
+name: GHC object identity (one synthetic fixture)
+on:
+  push:
+    branches: ['ci/162-object-mini-99c60d7d29']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    if: github.repository == 'mlf-lang/mlf' && github.run_attempt == '1'
+    name: Inspect four combinations twice; no production settings or object reuse
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env:
+      PINNED_BASE: 99c60d7d29354f3c084a7150c0aa39dc876a12d6
+    steps:
+      - name: Start the one-shot screen deadline
+        run: echo "SCREEN_BEGAN=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the exact unmodified parent and diagnostic-only additions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$PINNED_BASE"
+          test "$(git rev-parse "$PINNED_BASE^{tree}")" = 4d4d0f2373b94167c4b0470faa26ffe6513a0362
+          git diff --name-status HEAD^ HEAD | diff -u - <(printf 'A\t%s\n' .github/diagnostics/object_162.py .github/workflows/measure-object-162.yml)
+          printf '%s  %s\n' d71cd060ebbb5e121e9ab6b84fc23a4ea6b9ad05d69531a27bbad6d83317bb50 .github/diagnostics/object_162.py | sha256sum --check -
+      - name: Read an authenticated main prefix, never publish a cache
+        id: prefix
+        uses: ./.github/actions/shared-ghc-cache
+        with:
+          kind: prefix
+          optimization: '0'
+          operation: restore
+      - name: Measure compile and link separately at the same physical path
+        env:
+          PREFIX_HIT: ${{ steps.prefix.outputs.hit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$PREFIX_HIT" = true
+          test "$(( $(date +%s) - SCREEN_BEGAN ))" -lt 210
+          python3 -ISB .github/diagnostics/object_162.py
+      - name: Publish only the small diagnostic record
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ghc-162-object-screen
+          path: ${{ runner.temp }}/object-162-report.json
+          if-no-files-found: error
+          retention-days: 7
