@@ -14,42 +14,43 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-BSD--3--Clause-3f4854?style=flat-square&labelColor=1c2128" alt="BSD-3-Clause License"></a>
 </p>
 
-**MLF is a lazy, statically typed language with first-class polymorphism.**
-You can pass a polymorphic function as an argument, return it or store it in a
-data structure. The compiler (`emlf`) infers types using a graph of constraints
-and translates eMLF source into explicit, independently checked **xMLF**.
-You can interpret the result or compile it to native code through LLVM.
+Hindley–Milner type inference reaches a fundamental ceiling at first-class, impredicative polymorphism: once polymorphic functions are passed as arguments, stored inside data structures, or returned from higher-order combinators with the expressiveness of System F, principal type inference without pervasive annotations is traditionally lost. **MLF**—graphical second-order polymorphism, introduced by Didier Rémy and Boris Yakobowski—proved that principal inference survives beyond Hindley–Milner when polymorphic types and binding bounds are represented as **directed acyclic graphs** rather than syntax trees.
 
-The compiler and package manager (`mlfpkg`) can
-[build themselves](#build-and-run) from the same sources that GHC compiles.
+**`mlf-lang/mlf`** brings that theory from paper into a practical, **self-hosting native programming language** built on a **Haskell 2010 surface baseline**. Its compiler (`emlf`) performs graph-based inference and type-class dictionary resolution, elaborates every program into explicit, **independently type-checked `xMLF`**, and compiles to native code through **LLVM IR** and a compact C11 runtime—paired with **`mlfpkg`**, a native crate package manager written in MLF itself.
+
+---
 
 ## A Taste of MLF
 
-In [this example](examples/impredicative.emlf), `use` applies its argument to
-itself. The annotation says that `f` is polymorphic, so the two occurrences of
-`f` can have different types. The caller writes just `use id`.
+In [`choose-id.emlf`](examples/choose-id.emlf), `choose` takes two arguments
+of the same type and returns the first. What type does `choose id` have?
 
 ```haskell
-let id = \x -> x
-    use = \(f :: forall a. a -> a) -> f f
- in use id
-```
-
-[`choose id`](examples/choose-id.emlf) shows what inference can leave open:
-
-```haskell
+-- mlf:syntax mlf-haskell-v1
 let choose = (\x y -> x) :: forall a. a -> a -> a
     id = \x -> x
  in choose id
 ```
 
-`choose` returns its first argument, but both arguments must have the same
-type. The inferred result is `forall (a >= forall b. b -> b). a -> a`
-(up to variable names). The bound lets the caller choose an instance of the
-identity function's type, including the polymorphic type itself.
+MLF infers `forall (b >= forall a. a -> a). b -> b` (up to variable names).
+The caller can choose the polymorphic identity type itself for `b`, or an
+instance such as `Int -> Int`. The [self-application test](tests/pr-smoke/impredicative-self-application.emlf)
+binds `g = choose id` and checks that `g g id 42` has type `Int`.
 
-Try [a polymorphic field](examples/polymorphic-data.emlf) or
-[a partial annotation](examples/partial-annotation.emlf) next.
+The compiler rejects `\f -> f f` without an annotation. In
+[`impredicative.emlf`](examples/impredicative.emlf), the annotation on `f`
+lets each occurrence use a different instance of its type:
+
+```haskell
+-- mlf:syntax mlf-haskell-v1
+let id = \x -> x
+    use = \(f :: forall a. a -> a) -> f f
+ in use id
+```
+
+See also [a box holding a polymorphic function](examples/polymorphic-data.emlf)
+and [an annotation with an inferred argument type](examples/partial-annotation.emlf).
+
 Ordinary `.emlf` files use [`mlf-haskell-v1`](docs/reference.md#source-language)
 by default. The `-- mlf:syntax mlf-haskell-v1` header is optional;
 `legacy-emlf-v1` is no longer accepted. The compiler's shared `.hs` files use
