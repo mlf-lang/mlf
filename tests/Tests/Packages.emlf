@@ -458,9 +458,20 @@ nonEntryBodyCase parent = do
  J.write (directory ++ "/app/mlf-package.json") (obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "library-expression")) ((:) (field "version" (text "0.1.0")) ((:) (field "library" library) ((:) (field "executables" (obj ((:) (field "hello" executable) []))) []))))))
  writeFile (directory ++ "/app/Library.emlf") "42\n"
  writeFile (directory ++ "/app/App.emlf") "module App where\nimport Main\nmain = printInt 42\n"
- expect c ((:) "build" []) False "top-level expression"
+ expect c ((:) "build" []) False "an unnamed module must be the crate entry"
  failed <- report c
  H.assert (S.not (J.getBool "complete" True failed)) "discarded library expression marked a build complete"
+ let named = Context directory (manager parent) (compiler parent) (directory ++ "/build-named") (windows parent)
+ writeFile (directory ++ "/app/Library.emlf") "module Main where\n42\n"
+ expect named ((:) "build" []) False "named modules contain declarations only; define main for the entry point"
+ namedFailed <- report named
+ H.assert (S.not (J.getBool "complete" True namedFailed)) "named library expression marked a build complete"
+ writeFile (directory ++ "/app/Library.emlf") "module Main (answer) where\nanswer :: Int\nanswer = 42\n"
+ writeFile (directory ++ "/app/App.emlf") "module App where\nimport Main\nmain = printInt answer\n"
+ expect named ((:) "build" []) True ""
+ restored <- report named
+ H.assert (J.getBool "complete" False restored) "corrected library declaration did not complete the build"
+ runBinary named "42\n"
  manifestAdmissionCases parent
  passed "library expressions cannot be silently discarded during crate compilation"
 checkManifestDrift :: String -> String -> String -> IO ()
