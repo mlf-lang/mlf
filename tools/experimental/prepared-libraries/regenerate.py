@@ -21,6 +21,52 @@ def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+class FirstOutputs:
+    """Keep the original inodes in the existing immutable first-output backup.
+
+    Same lexical paths are essential for byte comparisons. Copying the first
+    outputs while leaving the originals there would let a successful no-op
+    appear to have reproduced those bytes. Callers enumerate fixed paths, never
+    paths supplied by the generator. This is an exclusively owned build job.
+    """
+
+    @staticmethod
+    def regular(path):
+        if not path.is_file() or path.resolve(strict=True) != path or path.stat().st_nlink != 1:
+            raise ValueError("missing or aliased regeneration output: " + str(path))
+
+    def __init__(self, job, rows):
+        self.rows = list(rows)
+        paths = [path for src, dst, _ in self.rows for path in (src, dst)]
+        if not self.rows or len(set(paths)) != len(paths):
+            raise ValueError("empty or duplicate regeneration inventory")
+        # Preflight the whole plan before moving even the first output.
+        for src, dst, digest in self.rows:
+            if not src.is_relative_to(job) or not dst.is_relative_to(job):
+                raise ValueError("output outside job")
+            self.regular(src)
+            if dst.parent.resolve(strict=True) != dst.parent or os.path.lexists(dst):
+                raise ValueError("unexpected backup path: " + str(dst))
+            if src.stat().st_dev != dst.parent.stat().st_dev or sha(src) != digest:
+                raise ValueError("first output changed or on another device: " + str(src))
+        for src, dst, _ in self.rows:
+            src.rename(dst)
+            dst.chmod(0o444)
+
+    def before_generation(self):
+        for src, dst, digest in self.rows:
+            self.regular(dst)
+            if os.path.lexists(src) or sha(dst) != digest:
+                raise ValueError("stale output or changed first bytes: " + str(src))
+
+    def after_generation(self):
+        for src, dst, digest in self.rows:
+            self.regular(src)
+            self.regular(dst)
+            if sha(dst) != digest:
+                raise ValueError("first output changed: " + str(dst))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", type=Path, required=True)
@@ -33,7 +79,10 @@ def main() -> None:
         raise ValueError("regeneration requires successful immutable first producer steps")
     request = json.loads((job / "request.json").read_text())
     product = first["generated_product"]
-    if product != json.loads((job / "artifacts/generation.json").read_text()):
+    generation = job / "artifacts/generation.json"
+    FirstOutputs.regular(generation)
+    generation_bytes = generation.read_bytes()
+    if product != json.loads(generation_bytes):
         raise ValueError("first generation receipt changed")
     source_pins = json.loads((job / "source-pins.json").read_text())
     inputs = {value["snapshot"]: value["sha256"] for value in source_pins.values()}
@@ -44,26 +93,39 @@ def main() -> None:
     for path, digest in inputs.items():
         if sha(Path(path)) != digest:
             raise ValueError("first-build input changed: " + path)
-    expected = {product["generated_source"]: product["generated_sha256"]}
-    for artifact in product["artifacts"]:
-        for field in ["metadata", "object"]:
-            expected[artifact[field + "_path"]] = artifact[field + "_sha256"]
-    # Only outputs owned by this job may be overwritten by regeneration.
-    for path, digest in expected.items():
-        target = Path(path)
-        if not target.is_relative_to(job) or sha(target) != digest:
-            raise ValueError("first output ownership/digest mismatch: " + path)
+    # Validate the fixed inventory before backing up any first outputs. The
+    # pooled canonical registry in sources/ is an input, never a replay output.
+    directory = job / "artifacts"
+    generated = job / "generated/MLF/PreparedLibraryData.hs"
+    registry = job / "sources/bootstrap/MLF/PreparedLibraryData.hs"
+    if first["canonical_snapshot_registry"] != str(registry) or registry.resolve(strict=True) != registry:
+        raise ValueError("unexpected canonical registry")
+    if (request["output_directory"] != str(directory) or request["generated_source"] != str(generated)
+            or product["generated_source"] != str(generated) or len(product["artifacts"]) != 2):
+        raise ValueError("unexpected prepared generator inventory")
+    expected = {str(generated): product["generated_sha256"]}
+    for artifact, prefix in zip(product["artifacts"], ("builtin", "library")):
+        for field, suffix in [("metadata", ".mlfci"), ("object", ".mlfco")]:
+            path = str(directory / (prefix + suffix))
+            if artifact[field + "_path"] != path:
+                raise ValueError("unexpected first artifact path")
+            expected[path] = artifact[field + "_sha256"]
+    if set(inputs).intersection([*expected, str(directory / "generation.json")]):
+        raise ValueError("prepared replay output is also an input")
     work = job / "regeneration"
     work.mkdir(exist_ok=False)
     backup = work / "first"
     backup.mkdir()
     backups = {}
+    rows = []
     for index, (path, digest) in enumerate(expected.items()):
         copied = backup / (str(index) + "-" + Path(path).name)
-        copied.write_bytes(Path(path).read_bytes())
-        copied.chmod(0o444)
+        rows.append((Path(path), copied, digest))
         backups[path] = {"path": str(copied), "sha256": digest}
-    for name in ["request.json", "build/receipt.json", "artifacts/generation.json"]:
+    saved_generation = backup / "artifacts-generation.json"
+    rows.append((generation, saved_generation, hashlib.sha256(generation_bytes).hexdigest()))
+    originals = FirstOutputs(job, rows)
+    for name in ["request.json", "build/receipt.json"]:
         target = backup / name.replace("/", "-")
         target.write_bytes((job / name).read_bytes())
         target.chmod(0o444)
@@ -123,7 +185,11 @@ def main() -> None:
         receipt["independent_generator"] = {"path": str(executable), "sha256": sha(executable)}
         if Path(second_request["query_directory"]).exists():
             raise ValueError("independent query directory already exists")
+        originals.before_generation()
         run("regenerate", [str(executable), str(request_file)])
+        originals.after_generation()
+        if generation.read_bytes() != saved_generation.read_bytes():
+            raise ValueError("same-path regeneration changed generation.json")
         for path, record in backups.items():
             original = Path(record["path"]).read_bytes()
             current = Path(path).read_bytes()
