@@ -481,6 +481,16 @@
     "prefix": "python-patricia/",
     "exact": true
   },
+  "python-process-readiness-linux-pidfd": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/performance/process-readiness/test_linux_pidfd.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-process-readiness-linux-pidfd/",
+    "exact": true
+  },
   "python-process-spawn-runtime-protocol": {
     "command": [
       "python3",

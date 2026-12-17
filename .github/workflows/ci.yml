@@ -1066,6 +1066,15 @@ jobs:
       - name: Exercise C runtime ABI, GC_DEBUG, and ASan/UBSan suites
         shell: bash
         run: python3 -B tools/testing/run.py native-runtime-abi --report .mlf-build/test-framework/native-runtime-abi.json -- "$PWD/.mlf-build/native-runtime-ci"
+      - name: Check Linux pidfd readiness and fallback order
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          report=.mlf-build/test-framework/linux-pidfd.json
+          python3 -B tools/testing/run.py python-process-readiness-linux-pidfd --report "$report"
+          jq -e '.complete == true and .status == "pass" and (.expected_ids | length) == 21
+                 and .expected_ids == .started_ids and .expected_ids == [.results[].id]
+                 and all(.results[]; .status == "pass")' "$report"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
