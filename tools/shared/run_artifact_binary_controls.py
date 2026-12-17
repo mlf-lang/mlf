@@ -49,6 +49,39 @@ def load(name):
 
 def tuples(value):return tuple(tuples(x) for x in value) if isinstance(value,list) else value
 
+def receipt_publication(root, inventory, staged):
+    """One snapshot immediately before the last atomic receipt replacement.
+
+    Count both complete files, including the directory allocation while the
+    temporary name exists. Recheck the retained inventory via lstat only.
+    """
+    previous=inventory['files']
+    require('receipt.json' in previous and staged==root/'receipt.json.new' and
+            staged.name not in previous,'unexpected receipt publication paths')
+    files={}
+    directories=allocated=0
+    for path in [root,*root.rglob('*')]:
+        info=path.lstat()
+        blocks=info.st_blocks*512
+        allocated+=blocks
+        if stat.S_ISDIR(info.st_mode):
+            directories+=int(path!=root)
+        else:
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink==1,'nonregular or linked publication input')
+            files[str(path.relative_to(root))]=(info.st_size,blocks,info.st_mtime_ns,info.st_ctime_ns)
+    require(directories==inventory['directories_excluding_root'] and
+            set(files)==set(previous)|{staged.name},'receipt publication changed retained paths')
+    for name,prior in previous.items():
+        require(files[name]==(prior['bytes'],prior['allocated'],prior['mtime_ns'],prior['ctime_ns']),
+                'receipt publication changed retained file '+name)
+    logical=sum(row[0] for row in files.values())
+    require(logical<=16*1024**2 and allocated<=16*1024**2,
+            'complete tree cap during receipt publication')
+    return {'all_logical_bytes':logical,'all_pathname_conservative_allocated_bytes':allocated,
+            'previous_receipt_allocated_bytes':files['receipt.json'][1],
+            'new_receipt_bytes':files[staged.name][0],'new_receipt_allocated_bytes':files[staged.name][1],
+            'files':len(files),'directories_excluding_root':directories}
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fixture',type=Path)
@@ -90,7 +123,11 @@ def main():
                            'Legacy40 and real Session/Query admission controls are separate mandatory aggregate stages.',
                            'Build-receipt authenticity is owned by the original outer gate, not inferred from its filename.']}
     def save():
-        staging=output/'receipt.json.new';staging.write_text(json.dumps(record,indent=2)+'\n');staging.replace(output/'receipt.json')
+        staging=output/'receipt.json.new'
+        staging.write_text(json.dumps(record,indent=2)+'\n')
+        measured=receipt_publication(output,record['physical_inventory'],staging) if record['complete'] else None
+        staging.replace(output/'receipt.json')
+        return measured
     save()
     def run(name,argv,stdin=None,expected_status=0,expected_stderr=b''):
         row={'name':name,'argv':[str(x) for x in argv],'state':'running'};record['commands'].append(row);save()
@@ -263,6 +300,7 @@ def main():
         require(all(sha(Path(path))==digest for path,digest in fingerprints.items()),'frozen runner/fixture/reference inputs changed')
         require(failure_sink(str(sink))==sink_identity,'authorized failure sink metadata changed')
         record.update(complete=True,state='passed',post_input_integrity=True,post_sink_integrity=True)
+        publication=save()
     except BaseException as error:
         record.update(complete=False,state='failed',error=type(error).__name__+': '+str(error))
         try:
@@ -271,8 +309,12 @@ def main():
             sink_same=False
         record['post_sink_integrity']=sink_same
         record['post_input_integrity']=sink_same and all(Path(path).exists() and sha(Path(path))==digest for path,digest in fingerprints.items())
-    finally:save()
-    print(json.dumps({'complete':record['complete'],'commands':len(record['commands']),'reference_cases':len(record['reference_cases'])},sort_keys=True))
+    finally:
+        # Preserve the original failure, including a failed publication audit.
+        if not record['complete']:save()
+    summary={'complete':record['complete'],'commands':len(record['commands']),'reference_cases':len(record['reference_cases'])}
+    if record['complete']:summary['receipt_publication']=publication
+    print(json.dumps(summary,sort_keys=True))
     if not record['complete']:raise SystemExit(1)
 
 if __name__=='__main__':main()

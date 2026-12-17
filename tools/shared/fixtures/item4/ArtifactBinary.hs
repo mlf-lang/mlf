@@ -1305,6 +1305,35 @@ ownerWriterControls directory = do
   refuse "duplicate-binding" mismatch [z,a] [first,first]
   refuse "reordered-bindings" mismatch [z,a] [second,first]
 
+-- Structural envelope negatives do not need a separate copy of the whole
+-- Prelude in every asset. Retain a smaller, *real* two-crate positive here:
+-- the ordered open library plus a closed library with one portable dependency.
+-- Both must be admitted and linked before any single-fault mutations.
+structuralRelease directory compiler = do
+  let local file = B.literal (directory ++ "/" ++ file)
+      wrap = local "syntax-root"
+      published = local "syntax-published"
+      asset = local "syntax.mlfr"
+      bundle = local "syntax-unpacked"
+  path <- P.canonicalPath (local "ordered-library-raw.mlfci")
+  leaf <- CrateArtifact.readInterface path >>= expect "structural leaf"
+  let dependency = (CrateArtifact.crateId leaf,path,CrateArtifact.semanticFingerprint leaf)
+      root = CrateArtifact.CrateInterface "syntax-package/1/library" [dependency]
+        ["SyntaxWrapper"] [("SyntaxWrapper",[])] [("SyntaxWrapper",[])]
+        [] [] [] [] [] "" "pending" [] M.emptyFrontendMetadata
+  CrateArtifact.writeObjectEither wrap (CrateArtifact.makeObject root [])
+    >>= expect "structural release root"
+  Release.publish (local "syntax-root.mlfci") compiler True "syntax-package" "1" published
+  digest <- P.fileDigest (local "syntax-published/release.json")
+  _ <- Distribution.pack published asset
+  _ <- Distribution.unpack asset bundle digest
+  manifest <- Release.readPinnedManifest bundle digest
+  interfaces <- Release.bundleInterfaces bundle manifest
+  objects <- Release.readObjects bundle manifest interfaces
+  _ <- expect "checked structural release"
+    (CrateArtifact.linkCheckedObjects objects (Release.libraryIdentity manifest))
+  pure ()
+
 distributionSeed directory = do
   exists <- doesPathExist directory; need "fresh distribution seed" (not exists); createDirectory directory
   let sourcePath=directory ++ "/BinaryPackage.hs"
@@ -1374,6 +1403,7 @@ distributionSeed directory = do
   -- Release.publish separately writes the complete binary portable closure.
   executable <- getExecutablePath
   compiler <- P.fileDigest (B.literal executable)
+  structuralRelease directory compiler
   Release.publish (B.literal (prefix ++ ".mlfci")) compiler True "binary-package" "1" (B.literal (directory ++ "/release-binary"))
   -- Current closed representations must both remain publishable with a
   -- real, portable dependency edge to the exact current binary leaf.

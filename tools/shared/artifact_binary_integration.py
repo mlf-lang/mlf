@@ -330,14 +330,14 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
     require([row['identity'] for row in published_manifest['crates']]==list(identities),'production release exact topological builtin/root order')
     binary_closure=tuple(pair_at(published/'crates'/row['key']/'unit') for row in published_manifest['crates'])
     legacy_closure=(pair_at(seed/'release-legacy-builtin'),pair_at(seed/'release-legacy-root'))
-    def manifest_bytes(pairs):
+    def manifest_bytes(pairs,ids=identities,name='binary-package',module='BinaryPackage'):
         require(len(pairs)==2,'complete two-crate closure')
         keys=[sha(pair[0])+sha(pair[1]) for pair in pairs]
         require(len(set(keys))==2,'distinct leaf/root keys')
-        manifest={'format':1,'name':'binary-package','version':'1','compiler_sha256':sha(fixture.read_bytes()),
-                  'no_prelude':True,'root':keys[1],'modules':['BinaryPackage'],
+        manifest={'format':1,'name':name,'version':'1','compiler_sha256':sha(fixture.read_bytes()),
+                  'no_prelude':True,'root':keys[1],'modules':[module],
                   'crates':[{'key':key,'identity':identity,'metadata_sha256':sha(pair[0]),'object_sha256':sha(pair[1])}
-                            for key,identity,pair in zip(keys,identities,pairs)]}
+                            for key,identity,pair in zip(keys,ids,pairs)]}
         raw=(json.dumps(manifest,ensure_ascii=False,sort_keys=True,separators=(',',':'))+'\n').encode()
         return manifest,raw,keys
     def manifest_for(pairs,legacy):
@@ -354,7 +354,7 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
             require(all(meta.startswith(ref.MAGIC) and body.startswith((ref.MAGIC,b'MLFCR2\r\n'))
                         for meta,body in pairs),'current metadata, current binary or bounded object')
         return manifest,raw,keys
-    binary_manifest,_,binary_keys=manifest_for(binary_closure,False)
+    binary_manifest,manifest_raw,binary_keys=manifest_for(binary_closure,False)
     require(published_manifest==binary_manifest,'production Release.publish matches independent complete manifest')
     require(binary_closure[0]==original_builtin_pair,'production release preserves canonical builtin leaf bytes')
     expected_published={'release.json',*('crates/'+key+'/unit'+suffix for key in binary_keys for suffix in ('.mlfci','.mlfco'))}
@@ -371,7 +371,16 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
         manifest,raw,keys=manifest_for(pairs,legacy);directory=distro/name
         write_stage(directory,pairs,raw,keys)
         return directory,manifest,raw,keys
-    source,manifest,manifest_raw,keys=seed_bundle('binary-source',binary_closure,False)
+    # Use the actual five-file Release.publish result already in the measured
+    # controls tree. Its manifest must match even the independently rendered
+    # bytes, not merely the parsed fields. Do not copy the builtin a second time.
+    source,keys=published,binary_keys
+    def check_source():
+        require((source/'release.json').read_bytes()==manifest_raw and
+                tuple(pair_at(source/'crates'/item/'unit') for item in keys)==binary_closure and
+                {str(p.relative_to(source)) for p in source.rglob('*') if p.is_file()}==expected_published,
+                'production release changed or differs from canonical bytes')
+    check_source()
     key=keys[1];release_root_pair=binary_closure[1]
     current_asset = (selection is None or selection.startswith('distribution-') and
                      selection != 'distribution-retired-text-envelope' and not selection.startswith((
@@ -400,6 +409,7 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
         else:
             source=packed
             require(json.loads(source.read_bytes())==env,'unpack consumes the real packed asset')
+        input_digest=sha(source.read_bytes())
         destination=case/'bundle'
         if error is not None:
             invoke('distribution-'+name,'distribution-unpack',source,destination,expected_digest,
@@ -420,15 +430,48 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
             require(actual=={'release.json',*('crates/'+k+'/unit'+suffix for k in wanted_keys for suffix in ('.mlfci','.mlfco'))},'unpack exact five-file two-crate physical inventory')
             if wants(label+'-formal'):
                 require(invoke(label+'-formal','formal-bundle',destination,expected_digest)==b'PASS formal-accept\n','unpacked complete authenticated bundle-context checked reader')
-        distribution.append({'name':name,'asset_sha256':sha(source.read_bytes()),'expected_manifest_sha256':expected_digest,
+        require(sha(source.read_bytes())==input_digest,'unpack changed release asset bytes')
+        distribution.append({'name':name,'asset_sha256':input_digest,'expected_manifest_sha256':expected_digest,
                              'expected_outcome':'reject' if error else 'accept','error_oracle':error})
     if current_asset:
-        unpack_case('format2-roundtrip',envelope,sha(manifest_raw),binary_closure)
+        unpack_case('format2-roundtrip',envelope,sha(manifest_raw),binary_closure,packed=asset)
     def binary_asset(raw,pairs,pair_keys):
         return {'format':2,'manifest':raw.decode('utf-8'),
                 'crates':[{'key':item,'metadata_base64':base64.b64encode(meta).decode('ascii'),
                            'object_base64':base64.b64encode(body).decode('ascii')}
                           for item,(meta,body) in zip(pair_keys,pairs)]}
+    def structural_asset():
+        # A real second release passed publish, pack, unpack, read and link in
+        # distribution-seed. Independently bind every payload and digest, and
+        # check the local-to-portable edge, before deriving any syntax faults.
+        directory=seed/'syntax-published'
+        rows=json.loads((directory/'release.json').read_bytes())['crates']
+        ids=['owner-fixture','syntax-package/1/library']
+        require([r['identity'] for r in rows]==ids and
+                all(len(r['key'])==128 and set(r['key'])<=set('0123456789abcdef') for r in rows),
+                'structural release inventory')
+        pairs=tuple(pair_at(directory/'crates'/r['key']/'unit') for r in rows)
+        _,raw,syntax_keys=manifest_bytes(pairs,ids,'syntax-package','SyntaxWrapper')
+        expected={'release.json':raw}
+        for item,pair in zip(syntax_keys,pairs):
+            for ext,data in zip(('.mlfci','.mlfco'),pair):
+                expected['crates/'+item+'/unit'+ext]=data
+        for bundle in (directory,seed/'syntax-unpacked'):
+            require({str(p.relative_to(bundle)):p.read_bytes() for p in bundle.rglob('*') if p.is_file()}==expected,
+                    'structural release publication and full unpack')
+        require(pairs[0]==pair_at(seed/'ordered-library-raw') and
+                interface_summary(pairs[0])==dict(identity=ids[0],dependencies=[],modules=['Main'],entry=''),
+                'structural release exact checked open leaf')
+        root=interface_summary(pair_at(seed/'syntax-root'))
+        [(leaf,local,semantic)]=root['dependencies']
+        require(root['identity']==ids[1] and root['modules']==['SyntaxWrapper'] and root['entry']=='' and
+                leaf==ids[0] and local==str((seed/'ordered-library-raw.mlfci').resolve()) and semantic and
+                interface_summary(pairs[1])==dict(root,dependencies=[
+                    (leaf,'/__mlf_release__/'+syntax_keys[0]+'/unit.mlfci',semantic)]),
+                'structural release exact dependency relocation')
+        envelope=json.loads((seed/'syntax.mlfr').read_bytes())
+        require(envelope==binary_asset(raw,pairs,syntax_keys),'structural asset exact manifest and both original pairs')
+        return envelope,sha(raw)
     if wants('distribution-retired-text-envelope'):
         _,old_raw,old_keys=manifest_for(legacy_closure,True)
         legacy_envelope={'format':1,'manifest':old_raw.decode(),'crates':[{'key':k,'metadata':pair[0].decode('utf-8'),'object':pair[1].decode('utf-8')} for k,pair in zip(old_keys,legacy_closure)]}
@@ -510,24 +553,28 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
         # only the outer version downgraded can cross the extraction boundary.
         old_version=copy.deepcopy(envelope);old_version['format']=1
         unpack_case('retired-envelope-current-payload',old_version,sha(manifest_raw),error='unsupported checked release asset format')
-        wrong=copy.deepcopy(envelope);wrong['format']=3
-        unpack_case('wrong-version',wrong,sha(manifest_raw),error='unsupported checked release asset format')
-        missing=copy.deepcopy(envelope);missing['crates']=[]
-        unpack_case('missing-crate',missing,sha(manifest_raw),error='release asset crate inventory mismatch')
-        duplicate=copy.deepcopy(envelope);duplicate['crates']*=2
-        unpack_case('duplicate-crate',duplicate,sha(manifest_raw),error='release asset crate inventory mismatch')
-        extra=copy.deepcopy(envelope);extra['crates'].append(dict(entry,key='a'*128))
-        unpack_case('extra-crate',extra,sha(manifest_raw),error='release asset crate inventory mismatch')
-        escaping=copy.deepcopy(envelope);escaping['crates'][1]['key']='../escape'
-        unpack_case('escaping-key',escaping,sha(manifest_raw),error='invalid release asset crate key')
-        unknown=copy.deepcopy(envelope);unknown['extra']=True
-        unpack_case('unknown-envelope-field',unknown,sha(manifest_raw),error='checked release asset: unknown field extra')
-        mixed=copy.deepcopy(envelope);mixed['crates'][1]['metadata']='legacy text in binary envelope'
-        unpack_case('mixed-payload-fields',mixed,sha(manifest_raw),error='release asset crate: unknown field metadata')
-        unpack_case('manifest-pin',envelope,'0'*64,error='release asset manifest SHA-256 mismatch')
+        # Restrict the small control to structural mutations. The bad pin,
+        # payload hashes, retired transports and materialization still use
+        # the full builtin and original Session library, as does roundtrip.
+        syntax,syntax_digest=structural_asset()
+        wrong=copy.deepcopy(syntax);wrong['format']=3
+        unpack_case('wrong-version',wrong,syntax_digest,error='unsupported checked release asset format')
+        missing=copy.deepcopy(syntax);missing['crates']=[]
+        unpack_case('missing-crate',missing,syntax_digest,error='release asset crate inventory mismatch')
+        duplicate=copy.deepcopy(syntax);duplicate['crates']*=2
+        unpack_case('duplicate-crate',duplicate,syntax_digest,error='release asset crate inventory mismatch')
+        extra=copy.deepcopy(syntax);extra['crates'].append(dict(syntax['crates'][1],key='a'*128))
+        unpack_case('extra-crate',extra,syntax_digest,error='release asset crate inventory mismatch')
+        escaping=copy.deepcopy(syntax);escaping['crates'][1]['key']='../escape'
+        unpack_case('escaping-key',escaping,syntax_digest,error='invalid release asset crate key')
+        unknown=copy.deepcopy(syntax);unknown['extra']=True
+        unpack_case('unknown-envelope-field',unknown,syntax_digest,error='checked release asset: unknown field extra')
+        mixed=copy.deepcopy(syntax);mixed['crates'][1]['metadata']='legacy text in binary envelope'
+        unpack_case('mixed-payload-fields',mixed,syntax_digest,error='release asset crate: unknown field metadata')
+        unpack_case('manifest-pin',envelope,'0'*64,error='release asset manifest SHA-256 mismatch',packed=asset)
         for name,text,error in [('base64-padding','Zh==','noncanonical release base64'),('base64-length','Zg=','invalid release base64 length')]:
-            malformed=copy.deepcopy(envelope);malformed['crates'][1]['metadata_base64']=text
-            unpack_case(name,malformed,sha(manifest_raw),error=error)
+            malformed=copy.deepcopy(syntax);malformed['crates'][1]['metadata_base64']=text
+            unpack_case(name,malformed,syntax_digest,error=error)
         for index,(field,suffix) in enumerate((('metadata_base64','.mlfci'),('object_base64','.mlfco'))):
             name='payload-'+('metadata' if index==0 else 'object')+'-sha'
             poisoned=copy.deepcopy(envelope);changed=bytearray(release_root_pair[index]);changed[-1]^=1
@@ -560,8 +607,10 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
         release_branches()
         release_forged()
     elif not selection.startswith('release-materialize-'):
+        check_source()
         return
     compiler_digest=sha(fixture.read_bytes());install_cache=distro/'materialized-cache'
+    require(not install_cache.exists() and not install_cache.is_symlink(),'materialization starts with an empty cache')
     expected_root=install_cache/'.releases'/compiler_digest/key
     installed_prefixes=[install_cache/'.queries/builtin-prelude'/compiler_digest/'unit',expected_root/'unit']
     receipt_path=install_cache/'.releases/verified'/(sha(manifest_raw)+'-'+compiler_digest+'.json')
@@ -592,6 +641,7 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
                'retained_lstat_without_atime':retained_stats}
         if phase_name=='cold':saved_materialized=state
         else:require(state==saved_materialized,'warm receiptValid reuses exact four objects and verified receipt without rewrite')
+    check_source()
     record['release_authority_regressions']={'commands':4 if selection is None else 1 if selection.endswith('-cold') else 2,
         'canonical_binary_and_scalar_verified':selection is None,
         'old_and_forged_owners_rejected':selection is None,'noncanonical_current_object_fully_typed_then_rejected':selection is None,
