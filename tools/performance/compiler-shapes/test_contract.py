@@ -626,6 +626,134 @@ setup = dict(complete=True, endpoint=a.endpoint, source=a.source, producer=a.pro
         helper.authenticate.assert_not_called()
 
 
+class ReferenceTimingTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.ref = runner.compiler_reference
+        self.selection = dict(candidate_commit='a' * 40, commit='b' * 40, dirty=False,
+                              basis='HEAD vs first parent')
+        cache = self.root / '.mlf-build/compiler-shapes-head' / self.selection['commit']
+        self.ready = cache / ('c' * 64) / 'reference.json'
+        self.helper = mock.Mock()
+        self.helper.sha.return_value = 'c' * 64
+        self.helper.load.side_effect = lambda p: json.loads(p.read_text())
+        self.helper.save.side_effect = lambda p, obj: p.write_text(json.dumps(obj))
+        self.enterContext(mock.patch.object(self.ref.command_runner, 'load_helper', return_value=self.helper))
+        self.commands = self.enterContext(mock.patch.object(self.ref.subprocess, 'run'))
+        self.commands.return_value.returncode = 0
+        self.fixed = self.enterContext(mock.patch.object(self.ref, 'prepare_fixed_dependencies', return_value={}))
+        self.build = {'ghc': {'path': '/ghc'}, 'ghc_jobs': 1,
+                      'commands': [{'argv': ['/ghc', '--make', '-j1'], 'seconds': 2.5},
+                                   {'argv': ['/cc'], 'seconds': 1.5},
+                                   {'argv': ['/ghc', '--make', '-j1'], 'seconds': 3.0}]}
+        self.auth = self.enterContext(mock.patch.object(self.ref, 'authenticate', return_value=self.build))
+        self.receipt = {'plan_sha256': 'd' * 64, 'complete': True, 'all_cases_passed': True,
+                        'runs': [{'command': {'wall_seconds': v}} for v in (1.5, 2.0)]}
+
+    def prepare(self, folder):
+        out = self.root / folder
+        out.mkdir()
+        timing = self.ref.PreparationTiming()
+        timing.mark('select')
+        timing.mark('selected')
+        ref = self.ref.prepare({'source': self.root}, self.selection, self.root / 'ghc',
+                               out / 'reference-setup', timing=timing)
+        self.assertFalse(list(out.iterdir()))
+        timing.mark('recheck')
+        timing.mark('rechecked')
+        plan = {'baseline_selection': self.selection, 'compiler_reference': ref, 'parallel_compilers': 1}
+        return timing, out, plan
+
+    def test_new_producer_then_cache_hit_without_replaying_build_time(self):
+        with mock.patch.object(self.ref.time, 'monotonic_ns', side_effect=range(0, 1000, 10)):
+            fresh, stored = self.prepare('cold'), self.ready.read_bytes()
+            self.assertEqual(self.commands.call_count, 4)
+            self.assertEqual([str(a) for a in self.commands.call_args.args[0][3:6]],
+                             ['--bootstrap-only', '--optimization', '2'])
+            cached = self.prepare('warm')
+        self.assertEqual(self.commands.call_count, 4)
+        self.assertEqual(self.auth.call_count, 2)
+        self.assertEqual(self.fixed.call_count, 2)
+        self.assertEqual(self.helper.save.call_count, 1)
+        self.assertEqual(fresh[2], cached[2])
+        self.assertEqual(set(json.loads(stored)), {'commit', 'source', 'producer', 'emlf_sha256', 'receipt_sha256'})
+        for status, (timing, out, plan) in [('miss', fresh), ('hit', cached)]:
+            original = copy.deepcopy((plan, self.receipt))
+            timing.save(out, plan, self.receipt)
+            self.assertEqual((plan, self.receipt), original)
+            data = json.loads((out / 'reference-timing.json').read_text())
+            self.assertEqual(data['producer_cache'], status)
+            self.assertEqual(data['plan_sha256'], self.receipt['plan_sha256'])
+            self.assertEqual(data['selection'], self.selection)
+            self.assertEqual(data['timed_legs'], dict(count=2, parallel_compilers=1, command_seconds_sum=3.5))
+            phases = data['wall_ns']
+            for name in ('selection', 'lock_wait', 'authenticate', 'fixed_dependencies', 'final_recheck'):
+                self.assertEqual(phases[name], 10)
+            self.assertEqual(phases['prepare_total'], sum(v for k, v in phases.items()
+                             if k not in ('selection', 'prepare_total', 'final_recheck') and v is not None))
+            if status == 'miss':
+                self.assertEqual(data['current_build'], dict(ghc_jobs=1, ghc_commands=2, ghc_command_seconds_sum=5.5))
+                self.assertIsNone(phases['load_record'])
+                self.assertEqual([phases[k] for k in ('checkout', 'build_o2', 'output_pins')], [10] * 3)
+            else:
+                self.assertIsNone(data['current_build'])
+                self.assertEqual(phases['load_record'], 10)
+                self.assertEqual([phases[k] for k in ('checkout', 'build_o2', 'output_pins')], [None] * 3)
+        self.assertEqual(self.ready.read_bytes(), stored)
+
+    def test_missing_clock_malformed_counters_and_publication_errors_are_nonfatal(self):
+        with mock.patch.object(self.ref.time, 'monotonic_ns', side_effect=OSError('clock unavailable')):
+            timing, out, plan = self.prepare('clock')
+        timing.save(out, plan, self.receipt)
+        self.assertFalse(list(out.iterdir()))
+        self.build['commands'][0]['seconds'] = float('nan')
+        detached = self.ref.PreparationTiming()
+        detached.mark('checkout')
+        detached.note_build(self.build)
+        self.assertIsNone(detached.producer)
+        timing, out, plan = self.prepare('write')
+        for flag in ('complete', 'all_cases_passed'):
+            timing.save(out, plan, {**self.receipt, flag: False})
+            self.assertFalse(list(out.iterdir()))
+        with mock.patch.object(self.ref.os, 'link', side_effect=OSError('unavailable')):
+            timing.save(out, plan, self.receipt)
+        self.assertFalse(list(out.iterdir()))
+        path = out / 'reference-timing.json'
+        path.write_text('existing')
+        timing.save(out, plan, self.receipt)
+        self.assertEqual(path.read_text(), 'existing')
+        self.assertEqual(list(out.iterdir()), [path])
+
+    def test_bad_sample_is_not_a_hit_or_a_zero_and_interrupt_propagates(self):
+        timing, out, plan = self.prepare('clock-order')
+        timing.marks['built'] = timing.marks['checkout'] - 1
+        timing.save(out, plan, self.receipt)
+        self.assertFalse(list(out.iterdir()))
+        self.assertIsNone(self.ref.prepare({'source': self.root}, {'commit': None}, self.root / 'ghc', out))
+        with mock.patch.object(self.ref.time, 'monotonic_ns', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                timing.mark('select')
+
+    def test_original_errors_still_fail_without_cache_fallback(self):
+        self.commands.return_value.returncode = 7
+        with self.assertRaisesRegex(RuntimeError, 'Baseline compiler build failed .*exit 7'):
+            self.prepare('build-error')
+        self.assertFalse(self.ready.exists())
+        self.commands.return_value.returncode = 0
+        self.prepare('good')
+        original = self.ready.read_bytes()
+        self.commands.reset_mock()
+        self.auth.side_effect = ValueError('invalid existing baseline')
+        with self.assertRaisesRegex(ValueError, 'invalid existing baseline'):
+            self.prepare('invalid-hit')
+        self.auth.side_effect = None
+        self.fixed.side_effect = RuntimeError('invalid fixed dependencies')
+        with self.assertRaisesRegex(RuntimeError, 'invalid fixed dependencies'):
+            self.prepare('invalid-dependencies')
+        self.commands.assert_not_called()
+        self.assertEqual(self.ready.read_bytes(), original)
+
+
 class ScheduleTests(unittest.TestCase):
     def test_interleaving_visits_each_cell_once_per_round_and_keeps_pairs(self):
         cases = ['baseline', 'small', 'medium', 'large']
