@@ -274,6 +274,39 @@ class ComparatorControls(unittest.TestCase):
     def test_reordered_groups(self):
         self.rejects(mutate(self.data,lambda root:root.__setitem__(5,L(reversed(C.items(root[5]))))),
                      'ordered fragment')
+    def test_reordered_interface_rows_with_consistent_pairs(self):
+        # Change both interfaces, their association and the paired object SHA,
+        # leaving fragment exports and linked terms unchanged. Mirror the
+        # rebuilt bytes in the synthetic audit so it cannot mask the order test.
+        def reorder(duplicate=False, stale=False):
+            data = copy.deepcopy(self.data)
+            closed = data['closed_files']
+            ci = C.decoded(closed['.mlfci'], 3, 'CrateInterfaceFields')
+            fields = list(C.fields(ci, 242, 14))
+            rows = list(reversed(C.items(fields[9])))
+            fields[9] = L(rows[:1] + rows if duplicate else rows)
+            changed = N(242, *fields)
+            family, _, units = C.fields(C.decoded(closed['.mlfco'], 4, 'CrateObjectFields'), 243, 3)
+            closed['.mlfci'] = C.tree_document([changed], 3)
+            closed['.mlfco'] = C.tree_document([N(243, family, changed, units)], 4)
+            package = list(fixture_package(data['open_files']['.mlfco']))
+            package[2] = S(C.pack([C.interface_association(changed)]))
+            if stale:
+                refs = list(C.items(package[3]))
+                refs[0] = N(2, C.fields(refs[0], 2, 2)[0], S('0' * 64))
+                package[3] = L(refs)
+            data['open_files'] = refresh(package, changed)
+            data['audited_open_files'] = dict(data['open_files'])
+            return data
+
+        compare_current(**self.data)
+        self.rejects(reorder(duplicate=True), 'duplicate binding ownership: unused')
+        self.rejects(reorder(stale=True), 'binding reference hash mismatch')
+        unaudited = reorder()
+        unaudited['audited_open_files'] = self.data['audited_open_files']
+        self.rejects(unaudited, 'native audited rebuild differs')
+        self.rejects(reorder(), 'ordered crate binding inventory')
+
     def test_binding_reference_hash(self):
         def change(root):
             refs=list(C.items(root[3]));k,_=C.fields(refs[0],2,2);refs[0]=N(2,k,S('0'*64));root[3]=L(refs)

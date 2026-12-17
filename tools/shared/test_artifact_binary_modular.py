@@ -268,6 +268,43 @@ class ModularControls(unittest.TestCase):
         self.assertEqual(O.dependency_association(iface(exported)), expected)
         self.assertNotEqual(O.interface_association(complete), expected)
 
+    def test_flattened_binding_order_is_not_the_canonical_owner_order(self):
+        import artifact_binary_open as O
+        n, text, seq = O.node, O.string, O.sequence
+        ty = n(44, text('Int'), seq([]))
+        frontend = n(220, seq([]), seq([]), seq([]), seq([]), seq([]), seq([]))
+        names = {key: n(31, ('int', i), text(key)) for i, key in enumerate(('z', 'a'), 1)}
+
+        def fragment(keys):
+            body = n(82, text('()'), seq([]))
+            for key in reversed(keys):
+                body = n(75, names[key], n(77, ('int', 41)), body)
+            # Canonical syntax only, not an authenticated native stamp.
+            return n(401, text(O.compact_group_owner('fixture', keys)), text('0-1'),
+                     seq([]), seq([]), body, seq(names[key] for key in keys), seq([]))
+
+        def pair(schema, groups, order, stale=False):
+            rows = seq(n(2, text(key), ty) for key in order)
+            iface = n(242, text('fixture'), seq([]), seq([text('Main')]), seq([]), seq([]),
+                      seq([]), seq([]), seq([]), seq([]), rows, text('z'), text(''), seq([]), frontend)
+            refs = seq(n(2, text(key), text('0' * 64 if stale else O.fingerprint(ty)))
+                       for key in sorted(names))
+            opened = [text(O.OPEN_FORMATS[schema]), text(O.compatibility_identity()),
+                      text(O.pack([O.interface_association(iface)])), refs, seq([]),
+                      seq(fragment(group) for group in groups)]
+            return O.repinned((O.tree_document([iface], 3), b''), O.open_bytes(schema, opened))
+
+        for schema in (8, 9, 10, 11):
+            for groups in (('z', 'a'), ('za',)):
+                with self.subTest(schema=schema, groups=groups):
+                    O.inspect_pair(pair(schema, groups, 'za'), [])
+                    with self.assertRaisesRegex(O.OpenPairError, 'duplicate binding ownership: a'):
+                        O.inspect_pair(pair(schema, groups, 'aaz'), [])
+                    with self.assertRaisesRegex(O.OpenPairError, 'binding reference hash'):
+                        O.inspect_pair(pair(schema, groups, 'az', stale=True), [])
+                    with self.assertRaisesRegex(O.OpenPairError, 'ordered crate binding inventory'):
+                        O.inspect_pair(pair(schema, groups, 'az'), [])
+
     def test_stamp_syntax_and_semantic_mutations_remain_distinct(self):
         import artifact_binary_open as O
         for value in ('0-0', '0-1', '2147483646-2147483628'):

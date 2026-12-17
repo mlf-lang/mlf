@@ -660,6 +660,8 @@ def compare_semantics(ci, units, old_linked, open_files, dependency_interfaces,
     if entry_selection:
         old_linked, selection = select_original_linked(old_linked, fragments, text(of[10]))
     linked = linked_equal(old_linked, new_linked)
+    # Dict equality ignores order. Keep all existing diagnostics first.
+    require(tuple(ownership) == tuple(expected), 'ordered crate binding inventory')
     return {'comparison': 'frozen-semantic-to-' + str(open_schema), 'open_wire_schema': open_schema,
             'audit_scope': 'exact current schema-8 pair', 'groups': group_reports,
             'fragment_count': len(groups), 'group_count': len(groups), 'binding_reference_count': len(br),
