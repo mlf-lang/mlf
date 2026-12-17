@@ -5,8 +5,11 @@ import json
 import os
 from pathlib import Path
 import resource
+import select
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 
@@ -197,6 +200,93 @@ def worker_command(toolset, group, worker_dir, cache_dir):
             "--build-dir", worker_dir, "--cache-dir", cache_dir]
 
 
+def _milliseconds(since):
+    return round((time.monotonic() - since) * 1000, 3)
+
+
+def _watch_exits(launched, started):
+    """Best-effort Linux pidfd readiness, never a second waiter for the child."""
+    owners = {}
+    seen = {}
+
+    def close_fds():
+        for fd in tuple(owners):
+            if owners.pop(fd, None) is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def listen():
+        try:
+            remaining = len(owners)
+            while remaining:
+                stopping = stop.is_set()
+                events = poller.poll(0 if stopping else 50)
+                if events:
+                    elapsed = _milliseconds(started)
+                for fd, mask in events:
+                    poller.unregister(fd)
+                    remaining -= 1
+                    if mask & (select.POLLERR | select.POLLNVAL):
+                        continue
+                    if mask & select.POLLHUP:
+                        seen[owners[fd]] = ("reaped", elapsed)
+                    elif mask & select.POLLIN:
+                        seen[owners[fd]] = ("readable", elapsed)
+                if stopping:
+                    return
+        except (OSError, RuntimeError, ValueError, KeyError):
+            pass  # Leave missing observations unknown, never substitute the ordered wait.
+        finally:
+            close_fds()
+
+    def finish():
+        try:
+            stop.set()
+            listener.join(timeout=0.1)
+            return {} if listener.is_alive() else seen
+        except (OSError, RuntimeError):
+            return {}
+
+    active = False
+    try:
+        # All workers already exist and none has been reaped. Do not race PID
+        # reuse by opening descriptors in the background, or fork with a listener.
+        poller = select.poll()
+        stop = threading.Event()
+        for index, *_, proc in launched:
+            fd = os.pidfd_open(proc.pid)
+            owners[fd] = index
+            poller.register(fd, select.POLLIN)
+        listener = threading.Thread(target=listen, daemon=True)
+        listener.start()
+        active = True
+        return finish
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        return None
+    finally:
+        if not active:
+            close_fds()
+
+
+def _report_exits(build_dir, launched, waits, observed, setup_ms, join_ms):
+    rows = []
+    for index, group, *_ in launched:
+        event, elapsed = observed.get(index, (None, None))
+        code, waited = waits[index]
+        rows.append({"worker": index, "families": [family["id"] for family in group],
+                     "exit_code": code, "wait_return_ms": waited,
+                     "event": event, "observed_ms": elapsed})
+    report = {"schema": "backend-worker-exits-v1", "clock": "monotonic-ms-since-shard-launch",
+              "setup_ms": setup_ms, "join_ms": join_ms, "workers": rows}
+    # Outside the selected/backends journals. Never overwrite a prior invocation.
+    payload = json.dumps(report, indent=2) + "\n"
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=build_dir,
+                                     prefix="backend-exits-", suffix=".json", delete=False) as stream:
+        stream.write(payload)
+
+
 def execute_shard(selected, toolset, build_dir, cache_dir, total_cases, jobs):
     groups = partition_workers(selected, jobs)
     expected = case_inventory(selected)
@@ -208,6 +298,8 @@ def execute_shard(selected, toolset, build_dir, cache_dir, total_cases, jobs):
 
     build_dir.mkdir(parents=True, exist_ok=True)
     launched = []
+    observer = None
+    waits = {}
     started = time.monotonic()
     try:
         for index, group in enumerate(groups, 1):
@@ -222,9 +314,13 @@ def execute_shard(selected, toolset, build_dir, cache_dir, total_cases, jobs):
                 raise
             launched.append((index, group, worker_dir, log_path, cmd, stream, proc))
 
+        setup_start = time.monotonic()
+        observer = _watch_exits(launched, started)
+        setup_ms = _milliseconds(setup_start)
         failures = []
         for index, group, worker_dir, log_path, cmd, stream, proc in launched:
             code = proc.wait()
+            waits[index] = (code, _milliseconds(started))
             stream.close()
             family_ids = ", ".join(family["id"].removeprefix("backends/") for family in group)
             print(f"Worker {index}/{len(groups)} exited {code} ({family_ids})", flush=True)
@@ -241,6 +337,15 @@ def execute_shard(selected, toolset, build_dir, cache_dir, total_cases, jobs):
                     proc.wait()
             if not stream.closed:
                 stream.close()
+
+        join_start = time.monotonic()
+        observed = observer() if observer is not None else {}
+        join_ms = _milliseconds(join_start)
+
+    try:
+        _report_exits(build_dir, launched, waits, observed, setup_ms, join_ms)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        pass  # This sidecar is diagnostic, never test evidence.
 
     if failures:
         for index, code, log_path, _ in failures:

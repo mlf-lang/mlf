@@ -183,3 +183,35 @@ installed controls' 112 commands, 41 cases
 and one separate provider-integrity test were available for this installation.
 The controls reported 40.95 seconds of command time, with 18 expected nonzero
 exits. The remaining elapsed time cannot be called redundant compilation.
+
+## Observe worker exits without changing waits
+
+For a parallel [`backend_shard.py`](../../testing/backend_shard.py) invocation,
+use the diagnostics artifact for
+the **same job and attempt**. Look under the shard build root for
+`backend-exits-*.json` (`backend-worker-exits-v1`). Check the complete worker
+list and its ordered family IDs against the pinned catalog/partition and
+retain the job's runner, checkout, suite and producer identities. Exclude
+missing, malformed or ambiguous reports. No report is read by verification;
+even an exit code of zero says nothing about case/coordinate coverage. There
+is no listener for the direct one-worker path.
+
+The monotonic origin is immediately before the launch loop, not per worker.
+`wait_return_ms` is sampled after each original launch-order wait.
+`observed_ms` is an **upper bound**, sampled when a separate thread sees a
+Linux pidfd ready. Registration runs synchronously after all launches and
+before any wait. The listener never waits for or reaps a child. A
+`readable` event indicates exit, while
+`reaped` (hangup, including hangup plus readability) may be seen **after**
+the wait returned. A ready batch shares one timestamp. Null means unknown,
+including unavailable descriptors, observer errors or an unfinished listener.
+Never fill it from the log or wait, order tied observations, or infer an
+exact exit time. The 50 ms idle poll timeout is not a bound on scheduling
+delay. `setup_ms` and `join_ms` report foreground setup and teardown (join
+timeout 100 ms), not all overhead: thread CPU, timestamping and sidecar I/O
+are not subtracted from job time.
+
+These observations can identify a worker to [measure in isolation](../../../docs/ci-backend-timing.md). They are
+neither single-family timings nor proof of a gate or runner-time reduction.
+Keep the case journals, paired observations, failure logs and gate as the
+source of truth.

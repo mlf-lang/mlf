@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the hosted partition and its per-case backend evidence."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import time
 import unittest
 from unittest import mock
 
+import backend_shard
 from backend_shard import (
     CAMPAIGN_SECONDS,
     FAMILY_SECONDS,
@@ -411,6 +413,126 @@ class HostedBackendTests(unittest.TestCase):
             (root / "backends-shard-3" / "compact-gc.log").write_text("tampered\n")
             res = subprocess.run(["bash", script, str(root), cat_path], capture_output=True, text=True)
             self.assertNotEqual(res.returncode, 0)
+
+
+class WorkerExitTimingTests(unittest.TestCase):
+    def observe(self, descriptors, events, *, start_error=None, alive=False):
+        children = [(i, mock.Mock(pid=200 + i)) for i in range(1, 4)]
+        system = mock.Mock()
+        system.pidfd_open.side_effect = descriptors
+        poller = mock.Mock()
+        poller.poll.side_effect = events
+        readiness = mock.Mock(POLLIN=1, POLLHUP=2, POLLERR=4, POLLNVAL=8)
+        readiness.poll.return_value = poller
+        thread = mock.Mock()
+        thread.is_alive.return_value = alive
+
+        def inline(*, target, daemon):
+            self.assertTrue(daemon)
+            if alive:
+                thread.run_later = target
+            else:
+                thread.start.side_effect = start_error or target
+            return thread
+
+        with (mock.patch.object(backend_shard, "os", system),
+              mock.patch.object(backend_shard, "select", readiness),
+              mock.patch.object(backend_shard.threading, "Thread", inline),
+              mock.patch.object(backend_shard.time, "monotonic", side_effect=[3.125, 3.75])):
+            finish = backend_shard._watch_exits(children, 3.0)
+            result = finish() if finish is not None else None
+            if alive:
+                thread.join.assert_called_once_with(timeout=0.1)
+                system.close.assert_not_called()
+                thread.run_later()
+                self.assertEqual(result, {})  # Late events cannot mutate the returned snapshot.
+        for _, proc in children:
+            proc.wait.assert_not_called()
+            proc.poll.assert_not_called()
+        closed = [call.args[0] for call in system.close.call_args_list]
+        self.assertCountEqual(closed, [fd for fd in descriptors if type(fd) is int])
+        return result
+
+    def test_ready_batch_before_first_worker_and_hangup_after_reaping(self):
+        ready = [[(12, 1), (13, 3)], [(11, 1)]]
+        self.assertEqual(self.observe([11, 12, 13], ready), {
+            1: ("readable", 750.0), 2: ("readable", 125.0), 3: ("reaped", 125.0)})
+        self.assertEqual(self.observe([11, 12, 13], ready, alive=True), {})
+
+    def test_unavailable_partial_and_broken_observer(self):
+        self.assertIsNone(self.observe([AttributeError()], []))
+        self.assertIsNone(self.observe([11, PermissionError()], []))
+        self.assertIsNone(self.observe([11, 12, 13], [], start_error=RuntimeError()))
+        self.assertEqual(self.observe([11, 12, 13], [[(11, 5), (12, 8)], OSError()]), {})
+        self.assertEqual(self.observe([11, 12, 13], [[(13, 1)], OSError()]),
+                         {3: ("readable", 125.0)})
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.families = [{"id": "backends/" + name, "evidence": {
+            "fixtures": 0, "rows": 0, "labels": [], "row_counts": []}}
+            for name in list(FAMILY_SECONDS)[:3]]
+
+    def run_workers(self, children, observer):
+        with (mock.patch.object(subprocess, "Popen", side_effect=children) as launch,
+              mock.patch.object(backend_shard, "_watch_exits", return_value=observer),
+              mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+              mock.patch("sys.stderr", new_callable=io.StringIO) as err):
+            try:
+                execute_shard(self.families, self.root, self.root, self.root, 541, jobs=3)
+            finally:
+                self.assertEqual(launch.call_count, 3)
+                self.assertTrue(all(call.kwargs["stdout"].closed for call in launch.call_args_list))
+                self.output, self.errors = out.getvalue(), err.getvalue()
+
+    def test_ordered_wait_and_failures_independent_of_observation(self):
+        children = [mock.Mock() for _ in range(3)]
+        order = []
+        for i, (proc, code) in enumerate(zip(children, [7, 2, 0]), 1):
+            proc.poll.return_value = code
+            proc.wait.side_effect = lambda i=i, code=code: order.append(i) or code
+        with self.assertRaises(subprocess.CalledProcessError) as failed:
+            self.run_workers(children, lambda: {2: ("readable", 1), 1: ("reaped", 2)})
+        self.assertEqual((order, failed.exception.returncode), ([1, 2, 3], 7))
+        self.assertLess(self.output.index("Worker 1/3"), self.output.index("Worker 2/3"))
+        self.assertLess(self.errors.index("Worker 1 failed"), self.errors.index("Worker 2 failed"))
+        report, = self.root.glob("backend-exits-*.json")
+        rows = json.loads(report.read_text())["workers"]
+        self.assertEqual([r["exit_code"] for r in rows], [7, 2, 0])
+        self.assertEqual([r["observed_ms"] for r in rows], [2, 1, None])
+        self.assertTrue(all(r["wait_return_ms"] >= 0 for r in rows))
+        self.assertIsNone(rows[2]["event"])
+
+        with (mock.patch.object(tempfile, "NamedTemporaryFile", side_effect=PermissionError()),
+              self.assertRaises(subprocess.CalledProcessError) as failed):
+            self.run_workers(children, None)
+        self.assertEqual(failed.exception.returncode, 7)
+        self.assertEqual(order[3:], [1, 2, 3])
+
+    def test_observation_cannot_certify_case_coverage(self):
+        children = [mock.Mock() for _ in range(3)]
+        for proc in children:
+            proc.wait.return_value = proc.poll.return_value = 0
+        with (mock.patch.object(backend_shard, "verify_execution", side_effect=ValueError("bad case")),
+              self.assertRaisesRegex(ValueError, "bad case")):
+            self.run_workers(children, lambda: {i: ("readable", i) for i in range(1, 4)})
+
+    def test_parent_interruption_keeps_termination_and_kill_fallback(self):
+        children = [mock.Mock() for _ in range(3)]
+        pending = children[0]
+        pending.poll.return_value = None
+        pending.wait.side_effect = [KeyboardInterrupt(), subprocess.TimeoutExpired("child", 15), -9]
+        for proc in children[1:]:
+            proc.poll.return_value = 0
+        stop = mock.Mock(return_value={})
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_workers(children, stop)
+        pending.terminate.assert_called_once_with()
+        pending.kill.assert_called_once_with()
+        self.assertEqual(pending.wait.call_args_list, [mock.call(), mock.call(timeout=15), mock.call()])
+        self.assertFalse(any(self.root.glob("backend-exits-*.json")))
+        stop.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()
