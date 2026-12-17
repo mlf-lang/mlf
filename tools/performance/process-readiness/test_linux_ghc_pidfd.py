@@ -50,6 +50,7 @@ class LinuxGhcPidfdTests(unittest.TestCase):
         self.assertIsNotNone(cc, 'host C compiler required')
         env = dict(os.environ, LC_ALL='C')
         env.pop('MLF_BUILD_SCOPE', None)
+        env.pop('MLF_TEST_PIDFD_FD_FAILURE', None)
         with tempfile.TemporaryDirectory(prefix='mlf-linux-ghc-pidfd-') as tmp:
             work = Path(tmp).resolve()
             env['TMPDIR'] = str(work)
@@ -72,7 +73,7 @@ class LinuxGhcPidfdTests(unittest.TestCase):
                  '-o', host], work, env, 30)
             run([*cflags, '-c', RUNTIME / 'mlf_process_supervisor.c', '-o', supervisor],
                 work, env, 30)
-            run([*cflags, '-c', FIXTURES / 'EligibilityHooks.c', '-o', hooks], work, env, 30)
+            run([*cflags, '-c', FIXTURES / 'EligibilityStrict.c', '-o', hooks], work, env, 30)
             fixture = work / 'eligibility'
             packages = [flag for name in ('base', 'array', 'bytestring', 'text',
                                           'containers', 'directory')
@@ -86,6 +87,15 @@ class LinuxGhcPidfdTests(unittest.TestCase):
                  '-tmpdir', work, '-rtsopts=ignoreAll', FIXTURES / 'Eligibility.hs',
                  host, supervisor, hooks, '-o', fixture], work, env, 90)
             observed = run([fixture], work, env, 15)
+            failed = {}
+            for mode, operation in (('getfd', 'F_GETFD'), ('close', 'close')):
+                negative = subprocess.run(
+                    [fixture], cwd=work, env=dict(env, MLF_TEST_PIDFD_FD_FAILURE=mode),
+                    capture_output=True, timeout=15)
+                self.assertEqual(negative.returncode, 73, (negative.stdout, negative.stderr))
+                self.assertEqual(negative.stdout, b'')
+                self.assertEqual(negative.stderr, f'pidfd eligibility: {operation} failed\n'.encode())
+                failed[mode] = negative.returncode
         self.assertEqual(observed.stderr, b'')
         match = ELIGIBILITY.fullmatch(observed.stdout)
         self.assertIsNotNone(match, observed.stdout)
@@ -96,7 +106,8 @@ class LinuxGhcPidfdTests(unittest.TestCase):
         self.assertGreater(polls, 0)
         print(json.dumps({'case': self._testMethodName, 'fd_before': before, 'fd_after': after,
                           'attempts': attempts, 'opened': opened, 'closed': closed,
-                          'polls': polls, 'cloexec': cloexec, 'eligible': eligible},
+                          'polls': polls, 'cloexec': cloexec, 'eligible': eligible,
+                          'expected_failure_exit': failed},
                          sort_keys=True), flush=True)
 
     def test_02_producer_emlf_syscall_abi(self):

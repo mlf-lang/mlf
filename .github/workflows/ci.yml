@@ -168,7 +168,8 @@ jobs:
             and [.expected_ids[] | split(".") | last] == [$rows[].case]
             and ($rows[0] | .attempts == 33 and .opened == 33 and .closed == 33
                  and .cloexec == 33 and .eligible == 1 and .polls > 0
-                 and .fd_before > 0 and .fd_before == .fd_after)
+                 and .fd_before > 0 and .fd_before == .fd_after
+                 and .expected_failure_exit == {"getfd":73,"close":73})
             and ($rows[1] | .pidfd_open_dynamic_symbol == false
                  and .syscall_import == "syscall@GLIBC_2.2.5"
                  and (.emlf_sha256 | test("^[a-f0-9]{64}$"))
