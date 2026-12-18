@@ -415,7 +415,7 @@ abiV9Parity = H.withScratch (\directory -> do
  requirePart "constant { i64, ptr, ptr, i64 } { i64 "
  requirePart "constant { i64, [4 x ptr] } { i64 "
  requirePart "{ i32 14, i32 0,"
- requirePart "@mlf.closure.capture.5("
+ requirePart "@mlf.closure.capture.6("
  requirePart "@mlf.closure.inline("
  requirePart "@mlf.closure.multi.inline("
  requirePart "@mlf.thunk.inline("
