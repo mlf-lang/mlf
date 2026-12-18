@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 from default_stdlib import configuration
-from test_direct import CommandRunner, authenticate_build, compile_runtime, sha
+from test_direct import CommandRunner, authenticate_build, compile_runtime, sha, verify_file
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = ROOT / 'tests/shared-host/QueryJsonProbe.hs'
@@ -68,6 +68,21 @@ def main():
         native = configuration(args.clang)
         record['producer_sha256'] = sha(receipt)
         record['native_configuration'] = native
+        object_inputs = producer.get('object_inputs') or {}
+        if not isinstance(object_inputs, dict) or not object_inputs:
+            raise ValueError('producer omitted object/interface inventory')
+        producer_objects = []
+        for name, digest in object_inputs.items():
+            raw_path = build / name
+            path = raw_path.resolve(strict=True)
+            if path != raw_path or not path.is_relative_to(build):
+                raise ValueError('producer object/interface escaped build directory: ' + name)
+            verify_file({'path': str(path), 'sha256': digest})
+            record['inputs'][str(path)] = digest
+            if path.suffix == '.o' and path.name != 'Main.o':
+                producer_objects.append(path)
+        if not producer_objects:
+            raise ValueError('producer has no authenticated linkable objects')
         sources = [HOST, TEMPLATE, SOURCE, Path(__file__).resolve(), receipt,
                    ROOT / 'tools/shared/test_direct.py', ROOT / 'tools/shared/default_stdlib.py',
                    ROOT / 'host/ghc/cbits/host.c',
@@ -76,7 +91,7 @@ def main():
                    Path(sys.executable).resolve(), Path(producer['ghc']['path']),
                    Path(producer['cc']['path']), Path(native['clang'])]
         sources += [Path(x) for x in native['link_args'] if Path(x).is_absolute()]
-        record['inputs'] = {str(p): sha(p) for p in sources}
+        record['inputs'].update({str(p): sha(p) for p in sources})
         flags = ['-XHaskell2010', '-fpedantic-bottoms', '-fno-state-hack',
                  '-Wno-star-is-type', '-Wno-deprecations', '-Wno-overlapping-patterns',
                  '-Werror=incomplete-patterns', '-Werror=incomplete-uni-patterns',
@@ -92,15 +107,28 @@ def main():
             artifact(target)
         expected = (b'PASS JSON: 4705 strings at four suffix positions; 1112064 Unicode scalars; '
                     b'4 demand controls; independent literal report\n')
+        producer_optimization = producer['optimization']
+        ghc_jobs = producer.get('ghc_jobs', 1)
+        if type(ghc_jobs) is not int or ghc_jobs not in (1, 2, 4):
+            ghc_jobs = 1
         for optimization in ['0', '2']:
             directory = output / ('host-O' + optimization)
             directory.mkdir()
-            roots = [ROOT / name for name in ['host/ghc', 'bootstrap', 'package', 'testing', 'tests', 'tests/shared']]
-            roots += sorted((ROOT / 'libraries').iterdir())
-            runner.run('build-host-O' + optimization, [producer['ghc']['path'], '--make', '-j1',
-                       '-O' + optimization, *flags, '-i', *['-i' + str(p) for p in roots if p.is_dir()],
-                       '-odir', directory, '-hidir', directory, '-rtsopts=ignoreAll', HOST,
-                       output / 'host.o', output / 'supervisor.o', '-o', directory / 'probe'], timeout=360)
+            if optimization == producer_optimization:
+                runner.run('compile-host-O' + optimization, [producer['ghc']['path'], '-c',
+                           '-O' + optimization, *flags, '-i', '-i' + str(build / 'objects'),
+                           HOST, '-o', directory / 'Main.o', '-ohi', directory / 'Main.hi'], timeout=180)
+                runner.run('build-host-O' + optimization, [producer['ghc']['path'],
+                           '-O' + optimization, *flags, '-rtsopts=ignoreAll',
+                           directory / 'Main.o', *sorted(producer_objects),
+                           output / 'host.o', output / 'supervisor.o', '-o', directory / 'probe'], timeout=180)
+            else:
+                roots = [ROOT / name for name in ['host/ghc', 'bootstrap', 'package', 'testing', 'tests', 'tests/shared']]
+                roots += sorted((ROOT / 'libraries').iterdir())
+                runner.run('build-host-O' + optimization, [producer['ghc']['path'], '--make', f'-j{ghc_jobs}',
+                           '-O' + optimization, *flags, '-i', *['-i' + str(p) for p in roots if p.is_dir()],
+                           '-odir', directory, '-hidir', directory, '-rtsopts=ignoreAll', HOST,
+                           output / 'host.o', output / 'supervisor.o', '-o', directory / 'probe'], timeout=360)
             artifact(directory / 'probe')
             runner.run('host-O' + optimization, [directory / 'probe'], expected=expected, timeout=180)
         text = SOURCE.read_text()
