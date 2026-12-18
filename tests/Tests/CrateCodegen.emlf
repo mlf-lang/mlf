@@ -493,7 +493,7 @@ corruptStoredObject prefix iface = do
   written <- Storage.writeRawAtomic corrupt bytes
   _ <- H.right written
   rejected <- Artifact.readObject corrupt iface
-  expectOpenFailure (corrupt ++ ": invalid binary UTF-8 leading byte") rejected
+  expectOpenFailure (corrupt ++ ": binary magic mismatch") rejected
 
 pooledPacket :: Artifact.CrateInterface -> String -> (,) Artifact.CrateInterface String
 pooledPacket iface payload =
