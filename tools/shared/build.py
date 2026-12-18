@@ -798,6 +798,64 @@ def package_records(dump):
     return sorted(dump.rstrip(b'\n').split(b'\n---\n'))
 
 
+PREPARED_REGISTRIES = frozenset({'MLF.PreparedLibraryData', 'MLF.PreparedNativeData'})
+
+
+def _normalized_root_inventory(inventory, root):
+    if not isinstance(inventory, dict):
+        return None
+    normalized = {}
+    for relative, item in inventory.items():
+        if not isinstance(item, dict) or 'path' not in item or 'sha256' not in item:
+            return None
+        if Path(item['path']).resolve() != (root / relative).resolve():
+            return None
+        normalized[relative] = item['sha256']
+    return normalized
+
+
+def _normalized_cross_root_flags(flags, root, obj_dir=None):
+    if not isinstance(flags, list):
+        return None
+    expected_obj = obj_dir.resolve() if obj_dir is not None else None
+    seen_obj = {}
+    normalized = []
+    index = 0
+    while index < len(flags):
+        token = flags[index]
+        if token in ('-odir', '-hidir'):
+            if index + 1 >= len(flags) or token in seen_obj:
+                return None
+            actual = Path(flags[index + 1]).resolve()
+            if expected_obj is not None and actual != expected_obj:
+                return None
+            seen_obj[token] = actual
+            normalized.extend([token, '<OBJECTS>'])
+            index += 2
+            continue
+        if token.startswith('-i') and len(token) > 2:
+            include_path = Path(token[2:]).resolve()
+            if not include_path.is_relative_to(root):
+                return None
+            normalized.append('-i<ROOT>/' + include_path.relative_to(root).as_posix())
+            index += 1
+            continue
+        normalized.append(token)
+        index += 1
+    if set(seen_obj) != {'-odir', '-hidir'} or seen_obj['-odir'] != seen_obj['-hidir']:
+        return None
+    return normalized
+
+
+def _driver_root(driver):
+    if not isinstance(driver, dict) or 'path' not in driver or 'sha256' not in driver:
+        return None
+    path = Path(driver['path']).resolve()
+    if len(path.parts) < 4 or path.parts[-3:] != ('tools', 'shared', 'build.py'):
+        return None
+    return path.parents[2]
+
+
 def restore_module_objects(cache, receipt, sources, output):
     """Import only byte-verified module pairs from a trusted producer snapshot.
 
@@ -812,25 +870,65 @@ def restore_module_objects(cache, receipt, sources, output):
         raise ValueError('incomplete cached producer')
     if previous.get('ghc_jobs', 1) != receipt.get('ghc_jobs', 1):
         return {'status': 'miss', 'reason': 'changed ghc_jobs'}
-    compatible = ('producer_host', 'optimization', 'flags', 'ghc', 'cc', 'toolchain', 'ghc_settings',
-                  'ghc_info_sha256', 'package_database_sha256', 'installed_dependencies', 'build_driver',
-                  'configuration_inputs', 'prepared_verification', 'primitive_abi')
+    curr_prepared = receipt.get('prepared_verification')
+    prev_prepared = previous.get('prepared_verification')
+    cross_root_prepared = (
+        isinstance(curr_prepared, dict) and curr_prepared.get('kind') == 'prepared'
+        and isinstance(prev_prepared, dict) and prev_prepared.get('kind') == 'empty'
+    )
+    if cross_root_prepared:
+        prev_root = _driver_root(previous.get('build_driver'))
+        curr_root = _driver_root(receipt.get('build_driver'))
+        if (prev_root is None or curr_root is None or curr_root != ROOT
+                or previous['build_driver']['sha256'] != receipt['build_driver']['sha256']):
+            return {'status': 'miss', 'reason': 'changed build_driver'}
+        compatible = ('producer_host', 'optimization', 'ghc', 'cc', 'toolchain', 'ghc_settings',
+                      'ghc_info_sha256', 'package_database_sha256', 'installed_dependencies',
+                      'primitive_abi', 'source_syntax', 'builtin_interface', 'frontend_semantics',
+                      'manifest_sha256')
+    else:
+        prev_root = curr_root = None
+        compatible = ('producer_host', 'optimization', 'flags', 'ghc', 'cc', 'toolchain', 'ghc_settings',
+                      'ghc_info_sha256', 'package_database_sha256', 'installed_dependencies', 'build_driver',
+                      'configuration_inputs', 'prepared_verification', 'primitive_abi')
     for field in compatible:
-        if field == 'package_database_sha256' and previous[field] != receipt[field]:
+        if field == 'package_database_sha256' and previous.get(field) != receipt.get(field):
             # ghc-pkg can enumerate identical package records in a different
             # order after two independent installations of the pinned bindist.
             old_dump, current_dump = cache / 'packages.txt', output / 'packages.txt'
-            if (sha(old_dump) == previous[field] and sha(current_dump) == receipt[field]
+            if (old_dump.is_file() and current_dump.is_file()
+                    and sha(old_dump) == previous.get(field) and sha(current_dump) == receipt.get(field)
                     and package_records(old_dump.read_bytes()) == package_records(current_dump.read_bytes())):
                 continue
-        if previous[field] != receipt[field]:
+        if previous.get(field) != receipt.get(field):
             return {'status': 'miss', 'reason': 'changed ' + field}
+    if cross_root_prepared:
+        prev_flags = _normalized_cross_root_flags(previous.get('flags'), prev_root)
+        curr_flags = _normalized_cross_root_flags(receipt.get('flags'), curr_root, output / 'objects')
+        if prev_flags is None or prev_flags != curr_flags:
+            return {'status': 'miss', 'reason': 'changed flags'}
+        for field in ('configuration_inputs', 'host_inputs'):
+            prev_inv = _normalized_root_inventory(previous.get(field), prev_root)
+            curr_inv = _normalized_root_inventory(receipt.get(field), curr_root)
+            if prev_inv is None or prev_inv != curr_inv:
+                return {'status': 'miss', 'reason': 'changed ' + field}
     prior = {**previous['resolved_modules'], **previous['resolved_host_modules']}
-    if prior.keys() != sources.keys() or any(prior[n]['path'] != sources[n]['path'] for n in sources):
+    if prior.keys() != sources.keys():
+        return {'status': 'miss', 'reason': 'changed module inventory or source path'}
+    if cross_root_prepared:
+        for name in sources:
+            prev_path = Path(prior[name]['path']).resolve()
+            curr_path = Path(sources[name]['path']).resolve()
+            if (not prev_path.is_relative_to(prev_root) or not curr_path.is_relative_to(curr_root)
+                    or prev_path.relative_to(prev_root) != curr_path.relative_to(curr_root)):
+                return {'status': 'miss', 'reason': 'changed module inventory or source path'}
+    elif any(prior[n]['path'] != sources[n]['path'] for n in sources):
         return {'status': 'miss', 'reason': 'changed module inventory or source path'}
     copies = []
     reused = []
     for name, item in sources.items():
+        if cross_root_prepared and name in PREPARED_REGISTRIES:
+            continue
         if prior[name]['sha256'] != item['sha256']:
             continue
         reused.append(name)
@@ -893,13 +991,13 @@ def main():
     parser.add_argument('--optimization', choices=['0', '2'], default=None)
     parser.add_argument('--build-dir', type=Path, default=ROOT / '.mlf-build/shared-ghc')
     parser.add_argument('--typecheck-only', action='store_true')
-    parser.add_argument('--object-cache', type=Path, help='trusted prior GHC snapshot for a fresh bootstrap output')
+    parser.add_argument('--object-cache', type=Path, help='trusted prior GHC snapshot for a fresh incremental output')
     parser.add_argument('--bootstrap-only', action='store_true', help='low-level shared producer without recursive standard-library installation')
     parser.add_argument('--native-config', type=Path, help='explicit fixed native toolchain configuration')
     parser.add_argument('--clang', default='clang', help='Clang used by default fixed native installation')
     options = parser.parse_args()
-    if options.object_cache and (not options.bootstrap_only or options.typecheck_only):
-        parser.error('--object-cache requires --bootstrap-only')
+    if options.object_cache and options.typecheck_only:
+        parser.error('--object-cache cannot be combined with --typecheck-only')
     if options.optimization is None:
         options.optimization = '0' if options.bootstrap_only or options.typecheck_only else '2'
     if not options.bootstrap_only and not options.typecheck_only:

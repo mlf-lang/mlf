@@ -49,6 +49,9 @@ def build(root, options):
         '--ghc', options.ghc, '--ghc-jobs', str(options.ghc_jobs), '--cc', options.cc,
         '--compiler-optimization', options.optimization,
         '--compiler-at-root', '--output', str(output)]
+    object_cache = getattr(options, 'object_cache', None)
+    if object_cache is not None:
+        command += ['--object-cache', str(object_cache.resolve(strict=True))]
     if options.native_config:
         subprocess.run(command + ['--native-config', str(options.native_config.resolve(strict=True))], check=True, cwd=root)
     else:

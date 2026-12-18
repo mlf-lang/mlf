@@ -37,6 +37,23 @@ class Defaults(unittest.TestCase):
         self.assertEqual(argv[argv.index('--ghc-jobs')+1],'4')
         self.assertEqual(argv[argv.index('--lexical-root')+1],str(self.options.build_dir/'sources/libraries/mlf-foundation'))
         self.assertEqual(argv[argv.index('--output')+1],str(self.options.build_dir))
+        self.assertNotIn('--object-cache',argv)
+
+    def test_object_cache_forwarded_to_prepared_build_and_rejected_with_typecheck(self):
+        cache = self.root / 'shared-ghc'
+        cache.mkdir()
+        self.options.object_cache = cache
+        with patch.object(D.subprocess,'run') as run:
+            D.build(self.root,self.options)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index('--object-cache')+1],str(cache.resolve()))
+        source=(HERE/'build.py').read_text()
+        module=types.ModuleType('builder');module.__file__=str(HERE/'build.py')
+        exec(compile(source,str(HERE/'build.py'),'exec'),module.__dict__)
+        with patch('sys.argv',['build.py','--typecheck-only','--object-cache',str(cache),'--build-dir',str(self.root/'tc')]):
+            with self.assertRaises(SystemExit) as ctx:
+                module.main()
+            self.assertEqual(ctx.exception.code,2)
 
     def test_existing_install_not_overwritten(self):
         self.options.build_dir.mkdir()

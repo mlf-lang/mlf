@@ -674,7 +674,7 @@ jobs:
         if: matrix.optimizer_shard == 'stdlib'
         run: |
           set -euo pipefail
-          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/shared/build.py --optimization 2 --ghc-jobs 4 --build-dir .mlf-build/stdlib-default
+          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/shared/build.py --optimization 2 --ghc-jobs 4 --build-dir .mlf-build/stdlib-default --object-cache .mlf-build/shared-ghc
       - name: Check the installed standard library
         if: matrix.optimizer_shard == 'stdlib'
         run: |
