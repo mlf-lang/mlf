@@ -15,6 +15,7 @@ def digest(path):
 
 
 def source_roots(workspace, modules):
+    workspace = Path(workspace).resolve(strict=True)
     roots = set()
     for item in modules:
         path = (workspace / item['relative']).resolve(strict=True)
@@ -49,11 +50,11 @@ def project(source, output, frozen, rows, paths):
     every selected source is checked again while copying. ``prepare`` retains
     its tracked-file and clean-revision checks for the standalone CLI.
     """
-    source = source.resolve(strict=True)
-    output = output.resolve()
+    source = Path(source).resolve(strict=True)
+    output = Path(output).resolve()
     if output.is_relative_to(source):
         raise ValueError('prepare the frozen package outside the source checkout')
-    manifests = {path: json.loads(path.read_bytes()) for path in paths}
+    manifests = {Path(path).resolve(strict=True): json.loads(Path(path).read_bytes()) for path in paths}
     ownership = {}
     for row in rows:
         package, version, kind = row['id'].split('/')
@@ -64,7 +65,7 @@ def project(source, output, frozen, rows, paths):
         ownership[row['id']] = matches[0]
     output.mkdir(parents=True, exist_ok=False)
     for item in frozen['modules']:
-        original = Path(item['source'])
+        original = Path(item['source']).resolve(strict=True)
         relative = original.relative_to(source)
         dest = output / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -78,7 +79,10 @@ def project(source, output, frozen, rows, paths):
         manifest = {k: data[k] for k in ('format', 'name', 'version', 'source-syntax') if k in data}
         deps = [manifests[ownership[key]]['name'] for key in row['dependencies']]
         manifest['dependencies'] = {name: data['dependencies'][name] for name in deps}
-        paths_by_module = {k: Path(v).relative_to(path.parent).as_posix() for k, v in row['modules'].items()}
+        paths_by_module = {
+            k: Path(v).resolve(strict=True).relative_to(path.parent).as_posix()
+            for k, v in row['modules'].items()
+        }
         if path == source / 'mlf-package.json':
             executable = dict(data['executables']['emlf'])
             main = paths_by_module.pop(frozen['entry'])

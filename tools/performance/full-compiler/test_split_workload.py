@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from split_run import report_evidence
-from split_workload import prepare, source_roots
+from split_workload import partition, prepare, project, source_roots
 
 
 class FrozenWorkload(unittest.TestCase):
@@ -62,6 +62,52 @@ class FrozenWorkload(unittest.TestCase):
             leaf.write_text('module Leaf where\nimport MLF.Primitive\n')
             with self.assertRaises(subprocess.CalledProcessError):
                 prepare(source, base / 'dirty', ref)
+
+    def test_partition_and_project_accept_symlinked_roots(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            real_source = base / 'real-source'
+            lib = real_source / 'lib'
+            lib.mkdir(parents=True)
+            entry = real_source / 'src/MLF/Entry/Emlf.hs'
+            entry.parent.mkdir(parents=True)
+            entry.write_text('module MLF.Entry.Emlf where\nimport qualified Leaf\n')
+            leaf = lib / 'Leaf.hs'
+            leaf.write_text('module Leaf where\nvalue = 42\n')
+            (lib / 'mlf-package.json').write_text(json.dumps(dict(
+                name='support', version='1', dependencies={},
+                library=dict(modules={'Leaf': 'Leaf.hs'}),
+            )))
+            (real_source / 'mlf-package.json').write_text(json.dumps(dict(
+                name='root', version='1', dependencies={'support': {'path': 'lib'}},
+                executables={'emlf': dict(main='src/MLF/Entry/Emlf.hs', modules={})},
+            )))
+            link_source = base / 'link-source'
+            link_source.symlink_to(real_source, target_is_directory=True)
+            link_entry = link_source / 'src/MLF/Entry/Emlf.hs'
+            link_leaf = link_source / 'lib/Leaf.hs'
+            workload = {
+                'baseline_ref': 'frozen', 'module_count': 2, 'entry': 'MLF.Entry.Emlf',
+                'source_bytes': entry.stat().st_size + leaf.stat().st_size,
+                'modules': [
+                    {'module': name, 'source': str(path),
+                     'relative': str(path.relative_to(link_source)),
+                     'bytes': path.stat().st_size,
+                     'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+                    for name, path in [('MLF.Entry.Emlf', link_entry), ('Leaf', link_leaf)]
+                ],
+            }
+            rows, manifests = partition(link_source, workload)
+            out = base / 'projection'
+            identity = project(link_source, out, workload, rows, [
+                link_source / 'mlf-package.json', link_source / 'lib/mlf-package.json',
+            ])
+            link_out = base / 'link-projection'
+            link_out.symlink_to(out, target_is_directory=True)
+            self.assertEqual(len(manifests), 2)
+            self.assertEqual(identity['module_count'], 2)
+            self.assertEqual(source_roots(link_out, identity['modules']),
+                             [str(out / 'lib'), str(out / 'src')])
 
 
 class PackageReport(unittest.TestCase):

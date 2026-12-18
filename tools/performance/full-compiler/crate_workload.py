@@ -5,11 +5,12 @@ from pathlib import Path
 
 def partition(source, workload, *, production_target=False):
     """Preserve package ownership and direct edges while selecting only the GHC import closure."""
+    source = Path(source).resolve(strict=True)
     manifests = {}
     libraries = {}
     root_manifest = source / 'mlf-package.json'
     owned = {}
-    target = {row['module']: Path(row['source']) for row in workload['modules']}
+    target = {row['module']: Path(row['source']).resolve(strict=True) for row in workload['modules']}
 
     def read(path):
         data = json.loads(path.read_text(encoding='utf-8'))
