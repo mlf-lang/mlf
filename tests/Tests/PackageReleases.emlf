@@ -471,7 +471,7 @@ releaseObjectIntegrity c savedGreeting originalManifest release = do
  J.write (bundle ++ "/release.json") forgedManifest
  forgedDigest <- fileDigest (bundle ++ "/release.json")
  setDependencies app ((:) (pair "greeting" (dependency "../published greeting" forgedDigest)) [])
- invoke c app build ((:) "build" []) False "malformed crate object framing"
+ invoke c app build ((:) "build" []) False "binary magic mismatch"
  O.move (crates ++ forgedKey) (crates ++ rootKey)
  _ <- bind (Storage.writeRawAtomic objectPath savedObject) H.right
  writeFile (bundle ++ "/release.json") originalManifest
