@@ -27,8 +27,12 @@
 #endif
 #endif
 
+/* Under LLVM IR PGO, omit static hot/cold attributes in both generate and use
+ * phases so profile counts guide placement without -Werror=backend-plugin
+ * conflicts or CFG hash mismatches. */
 #ifndef MLF_HOT
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(__LLVM_INSTR_PROFILE_GENERATE) && !defined(__LLVM_INSTR_PROFILE_USE)
 #define MLF_HOT __attribute__((hot))
 #define MLF_COLD __attribute__((cold))
 #else
