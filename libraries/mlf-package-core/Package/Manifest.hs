@@ -234,15 +234,16 @@ readModuleWithSyntax expected owner source =
 
 readModuleWithSyntaxDigest :: String -> String -> String -> IO (String, (String, Module))
 readModuleWithSyntaxDigest expected owner source =
-  withSourceSyntaxDigest
-    expected
-    source
-    ( \digest syntax text ->
-        case P.parseModuleSelectedInPackage "main" syntax source text of
+  do
+    checkExpectedSourceSyntax expected
+    loaded <- readTextWithDigest source
+    case loaded of
+      (digest, text) ->
+        case P.parseModuleCheckingSyntax "main" (P.AssertSourceSyntax (matchSourceSyntax expected source)) source text of
           Left error -> O.fatal error
           Right parsed ->
             case parsed of
-              SourceModule _ _ _ imports _ _ _ _ _ _ _ ->
+              SourceModule _ _ _ imports _ _ _ _ _ syntax _ ->
                 ioReturn
                   ( digest,
                     ( Lexer.sourceSyntaxName syntax,
@@ -265,7 +266,6 @@ readModuleWithSyntaxDigest expected owner source =
                         )
                     )
                   )
-    )
 
 checkExpectedSourceSyntax :: String -> IO ()
 checkExpectedSourceSyntax expected = do
@@ -383,6 +383,12 @@ validateSourceSyntaxCached cache expected source =
                             )
                     )
 
+matchSourceSyntax :: String -> String -> SourceSyntax -> Either String ()
+matchSourceSyntax expected source syntax =
+  if eqString expected "" || eqString expected (Lexer.sourceSyntaxName syntax)
+    then Right ()
+    else Left (source ++ ": source-syntax does not match source marker")
+
 withSourceSyntax :: forall a. String -> String -> (SourceSyntax -> String -> IO a) -> IO a
 withSourceSyntax expected source action =
   do
@@ -390,11 +396,9 @@ withSourceSyntax expected source action =
     text <- readFile source
     case Lexer.sourceSyntax source text of
       Left error -> O.fatal error
-      Right syntax -> do
-        O.require
-          (eqString expected "" || eqString expected (Lexer.sourceSyntaxName syntax))
-          (source ++ ": source-syntax does not match source marker")
-        action syntax text
+      Right syntax -> case matchSourceSyntax expected source syntax of
+        Left error -> O.fatal error
+        Right () -> action syntax text
 
 withSourceSyntaxDigest :: forall a. String -> String -> (String -> SourceSyntax -> String -> IO a) -> IO a
 withSourceSyntaxDigest expected source action =
@@ -405,11 +409,9 @@ withSourceSyntaxDigest expected source action =
       (digest, text) ->
         case Lexer.sourceSyntax source text of
           Left error -> O.fatal error
-          Right syntax -> do
-            O.require
-              (eqString expected "" || eqString expected (Lexer.sourceSyntaxName syntax))
-              (source ++ ": source-syntax does not match source marker")
-            action digest syntax text
+          Right syntax -> case matchSourceSyntax expected source syntax of
+            Left error -> O.fatal error
+            Right () -> action digest syntax text
 
 readModules root owner value = readModulesWithSyntax "" root owner value
 
