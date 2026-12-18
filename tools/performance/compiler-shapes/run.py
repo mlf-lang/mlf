@@ -142,8 +142,13 @@ def main():
     cases = G.generate_cells(out/'sources', cells, args.baseline_family)
     H.require(args.endpoint=='crate-plan-v1' or not any(worker.dependencies(c) for c in cases),
               'the cold dependency family requires crate-plan-v1')
+    producer_jobs = auth.get('ghc_jobs', 1)
+    if type(producer_jobs) is not int or producer_jobs not in (1, 2, 4):
+        producer_jobs = 1
     reference = compiler_reference.prepare(setup, selection, auth['ghc']['path'],
-                                           out/'reference-setup', timing=timing) if selection else None
+                                           out/'reference-setup', timing=timing,
+                                           ghc_jobs=producer_jobs,
+                                           object_cache=setup['producer']) if selection else None
     seed=data['seed']; rng=random.Random(seed); order=list(cases);rng.shuffle(order)
     schedule=[]
     for index,case in enumerate(order):

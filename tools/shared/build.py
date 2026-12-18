@@ -872,13 +872,20 @@ def restore_module_objects(cache, receipt, sources, output):
         return {'status': 'miss', 'reason': 'changed ghc_jobs'}
     curr_prepared = receipt.get('prepared_verification')
     prev_prepared = previous.get('prepared_verification')
+    prev_root = _driver_root(previous.get('build_driver'))
+    curr_root = _driver_root(receipt.get('build_driver'))
     cross_root_prepared = (
         isinstance(curr_prepared, dict) and curr_prepared.get('kind') == 'prepared'
         and isinstance(prev_prepared, dict) and prev_prepared.get('kind') == 'empty'
     )
-    if cross_root_prepared:
-        prev_root = _driver_root(previous.get('build_driver'))
-        curr_root = _driver_root(receipt.get('build_driver'))
+    cross_root_empty = (
+        not cross_root_prepared
+        and isinstance(curr_prepared, dict) and curr_prepared.get('kind') == 'empty'
+        and prev_prepared == curr_prepared
+        and prev_root is not None and curr_root == ROOT and prev_root != curr_root
+    )
+    cross_root = cross_root_prepared or cross_root_empty
+    if cross_root:
         if (prev_root is None or curr_root is None or curr_root != ROOT
                 or previous['build_driver']['sha256'] != receipt['build_driver']['sha256']):
             return {'status': 'miss', 'reason': 'changed build_driver'}
@@ -887,7 +894,6 @@ def restore_module_objects(cache, receipt, sources, output):
                       'primitive_abi', 'source_syntax', 'builtin_interface', 'frontend_semantics',
                       'manifest_sha256')
     else:
-        prev_root = curr_root = None
         compatible = ('producer_host', 'optimization', 'flags', 'ghc', 'cc', 'toolchain', 'ghc_settings',
                       'ghc_info_sha256', 'package_database_sha256', 'installed_dependencies', 'build_driver',
                       'configuration_inputs', 'prepared_verification', 'primitive_abi')
@@ -902,7 +908,7 @@ def restore_module_objects(cache, receipt, sources, output):
                 continue
         if previous.get(field) != receipt.get(field):
             return {'status': 'miss', 'reason': 'changed ' + field}
-    if cross_root_prepared:
+    if cross_root:
         prev_flags = _normalized_cross_root_flags(previous.get('flags'), prev_root)
         curr_flags = _normalized_cross_root_flags(receipt.get('flags'), curr_root, output / 'objects')
         if prev_flags is None or prev_flags != curr_flags:
@@ -915,7 +921,7 @@ def restore_module_objects(cache, receipt, sources, output):
     prior = {**previous['resolved_modules'], **previous['resolved_host_modules']}
     if prior.keys() != sources.keys():
         return {'status': 'miss', 'reason': 'changed module inventory or source path'}
-    if cross_root_prepared:
+    if cross_root:
         for name in sources:
             prev_path = Path(prior[name]['path']).resolve()
             curr_path = Path(sources[name]['path']).resolve()

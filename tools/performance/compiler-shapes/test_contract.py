@@ -734,6 +734,36 @@ class ReferenceTimingTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 timing.mark('select')
 
+    def test_prepare_forwards_ghc_jobs_and_object_cache_when_supported(self):
+        cache_dir = (self.root / 'shared-ghc').resolve()
+        cache_dir.mkdir()
+        for idx, (script_body, expect_jobs, expect_cache) in enumerate([
+            ('--ghc-jobs --object-cache', True, True),
+            ('--object-cache', False, True),
+            ('legacy-driver', False, False),
+        ]):
+            with self.subTest(idx=idx, script_body=script_body):
+                selection = dict(self.selection, commit=f'{idx}' * 40)
+                captured = []
+                def fake_run(argv, **kwargs):
+                    captured.append([str(a) for a in argv])
+                    if len(argv) >= 4 and argv[0] == 'git' and argv[3] == 'checkout':
+                        src = Path(argv[2])
+                        (src / 'tools/shared').mkdir(parents=True, exist_ok=True)
+                        (src / 'tools/shared/build.py').write_text(script_body, encoding='utf-8')
+                    return mock.Mock(returncode=0)
+                self.commands.side_effect = fake_run
+                self.ref.prepare({'source': self.root}, selection, self.root / 'ghc',
+                                 self.root / f'setup-{idx}', ghc_jobs=4, object_cache=cache_dir)
+                build_argv = captured[-1]
+                self.assertEqual(build_argv[3:6], ['--bootstrap-only', '--optimization', '2'])
+                self.assertEqual('--ghc-jobs' in build_argv, expect_jobs)
+                if expect_jobs:
+                    self.assertEqual(build_argv[build_argv.index('--ghc-jobs') + 1], '4')
+                self.assertEqual('--object-cache' in build_argv, expect_cache)
+                if expect_cache:
+                    self.assertEqual(build_argv[build_argv.index('--object-cache') + 1], str(cache_dir))
+
     def test_original_errors_still_fail_without_cache_fallback(self):
         self.commands.return_value.returncode = 7
         with self.assertRaisesRegex(RuntimeError, 'Baseline compiler build failed .*exit 7'):
