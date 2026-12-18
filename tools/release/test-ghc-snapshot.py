@@ -249,6 +249,80 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'invalid cached GHC object'):
                 builder.restore_module_objects(candidates, current, curr_sources, out)
 
+    def test_cross_root_empty_reuse_shares_unchanged_modules_and_fails_closed(self):
+        builder = load(snapshot.ROOT / 'tools/shared/build.py')
+        prev_root = (self.root / 'candidate-checkout').resolve()
+        curr_root = (self.root / 'baseline-checkout').resolve()
+        candidates = (self.root / 'shared-ghc').resolve()
+        out = (self.root / 'baseline-producer').resolve()
+        (candidates / 'objects/MLF').mkdir(parents=True)
+        (out / 'objects').mkdir(parents=True)
+
+        empty_prepared = {'format': 1, 'kind': 'empty', 'registry_sha256': 'empty-reg'}
+
+        def mk_receipt(root_dir, obj_dir, *, driver_sha='drv', cfg_sha='cfg', host_sha='hst',
+                       manifest_sha='man', prepared=None):
+            return {
+                'complete': True, 'typecheck_only': False, 'producer_host': 'GHC',
+                'optimization': '2', 'ghc_jobs': 4,
+                'flags': ['-O2', '-i', '-i' + str(root_dir / 'libraries/mlf-foundation'),
+                          '-odir', str(obj_dir), '-hidir', str(obj_dir)],
+                'ghc': 'compiler', 'cc': 'cc', 'toolchain': {}, 'ghc_settings': {},
+                'ghc_info_sha256': 'info', 'package_database_sha256': 'db',
+                'installed_dependencies': {}, 'primitive_abi': 'abi',
+                'source_syntax': 'shared-haskell-v1', 'builtin_interface': 'bi',
+                'frontend_semantics': 'fs', 'manifest_sha256': manifest_sha,
+                'build_driver': {'path': str(root_dir / 'tools/shared/build.py'), 'sha256': driver_sha},
+                'configuration_inputs': {'shared-sources.json': {'path': str(root_dir / 'shared-sources.json'), 'sha256': cfg_sha}},
+                'host_inputs': {'host/ghc/MLF/Primitive.hs': {'path': str(root_dir / 'host/ghc/MLF/Primitive.hs'), 'sha256': host_sha}},
+                'prepared_verification': empty_prepared if prepared is None else prepared,
+            }
+
+        prev_sources = {
+            'Leaf': {'path': str(prev_root / 'libraries/mlf-foundation/Leaf.hs'), 'sha256': 'leaf-sha'},
+            'Changed': {'path': str(prev_root / 'libraries/mlf-foundation/Changed.hs'), 'sha256': 'head-sha'},
+            'MLF.PreparedLibraryData': {'path': str(prev_root / 'bootstrap/MLF/PreparedLibraryData.hs'), 'sha256': 'empty-sha'},
+        }
+        curr_sources = {
+            'Leaf': {'path': str(curr_root / 'libraries/mlf-foundation/Leaf.hs'), 'sha256': 'leaf-sha'},
+            'Changed': {'path': str(curr_root / 'libraries/mlf-foundation/Changed.hs'), 'sha256': 'base-sha'},
+            'MLF.PreparedLibraryData': {'path': str(curr_root / 'bootstrap/MLF/PreparedLibraryData.hs'), 'sha256': 'empty-sha'},
+        }
+        hashes = {}
+        for mod, rel in [('Leaf', 'objects/Leaf'),
+                         ('Changed', 'objects/Changed'),
+                         ('MLF.PreparedLibraryData', 'objects/MLF/PreparedLibraryData')]:
+            for suffix in ('.hi', '.o'):
+                key = rel + suffix
+                (candidates / key).write_text(mod + suffix)
+                hashes[key] = snapshot.digest(candidates / key)
+
+        previous = mk_receipt(prev_root, candidates / 'objects')
+        (candidates / 'receipt.json').write_text(json.dumps({
+            **previous, 'resolved_modules': prev_sources, 'resolved_host_modules': {}, 'object_inputs': hashes,
+        }))
+        current = mk_receipt(curr_root, out / 'objects')
+
+        with mock.patch.object(builder, 'ROOT', curr_root):
+            res = builder.restore_module_objects(candidates, current, curr_sources, out)
+            self.assertEqual(res, {'status': 'reused', 'candidates': ['Leaf', 'MLF.PreparedLibraryData']})
+            self.assertTrue((out / 'objects/Leaf.o').is_file())
+            self.assertTrue((out / 'objects/MLF/PreparedLibraryData.o').is_file())
+            self.assertFalse((out / 'objects/Changed.o').exists())
+
+            for bad in [
+                mk_receipt(curr_root, out / 'objects', driver_sha='other'),
+                mk_receipt(curr_root, out / 'objects', cfg_sha='other'),
+                mk_receipt(curr_root, out / 'objects', host_sha='other'),
+                mk_receipt(curr_root, out / 'objects', manifest_sha='other'),
+                mk_receipt(curr_root, out / 'objects', prepared={'format': 1, 'kind': 'empty', 'registry_sha256': 'other'}),
+            ]:
+                self.assertEqual(builder.restore_module_objects(candidates, bad, curr_sources, out)['status'], 'miss')
+
+            (candidates / 'objects/Leaf.o').write_bytes(b'tampered')
+            with self.assertRaisesRegex(ValueError, 'invalid cached GHC object'):
+                builder.restore_module_objects(candidates, current, curr_sources, out)
+
     def test_verify_main_authority_before_accepting_cache_bytes(self):
         path = self.objects()
         key = snapshot.cache_keys('objects','0')[2]

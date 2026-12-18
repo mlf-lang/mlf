@@ -185,7 +185,7 @@ class PreparationTiming:
             pass
 
 
-def prepare(setup, selection, producer_ghc, fixed_output, *, timing=None):
+def prepare(setup, selection, producer_ghc, fixed_output, *, timing=None, ghc_jobs=1, object_cache=None):
     root = Path(setup['source']).resolve()
     commit = selection['commit']
     if commit is None:
@@ -213,10 +213,17 @@ def prepare(setup, selection, producer_ghc, fixed_output, *, timing=None):
             subprocess.run(['git', '-C', source, 'fetch', '--quiet', '--depth=1', root.as_uri(), commit], check=True)
             subprocess.run(['git', '-C', source, 'checkout', '--quiet', '--detach', commit], check=True)
             timing.mark('checkout')
+            build_script = source / 'tools/shared/build.py'
+            script_text = build_script.read_text(encoding='utf-8') if build_script.is_file() else ''
+            build_cmd = [sys.executable, '-B', build_script,
+                         '--bootstrap-only', '--optimization', '2', '--ghc', ghc,
+                         '--build-dir', producer]
+            if type(ghc_jobs) is int and ghc_jobs in (2, 4) and '--ghc-jobs' in script_text:
+                build_cmd += ['--ghc-jobs', str(ghc_jobs)]
+            if object_cache is not None and '--object-cache' in script_text:
+                build_cmd += ['--object-cache', str(Path(object_cache).resolve())]
             with (attempt / 'build.log').open('w') as log:
-                result = subprocess.run([sys.executable, '-B', source / 'tools/shared/build.py',
-                                         '--bootstrap-only', '--optimization', '2', '--ghc', ghc,
-                                         '--build-dir', producer], cwd=source, stdout=log, stderr=log)
+                result = subprocess.run(build_cmd, cwd=source, stdout=log, stderr=log)
             timing.mark('built')
             if result.returncode:
                 raise RuntimeError(f'Baseline compiler build failed (exit {result.returncode}): {log.name}')
