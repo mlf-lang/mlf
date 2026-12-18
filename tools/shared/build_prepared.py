@@ -80,6 +80,7 @@ def main():
     p.add_argument('--ghc', default='ghc')
     p.add_argument('--ghc-jobs', type=int, choices=(1, 2, 4), default=1)
     p.add_argument('--cc', default='cc')
+    p.add_argument('--object-cache', type=Path, help='trusted prior GHC snapshot for incremental installed compiler build')
     a = p.parse_args()
     if a.standard_library:
         if a.module:
@@ -90,6 +91,7 @@ def main():
     job = a.output.resolve()
     if job == ROOT or ROOT.is_relative_to(job):
         raise ValueError('output must not contain the source checkout')
+    object_cache = a.object_cache.resolve(strict=True) if a.object_cache else None
     names = inventory(ROOT)
     tool = ROOT / 'tools/experimental/prepared-libraries'
     def run(args):
@@ -121,7 +123,8 @@ def main():
         # its distinct public receipt. No verifier treats this as a compiler proof.
         (job / 'preparation-receipt.json').write_bytes((job / 'receipt.json').read_bytes())
     run([owned / 'tools/shared/build.py', '--bootstrap-only', '--ghc', ghc, '--cc', cc,
-         '--ghc-jobs', a.ghc_jobs, '--optimization', a.compiler_optimization, '--build-dir', compiler])
+         '--ghc-jobs', a.ghc_jobs, '--optimization', a.compiler_optimization, '--build-dir', compiler,
+         *(['--object-cache', object_cache] if object_cache is not None else [])])
     print(compiler / 'receipt.json')
 
 if __name__ == '__main__':
