@@ -274,8 +274,8 @@ class NativeProducerAndArtifacts(unittest.TestCase):
                                          'bytes': path.stat().st_size, 'sha256': benchmark.sha256_file(path)}
                                         for name, path in [('MLF.Entry.Emlf', entry), ('Leaf', leaf)]]}
                 rows = [
-                    {'id': 'support/1/library', 'modules': {'Leaf': str(leaf)}, 'dependencies': []},
-                    {'id': 'compiler/1/target-e-emlf', 'modules': {'MLF.Entry.Emlf': str(entry)},
+                    {'id': 'support/1/library', 'modules': {'Leaf': str(leaf.resolve())}, 'dependencies': []},
+                    {'id': 'compiler/1/target-e-emlf', 'modules': {'MLF.Entry.Emlf': str(entry.resolve())},
                      'dependencies': ['support/1/library']},
                 ]
                 out = root / 'projection'
