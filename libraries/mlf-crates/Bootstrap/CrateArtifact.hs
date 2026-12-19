@@ -4671,6 +4671,14 @@ envelopeDependencyFingerprint table actual = case M.lookup compareString (crateI
                     digest
                   )
 
+-- Native providers and open objects use ordinary interface contracts. If
+-- even one bounded envelope is present, keep its exact pairing checks and
+-- per-operation accounting for the entire mixed closure.
+validateLinkDependencies interfaces table ordered =
+  if M.null table
+    then mapEither (\_ -> table) (traverseEither (validateDependencies interfaces) ordered)
+    else foldEither (envelopeValidateDependencies interfaces) table ordered
+
 envelopeValidateDependencies interfaces table iface =
   foldEither
     ( \current dependency -> case M.lookup compareString (dependencyId dependency) interfaces of
@@ -4886,7 +4894,7 @@ envelopeLinkCheckedObjects objects root = do
       objectMap = M.fromList compareString (map (\object -> (crateId (objectInterface object), object)) objects)
   ordered <- dependencyClosure byName [] [] [root]
   initial <- envelopeCollectLinkAdmissions objectMap ordered M.empty
-  dependencies <- foldEither (envelopeValidateDependencies byName) initial ordered
+  dependencies <- validateLinkDependencies byName initial ordered
   _ <- traverseEither (validateExportBoundary byName) ordered
   layoutsChecked <- envelopeValidateLayouts dependencies ordered
   layouts <- envelopeLayoutMap layoutsChecked ordered
@@ -4970,7 +4978,7 @@ envelopePrepareObjectInputs external objects roots checkLegacyInterfaces = do
           )
           ordered
       else Right []
-  dependencies <- foldEither (envelopeValidateDependencies byName) initial ordered
+  dependencies <- validateLinkDependencies byName initial ordered
   _ <- traverseEither (validateExportBoundary byName) ordered
   checked <- envelopeValidateLayouts dependencies ordered
   layouts <- envelopeLayoutMap checked ordered
