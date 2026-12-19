@@ -1022,7 +1022,7 @@ static NOINLINE void test17_string_static_inline_promotion_and_io(void) {
 }
 
 /* --- Test 18: W4-0A3 nursery_alloc_uninit tail-8B zeroing (D13 Iron Rule)
- * and 16-slot FIFO Nursery child-pointer prefetch ring + compact state[] --- */
+ * and batched nursery slot prefetch + compact state[] --- */
 static MlfValue *w4_a3_dummy_cb(MlfEnv *env, MlfValue *arg) {
     (void)arg;
     return mlf_env_get(env, 0);
@@ -1030,7 +1030,7 @@ static MlfValue *w4_a3_dummy_cb(MlfEnv *env, MlfValue *arg) {
 
 static NOINLINE MlfValue *build_prefetch_dag(size_t width) {
     /* Build a high-fanout diamond DAG (>16 children per wave, mixed tags,
-     * INDIRECT chains, and shared subgraphs) to wrap the 16-slot prefetch ring
+     * INDIRECT chains, and shared subgraphs) to fill the 16-slot prefetch batch
      * hundreds of times and exercise partial tail drains. */
     MlfValue *shared = mlf_constructor2(161, mk_small(77), mk_small(88));
     MlfValue *hole = mlf_hole();
@@ -1070,7 +1070,7 @@ static NOINLINE void seed_embedded_env_tags_and_evacuate(void) {
     mlf_nursery_collect_for_test();
 }
 
-static NOINLINE void test18_uninit_tail_zero_and_prefetch_ring(void) {
+static NOINLINE void test18_uninit_tail_zero_and_prefetch(void) {
     /* 1. D13 Iron Rule: 32B value_uninit objects MUST clear bytes [+1..+7] and
      * [+24..+31] even when allocated into reused blocks or MLF_GC_VERIFY=1 (0xDE poison);
      * 16B CONSTRUCTOR_PACKED(1) must keep byte 7 == 0x00. */
@@ -1121,7 +1121,7 @@ static NOINLINE void test18_uninit_tail_zero_and_prefetch_ring(void) {
     mlf_nursery_collect_for_test();
     require(rd_small(mlf_force(pin_thunk)) == 1600, "pinned INDIRECT 24B thunk survived second minor GC");
 
-    /* 2. 16-slot FIFO prefetch ring stress + diamond sharing + INDIRECT + pinned target */
+    /* 2. Batched slot prefetch stress + diamond sharing + INDIRECT + pinned target */
     const size_t W = 2500;
     setup_prefetch_dag_in_root(W);
     scrub_stack_16kb();
@@ -2800,6 +2800,33 @@ static NOINLINE void test_interior_pin(void) {
     }
 }
 
+/* Root fanout exceeds the initial worklist capacity. Each promoted pair
+ * contributes more work and shares a child with other batches. */
+enum { FANOUT = 6145 };
+static MlfValue *fanout_roots[FANOUT];
+
+static NOINLINE void setup_fanout(void) {
+    MlfValue *shared = mlf_constructor1(171, mk_small(23));
+    for (size_t i = 0; i < FANOUT; ++i)
+        fanout_roots[i] = mlf_constructor2(172, shared, mlf_constructor1(173, mk_small((int64_t)i)));
+}
+
+static NOINLINE void test_slot_fanout(void) {
+    mlf_register_roots(fanout_roots, fanout_roots + FANOUT);
+    setup_fanout();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    MlfValue *shared = mlf_field(fanout_roots[0], 0);
+    require(rd_small(mlf_field(shared, 0)) == 23, "shared fanout leaf");
+    for (size_t i = 0; i < FANOUT; ++i) {
+        require(mlf_field(fanout_roots[i], 0) == shared, "fanout sharing across batches");
+        MlfValue *leaf = mlf_field(fanout_roots[i], 1);
+        require(rd_small(mlf_field(leaf, 0)) == (int64_t)i, "fanout leaf payload");
+        fanout_roots[i] = NULL;
+    }
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
     if (argc == 2 && strcmp(argv[1], "tenure") == 0) {
@@ -2837,7 +2864,7 @@ int main(int argc, char **argv) {
     test15_old_gc_hard_cap_under_fsd1();
     test16_static_primitive_table_align16_and_verify2();
     test17_string_static_inline_promotion_and_io();
-    test18_uninit_tail_zero_and_prefetch_ring();
+    test18_uninit_tail_zero_and_prefetch();
     test19_abi_v9_bit3_displacement_and_compact_closures();
     test20_oldgen_weak_prune_remset_uaf_verify2();
     test21_oldgen_finalizers_bigint_and_khash_upgrade(0);
@@ -2848,6 +2875,7 @@ int main(int argc, char **argv) {
     test27_string_fast_paths_swar_concat_pack_and_gc_fallback();
     test28_abi_v10_packed_ctor_16b_compact_busy_and_guards();
     test_interior_pin();
+    test_slot_fanout();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
