@@ -2030,6 +2030,26 @@ decodeBatch plans shape graph indices = do
           let ordinary = case decodeTask remaining task rest values empty of
                 Left message -> stReturn (Left message)
                 Right (DecodeState next more stack _) -> walk slots next more stack
+              -- A graph scalar already is its typed payload. Return it
+              -- directly without storing a second copy in the shape memo.
+              -- Malformed inputs keep the ordinary decoder's exact errors.
+              scalar expected graph index =
+                let done decoded =
+                      let next = remaining - 1
+                       in seq next (walk slots next rest (decoded : values))
+                 in case W.lookupGraphNode graph index of
+                      Right (W.GInt n) -> case expected of ShapeInt -> done (DecodedInt n); _ -> ordinary
+                      Right (W.GText text) -> case expected of ShapeText -> done (DecodedText text); _ -> ordinary
+                      Right (W.GBits bits) -> case expected of ShapeDouble -> done (DecodedDouble (doubleFromBits bits)); _ -> ordinary
+                      _ -> ordinary
+              resolve expected graph index =
+                if remaining <= 0
+                  then ordinary
+                  else case expected of
+                    ShapeText -> scalar expected graph index
+                    ShapeInt -> scalar expected graph index
+                    ShapeDouble -> scalar expected graph index
+                    _ -> cached expected index
               cached expected index =
                 if remaining <= 0 || S.not (inRange index)
                   then ordinary
@@ -2044,8 +2064,8 @@ decodeBatch plans shape graph indices = do
                       )
            in case task of
                 DecodeOne expected input -> case input of
-                  GraphInput _ index -> cached expected index
-                  StoredInput _ _ index -> cached expected index
+                  GraphInput source index -> resolve expected source index
+                  StoredInput source _ index -> resolve expected source index
                   ValueInput _ -> ordinary
                 DecodeRemember expected index -> case values of
                   [] -> ordinary
@@ -2181,12 +2201,15 @@ scheduleFields remaining tag fields rest values memo =
 
 scheduleWork = scheduleUsing decodeWork
 
+-- Fixed constructors have at most fourteen fields. Build their tasks in
+-- source order without dispatching a separate field-list task at each step.
 scheduleUsing continue remaining tag fields rest values memo =
-  continue
-    remaining
-    (DecodeFields fields : DecodeClose tag (S.length fields) : rest)
-    values
-    memo
+  let schedule count pending = case pending of
+        [] -> DecodeClose tag count : rest
+        (shape, input) : more ->
+          let next = count + 1
+           in seq next (DecodeOne shape input : schedule next more)
+   in continue remaining (schedule 0 fields) values memo
 
 expectInt :: Decoded -> Either String Int
 expectInt value = case value of
