@@ -115,6 +115,7 @@ main=do
      emitRootCase d fn = userCode (concatMap P.textToChars
        (right (N.emitCrateProgram [] (right (C.check (T.XWithData [d] fn))))))
      noGeneric s = not (", 7\n" `isInfixOf` s) && not (", 3\n" `isInfixOf` s)
+     boxedPair s = noGeneric s && "load i64, ptr " `isInfixOf` s && "icmp eq i64 " `isInfixOf` s && not ("switch i64 " `isInfixOf` s)
      libOne = emitLibCase one (T.XCon "One" []) oneFn
      libOpt = emitLibCase opt (T.XCon "Opt" []) optFn
      libTri = emitLibCase tri (T.XCon "Tri" []) triFn
@@ -133,9 +134,9 @@ main=do
  assert "library SingleCase specializes dispatch" (noGeneric libOne && not ("switch i64 " `isInfixOf` libOne))
  assert "library BinaryCase specializes dispatch" (noGeneric libOpt && "icmp eq ptr " `isInfixOf` libOpt && not ("switch i64 " `isInfixOf` libOpt))
  assert "library ImmediateCases specializes dispatch" (noGeneric libTri && "ptrtoint ptr " `isInfixOf` libTri && "switch i64 " `isInfixOf` libTri)
- assert "library HeapCases specializes dispatch" (noGeneric libBoth && "load i64, ptr " `isInfixOf` libBoth && "switch i64 " `isInfixOf` libBoth)
- assert "library default alternative retains generic tag dispatch" (", 7\n" `isInfixOf` libTriDefault && "lshr i64 " `isInfixOf` libTriDefault)
+ assert "library HeapCases specializes dispatch" (boxedPair libBoth)
+ assert "library default alternative compares the selected immediate" (noGeneric libTriDefault && "icmp eq i64 " `isInfixOf` libTriDefault && not ("switch i64 " `isInfixOf` libTriDefault))
  assert "root BinaryCase specializes dispatch" (noGeneric rootOpt && "icmp eq ptr " `isInfixOf` rootOpt && not ("switch i64 " `isInfixOf` rootOpt))
- assert "root HeapCases specializes dispatch" (noGeneric rootBoth && "load i64, ptr " `isInfixOf` rootBoth && "switch i64 " `isInfixOf` rootBoth)
+ assert "root HeapCases specializes dispatch" (boxedPair rootBoth)
  assert "root factory BinaryCase specializes dispatch" (noGeneric rootFactoryOpt && "icmp eq ptr " `isInfixOf` rootFactoryOpt && not ("switch i64 " `isInfixOf` rootFactoryOpt))
  putStrLn "PASS native crate closed layouts, stable tags and collision rejection"
