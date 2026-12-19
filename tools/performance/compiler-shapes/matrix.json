@@ -42,6 +42,7 @@
     "inferred_constructor_applications": {"label": "Inferred constructor applications", "default": false, "work": "n unsigned functions each instantiate a higher-kinded identity at a concrete constructor and element type"},
     "local_recursive_pairs": {"label": "Local recursive pairs", "default": false, "work": "n inferred workers use local, mutually recursive functions that share an outer parameter and stop at alternating depths"},
     "mixed_closed_components": {"label": "Closed components in mixed recursion", "default": false, "work": "one signed loop closes a chain of n inferred workers, each dependent on the next"},
+    "mixed_self_recursion": {"label": "Mixed self recursion", "default": false, "work": "n unsigned self-recursive workers each in a loop with a signed caller"},
     "inferred_self_recursion": {"label": "Inferred self recursion", "default": false, "work": "n independent self-recursive functions with closed inferred contracts"},
     "inferred_recursive_bindings": {"label": "Inferred recursive bindings", "default": false, "work": "n mutually recursive unsigned workers share a result type and each locally generalize an identity over two distinct uses"},
     "signed_local_identity": {"label": "Signed local identity", "default": false, "work": "n signed functions each instantiate a resolved local identity at Bool and Int"},
