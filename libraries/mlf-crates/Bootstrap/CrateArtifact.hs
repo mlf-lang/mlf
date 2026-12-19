@@ -698,9 +698,9 @@ encodeInterface iface =
 -- to comparing encodeInterface, without two whole-interface fingerprints.
 sameInterface a b = eqList eqString (interfaceFields a) (interfaceFields b)
 
--- Both inputs at the prepared linker are already admitted. Exact typed
--- equality implies equality of every canonical field. A representational
--- difference still uses the ordinary sorted and normalized comparison.
+-- Exact typed equality implies equality of every canonical field. A
+-- representational difference still uses the ordinary sorted and normalized
+-- comparison. This comparison never replaces either input's admission.
 sameAdmittedInterface a b =
   let pairs = eqPair eqString
       entities = eqList (\x y -> Modules.compareEntity x y == 0)
@@ -713,7 +713,8 @@ sameAdmittedInterface a b =
           && eqList (pairs strings) (crateImports a) (crateImports b)
           && eqList Equality.eqDataDecl (crateData a) (crateData b)
           && eqList Equality.eqSClassDecl (crateClasses a) (crateClasses b)
-          && eqList (pairs Equality.eqSInstanceDecl) (crateInstances a) (crateInstances b)
+          -- prettyInstance encodes the method names but erases the bodies.
+          && eqList (pairs (Equality.eqSInstanceDeclWith (\_ _ -> True))) (crateInstances a) (crateInstances b)
           && eqList Equality.eqDataDecl (crateLoweredData a) (crateLoweredData b)
           && eqList (pairs Structure.sameEncodedXType) (crateBindings a) (crateBindings b)
           && eqString (crateEntry a) (crateEntry b)
@@ -2527,7 +2528,7 @@ decodeBinaryObject expected graph = case W.graphRoots graph of
         validateInterface expected
         ensure (eqString (crateId actual) (crateId expected)) "crate object identity mismatch"
         ensure
-          (sameInterface actual expected)
+          (sameAdmittedInterface actual expected)
           "crate object metadata mismatch"
         fragments <- traverseEither Storage.checkUnit raw
         _ <-
@@ -5191,12 +5192,7 @@ readObjectWithDependencies ::
   IO (Either String CrateObject)
 readObjectWithDependencies path iface dependencies =
   readObjectWithOpenReader
-    ( \bytes expected ->
-        decodeOpenObject
-          bytes
-          expected
-          (validateOpenDependencies expected dependencies)
-    )
+    (openObjectDecoder Nothing (PortableDependencies (Right dependencies)))
     path
     iface
 
@@ -5206,10 +5202,7 @@ readObjectWithInterfaces :: [CrateInterface] -> String -> CrateInterface -> IO (
 readObjectWithInterfaces = readObjectWithInterfacesProfiled Nothing
 
 readObjectWithInterfacesProfiled profile available =
-  let dependencies = openInterfaceDependencies available
-   in readObjectWithOpenReaderProfiled
-        profile
-        (\bytes iface -> decodeOpenObjectProfiled profile bytes iface (dependencies iface))
+  readObjectWithOpenReaderProfiled profile (openObjectDecoder profile (SuppliedInventory available))
 
 -- Share admission and semantic fingerprints only within this immutable
 -- inventory. A different reader starts over, even for identical crate IDs.
@@ -5226,7 +5219,7 @@ openInterfaceDependencies available =
           Nothing -> Right ()
           Just actual ->
             ensure
-              (sameInterface actual iface)
+              (sameAdmittedInterface actual iface)
               "open crate supplied root metadata mismatch"
         -- dependencyClosure visits each reachable name once and rejects
         -- cycles back to the root. Every selected interface was validated
@@ -5269,12 +5262,7 @@ readPinnedObjectWithInterfaces interfaces path digest iface = do
         else
           decodeObjectWithOpenReader
             Nothing
-            ( \input expected ->
-                decodeOpenObject
-                  input
-                  expected
-                  (openInterfaceDependencies interfaces expected)
-            )
+            (openObjectDecoder Nothing (SuppliedInventory interfaces))
             iface
             bytes
 
@@ -5578,13 +5566,7 @@ validateOpenDependencies iface dependencies = do
 readOpenObject :: ByteArray -> CrateInterface -> IO (Either String CrateObject)
 readOpenObject bytes iface = do
   dependencies <- loadInterfaces (map dependencyPath (crateDependencies iface))
-  decodeOpenObject
-    bytes
-    iface
-    ( bindEither
-        dependencies
-        (\imported -> validateOpenDependencies iface (map snd imported))
-    )
+  openObjectDecoder Nothing (PortableDependencies (mapEither (map snd) dependencies)) bytes iface
 
 -- Keep load errors and compatibility lookup in the ordinary reader's order.
 decodeOpenObject ::
@@ -5594,57 +5576,78 @@ decodeOpenObject ::
   IO (Either String CrateObject)
 decodeOpenObject = decodeOpenObjectProfiled Nothing
 
-decodeOpenObjectProfiled profile bytes iface dependencies = do
-  compatibility <- Open.compatibilityIdentity
-  case do
-    imported <- dependencies
-    compiler <- compatibility
-    validateInterface iface
-    validateDependencies (interfaceMap imported) iface
-    Right (compiler, iface : imported) of
-    Left e -> ioReturn (Left e)
-    Right (compiler, interfaces) -> do
-      let imported = filter (\i -> not (eqString (crateId i) (crateId iface))) interfaces
-      metadata <- Host.phaseIO profile "metadata_hash_ms" (openPackageMetadata iface imported)
-      loaded <- case metadata of
-        Left message -> ioReturn (Left message)
-        Right digest ->
-          Open.readPackageProfiled
-            profile
-            bytes
-            (crateObjectFingerprint iface)
-            compiler
-            digest
-            ( M.fromList
-                compareString
-                ( map
-                    (\(name, ty) -> (name, Separate.normalType ty))
-                    (concatMap crateBindings interfaces)
-                )
-            )
-            ( M.fromList
-                compareString
-                ( map
-                    (\d -> (D.datatypeName d, d))
-                    (concatMap crateLoweredData interfaces)
-                )
-            )
-      ioReturn
-        ( do
-            package <- loaded
-            let actual =
-                  concatMap
-                    ( \(_, fragment) ->
-                        map
-                          (\(n, ty) -> (X.nameHint n, ty))
-                          (Open.bindings fragment)
-                    )
-                    (Open.packageFragments package)
-            validateOpenOwners iface package
-            uniqueNames "open crate binding" (map fst actual)
-            ensure (eqList Separate.sameSignature actual (crateBindings iface)) "open crate ownership/type inventory mismatch"
-            Right (OpenCrateObject iface package)
-        )
+decodeOpenObjectProfiled profile bytes iface dependencies =
+  openObjectDecoder profile (DirectImports dependencies) bytes iface
+
+-- The inventory and portable readers already validate the root, every
+-- dependency edge and the export boundaries. Direct callers supply imports
+-- without that admission, so retain their independent root checks.
+data OpenInputs
+  = SuppliedInventory [CrateInterface]
+  | PortableDependencies (Either String [CrateInterface])
+  | DirectImports (Either String [CrateInterface])
+
+openObjectDecoder profile inputs =
+  let resolve = case inputs of
+        SuppliedInventory available -> openInterfaceDependencies available
+        PortableDependencies supplied -> \iface -> bindEither supplied (validateOpenDependencies iface)
+        DirectImports imported -> \_ -> imported
+      decode bytes iface = do
+        compatibility <- Open.compatibilityIdentity
+        case do
+          imported <- resolve iface
+          compiler <- compatibility
+          case inputs of
+            DirectImports _ -> do
+              validateInterface iface
+              _ <- validateDependencies (interfaceMap imported) iface
+              Right ()
+            _ -> Right ()
+          Right (compiler, iface : imported) of
+          Left e -> ioReturn (Left e)
+          Right (compiler, interfaces) -> do
+            let imported = filter (\i -> not (eqString (crateId i) (crateId iface))) interfaces
+            metadata <- Host.phaseIO profile "metadata_hash_ms" (openPackageMetadata iface imported)
+            loaded <- case metadata of
+              Left message -> ioReturn (Left message)
+              Right digest ->
+                Open.readPackageProfiled
+                  profile
+                  bytes
+                  (crateObjectFingerprint iface)
+                  compiler
+                  digest
+                  ( M.fromList
+                      compareString
+                      ( map
+                          (\(name, ty) -> (name, Separate.normalType ty))
+                          (concatMap crateBindings interfaces)
+                      )
+                  )
+                  ( M.fromList
+                      compareString
+                      ( map
+                          (\d -> (D.datatypeName d, d))
+                          (concatMap crateLoweredData interfaces)
+                      )
+                  )
+            ioReturn
+              ( do
+                  package <- loaded
+                  let actual =
+                        concatMap
+                          ( \(_, fragment) ->
+                              map
+                                (\(n, ty) -> (X.nameHint n, ty))
+                                (Open.bindings fragment)
+                          )
+                          (Open.packageFragments package)
+                  validateOpenOwners iface package
+                  uniqueNames "open crate binding" (map fst actual)
+                  ensure (eqList Separate.sameSignature actual (crateBindings iface)) "open crate ownership/type inventory mismatch"
+                  Right (OpenCrateObject iface package)
+              )
+   in decode
 
 -- Open ownership always commits to the complete set of declarations. The
 -- v3 encoder sorts the full names before factoring out their crate prefix.

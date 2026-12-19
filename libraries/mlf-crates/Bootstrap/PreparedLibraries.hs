@@ -114,12 +114,7 @@ readLibraryObject available recorded = case recorded of
           else
             Artifact.decodeObjectWithOpenReader
               Nothing
-              ( \input expected ->
-                  Artifact.decodeOpenObject
-                    input
-                    expected
-                    (Artifact.openInterfaceDependencies available expected)
-              )
+              (Artifact.openObjectDecoder Nothing (Artifact.SuppliedInventory available))
               iface
               bytes
 

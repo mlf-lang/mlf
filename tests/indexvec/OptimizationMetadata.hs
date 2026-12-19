@@ -202,6 +202,17 @@ graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scrat
     (names (resolve root) == Right ["seed", "leaf", "left", "right"])
   need "supplied root mismatch overlooked after a successful read"
     (names (resolve changed) == Left "open crate supplied root metadata mismatch")
+  let reordered = iface "root" [dep "right" right, dep "left" left]
+  need "canonical root comparison lost its normalization fallback"
+    (names (resolve reordered) == Right ["seed", "leaf", "right", "left"])
+  -- Raw imports do not carry the inventory reader's validation. A bad
+  -- contract must still fail before the empty object can be decoded.
+  bytes <- P.newByteArray 0 0
+  raw <- Artifact.decodeOpenObject bytes left (T.Right [changed])
+  case raw of
+    T.Left message -> need "raw open reader skipped root dependency admission"
+      (H.unpack message == "stale crate dependency interface: left requires a different leaf; recompile left")
+    T.Right _ -> fail "raw open reader accepted stale imports"
   need "a new inventory reused the previous leaf fingerprint"
     (names (Artifact.openInterfaceDependencies [seed, changed, left] left) ==
       Left "stale crate dependency interface: left requires a different leaf; recompile left")
