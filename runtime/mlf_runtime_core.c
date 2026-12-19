@@ -3372,7 +3372,6 @@ MlfValue *mlf_primitive(int64_t identity) {
     return mlf_tag_whnf(&static_primitives[identity]);
 }
 
-static MlfValue *force(MlfValue *entry);
 static inline MlfValue *force_fast(MlfValue *entry);
 static MlfValue *expect_value(MlfValue *entry, Tag tag) {
     MlfValue *result = mlf_force(entry);
@@ -3921,7 +3920,7 @@ typedef struct {
 } MlfListStep;
 
 /* Fast canonical list step: returns {NULL, NULL} on SOURCE_NIL, {head, tail} on
- * SOURCE_CONS (rejecting NULL head to match force()'s missing-value contract
+ * SOURCE_CONS (rejecting NULL head to match mlf_force()'s missing-value contract
  * without forcing tail), or fails with `err_msg` on invalid constructors.
  * Returned in registers to avoid address-taken stack slots in recursive callers. */
 static MLF_NOINLINE MlfListStep list_step_slow(MlfValue *cell, const char *err_msg) {
@@ -4393,8 +4392,8 @@ static MlfValue *pretty_call_stack(MlfValue *stack) {
     mlf_env_set(env, 0, stack_val);
     mlf_env_set(env, 1, small(0));
     const char *header = "CallStack (from HasCallStack):";
-    return force(chars_append(text_to_chars(mlf_string(header, strlen(header))),
-                              mlf_thunk(stack_segment, env)));
+    return force_fast(chars_append(text_to_chars(mlf_string(header, strlen(header))),
+                                   mlf_thunk(stack_segment, env)));
 }
 /* Only uncaught diagnostics demand message/context strings. Valid surrogate
  * Char values are escaped here, rather than altering the typed error channel. */
@@ -4612,7 +4611,7 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
         error->as.indirect = a;
         return mlf_tag_whnf(error);
     }
-    case IO_ERROR_STRING: return force(expect(a, IO_ERROR_VALUE)->as.indirect);
+    case IO_ERROR_STRING: return force_fast(expect(a, IO_ERROR_VALUE)->as.indirect);
     case SHOW_INT: return show_integer(a);
     case CONCAT_STRING: return concat_string_pair(a, b);
     case ADD_INT: return mlf_add_int(a,b);
@@ -4746,8 +4745,16 @@ static MlfValue *apply_forced(MlfValue *function, MlfValue *argument) {
     }
 }
 
-static MlfValue *apply(MlfValue *function, MlfValue *argument) {
-    return apply_forced(force_fast(function), argument);
+static inline MlfValue *apply(MlfValue *function, MlfValue *a0) {
+    MlfValue *current = force_fast(function);
+    if (!is_immediate(current)) {
+        MlfObj *fn = mlf_untag(current);
+        if (fn->tag == CLOSURE)
+            return fn->as.closure.code(closure_env_arg(fn), a0);
+        if (fn->tag == CLOSURE_MULTI)
+            return fn->as.closure_multi.code(fn->as.closure_multi.env, a0);
+    }
+    return apply_forced(current, a0);
 }
 
 /* Follow tail applications/indirections iteratively and update every thunk
@@ -4770,11 +4777,10 @@ static void link_update(MlfObj *cell, MlfObj *previous) {
     if (cell->aux == 0u) cell->as.closure.env = NULL;
     MlfValue *prev_val = previous ? mlf_tag_deferred(previous) : NULL;
     cell->as.indirect = prev_val;
-    mlf_wb_slot(cell, &cell->as.indirect, prev_val);
+    if (previous) mlf_wb_slot(cell, &cell->as.indirect, prev_val);
 }
 
-static MlfValue *force(MlfValue *entry) {
-    MlfObj *updates = NULL;
+static MLF_NOINLINE MlfValue *force_spine(MlfValue *entry, MlfObj *updates) {
     for (;;) {
         if (!entry) fail("missing runtime value");
         if (is_whnf_fast(entry)) break;
@@ -4813,22 +4819,39 @@ static MlfValue *force(MlfValue *entry) {
     return entry;
 }
 
-MlfValue *mlf_force(MlfValue *entry) {
-    MlfValue *ready = mlf_peek(entry);
-    if (ready) return ready;
-    return force(entry);
+/* Most thunks and applications return WHNF on the first call. Enter that
+ * cell without carrying a predecessor through the callback. The BUSY cell
+ * still roots its compact captures during GC. Hand it to the iterative
+ * update loop if the callback returns another deferred value. */
+static MLF_NOINLINE MlfValue *force_deferred(MlfValue *entry) {
+    if (!entry) fail("missing runtime value");
+    MlfObj *cell = mlf_untag(entry);
+    MlfValue *result;
+    if (cell->tag == THUNK) {
+        MlfCode code = cell->as.closure.code;
+        MlfEnv *env = closure_env_arg(cell);
+        link_update(cell, NULL);
+        result = code(env, NULL);
+    } else if (cell->tag == APPLICATION) {
+        MlfValue *function = cell->as.application.function;
+        MlfValue *argument = cell->as.application.argument;
+        link_update(cell, NULL);
+        result = apply(function, argument);
+    } else {
+        return force_spine(entry, NULL);
+    }
+    if (!is_whnf_fast(result)) return force_spine(result, cell);
+    memoize(cell, result);
+    return result;
 }
 
 static inline MlfValue *force_fast(MlfValue *entry) {
-    if (MLF_LIKELY(is_whnf_fast(entry))) return entry;
-    if (entry) {
-        MlfObj *obj = mlf_untag(entry);
-        if (obj->tag == INDIRECT) {
-            MlfValue *next = obj->as.indirect;
-            if (MLF_LIKELY(is_whnf_fast(next))) return next;
-        }
-    }
-    return force(entry);
+    MlfValue *ready = mlf_peek(entry);
+    return ready ? ready : force_deferred(entry);
+}
+
+MlfValue *mlf_force(MlfValue *entry) {
+    return force_fast(entry);
 }
 
 static MlfValue *apply_primitive_many(MlfObj *function, MlfValue *const *args, size_t incoming) {
@@ -4879,15 +4902,7 @@ static MlfValue *apply_constructor_many(MlfObj *function, MlfValue *const *args,
 }
 
 MlfValue *mlf_apply1(MlfValue *function, MlfValue *a0) {
-    MlfValue *current = force_fast(function);
-    if (!is_immediate(current)) {
-        MlfObj *fn = mlf_untag(current);
-        if (fn->tag == CLOSURE)
-            return force_fast(fn->as.closure.code(closure_env_arg(fn), a0));
-        if (fn->tag == CLOSURE_MULTI)
-            return force_fast(fn->as.closure_multi.code(fn->as.closure_multi.env, a0));
-    }
-    return force_fast(apply_forced(current, a0));
+    return force_fast(apply(function, a0));
 }
 
 MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
@@ -5466,7 +5481,7 @@ static MlfValue *io_frame(Tag tag, MlfValue *payload) {
 }
 
 int32_t mlf_run(MlfValue *root, int64_t is_io) {
-    if (!is_io) { (void)force(root); cleanup(); return 0; }
+    if (!is_io) { (void)force_fast(root); cleanup(); return 0; }
     Stack continuations = {0};
     MlfValue *current = root;
     for (;;) {
