@@ -41,6 +41,7 @@
     "inferred_constructor_applications": {"label": "Inferred constructor applications", "default": false, "work": "n unsigned functions each instantiate a higher-kinded identity at a concrete constructor and element type"},
     "local_recursive_pairs": {"label": "Local recursive pairs", "default": false, "work": "n inferred workers use local, mutually recursive functions that share an outer parameter and stop at alternating depths"},
     "inferred_recursive_bindings": {"label": "Inferred recursive bindings", "default": false, "work": "n mutually recursive unsigned workers share a result type and each locally generalize an identity over two distinct uses"},
+    "signed_local_identity": {"label": "Signed local identity", "default": false, "work": "n signed functions each instantiate a resolved local identity at Bool and Int"},
     "inferred_local_identity": {"label": "Inferred local identity", "default": false, "work": "n unsigned functions each instantiate a local identity at Bool and Int, including both branches of a conditional"},
     "unsigned_evidence_scopes": {"label": "Unsigned evidence scopes", "default": false, "work": "n unsigned groups resolve a ground method against n additional visible instances, preserving the first binder for each identity"},
     "class_instances": {"label": "Typeclass instance selection", "default": true, "work": "one constrained method wrapper used at n distinct concrete types with separate instances"},

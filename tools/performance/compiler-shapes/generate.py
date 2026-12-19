@@ -1288,9 +1288,10 @@ tick = Parser (\s -> if ltInt s 1 then Stop else Next s (subInt s 1));
         declarations += ''.join(f'apply{i} y = case keep (Cell (subInt y {i})) of {{ Cell z -> z }};\n'
                                 for i in range(n))
         expression = balanced([f'apply{i} x' for i in range(n)], lambda a,b: f'addInt ({a}) ({b})') if n else '0'
-    elif family == 'inferred_local_identity':
+    elif family in ('inferred_local_identity', 'signed_local_identity'):
+        signature = 'apply{} :: Int -> Int;\n' if family == 'signed_local_identity' else ''
         declarations = ''.join(
-            f'apply{i} y = let {{ ident value = value }} in '
+            signature.format(i) + f'apply{i} y = let {{ ident value = value }} in '
             f'if ident (ltInt y 0) then ident (subInt y {i+1}) else ident (addInt y {i+1});\n'
             for i in range(n))
         expression = balanced([f'apply{i} x' for i in range(n)], lambda a,b: f'addInt ({a}) ({b})') if n else '0'
@@ -1773,7 +1774,7 @@ def expected(family, n, x):
         return (n*x + n*(n-1)//2 + 2**63) % 2**64 - 2**63
     if family == 'inferred_constructor_applications':
         return (n*x - n*(n-1)//2 + 2**63) % 2**64 - 2**63
-    if family == 'inferred_local_identity':
+    if family in ('inferred_local_identity', 'signed_local_identity'):
         offset = n*(n+1)//2
         return (n*x + (-offset if x < 0 else offset) + 2**63) % 2**64 - 2**63
     if family == 'unsigned_evidence_scopes':
