@@ -1259,6 +1259,16 @@ tick = Parser (\s -> if ltInt s 1 then Stop else Next s (subInt s 1));
         last = f'(B{n-1} y)' if n else 'y'
         expression = ('let { ident a = a; b = ident (ltInt x 0); y = ident x } '
                       f'in if b then score {first} else score {last}')
+    elif family == 'unsigned_evidence_scopes':
+        # Each unsigned group must compare its visible evidence with its own
+        # ambient imports. Only the matching dictionary may enter the proof.
+        declarations = ('class Score a where { score :: a -> Int };\n'
+                        'instance Score Int where { score y = addInt y 1 };\n')
+        declarations += ''.join(f'data Box{i} = Box{i} Int;\n'
+                                f'instance Score Box{i} where {{ score (Box{i} y) = subInt y {i+1} }};\n'
+                                for i in range(n))
+        declarations += ''.join(f'apply{i} y = score (addInt y {i});\n' for i in range(n))
+        expression = balanced([f'apply{i} x' for i in range(n)], lambda a,b: f'addInt ({a}) ({b})') if n else '0'
     elif family == 'class_instances':
         declarations = ('class Score a where { score :: a -> Int };\n'
                         'measure :: forall a. Score a => a -> Int;\nmeasure value = score value;\n')
@@ -1716,6 +1726,8 @@ def expected(family, n, x):
     if family == 'visible_instance_inventory':
         selected = min(1, n) if x < 0 else n
         return (x + 7*selected + 2**63) % 2**64 - 2**63
+    if family == 'unsigned_evidence_scopes':
+        return (n*x + n*(n+1)//2 + 2**63) % 2**64 - 2**63
     if family == 'class_instances':
         return x*n*(n+1)//2 + n*(n-1)*(n+1)//3
     if family == 'dependency_diamonds':

@@ -12,6 +12,8 @@ module Bootstrap.EvidenceBoundary where
 
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Evidence as E
+import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
 import Bootstrap.Std
 import Bootstrap.Types
@@ -98,13 +100,32 @@ scopeIdentity (EvidenceScope n _) = n
 scopeCandidates :: EvidenceScope -> [Candidate]
 scopeCandidates (EvidenceScope _ cs) = cs
 
+-- Keep the first occurrence (including its diagnostic hint) and produce
+-- each output cell before inspecting the rest of the term.
 nubNames :: [XName] -> [XName]
-nubNames [] = []
-nubNames (n : ns) = n : nubNames (filter (\x -> not (X.equalName n x)) ns)
+nubNames names =
+  let visit seen pending = case pending of
+        [] -> []
+        n : ns ->
+          let key = X.nameId n
+           in if IS.member key seen
+                then visit seen ns
+                else n : visit (IS.insert key seen) ns
+   in case names of
+        [] -> []
+        n : ns -> n : visit (IS.singleton (X.nameId n)) ns
 
 uniqueNames :: [XName] -> Bool
-uniqueNames [] = True
-uniqueNames (n : ns) = not (any (X.equalName n) ns) && uniqueNames ns
+uniqueNames names =
+  let visit seen pending = case pending of
+        [] -> True
+        n : ns ->
+          let key = X.nameId n
+           in IS.notMember key seen && visit (IS.insert key seen) ns
+   in case names of
+        [] -> True
+        [_] -> True
+        _ -> visit IS.empty names
 
 uniqueInts :: [Int] -> Bool
 uniqueInts [] = True
@@ -137,7 +158,33 @@ hasForall ty = case ty of
   XBotKind _ -> False
 
 mergeTypes :: [(XName, XType)] -> Either String [(XName, XType)]
-mergeTypes values = foldM mergeType [] values
+mergeTypes values =
+  let collect types reversed pending = case pending of
+        [] -> Right (reverse reversed)
+        entry@(name, ty) : rest ->
+          let key = X.nameId name
+           in case IM.lookup key types of
+                Nothing -> collect (IM.insert key ty types) (entry : reversed) rest
+                Just prior -> do
+                  ensure (XT.alphaEq ty prior) "conflicting ambient/candidate parameter types"
+                  collect types reversed rest
+   in collect IM.empty [] values
+
+-- Validate conflicts across all scopes before selecting a root. When all
+-- candidates are authorized the ordered merge is already the desired one.
+mergeAuthorized root scopes ambient = do
+  let appendCandidates selected =
+        append ambient (map (\c -> (candidateName c, candidateType c)) selected)
+      allCandidates = concatMap scopeCandidates scopes
+      allTypes = appendCandidates allCandidates
+      selected = filter (\scope -> scopeIdentity scope == root) scopes
+      authorized = concatMap scopeCandidates selected
+  merged <- mergeTypes allTypes
+  if all (\scope -> scopeIdentity scope == root) scopes
+    then Right (allTypes, allCandidates, merged)
+    else do
+      combined <- mergeTypes (appendCandidates authorized)
+      Right (allTypes, authorized, combined)
 
 mergeType :: [(XName, XType)] -> (XName, XType) -> Either String [(XName, XType)]
 mergeType values entry = case entry of
@@ -298,11 +345,7 @@ adaptOpen registry declarations boundary slots ambient scopes expectedType rhs =
     ensure (uniqueInts (map scopeIdentity scopes)) "duplicate scope identity"
     validateSlots bid root scopes 0 expected slots
     mapM_ (\scope -> ensure (uniqueNames (map candidateName (scopeCandidates scope))) "duplicate scoped candidate identity") scopes
-    let allCandidates = concatMap scopeCandidates scopes
-        authorized = concatMap scopeCandidates (filter (\scope -> eqInt (scopeIdentity scope) root) scopes)
-        allTypes = append ambient (map (\candidate -> (candidateName candidate, candidateType candidate)) allCandidates)
-    consistency <- mergeTypes allTypes
-    combined <- mergeTypes (append ambient (map (\candidate -> (candidateName candidate, candidateType candidate)) authorized))
+    (allTypes, authorized, combined) <- mergeAuthorized root scopes ambient
     datatypes <- D.validateDeclarations declarations
     mapM_ (\entry -> Check.termType datatypes M.empty (snd entry)) allTypes
     actual <- Check.inferWithData datatypes (XEnv M.empty (M.fromList X.compareName combined)) rhs
@@ -387,9 +430,7 @@ checkedPlan registry boundary slots ambient scopes expectedType rhs = case bound
     ensure (uniqueNames (map fst ambient) && uniqueInts (map scopeIdentity scopes)) "duplicate evidence environment identity"
     validateSlots bid root scopes 0 expected slots
     mapM_ (\scope -> ensure (uniqueNames (map candidateName (scopeCandidates scope))) "duplicate scoped candidate") scopes
-    let authorized = concatMap scopeCandidates (filter (\scope -> scopeIdentity scope == root) scopes)
-    _ <- mergeTypes (append ambient (map (\c -> (candidateName c, candidateType c)) (concatMap scopeCandidates scopes)))
-    combined <- mergeTypes (append ambient (map (\c -> (candidateName c, candidateType c)) authorized))
+    (_, authorized, combined) <- mergeAuthorized root scopes ambient
     if not (eligible origin) || managed || hasForall expectedType
       then Right KeepChecked
       else do
