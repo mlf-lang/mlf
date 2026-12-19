@@ -1812,6 +1812,7 @@ module MLF.Tests.SharedFrontend where {
     groundRecursiveChecks;
     groundRecursiveSourceRoutes;
     groundCaseEvidenceCheck;
+    groundLocalEvidenceChecks;
     let { a = XTyVar 100; b = XTyVar 101; c = XTyVar 102;
       xa = XVar a; xb = XVar b; xc = XVar c;
       int = SCon "Int" []; arrow = SArrow int int;
@@ -2231,6 +2232,38 @@ module MLF.Tests.SharedFrontend where {
       check "escaped identity runtime at Bool" (case value of { Runtime.RBoolean actual -> actual; _ -> False })
     };
     _ -> check "escaped identity target has one let" False
+  };
+  -- A use in the continuation cannot fix otherwise ambiguous evidence
+  -- in a polymorphic local's RHS. Check the original resolution error.
+  groundLocalEvidenceChecks = let {
+    ds = [DataDecl "Evidence" ["a"] [ConstructorDecl "Evidence" [Parameter "a"]]];
+    a = XTyVar 100; evidence ty = XCon "Evidence" [ty];
+    get = XForall a XBot (XArrow (evidence (XVar a)) (XVar a));
+    i = Index.fromInt 1; j = Index.fromInt 2;
+    ps = [(,,) i "get" get, (,,) j "given" (evidence recursiveInt)];
+    scope = CandidateEnvironment (ModuleScope (Index.fromInt 1)) [(,) GivenEvidence (DeclRef j "given")];
+    read = SApp (SGlobal i "get") (SWantedScope "Evidence" scope);
+    demand value = SApp (SApp (SPrimitive PAddInt) value) (SIntLit 1);
+    f = Binder (Index.fromInt 30) "f"; x = Binder (Index.fromInt 31) "x";
+    member value = [(,) (Index.fromInt 10) ((,,) "test" Nothing value)];
+    reject label value = do {
+      let { ms = member value };
+      prepared <- recursiveRight label (Inference.prepareIndexedGroup ps ds ms);
+      let { ordinary = Inference.finishOpenGroup (fst prepared) (map snd ms) (snd prepared);
+            indexed = Inference.compileOpenGroupIndexed "control" ps ds ms };
+      check label (case (ordinary, indexed) of {
+        (,) (Left expected) (Left actual) -> eqString actual expected && recursiveStartsWith "Resolution:" expected;
+        _ -> False })
+    }
+  } in do {
+    reject "single use cannot choose local evidence" (SLet "f" read (demand (SVar "f")));
+    reject "nested local evidence is checked before use" (SLocalLet f
+      (SLocalLet x read (SLocalUse x)) (demand (SLocalUse f)));
+    reject "recursive local cannot defer evidence until application" (SLocalRec
+      [(,,) f InferRecursive (SLocalLambda x Nothing read)] (demand (SApp (SLocalUse f) (SIntLit 2))));
+    inferenceGroupCaseWithData (Inference.unsignedGroundIndexedIn Nothing)
+      "evidence resolved inside a polymorphic local" True ds ps
+      (member (SLocalLet f (SLocalLambda x Nothing (demand read)) (SApp (SLocalUse f) (SIntLit 2))))
   };
   groundCaseEvidenceCheck = let {
     datatypes = [DataDecl "CaseDictionary" ["a"]
