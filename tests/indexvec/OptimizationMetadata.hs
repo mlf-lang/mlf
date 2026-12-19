@@ -64,6 +64,7 @@ run = bracket temporary cleanup $ \path -> do
   denseTableChecks
   declarationInventoryChecks
   parameterInventoryChecks
+  columnChecks
   graphChecks (path ++ ".graph")
   planPreludeChecks (path ++ ".plan")
   where
@@ -155,6 +156,33 @@ denseTableChecks = do
   graph <- Wire.decodeGraph Wire.defaultLimits 7 bytes >>= expect
   need "distant parent index changed canonical wire order"
     (Wire.graphRoots graph == [0..71] ++ [72,2,72])
+
+-- A repeated column must preserve the full occurrence budget and the
+-- first-use ordering of every distinct label, including a late miss.
+columnChecks :: IO ()
+columnChecks = do
+  let expect (T.Left message) = fail (H.unpack message)
+      expect (T.Right value) = pure value
+      one = Wire.VInt 1
+      sample = [one,Wire.VNode 7 [],Wire.VNode 7 [one]]
+      block = concat (replicate 20 sample)
+      indexes = concat (replicate 20 [0,1,2])
+      rows = block ++ [Wire.VNode 7 [Wire.VInt 2]] ++ block
+      -- The root, two blocks of 20 x (1+1+2), and a two-node miss.
+      budget = 163
+      encode work values = Wire.planRootBounded Wire.defaultLimits work [Wire.VNode 1 values]
+  (Wire.Tables _ entries roots _ _ _ edges, used) <- expect (encode budget rows)
+  need "column occurrence accounting changed" (used == budget && edges == 123)
+  case entries of
+    [Wire.EInt 1, Wire.ENode 7 [], Wire.ENode 7 [0], Wire.EInt 2, Wire.ENode 7 [3], Wire.ENode 1 targets] ->
+      need "column label order changed" (roots == [5] && targets == indexes ++ [4] ++ indexes)
+    _ -> fail "column interned a different physical table"
+  case encode (budget - 1) rows of
+    T.Left message -> need "column work diagnostic changed" (H.unpack message == "binary expanded-work limit exceeded")
+    T.Right _ -> fail "column bypassed occurrence budget"
+  case encode 200 (block ++ [Wire.VNode (-1) (error "forced invalid tag's children")]) of
+    T.Left message -> need "column tag diagnostic changed" (H.unpack message == "binary constructor tag out of range")
+    T.Right _ -> fail "column admitted an invalid tag"
 
 -- Load actual metadata through the normal reader, including a pre-admitted
 -- dependency and a repeated root after the diamond has been traversed.

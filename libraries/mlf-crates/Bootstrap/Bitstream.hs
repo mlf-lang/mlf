@@ -1303,7 +1303,12 @@ advancePlan limits tasks stack state = case tasks of
             _ -> Left "binary reference stack underflow"
           EncodeValues depth values -> case values of
             [] -> continuePlan rest stack state
-            value : more -> planOne limits depth value (EncodeValues depth more : rest) stack state
+            value : more ->
+              let ordinary = planOne limits depth value (EncodeValues depth more : rest) stack state
+               in case rest of
+                    EncodeClose _ n : _ ->
+                      if n >= 32 then planColumn limits depth values rest stack state else ordinary
+                    _ -> ordinary
           EncodeClose tag 1 -> case stack of
             child : restStack -> planEntry limits rest restStack (ENode tag [child]) state
             [] -> Left "binary encoder internal reference stack underflow"
@@ -1318,6 +1323,44 @@ advancePlan limits tasks stack state = case tasks of
           EncodeEntry entry -> planEntry limits rest stack entry state
           EncodeRight _ _ _ -> resume
           EncodePair _ _ -> resume
+
+-- Long columns often refer back to integer labels introduced by an
+-- earlier table. Consume a run of already interned scalars, nullary tags
+-- and unary integer tags without allocating an encoder task per child.
+-- These shapes cannot update the atom caches. Misses and tight limits
+-- return to planOne before forcing an inadmissible child.
+planColumn limits depth values rest stack (PlanState symbols nodes work) = case nodes of
+  Nodes (NodeIndex ints _ _ short _) _ _ _ _ _ ->
+    let room = maxDepth limits - depth
+        budget = maxExpandedWork limits
+        walk pending acc used =
+          let current = PlanState symbols nodes used
+           in case pending of
+                [] -> continuePlan rest acc current
+                value : more ->
+                  let ordinary = planOne limits depth value (EncodeValues depth more : rest) acc current
+                      reuse index cost =
+                        if index < 0
+                          then ordinary
+                          else
+                            let next = used + cost
+                             in seq next (walk more (index : acc) next)
+                      tagId tag ids cost = case shortNodeKey tag ids of
+                        Nothing -> ordinary
+                        Just key -> reuse (keyLookupInt key short) cost
+                   in if room < 1 || used > budget - 2
+                        then ordinary
+                        else case value of
+                          VInt n -> reuse (keyLookupInt n ints) 1
+                          VNode tag children ->
+                            if tag < 0 || tag >= 65536
+                              then ordinary
+                              else case children of
+                                [] -> tagId tag [] 1
+                                [VInt n] -> tagId tag [keyLookupInt n ints] 2
+                                _ -> ordinary
+                          _ -> ordinary
+     in walk values stack work
 
 -- For a binary node, the admitted left ID travels with its pending close.
 -- Each child still enters the depth, work and atom checks in source order.
