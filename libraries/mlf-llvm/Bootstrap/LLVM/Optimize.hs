@@ -2706,35 +2706,39 @@ applyCheckedApp function argument =
 rewriteUsed :: UseTree -> Fresh UseTree
 rewriteUsed = rewriteUsedFor False
 
+-- Rewriting an application cannot consume a fresh identity.
+rewriteApplicationFor :: Bool -> UseTree -> UseTree -> UseTree -> UseTree
+rewriteApplicationFor checked tree function argument =
+  case useChildren function of
+    UseAbs name rep body -> useLetRep name rep argument body
+    UseLet name rep value body ->
+      if checked
+        then applyCheckedApp function argument
+        else useLetRep name rep value (useApp body argument)
+    UseRec bindings body ->
+      if checked
+        then applyCheckedApp function argument
+        else useRecRep bindings (useApp body argument)
+    UseApp operator left ->
+      if checked
+        then case useTerm operator of
+          CPrim PAddInt -> case combineIntSummands (useTerm left) (useTerm argument) of
+            Just reduced -> indexUses reduced
+            Nothing -> tree
+          CPrim PSeq -> if isStaticWhnfExpr (useTerm left) then argument else tree
+          _ -> tree
+        else tree
+    _ ->
+      if checked
+        then case foldStaticStringExpr (useTerm tree) of
+          Just folded -> indexUses folded
+          Nothing -> tree
+        else tree
+
 rewriteUsedFor :: Bool -> UseTree -> Fresh UseTree
 rewriteUsedFor checked tree =
   case useChildren tree of
-    UseApp function argument ->
-      case useChildren function of
-        UseAbs name rep body -> freshPure (useLetRep name rep argument body)
-        UseLet name rep value body ->
-          if checked
-            then freshPure (applyCheckedApp function argument)
-            else freshPure (useLetRep name rep value (useApp body argument))
-        UseRec bindings body ->
-          if checked
-            then freshPure (applyCheckedApp function argument)
-            else freshPure (useRecRep bindings (useApp body argument))
-        UseApp operator left ->
-          if checked
-            then case useTerm operator of
-              CPrim PAddInt -> case combineIntSummands (useTerm left) (useTerm argument) of
-                Just reduced -> freshPure (indexUses reduced)
-                Nothing -> freshPure tree
-              CPrim PSeq -> if isStaticWhnfExpr (useTerm left) then freshPure argument else freshPure tree
-              _ -> freshPure tree
-            else freshPure tree
-        _ ->
-          if checked
-            then case foldStaticStringExpr (useTerm tree) of
-              Just folded -> freshPure (indexUses folded)
-              Nothing -> freshPure tree
-            else freshPure tree
+    UseApp function argument -> freshPure (rewriteApplicationFor checked tree function argument)
     UseLet name rep value body -> do
       shared <- specializeSharedValueRep name rep value body
       case shared of
@@ -4608,68 +4612,58 @@ passOwnedRaw :: CoreExpr -> Fresh UseTree
 passOwnedRaw = passOwnedFor False
 
 passOwnedFor :: Bool -> CoreExpr -> Fresh UseTree
-passOwnedFor checked expression = case expression of
+passOwnedFor checked expression = Fresh (\seed -> passOwnedAt checked expression seed)
+
+-- Traverse children in source order and pass the updated supply directly
+-- between siblings. Only bindings and case reductions need a Fresh action.
+passOwnedAt :: Bool -> CoreExpr -> Int -> (UseTree, Int)
+passOwnedAt checked expression seed = case expression of
   CLet _ _ _ _ ->
     if checked
-      then do
-        spine <- passSpineChecked expression
-        freshPure (materializeSpine spine)
-      else do
-        pending <- passPendingFor False expression
-        freshPure (materializePendingWith False pending)
+      then case runFresh (passSpineChecked expression) seed of
+        (spine, end) -> (materializeSpine spine, end)
+      else case runFresh (passPendingFor False expression) seed of
+        (pending, end) -> (materializePendingWith False pending, end)
   CLetRec bindings body ->
     if checked
-      then do
-        spine <- passSpineChecked expression
-        freshPure (materializeSpine spine)
-      else do
-        values <-
-          traverseFresh
-            ( \(name, rep, value) -> do
-                result <- passOwnedFor False value
-                freshPure (name, rep, result)
-            )
-            bindings
-        result <- passOwnedFor False body
-        rewriteUsedFor False (useRecRep values result)
-  _ -> do
-    normalized <- case expression of
-      CLam name rep body -> do
-        result <- passOwnedFor checked body
-        freshPure (useAbsRep name rep result)
-      CApp function argument -> do
-        a <- passOwnedFor checked function
-        b <- passOwnedFor checked argument
-        freshPure (useApp a b)
-      CJoin kind j params rhs body -> do
-        r <- passOwnedFor checked rhs
-        b <- passOwnedFor checked body
-        freshPure (useJoin kind j params r b)
-      CJoinRec kind defs body -> do
-        ds <-
-          traverseFresh
-            ( \(j, ps, rhs) -> do
-                r <- passOwnedFor checked rhs
-                freshPure (j, ps, r)
-            )
-            defs
-        b <- passOwnedFor checked body
-        freshPure (useJoinRec kind ds b)
-      CJump j args -> do
-        as <- traverseFresh (passOwnedFor checked) args
-        freshPure (useJump j as)
-      CCase subject mb rep alternatives -> do
-        value <- passOwnedFor checked subject
-        branches <-
-          traverseFresh
-            ( \(CoreAlt pattern body) -> do
-                result <- passOwnedFor checked body
-                freshPure (pattern, result)
-            )
-            alternatives
-        freshPure (useCaseFull value mb rep branches)
-      _ -> freshPure (indexUses expression)
-    rewriteUsedFor checked normalized
+      then case runFresh (passSpineChecked expression) seed of
+        (spine, end) -> (materializeSpine spine, end)
+      else
+        let binding (name, rep, value) = do
+              result <- passOwnedFor False value
+              freshPure (name, rep, result)
+         in case runFresh (traverseFresh binding bindings) seed of
+              (values, next) -> case passOwnedAt False body next of
+                (result, after) -> case runFresh (rewriteUsedFor False (useRecRep values result)) after of
+                  (term, end) -> (term, end)
+  CLam name rep body -> case passOwnedAt checked body seed of
+    (result, end) -> (useAbsRep name rep result, end)
+  CApp function argument -> case passOwnedAt checked function seed of
+    (a, next) -> case passOwnedAt checked argument next of
+      (b, end) ->
+        let term = rewriteApplicationFor checked (useApp a b) a b
+         in seq term (term, end)
+  CJoin kind j params rhs body -> case passOwnedAt checked rhs seed of
+    (r, next) -> case passOwnedAt checked body next of
+      (b, end) -> (useJoin kind j params r b, end)
+  CJoinRec kind defs body ->
+    let binding (j, ps, rhs) = do
+          r <- passOwnedFor checked rhs
+          freshPure (j, ps, r)
+     in case runFresh (traverseFresh binding defs) seed of
+          (ds, next) -> case passOwnedAt checked body next of
+            (b, end) -> (useJoinRec kind ds b, end)
+  CJump j args -> case runFresh (traverseFresh (passOwnedFor checked) args) seed of
+    (as, end) -> (useJump j as, end)
+  CCase subject mb rep alternatives ->
+    let branch (CoreAlt pattern body) = do
+          result <- passOwnedFor checked body
+          freshPure (pattern, result)
+     in case passOwnedAt checked subject seed of
+          (value, next) -> case runFresh (traverseFresh branch alternatives) next of
+            (branches, after) -> case runFresh (rewriteUsedFor checked (useCaseFull value mb rep branches)) after of
+              (term, end) -> (term, end)
+  _ -> let leaf = indexUses expression in seq leaf (leaf, seed)
 
 passOwned :: CoreExpr -> Fresh CoreExpr
 passOwned = passOwnedUsing False
