@@ -2772,8 +2772,8 @@ static NOINLINE void test28_abi_v10_packed_ctor_16b_compact_busy_and_guards(void
 }
 
 /* Leave only an interior or one-past address on the conservative stack.
- * A large environment spans several pin regions, and its children may
- * themselves occupy other regions in the same allocation block. */
+ * A large environment spans many 16-byte granules. Its children may
+ * start in the very next granule or share the same allocation block. */
 static NOINLINE uintptr_t build_interior_env(size_t offset) {
     MlfEnv *env = mlf_env_new(53);
     mlf_env_set(env, 0, mlf_constructor1(140, mk_small(81)));
@@ -2789,7 +2789,7 @@ static NOINLINE void check_interior_env(uintptr_t address, size_t offset) {
 
 static NOINLINE void test_interior_pin(void) {
     if (!mlf_nursery_span) return;
-    const size_t offsets[] = { 8u, 179u, 424u, 432u };
+    const size_t offsets[] = { 0u, 8u, 15u, 16u, 179u, 416u, 424u, 431u, 432u };
     for (size_t i = 0; i < sizeof(offsets)/sizeof(offsets[0]); ++i) {
         volatile uintptr_t address = build_interior_env(offsets[i]);
         scrub_stack_16kb();
