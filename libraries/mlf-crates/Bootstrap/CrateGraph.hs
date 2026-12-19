@@ -337,8 +337,6 @@ loadRaw info declarations readBytes digest references group env slots prepared o
 
 bindingKey scope i = G.key "Binding" (Source.declStable scope i)
 
-requireBindings scope ids = requireNodes (map (bindingKey scope) ids)
-
 -- In-memory SCC queries use the full ordered member list. Packing its
 -- stable definitions is the boundary to the generation and receipt formats.
 data GroupQuery = PreparedQuery | ScopeInventoryQuery | ScopeQuery | InferQuery | FinishQuery
@@ -375,37 +373,56 @@ recordInput identity value session = do
     ( mapEither
         ( \(digest, _) ->
             let leaf = G.recordDigest (G.inputKey identity) [] Nothing digest Nothing session
-             in snd (G.recordDigest identity [G.edge (fst leaf)] Nothing digest Nothing (snd leaf))
+             in G.recordDigest identity [G.edge (fst leaf)] Nothing digest Nothing (snd leaf)
         )
         encoded
     )
 
-recordInitialBindings scope values session = case values of
-  [] -> ioReturn (Right session)
-  (i, contract) : rest -> do
-    recorded <- recordInput (bindingKey scope i) (contractValue contract) session
-    case recorded of { Left e -> ioReturn (Left e); Right final -> recordInitialBindings scope rest final }
+-- Collect ordered reads while refreshing each provider. A current node
+-- already describes the exact dependency used by this group. Retaining it
+-- avoids rebuilding its framed key and searching the session a second time.
+demandNodes keyFor inputFor values session =
+  let collect active reversed remaining = case remaining of
+        [] -> ioReturn (Right (reverse reversed, active))
+        value : rest ->
+          let key = keyFor value
+           in case M.lookup compareString key (G.currentNodes active) of
+                Just node -> collect active (node : reversed) rest
+                Nothing -> case inputFor value of
+                  Left e -> ioReturn (Left e)
+                  Right input -> do
+                    recorded <- recordInput key input active
+                    case recorded of
+                      Left e -> ioReturn (Left e)
+                      Right (node, next) -> collect next (node : reversed) rest
+   in collect session [] values
 
--- Only observed imported contracts need graph nodes. Keep the immutable
--- initial inventory separate from subsequently inferred declarations so a
--- missing local producer can never be replaced by an input leaf.
-demandBindings scope initial ids session = case ids of
-  [] -> ioReturn (Right session)
-  identity : rest ->
-    if M.member compareString (bindingKey scope identity) (G.currentNodes session)
-      then demandBindings scope initial rest session
-      else case M.lookup Source.compareDecl identity initial of
-        Nothing -> ioReturn (Left "query dependency is not available")
-        Just contract -> do
-          recorded <- recordInitialBindings scope [(identity, contract)] session
-          case recorded of { Left e -> ioReturn (Left e); Right next -> demandBindings scope initial rest next }
+-- A missing local producer can never be replaced by an input leaf.
+-- Only the immutable initial inventory may supply an imported contract.
+demandBindings scope initial =
+  demandNodes
+    (bindingKey scope)
+    ( \identity -> case M.lookup Source.compareDecl identity initial of
+        Nothing -> Left "query dependency is not available"
+        Just contract -> Right (contractValue contract)
+    )
 
-demandInputs newtypes scope initial ids declarations session = do
-  bindings <- demandBindings scope initial ids session
-  case bindings of
+demandInputs newtypes scope initial slots declarations session = do
+  candidates <- demandBindings scope initial (Source.candidateIds slots) session
+  case candidates of
     Left e -> ioReturn (Left e)
-    Right ready ->
-      recordDatatypes newtypes (filter (\d -> not (M.member compareString (datatypeKey (D.datatypeName d)) (G.currentNodes ready))) declarations) ready
+    Right (candidateNodes, first) -> do
+      parameters <- demandBindings scope initial (Source.parameterIds slots) first
+      case parameters of
+        Left e -> ioReturn (Left e)
+        Right (bindingNodes, second) -> do
+          datatypes <-
+            demandNodes
+              (compose datatypeKey D.datatypeName)
+              (compose Right (datatypeInputValue newtypes))
+              declarations
+              second
+          ioReturn (mapEither (\(dataNodes, ready) -> (candidateNodes, bindingNodes, dataNodes, ready)) datatypes)
 
 datatypeInputValue newtypes declaration =
   let base = Open.declarationValue declaration
@@ -415,22 +432,6 @@ datatypeInputValue newtypes declaration =
             [ctor] -> Set.member compareString (D.constructorName ctor) newtypes
             _ -> False
    in if isNewtype then W.VNode 428 [base] else base
-
-recordDatatypes newtypes values session = case values of
-  [] -> ioReturn (Right session)
-  declaration : rest -> do
-    let wanted = datatypeKey (D.datatypeName declaration); value = datatypeInputValue newtypes declaration
-    recorded <- recordInput wanted value session
-    case recorded of { Left e -> ioReturn (Left e); Right final -> recordDatatypes newtypes rest final }
-
-requireNodes wanted session =
-  traverseEither
-    ( \identity ->
-        case M.lookup compareString identity (G.currentNodes session) of
-          Just node -> Right node
-          Nothing -> Left ("query dependency is not available: " ++ identity)
-    )
-    wanted
 
 candidateMetadata protected (role, name, _) =
   Q.node
@@ -1651,10 +1652,10 @@ preparedInputFor owned readTable previous slots prepared session =
 scopeInventory prepared = case Source.groupEvidenceCandidates prepared of
   (candidates, protected) -> W.VNode 422 (map (\candidate -> W.VText (candidateMetadata protected candidate)) candidates)
 
-scopeValue prepared dependencies =
+scopeValue inventoryValue dependencies =
   W.VNode
     423
-    [scopeInventory prepared, A.toList (A.toPair A.toText A.toText) (map G.edge dependencies)]
+    [inventoryValue, A.toList (A.toPair A.toText A.toText) (map G.edge dependencies)]
 
 rawValue = rawValueWith Open.encodeRaw
 
@@ -2000,38 +2001,30 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                     group = groupName names
                     rawKey = groupKey InferQuery slots
                 graphStarted <- G.clock statistics
-                source <- do
-                  demanded <- demandInputs newtypes scope initial (append (Source.candidateIds slots) (Source.parameterIds slots)) declarations session
-                  case demanded of
-                    Left e -> ioReturn (Left e)
-                    Right current ->
-                      preparedInputFor owned (Q.referenceTableReading (occurrences True)) preparedCache slots prepared current
-                case source of
+                demanded <- demandInputs newtypes scope initial slots declarations session
+                case demanded of
                   Left e -> ioReturn (Left e)
-                  Right ((sourceNode, first), nextPreparedCache) -> do
-                    let inventoryValue = scopeInventory prepared
-                        sharedInventory = emptyScopeInventory inventoryValue
-                        sharedScope = sharedInventory && null (Source.candidateIds slots)
-                        inventoryKey = if sharedInventory then emptyInventoryKey else G.inputKey (groupKey ScopeInventoryQuery slots)
-                        scopeKey = if sharedScope then emptyScopeKey else groupKey ScopeQuery slots
-                    scopeInput <- recordScopeCached sharedInventory (fst scopeHashes) inventoryKey [] inventoryValue first
-                    case scopeInput of
+                  Right (candidateNodes, bindingNodes, dataNodes, ready) -> do
+                    source <- preparedInputFor owned (Q.referenceTableReading (occurrences True)) preparedCache slots prepared ready
+                    case source of
                       Left e -> ioReturn (Left e)
-                      Right ((scopeLeaf, second), inventoryHash) ->
-                        case do
-                          candidateNodes <- requireBindings scope (Source.candidateIds slots) second
-                          bindingNodes <- requireBindings scope (Source.parameterIds slots) second
-                          dataNodes <- requireNodes (map (compose datatypeKey D.datatypeName) declarations) second
-                          Right (candidateNodes, bindingNodes, dataNodes) of
+                      Right ((sourceNode, first), nextPreparedCache) -> do
+                        let inventoryValue = scopeInventory prepared
+                            sharedInventory = emptyScopeInventory inventoryValue
+                            sharedScope = sharedInventory && null (Source.candidateIds slots)
+                            inventoryKey = if sharedInventory then emptyInventoryKey else G.inputKey (groupKey ScopeInventoryQuery slots)
+                            scopeKey = if sharedScope then emptyScopeKey else groupKey ScopeQuery slots
+                        scopeInput <- recordScopeCached sharedInventory (fst scopeHashes) inventoryKey [] inventoryValue first
+                        case scopeInput of
                           Left e -> ioReturn (Left e)
-                          Right (candidateNodes, bindingNodes, dataNodes) -> do
+                          Right ((scopeLeaf, second), inventoryHash) -> do
                             scoped <-
                               recordScopeCached
                                 sharedScope
                                 (snd scopeHashes)
                                 scopeKey
                                 (G.edge scopeLeaf : map G.edge candidateNodes)
-                                (scopeValue prepared candidateNodes)
+                                (scopeValue inventoryValue candidateNodes)
                                 second
                             case scoped of
                               Left e -> ioReturn (Left e)
@@ -2050,7 +2043,8 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                           if Source.usesIndexedTerms scope
                                             then templateInfoFor dataIdentity indexed currentParameters
                                             else Left "template needs indexed declarations"
-                                        references = append (map G.edge bindingNodes) (map G.edge dataNodes)
+                                        dataEdges = map G.edge dataNodes
+                                        references = append (map G.edge bindingNodes) dataEdges
                                         reads = append [G.edge sourceNode, G.edge scopeNode] references
                                         validated = G.validateExpected rawKey reads third
                                         previous = fst validated
@@ -2161,7 +2155,7 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                                     trial
                                                     env
                                                     slots
-                                                    (G.edge scopeNode : map G.edge dataNodes)
+                                                    (G.edge scopeNode : dataEdges)
                                                     (Source.openFinishRequestBatch finish)
                                                     fourth
                                                 case evidence of
@@ -2177,22 +2171,18 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                                             let final = Source.openFinalObject fragment body
                                                             demanded <- case Source.finalParameterIds slots contracts final of
                                                               Left e -> ioReturn (Left e)
-                                                              Right ids -> do
-                                                                loaded <- demandBindings scope initial ids afterEvidence
-                                                                ioReturn
-                                                                  ( bindEither
-                                                                      loaded
-                                                                      ( \current ->
-                                                                          mapEither
-                                                                            (\nodes -> (nodes, current))
-                                                                            (requireBindings scope ids current)
-                                                                      )
-                                                                  )
+                                                              Right ids ->
+                                                                -- Validation may restore absent rows, but no provider
+                                                                -- between demandInputs and finalization replaces a
+                                                                -- current Binding. Preserve exact order and multiplicity.
+                                                                if eqList (\a b -> Source.compareDecl a b == 0) ids (Source.parameterIds slots)
+                                                                  then ioReturn (Right (bindingNodes, afterEvidence))
+                                                                  else demandBindings scope initial ids afterEvidence
                                                             case demanded of
                                                               Left e -> ioReturn (Left e)
                                                               Right (finalBindings, afterInputs) -> do
                                                                 let bindingEdges = map G.edge finalBindings
-                                                                    finalRefs = append bindingEdges (map G.edge dataNodes)
+                                                                    finalRefs = append bindingEdges dataEdges
                                                                     reads =
                                                                       append
                                                                         [G.edge rawNode, G.edge sourceNode, G.edge scopeNode]
