@@ -1076,6 +1076,14 @@ static NOINLINE void test18_uninit_tail_zero_and_prefetch_ring(void) {
      * 16B CONSTRUCTOR_PACKED(1) must keep byte 7 == 0x00. */
     seed_embedded_env_tags_and_evacuate();
 
+    for (size_t count = 1; count <= 4; ++count) {
+        MlfEnv *empty = mlf_env_new(count);
+        for (size_t i = 0; i < count; ++i) {
+            MlfValue *slot;
+            memcpy(&slot, (const char *)empty + 8u + i * sizeof(slot), sizeof(slot));
+            require(slot == NULL, "new small environment must clear every slot");
+        }
+    }
     MlfEnv *env = mlf_env_new(1);
     mlf_env_set(env, 0, mk_small(1600));
     MlfValue *volatile pin_thunk = mlf_thunk(w4_a3_dummy_cb, env);
