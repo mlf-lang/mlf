@@ -37,7 +37,7 @@ data ScheduleCache
   = ScheduleCache
       (Map String String)
       (Map String J.Json)
-      (Map String (Artifact.CrateInterface, String))
+      (Map String ((Artifact.CrateInterface, String), Artifact.DependencyReceipt))
       (Map String Bool)
       (Map String (String, String))
       (Map String CachedNative)
@@ -559,7 +559,7 @@ cachedReadContract b path =
           Nothing -> readContract path
           Just (ScheduleCache digests jsons ifaces closures sources natives) ->
             case Map.lookup compareString path ifaces of
-              Just contract -> ioReturn (Right contract)
+              Just (contract, _) -> ioReturn (Right contract)
               Nothing ->
                 do
                   decoded <- readContract path
@@ -567,6 +567,7 @@ cachedReadContract b path =
                     Left message -> ioReturn (Left message)
                     Right contract ->
                       do
+                        receipt <- Artifact.newDependencyReceipt
                         stToIO
                           ( writeSTArray
                               slot
@@ -575,7 +576,7 @@ cachedReadContract b path =
                                   ( ScheduleCache
                                       digests
                                       jsons
-                                      (Map.insert compareString path contract ifaces)
+                                      (Map.insert compareString path (contract, receipt) ifaces)
                                       closures
                                       sources
                                       natives
@@ -1710,9 +1711,11 @@ checkCrateObjectsUsing ::
   J.Json ->
   [(String, Artifact.CrateInterface)] ->
   IO (Bool, J.Json)
-checkCrateObjectsUsing checkProven ownMetadata proof interfaces =
+checkCrateObjectsUsing = checkCrateObjectsRetaining Map.empty
+
+checkCrateObjectsRetaining receipts checkProven ownMetadata proof interfaces =
   do
-    let readObject = Artifact.readObjectWithInterfaces (S.map S.snd interfaces)
+    let readObject = Artifact.readObjectWithReceipts receipts Nothing (S.map S.snd interfaces)
     checked <-
       S.mapM
         ( \(metadata, iface) ->
@@ -1752,7 +1755,18 @@ checkCrateObjectsWith ::
   J.Json ->
   [(String, Artifact.CrateInterface)] ->
   IO (Bool, J.Json)
-checkCrateObjectsWith b = checkCrateObjectsUsing (provenCrateFilesWith b)
+checkCrateObjectsWith b ownMetadata proof interfaces = do
+  active <- case cacheSlot b of
+    Nothing -> ioReturn Nothing
+    Just slot -> stToIO (readSTArray slot 0)
+  let receipts = case active of
+        Nothing -> Map.empty
+        Just (ScheduleCache _ _ ifaces _ _ _) ->
+          let select (path, iface) = case Map.lookup compareString path ifaces of
+                Nothing -> Nothing
+                Just (_, receipt) -> Just (Artifact.crateId iface, receipt)
+           in Map.fromList compareString (S.mapMaybe select interfaces)
+  checkCrateObjectsRetaining receipts (provenCrateFilesWith b) ownMetadata proof interfaces
 
 checkCrateObjects ::
   String ->

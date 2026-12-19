@@ -442,6 +442,20 @@ graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scrat
   let reordered = iface "root" [dep "right" right, dep "left" left]
   need "canonical root comparison lost its normalization fallback"
     (names (resolve reordered) == Right ["seed", "leaf", "right", "left"])
+  -- Root comparison may normalize dependencies, but the metadata digest
+  -- preserves the original field order. Reuse needs the exact wire shape.
+  receipt <- Artifact.newDependencyReceipt
+  let retained = M.singleton "root" receipt
+      checkDigest value = do
+        T.Right expected <- Artifact.publicDependencyMetadata value
+        T.Right actual <- Artifact.dependencyMetadataUsing retained value
+        need "dependency receipt did not match the ordered fields" (expected == actual)
+        pure actual
+  first <- checkDigest root
+  again <- checkDigest root
+  different <- checkDigest reordered
+  original <- checkDigest root
+  need "dependency order did not invalidate metadata" (first == again && different /= first && original == first)
   -- Raw imports do not carry the inventory reader's validation. A bad
   -- contract must still fail before the empty object can be decoded.
   bytes <- P.newByteArray 0 0

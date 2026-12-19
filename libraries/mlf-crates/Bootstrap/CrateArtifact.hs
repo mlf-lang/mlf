@@ -5218,8 +5218,10 @@ readObjectWithDependencies path iface dependencies =
 readObjectWithInterfaces :: [CrateInterface] -> String -> CrateInterface -> IO (Either String CrateObject)
 readObjectWithInterfaces = readObjectWithInterfacesProfiled Nothing
 
-readObjectWithInterfacesProfiled profile available =
-  readObjectWithOpenReaderProfiled profile (openObjectDecoder profile (SuppliedInventory available))
+readObjectWithInterfacesProfiled = readObjectWithReceipts M.empty
+
+readObjectWithReceipts receipts profile available =
+  readObjectWithOpenReaderProfiled profile (openObjectDecoderWithReceipts receipts profile (SuppliedInventory available))
 
 -- Share admission and semantic fingerprints only within this immutable
 -- inventory. A different reader starts over, even for identical crate IDs.
@@ -5451,46 +5453,72 @@ openMetadata iface = QueryGraph.hashValue (openMetadataValue iface)
 -- The root receipt owns all of its bindings. Importers depend on the
 -- exported contracts; each used binding and declaration is also checked
 -- against the actual imported metadata by the open fragment reader.
-publicDependencyMetadata iface =
+publicDependencyMetadata iface = openMetadata (publicDependencyInterface iface)
+
+publicDependencyInterface iface =
   -- Programs share this compiler-owned Prelude with seed compilers. Keep
   -- its complete versioned contract and the existing digest unchanged.
   if eqString (crateId iface) builtinCrateIdentity
-    then openMetadata iface
+    then iface
     else case iface of
       CrateInterface n deps ms es is ds cs ins layouts bs entry fingerprint protected frontend ->
         let names = exportedBindingNames iface; exported pair = Set.member compareString (fst pair) names
-         in openMetadata
-              ( CrateInterface
-                  n
-                  deps
-                  ms
-                  es
-                  is
-                  ds
-                  cs
-                  ins
-                  layouts
-                  (filter exported bs)
-                  entry
-                  fingerprint
-                  (filter exported protected)
-                  frontend
-              )
+         in CrateInterface
+              n
+              deps
+              ms
+              es
+              is
+              ds
+              cs
+              ins
+              layouts
+              (filter exported bs)
+              entry
+              fingerprint
+              (filter exported protected)
+              frontend
+
+-- The receipt is produced by the ordinary canonical encoder. Path and
+-- crate ID only locate a candidate. A hit requires equality of every
+-- encoded field, including binder IDs and the order of repeated fields.
+data DependencyReceipt = DependencyReceipt (STArray IOWorld (Maybe Open.MetadataReceipt))
+
+newDependencyReceipt = do slot <- stToIO (newSTArray 1 Nothing); ioReturn (DependencyReceipt slot)
+
+dependencyMetadataUsing receipts iface = case M.lookup compareString (crateId iface) receipts of
+  Nothing -> publicDependencyMetadata iface
+  Just (DependencyReceipt slot) -> do
+    let fields = openMetadataFields (publicDependencyInterface iface)
+    previous <- stToIO (readSTArray slot 0)
+    case Open.cachedMetadataReceipt fields previous of
+      Just digest -> ioReturn (Right digest)
+      Nothing -> do
+        result <- Open.makeMetadataReceipt fields
+        case result of
+          Left message -> ioReturn (Left message)
+          Right receipt -> do
+            stToIO (writeSTArray slot 0 (Just receipt))
+            ioReturn (Right (Open.metadataReceiptHash receipt))
 
 dependencyAssociation root dependencies metadata = do
   imported <- mapM metadata (sortBy (\a b -> compareString (crateId a) (crateId b)) dependencies)
   ioReturn (mapEither (\closure -> Separate.pack (Open.metadataReceiptHash root : closure)) (sequenceEither imported))
 
-openPackageMetadataReceipt iface dependencies = do
+openPackageMetadataReceipt = openPackageMetadataReceiptUsing M.empty
+
+openPackageMetadataReceiptUsing receipts iface dependencies = do
   own <- Open.makeMetadataReceipt (openMetadataFields iface)
   case own of
     Left message -> ioReturn (Left message)
     Right root -> do
-      imported <- dependencyAssociation root dependencies publicDependencyMetadata
+      imported <- dependencyAssociation root dependencies (dependencyMetadataUsing receipts)
       ioReturn (mapEither (\digest -> (digest, root)) imported)
 
-openPackageMetadata iface dependencies = do
-  result <- openPackageMetadataReceipt iface dependencies
+openPackageMetadata = openPackageMetadataUsing M.empty
+
+openPackageMetadataUsing receipts iface dependencies = do
+  result <- openPackageMetadataReceiptUsing receipts iface dependencies
   ioReturn (mapEither fst result)
 
 makeOpenObject iface dependencies fragments = do
@@ -5604,7 +5632,9 @@ data OpenInputs
   | PortableDependencies (Either String [CrateInterface])
   | DirectImports (Either String [CrateInterface])
 
-openObjectDecoder profile inputs =
+openObjectDecoder = openObjectDecoderWithReceipts M.empty
+
+openObjectDecoderWithReceipts receipts profile inputs =
   let resolve = case inputs of
         SuppliedInventory available -> openInterfaceDependencies available
         PortableDependencies supplied -> \iface -> bindEither supplied (validateOpenDependencies iface)
@@ -5624,7 +5654,7 @@ openObjectDecoder profile inputs =
           Left e -> ioReturn (Left e)
           Right (compiler, interfaces) -> do
             let imported = filter (\i -> not (eqString (crateId i) (crateId iface))) interfaces
-            metadata <- Host.phaseIO profile "metadata_hash_ms" (openPackageMetadata iface imported)
+            metadata <- Host.phaseIO profile "metadata_hash_ms" (openPackageMetadataUsing receipts iface imported)
             loaded <- case metadata of
               Left message -> ioReturn (Left message)
               Right digest ->
