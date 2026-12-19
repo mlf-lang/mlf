@@ -62,6 +62,7 @@ run = bracket temporary cleanup $ \path -> do
   actual <- readRetained
   need "retained metadata skipped a fresh failing file read" (observe expected == observe actual)
   declarationInventoryChecks
+  parameterInventoryChecks
   graphChecks (path ++ ".graph")
   planPreludeChecks (path ++ ".plan")
   where
@@ -98,6 +99,32 @@ declarationInventoryChecks = do
 
 -- Load actual metadata through the normal reader, including a pre-admitted
 -- dependency and a repeated root after the diamond has been traversed.
+parameterInventoryChecks :: IO ()
+parameterInventoryChecks = do
+  let int = T.XCon "Int" []
+      bool = T.XCon "Bool" []
+      var = T.XTyVar 8
+      scheme = T.XForall var T.XBot (T.XArrow (T.XVar var) (T.XVar var))
+      row i = (T.XName i (H.literal ("α:binding-" ++ show i)), if even i then int else scheme)
+      entries = [row i | i <- [0..15]]
+      inventory = Open.parameterInventory [(hint,t) | (T.XName _ hint,t) <- entries]
+      term = T.XLet (T.XName 42 "value") (T.XIntTerm 7) (T.XConstructor "()" [])
+      stamp env ps = case Open.check env ps term of
+        T.Left msg -> Left (H.unpack msg)
+        T.Right f -> Right (H.unpack (Open.fingerprint f))
+      rename (T.XName i hint,t) = (T.XName (i + 100) hint,t)
+      change t = (fst (row 0),t) : drop 1 entries
+  env <- case Open.environment [] of
+    T.Left msg -> fail (H.unpack msg)
+    T.Right empty -> pure empty
+  let warmed = stamp (Open.withParameterInventory inventory env)
+  forM_ [[],entries,reverse entries,map rename entries,drop 9 entries,
+         change bool,change (T.XVar var),row 16:entries,row 0:entries] $ \ps ->
+    need "shared parameter fields changed fragment checking or its stamp" (warmed ps == stamp env ps)
+  case (warmed entries,warmed (change bool),warmed (map rename entries)) of
+    (Right x, Right y, Right z) -> need "parameter stamp lost current type or local binder" (x /= y && x /= z)
+    other -> fail (show other)
+
 graphChecks :: FilePath -> IO ()
 graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scratch) removeDirectoryRecursive $ \dir -> do
   let file name = H.literal (dir ++ "/" ++ name ++ ".mlfci")

@@ -1239,6 +1239,13 @@ tick = Parser (\s -> if ltInt s 1 then Stop else Next s (subInt s 1));
                         'instance Score Token where { score (Token value) = value };\n')
         calls = [f'score (Token (addInt x {i}))' for i in range(n)]
         expression = balanced(calls, lambda a, b: f'addInt ({a}) ({b})') if calls else '0'
+    elif family == 'repeated_evidence_scopes':
+        declarations = ('data Token = Token Int;\n'
+                        'class Score a where { score :: a -> Int };\n'
+                        'instance Score Token where { score (Token value) = addInt value 1 };\n')
+        declarations += ''.join(f'step{i} :: Int -> Int;\nstep{i} y = if eqString (showInt y) "0" then {i} else score (Token (addInt y {i}));\n'
+                                for i in range(n))
+        expression = balanced([f'step{i} x' for i in range(n)], lambda a,b: f'addInt ({a}) ({b})') if n else '0'
     elif family == 'visible_instance_inventory':
         rows = ['class Score a where { score :: a -> Int };',
                 'instance Score Int where { score x = x };']
@@ -1704,6 +1711,8 @@ def expected(family, n, x):
         return x + 2 * max(0, min(x, n-1)) + 1
     if family == 'scoped_ground_method_calls':
         return (n * x + n * (n - 1) // 2 + 2**63) % 2**64 - 2**63
+    if family == 'repeated_evidence_scopes':
+        return (n*x + n*(n-1)//2 + (n if x else 0) + 2**63) % 2**64 - 2**63
     if family == 'visible_instance_inventory':
         selected = min(1, n) if x < 0 else n
         return (x + 7*selected + 2**63) % 2**64 - 2**63
@@ -1783,7 +1792,7 @@ def generate_cells(out, cells, baseline_family=None):
             inputs = list(dict.fromkeys([-1, 0, n // 2, n - 1, n + 1]))
         elif family == 'wide_case':
             inputs = [-1, n//2, n, '--all']
-        elif family == 'visible_instance_inventory':
+        elif family in ('visible_instance_inventory', 'repeated_evidence_scopes'):
             inputs = [-2**63, -1, 0, 7, 2**63-1]
         elif family == 'closed_field_projection':
             inputs = [-2**63, -57, -1, 0, 1, 7, 12, 2**63-1]
