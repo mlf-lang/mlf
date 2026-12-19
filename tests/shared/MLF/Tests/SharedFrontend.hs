@@ -1835,6 +1835,15 @@ module MLF.Tests.SharedFrontend where {
     recursiveRight "frozen unary import" (Independent.checkClosed (Open.closedTerm direct));
     check "bounded import requires full elaboration"
       (isLeft (Inference.signedApplicationGroup (parameter constant) [] typed));
+    let { applied = XApply xa xb;
+      higher = XForall a (XBotKind (KArrow Star Star)) (XForall b XBot (XArrow applied applied));
+      unsigned value = [(,) (Index.fromInt 10) ((,,) "result" Nothing value)];
+      box = [DataDecl "Cell" ["a"] [ConstructorDecl "Cell" [Parameter "a"]]];
+      viaHigher = inferenceGroupCaseWithData (Inference.unsignedGroundIndexedIn Nothing) };
+    viaHigher "unsigned higher-kinded application" True box (parameter higher)
+      (unsigned (SApp use (SApp (SConstructor "Cell") (SIntLit 7))));
+    viaHigher "unsolved higher-kinded parameter retains principal type" False box (parameter higher)
+      (unsigned (SLam "x" Nothing (SApp use (SVar "x"))));
     groundGroupCase "ground imported identity" True (parameter identity)
       (row arrow (SLam "x" Nothing (SApp use (SVar "x"))));
     groundGroupCase "ground independent Bool and Int instantiations" True (parameter identity)

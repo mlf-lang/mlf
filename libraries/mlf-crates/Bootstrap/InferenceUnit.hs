@@ -2590,14 +2590,19 @@ groundUnsignedMember declaration = case declaration of
 -- Rank-one inputs provide only equations here. Dependent bounds or a
 -- result quantifier can choose a more specific instance and stay on the
 -- general path when an unannotated member references them.
+-- Higher-kinded bottom parameters are unconstrained too. An application
+-- in a monotype adds a structural equation, handled by groundUnifyApplication.
+-- The target checker still verifies every inferred type argument's kind.
 groundPrincipalScheme scheme =
   let prefix ty = case ty of
         XForall _ XBot body -> prefix body
+        XForall _ (XBotKind _) body -> prefix body
         _ -> monotype ty
       monotype ty = case ty of
         XVar _ -> True
         XArrow from to -> monotype from && monotype to
         XCon _ fields -> all monotype fields
+        XApply f a -> monotype f && monotype a
         _ -> False
    in prefix scheme
 
