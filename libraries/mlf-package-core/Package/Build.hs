@@ -1700,7 +1700,7 @@ checkCrateObjectsUsing ::
   IO (Bool, J.Json)
 checkCrateObjectsUsing checkProven ownMetadata proof interfaces =
   do
-    let allIfaces = S.map S.snd interfaces
+    let readObject = Artifact.readObjectWithInterfaces (S.map S.snd interfaces)
     checked <-
       S.mapM
         ( \(metadata, iface) ->
@@ -1712,7 +1712,7 @@ checkCrateObjectsUsing checkProven ownMetadata proof interfaces =
               if reused
                 then ioReturn (True, True)
                 else do
-                  object <- Artifact.readObjectWithInterfaces allIfaces (Artifact.objectPath metadata) iface
+                  object <- readObject (Artifact.objectPath metadata) iface
                   ioReturn (S.either (\_ -> False) (\_ -> True) object, False)
         )
         interfaces

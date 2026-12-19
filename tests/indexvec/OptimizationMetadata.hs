@@ -155,6 +155,27 @@ graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scrat
   order <- load done ["root","left"]
   need "dependency graph changed seeded postorder or duplicated a shared path"
     (order == Right (map file ["seed","leaf","left","right","root"]))
+  let inventory = [seed, leaf, left, right, root]
+      resolve = Artifact.openInterfaceDependencies inventory
+      names result = case result of
+        T.Left message -> Left (H.unpack message)
+        T.Right rows -> Right (map (H.unpack . Artifact.crateId) rows)
+      changed = Artifact.CrateInterface "leaf" [dep "seed" seed] ["Leaf"]
+        [("Leaf", [])] [("Leaf", [])] [] [] [] [] [] "" "object" [] Modules.emptyFrontendMetadata
+  need "sibling leaked into the selected dependency closure"
+    (names (resolve left) == Right ["seed", "leaf"])
+  need "reusing supplied interfaces changed diamond postorder"
+    (names (resolve root) == Right ["seed", "leaf", "left", "right"])
+  need "supplied root mismatch overlooked after a successful read"
+    (names (resolve changed) == Left "open crate supplied root metadata mismatch")
+  need "a new inventory reused the previous leaf fingerprint"
+    (names (Artifact.openInterfaceDependencies [seed, changed, left] left) ==
+      Left "stale crate dependency interface: left requires a different leaf; recompile left")
+  need "invalid disconnected header escaped inventory admission"
+    (names (Artifact.openInterfaceDependencies (iface "" [] : inventory) root) ==
+      Left "incomplete crate metadata")
+  need "an independent root escaped validation"
+    (names (resolve (iface "" [])) == Left "incomplete crate metadata")
   save "leaf" (iface "leaf" [dep "root" root])
   cycleResult <- load done ["root"]
   need "metadata cycle lost the active path order"

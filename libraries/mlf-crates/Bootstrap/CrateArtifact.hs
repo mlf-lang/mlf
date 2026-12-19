@@ -2753,21 +2753,23 @@ linkCheckedClosure profile admitPrelude retained interfaces compiledRoot =
           [] -> ioReturn (Left "no root crate metadata")
           (_, root) : _ -> link (crateId root)
 
-readClosureObject profile retained available (metadata, expected) =
-  let path = objectPath metadata
-      ordinary = readObjectWithInterfacesProfiled profile available path expected
-   in case M.lookup compareString metadata retained of
-        Just object@(OpenCrateObject saved _) ->
-          if not (sameAdmittedInterface expected saved)
-            then ordinary
-            else do
-              bytes <- Storage.readRaw path
-              case bytes of
-                Left _ -> ordinary
-                Right input -> do
-                  digest <- byteArrayDigest input
-                  if eqString digest (crateObjectFingerprint saved) then ioReturn (Right object) else ordinary
-        _ -> ordinary
+readClosureObject profile retained available =
+  let readFromDisk = readObjectWithInterfacesProfiled profile available
+   in \(metadata, expected) ->
+        let path = objectPath metadata
+            ordinary = readFromDisk path expected
+         in case M.lookup compareString metadata retained of
+              Just object@(OpenCrateObject saved _) ->
+                if not (sameAdmittedInterface expected saved)
+                  then ordinary
+                  else do
+                    bytes <- Storage.readRaw path
+                    case bytes of
+                      Left _ -> ordinary
+                      Right input -> do
+                        digest <- byteArrayDigest input
+                        if eqString digest (crateObjectFingerprint saved) then ioReturn (Right object) else ordinary
+              _ -> ordinary
 
 linkFile path =
   do
@@ -5196,23 +5198,36 @@ readObjectWithInterfaces :: [CrateInterface] -> String -> CrateInterface -> IO (
 readObjectWithInterfaces = readObjectWithInterfacesProfiled Nothing
 
 readObjectWithInterfacesProfiled profile available =
-  readObjectWithOpenReaderProfiled
-    profile
-    (\bytes iface -> decodeOpenObjectProfiled profile bytes iface (openInterfaceDependencies available iface))
+  let dependencies = openInterfaceDependencies available
+   in readObjectWithOpenReaderProfiled
+        profile
+        (\bytes iface -> decodeOpenObjectProfiled profile bytes iface (dependencies iface))
 
+-- Share admission and semantic fingerprints only within this immutable
+-- inventory. A different reader starts over, even for identical crate IDs.
 openInterfaceDependencies :: [CrateInterface] -> CrateInterface -> Either String [CrateInterface]
-openInterfaceDependencies available iface = do
-  uniqueNames "supplied crate identity" (map crateId available)
-  mapM_ validateInterface available
-  let supplied = interfaceMap available
-  case M.lookup compareString (crateId iface) supplied of
-    Nothing -> Right ()
-    Just actual ->
-      ensure
-        (sameInterface actual iface)
-        "open crate supplied root metadata mismatch"
-  closure <- dependencyClosure supplied [crateId iface] [] (map dependencyId (crateDependencies iface))
-  validateOpenDependencies iface closure
+openInterfaceDependencies available =
+  let admitted = do
+        uniqueNames "supplied crate identity" (map crateId available)
+        mapM_ validateInterface available
+      supplied = interfaceMap available
+      checkDependencies = validateDependencies supplied
+   in \iface -> do
+        admitted
+        case M.lookup compareString (crateId iface) supplied of
+          Nothing -> Right ()
+          Just actual ->
+            ensure
+              (sameInterface actual iface)
+              "open crate supplied root metadata mismatch"
+        -- dependencyClosure visits each reachable name once and rejects
+        -- cycles back to the root. Every selected interface was validated
+        -- above. The caller's root may be separate and still needs checking.
+        closure <- dependencyClosure supplied [crateId iface] [] (map dependencyId (crateDependencies iface))
+        validateInterface iface
+        _ <- traverseEither checkDependencies (iface : closure)
+        _ <- traverseEither (validateExportBoundary supplied) (iface : closure)
+        Right closure
 
 readObjectWithOpenReader ::
   (ByteArray -> CrateInterface -> IO (Either String CrateObject)) ->
