@@ -62,6 +62,7 @@ module Bootstrap.OpenFragment
     metadataReceiptHash,
     withMetadataReceipt,
     cachedMetadata,
+    cachedMetadataReceipt,
   )
 where
 
@@ -1478,7 +1479,9 @@ withMetadataReceipt receipt (Package metadata fragments bytes digest _) = do
     "open object metadata receipt mismatch"
   Right (Package metadata fragments bytes digest (Just receipt))
 
-cachedMetadata fields (Package _ _ _ _ receipt) = case receipt of
+cachedMetadata fields (Package _ _ _ _ receipt) = cachedMetadataReceipt fields receipt
+
+cachedMetadataReceipt fields receipt = case receipt of
   Just (MetadataReceipt before bindings after digest) -> case Structure.crateMetadataParts fields of
     (_, before2, bindings2, after2) ->
       if eqList sameSyntax before before2
