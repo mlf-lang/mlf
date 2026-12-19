@@ -253,6 +253,13 @@ walk depth value = if ltInt depth 1 then value else walk (subInt depth 1) (addIn
         declarations = ('dispatch :: [] String -> Int;\n'
                         f'dispatch args = case args of {{ {rows}_ -> 0 }};\n')
         expression = 'dispatch ["emit", concatString "mode" (showInt x)]'
+    elif family == 'overloaded_literal_chunks':
+        chunks = [f'"{chr(65 + i % 26)}"' for i in range(n)] + ['"!"']
+        declarations = ('message :: String;\n'
+                        'message = concatStringList [' + ','.join(chunks) + '];\n')
+        expression = ('let { size = stringLength message; '
+                      'at = if ltInt x 0 then subInt size 1 else remInt x size } in '
+                      'addInt (mulInt size 257) (stringCodeAt message at)')
     elif family == 'module_string_literals' and n:
         common = ['coerce', 'Prelude', 'Bool', 'Dict_' + 'x' * 64]
         def select(start, stop):
@@ -1391,6 +1398,9 @@ def expected(family, n, x):
         return 0 if x < 0 else x + min(x, n - 1) + 1
     if family == 'recursive_worker_callbacks':
         return n * (x + n) if n else x
+    if family == 'overloaded_literal_chunks':
+        index = n if x < 0 else x % (n + 1)
+        return (n + 1) * 257 + (33 if index == n else 65 + index % 26)
     if family == 'module_string_literals':
         if not n:
             return x
@@ -1715,7 +1725,9 @@ def generate_cells(out, cells, baseline_family=None):
         directory = out/identity; directory.mkdir()
         source = directory/'Main.hs'; source.write_text(program(source_family,n))
         inputs = [-1,0,n+3] if family == 'recursive_ring' else [-1,0,7]
-        if family == 'module_string_literals':
+        if family == 'overloaded_literal_chunks':
+            inputs = list(dict.fromkeys([-1, 0, 25, 26, n - 1, n, n + 1]))
+        elif family == 'module_string_literals':
             inputs = list(dict.fromkeys([-1, 0, 1, 2, 3, 4, n//2, n-1, n+1]))
         elif family == 'recursive_checker_alternatives':
             inputs = list(dict.fromkeys([-1, 0, n // 2, n - 1, n + 1]))

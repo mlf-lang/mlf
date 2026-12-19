@@ -4769,6 +4769,27 @@ wave5bChecks = do
         IR.CCase s _ _ alts -> containsPrim target s || any (\(IR.CoreAlt _ r) -> containsPrim target r) alts
         _ -> False
 
+  -- The early projection uses constructor and binder identity. A recursive
+  -- declaration group can contain the dictionary, selector, and their caller.
+  let selector c = lamE (name 2) (caseE (var 2)
+        [IR.CoreAlt (T.XConstructorPattern c [T.Just (name 3)]) (var 3)])
+      dict field = appE (IR.CCon "Op") field
+      declarations target payload body =
+        letRecE [(name 1, selector target), (name 4, dict payload)] body
+      call = appE (var 1) (var 4)
+      project decls term = fst (O.runFresh (O.fixedPointsWithFields (O.closedFields decls) term) 800)
+      known = declarations "Op" (IR.CPrim T.PAddInt) call
+      other = declarations "Other" (IR.CPrim T.PAddInt) call
+      dynamic = declarations "Op" (var 5) call
+      shadow = declarations "Op" (IR.CPrim T.PAddInt) (lamE (name 4) call)
+      expectedShadow = lamE (name 0) (appE (selector "Op") (var 0))
+  check "resolve a known unary field before inlining" True
+    (X.equalErased (IR.CPrim T.PAddInt) (project known call))
+  check "different constructor preserves the case" True (X.equalErased call (project other call))
+  check "unknown field keeps the selector" True (X.equalErased call (project dynamic call))
+  check "freshening keeps a shadowed dictionary dynamic" True
+    (X.equalErased (O.optimizeChecked expectedShadow) (O.optimizeChecked shadow))
+
   -- 1. PTextFromChars (PTextToChars (CString s)) -> CString s, positive & non-literal negative control
   check "Wave 5B folds PTextFromChars (PTextToChars (CString s)) to bare CString"
     (Just "hello-mlf")

@@ -1230,8 +1230,49 @@ ordinaryConstructorApplications known expression =
   ordinaryConstructorApplicationsInt (nameMapToIntMap known) expression
 
 fixedPoints :: CoreExpr -> Fresh CoreExpr
-fixedPoints expression =
+fixedPoints = fixedPointsWithFields IM.empty
+
+-- The checked pipeline has freshened every binder before this pass. A
+-- declaration whose entire RHS is a unary constructor applied to a primitive
+-- can therefore be paired with its selector by identity, even in recursive
+-- groups. Neither RHS captures a local name. Resolve these calls before the
+-- inliner duplicates the selector lambda and its case at every use.
+data ClosedField = PrimitiveSelector String | PrimitiveField String Primitive
+
+closedFields :: CoreExpr -> IntMap ClosedField
+closedFields expression =
+  let record known (name, _, rhs) = case rhs of
+        CApp (CCon c) (CPrim p) -> IM.insert (nameId name) (PrimitiveField c p) known
+        _ -> case unaryConstructorUse rhs of
+          Just (SelectsField c) -> IM.insert (nameId name) (PrimitiveSelector c) known
+          _ -> known
+      collect known term = case term of
+        CLet name rep rhs body ->
+          let next = record known (name, rep, rhs)
+           in seq next (collect next body)
+        CLetRec defs body ->
+          let next = L.foldlStrict record known defs
+           in seq next (collect next body)
+        _ -> known
+   in collect IM.empty expression
+
+fixedPointsWithFields :: IntMap ClosedField -> CoreExpr -> Fresh CoreExpr
+fixedPointsWithFields fields expression =
   case expression of
+    CApp (CVar selector) (CVar value) ->
+      case IM.lookup (nameId selector) fields of
+        Just (PrimitiveSelector wanted) -> case IM.lookup (nameId value) fields of
+          Just (PrimitiveField actual p) ->
+            if eqString wanted actual then freshPure (CPrim p) else freshPure expression
+          _ -> freshPure expression
+        _ -> freshPure expression
+    -- A method call can now expose a static literal. Fold it here so the
+    -- constructor pass sees the same closed fields as a direct primitive call.
+    CApp fn@(CApp (CVar _) (CVar _)) arg -> do
+      function <- fixedPointsWithFields fields fn
+      argument <- fixedPointsWithFields fields arg
+      let call = CApp function argument
+      freshPure (L.fromMaybe call (foldStaticStringExpr call))
     CLam f fRep (CLet g _ (CLam r _ (CCase (CVar r1) Nothing _ [CoreAlt (XConstructorPattern c [Just next]) (CApp (CVar f1) (CApp (CVar next1) (CVar r2)))])) (CApp (CVar g1) (CApp (CCon c1) (CVar g2)))) ->
       if ( eqName f f1
              && ( eqName r r1
@@ -1248,8 +1289,8 @@ fixedPoints expression =
                 fRep
                 (CLetRec [(loop, RepPtr, CApp (CVar f) (CVar loop))] (CVar loop))
             )
-        else children fixedPoints expression
-    _ -> children fixedPoints expression
+        else children (fixedPointsWithFields fields) expression
+    _ -> children (fixedPointsWithFields fields) expression
 
 atom :: CoreExpr -> Bool
 atom expression =
@@ -5393,7 +5434,7 @@ optimizeLetSharing checked cleanInput expression =
   do
     unique <- copyInt IM.empty (if checked then L.fst (liveDeclarationSpineIds expression) else expression)
     clean <- cleanInput unique
-    recursive <- fixedPoints clean
+    recursive <- fixedPointsWithFields (if checked then closedFields clean else IM.empty) clean
     let arities = constructorArities recursive
     lifted <- liftConstructorFieldsFor checked arities recursive
     result <-
@@ -6160,7 +6201,7 @@ optimizeCheckedOriginsWith trackAll tracked expression =
               let workAfterUnique =
                     do
                       clean <- checkedIdentitiesInt IM.empty unique
-                      recursive <- fixedPoints clean
+                      recursive <- fixedPointsWithFields (closedFields clean) clean
                       let arities = constructorArities recursive
                       lifted <- liftConstructorFieldsFor True arities recursive
                       (simple, cached, converged) <- stableDeclarationIterationsCachedWithUse indexedSpineUseClass arities 16 IM.empty lifted
