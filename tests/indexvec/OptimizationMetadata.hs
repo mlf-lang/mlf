@@ -61,6 +61,7 @@ run = bracket temporary cleanup $ \path -> do
   expected <- Artifact.readInterface file
   actual <- readRetained
   need "retained metadata skipped a fresh failing file read" (observe expected == observe actual)
+  denseTableChecks
   declarationInventoryChecks
   parameterInventoryChecks
   graphChecks (path ++ ".graph")
@@ -97,8 +98,6 @@ declarationInventoryChecks = do
     T.Left _ -> pure ()
     T.Right _ -> fail "declaration inventory bypassed duplicate checking"
 
--- Load actual metadata through the normal reader, including a pre-admitted
--- dependency and a repeated root after the diamond has been traversed.
 parameterInventoryChecks :: IO ()
 parameterInventoryChecks = do
   let int = T.XCon "Int" []
@@ -124,6 +123,41 @@ parameterInventoryChecks = do
   case (warmed entries,warmed (change bool),warmed (map rename entries)) of
     (Right x, Right y, Right z) -> need "parameter stamp lost current type or local binder" (x /= y && x /= z)
     other -> fail (show other)
+
+-- Supply explicit physical tables. The normal writer would intern the
+-- duplicates before the reader could exercise either rejection path.
+denseTableChecks :: IO ()
+denseTableChecks = do
+  let expect (T.Left msg) = fail (H.unpack msg)
+      expect (T.Right value) = pure value
+      rejected tables = do
+        layout <- expect (Wire.layout Wire.defaultLimits tables)
+        bytes <- Wire.encodeTables 7 layout tables >>= expect
+        result <- Wire.decodeGraph Wire.defaultLimits 7 bytes
+        case result of
+          T.Left message -> need "repeated node changed diagnostic"
+            (H.unpack message == "duplicate binary structural node")
+          T.Right _ -> fail "accepted duplicate structural node"
+      pentad = Wire.ENode 7 [1,0,1,0,0]
+      scalars = [Wire.EInt 0, Wire.EInt 1]
+  rejected (Wire.Tables [Wire.Symbol "a" 1] [Wire.EText 0, Wire.EText 0] [0,1] 1 2 2 0)
+  rejected (Wire.Tables [] (scalars ++ [pentad, pentad]) [0,1,2,3] 0 4 4 10)
+  rejected (Wire.Tables [] (scalars ++ [Wire.ENode 8 [1], pentad, pentad]) [0,1,2,3,4] 0 5 5 11)
+  -- Reuse a constructor after its first possible slot has left the
+  -- writer's active page. A second parent sharing the newest child must
+  -- remain distinct even though its tag and arity also match.
+  let a = Wire.VInt 0
+      b = Wire.VInt 1
+      parent = Wire.VNode 7 [b,a,b,a,a]
+      other = Wire.VNode 7 [b,a,b,a,b]
+      roots = [a,b,parent] ++ map Wire.VInt [2..70] ++ [other,parent,other]
+  bytes <- Wire.encode Wire.defaultLimits 7 roots >>= expect
+  graph <- Wire.decodeGraph Wire.defaultLimits 7 bytes >>= expect
+  need "distant parent index changed canonical wire order"
+    (Wire.graphRoots graph == [0..71] ++ [72,2,72])
+
+-- Load actual metadata through the normal reader, including a pre-admitted
+-- dependency and a repeated root after the diamond has been traversed.
 
 graphChecks :: FilePath -> IO ()
 graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scratch) removeDirectoryRecursive $ \dir -> do

@@ -762,9 +762,20 @@ planText
 entryEdges :: Entry -> Int
 entryEdges entry = case entry of ENode _ children -> length children; _ -> 0
 
+-- For a nonempty constructor, every identical occurrence has the same
+-- newest child. Its first possible slot is therefore shared by the writer
+-- and the dense reader. Scalars and nullary nodes use the full index.
+newestChild :: Entry -> Int
+newestChild entry = case entry of
+  ENode _ [a] -> a
+  ENode _ [a, b] -> max a b
+  ENode _ [a, b, c] -> max a (max b c)
+  ENode _ (a : rest) -> foldlStrict max a rest
+  _ -> 0 - 1
+
 internPlannedDirect :: Entry -> NodeIndex -> Int -> [Entry] -> KeyIndex (V.IndexVec Int Entry) -> Either Int NodeIndex
 internPlannedDirect entry keys count entries pages =
-  let child = case entry of ENode _ [a] -> a; ENode _ [a, b] -> max a b; _ -> (0 - 1)
+  let child = newestChild entry
       ordinal = child + 1
    in if child < 0
         then internNodeInsert entry count keys
@@ -4374,6 +4385,32 @@ canonicalDenseTasks nodes next tasks = case tasks of
                   (WalkIds children : CloseId index : WalkIds more : rest)
               _ -> canonicalDenseTasks nodes next (CloseId index : WalkIds more : rest)
 
+-- Every child was checked to precede this entry. At newestChild + 1 the
+-- constructor is necessarily fresh, so the dense slot itself is its index.
+-- Later occurrences must check that slot *and* the ordinary full-key index.
+-- Symbol IDs below nextSymbol have already appeared exactly once, in order.
+internDecodedEntry ::
+  V.FixedBuilder IOWorld DecodeId DenseInput ->
+  Int ->
+  Int ->
+  Entry ->
+  NodeIndex ->
+  IO (Either Int NodeIndex)
+internDecodedEntry builder index nextSymbol entry keys = case entry of
+  EText symbol -> ioReturn (if symbol < nextSymbol then Left symbol else Right keys)
+  _ ->
+    let child = newestChild entry
+        ordinal = child + 1
+        ordinary = internNodeInsert entry index keys
+     in if child < 0
+          then ioReturn ordinary
+          else
+            if ordinal == index
+              then ioReturn (Right keys)
+              else do
+                prior <- stToIO (V.fixedGet builder (V.fromInt ordinal))
+                ioReturn (if compareEntry (denseInputEntry prior) entry == 0 then Left ordinal else ordinary)
+
 getDenseNodesIO ::
   Limits ->
   IntMap Symbol ->
@@ -4404,54 +4441,56 @@ getDenseNodesIO limits symbols builder posRef bytes position end symbolCount cou
       entryResult <- readEntryCursorIO bytes posRef position end nodeWidth symbolWidth index symbolCount remainingEdges
       case entryResult of
         Left message -> ioReturn (Left message)
-        Right entry -> case internNodeInsert entry index keys of
-          Left _ -> ioReturn (Left "duplicate binary structural node")
-          Right nextKeys -> do
-            nextPos <- readIntArray posRef 0
-            let nextEdges = remainingEdges - entryEdges entry
-                step followingSymbol = do
-                  stored <- stToIO (denseInsert limits symbols builder index entry)
-                  case stored of
-                    Left message -> ioReturn (Left message)
-                    Right _ ->
-                      let nextIndex = index + 1
-                       in seq
-                            nextKeys
-                            ( seq
-                                followingSymbol
-                                ( seq
-                                    nextEdges
-                                    ( seq
-                                        nextIndex
-                                        ( seq
-                                            nextPos
-                                            ( getDenseNodesIO
-                                                limits
-                                                symbols
-                                                builder
-                                                posRef
-                                                bytes
-                                                nextPos
-                                                end
-                                                symbolCount
-                                                count
-                                                nodeWidth
-                                                symbolWidth
-                                                nextIndex
-                                                followingSymbol
-                                                nextEdges
-                                                nextKeys
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-            case entry of
-              EText symbol ->
-                if symbol /= nextSymbol
-                  then ioReturn (Left "noncanonical binary symbol first-use order")
-                  else step (nextSymbol + 1)
-              _ -> step nextSymbol
+        Right entry -> do
+          interned <- internDecodedEntry builder index nextSymbol entry keys
+          case interned of
+            Left _ -> ioReturn (Left "duplicate binary structural node")
+            Right nextKeys -> do
+              nextPos <- readIntArray posRef 0
+              let nextEdges = remainingEdges - entryEdges entry
+                  step followingSymbol = do
+                    stored <- stToIO (denseInsert limits symbols builder index entry)
+                    case stored of
+                      Left message -> ioReturn (Left message)
+                      Right _ ->
+                        let nextIndex = index + 1
+                         in seq
+                              nextKeys
+                              ( seq
+                                  followingSymbol
+                                  ( seq
+                                      nextEdges
+                                      ( seq
+                                          nextIndex
+                                          ( seq
+                                              nextPos
+                                              ( getDenseNodesIO
+                                                  limits
+                                                  symbols
+                                                  builder
+                                                  posRef
+                                                  bytes
+                                                  nextPos
+                                                  end
+                                                  symbolCount
+                                                  count
+                                                  nodeWidth
+                                                  symbolWidth
+                                                  nextIndex
+                                                  followingSymbol
+                                                  nextEdges
+                                                  nextKeys
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+              case entry of
+                EText symbol ->
+                  if symbol /= nextSymbol
+                    then ioReturn (Left "noncanonical binary symbol first-use order")
+                    else step (nextSymbol + 1)
+                _ -> step nextSymbol
 
 getDenseRootsIO ::
   Limits ->
