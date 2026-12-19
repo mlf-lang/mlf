@@ -37,6 +37,7 @@
     "higher_order_chain": {"label": "Higher-order composition chain", "default": true, "work": "n nested higher-order compositions"},
     "local_functions": {"label": "Local let-bound functions", "default": true, "work": "flat functions placed inside one local let"},
     "wide_case": {"label": "Wide constructor dispatch", "default": true, "work": "a runtime decision selects one of n constructors, followed by a single exhaustive n-arm case"},
+    "inferred_callback_domains": {"label": "Inferred callback domains", "default": false, "work": "n functions abstract the input of a callback after a closed argument, with both Bool and Int calls"},
     "inferred_selector_arguments": {"label": "Inferred selector arguments", "default": false, "work": "n unsigned workers pass a polymorphic field selector to a higher-order function with a closed domain"},
     "inferred_constructor_applications": {"label": "Inferred constructor applications", "default": false, "work": "n unsigned functions each instantiate a higher-kinded identity at a concrete constructor and element type"},
     "local_recursive_pairs": {"label": "Local recursive pairs", "default": false, "work": "n inferred workers use local, mutually recursive functions that share an outer parameter and stop at alternating depths"},

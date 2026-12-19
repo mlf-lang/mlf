@@ -1274,6 +1274,13 @@ tick = Parser (\s -> if ltInt s 1 then Stop else Next s (subInt s 1));
         last = f'(B{n-1} y)' if n else 'y'
         expression = ('let { ident a = a; b = ident (ltInt x 0); y = ident x } '
                       f'in if b then score {first} else score {last}')
+    elif family == 'inferred_callback_domains':
+        declarations = ('fromInt :: Int -> Int;\nfromInt v = addInt v 1;\n'
+                        'fromFlag :: Bool -> Int;\nfromFlag b = if b then 1 else 2;\n')
+        declarations += ''.join(f'step{i} bias f v = addInt (subInt bias {i}) (f v);\n'
+                                for i in range(n))
+        terms = [f'addInt (step{i} x fromInt x) (step{i} x fromFlag (ltInt x 0))' for i in range(n)]
+        expression = balanced(terms, lambda a,b: f'addInt ({a}) ({b})') if n else '0'
     elif family == 'inferred_selector_arguments':
         declarations = ('data Cell a = Cell a;\n'
                         'pick (Cell value) ignored = value;\n'
@@ -1770,6 +1777,9 @@ def expected(family, n, x):
     if family == 'visible_instance_inventory':
         selected = min(1, n) if x < 0 else n
         return (x + 7*selected + 2**63) % 2**64 - 2**63
+    if family == 'inferred_callback_domains':
+        per_call = 3*x + (2 if x < 0 else 3)
+        return (n*per_call - n*(n-1) + 2**63) % 2**64 - 2**63
     if family == 'inferred_selector_arguments':
         return (n*x + n*(n-1)//2 + 2**63) % 2**64 - 2**63
     if family == 'inferred_constructor_applications':
