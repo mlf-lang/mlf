@@ -1850,6 +1850,13 @@ module MLF.Tests.SharedFrontend where {
       project = SApp (SApp use (SApp (SConstructor "Cell") (SIntLit 8))) (SIntLit 0) };
     viaHigher "selector result depends on an earlier parameter" True box (parameter selector)
       (unsigned (SApp project (SBoolLit True)));
+    let { selectInt = XArrow (XCon "Cell" [recursiveInt]) (XArrow recursiveInt (XArrow recursiveBool recursiveInt));
+          consumer = (,,) (Index.fromInt 4) "consume" (XArrow selectInt recursiveInt);
+          feed = SApp (SGlobal (Index.fromInt 4) "consume") use };
+    viaHigher "a higher-order argument determines every selector variable" True box
+      (consumer : parameter selector) (unsigned feed);
+    viaHigher "bare selector without a closed demand retains its scheme" False box
+      (parameter selector) (unsigned use);
     check "result variable in a selector argument prevents elimination"
       (isNothing (Inference.groundBoundArrow b result (XArrow (XCon "Cell" [xb]) xb)));
     let { localBody value = SLet "id" localIdentity

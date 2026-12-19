@@ -1757,7 +1757,10 @@ groundUse state binding = case binding of
           GroundApply f a -> GroundApply (image f) (image a)
      in Right (term, image ty, after)
   Just (GroundLocal name ty) -> Right (GroundLiteral (XVarTerm name), ty, state)
-  Just (GroundPrincipalSelector _ _ _) -> Left "inferred selector must be fully applied"
+  -- A higher-order consumer can determine the selector's whole monotype.
+  -- The ordinary import instantiation must account for every result bound
+  -- and produce a closed proof. A polymorphic remainder still falls back.
+  Just (GroundPrincipalSelector name ty _) -> groundUse state (Just (GroundImport name ty))
   Just (GroundArrowOperand ordinary _) -> groundUse state (Just ordinary)
   Just (GroundPreparedImport _ _ instantiate) -> instantiate state
   Just (GroundUnaryImport name ty _ _ _) -> groundUse state (Just (GroundImport name ty))
