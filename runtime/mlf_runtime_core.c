@@ -460,7 +460,7 @@ typedef struct NurseryBlock {
     char *start;
     char *bump;
     uint16_t pin_streak;
-    uint64_t pin_mask; /* transient pin regions for this collection */
+    uint64_t pin_bits[MLF_NURSERY_MAX_WORDS]; /* retained starts for the next collection */
     uint64_t start_bits[MLF_NURSERY_MAX_WORDS];
 } NurseryBlock;
 
@@ -615,13 +615,6 @@ static inline size_t nursery_block_index(const void *p) {
     return ((uintptr_t)p - mlf_nursery_base) >> nursery_block_shift;
 }
 
-/* Keep the subregion containing each possible conservative root.
- * Interior pointers can point past a subregion, in particular into inline
- * captures, long strings and arrays. Keep the preceding object's subregion
- * as well, even when the candidate coincides with another object start. */
-#define MLF_PIN_REGION_SHIFT 6u
-_Static_assert((MLF_NURSERY_MAX_BLOCK_SIZE >> MLF_PIN_REGION_SHIFT) <= 64u,
-               "one word covers all pin regions");
 static inline unsigned highest_set_bit(uint64_t bits) {
 #if defined(_MSC_VER) && !defined(__clang__)
     unsigned long bit = 0;
@@ -632,35 +625,39 @@ static inline unsigned highest_set_bit(uint64_t bits) {
 #endif
 }
 
+/* Keep the allocation enclosing each possible stack/register pointer.
+ * Stack roots are still conservative: an address exactly on a start can
+ * also denote the preceding allocation's one-past pointer, so keep both.
+ * All candidates must be looked up against the unchanged start map. */
 static inline void nursery_pin_candidate(size_t idx, uintptr_t word) {
     uint8_t st = nursery_block_state[idx];
     NurseryBlock *blk = &nursery_blocks[idx];
     if (st == BLOCK_ACTIVE) {
         nursery_block_state[idx] = BLOCK_PINNED;
-        blk->pin_mask = 0;
+        memset(blk->pin_bits, 0, sizeof(blk->pin_bits));
     } else if (st != BLOCK_PINNED) return;
     size_t off = word - (uintptr_t)blk->start;
-    blk->pin_mask |= (uint64_t)1 << (off >> MLF_PIN_REGION_SHIFT);
-    size_t substart = (off >> MLF_PIN_REGION_SHIFT) << MLF_PIN_REGION_SHIFT;
-    if (!substart) return;
-    size_t before = (substart >> MLF_NURSERY_GRANULE_SHIFT) - 1u;
-    size_t w = before >> 6;
-    uint64_t bits = blk->start_bits[w] & (UINT64_MAX >> (63u - (before & 63u)));
+    size_t granule = off >> MLF_NURSERY_GRANULE_SHIFT;
+    size_t w = granule >> 6;
+    uint64_t current = (uint64_t)1 << (granule & 63u);
+    uint64_t bits = blk->start_bits[w];
+    if (bits & current) {
+        blk->pin_bits[w] |= current;
+        if (off & (((size_t)1 << MLF_NURSERY_GRANULE_SHIFT) - 1u)) return;
+    }
+    bits &= current - 1u;
     while (!bits && w) bits = blk->start_bits[--w];
-    if (!bits) return;
-    unsigned bit = highest_set_bit(bits);
-    size_t start = ((w << 6) + bit) << MLF_NURSERY_GRANULE_SHIFT;
-    blk->pin_mask |= (uint64_t)1 << (start >> MLF_PIN_REGION_SHIFT);
+    if (bits) blk->pin_bits[w] |= (uint64_t)1 << highest_set_bit(bits);
 }
 
-/* Precise edges always identify the allocation base or its +8 WHNF
- * handle. Both are in the same pin region because of 16-byte alignment. */
+/* A precise slot contains a base address or a +8 WHNF handle. Either
+ * identifies the same 16-byte start granule in the retained map. */
 static inline int nursery_stays(const void *p, uint8_t st) {
     if (st == BLOCK_TENURED) return 1;
     if (MLF_LIKELY(st != BLOCK_PINNED)) return 0;
     NurseryBlock *blk = &nursery_blocks[nursery_block_index(p)];
-    size_t off = (uintptr_t)p - (uintptr_t)blk->start;
-    return (blk->pin_mask >> (off >> MLF_PIN_REGION_SHIFT)) & 1u;
+    size_t g = ((uintptr_t)p - (uintptr_t)blk->start) >> MLF_NURSERY_GRANULE_SHIFT;
+    return (blk->start_bits[g >> 6] >> (g & 63u)) & 1u;
 }
 
 /* True ONLY for transient BLOCK_PINNED targets (excludes permanent BLOCK_TENURED). */
@@ -1438,7 +1435,7 @@ static MLF_NOINLINE MlfValue *evacuate_nursery_slow(MlfValue *p, MlfObj *raw, ui
 }
 
 /* Evacuate a pointer already verified by trace_value_slot() to lie in an
- * unpinned region. Once the forwarding record is in place, enqueue
+ * unpinned allocation. Once the forwarding record is in place, enqueue
  * movable children directly during promotion. */
 static MLF_HOT inline MlfValue *evacuate_nursery_movable_ptr(MlfValue *p) {
     MlfObj *raw = mlf_untag(p);
@@ -1969,20 +1966,9 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
                 ++nursery_tenured_blocks;
                 nursery_kept_push((uint32_t)i, BLOCK_TENURED);
             } else {
-                /* Keep object starts for the conservatively pinned regions.
-                 * Precise edges into other regions evacuate through the usual
-                 * forwarding path. Both minor and major scans respect this map. */
-                for (size_t w = 0; w < nursery_words_per_block; ++w) {
-                    uint64_t bits = b->start_bits[w];
-                    uint64_t keep = 0;
-                    while (bits) {
-                        unsigned bit = mlf_ctz64(bits);
-                        size_t sub = ((w << 6) + bit) >> (MLF_PIN_REGION_SHIFT - MLF_NURSERY_GRANULE_SHIFT);
-                        if ((b->pin_mask >> sub) & 1u) keep |= (uint64_t)1u << bit;
-                        bits &= bits - 1u;
-                    }
-                    b->start_bits[w] = keep;
-                }
+                /* Only these objects stay in place. Precise edges to other
+                 * objects in this same block follow normal forwarding. */
+                memcpy(b->start_bits, b->pin_bits, sizeof(b->start_bits));
                 ++pinned_blocks;
                 nursery_kept_push((uint32_t)i, BLOCK_PINNED);
             }
