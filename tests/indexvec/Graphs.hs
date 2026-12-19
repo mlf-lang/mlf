@@ -720,6 +720,22 @@ localExpansionChecks = do
           check (label ++ " preserve every node, link and fresh ID") True
             (same (Solver.graph reference) checked)
         _ -> pure ()
+    -- A graft into the outer scope forces every node along this inner
+    -- arrow spine to lift. The first pass only sees the first missing
+    -- domination. Rebinding the whole graft must expose all later lifts.
+    forM_ [1,8,128] $ \depth -> do
+      let spine n = node (if n == depth+3 then T.GBot else T.GArr (n+1) (n+1)) (Just 2) T.Flexible
+          rows = [(0,gen 1 Nothing),(1,node T.GBot (Just 0) T.Flexible),(2,gen 3 (Just 0))] ++
+                 [(n,spine n) | n <- [3..depth+3]]
+          nested = Graph.mkGraph (IntMap.fromList [(at n,v) | (n,v) <- rows]) IntMap.empty (at (depth+4))
+          equation = [(at 1,at 3)]
+      ready <- right "prepare nested binder lifts" (Solver.prepare nested)
+      reference <- right "project nested binder lifts" (Solver.solverUnify equation ready)
+      result <- right "batch nested binder lifts" (Solver.solveFileGraph nested equation [])
+      checked <- right "audit nested binder lifts" (Solver.finish result)
+      check "full graft lift preserves nodes and aliases" True (same (Solver.graph reference) checked)
+      check "last arrow descendant lifts to outer scope" True
+        (Graph.equalMaybeInt (Graph.binder (Graph.nodeAt checked (at (depth+3)))) (T.Just (at 0)))
     (root,_,frontier,expanded) <- right "expand shared variable" (Solver.expandedGraphPrepared source destination initial)
     let first = Graph.nextId (Solver.graph initial)
         fresh = Solver.allocatedNodes first (Graph.nextId expanded) (Graph.nodes expanded)
