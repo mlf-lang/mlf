@@ -319,6 +319,19 @@ int main(int argc, char **argv) {
     MlfValue *add_prim = mlf_primitive(8);
     assert(mlf_apply2(add_prim, mlf_integer("19"), mlf_integer("23")) == mlf_integer("42"));
 
+    /* A curried binary function still runs both unary callbacks, and an
+     * undersaturated ternary primitive must preserve its lazy arguments. */
+    single_hits = 0;
+    MlfValue *curried = mlf_closure(add2_step1, tenv);
+    assert(mlf_apply2(curried, mlf_integer("5"), mlf_integer("7")) == mlf_integer("42"));
+    assert(single_hits == 2);
+    MlfValue *choose = mlf_primitive(13);
+    MlfValue *partial = mlf_apply2(choose, mlf_boolean(0), poison);
+    mlf_gc_collect();
+    assert(mlf_apply1(partial, mlf_integer("42")) == mlf_integer("42"));
+    MlfValue *pick_first = mlf_apply1(choose, mlf_boolean(1));
+    assert(mlf_apply2(pick_first, mlf_integer("42"), poison) == mlf_integer("42"));
+
     puts("runtime multi-apply: CLOSURE_MULTI and register mlf_apply1..4 passed");
     return 0;
 }

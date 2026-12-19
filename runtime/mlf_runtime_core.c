@@ -4905,6 +4905,13 @@ MlfValue *mlf_apply1(MlfValue *function, MlfValue *a0) {
     return force_fast(apply(function, a0));
 }
 
+/* Keep the argument vector off the hot binary call path. */
+static MLF_NOINLINE MlfValue *apply_pair_slow(MlfObj *fn, MlfValue *a0, MlfValue *a1) {
+    MlfValue *args[2] = {a0, a1};
+    if (fn->tag == PRIMITIVE) return apply_primitive_many(fn, args, 2);
+    return apply_constructor_many(fn, args, 2);
+}
+
 MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
     MlfValue *current = force_fast(function);
     if (!is_immediate(current)) {
@@ -4916,14 +4923,15 @@ MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
             current = fn->as.closure_multi.code(fn->as.closure_multi.env, a0);
             return mlf_apply1(current, a1);
         }
+        if (fn->tag == CLOSURE)
+            return mlf_apply1(fn->as.closure.code(closure_env_arg(fn), a0), a1);
         if (fn->tag == PRIMITIVE) {
-            MlfValue *args[2] = { a0, a1 };
-            return apply_primitive_many(fn, args, 2);
+            Primitive p = fn->as.primitive.identity;
+            if (primitive_arities[p] == 2 && !env_count(fn->as.primitive.arguments))
+                return force_fast(primitive_result(p, a0, a1, NULL));
+            return apply_pair_slow(fn, a0, a1);
         }
-        if (fn->tag == CONSTRUCTOR) {
-            MlfValue *args[2] = { a0, a1 };
-            return apply_constructor_many(fn, args, 2);
-        }
+        if (fn->tag == CONSTRUCTOR) return apply_pair_slow(fn, a0, a1);
     }
     current = apply_forced(current, a0);
     return mlf_apply1(current, a1);
