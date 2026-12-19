@@ -2007,6 +2007,44 @@ static void old_print_stats_atexit(void) {
     }
 }
 
+static size_t old_growth_after_sweep(size_t live_bytes, size_t mapped_bytes, size_t div) {
+    size_t thresh = live_bytes / div;
+    /* Cold-start floor matches BDWGC's initial heap/3 (~170 MiB at 512 MiB default)
+     * so early crate phases avoid redundant small Major GCs while still shrinking
+     * proportionally when GC_INITIAL_HEAP_SIZE / GC_FREE_SPACE_DIVISOR / GC_MAXIMUM_HEAP_SIZE are set. */
+    size_t min_thresh = 4u * 1024u * 1024u;
+    if (old_initial_heap_bytes > 0u) {
+        size_t init_floor = old_initial_heap_bytes / (3u * div);
+        if (init_floor > min_thresh) min_thresh = init_floor;
+        if (old_initial_heap_bytes / 2u < min_thresh) {
+            min_thresh = old_initial_heap_bytes / 2u;
+        }
+        if (min_thresh < 256u * 1024u) min_thresh = 256u * 1024u;
+    }
+    if (div > 4u) {
+        /* Honor aggressive GC_FREE_SPACE_DIVISOR (e.g. ordinary_tail_gc.c divisor=64) */
+        size_t div_floor = (4u * 1024u * 1024u) / div;
+        if (div_floor < 64u * 1024u) div_floor = 64u * 1024u;
+        if (div_floor < min_thresh) min_thresh = div_floor;
+    }
+    if (thresh < min_thresh) thresh = min_thresh;
+    /* After a high-mortality collection the live set can be much
+     * smaller than the mapped heap. Allow another allocation wave to
+     * reuse that space before tracing the survivors again. Mapped slack
+     * is only an estimate (fragmentation and cached spans count), so cap
+     * the allowance at the startup budget and honor aggressive divisors. */
+    if (div <= 4u && mapped_bytes > live_bytes) {
+        size_t reusable = (size_t)(mapped_bytes - live_bytes);
+        if (reusable > old_initial_heap_bytes) reusable = old_initial_heap_bytes;
+        if (reusable / div > thresh) thresh = reusable / div;
+    }
+    if (old_gc_cap_bytes && thresh > old_gc_cap_bytes) thresh = old_gc_cap_bytes;
+    if (old_max_heap_bytes && thresh > old_max_heap_bytes / 2u && old_max_heap_bytes >= 512u * 1024u) {
+        thresh = old_max_heap_bytes / 2u;
+    }
+    return thresh;
+}
+
 static void old_collect_internal(void) {
     if (old_in_gc || old_in_nursery_gc) return;
     old_in_gc = 1;
@@ -2294,31 +2332,7 @@ static void old_collect_internal(void) {
 
     old_bytes_since_gc = 0u;
     size_t div = old_free_space_divisor ? old_free_space_divisor : 1u;
-    size_t thresh = live_bytes / div;
-    /* Cold-start floor matches BDWGC's initial heap/3 (~170 MiB at 512 MiB default)
-     * so early crate phases avoid redundant small Major GCs while still shrinking
-     * proportionally when GC_INITIAL_HEAP_SIZE / GC_FREE_SPACE_DIVISOR / GC_MAXIMUM_HEAP_SIZE are set. */
-    size_t min_thresh = 4u * 1024u * 1024u;
-    if (old_initial_heap_bytes > 0u) {
-        size_t init_floor = old_initial_heap_bytes / (3u * div);
-        if (init_floor > min_thresh) min_thresh = init_floor;
-        if (old_initial_heap_bytes / 2u < min_thresh) {
-            min_thresh = old_initial_heap_bytes / 2u;
-        }
-        if (min_thresh < 256u * 1024u) min_thresh = 256u * 1024u;
-    }
-    if (div > 4u) {
-        /* Honor aggressive GC_FREE_SPACE_DIVISOR (e.g. ordinary_tail_gc.c divisor=64) */
-        size_t div_floor = (4u * 1024u * 1024u) / div;
-        if (div_floor < 64u * 1024u) div_floor = 64u * 1024u;
-        if (div_floor < min_thresh) min_thresh = div_floor;
-    }
-    if (thresh < min_thresh) thresh = min_thresh;
-    if (old_gc_cap_bytes && thresh > old_gc_cap_bytes) thresh = old_gc_cap_bytes;
-    if (old_max_heap_bytes && thresh > old_max_heap_bytes / 2u && old_max_heap_bytes >= 512u * 1024u) {
-        thresh = old_max_heap_bytes / 2u;
-    }
-    old_next_gc_bytes = thresh;
+    old_next_gc_bytes = old_growth_after_sweep(live_bytes, old_stats.mapped_bytes, div);
     old_update_external_watermark(div);
 
     if (old_print_stats) {

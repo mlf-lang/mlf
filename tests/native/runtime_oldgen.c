@@ -1137,6 +1137,31 @@ static MLF_NOINLINE void test_large_object_reuse_pool(void) {
            old_stats.large_pool_hits - hits_before);
 }
 
+static void test_growth_after_sweep(void) {
+    size_t saved_initial = old_initial_heap_bytes;
+    size_t saved_cap = old_gc_cap_bytes;
+    size_t saved_max = old_max_heap_bytes;
+    const size_t mb = 1024u * 1024u;
+    old_initial_heap_bytes = 96u * mb;
+    old_gc_cap_bytes = 0u;
+    old_max_heap_bytes = 0u;
+    /* The initial floor and the live-set policy still apply when there
+     * is little slack. A large idle mapping cannot exceed the initial
+     * budget on its own. Aggressive collection keeps its old behavior. */
+    assert(old_growth_after_sweep(10u * mb, 12u * mb, 1u) == 32u * mb);
+    assert(old_growth_after_sweep(120u * mb, 132u * mb, 1u) == 120u * mb);
+    assert(old_growth_after_sweep(10u * mb, 100u * mb, 1u) == 90u * mb);
+    assert(old_growth_after_sweep(10u * mb, 200u * mb, 1u) == 96u * mb);
+    assert(old_growth_after_sweep(10u * mb, 200u * mb, 64u) == 10u * mb / 64u);
+    old_gc_cap_bytes = 40u * mb;
+    assert(old_growth_after_sweep(10u * mb, 200u * mb, 1u) == 40u * mb);
+    old_max_heap_bytes = 64u * mb;
+    assert(old_growth_after_sweep(10u * mb, 200u * mb, 1u) == 32u * mb);
+    old_initial_heap_bytes = saved_initial;
+    old_gc_cap_bytes = saved_cap;
+    old_max_heap_bytes = saved_max;
+}
+
 int main(int argc, char **argv) {
     OldGenHooks hooks;
     memset(&hooks, 0, sizeof hooks);
@@ -1181,6 +1206,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    test_growth_after_sweep();
     test_classes_and_sentinels();
     scrub_stack_frame();
     test_large_objects_p0_2();
