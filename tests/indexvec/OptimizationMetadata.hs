@@ -175,6 +175,12 @@ openInventoryChecks = do
     (map (Open.fingerprint . snd) (Open.packageFragments restored) == map Open.fingerprint [z,a])
   [header,first@(Wire.VNode 401 (_:rest)),Wire.VNode 401 [label,h,ds,ps,t,Wire.VNode 1 [binding],uses]] <-
     Wire.decode Wire.defaultLimits 8 raw >>= expect
+  let Wire.VNode 432 [fmt,compiler,association,Wire.VNode 1 [aRef,zRef],declarations,count] = header
+      refs entries = Wire.VNode 432 [fmt,compiler,association,Wire.VNode 1 entries,declarations,count]
+      second = Wire.VNode 401 [label,h,ds,ps,t,Wire.VNode 1 [binding],uses]
+  forM_ [[aRef,aRef],[zRef,aRef]] $ \entries ->
+    reject [refs entries,first,second] "duplicate or unordered open crate reference"
+  reject [refs [Wire.VNode 2 []],first,second] "malformed binary artifact pair"
   reject [header,first,Wire.VNode 401 (label:rest)] "open crate binding reference inventory mismatch"
   reject [header,first,Wire.VNode 401 [label,h,ds,ps,t,Wire.VNode 1 [binding,binding],uses]]
     "duplicate open crate binding reference"

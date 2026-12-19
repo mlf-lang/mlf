@@ -1413,7 +1413,7 @@ decodedList shape graph index = do
   decoded <- Structure.decodeGraphValue (Structure.ShapeList shape) graph index
   Structure.expectList (\value -> Right value) decoded
 
--- A flat list of scalar texts or two-field names has at most three
+-- A flat list of scalar texts, text pairs or names has at most three
 -- typed visits per item, even without sharing. Read each directly from
 -- the admitted graph. Keep the general decoder for unusual widths and
 -- malformed lists so its budget checks and failure order stay authoritative.
@@ -1662,34 +1662,27 @@ referenceHashesMemo previous encode entries remaining reversed =
                 ((key, digest) : reversed)
             )
 
--- One map is also the duplicate-reference check. Its values are the same
--- verified shared external values, not copies decoded from the package.
-validateReferencesBudget encode available references remaining checked =
-  validateReferencesMemo Nothing encode available references remaining checked
+-- referenceList has already established strictly increasing names.
+-- Check every digest and work charge in that order and retain the rows
+-- for the slot table. No second name index is needed along the way.
+validateReferencesBudget encode available references remaining =
+  validateReferencesMemo Nothing encode available references remaining []
 
 validateReferencesMemo previous encode available references remaining checked =
   case references of
-    [] -> ioReturn (Right (checked, remaining))
-    (name, expected) : rest ->
-      if M.member compareString name checked
-        then ioReturn (Left "duplicate open crate reference")
-        else case M.lookup compareString name available of
-          Nothing -> ioReturn (Left ("missing open crate reference: " ++ name))
-          Just value -> do
-            hashed <- hashSyntaxMemo previous remaining (encode value)
-            case hashed of
-              Left message -> ioReturn (Left message)
-              Right (actual, next, cached) ->
-                if not (eqString actual expected)
-                  then ioReturn (Left ("open crate dependency changed: " ++ name))
-                  else
-                    let following = M.insert compareString name value checked
-                     in seq
-                          next
-                          ( seq
-                              following
-                              (validateReferencesMemo cached encode available rest next following)
-                          )
+    [] -> ioReturn (Right (reverse checked, remaining))
+    (name, expected) : rest -> case M.lookup compareString name available of
+      Nothing -> ioReturn (Left ("missing open crate reference: " ++ name))
+      Just value -> do
+        hashed <- hashSyntaxMemo previous remaining (encode value)
+        case hashed of
+          Left message -> ioReturn (Left message)
+          Right (actual, next, cached) ->
+            if not (eqString actual expected)
+              then ioReturn (Left ("open crate dependency changed: " ++ name))
+              else
+                let following = (name, value) : checked
+                 in seq next (seq following (validateReferencesMemo cached encode available rest next following))
 
 -- Reading a recognized schema never retries a different parser.
 -- Both selected readers authenticate the complete original byte snapshot.
@@ -1793,11 +1786,10 @@ readPackage8Profiled schema profile bytes expected compiler metadata allBindings
                   allBindings
                   references
                   remaining
-                  M.empty
               )
           case bs of
             Left message -> ioReturn (Left message)
-            Right (checkedBindings, afterBindings) -> do
+            Right (rows, afterBindings) -> do
               ds <-
                 Host.phaseIO
                   profile
@@ -1807,16 +1799,16 @@ readPackage8Profiled schema profile bytes expected compiler metadata allBindings
                       allDeclarations
                       dataReferences
                       afterBindings
-                      M.empty
                   )
               case ds of
                 Left message -> ioReturn (Left message)
                 Right (checkedDeclarations, _) -> do
                   -- Demand the admission result before the next phase starts.
-                  let rows = M.toList checkedBindings
-                      types = V.fromList (map snd rows)
+                  let types = V.fromList (map snd rows)
                       fields = V.fromList (map (\(name, ty) -> namedBindingEncoding name ty) rows)
                       table = M.fromDistinctAscList (zip (map fst rows) (V.indices types))
+                      declarationRow (name, d) = (name, (d, framedDeclaration d))
+                      declarationsByName = M.fromDistinctAscList (map declarationRow checkedDeclarations)
                   headers <-
                     Host.phaseValue
                       profile
@@ -1825,7 +1817,7 @@ readPackage8Profiled schema profile bytes expected compiler metadata allBindings
                       ( prepareFinals8
                           graph
                           table
-                          (M.map (\declaration -> (declaration, framedDeclaration declaration)) checkedDeclarations)
+                          declarationsByName
                           IM.empty
                           S.empty
                           entries
@@ -2130,14 +2122,22 @@ makePackageWith spines compiler metadata fragments = do
                   ioReturn (Right (Package metadata rows bytes digest Nothing))
 
 referenceList graph index = do
-  values <-
-    Structure.decodeGraphValue
-      ( Structure.ShapeList
-          (Structure.ShapePair Structure.ShapeText Structure.ShapeText)
-      )
-      graph
-      index
-  rows <- Structure.expectList (Structure.expectPair Structure.expectText Structure.expectText) values
+  let pair source field = do
+        value <- W.lookupGraphNode source field
+        case value of
+          W.GNode 2 [a, b] -> do
+            key <- textAt source a
+            digest <- textAt source b
+            Right (key, digest)
+          _ -> Left "invalid reference pair"
+      ordinary = do
+        values <-
+          Structure.decodeGraphValue
+            (Structure.ShapeList (Structure.ShapePair Structure.ShapeText Structure.ShapeText))
+            graph
+            index
+        Structure.expectList (Structure.expectPair Structure.expectText Structure.expectText) values
+  rows <- flatList graph index pair ordinary
   ensure (ascending (map fst rows)) "duplicate or unordered open crate reference"
   Right rows
 
