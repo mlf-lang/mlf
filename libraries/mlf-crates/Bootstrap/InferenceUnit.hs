@@ -1096,6 +1096,7 @@ data GroundTerm
   | GroundCase GroundTerm GroundType [(XPattern, GroundTerm)]
   | GroundLet XName GroundTerm GroundTerm
   | GroundLetRec XName GroundType GroundTerm GroundTerm
+  | GroundLetRecGroup [(XName, GroundType, GroundTerm)] GroundTerm
   | GroundWanted (Map XTyVar XType -> GroundState -> Either String XTerm)
 
 groundFresh (GroundState next known ranks serial) =
@@ -1167,12 +1168,20 @@ groundType variables ty = case ty of
   _ -> Left "ground specialization needs a monotype body"
 
 groundClosed :: GroundState -> GroundType -> Either String XType
-groundClosed state ty = case groundDeref state ty of
-  GroundVar _ -> Left "ground specialization is ambiguous"
+groundClosed = groundResult (Left "ground specialization is ambiguous")
+
+-- If a recursive contract is already closed, a type parameter used only
+-- inside the implementation can remain at its bottom bound. This applies
+-- to explicit proof and constructor arguments only. Evidence requests and
+-- all value types still require ordinary closure. The target checker
+-- validates the final instantiation and its kind.
+groundResult :: Either String XType -> GroundState -> GroundType -> Either String XType
+groundResult missing state ty = case groundDeref state ty of
+  GroundVar _ -> missing
   GroundRigid variable -> Right (XVar variable)
-  GroundArrow a b -> do x <- groundClosed state a; y <- groundClosed state b; Right (XArrow x y)
-  GroundCon n args -> mapEither (XCon n) (traverseEither (groundClosed state) args)
-  GroundApply f a -> do x <- groundClosed state f; y <- groundClosed state a; Right (T.apply x y)
+  GroundArrow a b -> do x <- groundResult missing state a; y <- groundResult missing state b; Right (XArrow x y)
+  GroundCon n args -> mapEither (XCon n) (traverseEither (groundResult missing state) args)
+  GroundApply f a -> do x <- groundResult missing state f; y <- groundResult missing state a; Right (T.apply x y)
 
 groundScheme variables reversed state ty = case ty of
   XForall v bound body ->
@@ -1453,7 +1462,9 @@ sealGroundProjection gamma state name rows =
 
 groundSeal = groundSealIn M.empty
 
-groundSealIn gamma state term = case term of
+groundSealIn = groundSealUsing groundClosed
+
+groundSealUsing closeArgument gamma state term = case term of
   GroundLiteral value -> Right value
   -- Scope the rigid images to this RHS. Each use was inferred against a
   -- separate fresh instance, and sealing requires all its arguments.
@@ -1464,38 +1475,49 @@ groundSealIn gamma state term = case term of
         prefix = map (\(i, k) -> (variable i, T.bottomKind k)) slots
         scope = foldlStrict (\current (v, bound) -> M.insert T.compareTyVar v bound current) gamma prefix
         installed = foldlStrict (\current (i, _) -> IM.insert i (GroundRigid (variable i)) current) known slots
-    mapEither (groundAbstract prefix) (groundSealIn scope (GroundState count installed ranks serial) rhs)
+    mapEither (groundAbstract prefix) (groundSealUsing closeArgument scope (GroundState count installed ranks serial) rhs)
   GroundVariable name scheme arguments ->
     mapEither
       (X.instantiate (XVarTerm name))
       (groundEvidence state scheme arguments)
   GroundQuantifiedUse name (GroundEvidence evidence) arguments -> mapEither (X.instantiate (XVarTerm name)) (evidence state arguments)
   GroundPrimitive primitive arguments -> mapEither (XPrimitive primitive) (traverseEither (groundClosed state) arguments)
-  GroundLambda name ty body -> do actual <- groundClosed state ty; value <- groundSealIn gamma state body; Right (XAbs name actual value)
+  GroundLambda name ty body -> do actual <- groundClosed state ty; value <- groundSealUsing closeArgument gamma state body; Right (XAbs name actual value)
   GroundApplication f a -> case sealGroundSpine gamma state term of
     Just compact -> Right compact
-    Nothing -> do x <- groundSealIn gamma state f; y <- groundSealIn gamma state a; Right (XApp x y)
+    Nothing -> do x <- groundSealUsing closeArgument gamma state f; y <- groundSealUsing closeArgument gamma state a; Right (XApp x y)
   GroundProjectionApplication name rows -> sealGroundProjection gamma state name rows
-  GroundBoundUse body -> mapEither (\term -> X.instantiate term XElim) (groundSealIn gamma state body)
+  GroundBoundUse body -> mapEither (\term -> X.instantiate term XElim) (groundSealUsing closeArgument gamma state body)
   GroundTypeUse body argument -> do
-    value <- groundSealIn gamma state body
-    ty <- groundClosed state argument
+    value <- groundSealUsing closeArgument gamma state body
+    ty <- closeArgument state argument
     Right (X.instantiate value (X.typeApplication ty))
-  GroundConstructor name arguments -> mapEither (XConstructor name) (traverseEither (groundClosed state) arguments)
+  GroundConstructor name arguments -> mapEither (XConstructor name) (traverseEither (closeArgument state) arguments)
   GroundCase scrutinee result alternatives -> do
-    subject <- groundSealIn gamma state scrutinee
+    subject <- groundSealUsing closeArgument gamma state scrutinee
     ty <- groundClosed state result
-    branches <- traverseEither (\(pattern, body) -> mapEither (XAlternative pattern) (groundSealIn gamma state body)) alternatives
+    branches <- traverseEither (\(pattern, body) -> mapEither (XAlternative pattern) (groundSealUsing closeArgument gamma state body)) alternatives
     Right (XCase subject ty branches)
   GroundLet name rhs body -> do
-    value <- groundSealIn gamma state rhs
-    result <- groundSealIn gamma state body
+    value <- groundSealUsing closeArgument gamma state rhs
+    result <- groundSealUsing closeArgument gamma state body
     Right (XLet name value result)
   GroundLetRec name bindingType rhs body -> do
     actual <- groundClosed state bindingType
-    value <- groundSealIn gamma state rhs
-    result <- groundSealIn gamma state body
+    value <- groundSealUsing closeArgument gamma state rhs
+    result <- groundSealUsing closeArgument gamma state body
     Right (XLetRec [(name, actual, value)] result)
+  GroundLetRecGroup rows body -> do
+    members <-
+      traverseEither
+        ( \(name, wanted, rhs) -> do
+            ty <- groundClosed state wanted
+            value <- groundSealUsing closeArgument gamma state rhs
+            Right (name, ty, value)
+        )
+        rows
+    result <- groundSealUsing closeArgument gamma state body
+    Right (XLetRec members result)
   GroundWanted resolve -> resolve gamma state
 
 groundApply f a = case f of
@@ -2087,6 +2109,30 @@ groundInferWith inspect context localLets datatypes givens select globals names 
   SSignature body annotation -> groundAnnotated context globals names state body annotation
   SAnn body annotation -> groundAnnotated context globals names state body annotation
   SChecked ty body -> groundAnnotated context globals names state body (SAnnotation [] ty)
+  SLocalRec rows body -> do
+    case localLets of
+      GroundGeneralizeLets -> Right ()
+      _ -> Left "local group requires general inference"
+    let core = map (\(binder, mode, rhs) -> (LocalRef binder, mode, rhs)) rows
+        prepare (known, within, current) (binder, mode, rhs) = do
+          case mode of
+            InferRecursive -> Right ()
+            _ -> Left "signed local group"
+          let Binder i _ = binder
+          ensure (IM.notMember (V.toInt i) (groundLocalSlots within)) "duplicate local recursion binder"
+          let (wanted, fresh) = groundFresh current
+              (name, next) = groundName fresh (binderSpelling binder)
+              scope = groundLocalScope within binder (GroundLocal name wanted)
+          Right ((name, wanted, rhs) : known, scope, next)
+    ensure (length (Dependency.recursiveMemberGroups (Dependency.recursiveLocalReadsUsing True) core) == 1) "multiple local SCCs"
+    (prepared, within, start) <- foldM prepare ([], context, state) rows
+    let checkRow (reversed, current) (n, wanted, rhs) = do
+          (actual, solved) <- groundCheckBody within globals names current wanted rhs
+          Right ((n, wanted, actual) : reversed, solved)
+    (completed, solved) <- foldM checkRow ([], start) (reverse prepared)
+    ensure (all (\(_, wanted, _) -> null (groundLocalVariables context globals names solved wanted)) completed) "unresolved recursive group"
+    (enclosed, result, done) <- groundInferIn within globals names solved body
+    Right (GroundLetRecGroup (reverse completed) enclosed, result, done)
   _ -> Left "expression requires general inference"
 
 groundAnnotated context globals names state body annotation = do
@@ -2687,7 +2733,7 @@ groundInferredRows datatypes declared count imported definitions reason = do
   -- then start the signed bodies after the last allocated term identity.
   (templates, solved) <- foldM constrain (IM.empty, state) rows
   checked <- traverseEither (seal solved) rows
-  complete <- traverseEither (\(i, term) -> mapEither ((,) i) (groundSeal solved term)) (IM.toAscList templates)
+  complete <- traverseEither (\(i, term) -> mapEither ((,) i) (groundSealUsing (groundResult (Right XBot)) M.empty solved term)) (IM.toAscList templates)
   case solved of GroundState _ _ _ next -> Right (checked, (IM.fromDistinctAscList complete, next))
 
 -- The unknown member may use its signed peers but receives no constraints

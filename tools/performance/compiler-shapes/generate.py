@@ -1163,6 +1163,13 @@ build count base = if ltInt count 1 then End else
             declarations += (f'f{i} :: forall a. a -> Path a -> a;\n'
                              f'f{i} prior path = case path of {{ End -> prior; Step item rest -> {value} }};\n')
         expression = f'f{n-1} x (build (if ltInt x 0 then {n//2} else {n}) x)'
+    elif family == 'local_recursive_pairs':
+        declarations = ''.join(
+            f'step{i} y = let {{ first k = if ltInt k 1 then y else second (subInt k 1); '
+            f'second k = if ltInt k 1 then addInt y {i+1} else first (subInt k 1) }} '
+            f'in first {i % 6};\n'
+            for i in range(n))
+        expression = balanced([f'step{i} x' for i in range(n)], lambda a,b: f'addInt ({a}) ({b})') if n else '0'
     elif family == 'inferred_recursive_bindings':
         width = max(n, 1)
         declarations = ''.join(
@@ -1732,6 +1739,10 @@ def expected(family, n, x):
         return (steps + 1) * (2*x - steps) // 2
     if family == 'signed_constructor_cases':
         return x + int(x >= 0 or n >= 2)
+    if family == 'local_recursive_pairs':
+        # Each odd depth terminates in second, contributing 2, 4, ..., 2*floor(n/2).
+        pairs = n // 2
+        return (n*x + pairs*(pairs+1) + 2**63) % 2**64 - 2**63
     if family == 'inferred_recursive_bindings':
         width = max(n, 1)
         offset = max(0, x) % (width + 1) % width
