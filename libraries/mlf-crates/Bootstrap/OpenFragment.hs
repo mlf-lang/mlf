@@ -12,6 +12,9 @@ module Bootstrap.OpenFragment
   ( Environment,
     environment,
     environmentUsing,
+    DeclarationInventory,
+    declarationInventory,
+    environmentFrom,
     checkClosedIn,
     declarations,
     dataEnvironment,
@@ -101,6 +104,24 @@ environment ds =
     ( Separate.encodingText
         (Separate.pack (map (compose D.prettyDeclaration canonicalDeclaration) ds))
     )
+
+-- Selected declaration lists overlap across source groups. Frame each
+-- immutable declaration once, then join those fields in the selected order.
+-- The name is only a lookup key. A different declaration gets a fresh
+-- encoding, and every new list still passes the full context checker.
+data DeclarationInventory
+  = DeclarationInventory (Map String (DataDecl, Separate.FingerprintEncoding))
+
+declarationInventory ds =
+  DeclarationInventory
+    (M.fromList compareString (map (\d -> (D.datatypeName d, (d, framedDeclaration d))) ds))
+
+environmentFrom (DeclarationInventory table) ds =
+  let encode d = case M.lookup compareString (D.datatypeName d) table of
+        Just (original, encoded) ->
+          if E.eqDataDecl original d then encoded else framedDeclaration d
+        Nothing -> framedDeclaration d
+   in environmentWithEncoding ds (Separate.encodingConcat (map encode ds))
 
 -- Cached datatype identities admit equivalent source layouts. Only exact
 -- syntax may reuse this validation, including constructor order and kinds.

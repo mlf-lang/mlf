@@ -12,6 +12,7 @@ import qualified Bootstrap.BuiltinPreludeLiteral as Literal
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.OpenFragment as Open
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Types as T
@@ -60,6 +61,7 @@ run = bracket temporary cleanup $ \path -> do
   expected <- Artifact.readInterface file
   actual <- readRetained
   need "retained metadata skipped a fresh failing file read" (observe expected == observe actual)
+  declarationInventoryChecks
   graphChecks (path ++ ".graph")
   planPreludeChecks (path ++ ".plan")
   where
@@ -71,6 +73,28 @@ run = bracket temporary cleanup $ \path -> do
     cleanup path = do
       exists <- doesFileExist path
       if exists then removeFile path else pure ()
+
+declarationInventoryChecks :: IO ()
+declarationInventoryChecks = do
+  let a = T.DataDecl "Carrier" ["a"] [T.ConstructorDecl "Wrap" [T.Parameter "a"]]
+      b = T.DataDecl "Solo" [] [T.ConstructorDecl "One" []]
+      changed = T.DataDecl "Carrier" ["a"] [T.ConstructorDecl "Other" []]
+      table = Open.declarationInventory [a,b]
+      term = T.XLet (T.XName 10 "value") (T.XIntTerm 7) (T.XConstructor "()" [])
+      stamp build ds = case build ds of
+        T.Left msg -> Left (H.unpack msg)
+        T.Right env -> case Open.check env [] term of
+          T.Left msg -> Left (H.unpack msg)
+          T.Right f -> Right (H.unpack (Open.fingerprint f))
+  forM_ [[a,b],[b,a],[],[b],[changed,b],[a,a]] $ \ds ->
+    need "cached declaration fields changed the checked environment or its stamp"
+      (stamp Open.environment ds == stamp (Open.environmentFrom table) ds)
+  case (stamp Open.environment [a], stamp Open.environment [changed]) of
+    (Right x, Right y) -> need "same-name changed declarations should have distinct stamps" (x /= y)
+    other -> fail (show other)
+  case Open.environmentFrom table [a,a] of
+    T.Left _ -> pure ()
+    T.Right _ -> fail "declaration inventory bypassed duplicate checking"
 
 -- Load actual metadata through the normal reader, including a pre-admitted
 -- dependency and a repeated root after the diamond has been traversed.
