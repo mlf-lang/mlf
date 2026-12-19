@@ -42,6 +42,7 @@ data ContractHash = ContractHash W.Value String
 
 data InferenceCaches
   = InferenceCaches
+      Open.DeclarationInventory
       (Map String Open.Environment)
       (Map String Open.Fragment)
       (Map String (String, ByteArray))
@@ -1883,7 +1884,7 @@ startGroupWithFiles memberFile newtypes scriptEntry begin owned occurrences decl
         initial
         (Nothing, Nothing)
         groups
-        (State session contracts (InferenceCaches M.empty M.empty M.empty Nothing Nothing Nothing) [] 0 0 [] statistics)
+        (State session contracts (InferenceCaches (Open.declarationInventory datatypes) M.empty M.empty M.empty Nothing Nothing Nothing) [] 0 0 [] statistics)
 
 runGroups verify audit crateId = runGroupsWithOwner verify audit (Separate.compactOpenGroupName crateId)
 
@@ -1984,7 +1985,7 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
         LocalEvidenceCheck -> isJust (Source.groupAuthority prepared)
         _ -> False
    in case state of
-        State session contracts (InferenceCaches contexts templates payloads contractHash preparedCache evidenceMemo) objects inferred reused reports statistics ->
+        State session contracts (InferenceCaches declarationFields contexts templates payloads contractHash preparedCache evidenceMemo) objects inferred reused reports statistics ->
           let scope = Source.checkedScope contracts; names = map (Source.declName scope) owners
            in do
                 let declarations =
@@ -2034,7 +2035,7 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                 let dataIdentity = Separate.pack (map G.nodeHash dataNodes)
                                     environment = case M.lookup compareString dataIdentity contexts of
                                       Just env -> Right env
-                                      Nothing -> Open.environment declarations
+                                      Nothing -> Open.environmentFrom declarationFields declarations
                                 case environment of
                                   Left e -> ioReturn (Left e)
                                   Right env -> do
@@ -2220,7 +2221,7 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                                                               ( State
                                                                                   next
                                                                                   (Source.publishContracts contracts delta)
-                                                                                  (InferenceCaches currentContexts nextTemplates nextPayloads nextContractHash nextPreparedCache nextEvidenceMemo)
+                                                                                  (InferenceCaches declarationFields currentContexts nextTemplates nextPayloads nextContractHash nextPreparedCache nextEvidenceMemo)
                                                                                   ((group, final, map fst delta) : objects)
                                                                                   (inferred + if hit then 0 else 1)
                                                                                   (reused + if hit then 1 else 0)
