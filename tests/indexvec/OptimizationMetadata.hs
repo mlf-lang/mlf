@@ -187,6 +187,38 @@ denseTableChecks = do
   rejected (Wire.Tables [Wire.Symbol "a" 1] [Wire.EText 0, Wire.EText 0] [0,1] 1 2 2 0)
   rejected (Wire.Tables [] (scalars ++ [pentad, pentad]) [0,1,2,3] 0 4 4 10)
   rejected (Wire.Tables [] (scalars ++ [Wire.ENode 8 [1], pentad, pentad]) [0,1,2,3,4] 0 5 5 11)
+  -- The shortest possible array catches speculative reads past the last
+  -- referenced byte. Cross-check all shifts against the incremental reader.
+  forM_ [16..25] $ \width -> forM_ [0..7] $ \offset -> do
+    let end = width + offset
+        count = (end + 7) `div` 8
+        Wire.Read readField = Wire.getBits width
+    bytes <- P.newByteArray count 0
+    forM_ [0..count-1] $ \i -> P.writeByteArray bytes i ((i * 111 + 173) `mod` 256)
+    (reference, _) <- Wire.getBitsAt bytes offset end width 0 0 >>= expect
+    (actual, Wire.Cursor _ next stop) <- readField (Wire.Cursor bytes offset end) >>= expect
+    need "unaligned reference changed value or position"
+      (reference == actual && next == end && stop == end)
+    short <- readField (Wire.Cursor bytes offset (end-1))
+    case short of
+      T.Left message -> need "short reference diagnostic changed" (H.unpack message == "truncated binary bitstream")
+      T.Right _ -> fail "accepted a truncated reference"
+  -- Compare the dense reader with the compatibility reader's
+  -- independent postorder traversal. Include shared subtrees, gaps,
+  -- repeated children and roots which first visit part of a subtree.
+  let choices n = concat [sequence (replicate arity [0..fromIntegral n-1]) | arity <- [0..n]]
+      roots = [[3],[0,3],[1,3],[2,3],[1,2,3],[0,1,2,3],[2,0,3],[0,1,2]]
+      status (T.Left message) = Left (H.unpack message)
+      status (T.Right _) = Right ()
+  forM_ [(a,b,c) | a <- choices 1, b <- choices 2, c <- choices 3] $ \(a,b,c) ->
+    forM_ roots $ \ids -> do
+      let entries = Wire.EInt 0 : zipWith Wire.ENode [1..] [a,b,c]
+          tables = Wire.Tables [] entries ids 0 4 (fromIntegral (length ids)) (fromIntegral (length a + length b + length c))
+      layout <- expect (Wire.layout Wire.defaultLimits tables)
+      raw <- Wire.encodeTables 7 layout tables >>= expect
+      reference <- Wire.decodeTables Wire.defaultLimits raw layout
+      dense <- Wire.decodeGraph Wire.defaultLimits 7 raw
+      need ("postorder mismatch " ++ show (a,b,c,ids)) (status reference == status dense)
   let names = [Wire.Symbol "z" 1, Wire.Symbol "a" 1]
       invalid entries message = do
         let tables = Wire.Tables names entries [0,1] 2 2 2 0

@@ -2431,7 +2431,7 @@ getBits width =
           if width < 0 || width > 64 || width > end - position
             then ioReturn (Left "truncated binary bitstream")
             else
-              if position >= 0 && width > 0 && width <= 16
+              if position >= 0 && width > 0 && width <= 24
                 then getSmallBits bytes position end width
                 else getBitsAt bytes position end width 0 0
     )
@@ -2599,6 +2599,26 @@ readBitsAtRawIO bytes position remaining consumed result =
             )
         )
 
+-- Tables above 65536 nodes need more than two bytes for every
+-- reference. A 17..24 bit field spans exactly three or four bytes.
+-- The section checks cover its actual width, so only fetch the fourth
+-- byte if the field itself crosses that boundary.
+readMediumBitsIO :: ByteArray -> Int -> Int -> IO Int
+readMediumBitsIO bytes position width = do
+  let index = unsignedShiftRInt position 3
+      offset = andInt position 7
+      mask = shiftLInt 1 width - 1
+  a <- readByteArray bytes index
+  b <- readByteArray bytes (index + 1)
+  c <- readByteArray bytes (index + 2)
+  let low = orInt a (orInt (shiftLInt b 8) (shiftLInt c 16))
+      finish bits = let result = andInt (unsignedShiftRInt bits offset) mask in seq result (ioReturn result)
+  if width + offset <= 24
+    then finish low
+    else do
+      d <- readByteArray bytes (index + 3)
+      finish (orInt low (shiftLInt d 24))
+
 readBitsRawIO :: ByteArray -> Int -> Int -> IO Int
 readBitsRawIO bytes position width =
   if width == 0
@@ -2606,10 +2626,13 @@ readBitsRawIO bytes position width =
     else
       if position >= 0 && width <= 16
         then readSmallBitsIO bytes position width
-        else readBitsAtRawIO bytes position width 0 0
+        else
+          if position >= 0 && width <= 24
+            then readMediumBitsIO bytes position width
+            else readBitsAtRawIO bytes position width 0 0
 
 getSmallBits bytes position end width = do
-  result <- readSmallBitsIO bytes position width
+  result <- readBitsRawIO bytes position width
   let nextPos = position + width
   seq nextPos (ioReturn (Right (result, Cursor bytes nextPos end)))
 
@@ -4443,31 +4466,27 @@ denseMaterialize entries =
         )
     )
 
+-- Retain a frame only while descending into fresh children. Scalar
+-- leaves, empty constructors and shared subgraphs need no pending work.
 canonicalDense :: V.IndexVec DecodeId DenseInput -> [Int] -> Either String ()
-canonicalDense nodes roots = canonicalDenseTasks nodes 0 [WalkIds roots]
-
-canonicalDenseTasks :: V.IndexVec DecodeId DenseInput -> Int -> [CanonicalTask] -> Either String ()
-canonicalDenseTasks nodes next tasks = case tasks of
-  [] -> ensure (next == V.count nodes) "unused binary node table entries"
-  task : rest -> case task of
-    CloseId index ->
-      if index /= next
-        then Left "noncanonical binary node postorder"
-        else canonicalDenseTasks nodes (next + 1) rest
-    WalkIds references -> case references of
-      [] -> canonicalDenseTasks nodes next rest
-      index : more ->
-        if index < next
-          then canonicalDenseTasks nodes next (WalkIds more : rest)
-          else case denseLookup nodes index of
-            Nothing -> Left "binary graph contains an absent node"
-            Just item -> case denseInputEntry item of
-              ENode _ children ->
-                canonicalDenseTasks
-                  nodes
-                  next
-                  (WalkIds children : CloseId index : WalkIds more : rest)
-              _ -> canonicalDenseTasks nodes next (CloseId index : WalkIds more : rest)
+canonicalDense nodes roots =
+  let close next index siblings stack =
+        if index /= next
+          then Left "noncanonical binary node postorder"
+          else visit (next + 1) siblings stack
+      visit next references stack = case references of
+        [] -> case stack of
+          [] -> ensure (next == V.count nodes) "unused binary node table entries"
+          (index, siblings) : rest -> close next index siblings rest
+        index : more ->
+          if index < next
+            then visit next more stack
+            else case denseLookup nodes index of
+              Nothing -> Left "binary graph contains an absent node"
+              Just item -> case denseInputEntry item of
+                ENode _ children@(_ : _) -> visit next children ((index, more) : stack)
+                _ -> close next index more stack
+   in visit 0 roots []
 
 -- Every child was checked to precede this entry. At newestChild + 1 the
 -- constructor is necessarily fresh, so the dense slot itself is its index.
