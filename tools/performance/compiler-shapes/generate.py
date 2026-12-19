@@ -86,6 +86,20 @@ def program(family, n):
         return HEADER + 'import Searches;\nentry :: Int -> Int;\nentry x = hits x;\n' + MAIN
     elif family == 'imported_primitive_functions':
         return HEADER + 'import Accumulators;\nentry :: Int -> Int;\nentry x = total x;\n' + MAIN
+    elif family == 'partial_recursive_alias':
+        declarations = '''data Tree = Leaf Int | Fork Tree Tree;
+tree :: Int -> Tree;
+tree n = if ltInt n 1 then Leaf 0 else
+  let { child = tree (subInt n 1) } in Fork child child;
+'''
+        for i in range(n):
+            declarations += (f'probe{i} :: Int -> Tree -> Bool;\n'
+                             f'probe{i} key t = let {{ visit = probe{i} key }} in case t of {{ '
+                             f'Leaf x -> eqInt key (addInt x {i}); '
+                             'Fork l r -> if visit l then True else visit r };\n')
+        calls = [f'(if probe{i} x root then 1 else 0)' for i in range(n)]
+        total = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
+        expression = f'let {{ root = tree 11 }} in {total}'
     elif family == 'ordinary_monadic_fold':
         # Keep the method call and continuation in the generic source worker.
         # An action returns its current input, avoiding a deferred numeric sum.
@@ -1389,6 +1403,8 @@ def expected(family, n, x):
         return (value + 2**63) % 2**64 - 2**63
     if family == 'tail_forwarding_import':
         return n * (x + 1)
+    if family == 'partial_recursive_alias':
+        return int(0 <= x < n)
     if family == 'ordinary_monadic_fold':
         return -x if 1 <= x <= n else int(n > 0)
     if family == 'constructor_alias_spine':

@@ -4877,7 +4877,38 @@ specializeVisitInt limit definitions expression =
                     then specializeCall name rhs callback args
                     else freshPure normalized
                 _ -> freshPure normalized
+      (CLet name RepPtr value@(CApp _ _) body, []) ->
+        freshPure (exposeWorkerAlias definitions normalized name value body)
       _ -> freshPure normalized
+
+-- A partial call to a syntactic lambda captures the supplied variables.
+-- Forward them only where the remaining parameters are supplied together.
+-- Keep the original shared binding for escapes and shorter applications.
+-- This pass runs on freshened Core, so each substitution is capture-free.
+exposeWorkerAlias :: IntMap CoreExpr -> CoreExpr -> XName -> CoreExpr -> CoreExpr -> CoreExpr
+exposeWorkerAlias definitions original name value body =
+  let variable term = case term of CVar _ -> True; _ -> False
+      pointer (_, rep) = IR.eqRuntimeRep rep RepPtr
+      expose missing term = case term of
+        CApp _ _ -> case applications term of
+          (function, args) ->
+            let operator = case function of
+                  CVar actual -> if eqName name actual && L.length args >= missing then value else function
+                  _ -> expose missing function
+             in IR.mkApp operator (L.map (expose missing) args)
+        _ -> mapErasedChildren (expose missing) term
+   in case applications value of
+        (CVar target, args) -> case IM.lookup (nameId target) definitions of
+          Just rhs ->
+            let remaining = L.drop (L.length args) (L.fst (IR.lambdasWithRep rhs))
+             in if L.not (L.null remaining) && L.all pointer remaining && L.all variable args
+                  && remainingSize 7 value >= 0 && remainingSize 512 body >= 0
+                  then
+                    let result = expose (L.length remaining) body
+                     in if occurrences 1 name result == 0 then result else CLet name RepPtr value result
+                  else original
+          Nothing -> original
+        _ -> original
 
 specializeVisit :: Int -> Map XName CoreExpr -> CoreExpr -> Fresh CoreExpr
 specializeVisit limit definitions expression =
