@@ -1296,6 +1296,16 @@ tick = Parser (\s -> if ltInt s 1 then Stop else Next s (subInt s 1));
         last = f'(B{n-1} y)' if n else 'y'
         expression = ('let { ident a = a; b = ident (ltInt x 0); y = ident x } '
                       f'in if b then score {first} else score {last}')
+    elif family == 'dictionary_callback_domains':
+        declarations = ('class Score a where { score :: a -> Int };\n'
+                        'instance Score Int where { score y = y };\n'
+                        'same :: Int -> Int;\nsame y = y;\n')
+        for i in range(n):
+            values = [f'score (addInt bias {j+i})' for j in range(16)]
+            amount = balanced(values, lambda a,b: f'addInt ({a}) ({b})')
+            declarations += f'step{i} bias f v = addInt (f v) ({amount});\n'
+        terms = [f'step{i} x same x' for i in range(n)]
+        expression = balanced(terms, lambda a,b: f'addInt ({a}) ({b})') if n else '0'
     elif family == 'inferred_callback_domains':
         declarations = ('fromInt :: Int -> Int;\nfromInt v = addInt v 1;\n'
                         'fromFlag :: Bool -> Int;\nfromFlag b = if b then 1 else 2;\n')
@@ -1802,6 +1812,8 @@ def expected(family, n, x):
     if family == 'visible_instance_inventory':
         selected = min(1, n) if x < 0 else n
         return (x + 7*selected + 2**63) % 2**64 - 2**63
+    if family == 'dictionary_callback_domains':
+        return (n*(17*x+120) + 8*n*(n-1) + 2**63) % 2**64 - 2**63
     if family == 'inferred_callback_domains':
         per_call = 3*x + (2 if x < 0 else 3)
         return (n*per_call - n*(n-1) + 2**63) % 2**64 - 2**63

@@ -1874,6 +1874,10 @@ module MLF.Tests.SharedFrontend where {
     let { feed arg n = SApp (SApp (SPrimitive PAddInt) n) (SApp (SVar "f") arg);
           callback = SLam "n" Nothing (SLam "f" Nothing (SLam "x" Nothing (feed (SVar "x") (SVar "n")))) };
     viaHigher "inferred callback argument after a closed prefix" True [] [] (unsigned callback);
+    let { combined = SApp (SApp (SPrimitive PAddInt) (SVar "d1")) (SVar "d2");
+          grouped = SBindDictionaries ["d1", "d2"]
+            (SLam "f" Nothing (SLam "x" Nothing (feed (SVar "x") combined))) };
+    viaHigher "one result bound for a closed dictionary prefix" True [] [] (unsigned grouped);
     viaHigher "polymorphic callback input needs a non-bottom bound" False [] (parameter identity)
       (unsigned (SLam "f" Nothing (feed use (SIntLit 0))));
     viaHigher "lambda input needs a non-bottom bound" False [] []
