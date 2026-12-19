@@ -2271,6 +2271,11 @@ module MLF.Tests.SharedFrontend where {
               (SApp (peer 10) x)]) };
     inferenceGroupCaseWithData dispatch "internal phantom argument in a closed recursive group"
       True cell [] [start,relay];
+    let { inferredSelf = member 40 "self" Nothing
+            (\x -> choose (SIntLit 7) (SApp (peer 40) (SApp (SApp (SPrimitive PSubInt) x) (SIntLit 1))));
+          openSelf = member 40 "self" Nothing (\x -> choose x (SApp (peer 40) x)) };
+    inferenceGroupCase dispatch "self recursion closes without a caller" True [] [inferredSelf];
+    inferenceGroupCase dispatch "recursive argument needs generalization" False [] [openSelf];
     inferenceGroupCase dispatch "signed caller does not specialize an unsigned cycle" False []
       [first,second,left];
     prepared <- recursiveRight "recursive ground mixed preparation"

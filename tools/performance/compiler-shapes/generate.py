@@ -1170,6 +1170,12 @@ build count base = if ltInt count 1 then End else
             f'in first {i % 6};\n'
             for i in range(n))
         expression = balanced([f'step{i} x' for i in range(n)], lambda a,b: f'addInt ({a}) ({b})') if n else '0'
+    elif family == 'inferred_self_recursion':
+        declarations = ''.join(
+            f'step{i} count y = if ltInt count 1 then y '
+            f'else step{i} (subInt count 1) (addInt y {i+1});\n' for i in range(n))
+        terms = [f'step{i} 2 x' for i in range(n)]
+        expression = balanced(terms, lambda a,b: f'addInt ({a}) ({b})') if n else '0'
     elif family == 'inferred_recursive_bindings':
         width = max(n, 1)
         declarations = ''.join(
@@ -1758,6 +1764,8 @@ def expected(family, n, x):
         # Each odd depth terminates in second, contributing 2, 4, ..., 2*floor(n/2).
         pairs = n // 2
         return (n*x + pairs*(pairs+1) + 2**63) % 2**64 - 2**63
+    if family == 'inferred_self_recursion':
+        return (n*x + n*(n+1) + 2**63) % 2**64 - 2**63
     if family == 'inferred_recursive_bindings':
         width = max(n, 1)
         offset = max(0, x) % (width + 1) % width
