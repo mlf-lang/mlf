@@ -1754,6 +1754,18 @@ branchDemandChecks = do
   partialIR <- renderCase csMixed mixedFamily oneArm
   check "a partial family must test the tag and retain match failure" True
     ("case.missing." `isInfixOf` partialIR && "call void @mlf_match_failure()" `isInfixOf` partialIR)
+  let fallback = IR.CoreAlt (T.XDefaultPattern T.Nothing) (intLit 0)
+      nilAlt = IR.CoreAlt (T.XConstructorPattern "IntMapNil" []) (intLit 1)
+      withDefault alt = lamE x (caseE (IR.CVar x) [alt, fallback])
+  tipIR <- renderCase csMixed mixedFamily (withDefault singleAlt)
+  check "a boxed arm with a default still excludes the immediate before a field load" True
+    ("case.heap." `isInfixOf` tipIR && not ("case.missing." `isInfixOf` tipIR))
+  nilIR <- renderCase csMixed mixedFamily (withDefault nilAlt)
+  check "a singleton immediate with a default requires no heap dispatch" False
+    ("case.heap." `isInfixOf` nilIR || "switch i64 " `isInfixOf` nilIR)
+  binaryIR <- renderCase csMixed [["IntMapNil", "IntMapTip"]] (withDefault singleAlt)
+  check "the implicit other binary constructor goes directly to the default" False
+    ("case.heap." `isInfixOf` binaryIR || "switch i64 " `isInfixOf` binaryIR)
   productIR <- renderCase csMixed [["IntMapTip"]] oneArm
   check "a checked product binds fields directly" False ("case." `isInfixOf` productIR)
   check "a checked product still forces its subject" True ("call ptr @mlf.force" `isInfixOf` productIR)

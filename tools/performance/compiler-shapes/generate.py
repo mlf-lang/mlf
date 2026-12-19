@@ -662,17 +662,18 @@ instance Pass Box where { pass (Box x) = Box (addInt x 1) };
                 f'Fork l pivot r -> if ltInt q pivot then walk{i} q l else walk{i} q r }};\n')
             calls.append(f'(walk{i} (addInt x {i}) tree)')
         expression = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
-    elif family == 'recursive_lookup_workers':
+    elif family in ('recursive_lookup_workers', 'default_lookup_workers'):
         declarations = (
             'data Tree = Empty | Branch Tree Int Int Tree;\n'
             'tree :: Tree;\n'
             'tree = Branch (Branch Empty 2 17 Empty) 5 41 (Branch Empty 8 73 Empty);\n')
         calls = []
+        before, after = ('', '; _ -> 0') if family == 'default_lookup_workers' else ('Empty -> 0; ', '')
         for i in range(n):
             declarations += (
                 f'walk{i} :: Int -> Tree -> Int;\n'
-                f'walk{i} q t = case t of {{ Empty -> 0; Branch l key value r -> '
-                f'if ltInt q key then walk{i} q l else if ltInt key q then walk{i} q r else value }};\n')
+                f'walk{i} q t = case t of {{ {before}Branch l key value r -> '
+                f'if ltInt q key then walk{i} q l else if ltInt key q then walk{i} q r else value{after} }};\n')
             calls.append(f'(walk{i} (addInt x {i}) tree)')
         expression = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
     elif family == 'stable_recursive_workers':
@@ -1536,7 +1537,7 @@ def expected(family, n, x):
     if family == 'forwarded_worker_capture':
         argument = abs(x) if n else x
         return (x + argument + n + 2**63) % 2**64 - 2**63
-    if family in ('recursive_lookup_workers', 'mixed_lookup_workers'):
+    if family in ('recursive_lookup_workers', 'mixed_lookup_workers', 'default_lookup_workers'):
         # Each stored key contributes once if its signed Int64 offset is visited.
         modulus = 2**64
         return sum(value for key, value in ((2, 17), (5, 41), (8, 73)) if (key - x) % modulus < n)
@@ -1755,7 +1756,7 @@ def generate_cells(out, cells, baseline_family=None):
             inputs = [-2**63, -57, -1, 0, 1, 7, 12, 2**63-1]
         elif family == 'nested_worker_applications':
             inputs = [-2**63, -7, -1, 0, 6, 7, 17, 2**63-1]
-        elif family in ('recursive_lookup_workers', 'mixed_lookup_workers'):
+        elif family in ('recursive_lookup_workers', 'mixed_lookup_workers', 'default_lookup_workers'):
             inputs = [3 - n, 5 - n//2, 8, 9]
         elif family == 'decoder_pipeline':
             inputs = data_shapes.inputs(family, n)
