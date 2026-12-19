@@ -83,12 +83,13 @@ quote text = ("\"" ++ (quoteAt text 0 ++ "\""))
 quoteAt :: String -> Int -> String
 quoteAt text i = quoteChunks text i i []
 
--- Slice unescaped runs once; balanced chunk joining avoids repeatedly copying
--- a growing string, including long source paths and declaration identities.
+-- Reuse entire unescaped values. Join slices only when escaping a character.
 quoteChunks :: String -> Int -> Int -> [String] -> String
 quoteChunks text start i chunks =
   if (i >= stringLength text)
-    then S.concatStrings (S.reverse (stringSlice text start (i - start) : chunks))
+    then case chunks of
+      [] -> if start == 0 then text else stringSlice text start (i - start)
+      _ -> concatStringList (S.reverse (stringSlice text start (i - start) : chunks))
     else
       let n = stringCodeAt text i
        in if ((n == 34) || ((n == 92) || (n < 32)))
@@ -112,27 +113,54 @@ quoteChunks text start i chunks =
                     (escaped : stringSlice text start (i - start) : chunks)
             else quoteChunks text start (i + 1) chunks
 
-render :: Json -> String
-render value =
-  case value of
-    Object xs ->
-      ( "{"
-          ++ ( S.intercalate
-                 ","
-                 ( S.map
-                     (\entry -> (quote (S.fst entry) ++ (":" ++ render (S.snd entry))))
-                     (S.sortBy (\a b -> compareString (S.fst a) (S.fst b)) xs)
-                 )
-                 ++ "}"
-             )
-      )
-    Array xs -> ("[" ++ (S.intercalate "," (S.map render xs) ++ "]"))
-    String text -> quote text
-    Number text -> text
-    Boolean b -> if b then "true" else "false"
-    Null -> "null"
+-- Manifests read from canonical files are already ordered. Keep the
+-- ordinary sort for unsorted objects, including repeated keys.
+orderedItems entries =
+  let ascending rows = case rows of
+        (key, _) : more@((next, _) : _) -> compareString key next < 0 && ascending more
+        _ -> True
+   in if ascending entries
+        then entries
+        else S.sortBy (\a b -> compareString (S.fst a) (S.fst b)) entries
 
-equal a b = eqString (render a) (render b)
+-- One destination for the complete document. Keep the field order and
+-- escaping used by contract digests, without copying every subtree into
+-- each enclosing object and array.
+render :: Json -> String
+render value = concatStringList (renderInto value [])
+
+renderInto value tail = case value of
+  Object fields -> "{" : objectInto (orderedItems fields) tail
+  Array elements -> "[" : arrayInto elements tail
+  String text -> "\"" : quoteAt text 0 : "\"" : tail
+  Number text -> text : tail
+  Boolean b -> (if b then "true" else "false") : tail
+  Null -> "null" : tail
+
+objectInto fields tail = case fields of
+  [] -> "}" : tail
+  (key, value) : rest ->
+    let next = case rest of [] -> "}" : tail; _ -> "," : objectInto rest tail
+     in "\"" : quoteAt key 0 : "\":" : renderInto value next
+
+arrayInto values tail = case values of
+  [] -> "]" : tail
+  value : rest ->
+    let next = case rest of [] -> "]" : tail; _ -> "," : arrayInto rest tail
+     in renderInto value next
+
+-- Exact structure proves identical canonical text. Preserve the historical
+-- render comparison on misses, even for hand-built raw Number spellings.
+sameFields a b = case (a, b) of
+  (Object xs, Object ys) -> S.eqList (S.eqPair eqString sameFields) (orderedItems xs) (orderedItems ys)
+  (Array xs, Array ys) -> S.eqList sameFields xs ys
+  (String x, String y) -> eqString x y
+  (Number x, Number y) -> eqString x y
+  (Boolean x, Boolean y) -> if x then y else S.not y
+  (Null, Null) -> True
+  _ -> False
+
+equal a b = sameFields a b || eqString (render a) (render b)
 
 space :: Int -> Bool
 space n = ((n == 32) || ((n == 9) || ((n == 10) || (n == 13))))
@@ -192,7 +220,7 @@ parseAt source i =
                                 else numberAt source i
 
 stringAt :: String -> Int -> String -> Either String (String, Int)
-stringAt source i acc = stringChunksAt source i i [acc]
+stringAt source i acc = stringChunksAt source i i (if stringLength acc == 0 then [] else [acc])
 
 stringChunksAt :: String -> Int -> Int -> [String] -> Either String (String, Int)
 stringChunksAt source start i chunks =
@@ -203,8 +231,9 @@ stringChunksAt source start i chunks =
        in if (c == 34)
             then
               Right
-                ( S.concatStrings
-                    (S.reverse (stringSlice source start (i - start) : chunks)),
+                ( case chunks of
+                    [] -> stringSlice source start (i - start)
+                    _ -> concatStringList (S.reverse (stringSlice source start (i - start) : chunks)),
                   i + 1
                 )
             else
