@@ -692,22 +692,24 @@ utf8SizeAt limit text position size =
 
 -- One search returns the existing value or the map extended at its actual
 -- insertion point. Both trees use the same total comparison as the reader.
-data Interned k v = Found v | Inserted (v -> Map k v)
+-- Supply the candidate up front so the return path can rebalance each
+-- ancestor directly instead of allocating a chain of pending insertions.
+data Interned k v = Found v | Inserted !(Map k v)
 
-intern :: forall k v. (k -> k -> Int) -> k -> Map k v -> Interned k v
-intern cmp key tree = case tree of
-  MapEmpty -> Inserted (M.singleton key)
+intern :: forall k v. (k -> k -> Int) -> k -> v -> Map k v -> Interned k v
+intern cmp key value tree = case tree of
+  MapEmpty -> Inserted (M.singleton key value)
   MapNode _ k v l r ->
     let order = cmp key k
      in if order < 0
-          then case intern cmp key l of
+          then case intern cmp key value l of
             Found old -> Found old
-            Inserted fill -> Inserted (\new -> M.balance k v (fill new) r)
+            Inserted updated -> Inserted (M.balance k v updated r)
           else
             if order > 0
-              then case intern cmp key r of
+              then case intern cmp key value r of
                 Found old -> Found old
-                Inserted fill -> Inserted (\new -> M.balance k v l (fill new))
+                Inserted updated -> Inserted (M.balance k v l updated)
               else Found v
 
 -- A symbol and its EText node enter the plan together. Repeated text can
@@ -732,38 +734,40 @@ planText
     ) =
     if stringLength text > maxSymbolBytes limits
       then PlanFailed "binary symbol byte limit exceeded"
-      else case intern compareString text names of
-        Found (bytes, nodeId) ->
-          let amount = textOccurrenceWork limits bytes
-           in if amount == 0
-                then planId limits tasks stack nodeId state
-                else
-                  if amount > maxExpandedWork limits - work
-                    then PlanFailed "binary expanded-work limit exceeded"
-                    else
-                      let next = work + amount
-                       in seq next (planId limits tasks stack nodeId (PlanState current nodes next))
-        Inserted following ->
-          case do
-            ensure (count < maxSymbols limits) "binary symbol count limit exceeded"
-            size <- utf8Size (maxSymbolBytes limits) text
-            ensure (size <= maxTotalSymbolBytes limits - total) "binary total symbol byte limit exceeded"
-            let nextCount = count + 1
-                nextTotal = total + size
-                nextSymbols =
-                  Symbols
-                    (following (size, nodeCount))
-                    (Symbol text size : symbols)
-                    nextCount
-                    nextTotal
-            charged <- seq nextCount (seq nextTotal (charge limits (textOccurrenceWork limits size) (PlanState nextSymbols nodes work)))
-            ensure (nodeCount < maxNodes limits) "binary node count limit exceeded"
-            let nextNodeCount = nodeCount + 1
-                nextNodes = pushNode keys (EText count) entries nextNodeCount edges saved pages
-            case charged of
-              PlanState _ _ nextWork -> seq nextNodeCount (Right (PlanState nextSymbols nextNodes nextWork)) of
-            Left message -> PlanFailed message
-            Right next -> planId limits tasks stack nodeCount next
+      else
+        let size = stringUtf8Length text
+         in case intern compareString text (size, nodeCount) names of
+              Found (bytes, nodeId) ->
+                let amount = textOccurrenceWork limits bytes
+                 in if amount == 0
+                      then planId limits tasks stack nodeId state
+                      else
+                        if amount > maxExpandedWork limits - work
+                          then PlanFailed "binary expanded-work limit exceeded"
+                          else
+                            let next = work + amount
+                             in seq next (planId limits tasks stack nodeId (PlanState current nodes next))
+              Inserted following ->
+                case do
+                  ensure (count < maxSymbols limits) "binary symbol count limit exceeded"
+                  ensure (size <= maxSymbolBytes limits) "binary symbol byte limit exceeded"
+                  ensure (size <= maxTotalSymbolBytes limits - total) "binary total symbol byte limit exceeded"
+                  let nextCount = count + 1
+                      nextTotal = total + size
+                      nextSymbols =
+                        Symbols
+                          following
+                          (Symbol text size : symbols)
+                          nextCount
+                          nextTotal
+                  charged <- seq nextCount (seq nextTotal (charge limits (textOccurrenceWork limits size) (PlanState nextSymbols nodes work)))
+                  ensure (nodeCount < maxNodes limits) "binary node count limit exceeded"
+                  let nextNodeCount = nodeCount + 1
+                      nextNodes = pushNode keys (EText count) entries nextNodeCount edges saved pages
+                  case charged of
+                    PlanState _ _ nextWork -> seq nextNodeCount (Right (PlanState nextSymbols nextNodes nextWork)) of
+                  Left message -> PlanFailed message
+                  Right next -> planId limits tasks stack nodeCount next
 
 entryEdges :: Entry -> Int
 entryEdges entry = case entry of ENode _ children -> length children; _ -> 0
@@ -3084,9 +3088,9 @@ getSymbolsWith hints limits count index total names symbols =
       checkRead (size <= remaining / 8) "truncated binary symbol"
       checkRead (size <= maxTotalSymbolBytes limits - total) "binary total symbol byte limit exceeded"
       text <- getUtf8With hints size
-      nextNames <- case intern compareString text names of
+      nextNames <- case intern compareString text index names of
         Found _ -> failRead "duplicate binary symbol"
-        Inserted fill -> returnRead (fill index)
+        Inserted updated -> returnRead updated
       let nextTotal = total + size
           nextSymbols = IM.insert index (Symbol text size) symbols
       seq
@@ -3603,9 +3607,9 @@ getNodesAt limits symbols symbolCount count nodeWidth symbolWidth index nextSymb
       returnRead nodes
     else do
       entry <- getEntry limits nodeWidth symbolWidth index symbolCount remainingEdges
-      nextKeys <- case intern compareEntry entry keys of
+      nextKeys <- case intern compareEntry entry index keys of
         Found _ -> failRead "duplicate binary structural node"
-        Inserted fill -> returnRead (fill index)
+        Inserted updated -> returnRead updated
       followingSymbol <- case entry of
         EText symbol -> do
           checkRead (symbol == nextSymbol) "noncanonical binary symbol first-use order"
@@ -4045,11 +4049,10 @@ getSymbolsIO hints limits bytes posRef position end count index total names symb
                       textResult <- readUtf8WithIO bytes pos1 end hints size
                       case textResult of
                         Left message -> ioReturn (Left message)
-                        Right text -> case intern compareString text names of
+                        Right text -> case intern compareString text index names of
                           Found _ -> ioReturn (Left "duplicate binary symbol")
-                          Inserted fill ->
+                          Inserted nextNames ->
                             let pos2 = pos1 + shiftLInt size 3
-                                nextNames = fill index
                                 nextTotal = total + size
                                 nextIndex = index + 1
                                 nextSymbols = Symbol text size : symbols
