@@ -29,7 +29,9 @@ import qualified Package.RuntimeLibs as RuntimeLibs
 
 data ReportBuffer = ReportBuffer Bool (Maybe J.Json)
 
-data CachedNative = CachedNative String J.Json J.Json
+data NativeSelection = NativeSelection J.Json (Maybe String)
+
+data CachedNative = CachedNative String J.Json NativeSelection
 
 data ScheduleCache
   = ScheduleCache
@@ -2846,9 +2848,39 @@ cachedNativeObjectUsing readJsonFile digestFileFn fileDigestFn dir key inputs sy
                           Right row
                       )
 
-cachedNativeObjectWith :: Builder -> String -> String -> J.Json -> String -> IO (Either String J.Json)
-cachedNativeObjectWith b dir key inputs symbol =
-  let check =
+-- The direct worker view depends only on the admitted contract, crate ID
+-- and symbol. Project it once for all transitive consumers of this choice.
+-- The per-request pins depend on the current graph and stay separate.
+nativeSelection :: J.Json -> NativeSelection
+nativeSelection row =
+  let encoded = case directProvidersFromChoices [row] of
+        J.Array [provider] -> Just (J.render provider)
+        _ -> Nothing
+   in NativeSelection row encoded
+
+selectedNative :: NativeSelection -> J.Json
+selectedNative (NativeSelection row _) = row
+
+-- The original digest covers a compact JSON array in dependency order.
+-- Reuse the canonical elements without changing the bytes hashed, including
+-- the null marker for an empty worker set.
+selectionProvidersDigest :: [NativeSelection] -> IO J.Json
+selectionProvidersDigest choices =
+  let entries = S.mapMaybe (\(NativeSelection _ encoded) -> encoded) choices
+   in case entries of
+        [] -> ioReturn J.Null
+        _ -> do
+          let payload = concatStringList ("[" : S.append (S.intersperse "," entries) ["]"])
+          digest <- ioBind (byteArrayFromString payload) byteArrayDigest
+          ioReturn (J.str digest)
+
+cachedNativeSelectionWith :: Builder -> String -> String -> J.Json -> String -> IO (Either String NativeSelection)
+cachedNativeSelectionWith b dir key inputs symbol =
+  let project action = do
+        result <- action
+        ioReturn (S.mapEither nativeSelection result)
+      uncached = project (cachedNativeObject dir key inputs symbol)
+      read =
         cachedNativeObjectUsing
           (cachedReadJsonEither b)
           (cachedDigestFile b)
@@ -2857,22 +2889,23 @@ cachedNativeObjectWith b dir key inputs symbol =
           key
           inputs
           symbol
+      check = project read
    in case cacheSlot b of
-        Nothing -> cachedNativeObject dir key inputs symbol
+        Nothing -> uncached
         Just slot ->
           do
             active <- stToIO (readSTArray slot 0)
             case active of
-              Nothing -> cachedNativeObject dir key inputs symbol
+              Nothing -> uncached
               Just (ScheduleCache _ _ _ _ _ natives) ->
                 case Map.lookup compareString dir natives of
-                  Just (CachedNative cachedKey cachedInputs row) ->
+                  Just (CachedNative cachedKey cachedInputs selection@(NativeSelection row _)) ->
                     if ( eqString cachedKey key
                            && ( J.equal cachedInputs inputs
                                   && eqString (J.getText "identity" "" row) symbol
                               )
                        )
-                      then ioReturn (Right row)
+                      then ioReturn (Right selection)
                       else check
                   Nothing ->
                     do
@@ -2910,9 +2943,9 @@ cachedNativeObjectWith b dir key inputs symbol =
 cachedNativeObject :: String -> String -> J.Json -> String -> IO (Either String J.Json)
 cachedNativeObject = cachedNativeObjectUsing Native.readJson Native.digestFile fileDigest
 
-nativeChoiceWithInputs b profile graphRows inputs (metadata, iface) =
+nativeSelectionWithInputs b profile graphRows inputs (metadata, iface) =
   let id = Artifact.crateId iface
-      missing reason = ioReturn (missingNative id reason)
+      missing reason = ioReturn (NativeSelection (missingNative id reason) Nothing)
    in if S.not (supportsNativeCrates b)
         then
           missing
@@ -2929,14 +2962,14 @@ nativeChoiceWithInputs b profile graphRows inputs (metadata, iface) =
                     else do
                       identity <- nativeSymbol b id
                       key <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" inputs)
-                      checked <- cachedNativeObjectWith b (cacheDirectory b ++ "/" ++ key) key inputs identity
+                      checked <- cachedNativeSelectionWith b (cacheDirectory b ++ "/" ++ key) key inputs identity
                       case checked of
                         Left message -> missing message
-                        Right row ->
+                        Right selection@(NativeSelection row provider) ->
                           ioReturn
                             ( if eligibleNative row
-                                then J.set "pinned" (Native.pinnedRow graphRows metadata inputs row) row
-                                else row
+                                then NativeSelection (J.set "pinned" (Native.pinnedRow graphRows metadata inputs row) row) provider
+                                else selection
                             )
 
 nativeChoices b profile paths = do
@@ -2987,15 +3020,14 @@ nativeChoices b profile paths = do
                                     (Map.lookup compareString metadata baseInputsMap)
                                 trans = Map.findWithDefault compareString Map.empty cid depMaps
                                 depChoices = S.mapMaybe (\(d, _) -> Map.lookup compareString d chosenById) (Map.toList trans)
-                                providers = directProvidersFromChoices depChoices
-                                unfoldingTables = unfoldingTablesFromChoices depChoices
+                                unfoldingTables = unfoldingTablesFromChoices (S.map selectedNative depChoices)
                              in do
-                                  digest <- directProvidersDigest providers
+                                  digest <- selectionProvidersDigest depChoices
                                   unfoldingsDigest <- unfoldingTablesDigest unfoldingTables
                                   ioReturn (withUnfoldingTablesDigest unfoldingsDigest (withDirectProvidersDigest digest baseInputs))
-                      choice <- nativeChoiceWithInputs b profile rows inputs row
+                      choice <- nativeSelectionWithInputs b profile rows inputs row
                       let nextMap = Map.insert compareString cid choice chosenById
-                          nextRev = (cid, choice) : chosenRev
+                          nextRev = (cid, selectedNative choice) : chosenRev
                       seq nextMap (seq nextRev (ioReturn (nextMap, nextRev)))
            in do
                 (_, chosenRev) <- S.foldM step (Map.empty, []) rows

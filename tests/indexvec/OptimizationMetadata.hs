@@ -255,6 +255,48 @@ jsonChecks = do
     T.Left message -> need "duplicate key diagnostic changed" (H.unpack message == "duplicate JSON key: k")
     T.Right _ -> fail "accepted duplicate JSON keys"
 
+-- Multiple dependents reuse the same admitted direct-worker projection.
+-- Keep the exact array bytes, including quoted keys and absent providers.
+providerChecks :: Build.Builder -> P.String -> IO ()
+providerChecks worker dir = do
+  let choice name k =
+        let exports = Json.Array [Json.Object [("slot",Json.num 0), ("key",Json.String k)]]
+            direct = Json.Array [Json.Object [("slot",Json.num 0), ("arity",Json.num 2),
+                                 ("strict_order",Json.Array [Json.num 1, Json.num 0])]]
+            contract = Json.Object [("exports",exports), ("direct_workers",direct)]
+        in Json.Object [("status",Json.String "eligible"), ("crate_id",Json.String name),
+                        ("identity",Json.String "symbol"), ("contract",contract)]
+      a = choice "a" "q\"中"
+      b = choice "b" "r\\s"
+      unavailable = Json.Object [("status",Json.String "unavailable")]
+      projected = Build.nativeSelection a
+      inputs = Json.Object [("target",Json.String "tools"), ("closure",Json.String "hash")]
+      key = "native"
+      entry = Build.CachedNative key inputs projected
+      load = Build.cachedNativeSelectionWith worker dir
+      expectMiss action = do
+        result <- action
+        case result of
+          T.Left message -> need "native cache miss diagnostic changed" (message == "no cached native object")
+          T.Right _ -> fail "native projection escaped its checked cache key"
+  forM_ [[], [unavailable], [a], [a, unavailable,b], [b,a], [choice "a" "changed", b]] $ \rows -> do
+    expected <- Build.directProvidersDigest (Build.directProvidersFromChoices rows)
+    actual <- Build.selectionProvidersDigest (map Build.nativeSelection rows)
+    need "native provider digest changed" (Json.equal expected actual)
+  T.Just slot <- pure (Build.cacheSlot worker)
+  T.Just (Build.ScheduleCache d j i c s _) <- P.stToIO (P.readSTArray slot 0)
+  P.stToIO (P.writeSTArray slot 0 (T.Just (Build.ScheduleCache d j i c s (M.singleton dir entry))))
+  hit <- load key inputs "symbol"
+  case hit of
+    T.Left message -> fail (H.unpack message)
+    T.Right found -> need "lost admitted native projection" (Json.equal a (Build.selectedNative found))
+  expectMiss (load "new" inputs "symbol")
+  expectMiss (load key (Json.set "target" (Json.String "new-tools") inputs) "symbol")
+  expectMiss (load key (Json.set "closure" (Json.String "new-hash") inputs) "symbol")
+  expectMiss (load key inputs "different-symbol")
+  Build.evictCachePrefix worker dir
+  expectMiss (load key inputs "symbol")
+
 -- Load actual metadata through the normal reader, including a pre-admitted
 -- dependency and a repeated root after the diamond has been traversed.
 
@@ -297,6 +339,7 @@ graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scrat
         [("Leaf", [])] [("Leaf", [])] [] [] [] [] [] "" "object" [] Modules.emptyFrontendMetadata
   let plain = Build.Builder (error "unused package graph") Json.empty (H.literal dir) Json.empty Json.empty
   worker <- Build.isolateBuffered plain (H.literal dir)
+  providerChecks worker (H.literal (dir ++ "/absent-native"))
   let cached = do
         result <- Build.cachedLoadInterfaces worker [file "root"]
         pure $ case result of
