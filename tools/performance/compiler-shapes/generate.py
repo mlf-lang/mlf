@@ -1259,6 +1259,13 @@ tick = Parser (\s -> if ltInt s 1 then Stop else Next s (subInt s 1));
         last = f'(B{n-1} y)' if n else 'y'
         expression = ('let { ident a = a; b = ident (ltInt x 0); y = ident x } '
                       f'in if b then score {first} else score {last}')
+    elif family == 'inferred_constructor_applications':
+        declarations = ('data Cell a = Cell a;\n'
+                        'keep :: forall (f :: * -> *) a. f a -> f a;\n'
+                        'keep y = y;\n')
+        declarations += ''.join(f'apply{i} y = case keep (Cell (subInt y {i})) of {{ Cell z -> z }};\n'
+                                for i in range(n))
+        expression = balanced([f'apply{i} x' for i in range(n)], lambda a,b: f'addInt ({a}) ({b})') if n else '0'
     elif family == 'unsigned_evidence_scopes':
         # Each unsigned group must compare its visible evidence with its own
         # ambient imports. Only the matching dictionary may enter the proof.
@@ -1726,6 +1733,8 @@ def expected(family, n, x):
     if family == 'visible_instance_inventory':
         selected = min(1, n) if x < 0 else n
         return (x + 7*selected + 2**63) % 2**64 - 2**63
+    if family == 'inferred_constructor_applications':
+        return (n*x - n*(n-1)//2 + 2**63) % 2**64 - 2**63
     if family == 'unsigned_evidence_scopes':
         return (n*x + n*(n+1)//2 + 2**63) % 2**64 - 2**63
     if family == 'class_instances':
