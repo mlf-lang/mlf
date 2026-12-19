@@ -368,9 +368,11 @@ compareEntry left right =
                in if c == 0 then compareIds ids rest else c
             _ -> 0
 
-data SymbolState = Symbols (Map String (Int, Int)) [Symbol] Int Int
+-- These counts are checked and forced before publication. Keep that fact
+-- visible to the native workers that unpack the state on each visit.
+data SymbolState = Symbols (Map String (Int, Int)) [Symbol] !Int !Int
 
-data NodeState = Nodes NodeIndex [Entry] Int Int AtomIds (KeyIndex (V.IndexVec Int Entry))
+data NodeState = Nodes NodeIndex [Entry] !Int !Int AtomIds (KeyIndex (V.IndexVec Int Entry))
 
 -- A node with newest child c cannot have appeared before ordinal c+1.
 -- If it appears at c+1, that exact entry is its index; all other parents
@@ -614,16 +616,16 @@ internNodeInsert entry value (NodeIndex ints bits texts short constructors) = ca
       Left old -> Left old
       Right next -> Right (NodeIndex ints bits texts short next)
 
-data PlanState = PlanState SymbolState NodeState Int
+data PlanState = PlanState !SymbolState !NodeState !Int
 
 data Tables = Tables [Symbol] [Entry] [Int] Int Int Int Int
 
 data EncodeTask
-  = EncodeValues Int [Value]
-  | EncodeClose Int Int
-  | EncodeRemember Int [Value]
-  | EncodeRight Int Int Value
-  | EncodePair Int Int
+  = EncodeValues !Int [Value]
+  | EncodeClose !Int !Int
+  | EncodeRemember !Int [Value]
+  | EncodeRight !Int !Int Value
+  | EncodePair !Int !Int
   | EncodeComposition [Value]
   | EncodeEntry Entry
 
@@ -633,7 +635,7 @@ data PlanProgress
   = PlanFailed String
   | PlanFinished [Int] PlanState
   | PlanMore [EncodeTask] [Int] PlanState
-  | PlanVisit Int Value [EncodeTask] [Int] PlanState
+  | PlanVisit !Int Value [EncodeTask] [Int] PlanState
 
 charge :: Limits -> Int -> PlanState -> Either String PlanState
 charge limits amount (PlanState symbols nodes work) =
@@ -723,8 +725,8 @@ planText
   tasks
   stack
   text
-  ( PlanState
-      (Symbols names symbols count total)
+  state@( PlanState
+      current@(Symbols names symbols count total)
       nodes@(Nodes keys entries nodeCount edges saved pages)
       work
     ) =
@@ -733,11 +735,14 @@ planText
       else case intern compareString text names of
         Found (bytes, nodeId) ->
           let amount = textOccurrenceWork limits bytes
-           in if amount > maxExpandedWork limits - work
-                then PlanFailed "binary expanded-work limit exceeded"
+           in if amount == 0
+                then planId limits tasks stack nodeId state
                 else
-                  let next = work + amount
-                   in seq next (planId limits tasks stack nodeId (PlanState (Symbols names symbols count total) nodes next))
+                  if amount > maxExpandedWork limits - work
+                    then PlanFailed "binary expanded-work limit exceeded"
+                    else
+                      let next = work + amount
+                       in seq next (planId limits tasks stack nodeId (PlanState current nodes next))
         Inserted following ->
           case do
             ensure (count < maxSymbols limits) "binary symbol count limit exceeded"
@@ -4264,8 +4269,8 @@ decodeNodesAndRoots limits aggregate bytes geometry symbols = case geometry of
 -- Non-text nodes omit the empty String slot (saving one word per node while
 -- preserving unboxed/shared small Int depth and work fields).
 data DenseInput
-  = DenseNode Entry Int Int
-  | DenseText Entry Int Int String
+  = DenseNode !Entry !Int !Int
+  | DenseText !Entry !Int !Int String
 
 denseInputEntry :: DenseInput -> Entry
 denseInputEntry node = case node of
