@@ -14,6 +14,9 @@ module Bootstrap.OpenFragment
     environmentUsing,
     DeclarationInventory,
     declarationInventory,
+    ParameterInventory,
+    parameterInventory,
+    withParameterInventory,
     environmentFrom,
     checkClosedIn,
     declarations,
@@ -71,6 +74,7 @@ import qualified Bootstrap.Host as Host
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.Kind as K
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.QueryGraph as QueryGraph
 import qualified Bootstrap.Separate as Separate
@@ -87,14 +91,14 @@ import MLF.Primitive
 
 -- Environments and receipts are immutable. The constructor is private;
 -- decoding below is the only trusted-disk admission, after a byte SHA match.
-data Environment = Environment [DataDecl] DataEnv Checked.ContextPool Separate.FingerprintEncoding
+data Environment = Environment [DataDecl] DataEnv Checked.ContextPool Separate.FingerprintEncoding ParameterInventory
 
 -- The checker retains its proof for this exact ordered environment. Its
 -- lazy fingerprint summarizes the same declaration list independently.
 environmentWithEncoding ds encoded =
   mapEither
     ( \(env, proof) ->
-        Environment ds env proof encoded
+        Environment ds env proof encoded (ParameterInventory M.empty)
     )
     (Checked.singleContext ds)
 
@@ -123,13 +127,27 @@ environmentFrom (DeclarationInventory table) ds =
         Nothing -> framedDeclaration d
    in environmentWithEncoding ds (Separate.encodingConcat (map encode ds))
 
+-- An imported scheme can occur in many overlapping candidate scopes. Its
+-- parameter record has one fragment-local field (the binder ID) and a suffix
+-- determined only by the exact name and scheme. Retain that suffix lazily
+-- for this compilation. A hit changes neither checking nor the parameter list.
+data ParameterInventory
+  = ParameterInventory (Map String (XType, Separate.FingerprintEncoding))
+
+parameterInventory entries =
+  ParameterInventory
+    (M.fromList compareString (map (\(hint, ty) -> (hint, (ty, parameterSuffix hint ty))) entries))
+
+withParameterInventory parameters (Environment ds env proof encoded _) =
+  Environment ds env proof encoded parameters
+
 -- Cached datatype identities admit equivalent source layouts. Only exact
 -- syntax may reuse this validation, including constructor order and kinds.
 environmentUsing current ds = case current of
   Just recorded -> if eqList E.eqDataDecl ds (declarations recorded) then Right recorded else environment ds
   Nothing -> environment ds
 
-checkClosedIn (Environment _ _ proof _) = Checked.checkWithContexts proof
+checkClosedIn (Environment _ _ proof _ _) = Checked.checkWithContexts proof
 
 -- DataDecl and an all-Star DataDeclK denote the same declaration. Bound
 -- parameter spellings and saturated application syntax are not identities.
@@ -163,9 +181,9 @@ canonicalDeclaration declaration =
 
 declarationValue declaration = Structure.toDataDecl (canonicalDeclaration declaration)
 
-declarations (Environment ds _ _ _) = ds
+declarations (Environment ds _ _ _ _) = ds
 
-dataEnvironment (Environment _ ds _ _) = ds
+dataEnvironment (Environment _ ds _ _ _) = ds
 
 -- Derive the wire tree once from the exact immutable checked term. The
 -- bytes for each envelope still go through their own ordinary writer.
@@ -900,7 +918,7 @@ checkedFragment env ps term bs used =
 
 stamp env ps term bs = stampEncoding env ps (termEncoding term) bs
 
-declarationEncoding (Environment _ _ _ encoded) = encoded
+declarationEncoding (Environment _ _ _ encoded _) = encoded
 
 -- A row is a scalar-length-framed canonical declaration, exactly one field
 -- of Separate.pack. Different inventories can share this field only when
@@ -909,17 +927,49 @@ framedDeclaration declaration =
   Separate.encodingPack
     [Separate.encodingText (D.prettyDeclaration (canonicalDeclaration declaration))]
 
-stampEncoding env ps summary bs = stampWithDeclarations (declarationEncoding env) ps summary bs
+stampEncoding env@(Environment _ _ _ _ pool) ps summary bs =
+  stampWithDeclarations pool (declarationEncoding env) ps summary bs
 
 -- Join the existing canonical type chunks once. A nested bound can be a
 -- large suffix, so rendering it with repeated concatenation copies it.
 typeText ty = concatStringList (Pretty.typeChunks 0 ty [])
 
-stampWithDeclarations declared ps summary bs =
+-- Alpha equivalence permits different application layouts. The printer
+-- sees that distinction, so reuse requires identical syntax, including kinds.
+sameParameterType left right = case (left, right) of
+  (XVar a, XVar b) -> T.equalTyVar a b
+  (XBot, XBot) -> True
+  (XBotKind a, XBotKind b) -> K.eqKind a b
+  (XCon a xs, XCon b ys) -> eqString a b && eqList sameParameterType xs ys
+  (XArrow a b, XArrow c d) -> sameParameterType a c && sameParameterType b d
+  (XApply a b, XApply c d) -> sameParameterType a c && sameParameterType b d
+  (XForall a b c, XForall d e f) ->
+    T.equalTyVar a d && sameParameterType b e && sameParameterType c f
+  _ -> False
+
+parameterSuffix hint ty =
+  Separate.encodingText (Separate.pack [hint, typeText (Separate.normalType ty)])
+
+parameterField table (name, ty) =
+  let hint = X.nameHint name
+      ordinary = parameterSuffix hint ty
+      suffix = case M.lookup compareString hint table of
+        Just (original, encoded) -> if sameParameterType ty original then encoded else ordinary
+        Nothing -> ordinary
+      first = Separate.pack [showInt (X.nameId name)]
+      count = stringLength first + Separate.encodingLength suffix
+   in Separate.encodingAppend (Separate.encodingText (showInt count ++ ":" ++ first)) suffix
+
+parameterFields (ParameterInventory table) ps =
+  if length ps < 8 || M.null table
+    then Separate.encodingText (Separate.pack (map (\(n, ty) -> Separate.pack [showInt (X.nameId n), X.nameHint n, typeText (Separate.normalType ty)]) ps))
+    else Separate.encodingConcat (map (parameterField table) ps)
+
+stampWithDeclarations pool declared ps summary bs =
   Separate.encodingFingerprint
     ( Separate.encodingPack
         [ declared,
-          Separate.encodingText (Separate.pack (map (\(n, ty) -> Separate.pack [showInt (X.nameId n), X.nameHint n, typeText (Separate.normalType ty)]) ps)),
+          parameterFields pool ps,
           summary,
           Separate.encodingText (Separate.pack (map (\(n, ty) -> Separate.pack [X.nameHint n, typeText (Separate.normalType ty)]) bs))
         ]
@@ -949,7 +999,7 @@ withNameHints hints fragment =
    in checkedFragment env ps term bs (map rename (usedParameters fragment))
 
 check :: Environment -> [(XName, XType)] -> XTerm -> Either String Fragment
-check env@(Environment _ ds _ _) ps term = do
+check env@(Environment _ ds _ _ _) ps term = do
   let names = map fst ps
   ensure (length names == length (nubBy X.equalName names)) "duplicate open-fragment parameter"
   let scope = XEnv M.empty (M.fromList X.compareName ps)
