@@ -1871,6 +1871,13 @@ module MLF.Tests.SharedFrontend where {
       (unsigned captured);
     viaHigher "unconstrained outer parameter still generalizes" False [] []
       (unsigned (SLam "x" Nothing (localBody (SVar "x"))));
+    let { feed arg n = SApp (SApp (SPrimitive PAddInt) n) (SApp (SVar "f") arg);
+          callback = SLam "n" Nothing (SLam "f" Nothing (SLam "x" Nothing (feed (SVar "x") (SVar "n")))) };
+    viaHigher "inferred callback argument after a closed prefix" True [] [] (unsigned callback);
+    viaHigher "polymorphic callback input needs a non-bottom bound" False [] (parameter identity)
+      (unsigned (SLam "f" Nothing (feed use (SIntLit 0))));
+    viaHigher "lambda input needs a non-bottom bound" False [] []
+      (unsigned (SLam "f" Nothing (feed localIdentity (SIntLit 0))));
     let { slot n text = Binder (Index.fromInt n) text;
           even = slot 101 "even"; odd = slot 102 "odd";
           n = slot 103 "n"; m = slot 104 "m";

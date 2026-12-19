@@ -2529,6 +2529,52 @@ sourceProjection start expression =
               _ -> Nothing
    in walk 0 start IS.empty [] expression
 
+-- An open variable confined to the arguments of the leading lambda
+-- spine can be abstracted at its first occurrence. Require both the
+-- terminal result and the entire body (including all type arguments,
+-- evidence and nested lambda domains) to seal under the original
+-- substitution. A polymorphic argument might need a non-bottom
+-- bound, for example in \f -> f identity.
+groundParameterSpine :: GroundState -> SExpr -> GroundType -> GroundTerm -> Either String (XType, XTerm)
+groundParameterSpine state@(GroundState next known ranks serial) expression ty term =
+  let -- Batched dictionary abstractions have a single shared graph scope.
+      -- Only use the one-scope-per-lambda rule for explicit abstractions.
+      explicit source = case source of
+        SLocalLambda _ _ body -> explicit body
+        SDeclScope [_] (SLam _ _ body) -> explicit body
+        SLam _ _ body -> explicit body
+        SCallSite _ _ body -> explicit body
+        SSourceDefinition body -> explicit body
+        SGivenScope _ body -> explicit body
+        SBindDictionaries _ _ -> False
+        _ -> True
+      inner rigid result body = case (groundDeref state result, body) of
+        (GroundArrow domain rest, GroundLambda binder _ enclosed) -> do
+          input <- groundClosed rigid domain
+          (output, value) <- inner rigid rest enclosed
+          Right (XArrow input output, XAbs binder input value)
+        _ -> do
+          target <- groundClosed state result
+          value <- groundSeal state body
+          Right (target, value)
+      outer fresh result body = case (groundDeref state result, body) of
+        (GroundArrow domain rest, GroundLambda binder _ enclosed) -> case IS.toList (groundFreeVariables state IS.empty domain) of
+          [] -> do
+            input <- groundClosed state domain
+            (bound, value) <- outer (advanceIdentity fresh 1) rest enclosed
+            let r = XTyVar fresh
+            Right (XForall r bound (XArrow input (XVar r)), XTypeAbs r bound (XAbs binder input (X.instantiate value (XHyp r))))
+          [i] -> do
+            let v = XTyVar i
+                rigid = GroundState next (IM.insert i (GroundRigid v) known) ranks serial
+            (scheme, value) <- inner rigid result body
+            Right (XForall v XBot scheme, XTypeAbs v XBot value)
+          _ -> Left "several open argument variables"
+        _ -> Left "no open lambda argument"
+   in do
+        ensure (explicit expression) "batched lambda parameters"
+        outer next ty term
+
 groundPrincipalImport name ty =
   if groundPrincipalScheme ty
     then Just (prepareGroundImport name ty)
@@ -2572,7 +2618,13 @@ unsignedGroundIndexedIn known parameters members lowered = case (members, lowere
               rhs
           case groundClosed solved ty of
             Right closed -> mapEither ((,) closed) (groundSeal solved template)
-            Left reason -> if null parameters then groundProjection solved template else Left reason
+            Left _ ->
+              let parameterized = groundParameterSpine solved rhs ty template
+               in if null parameters
+                    then case groundProjection solved template of
+                      Right proof -> Right proof
+                      Left _ -> parameterized
+                    else parameterized
     (expected, implementation) <- case (if null parameters then sourceProjection 1 rhs else Nothing) of
       Just proof -> Right proof
       Nothing -> infer
