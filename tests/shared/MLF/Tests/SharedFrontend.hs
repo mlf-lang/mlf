@@ -2276,6 +2276,14 @@ module MLF.Tests.SharedFrontend where {
           openSelf = member 40 "self" Nothing (\x -> choose x (SApp (peer 40) x)) };
     inferenceGroupCase dispatch "self recursion closes without a caller" True [] [inferredSelf];
     inferenceGroupCase dispatch "recursive argument needs generalization" False [] [openSelf];
+    let { caller = member 10 "caller" Nothing (\x -> SApp (peer 30)
+            (SApp (SApp (SPrimitive PSubInt) x) (SIntLit 1)));
+          callee = member 30 "callee" Nothing (\x -> SApp (peer 20) x);
+          openCallee = member 30 "callee" Nothing (\_ -> SApp (peer 20) (SIntLit 0)) };
+    inferenceGroupCase dispatch "unsigned components close in dependency order" True []
+      [caller,left,callee];
+    inferenceGroupCase dispatch "an unsigned caller cannot specialize its predecessor" False []
+      [caller,left,openCallee];
     inferenceGroupCase dispatch "signed caller does not specialize an unsigned cycle" False []
       [first,second,left];
     prepared <- recursiveRight "recursive ground mixed preparation"
