@@ -7105,9 +7105,10 @@ singleCaseAlternative alternatives state = case alternatives of
       Nothing -> Nothing
   _ -> Nothing
 
--- Only a complete set from one checked constructor family can use its
--- representation directly. The caller still evaluates the scrutinee.
--- Return whether the emitted branches refer to the fallback block.
+-- Distinct arms from one checked family can use its representation
+-- directly. A partial family must keep the original default for every
+-- omitted tag. The caller still evaluates the scrutinee.
+-- Return whether the emitted branches may refer to the fallback block.
 dispatchCase :: String -> String -> [(String, IR.CoreAlt)] -> Build Bool
 dispatchCase value fallback labelled = do
   entries <-
@@ -7132,41 +7133,52 @@ dispatchCase value fallback labelled = do
               Just (other, _, _) -> owner == other
               Nothing -> False
             distinct = S.size (S.fromList L.compareInt (L.map L.fst arms))
-         in if width
-              /= L.length arms
-              || distinct
-              /= width
+            complete = distinct == width
+            switch key choices =
+              if complete
+                then emitExhaustiveSwitch key choices
+                else emitArmSwitch key fallback choices
+         in if distinct /= L.length arms
+              || distinct > width
               || L.not (L.all member rest)
-              || L.isJust (caseFallback labelled)
+              || (L.not complete && L.not (L.isJust (caseFallback labelled)))
               then generic
               else do
                 case plan of
                   SingleCase -> emit ("  br label %" ++ target tag)
-                  HeapCases -> do key <- loadCtorIdentity value; emitExhaustiveSwitch key arms
+                  HeapCases -> do key <- loadCtorIdentity value; switch key arms
                   ImmediateCases -> do
                     bits <- result ("ptrtoint ptr " ++ value ++ " to i64")
-                    emitExhaustiveSwitch bits (L.map (\(n, dest) -> (n * 8 + 4, dest)) arms)
+                    switch bits (L.map (\(n, dest) -> (n * 8 + 4, dest)) arms)
                   BinaryCase zero boxed -> do
                     empty <- result ("icmp eq ptr " ++ value ++ ", " ++ immediate (8 * zero + 4))
                     emit ("  br i1 " ++ empty ++ ", label %" ++ target zero ++ ", label %" ++ target boxed)
                   NullaryAndHeap zero -> do
-                    heap <- fresh "case.heap."
+                    let boxed = L.filter (\(n, _) -> n /= zero) arms
+                    heap <- if L.null boxed then cgPure fallback else fresh "case.heap."
                     empty <- result ("icmp eq ptr " ++ value ++ ", " ++ immediate (8 * zero + 4))
                     emit ("  br i1 " ++ empty ++ ", label %" ++ target zero ++ ", label %" ++ heap)
-                    label heap
-                    key <- loadCtorIdentity value
-                    emitExhaustiveSwitch key (L.filter (\(n, _) -> n /= zero) arms)
-                cgPure False
+                    if L.null boxed
+                      then cgPure ()
+                      else do
+                        label heap
+                        key <- loadCtorIdentity value
+                        switch key boxed
+                cgPure (L.not complete)
 
 -- The family proof accounts for every possible tag. Use one real arm
 -- as the default, and lower binary decisions to a single comparison.
 emitExhaustiveSwitch :: String -> [(Int, String)] -> Build ()
 emitExhaustiveSwitch key arms = case arms of
   [] -> failure "LLVM internal error: empty exhaustive constructor switch"
-  [(n, yes), (_, no)] -> do
-    hit <- result ("icmp eq i64 " ++ key ++ ", " ++ showInt n)
-    emit ("  br i1 " ++ hit ++ ", label %" ++ yes ++ ", label %" ++ no)
+  [first, (_, otherwiseLabel)] -> emitArmSwitch key otherwiseLabel [first]
   (_, otherwiseLabel) : rest -> emitCaseSwitch key otherwiseLabel rest
+
+emitArmSwitch :: String -> String -> [(Int, String)] -> Build ()
+emitArmSwitch tag fallback [(n, yes)] = do
+  hit <- result ("icmp eq i64 " ++ tag ++ ", " ++ showInt n)
+  emit ("  br i1 " ++ hit ++ ", label %" ++ yes ++ ", label %" ++ fallback)
+emitArmSwitch tag fallback arms = emitCaseSwitch tag fallback arms
 
 emitCaseSwitch :: String -> String -> [(Int, String)] -> Build ()
 emitCaseSwitch tag fallback arms = do
