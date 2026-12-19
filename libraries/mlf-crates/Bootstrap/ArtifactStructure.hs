@@ -1935,10 +1935,7 @@ storedFields remaining graph plans fields acc = case fields of
       then malformed "application pattern field limit"
       else storedFields (remaining - 1) graph plans tail (StoredInput graph plans i : acc)
 
-decodeStoredManyWith plans graph indices = do
-  inputs <- storedFields (W.maxExpandedWork W.defaultLimits) graph plans indices []
-  results <- decodeWork (W.maxExpandedWork W.defaultLimits) [DecodeRepeated ShapeXTerm inputs] [] (NodeMemo IM.empty)
-  Right (S.reverse results)
+decodeStoredManyWith plans graph indices = decodeBatch (Just plans) ShapeXTerm graph indices
 
 storedTerm = storedTermFor False
 
@@ -2003,19 +2000,71 @@ decodeGraphMany ::
   W.Graph ->
   [Int] ->
   Either String [Decoded]
-decodeGraphMany shape graph indices = do
-  inputs <-
-    graphInputs
-      (W.maxExpandedWork W.defaultLimits)
-      graph
-      indices
-      []
+decodeGraphMany = decodeBatch Nothing
+
+-- A package requests a forest from one immutable, already admitted graph.
+-- Index its typed memo directly by the dense graph ordinal. Each cell still
+-- distinguishes all expected shapes, including empty lists of many types.
+-- Small requests keep the sparse memo to avoid clearing a graph-sized array.
+data BatchNode = BatchNode
+
+decodeBatch plans shape graph indices = do
+  let budget = W.maxExpandedWork W.defaultLimits
+      count = W.graphNodeCount graph
+  inputs <- case plans of
+    Nothing -> graphInputs budget graph indices []
+    Just table -> storedFields budget graph table indices []
+  let pending = [DecodeRepeated shape inputs]
+      empty = NodeMemo IM.empty
+      inRange index = index >= 0 && index < count
+      walk ::
+        forall s.
+        V.FixedBuilder s BatchNode (Map DecodeShape Decoded) ->
+        Int ->
+        [DecodeTask] ->
+        [Decoded] ->
+        ST s (Either String [Decoded])
+      walk slots remaining tasks values = case tasks of
+        [] -> stReturn (Right values)
+        task : rest ->
+          let ordinary = case decodeTask remaining task rest values empty of
+                Left message -> stReturn (Left message)
+                Right (DecodeState next more stack _) -> walk slots next more stack
+              cached expected index =
+                if remaining <= 0 || S.not (inRange index)
+                  then ordinary
+                  else
+                    stBind
+                      (V.fixedGet slots (V.fromInt index))
+                      ( \shapes -> case M.lookup compareShape expected shapes of
+                          Nothing -> ordinary
+                          Just result ->
+                            let next = remaining - 1
+                             in seq next (walk slots next rest (result : values))
+                      )
+           in case task of
+                DecodeOne expected input -> case input of
+                  GraphInput _ index -> cached expected index
+                  StoredInput _ _ index -> cached expected index
+                  ValueInput _ -> ordinary
+                DecodeRemember expected index -> case values of
+                  [] -> ordinary
+                  result : _ ->
+                    if S.not (inRange index)
+                      then ordinary
+                      else
+                        let slot = V.fromInt index
+                         in stBind
+                              (V.fixedGet slots slot)
+                              ( \shapes ->
+                                  let saved = M.insert compareShape expected result shapes
+                                   in seq saved (stBind (V.fixedSet slots slot saved) (\_ -> walk slots remaining rest values))
+                              )
+                _ -> ordinary
   results <-
-    decodeWork
-      (W.maxExpandedWork W.defaultLimits)
-      [DecodeRepeated shape inputs]
-      []
-      (NodeMemo IM.empty)
+    if count <= W.maxNodes W.defaultLimits && S.length (S.take 32 inputs) == 32
+      then runST (stBind (V.fixedFilled count M.empty) (\slots -> walk slots budget pending []))
+      else decodeWork budget pending [] empty
   Right (S.reverse results)
 
 decodeInput :: DecodeShape -> DecodeInput -> Either String Decoded
