@@ -1070,6 +1070,35 @@ checkedSpineChecks = do
   check "reused StableRhs cache matches cold cache after specializeHigherOrder (seed)" seedCold seedWarm
   check "reused StableRhs cache matches cold cache after specializeHigherOrder (term)" True
     (O.sameStableInput coldFinal warmFinal)
+  let worker = lamE (name 1) (lamE (name 2) (prim T.PAddInt [var 1, var 2]))
+      useAlias rhs = letE (name 4) rhs (appE (var 4) (var 5))
+      partial = appE (var 0) (var 3)
+      rewrite rhs value = O.runFresh (O.specializeHigherOrder (letE (name 0) rhs (useAlias value))) 100
+      (actual, next) = rewrite worker partial
+      expected = letE (name 0) worker (appE partial (var 5))
+      mixed call = letE (name 0) worker (letE (name 4) partial
+        (IR.mkApp (IR.CCon "Pair") [var 4, appE call (var 5)]))
+      (escaped, end) = O.runFresh (O.specializeHigherOrder (mixed (var 4))) 100
+  check "partial worker forwards the existing captured variable" True
+    (next == 100 && O.sameStableInput actual expected)
+  check "escaping partial worker retains its shared binding" True
+    (end == 100 && O.sameStableInput escaped (mixed partial))
+  let three = lamE (name 1) (lamE (name 2) (lamE (name 3) (var 1)))
+      captured = appE (var 0) (var 8)
+      calls fn = letE (name 0) three (letE (name 4) captured
+        (IR.mkApp (IR.CCon "Pair") [appE (var 4) (var 5), IR.mkApp fn [var 6, var 7]]))
+      (split, splitEnd) = O.runFresh (O.specializeHigherOrder (calls (var 4))) 100
+  check "only saturated uses of a two-argument alias are forwarded" True
+    (splitEnd == 100 && O.sameStableInput split (calls captured))
+  forM_ [ ("unknown function", worker, appE (var 9) (var 3))
+        , ("already saturated", worker, appE partial (var 6))
+        , ("shared computation", worker, appE (var 0) (appE (var 9) (var 3)))
+        , ("computed function", lamE (name 1) (appE (var 9) (var 1)), partial)
+        , ("unboxed parameter", lamE (name 1) (IR.CLam (name 2) IR.RepDouble (var 2)), partial)
+        ] $ \(label, rhs, value) -> do
+    let (kept, after) = rewrite rhs value
+    check ("partial worker preserves " ++ label) True
+      (after == 100 && O.sameStableInput kept (letE (name 0) rhs (useAlias value)))
 
 intMapProjectionChecks :: IO ()
 intMapProjectionChecks = do
