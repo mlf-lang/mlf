@@ -176,6 +176,23 @@ static MlfValue *thunk_returning_add2(MlfEnv *env, MlfValue *arg) {
     return make_add2(mlf_env_get(env, 0));
 }
 
+static int comparison_demands;
+
+static MlfValue *comparison_operand(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    assert(mlf_env_get(env, 0) == mlf_integer(comparison_demands ? "1" : "0"));
+    ++comparison_demands;
+    mlf_gc_collect();
+    return mlf_env_get(env, 1);
+}
+
+static MlfValue *defer_comparison(const char *index, MlfValue *value) {
+    MlfEnv *env = mlf_env_new(2);
+    mlf_env_set(env, 0, mlf_integer(index));
+    mlf_env_set(env, 1, value);
+    return mlf_thunk(comparison_operand, env);
+}
+
 static MlfValue *poison_thunk(MlfEnv *env, MlfValue *arg) {
     (void)env;
     (void)arg;
@@ -318,6 +335,23 @@ int main(int argc, char **argv) {
 #endif
     MlfValue *add_prim = mlf_primitive(8);
     assert(mlf_apply2(add_prim, mlf_integer("19"), mlf_integer("23")) == mlf_integer("42"));
+
+    /* Binary comparisons demand the left operand first. Keep the right
+     * operand live across the GC in the left callback. */
+    MlfValue *eq = mlf_primitive(10);
+    MlfValue *wide = defer_comparison("0", mlf_integer("9223372036854775807"));
+    MlfValue *other = defer_comparison("1", mlf_integer("9223372036854775807"));
+    assert(mlf_truth(mlf_apply2(eq, wide, other)));
+    assert(!mlf_truth(mlf_apply2(eq, wide, mlf_integer("-1"))));
+    assert(comparison_demands == 2);
+    comparison_demands = 0;
+    MlfValue *left = defer_comparison("0", mlf_string("abc", 3));
+    MlfValue *right = defer_comparison("1", mlf_string("abcd", 4));
+    MlfValue *cmp = mlf_primitive(50);
+    assert(mlf_apply2(cmp, left, right) == mlf_integer("-1"));
+    assert(mlf_apply2(cmp, right, left) == mlf_integer("1"));
+    assert(mlf_apply2(cmp, left, left) == mlf_integer("0"));
+    assert(comparison_demands == 2);
 
     /* A curried binary function still runs both unary callbacks, and an
      * undersaturated ternary primitive must preserve its lazy arguments. */
