@@ -2560,6 +2560,15 @@ decodeInterfaceBytes bytes = do
   input <- Storage.decode 3 bytes
   ioReturn (bindEither input decodeBinaryInterface)
 
+-- Pinned consumers own a fresh snapshot for the file digest. An exact
+-- byte match can reuse its earlier admission, never a path-only result.
+decodeInterfaceSnapshot headers path bytes =
+  case M.lookup compareString path headers of
+    Nothing -> decodeInterfaceBytes bytes
+    Just (PublishedMetadata previous admitted) -> do
+      same <- Storage.sameBytes bytes previous
+      if same then ioReturn admitted else decodeInterfaceBytes bytes
+
 readInterface = readInterfaceProfiled Nothing
 
 readInterfaceProfiled profile = readInterfaceRetaining profile M.empty

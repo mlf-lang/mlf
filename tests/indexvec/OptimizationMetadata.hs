@@ -45,12 +45,21 @@ run = bracket temporary cleanup $ \path -> do
   let retained = M.singleton file
         (Artifact.PublishedMetadata published (T.Left "retained exact snapshot"))
       readRetained = Artifact.readInterfaceRetaining T.Nothing retained file
+      header = Artifact.CrateInterface "header" [] [] [] [] [] [] [] [] [] "" "object" [] Modules.emptyFrontendMetadata
+      pin snapshots = do
+        (_, proof) <- Native.headerProofWith snapshots (file,header)
+        pure $ case proof of
+          T.Left message -> Left (H.unpack message)
+          T.Right digest -> Right (H.unpack digest)
   same <- readRetained
   need "equal snapshots no longer reuse their admission result"
     (observe same == Left (path ++ ": retained exact snapshot"))
   forM_ ["MetadatA\NULsnapshot", "metadata\NULsnapshoT", "metadata\NULsnapShot",
          "metadata\NULsnapshot-longer", "", "metadata\NULsnapshot"] $ \current -> do
     _ <- write current
+    expectedPin <- if current == original then pure (Left "retained exact snapshot") else pin M.empty
+    checkedPin <- pin retained
+    need "native pin reused modified metadata or lost exact admission" (expectedPin == checkedPin)
     actual <- readRetained
     if current == original then
       need "restored exact bytes were not recognized"
@@ -61,6 +70,9 @@ run = bracket temporary cleanup $ \path -> do
       need "invalid changed fixture unexpectedly used sentinel"
         (observe actual /= Left (path ++ ": retained exact snapshot"))
   removeFile path
+  missing <- pin M.empty
+  missingCached <- pin retained
+  need "native pin reused a removed file" (missing == missingCached)
   expected <- Artifact.readInterface file
   actual <- readRetained
   need "retained metadata skipped a fresh failing file read" (observe expected == observe actual)
@@ -347,7 +359,20 @@ graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scrat
           T.Right rows -> Right (map fst rows)
   initial <- cached
   need "schedule cache changed graph order" (initial == order)
+  T.Right published <- Artifact.publishMetadata (file "leaf") leaf
+  let snapshots = M.singleton (file "leaf") published
+      verifyLeaf = Native.headerProofWith snapshots (file "leaf",leaf)
+  (_, verified) <- verifyLeaf
+  digest <- P.fileDigest (file "leaf")
+  case verified of
+    T.Right actual -> need "retained proof changed the physical file digest" (actual == digest)
+    T.Left message -> fail (H.unpack message)
   save "leaf" changed
+  (_, changedPin) <- verifyLeaf
+  case changedPin of
+    T.Left message -> need "changed native pin lost the interface mismatch diagnostic"
+      (H.unpack message == "checked interface changed during native admission: " ++ H.unpack (file "leaf"))
+    T.Right _ -> fail "native pin accepted a valid but different interface"
   Build.evictCachePrefix worker (file "leaf")
   stale <- cached
   need "schedule cache retained an evicted dependency fingerprint"
