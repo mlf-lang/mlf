@@ -2759,7 +2759,7 @@ groundInferredRows datatypes declared count imported definitions reason = do
       components = Dependency.recursiveMemberGroups (Dependency.valueOccurrences False False) unsigned
   -- A self-recursive singleton has no other caller inside this group.
   -- Keep mixed groups with one unsigned member on the forwarder policy.
-  ensure ((length definitions == 1 || length pending > 1) && length components == 1) reason
+  ensure (not (null pending) && (length definitions == 1 || length pending > 1)) reason
   let fresh (reversed, state) row@(ordinal, (i, (name, mode, rhs))) = case mode of
         InferRecursive -> do
           case M.lookup compareInt (V.toInt i) declared of
@@ -2774,32 +2774,52 @@ groundInferredRows datatypes declared count imported definitions reason = do
   (reversed, state) <- foldM fresh ([], GroundState 0 IM.empty IM.empty (advanceIdentity count (length definitions))) definitions
   let rows = reverse reversed
       principal (slot, binder, ty) = mapOptional (\binding -> (slot, binder, binding)) (groundPrincipalImport binder ty)
-      member (inferred, row@(GroundMember slot name ty _ _ _)) =
-        if inferred then Just (groundRecursiveMemberBinding row) else principal (slot, name, ty)
-      bindings = append (mapMaybe principal imported) (mapMaybe member rows)
+      signed (inferred, GroundMember slot name ty _ _ _) =
+        if inferred then Nothing else principal (slot, name, ty)
+      bindings = append (mapMaybe principal imported) (mapMaybe signed rows)
       globals = groundRecursiveSlots bindings
       names = groundRecursiveNames bindings
-      constrain state@(terms, current) (inferred, GroundMember i _ _ wanted _ rhs) =
+      waiting = IM.fromList (map (\(_, row@(GroundMember slot _ _ _ _ _)) -> (slot, row)) (filter fst rows))
+      findRow (ref, _, _) = case ref of
+        DeclRef i _ -> case IM.lookup (V.toInt i) waiting of
+          Just row -> Right row
+          Nothing -> Left reason
+        _ -> Left reason
+      enter scope (GroundMember slot name _ ty _ _) = M.insert compareInt slot (GroundLocal name ty) scope
+      constrain scope (terms, current) row@(GroundMember i _ _ wanted _ rhs) = do
+        let context = groundModuleContextWith GroundGeneralizeLets datatypes scope rhs
+        (term, solved) <- groundCheckBody context scope M.empty current wanted rhs
+        Right ((row, term) : terms, solved)
+      seal solved (known, ready) (GroundMember i n _ wanted _ rhs, term) = do
+        scheme <- groundClosed solved wanted
+        ty <- groundType M.empty scheme
+        value <- groundSealUsing (groundResult (Right XBot)) M.empty solved term
+        let row = GroundMember i n scheme ty [] rhs
+        Right (enter known row, IM.insert i (row, value) ready)
+      -- A signed edge can connect otherwise independent unsigned components.
+      -- Enter just the current knot alongside imports and closed predecessors.
+      -- Seal its contracts and proofs before any dependent body is visited.
+      stage (known, ready, first) component = do
+        group <- traverseEither findRow component
+        let scope = foldlStrict enter known group
+        ensure (M.size scope == M.size known + length group) reason
+        (templates, solved) <- foldM (constrain scope) ([], first) group
+        (next, checked) <- foldM (seal solved) (known, ready) templates
+        -- Only the term supply crosses components. The original type slot
+        -- supply reserves all member roots without inheriting substitutions.
+        let GroundState _ _ _ supply = solved
+            GroundState start _ _ _ = state
+        Right (next, checked, GroundState start IM.empty IM.empty supply)
+      result ready (inferred, row@(GroundMember i _ _ _ _ _)) =
         if inferred
-          then do
-            let context = groundModuleContextWith GroundGeneralizeLets datatypes globals rhs
-            (term, solved) <- groundCheckBody context globals M.empty current wanted rhs
-            Right (IM.insert i term terms, solved)
-          else Right state
-      seal solved (inferred, row@(GroundMember i n _ wanted _ rhs)) =
-        if inferred
-          then do
-            scheme <- groundClosed solved wanted
-            ty <- groundType M.empty scheme
-            Right (GroundMember i n scheme ty [] rhs)
+          then case IM.lookup i ready of
+            Just (v, _) -> Right v
+            Nothing -> Left reason
           else Right row
   ensure (M.size globals == length bindings && M.size names == length bindings) reason
-  -- The unsigned templates share one solved substitution. Seal each once,
-  -- then start the signed bodies after the last allocated term identity.
-  (templates, solved) <- foldM constrain (IM.empty, state) rows
-  checked <- traverseEither (seal solved) rows
-  complete <- traverseEither (\(i, term) -> mapEither ((,) i) (groundSealUsing (groundResult (Right XBot)) M.empty solved term)) (IM.toAscList templates)
-  case solved of GroundState _ _ _ next -> Right (checked, (IM.fromDistinctAscList complete, next))
+  (_, ready, final) <- foldM stage (globals, IM.empty, state) components
+  checked <- traverseEither (result ready) rows
+  case final of GroundState _ _ _ next -> Right (checked, (IM.map snd ready, next))
 
 -- The unknown member may use its signed peers but receives no constraints
 -- from the rest of the SCC. Reject local generalization and class evidence.
