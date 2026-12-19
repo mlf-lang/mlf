@@ -2174,6 +2174,23 @@ rbTypedBatch = do
         _ -> error "Kind shape"
       rbNeed "typed order/values" (rbValues (map A.toKind kinds) roots)
     _ -> error "typed batch shape/count"
+  let forest = concat (replicate 32 (W.graphRoots graph))
+  dense <- rbExpect "dense typed batch" (A.decodeGraphMany A.ShapeKind graph forest)
+  rbNeed "dense typed batch count" (length dense == length forest)
+  case dense of
+    d0:d1:d2:rest -> do
+      rbSameObject "dense duplicate root" d0 d2
+      rbSameObject "dense distant root" d0 (last rest)
+      first <- rbExpect "dense tree" (A.expectKind d0)
+      child <- rbExpect "dense child" (A.expectKind d1)
+      case first of
+        T.KArrow left right -> do
+          rbSameObject "dense cross-root sharing" left child
+          rbSameObject "dense sibling sharing" left right
+        _ -> error "dense Kind shape"
+    _ -> error "dense batch shape/count"
+  rbReject "dense invalid later ID" (A.decodeGraphMany A.ShapeKind graph (forest ++ [100]))
+  rbReject "dense negative ID" (A.decodeGraphMany A.ShapeKind graph ((-1):forest))
   empty <- rbExpect "empty batch" (A.decodeGraphMany A.ShapeKind graph [])
   rbNeed "empty batch count" (null empty)
   rbReject "negative ID" (A.decodeGraphMany A.ShapeKind graph [-1])
@@ -2190,6 +2207,12 @@ rbTypedBatch = do
     _ -> error "shape-specific pair changed"
   rbReject "memo cannot reuse list as Int"
     (A.decodeGraphMany (A.ShapePair (A.ShapeList A.ShapeInt) A.ShapeInt) pg (W.graphRoots pg))
+  let repeated = concat (replicate 32 (W.graphRoots pg))
+  varied <- rbExpect "dense shape-specific pair"
+    (A.decodeGraphMany (A.ShapePair (A.ShapeList A.ShapeInt) (A.ShapeList A.ShapeText)) pg repeated)
+  rbNeed "dense shape-specific result count" (length varied == length repeated)
+  rbReject "dense memo cannot reuse list as Int"
+    (A.decodeGraphMany (A.ShapePair (A.ShapeList A.ShapeInt) A.ShapeInt) pg repeated)
   let fieldGraph text = do
         (_,g) <- rbRoundtrip ("field graph " ++ B.unpack text) (rbLimits 7) 14
           (replicate 2 (A.toField (T.Parameter text)))
