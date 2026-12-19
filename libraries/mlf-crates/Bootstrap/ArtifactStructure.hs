@@ -1563,6 +1563,14 @@ data DecodeTask
   | DecodeFields [(DecodeShape, DecodeInput)]
   | DecodeRepeated DecodeShape [DecodeInput]
   | DecodeClose Int Int
+  | CloseXName
+  | CloseXVar
+  | CloseXApp
+  | CloseXAbs
+  | CloseXTypeApp
+  | CloseXLet
+  | CloseXThen
+  | CloseXTypeAbs
   | DecodeRemember DecodeShape Int
 
 shapeCode :: DecodeShape -> Int
@@ -2176,6 +2184,33 @@ decodeTask remaining task rest values memo =
           (DecodeOne shape input : DecodeRepeated shape more : rest)
           values
           memo
+    -- Common fixed shapes can consume the typed stack in reverse field
+    -- order. Children still run in source order and pay the same work.
+    -- Keep the generic close for unexpected or incomplete task stacks.
+    CloseXName -> case values of
+      DecodedText b : DecodedInt a : previous -> nextDecode remaining rest (DecodedXName (XName a b) : previous) memo
+      _ -> decodeTask remaining (DecodeClose 31 2) rest values memo
+    CloseXVar -> case values of
+      DecodedXName a : previous -> nextDecode remaining rest (DecodedXTerm (XVarTerm a) : previous) memo
+      _ -> decodeTask remaining (DecodeClose 70 1) rest values memo
+    CloseXApp -> case values of
+      DecodedXTerm b : DecodedXTerm a : previous -> nextDecode remaining rest (DecodedXTerm (XApp a b) : previous) memo
+      _ -> decodeTask remaining (DecodeClose 72 2) rest values memo
+    CloseXAbs -> case values of
+      DecodedXTerm c : DecodedXType b : DecodedXName a : previous -> nextDecode remaining rest (DecodedXTerm (XAbs a b c) : previous) memo
+      _ -> decodeTask remaining (DecodeClose 71 3) rest values memo
+    CloseXTypeApp -> case values of
+      DecodedXComputation b : DecodedXTerm a : previous -> nextDecode remaining rest (DecodedXTerm (XTypeApp a b) : previous) memo
+      _ -> decodeTask remaining (DecodeClose 74 2) rest values memo
+    CloseXLet -> case values of
+      DecodedXTerm c : DecodedXTerm b : DecodedXName a : previous -> nextDecode remaining rest (DecodedXTerm (XLet a b c) : previous) memo
+      _ -> decodeTask remaining (DecodeClose 75 3) rest values memo
+    CloseXThen -> case values of
+      DecodedXComputation b : DecodedXComputation a : previous -> nextDecode remaining rest (DecodedXComputation (XThen a b) : previous) memo
+      _ -> decodeTask remaining (DecodeClose 58 2) rest values memo
+    CloseXTypeAbs -> case values of
+      DecodedXTerm c : DecodedXType b : DecodedXTyVar a : previous -> nextDecode remaining rest (DecodedXTerm (XTypeAbs a b c) : previous) memo
+      _ -> decodeTask remaining (DecodeClose 73 3) rest values memo
     DecodeClose tag count -> do
       split <- takeDecoded count values []
       case split of
@@ -2907,7 +2942,7 @@ decodeShapeUsing decodeTasks remaining shape value rest values memo =
             if tag == 31
               then case fields of
                 [x0, x1] ->
-                  scheduleFields remaining 31 [(ShapeInt, x0), (ShapeText, x1)] rest values memo
+                  decodeTasks remaining (DecodeOne ShapeInt x0 : DecodeOne ShapeText x1 : CloseXName : rest) values memo
                 _ -> malformed "XName arity"
               else malformed "XName tag"
           _ -> malformed "XName"
@@ -3026,7 +3061,7 @@ decodeShapeUsing decodeTasks remaining shape value rest values memo =
                                             if tag == 58
                                               then case fields of
                                                 [x0, x1] ->
-                                                  scheduleFields remaining 58 [(ShapeXComputation, x0), (ShapeXComputation, x1)] rest values memo
+                                                  decodeTasks remaining (DecodeOne ShapeXComputation x0 : DecodeOne ShapeXComputation x1 : CloseXThen : rest) values memo
                                                 _ -> malformed "XThen arity"
                                               else malformed "XComputation tag"
           _ -> malformed "XComputation"
@@ -3036,37 +3071,37 @@ decodeShapeUsing decodeTasks remaining shape value rest values memo =
             if tag == 70
               then case fields of
                 [x0] ->
-                  scheduleFields remaining 70 [(ShapeXName, x0)] rest values memo
+                  decodeTasks remaining (DecodeOne ShapeXName x0 : CloseXVar : rest) values memo
                 _ -> malformed "XVarTerm arity"
               else
                 if tag == 71
                   then case fields of
                     [x0, x1, x2] ->
-                      scheduleFields remaining 71 [(ShapeXName, x0), (ShapeXType, x1), (ShapeXTerm, x2)] rest values memo
+                      decodeTasks remaining (DecodeOne ShapeXName x0 : DecodeOne ShapeXType x1 : DecodeOne ShapeXTerm x2 : CloseXAbs : rest) values memo
                     _ -> malformed "XAbs arity"
                   else
                     if tag == 72
                       then case fields of
                         [x0, x1] ->
-                          scheduleFields remaining 72 [(ShapeXTerm, x0), (ShapeXTerm, x1)] rest values memo
+                          decodeTasks remaining (DecodeOne ShapeXTerm x0 : DecodeOne ShapeXTerm x1 : CloseXApp : rest) values memo
                         _ -> malformed "XApp arity"
                       else
                         if tag == 73
                           then case fields of
                             [x0, x1, x2] ->
-                              scheduleFields remaining 73 [(ShapeXTyVar, x0), (ShapeXType, x1), (ShapeXTerm, x2)] rest values memo
+                              decodeTasks remaining (DecodeOne ShapeXTyVar x0 : DecodeOne ShapeXType x1 : DecodeOne ShapeXTerm x2 : CloseXTypeAbs : rest) values memo
                             _ -> malformed "XTypeAbs arity"
                           else
                             if tag == 74
                               then case fields of
                                 [x0, x1] ->
-                                  scheduleFields remaining 74 [(ShapeXTerm, x0), (ShapeXComputation, x1)] rest values memo
+                                  decodeTasks remaining (DecodeOne ShapeXTerm x0 : DecodeOne ShapeXComputation x1 : CloseXTypeApp : rest) values memo
                                 _ -> malformed "XTypeApp arity"
                               else
                                 if tag == 75
                                   then case fields of
                                     [x0, x1, x2] ->
-                                      scheduleFields remaining 75 [(ShapeXName, x0), (ShapeXTerm, x1), (ShapeXTerm, x2)] rest values memo
+                                      decodeTasks remaining (DecodeOne ShapeXName x0 : DecodeOne ShapeXTerm x1 : DecodeOne ShapeXTerm x2 : CloseXLet : rest) values memo
                                     _ -> malformed "XLet arity"
                                   else
                                     if tag == 76
