@@ -596,8 +596,23 @@ planPreludeChecks scratch = bracket (createDirectory scratch >> canonicalizePath
       failure action = action >>= \r -> case r of
         T.Left msg -> pure (H.unpack msg)
         T.Right _ -> fail "expected dependency admission to fail"
-  _ <- succeed (compile "first")
-  _ <- succeed (compile "second")
+  original <- succeed (compile "first")
+  other <- succeed (compile "second")
+  -- A retained compilation uses the same checked contracts as standalone
+  -- compilation, including on the second root with a repeated import.
+  let replay session name = Session.compileInSession session False
+        (\_ -> fail "explicit Prelude unexpectedly required installation")
+        (path (name ++ ".spec")) (path ("retained-" ++ name))
+      objectBytes compiled = case Session.compiledObject compiled of
+        Artifact.OpenCrateObject _ package -> Open.packageBytes package
+        _ -> error "retained source did not produce an open object"
+      compareObjects before after = P.byteArrayEqual (objectBytes before) (objectBytes after)
+        >>= need "retaining metadata changed the published object"
+  session <- Session.newRetainedSession
+  retained <- succeed (replay session "first")
+  compareObjects original retained
+  next <- Session.recordCompiled True session (path "retained-first.mlfci") retained
+  succeed (replay next "second") >>= compareObjects other
   snapshot <- P.stToIO (P.readSTArray slot 0)
   case M.lookup P.compareString file snapshot of
     T.Just (Artifact.PublishedMetadata observed (T.Right iface)) -> do
@@ -614,7 +629,9 @@ planPreludeChecks scratch = bracket (createDirectory scratch >> canonicalizePath
   save altered
   ordinary <- failure (Artifact.readInterface file)
   failure (compile "modified") >>= need "plan reused a same-length modified Prelude" . (== ordinary)
+  failure (replay next "second") >>= need "retained metadata reached a corrupt import" . (== ordinary)
   save bytes
+  succeed (replay next "second") >>= compareObjects other
   failure (compile "restored") >>= need "plan did not recognize the restored bytes" . (== sentinel)
   removeFile (H.unpack file)
   fresh <- Artifact.newPlanPrelude

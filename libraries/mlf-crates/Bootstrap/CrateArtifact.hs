@@ -5521,8 +5521,10 @@ openPackageMetadataUsing receipts iface dependencies = do
   result <- openPackageMetadataReceiptUsing receipts iface dependencies
   ioReturn (mapEither fst result)
 
-makeOpenObject iface dependencies fragments = do
-  metadata <- openPackageMetadataReceipt iface dependencies
+makeOpenObject = makeOpenObjectWithReceipts M.empty
+
+makeOpenObjectWithReceipts receipts iface dependencies fragments = do
+  metadata <- openPackageMetadataReceiptUsing receipts iface dependencies
   compatibility <- Open.compatibilityIdentity
   case do digest <- metadata; identity <- compatibility; Right (digest, identity) of
     Left e -> ioReturn (Left e)
