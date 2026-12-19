@@ -2571,9 +2571,32 @@ groundParameterSpine state@(GroundState next known ranks serial) expression ty t
             Right (XForall v XBot scheme, XTypeAbs v XBot value)
           _ -> Left "several open argument variables"
         _ -> Left "no open lambda argument"
-   in do
-        ensure (explicit expression) "batched lambda parameters"
-        outer next ty term
+      -- buildDictionaryPrefixIn introduces one graph generalization for
+      -- the complete dictionary telescope. Use one result hypothesis for
+      -- that whole prefix and require every one of its domains to close.
+      grouped parameters result source reversed = case (parameters, groundDeref state result, source) of
+        ([], _, _) -> do
+          (bound, value) <- outer (advanceIdentity next 1) result source
+          let r = XTyVar next
+              arrows = foldlStrict (\rest (_, input) -> XArrow input rest) (XVar r) reversed
+              body = foldlStrict (\tail (name, input) -> XAbs name input tail) (X.instantiate value (XHyp r)) reversed
+          Right (XForall r bound arrows, XTypeAbs r bound body)
+        (name : rest, GroundArrow domain tail, GroundLambda binder _ body) -> do
+          ensure (eqString name (X.nameHint binder)) "dictionary name changed"
+          input <- groundClosed state domain
+          grouped rest tail body ((binder, input) : reversed)
+        _ -> Left "dictionary spine shape"
+      enter source = case source of
+        SCallSite _ _ body -> enter body
+        SSourceDefinition body -> enter body
+        SGivenScope _ body -> enter body
+        SBindDictionaries labels body -> do
+          ensure (not (null labels) && explicit body) "batched lambda parameters"
+          grouped labels ty term []
+        _ -> do
+          ensure (explicit source) "batched lambda parameters"
+          outer next ty term
+   in enter expression
 
 groundPrincipalImport name ty =
   if groundPrincipalScheme ty
