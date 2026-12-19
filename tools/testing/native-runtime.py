@@ -136,6 +136,7 @@ BYTE_ARRAY_EQUAL_ERRORS = [
 ]
 
 UTF8_LENGTH_ERRORS = [
+    ("invalid-char-tail", "invalid Unicode scalar"),
     ("bottom", "text-first"),
     ("wrong-type", "invalid value for runtime operation"),
     ("invalid-utf8", "invalid Unicode scalar"),
