@@ -3191,14 +3191,13 @@ graphNodeDepth graph index = case graph of
 -- its children, charges every expanded occurrence, and checks depth, table
 -- counts and byte limits. Disk bytes always go through the separate decoder.
 graphFromPlan :: Limits -> Tables -> Either String Graph
-graphFromPlan limits (Tables symbols entries roots symbolCount nodeCount rootCount _) = do
-  let table = IM.fromDistinctAscList (zip (range 0 (symbolCount - 1)) symbols)
+graphFromPlan limits (Tables symbols entries roots _ nodeCount rootCount _) = do
   nodes <-
     runST
       ( stBind
           (V.fixedFilled nodeCount (panic "uninitialized binary graph node"))
           ( \builder ->
-              materializePlanEntries limits table builder entries 0
+              materializePlanEntries limits symbols builder entries 0
           )
       )
   graphPlanRoots limits nodes rootCount roots 0 0
@@ -3210,7 +3209,7 @@ graphFromPlan limits (Tables symbols entries roots symbolCount nodeCount rootCou
 materializePlanEntries ::
   forall s.
   Limits ->
-  IntMap Symbol ->
+  [Symbol] ->
   V.FixedBuilder s DecodeId DenseInput ->
   [Entry] ->
   Int ->
@@ -3222,7 +3221,10 @@ materializePlanEntries limits symbols builder entries index = case entries of
       (denseInsert limits symbols builder index entry)
       ( \result -> case result of
           Left message -> stReturn (Left message)
-          Right () -> let next = index + 1 in seq next (materializePlanEntries limits symbols builder rest next)
+          Right () ->
+            let next = index + 1
+                pending = case entry of EText _ -> tail symbols; _ -> symbols
+             in seq pending (seq next (materializePlanEntries limits pending builder rest next))
       )
 
 graphPlanRoots :: Limits -> V.IndexVec DecodeId DenseInput -> Int -> [Int] -> Int -> Int -> Either String ()
@@ -4000,11 +4002,11 @@ getSymbolsIO ::
   Int ->
   Int ->
   Map String Int ->
-  IntMap Symbol ->
-  IO (Either String (IntMap Symbol, Int))
+  [Symbol] ->
+  IO (Either String ([Symbol], Int))
 getSymbolsIO hints limits bytes posRef position end count index total names symbols =
   if index == count
-    then ioReturn (Right (symbols, position))
+    then ioReturn (Right (reverse symbols, position))
     else do
       size <- readNatAtIO bytes posRef position end (maxSymbolBytes limits)
       if size < 0
@@ -4030,7 +4032,7 @@ getSymbolsIO hints limits bytes posRef position end count index total names symb
                                 nextNames = fill index
                                 nextTotal = total + size
                                 nextIndex = index + 1
-                                nextSymbols = IM.insert index (Symbol text size) symbols
+                                nextSymbols = Symbol text size : symbols
                              in seq
                                   pos2
                                   ( seq
@@ -4247,7 +4249,7 @@ decodeGraphTables hints limits aggregate bytes geometry = case geometry of
         80
         symbolLength
         ( \start end ->
-            getSymbolsIO (filter (\t -> stringLength t >= 256) (take 9 hints)) limits bytes posRef start end symbolCount 0 0 M.empty IM.empty
+            getSymbolsIO (filter (\t -> stringLength t >= 256) (take 9 hints)) limits bytes posRef start end symbolCount 0 0 M.empty []
         )
     case symbolResult of
       Left message -> ioReturn (Left message)
@@ -4327,7 +4329,10 @@ denseChildrenMeta limits nodes children depth work = case children of
                         else seq nextDepth (seq nextWork (denseChildrenMeta limits nodes rest nextDepth nextWork))
       )
 
-denseInsert :: forall s. Limits -> IntMap Symbol -> V.FixedBuilder s DecodeId DenseInput -> Int -> Entry -> ST s (Either String ())
+-- Each canonical EText consumes one symbol, in first-use order. The plan
+-- constructs this order directly. The disk reader checks it against the
+-- encoded symbol index before inserting, including on duplicate entries.
+denseInsert :: forall s. Limits -> [Symbol] -> V.FixedBuilder s DecodeId DenseInput -> Int -> Entry -> ST s (Either String ())
 denseInsert limits symbols nodes index entry =
   let maxWork = maxExpandedWork limits
       maxD = maxDepth limits
@@ -4344,9 +4349,9 @@ denseInsert limits symbols nodes index entry =
    in case entry of
         EInt _ -> if maxWork < 1 then stReturn (Left "binary expanded-work limit exceeded") else writeNode 1 1
         EBits _ -> if maxWork < 1 then stReturn (Left "binary expanded-work limit exceeded") else writeNode 1 1
-        EText symbol -> case IM.lookup symbol symbols of
-          Nothing -> stReturn (Left "binary symbol reference has no symbol")
-          Just (Symbol text size) ->
+        EText _ -> case symbols of
+          [] -> stReturn (Left "binary symbol reference has no symbol")
+          Symbol text size : _ ->
             let textWork = textOccurrenceWork limits size
              in if textWork >= maxWork
                   then stReturn (Left "binary expanded-work limit exceeded")
@@ -4504,7 +4509,7 @@ internDecodedEntry builder index nextSymbol entry keys = case entry of
 
 getDenseNodesIO ::
   Limits ->
-  IntMap Symbol ->
+  [Symbol] ->
   V.FixedBuilder IOWorld DecodeId DenseInput ->
   IntArray ->
   ByteArray ->
@@ -4539,7 +4544,7 @@ getDenseNodesIO limits symbols builder posRef bytes position end symbolCount cou
             Right nextKeys -> do
               nextPos <- readIntArray posRef 0
               let nextEdges = remainingEdges - entryEdges entry
-                  step followingSymbol = do
+                  step followingSymbol pending = do
                     stored <- stToIO (denseInsert limits symbols builder index entry)
                     case stored of
                       Left message -> ioReturn (Left message)
@@ -4557,7 +4562,7 @@ getDenseNodesIO limits symbols builder posRef bytes position end symbolCount cou
                                               nextPos
                                               ( getDenseNodesIO
                                                   limits
-                                                  symbols
+                                                  pending
                                                   builder
                                                   posRef
                                                   bytes
@@ -4580,8 +4585,8 @@ getDenseNodesIO limits symbols builder posRef bytes position end symbolCount cou
                 EText symbol ->
                   if symbol /= nextSymbol
                     then ioReturn (Left "noncanonical binary symbol first-use order")
-                    else step (nextSymbol + 1)
-                _ -> step nextSymbol
+                    else step (nextSymbol + 1) (tail symbols)
+                _ -> step nextSymbol symbols
 
 getDenseRootsIO ::
   Limits ->
@@ -4624,7 +4629,7 @@ getDenseRootsIO limits nodes bytes position end width remaining work roots =
                                 )
                             )
 
-decodeDenseNodesAndRoots :: Limits -> Int -> ByteArray -> Layout -> IntMap Symbol -> IO (Either String Graph)
+decodeDenseNodesAndRoots :: Limits -> Int -> ByteArray -> Layout -> [Symbol] -> IO (Either String Graph)
 decodeDenseNodesAndRoots limits aggregate bytes geometry symbols = case geometry of
   Layout _ symbolCount _ nodeCount nodeOffset nodeLength edges rootCount rootOffset rootLength nodeWidth symbolWidth -> do
     posRef <- newIntArray 1 0

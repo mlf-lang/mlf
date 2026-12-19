@@ -162,6 +162,33 @@ denseTableChecks = do
   rejected (Wire.Tables [Wire.Symbol "a" 1] [Wire.EText 0, Wire.EText 0] [0,1] 1 2 2 0)
   rejected (Wire.Tables [] (scalars ++ [pentad, pentad]) [0,1,2,3] 0 4 4 10)
   rejected (Wire.Tables [] (scalars ++ [Wire.ENode 8 [1], pentad, pentad]) [0,1,2,3,4] 0 5 5 11)
+  let names = [Wire.Symbol "z" 1, Wire.Symbol "a" 1]
+      invalid entries message = do
+        let tables = Wire.Tables names entries [0,1] 2 2 2 0
+        layout <- expect (Wire.layout Wire.defaultLimits tables)
+        raw <- Wire.encodeTables 7 layout tables >>= expect
+        result <- Wire.decodeGraph Wire.defaultLimits 7 raw
+        case result of
+          T.Left actual -> need "canonical symbol diagnostic changed" (H.unpack actual == message)
+          T.Right _ -> fail "admitted a noncanonical symbol table"
+  invalid [Wire.EText 1, Wire.EText 0] "noncanonical binary symbol first-use order"
+  invalid [Wire.EText 0, Wire.EInt 0] "unused binary symbol table entries"
+  -- First-use order differs from lexical order. References to prior
+  -- symbols use the old node and cannot advance the symbol stream.
+  let values = [Wire.VText "β", Wire.VInt 1, Wire.VText "β", Wire.VText "a\NUL", Wire.VText ""]
+      observed graph = do
+        let textAt i = do
+              node <- expect (Wire.lookupGraphNode graph i)
+              case node of
+                Wire.GText text -> pure (H.unpack text)
+                _ -> fail "lost symbol node"
+        texts <- mapM textAt [0,2,3]
+        need "symbol consumption changed physical IDs"
+          (Wire.graphRoots graph == [0,1,0,2,3] && texts == ["β","a\NUL",""])
+  plan <- expect (Wire.prepareGraphPlan Wire.defaultLimits values)
+  expect (Wire.realizeGraphPlan plan) >>= observed
+  wire <- Wire.encode Wire.defaultLimits 7 values >>= expect
+  Wire.decodeGraph Wire.defaultLimits 7 wire >>= expect >>= observed
   -- Reuse a constructor after its first possible slot has left the
   -- writer's active page. A second parent sharing the newest child must
   -- remain distinct even though its tag and arity also match.
