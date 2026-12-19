@@ -43,11 +43,22 @@ def check_diamond(run, work, compiler):
     shutil.copyfile(shared, copied)
     shutil.copyfile(shared.with_suffix(".mlfco"), copied.with_suffix(".mlfco"))
     fields = list(value_node(read_document(saved, 3).values()[0], 242, 14))
-    dependencies = []
-    for entry in list_values(fields[1]):
+    # The second edge must check its own contract, even after the first
+    # edge admitted the same canonical path and computed its fingerprint.
+    dependencies = list_values(fields[1])
+    stale = []
+    for entry in dependencies:
         key, path, digest = value_node(entry, 3, 3)
-        dependencies.append(n(3, key, s(str(copied)) if text(key) == "Shared" else path, digest))
-    fields[1] = n(1, *dependencies)
+        stale.append(n(3, key, path, s("stale") if text(key) == "Shared" else digest))
+    fields[1] = n(1, *stale)
+    right.write_bytes(tree_document([n(242, *fields)], 3))
+    run([compiler, "--link-crate", interface],
+        failure=b"stale crate dependency interface: RightSide requires a different Shared")
+    relocated = []
+    for entry in dependencies:
+        key, path, digest = value_node(entry, 3, 3)
+        relocated.append(n(3, key, s(str(copied)) if text(key) == "Shared" else path, digest))
+    fields[1] = n(1, *relocated)
     right.write_bytes(tree_document([n(242, *fields)], 3))
     run([compiler, "--link-crate", interface], failure=b"duplicate crate identity")
     right.write_bytes(saved)
