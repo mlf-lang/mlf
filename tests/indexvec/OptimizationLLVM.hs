@@ -1035,6 +1035,22 @@ intMapProjectionChecks = do
   check "plain copy preserves a lazy substitution payload" 42 plainSeed
   check "tracked copy preserves a lazy substitution payload" 42 trackedSeed
   check "unbound variables retain their original name" True (O.sameStableInput (var 2) freeCopy)
+  let scoped =
+        letE (name 1) (var 1) $
+        letRecE [(name 2, lamE (name 3) (appE (var 2) (var 3)))] $
+        IR.CJoin IR.JoinPure (name 4) [(IR.RepPtr, name 5)] (appE (var 2) (var 5)) $
+        IR.CJoinRec IR.JoinPure
+          [(name 6, [(IR.RepPtr, name 7)], IR.CJump (name 4) [var 7])] $
+        IR.CCase (var 1) (T.Just (name 8)) IR.RepPtr
+          [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just (name 1)]) (IR.CJump (name 6) [var 1]),
+           IR.CoreAlt (T.XDefaultPattern T.Nothing) (IR.CJump (name 4) [var 8])]
+      env = IM.singleton 1 (intLit 71)
+      (copied, end) = O.runFresh (O.copyInt env scoped) 800
+      (trackedCopy, trackedEnd, _) = O.copyIntTracked True IS.empty env 800 IM.empty scoped
+  check "plain copy consumes one identity per binder" 809 end
+  check "plain copy preserves tracked identity order" trackedEnd end
+  check "plain copy agrees with tracked copy across jumps and shadowing" True
+    (O.sameStableInput copied trackedCopy)
   let arities = M.fromList H.v_compareString [("Wrap", T.Just 1), ("Pair", T.Just 2)]
       box x = appE (IR.CCon "Wrap") x
       pair x y = appE (appE (IR.CCon "Pair") x) y

@@ -309,30 +309,36 @@ copy :: Map XName CoreExpr -> CoreExpr -> Fresh CoreExpr
 copy env expression = copyInt (nameMapToIntMap env) expression
 
 copyInt :: IntMap CoreExpr -> CoreExpr -> Fresh CoreExpr
-copyInt env expression =
+copyInt env expression = Fresh (\seed -> copyIntAt env expression seed)
+
+-- Thread the supply directly through the most common nodes. Keep this
+-- worker small and return a pair on every path, including the fallback,
+-- so the native backend can pass both results in registers.
+copyIntAt :: IntMap CoreExpr -> CoreExpr -> Int -> (CoreExpr, Int)
+copyIntAt env expression seed =
   case expression of
     -- Look up the old identity during the copy. A deferred lookup at every
     -- variable retains each historical scope until a later pass forces the
     -- copied term. The replacement itself can still be lazy.
     CVar n -> case IM.lookup (nameId n) env of
-      Nothing -> freshPure expression
-      Just replacement -> freshPure replacement
-    CLam n rep b ->
-      do
-        renamed <- freshName
-        body <- copyInt (IM.insert (nameId n) (CVar renamed) env) b
-        freshPure (CLam renamed rep body)
-    CApp f a ->
-      do
-        function <- copyInt env f
-        argument <- copyInt env a
-        freshPure (CApp function argument)
-    CLet n rep a b ->
-      do
-        renamed <- freshName
-        value <- copyInt env a
-        body <- copyInt (IM.insert (nameId n) (CVar renamed) env) b
-        freshPure (CLet renamed rep value body)
+      Nothing -> (expression, seed)
+      Just replacement -> (replacement, seed)
+    CLam n rep b -> case runFresh freshName seed of
+      (renamed, next) -> case copyIntAt (IM.insert (nameId n) (CVar renamed) env) b next of
+        (body, end) -> (CLam renamed rep body, end)
+    CApp f a -> case copyIntAt env f seed of
+      (function, next) -> case copyIntAt env a next of
+        (argument, end) -> (CApp function argument, end)
+    CLet n rep a b -> case runFresh freshName seed of
+      (renamed, next) -> case copyIntAt env a next of
+        (value, after) -> case copyIntAt (IM.insert (nameId n) (CVar renamed) env) b after of
+          (body, end) -> (CLet renamed rep value body, end)
+    _ -> case runFresh (copyStructuredInt env expression) seed of
+      (term, end) -> (term, end)
+
+copyStructuredInt :: IntMap CoreExpr -> CoreExpr -> Fresh CoreExpr
+copyStructuredInt env expression =
+  case expression of
     CLetRec ds b ->
       do
         names <- traverseFresh (\_ -> freshName) ds
