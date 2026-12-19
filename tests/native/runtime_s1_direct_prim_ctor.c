@@ -15,6 +15,8 @@
 #define PRIM_STRING_SLICE 48
 #define PRIM_COMPARE_STRING 50
 #define PRIM_SEQ 54
+#define PRIM_SHOW_INTEGER 125
+#define PRIM_READ_INTEGER 126
 
 #ifdef MLF_ALLOCATION_AUDIT
 static unsigned constructed_counts[64];
@@ -135,6 +137,18 @@ int main(int argc, char **argv) {
     MlfValue *show_p = mlf_primitive(PRIM_SHOW_INT);
     assert(str_eq(mlf_apply1(show_p, mlf_integer("12345")), "12345"));
     assert(str_eq(mlf_force(mlf_application(show_p, mlf_integer("-77"))), "-77"));
+    static const char *const decimal_cases[] = {
+        "0", "9", "-1", "10", "-10", "100", "-100", "1000000000000000000",
+        "-4611686018427387904", "4611686018427387903",
+        "-4611686018427387905", "4611686018427387904",
+        "-9223372036854775808", "9223372036854775807"
+    };
+    for (size_t i = 0; i < sizeof(decimal_cases) / sizeof(decimal_cases[0]); ++i) {
+        const char *decimal = decimal_cases[i];
+        assert(str_eq(mlf_apply1(show_p, mlf_integer(decimal)), decimal));
+        MlfValue *big = mlf_prim1(PRIM_READ_INTEGER, mlf_string(decimal, strlen(decimal)));
+        assert(str_eq(mlf_prim1(PRIM_SHOW_INTEGER, big), decimal));
+    }
 
     /* 2. PRIMITIVE arity-2: under-saturated reusable PAP + saturated apply2 + apply1-on-PAP. */
     MlfValue *add_p = mlf_primitive(PRIM_ADD_INT);

@@ -3509,11 +3509,23 @@ static inline int64_t unbox_integer(MlfValue *entry) {
         fail("invalid value for runtime operation");
     return mlf_untag(v)->as.fixed_integer;
 }
+/* Decimal Int output is at most 19 digits plus a sign. Use unsigned
+ * subtraction for the magnitude so INT64_MIN never overflows. */
+static MlfValue *decimal_int64(int64_t n) {
+    char digits[20];
+    char *end = digits + sizeof(digits);
+    char *p = end;
+    uint64_t value = n < 0 ? UINT64_C(0) - (uint64_t)n : (uint64_t)n;
+    do {
+        *--p = (char)('0' + value % 10u);
+        value /= 10u;
+    } while (value);
+    if (n < 0) *--p = '-';
+    return mlf_string(p, (uint64_t)(end - p));
+}
+
 static MlfValue *show_integer(MlfValue *entry) {
-    int64_t n = unbox_integer(entry);
-    char text[32];
-    int length = snprintf(text, sizeof(text), "%" PRId64, n);
-    return mlf_string(text, (uint64_t)length);
+    return decimal_int64(unbox_integer(entry));
 }
 static MlfValue *integer_binary(Primitive p, MlfValue *a, MlfValue *b) {
     /* Separate statements preserve the language's left-to-right demand. */
@@ -3567,11 +3579,7 @@ static MlfValue *read_integer(MlfValue *entry) {
 
 static MlfValue *show_big_integer(MlfValue *entry) {
     MlfValue *val = expect_value(entry, BIG_INTEGER);
-    if (small_integer(val)) {
-        char text[32];
-        int length = snprintf(text, sizeof(text), "%" PRId64, small_value(val));
-        return mlf_string(text, (uint64_t)length);
-    }
+    if (small_integer(val)) return decimal_int64(small_value(val));
     MlfObj *integer = mlf_untag(val);
     size_t capacity = mpz_sizeinbase(integer->as.integer, 10) + 3;
     char *buffer = allocate(capacity);
