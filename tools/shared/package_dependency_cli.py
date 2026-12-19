@@ -2890,7 +2890,7 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, r
     (cons_m.parent / 'HofCons.hs').write_text(
         shared_hdr +
         'module HofCons (lookupStrInt, lookupStrBool, memberStr, lookupIntVal,\n'
-        '                mapFstNested, mapHJustA, mapHJustB, mapDynamic, lookupLocalCmp) where {\n'
+        '                mapFstNested, mapHJustA, mapHJustB, mapDynamic, mapCaptured, lookupLocalCmp) where {\n'
         '  import MLF.Primitive;\n'
         '  import HofLib;\n'
         '  lookupStrInt :: String -> HMap String Int -> Int;\n'
@@ -2909,6 +2909,8 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, r
         '  mapHJustB xs = myMap HJust xs;\n'
         '  mapDynamic :: (Int -> Int) -> [] Int -> [] Int;\n'
         '  mapDynamic f xs = myMap f xs;\n'
+        '  mapCaptured :: Int -> Int -> [] Int -> [] Int;\n'
+        '  mapCaptured scale delta xs = myMap (\\x -> addInt x delta) (myMap (\\x -> mulInt x scale) xs);\n'
         '  localCmp :: Int -> Int -> Int;\n'
         '  localCmp a b = if a < b then 0 - 1 else if a == b then 0 else 1;\n'
         '  lookupLocalCmp :: Int -> HMap Int Int -> Int;\n'
@@ -2950,6 +2952,8 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, r
         '    printInt (countJust (mapHJustA [1, 2, 3]));\n'
         '    printInt (countJust (mapHJustB ["x", "y"]));\n'
         '    printInt (sumList (mapDynamic (\\n -> n + 1) [10, 20]));\n'
+        '    printInt (sumList (mapCaptured 3 7 [2, 5]));\n'
+        '    printInt (sumList (mapCaptured (quotInt 1 0) 2 []));\n'
         '    printInt (lookupLocalCmp 2 im)\n'
         '  }\n'
         '}\n')
@@ -2968,7 +2972,7 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, r
         'hof-spec-build', report, deps,
         ('hof-lib/0.1.0/library', 'hof-cons/0.1.0/library'))
 
-    expected = b'10\n-1\nTrue\nFalse\nTrue\nFalse\n80\n7\n3\n2\n32\n20\n'
+    expected = b'10\n-1\nTrue\nFalse\nTrue\nFalse\n80\n7\n3\n2\n32\n35\n0\n20\n'
     runner.run('hof-spec-execute', [bdir / 'bin/hof-probe'], expected=expected)
 
     lib_contract = json.loads(Path(objs['hof-lib/0.1.0/library']['path']).with_name('contract.json').read_text())

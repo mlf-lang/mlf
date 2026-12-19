@@ -1242,7 +1242,17 @@ rewriteRecursiveHofs hofTemplates topScope protected startSerial term =
                                             nextDefs = (alias, hofTy, snd fresh) : specDefs
                                             st2 = (fst fresh, nextMap, nextDefs)
                                          in seq st2 (st2, replaceCallHead alias rebuilt)
-                              Nothing -> (st1, rebuilt)
+                              Nothing -> case stripTermTypes firstArg of
+                                -- Give an anonymous callback a private copy of the
+                                -- closed template. Only the template is freshened.
+                                -- The call keeps its type spine and the callback
+                                -- stays below its original lexical binders.
+                                XAbs _ _ _ ->
+                                  let alias = XName next "localHofSpec"
+                                      fresh = Separate.freshObject (advanceIdentity next 1) rhs
+                                      body = replaceCallHead alias rebuilt
+                                   in ((fst fresh, specMap, specDefs), XLet alias (snd fresh) body)
+                                _ -> (st1, rebuilt)
                           [] -> (st1, rebuilt)
                     Nothing -> (st1, rebuilt)
               Nothing -> (st1, rebuilt)
@@ -1675,7 +1685,7 @@ withUnfoldings templates factory protected serial bindings body =
                     allDefs = append (snd afterRegular) (case afterHofs of (_, specDefs, _) -> specDefs)
                     finalBody = case afterHofs of (_, _, rebuilt) -> rebuilt
                     finalEnd = case afterHofs of (endSerial, _, _) -> endSerial
-                 in if null allDefs
+                 in if null allDefs && finalEnd == end
                       then (serial, body)
                       else
                         (finalEnd, foldr (\(alias, _, rhs) rest -> XLet alias rhs rest) finalBody allDefs)
