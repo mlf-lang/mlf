@@ -1822,18 +1822,25 @@ dependencyClosure interfaces trail done pending =
 -- imports which do not become term parameters. Body and private value
 -- changes are excluded from this semantic fingerprint. A fresh consumer
 -- can publish updated dependency metadata while reusing its SCC queries.
-validateDependencies interfaces iface =
+validateDependencies interfaces = validateDependencyContracts (M.map dependencyContract interfaces)
+
+-- Map values are lazy. Each immutable interface owns one fingerprint thunk
+-- for this graph traversal, even if several importers require it. Still
+-- compare the identity and the required digest on every incoming edge.
+dependencyContract iface = (iface, semanticFingerprint iface)
+
+validateDependencyContracts interfaces iface =
   traverseEither
     ( \dependency ->
         case M.lookup compareString (dependencyId dependency) interfaces of
           Nothing -> Left ("missing crate dependency: " ++ dependencyId dependency)
-          Just actual ->
+          Just (actual, digest) ->
             do
               ensure
                 (eqString (crateId actual) (dependencyId dependency))
                 "crate dependency identity mismatch"
               ensure
-                (eqString (dependencySemantic dependency) (semanticFingerprint actual))
+                (eqString (dependencySemantic dependency) digest)
                 ( "stale crate dependency interface: "
                     ++ ( crateId iface
                            ++ ( " requires a different "
@@ -1844,12 +1851,14 @@ validateDependencies interfaces iface =
     )
     (crateDependencies iface)
 
-validateExportBoundary interfaces iface =
+validateExportBoundary interfaces = validateExportBoundaryWith (\name -> M.lookup compareString name interfaces)
+
+validateExportBoundaryWith findInterface iface =
   do
     let dependencies =
           catMaybes
             ( map
-                (\d -> M.lookup compareString (dependencyId d) interfaces)
+                (\d -> findInterface (dependencyId d))
                 (crateDependencies iface)
             )
     let accessible = concatMap (\i -> concatMap snd (crateExports i)) dependencies
@@ -2607,7 +2616,7 @@ loadGraphWithPrelude prelude retained = loadGraphReading Nothing (readInterfaceW
 data LoadedInterfaces
   = LoadedInterfaces
       (Set String)
-      (Map String CrateInterface)
+      (Map String (CrateInterface, String))
       [(String, CrateInterface)]
 
 loadGraphReading profile reader trail done paths =
@@ -2617,7 +2626,7 @@ loadGraphReading profile reader trail done paths =
     ( let initial =
             LoadedInterfaces
               (Set.fromList compareString (map fst done))
-              (interfaceMap (map snd done))
+              (M.map dependencyContract (interfaceMap (map snd done)))
               []
           visit active ancestors loaded@(LoadedInterfaces seen interfaces _) pending = case pending of
             [] -> ioReturn (Right loaded)
@@ -2651,12 +2660,12 @@ loadGraphReading profile reader trail done paths =
                                   case bindEither
                                     children
                                     ( \(LoadedInterfaces completed dependencies rows) -> do
-                                        validateDependencies dependencies iface
-                                        validateExportBoundary dependencies iface
+                                        validateDependencyContracts dependencies iface
+                                        validateExportBoundaryWith (\name -> mapOptional fst (M.lookup compareString name dependencies)) iface
                                         Right
                                           ( LoadedInterfaces
                                               (Set.insert compareString path completed)
-                                              (M.insert compareString (crateId iface) iface dependencies)
+                                              (M.insert compareString (crateId iface) (dependencyContract iface) dependencies)
                                               ((path, iface) : rows)
                                           )
                                     ) of
