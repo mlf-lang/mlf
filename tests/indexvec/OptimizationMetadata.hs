@@ -68,6 +68,7 @@ run = bracket temporary cleanup $ \path -> do
   parameterInventoryChecks
   columnChecks
   deepPlanChecks
+  jsonChecks
   graphChecks (path ++ ".graph")
   planPreludeChecks (path ++ ".plan")
   where
@@ -206,6 +207,22 @@ deepPlanChecks = do
     T.Left message -> need "deep scheduling changed depth diagnostic"
       (H.unpack message == "binary graph depth limit exceeded")
     T.Right _ -> fail "deep scheduling bypassed codec depth limit"
+
+jsonChecks :: IO ()
+jsonChecks = do
+  let fields = [("z", Json.String "中\r\t\"\\"), ("a", Json.Array [Json.empty, Json.num 1, Json.Null])]
+      expected = "{\"a\":[{},1,null],\"z\":\"中\\u000d\\u0009\\\"\\\\\"}"
+      value = Json.Object fields
+  need "contract JSON lost its sorted order or byte escaping" (Json.render value == expected)
+  need "JSON comparison became sensitive to key order" (Json.equal value (Json.Object (reverse fields)))
+  need "JSON comparison collapsed distinct numeric spellings" (not (Json.equal (Json.num 1) (Json.Number "1.0")))
+  need "canonical fallback changed for raw numbers" (Json.equal (Json.Number "true") (Json.Boolean True))
+  case Json.parse expected of
+    T.Left message -> fail (H.unpack message)
+    T.Right parsed -> need "contract JSON changed after parsing" (Json.equal parsed value)
+  case Json.parse "{\"k\":1,\"k\":1}" of
+    T.Left message -> need "duplicate key diagnostic changed" (H.unpack message == "duplicate JSON key: k")
+    T.Right _ -> fail "accepted duplicate JSON keys"
 
 -- Load actual metadata through the normal reader, including a pre-admitted
 -- dependency and a repeated root after the diamond has been traversed.
