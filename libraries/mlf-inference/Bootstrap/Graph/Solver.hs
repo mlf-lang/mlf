@@ -3267,13 +3267,14 @@ closeLocalQuotientUsing scopeLift solver current before skeleton fresh = do
         if IS.size missing == 0
           then Right placements
           else
-            -- The initial file equations have no fresh copy. One lifted
-            -- binder can expose another at every level of a deep type.
-            -- Replaying the component rebinder computes all such lifts in
-            -- one pass instead of rediscovering the entire spine per level.
-            if L.null fresh || IS.size more == 0
+            -- A file batch can expose one more lift at every level of a
+            -- deep type. On the first miss include all grafted descendants,
+            -- exactly the nodes for which the full rebinder adds structural
+            -- parents. This closes the plan in at most one more pass.
+            -- Small expansion copies retain their demand-driven frontier.
+            if IS.size more == 0
               then Left "ill-dominated local edge"
-              else place (IS.union widened more)
+              else place (if L.null fresh then grafted else IS.union widened more)
   -- Each new structural cycle goes through a merged class.
   _ <- G.kindsAt skeleton (IM.keys classes)
   -- A singleton starts with its original binder's image. Compute a closed
