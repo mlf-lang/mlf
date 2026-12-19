@@ -82,6 +82,8 @@ def program(family, n):
         declarations, expression = '{- source comment -}\n' * n, 'x'
     elif family == 'imported_closed_functions':
         return HEADER + 'import ImportedSteps;\nentry :: Int -> Int;\nentry x = runSteps x;\n' + MAIN
+    elif family == 'imported_predicates':
+        return HEADER + 'import Searches;\nentry :: Int -> Int;\nentry x = hits x;\n' + MAIN
     elif family == 'imported_primitive_functions':
         return HEADER + 'import Accumulators;\nentry :: Int -> Int;\nentry x = total x;\n' + MAIN
     elif family == 'ordinary_monadic_fold':
@@ -1380,6 +1382,8 @@ def expected(family, n, x):
         return x
     if family == 'imported_closed_functions':
         return n * (x + 512 * (x - 2))
+    if family == 'imported_predicates':
+        return sum(i < x <= 2048 + i for i in range(n))
     if family == 'imported_primitive_functions':
         value = n * x * (1 + 3 * 1024)
         return (value + 2**63) % 2**64 - 2**63
@@ -1824,6 +1828,21 @@ def generate_cells(out, cells, baseline_family=None):
             libraries = [('Increase', up, []), ('Decrease', down, []),
                          ('ImportedSteps', steps, ['Increase', 'Decrease'])]
             case['route'] = 'A consumer calls distinct qualified providers and drops an unevaluated argument'
+        elif source_family == 'imported_predicates':
+            search = HEADER.replace('module Main (main)', 'module Search')
+            search += ('exists :: (Int -> Bool) -> Int -> Bool;\n'
+                       'exists f n = if ltInt n 1 then False else '
+                       'if f n then True else exists f (subInt n 1)\n}\n')
+            consumer = HEADER.replace('module Main (main)', 'module Searches') + 'import Search;\n'
+            for i in range(n):
+                consumer += (f'probe{i} :: Int -> Int;\n'
+                             f'probe{i} x = if exists (\\k -> eqInt x (addInt k {i})) 2048 '
+                             'then 1 else 0;\n')
+            calls = [f'(probe{i} x)' for i in range(n)]
+            total = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
+            consumer += f'hits :: Int -> Int;\nhits x = {total}\n}}\n'
+            libraries = [('Search', search, []), ('Searches', consumer, ['Search'])]
+            case['route'] = 'Recursive search crosses a crate boundary with captured predicates'
         elif source_family == 'imported_primitive_functions':
             ops = HEADER.replace('module Main (main)', 'module Operations')
             ops += ('plus :: Int -> Int -> Int;\nplus = addInt;\n'
