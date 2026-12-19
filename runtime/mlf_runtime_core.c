@@ -3477,8 +3477,12 @@ static MlfValue *build_wide_constructor(int64_t identity, uint64_t arity,
     return mlf_tag_whnf(result);
 }
 
-static int64_t unbox_integer(MlfValue *entry) {
-    return integer_payload(expect_value(entry, INTEGER));
+static inline int64_t unbox_integer(MlfValue *entry) {
+    MlfValue *v = force_fast(entry);
+    if (MLF_LIKELY(small_integer(v))) return small_value(v);
+    if (is_immediate(v) || mlf_untag(v)->tag != INTEGER)
+        fail("invalid value for runtime operation");
+    return mlf_untag(v)->as.fixed_integer;
 }
 static MlfValue *show_integer(MlfValue *entry) {
     int64_t n = unbox_integer(entry);
@@ -3520,7 +3524,11 @@ static MlfValue *integer_binary(Primitive p, MlfValue *a, MlfValue *b) {
 }
 MlfValue *mlf_add_int(MlfValue *a, MlfValue *b) { return integer_binary(ADD_INT,a,b); }
 MlfValue *mlf_sub_int(MlfValue *a, MlfValue *b) { return integer_binary(SUB_INT,a,b); }
-MlfValue *mlf_eq_int(MlfValue *a, MlfValue *b) { return integer_binary(EQ_INT,a,b); }
+MlfValue *mlf_eq_int(MlfValue *a, MlfValue *b) {
+    int64_t x = unbox_integer(a);
+    int64_t y = unbox_integer(b);
+    return mlf_boolean(x == y);
+}
 MlfValue *mlf_lt_int(MlfValue *a, MlfValue *b) { return integer_binary(LT_INT,a,b); }
 static MlfValue *read_integer(MlfValue *entry) {
     MlfObj *s = expect(entry, STRING);
@@ -4932,8 +4940,11 @@ MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
             return mlf_apply1(fn->as.closure.code(closure_env_arg(fn), a0), a1);
         if (fn->tag == PRIMITIVE) {
             Primitive p = fn->as.primitive.identity;
-            if (primitive_arities[p] == 2 && !env_count(fn->as.primitive.arguments))
+            if (primitive_arities[p] == 2 && !env_count(fn->as.primitive.arguments)) {
+                if (p == EQ_INT) return mlf_eq_int(a0, a1);
+                if (p == MLF_COMPARE_STRING) return compare_string(a0, a1);
                 return force_fast(primitive_result(p, a0, a1, NULL));
+            }
             return apply_pair_slow(fn, a0, a1);
         }
         if (fn->tag == CONSTRUCTOR) return apply_pair_slow(fn, a0, a1);
