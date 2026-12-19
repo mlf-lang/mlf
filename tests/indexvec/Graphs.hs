@@ -701,6 +701,25 @@ localExpansionChecks = do
         source = at 2
         destination = at 17
     initial <- right "prepare local expansion" (Solver.prepare (original T.Flexible (T.GArr 12 12)))
+    -- Reuse the component solver as a differential oracle for file batches.
+    -- Include unrelated scopes, type binders, aliases, missing endpoints and
+    -- conflicting constraints. The second pair can expose stale reverse edges.
+    let fileInput = Solver.graph initial
+        endpoints = map at [0,1,3,4,6,8,11,12,14,17,99]
+        batches = [ [(a,b)] | a <- endpoints, b <- endpoints ] ++
+          [ [(at 1,at 8),(at 4,at 12)], [(at 4,at 12),(at 1,at 8)]
+          , [(at 1,at 3),(at 3,at 17)], [(at 3,at 12),(at 4,at 99)] ]
+    forM_ batches $ \pairs -> do
+      let expectedBatch = Solver.solverUnify pairs initial
+          actualBatch = Solver.solveFileGraph fileInput pairs []
+          label = "initial file equations " ++ show pairs
+      check (label ++ " preserve the first diagnostic") (outcome expectedBatch) (outcome actualBatch)
+      case (expectedBatch, actualBatch) of
+        (T.Right reference,T.Right result) -> do
+          checked <- right (label ++ " audit reverse edges") (Solver.finish result)
+          check (label ++ " preserve every node, link and fresh ID") True
+            (same (Solver.graph reference) checked)
+        _ -> pure ()
     (root,_,frontier,expanded) <- right "expand shared variable" (Solver.expandedGraphPrepared source destination initial)
     let first = Graph.nextId (Solver.graph initial)
         fresh = Solver.allocatedNodes first (Graph.nextId expanded) (Graph.nodes expanded)

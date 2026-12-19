@@ -59,6 +59,7 @@
     "escaping_curried_jobs": {"label": "Stored curried functions", "default": false, "work": "n distinct twelve-argument functions stored in a job list and partially applied and reused with two suffixes"},
     "captured_application_spines": {"label": "Applications of a captured function", "default": false, "work": "n calls through a function field with twelve ordered lazy arguments"},
     "curried_environment_prefix": {"label": "Curried environment prefix", "default": false, "work": "n distinct boxed arguments forwarded through a reusable partial closure"},
+    "inferred_branch_parameters": {"label": "Inferred branch parameters", "default": false, "work": "a balanced tree of n conditionals equates the types of n+1 independent arguments before the caller supplies integers"},
     "polymorphic_fanout": {"label": "Polymorphic application fan-out", "default": false, "work": "one inferred binding with n applications of a shared callback and value through a polymorphic helper, called at Int and Bool"},
     "polymorphic_box_fanout": {"label": "Polymorphic boxed application fan-out", "default": false, "work": "one inferred binding with n instantiations of a polymorphic boxed combinator on a shared boxed argument and callback, called at Int and Bool"},
     "closed_dictionary_result": {"label": "Closed result after dictionary arguments", "default": false, "work": "one nonrecursive worker sums n calls alternating two distinct ground instances"},
