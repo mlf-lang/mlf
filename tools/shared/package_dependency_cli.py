@@ -1139,7 +1139,7 @@ def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, runn
     rt_target = rt_core if rt_core.exists() else rt_c
     rt_text = rt_target.read_text()
     read_marker = 'static MlfValue *read_integer(MlfValue *entry) {'
-    show_marker = 'int length = snprintf(text, sizeof(text), "%" PRId64, n);'
+    show_marker = 'return decimal_int64(unbox_integer(entry));'
     ctor_marker = '#define CONSTRUCTED(tag) mlf_bench_constructed_node(tag)'
     if rt_text.count(read_marker) != 1 or rt_text.count(show_marker) != 1 or rt_text.count(ctor_marker) != 1:
         raise ValueError(f'expected unique audit markers in {rt_target.name}')
@@ -1153,7 +1153,9 @@ def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, runn
         read_marker + '\n    { const char *p = getenv("MLF_AUDIT_LOG"); if (p) { FILE *f = fopen(p, "a"); if (f) { fputs("AUDIT_READ_INT\\n", f); fclose(f); } } }')
     rt_text = rt_text.replace(
         show_marker,
-        show_marker + '\n    { const char *p = getenv("MLF_AUDIT_LOG"); if (p) { FILE *f = fopen(p, "a"); if (f) { fprintf(f, "AUDIT_SHOW_INT %s\\n", text); fclose(f); } } }')
+        'int64_t n = unbox_integer(entry);\n'
+        '    { const char *p = getenv("MLF_AUDIT_LOG"); if (p) { FILE *f = fopen(p, "a"); if (f) { fprintf(f, "AUDIT_SHOW_INT %" PRId64 "\\n", n); fclose(f); } } }\n'
+        '    return decimal_int64(n);')
     rt_target.write_text(rt_text)
 
     def make_pkg(parent, name, **fields):
