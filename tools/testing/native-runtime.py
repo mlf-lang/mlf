@@ -585,6 +585,7 @@ def run_oldgen_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
 
 def run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
     checks = 0
+    parse_gc_stats = load_parse_gc_stats()
     expected_out = "runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed\n"
     compact_bin = link_test(clang, "tests/native/runtime_nursery.c", "compact", runtime_objs["compact"], out_dir, dep_cflags, dep_libs)
     # Hold a thunk and constructor across 18 collections, then force the
@@ -597,7 +598,7 @@ def run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
     ):
         env = sanitize_env("verify", overrides={
             "MLF_NURSERY": "1", "MLF_NURSERY_DISABLE": None,
-            "MLF_NURSERY_MB": "1", "MLF_GC_STATS": "1",
+            "MLF_NURSERY_MB": "1", "MLF_GC_STATS": "1", "GC_PRINT_STATS": "1",
             "MLF_NURSERY_TENURE_AGE": age, "MLF_NURSERY_TENURE_MAX_MB": cap,
         }, strip_gc=True)
         result = subprocess.run([str(compact_bin), "tenure"], capture_output=True,
@@ -605,6 +606,15 @@ def run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
         blocks = re.search(r"\btenured_blocks=(\d+)\b", result.stderr)
         if result.returncode or not blocks or (int(blocks[1]) > 0) != expect_tenure:
             raise AssertionError(f"nursery tenure age={age} cap={cap} failed: {result.stderr!r}")
+        # This mode makes two explicit major collections. Their times must
+        # be included even when no nursery-triggered majors run. The summary
+        # rounds to hundredths of a millisecond, the detailed log to ns.
+        parsed = parse_gc_stats(result.stderr)
+        summary = re.search(r"^MLF_GC_STATS .*\bmajor_gcs=(\d+) major_gc_ms=([\d.]+)\b",
+                            result.stderr, re.M)
+        if (not parsed or not summary or int(summary[1]) != parsed["collection_count"] or
+                abs(float(summary[2]) - parsed["complete_collection_seconds"] * 1000) > 0.005001):
+            raise AssertionError(f"major GC summary disagrees with per-collection totals: {result.stderr!r}")
         checks += 1
 
     for overrides in (

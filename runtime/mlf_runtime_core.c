@@ -532,7 +532,6 @@ typedef struct NurseryStats {
     uint64_t pinned_blocks_max;
     uint64_t total_blocks_sum;
     double minor_gc_ms;
-    double major_gc_ms;
     uint64_t remset_peak;
     uint64_t fresh_old_peak;
     uint64_t tables_peak;
@@ -927,7 +926,7 @@ static void nursery_print_stats(void) {
         total_nonfree_pct,
         nursery_stats.minor_gc_ms,
         (unsigned long)old_stats.major_gcs,
-        nursery_stats.major_gc_ms,
+        old_stats.total_major_ms,
         nursery_stats.remset_peak,
         nursery_stats.fresh_old_peak,
         nursery_stats.tables_peak,
@@ -2268,11 +2267,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     if (suppress_major) return;
 
     if (old_major_gc_pending || old_bytes_since_gc >= old_next_gc_bytes || old_external_due()) {
-        double m0 = nursery_stats_enabled ? nursery_now_ms() : 0.0;
         old_collect_internal();
-        if (nursery_stats_enabled) {
-            nursery_stats.major_gc_ms += nursery_now_ms() - m0;
-        }
     }
 }
 
