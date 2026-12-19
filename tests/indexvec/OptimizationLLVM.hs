@@ -915,6 +915,22 @@ checkedSpineChecks = do
               prim T.PAddInt [var 10, intLit 9]]
   compareSpine "interleaved CheckedSpine" 5000 interleaved
   compareSpine "wrapped factory CheckedSpine" 6000 (lamE (name 800) interleaved)
+  -- Rewriting either child consumes fresh lambda names. Verify both
+  -- traversal order and the use counts attached to the rebuilt nodes.
+  let callback i = letE (name i) (lamE (name (i+1)) (var (i+1))) $
+        refs [appE (var i) (var 903), appE (var i) (var 904)]
+      joined = IR.CJoin IR.JoinPure (name 700) [(IR.RepPtr, name 701)] (callback 710)
+        (IR.CJoinRec IR.JoinPure
+          [(name 702, [(IR.RepPtr, name 703)], IR.CJump (name 700) [callback 720])]
+          (caseE (var 905) [IR.CoreAlt (T.XDefaultPattern T.Nothing)
+             (IR.CJump (name 702) [appE (callback 730) (callback 740)])]))
+      (plain, next) = O.runFresh (O.passOwnedFor False joined) 6500
+      (indexed, after) = O.runFresh (O.passUsed (O.indexUses joined)) 6500
+  check "direct pass allocates identities in child order" after next
+  check "direct pass covers freshening through joins and jumps" True (after > 6500)
+  check "direct pass agrees with indexed traversal across joins and jumps"
+    (inventory indexed) (inventory plain)
+  compareSpine "checked pass across joins and jumps" 6500 joined
   -- P0 regression: moveSingleUse (case + sequenceSingleAction) preceded by atomic let k = 10 or letrec k = 10.
   let moveCaseAtomic =
         letE (name 1) (prim T.PIfThenElse [var 900, IR.CCon "True", IR.CCon "False"]) $
