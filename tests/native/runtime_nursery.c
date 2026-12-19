@@ -2771,6 +2771,35 @@ static NOINLINE void test28_abi_v10_packed_ctor_16b_compact_busy_and_guards(void
 #endif
 }
 
+/* Leave only an interior or one-past address on the conservative stack.
+ * A large environment spans several pin regions, and its children may
+ * themselves occupy other regions in the same allocation block. */
+static NOINLINE uintptr_t build_interior_env(size_t offset) {
+    MlfEnv *env = mlf_env_new(53);
+    mlf_env_set(env, 0, mlf_constructor1(140, mk_small(81)));
+    mlf_env_set(env, 52, mlf_constructor1(141, mk_small(82)));
+    return (uintptr_t)env + offset;
+}
+
+static NOINLINE void check_interior_env(uintptr_t address, size_t offset) {
+    MlfEnv *env = (MlfEnv *)(address - offset);
+    require(rd_small(mlf_field(mlf_env_get(env, 0), 0)) == 81, "first interior-root child");
+    require(rd_small(mlf_field(mlf_env_get(env, 52), 0)) == 82, "last interior-root child");
+}
+
+static NOINLINE void test_interior_pin(void) {
+    if (!mlf_nursery_span) return;
+    const size_t offsets[] = { 8u, 179u, 424u, 432u };
+    for (size_t i = 0; i < sizeof(offsets)/sizeof(offsets[0]); ++i) {
+        volatile uintptr_t address = build_interior_env(offsets[i]);
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        churn_nursery(10000);
+        mlf_gc_collect();
+        check_interior_env(address, offsets[i]);
+    }
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
     if (argc == 2 && strcmp(argv[1], "tenure") == 0) {
@@ -2818,6 +2847,7 @@ int main(int argc, char **argv) {
     test26_gc_fast_paths_wide_env_and_lazy_clear();
     test27_string_fast_paths_swar_concat_pack_and_gc_fallback();
     test28_abi_v10_packed_ctor_16b_compact_busy_and_guards();
+    test_interior_pin();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
