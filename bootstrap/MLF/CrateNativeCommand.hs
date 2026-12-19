@@ -15,6 +15,7 @@ module MLF.CrateNativeCommand
     libraryRequest,
     emitLibrary,
     emitLibraryUsing,
+    emitLibraryRetaining,
     recordedLibraryProof,
     emitFile,
     emitRetained,
@@ -332,7 +333,7 @@ symbolsWithinLimit limit bytes size =
                                   else scan (remaining - 1) (afterLen + len)
                in scan symbolCount symbolOffset
 
-verifyAdmittedInterfaceDigest metadata iface expected proof = do
+verifyAdmittedInterfaceDigest snapshots metadata iface expected proof = do
   _ <-
     if J.has metadata proof
       then do
@@ -346,7 +347,7 @@ verifyAdmittedInterfaceDigest metadata iface expected proof = do
   rawIface <- Storage.readRaw metadata
   ifaceBytes <- requireResult rawIface
   actualIface <- byteArrayDigest ifaceBytes
-  decodedIface <- ioBind (Artifact.decodeInterfaceBytes ifaceBytes) requireResult
+  decodedIface <- ioBind (Artifact.decodeInterfaceSnapshot snapshots metadata ifaceBytes) requireResult
   _ <-
     requireResult
       ( L.ensure
@@ -376,7 +377,7 @@ canonicalTargetPath path = do
                 ioReturn (canonDir ++ ("/" ++ name))
               else ioReturn norm
 
-loadUnfoldings proof unfoldingTables retained rows root =
+loadUnfoldings snapshots proof unfoldingTables retained rows root =
   let wanted = NativeCrate.unfoldingRequests root
       tailWanted = NativeCrate.tailUnfoldingRequests root
       selectKeys = Set.union compareString wanted (NativeCrate.crateForeignKeys root)
@@ -429,7 +430,7 @@ loadUnfoldings proof unfoldingTables retained rows root =
                         ifaceExports = Set.fromList compareString (L.map L.fst (Artifact.crateBindings iface))
                     (mlfuPath, mlfuSha) <- requireResult (NativeArtifact.filePin pinEntry)
                     pinIfaceSha <- requireResult (NativeArtifact.pinText "interface_sha256" pinEntry)
-                    verifyAdmittedInterfaceDigest metadata iface pinIfaceSha proof
+                    verifyAdmittedInterfaceDigest snapshots metadata iface pinIfaceSha proof
                     rawMlfu <- Storage.readRaw mlfuPath
                     mlfuBytes <- requireResult (L.mapLeft (\err -> mlfuPath ++ ": " ++ err) rawMlfu)
                     table <- ioBind (UT.decodeTableBytesSelective UT.artifactBudget ifaceExports selectKeys cid pinIfaceSha mlfuSha mlfuBytes) requireResult
@@ -523,12 +524,14 @@ recordedLibraryProof report metadata rows supplied providers unfoldingTables = d
 
 emitLibrary file = emitLibraryUsing (CrateCodegen.loadNativeFile file)
 
-emitLibraryUsing load identity report proof providersJson unfoldingsOut unfoldingTablesJson = do
+emitLibraryUsing = emitLibraryRetaining SourceMap.empty
+
+emitLibraryRetaining snapshots load identity report proof providersJson unfoldingsOut unfoldingTablesJson = do
   if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity"
   providers <- requireResult (parseDirectProviders providersJson)
   (rows, root) <- ioBind load requireResult
   let owner = Artifact.crateId (Artifact.objectInterface root)
-  (templates, poolKnown) <- loadUnfoldings proof unfoldingTablesJson SourceMap.empty rows root
+  (templates, poolKnown) <- loadUnfoldings snapshots proof unfoldingTablesJson SourceMap.empty rows root
   result <- requireResult (NativeCrate.emitLibraryWithDirect templates providers identity (L.map L.snd rows) root)
   case result of
     Left reason -> do
@@ -572,7 +575,7 @@ emitLibraryUsing load identity report proof providersJson unfoldingsOut unfoldin
           rawIface <- Storage.readRaw rootMetadata
           ifaceBytes <- requireResult rawIface
           rootIfaceSha <- byteArrayDigest ifaceBytes
-          decodedRootIface <- ioBind (Artifact.decodeInterfaceBytes ifaceBytes) requireResult
+          decodedRootIface <- ioBind (Artifact.decodeInterfaceSnapshot snapshots rootMetadata ifaceBytes) requireResult
           _ <-
             requireResult
               ( L.ensure
@@ -630,18 +633,18 @@ saveProgram report (Program chunks objects choices) = do
 
 emitFile plan report file = do
   (rows, root) <- ioBind (CrateCodegen.loadNativeFile file) requireResult
-  emitPinned plan report SourceMap.empty rows root
+  emitPinned plan report SourceMap.empty SourceMap.empty rows root
 
-emitRetained plan report prefix retained interfaces root = do
+emitRetained plan report prefix snapshots retained interfaces root = do
   metadata <- canonicalPath (prefix ++ ".mlfci")
   let iface = Artifact.objectInterface root
-  emitPinned plan report retained (L.snoc interfaces (metadata, iface)) root
+  emitPinned plan report (snapshots metadata) retained (L.snoc interfaces (metadata, iface)) root
 
 -- Checking a root initially needs only its own checked object. The linker
 -- identifies reachable implementors from declaration references and native
 -- factory arguments, and requests checked bodies only when it needs them.
-emitPinned (Plan path digest target proof unfoldingTables) report retained rows initial = do
-  pins <- ioBind (NativeArtifact.readPinnedPlan path digest target rows) requireResult
+emitPinned (Plan path digest target proof unfoldingTables) report snapshots retained rows initial = do
+  pins <- ioBind (NativeArtifact.readPinnedPlanWith snapshots path digest target rows) requireResult
   let byCrate = SourceMap.fromList compareString (L.map (\pin -> (NativeArtifact.pinnedCrate pin, pin)) pins)
       findPin crate = SourceMap.lookup compareString crate byCrate
       headers = L.map L.snd rows
@@ -674,7 +677,7 @@ emitPinned (Plan path digest target proof unfoldingTables) report retained rows 
             entries
         )
     _ -> ioReturn []
-  (templates, _) <- loadUnfoldings proof unfoldingTables retained rows initial
+  (templates, _) <- loadUnfoldings snapshots proof unfoldingTables retained rows initial
   result <- ioBind (emitDependenciesUsing templates pins headers load initial) requireResult
   saveProgram report result
 

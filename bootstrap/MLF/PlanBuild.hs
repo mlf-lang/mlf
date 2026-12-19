@@ -134,6 +134,7 @@ emitFused emit b session native root deps = do
               plan
               path
               prefix
+              (Session.compiledHeaders compiled)
               (Session.sessionObjects session)
               (Session.compiledInterfaces compiled)
               (Session.compiledObject compiled)
@@ -218,7 +219,7 @@ runEmitLibraryCompiled retainObjects pendingSlot session spec prefix request rep
       proof <- case report of
         Nothing -> ioReturn supplied
         Just path -> Native.recordedLibraryProof path metadata rows supplied providers unfoldingTables
-      chunks <- Native.emitLibraryUsing (ioReturn (Right (rows, root))) identity contract proof providers unfoldingsOut unfoldingTables
+      chunks <- Native.emitLibraryRetaining (Session.compiledHeaders compiled metadata) (ioReturn (Right (rows, root))) identity contract proof providers unfoldingsOut unfoldingTables
       writeOutputChunks output chunks
       savePendingCrate retainObjects pendingSlot compiled
       ioReturn (Right ())
@@ -295,6 +296,7 @@ runEmitLLVMSpec session fullArgs spec prefix opts output = case opts of
             plan
             report
             prefix
+            (Session.compiledHeaders compiled)
             (Session.sessionObjects session)
             (Session.compiledInterfaces compiled)
             (Session.compiledObject compiled)

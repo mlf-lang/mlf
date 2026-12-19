@@ -18,6 +18,7 @@ module Bootstrap.CrateSession
     CompiledCrate,
     compiledObject,
     compiledInterfaces,
+    compiledHeaders,
     compiledMetadata,
     compiledCompilerDigest,
     PlanInputs (..),
@@ -103,14 +104,21 @@ data CompiledCrate
       [(String, Artifact.CrateInterface)]
       (Maybe Artifact.PublishedMetadata)
       String
+      (Map String Artifact.PublishedMetadata)
 
-compiledObject (CompiledCrate object _ _ _) = object
+compiledObject (CompiledCrate object _ _ _ _) = object
 
-compiledInterfaces (CompiledCrate _ interfaces _ _) = interfaces
+compiledInterfaces (CompiledCrate _ interfaces _ _ _) = interfaces
 
-compiledMetadata (CompiledCrate _ _ metadata _) = metadata
+compiledMetadata (CompiledCrate _ _ metadata _ _) = metadata
 
-compiledCompilerDigest (CompiledCrate _ _ _ digest) = digest
+compiledCompilerDigest (CompiledCrate _ _ _ digest _) = digest
+
+-- Scope these admissions to this compilation. Native consumers still read
+-- the current file and compare the complete bytes before reusing one.
+compiledHeaders (CompiledCrate _ _ metadata _ headers) rootPath = case metadata of
+  Nothing -> headers
+  Just receipt -> M.insert compareString rootPath receipt headers
 
 data PlanInputs = PlanInputs String (Map String Artifact.PublishedMetadata) Artifact.PlanPrelude
 
@@ -141,7 +149,7 @@ recordCompiled retainObject session metadataPath compiled = case session of
       else do
         path <- canonicalPath metadataPath
         case compiled of
-          CompiledCrate obj _ maybeMeta _ ->
+          CompiledCrate obj _ maybeMeta _ _ ->
             let nextHeaders = case maybeMeta of
                   Nothing -> headers
                   Just header -> M.insert compareString path header headers
@@ -322,7 +330,7 @@ compileSourcesRetainedUsingPlan planInputs addPrelude verifyAll install shareEnc
                           )
                           names
                    in ioReturn (Left (Modules.displayNames diagnostics message))
-            Right (object, metadata, compiler) -> ioReturn (Right (CompiledCrate object loaded metadata compiler))
+            Right (object, metadata, compiler) -> ioReturn (Right (CompiledCrate object loaded metadata compiler M.empty))
 
 data QueryStorage = MemoryQueries | FileQueries String | DefaultFileQueries String
 
@@ -790,25 +798,36 @@ compileSpecFileRetainedUsingInstaller = compileInSession freshSession
 
 compileSpecFileRetainedInPlan inputs = compileSpecFileRetainedFor (Just inputs)
 
-compileSpecFileRetainedFor planInputs verifyAll install file prefix =
-  let load = case planInputs of
-        Nothing -> Artifact.loadGraph
-        Just (PlanInputs _ retained prelude) -> Artifact.loadGraphWithPrelude (Just prelude) retained
-   in do
-        loaded <- Crate.loadSpecFile (load [] []) file
-        case loaded of
-          Left message -> ioReturn (Left message)
-          Right (spec, sources, interfaces) ->
-            compileSourcesRetainedUsingPlan
-              planInputs
-              (Crate.withPreludeMetadata (compose Right fst) (load [] interfaces))
-              verifyAll
-              install
-              True
-              spec
-              sources
-              interfaces
-              prefix
+compileSpecFileRetainedFor planInputs verifyAll install file prefix = do
+  prelude <- case planInputs of
+    Nothing -> Artifact.newPlanPrelude
+    Just (PlanInputs _ _ previous) -> ioReturn previous
+  let retained = case planInputs of
+        Nothing -> M.empty
+        Just (PlanInputs _ previous _) -> previous
+      load = Artifact.loadGraphWithPrelude (Just prelude) retained
+  loaded <- Crate.loadSpecFile (load [] []) file
+  case loaded of
+    Left message -> ioReturn (Left message)
+    Right (spec, sources, interfaces) -> do
+      result <-
+        compileSourcesRetainedUsingPlan
+          planInputs
+          (Crate.withPreludeMetadata (compose Right fst) (load [] interfaces))
+          verifyAll
+          install
+          True
+          spec
+          sources
+          interfaces
+          prefix
+      case result of
+        Left message -> ioReturn (Left message)
+        Right (CompiledCrate object rows metadata compiler _) -> case prelude of
+          Artifact.PlanPrelude slot -> do
+            admitted <- stToIO (readSTArray slot 0)
+            let headers = M.union compareString retained admitted
+            ioReturn (Right (CompiledCrate object rows metadata compiler headers))
 
 -- Named script bindings retain their lexical source spelling. Only the
 -- outer declaration spine is split: nested lets and lambdas stay in the RHS.

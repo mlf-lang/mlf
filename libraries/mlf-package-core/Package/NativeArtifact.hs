@@ -565,13 +565,15 @@ activeTarget path expected = do
       ioReturn (S.bindEither actual (\digest -> S.ensure (eqString compilerHash digest) "pinned native compiler digest mismatch"))
 
 headerProof :: (String, Artifact.CrateInterface) -> IO (String, Either String String)
-headerProof (path, admitted) = do
+headerProof = headerProofWith M.empty
+
+headerProofWith headers (path, admitted) = do
   raw <- Storage.readRaw path
   result <- case raw of
     Left message -> ioReturn (Left message)
     Right bytes -> do
       digest <- byteArrayDigest bytes
-      decoded <- Artifact.decodeInterfaceBytes bytes
+      decoded <- Artifact.decodeInterfaceSnapshot headers path bytes
       ioReturn
         ( S.bindEither
             decoded
@@ -677,7 +679,9 @@ readPinnedPlan ::
   String ->
   [(String, Artifact.CrateInterface)] ->
   IO (Either String [Pinned])
-readPinnedPlan path digest target rows = do
+readPinnedPlan = readPinnedPlanWith M.empty
+
+readPinnedPlanWith headers path digest target rows = do
   plan <- pinnedJson path digest
   let graph = Artifact.interfaceMap (S.map S.snd rows)
       parse value = do
@@ -696,6 +700,6 @@ readPinnedPlan path digest target rows = do
       let owners = S.filter (\owner -> M.member compareString owner graph) (S.map S.fst providers)
           required = S.bindEither current (\_ -> Artifact.dependencyClosure graph [] [] owners)
           wanted = Set.fromList compareString (S.either (\_ -> []) (S.map Artifact.crateId) required)
-      proofs <- S.mapM headerProof (S.filter (\(_, iface) -> Set.member compareString (Artifact.crateId iface) wanted) rows)
+      proofs <- S.mapM (headerProofWith headers) (S.filter (\(_, iface) -> Set.member compareString (Artifact.crateId iface) wanted) rows)
       admitted <- S.mapM (readProvider current graph (M.fromList compareString proofs)) providers
       ioReturn (Right admitted)

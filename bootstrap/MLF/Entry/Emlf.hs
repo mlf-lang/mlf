@@ -176,6 +176,7 @@ compileCrateLLVMInSession session verifyAll file prefix emission = do
             plan
             report
             prefix
+            (CrateSession.compiledHeaders compiled)
             retained
             (CrateSession.compiledInterfaces compiled)
             (CrateSession.compiledObject compiled)
@@ -214,7 +215,7 @@ emitCheckedLibrary spec prefix request report = do
   proof <- case report of
     Nothing -> ioReturn supplied
     Just path -> NativeCommand.recordedLibraryProof path metadata rows supplied providers unfoldingTables
-  ioBind (NativeCommand.emitLibraryUsing (ioReturn (Right (rows, root))) identity contract proof providers unfoldingsOut unfoldingTables) printChunks
+  ioBind (NativeCommand.emitLibraryRetaining (CrateSession.compiledHeaders compiled metadata) (ioReturn (Right (rows, root))) identity contract proof providers unfoldingsOut unfoldingTables) printChunks
 
 emitLibraryStage arguments = case arguments of
   [spec, "-o", prefix, "--native-request", request] ->
