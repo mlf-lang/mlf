@@ -1097,7 +1097,7 @@ data GroundTerm
   | GroundLet XName GroundTerm GroundTerm
   | GroundLetRec XName GroundType GroundTerm GroundTerm
   | GroundLetRecGroup [(XName, GroundType, GroundTerm)] GroundTerm
-  | GroundWanted (Map XTyVar XType -> GroundState -> Either String XTerm)
+  | GroundWanted GroundType (Map XTyVar XType -> GroundState -> Either String XTerm)
 
 groundFresh (GroundState next known ranks serial) =
   (GroundVar next, GroundState (advanceIdentity next 1) known ranks serial)
@@ -1518,7 +1518,7 @@ groundSealUsing closeArgument gamma state term = case term of
         rows
     result <- groundSealUsing closeArgument gamma state body
     Right (XLetRec members result)
-  GroundWanted resolve -> resolve gamma state
+  GroundWanted _ resolve -> resolve gamma state
 
 groundApply f a = case f of
   GroundCon name args -> GroundCon name (append args [a])
@@ -1668,7 +1668,7 @@ groundWantedUsing select datatypes scoped givens globals names refs dictionary s
             if scoped
               then inScope (Evidence.scopedResolver datatypes authorized)
               else Evidence.resolveDictionary datatypes gamma authorized ty
-  Right (GroundWanted resolve, wanted, next)
+  Right (GroundWanted wanted resolve, wanted, next)
 
 groundName (GroundState count known ranks serial) hint =
   (XName serial hint, GroundState count known ranks (advanceIdentity serial 1))
@@ -2223,6 +2223,28 @@ groundGenericKinds context state value generic =
       found = visit IM.empty Star value
    in map (\i -> (i, IM.findWithDefault Star i found)) generic
 
+-- The graph solver resolves an RHS's evidence at its own generalization
+-- boundary. Even a single explicit use cannot choose an instance for a
+-- variable quantified there. Check the dereferenced request, including
+-- requests nested in other local definitions, before visiting the use.
+groundLocalEvidence state generic term =
+  let safe node = case node of
+        GroundWanted request _ ->
+          let variables = groundFreeVariables state IS.empty request
+           in not (any (\i -> IS.member i variables) generic)
+        GroundAbstract _ rhs -> safe rhs
+        GroundLambda _ _ body -> safe body
+        GroundApplication f x -> safe f && safe x
+        GroundTypeUse body _ -> safe body
+        GroundBoundUse body -> safe body
+        GroundProjectionApplication _ rows -> all (\(_, _, body) -> safe body) rows
+        GroundCase test _ rows -> safe test && all (\(_, body) -> safe body) rows
+        GroundLet _ rhs body -> safe rhs && safe body
+        GroundLetRec _ _ rhs body -> safe rhs && safe body
+        GroundLetRecGroup rows body -> all (\(_, _, rhs) -> safe rhs) rows && safe body
+        _ -> True
+   in ensure (null generic || safe term) "evidence depends on a quantified local type"
+
 groundLet context localLets globals names state identity hint rhs body =
   groundLetIn Nothing (groundSingleUse identity hint body) context localLets globals names state identity hint rhs body
 
@@ -2234,6 +2256,7 @@ groundLetIn slot singleUse context localLets globals names state identity hint r
           groundBindSlot context globals names following slot identity hint ty
         (enclosed, result, done) <- groundInferIn within scope locals next body
         Right (GroundLet name value enclosed, result, done)
+  groundLocalEvidence following generic value
   if null generic
     then ordinary
     else case localLets of
@@ -2291,7 +2314,10 @@ groundLetRecursiveIn slot context globals names state identity hint rhs body = d
           [_] -> not (null (Desugar.localUsesWith False (V.toInt i) body))
           _ -> False
   if extended
-    then ensure (null (groundLocalVariables context globals names solved wanted) || singleUse) "recursive local generalization"
+    then do
+      let generic = groundLocalVariables context globals names solved wanted
+      ensure (null generic || singleUse) "recursive local generalization"
+      groundLocalEvidence solved generic value
     else mapEither (\_ -> ()) (groundClosed solved wanted)
   (enclosed, result, done) <- groundInferIn within scope locals solved body
   Right (GroundLetRec name wanted value enclosed, result, done)
