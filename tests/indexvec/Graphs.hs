@@ -425,6 +425,36 @@ capturedGivenChecks = do
         T.Left message -> fail (H.unpack message)
         T.Right result -> check "a captured given preserves each owned dictionary specialization" 137 result
 
+evidenceInventoryChecks :: IO ()
+evidenceInventoryChecks = do
+  let ty n = let v = T.XTyVar n in T.XForall v T.XBot (T.XArrow (T.XVar v) (T.XVar v))
+      rows = [(T.XName n "first",ty n) | n <- [-128..128]]
+      copies = [(T.XName n "second",ty (n+1)) | n <- [128,127..(-128)]]
+      conflict = (T.XName 2 "other",T.XCon "Int" [])
+      inspect (T.Left e) = Left (H.unpack e)
+      inspect (T.Right entries) = Right [(X.nameId n,H.unpack (X.nameHint n),H.unpack (Pretty.prettyType t)) | (n,t) <- entries]
+      candidate (n,t) = EvidenceBoundary.Candidate T.InstanceEvidence n t
+      scope i entries = EvidenceBoundary.EvidenceScope i (map candidate entries)
+      selected scopes = case EvidenceBoundary.mergeAuthorized 0 scopes rows of
+        T.Left e -> Left (H.unpack e)
+        T.Right (_,_,combined) -> inspect (T.Right combined)
+  forM_ [[],rows,copies ++ rows,rows ++ copies,rows ++ [conflict]] $ \entries ->
+    check "indexed evidence merge agrees with the ordered merge"
+      (inspect (Std.foldM EvidenceBoundary.mergeType [] entries))
+      (inspect (EvidenceBoundary.mergeTypes entries))
+  let extra = (T.XName 129 "root",ty 7)
+      hidden = (T.XName 130 "hidden",ty 8)
+  forM_ [[scope 0 (extra:copies)], [scope 1 [hidden],scope 0 (extra:copies)]] $ \scopes ->
+    check "only the authorized scope contributes new evidence"
+      (inspect (T.Right (rows ++ [extra]))) (selected scopes)
+  check "a conflict in another scope still fails"
+    (Left "conflicting ambient/candidate parameter types") (selected [scope 0 [extra],scope 1 [conflict]])
+  let names = map fst (rows ++ copies)
+  check "duplicate evidence identities retain the first occurrence"
+    [(-128,"first"),(-127,"first")] (take 2 [(X.nameId n,H.unpack (X.nameHint n)) | n <- EvidenceBoundary.nubNames names])
+  check "evidence identities ignore hints" (length rows) (length (EvidenceBoundary.nubNames names))
+  check "different labels cannot disguise duplicate evidence" False (EvidenceBoundary.uniqueNames names)
+
 inferredDictionaryPrefixChecks :: IO ()
 inferredDictionaryPrefixChecks = do
   let a = T.XTyVar 10
@@ -5350,6 +5380,7 @@ main = do
   lastFileReadOrderChecks
   capturedGivenChecks
   inferredDictionaryPrefixChecks
+  evidenceInventoryChecks
   dictionaryApplicationChecks
   variableApplicationChecks
   integerReductionChecks
