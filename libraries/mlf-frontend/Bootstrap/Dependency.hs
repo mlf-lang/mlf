@@ -823,7 +823,12 @@ declarationGraph = nameGraph
 moduleGraph :: [(String, [String])] -> NamedGraph ModuleVertex (String, [String])
 moduleGraph = nameGraph
 
-recursiveLocalReads expression =
+recursiveLocalReads = recursiveLocalReadsUsing False
+
+-- Local recursion is also checked after class lowering, when dictionary
+-- applications and declaration scope markers can enclose the same slots.
+-- Keep the original source dependency pass independent of those terms.
+recursiveLocalReadsUsing lowered expression =
   let extend bound (Binder i _) = IS.insert (V.toInt i) bound
       branch bound (SAlternative p rhs) rest = walk (foldlStrict extend bound (Desugar.equationBinders p)) rhs rest
       walk bound term rest =
@@ -837,6 +842,13 @@ recursiveLocalReads expression =
                  in foldr (\(_, _, rhs) -> walk scope rhs) (walk scope body rest) defs
               -- Pattern compilation can introduce named bindings around indexed calls.
               -- A named binder cannot shadow a local slot.
+              SDeclScope _ body -> if lowered then visit body rest else rest
+              SChecked _ body -> if lowered then visit body rest else rest
+              SGivenScope _ body -> if lowered then visit body rest else rest
+              SBindDictionaries _ body -> if lowered then visit body rest else rest
+              SApplyDictionaries ref _ -> case ref of
+                LocalRef binder -> if lowered then visit (SLocalUse binder) rest else rest
+                _ -> rest
               SLam _ _ body -> visit body rest
               SLet _ rhs body -> visit rhs (visit body rest)
               SLetRec defs body -> foldr (\(_, _, rhs) -> visit rhs) (visit body rest) defs

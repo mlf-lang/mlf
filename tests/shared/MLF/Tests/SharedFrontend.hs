@@ -1864,6 +1864,17 @@ module MLF.Tests.SharedFrontend where {
       (unsigned captured);
     viaHigher "unconstrained outer parameter still generalizes" False [] []
       (unsigned (SLam "x" Nothing (localBody (SVar "x"))));
+    let { slot n text = Binder (Index.fromInt n) text;
+          even = slot 101 "even"; odd = slot 102 "odd";
+          n = slot 103 "n"; m = slot 104 "m";
+          localCall f i = SApp (SLocalUse f) (SApp (SApp (SPrimitive PSubInt) (SLocalUse i)) (SIntLit 1));
+          branch i base next = SLocalLambda i Nothing
+            (conditional (SApp (SApp (SPrimitive PLtInt) (SLocalUse i)) (SIntLit 1)) base (localCall next i));
+          localPair = SLocalRec
+            [(,,) even InferRecursive (branch n (SIntLit 8) odd),
+             (,,) odd InferRecursive (branch m (SIntLit 9) even)]
+            (SApp (SLocalUse even) (SIntLit 4)) };
+    viaHigher "resolved local recursion uses one monomorphic component" True [] [] (unsigned localPair);
     groundGroupCase "ground imported identity" True (parameter identity)
       (row arrow (SLam "x" Nothing (SApp use (SVar "x"))));
     groundGroupCase "ground independent Bool and Int instantiations" True (parameter identity)
@@ -2233,6 +2244,14 @@ module MLF.Tests.SharedFrontend where {
             (\x -> choose (SApp (peer 20) (SIntLit 3)) (SApp (peer 30) x));
           second = member 30 "second" Nothing (\x -> SApp (peer 10) x);
           dispatch = Inference.groundRecursiveDispatchIn (\_ fragment -> fragment) Nothing };
+    let { cell = [DataDecl "Marker" ["a"] [ConstructorDecl "Marker" []]];
+          start = member 10 "start" Nothing (\x -> choose (SIntLit 1)
+            (SApp (peer 20) (SApp (SApp (SPrimitive PAddInt) x) (SIntLit 1))));
+          relay = member 20 "relay" Nothing (\x ->
+            SCase (SConstructor "Marker") [SAlternative (SConstructorPattern "Marker" [])
+              (SApp (peer 10) x)]) };
+    inferenceGroupCaseWithData dispatch "internal phantom argument in a closed recursive group"
+      True cell [] [start,relay];
     inferenceGroupCase dispatch "signed caller does not specialize an unsigned cycle" False []
       [first,second,left];
     prepared <- recursiveRight "recursive ground mixed preparation"
