@@ -220,6 +220,33 @@ static void private_thunks(void) {
     }
 }
 
+/* A compact thunk may return an application which itself triggers GC.
+ * Force the application with the original thunk still BUSY, then check
+ * sharing through aliases of both update cells. */
+static MlfValue *yield_application(MlfEnv *env, MlfValue *argument) {
+    require(argument == NULL, "compact thunk received an argument");
+    ++calls;
+    mlf_gc_collect();
+    MlfValue *answer;
+    memcpy(&answer, (const unsigned char *)env + 8, sizeof answer);
+    saved_alias = mlf_application(mlf_closure(identity, NULL), answer);
+    return saved_alias;
+}
+
+static void mixed_force_chain(void) {
+    calls = 0;
+    expected_calls = 2;
+    MlfValue *entry = mlf_thunk_new(yield_application, 1);
+    MlfValue *answer = mlf_constructor1(71, mlf_thunk(poison, NULL));
+    memcpy((unsigned char *)entry + 16, &answer, sizeof answer);
+    require(mlf_force(entry) == answer && calls == 2, "application result lost");
+    mlf_gc_collect();
+    require(mlf_peek(entry) == answer && mlf_peek(saved_alias) == answer,
+            "mixed force chain did not update both aliases");
+    require(mlf_force(entry) == answer && calls == 2, "compact thunk ran twice");
+    saved_alias = NULL;
+}
+
 static size_t *string_index_storage(MlfValue *entry) {
     size_t *indices;
     memcpy(&indices, base_of(entry) + 24, sizeof indices);
@@ -578,6 +605,7 @@ int main(int argc, char **argv) {
         }
         booleans();
         private_thunks();
+        mixed_force_chain();
         static_strings();
         inline_constructors();
         strings();
