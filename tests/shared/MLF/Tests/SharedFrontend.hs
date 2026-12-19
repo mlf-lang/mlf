@@ -2284,6 +2284,9 @@ module MLF.Tests.SharedFrontend where {
       [caller,left,callee];
     inferenceGroupCase dispatch "an unsigned caller cannot specialize its predecessor" False []
       [caller,left,openCallee];
+    let { openLoop = member 10 "loop" Nothing (\x ->
+            choose (SApp (peer 10) x) (SApp (peer 20) (SIntLit 0))) };
+    inferenceGroupCase dispatch "signed caller cannot specialize an open self edge" False [] [openLoop,left];
     inferenceGroupCase dispatch "signed caller does not specialize an unsigned cycle" False []
       [first,second,left];
     prepared <- recursiveRight "recursive ground mixed preparation"
@@ -2310,6 +2313,9 @@ module MLF.Tests.SharedFrontend where {
     groundRecursiveSourceCase "unsigned peers determine each other"
       (\route -> case route of { Inference.IndexedSpecialized -> True; _ -> False })
       "goSigned x = if eqInt x 0 then 7 else goForward x\ngoForward x = addInt (goSigned (subInt x 1)) 1";
+    groundRecursiveSourceCase "self recursion beside a signed caller"
+      (\route -> case route of { Inference.IndexedSpecialized -> True; _ -> False })
+      (sourceRows ++ "goForward x = if eqInt x 0 then goSigned x else goForward (subInt x 1)");
     groundRecursiveSourceCase "one unsigned forwarder selects mixed recursion" mixed (sourceRows ++ forwarder);
     groundRecursiveSourceCase "two signed peers select signed recursion" signed
       (sourceRows ++ ("goForward :: Int -> Int\n" ++ forwarder));

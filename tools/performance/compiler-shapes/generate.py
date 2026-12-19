@@ -1178,6 +1178,14 @@ build count base = if ltInt count 1 then End else
             next_step = f'step{i+1}' if i+1 < n else 'drive'
             declarations += f'step{i} count y = {next_step} count (addInt y {i+1});\n'
         expression = 'drive 2 x'
+    elif family == 'mixed_self_recursion':
+        declarations = ''.join(
+            f'drive{i} :: Int -> Int -> Int;\n'
+            f'drive{i} count y = if ltInt count 1 then y else step{i} count y;\n'
+            f'step{i} count y = if ltInt count 2 then drive{i} 0 (addInt y {i+1}) '
+            f'else step{i} (subInt count 1) (addInt y {i+1});\n' for i in range(n))
+        terms = [f'drive{i} 2 x' for i in range(n)]
+        expression = balanced(terms, lambda a,b: f'addInt ({a}) ({b})') if n else '0'
     elif family == 'inferred_self_recursion':
         declarations = ''.join(
             f'step{i} count y = if ltInt count 1 then y '
@@ -1772,8 +1780,8 @@ def expected(family, n, x):
         # Each odd depth terminates in second, contributing 2, 4, ..., 2*floor(n/2).
         pairs = n // 2
         return (n*x + pairs*(pairs+1) + 2**63) % 2**64 - 2**63
-    if family in ('inferred_self_recursion', 'mixed_closed_components'):
-        initial = n*x if family == 'inferred_self_recursion' else x
+    if family in ('inferred_self_recursion', 'mixed_self_recursion', 'mixed_closed_components'):
+        initial = x if family == 'mixed_closed_components' else n*x
         return (initial + n*(n+1) + 2**63) % 2**64 - 2**63
     if family == 'inferred_recursive_bindings':
         width = max(n, 1)
