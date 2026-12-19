@@ -1844,6 +1844,14 @@ module MLF.Tests.SharedFrontend where {
       (unsigned (SApp use (SApp (SConstructor "Cell") (SIntLit 7))));
     viaHigher "unsolved higher-kinded parameter retains principal type" False box (parameter higher)
       (unsigned (SLam "x" Nothing (SApp use (SVar "x"))));
+    let { cell = XCon "Cell" [xa];
+      result = XForall c XBot (XArrow xc xa);
+      selector = XForall a XBot (XForall b result (XArrow cell (XArrow recursiveInt xb)));
+      project = SApp (SApp use (SApp (SConstructor "Cell") (SIntLit 8))) (SIntLit 0) };
+    viaHigher "selector result depends on an earlier parameter" True box (parameter selector)
+      (unsigned (SApp project (SBoolLit True)));
+    check "result variable in a selector argument prevents elimination"
+      (isNothing (Inference.groundBoundArrow b result (XArrow (XCon "Cell" [xb]) xb)));
     groundGroupCase "ground imported identity" True (parameter identity)
       (row arrow (SLam "x" Nothing (SApp use (SVar "x"))));
     groundGroupCase "ground independent Bool and Int instantiations" True (parameter identity)
