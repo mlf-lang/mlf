@@ -21,6 +21,7 @@ import qualified MLF.Host.Base as H
 import qualified MLF.Primitive as P
 import qualified Package.Build as Build
 import qualified Package.Json as Json
+import qualified Package.NativeArtifact as Native
 
 need :: String -> Bool -> IO ()
 need label condition = unless condition (fail label)
@@ -69,6 +70,7 @@ run = bracket temporary cleanup $ \path -> do
   columnChecks
   deepPlanChecks
   jsonChecks
+  slotChecks
   graphChecks (path ++ ".graph")
   planPreludeChecks (path ++ ".plan")
   where
@@ -207,6 +209,15 @@ deepPlanChecks = do
     T.Left message -> need "deep scheduling changed depth diagnostic"
       (H.unpack message == "binary graph depth limit exceeded")
     T.Right _ -> fail "deep scheduling bypassed codec depth limit"
+
+slotChecks :: IO ()
+slotChecks = do
+  let row n k = Json.Object [("slot", Json.num n), ("key", Json.String k), ("type", Json.String "Int")]
+      valid rows = Native.validSlots (Json.Array rows)
+  need "empty native slot inventory rejected" (valid [])
+  need "sorted native slots rejected" (valid [row 0 "a", row 1 "aa", row 2 "b"])
+  forM_ [[row 0 ""], [row 1 "a"], [row 0 "a", row 1 "a"], [row 0 "b", row 1 "a"]] $ \rows ->
+    need "invalid native slots admitted" (not (valid rows))
 
 jsonChecks :: IO ()
 jsonChecks = do

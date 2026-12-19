@@ -197,28 +197,28 @@ nonempty value = case value of J.String text -> stringLength text > 0; _ -> Fals
 natural :: J.Json -> Bool
 natural value = case value of
   J.Number text ->
-    stringLength text
-      > 0
-      && S.all
-        ( \i ->
-            let c = stringCodeAt text i
-             in c >= 48 && c <= 57
-        )
-        (S.range 0 (stringLength text - 1))
+    let len = stringLength text
+     in len > 0 && allDigits text 0 len
   _ -> False
 
+-- Canonical slot keys are nonempty and strictly ascending. Each adjacent
+-- pair therefore certifies both ordering and uniqueness, including imports.
 validSlots :: J.Json -> Bool
 validSlots value = case value of
   J.Array slots ->
-    let valid =
-          S.mapIndexed
-            ( \index row -> case row of
-                J.Object _ -> J.equal (J.get "slot" row) (J.num index) && nonempty (J.get "key" row) && nonempty (J.get "type" row)
-                _ -> False
-            )
-            slots
-        keys = S.map (J.getText "key" "") slots
-     in S.and valid && S.eqList eqString keys (Set.toList (Set.fromList compareString keys))
+    let walk previous index rows = case rows of
+          [] -> True
+          row : rest -> case row of
+            J.Object _ ->
+              J.equal (J.get "slot" row) (J.num index)
+                && (case J.get "key" row of
+                      J.String key ->
+                        compareString previous key < 0
+                          && nonempty (J.get "type" row)
+                          && walk key (index + 1) rest
+                      _ -> False)
+            _ -> False
+     in walk "" 0 slots
   _ -> False
 
 validTags :: J.Json -> Bool
@@ -230,7 +230,7 @@ validTags value = case value of
         unique keys = Set.size (Set.fromList compareString keys) == S.length rows
      in S.all valid rows
           && unique (S.map (J.getText "name" "") rows)
-          && unique (S.map (\row -> J.render (J.get "tag" row)) rows)
+          && unique (S.map (\row -> case J.get "tag" row of J.Number text -> text; _ -> "") rows)
   _ -> False
 
 allDigits :: String -> Int -> Int -> Bool
