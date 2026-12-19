@@ -2620,7 +2620,15 @@ data LoadedInterfaces
       (Map String (CrateInterface, String))
       [(String, CrateInterface)]
 
-loadGraphReading profile reader trail done paths =
+loadGraphReading profile reader =
+  loadGraphReadingContracts
+    profile
+    (\path -> do loaded <- reader path; ioReturn (mapEither dependencyContract loaded))
+
+-- A reader may retain the lazy dependencyContract of its admitted immutable
+-- interface across graph loads. Never retain a successful edge validation:
+-- every graph rechecks dependency versions, visibility, cycles and paths.
+loadGraphReadingContracts profile reader trail done paths =
   Host.phaseIO
     profile
     "validate_ms"
@@ -2647,7 +2655,7 @@ loadGraphReading profile reader trail done paths =
                           read <- reader path
                           case read of
                             Left e -> ioReturn (Left e)
-                            Right iface ->
+                            Right contract@(iface, _) ->
                               if M.member compareString (crateId iface) interfaces
                                 then
                                   ioReturn (Left ("duplicate crate identity from different metadata paths: " ++ crateId iface))
@@ -2666,7 +2674,7 @@ loadGraphReading profile reader trail done paths =
                                         Right
                                           ( LoadedInterfaces
                                               (Set.insert compareString path completed)
-                                              (M.insert compareString (crateId iface) (dependencyContract iface) dependencies)
+                                              (M.insert compareString (crateId iface) contract dependencies)
                                               ((path, iface) : rows)
                                           )
                                     ) of

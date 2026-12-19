@@ -35,7 +35,7 @@ data ScheduleCache
   = ScheduleCache
       (Map String String)
       (Map String J.Json)
-      (Map String Artifact.CrateInterface)
+      (Map String (Artifact.CrateInterface, String))
       (Map String Bool)
       (Map String (String, String))
       (Map String CachedNative)
@@ -541,23 +541,29 @@ cachedReadJson b path =
                   ioReturn value
 
 cachedReadInterface :: Builder -> String -> IO (Either String Artifact.CrateInterface)
-cachedReadInterface b path =
+cachedReadInterface b path = do
+  result <- cachedReadContract b path
+  ioReturn (S.mapEither S.fst result)
+
+-- The projection belongs to the same cache entry as its decoded interface.
+-- Prefix eviction and schedule boundaries therefore invalidate both together.
+cachedReadContract b path =
   case cacheSlot b of
-    Nothing -> Artifact.readInterface path
+    Nothing -> readContract path
     Just slot ->
       do
         active <- stToIO (readSTArray slot 0)
         case active of
-          Nothing -> Artifact.readInterface path
+          Nothing -> readContract path
           Just (ScheduleCache digests jsons ifaces closures sources natives) ->
             case Map.lookup compareString path ifaces of
-              Just iface -> ioReturn (Right iface)
+              Just contract -> ioReturn (Right contract)
               Nothing ->
                 do
-                  decoded <- Artifact.readInterface path
+                  decoded <- readContract path
                   case decoded of
                     Left message -> ioReturn (Left message)
-                    Right iface ->
+                    Right contract ->
                       do
                         stToIO
                           ( writeSTArray
@@ -567,18 +573,22 @@ cachedReadInterface b path =
                                   ( ScheduleCache
                                       digests
                                       jsons
-                                      (Map.insert compareString path iface ifaces)
+                                      (Map.insert compareString path contract ifaces)
                                       closures
                                       sources
                                       natives
                                   )
                               )
                           )
-                        ioReturn (Right iface)
+                        ioReturn (Right contract)
+
+readContract path = do
+  loaded <- Artifact.readInterface path
+  ioReturn (S.mapEither Artifact.dependencyContract loaded)
 
 cachedLoadInterfaces :: Builder -> [String] -> IO (Either String [(String, Artifact.CrateInterface)])
 cachedLoadInterfaces b paths =
-  Artifact.loadGraphReading Nothing (cachedReadInterface b) [] [] paths
+  Artifact.loadGraphReadingContracts Nothing (cachedReadContract b) [] [] paths
 
 cachedSourceMeta :: Builder -> String -> IO (String, String)
 cachedSourceMeta b path =

@@ -19,6 +19,8 @@ import qualified Bootstrap.Types as T
 import qualified MLF.BuiltinPreludeData as Builtin
 import qualified MLF.Host.Base as H
 import qualified MLF.Primitive as P
+import qualified Package.Build as Build
+import qualified Package.Json as Json
 
 need :: String -> Bool -> IO ()
 need label condition = unless condition (fail label)
@@ -245,6 +247,24 @@ graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scrat
         T.Right rows -> Right (map (H.unpack . Artifact.crateId) rows)
       changed = Artifact.CrateInterface "leaf" [dep "seed" seed] ["Leaf"]
         [("Leaf", [])] [("Leaf", [])] [] [] [] [] [] "" "object" [] Modules.emptyFrontendMetadata
+  let plain = Build.Builder (error "unused package graph") Json.empty (H.literal dir) Json.empty Json.empty
+  worker <- Build.isolateBuffered plain (H.literal dir)
+  let cached = do
+        result <- Build.cachedLoadInterfaces worker [file "root"]
+        pure $ case result of
+          T.Left message -> Left (H.unpack message)
+          T.Right rows -> Right (map fst rows)
+  initial <- cached
+  need "schedule cache changed graph order" (initial == order)
+  save "leaf" changed
+  Build.evictCachePrefix worker (file "leaf")
+  stale <- cached
+  need "schedule cache retained an evicted dependency fingerprint"
+    (stale == Left "stale crate dependency interface: left requires a different leaf; recompile left")
+  save "leaf" leaf
+  Build.evictCachePrefix worker (file "leaf")
+  restored <- cached
+  need "schedule cache retained a rejected edge" (restored == order)
   need "sibling leaked into the selected dependency closure"
     (names (resolve left) == Right ["seed", "leaf"])
   need "reusing supplied interfaces changed diamond postorder"
