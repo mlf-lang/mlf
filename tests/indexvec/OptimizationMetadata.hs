@@ -187,6 +187,16 @@ denseTableChecks = do
   rejected (Wire.Tables [Wire.Symbol "a" 1] [Wire.EText 0, Wire.EText 0] [0,1] 1 2 2 0)
   rejected (Wire.Tables [] (scalars ++ [pentad, pentad]) [0,1,2,3] 0 4 4 10)
   rejected (Wire.Tables [] (scalars ++ [Wire.ENode 8 [1], pentad, pentad]) [0,1,2,3,4] 0 5 5 11)
+  -- All three distinct integers have the same low directory bits even
+  -- after folding the upper word. The first owns the slot, the others
+  -- collide with it. Reject repetitions from either storage path.
+  let collisions = map Wire.EInt [0,34359738368,68719476736]
+      distinct = Wire.Tables [] collisions [0,1,2] 0 3 3 0
+  shape <- expect (Wire.layout Wire.defaultLimits distinct)
+  ordinary <- Wire.encodeTables 7 shape distinct >>= expect
+  _ <- Wire.decodeGraph Wire.defaultLimits 7 ordinary >>= expect
+  forM_ collisions $ \repeated ->
+    rejected (Wire.Tables [] (collisions ++ [repeated]) [0,1,2,3] 0 4 4 0)
   -- The shortest possible array catches speculative reads past the last
   -- referenced byte. Cross-check all shifts against the incremental reader.
   forM_ [16..25] $ \width -> forM_ [0..7] $ \offset -> do
