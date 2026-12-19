@@ -2763,8 +2763,13 @@ static NOINLINE void test28_abi_v10_packed_ctor_16b_compact_busy_and_guards(void
 #endif
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
+    if (argc == 2 && strcmp(argv[1], "tenure") == 0) {
+        mlf_register_roots(&g_roots[0], &g_roots[32]);
+        test12_block_tenured();
+        return 0;
+    }
     const char *leak_env = getenv("MLF_OLDGEN_LEAK_TEST");
 #if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
     if (!leak_env || leak_env[0] != '1') {

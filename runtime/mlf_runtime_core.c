@@ -1000,12 +1000,19 @@ static void nursery_init(void) {
     }
     nursery_blocks_per_page = nursery_os_page_size / nursery_block_size;
 
+    /* Recheck pins at every collection by default. A permanently tenured
+     * block keeps every object reachable from it alive after its stack
+     * references disappear. An explicit age opts into the historical
+     * 1 MiB cap unless an explicit maximum overrides it below. */
+    size_t tenure_max_mb = 0u;
     const char *tenure_age_env = getenv("MLF_NURSERY_TENURE_AGE");
     if (tenure_age_env && tenure_age_env[0]) {
         long parsed = strtol(tenure_age_env, NULL, 10);
-        if (parsed >= 1 && parsed <= 1000) nursery_tenure_streak = (unsigned)parsed;
+        if (parsed >= 1 && parsed <= 1000) {
+            nursery_tenure_streak = (unsigned)parsed;
+            tenure_max_mb = 1u;
+        }
     }
-    size_t tenure_max_mb = 1u;
     const char *tenure_mb_env = getenv("MLF_NURSERY_TENURE_MAX_MB");
     if (tenure_mb_env && tenure_mb_env[0]) {
         long parsed = strtol(tenure_mb_env, NULL, 10);

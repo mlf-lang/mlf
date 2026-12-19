@@ -586,6 +586,26 @@ def run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
     checks = 0
     expected_out = "runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed\n"
     compact_bin = link_test(clang, "tests/native/runtime_nursery.c", "compact", runtime_objs["compact"], out_dir, dep_cflags, dep_libs)
+    # Hold a thunk and constructor across 18 collections, then force the
+    # thunk and verify both values after dropping the stack references.
+    for age, cap, expect_tenure in (
+        (None, None, False),
+        (None, "1", True),
+        ("2", None, True),
+        ("2", "0", False),
+    ):
+        env = sanitize_env("verify", overrides={
+            "MLF_NURSERY": "1", "MLF_NURSERY_DISABLE": None,
+            "MLF_NURSERY_MB": "1", "MLF_GC_STATS": "1",
+            "MLF_NURSERY_TENURE_AGE": age, "MLF_NURSERY_TENURE_MAX_MB": cap,
+        }, strip_gc=True)
+        result = subprocess.run([str(compact_bin), "tenure"], capture_output=True,
+                                text=True, env=env, timeout=120)
+        blocks = re.search(r"\btenured_blocks=(\d+)\b", result.stderr)
+        if result.returncode or not blocks or (int(blocks[1]) > 0) != expect_tenure:
+            raise AssertionError(f"nursery tenure age={age} cap={cap} failed: {result.stderr!r}")
+        checks += 1
+
     for overrides in (
         {"MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "1", "MLF_GC_VERIFY": "2"},
         {"MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "2", "MLF_GC_VERIFY": "2"},
