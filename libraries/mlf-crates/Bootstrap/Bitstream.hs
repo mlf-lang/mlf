@@ -4492,29 +4492,47 @@ canonicalDense nodes roots =
 -- constructor is necessarily fresh, so the dense slot itself is its index.
 -- Later occurrences must check that slot *and* the ordinary full-key index.
 -- Symbol IDs below nextSymbol have already appeared exactly once, in order.
+-- Keep the first node ID per hash in a bounded directory. Slots never
+-- change owners. Distinct entries sharing a slot use the ordinary full
+-- key index, including its balanced collision buckets. A hit always
+-- checks the complete node in the already initialized dense prefix.
 internDecodedEntry ::
   V.FixedBuilder IOWorld DecodeId DenseInput ->
+  IntArray ->
+  Int ->
   Int ->
   Int ->
   Entry ->
   NodeIndex ->
   IO (Either Int NodeIndex)
-internDecodedEntry builder index nextSymbol entry keys = case entry of
+internDecodedEntry builder directory mask index nextSymbol entry keys = case entry of
   EText symbol -> ioReturn (if symbol < nextSymbol then Left symbol else Right keys)
   _ ->
     let child = newestChild entry
         ordinal = child + 1
-        ordinary = internNodeInsert entry index keys
+        ordinary = do
+          let hash = entryHash entry
+              slot = andInt (xorInt hash (unsignedShiftRInt hash 32)) mask
+          old <- readIntArray directory slot
+          if old < 0
+            then do
+              writeIntArray directory slot index
+              ioReturn (Right keys)
+            else do
+              prior <- stToIO (V.fixedGet builder (V.fromInt old))
+              ioReturn (if compareEntry (denseInputEntry prior) entry == 0 then Left old else internNodeInsert entry index keys)
      in if child < 0
-          then ioReturn ordinary
+          then ordinary
           else
             if ordinal == index
               then ioReturn (Right keys)
               else do
                 prior <- stToIO (V.fixedGet builder (V.fromInt ordinal))
-                ioReturn (if compareEntry (denseInputEntry prior) entry == 0 then Left ordinal else ordinary)
+                if compareEntry (denseInputEntry prior) entry == 0 then ioReturn (Left ordinal) else ordinary
 
 getDenseNodesIO ::
+  IntArray ->
+  Int ->
   Limits ->
   [Symbol] ->
   V.FixedBuilder IOWorld DecodeId DenseInput ->
@@ -4531,7 +4549,7 @@ getDenseNodesIO ::
   Int ->
   NodeIndex ->
   IO (Either String ((), Int))
-getDenseNodesIO limits symbols builder posRef bytes position end symbolCount count nodeWidth symbolWidth index nextSymbol remainingEdges keys =
+getDenseNodesIO directory mask limits symbols builder posRef bytes position end symbolCount count nodeWidth symbolWidth index nextSymbol remainingEdges keys =
   if index == count
     then
       if remainingEdges /= 0
@@ -4545,7 +4563,7 @@ getDenseNodesIO limits symbols builder posRef bytes position end symbolCount cou
       case entryResult of
         Left message -> ioReturn (Left message)
         Right entry -> do
-          interned <- internDecodedEntry builder index nextSymbol entry keys
+          interned <- internDecodedEntry builder directory mask index nextSymbol entry keys
           case interned of
             Left _ -> ioReturn (Left "duplicate binary structural node")
             Right nextKeys -> do
@@ -4568,6 +4586,8 @@ getDenseNodesIO limits symbols builder posRef bytes position end symbolCount cou
                                           ( seq
                                               nextPos
                                               ( getDenseNodesIO
+                                                  directory
+                                                  mask
                                                   limits
                                                   pending
                                                   builder
@@ -4640,6 +4660,12 @@ decodeDenseNodesAndRoots :: Limits -> Int -> ByteArray -> Layout -> [Symbol] -> 
 decodeDenseNodesAndRoots limits aggregate bytes geometry symbols = case geometry of
   Layout _ symbolCount _ nodeCount nodeOffset nodeLength edges rootCount rootOffset rootLength nodeWidth symbolWidth -> do
     posRef <- newIntArray 1 0
+    -- At most one MiB of temporary IDs. Only a fresh, fully decoded
+    -- node can populate a slot, and the directory dies before return.
+    let capacity n = if n >= nodeCount || n >= 131072 then n else capacity (n + n)
+        size = capacity 1
+        mask = size - 1
+    directory <- newIntArray size (0 - 1)
     builder <- stToIO (V.fixedFilled nodeCount (panic "uninitialized binary graph node"))
     result <-
       runSectionIO
@@ -4647,7 +4673,7 @@ decodeDenseNodesAndRoots limits aggregate bytes geometry symbols = case geometry
         nodeOffset
         nodeLength
         ( \start end ->
-            getDenseNodesIO limits symbols builder posRef bytes start end symbolCount nodeCount nodeWidth symbolWidth 0 0 edges emptyNodeIndex
+            getDenseNodesIO directory mask limits symbols builder posRef bytes start end symbolCount nodeCount nodeWidth symbolWidth 0 0 edges emptyNodeIndex
         )
     case result of
       Left message -> ioReturn (Left message)
