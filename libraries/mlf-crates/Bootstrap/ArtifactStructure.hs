@@ -2145,7 +2145,9 @@ expectInt value = case value of
   _ -> malformed "typed Int result"
 
 fromGraphInt :: W.Graph -> Int -> Either String Int
-fromGraphInt graph index = S.bindEither (decodeGraphValue ShapeInt graph index) expectInt
+fromGraphInt graph index = case W.lookupGraphNode graph index of
+  Right (W.GInt value) -> Right value
+  _ -> S.bindEither (decodeGraphValue ShapeInt graph index) expectInt
 
 expectText :: Decoded -> Either String String
 expectText value = case value of
@@ -2153,7 +2155,9 @@ expectText value = case value of
   _ -> malformed "typed Text result"
 
 fromGraphText :: W.Graph -> Int -> Either String String
-fromGraphText graph index = S.bindEither (decodeGraphValue ShapeText graph index) expectText
+fromGraphText graph index = case W.lookupGraphNode graph index of
+  Right (W.GText value) -> Right value
+  _ -> S.bindEither (decodeGraphValue ShapeText graph index) expectText
 
 expectDouble :: Decoded -> Either String Double
 expectDouble value = case value of
@@ -2225,7 +2229,12 @@ expectXName value = case value of
   _ -> malformed "typed XName result"
 
 fromGraphXName :: W.Graph -> Int -> Either String XName
-fromGraphXName graph index = S.bindEither (decodeGraphValue ShapeXName graph index) expectXName
+fromGraphXName graph index = case W.lookupGraphNode graph index of
+  Right (W.GNode 31 [identity, hint]) -> do
+    number <- fromGraphInt graph identity
+    text <- fromGraphText graph hint
+    Right (XName number text)
+  _ -> S.bindEither (decodeGraphValue ShapeXName graph index) expectXName
 
 expectXType :: Decoded -> Either String XType
 expectXType value = case value of

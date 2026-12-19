@@ -1379,8 +1379,7 @@ decodeTrustedIdsFrom acquire expected references stage name env expectedParamete
                           (sortBy compareString (map snd expectedMembers))
                       )
                       "open fragment member inventory mismatch"
-                    usedValues <- decodedList Structure.ShapeXName graph uses
-                    used <- traverseEither Structure.expectXName usedValues
+                    used <- nameList graph uses
                     validateBinders typed owned used
                     -- This raw record has the same SHA and dependency checks as
                     -- other query payloads. Derive its logical stamp lazily from
@@ -1412,6 +1411,35 @@ validateBinders parameters owned used =
 decodedList shape graph index = do
   decoded <- Structure.decodeGraphValue (Structure.ShapeList shape) graph index
   Structure.expectList (\value -> Right value) decoded
+
+-- A flat list of scalar texts or two-field names has at most three
+-- typed visits per item, even without sharing. Read each directly from
+-- the admitted graph. Keep the general decoder for unusual widths and
+-- malformed lists so its budget checks and failure order stay authoritative.
+flatList graph index readItem ordinary =
+  let limits = W.defaultLimits
+      cap = min (W.maxEdges limits) ((W.maxExpandedWork limits - 1) / 3)
+      collect remaining fields reversed = case fields of
+        [] -> Right (reverse reversed)
+        field : rest ->
+          if remaining <= 0
+            then ordinary
+            else case readItem graph field of
+              Left _ -> ordinary
+              Right value ->
+                let next = remaining - 1
+                 in seq next (collect next rest (value : reversed))
+   in case W.lookupGraphNode graph index of
+        Right (W.GNode 1 fields) -> collect cap fields []
+        _ -> ordinary
+
+nameList graph index =
+  flatList graph index Structure.fromGraphXName
+    (bindEither (decodedList Structure.ShapeXName graph index) (traverseEither Structure.expectXName))
+
+textList graph index =
+  flatList graph index Structure.fromGraphText
+    (bindEither (decodedList Structure.ShapeText graph index) (traverseEither Structure.expectText))
 
 textAt graph index = do
   value <- W.lookupGraphNode graph index
@@ -1886,8 +1914,7 @@ prepareFinals8 graph types declarations contexts seen entries =
             ensure
               (not (S.member compareString name visited))
               "duplicate open crate fragment"
-            rawData <- decodedList Structure.ShapeText graph ds
-            names <- traverseEither Structure.expectText rawData
+            names <- textList graph ds
             let identity = Separate.pack names
             admitted <- case M.lookup compareString identity current of
               Just current -> Right current
@@ -1904,8 +1931,7 @@ prepareFinals8 graph types declarations contexts seen entries =
                 Right (env, encoded)
             params <- finalBindings graph types ps
             owned <- finalBindings graph types bs
-            usedValues <- decodedList Structure.ShapeXName graph uses
-            used <- traverseEither Structure.expectXName usedValues
+            used <- nameList graph uses
             validateBinders params owned used
             Right (identity, PackageFinalFields8 name savedStamp admitted params t owned used)
           _ -> Left "invalid final open crate fragment"
@@ -2137,8 +2163,7 @@ ascending names = case names of
 
 finalBindings :: W.Graph -> (Map String (V.Index Declaration), V.IndexVec Declaration XType) -> Int -> Either String [(XName, XType)]
 finalBindings graph (slots, types) index = do
-  raw <- decodedList Structure.ShapeXName graph index
-  names <- traverseEither Structure.expectXName raw
+  names <- nameList graph index
   aligned <-
     traverseEither
       ( \name -> case M.lookup compareString (X.nameHint name) slots of
