@@ -4154,6 +4154,12 @@ fragmentFingerprintChecks = do
       occurrence i hint = T.XVarTerm (T.XName i hint)
       inputs = [(T.XName 1 "param",ty),(T.XName 2 "param",ty)]
       spelling (T.XName i hint) = (i,H.unpack hint)
+  let wide = [(T.XName i "param",ty) | i <- [0..2047]]
+      repeated = (T.XName 0 "changed hint", T.XVar (T.XTyVar 9999))
+  case Open.check env (wide ++ [repeated]) (occurrence 3000 "unknown") of
+    T.Left why -> check "duplicate parameter identity precedes bad types and unbound reads"
+      "duplicate open-fragment parameter" (H.unpack why)
+    T.Right _ -> fail "accepted a duplicate parameter with a new spelling"
   inputsUsed <- right (Open.check env inputs (decl (add (occurrence 2 "first")
     (add (occurrence 1 "second") (occurrence 2 "again")))))
   check "checked fragment uses retain first occurrence order, identities and display hints"
