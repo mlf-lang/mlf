@@ -1028,6 +1028,13 @@ checkedSpineChecks = do
 
 intMapProjectionChecks :: IO ()
 intMapProjectionChecks = do
+  let lazyEnv = IM.singleton 1 (error "copy forced the replacement")
+      (_, trackedSeed, _) = O.copyIntTracked True IS.empty lazyEnv 42 IM.empty (var 1)
+      (_, plainSeed) = O.runFresh (O.copyInt lazyEnv (var 1)) 42
+      (freeCopy, _, _) = O.copyIntTracked False IS.empty lazyEnv 42 IM.empty (var 2)
+  check "plain copy preserves a lazy substitution payload" 42 plainSeed
+  check "tracked copy preserves a lazy substitution payload" 42 trackedSeed
+  check "unbound variables retain their original name" True (O.sameStableInput (var 2) freeCopy)
   let arities = M.fromList H.v_compareString [("Wrap", T.Just 1), ("Pair", T.Just 2)]
       box x = appE (IR.CCon "Wrap") x
       pair x y = appE (appE (IR.CCon "Pair") x) y

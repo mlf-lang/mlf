@@ -311,7 +311,12 @@ copy env expression = copyInt (nameMapToIntMap env) expression
 copyInt :: IntMap CoreExpr -> CoreExpr -> Fresh CoreExpr
 copyInt env expression =
   case expression of
-    CVar n -> freshPure (IM.findWithDefault expression (nameId n) env)
+    -- Look up the old identity during the copy. A deferred lookup at every
+    -- variable retains each historical scope until a later pass forces the
+    -- copied term. The replacement itself can still be lazy.
+    CVar n -> case IM.lookup (nameId n) env of
+      Nothing -> freshPure expression
+      Just replacement -> freshPure replacement
     CLam n rep b ->
       do
         renamed <- freshName
@@ -461,7 +466,9 @@ copyIntTracked trackAll tracked env seed origins expression =
                 nextEnv = IM.insert (nameId old) (CVar renamed) baseEnv
              in seq s1 (seq o1 (allocJoinParams nextEnv s1 o1 ((rep, renamed) : rev) rest))
    in case expression of
-        CVar n -> (IM.findWithDefault expression (nameId n) env, seed, origins)
+        CVar n -> case IM.lookup (nameId n) env of
+          Nothing -> (expression, seed, origins)
+          Just replacement -> (replacement, seed, origins)
         CLam n rep b ->
           let renamed = XName seed "native"
               seed1 = L.advanceIdentity seed 1
