@@ -2933,28 +2933,6 @@ getUtf8At remaining chars =
           let ch = charFromCode code
           seq ch (getUtf8At (remaining - width) (ch : chars))
 
--- Flat Direct-IO strict UTF-8 decoder: verifies ASCII in a zero-allocation
--- scan and materializes in bounded 4096-byte backward chunks (zero reverse,
--- zero Read/Cursor/Either per byte, zero Old-Gen [Char] promotion).
-isAllAsciiIO :: ByteArray -> Int -> Int -> IO Bool
-isAllAsciiIO bytes index stop =
-  if index == stop
-    then ioReturn True
-    else do
-      code <- readByteArray bytes index
-      if code < 128
-        then let next = index + 1 in seq next (isAllAsciiIO bytes next stop)
-        else ioReturn False
-
-asciiChunkBackIO :: ByteArray -> Int -> Int -> [Char] -> IO String
-asciiChunkBackIO bytes lo hi acc =
-  if hi < lo
-    then ioReturn (textFromChars acc)
-    else do
-      code <- readByteArray bytes hi
-      let ch = charFromCode code; nextHi = hi - 1; nextAcc = ch : acc
-      seq ch (seq nextHi (seq nextAcc (asciiChunkBackIO bytes lo nextHi nextAcc)))
-
 readUtf8ContIO :: ByteArray -> Int -> Int -> Int -> IO Int
 readUtf8ContIO bytes index remaining code =
   if remaining == 0
@@ -2967,42 +2945,51 @@ readUtf8ContIO bytes index remaining code =
            in seq nextCode (seq nextIdx (seq nextRem (readUtf8ContIO bytes nextIdx nextRem nextCode)))
         else ioReturn (0 - 1)
 
-readUtf8SlowIO :: ByteArray -> Int -> Int -> [Char] -> Int -> [String] -> IO (Either String String)
-readUtf8SlowIO bytes index stop chars count chunks =
-  if index == stop
-    then
-      let tailText = textFromChars (reverse chars)
-       in case chunks of
-            [] -> ioReturn (Right tailText)
-            _ -> ioReturn (Right (concatStringList (reverse (tailText : chunks))))
-    else
-      if count >= 4096
+-- Decode at most one chunk of complete Unicode scalars in source order.
+-- Return the byte cursor, since the next boundary may have moved.
+readUtf8ChunkIO :: ByteArray -> Int -> Int -> [Char] -> Int -> IO (Either String (Int, [Char]))
+readUtf8ChunkIO bytes index stop chars count =
+  if index == stop || count >= 4096
+    then ioReturn (Right (index, reverse chars))
+    else do
+      first <- readByteArray bytes index
+      if first < 128
         then
-          let chunk = textFromChars (reverse chars); nextChunks = chunk : chunks
-           in seq chunk (seq nextChunks (readUtf8SlowIO bytes index stop [] 0 nextChunks))
-        else do
-          first <- readByteArray bytes index
-          if first < 128
-            then
-              let nextIdx = index + 1; nextChars = charFromCode first : chars; nextCnt = count + 1
-               in seq nextIdx (seq nextChars (seq nextCnt (readUtf8SlowIO bytes nextIdx stop nextChars nextCnt chunks)))
-            else
-              let width = utf8Width first; remaining = stop - index
-               in if not (width > 0)
-                    then ioReturn (Left "invalid binary UTF-8 leading byte")
-                    else
-                      if not (remaining >= width)
-                        then ioReturn (Left "truncated binary UTF-8 scalar")
-                        else do
-                          code <- readUtf8ContIO bytes (index + 1) (width - 1) (utf8Lead first width)
-                          if code < 0
-                            then ioReturn (Left "invalid binary UTF-8 continuation")
+          let nextIdx = index + 1; nextChars = charFromCode first : chars; nextCnt = count + 1
+           in seq nextIdx (seq nextChars (seq nextCnt (readUtf8ChunkIO bytes nextIdx stop nextChars nextCnt)))
+        else
+          let width = utf8Width first; remaining = stop - index
+           in if not (width > 0)
+                then ioReturn (Left "invalid binary UTF-8 leading byte")
+                else
+                  if not (remaining >= width)
+                    then ioReturn (Left "truncated binary UTF-8 scalar")
+                    else do
+                      code <- readUtf8ContIO bytes (index + 1) (width - 1) (utf8Lead first width)
+                      if code < 0
+                        then ioReturn (Left "invalid binary UTF-8 continuation")
+                        else
+                          if not (canonicalScalar width code)
+                            then ioReturn (Left "noncanonical binary UTF-8 scalar")
                             else
-                              if not (canonicalScalar width code)
-                                then ioReturn (Left "noncanonical binary UTF-8 scalar")
-                                else
-                                  let nextIdx = index + width; nextChars = charFromCode code : chars; nextCnt = count + 1
-                                   in seq nextIdx (seq nextChars (seq nextCnt (readUtf8SlowIO bytes nextIdx stop nextChars nextCnt chunks)))
+                              let nextIdx = index + width; nextChars = charFromCode code : chars; nextCnt = count + 1
+                               in seq nextIdx (seq nextChars (seq nextCnt (readUtf8ChunkIO bytes nextIdx stop nextChars nextCnt)))
+
+-- Read each ASCII byte once. A bounded backward pass builds the character
+-- list in order. Any non-ASCII byte restarts the strict decoder at the
+-- beginning of this chunk, preserving first-error order even if a scalar
+-- straddles the boundary. Resume the fast path after each Unicode chunk.
+asciiChunkBackIO :: ByteArray -> Int -> Int -> [Char] -> IO (Maybe String)
+asciiChunkBackIO bytes lo hi chars =
+  if hi < lo
+    then ioReturn (Just (textFromChars chars))
+    else do
+      code <- readByteArray bytes hi
+      if code >= 128
+        then ioReturn Nothing
+        else
+          let ch = charFromCode code; previous = hi - 1; acc = ch : chars
+           in seq ch (seq previous (seq acc (asciiChunkBackIO bytes lo previous acc)))
 
 asciiChunksStrictIO :: ByteArray -> Int -> Int -> [String] -> IO (Either String String)
 asciiChunksStrictIO bytes pos stop chunks =
@@ -3011,19 +2998,20 @@ asciiChunksStrictIO bytes pos stop chunks =
       [] -> ioReturn (Right "")
       [single] -> ioReturn (Right single)
       _ -> ioReturn (Right (concatStringList (reverse chunks)))
-    else
-      let chunkEnd = min stop (pos + 4096)
-       in seq
-            chunkEnd
-            ( do
-                ascii <- isAllAsciiIO bytes pos chunkEnd
-                if ascii
-                  then do
-                    chunk <- asciiChunkBackIO bytes pos (chunkEnd - 1) []
-                    let nextChunks = chunk : chunks
-                    seq chunk (seq nextChunks (asciiChunksStrictIO bytes chunkEnd stop nextChunks))
-                  else readUtf8SlowIO bytes pos stop [] 0 chunks
-            )
+    else do
+      let end = min stop (pos + 4096)
+      ascii <- asciiChunkBackIO bytes pos (end - 1) []
+      case ascii of
+        Just chunk ->
+          let pending = chunk : chunks
+           in seq chunk (seq pending (asciiChunksStrictIO bytes end stop pending))
+        Nothing -> do
+          result <- readUtf8ChunkIO bytes pos stop [] 0
+          case result of
+            Left message -> ioReturn (Left message)
+            Right (next, completed) ->
+              let chunk = textFromChars completed; pending = chunk : chunks
+               in seq chunk (seq pending (asciiChunksStrictIO bytes next stop pending))
 
 readUtf8StrictIO :: ByteArray -> Int -> Int -> IO (Either String String)
 readUtf8StrictIO bytes start stop =
