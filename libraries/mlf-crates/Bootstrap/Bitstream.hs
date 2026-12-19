@@ -1357,34 +1357,55 @@ planColumn limits depth values rest stack (PlanState symbols nodes work) = case 
   Nodes (NodeIndex ints _ _ short _) _ _ _ _ _ ->
     let room = maxDepth limits - depth
         budget = maxExpandedWork limits
-        walk pending acc used =
-          let current = PlanState symbols nodes used
-           in case pending of
-                [] -> PlanMore rest acc current
-                value : more ->
-                  let ordinary = planOne limits depth value (EncodeValues depth more : rest) acc current
-                      reuse index cost =
-                        if index < 0
-                          then ordinary
-                          else
-                            let next = used + cost
-                             in seq next (walk more (index : acc) next)
-                      tagId tag ids cost = case shortNodeKey tag ids of
-                        Nothing -> ordinary
-                        Just key -> reuse (keyLookupInt key short) cost
-                   in if room < 1 || used > budget - 2
-                        then ordinary
-                        else case value of
-                          VInt n -> reuse (keyLookupInt n ints) 1
-                          VNode tag children ->
-                            if tag < 0 || tag >= 65536
+        -- Delay both directories until a run has already paid for its
+        -- slots. A miss hands control back to the ordinary scheduler,
+        -- so both indexes stay immutable for the lifetime of these IDs.
+        small = range 0 1023
+        intIds = V.fromList (map (\n -> keyLookupInt n ints) small)
+        intId n =
+          if n < 0 || n >= 1024
+            then keyLookupInt n ints
+            else V.at intIds (V.fromInt n)
+        tagged tag n = case shortNodeKey tag [intId n] of
+          Nothing -> 0 - 1
+          Just key -> keyLookupInt key short
+        column label =
+          let ids = V.fromList (map (tagged label) small)
+              walk pending acc used =
+                let current = PlanState symbols nodes used
+                 in case pending of
+                      [] -> PlanMore rest acc current
+                      value : more ->
+                        let ordinary = planOne limits depth value (EncodeValues depth more : rest) acc current
+                            reuse index cost =
+                              if index < 0
+                                then ordinary
+                                else
+                                  let next = used + cost
+                                   in seq next (walk more (index : acc) next)
+                            tagId tag ids cost = case shortNodeKey tag ids of
+                              Nothing -> ordinary
+                              Just key -> reuse (keyLookupInt key short) cost
+                         in if room < 1 || used > budget - 2
                               then ordinary
-                              else case children of
-                                [] -> tagId tag [] 1
-                                [VInt n] -> tagId tag [keyLookupInt n ints] 2
+                              else case value of
+                                VInt n -> reuse (if used - work >= 1024 then intId n else keyLookupInt n ints) 1
+                                VNode tag children ->
+                                  if tag < 0 || tag >= 65536
+                                    then ordinary
+                                    else case children of
+                                      [] -> tagId tag [] 1
+                                      [VInt n] ->
+                                        if used - work < 1024 || n < 0 || n >= 1024
+                                          then tagId tag [keyLookupInt n ints] 2
+                                          else
+                                            if label < 0
+                                              then column tag pending acc used
+                                              else reuse (if tag == label then V.at ids (V.fromInt n) else tagged tag n) 2
+                                      _ -> ordinary
                                 _ -> ordinary
-                          _ -> ordinary
-     in walk values stack work
+           in walk
+     in column (0 - 1) values stack work
 
 -- For a binary node, the admitted left ID travels with its pending close.
 -- Each child still enters the depth, work and atom checks in source order.

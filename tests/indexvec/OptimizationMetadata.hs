@@ -189,6 +189,26 @@ columnChecks = do
   case encode 200 (block ++ [Wire.VNode (-1) (error "forced invalid tag's children")]) of
     T.Left message -> need "column tag diagnostic changed" (H.unpack message == "binary constructor tag out of range")
     T.Right _ -> fail "column admitted an invalid tag"
+  -- A long run mixes indexed and out-of-range integers, two labels on
+  -- one child, and a late failure after the directories are in use.
+  let high = Wire.VInt 1024
+      low = Wire.VInt (-511)
+      start = [one, high, low, Wire.VNode 7 []]
+      stripe = [one, high, low, Wire.VNode 7 [one], Wire.VNode 8 [one], Wire.VNode 7 [high]]
+      long = start ++ concat (replicate 300 stripe)
+      charged = 1 + 4 + 300 * 9
+  (Wire.Tables _ table roots2 _ _ _ edges2, used2) <- expect (encode charged long)
+  case last table of
+    Wire.ENode 1 targets -> need "dense column collisions changed work or identity"
+      (used2 == charged && edges2 == 1807 && roots2 == [7] &&
+       targets == [0,1,2,3] ++ concat (replicate 300 [0,1,2,4,5,6]))
+    _ -> fail "missing dense column"
+  case encode (charged - 1) long of
+    T.Left message -> need "dense column lost occurrence budget" (H.unpack message == "binary expanded-work limit exceeded")
+    T.Right _ -> fail "dense column bypassed occurrence budget"
+  case encode (charged + 2) (long ++ [Wire.VNode (-1) (error "forced late invalid tag's children")]) of
+    T.Left message -> need "dense column tag diagnostic changed" (H.unpack message == "binary constructor tag out of range")
+    T.Right _ -> fail "dense column admitted an invalid tag"
 
 -- Alternate unary and binary closes down to the actual codec depth
 -- boundary. Only one integer and one constructor per level are distinct.
