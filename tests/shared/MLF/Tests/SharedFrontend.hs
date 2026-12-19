@@ -2229,6 +2229,12 @@ module MLF.Tests.SharedFrontend where {
     route "recursive ground mutual by declaration identity" True [] [right,left];
     route "recursive ground use of polymorphic import" True poly [imported,left];
     route "recursive ground self edge" True [] [self];
+    let { first = member 10 "first" Nothing
+            (\x -> choose (SApp (peer 20) (SIntLit 3)) (SApp (peer 30) x));
+          second = member 30 "second" Nothing (\x -> SApp (peer 10) x);
+          dispatch = Inference.groundRecursiveDispatchIn (\_ fragment -> fragment) Nothing };
+    inferenceGroupCase dispatch "signed caller does not specialize an unsigned cycle" False []
+      [first,second,left];
     prepared <- recursiveRight "recursive ground mixed preparation"
       (Inference.prepareIndexedGroup [] [] [mixed,left]);
     check "recursive ground requires every signature"
@@ -2250,6 +2256,9 @@ module MLF.Tests.SharedFrontend where {
       mixed route = case route of { Inference.IndexedMixedForwarder -> True; _ -> False };
       signed route = case route of { Inference.IndexedSignedRecursion -> True; _ -> False };
       ordinary route = case route of { Inference.IndexedOrdinary -> True; _ -> False } };
+    groundRecursiveSourceCase "unsigned peers determine each other"
+      (\route -> case route of { Inference.IndexedSpecialized -> True; _ -> False })
+      "goSigned x = if eqInt x 0 then 7 else goForward x\ngoForward x = addInt (goSigned (subInt x 1)) 1";
     groundRecursiveSourceCase "one unsigned forwarder selects mixed recursion" mixed (sourceRows ++ forwarder);
     groundRecursiveSourceCase "two signed peers select signed recursion" signed
       (sourceRows ++ ("goForward :: Int -> Int\n" ++ forwarder));
