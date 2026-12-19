@@ -129,6 +129,12 @@ check label wanted original source target = do
   sameOutcome (label ++ " component reference")
     (finish (S.instantiate source target initial))
     (finish (S.instantiateWithFreshBottom source target initial))
+  -- Supplied graphs install every fresh reverse edge before the graft.
+  -- File solving defers those edits. Audit both completed indexes, including
+  -- rejected candidates that fall back to the ordinary unification path.
+  sameOutcome (label ++ " deferred expansion edges")
+    (finish (S.instantiateClosedPrepared source target initial))
+    (finish (S.solveFileGraph original [] [T.Instantiate (T.Edge source target)]))
   putStrLn ("PASS " ++ label)
 
 frontierControls :: IO ()
