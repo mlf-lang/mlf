@@ -4254,22 +4254,47 @@ MlfValue *mlf_pack_string_fields(MlfValue *fields) {
     return result;
 }
 
+/* Compact callbacks use the closure's inline slots. The caller fills
+ * every slot before the next safepoint, including on the fallback path. */
+static inline MlfObj *compact_captures(Tag tag, MlfCode code, size_t n) {
+    char *p = mlf_nursery_fast.cursor;
+    if (n <= 2u && p && (size_t)(mlf_nursery_fast.limit - p) >= 32u) {
+        MlfObj *o = value_uninit(tag);
+        o->aux = (uint16_t)n;
+        o->as.closure.code = code;
+        return o;
+    }
+    return alloc_compact_code_value(tag, code, n);
+}
+
+static MlfValue *text_chars_step(MlfEnv *env, MlfValue *ignored);
+
+/* Demand one character at a time. Validate the whole string on first
+ * demand just as string_length does. A tail stores the text and next
+ * scalar index together, without allocating a separate environment. */
+static MlfValue *text_chars_at(MlfValue *text, size_t index) {
+    MlfObj *t = mlf_untag(text);
+    size_t *indices = string_indices(t);
+    if (index == string_index_count(t, indices)) return mlf_constructor(SOURCE_NIL, 0);
+    MlfValue *head = indices == &ascii_string_indices
+        ? small((unsigned char)t->as.string.bytes[index])
+        : string_code_at(text, small((int64_t)index));
+    MlfObj *next = compact_captures(THUNK, text_chars_step, 2u);
+    MlfValue **slots = compact_slots_ptr(next);
+    slots[0] = text;
+    slots[1] = small((int64_t)index + 1);
+    return mlf_constructor2(SOURCE_CONS, head, mlf_tag_deferred(next));
+}
+
 static MlfValue *text_chars_step(MlfEnv *env, MlfValue *ignored) {
     (void)ignored;
-    MlfValue *text = mlf_env_get(env, 0);
-    uint64_t index = bounded_integer(mlf_env_get(env, 1), INT64_MAX, "text index overflow");
-    if (index == string_length(mlf_untag(text))) return mlf_constructor(SOURCE_NIL, 0);
-    MlfEnv *next = mlf_env_new(2);
-    mlf_env_set(next, 0, text);
-    mlf_env_set(next, 1, small((int64_t)index + 1));
-    return mlf_constructor2(SOURCE_CONS, string_code_at(text, small((int64_t)index)),
-                            mlf_thunk(text_chars_step, next));
+    int64_t index = small_value(env->slots[1]);
+    if (MLF_UNLIKELY(index < 0)) fail("text index overflow");
+    return text_chars_at(env->slots[0], (size_t)index);
 }
+
 static MlfValue *text_to_chars(MlfValue *text) {
-    MlfEnv *env = mlf_env_new(2);
-    mlf_env_set(env, 0, expect_value(text, STRING));
-    mlf_env_set(env, 1, small(0));
-    return text_chars_step(env, NULL);
+    return text_chars_at(expect_value(text, STRING), 0);
 }
 
 static char text_chars_scratch[512];
@@ -4595,18 +4620,7 @@ static MlfValue *st_freeze_array_code(MlfEnv *e, MlfValue *t) { (void)t; return 
 static MlfValue *st_bind_code(MlfEnv *e, MlfValue *t) { (void)t; return mlf_execute_st_lazy(mlf_apply1(e->slots[1], mlf_execute_st_lazy(e->slots[0]))); }
 static MlfValue *st_closure(MlfCode code, size_t n, MlfValue *a, MlfValue *b, MlfValue *c) {
     if (MLF_UNLIKELY(!a || (n > 1u && !b) || (n > 2u && !c))) fail("invalid environment write");
-    MlfObj *o;
-    /* One and two captures both fit a 32-byte nursery allocation. Fill
-     * every live slot below without a safepoint. Keep the compact allocator
-     * for refill and old-generation fallback with its exact size and roots. */
-    char *p = mlf_nursery_fast.cursor;
-    if (n <= 2u && p && (size_t)(mlf_nursery_fast.limit - p) >= 32u) {
-        o = value_uninit(CLOSURE);
-        o->aux = (uint16_t)n;
-        o->as.closure.code = code;
-    } else {
-        o = alloc_compact_code_value(CLOSURE, code, n);
-    }
+    MlfObj *o = compact_captures(CLOSURE, code, n);
     MlfValue **s = compact_slots_ptr(o);
     s[0] = a;
     if (n > 1u) s[1] = b;

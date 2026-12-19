@@ -11,7 +11,7 @@
 #define TEST_KEEP_ALIVE(x) do { volatile uintptr_t _ka = (uintptr_t)(x); (void)_ka; } while (0)
 #endif
 
-enum { UTF8_LENGTH = 136 };
+enum { TEXT_TO_CHARS = 95, TEXT_FROM_CHARS = 96, UTF8_LENGTH = 136 };
 static unsigned forced;
 static void need(int ok, const char *message) {
     if (!ok) { fprintf(stderr, "runtime UTF-8 length: %s\n", message); exit(90); }
@@ -40,6 +40,19 @@ static void check(const unsigned char *bytes, size_t size, size_t scalars) {
     need(number(mlf_prim1(UTF8_LENGTH,input))==(int64_t)size,"saturated opcode");
     need(number(mlf_force(mlf_application(mlf_primitive(UTF8_LENGTH),input)))==(int64_t)size,"dynamic opcode/arity");
     need(number(mlf_string_length(input))==(int64_t)scalars,"scalar count preserved");
+    MlfValue *chars=mlf_prim1(TEXT_TO_CHARS,input);
+    MlfValue *tail=chars;
+    for (size_t i=0;i<scalars;++i) {
+        need(mlf_tag(tail)==3,"expected character list cell");
+        need(number(mlf_field(tail,0))==number(mlf_string_code_at(text,(MlfValue *)(uintptr_t)(2*i+1))),
+             "character list scalar");
+        tail=mlf_field(tail,1);
+        need(!mlf_peek(tail),"text conversion must leave the tail lazy");
+        if (i==scalars/2) mlf_gc_collect();
+    }
+    need(mlf_tag(tail)==2,"expected character list end");
+    MlfValue *round_trip=mlf_prim1(TEXT_FROM_CHARS,chars);
+    need(mlf_truth(mlf_prim2(12,round_trip,text)),"character list round trip");
     need(forced==1,"cached thunk forced twice");
     TEST_KEEP_ALIVE(text);
 }
@@ -62,6 +75,10 @@ int main(int argc,char **argv) {
     if (!strcmp(mode,"bottom")) (void)mlf_string_utf8_length(thunk(poison,mlf_string("text-first",10)));
     else if (!strcmp(mode,"wrong-type")) (void)mlf_string_utf8_length(mlf_integer("1"));
     else if (!strcmp(mode,"overflow")) (void)mlf_string_utf8_length((MlfValue *)((char *)&huge + 8));
+    else if (!strcmp(mode,"invalid-char-tail")) {
+        static const unsigned char invalid[]={'a',0xc0,0xaf};
+        (void)mlf_prim1(TEXT_TO_CHARS,mlf_string((const char *)invalid,sizeof invalid));
+    }
     else if (!strcmp(mode,"invalid-utf8")) {
         static const unsigned char invalid[]={0xc0,0xaf};
         (void)mlf_string_utf8_length(mlf_string((const char *)invalid,sizeof invalid));
