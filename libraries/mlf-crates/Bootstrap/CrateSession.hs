@@ -129,7 +129,7 @@ compilerImageDigest = ioBind getExecutablePath fileDigest
 -- metadata path. The artifact readers still validate the current bytes.
 data CompilationSession
   = FreshSession
-  | RetainedSession PlanInputs (Map String Artifact.CrateObject)
+  | RetainedSession PlanInputs (Map String Artifact.CrateObject) (STArray IOWorld (Map String Artifact.DependencyReceipt))
 
 freshSession = FreshSession
 
@@ -137,12 +137,13 @@ newRetainedSession :: IO CompilationSession
 newRetainedSession = do
   compiler <- compilerImageDigest
   prelude <- Artifact.newPlanPrelude
-  ioReturn (RetainedSession (PlanInputs compiler M.empty prelude) M.empty)
+  receipts <- stToIO (newSTArray 1 M.empty)
+  ioReturn (RetainedSession (PlanInputs compiler M.empty prelude) M.empty receipts)
 
 recordCompiled :: Bool -> CompilationSession -> String -> CompiledCrate -> IO CompilationSession
 recordCompiled retainObject session metadataPath compiled = case session of
   FreshSession -> ioReturn FreshSession
-  RetainedSession (PlanInputs compiler headers prelude) objects -> do
+  RetainedSession (PlanInputs compiler headers prelude) objects receipts -> do
     present <- fileExists metadataPath
     if not present
       then ioReturn session
@@ -161,23 +162,40 @@ recordCompiled retainObject session metadataPath compiled = case session of
                   nextHeaders
                   ( seq
                       nextObjects
-                      (ioReturn (RetainedSession (PlanInputs compiler nextHeaders prelude) nextObjects))
+                      (ioReturn (RetainedSession (PlanInputs compiler nextHeaders prelude) nextObjects receipts))
                   )
 
 recordPublishedMetadata :: CompilationSession -> String -> Artifact.PublishedMetadata -> IO CompilationSession
 recordPublishedMetadata session metadataPath header = case session of
   FreshSession -> ioReturn FreshSession
-  RetainedSession (PlanInputs compiler headers prelude) objects -> do
+  RetainedSession (PlanInputs compiler headers prelude) objects receipts -> do
     present <- fileExists metadataPath
     if not present
       then ioReturn session
       else do
         path <- canonicalPath metadataPath
         let nextHeaders = M.insert compareString path header headers
-        seq nextHeaders (ioReturn (RetainedSession (PlanInputs compiler nextHeaders prelude) objects))
+        seq nextHeaders (ioReturn (RetainedSession (PlanInputs compiler nextHeaders prelude) objects receipts))
 
 sessionObjects FreshSession = M.empty
-sessionObjects (RetainedSession _ objects) = objects
+sessionObjects (RetainedSession _ objects _) = objects
+
+-- Keep the last canonical public metadata encoding of each dependency
+-- only in this plan. The ID locates a candidate. The artifact writer
+-- compares the complete ordered fields against the current interface.
+makeRetainedObject slot iface dependencies fragments = do
+  let add current dependency =
+        let key = Artifact.crateId dependency
+         in if M.member compareString key current
+              then ioReturn current
+              else do
+                receipt <- Artifact.newDependencyReceipt
+                let next = M.insert compareString key receipt current
+                seq next (ioReturn next)
+  previous <- stToIO (readSTArray slot 0)
+  retained <- foldM add previous dependencies
+  stToIO (writeSTArray slot 0 retained)
+  Artifact.makeOpenObjectWithReceipts retained iface dependencies fragments
 
 compileInSession ::
   CompilationSession ->
@@ -186,12 +204,9 @@ compileInSession ::
   String ->
   String ->
   IO (Either String CompiledCrate)
-compileInSession session =
-  compileSpecFileRetainedFor
-    ( case session of
-        FreshSession -> Nothing
-        RetainedSession inputs _ -> Just inputs
-    )
+compileInSession session = case session of
+  FreshSession -> compileSpecFileRetainedFor Artifact.makeOpenObject Nothing
+  RetainedSession inputs _ receipts -> compileSpecFileRetainedFor (makeRetainedObject receipts) (Just inputs)
 
 loadPlan ::
   (String -> IO (Either String String)) ->
@@ -204,7 +219,8 @@ loadPlan install path = do
     Right entries -> do
       compiler <- compilerImageDigest
       prelude <- Artifact.newPlanPrelude
-      loadPlanEntries install compiler prelude M.empty M.empty entries
+      receipts <- stToIO (newSTArray 1 M.empty)
+      loadPlanEntries install compiler prelude receipts M.empty M.empty entries
 
 planEntries contents = do
   fields <- Separate.unpack contents
@@ -224,8 +240,8 @@ planEntries contents = do
         rows
     _ -> Left "invalid crate plan"
 
-loadPlanEntries install compiler prelude headers objects entries =
-  let session = RetainedSession (PlanInputs compiler headers prelude) objects
+loadPlanEntries install compiler prelude receipts headers objects entries =
+  let session = RetainedSession (PlanInputs compiler headers prelude) objects receipts
    in case entries of
         [] -> ioReturn (Right session)
         (spec, prefix) : rest -> do
@@ -240,6 +256,7 @@ loadPlanEntries install compiler prelude headers objects entries =
                   install
                   compiler
                   prelude
+                  receipts
                   (M.insert compareString path header headers)
                   (M.insert compareString path (compiledObject compiled) objects)
                   rest
@@ -301,9 +318,9 @@ fileLayouts prepared = case fileInput prepared of
 
 compileSourcesRetainedLoading load = compileSourcesRetainedWith (withPreludeLoading load)
 
-compileSourcesRetainedWith = compileSourcesRetainedUsingPlan Nothing
+compileSourcesRetainedWith = compileSourcesRetainedUsingPlan Artifact.makeOpenObject Nothing
 
-compileSourcesRetainedUsingPlan planInputs addPrelude verifyAll install shareEncoding spec sources interfaces prefix =
+compileSourcesRetainedUsingPlan makeObject planInputs addPrelude verifyAll install shareEncoding spec sources interfaces prefix =
   do
     dependencies <- addPrelude install spec sources interfaces
     case do
@@ -317,7 +334,7 @@ compileSourcesRetainedUsingPlan planInputs addPrelude verifyAll install shareEnc
       Left message -> ioReturn (Left message)
       Right (updated, loaded, prepared) ->
         do
-          result <- compileGraphSources planInputs verifyAll updated loaded prepared prefix
+          result <- compileGraphSources makeObject planInputs verifyAll updated loaded prepared prefix
           case result of
             Left message ->
               let names = Crate.sourceCompilationNamesWithInterfaces (Crate.specEntry updated) loaded sources (fileModules prepared)
@@ -388,6 +405,7 @@ compilePreparedSourceRoot storage spec interfaces names prepared = do
       storage
       ( \begin compiler ->
           checkCrateGroups
+            Artifact.makeOpenObject
             begin
             compiler
             False
@@ -466,7 +484,7 @@ runLockedQueries directory lock planInputs storageError use = do
   releaseFileLock lock
   ioReturn result
 
-compileGraphSources planInputs verify spec interfaces prepared prefix = do
+compileGraphSources makeObject planInputs verify spec interfaces prepared prefix = do
   let directory = Query.cachePath (specCache spec)
   created <- Query.cacheCommand ["/bin/mkdir", "-p", directory]
   if created /= 0
@@ -480,6 +498,7 @@ compileGraphSources planInputs verify spec interfaces prepared prefix = do
         (\message -> message)
         ( \begin compiler ->
             checkCrateGroups
+              makeObject
               begin
               compiler
               verify
@@ -528,7 +547,7 @@ memberFileLookup identity sources (Crate.CompilationModules _ units _) =
     sources
     (map (\(Crate.CompilationModule modName renamed _ _ _) -> (modName, renamed)) units)
 
-checkCrateGroups begin compiler verify spec interfaces prepared complete = do
+checkCrateGroups makeObject begin compiler verify spec interfaces prepared complete = do
   auditPlanRoute (specIdentity spec) (fileInput prepared)
   let imported =
         map
@@ -558,7 +577,7 @@ checkCrateGroups begin compiler verify spec interfaces prepared complete = do
               Left message -> ioReturn (Left message)
               Right iface -> do
                 started <- QueryGraph.clock (CrateGraph.statistics state)
-                made <- Artifact.makeOpenObject iface (map snd interfaces) (map (\(n, f, _) -> (n, f)) linked)
+                made <- makeObject iface (map snd interfaces) (map (\(n, f, _) -> (n, f)) linked)
                 case made of
                   Left message -> ioReturn (Left message)
                   Right object -> complete object report session (CrateGraph.statistics state) started
@@ -796,9 +815,9 @@ compileSpecFileUsingInstaller verifyAll install file prefix = do
 
 compileSpecFileRetainedUsingInstaller = compileInSession freshSession
 
-compileSpecFileRetainedInPlan inputs = compileSpecFileRetainedFor (Just inputs)
+compileSpecFileRetainedInPlan inputs = compileSpecFileRetainedFor Artifact.makeOpenObject (Just inputs)
 
-compileSpecFileRetainedFor planInputs verifyAll install file prefix = do
+compileSpecFileRetainedFor makeObject planInputs verifyAll install file prefix = do
   prelude <- case planInputs of
     Nothing -> Artifact.newPlanPrelude
     Just (PlanInputs _ _ previous) -> ioReturn previous
@@ -812,6 +831,7 @@ compileSpecFileRetainedFor planInputs verifyAll install file prefix = do
     Right (spec, sources, interfaces) -> do
       result <-
         compileSourcesRetainedUsingPlan
+          makeObject
           planInputs
           (Crate.withPreludeMetadata (compose Right fst) (load [] interfaces))
           verifyAll
