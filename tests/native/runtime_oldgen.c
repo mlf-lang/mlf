@@ -229,11 +229,20 @@ static MLF_NOINLINE void test_classes_and_sentinels_body(void) {
 
     /* P0-2 test: immediate bit-patterns (small int/bool/nullary) inside Old-Gen range
      * MUST be safely ignored by old_mark_env_or_obj_ptr / old_mark_obj_ptr / old_mark_env_ptr! */
+    size_t pending = old_mark_top;
     old_mark_env_or_obj_ptr((const void *)((uintptr_t)leaf | 1u));
     old_mark_env_or_obj_ptr((const void *)((uintptr_t)leaf | 2u));
     old_mark_env_or_obj_ptr((const void *)((uintptr_t)leaf | 4u));
     old_mark_obj_ptr((const void *)((uintptr_t)leaf | 1u));
     old_mark_env_ptr((const void *)((uintptr_t)leaf | 2u));
+    old_mark_obj_ptr(NULL);
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    /* A non-heap word whose low 48 bits name a real slot cannot alias it. */
+    uintptr_t outside = (uintptr_t)leaf | (UINT64_C(1) << 48);
+    assert(old_dir_get_slot_raw(outside) == OLD_DIR_NONE);
+    old_mark_obj_ptr((const void *)outside);
+#endif
+    assert(old_mark_top == pending);
 
     clean_collect();
     assert(leaf->payload == 0xCAFEBABEu);

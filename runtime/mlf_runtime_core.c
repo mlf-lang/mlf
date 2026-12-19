@@ -43,7 +43,7 @@ MLF_NOINLINE MLF_COLD void mlf_rt_verify_tag_deferred(const MlfObj *o) {
     }
 }
 
-static MLF_HOT void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_large);
+static inline void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_large);
 static MLF_HOT void old_trace_env_hook(void *env_ptr);
 static void old_trace_completion_hook(void *ptr, uint32_t ckind);
 #define MLF_OLDGEN_TRACE_OBJ_FN old_trace_obj_hook
@@ -2264,8 +2264,9 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
  * ============================================================================ */
 
 static inline void old_mark_val(const MlfValue *v) {
-    if (!v || is_immediate(v)) return;
-    old_mark_obj_ptr(mlf_untag_const(v));
+    /* Strip only the WHNF displacement. The alignment check in
+     * old_mark_obj_ptr still rejects every immediate, including nullaries. */
+    old_mark_obj_ptr((const void *)((uintptr_t)v & ~(uintptr_t)8u));
 }
 
 static MLF_HOT void old_trace_env_hook(void *env_ptr) {
@@ -2388,25 +2389,12 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
     }
 }
 
-/* Two-tier hot/cold Old-Gen object tracer (ABI v10): funnels CONSTRUCTOR_PACKED,
- * compact CLOSURE/THUNK, APPLICATION, and INDIRECT into ONE single contiguous
- * pointer-marking loop with zero old_obj_slot_size() lookups and zero .cold.* stubs. */
-static MLF_HOT void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_large) {
-    (void)known_size;
-    (void)is_large;
-    MlfObj *v = (MlfObj *)obj_ptr;
-    MlfValue *const *ptrs;
-    size_t count;
-
+static MLF_NOINLINE void old_trace_nonpacked(MlfObj *v) {
     switch (v->tag) {
-    case CONSTRUCTOR_PACKED:
-        ptrs = ctor_fields_const(v);
-        count = (size_t)v->flags;
-        break;
     case APPLICATION:
-        ptrs = &v->as.application.function;
-        count = 2u;
-        break;
+        old_mark_val(v->as.application.function);
+        old_mark_val(v->as.application.argument);
+        return;
     case INDIRECT:
         old_mark_val(v->as.indirect);
         return;
@@ -2418,12 +2406,12 @@ static MLF_HOT void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_
         return;
     case CLOSURE:
     case THUNK:
-        count = (size_t)v->aux;
-        if (count > 0u) {
-            ptrs = compact_slots_const(v);
-            break;
+        if (v->aux) {
+            MlfValue *const *slots = compact_slots_const(v);
+            for (size_t i = 0, n = v->aux; i < n; ++i) old_mark_val(slots[i]);
+        } else {
+            old_mark_env_or_obj_ptr(v->as.closure.env);
         }
-        old_mark_env_or_obj_ptr(v->as.closure.env);
         return;
     case CLOSURE_MULTI:
         old_mark_env_or_obj_ptr(v->as.closure_multi.env);
@@ -2438,10 +2426,20 @@ static MLF_HOT void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_
         old_trace_obj_cold(v);
         return;
     }
+}
 
-    for (size_t i = 0u; i < count; ++i) {
-        old_mark_val(ptrs[i]);
+/* Packed constructors dominate the mark stack. Let the drain loop inline
+ * their entire trace while retaining one entry point for roots and overflow. */
+static inline void old_trace_obj_hook(void *obj_ptr, size_t known_size, int is_large) {
+    (void)known_size;
+    (void)is_large;
+    MlfObj *v = (MlfObj *)obj_ptr;
+    if (v->tag != CONSTRUCTOR_PACKED) {
+        old_trace_nonpacked(v);
+        return;
     }
+    MlfValue *const *fields = ctor_fields_const(v);
+    for (size_t i = 0, n = v->flags; i < n; ++i) old_mark_val(fields[i]);
 }
 
 static void old_trace_completion_hook(void *ptr, uint32_t ckind) {
