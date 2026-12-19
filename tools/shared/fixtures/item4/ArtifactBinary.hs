@@ -2016,7 +2016,11 @@ rbOrdinary = do
         W.VBits minBound,W.VBits maxBound,W.VBits (-1),W.VBits 0,
         W.VText "",W.VText (B.literal "Aé😀\NUL")]
       samples = [[],scalars,[W.VNode 0 [],W.VNode 2147483647 [W.VInt 0,W.VText "x"]],
-        replicate 3 (W.VNode 2 [W.VText "same",W.VText "same"])]
+        replicate 3 (W.VNode 2 [W.VText "same",W.VText "same"]),
+        -- Seventeen nodes give five-bit IDs. Each 23-bit unary node
+        -- moves the following header back one bit modulo eight.
+        [W.VNode tag [W.VInt 0] | tag <- [112..127]],
+        [W.VNode tag (replicate n (W.VInt 0)) | tag <- [127,128], n <- [127,128]]]
   forM_ samples $ \roots -> do
     old <- W.encode lim 7 roots >>= rbExpect "ordinary encode"
     (new,graph) <- rbRoundtrip "ordinary parity" lim (W.maxExpandedWork lim) roots
@@ -2120,6 +2124,12 @@ rbMalformed = do
   raw <- rbBytes base
   rbFromBytes (take 79 raw) >>= rbRejectParity "short header" "truncated header"
   rbFromBytes (raw ++ [0]) >>= rbRejectParity "trailing" "header length"
+  (short,_) <- rbRoundtrip "short header" (rbLimits 100) 1 [W.VNode 127 []]
+  shortGeometry <- rbGeometry short
+  case shortGeometry of
+    W.Layout _ _ _ _ nodeOffset _ _ _ _ _ _ _ -> do
+      bad <- rbChanged short (\b -> rbOverwrite b (nodeOffset*8+10) 8 127) True
+      rbRejectParity "short header arity beyond edges" "unsigned quantity exceeds its limit" bad
   (tagged,_) <- rbRoundtrip "tag varint base" (rbLimits 100) 1 [W.VNode 128 []]
   tagGeometry <- rbGeometry tagged
   case tagGeometry of

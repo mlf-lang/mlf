@@ -2608,16 +2608,25 @@ readMediumBitsIO bytes position width = do
   let index = unsignedShiftRInt position 3
       offset = andInt position 7
       mask = shiftLInt 1 width - 1
-  a <- readByteArray bytes index
-  b <- readByteArray bytes (index + 1)
-  c <- readByteArray bytes (index + 2)
-  let low = orInt a (orInt (shiftLInt b 8) (shiftLInt c 16))
-      finish bits = let result = andInt (unsignedShiftRInt bits offset) mask in seq result (ioReturn result)
-  if width + offset <= 24
-    then finish low
-    else do
-      d <- readByteArray bytes (index + 3)
-      finish (orInt low (shiftLInt d 24))
+      available = 8 - offset
+  seq
+    index
+    ( seq
+        available
+        ( seq
+            mask
+            ( do
+                low <- readBits3IO bytes index offset available mask
+                if width <= available + 16
+                  then ioReturn low
+                  else do
+                    d <- readByteArray bytes (index + 3)
+                    let bits = orInt low (shiftLInt d (available + 16))
+                        result = andInt bits mask
+                    seq result (ioReturn result)
+            )
+        )
+    )
 
 readBitsRawIO :: ByteArray -> Int -> Int -> IO Int
 readBitsRawIO bytes position width =
@@ -4208,47 +4217,68 @@ readNodeEntryCursorIO bytes posRef pos1 end nodeWidth parent remainingEdges =
 
 readEntryCursorIO :: ByteArray -> IntArray -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> IO (Either String Entry)
 readEntryCursorIO bytes posRef position end nodeWidth symbolWidth parent symbols remainingEdges =
-  if 2 > end - position
-    then ioReturn (Left "truncated binary bitstream")
-    else do
-      kind <- readSmallBitsIO bytes position 2
-      let pos1 = position + 2
-      seq
-        pos1
-        ( if kind == 3
-            then readNodeEntryCursorIO bytes posRef pos1 end nodeWidth parent remainingEdges
-            else
-              if kind == 2
+  if end - position >= 18
+    then do
+      -- Most entries start with a two-bit node marker, followed by a
+      -- single-byte tag and arity. Test the marker and both continuation
+      -- bits (9 and 17) in the same section-bounded read.
+      header <- readMediumBitsIO bytes position 18
+      if andInt header 131587 == 3
+        then
+          let tag = andInt (unsignedShiftRInt header 2) 127
+              arity = unsignedShiftRInt header 10
+           in if arity <= remainingEdges
                 then
-                  if symbolWidth < 0 || symbolWidth > 64 || symbolWidth > end - pos1
+                  let pos3 = position + 18
+                   in seq tag (seq pos3 (readNodeChildrenAfterArityIO bytes posRef pos3 end nodeWidth parent tag arity))
+                else ioReturn (Left "binary unsigned quantity exceeds its limit")
+        else readEntryOfKindIO bytes posRef position end nodeWidth symbolWidth parent symbols remainingEdges (andInt header 3)
+    else
+      if 2 > end - position
+        then ioReturn (Left "truncated binary bitstream")
+        else do
+          kind <- readSmallBitsIO bytes position 2
+          readEntryOfKindIO bytes posRef position end nodeWidth symbolWidth parent symbols remainingEdges kind
+
+readEntryOfKindIO :: ByteArray -> IntArray -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> IO (Either String Entry)
+readEntryOfKindIO bytes posRef position end nodeWidth symbolWidth parent symbols remainingEdges kind = do
+  let pos1 = position + 2
+  seq
+    pos1
+    ( if kind == 3
+        then readNodeEntryCursorIO bytes posRef pos1 end nodeWidth parent remainingEdges
+        else
+          if kind == 2
+            then
+              if symbolWidth < 0 || symbolWidth > 64 || symbolWidth > end - pos1
+                then ioReturn (Left "truncated binary bitstream")
+                else do
+                  symbol <- readBitsRawIO bytes pos1 symbolWidth
+                  if not (symbol < symbols)
+                    then ioReturn (Left "binary symbol reference out of range")
+                    else do
+                      let pos2 = pos1 + symbolWidth
+                      seq pos2 (writeIntArray posRef 0 pos2)
+                      ioReturn (Right (EText symbol))
+            else
+              if kind == 0
+                then do
+                  varResult <- readVarIO bytes pos1 end 0 0
+                  case varResult of
+                    Left message -> ioReturn (Left message)
+                    Right (bits, pos2) -> do
+                      writeIntArray posRef 0 pos2
+                      let value = unzigzag bits
+                      seq value (ioReturn (Right (EInt value)))
+                else
+                  if 64 > end - pos1
                     then ioReturn (Left "truncated binary bitstream")
                     else do
-                      symbol <- readBitsRawIO bytes pos1 symbolWidth
-                      if not (symbol < symbols)
-                        then ioReturn (Left "binary symbol reference out of range")
-                        else do
-                          let pos2 = pos1 + symbolWidth
-                          seq pos2 (writeIntArray posRef 0 pos2)
-                          ioReturn (Right (EText symbol))
-                else
-                  if kind == 0
-                    then do
-                      varResult <- readVarIO bytes pos1 end 0 0
-                      case varResult of
-                        Left message -> ioReturn (Left message)
-                        Right (bits, pos2) -> do
-                          writeIntArray posRef 0 pos2
-                          let value = unzigzag bits
-                          seq value (ioReturn (Right (EInt value)))
-                    else
-                      if 64 > end - pos1
-                        then ioReturn (Left "truncated binary bitstream")
-                        else do
-                          bits <- readBitsAtRawIO bytes pos1 64 0 0
-                          let pos2 = pos1 + 64
-                          seq pos2 (writeIntArray posRef 0 pos2)
-                          ioReturn (Right (EBits bits))
-        )
+                      bits <- readBitsAtRawIO bytes pos1 64 0 0
+                      let pos2 = pos1 + 64
+                      seq pos2 (writeIntArray posRef 0 pos2)
+                      ioReturn (Right (EBits bits))
+    )
 
 decodeGraphTables :: [String] -> Limits -> Int -> ByteArray -> Layout -> IO (Either String Graph)
 decodeGraphTables hints limits aggregate bytes geometry = case geometry of
