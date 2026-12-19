@@ -1028,7 +1028,7 @@ data GroundParameter = GroundBare | GroundWrapped String
 
 data GroundEvidence = GroundEvidence (GroundState -> [(XTyVar, GroundType)] -> Either String XComputation)
 
-data GroundLetPolicy = GroundMonomorphicLets | GroundSingleUseLets
+data GroundLetPolicy = GroundMonomorphicLets | GroundSingleUseLets | GroundGeneralizeLets
 
 data GroundContext
   = GroundLocals (IntMap GroundBinding) GroundContext
@@ -1050,6 +1050,7 @@ data GroundArrowHead = GroundArrowHead Bool Int GroundType GroundType (GroundTyp
 
 data GroundBinding
   = GroundLocal XName GroundType
+  | GroundGeneric XName [Int] GroundType
   | GroundImport XName XType
   | GroundQuantifiedImport XName XType GroundEvidence
   | GroundArrowOperand GroundBinding (GroundState -> GroundState -> GroundType -> Maybe (GroundArrowHead, GroundState))
@@ -1082,6 +1083,7 @@ groundOperand state shape actual = case shape of
 
 data GroundTerm
   = GroundLiteral XTerm
+  | GroundAbstract [(Int, Kind)] GroundTerm
   | GroundVariable XName XType [(XTyVar, GroundType)]
   | GroundQuantifiedUse XName GroundEvidence [(XTyVar, GroundType)]
   | GroundPrimitive Primitive [GroundType]
@@ -1388,8 +1390,12 @@ groundClosedProof source target =
       XBot -> Right (XBottom target)
       XBotKind _ -> Right (XBottom target)
       _ -> do
-        (proposed, arguments, initial) <- groundScheme M.empty [] (GroundState 0 IM.empty IM.empty 0) source
-        wanted <- groundType M.empty target
+        -- Inside an explicit local type abstraction, open variables denote
+        -- rigid parameters. Only the source's own telescope can instantiate.
+        let variables = S.union T.compareTyVar (T.freeVars source) (T.freeVars target)
+            rigids = M.fromList T.compareTyVar (map (\v -> (v, GroundRigid v)) (S.toList variables))
+        (proposed, arguments, initial) <- groundScheme rigids [] (GroundState 0 IM.empty IM.empty 0) source
+        wanted <- groundType rigids target
         solved <- groundUnify initial proposed wanted
         groundEvidence solved source arguments
 
@@ -1449,6 +1455,16 @@ groundSeal = groundSealIn M.empty
 
 groundSealIn gamma state term = case term of
   GroundLiteral value -> Right value
+  -- Scope the rigid images to this RHS. Each use was inferred against a
+  -- separate fresh instance, and sealing requires all its arguments.
+  GroundAbstract slots rhs -> do
+    let GroundState count known ranks serial = state
+        first = foldlStrict (\n v -> max n (advanceIdentity (T.tyVarId v) 1)) 0 (M.keys gamma)
+        variable i = XTyVar (advanceIdentity first i)
+        prefix = map (\(i, k) -> (variable i, T.bottomKind k)) slots
+        scope = foldlStrict (\current (v, bound) -> M.insert T.compareTyVar v bound current) gamma prefix
+        installed = foldlStrict (\current (i, _) -> IM.insert i (GroundRigid (variable i)) current) known slots
+    mapEither (groundAbstract prefix) (groundSealIn scope (GroundState count installed ranks serial) rhs)
   GroundVariable name scheme arguments ->
     mapEither
       (X.instantiate (XVarTerm name))
@@ -1524,11 +1540,13 @@ groundCandidateReference globals names (role, ref) = case ( case ref of
                                                               LexicalRef name -> M.lookup compareString name names
                                                               DeclRef identity _ -> M.lookup compareInt (V.toInt identity) globals
                                                           ) of
+  Just (GroundGeneric _ _ _) -> Left "polymorphic local evidence requires general inference"
   Just binding -> Right (role, binding)
   Nothing -> Left "ground evidence candidate is out of scope"
 
 groundCandidateWith local imported binding = case binding of
   GroundLocal name ty -> local name ty
+  GroundGeneric name _ ty -> local name ty
   GroundImport name scheme -> imported name scheme
   GroundQuantifiedImport name scheme _ -> imported name scheme
   GroundPreparedImport name scheme _ -> imported name scheme
@@ -1702,6 +1720,20 @@ groundPattern context datatypes names state subject pattern =
 
 groundUse state binding = case binding of
   Nothing -> Left "unknown ground variable"
+  -- Freshen just the variables generalized at the local binding. Other
+  -- slots keep their links to the surrounding monomorphic environment.
+  Just (GroundGeneric name slots ty) ->
+    let fresh (found, term, before) i =
+          let (hole, next) = groundFresh before
+           in (IM.insert i hole found, GroundTypeUse term hole, next)
+        (images, term, after) = foldlStrict fresh (IM.empty, GroundLiteral (XVarTerm name), state) slots
+        image t = case groundDeref state t of
+          v@(GroundVar i) -> IM.findWithDefault v i images
+          v@(GroundRigid _) -> v
+          GroundCon n children -> GroundCon n (map image children)
+          GroundArrow a b -> GroundArrow (image a) (image b)
+          GroundApply f a -> GroundApply (image f) (image a)
+     in Right (term, image ty, after)
   Just (GroundLocal name ty) -> Right (GroundLiteral (XVarTerm name), ty, state)
   Just (GroundPrincipalSelector _ _ _) -> Left "inferred selector must be fully applied"
   Just (GroundArrowOperand ordinary _) -> groundUse state (Just ordinary)
@@ -1779,6 +1811,7 @@ groundImportedApplication context globals names state expression =
         SVar n -> (M.lookup compareString n names, arguments)
         _ -> (Nothing, arguments)
       imported binding = case binding of
+        GroundGeneric _ _ _ -> Left "direct selector needs an imported scheme"
         GroundLocal _ _ -> Left "direct selector needs an imported scheme"
         GroundArrowOperand original _ -> imported original
         _ -> groundCandidateType state binding
@@ -2083,11 +2116,12 @@ groundFreeVariables state found value = case groundDeref state value of
 
 -- Variables free in the surrounding monomorphic environment cannot be
 -- generalized here. Let the body refine them as it would a lambda's input.
-groundLocalMonotype context globals names state ty = case groundClosed state ty of
-  Right _ -> Right ()
-  Left message ->
+groundLocalVariables context globals names state ty = case groundClosed state ty of
+  Right _ -> []
+  Left _ ->
     let missing = groundFreeVariables state IS.empty ty
         remove found binding = case binding of
+          GroundGeneric _ slots value -> IS.difference found (IS.difference (groundFreeVariables state IS.empty value) (IS.fromList slots))
           GroundLocal _ value -> IS.difference found (groundFreeVariables state IS.empty value)
           _ -> found
         remaining =
@@ -2095,7 +2129,7 @@ groundLocalMonotype context globals names state ty = case groundClosed state ty 
             remove
             (foldlStrict remove (foldlStrict remove missing (M.elems names)) (M.elems globals))
             (IM.foldr (:) [] (groundLocalSlots context))
-     in ensure (IS.null remaining) message
+     in IS.toList remaining
 
 -- A locally generalized variable would be instantiated at only this use.
 -- Leave its slots live until that use has supplied the remaining equations.
@@ -2110,20 +2144,62 @@ groundSingleUse identity hint body =
         [_] -> any owns (Dependency.valueOccurrences False False body)
         _ -> False
 
+-- Propose binder kinds from the surrounding constructor domains and
+-- application spines. The independent target checker validates all such
+-- choices. Unsupported higher-order kinds replay ordinary inference.
+groundGenericKinds context state value generic =
+  let env c = case c of
+        GroundLocals _ within -> env within
+        GroundContext _ ds _ -> ds
+        GroundModuleContext _ ds _ _ -> ds
+      datatypes = env context
+      visit known k ty = case groundDeref state ty of
+        GroundVar i -> IM.insert i k known
+        GroundRigid _ -> known
+        GroundArrow a b -> visit (visit known Star a) Star b
+        GroundApply f a -> visit (visit known (KArrow Star k) f) Star a
+        GroundCon n xs -> arguments known (Data.constructorKind datatypes n (length xs)) xs
+      arguments known k xs = case xs of
+        [] -> known
+        x : rest -> case k of
+          KArrow input output -> arguments (visit known input x) output rest
+          _ -> known
+      found = visit IM.empty Star value
+   in map (\i -> (i, IM.findWithDefault Star i found)) generic
+
 groundLet context localLets globals names state identity hint rhs body =
   groundLetIn Nothing (groundSingleUse identity hint body) context localLets globals names state identity hint rhs body
 
 groundLetIn slot singleUse context localLets globals names state identity hint rhs body = do
   (value, ty, following) <- groundInferIn context globals names state rhs
-  case groundLocalMonotype context globals names following ty of
-    Right _ -> Right ()
-    Left reason -> case localLets of
-      GroundMonomorphicLets -> Left reason
-      GroundSingleUseLets -> ensure singleUse reason
-  GroundBound name within scope locals next <-
-    groundBindSlot context globals names following slot identity hint ty
-  (enclosed, result, done) <- groundInferIn within scope locals next body
-  Right (GroundLet name value enclosed, result, done)
+  let generic = groundLocalVariables context globals names following ty
+      ordinary = do
+        GroundBound name within scope locals next <-
+          groundBindSlot context globals names following slot identity hint ty
+        (enclosed, result, done) <- groundInferIn within scope locals next body
+        Right (GroundLet name value enclosed, result, done)
+  if null generic
+    then ordinary
+    else case localLets of
+      GroundMonomorphicLets -> Left "generalized ground local"
+      GroundSingleUseLets -> if singleUse then ordinary else Left "multiple uses of a generalized local"
+      GroundGeneralizeLets ->
+        if singleUse
+          then ordinary
+          else do
+            let (name, next) = groundName following hint
+                binding = GroundGeneric name generic ty
+                enter within scope locals = do
+                  (enclosed, result, done) <- groundInferIn within scope locals next body
+                  let parameters = groundGenericKinds context following ty generic
+                  Right (GroundLet name (GroundAbstract parameters value) enclosed, result, done)
+            case slot of
+              Just binder -> enter (groundLocalScope context binder binding) globals names
+              Nothing -> case identity of
+                Nothing -> enter context globals (M.insert compareString hint binding names)
+                Just i -> do
+                  ensure (not (M.member compareInt (V.toInt i) globals)) "ground binder identity already in scope"
+                  enter context (M.insert compareInt (V.toInt i) binding globals) names
 
 -- A singleton recursive function has a monotype while checking its own
 -- body. Use this route only if that type is closed before the continuation
@@ -2415,7 +2491,7 @@ unsignedGroundIndexedIn known parameters members lowered = case (members, lowere
     let infer = do
           (template, ty, solved) <-
             groundInferIn
-              (groundModuleContext datatypes globals rhs)
+              (groundModuleContextWith GroundGeneralizeLets datatypes globals rhs)
               globals
               M.empty
               (GroundState 0 IM.empty IM.empty (count + 1))

@@ -1852,6 +1852,18 @@ module MLF.Tests.SharedFrontend where {
       (unsigned (SApp project (SBoolLit True)));
     check "result variable in a selector argument prevents elimination"
       (isNothing (Inference.groundBoundArrow b result (XArrow (XCon "Cell" [xb]) xb)));
+    let { localBody value = SLet "id" localIdentity
+            (conditional (SApp (SVar "id") (SBoolLit True))
+              (SApp (SVar "id") value) value);
+      captured = SLam "x" Nothing (SLet "constant" (SLam "ignored" Nothing (SVar "x"))
+        (conditional (SApp (SVar "constant") (SBoolLit True))
+          (SApp (SVar "constant") (SIntLit 1)) (SBoolLit False))) };
+    viaHigher "unsigned local identity at Bool and Int" True [] []
+      (unsigned (localBody (SIntLit 7)));
+    viaHigher "local quantifiers keep captured variables monomorphic" True [] []
+      (unsigned captured);
+    viaHigher "unconstrained outer parameter still generalizes" False [] []
+      (unsigned (SLam "x" Nothing (localBody (SVar "x"))));
     groundGroupCase "ground imported identity" True (parameter identity)
       (row arrow (SLam "x" Nothing (SApp use (SVar "x"))));
     groundGroupCase "ground independent Bool and Int instantiations" True (parameter identity)
