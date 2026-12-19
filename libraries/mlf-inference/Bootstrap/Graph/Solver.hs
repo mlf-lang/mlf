@@ -1606,6 +1606,31 @@ instantiate source target solver =
             solverUnify (L.append frontier [(root, target)]) next
     )
 
+-- Generated expansions already have their ascending rows. Delay adding
+-- reverse edges until the surviving nodes are known. An old node cannot
+-- point into this fresh range. Fresh structural parents are all inside
+-- that range, and the one proxy guard on binding children needs only the
+-- set of binder keys. Public graft operations receive fully indexed input.
+data GraftIndex = IndexedGraft | PendingGraft [(Int, Node)] IntSet
+
+graftRows :: GraftIndex -> Int -> Graph -> [(Int, Node)]
+graftRows index first current = case index of
+  IndexedGraft -> allocatedNodes first (G.nextId current) (G.nodes current)
+  PendingGraft rows _ -> rows
+
+indexedRows :: GraftIndex -> [(Int, Node)] -> [(Int, Node)]
+indexedRows index fresh = case index of
+  IndexedGraft -> fresh
+  PendingGraft _ _ -> []
+
+-- A prepared copy inherits every kind from its validated source and the
+-- frontier proxies have the corresponding bottom kinds. Read the result
+-- kind along the function spine without rechecking the copied subtree.
+graftKind :: GraftIndex -> Graph -> Int -> Either String Kind
+graftKind index = case index of
+  IndexedGraft -> G.kindAt
+  PendingGraft _ _ -> G.validatedKindUsing True
+
 -- A fresh closed expansion into a green bottom only merges its fresh root
 -- with that bottom. Both roots have the same binder and flexible flag;
 -- every other copied binder and flag is unchanged by the general rebinder.
@@ -1616,9 +1641,10 @@ instantiate source target solver =
 -- fragment before admitting it; arbitrary forged Solver values are not a
 -- substitute for prepare, and finish still audits the complete final state.
 freshBottomGraft :: Int -> Int -> Int -> [(Int, Int)] -> Solver -> Maybe Solver
-freshBottomGraft = freshBottomGraftWith validFreshFragment
+freshBottomGraft = freshBottomGraftWith IndexedGraft validFreshFragment
 
 freshBottomGraftWith ::
+  GraftIndex ->
   (Int -> Maybe Int -> [(Int, Node)] -> Int -> Bool) ->
   Int ->
   Int ->
@@ -1626,21 +1652,22 @@ freshBottomGraftWith ::
   [(Int, Int)] ->
   Solver ->
   Maybe Solver
-freshBottomGraftWith fragmentCheck first originalTarget root frontier solver =
+freshBottomGraftWith index fragmentCheck first originalTarget root frontier solver =
   let current = graph solver; target = G.resolve current originalTarget
    in if L.not (L.null frontier) || target >= first || root < first || root == target
         then Nothing
         else case IM.lookup target (G.nodes current) of
           Nothing -> Nothing
           Just old -> case G.tag old of
-            GBot -> freshBottomGraftKindWith fragmentCheck first target root old Star solver
-            GBotK kind -> freshBottomGraftKindWith fragmentCheck first target root old kind solver
+            GBot -> freshBottomGraftKindWith index fragmentCheck first target root old Star solver
+            GBotK kind -> freshBottomGraftKindWith index fragmentCheck first target root old kind solver
             _ -> Nothing
 
 freshBottomGraftKind :: Int -> Int -> Int -> Node -> Kind -> Solver -> Maybe Solver
-freshBottomGraftKind = freshBottomGraftKindWith validFreshFragment
+freshBottomGraftKind = freshBottomGraftKindWith IndexedGraft validFreshFragment
 
 freshBottomGraftKindWith ::
+  GraftIndex ->
   (Int -> Maybe Int -> [(Int, Node)] -> Int -> Bool) ->
   Int ->
   Int ->
@@ -1649,7 +1676,7 @@ freshBottomGraftKindWith ::
   Kind ->
   Solver ->
   Maybe Solver
-freshBottomGraftKindWith fragmentCheck first target root old kind solver =
+freshBottomGraftKindWith index fragmentCheck first target root old kind solver =
   let current = graph solver
       directGen = case G.binder old of
         Nothing -> False
@@ -1667,7 +1694,7 @@ freshBottomGraftKindWith fragmentCheck first target root old kind solver =
               || L.not (G.equalMaybeInt (G.binder source) (G.binder old))
               then Nothing
               else
-                let fresh = allocatedNodes first (G.nextId current) (G.nodes current)
+                let fresh = graftRows index first current
                     identities = IS.fromList (L.map L.fst fresh)
                     closed = \(identity, node) ->
                       L.not (G.isGen (G.tag node))
@@ -1684,7 +1711,7 @@ freshBottomGraftKindWith fragmentCheck first target root old kind solver =
                           && fragmentCheck root (G.binder old) fresh (G.nextId current)
                       )
                       then Nothing
-                      else case G.kindAt current root of
+                      else case graftKind index current root of
                         Left _ -> Nothing
                         Right sourceKind ->
                           if L.not (G.equalKind sourceKind kind)
@@ -1724,7 +1751,7 @@ freshBottomGraftKindWith fragmentCheck first target root old kind solver =
                                   indexed =
                                     patchIndexedNodes
                                       solver
-                                      ((target, old) : fresh)
+                                      ((target, old) : indexedRows index fresh)
                                       ((target, replacement) : descendants)
                                in Just (withGraph next indexed)
 
@@ -1803,9 +1830,10 @@ preparedFragmentCheck first root parent fresh next = case parent of
 -- final target retains the general simultaneous unifier; doing these merges
 -- eagerly and then allowing arbitrary further rebinding is not licensed.
 frontierBottomGraft :: Int -> Int -> Int -> [(Int, Int)] -> Solver -> Maybe Solver
-frontierBottomGraft = frontierBottomGraftUsing True validFreshFragment
+frontierBottomGraft = frontierBottomGraftUsing IndexedGraft True validFreshFragment
 
 frontierBottomGraftUsing ::
+  GraftIndex ->
   Bool ->
   (Int -> Maybe Int -> [(Int, Node)] -> Int -> Bool) ->
   Int ->
@@ -1814,7 +1842,7 @@ frontierBottomGraftUsing ::
   [(Int, Int)] ->
   Solver ->
   Maybe Solver
-frontierBottomGraftUsing checkKinds fragmentCheck first originalTarget root frontier solver =
+frontierBottomGraftUsing index checkKinds fragmentCheck first originalTarget root frontier solver =
   let current = graph solver; target = G.resolve current originalTarget
    in case IM.lookup target (G.nodes current) of
         Nothing -> Nothing
@@ -1836,12 +1864,13 @@ frontierBottomGraftUsing checkKinds fragmentCheck first originalTarget root fron
                   )
                 || L.not (IS.null (IM.findWithDefault IS.empty target (bindingChildren solver)))
                 then Nothing
-                else frontierBottomGraftInUsing checkKinds fragmentCheck first target destination root old frontier solver
+                else frontierBottomGraftInUsing index checkKinds fragmentCheck first target destination root old frontier solver
 
 frontierBottomGraftIn :: Int -> Int -> Int -> Int -> Node -> [(Int, Int)] -> Solver -> Maybe Solver
-frontierBottomGraftIn = frontierBottomGraftInUsing True validFreshFragment
+frontierBottomGraftIn = frontierBottomGraftInUsing IndexedGraft True validFreshFragment
 
 frontierBottomGraftInUsing ::
+  GraftIndex ->
   Bool ->
   (Int -> Maybe Int -> [(Int, Node)] -> Int -> Bool) ->
   Int ->
@@ -1852,9 +1881,9 @@ frontierBottomGraftInUsing ::
   [(Int, Int)] ->
   Solver ->
   Maybe Solver
-frontierBottomGraftInUsing checkKinds fragmentCheck first target destination root old frontier solver =
+frontierBottomGraftInUsing index checkKinds fragmentCheck first target destination root old frontier solver =
   let current = graph solver
-      fresh = allocatedNodes first (G.nextId current) (G.nodes current)
+      fresh = graftRows index first current
       identities = IS.fromList (L.map L.fst fresh)
       proxies = IM.fromList (L.map (\(original, proxy) -> (proxy, original)) frontier)
       closed = \(identity, node) ->
@@ -1885,12 +1914,12 @@ frontierBottomGraftInUsing checkKinds fragmentCheck first target destination roo
             && G.equalMaybeInt (G.binder (G.nodeAt current root)) (Just destination)
             && G.equalFlag (G.flag (G.nodeAt current root)) Flexible
             && fragmentCheck root (Just destination) fresh (G.nextId current)
-            && L.all (frontierGraftSourceUsing checkKinds first target destination identities solver) frontier
+            && L.all (frontierGraftSourceUsing index checkKinds first target destination identities solver) frontier
         )
         then Nothing
-        else case G.kindAt current root of
+        else case graftKind index current root of
           Left _ -> Nothing
-          Right kind -> case G.kindAt current target of
+          Right kind -> case graftKind index current target of
             Left _ -> Nothing
             Right expected ->
               if L.not (G.equalKind kind expected)
@@ -1925,7 +1954,7 @@ frontierBottomGraftInUsing checkKinds fragmentCheck first target destination roo
                                 (G.flag old)
                             )
                           ]
-                      before = IM.fromList (L.append ((target, old) : fresh) parents)
+                      before = IM.fromList (L.append ((target, old) : indexedRows index fresh) parents)
                       after =
                         IM.fromList
                           ( L.append
@@ -1946,18 +1975,18 @@ frontierBottomGraftInUsing checkKinds fragmentCheck first target destination roo
                    in Just (withGraph next indexed)
 
 frontierGraftSource :: Int -> Int -> Int -> IntSet -> Solver -> (Int, Int) -> Bool
-frontierGraftSource = frontierGraftSourceUsing True
+frontierGraftSource = frontierGraftSourceUsing IndexedGraft True
 
-frontierGraftSourceUsing :: Bool -> Int -> Int -> Int -> IntSet -> Solver -> (Int, Int) -> Bool
-frontierGraftSourceUsing checkKind first target destination identities solver pair =
-  frontierGraftSourceShape first target destination identities solver pair
+frontierGraftSourceUsing :: GraftIndex -> Bool -> Int -> Int -> Int -> IntSet -> Solver -> (Int, Int) -> Bool
+frontierGraftSourceUsing index checkKind first target destination identities solver pair =
+  frontierGraftSourceShape index first target destination identities solver pair
     && (L.not checkKind || sameGraftKinds (graph solver) [pair])
 
 -- Structural and permission checks do not need a kind traversal. Congruent
 -- reuse checks all pair kinds together after these guards, sharing completed
 -- kind results across every fresh node and existing image.
-frontierGraftSourceShape :: Int -> Int -> Int -> IntSet -> Solver -> (Int, Int) -> Bool
-frontierGraftSourceShape first target destination identities solver (original, proxy) =
+frontierGraftSourceShape :: GraftIndex -> Int -> Int -> Int -> IntSet -> Solver -> (Int, Int) -> Bool
+frontierGraftSourceShape index first target destination identities solver (original, proxy) =
   let current = graph solver
    in original
         < first
@@ -1974,10 +2003,14 @@ frontierGraftSourceShape first target destination identities solver (original, p
                      && (L.not (G.isBottom (G.tag source)) || G.equalTag (G.tag source) (G.tag copy))
                      && G.equalFlag (G.flag copy) Flexible
                      && G.equalMaybeInt (G.binder copy) (Just destination)
-                     && IS.null (IM.findWithDefault IS.empty proxy (bindingChildren solver))
-                     && L.all
-                       (\parent -> parent >= first)
-                       (IS.toList (IM.findWithDefault IS.empty proxy (structuralParents solver)))
+                     && ( case index of
+                            PendingGraft _ binders -> IS.notMember proxy binders
+                            IndexedGraft ->
+                              IS.null (IM.findWithDefault IS.empty proxy (bindingChildren solver))
+                                && L.all
+                                  (\parent -> parent >= first)
+                                  (IS.toList (IM.findWithDefault IS.empty proxy (structuralParents solver)))
+                        )
                      && IS.notMember target (G.reachableVisit current IS.empty [original])
                      && ( case G.binder source of
                             Nothing -> False
@@ -2009,9 +2042,10 @@ sameGraftKinds current pairs =
 -- fresh frontier proxy. Both equations identify that proxy with the same
 -- original node; no existing structure, permission or binding can change.
 frontierIdentityGraft :: Int -> Int -> Int -> [(Int, Int)] -> Solver -> Maybe Solver
-frontierIdentityGraft = frontierIdentityGraftWith validFreshFragment
+frontierIdentityGraft = frontierIdentityGraftWith IndexedGraft validFreshFragment
 
 frontierIdentityGraftWith ::
+  GraftIndex ->
   (Int -> Maybe Int -> [(Int, Node)] -> Int -> Bool) ->
   Int ->
   Int ->
@@ -2019,7 +2053,7 @@ frontierIdentityGraftWith ::
   [(Int, Int)] ->
   Solver ->
   Maybe Solver
-frontierIdentityGraftWith fragmentCheck first originalTarget root frontier solver =
+frontierIdentityGraftWith index fragmentCheck first originalTarget root frontier solver =
   let current = graph solver; target = G.resolve current originalTarget
    in case frontier of
         [(original, proxy)] ->
@@ -2031,7 +2065,7 @@ frontierIdentityGraftWith fragmentCheck first originalTarget root frontier solve
                 Nothing -> Nothing
                 Just destination -> case IM.lookup destination (G.nodes current) of
                   Nothing -> Nothing
-                  Just scope -> case allocatedNodes first (G.nextId current) (G.nodes current) of
+                  Just scope -> case graftRows index first current of
                     [(identity, copy)] ->
                       if identity
                         /= root
@@ -2048,9 +2082,9 @@ frontierIdentityGraftWith fragmentCheck first originalTarget root frontier solve
                               && fragmentCheck root (Just destination) [(root, copy)] (G.nextId current)
                           )
                         then Nothing
-                        else case G.kindAt current target of
+                        else case graftKind index current target of
                           Left _ -> Nothing
-                          Right kind -> case G.kindAt current root of
+                          Right kind -> case graftKind index current root of
                             Left _ -> Nothing
                             Right proxyKind ->
                               if L.not (G.equalKind kind proxyKind)
@@ -2061,7 +2095,7 @@ frontierIdentityGraftWith fragmentCheck first originalTarget root frontier solve
                                           (IM.delete root (G.nodes current))
                                           (IM.insert root target (G.links current))
                                           (G.nextId current)
-                                      indexed = patchIndexedNodes solver [(root, copy)] []
+                                      indexed = patchIndexedNodes solver (indexedRows index [(root, copy)]) []
                                    in Just (withGraph next indexed)
                     _ -> Nothing
         _ -> Nothing
@@ -2102,9 +2136,10 @@ congruentExpansionMap current first images pending = case pending of
                       (L.append pairs rest)
 
 congruentExpansionGraft :: Int -> Int -> Int -> [(Int, Int)] -> Solver -> Maybe Solver
-congruentExpansionGraft = congruentExpansionGraftWith validFreshFragment
+congruentExpansionGraft = congruentExpansionGraftWith IndexedGraft validFreshFragment
 
 congruentExpansionGraftWith ::
+  GraftIndex ->
   (Int -> Maybe Int -> [(Int, Node)] -> Int -> Bool) ->
   Int ->
   Int ->
@@ -2112,10 +2147,10 @@ congruentExpansionGraftWith ::
   [(Int, Int)] ->
   Solver ->
   Maybe Solver
-congruentExpansionGraftWith fragmentCheck first originalTarget root frontier solver =
+congruentExpansionGraftWith index fragmentCheck first originalTarget root frontier solver =
   let current = graph solver
       target = G.resolve current originalTarget
-      fresh = allocatedNodes first (G.nextId current) (G.nodes current)
+      fresh = graftRows index first current
       identities = IS.fromList (L.map L.fst fresh)
       proxies = IM.fromList (L.map (\(original, proxy) -> (proxy, original)) frontier)
    in case IM.lookup target (G.nodes current) of
@@ -2144,7 +2179,7 @@ congruentExpansionGraftWith fragmentCheck first originalTarget root frontier sol
                       /= L.length fresh
                       || L.not
                         ( fragmentCheck root (Just destination) fresh (G.nextId current)
-                            && L.all (frontierGraftSourceShape first target destination identities solver) frontier
+                            && L.all (frontierGraftSourceShape index first target destination identities solver) frontier
                         )
                       then Nothing
                       else
@@ -2175,7 +2210,7 @@ congruentExpansionGraftWith fragmentCheck first originalTarget root frontier sol
                                   else
                                     let remaining = L.foldlStrict (\nodes identity -> IM.delete identity nodes) (G.nodes current) (IM.keys images)
                                         next = G.mkGraph remaining (IM.union images (G.links current)) (G.nextId current)
-                                        indexed = patchIndexedNodes solver fresh []
+                                        indexed = patchIndexedNodes solver (indexedRows index fresh) []
                                      in Just (withGraph next indexed)
 
 expansionBottomGraft :: Int -> Int -> Int -> [(Int, Int)] -> Solver -> Maybe Solver
@@ -2189,10 +2224,10 @@ expansionBottomGraftWith ::
   [(Int, Int)] ->
   Solver ->
   Maybe Solver
-expansionBottomGraftWith = expansionBottomGraftUsing False
+expansionBottomGraftWith = expansionBottomGraftUsing IndexedGraft
 
 expansionBottomGraftUsing ::
-  Bool ->
+  GraftIndex ->
   (Int -> Maybe Int -> [(Int, Node)] -> Int -> Bool) ->
   Int ->
   Int ->
@@ -2200,21 +2235,20 @@ expansionBottomGraftUsing ::
   [(Int, Int)] ->
   Solver ->
   Maybe Solver
-expansionBottomGraftUsing prepared fragmentCheck first target root frontier solver =
+expansionBottomGraftUsing index fragmentCheck first target root frontier solver =
   let direct =
         if L.null frontier
-          then freshBottomGraftWith fragmentCheck first target root frontier solver
-          else case frontierIdentityGraftWith fragmentCheck first target root frontier solver of
+          then freshBottomGraftWith index fragmentCheck first target root frontier solver
+          else case frontierIdentityGraftWith index fragmentCheck first target root frontier solver of
             Just answer -> Just answer
             -- A copy prepared in this solve derives each proxy's kind from its
             -- source and checks presence of copied binders before installing it.
-            Nothing ->
-              if prepared
-                then frontierBottomGraftUsing False fragmentCheck first target root frontier solver
-                else frontierBottomGraft first target root frontier solver
+            Nothing -> case index of
+              PendingGraft _ _ -> frontierBottomGraftUsing index False fragmentCheck first target root frontier solver
+              IndexedGraft -> frontierBottomGraft first target root frontier solver
    in case direct of
         Just answer -> Just answer
-        Nothing -> congruentExpansionGraftWith fragmentCheck first target root frontier solver
+        Nothing -> congruentExpansionGraftWith index fragmentCheck first target root frontier solver
 
 instantiateWithFreshBottom :: Int -> Int -> Solver -> Either String Solver
 instantiateWithFreshBottom source target solver =
@@ -3940,7 +3974,9 @@ runInstantiationUsing pretty request =
                       fragmentCheck = preparedFragmentCheck first
                       scopeLift = case input of Supplied _ -> noScopeLift; Generated s _ -> scopeContains (scopeIndex s)
                       prepared = checkedKinds
-                      indexed = L.foldlStrict addNode (withGraph current solver) fresh
+                      binders = IS.fromList (L.mapMaybe (\(_, node) -> G.binder node) fresh)
+                      graftIndex = if prepared then PendingGraft fresh binders else IndexedGraft
+                      indexed = L.foldlStrict addNode (withGraph current solver) (indexedRows graftIndex fresh)
                       equations = L.append frontier [(root, target)]
                       oldTarget = G.resolve current target
                       targetIsScope = G.isGen (G.tag (G.nodeAtRepresentative current oldTarget oldTarget))
@@ -3968,7 +4004,7 @@ runInstantiationUsing pretty request =
                               LocalSolved solved -> Right (solved, cache)
                               LocalNeedsComponent _ quotient ->
                                 unifyPreparedFromQuotient cache equations solver current first fresh quotient
-                      ordinary = case expansionBottomGraftUsing prepared fragmentCheck first target root frontier indexed of
+                      ordinary = case expansionBottomGraftUsing graftIndex fragmentCheck first target root frontier indexed of
                         Just grafted -> Right (grafted, cache)
                         Nothing -> case scope of
                           Nothing -> component
