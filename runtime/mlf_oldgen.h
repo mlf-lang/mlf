@@ -401,8 +401,6 @@ static uintptr_t old_min_addr = UINTPTR_MAX;
 static uintptr_t old_max_addr = 0u;
 static uintptr_t old_addr_span = 0u;
 static uint8_t *old_dir_l1[OLD_DIR_L1_SIZE];
-static size_t old_dir_cache_l1 = SIZE_MAX;
-static const uint8_t *old_dir_cache_l2;
 
 static OldChunkHeader *old_chunks_head;
 static OldChunkHeader *old_free_chunk_hint;
@@ -611,12 +609,12 @@ static inline uintptr_t old_slot_base_in_span(const OldChunkHeader *ch,
  * 2-Level 48-Bit VA Chunk Directory (P0-2)
  * ============================================================================ */
 
-static inline uint8_t old_dir_lookup_inbounds(uintptr_t addr) {
+static inline uint8_t old_dir_get_slot_raw(uintptr_t addr) {
 #if UINTPTR_MAX > 0xFFFFFFFFu
     if ((addr >> 48) != 0u) return OLD_DIR_NONE;
 #endif
     size_t l1 = (size_t)((addr >> (OLD_CHUNK_SHIFT + OLD_DIR_L2_BITS)) & (OLD_DIR_L1_SIZE - 1u));
-    const uint8_t *l2 = (l1 == old_dir_cache_l1) ? old_dir_cache_l2 : old_dir_l1[l1];
+    const uint8_t *l2 = old_dir_l1[l1];
     if (!l2) return OLD_DIR_NONE;
     size_t l2i = (size_t)((addr >> OLD_CHUNK_SHIFT) & OLD_DIR_L2_MASK);
     return l2[l2i];
@@ -624,7 +622,7 @@ static inline uint8_t old_dir_lookup_inbounds(uintptr_t addr) {
 
 static inline uint8_t old_dir_lookup(uintptr_t addr) {
     if (MLF_UNLIKELY(addr - old_min_addr >= old_addr_span)) return OLD_DIR_NONE;
-    return old_dir_lookup_inbounds(addr);
+    return old_dir_get_slot_raw(addr);
 }
 
 static void old_dir_set_slot(uintptr_t slot_addr, uint8_t val) {
@@ -638,12 +636,7 @@ static void old_dir_set_slot(uintptr_t slot_addr, uint8_t val) {
         l2 = (uint8_t *)old_sys_calloc(OLD_DIR_L2_SIZE, 1u);
         if (!l2) old_oom("out of memory");
         old_dir_l1[l1] = l2;
-        old_dir_cache_l1 = l1;
-        old_dir_cache_l2 = l2;
         old_stats.meta_bytes += OLD_DIR_L2_SIZE;
-    } else if (val != OLD_DIR_NONE && old_dir_cache_l2 == NULL) {
-        old_dir_cache_l1 = l1;
-        old_dir_cache_l2 = l2;
     }
     size_t l2i = (size_t)((slot_addr >> OLD_CHUNK_SHIFT) & OLD_DIR_L2_MASK);
     l2[l2i] = val;
@@ -653,17 +646,6 @@ static void old_bounds_extend(uintptr_t lo, uintptr_t hi) {
     if (lo < old_min_addr) old_min_addr = lo;
     if (hi > old_max_addr) old_max_addr = hi;
     old_addr_span = (old_max_addr > old_min_addr) ? (old_max_addr - old_min_addr) : 0u;
-}
-
-static inline uint8_t old_dir_get_slot_raw(uintptr_t slot_addr) {
-#if UINTPTR_MAX > 0xFFFFFFFFu
-    if (MLF_UNLIKELY((slot_addr >> 48) != 0u)) return OLD_DIR_NONE;
-#endif
-    size_t l1 = (size_t)((slot_addr >> (OLD_CHUNK_SHIFT + OLD_DIR_L2_BITS)) & (OLD_DIR_L1_SIZE - 1u));
-    const uint8_t *l2 = old_dir_l1[l1];
-    if (MLF_UNLIKELY(!l2)) return OLD_DIR_NONE;
-    size_t l2i = (size_t)((slot_addr >> OLD_CHUNK_SHIFT) & OLD_DIR_L2_MASK);
-    return l2[l2i];
 }
 
 static void old_dir_set_range(uintptr_t lo, uintptr_t hi, uint8_t val, int only_if_large) {
@@ -1572,8 +1554,10 @@ static inline size_t old_obj_slot_size(const void *ptr, int is_large) {
 static inline void old_mark_obj_ptr(const void *raw_ptr) {
     uintptr_t raw = (uintptr_t)raw_ptr;
     if (!raw || (raw & 15u) != 0u) return;
-    if (raw - old_min_addr >= old_addr_span) return;
-    uint8_t d = old_dir_lookup_inbounds(raw);
+    /* Precise object edges usually hit the directory. The directory already
+     * rejects unmapped chunks and high bits. Reserve the bounds prefilter
+     * for scans with many non-heap candidates, such as stack words. */
+    uint8_t d = old_dir_get_slot_raw(raw);
     if (d == OLD_DIR_CHUNK) {
         OldChunkHeader *ch = (OldChunkHeader *)(raw & ~(uintptr_t)OLD_CHUNK_MASK);
         size_t g = (size_t)((raw & OLD_CHUNK_MASK) >> OLD_GRANULE_SHIFT);
@@ -1601,7 +1585,7 @@ static inline void old_mark_env_ptr(const void *env_ptr) {
         return;
     }
     if (raw - old_min_addr >= old_addr_span) return;
-    uint8_t d = old_dir_lookup_inbounds(raw);
+    uint8_t d = old_dir_get_slot_raw(raw);
     if (d == OLD_DIR_CHUNK) {
         OldChunkHeader *ch = (OldChunkHeader *)(raw & ~(uintptr_t)OLD_CHUNK_MASK);
         size_t g = (size_t)((raw & OLD_CHUNK_MASK) >> OLD_GRANULE_SHIFT);
@@ -1622,7 +1606,7 @@ static inline void old_mark_env_or_obj_ptr(const void *ptr) {
     if (!ptr || (((uintptr_t)ptr & 7u) != 0u)) return;
     uintptr_t raw = (uintptr_t)ptr & ~(uintptr_t)8u;
     if (!raw || raw - old_min_addr >= old_addr_span) return;
-    uint8_t d = old_dir_lookup_inbounds(raw);
+    uint8_t d = old_dir_get_slot_raw(raw);
     if (d == OLD_DIR_CHUNK) {
         OldChunkHeader *ch = (OldChunkHeader *)(raw & ~(uintptr_t)OLD_CHUNK_MASK);
         size_t off = (size_t)(raw & OLD_CHUNK_MASK);
@@ -1644,7 +1628,7 @@ static inline void old_mark_ptr_array_ptr(const void *cells) {
     uintptr_t p = (uintptr_t)cells;
     if (MLF_UNLIKELY(!p || (p & 15u) != 0u || p == (uintptr_t)old_empty_ptr_array_sentinel)) return;
     if (MLF_UNLIKELY(p - old_min_addr >= old_addr_span)) return;
-    uint8_t d = old_dir_lookup_inbounds(p);
+    uint8_t d = old_dir_get_slot_raw(p);
     if (MLF_LIKELY(d == OLD_DIR_CHUNK)) {
         uintptr_t base = p - sizeof(OldAuxPrefix);
         OldChunkHeader *ch = (OldChunkHeader *)(base & ~(uintptr_t)OLD_CHUNK_MASK);
@@ -1664,7 +1648,7 @@ static inline void old_mark_raw_leaf(const void *ptr) {
     uintptr_t p = (uintptr_t)ptr;
     if (!p || p == (uintptr_t)old_empty_raw_sentinel) return;
     if (MLF_UNLIKELY(p - old_min_addr >= old_addr_span)) return;
-    uint8_t d = old_dir_lookup_inbounds(p);
+    uint8_t d = old_dir_get_slot_raw(p);
     if (MLF_LIKELY(d == OLD_DIR_CHUNK)) {
         OldChunkHeader *ch = (OldChunkHeader *)(p & ~(uintptr_t)OLD_CHUNK_MASK);
         size_t off = (size_t)(p & OLD_CHUNK_MASK);
@@ -1692,7 +1676,7 @@ static inline void old_mark_raw_leaf(const void *ptr) {
 static inline void old_mark_completion_ptr(const void *ptr) {
     uintptr_t p = (uintptr_t)ptr;
     if (MLF_UNLIKELY(!p || (p & 15u) != 0u || p - old_min_addr >= old_addr_span)) return;
-    uint8_t d = old_dir_lookup_inbounds(p);
+    uint8_t d = old_dir_get_slot_raw(p);
     if (MLF_LIKELY(d == OLD_DIR_CHUNK)) {
         uintptr_t base = p - sizeof(OldAuxPrefix);
         OldChunkHeader *ch = (OldChunkHeader *)(base & ~(uintptr_t)OLD_CHUNK_MASK);
@@ -1714,7 +1698,7 @@ static inline void old_mark_completion_ptr(const void *ptr) {
 static void old_mark_conservative_word(uintptr_t w) {
     /* P0-7: Bounds check FIRST — do NOT pre-reject (w & 7) != 0 before checking SPAN_RAW! */
     if (MLF_LIKELY(w - old_min_addr >= old_addr_span)) return;
-    uint8_t d = old_dir_lookup_inbounds(w);
+    uint8_t d = old_dir_get_slot_raw(w);
     if (d == OLD_DIR_NONE) return;
 
     if (d == OLD_DIR_CHUNK) {
@@ -1806,20 +1790,12 @@ static MLF_NOINLINE MLF_NO_ASAN void old_scan_c_stack(uintptr_t stack_top) {
  * Mark Drain & Overflow Fallback (OPT-2 + P1-5)
  * ============================================================================ */
 
-static void old_trace_item(uintptr_t item) {
+static MLF_NOINLINE void old_trace_other_item(uintptr_t item) {
     uint32_t kind = (uint32_t)(item & OLD_MARK_KIND_MASK);
     int is_large = (item & OLD_MARK_LARGE_BIT) != 0u;
     uintptr_t addr = item & OLD_MARK_PTR_MASK;
 
     switch (kind) {
-    case OLD_SPAN_OBJ: {
-#ifdef MLF_OLDGEN_TRACE_OBJ_FN
-        MLF_OLDGEN_TRACE_OBJ_FN((void *)addr, 0u, is_large);
-#else
-        if (old_hooks.trace_obj) old_hooks.trace_obj((void *)addr, old_obj_slot_size((const void *)addr, is_large), is_large);
-#endif
-        break;
-    }
     case OLD_SPAN_ENV:
 #ifdef MLF_OLDGEN_TRACE_ENV_FN
         MLF_OLDGEN_TRACE_ENV_FN((void *)addr);
@@ -1869,6 +1845,22 @@ static void old_trace_item(uintptr_t item) {
     default:
         break;
     }
+}
+
+/* Keep common object marking in the batched drain. Other span kinds
+ * use the same dispatch as the overflow rescan. */
+static inline void old_trace_item(uintptr_t item) {
+    if ((item & OLD_MARK_KIND_MASK) != OLD_SPAN_OBJ) {
+        old_trace_other_item(item);
+        return;
+    }
+    int is_large = (item & OLD_MARK_LARGE_BIT) != 0u;
+    uintptr_t addr = item & OLD_MARK_PTR_MASK;
+#ifdef MLF_OLDGEN_TRACE_OBJ_FN
+    MLF_OLDGEN_TRACE_OBJ_FN((void *)addr, 0u, is_large);
+#else
+    if (old_hooks.trace_obj) old_hooks.trace_obj((void *)addr, old_obj_slot_size((const void *)addr, is_large), is_large);
+#endif
 }
 
 static MLF_HOT void old_drain_mark_stack(void) {
