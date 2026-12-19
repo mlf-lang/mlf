@@ -667,17 +667,24 @@ columnRows graph tables keys hashes counts targets remaining payloads ordinal bu
   _ -> Left "query column lengths"
 
 restoreSnapshot rows = do
-  let byDescriptor = IM.fromList (map (\(StoredRow k name digest _ _) -> (k, (name, digest))) rows)
-      readEdge k = case IM.lookup k byDescriptor of
-        Just edge -> Right edge
-        Nothing -> Left "unpublished query dependency"
-      restore (StoredRow _ name digest edges payload) = do
-        reads <- traverseEither readEdge edges
-        Right (QueryNode name digest reads payload)
-  nodes <- traverseEither restore rows
-  let names = map nodeKey nodes; table = M.fromList compareString (zip names nodes)
+  -- Each descriptor supplies its checked identity, digest and row number
+  -- together. Keep those ordinals for cycle validation rather than resolving
+  -- the same edges a second time by expanded name.
+  let index i (StoredRow k name digest _ _) = (k, ((name, digest), V.fromInt i))
+      byDescriptor = IM.fromList (mapIndexed index rows)
+      restore (StoredRow _ name digest edges payload) =
+        let collect pending reads resolved = case pending of
+              [] -> Right (QueryNode name digest (reverse reads) payload, reverse resolved)
+              key : rest -> case IM.lookup key byDescriptor of
+                Nothing -> Left "unpublished query dependency"
+                Just (edge, target) -> collect rest (edge : reads) (target : resolved)
+         in collect edges [] []
+  restored <- traverseEither restore rows
+  let nodes = map fst restored
+      names = map nodeKey nodes
+      table = M.fromList compareString (zip names nodes)
   ensure (length names == M.size table) "duplicate query node"
-  validateClosure table
+  validateResolvedReads (map snd restored)
   Right (table, eqList eqString names (M.keys table))
 
 listAt graph index = do
@@ -829,16 +836,19 @@ resolveQueryReads nodes =
 
 resolveClosure nodes = do
   rows <- resolveQueryReads nodes
+  validateResolvedReads rows
+  Right rows
+
+validateResolvedReads :: [[V.Index QueryId]] -> Either String ()
+validateResolvedReads rows =
   let edges = V.fromList rows
-  _ <-
-    runST
+   in runST
       ( stBind
           (V.fixedFilled (V.count edges) Unseen)
           ( \marks ->
               visit edges marks (V.indices edges) []
           )
       )
-  Right rows
 
 -- Roots and reads are already bounded by the row and edge inventories. Keep
 -- a cursor into the siblings of each active vertex instead of recursing down
