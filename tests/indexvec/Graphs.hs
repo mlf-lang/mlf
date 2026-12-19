@@ -4266,6 +4266,22 @@ denseGraphPlanChecks = do
     actual <- snapshot planned
     check "planned and decoded postorder IDs, values, depths and resource charges" expected actual
 
+  -- The same integer may occur as a tag, a literal and a child ID.
+  -- Keep empty constructors distinct even in the long-column planner.
+  let tags = [0,1,65535,65536,2147483647]
+      cells = concat [[W.VInt t,W.VNode t [],W.VNode t [W.VInt t],W.VNode t [W.VInt t,W.VInt t]] | t <- tags]
+      column = W.VNode 0 (take 2048 (cycle (map (\t -> W.VNode t []) (take 3 tags))))
+      repeated = cells ++ [column,column] ++ cells
+  graph <- require (W.planGraph W.defaultLimits repeated)
+  check "empty nodes share only identical tags" 21 (W.graphNodeCount graph)
+  check "empty nodes keep their first postorder ID"
+    ([0..19] ++ [20,20] ++ [0..19]) (W.graphRoots graph)
+  wire <- W.encode W.defaultLimits 8 repeated >>= require
+  restored <- W.decodeGraph W.defaultLimits 8 wire >>= require
+  expected <- snapshot graph
+  actual <- snapshot restored
+  check "empty nodes preserve work and ordered edges in the writer and reader" expected actual
+
 applicationPatternChecks = do
   let named text fields = W.VNode 82 [W.VText text,W.VNode 1 fields]
       names = [named "A" [],named "長😀" [],named "A" [],named "長😀" [W.VInt 2],named "A" []]

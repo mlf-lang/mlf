@@ -558,6 +558,8 @@ internIndexedInsert entry index (EntryIndex buckets) =
 -- identity. Other constructors keep hash-narrowed, full-key comparison.
 -- Packed keys use two arity bits, disjoint fixed-width tag/child fields,
 -- and at most 63 bits. These are indexes only; wire entries are unchanged.
+-- Nullary constructors recur throughout otherwise unrelated trees.
+-- Keep their exact tag index shallow and independent of child IDs.
 data NodeIndex = NodeIndex (KeyIndex Int) (KeyIndex Int) (KeyIndex Int) (KeyIndex Int) EntryIndex
 
 emptyNodeIndex = NodeIndex KeyEmpty KeyEmpty KeyEmpty KeyEmpty emptyEntryIndex
@@ -566,7 +568,6 @@ shortNodeKey tag children =
   if tag < 0 || tag >= 65536
     then Nothing
     else case children of
-      [] -> Just (shiftLInt tag 2)
       [a] ->
         if a >= 0 && a < 4194304
           then Just (orInt 1 (orInt (shiftLInt tag 2) (shiftLInt a 18)))
@@ -590,31 +591,36 @@ shortNodeKey tag children =
       _ -> Nothing
 
 internNodeInsert :: Entry -> Int -> NodeIndex -> Either Int NodeIndex
-internNodeInsert entry value (NodeIndex ints bits texts short constructors) = case entry of
+internNodeInsert entry value (NodeIndex ints bits nullary short constructors) = case entry of
   EInt key ->
     let found = keyLookupInt key ints
      in if found >= 0
           then Left found
-          else Right (NodeIndex (keyInsert key value ints) bits texts short constructors)
+          else Right (NodeIndex (keyInsert key value ints) bits nullary short constructors)
   EBits key ->
     let found = keyLookupInt key bits
      in if found >= 0
           then Left found
-          else Right (NodeIndex ints (keyInsert key value bits) texts short constructors)
-  EText key ->
-    let found = keyLookupInt key texts
+          else Right (NodeIndex ints (keyInsert key value bits) nullary short constructors)
+  -- Text occupies its own symbol slot in both planners. Keep the
+  -- general index total for an explicitly supplied EText entry.
+  EText _ -> case internIndexedInsert entry value constructors of
+    Left old -> Left old
+    Right next -> Right (NodeIndex ints bits nullary short next)
+  ENode key [] ->
+    let found = keyLookupInt key nullary
      in if found >= 0
           then Left found
-          else Right (NodeIndex ints bits (keyInsert key value texts) short constructors)
+          else Right (NodeIndex ints bits (keyInsert key value nullary) short constructors)
   ENode tag children -> case shortNodeKey tag children of
     Just key ->
       let found = keyLookupInt key short
        in if found >= 0
             then Left found
-            else Right (NodeIndex ints bits texts (keyInsert key value short) constructors)
+            else Right (NodeIndex ints bits nullary (keyInsert key value short) constructors)
     Nothing -> case internIndexedInsert entry value constructors of
       Left old -> Left old
-      Right next -> Right (NodeIndex ints bits texts short next)
+      Right next -> Right (NodeIndex ints bits nullary short next)
 
 data PlanState = PlanState !SymbolState !NodeState !Int
 
@@ -1358,7 +1364,7 @@ advancePlan limits tasks stack state = case tasks of
 -- These shapes cannot update the atom caches. Misses and tight limits
 -- return to planOne before forcing an inadmissible child.
 planColumn limits depth values rest stack (PlanState symbols nodes work) = case nodes of
-  Nodes (NodeIndex ints _ _ short _) _ _ _ _ _ ->
+  Nodes (NodeIndex ints _ nullary short _) _ _ _ _ _ ->
     let room = maxDepth limits - depth
         budget = maxExpandedWork limits
         -- Delay both directories until a run has already paid for its
@@ -1398,7 +1404,7 @@ planColumn limits depth values rest stack (PlanState symbols nodes work) = case 
                                   if tag < 0 || tag >= 65536
                                     then ordinary
                                     else case children of
-                                      [] -> tagId tag [] 1
+                                      [] -> reuse (keyLookupInt tag nullary) 1
                                       [VInt n] ->
                                         if used - work < 1024 || n < 0 || n >= 1024
                                           then tagId tag [keyLookupInt n ints] 2
