@@ -2757,7 +2757,9 @@ groundInferredRows datatypes declared count imported definitions reason = do
   let pending = filter groundUnsignedMember definitions
       unsigned = map (\(_, (i, (n, mode, rhs))) -> (DeclRef i n, mode, rhs)) pending
       components = Dependency.recursiveMemberGroups (Dependency.valueOccurrences False False) unsigned
-  ensure (length pending > 1 && length components == 1) reason
+  -- A self-recursive singleton has no other caller inside this group.
+  -- Keep mixed groups with one unsigned member on the forwarder policy.
+  ensure ((length definitions == 1 || length pending > 1) && length components == 1) reason
   let fresh (reversed, state) row@(ordinal, (i, (name, mode, rhs))) = case mode of
         InferRecursive -> do
           case M.lookup compareInt (V.toInt i) declared of
