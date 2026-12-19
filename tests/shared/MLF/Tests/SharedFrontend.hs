@@ -1952,6 +1952,11 @@ module MLF.Tests.SharedFrontend where {
       (local (conditional (SApp lexical (SBoolLit True)) (app lexical 7) (SIntLit 0))) 7;
     run "repeated polymorphic local at the same type" False ordinary
       (indexed (add (app owned 7) (app (SGlobal a "id") 8))) 15;
+    let { localId = Binder (Index.fromInt 35) "id"; arg = Binder (Index.fromInt 36) "x";
+          ref = SLocalUse localId;
+          scoped body = SLocalLet localId (SLocalLambda arg Nothing (SLocalUse arg)) body };
+    run "signed local slot instantiated at Bool and Int" False selected
+      (scoped (conditional (SApp ref (SBoolLit True)) (app ref 9) (SIntLit 0))) 9;
     run "repeated closed local stays specialized" True selected
       (SLet "f" (SLam "x" Nothing (add (SVar "x") (SIntLit 1)))
         (add (app (SVar "f") 7) (app (SVar "f") 9))) 18;

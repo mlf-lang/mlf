@@ -1934,6 +1934,13 @@ groundInferApplication inspect context =
         GroundModuleContext localLets datatypes givens select -> groundInferWith inspect context localLets datatypes givens select
    in infer context
 
+-- A resolved local has an unambiguous slot for every explicit occurrence.
+-- Reuse its own quantified scheme at each use, including in signed bodies.
+-- Keep the strict direct checker and the lexical single-use policy intact.
+resolvedLetPolicy policy = case policy of
+  GroundSingleUseLets -> GroundGeneralizeLets
+  _ -> policy
+
 groundInferWith inspect context localLets datatypes givens select globals names state expression = case expression of
   SLocalUse (Binder i _) -> groundUse state (IM.lookup (V.toInt i) (groundLocalSlots context))
   SLocalLambda binder annotation body ->
@@ -1959,7 +1966,7 @@ groundInferWith inspect context localLets datatypes givens select globals names 
           _ -> False
       )
       context
-      localLets
+      (resolvedLetPolicy localLets)
       globals
       names
       state
@@ -2262,6 +2269,7 @@ groundLetRecursiveIn slot context globals names state identity hint rhs body = d
         GroundLocals _ outer -> generalizing outer
         GroundContext GroundGeneralizeLets _ _ -> True
         GroundModuleContext GroundGeneralizeLets _ _ _ -> True
+        GroundModuleContext GroundSingleUseLets _ _ _ -> case slot of Just _ -> True; Nothing -> False
         _ -> False
       extended = generalizing context
       function value = case value of
@@ -2367,8 +2375,8 @@ groundDeclaredBody annotation expression = case expression of
 groundAbstract prefix term = foldr (\(v, bound) -> XTypeAbs v bound) term prefix
 
 -- The conservative signed checker admits only already-monomorphic local
--- lets. Dispatch may also specialize one explicit use, but it must seal
--- that use and target-check the same result before publishing a fragment.
+-- lets. Dispatch may also specialize one explicit use or instantiate a
+-- resolved local. All such uses must seal and pass the target checker.
 groundIndexed = groundIndexedUsing GroundMonomorphicLets Nothing
 
 groundIndexedIn = groundIndexedUsing GroundSingleUseLets
