@@ -196,22 +196,22 @@ initialDenseSolver graph scopes entries low high = do
   stReturn (mkSolver graph structural binding scopes)
 
 prepare :: Graph -> Either String Solver
-prepare input =
-  G.bindE
-    (G.validateGraph input)
-    ( \ignored ->
-        if L.any (\n -> IM.member n (G.links input)) (IM.keys (G.nodes input))
-          then Left "live graph identities cannot also be aliases"
-          else
-            if L.any (\n -> (n >= G.nextId input)) (IM.keys (G.nodes input))
-              then Left "fresh identity counter overlaps graph nodes"
-              else
-                if L.any (\n -> (n >= G.nextId input)) (IM.keys (G.links input))
-                  then Left "fresh identity counter overlaps graph aliases"
-                  else
-                    let canonical = G.canonicalize input
-                     in Right (initialSolver canonical)
-    )
+prepare input = do
+  G.validateGraph input
+  let nodes = G.nodes input; links = G.links input; fresh = G.nextId input
+      noAliases = IM.null links
+  G.check
+    (noAliases || IM.allWithKey (\n _ -> IM.notMember n links) nodes)
+    "live graph identities cannot also be aliases"
+  G.check (IM.allWithKey (\n _ -> n < fresh) nodes) "fresh identity counter overlaps graph nodes"
+  G.check (IM.allWithKey (\n _ -> n < fresh) links) "fresh identity counter overlaps graph aliases"
+  -- With no aliases every structural child is already canonical. Preserve
+  -- strict node fields without rebuilding every tag and Patricia branch.
+  let canonical =
+        if noAliases
+          then seq (IM.allWithKey (\_ v -> seq (G.strictNode v) True) nodes) input
+          else G.canonicalize input
+  Right (initialSolver canonical)
 
 mapEntriesFromTree :: forall a. Int -> IntMapTree a -> [(Int, a)] -> [(Int, a)]
 mapEntriesFromTree low tree acc = case tree of
