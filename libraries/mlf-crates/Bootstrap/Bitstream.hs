@@ -794,9 +794,11 @@ planEntry ::
   Entry ->
   PlanState ->
   Either String PlanProgress
-planEntry limits tasks stack entry state@(PlanState symbols (Nodes keys entries count edges saved pages) work) =
+planEntry limits tasks stack entry state = planEntryFor 24 limits tasks stack entry state
+
+planEntryFor remaining limits tasks stack entry state@(PlanState symbols (Nodes keys entries count edges saved pages) work) =
   case internPlannedDirect entry keys count entries pages of
-    Left index -> planId limits tasks stack index state
+    Left index -> planIdFor remaining limits tasks stack index state
     Right updatedKeys -> do
       ensure (count < maxNodes limits) "binary node count limit exceeded"
       let arity = entryEdges entry
@@ -808,7 +810,8 @@ planEntry limits tasks stack entry state@(PlanState symbols (Nodes keys entries 
         nextCount
         ( seq
             nextEdges
-            ( planId
+            ( planIdFor
+                remaining
                 limits
                 tasks
                 stack
@@ -1105,9 +1108,42 @@ rememberComposition children identity saved = case saved of
     Nothing -> saved
   _ -> saved
 
-tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes keys entries count edges saved pages) work) ordinary =
+-- Most constructors are unrelated to any cached atom. Inspect only the
+-- active descriptor tags before building the speculative matcher's state.
+-- This preserves proof precedence even when descriptors share a tag.
+atomCandidate tag (PlanState _ (Nodes _ _ _ _ saved _) _) = case saved of
+  NoAtomIds -> False
+  AtomIds name _ primitive _ _ _ _ named proofs ->
+    (case proofs of ProofAtoms first _ _ _ _ _ _ -> tag == first; NoProofAtoms -> False)
+      || tag == primitive
+      || tag == name
+      || (case named of NamedAtoms key _ -> tag == key; NoNamedAtoms -> False)
+
+planChildren limits depth tag children stack following state =
+  let cap = min (maxEdges limits) (maxExpandedWork limits - 1)
+      walk arity = continuePlan (EncodeValues (depth + 1) children : EncodeClose tag arity : following) stack state
+   in if cap < 2
+        then do arity <- boundedLength cap children; walk arity
+        else case children of
+          [] -> planEntry limits following stack (ENode tag []) state
+          [a] ->
+            continuePlan
+              (EncodeOne (depth + 1) a : EncodeClose tag 1 : following)
+              stack
+              state
+          [a, b] ->
+            continuePlan
+              (EncodeOne (depth + 1) a : EncodeRight (depth + 1) tag b : following)
+              stack
+              state
+          _ : _ : _ : more ->
+            if cap == 2
+              then Left "binary list count limit exceeded"
+              else do arity <- boundedLengthAt cap 3 more; walk arity
+
+tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes keys entries count edges saved pages) work) =
   case saved of
-    NoAtomIds -> ordinary rest
+    NoAtomIds -> planChildren limits depth tag children stack rest state
     AtomIds nameTag namePair primitiveTag opcodeTag emptyTag primitive names named proofs ->
       let isNamed = case named of NamedAtoms namedTag _ -> tag == namedTag; NoNamedAtoms -> False
           available = maxExpandedWork limits - work
@@ -1127,7 +1163,7 @@ tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes key
               && maxEdges limits
               - edges
               >= 3
-          remember = ordinary (EncodeRemember tag children : rest)
+          remember = planChildren limits depth tag children stack (EncodeRemember tag children : rest) state
           reuse amount index = do
             next <- charge limits amount state
             planId limits rest stack index next
@@ -1143,7 +1179,7 @@ tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes key
               Just (expected, bytes, index) ->
                 let textWork = textOccurrenceWork limits bytes
                  in if textWork > available - 3
-                      then ordinary rest
+                      then planChildren limits depth tag children stack rest state
                       else case text of
                         VText hint -> if eqString expected hint then reuse (3 + textWork) index else remember
                         _ -> remember
@@ -1154,20 +1190,20 @@ tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes key
                 Just (bytes, index) ->
                   let textWork = textOccurrenceWork limits bytes
                    in if textWork > available - 2
-                        then ordinary rest
+                        then planChildren limits depth tag children stack rest state
                         else if atomEmpty emptyTag second then reuse (2 + textWork) index else remember
-              NoNamedAtoms -> ordinary rest
+              NoNamedAtoms -> planChildren limits depth tag children stack rest state
             _ -> remember
           -- Check room for the whole shape before looking into it. Only an
           -- already admitted name may skip the six descendant node charges.
           compound inner bottom ctor elim cache first = case cache of
-            NoProofCache -> ordinary rest
+            NoProofCache -> planChildren limits depth tag children stack rest state
             _ -> case first of
               VNode firstTag _ ->
                 if firstTag /= tag
-                  then ordinary rest
+                  then planChildren limits depth tag children stack rest state
                   else
-                    let record = ordinary (EncodeComposition children : rest)
+                    let record = planChildren limits depth tag children stack (EncodeComposition children : rest) state
                      in case cache of
                           LastProof key height size cost identity last ->
                             let proofWork = subtreeOccurrenceWork limits size cost
@@ -1185,7 +1221,7 @@ tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes key
                                   || proofWork
                                   - 1
                                   > available
-                                  then ordinary rest
+                                  then planChildren limits depth tag children stack rest state
                                   else
                                     if matchesProof tag inner bottom ctor emptyTag elim key children
                                       then
@@ -1205,7 +1241,7 @@ tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes key
                                               planId limits rest stack identity next
                                       else record
                           _ -> record
-              _ -> ordinary rest
+              _ -> planChildren limits depth tag children stack rest state
           tryProof inner bottom ctor elim previous cache = case children of
             [first, end] -> case proofField inner bottom ctor first of
               Nothing -> compound inner bottom ctor elim cache first
@@ -1214,36 +1250,36 @@ tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes key
                 Just (expected, bytes, index) ->
                   let textWork = textOccurrenceWork limits bytes
                    in if textWork > available - 6
-                        then ordinary rest
+                        then planChildren limits depth tag children stack rest state
                         else
                           if not (eqString expected name)
                             then remember
                             else
                               if atomEmpty emptyTag args && atomEmpty elim end
                                 then reuse (6 + textWork) index
-                                else ordinary rest
-            _ -> ordinary rest
+                                else planChildren limits depth tag children stack rest state
+            _ -> planChildren limits depth tag children stack rest state
           ordinaryAtoms =
             if (tag /= primitiveTag && tag /= nameTag && not isNamed) || not enoughRoom
-              then ordinary rest
+              then planChildren limits depth tag children stack rest state
               else do
                 let cap = min (maxEdges limits) (maxExpandedWork limits - 1)
                 arity <- boundedLength cap children
                 if tag == primitiveTag && arity == 2
                   then case children of
                     [first, second] -> usePrimitive first second
-                    _ -> ordinary rest
+                    _ -> planChildren limits depth tag children stack rest state
                   else
                     if tag == nameTag && arity == 1
                       then case children of
                         [first] -> useName first
-                        _ -> ordinary rest
+                        _ -> planChildren limits depth tag children stack rest state
                       else
                         if isNamed && arity == 2
                           then case children of
                             [first, second] -> useNamed first second
-                            _ -> ordinary rest
-                          else ordinary rest
+                            _ -> planChildren limits depth tag children stack rest state
+                          else planChildren limits depth tag children stack rest state
        in case proofs of
             ProofAtoms thenTag inner bottom ctor elim previous cache ->
               if tag
@@ -1487,7 +1523,12 @@ planRepeatedLeft limits depth outerTag value tasks stack identity state@(PlanSta
    in case nodes of Nodes _ entries count edges saved pages -> inspect count edges saved entries pages
 
 planId :: Limits -> [EncodeTask] -> [Int] -> Int -> PlanState -> Either String PlanProgress
-planId limits tasks stack index state = case tasks of
+planId limits tasks stack index state = planIdFor 24 limits tasks stack index state
+
+-- Adjacent closes need neither an intermediate task nor another scheduling
+-- round. Bound this mutual recursion independently of the admitted depth,
+-- including on native backends without cross-function tail calls.
+planIdFor remaining limits tasks stack index state = case tasks of
   EncodeRight depth tag right : rest ->
     let pending = EncodePair tag index : rest
         ordinary = continuePlan (EncodeOne depth right : pending) stack state
@@ -1498,9 +1539,15 @@ planId limits tasks stack index state = case tasks of
               else ordinary
           _ -> ordinary
   EncodePair tag left : rest ->
-    continuePlan (EncodeEntry (ENode tag [left, index]) : rest) stack state
+    let entry = ENode tag [left, index]
+     in if remaining > 0
+          then planEntryFor (remaining - 1) limits rest stack entry state
+          else continuePlan (EncodeEntry entry : rest) stack state
   EncodeClose tag 1 : rest ->
-    continuePlan (EncodeEntry (ENode tag [index]) : rest) stack state
+    let entry = ENode tag [index]
+     in if remaining > 0
+          then planEntryFor (remaining - 1) limits rest stack entry state
+          else continuePlan (EncodeEntry entry : rest) stack state
   _ -> continuePlan tasks (index : stack) state
 
 planOne :: Limits -> Int -> Value -> [EncodeTask] -> [Int] -> PlanState -> Either String PlanProgress
@@ -1510,28 +1557,9 @@ planOne limits depth value rest stack state = do
   case value of
     VNode tag children -> do
       ensure (tag >= 0 && tag <= 2147483647) "binary constructor tag out of range"
-      let childrenWith following =
-            let cap = min (maxEdges limits) (maxExpandedWork limits - 1)
-                walk arity = continuePlan (EncodeValues (depth + 1) children : EncodeClose tag arity : following) stack charged
-             in if cap < 2
-                  then do arity <- boundedLength cap children; walk arity
-                  else case children of
-                    [] -> planEntry limits following stack (ENode tag []) charged
-                    [a] ->
-                      continuePlan
-                        (EncodeOne (depth + 1) a : EncodeClose tag 1 : following)
-                        stack
-                        charged
-                    [a, b] ->
-                      continuePlan
-                        (EncodeOne (depth + 1) a : EncodeRight (depth + 1) tag b : following)
-                        stack
-                        charged
-                    _ : _ : _ : more ->
-                      if cap == 2
-                        then Left "binary list count limit exceeded"
-                        else do arity <- boundedLengthAt cap 3 more; walk arity
-       in tryAtom limits depth tag children stack rest charged childrenWith
+      if atomCandidate tag charged
+        then tryAtom limits depth tag children stack rest charged
+        else planChildren limits depth tag children stack rest charged
     VText text -> planText limits rest stack text charged
     VInt valueInt -> planEntry limits rest stack (EInt valueInt) charged
     VBits bits -> planEntry limits rest stack (EBits bits) charged
