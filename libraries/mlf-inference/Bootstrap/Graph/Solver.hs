@@ -1423,7 +1423,35 @@ solverUnifyPretty :: [(Int, Int)] -> Solver -> Either String Solver
 solverUnifyPretty = solverUnifyUsing True
 
 solverUnifyUsing :: Bool -> [(Int, Int)] -> Solver -> Either String Solver
-solverUnifyUsing pretty equations solver =
+solverUnifyUsing = unifyEquationsWith unifyDistinctUsing
+
+-- A validated file graph has the same prerequisites as an expansion with
+-- an empty fresh fragment. Its equations can touch several type components,
+-- but every change still starts at a quotient class. Keep the old Gen tree
+-- and let the local rebinder update the touched nodes and reverse edges.
+-- Failed attempts replay the ordered component projection for diagnostics.
+unifyFileEquations :: Bool -> [(Int, Int)] -> Solver -> Either String Solver
+unifyFileEquations = unifyEquationsWith unifyFileTypes
+
+unifyFileTypes :: Bool -> [(Int, Int)] -> Solver -> Either String Solver
+unifyFileTypes pretty pending solver =
+  let old = graph solver
+      isType n = L.not (G.isGen (G.tag (G.nodeAtRepresentative old n n)))
+      local = solveLocalExpansionDemandUsing pretty CompareSurvivors True (scopeContains (scopeIndex solver)) False pending solver old []
+      ordinary = unifyDistinctUsing pretty pending solver
+   in if L.all (\(a, b) -> isType a && isType b) pending
+        then case local of
+          Right (LocalSolved solved) -> Right solved
+          _ -> ordinary
+        else ordinary
+
+unifyEquationsWith ::
+  (Bool -> [(Int, Int)] -> Solver -> Either String Solver) ->
+  Bool ->
+  [(Int, Int)] ->
+  Solver ->
+  Either String Solver
+unifyEquationsWith distinct pretty equations solver =
   let old = graph solver
    in let canonical =
             L.map
@@ -1447,7 +1475,7 @@ solverUnifyUsing pretty equations solver =
                         canonical
                  in case pending of
                       [] -> Right solver
-                      first : rest -> unifyDistinctUsing pretty pending solver
+                      first : rest -> distinct pretty pending solver
             )
 
 unify :: [(Int, Int)] -> Solver -> Either String Solver
@@ -3205,7 +3233,11 @@ closeLocalQuotientUsing scopeLift solver current before skeleton fresh = do
         if IS.size missing == 0
           then Right placements
           else
-            if IS.size more == 0
+            -- The initial file equations have no fresh copy. One lifted
+            -- binder can expose another at every level of a deep type.
+            -- Replaying the component rebinder computes all such lifts in
+            -- one pass instead of rediscovering the entire spine per level.
+            if L.null fresh || IS.size more == 0
               then Left "ill-dominated local edge"
               else place (IS.union widened more)
   -- Each new structural cycle goes through a merged class.
@@ -3975,22 +4007,22 @@ runInstantiationUsing pretty request =
                                     else ordinary
                         )
               )
-      generated demandFor input equations steps = do
+      generated unifyInitial demandFor input equations steps = do
         prepared <- prepare input
-        initial <- solverUnifyUsing pretty equations prepared
+        initial <- unifyInitial pretty equations prepared
         G.foldE (advance (demandFor (graph initial))) (initial, emptyUnificationCache) steps
    in case request of
         ExpandOne cache source target solver -> expanded (Supplied solver) cache source target
         CloseOne cache source target solver -> closed (Supplied solver) cache source target
-        SolveGenerated input equations steps -> generated (\_ -> CompareSurvivors) input equations steps
-        SolveFileGraph input equations steps -> generated sourcePayloads input equations steps
+        SolveGenerated input equations steps -> generated solverUnifyUsing (\_ -> CompareSurvivors) input equations steps
+        SolveFileGraph input equations steps -> generated unifyFileEquations sourcePayloads input equations steps
         ContinueFileGraph previous exports input equations steps ->
           let prevCount = IM.size (G.nodes (graph previous))
               addedCount = IM.size (G.nodes input) - prevCount
            in if prevCount >= 256 && addedCount >= 0 && addedCount * 4 <= prevCount
                 then case prepareContinuation previous exports input of
                   Right prepared -> do
-                    initial <- solverUnifyUsing pretty equations prepared
+                    initial <- unifyFileEquations pretty equations prepared
                     G.foldE (advance (sourcePayloads (graph initial))) (initial, emptyUnificationCache) steps
-                  Left _ -> generated sourcePayloads input equations steps
-                else generated sourcePayloads input equations steps
+                  Left _ -> generated unifyFileEquations sourcePayloads input equations steps
+                else generated unifyFileEquations sourcePayloads input equations steps

@@ -903,6 +903,17 @@ entry x = let {{ apply = partial x }} in
   addInt (apply x (panic "unused argument")) (apply (subInt 0 x) (panic "unused argument"));
 """
         return HEADER + declarations + MAIN
+    elif family == 'inferred_branch_parameters':
+        # Branches equate independent parameter types before instantiation.
+        def choose(lo, hi):
+            if lo == hi:
+                return f'y{lo}'
+            mid = (lo + hi + 1) // 2
+            return f'if ltInt key {mid} then ({choose(lo, mid-1)}) else ({choose(mid, hi)})'
+        parameters = ' '.join(f'y{i}' for i in range(n+1))
+        arguments = ' '.join(f'(addInt x {i})' for i in range(n+1))
+        declarations = f'choose key {parameters} = {choose(0,n)};\n'
+        expression = f'choose x {arguments}'
     elif family == 'polymorphic_fanout':
         terms = [f'apply (apply measure value) (addInt base {i})' for i in range(n)]
         total = balanced(terms, lambda left, right: f'addInt ({left}) ({right})')
@@ -1604,6 +1615,8 @@ def expected(family, n, x):
         quadratic = n*(n+1)*(2*n+1)//6
         total = 2*(x*linear + quadratic)
         return (total + 2**63) % 2**64 - 2**63
+    if family == 'inferred_branch_parameters':
+        return (x + min(n, max(0, x)) + 2**63) % 2**64 - 2**63
     if family == 'polymorphic_fanout':
         offsets = n*x + n*(n-1)//2
         return n*x + offsets + (offsets if x < 0 else -offsets)
