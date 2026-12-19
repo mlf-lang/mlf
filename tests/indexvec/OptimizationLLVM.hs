@@ -41,6 +41,7 @@ import qualified Bootstrap.Set as S
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.X.Syntax as X
+import qualified Bootstrap.X.Traversal as Traversal
 import qualified MLF.Host.Base as H
 import qualified MLF.Primitive as Prim
 import qualified Package.OS as OS
@@ -551,6 +552,34 @@ checkedWitnessChecks = do
 
 freeNameChecks :: IO ()
 freeNameChecks = do
+  let far = 2^50 + 3
+      v i = T.XVarTerm (T.XName i "occurrence")
+      inst = T.XInstantiationSpine (name 14) [("first", False, v 7), ("second", True, v 15)]
+      projected = T.XProjection [(name 16,T.XTyVar 9,T.Nothing)] (name 17)
+      branches = T.XCase (v 12) T.XBot
+        [T.XAlternative (T.XConstructorPattern "K" [T.Just (name 13),T.Nothing])
+           (T.XApp (v 13) inst),
+         T.XAlternative (T.XDefaultPattern T.Nothing) (T.XApp (v 13) projected)]
+      scope = T.XLet (name 7) (v 7) (T.XAbs (name 8) T.XBot (T.XLetRec
+        [(name (-3),T.XBot,T.XApp (v far) (v 12)),
+         (name far,T.XBot,T.XApp (v (-3)) (v 8))] branches))
+      allowed n = case X.nameId n of
+        7 -> True
+        12 -> True
+        13 -> False
+        14 -> False
+        15 -> True
+        _ -> error "external predicate received a bound name"
+  check "lexical names retain their order and packed spine head"
+    [7,7,8,-3,far,12,far,-3,8,12,13,13,14,7,15,13,16,17] (map X.nameId (Traversal.names scope))
+  check "lexical scopes use numeric identity and retain free duplicates"
+    [7,12,12,14,15,13] (map X.nameId (Traversal.freeNames scope))
+  check "outer predicate applies only to free occurrences before the suffix"
+    [7,12,12,15,99] (map X.nameId (Traversal.freeNamesOnto allowed scope [name 99]))
+  let deep = foldr (\i rest -> T.XAbs (name i) T.XBot rest)
+        (T.XApp (v 0) (T.XApp (v 4000) (v 4001))) [1..4000]
+  check "deeply nested scopes distinguish bound and free names"
+    [0,4001] (map X.nameId (Traversal.freeNames deep))
   let first = IR.CVar (T.XName 7 "first")
       later = IR.CVar (T.XName 7 "later")
       rows names = [(key,H.unpack hint) | (key,T.XName _ hint) <- IM.toList names]
