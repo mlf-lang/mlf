@@ -80,6 +80,7 @@ run = bracket temporary cleanup $ \path -> do
   utf8Checks
   declarationInventoryChecks
   parameterInventoryChecks
+  openInventoryChecks
   columnChecks
   deepPlanChecks
   jsonChecks
@@ -143,6 +144,42 @@ parameterInventoryChecks = do
   case (warmed entries,warmed (change bool),warmed (map rename entries)) of
     (Right x, Right y, Right z) -> need "parameter stamp lost current type or local binder" (x /= y && x /= z)
     other -> fail (show other)
+
+-- The declaration list and the binding table are shared only within
+-- one graph. Repin changed physical records so checks reach the inner
+-- inventory and fingerprint validators.
+openInventoryChecks :: IO ()
+openInventoryChecks = do
+  let expect (T.Left msg) = fail (H.unpack msg)
+      expect (T.Right value) = pure value
+      declaration = T.DataDecl "Single" [] [T.ConstructorDecl "Only" []]
+      integers = M.fromList P.compareString [(name, T.XCon "Int" []) | name <- ["a", "z"]]
+      readPackage bytes = do
+        digest <- P.byteArrayDigest bytes
+        Open.readPackage bytes digest "compiler" "metadata" integers (M.singleton "Single" declaration)
+      reject values reason = do
+        bytes <- Wire.encode Wire.defaultLimits 8 values >>= expect
+        result <- readPackage bytes
+        case result of
+          T.Left msg -> need (H.unpack msg) (H.unpack msg == reason)
+          T.Right _ -> fail ("accepted " ++ reason)
+  env <- expect (Open.environment [declaration])
+  let fragment i name = expect $ Open.check env []
+        (T.XLet (T.XName i name) (T.XIntTerm i) (T.XConstructor "()" []))
+  z <- fragment 2 "z"
+  a <- fragment 1 "a"
+  original <- Open.makePackage "compiler" "metadata" [("first",z),("second",a)] >>= expect
+  let raw = Open.packageBytes original
+  restored <- readPackage raw >>= expect
+  need "restored slot order changed"
+    (map (Open.fingerprint . snd) (Open.packageFragments restored) == map Open.fingerprint [z,a])
+  [header,first@(Wire.VNode 401 (_:rest)),Wire.VNode 401 [label,h,ds,ps,t,Wire.VNode 1 [binding],uses]] <-
+    Wire.decode Wire.defaultLimits 8 raw >>= expect
+  reject [header,first,Wire.VNode 401 (label:rest)] "open crate binding reference inventory mismatch"
+  reject [header,first,Wire.VNode 401 [label,h,ds,ps,t,Wire.VNode 1 [binding,binding],uses]]
+    "duplicate open crate binding reference"
+  reject [header,first,Wire.VNode 401 [label,h,Wire.VNode 1 [],ps,t,Wire.VNode 1 [binding],uses]]
+    "open crate fragment fingerprint mismatch"
 
 utf8Checks :: IO ()
 utf8Checks = do

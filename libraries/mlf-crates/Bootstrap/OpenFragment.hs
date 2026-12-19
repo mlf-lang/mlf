@@ -1815,23 +1815,24 @@ readPackage8Profiled schema profile bytes expected compiler metadata allBindings
                   -- Demand the admission result before the next phase starts.
                   let rows = M.toList checkedBindings
                       types = V.fromList (map snd rows)
+                      fields = V.fromList (map (\(name, ty) -> namedBindingEncoding name ty) rows)
                       table = M.fromDistinctAscList (zip (map fst rows) (V.indices types))
                   headers <-
                     Host.phaseValue
                       profile
                       "validate_ms"
-                      (Host.phaseEither length)
+                      (Host.phaseEither (compose length fst))
                       ( prepareFinals8
                           graph
-                          (table, types)
+                          table
                           (M.map (\declaration -> (declaration, framedDeclaration declaration)) checkedDeclarations)
-                          M.empty
+                          IM.empty
                           S.empty
                           entries
                       )
                   case headers of
                     Left message -> ioReturn (Left message)
-                    Right prepared -> do
+                    Right (prepared, referenced) -> do
                       -- A fresh graph-local typed memo, with the unchanged 64Mi bound.
                       decoded <-
                         Host.phaseValue
@@ -1851,25 +1852,8 @@ readPackage8Profiled schema profile bytes expected compiler metadata allBindings
                         ( ioReturn
                             ( do
                                 bodies <- decoded
-                                let fields =
-                                      M.fromDistinctAscList
-                                        ( map
-                                            ( \(name, ty) ->
-                                                (name, namedBindingEncoding name ty)
-                                            )
-                                            rows
-                                        )
-                                fragments <- restoreFinals8 fields prepared bodies
-                                let usedKeys =
-                                      S.fromList
-                                        compareString
-                                        ( concatMap
-                                            ( \(_, fragment) ->
-                                                map (compose X.nameHint fst) (append (parameters fragment) (bindings fragment))
-                                            )
-                                            fragments
-                                        )
-                                ensure (S.size usedKeys == length rows) "open crate binding reference inventory mismatch"
+                                fragments <- restoreFinals8 types fields prepared bodies
+                                ensure (IS.size referenced == V.count types) "open crate binding reference inventory mismatch"
                                 if eqString auditSetting "1"
                                   then mapM_ (compose audit snd) fragments
                                   else Right ()
@@ -1887,9 +1871,9 @@ data PackageFinalFields8
       String
       String
       (Environment, Separate.FingerprintEncoding)
-      [(XName, XType)]
+      [(XName, V.Index Declaration)]
       Int
-      [(XName, XType)]
+      [(XName, V.Index Declaration)]
       [XName]
 
 finalBodyIndex8 (PackageFinalFields8 _ _ _ _ index _ _) = index
@@ -1898,16 +1882,13 @@ finalBodyIndex8 (PackageFinalFields8 _ _ _ _ index _ _) = index
 -- prefix reversed so a large package does not retain a chain of Either
 -- continuations while waiting to construct its first output cell.
 prepareFinals8 graph types declarations contexts seen entries =
-  let collect current visited pending acc = case pending of
-        [] -> Right (reverse acc)
+  let collect current visited pending referenced acc = case pending of
+        [] -> Right (reverse acc, referenced)
         index : rest -> case prepare current visited index of
           Left message -> Left message
-          Right (key, row@(PackageFinalFields8 name _ admitted _ _ _ _)) ->
-            collect
-              (M.insert compareString key admitted current)
-              (S.insert compareString name visited)
-              rest
-              (row : acc)
+          Right (next, params, owned, row@(PackageFinalFields8 name _ _ _ _ _ _)) ->
+            let covered = IS.union referenced (IS.union params owned)
+             in seq covered (collect next (S.insert compareString name visited) rest covered (row : acc))
       prepare current visited index = do
         value <- W.lookupGraphNode graph index
         case value of
@@ -1917,11 +1898,13 @@ prepareFinals8 graph types declarations contexts seen entries =
             ensure
               (not (S.member compareString name visited))
               "duplicate open crate fragment"
-            names <- textList graph ds
-            let identity = Separate.pack names
-            admitted <- case M.lookup compareString identity current of
-              Just current -> Right current
+            -- A graph-local node ID identifies the complete ordered list
+            -- of declaration names. Admit the list on first use, then
+            -- share its environment only within this graph and inventory.
+            (admitted, next) <- case IM.lookup ds current of
+              Just saved -> Right (saved, current)
               Nothing -> do
+                names <- textList graph ds
                 values <-
                   traverseEither
                     ( \key -> case M.lookup compareString key declarations of
@@ -1931,14 +1914,15 @@ prepareFinals8 graph types declarations contexts seen entries =
                     names
                 let encoded = Separate.encodingConcat (map snd values)
                 env <- environmentWithEncoding (map fst values) encoded
-                Right (env, encoded)
-            params <- finalBindings graph types ps
-            owned <- finalBindings graph types bs
+                let saved = (env, encoded)
+                Right (saved, IM.insert ds saved current)
+            (params, paramSlots) <- finalBindings graph types ps
+            (owned, ownedSlots) <- finalBindings graph types bs
             used <- nameList graph uses
             validateBinders params owned used
-            Right (identity, PackageFinalFields8 name savedStamp admitted params t owned used)
+            Right (next, paramSlots, ownedSlots, PackageFinalFields8 name savedStamp admitted params t owned used)
           _ -> Left "invalid final open crate fragment"
-   in collect contexts seen entries []
+   in collect contexts seen entries IS.empty []
 
 -- finalBindings selected each actual type from the package's checked table
 -- by the exact binder hint. Its two framed fields can be shared by all
@@ -1951,12 +1935,7 @@ namedBindingEncoding name ty =
     ]
 
 restoredStamp fields declared ps term bs =
-  let named (name, ty) =
-        M.findWithDefault
-          compareString
-          (namedBindingEncoding (X.nameHint name) ty)
-          (X.nameHint name)
-          fields
+  let named (_, i) = V.at fields i
       param row =
         Separate.encodingAppend
           (Separate.encodingPack [Separate.encodingText (showInt (X.nameId (fst row)))])
@@ -1967,12 +1946,14 @@ restoredStamp fields declared ps term bs =
         )
 
 restoreFinals8 ::
-  Map String Separate.FingerprintEncoding ->
+  V.IndexVec Declaration XType ->
+  V.IndexVec Declaration Separate.FingerprintEncoding ->
   [PackageFinalFields8] ->
   [XTerm] ->
   Either String [(String, Fragment)]
-restoreFinals8 fields prepared bodies =
-  let collect pending terms acc = case pending of
+restoreFinals8 types fields prepared bodies =
+  let typed (name, i) = (name, V.at types i)
+      collect pending terms acc = case pending of
         [] -> case terms of
           [] -> Right (reverse acc)
           _ -> Left "open crate decoded body count mismatch"
@@ -1982,7 +1963,7 @@ restoreFinals8 fields prepared bodies =
             source : more ->
               if eqString savedStamp (restoredStamp fields declared params (termEncoding source) owned)
                 then
-                  let row = (name, fragmentWith env params source owned used savedStamp)
+                  let row = (name, fragmentWith env (map typed params) source (map typed owned) used savedStamp)
                    in collect rest more (row : acc)
                 else Left "open crate fragment fingerprint mismatch"
    in collect prepared bodies []
@@ -2164,8 +2145,11 @@ ascending names = case names of
   a : rest@(b : _) -> compareString a b < 0 && ascending rest
   _ -> True
 
-finalBindings :: W.Graph -> (Map String (V.Index Declaration), V.IndexVec Declaration XType) -> Int -> Either String [(XName, XType)]
-finalBindings graph (slots, types) index = do
+-- The checked map gives each distinct name exactly one slot. Keep it
+-- through validation so reference coverage, type and fingerprint all
+-- use the same admission, without repeating name lookup in the next pass.
+finalBindings :: W.Graph -> Map String (V.Index Declaration) -> Int -> Either String ([(XName, V.Index Declaration)], IntSet)
+finalBindings graph slots index = do
   names <- nameList graph index
   aligned <-
     traverseEither
@@ -2174,7 +2158,6 @@ finalBindings graph (slots, types) index = do
           Nothing -> Left "open crate binding reference out of scope"
       )
       names
-  ensure
-    (IS.size (IS.fromList (map (compose V.toInt snd) aligned)) == length aligned)
-    "duplicate open crate binding reference"
-  Right (map (\(name, i) -> (name, V.at types i)) aligned)
+  let used = IS.fromList (map (compose V.toInt snd) aligned)
+  ensure (IS.size used == length aligned) "duplicate open crate binding reference"
+  Right (aligned, used)
