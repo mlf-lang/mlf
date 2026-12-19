@@ -465,6 +465,7 @@ typedef struct NurseryBlock {
     char *start;
     char *bump;
     uint16_t pin_streak;
+    uint64_t pin_mask; /* transient pin regions for this collection */
     uint64_t start_bits[MLF_NURSERY_MAX_WORDS];
 } NurseryBlock;
 
@@ -613,6 +614,54 @@ static void nursery_maybe_flush_for_old_alloc(size_t size) {
 
 static inline size_t nursery_block_index(const void *p) {
     return ((uintptr_t)p - mlf_nursery_base) >> nursery_block_shift;
+}
+
+/* Keep the subregion containing each possible conservative root.
+ * Interior pointers can point past a subregion, in particular into inline
+ * captures, long strings and arrays. Keep the preceding object's subregion
+ * as well, even when the candidate coincides with another object start. */
+#define MLF_PIN_REGION_SHIFT 6u
+_Static_assert((MLF_NURSERY_MAX_BLOCK_SIZE >> MLF_PIN_REGION_SHIFT) <= 64u,
+               "one word covers all pin regions");
+static inline unsigned highest_set_bit(uint64_t bits) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long bit = 0;
+    _BitScanReverse64(&bit, bits);
+    return (unsigned)bit;
+#else
+    return 63u - (unsigned)__builtin_clzll(bits);
+#endif
+}
+
+static inline void nursery_pin_candidate(size_t idx, uintptr_t word) {
+    uint8_t st = nursery_block_state[idx];
+    NurseryBlock *blk = &nursery_blocks[idx];
+    if (st == BLOCK_ACTIVE) {
+        nursery_block_state[idx] = BLOCK_PINNED;
+        blk->pin_mask = 0;
+    } else if (st != BLOCK_PINNED) return;
+    size_t off = word - (uintptr_t)blk->start;
+    blk->pin_mask |= (uint64_t)1 << (off >> MLF_PIN_REGION_SHIFT);
+    size_t substart = (off >> MLF_PIN_REGION_SHIFT) << MLF_PIN_REGION_SHIFT;
+    if (!substart) return;
+    size_t before = (substart >> MLF_NURSERY_GRANULE_SHIFT) - 1u;
+    size_t w = before >> 6;
+    uint64_t bits = blk->start_bits[w] & (UINT64_MAX >> (63u - (before & 63u)));
+    while (!bits && w) bits = blk->start_bits[--w];
+    if (!bits) return;
+    unsigned bit = highest_set_bit(bits);
+    size_t start = ((w << 6) + bit) << MLF_NURSERY_GRANULE_SHIFT;
+    blk->pin_mask |= (uint64_t)1 << (start >> MLF_PIN_REGION_SHIFT);
+}
+
+/* Precise edges always identify the allocation base or its +8 WHNF
+ * handle. Both are in the same pin region because of 16-byte alignment. */
+static inline int nursery_stays(const void *p, uint8_t st) {
+    if (st == BLOCK_TENURED) return 1;
+    if (MLF_LIKELY(st != BLOCK_PINNED)) return 0;
+    NurseryBlock *blk = &nursery_blocks[nursery_block_index(p)];
+    size_t off = (uintptr_t)p - (uintptr_t)blk->start;
+    return (blk->pin_mask >> (off >> MLF_PIN_REGION_SHIFT)) & 1u;
 }
 
 /* True ONLY for transient BLOCK_PINNED targets (excludes permanent BLOCK_TENURED). */
@@ -1292,7 +1341,7 @@ static MLF_NOINLINE MlfValue *evacuate_nursery_slow(MlfValue *p, MlfObj *raw, ui
             if (!is_nursery_ptr(cur)) break;
             size_t cidx = nursery_block_index(cur);
             uint8_t cst = nursery_block_state[cidx];
-            if (cst == BLOCK_PINNED || cst == BLOCK_TENURED) break;
+            if (nursery_stays(cur, cst)) break;
             MlfObj *craw = mlf_untag(cur);
             uint64_t cw0 = nursery_read_u64(craw);
             if ((int64_t)cw0 < 0 || (Tag)(uint8_t)cw0 != INDIRECT) break;
@@ -1438,7 +1487,7 @@ static MlfValue *evacuate_value_ptr(MlfValue *p) {
     if (!p || is_immediate(p) || !is_nursery_ptr(p)) return p;
     size_t idx = nursery_block_index(p);
     uint8_t st = nursery_block_state[idx];
-    if (st == BLOCK_PINNED || st == BLOCK_TENURED) return p;
+    if (nursery_stays(p, st)) return p;
     return evacuate_nursery_movable_ptr(p);
 }
 
@@ -1446,7 +1495,7 @@ static MlfEnv *evacuate_env_ptr(MlfEnv *e) {
     if (!e || !is_nursery_ptr(e)) return e;
     size_t idx = nursery_block_index(e);
     uint8_t st = nursery_block_state[idx];
-    if (st == BLOCK_PINNED || st == BLOCK_TENURED) {
+    if (nursery_stays(e, st)) {
         if (MLF_UNLIKELY(nursery_verify >= 1 && (uint32_t)(nursery_read_u64(e) >> 32) != ENV_STANDALONE_TAG)) {
             env_count_verify_fail(e);
         }
@@ -1509,7 +1558,7 @@ static inline void trace_value_slot(void *owner, MlfValue **slot) {
     MlfValue *v = *slot;
     if (!is_nursery_ptr(v)) return;
     uint8_t st = nursery_block_state[nursery_block_index(v)];
-    if (MLF_UNLIKELY(st == BLOCK_PINNED || st == BLOCK_TENURED)) {
+    if (MLF_UNLIKELY(nursery_stays(v, st))) {
         if (owner && st == BLOCK_PINNED) {
             remset_push_vec(&remset_next, owner, slot);
         }
@@ -1549,7 +1598,7 @@ static inline void trace_closure_env_or_value_slot(void *owner, MlfEnv **slot) {
     uint64_t w0 = nursery_read_u64(e);
     uint32_t hi = (uint32_t)(w0 >> 32);
     if (hi == ENV_STANDALONE_TAG) {
-        if (st == BLOCK_PINNED || st == BLOCK_TENURED) {
+        if (nursery_stays(e, st)) {
             if (owner && st == BLOCK_PINNED) {
                 remset_env_push_vec(&remset_env_next, owner, slot);
             }
@@ -1683,6 +1732,17 @@ static void trace_value_common(void *owner, MlfObj *v) {
     }
 }
 
+/* Conservative roots may be byte addresses into inline data. Retain
+ * both sides of an allocation-block boundary for one-past pointers. */
+static inline void nursery_pin_word(uintptr_t word) {
+    uintptr_t off = word - mlf_nursery_base;
+    if (off > mlf_nursery_span) return;
+    size_t idx = off >> nursery_block_shift;
+    if (off < mlf_nursery_span) nursery_pin_candidate(idx, word);
+    if (idx && !(off & (nursery_block_size - 1u)))
+        nursery_pin_candidate(idx - 1u, word - 1u);
+}
+
 static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(void) {
     jmp_buf regs;
     memset(&regs, 0, sizeof regs);
@@ -1694,12 +1754,7 @@ static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(void) {
     for (size_t i = 0; i < rwords; ++i) {
         uintptr_t w = 0;
         memcpy(&w, (const char *)&regs + i * sizeof(uintptr_t), sizeof w);
-        if (is_nursery_ptr((const void *)w)) {
-            size_t idx = nursery_block_index((const void *)w);
-            if (nursery_block_state[idx] == BLOCK_ACTIVE) {
-                nursery_block_state[idx] = BLOCK_PINNED;
-            }
-        }
+        nursery_pin_word(w);
     }
     uintptr_t sp = (uintptr_t)&regs;
     uintptr_t sb = (uintptr_t)nursery_stack_bottom;
@@ -1707,19 +1762,10 @@ static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(void) {
     uintptr_t hi = sp < sb ? sb : sp;
     lo = (lo + 7u) & ~(uintptr_t)7u;
     hi = hi & ~(uintptr_t)7u;
-    uintptr_t nbase = mlf_nursery_base;
-    uintptr_t nspan = mlf_nursery_span;
-    unsigned nshift = nursery_block_shift;
-    uint8_t *nstate = nursery_block_state;
     for (const uintptr_t *p = (const uintptr_t *)lo; p < (const uintptr_t *)hi; ++p) {
         uintptr_t w = 0;
         memcpy(&w, p, sizeof w);
-        if (((w & 7u) == 0u) && (w - nbase) < nspan) {
-            size_t idx = (w - nbase) >> nshift;
-            if (nstate[idx] == BLOCK_ACTIVE) {
-                nstate[idx] = BLOCK_PINNED;
-            }
-        }
+        nursery_pin_word(w);
     }
 }
 
@@ -1728,7 +1774,7 @@ static void verify_value_not_evacuated(const MlfValue *p, const char *where) {
     if (is_nursery_ptr(p)) {
         size_t idx = nursery_block_index(p);
         uint8_t st = nursery_block_state[idx];
-        if (st != BLOCK_PINNED && st != BLOCK_TENURED) {
+        if (!nursery_stays(p, st)) {
             fprintf(stderr, "MLF_GC_VERIFY FAIL (%s): dangling nursery value %p in block %zu (state=%u)\n",
                     where, (const void *)p, idx, (unsigned)st);
             abort();
@@ -1757,7 +1803,7 @@ static void verify_env_not_evacuated(const MlfEnv *e, const char *where) {
     if (!e || !is_nursery_ptr(e)) return;
     size_t idx = nursery_block_index(e);
     uint8_t st = nursery_block_state[idx];
-    if (st != BLOCK_PINNED && st != BLOCK_TENURED) {
+    if (!nursery_stays(e, st)) {
         fprintf(stderr, "MLF_GC_VERIFY FAIL (%s): dangling nursery env %p in block %zu (state=%u)\n",
                 where, (const void *)e, idx, (unsigned)st);
         abort();
@@ -1941,6 +1987,20 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
                 ++nursery_tenured_blocks;
                 nursery_kept_push((uint32_t)i, BLOCK_TENURED);
             } else {
+                /* Keep object starts for the conservatively pinned regions.
+                 * Precise edges into other regions evacuate through the usual
+                 * forwarding path. Both minor and major scans respect this map. */
+                for (size_t w = 0; w < nursery_words_per_block; ++w) {
+                    uint64_t bits = b->start_bits[w];
+                    uint64_t keep = 0;
+                    while (bits) {
+                        unsigned bit = mlf_ctz64(bits);
+                        size_t sub = ((w << 6) + bit) >> (MLF_PIN_REGION_SHIFT - MLF_NURSERY_GRANULE_SHIFT);
+                        if ((b->pin_mask >> sub) & 1u) keep |= (uint64_t)1u << bit;
+                        bits &= bits - 1u;
+                    }
+                    b->start_bits[w] = keep;
+                }
                 ++pinned_blocks;
                 nursery_kept_push((uint32_t)i, BLOCK_PINNED);
             }
@@ -2168,7 +2228,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     /* 10. Reclaim all non-pinned EVACUATED blocks.
      * In production (nursery_verify == 0), reset nursery_block_state via single
      * memset + O(kept) restore and defer start_bits zeroing to nursery_acquire_block()
-     * so Minor GC never touches up to 3.5 MiB of cold NurseryBlock structs. */
+     * so Minor GC need not touch cold NurseryBlock structs outside the kept list. */
     size_t alloc_limit = (nursery_alloc_block_limit < nursery_block_count)
         ? nursery_alloc_block_limit : nursery_block_count;
     size_t usable_scan = (scan_limit < alloc_limit) ? scan_limit : alloc_limit;
@@ -2781,8 +2841,8 @@ static int nursery_acquire_block(size_t aligned) {
  * every payload word. Strictly clears the trailing 8 bytes of the 16B-aligned
  * granule (D13 Iron Rule: prevents 24B objects from carrying stale +24 bytes
  * that trace_value_common could mistake for ENV_EMBEDDED_TAG under VERIFY=1/2).
- * Uses mlf_nursery_fast.{block_start,start_bits} directly (zero madd*56 or
- * cold blk->bump writes; blk->bump is synced on block close / Major GC). */
+ * Use mlf_nursery_fast.{block_start,start_bits} directly. Synchronize the
+ * block's bump pointer only on block close or major GC. */
 static inline void *nursery_alloc_uninit(size_t size) {
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
     if (MLF_UNLIKELY(!nursery_enabled)) return NULL;
