@@ -1751,18 +1751,21 @@ groundInfer = groundInferIn (GroundContext GroundSingleUseLets Data.emptyDataEnv
 -- A declared selector can bind types after receiving its dictionary.
 -- Admit only a direct, resolved call with bottom bounds along the result
 -- spine. Its operands keep their own constraints and final xMLF checks.
--- A fresh result-only binder can be eliminated at its closed domain's
--- exact bound. This keeps the prior scope of the bound and never selects a
--- subtype before seeing the rest of the actual argument list.
-groundBoundArrow variable bound body = case body of
-  XArrow domain (XVar result) ->
-    let independent = case domain of
-          XVar input -> not (T.equalTyVar variable input)
-          _ -> S.null (T.freeVars domain) && monomorphicTarget domain
-     in if T.equalTyVar variable result && independent
-          then Just (XArrow domain bound)
-          else Nothing
-  _ -> Nothing
+-- A result binder may be eliminated at its exact bound when its only
+-- occurrence is the final result. Its argument domains can mention any
+-- outer type variable, but never this binder. Each domain is still checked
+-- as a monotype when the actual arguments are consumed.
+groundBoundArrow variable bound body =
+  let visit ty = case ty of
+        XArrow domain rest ->
+          if S.member T.compareTyVar variable (T.freeVars domain)
+            then Nothing
+            else mapOptional (XArrow domain) (visit rest)
+        XVar result -> if T.equalTyVar variable result then Just bound else Nothing
+        _ -> Nothing
+   in case body of
+        XArrow _ _ -> visit body
+        _ -> Nothing
 
 groundImportedApplication context globals names state expression =
   let spine term arguments = case term of
