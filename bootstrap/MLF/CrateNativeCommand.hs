@@ -139,30 +139,30 @@ nativeContractHeader owner identity =
 nativeContract contract =
   let binding slot (key, ty) =
         J.object
-          [ ("slot", J.num slot),
-            ("key", J.str key),
+          [ ("key", J.str key),
+            ("slot", J.num slot),
             ("type", J.str (Pretty.prettyType ty))
           ]
       bindings rows = J.array (L.mapIndexed binding rows)
       tag (name, (index, arity)) =
         J.object
-          [ ("name", J.str name),
-            ("tag", J.num index),
-            ("arity", J.num arity)
+          [ ("arity", J.num arity),
+            ("name", J.str name),
+            ("tag", J.num index)
           ]
       directWorker dw =
         J.object
-          [ ("slot", J.num (Codegen.directExportSlot dw)),
-            ("arity", J.num (Codegen.directExportArity dw)),
+          [ ("arity", J.num (Codegen.directExportArity dw)),
+            ("slot", J.num (Codegen.directExportSlot dw)),
             ("strict_order", J.array (L.map J.num (Codegen.directExportStrictOrder dw)))
           ]
       directImport (NativeCrate.DirectImportUse crate depId slot impSlot arity order) =
         J.object
-          [ ("crate", J.str crate),
+          [ ("arity", J.num arity),
+            ("crate", J.str crate),
             ("identity", J.str depId),
-            ("slot", J.num slot),
             ("import_slot", J.num impSlot),
-            ("arity", J.num arity),
+            ("slot", J.num slot),
             ("strict_order", J.array (L.map J.num order))
           ]
       header = nativeContractHeader (NativeCrate.contractCrate contract) (NativeCrate.contractIdentity contract)
@@ -188,14 +188,9 @@ nativeContract contract =
 
 parseNatural :: J.Json -> Either String Int
 parseNatural value = case value of
-  J.Number text ->
-    if stringLength text
-      > 0
-      && stringLength text
-      < 11
-      && L.all (\i -> let c = stringCodeAt text i in c >= 48 && c <= 57) (L.range 0 (stringLength text - 1))
-      then Right (readInt text)
-      else Left "invalid natural number in direct worker metadata"
+  J.Number _ -> case NativeArtifact.naturalValue value of
+    Just number -> Right number
+    Nothing -> Left "invalid natural number in direct worker metadata"
   _ -> Left "expected natural number in direct worker metadata"
 
 parseStrictOrder :: Int -> J.Json -> Either String [Int]
@@ -694,9 +689,18 @@ emitDependencies = emitDependenciesUsing SourceMap.empty
 
 emitDependenciesUsing templates pins headers load initial =
   let root = Artifact.crateId (Artifact.objectInterface initial)
-      byCrate = SourceMap.fromList compareString (L.map (\pin -> (NativeArtifact.pinnedCrate pin, pin)) pins)
-      findPin crate = SourceMap.lookup compareString crate byCrate
-      request pin =
+      -- A request can still be considered for checked fallback if its
+      -- direct metadata is invalid. Keep both parse results for verification
+      -- so an empty request never hides the original parser diagnostic.
+      prepare pin =
+        let contract = NativeArtifact.pinnedContract pin
+         in (pin, L.bindEither contract parseDirectWorkers, L.bindEither contract parseDirectImports)
+      prepared = L.map prepare pins
+      byCrate = SourceMap.fromList compareString (L.map (\row@(pin, _, _) -> (NativeArtifact.pinnedCrate pin, row)) prepared)
+      findPin crate = case SourceMap.lookup compareString crate byCrate of
+        Nothing -> Nothing
+        Just (pin, _, _) -> Just pin
+      request (pin, workers, imports) =
         let contract = NativeArtifact.pinnedContract pin
             keys =
               L.either
@@ -707,10 +711,10 @@ emitDependenciesUsing templates pins headers load initial =
                       (J.values (J.get "imports" saved))
                 )
                 contract
-            directWorkers = L.either (\_ -> []) L.id (L.bindEither contract parseDirectWorkers)
-            directImports = L.either (\_ -> []) L.id (L.bindEither contract parseDirectImports)
+            directWorkers = L.either (\_ -> []) L.id workers
+            directImports = L.either (\_ -> []) L.id imports
          in (NativeArtifact.pinnedCrate pin, NativeArtifact.pinnedIdentity pin, keys, (directWorkers, directImports))
-      requests = L.map request pins
+      requests = L.map request prepared
       stripDirect value = case value of
         J.Object rows ->
           J.Object
@@ -721,12 +725,12 @@ emitDependenciesUsing templates pins headers load initial =
                 rows
             )
         other -> other
-      verify expected = case findPin (NativeCrate.contractCrate expected) of
+      verify expected = case SourceMap.lookup compareString (NativeCrate.contractCrate expected) byCrate of
         Nothing -> Left "missing native provider pin"
-        Just pin -> do
+        Just (pin, workers, imports) -> do
           contract <- NativeArtifact.pinnedContract pin
-          _ <- parseDirectWorkers contract
-          _ <- parseDirectImports contract
+          _ <- workers
+          _ <- imports
           L.ensure
             (J.equal (stripDirect contract) (stripDirect (nativeContract expected)))
             "native producer contract differs from checked interface layouts"
