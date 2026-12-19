@@ -77,6 +77,7 @@ run = bracket temporary cleanup $ \path -> do
   actual <- readRetained
   need "retained metadata skipped a fresh failing file read" (observe expected == observe actual)
   denseTableChecks
+  utf8Checks
   declarationInventoryChecks
   parameterInventoryChecks
   columnChecks
@@ -142,6 +143,30 @@ parameterInventoryChecks = do
   case (warmed entries,warmed (change bool),warmed (map rename entries)) of
     (Right x, Right y, Right z) -> need "parameter stamp lost current type or local binder" (x /= y && x /= z)
     other -> fail (show other)
+
+utf8Checks :: IO ()
+utf8Checks = do
+  let ascii n = replicate n 'x'
+      valid text = do
+        bytes <- P.byteArrayFromString (H.literal text)
+        size <- P.lengthByteArray bytes
+        answer <- Wire.strictUtf8 size bytes
+        case answer of
+          T.Right decoded -> need "UTF-8 chunk boundary corrupted text" (H.unpack decoded == text)
+          T.Left message -> fail (H.unpack message)
+      reject size edits expected = do
+        bytes <- P.newByteArray size 97
+        forM_ edits $ \(index, value) -> P.writeByteArray bytes index value
+        answer <- Wire.strictUtf8 size bytes
+        case answer of
+          T.Left message -> need "UTF-8 chunk changed first diagnostic" (H.unpack message == expected)
+          T.Right _ -> fail "accepted malformed UTF-8 chunk"
+  forM_ [4093..4097] $ \n -> valid (ascii n ++ "😀" ++ ascii 8200 ++ "λ\NUL")
+  valid (concat (replicate 4096 "中ø😀") ++ ascii 8192)
+  reject 4097 [(4095,240),(4096,159)] "truncated binary UTF-8 scalar"
+  reject 8200 [(4095,240),(4096,159),(4097,152),(4098,128),(8199,255)] "invalid binary UTF-8 leading byte"
+  reject 8200 [(4095,194),(4096,97),(8191,255)] "invalid binary UTF-8 continuation"
+  reject 8200 [(4095,237),(4096,160),(4097,128),(8191,255)] "noncanonical binary UTF-8 scalar"
 
 -- Supply explicit physical tables. The normal writer would intern the
 -- duplicates before the reader could exercise either rejection path.
