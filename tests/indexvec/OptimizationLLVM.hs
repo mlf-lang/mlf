@@ -1733,7 +1733,7 @@ branchDemandChecks = do
       fs5 = A.analyzeWithDirect IS.empty IS.empty familiesEither IM.empty posIf
   check "pos5a: (if b then p+1 else p+2) + q lifts [b, p, q]" [914, 912, 913] (orderIds fs5 f5)
   check "pos5a: complete is True (Expert 2C)" True (isComp fs5 f5)
-  -- 5b. Positive 5b: mixed >=3-constructor ADT (IntMapTree) where familyPlans is empty still gets exhaustive intersection (D5 P0-4).
+  -- 5b. Demand intersection and dispatch both use the complete mixed family.
   let csMixed = M.fromList H.v_compareString [("IntMapNil",(0,0)), ("IntMapTip",(1,2)), ("IntMapBin",(2,4))]
       posMixed = letE f6 (lamE x (lamE p
         (caseE (IR.CVar x)
@@ -1742,7 +1742,21 @@ branchDemandChecks = do
             IR.CoreAlt (T.XConstructorPattern "IntMapBin" [T.Nothing, T.Nothing, T.Nothing, T.Nothing]) (prim T.PAddInt [IR.CVar p, intLit 3])
           ]))) (IR.CVar f6)
       fs6 = A.analyzeWithDirect IS.empty IS.empty familiesMixed3 IM.empty posMixed
-  check "pos5b: familyPlans drops mixed >=3 ADT" True (M.null (Codegen.familyPlans csMixed [["IntMapNil", "IntMapTip", "IntMapBin"]]))
+      mixedFamily = [["IntMapNil", "IntMapTip", "IntMapBin"]]
+      renderCase cs families prog = case Codegen.generateCheckedFamilies cs families prog of
+        T.Left err -> fail ("constructor dispatch failed: " ++ H.unpack err)
+        T.Right (_, chunks) -> pure (unlines (map H.unpack chunks))
+      singleAlt = IR.CoreAlt (T.XConstructorPattern "IntMapTip" [T.Just p, T.Nothing]) (IR.CVar p)
+      oneArm = lamE x (caseE (IR.CVar x) [singleAlt])
+  mixedIR <- renderCase csMixed mixedFamily posMixed
+  check "dispatch the sole immediate before loading a heap tag" True ("case.heap." `isInfixOf` mixedIR)
+  check "checked complete family needs no failure block" False ("case.missing." `isInfixOf` mixedIR)
+  partialIR <- renderCase csMixed mixedFamily oneArm
+  check "a partial family must test the tag and retain match failure" True
+    ("case.missing." `isInfixOf` partialIR && "call void @mlf_match_failure()" `isInfixOf` partialIR)
+  productIR <- renderCase csMixed [["IntMapTip"]] oneArm
+  check "a checked product binds fields directly" False ("case." `isInfixOf` productIR)
+  check "a checked product still forces its subject" True ("call ptr @mlf.force" `isInfixOf` productIR)
   check "pos5b: familyExhaustiveness lifts [x, p] on mixed >=3 ADT" [910, 912] (orderIds fs6 f6)
   check "pos5b: mixed >=3 ADT complete is True" True (isComp fs6 f6)
   -- 5c. Positive 5c: ObservedDemand multi-round fixed-point convergence across branches (D5 P0-3).

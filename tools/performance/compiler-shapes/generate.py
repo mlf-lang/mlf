@@ -646,6 +646,22 @@ instance Pass Box where { pass (Box x) = Box (addInt x 1) };
                            f'else worker{i+1} v)')
         declarations = ''
         expression = 'let { ' + '; '.join(workers) + ' } in worker0 x'
+    elif family == 'mixed_lookup_workers':
+        declarations = (
+            'data Entry = Entry Int Int;\n'
+            'data Tree = Empty | Tip Entry | Fork Tree Int Tree;\n'
+            'tree :: Tree;\n'
+            'tree = Fork (Fork Empty 2 (Tip (Entry 2 17))) 5 '
+            '(Fork (Tip (Entry 5 41)) 8 (Tip (Entry 8 73)));\n')
+        calls = []
+        for i in range(n):
+            declarations += (
+                f'walk{i} :: Int -> Tree -> Int;\n'
+                f'walk{i} q t = case t of {{ Empty -> 0; '
+                'Tip pair -> case pair of { Entry key value -> if eqInt q key then value else 0 }; '
+                f'Fork l pivot r -> if ltInt q pivot then walk{i} q l else walk{i} q r }};\n')
+            calls.append(f'(walk{i} (addInt x {i}) tree)')
+        expression = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
     elif family == 'recursive_lookup_workers':
         declarations = (
             'data Tree = Empty | Branch Tree Int Int Tree;\n'
@@ -1520,7 +1536,7 @@ def expected(family, n, x):
     if family == 'forwarded_worker_capture':
         argument = abs(x) if n else x
         return (x + argument + n + 2**63) % 2**64 - 2**63
-    if family == 'recursive_lookup_workers':
+    if family in ('recursive_lookup_workers', 'mixed_lookup_workers'):
         # Each stored key contributes once if its signed Int64 offset is visited.
         modulus = 2**64
         return sum(value for key, value in ((2, 17), (5, 41), (8, 73)) if (key - x) % modulus < n)
@@ -1739,7 +1755,7 @@ def generate_cells(out, cells, baseline_family=None):
             inputs = [-2**63, -57, -1, 0, 1, 7, 12, 2**63-1]
         elif family == 'nested_worker_applications':
             inputs = [-2**63, -7, -1, 0, 6, 7, 17, 2**63-1]
-        elif family == 'recursive_lookup_workers':
+        elif family in ('recursive_lookup_workers', 'mixed_lookup_workers'):
             inputs = [3 - n, 5 - n//2, 8, 9]
         elif family == 'decoder_pipeline':
             inputs = data_shapes.inputs(family, n)

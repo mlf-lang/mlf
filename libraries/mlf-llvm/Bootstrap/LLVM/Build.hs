@@ -247,7 +247,7 @@ recordDirectWorkerCall symbol arity =
                   else withWorkers (S.insert compareString decl known) state
         )
 
-data CaseDispatch = SingleCase | HeapCases | ImmediateCases | BinaryCase Int Int
+data CaseDispatch = SingleCase | HeapCases | ImmediateCases | BinaryCase Int Int | NullaryAndHeap Int
 
 data ConstructorLayout = ConstructorLayout (Map String (Int, Int)) (Map Int (Int, Int, CaseDispatch))
 

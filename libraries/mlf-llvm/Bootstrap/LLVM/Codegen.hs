@@ -112,6 +112,7 @@ familyDispatch cs names = case L.mapM (\name -> M.lookup compareString name cs) 
               ([], _) -> select HeapCases
               (_, []) -> select ImmediateCases
               ([immediate], [boxed]) -> select (BinaryCase (L.fst immediate) (L.fst boxed))
+              ([immediate], _) -> select (NullaryAndHeap (L.fst immediate))
               _ -> []
   _ -> []
 
@@ -3627,12 +3628,13 @@ emitCprWrapperFrames scope frames cont =
               missing <- fresh "case.missing."
               let pat = XConstructorPattern constructor fields
                   alt = IR.CoreAlt pat body
-              dispatchCase val missing [(entry, alt)]
-              saved <- get
-              label missing
-              emit "  call void @mlf_match_failure()"
-              emit "  unreachable"
-              modify (restoreBranchCaches saved)
+              mayMiss <- dispatchCase val missing [(entry, alt)]
+              if mayMiss
+                then do
+                  label missing
+                  emit "  call void @mlf_match_failure()"
+                  emit "  unreachable"
+                else cgPure ()
               label entry
               local <- caseScope scope val Nothing pat body
               emitCprWrapperFrames local rest cont
@@ -7039,36 +7041,42 @@ evaluateCaseTyped ty finish scope scrutinee mb alternatives =
       _ ->
         do
           value <- evaluate scope scrutinee
-          labelled <-
-            L.mapM
-              ( \alternative ->
-                  do
-                    name <- fresh "case."
-                    cgPure (name, alternative)
-              )
-              alternatives
-          missing <- fresh "case.missing."
-          join <- fresh "case.join."
-          let fallback = L.fromMaybe missing (caseFallback labelled)
-          dispatchCase value fallback labelled
-          saved <- get
-          incoming <-
-            L.mapM
-              ( \alternative ->
-                  do
-                    modify (restoreBranchCaches saved)
-                    evaluateAlternative finish scope value mb join alternative
-              )
-              labelled
-          if eqString fallback missing
-            then do
-              label missing
-              emit "  call void @mlf_match_failure()"
-              emit "  unreachable"
-            else cgPure ()
-          label join
-          modify (restoreBranchCaches saved)
-          phi ty incoming
+          single <- gets (singleCaseAlternative alternatives)
+          case single of
+            Just (IR.CoreAlt pattern body) -> do
+              local <- caseScope scope value mb pattern body
+              finish local body
+            Nothing -> do
+              labelled <-
+                L.mapM
+                  ( \alternative ->
+                      do
+                        name <- fresh "case."
+                        cgPure (name, alternative)
+                  )
+                  alternatives
+              missing <- fresh "case.missing."
+              join <- fresh "case.join."
+              let fallback = L.fromMaybe missing (caseFallback labelled)
+              mayMiss <- dispatchCase value fallback labelled
+              saved <- get
+              incoming <-
+                L.mapM
+                  ( \alternative ->
+                      do
+                        modify (restoreBranchCaches saved)
+                        evaluateAlternative finish scope value mb join alternative
+                  )
+                  labelled
+              if mayMiss && eqString fallback missing
+                then do
+                  label missing
+                  emit "  call void @mlf_match_failure()"
+                  emit "  unreachable"
+                else cgPure ()
+              label join
+              modify (restoreBranchCaches saved)
+              phi ty incoming
 
 bindOptional :: Maybe XName -> CGBinding -> Map XName CGBinding -> Map XName CGBinding
 bindOptional optional value scope =
@@ -7085,9 +7093,22 @@ caseFallback entries =
         XDefaultPattern _ -> Just label
         _ -> caseFallback rest
 
+-- After evaluating the subject, a sole constructor of a checked product
+-- can bind its fields directly in the current block, without an edge or phi.
+singleCaseAlternative :: [IR.CoreAlt] -> Output -> Maybe IR.CoreAlt
+singleCaseAlternative alternatives state = case alternatives of
+  [alt@(IR.CoreAlt (XConstructorPattern name _) _)] ->
+    case M.lookup compareString name (constructors state) of
+      Just (tag, _) -> case M.lookup L.compareInt tag (caseDispatches state) of
+        Just (_, 1, SingleCase) -> Just alt
+        _ -> Nothing
+      Nothing -> Nothing
+  _ -> Nothing
+
 -- Only a complete set from one checked constructor family can use its
 -- representation directly. The caller still evaluates the scrutinee.
-dispatchCase :: String -> String -> [(String, IR.CoreAlt)] -> Build ()
+-- Return whether the emitted branches refer to the fallback block.
+dispatchCase :: String -> String -> [(String, IR.CoreAlt)] -> Build Bool
 dispatchCase value fallback labelled = do
   entries <-
     L.mapM
@@ -7100,7 +7121,7 @@ dispatchCase value fallback labelled = do
       labelled
   layouts <- gets caseDispatches
   let arms = L.concat entries
-      generic = do tag <- constructorTag value; emitCaseSwitch tag fallback arms
+      generic = do tag <- constructorTag value; emitCaseSwitch tag fallback arms; cgPure True
       target tag = L.fromMaybe fallback (L.lookup eqInt tag arms)
   case arms of
     [] -> generic
@@ -7118,15 +7139,34 @@ dispatchCase value fallback labelled = do
               || L.not (L.all member rest)
               || L.isJust (caseFallback labelled)
               then generic
-              else case plan of
-                SingleCase -> emit ("  br label %" ++ target tag)
-                HeapCases -> do key <- loadCtorIdentity value; emitCaseSwitch key fallback arms
-                ImmediateCases -> do
-                  bits <- result ("ptrtoint ptr " ++ value ++ " to i64")
-                  emitCaseSwitch bits fallback (L.map (\(n, dest) -> (n * 8 + 4, dest)) arms)
-                BinaryCase zero boxed -> do
-                  empty <- result ("icmp eq ptr " ++ value ++ ", " ++ immediate (8 * zero + 4))
-                  emit ("  br i1 " ++ empty ++ ", label %" ++ target zero ++ ", label %" ++ target boxed)
+              else do
+                case plan of
+                  SingleCase -> emit ("  br label %" ++ target tag)
+                  HeapCases -> do key <- loadCtorIdentity value; emitExhaustiveSwitch key arms
+                  ImmediateCases -> do
+                    bits <- result ("ptrtoint ptr " ++ value ++ " to i64")
+                    emitExhaustiveSwitch bits (L.map (\(n, dest) -> (n * 8 + 4, dest)) arms)
+                  BinaryCase zero boxed -> do
+                    empty <- result ("icmp eq ptr " ++ value ++ ", " ++ immediate (8 * zero + 4))
+                    emit ("  br i1 " ++ empty ++ ", label %" ++ target zero ++ ", label %" ++ target boxed)
+                  NullaryAndHeap zero -> do
+                    heap <- fresh "case.heap."
+                    empty <- result ("icmp eq ptr " ++ value ++ ", " ++ immediate (8 * zero + 4))
+                    emit ("  br i1 " ++ empty ++ ", label %" ++ target zero ++ ", label %" ++ heap)
+                    label heap
+                    key <- loadCtorIdentity value
+                    emitExhaustiveSwitch key (L.filter (\(n, _) -> n /= zero) arms)
+                cgPure False
+
+-- The family proof accounts for every possible tag. Use one real arm
+-- as the default, and lower binary decisions to a single comparison.
+emitExhaustiveSwitch :: String -> [(Int, String)] -> Build ()
+emitExhaustiveSwitch key arms = case arms of
+  [] -> failure "LLVM internal error: empty exhaustive constructor switch"
+  [(n, yes), (_, no)] -> do
+    hit <- result ("icmp eq i64 " ++ key ++ ", " ++ showInt n)
+    emit ("  br i1 " ++ hit ++ ", label %" ++ yes ++ ", label %" ++ no)
+  (_, otherwiseLabel) : rest -> emitCaseSwitch key otherwiseLabel rest
 
 emitCaseSwitch :: String -> String -> [(Int, String)] -> Build ()
 emitCaseSwitch tag fallback arms = do
@@ -7668,35 +7708,41 @@ finishCase finish scope scrutinee mb alternatives =
       _ ->
         do
           value <- evaluate scope scrutinee
-          labelled <-
-            L.mapM
-              ( \a ->
-                  do
-                    entry <- fresh "case."
-                    cgPure (entry, a)
-              )
-              alternatives
-          missing <- fresh "case.missing."
-          let fallback = L.fromMaybe missing (caseFallback labelled)
-          dispatchCase value fallback labelled
-          saved <- get
-          L.mapM_
-            ( \entry ->
-                case entry of
-                  (name, IR.CoreAlt pattern body) ->
-                    do
-                      modify (restoreBranchCaches saved)
-                      label name
-                      local <- caseScope scope value mb pattern body
-                      finish local body
-            )
-            labelled
-          if eqString fallback missing
-            then do
-              label missing
-              emit "  call void @mlf_match_failure()"
-              emit "  unreachable"
-            else cgPure ()
+          single <- gets (singleCaseAlternative alternatives)
+          case single of
+            Just (IR.CoreAlt pattern body) -> do
+              local <- caseScope scope value mb pattern body
+              finish local body
+            Nothing -> do
+              labelled <-
+                L.mapM
+                  ( \a ->
+                      do
+                        entry <- fresh "case."
+                        cgPure (entry, a)
+                  )
+                  alternatives
+              missing <- fresh "case.missing."
+              let fallback = L.fromMaybe missing (caseFallback labelled)
+              mayMiss <- dispatchCase value fallback labelled
+              saved <- get
+              L.mapM_
+                ( \entry ->
+                    case entry of
+                      (name, IR.CoreAlt pattern body) ->
+                        do
+                          modify (restoreBranchCaches saved)
+                          label name
+                          local <- caseScope scope value mb pattern body
+                          finish local body
+                )
+                labelled
+              if mayMiss && eqString fallback missing
+                then do
+                  label missing
+                  emit "  call void @mlf_match_failure()"
+                  emit "  unreachable"
+                else cgPure ()
 
 stateWorker :: XName -> A.WorkerFunction -> Build String
 -- Preserve the explicit runtime stack for arbitrarily deep state binds.
