@@ -1000,9 +1000,11 @@ withNameHints hints fragment =
 
 check :: Environment -> [(XName, XType)] -> XTerm -> Either String Fragment
 check env@(Environment _ ds _ _ _) ps term = do
-  let names = map fst ps
-  ensure (length names == length (nubBy X.equalName names)) "duplicate open-fragment parameter"
-  let scope = XEnv M.empty (M.fromList X.compareName ps)
+  -- compareName and equalName both use the term identity alone. Reuse
+  -- the scope for the duplicate check, before validating parameter types.
+  let bindings = M.fromList X.compareName ps
+  ensure (length ps == M.size bindings) "duplicate open-fragment parameter"
+  let scope = XEnv M.empty bindings
   mapM_ (Check.termType ds M.empty) (map snd ps)
   answer <- Check.inferDeclarationSpine ds scope term
   owned <- snd answer
