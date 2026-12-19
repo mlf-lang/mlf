@@ -176,6 +176,13 @@ graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scrat
       Left "incomplete crate metadata")
   need "an independent root escaped validation"
     (names (resolve (iface "" [])) == Left "incomplete crate metadata")
+  -- Native providers contribute headers without a synthetic object. A
+  -- shared leaf still has to satisfy the second provider's required ABI.
+  let staleRight = iface "right" [("leaf", file "leaf", "obsolete")]
+  case Artifact.envelopePrepareObjectInputs [seed, leaf, left, staleRight] [] ["left", "right"] True of
+    T.Left message -> need "native dependency check lost second-edge rejection"
+      (H.unpack message == "stale crate dependency interface: right requires a different leaf; recompile right")
+    T.Right _ -> fail "native dependency check accepted a stale second edge"
   save "leaf" (iface "leaf" [dep "root" root])
   cycleResult <- load done ["root"]
   need "metadata cycle lost the active path order"
