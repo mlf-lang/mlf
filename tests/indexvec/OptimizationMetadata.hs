@@ -65,6 +65,7 @@ run = bracket temporary cleanup $ \path -> do
   declarationInventoryChecks
   parameterInventoryChecks
   columnChecks
+  deepPlanChecks
   graphChecks (path ++ ".graph")
   planPreludeChecks (path ++ ".plan")
   where
@@ -183,6 +184,26 @@ columnChecks = do
   case encode 200 (block ++ [Wire.VNode (-1) (error "forced invalid tag's children")]) of
     T.Left message -> need "column tag diagnostic changed" (H.unpack message == "binary constructor tag out of range")
     T.Right _ -> fail "column admitted an invalid tag"
+
+-- Alternate unary and binary closes down to the actual codec depth
+-- boundary. Only one integer and one constructor per level are distinct.
+deepPlanChecks :: IO ()
+deepPlanChecks = do
+  let depth = Wire.maxDepth Wire.defaultLimits
+      leaf = Wire.VInt 0
+      wrap n child = if even n then Wire.VNode 8 [child] else Wire.VNode 9 [leaf,child]
+      term = foldr wrap leaf [1..depth-1]
+      edges = depth - 1 + depth `div` 2
+      plan value = Wire.planRootBounded Wire.defaultLimits (edges + 2) [value]
+  case plan term of
+    T.Left message -> fail (H.unpack message)
+    T.Right (Wire.Tables _ _ roots _ count _ actualEdges, work) ->
+      need "deep binary scheduling changed shape or budget"
+        (roots == [depth - 1] && count == depth && actualEdges == edges && work == edges + 1)
+  case plan (Wire.VNode 8 [term]) of
+    T.Left message -> need "deep scheduling changed depth diagnostic"
+      (H.unpack message == "binary graph depth limit exceeded")
+    T.Right _ -> fail "deep scheduling bypassed codec depth limit"
 
 -- Load actual metadata through the normal reader, including a pre-admitted
 -- dependency and a repeated root after the diamond has been traversed.

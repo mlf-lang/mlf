@@ -620,7 +620,6 @@ data Tables = Tables [Symbol] [Entry] [Int] Int Int Int Int
 
 data EncodeTask
   = EncodeValues Int [Value]
-  | EncodeOne Int Value
   | EncodeClose Int Int
   | EncodeRemember Int [Value]
   | EncodeRight Int Int Value
@@ -628,9 +627,13 @@ data EncodeTask
   | EncodeComposition [Value]
   | EncodeEntry Entry
 
-data PlanProgress = PlanFinished [Int] PlanState | PlanMore [EncodeTask] [Int] PlanState
-
-continuePlan tasks stack state = Right (PlanMore tasks stack state)
+-- Errors and the next scheduling action share one result. A direct visit
+-- carries its value without constructing a singleton task on the work list.
+data PlanProgress
+  = PlanFailed String
+  | PlanFinished [Int] PlanState
+  | PlanMore [EncodeTask] [Int] PlanState
+  | PlanVisit Int Value [EncodeTask] [Int] PlanState
 
 charge :: Limits -> Int -> PlanState -> Either String PlanState
 charge limits amount (PlanState symbols nodes work) =
@@ -714,7 +717,7 @@ planText ::
   [Int] ->
   String ->
   PlanState ->
-  Either String PlanProgress
+  PlanProgress
 planText
   limits
   tasks
@@ -726,38 +729,36 @@ planText
       work
     ) =
     if stringLength text > maxSymbolBytes limits
-      then Left "binary symbol byte limit exceeded"
+      then PlanFailed "binary symbol byte limit exceeded"
       else case intern compareString text names of
-        Found (bytes, nodeId) -> do
-          next <- charge limits (textOccurrenceWork limits bytes) (PlanState (Symbols names symbols count total) nodes work)
-          planId limits tasks stack nodeId next
-        Inserted following -> do
-          ensure (count < maxSymbols limits) "binary symbol count limit exceeded"
-          size <- utf8Size (maxSymbolBytes limits) text
-          ensure (size <= maxTotalSymbolBytes limits - total) "binary total symbol byte limit exceeded"
-          let nextCount = count + 1
-              nextTotal = total + size
-              nextSymbols =
-                Symbols
-                  (following (size, nodeCount))
-                  (Symbol text size : symbols)
-                  nextCount
-                  nextTotal
-          charged <- seq nextCount (seq nextTotal (charge limits (textOccurrenceWork limits size) (PlanState nextSymbols nodes work)))
-          ensure (nodeCount < maxNodes limits) "binary node count limit exceeded"
-          let nextNodeCount = nodeCount + 1
-              nextNodes = pushNode keys (EText count) entries nextNodeCount edges saved pages
-          case charged of
-            PlanState _ _ nextWork ->
-              seq
-                nextNodeCount
-                ( planId
-                    limits
-                    tasks
-                    stack
-                    nodeCount
-                    (PlanState nextSymbols nextNodes nextWork)
-                )
+        Found (bytes, nodeId) ->
+          let amount = textOccurrenceWork limits bytes
+           in if amount > maxExpandedWork limits - work
+                then PlanFailed "binary expanded-work limit exceeded"
+                else
+                  let next = work + amount
+                   in seq next (planId limits tasks stack nodeId (PlanState (Symbols names symbols count total) nodes next))
+        Inserted following ->
+          case do
+            ensure (count < maxSymbols limits) "binary symbol count limit exceeded"
+            size <- utf8Size (maxSymbolBytes limits) text
+            ensure (size <= maxTotalSymbolBytes limits - total) "binary total symbol byte limit exceeded"
+            let nextCount = count + 1
+                nextTotal = total + size
+                nextSymbols =
+                  Symbols
+                    (following (size, nodeCount))
+                    (Symbol text size : symbols)
+                    nextCount
+                    nextTotal
+            charged <- seq nextCount (seq nextTotal (charge limits (textOccurrenceWork limits size) (PlanState nextSymbols nodes work)))
+            ensure (nodeCount < maxNodes limits) "binary node count limit exceeded"
+            let nextNodeCount = nodeCount + 1
+                nextNodes = pushNode keys (EText count) entries nextNodeCount edges saved pages
+            case charged of
+              PlanState _ _ nextWork -> seq nextNodeCount (Right (PlanState nextSymbols nextNodes nextWork)) of
+            Left message -> PlanFailed message
+            Right next -> planId limits tasks stack nodeCount next
 
 entryEdges :: Entry -> Int
 entryEdges entry = case entry of ENode _ children -> length children; _ -> 0
@@ -793,32 +794,26 @@ planEntry ::
   [Int] ->
   Entry ->
   PlanState ->
-  Either String PlanProgress
+  PlanProgress
 planEntry limits tasks stack entry state = planEntryFor 24 limits tasks stack entry state
 
 planEntryFor remaining limits tasks stack entry state@(PlanState symbols (Nodes keys entries count edges saved pages) work) =
   case internPlannedDirect entry keys count entries pages of
     Left index -> planIdFor remaining limits tasks stack index state
-    Right updatedKeys -> do
-      ensure (count < maxNodes limits) "binary node count limit exceeded"
+    Right updatedKeys ->
       let arity = entryEdges entry
-      ensure (arity <= maxEdges limits - edges) "binary edge count limit exceeded"
-      let nextCount = count + 1
-          nextEdges = edges + arity
-          nextNodes = pushNode updatedKeys entry entries nextCount nextEdges saved pages
-      seq
-        nextCount
-        ( seq
-            nextEdges
-            ( planIdFor
-                remaining
-                limits
-                tasks
-                stack
-                count
-                (PlanState symbols nextNodes work)
-            )
-        )
+       in if count >= maxNodes limits
+            then PlanFailed "binary node count limit exceeded"
+            else
+              if arity > maxEdges limits - edges
+                then PlanFailed "binary edge count limit exceeded"
+                else
+                  let nextCount = count + 1
+                      nextEdges = edges + arity
+                      nextNodes = pushNode updatedKeys entry entries nextCount nextEdges saved pages
+                   in seq
+                        nextCount
+                        (seq nextEdges (planIdFor remaining limits tasks stack count (PlanState symbols nextNodes work)))
 
 takeIds :: Int -> [Int] -> [Int] -> Either String ([Int], [Int])
 takeIds count stack acc =
@@ -903,11 +898,9 @@ planRootsBounded limits remaining roots stack (PlanState symbols nodes _) =
       let rootLimits =
             withExpandedWork limits (min (maxExpandedWork limits) remaining)
       planned <-
-        planTasks
+        planLoop
           rootLimits
-          [EncodeOne 1 root]
-          stack
-          (PlanState symbols nodes 0)
+          (PlanVisit 1 root [] stack (PlanState symbols nodes 0))
       case planned of
         (nextStack, PlanState nextSymbols nextNodes used) ->
           let nextRemaining = remaining - used
@@ -1121,25 +1114,19 @@ atomCandidate tag (PlanState _ (Nodes _ _ _ _ saved _) _) = case saved of
 
 planChildren limits depth tag children stack following state =
   let cap = min (maxEdges limits) (maxExpandedWork limits - 1)
-      walk arity = continuePlan (EncodeValues (depth + 1) children : EncodeClose tag arity : following) stack state
+      walk measured = case measured of
+        Left message -> PlanFailed message
+        Right arity -> PlanMore (EncodeValues (depth + 1) children : EncodeClose tag arity : following) stack state
    in if cap < 2
-        then do arity <- boundedLength cap children; walk arity
+        then walk (boundedLength cap children)
         else case children of
           [] -> planEntry limits following stack (ENode tag []) state
-          [a] ->
-            continuePlan
-              (EncodeOne (depth + 1) a : EncodeClose tag 1 : following)
-              stack
-              state
-          [a, b] ->
-            continuePlan
-              (EncodeOne (depth + 1) a : EncodeRight (depth + 1) tag b : following)
-              stack
-              state
+          [a] -> PlanVisit (depth + 1) a (EncodeClose tag 1 : following) stack state
+          [a, b] -> PlanVisit (depth + 1) a (EncodeRight (depth + 1) tag b : following) stack state
           _ : _ : _ : more ->
             if cap == 2
-              then Left "binary list count limit exceeded"
-              else do arity <- boundedLengthAt cap 3 more; walk arity
+              then PlanFailed "binary list count limit exceeded"
+              else walk (boundedLengthAt cap 3 more)
 
 tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes keys entries count edges saved pages) work) =
   case saved of
@@ -1164,9 +1151,9 @@ tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes key
               - edges
               >= 3
           remember = planChildren limits depth tag children stack (EncodeRemember tag children : rest) state
-          reuse amount index = do
-            next <- charge limits amount state
-            planId limits rest stack index next
+          reuse amount index = case charge limits amount state of
+            Left message -> PlanFailed message
+            Right next -> planId limits rest stack index next
           usePrimitive first second = case primitive of
             Nothing -> remember
             Just (expected, index) -> case atomInteger opcodeTag first of
@@ -1236,9 +1223,9 @@ tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes key
                                                 names
                                                 named
                                                 (ProofAtoms tag inner bottom ctor elim (Just last) cache)
-                                         in do
-                                              next <- charge limits (proofWork - 1) (PlanState symbols (Nodes keys entries count edges atoms pages) work)
-                                              planId limits rest stack identity next
+                                         in case charge limits (proofWork - 1) (PlanState symbols (Nodes keys entries count edges atoms pages) work) of
+                                              Left message -> PlanFailed message
+                                              Right next -> planId limits rest stack identity next
                                       else record
                           _ -> record
               _ -> planChildren limits depth tag children stack rest state
@@ -1262,24 +1249,24 @@ tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes key
           ordinaryAtoms =
             if (tag /= primitiveTag && tag /= nameTag && not isNamed) || not enoughRoom
               then planChildren limits depth tag children stack rest state
-              else do
-                let cap = min (maxEdges limits) (maxExpandedWork limits - 1)
-                arity <- boundedLength cap children
-                if tag == primitiveTag && arity == 2
-                  then case children of
-                    [first, second] -> usePrimitive first second
-                    _ -> planChildren limits depth tag children stack rest state
-                  else
-                    if tag == nameTag && arity == 1
-                      then case children of
-                        [first] -> useName first
-                        _ -> planChildren limits depth tag children stack rest state
-                      else
-                        if isNamed && arity == 2
-                          then case children of
-                            [first, second] -> useNamed first second
-                            _ -> planChildren limits depth tag children stack rest state
-                          else planChildren limits depth tag children stack rest state
+              else case boundedLength (min (maxEdges limits) (maxExpandedWork limits - 1)) children of
+                Left message -> PlanFailed message
+                Right arity ->
+                  if tag == primitiveTag && arity == 2
+                    then case children of
+                      [first, second] -> usePrimitive first second
+                      _ -> planChildren limits depth tag children stack rest state
+                    else
+                      if tag == nameTag && arity == 1
+                        then case children of
+                          [first] -> useName first
+                          _ -> planChildren limits depth tag children stack rest state
+                        else
+                          if isNamed && arity == 2
+                            then case children of
+                              [first, second] -> useNamed first second
+                              _ -> planChildren limits depth tag children stack rest state
+                            else planChildren limits depth tag children stack rest state
        in case proofs of
             ProofAtoms thenTag inner bottom ctor elim previous cache ->
               if tag
@@ -1304,41 +1291,39 @@ tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes key
 -- paths through the atom matcher and node interner. Work is still charged
 -- on every input occurrence.
 planTasks :: Limits -> [EncodeTask] -> [Int] -> PlanState -> Either String ([Int], PlanState)
-planTasks limits tasks stack state = case advancePlan limits tasks stack state of
-  Left message -> Left message
-  Right (PlanFinished roots result) -> Right (roots, result)
-  Right (PlanMore pending values next) -> planTasks limits pending values next
+planTasks limits tasks stack state = planLoop limits (PlanMore tasks stack state)
 
-planStep :: Limits -> [EncodeTask] -> [Int] -> PlanState -> Either String PlanProgress
-planStep limits tasks stack state = case tasks of
-  EncodeValues depth (value : more) : rest ->
-    continuePlan
-      (EncodeOne depth value : EncodeValues depth more : rest)
-      stack
-      state
-  _ -> advancePlan limits tasks stack state
+planLoop limits progress = case progress of
+  PlanFailed message -> Left message
+  PlanFinished roots result -> Right (roots, result)
+  PlanMore pending values next ->
+    let step = advancePlan limits pending values next
+     in seq step (planLoop limits step)
+  PlanVisit depth value pending values next ->
+    let step = planOne limits depth value pending values next
+     in seq step (planLoop limits step)
 
-advancePlan :: Limits -> [EncodeTask] -> [Int] -> PlanState -> Either String PlanProgress
+advancePlan :: Limits -> [EncodeTask] -> [Int] -> PlanState -> PlanProgress
 advancePlan limits tasks stack state = case tasks of
-  [] -> Right (PlanFinished stack state)
+  [] -> PlanFinished stack state
   task : rest ->
     let -- An atom remembered by the ordinary scheduler leaves its ID on the stack.
         resume = case stack of
           index : remaining -> planId limits tasks remaining index state
-          [] -> Left "binary encoder internal reference stack underflow"
+          [] -> PlanFailed "binary encoder internal reference stack underflow"
      in case task of
           EncodeComposition children -> case (stack, state) of
             (index : _, PlanState symbols (Nodes keys entries count edges saved pages) work) ->
               let atoms = rememberComposition children index saved
-               in seq atoms (continuePlan rest stack (PlanState symbols (Nodes keys entries count edges atoms pages) work))
-            _ -> Left "binary reference stack underflow"
+               in seq atoms (PlanMore rest stack (PlanState symbols (Nodes keys entries count edges atoms pages) work))
+            _ -> PlanFailed "binary reference stack underflow"
           EncodeRemember tag children -> case (stack, state) of
             (index : _, PlanState symbols (Nodes keys entries count edges saved pages) work) ->
               let atoms = rememberAtom tag children index saved
-               in seq atoms (continuePlan rest stack (PlanState symbols (Nodes keys entries count edges atoms pages) work))
-            _ -> Left "binary reference stack underflow"
+               in seq atoms (PlanMore rest stack (PlanState symbols (Nodes keys entries count edges atoms pages) work))
+            _ -> PlanFailed "binary reference stack underflow"
           EncodeValues depth values -> case values of
-            [] -> continuePlan rest stack state
+            [] -> PlanMore rest stack state
             value : more ->
               let ordinary = planOne limits depth value (EncodeValues depth more : rest) stack state
                in case rest of
@@ -1347,15 +1332,13 @@ advancePlan limits tasks stack state = case tasks of
                     _ -> ordinary
           EncodeClose tag 1 -> case stack of
             child : restStack -> planEntry limits rest restStack (ENode tag [child]) state
-            [] -> Left "binary encoder internal reference stack underflow"
+            [] -> PlanFailed "binary encoder internal reference stack underflow"
           EncodeClose tag 2 -> case stack of
             right : left : restStack -> planEntry limits rest restStack (ENode tag [left, right]) state
-            _ -> Left "binary encoder internal reference stack underflow"
-          EncodeClose tag arity -> do
-            parts <- takeIds arity stack []
-            case parts of
-              (children, remaining) -> planEntry limits rest remaining (ENode tag children) state
-          EncodeOne depth value -> planOne limits depth value rest stack state
+            _ -> PlanFailed "binary encoder internal reference stack underflow"
+          EncodeClose tag arity -> case takeIds arity stack [] of
+            Left message -> PlanFailed message
+            Right (children, remaining) -> planEntry limits rest remaining (ENode tag children) state
           EncodeEntry entry -> planEntry limits rest stack entry state
           EncodeRight _ _ _ -> resume
           EncodePair _ _ -> resume
@@ -1372,7 +1355,7 @@ planColumn limits depth values rest stack (PlanState symbols nodes work) = case 
         walk pending acc used =
           let current = PlanState symbols nodes used
            in case pending of
-                [] -> continuePlan rest acc current
+                [] -> PlanMore rest acc current
                 value : more ->
                   let ordinary = planOne limits depth value (EncodeValues depth more : rest) acc current
                       reuse index cost =
@@ -1406,7 +1389,7 @@ planColumn limits depth values rest stack (PlanState symbols nodes work) = case 
 data WireHead = WireHead Int Int Int (Value -> Bool)
 
 planRepeatedLeft limits depth outerTag value tasks stack identity state@(PlanState symbols nodes work) =
-  let ordinary = continuePlan (EncodeOne depth value : tasks) stack state
+  let ordinary = PlanVisit depth value tasks stack state
       inspect count edges saved entries pages = case saved of
         AtomIds nameTag namePair primitive _ empty _ names named (ProofAtoms t i b c e previous cache) ->
           case cache of
@@ -1488,7 +1471,7 @@ planRepeatedLeft limits depth outerTag value tasks stack identity state@(PlanSta
                               _ -> Nothing
                     start (WireHead h n w matches) =
                       let scan d rest pending used =
-                            let resume = continuePlan (EncodeOne d rest : pending) stack (PlanState symbols nodes used)
+                            let resume = PlanVisit d rest pending stack (PlanState symbols nodes used)
                                 admit fields = case fields of
                                   [a, z] ->
                                     if matches a
@@ -1522,7 +1505,7 @@ planRepeatedLeft limits depth outerTag value tasks stack identity state@(PlanSta
         _ -> ordinary
    in case nodes of Nodes _ entries count edges saved pages -> inspect count edges saved entries pages
 
-planId :: Limits -> [EncodeTask] -> [Int] -> Int -> PlanState -> Either String PlanProgress
+planId :: Limits -> [EncodeTask] -> [Int] -> Int -> PlanState -> PlanProgress
 planId limits tasks stack index state = planIdFor 24 limits tasks stack index state
 
 -- Adjacent closes need neither an intermediate task nor another scheduling
@@ -1531,7 +1514,7 @@ planId limits tasks stack index state = planIdFor 24 limits tasks stack index st
 planIdFor remaining limits tasks stack index state = case tasks of
   EncodeRight depth tag right : rest ->
     let pending = EncodePair tag index : rest
-        ordinary = continuePlan (EncodeOne depth right : pending) stack state
+        ordinary = PlanVisit depth right pending stack state
      in case rest of
           EncodePair outer previous : _ ->
             if tag == outer && index == previous
@@ -1542,27 +1525,38 @@ planIdFor remaining limits tasks stack index state = case tasks of
     let entry = ENode tag [left, index]
      in if remaining > 0
           then planEntryFor (remaining - 1) limits rest stack entry state
-          else continuePlan (EncodeEntry entry : rest) stack state
+          else PlanMore (EncodeEntry entry : rest) stack state
   EncodeClose tag 1 : rest ->
     let entry = ENode tag [index]
      in if remaining > 0
           then planEntryFor (remaining - 1) limits rest stack entry state
-          else continuePlan (EncodeEntry entry : rest) stack state
-  _ -> continuePlan tasks (index : stack) state
+          else PlanMore (EncodeEntry entry : rest) stack state
+  _ -> PlanMore tasks (index : stack) state
 
-planOne :: Limits -> Int -> Value -> [EncodeTask] -> [Int] -> PlanState -> Either String PlanProgress
-planOne limits depth value rest stack state = do
-  ensure (depth <= maxDepth limits) "binary graph depth limit exceeded"
-  charged <- charge limits 1 state
-  case value of
-    VNode tag children -> do
-      ensure (tag >= 0 && tag <= 2147483647) "binary constructor tag out of range"
-      if atomCandidate tag charged
-        then tryAtom limits depth tag children stack rest charged
-        else planChildren limits depth tag children stack rest charged
-    VText text -> planText limits rest stack text charged
-    VInt valueInt -> planEntry limits rest stack (EInt valueInt) charged
-    VBits bits -> planEntry limits rest stack (EBits bits) charged
+planOne :: Limits -> Int -> Value -> [EncodeTask] -> [Int] -> PlanState -> PlanProgress
+planOne limits depth value rest stack (PlanState symbols nodes work) =
+  if depth > maxDepth limits
+    then PlanFailed "binary graph depth limit exceeded"
+    else
+      if work >= maxExpandedWork limits
+        then PlanFailed "binary expanded-work limit exceeded"
+        else
+          let next = work + 1
+              charged = PlanState symbols nodes next
+           in seq
+                next
+                ( case value of
+                    VNode tag children ->
+                      if tag < 0 || tag > 2147483647
+                        then PlanFailed "binary constructor tag out of range"
+                        else
+                          if atomCandidate tag charged
+                            then tryAtom limits depth tag children stack rest charged
+                            else planChildren limits depth tag children stack rest charged
+                    VText text -> planText limits rest stack text charged
+                    VInt valueInt -> planEntry limits rest stack (EInt valueInt) charged
+                    VBits bits -> planEntry limits rest stack (EBits bits) charged
+                )
 
 zigzag :: Int -> Int
 zigzag value = xorInt (shiftLInt value 1) (shiftRInt value 63)
