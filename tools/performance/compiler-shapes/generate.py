@@ -1163,6 +1163,14 @@ build count base = if ltInt count 1 then End else
             declarations += (f'f{i} :: forall a. a -> Path a -> a;\n'
                              f'f{i} prior path = case path of {{ End -> prior; Step item rest -> {value} }};\n')
         expression = f'f{n-1} x (build (if ltInt x 0 then {n//2} else {n}) x)'
+    elif family == 'inferred_recursive_bindings':
+        width = max(n, 1)
+        declarations = ''.join(
+            f'step{i} count y = let {{ ident v = v }} in '
+            f'if ident (ltInt count 1) then ident (addInt y {i}) '
+            f'else step{(i+1)%width} (subInt count 1) y;\n'
+            for i in range(width))
+        expression = f'step0 (remInt x {width + 1}) x'
     elif family == 'recursive_ring':
         declarations = ''.join(f'f{i} :: Int -> Int;\nf{i} x = if ltInt x 1 then {i} else f{(i+1)%n} (subInt x 1);\n' for i in range(n))
         expression = 'f0 x'
@@ -1724,6 +1732,10 @@ def expected(family, n, x):
         return (steps + 1) * (2*x - steps) // 2
     if family == 'signed_constructor_cases':
         return x + int(x >= 0 or n >= 2)
+    if family == 'inferred_recursive_bindings':
+        width = max(n, 1)
+        offset = max(0, x) % (width + 1) % width
+        return (x + offset + 2**63) % 2**64 - 2**63
     if family == 'recursive_ring':
         return max(0,x) % n
     if family == 'mixed_parser_recursion':

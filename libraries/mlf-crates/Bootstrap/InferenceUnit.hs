@@ -2201,26 +2201,41 @@ groundLetIn slot singleUse context localLets globals names state identity hint r
                   ensure (not (M.member compareInt (V.toInt i) globals)) "ground binder identity already in scope"
                   enter context (M.insert compareInt (V.toInt i) binding globals) names
 
--- A singleton recursive function has a monotype while checking its own
--- body. Use this route only if that type is closed before the continuation
--- is visited, so no local quantifier or polymorphic recursion is suppressed.
+-- A singleton recursive function has a monotype in its own body. When
+-- generalizing locals, a variable captured from outside may stay open.
+-- A locally quantified parameter can receive constraints from just one
+-- explicit call in the continuation. Sealing still requires a closed type.
 groundLetRecursive context globals names state identity hint rhs body =
   groundLetRecursiveIn Nothing context globals names state identity hint rhs body
 
 groundLetRecursiveIn slot context globals names state identity hint rhs body = do
-  ensure
-    ( case rhs of
+  let generalizing scope = case scope of
+        GroundLocals _ outer -> generalizing outer
+        GroundContext GroundGeneralizeLets _ _ -> True
+        GroundModuleContext GroundGeneralizeLets _ _ _ -> True
+        _ -> False
+      extended = generalizing context
+      function value = case value of
         SLam _ _ _ -> True
         SDeclScope [_] (SLam _ _ _) -> True
         SLocalLambda _ _ _ -> True
+        SSourceDefinition nested -> extended && function nested
+        SCallSite _ _ nested -> extended && function nested
+        SBindDictionaries parameters _ -> extended && not (null parameters)
         _ -> False
-    )
-    "ground local recursion requires a function"
+  ensure (function rhs) "ground local recursion requires a function"
   let allocated = groundFresh state; wanted = fst allocated; next = snd allocated
   GroundBound name within scope locals declared <-
     groundBindSlot context globals names next slot identity hint wanted
   (value, solved) <- groundCheckBody within scope locals declared wanted rhs
-  _ <- groundClosed solved wanted
+  let singleUse = case slot of
+        Nothing -> groundSingleUse identity hint body
+        Just (Binder i _) -> case Desugar.localUsesWith True (V.toInt i) body of
+          [_] -> not (null (Desugar.localUsesWith False (V.toInt i) body))
+          _ -> False
+  if extended
+    then ensure (null (groundLocalVariables context globals names solved wanted) || singleUse) "recursive local generalization"
+    else mapEither (\_ -> ()) (groundClosed solved wanted)
   (enclosed, result, done) <- groundInferIn within scope locals solved body
   Right (GroundLetRec name wanted value enclosed, result, done)
 
@@ -2457,6 +2472,11 @@ sourceProjection start expression =
               _ -> Nothing
    in walk 0 start IS.empty [] expression
 
+groundPrincipalImport name ty =
+  if groundPrincipalScheme ty
+    then Just (prepareGroundImport name ty)
+    else mapOptional (GroundPrincipalSelector name ty) (principalSelectorArity ty)
+
 -- Keep the declared source binding and all use sites; the root is
 -- admitted only if its result and its complete checked term are solved
 -- without any expected type. Every admitted import has rank one.
@@ -2466,10 +2486,7 @@ unsignedGroundIndexedIn known parameters members lowered = case (members, lowere
         admitted =
           mapMaybe
             ( \((slot, hint, ty), serial) ->
-                if groundPrincipalScheme ty
-                  then
-                    Just (V.toInt slot, hint, prepareGroundImport (XName serial hint) ty)
-                  else mapOptional (\arity -> (V.toInt slot, hint, GroundPrincipalSelector (XName serial hint) ty arity)) (principalSelectorArity ty)
+                mapOptional (\value -> (V.toInt slot, hint, value)) (groundPrincipalImport (XName serial hint) ty)
             )
             indexed
         globals = M.fromList compareInt (map (\(slot, _, value) -> (slot, value)) admitted)
@@ -2543,17 +2560,19 @@ groundRecursiveGroupIn =
   groundRecursiveGroupUsing
     ( \datatypes declared count _ definitions complete -> do
         rows <- groundSignedRecursiveRows datatypes declared count definitions
-        complete rows
+        complete Nothing rows
     )
 
 -- The signed and mixed routes share inventory validation and target checking.
 -- Share the signed attempt too: a signed RHS failure must not retry as mixed.
 groundRecursiveRoutes report datatypes declared count imported definitions complete =
   case groundSignedRecursiveRows datatypes declared count definitions of
-    Right rows -> mapEither (report IndexedSignedRecursion) (complete rows)
-    Left reason -> do
-      rows <- groundMixedForwarderRows datatypes declared count imported definitions reason
-      mapEither (report IndexedMixedForwarder) (complete rows)
+    Right rows -> mapEither (report IndexedSignedRecursion) (complete Nothing rows)
+    Left reason -> case groundMixedForwarderRows datatypes declared count imported definitions reason of
+      Right rows -> mapEither (report IndexedMixedForwarder) (complete Nothing rows)
+      Left _ -> do
+        (rows, prepared) <- groundInferredRows datatypes declared count imported definitions reason
+        mapEither (report IndexedSpecialized) (complete (Just prepared) rows)
 
 groundSignedRecursiveRows datatypes declared count = traverseEither (groundMember datatypes declared count)
 
@@ -2589,18 +2608,20 @@ groundRecursiveGroupUsing selectRows known parameters members declarations expre
       Right (mapIndexed (,) (zip ids definitions))
     _ -> Left "ground specialization requires a recursive group"
   let importedBindings = map (\(i, n, ty) -> (i, n, prepareGroundImport n ty)) imported
-      complete rows = do
+      complete prepared rows = do
         let bindings = append importedBindings (map groundRecursiveMemberBinding rows)
             globals = groundRecursiveSlots bindings
             names = groundRecursiveNames bindings
             ps = map (\(_, n, ty) -> (n, ty)) imported
             memberTypes = map (\(GroundMember _ n ty _ _ _) -> (n, ty)) rows
         ensure (M.size globals == length bindings && M.size names == length bindings) "duplicate ground recursive binding"
-        (reversed, _) <-
-          foldM
-            (groundRecursiveBody datatypes globals M.empty)
-            ([], advanceIdentity count (length rows))
-            rows
+        let (terms, first) = case prepared of
+              Nothing -> (IM.empty, advanceIdentity count (length rows))
+              Just result -> result
+            checkRow state@(done, serial) member@(GroundMember i binder ty _ _ _) = case IM.lookup i terms of
+              Just term -> Right ((binder, ty, term) : done, serial)
+              Nothing -> groundRecursiveBody datatypes globals M.empty state member
+        (reversed, _) <- foldM checkRow ([], first) rows
         fragment <- Open.check env ps (XLetRec (reverse reversed) (XConstructor "()" []))
         ensure
           ( eqList
@@ -2617,6 +2638,57 @@ groundRecursiveMemberBinding (GroundMember i n scheme ty prefix _) = (i, n, if n
 groundRecursiveSlots rows = M.fromList compareInt (map (\(i, _, value) -> (i, value)) rows)
 
 groundRecursiveNames rows = M.fromList compareString (map (\(_, n, value) -> (X.nameHint n, value)) rows)
+
+-- Only unsigned definitions within one recursive component may place
+-- equations on one another. In particular, a signed caller must not
+-- specialize another member's inferred contract. Use the same rank-one
+-- imports as a nonrecursive unsigned declaration. Every exported type has
+-- to close before any signed body is inspected.
+groundInferredRows datatypes declared count imported definitions reason = do
+  let pending = filter groundUnsignedMember definitions
+      unsigned = map (\(_, (i, (n, mode, rhs))) -> (DeclRef i n, mode, rhs)) pending
+      components = Dependency.recursiveMemberGroups (Dependency.valueOccurrences False False) unsigned
+  ensure (length pending > 1 && length components == 1) reason
+  let fresh (reversed, state) row@(ordinal, (i, (name, mode, rhs))) = case mode of
+        InferRecursive -> do
+          case M.lookup compareInt (V.toInt i) declared of
+            Just (hint, Nothing, _) -> ensure (eqString name hint) reason
+            _ -> Left reason
+          let (slot, next) = groundFresh state
+              member = GroundMember (V.toInt i) (XName (advanceIdentity count ordinal) name) XBot slot [] rhs
+          Right ((True, member) : reversed, next)
+        _ -> do
+          signed <- groundMember datatypes declared count row
+          Right ((False, signed) : reversed, state)
+  (reversed, state) <- foldM fresh ([], GroundState 0 IM.empty IM.empty (advanceIdentity count (length definitions))) definitions
+  let rows = reverse reversed
+      principal (slot, binder, ty) = mapOptional (\binding -> (slot, binder, binding)) (groundPrincipalImport binder ty)
+      member (inferred, row@(GroundMember slot name ty _ _ _)) =
+        if inferred then Just (groundRecursiveMemberBinding row) else principal (slot, name, ty)
+      bindings = append (mapMaybe principal imported) (mapMaybe member rows)
+      globals = groundRecursiveSlots bindings
+      names = groundRecursiveNames bindings
+      constrain state@(terms, current) (inferred, GroundMember i _ _ wanted _ rhs) =
+        if inferred
+          then do
+            let context = groundModuleContextWith GroundGeneralizeLets datatypes globals rhs
+            (term, solved) <- groundCheckBody context globals M.empty current wanted rhs
+            Right (IM.insert i term terms, solved)
+          else Right state
+      seal solved (inferred, row@(GroundMember i n _ wanted _ rhs)) =
+        if inferred
+          then do
+            scheme <- groundClosed solved wanted
+            ty <- groundType M.empty scheme
+            Right (GroundMember i n scheme ty [] rhs)
+          else Right row
+  ensure (M.size globals == length bindings && M.size names == length bindings) reason
+  -- The unsigned templates share one solved substitution. Seal each once,
+  -- then start the signed bodies after the last allocated term identity.
+  (templates, solved) <- foldM constrain (IM.empty, state) rows
+  checked <- traverseEither (seal solved) rows
+  complete <- traverseEither (\(i, term) -> mapEither ((,) i) (groundSeal solved term)) (IM.toAscList templates)
+  case solved of GroundState _ _ _ next -> Right (checked, (IM.fromDistinctAscList complete, next))
 
 -- The unknown member may use its signed peers but receives no constraints
 -- from the rest of the SCC. Reject local generalization and class evidence.
