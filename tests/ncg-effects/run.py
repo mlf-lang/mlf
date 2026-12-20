@@ -12,24 +12,30 @@ import tempfile
 
 
 def host_target_args():
-    if platform.system() == 'Linux':
+    sys_name = platform.system()
+    if sys_name == 'Linux':
         arch = platform.machine().lower()
         triple = 'x86_64-unknown-linux-gnu' if arch in ('x86_64', 'amd64') else 'aarch64-unknown-linux-gnu'
         return ['--target', triple]
+    if sys_name == 'Windows':
+        return ['--target', 'x86_64-pc-windows-gnu']
     return []
 
 
 def exercise(emlf, runtime, work):
     source = Path(__file__).resolve().with_name('Main.hs')
-    is_linux = platform.system() == 'Linux'
+    sys_name = platform.system()
+    is_linux = sys_name == 'Linux'
+    is_windows = sys_name == 'Windows'
+    exe_suffix = '.exe' if is_windows else ''
     target_args = host_target_args()
-    sym_prefix = b'' if is_linux else b'_'
+    sym_prefix = b'' if (is_linux or is_windows) else b'_'
     clang = shutil.which('clang') or '/usr/bin/clang'
     cflags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'gmp'], text=True))
     libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True))
-    extra_libs = ['-lm'] if is_linux else []
+    extra_libs = ['-lm'] if is_linux else (['-lm', '-lshell32'] if is_windows else [])
     obj = work / 'loops.o'
-    program = work / 'loops'
+    program = work / ('loops' + exe_suffix)
     def compile_object(target, profile):
         command = [emlf, '--no-prelude', '--emit-object', *target_args, '--object', target, source]
         env = dict(os.environ, PATH=str(work / 'no-tools'), MLF_NCG_PROFILE=profile)
@@ -68,7 +74,7 @@ def exercise(emlf, runtime, work):
     driver = [emlf, '--no-prelude']
     subprocess.run([*driver, '--emit-object', *target_args, '--object', other, ordered], cwd=work, check=True,
                    env=dict(os.environ, PATH=str(work / 'no-tools')))
-    executable = work / 'ordered'
+    executable = work / ('ordered' + exe_suffix)
     subprocess.run([clang, *cflags, other, runtime, *libs, *extra_libs, '-o', executable], check=True, cwd=work)
     cases = [(0, b'42\n', b''), (1, b'', b'Runtime: late-demand\n'),
              (2, b'', b'Runtime: first-demand\n'), (3, b'7\n', b''), (17, b'21\n', b''),
@@ -91,7 +97,7 @@ def exercise(emlf, runtime, work):
                 raise ValueError((n, 'object', obj_run.returncode, obj_run.stdout, obj_run.stderr))
     state = source.with_name('State.hs')
     obj = work / 'state.o'
-    program = work / 'state'
+    program = work / ('state' + exe_suffix)
     subprocess.run([*driver, '--emit-object', *target_args, '--object', obj, state], cwd=work, check=True,
                    env=dict(os.environ, PATH=str(work / 'no-tools')))
     if b'mlf.st.worker.' not in obj.read_bytes():
@@ -111,7 +117,7 @@ def exercise(emlf, runtime, work):
             raise ValueError((n, 'nested bind', result.returncode, result.stdout, result.stderr))
     repeat = source.with_name('Repeat.hs')
     obj = work / 'repeat.o'
-    program = work / 'repeat'
+    program = work / ('repeat' + exe_suffix)
     subprocess.run([*driver, '--emit-object', *target_args, '--object', obj, repeat], cwd=work, check=True,
                    env=dict(os.environ, PATH=str(work / 'no-tools')))
     for symbol in (sym_prefix + b'mlf_native_io\0', sym_prefix + b'mlf_native_io_value\0'):
@@ -131,7 +137,7 @@ def exercise(emlf, runtime, work):
                 raise ValueError((n, 'reused IO', result.returncode, result.stdout, result.stderr))
     workers = source.with_name('Workers.hs')
     obj = work / 'workers.o'
-    program = work / 'workers'
+    program = work / ('workers' + exe_suffix)
     subprocess.run([*driver, '--emit-object', *target_args, '--object', obj, workers], cwd=work, check=True,
                    env=dict(os.environ, PATH=str(work / 'no-tools')))
     if b'mlf.io.worker.' not in obj.read_bytes():

@@ -17,6 +17,7 @@ import Bootstrap.NCG.Arm64.Fixup (Positioned)
 import qualified Bootstrap.NCG.Arm64.Frame as Frame
 import qualified Bootstrap.NCG.Arm64.Lower as Arm64
 import qualified Bootstrap.NCG.Arm64.Profile as P
+import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
 import qualified Bootstrap.NCG.MachO as MachO
 import Bootstrap.NCG.Object
@@ -46,6 +47,8 @@ data Assembly = Assembly MachO.Object (Set String)
 data ElfAssembly = ElfAssembly ELF.Object (Set String)
 
 data X86ElfAssembly = X86ElfAssembly ELF.X86_64Object (Set String)
+
+data X86CoffAssembly = X86CoffAssembly COFF.X86_64Object (Set String)
 
 support :: Map String R.Signature
 support = M.fromList compareString (L.append R.runtimeFunctions H.helperFunctions)
@@ -200,6 +203,49 @@ emitX86ElfNormal unit =
           answer <- ELF.x86_64ObjectBytes obj
           ioReturn (L.mapEither (\bytes -> NativeObject bytes exports refs) answer)
 
+-- Monomorphic Windows x86_64 Win64 COFF64 pipeline.
+encodeX86Coff :: X86CoffAssembly -> LowFunction -> X64F.Positioned -> Either String X86CoffAssembly
+encodeX86Coff (X86CoffAssembly obj needed) fn@(LowFunction name public _ _ _) code =
+  let visibility = if public then Exported else Local
+   in case COFF.addX86_64Positioned name visibility code obj of
+        Left err -> Left (name ++ ": object emission: " ++ err)
+        Right after ->
+          let used = L.foldlStrict H.includeHelper needed (H.referencedSymbols fn)
+           in seq used (seq after (Right (X86CoffAssembly after used)))
+
+emitX86CoffFunction :: Map String R.Signature -> X86CoffAssembly -> LowFunction -> Either String X86CoffAssembly
+emitX86CoffFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
+  validate declarations fn
+  case X86.lowerPositioned X64.ABIWin64 (privateDualReturns declarations) fn of
+    Left err -> Left (name ++ ": machine lowering: " ++ err)
+    Right code -> encodeX86Coff assembly fn code
+
+reachableX86Coff :: X86CoffAssembly -> [Static] -> [LowFunction]
+reachableX86Coff (X86CoffAssembly _ needed) = reachableFor needed
+
+addX86CoffStatics :: X86CoffAssembly -> [Static] -> Either String COFF.X86_64Object
+addX86CoffStatics (X86CoffAssembly obj _) definitions =
+  L.foldM (\o item -> COFF.addX86_64Static item o) obj definitions
+
+finishX86CoffUnit :: X86CoffAssembly -> [Static] -> Either String COFF.X86_64Object
+finishX86CoffUnit assembly definitions = do
+  emitted <- L.foldM (emitX86CoffFunction M.empty) assembly (reachableX86Coff assembly definitions)
+  addX86CoffStatics emitted definitions
+
+startX86Coff :: X86CoffAssembly
+startX86Coff = X86CoffAssembly COFF.emptyX86_64Object S.empty
+
+emitX86CoffNormal :: PreparedNativeUnit -> IO (Either String NativeObject)
+emitX86CoffNormal unit =
+  case Lower.foldNative (\s acc fn -> emitX86CoffFunction s acc (Specialize.specialize fn)) startX86Coff unit of
+    Left msg -> ioReturn (Left msg)
+    Right (Lower.Lowered assembly definitions exports refs) ->
+      case finishX86CoffUnit assembly definitions of
+        Left msg -> ioReturn (Left msg)
+        Right obj -> do
+          answer <- COFF.x86_64ObjectBytes obj
+          ioReturn (L.mapEither (\bytes -> NativeObject bytes exports refs) answer)
+
 -- Shared diagnostic profile driver (only active when MLF_NCG_PROFILE=1).
 -- Timing uses the same stream, specializer, checkers and object writer.
 -- Private helpers already contain LowIR and skip helper specialization.
@@ -299,6 +345,10 @@ profileX86ElfObject :: PreparedNativeUnit -> IO (Either String NativeObject)
 profileX86ElfObject =
   runProfile (ProfileBackend startX86Elf (x86ProfileStep X64.ABISysV64) encodeX86Elf reachableX86Elf addX86ElfStatics ELF.x86_64ObjectBytes)
 
+profileX86CoffObject :: PreparedNativeUnit -> IO (Either String NativeObject)
+profileX86CoffObject =
+  runProfile (ProfileBackend startX86Coff (x86ProfileStep X64.ABIWin64) encodeX86Coff reachableX86Coff addX86CoffStatics COFF.x86_64ObjectBytes)
+
 emitObject :: PreparedNativeUnit -> IO (Either String NativeObject)
 emitObject = emitObjectFor Target.defaultTarget
 
@@ -312,9 +362,11 @@ emitNormalFor target unit = case target of
   Target.TargetDarwinArm64 -> emitNormal unit
   Target.TargetLinuxArm64 -> emitElfNormal unit
   Target.TargetLinuxX86_64 -> emitX86ElfNormal unit
+  Target.TargetWindowsX86_64 -> emitX86CoffNormal unit
 
 profileObjectFor :: Target.Target -> PreparedNativeUnit -> IO (Either String NativeObject)
 profileObjectFor target unit = case target of
   Target.TargetDarwinArm64 -> profileObject unit
   Target.TargetLinuxArm64 -> profileElfObject unit
   Target.TargetLinuxX86_64 -> profileX86ElfObject unit
+  Target.TargetWindowsX86_64 -> profileX86CoffObject unit

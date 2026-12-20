@@ -229,17 +229,10 @@ buildPlanned cc info (MachineFunction _ _ params _ blocks) (Allocation _ slots s
               hasFP = calls
               k = (if hasFP then 1 else 0) + L.length savedRegs
               locals = alignedLocals rawLocals k calls
-              totalFrame = locals + 8 * k
               indexes = IM.map (\n -> area + n) offsets
-              win64TooLarge = case cc of
-                ABIWin64 -> totalFrame >= 4096
-                ABISysV64 -> False
-           in if win64TooLarge
-                then Left "Win64 stack probe not yet implemented for frame >= 4096"
-                else
-                  if locals > 67108864 || slots < 0 || slots > 8388608
-                    then Left "stack frame exceeds 64 MiB"
-                    else Right (Frame cc savedRegs locals base indexes incoming hasFP)
+           in if locals > 67108864 || slots < 0 || slots > 8388608
+                then Left "stack frame exceeds 64 MiB"
+                else Right (Frame cc savedRegs locals base indexes incoming hasFP)
 
 -- Transient frame for a deferred single call (SysV64 only, no locals/spills).
 -- Maintains (8 + 8*k + S) === 0 (mod 16) around the call.
@@ -255,11 +248,22 @@ stackAccess :: Bool -> Int -> X64Reg -> Int -> [X64Inst]
 stackAccess load bits r offset =
   [if load then XLoad bits r rsp offset else XStore bits r rsp offset]
 
+win64StackProbeSize :: Int
+win64StackProbeSize = 4096
+
 prologue :: Frame -> [X64Inst]
-prologue (Frame _ regs locals _ _ _ hasFP) =
+prologue (Frame cc regs locals _ _ _ hasFP) =
   let fp = if hasFP then [XPush rbp, XMov rbp rsp] else []
       pushes = L.map XPush regs
-      sub = if locals > 0 then [XSubI rsp locals] else []
+      sub =
+        if locals > 0
+          then case cc of
+            ABIWin64 ->
+              if locals >= win64StackProbeSize
+                then [XMovImm32 rax locals, XCallSym "___chkstk_ms", XSubI rsp locals]
+                else [XSubI rsp locals]
+            ABISysV64 -> [XSubI rsp locals]
+          else []
    in L.append fp (L.append pushes sub)
 
 epilogue :: Frame -> [X64Inst]

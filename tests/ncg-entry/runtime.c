@@ -4,6 +4,11 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#endif
 
 typedef uintptr_t Value;
 static int phase;
@@ -23,15 +28,31 @@ static void native_trap(int sig) {
     _Exit(sig == SIGTRAP ? 77 : 78);
 #endif
 }
+#ifdef _WIN32
+static LONG WINAPI windows_trap(EXCEPTION_POINTERS *info) {
+    if (info && info->ExceptionRecord &&
+        info->ExceptionRecord->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
+        _Exit(77);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
 #endif
 
 void mlf_set_args(int32_t argc, char **argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     assert(argc == 2 && argv && argv[1] && !phase);
     phase = 1;
 #ifndef FUSED
     mode = argv[1];
 #if defined(__x86_64__) || defined(_M_X64)
     signal(SIGILL, native_trap);
+#ifdef _WIN32
+    AddVectoredExceptionHandler(1, windows_trap);
+    SetUnhandledExceptionFilter(windows_trap);
+#endif
 #else
     signal(SIGTRAP, native_trap);
 #endif

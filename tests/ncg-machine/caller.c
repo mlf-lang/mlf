@@ -20,10 +20,37 @@ extern int64_t exchange(int64_t, int64_t, int64_t);
 typedef struct { int64_t value, overflow; } Pair;
 extern int64_t taggedAdd(int64_t, int64_t);
 extern int64_t comparedAdd(int64_t, int64_t);
+#ifdef _WIN32
+extern int64_t subTwo(int64_t, int64_t *);
+extern int64_t negativePage(int64_t, int64_t *);
+extern int64_t sharedOverflow(int64_t, int64_t *);
+extern int64_t checkedAdd(int64_t, int64_t, int64_t *);
+extern int64_t checkedSub(int64_t, int64_t, int64_t *);
+extern int64_t checkedMul(int64_t, int64_t, int64_t *);
+static Pair callSubTwo(int64_t x) { Pair p; p.value = subTwo(x, &p.overflow); return p; }
+static Pair callNegativePage(int64_t x) { Pair p; p.value = negativePage(x, &p.overflow); return p; }
+static Pair callSharedOverflow(int64_t x) { Pair p; p.value = sharedOverflow(x, &p.overflow); return p; }
+static Pair callCheckedAdd(int64_t a, int64_t b) { Pair p; p.value = checkedAdd(a, b, &p.overflow); return p; }
+static Pair callCheckedSub(int64_t a, int64_t b) { Pair p; p.value = checkedSub(a, b, &p.overflow); return p; }
+static Pair callCheckedMul(int64_t a, int64_t b) { Pair p; p.value = checkedMul(a, b, &p.overflow); return p; }
+#else
 extern Pair subTwo(int64_t), negativePage(int64_t), sharedOverflow(int64_t);
 extern Pair checkedAdd(int64_t, int64_t);
 extern Pair checkedSub(int64_t, int64_t);
 extern Pair checkedMul(int64_t, int64_t);
+static Pair callSubTwo(int64_t x) { return subTwo(x); }
+static Pair callNegativePage(int64_t x) { return negativePage(x); }
+static Pair callSharedOverflow(int64_t x) { return sharedOverflow(x); }
+static Pair callCheckedAdd(int64_t a, int64_t b) { return checkedAdd(a, b); }
+static Pair callCheckedSub(int64_t a, int64_t b) { return checkedSub(a, b); }
+static Pair callCheckedMul(int64_t a, int64_t b) { return checkedMul(a, b); }
+#endif
+extern int64_t win64MixedArgs(int64_t, double, int64_t, double, int64_t, double, int64_t, double);
+extern int64_t win64BigFrame(int64_t);
+int64_t hostWin64Mixed(int64_t a, double b, int64_t c, double d, int64_t e, double f, int64_t g, double h) {
+    assert(a == 11 && b == 4.5 && c == 20 && d == 12.5 && e == 30 && f == 1.5 && g == 40 && h == 7.5);
+    return a + c + e + g + (int64_t)(b + d + f + h);
+}
 
 extern int64_t terminalSwap(int64_t, int64_t);
 extern int64_t terminalLocal(int64_t, int64_t);
@@ -158,12 +185,116 @@ static void bump_checks(void) {
     mlf_nursery_fast = (struct Nursery){0};
 }
 
+#if defined(_WIN32) && defined(__x86_64__)
+static int64_t call_big_frame_checking_xmm(int64_t arg, const uint64_t *exp, uint64_t *obs) {
+    int64_t ret;
+    void *fn = (void *)win64BigFrame;
+    __asm__ volatile(
+        "movups 0(%[exp]), %%xmm6\n\t"
+        "movups 16(%[exp]), %%xmm7\n\t"
+        "movups 32(%[exp]), %%xmm8\n\t"
+        "movups 48(%[exp]), %%xmm9\n\t"
+        "movups 64(%[exp]), %%xmm10\n\t"
+        "movups 80(%[exp]), %%xmm11\n\t"
+        "movups 96(%[exp]), %%xmm12\n\t"
+        "movups 112(%[exp]), %%xmm13\n\t"
+        "movups 128(%[exp]), %%xmm14\n\t"
+        "movups 144(%[exp]), %%xmm15\n\t"
+        "movq %%rsp, %%r10\n\t"
+        "andq $-16, %%rsp\n\t"
+        "subq $48, %%rsp\n\t"
+        "movq %%r10, 32(%%rsp)\n\t"
+        "movq %[obs], 40(%%rsp)\n\t"
+        "movq %[arg], %%rcx\n\t"
+        "call *%[fn]\n\t"
+        "movq 40(%%rsp), %%r10\n\t"
+        "movq 32(%%rsp), %%rsp\n\t"
+        "movups %%xmm6, 0(%%r10)\n\t"
+        "movups %%xmm7, 16(%%r10)\n\t"
+        "movups %%xmm8, 32(%%r10)\n\t"
+        "movups %%xmm9, 48(%%r10)\n\t"
+        "movups %%xmm10, 64(%%r10)\n\t"
+        "movups %%xmm11, 80(%%r10)\n\t"
+        "movups %%xmm12, 96(%%r10)\n\t"
+        "movups %%xmm13, 112(%%r10)\n\t"
+        "movups %%xmm14, 128(%%r10)\n\t"
+        "movups %%xmm15, 144(%%r10)\n\t"
+        : "=a"(ret)
+        : [arg] "r"(arg), [exp] "r"(exp), [obs] "r"(obs), [fn] "r"(fn)
+        : "rcx", "rdx", "r8", "r9", "r10", "r11",
+          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
+          "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+          "cc", "memory");
+    return ret;
+}
+
+static double call_floats_checking_xmm(double x, int64_t n, const uint64_t *exp, uint64_t *obs) {
+    register double r0 __asm__("xmm0") = x;
+    void *fn = (void *)floats;
+    __asm__ volatile(
+        "movups 0(%[exp]), %%xmm6\n\t"
+        "movups 16(%[exp]), %%xmm7\n\t"
+        "movups 32(%[exp]), %%xmm8\n\t"
+        "movups 48(%[exp]), %%xmm9\n\t"
+        "movups 64(%[exp]), %%xmm10\n\t"
+        "movups 80(%[exp]), %%xmm11\n\t"
+        "movups 96(%[exp]), %%xmm12\n\t"
+        "movups 112(%[exp]), %%xmm13\n\t"
+        "movups 128(%[exp]), %%xmm14\n\t"
+        "movups 144(%[exp]), %%xmm15\n\t"
+        "movq %%rsp, %%r10\n\t"
+        "andq $-16, %%rsp\n\t"
+        "subq $48, %%rsp\n\t"
+        "movq %%r10, 32(%%rsp)\n\t"
+        "movq %[obs], 40(%%rsp)\n\t"
+        "movq %[n], %%rdx\n\t"
+        "call *%[fn]\n\t"
+        "movq 40(%%rsp), %%r10\n\t"
+        "movq 32(%%rsp), %%rsp\n\t"
+        "movups %%xmm6, 0(%%r10)\n\t"
+        "movups %%xmm7, 16(%%r10)\n\t"
+        "movups %%xmm8, 32(%%r10)\n\t"
+        "movups %%xmm9, 48(%%r10)\n\t"
+        "movups %%xmm10, 64(%%r10)\n\t"
+        "movups %%xmm11, 80(%%r10)\n\t"
+        "movups %%xmm12, 96(%%r10)\n\t"
+        "movups %%xmm13, 112(%%r10)\n\t"
+        "movups %%xmm14, 128(%%r10)\n\t"
+        "movups %%xmm15, 144(%%r10)\n\t"
+        : "+x"(r0)
+        : [n] "r"(n), [exp] "r"(exp), [obs] "r"(obs), [fn] "r"(fn)
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11",
+          "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
+          "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+          "cc", "memory");
+    return r0;
+}
+#endif
+
+static void win64_abi_checks(void) {
+    assert(win64MixedArgs(10, 1.5, 20, 3.0, 30, 5.0, 40, 7.5) == 127);
+    assert(win64BigFrame(100) == 44 + 111 + 122 + 144);
+#if defined(_WIN32) && defined(__x86_64__)
+    // Verify all 128 bits of Win64 non-volatile XMM6..XMM15 survive NCG calls.
+    uint64_t expected[20];
+    uint64_t observed[20];
+    for (int i = 0; i < 20; ++i) expected[i] = UINT64_C(0x1122334455667700) + (uint64_t)i * 17;
+    memset(observed, 0, sizeof(observed));
+    assert(call_big_frame_checking_xmm(100, expected, observed) == 44 + 111 + 122 + 144);
+    assert(memcmp(expected, observed, sizeof(expected)) == 0);
+    memset(observed, 0, sizeof(observed));
+    assert(call_floats_checking_xmm(1.0, 16, expected, observed) == -1.375);
+    assert(memcmp(expected, observed, sizeof(expected)) == 0);
+#endif
+}
+
 extern void integer_matrix(void);
 int main(void) {
     uint64_t words[66] = {43, 18, [62] = 3, [65] = 5};
     assert(pairWords(words, 71, 92) == 25);
     assert(words[62] == 3 && words[63] == 71 && words[64] == 92 && words[65] == 5);
     bump_checks();
+    win64_abi_checks();
     assert(mixedDispatch(combineDispatch, 8.75, 3) == 97);
     assert(mixedDispatch(combineDispatch, 8.75, 4) == 85);
     integer_matrix();
@@ -191,24 +322,24 @@ int main(void) {
     int64_t values[] = {INT64_MIN, INT64_MAX, 0, -1, 1, 9, 1234567890123, -2234567890123};
     for (unsigned i = 0; i < sizeof(values)/sizeof(values[0]); ++i) {
         int64_t input = values[i], wanted;
-        Pair test = subTwo(input);
+        Pair test = callSubTwo(input);
         int over = __builtin_sub_overflow(input, 2, &wanted);
         assert(test.value == wanted && test.overflow == (over ? 6 : 2));
-        test = negativePage(input);
+        test = callNegativePage(input);
         over = __builtin_add_overflow(input, -4096, &wanted);
         assert(test.value == wanted && test.overflow == (over ? 6 : 2));
-        test = sharedOverflow(input);
+        test = callSharedOverflow(input);
         over = __builtin_sub_overflow(input, -1, &wanted);
         assert(test.value == over && test.overflow == (over ? 6 : 2));
         for (unsigned j = 0; j < sizeof(values)/sizeof(values[0]); ++j) {
             int64_t a = values[i], b = values[j], x;
-            Pair p = checkedAdd(a, b);
+            Pair p = callCheckedAdd(a, b);
             assert(p.overflow == __builtin_add_overflow(a, b, &x) && p.value == x);
             assert(taggedAdd(a, b) == (p.overflow ? -7 : (x | 1)));
             assert(comparedAdd(a, b) == (p.overflow ? -7 : (x < 0)));
-            p = checkedSub(a, b);
+            p = callCheckedSub(a, b);
             assert(p.overflow == __builtin_sub_overflow(a, b, &x) && p.value == x);
-            p = checkedMul(a, b);
+            p = callCheckedMul(a, b);
             assert(p.overflow == __builtin_mul_overflow(a, b, &x) && p.value == x);
         }
     }

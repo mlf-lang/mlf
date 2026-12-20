@@ -17,6 +17,7 @@ import qualified Bootstrap.Host as Host
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.NativeCrate as NativeCrate
 import qualified Bootstrap.Set as Set
@@ -212,12 +213,14 @@ validSlots value = case value of
           row : rest -> case row of
             J.Object _ ->
               J.equal (J.get "slot" row) (J.num index)
-                && (case J.get "key" row of
-                      J.String key ->
-                        compareString previous key < 0
-                          && nonempty (J.get "type" row)
-                          && walk key (index + 1) rest
-                      _ -> False)
+                && ( case J.get "key" row of
+                       J.String key ->
+                         compareString previous key
+                           < 0
+                           && nonempty (J.get "type" row)
+                           && walk key (index + 1) rest
+                       _ -> False
+                   )
             _ -> False
      in walk "" 0 slots
   _ -> False
@@ -679,6 +682,11 @@ checkProviderObject expectedTarget bytes size = case expectedTarget of
                   )
           Target.TargetLinuxArm64 -> checkElf64 183 "Linux arm64"
           Target.TargetLinuxX86_64 -> checkElf64 62 "Linux x86_64"
+          Target.TargetWindowsX86_64 -> do
+            checked <- COFF.validateCOFF64 Storage.maxBytes bytes
+            case checked of
+              Right () -> ioReturn (Right ())
+              Left err -> ioReturn (Left ("native object target mismatch: " ++ err))
 
 -- The object is a binary file with no crate syntax. Read failures are local
 -- eligibility misses just like digest mismatches, including raced removal.

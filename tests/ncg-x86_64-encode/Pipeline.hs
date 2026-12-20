@@ -666,26 +666,31 @@ fnSparseManyParams =
         [ LowBlock 0 [] [LBin 1000000 LI64 LAdd (LReg 1) (LReg 2)] (LRet [LReg 1000000])
         ]
 
--- Win64 frame size boundary test (< 4096 passes, >= 4096 fails closed).
-fnWin64FrameOk :: LowFunction
-fnWin64FrameOk =
+-- Win64 stack probe boundary tests:
+--   4088: < 4096 -> sub rsp, 4088 (no ___chkstk_ms probe)
+--   4096: non-leaf k=1 (push rbp), area=32 + alloca 4064 = 4096 -> probe 4096
+--   8200: leaf k=0, alloca 8200 -> probe 8200
+--   16392: leaf k=0, alloca 16392 -> probe 16392
+fnWin64Frame4088 :: LowFunction
+fnWin64Frame4088 =
   LowFunction
-    "win64_frame_under_4096"
+    "win64_frame_4088"
     True
     [(0, LI64)]
     [LI64]
     [ LowBlock
         0
         []
-        [ LAlloca 1 3900 16,
+        [ LAlloca 1 4088 8,
           LStore LI64 (LReg 0) (LReg 1) 0,
-          LLoad 2 LI64 (LReg 1) 0
+          LStore LI64 (LReg 0) (LReg 1) 4080,
+          LLoad 2 LI64 (LReg 1) 4080
         ]
         (LRet [LReg 2])
     ]
 
-fnWin64FrameTooBig :: LowFunction
-fnWin64FrameTooBig =
+fnWin64Frame4096 :: LowFunction
+fnWin64Frame4096 =
   LowFunction
     "win64_frame_4096"
     True
@@ -694,9 +699,47 @@ fnWin64FrameTooBig =
     [ LowBlock
         0
         []
-        [ LAlloca 1 4096 16,
+        [ LCall [(3, LI64)] (LSymbol "ext_leaf") [(LI64, LReg 0)],
+          LAlloca 1 4064 8,
+          LStore LI64 (LReg 3) (LReg 1) 0,
+          LStore LI64 (LReg 3) (LReg 1) 4056,
+          LLoad 2 LI64 (LReg 1) 4056
+        ]
+        (LRet [LReg 2])
+    ]
+
+fnWin64Frame8200 :: LowFunction
+fnWin64Frame8200 =
+  LowFunction
+    "win64_frame_8200"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LAlloca 1 8200 8,
           LStore LI64 (LReg 0) (LReg 1) 0,
-          LLoad 2 LI64 (LReg 1) 0
+          LStore LI64 (LReg 0) (LReg 1) 8192,
+          LLoad 2 LI64 (LReg 1) 8192
+        ]
+        (LRet [LReg 2])
+    ]
+
+fnWin64Frame16392 :: LowFunction
+fnWin64Frame16392 =
+  LowFunction
+    "win64_frame_16392"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LAlloca 1 16392 8,
+          LStore LI64 (LReg 0) (LReg 1) 0,
+          LStore LI64 (LReg 0) (LReg 1) 16384,
+          LLoad 2 LI64 (LReg 1) 16384
         ]
         (LRet [LReg 2])
     ]
@@ -872,11 +915,32 @@ checkVerifyContracts =
         isLeft (Lower.lowerFunction ABISysV64 noPriv fnThreeRet)
           && isLeft (Lower.lowerFunction ABIWin64 noPriv fnThreeRet)
           && isLeft (Lower.lowerFunctionOptInPair ABISysV64 fnThreeRet)
-      -- 3. P1-4: Win64 frame >= 4096 fails closed; < 4096 passes.
+      -- 3. Win64 ___chkstk_ms stack probe boundary checks:
+      --    4088 emits no probe; 4096/8200/16392 emit mov rax, N; call ___chkstk_ms; sub rsp, N.
+      hasProbe n insts = case insts of
+        XMovImm32 (R 0) a : XCallSym sym : XSubI (R 4) b : _ ->
+          a == n && b == n && eqString sym "___chkstk_ms"
+        _ : rest -> hasProbe n rest
+        [] -> False
+      hasAnyChkstk =
+        L.any
+          ( \i -> case i of
+              XCallSym sym -> eqString sym "___chkstk_ms"
+              _ -> False
+          )
+      checkProbe fn expected = case Lower.lowerFunction ABIWin64 noPriv fn of
+        Left _ -> False
+        Right insts -> case expected of
+          Nothing -> L.not (hasAnyChkstk insts)
+          Just n -> hasProbe n insts
       win64FrameChecks =
-        L.not (isLeft (Lower.lowerFunction ABIWin64 noPriv fnWin64FrameOk))
-          && isLeft (Lower.lowerFunction ABIWin64 noPriv fnWin64FrameTooBig)
-          && L.not (isLeft (Lower.lowerFunction ABISysV64 noPriv fnWin64FrameTooBig))
+        checkProbe fnWin64Frame4088 Nothing
+          && checkProbe fnWin64Frame4096 (Just 4096)
+          && checkProbe fnWin64Frame8200 (Just 8200)
+          && checkProbe fnWin64Frame16392 (Just 16392)
+          && case Lower.lowerFunction ABISysV64 noPriv fnWin64Frame8200 of
+            Left _ -> False
+            Right insts -> L.not (hasAnyChkstk insts)
       -- 4. Allocation clobber & scratch isolation checks.
       iv = Alloc.Interval 0 10 False 2 0
       rangesDiv = Alloc.Ranges (Alloc.Sparse (IM.fromList [(0, iv)])) (Alloc.Crossings IS.empty (IS.fromList [0]) IS.empty)
@@ -917,10 +981,25 @@ checkVerifyContracts =
             Verify.verifyStack ABIWin64 [XPush rbp, XPush rbx, XPush r12, XPush r13, XPush r14, XCallSym "foo", XPop r14, XPop r13, XPop r12, XPop rbx, XPop rbp, XRet],
             -- Win64 non-volatile XMM writes rejected!
             Verify.verifyStack ABIWin64 [XMovSD (XMM 15) (XMM 0), XRet],
-            Verify.verifyStack ABIWin64 [XLoad 64 (XMM 6) rsp 0, XRet]
+            Verify.verifyStack ABIWin64 [XLoad 64 (XMM 6) rsp 0, XRet],
+            -- Win64 ___chkstk_ms stack probe enforcement!
+            Verify.verifyStack ABIWin64 [XSubI rsp 4096, XAddI rsp 4096, XRet],
+            Verify.verifyStack ABIWin64 [XMovImm32 rax 4096, XCallSym "___chkstk_ms", XSubI rsp 8200, XAddI rsp 8200, XRet],
+            Verify.verifyStack ABIWin64 [XMovImm32 rax 4088, XCallSym "___chkstk_ms", XSubI rsp 4088, XAddI rsp 4088, XRet],
+            Verify.verifyStack ABIWin64 [XPush rbp, XSubI rsp 32, XMovImm32 rax 4096, XCallSym "___chkstk_ms", XSubI rsp 4096, XAddI rsp 4128, XPop rbp, XRet],
+            -- P2-1 & P2-2: unconsumed probe, probe followed by smaller sub, split unprobed sub >= 4096 (straight & cross-block).
+            Verify.verifyStack ABIWin64 [XMovImm32 rax 4096, XCallSym "___chkstk_ms", XRet],
+            Verify.verifyStack ABIWin64 [XMovImm32 rax 4096, XCallSym "___chkstk_ms", XSubI rsp 4088, XAddI rsp 4088, XRet],
+            Verify.verifyStack ABIWin64 [XSubI rsp 2048, XSubI rsp 2048, XAddI rsp 4096, XRet],
+            Verify.verifyStack ABIWin64 [XSubI rsp 2048, XLabel 0, XTest rcx rcx, XJcc CNE 1, XAddI rsp 2048, XRet, XLabel 1, XSubI rsp 2048, XAddI rsp 4096, XRet],
+            Verify.verifyStack ABISysV64 [XMovImm32 rax 4096, XCallSym "___chkstk_ms", XSubI rsp 4096, XAddI rsp 4096, XRet]
           ]
           && L.not (isLeft (Verify.verifyStack ABISysV64 [XPush rbp, XCallSym "foo", XPop rbp, XRet]))
           && L.not (isLeft (Verify.verifyStack ABIWin64 [XPush rbp, XSubI rsp 32, XCallSym "foo", XAddI rsp 32, XPop rbp, XRet]))
+          -- P2-1 policy: k=2 pushes touch stack directly; fixed local sub S=4088 < 4096 needs no probe.
+          && L.not (isLeft (Verify.verifyStack ABIWin64 [XPush rbp, XPush rbx, XSubI rsp 4088, XAddI rsp 4088, XPop rbx, XPop rbp, XRet]))
+          && L.not (isLeft (Verify.verifyStack ABIWin64 [XPush rbp, XMov rbp rsp, XMovImm32 rax 4096, XCallSym "___chkstk_ms", XSubI rsp 4096, XCallSym "foo", XAddI rsp 4096, XPop rbp, XRet]))
+          && L.not (isLeft (Verify.verifyStack ABIWin64 [XMovImm32 rax 8200, XCallSym "___chkstk_ms", XSubI rsp 8200, XAddI rsp 8200, XRet]))
           && L.not (isLeft (Verify.verifyStack ABIWin64 [XMovSD (XMM 5) (XMM 0), XRet]))
       -- 6. P2-6: Virtual MachineVerify rejects GP<->FP Parallel mismatch and
       -- invalid early JumpIfEq switch-tail shapes (on BOTH Verify and AllocDense).
@@ -1059,7 +1138,14 @@ sysvFunctions :: [(LowFunction, Bool, Bool)]
 sysvFunctions = (fnSysvDual, True, True) : commonFunctions
 
 win64Functions :: [(LowFunction, Bool, Bool)]
-win64Functions = commonFunctions
+win64Functions =
+  L.append
+    [ (fnWin64Frame4088, True, False),
+      (fnWin64Frame4096, True, False),
+      (fnWin64Frame8200, True, False),
+      (fnWin64Frame16392, True, False)
+    ]
+    commonFunctions
 
 lowerAndEncode :: CallingConv -> String -> (LowFunction, Bool, Bool) -> Either String (String, F.Code)
 lowerAndEncode cc prefix (fn@(LowFunction name _ _ _ _), expectDense, optIn) =

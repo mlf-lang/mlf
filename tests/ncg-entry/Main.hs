@@ -13,6 +13,7 @@ module Main where
 import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.NCG.Arm64.Frame as ArmFrame
 import qualified Bootstrap.NCG.Arm64.Lower as ArmLower
+import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
 import qualified Bootstrap.NCG.MachO as Mach
 import Bootstrap.NCG.Object
@@ -75,6 +76,12 @@ addX86Elf object f@(LowFunction name visible _ _ _) = do
   code <- X86Lower.lowerPositioned X64.ABISysV64 (\_ -> Nothing) f
   ELF.addX86_64Positioned name (if visible then Exported else Local) code object
 
+addX86Coff :: COFF.X86_64Object -> LowFunction -> Either String COFF.X86_64Object
+addX86Coff object f@(LowFunction name visible _ _ _) = do
+  Verify.verifyLow signature f
+  code <- X86Lower.lowerPositioned X64.ABIWin64 (\_ -> Nothing) f
+  COFF.addX86_64Positioned name (if visible then Exported else Local) code object
+
 unit :: forall o. Backend o -> NativeEntry -> [LowInst] -> LowValue -> [LowFunction] -> Either String o
 unit (Backend emptyObj addFn addStat _) entry instructions value extra = do
   let body = LowFunction Entry.bodySymbol False [] [LGc] [LowBlock 0 [] instructions (LRet [value])]
@@ -123,9 +130,12 @@ main :: IO ()
 main = do
   argc <- getArgCount
   targetArg <- if argc > 0 then getArg 0 else ioReturn ""
-  if eqString targetArg "x86_64-unknown-linux-gnu"
-    then emitAll (Backend ELF.emptyX86_64Object addX86Elf ELF.addX86_64Static ELF.writeX86_64Object)
+  if eqString targetArg "x86_64-pc-windows-gnu"
+    then emitAll (Backend COFF.emptyX86_64Object addX86Coff COFF.addX86_64Static COFF.writeX86_64Object)
     else
-      if eqString targetArg "aarch64-unknown-linux-gnu"
-        then emitAll (Backend ELF.emptyObject addArm64Elf ELF.addStatic ELF.writeObject)
-        else emitAll (Backend Mach.emptyObject addMach Mach.addStatic Mach.writeObject)
+      if eqString targetArg "x86_64-unknown-linux-gnu"
+        then emitAll (Backend ELF.emptyX86_64Object addX86Elf ELF.addX86_64Static ELF.writeX86_64Object)
+        else
+          if eqString targetArg "aarch64-unknown-linux-gnu"
+            then emitAll (Backend ELF.emptyObject addArm64Elf ELF.addStatic ELF.writeObject)
+            else emitAll (Backend Mach.emptyObject addMach Mach.addStatic Mach.writeObject)

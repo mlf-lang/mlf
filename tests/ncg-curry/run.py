@@ -27,15 +27,19 @@ def generate(work, mode, command):
 def run(work, emlf, ghc):
     source = HERE / 'Emit.hs'
     includes = sorted((ROOT / 'libraries').glob('mlf-*'))
-    is_linux = platform.system() == 'Linux'
+    sys_name = platform.system()
+    is_linux = sys_name == 'Linux'
+    is_windows = sys_name == 'Windows'
     if is_linux:
         arch = platform.machine().lower()
         target_args = ['x86_64-unknown-linux-gnu'] if arch in ('x86_64', 'amd64') else ['aarch64-unknown-linux-gnu']
+    elif is_windows:
+        target_args = ['x86_64-pc-windows-gnu']
     else:
         target_args = []
     build = work / 'build'
     build.mkdir()
-    emitter = build / 'emitter'
+    emitter = build / ('emitter.exe' if is_windows else 'emitter')
     runtime = ROOT / 'runtime'
     subprocess.run([ghc, '--make', '-v0', '-j1', '-O0', '-Wno-deprecations', '-Wno-star-is-type',
                     '-Werror=incomplete-patterns', '-Werror=incomplete-uni-patterns',
@@ -49,9 +53,9 @@ def run(work, emlf, ghc):
     seed = generate(work, 'seed', seed_cmd)
     if hosted.read_bytes() != seed.read_bytes():
         raise RuntimeError('GHC and MLF worker objects differ')
-    nm = shutil.which('nm') or '/usr/bin/nm'
+    nm = shutil.which('nm') or shutil.which('llvm-nm') or '/usr/bin/nm'
     names = [line.split()[0] for line in subprocess.check_output([nm, '-P', seed], text=True).splitlines() if line.strip()]
-    sym_prefix = '' if is_linux else '_'
+    sym_prefix = '' if (is_linux or is_windows) else '_'
     terminal = sym_prefix + 'mlf.curry.finish.4.3_0'
     if any(names.count(terminal + suffix) != 1 for suffix in ('', '.multi', '.multi.desc')):
         raise RuntimeError('equivalent worker layouts should share callbacks and arity descriptors')
@@ -61,9 +65,9 @@ def run(work, emlf, ghc):
     cc = [clang, '-O2', '-I', runtime]
     flags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'gmp'], text=True))
     libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True))
-    extra_libs = ['-lm'] if is_linux else []
+    extra_libs = ['-lm'] if is_linux else (['-lm', '-lshell32'] if is_windows else [])
     lib = work / 'runtime.o'
-    exe = work / 'test'
+    exe = work / ('test.exe' if is_windows else 'test')
     subprocess.run([*cc, *flags, '-c', runtime / 'mlf_runtime.c', '-o', lib], check=True)
     subprocess.run([*cc, '-Wall', '-Wextra', '-Werror', HERE / 'caller.c', seed, lib, *libs, *extra_libs,
                     '-o', exe], check=True)

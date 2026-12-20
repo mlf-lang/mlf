@@ -23,6 +23,7 @@ import qualified Bootstrap.NCG.Arm64.LowerMoves as LowerMoves
 import Bootstrap.NCG.Arm64.Physical
 import qualified Bootstrap.NCG.Arm64.Profile as Profile
 import qualified Bootstrap.NCG.Arm64.Select as Select
+import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
 import Bootstrap.NCG.MachO
 import qualified Bootstrap.NCG.Machine as M
@@ -119,6 +120,23 @@ overflow name op =
         (LRet [LReg 2, LReg 4])
     ]
 
+overflowOut :: String -> LowBin -> LowFunction
+overflowOut name op =
+  LowFunction
+    name
+    True
+    [(0, LI64), (1, LI64), (5, LPtr)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LOverflow 2 3 op (LReg 0) (LReg 1),
+          LUnary 4 LI64 (LZExt LI1) (LReg 3),
+          LStore LI64 (LReg 4) (LReg 5) 0
+        ]
+        (LRet [LReg 2])
+    ]
+
 overflowSelect :: String -> LowBin -> Int -> Bool -> LowFunction
 overflowSelect name op n shared =
   let ops = [LOverflow 1 2 op (LReg 0) (LImm n), LSelect 3 LI64 (LReg 2) (LImm 6) (LImm 2)]
@@ -129,6 +147,20 @@ overflowSelect name op n shared =
         [(0, LI64)]
         [LI64, LI64]
         [LowBlock 0 [] code (LRet [LReg (if shared then 4 else 1), LReg 3])]
+
+overflowSelectOut :: String -> LowBin -> Int -> Bool -> LowFunction
+overflowSelectOut name op n shared =
+  let ops = [LOverflow 1 2 op (LReg 0) (LImm n), LSelect 3 LI64 (LReg 2) (LImm 6) (LImm 2)]
+      code =
+        L.snoc
+          (if shared then L.snoc ops (LUnary 4 LI64 (LZExt LI1) (LReg 2)) else ops)
+          (LStore LI64 (LReg 3) (LReg 5) 0)
+   in LowFunction
+        name
+        True
+        [(0, LI64), (5, LPtr)]
+        [LI64]
+        [LowBlock 0 [] code (LRet [LReg (if shared then 4 else 1)])]
 
 indices :: Int -> Int -> [Int]
 indices n end = if n >= end then [] else n : indices (n + 1) end
@@ -230,10 +262,13 @@ sharedBump =
     ]
 
 mixed :: LowFunction
-mixed =
+mixed = mixedWith True
+
+mixedWith :: Bool -> LowFunction
+mixedWith visible =
   LowFunction
     "mixed"
-    True
+    visible
     [(0, LI64), (1, LF64)]
     [LF64, LI64]
     [ LowBlock
@@ -632,8 +667,73 @@ nanOrdered =
         (LRet [LReg 7])
     ]
 
-fixture :: [LowFunction]
-fixture =
+-- Interleaved >4 GP/FP arguments exercising Win64 positional 4-slot assignment
+-- (RCX, XMM1, R8, XMM3) plus 4 stack slots above 32B shadow space.
+win64MixedArgs :: LowFunction
+win64MixedArgs =
+  LowFunction
+    "win64MixedArgs"
+    True
+    [(0, LI64), (1, LF64), (2, LI64), (3, LF64), (4, LI64), (5, LF64), (6, LI64), (7, LF64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LBin 8 LI64 LAdd (LReg 0) (LImm 1),
+          LBin 9 LF64 LFAdd (LReg 1) (LReg 3),
+          LBin 10 LF64 LFAdd (LReg 5) (LReg 7),
+          LCall
+            [(11, LI64)]
+            (LSymbol "hostWin64Mixed")
+            [ (LI64, LReg 8),
+              (LF64, LReg 9),
+              (LI64, LReg 2),
+              (LF64, LReg 10),
+              (LI64, LReg 4),
+              (LF64, LReg 1),
+              (LI64, LReg 6),
+              (LF64, LReg 7)
+            ]
+        ]
+        (LRet [LReg 11])
+    ]
+
+-- Frame > 8192 bytes crossing multiple 4 KiB Windows guard pages with a live
+-- call inside the probed frame.
+win64BigFrame :: LowFunction
+win64BigFrame =
+  LowFunction
+    "win64BigFrame"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LAlloca 1 10000 16,
+          LBin 2 LI64 LAdd (LReg 0) (LImm 11),
+          LBin 3 LI64 LAdd (LReg 0) (LImm 22),
+          LBin 4 LI64 LAdd (LReg 0) (LImm 33),
+          LBin 5 LI64 LAdd (LReg 0) (LImm 44),
+          LStore LI64 (LReg 2) (LReg 1) 0,
+          LStore LI64 (LReg 3) (LReg 1) 4096,
+          LStore LI64 (LReg 4) (LReg 1) 8192,
+          LStore LI64 (LReg 5) (LReg 1) 8200,
+          LStore LI64 (LReg 5) (LReg 1) 9992,
+          LBin 6 LPtr LAdd (LReg 1) (LImm 8192),
+          LCall [(7, LI64)] (LSymbol "hostRead") [(LPtr, LReg 6), (LI64, LReg 0)],
+          LLoad 8 LI64 (LReg 1) 0,
+          LLoad 9 LI64 (LReg 1) 4096,
+          LLoad 10 LI64 (LReg 1) 9992,
+          LBin 11 LI64 LAdd (LReg 7) (LReg 8),
+          LBin 12 LI64 LAdd (LReg 11) (LReg 9),
+          LBin 13 LI64 LAdd (LReg 12) (LReg 10)
+        ]
+        (LRet [LReg 13])
+    ]
+
+commonFixture :: [LowFunction]
+commonFixture =
   [ reverseEdge,
     callLoop,
     guarded,
@@ -660,22 +760,43 @@ fixture =
     sharedBump,
     rcxAcrossBump,
     nanOrdered,
+    win64MixedArgs,
+    win64BigFrame,
     pairWords,
-    mixed,
     floats,
     counts,
     narrow,
     branchCall,
     exchange,
     taggedAdd "taggedAdd" False,
-    taggedAdd "comparedAdd" True,
-    overflowSelect "subTwo" LSub 2 False,
-    overflowSelect "negativePage" LAdd (0 - 4096) False,
-    overflowSelect "sharedOverflow" LSub (0 - 1) True,
-    overflow "checkedAdd" LAdd,
-    overflow "checkedSub" LSub,
-    overflow "checkedMul" LMul
+    taggedAdd "comparedAdd" True
   ]
+
+fixture :: [LowFunction]
+fixture =
+  L.append
+    commonFixture
+    [ mixed,
+      overflowSelect "subTwo" LSub 2 False,
+      overflowSelect "negativePage" LAdd (0 - 4096) False,
+      overflowSelect "sharedOverflow" LSub (0 - 1) True,
+      overflow "checkedAdd" LAdd,
+      overflow "checkedSub" LSub,
+      overflow "checkedMul" LMul
+    ]
+
+win64Fixture :: [LowFunction]
+win64Fixture =
+  L.append
+    commonFixture
+    [ mixedWith False,
+      overflowSelectOut "subTwo" LSub 2 False,
+      overflowSelectOut "negativePage" LAdd (0 - 4096) False,
+      overflowSelectOut "sharedOverflow" LSub (0 - 1) True,
+      overflowOut "checkedAdd" LAdd,
+      overflowOut "checkedSub" LSub,
+      overflowOut "checkedMul" LMul
+    ]
 
 emitOne :: Object -> LowFunction -> Either String Object
 emitOne obj fn = case fn of
@@ -1073,6 +1194,12 @@ emitOneX86Elf obj fn = case fn of
     Left err -> Left err
     Right code -> ELF.addX86_64Positioned name Exported code obj
 
+emitOneX86Coff :: COFF.X86_64Object -> LowFunction -> Either String COFF.X86_64Object
+emitOneX86Coff obj fn = case fn of
+  LowFunction name visible _ _ _ -> case X86Lower.lowerPositionedOptInPair X64.ABIWin64 fn of
+    Left err -> Left err
+    Right code -> COFF.addX86_64Positioned name (if visible then Exported else Local) code obj
+
 abiOffsetChecks :: Bool
 abiOffsetChecks =
   let stackOffsets places = case places of
@@ -1172,6 +1299,27 @@ checkProfile = do
       if frame >= 72 && (frame + 8) % 16 == 0
         then ioReturn ()
         else panic ("incorrect Linux x86_64 stack frame size: " ++ showInt frame)
+  winDeep <- X86Profile.profilePositionedFor X64.ABIWin64 (\_ -> Nothing) profile pressure
+  winBig <- X86Profile.profilePositionedFor X64.ABIWin64 (\_ -> Nothing) profile win64BigFrame
+  winStack <- X86Profile.profilePositionedFor X64.ABIWin64 (\_ -> Nothing) profile stackFromZero
+  case winDeep of
+    Left err -> panic err
+    Right (X86Profile.Measured _ stores loads frame, _) ->
+      if stores >= 22 && loads >= 22 && frame >= 70000 && (frame + 8) % 16 == 0
+        then ioReturn ()
+        else panic "incorrect Win64 x86_64 spill or frame counts"
+  case winBig of
+    Left err -> panic err
+    Right (X86Profile.Measured _ _ _ frame, _) ->
+      if frame >= 10000 && (frame + 8) % 16 == 0
+        then ioReturn ()
+        else panic ("incorrect Win64 big frame size: " ++ showInt frame)
+  case winStack of
+    Left err -> panic err
+    Right (X86Profile.Measured _ _ _ frame, _) ->
+      if frame >= 184 && (frame + 8) % 16 == 0
+        then ioReturn ()
+        else panic ("incorrect Win64 stack frame size: " ++ showInt frame)
 
 main :: IO ()
 main = do
@@ -1200,10 +1348,19 @@ main = do
             case result of
               Left err -> panic err
               Right () -> ioReturn ()
-        else case L.foldEither emitOne emptyObject funcs of
-          Left err -> panic err
-          Right obj -> do
-            result <- writeObject "generated.o" obj
-            case result of
+        else
+          if eqString targetArg "x86_64-pc-windows-gnu"
+            then case L.foldEither emitOneX86Coff COFF.emptyX86_64Object (L.append win64Fixture IntegerMatrix.integerMatrix) of
               Left err -> panic err
-              Right () -> ioReturn ()
+              Right obj -> do
+                result <- COFF.writeX86_64Object "generated.o" obj
+                case result of
+                  Left err -> panic err
+                  Right () -> ioReturn ()
+            else case L.foldEither emitOne emptyObject funcs of
+              Left err -> panic err
+              Right obj -> do
+                result <- writeObject "generated.o" obj
+                case result of
+                  Left err -> panic err
+                  Right () -> ioReturn ()

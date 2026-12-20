@@ -11,6 +11,7 @@
 module Main where
 
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
 import Bootstrap.NCG.Object
 import qualified Bootstrap.NCG.X86_64.Encode as E
@@ -618,6 +619,72 @@ emitRealElf =
             Left err -> panic ("writeX86_64Object failed: " ++ err)
             Right () -> ioReturn ()
 
+-- Emit a real COFF64 AMD64 object using Bootstrap.NCG.COFF, exercising:
+--   * local & external RipRel32 -> stays LEA (0x8d) + IMAGE_REL_AMD64_REL32 (no GOT rewrite, no -4 addend)
+--   * direct call/jmp -> IMAGE_REL_AMD64_REL32
+--   * lowered Win64 functions (private dual-return, nursery bump, and 4088/4096/8200/16392 stack probes)
+--   * .rdata and .data inline signed pointer addends + IMAGE_REL_AMD64_ADDR64
+--   * rejection of ELF GotRel32 and out-of-bounds fixups
+emitRealCoff :: IO ()
+emitRealCoff =
+  let privDecl sym = if eqString sym "mlf.parts.pair" then Just [LI64, LGc] else Nothing
+      built = do
+        pPriv <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnPrivDual
+        pCall <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnCallPrivDual
+        pBump <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnBumpBatch
+        p4088 <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnWin64Frame4088
+        p4096 <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnWin64Frame4096
+        p8200 <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnWin64Frame8200
+        p16392 <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnWin64Frame16392
+        o0 <-
+          COFF.addX86_64Function
+            "local_helper"
+            Local
+            [ XLeaSym rax "local_ro",
+              XLeaSym r10 "ext_data",
+              XCallSym "exported_fn",
+              XRet
+            ]
+            COFF.emptyX86_64Object
+        o1 <-
+          COFF.addX86_64Function
+            "exported_fn"
+            Exported
+            [ XLeaSym rcx "exported_ro",
+              XLeaSym r12 "ext_data_hi",
+              XJmpSym "ext_tail"
+            ]
+            o0
+        o2 <- COFF.addX86_64Positioned "mlf.parts.pair" Local pPriv o1
+        o3 <- COFF.addX86_64Positioned "call_priv_dual" Exported pCall o2
+        o4 <- COFF.addX86_64Positioned "bump_batch" Exported pBump o3
+        o5 <- COFF.addX86_64Positioned "win64_frame_4088" Exported p4088 o4
+        o6 <- COFF.addX86_64Positioned "win64_frame_4096" Exported p4096 o5
+        o7 <- COFF.addX86_64Positioned "win64_frame_8200" Exported p8200 o6
+        o8 <- COFF.addX86_64Positioned "win64_frame_16392" Exported p16392 o7
+        o9 <- COFF.addX86_64Static (Static "local_ro" Local ReadOnly 8 [Pointer "exported_fn" (0 - 16)]) o8
+        o10 <- COFF.addX86_64Static (Static "exported_ro" Exported ReadOnly 8 [Pointer "local_helper" 8, Pointer "ext_data" 0]) o9
+        COFF.addX86_64Static (Static "rw_state" Local Writable 8 [Pointer "local_ro" 0, Word64 0x1122334455667788]) o10
+   in case built of
+        Left err -> panic ("real COFF64 build failed: " ++ err)
+        Right obj -> do
+          let gotCode = F.Code 7 (F.CodeWide 7 0x058b48 0x00 F.CodeEnd) (F.Fixup 3 "ext" F.GotRel32 F.NoFixups)
+              gotObj = COFF.X86_64Object M.empty gotCode COFF.emptyBlob COFF.emptyBlob
+              oobCode = F.Code 7 (F.CodeWide 7 0x058d48 0x00 F.CodeEnd) (F.Fixup 5 "ext" F.RipRel32 F.NoFixups)
+              oobObj = COFF.X86_64Object M.empty oobCode COFF.emptyBlob COFF.emptyBlob
+          gotRes <- COFF.x86_64ObjectBytes gotObj
+          case gotRes of
+            Left _ -> ioReturn ()
+            Right _ -> panic "COFF64 accepted ELF GotRel32 relocation"
+          oobRes <- COFF.x86_64ObjectBytes oobObj
+          case oobRes of
+            Left _ -> ioReturn ()
+            Right _ -> panic "COFF64 accepted out-of-bounds RipRel32 fixup"
+          written <- COFF.writeX86_64Object "coff_real.obj" obj
+          case written of
+            Left err -> panic ("COFF.writeX86_64Object failed: " ++ err)
+            Right () -> ioReturn ()
+
 main :: IO ()
 main =
   if L.not checkLayout
@@ -628,6 +695,7 @@ main =
         else do
           checkByteArrayAndConsecutive
           emitRealElf
+          emitRealCoff
           case L.mapM emitCase cases of
             Left err -> panic err
             Right encLines -> case Pipeline.runAll of

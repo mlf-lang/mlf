@@ -28,14 +28,27 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def same_path(left, right):
+    return Path(left).resolve() == Path(right).resolve()
+
+
 def check_object(path, fmt=None):
     data = path.read_bytes()
     if fmt is None:
-        if platform.system() == "Linux":
+        sys_name = platform.system()
+        if sys_name == "Linux":
             arch = platform.machine().lower()
             fmt = "elf64-x86_64" if arch in ("x86_64", "amd64") else "elf64-arm64"
+        elif sys_name == "Windows":
+            fmt = "coff64-x86_64"
         else:
             fmt = "macho"
+    if fmt == "coff64-x86_64":
+        require(len(data) >= 20, f"truncated COFF64 object in {path}")
+        machine, nsecs = struct.unpack_from("<HH", data, 0)
+        opt_sz = struct.unpack_from("<H", data, 16)[0]
+        require(machine == 0x8664 and nsecs > 0 and opt_sz == 0, f"wrong COFF64 target or type in {path}")
+        return
     if fmt in ("elf64-arm64", "elf64-x86_64"):
         expected_machine = 62 if fmt == "elf64-x86_64" else 183
         require(len(data) >= 64, f"truncated ELF64 object in {path}")
@@ -46,6 +59,43 @@ def check_object(path, fmt=None):
     require(len(data) >= 32, f"truncated Mach-O object in {path}")
     magic, cpu, _, kind = struct.unpack_from("<4I", data, 0)
     require((magic, cpu, kind) == (0xfeedfacf, 0x100000c, 1), f"wrong target or object type in {path}")
+
+
+def mutate_coff64_machine(valid_coff, machine):
+    buf = bytearray(valid_coff)
+    struct.pack_into("<H", buf, 0, machine)
+    return bytes(buf)
+
+
+def mutate_coff64_section_chars(valid_coff, section_index, or_mask):
+    buf = bytearray(valid_coff)
+    p = 20 + section_index * 40 + 36
+    chars = struct.unpack_from("<I", buf, p)[0]
+    struct.pack_into("<I", buf, p, chars | or_mask)
+    return bytes(buf)
+
+
+def mutate_coff64_zero_sym_nonzero_ptr(valid_coff):
+    buf = bytearray(valid_coff)
+    struct.pack_into("<II", buf, 8, 20, 0)
+    return bytes(buf)
+
+
+def mutate_coff64_first_reloc_va(valid_coff, delta_from_exact_end):
+    """Mutate the first relocation VA in section 0 (.text) to
+    `(rawSize - 4) + delta_from_exact_end`:
+      delta == 0 -> 4-byte REL32 ends at exact section end (valid);
+      delta == 1 -> 4-byte REL32 extends 1 byte past section end (invalid)."""
+    buf = bytearray(valid_coff)
+    sec0_name = bytes(buf[20:28])
+    raw_size, _raw_off, rel_off, _ln, nrel, _nln, chars = struct.unpack_from("<IIIIHHI", buf, 20 + 16)
+    require(sec0_name == b".text\0\0\0", f"expected section 0 to be .text, got {sec0_name!r}")
+    require((chars & 0x01000000) == 0, "expected non-overflow .text relocation table in COFF64 fixture")
+    require(raw_size >= 4 and nrel > 0 and rel_off > 0, "expected non-empty .text relocations in COFF64 fixture")
+    rel_type = struct.unpack_from("<H", buf, rel_off + 8)[0]
+    require(rel_type == 4, f"expected first .text relocation to be IMAGE_REL_AMD64_REL32 (4), got {rel_type}")
+    struct.pack_into("<I", buf, rel_off, (raw_size - 4) + delta_from_exact_end)
+    return bytes(buf)
 
 
 def mutate_macho_cpu(valid_macho, cpu):
@@ -111,15 +161,19 @@ def exercise(tools, work):
     cross_darwin = work / "tiny-darwin.o"
     cross_linux = work / "tiny-linux.o"
     cross_x86_64 = work / "tiny-x86_64.o"
+    cross_win64 = work / "tiny-win64.obj"
     run(emlf, "--emit-object", "--object", cross_darwin, "--target", "arm64-apple-macos", source)
     check_object(cross_darwin, "macho")
     run(emlf, "--emit-object", "--object", cross_linux, "--target", "aarch64-unknown-linux-gnu", source)
     check_object(cross_linux, "elf64-arm64")
     run(emlf, "--emit-object", "--object", cross_x86_64, "--target", "x86_64-unknown-linux-gnu", source)
     check_object(cross_x86_64, "elf64-x86_64")
-    run(emlf, "--emit-object", "--object", output, "--target", "riscv64-unknown-linux-gnu", source, error=b"Linux x86_64")
-    run(emlf, "--emit-object", "--object", output, "--target", "aarch64-unknown-linux-gnuBAD", source, error=b"Linux x86_64")
-    run(emlf, "--emit-object", "--object", output, "--target", "x86_64-pc-linux-gnuBAD", source, error=b"Linux x86_64")
+    run(emlf, "--emit-object", "--object", cross_win64, "--target", "x86_64-pc-windows-gnu", source)
+    check_object(cross_win64, "coff64-x86_64")
+    run(emlf, "--emit-object", "--object", output, "--target", "riscv64-unknown-linux-gnu", source, error=b"Windows x86_64")
+    run(emlf, "--emit-object", "--object", output, "--target", "aarch64-unknown-linux-gnuBAD", source, error=b"Windows x86_64")
+    run(emlf, "--emit-object", "--object", output, "--target", "x86_64-pc-linux-gnuBAD", source, error=b"Windows x86_64")
+    run(emlf, "--emit-object", "--object", output, "--target", "x86_64-pc-windows-msvc", source, error=b"Windows x86_64")
     # A minimal script uses no checked Prelude. In a split LLVM-built
     # compiler this can leave the imported empty-map slot pointing to an
     # updated thunk when the object writer inserts the first symbol.
@@ -182,6 +236,12 @@ def exercise(tools, work):
         other_triple = "arm64-apple-macos"
         host_desc = b"Linux x86_64"
         other_desc = b"Darwin arm64"
+    elif host_key[0] == "Windows" and host_key[1].lower() in ("x86_64", "amd64"):
+        host_fmt = "coff64-x86_64"
+        host_triple = "x86_64-pc-windows-gnu"
+        other_triple = "x86_64-unknown-linux-gnu"
+        host_desc = b"Windows x86_64"
+        other_desc = b"Linux x86_64"
     else:
         run(*options, "--backend=mlf-ncg", *stages, error=b"Darwin arm64")
         run(*options, "--backend=llvm", *stages)
@@ -189,9 +249,11 @@ def exercise(tools, work):
         print("PASS direct cross-emission, unsupported package host rejection and LLVM control")
         return
     is_elf = host_fmt.startswith("elf64-")
+    is_coff = host_fmt.startswith("coff64-")
+    exe_ext = ".exe" if is_coff else ""
 
     for backend in (DIRECT, "llvm"):
-        target, folder = work / ("standalone-" + backend), work / ("stage-" + backend)
+        target, folder = work / ("standalone-" + backend + exe_ext), work / ("stage-" + backend)
         run(emlf, "build", "--backend=" + backend, source, "-o", target, "--build-dir", folder)
         require(run(target) == b"27\n", "standalone result")
         receipt = json.loads((folder / "receipt.json").read_text())
@@ -206,12 +268,35 @@ def exercise(tools, work):
             require(receipt["llvm_sha256"] == sha(folder / "program.ll"), "missing LLVM record")
 
     # Standalone direct builds must reject a CC -dumpmachine result that disagrees with the host.
-    fake_cc = work / "fake-cc"
-    fake_cc.write_text(f"#!/bin/sh\necho {other_triple}\n")
-    fake_cc.chmod(0o755)
-    run(emlf, "build", "--backend=" + DIRECT, source, "-o", work / "bad-cc-out",
-        "--build-dir", work / "stage-bad-cc", error=b"mlf-ncg requires",
+    # Compile a tiny native probe executable (works identically on POSIX and Windows without
+    # batch-file CreateProcessW or CRLF quirks) and verify receipt.json recorded exit 0 + exact stdout.
+    fake_cc_log = work / "fake-cc.log"
+    fake_cc_src = work / "fake_cc.c"
+    fake_cc = work / ("fake-cc" + exe_ext)
+    c_log = str(fake_cc_log).replace("\\", "\\\\").replace('"', '\\"')
+    fake_cc_src.write_text(
+        "#include <stdio.h>\n"
+        "int main(int argc, char **argv) {\n"
+        f'    FILE *f = fopen("{c_log}", "ab");\n'
+        '    if (f) { for (int i = 1; i < argc; ++i) fprintf(f, "%s\\n", argv[i]); fclose(f); }\n'
+        f'    puts("{other_triple}");\n'
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    run(clang, "-O0", fake_cc_src, "-o", fake_cc)
+    bad_cc_dir = work / "stage-bad-cc"
+    run(emlf, "build", "--backend=" + DIRECT, source, "-o", work / ("bad-cc-out" + exe_ext),
+        "--build-dir", bad_cc_dir, error=b"mlf-ncg requires",
         env_override=dict(env, CC=str(fake_cc)))
+    require(fake_cc_log.is_file() and "-dumpmachine" in fake_cc_log.read_text(encoding="utf-8"),
+            "fake CC did not execute -dumpmachine before target rejection")
+    bad_cc_receipt = json.loads((bad_cc_dir / "receipt.json").read_text(encoding="utf-8"))
+    target_cmds = [c for c in bad_cc_receipt["commands"] if c["phase"] == "target"]
+    require(len(target_cmds) == 1 and target_cmds[0]["exit_code"] == 0,
+            ("expected target probe exit 0 in receipt", target_cmds))
+    require(Path(target_cmds[0]["stdout"]).read_text(encoding="utf-8").strip() == other_triple,
+            ("target probe stdout did not match other_triple", target_cmds))
 
     run(*options, "--backend=llvm", "--backend-crate", "bad=mlf-ncg", *stages, error=b"selected crate")
 
@@ -222,7 +307,7 @@ def exercise(tools, work):
         run(*options, *args, *stages, "--schedule", schedule)
         report = json.loads((build / "build-report.json").read_text())
         require(report["complete"] and report["toolchain"]["backend"] == backend, "wrong package backend")
-        require(run(build / "bin/demo") == b"42\n", "package result")
+        require(run(build / ("bin/demo" + exe_ext)) == b"42\n", "package result")
         units = {r["crate_id"]: r for r in report["codegen"]}
         require(len(report["codegen"]) == 2 and set(units) == {ROOT_ID, LIBRARY}, "wrong codegen inventory")
         for identity, expected in ((LIBRARY, override or backend), (ROOT_ID, backend)):
@@ -236,11 +321,17 @@ def exercise(tools, work):
 
     cold, units = package(DIRECT)
     require(not list(cache.rglob("*.ll")), "LLVM intermediate on direct path")
-    commands = [r["argv"] for r in cold["commands"] if r["argv"][0] == str(emlf)]
+    commands = [r["argv"] for r in cold["commands"] if same_path(r["argv"][0], emlf)]
     require(len(commands) == 2, "expected one compiler action per crate")
     for unit in units.values():
-        require(any(argv[1:6] == ["build", "--emit", unit["kind"], "--object", unit["emitted_path"]]
-                    for argv in commands), "object command does not match report")
+        require(
+            any(
+                argv[1:5] == ["build", "--emit", unit["kind"], "--object"]
+                and same_path(argv[5], unit["emitted_path"])
+                for argv in commands
+            ),
+            "object command does not match report",
+        )
     warm, hits = package(DIRECT, "fused")
     require(not warm["commands"] and all(row["cached"] for row in hits.values()), "expected cross-schedule hits")
 
@@ -272,8 +363,17 @@ def exercise(tools, work):
     orig_root = root_object.read_bytes()
     forged_cases = [
         ("non-object", b"not-an-object" * 6),
-        ("cross-format", cross_darwin.read_bytes() if is_elf else cross_linux.read_bytes()),
-        ("wrong-arch", mutate_elf64_machine(orig_root, 183 if host_fmt == "elf64-x86_64" else 62) if is_elf else mutate_macho_cpu(orig_root, 0x01000007)),
+        ("cross-format", cross_darwin.read_bytes() if (is_elf or is_coff) else cross_linux.read_bytes()),
+        (
+            "wrong-arch",
+            mutate_coff64_machine(orig_root, 0xAA64)
+            if is_coff
+            else (
+                mutate_elf64_machine(orig_root, 183 if host_fmt == "elf64-x86_64" else 62)
+                if is_elf
+                else mutate_macho_cpu(orig_root, 0x01000007)
+            ),
+        ),
         ("truncated-elf", b"\x7fELF\x02\x01\x01" + bytes(20)),
     ]
     if is_elf:
@@ -284,6 +384,16 @@ def exercise(tools, work):
             ("bad-rela-link", mutate_elf64_section_field(orig_root, 4, 40, 9)),
             ("bad-rela-info-self", mutate_elf64_section_field(orig_root, 4, 44, 5)),
             ("bad-rela-info-empty", mutate_elf64_section_field(orig_root, 4, 44, 4)),
+        ])
+        if host_fmt == "elf64-x86_64":
+            forged_cases.append(("cross-format-coff-x86_64", cross_win64.read_bytes()))
+    if is_coff:
+        forged_cases.extend([
+            ("cross-format-elf-x86_64", cross_x86_64.read_bytes()),
+            ("truncated-coff-140", orig_root[:140]),
+            ("coff-text-uninit-flag", mutate_coff64_section_chars(orig_root, 0, 0x80)),
+            ("coff-empty-sym-nonzero-ptr", mutate_coff64_zero_sym_nonzero_ptr(orig_root)),
+            ("coff-reloc-field-oob-1b", mutate_coff64_first_reloc_va(orig_root, 1)),
         ])
     for label, payload in forged_cases:
         query_doc = json.loads(query_path.read_text())
@@ -298,24 +408,39 @@ def exercise(tools, work):
         _, repaired_header = package(DIRECT)
         require(repaired_header[ROOT_ID]["object"] == units[ROOT_ID]["object"], f"forged {label} header reused")
 
-    # Same header check for a forged cached library unit.o + native.json.
+    # Same header check for forged cached library unit.o + native.json (including
+    # truncated COFF64 and cross-format same-ISA payloads with synchronized digests).
     lib_object = Path(units[LIBRARY]["object"]["path"])
     lib_native_path = lib_object.parent / "native.json"
     lib_stamp_path = lib_object.parent / "artifact.json"
-    lib_native = json.loads(lib_native_path.read_text())
-    lib_stamp = json.loads(lib_stamp_path.read_text())
-    lib_object.write_bytes(b"not-a-mach-o-object" * 4)
-    forged_lib_digest = sha(lib_object)
-    lib_native["sha256"] = forged_lib_digest
-    lib_native_path.write_text(json.dumps(lib_native))
-    lib_stamp["files"]["unit.o"] = forged_lib_digest
-    lib_stamp["files"]["native.json"] = sha(lib_native_path)
-    lib_stamp_path.write_text(json.dumps(lib_stamp))
-    _, repaired_lib_header = package(DIRECT)
-    require(repaired_lib_header[LIBRARY]["object"] == units[LIBRARY]["object"], "forged library object header reused")
+    orig_lib_bytes = lib_object.read_bytes()
+    lib_forged_cases = [("non-object", b"not-a-mach-o-object" * 4)]
+    if is_coff:
+        lib_forged_cases.extend([
+            ("truncated-coff-140", orig_lib_bytes[:140]),
+            ("cross-format-elf-x86_64", cross_x86_64.read_bytes()),
+            ("coff-reloc-field-oob-1b", mutate_coff64_first_reloc_va(orig_lib_bytes, 1)),
+        ])
+    elif host_fmt == "elf64-x86_64":
+        lib_forged_cases.append(("cross-format-coff-x86_64", cross_win64.read_bytes()))
+    for label, payload in lib_forged_cases:
+        lib_native = json.loads(lib_native_path.read_text())
+        lib_stamp = json.loads(lib_stamp_path.read_text())
+        lib_object.write_bytes(payload)
+        forged_lib_digest = sha(lib_object)
+        lib_native["sha256"] = forged_lib_digest
+        lib_native_path.write_text(json.dumps(lib_native))
+        lib_stamp["files"]["unit.o"] = forged_lib_digest
+        lib_stamp["files"]["native.json"] = sha(lib_native_path)
+        lib_stamp_path.write_text(json.dumps(lib_stamp))
+        _, repaired_lib_header = package(DIRECT)
+        require(repaired_lib_header[LIBRARY]["object"] == units[LIBRARY]["object"], f"forged library {label} reused")
 
+    llvm_lib_object = None
     for backend, other in (("llvm", DIRECT), (DIRECT, "llvm")):
         _, mixed = package(backend, override=other)
+        if other == "llvm":
+            llvm_lib_object = Path(mixed[LIBRARY]["object"]["path"]).resolve()
         for owner in (ROOT_ID, LIBRARY):
             for field in ("exports_sha256", "imports_sha256", "constructor_tags_sha256",
                           "runtime_abi", "export_abi", "data_layout"):
@@ -349,7 +474,7 @@ def exercise(tools, work):
             "--clang", clang, "--build-dir", build, "--cache-dir", cache, "--jobs", "1", "--backend=mlf-ncg",
             *args, "build", "--target", "hello", "--crate-layout", "multi", "--schedule", "split",
             "--link-mode", "native")
-        require(run(build / "bin/hello") == b"Hello, local packages!\n", "transitive link result")
+        require(run(build / ("bin/hello" + exe_ext)) == b"Hello, local packages!\n", "transitive link result")
         return {r["crate_id"]: r for r in json.loads((build / "build-report.json").read_text())["codegen"]}
 
     initial = chain(False)
@@ -378,7 +503,8 @@ def exercise(tools, work):
         check_object(output, fmt)
         return json.loads(query.read_text()), sha(output), cmd
 
-    # Verify target-isolated object caching across Darwin -> Linux ARM64 -> Linux x86_64 -> Darwin on the same metadata & cache dir.
+    # Verify target-isolated object caching across all four targets (Darwin -> Linux ARM64 ->
+    # Linux x86_64 -> Windows x86_64 -> Darwin -> active host) on the same metadata & cache dir.
     q_d1, darwin_digest, _ = emit_cached("arm64-apple-macos", "macho")
     require(not q_d1["input_reused"], "unexpected cold Darwin cache hit")
     q_d2, darwin_digest_2, _ = emit_cached("arm64-apple-macos", "macho")
@@ -391,14 +517,22 @@ def exercise(tools, work):
     require(not q_x1["input_reused"] and x86_digest not in (darwin_digest, linux_digest), "Linux x86_64 cache collided")
     q_x2, x86_digest_2, _ = emit_cached("x86_64-unknown-linux-gnu", "elf64-x86_64")
     require(q_x2["input_reused"] and x86_digest_2 == x86_digest, "Linux x86_64 object input cache miss")
+    q_w1, win64_digest, _ = emit_cached("x86_64-pc-windows-gnu", "coff64-x86_64")
+    require(not q_w1["input_reused"] and win64_digest not in (darwin_digest, linux_digest, x86_digest),
+            "Windows x86_64 cache collided")
+    q_w2, win64_digest_2, _ = emit_cached("x86_64-pc-windows-gnu", "coff64-x86_64")
+    require(q_w2["input_reused"] and win64_digest_2 == win64_digest, "Windows x86_64 object input cache miss")
     q_d3, darwin_digest_3, _ = emit_cached("arm64-apple-macos", "macho")
-    require(q_d3["input_reused"] and darwin_digest_3 == darwin_digest, "Darwin cache evicted by Linux emission")
+    require(q_d3["input_reused"] and darwin_digest_3 == darwin_digest, "Darwin cache evicted by cross-target emission")
     if host_fmt == "elf64-arm64":
         q_l3, digest, command = emit_cached("aarch64-unknown-linux-gnu", "elf64-arm64")
-        require(q_l3["input_reused"] and digest == linux_digest, "Linux cache evicted by Darwin roundtrip")
+        require(q_l3["input_reused"] and digest == linux_digest, "Linux cache evicted by roundtrip")
     elif host_fmt == "elf64-x86_64":
         q_x3, digest, command = emit_cached("x86_64-unknown-linux-gnu", "elf64-x86_64")
-        require(q_x3["input_reused"] and digest == x86_digest, "Linux x86_64 cache evicted by Darwin roundtrip")
+        require(q_x3["input_reused"] and digest == x86_digest, "Linux x86_64 cache evicted by roundtrip")
+    elif host_fmt == "coff64-x86_64":
+        q_w3, digest, command = emit_cached("x86_64-pc-windows-gnu", "coff64-x86_64")
+        require(q_w3["input_reused"] and digest == win64_digest, "Windows x86_64 cache evicted by roundtrip")
     else:
         digest = darwin_digest
         command = [emlf, "build", "--emit", "object", "--object", output, "--target", host_triple, "--interface", metadata,
@@ -422,15 +556,22 @@ def exercise(tools, work):
     other_layout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128" if host_fmt == "macho" else "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
     rejected_plan(dict(snapshot, target_triple=other_triple, data_layout=other_layout), [], host_desc)
     rejected_plan(snapshot, [], other_desc, emit_target=other_triple)
+    if host_fmt == "elf64-x86_64":
+        rejected_plan(dict(snapshot, target_triple="x86_64-pc-windows-gnu"), [], host_desc)
+        rejected_plan(snapshot, [], b"Windows x86_64", emit_target="x86_64-pc-windows-gnu")
+    elif host_fmt == "coff64-x86_64":
+        rejected_plan(dict(snapshot, target_triple="arm64-apple-macos"), [], host_desc)
+        rejected_plan(snapshot, [], b"Darwin arm64", emit_target="arm64-apple-macos")
     rejected_plan(dict(snapshot, profile={"mode": "generate"}), [], b"LLVM PGO")
     rejected_plan(snapshot, [{"crate_id": LIBRARY, "object": {"path": str(output), "sha256": digest}}], b"replace")
 
     # Verify a real non-empty pinned provider is admitted as native for the matching target
-    # and rejected from native mode when only its object file is swapped to the other target.
+    # (both direct and LLVM-emitted) and rejected from native mode when swapped to another
+    # target (including same-ISA COFF <-> ELF) or truncated with synchronized SHA-256.
     lib_obj = Path(units[LIBRARY]["object"]["path"]).resolve()
     saved_plan = json.loads((Path(units[ROOT_ID]["object"]["path"]).parent / "native-plan.json").read_text())
     provider_row = next(r for r in saved_plan["dependencies"] if r["crate_id"] == LIBRARY)
-    require(Path(provider_row["object"]["path"]).resolve() == lib_obj, ("unexpected provider object", provider_row))
+    require(same_path(provider_row["object"]["path"], lib_obj), ("unexpected provider object", provider_row))
 
     def run_pinned(row, out_path, modes_path):
         target.write_text(json.dumps(snapshot))
@@ -445,17 +586,63 @@ def exercise(tools, work):
     ctrl_modes = run_pinned(provider_row, work / "pinned-control.o", work / "modes-control.json")
     ctrl_dep = {d["dependency"]: d for d in ctrl_modes["dependency_modes"]}[LIBRARY]
     ctrl_obj_paths = [o["path"] for o in ctrl_modes["objects"]]
-    require(ctrl_dep["mode"] == "native" and LIBRARY in ctrl_modes["selected"] and str(lib_obj) in ctrl_obj_paths,
-            ("expected native provider", ctrl_modes))
+    require(
+        ctrl_dep["mode"] == "native"
+        and LIBRARY in ctrl_modes["selected"]
+        and any(same_path(p, lib_obj) for p in ctrl_obj_paths),
+        ("expected native provider", ctrl_modes),
+    )
 
-    other_obj = (cross_darwin if is_elf else cross_linux).resolve()
-    bad_row = dict(provider_row, object={"path": str(other_obj), "sha256": sha(other_obj)})
-    bad_modes = run_pinned(bad_row, work / "pinned-wrong.o", work / "modes-wrong.json")
-    bad_dep = {d["dependency"]: d for d in bad_modes["dependency_modes"]}[LIBRARY]
-    bad_obj_paths = [o["path"] for o in bad_modes["objects"]]
-    require(bad_dep["mode"] != "native" and LIBRARY not in bad_modes["selected"] and "target mismatch" in bad_dep["reason"],
-            ("wrong-target provider accepted as native", bad_modes))
-    require(str(other_obj) not in bad_obj_paths, ("wrong-target object listed", bad_modes))
+    if llvm_lib_object is not None:
+        llvm_row = dict(provider_row, object={"path": str(llvm_lib_object), "sha256": sha(llvm_lib_object)})
+        llvm_modes = run_pinned(llvm_row, work / "pinned-llvm.o", work / "modes-llvm.json")
+        llvm_dep = {d["dependency"]: d for d in llvm_modes["dependency_modes"]}[LIBRARY]
+        llvm_obj_paths = [o["path"] for o in llvm_modes["objects"]]
+        require(
+            llvm_dep["mode"] == "native"
+            and LIBRARY in llvm_modes["selected"]
+            and any(same_path(p, llvm_lib_object) for p in llvm_obj_paths),
+            ("same-target LLVM provider rejected", llvm_modes),
+        )
+
+    bad_providers = [("cross-target", (cross_darwin if is_elf else (cross_x86_64 if is_coff else cross_linux)).resolve())]
+    if host_fmt == "elf64-x86_64":
+        bad_providers.append(("coff-x86_64", cross_win64.resolve()))
+    elif host_fmt == "coff64-x86_64":
+        # Paired exact-end (admitted) vs +1B past section end (rejected) synchronized-digest provider controls.
+        exact_end_provider = work / "exact-end-reloc-provider.obj"
+        exact_end_provider.write_bytes(mutate_coff64_first_reloc_va(lib_obj.read_bytes(), 0))
+        exact_row = dict(provider_row, object={"path": str(exact_end_provider.resolve()), "sha256": sha(exact_end_provider)})
+        exact_modes = run_pinned(exact_row, work / "pinned-exact-end.o", work / "modes-exact-end.json")
+        exact_dep = {d["dependency"]: d for d in exact_modes["dependency_modes"]}[LIBRARY]
+        exact_obj_paths = [o["path"] for o in exact_modes["objects"]]
+        require(
+            exact_dep["mode"] == "native"
+            and LIBRARY in exact_modes["selected"]
+            and any(same_path(p, exact_end_provider) for p in exact_obj_paths),
+            ("exact-end COFF64 reloc provider rejected", exact_modes),
+        )
+        bad_providers.append(("macho-arm64", cross_darwin.resolve()))
+        trunc_provider = work / "truncated-provider-140.obj"
+        trunc_provider.write_bytes(lib_obj.read_bytes()[:140])
+        bad_providers.append(("truncated-coff-140", trunc_provider.resolve()))
+        oob_reloc_provider = work / "oob-reloc-provider-1b.obj"
+        oob_reloc_provider.write_bytes(mutate_coff64_first_reloc_va(lib_obj.read_bytes(), 1))
+        bad_providers.append(("coff-reloc-field-oob-1b", oob_reloc_provider.resolve()))
+    elif host_fmt == "macho":
+        bad_providers.append(("coff-x86_64", cross_win64.resolve()))
+    for tag, other_obj in bad_providers:
+        bad_row = dict(provider_row, object={"path": str(other_obj), "sha256": sha(other_obj)})
+        bad_modes = run_pinned(bad_row, work / f"pinned-wrong-{tag}.o", work / f"modes-wrong-{tag}.json")
+        bad_dep = {d["dependency"]: d for d in bad_modes["dependency_modes"]}[LIBRARY]
+        bad_obj_paths = [o["path"] for o in bad_modes["objects"]]
+        require(
+            bad_dep["mode"] != "native"
+            and LIBRARY not in bad_modes["selected"]
+            and "target mismatch" in bad_dep["reason"],
+            (f"wrong-target/corrupt provider ({tag}) accepted as native", bad_modes),
+        )
+        require(all(not same_path(p, other_obj) for p in bad_obj_paths), (f"wrong object ({tag}) listed", bad_modes))
     for victim in (metadata, Path(units[LIBRARY]["metadata"]).with_suffix(".mlfco")):
         saved = victim.read_bytes()
         victim.write_bytes(saved[:-1])

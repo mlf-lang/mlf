@@ -27,8 +27,8 @@ process.on('uncaughtExceptionMonitor', error => {
 const ci = readWorkflow('ci'), qualify = readWorkflow('native-qualification'), release = readWorkflow('platform-release'),
   frozenBench = readWorkflow('frozen-build-benchmark'), bootstrap = readWorkflow('bootstrap');
 const requiredJobs = ['metadata', 'ghc-o2', 'backends-suite', 'routine-checks', 'parity-checks', 'lifecycle-checks',
-  'llvm-control', 'native', 'native-parity', 'native-lifecycle', 'optimizer', 'windows-runtime',
-  'native-runtime', 'async-language', 'frozen-build-benchmark'];
+  'llvm-control', 'win64-ncg-bundle', 'win64-ncg-qualify', 'native', 'native-parity', 'native-lifecycle', 'optimizer',
+  'windows-runtime', 'native-runtime', 'async-language', 'frozen-build-benchmark'];
 const context = github => ({github, matrix: {optimization: '2', suite: 'routine', os: 'ubuntu-24.04'}});
 
 check('concurrency', () => {
@@ -80,6 +80,27 @@ check('required-checks', () => {
   assert.ok(attest.run.includes('LLVM emission') && attest.run.includes('program.ll'));
   assert.ok(attest.run.includes('initial-suite-build-report.json') && attest.run.includes('pending-publications'));
   assert.ok(!/^\s*assert\b/m.test(attest.run), 'llvm-control attestation must not rely on removable Python assert statements');
+  const winBundle = job(ci, 'win64-ncg-bundle'), winQualify = job(ci, 'win64-ncg-qualify');
+  assert.deepEqual(list(winBundle.needs), ['ghc-o2']);
+  assert.equal(winBundle['runs-on'], 'ubuntu-24.04');
+  assert.equal(winBundle.outputs.bundle_id, '${{ steps.bundle_upload.outputs.artifact-id }}');
+  const emitStep = commandStep(winBundle, 'tests/ncg-win64-qualify/run.py');
+  const checkWinBundleStep = runText => {
+    assert.match(runText, /python3\s+-B\s+tests\/ncg-coff\/run\.py\s+"\$emlf"\s+--ghc\s+"\$ghc_bin"/);
+    assert.ok(runText.includes('--with-compiler') && runText.includes('MLF/shared-haskell-v1 GHC'));
+  };
+  checkWinBundleStep(emitStep.run);
+  assert.throws(() => checkWinBundleStep(emitStep.run.replace(' "$emlf"', '')), 'missing positional emlf in ncg-coff invocation must fail policy');
+  assert.deepEqual(list(winQualify.needs), ['win64-ncg-bundle']);
+  assert.equal(winQualify['runs-on'], 'windows-2025');
+  assert.equal(winQualify.outputs.verified, '${{ steps.qualify.outputs.verified }}');
+  assert.equal(actionStep(winQualify, 'actions/download-artifact').with['artifact-ids'],
+    '${{ needs.win64-ncg-bundle.outputs.bundle_id }}');
+  const runWinStep = commandStep(winQualify, 'tests/ncg-win64-qualify/run.py');
+  for (const flag of ['--run-windows', '--expected-commit', '--expected-manifest-sha256', '--expected-emlf-sha256', 'MLF/shared-haskell-v1 GHC']) {
+    assert.ok(runWinStep.run.includes(flag), 'win64-ncg-qualify missing ' + flag);
+  }
+  assert.deepEqual(list(job(ci, 'windows-runtime').needs), [], 'fast windows-runtime must remain independent of ghc-o2');
   assert.equal(qualify.on.workflow_call.inputs.backend, undefined, 'native-qualification.yml relies on workflow and script default LLVM until Phase 3');
   assert.ok(!JSON.stringify(qualify).includes('mlf-ncg'), 'native-qualification.yml must not select mlf-ncg until Phase 3');
   assert.equal(job(ci, 'qualification').with.backend, undefined);
@@ -389,7 +410,7 @@ check('async-platforms', () => {
   for (const os of ['Linux','macOS']) for (const required of ['true','false','']) {
     assert.equal(selected(archive,{steps:{[scope.id]:{outputs:{required}}},runner:{os}}),os === 'Linux' && required !== 'false');
   }
-  for (const name of ['native-runtime','windows-runtime','native','frozen-build-benchmark']) {
+  for (const name of ['native-runtime','windows-runtime','native','frozen-build-benchmark','win64-ncg-bundle','win64-ncg-qualify']) {
     assert.ok(!steps(job(ci,name)).some(step => (step.run || '').includes('async-change-scope')));
   }
 });

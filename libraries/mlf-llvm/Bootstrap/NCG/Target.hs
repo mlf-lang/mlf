@@ -25,13 +25,13 @@ data ObjFormat = FormatMachO | FormatELF | FormatCOFF
 
 data CallingConv = ABIDarwinArm64 | ABILinuxArm64 | ABISysV64 | ABIWin64
 
-data Target = TargetDarwinArm64 | TargetLinuxArm64 | TargetLinuxX86_64
+data Target = TargetDarwinArm64 | TargetLinuxArm64 | TargetLinuxX86_64 | TargetWindowsX86_64
 
 defaultTarget :: Target
 defaultTarget = TargetDarwinArm64
 
 supportedTargets :: [Target]
-supportedTargets = [TargetDarwinArm64, TargetLinuxArm64, TargetLinuxX86_64]
+supportedTargets = [TargetDarwinArm64, TargetLinuxArm64, TargetLinuxX86_64, TargetWindowsX86_64]
 
 objectBackend :: String
 objectBackend = "mlf-ncg"
@@ -65,36 +65,42 @@ eqTarget a b = case a of
   TargetDarwinArm64 -> case b of TargetDarwinArm64 -> True; _ -> False
   TargetLinuxArm64 -> case b of TargetLinuxArm64 -> True; _ -> False
   TargetLinuxX86_64 -> case b of TargetLinuxX86_64 -> True; _ -> False
+  TargetWindowsX86_64 -> case b of TargetWindowsX86_64 -> True; _ -> False
 
 targetArch :: Target -> Arch
 targetArch target = case target of
   TargetDarwinArm64 -> ArchArm64
   TargetLinuxArm64 -> ArchArm64
   TargetLinuxX86_64 -> ArchX86_64
+  TargetWindowsX86_64 -> ArchX86_64
 
 targetOS :: Target -> TargetOS
 targetOS target = case target of
   TargetDarwinArm64 -> OSDarwin
   TargetLinuxArm64 -> OSLinux
   TargetLinuxX86_64 -> OSLinux
+  TargetWindowsX86_64 -> OSWindows
 
 targetFormat :: Target -> ObjFormat
 targetFormat target = case target of
   TargetDarwinArm64 -> FormatMachO
   TargetLinuxArm64 -> FormatELF
   TargetLinuxX86_64 -> FormatELF
+  TargetWindowsX86_64 -> FormatCOFF
 
 targetABI :: Target -> CallingConv
 targetABI target = case target of
   TargetDarwinArm64 -> ABIDarwinArm64
   TargetLinuxArm64 -> ABILinuxArm64
   TargetLinuxX86_64 -> ABISysV64
+  TargetWindowsX86_64 -> ABIWin64
 
 targetCapability :: Target -> String
 targetCapability target = case target of
   TargetDarwinArm64 -> "mlf-ncg-darwin-arm64-v1"
   TargetLinuxArm64 -> "mlf-ncg-linux-arm64-v1"
   TargetLinuxX86_64 -> "mlf-ncg-linux-x86_64-v1"
+  TargetWindowsX86_64 -> "mlf-ncg-windows-x86_64-v1"
 
 targetCodegen :: Target -> String
 targetCodegen = targetCapability
@@ -104,24 +110,28 @@ targetName target = case target of
   TargetDarwinArm64 -> "darwin-arm64"
   TargetLinuxArm64 -> "linux-arm64"
   TargetLinuxX86_64 -> "linux-x86_64"
+  TargetWindowsX86_64 -> "windows-x86_64"
 
 targetCPU :: Target -> String
 targetCPU target = case target of
   TargetDarwinArm64 -> "arm64-generic"
   TargetLinuxArm64 -> "arm64-generic"
   TargetLinuxX86_64 -> "x86-64-v2"
+  TargetWindowsX86_64 -> "x86-64-v2"
 
 targetLayout :: Target -> String
 targetLayout target = case target of
   TargetDarwinArm64 -> "mach-o-64-le-mh-object-v1"
   TargetLinuxArm64 -> "elf-64-le-et-rel-v1"
   TargetLinuxX86_64 -> "elf-64-le-et-rel-v1"
+  TargetWindowsX86_64 -> "coff-64-le-amd64-v1"
 
 targetTriple :: Target -> String
 targetTriple target = case target of
   TargetDarwinArm64 -> "arm64-apple-macos"
   TargetLinuxArm64 -> "aarch64-unknown-linux-gnu"
   TargetLinuxX86_64 -> "x86_64-unknown-linux-gnu"
+  TargetWindowsX86_64 -> "x86_64-pc-windows-gnu"
 
 targetKeyFields :: Target -> String -> [String]
 targetKeyFields target runtimeAbi =
@@ -132,18 +142,21 @@ targetDescription target = case target of
   TargetDarwinArm64 -> "Darwin arm64"
   TargetLinuxArm64 -> "Linux arm64"
   TargetLinuxX86_64 -> "Linux x86_64"
+  TargetWindowsX86_64 -> "Windows x86_64"
 
 targetSymbolPrefix :: Target -> String
 targetSymbolPrefix target = case target of
   TargetDarwinArm64 -> "_"
   TargetLinuxArm64 -> ""
   TargetLinuxX86_64 -> ""
+  TargetWindowsX86_64 -> ""
 
 targetDataLayoutPrefix :: Target -> String
 targetDataLayoutPrefix target = case target of
   TargetDarwinArm64 -> "e-"
   TargetLinuxArm64 -> "e-"
   TargetLinuxX86_64 -> "e-"
+  TargetWindowsX86_64 -> "e-"
 
 capabilitiesText :: String
 capabilitiesText = L.intercalate " " (L.map targetCapability supportedTargets)
@@ -212,7 +225,19 @@ parseTriple triple =
             || eqString triple "amd64-pc-linux-musl"
             || eqString triple "amd64-linux-musl"
             then Just TargetLinuxX86_64
-            else Nothing
+            else
+              if eqString triple "x86_64-pc-windows-gnu"
+                || eqString triple "x86_64-w64-windows-gnu"
+                || eqString triple "x86_64-w64-mingw32"
+                || eqString triple "x86_64-unknown-windows-gnu"
+                || eqString triple "x86_64-windows-gnu"
+                || eqString triple "amd64-pc-windows-gnu"
+                || eqString triple "amd64-w64-windows-gnu"
+                || eqString triple "amd64-w64-mingw32"
+                || eqString triple "amd64-unknown-windows-gnu"
+                || eqString triple "amd64-windows-gnu"
+                then Just TargetWindowsX86_64
+                else Nothing
 
 matchesTargetTriple :: Target -> String -> Bool
 matchesTargetTriple expected triple = case parseTriple triple of
@@ -229,13 +254,17 @@ hostTarget system machine =
         else
           if eqString system "Linux" && (eqString machine "x86_64" || eqString machine "amd64")
             then Just TargetLinuxX86_64
-            else Nothing
+            else
+              if eqString system "Windows"
+                && (eqString machine "x86_64" || eqString machine "amd64" || eqString machine "AMD64")
+                then Just TargetWindowsX86_64
+                else Nothing
 
 unsupportedHostMessage :: String
-unsupportedHostMessage = "mlf-ncg requires Darwin arm64, Linux arm64 or Linux x86_64"
+unsupportedHostMessage = "mlf-ncg requires Darwin arm64, Linux arm64, Linux x86_64 or Windows x86_64"
 
 unsupportedTripleMessage :: String -> String
-unsupportedTripleMessage triple = "mlf-ncg requires Darwin arm64, Linux arm64 or Linux x86_64, requested " ++ triple
+unsupportedTripleMessage triple = "mlf-ncg requires Darwin arm64, Linux arm64, Linux x86_64 or Windows x86_64, requested " ++ triple
 
 unsupportedTripleForMessage :: Target -> String -> String
 unsupportedTripleForMessage expected triple =

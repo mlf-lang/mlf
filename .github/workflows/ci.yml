@@ -1602,12 +1602,181 @@ jobs:
             .mlf-build/llvm-control/backends/selected/backends/matrix-compact-gc/rows.jsonl
             .mlf-build/llvm-control/backends/selected/backends/matrix-compact-gc/*.observation.json
             .mlf-build/llvm-control/backends/selected/backends/suite-build/build-report.json
+  win64-ncg-bundle:
+    name: Prepare Windows x86_64 NCG bundle${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
+    needs: ghc-o2
+    if: *shared_scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      bundle_id: ${{ steps.bundle_upload.outputs.artifact-id }}
+      manifest_sha256: ${{ steps.emit.outputs.manifest_sha256 }}
+      emlf_sha256: ${{ steps.emit.outputs.emlf_sha256 }}
+      git_commit: ${{ steps.emit.outputs.git_commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/shared-ghc-install
+      - uses: ./.github/actions/shared-ghc-receive
+        with:
+          install: 'true'
+          optimization: '2'
+          shared-id: ${{ needs.ghc-o2.outputs.shared_id }}
+          shared-digest: ${{ needs.ghc-o2.outputs.shared_digest }}
+      - name: Verify GHC O2 producer and install LLVM inspection tools
+        run: |
+          set -euo pipefail
+          jq -e '.complete == true and .producer_host == "GHC" and .typecheck_only == false' .mlf-build/shared-ghc/receipt.json
+          have_llvm_tools() {
+            command -v llvm-objdump >/dev/null 2>&1 \
+              && command -v llvm-readobj >/dev/null 2>&1 \
+              && command -v llvm-nm >/dev/null 2>&1
+          }
+          if ! have_llvm_tools; then
+            for dir in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -Vr); do
+              if [ -x "$dir/llvm-objdump" ] && [ -x "$dir/llvm-readobj" ] && [ -x "$dir/llvm-nm" ]; then
+                export PATH="$dir:$PATH"
+                printf '%s\n' "$dir" >> "$GITHUB_PATH"
+                break
+              fi
+            done
+          fi
+          if ! have_llvm_tools; then
+            sources=/etc/apt/sources.list.d/ubuntu.sources
+            test -s "$sources"
+            apt_options=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=/dev/null)
+            sudo apt-get "${apt_options[@]}" update --error-on=any --no-list-cleanup
+            sudo apt-get "${apt_options[@]}" install -y llvm
+          fi
+          have_llvm_tools
+      - name: Test COFF64 emitter and emit locked 22-object Win64 NCG bundle
+        id: emit
+        run: |
+          set -euo pipefail
+          . tools/release/native-environment.sh
+          ghc_bin="$(command -v ghc)"
+          emlf="$PWD/.mlf-build/shared-ghc/bin/emlf"
+          mkdir -p .mlf-build/win64-ncg-bundle-evidence
+          python3 -B tests/ncg-coff/run.py "$emlf" --ghc "$ghc_bin" \
+            2>&1 | tee .mlf-build/win64-ncg-bundle-evidence/ncg-coff.log
+          bundle_dir="$RUNNER_TEMP/win64-ncg-bundle"
+          rm -rf "$bundle_dir"
+          python3 -B tests/ncg-win64-qualify/run.py \
+            --emit-bundle "$bundle_dir" \
+            --emlf "$emlf" \
+            --ghc "$ghc_bin" \
+            --with-compiler \
+            --expected-emlf-identity "MLF/shared-haskell-v1 GHC" \
+            2>&1 | tee .mlf-build/win64-ncg-bundle-evidence/emit.log
+          manifest_sha256="$(awk '{print $1}' "$bundle_dir/manifest.sha256")"
+          emlf_sha256="$(jq -er '.emlf_sha256' "$bundle_dir/manifest.json")"
+          git_commit="$(git rev-parse HEAD)"
+          [[ "$manifest_sha256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$emlf_sha256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$git_commit" =~ ^[0-9a-f]{40}$ ]]
+          test "$git_commit" = "$(jq -er '.git_commit' "$bundle_dir/manifest.json")"
+          test "$emlf_sha256" = "$(sha256sum "$emlf" | awk '{print $1}')"
+          cp "$bundle_dir/manifest.json" "$bundle_dir/manifest.sha256" .mlf-build/win64-ncg-bundle-evidence/
+          printf 'manifest_sha256=%s\nemlf_sha256=%s\ngit_commit=%s\n' \
+            "$manifest_sha256" "$emlf_sha256" "$git_commit" >> "$GITHUB_OUTPUT"
+      - id: bundle_upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: win64-ncg-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/win64-ncg-bundle
+          if-no-files-found: error
+          retention-days: 2
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: win64-ncg-bundle-evidence-${{ github.run_attempt }}
+          include-hidden-files: true
+          retention-days: 14
+          path: .mlf-build/win64-ncg-bundle-evidence/
+  win64-ncg-qualify:
+    name: Native Windows x86_64 NCG qualification${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
+    needs: win64-ncg-bundle
+    if: *shared_scope
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      verified: ${{ steps.qualify.outputs.verified }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+      - name: Require verified Win64 NCG bundle provenance
+        env:
+          BUNDLE_ID: ${{ needs.win64-ncg-bundle.outputs.bundle_id }}
+          EXPECTED_COMMIT: ${{ needs.win64-ncg-bundle.outputs.git_commit }}
+          EXPECTED_MANIFEST_SHA256: ${{ needs.win64-ncg-bundle.outputs.manifest_sha256 }}
+          EXPECTED_EMLF_SHA256: ${{ needs.win64-ncg-bundle.outputs.emlf_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:BUNDLE_ID -notmatch '^[1-9][0-9]*$') { throw "Invalid bundle artifact id: '$($env:BUNDLE_ID)'" }
+          if ($env:EXPECTED_COMMIT -notmatch '^[0-9a-f]{40}$') { throw "Invalid expected commit: '$($env:EXPECTED_COMMIT)'" }
+          if ($env:EXPECTED_MANIFEST_SHA256 -notmatch '^[0-9a-f]{64}$') { throw "Invalid manifest digest: '$($env:EXPECTED_MANIFEST_SHA256)'" }
+          if ($env:EXPECTED_EMLF_SHA256 -notmatch '^[0-9a-f]{64}$') { throw "Invalid producer digest: '$($env:EXPECTED_EMLF_SHA256)'" }
+      - name: Download the locked 22-object Win64 NCG bundle
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ needs.win64-ncg-bundle.outputs.bundle_id }}
+          path: ${{ runner.temp }}/win64-ncg-bundle
+          merge-multiple: true
+      - name: Install pinned native Windows dependencies
+        run: tools/release/setup-windows.ps1 -Output .mlf-build/windows-dependencies
+      - name: Link and execute all 22 Win64 COFF64 NCG objects natively
+        id: qualify
+        env:
+          EXPECTED_COMMIT: ${{ needs.win64-ncg-bundle.outputs.git_commit }}
+          EXPECTED_MANIFEST_SHA256: ${{ needs.win64-ncg-bundle.outputs.manifest_sha256 }}
+          EXPECTED_EMLF_SHA256: ${{ needs.win64-ncg-bundle.outputs.emlf_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundleDir = Join-Path $env:RUNNER_TEMP 'win64-ncg-bundle'
+          $workDir = Join-Path $env:RUNNER_TEMP 'win64-ncg-work'
+          $evidenceDir = '.mlf-build/win64-ncg-qualify'
+          New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null
+          try {
+            & python -B tests/ncg-win64-qualify/run.py `
+              --run-windows $bundleDir `
+              --clang $env:MLF_CLANG `
+              --native-prefix $env:MLF_NATIVE_PREFIX `
+              --expected-commit $env:EXPECTED_COMMIT `
+              --expected-manifest-sha256 $env:EXPECTED_MANIFEST_SHA256 `
+              --expected-emlf-sha256 $env:EXPECTED_EMLF_SHA256 `
+              --expected-emlf-identity 'MLF/shared-haskell-v1 GHC' `
+              --work $workDir
+            if ($LASTEXITCODE -ne 0) {
+              throw "win64-ncg-qualify exited with code $LASTEXITCODE"
+            }
+          } finally {
+            $resultsJson = Join-Path $workDir 'windows-results.json'
+            if (Test-Path -LiteralPath $resultsJson) {
+              Copy-Item -LiteralPath $resultsJson -Destination (Join-Path $evidenceDir 'windows-results.json') -Force
+            }
+          }
+          $results = Get-Content -LiteralPath (Join-Path $evidenceDir 'windows-results.json') -Raw | ConvertFrom-Json
+          if ($results.status -ne 'PASS') { throw "Unexpected win64-ncg-qualify status: $($results.status)" }
+          if ($results.consumed_objects.Count -ne 22) { throw "Expected 22 consumed objects, got $($results.consumed_objects.Count)" }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'verified=passed'
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: win64-ncg-qualify-evidence-${{ github.run_attempt }}
+          include-hidden-files: true
+          retention-days: 14
+          path: .mlf-build/win64-ncg-qualify/
   pr-gate:
     # A skipped manual job must not satisfy the required check on the same SHA.
     name: ${{ github.event_name == 'workflow_dispatch' && 'Manual CI summary' || (github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full') && 'Unrelated PR label' || 'PR gate' }}
     if: always() && github.event_name != 'workflow_dispatch' && (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full')
     # Matrix status covers job failures. The outputs identify the backend and optimizer selections that finished.
-    needs: [metadata, ghc-o2, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, native-runtime, async-language, frozen-build-benchmark, llvm-control]
+    needs: [metadata, ghc-o2, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, native-runtime, async-language, frozen-build-benchmark, llvm-control, win64-ncg-bundle, win64-ncg-qualify]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1617,7 +1786,7 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
             and all(.[]; .result == "skipped")
           ' <<< "$CHECKS"
           printf '%s\n' 'The ci:skip PR label skipped the CI test jobs.' >> "$GITHUB_STEP_SUMMARY"
@@ -1628,21 +1797,21 @@ jobs:
           ASYNC_OPT_IN: ${{ contains(github.event.pull_request.labels.*.name, 'ci:async-parity') }}
         run: |
           jq -e '
-            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
             and all(."ghc-o2", .metadata, ."native-runtime", ."windows-runtime"; .result == "success")
             and (if env.ASYNC_OPT_IN == "true" then ."async-language".result == "success" else ."async-language".result == "skipped" end)
-            and all(."backends-suite", ."frozen-build-benchmark", ."lifecycle-checks", ."llvm-control", .native, ."native-lifecycle", ."native-parity", .optimizer, ."parity-checks", ."routine-checks"; .result == "skipped")
+            and all(."backends-suite", ."frozen-build-benchmark", ."lifecycle-checks", ."llvm-control", .native, ."native-lifecycle", ."native-parity", .optimizer, ."parity-checks", ."routine-checks", ."win64-ncg-bundle", ."win64-ncg-qualify"; .result == "skipped")
           ' <<< "$CHECKS"
-          printf '%s\n' 'Fast PR gate passed (GHC build + language smoke, C runtime/ASan, Windows runtime, fast metadata/policy). Full 20-job suite runs in Merge Queue or when labeled ci:full.' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' 'Fast PR gate passed (GHC build + language smoke, C runtime/ASan, Windows runtime, fast metadata/policy). Full 22-job suite runs in Merge Queue or when labeled ci:full.' >> "$GITHUB_STEP_SUMMARY"
       - name: Require every merge check to succeed
         if: github.event_name != 'pull_request' || (!contains(github.event.pull_request.labels.*.name, 'ci:skip') && contains(github.event.pull_request.labels.*.name, 'ci:full'))
         env:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
             and all(.[]; .result == "success")
-            and all(."routine-checks", ."parity-checks", ."lifecycle-checks", ."llvm-control"; .outputs == {"verified":"passed"})
+            and all(."routine-checks", ."parity-checks", ."lifecycle-checks", ."llvm-control", ."win64-ncg-qualify"; .outputs == {"verified":"passed"})
             and (.native.outputs == {"shard_1":"1", "shard_4":"4"})
             and (."native-parity".outputs == {"shard_2":"2"})
             and (."native-lifecycle".outputs == {"shard_3":"3"})

@@ -666,95 +666,162 @@ writesWin64NonVolXMM inst = case inst of
   XMovqFromXmm _ _ -> False
 
 -- Verify physical stack discipline, 16-byte RSP alignment, Win64 32-byte
--- shadow space on calls, and Win64 non-volatile XMM6..15 preservation.
+-- shadow space on calls, Win64 ___chkstk_ms stack probing for sub rsp >= 4096,
+-- and Win64 non-volatile XMM6..15 preservation.
 -- `depth` tracks total bytes subtracted from RSP_entry (8*k + S).
 -- `subDepth` tracks bytes subtracted via `sub rsp, S` (excluding register pushes),
 -- so Win64 never counts pushed callee-saved registers as call shadow space.
-depthAt :: CallingConv -> Maybe F.Positioned -> Int -> Int -> Int -> Int -> Bool -> [X64Inst] -> Either String ()
-depthAt cc positions depth subDepth entryDepth entrySub terminated code = case code of
-  [] -> if terminated then Right () else Left "physical function falls through"
-  i : rest ->
-    let checkNonVol body = case cc of
-          ABIWin64 ->
-            if writesWin64NonVolXMM i
-              then Left "Win64 physical instruction writes non-volatile XMM6..XMM15"
-              else body
-          ABISysV64 -> body
-        jump label end =
-          if entryDepth >= 0 && (depth /= entryDepth || subDepth /= entrySub)
-            then Left "branch with unbalanced stack"
-            else case positions of
-              Nothing -> depthAt cc positions depth subDepth depth subDepth end rest
-              Just ready -> case IM.lookup label (F.labelTable ready) of
-                Nothing -> Left ("unbound machine label " ++ showInt label)
-                Just pc ->
-                  if pc >= F.codeSize ready
-                    then Left "branch beyond function"
-                    else depthAt cc positions depth subDepth depth subDepth end rest
-        callCheck =
-          if remInt (depth + 8) 16 /= 0
-            then Left "call with misaligned RSP (need (8 + depth) === 0 mod 16)"
-            else case cc of
-              ABIWin64 ->
-                if subDepth < 32
-                  then Left "Win64 call missing 32-byte shadow space"
-                  else depthAt cc positions depth subDepth entryDepth entrySub False rest
-              ABISysV64 -> depthAt cc positions depth subDepth entryDepth entrySub False rest
-        exit =
-          if depth /= 0 || subDepth /= 0
-            then Left "return or tail jump with unbalanced stack"
-            else depthAt cc positions 0 0 entryDepth entrySub True rest
-     in checkNonVol
-          ( case i of
-              XLabel _ ->
-                if entryDepth < 0
-                  then depthAt cc positions depth subDepth depth subDepth False rest
-                  else
-                    if terminated || (depth == entryDepth && subDepth == entrySub)
-                      then depthAt cc positions entryDepth entrySub entryDepth entrySub False rest
-                      else Left "block entered at inconsistent stack depth"
-              XPush _ ->
-                if subDepth /= 0
-                  then Left "push after sub rsp"
-                  else depthAt cc positions (depth + 8) 0 entryDepth entrySub False rest
-              XPop r ->
-                if isRSPReg r
-                  then Left "unexpected write to RSP"
-                  else
-                    if subDepth /= 0 || depth < 8
-                      then Left "invalid pop stack state"
-                      else depthAt cc positions (depth - 8) 0 entryDepth entrySub False rest
-              XSubI (R 4) n ->
-                if n < 0
-                  then Left "negative sub rsp amount"
-                  else depthAt cc positions (depth + n) (subDepth + n) entryDepth entrySub False rest
-              XAddI (R 4) n ->
-                if n < 0 || n > subDepth || n > depth
-                  then Left "invalid add rsp amount"
-                  else depthAt cc positions (depth - n) (subDepth - n) entryDepth entrySub False rest
-              XCallSym _ -> callCheck
-              XCallReg _ -> callCheck
-              XRet -> exit
-              XJmpSym _ -> exit
-              XJmpReg _ -> exit
-              XUd2 -> depthAt cc positions depth subDepth entryDepth entrySub True rest
-              _ ->
-                if writesRSP i
-                  then Left "unexpected write to RSP"
-                  else case Layout.branch i of
-                    Layout.Unconditional label -> jump label True
-                    Layout.Conditional label _ -> jump label False
-                    Layout.Ordinary -> depthAt cc positions depth subDepth entryDepth entrySub terminated rest
-          )
+-- `unprobedSub` tracks cumulative unprobed `sub rsp` bytes under ABIWin64 so
+-- split small `sub rsp` sequences cannot bypass the 4096-byte guard page.
+-- `pendingRax` tracks an immediately preceding `mov rax, n` (n >= 4096) in the
+-- Win64 prologue, and `probed` tracks an immediately preceding `call ___chkstk_ms`
+-- that MUST be consumed by an immediately following `sub rsp, n` of the exact
+-- same byte count.
+depthAt :: CallingConv -> Maybe F.Positioned -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Bool -> [X64Inst] -> Either String ()
+depthAt cc positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub pendingRax probed terminated code =
+  seq
+    depth
+    ( seq
+        subDepth
+        ( seq
+            entryUnprobed
+            ( seq
+                unprobedSub
+                ( seq
+                    pendingRax
+                    ( seq
+                        probed
+                        ( case code of
+                            [] ->
+                              if probed > 0
+                                then Left "Win64 ___chkstk_ms probe was not consumed by matching sub rsp"
+                                else
+                                  if terminated
+                                    then Right ()
+                                    else Left "physical function falls through"
+                            i : rest ->
+                              let checkNonVol body = case cc of
+                                    ABIWin64 ->
+                                      if writesWin64NonVolXMM i
+                                        then Left "Win64 physical instruction writes non-volatile XMM6..XMM15"
+                                        else body
+                                    ABISysV64 -> body
+                                  checkConsumed body =
+                                    if probed > 0
+                                      then case i of
+                                        XSubI (R 4) n ->
+                                          if n == probed
+                                            then body
+                                            else Left "Win64 ___chkstk_ms probe must be immediately followed by matching sub rsp"
+                                        _ -> Left "Win64 ___chkstk_ms probe must be immediately followed by matching sub rsp"
+                                      else body
+                                  jump label end =
+                                    if entryDepth >= 0 && (depth /= entryDepth || subDepth /= entrySub || unprobedSub /= entryUnprobed)
+                                      then Left "branch with unbalanced stack"
+                                      else case positions of
+                                        Nothing -> depthAt cc positions depth subDepth depth subDepth unprobedSub unprobedSub 0 0 end rest
+                                        Just ready -> case IM.lookup label (F.labelTable ready) of
+                                          Nothing -> Left ("unbound machine label " ++ showInt label)
+                                          Just pc ->
+                                            if pc >= F.codeSize ready
+                                              then Left "branch beyond function"
+                                              else depthAt cc positions depth subDepth depth subDepth unprobedSub unprobedSub 0 0 end rest
+                                  callCheck =
+                                    if remInt (depth + 8) 16 /= 0
+                                      then Left "call with misaligned RSP (need (8 + depth) === 0 mod 16)"
+                                      else case cc of
+                                        ABIWin64 ->
+                                          if subDepth < 32
+                                            then Left "Win64 call missing 32-byte shadow space"
+                                            else depthAt cc positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 False rest
+                                        ABISysV64 -> depthAt cc positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 False rest
+                                  exit =
+                                    if depth /= 0 || subDepth /= 0
+                                      then Left "return or tail jump with unbalanced stack"
+                                      else depthAt cc positions 0 0 entryDepth entrySub entryUnprobed 0 0 0 True rest
+                               in checkNonVol
+                                    ( checkConsumed
+                                        ( case i of
+                                            XLabel _ ->
+                                              if entryDepth < 0
+                                                then depthAt cc positions depth subDepth depth subDepth unprobedSub unprobedSub 0 0 False rest
+                                                else
+                                                  if terminated || (depth == entryDepth && subDepth == entrySub && unprobedSub == entryUnprobed)
+                                                    then depthAt cc positions entryDepth entrySub entryDepth entrySub entryUnprobed entryUnprobed 0 0 False rest
+                                                    else Left "block entered at inconsistent stack depth"
+                                            XPush _ ->
+                                              if subDepth /= 0
+                                                then Left "push after sub rsp"
+                                                else depthAt cc positions (depth + 8) 0 entryDepth entrySub entryUnprobed 0 0 0 False rest
+                                            XPop r ->
+                                              if isRSPReg r
+                                                then Left "unexpected write to RSP"
+                                                else
+                                                  if subDepth /= 0 || depth < 8
+                                                    then Left "invalid pop stack state"
+                                                    else depthAt cc positions (depth - 8) 0 entryDepth entrySub entryUnprobed 0 0 0 False rest
+                                            XMovImm32 (R 0) n ->
+                                              let nextPending = case cc of
+                                                    ABIWin64 -> if subDepth == 0 && n >= 4096 then n else 0
+                                                    ABISysV64 -> 0
+                                               in depthAt cc positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub nextPending 0 False rest
+                                            XSubI (R 4) n ->
+                                              if n < 0
+                                                then Left "negative sub rsp amount"
+                                                else case cc of
+                                                  ABIWin64 ->
+                                                    if probed > 0
+                                                      then depthAt cc positions (depth + n) (subDepth + n) entryDepth entrySub entryUnprobed 0 0 0 False rest
+                                                      else
+                                                        if n >= 4096 || unprobedSub + n >= 4096
+                                                          then Left "Win64 sub rsp >= 4096 without matching ___chkstk_ms probe"
+                                                          else depthAt cc positions (depth + n) (subDepth + n) entryDepth entrySub entryUnprobed (unprobedSub + n) 0 0 False rest
+                                                  ABISysV64 ->
+                                                    depthAt cc positions (depth + n) (subDepth + n) entryDepth entrySub entryUnprobed 0 0 0 False rest
+                                            XAddI (R 4) n ->
+                                              if n < 0 || n > subDepth || n > depth
+                                                then Left "invalid add rsp amount"
+                                                else
+                                                  let nextUnprobed = if n >= unprobedSub then 0 else unprobedSub - n
+                                                   in depthAt cc positions (depth - n) (subDepth - n) entryDepth entrySub entryUnprobed nextUnprobed 0 0 False rest
+                                            XCallSym target ->
+                                              if eqString target "___chkstk_ms"
+                                                then case cc of
+                                                  ABISysV64 -> Left "___chkstk_ms probe is only valid under ABIWin64"
+                                                  ABIWin64 ->
+                                                    if subDepth == 0 && pendingRax >= 4096
+                                                      then depthAt cc positions depth subDepth entryDepth entrySub entryUnprobed 0 0 pendingRax False rest
+                                                      else Left "invalid Win64 ___chkstk_ms probe placement or size"
+                                                else callCheck
+                                            XCallReg _ -> callCheck
+                                            XRet -> exit
+                                            XJmpSym _ -> exit
+                                            XJmpReg _ -> exit
+                                            XUd2 -> depthAt cc positions depth subDepth entryDepth entrySub entryUnprobed 0 0 0 True rest
+                                            _ ->
+                                              if writesRSP i
+                                                then Left "unexpected write to RSP"
+                                                else case Layout.branch i of
+                                                  Layout.Unconditional label -> jump label True
+                                                  Layout.Conditional label _ -> jump label False
+                                                  Layout.Ordinary -> depthAt cc positions depth subDepth entryDepth entrySub entryUnprobed unprobedSub 0 0 terminated rest
+                                        )
+                                    )
+                        )
+                    )
+                )
+            )
+        )
+    )
 
 verifyPositioned :: CallingConv -> F.Positioned -> Either String ()
-verifyPositioned cc ready = depthAt cc (Just ready) 0 0 (0 - 1) (0 - 1) False (F.stream ready)
+verifyPositioned cc ready = depthAt cc (Just ready) 0 0 (0 - 1) (0 - 1) 0 0 0 0 False (F.stream ready)
 
 verifyDepth :: CallingConv -> Int -> Int -> Bool -> [X64Inst] -> Either String ()
-verifyDepth cc depth entry terminated code = depthAt cc Nothing depth 0 entry 0 terminated code
+verifyDepth cc depth entry terminated code = depthAt cc Nothing depth 0 entry 0 0 0 0 0 terminated code
 
 verifyStack :: CallingConv -> [X64Inst] -> Either String ()
-verifyStack cc code = depthAt cc Nothing 0 0 (0 - 1) (0 - 1) False code
+verifyStack cc code = depthAt cc Nothing 0 0 (0 - 1) (0 - 1) 0 0 0 0 False code
 
 verifyPhysical :: CallingConv -> [X64Inst] -> Either String ()
 verifyPhysical cc code = case verifyStack cc code of
