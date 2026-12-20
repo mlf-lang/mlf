@@ -88,7 +88,7 @@ targetConfig :: J.Json -> [String] -> J.Json -> String -> Either String J.Json
 targetConfig tools flags profile llvm = do
   triple <- llvmHeader "target triple" llvm
   layout <- llvmHeader "target datalayout" llvm
-  let fields = O.words "compiler clang implementation-identity system machine native_environment runtime gmp windows"
+  let fields = O.words "compiler clang ncg implementation-identity system machine native_environment runtime gmp windows"
   Right
     ( J.Object
         ( S.append
@@ -540,7 +540,9 @@ filePin value = do
 -- binds the Clang probe (including cross targets) and producer provenance
 -- to the authorized plan. Check the ABI and the compiler actually running.
 activeTarget :: String -> String -> IO (Either String ())
-activeTarget path expected = do
+activeTarget = activeTargetFor False
+
+activeTargetFor direct path expected = do
   result <- pinnedJson path expected
   case S.bindEither
     result
@@ -548,6 +550,12 @@ activeTarget path expected = do
         triple <- pinText "target_triple" target
         layout <- pinText "data_layout" target
         S.ensure (O.starts "e-" layout || O.starts "E-" layout) ("invalid LLVM data layout for " ++ triple)
+        S.ensure
+          (S.not direct || (O.starts "arm64-apple-macos" triple && O.starts "e-" layout))
+          ("mlf-ncg requires Darwin arm64, requested " ++ triple)
+        S.ensure
+          (S.not direct || (S.not (J.has "ncg" target) && J.equal J.empty (J.getObject "profile" target)))
+          "an external --ncg or LLVM PGO target cannot authorize mlf-ncg"
         let abi =
               [ ("runtime_abi", LLVM.runtimeAbi),
                 ("primitive_abi", Lexer.primitiveAbi),
@@ -681,7 +689,11 @@ readPinnedPlan ::
   IO (Either String [Pinned])
 readPinnedPlan = readPinnedPlanWith M.empty
 
-readPinnedPlanWith headers path digest target rows = do
+readPinnedPlanWith = readPinnedPlanFor False
+
+readPinnedPlanFor = readPinnedPlanGuarded (\_ -> ioReturn ())
+
+readPinnedPlanGuarded protect direct headers path digest target rows = do
   plan <- pinnedJson path digest
   let graph = Artifact.interfaceMap (S.map S.snd rows)
       parse value = do
@@ -696,10 +708,22 @@ readPinnedPlanWith headers path digest target rows = do
   case S.bindEither plan parse of
     Left message -> ioReturn (Left message)
     Right (targetHash, providers) -> do
-      current <- activeTarget target targetHash
-      let owners = S.filter (\owner -> M.member compareString owner graph) (S.map S.fst providers)
-          required = S.bindEither current (\_ -> Artifact.dependencyClosure graph [] [] owners)
-          wanted = Set.fromList compareString (S.either (\_ -> []) (S.map Artifact.crateId) required)
-      proofs <- S.mapM (headerProofWith headers) (S.filter (\(_, iface) -> Set.member compareString (Artifact.crateId iface) wanted) rows)
-      admitted <- S.mapM (readProvider current graph (M.fromList compareString proofs)) providers
-      ioReturn (Right admitted)
+      current <- activeTargetFor direct target targetHash
+      let admit = do
+            let paths (_, row) =
+                  S.mapMaybe
+                    (\field -> S.either (\_ -> Nothing) (S.compose Just S.fst) (filePin (J.get field row)))
+                    ["contract", "object", "unfoldings", "checked"]
+            protect (S.concatMap paths providers)
+            let owners = S.filter (\owner -> M.member compareString owner graph) (S.map S.fst providers)
+                required = S.bindEither current (\_ -> Artifact.dependencyClosure graph [] [] owners)
+                wanted = Set.fromList compareString (S.either (\_ -> []) (S.map Artifact.crateId) required)
+            proofs <- S.mapM (headerProofWith headers) (S.filter (\(_, iface) -> Set.member compareString (Artifact.crateId iface) wanted) rows)
+            admitted <- S.mapM (readProvider current graph (M.fromList compareString proofs)) providers
+            ioReturn (Right admitted)
+      -- Legacy LLVM requests may fall back to checked dependencies when a
+      -- target is unavailable. A direct object is tied to one target and
+      -- cannot be emitted against an unauthenticated or incompatible plan.
+      case current of
+        Left message -> if direct then ioReturn (Left message) else admit
+        Right () -> admit

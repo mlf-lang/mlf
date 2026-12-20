@@ -4,7 +4,7 @@ from pathlib import Path
 import argparse,hashlib,json,re
 
 
-def freeze(source,label):
+def freeze(source,label,*,entry='MLF.Entry.Emlf'):
     source=source.resolve()
     manifest=json.loads((source/'shared-sources.json').read_text(encoding='utf-8'))
     known={x['module']:x for x in manifest['modules']}
@@ -18,7 +18,7 @@ def freeze(source,label):
         for dependency in re.findall(r'(?m)^\s*import\s+(?:qualified\s+)?([A-Z][\w.]*)',(source/known[name]['path']).read_text(encoding='utf-8')):
             visit(dependency)
         active.remove(name);seen.add(name);order.append(name)
-    entry='MLF.Entry.Emlf';visit(entry)
+    visit(entry)
     if not order or outside!={'MLF.Primitive'}:raise ValueError('unexpected external source dependencies')
     rows=[]
     for name in order:

@@ -3957,9 +3957,18 @@ runInstantiationUsing pretty request =
                 if groundInstance (graph solver) source target
                   then Right (solver, cache)
                   else expanded input cache source target
-      advance demand (solver, cache) step = case step of
-        Instantiate (Edge source target) -> closed (Generated solver demand) cache source target
-        ProjectCase fields -> L.mapEither (\result -> (result, cache)) (projectCaseFields fields solver)
+      -- Thread the solver and its matching cache directly. A projection
+      -- carries the cache across unchanged. Stop at the first failed step.
+      advance demand solver cache pending = case pending of
+        [] -> Right (solver, cache)
+        Instantiate (Edge source target) : rest ->
+          case closed (Generated solver demand) cache source target of
+            Left message -> Left message
+            Right (next, following) -> advance demand next following rest
+        ProjectCase fields : rest ->
+          case projectCaseFields fields solver of
+            Left message -> Left message
+            Right next -> advance demand next cache rest
       expanded input cache source target =
         let solver = current input
             checkedKinds = case input of Supplied _ -> False; Generated _ _ -> True
@@ -4047,7 +4056,7 @@ runInstantiationUsing pretty request =
       generated unifyInitial demandFor input equations steps = do
         prepared <- prepare input
         initial <- unifyInitial pretty equations prepared
-        G.foldE (advance (demandFor (graph initial))) (initial, emptyUnificationCache) steps
+        advance (demandFor (graph initial)) initial emptyUnificationCache steps
    in case request of
         ExpandOne cache source target solver -> expanded (Supplied solver) cache source target
         CloseOne cache source target solver -> closed (Supplied solver) cache source target
@@ -4060,6 +4069,6 @@ runInstantiationUsing pretty request =
                 then case prepareContinuation previous exports input of
                   Right prepared -> do
                     initial <- unifyFileEquations pretty equations prepared
-                    G.foldE (advance (sourcePayloads (graph initial))) (initial, emptyUnificationCache) steps
+                    advance (sourcePayloads (graph initial)) initial emptyUnificationCache steps
                   Left _ -> generated unifyFileEquations sourcePayloads input equations steps
                 else generated unifyFileEquations sourcePayloads input equations steps

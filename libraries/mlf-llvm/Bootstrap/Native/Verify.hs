@@ -1,0 +1,383 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+module Bootstrap.Native.Verify where
+
+import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
+import Bootstrap.Native.LowIR
+import Bootstrap.Native.Runtime (Signature (..))
+import qualified Bootstrap.Std as L
+import Bootstrap.Types
+import MLF.Primitive
+
+-- A register definition is identified by its block and position. Argument
+-- definitions precede the first instruction. Function arguments dominate
+-- every block, including a loop header whose values are passed on edges.
+data Definition = Definition Int Int LowType
+
+data ControlGraph = ControlGraph (IntMap LowBlock) (Int -> Maybe Definition)
+
+data Site = Site (String -> Maybe Signature) ControlGraph Int IntSet Int
+
+check :: Bool -> String -> Either String ()
+check ok msg = if ok then Right () else Left msg
+
+definitions :: LowInst -> [(Int, LowType)]
+definitions op = case op of
+  LCopy r t _ -> [(r, t)]
+  LBin r t _ _ _ -> [(r, t)]
+  LCmp r _ _ _ _ -> [(r, LI1)]
+  LSelect r t _ _ _ -> [(r, t)]
+  LUnary r t _ _ -> [(r, t)]
+  LOverflow r flag _ _ _ -> [(r, LI64), (flag, LI1)]
+  LLoad r t _ _ -> [(r, t)]
+  LStore _ _ _ _ -> []
+  LAlloca r _ _ -> [(r, LPtr)]
+  LCall defs _ _ -> defs
+
+edges :: LowTerm -> [LowEdge]
+edges term = case term of
+  LJump e -> [e]
+  LBranch _ y n -> [y, n]
+  LTryBump _ _ y n -> [LowEdge y [], LowEdge n []]
+  LSwitch _ _ arms fallback -> fallback : L.map L.snd arms
+  _ -> []
+
+declare :: Int -> Int -> IntMap Definition -> (Int, LowType) -> Either String (IntMap Definition)
+declare block pos defs (r, t) =
+  if r < 0 || IM.member r defs
+    then Left ("invalid or duplicate definition of %" ++ showInt r)
+    else Right (IM.insert r (Definition block pos t) defs)
+
+indexBlock :: (IntMap LowBlock, IntMap Definition) -> LowBlock -> Either String (IntMap LowBlock, IntMap Definition)
+indexBlock (blocks, defs) block@(LowBlock i params code _) = do
+  check (i >= 0 && L.not (IM.member i blocks)) ("invalid or duplicate block " ++ showInt i)
+  initial <- L.foldM (declare i 0) defs params
+  let collect k table rest = case rest of
+        [] -> Right table
+        op : more -> do
+          next <- L.foldM (declare i k) table (definitions op)
+          collect (k + 1) next more
+  table <- collect 1 initial code
+  return (IM.insert i block blocks, table)
+
+-- A generated register usually has a small non-negative number. Bound
+-- temporary storage by the instruction count, never by an unchecked id.
+-- Gaps stay undefined. A duplicate or out-of-range definition takes the
+-- ordinary indexing path, preserving its first error and sparse ids.
+denseIndex :: forall s. STArray s (Maybe Definition) -> Int -> [(Int, LowType)] -> [LowBlock] -> ST s (Maybe ControlGraph)
+denseIndex cells limit args blocks =
+  let put block pos pending = case pending of
+        [] -> stReturn True
+        (r, t) : rest ->
+          if r < 0 || r >= limit
+            then stReturn False
+            else stBind (readSTArray cells r) (\old -> case old of
+              Just _ -> stReturn False
+              Nothing -> stBind (writeSTArray cells r (Just (Definition block pos t))) (\_ -> put block pos rest))
+      walk known remaining = case remaining of
+        [] -> stBind (freezeSTArray cells) (\read ->
+          let lookup r = if r < 0 || r >= limit then Nothing else read r
+           in stReturn (Just (ControlGraph known lookup)))
+        block@(LowBlock i params code _) : more ->
+          let collect k ops = case ops of
+                [] -> walk (IM.insert i block known) more
+                op : rest -> stBind (put i k (definitions op)) (\ok ->
+                  if ok then collect (k + 1) rest else stReturn Nothing)
+           in if i < 0 || IM.member i known
+                then stReturn Nothing
+                else stBind (put i 0 params) (\ok ->
+                  if ok then collect 1 code else stReturn Nothing)
+   in stBind (put (0 - 1) 0 args) (\ok -> if ok then walk IM.empty blocks else stReturn Nothing)
+
+indexGraph :: [(Int, LowType)] -> [LowBlock] -> Either String ControlGraph
+indexGraph args blocks =
+  let cost n (LowBlock _ params code _) = n + L.length params + L.length code
+      size = L.foldlStrict cost (L.length args) blocks
+      limit = size * 2 + 8
+      sparse = do
+        defs <- L.foldM (declare (0 - 1) 0) IM.empty args
+        (table, allDefs) <- L.foldM indexBlock (IM.empty, defs) blocks
+        Right (ControlGraph table (\r -> IM.lookup r allDefs))
+   in if size < 12 || size > 262144
+        then sparse
+        else case runST (stBind (newSTArray limit Nothing) (\cells -> denseIndex cells limit args blocks)) of
+          Just graph -> Right graph
+          Nothing -> sparse
+
+-- Visiting one arm of a diamond all the way to the exit before seeing
+-- its sibling repeats the rest of the CFG at each join. Compute immediate
+-- dominators in reverse postorder instead. Tree edges always go to a lower
+-- rank, including during refinement on irreducible control flow.
+data TraceBlock = OpenBlock Int | CloseBlock Int
+
+data DomLink = DomLink !Int !Int
+
+domOrder :: Int -> IntMap LowBlock -> Either String ([Int], IntMap [Int])
+domOrder root blocks = walk IS.empty IM.empty [] [OpenBlock root]
+  where
+    walk seen incoming order pending = case pending of
+      [] -> do
+        check (IS.size seen == IM.size blocks) "unreachable block"
+        return (order, incoming)
+      CloseBlock i : rest -> walk seen incoming (i : order) rest
+      OpenBlock i : rest ->
+        if IS.member i seen
+          then walk seen incoming order rest
+          else case IM.lookup i blocks of
+            Nothing -> Left ("unknown block " ++ showInt i)
+            Just (LowBlock _ _ _ term) ->
+              let out = edges term
+                  record preds (LowEdge j _) = IM.insertWith L.append j [i] preds
+                  after = L.foldlStrict record incoming out
+                  tasks = L.foldr (\(LowEdge j _) todo -> OpenBlock j : todo) (CloseBlock i : rest) out
+               in seq after (walk (IS.insert i seen) after order tasks)
+
+commonDominator :: IntMap DomLink -> Int -> Int -> Int
+commonDominator links a b =
+  if a == b
+    then a
+    else case (IM.lookup a links, IM.lookup b links) of
+      (Just (DomLink i parent), Just (DomLink j other)) ->
+        if i > j then commonDominator links parent b else commonDominator links a other
+      _ -> panic "missing predecessor in dominator tree"
+
+domParents :: Int -> [Int] -> IntMap [Int] -> IntMap DomLink
+domParents entry order incoming = loop (IM.singleton entry (DomLink 0 entry)) False 1 order
+  where
+    loop links changed rank rest = case rest of
+      [] -> if changed then loop links False 1 order else links
+      i : more ->
+        let consider best p =
+              if IM.member p links
+                then if best < 0 then p else commonDominator links best p
+                else best
+            parent = L.foldlStrict consider (0 - 1) (IM.findWithDefault [] i incoming)
+            update = let after = IM.insert i (DomLink rank parent) links in seq after (loop after True (rank + 1) more)
+         in if parent < 0
+              then panic "reachable block has no predecessor"
+              else case IM.lookup i links of
+                Just (DomLink _ old) -> if old == parent then loop links changed (rank + 1) more else update
+                Nothing -> update
+
+dominators :: Int -> IntMap LowBlock -> Either String (IntMap IntSet)
+dominators entry blocks =
+  let start = IM.singleton entry (IS.singleton entry)
+      extend tree facts i = case IM.lookup i tree of
+        Nothing -> panic "missing dominator"
+        Just (DomLink _ parent) ->
+          let ancestors = IS.insert i (IM.findWithDefault IS.empty parent facts)
+           in seq ancestors (IM.insert i ancestors facts)
+   in case IM.lookup entry blocks of
+        Just (LowBlock _ _ _ term) ->
+          if IM.size blocks == 1 && L.all (\(LowEdge j _) -> j == entry) (edges term)
+            then Right start
+            else do
+              (order, incoming) <- domOrder entry blocks
+              case order of
+                [] -> Left "no entry block"
+                _ : sorted ->
+                  let tree = domParents entry sorted incoming
+                   in Right (L.foldlStrict (extend tree) start sorted)
+        Nothing -> Left ("unknown block " ++ showInt entry)
+
+use :: Site -> LowType -> LowValue -> Either String ()
+use (Site _ (ControlGraph _ defs) block dom pos) t value = case value of
+  LReg r -> case defs r of
+    Nothing -> Left ("undefined register %" ++ showInt r)
+    Just (Definition owner k actual) -> do
+      check (sameType t actual) ("representation mismatch for %" ++ showInt r ++ " expected " ++ showInt (typeCode t) ++ " actual " ++ showInt (typeCode actual))
+      check
+        (if block == owner then k < pos else owner < 0 || IS.member owner dom)
+        ("definition does not dominate use of %" ++ showInt r)
+  LImm n ->
+    check
+      (L.not (sameType t LF64) && (L.not (sameType t LI1) || n == 0 || n == 1))
+      "invalid immediate"
+  LBits _ -> check (sameType t LF64) "floating bits used as integer"
+  LSymbol name -> check (sameType t LPtr && stringLength name > 0) "expected an address symbol"
+
+address :: Site -> LowValue -> Either String ()
+address s@(Site _ (ControlGraph _ defs) _ _ _) x = case x of
+  LReg r -> case defs r of
+    Just (Definition _ _ LGc) -> use s LGc x
+    _ -> use s LPtr x
+  _ -> use s LPtr x
+
+values :: Site -> [LowType] -> [LowValue] -> Either String ()
+values s types xs = case types of
+  [] -> case xs of
+    [] -> Right ()
+    _ -> Left "too many values"
+  t : rest -> case xs of
+    [] -> Left "too few values"
+    v : vs -> do
+      use s t v
+      values s rest vs
+
+sameTypes :: [LowType] -> [LowType] -> Bool
+sameTypes xs ys = case xs of
+  [] -> case ys of
+    [] -> True
+    _ -> False
+  a : more -> case ys of
+    [] -> False
+    b : rest -> sameType a b && sameTypes more rest
+
+invocation :: Site -> [LowType] -> LowValue -> [(LowType, LowValue)] -> Either String ()
+invocation s@(Site signature _ _ _ _) rets target args = do
+  use s LPtr target
+  L.mapM_ (\(t, v) -> use s t v) args
+  case target of
+    LSymbol name -> case signature name of
+      Nothing -> Left ("unknown call target " ++ name)
+      Just (Signature ts rs) ->
+        check (sameTypes ts (L.map L.fst args) && sameTypes rs rets) ("invalid call signature for " ++ name)
+    LReg _ -> Right ()
+    _ -> Left "invalid call target"
+
+integer :: LowType -> Bool
+integer ty = typeCode ty >= typeCode LI1 && typeCode ty <= typeCode LI64
+
+width :: LowType -> Int
+width ty = case ty of
+  LI1 -> 1
+  LI8 -> 8
+  LI16 -> 16
+  LI32 -> 32
+  _ -> 64
+
+conversion :: Site -> LowType -> LowUnary -> LowValue -> Either String ()
+conversion s t op x =
+  let as src ok = do
+        check ok "invalid unary operand types"
+        use s src x
+      extends src = as src (integer src && integer t && width src < width t)
+   in case op of
+        LSIToFP -> as LI64 (sameType t LF64)
+        LFSqrt -> as LF64 (sameType t LF64)
+        LZExt src -> extends src
+        LSExt src -> extends src
+        LTrunc src -> as src (integer src && integer t && width src > width t)
+        LBitcast src -> as src (width src == width t)
+        _ -> as t (integer t)
+
+floating :: LowBin -> Bool
+floating op = case op of
+  LFAdd -> True
+  LFSub -> True
+  LFMul -> True
+  LFDiv -> True
+  _ -> False
+
+instruction :: Site -> LowInst -> Either String ()
+instruction s op = case op of
+  LCopy _ t x -> use s t x
+  LBin _ LPtr bin x y -> do
+    case bin of
+      LAdd -> Right ()
+      LSub -> Right ()
+      _ -> Left "invalid address operation"
+    address s x
+    use s LI64 y
+  LBin _ t bin x y -> do
+    check (if floating bin then sameType t LF64 else integer t) "invalid arithmetic type"
+    use s t x
+    use s t y
+  LCmp _ t cmp x y -> do
+    let ok = case cmp of
+          LFOEq -> sameType t LF64
+          LFOLt -> sameType t LF64
+          LEq -> L.not (sameType t LF64)
+          LNe -> L.not (sameType t LF64)
+          _ -> integer t || sameType t LPtr
+    check ok "invalid comparison type"
+    use s t x
+    use s t y
+  LSelect _ t test x y -> do
+    use s LI1 test
+    use s t x
+    use s t y
+  LUnary _ t un x -> conversion s t un x
+  LOverflow _ _ bin x y -> do
+    case bin of
+      LAdd -> Right ()
+      LSub -> Right ()
+      LMul -> Right ()
+      _ -> Left "invalid overflow operation"
+    use s LI64 x
+    use s LI64 y
+  LLoad _ _ base _ -> address s base
+  LStore t x base _ -> do
+    use s t x
+    address s base
+  LAlloca _ bytes align ->
+    check (bytes > 0 && align > 0 && andInt align (align - 1) == 0) "invalid stack allocation"
+  LCall rets target args -> invocation s (L.map L.snd rets) target args
+
+terminator :: Site -> [LowType] -> LowTerm -> Either String ()
+terminator s@(Site _ (ControlGraph blocks _) _ _ _) rets term = do
+  let edge (LowEdge target args) = case IM.lookup target blocks of
+        Nothing -> Left "unknown branch target"
+        Just (LowBlock _ params _ _) -> values s (L.map L.snd params) args
+  case term of
+    LJump e -> edge e
+    LTryBump bytes mask y n -> do
+      edge (LowEdge n [])
+      case IM.lookup y blocks of
+        Just success -> check (validBumpInit bytes mask success) "invalid nursery allocation or initializer"
+        Nothing -> Left "unknown nursery success target"
+    LBranch cond y n -> do
+      use s LI1 cond
+      edge y
+      edge n
+    LSwitch t v arms fallback -> do
+      check (integer t) "non-integer switch"
+      use s t v
+      let key (k, _) = if width t == 64 then k else andInt k (shiftLInt 1 (width t) - 1)
+      check (IS.size (IS.fromList (L.map key arms)) == L.length arms) "duplicate switch case"
+      L.mapM_ (\(_, e) -> edge e) arms
+      edge fallback
+    LRet xs -> values s rets xs
+    LTail target args -> invocation s rets target args
+    LTrap -> Right ()
+
+verifyBlock :: (String -> Maybe Signature) -> ControlGraph -> IntMap IntSet -> [LowType] -> LowBlock -> Either String ()
+verifyBlock signature graph doms results (LowBlock i _ code term) =
+  case IM.lookup i doms of
+    Nothing -> Left "unreachable block"
+    Just dom ->
+      let go position rest =
+            let s = Site signature graph i dom position
+             in case rest of
+                  [] -> terminator s results term
+                  op : ops -> do
+                    instruction s op
+                    go (position + 1) ops
+       in case go 1 code of
+            Left err -> Left ("block " ++ showInt i ++ ": " ++ err)
+            Right () -> Right ()
+
+verifyLow :: (String -> Maybe Signature) -> LowFunction -> Either String ()
+verifyLow signature (LowFunction name _ args rets blocks) =
+  let verify = case blocks of
+        [] -> Left "no entry block"
+        LowBlock i params _ _ : _ -> do
+          check (L.length params == 0) "entry block has parameters"
+          check (stringLength name > 0) "empty function symbol"
+          graph <- indexGraph args blocks
+          case graph of
+            ControlGraph table _ -> do
+              doms <- dominators i table
+              L.mapM_ (verifyBlock signature graph doms rets) blocks
+   in case verify of
+        Left msg -> Left (name ++ ": " ++ msg)
+        Right () -> Right ()

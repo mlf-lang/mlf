@@ -87,6 +87,7 @@ MlfValue *mlf_application(MlfValue *function, MlfValue *argument);
 MlfValue *mlf_hole(void);
 void mlf_fill(MlfValue *hole, MlfValue *value);
 MlfValue *mlf_integer(const char *decimal);
+MlfValue *mlf_box_int64(int64_t n);
 MlfValue *mlf_double(double value);
 double mlf_int_to_double(MlfValue *value);
 uint8_t mlf_byte(MlfValue *value);

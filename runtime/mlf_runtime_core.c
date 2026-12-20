@@ -1003,9 +1003,15 @@ static void nursery_init(void) {
         return;
     }
 
-    /* Logical Bartlett pin block size (decoupled from OS hardware page size):
-     * 2 KB (default, max_obj=1024B), 1 KB (max_obj=512B), or 4 KB (max_obj=1024B). */
+    /* Logical Bartlett pin blocks are independent of the OS page size.
+     * On Apple arm64, use four 4 KiB blocks per 16 KiB page to halve
+     * refills and metadata without changing the 1024-byte object limit.
+     * The 1 KiB override still uses a 512-byte object limit. */
+#if defined(__APPLE__) && defined(__aarch64__)
+    size_t block_kb = 4u;
+#else
     size_t block_kb = 2u;
+#endif
     const char *bkb_env = getenv("MLF_NURSERY_BLOCK_KB");
     if (bkb_env && bkb_env[0]) {
         long parsed = strtol(bkb_env, NULL, 10);
@@ -2958,10 +2964,14 @@ static MlfObj *value(Tag tag) {
     return result;
 }
 
-MLF_ALIGNAS(16) static MlfEnv static_empty_env = { ((size_t)ENV_STANDALONE_TAG << 32) };
+/* Used by the empty argument field of immutable generated primitives. */
+_Static_assert(PRIMITIVE == 10 && sizeof(Primitive) == 4 &&
+               offsetof(MlfObj, as.primitive.identity) == 8 &&
+               offsetof(MlfObj, as.primitive.arguments) == 16, "primitive constant ABI");
+MLF_ALIGNAS(16) MlfEnv mlf_static_empty_env = { ((size_t)ENV_STANDALONE_TAG << 32) };
 
 MlfEnv *mlf_env_new(uint64_t count) {
-    if (!count) return &static_empty_env;
+    if (!count) return &mlf_static_empty_env;
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
     if (count > UINT32_MAX || count > (SIZE_MAX - sizeof(MlfEnv)) / sizeof(MlfValue *))
         fail("environment too large");
@@ -3087,6 +3097,8 @@ static MlfValue *fixed_integer(int64_t n) {
     result->as.fixed_integer = n;
     return mlf_tag_whnf(result);
 }
+
+MlfValue *mlf_box_int64(int64_t n) { return fixed_integer(n); }
 
 MlfValue *mlf_integer(const char *decimal) {
     int negative = *decimal == '-';
@@ -3362,13 +3374,13 @@ static void init_static_primitives(void) {
     for (int i = 0; i < PRIMITIVE_COUNT; ++i) {
         static_primitives[i].tag = PRIMITIVE;
         static_primitives[i].as.primitive.identity = (Primitive)i;
-        static_primitives[i].as.primitive.arguments = &static_empty_env;
+        static_primitives[i].as.primitive.arguments = &mlf_static_empty_env;
     }
     static_primitives_initialized = 1;
 }
 
 static void gc_verify_static_alignment(void) {
-    if (((uintptr_t)&static_empty_env & 15u) != 0u ||
+    if (((uintptr_t)&mlf_static_empty_env & 15u) != 0u ||
         ((uintptr_t)&mlf_static_empty_string & 15u) != 0u) {
         fprintf(stderr, "Runtime: FATAL static singleton alignment violation\n");
         abort();
@@ -4967,8 +4979,24 @@ static MlfValue *apply_constructor_many(MlfObj *function, MlfValue *const *args,
     return built;
 }
 
-MlfValue *mlf_apply1(MlfValue *function, MlfValue *a0) {
+/* Keep argument saves for forcing a deferred function off the ordinary
+ * closure call path. Callbacks may themselves return deferred values. */
+static MLF_NOINLINE MlfValue *apply_single_slow(MlfValue *function, MlfValue *a0) {
     return force_fast(apply(function, a0));
+}
+
+static inline MlfValue *force_call_result(MlfValue *result) {
+    if (MLF_LIKELY(is_whnf_fast(result))) return result;
+    return mlf_force(result);
+}
+
+MlfValue *mlf_apply1(MlfValue *function, MlfValue *a0) {
+    if (MLF_LIKELY(((uintptr_t)function & 15u) == 8u)) {
+        MlfObj *fn = mlf_untag(function);
+        if (MLF_LIKELY(fn->tag == CLOSURE))
+            return force_call_result(fn->as.closure.code(closure_env_arg(fn), a0));
+    }
+    return apply_single_slow(function, a0);
 }
 
 /* Keep the argument vector off the hot binary call path. */
@@ -4978,14 +5006,13 @@ static MLF_NOINLINE MlfValue *apply_pair_slow(MlfObj *fn, MlfValue *a0, MlfValue
     return apply_constructor_many(fn, args, 2);
 }
 
-MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
-    MlfValue *current = force_fast(function);
+static inline MlfValue *apply_pair_ready(MlfValue *current, MlfValue *a0, MlfValue *a1) {
     if (!is_immediate(current)) {
         MlfObj *fn = mlf_untag(current);
-        if (fn->tag == CLOSURE_MULTI) {
+        if (MLF_LIKELY(fn->tag == CLOSURE_MULTI)) {
             const MlfMultiDesc *desc = fn->as.closure_multi.desc;
-            if (desc->arity == 2)
-                return force_fast(desc->enter.enter2(fn->as.closure_multi.env, a0, a1));
+            if (MLF_LIKELY(desc->arity == 2))
+                return force_call_result(desc->enter.enter2(fn->as.closure_multi.env, a0, a1));
             current = fn->as.closure_multi.code(fn->as.closure_multi.env, a0);
             return mlf_apply1(current, a1);
         }
@@ -5004,6 +5031,16 @@ MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
     }
     current = apply_forced(current, a0);
     return mlf_apply1(current, a1);
+}
+
+static MLF_NOINLINE MlfValue *apply_pair_deferred(MlfValue *function, MlfValue *a0, MlfValue *a1) {
+    return apply_pair_ready(force_fast(function), a0, a1);
+}
+
+MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
+    if (MLF_LIKELY(((uintptr_t)function & 15u) == 8u))
+        return apply_pair_ready(function, a0, a1);
+    return apply_pair_deferred(function, a0, a1);
 }
 
 MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2) {

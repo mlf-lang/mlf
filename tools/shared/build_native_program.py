@@ -13,6 +13,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', required=True, type=Path)
     parser.add_argument('--source', required=True, type=Path)
+    parser.add_argument('--backend', choices=('llvm', 'mlf-ncg'), help='select the user program code generator')
     parser.add_argument('-i', '--include', action='append', default=[], type=Path)
     parser.add_argument('--no-prelude', action='store_true')
     parser.add_argument('-o', '--output', required=True, type=Path)
@@ -24,6 +25,8 @@ def main():
         command.append('--no-prelude')
     for include in args.include:
         command.extend(['-i', include.resolve(strict=True)])
+    if args.backend:
+        command.extend(['build', '--backend=' + args.backend])
     command.extend([args.source.resolve(strict=True), '-o', args.output.absolute()])
     if args.build_dir:
         command.extend(['--build-dir', args.build_dir.absolute()])

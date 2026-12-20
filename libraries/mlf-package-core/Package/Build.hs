@@ -13,6 +13,7 @@ module Package.Build where
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.Bitstream as Bytes
 import qualified Bootstrap.CrateArtifact as Artifact
+import qualified Bootstrap.CrateCodegen as Codegen
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as Map
@@ -894,9 +895,60 @@ verifyPgo profile =
         "native PGO profile changed during build/test"
     else ioReturn ()
 
+-- A backend override names the identity in the crate specification, not a
+-- scheduler job or a transient cache path. Keep it local to the producer.
+supportedBackend value = S.elem eqString value ["llvm", Codegen.objectBackend]
+
+chooseBackend options value = do
+  O.require (supportedBackend value) ("unknown backend: " ++ value)
+  O.require (S.not (J.has "backend" options)) "duplicate --backend"
+  ioReturn (J.set "backend" (J.str value) options)
+
+overrideBackend options argument = case O.split 61 argument of
+  [identity, value] -> do
+    let current = J.getObject "backend-crates" options
+    O.require (S.not (eqString identity "") && supportedBackend value) "expected --backend-crate CRATE=llvm|mlf-ncg"
+    O.require (S.not (J.has identity current)) ("duplicate backend override: " ++ identity)
+    ioReturn (J.set "backend-crates" (J.set identity (J.str value) current) options)
+  _ -> O.fatal "expected --backend-crate CRATE=llvm|mlf-ncg"
+
+explicitBackend options = J.has "backend" options || J.has "backend-crates" options
+
+directBackend options =
+  J.equal (J.get "backend" options) (J.str Codegen.objectBackend)
+    || S.any (\(_, value) -> J.equal value (J.str Codegen.objectBackend)) (J.items (J.getObject "backend-crates" options))
+
+crateBackend b identity =
+  let options = config b
+   in J.getText identity (J.getText "backend" "llvm" options) (J.getObject "backend-crates" options)
+
+directCrate b identity = eqString (crateBackend b identity) Codegen.objectBackend
+
+validateBackend options = do
+  let valid = case J.getObject "backend-crates" options of
+        J.Object entries ->
+          S.all
+            (\(name, value) -> S.not (eqString name "") && (case value of J.String text -> supportedBackend text; _ -> False))
+            entries
+        _ -> False
+  O.require (valid && supportedBackend (J.getText "backend" "llvm" options)) "invalid code generation backend"
+  O.require (S.not (explicitBackend options && J.has "ncg" options)) "--backend and --backend-crate conflict with --ncg"
+  O.require
+    (S.not (directBackend options && S.any (\key -> J.has key options) ["pgo-use", "pgo-target", "pgo-generate"]))
+    "mlf-ncg does not support LLVM PGO"
+
+backendIdentity options identity =
+  if explicitBackend options
+    then
+      let selected = J.set "backend" (J.getOr "backend" (J.str "llvm") options) identity
+       in if J.has "backend-crates" options then J.set "backend-crates" (J.get "backend-crates" options) selected else selected
+    else identity
+
 create :: M.PackageGraph -> J.Json -> String -> IO Builder
 create g options buildDirectory =
   do
+    validateBackend options
+    let direct = directBackend options
     profile <- pgoConfiguration g options
     let requestedCache = J.getText "cache-dir" (buildDirectory ++ "/cache") options
     O.mkdir requestedCache
@@ -919,6 +971,12 @@ create g options buildDirectory =
     managerHash <- fileDigest manager
     system <- raw buildDirectory ["/usr/bin/uname", "-s"]
     machine <- raw buildDirectory ["/usr/bin/uname", "-m"]
+    if direct
+      then do
+        O.require (eqString (O.trim system) "Darwin" && eqString (O.trim machine) "arm64") "mlf-ncg requires Darwin arm64"
+        O.require (supports Codegen.objectCodegen && nativeCrates && fusedCodegen) "compiler lacks direct Darwin arm64 object support"
+        O.require (S.null (J.items profile)) "mlf-ncg does not support LLVM PGO"
+      else ioReturn ()
     version <- raw buildDirectory [J.getText "path" "" cc, "--version"]
     windows <- O.isWindows
     helper <-
@@ -961,7 +1019,17 @@ create g options buildDirectory =
         )
         (O.words "SDKROOT MACOSX_DEPLOYMENT_TARGET CPATH C_INCLUDE_PATH LIBRARY_PATH")
     snapshot <- M.snapshot g
-    let baseIdentity =
+    -- NCG is an explicit alternative for MLF IR only. The C runtime, layout
+    -- probe and final link still use the configured Clang driver.
+    ncg <-
+      if J.has "ncg" options
+        then do
+          O.require (eqString (O.trim system) "Darwin" && eqString (O.trim machine) "arm64") "--ncg requires Darwin arm64"
+          O.require (S.null (J.items profile)) "--ncg does not support LLVM PGO"
+          tool (J.getText "ncg" "" options)
+        else ioReturn J.empty
+    let baseIdentity = if J.has "ncg" options then J.set "ncg" ncg defaultIdentity else backendIdentity options defaultIdentity
+        defaultIdentity =
           info
             [("compiler", comp), ("clang", cc), ("pkg-config", pkg), ("manager", obj2 "path" (J.str manager) "sha256" (J.str managerHash)), ("system", J.str (O.trim system)), ("machine", J.str (O.trim machine)), ("native_environment", J.Object env), ("runtime", runtimeHashes), ("runtime-path", J.str runtime), ("gmp", gmp)]
     let irFlags =
@@ -1023,23 +1091,20 @@ create g options buildDirectory =
             buildDirectory
             identity
             snapshot
+    let emptyC = buildDirectory ++ "/native-target.c"
+        output = buildDirectory ++ (if direct then "/native-target.txt" else "/native-target.ll")
+        probeFlags = S.filter (\flag -> S.not (eqString flag "-c")) (llvmObjectFlags baseBuilder J.empty)
+        probeCommand =
+          J.getText "path" "" cc : S.append probeFlags ["-S", "-emit-llvm", "-x", "c", emptyC, "-o", "-"]
     nativeTarget <-
       if S.not nativeCrates
         then ioReturn (Left "compiler lacks native crate support")
         else do
-          let emptyC = buildDirectory ++ "/native-target.c"; output = buildDirectory ++ "/native-target.ll"
           writeFile emptyC ""
-          let probeFlags = S.filter (\flag -> S.not (eqString flag "-c")) (llvmObjectFlags baseBuilder J.empty)
           code <-
             O.exec
               ""
-              ( S.append
-                  [J.getText "path" "" cc]
-                  ( S.append
-                      probeFlags
-                      ["-S", "-emit-llvm", "-x", "c", emptyC, "-o", "-"]
-                  )
-              )
+              probeCommand
               ""
               output
               (buildDirectory ++ "/native-target.err")
@@ -1048,7 +1113,17 @@ create g options buildDirectory =
             then ioReturn (Left "Clang did not supply a native target layout")
             else do
               probe <- readFile output
-              ioReturn (Native.targetConfig identity (llvmObjectFlags baseBuilder J.empty) J.empty probe)
+              ioReturn (Native.targetConfig identity (irCompilerFlags baseBuilder J.empty) J.empty probe)
+    if J.has "ncg" options || direct
+      then case nativeTarget of
+        Left message -> O.fatal message
+        Right target ->
+          O.require
+            ( O.starts "arm64-apple-macos" (J.getText "target_triple" "" target)
+                && (S.not direct || O.starts "e-" (J.getText "data_layout" "" target))
+            )
+            (if direct then "mlf-ncg requires the macOS arm64 target" else "--ncg requires the macOS arm64 target")
+      else ioReturn ()
     let toolchain = case nativeTarget of
           Left reason -> J.set "native-crate-unavailable" (J.str reason) identity
           Right target -> J.set "native-crate-target" target identity
@@ -1064,6 +1139,16 @@ create g options buildDirectory =
               [("format", J.num 1), ("complete", J.Boolean False), ("implementation", J.str "MLF"), ("packages", snapshot), ("toolchain", toolchain), ("commands", J.Array []), ("builds", J.Array []), ("tests", J.Array [])]
           )
       )
+    if direct
+      then do
+        cwd <- canonicalPath "."
+        record
+          b
+          "probes"
+          ( info
+              [("argv", J.stringArray probeCommand), ("cwd", J.str cwd), ("exit_code", J.num 0), ("stdout", J.str output), ("stderr", J.str (buildDirectory ++ "/native-target.err"))]
+          )
+      else ioReturn ()
     ioReturn b
 
 -- Workers inherit the coordinator's resolved graph and input snapshot. Each
@@ -1103,7 +1188,7 @@ isolateWithCache b path =
 
 reportKeys :: [String]
 reportKeys =
-  O.words "commands builds crates releases codegen native_inputs runtime_header_bindings dependency_modes tests pending-publications"
+  O.words "commands builds crates releases codegen object_producers native_inputs runtime_header_bindings dependency_modes tests pending-publications"
 
 mergeReport :: Builder -> J.Json -> IO ()
 mergeReport b saved =
@@ -1380,7 +1465,11 @@ cachedWhileLocked ::
 cachedWhileLocked b kind inputs validate action key destination =
   do
     ownValid <- cachedCacheValid b destination key
-    reusable <- if ownValid then validate destination else ioReturn False
+    matched <-
+      if ownValid && directInputs inputs
+        then validDirectStamp b inputs destination
+        else ioReturn ownValid
+    reusable <- if matched then validate destination else ioReturn False
     if reusable
       then ioReturn ()
       else do
@@ -1410,6 +1499,16 @@ cachedWhileLocked b kind inputs validate action key destination =
               info
                 [("key", J.str key), ("inputs", inputs), ("files", J.Object hashes)]
         J.write (work ++ "/artifact.json") stampDoc
+        if directInputs inputs
+          then do
+            confirmed <- validDirectStamp b inputs work
+            if confirmed
+              then ioReturn ()
+              else do
+                evictCachePrefix b work
+                O.remove work
+                O.fatal "direct producer report does not match the emitted object"
+          else ioReturn ()
         O.remove destination
         O.move work destination
         evictCachePrefix b work
@@ -1879,9 +1978,133 @@ compilePackageTarget b p kind codegenIdentity entry modules dependencies noPrelu
 
 compileCrateResultUsing = compileCrateResultWithLibrary Nothing
 
+-- Checked metadata remains portable between backends. An object producer
+-- additionally binds code generation, ABI, runtime and the target probe.
+objectFormat =
+  info
+    [ ("backend", J.str Codegen.objectBackend),
+      ("codegen_id", J.str Codegen.objectCodegen),
+      ("target", J.str Codegen.objectTarget),
+      ("cpu", J.str Codegen.objectCPU),
+      ("layout", J.str Codegen.objectLayout)
+    ]
+
+objectInputs b direct inputs =
+  if direct
+    then J.set "codegen" objectFormat (J.set "object-target" (J.get "native-crate-target" (tools b)) inputs)
+    else inputs
+
+libraryInputs b inputs =
+  if directCrate b (J.getText "crate_id" "" inputs) then J.set "codegen" objectFormat inputs else inputs
+
+directInputs inputs = J.equal (J.get "codegen" inputs) objectFormat
+
+-- The ordinary cache check authenticates every listed file. In addition,
+-- bind direct inputs to the scheduled producer and require the actual
+-- machine code digest recorded by the compiler. A missing output in an
+-- otherwise consistent stamp is a miss, including after interrupted writes.
+validDirectStamp b inputs dir = do
+  stamp <- cachedReadJson b (dir ++ "/artifact.json")
+  let files = J.get "files" stamp
+      library = J.has "crate_id" inputs
+      name = if library then "unit.o" else "program.o"
+      digest = J.get name files
+      correct =
+        J.equal inputs (J.get "inputs" stamp)
+          && validDigest digest
+          && S.not (S.any (\key -> J.has key files) ["retained.ll", "library.ll", "program.ll"])
+  if library || S.not correct
+    then ioReturn correct
+    else do
+      let report =
+            if J.has "emission" inputs
+              then if J.has "native-plan" inputs then "retained-native-report.json" else "retained-codegen-query.json"
+              else "codegen-query.json"
+      query <- cachedReadJsonMaybe b (dir ++ "/" ++ report)
+      ioReturn (J.has report files && S.maybe False (\value -> J.equal digest (J.get "object_sha256" value)) query)
+
+-- stdout is diagnostic-only for objects. Failure is fatal before the cache
+-- stamp, including a compiler which silently emitted text for an object job.
+emitUnit b work direct library output arguments =
+  if direct
+    then do
+      context <-
+        if library
+          then ioReturn []
+          else do
+            digest <- fingerprint b (objectInputs b True J.empty)
+            ioReturn ["--object-context", digest]
+      let stage = if library then "library-object" else "object"
+      runCompilerCommand
+        b
+        work
+        (S.append ["build", "--emit", stage, "--object", output] (S.append context arguments))
+        ""
+      bytes <- Storage.readRaw output
+      case bytes of
+        Left message -> O.fatal message
+        Right value -> do
+          checked <- Codegen.checkObject value
+          case checked of { Left message -> O.fatal message; Right () -> ioReturn () }
+    else
+      runCompilerCommand b work (S.append ["build", "--emit", if library then "library-llvm" else "llvm"] arguments) output
+
+libraryFile :: Bool -> String
+libraryFile direct = if direct then "/unit.o" else "/library.ll"
+
+retainedFile :: Bool -> String
+retainedFile direct = if direct then "program.o" else "retained.ll"
+
+programFile :: Bool -> String
+programFile direct = if direct then "/program.o" else "/program.ll"
+
+emission :: Bool -> Bool -> String
+emission direct native =
+  if direct
+    then if native then "retained-native-object-v1" else "retained-object-v1"
+    else if native then "retained-native-root-v1" else "retained-root-v1"
+
+objectEvidence b result owner library emitted contract extra = do
+  let direct = directCrate b owner
+  let dir = artifactPath result
+      basename = if library then "unit.o" else "program.o"
+      digest = J.get basename (J.get "files" result)
+      object = obj2 "path" (J.str (dir ++ "/" ++ basename)) "sha256" digest
+      symbols slots workers =
+        obj2 slots (J.getOr slots (J.Array []) contract) workers (J.getOr workers (J.Array []) contract)
+  O.require (validDigest digest) "direct object absent from validated cache stamp"
+  exports <- fingerprint b (symbols "exports" "direct_workers")
+  imports <- fingerprint b (symbols "imports" "direct_imports")
+  constructors <- fingerprint b (J.getOr "constructor_tags" (J.Array []) contract)
+  let target = J.get "native-crate-target" (tools b)
+      backend = if direct then Codegen.objectBackend else "llvm"
+      stage = if direct then "object" else "llvm"
+      proof =
+        info
+          ( S.append
+              [ ("backend", J.str backend),
+                ("crate_id", J.str owner),
+                ("kind", J.str (if library then "library-" ++ stage else stage)),
+                ("producer", J.get "compiler" (tools b)),
+                ("codegen", if direct then objectFormat else info [("backend", J.str backend), ("compiler", J.get "clang" (tools b))]),
+                ("runtime_abi", J.get "runtime_abi" target),
+                ("export_abi", J.get "export_abi" target),
+                ("data_layout", J.get "data_layout" target),
+                ("constructor_tags_sha256", J.str constructors),
+                ("key", J.get "key" result),
+                ("object", object),
+                ("exports_sha256", J.str exports),
+                ("imports_sha256", J.str imports),
+                ("cached", J.get "cached" result)
+              ]
+              (J.items extra)
+          )
+  ioReturn (if eqString emitted "" || S.not direct then proof else J.set "emitted_path" (J.str emitted) proof)
+
 compileCrateResultWithLibrary retained codegenIdentity b p kind entry modules dependencies noPrelude =
   do
     let identity = M.crateIdentity p kind
+        direct = directCrate b identity
     let ordered = S.sortBy (\a b -> compareString (M.moduleName a) (M.moduleName b)) modules
     sources <-
       S.mapM
@@ -1915,13 +2138,10 @@ compileCrateResultWithLibrary retained codegenIdentity b p kind entry modules de
     let inputs = case codegenIdentity of
           Nothing -> checkedInputs
           Just (_, rows) ->
-            if S.null rows
-              then J.set "emission" (J.str "retained-root-v1") checkedInputs
-              else
-                J.set
-                  "native-plan"
-                  (J.Array (S.map nativeChoiceKey rows))
-                  (J.set "emission" (J.str "retained-native-root-v1") checkedInputs)
+            let generated = objectInputs b direct (J.set "emission" (J.str (emission direct (S.not (S.null rows)))) checkedInputs)
+             in if S.null rows
+                  then generated
+                  else J.set "native-plan" (J.Array (S.map nativeChoiceKey rows)) generated
     let queries =
           ( cacheDirectory b
               ++ ( "/.queries/"
@@ -1977,26 +2197,28 @@ compileCrateResultWithLibrary retained codegenIdentity b p kind entry modules de
                       symbol <- nativeSymbol b identity
                       (providers, unfoldingTables) <- nativeProvidersForMetadata b (S.map (\path -> path ++ "/unit.mlfci") dependencies)
                       options <- libraryRequestOptions scratch symbol J.empty providers unfoldingTables
-                      runCompilerCommand
+                      emitUnit
                         b
                         work
+                        direct
+                        True
+                        (scratch ++ libraryFile direct)
                         ( S.concat
-                            [ ["build", "--emit", "library-llvm", work ++ "/crate.spec", "-o", work ++ "/unit"],
+                            [ [work ++ "/crate.spec", "-o", work ++ "/unit"],
                               options,
                               ["--closure-report", scratch ++ "/closure.json"]
                             ]
                         )
-                        (scratch ++ "/library.ll")
-                Just (identity, []) -> do
-                  codegen <- codegenDirectory b identity
+                Just (codeIdentity, []) -> do
+                  codegen <- codegenDirectory b codeIdentity
                   O.mkdir codegen
-                  runCompilerCommand
+                  emitUnit
                     b
                     work
-                    [ "build",
-                      "--emit",
-                      "llvm",
-                      work ++ "/crate.spec",
+                    direct
+                    False
+                    (work ++ "/" ++ retainedFile direct)
+                    [ work ++ "/crate.spec",
                       "-o",
                       work ++ "/unit",
                       "--codegen-cache",
@@ -2004,26 +2226,18 @@ compileCrateResultWithLibrary retained codegenIdentity b p kind entry modules de
                       "--query-report",
                       work ++ "/retained-codegen-query.json"
                     ]
-                    (work ++ "/retained.ll")
                   present <- fileExists (work ++ "/retained-codegen-query.json")
-                  O.require present "compiler did not report retained-root LLVM emission"
+                  O.require present (if direct then "compiler did not report retained-root object emission" else "compiler did not report retained-root LLVM emission")
                 Just (_, rows) -> do
                   let report = work ++ "/retained-native-report.json"
                   nativeArgs <- nativeArguments b work rows report
-                  runCompilerCommand
+                  emitUnit
                     b
                     work
-                    ( S.append
-                        [ "build",
-                          "--emit",
-                          "llvm",
-                          work ++ "/crate.spec",
-                          "-o",
-                          work ++ "/unit"
-                        ]
-                        nativeArgs
-                    )
-                    (work ++ "/retained.ll")
+                    direct
+                    False
+                    (work ++ "/" ++ retainedFile direct)
+                    (S.append [work ++ "/crate.spec", "-o", work ++ "/unit"] nativeArgs)
                   present <- fileExists report
                   O.require present "compiler did not report native-root dependency selections"
               S.mapM_
@@ -2541,7 +2755,7 @@ nativeLibraryInputs b metadata = do
       (cachedDigestFile b)
       (J.get "native-crate-target" (tools b))
       metadata
-  case result of { Left message -> O.fatal message; Right inputs -> ioReturn inputs }
+  case result of { Left message -> O.fatal message; Right inputs -> ioReturn (libraryInputs b inputs) }
 
 primeNativeLibrary b metadata = ensureNativeLibrary b metadata False
 
@@ -2571,7 +2785,7 @@ ensureNativeLibraryUsing retained b metadata cached = do
   -- missing native provider on demand; an existing damaged provider still
   -- goes through ordinary checked-IR fallback during artifact admission.
   existing <-
-    if cached
+    if cached && S.not (directBackend (config b))
       then do
         key <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" inputs)
         directoryExists (cacheDirectory b ++ "/" ++ key)
@@ -2579,7 +2793,7 @@ ensureNativeLibraryUsing retained b metadata cached = do
   if existing
     then ioReturn ()
     else
-      buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest unfoldingTables unfoldingsDigest
+      buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest unfoldingTables
 
 directProvidersFromChoices :: [J.Json] -> J.Json
 directProvidersFromChoices rows =
@@ -2661,19 +2875,28 @@ nativeProvidersForMetadata b paths =
       ioReturn (directProvidersFromChoices rows, unfoldingTablesFromChoices rows)
 
 directProvidersDigest :: J.Json -> IO J.Json
-directProvidersDigest providers = case providers of
+directProvidersDigest = requestPinsDigest
+
+requestPinsDigest :: J.Json -> IO J.Json
+requestPinsDigest providers = case providers of
   J.Null -> ioReturn J.Null
   _ -> do
     digest <- ioBind (byteArrayFromString (J.render providers)) byteArrayDigest
     ioReturn (J.str digest)
 
+-- A provider can move between LLVM and direct object cache entries with
+-- byte-identical checked unfoldings. Its storage path is needed to admit
+-- that exact file, but does not affect code generated for the consumer.
+-- Keep the owner, interface, table digest and any other pin fields.
 unfoldingTablesDigest :: J.Json -> IO J.Json
 unfoldingTablesDigest tables = case tables of
-  J.Null -> ioReturn J.Null
   J.Object [] -> ioReturn J.Null
-  _ -> do
-    digest <- ioBind (byteArrayFromString (J.render tables)) byteArrayDigest
-    ioReturn (J.str digest)
+  J.Object entries ->
+    let content (owner, pin) = case pin of
+          J.Object fields -> (owner, J.Object (S.filter (\field -> S.not (eqString (S.fst field) "path")) fields))
+          _ -> (owner, pin)
+     in requestPinsDigest (J.Object (S.map content entries))
+  _ -> requestPinsDigest tables
 
 libraryRequestOptions work identity closure providers unfoldingTables =
   let base =
@@ -2693,9 +2916,10 @@ libraryRequestOptions work identity closure providers unfoldingTables =
 
 -- This proof lives in a fresh worker-private directory. Rebind only the
 -- root's two staging paths; every dependency path and digest stays exact.
-retainedLibraryMatches scratch metadata inputs providersDigest unfoldingsDigest = do
+retainedLibraryMatches scratch metadata inputs providersDigest unfoldingTables = do
+  unfoldingsDigest <- requestPinsDigest unfoldingTables
   report <- readProofJson (scratch ++ "/closure.json")
-  ir <- fileExists (scratch ++ "/library.ll")
+  product <- fileExists (scratch ++ libraryFile (directInputs inputs))
   contract <- fileExists (scratch ++ "/contract.json")
   case report of
     Just saved@(J.Object _) ->
@@ -2711,7 +2935,7 @@ retainedLibraryMatches scratch metadata inputs providersDigest unfoldingsDigest 
                   (J.items (J.get "checked_closure" inputs))
               )
        in ioReturn
-            ( ir
+            ( product
                 && contract
                 && Host.absolutePath root
                 && J.equal expected (J.get "checked_closure" saved)
@@ -2738,59 +2962,73 @@ buildNativeLibraryUsing retained b metadata inputs = do
     providers
     providersDigest
     unfoldingTables
-    unfoldingsDigest
 
-buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest unfoldingTables unfoldingsDigest = do
-  identity <- nativeSymbol b (J.getText "crate_id" "" inputs)
+buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest unfoldingTables = do
+  let owner = J.getText "crate_id" "" inputs
+      direct = directInputs inputs
+      source = libraryFile direct
+  identity <- nativeSymbol b owner
+  emitted <- stToIO (newSTArray 1 "")
   let validate path = do
         checked <- Native.admitWith (cachedDigestFile b) (cachedReadJsonEither b) path inputs identity
-        ioReturn (S.either (\_ -> False) (\_ -> True) checked)
-  ignored <-
+        ioReturn (S.either (\_ -> False) (\row -> S.not direct || eligibleNative row) checked)
+  result <-
     cachedCheckedResult
       b
       nativeLibraryKind
       inputs
       validate
       ( \work -> do
-          let ir = work ++ "/library.ll"
+          let product = work ++ source
               contract = work ++ "/contract.json"
               unfoldings = work ++ "/unfoldings.mlfu"
           let fromFile = do
                 options <- libraryRequestOptions work identity (J.get "checked_closure" inputs) providers unfoldingTables
-                runCompilerCommand b work (S.append ["build", "--emit", "library-llvm", metadata] options) ir
+                emitUnit b work direct True product (metadata : options)
+                stToIO (writeSTArray emitted 0 product)
           case retained of
             Nothing -> fromFile
             Just scratch -> do
-              same <- retainedLibraryMatches scratch metadata inputs providersDigest unfoldingsDigest
+              same <- retainedLibraryMatches scratch metadata inputs providersDigest unfoldingTables
               if same
                 then do
-                  O.move (scratch ++ "/library.ll") ir
+                  O.move (scratch ++ source) product
+                  stToIO (writeSTArray emitted 0 (scratch ++ source))
                   O.move (scratch ++ "/contract.json") contract
                   hasUnfoldings <- fileExists (scratch ++ "/unfoldings.mlfu")
                   if hasUnfoldings then O.move (scratch ++ "/unfoldings.mlfu") unfoldings else ioReturn ()
                 else fromFile
           status <- J.read contract
-          if eqString (J.getText "status" "" status) "eligible"
-            then do
-              compiled <-
-                capture
-                  b
-                  work
-                  ( S.append
-                      (clang b : llvmObjectFlags b J.empty)
-                      [ir, "-o", work ++ "/unit.o"]
-                  )
-                  ""
-                  ""
-              ioReturn ()
+          if eligibleNative status
+            then
+              if direct
+                then ioReturn ()
+                else do
+                  _ <-
+                    capture
+                      b
+                      work
+                      (S.append (irCompiler b : irCompilerFlags b J.empty) [product, "-o", work ++ "/unit.o"])
+                      ""
+                      ""
+                  ioReturn ()
             else
               O.require
-                (eqString (J.getText "status" "" status) "unsupported")
+                (S.not direct && eqString (J.getText "status" "" status) "unsupported")
                 "invalid native crate producer status"
           published <- Native.publish work inputs identity
           case published of { Left message -> O.fatal message; Right _ -> ioReturn () }
       )
-  ioReturn ()
+  if directBackend (config b) && J.has "unit.o" (J.get "files" result)
+    then do
+      contract <- cachedReadJson b (artifactPath result ++ "/contract.json")
+      generated <- stToIO (readSTArray emitted 0)
+      let original = case retained of
+            Just scratch -> if eqString generated "" then scratch ++ source else generated
+            Nothing -> generated
+      proof <- objectEvidence b result owner True original contract (info [("metadata", J.str metadata)])
+      record b "codegen" proof
+    else ioReturn ()
 
 missingNative crate reason =
   info
@@ -3038,7 +3276,7 @@ nativeChoices b profile paths = do
                              in do
                                   digest <- selectionProvidersDigest depChoices
                                   unfoldingsDigest <- unfoldingTablesDigest unfoldingTables
-                                  ioReturn (withUnfoldingTablesDigest unfoldingsDigest (withDirectProvidersDigest digest baseInputs))
+                                  ioReturn (libraryInputs b (withUnfoldingTablesDigest unfoldingsDigest (withDirectProvidersDigest digest baseInputs)))
                       choice <- nativeSelectionWithInputs b profile rows inputs row
                       let nextMap = Map.insert compareString cid choice chosenById
                           nextRev = (cid, selectedNative choice) : chosenRev
@@ -3094,7 +3332,7 @@ nativeChoiceKey row = J.Object (S.filter (\(key, _) -> S.not (eqString key "cont
 -- artifact receipt. File existence alone is not evidence that LLVM belongs
 -- to the current checked root and compiler. Older/checked-only artifacts
 -- continue through the independently cached disk emission path.
-validRetainedFor b crate metadataHash objectHash native = do
+validRetainedFor b direct crate metadataHash objectHash native = do
   parsed <- cachedReadJsonMaybe b (crate ++ "/artifact.json")
   case parsed of
     Nothing -> ioReturn False
@@ -3104,11 +3342,12 @@ validRetainedFor b crate metadataHash objectHash native = do
           basis =
             if nativeMode
               then
-                eqString (J.getText "emission" "" inputs) "retained-native-root-v1"
+                eqString (J.getText "emission" "" inputs) (emission direct True)
                   && J.equal (J.get "native-plan" inputs) (J.Array (S.map nativeChoiceKey native))
-              else eqString (J.getText "emission" "" inputs) "retained-root-v1"
+              else eqString (J.getText "emission" "" inputs) (emission direct False)
       if S.not
         ( basis
+            && (S.not direct || (directInputs inputs && J.equal (J.get "object-target" inputs) (J.get "native-crate-target" (tools b))))
             && J.equal (J.get "compiler" inputs) (J.get "compiler" (tools b))
             && eqString (J.getText "unit.mlfci" "" files) metadataHash
             && eqString (J.getText "unit.mlfco" "" files) objectHash
@@ -3127,7 +3366,7 @@ validRetainedFor b crate metadataHash objectHash native = do
                         Nothing -> ioReturn False
                         Just digest -> ioReturn (J.equal expected (J.str digest))
               )
-              ["retained.ll", if nativeMode then "retained-native-report.json" else "retained-codegen-query.json"]
+              [retainedFile direct, if nativeMode then "retained-native-report.json" else "retained-codegen-query.json"]
           ioReturn (S.and matches)
 
 emitCrateResult :: Builder -> String -> String -> String -> String -> IO J.Json
@@ -3216,77 +3455,76 @@ emptyNativeReport =
 
 emitCrateResultUsing b targetIdentity crate metadataHash objectHash choices =
   do
-    let rows = S.fromMaybe [] choices; native = S.filter eligibleNative rows
-    let basis =
+    owner <-
+      if directBackend (config b)
+        then do
+          loaded <- cachedReadInterface b (crate ++ "/unit.mlfci")
+          case loaded of { Left message -> O.fatal message; Right iface -> ioReturn (Artifact.crateId iface) }
+        else ioReturn targetIdentity
+    let direct = directCrate b owner
+        rows = S.fromMaybe [] choices
+        native = S.filter eligibleNative rows
+        basis =
           info
             [("compiler", J.get "compiler" (tools b)), ("crate-path", J.str crate), ("metadata", J.str metadataHash), ("object", J.str objectHash), ("abi", J.str "compact-bdwgc-v1")]
-    let inputs = case choices of
+        inputs = case choices of
           Nothing -> basis
           Just _ -> J.set "dependency-artifacts" (J.Array (S.map nativeChoiceKey rows)) basis
     codegen <- codegenDirectory b targetIdentity
     O.mkdir codegen
-    retained <- validRetainedFor b crate metadataHash objectHash native
+    retained <- validRetainedFor b direct crate metadataHash objectHash native
     result <-
       cachedResult
         b
-        "LLVM emission"
-        inputs
-        ( \work ->
-            do
-              let report = (work ++ "/codegen-query.json")
-              let arguments =
-                    [ "build",
-                      "--emit",
-                      "llvm",
-                      "--interface",
-                      crate ++ "/unit.mlfci",
-                      "--cache",
-                      codegen,
-                      "--query-report",
-                      report
-                    ]
-              if S.not (S.null native)
-                then do
-                  let output = work ++ "/native-report.json"
-                  nativeArgs <- nativeArguments b work native output
-                  if retained
-                    then do
-                      O.copy (crate ++ "/retained.ll") (work ++ "/program.ll")
-                      O.copy (crate ++ "/retained-native-report.json") output
-                    else
-                      runCompilerCommand
-                        b
-                        work
-                        ( S.append
-                            ["build", "--emit", "llvm", "--interface", crate ++ "/unit.mlfci"]
-                            nativeArgs
-                        )
-                        (work ++ "/program.ll")
-                  modes <- J.read output
-                  inventory <- nativeLinkInventory rows modes
-                  J.write (work ++ "/native-dependencies.json") inventory
-                  J.write
-                    report
-                    ( info
-                        [ ("backend", J.str "native-crate"),
+        (if direct then "MLF object emission" else "LLVM emission")
+        (objectInputs b direct inputs)
+        ( \work -> do
+            let report = work ++ "/codegen-query.json"
+                product = work ++ programFile direct
+                emit arguments =
+                  emitUnit b work direct False product ("--interface" : (crate ++ "/unit.mlfci") : arguments)
+                copy = O.copy (crate ++ "/" ++ retainedFile direct) product
+            if S.not (S.null native)
+              then do
+                let output = work ++ "/native-report.json"
+                nativeArgs <- nativeArguments b work native output
+                if retained
+                  then do
+                    copy
+                    O.copy (crate ++ "/retained-native-report.json") output
+                  else emit nativeArgs
+                modes <- J.read output
+                inventory <- nativeLinkInventory rows modes
+                J.write (work ++ "/native-dependencies.json") inventory
+                let query =
+                      info
+                        [ ("backend", J.str (if direct then Codegen.objectBackend else "native-crate")),
                           ("input_reused", J.Boolean False),
                           ("optimized_reused", J.Boolean False)
                         ]
-                    )
-                else do
-                  case choices of
-                    Nothing -> ioReturn ()
-                    Just _ -> do
-                      inventory <- nativeLinkInventory rows emptyNativeReport
-                      J.write (work ++ "/native-dependencies.json") inventory
-                  if retained
-                    then do
-                      O.copy (crate ++ "/retained.ll") (work ++ "/program.ll")
-                      O.copy (crate ++ "/retained-codegen-query.json") report
-                    else
-                      runCompilerCommand b work arguments (work ++ "/program.ll")
-              present <- fileExists report
-              O.require present "compiler did not report the LLVM cache query"
+                J.write
+                  report
+                  ( if direct
+                      then
+                        J.set
+                          "object_sha256"
+                          (J.get "object_sha256" modes)
+                          (J.set "direct_references" (J.get "direct_references" modes) query)
+                      else query
+                  )
+              else do
+                case choices of
+                  Nothing -> ioReturn ()
+                  Just _ -> do
+                    inventory <- nativeLinkInventory rows emptyNativeReport
+                    J.write (work ++ "/native-dependencies.json") inventory
+                if retained
+                  then do
+                    copy
+                    O.copy (crate ++ "/retained-codegen-query.json") report
+                  else emit ["--cache", codegen, "--query-report", report]
+            present <- fileExists report
+            O.require present (if direct then "compiler did not report the native object query" else "compiler did not report the LLVM cache query")
         )
     let artifact = artifactPath result
     saved <- cachedReadJson b (artifact ++ "/codegen-query.json")
@@ -3322,7 +3560,9 @@ emitCrateResultUsing b targetIdentity crate metadataHash objectHash choices =
     let reported = case choices of
           Nothing -> row
           Just _ -> J.set "native_report" (J.str (artifact ++ "/native-dependencies.json")) row
-    record b "codegen" reported
+    if directBackend (config b)
+      then record b "codegen" (J.set "emission_path" (J.str artifact) reported)
+      else record b "codegen" reported
     case choices of
       Nothing -> ioReturn ()
       Just _ -> do
@@ -3341,6 +3581,13 @@ nativeLLVMObjectWithPgo b emitted profile =
     result <- nativeLLVMObjectWithPgoResult b emitted profile
     ioReturn (artifactPath result)
 
+irCompiler :: Builder -> String
+irCompiler b =
+  if J.has "ncg" (tools b) then J.getText "path" "" (J.get "ncg" (tools b)) else clang b
+
+irCompilerFlags :: Builder -> J.Json -> [String]
+irCompilerFlags b profile = if J.has "ncg" (tools b) then [] else llvmObjectFlags b profile
+
 llvmObjectFlags b profile =
   S.append
     (O.words "-O2 -Wno-override-module -c")
@@ -3348,15 +3595,66 @@ llvmObjectFlags b profile =
 
 nativeLLVMObjectWithPgoResult :: Builder -> String -> J.Json -> IO J.Json
 nativeLLVMObjectWithPgoResult b emitted profile =
+  if S.not (directBackend (config b))
+    then compileLLVMObject b emitted profile
+    else do
+      stamp <- cachedReadJson b (emitted ++ "/artifact.json")
+      let inputs = J.get "inputs" stamp
+          files = J.get "files" stamp
+          metadata = J.getText "crate-path" "" inputs ++ "/unit.mlfci"
+      loaded <- cachedReadInterface b metadata
+      owner <- case loaded of { Left message -> O.fatal message; Right iface -> ioReturn (Artifact.crateId iface) }
+      result <-
+        if directCrate b owner
+          then do
+            -- The emit action owns program.o. The runner still validates
+            -- the declared predecessor before handing it to the linker.
+            O.require
+              ( directInputs inputs
+                  && J.equal (J.get "object-target" inputs) (J.get "native-crate-target" (tools b))
+                  && J.equal (J.get "compiler" inputs) (J.get "compiler" (tools b))
+                  && S.null (J.items profile)
+                  && validDigest (J.get "program.o" files)
+                  && S.not (J.has "program.ll" files)
+              )
+              "invalid direct object predecessor"
+            digest <- cachedFileDigest b (emitted ++ "/program.o")
+            query <- cachedReadJson b (emitted ++ "/codegen-query.json")
+            O.require
+              (J.equal (J.str digest) (J.get "program.o" files) && J.equal (J.str digest) (J.get "object_sha256" query))
+              "direct object changed after emission"
+            ioReturn
+              ( info
+                  [ ("kind", J.str "MLF object admission"),
+                    ("artifact", J.str emitted),
+                    ("key", J.get "key" stamp),
+                    ("files", files),
+                    ("receipt", J.str (emitted ++ "/artifact.json")),
+                    ("cached", J.Boolean False)
+                  ]
+              )
+          else compileLLVMObject b emitted profile
+      inventory <-
+        if J.has "native-dependencies.json" files then cachedReadJson b (emitted ++ "/native-dependencies.json") else ioReturn J.empty
+      let providers =
+            S.map
+              (\row -> obj2 "dependency" (J.get "dependency" row) "identity" (J.get "identity" row))
+              (J.values (J.getOr "objects" (J.Array []) inventory))
+          contract = info [("imports", J.Array providers)]
+      proof <- objectEvidence b result owner False "" contract (info [("emission_path", J.str emitted)])
+      record b "object_producers" proof
+      ioReturn result
+
+compileLLVMObject b emitted profile =
   do
     digest <- cachedFileDigest b (emitted ++ "/program.ll")
-    let options = llvmObjectFlags b profile
+    let options = irCompilerFlags b profile
     let inputs =
           info
             ( S.append
                 ( S.map
                     (\key -> (key, J.get key (tools b)))
-                    (O.words "clang system machine native_environment")
+                    (if J.has "ncg" (tools b) then O.words "clang ncg system machine native_environment" else O.words "clang system machine native_environment")
                 )
                 [("llvm", J.str digest), ("flags", J.stringArray options)]
             )
@@ -3371,7 +3669,7 @@ nativeLLVMObjectWithPgoResult b emitted profile =
                 b
                 work
                 ( S.append
-                    (clang b : options)
+                    (irCompiler b : options)
                     [emitted ++ "/program.ll", "-o", work ++ "/program.o"]
                 )
                 ""
@@ -3441,6 +3739,12 @@ verifyRuntimeArchives runtime expectedCore expectedSys = do
 linkNativeObjects b llvm runtime profile objects =
   do
     llvmHash <- cachedFileDigest b (llvm ++ "/program.o")
+    direct <-
+      if directBackend (config b)
+        then do
+          producer <- cachedReadJson b (llvm ++ "/artifact.json")
+          ioReturn (directInputs (J.get "inputs" producer))
+        else ioReturn False
     runtimeStamp <- cachedReadJson b (runtime ++ "/artifact.json")
     let stampInputs = J.get "inputs" runtimeStamp
         stampFiles = J.get "files" runtimeStamp
@@ -3504,7 +3808,7 @@ linkNativeObjects b llvm runtime profile objects =
                     (\key -> (key, J.get key (tools b)))
                     (O.words "clang system machine native_environment gmp")
                 )
-                [("llvm-object", J.str llvmHash), runtimeInputField, ("flags", J.stringArray (S.append options trailing))]
+                [(if direct then "program-object" else "llvm-object", J.str llvmHash), runtimeInputField, ("flags", J.stringArray (S.append options trailing))]
             )
     let withLibraries = if S.null objects then inputs else J.set "native-crates" (J.Array objects) inputs
     cachedResult
@@ -3562,11 +3866,13 @@ assembleTargetResult b p name target crate emitted linked profile =
     metadataHash <- cachedFileDigest b (crate ++ "/unit.mlfci")
     objectHash <- cachedFileDigest b (crate ++ "/unit.mlfco")
     binaryHash <- cachedFileDigest b (executable b (linked ++ "/program"))
-    llvmHash <- cachedFileDigest b (emitted ++ "/program.ll")
+    let direct = directCrate b (M.crateIdentity p ("target-" ++ name))
+        product = programFile direct
+    llvmHash <- cachedFileDigest b (emitted ++ product)
     nativeInventory <- cachedFileDigest b (emitted ++ "/native-dependencies.json")
     let inputs =
           info
-            [("toolchain", tools b), ("target", target), ("crate-path", J.str crate), ("metadata", J.str metadataHash), ("object", J.str objectHash), ("llvm", J.str llvmHash), ("binary", J.str binaryHash)]
+            [("toolchain", tools b), ("target", target), ("crate-path", J.str crate), ("metadata", J.str metadataHash), ("object", J.str objectHash), (if direct then "program-object" else "llvm", J.str llvmHash), ("binary", J.str binaryHash)]
     result <-
       cachedCheckedResult
         b
@@ -3578,7 +3884,7 @@ assembleTargetResult b p name target crate emitted linked profile =
               O.copy (crate ++ "/unit.mlfci") (work ++ "/unit.mlfci")
               O.copy (crate ++ "/unit.mlfco") (work ++ "/unit.mlfco")
               O.copy (crate ++ "/dependency-files.json") (work ++ "/dependency-files.json")
-              O.copy (emitted ++ "/program.ll") (work ++ "/program.ll")
+              O.copy (emitted ++ product) (work ++ product)
               O.copy (emitted ++ "/native-dependencies.json") (work ++ "/native-dependencies.json")
               O.copy (executable b (linked ++ "/program")) (executable b (work ++ "/program"))
               copyWindowsFiles b work
@@ -4080,10 +4386,47 @@ finish b =
         completeWithReport b report
     )
 
+-- Join scheduler reports only after the immutable object is published.
+-- The producer may be a different worker from the codegen or object job.
+-- Work paths remain in diagnostics and never enter content-addressed keys.
+codegenReport report =
+  let commands = J.values (J.get "commands" report)
+      producers = J.values (J.getOr "object_producers" (J.Array []) report)
+      original metadata product row = case J.getStrings "argv" row of
+        _ : "build" : "--emit" : "object" : "--object" : path : _ ->
+          if eqString (O.base path) "program.o"
+            && (O.starts (O.parent metadata ++ ".work-") path || O.starts (product ++ ".work-") path)
+            then Just path
+            else Nothing
+        _ -> Nothing
+      join row =
+        if J.has "emission_path" row
+          then do
+            let product = J.getText "emission_path" "" row
+            case S.find (\item -> eqString (J.getText "emission_path" "" item) product) producers of
+              Nothing -> ioReturn row
+              Just proof -> do
+                let fields = S.filter (\(key, _) -> S.not (eqString key "job_id" || eqString key "emission_path")) (J.items proof)
+                    combined = J.Object (S.append fields (J.items row))
+                    paths = S.mapMaybe (original (J.getText "metadata" "" row) product) commands
+                case paths of
+                  [] ->
+                    if J.equal (J.get "backend" combined) (J.str Codegen.objectBackend)
+                      then ioReturn (J.set "cached" (J.Boolean (J.getBool "outer_cached" False (J.get "queries" row))) combined)
+                      else ioReturn combined
+                  [path] -> ioReturn (J.set "emitted_path" (J.str path) (J.set "cached" (J.Boolean False) combined))
+                  _ -> O.fatal "ambiguous direct object producer"
+          else ioReturn row
+   in do
+        rows <- S.mapM join (J.values (J.getOr "codegen" (J.Array []) report))
+        let clean = J.Object (S.filter (\(key, _) -> S.not (eqString key "object_producers")) (J.items report))
+        ioReturn (J.set "codegen" (J.Array rows) clean)
+
 completeWithReport :: Builder -> J.Json -> IO ()
 completeWithReport b report =
   do
-    let done = J.set "complete" (J.Boolean True) report
+    ready <- if directBackend (config b) then codegenReport report else ioReturn report
+    let done = J.set "complete" (J.Boolean True) ready
     J.write (reportPath b) done
     case reportSlot b of
       Nothing -> ioReturn ()
@@ -4154,7 +4497,7 @@ validateInCurrentPass b =
               (eqString actual (J.getText "sha256" "" identity))
               (key ++ " changed during build/test")
       )
-      (O.words "compiler clang pkg-config manager")
+      (if J.has "ncg" (tools b) then O.words "compiler clang pkg-config manager ncg" else O.words "compiler clang pkg-config manager")
     verifyHashesWith b (J.get "runtime" (tools b))
     verifyHashesWith b (J.get "libraries" (J.get "gmp" (tools b)))
     verifyHashesWith b (J.get "headers" (J.get "gmp" (tools b)))

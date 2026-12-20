@@ -29,7 +29,14 @@ module MapComparisonChecks (run) where {
     reordered = IntMap (IntMapBin 2 1 (IntMapTip (-1) 7) (IntMapTip 5 poison));
     rejects = \x y -> if x == 10 then False else panic "visited the positive key before the negative key"
   } in
-      L.not (IM.eqIntMap rejects before after)
+      -- The sign split spans the full unsigned domain. Split 2 covers
+      -- [0,4), and crossing the sign bit alone must count as a mismatch.
+      L.not (P.nomatch (-1) P.signBit)
+      && L.not (P.nomatch 0 P.signBit)
+      && L.not (P.nomatch 3 2)
+      && P.nomatch 4 2
+      && P.nomatch P.signBit 2
+      && L.not (IM.eqIntMap rejects before after)
       && L.not (IM.eqIntMap (\_ _ -> panic "compared payloads at unequal keys") onlyA onlyB)
       && IM.eqIntMap eqInt normal shifted
       && L.not (IM.eqIntMap (\_ _ -> panic "ignored root sizes") normal wrongSize)

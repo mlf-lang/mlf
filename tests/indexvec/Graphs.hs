@@ -84,6 +84,9 @@ import qualified OptimizationCrates
 import qualified IdentityBoundChecks
 import qualified OptimizationFrontend
 import qualified OptimizationInference
+import qualified NativeEntry
+import qualified NativeDominance
+import qualified NativePrepare
 import qualified OptimizationLLVM
 import qualified OptimizationMetadata
 import qualified FingerprintPageChecks
@@ -5297,6 +5300,9 @@ main = do
   IdentityBoundChecks.run
   OptimizationFrontend.run
   OptimizationInference.run
+  NativeEntry.run
+  NativeDominance.run
+  NativePrepare.run
   OptimizationLLVM.run
   encoderListChecks
   bitstreamDirectReaderChecks
@@ -5428,6 +5434,8 @@ main = do
   projectedBindingChecks
   fragmentFingerprintChecks
   denseGraphPlanChecks
+  intTreeUpdateChecks
+  orderedVisitChecks
   forM_ [0,1,2,3] $ \mode -> case MapComparisonChecks.run mode 16384 of
     T.Left message -> fail (H.unpack message)
     T.Right actual -> check "ordered IntMap and list comparison" 16384 actual
@@ -5572,6 +5580,55 @@ prettyTypeEquivalenceChecks = do
   forM_ samples $ \ty ->
     check "prettyType matches independent typeAt 0 byte oracle across all 9 XType forms"
       (H.unpack (Pretty.typeAt 0 ty)) (H.unpack (Pretty.prettyType ty))
+
+-- Exercise both sides of each Patricia split, including the sign bit
+-- and the word boundaries where IntSet changes bitmap tips.
+intTreeUpdateChecks :: IO ()
+intTreeUpdateChecks = do
+  let keys = [base + offset | i <- [0..63 :: Int], base <- [2^i, negate (2^i)],
+                             offset <- [-1,0,1]] :: [H.Int]
+      entries = zip (keys ++ reverse keys) [1..]
+      combine new old = new - old
+      tree = IntMap.fromListWith combine entries
+      oracle = Map.fromListWith combine entries
+      bits = IntSet.fromList keys
+      expectedBits = Set.fromList keys
+      toggle T.Nothing = T.Just 9
+      toggle (T.Just _) = T.Nothing
+      swap Nothing = Just 9
+      swap (Just _) = Nothing
+      verify actual expected = do
+        check "signed IntMap update" (Map.toAscList expected) (IntMap.toList actual)
+        check "signed IntMap structure" True (IntMap.valid actual)
+      verifyBits actual expected = do
+        check "signed IntSet update" (Set.toAscList expected) (IntSet.toList actual)
+        check "signed IntSet structure" True (IntSet.valid actual)
+  verify tree oracle
+  verifyBits bits expectedBits
+  forM_ [minBound, minBound + 200, -129, -64, -3, 0, 5, 64, 127, 192, maxBound] $ \key -> do
+    verify (IntMap.insert key 4 tree) (Map.insert key 4 oracle)
+    verify (IntMap.adjust (+3) key tree) (Map.adjust (+3) key oracle)
+    verify (IntMap.alter toggle key tree) (Map.alter swap key oracle)
+    verify (IntMap.delete key tree) (Map.delete key oracle)
+    verifyBits (IntSet.insert key bits) (Set.insert key expectedBits)
+    verifyBits (IntSet.delete key bits) (Set.delete key expectedBits)
+
+orderedVisitChecks :: IO ()
+orderedVisitChecks = do
+  let node t = T.Node t T.Nothing T.Flexible
+      graph = Graph.mkGraph (IntMap.fromList
+        [(1,node (T.GGen 2)), (2,node (T.GArr 80 4)), (3,node (T.GTyApp (-8) 6)),
+         (4,node (T.GCon "Triple" [6,80,2])), (-8,node T.GBot), (6,node T.GBot)])
+        (IntMap.fromList [(80,70),(70,3)]) 90
+      initial = IntSet.singleton 6
+      (visited, forward) = Graph.orderedVisit graph (initial,[101,102]) 1
+      (revisited, backward) = Graph.orderedVisitReverse graph (initial,[102,101]) 1
+  check "postorder resolves aliases and marks cycles before descent" [-8,6,3,4,2,1]
+    (Graph.orderedBelow graph 1)
+  check "postorder keeps its supplied forward prefix" [101,102,-8,3,4,2,1] forward
+  check "postorder keeps its reverse accumulator" (reverse forward) backward
+  check "postorder records only representatives" [-8,1,2,3,4,6] (IntSet.toList visited)
+  check "reverse postorder has the same visited set" (IntSet.toList visited) (IntSet.toList revisited)
 
 intSetStrictInsertChecks :: IO ()
 intSetStrictInsertChecks = do

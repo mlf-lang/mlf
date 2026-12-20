@@ -8,11 +8,12 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, ioType, dataConstructors, constructorEntry, entryConstructors, entryFamilies, emitEntry, emitEntryChunks, emitCheckedChunks, emitCheckedChunksWithNewtypes, entryCode, runtimeAbi, abiDeclaration, abiCall, rootsDeclaration, PreparedEntry, prepareChecked, prepareCheckedWithNewtypes, prepareCheckedProfiled, prepareCheckedWithNewtypesProfiled, emitPreparedChunks, preparedKey, checkedInputKey, checkedInputKeyWithNewtypes, crateInputKey, crateInputKeyWithNewtypes, canonicalErasedKey) where
+module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, ioType, dataConstructors, constructorEntry, entryConstructors, entryFamilies, emitEntry, emitEntryChunks, emitCheckedChunks, emitCheckedChunksWithNewtypes, entryCode, runtimeAbi, abiDeclaration, abiCall, rootsDeclaration, PreparedEntry, prepareChecked, prepareCheckedWithNewtypes, prepareCheckedProfiled, prepareCheckedWithNewtypesProfiled, emitPreparedChunks, preparedNativeUnit, demandNativeUnit, preparedKey, checkedInputKey, checkedInputKeyWithNewtypes, crateInputKey, crateInputKeyWithNewtypes, canonicalErasedKey) where
 
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.LLVM.Build as Build
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
 import qualified Bootstrap.LLVM.NewtypeErasure as NE
@@ -21,6 +22,7 @@ import qualified Bootstrap.LLVM.ScalarHint as ScalarHint
 import qualified Bootstrap.LLVM.StrictWrappers as Wrappers
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.Native.Prepare as Native
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.RuntimeIR as IR
 import qualified Bootstrap.Set as Set
@@ -83,7 +85,11 @@ emitCheckedChunksWithNewtypes newtypeRows requireIO checked =
 -- The constructor remains private: a cached emission query can only prepare
 -- runtime code from an independently checked term, and cannot replace its
 -- erased program while retaining the successful check.
-data PreparedEntry = PreparedEntry Bool (Map String (Int, Int)) [[String]] WW.CodegenFacts IR.CoreExpr
+data PreparedEntry = PreparedEntry Bool [[String]] Native.NativeBody
+
+preparedNativeUnit :: PreparedEntry -> Native.PreparedNativeUnit
+preparedNativeUnit (PreparedEntry executeIO _ body) =
+  Native.PreparedNativeUnit body (Native.FusedEntry executeIO)
 
 -- Diagnostic demand, deliberately absent from ordinary emission. Forcing
 -- Right/PreparedEntry alone would charge lazy optimization to LLVM output.
@@ -193,27 +199,81 @@ demandHintMap :: IntMap ScalarHint.ScalarHint -> ()
 demandHintMap hints =
   IM.foldlWithKey (\acc k v -> seq acc (seq k (demandScalarHint v))) () hints
 
-demandPrepared (PreparedEntry execute constructors families facts term) =
-  seq
-    execute
-    ( seq
-        ( demandList
-            ( \(name, (tag, arity)) ->
-                seq (stringLength name) (seq tag (seq arity ()))
-            )
-            (M.toList constructors)
-        )
-        ( seq
-            (demandList (demandList stringLength) families)
-            ( seq
-                (WW.cgfConstructorFacts facts)
-                ( seq
-                    (WW.cgfStrictWrappers facts)
-                    (seq (demandHintMap (WW.cgfScalarHints facts)) (demandErased term))
-                )
-            )
-        )
-    )
+demandFields :: [()] -> ()
+demandFields = demandList (\unit -> unit)
+
+demandIntEntries :: forall a. (a -> ()) -> IntMap a -> ()
+demandIntEntries force = IM.foldlWithKey (\acc k v -> seq acc (seq k (force v))) ()
+
+demandStringEntries :: forall a. (a -> ()) -> Map String a -> ()
+demandStringEntries force = M.foldlWithKey (\acc k v -> seq acc (seq (stringLength k) (force v))) ()
+
+demandPair (a, b) = seq a (seq b ())
+
+demandSymbol (name, arity) = seq (stringLength name) (seq arity ())
+
+demandWrapper (name, bits) = seq (stringLength name) (demandList (\bit -> seq bit ()) bits)
+
+demandNativeFacts facts =
+  let constructors = WW.cgfConstructorFacts facts
+      info (IR.ConInfo arity bits reps) =
+        seq arity (seq (demandList (\bit -> seq bit ()) bits) (demandList demandRep reps))
+   in demandFields
+        [ demandStringEntries info (IR.conTableInfos (CF.conTable constructors)),
+          demandStringEntries demandWrapper (CF.wrapperMap constructors),
+          demandList stringLength (Set.toList (CF.erasedNewtypeCtors constructors)),
+          demandIntEntries demandWrapper (WW.cgfStrictWrappers facts),
+          demandHintMap (WW.cgfScalarHints facts)
+        ]
+
+demandNativeBindings (Native.NativeBindings slots factories direct fallbacks) =
+  let worker (Build.DirectWorker symbol arity order) =
+        seq (demandSymbol (symbol, arity)) (demandList (\n -> seq n ()) order)
+   in demandFields
+        [ demandIntEntries (\slot -> seq slot ()) slots,
+          demandIntEntries demandSymbol factories,
+          demandIntEntries worker direct,
+          demandIntEntries (demandList demandPair) fallbacks
+        ]
+
+demandNativeEntry plan = case plan of
+  Native.FusedEntry execute -> seq execute ()
+  Native.LibraryEntry prefix imports exports live paths slots ->
+    demandFields
+      [ seq (stringLength prefix) (seq imports (seq exports ())),
+        demandList (\index -> seq index ()) live,
+        demandList (\(slot, path) -> seq slot (demandList (\step -> seq step ()) path)) paths,
+        demandList (\(slot, name) -> seq slot (demandName name)) slots
+      ]
+  Native.RootEntry execute getters initializers stubs arguments ->
+    demandFields
+      [ seq execute (),
+        demandList stringLength getters,
+        demandList stringLength initializers,
+        demandList demandSymbol stubs,
+        demandList demandSymbol arguments
+      ]
+
+-- Profiling must charge the complete shared preparation to the same phase
+-- for both emitters. Keep these traversals out of unprofiled builds.
+demandNativeUnit :: Native.PreparedNativeUnit -> ()
+demandNativeUnit (Native.PreparedNativeUnit (Native.NativeBody term constructors plans families facts bindings) entry) =
+  let dispatch (tag, width, plan) =
+        seq tag (seq width (case plan of
+          Build.BinaryCase a b -> seq a (seq b ())
+          Build.NullaryAndHeap immediate -> seq immediate ()
+          _ -> ()))
+   in demandFields
+        [ demandStringEntries demandPair constructors,
+          M.foldlWithKey (\acc k v -> seq acc (seq k (dispatch v))) () plans,
+          demandStringEntries demandPair families,
+          demandNativeFacts facts,
+          demandNativeBindings bindings,
+          demandNativeEntry entry,
+          demandErased term
+        ]
+
+demandPrepared prepared = demandNativeUnit (preparedNativeUnit prepared)
 
 prepareCheckedProfiled = prepareCheckedWithNewtypesProfiled []
 
@@ -279,23 +339,22 @@ prepareCheckedWithNewtypes newtypeRows requireIO checked =
                                 (demandErased erased)
                                 ( let optimized = Optimize.optimizeChecked erased
                                       codegenFacts = WW.CodegenFacts ctorFacts IM.empty IM.empty
-                                      lowered = Optimize.compactStaticRecursion (Wrappers.optimize declarations constructors optimized)
-                                   in Right (PreparedEntry (ioType ty) constructors (entryFamilies declarations) codegenFacts lowered)
+                                      lowered = Optimize.compactStaticRecursion (Wrappers.optimizeOwned declarations constructors optimized)
+                                      families = entryFamilies declarations
+                                      body = Native.prepareBody lowered constructors families codegenFacts Native.emptyBindings
+                                   in Right (PreparedEntry (ioType ty) families body)
                                 )
                             )
                         )
 
 emitPreparedChunks :: PreparedEntry -> Either String [String]
-emitPreparedChunks (PreparedEntry executeIO constructors families codegenFacts lowered) =
-  let plans = Codegen.familyPlans constructors families
-      exhaustiveness = Codegen.familyExhaustiveness families
-   in case Codegen.generatePreparedProgramWithFamiliesFacts codegenFacts exhaustiveness True Set.empty constructors plans lowered of
-        Left error -> Left error
-        Right (entry, code) ->
-          let header =
-                ["; Generated from independently checked xMLF.", "source_filename = \"emlf\"", ""]
-           in let output = L.append header (L.append code (entryCode entry executeIO))
-               in Right (L.foldr (\line rest -> line : "\n" : rest) [] output)
+emitPreparedChunks (PreparedEntry executeIO _ (Native.NativeBody lowered constructors plans exhaustiveness codegenFacts _)) =
+  case Codegen.generatePreparedProgramWithFamiliesFacts codegenFacts exhaustiveness True Set.empty constructors plans lowered of
+    Left error -> Left error
+    Right (entry, code) ->
+      let header = ["; Generated from independently checked xMLF.", "source_filename = \"emlf\"", ""]
+          output = L.append header (L.append code (entryCode entry executeIO))
+       in Right (L.foldr (\line rest -> line : "\n" : rest) [] output)
 
 runtimePack fields =
   L.concatMapString (\field -> (showInt (stringLength field) ++ (":" ++ field))) fields
@@ -689,7 +748,7 @@ scalarHintsKey hints =
         (IM.toList hints)
     )
 
-preparedKey (PreparedEntry executeIO constructors families facts lowered) =
+preparedKey (PreparedEntry executeIO families (Native.NativeBody lowered constructors _ _ facts _)) =
   let hints = WW.cgfScalarHints facts
       conTable = CF.conTable (WW.cgfConstructorFacts facts)
    in case Optimize.copyIntTracked False (IM.keysSet hints) IM.empty 0 IM.empty lowered of
@@ -802,7 +861,7 @@ crateInputKeyWithNewtypes newtypeRows requireIO checked =
 -- Replace it whenever the boundary changes so old producers cannot link
 -- merely by requiring a subset of the current runtime's capabilities.
 runtimeAbi :: String
-runtimeAbi = "mlf_require_runtime_v10_abi"
+runtimeAbi = Native.runtimeAbi
 
 abiDeclaration :: String
 abiDeclaration = "declare dso_local void @" ++ runtimeAbi ++ "()"

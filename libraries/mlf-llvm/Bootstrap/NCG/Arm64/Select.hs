@@ -1,0 +1,650 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+module Bootstrap.NCG.Arm64.Select where
+
+import qualified Bootstrap.IntMap as IM
+import Bootstrap.NCG.Arm64.Physical
+import Bootstrap.NCG.Machine
+import Bootstrap.Native.LowIR
+import qualified Bootstrap.Std as L
+import Bootstrap.Types
+import MLF.Primitive
+
+-- LowIR values and labels are nonnegative. Temporary registers and
+-- split-edge labels use negative ids in their respective namespaces.
+-- A selected instruction with no intermediate never needs a temporary
+-- id. Multi-instruction expansions use at most six id positions.
+data Input = Input A64Reg [MachineInst]
+
+mask :: LowType -> Int -> Int
+mask ty x =
+  let n = bitWidth ty
+   in if n == 64 then x else andInt x (shiftLInt 1 n - 1)
+
+operand :: LowType -> LowValue -> Operand
+operand ty x = case x of
+  LReg v -> Reg (virtual ty v)
+  LImm n -> Literal (mask ty n)
+  LBits bits -> Literal bits
+  LSymbol name -> Symbol name
+
+argument :: Aliases -> (LowType, LowValue) -> (LowType, Operand)
+argument aliases (ty, v) = (ty, operand ty (resolve aliases v))
+
+input :: Int -> LowType -> LowValue -> Input
+input tmp ty x =
+  let d = virtual ty tmp
+   in case operand ty x of
+        Reg r -> Input r []
+        Literal bits -> Input d [Constant d bits]
+        Symbol name -> Input d [Native (AAddress d name)]
+
+-- i1, i8 and i16 have canonical zero-extended representations. Signed
+-- operations must sign-extend their inputs at the actual source width.
+signedInput :: Int -> LowType -> LowValue -> Input
+signedInput tmp ty x =
+  let a = input tmp ty x
+      w = bitWidth ty
+      d = VW (tmp - 1)
+   in if w >= 32
+        then a
+        else case a of
+          Input r code -> Input d (L.append code [Native (ASBFX d r 0 w)])
+
+zeroFor :: LowType -> A64Reg
+zeroFor ty = if bitWidth ty <= 32 then WZR else XZR
+
+extendView :: A64Reg -> A64Reg
+extendView r = case r of
+  VW v -> VInt v
+  _ -> r
+
+narrowView :: A64Reg -> A64Reg
+narrowView r = case r of
+  VInt v -> VW v
+  _ -> r
+
+addImmediate :: Int -> Bool
+addImmediate n = n >= 0 && (n < 4096 || (n < 16777216 && andInt n 4095 == 0))
+
+-- An optional immediate form is chosen before introducing the second
+-- operand. A failed predicate always goes through the register encoding.
+immediate :: LowBin -> LowType -> A64Reg -> A64Reg -> LowValue -> Maybe A64Inst
+immediate op ty d a value =
+  let bits = bitWidth ty
+      width = if bits < 32 then 32 else bits
+   in case value of
+        LImm n ->
+          let m = mask ty n
+              logic f = if logicalImmediate width m then Just (f d a m) else Nothing
+              shift f = if n >= 0 && n < bits then Just (f d a n) else Nothing
+              add f g =
+                if addImmediate n
+                  then Just (f d a n)
+                  else
+                    if n > (0 - 16777216) && n < 0 && addImmediate (0 - n)
+                      then Just (g d a (0 - n))
+                      else Nothing
+           in case op of
+                LAdd -> add AAddI ASubI
+                LSub -> add ASubI AAddI
+                LAnd -> logic AAndI
+                LOr -> logic AOrrI
+                LXor -> logic AEorI
+                LShl -> shift ALSLI
+                LLShr -> shift ALSRI
+                LAShr -> shift AASRI
+                _ -> Nothing
+        _ -> Nothing
+
+binary :: Int -> Int -> LowType -> LowBin -> LowValue -> LowValue -> [MachineInst]
+binary tmp dst ty op x y =
+  let w = bitWidth ty
+      result = virtual ty dst
+      d = if w < 32 then VW (tmp - 4) else result
+      at = case op of
+        LSDiv -> signedInput
+        LSRem -> signedInput
+        LAShr -> signedInput
+        _ -> input
+      bt = case op of
+        LSDiv -> signedInput
+        LSRem -> signedInput
+        _ -> input
+      finish = if w < 32 then [Native (AUBFX result d 0 w)] else []
+   in case at tmp ty x of
+        Input a ca ->
+          L.append
+            ca
+            ( case immediate op ty d a y of
+                Just i -> Native i : finish
+                Nothing -> case bt (tmp - 2) ty y of
+                  Input b cb ->
+                    let emit f = Native (f d a b) : finish
+                        q = virtual ty (tmp - 5)
+                     in L.append
+                          cb
+                          ( case op of
+                              LAdd -> emit AAdd
+                              LSub -> emit ASub
+                              LMul -> emit AMul
+                              LSDiv -> emit ASDiv
+                              LSRem -> Native (ASDiv q a b) : Native (AMSub d q b a) : finish
+                              LAnd -> emit AAnd
+                              LOr -> emit AOrr
+                              LXor -> emit AEor
+                              LShl -> emit ALSL
+                              LAShr -> emit AASR
+                              LLShr -> emit ALSR
+                              LFAdd -> emit AFAdd
+                              LFSub -> emit AFSub
+                              LFMul -> emit AFMul
+                              LFDiv -> emit AFDiv
+                          )
+            )
+
+condition :: LowCmp -> Cond
+condition op = case op of
+  LEq -> CEQ
+  LNe -> CNE
+  LSLt -> CLT
+  LSLe -> CLE
+  LSGt -> CGT
+  LSGe -> CGE
+  LULt -> CLO
+  LULe -> CLS
+  LUGt -> CHI
+  LUGe -> CHS
+  LFOEq -> CEQ
+  -- FCMP sets V and clears N for unordered. LT would include NaNs.
+  LFOLt -> CMI
+
+comparison :: Int -> LowType -> LowCmp -> LowValue -> LowValue -> [MachineInst] -> [MachineInst]
+comparison tmp ty op x y rest =
+  let signed = case op of
+        LSLt -> True
+        LSLe -> True
+        LSGt -> True
+        LSGe -> True
+        _ -> False
+      readValue = if signed then signedInput else input
+      immediateOK = bitWidth ty >= 32 || L.not signed
+   in case readValue tmp ty x of
+        Input a ca ->
+          let normal = case readValue (tmp - 2) ty y of
+                Input b cb -> L.append cb (Native (if isDouble ty then AFCmp a b else ACmp a b) : rest)
+           in L.append
+                ca
+                ( case y of
+                    LImm n ->
+                      if immediateOK && addImmediate (mask ty n)
+                        then Native (ACmpI a (mask ty n)) : rest
+                        else normal
+                    _ -> normal
+                )
+
+overflow :: Int -> Int -> Int -> LowBin -> LowValue -> LowValue -> Either String [MachineInst]
+overflow tmp dst flag op x y =
+  let d = VInt dst
+      ok c = Native (ACSet (VW flag) c)
+   in case input tmp LI64 x of
+        Input a ca ->
+          -- Reuse the encodable signed constant rules. Negating a
+          -- representable small immediate and swapping ADD/SUB keeps V.
+          let direct i = Right (L.append ca [Native i, ok CVS])
+           in case immediate op LI64 d a y of
+                Just (AAddI _ _ n) -> direct (AAddsI d a n)
+                Just (ASubI _ _ n) -> direct (ASubsI d a n)
+                _ -> case input (tmp - 1) LI64 y of
+                  Input b cb ->
+                    let emit code = Right (L.append ca (L.append cb code))
+                        high = VInt (tmp - 2)
+                        sign = VInt (tmp - 3)
+                     in case op of
+                          LAdd -> emit [Native (AAdds d a b), ok CVS]
+                          LSub -> emit [Native (ASubs d a b), ok CVS]
+                          LMul ->
+                            emit
+                              [ Native (ASMulH high a b),
+                                Native (AMul d a b),
+                                Native (AASRI sign d 63),
+                                Native (ACmp high sign),
+                                ok CNE
+                              ]
+                          _ -> Left "expected signed add, subtract or multiply with overflow"
+
+unary :: Int -> Int -> LowType -> LowUnary -> LowValue -> [MachineInst]
+unary tmp dst ty op x =
+  let src = case op of
+        LZExt t -> t
+        LSExt t -> t
+        LTrunc t -> t
+        LBitcast t -> t
+        LSIToFP -> LI64
+        _ -> ty
+      d = virtual ty dst
+      w = bitWidth ty
+      bits = bitWidth src
+   in case input tmp src x of
+        Input a code ->
+          let pre = virtual ty (tmp - 1)
+              f = VFloat (tmp - 1)
+              c = VFloat (tmp - 2)
+              s = VFloat (tmp - 3)
+              trunc b = if w < 32 then AUBFX d (narrowView b) 0 w else AMov d (narrowView b)
+              view = if w == 64 then extendView a else narrowView a
+              sign = ASBFX (if w < 32 then pre else d) view 0 bits
+           in L.append
+                code
+                ( L.map
+                    Native
+                    ( case op of
+                        LClz -> if w < 32 then [ACLZ pre a, ASubI d pre (32 - w)] else [ACLZ d a]
+                        LCtz ->
+                          if w < 32
+                            then [AOrrI pre a (shiftLInt 1 w), ARBIT (VW (tmp - 2)) pre, ACLZ d (VW (tmp - 2))]
+                            else [ARBIT pre a, ACLZ d pre]
+                        LPopCount -> [AFMov f (extendView a), ACnt8 c f, AAddV8 s c, AUMov8 (VW dst) s]
+                        LSIToFP -> [ASCVTF d a]
+                        LFSqrt -> [AFSqrt d a]
+                        LZExt _ -> [AUBFX d view 0 bits]
+                        LSExt _ -> if w < 32 then [sign, trunc pre] else [sign]
+                        LTrunc _ -> [trunc a]
+                        LBitcast _ ->
+                          if isDouble src || isDouble ty then [AFMov d a] else [AMov d a]
+                    )
+                )
+
+memoryOffset :: Int -> Int -> Bool
+memoryOffset bits offset =
+  let size = bits / 8
+   in (offset >= (0 - 256) && offset < 256)
+        || (offset >= 0 && offset < size * 4096 && offset % size == 0)
+
+address :: Int -> Int -> LowValue -> Int -> (A64Reg -> Int -> [MachineInst]) -> [MachineInst]
+address tmp bits base offset emit =
+  case input tmp LPtr base of
+    Input b code ->
+      let r = VInt (tmp - 1)
+          d = VInt (tmp - 2)
+       in L.append
+            code
+            ( if memoryOffset bits offset
+                then emit b offset
+                else Constant r offset : Native (AAdd d b r) : emit d 0
+            )
+
+data Body = Body !Int [MachineInst]
+
+-- Only multi-instruction expansions can consume selector temporaries.
+-- Insert single instructions straight into the reversed block.
+single :: Body -> MachineInst -> Either String Body
+single (Body tmp acc) op = Right (Body tmp (op : acc))
+
+-- In a two-instruction expansion, only the first instruction can
+-- produce a temporary. Keep negative ids dense so a large run of
+-- constant stores still qualifies for the compact interval table.
+afterInput :: Int -> A64Reg -> Int
+afterInput tmp reg = case virtualId reg of
+  Just v -> if v <= tmp then v - 1 else tmp - 6
+  Nothing -> tmp - 6
+
+expand :: Body -> [MachineInst] -> Either String Body
+expand body@(Body tmp acc) code = case code of
+  [] -> Right body
+  [op] -> single body op
+  [first@(Constant r _), last] -> Right (Body (afterInput tmp r) (last : first : acc))
+  [first@(Native (AAddress r _)), last] -> Right (Body (afterInput tmp r) (last : first : acc))
+  [op, set@(Native (ACSet _ _))] ->
+    let next = case op of
+          Native (ACmp _ _) -> tmp
+          Native (ACmpI _ _) -> tmp
+          Native (AFCmp _ _) -> tmp
+          Native (AAdds _ _ _) -> tmp
+          Native (ASubs _ _ _) -> tmp
+          Native (AAddsI _ _ _) -> tmp
+          Native (ASubsI _ _ _) -> tmp
+          _ -> tmp - 6
+     in Right (Body next (set : op : acc))
+  _ -> Right (Body (tmp - 6) (L.foldlStrict (\xs x -> x : xs) acc code))
+
+selectInst :: Aliases -> Body -> LowInst -> Either String Body
+selectInst aliases body@(Body tmp _) i = case i of
+  LCopy dst ty x ->
+    let d = virtual ty dst
+     in single
+          body
+          ( case operand ty (resolve aliases x) of
+              Reg a -> Native (if isDouble ty then AFMov d a else AMov d a)
+              Literal n -> Constant d n
+              Symbol name -> Native (AAddress d name)
+          )
+  LBin dst ty op x y -> expand body (binary tmp dst ty op (resolve aliases x) (resolve aliases y))
+  LCmp dst ty op x y -> expand body (comparison tmp ty op (resolve aliases x) (resolve aliases y) [Native (ACSet (VW dst) (condition op))])
+  LSelect dst ty pred x y ->
+    case input tmp LI1 (resolve aliases pred) of
+      Input p cp -> case input (tmp - 1) ty (resolve aliases x) of
+        Input a ca -> case input (tmp - 2) ty (resolve aliases y) of
+          Input b cb ->
+            let emit = if isDouble ty then AFCSel else ACSel
+             in expand
+                  body
+                  ( L.append
+                      cp
+                      ( L.append
+                          ca
+                          ( L.append
+                              cb
+                              [Native (ACmpI p 0), Native (emit (virtual ty dst) a b CNE)]
+                          )
+                      )
+                  )
+  LUnary dst ty op x -> expand body (unary tmp dst ty op (resolve aliases x))
+  LOverflow dst flag op x y -> case overflow tmp dst flag op (resolve aliases x) (resolve aliases y) of
+    Left err -> Left err
+    Right code -> expand body code
+  LLoad dst ty base offset ->
+    let d = virtual ty dst
+        w = bitWidth ty
+        ptr = resolve aliases base
+        load b n = Native (ALoad w d b n)
+        normal = expand body (address tmp w ptr offset (\b n -> [load b n]))
+     in if w == 1
+          then expand body (address tmp 8 ptr offset (\b n -> [Native (ALoad 8 (VW (tmp - 3)) b n), Native (AAndI d (VW (tmp - 3)) 1)]))
+          else case ptr of
+            LReg v -> if memoryOffset w offset then single body (load (VInt v) offset) else normal
+            _ -> normal
+  LStore ty x base offset ->
+    let w = if bitWidth ty == 1 then 8 else bitWidth ty
+        ptr = resolve aliases base
+        source = case x of
+          LImm 0 -> Input (zeroFor ty) []
+          _ -> input tmp ty (resolve aliases x)
+     in case source of
+          Input a code ->
+            let store b n = Native (AStore w a b n)
+                normal = expand body (L.append code (address (tmp - 1) w ptr offset (\b n -> [store b n])))
+             in case (ptr, code) of
+                  (LReg v, []) -> if memoryOffset w offset then single body (store (VInt v) offset) else normal
+                  _ -> normal
+  LAlloca dst bytes align -> single body (FrameIndex (VInt dst) bytes align)
+  LCall results fn args -> single body (Call results (operand LPtr (resolve aliases fn)) (L.map (argument aliases) args))
+
+data Context = Context Aliases (IntMap LowBlock) String Int [(Int, LowType)] [LowType] Bool
+
+data EdgePlan = EdgePlan Int [MachineBlock]
+
+data Exit = Exit [MachineInst] [Int] [MachineBlock] Int
+
+copy :: (Int, LowType) -> LowValue -> (A64Reg, Operand)
+copy (dst, ty) x = (virtual ty dst, operand ty x)
+
+copies :: (IntMap LowBlock) -> LowEdge -> Either String [(A64Reg, Operand)]
+copies params (LowEdge target values) = case IM.lookup target params of
+  Nothing -> Left ("unknown block " ++ showInt target)
+  Just (LowBlock _ bindings _ _) ->
+    if L.length bindings == L.length values
+      then Right (L.zipWith copy bindings values)
+      else Left ("incorrect edge arity at block " ++ showInt target)
+
+-- Conditional transfers with arguments get a distinct edge block.
+-- This also handles branches where both arms target the same block
+-- with different actual parameters.
+edge :: (IntMap LowBlock) -> Int -> LowEdge -> Either String EdgePlan
+edge params fresh e = case e of
+  LowEdge target _ -> case copies params e of
+    Left err -> Left err
+    Right [] -> Right (EdgePlan target [])
+    Right moves -> Right (EdgePlan fresh [MachineBlock fresh [Parallel moves, Native (AB target)] [target]])
+
+data Cases = Cases [MachineInst] [Int] [MachineBlock] Int
+
+selectCases :: (IntMap LowBlock) -> Int -> LowType -> A64Reg -> [(Int, LowEdge)] -> LowEdge -> Either String Cases
+selectCases params tmp ty a arms fallback = case arms of
+  [] -> case edge params tmp fallback of
+    Left err -> Left err
+    Right (EdgePlan target blocks) -> Right (Cases [Native (AB target)] [target] blocks (tmp - 1))
+  (key, e) : more -> case edge params tmp e of
+    Left err -> Left err
+    Right (EdgePlan target blocks) ->
+      let n = mask ty key
+          b = virtual ty tmp
+          test =
+            if addImmediate n
+              then [Native (ACmpI a n)]
+              else [Constant b n, Native (ACmp a b)]
+       in case selectCases params (tmp - 1) ty a more fallback of
+            Left err -> Left err
+            Right (Cases code succs rest next) ->
+              Right (Cases (L.append test (Native (ACond CEQ target) : code)) (target : succs) (L.append blocks rest) next)
+
+selectTerm :: Context -> Int -> LowTerm -> Either String Exit
+selectTerm (Context aliases params name entry formals returns loop) tmp term =
+  let val = resolve aliases
+      mapped (LowEdge l xs) = LowEdge l (L.map val xs)
+      end code labels = Right (Exit code labels [] tmp)
+   in case term of
+        LRet values ->
+          if L.length returns == L.length values
+            then end [Return (L.zipWith (\ty x -> (ty, operand ty (val x))) returns values)] []
+            else Left "incorrect return arity"
+        LJump e -> case e of
+          LowEdge target _ -> case copies params (mapped e) of
+            Left err -> Left err
+            Right [] -> end [Native (AB target)] [target]
+            Right moves -> end [Parallel moves, Native (AB target)] [target]
+        LTryBump bytes mask yes no -> case (IM.lookup yes params, IM.lookup no params) of
+          (Just success@(LowBlock _ [(r, LPtr)] _ _), Just (LowBlock _ [] _ _)) ->
+            if validBumpInit bytes mask success
+              then -- A separate success-edge definition keeps a parameter of
+              -- a shared loop header alive on a failed reservation.
+                let temp = VInt tmp
+                    transfer = MachineBlock tmp [Parallel [(VInt r, Reg temp)], Native (AB yes)] [yes]
+                 in Right (Exit [Bump temp bytes mask tmp no] [tmp, no] [transfer] (tmp - 1))
+              else Left "invalid nursery allocation or initializer"
+          _ -> Left "invalid nursery bump edges"
+        LBranch cond yes no -> case edge params tmp (mapped yes) of
+          Left err -> Left err
+          Right (EdgePlan a left) -> case edge params (tmp - 1) (mapped no) of
+            Left err -> Left err
+            Right (EdgePlan b right) -> case input tmp LI1 (val cond) of
+              Input p code ->
+                let next = if L.null right then if L.null left && L.null code then tmp else tmp - 1 else tmp - 2
+                 in Right (Exit (L.append code [Native (ACBNZ p a), Native (AB b)]) [a, b] (L.append left right) next)
+        LSwitch ty x arms fallback -> case input tmp ty (val x) of
+          Input a initial -> case selectCases params (tmp - 1) ty a (L.map (\(key, e) -> (key, mapped e)) arms) (mapped fallback) of
+            Left err -> Left err
+            Right (Cases code succs blocks next) -> Right (Exit (L.append initial code) succs blocks next)
+        LTail fn args ->
+          let regular = end [Tail (operand LPtr (val fn)) (L.map (argument aliases) args)] []
+           in case fn of
+                LSymbol target ->
+                  if loop && eqString name target && L.length formals == L.length args
+                    then end [Parallel (L.zipWith copy formals (L.map (\(_, x) -> val x) args)), Native (AB entry)] [entry]
+                    else regular
+                _ -> regular
+        LTrap -> end [Native (ABrk 0)] []
+
+data Built = Built !Int [MachineBlock]
+
+appendInst :: Aliases -> Body -> LowInst -> Either String Body
+appendInst aliases body i = case aliasOf i of
+  Just (d, v) -> if v < d then Right body else selectInst aliases body i
+  Nothing -> selectInst aliases body i
+
+-- A call followed by an unchanged return may use the ordinary tail
+-- mechanism, including its stack-area and local-address restrictions.
+-- Match both the result order and each type, including mixed pairs.
+returned :: [(Int, LowType)] -> [(LowType, Operand)] -> Bool
+returned results values = case results of
+  [] -> L.null values
+  (v, t) : more -> case values of
+    (ty, Reg r) : rest -> case virtualId r of
+      Just n -> n == v && sameType t ty && returned more rest
+      Nothing -> False
+    _ -> False
+
+complete :: [MachineInst] -> [MachineInst] -> [MachineInst]
+complete rev suffix =
+  let prepend tail ops = L.foldlStrict (\xs x -> x : xs) tail ops
+      normal = prepend suffix rev
+   in case suffix of
+        [Return values] -> case rev of
+          Call results target args : more ->
+            if returned results values then prepend [Tail target args] more else normal
+          _ -> normal
+        _ -> normal
+
+appendBlock :: Context -> Built -> LowBlock -> Either String Built
+appendBlock context@(Context aliases _ _ _ _ _ _) (Built tmp rev) (LowBlock label _ body term) =
+  case L.foldEither (appendInst aliases) (Body tmp []) body of
+    Left err -> Left err
+    Right (Body n code) -> case selectTerm context n term of
+      Left err -> Left err
+      Right (Exit suffix succs edges next) ->
+        let block = MachineBlock label (complete code suffix) succs
+         in Right (Built next (L.foldlStrict (\xs x -> x : xs) (block : rev) edges))
+
+hasFrame :: LowBlock -> Bool
+hasFrame (LowBlock _ _ body _) =
+  L.any
+    ( \i -> case i of
+        LAlloca _ _ _ -> True
+        _ -> False
+    )
+    body
+
+-- A common diamond forwards one value on the fast path and replaces
+-- it by a unary call's result otherwise. Copy to the join parameter
+-- before its tag test. The slow arm has no other predecessor, reads
+-- only that same value, and overwrites the parameter before the join.
+-- This gives the source and destination disjoint intervals when the
+-- original value dies here. No call or load moves across the branch.
+guardTest :: Int -> Int -> Int -> Int -> [MachineInst] -> Maybe [MachineInst]
+guardTest src dst edgeLabel join body = case L.reverse body of
+  jump : Native (ACBNZ (VW test) label) : set@(Native (ACSet (VW flag) _)) : cmp@(Native (ACmpI (VInt n) 0)) : op@(Native (AAndI (VInt d) (VInt a) mask)) : before ->
+    let copyValue = Parallel [(VInt dst, Reg (VInt src))]
+        build prefix ops =
+          let suffix = copyValue : L.append ops [cmp, set, Native (ACBNZ (VW test) join), jump]
+           in Just (L.foldlStrict (\xs i -> i : xs) suffix prefix)
+     in if d /= n || flag /= test || label /= edgeLabel || d == dst || flag == dst
+          then Nothing
+          else
+            if a == src
+              then build before [Native (AAndI (VInt d) (VInt dst) mask)]
+              else case before of
+                Native (AMov (VInt cast) (VInt x)) : prefix ->
+                  if cast == a && cast /= dst && x == src
+                    then build prefix [Native (AMov (VInt cast) (VInt dst)), op]
+                    else Nothing
+                _ -> Nothing
+  _ -> Nothing
+
+-- The test has two successors, whereas each split and slow block
+-- has one. A private reservation has a distinct two-block pattern.
+-- Recognize both while
+-- reversing the accumulated blocks to avoid another list copy.
+guardedCopies :: [MachineBlock] -> [MachineBlock]
+guardedCopies blocks =
+  let note index target = if target < 0 then index else IM.insertWith (\_ _ -> True) target False index
+      record index (MachineBlock _ _ succs) = L.foldlStrict note index succs
+      shared = L.foldlStrict record IM.empty blocks
+      go acc pending = case pending of
+        [] -> acc
+        first : rest ->
+          let keep = go (first : acc) rest
+           in case pending of
+                MachineBlock slow [Call [(r, rt)] (Symbol fn) [(ty, Reg (VInt arg))], Parallel [(VInt result, Reg (VInt value))], Native (AB target)] _
+                  : MachineBlock split [Parallel [(VInt dst, Reg (VInt src))], Native (AB join)] _
+                  : MachineBlock label test [edgeId, fallback]
+                  : more ->
+                    if edgeId < 0 && edgeId == split && fallback == slow && r == value && arg == src && dst == result && join == target && dst /= src && L.not (IM.findWithDefault True slow shared)
+                      then case guardTest src dst split join test of
+                        Nothing -> keep
+                        Just code ->
+                          let call = Call [(r, rt)] (Symbol fn) [(ty, Reg (VInt dst))]
+                              done = Parallel [(VInt dst, Reg (VInt value))]
+                           in go (MachineBlock label code [join, slow] : MachineBlock slow [call, done, Native (AB join)] [join] : acc) more
+                      else keep
+                MachineBlock split [Parallel [(VInt dst, Reg (VInt src))], Native (AB join)] _
+                  : MachineBlock label test [edgeId, fallback]
+                  : more ->
+                    -- A private success block cannot dominate this
+                    -- reservation or the failure edge. Its raw parameter
+                    -- has no old value to preserve, so define it here.
+                    if edgeId < 0 && edgeId == split && src == split && L.not (IM.findWithDefault True join shared)
+                      then case L.reverse test of
+                        Bump (VInt t) bytes mask y n : prefix ->
+                          if t == src && y == split && n == fallback
+                            then
+                              let suffix = [Bump (VInt dst) bytes mask join n]
+                                  code = L.foldlStrict (\xs i -> i : xs) suffix prefix
+                               in go (MachineBlock label code [join, n] : acc) more
+                            else keep
+                        _ -> keep
+                      else keep
+                _ -> keep
+   in go [] blocks
+
+-- A register copy does not create an extra GC root. Both names hold
+-- the same bits, and the surviving interval acquires every use of the
+-- removed definition, including uses on edges and after calls.
+data Aliases = Aliases !(IntMap Int)
+
+aliasOf :: LowInst -> Maybe (Int, Int)
+aliasOf i = case i of
+  LCopy d _ (LReg v) -> Just (d, v)
+  LUnary d dest (LBitcast src) (LReg v) ->
+    if bitWidth src == bitWidth dest && isDouble src == isDouble dest
+      then Just (d, v)
+      else Nothing
+  -- Every narrow definition writes a W register. Calls and function
+  -- inputs are explicitly normalized at the ABI boundary. The X view
+  -- of an unsigned narrow result is therefore already zero extended.
+  LUnary d dest (LZExt src) (LReg v) ->
+    if bitWidth src < bitWidth dest && L.not (isDouble dest) then Just (d, v) else Nothing
+  LBin d LPtr LAdd (LReg v) (LImm 0) -> Just (d, v)
+  _ -> Nothing
+
+remember :: Aliases -> LowInst -> Aliases
+remember aliases i = case aliasOf i of
+  Nothing -> aliases
+  Just (d, v) ->
+    -- Valid LowIR permits any block ordering. Only collapse references
+    -- to lower ids, so even malformed inputs cannot create a cycle.
+    if v >= d
+      then aliases
+      else case aliases of
+        Aliases table -> Aliases (IM.insert d (IM.findWithDefault v v table) table)
+
+resolve :: Aliases -> LowValue -> LowValue
+resolve aliases x = case x of
+  LReg v -> case aliases of
+    Aliases table -> case IM.lookup v table of
+      Just n -> resolve aliases (LReg n)
+      Nothing -> x
+  _ -> x
+
+selectFunction :: LowFunction -> Either String MachineFunction
+selectFunction (LowFunction name _ params result blocks) =
+  case blocks of
+    [] -> Left "function without an entry block"
+    LowBlock first [] _ _ : _ ->
+      let scan state (LowBlock _ _ body _) = L.foldlStrict remember state body
+          aliases = L.foldlStrict scan (Aliases IM.empty) blocks
+          labels = IM.fromList (L.map (\block@(LowBlock n _ _ _) -> (n, block)) blocks)
+          context = Context aliases labels name first params result (L.not (L.any hasFrame blocks))
+       in if IM.size labels /= L.length blocks
+            then Left "duplicate block"
+            else case L.foldEither (appendBlock context) (Built (0 - 1) []) blocks of
+              Left err -> Left err
+              Right (Built _ rev) -> Right (MachineFunction name params result (guardedCopies rev))
+    _ -> Left "entry block has edge parameters"

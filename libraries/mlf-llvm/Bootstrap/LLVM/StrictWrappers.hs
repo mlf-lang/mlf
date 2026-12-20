@@ -116,3 +116,81 @@ optimize declarations constructors expression =
    in if S.null wrappers
         then expression
         else rewrite wrappers expression
+
+-- After optimizeChecked's final copy every binder has a distinct identity.
+-- In particular no anonymous parameter or pattern field can also be a
+-- worker. Prove unary sites from syntax first, and share the ordinary
+-- analysis for any constructors whose fields still need demand facts.
+-- A failed site rules out its constructor even if other sites are unknown.
+ownedCandidates :: [DataDecl] -> Map String (Int, Int) -> IR.CoreExpr -> Set String
+ownedCandidates declarations constructors expression =
+  let unary = L.concatMap single declarations
+      wanted = S.fromList compareString unary
+      arities = M.map L.snd constructors
+      detailed = candidates declarations constructors expression
+      -- Nothing is an unresolved site, distinct from an absent constructor.
+      meetSite a b = case a of
+        Just False -> a
+        Just True -> b
+        Nothing -> case b of
+          Just False -> b
+          _ -> Nothing
+      -- Anonymous parameters start with an empty known set. A case
+      -- removes its pattern fields from the set. They stay unknown
+      -- through applications until a seq, or until we leave this scope.
+      field blocked forced arg = case arg of
+        IR.CVar n -> case forced of
+          Just bound -> if IR.eqXName bound n then Just True else Nothing
+          Nothing -> if L.elem IR.eqXName n blocked then Just False else Nothing
+        _ -> if F.atom arities M.empty S.empty arg then Just True else Just False
+      observe blocked forced c args facts =
+        if S.member compareString c wanted
+          then
+            let flag = case args of
+                  [arg] -> if F.arity arities c == 1 then field blocked forced arg else Just False
+                  _ -> Just False
+                next = case M.lookup compareString c facts of
+                  Just old -> meetSite old flag
+                  Nothing -> flag
+             in seq next (M.insert compareString c next facts)
+          else facts
+      -- Let-bound lambdas are workers. Their strict parameter sets need
+      -- the demand analysis, so do not treat them as anonymous lambdas.
+      visitWorker facts term = case term of
+        IR.CLam _ _ body -> visitWorker facts body
+        _ -> visit [] Nothing facts term
+      visit blocked forced facts term =
+        seq
+          facts
+          ( case term of
+              IR.CLam n _ body -> visit [n] Nothing facts body
+              IR.CLet _ _ rhs body -> visit [] Nothing (visitWorker facts rhs) body
+              IR.CLetRec ds body -> visit [] Nothing (L.foldlStrict (\acc (_, _, rhs) -> visitWorker acc rhs) facts ds) body
+              IR.CCon c -> observe blocked forced c [] facts
+              IR.CApp _ _ -> case IR.applications term of
+                (IR.CPrim PSeq, [first, second]) -> visitSeq facts first second
+                (IR.CCon c, args) -> L.foldlStrict (visit blocked Nothing) (observe blocked forced c args facts) args
+                (fn, args) -> L.foldlStrict (visit blocked Nothing) (visit blocked Nothing facts fn) args
+              IR.CCase subj _ _ alts -> case IR.isSeqCore term of
+                Just (first, second) -> visitSeq facts first second
+                Nothing ->
+                  let alt acc (IR.CoreAlt pat body) = case pat of
+                        XConstructorPattern _ _ -> visit (IR.patternNames pat) Nothing acc body
+                        _ -> visit [] Nothing acc body
+                   in L.foldlStrict alt (visit [] Nothing facts subj) alts
+              _ -> L.foldlStrict (visit [] Nothing) facts (IR.subterms term)
+          )
+      visitSeq facts first second =
+        let ready = case first of IR.CVar n -> Just n; _ -> Nothing
+         in visit [] ready (visit [] Nothing facts first) second
+      sites = visit [] Nothing M.empty expression
+      accepted c = case M.lookup compareString c sites of
+        Just (Just flag) -> flag
+        Just Nothing -> S.member compareString c detailed
+        _ -> False
+   in S.fromList compareString (L.filter accepted unary)
+
+optimizeOwned :: [DataDecl] -> Map String (Int, Int) -> IR.CoreExpr -> IR.CoreExpr
+optimizeOwned declarations constructors expression =
+  let wrappers = ownedCandidates declarations constructors expression
+   in if S.null wrappers then expression else rewrite wrappers expression

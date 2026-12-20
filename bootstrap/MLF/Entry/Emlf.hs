@@ -19,6 +19,7 @@ import qualified Bootstrap.Host as Host
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.Map as SourceMap
 import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.NCG as NCG
 import qualified Bootstrap.Parser as SourceParser
 import qualified Bootstrap.Runtime as Runtime
 import qualified Bootstrap.Std as L
@@ -42,11 +43,13 @@ data Command
   = PrintSource Bool
   | RunSource
   | EmitSource
+  | EmitObject String
   | CheckTarget
   | RunTarget
   | RunProgramTarget
   | EmitTarget
   | EmitIOTarget
+  | EmitTargetObject Bool String
 
 fatal :: forall a. String -> IO a
 fatal message = ioBind (putErr (message ++ "\n")) (\ignored -> exitWith 1)
@@ -162,7 +165,18 @@ compileCrateLLVMInSession session verifyAll file prefix emission = do
       newtypeRows = Prepared.compiledNewtypes compiled
       link = ioBind (Prepared.linkCompiledCrateRetaining retained compiled) requireResult
   case emission of
-    DirectLLVM -> do checked <- link; printLLVM (emitExecutableWithNewtypes newtypeRows checked)
+    DirectLLVM -> do
+      path <- getEnv "MLF_CRATE_PROFILE"
+      if eqString path ""
+        then do checked <- link; printLLVM (emitExecutableWithNewtypes newtypeRows checked)
+        else do
+          -- Query profiles cover compilation of the individual crates.
+          -- Start this clock at the same final-link boundary as the disk path.
+          profile <- newCrateProfile path
+          linked <- Host.phaseIO profile "other_ms" (Prepared.linkCompiledCrateRetainingProfiled profile retained compiled)
+          case linked of
+            Left message -> do Host.writePhaseProfile path profile; fatal message
+            Right checked -> emitProfiledCrate path profile newtypeRows checked
     CachedLLVM cache report -> do
       checked <- link
       emitCachedCrateUsing
@@ -232,6 +246,8 @@ emitStage kind arguments = case kind of
   "checked" -> compileCrateCommand False arguments
   "llvm" -> emitLLVMStage arguments
   "library-llvm" -> emitLibraryStage arguments
+  "object" -> ioBind (PlanBuild.objectCommand False kind arguments) requireResult
+  "library-object" -> ioBind (PlanBuild.objectCommand False kind arguments) requireResult
   _ -> fatal crateUsage
 
 buildCommand mode paths arguments = case arguments of
@@ -247,7 +263,11 @@ verifiedBuild arguments = case arguments of
   "build" : "--emit" : kind : rest ->
     if eqString kind "checked"
       then compileCrateCommand True rest
-      else if eqString kind "llvm" then compileCrateLLVMCommand True rest else fatal crateUsage
+      else case kind of
+        "llvm" -> compileCrateLLVMCommand True rest
+        "object" -> ioBind (PlanBuild.objectCommand True kind rest) requireResult
+        "library-object" -> ioBind (PlanBuild.objectCommand True kind rest) requireResult
+        _ -> fatal crateUsage
   _ -> fatal crateUsage
 
 runArgs :: PreludeMode -> [String] -> [String] -> IO ()
@@ -284,6 +304,7 @@ executableBuildArguments arguments =
     first : _ ->
       eqString first "-o"
         || eqString first "--build-dir"
+        || O.starts "--backend=" first
         || (stringLength first > 0 && stringCodeAt first 0 /= 45)
 
 emitCheckedCrate rest = case rest of
@@ -308,10 +329,16 @@ runOrdinaryArgs mode paths arguments =
         "--type" : rest -> source (PrintSource True) [] rest
         "--run" : rest -> runWith (source RunSource) rest
         "--emit-llvm" : rest -> source EmitSource [] rest
+        "--emit-object" : "--object" : path : rest -> source (EmitObject path) [] rest
+        "--emit-object" : _ -> fatal "expected --emit-object --object PATH [FILE | --expr SOURCE]"
         "--emit-llvm-gc" : rest -> source EmitSource [] rest
         "--check" : rest -> targetCommand CheckTarget [] rest
         "--run-xmlf" : rest -> runWith (targetCommand RunTarget) rest
         "--run-program-xmlf" : rest -> runWith (targetCommand RunProgramTarget) rest
+        "--xmlf-to-object" : "--object" : path : rest -> targetCommand (EmitTargetObject False path) [] rest
+        "--xmlf-to-object-io" : "--object" : path : rest -> targetCommand (EmitTargetObject True path) [] rest
+        "--xmlf-to-object" : _ -> fatal "expected --xmlf-to-object --object PATH [XMLF_FILE]"
+        "--xmlf-to-object-io" : _ -> fatal "expected --xmlf-to-object-io --object PATH [XMLF_FILE]"
         "--xmlf-to-llvm" : rest -> targetCommand EmitTarget [] rest
         "--xmlf-to-llvm-gc" : rest -> targetCommand EmitTarget [] rest
         "--xmlf-to-llvm-io" : rest -> targetCommand EmitIOTarget [] rest
@@ -377,29 +404,41 @@ emitCachedCrateUsing generate cache report checked = do
         printLLVM (L.mapEither CrateCodegen.codeChunks saved)
 
 -- This diagnostic file is separate from LLVM and all cache identities.
+newCrateProfile profilePath =
+  if eqString profilePath ""
+    then ioReturn Nothing
+    else
+      Host.newPhaseProfile
+        [ "read_ms",
+          "decode_ms",
+          "validate_ms",
+          "prelude_check_ms",
+          "link_ms",
+          "final_check_ms",
+          "optimize_ms",
+          "emit_ms",
+          "other_ms",
+          "wire_decode_ms",
+          "syntax_decode_ms",
+          "image_decode_ms",
+          "metadata_hash_ms",
+          "reference_validate_ms",
+          "fragment_validate_ms"
+        ]
+
+emitProfiledCrate profilePath profile newtypeRows checked = do
+  prepared <- case checkExecutable checked of
+    Left message -> ioReturn (Left message)
+    Right () -> LLVM.prepareCheckedWithNewtypesProfiled newtypeRows profile False checked
+  case prepared of
+    Left message -> do Host.writePhaseProfile profilePath profile; fatal message
+    Right entry -> do
+      Host.phaseIO profile "emit_ms" (printLLVM (LLVM.emitPreparedChunks entry))
+      Host.writePhaseProfile profilePath profile
+
 crateCommand command args file = do
   profilePath <- getEnv "MLF_CRATE_PROFILE"
-  profile <-
-    if eqString profilePath ""
-      then ioReturn Nothing
-      else
-        Host.newPhaseProfile
-          [ "read_ms",
-            "decode_ms",
-            "validate_ms",
-            "prelude_check_ms",
-            "link_ms",
-            "final_check_ms",
-            "optimize_ms",
-            "emit_ms",
-            "other_ms",
-            "wire_decode_ms",
-            "syntax_decode_ms",
-            "image_decode_ms",
-            "metadata_hash_ms",
-            "reference_validate_ms",
-            "fragment_validate_ms"
-          ]
+  profile <- newCrateProfile profilePath
   result <- Host.phaseIO profile "other_ms" (Prepared.linkCrateFileWithNewtypesProfiled profile file)
   case result of
     Left message -> do Host.writePhaseProfile profilePath profile; fatal message
@@ -408,15 +447,7 @@ crateCommand command args file = do
         putStrLn (Pretty.prettyTerm (Checked.term checked))
         Host.writePhaseProfile profilePath profile
       RunSource -> do Host.writePhaseProfile profilePath profile; runExecutable args checked
-      EmitSource -> do
-        prepared <- case checkExecutable checked of
-          Left message -> ioReturn (Left message)
-          Right () -> LLVM.prepareCheckedWithNewtypesProfiled newtypeRows profile False checked
-        case prepared of
-          Left message -> do Host.writePhaseProfile profilePath profile; fatal message
-          Right entry -> do
-            Host.phaseIO profile "emit_ms" (printLLVM (LLVM.emitPreparedChunks entry))
-            Host.writePhaseProfile profilePath profile
+      EmitSource -> emitProfiledCrate profilePath profile newtypeRows checked
       _ -> fatal "invalid crate command"
 
 splitArguments :: [String] -> ([String], [String])
@@ -448,6 +479,12 @@ sourceCommand mode paths command args arguments = case parseSource True argument
           putStrLn (Pretty.prettyTerm (Prepared.compiledTerm result))
         RunSource -> runExecutable args (Prepared.checkedTerm result)
         EmitSource -> printLLVM (emitExecutableWithNewtypes (Prepared.frontendNewtypes result) (Prepared.checkedTerm result))
+        EmitObject output -> do
+          NativeCommand.protectObject output (L.map L.fst (Prepared.compiledInputs result))
+          let checked = Prepared.checkedTerm result
+          _ <- requireResult (checkExecutable checked)
+          bytes <- ioBind (CrateCodegen.emitCheckedObject NCG.emitObject (Prepared.frontendNewtypes result) checked) requireResult
+          NativeCommand.writeObject output bytes
         _ -> fatal "invalid source command"
 
 -- Use the normal file compiler, printer and target checker with each row's
@@ -543,6 +580,17 @@ targetCommand command args arguments = case parseSource False arguments of
             case result of { Left message -> panic message; Right _ -> ioReturn () }
           EmitTarget -> printLLVM (LLVM.emitLLVMChunks term)
           EmitIOTarget -> printLLVM (LLVM.emitLLVMIOChunks term)
+          EmitTargetObject requireIO output -> do
+            checked <- case Checked.check term of
+              Left message -> fatal ("target verification failed: " ++ message)
+              Right value -> ioReturn value
+            prepared <- requireResult (LLVM.prepareChecked requireIO checked)
+            let inputs = case source of
+                  Prepared.SourceFile path -> [path]
+                  _ -> []
+            NativeCommand.protectObject output inputs
+            bytes <- ioBind (CrateCodegen.lowerRootObject NCG.emitObject (LLVM.preparedNativeUnit prepared)) requireResult
+            NativeCommand.writeObject output bytes
           _ -> fatal "invalid target command"
 
 checkExecutable :: Checked.CheckedTerm -> Either String ()
@@ -671,7 +719,7 @@ usage =
     ++ "Use emlf --version for the compiler version or emlf --help tools for stage and package commands.\n\n"
     ++
     -- Package managers and benchmark tools probe these exact words.
-    "Tool capabilities: --implementation-identity crate-build-v1 build --codegen-cache --query-report --native-target-flags --link-mode --native-request retained-native-library-v1 unified-dag-session-v1\n"
+    "Tool capabilities: --implementation-identity crate-build-v1 build --codegen-cache --query-report --native-target-flags --link-mode --native-request retained-native-library-v1 unified-dag-session-v1 mlf-ncg-darwin-arm64-v1\n"
 
 toolsUsage :: String
 toolsUsage =
@@ -691,12 +739,17 @@ toolsUsage =
     ++ "  emlf --native-target-flags TRIPLE\n"
     ++ "Use the link inputs from --native-install-info with --emit-native-llvm.\n\n"
     ++ "Executable compilation also accepts emlf --compile FILE -o OUTPUT.\n"
+    ++ "  emlf build [--backend=llvm|mlf-ncg] FILE -o OUTPUT [--build-dir FRESH]\n"
     ++ "Compiler identity\n  emlf --implementation-identity\n  emlf --executable-sha256\n"
 
 crateUsage :: String
 crateUsage =
   "Crate compilation\n"
     ++ "  emlf build --plan FILE [--target NAME] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] -o OUTPUT\n"
+    ++ "  emlf --emit-object --object PATH [FILE | --expr SOURCE]  Write a Darwin arm64 object.\n"
+    ++ "  emlf build --emit object --object PATH [--steps PLAN] SPEC -o PREFIX [--codegen-cache DIR --query-report FILE | --native-request FILE]\n"
+    ++ "  emlf build --emit object --object PATH --interface FILE.mlfci [--cache DIR --query-report FILE | --native-request FILE]\n"
+    ++ "  emlf build --emit library-object --object PATH (FILE.mlfci | SPEC -o PREFIX) --native-request FILE [--closure-report FILE]\n"
     ++ "  emlf build --emit checked|llvm SPEC -o PREFIX [--codegen-cache DIR --query-report FILE]\n"
     ++ "  emlf build --emit llvm --steps PLAN SPEC -o PREFIX\n"
     ++ "  emlf build --emit llvm --interface FILE.mlfci [--cache DIR --query-report FILE]\n"

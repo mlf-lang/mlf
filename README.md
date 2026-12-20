@@ -96,6 +96,8 @@ emlf examples/modules/Main.emlf -o .mlf-build/points
 
 The `-o` command prints the path to `receipt.json`. It records the output
 hash and whether the compiler reused the runtime.
+See the [experimental Darwin arm64 backend](docs/native-build.md) for
+direct object generation, separate compilation and LLVM fallback.
 
 To inspect xMLF, save it to a file. `--check` prints the checked target type
 without repeating source inference:

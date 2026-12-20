@@ -13,6 +13,7 @@ module Bootstrap.LLVM.Analysis where
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.LLVM.Core as Core
+import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.RuntimeIR as IR
@@ -43,21 +44,26 @@ entrySummary (WorkerFunction args body captured demanded entry) = entry
 entryOrder :: WorkerFunction -> [XName]
 entryOrder f = demandNames (entrySummary f)
 
+-- The application collector already indexes free names in signed identity
+-- order and keeps the first representative. Consumers here need a list,
+-- so avoid building a Set just to traverse it again.
+freeNames :: IR.CoreExpr -> [XName]
+freeNames term = IM.elems (O.applicationFree IS.empty IM.empty term)
+
 needed :: Map XName WorkerFunction -> IR.CoreExpr -> Set XName
-needed functions expression = neededFree functions (IR.free expression)
+needed = neededExcluding IS.empty
 
 neededExcluding :: IntSet -> Map XName WorkerFunction -> IR.CoreExpr -> Set XName
-neededExcluding excluded functions expression =
-  if IS.null excluded
-    then needed functions expression
-    else neededFreeExcluding excluded functions (IR.free expression)
+neededExcluding excluded functions expression = neededNames excluded functions (freeNames expression)
 
-neededFree functions names = S.unions IR.compareXName (L.map (neededName functions) (S.toList names))
+neededFree functions names = neededFreeExcluding IS.empty functions names
 
-neededFreeExcluding excluded functions names =
-  if IS.null excluded
-    then neededFree functions names
-    else S.unions IR.compareXName (L.map (neededNameExcluding excluded functions) (S.toList names))
+neededFreeExcluding excluded functions names = neededNames excluded functions (S.toList names)
+
+neededNames :: IntSet -> Map XName WorkerFunction -> [XName] -> Set XName
+neededNames excluded functions names =
+  let expand = if IS.null excluded then neededName functions else neededNameExcluding excluded functions
+   in S.unions IR.compareXName (L.map expand names)
 
 neededName :: Map XName WorkerFunction -> XName -> Set XName
 neededName functions name =
@@ -74,24 +80,34 @@ neededNameExcluding excluded functions name =
 children :: IR.CoreExpr -> [IR.CoreExpr]
 children expression = IR.subterms expression
 
-bindings :: IR.CoreExpr -> [(XName, IR.CoreExpr)]
-bindings expression =
-  case expression of
-    IR.CLet name _ a _ -> [(name, a)]
-    IR.CLetRec ds _ -> L.map (\(name, _, a) -> (name, a)) ds
-    _ -> []
-
 collectBinding :: (XName, IR.CoreExpr) -> Map XName WorkerFunction -> Map XName WorkerFunction
 collectBinding (name, rhs) fs =
   case IR.lambdas rhs of
     ([], _) -> fs
     (args, body) -> M.insert IR.compareXName name (WorkerFunction args body [] S.empty (EntryDemand [] False)) fs
 
+-- Accumulate lambda bindings in reverse preorder, then insert them once.
+-- This preserves the leftmost binder and spelling on duplicate identities,
+-- including bindings in one recursive group. Traversing the tree with an
+-- explicit stack avoids a partial worker map at every application node.
 collect :: IR.CoreExpr -> Map XName WorkerFunction
 collect expression =
-  M.unions
-    IR.compareXName
-    (L.foldr collectBinding M.empty (bindings expression) : L.map collect (children expression))
+  let remember stack name rhs = case rhs of
+        IR.CLam _ _ _ -> (name, rhs) : stack
+        _ -> stack
+      visit stack pending = case pending of
+        [] -> L.foldlStrict (\m pair -> collectBinding pair m) M.empty stack
+        node : rest -> case node of
+          IR.CLam _ _ body -> visit stack (body : rest)
+          IR.CApp fn arg -> visit stack (fn : arg : rest)
+          IR.CLet name _ rhs body ->
+            let next = remember stack name rhs
+             in seq next (visit next (rhs : body : rest))
+          IR.CLetRec defs body ->
+            let next = L.foldlStrict (\seen (name, _, rhs) -> remember seen name rhs) stack defs
+             in seq next (visit next (L.foldr (\(_, _, rhs) todo -> rhs : todo) (body : rest) defs))
+          _ -> visit stack (L.append (children node) rest)
+   in visit [] [expression]
 
 -- A callback may contain another callback as an argument. Analyze their
 -- bodies inside out so outer lambdas can use the inner lexical free set.
@@ -231,13 +247,76 @@ captureFixed = captureFixedExcluding IS.empty
 
 captureFixedExcluding :: IntSet -> Map XName WorkerFunction -> Map XName WorkerFunction
 captureFixedExcluding excluded fs =
-  captureIndexedExcluding
-    excluded
-    ( M.map
-        (\f -> (S.toList (IR.free (functionBody f)), S.fromList IR.compareXName (parameters f)))
+  -- Pre-seeded tables can lose captures. Use the general fixed point for
+  -- those callers, and the monotone worklist for newly collected workers.
+  if L.all (\f -> L.null (captures f)) (M.elems fs)
+    then captureCollected excluded fs
+    else
+      captureIndexedExcluding
+        excluded
+        ( M.map
+            (\f -> (freeNames (functionBody f), S.fromList IR.compareXName (parameters f)))
+            fs
+        )
         fs
-    )
-    fs
+
+-- Freshly collected workers start with no captures. Each local free name
+-- seeds one set. A reference to another worker instead records a reverse
+-- edge, including the parameters that stop propagation at this caller.
+-- Send each newly discovered capture across each edge at most once.
+captureCollected :: IntSet -> Map XName WorkerFunction -> Map XName WorkerFunction
+captureCollected excluded fs =
+  let ids = IS.fromDistinctAscList (L.map IR.xNameId (M.keys fs))
+      seed (edges, known, pending) caller f =
+        let key = IR.xNameId caller
+            names = freeNames (functionBody f)
+            params = S.fromList IR.compareXName (parameters f)
+            visit (index, own) name =
+              let ident = IR.xNameId name
+               in if IS.member ident ids
+                    then
+                      if ident == key
+                        then (index, own)
+                        else
+                          let next = IM.insertWith L.append ident [(key, params)] index
+                           in seq next (next, own)
+                    else
+                      if IS.member ident excluded || S.member IR.compareXName name params
+                        then (index, own)
+                        else (index, name : own)
+         in case L.foldlStrict visit (edges, []) names of
+              (index, []) -> (index, known, pending)
+              (index, own) ->
+                let values = S.fromDistinctAscList (L.reverse own)
+                    next = IM.insert key values known
+                 in seq values (seq next (index, next, (key, values) : pending))
+      propagate index known pending = case pending of
+        [] -> known
+        (key, values) : rest ->
+          let delta = S.toList values
+              update (current, stack) (caller, params) =
+                let old = IM.findWithDefault S.empty caller current
+                    wanted name = L.not (S.member IR.compareXName name params || S.member IR.compareXName name old)
+                    new = S.fromDistinctAscList (L.filter wanted delta)
+                 in if S.null new
+                      then (current, stack)
+                      else
+                        let added = S.union IR.compareXName old new
+                            next = IM.insert caller added current
+                         in seq added (seq next (next, (caller, new) : stack))
+           in case L.foldlStrict update (known, rest) (IM.findWithDefault [] key index) of
+                (next, stack) -> propagate index next stack
+      publish table name f = case IM.lookup (IR.xNameId name) table of
+        Nothing -> f
+        Just captured ->
+          WorkerFunction
+            (parameters f)
+            (functionBody f)
+            (S.toList captured)
+            (strict f)
+            (entrySummary f)
+   in case M.foldlWithKeyStrict seed (IM.empty, IM.empty, []) fs of
+        (index, known, pending) -> M.mapWithKey (publish (propagate index known pending)) fs
 
 captureIndexed ::
   Map XName ([XName], Set XName) ->

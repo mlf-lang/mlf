@@ -15,7 +15,7 @@ Public installations default to GHC `-O2`; explicit `--bootstrap-only` and
 `--optimization 0` or `--optimization 2` is honored on either route. Native crate and
 runtime objects always use ordinary Clang `-O2`. User files can reuse checked
 declaration groups under `.mlf-build/cache/source-roots/` in the working
-directory. Each native invocation emits user LLVM, compiles it with Clang
+directory. By default, each native invocation emits user LLVM, compiles it with Clang
 `-O2`, and links the installed objects. Explicit module search paths take
 precedence over the installation's default source roots.
 
@@ -111,7 +111,7 @@ For a fixed native installation, add `--native-config CONFIG.json`. This is an
 installation step: no user program is supplied. The config contains `clang`,
 `runtime_flags` (joined `-I...`/`-D...` arguments), and `link_args` (absolute
 library files and optional `-lm`). Use explicit GMP and GC library filenames so
-link dependency identities are unambiguous. The installer asks
+link dependency identities are unambiguous. The default installer asks
 `NativeCrate.emitLibrary` to emit each nonbuiltin checked crate. Eligible crates
 produce `library-N.ll` and `library-N.o`; unsupported crates retain their typed
 contract and reason and are supplied as checked IR. It compiles eligible
@@ -120,6 +120,20 @@ GHC producer and native outputs, and compares same-path bytes before sealing
 `MLF.PreparedNativeData`. The installation receipt is `MLF-NATIVE-INSTALL-2`.
 The final compiler still goes through the full normal GHC build, shared
 syntax/signature checks and builtin/prepared gates.
+
+On Darwin arm64, adding `"backend": "mlf-ncg"` to the native configuration
+selects the in-process Mach-O producer for installed libraries. Each eligible
+crate emits `library-N.o` directly. Clang supplies a C target-layout probe and
+compiles the runtime. Both independent producer runs must agree on provider
+contracts and all object bytes. The sealed registry binds the object layout,
+CPU, code generator and runtime ABI. An omitted backend or `"backend": "llvm"`
+retains the LLVM producer.
+
+Select the user program's backend independently with
+`emlf build --backend=mlf-ncg FILE -o OUTPUT`. The build receipt records
+the producer, object digest, runtime and link inputs. The user object is
+verified before and after linking. Pass `--backend=llvm` in a fresh build
+directory to compare against the default.
 
 The `MLF-NATIVE-INSTALLATION-1` manifest contains a provider array and a separate
 runtime record, object and link-library hashes, target layout, Clang identity,
@@ -133,8 +147,10 @@ inputs. File roots reuse checked groups through the crate session. The shared
 native dependency runner validates each provider against its checked interface
 and can independently choose IR when a provider object is missing, damaged, or
 incompatible. A damaged runtime or required link input is an error. The native
-program driver emits the user LLVM, compiles it with Clang `-O2`, and links only
-the selected provider objects and runtime. Report installation and per-program
+program driver uses LLVM and Clang `-O2` by default. The experimental
+[Darwin arm64 backend](../../docs/native-build.md) emits the user object
+directly. Both paths link the selected providers and runtime. Report
+installation and per-program
 costs separately. Standalone LLVM emission composes checked IR.
 
 This is local reproducible-build evidence, not a signing authority: modifying

@@ -10,8 +10,12 @@
 
 module MLF.NativeBuild (run, protect, destinationPath, freshDirectory, allocateDirectory) where
 
+import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.CompilerCore as Core
+import qualified Bootstrap.CrateCodegen as Codegen
 import qualified Bootstrap.LLVM as LLVM
+import qualified Bootstrap.NCG as NCG
+import qualified Bootstrap.Native.Prepare as Prepare
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
 import qualified MLF.PreparedCompiler as Prepared
@@ -28,51 +32,61 @@ fatal message = do putErr ("emlf: " ++ message ++ "\n"); exitWith 1; panic "exit
 
 require condition message = if condition then ioReturn () else fatal message
 
-data Options = Options PreludeMode [String] String String String
+data Options = Options PreludeMode [String] String String String String
 
 parse :: Options -> [String] -> Either String Options
 parse options args = case args of
   [] -> case options of
-    Options _ _ source output _ ->
+    Options _ _ source output _ _ ->
       if eqString source "" || eqString output ""
         then Left "usage: emlf [-i DIR ...] SOURCE -o OUTPUT [--build-dir FRESH]"
         else Right options
-  argument : rest -> case options of
-    Options mode paths source output build ->
-      if eqString argument "-o"
-        then case rest of
-          value : tail ->
-            if eqString output ""
-              then parse (Options mode paths source value build) tail
-              else Left "duplicate output option"
-          _ -> Left "-o requires an output path"
-        else
-          if eqString argument "--build-dir"
-            then case rest of
-              value : tail ->
-                if eqString build ""
-                  then parse (Options mode paths source output value) tail
-                  else Left "duplicate build directory"
-              _ -> Left "--build-dir requires a fresh directory"
-            else
-              if eqString argument "-i"
-                then case rest of
-                  value : tail -> parse (Options mode (S.snoc paths value) source output build) tail
-                  _ -> Left "-i requires a module search directory"
-                else
-                  if O.starts "-i" argument && stringLength argument > 2
-                    then
-                      parse (Options mode (S.snoc paths (O.drop 2 argument)) source output build) rest
-                    else
-                      if eqString argument "--no-prelude"
-                        then parse (Options NoImplicitPrelude paths source output build) rest
-                        else
-                          if O.starts "-" argument
-                            then Left ("unknown compilation option: " ++ argument)
-                            else
-                              if eqString source ""
-                                then parse (Options mode paths argument output build) rest
-                                else Left "executable compilation accepts exactly one source file"
+  argument : rest ->
+    if O.starts "--backend=" argument
+      then case options of
+        Options mode paths source output build previous -> do
+          let backend = O.drop 10 argument
+          S.ensure (eqString previous "") "duplicate --backend"
+          S.ensure (Build.supportedBackend backend) ("unknown backend: " ++ backend)
+          parse (Options mode paths source output build backend) rest
+      else parseArgument options argument rest
+
+parseArgument options argument rest = case options of
+  Options mode paths source output build backend ->
+    if eqString argument "-o"
+      then case rest of
+        value : tail ->
+          if eqString output ""
+            then parse (Options mode paths source value build backend) tail
+            else Left "duplicate output option"
+        _ -> Left "-o requires an output path"
+      else
+        if eqString argument "--build-dir"
+          then case rest of
+            value : tail ->
+              if eqString build ""
+                then parse (Options mode paths source output value backend) tail
+                else Left "duplicate build directory"
+            _ -> Left "--build-dir requires a fresh directory"
+          else
+            if eqString argument "-i"
+              then case rest of
+                value : tail -> parse (Options mode (S.snoc paths value) source output build backend) tail
+                _ -> Left "-i requires a module search directory"
+              else
+                if O.starts "-i" argument && stringLength argument > 2
+                  then
+                    parse (Options mode (S.snoc paths (O.drop 2 argument)) source output build backend) rest
+                  else
+                    if eqString argument "--no-prelude"
+                      then parse (Options NoImplicitPrelude paths source output build backend) rest
+                      else
+                        if O.starts "-" argument
+                          then Left ("unknown compilation option: " ++ argument)
+                          else
+                            if eqString source ""
+                              then parse (Options mode paths argument output build backend) rest
+                              else Left "executable compilation accepts exactly one source file"
 
 exists path = do file <- fileExists path; dir <- directoryExists path; ioReturn (file || dir)
 
@@ -253,8 +267,81 @@ standaloneStackFlags system =
         then ["-Wl,--stack,268435456", "-lshell32", "-Wl,--no-insert-timestamp"]
         else []
 
-runStandalone :: PreludeMode -> [String] -> String -> String -> String -> IO ()
-runStandalone selected roots sourceText outputText requestedBuild = do
+data Product = LLVMSource [String] | ObjectUnit Prepare.PreparedNativeUnit
+
+prepareProduct direct compilation =
+  let rows = Prepared.frontendNewtypes compilation
+      checked = Prepared.checkedTerm compilation
+   in if direct
+        then S.mapEither (S.compose ObjectUnit LLVM.preparedNativeUnit) (LLVM.prepareCheckedWithNewtypes rows True checked)
+        else S.mapEither LLVMSource (LLVM.emitCheckedChunksWithNewtypes rows True checked)
+
+generateProduct build receipt compiler clang target flags product = case product of
+  LLVMSource chunks -> do
+    writeFile (build ++ "/program.ll") (S.concatStrings chunks)
+    runPhase
+      build
+      receipt
+      "llvm"
+      (S.append [clang, "-O2", "-Wno-override-module"] (S.append flags ["-c", build ++ "/program.ll", "-o", build ++ "/program.o"]))
+  ObjectUnit unit -> do
+    -- The platform probe is independent of MLF code generation. Never hand
+    -- the machine code or a serialization of the prepared unit to a compiler.
+    probed <- runPhase build receipt "target" [clang, "-dumpmachine"]
+    triple <- ioBind (readFile (build ++ "/target.stdout")) (S.compose ioReturn O.trim)
+    if S.not (O.starts "arm64-apple-darwin" triple || O.starts "arm64-apple-macos" triple)
+      || S.not (eqString target "" || O.starts "arm64-apple-macos" target)
+      then failBuild build probed "mlf-ncg requires Darwin arm64"
+      else ioReturn ()
+    let object = build ++ "/program.o"
+    producer <- fileDigest compiler
+    result <- Codegen.lowerRootObject NCG.emitObject unit
+    bytes <- S.either (failBuild build probed) ioReturn result
+    written <- Storage.writeRawAtomic object bytes
+    _ <- S.either (failBuild build probed) ioReturn written
+    digest <- byteArrayDigest bytes
+    let updated =
+          J.object
+            ( S.append
+                [ ("backend", J.str Codegen.objectBackend),
+                  ("producer", Build.obj2 "path" (J.str compiler) "sha256" (J.str producer)),
+                  ("object", Build.obj2 "path" (J.str object) "sha256" (J.str digest)),
+                  ("codegen", Build.objectFormat),
+                  ("runtime_abi", J.str Prepare.runtimeAbi),
+                  ("object_jobs", J.num 1)
+                ]
+                (J.items probed)
+            )
+    verifyProduct build updated
+    save build updated
+    ioReturn updated
+
+verifyProduct build receipt =
+  if J.has "object" receipt
+    then do
+      let verify name = do
+            let input = J.get name receipt
+            actual <- fileDigest (J.getText "path" "" input)
+            if eqString actual (J.getText "sha256" "" input)
+              then ioReturn ()
+              else failBuild build receipt ("direct " ++ name ++ " changed during compilation")
+      verify "producer"
+      verify "object"
+    else ioReturn ()
+
+finalProduct build receipt = do
+  digest <- fileDigest (build ++ "/program.o")
+  let updated = J.set "user_object_sha256" (J.str digest) receipt
+  if J.has "object" receipt
+    then do
+      verifyProduct build receipt
+      ioReturn updated
+    else do
+      llvm <- fileDigest (build ++ "/program.ll")
+      ioReturn (J.set "llvm_sha256" (J.str llvm) updated)
+
+runStandalone :: Bool -> PreludeMode -> [String] -> String -> String -> String -> IO ()
+runStandalone direct selected roots sourceText outputText requestedBuild = do
   source <- canonicalPath sourceText
   present <- fileExists source
   require present ("source file missing: " ++ source)
@@ -272,9 +359,9 @@ runStandalone selected roots sourceText outputText requestedBuild = do
       let sourceInputs = Prepared.compiledInputs value
       protect output (S.map S.fst sourceInputs)
       _ <- validateSources sourceInputs
-      case LLVM.emitCheckedChunksWithNewtypes (Prepared.frontendNewtypes value) True (Prepared.checkedTerm value) of
+      case prepareProduct direct value of
         Left msg -> fatal msg
-        Right chunks -> do
+        Right product -> do
           let selectedBuild =
                 if eqString requestedBuild ""
                   then O.join (O.parent output) (".emlf-" ++ O.base output ++ "-")
@@ -331,6 +418,7 @@ runStandalone selected roots sourceText outputText requestedBuild = do
           systemText <- Build.raw probeDir ["/usr/bin/uname", "-s"]
           machineText <- Build.raw probeDir ["/usr/bin/uname", "-m"]
           let system = O.trim systemText; machine = O.trim machineText
+          require (S.not direct || (eqString system "Darwin" && eqString machine "arm64")) "mlf-ncg requires Darwin arm64"
           gmpText <- Build.raw probeDir (S.append [pkg] (O.words "--cflags --libs gmp"))
           let gmpFlags = Build.flags gmpText
           gmp <- Build.flagIdentity gmpFlags
@@ -363,17 +451,11 @@ runStandalone selected roots sourceText outputText requestedBuild = do
                     ("compiler", J.str compiler),
                     ("runtime", J.str runtime),
                     ("fresh_user_compilation", J.Boolean True),
-                    ("llvm_jobs", J.num 1),
+                    ("llvm_jobs", J.num (if direct then 0 else 1)),
                     ("commands", J.array [])
                   ]
           save build initial
-          writeFile (build ++ "/program.ll") (S.concatStrings chunks)
-          afterLLVM <-
-            runPhase
-              build
-              initial
-              "llvm"
-              [clang, "-O2", "-Wno-override-module", "-c", build ++ "/program.ll", "-o", build ++ "/program.o"]
+          generated <- generateProduct build initial compiler clang "" [] product
           libsDir <- resolveStandaloneLibs compiler
           if S.not (eqString libsDir "")
             then do
@@ -446,7 +528,7 @@ runStandalone selected roots sourceText outputText requestedBuild = do
                                 ( J.set
                                     "runtime_archives"
                                     archives
-                                    (J.set "fallback_reason" (J.str "") afterLLVM)
+                                    (J.set "fallback_reason" (J.str "") generated)
                                 )
                             )
                         )
@@ -472,7 +554,7 @@ runStandalone selected roots sourceText outputText requestedBuild = do
                       r1 <-
                         runPhase
                           build
-                          afterLLVM
+                          generated
                           "runtime-core"
                           (S.append [clang] (S.append commonFlags ["-MD", "-MT", "core.o", "-MF", coreD, "-c", O.join runtimeDir "mlf_runtime_core.c", "-o", coreO]))
                       r2 <-
@@ -494,7 +576,7 @@ runStandalone selected roots sourceText outputText requestedBuild = do
                       r1 <-
                         runPhase
                           build
-                          afterLLVM
+                          generated
                           "runtime"
                           (S.append [clang] (S.append commonFlags ["-MD", "-MT", "runtime.o", "-MF", runtimeD, "-c", runtime, "-o", runtimeO]))
                       ioReturn (r1, [runtimeO], [runtimeD])
@@ -520,10 +602,19 @@ runStandalone selected roots sourceText outputText requestedBuild = do
                         )
                 save build updated
                 ioReturn (updated, freshObjects, [])
+          verifyProduct build afterRuntime
+          runtimeInputs <-
+            if direct && S.null archivePairs
+              then S.mapM (\path -> do digest <- fileDigest path; ioReturn (path, digest)) linkItems
+              else ioReturn archivePairs
+          let ready =
+                if direct
+                  then J.set "runtime_inputs" (J.array (S.map (\(path, digest) -> Build.obj2 "path" (J.str path) "sha256" (J.str digest)) runtimeInputs)) afterRuntime
+                  else afterRuntime
           afterLink <-
             runPhase
               build
-              afterRuntime
+              ready
               "link"
               ( S.append
                   [clang, "-O2", "-Wno-override-module", build ++ "/program.o"]
@@ -532,7 +623,8 @@ runStandalone selected roots sourceText outputText requestedBuild = do
                       (S.append libraries (S.append ["-lm"] (S.append (standaloneStackFlags system) ["-o", build ++ "/program"])))
                   )
               )
-          _ <- validateFiles archivePairs
+          _ <- validateFiles runtimeInputs
+          completed <- finalProduct build afterLink
           sourceRows <- validateSources sourceInputs
           sourceAfter <- fileDigest source
           require (eqString sourceHash sourceAfter) "source changed during compilation"
@@ -555,8 +647,6 @@ runStandalone selected roots sourceText outputText requestedBuild = do
                 O.move staged output
             )
           outputHash <- fileDigest output
-          llvmHash <- fileDigest (build ++ "/program.ll")
-          objectHash <- fileDigest (build ++ "/program.o")
           save
             build
             ( J.set
@@ -568,195 +658,189 @@ runStandalone selected roots sourceText outputText requestedBuild = do
                     ( J.set
                         "output_sha256"
                         (J.str outputHash)
-                        ( J.set
-                            "llvm_sha256"
-                            (J.str llvmHash)
-                            (J.set "user_object_sha256" (J.str objectHash) afterLink)
-                        )
+                        completed
                     )
                 )
             )
           putStrLn (build ++ "/receipt.json")
 
 run :: PreludeMode -> [String] -> [String] -> IO ()
-run mode paths arguments = case parse (Options mode paths "" "" "") arguments of
+run mode paths arguments = case parse (Options mode paths "" "" "" "") arguments of
   Left message -> fatal message
-  Right (Options selected roots sourceText outputText requestedBuild) ->
-    if S.not Native.enabled
-      then runStandalone selected roots sourceText outputText requestedBuild
-      else do
-        source <- canonicalPath sourceText
-        present <- fileExists source
-        require present ("source file missing: " ++ source)
-        cwd <- canonicalPath "."
-        let output = O.join cwd outputText
-        compiler <- getExecutablePath
-        protect output [source, compiler, Native.manifestPath]
-        isDirectory <- directoryExists output
-        require (S.not isDirectory) "output is a directory"
-        let initial =
-              J.object
-                [ ("format", J.str "MLF-NATIVE-PROGRAM-BUILD-3"),
-                  ("complete", J.Boolean False),
-                  ("source", J.str source),
-                  ("output", J.str output),
-                  ("compiler", J.str compiler),
-                  ("fresh_user_compilation", J.Boolean True),
-                  ("llvm_jobs", J.num 1),
-                  ("commands", J.array [])
-                ]
-        sourceHash <- fileDigest source
-        result <- Prepared.compileNativeWithDecisions Mode.emit selected roots (Prepared.SourceFile source)
-        case result of
-          Left error -> fatal (Core.prettyError error)
-          Right compiled -> case Prepared.nativeLink compiled of
-            Prepared.NativeLink objectFiles linkFiles flags -> do
-              let installation = Prepared.nativeInstallation compiled
-                  fallback = Prepared.nativeFallback compiled
-                  providers = Prepared.nativeProviders compiled
-                  sourceInputs = Prepared.nativeInputs compiled
-                  runtime = Mode.Decision "runtime" Mode.Native "installed runtime object"
-                  decisions = S.snoc (Prepared.nativeDecisions compiled) runtime
-                  linkObjects =
-                    J.array
-                      ( S.map
-                          ( \(path, digest) ->
-                              J.object
-                                [("path", J.str path), ("sha256", J.str digest)]
-                          )
-                          objectFiles
-                      )
-                  receipt =
-                    J.set
-                      "dependency_modes"
-                      (J.array (S.map Mode.json decisions))
-                      ( J.set
-                          "link_objects"
-                          linkObjects
-                          ( J.set
-                              "installation"
-                              installation
-                              ( J.set
-                                  "source_sha256"
-                                  (J.str sourceHash)
-                                  ( J.set
-                                      "native_providers"
-                                      (J.array providers)
-                                      ( J.set
-                                          "runtime_reused"
-                                          (J.Boolean True)
-                                          (J.set "fallback_reason" (J.str fallback) initial)
-                                      )
-                                  )
-                              )
-                          )
-                      )
-              -- The compiler already authenticated this exact manifest
-              -- and its files. Keep their paths for destination protection; the
-              -- bytes are checked again immediately before and after linking.
-              let objects = S.map S.fst objectFiles
-                  dependencies = S.map S.fst linkFiles
-                  tool = J.get "clang" installation
-              clang <- validateFile (J.getText "path" "" tool, J.getText "sha256" "" tool)
-              protect
-                output
-                ( S.append
-                    [source, compiler, Native.manifestPath, clang]
-                    (S.append (S.map S.fst sourceInputs) (S.append (S.map S.fst Native.objectPaths) dependencies))
-                )
-              canonicalOutput <- destinationPath output
-              sourceRoots <- S.mapM canonicalPath (J.getStrings "source_roots" installation)
-              require
-                (S.not (S.any (\root -> O.starts (root ++ "/") canonicalOutput || eqString root canonicalOutput) sourceRoots))
-                "output would modify an installed standard-library source directory"
-              let selectedBuild =
-                    if eqString requestedBuild ""
-                      then
-                        O.join (O.parent output) (".emlf-" ++ O.base output ++ "-")
-                      else O.join cwd requestedBuild
-              canonicalBuild <- destinationPath selectedBuild
-              require
-                (S.not (S.any (\root -> O.starts (root ++ "/") canonicalBuild || eqString root canonicalBuild) sourceRoots))
-                "build directory would modify an installed standard-library source directory"
-              validateSources sourceInputs
-              ensureDirectory (O.parent output)
-              build <-
-                if eqString requestedBuild ""
-                  then allocateDirectory selectedBuild 0
-                  else do
-                    freshDirectory selectedBuild
-                    ioReturn selectedBuild
-              protect
-                output
+  Right (Options selected roots sourceText outputText requestedBuild backend) ->
+    let direct = eqString backend Codegen.objectBackend
+        installed compile wrap = runInstalled direct selected roots sourceText outputText requestedBuild compile wrap
+     in if S.not Native.enabled
+          then runStandalone direct selected roots sourceText outputText requestedBuild
+          else if direct
+            then installed Prepared.prepareNativeWithDecisions ObjectUnit
+            else installed Prepared.compileNativeWithDecisions LLVMSource
+
+runInstalled direct selected roots sourceText outputText requestedBuild compile wrap = do
+  source <- canonicalPath sourceText
+  present <- fileExists source
+  require present ("source file missing: " ++ source)
+  cwd <- canonicalPath "."
+  let output = O.join cwd outputText
+  compiler <- getExecutablePath
+  protect output [source, compiler, Native.manifestPath]
+  isDirectory <- directoryExists output
+  require (S.not isDirectory) "output is a directory"
+  let initial =
+        J.object
+          [ ("format", J.str "MLF-NATIVE-PROGRAM-BUILD-3"),
+            ("complete", J.Boolean False),
+            ("source", J.str source),
+            ("output", J.str output),
+            ("compiler", J.str compiler),
+            ("fresh_user_compilation", J.Boolean True),
+            ("llvm_jobs", J.num (if direct then 0 else 1)),
+            ("commands", J.array [])
+          ]
+  sourceHash <- fileDigest source
+  result <- compile Mode.emit selected roots (Prepared.SourceFile source)
+  case result of
+    Left error -> fatal (Core.prettyError error)
+    Right compiled -> case Prepared.nativeLink compiled of
+      Prepared.NativeLink objectFiles linkFiles flags -> do
+        let installation = Prepared.nativeInstallation compiled
+            fallback = Prepared.nativeFallback compiled
+            providers = Prepared.nativeProviders compiled
+            sourceInputs = Prepared.nativeInputs compiled
+            runtime = Mode.Decision "runtime" Mode.Native "installed runtime object"
+            decisions = S.snoc (Prepared.nativeDecisions compiled) runtime
+            linkObjects =
+              J.array
                 ( S.map
-                    (\name -> build ++ "/" ++ name)
-                    ["receipt.json", "program.ll", "program.o", "program", "llvm.stdout", "llvm.stderr", "link.stdout", "link.stderr"]
+                    ( \(path, digest) ->
+                        J.object
+                          [("path", J.str path), ("sha256", J.str digest)]
+                    )
+                    objectFiles
                 )
-              require (S.not (eqString output build)) "output is the build directory"
-              save build receipt
-              writeFile (build ++ "/program.ll") (S.concatStrings (Prepared.nativeChunks compiled))
-              afterLLVM <-
-                runPhase
-                  build
-                  receipt
-                  "llvm"
-                  ( S.append
-                      [clang, "-O2", "-Wno-override-module"]
-                      ( S.append
-                          (O.nativeTargetFlags Native.targetTriple)
-                          ["-c", build ++ "/program.ll", "-o", build ++ "/program.o"]
-                      )
-                  )
-              validateFiles objectFiles
-              validateFiles linkFiles
-              Mode.emit runtime
-              afterLink <-
-                runPhase
-                  build
-                  afterLLVM
-                  "link"
-                  ( S.append
-                      [clang, build ++ "/program.o"]
-                      (S.append objects (S.append flags ["-o", build ++ "/program"]))
-                  )
-              validateFiles objectFiles
-              validateFiles linkFiles
-              sourceRows <- validateSources sourceInputs
-              sourceAfter <- fileDigest source
-              require (eqString sourceHash sourceAfter) "source changed during compilation"
-              publish <- allocateDirectory (O.join (O.parent output) ".emlf-publish-") 0
-              -- Paths are positional arguments to a fixed script, never shell
-              -- source. One supervised process owns publication and cleanup.
-              O.run
-                ""
-                [ "/bin/sh",
-                  "-c",
-                  "/bin/cp -p \"$1\" \"$2/program\" && /bin/mv -f \"$2/program\" \"$3\" && /bin/rmdir \"$2\"",
-                  "emlf-publish",
-                  build ++ "/program",
-                  publish,
-                  output
-                ]
-              outputHash <- fileDigest output
-              llvmHash <- fileDigest (build ++ "/program.ll")
-              objectHash <- fileDigest (build ++ "/program.o")
-              save
-                build
+            receipt =
+              J.set
+                "dependency_modes"
+                (J.array (S.map Mode.json decisions))
                 ( J.set
-                    "source_inputs"
-                    (J.array sourceRows)
+                    "link_objects"
+                    linkObjects
                     ( J.set
-                        "complete"
-                        (J.Boolean True)
+                        "installation"
+                        installation
                         ( J.set
-                            "output_sha256"
-                            (J.str outputHash)
+                            "source_sha256"
+                            (J.str sourceHash)
                             ( J.set
-                                "llvm_sha256"
-                                (J.str llvmHash)
-                                (J.set "user_object_sha256" (J.str objectHash) afterLink)
+                                "native_providers"
+                                (J.array providers)
+                                ( J.set
+                                    "runtime_reused"
+                                    (J.Boolean True)
+                                    (J.set "fallback_reason" (J.str fallback) initial)
+                                )
                             )
                         )
                     )
                 )
-              putStrLn (build ++ "/receipt.json")
+        -- The compiler already authenticated this exact manifest
+        -- and its files. Keep their paths for destination protection; the
+        -- bytes are checked again immediately before and after linking.
+        let objects = S.map S.fst objectFiles
+            dependencies = S.map S.fst linkFiles
+            tool = J.get "clang" installation
+        clang <- validateFile (J.getText "path" "" tool, J.getText "sha256" "" tool)
+        protect
+          output
+          ( S.append
+              [source, compiler, Native.manifestPath, clang]
+              (S.append (S.map S.fst sourceInputs) (S.append (S.map S.fst Native.objectPaths) dependencies))
+          )
+        canonicalOutput <- destinationPath output
+        sourceRoots <- S.mapM canonicalPath (J.getStrings "source_roots" installation)
+        require
+          (S.not (S.any (\root -> O.starts (root ++ "/") canonicalOutput || eqString root canonicalOutput) sourceRoots))
+          "output would modify an installed standard-library source directory"
+        let selectedBuild =
+              if eqString requestedBuild ""
+                then
+                  O.join (O.parent output) (".emlf-" ++ O.base output ++ "-")
+                else O.join cwd requestedBuild
+        canonicalBuild <- destinationPath selectedBuild
+        require
+          (S.not (S.any (\root -> O.starts (root ++ "/") canonicalBuild || eqString root canonicalBuild) sourceRoots))
+          "build directory would modify an installed standard-library source directory"
+        validateSources sourceInputs
+        ensureDirectory (O.parent output)
+        build <-
+          if eqString requestedBuild ""
+            then allocateDirectory selectedBuild 0
+            else do
+              freshDirectory selectedBuild
+              ioReturn selectedBuild
+        protect
+          output
+          ( S.map
+              (\name -> build ++ "/" ++ name)
+              ["receipt.json", "program.ll", "program.o", "program", "llvm.stdout", "llvm.stderr", "link.stdout", "link.stderr"]
+          )
+        require (S.not (eqString output build)) "output is the build directory"
+        save build receipt
+        generated <-
+          generateProduct
+            build
+            receipt
+            compiler
+            clang
+            Native.targetTriple
+            (O.nativeTargetFlags Native.targetTriple)
+            (wrap (Prepared.nativeChunks compiled))
+        validateFiles objectFiles
+        validateFiles linkFiles
+        Mode.emit runtime
+        verifyProduct build generated
+        afterLink <-
+          runPhase
+            build
+            generated
+            "link"
+            ( S.append
+                [clang, build ++ "/program.o"]
+                (S.append objects (S.append flags ["-o", build ++ "/program"]))
+            )
+        validateFiles objectFiles
+        validateFiles linkFiles
+        completed <- finalProduct build afterLink
+        sourceRows <- validateSources sourceInputs
+        sourceAfter <- fileDigest source
+        require (eqString sourceHash sourceAfter) "source changed during compilation"
+        publish <- allocateDirectory (O.join (O.parent output) ".emlf-publish-") 0
+        -- Paths are positional arguments to a fixed script, never shell
+        -- source. One supervised process owns publication and cleanup.
+        O.run
+          ""
+          [ "/bin/sh",
+            "-c",
+            "/bin/cp -p \"$1\" \"$2/program\" && /bin/mv -f \"$2/program\" \"$3\" && /bin/rmdir \"$2\"",
+            "emlf-publish",
+            build ++ "/program",
+            publish,
+            output
+          ]
+        outputHash <- fileDigest output
+        save
+          build
+          ( J.set
+              "source_inputs"
+              (J.array sourceRows)
+              ( J.set
+                  "complete"
+                  (J.Boolean True)
+                  ( J.set
+                      "output_sha256"
+                      (J.str outputHash)
+                      completed
+                  )
+              )
+          )
+        putStrLn (build ++ "/receipt.json")

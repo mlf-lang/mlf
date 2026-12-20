@@ -1,0 +1,144 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+module Bootstrap.Native.Effects where
+
+import Bootstrap.Native.Builder
+import Bootstrap.Native.Closure
+import Bootstrap.Native.LowIR
+import qualified Bootstrap.Native.Runtime as R
+import qualified Bootstrap.Primitive as Prim
+import qualified Bootstrap.Std as L
+import Bootstrap.Types
+import MLF.Primitive
+
+-- Only invoked inside an executing action. Constructing an IO or ST
+-- descriptor is deliberately handled separately by the expression path.
+stateOperation :: Primitive -> [Build Supply LowValue] -> [Build Supply LowValue] -> Maybe (Build Supply LowValue)
+stateOperation p strict lazy =
+  let invoke name args = do
+        values <- L.mapM (\a -> a) args
+        runtime name values
+   in case (p, strict, lazy) of
+        (PSTReturn, _, [value]) -> Just value
+        (PFreezeSTArray, [arr], _) -> Just (invoke "mlf_st_freeze_array" [arr])
+        (PNewSTArray, [size, _], [_, initial]) -> Just (invoke "mlf_st_new_array" [size, initial])
+        (PReadSTArray, [_, _], _) -> Just (arrayOperation p strict)
+        (PWriteSTArray, [arr, idx, _], [_, _, value]) -> Just (arrayOperation p [arr, idx, value])
+        (PLengthSTArray, [_], _) -> Just (arrayOperation p strict)
+        _ -> Nothing
+
+tagSmall :: LowValue -> Build Supply LowValue
+tagSmall x = do
+  high <- binary LI64 LShl x (LImm 1)
+  bits <- binary LI64 LOr high (LImm 1)
+  cast LI64 LGc bits
+
+-- A boxed Int outside the immediate range cannot index one of the
+-- runtime arrays. The unsigned check also rejects negative indices.
+indexValue :: LowValue -> LowValue -> Build Supply LowValue
+indexValue array value = do
+  size <- load LI64 array 0
+  bits <- cast LGc LI64 value
+  index <- binary LI64 LAShr bits (LImm 1)
+  small <- define (\d -> LUnary d LI1 (LTrunc LI64) bits)
+  bounds <- compareValue LI64 LULt index size
+  test <- binary LI1 LAnd small bounds
+  valid <- label
+  invalid <- label
+  branch test valid invalid
+  begin invalid []
+  emit (R.runtimeCall 0 "mlf_bounds_failure" [])
+  close LTrap
+  begin valid []
+  result index
+
+cell :: LowValue -> LowValue -> Bool -> Build Supply LowValue
+cell array index byte = do
+  cells <- load LPtr array 8
+  offset <- if byte then result index else binary LI64 LShl index (LImm 3)
+  binary LPtr LAdd cells offset
+
+arrayOperation :: Primitive -> [Build Supply LowValue] -> Build Supply LowValue
+arrayOperation p args = case args of
+  [first] -> do
+    array <- first
+    size <- load LI64 array 0
+    tagSmall size
+  first : second : rest -> do
+    array <- first
+    ix <- second
+    index <- indexValue array ix
+    let read t byte = do
+          address <- cell array index byte
+          load t address 0
+        store t byte value = do
+          -- Reconstruct the address after the last potentially collecting
+          -- call so the GC-visible base stays live across value evaluation.
+          address <- cell array index byte
+          emit (LStore t value address 0)
+          result (LImm 12)
+    case (p, rest) of
+      (PReadByteArray, []) -> do
+        b <- read LI8 True
+        bits <- define (\r -> LUnary r LI64 (LZExt LI8) b)
+        tagSmall bits
+      (PReadDoubleArray, []) -> do
+        d <- read LF64 False
+        runtime "mlf_double" [d]
+      (PReadIntArray, []) -> read LGc False
+      (PReadSTArray, []) -> read LGc False
+      (PWriteSTArray, [third]) -> do
+        -- Capture the lazy value before deriving any interior pointer.
+        -- A young entry may be stored in an old backing array, whose
+        -- cells (not the ST_ARRAY header) own the remembered slot.
+        value <- third
+        cells <- load LPtr array 8
+        offset <- binary LI64 LShl index (LImm 3)
+        slot <- binary LPtr LAdd cells offset
+        emit (LStore LGc value slot 0)
+        emit (LCall [] (LSymbol "mlf.wb.slot") [(LPtr, cells), (LPtr, slot), (LGc, value)])
+        result (LImm 12)
+      (PWriteIntArray, [third]) -> do
+        x <- third
+        store LGc False x
+      (PWriteByteArray, [third]) -> do
+        x <- third
+        b <- runtime "mlf_byte" [x]
+        store LI8 True b
+      (PWriteDoubleArray, [third]) -> do
+        x <- third
+        d <- load LF64 x 0
+        store LF64 False d
+      _ -> failure "invalid direct array operation"
+  _ -> failure "missing direct array operand"
+
+-- Callers must prove Core.isDirectIOPrimitive, including arity. IO errors,
+-- handlers and asynchronous actions always use the runtime's action loop.
+ioOperation :: Primitive -> [Build Supply LowValue] -> [Build Supply LowValue] -> Build Supply LowValue
+ioOperation p strict lazy =
+  let invoke name prefix args = do
+        values <- L.mapM (\a -> a) args
+        runtime name (L.append prefix values)
+      new = invoke "mlf_new_array" [LImm (Prim.primitiveCode p)] lazy
+   in case p of
+        PIOReturn -> case lazy of
+          [arg] -> arg
+          _ -> failure "invalid ioReturn"
+        PGetByteLine -> runtime "mlf_get_byte_line" []
+        PNewIntTable -> runtime "mlf_new_int_table" []
+        PNewByteArray -> new
+        PNewIntArray -> new
+        PNewDoubleArray -> new
+        PByteArrayFromString -> invoke "mlf_bytes_from_string" [] strict
+        PPutBytes -> invoke "mlf_put_bytes" [] lazy
+        PReadIntTable -> invoke "mlf_read_int_table" [] lazy
+        PWriteIntTable -> invoke "mlf_write_int_table" [] lazy
+        _ -> arrayOperation p strict

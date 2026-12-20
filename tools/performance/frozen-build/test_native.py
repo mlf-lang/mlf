@@ -110,8 +110,9 @@ class NativeCollectorStatistics(unittest.TestCase):
 
 class NativeProducerAndArtifacts(unittest.TestCase):
     def test_collector_settings_are_fixed_without_mutating_parent_environment(self):
-        overrides = {'MLF_NURSERY_MB': '2', 'MLF_NURSERY_DISABLE': '1', 'MLF_GC_VERIFY': '1',
-                     'MLF_GC_STATS': '1', 'MLF_OLD_GC_CAP_MB': '42', 'MLF_OLDGEN': '0'}
+        overrides = {'MLF_CRATE_PROFILE': '/wrong/profile', 'MLF_NURSERY_MB': '2', 'MLF_NURSERY_DISABLE': '1', 'MLF_GC_VERIFY': '1',
+                     'MLF_GC_STATS': '1', 'MLF_OLD_GC_CAP_MB': '42', 'MLF_OLDGEN': '0',
+                     'MLF_NCG_PROFILE': '1', 'MLF_NCG_PHASES': '1'}
         with mock.patch.dict(os.environ, {'GC_PRINT_STATS': '0', 'GC_LOG_FILE': '/unrelated/log',
                                          'GC_INITIAL_HEAP_SIZE': '7', 'GC_FREE_SPACE_DIVISOR': '8',
                                          'MLF_QUERY_PROFILE': '1', 'MLF_BUILD_RUNNER': '/wrong/runner',
@@ -387,6 +388,18 @@ class SplitProducerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'compiler'):
                     native._verify_split_tools({**report, 'commands': [
                         build, {'argv': [self.seed['hosted_compiler'], 'build', '--emit', 'llvm']}, link]}, setup)
+                ncg = {'path': '/bin/ncg', 'sha256': 'a' * 64}
+                chain['ncg'] = ncg
+                pins[ncg['path']] = ncg['sha256']
+                emission = {'argv': [ncg['path'], 'library.ll', '-o', 'unit.o']}
+                selected = {**setup, 'ncg': ncg}
+                report['commands'].insert(1, emission)
+                native._verify_split_tools(report, selected)
+                with self.assertRaisesRegex(ValueError, 'different IR compiler'):
+                    native._verify_split_tools(report, setup)
+                emission['argv'][0] = clang
+                with self.assertRaisesRegex(ValueError, 'IR compiler missing'):
+                    native._verify_split_tools(report, selected)
                 chain['implementation-identity'] = 'other'
                 with self.assertRaisesRegex(ValueError, 'producer identity'):
                     native._verify_split_tools(report, setup)

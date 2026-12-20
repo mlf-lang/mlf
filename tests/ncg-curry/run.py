@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Generate worker callbacks with both hosts and exercise the arm64 runtime."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+
+
+def generate(work, mode, command):
+    directory = work / mode
+    directory.mkdir()
+    env = dict(os.environ, PATH=str(work / 'no-tools'), MLF_SOURCE_CACHE_DIR=str(work / 'queries'))
+    subprocess.run(command, cwd=directory, env=env, check=True)
+    if set(directory.iterdir()) != {directory / 'workers.o'}:
+        raise RuntimeError(f'unexpected {mode} output')
+    return directory / 'workers.o'
+
+
+def run(work, emlf, ghc):
+    source = HERE / 'Emit.hs'
+    includes = sorted((ROOT / 'libraries').glob('mlf-*'))
+    build = work / 'build'
+    build.mkdir()
+    emitter = build / 'emitter'
+    runtime = ROOT / 'runtime'
+    subprocess.run([ghc, '--make', '-v0', '-j1', '-O0', '-Wno-deprecations', '-Wno-star-is-type',
+                    '-Werror=incomplete-patterns', '-Werror=incomplete-uni-patterns',
+                    '-i' + str(ROOT / 'host/ghc'), *['-i' + str(p) for p in includes],
+                    '-outputdir', build, '-I' + str(runtime), source, ROOT / 'host/ghc/cbits/host.c',
+                    runtime / 'mlf_process_supervisor.c', '-o', emitter], cwd=build, check=True)
+    hosted = generate(work, 'ghc', [emitter])
+    seed = generate(work, 'seed', [emlf, '--no-prelude',
+                                   *[x for p in includes for x in ('-i', p)], '--run', source])
+    if hosted.read_bytes() != seed.read_bytes():
+        raise RuntimeError('GHC and MLF worker objects differ')
+    names = subprocess.check_output(['/usr/bin/nm', '-j', seed], text=True).splitlines()
+    terminal = '_mlf.curry.finish.4.3_0'
+    if any(names.count(terminal + suffix) != 1 for suffix in ('', '.multi', '.multi.desc')):
+        raise RuntimeError('equivalent worker layouts should share callbacks and arity descriptors')
+    if any('.curry.1' in x for x in names):
+        raise RuntimeError('unexpected per-argument callback')
+    cc = ['/usr/bin/clang', '-O2', '-I', runtime]
+    flags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'gmp'], text=True))
+    libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True))
+    lib = work / 'runtime.o'
+    exe = work / 'test'
+    subprocess.run([*cc, *flags, '-c', runtime / 'mlf_runtime.c', '-o', lib], check=True)
+    subprocess.run([*cc, '-Wall', '-Wextra', '-Werror', HERE / 'caller.c', seed, lib, *libs,
+                    '-o', exe], check=True)
+    for size in (0, 1, 2, 4):
+        env = dict(os.environ, MLF_GC_VERIFY='2', MLF_GC_STATS='1', MLF_NURSERY_MB='1',
+                   MLF_NURSERY_BLOCK_KB=str(size or 2), MLF_NURSERY=str(int(bool(size))),
+                   MLF_NURSERY_DISABLE=str(int(not size)))
+        result = subprocess.run([exe], env=env, capture_output=True, text=True, timeout=60)
+        if result.returncode != 0 or result.stdout != 'curried workers passed\n':
+            raise RuntimeError(f'worker execution failed ({result.returncode}) {result.stderr}')
+        if size and not re.search(r'\bminor_gcs=[1-9]', result.stderr):
+            raise RuntimeError(f'no nursery collections {result.stderr}')
+        print(f'curried workers passed (nursery block {size} KiB)')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('emlf', type=Path)
+    parser.add_argument('--ghc', default=shutil.which('ghc'))
+    parser.add_argument('--output', type=Path)
+    args = parser.parse_args()
+    if args.output:
+        args.output.mkdir(parents=True)
+        run(args.output.resolve(), args.emlf.resolve(), args.ghc)
+    else:
+        with tempfile.TemporaryDirectory(prefix='ncg-curry-') as tmp:
+            run(Path(tmp), args.emlf.resolve(), args.ghc)

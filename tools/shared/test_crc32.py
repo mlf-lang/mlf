@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HOST = NATIVE = ROOT / 'tools/shared/fixtures/ByteArrayCRC32.hs'
 
 
-SIZES = [0, 1, 2, 3, 4, 76, 77, 79, 80, 81, 255, 256, 1023, 1024, 16383, 16384, 65536, 1048583]
+SIZES = [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 76, 77, 79, 80, 81, 255, 256, 1023, 1024, 16383, 16384, 65536, 1048583]
 
 
 def expected(data, start, count):
@@ -124,7 +124,8 @@ def main():
             data = bytes(rng.randrange(256) for _ in range(size))
             path = output / ('bytes-' + str(size)); path.write_bytes(data); artifact(path)
             ranges = sorted({(0, 0), (0, size), (size, 0), (size // 2, size - size // 2),
-                             (min(76, size), min(4, max(0, size - 76)))})
+                             (min(76, size), min(4, max(0, size - 76))),
+                             (min(3, size), min(9, max(0, size - 3)))})
             for index, (start, count) in enumerate(ranges):
                 for lane, argv in lanes.items():
                     # Preserve the reviewed finite interpreter vector subset.

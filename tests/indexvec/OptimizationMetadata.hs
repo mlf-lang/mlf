@@ -7,13 +7,19 @@ import Data.List (intercalate)
 import System.Directory (canonicalizePath, createDirectory, doesFileExist, getTemporaryDirectory,
                          removeDirectoryRecursive, removeFile)
 import System.IO (hClose, openBinaryTempFile)
+import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.Bitstream as Wire
 import qualified Bootstrap.BuiltinPreludeLiteral as Literal
 import qualified Bootstrap.CrateArtifact as Artifact
+import qualified Bootstrap.CrateCodegen as Codegen
+import qualified Bootstrap.Native.Prepare as Prepare
+import qualified Bootstrap.LLVM.Codegen as LLVM
+import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.OpenFragment as Open
 import qualified Bootstrap.Separate as Separate
+import qualified Bootstrap.X.Pretty as Pretty
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Types as T
 import qualified MLF.BuiltinPreludeData as Builtin
@@ -79,6 +85,7 @@ run = bracket temporary cleanup $ \path -> do
   denseTableChecks
   utf8Checks
   declarationInventoryChecks
+  closedUnitChecks
   parameterInventoryChecks
   openInventoryChecks
   columnChecks
@@ -87,6 +94,7 @@ run = bracket temporary cleanup $ \path -> do
   slotChecks
   graphChecks (path ++ ".graph")
   planPreludeChecks (path ++ ".plan")
+  objectCacheChecks (path ++ ".objects")
   where
     temporary = do
       directory <- getTemporaryDirectory
@@ -97,21 +105,75 @@ run = bracket temporary cleanup $ \path -> do
       exists <- doesFileExist path
       if exists then removeFile path else pure ()
 
+-- Compare checks on a shared SCC context with independent unit admission.
+-- A renamed constructor can leave the same datatype name and arity.
+closedUnitChecks :: IO ()
+closedUnitChecks = do
+  let a = T.DataDecl "Number" [] [T.ConstructorDecl "Zero" []]
+      b = T.DataDecl "Number" [] [T.ConstructorDecl "One" []]
+      make name header body digest =
+        Separate.UnitObject (Separate.UnitInterface name [] [] header [] [] [] digest) body
+      unit name header body = make name header body (Separate.fingerprint (Pretty.prettyTerm body))
+      value decl ctor = T.XWithData [decl] (T.XConstructor ctor [])
+      initial = unit "First" [a] (value a "Zero")
+      empty = unit "Empty" [] (T.XWithData [] (T.XStringTerm "λ中"))
+      cases = [unit "Second" [a] (value a "Zero"),
+               unit "Second" [a] (T.XWithData [a] (T.XStringTerm "λ中")),
+               unit "Second" [b] (value b "One"),
+               unit "Second" [b] (value a "Zero"),
+               unit "Second" [a] (value b "Zero"),
+               unit "Second" [a,a] (value a "Zero"),
+               unit "Second" [a] (value a "One"),
+               unit "Second" [a] (T.XWithData [a] (T.XVarTerm (T.XName (-1) "x"))),
+               unit "Second" [a] (T.XIntTerm 3),
+               make "Second" [a] (value a "One") "incorrect",
+               make "" [a] (value a "Zero") "incorrect"]
+      independent [] = Right []
+      independent (item:rest) = case Storage.checkUnit item of
+        T.Left err -> Left (H.unpack err)
+        T.Right object -> (H.unpack (Separate.encodeObject object) :) <$> independent rest
+      batched items = case Storage.checkUnits items of
+        T.Left err -> Left (H.unpack err)
+        T.Right objects -> Right (map (H.unpack . Separate.encodeObject) objects)
+  case independent [initial] of
+    Left err -> fail err
+    Right _ -> pure ()
+  need "empty declaration prefix changed a scalar checksum" (batched [empty,empty] == independent [empty,empty])
+  forM_ cases $ \item -> do
+    let pair = [initial,item]
+    need "SCC declaration sharing changed admission or error order" (batched pair == independent pair)
+    need "SCC declaration sharing leaked a prior context" (batched [item,initial] == independent [item,initial])
+
 declarationInventoryChecks :: IO ()
 declarationInventoryChecks = do
   let a = T.DataDecl "Carrier" ["a"] [T.ConstructorDecl "Wrap" [T.Parameter "a"]]
       b = T.DataDecl "Solo" [] [T.ConstructorDecl "One" []]
       changed = T.DataDecl "Carrier" ["a"] [T.ConstructorDecl "Other" []]
-      table = Open.declarationInventory [a,b]
+      uses = T.DataDecl "Uses" [] [T.ConstructorDecl "Apply" [T.Applied "Carrier" [T.Applied "Solo" []]]]
+      scalar = T.DataDecl "Carrier" [] [T.ConstructorDecl "Wrap" []]
+      clash = T.DataDecl "Clash" [] [T.ConstructorDecl "One" []]
+      bad = T.DataDecl "Bad" [] [T.ConstructorDecl "First" [T.Applied "Missing" []],
+                                T.ConstructorDecl "lower" []]
+      table = Open.declarationInventory [a,b,uses,clash,bad]
       term = T.XLet (T.XName 10 "value") (T.XIntTerm 7) (T.XConstructor "()" [])
       stamp build ds = case build ds of
         T.Left msg -> Left (H.unpack msg)
         T.Right env -> case Open.check env [] term of
           T.Left msg -> Left (H.unpack msg)
           T.Right f -> Right (H.unpack (Open.fingerprint f))
-  forM_ [[a,b],[b,a],[],[b],[changed,b],[a,a]] $ \ds ->
+  forM_ [[a,b],[b,a],[],[b],[changed,b],[a,a],[uses,b,a],[a,uses],[uses,b],
+         [uses,scalar,b],[bad],[bad,b,clash],[clash,b],[a,b,uses]] $ \ds ->
     need "cached declaration fields changed the checked environment or its stamp"
       (stamp Open.environment ds == stamp (Open.environmentFrom table) ds)
+  let cached = stamp (Open.environmentFrom table)
+  need "a selected context accepted a hidden field dependency"
+    (cached [a,uses] == Left "unknown field type: Solo")
+  need "the inventory used another scope's kind for an applied field"
+    (cached [uses,scalar,b] == Left "invalid type constructor arity: Carrier expects 0, got 1")
+  need "a later constructor header hid an earlier field error"
+    (cached [bad] == Left "unknown field type: Missing")
+  need "declaration checking bypassed the group constructor census"
+    (cached [bad,b,clash] == Left "duplicate data constructor")
   case (stamp Open.environment [a], stamp Open.environment [changed]) of
     (Right x, Right y) -> need "same-name changed declarations should have distinct stamps" (x /= y)
     other -> fail (show other)
@@ -432,6 +494,23 @@ providerChecks worker dir = do
     expected <- Build.directProvidersDigest (Build.directProvidersFromChoices rows)
     actual <- Build.selectionProvidersDigest (map Build.nativeSelection rows)
     need "native provider digest changed" (Json.equal expected actual)
+  -- The consumer's object key tracks the bytes, owning crate and checked
+  -- interface. The retained-emission proof must still bind the actual path.
+  let pin owner path content iface =
+        Json.Object [(owner, Json.Object [("path",Json.String path), ("sha256",Json.String content),
+                                         ("interface_sha256",Json.String iface)])]
+      original = pin "a" "direct/u" "body" "iface"
+      relocated = pin "a" "llvm/u" "body" "iface"
+  before <- Build.unfoldingTablesDigest original
+  after <- Build.unfoldingTablesDigest relocated
+  need "relocating identical unfolding bytes invalidated consumer" (Json.equal before after)
+  exact <- Build.requestPinsDigest original
+  moved <- Build.requestPinsDigest relocated
+  need "staging proof lost provider path" (not (Json.equal exact moved))
+  forM_ [pin "b" "direct/u" "body" "iface", pin "a" "direct/u" "changed" "iface",
+         pin "a" "direct/u" "body" "changed", Json.Null] $ \changed -> do
+    other <- Build.unfoldingTablesDigest changed
+    need "unfolding content escaped consumer key" (not (Json.equal before other))
   T.Just slot <- pure (Build.cacheSlot worker)
   T.Just (Build.ScheduleCache d j i c s _) <- P.stToIO (P.readSTArray slot 0)
   P.stToIO (P.writeSTArray slot 0 (T.Just (Build.ScheduleCache d j i c s (M.singleton dir entry))))
@@ -496,9 +575,13 @@ graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scrat
           T.Right rows -> Right (map fst rows)
   initial <- cached
   need "schedule cache changed graph order" (initial == order)
-  T.Right published <- Artifact.publishMetadata (file "leaf") leaf
-  let snapshots = M.singleton (file "leaf") published
-      verifyLeaf = Native.headerProofWith snapshots (file "leaf",leaf)
+  -- File-based codegen must retain all admitted paths in this diamond,
+  -- then re-read a provider before accepting a pin on that snapshot.
+  T.Right () <- Artifact.writeObjectEither (H.literal (dir ++ "/root")) (Artifact.makeObject root [])
+  T.Right (snapshots,(rows,_)) <- Codegen.loadNativeFileSnapshot (file "root")
+  need "native file admission omitted a checked snapshot"
+    (M.size snapshots == 5 && all (\(path,_) -> M.member P.compareString path snapshots) rows)
+  let verifyLeaf = Native.headerProofWith snapshots (file "leaf",leaf)
   (_, verified) <- verifyLeaf
   digest <- P.fileDigest (file "leaf")
   case verified of
@@ -645,3 +728,60 @@ planPreludeChecks scratch = bracket (createDirectory scratch >> canonicalizePath
   expected <- missing (compileWith fresh "missing-fresh")
   actual <- missing (compile "missing")
   need "plan changed the ordinary missing-file diagnostic" (actual == expected)
+
+-- The cache consumes a header and a digest, independent of lowering. Use a
+-- minimal LC_BUILD_VERSION object and inject generation failures on hits.
+objectCacheChecks :: FilePath -> IO ()
+objectCacheChecks path = bracket (createDirectory path) (const (removeDirectoryRecursive path)) $ \_ -> do
+  let ok (T.Right x) = pure x
+      ok (T.Left message) = fail (H.unpack message)
+      producer n = H.literal (replicate 64 n)
+      cache = H.literal path
+      prefix = path ++ "/" ++ H.unpack Codegen.objectCodegen
+      generate bytes _ = pure (T.Right (Prepare.NativeObject bytes [] []))
+      rejected _ = pure (T.Left "object must be regenerated")
+      runWith lower owner context term = Codegen.emitCachedObject lower [] owner context cache term
+      first lower term = runWith lower (producer 'a') "runtime-1" term
+      miss action = do
+        value <- action
+        case value of
+          T.Left message -> need "cache lost lowering failure" (H.unpack message == "object must be regenerated")
+          T.Right _ -> fail "unexpected native object cache hit"
+      header = [207,250,237,254,12,0,0,1,0,0,0,0,1,0,0,0,1,0,0,0,24,0,0,0,0,0,0,0,0,0,0,0,
+                50,0,0,0,24,0,0,0,1,0,0,0,0,0,11,0,0,0,11,0,0,0,0,0]
+  bytes <- P.newByteArray (fromIntegral (length header)) 0
+  forM_ (zip [0..] header) $ \(i,n) -> P.writeByteArray bytes i n
+  term <- ok (Checked.check (T.XIntTerm 42))
+  changed <- ok (Checked.check (T.XIntTerm 43))
+  _ <- Codegen.emitChecked cache False term >>= ok
+  miss (first rejected term)
+  let badReceipt exports references _ = pure (T.Right (Prepare.NativeObject bytes exports references))
+      mustFail label action = do
+        value <- action
+        need label (case value of T.Left _ -> True; _ -> False)
+  mustFail "unadmitted root reference accepted" (first (badReceipt [] [("@unowned", 1)]) term)
+  mustFail "spurious root worker export accepted" (first (badReceipt [LLVM.DirectWorkerExport 0 1 []] []) term)
+  P.writeByteArray bytes 36 0
+  mustFail "zero-width command accepted" (first (generate bytes) term)
+  P.writeByteArray bytes 36 24
+  miss (first rejected term)
+  Codegen.ObjectResult _ digest False False input key _ <- first (generate bytes) term >>= ok
+  Codegen.ObjectResult _ same True False _ _ _ <- first rejected term >>= ok
+  need "object hit digest" (same == digest)
+  miss (first rejected changed)
+  miss (runWith rejected (producer 'b') "runtime-1" term)
+  miss (runWith rejected (producer 'a') "runtime-2" term)
+  removeFile (prefix ++ "/inputs/" ++ H.unpack input ++ ".mlfcgo")
+  Codegen.ObjectResult _ _ False True _ _ _ <- first rejected term >>= ok
+  P.writeByteArray bytes 46 12
+  _ <- P.writeByteFileOrError (Codegen.objectPath (H.literal prefix) key) bytes
+  miss (first rejected term)
+  P.writeByteArray bytes 12 2
+  invalid <- first (generate bytes) term
+  need "Mach-O executable accepted as a relocatable" (case invalid of T.Left _ -> True; _ -> False)
+  miss (first rejected term)
+  P.writeByteArray bytes 12 1
+  Codegen.ObjectResult _ replaced False False _ _ _ <- first (generate bytes) term >>= ok
+  need "stale direct object reused" (replaced /= digest)
+  llvm <- Codegen.emitChecked cache False term >>= ok
+  need "native entries displaced the LLVM cache" (Codegen.inputReused llvm)

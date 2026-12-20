@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Compile LowIR fixtures with both hosts and run the Mach-O object against C."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+
+
+def run(args, out):
+    source = HERE / "Main.hs"
+    paths = [HERE, ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-llvm"]
+    paths.extend(p.resolve() for p in args.include)
+    build = out / "build"
+    build.mkdir()
+    host = build / "generate"
+    subprocess.run([
+        args.ghc, "--make", "-j1", "-O0", "-v0", "-Werror=incomplete-patterns",
+        "-Werror=incomplete-uni-patterns", "-i" + str(ROOT / "host/ghc"),
+        *("-i" + str(p) for p in paths), "-outputdir", build,
+        "-I" + str(ROOT / "runtime"), source, ROOT / "host/ghc/cbits/host.c",
+        ROOT / "runtime/mlf_process_supervisor.c", "-o", host,
+    ], cwd=build, check=True)
+    guest = [args.emlf.resolve(), "--no-prelude"]
+    for p in paths:
+        guest.extend(["-i", p])
+    guest.extend(["--run", source])
+    artifacts = []
+    for name, command in [("ghc", [host]), ("seed", guest)]:
+        directory = out / name
+        directory.mkdir()
+        subprocess.run(command, env=dict(os.environ, PATH=str(out / "no-tools")),
+                       cwd=directory, check=True)
+        target = directory / "generated.o"
+        # emlf also writes normal source-checking receipts in .mlf-build.
+        generated = [p for p in directory.rglob("*") if p.suffix in {".o", ".s", ".ll", ".bc"}]
+        if generated != [target]:
+            raise SystemExit(f"unexpected output files in {directory}")
+        artifacts.append(target.read_bytes())
+    if artifacts[0] != artifacts[1]:
+        raise SystemExit("GHC and seed MLF disagree on the machine code")
+    exe = out / "check"
+    subprocess.run(["/usr/bin/clang", "-Wall", "-Wextra", "-Werror", "-O2",
+                    HERE / "caller.c", HERE / "integer.c", out / "seed/generated.o", "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+    print(f"{len(artifacts[0])} bytes, SHA256 {hashlib.sha256(artifacts[0]).hexdigest()}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("emlf", type=Path)
+    parser.add_argument("--ghc", default="ghc")
+    parser.add_argument("--include", action="append", type=Path, default=[])
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if args.output:
+        args.output.mkdir(parents=True)
+        run(args, args.output.resolve())
+    else:
+        with tempfile.TemporaryDirectory(prefix="ncg-machine-") as tmp:
+            run(args, Path(tmp))

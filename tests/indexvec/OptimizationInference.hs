@@ -88,6 +88,33 @@ orderingChecks = do
   check "inference/signed-sparse-ids-use-structural-order" [low,42,77]
     (E.orderedBoundCandidates (E.boundOrder graph) graph 77 (IS.fromList [77,42,low]))
 
+-- Force both sides of the speculative traversal budget. The short
+-- path must not demand the shared graph index. The long path must
+-- discard its partial answer on both a tree and a shared subgraph.
+budgetOrderingChecks :: IO ()
+budgetOrderingChecks = do
+  let node children = T.Node (T.GCon "Tuple" children) T.Nothing T.Flexible
+      chain length' =
+        [(i,[i+1]) | i <- [1..length'-1]] ++ [(length',[])]
+      graph rows = G.mkGraph (IM.fromList [(i,node cs) | (i,cs) <- rows]) IM.empty 900
+      selected = IS.fromList [1,4,180,192]
+      short = graph (chain 192)
+  check "inference/small-postorder-does-not-build-index" [192,180,4,1]
+    (E.orderedBoundCandidates (error "forced shared index") short 1 selected)
+  let checkLong label rows root = do
+        let g = graph rows
+            wanted = IS.fromList [1,4,180,192,193,300]
+            reference = filter (\n -> IS.member n wanted) (postorder (Map.fromList rows) root)
+        check (label ++ "/walk-exhausted") True
+          (case E.localBoundOrder g wanted 192 IS.empty [] root of
+             E.LargeWalk -> True
+             _ -> False)
+        check (label ++ "/complete-result") reference
+          (E.orderedBoundCandidates (E.boundOrder g) g root wanted)
+  checkLong "inference/rank-fallback" (chain 300) 1
+  checkLong "inference/shared-postorder-fallback" ((0,[193,1,4]):chain 300) 0
+  checkLong "inference/repeated-edge-budget" ((0,replicate 240 300 ++ [1]):chain 300) 0
+
 data TypeShape = Var H.Int | Bot | KindBot String | Arrow TypeShape TypeShape |
   Con String [TypeShape] | Apply TypeShape TypeShape | Forall H.Int TypeShape TypeShape
   deriving (Eq, Show)
@@ -447,6 +474,7 @@ xTypeAndDataChecks = do
 run :: IO ()
 run = do
   orderingChecks
+  budgetOrderingChecks
   translationChecks
   dagTranslationChecks
   pathChecks

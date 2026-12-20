@@ -1588,14 +1588,14 @@ canonicalFields text = canonicalFieldsFrom text 0
 
 -- Current pooled fragments may repeat declarations across units, but the
 -- header and checked payload of every unit must agree on each name's layout.
-checkFragmentDeclaration :: Map String String -> DataDecl -> Either String (Map String String)
+checkFragmentDeclaration :: Map String (DataDecl, String) -> DataDecl -> Either String (Map String (DataDecl, String))
 checkFragmentDeclaration layouts declaration =
   let name = D.datatypeName declaration
       encoded = D.prettyDeclaration declaration
    in case M.lookup compareString name layouts of
-        Nothing -> Right (M.insert compareString name encoded layouts)
-        Just expected -> do
-          ensure (eqString encoded expected) ("inconsistent crate datatype context: " ++ name)
+        Nothing -> Right (M.insert compareString name (declaration, encoded) layouts)
+        Just (prior, expected) -> do
+          ensure (Equality.eqDataDecl prior declaration || eqString encoded expected) ("inconsistent crate datatype context: " ++ name)
           Right layouts
 
 decodeTypePool :: String -> Either String (IntMap DataDecl)
@@ -2530,7 +2530,7 @@ decodeBinaryObject expected graph = case W.graphRoots graph of
         ensure
           (sameAdmittedInterface actual expected)
           "crate object metadata mismatch"
-        fragments <- traverseEither Storage.checkUnit raw
+        fragments <- Storage.checkUnits raw
         _ <-
           foldEither
             ( \layouts fragment -> do

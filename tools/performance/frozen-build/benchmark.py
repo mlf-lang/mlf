@@ -2,7 +2,7 @@
 """Frozen cold build benchmark and deterministic gate.
 
 Runs true cold builds of the pinned frozen MLF compiler source closure on the
-same host with fixed single-core execution (--jobs 1, single pinned CPU), with
+same host with --jobs 1 (pinned CPU on Linux, system scheduling on Darwin), with
 strict rejection of warm object/query/build cache contamination.
 
 Modes:
@@ -111,7 +111,10 @@ def load_module(path: Path, name: str) -> types.ModuleType:
     return mod
 
 
+arm64 = load_module(ROOT / 'tools/shared/arm64_audit.py', 'mlf_arm64_audit')
 matrix = load_module(HERE / 'matrix.py', 'mlf_frozen_matrix')
+backend_matrix = load_module(HERE / 'backend_matrix.py', 'mlf_frozen_backend_matrix')
+round_archive = load_module(HERE / 'round_archive.py', 'mlf_frozen_round_archive')
 split_run = load_module(HERE.parent / 'full-compiler' / 'split_run.py', 'frozen_native_split')
 
 
@@ -451,7 +454,8 @@ def benchmark_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     }
     env.pop('GHCRTS', None)
     for key in list(env):
-        if key.startswith('MLF_DIAGNOSTIC_'):
+        if key.startswith('MLF_DIAGNOSTIC_') or key in (
+                'MLF_CRATE_PROFILE', 'MLF_QUERY_PROFILE', 'MLF_NCG_PHASES', 'MLF_NCG_PROFILE'):
             del env[key]
     if extra:
         env.update(extra)
@@ -486,9 +490,8 @@ def _iter_linux_proc_stats(proc_root: Path = Path('/proc')):
             yield int(entry.name), parsed
 
 
-def _parse_ps_group_pids(ps_output: str, pgid: int, *, getsid_fn: Any = None) -> list[int]:
+def _ps_group_rows(ps_output: str, pgid: int, *, getsid_fn: Any = None):
     """Parse POSIX `ps -axo pid=,pgid=,stat=` output for live non-zombie members of pgid/session."""
-    pids: list[int] = []
     for line in ps_output.splitlines():
         parts = line.split()
         if len(parts) < 3:
@@ -502,18 +505,44 @@ def _parse_ps_group_pids(ps_output: str, pgid: int, *, getsid_fn: Any = None) ->
         if 'Z' in state or (state.startswith('?') and 'E' in state):
             continue
         if proc_pgid == pgid:
-            pids.append(pid)
+            yield pid, parts
             continue
         if getsid_fn is not None:
             try:
                 if getsid_fn(pid) == pgid:
-                    pids.append(pid)
+                    yield pid, parts
             except (ProcessLookupError, PermissionError, OSError):
                 continue
-    return pids
+
+
+def _parse_ps_group_pids(ps_output: str, pgid: int, *, getsid_fn: Any = None) -> list[int]:
+    return [pid for pid, _ in _ps_group_rows(ps_output, pgid, getsid_fn=getsid_fn)]
+
+
+def _ps_group_rss_bytes(ps_output: str, pgid: int, *, getsid_fn: Any = None) -> int:
+    # macOS ps reports KiB, unlike wait4's ru_maxrss in bytes. Count child
+    # process groups in the same session, even after their leader has exited.
+    total = 0
+    for pid, fields in _ps_group_rows(ps_output, pgid, getsid_fn=getsid_fn):
+        if len(fields) != 4 or not fields[3].isdigit():
+            raise WatchdogError(f'invalid ps RSS for PID {pid}')
+        total += int(fields[3]) * 1024
+    return total
+
+
+def darwin_arm64() -> bool:
+    return sys.platform == 'darwin' and platform.machine() == 'arm64'
+
+
+def supported_native_cpu(pin_cpu: int | None) -> bool:
+    return ((sys.platform == 'linux' and _is_nonneg_int(pin_cpu))
+            or (darwin_arm64() and pin_cpu is None))
 
 
 def proc_group_rss_bytes(pgid: int, *, proc_root: Path | None = None) -> int:
+    if proc_root is None and sys.platform == 'darwin':
+        snapshot = subprocess.check_output(['/bin/ps', '-axo', 'pid=,pgid=,stat=,rss='], text=True)
+        return _ps_group_rss_bytes(snapshot, pgid, getsid_fn=os.getsid)
     if proc_root is None and sys.platform != 'linux':
         return 0
     total = 0
@@ -1282,7 +1311,7 @@ def run_cold_build_direct_mlf(
         benchmark = sys.modules[__name__]
         tool = native_setup['tools']['emlf']
         compiler, producer_sha = tool['path'], tool['sha256']
-        if (pin_cpu is None or native_setup['source_commit'] != commit_sha
+        if ((pin_cpu is None and not darwin_arm64()) or native_setup['source_commit'] != commit_sha
                 or native_setup['cpu_pinned'] != pin_cpu
                 or native_setup['hosted_compiler'] != str((producer / 'bin/emlf').resolve())
                 or native_setup['identity'] != native.NATIVE_IDENTITY
@@ -1306,22 +1335,33 @@ def run_cold_build_direct_mlf(
     if sha256_file(Path(compiler)) != producer_sha:
         raise ContractError(f'{label} producer changed before measurement')
     pins[compiler] = producer_sha
+    ncg = setup.get('ncg')
+    backend = arm64.backend_name(setup.get('output_backend'), ncg)
+    direct = backend == arm64.DIRECT
+    if direct and not darwin_arm64():
+        raise ContractError('mlf-ncg requires Darwin arm64')
+    if ncg:
+        pins[ncg['path']] = ncg['sha256']
+        if sha256_file(ncg['path']) != ncg['sha256']:
+            raise ContractError('IR compiler changed before measurement')
 
     emlf_argv = [
         compiler,
-        *crate_cli.stage(protocol, 'planned'),
+        *(['build', '--emit', 'object', '--object', str(program_o), '--steps']
+          if direct else crate_cli.stage(protocol, 'planned')),
         str(cold_dir / 'build.plan'),
         str(cold_dir / 'crate.spec'),
         '-o',
         str(cold_dir / 'unit'),
     ]
     validate_cold_mlf_command(emlf_argv, cold_dir)
-    stage_llvm = run_bounded_command(
-        f'{label}:source-to-llvm',
+    emission = 'source-to-object' if direct else 'source-to-llvm'
+    stage_emit = run_bounded_command(
+        f'{label}:{emission}',
         emlf_argv,
         cwd=cold_dir,
-        stdout_path=program_ll,
-        stderr_path=cold_dir / 'source-to-llvm.stderr',
+        stdout_path=cold_dir / 'source-to-object.stdout' if direct else program_ll,
+        stderr_path=cold_dir / (emission + '.stderr'),
         env=compiler_env,
         wall_seconds=wall_limit,
         process_tree_rss_limit_bytes=rss_limit,
@@ -1329,26 +1369,30 @@ def run_cold_build_direct_mlf(
         disk_free_floor_bytes=disk_floor,
         pin_cpu=pin_cpu,
     )
-    if stage_llvm['exit_code'] != 0:
-        raise ContractError(f"{label} source-to-llvm failed with exit code {stage_llvm['exit_code']}")
-    if not program_ll.is_file() or program_ll.stat().st_size == 0:
-        raise ContractError(f'{label} produced missing or empty program.ll')
+    if stage_emit['exit_code'] != 0:
+        raise ContractError(f"{label} {emission} failed with exit code {stage_emit['exit_code']}")
+    stages = [stage_emit]
+    if not direct:
+        if not program_ll.is_file() or program_ll.stat().st_size == 0:
+            raise ContractError(f'{label} produced missing or empty program.ll')
 
-    stage_obj = run_bounded_command(
-        f'{label}:llvm-to-object',
-        [setup['clang'], '-O2', '-Wno-override-module', '-c', str(program_ll), '-o', str(program_o)],
-        cwd=cold_dir,
-        stdout_path=cold_dir / 'llvm-to-object.stdout',
-        stderr_path=cold_dir / 'llvm-to-object.stderr',
-        env=benchmark_env(),
-        wall_seconds=wall_limit,
-        process_tree_rss_limit_bytes=rss_limit,
-        address_space_limit_bytes=as_limit,
-        disk_free_floor_bytes=disk_floor,
-        pin_cpu=pin_cpu,
-    )
-    if stage_obj['exit_code'] != 0:
-        raise ContractError(f"{label} llvm-to-object failed with exit code {stage_obj['exit_code']}")
+        codegen = [ncg['path']] if ncg else [setup['clang'], '-O2', '-Wno-override-module', '-c']
+        stage_obj = run_bounded_command(
+            f'{label}:llvm-to-object',
+            [*codegen, str(program_ll), '-o', str(program_o)],
+            cwd=cold_dir,
+            stdout_path=cold_dir / 'llvm-to-object.stdout',
+            stderr_path=cold_dir / 'llvm-to-object.stderr',
+            env=benchmark_env(),
+            wall_seconds=wall_limit,
+            process_tree_rss_limit_bytes=rss_limit,
+            address_space_limit_bytes=as_limit,
+            disk_free_floor_bytes=disk_floor,
+            pin_cpu=pin_cpu,
+        )
+        if stage_obj['exit_code'] != 0:
+            raise ContractError(f"{label} llvm-to-object failed with exit code {stage_obj['exit_code']}")
+        stages.append(stage_obj)
     if not program_o.is_file() or program_o.stat().st_size == 0:
         raise ContractError(f'{label} produced missing or empty program.o')
 
@@ -1411,11 +1455,18 @@ def run_cold_build_direct_mlf(
         native._verify_pins(benchmark, native_setup['input_sha256'])
         stats = {
             'gc_environment': {k: v for k, v in compiler_env.items() if k.startswith('GC_')},
-            'gc': native.collect_gc_stats(benchmark, {'commands': [stage_llvm]}, cold_dir,
-                                          Path(stage_llvm['stderr']), Path(compiler)),
+            'gc': native.collect_gc_stats(benchmark, {'commands': [stage_emit]}, cold_dir,
+                                          Path(stage_emit['stderr']), Path(compiler)),
         }
 
-    stages = [stage_llvm, stage_obj, stage_link]
+    stages.append(stage_link)
+    if direct:
+        if any(item.suffix in ('.ll', '.bc', '.s', '.S') for item in cold_dir.rglob('*')):
+            raise ContractError('in-process compilation produced an intermediate file')
+        unit = dict(kind='object', backend=backend, emitted_path=str(program_o),
+                    object=arm64.object_file(program_o))
+        arm64.validate_direct(stages, compiler, setup['clang'], [unit], libraries=0,
+                              programs=1, runtime=setup['runtime_obj'])
     total_wall = round(sum(s['wall_seconds'] for s in stages), 6)
     total_user = round(sum(s['user_seconds'] for s in stages), 6)
     total_sys = round(sum(s['system_seconds'] for s in stages), 6)
@@ -1429,6 +1480,8 @@ def run_cold_build_direct_mlf(
         'endpoint': 'crate-plan-v1' if native_setup is None else 'crate-plan-native-v1',
         'producer_sha256': producer_sha,
         'runtime_object_sha256': pins[setup['runtime_obj']],
+        'ncg': ncg, 'output_backend': backend,
+        'producer_path': compiler, 'runtime_object': setup['runtime_obj'],
         'input_sha256': pins,
         'cold_dir': str(cold_dir),
         'cpu_pinned': pin_cpu,
@@ -1443,15 +1496,15 @@ def run_cold_build_direct_mlf(
         'system_seconds': total_sys,
         'cpu_seconds': round(total_user + total_sys, 6),
         'peak_rss_bytes': peak_rss,
-        'emlf_peak_rss_bytes': stage_llvm['max_rss_bytes'],
+        'emlf_peak_rss_bytes': stage_emit['max_rss_bytes'],
         'sampled_process_tree_peak_rss_bytes': sampled_peak_rss,
         **stats,
         'artifacts': {
-            'program_ll': {
+            **({} if direct else {'program_ll': {
                 'path': str(program_ll),
                 'bytes': program_ll.stat().st_size,
                 'sha256': sha256_file(program_ll),
-            },
+            }}),
             'program_o': {
                 'path': str(program_o),
                 'bytes': program_o.stat().st_size,
@@ -1538,7 +1591,11 @@ def _ghc_contract_ok(run: dict[str, Any], expected_modules: int, require_zero_re
 def _mlf_contract_ok(run: dict[str, Any], require_zero_reused: bool) -> tuple[bool, str]:
     artifacts = run.get('artifacts') if isinstance(run.get('artifacts'), dict) else {}
     rts = run.get('rts') if isinstance(run.get('rts'), dict) else {}
-    artifacts_ok = _artifact_ok(artifacts.get('program_ll')) and _artifact_ok(artifacts.get('emlf'))
+    if run.get('output_backend') == arm64.DIRECT:
+        emission_ok = 'program_ll' not in artifacts and _artifact_ok(artifacts.get('program_o'))
+    else:
+        emission_ok = _artifact_ok(artifacts.get('program_ll'))
+    artifacts_ok = emission_ok and _artifact_ok(artifacts.get('emlf'))
     cli_ok = _cli_contract_ok(run, 'MLF/shared-haskell-v1 native-MLF')
     metrics_ok = (
         _is_pos_number(run.get('wall_seconds'))
@@ -1568,7 +1625,8 @@ def _mlf_contract_ok(run: dict[str, Any], require_zero_reused: bool) -> tuple[bo
 def _native_contract_ok(run: dict[str, Any], report: dict[str, Any], config: dict[str, Any]) -> tuple[bool, str]:
     """Native timing is observational, but missing evidence must fail closed."""
     artifacts = run.get('artifacts') if isinstance(run.get('artifacts'), dict) else {}
-    llvm = artifacts.get('llvm') if isinstance(artifacts.get('llvm'), dict) else {}
+    kind = 'objects' if run.get('output_backend') == arm64.DIRECT else 'llvm'
+    generated = artifacts.get(kind) if isinstance(artifacts.get(kind), dict) else {}
     gc = run.get('gc') if isinstance(run.get('gc'), dict) else {}
     producer = report.get('native_producer') if isinstance(report.get('native_producer'), dict) else {}
     identity_ok = (
@@ -1592,7 +1650,7 @@ def _native_contract_ok(run: dict[str, Any], report: dict[str, Any], config: dic
         and _is_nonneg_int(run.get('reused_groups')) and run['reused_groups'] == 0
         and _is_nonneg_int(run.get('cache_hits')) and run['cache_hits'] == 0
     )
-    artifacts_ok = _artifact_ok(artifacts.get('emlf')) and _artifact_ok(llvm) and _is_pos_int(llvm.get('count'))
+    artifacts_ok = _artifact_ok(artifacts.get('emlf')) and _artifact_ok(generated) and _is_pos_int(generated.get('count'))
     metrics_ok = (
         _is_pos_number(run.get('wall_seconds'))
         and _is_pos_number(run.get('cpu_seconds'))
@@ -1694,9 +1752,12 @@ def evaluate_gate(report: dict[str, Any], config: dict[str, Any], *, mode: str |
         if not native_ok:
             failures.append({'code': 'cold_build_native_contract_failed', 'message': native_detail})
 
-    if report.get('matrix_requested') or 'matrix' in report:
+    cross = report.get('backend_matrix_requested') or 'backend_matrix' in report
+    if report.get('matrix_requested') or 'matrix' in report or cross:
         try:
             matrix.validate(sys.modules[__name__], report, config)
+            if cross:
+                backend_matrix.validate(sys.modules[__name__], report, config)
         except (KeyError, IndexError, ValueError, TypeError, AttributeError, ArithmeticError) as exc:
             failures.append({'code': 'matrix_contract_failed', 'message': str(exc)})
             checks.append({'name': 'matrix_contract', 'kind': 'hard_gate', 'status': 'fail', 'detail': str(exc)})
@@ -1917,7 +1978,9 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
     head_artifacts = cold_head.get('artifacts') if isinstance(cold_head.get('artifacts'), dict) else {}
     base_artifacts = cold_base.get('artifacts') if isinstance(cold_base.get('artifacts'), dict) else {}
     a_artifacts = cold_a.get('artifacts') if isinstance(cold_a.get('artifacts'), dict) else {}
-    head_ll = head_artifacts.get('program_ll') if isinstance(head_artifacts.get('program_ll'), dict) else {}
+    direct = cold_head.get('output_backend') == arm64.DIRECT
+    emitted = 'program_o' if direct else 'program_ll'
+    head_output = head_artifacts.get(emitted) if isinstance(head_artifacts.get(emitted), dict) else {}
     head_bin = head_artifacts.get('emlf') if isinstance(head_artifacts.get('emlf'), dict) else {}
     base_ll = base_artifacts.get('program_ll') if isinstance(base_artifacts.get('program_ll'), dict) else {}
     base_bin = base_artifacts.get('emlf') if isinstance(base_artifacts.get('emlf'), dict) else {}
@@ -1932,11 +1995,15 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
         f"- **Frozen MLF source**: `{str(frozen.get('commit', '?'))[:12]}` ({frozen.get('module_count', '?')} modules, {_fmt_int(frozen.get('source_bytes', 0))} bytes, {frozen.get('crate_count', '?')} crates)",
         f"- **HEAD**: `{str(report.get('head_sha', 'unknown'))[:12]}`"
         + (f" | **Live Base**: `{str(report.get('base_sha', 'unknown'))[:12]}` ({report.get('base_source', '?')})" if mode == 'compare' else '')
-        + f" | **Pinned CPU**: `{cold_head.get('cpu_pinned')}` (`--jobs 1`)",
+        + f" | **CPU**: `{cold_head.get('cpu_pinned') if cold_head.get('cpu_pinned') is not None else 'system scheduled'}` (`--jobs 1`)",
         '',
     ]
 
     if isinstance(cold_native.get('split_projection'), dict):
+        if cold_head.get('output_backend'):
+            producer = report.get('native_producer', {})
+            lines.extend([f"Seed `{producer.get('seed_backend', '?')}` • "
+                          f"Output `{cold_head['output_backend']}`", ''])
         projection = cold_native['split_projection']
         lines.extend([
             f"- **Split projection**: `{projection.get('schema')}` (`{projection.get('profile')}`); "
@@ -1946,6 +2013,8 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
         ])
 
     if isinstance(report.get('matrix'), dict):
+        if 'backend_matrix' in report and checks_by_name.get('matrix_contract', {}).get('status') == 'pass':
+            lines.extend(backend_matrix.summary(sys.modules[__name__], report))
         lines.extend(matrix.summary(sys.modules[__name__], report['matrix']))
 
     if mode == 'compare':
@@ -1987,7 +2056,9 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
         gc = cold_native.get('gc', {})
         native_artifacts = cold_native.get('artifacts', {})
         native_bin = native_artifacts.get('emlf', {})
-        native_ll = native_artifacts.get('llvm', {})
+        native_direct = cold_native.get('output_backend') == arm64.DIRECT
+        native_payload = native_artifacts.get('objects' if native_direct else 'llvm', {})
+        payload_label = 'Native objects' if native_direct else 'Unique LLVM'
         native_setup = report.get('native_producer', {})
         lines.extend([
             '### Cold Build C — Native MLF (production split)',
@@ -2002,10 +2073,10 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
             '',
             f"- **Coldness**: {cold_native.get('crate_count', '?')} crates, {cold_native.get('fresh_groups', '?')} fresh groups, {cold_native.get('reused_groups', '?')} reused groups, {cold_native.get('cache_hits', '?')} cache hits.",
             f"- **Native producer setup** (excluded): {_fmt_num(native_setup.get('setup_wall_seconds'), '.2f', 's')}, source `{str(native_setup.get('source_commit', '?'))[:12]}`.",
-            f"- **Unique LLVM**: {_fmt_int(native_ll.get('count'))} files / {_fmt_int(native_ll.get('bytes'))} bytes; **published emlf**: {_fmt_int(native_bin.get('bytes'))} bytes, SHA-256 `{native_bin.get('sha256', '')}`.",
+            f"- **{payload_label}**: {_fmt_int(native_payload.get('count'))} files / {_fmt_int(native_payload.get('bytes'))} bytes. **Published emlf**: {_fmt_int(native_bin.get('bytes'))} bytes, SHA-256 `{native_bin.get('sha256', '')}`.",
             '- **Allocation accounting** uses `GC_PRINT_STATS` at collection boundaries. The observed total is a lower bound that excludes allocation after the last collection in each process. Raw per-process logs are retained. GHC RTS and native GC allocation are different metrics.',
             '- **Memory accounting**: kernel `wait4` peak RSS is the headline metric. Sampled process-tree RSS is retained separately and can double-count shared pages after `fork()`.',
-            '- **Comparability**: B uses the direct planned LLVM path; C includes the production split package scheduler. Ratios describe these complete build routes, not an isolated compiler backend speedup. Native timings do not change the PR allocation/RSS/wall regression thresholds.',
+            '- **Comparability**: B uses the fused plan. C includes the production split package scheduler. Ratios describe these complete build routes. Native timings do not change the PR allocation/RSS/wall regression thresholds.',
             '',
         ])
 
@@ -2023,11 +2094,11 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
         )
 
     ll_note = ''
-    if mode == 'compare' and base_ll.get('sha256'):
-        ll_note = ' (identical to base)' if head_ll.get('sha256') == base_ll.get('sha256') else ' (differs from base)'
+    if mode == 'compare' and not direct and base_ll.get('sha256'):
+        ll_note = ' (identical to base)' if head_output.get('sha256') == base_ll.get('sha256') else ' (differs from base)'
     lines.extend([
         '',
-        f"- **HEAD `program.ll`**: `{_fmt_int(head_ll.get('bytes'))}` bytes, SHA-256 `{head_ll.get('sha256', '')}`{ll_note}",
+        f"- **HEAD `{emitted.replace('_', '.')}`**: `{_fmt_int(head_output.get('bytes'))}` bytes, SHA-256 `{head_output.get('sha256', '')}`{ll_note}",
         f"- **HEAD `emlf`**: `{_fmt_int(head_bin.get('bytes'))}` bytes, SHA-256 `{head_bin.get('sha256', '')}`",
     ])
     if mode == 'compare' and base_ll:
@@ -2051,12 +2122,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     if config.get('schema') != CONFIG_SCHEMA:
         raise ValueError(f'unsupported config schema: {config.get("schema")!r}')
 
+    backend_matrix.configure(args)
     if args.repeats != 1 and not args.full_matrix:
         raise ValueError('--repeats requires --full-matrix')
     if args.full_matrix:
         if not 1 <= args.repeats <= config['matrix']['max_repeats']:
             raise ValueError('matrix repeats outside the configured budget')
         args.include_native = True
+    seed_backend = arm64.backend_name(args.seed_backend, args.seed_ncg)
+    output_backend = arm64.backend_name(args.output_backend, args.ncg)
+    if (seed_backend != arm64.LLVM or output_backend != arm64.LLVM) and not (
+            args.full_matrix and darwin_arm64()):
+        raise ValueError('arm64 NCG selection requires a Darwin arm64 full matrix')
     repo_root = args.repo_root.resolve(strict=True)
     head_producer = args.producer.resolve(strict=True)
     output = ensure_cold_directory(args.output, 'benchmark-output')
@@ -2087,6 +2164,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         'config_sha256': sha256_file(config_path),
         'host': {
             'platform': platform.platform(),
+            'os': sys.platform,
+            'scheduling': ('linux-affinity' if pin_cpu is not None else 'system'),
             'machine': platform.machine(),
             'node': platform.node(),
             'python': sys.version.split()[0],
@@ -2095,9 +2174,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         'complete': False,
         'error': None,
     }
+    if args.backend_matrix:
+        report['host']['cpu_model'] = subprocess.check_output(
+            ['/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip()
     if args.full_matrix:
         report['matrix_requested'] = True
         report['matrix'] = matrix.plan(args.mode == 'compare', args.repeats)
+        if args.backend_matrix:
+            report['backend_matrix_requested'] = True
+            report['backend_matrix'] = backend_matrix.plan(matrix, args.repeats)
+            if args.archive_rounds:
+                report['backend_matrix']['archives'] = []
     report_path = output / 'report.json'
     summary_path = output / 'summary.md'
     save_json_atomic(report_path, report)
@@ -2210,6 +2297,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         if base_info:
             producers['base'] = (base_source, base_producer, base_setup)
 
+        # Select the same output compiler for both producers of a revision.
+        # Base stays on its original LLVM toolchain in an A/B comparison.
+        def identify(path):
+            path = path.resolve(strict=True)
+            return {'path': str(path), 'sha256': sha256_file(path)}
+
+        head_setup['output_backend'] = output_backend
+        if args.ncg:
+            head_setup['ncg'] = identify(args.ncg)
+        seed_ncg = identify(args.seed_ncg) if args.seed_ncg else None
         seeds = {}
         hosted_split = {}
         if args.include_native:
@@ -2219,11 +2316,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                     continue
                 seed_dir = setup_root / ('native' if side == 'head' else 'base-native')
                 try:
-                    if (pin_cpu is None or sys.platform != 'linux'
+                    if (not supported_native_cpu(pin_cpu)
                             or not (source / 'tools/shared/build_native_seed.py').is_file()):
-                        raise NotImplementedError(f'{side} needs Linux CPU affinity and native bootstrap support')
+                        raise NotImplementedError(f'{side} needs Linux CPU affinity or Apple Silicon and native bootstrap support')
                     seeds[side] = native_module.prepare_native_producer(
-                        bench, source, producer, seed_dir, clang, config, pin_cpu)
+                        bench, source, producer, seed_dir, clang, config, pin_cpu,
+                        ncg=setup.get('ncg'), seed_ncg=seed_ncg if side == 'head' else None,
+                        seed_backend=seed_backend if side == 'head' else arm64.LLVM,
+                        output_backend=setup.get('output_backend', arm64.LLVM))
                 except Exception as exc:
                     if args.full_matrix:
                         matrix.seed_failure(report['matrix'], side, exc)
@@ -2238,24 +2338,38 @@ def cmd_run(args: argparse.Namespace) -> int:
             }
             for side, (source, producer, setup) in producers.items():
                 report[side + '_producer'].update(
-                    emlf_rts_sha256=setup['emlf_rts_sha256'],
+                    ncg=setup.get('ncg'), emlf_rts_sha256=setup['emlf_rts_sha256'],
+                    output_backend=setup.get('output_backend', arm64.LLVM),
+                    emlf_rts=setup['emlf_rts'], runtime_object=setup['runtime_obj'],
                     runtime_object_sha256=sha256_file(Path(setup['runtime_obj'])))
                 hosted_split[side] = native_module.prepare_hosted_split(
                     bench, source, producer, setup, seeds[side], report[side + '_sha'])
+            if args.backend_matrix:
+                second = native_module.prepare_native_producer(
+                    bench, repo_root, head_producer, setup_root / 'native-direct', clang,
+                    config, pin_cpu, ncg=head_setup['ncg'], seed_backend=arm64.DIRECT,
+                    output_backend=arm64.CPP)
+                report['backend_matrix']['direct_seed'] = second
+                seeds['direct'] = second
+                hosted_split['direct'] = native_module.prepare_hosted_split(
+                    bench, repo_root, head_producer, head_setup, second, head_sha)
         save_json_atomic(report_path, report)
 
-        def build(side, lane, label, cold_dir):
+        def build(side, lane, label, cold_dir, *, cell='AA'):
             if not lane:
                 return run_cold_build_a_ghc(
                     frozen_root=frozen_root, workload=workload, ghc=ghc, package_db=package_db,
                     cold_dir=cold_dir, gate_cfg=gate_cfg, pin_cpu=pin_cpu)
             source, producer, setup = producers[side]
+            selected_seed = 'direct' if cell[0] == 'B' else side
+            setup = backend_matrix.select(bench, setup, cell)
             sha = report[side + '_sha']
             if lane.endswith('_split'):
+                split = seeds[selected_seed] if lane == 'native_split' else hosted_split[selected_seed]
                 return native_module.run_cold_build_split_mlf(
                     benchmark=bench, repo_root=repo_root, head_sha=sha, label=label,
                     frozen_root=frozen_root, workload=workload, crate_rows=crate_rows,
-                    split_setup=seeds[side] if lane == 'native_split' else hosted_split[side],
+                    split_setup=backend_matrix.select(bench, split, cell),
                     cold_dir=cold_dir, config=config, pin_cpu=pin_cpu)
             direct_cfg = gate_cfg
             if lane == 'native_fused':
@@ -2265,11 +2379,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 label=label, commit_sha=sha, workload=workload, crate_rows=crate_rows,
                 producer=producer, setup=setup, cold_dir=cold_dir, gate_cfg=direct_cfg,
                 pin_cpu=pin_cpu, fused_plan=fused_plan, crate_cli=crate_cli,
-                native_setup=seeds[side] if lane == 'native_fused' else None)
+                native_setup=backend_matrix.select(bench, seeds[selected_seed], cell)
+                if lane == 'native_fused' else None)
             run['runtime_sha256'] = runtime_tree_sha256(source / 'runtime')
             return run
 
-        matrix.measure(bench, report, output, build, lambda: save_json_atomic(report_path, report))
+        driver = backend_matrix if args.backend_matrix else matrix
+        driver.measure(bench, report, output, build, lambda: save_json_atomic(report_path, report))
         cold_a = report['cold_build_a_ghc']
         cold_base = report.get('cold_build_base_hosted_mlf')
         cold_head = report['cold_build_head_hosted_mlf']
@@ -2400,6 +2516,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help='Also measure HEAD native emlf/mlfpkg on the production split path (main trend)')
     run_p.add_argument('--full-matrix', action='store_true',
                        help='Both producers and routes for HEAD and, in compare mode, the live base')
+    run_p.add_argument('--backend-matrix', action='store_true',
+                       help='Darwin arm64 trend with --ncg TOOL. Rotate A/A, A/B, B/A and B/B using two seeds.')
+    run_p.add_argument('--archive-rounds', action='store_true',
+                       help='Replace each completed backend matrix round with a verified .tar.gz')
     run_p.add_argument('--repeats', type=int, default=1,
                        help='Fresh matched matrix rounds, reversing measurement order on alternate rounds')
     run_p.add_argument('--producer', type=Path, required=True, help='Authenticated HEAD GHC O2 producer directory')
@@ -2408,6 +2528,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument('--repo-root', type=Path, default=ROOT, help='Repository checkout root')
     run_p.add_argument('--config', type=Path, default=DEFAULT_CONFIG, help='Frozen source & gate config JSON path')
     run_p.add_argument('--output', type=Path, required=True, help='Fresh non-existent output directory')
+    run_p.add_argument('--seed-backend', choices=arm64.BACKENDS,
+                       help='Select HEAD seed generation independently. cpp-ncg requires --seed-ncg.')
+    run_p.add_argument('--output-backend', choices=arm64.BACKENDS,
+                       help='Select output generation for all HEAD lanes. cpp-ncg requires --ncg.')
+    run_p.add_argument('--ncg', type=Path, help='Compile MLF IR with this arm64 backend in all HEAD lanes')
+    run_p.add_argument('--seed-ncg', type=Path, help='Also select the IR compiler building the HEAD native tools')
     run_p.add_argument('--clang', default=os.environ.get('CLANG', 'clang'), help='Clang executable')
     run_p.add_argument('--wall-seconds', type=int, default=None, help='Override per-leg wall timeout in seconds')
     run_p.add_argument('--step-summary', type=Path, default=None, help='Optional GITHUB_STEP_SUMMARY markdown file')

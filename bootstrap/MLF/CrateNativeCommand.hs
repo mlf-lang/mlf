@@ -16,6 +16,12 @@ module MLF.CrateNativeCommand
     emitLibrary,
     emitLibraryUsing,
     emitLibraryRetaining,
+    emitLibraryObjectRetaining,
+    lowerLibraryObject,
+    emitObjectFile,
+    emitObjectRetained,
+    protectObject,
+    writeObject,
     recordedLibraryProof,
     emitFile,
     emitRetained,
@@ -26,6 +32,7 @@ module MLF.CrateNativeCommand
     programObjects,
     programDecisions,
     emitDependencies,
+    prepareDependencies,
   )
 where
 
@@ -36,6 +43,7 @@ import qualified Bootstrap.CrateCodegen as CrateCodegen
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.Map as SourceMap
+import qualified Bootstrap.Native.Prepare as Prepare
 import qualified Bootstrap.NativeCrate as NativeCrate
 import qualified Bootstrap.Set as Set
 import qualified Bootstrap.Std as L
@@ -517,17 +525,85 @@ recordedLibraryProof report metadata rows supplied providers unfoldingTables = d
       J.write report saved
       ioReturn closure
 
-emitLibrary file = emitLibraryUsing (CrateCodegen.loadNativeFile file)
+emitLibrary file = emitLibrarySnapshot (CrateCodegen.loadNativeFileSnapshot file)
 
 emitLibraryUsing = emitLibraryRetaining SourceMap.empty
 
-emitLibraryRetaining snapshots load identity report proof providersJson unfoldingsOut unfoldingTablesJson = do
+-- Keep the final rename separate from generation. Neither an unsupported
+-- lowering nor a rejected direct worker contract may publish an object.
+writeObject path bytes = do
+  scratch <- fileExists (path ++ ".new")
+  _ <- requireResult (L.ensure (L.not scratch) "object scratch path already exists")
+  CrateCodegen.nativePhase "write_ms" (\x -> seq x ()) (ioBind (Storage.writeRawAtomic path bytes) requireResult)
+
+protectObject output paths = do
+  _ <- requireResult (L.ensure (L.not (eqString output "" || OS.starts "--" output || Storage.hasNul output 0)) "invalid --object path")
+  compiler <- getExecutablePath
+  destination <- canonicalTargetPath output
+  scratch <- canonicalTargetPath (output ++ ".new")
+  targets <- L.mapM canonicalTargetPath (compiler : paths)
+  _ <-
+    requireResult
+      ( L.ensure
+          ( L.not (eqString destination scratch)
+              && L.not (L.elem eqString destination targets)
+              && L.not (L.elem eqString scratch targets)
+          )
+          "native object output would replace a compilation input or report"
+      )
+  ioReturn ()
+
+emitLibraryRetaining snapshots load =
+  emitLibrarySnapshot
+    (do loaded <- load; ioReturn (L.mapEither ((,) snapshots) loaded))
+
+emitLibrarySnapshot =
+  libraryRetaining
+    (\templates providers identity headers root -> ioReturn (NativeCrate.emitLibraryWithDirect templates providers identity headers root))
+    (\_ -> ioReturn [])
+
+-- Both package builds and sealed installations lower a checked provider
+-- through this gate before publishing any native bytes.
+lowerLibraryObject lower symbol prepared = case prepared of
+  Left message -> ioReturn (Left message)
+  Right (Left reason) -> ioReturn (Right (Left reason))
+  Right (Right (unit, confirm)) -> do
+    generated <- CrateCodegen.lowerObject lower unit
+    ioReturn
+      ( do
+          Prepare.NativeObject bytes exported references <- generated
+          contract <- confirm exported references
+          _ <- NativeArtifact.validateContract Prepare.runtimeAbi (NativeCrate.contractCrate contract) symbol (nativeContract contract)
+          Right (Right (bytes, contract))
+      )
+
+emitLibraryObjectRetaining lower output load identity report proof providers unfoldingsOut tables = do
+  let generate templates workers symbol headers root = do
+        let prepared = NativeCrate.prepareLibraryWithDirect templates workers symbol headers root
+            demand result = case result of
+              Right (Right (unit, _)) -> LLVM.demandNativeUnit unit
+              _ -> ()
+        ready <- CrateCodegen.nativePhase "prepare_library_ms" demand (ioReturn prepared)
+        lowerLibraryObject lower symbol ready
+  let inputs = L.map (\(_, row) -> J.getText "path" "" row) (J.items tables)
+      protected = report : (report ++ ".new") : (case unfoldingsOut of Nothing -> inputs; Just path -> path : (path ++ ".new") : inputs)
+      guarded = do
+        loaded <- load
+        case loaded of
+          Left _ -> ioReturn loaded
+          Right (_, (rows, _)) -> do
+            protectObject output (L.append protected (L.concatMap (\(file, _) -> [file, Artifact.objectPath file]) rows))
+            ioReturn loaded
+  bytes <- libraryRetaining generate fatal guarded identity report proof providers unfoldingsOut tables
+  writeObject output bytes
+
+libraryRetaining generate unsupported load identity report proof providersJson unfoldingsOut unfoldingTablesJson = do
   if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity"
   providers <- requireResult (parseDirectProviders providersJson)
-  (rows, root) <- ioBind load requireResult
+  (snapshots, (rows, root)) <- ioBind load requireResult
   let owner = Artifact.crateId (Artifact.objectInterface root)
   (templates, poolKnown) <- loadUnfoldings snapshots proof unfoldingTablesJson SourceMap.empty rows root
-  result <- requireResult (NativeCrate.emitLibraryWithDirect templates providers identity (L.map L.snd rows) root)
+  result <- ioBind (generate templates providers identity (L.map L.snd rows) root) requireResult
   case result of
     Left reason -> do
       J.write
@@ -537,7 +613,7 @@ emitLibraryRetaining snapshots load identity report proof providersJson unfoldin
             (J.str "unsupported")
             (J.set "reason" (J.str reason) (nativeContractHeader owner identity))
         )
-      ioReturn []
+      unsupported reason
     Right (chunks, contract) -> do
       case unfoldingsOut of
         Nothing -> ioReturn ()
@@ -594,7 +670,7 @@ emitLibraryRetaining snapshots load identity report proof providersJson unfoldin
       J.write report (nativeContract contract)
       ioReturn chunks
 
-data Program = Program [String] [J.Json] [DependencyMode.Decision]
+data Program output = Program output [J.Json] [DependencyMode.Decision]
 
 programChunks (Program chunks _ _) = chunks
 
@@ -609,7 +685,9 @@ decision (crate, mode, reason) =
     (case mode of "native" -> DependencyMode.Native; "unused" -> DependencyMode.Unused; _ -> DependencyMode.CheckedIR)
     reason
 
-saveProgram report (Program chunks objects choices) = do
+saveProgram report = saveProgramWith L.id report
+
+saveProgramWith enrich report (Program chunks objects choices) = do
   let selected =
         L.mapMaybe
           ( \row -> case row of
@@ -623,12 +701,12 @@ saveProgram report (Program chunks objects choices) = do
             ("selected", J.stringArray selected),
             ("dependency_modes", J.array (L.map DependencyMode.json choices))
           ]
-  J.write report (J.set "objects" (J.array objects) modes)
+  J.write report (enrich (J.set "objects" (J.array objects) modes))
   ioReturn chunks
 
 emitFile plan report file = do
-  (rows, root) <- ioBind (CrateCodegen.loadNativeFile file) requireResult
-  emitPinned plan report SourceMap.empty SourceMap.empty rows root
+  (snapshots, (rows, root)) <- ioBind (CrateCodegen.loadNativeFileSnapshot file) requireResult
+  emitPinned plan report snapshots SourceMap.empty rows root
 
 emitRetained plan report prefix snapshots retained interfaces root = do
   metadata <- canonicalPath (prefix ++ ".mlfci")
@@ -638,8 +716,37 @@ emitRetained plan report prefix snapshots retained interfaces root = do
 -- Checking a root initially needs only its own checked object. The linker
 -- identifies reachable implementors from declaration references and native
 -- factory arguments, and requests checked bodies only when it needs them.
-emitPinned (Plan path digest target proof unfoldingTables) report snapshots retained rows initial = do
-  pins <- ioBind (NativeArtifact.readPinnedPlanWith snapshots path digest target rows) requireResult
+emitPinned plan report snapshots retained rows initial = do
+  result <- buildPinned (\_ -> ioReturn ()) False emitDependenciesUsing plan snapshots retained rows initial
+  saveProgram report result
+
+emitObjectFile lower output plan report file = do
+  (snapshots, (rows, root)) <- ioBind (CrateCodegen.loadNativeFileSnapshot file) requireResult
+  emitObjectPinned lower output plan report snapshots SourceMap.empty rows root
+
+emitObjectRetained lower output plan report prefix snapshots retained interfaces root = do
+  metadata <- canonicalPath (prefix ++ ".mlfci")
+  let iface = Artifact.objectInterface root
+  emitObjectPinned lower output plan report (snapshots metadata) retained (L.snoc interfaces (metadata, iface)) root
+
+emitObjectPinned lower output plan@(Plan path _ target _ _) report snapshots retained rows initial = do
+  let prepare = buildPinned (protectObject output) True prepareDependenciesUsing plan snapshots retained rows initial
+  program <- CrateCodegen.nativePhase "prepare_pinned_ms" (\p -> LLVM.demandNativeUnit (programChunks p)) prepare
+  let metadata = L.concatMap (\(file, _) -> [file, Artifact.objectPath file]) rows
+  protectObject output (path : target : report : (report ++ ".new") : metadata)
+  Prepare.NativeObject bytes _ references <- ioBind (CrateCodegen.lowerObject lower (programChunks program)) requireResult
+  digest <- byteArrayDigest bytes
+  let reference (symbol, arity) = J.object [("symbol", J.str symbol), ("arity", J.num arity)]
+      enrich modes =
+        J.set
+          "object_sha256"
+          (J.str digest)
+          (J.set "direct_references" (J.array (L.map reference references)) modes)
+  _ <- saveProgramWith enrich report program
+  writeObject output bytes
+
+buildPinned protect direct generate (Plan path digest target proof unfoldingTables) snapshots retained rows initial = do
+  pins <- ioBind (NativeArtifact.readPinnedPlanGuarded protect direct snapshots path digest target rows) requireResult
   let byCrate = SourceMap.fromList compareString (L.map (\pin -> (NativeArtifact.pinnedCrate pin, pin)) pins)
       findPin crate = SourceMap.lookup compareString crate byCrate
       headers = L.map L.snd rows
@@ -673,8 +780,7 @@ emitPinned (Plan path digest target proof unfoldingTables) report snapshots reta
         )
     _ -> ioReturn []
   (templates, _) <- loadUnfoldings snapshots proof unfoldingTables retained rows initial
-  result <- ioBind (emitDependenciesUsing templates pins headers load initial) requireResult
-  saveProgram report result
+  ioBind (generate templates pins headers load initial) requireResult
 
 -- Disk package plans and installed compiler registries differ only in how
 -- they authenticate providers and obtain a requested checked body. Selection,
@@ -684,10 +790,22 @@ emitDependencies ::
   [Artifact.CrateInterface] ->
   ((String, String) -> IO (Either String Artifact.CrateObject)) ->
   Artifact.CrateObject ->
-  IO (Either String Program)
+  IO (Either String (Program [String]))
 emitDependencies = emitDependenciesUsing SourceMap.empty
 
-emitDependenciesUsing templates pins headers load initial =
+prepareDependencies ::
+  [NativeArtifact.Pinned] ->
+  [Artifact.CrateInterface] ->
+  ((String, String) -> IO (Either String Artifact.CrateObject)) ->
+  Artifact.CrateObject ->
+  IO (Either String (Program Prepare.PreparedNativeUnit))
+prepareDependencies = prepareDependenciesUsing SourceMap.empty
+
+prepareDependenciesUsing = buildDependenciesUsing NativeCrate.prepareProgramFromInterfacesWithDirect
+
+emitDependenciesUsing = buildDependenciesUsing NativeCrate.emitProgramFromInterfacesWithDirect
+
+buildDependenciesUsing produce templates pins headers load initial =
   let root = Artifact.crateId (Artifact.objectInterface initial)
       -- A request can still be considered for checked fallback if its
       -- direct metadata is invalid. Keep both parse results for verification
@@ -754,7 +872,7 @@ emitDependenciesUsing templates pins headers load initial =
               later <- allBodies rest
               ioReturn (L.mapEither ((:) (row, body)) later)
       run bodies loadedCrates = do
-        case NativeCrate.emitProgramFromInterfacesWithDirect templates verify requests headers bodies root of
+        case produce templates verify requests headers bodies root of
           Left message -> ioReturn (Left message)
           Right step -> case step of
             Right (chunks, decisions) -> do

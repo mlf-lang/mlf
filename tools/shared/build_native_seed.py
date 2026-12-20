@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import platform
 import re
 import runpy
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import sys
 
 from test_direct import ROOT, authenticate_build, identified, verify_file
+import arm64_audit
 
 GHC = 'MLF/shared-haskell-v1 GHC'
 NATIVE = 'MLF/shared-haskell-v1 native-MLF'
@@ -42,7 +44,11 @@ def authenticate_hosted(receipt, binaries):
     return producer
 
 
-def build(output, product, ghc_build):
+def build(output, product, ghc_build, ncg=None, backend=None):
+    selected = arm64_audit.backend_name(backend, ncg)
+    if selected == arm64_audit.DIRECT and (product == 'hosted' or platform.system() != 'Darwin'
+                                          or platform.machine() != 'arm64'):
+        raise ValueError('mlf-ncg requires a native Darwin arm64 seed')
     output.mkdir(parents=True, exist_ok=False)
     hosted = ghc_build.resolve(strict=True) if ghc_build else output / 'stage0'
     host_bin = hosted / 'bin'
@@ -58,6 +64,14 @@ def build(output, product, ghc_build):
                'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
                'commands': [], 'inputs': [identified(clang), identified(__file__),
                identified(ROOT / 'runtime/mlf_build_runner.c')]}
+    receipt['backend'] = selected
+    receipt['inputs'].append(identified(arm64_audit.__file__))
+    if ncg is not None:
+        if product == 'hosted':
+            raise ValueError('--ncg requires a native seed')
+        ncg = ncg.resolve(strict=True)
+        receipt['ncg'] = identified(ncg)
+        receipt['inputs'].append(receipt['ncg'])
     proof = output / 'bootstrap.json'
 
     def save():
@@ -100,7 +114,9 @@ def build(output, product, ghc_build):
         save()
         return
     run([host_bin / 'mlfpkg', '--manifest', ROOT / 'mlf-package.json', '--compiler', host_bin / 'emlf',
-         '--runtime', ROOT / 'runtime/mlf_runtime.c', '--clang', clang, '--locked', '--jobs', '1',
+         '--runtime', ROOT / 'runtime/mlf_runtime.c', '--clang', clang,
+         *(['--ncg', ncg] if ncg else []),
+         *(['--backend=' + selected] if selected == arm64_audit.DIRECT else []), '--locked', '--jobs', '1',
          '--timeout', '21600', '--cache-dir', cache, '--build-dir', output, 'build',
          *[arg for name in targets for arg in ('--target', name)]], env={**os.environ, 'MLF_BUILD_RUNNER': str(helper)})
 
@@ -112,11 +128,19 @@ def build(output, product, ghc_build):
             or toolchain['compiler'] != producer['outputs']['emlf']
             or toolchain['manager'] != producer['outputs']['mlfpkg']
             or toolchain['clang'] != identified(clang)
+            or toolchain.get('ncg') != receipt.get('ncg')
             or len(report['scheduler_results']) != len(report['scheduler'])
             or any(r['complete'] is not True or r['exit_code'] != 0 for r in report['scheduler_results'])
             or not report['scheduler'] or any(s['helper'] != runner for s in report['scheduler'])):
         raise ValueError('native publication has a different producer')
     publications = report['pending-publications']
+    if selected == arm64_audit.DIRECT:
+        receipt['object_trace'] = arm64_audit.pack_trace(
+            report, str(host_bin / 'emlf'), str(clang), str(ROOT / 'runtime/mlf_runtime.c'),
+            libraries=sum(j['kind'] == 'library' for s in report['scheduler'] for j in s['jobs']),
+            programs=len(targets))
+    elif toolchain.get('backend') == arm64_audit.DIRECT:
+        raise ValueError('unrequested in-process seed backend')
     if sorted(p['name'] for p in publications) != sorted(targets):
         raise ValueError('unexpected native publication inventory')
     outputs = {}
@@ -166,5 +190,8 @@ if __name__ == '__main__':
     parser.set_defaults(product='native-tools')
     parser.add_argument('--ghc-build-dir', type=Path, default=os.environ.get('MLF_GHC_BUILD_DIR'),
                         help='reuse a direct GHC build authenticated against this checkout')
+    parser.add_argument('--ncg', type=Path, help='Darwin arm64 MLF IR compiler for the seed')
+    parser.add_argument('--backend', choices=arm64_audit.BACKENDS,
+                        help='Select seed code generation. cpp-ncg requires --ncg.')
     args = parser.parse_args()
-    build(args.output.resolve(), args.product, args.ghc_build_dir)
+    build(args.output.resolve(), args.product, args.ghc_build_dir, args.ncg, args.backend)

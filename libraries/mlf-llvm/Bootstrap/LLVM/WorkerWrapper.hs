@@ -46,6 +46,7 @@ module Bootstrap.LLVM.WorkerWrapper
     cprLlvmType,
     workerParamReps,
     planDirectExportOrder,
+    directExportIndices,
     canSkipStArrayWriteBarrier,
   )
 where
@@ -666,16 +667,18 @@ matchStrictWrapperCore = matchStrictWrapper
 -- callers never force a later parameter ahead of an earlier capture.
 planDirectExportOrder :: WorkerWrapperPlan -> XName -> A.WorkerFunction -> [Int]
 planDirectExportOrder plan name f =
+  case lookupWorkerSpec plan name of
+    Nothing -> directExportIndices f (A.entryOrder f)
+    Just spec -> directExportIndices f (D.wdOrderedPrefix (wsDemand spec))
+
+directExportIndices :: A.WorkerFunction -> [XName] -> [Int]
+directExportIndices f orderedNames =
   let params = A.parameters f
       paramIndex =
         L.foldlStrict
           (\acc (idx, p) -> IM.insert (IR.xNameId p) idx acc)
           IM.empty
           (L.zip (L.range 0 (L.length params - 1)) params)
-      orderedNames =
-        case lookupWorkerSpec plan name of
-          Nothing -> A.entryOrder f
-          Just spec -> D.wdOrderedPrefix (wsDemand spec)
       takeLeadingParams names =
         case names of
           [] -> []

@@ -8,12 +8,13 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module MLF.PlanBuild (run, runDag) where
+module MLF.PlanBuild (run, runDag, objectCommand) where
 
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as CrateCodegen
 import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.Host as Host
+import qualified Bootstrap.NCG as NCG
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
 import qualified Bootstrap.X.Checked as Checked
@@ -29,7 +30,15 @@ import qualified Package.OS as O
 import qualified Package.Scheduler as Scheduler
 
 options acc args = case args of
+  flag : rest ->
+    if O.starts "--backend=" flag
+      then do
+        updated <- B.chooseBackend acc (O.drop 10 flag)
+        options updated rest
+      else buildOptions acc args
   [] -> ioReturn acc
+
+buildOptions acc args = case args of
   key : value : rest -> do
     O.require
       ( S.elem
@@ -150,7 +159,13 @@ emitFused emit b session native root deps = do
 
 emitSplit b pkg name entry modules deps noPrelude native profile = do
   let kind = "target-" ++ name; identity = M.crateIdentity pkg kind
-  compilation <- B.compileCrateResult b pkg kind entry modules deps noPrelude
+  compilation <-
+    if B.directCrate b identity
+      then
+        if native
+          then B.compilePackageTarget b pkg kind identity entry modules deps noPrelude profile
+          else B.compileTargetCrateResult b pkg kind identity entry modules deps noPrelude
+      else B.compileCrateResult b pkg kind entry modules deps noPrelude
   let crate = B.artifactPath compilation
   metaHash <- fileDigest (crate ++ "/unit.mlfci")
   objHash <- fileDigest (crate ++ "/unit.mlfco")
@@ -325,6 +340,134 @@ runEmitLLVM session fullArgs rest output = case rest of
   spec : "-o" : prefix : opts -> runEmitLLVMSpec session fullArgs spec prefix opts output
   _ -> unsupportedCommand fullArgs
 
+-- The compiler CLI and the in-process DAG use identical parsing,
+-- preparation and publication for object jobs. The command output stream
+-- remains diagnostic-only. -o continues to name the metadata prefix.
+objectCommand verify kind args = do
+  pending <- stToIO (newSTArray 1 Nothing)
+  runObjectCommand False pending Session.freshSession verify kind args
+
+runObjectCommand ::
+  forall e.
+  Bool ->
+  STArray IOWorld (Maybe PendingPublication) ->
+  Session.CompilationSession ->
+  Bool ->
+  String ->
+  [String] ->
+  IO (Either e ())
+runObjectCommand retain pending session verify kind args = do
+  let invalid = O.fatal "expected build --emit object|library-object --object PATH followed by the crate arguments"
+  (output, fields) <- case args of
+    "--object" : path : rest -> ioReturn (path, rest)
+    _ -> case S.reverse args of
+      path : "--object" : rest -> ioReturn (path, S.reverse rest)
+      _ -> invalid
+  O.require
+    (S.not (eqString output "" || O.starts "--" output || S.elem eqString "--object" fields))
+    "invalid or duplicate --object"
+  (context, arguments) <- case fields of
+    "--object-context" : digest : rest -> do
+      O.require (CrateCodegen.validDigest digest) "invalid native object context digest"
+      ioReturn (digest, rest)
+    _ -> ioReturn ("", fields)
+  if eqString kind "object"
+    then case arguments of
+      "--steps" : plan : rest -> do
+        Native.protectObject output [plan]
+        active <- ioBind (Session.loadPlan Prepared.installCompilerPrelude plan) requireResult
+        emitObjectStage retain pending active verify False output context rest
+      _ -> emitObjectStage retain pending session verify False output context arguments
+    else if eqString kind "library-object"
+      then emitObjectStage retain pending session verify True output context arguments
+      else O.fatal "unknown native object stage"
+  ioReturn (Right ())
+
+emitObjectStage retain pending session verify library output context args =
+  let invalid = O.fatal "invalid direct object emission arguments"
+      publish checked rows compiler cache report = do
+        _ <- requireResult (TargetType.checkExecutableType (Checked.typeOf checked))
+        bytes <- case cache of
+          Nothing -> ioBind (CrateCodegen.emitCheckedObject NCG.emitObject rows checked) requireResult
+          Just directory -> do
+            producer <- compiler
+            cached <- ioBind (CrateCodegen.emitCachedObject NCG.emitObject rows producer context directory checked) requireResult
+            case report of
+              Nothing -> ioReturn ()
+              Just path -> O.writeAtomic path (CrateCodegen.reportObject cached)
+            ioReturn (CrateCodegen.objectBytes cached)
+        Native.writeObject output bytes
+      libraryOutput load request closure = do
+        Native.LibraryRequest identity contract supplied providers unfoldingsOut tables <- Native.libraryRequest request
+        proof <- case closure of
+          Nothing -> ioReturn supplied
+          Just (report, metadata, rows) -> Native.recordedLibraryProof report metadata rows supplied providers tables
+        Native.emitLibraryObjectRetaining NCG.emitObject output load identity contract proof providers unfoldingsOut tables
+      protectClosure extra rows =
+        Native.protectObject output (S.append extra (S.concatMap (\(path, _) -> [path, Artifact.objectPath path]) rows))
+      fromDisk metadata cache report = do
+        interfaces <- ioBind (Artifact.loadInterfacesProfiled Nothing [metadata]) requireResult
+        protectClosure (reportPaths report) interfaces
+        (checked, rows) <- ioBind (Prepared.linkInterfacesWithNewtypes Nothing interfaces) requireResult
+        publish checked rows Session.compilerImageDigest cache report
+      reportPaths report = case report of
+        Nothing -> []
+        Just path -> [path, path ++ ".new"]
+      compile spec prefix extra = do
+        Native.protectObject
+          output
+          (spec : (prefix ++ ".mlfci") : (prefix ++ ".mlfco") : (prefix ++ ".queries") : extra)
+        compiled <- ioBind (Session.compileInSession session verify Prepared.installCompilerPrelude spec prefix) requireResult
+        let rows = Session.compiledInterfaces compiled
+        protectClosure (Session.compiledSourcePaths compiled) rows
+        ioReturn compiled
+      librarySpec spec prefix request report = do
+        compiled <- compile spec prefix (request : reportPaths report)
+        metadata <- canonicalPath (prefix ++ ".mlfci")
+        let root = Session.compiledObject compiled
+            rows = S.snoc (Session.compiledInterfaces compiled) (metadata, Artifact.objectInterface root)
+            closure = case report of Nothing -> Nothing; Just path -> Just (path, metadata, rows)
+        libraryOutput (ioReturn (Right (Session.compiledHeaders compiled metadata, (rows, root)))) request closure
+        savePendingCrate retain pending compiled
+      fromSpec spec prefix cache report = do
+        compiled <- compile spec prefix (reportPaths report)
+        checked <- ioBind (Prepared.linkCompiledCrateRetaining (Session.sessionObjects session) compiled) requireResult
+        publish checked (Prepared.compiledNewtypes compiled) (ioReturn (Session.compiledCompilerDigest compiled)) cache report
+        savePendingCrate retain pending compiled
+   in if library
+        then case args of
+          [spec, "-o", prefix, "--native-request", request] -> librarySpec spec prefix request Nothing
+          [spec, "-o", prefix, "--native-request", request, "--closure-report", report] -> librarySpec spec prefix request (Just report)
+          [metadata, "--native-request", request] -> do
+            Native.protectObject output [metadata, request]
+            libraryOutput (CrateCodegen.loadNativeFileSnapshot metadata) request Nothing
+          _ -> invalid
+        else case args of
+          ["--interface", metadata] -> fromDisk metadata Nothing Nothing
+          ["--interface", metadata, "--cache", cache] -> fromDisk metadata (Just cache) Nothing
+          ["--interface", metadata, "--cache", cache, "--query-report", report] -> fromDisk metadata (Just cache) (Just report)
+          ["--interface", metadata, "--native-request", request] -> do
+            Native.protectObject output [metadata, request]
+            (plan, report) <- Native.programRequest request
+            Native.emitObjectFile NCG.emitObject output plan report metadata
+          [spec, "-o", prefix] -> fromSpec spec prefix Nothing Nothing
+          [spec, "-o", prefix, "--codegen-cache", cache, "--query-report", report] -> fromSpec spec prefix (Just cache) (Just report)
+          [spec, "-o", prefix, "--native-request", request] -> do
+            compiled <- compile spec prefix [request]
+            (plan, report) <- Native.programRequest request
+            Native.emitObjectRetained
+              NCG.emitObject
+              output
+              plan
+              report
+              prefix
+              (Session.compiledHeaders compiled)
+              (Session.sessionObjects session)
+              (Session.compiledInterfaces compiled)
+              (Session.compiledObject compiled)
+            savePendingCrate retain pending compiled
+          _ -> invalid
+
 dispatchCompilerCommand ::
   Bool ->
   STArray IOWorld (Maybe PendingPublication) ->
@@ -335,6 +478,8 @@ dispatchCompilerCommand ::
 dispatchCompilerCommand retainObjects pendingSlot session args output = case args of
   "build" : "--emit" : kind : rest -> case kind of
     "checked" -> runEmitChecked retainObjects pendingSlot session args rest
+    "object" -> runObjectCommand retainObjects pendingSlot session False kind rest
+    "library-object" -> runObjectCommand retainObjects pendingSlot session False kind rest
     "library-llvm" -> runEmitLibrary retainObjects pendingSlot session args rest output
     "llvm" -> runEmitLLVM session args rest output
     _ -> unsupportedCommand args
@@ -421,6 +566,9 @@ compileInPlan emit b pkg name target strategy = do
       names = S.nubBy eqString (S.append (M.targetDependencyNames pkg target) own)
       libs = S.filter (\p -> S.not (S.null (M.packageModules p))) (Scheduler.neededPackages graph names)
       profile = B.pgoForTarget b pkg name
+      direct = B.directCrate b (M.crateIdentity pkg ("target-" ++ name))
+      retainedLLVM = fused && S.not direct
+  O.require (S.null (J.items (J.getObject "backend-crates" (B.config b)))) "backend overrides require multi-crate native linking"
   O.require
     (S.not single || S.all (\p -> eqString (M.packageName p) (M.packageName pkg)) libs)
     "single crate layout cannot merge distinct package boundaries"
@@ -443,7 +591,7 @@ compileInPlan emit b pkg name target strategy = do
       rootModules = if single then S.append (M.packageModules pkg) modules else modules
       plan = dir ++ "/build.plan"
   session <-
-    if fused
+    if retainedLLVM
       then do
         crateSpec b root (M.crateIdentity pkg ("target-" ++ name)) entry rootModules deps noPrelude
         writeFile plan (B.pack ["MLF-CRATE-PLAN-1", B.pack steps])
@@ -462,17 +610,27 @@ compileInPlan emit b pkg name target strategy = do
             libs
         )
     else ioReturn ()
+  -- Single-crate direct plans use the same object job and receipts as
+  -- package DAGs. Run in-process only if this is the designated producer.
+  producer <-
+    if direct && fused && B.supportsUnifiedDagSession b
+      then do
+        self <- Session.compilerImageDigest
+        if eqString self (J.getText "sha256" "" (J.get "compiler" (B.tools b)))
+          then ioBind (makeCompilerHook (S.not native)) (B.withCompilerHook b)
+          else ioReturn b
+      else ioReturn b
   (crate, emitted) <-
     timed
       b
-      "root-to-llvm"
-      ( if fused
+      (if direct then "root-to-object" else "root-to-llvm")
+      ( if retainedLLVM
           then do
             emitFused emit b session native root deps
             ioReturn (root, dir)
-          else emitSplit b pkg name entry rootModules deps noPrelude native profile
+          else emitSplit producer pkg name entry rootModules deps noPrelude native profile
       )
-  object <- timed b "llvm-to-object" (B.nativeLLVMObjectWithPgo b emitted profile)
+  object <- timed b (if direct then "object-admission" else "llvm-to-object") (B.nativeLLVMObjectWithPgo b emitted profile)
   runtime <- timed b "runtime" (B.runtimeObjectWithPgo b profile)
   linked <- timed b "native-link" (B.linkPackageResult b object runtime emitted profile)
   B.assembleTargetResult b pkg name target crate emitted (B.artifactPath linked) profile
@@ -539,7 +697,12 @@ publishReport path value = do
   O.move file path
   O.remove staging
 
-within dir file = eqString dir file || O.starts (O.join dir "") file
+-- Joining an empty component normalizes away the separator. A sibling
+-- compiler-report.json must remain distinct from the compiler directory.
+within dir file =
+  let base = O.normalize dir
+      path = O.normalize file
+   in eqString base path || O.starts (if O.ends "/" base then base else base ++ "/") path
 
 reportClaim plan destination path =
   J.object
@@ -735,7 +898,8 @@ finishBuild b name destination report protected result = do
   O.require valid "compiled target artifact failed validation"
   publishResult b (M.rootPackage (B.graph b)) name destination result (report : protected)
   let internal = O.join (B.directory b) "build-report.json"
-  receipt <- J.read internal
+  saved <- J.read internal
+  receipt <- if B.directBackend (B.config b) then B.codegenReport saved else ioReturn saved
   let complete = J.set "complete" (J.Boolean True) (J.set "artifact" (J.str (B.artifactPath result)) (J.set "result" result receipt))
   writeReports internal report complete
   putStrLn report
@@ -743,7 +907,8 @@ finishBuild b name destination report protected result = do
 run emit arguments = do
   request@(Request args path destination _ _) <- readRequest arguments
   (plan, graph) <- loadPlan path
-  let settings = J.getObject "options" plan
+  let original = J.getObject "options" plan
+      settings = if J.has "backend" args then J.set "backend" (J.get "backend" args) original else original
   (name, target) <- targetFor args graph
   strategy <- strategyFor args settings
   (configured, inputs) <- protectInputs request graph settings

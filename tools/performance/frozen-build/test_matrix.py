@@ -214,6 +214,76 @@ class FrozenMatrixTest(unittest.TestCase):
         del evidence['scheduler_wall_seconds']
         self.assertFalse(benchmark.evaluate_gate(replay, CONFIG)['passed'])
 
+    def test_darwin_uses_system_scheduling_without_fabricating_affinity(self):
+        report = example(self.root)
+        host = report['host']
+        host.update(os='darwin', machine='arm64', scheduling='system', cpu_pinned=None)
+        row, = report['matrix']['rounds']
+        for run in (row['ghc'], *row['head'].values()):
+            run['cpu_pinned'] = None
+        matrix.validate(benchmark, report, CONFIG)
+        for field, value in [('os', 'linux'), ('machine', 'x86_64'),
+                             ('scheduling', 'linux-affinity'), ('cpu_pinned', 0)]:
+            with self.subTest(field=field), mock.patch.dict(host, {field: value}):
+                with self.assertRaises(ValueError):
+                    matrix.validate(benchmark, report, CONFIG)
+        run = row['head']['native_fused']
+        for field, value in [('cpu_pinned', 0), ('sampled_process_tree_peak_rss_bytes', 0)]:
+            with self.subTest(field=field), mock.patch.dict(run, {field: value}):
+                with self.assertRaises(ValueError):
+                    matrix.validate(benchmark, report, CONFIG)
+
+    def test_separate_seed_and_measured_arm64_backends(self):
+        seed = dict(path='/bin/seed-ncg', sha256='a' * 64)
+        out = dict(path='/bin/output-ncg', sha256='b' * 64)
+        pins = {t['path']: t['sha256'] for t in (out, seed)}
+        def objects(tool, targets):
+            libs = [f'/cache/{i:064x}' for i in range(9)]
+            rows = [[tool['path'], d + '.work-XX/library.ll', '-o', d + '.work-XX/unit.o'] for d in libs]
+            for i in range(targets):
+                d = f'/cache/{100+i:064x}'
+                rows.append([tool['path'], d + '/program.ll', '-o', d + '.work-XX/program.o'])
+                rows.append(['/bin/clang', '-O2', d + '/program.o', *[l + '/unit.o' for l in libs],
+                             '/cache/runtime.o', '-o', d + '/program'])
+            return rows
+
+        native = dict(ncg=out, seed_ncg=seed, input_sha256=pins,
+                      clang='/bin/clang', seed_object_actions=objects(seed, 2),
+                      setup_measurement=dict(argv=['build', '--ncg', seed['path']]))
+        run = dict(ncg=out, object_actions=objects(out, 1),
+                   stages=[dict(argv=['build', '--ncg', out['path']]),
+                   dict(argv=[out['path'], '/d/one.ll', '-o', '/d/one.o'])],
+                   input_sha256=pins.copy(),
+                   artifacts=dict(program_ll=dict(path='/d/one.ll'), program_o=dict(path='/d/one.o')))
+
+        def check(lane, system='darwin'):
+            matrix.validate_codegen(benchmark, lane, lane, dict(os=system),
+                                    dict(ncg=out), native, run, CONFIG)
+
+        check('native_fused')
+        check('hosted_split')
+        with self.assertRaisesRegex(ValueError, 'provenance'):
+            check('native_fused', 'linux')
+        for target, patch, lane in [
+                (native, dict(seed_object_actions=objects(seed, 1)), 'native_fused'),
+                (native, dict(seed_object_actions=None), 'native_split'),
+                (run, dict(object_actions=objects(out, 1)[1:]), 'native_split'),
+                (run, dict(object_actions=objects(out, 1)[:-1]), 'hosted_split'),
+                (run, dict(object_actions=[objects(out, 1)[1], *objects(out, 1)[1:]]), 'native_split'),
+                (run, dict(object_actions=[objects(seed, 1)[0], *objects(out, 1)[1:]]), 'hosted_split'),
+                (run, dict(object_actions=[['/bin/clang', '-c', 'x.ll', '-o', 'x.o'],
+                                          *objects(out, 1)]), 'native_split'),
+                (native, dict(seed_ncg=None), 'native_split'),
+                (native['setup_measurement'], dict(argv=['build', '--ncg', out['path']]), 'native_split'),
+                (pins, {seed['path']: '0' * 64}, 'native_fused'),
+                (run['input_sha256'], {out['path']: '0' * 64}, 'hosted_fused'),
+                (run['stages'][1], dict(argv=['clang', '-c', 'x.ll', '-o', 'x.o']), 'hosted_fused'),
+                (run['stages'][0], dict(argv=['build']), 'hosted_split'),
+                (run['stages'][0], dict(argv=['--ncg', out['path'], '--ncg', 'x']), 'native_split')]:
+            with self.subTest(patch=patch), mock.patch.dict(target, patch):
+                with self.assertRaises(ValueError):
+                    check(lane)
+
     def test_matched_ratios_and_original_first_round(self):
         report = example(self.root)
         self.assertTrue(report['evaluation']['passed'], report['evaluation']['failures'])
