@@ -138,7 +138,7 @@ bump env d bytes mask yes no =
 
 lowerInst :: Env -> MachineInst -> Either String [A64Inst]
 lowerInst env inst = case env of
-  Env _ frame _ -> case inst of
+  Env _ _ frame _ -> case inst of
     Native i -> native env (shape i)
     Bump d bytes mask yes no -> bump env d bytes mask yes no
     Constant d bits -> Right (destination env d (\r -> constant r bits))
@@ -347,21 +347,24 @@ emitBlock live env (Layout.Blocks hops acc) (MachineBlock label body _) =
   let start = ALabel label : acc
       ops = foldTests live body
       emitted = case env of
-        Env (Allocation homes 0 _) _ _ -> resident env homes start ops
+        Env _ (Allocation homes 0 _) _ _ -> resident env homes start ops
         _ -> L.foldEither (emitInst env) start ops
    in case emitted of
         Left err -> Left err
         Right rev -> Right (Layout.finishBlock hops rev)
 
-emit :: Ranges -> MachineFunction -> Allocation -> Frame -> Maybe Frame -> Either String F.Positioned
-emit live (MachineFunction _ params _ blocks) alloc frame transient =
-  let env = Env alloc frame transient
+emitFor :: Arm64ABI -> Ranges -> MachineFunction -> Allocation -> Frame -> Maybe Frame -> Either String F.Positioned
+emitFor variant live (MachineFunction _ params _ blocks) alloc frame transient =
+  let env = Env variant alloc frame transient
       start = L.reverse (L.append (prologue frame) (receive env params))
    in case L.foldEither (emitBlock live env) (Layout.Blocks IM.empty start) blocks of
         Left err -> Left err
         Right rev -> case Layout.positionBranches (Layout.fallthrough (Layout.threadJumps rev)) of
           Left err -> Left err
           Right code -> L.mapEither (\_ -> code) (Verify.verifyPositioned code)
+
+emit :: Ranges -> MachineFunction -> Allocation -> Frame -> Maybe Frame -> Either String F.Positioned
+emit = emitFor DarwinArm64ABI
 
 -- Keep a function with one conditional call frameless on all paths
 -- except that call. Nothing in the machine body may refer to a spill,
@@ -379,12 +382,12 @@ canDefer calls (MachineFunction _ _ _ blocks) predecessors = case calls of
 
 data Plan = Plan Allocation Frame Int (Maybe Frame)
 
-planFunction :: MachineFunction -> IntMap [Int] -> Ordered -> IntSet -> Either String Plan
-planFunction fn predecessors sorted across =
+planFunctionFor :: Arm64ABI -> MachineFunction -> IntMap [Int] -> Ordered -> IntSet -> Either String Plan
+planFunctionFor variant fn predecessors sorted across =
   let calls = callsIn fn
       normal =
         let alloc = allocateOrdered sorted across
-         in case buildPlanned calls fn alloc of
+         in case buildPlannedFor variant calls fn alloc of
               Left err -> Left err
               Right frame -> Right (Plan alloc frame 0 Nothing)
       candidate = allocateOrdered sorted IS.empty
@@ -401,13 +404,16 @@ planFunction fn predecessors sorted across =
              in if mask < 0 then normal else Right (Plan candidate empty mask (Just tmp))
           _ -> normal
 
+planFunction :: MachineFunction -> IntMap [Int] -> Ordered -> IntSet -> Either String Plan
+planFunction = planFunctionFor DarwinArm64ABI
+
 -- The diagnostic path demands these exact same stage results before
 -- switching clocks. No instrumentation is needed in normal builds.
 data Assigned = Assigned Ranges Plan
 
-assignMachine :: MachineFunction -> Either String Assigned
-assignMachine fn =
-  let finish live@(Ranges _ across) predecessors sorted = case planFunction fn predecessors sorted across of
+assignMachineFor :: Arm64ABI -> MachineFunction -> Either String Assigned
+assignMachineFor variant fn =
+  let finish live@(Ranges _ across) predecessors sorted = case planFunctionFor variant fn predecessors sorted across of
         Left err -> Left err
         Right plan -> case plan of
           Plan alloc _ saved _ ->
@@ -420,22 +426,40 @@ assignMachine fn =
           Left err -> Left err
           Right (Analysis live _ predecessors _ _) -> finish live predecessors (orderIntervals live)
 
+assignMachine :: MachineFunction -> Either String Assigned
+assignMachine = assignMachineFor DarwinArm64ABI
+
+emitAssignedFor :: Arm64ABI -> MachineFunction -> Assigned -> Either String F.Positioned
+emitAssignedFor variant fn (Assigned live (Plan alloc frame _ transient)) =
+  emitFor variant live fn alloc frame transient
+
 emitAssigned :: MachineFunction -> Assigned -> Either String F.Positioned
-emitAssigned fn (Assigned live (Plan alloc frame _ transient)) =
-  emit live fn alloc frame transient
+emitAssigned = emitAssignedFor DarwinArm64ABI
+
+positionMachineFor :: Arm64ABI -> MachineFunction -> Either String F.Positioned
+positionMachineFor variant fn = L.bindEither (assignMachineFor variant fn) (emitAssignedFor variant fn)
 
 positionMachine :: MachineFunction -> Either String F.Positioned
-positionMachine fn = L.bindEither (assignMachine fn) (emitAssigned fn)
+positionMachine = positionMachineFor DarwinArm64ABI
 
-lowerPositioned :: LowFunction -> Either String F.Positioned
-lowerPositioned fn = case fn of
+lowerPositionedFor :: Arm64ABI -> LowFunction -> Either String F.Positioned
+lowerPositionedFor variant fn = case fn of
   LowFunction name _ _ _ _ ->
     L.mapLeft
       (\msg -> "native function " ++ name ++ ": " ++ msg)
-      (L.bindEither (Select.selectFunction fn) positionMachine)
+      (L.bindEither (Select.selectFunction fn) (positionMachineFor variant))
+
+lowerPositioned :: LowFunction -> Either String F.Positioned
+lowerPositioned = lowerPositionedFor DarwinArm64ABI
+
+lowerMachineFor :: Arm64ABI -> MachineFunction -> Either String [A64Inst]
+lowerMachineFor variant fn = L.mapEither F.stream (positionMachineFor variant fn)
 
 lowerMachine :: MachineFunction -> Either String [A64Inst]
-lowerMachine fn = L.mapEither F.stream (positionMachine fn)
+lowerMachine = lowerMachineFor DarwinArm64ABI
+
+lowerFunctionFor :: Arm64ABI -> LowFunction -> Either String [A64Inst]
+lowerFunctionFor variant fn = L.mapEither F.stream (lowerPositionedFor variant fn)
 
 lowerFunction :: LowFunction -> Either String [A64Inst]
-lowerFunction fn = L.mapEither F.stream (lowerPositioned fn)
+lowerFunction = lowerFunctionFor DarwinArm64ABI

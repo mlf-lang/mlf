@@ -10,7 +10,9 @@
 
 module Main where
 
+import qualified Bootstrap.NCG.Arm64.Frame as Frame
 import qualified Bootstrap.NCG.Arm64.Lower as A
+import qualified Bootstrap.NCG.ELF as ELF
 import qualified Bootstrap.NCG.MachO as O
 import Bootstrap.NCG.Object
 import qualified Bootstrap.Native.Helpers as H
@@ -26,9 +28,43 @@ import Bootstrap.Types
 import MLF.Primitive
 
 signature :: String -> Maybe R.Signature
-signature name = case R.runtimeSignature name of
-  Nothing -> H.helperSignature name
-  known -> known
+signature name =
+  if eqString name "fixture_stack_oracle"
+    then Just (R.Signature stackTypes [LI64])
+    else case R.runtimeSignature name of
+      Nothing -> H.helperSignature name
+      known -> known
+
+stackTypes :: [LowType]
+stackTypes =
+  L.concat
+    [ L.replicate 8 LI64,
+      L.replicate 8 LF64,
+      [LI8, LI16, LI32, LI64, LF64, LI16, LI8]
+    ]
+
+stackClients :: [LowFunction]
+stackClients =
+  let params = L.mapIndexed (\i ty -> (i, ty)) stackTypes
+      passReg i ty =
+        let src = if i < 8 then 7 - i else if i < 16 then 23 - i else i
+         in (ty, LReg src)
+      passConst i ty = case ty of
+        LF64 -> (ty, LBits (doubleToBits (intToDouble (i + 1))))
+        _ -> (ty, LImm (i + 1))
+   in [ LowFunction
+          "fixture_stack_args"
+          True
+          params
+          [LI64]
+          [LowBlock 0 [] [] (LTail (LSymbol "fixture_stack_oracle") (L.mapIndexed passReg stackTypes))],
+        LowFunction
+          "fixture_stack_from_zero"
+          True
+          []
+          [LI64]
+          [LowBlock 0 [] [] (LTail (LSymbol "fixture_stack_oracle") (L.mapIndexed passConst stackTypes))]
+      ]
 
 -- Export the actual helpers to the C oracle under their normal bare names.
 emit :: O.Object -> LowFunction -> Either String O.Object
@@ -38,6 +74,14 @@ emit obj fn = do
   V.verifyLow signature optimized
   code <- A.lowerFunction optimized
   O.addFunction (H.helperName fn) Exported code obj
+
+emitElf :: ELF.Object -> LowFunction -> Either String ELF.Object
+emitElf obj fn = do
+  V.verifyLow signature fn
+  let optimized = I.specialize fn
+  V.verifyLow signature optimized
+  code <- A.lowerFunctionFor Frame.LinuxAAPCS64 optimized
+  ELF.addFunction (H.helperName fn) Exported code obj
 
 literal :: String -> LowFunction
 literal name =
@@ -218,42 +262,68 @@ integerClients =
             ]
    in L.concatMap one [PAddInt, PSubInt, PMulInt, PAndInt, POrInt, PXorInt, PEqInt, PLtInt, PUnsignedLtInt, PRemInt, PQuotInt, PShiftLInt, PShiftRInt, PUnsignedShiftRInt]
 
-fixtures :: Either String O.Object
-fixtures = do
+fixtureParts :: ([LowFunction], [Static])
+fixtureParts =
+  let flags = ["text", "add", "pair", "wide", "zero", "large", "multi", "binary", "compact", "env", "env62", "env63"]
+      funcs = L.concat [H.helpersFor H.helperNames, L.map literal flags, [inlineClient, standardClient, batchClient, stClient], stackClients, projectionClients, environmentClients, integerClients, branchClients]
+   in (funcs, [])
+
+fixtureData :: Either String [Static]
+fixtureData = do
   add <- S.staticPrimitive "add" PAddInt
   pair <- S.staticConstructor "pair" 29 [Pointer "text" 8, Word64 37]
   wide <- S.staticConstructor "wide" 111 (L.replicate 256 (Word64 27))
-  let flags = ["text", "add", "pair", "wide", "zero", "large", "multi", "binary", "compact", "env", "env62", "env63"]
-      funcs = L.concat [H.helpersFor H.helperNames, L.map literal flags, [inlineClient, standardClient, batchClient, stClient], projectionClients, environmentClients, integerClients, branchClients]
-      dataItems =
-        L.append
-          (S.staticString "text" "λ雪")
-          [ add,
-            pair,
-            wide,
-            S.staticDouble "zero" (doubleFromBits (0 - 9223372036854775807 - 1)),
-            S.staticInt "large" 9223372036854775807,
-            S.staticMultiDesc "two" 2 "fixture_sum",
-            S.staticMultiClosure "multi" "fixture_identity" (Word64 0) "two",
-            S.staticCurryDesc "desc2" "fixture_identity" "fixture_terminal" 2,
-            S.staticClosureWithEnv "binary" "mlf.curry.step0.2" (Pointer "desc2" 0),
-            S.staticCurryDesc "desc7" "fixture_identity" "fixture_terminal" 7,
-            S.staticClosureWithEnv "compact" "mlf.curry.step0.compact" (Pointer "desc7" 0),
-            S.staticCurryDesc "desc11" "fixture_identity" "fixture_terminal" 11,
-            S.staticClosureWithEnv "env" "mlf.curry.step0.env" (Pointer "desc11" 0),
-            S.staticCurryDesc "desc62" "fixture_identity" "fixture_terminal" 62,
-            S.staticClosureWithEnv "env62" "mlf.curry.step0.env" (Pointer "desc62" 0),
-            S.staticCurryDesc "desc63" "fixture_identity" "fixture_terminal" 63,
-            S.staticClosureWithEnv "env63" "mlf.curry.step0.env" (Pointer "desc63" 0)
-          ]
-  code <- L.foldEither emit O.emptyObject funcs
+  Right
+    ( L.append
+        (S.staticString "text" "λ雪")
+        [ add,
+          pair,
+          wide,
+          S.staticDouble "zero" (doubleFromBits (0 - 9223372036854775807 - 1)),
+          S.staticInt "large" 9223372036854775807,
+          S.staticMultiDesc "two" 2 "fixture_sum",
+          S.staticMultiClosure "multi" "fixture_identity" (Word64 0) "two",
+          S.staticCurryDesc "desc2" "fixture_identity" "fixture_terminal" 2,
+          S.staticClosureWithEnv "binary" "mlf.curry.step0.2" (Pointer "desc2" 0),
+          S.staticCurryDesc "desc7" "fixture_identity" "fixture_terminal" 7,
+          S.staticClosureWithEnv "compact" "mlf.curry.step0.compact" (Pointer "desc7" 0),
+          S.staticCurryDesc "desc11" "fixture_identity" "fixture_terminal" 11,
+          S.staticClosureWithEnv "env" "mlf.curry.step0.env" (Pointer "desc11" 0),
+          S.staticCurryDesc "desc62" "fixture_identity" "fixture_terminal" 62,
+          S.staticClosureWithEnv "env62" "mlf.curry.step0.env" (Pointer "desc62" 0),
+          S.staticCurryDesc "desc63" "fixture_identity" "fixture_terminal" 63,
+          S.staticClosureWithEnv "env63" "mlf.curry.step0.env" (Pointer "desc63" 0)
+        ]
+    )
+
+fixtures :: Either String O.Object
+fixtures = do
+  dataItems <- fixtureData
+  code <- L.foldEither emit O.emptyObject (L.fst fixtureParts)
   L.foldEither (\obj item -> O.addStatic item obj) code dataItems
 
+elfFixtures :: Either String ELF.Object
+elfFixtures = do
+  dataItems <- fixtureData
+  code <- L.foldEither emitElf ELF.emptyObject (L.fst fixtureParts)
+  L.foldEither (\obj item -> ELF.addStatic item obj) code dataItems
+
 main :: IO ()
-main = case fixtures of
-  Left message -> panic message
-  Right obj -> do
-    written <- O.writeObject "runtime.o" obj
-    case written of
+main = do
+  argc <- getArgCount
+  targetArg <- if argc > 0 then getArg 0 else ioReturn ""
+  if eqString targetArg "aarch64-unknown-linux-gnu"
+    then case elfFixtures of
       Left message -> panic message
-      Right () -> ioReturn ()
+      Right obj -> do
+        written <- ELF.writeObject "runtime.o" obj
+        case written of
+          Left message -> panic message
+          Right () -> ioReturn ()
+    else case fixtures of
+      Left message -> panic message
+      Right obj -> do
+        written <- O.writeObject "runtime.o" obj
+        case written of
+          Left message -> panic message
+          Right () -> ioReturn ()

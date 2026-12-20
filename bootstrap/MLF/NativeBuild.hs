@@ -420,8 +420,13 @@ runStandalone direct selected roots sourceText outputText requestedBuild = do
           O.mkdir probeDir
           systemText <- Build.raw probeDir ["/usr/bin/uname", "-s"]
           machineText <- Build.raw probeDir ["/usr/bin/uname", "-m"]
-          let system = O.trim systemText; machine = O.trim machineText
-          require (S.not direct || S.isJust (Target.hostTarget system machine)) Target.unsupportedHostMessage
+          let system = O.trim systemText
+              machine = O.trim machineText
+              hostDirect = Target.hostTarget system machine
+              expectedTarget = case hostDirect of
+                Just t -> Target.targetTriple t
+                Nothing -> ""
+          require (S.not direct || S.isJust hostDirect) Target.unsupportedHostMessage
           gmpText <- Build.raw probeDir (S.append [pkg] (O.words "--cflags --libs gmp"))
           let gmpFlags = Build.flags gmpText
           gmp <- Build.flagIdentity gmpFlags
@@ -458,7 +463,7 @@ runStandalone direct selected roots sourceText outputText requestedBuild = do
                     ("commands", J.array [])
                   ]
           save build initial
-          generated <- generateProduct build initial compiler clang "" [] product
+          generated <- generateProduct build initial compiler clang expectedTarget [] product
           libsDir <- resolveStandaloneLibs compiler
           if S.not (eqString libsDir "")
             then do

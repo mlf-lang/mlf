@@ -44,13 +44,13 @@ data Command
   = PrintSource Bool
   | RunSource
   | EmitSource
-  | EmitObject String
+  | EmitObject (Maybe Target.Target) String
   | CheckTarget
   | RunTarget
   | RunProgramTarget
   | EmitTarget
   | EmitIOTarget
-  | EmitTargetObject Bool String
+  | EmitTargetObject Bool (Maybe Target.Target) String
 
 fatal :: forall a. String -> IO a
 fatal message = ioBind (putErr (message ++ "\n")) (\ignored -> exitWith 1)
@@ -314,6 +314,25 @@ emitCheckedCrate rest = case rest of
   [file, "--cache", cache, "--query-report", report] -> cachedCrateUsing cache file (Just report)
   _ -> fatal crateUsage
 
+parseObjectOptions :: String -> Maybe Target.Target -> Maybe String -> [String] -> Either String (Maybe Target.Target, String, [String])
+parseObjectOptions usageMessage mTarget mPath args = case args of
+  "--object" : path : rest -> case mPath of
+    Just _ -> Left "duplicate --object"
+    Nothing ->
+      if eqString path "" || O.starts "--" path
+        then Left usageMessage
+        else parseObjectOptions usageMessage mTarget (Just path) rest
+  "--object" : [] -> Left usageMessage
+  "--target" : triple : rest -> case mTarget of
+    Just _ -> Left "duplicate --target"
+    Nothing -> case Target.parseTriple triple of
+      Nothing -> Left (Target.unsupportedTripleMessage triple)
+      Just target -> parseObjectOptions usageMessage (Just target) mPath rest
+  "--target" : [] -> Left usageMessage
+  _ -> case mPath of
+    Nothing -> Left usageMessage
+    Just path -> Right (mTarget, path, args)
+
 runOrdinaryArgs :: PreludeMode -> [String] -> [String] -> IO ()
 runOrdinaryArgs mode paths arguments =
   let source = sourceCommand mode paths
@@ -330,16 +349,22 @@ runOrdinaryArgs mode paths arguments =
         "--type" : rest -> source (PrintSource True) [] rest
         "--run" : rest -> runWith (source RunSource) rest
         "--emit-llvm" : rest -> source EmitSource [] rest
-        "--emit-object" : "--object" : path : rest -> source (EmitObject path) [] rest
-        "--emit-object" : _ -> fatal "expected --emit-object --object PATH [FILE | --expr SOURCE]"
+        "--emit-object" : rest ->
+          case parseObjectOptions "expected --emit-object --object PATH [--target TRIPLE] [FILE | --expr SOURCE]" Nothing Nothing rest of
+            Left message -> fatal message
+            Right (mTarget, path, tailArgs) -> source (EmitObject mTarget path) [] tailArgs
         "--emit-llvm-gc" : rest -> source EmitSource [] rest
         "--check" : rest -> targetCommand CheckTarget [] rest
         "--run-xmlf" : rest -> runWith (targetCommand RunTarget) rest
         "--run-program-xmlf" : rest -> runWith (targetCommand RunProgramTarget) rest
-        "--xmlf-to-object" : "--object" : path : rest -> targetCommand (EmitTargetObject False path) [] rest
-        "--xmlf-to-object-io" : "--object" : path : rest -> targetCommand (EmitTargetObject True path) [] rest
-        "--xmlf-to-object" : _ -> fatal "expected --xmlf-to-object --object PATH [XMLF_FILE]"
-        "--xmlf-to-object-io" : _ -> fatal "expected --xmlf-to-object-io --object PATH [XMLF_FILE]"
+        "--xmlf-to-object" : rest ->
+          case parseObjectOptions "expected --xmlf-to-object --object PATH [--target TRIPLE] [XMLF_FILE]" Nothing Nothing rest of
+            Left message -> fatal message
+            Right (mTarget, path, tailArgs) -> targetCommand (EmitTargetObject False mTarget path) [] tailArgs
+        "--xmlf-to-object-io" : rest ->
+          case parseObjectOptions "expected --xmlf-to-object-io --object PATH [--target TRIPLE] [XMLF_FILE]" Nothing Nothing rest of
+            Left message -> fatal message
+            Right (mTarget, path, tailArgs) -> targetCommand (EmitTargetObject True mTarget path) [] tailArgs
         "--xmlf-to-llvm" : rest -> targetCommand EmitTarget [] rest
         "--xmlf-to-llvm-gc" : rest -> targetCommand EmitTarget [] rest
         "--xmlf-to-llvm-io" : rest -> targetCommand EmitIOTarget [] rest
@@ -480,10 +505,10 @@ sourceCommand mode paths command args arguments = case parseSource True argument
           putStrLn (Pretty.prettyTerm (Prepared.compiledTerm result))
         RunSource -> runExecutable args (Prepared.checkedTerm result)
         EmitSource -> printLLVM (emitExecutableWithNewtypes (Prepared.frontendNewtypes result) (Prepared.checkedTerm result))
-        EmitObject output -> do
+        EmitObject mTarget output -> do
           NativeCommand.protectObject output (L.map L.fst (Prepared.compiledInputs result))
           let checked = Prepared.checkedTerm result
-              target = Target.defaultTarget
+              target = case mTarget of Nothing -> Target.defaultTarget; Just selected -> selected
           _ <- requireResult (checkExecutable checked)
           bytes <- ioBind (CrateCodegen.emitCheckedObjectFor target (NCG.emitObjectFor target) (Prepared.frontendNewtypes result) checked) requireResult
           NativeCommand.writeObject output bytes
@@ -582,7 +607,7 @@ targetCommand command args arguments = case parseSource False arguments of
             case result of { Left message -> panic message; Right _ -> ioReturn () }
           EmitTarget -> printLLVM (LLVM.emitLLVMChunks term)
           EmitIOTarget -> printLLVM (LLVM.emitLLVMIOChunks term)
-          EmitTargetObject requireIO output -> do
+          EmitTargetObject requireIO mTarget output -> do
             checked <- case Checked.check term of
               Left message -> fatal ("target verification failed: " ++ message)
               Right value -> ioReturn value
@@ -591,7 +616,7 @@ targetCommand command args arguments = case parseSource False arguments of
                   Prepared.SourceFile path -> [path]
                   _ -> []
             NativeCommand.protectObject output inputs
-            let target = Target.defaultTarget
+            let target = case mTarget of Nothing -> Target.defaultTarget; Just selected -> selected
             bytes <- ioBind (CrateCodegen.lowerRootObjectFor target (NCG.emitObjectFor target) (LLVM.preparedNativeUnit prepared)) requireResult
             NativeCommand.writeObject output bytes
           _ -> fatal "invalid target command"
@@ -751,7 +776,7 @@ crateUsage :: String
 crateUsage =
   "Crate compilation\n"
     ++ "  emlf build --plan FILE [--target NAME] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] -o OUTPUT\n"
-    ++ "  emlf --emit-object --object PATH [FILE | --expr SOURCE]  Write a Darwin arm64 object.\n"
+    ++ "  emlf --emit-object --object PATH [--target TRIPLE] [FILE | --expr SOURCE]  Write a native NCG object.\n"
     ++ "  emlf build --emit object --object PATH [--steps PLAN] SPEC -o PREFIX [--codegen-cache DIR --query-report FILE | --native-request FILE]\n"
     ++ "  emlf build --emit object --object PATH --interface FILE.mlfci [--cache DIR --query-report FILE | --native-request FILE]\n"
     ++ "  emlf build --emit library-object --object PATH (FILE.mlfci | SPEC -o PREFIX) --native-request FILE [--closure-report FILE]\n"

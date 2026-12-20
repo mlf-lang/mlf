@@ -92,7 +92,8 @@ references table refs = case refs of
         then references (M.insert compareString name Undefined table) rest
         else Left "invalid relocation target name"
     Just (Defined _ section _) -> case kind of
-      Branch26 -> if section /= 1 then Left ("branch to data " ++ name) else references table rest
+      Call26 -> if section /= 1 then Left ("branch to data " ++ name) else references table rest
+      Jump26 -> if section /= 1 then Left ("branch to data " ++ name) else references table rest
       _ -> references table rest
     Just Undefined -> references table rest
 
@@ -244,7 +245,10 @@ putRelocs out names defined p refs = case refs of
           then putWord out (fileOffset + offset + 4) (0x91000000 + 33 * reg)
           else ioReturn ()
         putRelocs out names defined (p + 16) rest
-      Branch26 -> do
+      Call26 -> do
+        record p offset 0x2d000000
+        putRelocs out names defined (p + 8) rest
+      Jump26 -> do
         record p offset 0x2d000000
         putRelocs out names defined (p + 8) rest
       Absolute64 -> do

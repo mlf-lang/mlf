@@ -6,6 +6,7 @@ module Main where
 
 import qualified Bootstrap.NCG.Arm64.Encode as E
 import Bootstrap.NCG.Arm64.Physical
+import qualified Bootstrap.NCG.ELF as ELF
 import Bootstrap.NCG.MachO
 import Bootstrap.NCG.Object
 import qualified Bootstrap.NCG.Target as Target
@@ -115,7 +116,7 @@ targetChecks =
           "aarch64-unknown-linux-gnu",
           ""
         ]
-      expectedKeys =
+      expectedDarwinKeys =
         [ "mlf-ncg",
           "mlf-ncg-darwin-arm64-v1",
           "darwin-arm64",
@@ -123,9 +124,46 @@ targetChecks =
           "mlf_require_runtime_v10_abi",
           "mach-o-64-le-mh-object-v1"
         ]
+      validLinux =
+        [ "aarch64-unknown-linux-gnu",
+          "aarch64-linux-gnu",
+          "aarch64-unknown-linux-musl",
+          "aarch64-linux-musl",
+          "arm64-unknown-linux-gnu",
+          "arm64-linux-gnu",
+          "arm64-unknown-linux-musl",
+          "arm64-linux-musl"
+        ]
+      invalidLinux =
+        [ "aarch64-unknown-linux-gnuBAD",
+          "aarch64-unknown-linux-gnueabi",
+          "aarch64-apple-linux-gnu",
+          "x86_64-unknown-linux-gnu",
+          "arm64-apple-macos",
+          ""
+        ]
+      expectedLinuxKeys =
+        [ "mlf-ncg",
+          "mlf-ncg-linux-arm64-v1",
+          "linux-arm64",
+          "arm64-generic",
+          "mlf_require_runtime_v10_abi",
+          "elf-64-le-et-rel-v1"
+        ]
+      hostChecks = case (Target.hostTarget "Darwin" "arm64", Target.hostTarget "Linux" "aarch64", Target.hostTarget "Linux" "x86_64") of
+        (Just d, Just l, Nothing) ->
+          Target.eqTarget d Target.TargetDarwinArm64
+            && Target.eqTarget l Target.TargetLinuxArm64
+            && eqString (Target.targetSymbolPrefix d) "_"
+            && eqString (Target.targetSymbolPrefix l) ""
+        _ -> False
    in L.all (Target.matchesTargetTriple Target.TargetDarwinArm64) valid
         && L.all (\t -> L.not (Target.matchesTargetTriple Target.TargetDarwinArm64 t)) invalidTriples
-        && L.eqList eqString (Target.targetKeyFields Target.TargetDarwinArm64 "mlf_require_runtime_v10_abi") expectedKeys
+        && L.eqList eqString (Target.targetKeyFields Target.TargetDarwinArm64 "mlf_require_runtime_v10_abi") expectedDarwinKeys
+        && L.all (Target.matchesTargetTriple Target.TargetLinuxArm64) validLinux
+        && L.all (\t -> L.not (Target.matchesTargetTriple Target.TargetLinuxArm64 t)) invalidLinux
+        && L.eqList eqString (Target.targetKeyFields Target.TargetLinuxArm64 "mlf_require_runtime_v10_abi") expectedLinuxKeys
+        && hostChecks
 
 checkBytesAt :: ByteArray -> Int -> [Int] -> IO ()
 checkBytesAt bytes offset expected = case expected of
@@ -162,6 +200,169 @@ extraMachOChecks =
               checkBytesAt bytes 512 [0x00, 0x00, 0x00, 0x00]
               checkBytesAt bytes 519 [0x3d]
 
+readHalfLE :: ByteArray -> Int -> IO Int
+readHalfLE bytes offset = do
+  a <- readByteArray bytes offset
+  b <- readByteArray bytes (offset + 1)
+  ioReturn (a + shiftLInt b 8)
+
+readWordLE :: ByteArray -> Int -> IO Int
+readWordLE bytes offset = do
+  a <- readByteArray bytes offset
+  b <- readByteArray bytes (offset + 1)
+  c <- readByteArray bytes (offset + 2)
+  d <- readByteArray bytes (offset + 3)
+  ioReturn (a + shiftLInt b 8 + shiftLInt c 16 + shiftLInt d 24)
+
+assertEq :: String -> Int -> Int -> IO ()
+assertEq label expected actual =
+  if expected == actual
+    then ioReturn ()
+    else panic (label ++ ": expected " ++ showInt expected ++ ", got " ++ showInt actual)
+
+checkSymbolName :: ByteArray -> Int -> Int -> Int -> [Int] -> IO ()
+checkSymbolName bytes symOff strOff symIdx expectedBytes = do
+  nameOff <- readWordLE bytes (symOff + symIdx * 24)
+  checkBytesAt bytes (strOff + nameOff) (L.snoc expectedBytes 0)
+
+checkRela :: ByteArray -> Int -> Int -> Int -> Int -> Int -> Int -> [Int] -> IO ()
+checkRela bytes symOff strOff entryOff expectedOffset expectedType expectedSym expectedName = do
+  rOff <- readWordLE bytes entryOff
+  rType <- readWordLE bytes (entryOff + 8)
+  rSym <- readWordLE bytes (entryOff + 12)
+  assertEq "ELF rela r_offset" expectedOffset rOff
+  assertEq "ELF rela r_type" expectedType rType
+  assertEq "ELF rela r_sym" expectedSym rSym
+  checkSymbolName bytes symOff strOff expectedSym expectedName
+
+extraELFChecks :: IO ()
+extraELFChecks =
+  let built = do
+        a <- ELF.addFunction "localFn" Local [AAddress (X 0) "roData", ABL "exportedFn", ARet] ELF.emptyObject
+        b <- ELF.addFunction "exportedFn" Exported [AAddress (X 1) "extSym", ABTail "extTail"] a
+        c <- ELF.addStatic (Static "roData" Exported ReadOnly 8 [Pointer "exportedFn" (0 - 16)]) b
+        ELF.addStatic (Static "rwData" Local Writable 8 [Pointer "localFn" 8]) c
+   in case built of
+        Left err -> panic err
+        Right obj -> do
+          -- Both Call26 (ABL) and Jump26 (ABTail) must reject branches to data symbols.
+          case ELF.addFunction "badCall" Local [ABL "roData"] obj of
+            Left err -> panic err
+            Right badObj -> do
+              res <- ELF.objectBytes badObj
+              case res of
+                Left _ -> ioReturn ()
+                Right _ -> panic "ELF Call26 to data accepted"
+          case ELF.addFunction "badTail" Local [ABTail "roData"] obj of
+            Left err -> panic err
+            Right badObj -> do
+              res <- ELF.objectBytes badObj
+              case res of
+                Left _ -> ioReturn ()
+                Right _ -> panic "ELF Jump26 to data accepted"
+          result <- ELF.objectBytes obj
+          case result of
+            Left err -> panic err
+            Right bytes -> do
+              checkBytesAt bytes 0 [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]
+              eType <- readHalfLE bytes 16
+              eMachine <- readHalfLE bytes 18
+              eShNum <- readHalfLE bytes 60
+              eShStrNdx <- readHalfLE bytes 62
+              assertEq "ELF e_type" 1 eType
+              assertEq "ELF e_machine" 183 eMachine
+              assertEq "ELF e_shnum" 11 eShNum
+              assertEq "ELF e_shstrndx" 10 eShStrNdx
+              eShOff <- readWordLE bytes 40
+              -- Read section offsets/sizes from section headers.
+              textOff <- readWordLE bytes (eShOff + 64 + 24)
+              roOff <- readWordLE bytes (eShOff + 128 + 24)
+              rwOff <- readWordLE bytes (eShOff + 192 + 24)
+              roFlags <- readWordLE bytes (eShOff + 128 + 8)
+              noteFlags <- readWordLE bytes (eShOff + 256 + 8)
+              textRelaOff <- readWordLE bytes (eShOff + 5 * 64 + 24)
+              textRelaSize <- readWordLE bytes (eShOff + 5 * 64 + 32)
+              roRelaOff <- readWordLE bytes (eShOff + 6 * 64 + 24)
+              rwRelaOff <- readWordLE bytes (eShOff + 7 * 64 + 24)
+              symOff <- readWordLE bytes (eShOff + 8 * 64 + 24)
+              symSize <- readWordLE bytes (eShOff + 8 * 64 + 32)
+              symInfo <- readWordLE bytes (eShOff + 8 * 64 + 44)
+              strOff <- readWordLE bytes (eShOff + 9 * 64 + 24)
+              assertEq "ELF .rela.text sh_offset" 112 textRelaOff
+              assertEq "ELF .rela.text sh_size" 144 textRelaSize
+              assertEq "ELF .rela.data.rel.ro sh_offset" 256 roRelaOff
+              assertEq "ELF .rela.data sh_offset" 280 rwRelaOff
+              assertEq "ELF .symtab sh_offset" 304 symOff
+              assertEq "ELF .symtab sh_size (8 entries)" 192 symSize
+              assertEq "ELF .symtab sh_info (1 + $x + 2 locals)" 4 symInfo
+              assertEq "ELF .strtab sh_offset" 496 strOff
+              assertEq "ELF .data.rel.ro flags" 3 roFlags
+              assertEq "ELF .note.GNU-stack flags" 0 noteFlags
+              -- Local page-pair patches +4 to ADD x0, x0, #0; external page-pair keeps LDR x1, [x1, #0].
+              checkBytesAt bytes (textOff + 4) [0x00, 0x00, 0x00, 0x91]
+              checkBytesAt bytes (textOff + 20) [0x21, 0x00, 0x40, 0xf9]
+              -- .data.rel.ro and .data stay zeroed (RELA holds signed addends).
+              checkBytesAt bytes roOff [0, 0, 0, 0, 0, 0, 0, 0]
+              checkBytesAt bytes rwOff [0, 0, 0, 0, 0, 0, 0, 0]
+              -- Verify standalone AAELF64 "$x" mapping symbol at sym[1] and "$x\0" at .strtab+1.
+              let mapOff = symOff + 24
+              mapName <- readWordLE bytes mapOff
+              mapInfo <- readByteArray bytes (mapOff + 4)
+              mapOther <- readByteArray bytes (mapOff + 5)
+              mapShndx <- readHalfLE bytes (mapOff + 6)
+              mapValLo <- readWordLE bytes (mapOff + 8)
+              mapValHi <- readWordLE bytes (mapOff + 12)
+              mapSizeLo <- readWordLE bytes (mapOff + 16)
+              mapSizeHi <- readWordLE bytes (mapOff + 20)
+              assertEq "ELF sym1 ($x) st_name" 1 mapName
+              assertEq "ELF sym1 ($x) st_info" 0 mapInfo
+              assertEq "ELF sym1 ($x) st_other" 0 mapOther
+              assertEq "ELF sym1 ($x) st_shndx" 1 mapShndx
+              assertEq "ELF sym1 ($x) st_value lo" 0 mapValLo
+              assertEq "ELF sym1 ($x) st_value hi" 0 mapValHi
+              assertEq "ELF sym1 ($x) st_size lo" 0 mapSizeLo
+              assertEq "ELF sym1 ($x) st_size hi" 0 mapSizeHi
+              checkSymbolName bytes symOff strOff 1 [36, 120]
+              -- Verify .symtab entry 2 ("localFn") has no leading '_' and exportedFn (sym[4]) has section-relative st_value 16.
+              sym2Info <- readByteArray bytes (symOff + 2 * 24 + 4)
+              sym2NameOff <- readWordLE bytes (symOff + 2 * 24)
+              assertEq "ELF sym2 st_name" 4 sym2NameOff
+              assertEq "ELF sym2 st_info" 2 sym2Info
+              checkSymbolName bytes symOff strOff 2 [108, 111, 99, 97, 108, 70, 110]
+              sym4Val <- readWordLE bytes (symOff + 4 * 24 + 8)
+              assertEq "ELF exportedFn section-relative st_value" 16 sym4Val
+              -- Verify signed addends and target symbol names/offsets in .rela.data.rel.ro and .rela.data.
+              checkRela bytes symOff strOff roRelaOff 0 257 4 [101, 120, 112, 111, 114, 116, 101, 100, 70, 110]
+              roRelaAddLo <- readWordLE bytes (roRelaOff + 16)
+              roRelaAddHi <- readWordLE bytes (roRelaOff + 20)
+              assertEq "ELF ro addend lo (-16)" 0xfffffff0 roRelaAddLo
+              assertEq "ELF ro addend hi (-16)" 0xffffffff roRelaAddHi
+              checkRela bytes symOff strOff rwRelaOff 0 257 2 [108, 111, 99, 97, 108, 70, 110]
+              rwRelaAddLo <- readWordLE bytes (rwRelaOff + 16)
+              rwRelaAddHi <- readWordLE bytes (rwRelaOff + 20)
+              assertEq "ELF rw addend lo (8)" 8 rwRelaAddLo
+              assertEq "ELF rw addend hi (8)" 0 rwRelaAddHi
+              -- Verify all 6 .rela.text entries (offset, type, sym index, symbol name) in reverse fixup order.
+              checkRela bytes symOff strOff textRelaOff 24 282 7 [101, 120, 116, 84, 97, 105, 108]
+              checkRela bytes symOff strOff (textRelaOff + 24) 16 311 6 [101, 120, 116, 83, 121, 109]
+              checkRela bytes symOff strOff (textRelaOff + 48) 20 312 6 [101, 120, 116, 83, 121, 109]
+              checkRela bytes symOff strOff (textRelaOff + 72) 8 283 4 [101, 120, 112, 111, 114, 116, 101, 100, 70, 110]
+              checkRela bytes symOff strOff (textRelaOff + 96) 0 275 5 [114, 111, 68, 97, 116, 97]
+              checkRela bytes symOff strOff (textRelaOff + 120) 4 277 5 [114, 111, 68, 97, 116, 97]
+              -- Data-only ELF64 object (codeSize == 0) must not emit "$x".
+              case ELF.addStatic (Static "onlyData" Exported ReadOnly 8 [Word64 1]) ELF.emptyObject of
+                Left err -> panic err
+                Right dataOnly -> do
+                  dataRes <- ELF.objectBytes dataOnly
+                  case dataRes of
+                    Left err -> panic err
+                    Right dataBytes -> do
+                      dShOff <- readWordLE dataBytes 40
+                      dSymSize <- readWordLE dataBytes (dShOff + 512 + 32)
+                      dSymInfo <- readWordLE dataBytes (dShOff + 512 + 44)
+                      assertEq "ELF data-only .symtab sh_size (STN_UNDEF + onlyData)" 48 dSymSize
+                      assertEq "ELF data-only .symtab sh_info (no $x)" 1 dSymInfo
+
 main :: IO ()
 main = case fixture of
   Left err -> panic err
@@ -169,13 +370,21 @@ main = case fixture of
     if rejects && boundaryWords && targetChecks && invalid (addFunction "state" Local [ARet] obj)
       then ioReturn () else panic "invalid physical program accepted"
     extraMachOChecks
+    extraELFChecks
+    case addFunction "bad" Local [ABL "message"] obj of
+      Left err -> panic err
+      Right invalidObject -> do
+        attempt <- writeObject "rejected.o" invalidObject
+        case attempt of
+          Left _ -> ioReturn ()
+          Right () -> panic "Call26 branch to data accepted"
     case addFunction "bad" Local [ABTail "message"] obj of
       Left err -> panic err
       Right invalidObject -> do
         attempt <- writeObject "rejected.o" invalidObject
         case attempt of
           Left _ -> ioReturn ()
-          Right () -> panic "branch to data accepted"
+          Right () -> panic "Jump26 branch to data accepted"
     result <- writeObject "generated.o" obj
     case result of
       Left err -> panic err

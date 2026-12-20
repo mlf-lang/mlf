@@ -19,9 +19,11 @@ import qualified Bootstrap.NCG.Arm64.Fixup as F
 import qualified Bootstrap.NCG.Arm64.Frame as Frame
 import qualified Bootstrap.NCG.Arm64.Layout as Layout
 import Bootstrap.NCG.Arm64.Lower
+import qualified Bootstrap.NCG.Arm64.LowerMoves as LowerMoves
 import Bootstrap.NCG.Arm64.Physical
 import qualified Bootstrap.NCG.Arm64.Profile as Profile
 import qualified Bootstrap.NCG.Arm64.Select as Select
+import qualified Bootstrap.NCG.ELF as ELF
 import Bootstrap.NCG.MachO
 import qualified Bootstrap.NCG.Machine as M
 import qualified Bootstrap.NCG.MachineVerify as V
@@ -1010,11 +1012,64 @@ pairChecks =
             && separate (AStore 64 a base 0) (AStore 64 (D 0) base 8)
         _ -> False
 
+emitOneElf :: ELF.Object -> LowFunction -> Either String ELF.Object
+emitOneElf obj fn = case fn of
+  LowFunction name _ _ _ _ -> case lowerPositionedFor Frame.LinuxAAPCS64 fn of
+    Left err -> Left err
+    Right code -> ELF.addPositioned name Exported code obj
+
+abiOffsetChecks :: Bool
+abiOffsetChecks =
+  let stackOffsets places = case places of
+        [] -> []
+        Frame.Stack n : rest -> n : stackOffsets rest
+        Frame.Register _ : rest -> stackOffsets rest
+      darwin = Frame.argumentsFor Frame.DarwinArm64ABI stackTypes
+      linux = Frame.argumentsFor Frame.LinuxAAPCS64 stackTypes
+   in case (darwin, linux) of
+        (Frame.Arguments dPlaces dTotal, Frame.Arguments lPlaces lTotal) ->
+          dTotal == 27
+            && L.eqList (==) (stackOffsets dPlaces) [0, 2, 4, 8, 16, 24, 26]
+            && lTotal == 56
+            && L.eqList (==) (stackOffsets lPlaces) [0, 8, 16, 24, 32, 40, 48]
+
+-- Exercise large excess stack-argument lists (8 GP regs + 40000 stack slots)
+-- to ensure argumentsFor, receiveMany and sendMany run strictly under 8 MiB stack.
+largeArgStackCheck :: Bool
+largeArgStackCheck =
+  let excess = 40000
+      total = 8 + excess
+      expectedBytes = excess * 8
+      expectedLast = (excess - 1) * 8
+      mkTypes i acc = seq i (seq acc (if i == 0 then acc else mkTypes (i - 1) (LI64 : acc)))
+      mkBindings i acc = seq i (seq acc (if i < 0 then acc else mkBindings (i - 1) ((i, LI64) : acc)))
+      mkArgs i acc = seq i (seq acc (if i < 0 then acc else mkArgs (i - 1) ((LI64, M.Literal i) : acc)))
+      types = mkTypes total []
+      bindings = mkBindings (total - 1) []
+      args = mkArgs (total - 1) []
+      alloc = A.Allocation (A.Indexed 0 total (\_ -> Just (A.GP 19))) 0 0
+      frame = Frame.Frame [] 64 0 IM.empty expectedBytes False
+      checkPlaces count lastOff remaining =
+        seq count (seq lastOff (case remaining of
+          [] -> count == total && lastOff == expectedLast
+          Frame.Stack off : rest -> checkPlaces (count + 1) off rest
+          Frame.Register _ : rest -> checkPlaces (count + 1) lastOff rest))
+      countInsts c inst = seq inst (c + 1)
+      checkAbi abi =
+        let env = LowerMoves.Env abi alloc frame Nothing
+            argsOk = case Frame.argumentsFor abi types of
+              Frame.Arguments places bytes -> bytes == expectedBytes && checkPlaces 0 (0 - 1) places
+            recvCount = L.foldlStrict countInsts 0 (LowerMoves.receiveMany env bindings)
+            sendCount = L.foldlStrict countInsts 0 (LowerMoves.sendMany env 0 args)
+         in argsOk && recvCount > excess && sendCount > excess
+   in checkAbi Frame.DarwinArm64ABI && checkAbi Frame.LinuxAAPCS64
+
 checkProfile :: IO ()
 checkProfile = do
   profile <- Host.newPhaseProfile Profile.labels
   deep <- Profile.profileMachine profile pressure
   cold <- Profile.profileMachine profile guarded
+  linuxStack <- Profile.profileMachineFor Frame.LinuxAAPCS64 profile stackFromZero
   case deep of
     Left err -> panic err
     Right (Profile.Measured _ stores loads frame) ->
@@ -1027,16 +1082,35 @@ checkProfile = do
       if stores == 0 && loads == 0 && frame >= 48 && frame % 16 == 0
         then ioReturn ()
         else panic "incorrect deferred frame counts"
+  case linuxStack of
+    Left err -> panic err
+    Right (Profile.Measured _ _ _ frame) ->
+      if frame >= 64 && frame % 16 == 0
+        then ioReturn ()
+        else panic ("incorrect Linux AAPCS64 stack frame size: " ++ showInt frame)
 
 main :: IO ()
-main =
-  case L.foldEither emitOne emptyObject (L.append fixture IntegerMatrix.integerMatrix) of
-    Left err -> panic err
-    Right obj -> do
-      if tailChecks && indirectCheck && loopFrame && invalidMachine && longBranch && pairChecks && copyChecks && threadChecks && positionChecks then ioReturn () else panic "machine validation or branch layout"
-      checkProfile
-      checkDense
-      result <- writeObject "generated.o" obj
-      case result of
-        Left err -> panic err
-        Right () -> ioReturn ()
+main = do
+  argc <- getArgCount
+  targetArg <- if argc > 0 then getArg 0 else ioReturn ""
+  if largeArgStackCheck && abiOffsetChecks && tailChecks && indirectCheck && loopFrame && invalidMachine && longBranch && pairChecks && copyChecks && threadChecks && positionChecks
+    then ioReturn ()
+    else panic "machine validation or branch layout"
+  checkProfile
+  checkDense
+  let funcs = L.append fixture IntegerMatrix.integerMatrix
+  if eqString targetArg "aarch64-unknown-linux-gnu"
+    then case L.foldEither emitOneElf ELF.emptyObject funcs of
+      Left err -> panic err
+      Right obj -> do
+        result <- ELF.writeObject "generated.o" obj
+        case result of
+          Left err -> panic err
+          Right () -> ioReturn ()
+    else case L.foldEither emitOne emptyObject funcs of
+      Left err -> panic err
+      Right obj -> do
+        result <- writeObject "generated.o" obj
+        case result of
+          Left err -> panic err
+          Right () -> ioReturn ()

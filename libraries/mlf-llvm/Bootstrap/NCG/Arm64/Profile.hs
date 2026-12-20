@@ -239,25 +239,31 @@ measure (Lower.Assigned _ (Lower.Plan (Allocation _ slots _) normal _ transient)
 measured :: Measured -> ()
 measured (Measured _ stores loads peak) = seq stores (seq loads (force peak))
 
-profileMachine :: Maybe Host.PhaseProfile -> LowFunction -> IO (Either String Measured)
-profileMachine profile low = do
-  result <- profilePositioned profile low
+profileMachineFor :: Arm64ABI -> Maybe Host.PhaseProfile -> LowFunction -> IO (Either String Measured)
+profileMachineFor variant profile low = do
+  result <- profilePositionedFor variant profile low
   ioReturn (L.mapEither L.fst result)
 
-profilePositioned :: Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (Measured, F.Positioned))
-profilePositioned profile low = case low of
+profileMachine :: Maybe Host.PhaseProfile -> LowFunction -> IO (Either String Measured)
+profileMachine = profileMachineFor DarwinArm64ABI
+
+profilePositionedFor :: Arm64ABI -> Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (Measured, F.Positioned))
+profilePositionedFor variant profile low = case low of
   LowFunction name _ _ _ _ -> do
     let failAt msg = ioReturn (Left ("native function " ++ name ++ ": " ++ msg))
     selection <- Host.phaseValue profile "select_ms" (Host.phaseEither selected) (Select.selectFunction low)
     case selection of
       Left err -> failAt err
       Right machine -> do
-        allocation <- Host.phaseValue profile "allocate_ms" (Host.phaseEither assigned) (Lower.assignMachine machine)
+        allocation <- Host.phaseValue profile "allocate_ms" (Host.phaseEither assigned) (Lower.assignMachineFor variant machine)
         case allocation of
           Left err -> failAt err
           Right plan -> do
-            let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitAssigned machine plan)
+            let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitAssignedFor variant machine plan)
             finished <- Host.phaseValue profile "registers_ms" (Host.phaseEither (\(metric, _) -> measured metric)) result
             case finished of
               Left err -> failAt err
               Right output -> ioReturn (Right output)
+
+profilePositioned :: Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (Measured, F.Positioned))
+profilePositioned = profilePositionedFor DarwinArm64ABI

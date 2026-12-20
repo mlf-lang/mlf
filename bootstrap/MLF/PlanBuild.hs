@@ -367,12 +367,24 @@ runObjectCommand retain pending session verify kind args = do
   O.require
     (S.not (eqString output "" || O.starts "--" output || S.elem eqString "--object" fields))
     "invalid or duplicate --object"
-  (context, arguments) <- case fields of
-    "--object-context" : digest : rest -> do
-      O.require (CrateCodegen.validDigest digest) "invalid native object context digest"
-      ioReturn (digest, rest)
-    _ -> ioReturn ("", fields)
-  let target = Target.defaultTarget
+  let parseOptions mTarget mContext rest = case rest of
+        "--object-context" : digest : more -> case mContext of
+          Just _ -> O.fatal "duplicate --object-context"
+          Nothing -> do
+            O.require (CrateCodegen.validDigest digest) "invalid native object context digest"
+            parseOptions mTarget (Just digest) more
+        "--object-context" : [] -> O.fatal "invalid native object context digest"
+        "--target" : triple : more -> case mTarget of
+          Just _ -> O.fatal "duplicate --target"
+          Nothing -> case Target.parseTriple triple of
+            Nothing -> O.fatal (Target.unsupportedTripleMessage triple)
+            Just selected -> parseOptions (Just selected) mContext more
+        "--target" : [] -> O.fatal "missing --target triple"
+        _ -> do
+          O.require (S.not (S.elem eqString "--target" rest)) "unexpected --target position"
+          O.require (S.not (S.elem eqString "--object-context" rest)) "unexpected --object-context position"
+          ioReturn (case mTarget of Nothing -> Target.defaultTarget; Just selected -> selected, case mContext of Nothing -> ""; Just d -> d, rest)
+  (target, context, arguments) <- parseOptions Nothing Nothing fields
   if eqString kind "object"
     then case arguments of
       "--steps" : plan : rest -> do

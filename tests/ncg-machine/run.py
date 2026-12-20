@@ -5,6 +5,8 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import platform
+import shutil
 import subprocess
 import tempfile
 
@@ -16,6 +18,8 @@ def run(args, out):
     source = HERE / "Main.hs"
     paths = [HERE, ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-llvm"]
     paths.extend(p.resolve() for p in args.include)
+    is_linux = platform.system() == "Linux"
+    target_args = ["aarch64-unknown-linux-gnu"] if is_linux else []
     build = out / "build"
     build.mkdir()
     host = build / "generate"
@@ -30,8 +34,10 @@ def run(args, out):
     for p in paths:
         guest.extend(["-i", p])
     guest.extend(["--run", source])
+    if target_args:
+        guest.extend(["--", *target_args])
     artifacts = []
-    for name, command in [("ghc", [host]), ("seed", guest)]:
+    for name, command in [("ghc", [host, *target_args]), ("seed", guest)]:
         directory = out / name
         directory.mkdir()
         subprocess.run(command, env=dict(os.environ, PATH=str(out / "no-tools")),
@@ -45,8 +51,10 @@ def run(args, out):
     if artifacts[0] != artifacts[1]:
         raise SystemExit("GHC and seed MLF disagree on the machine code")
     exe = out / "check"
-    subprocess.run(["/usr/bin/clang", "-Wall", "-Wextra", "-Werror", "-O2",
-                    HERE / "caller.c", HERE / "integer.c", out / "seed/generated.o", "-o", exe], check=True)
+    clang = shutil.which("clang") or "/usr/bin/clang"
+    extra_libs = ["-lm"] if is_linux else []
+    subprocess.run([clang, "-Wall", "-Wextra", "-Werror", "-O2",
+                    HERE / "caller.c", HERE / "integer.c", out / "seed/generated.o", *extra_libs, "-o", exe], check=True)
     subprocess.run([exe], check=True)
     print(f"{len(artifacts[0])} bytes, SHA256 {hashlib.sha256(artifacts[0]).hexdigest()}")
 

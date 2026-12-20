@@ -31,35 +31,71 @@ alignUp n a = ((n + a - 1) / a) * a
 stackWidth :: LowType -> Int
 stackWidth ty = L.max 8 (bitWidth ty)
 
+data Arm64ABI = DarwinArm64ABI | LinuxAAPCS64
+
 -- Darwin places excess arguments at their natural alignment and size,
--- without rounding each one to a word. The register banks exhaust
+-- without rounding each one to a word. Linux AAPCS64 gives every excess
+-- argument an 8-byte aligned stack slot. The register banks exhaust
 -- independently. The final outgoing area is rounded to 16 bytes.
+abiFor :: Arm64ABI -> Int -> Int -> Int -> [Place] -> [LowType] -> Arguments
+abiFor variant gp fp off rev types =
+  seq
+    gp
+    ( seq
+        fp
+        ( seq
+            off
+            ( seq
+                rev
+                ( case types of
+                    [] -> Arguments (L.reverse rev) off
+                    ty : rest ->
+                      let stacked = case variant of
+                            DarwinArm64ABI ->
+                              let size = stackWidth ty / 8
+                                  slot = alignUp off size
+                                  nextOff = slot + size
+                               in seq slot (seq nextOff (abiFor variant gp fp nextOff (Stack slot : rev) rest))
+                            LinuxAAPCS64 ->
+                              let slot = alignUp off 8
+                                  nextOff = slot + 8
+                               in seq slot (seq nextOff (abiFor variant gp fp nextOff (Stack slot : rev) rest))
+                       in if isDouble ty
+                            then
+                              if fp < 8
+                                then
+                                  let nextFp = fp + 1
+                                   in seq nextFp (abiFor variant gp nextFp off (Register (D fp) : rev) rest)
+                                else stacked
+                            else
+                              if gp < 8
+                                then
+                                  let nextGp = gp + 1
+                                   in seq nextGp (abiFor variant nextGp fp off (Register (X gp) : rev) rest)
+                                else stacked
+                )
+            )
+        )
+    )
+
 abi :: Int -> Int -> Int -> [Place] -> [LowType] -> Arguments
-abi gp fp off rev types = case types of
-  [] -> Arguments (L.reverse rev) off
-  ty : rest ->
-    let size = stackWidth ty / 8
-        start = alignUp off size
-        stacked = abi gp fp (start + size) (Stack start : rev) rest
-     in if isDouble ty
-          then
-            if fp < 8
-              then abi gp (fp + 1) off (Register (D fp) : rev) rest
-              else stacked
-          else
-            if gp < 8
-              then abi (gp + 1) fp off (Register (X gp) : rev) rest
-              else stacked
+abi = abiFor DarwinArm64ABI
+
+argumentsFor :: Arm64ABI -> [LowType] -> Arguments
+argumentsFor variant = abiFor variant 0 0 0 []
 
 arguments :: [LowType] -> Arguments
-arguments = abi 0 0 0 []
+arguments = argumentsFor DarwinArm64ABI
 
-argumentBytes :: [(LowType, Operand)] -> Int
-argumentBytes args =
+argumentBytesFor :: Arm64ABI -> [(LowType, Operand)] -> Int
+argumentBytesFor variant args =
   if L.length args <= 8
     then 0
-    else case arguments (L.map L.fst args) of
+    else case argumentsFor variant (L.map L.fst args) of
       Arguments _ n -> n
+
+argumentBytes :: [(LowType, Operand)] -> Int
+argumentBytes = argumentBytesFor DarwinArm64ABI
 
 -- Saved register pairs, local size, first spill offset, stack-object
 -- offsets, incoming argument bytes, and presence of a link register save.
@@ -78,16 +114,19 @@ spillOffset (Frame _ _ base _ _ _) index = base + index * 8
 frameOffset :: Frame -> Int -> Maybe Int
 frameOffset (Frame _ _ _ indexes _ _) v = IM.lookup v indexes
 
+canTailFor :: Arm64ABI -> Frame -> [(LowType, Operand)] -> Bool
+canTailFor variant (Frame _ _ _ indexes incoming _) args =
+  IM.null indexes && argumentBytesFor variant args <= incoming
+
 canTail :: Frame -> [(LowType, Operand)] -> Bool
-canTail (Frame _ _ _ indexes incoming _) args =
-  IM.null indexes && argumentBytes args <= incoming
+canTail = canTailFor DarwinArm64ABI
 
 data Need = Need !Int !Int !(IntMap Int) !Bool
 
 -- Static stack objects are laid out first, relative to the end of the
 -- outgoing area. No wraparound is permitted while computing the frame.
-plan :: Int -> Need -> MachineInst -> Either String Need
-plan incoming state inst = case state of
+plan :: Arm64ABI -> Int -> Need -> MachineInst -> Either String Need
+plan variant incoming state inst = case state of
   Need out size offsets calls -> case inst of
     FrameIndex r bytes align -> case virtualId r of
       Nothing -> Left "physical register used as a frame index"
@@ -100,9 +139,9 @@ plan incoming state inst = case state of
              in if next > 67108864
                   then Left "stack allocation exceeds 64 MiB"
                   else Right (Need out next (IM.insert v offset offsets) calls)
-    Call _ _ args -> Right (Need (L.max out (argumentBytes args)) size offsets True)
+    Call _ _ args -> Right (Need (L.max out (argumentBytesFor variant args)) size offsets True)
     Tail _ args ->
-      let n = argumentBytes args
+      let n = argumentBytesFor variant args
        in if n > incoming then Right (Need (L.max out n) size offsets True) else Right state
     _ -> Right state
 
@@ -149,20 +188,23 @@ callsIn (MachineFunction _ _ _ blocks) =
           _ -> code label acc rest more
    in scan Leaf blocks
 
-buildFrame :: MachineFunction -> Allocation -> Either String Frame
-buildFrame fn alloc = buildPlanned (callsIn fn) fn alloc
+buildFrameFor :: Arm64ABI -> MachineFunction -> Allocation -> Either String Frame
+buildFrameFor variant fn alloc = buildPlannedFor variant (callsIn fn) fn alloc
 
-buildPlanned :: Calls -> MachineFunction -> Allocation -> Either String Frame
-buildPlanned info (MachineFunction _ params _ blocks) (Allocation _ slots saved) =
+buildFrame :: MachineFunction -> Allocation -> Either String Frame
+buildFrame = buildFrameFor DarwinArm64ABI
+
+buildPlannedFor :: Arm64ABI -> Calls -> MachineFunction -> Allocation -> Either String Frame
+buildPlannedFor variant info (MachineFunction _ params _ blocks) (Allocation _ slots saved) =
   let incoming =
         if L.length params <= 8
           then 0
-          else case arguments (L.map L.snd params) of
+          else case argumentsFor variant (L.map L.snd params) of
             Arguments _ bytes -> bytes
       -- A tail callee could have an argument pointing into this frame.
       -- In that case retain the frame until the callee has returned.
       capacity = if L.any hasStack blocks then 0 - 1 else incoming
-      block state (MachineBlock _ body _) = L.foldEither (plan capacity) state body
+      block state (MachineBlock _ body _) = L.foldEither (plan variant capacity) state body
       needs = case info of
         General -> L.foldEither block (Need 0 0 IM.empty False) blocks
         Leaf -> Right (Need 0 0 IM.empty False)
@@ -178,6 +220,9 @@ buildPlanned info (MachineFunction _ params _ blocks) (Allocation _ slots saved)
            in if locals > 67108864 || slots < 0 || slots > 8388608
                 then Left "stack frame exceeds 64 MiB"
                 else Right (Frame pairs locals base indexes incoming calls)
+
+buildPlanned :: Calls -> MachineFunction -> Allocation -> Either String Frame
+buildPlanned = buildPlannedFor DarwinArm64ABI
 
 -- A shift by twelve in ADD/SUB-immediate handles page-sized deltas.
 -- Use a chain for very large frames, keeping SP aligned throughout.
