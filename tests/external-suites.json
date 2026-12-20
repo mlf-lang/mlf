@@ -67,6 +67,9 @@
       "candidate-smoke-cli/interpreter-and-llvm/repeated-unicode-input",
       "candidate-smoke-cli/malformed-target"
     ],
+    "backend_id_replacements": {
+      "mlf-ncg": [["/interpreter-and-llvm/", "/interpreter-and-mlf-ncg/"]]
+    },
     "command": [
       "bash",
       "tools/release/pr-smoke-cli.sh"

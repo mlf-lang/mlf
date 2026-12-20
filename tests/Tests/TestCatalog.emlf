@@ -84,6 +84,23 @@ selectionChecks catalog = do
  format <- A.right (\message -> message) (C.parse J.empty (O.words "--list --format json"))
  selector <- A.right (\message -> message) (C.parse J.empty (O.words "--input exhaustive"))
  A.assert (S.not (C.hasSelection format) && C.hasSelection selector) "discovery formatting changed campaign scope"
+ -- Fixed-LLVM self-host must reject mlf-ncg across direct, select, and mixed invocations.
+ selfFamily <- selected catalog "--family self-host/complete"
+ selfCampaign <- selected catalog "--campaign self-host"
+ selfTech <- selected catalog "--technique fixed-point"
+ mixedSelf <- selected catalog "--family self-host/complete --family core/hm-oracle"
+ coreOnly <- selected catalog "--family core/hm-oracle"
+ rejected (C.validateBackendSelection "mlf-ncg" "self-host" [])
+ rejected (C.validateBackendSelection "mlf-ncg" "select" selfFamily)
+ rejected (C.validateBackendSelection "mlf-ncg" "select" selfCampaign)
+ rejected (C.validateBackendSelection "mlf-ncg" "select" selfTech)
+ rejected (C.validateBackendSelection "mlf-ncg" "select" mixedSelf)
+ A.right (\message -> message) (C.validateBackendSelection "llvm" "self-host" [])
+ A.right (\message -> message) (C.validateBackendSelection "llvm" "select" selfFamily)
+ A.right (\message -> message) (C.validateBackendSelection "llvm" "select" selfCampaign)
+ A.right (\message -> message) (C.validateBackendSelection "llvm" "select" selfTech)
+ A.right (\message -> message) (C.validateBackendSelection "llvm" "select" mixedSelf)
+ A.right (\message -> message) (C.validateBackendSelection "mlf-ncg" "select" coreOnly)
 
 batchChecks catalog = do
  let all = C.families catalog

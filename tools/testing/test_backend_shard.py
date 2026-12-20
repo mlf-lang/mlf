@@ -18,12 +18,14 @@ import backend_shard
 from backend_shard import (
     CAMPAIGN_SECONDS,
     FAMILY_SECONDS,
+    backends_for,
     case_inventory,
     default_jobs,
     execute_shard,
     partition,
     partition_workers,
     verify_execution,
+    worker_command,
 )
 
 
@@ -148,14 +150,18 @@ class HostedBackendTests(unittest.TestCase):
             "assert args[0] == 'select'\n"
             "fams = []\n"
             "build_dir = None\n"
+            "backend = 'llvm'\n"
             "i = 1\n"
             "while i < len(args):\n"
             "    if args[i] == '--family':\n"
             "        fams.append(args[i + 1]); i += 2\n"
             "    elif args[i] == '--build-dir':\n"
             "        build_dir = Path(args[i + 1]); i += 2\n"
+            "    elif args[i].startswith('--backend='):\n"
+            "        backend = args[i].split('=', 1)[1]; i += 1\n"
             "    else:\n"
             "        i += 2\n"
+            "assert backend in ('llvm', 'mlf-ncg'), f'unexpected backend: {backend}'\n"
             "if spec['fail_family'] in fams:\n"
             "    print('forced worker failure', file=sys.stderr)\n"
             "    sys.exit(7)\n"
@@ -172,8 +178,8 @@ class HostedBackendTests(unittest.TestCase):
             "        cid = fid + '/' + suffix\n"
             "        cases.append({'event': 'case', 'status': 'passed', 'id': cid, 'name': label})\n"
             "        for coord in range(count):\n"
-            "            rows.append({'index': row_idx, 'label': label, 'backends': ['interpreter', 'llvm']})\n"
-            "            for b in ('interpreter', 'llvm'):\n"
+            "            rows.append({'index': row_idx, 'label': label, 'backends': ['interpreter', backend]})\n"
+            "            for b in ('interpreter', backend):\n"
             "                (mat / f'case-{row_idx}-{b}.observation.json').write_text(json.dumps({\n"
             "                    'case_id': cid, 'coordinate': coord, 'backend': b, 'label': label, 'status': 'observed'\n"
             "                }))\n"
@@ -262,6 +268,38 @@ class HostedBackendTests(unittest.TestCase):
             toolset = self._make_fake_toolset(root, shard2, drop_case=True)
             with self.assertRaisesRegex(ValueError, "Executed backend cases differ"):
                 execute_shard(shard2, toolset, root / "build", root / "cache", 541, jobs=3)
+
+    def test_mlf_ncg_backend_selection_and_validation(self):
+        self.assertEqual(backends_for(), ("interpreter", "llvm"))
+        self.assertEqual(backends_for("llvm"), ("interpreter", "llvm"))
+        self.assertEqual(backends_for("mlf-ncg"), ("interpreter", "mlf-ncg"))
+        with self.assertRaisesRegex(ValueError, "Unsupported backend"):
+            backends_for("bogus")
+
+        catalog = json.loads(Path("tests/test-catalog.json").read_text())
+        families = [family for family in catalog["families"] if family["unit"] == "backends"]
+        shard2 = partition(families)[1]
+        expected_pairs = sum(f["evidence"]["rows"] for f in shard2)
+        toolset = self.directory / "toolset-ncg"
+        default_cmd = worker_command(toolset, shard2[:1], self.directory / "b", self.directory / "c")
+        self.assertFalse(any(str(arg).startswith("--backend=") for arg in default_cmd))
+        ncg_cmd = worker_command(toolset, shard2[:1], self.directory / "b", self.directory / "c", backend="mlf-ncg")
+        self.assertIn("--backend=mlf-ncg", ncg_cmd)
+        with self.assertRaisesRegex(ValueError, "Unsupported backend"):
+            worker_command(toolset, shard2[:1], self.directory / "b", self.directory / "c", backend="bogus")
+
+        with self.assertRaisesRegex(ValueError, "Invalid backend row"):
+            verify_execution(self.directory, self.expected, 541, backend="mlf-ncg")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = self._make_fake_toolset(root, shard2)
+            workers, pairs = execute_shard(shard2, fake, root / "build", root / "cache", 541, jobs=2, backend="mlf-ncg")
+            self.assertEqual((workers, pairs), (2, expected_pairs))
+            with self.assertRaisesRegex(ValueError, "Unexpected number|Invalid backend row"):
+                verify_execution(root / "build/worker-1/selected/backends", case_inventory(partition_workers(shard2, 2)[0]), 541, backend="llvm")
+            with self.assertRaisesRegex(ValueError, "Unsupported backend"):
+                execute_shard(shard2, fake, root / "bad-build", root / "cache", 541, jobs=1, backend="bogus")
 
 
     def test_release_four_shard_table_matches_catalog(self):

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -176,6 +177,274 @@ class DriverCacheTests(unittest.TestCase):
         self.assertEqual(cache.export(self.report, self.snapshot), {'exported': 8})
         self.assertFalse(cache.restore(self.snapshot, self.dest)['misses'])
 
+    def test_mlf_ncg_mixed_drivers_round_trip_and_isolation(self):
+        def make_elf(e_machine):
+            strtab = b'\x00.text\x00.symtab\x00.shstrtab\x00'
+            ehdr = struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01' + bytes(9),
+                               1, e_machine, 1, 0, 0, 128, 0, 64, 0, 0, 64, 4, 3)
+            body = b'\x00\x00\x00\x00' + bytes(4) + bytes(24) + strtab + bytes(7)
+            sh0 = bytes(64)
+            sh_text = struct.pack('<IIQQQQIIQQ', 1, 1, 6, 0, 64, 4, 0, 0, 4, 0)
+            sh_sym = struct.pack('<IIQQQQIIQQ', 7, 2, 0, 0, 72, 24, 3, 1, 8, 24)
+            sh_str = struct.pack('<IIQQQQIIQQ', 15, 3, 0, 0, 96, len(strtab), 0, 0, 1, 0)
+            return ehdr + body + sh0 + sh_text + sh_sym + sh_str
+
+        native_target = {'os': 'linux', 'arch': 'arm64', 'target_triple': 'aarch64-unknown-linux-gnu'}
+        ncg_root = self.root / 'ncg'
+        ncg_source = ncg_root / 'build-cache'
+        ncg_snapshot = ncg_root / 'snapshot'
+        ncg_dest = ncg_root / 'restored-cache'
+        ncg_report = ncg_root / 'verification.json'
+        ncg_build_report = ncg_root / 'build-report.json'
+        ncg_source.mkdir(parents=True)
+
+        builds = []
+        drivers = {}
+        for name in ('RuntimeDriver', 'LLVMDriver'):
+            stages = {}
+            if name == 'RuntimeDriver':
+                products = {
+                    'object': ('crate RuntimeDriver object', 'program.o'),
+                    'linked': ('test native link', 'program'),
+                    'runtime': ('test driver C object', 'object.o'),
+                    'trace': ('test driver C object', 'object.o'),
+                }
+            else:
+                products = {
+                    'llvm': ('crate LLVMDriver LLVM', 'program.ll'),
+                    'object': ('LLVM object', 'program.o'),
+                    'linked': ('test native link', 'program'),
+                    'runtime': ('test driver C object', 'object.o'),
+                }
+            for stage, (kind, filename) in products.items():
+                label = 'ncg-shared-runtime' if stage == 'runtime' else f'ncg-{name}-{stage}'
+                key = hashlib.sha256(label.encode()).hexdigest()
+                directory = ncg_source / key
+                directory.mkdir(exist_ok=True)
+                product = directory / filename
+                if name == 'RuntimeDriver' and stage == 'object':
+                    payload = make_elf(183)
+                elif stage == 'linked':
+                    payload = b'#!/bin/sh\necho ncg-driver-ok\n'
+                else:
+                    payload = label.encode()
+                product.write_bytes(payload)
+                if stage == 'linked':
+                    product.chmod(0o755)
+                files = {filename: hashlib.sha256(product.read_bytes()).hexdigest()}
+                inputs = {'label': label}
+                if name == 'RuntimeDriver' and stage == 'object':
+                    inputs.update({'backend': 'mlf-ncg', 'object-target': native_target})
+                stamp_hash = write(directory / 'artifact.json', {'key': key, 'inputs': inputs, 'files': files})
+                row = {'key': key, 'kind': kind, 'cached': any(b['key'] == key for b in builds)}
+                builds.append(row)
+                stages[stage] = dict(row, directory=str(directory), files=files, artifact_sha256=stamp_hash)
+            if name == 'RuntimeDriver':
+                drivers[name] = {
+                    'frontend': 'crate', 'backend': 'mlf-ncg', 'artifacts': stages,
+                    'sha256': stages['linked']['files']['program'],
+                    'object_sha256': stages['object']['files']['program.o'],
+                }
+            else:
+                drivers[name] = {
+                    'frontend': 'crate', 'backend': 'llvm', 'artifacts': stages,
+                    'sha256': stages['linked']['files']['program'],
+                    'llvm_sha256': stages['llvm']['files']['program.ll'],
+                }
+
+        build = {
+            'implementation': 'MLF', 'complete': True, 'format': 1,
+            'cache_directory': str(ncg_source), 'builds': builds,
+            'toolchain': {
+                'backend': 'mlf-ncg',
+                'backend-crates': {'mlf-backend-drivers/0.3.0/target-llvm': 'llvm'},
+                'native-crate-target': native_target,
+            },
+        }
+        prepared = {
+            'complete': True, 'group': 'backend-prepare', 'scope': 'preparation',
+            'backend': 'mlf-ncg', 'drivers': drivers,
+            'driver_build': {'path': str(ncg_build_report), 'sha256': write(ncg_build_report, build)},
+        }
+        write(ncg_report, prepared)
+
+        # Env fallback works for export/import when CLI flags are omitted.
+        env_ncg = dict(os.environ, MLF_CI_BACKEND='mlf-ncg', RUNNER_OS='Linux', RUNNER_ARCH='ARM64')
+        proc = subprocess.run(
+            [sys.executable, '-B', cache.__file__, 'export', '--report', str(ncg_report), '--output', str(ncg_snapshot)],
+            env=env_ncg, text=True, capture_output=True, check=True,
+        )
+        self.assertEqual(json.loads(proc.stdout), {'exported': 7})
+        manifest = cache.read(ncg_snapshot / 'manifest.json')
+        rt_obj_key = drivers['RuntimeDriver']['artifacts']['object']['key']
+        self.assertEqual(manifest['backend'], 'mlf-ncg')
+        self.assertEqual(manifest['target'], 'linux-arm64')
+        self.assertEqual(manifest['codegen'], cache.AUDIT.OBJECT_FORMATS['linux-arm64'])
+        self.assertEqual(manifest['object_target'], native_target)
+        self.assertEqual(manifest['direct_keys'], [rt_obj_key])
+
+        # P2-1: export refuses wrong requested target label or unsupported triple.
+        with self.assertRaisesRegex(ValueError, 'driver cache target mismatch'):
+            cache.export(ncg_report, ncg_root / 'wrong-target-label', backend='mlf-ncg', target='linux-x86_64')
+        unsupported_build = copy.deepcopy(build)
+        unsupported_build['toolchain']['native-crate-target'] = {
+            'os': 'linux', 'arch': 'riscv64', 'target_triple': 'riscv64-unknown-linux-gnu',
+        }
+        unsupported_prepared = copy.deepcopy(prepared)
+        unsupported_prepared['driver_build']['sha256'] = write(ncg_build_report, unsupported_build)
+        write(ncg_report, unsupported_prepared)
+        with self.assertRaisesRegex(ValueError, 'unsupported target_triple'):
+            cache.export(ncg_report, ncg_root / 'unsupported-triple', backend='mlf-ncg', target='linux-arm64')
+        write(ncg_build_report, build)
+        write(ncg_report, prepared)
+
+        # P2-1: export rejects wrong-arch RuntimeDriver program.o (EM_X86_64 for aarch64 triple).
+        rt_obj_path = ncg_source / rt_obj_key / 'program.o'
+        good_rt_bytes = rt_obj_path.read_bytes()
+        bad_rt_bytes = make_elf(62)
+        rt_obj_path.write_bytes(bad_rt_bytes)
+        bad_rt_sha = hashlib.sha256(bad_rt_bytes).hexdigest()
+        bad_obj_build = copy.deepcopy(build)
+        bad_obj_prepared = copy.deepcopy(prepared)
+        bad_obj_prepared['drivers']['RuntimeDriver']['object_sha256'] = bad_rt_sha
+        bad_obj_prepared['drivers']['RuntimeDriver']['artifacts']['object']['files']['program.o'] = bad_rt_sha
+        bad_rt_stamp_path = ncg_source / rt_obj_key / 'artifact.json'
+        good_rt_stamp = bad_rt_stamp_path.read_bytes()
+        bad_rt_stamp = json.loads(good_rt_stamp)
+        bad_rt_stamp['files']['program.o'] = bad_rt_sha
+        bad_obj_prepared['drivers']['RuntimeDriver']['artifacts']['object']['artifact_sha256'] = write(bad_rt_stamp_path, bad_rt_stamp)
+        bad_obj_prepared['driver_build']['sha256'] = write(ncg_build_report, bad_obj_build)
+        write(ncg_report, bad_obj_prepared)
+        with self.assertRaisesRegex(ValueError, 'ELF64 ET_REL object'):
+            cache.export(ncg_report, ncg_root / 'wrong-arch-obj', backend='mlf-ncg', target='linux-arm64')
+        rt_obj_path.write_bytes(good_rt_bytes)
+        bad_rt_stamp_path.write_bytes(good_rt_stamp)
+        write(ncg_build_report, build)
+        write(ncg_report, prepared)
+
+        # Default llvm restore rejects mlf-ncg snapshot and mlf-ncg restore rejects wrong target.
+        self.assertTrue(cache.restore(ncg_snapshot, ncg_dest, backend='llvm')['misses'])
+        self.assertFalse(ncg_dest.exists() and any(ncg_dest.iterdir()))
+        self.assertTrue(cache.restore(ncg_snapshot, ncg_dest, backend='mlf-ncg', target='darwin-arm64')['misses'])
+        self.assertFalse(any(ncg_dest.iterdir()))
+
+        # Env fallback import succeeds for matching target.
+        proc = subprocess.run(
+            [sys.executable, '-B', cache.__file__, 'import', '--snapshot', str(ncg_snapshot), '--cache', str(ncg_dest)],
+            env=env_ncg, text=True, capture_output=True, check=True,
+        )
+        restored = json.loads(proc.stdout)
+        self.assertEqual(restored['misses'], [])
+        self.assertEqual(len(restored['imported']), 7)
+
+        # mlf-ncg restore rejects an llvm snapshot.
+        llvm_snap = self.root / 'llvm-snapshot'
+        cache.export(self.report, llvm_snap, backend='llvm')
+        llvm_dest = self.root / 'llvm-into-ncg'
+        self.assertTrue(cache.restore(llvm_snap, llvm_dest, backend='mlf-ncg', target='linux-arm64')['misses'])
+        self.assertFalse(any(llvm_dest.iterdir()))
+
+        # Reject invalid backend-crates, external ncg, or RuntimeDriver llvm stage/object smuggling.
+        bad_build = copy.deepcopy(build)
+        bad_build['toolchain']['backend-crates'] = {'other:crate': 'llvm'}
+        bad_prepared = copy.deepcopy(prepared)
+        bad_prepared['driver_build']['sha256'] = write(ncg_build_report, bad_build)
+        write(ncg_report, bad_prepared)
+        with self.assertRaisesRegex(ValueError, 'pinned fixed-LLVM driver override'):
+            cache.export(ncg_report, self.root / 'bad-snap-1', backend='mlf-ncg', target='linux-arm64')
+
+        bad_build = copy.deepcopy(build)
+        bad_build['toolchain']['ncg'] = '/path/to/external-ncg'
+        bad_prepared = copy.deepcopy(prepared)
+        bad_prepared['driver_build']['sha256'] = write(ncg_build_report, bad_build)
+        write(ncg_report, bad_prepared)
+        with self.assertRaisesRegex(ValueError, 'external ncg'):
+            cache.export(ncg_report, self.root / 'bad-snap-2', backend='mlf-ncg', target='linux-arm64')
+
+        bad_build = copy.deepcopy(build)
+        write(ncg_build_report, bad_build)
+        bad_prepared = copy.deepcopy(prepared)
+        bad_prepared['driver_build']['sha256'] = cache.sha(ncg_build_report)
+        bad_prepared['drivers']['RuntimeDriver']['llvm_sha256'] = '0' * 64
+        write(ncg_report, bad_prepared)
+        with self.assertRaisesRegex(ValueError, 'unexpected llvm stage'):
+            cache.export(ncg_report, self.root / 'bad-snap-3', backend='mlf-ncg', target='linux-arm64')
+
+        # Reject RuntimeDriver object stamp with mismatched object-target or missing backend on restore.
+        bad_snap = ncg_root / 'bad-manifest-snap'
+        write(ncg_report, prepared)
+        cache.export(ncg_report, bad_snap, backend='mlf-ncg', target='linux-arm64')
+        stamp_path = bad_snap / rt_obj_key / 'artifact.json'
+        stamp = cache.read(stamp_path)
+        stamp['inputs']['object-target'] = {'os': 'darwin', 'arch': 'arm64'}
+        manifest_path = bad_snap / 'manifest.json'
+        m = cache.read(manifest_path)
+        m['artifacts'][rt_obj_key] = write(stamp_path, stamp)
+        write(manifest_path, m)
+        bad_dest = ncg_root / 'bad-dest'
+        res = cache.restore(bad_snap, bad_dest, backend='mlf-ncg', target='linux-arm64')
+        self.assertEqual(len(res['misses']), 1)
+        self.assertIn(rt_obj_key, res['misses'][0])
+        self.assertFalse((bad_dest / rt_obj_key).exists())
+
+        # Reject LLVMDriver entry carrying mlf-ncg backend input.
+        llvm_helper_key = drivers['LLVMDriver']['artifacts']['object']['key']
+        h_stamp_path = bad_snap / llvm_helper_key / 'artifact.json'
+        h_stamp = cache.read(h_stamp_path)
+        h_stamp['inputs']['backend'] = 'mlf-ncg'
+        m['artifacts'][llvm_helper_key] = write(h_stamp_path, h_stamp)
+        write(manifest_path, m)
+        bad_dest_2 = ncg_root / 'bad-dest-2'
+        res2 = cache.restore(bad_snap, bad_dest_2, backend='mlf-ncg', target='linux-arm64')
+        self.assertEqual(len(res2['misses']), 2)
+        self.assertFalse((bad_dest_2 / llvm_helper_key).exists())
+
+        # Reject llvm export when target is supplied.
+        with self.assertRaisesRegex(ValueError, 'does not accept target'):
+            cache.export(self.report, self.root / 'bad-llvm-target', backend='llvm', target='linux-arm64')
+
+        # Reject swapping direct_keys onto LLVMDriver's object entry.
+        swap_snap = ncg_root / 'swap-snap'
+        cache.export(ncg_report, swap_snap, backend='mlf-ncg', target='linux-arm64')
+        swap_manifest = cache.read(swap_snap / 'manifest.json')
+        swap_manifest['direct_keys'] = [llvm_helper_key]
+        write(swap_snap / 'manifest.json', swap_manifest)
+        swap_dest = ncg_root / 'swap-dest'
+        res3 = cache.restore(swap_snap, swap_dest, backend='mlf-ncg', target='linux-arm64')
+        self.assertEqual(len(res3['misses']), 2)
+        self.assertFalse((swap_dest / rt_obj_key).exists())
+        self.assertFalse((swap_dest / llvm_helper_key).exists())
+
+        # P2-1: restore rejects tampered manifest target/codegen/object_target and swapped-arch program.o.
+        tamper_snap = ncg_root / 'tamper-snap'
+        cache.export(ncg_report, tamper_snap, backend='mlf-ncg', target='linux-arm64')
+        orig_manifest = cache.read(tamper_snap / 'manifest.json')
+        for label, edit in (
+                ('target', lambda d: d.update(target='linux-x86_64')),
+                ('codegen', lambda d: d.update(codegen=cache.AUDIT.OBJECT_FORMATS['linux-x86_64'])),
+                ('object_target', lambda d: d.update(object_target={'os': 'linux', 'arch': 'x86_64', 'target_triple': 'x86_64-unknown-linux-gnu'}))):
+            bad_m = copy.deepcopy(orig_manifest)
+            edit(bad_m)
+            write(tamper_snap / 'manifest.json', bad_m)
+            res_t = cache.restore(tamper_snap, ncg_root / f'tamper-dest-{label}', backend='mlf-ncg', target='linux-arm64')
+            self.assertEqual(res_t['imported'], [])
+            self.assertTrue(res_t['misses'], label)
+        write(tamper_snap / 'manifest.json', orig_manifest)
+        snap_rt_obj = tamper_snap / rt_obj_key / 'program.o'
+        swapped = make_elf(62)
+        snap_rt_obj.write_bytes(swapped)
+        snap_stamp_path = tamper_snap / rt_obj_key / 'artifact.json'
+        snap_stamp = cache.read(snap_stamp_path)
+        snap_stamp['files']['program.o'] = hashlib.sha256(swapped).hexdigest()
+        t_m = copy.deepcopy(orig_manifest)
+        t_m['artifacts'][rt_obj_key] = write(snap_stamp_path, snap_stamp)
+        write(tamper_snap / 'manifest.json', t_m)
+        arch_dest = ncg_root / 'swapped-arch-dest'
+        res_arch = cache.restore(tamper_snap, arch_dest, backend='mlf-ncg', target='linux-arm64')
+        self.assertEqual(len(res_arch['misses']), 1)
+        self.assertIn(rt_obj_key, res_arch['misses'][0])
+        self.assertFalse((arch_dest / rt_obj_key).exists())
+
     def test_mismatched_artifact_identity_or_bytes_cannot_publish(self):
         for field, change in [('directory', str(self.source)), ('key', '../escape'),
                               ('artifact_sha256', 'f' * 64), ('cached', True), ('files', {'unexpected': '0'*64})]:
@@ -345,6 +614,43 @@ class DriverCacheKeyTests(unittest.TestCase):
         leaf.symlink_to(target)
         with self.assertRaisesRegex(ValueError, 'noncanonical or symlinked'):
             self.key()
+
+    def test_dual_backend_keys_and_env_fallback(self):
+        llvm = self.key()
+        ncg = cache.compute_key(self.repo, self.toolset, env=self.env, backend='mlf-ncg')
+        self.assertRegex(ncg['key'], r'^backend-drivers-v2-mlf-ncg-linux-x86_64-Linux-X64-[0-9a-f]{64}$')
+        self.assertNotEqual(llvm['key'], ncg['key'])
+        self.assertEqual(ncg['backend'], 'mlf-ncg')
+        self.assertEqual(ncg['target'], 'linux-x86_64')
+
+        ncg_arm = cache.compute_key(self.repo, self.toolset, env=dict(self.env, RUNNER_OS='macOS', RUNNER_ARCH='ARM64'), backend='mlf-ncg')
+        self.assertRegex(ncg_arm['key'], r'^backend-drivers-v2-mlf-ncg-darwin-arm64-macOS-ARM64-[0-9a-f]{64}$')
+        ncg_linux_arm = cache.compute_key(self.repo, self.toolset, env=dict(self.env, RUNNER_OS='Linux', RUNNER_ARCH='ARM64'), backend='mlf-ncg')
+        self.assertRegex(ncg_linux_arm['key'], r'^backend-drivers-v2-mlf-ncg-linux-arm64-Linux-ARM64-[0-9a-f]{64}$')
+        ncg_with_id = cache.compute_key(self.repo, self.toolset, env=self.env, backend='mlf-ncg', codegen_id='mlf-ncg-linux-x86_64-v1')
+        self.assertNotEqual(ncg['key'], ncg_with_id['key'])
+
+        # Environment fallback (MLF_CI_BACKEND / MLF_BACKEND) works without CLI flags.
+        env_ci = dict(self.env, MLF_CI_BACKEND='mlf-ncg')
+        self.assertEqual(cache.compute_key(self.repo, self.toolset, env=env_ci)['key'], ncg['key'])
+        env_fallback = dict(self.env, MLF_BACKEND='mlf-ncg')
+        self.assertEqual(cache.compute_key(self.repo, self.toolset, env=env_fallback)['key'], ncg['key'])
+        proc = subprocess.run(
+            [sys.executable, '-B', cache.__file__, 'key', '--root', str(self.repo), '--toolset', str(self.toolset)],
+            env=env_ci, text=True, capture_output=True, check=True,
+        )
+        self.assertEqual(json.loads(proc.stdout)['key'], ncg['key'])
+
+        # Explicit --backend llvm overrides env, and llvm rejects --target / --codegen-id.
+        proc_llvm = subprocess.run(
+            [sys.executable, '-B', cache.__file__, 'key', '--root', str(self.repo), '--toolset', str(self.toolset), '--backend', 'llvm'],
+            env=env_ci, text=True, capture_output=True, check=True,
+        )
+        self.assertEqual(json.loads(proc_llvm.stdout)['key'], llvm['key'])
+        with self.assertRaisesRegex(ValueError, 'does not accept target'):
+            cache.compute_key(self.repo, self.toolset, env=self.env, backend='llvm', target='linux-arm64')
+        with self.assertRaisesRegex(ValueError, 'conflicting MLF_CI_BACKEND'):
+            cache.compute_key(self.repo, self.toolset, env=dict(self.env, MLF_CI_BACKEND='llvm', MLF_BACKEND='mlf-ncg'))
 
     def test_real_repository_driver_closure_resolves(self):
         repo_root = Path(__file__).resolve().parents[2]

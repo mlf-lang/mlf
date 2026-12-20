@@ -2,7 +2,33 @@
 # Execute the same checked Async.Process target through the candidate's real
 # interpreter and the current LLVM runtime. A seed/stage-1 stub is not a pass.
 set -euo pipefail
-test "$#" -eq 2 || { printf '%s\n' 'Usage: test-async-process.sh COMPILER OUTPUT-DIRECTORY' >&2; exit 2; }
+backend_set=false
+backend=${MLF_BACKEND:-llvm}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend=*)
+      if $backend_set; then printf '%s\n' 'Duplicate --backend.' >&2; exit 2; fi
+      backend=${1#--backend=}
+      backend_set=true
+      shift
+      ;;
+    --backend)
+      if $backend_set || [ "$#" -lt 2 ]; then printf '%s\n' 'Invalid --backend option.' >&2; exit 2; fi
+      backend=$2
+      backend_set=true
+      shift 2
+      ;;
+    *) break ;;
+  esac
+done
+case "$backend" in
+  llvm|mlf-ncg) ;;
+  *) printf 'Unsupported backend: %s\n' "$backend" >&2; exit 2 ;;
+esac
+if $backend_set || [ -n "${MLF_BACKEND+x}" ]; then
+  export MLF_BACKEND="$backend"
+fi
+test "$#" -eq 2 || { printf '%s\n' 'Usage: test-async-process.sh [--backend=llvm|mlf-ncg] COMPILER OUTPUT-DIRECTORY' >&2; exit 2; }
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 . "$root/tools/testing/native-events.sh"
 . "$root/tools/testing/compiler-diagnostics.sh"
@@ -47,7 +73,7 @@ run() {
   shift
   case $label in
     compile|panic.compile) limit=$source_compile_seconds ;;
-    interpreter|llvm|panic.interpreter|panic.llvm|panic.*.reaped)
+    interpreter|llvm|mlf-ncg|panic.interpreter|panic.llvm|panic.mlf-ncg|panic.*.reaped)
       if [ "$limit" -gt 60 ]; then limit=60; fi ;;
   esac
   command_labels+=("$label")
@@ -109,9 +135,14 @@ case "$wanted" in ''|async-process/parity/*|async-process/panic-cleanup/*)
   success fixture "$clang" -O2 -std=c11 -Wall -Wextra -Werror "$fixtures/fixture.c" -o "$work/fixture"
   ;;
 esac
-emit_llvm=false
-case "$wanted" in ''|async-process/parity/llvm/*|async-process/panic-cleanup/llvm)
-emit_llvm=true
+emit_native=false
+target_triple=
+case "$wanted" in ''|async-process/parity/"$backend"/*|async-process/panic-cleanup/"$backend")
+emit_native=true
+if [ "$backend" = mlf-ncg ]; then
+  target_triple=$("$clang" -dumpmachine)
+  test -n "$target_triple" || fail 'clang -dumpmachine returned empty triple'
+fi
 read -r -a cflags <<< "$(pkg-config --cflags gmp)"
 read -r -a libs <<< "$(pkg-config --libs gmp)"
 libs+=(-lm -lpthread)
@@ -120,7 +151,7 @@ success runtime "$clang" -O2 -std=c11 -Wall -Wextra -Werror "${cflags[@]}" -c "$
   ;;
 esac
 parity_cases=0 panic_cleanup_cases=0
-ran_interpreter=false ran_llvm=false
+ran_interpreter=false ran_native=false
 case "$wanted" in ''|async-process/parity/*)
 oracle_file="$fixtures/suite.stdout"
 if [ -n "$wanted" ]; then
@@ -131,28 +162,35 @@ fi
 mlf_source_success compile "$compiler" "${include_args[@]}" "$fixtures/Main.emlf"
 success check "$compiler" --check "$work/compile.stdout"
 cmp "$fixtures/io-unit.type" "$work/check.stdout" || fail 'checked target does not have type IO Unit'
-if "$emit_llvm"; then
-  success emit "$compiler" --xmlf-to-llvm-io-gc "$work/compile.stdout"
-  python3 -B "$root/tools/release/check_async_abi.py" "$work/emit.stdout" >/dev/null || fail 'native target lacks the current async primitive capability guard'
-  success link "$clang" -O2 -Wno-override-module -x ir "$work/emit.stdout" -x none "$work/runtime.o" "${libs[@]}" -o "$work/suite.native"
+if "$emit_native"; then
+  if [ "$backend" = mlf-ncg ]; then
+    success emit "$compiler" --xmlf-to-object-io --object "$work/emit.o" --target "$target_triple" "$work/compile.stdout"
+    test -s "$work/emit.o" || fail 'native object missing'
+    nm -u "$work/emit.o" | grep -Eq '(^|[[:space:]])_?mlf_require_runtime_v10_abi([[:space:]]|$)' || fail 'native target lacks the current async primitive capability guard'
+    success link "$clang" -O2 "$work/emit.o" "$work/runtime.o" "${libs[@]}" -o "$work/suite.native"
+  else
+    success emit "$compiler" --xmlf-to-llvm-io-gc "$work/compile.stdout"
+    python3 -B "$root/tools/release/check_async_abi.py" "$work/emit.stdout" >/dev/null || fail 'native target lacks the current async primitive capability guard'
+    success link "$clang" -O2 -Wno-override-module -x ir "$work/emit.stdout" -x none "$work/runtime.o" "${libs[@]}" -o "$work/suite.native"
+  fi
 fi
 export MLF_ASYNC_FIXTURE="$work/fixture"
-for backend in interpreter llvm; do
-  prefix="async-process/parity/$backend"
+for run_backend in interpreter "$backend"; do
+  prefix="async-process/parity/$run_backend"
   case "$wanted" in ''|"$prefix/"*) ;; *) continue ;; esac
-  mkdir -- "$work/$backend"
+  mkdir -- "$work/$run_backend"
   status=0
-  export MLF_ASYNC_WORK="$work/$backend"
-  if [ "$backend" = interpreter ]; then
-    run "$backend" "$compiler" --run-xmlf "$work/compile.stdout" || status=$?
+  export MLF_ASYNC_WORK="$work/$run_backend"
+  if [ "$run_backend" = interpreter ]; then
+    run "$run_backend" "$compiler" --run-xmlf "$work/compile.stdout" || status=$?
   else
-    run "$backend" "$work/suite.native" || status=$?
+    run "$run_backend" "$work/suite.native" || status=$?
   fi
-  mlf_report_labeled_output "$prefix" "$oracle_file" "$work/$backend.stdout" "$status" || fail "$backend differs from the literal oracle"
-  test "$status" -eq 0 && test ! -s "$work/$backend.stderr" || fail "$backend failed"
-  if [ "$backend" = interpreter ]; then ran_interpreter=true; else ran_llvm=true; fi
+  mlf_report_labeled_output "$prefix" "$oracle_file" "$work/$run_backend.stdout" "$status" || fail "$run_backend differs from the literal oracle"
+  test "$status" -eq 0 && test ! -s "$work/$run_backend.stderr" || fail "$run_backend failed"
+  if [ "$run_backend" = interpreter ]; then ran_interpreter=true; else ran_native=true; fi
   if [ -z "$wanted" ]; then
-    printf 'PASS %s: 13 Async.Process contracts\n' "$backend"
+    printf 'PASS %s: 13 Async.Process contracts\n' "$run_backend"
   fi
 done
 if [ -z "$wanted" ]; then
@@ -170,29 +208,35 @@ export MLF_ASYNC_FIXTURE="$work/fixture"
 mlf_source_success panic.compile "$compiler" "${include_args[@]}" "$fixtures/Panic.emlf"
 success panic.check "$compiler" --check "$work/panic.compile.stdout"
 cmp "$fixtures/io-unit.type" "$work/panic.check.stdout" || fail 'panic target does not have type IO Unit'
-if "$emit_llvm"; then
-  success panic.emit "$compiler" --xmlf-to-llvm-io-gc "$work/panic.compile.stdout"
-  success panic.link "$clang" -O2 -Wno-override-module -x ir "$work/panic.emit.stdout" -x none "$work/runtime.o" "${libs[@]}" -o "$work/panic.native"
-fi
-for backend in interpreter llvm; do
-  mlf_case_selected "async-process/panic-cleanup/$backend" || continue
-  mlf_case_start "async-process/panic-cleanup/$backend"
-  mkdir -- "$work/$backend-panic"
-  export MLF_ASYNC_WORK="$work/$backend-panic"
-  status=0
-  if [ "$backend" = interpreter ]; then
-    run "panic.$backend" "$compiler" --run-xmlf "$work/panic.compile.stdout" || status=$?
+if "$emit_native"; then
+  if [ "$backend" = mlf-ncg ]; then
+    success panic.emit "$compiler" --xmlf-to-object-io --object "$work/panic.emit.o" --target "$target_triple" "$work/panic.compile.stdout"
+    test -s "$work/panic.emit.o" || fail 'panic object missing'
+    success panic.link "$clang" -O2 "$work/panic.emit.o" "$work/runtime.o" "${libs[@]}" -o "$work/panic.native"
   else
-    run "panic.$backend" "$work/panic.native" || status=$?
+    success panic.emit "$compiler" --xmlf-to-llvm-io-gc "$work/panic.compile.stdout"
+    success panic.link "$clang" -O2 -Wno-override-module -x ir "$work/panic.emit.stdout" -x none "$work/runtime.o" "${libs[@]}" -o "$work/panic.native"
   fi
-  test "$status" -eq 1 || fail "panic.$backend returned $status instead of error status 1"
-  test ! -s "$work/panic.$backend.stdout" || fail "panic.$backend produced output before failure"
-  grep -F 'async-scope-panic' "$work/panic.$backend.stderr" >/dev/null || fail "panic.$backend failed for an unrelated reason"
-  success "panic.$backend.reaped" "$work/fixture" assert-gone "$MLF_ASYNC_WORK/panic.pid"
+fi
+for run_backend in interpreter "$backend"; do
+  mlf_case_selected "async-process/panic-cleanup/$run_backend" || continue
+  mlf_case_start "async-process/panic-cleanup/$run_backend"
+  mkdir -- "$work/$run_backend-panic"
+  export MLF_ASYNC_WORK="$work/$run_backend-panic"
+  status=0
+  if [ "$run_backend" = interpreter ]; then
+    run "panic.$run_backend" "$compiler" --run-xmlf "$work/panic.compile.stdout" || status=$?
+  else
+    run "panic.$run_backend" "$work/panic.native" || status=$?
+  fi
+  test "$status" -eq 1 || fail "panic.$run_backend returned $status instead of error status 1"
+  test ! -s "$work/panic.$run_backend.stdout" || fail "panic.$run_backend produced output before failure"
+  grep -F 'async-scope-panic' "$work/panic.$run_backend.stderr" >/dev/null || fail "panic.$run_backend failed for an unrelated reason"
+  success "panic.$run_backend.reaped" "$work/fixture" assert-gone "$MLF_ASYNC_WORK/panic.pid"
   mlf_case_result pass "$status"
-  if [ "$backend" = interpreter ]; then ran_interpreter=true; else ran_llvm=true; fi
+  if [ "$run_backend" = interpreter ]; then ran_interpreter=true; else ran_native=true; fi
   panic_cleanup_cases=1
-  printf 'PASS %s panic cancel-and-join\n' "$backend"
+  printf 'PASS %s panic cancel-and-join\n' "$run_backend"
 done
   ;;
 esac
@@ -212,15 +256,15 @@ for kind in handle scope; do
   if [ -f "$work/opaque-$kind.status" ]; then rejections=$((rejections + 1)); fi
 done
 jq "${source_hashes[@]}" '$ARGS.named' > "$work/source-inputs.json"
-jq -n --slurpfile inputs "$work/source-inputs.json" --arg exact "${MLF_TEST_EXACT:-}" --arg compiler_sha256 "$compiler_hash" --arg clang_sha256 "$(sha256 "$clang")" \
+jq -n --slurpfile inputs "$work/source-inputs.json" --arg exact "${MLF_TEST_EXACT:-}" --arg backend "$backend" --arg compiler_sha256 "$compiler_hash" --arg clang_sha256 "$(sha256 "$clang")" \
   --arg target_sha256 "$(hash_if_present "$work/compile.stdout")" --arg runtime_object_sha256 "$(hash_if_present "$work/runtime.o")" \
   --arg native_sha256 "$(hash_if_present "$work/suite.native")" --arg work "$work" \
   --argjson parity "$parity_cases" --argjson panic_cleanup "$panic_cleanup_cases" --argjson rejections "$rejections" \
-  --argjson interpreter "$ran_interpreter" --argjson llvm "$ran_llvm" \
+  --argjson interpreter "$ran_interpreter" --argjson native "$ran_native" \
   --argjson seconds "$((SECONDS - started))" --argjson timeout_seconds "$timeout_seconds" \
   --slurpfile observations "$work/observations.json" \
   '{complete:($exact == ""),cases:$parity,panic_cleanup_cases:$panic_cleanup,source_rejections:$rejections,
-    backends:[if $interpreter then "interpreter" else empty end, if $llvm then "llvm" else empty end],
+    backends:[if $interpreter then "interpreter" else empty end, if $native then $backend else empty end],
     source_inputs:$inputs[0],compiler_sha256:$compiler_sha256,clang_sha256:$clang_sha256,target_sha256:$target_sha256,
     runtime_object_sha256:$runtime_object_sha256,native_sha256:$native_sha256,
     work:$work,seconds:$seconds,timeout_seconds:$timeout_seconds,

@@ -8,9 +8,12 @@ import argparse
 import contextlib
 import importlib.util
 import json
+import shutil
 import struct
+import subprocess
 from pathlib import Path
 import tempfile
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('native_install', HERE / 'native_install.py')
@@ -147,6 +150,202 @@ def main():
                 ('truncated load commands', struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 1, 1, 8, 0, 0))]:
             obj.write_bytes(payload)
             rejects(name, lambda: N.check_object(obj))
+
+        # All three direct targets (darwin-arm64, linux-arm64, linux-x86_64),
+        # unified header validation, cross-target guards, and --target forwarding.
+        require(N.OBJECT_FORMATS['darwin-arm64'] == N.OBJECT_FORMAT, 'default OBJECT_FORMAT alias mismatch')
+        require(N.OBJECT_FORMATS['linux-arm64']['layout'] == 'elf-64-le-et-rel-v1', 'wrong Linux arm64 layout')
+        require(N.OBJECT_FORMATS['linux-x86_64'] == {
+            'backend': 'mlf-ncg',
+            'codegen_id': 'mlf-ncg-linux-x86_64-v1',
+            'target': 'linux-x86_64',
+            'cpu': 'x86-64-v2',
+            'layout': 'elf-64-le-et-rel-v1',
+        }, 'wrong Linux x86_64 format metadata')
+        for system, machine, expected in (
+                ('Darwin', 'arm64', 'darwin-arm64'),
+                ('Linux', 'aarch64', 'linux-arm64'),
+                ('Linux', 'x86_64', 'linux-x86_64'),
+                ('Linux', 'amd64', 'linux-x86_64')):
+            with mock.patch.object(N.platform, 'system', return_value=system), \
+                 mock.patch.object(N.platform, 'machine', return_value=machine):
+                require(N.direct_target_for_host() == expected, f'wrong host target for {system}/{machine}')
+        with mock.patch.object(N.platform, 'system', return_value='Linux'), \
+             mock.patch.object(N.platform, 'machine', return_value='riscv64'):
+            rejects('unsupported host target', N.direct_target_for_host)
+        for triple in ('arm64-apple-darwin25.0.0', 'arm64-apple-macosx14.0', 'aarch64-apple-macos'):
+            require(N.direct_target_for_triple(triple) == 'darwin-arm64', f'Darwin triple parse failed: {triple}')
+        for triple in (
+                'aarch64-unknown-linux-gnu', 'aarch64-linux-gnu',
+                'aarch64-unknown-linux-musl', 'aarch64-linux-musl',
+                'arm64-unknown-linux-gnu', 'arm64-linux-gnu',
+                'arm64-unknown-linux-musl', 'arm64-linux-musl'):
+            require(N.direct_target_for_triple(triple) == 'linux-arm64', f'Linux arm64 triple parse failed: {triple}')
+        for triple in (
+                'x86_64-unknown-linux-gnu', 'x86_64-pc-linux-gnu', 'x86_64-linux-gnu',
+                'x86_64-unknown-linux-musl', 'x86_64-pc-linux-musl', 'x86_64-linux-musl',
+                'amd64-unknown-linux-gnu', 'amd64-pc-linux-gnu', 'amd64-linux-gnu',
+                'amd64-unknown-linux-musl', 'amd64-pc-linux-musl', 'amd64-linux-musl'):
+            require(N.direct_target_for_triple(triple) == 'linux-x86_64', f'Linux x86_64 triple parse failed: {triple}')
+        for bad in ('aarch64-pc-linux-gnu', 'x86_64-apple-darwin', 'x86_64-redhat-linux-gnu',
+                    'x86_64-pc-windows-msvc', 'riscv64-unknown-linux-gnu', 'x86_64-unknown-linux-gnu-extra'):
+            rejects('unsupported target triple ' + bad, lambda b=bad: N.direct_target_for_triple(b))
+
+        def make_macho():
+            return struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 1, 1, 8, 0, 0) + struct.pack('<II', 0, 8)
+
+        def make_elf(e_type=1, e_machine=183, e_phnum=0, e_shoff=128, e_shnum=4, e_shstrndx=3,
+                     ident=b'\x7fELF\x02\x01\x01' + bytes(9), shstr_offset=96,
+                     shstr_bytes=b'\x00.text\x00.symtab\x00.shstrtab\x00', shstr_size=None,
+                     text_type=1, text_offset=64, sym_type=2, extra=None):
+            strtab_size = len(shstr_bytes) if shstr_size is None else shstr_size
+            tail = struct.pack('<HHIQQQIHHHHHH', e_type, e_machine, 1, 0, 0, e_shoff, 0, 64, 0, e_phnum, 64, e_shnum, e_shstrndx)
+            if extra is not None:
+                return ident + tail + extra
+            body = b'\x00' * 4 + bytes(4) + bytes(24) + shstr_bytes + bytes(max(0, 32 - len(shstr_bytes)))
+            sh0 = bytes(64)
+            sh_text = struct.pack('<IIQQQQIIQQ', 1, text_type, 6, 0, text_offset, 4, 0, 0, 4, 0)
+            sh_sym = struct.pack('<IIQQQQIIQQ', 7, sym_type, 0, 0, 72, 24, 3, 1, 8, 24)
+            sh_str = struct.pack('<IIQQQQIIQQ', 15, 3, 0, 0, shstr_offset, strtab_size, 0, 0, 1, 0)
+            return ident + tail + body + sh0 + sh_text + sh_sym + sh_str
+
+        hollow_193 = (
+            struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01' + bytes(9),
+                        1, 183, 1, 0, 0, 64, 0, 64, 0, 0, 64, 2, 1)
+            + bytes(64)
+            + struct.pack('<IIQQQQIIQQ', 0, 3, 0, 0, 192, 1, 0, 0, 0, 0)
+            + b'\x00'
+        )
+        obj.write_bytes(make_elf(e_machine=183))
+        N.check_object(obj, target='linux-arm64')
+        rejects('swapped arm64 ELF rejected for linux-x86_64', lambda: N.check_object(obj, target='linux-x86_64'))
+        obj.write_bytes(make_elf(e_machine=62))
+        N.check_object(obj, target='linux-x86_64')
+        rejects('swapped x86_64 ELF rejected for linux-arm64', lambda: N.check_object(obj, target='linux-arm64'))
+        obj.write_bytes(make_macho())
+        N.check_object(obj, target='darwin-arm64')
+        rejects('Mach-O rejected for linux-arm64', lambda: N.check_object(obj, target='linux-arm64'))
+        rejects('Mach-O rejected for linux-x86_64', lambda: N.check_object(obj, target='linux-x86_64'))
+        for name, payload in [
+                ('truncated ELF header', b'\x7fELF\x02\x01\x01' + bytes(16)),
+                ('hollow 193B ELF shell', hollow_193),
+                ('wrong ELF class', make_elf(ident=b'\x7fELF\x01\x01\x01' + bytes(9))),
+                ('wrong ELF endianness', make_elf(ident=b'\x7fELF\x02\x02\x01' + bytes(9))),
+                ('ELF executable instead of ET_REL', make_elf(e_type=2)),
+                ('wrong ELF machine for linux-arm64', make_elf(e_machine=62)),
+                ('ELF with program headers', make_elf(e_phnum=1)),
+                ('hollow ELF single null section', make_elf(e_shnum=1, e_shstrndx=0, extra=bytes(64))),
+                ('ELF invalid shstrndx', make_elf(e_shstrndx=4)),
+                ('ELF out-of-bounds shstrtab', make_elf(shstr_size=400)),
+                ('ELF overlapping shstrtab', make_elf(shstr_offset=128, shstr_size=1)),
+                ('ELF overlapping text section', make_elf(text_offset=128)),
+                ('ELF missing payload section', make_elf(text_type=0)),
+                ('ELF missing symtab', make_elf(sym_type=0)),
+                ('ELF low shstrtab offset', make_elf(shstr_offset=63)),
+                ('ELF truncated section headers', make_elf(extra=bytes(16)))]:
+            obj.write_bytes(payload)
+            rejects(name, lambda: N.check_object(obj, target='linux-arm64'))
+        rejects('unsupported check_object target', lambda: N.check_object(obj, target='windows-x86_64'))
+
+        clang = shutil.which('clang')
+        if clang:
+            probe_c = root / 'probe.c'
+            probe_c.write_text('int mlf_probe(void) { return 0; }\n')
+            emitted = 0
+            for target, triple in (
+                    ('darwin-arm64', 'arm64-apple-macos'),
+                    ('linux-arm64', 'aarch64-unknown-linux-gnu'),
+                    ('linux-x86_64', 'x86_64-unknown-linux-gnu')):
+                real_obj = root / f'real-{target}.o'
+                res = subprocess.run([clang, '--target=' + triple, '-c', str(probe_c), '-o', str(real_obj)],
+                                     capture_output=True)
+                if res.returncode != 0:
+                    continue
+                emitted += 1
+                N.check_object(real_obj, target=target)
+                for wrong in ('darwin-arm64', 'linux-arm64', 'linux-x86_64'):
+                    if wrong != target:
+                        rejects(f'real {target} .o rejected as {wrong}',
+                                lambda p=real_obj, w=wrong: N.check_object(p, target=w))
+            require(emitted >= 1, 'clang produced no object for any supported target')
+            print(f'PASS real clang object validation ({emitted} targets)')
+
+        for target, triple in (
+                ('darwin-arm64', 'arm64-apple-darwin25.0.0'),
+                ('linux-arm64', 'aarch64-unknown-linux-gnu'),
+                ('linux-x86_64', 'x86_64-pc-linux-gnu')):
+            contract = N.runtime_contract({
+                **manifest, 'target_triple': triple,
+                'backend': 'mlf-ncg', 'codegen': dict(N.OBJECT_FORMATS[target]),
+            })
+            require(contract['codegen'] == N.OBJECT_FORMATS[target], f'{target} runtime contract lost codegen')
+            for other in ('darwin-arm64', 'linux-arm64', 'linux-x86_64'):
+                if other != target:
+                    rejects(f'{other} codegen with {target} triple', lambda t=triple, o=other: N.runtime_contract({
+                        **manifest, 'target_triple': t,
+                        'backend': 'mlf-ncg', 'codegen': dict(N.OBJECT_FORMATS[o]),
+                    }))
+
+        # Three-target manifest_for + replay verification (including wrong-machine rejection).
+        for target, triple, payload, wrong_payload in (
+                ('darwin-arm64', 'arm64-apple-darwin25.0.0', make_macho(), make_elf(e_machine=62)),
+                ('linux-arm64', 'aarch64-unknown-linux-gnu', make_elf(e_machine=183), make_elf(e_machine=62)),
+                ('linux-x86_64', 'x86_64-pc-linux-gnu', make_elf(e_machine=62), make_elf(e_machine=183))):
+            tjob = root / f'job-{target}'
+            troot = tjob / 'sources'
+            tnative = tjob / 'native'
+            troot.mkdir(parents=True)
+            tnative.mkdir(parents=True)
+            (troot / 'shared-sources.json').write_text(json.dumps({'primitive_abi': 'mlf-primitive-108-v5'}))
+            dump_req = {'input_identity': '0' * 64, 'source_root': 'libraries'}
+            (tjob / 'request.json').write_text(json.dumps(dump_req))
+            tmeta = {
+                **direct,
+                'identity': '0' * 64,
+                'codegen': dict(N.OBJECT_FORMATS[target]),
+            }
+            (tnative / 'metadata.json').write_text(json.dumps(tmeta))
+            layout = 'e-m:e-p:64:64'
+            (tnative / 'target.txt').write_text(f'target datalayout = "{layout}"\ntarget triple = "{triple}"\n')
+            (tnative / 'runtime.o').write_bytes(payload)
+            (tnative / 'library-0.o').write_bytes(payload)
+            (tnative / 'library-2.o').write_bytes(payload)
+            treq = {
+                'backend': 'mlf-ncg',
+                'target_triple': triple,
+                'data_layout': layout,
+                'clang': {'path': '/fixture/clang', 'sha256': '1' * 64},
+                'link_args': ['-lm'],
+            }
+            tmanifest = N.manifest_for(troot, tnative, treq)
+            tcontract = N.runtime_contract(tmanifest)
+            require(tcontract['codegen'] == N.OBJECT_FORMATS[target], f'{target} manifest replay codegen mismatch')
+            tcontract_path = tnative / 'runtime-contract.json'
+            tcontract_path.write_text(json.dumps(tcontract))
+            reg = N.registry(tmanifest, tcontract_path)
+            require(f'targetTriple = "{triple}"'.encode() in reg, f'{target} registry lost triple')
+            (tnative / 'library-0.o').write_bytes(wrong_payload)
+            rejects(f'{target} manifest replay rejects wrong-arch object', lambda tr=troot, tn=tnative, rq=treq: N.manifest_for(tr, tn, rq))
+            (tnative / 'library-0.o').write_bytes(payload)
+            (tnative / 'runtime.o').write_bytes(wrong_payload)
+            rejects(f'{target} manifest replay rejects wrong-arch runtime.o', lambda tr=troot, tn=tnative, rq=treq: N.manifest_for(tr, tn, rq))
+
+        job = root / 'job'
+        generation = {'commands': [
+            {'label': 'host', 'argv': ['clang', '-c', 'h.c', '-o', str(job / 'build/host.o')]},
+            {'label': 'supervisor', 'argv': ['clang', '-c', 's.c', '-o', str(job / 'build/supervisor.o')]},
+            {'label': 'build-generate-prepared-libraries', 'argv': [
+                'ghc', str(root / 'tools/experimental/prepared-libraries/Generate.hs'),
+                str(job / 'build/host.o'), str(job / 'build/supervisor.o'),
+                '-odir', str(job / 'build/obj'), '-hidir', str(job / 'build/hi'),
+                '-o', str(job / 'build/generate'),
+            ]},
+        ]}
+        for triple in ('arm64-apple-darwin25.0.0', 'aarch64-unknown-linux-gnu', 'x86_64-pc-linux-gnu'):
+            cmds = N.commands(root, job, {'backend': 'mlf-ncg', 'target_triple': triple}, generation, False)
+            require(cmds['generate'][-2:] == ['--target', triple], f'commands() omitted --target for {triple}')
+        llvm_cmds = N.commands(root, job, {'target_triple': 'aarch64-unknown-linux-gnu'}, generation, False)
+        require('--target' not in llvm_cmds['generate'], 'LLVM commands() unexpectedly passed --target')
         print('PASS direct provider command, inventory and ABI isolation')
     if args.disposable_idle_sources is None:
         return

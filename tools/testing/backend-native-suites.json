@@ -43,6 +43,9 @@
       "tuple-list-native/interpreter",
       "tuple-list-native/llvm"
     ],
+    "backend_id_replacements": {
+      "mlf-ncg": [["/llvm", "/mlf-ncg"]]
+    },
     "exact": true
   },
   "native-build-tools": {
@@ -235,6 +238,9 @@
       "async-completion/target-rejection/wrong-type-arguments/run-xmlf",
       "async-completion/target-rejection/wrong-type-arguments/xmlf-to-llvm"
     ],
+    "backend_id_replacements": {
+      "mlf-ncg": [["/xmlf-to-llvm", "/xmlf-to-object"]]
+    },
     "exact": true
   },
   "async-completion-full": {
@@ -284,6 +290,9 @@
       "async-completion/native/completion_cell_tests",
       "async-completion/native/async_completion_primitives"
     ],
+    "backend_id_replacements": {
+      "mlf-ncg": [["/xmlf-to-llvm", "/xmlf-to-object"]]
+    },
     "exact": true
   },
   "async-gate": {
@@ -351,6 +360,9 @@
       "async-process/panic-cleanup/interpreter",
       "async-process/panic-cleanup/llvm"
     ],
+    "backend_id_replacements": {
+      "mlf-ncg": [["/llvm/", "/mlf-ncg/"], ["/panic-cleanup/llvm", "/panic-cleanup/mlf-ncg"]]
+    },
     "exact": true
   },
   "async-task": {
@@ -429,6 +441,9 @@
       "async-task/parity/guards/interpreter/guards-task-selection",
       "async-task/parity/guards/llvm/guards-task-selection"
     ],
+    "backend_id_replacements": {
+      "mlf-ncg": [["/llvm/", "/mlf-ncg/"]]
+    },
     "exact": true
   },
   "async-package": {

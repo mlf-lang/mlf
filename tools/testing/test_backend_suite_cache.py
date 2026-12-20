@@ -354,6 +354,156 @@ class BackendSuiteCacheTests(unittest.TestCase):
             self.assertFalse(self.cache.exists())
         self.assertEqual(self.cli('restore',warm,saved['sha256'],self.cache,env=current)['imported'],34)
 
+    def test_mlf_ncg_suite_closure_isolation_and_env_fallback(self):
+        json_bytes = lambda value: json.dumps(value).encode()
+        self.env['RUNNER_TEMP'] = str(self.root)
+        self.env['RUNNER_OS'] = 'Linux'
+        self.env['RUNNER_ARCH'] = 'ARM64'
+        codegen = {
+            'backend': 'mlf-ncg',
+            'codegen_id': 'mlf-ncg-linux-arm64-v1',
+            'target': 'linux-arm64',
+            'cpu': 'generic',
+            'layout': 'aarch64-linux-v1',
+        }
+        target = {'machine': 'linux-arm64-fixture'}
+        self.build['toolchain']['backend'] = 'mlf-ncg'
+        self.build['toolchain']['native-crate-target'] = target
+        decisions, native_keys, choices, selected = [], [], [], []
+
+        def write_entry(label, kind, inputs, contents, key=None):
+            key = key or checksum(label.encode())
+            directory = self.cache / key
+            directory.mkdir(exist_ok=True)
+            files = {}
+            for name, data in contents.items():
+                (directory / name).write_bytes(data)
+                files[name] = checksum(data)
+            raw = json_bytes(dict(key=key, inputs=inputs, files=files))
+            (directory / 'artifact.json').write_bytes(raw)
+            decisions.append(dict(key=key, kind=kind, cached=False))
+            return key, files
+
+        # Clear default llvm entries so only mlf-ncg entries live in cache.
+        shutil.rmtree(self.cache)
+        self.cache.mkdir(parents=True)
+        for i in range(2):
+            name = f'ncg-crate-{i}/library'
+            checked, cf = write_entry('ncg-check-' + name, 'crate ' + name, {'crate': name}, {'unit.mlfco': name.encode()})
+            check_pin = dict(path=str(self.cache / checked / 'unit.mlfco'), sha256=cf['unit.mlfco'])
+            inputs = dict(crate_id=name, target=target, codegen=codegen,
+                          checked_closure={check_pin['path']: check_pin['sha256']})
+            identity = checksum(('ncg-' + name).encode())
+            obj = ('ncg-object-' + name).encode()
+            contract = json_bytes(dict(identity=identity, crate_id=name))
+            detail = dict(format='MLF-NATIVE-ARTIFACT-1', status='eligible', identity=identity, crate_id=name,
+                          inputs=inputs, sha256=checksum(obj), contract_sha256=checksum(contract), codegen=codegen)
+            key, nf = write_entry('ncg-native-' + name, 'native crate library', inputs,
+                                  {'unit.o': obj, 'contract.json': contract, 'native.json': json_bytes(detail)})
+            native_keys.append(key)
+            obj_pin = dict(path=str(self.cache / key / 'unit.o'), sha256=nf['unit.o'])
+            contract_pin = dict(path=str(self.cache / key / 'contract.json'), sha256=nf['contract.json'])
+            pin = dict(crate_id=name, identity=identity, object=obj_pin, contract=contract_pin, checked=check_pin, interfaces=[])
+            choices.append(dict(status='eligible', crate_id=name, identity=identity, path=obj_pin['path'],
+                                sha256=obj_pin['sha256'], contract_sha256=nf['contract.json'], pinned=pin))
+            if i == 0:
+                selected.append(dict(dependency=name, identity=identity, path=obj_pin['path'],
+                                     sha256=obj_pin['sha256'], contract_sha256=nf['contract.json']))
+        target_bytes = json_bytes(target)
+        plan = json_bytes(dict(format='MLF-PINNED-NATIVE-DEPENDENCIES-1',
+                               dependencies=[r['pinned'] for r in choices], target_sha256=checksum(target_bytes)))
+        inventory = json_bytes(dict(objects=selected, dependency_modes=[
+            dict(dependency=r['crate_id'], mode='native' if i == 0 else 'unused') for i, r in enumerate(choices)]))
+        checked_files = {'unit.mlfco': b'ncg root checked object', 'unit.mlfci': b'ncg root interface'}
+        root, hashes = write_entry('ncg-checked-root', 'crate target', {'native-plan': choices, 'codegen': codegen},
+                                   {**checked_files, 'native-plan.json': plan})
+        basis = {'crate-path': str(self.cache / root), 'metadata': hashes['unit.mlfci'], 'object': hashes['unit.mlfco']}
+        prog_obj = b'ncg-program-object'
+        query = json_bytes({'backend': 'mlf-ncg', 'object_sha256': checksum(prog_obj), 'codegen': codegen})
+        emitted_files = {'program.o': prog_obj, 'native-dependencies.json': inventory}
+        write_entry('ncg-emission', 'MLF object emission',
+                    {**basis, 'dependency-artifacts': choices, 'codegen': codegen, 'object-target': target},
+                    {**emitted_files, 'native-plan.json': plan, 'native-target.json': target_bytes, 'codegen-query.json': query})
+        pub, = self.build['pending-publications']
+        binary = (self.report.parent / 'bin/backends').read_bytes()
+        _, pub['files'] = write_entry('ncg-publication', 'executable mlf-tests:backends',
+                                      {**basis, 'native-dependencies': checksum(inventory), 'codegen': codegen,
+                                       'object-target': target, 'program-object': checksum(prog_obj)},
+                                      {**checked_files, **emitted_files, 'program': binary}, key=pub['key'])
+        self.build['builds'] = decisions
+        self.build['codegen'] = [{'backend': 'mlf-ncg', 'codegen': codegen}]
+        self.report.write_text(json.dumps(self.build))
+
+        env_ncg = dict(self.env, MLF_CI_BACKEND='mlf-ncg')
+        ncg_zip = self.root / 'ncg-suite.zip'
+        saved = self.cli('pack', self.report, ncg_zip, env=env_ncg)
+        with zipfile.ZipFile(ncg_zip) as z:
+            manifest = json.loads(z.read('manifest.json'))
+            self.assertEqual(manifest['format'], suite.CLOSURE_FORMAT)
+            self.assertEqual(manifest['backend'], 'mlf-ncg')
+            self.assertEqual(manifest['target'], 'linux-arm64')
+            self.assertEqual(manifest['codegen'], codegen)
+            self.assertEqual(manifest['context']['backend'], 'mlf-ncg')
+            self.assertEqual(manifest['context']['target'], 'linux-arm64')
+
+        # Cross-backend and wrong-target restores fail closed.
+        shutil.rmtree(self.cache)
+        self.cli('restore', ncg_zip, saved['sha256'], self.cache, '--backend', 'llvm',
+                 env=self.env, error='producer context differs')
+        self.cli('restore', ncg_zip, saved['sha256'], self.cache, '--backend', 'mlf-ncg',
+                 '--target', 'darwin-arm64', env=self.env, error='producer context differs')
+        self.cli('restore', ncg_zip, saved['sha256'], self.cache, '--backend', 'llvm',
+                 '--target', 'linux-arm64', env=self.env, error='does not accept target')
+        self.assertFalse(self.cache.exists())
+
+        # Env-driven restore succeeds.
+        self.assertEqual(self.cli('restore', ncg_zip, saved['sha256'], self.cache, env=env_ncg)['imported'], len(decisions))
+
+        # Main seed + supplemental second-generation pack validates backend/target/codegen/key prefix.
+        shutil.rmtree(self.cache)
+        shutil.copyfile(ncg_zip, self.root / 'suite.zip')
+        bad_authority = dict(sha='a' * 40, run_id='77', attempt='1', job_id=2, authority=3, job='backends-suite',
+                             digest=saved['sha256'], authority_digest='sha256:' + 'c' * 64,
+                             key='mlf-backends-suite-v1-fp-' + 'a' * 40 + '-77-1',
+                             backend='mlf-ncg', target='linux-arm64', codegen=codegen)
+        current = dict(env_ncg, GITHUB_SHA='b' * 40, GITHUB_RUN_ID='78')
+        with chdir(self.root), mock.patch.dict(os.environ, current):
+            self.assertEqual(suite.restore(ncg_zip, saved['sha256'], self.cache, main_authority=bad_authority)['imported'], len(decisions))
+        self.build['builds'] = [dict(r, cached=True) for r in decisions if r['key'] != native_keys[1]]
+        self.report.write_text(json.dumps(self.build))
+        self.cli('pack', self.report, self.root / 'bad-warm.zip', env=current,
+                 error='invalid mlf-ncg supplemental main source')
+        good_authority = dict(bad_authority,
+                              key='mlf-backends-suite-v1-mlf-ncg-linux-arm64-fp-' + 'a' * 40 + '-77-1')
+        shutil.rmtree(self.cache)
+        with chdir(self.root), mock.patch.dict(os.environ, current):
+            self.assertEqual(suite.restore(ncg_zip, saved['sha256'], self.cache, main_authority=good_authority)['imported'], len(decisions))
+        warm_zip = self.root / 'good-warm.zip'
+        warm = self.cli('pack', self.report, warm_zip, env=current)
+        with zipfile.ZipFile(warm_zip) as z:
+            wm = json.loads(z.read('manifest.json'))
+            self.assertEqual(wm['main_source']['backend'], 'mlf-ncg')
+            self.assertEqual(wm['main_source']['target'], 'linux-arm64')
+            self.assertEqual(wm['main_source']['codegen'], codegen)
+            self.assertEqual(set(wm['supplemental_stamps']), {native_keys[1]})
+        shutil.rmtree(self.cache)
+        self.assertEqual(self.cli('restore', warm_zip, warm['sha256'], self.cache, env=current)['imported'], len(decisions))
+
+    def test_mlf_ncg_rejects_llvm_artifacts_and_legacy_toolchain_fields(self):
+        self.build['toolchain']['ncg'] = '/external/ncg'
+        self.report.write_text(json.dumps(self.build))
+        self.cli('pack', self.report, self.root / 'bad-ncg.zip', error='unexpected legacy ncg toolchain fields')
+        del self.build['toolchain']['ncg']
+        self.build['toolchain']['backend-crates'] = {'x': 'llvm'}
+        self.report.write_text(json.dumps(self.build))
+        self.cli('pack', self.report, self.root / 'bad-bc.zip', error='unexpected legacy ncg toolchain fields')
+        del self.build['toolchain']['backend-crates']
+        self.build['toolchain']['backend'] = 'mlf-ncg'
+        self.build['toolchain']['native-crate-target'] = {'machine': 'fixture'}
+        self.report.write_text(json.dumps(self.build))
+        self.cli('pack', self.report, self.root / 'bad-ll.zip', '--backend', 'mlf-ncg',
+                 error='missing program.o in mlf-ncg suite publication')
+
     def test_publication_must_match_stamped_program_and_manager_decision(self):
         publication, = self.build['pending-publications']
         publication['files']['program'] = '0'*64

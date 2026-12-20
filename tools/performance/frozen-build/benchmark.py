@@ -534,6 +534,12 @@ def darwin_arm64() -> bool:
     return sys.platform == 'darwin' and platform.machine() == 'arm64'
 
 
+def direct_ncg_target() -> str | None:
+    if darwin_arm64():
+        return 'darwin-arm64'
+    return arm64.host_target(platform.system(), platform.machine())
+
+
 def supported_native_cpu(pin_cpu: int | None) -> bool:
     return ((sys.platform == 'linux' and _is_nonneg_int(pin_cpu))
             or (darwin_arm64() and pin_cpu is None))
@@ -1338,8 +1344,9 @@ def run_cold_build_direct_mlf(
     ncg = setup.get('ncg')
     backend = arm64.backend_name(setup.get('output_backend'), ncg)
     direct = backend == arm64.DIRECT
-    if direct and not darwin_arm64():
-        raise ContractError('mlf-ncg requires Darwin arm64')
+    target = direct_ncg_target() if direct else None
+    if direct and target is None:
+        raise ContractError('mlf-ncg requires a supported direct target')
     if ncg:
         pins[ncg['path']] = ncg['sha256']
         if sha256_file(ncg['path']) != ncg['sha256']:
@@ -1347,7 +1354,8 @@ def run_cold_build_direct_mlf(
 
     emlf_argv = [
         compiler,
-        *(['build', '--emit', 'object', '--object', str(program_o), '--steps']
+        *(['build', '--emit', 'object', '--object', str(program_o),
+           *arm64.target_args(target), '--steps']
           if direct else crate_cli.stage(protocol, 'planned')),
         str(cold_dir / 'build.plan'),
         str(cold_dir / 'crate.spec'),
@@ -1464,9 +1472,9 @@ def run_cold_build_direct_mlf(
         if any(item.suffix in ('.ll', '.bc', '.s', '.S') for item in cold_dir.rglob('*')):
             raise ContractError('in-process compilation produced an intermediate file')
         unit = dict(kind='object', backend=backend, emitted_path=str(program_o),
-                    object=arm64.object_file(program_o))
+                    object=arm64.object_file(program_o, target=target))
         arm64.validate_direct(stages, compiler, setup['clang'], [unit], libraries=0,
-                              programs=1, runtime=setup['runtime_obj'])
+                              programs=1, runtime=setup['runtime_obj'], target=target)
     total_wall = round(sum(s['wall_seconds'] for s in stages), 6)
     total_user = round(sum(s['user_seconds'] for s in stages), 6)
     total_sys = round(sum(s['system_seconds'] for s in stages), 6)
@@ -2131,9 +2139,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         args.include_native = True
     seed_backend = arm64.backend_name(args.seed_backend, args.seed_ncg)
     output_backend = arm64.backend_name(args.output_backend, args.ncg)
-    if (seed_backend != arm64.LLVM or output_backend != arm64.LLVM) and not (
-            args.full_matrix and darwin_arm64()):
-        raise ValueError('arm64 NCG selection requires a Darwin arm64 full matrix')
+    selected_backends = (seed_backend, output_backend)
+    if arm64.CPP in selected_backends and not (args.full_matrix and darwin_arm64()):
+        raise ValueError('cpp-ncg selection requires a Darwin arm64 full matrix')
+    if arm64.DIRECT in selected_backends and not (args.full_matrix and direct_ncg_target() is not None):
+        raise ValueError('mlf-ncg selection requires a supported-target full matrix')
+    seed_selected = args.seed_backend is not None or args.seed_ncg is not None
+    output_selected = args.output_backend is not None or args.ncg is not None
+    if (not args.backend_matrix
+            and any(b != arm64.LLVM for b in selected_backends)
+            and not (seed_selected and output_selected)):
+        raise ValueError('non-LLVM selection requires both seed and output backends to be explicitly selected')
     repo_root = args.repo_root.resolve(strict=True)
     head_producer = args.producer.resolve(strict=True)
     output = ensure_cold_directory(args.output, 'benchmark-output')

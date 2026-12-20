@@ -242,6 +242,24 @@ def validate_object_actions(actions, compiler, clang, targets):
         raise ValueError('Incomplete IR object coverage')
 
 
+def validate_llvm_fused_argv(key, run, compiler=None):
+    """Require an exact LLVM fused producer argv across modern and legacy validators."""
+    argv = run['stages'][0].get('argv')
+    if compiler is not None:
+        expected = PurePosixPath(run['cold_dir'])
+        if argv != [
+            compiler, 'build', '--emit', 'llvm', '--steps',
+            str(expected / 'build.plan'), str(expected / 'crate.spec'),
+            '-o', str(expected / 'unit'),
+        ]:
+            raise ValueError(f'{key} lacks the exact LLVM fused producer command')
+    elif (not isinstance(argv, list) or len(argv) < 5
+          or argv[1:5] != ['build', '--emit', 'llvm', '--steps']
+          or any(token.startswith(('--backend', '--ncg')) or token == '--object'
+                 for token in argv)):
+        raise ValueError(f'{key} lacks positive LLVM fused producer command')
+
+
 def validate_codegen(bench, key, lane, host, hosted, native, run, config):
     """Authenticate the seed and measured object code generators independently."""
     audit = bench.arm64
@@ -259,16 +277,18 @@ def validate_codegen(bench, key, lane, host, hosted, native, run, config):
     seed = native.get('seed_ncg')
     output = audit.backend_name(hosted.get('output_backend'), ncg)
     source = audit.backend_name(native.get('seed_backend'), seed)
+    target = audit.host_target(host.get('os'), host.get('machine'))
     if ('output_backend' in hosted and
             ('seed_backend' not in native or 'output_backend' not in native or 'output_backend' not in run)):
         raise ValueError(f'{key} lacks seed/output provenance')
     if any(item.get('ncg') != ncg or audit.backend_name(item.get('output_backend'), ncg) != output
            for item in (native, run)):
         raise ValueError(f'{key} mixes IR compilers')
-    if audit.DIRECT in (source, output) and (host.get('os'), host.get('machine')) != ('darwin', 'arm64'):
-        raise ValueError(f'{key} requires Darwin arm64')
+    if audit.DIRECT in (source, output) and target is None:
+        raise ValueError(f'{key} requires a supported direct target')
     for tool in (seed, ncg):
-        if tool is not None and (host.get('os') != 'darwin' or not tool.get('path')
+        if tool is not None and (host.get('os') != 'darwin' or host.get('machine', 'arm64') != 'arm64'
+                or not tool.get('path')
                 or not bench._is_sha256(tool.get('sha256'))
                 or native['input_sha256'].get(tool['path']) != tool['sha256']):
             raise ValueError(f'{key} lacks IR compiler provenance')
@@ -281,7 +301,7 @@ def validate_codegen(bench, key, lane, host, hosted, native, run, config):
                 or setup[3:] != [seed_dir, '--ghc-build-dir', hosted['path'], '--backend=mlf-ncg']):
             raise ValueError(f'{key} changed the direct bootstrap command')
         audit.validate_pack_trace(native['seed_object_actions'], native['hosted_compiler'], native['clang'],
-                                  native['runtime'], libraries=9, programs=2)
+                                  native['runtime'], libraries=9, programs=2, target=target)
         if (native['seed_object_actions']['producer']['sha256']
                 != native['input_sha256'][native['hosted_compiler']]):
             raise ValueError(f'{key} changed the hosted bootstrap compiler')
@@ -315,7 +335,7 @@ def validate_codegen(bench, key, lane, host, hosted, native, run, config):
                         'multi', '--schedule', 'split', '--link-mode', 'native']:
                 raise ValueError(f'{key} changed the direct split command or cache')
             audit.validate_pack_trace(trace, compiler, native['clang'], native['runtime'],
-                                      libraries=9, programs=1)
+                                      libraries=9, programs=1, target=target)
             objects = run['artifacts']['objects']
             if (trace['cache'] != str(PurePosixPath(run['cold_dir']) / 'cache')
                     or trace['producer']['sha256'] != run['producer_sha256']
@@ -335,19 +355,22 @@ def validate_codegen(bench, key, lane, host, hosted, native, run, config):
                 or run.get('runtime_object') != runtime
                 or run['input_sha256'].get(runtime) != hosted['runtime_object_sha256']
                 or run['stages'][0]['argv'] != [compiler, 'build', '--emit', 'object', '--object',
-                    obj['path'], '--steps', str(expected / 'build.plan'), str(expected / 'crate.spec'),
-                    '-o', str(expected / 'unit')]
+                    obj['path'], *audit.target_args(target), '--steps', str(expected / 'build.plan'),
+                    str(expected / 'crate.spec'), '-o', str(expected / 'unit')]
                 or run['stages'][-1]['argv'][-1] != run['artifacts']['emlf']['path']):
             raise ValueError(f'{key} has unpinned direct plan inputs or intermediates')
         audit.validate_direct(run['stages'], compiler, native['clang'], [unit],
-                              libraries=0, programs=1, runtime=runtime)
+                              libraries=0, programs=1, runtime=runtime, target=target)
     elif ncg:
+        if 'output_backend' in hosted:
+            validate_llvm_fused_argv(key, run, compiler)
         argv = run['stages'][1]['argv']
         if (argv != [ncg['path'], run['artifacts']['program_ll']['path'],
                      '-o', run['artifacts']['program_o']['path']]
                 or run['input_sha256'].get(ncg['path']) != ncg['sha256']):
             raise ValueError(f'{key} used a different fused IR compiler')
     elif 'output_backend' in run:
+        validate_llvm_fused_argv(key, run, compiler)
         argv = run['stages'][1]['argv']
         if argv != [native['clang'], '-O2', '-Wno-override-module', '-c',
                     run['artifacts']['program_ll']['path'], '-o', run['artifacts']['program_o']['path']]:
@@ -437,7 +460,7 @@ def validate(bench, report, config):
                 raise ValueError(f'{key} has invalid producer, route or coldness')
             validate_codegen(bench, key, lane, host, hosted, native, run, config)
             direct = run.get('output_backend') == bench.arm64.DIRECT
-            if ('output_backend' in run and host.get('os') == 'darwin'
+            if ('output_backend' in run
                     and (run['fresh_groups'] != 7031 or sum(c['fresh_groups'] for c in run['crates']) != 7031)):
                 raise ValueError(f'{key} changed the frozen fresh-group count')
             if lane.endswith('_fused'):

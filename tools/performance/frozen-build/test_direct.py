@@ -27,8 +27,24 @@ else:
     if direct:
         import struct
         assert sys.argv[4] == '--object' and Path(sys.argv[5]).name == 'program.o'
-        Path(sys.argv[5]).write_bytes(struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 1, 1, 8, 0, 0) + bytes(8))
-        sys.argv[3:6] = ['llvm']
+        if sys.argv[6] == '--target':
+            machine = {'aarch64-unknown-linux-gnu': 183,
+                       'x86_64-unknown-linux-gnu': 62}[sys.argv[7]]
+            strtab = b'\x00.text\x00.symtab\x00.shstrtab\x00'
+            ehdr = struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01' + bytes(9),
+                               1, machine, 1, 0, 0, 128, 0, 64, 0, 0, 64, 4, 3)
+            body = b'\x00\x00\x00\x00' + bytes(4) + bytes(24) + strtab + bytes(7)
+            sh0 = bytes(64)
+            sh_text = struct.pack('<IIQQQQIIQQ', 1, 1, 6, 0, 64, 4, 0, 0, 4, 0)
+            sh_sym = struct.pack('<IIQQQQIIQQ', 7, 2, 0, 0, 72, 24, 3, 1, 8, 24)
+            sh_str = struct.pack('<IIQQQQIIQQ', 15, 3, 0, 0, 96, len(strtab), 0, 0, 1, 0)
+            Path(sys.argv[5]).write_bytes(ehdr + body + sh0 + sh_text + sh_sym + sh_str)
+            sys.argv[3:8] = ['llvm']
+        else:
+            Path(sys.argv[5]).write_bytes(
+                struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 1, 1, 8, 0, 0)
+                + struct.pack('<II', 0, 8))
+            sys.argv[3:6] = ['llvm']
     assert sys.argv[1:5] == ['build', '--emit', 'llvm', '--steps']
     assert Path(sys.argv[5]).read_text().startswith('16:MLF-CRATE-PLAN-1')
     assert Path(sys.argv[6]).is_file() and sys.argv[7] == '-o'
@@ -60,7 +76,7 @@ if '-c' in sys.argv:
     assert Path('program.ll').read_text() == 'LLVM\\n'
     out.write_text('object')
 else:
-    assert Path(sys.argv[2]).read_bytes()[:4] in (b'obje', bytes.fromhex('cffaedfe'))
+    assert Path(sys.argv[2]).read_bytes()[:4] in (b'obje', bytes.fromhex('cffaedfe'), b'\x7fELF')
     assert Path(sys.argv[3]).name == 'runtime.o'
     shutil.copy(Path(__file__).with_name('seed'), out)
 '''
@@ -162,6 +178,49 @@ class DirectPlan(unittest.TestCase):
         self.setup['emlf_rts_sha256'] = benchmark.sha256_file(tool)
         with self.assertRaises(benchmark.ContractError):
             self.measure('leaked', None)
+
+    def test_linux_in_process_object_places_target_before_steps(self):
+        import struct
+        self.setup['output_backend'] = 'mlf-ncg'
+        macho = struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 1, 1, 8, 0, 0) + struct.pack('<II', 0, 8)
+        for machine, triple, wrong_bytes in [
+                ('x86_64', 'x86_64-unknown-linux-gnu', macho),
+                ('aarch64', 'aarch64-unknown-linux-gnu',
+                 struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01' + bytes(9),
+                             1, 62, 1, 0, 0, 128, 0, 64, 0, 0, 64, 4, 3)
+                 + b'\x00\x00\x00\x00' + bytes(4) + bytes(24) + b'\x00.text\x00.symtab\x00.shstrtab\x00' + bytes(7)
+                 + bytes(64)
+                 + struct.pack('<IIQQQQIIQQ', 1, 1, 6, 0, 64, 4, 0, 0, 4, 0)
+                 + struct.pack('<IIQQQQIIQQ', 7, 2, 0, 0, 72, 24, 3, 1, 8, 24)
+                 + struct.pack('<IIQQQQIIQQ', 15, 3, 0, 0, 96, 25, 0, 0, 1, 0))]:
+            with (mock.patch.object(benchmark, 'darwin_arm64', return_value=False),
+                  mock.patch.object(benchmark.platform, 'system', return_value='Linux'),
+                  mock.patch.object(benchmark.platform, 'machine', return_value=machine)):
+                for name, seed in [(f'{machine}-hosted', None), (f'{machine}-native', self.native)]:
+                    run = self.measure(name, seed)
+                    self.assertEqual(run['output_backend'], 'mlf-ncg')
+                    self.assertEqual([s['name'].split(':')[-1] for s in run['stages']],
+                                     ['source-to-object', 'native-link'])
+                    self.assertEqual(
+                        run['stages'][0]['argv'][4:9],
+                        ['--object', str(Path(run['cold_dir']) / 'program.o'), '--target', triple, '--steps'])
+                    self.assertNotIn('program_ll', run['artifacts'])
+                    self.assertEqual(run['artifacts']['program_o']['bytes'], 384)
+                tool = Path(self.setup['emlf_rts'])
+                saved = tool.read_text()
+                try:
+                    tool.write_text(saved + f"\nif sys.argv[1] == 'build':\n    Path('program.o').write_bytes({wrong_bytes!r})\n")
+                    self.setup['emlf_rts_sha256'] = benchmark.sha256_file(tool)
+                    with self.subTest(machine=machine), self.assertRaises(ValueError):
+                        self.measure(f'{machine}-wrong-obj', None)
+                finally:
+                    tool.write_text(saved)
+                    self.setup['emlf_rts_sha256'] = benchmark.sha256_file(tool)
+        with (mock.patch.object(benchmark, 'darwin_arm64', return_value=False),
+              mock.patch.object(benchmark.platform, 'system', return_value='Linux'),
+              mock.patch.object(benchmark.platform, 'machine', return_value='riscv64')):
+            with self.assertRaisesRegex(benchmark.ContractError, 'supported direct target'):
+                self.measure('unsupported-host', None)
 
     def test_pinned_hosted_substitute_and_modified_seed_are_rejected(self):
         tool = self.native['tools']['emlf']

@@ -26,7 +26,7 @@ data Input = Input String Bool | RawInput Bytes.Bytes Bool
 data RuntimeError = RuntimeError String
 data Observation = Observation (Either RuntimeError ()) ([] Event) String
 data Compilation = Compilation TC.Service J.Json J.Json ([] String)
-data Backends = Backends String IntArray Int Int Int (Maybe Compilation)
+data Backends = Backends String IntArray Int Int Int (Maybe Compilation) String String
 instance H.Eq RuntimeError where { eq (RuntimeError a) (RuntimeError b) = eqString a b }
 instance H.Show RuntimeError where { show (RuntimeError a) = a }
 instance H.Eq Event where
@@ -53,22 +53,24 @@ stderrOutput observed = S.concatStrings (S.map (\event -> case event of { WriteE
 encodedInput input = case input of { Input text _ -> Bytes.encode text; RawInput bytes _ -> bytes }
 failWrites input = case input of { Input _ fail -> fail; RawInput _ fail -> fail }
 decodeInput input bytes = case input of { Input _ _ -> Bytes.decodeText bytes; RawInput _ _ -> Bytes.latin1 bytes }
-directory (Backends d _ _ _ _ _) = d
-serial (Backends _ s _ _ _ _) = s
-budget (Backends _ _ n _ _ _) = n
-candidateBudget (Backends _ _ _ n _ _) = n
-interpreterBudget (Backends _ _ _ _ n _) = n
-compilation (Backends _ _ _ _ _ service) = case service of
+directory (Backends d _ _ _ _ _ _ _) = d
+serial (Backends _ s _ _ _ _ _ _) = s
+budget (Backends _ _ n _ _ _ _ _) = n
+candidateBudget (Backends _ _ _ n _ _ _ _) = n
+interpreterBudget (Backends _ _ _ _ n _ _ _) = n
+compilation (Backends _ _ _ _ _ service _ _) = case service of
   Just value -> value
   Nothing -> panic "backend execution has no test compilation service"
+nativeBackend (Backends _ _ _ _ _ _ backend _) = backend
+targetTriple (Backends _ _ _ _ _ _ _ triple) = triple
 compilationService (Compilation value _ _ _) = value
 compilationProducer (Compilation _ value _ _) = value
 compilationNative (Compilation _ _ value _) = value
 compilationFlags (Compilation _ _ _ value) = value
-withExecutionTimeout seconds (Backends d s _ candidate interpreter service) = Backends d s seconds candidate interpreter service
-withInterpreterTimeout seconds (Backends d s native candidate _ service) = Backends d s native candidate seconds service
+withExecutionTimeout seconds (Backends d s _ candidate interpreter service backend triple) = Backends d s seconds candidate interpreter service backend triple
+withInterpreterTimeout seconds (Backends d s native candidate _ service backend triple) = Backends d s native candidate seconds service backend triple
 inventoryContext :: Backends
-inventoryContext = Backends "" (panic "backend discovery cannot execute a fixture") 0 0 0 Nothing
+inventoryContext = Backends "" (panic "backend discovery cannot execute a fixture") 0 0 0 Nothing "llvm" ""
 
 -- These tests keep their batched IO fixtures. Only explicit assertion errors
 -- travel through this recovery channel; unexpected IO errors are rethrown.
@@ -112,14 +114,18 @@ withBackends action = do
   names <- O.entries dir
   let generated = S.filter (\name -> S.any (\prefix -> O.starts prefix name) (O.words "program- emitted- case-")) names
   removeGenerated dir generated
-  emitter <- getEnv "MLF_BOOTSTRAP_LLVM"
-  emitterPresent <- if eqString emitter "" then ioReturn False else fileExists emitter
+  selectedBackend <- O.envDefault "MLF_TEST_BACKEND" "llvm"
+  O.require (eqString selectedBackend "llvm" || eqString selectedBackend "mlf-ncg") ("invalid test backend: " ++ selectedBackend)
+  let isDirect = eqString selectedBackend "mlf-ncg"
+  llvmDriver <- getEnv "MLF_BOOTSTRAP_LLVM"
+  emitter <- if isDirect then getEnv "MLF_BOOTSTRAP_COMPILER" else ioReturn llvmDriver
+  emitterPresent <- if eqString llvmDriver "" || eqString emitter "" then ioReturn False else fileExists emitter
   emitterHash <- if emitterPresent then fileDigest emitter else ioReturn ""
   writeFile (dir ++ "/emitter.sha256") emitterHash
   -- A source-only selection does not prepare the compiler or native toolchain.
   -- Execution owns a fresh report; only successful immutable products cross
   -- suite directories through the package builder's checked artifact store.
-  service <- if emitterPresent then do
+  (,) service triple <- if emitterPresent then do
     sourceRoot <- getEnv "MLF_TEST_SOURCE_ROOT"
     compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
     cache <- getEnv "MLF_TEST_COMPILATION_CACHE"
@@ -131,14 +137,15 @@ withBackends action = do
     packedFlags <- readFile flagsFile
     let flags = S.append (O.unpack packedFlags) ((:) "-lm" [])
     native <- TC.nativeIdentity value flags
-    ioReturn (Just (Compilation value producer native flags))
-   else ioReturn Nothing
+    probed <- if isDirect then TC.hostTargetTriple value else ioReturn ""
+    ioReturn ((,) (Just (Compilation value producer native flags)) probed)
+   else ioReturn ((,) Nothing "")
   setEnv rowReport (dir ++ "/rows.jsonl")
   Journal.begin rowReport (dir ++ "/rows.jsonl") ""
   writeFile (dir ++ "/current-label") "<unlabelled>"
   writeFile (dir ++ "/current-id") "<unregistered>"
   count <- newIntArray 2 0
-  value <- catchIOError (action (Backends dir count 60 candidate candidate service))
+  value <- catchIOError (action (Backends dir count 60 candidate candidate service selectedBackend triple))
     (\error -> do { flushRows; ioError error })
   flushRows
   if emitterPresent then do
@@ -157,11 +164,11 @@ rowReport :: String
 rowReport = "MLF_TEST_BACKEND_ROWS"
 flushRows :: IO ()
 flushRows = Journal.flush rowReport
-auditBackends context = auditMatrix False context (O.words "interpreter llvm")
+auditBackends context = auditMatrix False context ((:) "interpreter" ((:) (nativeBackend context) []))
 -- Explicit family selections can consist entirely of source/type assertions.
 -- A reviewed zero-row selection still checks that no execution rows occurred.
-auditSelectedBackends context = auditMatrix True context (O.words "interpreter llvm")
-auditNativeBackends context = auditMatrix False context ((:) "llvm" [])
+auditSelectedBackends context = auditMatrix True context ((:) "interpreter" ((:) (nativeBackend context) []))
+auditNativeBackends context = auditMatrix False context ((:) (nativeBackend context) [])
 auditMatrix allowEmpty context expected = do
   count <- readIntArray (serial context) 0
   flushRows
@@ -189,10 +196,11 @@ executeSerialized context entry input source = executeSerializedWithArguments co
 -- independent references remain the oracle; no outer interpretation is needed.
 executeNativeSerialized :: Backends -> Entry -> Input -> String -> IO Observation
 executeNativeSerialized context entry input source = do
+  let backend = nativeBackend context
   (,,) index coordinate hash <- beginExecution context source
-  attempt <- runCoordinate context index coordinate hash "llvm" (native context (stem context index) hash [] entry input)
+  attempt <- runCoordinate context index coordinate hash backend (native context (stem context index) hash [] entry input)
   observed <- case attempt of { Left error -> ioError error; Right value -> ioReturn value }
-  recordExecution context index ((:) "llvm" [])
+  recordExecution context index ((:) backend [])
   ioReturn observed
 stem context index = directory context ++ "/case-" ++ showInt index
 beginExecution context source = do
@@ -216,11 +224,13 @@ executeSerializedWithArguments context arguments entry input source = do
   interpreted <- runCoordinate context index coordinate hash "interpreter"
     (observe (withExecutionTimeout (interpreterBudget context) context) (path ++ "-interpreter")
       (S.append ((:) interpreter ((:) mode ((:) (path ++ ".xmlf") ((:) "--" [])))) arguments) input)
-  emitted <- runCoordinate context index coordinate hash "llvm" (native context path hash arguments entry input)
+  let backend = nativeBackend context
+  emitted <- runCoordinate context index coordinate hash backend (native context path hash arguments entry input)
   first <- case interpreted of { Left error -> ioError error; Right value -> ioReturn value }
   second <- case emitted of { Left error -> ioError error; Right value -> ioReturn value }
-  recordExecution context index (O.words "interpreter llvm")
-  assertCase (H.eq first second) ("backend mismatch\ninterpreter: " ++ H.show first ++ "\nLLVM: " ++ H.show second)
+  recordExecution context index ((:) "interpreter" ((:) backend []))
+  let label = if eqString backend "mlf-ncg" then "mlf-ncg: " else "LLVM: "
+  assertCase (H.eq first second) ("backend mismatch\ninterpreter: " ++ H.show first ++ "\n" ++ label ++ H.show second)
   ioReturn first
 -- Preserve the v1 matrix receipt above. A separate per-backend artifact
 -- survives a failed assertion, a no-result peer, or an interrupted matrix.
@@ -255,28 +265,47 @@ runCoordinate context index coordinate hash backend action = do
     ioReturn (Left error))
 native :: Backends -> String -> String -> [] String -> Entry -> Input -> IO Observation
 native context stem sourceHash arguments entry input = do
-  let mode = (case entry of { IOEntry -> "--xmlf-to-llvm-io"; ProgramEntry -> "--xmlf-to-llvm" })
   actual <- fileDigest (stem ++ ".xmlf")
   assertCase (eqString actual sourceHash) "backend serialized target changed before emission"
   let selected = compilation context
   let service = compilationService selected
-  emitted <- TC.emittedLLVMWithIdentity service (compilationProducer selected) mode [] (stem ++ ".xmlf") (candidateBudget context)
-  case emitted of
-    Left ((,,) code text error) -> do
-      writeFile (stem ++ ".ll") text
-      writeFile (stem ++ ".emit.err") error
-      if code == 1
-       then ioReturn (Observation (Left (RuntimeError (normalize (stripFinalNewline error)))) [] (decodeInput input (encodedInput input)))
-       else failCase ("LLVM emitter failed (" ++ showInt code ++ "): " ++ error)
-    Right artifact -> do
-      let llvm = artifact ++ "/program.ll"
-      saved <- TC.receipt service artifact
-      J.write (stem ++ ".emission.json") saved
-      writeFile (stem ++ ".llvm-source") (llvm ++ "\n")
-      O.copy llvm (stem ++ ".ll")
-      writeFile (stem ++ ".emit.err") ""
-      hash <- fileDigest llvm
-      runLinkedLLVM context stem llvm hash arguments input
+  if eqString (nativeBackend context) "mlf-ncg"
+   then do
+    let mode = (case entry of { IOEntry -> "--xmlf-to-object-io"; ProgramEntry -> "--xmlf-to-object" })
+    emitted <- TC.emittedObjectWithIdentity service (compilationProducer selected) mode ((:) "--target" ((:) (targetTriple context) [])) (stem ++ ".xmlf") (candidateBudget context)
+    case emitted of
+      Left ((,,) code _ error) -> do
+        writeFile (stem ++ ".emit.err") error
+        if code == 1
+         then ioReturn (Observation (Left (RuntimeError (normalize (stripFinalNewline error)))) [] (decodeInput input (encodedInput input)))
+         else failCase ("mlf-ncg emitter failed (" ++ showInt code ++ "): " ++ error)
+      Right artifact -> do
+        let object = artifact ++ "/program.o"
+        saved <- TC.receipt service artifact
+        J.write (stem ++ ".emission.json") saved
+        O.copy object (stem ++ ".o")
+        writeFile (stem ++ ".emit.err") ""
+        hash <- fileDigest object
+        runLinkedObject context stem object hash arguments input
+   else do
+    let mode = (case entry of { IOEntry -> "--xmlf-to-llvm-io"; ProgramEntry -> "--xmlf-to-llvm" })
+    emitted <- TC.emittedLLVMWithIdentity service (compilationProducer selected) mode [] (stem ++ ".xmlf") (candidateBudget context)
+    case emitted of
+      Left ((,,) code text error) -> do
+        writeFile (stem ++ ".ll") text
+        writeFile (stem ++ ".emit.err") error
+        if code == 1
+         then ioReturn (Observation (Left (RuntimeError (normalize (stripFinalNewline error)))) [] (decodeInput input (encodedInput input)))
+         else failCase ("LLVM emitter failed (" ++ showInt code ++ "): " ++ error)
+      Right artifact -> do
+        let llvm = artifact ++ "/program.ll"
+        saved <- TC.receipt service artifact
+        J.write (stem ++ ".emission.json") saved
+        writeFile (stem ++ ".llvm-source") (llvm ++ "\n")
+        O.copy llvm (stem ++ ".ll")
+        writeFile (stem ++ ".emit.err") ""
+        hash <- fileDigest llvm
+        runLinkedLLVM context stem llvm hash arguments input
 
 -- Raw erased terms have no checked xMLF serialization. Run their emitted
 -- module with the same runtime, native observation and link cache as the matrix.
@@ -316,6 +345,32 @@ runLinkedLLVM context stem llvm hash arguments input = do
   -- The artifact is shared; arguments, stdin, status, traces and all assertions
   -- belong to this coordinate and always execute again.
   observe context (stem ++ "-llvm") ((:) program arguments) input
+runLinkedObject context stem object hash arguments input = do
+  actual <- fileDigest object
+  assertCase (eqString actual hash) "backend object changed before linking"
+  flagsFile <- getEnv "MLF_TEST_LINK_FLAGS_FILE"
+  flags <- readFile flagsFile
+  root <- getEnv "MLF_TEST_ROOT"
+  let runtime = directory context ++ "/runtime.o"
+  let selected = compilation context
+  let service = compilationService selected
+  let options = S.append (O.unpack flags) ((:) "-lm" [])
+  assertCase (S.eqList eqString options (compilationFlags selected)) "backend native options changed during the matrix"
+  result <- TC.linkObjectsResult service (compilationNative selected)
+    ((:) object ((:) runtime ((:) (root ++ "/trace.o") []))) options
+  linked <- case result of
+    Left ((,,) code out err) -> do
+      writeFile (stem ++ ".link.out") out
+      writeFile (stem ++ ".link.err") err
+      failCase ("mlf-ncg link failed (" ++ showInt code ++ "); see " ++ stem ++ ".link.err")
+    Right artifact -> do
+      writeFile (stem ++ ".link.out") ""
+      writeFile (stem ++ ".link.err") ""
+      ioReturn artifact
+  saved <- TC.receipt service linked
+  J.write (stem ++ ".native.json") saved
+  program <- O.executable (linked ++ "/program")
+  observe context (stem ++ "-mlf-ncg") ((:) program arguments) input
 observe :: Backends -> String -> [] String -> Input -> IO Observation
 observe context stem argv input = do
   Bytes.writeFile (stem ++ ".stdin") (encodedInput input)

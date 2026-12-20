@@ -26,12 +26,21 @@ all_ids=(
   "release/bootstrap-controls/timed/shared/nonexecutable-compiler"
   "release/bootstrap-controls/timed/shared/root-failed"
   "release/bootstrap-controls/timed/shared/rss"
+  "release/bootstrap-controls/timed/backend/cli-validation"
+  "release/bootstrap-controls/timed/backend/default-llvm"
+  "release/bootstrap-controls/timed/backend/explicit-llvm"
+  "release/bootstrap-controls/timed/backend/mlf-ncg"
+  "release/bootstrap-controls/timed/backend/checkpoint-handoff"
   "release/bootstrap-controls/seed/reject-obsolete-explicit-seed"
   "release/bootstrap-controls/manager/reject-GHC"
   "release/bootstrap-controls/manager/reject-unknown"
   "release/bootstrap-controls/manager/actual-ghc"
   "release/bootstrap-controls/manager/reject-nonnative-output"
   "release/bootstrap-controls/manager/accept-native"
+  "release/bootstrap-controls/manager/backend-cli-validation"
+  "release/bootstrap-controls/manager/stage1-backend"
+  "release/bootstrap-controls/manager/mlf-ncg-stage2"
+  "release/bootstrap-controls/backend/native-ci-and-pr-smoke"
 )
 
 actual_ghc_manager=
@@ -577,6 +586,612 @@ STUB
       jq -e '.complete == true and .route == "shared-aware-native"' "$work/native-pair/bootstrap.json" >/dev/null
       release_pass
     fi
+  )
+fi
+
+# 5. Backend parameterization controls for timed-bootstrap.sh and bootstrap-manager.sh
+if release_group_selected "release/bootstrap-controls/timed/backend/" ||
+   release_selected "release/bootstrap-controls/manager/backend-cli-validation" ||
+   release_selected "release/bootstrap-controls/manager/stage1-backend" ||
+   release_selected "release/bootstrap-controls/manager/mlf-ncg-stage2"; then
+  (
+    work=$(mktemp -d "${TMPDIR:-/tmp}/mlf-backend-controls.XXXXXXXX")
+    work=$(cd -- "$work" && pwd -P)
+    trap 'rm -rf "$work"' EXIT
+    project="$work/project"
+    mkdir -p "$project/tools/release" "$project/tools/shared" "$project/tools/testing" "$project/runtime" "$work/bin"
+    cp "$root/tools/release/timed-bootstrap.sh" "$root/tools/release/bootstrap-manager.sh" \
+      "$root/tools/release/summarize-bootstrap.sh" "$root/tools/release/test-events.sh" "$project/tools/release/"
+    cp "$root/tools/testing/native-events.sh" "$project/tools/testing/"
+    cp "$root/tools/shared/arm64_audit.py" "$project/tools/shared/"
+    printf '{"executables":{"emlf":{}}}\n' > "$project/mlf-package.json"
+    printf '{}\n' > "$project/shared-sources.json"
+    printf 'runtime fixture\n' > "$project/runtime/mlf_runtime.c"
+    cat > "$work/bin/uname" <<'SH'
+#!/bin/sh
+case "$1" in -s) echo "${TEST_UNAME_S:-Darwin}" ;; -m) echo "${TEST_UNAME_M:-arm64}" ;; *) echo 'Darwin arm64 fixture' ;; esac
+SH
+    for tool in sw_vers sysctl clang; do
+      printf '#!/bin/sh\nprintf "fixture host/tool\\n"\n' > "$work/bin/$tool"
+    done
+    chmod +x "$work/bin/"* "$project/tools/release/"*.sh
+    git -C "$project" init -q
+    git -C "$project" add .
+    git -C "$project" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm fixture
+    export PATH="$work/bin:$PATH"
+
+    write_direct_fixture() {
+      python3 -B - "$@" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import struct
+import sys
+
+build, compiler_path, clang_path, runtime_source, targets_csv = sys.argv[1:6]
+build = Path(build)
+cache = build / "cache"
+cache.mkdir(parents=True, exist_ok=True)
+targets = targets_csv.split(",")
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def macho(tag):
+    return struct.pack("<8I", 0xfeedfacf, 0x100000c, 0, 1, 1, 8, 0, 0) + struct.pack("<II", 0, 8) + tag
+
+probe_src = build / "probe/native-target.c"
+probe_src.parent.mkdir(parents=True, exist_ok=True)
+probe_src.write_text("")
+probe_out = build / "probe/native-target.txt"
+probe_err = build / "probe/native-target.err"
+probe_out.write_text("target\n")
+probe_err.write_text("")
+probes = [{
+    "argv": [clang_path, "-O2", "-Wno-override-module", "-S", "-emit-llvm", "-x", "c", str(probe_src), "-o", "-"],
+    "stdout": str(probe_out), "stderr": str(probe_err), "exit_code": 0,
+}]
+runtime_obj = cache / "runtime.o"
+runtime_obj.write_bytes(macho(b"rt"))
+commands = [{
+    "argv": [clang_path, "-O2", "-std=c11", "-c", runtime_source, "-o", str(runtime_obj)],
+    "cwd": str(build), "exit_code": 0,
+}]
+producer = {"path": compiler_path, "sha256": sha(Path(compiler_path))}
+meta = {
+    "codegen": {"backend": "mlf-ncg", "codegen_id": "mlf-ncg-darwin-arm64-v1",
+                "target": "darwin-arm64", "cpu": "arm64-generic", "layout": "mach-o-64-le-mh-object-v1"},
+    "runtime_abi": "mlf_require_runtime_v7_abi",
+    "export_abi": "boxed-crate-v1",
+    "data_layout": "e-m:o-i64:64",
+    "exports_sha256": hashlib.sha256(b"exports").hexdigest(),
+    "imports_sha256": hashlib.sha256(b"imports").hexdigest(),
+    "constructor_tags_sha256": hashlib.sha256(b"tags").hexdigest(),
+}
+lib_key = hashlib.sha256(b"fixture-lib").hexdigest()
+lib_obj = cache / lib_key / "unit.o"
+lib_obj.parent.mkdir(parents=True, exist_ok=True)
+lib_obj.write_bytes(macho(b"lib"))
+codegen = [{
+    "backend": "mlf-ncg", "cached": False, "producer": producer,
+    "crate_id": "pkg/lib@0.3.0:library", "kind": "library-object",
+    "key": lib_key, "object": {"path": str(lib_obj), "sha256": sha(lib_obj)},
+    "emitted_path": str(lib_obj), **meta,
+}]
+commands.append({
+    "argv": [compiler_path, "build", "--emit", "library-object", "--object", str(lib_obj), "-o", str(lib_obj.parent / "library-out")],
+    "cwd": str(build), "exit_code": 0,
+})
+jobs = [{"kind": "library", "id": "lib"}]
+pubs = []
+for name in targets:
+    key = hashlib.sha256(("prog-" + name).encode()).hexdigest()
+    prog_obj = cache / key / "program.o"
+    prog_obj.parent.mkdir(parents=True, exist_ok=True)
+    prog_obj.write_bytes(macho(name.encode()))
+    binary = cache / key / "program"
+    obj_sha = sha(prog_obj)
+    codegen.append({
+        "backend": "mlf-ncg", "cached": False, "producer": producer,
+        "crate_id": f"mlf-compiler:{name}", "kind": "object",
+        "key": key, "object": {"path": str(prog_obj), "sha256": obj_sha},
+        "emitted_path": str(prog_obj),
+        "queries": {
+            "backend": "mlf-ncg", "object_sha256": obj_sha,
+            "cache_source": "retained-root",
+            "input_reused": False, "optimized_reused": False, "outer_cached": False,
+        },
+        **meta,
+    })
+    commands.append({
+        "argv": [compiler_path, "build", "--emit", "object", "--object", str(prog_obj), "-o", str(binary)],
+        "cwd": str(build), "exit_code": 0,
+    })
+    commands.append({
+        "argv": [clang_path, "-O2", "-lgmp", str(runtime_obj), str(lib_obj), str(prog_obj), "-o", str(binary)],
+        "cwd": str(build), "exit_code": 0,
+    })
+    jobs.append({"kind": "executable", "name": name})
+    pubs.append({"name": name, "key": key, "artifact": str(cache / key), "binary": str(binary), "files": {}})
+report = {
+    "complete": True, "implementation": "MLF",
+    "cache_directory": str(cache),
+    "toolchain": {
+        "backend": "mlf-ncg", "system": "Darwin", "machine": "arm64",
+        "runtime-path": runtime_source,
+        "compiler": producer,
+        "clang": {"path": clang_path, "sha256": sha(Path(clang_path))},
+    },
+    "probes": probes, "codegen": codegen, "commands": commands,
+    "scheduler": [{"jobs": jobs}], "pending-publications": pubs,
+}
+(build / "build-report.json").write_text(json.dumps(report, indent=2) + "\n")
+PY
+    }
+
+    if release_selected "release/bootstrap-controls/timed/backend/cli-validation"; then
+      release_begin "release/bootstrap-controls/timed/backend/cli-validation"
+      for args in \
+        "--backend=cpp-ncg" \
+        "--backend=" \
+        "--backend=llvm --backend=mlf-ncg" \
+        "--unknown" \
+        "$work/b --through-manager --from-manager" \
+        "$work/b --through-manager --through-manager" \
+        "--through-manager"; do
+        status=0
+        # shellcheck disable=SC2086
+        (cd "$project"; tools/release/timed-bootstrap.sh $args) > "$work/cli.log" 2>&1 || status=$?
+        test "$status" -eq 2 || { printf 'expected exit 2 for: %s (got %s)\n' "$args" "$status" >&2; cat "$work/cli.log" >&2; exit 1; }
+      done
+      rm "$project/shared-sources.json"
+      status=0
+      (cd "$project"; tools/release/timed-bootstrap.sh --backend=mlf-ncg "$work/no-shared") > "$work/no-shared.log" 2>&1 || status=$?
+      test "$status" -eq 2
+      grep -F 'shared-source checkout is required for --backend=mlf-ncg' "$work/no-shared.log" >/dev/null
+      printf '{}\n' > "$project/shared-sources.json"
+      release_pass
+    fi
+
+    if release_group_selected "release/bootstrap-controls/timed/backend/"; then
+      tproj="$work/timed-project"
+      cp -R "$project" "$tproj"
+      cat > "$tproj/tools/release/time-command.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+directory=$1 kind=$2; shift 2
+sample=$(mktemp -d "$directory/commands/$kind.XXXXXX")
+code=0
+"$@" || code=$?
+jq -n --arg kind "$kind" --argjson code "$code" \
+  '{kind:$kind,phase:$kind,started_utc:"fixture",complete:true,exit_code:$code,
+    wall_seconds:1,user_seconds:1,system_seconds:0,peak_rss_bytes:100}' > "$sample/result.json"
+exit "$code"
+SH
+      cat > "$tproj/tools/release/bootstrap-manager.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+stage=stage1
+if [ -n "${MLF_COMPILER:-}" ]; then stage=stage2; fi
+printf '%s\n' "$stage:$*" >> "$TEST_STAGE_CALLS"
+for b in "$@"; do :; done
+mkdir -p "$b/bin"
+printf '#!/bin/sh\necho emlf\n' > "$b/bin/emlf"
+printf '#!/bin/sh\necho mlfpkg\n' > "$b/bin/mlfpkg"
+printf '#!/bin/sh\ntest "$1" = --protocol-version\necho 1\n' > "$b/bin/mlf-build-runner"
+chmod +x "$b/bin/"*
+printf '%s\n' "$b/bin/emlf" > "$b/compiler.path"
+printf '%s\n' "$b/bin/mlfpkg" > "$b/manager.path"
+if [ "$stage" = stage2 ]; then
+  clang_hash=$(shasum -a 256 "$CC" | awk '{print $1}')
+  jq -n --arg hash "$clang_hash" '{complete:true,implementation:"MLF",toolchain:{clang:{sha256:$hash}}}' > "$b/build-report.json"
+fi
+SH
+      cat > "$tproj/tools/release/ensure-build-runner.sh" <<'SH'
+#!/bin/sh
+printf '#!/bin/sh\necho 1\n' > "$1/mlf-build-runner"
+chmod +x "$1/mlf-build-runner"
+SH
+      cat > "$tproj/tools/release/verify-bootstrap-bridge.py" <<'SH'
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+Path(os.environ["TEST_VERIFY_CALLS"]).open("a").write(" ".join(sys.argv[1:]) + "\n")
+if os.environ.get("TEST_VERIFY_FAIL") == "1":
+    sys.exit("forced backend mismatch")
+SH
+      cat > "$tproj/mlfpkg" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'stage3:%s\n' "$*" >> "$TEST_STAGE_CALLS"
+compiler= clang= runtime= build= saw_build=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --compiler) compiler=$2; shift 2 ;;
+    --clang) clang=$2; shift 2 ;;
+    --runtime) runtime=$2; shift 2 ;;
+    --build-dir) build=$2; shift 2 ;;
+    --backend=*) test "$saw_build" -eq 0 || exit 91; shift ;;
+    build) saw_build=1; shift ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$build/bin"
+printf '#!/bin/sh\necho emlf\n' > "$build/bin/emlf"
+printf '#!/bin/sh\necho mlfpkg\n' > "$build/bin/mlfpkg"
+chmod +x "$build/bin/"*
+case "${TEST_REPORT_MODE:-llvm}" in
+  llvm) printf '{"complete":true,"implementation":"MLF"}\n' > "$build/build-report.json" ;;
+  llvm-claims-ncg) printf '{"complete":true,"implementation":"MLF","toolchain":{"backend":"mlf-ncg"}}\n' > "$build/build-report.json" ;;
+  ncg) "$TEST_WRITE_DIRECT" "$build" "$compiler" "$clang" "$runtime" "emlf,mlfpkg" ;;
+  ncg-tampered)
+    "$TEST_WRITE_DIRECT" "$build" "$compiler" "$clang" "$runtime" "emlf,mlfpkg"
+    obj=$(jq -r '.codegen[0].object.path' "$build/build-report.json")
+    printf 'corrupt' > "$obj" ;;
+esac
+SH
+      chmod +x "$tproj/mlfpkg" "$tproj/tools/release/"*.sh "$tproj/tools/release/verify-bootstrap-bridge.py"
+      cat > "$work/write-direct.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+$(declare -f write_direct_fixture)
+write_direct_fixture "\$@"
+SH
+      chmod +x "$work/write-direct.sh"
+      git -C "$tproj" add -A
+      git -C "$tproj" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm timed-backend
+
+      if release_selected "release/bootstrap-controls/timed/backend/default-llvm"; then
+        release_begin "release/bootstrap-controls/timed/backend/default-llvm"
+        calls="$work/calls-default-llvm"
+        (cd "$tproj"; TEST_STAGE_CALLS="$calls" TEST_REPORT_MODE=llvm GITHUB_ENV="$work/env-default-llvm" \
+          GITHUB_STEP_SUMMARY= tools/release/timed-bootstrap.sh "$work/b-default-llvm") > "$work/b-default-llvm.log" 2>&1
+        if grep -F -- '--backend=' "$calls"; then exit 1; fi
+        jq -e '.backend == "llvm"' "$work/b-default-llvm/timing/context.json" >/dev/null
+        status=0
+        (cd "$tproj"; TEST_STAGE_CALLS="$work/calls-bad-llvm" TEST_REPORT_MODE=llvm-claims-ncg \
+          GITHUB_ENV="$work/env-bad-llvm" GITHUB_STEP_SUMMARY= \
+          tools/release/timed-bootstrap.sh "$work/b-bad-llvm") > "$work/b-bad-llvm.log" 2>&1 || status=$?
+        test "$status" -ne 0
+        release_pass
+      fi
+
+      if release_selected "release/bootstrap-controls/timed/backend/explicit-llvm"; then
+        release_begin "release/bootstrap-controls/timed/backend/explicit-llvm"
+        calls="$work/calls-explicit-llvm"
+        (cd "$tproj"; TEST_STAGE_CALLS="$calls" TEST_REPORT_MODE=llvm GITHUB_ENV="$work/env-explicit-llvm" \
+          GITHUB_STEP_SUMMARY= tools/release/timed-bootstrap.sh --backend=llvm "$work/b-explicit-llvm") > "$work/b-explicit-llvm.log" 2>&1
+        if grep -F -- '--backend=' "$calls"; then exit 1; fi
+        jq -e '.backend == "llvm"' "$work/b-explicit-llvm/timing/context.json" >/dev/null
+        release_pass
+      fi
+
+      if release_selected "release/bootstrap-controls/timed/backend/mlf-ncg"; then
+        release_begin "release/bootstrap-controls/timed/backend/mlf-ncg"
+        calls="$work/calls-ncg"
+        (cd "$tproj"; TEST_STAGE_CALLS="$calls" TEST_REPORT_MODE=ncg TEST_WRITE_DIRECT="$work/write-direct.sh" \
+          GITHUB_ENV="$work/env-ncg" GITHUB_STEP_SUMMARY= \
+          tools/release/timed-bootstrap.sh --backend=mlf-ncg "$work/b-ncg") > "$work/b-ncg.log" 2>&1
+        grep -Fx "stage1:--backend=mlf-ncg $work/b-ncg/current-seed" "$calls" >/dev/null
+        grep -Fx "stage2:--backend=mlf-ncg $work/b-ncg/manager-bootstrap" "$calls" >/dev/null
+        grep -F -- "--backend=mlf-ncg --timeout 21600 --locked --build-dir $work/b-ncg build" "$calls" >/dev/null
+        jq -e '.backend == "mlf-ncg"' "$work/b-ncg/timing/context.json" >/dev/null
+        status=0
+        (cd "$tproj"; TEST_STAGE_CALLS="$work/calls-ncg-bad" TEST_REPORT_MODE=llvm \
+          GITHUB_ENV="$work/env-ncg-bad" GITHUB_STEP_SUMMARY= \
+          tools/release/timed-bootstrap.sh --backend=mlf-ncg "$work/b-ncg-bad") > "$work/b-ncg-bad.log" 2>&1 || status=$?
+        test "$status" -ne 0
+        status=0
+        (cd "$tproj"; TEST_STAGE_CALLS="$work/calls-ncg-tampered" TEST_REPORT_MODE=ncg-tampered \
+          TEST_WRITE_DIRECT="$work/write-direct.sh" GITHUB_ENV="$work/env-ncg-tampered" GITHUB_STEP_SUMMARY= \
+          tools/release/timed-bootstrap.sh --backend=mlf-ncg "$work/b-ncg-tampered") > "$work/b-ncg-tampered.log" 2>&1 || status=$?
+        test "$status" -ne 0
+        release_pass
+      fi
+
+      if release_selected "release/bootstrap-controls/timed/backend/checkpoint-handoff"; then
+        release_begin "release/bootstrap-controls/timed/backend/checkpoint-handoff"
+        vcalls="$work/verify-calls"
+        (cd "$tproj"; TEST_STAGE_CALLS="$work/calls-handoff" TEST_VERIFY_CALLS="$vcalls" \
+          tools/release/timed-bootstrap.sh --backend=mlf-ncg "$work/b-handoff" --through-manager) > "$work/handoff-prod.log" 2>&1
+        grep -Fx "$work/b-handoff producer --backend mlf-ncg" "$vcalls" >/dev/null
+        (cd "$tproj"; TEST_STAGE_CALLS="$work/calls-handoff-resume" TEST_VERIFY_CALLS="$vcalls" \
+          TEST_REPORT_MODE=ncg TEST_WRITE_DIRECT="$work/write-direct.sh" \
+          MLF_TEST_SUITE=bootstrap-macos-native MLF_TEST_EVENTS="$work/resume.events.jsonl" \
+          GITHUB_ENV="$work/env-handoff" GITHUB_STEP_SUMMARY= \
+          tools/release/timed-bootstrap.sh --backend=mlf-ncg "$work/b-handoff" --from-manager) > "$work/handoff-resume.log" 2>&1
+        grep -Fx "$work/b-handoff resume --backend mlf-ncg" "$vcalls" >/dev/null
+        # Default llvm handoff passes --backend llvm
+        (cd "$tproj"; TEST_STAGE_CALLS="$work/calls-handoff-llvm" TEST_VERIFY_CALLS="$vcalls" \
+          tools/release/timed-bootstrap.sh "$work/b-handoff-llvm" --through-manager) > "$work/handoff-llvm.log" 2>&1
+        grep -Fx "$work/b-handoff-llvm producer --backend llvm" "$vcalls" >/dev/null
+        # Verifier mismatch aborts resume before stage 3
+        status=0
+        (cd "$tproj"; TEST_STAGE_CALLS="$work/calls-handoff-fail" TEST_VERIFY_CALLS="$vcalls" TEST_VERIFY_FAIL=1 \
+          MLF_TEST_SUITE=bootstrap-macos-native MLF_TEST_EVENTS="$work/resume-fail.events.jsonl" \
+          tools/release/timed-bootstrap.sh --backend=mlf-ncg "$work/b-handoff" --from-manager) > "$work/handoff-fail.log" 2>&1 || status=$?
+        test "$status" -ne 0
+        test ! -e "$work/calls-handoff-fail"
+        release_pass
+      fi
+    fi
+
+    if release_selected "release/bootstrap-controls/manager/backend-cli-validation"; then
+      release_begin "release/bootstrap-controls/manager/backend-cli-validation"
+      for args in \
+        "--backend=cpp-ncg $work/m1" \
+        "--backend= $work/m2" \
+        "--backend=llvm --backend=mlf-ncg $work/m3" \
+        "--backend mlf-ncg $work/m4" \
+        "$work/m5 extra" \
+        "$work/m6 --backend=mlf-ncg"; do
+        status=0
+        # shellcheck disable=SC2086
+        "$project/tools/release/bootstrap-manager.sh" $args > "$work/mcli.log" 2>&1 || status=$?
+        test "$status" -eq 2 || { printf 'expected exit 2 for: %s (got %s)\n' "$args" "$status" >&2; exit 1; }
+      done
+      status=0
+      TEST_UNAME_S=Linux TEST_UNAME_M=x86_64 "$project/tools/release/bootstrap-manager.sh" --backend=mlf-ncg "$work/m-linux" > "$work/m-linux.log" 2>&1 || status=$?
+      test "$status" -eq 2
+      grep -F 'Darwin arm64' "$work/m-linux.log" >/dev/null
+      release_pass
+    fi
+
+    if release_selected "release/bootstrap-controls/manager/stage1-backend"; then
+      release_begin "release/bootstrap-controls/manager/stage1-backend"
+      cat > "$project/tools/shared/build_native_seed.py" <<'PY'
+import os
+from pathlib import Path
+import sys
+
+out = Path(sys.argv[-1])
+out.mkdir(parents=True, exist_ok=True)
+(out / "manager.path").write_text(str(out / "bin/mlfpkg") + "\n")
+Path(os.environ["TEST_SEED_CALLS"]).open("a").write(" ".join(sys.argv[1:]) + "\n")
+PY
+      calls="$work/seed-calls"
+      unset MLF_COMPILER MLF_PACKAGE_MANAGER
+      TEST_SEED_CALLS="$calls" "$project/tools/release/bootstrap-manager.sh" "$work/s1-default" >/dev/null
+      TEST_SEED_CALLS="$calls" "$project/tools/release/bootstrap-manager.sh" --backend=llvm "$work/s1-llvm" >/dev/null
+      TEST_SEED_CALLS="$calls" "$project/tools/release/bootstrap-manager.sh" --backend=mlf-ncg "$work/s1-ncg" >/dev/null
+      grep -Fx -- "$work/s1-default" "$calls" >/dev/null
+      grep -Fx -- "$work/s1-llvm" "$calls" >/dev/null
+      grep -Fx -- "--backend=mlf-ncg $work/s1-ncg" "$calls" >/dev/null
+      release_pass
+    fi
+
+    if release_selected "release/bootstrap-controls/manager/mlf-ncg-stage2"; then
+      release_begin "release/bootstrap-controls/manager/mlf-ncg-stage2"
+      mkdir -p "$work/wrapper"
+      printf '#!/bin/sh\necho wrapper\n' > "$work/wrapper/clang"
+      printf '#!/bin/sh\nprintf "MLF/shared-haskell-v1 native-MLF\\n"\n' > "$work/s2-compiler"
+      cat > "$project/tools/release/ensure-build-runner.sh" <<'SH'
+#!/bin/sh
+printf '#!/bin/sh\necho 1\n' > "$1/mlf-build-runner"
+chmod +x "$1/mlf-build-runner"
+SH
+      cat > "$work/write-direct-s2.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+$(declare -f write_direct_fixture)
+write_direct_fixture "\$@"
+SH
+      cat > "$work/s2-manager" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = --implementation-identity ]; then
+  printf 'MLF/shared-haskell-v1 native-MLF\n'
+  exit 0
+fi
+printf '%s\n' "$*" >> "$TEST_S2_CALLS"
+compiler= clang= runtime= build= saw_build=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --compiler) compiler=$2; shift 2 ;;
+    --clang) clang=$2; shift 2 ;;
+    --runtime) runtime=$2; shift 2 ;;
+    --build-dir) build=$2; shift 2 ;;
+    --backend=*) test "$saw_build" -eq 0 || exit 91; shift ;;
+    build) saw_build=1; shift ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$build/bin"
+cp "$0" "$build/bin/mlfpkg"
+case "$TEST_S2_MODE" in
+  ncg) "$TEST_WRITE_DIRECT" "$build" "$compiler" "$clang" "$runtime" "mlfpkg" ;;
+  ncg-tampered)
+    "$TEST_WRITE_DIRECT" "$build" "$compiler" "$clang" "$runtime" "mlfpkg"
+    obj=$(jq -r '.codegen[0].object.path' "$build/build-report.json")
+    printf 'corrupt' > "$obj" ;;
+  ncg-wrong-clang)
+    "$TEST_WRITE_DIRECT" "$build" "$compiler" "$TEST_WRONG_CLANG" "$runtime" "mlfpkg" ;;
+  llvm) printf '{"complete":true,"implementation":"MLF"}\n' > "$build/build-report.json" ;;
+  llvm-claims-ncg) printf '{"complete":true,"implementation":"MLF","toolchain":{"backend":"mlf-ncg"}}\n' > "$build/build-report.json" ;;
+esac
+SH
+      chmod +x "$work/wrapper/clang" "$work/s2-compiler" "$work/s2-manager" "$work/write-direct-s2.sh" "$project/tools/release/ensure-build-runner.sh"
+      export MLF_COMPILER="$work/s2-compiler" MLF_PACKAGE_MANAGER="$work/s2-manager" CC="$work/wrapper/clang"
+      export TEST_WRITE_DIRECT="$work/write-direct-s2.sh" TEST_WRONG_CLANG="$work/bin/clang"
+
+      TEST_S2_CALLS="$work/s2-calls-ncg" TEST_S2_MODE=ncg \
+        "$project/tools/release/bootstrap-manager.sh" --backend=mlf-ncg "$work/s2-ncg" >/dev/null
+      grep -F -- "--backend=mlf-ncg --timeout 21600 --locked --build-dir $work/s2-ncg build --target mlfpkg" "$work/s2-calls-ncg" >/dev/null
+      jq -e '.complete == true and .backend == "mlf-ncg" and (.object_trace.units | length) == 2' "$work/s2-ncg/bootstrap.json" >/dev/null
+
+      for bad_mode in llvm ncg-tampered ncg-wrong-clang; do
+        status=0
+        TEST_S2_CALLS="$work/s2-calls-bad-$bad_mode" TEST_S2_MODE="$bad_mode" \
+          "$project/tools/release/bootstrap-manager.sh" --backend=mlf-ncg "$work/s2-bad-$bad_mode" > "$work/s2-bad-$bad_mode.log" 2>&1 || status=$?
+        test "$status" -ne 0
+        test ! -e "$work/s2-bad-$bad_mode/bootstrap.json"
+      done
+
+      TEST_S2_CALLS="$work/s2-calls-llvm" TEST_S2_MODE=llvm \
+        "$project/tools/release/bootstrap-manager.sh" "$work/s2-llvm" >/dev/null
+      if grep -F -- '--backend=' "$work/s2-calls-llvm"; then exit 1; fi
+      jq -e '.complete == true and .backend == "llvm" and (has("object_trace") | not)' "$work/s2-llvm/bootstrap.json" >/dev/null
+
+      status=0
+      TEST_S2_CALLS="$work/s2-calls-llvm-bad" TEST_S2_MODE=llvm-claims-ncg \
+        "$project/tools/release/bootstrap-manager.sh" --backend=llvm "$work/s2-llvm-bad" > "$work/s2-llvm-bad.log" 2>&1 || status=$?
+      test "$status" -ne 0
+      test ! -e "$work/s2-llvm-bad/bootstrap.json"
+      release_pass
+    fi
+  )
+fi
+if release_selected "release/bootstrap-controls/backend/native-ci-and-pr-smoke"; then
+  (
+    release_begin "release/bootstrap-controls/backend/native-ci-and-pr-smoke"
+    work=$(mktemp -d "${TMPDIR:-/tmp}/mlf-backend-prop.XXXXXXXX")
+    work=$(cd -- "$work" && pwd -P)
+    trap 'rm -rf "$work"' EXIT
+    project="$work/repo"
+    mkdir -p "$project/tools/release" "$project/tools/testing" "$project/.mlf-build/bin" "$project/runtime" "$work/bin"
+    cp "$root/tools/release/native-ci.sh" "$root/tools/release/pr-smoke.sh" "$project/tools/release/"
+    chmod +x "$project/tools/release/native-ci.sh" "$project/tools/release/pr-smoke.sh"
+    printf '{}\n' > "$project/shared-sources.json"
+    printf ':\n' > "$project/tools/release/native-environment.sh"
+    printf ':\n' > "$project/tools/release/qualification-jobs.sh"
+    printf '// runtime\n' > "$project/runtime/mlf_runtime.c"
+    cat > "$work/bin/python3" <<'PY'
+#!/bin/sh
+printf 'python3 %s | MLF_BACKEND=%s\n' "$*" "${MLF_BACKEND-<unset>}" > "$TEST_PYTHON_LOG"
+exit 0
+PY
+    cat > "$project/tools/release/pr-smoke.sh.capture" <<'CAP'
+#!/bin/sh
+printf 'pr-smoke %s | MLF_BACKEND=%s\n' "$*" "${MLF_BACKEND-<unset>}" > "$TEST_SMOKE_LOG"
+exit 0
+CAP
+    chmod +x "$work/bin/python3" "$project/tools/release/pr-smoke.sh.capture"
+
+    # 1. Fixed-LLVM groups fail closed on --backend=mlf-ncg and MLF_BACKEND=mlf-ncg
+    #    (self-host must reject before re-dispatching to tools/testing/run.py).
+    for g in source-smoke extended-pr-smoke self-host; do
+      rm -f "$work/python.log"
+      status=0
+      (cd "$project" && PATH="$work/bin:$PATH" TEST_PYTHON_LOG="$work/python.log" \
+        tools/release/native-ci.sh "$g" --backend=mlf-ncg) > "$work/$g.out" 2> "$work/$g.err" || status=$?
+      test "$status" -eq 2
+      test ! -e "$work/python.log"
+      status=0
+      (cd "$project" && PATH="$work/bin:$PATH" TEST_PYTHON_LOG="$work/python.log" \
+        MLF_BACKEND=mlf-ncg tools/release/native-ci.sh "$g") > "$work/$g-env.out" 2> "$work/$g-env.err" || status=$?
+      test "$status" -eq 2
+      test ! -e "$work/python.log"
+    done
+
+    # 2. Explicit --backend=llvm overrides inherited MLF_BACKEND=mlf-ncg on self-host and pr-smoke.
+    rm -f "$work/python.log"
+    (cd "$project" && PATH="$work/bin:$PATH" TEST_PYTHON_LOG="$work/python.log" \
+      MLF_BACKEND=mlf-ncg tools/release/native-ci.sh self-host --backend=llvm)
+    grep -Fx 'python3 -B tools/testing/run.py self-host-native | MLF_BACKEND=llvm' "$work/python.log" >/dev/null
+
+    cp "$project/tools/release/pr-smoke.sh" "$work/real-pr-smoke.sh"
+    cp "$project/tools/release/pr-smoke.sh.capture" "$project/tools/release/pr-smoke.sh"
+    (cd "$project" && TEST_SMOKE_LOG="$work/smoke.log" \
+      MLF_BACKEND=mlf-ncg tools/release/native-ci.sh pr-smoke --backend=llvm)
+    grep -Fx 'pr-smoke --backend=llvm | MLF_BACKEND=llvm' "$work/smoke.log" >/dev/null
+    cp "$work/real-pr-smoke.sh" "$project/tools/release/pr-smoke.sh"
+
+    # 3. Non-shared-candidate native-ci.sh parity --backend=mlf-ncg builds tools with
+    #    --backend=mlf-ncg, invokes compiler-tests directly, and checks verification.json.
+    cat > "$project/mlfpkg" <<'PKG'
+#!/bin/sh
+printf 'mlfpkg %s | MLF_BACKEND=%s\n' "$*" "${MLF_BACKEND-<unset>}" >> "$TEST_CALLS"
+exit 0
+PKG
+    cat > "$project/.mlf-build/bin/compiler-tests" <<'CT'
+#!/bin/sh
+printf 'compiler-tests %s | MLF_BACKEND=%s\n' "$*" "${MLF_BACKEND-<unset>}" >> "$TEST_CALLS"
+group=$1
+mkdir -p ".mlf-build/compiler-tests/$group"
+case "$TEST_VERIF_MODE" in
+  ncg) printf '{"backend":"mlf-ncg"}\n' > ".mlf-build/compiler-tests/$group/verification.json" ;;
+  llvm) printf '{"backend":"llvm"}\n' > ".mlf-build/compiler-tests/$group/verification.json" ;;
+  missing) printf '{}\n' > ".mlf-build/compiler-tests/$group/verification.json" ;;
+esac
+exit 0
+CT
+    cat > "$project/.mlf-build/bin/emlf" <<'EMLF'
+#!/bin/sh
+exit 0
+EMLF
+    cp "$project/.mlf-build/bin/emlf" "$project/.mlf-build/bin/mlfpkg"
+    chmod +x "$project/mlfpkg" "$project/.mlf-build/bin/compiler-tests" "$project/.mlf-build/bin/emlf" "$project/.mlf-build/bin/mlfpkg"
+    : > "$work/calls.log"
+    (cd "$project" && TEST_CALLS="$work/calls.log" TEST_VERIF_MODE=ncg \
+      MLF_COMPILER="$project/.mlf-build/bin/emlf" MLF_PACKAGE_MANAGER="$project/.mlf-build/bin/mlfpkg" \
+      tools/release/native-ci.sh parity --backend=mlf-ncg)
+    grep -F 'mlfpkg --runtime ' "$work/calls.log" | grep -F ' --backend=mlf-ncg build --target emlf --target mlfpkg --target compiler-tests | MLF_BACKEND=mlf-ncg' >/dev/null
+    grep -F 'compiler-tests parity --backend=mlf-ncg ' "$work/calls.log" | grep -F ' | MLF_BACKEND=mlf-ncg' >/dev/null
+    for bad_verif in llvm missing; do
+      status=0
+      (cd "$project" && TEST_CALLS="$work/calls.log" TEST_VERIF_MODE="$bad_verif" \
+        MLF_COMPILER="$project/.mlf-build/bin/emlf" MLF_PACKAGE_MANAGER="$project/.mlf-build/bin/mlfpkg" \
+        tools/release/native-ci.sh parity --backend=mlf-ncg) > "$work/$bad_verif.out" 2> "$work/$bad_verif.err" || status=$?
+      test "$status" -eq 1
+    done
+
+    # 4. Bidirectional pr-smoke.sh propagation with fake inner scripts.
+    cat > "$project/tools/release/prepare-smoke-tools.sh" <<'PST'
+prepare_smoke_tools() {
+  compiler="$1/fake-emlf"
+  manager="$1/fake-mlfpkg"
+  export MLF_BUILD_RUNNER="$1/fake-runner"
+  producer_identity="MLF/shared-haskell-v1 native-MLF"
+  producer_report="$1/producer.json"
+  mkdir -p "$1"
+  printf '#!/bin/sh\nexit 0\n' > "$compiler"
+  printf '#!/bin/sh\nexit 0\n' > "$manager"
+  printf '#!/bin/sh\nexit 0\n' > "$MLF_BUILD_RUNNER"
+  chmod +x "$compiler" "$manager" "$MLF_BUILD_RUNNER"
+  printf '{}\n' > "$producer_report"
+}
+PST
+    cat > "$project/tools/release/pr-smoke-cli.sh" <<'CLI'
+#!/bin/sh
+printf 'cli %s | MLF_BACKEND=%s\n' "$*" "${MLF_BACKEND-<unset>}" >> "$TEST_SMOKE_CALLS"
+for a in "$@"; do last=$a; done
+shift $(($# - 2))
+compiler=$1; out=$2
+mkdir -p "$out"
+ch=$(shasum -a 256 "$compiler" | awk '{print $1}')
+jq -n --arg c "$ch" --arg b "${MLF_BACKEND:-llvm}" \
+  '{complete:true,compiler_sha256:$c,cases:8,accepted:2,rejected:2,runtime:3,invalid_target:1,backends:["interpreter",$b]}' > "$out/result.json"
+CLI
+    cat > "$project/tools/release/pr-smoke-packages.sh" <<'SPKG'
+#!/bin/sh
+printf 'pkg %s | MLF_BACKEND=%s\n' "$*" "${MLF_BACKEND-<unset>}" >> "$TEST_SMOKE_CALLS"
+shift $(($# - 3))
+compiler=$1; manager=$2; out=$3
+mkdir -p "$out"
+ch=$(shasum -a 256 "$compiler" | awk '{print $1}')
+mh=$(shasum -a 256 "$manager" | awk '{print $1}')
+rh=$(shasum -a 256 "$MLF_BUILD_RUNNER" | awk '{print $1}')
+jq -n --arg c "$ch" --arg m "$mh" --arg r "$rh" --arg b "${MLF_BACKEND:-llvm}" \
+  '{complete:true,compiler_sha256:$c,manager_sha256:$m,build_runner_sha256:$r,build_runner_protocol:1,jobs:2,cases:3,backends:["interpreter",$b]}' > "$out/result.json"
+SPKG
+    chmod +x "$project/tools/release/pr-smoke-cli.sh" "$project/tools/release/pr-smoke-packages.sh"
+    cat > "$work/bin/git" <<'GIT'
+#!/bin/sh
+echo 0000000000000000000000000000000000000000
+GIT
+    chmod +x "$work/bin/git"
+    : > "$work/smoke-llvm.log"
+    (cd "$project" && PATH="$work/bin:$PATH" TEST_SMOKE_CALLS="$work/smoke-llvm.log" \
+      MLF_BACKEND=mlf-ncg tools/release/pr-smoke.sh --backend=llvm) >/dev/null
+    grep -F 'cli --backend=llvm ' "$work/smoke-llvm.log" | grep -F ' | MLF_BACKEND=llvm' >/dev/null
+    grep -F 'pkg --backend=llvm ' "$work/smoke-llvm.log" | grep -F ' | MLF_BACKEND=llvm' >/dev/null
+    : > "$work/smoke-ncg.log"
+    (cd "$project" && PATH="$work/bin:$PATH" TEST_SMOKE_CALLS="$work/smoke-ncg.log" \
+      MLF_BACKEND=llvm tools/release/pr-smoke.sh --backend=mlf-ncg) >/dev/null
+    grep -F 'cli --backend=mlf-ncg ' "$work/smoke-ncg.log" | grep -F ' | MLF_BACKEND=mlf-ncg' >/dev/null
+    grep -F 'pkg --backend=mlf-ncg ' "$work/smoke-ncg.log" | grep -F ' | MLF_BACKEND=mlf-ncg' >/dev/null
+    release_pass
   )
 fi
 printf 'Bootstrap dispatch, timed transition, explicit seed, and manager identity controls passed.\n'

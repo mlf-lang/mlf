@@ -1,7 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
-group=${1:-smoke}
+backend_set=false
+backend=${MLF_BACKEND:-llvm}
+group=
+positionals=0
+invalid_arg=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend=*)
+      if $backend_set; then invalid_arg='Duplicate --backend.'; break; fi
+      backend=${1#--backend=}
+      backend_set=true
+      shift
+      ;;
+    --backend)
+      if $backend_set; then invalid_arg='Duplicate --backend.'; break; fi
+      if [ "$#" -lt 2 ]; then invalid_arg='Missing value for --backend.'; break; fi
+      backend=$2
+      backend_set=true
+      shift 2
+      ;;
+    --*)
+      invalid_arg="Unknown option: $1"
+      break
+      ;;
+    *)
+      positionals=$((positionals + 1))
+      if [ "$positionals" -eq 1 ]; then group=$1; fi
+      shift
+      ;;
+  esac
+done
+if [ -z "$group" ]; then group=smoke; fi
 # Invalidate rerun evidence before argument checks or native environment setup.
 # Whitelist groups before using their names in an output path.
 case "$group" in
@@ -10,7 +41,27 @@ case "$group" in
     printf '{"complete":false}\n' > ".mlf-build/$group/result.json"
     ;;
 esac
-test "$#" -le 1 || { printf '%s\n' 'Expected one test group.' >&2; exit 2; }
+if [ -n "$invalid_arg" ]; then printf '%s\n' "$invalid_arg" >&2; exit 2; fi
+test "$positionals" -le 1 || { printf '%s\n' 'Expected one test group.' >&2; exit 2; }
+case "$backend" in
+  llvm|mlf-ncg) ;;
+  *) printf 'Unsupported backend: %s\n' "$backend" >&2; exit 2 ;;
+esac
+case "$group" in
+  source-smoke|extended-pr-smoke|self-host)
+    if [ "$backend" = mlf-ncg ]; then
+      printf '%s does not support --backend=mlf-ncg.\n' "$group" >&2
+      exit 2
+    fi
+    ;;
+esac
+backend_args=()
+if $backend_set || [ "$backend" != llvm ]; then
+  backend_args=("--backend=$backend")
+fi
+if $backend_set || [ -n "${MLF_BACKEND+x}" ]; then
+  export MLF_BACKEND="$backend"
+fi
 case "$group" in smoke|source-smoke|pr-smoke|extended-pr-smoke|unit|packages|self-host|parity|backends|backends-shard-1|backends-shard-2|backends-shard-3|backends-shard-4|port|port-prepare-StateTypes|port-prepare-SolverReuse|port-prepare-InferenceConformance|port-prepare-other) ;; *) exit 2 ;; esac
 if [ "$group" = self-host ] && [ "${MLF_TEST_SUITE:-}" != self-host-native ]; then
   exec python3 -B tools/testing/run.py self-host-native
@@ -99,7 +150,11 @@ fi
 if [[ "$group" = pr-smoke || "$group" = extended-pr-smoke || "$group" = source-smoke ]] &&
    [ -f shared-sources.json ] &&
    [ -z "${MLF_COMPILER:-}" ] && [ -z "${MLF_PACKAGE_MANAGER:-}" ]; then
-  exec "tools/release/$group.sh"
+  if [ "$group" = pr-smoke ]; then
+    exec "tools/release/$group.sh" ${backend_args[@]+"${backend_args[@]}"}
+  else
+    exec "tools/release/$group.sh"
+  fi
 fi
 mkdir -p .mlf-build/forbidden-tools
 for command_name in ghc ghc-pkg runghc runhaskell cabal python python3; do
@@ -112,10 +167,14 @@ SH
 done
 export PATH="$PWD/.mlf-build/forbidden-tools:$PATH"
 if [ "$group" = source-smoke ] || [ "$group" = pr-smoke ] || [ "$group" = extended-pr-smoke ]; then
-  "tools/release/$group.sh"
+  if [ "$group" = pr-smoke ]; then
+    "tools/release/$group.sh" ${backend_args[@]+"${backend_args[@]}"}
+  else
+    "tools/release/$group.sh"
+  fi
 elif [ "$group" = smoke ]; then
   "$MLF_COMPILER" --type --expr '\x -> x'
-  ./mlfpkg --compiler "$MLF_COMPILER" --runtime "$PWD/runtime/mlf_runtime.c" --manifest examples/packages/mlf-package.json --timeout 21600 test
+  ./mlfpkg --compiler "$MLF_COMPILER" --runtime "$PWD/runtime/mlf_runtime.c" --manifest examples/packages/mlf-package.json --timeout 21600 ${backend_args[@]+"${backend_args[@]}"} test
 else
   case "$group" in unit|packages|self-host|parity|backends|backends-shard-1|backends-shard-2|backends-shard-3|backends-shard-4|port|port-prepare-*) ;; *) exit 2 ;; esac
   # Native test commands retain their primary logs for the release evidence.
@@ -159,17 +218,41 @@ else
     exit "$status"
   }
   trap finish_logs EXIT
+  verif="$PWD/.mlf-build/compiler-tests/$evidence_group/verification.json"
+  check_verification_backend() {
+    if [ "$backend" = mlf-ncg ]; then
+      if [ ! -f "$verif" ] || ! command -v jq >/dev/null 2>&1 || ! jq -e '.backend == "mlf-ncg"' "$verif" >/dev/null; then
+        printf 'Expected mlf-ncg backend in %s\n' "$verif" >&2
+        exit 1
+      fi
+    elif [ -f "$verif" ] && command -v jq >/dev/null 2>&1; then
+      if ! jq -e '(.backend // "llvm") == "llvm"' "$verif" >/dev/null; then
+        printf 'Expected llvm backend in %s\n' "$verif" >&2
+        exit 1
+      fi
+    fi
+  }
   if [ "${MLF_CI_SHARED_CANDIDATE:-0}" = 1 ]; then
     tools/release/shared-candidate.sh verify
     ./mlfpkg --locked plan > .mlf-build/tests/source-plan.json
     # Only the authenticated final-compiler runner is reused. Every campaign
     # still executes here, producing a fresh source-bound verification report.
-    "$PWD/.mlf-build/bin/compiler-tests" "$group" \
+    "$PWD/.mlf-build/bin/compiler-tests" "$group" ${backend_args[@]+"${backend_args[@]}"} \
       --manager "$MLF_PACKAGE_MANAGER" --compiler "$MLF_COMPILER" \
       --build-dir "$PWD/.mlf-build/compiler-tests/$evidence_group" \
       --cache-dir "$PWD/.mlf-build/cache" > ".mlf-build/tests/$group.log" 2>&1
+    check_verification_backend
     tools/release/shared-candidate.sh verify
+  elif [ "$backend" = mlf-ncg ]; then
+    ./mlfpkg --runtime "$PWD/runtime/mlf_runtime.c" --timeout 21600 --locked --backend=mlf-ncg \
+      build --target emlf --target mlfpkg --target compiler-tests
+    "$PWD/.mlf-build/bin/compiler-tests" "$group" --backend=mlf-ncg \
+      --manager "$PWD/.mlf-build/bin/mlfpkg" --compiler "$PWD/.mlf-build/bin/emlf" \
+      --build-dir "$PWD/.mlf-build/compiler-tests/$evidence_group" \
+      --cache-dir "$PWD/.mlf-build/cache" > ".mlf-build/tests/$group.log" 2>&1
+    check_verification_backend
   else
-    ./mlfpkg --runtime "$PWD/runtime/mlf_runtime.c" --timeout 21600 --locked test --target "$group"
+    ./mlfpkg --runtime "$PWD/runtime/mlf_runtime.c" --timeout 21600 --locked ${backend_args[@]+"${backend_args[@]}"} test --target "$group"
+    check_verification_backend
   fi
 fi

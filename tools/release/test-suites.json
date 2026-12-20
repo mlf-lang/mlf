@@ -847,6 +847,7 @@
     "command": [
       "python3",
       "-B",
+      "tools/shared/test_arm64_audit.py",
       "tools/shared/test_fixture_extraction.py",
       "tools/shared/test_framework_controls.py",
       "tools/shared/test_framework_policy.py",

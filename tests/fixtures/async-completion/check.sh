@@ -5,12 +5,40 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/../../.." && pwd)
 fixtures="$root/tests/fixtures/async-completion"
 native_proofs_enabled=true
-case "${1:-}" in
-  '') ;;
-  --language-only) native_proofs_enabled=false; shift ;;
-  *) exit 2 ;;
+backend_set=false
+backend=${MLF_BACKEND:-llvm}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --language-only)
+      if [ "${MLF_TEST_SUITE:-}" = async-completion-full ]; then
+        echo 'async-completion-full does not allow --language-only.' >&2
+        exit 2
+      fi
+      native_proofs_enabled=false
+      shift
+      ;;
+    --backend=*)
+      if $backend_set; then echo 'Duplicate --backend.' >&2; exit 2; fi
+      backend=${1#--backend=}
+      backend_set=true
+      shift
+      ;;
+    --backend)
+      if $backend_set || [ "$#" -lt 2 ]; then echo 'Invalid --backend option.' >&2; exit 2; fi
+      backend=$2
+      backend_set=true
+      shift 2
+      ;;
+    *) exit 2 ;;
+  esac
+done
+case "$backend" in
+  llvm|mlf-ncg) ;;
+  *) echo "Unsupported backend: $backend" >&2; exit 2 ;;
 esac
-test "$#" -eq 0
+if $backend_set || [ -n "${MLF_BACKEND+x}" ]; then
+  export MLF_BACKEND="$backend"
+fi
 compiler=$(command -v "${EMLF:-emlf}")
 . "$root/tools/testing/native-events.sh"
 . "$root/tools/testing/compiler-diagnostics.sh"
@@ -89,6 +117,11 @@ record_inputs() {
 record_inputs "$work/inputs.json"
 compiler_hash=$(sha256 "$compiler")
 cc_hash=$(sha256 "$cc")
+target_triple=
+if [ "$backend" = mlf-ncg ]; then
+  target_triple=$("$cc" -dumpmachine)
+  test -n "$target_triple" || fail 'clang -dumpmachine returned empty triple'
+fi
 printf 'IO ()\n' > "$work/io-unit.type"
 if mlf_case_selected async-completion/capability; then mlf_case_start async-completion/capability; fi
 mlf_source_success capability "$compiler" --run --expr 'do { reply <- processSupervisor "MLF-PROCESS-1\0version\0"; printInt (stringCodeAt reply 2) }'
@@ -123,9 +156,16 @@ for source in "$fixtures"/runtime/*.emlf; do
   success "$name.target-interpreter" "$compiler" --run-xmlf "$work/$name.compile.stdout"
   cmp "$fixtures/runtime/$name.expected" "$work/$name.interpreter.stdout" || fail "$name source interpreter differs"
   cmp "$fixtures/runtime/$name.expected" "$work/$name.target-interpreter.stdout" || fail "$name target interpreter differs"
-  success "$name.emit" "$compiler" --xmlf-to-llvm-io-gc "$work/$name.compile.stdout"
-  python3 -B "$root/tools/release/check_async_abi.py" "$work/$name.emit.stdout" >/dev/null || fail "$name lacks current ABI guard"
-  success "$name.link" "$cc" -O2 -Wno-override-module -x ir "$work/$name.emit.stdout" -x none "$work/runtime.o" "${libs[@]}" -o "$work/$name.native"
+  if [ "$backend" = mlf-ncg ]; then
+    success "$name.emit" "$compiler" --xmlf-to-object-io --object "$work/$name.emit.o" --target "$target_triple" "$work/$name.compile.stdout"
+    test -s "$work/$name.emit.o" || fail "$name did not produce an object"
+    nm -u "$work/$name.emit.o" | grep -Eq '(^|[[:space:]])_?mlf_require_runtime_v10_abi([[:space:]]|$)' || fail "$name lacks current ABI guard"
+    success "$name.link" "$cc" -O2 "$work/$name.emit.o" "$work/runtime.o" "${libs[@]}" -o "$work/$name.native"
+  else
+    success "$name.emit" "$compiler" --xmlf-to-llvm-io-gc "$work/$name.compile.stdout"
+    python3 -B "$root/tools/release/check_async_abi.py" "$work/$name.emit.stdout" >/dev/null || fail "$name lacks current ABI guard"
+    success "$name.link" "$cc" -O2 -Wno-override-module -x ir "$work/$name.emit.stdout" -x none "$work/runtime.o" "${libs[@]}" -o "$work/$name.native"
+  fi
   success "$name.native" "$work/$name.native"
   cmp "$fixtures/runtime/$name.expected" "$work/$name.native.stdout" || fail "$name native differs"
   mlf_case_result pass 0
@@ -157,13 +197,20 @@ targets=0
 for source in "$fixtures"/target-negative/*.xmlf; do
   name=$(basename "$source" .xmlf)
   selected_target=false
-  for mode in check run-xmlf xmlf-to-llvm; do
+  native_target_mode=xmlf-to-llvm
+  if [ "$backend" = mlf-ncg ]; then native_target_mode=xmlf-to-object; fi
+  for mode in check run-xmlf "$native_target_mode"; do
     mlf_case_selected "async-completion/target-rejection/$name/$mode" || continue
     mlf_case_start "async-completion/target-rejection/$name/$mode"
     selected_target=true
     label="target-$name-$mode"
     status=0
-    run "$label" "$compiler" "--$mode" "$source" || status=$?
+    if [ "$mode" = xmlf-to-object ]; then
+      run "$label" "$compiler" --xmlf-to-object --object "$work/$label.o" --target "$target_triple" "$source" || status=$?
+      test ! -e "$work/$label.o" || fail "$name produced an object on rejection"
+    else
+      run "$label" "$compiler" "--$mode" "$source" || status=$?
+    fi
     test "$status" -eq 1 || fail "$mode $name expected target rejection 1, got $status"
     test ! -s "$work/$label.stdout" || fail "$name produced effects/output"
     grep -Eiq '(type|kind|primitive|constructor|argument)' "$work/$label.stderr" || fail "$name unrelated target rejection"
@@ -184,7 +231,7 @@ for label in "${labels[@]}"; do
     mv "$work/observations.tmp" "$work/observations.json"
   done
 done
-jq -n --arg compiler_sha256 "$compiler_hash" --arg clang_sha256 "$cc_hash" \
+jq -n --arg backend "$backend" --arg compiler_sha256 "$compiler_hash" --arg clang_sha256 "$cc_hash" \
   --arg runtime_object_sha256 "$(sha256 "$work/runtime.o")" --arg work "$work" \
   --arg exact "${MLF_TEST_EXACT:-}" --argjson native_proofs "$native_proofs" \
   --argjson source_native_fixtures "$runtime" --argjson source_rejections "$negative" --argjson target_rejections "$targets" \
@@ -192,7 +239,7 @@ jq -n --arg compiler_sha256 "$compiler_hash" --arg clang_sha256 "$cc_hash" \
   --slurpfile inputs "$work/inputs.json" --slurpfile observations "$work/observations.json" \
   '{complete:($exact == ""),source_native_fixtures:$source_native_fixtures,source_rejections:$source_rejections,
     target_rejections:$target_rejections,target_rejection_entrypoints:3,native_proofs:$native_proofs,
-    backends:["source-interpreter","target-interpreter","llvm"],commands:$commands,
+    backends:["source-interpreter","target-interpreter",$backend],commands:$commands,
     compiler_sha256:$compiler_sha256,clang_sha256:$clang_sha256,runtime_object_sha256:$runtime_object_sha256,
     work:$work,seconds:$seconds,timeout_seconds:$timeout_seconds,inputs:$inputs[0],observations:$observations[0]}' > "$output/result.tmp"
 mv "$output/result.tmp" "$output/result.json"

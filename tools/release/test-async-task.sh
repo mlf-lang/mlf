@@ -2,7 +2,33 @@
 # The same checked Task targets run on the current interpreter and LLVM runtime.
 # No seed surrogate, timing-only oracle, or extracted native mock is accepted.
 set -euo pipefail
-test "$#" -eq 2 || { echo 'Usage: test-async-task.sh COMPILER OUTPUT-DIRECTORY' >&2; exit 2; }
+backend_set=false
+backend=${MLF_BACKEND:-llvm}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend=*)
+      if $backend_set; then echo 'Duplicate --backend.' >&2; exit 2; fi
+      backend=${1#--backend=}
+      backend_set=true
+      shift
+      ;;
+    --backend)
+      if $backend_set || [ "$#" -lt 2 ]; then echo 'Invalid --backend option.' >&2; exit 2; fi
+      backend=$2
+      backend_set=true
+      shift 2
+      ;;
+    *) break ;;
+  esac
+done
+case "$backend" in
+  llvm|mlf-ncg) ;;
+  *) echo "Unsupported backend: $backend" >&2; exit 2 ;;
+esac
+if $backend_set || [ -n "${MLF_BACKEND+x}" ]; then
+  export MLF_BACKEND="$backend"
+fi
+test "$#" -eq 2 || { echo 'Usage: test-async-task.sh [--backend=llvm|mlf-ncg] COMPILER OUTPUT-DIRECTORY' >&2; exit 2; }
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 . "$root/tools/testing/native-events.sh"
 . "$root/tools/testing/compiler-diagnostics.sh"
@@ -36,7 +62,7 @@ run() {
  shift
  case $label in
   *.compile) limit=$source_compile_seconds ;;
-  *.interpreter|*.llvm) if [ "$limit" -gt 45 ]; then limit=45; fi ;;
+  *.interpreter|*.llvm|*.mlf-ncg) if [ "$limit" -gt 45 ]; then limit=45; fi ;;
  esac
  labels+=("$label")
  "$@" < /dev/null > "$work/$label.stdout" 2> "$work/$label.stderr" &
@@ -66,7 +92,7 @@ source_hashes=(-n)
 wanted=${MLF_TEST_EXACT:-}
 unset MLF_ASYNC_CASE
 source_rejections=0 cases=0 whitebox_cases=0
-ran_interpreter=false ran_llvm=false
+ran_interpreter=false ran_native=false
 artifact_files=()
 
 for kind in opaque-fiber opaque-task opaque-internal-fiber opaque-internal-task mixed-fiber; do
@@ -101,9 +127,14 @@ case "$wanted" in ''|async-task/parity/*)
  export MLF_ASYNC_FIXTURE="$work/fixture"
  artifact_files+=("$work/fixture")
  ;; esac
-emit_llvm=false
-case "$wanted" in ''|async-task/parity/*/llvm/*)
- emit_llvm=true
+emit_native=false
+target_triple=
+case "$wanted" in ''|async-task/parity/*/"$backend"/*)
+ emit_native=true
+ if [ "$backend" = mlf-ncg ]; then
+  target_triple=$("$clang" -dumpmachine)
+  test -n "$target_triple" || fail 'clang -dumpmachine returned empty triple'
+ fi
  read -r -a cflags <<< "$(pkg-config --cflags gmp)"
  read -r -a libs <<< "$(pkg-config --libs gmp)"
  libs+=(-lm -lpthread)
@@ -133,27 +164,35 @@ for suite in main processes wait-graph guards; do
  artifact_files+=("$work/$suite.compile.stdout")
  success "$suite.check" "$compiler" --check "$work/$suite.compile.stdout"
  cmp "$fixtures/io-unit.type" "$work/$suite.check.stdout" || fail "$suite target type"
- if "$emit_llvm"; then
-  success "$suite.emit" "$compiler" --xmlf-to-llvm-io-gc "$work/$suite.compile.stdout"
-  python3 -B "$root/tools/release/check_async_abi.py" "$work/$suite.emit.stdout" >/dev/null || fail "$suite lacks async ABI guard"
-  success "$suite.link" "$clang" -O2 -Wno-override-module -x ir "$work/$suite.emit.stdout" -x none "$work/runtime.o" "${libs[@]}" -o "$work/$suite.native"
-  artifact_files+=("$work/$suite.emit.stdout" "$work/$suite.native")
- fi
- for backend in interpreter llvm; do
-  prefix="async-task/parity/$suite/$backend"
-  case "$wanted" in ''|"$prefix/"*) ;; *) continue ;; esac
-  mkdir "$work/$suite.$backend"
-  status=0
-  export MLF_ASYNC_WORK="$work/$suite.$backend"
-  if [ "$backend" = interpreter ]; then
-   run "$suite.$backend" "$compiler" --run-xmlf "$work/$suite.compile.stdout" || status=$?
+ if "$emit_native"; then
+  if [ "$backend" = mlf-ncg ]; then
+   success "$suite.emit" "$compiler" --xmlf-to-object-io --object "$work/$suite.emit.o" --target "$target_triple" "$work/$suite.compile.stdout"
+   test -s "$work/$suite.emit.o" || fail "$suite object missing"
+   nm -u "$work/$suite.emit.o" | grep -Eq '(^|[[:space:]])_?mlf_require_runtime_v10_abi([[:space:]]|$)' || fail "$suite lacks async ABI guard"
+   success "$suite.link" "$clang" -O2 "$work/$suite.emit.o" "$work/runtime.o" "${libs[@]}" -o "$work/$suite.native"
+   artifact_files+=("$work/$suite.emit.o" "$work/$suite.native")
   else
-   run "$suite.$backend" "$work/$suite.native" || status=$?
+   success "$suite.emit" "$compiler" --xmlf-to-llvm-io-gc "$work/$suite.compile.stdout"
+   python3 -B "$root/tools/release/check_async_abi.py" "$work/$suite.emit.stdout" >/dev/null || fail "$suite lacks async ABI guard"
+   success "$suite.link" "$clang" -O2 -Wno-override-module -x ir "$work/$suite.emit.stdout" -x none "$work/runtime.o" "${libs[@]}" -o "$work/$suite.native"
+   artifact_files+=("$work/$suite.emit.stdout" "$work/$suite.native")
   fi
-  mlf_report_labeled_output "$prefix" "$oracle_file" "$work/$suite.$backend.stdout" "$status" || fail "$suite.$backend differs from literal oracle"
-  test "$status" -eq 0 && test ! -s "$work/$suite.$backend.stderr" || fail "$suite.$backend failed"
-  if [ "$backend" = interpreter ]; then ran_interpreter=true; else ran_llvm=true; fi
-  echo "PASS $suite $backend"
+ fi
+ for run_backend in interpreter "$backend"; do
+  prefix="async-task/parity/$suite/$run_backend"
+  case "$wanted" in ''|"$prefix/"*) ;; *) continue ;; esac
+  mkdir "$work/$suite.$run_backend"
+  status=0
+  export MLF_ASYNC_WORK="$work/$suite.$run_backend"
+  if [ "$run_backend" = interpreter ]; then
+   run "$suite.$run_backend" "$compiler" --run-xmlf "$work/$suite.compile.stdout" || status=$?
+  else
+   run "$suite.$run_backend" "$work/$suite.native" || status=$?
+  fi
+  mlf_report_labeled_output "$prefix" "$oracle_file" "$work/$suite.$run_backend.stdout" "$status" || fail "$suite.$run_backend differs from literal oracle"
+  test "$status" -eq 0 && test ! -s "$work/$suite.$run_backend.stderr" || fail "$suite.$run_backend failed"
+  if [ "$run_backend" = interpreter ]; then ran_interpreter=true; else ran_native=true; fi
+  echo "PASS $suite $run_backend"
  done
  suite_cases=$(grep -c '^PASS ' "$oracle_file")
  cases=$((cases + suite_cases))
@@ -178,13 +217,13 @@ for label in "${labels[@]}"; do
  done
 done
 jq "${source_hashes[@]}" '$ARGS.named' > "$work/source-inputs.json"
-jq -n --slurpfile inputs "$work/source-inputs.json" --arg exact "${MLF_TEST_EXACT:-}" --arg compiler_sha256 "$compiler_hash" --arg work "$work" \
+jq -n --slurpfile inputs "$work/source-inputs.json" --arg exact "${MLF_TEST_EXACT:-}" --arg backend "$backend" --arg compiler_sha256 "$compiler_hash" --arg work "$work" \
  --arg core_sha256 "$(sha256 "$root/libraries/mlf-async/Async/Task/Core.hs")" \
  --argjson cases "$cases" --argjson source_rejections "$source_rejections" --argjson whitebox_cases "$whitebox_cases" \
- --argjson interpreter "$ran_interpreter" --argjson llvm "$ran_llvm" \
+ --argjson interpreter "$ran_interpreter" --argjson native "$ran_native" \
  --slurpfile observations "$work/observations.json" --slurpfile artifacts "$work/artifacts.json" \
  '{complete:($exact == ""),cases:$cases,source_rejections:$source_rejections,whitebox_cases:$whitebox_cases,
- backends:[if $interpreter then "interpreter" else empty end, if $llvm then "llvm" else empty end],
+ backends:[if $interpreter then "interpreter" else empty end, if $native then $backend else empty end],
  source_inputs:$inputs[0],compiler_sha256:$compiler_sha256,work:$work,whitebox_source_sha256:$core_sha256,whitebox_source:"libraries/mlf-async/Async/Task/Core.hs",
  observations:$observations[0],artifacts:$artifacts[0]}' > "$output/result.tmp"
 mv "$output/result.tmp" "$output/result.json"

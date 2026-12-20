@@ -111,6 +111,117 @@ class RunBatchTests(unittest.TestCase):
         self.assertIn("release-metadata: pass", combined)
         self.assertIn("release-harness-inventory: pass", combined)
 
+    def test_backend_id_replacements_and_static_baseline_guards(self):
+        catalog = runner.read_catalog()
+        expected_counts = {
+            "tuple-list-native": 2,
+            "async-completion": 37,
+            "async-completion-full": 39,
+            "async-process": 30,
+            "async-task": 68,
+            "candidate-smoke-cli": 8,
+        }
+        self.assertEqual(sum(expected_counts.values()), 184)
+        for suite, count in expected_counts.items():
+            spec = catalog[suite]
+            llvm_ids = runner.declared_ids(spec, [], {})
+            self.assertEqual(len(llvm_ids), count, suite)
+            self.assertEqual(llvm_ids, spec["ids"], suite)
+            # Explicit --backend=llvm overrides inherited MLF_BACKEND=mlf-ncg.
+            self.assertEqual(runner.declared_ids(spec, ["--backend=llvm"], {"MLF_BACKEND": "mlf-ncg"}), llvm_ids)
+            ncg_ids = runner.declared_ids(spec, ["--backend=mlf-ncg"], {})
+            self.assertEqual(len(ncg_ids), count, suite)
+            self.assertNotEqual(ncg_ids, llvm_ids, suite)
+            self.assertEqual(runner.declared_ids(spec, [], {"MLF_BACKEND": "mlf-ncg"}), ncg_ids)
+        self.assertEqual(
+            runner.declared_ids(catalog["tuple-list-native"], ["--backend=mlf-ncg"], {}),
+            ["tuple-list-native/interpreter", "tuple-list-native/mlf-ncg"],
+        )
+        self.assertIn(
+            "async-completion/target-rejection/wrong-kind/xmlf-to-object",
+            runner.declared_ids(catalog["async-completion-full"], ["--backend=mlf-ncg"], {}),
+        )
+        self.assertIn(
+            "async-completion/native/completion_cell_tests",
+            runner.declared_ids(catalog["async-completion-full"], ["--backend=mlf-ncg"], {}),
+        )
+        self.assertIn(
+            "async-process/panic-cleanup/mlf-ncg",
+            runner.declared_ids(catalog["async-process"], ["--backend=mlf-ncg"], {}),
+        )
+        self.assertIn(
+            "async-task/parity/guards/mlf-ncg/guards-task-selection",
+            runner.declared_ids(catalog["async-task"], ["--backend=mlf-ncg"], {}),
+        )
+        self.assertIn(
+            "candidate-smoke-cli/interpreter-and-mlf-ncg/unbounded-integers",
+            runner.declared_ids(catalog["candidate-smoke-cli"], ["--backend=mlf-ncg"], {}),
+        )
+        # Cross-backend --exact is rejected before launching any child process.
+        with tempfile.TemporaryDirectory() as tmp:
+            err = io.StringIO()
+            with patch.object(runner, "execute") as mock_execute, patch("sys.stderr", err):
+                code = runner.main([
+                    "tuple-list-native", "--exact", "tuple-list-native/llvm",
+                    "--report", str(Path(tmp) / "cross.json"), "--", "--backend=mlf-ncg",
+                ])
+            self.assertEqual(code, 2)
+            self.assertIn("unknown case: tuple-list-native/llvm", err.getvalue())
+            mock_execute.assert_not_called()
+
+            # Missing/dropped event fails closed with missing_ids populated.
+            fake_drop = Path(tmp) / "drop.py"
+            fake_drop.write_text(
+                "import os\n"
+                "with open(os.environ['MLF_TEST_EVENTS'], 'a') as f:\n"
+                "    f.write('{\"id\":\"s/a\",\"status\":\"pass\",\"observed_exit\":0}\\n')\n",
+                encoding="utf-8",
+            )
+            drop_spec = {"kind": "events", "command": [sys.executable, "-B", str(fake_drop)], "ids": ["s/a", "s/b"], "exact": True}
+            drop_report = Path(tmp) / "drop.json"
+            with patch.object(runner, "read_catalog", return_value={"drop": drop_spec}), patch("sys.stderr", io.StringIO()):
+                code = runner.main(["drop", "--report", str(drop_report)])
+            self.assertNotEqual(code, 0)
+            drop_data = json.loads(drop_report.read_text(encoding="utf-8"))
+            self.assertFalse(drop_data["complete"])
+            self.assertEqual(drop_data["status"], "fail")
+            self.assertEqual(drop_data["missing_ids"], ["s/b"])
+
+            # Unknown same-prefix event fails with protocol_error.
+            fake_unknown = Path(tmp) / "unknown.py"
+            fake_unknown.write_text(
+                "import os\n"
+                "with open(os.environ['MLF_TEST_EVENTS'], 'a') as f:\n"
+                "    f.write('{\"id\":\"s/a\",\"status\":\"pass\",\"observed_exit\":0}\\n')\n"
+                "    f.write('{\"id\":\"s/unexpected\",\"status\":\"pass\",\"observed_exit\":0}\\n')\n",
+                encoding="utf-8",
+            )
+            unk_spec = {"kind": "events", "command": [sys.executable, "-B", str(fake_unknown)], "ids": ["s/a"], "exact": True}
+            unk_report = Path(tmp) / "unk.json"
+            with patch.object(runner, "read_catalog", return_value={"unk": unk_spec}), patch("sys.stderr", io.StringIO()):
+                code = runner.main(["unk", "--report", str(unk_report)])
+            self.assertNotEqual(code, 0)
+            unk_data = json.loads(unk_report.read_text(encoding="utf-8"))
+            self.assertFalse(unk_data["complete"])
+            self.assertEqual(unk_data["status"], "fail")
+            self.assertIn("s/unexpected", unk_data.get("protocol_error", ""))
+
+            # async-completion-full rejects --language-only with exit 2.
+            full_report = Path(tmp) / "full.json"
+            completed = subprocess.run(
+                [sys.executable, "-B", str(HERE / "run.py"), "async-completion-full",
+                 "--report", str(full_report), "--", "--language-only"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(completed.returncode, 2, completed.stderr)
+            full_data = json.loads(full_report.read_text(encoding="utf-8"))
+            self.assertFalse(full_data["complete"])
+            self.assertEqual(full_data["status"], "fail")
+            self.assertEqual(len(full_data["missing_ids"]), 39)
+
 
 if __name__ == "__main__":
     unittest.main()

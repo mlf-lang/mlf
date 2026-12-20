@@ -248,31 +248,51 @@ def download(route, output):
     subprocess.run(command, stdout=output, timeout=45, check=True)
 
 
-def variant(kind, level):
+def resolve_suite_backend(kind, backend=None, target=None):
+    if target == '':
+        target = None
+    if kind != 'suite':
+        require(backend in (None, '', 'llvm') and target is None,
+                'backend and target apply only to suite cache')
+        return 'llvm', None
+    suite = backend_suite()
+    backend = suite.env_backend() if backend is None else suite.normalize_backend(backend)
+    target = suite.normalize_target(target)
+    if backend == 'llvm':
+        require(target is None, 'llvm suite cache does not accept target')
+        return 'llvm', None
+    return 'mlf-ncg', target or suite.default_mlf_ncg_target(os.environ['RUNNER_OS'], os.environ['RUNNER_ARCH'])
+
+
+def variant(kind, level, *, backend=None, target=None):
+    backend, resolved_target = resolve_suite_backend(kind, backend, target)
     if kind == 'suite':
         require(level in ('0', '2'), 'backend suite requires O0 or O2')
-        return 'suite'
+        if backend == 'llvm':
+            return 'suite'
+        return f'suite-{backend}-{resolved_target}'
     require(kind in ('objects', 'prefix'), 'unsupported cross-run cache')
     return 'prefix' if kind == 'prefix' else 'objects-O' + level
 
 
-def producer(kind, level):
-    name = variant(kind, level)
-    if name == 'suite':
+def producer(kind, level, *, backend=None, target=None):
+    variant(kind, level, backend=backend, target=target)
+    if kind == 'suite':
         return 'backends-suite', 'Prepare shared backend suite'
+    name = variant(kind, level)
     if name == 'objects-O0':
         return 'ghc-o0', 'Prepare shared GHC O0'
     return 'ghc-o2', 'Prepare shared GHC O2'
 
 
-def completed_producer(base, run, kind, level):
+def completed_producer(base, run, kind, level, *, backend=None, target=None):
     route = f"{base}/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
     listing = api(route)
     jobs = list(listing['jobs'])
     total = listing['total_count']
     for page in range(2, (total + 99) // 100 + 1):
         jobs.extend(api(f'{route}&page={page}')['jobs'])
-    matches = [job for job in jobs if job['name'] == producer(kind, level)[1]]
+    matches = [job for job in jobs if job['name'] == producer(kind, level, backend=backend, target=target)[1]]
     require(len(jobs) == total and len(matches) == 1, 'missing unique producer job')
     job = matches[0]
     require(job['run_id'] == run['id'] and job['run_attempt'] == run['run_attempt']
@@ -312,18 +332,21 @@ def module_key():
     return content.hexdigest()
 
 
-def cache_family(kind, level):
+def cache_family(kind, level, *, backend=None, target=None):
+    backend, resolved_target = resolve_suite_backend(kind, backend, target)
     if kind == 'suite':
         suite = backend_suite()
-        fields = suite.context()
+        fields = suite.context(backend=backend, target=resolved_target)
         for name in ('GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT'):
             del fields[name]
         commands = dict(suite.tool_commands(), runner=suite.runner())
-        fields['format'] = suite.FORMAT
+        fields['format'] = suite.FORMAT if backend == 'llvm' else suite.CLOSURE_FORMAT
         fields['optimization'] = level
         fields['tools'] = {name: suite.tool_identity(command) for name, command in commands.items()}
         fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
-        return f'mlf-backends-suite-v1-{fingerprint}-'
+        if backend == 'llvm':
+            return f'mlf-backends-suite-v1-{fingerprint}-'
+        return f'mlf-backends-suite-v1-mlf-ncg-{resolved_target}-{fingerprint}-'
     fields = identity(kind, level)
     if kind == 'objects':
         fields['builder'] = digest(ROOT / 'tools/shared/build.py')
@@ -331,8 +354,8 @@ def cache_family(kind, level):
     return f'mlf-ghc-v2-{variant(kind, level)}-{fingerprint}-'
 
 
-def cache_keys(kind, level):
-    family = cache_family(kind, level)
+def cache_keys(kind, level, *, backend=None, target=None):
+    family = cache_family(kind, level, backend=backend, target=target)
     if kind == 'suite':
         source_id = os.environ['GITHUB_SHA']
         require(re.fullmatch('[0-9a-f]{40}', source_id), 'invalid source SHA')
@@ -359,14 +382,18 @@ def needs_save(kind, source):
                 and cache.get('status') == 'reused' and cache.get('recompiled') == [])
 
 
-def verify_authority(kind, level):
+def verify_authority(kind, level, *, backend=None, target=None):
     # A cache in the pull request merge-ref scope can shadow a main cache.
     # Authenticate its bytes against the successful main producer, independently
     # of anything inside the restored path. Match the digest receipt to the
     # upload in the exact producer job before opening the cache.
+    backend, resolved_target = resolve_suite_backend(kind, backend, target)
     key = os.environ['MATCHED_KEY']
     source = r'[0-9a-f]{40}' if kind == 'suite' else r'[a-z0-9]+'
-    match = re.fullmatch(re.escape(cache_family(kind, level)) + source + r'-([1-9][0-9]*)-([1-9][0-9]*)', key)
+    match = re.fullmatch(
+        re.escape(cache_family(kind, level, backend=backend, target=resolved_target)) + source + r'-([1-9][0-9]*)-([1-9][0-9]*)',
+        key,
+    )
     require(match, 'unknown cache key')
     run_id, attempt = match.groups()
     repo = os.environ['GITHUB_REPOSITORY']
@@ -377,7 +404,7 @@ def verify_authority(kind, level):
             and run['path'] == '.github/workflows/ci.yml'
             and run['repository']['full_name'] == run['head_repository']['full_name'] == repo,
             'cache producer is not main push CI')
-    name = f'ghc-authority-{variant(kind, level)}-{attempt}'
+    name = f'ghc-authority-{variant(kind, level, backend=backend, target=resolved_target)}-{attempt}'
     matches = [a for a in api(f'{base}/runs/{run_id}/artifacts?name={name}')['artifacts']
                if a['name'] == name and not a['expired']]
     require(len(matches) == 1, 'missing unique cache authority')
@@ -386,7 +413,7 @@ def verify_authority(kind, level):
     require(origin['id'] == run['id'] and origin['head_sha'] == run['head_sha']
             and origin['repository_id'] == origin['head_repository_id'] == run['repository']['id']
             and run['head_repository']['id'] == run['repository']['id'], 'authority origin mismatch')
-    job = completed_producer(base, run, kind, level)
+    job = completed_producer(base, run, kind, level, backend=backend, target=resolved_target)
     with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
         log = Path(tmp) / 'publisher.log'
         with log.open('wb') as stream:
@@ -402,20 +429,31 @@ def verify_authority(kind, level):
                     'unexpected authority contents')
             record = json.loads(outer.read(member))
     require(record['key'] == key and record['sha'] == run['head_sha']
-            and record['job'] == producer(kind, level)[0], 'cache origin mismatch')
+            and record['job'] == producer(kind, level, backend=backend, target=resolved_target)[0],
+            'cache origin mismatch')
     receipt = dict(record, run_id=run_id, attempt=attempt, authority=artifact['id'], job_id=job['id'])
     if kind == 'suite':
         require(key.endswith(f"-{run['head_sha']}-{run_id}-{attempt}"), 'suite key source differs')
+        if backend == 'llvm':
+            require(record.get('backend', 'llvm') == 'llvm' and 'target' not in record and 'codegen' not in record,
+                    'unexpected mlf-ncg fields in llvm suite authority')
+        else:
+            suite = backend_suite()
+            require(record.get('backend') == 'mlf-ncg' and record.get('target') == resolved_target,
+                    'mlf-ncg suite authority backend or target mismatch')
+            suite.validate_codegen(record.get('codegen'), expected_target=resolved_target)
         receipt['authority_digest'] = artifact['digest']
     return receipt
 
 
-def restore_prior(kind, level):
-    record = verify_authority(kind, level)
+def restore_prior(kind, level, *, backend=None, target=None):
+    backend, resolved_target = resolve_suite_backend(kind, backend, target)
+    record = verify_authority(kind, level, backend=backend, target=resolved_target)
     path = archive_path(kind)
     require(path.is_file() and not path.is_symlink(), 'missing regular cache payload')
     if kind == 'suite':
-        result = backend_suite().restore(path, record['digest'], ROOT / '.mlf-build/cache', main_authority=record)
+        result = backend_suite().restore(path, record['digest'], ROOT / '.mlf-build/cache',
+                                         main_authority=record, backend=backend, target=resolved_target)
         print(json.dumps(dict(result, **record), sort_keys=True))
         return True
     hit = restore_receipt(kind)
@@ -449,14 +487,25 @@ def main():
     parser.add_argument('kind', choices=['prefix', 'objects', 'shared', 'suite'])
     parser.add_argument('level', choices=['0', '2'])
     parser.add_argument('--check-installed', action='store_true', help='also authenticate the consumer SDK')
+    parser.add_argument('--backend', choices=('llvm', 'mlf-ncg'), default=None)
+    parser.add_argument('--target', default=None)
     args = parser.parse_args()
     started = time.monotonic()
+    if args.kind != 'suite':
+        require(args.backend in (None, 'llvm') and (args.target is None or args.target == ''),
+                'backend and target apply only to suite cache')
+    else:
+        effective_backend = backend_suite().env_backend() if args.backend is None else args.backend
+        if effective_backend == 'llvm':
+            require(args.target is None or args.target == '', 'llvm suite cache does not accept target')
+    if args.target:
+        backend_suite().normalize_target(args.target)
     if args.kind == 'suite':
         require(args.level in ('0', '2') and args.action in ('restore', 'keys', 'authorize'),
                 'use the current manager report and backend_suite_cache.py to pack the suite')
     if args.action == 'keys':
         try:
-            family, source, key = cache_keys(args.kind, args.level)
+            family, source, key = cache_keys(args.kind, args.level, backend=args.backend, target=args.target)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             if os.environ['OPERATION'] != 'restore':
                 raise
@@ -465,28 +514,44 @@ def main():
         save = os.environ['OPERATION'] == 'save' and needs_save(args.kind, source)
         with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
             for label, value in [('save', str(save).lower()), ('family', family), ('source', source), ('key', key),
-                                 ('variant', variant(args.kind, args.level))]:
+                                 ('variant', variant(args.kind, args.level, backend=args.backend, target=args.target))]:
                 print(f'{label}={value}', file=outputs)
     elif args.action == 'authorize':
         require(os.environ['GITHUB_EVENT_NAME'] == 'push' and os.environ['GITHUB_REF'] == 'refs/heads/main',
                 'only main push CI may issue cache authority')
-        logical_job = producer(args.kind, args.level)[0]
+        logical_job = producer(args.kind, args.level, backend=args.backend, target=args.target)[0]
         require(os.environ['GITHUB_JOB'] == logical_job, 'unexpected cache publisher')
         key = os.environ['CACHE_KEY']
         path = archive_path(args.kind)
         seal = digest(path)
+        record = {'sha': os.environ['GITHUB_SHA'], 'key': key, 'digest': seal, 'job': logical_job}
         if args.kind == 'suite':
+            backend, resolved_target = resolve_suite_backend(args.kind, args.backend, args.target)
             repo = os.environ['GITHUB_REPOSITORY']
             require(os.environ['GITHUB_WORKFLOW_REF'] == f'{repo}/.github/workflows/ci.yml@refs/heads/main',
                     'only main CI may issue suite authority')
-            require(key == cache_keys('suite', args.level)[2] and seal == os.environ['EXPECTED_SHA256'],
+            require(key == cache_keys('suite', args.level, backend=backend, target=resolved_target)[2]
+                    and seal == os.environ['EXPECTED_SHA256'],
                     'suite candidate differs from current run key or packed digest')
             with zipfile.ZipFile(path) as archive:
                 manifest = json.loads(archive.read('manifest.json'))
             suite = backend_suite()
-            require(manifest['format'] in (suite.FORMAT, suite.CLOSURE_FORMAT) and manifest['context'] == suite.context(),
-                    'suite candidate was not issued by this run')
-        record = {'sha': os.environ['GITHUB_SHA'], 'key': key, 'digest': seal, 'job': logical_job}
+            if backend == 'llvm':
+                require(manifest['format'] in (suite.FORMAT, suite.CLOSURE_FORMAT)
+                        and manifest['context'] == suite.context()
+                        and manifest.get('backend', 'llvm') == 'llvm'
+                        and 'target' not in manifest and 'codegen' not in manifest,
+                        'suite candidate was not issued by this run')
+            else:
+                require(manifest['format'] == suite.CLOSURE_FORMAT
+                        and manifest['context'] == suite.context(backend='mlf-ncg', target=resolved_target),
+                        'suite candidate was not issued by this run')
+                require(manifest.get('backend') == 'mlf-ncg' and manifest.get('target') == resolved_target,
+                        'suite candidate backend or target differs')
+                codegen = suite.validate_codegen(manifest.get('codegen'), expected_target=resolved_target)
+                record['backend'] = 'mlf-ncg'
+                record['target'] = resolved_target
+                record['codegen'] = codegen
         (path.parent / (args.kind + '-authority.json')).write_text(json.dumps(record) + '\n')
     elif args.action == 'pack':
         pack(args.kind, args.level)
@@ -496,7 +561,7 @@ def main():
     else:
         require(args.kind in ('prefix','objects','suite'), 'shared executables must come from this run')
         try:
-            hit = restore_prior(args.kind, args.level)
+            hit = restore_prior(args.kind, args.level, backend=args.backend, target=args.target)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, EOFError,
                 subprocess.SubprocessError, tarfile.TarError, zipfile.BadZipFile, zlib.error) as exc:
             print(f'Optional {args.kind} cache unavailable: {exc}')
