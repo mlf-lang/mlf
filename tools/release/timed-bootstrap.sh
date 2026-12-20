@@ -3,11 +3,64 @@
 set -euo pipefail
 test "$(uname -s):$(uname -m)" = Darwin:arm64
 scripts=$(cd -- "$(dirname -- "$0")" && pwd)
-build=${1:-.mlf-build/bootstrap-stage1}
-mode=${2:-whole}
-case "$#:$mode" in 0:whole|1:whole|2:--through-manager|2:--from-manager) ;;
-  *) echo 'Usage: timed-bootstrap.sh [BUILD [--through-manager|--from-manager]]' >&2; exit 2 ;;
-esac
+usage='Usage: timed-bootstrap.sh [--backend=llvm|mlf-ncg] [BUILD [--through-manager|--from-manager]]'
+backend=llvm
+seen_backend=0
+build=
+saw_build=0
+mode=whole
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend=*)
+      if [ "$seen_backend" -eq 1 ]; then
+        echo 'Duplicate --backend option.' >&2
+        exit 2
+      fi
+      backend=${1#--backend=}
+      case "$backend" in
+        llvm|mlf-ncg) ;;
+        *) echo "Invalid --backend value: $backend" >&2; exit 2 ;;
+      esac
+      seen_backend=1
+      shift
+      ;;
+    --through-manager|--from-manager)
+      if [ "$mode" != whole ]; then
+        echo 'Conflicting or duplicate manager checkpoint mode.' >&2
+        exit 2
+      fi
+      mode=$1
+      shift
+      ;;
+    -*)
+      echo "$usage" >&2
+      exit 2
+      ;;
+    *)
+      if [ "$saw_build" -eq 1 ] || [ -z "$1" ]; then
+        echo "$usage" >&2
+        exit 2
+      fi
+      build=$1
+      saw_build=1
+      shift
+      ;;
+  esac
+done
+if [ "$mode" != whole ] && [ "$saw_build" -eq 0 ]; then
+  echo "$usage" >&2
+  exit 2
+fi
+if [ "$saw_build" -eq 0 ]; then
+  build=.mlf-build/bootstrap-stage1
+fi
+if [ "$backend" = mlf-ncg ]; then
+  test -f shared-sources.json || { echo 'A shared-source checkout is required for --backend=mlf-ncg.' >&2; exit 2; }
+fi
+backend_args=()
+if [ "$backend" = mlf-ncg ]; then
+  backend_args=(--backend=mlf-ncg)
+fi
 if [ "$mode" != whole ]; then
   test -f shared-sources.json || { echo 'A shared-source checkout is required for a manager checkpoint.' >&2; exit 2; }
   if [ -n "${MLF_COMPILER:-}${MLF_PACKAGE_MANAGER:-}${MLF_GHC_BUILD_DIR:-}${MLF_BUILD_RUNNER:-}" ]; then
@@ -53,14 +106,14 @@ if [ "$mode" != whole ] && [ "$GC_FREE_SPACE_DIVISOR" != 1 ]; then
 fi
 if [ "$mode" = --from-manager ]; then
   test ! -s "$MLF_TEST_EVENTS" || { echo 'Expected a fresh dispatcher event sink.' >&2; exit 1; }
-  python3 -B "$scripts/verify-bootstrap-bridge.py" "$build" resume
+  python3 -B "$scripts/verify-bootstrap-bridge.py" "$build" resume --backend "$backend"
   # Keep the producer's original coordinate system with its unmodified timings.
   mv "$build/timing/context.json" "$build/timing/bridge-context.json"
   mv "$build/timing/host.txt" "$build/timing/bridge-host.txt"
   cat "$build/bridge.events.jsonl" >> "$MLF_TEST_EVENTS"
   export MLF_COMPILER="$build/current-seed/bin/emlf" MLF_PACKAGE_MANAGER="$build/current-seed/bin/mlfpkg"
 elif [ -z "${MLF_COMPILER:-}" ] && [ -z "${MLF_PACKAGE_MANAGER:-}" ]; then
-  "$scripts/bootstrap-manager.sh" "$build/current-seed"
+  "$scripts/bootstrap-manager.sh" ${backend_args[@]+"${backend_args[@]}"} "$build/current-seed"
   export MLF_COMPILER="$build/current-seed/bin/emlf"
   export MLF_PACKAGE_MANAGER="$build/current-seed/bin/mlfpkg"
 fi
@@ -96,12 +149,13 @@ fi
   git status --porcelain
 } > "$MLF_TIMING_DIR/host.txt"
 jq -n --arg commit "$(git rev-parse HEAD)" \
+  --arg backend "$backend" \
   --arg compiler "$MLF_TIMING_COMPILER" --arg compiler_hash "$(shasum -a 256 "$MLF_TIMING_COMPILER" | awk '{print $1}')" \
   --arg manager "$MLF_PACKAGE_MANAGER" --arg manager_hash "$(shasum -a 256 "$MLF_PACKAGE_MANAGER" | awk '{print $1}')" \
   --arg clang "$MLF_TIMING_CLANG" --arg clang_hash "$(shasum -a 256 "$MLF_TIMING_CLANG" | awk '{print $1}')" \
   --arg divisor "$GC_FREE_SPACE_DIVISOR" --arg initial "${GC_INITIAL_HEAP_SIZE:-}" --arg maximum "${GC_MAXIMUM_HEAP_SIZE:-}" \
   --argjson budget "$MLF_BOOTSTRAP_MAX_RSS_BYTES" \
-  '{commit:$commit,compiler:{path:$compiler,sha256:$compiler_hash},seed_manager:{path:$manager,sha256:$manager_hash},clang:{path:$clang,sha256:$clang_hash},gc_environment:{GC_FREE_SPACE_DIVISOR:$divisor,GC_INITIAL_HEAP_SIZE:$initial,GC_MAXIMUM_HEAP_SIZE:$maximum},memory_budget_bytes:$budget,rss_units:"bytes",time_resolution_seconds:0.01}' > "$MLF_TIMING_DIR/context.json"
+  '{commit:$commit,backend:$backend,compiler:{path:$compiler,sha256:$compiler_hash},seed_manager:{path:$manager,sha256:$manager_hash},clang:{path:$clang,sha256:$clang_hash},gc_environment:{GC_FREE_SPACE_DIVISOR:$divisor,GC_INITIAL_HEAP_SIZE:$initial,GC_MAXIMUM_HEAP_SIZE:$maximum},memory_budget_bytes:$budget,rss_units:"bytes",time_resolution_seconds:0.01}' > "$MLF_TIMING_DIR/context.json"
 if [ "$mode" != --from-manager ]; then release_pass; fi
 tail -n +1 -f "$MLF_TIMING_DIR/events.log" &
 logger=$!
@@ -123,7 +177,7 @@ if [ -f shared-sources.json ]; then
   # Measure the native manager rebuild separately from the GHC seed producer.
   if [ "$mode" != --from-manager ]; then
     MLF_COMPILER="$MLF_TIMING_COMPILER" CC="$MLF_TIMING_DIR/bin/clang" \
-      "$MLF_TIMING_DRIVER" "$MLF_TIMING_DIR" manager-bootstrap "$scripts/bootstrap-manager.sh" "$build/manager-bootstrap"
+      "$MLF_TIMING_DRIVER" "$MLF_TIMING_DIR" manager-bootstrap "$scripts/bootstrap-manager.sh" ${backend_args[@]+"${backend_args[@]}"} "$build/manager-bootstrap"
     MLF_TIMING_COMPILER=$(realpath "$(cat "$build/manager-bootstrap/compiler.path")")
   fi
   export MLF_PACKAGE_MANAGER="$build/manager-bootstrap/bin/mlfpkg"
@@ -164,7 +218,7 @@ fi
 mv "$MLF_TIMING_DIR/context.tmp" "$MLF_TIMING_DIR/context.json"
 if [ "$mode" != --from-manager ]; then release_pass; fi
 if [ "$mode" = --through-manager ]; then
-  python3 -B "$scripts/verify-bootstrap-bridge.py" "$build" producer
+  python3 -B "$scripts/verify-bootstrap-bridge.py" "$build" producer --backend "$backend"
   # A checkpoint carries raw samples. Only the full root publishes a budget verdict.
   summarized=1
   exit 0
@@ -172,7 +226,54 @@ fi
 release_begin bootstrap/macos/fresh-candidate
 "$MLF_TIMING_DRIVER" "$MLF_TIMING_DIR" package-manager "$PWD/mlfpkg" \
   --compiler "$root_compiler" --clang "$MLF_TIMING_DIR/bin/clang" \
-  --runtime "$PWD/runtime/mlf_runtime.c" --timeout 21600 --locked --build-dir "$build" build
+  --runtime "$PWD/runtime/mlf_runtime.c" ${backend_args[@]+"${backend_args[@]}"} \
+  --timeout 21600 --locked --build-dir "$build" build
+if [ "$backend" = mlf-ncg ]; then
+  test -f "$build/build-report.json" || { echo 'Missing root build-report.json for mlf-ncg.' >&2; exit 1; }
+fi
+if [ -f "$build/build-report.json" ]; then
+  if [ "$backend" = mlf-ncg ]; then
+    jq -e '.complete == true and .implementation == "MLF" and .toolchain.backend == "mlf-ncg"' "$build/build-report.json" >/dev/null
+    python3 -B - "$PWD" "$build" "$root_compiler" "$MLF_TIMING_DIR/bin/clang" <<'PY'
+import importlib.util
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+build = Path(sys.argv[2])
+expected_compiler = sys.argv[3]
+expected_clang = sys.argv[4]
+
+spec = importlib.util.spec_from_file_location("arm64_audit", root / "tools/shared/arm64_audit.py")
+arm64_audit = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(arm64_audit)
+
+report = json.loads((build / "build-report.json").read_text())
+tc = report["toolchain"]
+compiler_path = tc["compiler"]["path"]
+clang_path = tc["clang"]["path"]
+if Path(compiler_path).resolve() != Path(expected_compiler).resolve():
+    raise ValueError(f"root report compiler mismatch: {compiler_path} != {expected_compiler}")
+if Path(clang_path).resolve() != Path(expected_clang).resolve():
+    raise ValueError(f"root report clang mismatch: {clang_path} != {expected_clang}")
+libraries = sum(j["kind"] == "library" for s in report["scheduler"] for j in s["jobs"])
+programs = len(report["pending-publications"])
+if programs < 1:
+    raise ValueError("missing root publications")
+arm64_audit.pack_trace(
+    report,
+    compiler_path,
+    clang_path,
+    str(root / "runtime/mlf_runtime.c"),
+    libraries=libraries,
+    programs=programs,
+)
+PY
+  else
+    jq -e '(.toolchain.backend // "llvm") != "mlf-ncg"' "$build/build-report.json" >/dev/null
+  fi
+fi
 release_pass
 release_begin bootstrap/macos/native-helper
 "$MLF_TIMING_DRIVER" "$MLF_TIMING_DIR" native-helper "$scripts/ensure-build-runner.sh" "$build/bin" "$MLF_TIMING_CLANG"

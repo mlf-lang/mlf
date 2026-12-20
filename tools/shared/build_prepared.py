@@ -77,6 +77,7 @@ def main():
     p.add_argument('--no-prelude', action='store_true')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--native-config', type=Path, help='install fixed native library/runtime from exact JSON toolchain flags')
+    p.add_argument('--backend', choices=('llvm', 'mlf-ncg'), help='select native library installation backend')
     p.add_argument('--ghc', default='ghc')
     p.add_argument('--ghc-jobs', type=int, choices=(1, 2, 4), default=1)
     p.add_argument('--cc', default='cc')
@@ -116,6 +117,7 @@ def main():
     run([tool / 'regenerate.py', '--job', job])
     if a.native_config:
         run([owned / 'tools/shared/native_install.py', '--job', job, '--config', a.native_config.resolve(),
+             *(['--backend', a.backend] if a.backend is not None else []),
              *(['--share-native-modules', ghc, cc] if handoff else [])])
     compiler = job if a.compiler_at_root else job / 'compiler'
     if a.compiler_at_root:

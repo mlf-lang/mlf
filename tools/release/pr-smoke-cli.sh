@@ -1,7 +1,33 @@
 #!/usr/bin/env bash
 # Exercise the candidate CLI directly, without compiling a test harness.
 set -euo pipefail
-test "$#" -eq 2 || { printf '%s\n' 'Usage: pr-smoke-cli.sh COMPILER OUTPUT-DIRECTORY' >&2; exit 2; }
+backend_set=false
+backend=${MLF_BACKEND:-llvm}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend=*)
+      if $backend_set; then printf '%s\n' 'Duplicate --backend.' >&2; exit 2; fi
+      backend=${1#--backend=}
+      backend_set=true
+      shift
+      ;;
+    --backend)
+      if $backend_set || [ "$#" -lt 2 ]; then printf '%s\n' 'Invalid --backend option.' >&2; exit 2; fi
+      backend=$2
+      backend_set=true
+      shift 2
+      ;;
+    *) break ;;
+  esac
+done
+case "$backend" in
+  llvm|mlf-ncg) ;;
+  *) printf 'Unsupported backend: %s\n' "$backend" >&2; exit 2 ;;
+esac
+if $backend_set || [ -n "${MLF_BACKEND+x}" ]; then
+  export MLF_BACKEND="$backend"
+fi
+test "$#" -eq 2 || { printf '%s\n' 'Usage: pr-smoke-cli.sh [--backend=llvm|mlf-ncg] COMPILER OUTPUT-DIRECTORY' >&2; exit 2; }
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 . "$root/tools/testing/compiler-diagnostics.sh"
 if [ "${MLF_TEST_SUITE:-}" = candidate-smoke-cli ]; then
@@ -121,8 +147,13 @@ read -r -a cflags <<< "$pkg_cflags"
 read -r -a libs <<< "$pkg_libs"
 success runtime /dev/null "$clang" -O2 -std=c11 -Wall -Wextra -Werror \
   "${cflags[@]}" -c "$root/runtime/mlf_runtime.c" -o "$work/runtime.o"
+target_triple=
+if [ "$backend" = mlf-ncg ]; then
+  target_triple=$("$clang" -dumpmachine)
+  test -n "$target_triple" || fail 'clang -dumpmachine returned empty triple'
+fi
 for name in unbounded-integers lazy-closure-constructor repeated-unicode-input; do
-  mlf_case_start "candidate-smoke-cli/interpreter-and-llvm/$name"
+  mlf_case_start "candidate-smoke-cli/interpreter-and-$backend/$name"
   input=/dev/null
   if [ -f "$fixtures/$name.stdin" ]; then input="$fixtures/$name.stdin"; fi
   mlf_source_success "$name.compile" /dev/null "$compiler" "$fixtures/$name.emlf"
@@ -130,21 +161,36 @@ for name in unbounded-integers lazy-closure-constructor repeated-unicode-input; 
   cmp "$fixtures/io-unit.type" "$work/$name.check.stdout" || fail "$name is not checked IO Unit"
   success "$name.interpreter" "$input" "$compiler" --run-xmlf "$work/$name.compile.stdout"
   cmp "$fixtures/$name.stdout" "$work/$name.interpreter.stdout" || fail "$name interpreter output differs from its oracle"
-  success "$name.emit" /dev/null "$compiler" --xmlf-to-llvm-io-gc "$work/$name.compile.stdout"
-  success "$name.link" /dev/null "$clang" -O2 -Wno-override-module -x ir "$work/$name.emit.stdout" \
-    -x none "$work/runtime.o" "${libs[@]}" -lm -o "$work/$name.native"
-  success "$name.llvm" "$input" "$work/$name.native"
-  cmp "$fixtures/$name.stdout" "$work/$name.llvm.stdout" || fail "$name LLVM output differs from its oracle"
+  if [ "$backend" = mlf-ncg ]; then
+    success "$name.emit" /dev/null "$compiler" --xmlf-to-object-io --object "$work/$name.o" --target "$target_triple" "$work/$name.compile.stdout"
+    test -s "$work/$name.o" || fail "$name object missing"
+    success "$name.link" /dev/null "$clang" -O2 "$work/$name.o" "$work/runtime.o" "${libs[@]}" -lm -o "$work/$name.native"
+    success "$name.mlf-ncg" "$input" "$work/$name.native"
+    cmp "$fixtures/$name.stdout" "$work/$name.mlf-ncg.stdout" || fail "$name mlf-ncg output differs from its oracle"
+  else
+    success "$name.emit" /dev/null "$compiler" --xmlf-to-llvm-io-gc "$work/$name.compile.stdout"
+    success "$name.link" /dev/null "$clang" -O2 -Wno-override-module -x ir "$work/$name.emit.stdout" \
+      -x none "$work/runtime.o" "${libs[@]}" -lm -o "$work/$name.native"
+    success "$name.llvm" "$input" "$work/$name.native"
+    cmp "$fixtures/$name.stdout" "$work/$name.llvm.stdout" || fail "$name LLVM output differs from its oracle"
+  fi
   mlf_case_result pass 0
-  printf 'PASS interpreter+llvm %s\n' "$name"
+  printf 'PASS interpreter+%s %s\n' "$backend" "$name"
 done
 mlf_case_start candidate-smoke-cli/malformed-target
 rejection malformed.interpreter "$fixtures/malformed-before-effects.interpreter.stderr" \
   "$compiler" --run-xmlf "$fixtures/malformed-before-effects.xmlf"
-rejection malformed.llvm "$fixtures/malformed-before-effects.llvm.stderr" \
-  "$compiler" --xmlf-to-llvm-io-gc "$fixtures/malformed-before-effects.xmlf"
+if [ "$backend" = mlf-ncg ]; then
+  sed 's/^LLVM //' "$fixtures/malformed-before-effects.llvm.stderr" > "$work/malformed-before-effects.mlf-ncg.stderr"
+  rejection malformed.mlf-ncg "$work/malformed-before-effects.mlf-ncg.stderr" \
+    "$compiler" --xmlf-to-object-io --object "$work/malformed.o" --target "$target_triple" "$fixtures/malformed-before-effects.xmlf"
+  test ! -e "$work/malformed.o" || fail 'malformed target produced an object'
+else
+  rejection malformed.llvm "$fixtures/malformed-before-effects.llvm.stderr" \
+    "$compiler" --xmlf-to-llvm-io-gc "$fixtures/malformed-before-effects.xmlf"
+fi
 mlf_case_result pass 0
-printf 'PASS malformed target before effects on interpreter+llvm\n'
+printf 'PASS malformed target before effects on interpreter+%s\n' "$backend"
 
 # Hash every checked-in input and expected result, plus generated targets and
 # per-command observations. Only the final atomic rename publishes success.
@@ -164,7 +210,7 @@ for label in "${command_labels[@]}"; do
     mv "$work/observations.tmp" "$work/observations.json"
   done
 done
-jq -n --arg compiler_sha256 "$(sha256 "$compiler")" --arg script_sha256 "$(sha256 "$script")" \
+jq -n --arg backend "$backend" --arg compiler_sha256 "$(sha256 "$compiler")" --arg script_sha256 "$(sha256 "$script")" \
   --arg diagnostics_sha256 "$(sha256 "$root/tools/testing/compiler-diagnostics.sh")" \
   --arg runtime_sha256 "$(sha256 "$root/runtime/mlf_runtime.c")" \
   --arg runtime_header_sha256 "$(sha256 "$root/runtime/mlf_runtime.h")" \
@@ -172,7 +218,7 @@ jq -n --arg compiler_sha256 "$(sha256 "$compiler")" --arg script_sha256 "$(sha25
   --argjson seconds "$((SECONDS - started))" --argjson timeout_seconds "$timeout_seconds" \
   --slurpfile fixtures "$work/fixtures.json" --slurpfile observations "$work/observations.json" \
   '{complete:true,compiler_sha256:$compiler_sha256,cases:8,accepted:2,rejected:2,runtime:3,
-    invalid_target:1,backends:["interpreter","llvm"],seconds:$seconds,timeout_seconds:$timeout_seconds,
+    invalid_target:1,backends:["interpreter",$backend],seconds:$seconds,timeout_seconds:$timeout_seconds,
     script_sha256:$script_sha256,diagnostics_sha256:$diagnostics_sha256,runtime_sha256:$runtime_sha256,runtime_header_sha256:$runtime_header_sha256,
     runtime_object_sha256:$runtime_object_sha256,clang_sha256:$clang_sha256,
     fixtures:$fixtures[0],observations:$observations[0]}' > "$work/result.tmp"

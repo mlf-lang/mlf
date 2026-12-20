@@ -77,7 +77,14 @@ FAMILY_SECONDS = {
 # sequential family-second units.
 CAMPAIGN_SECONDS = (0, 1200, 400, 0)
 BACKENDS = ("interpreter", "llvm")
+SUPPORTED_NATIVE_BACKENDS = ("llvm", "mlf-ncg")
 DEFAULT_MAX_WORKERS = 4
+
+
+def backends_for(backend="llvm"):
+    if backend not in SUPPORTED_NATIVE_BACKENDS:
+        raise ValueError(f"Unsupported backend: {backend!r}")
+    return ("interpreter", backend)
 
 
 def family_weight(family):
@@ -147,7 +154,8 @@ def case_inventory(families):
     return cases
 
 
-def verify_execution(directory, expected, total):
+def verify_execution(directory, expected, total, backend="llvm"):
+    backends = backends_for(backend)
     # compiler-tests checks the case and family journals, the public row indices
     # and per-label counts. Bind those rows to the actual pair of observations.
     with (directory / "compact-gc.cases.jsonl").open() as stream:
@@ -161,24 +169,24 @@ def verify_execution(directory, expected, total):
     matrix = directory / "matrix-compact-gc"
     remaining = {(identity, coord) for identity, (_, count) in expected.items() for coord in range(count)}
     pairs = len(remaining)
-    if sum(1 for _ in matrix.glob("*.observation.json")) != len(BACKENDS) * pairs:
+    if sum(1 for _ in matrix.glob("*.observation.json")) != len(backends) * pairs:
         raise ValueError("Unexpected number of backend observations")
     with (matrix / "rows.jsonl").open() as stream:
         for index, row in enumerate(map(json.loads, stream)):
-            if row["index"] != index or row["backends"] != list(BACKENDS):
+            if row["index"] != index or row["backends"] != list(backends):
                 raise ValueError(f"Invalid backend row {index}")
             coordinates = []
-            for backend in BACKENDS:
-                path = matrix / f"case-{index}-{backend}.observation.json"
+            for backend_name in backends:
+                path = matrix / f"case-{index}-{backend_name}.observation.json"
                 obs = json.loads(path.read_text())
                 identity, coord = obs["case_id"], obs["coordinate"]
-                if (obs["status"] != "observed" or obs["backend"] != backend or type(coord) is not int
+                if (obs["status"] != "observed" or obs["backend"] != backend_name or type(coord) is not int
                         or (identity, coord) not in remaining
                         or obs["label"] != row["label"] or row["label"] != expected[identity][0]):
                     raise ValueError(f"Invalid backend observation: {path}")
                 coordinates.append((identity, coord))
             if coordinates[0] != coordinates[1]:
-                raise ValueError(f"Unpaired interpreter/LLVM observations at row {index}")
+                raise ValueError(f"Unpaired interpreter/{backend} observations at row {index}")
             remaining.remove(coordinates[0])
     if remaining:
         raise ValueError(f"Missing backend coordinates: {sorted(remaining)}")
@@ -193,11 +201,15 @@ def child_peak_rss_mib():
     return usage / 1024
 
 
-def worker_command(toolset, group, worker_dir, cache_dir):
+def worker_command(toolset, group, worker_dir, cache_dir, backend="llvm"):
+    backends_for(backend)
     options = [arg for family in group for arg in ("--family", family["id"])]
-    return [toolset / "compiler-tests", "select", *options,
-            "--manager", toolset / "mlfpkg", "--compiler", toolset / "emlf",
-            "--build-dir", worker_dir, "--cache-dir", cache_dir]
+    cmd = [toolset / "compiler-tests", "select", *options,
+           "--manager", toolset / "mlfpkg", "--compiler", toolset / "emlf",
+           "--build-dir", worker_dir, "--cache-dir", cache_dir]
+    if backend != "llvm":
+        cmd.append(f"--backend={backend}")
+    return cmd
 
 
 def _milliseconds(since):
@@ -287,13 +299,14 @@ def _report_exits(build_dir, launched, waits, observed, setup_ms, join_ms):
         stream.write(payload)
 
 
-def execute_shard(selected, toolset, build_dir, cache_dir, total_cases, jobs):
+def execute_shard(selected, toolset, build_dir, cache_dir, total_cases, jobs, backend="llvm"):
+    backends_for(backend)
     groups = partition_workers(selected, jobs)
     expected = case_inventory(selected)
     (cache_dir / ".locks").mkdir(parents=True, exist_ok=True)
     if len(groups) == 1:
-        subprocess.run(worker_command(toolset, groups[0], build_dir, cache_dir), check=True)
-        pairs = verify_execution(build_dir / "selected/backends", expected, total_cases)
+        subprocess.run(worker_command(toolset, groups[0], build_dir, cache_dir, backend=backend), check=True)
+        pairs = verify_execution(build_dir / "selected/backends", expected, total_cases, backend=backend)
         return len(groups), pairs
 
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -305,7 +318,7 @@ def execute_shard(selected, toolset, build_dir, cache_dir, total_cases, jobs):
         for index, group in enumerate(groups, 1):
             worker_dir = build_dir / f"worker-{index}"
             log_path = build_dir / f"worker-{index}.log"
-            cmd = worker_command(toolset, group, worker_dir, cache_dir)
+            cmd = worker_command(toolset, group, worker_dir, cache_dir, backend=backend)
             stream = log_path.open("wb")
             try:
                 proc = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT)
@@ -363,7 +376,7 @@ def execute_shard(selected, toolset, build_dir, cache_dir, total_cases, jobs):
         worker_expected = case_inventory(group)
         if not covered.keys().isdisjoint(worker_expected):
             raise ValueError(f"Worker {index} overlaps another worker's backend cases")
-        total_pairs += verify_execution(worker_dir / "selected/backends", worker_expected, total_cases)
+        total_pairs += verify_execution(worker_dir / "selected/backends", worker_expected, total_cases, backend=backend)
         covered.update(worker_expected)
 
     if covered != expected:
@@ -382,10 +395,14 @@ def main():
     parser.add_argument("cache_dir", type=Path)
     parser.add_argument("--jobs", type=int, default=None,
                         help="Concurrent compiler-tests workers within this shard (1-8)")
+    parser.add_argument("--backend", choices=SUPPORTED_NATIVE_BACKENDS, default=None,
+                        help="Native backend to exercise (default: MLF_BACKEND or llvm)")
     args = parser.parse_args()
     jobs = default_jobs() if args.jobs is None else args.jobs
     if jobs < 1 or jobs > 8:
         raise ValueError("--jobs must be between 1 and 8")
+    backend = args.backend if args.backend is not None else (os.environ.get("MLF_BACKEND") or "llvm")
+    backends_for(backend)
     catalog = json.loads(Path("tests/test-catalog.json").read_text())
     families = [family for family in catalog["families"] if family["unit"] == "backends"]
     inventory = case_inventory(families)
@@ -393,7 +410,7 @@ def main():
         raise ValueError("Hosted backend contract requires 541 distinct cases and 599 paired rows")
     selected = partition(families)[args.shard - 1]
     expected = case_inventory(selected)
-    workers, pairs = execute_shard(selected, args.toolset, args.build_dir, args.cache_dir, len(inventory), jobs)
+    workers, pairs = execute_shard(selected, args.toolset, args.build_dir, args.cache_dir, len(inventory), jobs, backend=backend)
     print(f"Verified shard {args.shard}: {len(selected)} families, {len(expected)} cases, "
           f"{pairs} paired rows ({workers} workers)")
     if "GITHUB_OUTPUT" in os.environ:

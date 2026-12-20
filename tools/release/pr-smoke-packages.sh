@@ -1,8 +1,36 @@
 #!/usr/bin/env bash
 # Exercise the candidate package manager without building a compiler-test runner.
 set -euo pipefail
+backend_set=false
+backend=${MLF_BACKEND:-llvm}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend=*)
+      if $backend_set; then printf '%s\n' 'Duplicate --backend.' >&2; exit 2; fi
+      backend=${1#--backend=}
+      backend_set=true
+      shift
+      ;;
+    --backend)
+      if $backend_set || [ "$#" -lt 2 ]; then printf '%s\n' 'Invalid --backend option.' >&2; exit 2; fi
+      backend=$2
+      backend_set=true
+      shift 2
+      ;;
+    *) break ;;
+  esac
+done
+case "$backend" in
+  llvm|mlf-ncg) ;;
+  *) printf 'Unsupported backend: %s\n' "$backend" >&2; exit 2 ;;
+esac
+if $backend_set || [ -n "${MLF_BACKEND+x}" ]; then
+  export MLF_BACKEND="$backend"
+fi
+backend_args=()
+if $backend_set || [ "$backend" != llvm ]; then backend_args=("--backend=$backend"); fi
 if [ "$#" -ne 3 ]; then
-  printf 'Usage: %s COMPILER MANAGER OUTPUT_DIR\n' "$0" >&2
+  printf 'Usage: %s [--backend=llvm|mlf-ncg] COMPILER MANAGER OUTPUT_DIR\n' "$0" >&2
   exit 2
 fi
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -41,18 +69,18 @@ build="$work/build"
 cp -R "$root/examples/packages" "$app"
 rm -rf -- "$app/.mlf-build"
 for stage in initial cached changed; do
-  for suffix in log log.stderr build-report.json expected interpreter.stdout interpreter.stderr llvm.stdout llvm.stderr; do
+  for suffix in log log.stderr build-report.json expected interpreter.stdout interpreter.stderr llvm.stdout llvm.stderr mlf-ncg.stdout mlf-ncg.stderr; do
     rm -f -- "$output/$stage.$suffix"
   done
 done
 
 run_stage() {
-  local stage=$1 expected=$2 status=0 backend
+  local stage=$1 expected=$2 status=0 run_backend
   jq -e --arg expected "$expected" '.tests.hello.stdout == $expected' "$app/mlf-package.json" >/dev/null
   printf '%s' "$expected" > "$output/$stage.expected"
   "$manager" --manifest "$app/mlf-package.json" --compiler "$compiler" \
     --runtime "$root/runtime/mlf_runtime.c" --build-dir "$build" \
-    --jobs 2 --timeout 120 test --target hello > "$output/$stage.log" 2> "$output/$stage.log.stderr" || status=$?
+    --jobs 2 --timeout 120 ${backend_args[@]+"${backend_args[@]}"} test --target hello > "$output/$stage.log" 2> "$output/$stage.log.stderr" || status=$?
   if [ -f "$build/build-report.json" ]; then
     cp "$build/build-report.json" "$output/$stage.build-report.json"
   fi
@@ -60,7 +88,7 @@ run_stage() {
     cat "$output/$stage.log" "$output/$stage.log.stderr" >&2
     return "$status"
   fi
-  jq -e --arg compiler "$compiler_sha256" --arg manager "$manager_sha256" --arg runner "$build_runner_sha256" '
+  jq -e --arg compiler "$compiler_sha256" --arg manager "$manager_sha256" --arg runner "$build_runner_sha256" --arg backend "$backend" '
     .format == 1 and .complete == true and .implementation == "MLF" and
     .toolchain.compiler.sha256 == $compiler and .toolchain.manager.sha256 == $manager and
     (.scheduler | type == "array" and length == 1) and
@@ -73,13 +101,13 @@ run_stage() {
     .scheduler[0].plan_digest == .scheduler_results[0].plan_digest and
     (.builds | type == "array" and length > 0) and
     (.tests | type == "array" and length == 1 and
-      all(.[]; .name == "hello" and .passed == true and .backends == ["interpreter","llvm"]))
+      all(.[]; .name == "hello" and .passed == true and .backends == ["interpreter",$backend]))
   ' "$output/$stage.build-report.json" >/dev/null
-  for backend in interpreter llvm; do
-    cp "$build/tests/hello/$backend.stdout" "$output/$stage.$backend.stdout"
-    cp "$build/tests/hello/$backend.stderr" "$output/$stage.$backend.stderr"
-    cmp "$output/$stage.expected" "$output/$stage.$backend.stdout"
-    test ! -s "$output/$stage.$backend.stderr"
+  for run_backend in interpreter "$backend"; do
+    cp "$build/tests/hello/$run_backend.stdout" "$output/$stage.$run_backend.stdout"
+    cp "$build/tests/hello/$run_backend.stderr" "$output/$stage.$run_backend.stderr"
+    cmp "$output/$stage.expected" "$output/$stage.$run_backend.stdout"
+    test ! -s "$output/$stage.$run_backend.stderr"
   done
 }
 
@@ -131,15 +159,17 @@ for stage in initial cached changed; do
     --arg stdout "$(sha256 "$output/$stage.expected")" \
     '. + {($stage): {build_report_sha256:$report,log_sha256:$log,stderr_sha256:$stderr,stdout_sha256:$stdout}}' <<< "$stages")
 done
-jq -n --arg compiler "$compiler" --arg compiler_sha256 "$compiler_sha256" \
+jq -n --arg backend "$backend" --arg compiler "$compiler" --arg compiler_sha256 "$compiler_sha256" \
   --arg manager "$manager" --arg manager_sha256 "$manager_sha256" \
   --arg build_runner "$build_runner" --arg build_runner_sha256 "$build_runner_sha256" \
   --arg runtime_sha256 "$runtime_sha256" --arg helper_sha256 "$(sha256 "$root/tools/release/pr-smoke-packages.sh")" \
   --arg work "$work" --argjson elapsed "$((SECONDS - started))" --argjson stages "$stages" \
-  '{complete:true,cases:3,backends:["interpreter","llvm"],
+  '{complete:true,cases:3,backends:["interpreter",$backend],
     compiler:$compiler,compiler_sha256:$compiler_sha256,manager:$manager,manager_sha256:$manager_sha256,
     build_runner:$build_runner,build_runner_sha256:$build_runner_sha256,build_runner_protocol:1,jobs:2,
     runtime_sha256:$runtime_sha256,helper_sha256:$helper_sha256,
     work_directory:$work,total_seconds:$elapsed,stages:$stages}' > "$output/result.json.new"
 mv "$output/result.json.new" "$output/result.json"
-printf '3 PR smoke package checks on interpreter and LLVM; 0 failures\n'
+backend_label=LLVM
+if [ "$backend" != llvm ]; then backend_label=$backend; fi
+printf '3 PR smoke package checks on interpreter and %s; 0 failures\n' "$backend_label"

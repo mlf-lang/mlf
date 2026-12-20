@@ -2,7 +2,33 @@
 # Qualify real checked-crate imports, native execution, opacity, and cache replay.
 # This does not replace the direct interpreter/native Task and Process suites.
 set -euo pipefail
-test "$#" -eq 3 || { echo 'Usage: test-async-package.sh COMPILER MANAGER OUTPUT-DIRECTORY' >&2; exit 2; }
+backend_set=false
+backend=${MLF_BACKEND:-llvm}
+while [ "$#" -gt 0 ]; do
+ case "$1" in
+  --backend=*)
+   if $backend_set; then echo 'Duplicate --backend.' >&2; exit 2; fi
+   backend=${1#--backend=}
+   backend_set=true
+   shift
+   ;;
+  --backend)
+   if $backend_set || [ "$#" -lt 2 ]; then echo 'Invalid --backend option.' >&2; exit 2; fi
+   backend=$2
+   backend_set=true
+   shift 2
+   ;;
+  *) break ;;
+ esac
+done
+case "$backend" in
+ llvm|mlf-ncg) ;;
+ *) echo "Unsupported backend: $backend" >&2; exit 2 ;;
+esac
+if $backend_set || [ -n "${MLF_BACKEND+x}" ]; then
+ export MLF_BACKEND="$backend"
+fi
+test "$#" -eq 3 || { echo 'Usage: test-async-package.sh [--backend=llvm|mlf-ncg] COMPILER MANAGER OUTPUT-DIRECTORY' >&2; exit 2; }
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 . "$root/tools/testing/native-events.sh"
 . "$root/tools/testing/compiler-diagnostics.sh"
@@ -85,14 +111,20 @@ runner_hash=$(sha256 "$runner")
 clang_hash=$(sha256 "$clang")
 run protocol "$runner" --protocol-version || fail 'runner protocol query failed'
 test "$(cat "$work/protocol.stdout")" = 1 && test ! -s "$work/protocol.stderr" || fail 'runner protocol mismatch'
-args=(--manifest "$source/tests/async-package/mlf-package.json" --compiler "$compiler" --runtime "$source/runtime/mlf_runtime.c" --clang "$clang" --timeout "$timeout_seconds" --jobs 1 --build-dir "$work/build" --cache-dir "$work/cache")
+backend_args=()
+lib_stage=library-llvm
+if [ "$backend" = mlf-ncg ]; then
+ backend_args=("--backend=$backend")
+ lib_stage=library-object
+fi
+args=(--manifest "$source/tests/async-package/mlf-package.json" --compiler "$compiler" --runtime "$source/runtime/mlf_runtime.c" --clang "$clang" --timeout "$timeout_seconds" --jobs 1 --build-dir "$work/build" --cache-dir "$work/cache" ${backend_args[@]+"${backend_args[@]}"})
 if mlf_case_selected async-package/fresh-and-cached; then mlf_case_start async-package/fresh-and-cached; fi
 for phase in initial cached; do
  run "$phase.build" "$manager" "${args[@]}" build --target answer || fail "$phase package build failed"
  cp "$work/build/build-report.json" "$work/$phase.build-report.json"
  jq -e '.complete == true and (.builds|length > 0)' "$work/$phase.build-report.json" >/dev/null || fail "$phase incomplete build report"
  if [ "$phase" = initial ]; then
-  jq -e 'all(.builds[]; .cached == false) and any(.builds[]; .kind | startswith("crate mlf-async/")) and any(.commands[]; .argv[1:4] == ["build","--emit","checked"] or .argv[1:4] == ["build","--emit","library-llvm"])' "$work/$phase.build-report.json" >/dev/null || fail 'initial build did not compile fresh checked library crates'
+  jq -e --arg lib_stage "$lib_stage" 'all(.builds[]; .cached == false) and any(.builds[]; .kind | startswith("crate mlf-async/")) and any(.commands[]; .argv[1:4] == ["build","--emit","checked"] or .argv[1:4] == ["build","--emit",$lib_stage])' "$work/$phase.build-report.json" >/dev/null || fail 'initial build did not compile fresh checked library crates'
   binary_hash=$(sha256 "$work/build/bin/answer")
  else
   jq -e 'all(.builds[]; .cached == true)' "$work/$phase.build-report.json" >/dev/null || fail 'unchanged build missed cache'
@@ -142,6 +174,7 @@ for kind in opaque-fiber opaque-task opaque-internal-fiber opaque-internal-task 
  test -f "$cmd_stderr" || fail "$kind failed compiler stderr log missing"
  mlf_compiler_diagnostics < "$cmd_stderr" > "$work/$kind.compiler-diagnostics"
  expected=$(mlf_async_rejection_diagnostic "$kind" "$source/tests/async-package/$kind.emlf")
+ if [ "$backend" = mlf-ncg ]; then expected="mlfpkg: $expected"; fi
  printf '%s\n' "$expected" | cmp -s - "$work/$kind.compiler-diagnostics" || {
    cat "$work/$kind.compiler-diagnostics" >&2
    fail "$kind compiler diagnostics differed from expected"
@@ -173,12 +206,12 @@ for file in "$work/"*.build-report.json; do
  jq --arg path "$(basename "$file")" --arg hash "$(sha256 "$file")" '. + {($path):$hash}' "$work/reports.json" > "$work/reports.tmp"
  mv "$work/reports.tmp" "$work/reports.json"
 done
-jq -n --arg exact "${MLF_TEST_EXACT:-}" --arg work "$work" --arg compiler_sha256 "$compiler_hash" --arg manager_sha256 "$manager_hash" \
+jq -n --arg exact "${MLF_TEST_EXACT:-}" --arg backend "$backend" --arg work "$work" --arg compiler_sha256 "$compiler_hash" --arg manager_sha256 "$manager_hash" \
  --arg runner_sha256 "$runner_hash" --arg clang_sha256 "$clang_hash" --arg native_sha256 "$binary_hash" \
  --arg async_interface_sha256 "$(sha256 "$interface")" --arg async_crate_key "$async_key" \
  --argjson seconds "$((SECONDS-started))" --argjson timeout_seconds "$timeout_seconds" \
  --slurpfile inputs "$work/inputs.json" --slurpfile observations "$work/observations.json" --slurpfile reports "$work/reports.json" \
- '{complete:($exact == ""),backend:"llvm",native_executions:2,cache_replay:true,opaque_rejections:6,type_rejections:1,commands:12,
+ '{complete:($exact == ""),backend:$backend,native_executions:2,cache_replay:true,opaque_rejections:6,type_rejections:1,commands:12,
  work:$work,compiler_sha256:$compiler_sha256,manager_sha256:$manager_sha256,runner_sha256:$runner_sha256,
  clang_sha256:$clang_sha256,native_sha256:$native_sha256,async_interface_sha256:$async_interface_sha256,
  async_crate_key:$async_crate_key,seconds:$seconds,timeout_seconds:$timeout_seconds,

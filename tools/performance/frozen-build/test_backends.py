@@ -10,6 +10,7 @@ from unittest import mock
 
 import benchmark as bench
 import audit_batches
+import dispatch
 from test_matrix import CONFIG, example
 
 audit = bench.arm64
@@ -22,14 +23,18 @@ def flags(backend):
             audit.DIRECT: ['--backend=mlf-ncg']}[backend]
 
 
-def objects(root, compiler, backend, programs):
+def objects(root, compiler, backend, programs, *, target='darwin-arm64'):
     commands, units, libs = [], [], []
     cache = str(root) + '/cache'
+    target_flags = audit.target_args(target)
+    probe_flags = (['-mno-outline'] if target == 'darwin-arm64'
+                   else ['-fno-plt', '-march=x86-64-v3'] if target == 'linux-x86_64' else [])
+    runtime_flags = ['-fno-plt', '-march=x86-64-v3'] if target == 'linux-x86_64' else []
 
     def command(*args):
         commands.append(dict(argv=list(args), cwd=cache, exit_code=0))
 
-    command('/clang', '-O2', '-std=c11', '-c', '/runtime', '-o', cache + '/runtime.o')
+    command('/clang', '-O2', '-std=c11', *runtime_flags, '-c', '/runtime', '-o', cache + '/runtime.o')
     for i in range(9 + programs):
         key = f'{i:064x}'
         folder = cache + '/' + key
@@ -37,25 +42,25 @@ def objects(root, compiler, backend, programs):
         obj = folder + ('/unit.o' if lib else '/program.o')
         kind = 'library-object' if lib else 'object'
         if backend == audit.DIRECT:
-            command(compiler, 'build', '--emit', kind, '--object', obj, folder + '/crate.spec',
-                    '-o', folder + '/unit')
+            command(compiler, 'build', '--emit', kind, '--object', obj, *target_flags,
+                    folder + '/crate.spec', '-o', folder + '/unit')
             units.append(dict(key=key, backend=backend, crate_id=f'crate-{i}', kind=kind,
-                              codegen=dict(backend=audit.DIRECT, target='darwin-arm64', cpu='arm64',
-                                           layout='macho', codegen_id='test'),
+                              codegen=dict(audit.OBJECT_FORMATS[target]),
                               runtime_abi='abi', export_abi='export', data_layout='layout',
                               exports_sha256=key, imports_sha256=key, constructor_tags_sha256=key,
                               emitted_path=obj, object=dict(path=obj, sha256=key)))
         else:
             tool = (['/ncg'] if backend == audit.CPP else
-                    ['/clang', '-O2', '-Wno-override-module', '-c', '-mno-outline'])
+                    ['/clang', '-O2', '-Wno-override-module', '-c', *probe_flags])
             command(*tool, folder + ('/library.ll' if lib else '/program.ll'), '-o', obj)
         if lib:
             libs.append(obj)
         else:
             command('/clang', '-O2', obj, *libs, cache + '/runtime.o', '-o', folder + '/program')
     if backend == audit.DIRECT:
-        digest = {'/emlf': 'e', '/hosted': '1', '/seed-mlf-ncg/emlf': 'b'}.get(compiler, 'a') * 64
-        probe = dict(exit_code=0, argv=['/clang', '-O2', '-Wno-override-module', '-mno-outline',
+        digest = ('b' if compiler.endswith('-mlf-ncg/emlf')
+                  else {'/emlf': 'e', '/hosted': '1'}.get(compiler, 'a')) * 64
+        probe = dict(exit_code=0, argv=['/clang', '-O2', '-Wno-override-module', *probe_flags,
                      '-S', '-emit-llvm', '-x', 'c', '/native-target.c', '-o', '-'],
                      stdout='/native-target.txt', stderr='/native-target.err')
         return dict(commands=commands, cache=cache, units=units, probes=[probe],
@@ -64,36 +69,37 @@ def objects(root, compiler, backend, programs):
     return matrix.object_actions(report, report['toolchain']['ncg'], '/clang', programs)
 
 
-def fixture(root, seed, output, repeats=1):
-    report = example(root, repeats=repeats)
-    report['host'].update(os='darwin', machine='arm64', scheduling='system', cpu_pinned=None)
-    hosted = report['head_producer']
-    native = report['native_producer']
+def _populate_side(report, side, seed, output, target, cpu_pinned):
+    hosted = report[side + '_producer']
+    native = report['native_producer' if side == 'head' else 'base_native_producer']
     tool = NCG if output == audit.CPP else None
     hosted.update(path='/ghc', emlf_rts='/hosted', runtime_object='/runtime.o', output_backend=output, ncg=tool)
     native.update(hosted_compiler='/emlf', clang='/clang', ncg=tool, output_backend=output,
                   seed_ncg=NCG if seed == audit.CPP else None, seed_backend=seed,
-                  seed_object_actions=objects('/seed-' + seed, '/emlf', seed, 2),
+                  seed_object_actions=objects('/seed-' + side + '-' + seed, '/emlf', seed, 2, target=target),
                   setup_measurement=dict(argv=['build', *flags(seed)]))
     if seed == audit.DIRECT:
         native['setup_measurement']['argv'] = [
-            '/python', '-B', '/repo/tools/shared/build_native_seed.py', '/seed-' + seed,
+            '/python', '-B', '/repo/tools/shared/build_native_seed.py', '/seed-' + side + '-' + seed,
             '--ghc-build-dir', '/ghc', '--backend=mlf-ncg']
     native['input_sha256']['/ncg'] = NCG['sha256']
     native['input_sha256']['/emlf'] = 'e' * 64
-    native['tools']['mlfpkg'] = dict(path='/seed-' + seed + '/mlfpkg', sha256='d' * 64)
-    native['input_sha256'].update({'/ghc/bin/mlfpkg': 'e' * 64, '/seed-' + seed + '/mlfpkg': 'd' * 64})
-    native['tools']['emlf'].update(path='/seed-' + seed + '/emlf', sha256=('b' if seed == audit.DIRECT else 'a') * 64)
+    native['tools']['mlfpkg'] = dict(path='/seed-' + side + '-' + seed + '/mlfpkg', sha256='d' * 64)
+    native['input_sha256'].update({'/ghc/bin/mlfpkg': 'e' * 64,
+                                   '/seed-' + side + '-' + seed + '/mlfpkg': 'd' * 64})
+    native['tools']['emlf'].update(path='/seed-' + side + '-' + seed + '/emlf',
+                                   sha256=('b' if seed == audit.DIRECT else 'a') * 64)
+    target_flags = audit.target_args(target)
     for row in report['matrix']['rounds']:
-        row['ghc']['cpu_pinned'] = None
-        for lane, run in row['head'].items():
+        row['ghc']['cpu_pinned'] = cpu_pinned
+        for lane, run in row[side].items():
             if lane.startswith('native'):
                 compiler = native['tools']['emlf']['path']
                 run['producer_sha256'] = native['tools']['emlf']['sha256']
             else:
                 compiler = hosted['emlf_rts']
             pins = {compiler: run['producer_sha256'], '/runtime.o': '3' * 64, '/ncg': NCG['sha256']}
-            run.update(cpu_pinned=None, output_backend=output, ncg=tool, producer_path=compiler,
+            run.update(cpu_pinned=cpu_pinned, output_backend=output, ncg=tool, producer_path=compiler,
                        runtime_object='/runtime.o', input_sha256=pins, fresh_groups=7031)
             for i, crate in enumerate(run['crates']):
                 crate.update(id=f'crate-{i}', fresh_groups=704 if not i else 703)
@@ -105,7 +111,7 @@ def fixture(root, seed, output, repeats=1):
                 manager = '/ghc/bin/mlfpkg' if lane.startswith('hosted') else native['tools']['mlfpkg']['path']
                 run['manager_sha256'] = native['input_sha256'][manager]
                 stages[0]['argv'] = [manager, '--compiler', compiler, *flags(output)]
-                actions = run['object_actions'] = objects(d, compiler, output, 1)
+                actions = run['object_actions'] = objects(d, compiler, output, 1, target=target)
                 if output == audit.DIRECT:
                     timeout = (CONFIG['native']['wall_limit_seconds'] if lane == 'native_split'
                                else CONFIG['gate']['wall_limit_seconds_per_leg'])
@@ -124,7 +130,7 @@ def fixture(root, seed, output, repeats=1):
                 del artifacts['program_ll']
                 stages[0]['name'] = 'build:source-to-object'
                 stages[0]['wall_seconds'] += stages.pop(1)['wall_seconds']
-                stage = ['object', '--object', obj]
+                stage = ['object', '--object', obj, *target_flags]
             else:
                 ll = artifacts['program_ll']['path'] = d + '/program.ll'
                 stage = ['llvm']
@@ -133,6 +139,17 @@ def fixture(root, seed, output, repeats=1):
             stages[0]['argv'] = [compiler, 'build', '--emit', *stage, '--steps', d + '/build.plan',
                                  d + '/crate.spec', '-o', d + '/unit']
             stages[-1]['argv'] = ['/clang', '-O2', obj, '/runtime.o', '-o', d + '/emlf']
+
+
+def fixture(root, seed, output, repeats=1, *, os_name='darwin', machine='arm64', compare=False):
+    report = example(root, compare=compare, repeats=repeats)
+    cpu_pinned = None if os_name == 'darwin' else 0
+    scheduling = 'system' if os_name == 'darwin' else 'linux-affinity'
+    report['host'].update(os=os_name, machine=machine, scheduling=scheduling, cpu_pinned=cpu_pinned)
+    target = audit.host_target(os_name, machine) or 'darwin-arm64'
+    if compare:
+        _populate_side(report, 'base', audit.LLVM, audit.LLVM, target, cpu_pinned)
+    _populate_side(report, 'head', seed, output, target, cpu_pinned)
     return report
 
 
@@ -276,6 +293,469 @@ class BackendTests(unittest.TestCase):
                 (bb['native_split'], dict(fresh_groups=1))]:
             with self.subTest(keys=edits.keys()), mock.patch.dict(target, edits):
                 self.assertFalse(bench.evaluate_gate(report, CONFIG)['passed'])
+
+    def test_linux_matrix_replay_compare_and_guards(self):
+        for machine in ('x86_64', 'aarch64'):
+            for seed, output in product((audit.LLVM, audit.DIRECT), repeat=2):
+                with self.subTest(machine=machine, seed=seed, output=output):
+                    report = fixture(self.root / machine / seed / output, seed, output,
+                                     os_name='linux', machine=machine)
+                    matrix.validate(bench, report, CONFIG)
+            with self.subTest(machine=machine, mode='compare'):
+                report = fixture(self.root / machine / 'compare', audit.DIRECT, audit.DIRECT,
+                                 os_name='linux', machine=machine, compare=True)
+                matrix.validate(bench, report, CONFIG)
+
+            # Missing --target must fail replay on Linux for fused, split, and seed commands.
+            report = fixture(self.root / machine / 'missing-target', audit.DIRECT, audit.DIRECT,
+                             os_name='linux', machine=machine)
+            fused = report['matrix']['rounds'][0]['head']['hosted_fused']
+            bad_fused = deepcopy(fused['stages'][0]['argv'])
+            idx = bad_fused.index('--target')
+            del bad_fused[idx:idx + 2]
+            with mock.patch.dict(fused['stages'][0], argv=bad_fused), self.assertRaises(ValueError):
+                matrix.validate(bench, report, CONFIG)
+            split_trace = report['matrix']['rounds'][0]['head']['native_split']['object_actions']
+            bad_split_cmds = deepcopy(split_trace['commands'])
+            idx = bad_split_cmds[1]['argv'].index('--target')
+            del bad_split_cmds[1]['argv'][idx:idx + 2]
+            with mock.patch.dict(split_trace, commands=bad_split_cmds), self.assertRaises(ValueError):
+                matrix.validate(bench, report, CONFIG)
+            seed_trace = report['native_producer']['seed_object_actions']
+            bad_seed_cmds = deepcopy(seed_trace['commands'])
+            idx = bad_seed_cmds[1]['argv'].index('--target')
+            del bad_seed_cmds[1]['argv'][idx:idx + 2]
+            with mock.patch.dict(seed_trace, commands=bad_seed_cmds), self.assertRaises(ValueError):
+                matrix.validate(bench, report, CONFIG)
+
+            # cpp-ncg is rejected on Linux during matrix replay.
+            for seed, output in ((audit.CPP, audit.LLVM), (audit.LLVM, audit.CPP)):
+                cpp_report = fixture(self.root / machine / f'cpp-{seed}-{output}', seed, output,
+                                     os_name='linux', machine=machine)
+                with self.subTest(machine=machine, seed=seed, output=output), self.assertRaises(ValueError):
+                    matrix.validate(bench, cpp_report, CONFIG)
+
+        # Unsupported host is rejected on replay and in cmd_run.
+        bad_host = fixture(self.root / 'riscv', audit.DIRECT, audit.DIRECT,
+                           os_name='linux', machine='riscv64')
+        with self.assertRaisesRegex(ValueError, 'supported direct target'):
+            matrix.validate(bench, bad_host, CONFIG)
+
+        parser = bench.build_parser()
+        with (mock.patch.object(bench, 'darwin_arm64', return_value=False),
+              mock.patch.object(bench, 'direct_ncg_target', return_value='linux-x86_64')):
+            for extra in (['--full-matrix', '--ncg', '/ncg'],
+                          ['--full-matrix', '--seed-ncg', '/ncg']):
+                args = parser.parse_args(['run', '--output', 'out', '--producer', 'p', *extra])
+                with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'cpp-ncg'):
+                    bench.cmd_run(args)
+            for extra in (['--output-backend', 'mlf-ncg'], ['--seed-backend', 'mlf-ncg']):
+                args = parser.parse_args(['run', '--output', 'out', '--producer', 'p', *extra])
+                with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'full matrix'):
+                    bench.cmd_run(args)
+        with (mock.patch.object(bench, 'darwin_arm64', return_value=False),
+              mock.patch.object(bench, 'direct_ncg_target', return_value=None)):
+            args = parser.parse_args(['run', '--full-matrix', '--output', 'out', '--producer', 'p',
+                                      '--seed-backend', 'llvm', '--output-backend', 'mlf-ncg'])
+            with self.assertRaisesRegex(ValueError, 'supported-target full matrix'):
+                bench.cmd_run(args)
+        # P2-3: explicit dual-axis requirement when any non-LLVM axis is requested.
+        with (mock.patch.object(bench, 'darwin_arm64', return_value=False),
+              mock.patch.object(bench, 'direct_ncg_target', return_value='linux-x86_64')):
+            for extra in (['--full-matrix', '--output-backend', 'mlf-ncg'],
+                          ['--full-matrix', '--seed-backend', 'mlf-ncg']):
+                args = parser.parse_args(['run', '--output', 'out', '--producer', 'p', *extra])
+                with self.subTest(single_axis=extra), self.assertRaisesRegex(ValueError, 'both seed and output'):
+                    bench.cmd_run(args)
+            for extra in (['--full-matrix', '--seed-backend', 'llvm', '--output-backend', 'mlf-ncg'],
+                          ['--full-matrix', '--seed-backend', 'mlf-ncg', '--output-backend', 'llvm'],
+                          ['--full-matrix', '--seed-backend', 'mlf-ncg', '--output-backend', 'mlf-ncg']):
+                args = parser.parse_args(['run', '--output', 'out', '--producer', str(self.root), *extra])
+                with (self.subTest(both_axes=extra),
+                      mock.patch.object(bench, 'ensure_cold_directory', side_effect=RuntimeError('past-cli-guard'))):
+                    with self.assertRaisesRegex(RuntimeError, 'past-cli-guard'):
+                        bench.cmd_run(args)
+        with (mock.patch.object(bench, 'darwin_arm64', return_value=True),
+              mock.patch.object(bench, 'direct_ncg_target', return_value='darwin-arm64')):
+            args = parser.parse_args(['run', '--full-matrix', '--output', 'out', '--producer', 'p',
+                                      '--ncg', '/ncg'])
+            with self.assertRaisesRegex(ValueError, 'both seed and output'):
+                bench.cmd_run(args)
+
+    def test_dispatch_accepts_linux_llvm_and_rejects_ncg_or_darwin(self):
+        linux_llvm = fixture(self.root / 'dispatch-ok', audit.LLVM, audit.LLVM,
+                             os_name='linux', machine='x86_64')
+        data = dispatch.payload(linux_llvm, linux_llvm['head_sha'], '42')
+        self.assertIn('"event_type":"mlf-main-push"', data)
+
+        for name, factory in [
+                ('mlf-ncg-output', lambda: fixture(self.root / 'd-out', audit.LLVM, audit.DIRECT,
+                                                   os_name='linux', machine='x86_64')),
+                ('mlf-ncg-seed', lambda: fixture(self.root / 'd-seed', audit.DIRECT, audit.LLVM,
+                                                 os_name='linux', machine='x86_64')),
+                ('cpp-ncg-output', lambda: fixture(self.root / 'd-cpp', audit.LLVM, audit.CPP,
+                                                   os_name='darwin', machine='arm64')),
+                ('darwin-llvm', lambda: fixture(self.root / 'd-mac', audit.LLVM, audit.LLVM,
+                                                os_name='darwin', machine='arm64'))]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                bad = factory()
+                dispatch.payload(bad, bad['head_sha'], '42')
+
+        for patch in [
+                lambda r: r.update(backend_matrix_requested=True),
+                lambda r: r.update(backend_matrix={}),
+                lambda r: r['host'].update(os='darwin'),
+                lambda r: r['host'].pop('os'),
+                lambda r: r['head_producer'].update(output_backend=audit.DIRECT),
+                lambda r: r['head_producer'].update(ncg=NCG),
+                lambda r: r['native_producer'].update(seed_backend=audit.DIRECT),
+                lambda r: r['native_producer'].update(seed_ncg=NCG),
+                lambda r: r['native_producer'].update(output_backend=audit.CPP),
+                lambda r: r['matrix']['rounds'][0]['head']['native_split'].update(output_backend=audit.DIRECT),
+                lambda r: r['matrix']['rounds'][0]['head']['hosted_fused'].update(ncg=NCG)]:
+            bad = deepcopy(linux_llvm)
+            patch(bad)
+            with self.subTest(bad=patch), self.assertRaises(ValueError):
+                dispatch.payload(bad, bad['head_sha'], '42')
+
+        # P1-5 negative controls: stripped/relabeled seed_backend with direct argv/objects,
+        # relabeled output_backend with direct argv/objects, and Darwin with host.os deleted.
+        direct_seed = fixture(self.root / 'd-seed-relabel', audit.DIRECT, audit.LLVM,
+                              os_name='linux', machine='x86_64')
+        deleted_seed = deepcopy(direct_seed)
+        del deleted_seed['native_producer']['seed_backend']
+        with self.assertRaises(ValueError):
+            dispatch.payload(deleted_seed, deleted_seed['head_sha'], '42')
+        relabeled_seed = deepcopy(direct_seed)
+        relabeled_seed['native_producer']['seed_backend'] = audit.LLVM
+        with self.assertRaises(ValueError):
+            dispatch.payload(relabeled_seed, relabeled_seed['head_sha'], '42')
+
+        direct_out = fixture(self.root / 'd-out-relabel', audit.LLVM, audit.DIRECT,
+                             os_name='linux', machine='x86_64')
+        relabeled_out = deepcopy(direct_out)
+        relabeled_out['head_producer']['output_backend'] = audit.LLVM
+        relabeled_out['native_producer']['output_backend'] = audit.LLVM
+        for run in relabeled_out['matrix']['rounds'][0]['head'].values():
+            run['output_backend'] = audit.LLVM
+        with self.assertRaises(ValueError):
+            dispatch.payload(relabeled_out, relabeled_out['head_sha'], '42')
+
+        # P1-C negative control: replacing ONLY native_fused (or hosted_fused) stages[0].argv
+        # with a direct --emit object command must be rejected by both matrix.validate and dispatch.payload.
+        for lane in ('native_fused', 'hosted_fused'):
+            bad_argv = deepcopy(linux_llvm)
+            run = bad_argv['matrix']['rounds'][0]['head'][lane]
+            cold = run['cold_dir']
+            bad_argv['matrix']['rounds'][0]['head'][lane]['stages'][0]['argv'] = [
+                run['producer_path'], 'build', '--emit', 'object',
+                '--object', cold + '/program.o', '--target', 'x86_64-unknown-linux-gnu',
+                '--steps', cold + '/build.plan', cold + '/crate.spec', '-o', cold + '/unit',
+            ]
+            with self.subTest(tampered_lane=lane):
+                with self.assertRaises(ValueError):
+                    matrix.validate(bench, bad_argv, CONFIG)
+                with self.assertRaises(ValueError):
+                    dispatch.payload(bad_argv, bad_argv['head_sha'], '42')
+
+        # P2-B negative control: synchronized tampering of codegen metadata across all rows fails.
+        for field, value in (('cpu', 'generic'), ('layout', 'elf64'), ('codegen_id', 'test')):
+            bad_cg = fixture(self.root / f'cg-{field}', audit.DIRECT, audit.DIRECT,
+                             os_name='linux', machine='x86_64')
+            for row in bad_cg['native_producer']['seed_object_actions']['units']:
+                row['codegen'][field] = value
+            with self.subTest(bad_codegen=field), self.assertRaises(ValueError):
+                matrix.validate(bench, bad_cg, CONFIG)
+
+        darwin_missing_os = fixture(self.root / 'd-mac-no-os', audit.LLVM, audit.LLVM,
+                                    os_name='darwin', machine='arm64')
+        del darwin_missing_os['host']['os']
+        with self.assertRaises(ValueError):
+            dispatch.payload(darwin_missing_os, darwin_missing_os['head_sha'], '42')
+
+    def test_native_linux_x86_64_forwards_target_to_pack_trace(self):
+        import json
+        import struct
+        import native as native_mod
+        head = 'a' * 40
+        repo = (self.root / 'repo').resolve()
+        (repo / 'runtime').mkdir(parents=True)
+        runtime_file = repo / 'runtime/mlf_runtime.c'
+        runtime_file.write_text('int x;\n')
+        (repo / 'tools/shared').mkdir(parents=True)
+        (repo / 'tools/shared/build_native_seed.py').write_text('# stub\n')
+        (repo / 'tools/shared/arm64_audit.py').write_text('# stub\n')
+        producer = (self.root / 'producer').resolve()
+        (producer / 'bin').mkdir(parents=True)
+        for rel in ('receipt.json', 'bin/emlf', 'bin/mlfpkg'):
+            (producer / rel).write_text(rel)
+        clang = (self.root / 'clang').resolve()
+        clang.write_text('# clang\n')
+        compiler_path = str((producer / 'bin/emlf').resolve())
+        clang_path = str(clang.resolve())
+        runtime_path = str(runtime_file.resolve())
+        compiler_sha = bench.sha256_file(producer / 'bin/emlf')
+
+        strtab = b'\x00.text\x00.symtab\x00.shstrtab\x00'
+        elf_x64 = (
+            struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01' + bytes(9),
+                        1, 62, 1, 0, 0, 128, 0, 64, 0, 0, 64, 4, 3)
+            + b'\x00' * 4 + bytes(4) + bytes(24) + strtab + bytes(7)
+            + bytes(64)
+            + struct.pack('<IIQQQQIIQQ', 1, 1, 6, 0, 64, 4, 0, 0, 4, 0)
+            + struct.pack('<IIQQQQIIQQ', 7, 2, 0, 0, 72, 24, 3, 1, 8, 24)
+            + struct.pack('<IIQQQQIIQQ', 15, 3, 0, 0, 96, len(strtab), 0, 0, 1, 0)
+        )
+
+        def build_real_report(cache_dir: Path, programs: int, *, system='Linux', machine='x86_64'):
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache = cache_dir.resolve()
+            source = cache / 'native-target.c'
+            source.write_bytes(b'')
+            probe = {
+                'argv': [clang_path, '-O2', '-Wno-override-module', '-fno-plt', '-march=x86-64-v3',
+                         '-S', '-emit-llvm', '-x', 'c', str(source), '-o', '-'],
+                'cwd': str(cache),
+                'exit_code': 0,
+                'stdout': str(source.with_suffix('.txt')),
+                'stderr': str(source.with_suffix('.err')),
+            }
+            units = []
+            commands = []
+            lib_key = '1' * 64
+            lib_dir = cache / lib_key
+            lib_dir.mkdir(exist_ok=True)
+            lib_obj = lib_dir / 'unit.o'
+            lib_obj.write_bytes(elf_x64)
+            lib_meta = audit.object_file(lib_obj, target='linux-x86_64')
+            commands.append({
+                'argv': [compiler_path, 'build', '--emit', 'library-object', '--object', str(lib_obj),
+                         '--target', 'x86_64-unknown-linux-gnu', str(lib_dir / 'crate.spec'), '-o', str(lib_dir / 'unit')],
+                'cwd': str(cache),
+                'exit_code': 0,
+            })
+            units.append({
+                'backend': audit.DIRECT, 'cached': False, 'crate_id': 'lib-0', 'kind': 'library-object',
+                'key': lib_key, 'object': lib_meta, 'emitted_path': str(lib_obj),
+                'producer': {'path': compiler_path, 'sha256': compiler_sha},
+                'codegen': dict(audit.OBJECT_FORMATS['linux-x86_64']),
+                'runtime_abi': 'abi', 'export_abi': 'export', 'data_layout': 'layout',
+                'exports_sha256': lib_key, 'imports_sha256': lib_key, 'constructor_tags_sha256': lib_key,
+            })
+            commands.append({
+                'argv': [clang_path, '-O2', '-std=c11', '-fno-plt', '-march=x86-64-v3',
+                         '-c', runtime_path, '-o', str(cache / 'runtime.o')],
+                'cwd': str(cache),
+                'exit_code': 0,
+            })
+            for idx in range(programs):
+                key = f'{idx + 2}' * 64
+                pdir = cache / key
+                pdir.mkdir(exist_ok=True)
+                pobj = pdir / 'program.o'
+                pobj.write_bytes(elf_x64)
+                pmeta = audit.object_file(pobj, target='linux-x86_64')
+                commands.append({
+                    'argv': [compiler_path, 'build', '--emit', 'object', '--object', str(pobj),
+                             '--target', 'x86_64-unknown-linux-gnu', str(pdir / 'crate.spec'), '-o', str(pdir / 'unit')],
+                    'cwd': str(cache),
+                    'exit_code': 0,
+                })
+                commands.append({
+                    'argv': [clang_path, '-O2', str(lib_obj), str(pobj), str(cache / 'runtime.o'),
+                             '-lm', '-lpthread', '-ldl', '-o', str(cache / f'bin-{idx}')],
+                    'cwd': str(cache),
+                    'exit_code': 0,
+                })
+                units.append({
+                    'backend': audit.DIRECT, 'cached': False, 'crate_id': f'prog-{idx}', 'kind': 'object',
+                    'key': key, 'object': pmeta, 'emitted_path': str(pobj),
+                    'producer': {'path': compiler_path, 'sha256': compiler_sha},
+                    'codegen': dict(audit.OBJECT_FORMATS['linux-x86_64']),
+                    'runtime_abi': 'abi', 'export_abi': 'export', 'data_layout': 'layout',
+                    'exports_sha256': key, 'imports_sha256': key, 'constructor_tags_sha256': key,
+                    'queries': {'backend': audit.DIRECT, 'cache_source': 'retained-root',
+                                'object_sha256': pmeta['sha256'], 'input_reused': False,
+                                'optimized_reused': False, 'outer_cached': False},
+                })
+            return {
+                'complete': True,
+                'cache_directory': str(cache),
+                'toolchain': {
+                    'backend': audit.DIRECT, 'ncg': None,
+                    'compiler': {'path': compiler_path, 'sha256': compiler_sha},
+                    'clang': {'path': clang_path},
+                    'runtime-path': runtime_path,
+                    'system': system, 'machine': machine,
+                },
+                'probes': [probe],
+                'codegen': units,
+                'commands': commands,
+            }
+
+        cfg = deepcopy(CONFIG)
+        cfg['frozen_source']['crate_count'] = 2
+        setup_dir = self.root / 'setup'
+        seed_bin = setup_dir / 'seed/bin'
+        seed_cache = setup_dir / 'seed/cache'
+        stage_report = setup_dir / 'seed/build-report.json'
+        receipt_path = setup_dir / 'seed/bootstrap.json'
+
+        def make_fake_run_seed(system='Linux', machine='x86_64'):
+            def fake_run_seed(_bench, _label, _argv, **_kwargs):
+                seed_bin.mkdir(parents=True, exist_ok=True)
+                for name in ('emlf', 'mlfpkg', 'mlf-build-runner'):
+                    (seed_bin / name).write_text(name)
+                real_rep = build_real_report(seed_cache, programs=2, system=system, machine=machine)
+                stage_report.write_text(json.dumps(real_rep))
+                # Record trace using linux-x86_64 directly so the mismatched report still reaches
+                # native.prepare_native_producer's unmocked pack_trace(..., target=target) guard.
+                trace = (audit.pack_trace(real_rep, compiler_path, clang_path, runtime_path,
+                                          libraries=1, programs=2, target='linux-x86_64')
+                         if (system, machine) == ('Linux', 'x86_64') else {})
+                receipt_path.write_text(json.dumps({
+                    'complete': True,
+                    'source': head,
+                    'backend': audit.DIRECT,
+                    'route': 'ghc-to-native',
+                    'ncg': None,
+                    'object_trace': trace,
+                    'stage0': {'receipt': {'sha256': bench.sha256_file(producer / 'receipt.json')}},
+                    'stage1': {
+                        'identity': native_mod.NATIVE_IDENTITY,
+                        'tools': {n: {'sha256': bench.sha256_file(seed_bin / n)} for n in ('emlf', 'mlfpkg')},
+                        'runner': {'sha256': bench.sha256_file(seed_bin / 'mlf-build-runner')},
+                        'report': {'path': str(stage_report), 'sha256': bench.sha256_file(stage_report)},
+                    },
+                }))
+                return {'wall_seconds': 1.0}
+            return fake_run_seed
+
+        with (mock.patch.object(bench, 'darwin_arm64', return_value=False),
+              mock.patch.object(bench, 'direct_ncg_target', return_value='linux-x86_64'),
+              mock.patch.object(bench, 'supported_native_cpu', return_value=True),
+              mock.patch.object(bench, 'git_output', return_value=head),
+              mock.patch.object(native_mod, '_run', side_effect=make_fake_run_seed())):
+            res = native_mod.prepare_native_producer(
+                bench, repo, producer, setup_dir, clang, cfg, 0,
+                seed_backend=audit.DIRECT, output_backend=audit.DIRECT)
+        self.assertEqual(len(res['seed_object_actions']['units']), 3)
+        self.assertEqual(res['seed_object_actions'], json.loads(receipt_path.read_text())['object_trace'])
+
+        # Negative mismatch: report toolchain claims Darwin/arm64 or Linux/aarch64 on linux-x86_64 host.
+        for idx, (bad_sys, bad_mach) in enumerate([('Darwin', 'arm64'), ('Linux', 'aarch64')]):
+            bad_setup = self.root / f'setup-bad-{idx}'
+            bad_bin = bad_setup / 'seed/bin'
+            bad_cache = bad_setup / 'seed/cache'
+            bad_report = bad_setup / 'seed/build-report.json'
+            bad_receipt = bad_setup / 'seed/bootstrap.json'
+
+            def make_bad_seed(sys_name, mach_name, sbin, scache, srep, srec):
+                def _run(_bench, _label, _argv, **_kwargs):
+                    sbin.mkdir(parents=True, exist_ok=True)
+                    for name in ('emlf', 'mlfpkg', 'mlf-build-runner'):
+                        (sbin / name).write_text(name)
+                    srep.write_text(json.dumps(build_real_report(scache, programs=2, system=sys_name, machine=mach_name)))
+                    srec.write_text(json.dumps({
+                        'complete': True, 'source': head, 'backend': audit.DIRECT,
+                        'route': 'ghc-to-native', 'ncg': None, 'object_trace': {},
+                        'stage0': {'receipt': {'sha256': bench.sha256_file(producer / 'receipt.json')}},
+                        'stage1': {
+                            'identity': native_mod.NATIVE_IDENTITY,
+                            'tools': {n: {'sha256': bench.sha256_file(sbin / n)} for n in ('emlf', 'mlfpkg')},
+                            'runner': {'sha256': bench.sha256_file(sbin / 'mlf-build-runner')},
+                            'report': {'path': str(srep), 'sha256': bench.sha256_file(srep)},
+                        },
+                    }))
+                    return {'wall_seconds': 1.0}
+                return _run
+
+            with (mock.patch.object(bench, 'darwin_arm64', return_value=False),
+                  mock.patch.object(bench, 'direct_ncg_target', return_value='linux-x86_64'),
+                  mock.patch.object(bench, 'supported_native_cpu', return_value=True),
+                  mock.patch.object(bench, 'git_output', return_value=head),
+                  mock.patch.object(native_mod, '_run', side_effect=make_bad_seed(bad_sys, bad_mach, bad_bin, bad_cache, bad_report, bad_receipt)),
+                  self.assertRaisesRegex(ValueError, 'wrong built-in code generator, target, or toolchain')):
+                native_mod.prepare_native_producer(
+                    bench, repo, producer, bad_setup, clang, cfg, 0,
+                    seed_backend=audit.DIRECT, output_backend=audit.DIRECT)
+
+        runner = seed_bin / 'mlf-build-runner'
+        split_setup = {
+            'endpoint': native_mod.HOSTED_ENDPOINT,
+            'source_commit': head,
+            'identity': native_mod.HOSTED_IDENTITY,
+            'cpu_pinned': 0,
+            'output_backend': audit.DIRECT,
+            'ncg': None,
+            'runtime': runtime_path,
+            'runtime_sha256': bench.sha256_file(runtime_file),
+            'hosted_compiler': compiler_path,
+            'clang': clang_path,
+            'tools': {
+                'emlf': {'path': compiler_path, 'sha256': compiler_sha},
+                'mlfpkg': {'path': str((producer / 'bin/mlfpkg').resolve()), 'sha256': bench.sha256_file(producer / 'bin/mlfpkg')},
+                'runner': {'path': str(runner.resolve()), 'sha256': bench.sha256_file(runner)},
+            },
+            'input_sha256': {},
+        }
+        fake_split_run = mock.Mock()
+        fake_split_run.report_evidence.return_value = {
+            'scheduler_tasks': [{'id': 't'}],
+            'queries': {'inferred_groups': 0, 'reused_groups': 0},
+            'cache_hits': 0,
+        }
+        crate_rows = [{'id': 'lib-0', 'modules': []}, {'id': 'prog-0', 'modules': []}]
+
+        def run_split_case(name, system='Linux', machine='x86_64'):
+            cold_dir = self.root / name
+            cold_dir.mkdir()
+            products = cold_dir / 'products'
+            cache = cold_dir / 'cache'
+            proj = cold_dir / 'source'
+
+            def fake_run_split(_bench, _label, _argv, **_kwargs):
+                proj.mkdir(parents=True, exist_ok=True)
+                (proj / 'workload.json').write_text('{}')
+                (products / 'bin').mkdir(parents=True, exist_ok=True)
+                (products / 'bin/emlf').write_text('bin')
+                real_rep = build_real_report(cache, programs=1, system=system, machine=machine)
+                real_rep['scheduler'] = [{'id': 's'}]
+                crates_out = []
+                for row in crate_rows:
+                    qpath = cache / f"{row['id']}.queries"
+                    qpath.write_text(json.dumps({'reused_groups': 0}))
+                    crates_out.append({'crate': row['id'], 'metadata': str(cache / f"{row['id']}.mlfci"), 'query_report': str(qpath)})
+                real_rep['crates'] = crates_out
+                real_rep['pending-publications'] = [
+                    {'name': 'emlf', 'files': {'program': bench.sha256_file(products / 'bin/emlf')}}
+                ]
+                (products / 'build-report.json').write_text(json.dumps(real_rep))
+                return {'wall_seconds': 1.0, 'cpu_seconds': 1.0, 'user_seconds': 0.5,
+                        'system_seconds': 0.5, 'max_rss_bytes': 1, 'sampled_process_tree_peak_rss_bytes': 1}
+
+            fake_fused_plan = mock.Mock()
+            fake_fused_plan.checked_crate.return_value = []
+            with (mock.patch.object(bench, 'darwin_arm64', return_value=False),
+                  mock.patch.object(bench, 'direct_ncg_target', return_value='linux-x86_64'),
+                  mock.patch.object(bench, 'split_run', fake_split_run),
+                  mock.patch.object(bench, 'load_module', return_value=fake_fused_plan),
+                  mock.patch.object(bench, 'check_cli_contract', return_value={}),
+                  mock.patch.object(native_mod.subprocess, 'run', return_value=mock.Mock(stdout='')),
+                  mock.patch.object(native_mod, '_project_split', return_value=(proj, {}, lambda: None)),
+                  mock.patch.object(native_mod, '_verify_split_tools'),
+                  mock.patch.object(native_mod, '_run', side_effect=fake_run_split)):
+                return native_mod.run_cold_build_split_mlf(
+                    bench, repo, head, self.root, {'module_count': 0}, crate_rows, split_setup,
+                    cold_dir, cfg, 0)
+
+        split_res = run_split_case('split-cold-ok')
+        self.assertEqual(len(split_res['object_actions']['units']), 2)
+        self.assertEqual(split_res['artifacts']['objects']['count'], 2)
+        for bad_sys, bad_mach in [('Darwin', 'arm64'), ('Linux', 'aarch64')]:
+            with (self.subTest(bad=(bad_sys, bad_mach)),
+                  self.assertRaisesRegex(ValueError, 'wrong built-in code generator, target, or toolchain')):
+                run_split_case(f'split-cold-bad-{bad_sys}-{bad_mach}', system=bad_sys, machine=bad_mach)
 
 
 if __name__ == '__main__':

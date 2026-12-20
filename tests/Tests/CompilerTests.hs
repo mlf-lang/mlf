@@ -36,25 +36,28 @@ import qualified Tests.TestSources as TS
 
 -- Build and execute native MLF tests; preserved oracle data and test-only
 -- checking modules remain independent of the candidate compiler.
-data TestContext = TestContext String String String [String] String String
+data TestContext = TestContext String String String [String] String String String
 
 root :: TestContext -> String
-root (TestContext r _ _ _ _ _) = r
+root (TestContext r _ _ _ _ _ _) = r
 
 output :: TestContext -> String
-output (TestContext _ d _ _ _ _) = d
+output (TestContext _ d _ _ _ _ _) = d
 
 compiler :: TestContext -> String
-compiler (TestContext _ _ c _ _ _) = c
+compiler (TestContext _ _ c _ _ _ _) = c
 
 runtimeProfiles :: TestContext -> [String]
-runtimeProfiles (TestContext _ _ _ profiles _ _) = profiles
+runtimeProfiles (TestContext _ _ _ profiles _ _ _) = profiles
 
 sharedCache :: TestContext -> String
-sharedCache (TestContext _ _ _ _ cache _) = cache
+sharedCache (TestContext _ _ _ _ cache _ _) = cache
 
 packageManager :: TestContext -> String
-packageManager (TestContext _ _ _ _ _ manager) = manager
+packageManager (TestContext _ _ _ _ _ manager _) = manager
+
+nativeBackend :: TestContext -> String
+nativeBackend (TestContext _ _ _ _ _ _ backend) = backend
 
 cacheOptions :: TestContext -> [String]
 cacheOptions c =
@@ -149,7 +152,7 @@ clearDrivers =
   S.mapM_
     unsetEnv
     ( O.words
-        "MLF_BENCH_SPLIT_RUNTIME MLF_MOCK_FAIL_SUPERVISOR MLF_BENCH_STREAM_LINK MLF_MOCK_FAIL_RUNTIME MLF_BENCH_STREAM_LLVM MLF_BENCH_MLF_CLANG MLF_MOCK_FAST_FRONTEND MLF_BOOTSTRAP_INTERPRETER MLF_BOOTSTRAP_LLVM MLF_BOOTSTRAP_TIMEOUT_SECONDS MLF_TEST_TRACE MLF_TEST_FAIL_WRITE MLF_LLVM_TEST_ABI MLF_LLVM_TEST_CFLAGS MLF_LLVM_TEST_LIBS MLF_LLVM_TEST_OPT MLF_TEST_PORT_TARGETS MLF_TEST_PORT_TARGETS_SHA256 MLF_TEST_SOURCE_ROOT MLF_TEST_COMPILATION_CACHE"
+        "MLF_BENCH_SPLIT_RUNTIME MLF_MOCK_FAIL_SUPERVISOR MLF_BENCH_STREAM_LINK MLF_MOCK_FAIL_RUNTIME MLF_BENCH_STREAM_LLVM MLF_BENCH_MLF_CLANG MLF_MOCK_FAST_FRONTEND MLF_BOOTSTRAP_INTERPRETER MLF_BOOTSTRAP_LLVM MLF_BOOTSTRAP_TIMEOUT_SECONDS MLF_TEST_BACKEND MLF_TEST_TRACE MLF_TEST_FAIL_WRITE MLF_LLVM_TEST_ABI MLF_LLVM_TEST_CFLAGS MLF_LLVM_TEST_LIBS MLF_LLVM_TEST_OPT MLF_TEST_PORT_TARGETS MLF_TEST_PORT_TARGETS_SHA256 MLF_TEST_SOURCE_ROOT MLF_TEST_COMPILATION_CACHE"
     )
 
 nativeFlags :: TestContext -> IO [String]
@@ -232,6 +235,7 @@ nativeTests c targets =
     let manager = packageManager c
     let build = (output c ++ "/suite-build")
     invocation <- O.temporaryDirectory (output c) (output c ++ "/suite-build-invocation-")
+    let backendArgs = if eqString (nativeBackend c) "llvm" then [] else ["--backend=" ++ nativeBackend c]
     let args =
           S.concat
             [ [manager],
@@ -243,12 +247,13 @@ nativeTests c targets =
                 (cacheOptions c)
                 ( S.append
                     (O.words "--timeout 21600")
-                    ( "--jobs"
-                        : jobs
-                        : "build"
-                        : S.concatMap
-                          (\target -> ["--target", target])
-                          targets
+                    ( S.append
+                        ("--jobs" : jobs : backendArgs)
+                        ( "build"
+                            : S.concatMap
+                              (\target -> ["--target", target])
+                              targets
+                        )
                     )
                 )
             ]
@@ -899,10 +904,53 @@ testBuilder :: TestContext -> String -> String -> IO B.Builder
 testBuilder c manifest name =
   do
     graph <- M.load (O.join (root c) manifest)
-    let options =
+    let base =
           B.info
             [("compiler", J.str (compiler c)), ("runtime", J.str (root c ++ "/runtime/mlf_runtime.c")), ("cache-dir", J.str (sharedCache c)), ("timeout", J.str "21600")]
+        options =
+          if eqString (nativeBackend c) "mlf-ncg"
+            then
+              let llvmTargetId = M.crateIdentity (M.rootPackage graph) "target-llvm"
+               in J.set
+                    "backend-crates"
+                    (J.Object [(llvmTargetId, J.str "llvm")])
+                    (J.set "backend" (J.str "mlf-ncg") base)
+            else base
     B.create graph options (output c ++ ("/" ++ name))
+
+driverObject :: B.Builder -> String -> String -> IO String
+driverObject builder name targetName = do
+  let graph = B.graph builder
+      package = M.rootPackage graph
+      target = J.get targetName (J.get "executables" (M.packageData package))
+  plan <- Jobs.llvmPlan builder targetName target
+  inputs <- B.hashFiles (Jobs.llvmPlanFiles graph plan)
+  let identity =
+        B.info
+          [ ("backend", J.str "mlf-ncg"),
+            ("object-target", J.get "native-crate-target" (B.tools builder)),
+            ("compiler", J.get "compiler" (B.tools builder)),
+            ("manager", J.get "manager" (B.tools builder)),
+            ("target", J.str targetName),
+            ("files", inputs)
+          ]
+  B.cached
+    builder
+    ("crate " ++ (name ++ " object"))
+    identity
+    ( \work -> do
+        emitted <- Jobs.executeLLVMPlan builder plan
+        stamp <- J.read (emitted ++ "/artifact.json")
+        let expected = J.getText "program.o" "" (J.get "files" stamp)
+            outputPath = work ++ "/program.o"
+        O.copy (emitted ++ "/program.o") outputPath
+        actual <- fileDigest outputPath
+        emptyDigest <- ioBind (byteArrayFromString "") byteArrayDigest
+        O.require
+          (eqString actual expected && S.not (eqString actual emptyDigest))
+          "test driver object is empty or differs from its emission receipt"
+        B.verifyHashes inputs
+    )
 
 driverIR :: B.Builder -> String -> String -> IO String
 driverIR builder name targetName = do
@@ -974,47 +1022,89 @@ prepareDrivers c portFixtures =
       S.mapM
         ( \(name, targetName) ->
             do
-              let ir = (output c ++ ("/" ++ (name ++ ".ll")))
-              emitted <- driverIR builder name targetName
-              O.copy (emitted ++ "/program.ll") ir
-              object <- B.nativeLLVMObject builder emitted
-              let objects =
-                    if eqString name "RuntimeDriver"
-                      then [traced ++ "/object.o", trace ++ "/object.o"]
-                      else [runtime ++ "/object.o"]
-              linked <-
-                TD.linkObject builder native object objects (S.append flags ("-lm" : extra))
-              binary <- O.executable (output c ++ ("/" ++ name))
-              O.copy (B.executable builder (linked ++ "/program")) binary
-              hash <- fileDigest binary
-              llvm <- fileDigest ir
-              receipts <-
-                S.mapM
-                  ( \(key, artifact) ->
-                      do
-                        saved <- TD.receipt builder artifact
-                        return (key, saved)
-                  )
-                  ( ("llvm", emitted)
-                      : ("object", object)
-                      : ("linked", linked)
-                      : ("runtime", if eqString name "RuntimeDriver" then traced else runtime)
-                      : ( if eqString name "RuntimeDriver"
-                            then [("trace", trace)]
-                            else []
+              if eqString (nativeBackend c) "mlf-ncg" && eqString name "RuntimeDriver"
+                then do
+                  let objPath = (output c ++ ("/" ++ (name ++ ".o")))
+                  object <- driverObject builder name targetName
+                  O.copy (object ++ "/program.o") objPath
+                  linked <-
+                    TD.linkObject builder native object [traced ++ "/object.o", trace ++ "/object.o"] (S.append flags ("-lm" : extra))
+                  binary <- O.executable (output c ++ ("/" ++ name))
+                  O.copy (B.executable builder (linked ++ "/program")) binary
+                  hash <- fileDigest binary
+                  objHash <- fileDigest objPath
+                  receipts <-
+                    S.mapM
+                      ( \(key, artifact) ->
+                          do
+                            saved <- TD.receipt builder artifact
+                            return (key, saved)
+                      )
+                      [("object", object), ("linked", linked), ("runtime", traced), ("trace", trace)]
+                  return
+                    ( name,
+                      J.set
+                        "artifacts"
+                        (J.Object receipts)
+                        ( J.set
+                            "backend"
+                            (J.str "mlf-ncg")
+                            ( J.set
+                                "frontend"
+                                (J.str "crate")
+                                (B.obj2 "sha256" (J.str hash) "object_sha256" (J.str objHash))
+                            )
                         )
-                  )
-              return
-                ( name,
-                  J.set
-                    "artifacts"
-                    (J.Object receipts)
-                    ( J.set
-                        "frontend"
-                        (J.str "crate")
-                        (B.obj2 "sha256" (J.str hash) "llvm_sha256" (J.str llvm))
                     )
-                )
+                else do
+                  let ir = (output c ++ ("/" ++ (name ++ ".ll")))
+                  emitted <- driverIR builder name targetName
+                  O.copy (emitted ++ "/program.ll") ir
+                  object <-
+                    if eqString (nativeBackend c) "mlf-ncg"
+                      then TC.llvmObject (TC.fromBuilder builder) (emitted ++ "/program.ll")
+                      else B.nativeLLVMObject builder emitted
+                  let objects =
+                        if eqString name "RuntimeDriver"
+                          then [traced ++ "/object.o", trace ++ "/object.o"]
+                          else [runtime ++ "/object.o"]
+                  linked <-
+                    TD.linkObject builder native object objects (S.append flags ("-lm" : extra))
+                  binary <- O.executable (output c ++ ("/" ++ name))
+                  O.copy (B.executable builder (linked ++ "/program")) binary
+                  hash <- fileDigest binary
+                  llvm <- fileDigest ir
+                  receipts <-
+                    S.mapM
+                      ( \(key, artifact) ->
+                          do
+                            saved <- TD.receipt builder artifact
+                            return (key, saved)
+                      )
+                      ( ("llvm", emitted)
+                          : ("object", object)
+                          : ("linked", linked)
+                          : ("runtime", if eqString name "RuntimeDriver" then traced else runtime)
+                          : ( if eqString name "RuntimeDriver"
+                                then [("trace", trace)]
+                                else []
+                            )
+                      )
+                  let entry =
+                        J.set
+                          "artifacts"
+                          (J.Object receipts)
+                          ( J.set
+                              "frontend"
+                              (J.str "crate")
+                              (B.obj2 "sha256" (J.str hash) "llvm_sha256" (J.str llvm))
+                          )
+                  return
+                    ( name,
+                      if eqString (nativeBackend c) "mlf-ncg"
+                        then J.set "backend" (J.str "llvm") entry
+                        else entry
+                    )
         )
         ( S.append
             (if portFixtures then [] else [("RuntimeDriver", "runtime")])
@@ -1028,6 +1118,9 @@ prepareDrivers c portFixtures =
       "driver_build"
       (B.obj2 "path" (J.str (B.reportPath builder)) "sha256" (J.str buildHash))
     record c "drivers" (J.Object drivers)
+    if eqString (nativeBackend c) "mlf-ncg"
+      then record c "backend" (J.str "mlf-ncg")
+      else return ()
     return (S.append flags extra)
 
 matrices :: TestContext -> String -> Bool -> IO ()
@@ -1086,6 +1179,7 @@ matrixSuiteArgs c binary portFixtures expectedRows expectations arguments select
     if expectedRows == 0
       then unsetEnv "MLF_BOOTSTRAP_LLVM"
       else setEnv "MLF_BOOTSTRAP_LLVM" (output c ++ "/LLVMDriver")
+    setEnv "MLF_TEST_BACKEND" (nativeBackend c)
     setEnv "MLF_BOOTSTRAP_COMPILER" (compiler c)
     setEnv "MLF_BOOTSTRAP_TIMEOUT_SECONDS" "1800"
     S.mapM_
@@ -1140,10 +1234,11 @@ matrixSuiteArgs c binary portFixtures expectedRows expectations arguments select
                   familyPath
             text <- readFile log
             let rows = S.filter (O.starts "Backend matrix: ") (O.lines text)
-            let backendNames = if portFixtures then ["llvm"] else O.words "interpreter llvm"
+            let backendNames = if portFixtures then [nativeBackend c] else ["interpreter", nativeBackend c]
+                auditBackendNames = if portFixtures then ["llvm"] else O.words "interpreter llvm"
             let validation =
                   if (expectedRows > 0)
-                    then V.validateMatrixAudit expectedRows backendNames text
+                    then V.validateMatrixAudit expectedRows auditBackendNames text
                     else do
                       case selected of
                         Nothing -> Left "empty full backend matrix"
@@ -1178,7 +1273,7 @@ matrixSuiteArgs c binary portFixtures expectedRows expectations arguments select
                     case S.mapM J.parse (O.nonempty (O.lines raw)) of
                       Left error -> O.fatal error
                       Right value -> return value
-                  case Catalog.validateMatrixRows portFixtures expectedEntries actual of
+                  case Catalog.validateMatrixRowsWith portFixtures (nativeBackend c) expectedEntries actual of
                     Left message -> O.fatal message
                     Right _ -> return ()
                   digest <- fileDigest path
@@ -1338,9 +1433,16 @@ smokePackage c =
     run c ["/bin/cp", "-R", root c ++ "/examples/packages", app]
     O.remove (app ++ "/.mlf-build")
     let manager = packageManager c
+        backend = nativeBackend c
+        backendArgs = if eqString backend "llvm" then [] else ["--backend=" ++ backend]
     let build = (directory ++ "/build")
     let argv =
-          manager : "--manifest" : (app ++ "/mlf-package.json") : "--compiler" : compiler c : "--runtime" : (root c ++ "/runtime/mlf_runtime.c") : "--build-dir" : build : O.words "--timeout 1800 test --target hello"
+          S.concat
+            [ [manager, "--manifest", app ++ "/mlf-package.json", "--compiler", compiler c, "--runtime", root c ++ "/runtime/mlf_runtime.c", "--build-dir", build],
+              O.words "--timeout 1800",
+              backendArgs,
+              O.words "test --target hello"
+            ]
     initial <- smokePackageRun c argv build (directory ++ "/initial.log")
     let initialBuilds = J.values (J.get "builds" initial)
     O.require
@@ -1389,10 +1491,10 @@ smokePackage c =
       "package_smoke"
       ( J.set
           "backends"
-          (J.stringArray (O.words "interpreter llvm"))
+          (J.stringArray ["interpreter", backend])
           (J.set "cases" (J.num 3) (J.Object evidence))
       )
-    putStrLn "3 PR smoke package checks on interpreter and LLVM; 0 failures"
+    putStrLn ("3 PR smoke package checks on interpreter and " ++ (if eqString backend "llvm" then "LLVM" else backend) ++ "; 0 failures")
 
 smokePackageRun :: TestContext -> [String] -> String -> String -> IO J.Json
 smokePackageRun c argv build log =
@@ -1407,7 +1509,7 @@ smokePackageRun c argv build log =
                    ( \row ->
                        ( eqString (J.getText "name" "" row) "hello"
                            && ( J.getBool "passed" False row
-                                  && J.equal (J.get "backends" row) (J.stringArray (O.words "interpreter llvm"))
+                                  && J.equal (J.get "backends" row) (J.stringArray ["interpreter", nativeBackend c])
                               )
                        )
                    )
@@ -1862,7 +1964,8 @@ parityCampaign c buildReceipt args =
                 compileRuntimeWith c service options False "runtime.o"
                 native <- TC.nativeIdentity service (S.append options ["-lm"])
                 producer <- TC.registerProducer service (compiler c)
-                return (options, Just (service, (native, producer)))
+                triple <- if eqString (nativeBackend c) "mlf-ncg" then TC.hostTargetTriple service else return ""
+                return (options, Just (service, (native, (producer, triple))))
           let flags = S.fst preparation
               compilation = S.snd preparation
               actual =
@@ -2113,7 +2216,8 @@ parityCase c flags compilation row target sourceResults checked =
             let preparation = S.fromMaybe (panic "runtime parity has no compilation service") compilation
                 service = S.fst preparation
                 native = S.fst (S.snd preparation)
-                producer = S.snd (S.snd preparation)
+                producer = S.fst (S.snd (S.snd preparation))
+                triple = S.snd (S.snd (S.snd preparation))
             TestAssert.liftIO (writeFile (stem ++ ".stdin") (J.getText "expected_stdin" "" row))
             TestAssert.assert (J.has "dependency_stderr" compiled) "missing source dependency decisions"
             -- The source batch and both target checkers have already run. Reuse
@@ -2128,39 +2232,73 @@ parityCase c flags compilation row target sourceResults checked =
                     stem
                     "interpreter"
                 )
-            generated <-
-              TestAssert.liftIO
-                (TC.emittedLLVMWithIdentity service producer "--xmlf-to-llvm-io" [] (stem ++ ".xmlf") 1800)
-            llvm <- case generated of
-              Left (_, out, error) -> do
-                TestAssert.liftIO (writeFile (stem ++ ".ll") out)
-                TestAssert.liftIO (writeFile (stem ++ ".llvm.err") error)
-                TestAssert.succeed (Just ("LLVM emission failed: " ++ error))
-              Right emitted -> do
-                TestAssert.liftIO (O.copy (emitted ++ "/program.ll") (stem ++ ".ll"))
-                TestAssert.liftIO (writeFile (stem ++ ".llvm.err") "")
-                receipt <- TestAssert.liftIO (TC.receipt service emitted)
-                TestAssert.liftIO (J.write (stem ++ ".emission.json") receipt)
-                linked <-
-                  TestAssert.liftIO
-                    ( TC.nativeLLVMWithIdentityResult
-                        service
-                        native
-                        (emitted ++ "/program.ll")
-                        [output c ++ "/runtime.o"]
-                        (S.append flags ["-lm"])
-                    )
-                case linked of
-                  Left (_, out, error) -> do
-                    TestAssert.liftIO (writeFile (stem ++ ".link.out") out)
-                    TestAssert.liftIO (writeFile (stem ++ ".link.err") error)
-                    TestAssert.succeed (Just ("LLVM link failed: " ++ error))
-                  Right artifact -> do
-                    saved <- TestAssert.liftIO (TC.receipt service artifact)
-                    TestAssert.liftIO (J.write (stem ++ ".native.json") saved)
-                    let binary = B.executable (TC.builder service) (artifact ++ "/program")
-                    TestAssert.liftIO (parityOutput c row "" [binary] stem "llvm")
-            let errors = S.catMaybes [interpreter, llvm]
+            compiledNative <-
+              if eqString (nativeBackend c) "mlf-ncg"
+                then do
+                  generated <-
+                    TestAssert.liftIO
+                      (TC.emittedObjectWithIdentity service producer "--xmlf-to-object-io" ["--target", triple] (stem ++ ".xmlf") 1800)
+                  case generated of
+                    Left (_, _, error) -> do
+                      TestAssert.liftIO (writeFile (stem ++ ".emit.err") error)
+                      TestAssert.succeed (Just ("mlf-ncg emission failed: " ++ error))
+                    Right emitted -> do
+                      TestAssert.liftIO (O.copy (emitted ++ "/program.o") (stem ++ ".o"))
+                      TestAssert.liftIO (writeFile (stem ++ ".emit.err") "")
+                      receipt <- TestAssert.liftIO (TC.receipt service emitted)
+                      TestAssert.liftIO (J.write (stem ++ ".emission.json") receipt)
+                      linked <-
+                        TestAssert.liftIO
+                          ( TC.linkObjectsResult
+                              service
+                              native
+                              [emitted ++ "/program.o", output c ++ "/runtime.o"]
+                              (S.append flags ["-lm"])
+                          )
+                      case linked of
+                        Left (_, out, error) -> do
+                          TestAssert.liftIO (writeFile (stem ++ ".link.out") out)
+                          TestAssert.liftIO (writeFile (stem ++ ".link.err") error)
+                          TestAssert.succeed (Just ("mlf-ncg link failed: " ++ error))
+                        Right artifact -> do
+                          saved <- TestAssert.liftIO (TC.receipt service artifact)
+                          TestAssert.liftIO (J.write (stem ++ ".native.json") saved)
+                          let binary = B.executable (TC.builder service) (artifact ++ "/program")
+                          TestAssert.liftIO (parityOutput c row "" [binary] stem "mlf-ncg")
+                else do
+                  generated <-
+                    TestAssert.liftIO
+                      (TC.emittedLLVMWithIdentity service producer "--xmlf-to-llvm-io" [] (stem ++ ".xmlf") 1800)
+                  case generated of
+                    Left (_, out, error) -> do
+                      TestAssert.liftIO (writeFile (stem ++ ".ll") out)
+                      TestAssert.liftIO (writeFile (stem ++ ".llvm.err") error)
+                      TestAssert.succeed (Just ("LLVM emission failed: " ++ error))
+                    Right emitted -> do
+                      TestAssert.liftIO (O.copy (emitted ++ "/program.ll") (stem ++ ".ll"))
+                      TestAssert.liftIO (writeFile (stem ++ ".llvm.err") "")
+                      receipt <- TestAssert.liftIO (TC.receipt service emitted)
+                      TestAssert.liftIO (J.write (stem ++ ".emission.json") receipt)
+                      linked <-
+                        TestAssert.liftIO
+                          ( TC.nativeLLVMWithIdentityResult
+                              service
+                              native
+                              (emitted ++ "/program.ll")
+                              [output c ++ "/runtime.o"]
+                              (S.append flags ["-lm"])
+                          )
+                      case linked of
+                        Left (_, out, error) -> do
+                          TestAssert.liftIO (writeFile (stem ++ ".link.out") out)
+                          TestAssert.liftIO (writeFile (stem ++ ".link.err") error)
+                          TestAssert.succeed (Just ("LLVM link failed: " ++ error))
+                        Right artifact -> do
+                          saved <- TestAssert.liftIO (TC.receipt service artifact)
+                          TestAssert.liftIO (J.write (stem ++ ".native.json") saved)
+                          let binary = B.executable (TC.builder service) (artifact ++ "/program")
+                          TestAssert.liftIO (parityOutput c row "" [binary] stem "llvm")
+            let errors = S.catMaybes [interpreter, compiledNative]
             TestAssert.assert (S.null errors) (S.intercalate "; " errors)
           else TestAssert.succeed ()
 
@@ -2267,6 +2405,9 @@ selfHost :: TestContext -> IO ()
 -- inputs. Select the candidate's actual producer, not the first hash match.
 selfHost c =
   do
+    O.require
+      (S.not (eqString (nativeBackend c) "mlf-ncg"))
+      "self-host does not support --backend=mlf-ncg"
     let manager = packageManager c
     writeFile (selfHostEvents c) ""
     selfHostStart c "candidate-provenance"
@@ -2518,6 +2659,7 @@ selectedUnits c selected =
                   (runtimeProfiles c)
                   (sharedCache c)
                   (packageManager c)
+                  (nativeBackend c)
           parent <- J.read (report c)
           let identity =
                 J.Object
@@ -2608,14 +2750,19 @@ options config args =
                                  in if eqString flag "--compiler-receipt"
                                       then options (J.set "compiler-receipt" (J.str value) configured) rest
                                       else
-                                        if Catalog.selector flag
+                                        if eqString flag "--backend"
                                           then do
-                                            next <-
-                                              case Catalog.option configured flag value of
-                                                Left error -> O.fatal error
-                                                Right value -> return value
+                                            next <- B.chooseBackend configured value
                                             options next rest
-                                          else ioReturn (configured, remaining)
+                                          else
+                                            if Catalog.selector flag
+                                              then do
+                                                next <-
+                                                  case Catalog.option configured flag value of
+                                                    Left error -> O.fatal error
+                                                    Right value -> return value
+                                                options next rest
+                                              else ioReturn (configured, remaining)
                       _ -> ioReturn (configured, remaining)
                 _ -> ioReturn (configured, remaining)
 
@@ -2623,12 +2770,17 @@ parityArguments args = case args of
   [] -> ([], [])
   "--list" : rest -> case parityArguments rest of
     (config, testArgs) -> (config, "--list" : testArgs)
-  flag : value : rest -> case parityArguments rest of
-    (config, testArgs) ->
-      if S.elem eqString flag (O.words "--exact --filter --tag --format --report")
-        then (config, flag : value : testArgs)
-        else (flag : value : config, testArgs)
-  _ -> (args, [])
+  flag : rest ->
+    if O.starts "--backend=" flag
+      then case parityArguments rest of
+        (config, testArgs) -> (flag : config, testArgs)
+      else case rest of
+        value : more -> case parityArguments more of
+          (config, testArgs) ->
+            if S.elem eqString flag (O.words "--exact --filter --tag --format --report")
+              then (config, flag : value : testArgs)
+              else (flag : value : config, testArgs)
+        [] -> (args, [])
 
 parityProducer c hash settings =
   do
@@ -2677,9 +2829,10 @@ fixtureNativeFlags c = do
 prepareFixture :: [String] -> IO ()
 prepareFixture args = do
   (settings, rest) <- C.options J.empty args
+  B.validateBackend settings
   O.require
     (J.has "compiler" settings && J.has "build-dir" settings)
-    "compiler-tests prepare-fixture --compiler TOOL --build-dir DIR [--cache-dir DIR] checked|native SOURCE"
+    "compiler-tests prepare-fixture --compiler TOOL --build-dir DIR [--cache-dir DIR] [--backend=llvm|mlf-ncg] checked|native SOURCE"
   case rest of
     [stage, source] -> do
       O.require (S.elem eqString stage ["checked", "native"]) "unknown fixture preparation stage"
@@ -2689,7 +2842,8 @@ prepareFixture args = do
       producer <- O.which (J.getText "compiler" "" settings)
       entry <- canonicalPath source
       let cache = J.getText "cache-dir" (root ++ "/.mlf-build/cache") settings
-          context = TestContext root directory producer [] cache ""
+          selectedBackend = J.getText "backend" "llvm" settings
+          context = TestContext root directory producer [] cache "" selectedBackend
       service <-
         TC.openWith
           root
@@ -2703,18 +2857,6 @@ prepareFixture args = do
       if eqString stage "checked"
         then return ()
         else do
-          emission <-
-            TC.emittedLLVM
-              service
-              producer
-              "--xmlf-to-llvm-io-gc"
-              []
-              (checked ++ "/target.xmlf")
-              1800
-          emitted <- case emission of
-            Left (code, _, error) -> O.fatal ("fixture LLVM emission failed (" ++ showInt code ++ "): " ++ error)
-            Right artifact -> return artifact
-          O.copy (emitted ++ "/program.ll") (directory ++ "/program.ll")
           (cflags, libraries) <- fixtureNativeFlags context
           native <- TC.nativeIdentity service (S.append libraries ["-lm"])
           runtime <-
@@ -2727,11 +2869,44 @@ prepareFixture args = do
           O.copy (runtime ++ "/object.o") (directory ++ "/runtime.o")
           extra <- stack context
           linked <-
-            TC.nativeLLVM
-              service
-              (emitted ++ "/program.ll")
-              [runtime ++ "/object.o"]
-              (S.append libraries ("-lm" : extra))
+            if eqString selectedBackend "mlf-ncg"
+              then do
+                triple <- TC.hostTargetTriple service
+                emission <-
+                  TC.emittedObject
+                    service
+                    producer
+                    "--xmlf-to-object-io"
+                    ["--target", triple]
+                    (checked ++ "/target.xmlf")
+                    1800
+                emitted <- case emission of
+                  Left (code, _, error) -> O.fatal ("fixture mlf-ncg emission failed (" ++ showInt code ++ "): " ++ error)
+                  Right artifact -> return artifact
+                O.copy (emitted ++ "/program.o") (directory ++ "/program.o")
+                TC.linkObjects
+                  service
+                  native
+                  [emitted ++ "/program.o", runtime ++ "/object.o"]
+                  (S.append libraries ("-lm" : extra))
+              else do
+                emission <-
+                  TC.emittedLLVM
+                    service
+                    producer
+                    "--xmlf-to-llvm-io-gc"
+                    []
+                    (checked ++ "/target.xmlf")
+                    1800
+                emitted <- case emission of
+                  Left (code, _, error) -> O.fatal ("fixture LLVM emission failed (" ++ showInt code ++ "): " ++ error)
+                  Right artifact -> return artifact
+                O.copy (emitted ++ "/program.ll") (directory ++ "/program.ll")
+                TC.nativeLLVM
+                  service
+                  (emitted ++ "/program.ll")
+                  [runtime ++ "/object.o"]
+                  (S.append libraries ("-lm" : extra))
           O.copy (B.executable builder (linked ++ "/program")) (B.executable builder (directory ++ "/program"))
           B.copyWindowsFiles builder directory
       TC.finish service
@@ -2818,6 +2993,8 @@ campaignMain args =
                                        )
                                 )
                                 "compiler-tests GROUP --compiler TOOL --manager TOOL --build-dir DIRECTORY"
+                              B.validateBackend settings
+                              let selectedBackend = J.getText "backend" "llvm" settings
                               O.require
                                 ( S.elem
                                     eqString
@@ -2853,6 +3030,9 @@ campaignMain args =
                                                       (Catalog.forUnit catalog "backends")
                                               else Catalog.forCampaign catalog group
                                       )
+                              case Catalog.validateBackendSelection selectedBackend group selected of
+                                Left message -> O.fatal message
+                                Right () -> return ()
                               profile <- getEnv "MLF_TEST_RUNTIME_PROFILE"
                               O.require
                                 (eqString profile "" || S.elem eqString profile ["compact-gc"])
@@ -2882,7 +3062,7 @@ campaignMain args =
                               let requestedCache = J.getText "cache-dir" defaultCache settings
                               O.mkdir requestedCache
                               cache <- canonicalPath requestedCache
-                              let c = TestContext root out compiler profiles cache manager
+                              let c = TestContext root out compiler profiles cache manager selectedBackend
                               sourceHashes <- sources root
                               hash <- fileDigest compiler
                               managerHash <- fileDigest manager
@@ -2915,6 +3095,9 @@ campaignMain args =
                               J.write
                                 (report c)
                                 (J.set "build_runner_sha256" (J.str buildRunnerHash) campaignIdentity)
+                              if eqString selectedBackend "mlf-ncg"
+                                then record c "backend" (J.str "mlf-ncg")
+                                else return ()
                               catalogHash <- fileDigest (root ++ "/tests/test-catalog.json")
                               record
                                 c

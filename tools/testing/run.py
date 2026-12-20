@@ -23,6 +23,64 @@ from developer.process import wait_for_group
 
 CATALOG = ROOT / "tests/test-catalog.json"
 STATUSES = {"pass", "fail", "skip", "unsupported", "timeout", "crash", "cancelled"}
+BACKENDS = {"llvm", "mlf-ncg"}
+
+
+def apply_backend_id_replacements(ids, rules):
+    replaced = []
+    changed = False
+    for identity in ids:
+        updated = identity
+        for old, new in rules:
+            if old in updated:
+                updated = updated.replace(old, new)
+        if updated != identity:
+            changed = True
+        replaced.append(updated)
+    result = ids_in(replaced)
+    if len(result) != len(ids) or not changed:
+        raise ValueError("backend_id_replacements must change at least one case ID without altering count")
+    return result
+
+
+def resolve_backend(extra, env):
+    selected = None
+    i = 0
+    while i < len(extra):
+        token = extra[i]
+        if token.startswith("--backend="):
+            if selected is not None:
+                raise ValueError("duplicate --backend option")
+            selected = token.split("=", 1)[1]
+            i += 1
+        elif token == "--backend":
+            if selected is not None or i + 1 >= len(extra):
+                raise ValueError("invalid --backend option")
+            selected = extra[i + 1]
+            i += 2
+        else:
+            i += 1
+    if selected is None:
+        raw = env.get("MLF_BACKEND", "")
+        selected = "llvm" if raw == "" else raw
+    if selected not in BACKENDS:
+        raise ValueError(f"unsupported backend: {selected}")
+    return selected
+
+
+def declared_ids(spec, extra, env):
+    if "ids" not in spec:
+        return None
+    replacements = spec.get("backend_id_replacements")
+    if not replacements:
+        return list(spec["ids"])
+    backend = resolve_backend(extra, env)
+    if backend == "llvm":
+        return list(spec["ids"])
+    rules = replacements.get(backend)
+    if not rules:
+        return list(spec["ids"])
+    return apply_backend_id_replacements(spec["ids"], rules)
 
 
 def ids_in(value, prefix=None):
@@ -57,6 +115,22 @@ def read_catalog():
                 ids_in(spec["ids"])
             elif not isinstance(spec["prefix"], str) or not spec["prefix"].endswith("/"):
                 raise ValueError(f"invalid case prefix: {suite}")
+            if "backend_id_replacements" in spec:
+                if "ids" not in spec:
+                    raise ValueError(f"backend_id_replacements requires static ids: {suite}")
+                replacements = spec["backend_id_replacements"]
+                if not isinstance(replacements, dict) or not replacements:
+                    raise ValueError(f"invalid backend_id_replacements: {suite}")
+                for backend, rules in replacements.items():
+                    if backend == "llvm" or backend not in BACKENDS:
+                        raise ValueError(f"invalid replacement backend {backend!r}: {suite}")
+                    if (not isinstance(rules, list) or not rules
+                            or not all(isinstance(pair, list) and len(pair) == 2
+                                       and all(isinstance(s, str) and s for s in pair)
+                                       and pair[0] != pair[1]
+                                       for pair in rules)):
+                        raise ValueError(f"invalid replacement rules for {backend!r}: {suite}")
+                    apply_backend_id_replacements(spec["ids"], rules)
             if kind == "exit" and len(spec.get("ids", [])) != 1:
                 raise ValueError(f"exit adapter must register a single check: {suite}")
             catalog[suite] = spec
@@ -108,7 +182,10 @@ def discover(suite, spec, args, extra, capture):
                             for label in spec["receipt"]["inventory"]], spec["prefix"])
         return inventory
     if "ids" in spec:
-        return [args.exact] if args.exact else spec["ids"]
+        expected = declared_ids(spec, extra, os.environ)
+        if args.exact and args.exact not in expected:
+            raise ValueError(f"unknown case: {args.exact}")
+        return [args.exact] if args.exact else expected
     # Receipt producers describe the available plan independently of the exact
     # selector. Validate the selection here before dispatching any real work.
     env = child_environment(suite, spec, None if receipt else args.exact)
@@ -224,7 +301,8 @@ def execute(suite, spec, args, extra):
     event_path.touch(exist_ok=False)
     env = child_environment(suite, spec, args.exact, event_path)
     command = argv_for(spec, extra, args.python_optimization)
-    selected = [args.exact] if args.exact else spec.get("ids")
+    expected_ids = declared_ids(spec, extra, os.environ)
+    selected = [args.exact] if args.exact else expected_ids
     evidence = {
         "schema": "mlf-external-test-run-v1",
         "run_id": run,
@@ -352,7 +430,7 @@ def main(argv=None):
         if args.exact == "":
             raise ValueError("empty exact selector")
         if args.exact:
-            if "ids" in spec and args.exact not in spec["ids"]:
+            if "ids" in spec and args.exact not in declared_ids(spec, extra, os.environ):
                 raise ValueError(f"unknown case: {args.exact}")
             if "prefix" in spec and not args.exact.startswith(spec["prefix"]):
                 raise ValueError(f"case is outside suite: {args.exact}")

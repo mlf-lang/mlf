@@ -1503,10 +1503,11 @@ class NativeTrendIntegrationTest(unittest.TestCase):
 def load_tests(loader, tests, pattern):
     # Keep the established release-suite entry point and all existing test IDs.
     if pattern is None:  # Discovery visits the sibling modules itself.
+        import test_backends
         import test_direct
         import test_matrix
         import test_native
-        for module in (test_native, test_direct, test_matrix):
+        for module in (test_native, test_direct, test_matrix, test_backends):
             tests.addTests(loader.loadTestsFromModule(module))
     return tests
 

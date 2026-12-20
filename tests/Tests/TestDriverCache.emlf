@@ -47,7 +47,7 @@ build root compiler portOnly = do
  actualManager <- canonicalPath manager
  -- The context carries the real CLI manager. Build.create still records this
  -- executing harness as the owner of its direct build/cache operations.
- ignored <- CT.prepareDrivers (CT.TestContext root directory compiler [] (root ++ "/shared-cache") actualManager) portOnly
+ ignored <- CT.prepareDrivers (CT.TestContext root directory compiler [] (root ++ "/shared-cache") actualManager "llvm") portOnly
  report <- J.read (directory ++ "/verification.json")
  saved <- J.read (J.getText "path" "" (J.get "driver_build" report))
  H.assert (J.getBool "complete" False saved) "driver builder did not finish input verification"

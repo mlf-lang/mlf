@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,17 @@ import subprocess
 GHC = "MLF/shared-haskell-v1 GHC"
 NATIVE = "MLF/shared-haskell-v1 native-MLF"
 BUDGET = 5_500_000_000
+BACKENDS = ("llvm", "mlf-ncg")
+UNIT_KEYS = (
+    "backend", "crate_id", "kind", "key", "object", "emitted_path", "codegen",
+    "runtime_abi", "export_abi", "data_layout", "exports_sha256",
+    "imports_sha256", "constructor_tags_sha256",
+)
+TRACE_KEYS = {"cache", "units", "commands", "probes", "producer"}
+AUDIT_PATH = Path(__file__).resolve().parents[2] / "tools/shared/arm64_audit.py"
+_AUDIT_SPEC = importlib.util.spec_from_file_location("arm64_audit", AUDIT_PATH)
+arm64_audit = importlib.util.module_from_spec(_AUDIT_SPEC)
+_AUDIT_SPEC.loader.exec_module(arm64_audit)
 
 
 def require(ok, message):
@@ -69,7 +81,12 @@ def check_timing(timing, source, original, context):
         require(set(command) == {"kind", "cwd", "started_utc", "argv", "phase"}, "incomplete timing command")
         argv = row["argv"]
         if kind == "manager-bootstrap":
-            require(argv == [str(source / "tools/release/bootstrap-manager.sh"), str(original / "manager-bootstrap")]
+            expected_argv = [
+                str(source / "tools/release/bootstrap-manager.sh"),
+                *(["--backend=mlf-ncg"] if context["backend"] == "mlf-ncg" else []),
+                str(original / "manager-bootstrap"),
+            ]
+            require(argv == expected_argv
                     and row["cwd"] == str(source), "measurement identifies another manager build")
             bounds = row["started_utc"], row["finished_utc"]
         else:
@@ -177,10 +194,58 @@ def gmp_identity(pkg_config):
     return {"flags": flags, "headers": headers, "libraries": libraries}
 
 
+def check_toolchain_backend(toolchain, expected_backend, label):
+    require(toolchain.get("ncg") is None, "unexpected external ncg in " + label)
+    require(toolchain.get("backend-crates") is None, "unexpected backend-crates override in " + label)
+    recorded = toolchain.get("backend")
+    if expected_backend == "llvm":
+        require(recorded in (None, "llvm"), "unexpected backend in " + label)
+    else:
+        require(recorded == "mlf-ncg", "wrong backend in " + label)
+
+
+def check_object_trace(receipt, report, compiler_path, clang_path, runtime_source,
+                       libraries, programs, producer, label):
+    require("object_trace" in receipt, "missing object_trace in " + label)
+    trace = receipt["object_trace"]
+    require(isinstance(trace, dict) and set(trace) == TRACE_KEYS, "invalid object_trace in " + label)
+    arm64_audit.validate_pack_trace(
+        trace, compiler_path, clang_path, runtime_source,
+        libraries=libraries, programs=programs,
+    )
+    chain = report["toolchain"]
+    require(trace["cache"] == report["cache_directory"], "object_trace cache mismatch in " + label)
+    require(trace["probes"] == report["probes"], "object_trace probes mismatch in " + label)
+    require(trace["producer"] == chain["compiler"], "object_trace producer mismatch in " + label)
+    expected_commands = [{k: row[k] for k in ("argv", "cwd", "exit_code")} for row in report["commands"]]
+    require(trace["commands"] == expected_commands, "object_trace commands mismatch in " + label)
+    expected_units = []
+    for row in report["codegen"]:
+        require(row.get("backend") == arm64_audit.DIRECT and row.get("cached") is False
+                and row.get("producer") == chain["compiler"],
+                "unexpected backend or cached row in codegen inventory for " + label)
+        if row["kind"] == "object":
+            arm64_audit._fresh_root(row)
+        expected_units.append({k: row[k] for k in UNIT_KEYS})
+    require(trace["units"] == expected_units, "object_trace units mismatch in " + label)
+    if producer:
+        rebuilt = arm64_audit.pack_trace(
+            report, compiler_path, clang_path, runtime_source,
+            libraries=libraries, programs=programs, target="darwin-arm64",
+        )
+        require(trace == rebuilt, "object_trace disagrees with on-disk build in " + label)
+
+
 def check_native_inputs(report, seed_report, source, repo):
     """Authenticate the two producers and the selected native inputs on this host."""
     check_manager_sources(report, seed_report, repo)
     toolchain = report["toolchain"]
+    for name, tc in (("seed", seed_report["toolchain"]), ("manager", toolchain)):
+        require(tc.get("ncg") is None, "unexpected external ncg in " + name)
+        require(tc.get("backend-crates") is None, "unexpected backend-crates override in " + name)
+        require(tc.get("backend") in (None, *BACKENDS), "unsupported backend in " + name)
+    require((toolchain.get("backend") or "llvm") == (seed_report["toolchain"].get("backend") or "llvm"),
+            "different seed and manager backend")
     require(toolchain["system"] == "Darwin" and toolchain["machine"] == "arm64", "wrong native platform")
     for key in ("system", "machine", "runtime-path", "runtime", "pkg-config", "gmp", "native_environment"):
         require(toolchain[key] == seed_report["toolchain"][key], "different seed and manager " + key)
@@ -216,7 +281,8 @@ def check_native_inputs(report, seed_report, source, repo):
                             "native dependency changed: " + name)
 
 
-def verify(build, producer):
+def verify(build, producer, expected_backend="llvm"):
+    require(expected_backend in BACKENDS, "unsupported bootstrap backend: " + str(expected_backend))
     require({p.name for p in build.iterdir()} == {"current-seed","manager-bootstrap","timing","bridge.events.jsonl"},
             "checkpoint requires a fresh root with exactly the four bridge entries")
     seed, manager, timing = build / "current-seed", build / "manager-bootstrap", build / "timing"
@@ -229,6 +295,7 @@ def verify(build, producer):
     if (timing / "bin").exists():
         require({p.name for p in (timing / "bin").iterdir()} == {"emlf","clang"}, "unexpected timing wrapper")
     ctx = read(timing / "context.json")
+    require(ctx["backend"] == expected_backend, "checkpoint backend context mismatch")
     original = Path(ctx["compiler"]["path"]).parents[2]
     repo = Path.cwd().resolve()
     source = Path(read(seed/"stage0/receipt.json")["build_driver"]["path"]).parents[2]
@@ -266,8 +333,14 @@ def verify(build, producer):
             ghc["manifest_sha256"] == digest(repo/"shared-sources.json") and
             s1["identity"] == NATIVE and s1["report"] == path_id(seed/"build-report.json", orig_seed/"build-report.json"),
             "invalid current-to-native producer chain")
+    require("ncg" not in native, "unexpected external ncg in bootstrap checkpoint")
+    require(native["backend"] == expected_backend, "seed backend mismatch")
+    require(bridge["backend"] == expected_backend, "manager backend mismatch")
     require(native["inputs"][0]["sha256"] == digest(clang) and
-            native["inputs"][1:] == [path_id(repo/r, source/r) for r in ("tools/shared/build_native_seed.py","runtime/mlf_build_runner.c")],
+            native["inputs"][1:] == [path_id(repo/r, source/r) for r in (
+                "tools/shared/build_native_seed.py",
+                "runtime/mlf_build_runner.c",
+                "tools/shared/arm64_audit.py")],
             "current seed input bytes differ")
     pair = {n:path_id(seed/"bin"/n, orig_seed/"bin"/n) for n in ("emlf","mlfpkg")}
     new_manager = path_id(manager/"bin/mlfpkg", orig_manager/"bin/mlfpkg")
@@ -291,10 +364,27 @@ def verify(build, producer):
         manager, orig_manager, {"outputs": {"mlfpkg": new_manager}, "input_runner": seed_runner},
         {"implementation-identity": NATIVE, "compiler": pair["emlf"], "manager": pair["mlfpkg"]}, producer)
     check_native_inputs(manager_report, seed_report, source, repo)
+    check_toolchain_backend(seed_report["toolchain"], expected_backend, "seed report")
+    check_toolchain_backend(manager_report["toolchain"], expected_backend, "manager report")
     manager_clang = manager_report["toolchain"]["clang"]
     require(manager_clang["path"] == str(original/"timing/bin/clang"), "manager used a different clang wrapper")
     if (timing/"bin/clang").exists():
         require(manager_clang["sha256"] == digest(timing/"bin/clang"), "changed original clang wrapper")
+    if expected_backend == "llvm":
+        require("object_trace" not in native, "unexpected object_trace in seed bootstrap")
+        require("object_trace" not in bridge, "unexpected object_trace in manager bootstrap")
+    else:
+        runtime_source = str(source / "runtime/mlf_runtime.c")
+        seed_libraries = sum(j["kind"] == "library" for s in seed_report["scheduler"] for j in s["jobs"])
+        manager_libraries = sum(j["kind"] == "library" for s in manager_report["scheduler"] for j in s["jobs"])
+        check_object_trace(
+            native, seed_report, s0["tools"]["emlf"]["path"], native["inputs"][0]["path"],
+            runtime_source, seed_libraries, 2, producer, "seed bootstrap",
+        )
+        check_object_trace(
+            bridge, manager_report, pair["emlf"]["path"], manager_clang["path"],
+            runtime_source, manager_libraries, 1, producer, "manager bootstrap",
+        )
     for tool in (seed/"bin/emlf", seed/"bin/mlfpkg", manager/"bin/mlfpkg"):
         observe(tool, "--implementation-identity", NATIVE)
     for runner in (seed/"bin/mlf-build-runner", manager/"bin/mlf-build-runner"):
@@ -307,8 +397,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("mode", choices=["producer","resume"])
+    parser.add_argument("--backend", choices=BACKENDS, default="llvm")
     args = parser.parse_args()
     try:
-        verify(args.build.resolve(strict=True), args.mode == "producer")
+        verify(args.build.resolve(strict=True), args.mode == "producer", args.backend)
     except (KeyError, ValueError, OSError, subprocess.SubprocessError, TypeError, IndexError) as error:
         parser.exit(1, "Invalid manager checkpoint: " + str(error) + "\n")

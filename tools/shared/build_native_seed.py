@@ -46,9 +46,11 @@ def authenticate_hosted(receipt, binaries):
 
 def build(output, product, ghc_build, ncg=None, backend=None):
     selected = arm64_audit.backend_name(backend, ncg)
-    if selected == arm64_audit.DIRECT and (product == 'hosted' or platform.system() != 'Darwin'
-                                          or platform.machine() != 'arm64'):
-        raise ValueError('mlf-ncg requires a native Darwin arm64 seed')
+    host = arm64_audit.host_target(platform.system(), platform.machine())
+    if selected == arm64_audit.DIRECT and (product == 'hosted' or host is None):
+        raise ValueError('mlf-ncg requires a native seed on a supported target')
+    if selected == arm64_audit.CPP and (product == 'hosted' or host != 'darwin-arm64'):
+        raise ValueError('cpp-ncg requires a native Darwin arm64 seed')
     output.mkdir(parents=True, exist_ok=False)
     hosted = ghc_build.resolve(strict=True) if ghc_build else output / 'stage0'
     host_bin = hosted / 'bin'
@@ -138,7 +140,7 @@ def build(output, product, ghc_build, ncg=None, backend=None):
         receipt['object_trace'] = arm64_audit.pack_trace(
             report, str(host_bin / 'emlf'), str(clang), str(ROOT / 'runtime/mlf_runtime.c'),
             libraries=sum(j['kind'] == 'library' for s in report['scheduler'] for j in s['jobs']),
-            programs=len(targets))
+            programs=len(targets), target=host)
     elif toolchain.get('backend') == arm64_audit.DIRECT:
         raise ValueError('unrequested in-process seed backend')
     if sorted(p['name'] for p in publications) != sorted(targets):

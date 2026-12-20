@@ -61,14 +61,15 @@ def prepare(manager, work, external):
     return plan
 
 
-def compile_case(compiler, plan, layout, schedule, link):
+def compile_case(compiler, plan, layout, schedule, link, backend='llvm'):
     case = plan.parent / f'{layout}-{schedule}-{link}'
     case.mkdir()
     executable = case / 'hello'
     build = case / 'work'
     report = case / 'report.json'
     strategy = {'crate-layout': layout, 'schedule': schedule, 'link-mode': link}
-    argv = [compiler, 'build', '--plan', plan, '--target', 'hello',
+    backend_args = [] if backend == 'llvm' else [f'--backend={backend}']
+    argv = [compiler, 'build', *backend_args, '--plan', plan, '--target', 'hello',
             '--build-dir', build, '--cache-dir', case / 'cache',
             '--build-report', report, '-o', executable]
     for key, value in strategy.items():
@@ -84,11 +85,23 @@ def compile_case(compiler, plan, layout, schedule, link):
     require((artifact / 'unit.mlfci').is_file() and (artifact / 'unit.mlfco').is_file(),
             f'{case}: missing root checked artifacts')
     if layout == 'single':
-        stages = [row['argv'][1:4] for row in observed.get('commands', []) if 'argv' in row]
-        require((['build', '--emit', 'checked'] in stages) == (schedule == 'split'),
-                f'{case}: checked artifact process does not match the selected schedule')
-        require((['build', '--emit', 'llvm'] in stages) == (schedule == 'split'),
-                f'{case}: LLVM emission process does not match the selected schedule')
+        if backend == 'mlf-ncg':
+            subprocess_stages = [row['argv'][1:4] for row in observed.get('commands', [])
+                                 if 'argv' in row and not row.get('in_session')]
+            in_session_stages = [row['argv'][1:4] for row in observed.get('commands', [])
+                                 if 'argv' in row and row.get('in_session')]
+            require((['build', '--emit', 'object'] in subprocess_stages) == (schedule == 'split'),
+                    f'{case}: object emission process does not match the selected schedule')
+            require((['build', '--emit', 'object'] in in_session_stages) == (schedule == 'fused'),
+                    f'{case}: in-session object emission does not match the selected schedule')
+            require(['build', '--emit', 'llvm'] not in subprocess_stages + in_session_stages,
+                    f'{case}: unexpected LLVM emission process under mlf-ncg')
+        else:
+            stages = [row['argv'][1:4] for row in observed.get('commands', []) if 'argv' in row]
+            require((['build', '--emit', 'checked'] in stages) == (schedule == 'split'),
+                    f'{case}: checked artifact process does not match the selected schedule')
+            require((['build', '--emit', 'llvm'] in stages) == (schedule == 'split'),
+                    f'{case}: llvm emission process does not match the selected schedule')
     if layout == 'multi':
         library = build / 'libraries/numbers-lib/unit.mlfci'
         require(not library.exists(), f'{case}: multi-crate fused must use the shared outer cache, not private build/libraries')
@@ -236,13 +249,14 @@ def check_transport_receipts(manager, case, root, bundle, pins):
     return untouched
 
 
-def check_offline_release(compiler, manager, plans, output):
+def check_offline_release(compiler, manager, plans, output, backend='llvm'):
+    backend_args = [] if backend == 'llvm' else [f'--backend={backend}']
     case = output / 'offline-release'
     case.mkdir()
     sources = plans['multi'].parent
     release, asset = case / 'release', case / 'numbers.mlfr'
     run([manager, '--offline', '--compiler', compiler, '--manifest', sources / 'library/mlf-package.json',
-         '--build-dir', case / 'producer', 'release', release], case)
+         *backend_args, '--build-dir', case / 'producer', 'release', release], case)
     run([manager, 'pack', release, asset], case)
     pins = {'sha256': hashlib.sha256((release / 'release.json').read_bytes()).hexdigest(),
             'asset_sha256': hashlib.sha256(asset.read_bytes()).hexdigest(),
@@ -264,7 +278,7 @@ def check_offline_release(compiler, manager, plans, output):
     require(json.loads(plan.read_bytes())['build_plan']['resolver-cache'] == str(resolver),
             'plan did not record the effective resolver cache from --build-dir')
     new_cache, program = case / 'compiler-cache', case / 'hello'
-    run([compiler, 'build', '--plan', plan, '--target', 'hello', '--cache-dir', new_cache,
+    run([compiler, 'build', *backend_args, '--plan', plan, '--target', 'hello', '--cache-dir', new_cache,
          '--build-dir', case / 'execution', '-o', program], case)
     require(run([program], case).stdout == b'42\n', 'offline release output')
     require(not (new_cache / '.downloads').exists(), 'compiler re-resolved the release in its output cache')
@@ -298,8 +312,9 @@ def check_lock_snapshot(args, manifest_path, plan, *, remote):
     require(renewed['format'] == 1 and renewed['packages'] == rows, 'regeneration changed the input snapshot')
 
 
-def check_unified_dag_fused(compiler, manager, output):
+def check_unified_dag_fused(compiler, manager, output, backend='llvm'):
     """Verify multi-target shared-library dedup, warm cache reuse, split<->fused parity, and fail-closed controls."""
+    backend_args = [] if backend == 'llvm' else [f'--backend={backend}']
     exe = '.exe' if sys.platform == 'win32' else ''
     case = output / 'unified-dag-fused'
     case.mkdir()
@@ -312,8 +327,9 @@ def check_unified_dag_fused(compiler, manager, output):
                     executables={'one': {'main': 'One.emlf'}, 'two': {'main': 'Two.emlf'}})
     (pkg_dir / 'One.emlf').write_text('module Main where\nimport Shared (val)\nmain = printInt (val 1)\n')
     (pkg_dir / 'Two.emlf').write_text('module Main where\nimport Shared (val)\nmain = printInt (val 2)\n')
-    common = [manager, '--manifest', root, '--compiler', compiler, '--offline', '--jobs', '1']
-    run([*common, 'lock'], case)
+    llvm_common = [manager, '--manifest', root, '--compiler', compiler, '--offline', '--jobs', '1']
+    common = [*llvm_common, *backend_args]
+    run([*llvm_common, 'lock'], case)
 
     def build_key_map(report):
         builds = report.get('builds', [])
@@ -352,9 +368,10 @@ def check_unified_dag_fused(compiler, manager, output):
     require(any(c.get('in_session') for c in rep_cold.get('commands', [])),
             'cold unified fused build must execute compile actions in-session')
     cold_job_ids = sched_job_ids(rep_cold)
+    expected_build_ids = {j['id'] for j in sched_jobs if backend != 'mlf-ncg' or j['kind'] != 'object'}
     cold_primary, cold_native = build_key_map(rep_cold)
-    require(set(cold_primary) == set(cold_job_ids) and set(cold_native) == {lib_jobs[0]['id']},
-            f'cold builds keys {set(cold_primary)} != scheduler jobs {set(cold_job_ids)} or native_libs={cold_native}')
+    require(set(cold_primary) == expected_build_ids and set(cold_native) == {lib_jobs[0]['id']},
+            f'cold builds keys {set(cold_primary)} != expected {expected_build_ids} or native_libs={cold_native}')
     cold_inv_dir = Path(rep_cold['scheduler'][0]['plan']).parent
     cold_dag_reports = json.loads((cold_inv_dir / 'dag-reports.json').read_bytes())
     require(set(cold_dag_reports) == set(cold_job_ids),
@@ -375,7 +392,8 @@ def check_unified_dag_fused(compiler, manager, output):
     require(bool(warm_builds) and all(b.get('cached') for b in warm_builds),
             'warm unified fused build must reuse all cached artifacts')
     warm_primary, warm_native = build_key_map(rep_warm)
-    require(sched_job_ids(rep_warm) == cold_job_ids and warm_primary == cold_primary and not warm_native,
+    expected_warm_native = cold_native if backend == 'mlf-ncg' else {}
+    require(sched_job_ids(rep_warm) == cold_job_ids and set(warm_primary) == expected_build_ids and warm_primary == cold_primary and warm_native == expected_warm_native,
             f'warm unified fused job/key set diverged: {warm_primary} vs {cold_primary} (native={warm_native})')
     require(not any(c.get('in_session') for c in rep_warm.get('commands', [])),
             'warm unified fused build must run zero in-session compiler commands')
@@ -393,8 +411,8 @@ def check_unified_dag_fused(compiler, manager, output):
     require(bool(split_builds) and all(b.get('cached') for b in split_builds),
             'split build must reuse 100% of artifacts published by unified fused build')
     split_primary, split_native = build_key_map(rep_split)
-    require(sched_job_ids(rep_split) == cold_job_ids and split_primary == cold_primary and not split_native,
-            'split job/key set diverged from unified fused build')
+    require(sched_job_ids(rep_split) == cold_job_ids and set(split_primary) == expected_build_ids and split_primary == cold_primary and split_native == expected_warm_native,
+            f'split job/key set diverged from unified fused build (native={split_native})')
     require((b_split / f'bin/one{exe}').read_bytes() == one_bytes and
             (b_split / f'bin/two{exe}').read_bytes() == two_bytes,
             'unified fused and split executables must be byte-identical for both targets')
@@ -408,7 +426,7 @@ def check_unified_dag_fused(compiler, manager, output):
     rep_split_cold = json.loads((b_split_cold / 'build-report.json').read_bytes())
     sc_primary, sc_native = build_key_map(rep_split_cold)
     require(sched_job_ids(rep_split_cold) == cold_job_ids and
-            set(sc_primary) == set(cold_job_ids) and set(sc_native) == {lib_jobs[0]['id']} and
+            set(sc_primary) == expected_build_ids and set(sc_native) == {lib_jobs[0]['id']} and
             all(sc_primary[jid] == cold_primary[jid] for jid in shared_root_ids),
             'independent cold split job/key set diverged from unified fused')
     require((b_split_cold / f'bin/one{exe}').read_bytes() == one_bytes and
@@ -425,9 +443,10 @@ def check_unified_dag_fused(compiler, manager, output):
     require(not any(c.get('in_session') for c in rep_fused_from_split.get('commands', [])),
             'warm fused build from split cache must run zero in-session compiler commands')
     ffs_primary, ffs_native = build_key_map(rep_fused_from_split)
+    expected_ffs_native = sc_native if backend == 'mlf-ncg' else {}
     require(sched_job_ids(rep_fused_from_split) == cold_job_ids and
-            ffs_primary == sc_primary and not ffs_native,
-            'warm fused from split cache keys diverged from cold split')
+            set(ffs_primary) == expected_build_ids and ffs_primary == sc_primary and ffs_native == expected_ffs_native,
+            f'warm fused from split cache keys diverged from cold split (native={ffs_native})')
     require((b_fused_from_split / f'bin/one{exe}').read_bytes() == one_bytes and
             (b_fused_from_split / f'bin/two{exe}').read_bytes() == two_bytes,
             'warm fused from split cache outputs diverged')
@@ -436,13 +455,13 @@ def check_unified_dag_fused(compiler, manager, output):
     cache_j2 = case / 'j2-cold-cache'
     b_j2 = case / 'build-fused-j2-cold'
     run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--jobs', '2',
-         '--locked', '--cache-dir', cache_j2, '--build-dir', b_j2,
+         *backend_args, '--locked', '--cache-dir', cache_j2, '--build-dir', b_j2,
          'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'native',
          '--target', 'one', '--target', 'two'], case)
     rep_j2 = json.loads((b_j2 / 'build-report.json').read_bytes())
     j2_primary, j2_native = build_key_map(rep_j2)
     require(sched_job_ids(rep_j2) == cold_job_ids and
-            set(j2_primary) == set(cold_job_ids) and set(j2_native) == {lib_jobs[0]['id']} and
+            set(j2_primary) == expected_build_ids and set(j2_native) == {lib_jobs[0]['id']} and
             all(j2_primary[jid] == cold_primary[jid] for jid in shared_root_ids),
             'cold -j 2 fused job/key set diverged from -j 1 unified fused')
     require((b_j2 / f'bin/one{exe}').read_bytes() == one_bytes and
@@ -451,7 +470,7 @@ def check_unified_dag_fused(compiler, manager, output):
 
     # 6. P1 #2: Direct emlf build --plan enforces explicit --link-mode native vs whole-program PGO
     pgo_plan = case / 'pgo-plan.json'
-    pgo_plan.write_bytes(run([*common, '--locked', '--pgo-generate', 'one', 'plan'], case).stdout)
+    pgo_plan.write_bytes(run([*llvm_common, '--locked', '--pgo-generate', 'one', 'plan'], case).stdout)
     for sched in ('fused', 'split'):
         pgo_rej = run([compiler, 'build', '--plan', pgo_plan, '--target', 'one',
                        '--crate-layout', 'multi', '--schedule', sched, '--link-mode', 'native',
@@ -459,6 +478,10 @@ def check_unified_dag_fused(compiler, manager, output):
                        '-o', case / f'pgo-out-{sched}{exe}'], case, success=False)
         require(b'native library linking is incompatible with whole-program PGO' in pgo_rej.stderr,
                 f'direct multi/{sched}/native must reject whole-program PGO: {pgo_rej.stderr}')
+    if backend == 'mlf-ncg':
+        pgo_ncg = run([*common, '--locked', '--pgo-generate', 'one', 'plan'], case, success=False)
+        require(b'mlf-ncg does not support LLVM PGO' in pgo_ncg.stderr,
+                f'mlf-ncg --pgo-generate must fail with PGO diagnostic: {pgo_ncg.stderr}')
 
     # 7. P1 #1 & P1 #3 (POSIX): transparent --compiler wrapper, different-compiler plan, and per-action --timeout 1
     if sys.platform != 'win32':
@@ -473,7 +496,7 @@ def check_unified_dag_fused(compiler, manager, output):
         # 7a. mlfpkg --compiler wrapper.sh --schedule fused cleanly falls back (no image digest crash)
         b_wrap = case / 'build-fused-wrapper'
         run([manager, '--manifest', root, '--compiler', wrapper, '--offline', '--jobs', '1',
-             '--locked', '--cache-dir', case / 'wrapper-cache', '--build-dir', b_wrap,
+             *backend_args, '--locked', '--cache-dir', case / 'wrapper-cache', '--build-dir', b_wrap,
              'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'ir',
              '--target', 'one', '--target', 'two'], case)
         require(run([b_wrap / f'bin/one{exe}'], case).stdout == b'41\n' and
@@ -485,12 +508,12 @@ def check_unified_dag_fused(compiler, manager, output):
         # 7b. Direct emlf (B) consuming a plan configured for wrapper (A) must invoke A, not B in-session
         plan_wrap = case / 'wrapper-plan.json'
         plan_wrap.write_bytes(
-            run([manager, '--manifest', root, '--compiler', wrapper, '--offline', '--locked', 'plan'], case).stdout
+            run([manager, '--manifest', root, '--compiler', wrapper, '--offline', *backend_args, '--locked', 'plan'], case).stdout
         )
         stamp.write_text('')
         prog_wrap = case / 'plan-wrap-one'
         rep_wrap_path = case / 'plan-wrap-report.json'
-        run([compiler, 'build', '--plan', plan_wrap, '--target', 'one',
+        run([compiler, 'build', *backend_args, '--plan', plan_wrap, '--target', 'one',
              '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'ir',
              '--build-dir', case / 'plan-wrap-work', '--cache-dir', case / 'plan-wrap-cache',
              '--build-report', rep_wrap_path, '-o', prog_wrap], case)
@@ -518,7 +541,7 @@ def check_unified_dag_fused(compiler, manager, output):
         )
         slow_wrapper.chmod(slow_wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         timed = run([manager, '--manifest', root, '--compiler', slow_wrapper, '--offline',
-                     '--jobs', '1', '--timeout', '1', '--locked',
+                     '--jobs', '1', '--timeout', '1', *backend_args, '--locked',
                      '--cache-dir', case / 'timeout-cache', '--build-dir', b_timeout,
                      'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'ir',
                      '--target', 'one'], case, success=False)
@@ -577,7 +600,7 @@ def check_unified_dag_fused(compiler, manager, output):
             tamper_runner.chmod(tamper_runner.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             tamper_env = dict(os.environ, MLF_BUILD_RUNNER=str(tamper_runner))
             rej = run([manager, '--manifest', root, '--compiler', compiler, '--offline',
-                       '--jobs', jobs_arg, *extra_args, '--locked',
+                       '--jobs', jobs_arg, *extra_args, *backend_args, '--locked',
                        '--cache-dir', case / f'tamper-cache-{mode}', '--build-dir', b_timeout,
                        'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'native',
                        '--target', 'one'], case, success=False, env=tamper_env)
@@ -635,7 +658,7 @@ def check_unified_dag_fused(compiler, manager, output):
                            dependencies={'shared-lib': {'path': '../library'}},
                            executables={'bad': {'main': 'Bad.emlf'}})
     (broken_dir / 'Bad.emlf').write_text('module Main where\nimport Shared (val)\nmain = printInt (val "oops")\n')
-    broken_common = [manager, '--manifest', broken_root, '--compiler', compiler, '--offline', '--jobs', '1']
+    broken_common = [manager, '--manifest', broken_root, '--compiler', compiler, '--offline', '--jobs', '1', *backend_args]
     run([*broken_common, 'lock'], case)
     b_fail = case / 'build-fused-fail'
     failed = run([*broken_common, '--locked', '--cache-dir', cache, '--build-dir', b_fail,
@@ -672,7 +695,7 @@ def check_case(identity, function, *args):
     print('PASS', identity, flush=True)
 
 
-def exercise(manager, compiler, output):
+def exercise(manager, compiler, output, backend='llvm'):
     combinations = list(itertools.product(('single', 'multi'), ('split', 'fused'), ('ir', 'native')))
     ids = ['build-strategies/' + '-'.join(parts) for parts in combinations]
     plans = {}
@@ -681,9 +704,9 @@ def exercise(manager, compiler, output):
         work.mkdir()
         plans[layout] = prepare(manager, work, layout == 'multi')
     for identity, (layout, schedule, link) in zip(ids, combinations):
-        check_case(identity, compile_case, compiler, plans[layout], layout, schedule, link)
-    check_case('build-strategies/unified-dag-fused', check_unified_dag_fused, compiler, manager, output)
-    check_case('build-strategies/offline-release-cache', check_offline_release, compiler, manager, plans, output)
+        check_case(identity, compile_case, compiler, plans[layout], layout, schedule, link, backend)
+    check_case('build-strategies/unified-dag-fused', check_unified_dag_fused, compiler, manager, output, backend)
+    check_case('build-strategies/offline-release-cache', check_offline_release, compiler, manager, plans, output, backend)
     check_case('build-strategies/rejected-inputs', check_rejections, compiler, manager, plans, output)
 
 
@@ -692,15 +715,20 @@ def main():
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--manager', type=Path, required=True)
     parser.add_argument('--output', type=Path, help='fresh directory to retain plans, binaries and reports')
+    parser.add_argument('--backend', choices=('llvm', 'mlf-ncg'), default=None,
+                        help='Native backend to exercise (default: MLF_BACKEND or llvm)')
     args = parser.parse_args()
+    backend = args.backend if args.backend is not None else (os.environ.get('MLF_BACKEND') or 'llvm')
+    if backend not in ('llvm', 'mlf-ncg'):
+        parser.error(f'unsupported backend: {backend}')
     compiler, manager = [path.resolve(strict=True) for path in (args.compiler, args.manager)]
     if args.output:
         output = args.output.resolve()
         output.mkdir(parents=True)
-        exercise(manager, compiler, output)
+        exercise(manager, compiler, output, backend=backend)
     else:
         with tempfile.TemporaryDirectory(prefix='mlf-build-strategies-') as temp:
-            exercise(manager, compiler, Path(temp))
+            exercise(manager, compiler, Path(temp), backend=backend)
 
 
 if __name__ == '__main__':

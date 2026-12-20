@@ -468,6 +468,117 @@ class SnapshotTests(unittest.TestCase):
                          dict(key=key, digest=snapshot.digest(path), sha='a'*40, job='backends-suite'))
         self.assertTrue(snapshot.needs_save('suite',source))
 
+    @unittest.skipUnless(os.name == 'posix', 'hosted suite uses POSIX executables')
+    def test_mlf_ncg_suite_variant_producer_family_authority_and_env_fallback(self):
+        suite = snapshot.backend_suite()
+        self.enterContext(chdir(self.root))
+        tools = self.root / '.mlf-build/shared-ghc/bin'
+        tools.mkdir(parents=True)
+        for name in ('mlfpkg', 'emlf', 'mlf-build-runner', 'clang', 'pkg-config'):
+            (tools / name).write_text(name)
+            (tools / name).chmod(0o755)
+        codegen = {
+            'backend': 'mlf-ncg',
+            'codegen_id': 'mlf-ncg-linux-arm64-v1',
+            'target': 'linux-arm64',
+            'cpu': 'generic',
+            'layout': 'aarch64-linux-v1',
+        }
+        base_env = dict(
+            GITHUB_WORKSPACE=str(self.root), GITHUB_SHA='a' * 40, RUNNER_OS='Linux', RUNNER_ARCH='ARM64',
+            PATH=str(tools) + os.pathsep + os.environ['PATH'], GITHUB_JOB='backends-suite',
+            GITHUB_EVENT_NAME='push', GITHUB_REF='refs/heads/main',
+            GITHUB_WORKFLOW_REF='mlf-lang/mlf/.github/workflows/ci.yml@refs/heads/main',
+        )
+        with mock.patch.dict(os.environ, base_env):
+            self.assertEqual(snapshot.variant('suite', '2'), 'suite')
+            self.assertEqual(snapshot.variant('suite', '2', backend='mlf-ncg'), 'suite-mlf-ncg-linux-arm64')
+            # Must NOT fall through to ghc-o2 for non-default suite variants!
+            self.assertEqual(snapshot.producer('suite', '2', backend='mlf-ncg'),
+                             ('backends-suite', 'Prepare shared backend suite'))
+            llvm_family = snapshot.cache_family('suite', '2')
+            ncg_family, ncg_source, ncg_key = snapshot.cache_keys('suite', '2', backend='mlf-ncg')
+            self.assertTrue(llvm_family.startswith('mlf-backends-suite-v1-'))
+            self.assertFalse(llvm_family.startswith('mlf-backends-suite-v1-mlf-ncg-'))
+            self.assertTrue(ncg_family.startswith('mlf-backends-suite-v1-mlf-ncg-linux-arm64-'))
+            self.assertNotEqual(ncg_family, llvm_family)
+
+            # Reject backend/target on non-suite kinds and target on llvm suite.
+            with self.assertRaisesRegex(ValueError, 'apply only to suite cache'):
+                snapshot.variant('objects', '0', backend='mlf-ncg')
+            with self.assertRaisesRegex(ValueError, 'apply only to suite cache'):
+                snapshot.variant('prefix', '0', target='linux-arm64')
+            with self.assertRaisesRegex(ValueError, 'does not accept target'):
+                snapshot.variant('suite', '2', backend='llvm', target='linux-arm64')
+
+            # Env fallback activates mlf-ncg for suite without affecting objects/prefix.
+            with mock.patch.dict(os.environ, MLF_CI_BACKEND='mlf-ncg'):
+                self.assertEqual(snapshot.cache_keys('suite', '2'), (ncg_family, ncg_source, ncg_key))
+                self.assertEqual(snapshot.variant('suite', '2'), 'suite-mlf-ncg-linux-arm64')
+                self.assertEqual(snapshot.variant('objects', '0'), 'objects-O0')
+                self.assertEqual(snapshot.variant('prefix', '2'), 'prefix')
+
+                path = snapshot.archive_path('suite')
+                ncg_manifest = dict(
+                    format=suite.CLOSURE_FORMAT,
+                    context=suite.context(backend='mlf-ncg', target='linux-arm64'),
+                    backend='mlf-ncg',
+                    target='linux-arm64',
+                    codegen=codegen,
+                )
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('manifest.json', json.dumps(ncg_manifest))
+                authority = self.root / 'suite-authority.json'
+                with mock.patch.dict(os.environ, CACHE_KEY=ncg_key, EXPECTED_SHA256=snapshot.digest(path)), \
+                        mock.patch.object(sys, 'argv', ['snapshot', 'authorize', 'suite', '2']):
+                    snapshot.main()
+                record = json.loads(authority.read_text())
+                self.assertEqual(record, dict(
+                    sha='a' * 40, key=ncg_key, digest=snapshot.digest(path), job='backends-suite',
+                    backend='mlf-ncg', target='linux-arm64', codegen=codegen,
+                ))
+
+                # verify_authority binds exact artifact name ghc-authority-suite-mlf-ncg-linux-arm64-1.
+                repo = {'full_name': 'mlf-lang/mlf', 'id': 99}
+                run = dict(id=212, run_attempt=1, status='completed', event='push', head_branch='main',
+                           conclusion='success', path='.github/workflows/ci.yml',
+                           repository=repo, head_repository=repo, head_sha='a' * 40)
+                auth_buf = io.BytesIO()
+                with zipfile.ZipFile(auth_buf, 'w') as z:
+                    z.writestr('suite-authority.json', json.dumps(record))
+                auth_zip = self.root / 'ncg-auth.zip'
+                auth_zip.write_bytes(auth_buf.getvalue())
+                artifact = {
+                    'id': 51, 'name': 'ghc-authority-suite-mlf-ncg-linux-arm64-1', 'expired': False,
+                    'digest': 'sha256:' + snapshot.digest(auth_zip),
+                    'workflow_run': dict(id=212, head_sha='a' * 40, repository_id=99, head_repository_id=99),
+                }
+                job = dict(id=91, run_id=212, run_attempt=1, head_branch='main', head_sha='a' * 40,
+                           name='Prepare shared backend suite', status='completed', conclusion='success')
+                job_log = ('2026-01-01T00:00:00Z SHA256 digest of uploaded artifact zip is ' + snapshot.digest(auth_zip)
+                           + '\n2026-01-01T00:00:00Z Finalizing artifact upload'
+                           + '\n2026-01-01T00:00:00Z Artifact ghc-authority-suite-mlf-ncg-linux-arm64-1.zip successfully finalized. Artifact ID 51\n')
+                def download(argv, *, stdout, **kwargs):
+                    if argv[-1].endswith('/jobs/91/logs'):
+                        stdout.write(job_log.encode())
+                        return
+                    self.assertTrue(argv[-1].endswith('/artifacts/51/zip'))
+                    stdout.write(auth_zip.read_bytes())
+                with mock.patch.dict(os.environ, MATCHED_KEY=ncg_key), \
+                        mock.patch.object(snapshot, 'api', side_effect=[run, {'artifacts': [artifact]}, {'total_count': 1, 'jobs': [job]}]), \
+                        mock.patch.object(snapshot.subprocess, 'check_output', return_value='--allow-escape-sequences'), \
+                        mock.patch.object(snapshot.subprocess, 'run', side_effect=download):
+                    receipt = snapshot.verify_authority('suite', '2')
+                self.assertEqual(receipt['backend'], 'mlf-ncg')
+                self.assertEqual(receipt['target'], 'linux-arm64')
+                self.assertEqual(receipt['codegen'], codegen)
+                self.assertEqual(receipt['authority_digest'], artifact['digest'])
+
+                # LLVM key must be rejected when MLF_CI_BACKEND=mlf-ncg.
+                with mock.patch.dict(os.environ, MATCHED_KEY=llvm_family + 'a' * 40 + '-212-1'):
+                    with self.assertRaisesRegex(ValueError, 'unknown cache key'):
+                        snapshot.verify_authority('suite', '2')
+
     def test_authority_issuance_is_restricted_to_the_named_main_job(self):
         for kind,level,job in [('objects','0','ghc-o0'),('objects','2','ghc-o2'),('prefix','0','ghc-o2')]:
             snapshot.archive_path(kind).write_bytes(b'payload')

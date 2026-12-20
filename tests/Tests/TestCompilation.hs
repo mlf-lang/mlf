@@ -380,6 +380,80 @@ emittedLLVMWithIdentity (Service b) identity mode options target seconds = do
   verify
   return result
 
+emittedObject ::
+  Service ->
+  String ->
+  String ->
+  [String] ->
+  String ->
+  Int ->
+  IO (Either (Int, String, String) String)
+emittedObject service producer mode options target seconds = do
+  identity <- B.tool producer
+  result <- emittedObjectWithIdentity service identity mode options target seconds
+  verifyTool identity
+  return result
+
+emittedObjectWithIdentity ::
+  Service ->
+  J.Json ->
+  String ->
+  [String] ->
+  String ->
+  Int ->
+  IO (Either (Int, String, String) String)
+emittedObjectWithIdentity (Service b) identity mode options target seconds = do
+  digest <- fileDigest target
+  let inputs =
+        stage
+          "serialized-object"
+          ( B.info
+              [ ("producer_sha256", J.get "sha256" identity),
+                ("mode", J.str mode),
+                ("options", J.stringArray options),
+                ("target_sha256", J.str digest),
+                ("system", J.get "system" (B.tools b)),
+                ("machine", J.get "machine" (B.tools b))
+              ]
+          )
+      verify = verifyFile target digest
+  verify
+  result <-
+    recover
+      ( B.cached
+          b
+          "test serialized object"
+          inputs
+          ( \work -> do
+              verifyTool identity
+              verify
+              ignored <-
+                withoutInitialHeapSize
+                  ( command
+                      b
+                      (workingDirectory (Service b))
+                      ( S.append
+                          [J.getText "path" "" identity, mode, "--object", work ++ "/program.o"]
+                          (S.append options [target])
+                      )
+                      ""
+                      seconds
+                      True
+                  )
+              present <- fileExists (work ++ "/program.o")
+              O.require present "test object emitter did not produce an object"
+              verify
+              verifyTool identity
+          )
+      )
+  verify
+  return result
+
+hostTargetTriple :: Service -> IO String
+hostTargetTriple (Service b) = do
+  text <- B.capture b (workingDirectory (Service b)) [B.clang b, "-dumpmachine"] "" ""
+  return (O.trim text)
+
 -- Match Package.Build.nativeLLVMObject's key and flags so a driver and a
 -- fixture with identical LLVM can reuse its existing object artifact.
 llvmObjectResult :: Service -> String -> IO (Either (Int, String, String) String)

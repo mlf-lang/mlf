@@ -237,9 +237,12 @@ matrixRowCounts selected =
 -- Counts are reviewed catalog evidence, independent of the executing registry.
 -- A permitted label and the correct grand total cannot prove an exact matrix.
 validateMatrixRows :: Bool -> [J.Json] -> [J.Json] -> Either String ()
-validateMatrixRows port selected actual =
+validateMatrixRows port = validateMatrixRowsWith port "llvm"
+
+validateMatrixRowsWith :: Bool -> String -> [J.Json] -> [J.Json] -> Either String ()
+validateMatrixRowsWith port nativeBackend selected actual =
   do
-    let backends = if port then ["llvm"] else O.words "interpreter llvm"
+    let backends = if port then [nativeBackend] else ["interpreter", nativeBackend]
         expected =
           if port
             then S.map (\name -> ("MLF compiler port: " ++ name, 1)) (fixtures selected)
@@ -278,6 +281,18 @@ validateMatrixRows port selected actual =
             ("matrix execution count changed for fixture: " ++ name)
       )
       expected
+
+validateBackendSelection :: String -> String -> [J.Json] -> Either String ()
+validateBackendSelection selectedBackend group selected =
+  ensure
+    ( S.not
+        ( eqString selectedBackend "mlf-ncg"
+            && ( eqString group "self-host"
+                   || S.any (\entry -> eqString (unitName entry) "self-host") selected
+               )
+        )
+    )
+    "self-host does not support --backend=mlf-ncg"
 
 fixtures selected = S.map (J.getText "fixture" "") selected
 

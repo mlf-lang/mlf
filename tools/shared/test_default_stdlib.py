@@ -122,5 +122,51 @@ class Defaults(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'reached low-level gate'):
                     module.main()
 
+    def test_backend_configuration_and_env_forwarding(self):
+        import os
+        gmp_lib = self.root / 'libgmp.a'
+        gmp_lib.write_bytes(b'fake')
+        def fake_pkg_config(argv, text=True):
+            if argv[1] == '--cflags':
+                return '-I/opt/gmp/include\n'
+            return str(self.root) + '\n'
+        with patch.object(D.shutil, 'which', return_value='/usr/bin/clang'), \
+             patch.object(D.subprocess, 'check_output', side_effect=fake_pkg_config):
+            default_cfg = D.configuration('clang')
+            llvm_cfg = D.configuration('clang', backend='llvm')
+            ncg_cfg = D.configuration('clang', backend='mlf-ncg')
+        self.assertNotIn('backend', default_cfg)
+        self.assertNotIn('backend', llvm_cfg)
+        self.assertEqual(ncg_cfg['backend'], 'mlf-ncg')
+        with self.assertRaises(ValueError):
+            D.configuration('clang', backend='invalid')
+
+        self.options.native_config = None
+        captured = {}
+        def child(argv, **kwargs):
+            captured['argv'] = argv
+            path = Path(argv[argv.index('--native-config') + 1])
+            captured['config'] = json.loads(path.read_text())
+        with patch.dict(os.environ, {'MLF_STDLIB_BACKEND': 'mlf-ncg'}, clear=False), \
+             patch.object(D.shutil, 'which', return_value='/usr/bin/clang'), \
+             patch.object(D.subprocess, 'check_output', side_effect=fake_pkg_config), \
+             patch.object(D.subprocess, 'run', side_effect=child):
+            D.build(self.root, self.options)
+        self.assertEqual(captured['config']['backend'], 'mlf-ncg')
+        self.assertEqual(captured['argv'][captured['argv'].index('--backend') + 1], 'mlf-ncg')
+
+        explicit = self.root / 'explicit.json'
+        explicit.write_text('{}')
+        self.options.native_config = explicit
+        with patch.dict(os.environ, {'MLF_STDLIB_BACKEND': 'mlf-ncg'}, clear=False), \
+             patch.object(D.subprocess, 'run') as run:
+            D.build(self.root, self.options)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index('--backend') + 1], 'mlf-ncg')
+
+        with patch.dict(os.environ, {'MLF_STDLIB_BACKEND': 'invalid'}, clear=False), \
+             self.assertRaises(ValueError):
+            D.build(self.root, self.options)
+
 if __name__=='__main__':
     unittest.main()

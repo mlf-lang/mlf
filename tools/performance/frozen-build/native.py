@@ -144,10 +144,12 @@ def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
     pins[stage1['report']['path']] = stage1['report']['sha256']
     seed_actions = None
     if seed_backend == audit.DIRECT:
+        target = benchmark.direct_ncg_target()
+        _require(target is not None, 'mlf-ncg seed requires a supported direct target')
         seed_actions = audit.pack_trace(
             benchmark.load_json_unique(Path(stage1['report']['path'])), str(producer / 'bin/emlf'),
             str(clang), str(repo_root / 'runtime/mlf_runtime.c'),
-            libraries=config['frozen_source']['crate_count'] - 1, programs=2)
+            libraries=config['frozen_source']['crate_count'] - 1, programs=2, target=target)
         _require(seed_actions == receipt['object_trace'], 'Native seed object trace mismatch')
     else:
         _verify_pins(benchmark, pins)
@@ -467,8 +469,11 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
              'Split cold build lacks a complete report for the empty target cache')
     _verify_split_tools(report, split_setup)
     if direct:
+        target = benchmark.direct_ncg_target()
+        _require(target is not None, 'mlf-ncg split build requires a supported direct target')
         actions = benchmark.arm64.pack_trace(report, str(compiler), split_setup['clang'],
-                                             split_setup['runtime'], libraries=len(crate_rows)-1, programs=1)
+                                             split_setup['runtime'], libraries=len(crate_rows)-1, programs=1,
+                                             target=target)
     else:
         actions = benchmark.matrix.object_actions(report, split_setup.get('ncg'), split_setup['clang'], 1)
     evidence = benchmark.split_run.report_evidence(

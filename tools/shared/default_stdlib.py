@@ -2,6 +2,7 @@
 """Public shared compiler build: fixed standard-library installation defaults."""
 from __future__ import annotations
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -10,7 +11,9 @@ import sys
 import tempfile
 
 
-def configuration(clang='clang'):
+def configuration(clang='clang', backend=None):
+    if backend not in (None, 'llvm', 'mlf-ncg'):
+        raise ValueError(f'unsupported standard library backend: {backend}')
     executable = shutil.which(clang)
     if not executable:
         raise RuntimeError('Clang is required for the standard library installation')
@@ -32,7 +35,10 @@ def configuration(clang='clang'):
         if chosen is None:
             raise RuntimeError('missing fixed native dependency: ' + str(candidates))
         libraries.append(str(chosen.resolve(strict=True)))
-    return {'clang': str(Path(executable).resolve()), 'runtime_flags': includes, 'link_args': libraries + ['-lm']}
+    config = {'clang': str(Path(executable).resolve()), 'runtime_flags': includes, 'link_args': libraries + ['-lm']}
+    if backend == 'mlf-ncg':
+        config['backend'] = 'mlf-ncg'
+    return config
 
 
 def build(root, options):
@@ -52,10 +58,15 @@ def build(root, options):
     object_cache = getattr(options, 'object_cache', None)
     if object_cache is not None:
         command += ['--object-cache', str(object_cache.resolve(strict=True))]
+    backend = getattr(options, 'backend', None) or os.environ.get('MLF_STDLIB_BACKEND') or None
+    if backend not in (None, 'llvm', 'mlf-ncg'):
+        raise ValueError(f'unsupported standard library backend: {backend}')
+    if backend is not None:
+        command += ['--backend', backend]
     if options.native_config:
         subprocess.run(command + ['--native-config', str(options.native_config.resolve(strict=True))], check=True, cwd=root)
     else:
         with tempfile.TemporaryDirectory(prefix='mlf-native-config-') as temporary:
             config = Path(temporary) / 'config.json'
-            config.write_text(json.dumps(configuration(options.clang), indent=2) + '\n')
+            config.write_text(json.dumps(configuration(options.clang, backend=backend), indent=2) + '\n')
             subprocess.run(command + ['--native-config', str(config)], check=True, cwd=root)

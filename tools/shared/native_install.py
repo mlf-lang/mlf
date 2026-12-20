@@ -7,6 +7,7 @@ native registry bytes are never an input to their own producer.
 from __future__ import annotations
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,6 @@ import re
 import runpy
 import shutil
 import subprocess
-import struct
 import time
 
 DATA = 'bootstrap/MLF/PreparedNativeData.hs'
@@ -35,9 +35,28 @@ def require(ok, message):
     if not ok:
         raise ValueError('native installation: ' + message)
 
-DIRECT = 'mlf-ncg'
-OBJECT_FORMAT = {'backend': DIRECT, 'codegen_id': 'mlf-ncg-darwin-arm64-v1',
-                 'target': 'darwin-arm64', 'cpu': 'arm64-generic', 'layout': 'mach-o-64-le-mh-object-v1'}
+def _load_audit():
+    path = Path(__file__).resolve().with_name('arm64_audit.py')
+    spec = importlib.util.spec_from_file_location('mlf_shared_arm64_audit', path)
+    require(spec is not None and spec.loader is not None, f'cannot load target audit helper: {path}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+AUDIT = _load_audit()
+DIRECT = AUDIT.DIRECT
+OBJECT_FORMATS = AUDIT.OBJECT_FORMATS
+OBJECT_FORMAT = OBJECT_FORMATS['darwin-arm64']
+
+def direct_target_for_host():
+    target = AUDIT.host_target(platform.system(), platform.machine())
+    require(target is not None, 'mlf-ncg requires Darwin arm64, Linux arm64 or Linux x86_64')
+    return target
+
+def direct_target_for_triple(triple):
+    target = AUDIT.parse_triple(triple)
+    require(target is not None, f'mlf-ncg requires Darwin arm64, Linux arm64 or Linux x86_64, requested {triple}')
+    return target
 
 def direct_backend(value):
     backend = value.get('backend', 'llvm')
@@ -50,23 +69,11 @@ def producer_name(request):
 def target_name(value):
     return 'target.txt' if direct_backend(value) else 'target.ll'
 
-def check_object(path):
-    require(path.is_file() and not path.is_symlink(), 'missing or indirect native object')
-    with path.open('rb') as stream:
-        header = stream.read(32)
-        require(len(header) == 32, 'truncated native object')
-        magic, cpu, _, kind, count, size, _, _ = struct.unpack('<8I', header)
-        require((magic, cpu, kind) == (0xfeedfacf, 0x0100000c, 1)
-                and 0 < count * 8 <= size <= os.fstat(stream.fileno()).st_size - 32,
-                'expected Darwin arm64 Mach-O object')
-        for _ in range(count):
-            command = stream.read(8)
-            require(len(command) == 8 and stream.tell() <= size + 32, 'truncated Mach-O load command')
-            _, width = struct.unpack('<II', command)
-            require(width >= 8 and width % 8 == 0 and stream.tell() + width - 8 <= size + 32,
-                    'invalid Mach-O command size')
-            stream.seek(width - 8, 1)
-        require(stream.tell() == size + 32, 'incomplete Mach-O commands')
+def check_object(path, target='darwin-arm64'):
+    try:
+        AUDIT.object_file(path, target=target)
+    except ValueError as exc:
+        require(False, str(exc))
 
 def registry(manifest, manifest_path):
     def text(value):
@@ -113,7 +120,10 @@ def commands(root, job, request, generation, fresh):
     if fresh or 'native_module_seed' not in generation:
         command.insert(1, '-fforce-recomp')
     result['producer'] = command
-    result['generate'] = [str(work / 'generate-native'), str(native), str(native / 'metadata.json')]
+    generate = [str(work / 'generate-native'), str(native), str(native / 'metadata.json')]
+    if direct_backend(request):
+        generate += ['--target', request['target_triple']]
+    result['generate'] = generate
     return result
 
 def provider_rows(metadata):
@@ -122,7 +132,7 @@ def provider_rows(metadata):
     require(metadata.get('runtime_abi') == 'mlf_require_runtime_v10_abi', 'runtime ABI')
     direct = direct_backend(metadata)
     if direct:
-        require(metadata.get('codegen') == OBJECT_FORMAT, 'wrong native object format')
+        require(metadata.get('codegen') in OBJECT_FORMATS.values(), 'wrong native object format')
     field, suffix = ('object', 'o') if direct else ('llvm', 'll')
     rows = metadata.get('providers')
     require(isinstance(rows, list), 'provider inventory')
@@ -228,9 +238,13 @@ def manifest_for(root, native, request):
     require(result['identity'] == read(root.parent / 'request.json')['input_identity'], 'metadata input identity mismatch')
     direct = direct_backend(request)
     require(direct == direct_backend(result), 'manifest backend mismatch')
+    direct_target = None
     if direct:
-        require(request['target_triple'].startswith('arm64-apple-macos') and request['data_layout'].startswith('e-'),
-                'mlf-ncg requires the macOS arm64 target')
+        direct_target = direct_target_for_triple(request['target_triple'])
+        require(request['data_layout'].startswith('e-'),
+                'mlf-ncg requires little-endian data layout')
+        require(result.get('codegen') == OBJECT_FORMATS[direct_target],
+                'metadata codegen format does not match target triple')
         require(not any(native.glob('*.ll')), 'unexpected LLVM output from direct installation')
     target = (native / target_name(request)).read_text()
     require(('target triple = "' + request['target_triple'] + '"') in target
@@ -242,7 +256,7 @@ def manifest_for(root, native, request):
         object_record = None
         if row.get('object') is not None:
             path = native / row['object']
-            check_object(path)
+            check_object(path, target=direct_target)
             object_record = recorded(path)
             objects.append(object_record)
         elif row.get('llvm') is not None:
@@ -252,7 +266,10 @@ def manifest_for(root, native, request):
             object_record = recorded(native / f'library-{index}.o')
             objects.append(object_record)
         providers.append({**row, 'object': object_record})
-    runtime = recorded(native / 'runtime.o')
+    runtime_path = native / 'runtime.o'
+    if direct:
+        check_object(runtime_path, target=direct_target)
+    runtime = recorded(runtime_path)
     result.update(target_triple=request['target_triple'], data_layout=request['data_layout'],
                   primitive_abi=read(root / 'shared-sources.json')['primitive_abi'],
                   source_roots=[read(root.parent / 'request.json')['source_root']],
@@ -267,7 +284,12 @@ def runtime_contract(manifest):
     fields = ['format', 'identity', 'target_triple', 'data_layout', 'primitive_abi', 'runtime_abi',
               'export_abi', 'providers', 'runtime', 'objects', 'clang', 'link_args', 'link_inputs', 'source_roots']
     if direct_backend(manifest):
-        require(manifest.get('codegen') == OBJECT_FORMAT, 'wrong installed object format')
+        codegen = manifest.get('codegen')
+        require(codegen in OBJECT_FORMATS.values(), 'wrong installed object format')
+        triple = manifest.get('target_triple')
+        if isinstance(triple, str):
+            require(codegen == OBJECT_FORMATS[direct_target_for_triple(triple)],
+                    'installed object format does not match target triple')
         fields.extend(['backend', 'codegen'])
     return {field: manifest[field] for field in fields}
 
@@ -289,15 +311,19 @@ def checked_replay_helper(job):
     return helper, digest
 
 
-def install(job, config, module_tools=None):
+def install(job, config, module_tools=None, backend=None):
     started = time.monotonic()
     root, native = job / 'sources', job / 'native'
     require(sha(root / DATA) == EMPTY_SHA256, 'producer source must have exact disabled native registry')
     native.mkdir(exist_ok=False)
     config = read(config)
     require(set(config) - {'backend'} == {'clang', 'runtime_flags', 'link_args'}, 'config keys')
-    if direct_backend(config):
-        require(platform.system() == 'Darwin' and platform.machine() == 'arm64', 'mlf-ncg requires Darwin arm64')
+    if backend is not None:
+        if 'backend' in config:
+            require(config['backend'] == backend, 'backend conflicts with native config')
+        elif backend == DIRECT:
+            config['backend'] = backend
+    host_target = direct_target_for_host() if direct_backend(config) else None
     clang = Path(shutil.which(config['clang']) or config['clang']).resolve(strict=True)
     for field in ['runtime_flags', 'link_args']:
         require(isinstance(config[field], list) and all(isinstance(x, str) for x in config[field]), 'argv array required')
@@ -312,8 +338,9 @@ def install(job, config, module_tools=None):
                'target_triple': re.search(r'target triple = "([^"]+)"', target_text).group(1),
                'data_layout': re.search(r'target datalayout = "([^"]+)"', target_text).group(1)}
     if direct_backend(request):
-        require(request['target_triple'].startswith('arm64-apple-macos') and request['data_layout'].startswith('e-'),
-                'mlf-ncg requires the macOS arm64 target')
+        triple_target = direct_target_for_triple(request['target_triple'])
+        require(triple_target == host_target and request['data_layout'].startswith('e-'),
+                f'mlf-ncg target {triple_target} does not match host {host_target}')
     dump(native / 'request.json', request)
     # The C target-layout probe is independently repeated in both legs.
     helper, replay_hash = checked_replay_helper(job)
@@ -483,6 +510,7 @@ def verify(root):
 if __name__ == '__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--job',type=Path);p.add_argument('--config',type=Path);p.add_argument('--verify',type=Path)
     p.add_argument('--share-native-modules', nargs=2, type=Path, metavar=('GHC', 'CC'))
+    p.add_argument('--backend', choices=('llvm', DIRECT))
     a=p.parse_args()
     if a.verify: print(json.dumps(verify(a.verify)))
-    else: install(a.job.resolve(strict=True), a.config.resolve(strict=True), a.share_native_modules)
+    else: install(a.job.resolve(strict=True), a.config.resolve(strict=True), a.share_native_modules, backend=a.backend)

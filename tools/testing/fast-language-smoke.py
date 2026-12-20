@@ -8,6 +8,7 @@ and one compact end-to-end runtime feature matrix covering Rank-2/impredicative
 polymorphism, recursive ADTs, contextual & multi-parameter typeclasses,
 MonadState + do-notation, and deriving Eq on both interpreter and LLVM.
 """
+import argparse
 import hashlib
 import json
 import os
@@ -164,7 +165,15 @@ def run_cmd(argv, *, stdin_data=None, timeout=60, cwd=ROOT):
     )
 
 
-def verify_pure_example(emlf, work, name, rel_path):
+def host_target_triple():
+    res = run_cmd(["clang", "-dumpmachine"])
+    triple = res.stdout.strip()
+    if res.returncode != 0 or not triple:
+        raise RuntimeError(f"clang -dumpmachine failed: {res.stderr.strip()}")
+    return triple
+
+
+def verify_pure_example(emlf, work, name, rel_path, backend="llvm", target_triple=None):
     src = ROOT / rel_path
     r_elab = run_cmd([emlf, str(src)])
     if r_elab.returncode != 0:
@@ -176,39 +185,55 @@ def verify_pure_example(emlf, work, name, rel_path):
     if r_chk.returncode != 0 or not r_chk.stdout.strip():
         raise RuntimeError(f"--check failed ({r_chk.returncode}): {r_chk.stderr.strip()}")
 
-    r_ll = run_cmd([emlf, "--xmlf-to-llvm", str(xmlf)])
-    if r_ll.returncode != 0 or not r_ll.stdout.strip():
-        raise RuntimeError(f"--xmlf-to-llvm failed ({r_ll.returncode}): {r_ll.stderr.strip()}")
-    ll = work / f"{name}.ll"
-    ll.write_text(r_ll.stdout, encoding="utf-8")
-
     obj = work / f"{name}.o"
-    r_cc = run_cmd(["clang", "-O2", "-Wno-override-module", "-c", "-x", "ir", str(ll), "-o", str(obj)])
-    if r_cc.returncode != 0:
-        raise RuntimeError(f"clang -c failed ({r_cc.returncode}): {r_cc.stderr.strip()}")
+    if backend == "mlf-ncg":
+        r_obj = run_cmd([emlf, "--xmlf-to-object", "--object", str(obj), "--target", target_triple, str(xmlf)])
+        if r_obj.returncode != 0 or not obj.is_file() or obj.stat().st_size == 0:
+            raise RuntimeError(f"--xmlf-to-object failed ({r_obj.returncode}): {r_obj.stderr.strip()}")
+    else:
+        r_ll = run_cmd([emlf, "--xmlf-to-llvm", str(xmlf)])
+        if r_ll.returncode != 0 or not r_ll.stdout.strip():
+            raise RuntimeError(f"--xmlf-to-llvm failed ({r_ll.returncode}): {r_ll.stderr.strip()}")
+        ll = work / f"{name}.ll"
+        ll.write_text(r_ll.stdout, encoding="utf-8")
+
+        r_cc = run_cmd(["clang", "-O2", "-Wno-override-module", "-c", "-x", "ir", str(ll), "-o", str(obj)])
+        if r_cc.returncode != 0:
+            raise RuntimeError(f"clang -c failed ({r_cc.returncode}): {r_cc.stderr.strip()}")
     return r_chk.stdout.strip()
 
 
-def verify_io_example(emlf, work, runtime_o, pkg_libs, name, src_path, stdin_data, expected):
+def verify_io_example(emlf, work, runtime_o, pkg_libs, name, src_path, stdin_data, expected, backend="llvm", target_triple=None):
     r_run = run_cmd([emlf, "--run", str(src_path)], stdin_data=stdin_data)
     if r_run.returncode != 0:
         raise RuntimeError(f"--run failed ({r_run.returncode}): {r_run.stderr.strip()}")
     if r_run.stdout != expected:
         raise RuntimeError(f"--run stdout mismatch: expected {expected!r}, got {r_run.stdout!r}")
 
-    r_ll = run_cmd([emlf, "--emit-llvm-gc", str(src_path)])
-    if r_ll.returncode != 0 or not r_ll.stdout.strip():
-        raise RuntimeError(f"--emit-llvm-gc failed ({r_ll.returncode}): {r_ll.stderr.strip()}")
-    ll = work / f"{name}.ll"
-    ll.write_text(r_ll.stdout, encoding="utf-8")
-
     exe = work / f"{name}.native"
-    r_link = run_cmd([
-        "clang", "-O2", "-Wno-override-module",
-        "-x", "ir", str(ll),
-        "-x", "none", str(runtime_o),
-        *pkg_libs, "-lm", "-o", str(exe),
-    ])
+    if backend == "mlf-ncg":
+        obj = work / f"{name}.o"
+        r_obj = run_cmd([emlf, "--emit-object", "--object", str(obj), "--target", target_triple, str(src_path)])
+        if r_obj.returncode != 0 or not obj.is_file() or obj.stat().st_size == 0:
+            raise RuntimeError(f"--emit-object failed ({r_obj.returncode}): {r_obj.stderr.strip()}")
+        r_link = run_cmd([
+            "clang", "-O2",
+            str(obj), str(runtime_o),
+            *pkg_libs, "-lm", "-o", str(exe),
+        ])
+    else:
+        r_ll = run_cmd([emlf, "--emit-llvm-gc", str(src_path)])
+        if r_ll.returncode != 0 or not r_ll.stdout.strip():
+            raise RuntimeError(f"--emit-llvm-gc failed ({r_ll.returncode}): {r_ll.stderr.strip()}")
+        ll = work / f"{name}.ll"
+        ll.write_text(r_ll.stdout, encoding="utf-8")
+
+        r_link = run_cmd([
+            "clang", "-O2", "-Wno-override-module",
+            "-x", "ir", str(ll),
+            "-x", "none", str(runtime_o),
+            *pkg_libs, "-lm", "-o", str(exe),
+        ])
     if r_link.returncode != 0:
         raise RuntimeError(f"clang link failed ({r_link.returncode}): {r_link.stderr.strip()}")
 
@@ -220,17 +245,24 @@ def verify_io_example(emlf, work, runtime_o, pkg_libs, name, src_path, stdin_dat
 
 
 def main():
-    if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} EMLF_BIN OUTPUT_DIR", file=sys.stderr)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("emlf", type=Path)
+    parser.add_argument("output_dir", type=Path)
+    parser.add_argument("--backend", choices=("llvm", "mlf-ncg"), default=None,
+                        help="Native backend to exercise (default: MLF_BACKEND or llvm)")
+    args = parser.parse_args()
+    backend = args.backend if args.backend is not None else (os.environ.get("MLF_BACKEND") or "llvm")
+    if backend not in ("llvm", "mlf-ncg"):
+        print(f"Unsupported backend: {backend}", file=sys.stderr)
         return 2
 
-    emlf_path = Path(sys.argv[1]).resolve()
+    emlf_path = args.emlf.resolve()
     if not emlf_path.is_file() or not os.access(emlf_path, os.X_OK):
         print(f"Compiler is not executable: {emlf_path}", file=sys.stderr)
         return 2
     emlf = str(emlf_path)
 
-    work = Path(sys.argv[2]).resolve()
+    work = args.output_dir.resolve()
     work.mkdir(parents=True, exist_ok=True)
     receipt_path = work / "receipt.json"
     receipt_path.write_text('{"complete": false}\n', encoding="utf-8")
@@ -248,6 +280,7 @@ def main():
         return 2
 
     started = time.monotonic()
+    target_triple = host_target_triple() if backend == "mlf-ncg" else None
     pkg_cflags = pkg_config_flags("--cflags")
     pkg_libs = pkg_config_flags("--libs")
 
@@ -286,14 +319,15 @@ def main():
 
     for name, rel_path in PURE_EXAMPLES:
         cid = f"fast-language-smoke/pure/{name}"
-        run_case(cid, lambda n=name, p=rel_path: verify_pure_example(emlf, work, n, p))
+        run_case(cid, lambda n=name, p=rel_path: verify_pure_example(emlf, work, n, p, backend=backend, target_triple=target_triple))
 
     for name, rel_path, stdin_data, expected in IO_EXAMPLES:
         cid = f"fast-language-smoke/io/{name}"
         run_case(
             cid,
             lambda n=name, p=rel_path, inp=stdin_data, exp=expected: verify_io_example(
-                emlf, work, runtime_o, pkg_libs, n, ROOT / p, inp, exp
+                emlf, work, runtime_o, pkg_libs, n, ROOT / p, inp, exp,
+                backend=backend, target_triple=target_triple,
             ),
         )
 
@@ -304,12 +338,14 @@ def main():
         lambda: verify_io_example(
             emlf, work, runtime_o, pkg_libs,
             "runtime-feature-matrix", matrix_src, "", RUNTIME_MATRIX_EXPECTED,
+            backend=backend, target_triple=target_triple,
         ),
     )
 
     total_seconds = round(time.monotonic() - started, 3)
     receipt = {
         "complete": len(failures) == 0,
+        "backend": backend,
         "compiler": emlf,
         "compiler_sha256": sha256_file(emlf_path),
         "runtime_sha256": sha256_file(ROOT / "runtime/mlf_runtime.c"),
