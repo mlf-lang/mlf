@@ -19,7 +19,11 @@ def run(args, out):
     paths = [HERE, ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-llvm"]
     paths.extend(p.resolve() for p in args.include)
     is_linux = platform.system() == "Linux"
-    target_args = ["aarch64-unknown-linux-gnu"] if is_linux else []
+    if is_linux:
+        arch = platform.machine().lower()
+        target_args = ["x86_64-unknown-linux-gnu"] if arch in ("x86_64", "amd64") else ["aarch64-unknown-linux-gnu"]
+    else:
+        target_args = []
     build = out / "build"
     build.mkdir()
     host = build / "generate"

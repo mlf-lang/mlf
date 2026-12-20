@@ -1,0 +1,640 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+module Main where
+
+import qualified Bootstrap.Map as M
+import qualified Bootstrap.NCG.ELF as ELF
+import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.X86_64.Encode as E
+import qualified Bootstrap.NCG.X86_64.Fixup as F
+import qualified Bootstrap.NCG.X86_64.Layout as Layout
+import qualified Bootstrap.NCG.X86_64.Lower as Lower
+import Bootstrap.NCG.X86_64.Physical
+import Bootstrap.Native.LowIR
+import qualified Bootstrap.Std as L
+import Bootstrap.Types
+import MLF.Primitive
+import qualified Pipeline
+
+-- Exhaustive instruction coverage groups for the llvm-objdump oracle.
+-- Every X64Inst constructor, register class (R0..7, R8..15, E0..3,
+-- E4..7 byte-REX, E8..15, XMM0..7, XMM8..15), addressing edge case
+-- (RSP/R12 SIB, RBP/R13 disp8=0, negative disp8/disp32), all 16 Cond
+-- values, and all relocation kinds are represented.
+cases :: [(String, [X64Inst])]
+cases =
+  [ ( "control_basic",
+      [ XNop,
+        XUd2,
+        XCallReg rax,
+        XCallReg r11,
+        XJmpReg rcx,
+        XJmpReg r15,
+        XPush rax,
+        XPush rbp,
+        XPush r12,
+        XPush r15,
+        XPop r15,
+        XPop r12,
+        XPop rbp,
+        XPop rax,
+        XRet
+      ]
+    ),
+    ( "mov_imm_abs",
+      [ XMov rax rbx,
+        XMov r8 r15,
+        XMov r12 rsp,
+        XMov (E 0) (E 1),
+        XMov (E 8) (E 15),
+        XMovImm32 (E 0) 0,
+        XMovImm32 (E 7) 0x12345678,
+        XMovImm32 (E 12) 0xdeadbeef,
+        XMovImm32 rax 42,
+        XMovImm32 r11 (0 - 1),
+        XMovImm32 r15 (0 - 2147483648),
+        XMovAbs rax 0x0123456789abcdef,
+        XMovAbs r10 (0 - 9223372036854775807 - 1),
+        XMovAbs r15 0x1122334455667788,
+        XRet
+      ]
+    ),
+    ( "mem_sib_rbp_r13",
+      [ -- Base RAX/R8 disp 0, +disp8, -disp8, +disp32, -disp32
+        XLoad 64 rax rbx 0,
+        XLoad 64 r8 r9 16,
+        XLoad 64 r10 r11 (0 - 16),
+        XLoad 64 rax rbx 4096,
+        XLoad 64 r14 r15 (0 - 4096),
+        -- RSP (4) and R12 (12): must emit SIB 0x24
+        XLoad 64 rax rsp 0,
+        XLoad 64 r8 rsp 24,
+        XLoad 64 r9 rsp (0 - 8),
+        XLoad 64 r10 rsp 512,
+        XLoad 64 r11 r12 0,
+        XLoad 64 r12 r12 32,
+        XLoad 64 r13 r12 (0 - 128),
+        XLoad 64 r14 r12 (0 - 129),
+        -- RBP (5) and R13 (13): disp=0 must encode mod=01 disp8=0
+        XLoad 64 rax rbp 0,
+        XLoad 64 r8 rbp (0 - 8),
+        XLoad 64 r9 rbp 256,
+        XLoad 64 r10 r13 0,
+        XLoad 64 r11 r13 (0 - 128),
+        XLoad 64 r15 r13 1024,
+        XRet
+      ]
+    ),
+    ( "mem_widths_and_store_imm",
+      [ -- Narrow loads (zero-extending)
+        XLoad 32 (E 0) rsp 0,
+        XLoad 32 (E 9) r12 8,
+        XLoad 16 (E 2) rbp 0,
+        XLoad 16 (E 10) r13 (0 - 4),
+        XLoad 8 (E 4) rsp 3,
+        XLoad 8 (E 11) r12 1000,
+        -- Stores at 64/32/16/8 including SPL/BPL/SIL/DIL (4..7) byte REX
+        XStore 64 rax rsp 0,
+        XStore 64 r14 r12 (0 - 24),
+        XStore 32 (E 3) rbp 0,
+        XStore 32 (E 12) r13 200,
+        XStore 16 (E 5) rsp 16,
+        XStore 16 (E 13) r12 0,
+        XStore 8 (E 0) rax 0,
+        XStore 8 (E 4) rax 1,
+        XStore 8 (E 5) rbp 0,
+        XStore 8 (E 6) rsp 8,
+        XStore 8 (E 7) r12 0,
+        XStore 8 (E 14) r13 0,
+        -- Immediate stores
+        XStoreImm 64 rsp 0 0,
+        XStoreImm 64 r12 (0 - 16) (0 - 1),
+        XStoreImm 64 r13 0 0x12345678,
+        XStoreImm 32 rbp 4 0xdeadbeef,
+        XStoreImm 16 r8 2 0x1234,
+        XStoreImm 8 r12 0 0xff,
+        XRet
+      ]
+    ),
+    ( "lea_forms",
+      [ XLea rax rsp 0,
+        XLea r8 rsp 64,
+        XLea r9 rsp 4096,
+        XLea r10 r12 0,
+        XLea r11 r12 (0 - 16),
+        XLea r12 rbp 0,
+        XLea r13 r13 0,
+        XLea r14 r13 (0 - 200),
+        XLeaIdx rax rbx rcx 1 0,
+        XLeaIdx r8 rsp r9 2 16,
+        XLeaIdx r10 r12 r12 4 (0 - 8),
+        XLeaIdx r11 rbp r15 8 0,
+        XLeaIdx r14 r13 r12 8 0,
+        XLeaIdx r15 r13 r8 8 512,
+        XRet
+      ]
+    ),
+    ( "alu_reg_and_imm",
+      [ XAdd rax rcx,
+        XAdd r8 r15,
+        XAdd (E 0) (E 1),
+        XAdd (E 9) (E 10),
+        XSub rdx rsi,
+        XSub r12 r13,
+        XSub (E 2) (E 6),
+        XAnd rdi rbx,
+        XAnd (E 8) (E 11),
+        XOr r10 r11,
+        XOr (E 3) (E 7),
+        XXor rax rax,
+        XXor r15 r15,
+        XXor (E 0) (E 0),
+        XCmp rax rdx,
+        XCmp r8 r9,
+        XCmp (E 12) (E 13),
+        XTest rax rax,
+        XTest r10 r11,
+        XTest (E 14) (E 15),
+        -- Immediate forms (imm8 vs imm32)
+        XAddI rsp 16,
+        XAddI rsp 4096,
+        XSubI rsp 128,
+        XSubI rsp (0 - 128),
+        XSubI r12 200,
+        XAndI rax 1,
+        XAndI r8 0x0000ffff,
+        XAndI (E 9) 0x80000000,
+        XOrI rcx (0 - 1),
+        XOrI r10 0x1000,
+        XXorI rdx 63,
+        XXorI (E 11) 0x12345678,
+        XCmpI rax 0,
+        XCmpI r13 (0 - 129),
+        XCmpI (E 7) 127,
+        XTestI rax 7,
+        XTestI r9 (0 - 2147483648),
+        XTestI (E 12) 0xdeadbeef,
+        XRet
+      ]
+    ),
+    ( "mul_div_shift_bits",
+      [ XImul rax rbx,
+        XImul r8 r15,
+        XImul (E 0) (E 9),
+        XImulI rax rbx 3,
+        XImulI r10 r11 (0 - 128),
+        XImulI r12 r13 1000,
+        XImulI (E 8) (E 14) 0x12345678,
+        XNeg rax,
+        XNeg r10,
+        XNeg (E 11),
+        XNot rcx,
+        XNot r12,
+        XNot (E 13),
+        XCqo,
+        XIdiv rbx,
+        XIdiv r11,
+        XCdq,
+        XIdiv (E 9),
+        XDiv r12,
+        XDiv (E 10),
+        XShlI rax 1,
+        XShlI r8 63,
+        XShlI (E 9) 31,
+        XShrI rbx 4,
+        XShrI r10 10,
+        XShrI (E 11) 16,
+        XSarI rcx 63,
+        XSarI r12 1,
+        XSarI (E 13) 31,
+        XShlCL rax,
+        XShlCL r14,
+        XShrCL rbx,
+        XShrCL (E 15),
+        XSarCL rdx,
+        XSarCL r8,
+        XBsr rax rbx,
+        XBsr r8 r15,
+        XBsr (E 0) (E 12),
+        XBsf rcx rdx,
+        XBsf r9 r14,
+        XBsf (E 3) (E 11),
+        XPopcnt rax rdi,
+        XPopcnt r10 r11,
+        XPopcnt (E 8) (E 15),
+        XBswap rax,
+        XBswap r12,
+        XBswap (E 0),
+        XBswap (E 15),
+        XRet
+      ]
+    ),
+    ( "cond_set_cmov_ext",
+      [ -- SETcc across E0..3, E4..7 (SPL/BPL/SIL/DIL REX!), E8..15
+        XSetCC CO (E 0),
+        XSetCC CNO (E 1),
+        XSetCC CB (E 2),
+        XSetCC CAE (E 3),
+        XSetCC CE (E 4),
+        XSetCC CNE (E 5),
+        XSetCC CBE (E 6),
+        XSetCC CA (E 7),
+        XSetCC CS (E 8),
+        XSetCC CNS (E 9),
+        XSetCC CP (E 10),
+        XSetCC CNP (E 11),
+        XSetCC CL (E 12),
+        XSetCC CGE (E 13),
+        XSetCC CLE (E 14),
+        XSetCC CG (E 15),
+        -- CMOVcc 64-bit & 32-bit
+        XCmov CE rax rbx,
+        XCmov CNE r8 r15,
+        XCmov CL (E 0) (E 9),
+        XCmov CGE r12 r13,
+        XCmov CA r10 r11,
+        XCmov CO rax rdx,
+        -- Zero/sign extensions (including byte REX for E4..7)
+        XMovZX8 (E 0) (E 0),
+        XMovZX8 (E 1) (E 4),
+        XMovZX8 (E 2) (E 6),
+        XMovZX8 rax (E 7),
+        XMovZX8 r8 (E 15),
+        XMovZX16 (E 3) (E 5),
+        XMovZX16 r9 (E 12),
+        XMovSX8 (E 0) (E 4),
+        XMovSX8 rax (E 6),
+        XMovSX8 r10 (E 14),
+        XMovSX16 (E 1) (E 7),
+        XMovSX16 r11 (E 13),
+        XMovSXD rax (E 0),
+        XMovSXD r12 (E 15),
+        XRet
+      ]
+    ),
+    ( "sse2_f64",
+      [ XMovSD (XMM 0) (XMM 1),
+        XMovSD (XMM 8) (XMM 15),
+        XAddSD (XMM 0) (XMM 2),
+        XAddSD (XMM 9) (XMM 14),
+        XSubSD (XMM 1) (XMM 3),
+        XSubSD (XMM 10) (XMM 15),
+        XMulSD (XMM 2) (XMM 4),
+        XMulSD (XMM 11) (XMM 8),
+        XDivSD (XMM 3) (XMM 5),
+        XDivSD (XMM 12) (XMM 9),
+        XSqrtSD (XMM 4) (XMM 6),
+        XSqrtSD (XMM 13) (XMM 15),
+        XUcomisd (XMM 0) (XMM 1),
+        XUcomisd (XMM 14) (XMM 15),
+        XXorPD (XMM 0) (XMM 0),
+        XXorPD (XMM 15) (XMM 15),
+        -- SSE2 load/store/memory-source with RSP, R12, RBP, R13
+        XLoad 64 (XMM 0) rsp 0,
+        XLoad 64 (XMM 15) r12 (0 - 16),
+        XStore 64 (XMM 1) rbp 0,
+        XStore 64 (XMM 14) r13 256,
+        XAddSDM (XMM 0) rsp 8,
+        XSubSDM (XMM 15) r12 0,
+        XMulSDM (XMM 7) rbp 0,
+        XDivSDM (XMM 8) r13 (0 - 32),
+        XUcomisdM (XMM 15) rsp 512,
+        -- GP <-> XMM conversions and bitcasts
+        XCvtsi2sd (XMM 0) rax,
+        XCvtsi2sd (XMM 15) r12,
+        XCvtsi2sd (XMM 3) (E 9),
+        XCvttsd2si rax (XMM 0),
+        XCvttsd2si r13 (XMM 15),
+        XCvttsd2si (E 10) (XMM 8),
+        XMovqToXmm (XMM 0) rax,
+        XMovqToXmm (XMM 15) r11,
+        XMovqFromXmm rax (XMM 0),
+        XMovqFromXmm r12 (XMM 15),
+        XRet
+      ]
+    ),
+    ( "branches_and_relocs",
+      [ XLabel 0,
+        XCmpI rax 0,
+        XJcc CE 2,
+        XJcc CL 1,
+        XJcc CA 2,
+        XLeaSym r10 "mlf_nursery_fast",
+        XLoadGotSym r11 "external_global",
+        XCallSym "external_callee",
+        XJmp 2,
+        XLabel 1,
+        XSubI rax 1,
+        XJcc CNE 0,
+        XJmpSym "tail_target",
+        XLabel 2,
+        XRet
+      ]
+    )
+  ]
+
+-- Verify Layout.fallthrough and Layout.threadJumps transformations.
+checkLayout :: Bool
+checkLayout =
+  let raw =
+        [ XLabel 0,
+          XMov rax rax,
+          XMov (E 0) (E 0),
+          XMovSD (XMM 3) (XMM 3),
+          XMov r8 r9,
+          XMov r9 r8,
+          XJcc CE 1,
+          XJmp 2,
+          XLabel 1,
+          XAddI rax 1,
+          XJmp 2,
+          XLabel 2,
+          XRet
+        ]
+      cleaned = Layout.fallthrough raw
+      matches = case cleaned of
+        [ XLabel 0,
+          XMov (E 0) (E 0),
+          XMov (R 8) (R 9),
+          XJcc CNE 2,
+          XLabel 1,
+          XAddI (R 0) 1,
+          XLabel 2,
+          XRet
+          ] -> True
+        _ -> False
+      -- Test jump threading on an empty forwarding block (label 10 -> label 20).
+      b0 = Layout.finishBlock (case Layout.Blocks (case F.position [XLabel 0, XRet] of Right p -> F.labelTable p; Left _ -> panic "impossible") [] of Layout.Blocks _ _ -> emptyMap) []
+      threaded =
+        let rev0 = [XJmp 10, XLabel 0]
+            Layout.Blocks h1 r1 = Layout.finishBlock emptyMap rev0
+            rev1 = XJmp 20 : XLabel 10 : r1
+            Layout.Blocks h2 r2 = Layout.finishBlock h1 rev1
+            rev2 = XRet : XLabel 20 : r2
+         in Layout.threadJumps (Layout.Blocks h2 rev2)
+      threadOK = case threaded of
+        [XLabel 0, XJmp 20, XLabel 20, XRet] -> True
+        _ -> False
+   in seq b0 (matches && threadOK)
+  where
+    emptyMap = case F.position [XNop] of
+      Right p -> F.labelTable p
+      Left _ -> panic "emptyMap"
+
+isLeft :: forall a b. Either a b -> Bool
+isLeft x = case x of
+  Left _ -> True
+  Right _ -> False
+
+-- Comprehensive rejection suite for malformed instructions & fixups.
+checkRejects :: Bool
+checkRejects =
+  L.all
+    isLeft
+    [ E.encode (XLabel 0) 0,
+      E.encode (XMov (R 16) rax) 0,
+      E.encode (XMov rax (R (0 - 1))) 0,
+      E.encode (XMov rax (E 0)) 0,
+      E.encode (XMov (VInt 1) rax) 0,
+      E.encode (XMov (VE 1) (E 0)) 0,
+      E.encode (XMovSD (VFloat 1) (XMM 0)) 0,
+      E.encode (XMovSD (XMM 16) (XMM 0)) 0,
+      E.encode (XCallReg rsp) 0,
+      E.encode (XJmpReg rsp) 0,
+      E.encode (XPop rsp) 0,
+      E.encode (XLeaSym rsp "sym") 0,
+      E.encode (XLeaSym rax "") 0,
+      E.encode (XCallSym "") 0,
+      E.encode (XJmpSym "") 0,
+      E.encode (XLeaIdx rax rbx rsp 8 0) 0,
+      E.encode (XLeaIdx rax rbx rcx 3 0) 0,
+      E.encode (XLea rax rbx 2147483648) 0,
+      E.encode (XMovImm32 rax 2147483648) 0,
+      E.encode (XMovImm32 rax (0 - 2147483649)) 0,
+      E.encode (XAddI rax 2147483648) 0,
+      E.encode (XTestI rax 2147483648) 0,
+      E.encode (XShlI (E 0) 32) 0,
+      E.encode (XShlI rax 64) 0,
+      E.encode (XShrI rax (0 - 1)) 0,
+      E.encode (XSetCC CE rax) 0,
+      E.encode (XMovSXD (E 0) (E 1)) 0,
+      E.encode (XMovSXD rax rbx) 0,
+      E.encode (XLoad 64 (E 0) rsp 0) 0,
+      E.encode (XLoad 32 rax rsp 0) 0,
+      E.encode (XLoad 16 (XMM 0) rsp 0) 0,
+      E.encode (XStore 8 rax rsp 0) 0,
+      E.encode (XStoreImm 64 rsp 0 2147483648) 0,
+      E.encode (XStoreImm 12 rsp 0 0) 0,
+      E.encode (XMovqToXmm rax (XMM 0)) 0,
+      E.encode (XMovqFromXmm (XMM 0) rax) 0,
+      E.encode (XJmp 0) 2147483648,
+      E.encode (XJmp 0) (0 - 2147483649),
+      E.encode (XJcc CE 0) 2147483648
+    ]
+    && L.all
+      isLeft
+      [ F.encodeFunction F.emptyCode [],
+        F.encodeFunction F.emptyCode [XLabel 1, XLabel 1, XRet],
+        F.encodeFunction F.emptyCode [XJmp 99, XRet],
+        F.encodeFunction F.emptyCode [XJmp 1, XLabel 1]
+      ]
+
+hexDigit :: Int -> String
+hexDigit d = stringSlice "0123456789abcdef" d 1
+
+hexByte :: Int -> String
+hexByte b = hexDigit (andInt (unsignedShiftRInt b 4) 15) ++ hexDigit (andInt b 15)
+
+bytesToHex :: [Int] -> String
+bytesToHex bs = concatStringList (L.map hexByte bs)
+
+relocName :: F.Relocation -> String
+relocName r = case r of
+  F.RelPC32 -> "PLT32"
+  F.RipRel32 -> "PC32"
+  F.GotRel32 -> "GOTPCRELX"
+  F.Absolute64 -> "ABS64"
+
+formatFixups :: F.Fixups -> [String] -> [String]
+formatFixups fs acc = case fs of
+  F.NoFixups -> acc
+  F.Fixup off sym kind rest ->
+    formatFixups rest ((showInt off ++ ":" ++ relocName kind ++ ":" ++ sym) : acc)
+
+joinComma :: [String] -> String
+joinComma xs = case xs of
+  [] -> ""
+  [a] -> a
+  a : rest -> a ++ "," ++ joinComma rest
+
+emitCodeLine :: String -> F.Code -> Either String String
+emitCodeLine name code@(F.Code total _ fixups) =
+  let bytes = F.codeToBytes code
+   in if L.length bytes /= total
+        then Left (name ++ ": codeToBytes length mismatch")
+        else Right (name ++ "|" ++ bytesToHex bytes ++ "|" ++ joinComma (formatFixups fixups []))
+
+emitCase :: (String, [X64Inst]) -> Either String String
+emitCase (name, insts) = case F.encodeFunction F.emptyCode insts of
+  Left err -> Left (name ++ ": " ++ err)
+  Right code -> emitCodeLine name code
+
+-- Verify non-zero starting Code offset, consecutive multi-function encoding,
+-- exact fixup offsets (4, 16, 31), second function's backward JNE (-17), and
+-- writeCodeToByteArray byte-for-byte parity with codeToBytes.
+checkByteArrayAndConsecutive :: IO ()
+checkByteArrayAndConsecutive =
+  let f1 = [XMov rax rdi, XCallSym "first_ext", XAddI rax 1, XRet]
+      f2 = [XLabel 0, XLeaSym r10 "second_sym", XCmpI rax 0, XJcc CNE 0, XJmpSym "tail_ext"]
+   in case F.encodeFunction F.emptyCode f1 of
+        Left err -> panic ("consecutive f1: " ++ err)
+        Right c1@(F.Code off1 _ _) -> case F.encodeFunction c1 f2 of
+          Left err -> panic ("consecutive f2: " ++ err)
+          Right c2@(F.Code total _ fixups) ->
+            let expected = F.codeToBytes c2
+                fixupOffsets fs acc = case fs of
+                  F.NoFixups -> acc
+                  F.Fixup off _ _ rest -> fixupOffsets rest (off : acc)
+                offsetsOK = case fixupOffsets fixups [] of
+                  [4, 16, 31] -> True
+                  _ -> False
+                -- f2 starts at byte 13: XLeaSym (7B) + XCmpI (4B) + XJcc (6B: 0F 85 rel32).
+                -- JNE rel32 sits at bytes 26..29 and must equal -17 (0xef 0xff 0xff 0xff).
+                byteAt idx xs = case xs of
+                  [] -> 0 - 1
+                  b : more -> if idx == 0 then b else byteAt (idx - 1) more
+                jneOK =
+                  byteAt 24 expected
+                    == 0x0f
+                    && byteAt 25 expected
+                    == 0x85
+                    && byteAt 26 expected
+                    == 0xef
+                    && byteAt 27 expected
+                    == 0xff
+                    && byteAt 28 expected
+                    == 0xff
+                    && byteAt 29 expected
+                    == 0xff
+             in if off1 /= 13 || total /= 35 || L.length expected /= 35 || L.not offsetsOK || L.not jneOK
+                  then panic "consecutive Code offset, fixup offset, or JNE displacement check failed"
+                  else do
+                    let pad = 7
+                    buf <- newByteArray (pad + total) 0xaa
+                    F.writeCodeToByteArray buf pad c2
+                    let check i xs = case xs of
+                          [] -> ioReturn ()
+                          b : more -> do
+                            actual <- readByteArray buf (pad + i)
+                            if actual /= b
+                              then panic ("writeCodeToByteArray mismatch at " ++ showInt i)
+                              else check (i + 1) more
+                    check 0 expected
+                    pre <- readByteArray buf (pad - 1)
+                    if pre /= 0xaa then panic "writeCodeToByteArray clobbered prefix byte" else ioReturn ()
+
+-- Emit a real ELF64 EM_X86_64 object using Bootstrap.NCG.ELF, exercising:
+--   * local RipRel32 -> stays LEA (0x8d) + R_X86_64_PC32
+--   * external RipRel32 -> rewritten to MOV (0x8b) + R_X86_64_REX_GOTPCRELX
+--   * direct call/jmp -> R_X86_64_PLT32
+--   * lowered SysV64 functions (private dual-return worker + nursery bump)
+--   * .data.rel.ro and .data zeroed pointer slots with signed r_addend
+--   * rejection of RelPC32 branch targeting a data symbol
+emitRealElf :: IO ()
+emitRealElf =
+  let privDecl sym = if eqString sym "mlf.parts.pair" then Just [LI64, LGc] else Nothing
+      built = do
+        pPriv <- Lower.lowerPositioned ABISysV64 privDecl Pipeline.fnPrivDual
+        pCall <- Lower.lowerPositioned ABISysV64 privDecl Pipeline.fnCallPrivDual
+        pBump <- Lower.lowerPositioned ABISysV64 privDecl Pipeline.fnBumpBatch
+        o0 <-
+          ELF.addX86_64Function
+            "local_helper"
+            Local
+            [ XLeaSym rax "local_ro",
+              XLeaSym r10 "ext_data",
+              XCallSym "exported_fn",
+              XRet
+            ]
+            ELF.emptyX86_64Object
+        o1 <-
+          ELF.addX86_64Function
+            "exported_fn"
+            Exported
+            [ XLeaSym rdi "exported_ro",
+              XLeaSym r12 "ext_data_hi",
+              XJmpSym "ext_tail"
+            ]
+            o0
+        o2 <- ELF.addX86_64Positioned "mlf.parts.pair" Local pPriv o1
+        o3 <- ELF.addX86_64Positioned "call_priv_dual" Exported pCall o2
+        o4 <- ELF.addX86_64Positioned "bump_batch" Exported pBump o3
+        o5 <- ELF.addX86_64Static (Static "local_ro" Local ReadOnly 8 [Pointer "exported_fn" (0 - 16)]) o4
+        o6 <- ELF.addX86_64Static (Static "exported_ro" Exported ReadOnly 8 [Pointer "local_helper" 8, Pointer "ext_data" 0]) o5
+        ELF.addX86_64Static (Static "rw_state" Local Writable 8 [Pointer "local_ro" 0, Word64 0x1122334455667788]) o6
+   in case built of
+        Left err -> panic ("real ELF build failed: " ++ err)
+        Right obj -> do
+          -- Branch to data symbol must be rejected by ELF.x86_64ObjectBytes.
+          case ELF.addX86_64Function "bad_call_data" Local [XCallSym "local_ro"] obj of
+            Left err -> panic err
+            Right badObj -> do
+              res <- ELF.x86_64ObjectBytes badObj
+              case res of
+                Left _ -> ioReturn ()
+                Right _ -> panic "ELF x86_64 RelPC32 call to data accepted"
+          case ELF.addX86_64Function "bad_jmp_data" Local [XJmpSym "local_ro"] obj of
+            Left err -> panic err
+            Right badObj -> do
+              res <- ELF.x86_64ObjectBytes badObj
+              case res of
+                Left _ -> ioReturn ()
+                Right _ -> panic "ELF x86_64 RelPC32 jmp to data accepted"
+          -- P2-A: hand-crafted non-LEA bytes (b8 8d 00 00 00 90 c3 = mov eax, 141; nop; ret)
+          -- with Fixup 3 "ext" RipRel32 must be rejected rather than patching immediate 0x8d -> 0x8b.
+          let forgedLo = 0xb8 + shiftLInt 0x8d 8 + shiftLInt 0x90 40
+              forgedCode = F.Code 7 (F.CodeWide 7 forgedLo 0xc3 F.CodeEnd) (F.Fixup 3 "ext" F.RipRel32 F.NoFixups)
+              forgedObj = ELF.X86_64Object M.empty forgedCode ELF.emptyBlob ELF.emptyBlob
+              oobCode = F.Code 7 (F.CodeWide 7 forgedLo 0xc3 F.CodeEnd) (F.Fixup 5 "ext" F.RipRel32 F.NoFixups)
+              oobObj = ELF.X86_64Object M.empty oobCode ELF.emptyBlob ELF.emptyBlob
+          forgedRes <- ELF.x86_64ObjectBytes forgedObj
+          case forgedRes of
+            Left _ -> ioReturn ()
+            Right _ -> panic "ELF x86_64 accepted forged non-LEA RipRel32 rewrite"
+          oobRes <- ELF.x86_64ObjectBytes oobObj
+          case oobRes of
+            Left _ -> ioReturn ()
+            Right _ -> panic "ELF x86_64 accepted out-of-bounds RipRel32 fixup"
+          written <- ELF.writeX86_64Object "elf_real.o" obj
+          case written of
+            Left err -> panic ("writeX86_64Object failed: " ++ err)
+            Right () -> ioReturn ()
+
+main :: IO ()
+main =
+  if L.not checkLayout
+    then panic "Layout self-check failed"
+    else
+      if L.not checkRejects
+        then panic "Rejection self-check failed"
+        else do
+          checkByteArrayAndConsecutive
+          emitRealElf
+          case L.mapM emitCase cases of
+            Left err -> panic err
+            Right encLines -> case Pipeline.runAll of
+              Left err -> panic err
+              Right pipeCodes -> case L.mapM (\(n, c) -> emitCodeLine n c) pipeCodes of
+                Left err -> panic err
+                Right pipeLines -> do
+                  writeFile "cases.txt" (concatStringList (L.map (\l -> l ++ "\n") encLines))
+                  writeFile "pipeline.txt" (concatStringList (L.map (\l -> l ++ "\n") pipeLines))
+                  putStrLn ("Encoded " ++ showInt (L.length cases) ++ " oracle groups and " ++ showInt (L.length pipeCodes) ++ " pipeline functions")

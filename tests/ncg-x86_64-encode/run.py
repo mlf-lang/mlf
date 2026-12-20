@@ -1,0 +1,848 @@
+#!/usr/bin/env python3
+"""M1 x86_64 encoder oracle: compiles & runs Main.hs, wraps output in ELF64
+(EM_X86_64), disassembles with llvm-objdump -dr, and verifies every group."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+
+
+def find_objdump():
+    for name in (
+        "llvm-objdump",
+        "llvm-objdump-23",
+        "llvm-objdump-22",
+        "llvm-objdump-21",
+        "llvm-objdump-20",
+        "llvm-objdump-19",
+        "llvm-objdump-18",
+        "llvm-objdump-17",
+        "llvm-objdump-16",
+    ):
+        found = shutil.which(name)
+        if found:
+            return found
+    for candidate in (
+        Path("/opt/homebrew/opt/llvm/bin/llvm-objdump"),
+        Path("/usr/local/opt/llvm/bin/llvm-objdump"),
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    llvm_usr = sorted(Path("/usr/lib").glob("llvm-*/bin/llvm-objdump"), reverse=True)
+    for candidate in llvm_usr:
+        if candidate.is_file():
+            return str(candidate)
+    return "llvm-objdump"
+
+
+DEFAULT_OBJDUMP = find_objdump()
+
+R_X86_64_64 = 1
+R_X86_64_PC32 = 2
+R_X86_64_PLT32 = 4
+R_X86_64_REX_GOTPCRELX = 42
+
+# Explicit x86-64-v2 mnemonic whitelist matching Bootstrap/NCG/X86_64/Encode.hs.
+# Any non-v2 instruction (AVX, BMI, BMI2, etc.) or unexpected opcode fails closed.
+ALLOWED_V2_MNEMONICS = frozenset({
+    "nop", "ud2", "ret", "push", "pop", "call", "jmp",
+    "jo", "jno", "jb", "jae", "je", "jne", "jbe", "ja",
+    "js", "jns", "jp", "jnp", "jl", "jge", "jle", "jg",
+    "lea", "mov", "movabs", "movzx", "movsx", "movsxd",
+    "add", "sub", "and", "or", "xor", "cmp", "test",
+    "imul", "neg", "not", "cqo", "cdq", "idiv", "div",
+    "shl", "shr", "sar",
+    "seto", "setno", "setb", "setae", "sete", "setne", "setbe", "seta",
+    "sets", "setns", "setp", "setnp", "setl", "setge", "setle", "setg",
+    "cmovo", "cmovno", "cmovb", "cmovae", "cmove", "cmovne", "cmovbe", "cmova",
+    "cmovs", "cmovns", "cmovp", "cmovnp", "cmovl", "cmovge", "cmovle", "cmovg",
+    "bsr", "bsf", "popcnt", "bswap",
+    "movsd", "addsd", "subsd", "mulsd", "divsd", "sqrtsd", "ucomisd", "xorpd",
+    "cvtsi2sd", "cvttsd2si", "movq",
+})
+
+RELOC_MAP = {
+    "ABS64": (R_X86_64_64, 0),
+    "PC32": (R_X86_64_PC32, -4),
+    "PLT32": (R_X86_64_PLT32, -4),
+    "GOTPCRELX": (R_X86_64_REX_GOTPCRELX, -4),
+}
+
+
+def build_elf64_object(groups):
+    """Build a minimal valid ELF64 relocatable object (EM_X86_64=62) containing
+    each test group as a global function symbol in .text plus .rela.text."""
+    text = bytearray()
+    func_syms = []
+    relas = []
+    ext_syms = []
+    ext_index = {}
+
+    for name, raw_bytes, fixups in groups:
+        # 16-byte align each function with NOPs so llvm-objdump prints clean headers.
+        pad = (-len(text)) % 16
+        if pad:
+            text.extend(b"\x90" * pad)
+        base = len(text)
+        text.extend(raw_bytes)
+        func_syms.append((name, base, len(raw_bytes)))
+        for off, kind, sym in fixups:
+            if sym not in ext_index:
+                ext_index[sym] = len(ext_syms)
+                ext_syms.append(sym)
+            relas.append((base + off, kind, sym))
+
+    # Build .strtab and .symtab
+    strtab = bytearray(b"\x00")
+    def add_str(s):
+        idx = len(strtab)
+        strtab.extend(s.encode("utf-8") + b"\x00")
+        return idx
+
+    # Symbol 0: null, then defined globals (STT_FUNC=2, STB_GLOBAL=1 => info=0x12),
+    # then undefined externals (STT_NOTYPE=0, STB_GLOBAL=1 => info=0x10).
+    symtab = bytearray(24)  # null symbol
+    for name, addr, size in func_syms:
+        st_name = add_str(name)
+        symtab.extend(struct.pack("<IBBHQQ", st_name, 0x12, 0, 1, addr, size))
+
+    ext_sym_idx = {}
+    for sym in ext_syms:
+        ext_sym_idx[sym] = len(symtab) // 24
+        st_name = add_str(sym)
+        symtab.extend(struct.pack("<IBBHQQ", st_name, 0x10, 0, 0, 0, 0))
+
+    # Build .rela.text
+    rela_text = bytearray()
+    for r_offset, kind, sym in relas:
+        r_type, r_addend = RELOC_MAP[kind]
+        r_info = (ext_sym_idx[sym] << 32) | r_type
+        rela_text.extend(struct.pack("<QQq", r_offset, r_info, r_addend))
+
+    # Build .shstrtab
+    shstrtab = bytearray(b"\x00")
+    def add_shstr(s):
+        idx = len(shstrtab)
+        shstrtab.extend(s.encode("utf-8") + b"\x00")
+        return idx
+
+    sh_text = add_shstr(".text")
+    sh_rela = add_shstr(".rela.text")
+    sh_symtab = add_shstr(".symtab")
+    sh_strtab = add_shstr(".strtab")
+    sh_shstrtab = add_shstr(".shstrtab")
+
+    # Layout: ELF64 header (64 bytes), then sections aligned to 8 bytes, then section headers.
+    out = bytearray(64)
+    def append_section(data, align=8):
+        pad = (-len(out)) % align
+        if pad:
+            out.extend(b"\x00" * pad)
+        off = len(out)
+        out.extend(data)
+        return off
+
+    off_text = append_section(text, 16)
+    off_rela = append_section(rela_text, 8)
+    off_symtab = append_section(symtab, 8)
+    off_strtab = append_section(strtab, 1)
+    off_shstrtab = append_section(shstrtab, 1)
+
+    pad = (-len(out)) % 8
+    if pad:
+        out.extend(b"\x00" * pad)
+    shoff = len(out)
+
+    # Section headers (6 entries): null, .text, .rela.text, .symtab, .strtab, .shstrtab
+    # Elf64_Shdr: <IIQQQQIIQQ
+    shdrs = [
+        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        struct.pack("<IIQQQQIIQQ", sh_text, 1, 6, 0, off_text, len(text), 0, 0, 16, 0),
+        struct.pack("<IIQQQQIIQQ", sh_rela, 4, 0x40, 0, off_rela, len(rela_text), 3, 1, 8, 24),
+        struct.pack("<IIQQQQIIQQ", sh_symtab, 2, 0, 0, off_symtab, len(symtab), 4, 1, 8, 24),
+        struct.pack("<IIQQQQIIQQ", sh_strtab, 3, 0, 0, off_strtab, len(strtab), 0, 0, 1, 0),
+        struct.pack("<IIQQQQIIQQ", sh_shstrtab, 3, 0, 0, off_shstrtab, len(shstrtab), 0, 0, 1, 0),
+    ]
+    for s in shdrs:
+        out.extend(s)
+
+    # Patch ELF64 header: e_ident, ET_REL=1, EM_X86_64=62, EV_CURRENT=1
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        1,        # ET_REL
+        62,       # EM_X86_64
+        1,        # EV_CURRENT
+        0,        # e_entry
+        0,        # e_phoff
+        shoff,    # e_shoff
+        0,        # e_flags
+        64,       # e_ehsize
+        0,        # e_phentsize
+        0,        # e_phnum
+        64,       # e_shentsize
+        len(shdrs),
+        5,        # e_shstrndx (.shstrtab)
+    )
+    out[:64] = ehdr
+    return bytes(out)
+
+
+EXPECTED_INTEL = {
+    "control_basic": [
+        "nop",
+        "ud2",
+        "call rax",
+        "call r11",
+        "jmp rcx",
+        "jmp r15",
+        "push rax",
+        "push rbp",
+        "push r12",
+        "push r15",
+        "pop r15",
+        "pop r12",
+        "pop rbp",
+        "pop rax",
+        "ret",
+    ],
+    "mov_imm_abs": [
+        "mov rax, rbx",
+        "mov r8, r15",
+        "mov r12, rsp",
+        "mov eax, ecx",
+        "mov r8d, r15d",
+        "mov eax, 0x0",
+        "mov edi, 0x12345678",
+        "mov r12d, 0xdeadbeef",
+        "mov rax, 0x2a",
+        "mov r11, -0x1",
+        "mov r15, -0x80000000",
+        "movabs rax, 0x123456789abcdef",
+        "movabs r10, -0x8000000000000000",
+        "movabs r15, 0x1122334455667788",
+        "ret",
+    ],
+    "mem_sib_rbp_r13": [
+        "mov rax, qword ptr [rbx]",
+        "mov r8, qword ptr [r9 + 0x10]",
+        "mov r10, qword ptr [r11 - 0x10]",
+        "mov rax, qword ptr [rbx + 0x1000]",
+        "mov r14, qword ptr [r15 - 0x1000]",
+        "mov rax, qword ptr [rsp]",
+        "mov r8, qword ptr [rsp + 0x18]",
+        "mov r9, qword ptr [rsp - 0x8]",
+        "mov r10, qword ptr [rsp + 0x200]",
+        "mov r11, qword ptr [r12]",
+        "mov r12, qword ptr [r12 + 0x20]",
+        "mov r13, qword ptr [r12 - 0x80]",
+        "mov r14, qword ptr [r12 - 0x81]",
+        "mov rax, qword ptr [rbp]",
+        "mov r8, qword ptr [rbp - 0x8]",
+        "mov r9, qword ptr [rbp + 0x100]",
+        "mov r10, qword ptr [r13]",
+        "mov r11, qword ptr [r13 - 0x80]",
+        "mov r15, qword ptr [r13 + 0x400]",
+        "ret",
+    ],
+    "mem_widths_and_store_imm": [
+        "mov eax, dword ptr [rsp]",
+        "mov r9d, dword ptr [r12 + 0x8]",
+        "movzx edx, word ptr [rbp]",
+        "movzx r10d, word ptr [r13 - 0x4]",
+        "movzx esp, byte ptr [rsp + 0x3]",
+        "movzx r11d, byte ptr [r12 + 0x3e8]",
+        "mov qword ptr [rsp], rax",
+        "mov qword ptr [r12 - 0x18], r14",
+        "mov dword ptr [rbp], ebx",
+        "mov dword ptr [r13 + 0xc8], r12d",
+        "mov word ptr [rsp + 0x10], bp",
+        "mov word ptr [r12], r13w",
+        "mov byte ptr [rax], al",
+        "mov byte ptr [rax + 0x1], spl",
+        "mov byte ptr [rbp], bpl",
+        "mov byte ptr [rsp + 0x8], sil",
+        "mov byte ptr [r12], dil",
+        "mov byte ptr [r13], r14b",
+        "mov qword ptr [rsp], 0x0",
+        "mov qword ptr [r12 - 0x10], -0x1",
+        "mov qword ptr [r13], 0x12345678",
+        "mov dword ptr [rbp + 0x4], 0xdeadbeef",
+        "mov word ptr [r8 + 0x2], 0x1234",
+        "mov byte ptr [r12], -0x1",
+        "ret",
+    ],
+    "lea_forms": [
+        "lea rax, [rsp]",
+        "lea r8, [rsp + 0x40]",
+        "lea r9, [rsp + 0x1000]",
+        "lea r10, [r12]",
+        "lea r11, [r12 - 0x10]",
+        "lea r12, [rbp]",
+        "lea r13, [r13]",
+        "lea r14, [r13 - 0xc8]",
+        "lea rax, [rbx + rcx]",
+        "lea r8, [rsp + 2*r9 + 0x10]",
+        "lea r10, [r12 + 4*r12 - 0x8]",
+        "lea r11, [rbp + 8*r15]",
+        "lea r14, [r13 + 8*r12]",
+        "lea r15, [r13 + 8*r8 + 0x200]",
+        "ret",
+    ],
+    "alu_reg_and_imm": [
+        "add rax, rcx",
+        "add r8, r15",
+        "add eax, ecx",
+        "add r9d, r10d",
+        "sub rdx, rsi",
+        "sub r12, r13",
+        "sub edx, esi",
+        "and rdi, rbx",
+        "and r8d, r11d",
+        "or r10, r11",
+        "or ebx, edi",
+        "xor rax, rax",
+        "xor r15, r15",
+        "xor eax, eax",
+        "cmp rax, rdx",
+        "cmp r8, r9",
+        "cmp r12d, r13d",
+        "test rax, rax",
+        "test r10, r11",
+        "test r14d, r15d",
+        "add rsp, 0x10",
+        "add rsp, 0x1000",
+        "sub rsp, 0x80",
+        "sub rsp, -0x80",
+        "sub r12, 0xc8",
+        "and rax, 0x1",
+        "and r8, 0xffff",
+        "and r9d, 0x80000000",
+        "or rcx, -0x1",
+        "or r10, 0x1000",
+        "xor rdx, 0x3f",
+        "xor r11d, 0x12345678",
+        "cmp rax, 0x0",
+        "cmp r13, -0x81",
+        "cmp edi, 0x7f",
+        "test rax, 0x7",
+        "test r9, -0x80000000",
+        "test r12d, 0xdeadbeef",
+        "ret",
+    ],
+    "mul_div_shift_bits": [
+        "imul rax, rbx",
+        "imul r8, r15",
+        "imul eax, r9d",
+        "imul rax, rbx, 0x3",
+        "imul r10, r11, -0x80",
+        "imul r12, r13, 0x3e8",
+        "imul r8d, r14d, 0x12345678",
+        "neg rax",
+        "neg r10",
+        "neg r11d",
+        "not rcx",
+        "not r12",
+        "not r13d",
+        "cqo",
+        "idiv rbx",
+        "idiv r11",
+        "cdq",
+        "idiv r9d",
+        "div r12",
+        "div r10d",
+        "shl rax, 0x1",
+        "shl r8, 0x3f",
+        "shl r9d, 0x1f",
+        "shr rbx, 0x4",
+        "shr r10, 0xa",
+        "shr r11d, 0x10",
+        "sar rcx, 0x3f",
+        "sar r12, 0x1",
+        "sar r13d, 0x1f",
+        "shl rax, cl",
+        "shl r14, cl",
+        "shr rbx, cl",
+        "shr r15d, cl",
+        "sar rdx, cl",
+        "sar r8, cl",
+        "bsr rax, rbx",
+        "bsr r8, r15",
+        "bsr eax, r12d",
+        "bsf rcx, rdx",
+        "bsf r9, r14",
+        "bsf ebx, r11d",
+        "popcnt rax, rdi",
+        "popcnt r10, r11",
+        "popcnt r8d, r15d",
+        "bswap rax",
+        "bswap r12",
+        "bswap eax",
+        "bswap r15d",
+        "ret",
+    ],
+    "cond_set_cmov_ext": [
+        "seto al",
+        "setno cl",
+        "setb dl",
+        "setae bl",
+        "sete spl",
+        "setne bpl",
+        "setbe sil",
+        "seta dil",
+        "sets r8b",
+        "setns r9b",
+        "setp r10b",
+        "setnp r11b",
+        "setl r12b",
+        "setge r13b",
+        "setle r14b",
+        "setg r15b",
+        "cmove rax, rbx",
+        "cmovne r8, r15",
+        "cmovl eax, r9d",
+        "cmovge r12, r13",
+        "cmova r10, r11",
+        "cmovo rax, rdx",
+        "movzx eax, al",
+        "movzx ecx, spl",
+        "movzx edx, sil",
+        "movzx rax, dil",
+        "movzx r8, r15b",
+        "movzx ebx, bp",
+        "movzx r9, r12w",
+        "movsx eax, spl",
+        "movsx rax, sil",
+        "movsx r10, r14b",
+        "movsx ecx, di",
+        "movsx r11, r13w",
+        "movsxd rax, eax",
+        "movsxd r12, r15d",
+        "ret",
+    ],
+    "sse2_f64": [
+        "movsd xmm0, xmm1",
+        "movsd xmm8, xmm15",
+        "addsd xmm0, xmm2",
+        "addsd xmm9, xmm14",
+        "subsd xmm1, xmm3",
+        "subsd xmm10, xmm15",
+        "mulsd xmm2, xmm4",
+        "mulsd xmm11, xmm8",
+        "divsd xmm3, xmm5",
+        "divsd xmm12, xmm9",
+        "sqrtsd xmm4, xmm6",
+        "sqrtsd xmm13, xmm15",
+        "ucomisd xmm0, xmm1",
+        "ucomisd xmm14, xmm15",
+        "xorpd xmm0, xmm0",
+        "xorpd xmm15, xmm15",
+        "movsd xmm0, qword ptr [rsp]",
+        "movsd xmm15, qword ptr [r12 - 0x10]",
+        "movsd qword ptr [rbp], xmm1",
+        "movsd qword ptr [r13 + 0x100], xmm14",
+        "addsd xmm0, qword ptr [rsp + 0x8]",
+        "subsd xmm15, qword ptr [r12]",
+        "mulsd xmm7, qword ptr [rbp]",
+        "divsd xmm8, qword ptr [r13 - 0x20]",
+        "ucomisd xmm15, qword ptr [rsp + 0x200]",
+        "cvtsi2sd xmm0, rax",
+        "cvtsi2sd xmm15, r12",
+        "cvtsi2sd xmm3, r9d",
+        "cvttsd2si rax, xmm0",
+        "cvttsd2si r13, xmm15",
+        "cvttsd2si r10d, xmm8",
+        "movq xmm0, rax",
+        "movq xmm15, r11",
+        "movq rax, xmm0",
+        "movq r12, xmm15",
+        "ret",
+    ],
+}
+
+
+def parse_objdump(text):
+    """Parse llvm-objdump -dr --x86-asm-syntax=intel output by function symbol,
+    preserving exact hex offsets for both instructions and relocations."""
+    sections = {}
+    current = None
+    for raw_line in text.splitlines():
+        m_sym = re.match(r"^[0-9a-f]+ <([^>]+)>:$", raw_line.strip())
+        if m_sym:
+            current = m_sym.group(1)
+            sections[current] = []
+            continue
+        if current is None:
+            continue
+        m_rel = re.match(r"^\s*([0-9a-f]+):\s+(R_X86_64_\S+)\s+(.+)$", raw_line)
+        if m_rel:
+            r_addr = int(m_rel.group(1), 16)
+            r_type = m_rel.group(2)
+            r_target = " ".join(m_rel.group(3).strip().split())
+            sections[current].append(("reloc", (r_addr, r_type, r_target)))
+        elif "\t" in raw_line:
+            m_addr = re.match(r"^\s*([0-9a-f]+):", raw_line)
+            if not m_addr:
+                continue
+            addr = int(m_addr.group(1), 16)
+            parts = raw_line.split("\t")
+            body = " ".join(parts[1:])
+            if "#" in body:
+                body = body.split("#", 1)[0]
+            insn = " ".join(body.strip().split())
+            if insn:
+                sections[current].append(("insn", (addr, insn)))
+    return sections
+
+
+def parse_branch_target(insn):
+    """Extract the exact numeric target address from an Intel branch/call insn."""
+    m = re.match(r"^(?:j[a-z]+|call)\s+0x([0-9a-f]+)\b", insn)
+    assert m, f"could not parse numeric branch target from {insn!r}"
+    return int(m.group(1), 16)
+
+
+def verify_disassembly(disasm_text):
+    parsed = parse_objdump(disasm_text)
+    total_insns = 0
+
+    # Check every deterministic non-branch group instruction-for-instruction.
+    for group, expected in EXPECTED_INTEL.items():
+        assert group in parsed, f"missing symbol {group} in llvm-objdump output"
+        actual = [val[1] for kind, val in parsed[group] if kind == "insn"]
+        # Strip trailing alignment NOPs added between functions.
+        while len(actual) > len(expected) and actual[-1] == "nop":
+            actual.pop()
+        if actual != expected:
+            for idx, (a, e) in enumerate(zip(actual, expected)):
+                if a != e:
+                    raise AssertionError(
+                        f"{group}[{idx}] mismatch:\n  actual:   {a!r}\n  expected: {e!r}"
+                    )
+            raise AssertionError(
+                f"{group} length mismatch: actual={len(actual)} expected={len(expected)}\n"
+                f"actual={actual}\nexpected={expected}"
+            )
+        total_insns += len(actual)
+
+    # Check branches_and_relocs: exact numeric jump targets + exact relocation offsets/types/symbols/addends.
+    assert "branches_and_relocs" in parsed
+    b_entries = parsed["branches_and_relocs"]
+    b_insns = [val for kind, val in b_entries if kind == "insn"]
+    b_relocs = [val for kind, val in b_entries if kind == "reloc"]
+    while len(b_insns) > 12 and b_insns[-1][1] == "nop":
+        b_insns.pop()
+    assert len(b_insns) == 12, f"unexpected branches_and_relocs count: {len(b_insns)}"
+
+    assert b_insns[0][1] == "cmp rax, 0x0", b_insns[0]
+    assert b_insns[1][1].startswith("je "), b_insns[1]
+    assert b_insns[2][1].startswith("jl "), b_insns[2]
+    assert b_insns[3][1].startswith("ja "), b_insns[3]
+    assert b_insns[4][1] == "lea r10, [rip]", b_insns[4]
+    assert b_insns[5][1] == "mov r11, qword ptr [rip]", b_insns[5]
+    assert b_insns[6][1].startswith("call "), b_insns[6]
+    assert b_insns[7][1].startswith("jmp "), b_insns[7]
+    assert b_insns[8][1] == "sub rax, 0x1", b_insns[8]
+    assert b_insns[9][1].startswith("jne "), b_insns[9]
+    assert b_insns[10][1].startswith("jmp "), b_insns[10]
+    assert b_insns[11][1] == "ret", b_insns[11]
+
+    label0_addr = b_insns[0][0]
+    label1_addr = b_insns[8][0]
+    label2_addr = b_insns[11][0]
+    assert parse_branch_target(b_insns[1][1]) == label2_addr, (b_insns[1], hex(label2_addr))
+    assert parse_branch_target(b_insns[2][1]) == label1_addr, (b_insns[2], hex(label1_addr))
+    assert parse_branch_target(b_insns[3][1]) == label2_addr, (b_insns[3], hex(label2_addr))
+    assert parse_branch_target(b_insns[7][1]) == label2_addr, (b_insns[7], hex(label2_addr))
+    assert parse_branch_target(b_insns[9][1]) == label0_addr, (b_insns[9], hex(label0_addr))
+
+    # Assert exact numeric relocation offsets (inst_addr + disp_off), types, symbols, and addends.
+    expected_relocs = [
+        (b_insns[4][0] + 3, "R_X86_64_PC32", "mlf_nursery_fast-0x4"),
+        (b_insns[5][0] + 3, "R_X86_64_REX_GOTPCRELX", "external_global-0x4"),
+        (b_insns[6][0] + 1, "R_X86_64_PLT32", "external_callee-0x4"),
+        (b_insns[10][0] + 1, "R_X86_64_PLT32", "tail_target-0x4"),
+    ]
+    assert b_relocs == expected_relocs, f"relocs mismatch:\n  actual:   {b_relocs}\n  expected: {expected_relocs}"
+    total_insns += len(b_insns)
+
+    # Ensure zero unknown/invalid decodings anywhere.
+    assert "<unknown>" not in disasm_text and "(bad)" not in disasm_text
+    return total_insns
+
+
+def run(ghc, objdump, work):
+    if not __debug__:
+        raise SystemExit("run with Python assertions enabled")
+    ver = subprocess.run([objdump, "--version"], capture_output=True, text=True, check=True)
+    ver_line = next((l.strip() for l in ver.stdout.splitlines() if l.strip()), objdump)
+    print(f"Using objdump: {objdump} ({ver_line})")
+    build = work / "build"
+    build.mkdir()
+    host = build / "x86_64-encode-oracle"
+    include = [
+        "-i" + str(ROOT / "libraries" / pkg)
+        for pkg in ("mlf-foundation", "mlf-llvm")
+    ]
+    subprocess.run(
+        [
+            ghc,
+            "--make",
+            "-j1",
+            "-O0",
+            "-v0",
+            "-Werror=incomplete-patterns",
+            "-Werror=incomplete-uni-patterns",
+            "-Wno-deprecations",
+            "-Wno-star-is-type",
+            "-i" + str(ROOT / "host/ghc"),
+            "-i" + str(HERE),
+            *include,
+            "-outputdir",
+            build,
+            "-I" + str(ROOT / "runtime"),
+            HERE / "Main.hs",
+            ROOT / "host/ghc/cbits/host.c",
+            ROOT / "runtime/mlf_process_supervisor.c",
+            "-o",
+            host,
+        ],
+        cwd=build,
+        check=True,
+    )
+
+    out_dir = work / "out"
+    out_dir.mkdir()
+    subprocess.run([host], cwd=out_dir, check=True)
+
+    def load_groups(path):
+        loaded = []
+        for line in path.read_text().splitlines():
+            if not line.strip():
+                continue
+            name, hex_bytes, reloc_str = line.split("|")
+            raw_bytes = bytes.fromhex(hex_bytes)
+            fixups = []
+            if reloc_str:
+                for item in reloc_str.split(","):
+                    off_s, kind, sym = item.split(":")
+                    fixups.append((int(off_s), kind, sym))
+            loaded.append((name, raw_bytes, fixups))
+        return loaded
+
+    groups = load_groups(out_dir / "cases.txt")
+    obj_path = out_dir / "x86_64_encode_oracle.o"
+    obj_path.write_bytes(build_elf64_object(groups))
+
+    res = subprocess.run(
+        [objdump, "-dr", "--x86-asm-syntax=intel", str(obj_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    disasm_path = out_dir / "llvm-objdump.txt"
+    disasm_path.write_text(res.stdout)
+
+    total = verify_disassembly(res.stdout)
+
+    pipe_groups = load_groups(out_dir / "pipeline.txt")
+    pipe_obj_path = out_dir / "x86_64_pipeline.o"
+    pipe_obj_path.write_bytes(build_elf64_object(pipe_groups))
+    pipe_res = subprocess.run(
+        [objdump, "-dr", "--x86-asm-syntax=intel", str(pipe_obj_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    pipe_disasm_path = out_dir / "llvm-objdump-pipeline.txt"
+    pipe_disasm_path.write_text(pipe_res.stdout)
+    assert "<unknown>" not in pipe_res.stdout and "(bad)" not in pipe_res.stdout
+    pipe_parsed = parse_objdump(pipe_res.stdout)
+    assert len(pipe_parsed) == len(pipe_groups)
+    # Verify strict x86-64-v2 mnemonic whitelist (no AVX/BMI/BMI2) and Win64
+    # non-volatile XMM6..XMM15 isolation across ALL lowered pipeline functions.
+    win64_nonvol_xmm = re.compile(r"\bxmm(?:[6-9]|1[0-5])\b")
+    pipe_insns = 0
+    for sym, entries in pipe_parsed.items():
+        for kind, val in entries:
+            if kind == "insn":
+                _, insn = val
+                pipe_insns += 1
+                mnem = insn.split()[0]
+                assert mnem in ALLOWED_V2_MNEMONICS, f"non-v2 or unexpected instruction {insn!r} in {sym}"
+                if sym.startswith("win64_"):
+                    assert not win64_nonvol_xmm.search(insn), f"Win64 touched non-volatile XMM in {sym}: {insn!r}"
+
+    # Spot-check independent LFOEq / LFOLt sequences and true tail jump.
+    for prefix in ("sysv_", "win64_"):
+        oeq_insns = [v[1] for k, v in pipe_parsed[prefix + "float_oeq"] if k == "insn"]
+        assert any("ucomisd" in s for s in oeq_insns) and any("setnp" in s for s in oeq_insns) and any("sete" in s for s in oeq_insns), oeq_insns
+        olt_insns = [v[1] for k, v in pipe_parsed[prefix + "float_olt"] if k == "insn"]
+        assert any("ucomisd xmm1, xmm0" in s for s in olt_insns) and any("seta" in s for s in olt_insns), olt_insns
+        tail_true_insns = [v[1] for k, v in pipe_parsed[prefix + "tail_stack_true"] if k == "insn"]
+        assert any(s.startswith("jmp ") for s in tail_true_insns) and not any(s.startswith("call ") for s in tail_true_insns), tail_true_insns
+        tail_fb_insns = [v[1] for k, v in pipe_parsed[prefix + "tail_stack_fallback"] if k == "insn"]
+        assert any(s.startswith("call ") for s in tail_fb_insns), tail_fb_insns
+
+    # Verify real ELF.hs EM_X86_64 object (P2-8 GOT MOV rewrite, zero $x, data relocs, v2-only).
+    real_elf_path = out_dir / "elf_real.o"
+    real_elf_bytes = real_elf_path.read_bytes()
+    verify_real_elf(real_elf_bytes, real_elf_path, objdump, out_dir / "llvm-objdump-elf-real.txt")
+
+    print(
+        f"PASS: verified {len(groups)} oracle groups ({total} instructions + 4 relocations + layout + rejections), "
+        f"{len(pipe_groups)} lowered pipeline functions ({pipe_insns} x86-64-v2 instructions + MachineVerify), "
+        f"and real ELF.hs EM_X86_64 object ({len(real_elf_bytes)} bytes, GOT rewrite + zero $x) "
+        f"against {objdump}"
+    )
+    print(f"Object: {obj_path}")
+    print(f"Disassembly: {disasm_path}")
+    print(f"Pipeline object: {pipe_obj_path}")
+    print(f"Pipeline disassembly: {pipe_disasm_path}")
+    print(f"Real ELF object: {real_elf_path}")
+    print(f"Real ELF disassembly: {out_dir / 'llvm-objdump-elf-real.txt'}")
+
+
+def verify_real_elf(data, path, objdump, disasm_out):
+    assert data[:7] == b"\x7fELF\x02\x01\x01"
+    e_type, e_machine, e_version = struct.unpack_from("<HHI", data, 16)
+    assert (e_type, e_machine, e_version) == (1, 62, 1), (e_type, e_machine, e_version)
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    assert (e_shentsize, e_shnum, e_shstrndx) == (64, 11, 10)
+
+    shdrs = [struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * 64) for i in range(e_shnum)]
+    shstr_off, shstr_size = shdrs[e_shstrndx][4], shdrs[e_shstrndx][5]
+    shstr = data[shstr_off : shstr_off + shstr_size]
+
+    def sh_name(idx):
+        off = shdrs[idx][0]
+        return shstr[off : shstr.index(b"\0", off)].decode()
+
+    names = [sh_name(i) for i in range(e_shnum)]
+    assert names == [
+        "", ".text", ".data.rel.ro", ".data", ".note.GNU-stack",
+        ".rela.text", ".rela.data.rel.ro", ".rela.data",
+        ".symtab", ".strtab", ".shstrtab",
+    ], names
+    # .note.GNU-stack must have flags=0, size=0; .text align=16.
+    assert shdrs[1][8] == 16, shdrs[1]
+    assert shdrs[4][2] == 0 and shdrs[4][5] == 0, shdrs[4]
+
+    sym_off, sym_size, _, sym_info = shdrs[8][4], shdrs[8][5], shdrs[8][6], shdrs[8][7]
+    str_off, str_size = shdrs[9][4], shdrs[9][5]
+    strtab = data[str_off : str_off + str_size]
+    syms = []
+    for i in range(sym_size // 24):
+        st_name, st_info, st_other, st_shndx, st_val, st_sz = struct.unpack_from("<IBBHQQ", data, sym_off + i * 24)
+        sname = strtab[st_name : strtab.index(b"\0", st_name)].decode()
+        syms.append((sname, st_info, st_shndx, st_val))
+    # Zero AAELF64 "$x" mapping symbols on x86_64!
+    assert all(s[0] != "$x" for s in syms), syms
+    assert all(not s[0].startswith("_") for s in syms[1:]), syms
+    # All STB_LOCAL symbols precede STB_GLOBAL, matching sh_info.
+    for idx, (sname, st_info, _, _) in enumerate(syms):
+        if idx == 0:
+            assert sname == "" and st_info == 0
+        elif idx < sym_info:
+            assert (st_info >> 4) == 0, f"expected STB_LOCAL at {idx}: {sname}"
+        else:
+            assert (st_info >> 4) == 1, f"expected STB_GLOBAL at {idx}: {sname}"
+
+    # Verify .data.rel.ro and .data pointer slots are zeroed and RELA carries signed addends.
+    ro_off, ro_size = shdrs[2][4], shdrs[2][5]
+    rw_off, rw_size = shdrs[3][4], shdrs[3][5]
+    assert ro_size == 24 and data[ro_off : ro_off + 24] == b"\x00" * 24
+    assert rw_size == 16 and data[rw_off : rw_off + 8] == b"\x00" * 8
+    assert struct.unpack_from("<Q", data, rw_off + 8)[0] == 0x1122334455667788
+
+    def read_relas(sh_idx):
+        off, size = shdrs[sh_idx][4], shdrs[sh_idx][5]
+        out = []
+        for i in range(size // 24):
+            r_off, r_info, r_add = struct.unpack_from("<QQq", data, off + i * 24)
+            out.append((r_off, r_info & 0xFFFFFFFF, syms[r_info >> 32][0], r_add))
+        return out
+
+    ro_relas = set(read_relas(6))
+    assert ro_relas == {
+        (0, 1, "exported_fn", -16),
+        (8, 1, "local_helper", 8),
+        (16, 1, "ext_data", 0),
+    }, ro_relas
+    rw_relas = set(read_relas(7))
+    assert rw_relas == {(0, 1, "local_ro", 0)}, rw_relas
+
+    # Verify P2-8 opcode rewrite directly in .text bytes:
+    # local_helper at +0:  48 8d 05 00000000 (lea rax, local_ro)
+    #                 +7:  4c 8b 15 00000000 (MOV r10, ext_data@GOTPCREL -- rewritten from 8d -> 8b!)
+    # exported_fn  at +20: 48 8d 3d 00000000 (lea rdi, exported_ro)
+    #                 +27: 4c 8b 25 00000000 (MOV r12, ext_data_hi@GOTPCREL -- rewritten from 8d -> 8b!)
+    text_off = shdrs[1][4]
+    assert data[text_off : text_off + 7] == bytes.fromhex("488d0500000000")
+    assert data[text_off + 7 : text_off + 14] == bytes.fromhex("4c8b1500000000")
+    assert data[text_off + 20 : text_off + 27] == bytes.fromhex("488d3d00000000")
+    assert data[text_off + 27 : text_off + 34] == bytes.fromhex("4c8b2500000000")
+
+    # Disassemble with llvm-objdump -dr and assert exact mnemonics + relocations + v2-only!
+    res = subprocess.run(
+        [objdump, "-dr", "--x86-asm-syntax=intel", str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    disasm_out.write_text(res.stdout)
+    assert "<unknown>" not in res.stdout and "(bad)" not in res.stdout
+    parsed = parse_objdump(res.stdout)
+    assert {"local_helper", "exported_fn", "mlf.parts.pair", "call_priv_dual", "bump_batch"} <= set(parsed)
+
+    lh_insns = [v[1] for k, v in parsed["local_helper"] if k == "insn"]
+    lh_relocs = [(v[1], v[2]) for k, v in parsed["local_helper"] if k == "reloc"]
+    assert lh_insns[0].startswith("lea rax, [rip") and lh_insns[1].startswith("mov r10, qword ptr [rip"), lh_insns
+    assert lh_relocs == [
+        ("R_X86_64_PC32", "local_ro-0x4"),
+        ("R_X86_64_REX_GOTPCRELX", "ext_data-0x4"),
+        ("R_X86_64_PLT32", "exported_fn-0x4"),
+    ], lh_relocs
+
+    ef_insns = [v[1] for k, v in parsed["exported_fn"] if k == "insn"]
+    ef_relocs = [(v[1], v[2]) for k, v in parsed["exported_fn"] if k == "reloc"]
+    assert ef_insns[0].startswith("lea rdi, [rip") and ef_insns[1].startswith("mov r12, qword ptr [rip"), ef_insns
+    assert ef_relocs == [
+        ("R_X86_64_PC32", "exported_ro-0x4"),
+        ("R_X86_64_REX_GOTPCRELX", "ext_data_hi-0x4"),
+        ("R_X86_64_PLT32", "ext_tail-0x4"),
+    ], ef_relocs
+
+    bump_insns = [v[1] for k, v in parsed["bump_batch"] if k == "insn"]
+    bump_relocs = [(v[1], v[2]) for k, v in parsed["bump_batch"] if k == "reloc"]
+    assert any(s.startswith("mov r10, qword ptr [rip") for s in bump_insns), bump_insns
+    assert ("R_X86_64_REX_GOTPCRELX", "mlf_nursery_fast-0x4") in bump_relocs, bump_relocs
+
+    for sym, entries in parsed.items():
+        for kind, val in entries:
+            if kind == "insn":
+                mnem = val[1].split()[0]
+                assert mnem in ALLOWED_V2_MNEMONICS, f"non-v2 or unexpected instruction {val[1]!r} in {sym}"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ghc", default="ghc")
+    parser.add_argument("--objdump", default=DEFAULT_OBJDUMP)
+    parser.add_argument("--output", type=Path, help="preserve output artifacts in this directory")
+    args = parser.parse_args()
+    if args.output:
+        args.output.mkdir(parents=True, exist_ok=True)
+        run(args.ghc, args.objdump, args.output.resolve())
+    else:
+        with tempfile.TemporaryDirectory(prefix="ncg-x86_64-encode-") as tmp:
+            run(args.ghc, args.objdump, Path(tmp))

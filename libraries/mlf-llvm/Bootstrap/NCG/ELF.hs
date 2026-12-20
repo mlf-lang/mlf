@@ -15,10 +15,18 @@ module Bootstrap.NCG.ELF
     addFunction,
     addPositioned,
     addStatic,
+    X86_64Object (..),
+    emptyX86_64Object,
+    addX86_64Function,
+    addX86_64Positioned,
+    addX86_64Static,
     ElfSymbols (..),
+    elfSymbolsFromTable,
     elfSymbols,
     objectBytes,
     writeObject,
+    x86_64ObjectBytes,
+    writeX86_64Object,
     emAArch64,
     emX86_64,
     rAArch64Abs64,
@@ -51,12 +59,13 @@ import Bootstrap.NCG.Arm64.Fixup
 import Bootstrap.NCG.Arm64.Physical
 import Bootstrap.NCG.Binary
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.X86_64.Fixup as X64F
+import Bootstrap.NCG.X86_64.Physical (X64Inst)
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
 
--- ELF64 machine numbers and relocation types. X86_64 constants are kept
--- ready for Phase 2 so ELF64 layout helpers are shared without refactor.
+-- ELF64 machine numbers and relocation types shared by AArch64 and X86_64.
 emAArch64 :: Int
 emAArch64 = 183
 
@@ -137,8 +146,31 @@ addEncoded name visibility encode (Object table code constants globals) =
           Left err -> Left ("AArch64 function " ++ name ++ " " ++ err)
           Right encoded -> Right (Object next encoded constants globals)
 
-addStatic :: Static -> Object -> Either String Object
-addStatic (Static name visibility section alignment payload) (Object table code constants globals) =
+data X86_64Object = X86_64Object !(Map String Symbol) !X64F.Code !Blob !Blob
+
+emptyX86_64Object :: X86_64Object
+emptyX86_64Object = X86_64Object M.empty X64F.emptyCode emptyBlob emptyBlob
+
+addX86_64Function :: String -> Visibility -> [X64Inst] -> X86_64Object -> Either String X86_64Object
+addX86_64Function name visibility instructions =
+  addX86_64Encoded name visibility (\code -> X64F.encodeFunction code instructions)
+
+addX86_64Positioned :: String -> Visibility -> X64F.Positioned -> X86_64Object -> Either String X86_64Object
+addX86_64Positioned name visibility ready =
+  addX86_64Encoded name visibility (\code -> X64F.encodePositioned code ready)
+
+addX86_64Encoded :: String -> Visibility -> (X64F.Code -> Either String X64F.Code) -> X86_64Object -> Either String X86_64Object
+addX86_64Encoded name visibility encode (X86_64Object table code constants globals) =
+  case code of
+    X64F.Code start _ _ -> case define name (Defined visibility 1 start) table of
+      Left err -> Left err
+      Right next ->
+        case encode code of
+          Left err -> Left ("x86_64 function " ++ name ++ " " ++ err)
+          Right encoded -> Right (X86_64Object next encoded constants globals)
+
+placeStatic :: Static -> Map String Symbol -> Blob -> Blob -> Either String (Map String Symbol, Blob, Blob)
+placeStatic (Static name visibility section alignment payload) table constants globals =
   let place index (Blob size boundary chunks refs) =
         let offset = alignTo size alignment
             newBoundary = if boundary < alignment then alignment else boundary
@@ -152,13 +184,25 @@ addStatic (Static name visibility section alignment payload) (Object table code 
                       then Left ("empty static definition " ++ name)
                       else
                         if index == 2
-                          then Right (Object next code blob globals)
-                          else Right (Object next code constants blob)
+                          then Right (next, blob, globals)
+                          else Right (next, constants, blob)
    in if alignment < 1 || alignment > 16 || andInt alignment (alignment - 1) /= 0
         then Left ("invalid static alignment for " ++ name)
         else case section of
           ReadOnly -> place 2 constants
           Writable -> place 3 globals
+
+addStatic :: Static -> Object -> Either String Object
+addStatic item (Object table code constants globals) =
+  case placeStatic item table constants globals of
+    Left err -> Left err
+    Right (next, nextRO, nextRW) -> Right (Object next code nextRO nextRW)
+
+addX86_64Static :: Static -> X86_64Object -> Either String X86_64Object
+addX86_64Static item (X86_64Object table code constants globals) =
+  case placeStatic item table constants globals of
+    Left err -> Left err
+    Right (next, nextRO, nextRW) -> Right (X86_64Object next code nextRO nextRW)
 
 references :: Map String Symbol -> Fixups -> Either String (Map String Symbol)
 references table refs =
@@ -178,6 +222,23 @@ references table refs =
           Just Undefined -> references table rest
     )
 
+x86_64References :: Map String Symbol -> X64F.Fixups -> Either String (Map String Symbol)
+x86_64References table refs =
+  seq
+    table
+    ( case refs of
+        X64F.NoFixups -> Right table
+        X64F.Fixup _ name kind rest -> case M.lookup compareString name table of
+          Nothing ->
+            if validName name
+              then x86_64References (M.insert compareString name Undefined table) rest
+              else Left "invalid relocation target name"
+          Just (Defined _ section _) -> case kind of
+            X64F.RelPC32 -> if section /= 1 then Left ("branch to data " ++ name) else x86_64References table rest
+            _ -> x86_64References table rest
+          Just Undefined -> x86_64References table rest
+    )
+
 data ElfSymbols = ElfSymbols !Int !Int !Int !Int !Int [(String, Symbol)] !(Map String Int)
 
 -- Reserve symbol index 0 for STN_UNDEF. When emitArm64Mapping is True
@@ -186,11 +247,8 @@ data ElfSymbols = ElfSymbols !Int !Int !Int !Int !Int [(String, Symbol)] !(Map S
 -- with or is referenced as a user symbol). Place all STB_LOCAL definitions
 -- before STB_GLOBAL definitions and undefined references so .symtab's
 -- sh_info equals 1 + mappingCount + nlocals. Names have no leading '_'.
-elfSymbols :: Bool -> Map String Symbol -> Fixups -> DataFixups -> DataFixups -> Either String ElfSymbols
-elfSymbols emitArm64Mapping defs code constants globals = do
-  t1 <- references defs code
-  t2 <- dataReferences t1 constants
-  table <- dataReferences t2 globals
+elfSymbolsFromTable :: Bool -> Map String Symbol -> Either String ElfSymbols
+elfSymbolsFromTable emitArm64Mapping table =
   let mappingCount = if emitArm64Mapping then 1 else 0
       mappingStrBytes = if emitArm64Mapping then 3 else 0
       local entry = case L.snd entry of
@@ -215,6 +273,13 @@ elfSymbols emitArm64Mapping defs code constants globals = do
    in if count + mappingCount > 16777215 || strSize > maxOffset
         then Left "ELF64 symbol table too large"
         else Right (ElfSymbols mappingCount nlocals npublic count strSize entries names)
+
+elfSymbols :: Bool -> Map String Symbol -> Fixups -> DataFixups -> DataFixups -> Either String ElfSymbols
+elfSymbols emitArm64Mapping defs code constants globals = do
+  t1 <- references defs code
+  t2 <- dataReferences t1 constants
+  table <- dataReferences t2 globals
+  elfSymbolsFromTable emitArm64Mapping table
 
 assignNumbers :: Int -> Int -> Int -> [(String, Int)] -> [(String, Symbol)] -> [(String, Int)]
 assignNumbers local public imported acc entries =
@@ -343,9 +408,18 @@ relocationCount count refs =
           _ -> relocationCount (count + 1) rest
     )
 
-putAArch64Relocs :: ByteArray -> Map String Int -> Int -> Int -> Fixups -> IO ()
+x86_64RelocationCount :: Int -> X64F.Fixups -> Int
+x86_64RelocationCount count refs =
+  seq
+    count
+    ( case refs of
+        X64F.NoFixups -> count
+        X64F.Fixup _ _ _ rest -> x86_64RelocationCount (count + 1) rest
+    )
+
+putAArch64Relocs :: ByteArray -> Map String Int -> Int -> Int -> Fixups -> IO (Either String ())
 putAArch64Relocs out names definedEnd p refs = case refs of
-  NoFixups -> ioReturn ()
+  NoFixups -> ioReturn (Right ())
   Fixup offset name kind rest -> do
     let symIdx = M.get compareString name names
         isLocalDef = symIdx < definedEnd
@@ -370,68 +444,186 @@ putAArch64Relocs out names definedEnd p refs = case refs of
         putElfRela out p offset rAArch64Abs64 symIdx 0
         putAArch64Relocs out names definedEnd (p + 24) rest
 
+-- Emit x86_64 .rela.text entries. For RipRel32 (XLeaSym):
+--   * local definitions keep LEA (0x8d) with R_X86_64_PC32 (addend -4);
+--   * external references verify the exact 7-byte REX.W LEA [rip+0] encoding
+--     (bounds 3 <= offset <= codeSize - 4, REX in {0x48, 0x4c}, opcode 0x8d,
+--     ModRM (b & 0xc7) == 5, and 4-byte zero displacement) before rewriting
+--     opcode 0x8d -> 0x8b (MOV) and emitting R_X86_64_REX_GOTPCRELX (addend -4).
+putX86_64Relocs :: Int -> ByteArray -> Map String Int -> Int -> Int -> X64F.Fixups -> IO (Either String ())
+putX86_64Relocs codeSize out names definedEnd p refs = case refs of
+  X64F.NoFixups -> ioReturn (Right ())
+  X64F.Fixup offset name kind rest -> do
+    let symIdx = M.get compareString name names
+        isLocalDef = symIdx < definedEnd
+        bounds4 = offset >= 0 && offset <= codeSize - 4
+        bounds8 = offset >= 0 && offset <= codeSize - 8
+    case kind of
+      X64F.RelPC32 ->
+        if L.not bounds4
+          then ioReturn (Left ("x86_64 RelPC32 offset out of bounds for " ++ name))
+          else do
+            putElfRela out p offset rX86_64Plt32 symIdx (0 - 4)
+            putX86_64Relocs codeSize out names definedEnd (p + 24) rest
+      X64F.RipRel32 ->
+        if isLocalDef
+          then
+            if L.not bounds4
+              then ioReturn (Left ("x86_64 RipRel32 offset out of bounds for " ++ name))
+              else do
+                putElfRela out p offset rX86_64Pc32 symIdx (0 - 4)
+                putX86_64Relocs codeSize out names definedEnd (p + 24) rest
+          else
+            if offset < 3 || offset > codeSize - 4
+              then ioReturn (Left ("invalid x86_64 GOT rewrite offset for " ++ name))
+              else do
+                let basePos = elfHeaderSize + offset
+                rex <- readByteArray out (basePos - 3)
+                opcode <- readByteArray out (basePos - 2)
+                modrm <- readByteArray out (basePos - 1)
+                d0 <- readByteArray out basePos
+                d1 <- readByteArray out (basePos + 1)
+                d2 <- readByteArray out (basePos + 2)
+                d3 <- readByteArray out (basePos + 3)
+                if (rex /= 0x48 && rex /= 0x4c) || opcode /= 0x8d || andInt modrm 0xc7 /= 5 || d0 /= 0 || d1 /= 0 || d2 /= 0 || d3 /= 0
+                  then ioReturn (Left ("expected REX.W LEA [rip+0] before external x86_64 GOT rewrite for " ++ name))
+                  else do
+                    writeByteArray out (basePos - 2) 0x8b
+                    putElfRela out p offset rX86_64RexGotPcRelX symIdx (0 - 4)
+                    putX86_64Relocs codeSize out names definedEnd (p + 24) rest
+      X64F.GotRel32 ->
+        if L.not bounds4
+          then ioReturn (Left ("x86_64 GotRel32 offset out of bounds for " ++ name))
+          else do
+            putElfRela out p offset rX86_64RexGotPcRelX symIdx (0 - 4)
+            putX86_64Relocs codeSize out names definedEnd (p + 24) rest
+      X64F.Absolute64 ->
+        if L.not bounds8
+          then ioReturn (Left ("x86_64 Absolute64 offset out of bounds for " ++ name))
+          else do
+            putElfRela out p offset rX86_64_64 symIdx 0
+            putX86_64Relocs codeSize out names definedEnd (p + 24) rest
+
+emitElf64Object ::
+  Int ->
+  Bool ->
+  Int ->
+  Int ->
+  Int ->
+  Int ->
+  ElfSymbols ->
+  Blob ->
+  Blob ->
+  (ByteArray -> Int -> IO ()) ->
+  (ByteArray -> Map String Int -> Int -> Int -> IO (Either String ())) ->
+  IO (Either String ByteArray)
+emitElf64Object machine emitArm64Mapping textAlign dataRelocType codeSize textCount (ElfSymbols mappingCount nlocals npublic count strSize entries names) (Blob roSize roAlign ro fieldsRO) (Blob rwSize rwAlign rw fieldsRW) putTextCode putTextRelocs =
+  let textOff = elfHeaderSize
+      roOff = alignTo (textOff + codeSize) roAlign
+      rwOff = alignTo (roOff + roSize) rwAlign
+      noteOff = rwOff + rwSize
+      roCount = dataRelocationCount 0 fieldsRO
+      rwCount = dataRelocationCount 0 fieldsRW
+      textRelaOff = alignTo noteOff 8
+      textRelaSize = textCount * 24
+      roRelaOff = textRelaOff + textRelaSize
+      roRelaSize = roCount * 24
+      rwRelaOff = roRelaOff + roRelaSize
+      rwRelaSize = rwCount * 24
+      symOff = rwRelaOff + rwRelaSize
+      symCount = 1 + mappingCount + count
+      symSize = symCount * 24
+      strOff = symOff + symSize
+      shstrOff = strOff + strSize
+      shOff = alignTo (shstrOff + shstrtabSize) 8
+      total = shOff + sectionCount * sectionHeaderSize
+   in if total > maxOffset
+        then ioReturn (Left "ELF64 object exceeds 2 GiB")
+        else do
+          out <- newByteArray total 0
+          putElf64Header out machine shOff
+          putTextCode out textOff
+          putFieldsWith False out roOff ro
+          putFieldsWith False out rwOff rw
+          relocResult <- putTextRelocs out names (1 + mappingCount + nlocals + npublic) textRelaOff
+          case relocResult of
+            Left err -> ioReturn (Left err)
+            Right () -> do
+              putElfDataRelocs out names dataRelocType roRelaOff fieldsRO
+              putElfDataRelocs out names dataRelocType rwRelaOff fieldsRW
+              -- sym[0] stays all-zero STN_UNDEF; optional "$x" occupies sym[1].
+              if emitArm64Mapping
+                then do
+                  putArm64MappingSymbol out (symOff + 24) strOff
+                  putElfSymbols out (symOff + 48) strOff 4 entries
+                else putElfSymbols out (symOff + 24) strOff 1 entries
+              putShstrtab out shstrOff
+              -- Section headers 0..10 (index 0 stays all-zero SHT_NULL).
+              putSectionHeader out (shOff + 64) 1 1 6 textOff codeSize 0 0 textAlign 0
+              putSectionHeader out (shOff + 128) 7 1 3 roOff roSize 0 0 roAlign 0
+              putSectionHeader out (shOff + 192) 20 1 3 rwOff rwSize 0 0 rwAlign 0
+              putSectionHeader out (shOff + 256) 26 1 0 noteOff 0 0 0 1 0
+              putSectionHeader out (shOff + 320) 42 4 0x40 textRelaOff textRelaSize 8 1 8 24
+              putSectionHeader out (shOff + 384) 53 4 0x40 roRelaOff roRelaSize 8 2 8 24
+              putSectionHeader out (shOff + 448) 71 4 0x40 rwRelaOff rwRelaSize 8 3 8 24
+              putSectionHeader out (shOff + 512) 82 2 0 symOff symSize 9 (1 + mappingCount + nlocals) 8 24
+              putSectionHeader out (shOff + 576) 90 3 0 strOff strSize 0 0 1 0
+              putSectionHeader out (shOff + 640) 98 3 0 shstrOff shstrtabSize 0 0 1 0
+              ioReturn (Right out)
+
 objectBytes :: Object -> IO (Either String ByteArray)
-objectBytes (Object defs (Code codeSize words branches) (Blob roSize roAlign ro fieldsRO) (Blob rwSize rwAlign rw fieldsRW)) =
+objectBytes (Object defs (Code codeSize words branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW)) =
   let emitArm64Mapping = codeSize > 0
    in case elfSymbols emitArm64Mapping defs branches fieldsRO fieldsRW of
         Left err -> ioReturn (Left err)
-        Right (ElfSymbols mappingCount nlocals npublic count strSize entries names) ->
-          let textOff = elfHeaderSize
-              roOff = alignTo (textOff + codeSize) roAlign
-              rwOff = alignTo (roOff + roSize) rwAlign
-              noteOff = rwOff + rwSize
-              textCount = relocationCount 0 branches
-              roCount = dataRelocationCount 0 fieldsRO
-              rwCount = dataRelocationCount 0 fieldsRW
-              textRelaOff = alignTo noteOff 8
-              textRelaSize = textCount * 24
-              roRelaOff = textRelaOff + textRelaSize
-              roRelaSize = roCount * 24
-              rwRelaOff = roRelaOff + roRelaSize
-              rwRelaSize = rwCount * 24
-              symOff = rwRelaOff + rwRelaSize
-              symCount = 1 + mappingCount + count
-              symSize = symCount * 24
-              strOff = symOff + symSize
-              shstrOff = strOff + strSize
-              shOff = alignTo (shstrOff + shstrtabSize) 8
-              total = shOff + sectionCount * sectionHeaderSize
-           in if total > maxOffset
-                then ioReturn (Left "ELF64 object exceeds 2 GiB")
-                else do
-                  out <- newByteArray total 0
-                  putElf64Header out emAArch64 shOff
-                  putCode out (textOff + codeSize) words
-                  putFieldsWith False out roOff ro
-                  putFieldsWith False out rwOff rw
-                  putAArch64Relocs out names (1 + mappingCount + nlocals + npublic) textRelaOff branches
-                  putElfDataRelocs out names rAArch64Abs64 roRelaOff fieldsRO
-                  putElfDataRelocs out names rAArch64Abs64 rwRelaOff fieldsRW
-                  -- sym[0] stays all-zero STN_UNDEF; optional "$x" occupies sym[1].
-                  if emitArm64Mapping
-                    then do
-                      putArm64MappingSymbol out (symOff + 24) strOff
-                      putElfSymbols out (symOff + 48) strOff 4 entries
-                    else putElfSymbols out (symOff + 24) strOff 1 entries
-                  putShstrtab out shstrOff
-                  -- Section headers 0..10 (index 0 stays all-zero SHT_NULL).
-                  putSectionHeader out (shOff + 64) 1 1 6 textOff codeSize 0 0 4 0
-                  putSectionHeader out (shOff + 128) 7 1 3 roOff roSize 0 0 roAlign 0
-                  putSectionHeader out (shOff + 192) 20 1 3 rwOff rwSize 0 0 rwAlign 0
-                  putSectionHeader out (shOff + 256) 26 1 0 noteOff 0 0 0 1 0
-                  putSectionHeader out (shOff + 320) 42 4 0x40 textRelaOff textRelaSize 8 1 8 24
-                  putSectionHeader out (shOff + 384) 53 4 0x40 roRelaOff roRelaSize 8 2 8 24
-                  putSectionHeader out (shOff + 448) 71 4 0x40 rwRelaOff rwRelaSize 8 3 8 24
-                  putSectionHeader out (shOff + 512) 82 2 0 symOff symSize 9 (1 + mappingCount + nlocals) 8 24
-                  putSectionHeader out (shOff + 576) 90 3 0 strOff strSize 0 0 1 0
-                  putSectionHeader out (shOff + 640) 98 3 0 shstrOff shstrtabSize 0 0 1 0
-                  ioReturn (Right out)
+        Right syms ->
+          emitElf64Object
+            emAArch64
+            emitArm64Mapping
+            4
+            rAArch64Abs64
+            codeSize
+            (relocationCount 0 branches)
+            syms
+            ro
+            rw
+            (\out textOff -> putCode out (textOff + codeSize) words)
+            (\out names definedEnd textRelaOff -> putAArch64Relocs out names definedEnd textRelaOff branches)
 
-writeObject :: String -> Object -> IO (Either String ())
-writeObject path object = do
-  result <- objectBytes object
+x86_64ObjectBytes :: X86_64Object -> IO (Either String ByteArray)
+x86_64ObjectBytes (X86_64Object defs code@(X64F.Code codeSize _ branches) ro@(Blob _ _ _ fieldsRO) rw@(Blob _ _ _ fieldsRW)) =
+  let resolved = do
+        t1 <- x86_64References defs branches
+        t2 <- dataReferences t1 fieldsRO
+        table <- dataReferences t2 fieldsRW
+        elfSymbolsFromTable False table
+   in case resolved of
+        Left err -> ioReturn (Left err)
+        Right syms ->
+          emitElf64Object
+            emX86_64
+            False
+            16
+            rX86_64_64
+            codeSize
+            (x86_64RelocationCount 0 branches)
+            syms
+            ro
+            rw
+            (\out textOff -> X64F.writeCodeToByteArray out textOff code)
+            (\out names definedEnd textRelaOff -> putX86_64Relocs codeSize out names definedEnd textRelaOff branches)
+
+writeBytes :: String -> IO (Either String ByteArray) -> IO (Either String ())
+writeBytes path producer = do
+  result <- producer
   case result of
     Left err -> ioReturn (Left err)
     Right bytes -> do
       error <- writeByteFileOrError path bytes
       ioReturn (if eqString error "" then Right () else Left error)
+
+writeObject :: String -> Object -> IO (Either String ())
+writeObject path object = writeBytes path (objectBytes object)
+
+writeX86_64Object :: String -> X86_64Object -> IO (Either String ())
+writeX86_64Object path object = writeBytes path (x86_64ObjectBytes object)

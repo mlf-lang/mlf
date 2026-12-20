@@ -561,6 +561,7 @@ checkObjectFor :: Target.Target -> ByteArray -> IO (Either String ())
 checkObjectFor target bytes = case target of
   Target.TargetDarwinArm64 -> checkMachOArm64 bytes
   Target.TargetLinuxArm64 -> checkELF64 183 "Linux arm64" bytes
+  Target.TargetLinuxX86_64 -> checkELF64 62 "Linux x86_64" bytes
 
 checkObject :: ByteArray -> IO (Either String ())
 checkObject = checkObjectFor Target.defaultTarget

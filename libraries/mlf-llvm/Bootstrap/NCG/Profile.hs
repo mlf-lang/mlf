@@ -82,10 +82,14 @@ data Tally = Tally !Int !Int !Int !Int !Int !Int !Int
 empty :: Tally
 empty = Tally 0 0 0 0 0 0 0
 
-record :: Tally -> LowFunction -> Measured -> Tally
-record (Tally fs bs ops ins stores loads peak) (LowFunction _ _ _ _ body) (Measured code writes reads frame) =
+recordCounts :: Tally -> LowFunction -> Int -> Int -> Int -> Int -> Tally
+recordCounts (Tally fs bs ops ins stores loads peak) (LowFunction _ _ _ _ body) instCount writes reads frame =
   let count n (LowBlock _ _ xs _) = n + L.length xs
-   in Tally (fs + 1) (bs + L.length body) (L.foldlStrict count ops body) (ins + L.length code) (stores + writes) (loads + reads) (if frame > peak then frame else peak)
+   in Tally (fs + 1) (bs + L.length body) (L.foldlStrict count ops body) (ins + instCount) (stores + writes) (loads + reads) (if frame > peak then frame else peak)
+
+record :: Tally -> LowFunction -> Measured -> Tally
+record tally fn (Measured code writes reads frame) =
+  recordCounts tally fn (L.length code) writes reads frame
 
 report :: Maybe Host.PhaseProfile -> Tally -> Int -> Int -> IO ()
 report profile (Tally fs bs ops ins stores loads peak) statics size = case profile of

@@ -118,6 +118,8 @@ static void extended(void) {
 // bitmap guards must both fail without changing a byte of the heap.
 extern uint64_t *sharedBump(uint64_t *);
 extern uint64_t pressureBump(uint64_t);
+extern int64_t rcxAcrossBump(int64_t, int64_t, int64_t, int64_t);
+extern int64_t nanOrdered(double, double);
 struct Nursery {
     uint64_t *cursor, *limit, *base, *bits;
 } mlf_nursery_fast;
@@ -143,6 +145,16 @@ static void bump_checks(void) {
     mlf_nursery_fast.cursor = space + 510;
     assert(sharedBump(space) == space + 510);
     assert(mlf_nursery_fast.cursor == space + 512 && space[511] == 1);
+    assert(rcxAcrossBump(10, 3, 2, 77) == 87);
+    mlf_nursery_fast.cursor = space + 510;
+    assert(rcxAcrossBump(10, 3, 2, 77) == 99);
+    assert(mlf_nursery_fast.cursor == space + 512 && space[510] == 268 && space[511] == 77);
+    assert(nanOrdered(NAN, NAN) == 0);
+    assert(nanOrdered(NAN, 1.0) == 0);
+    assert(nanOrdered(1.0, NAN) == 0);
+    assert(nanOrdered(-0.0, 0.0) == 1);
+    assert(nanOrdered(1.0, 2.0) == 2);
+    assert(nanOrdered(2.0, 1.0) == 0);
     mlf_nursery_fast = (struct Nursery){0};
 }
 

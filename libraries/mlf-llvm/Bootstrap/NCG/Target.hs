@@ -25,13 +25,13 @@ data ObjFormat = FormatMachO | FormatELF | FormatCOFF
 
 data CallingConv = ABIDarwinArm64 | ABILinuxArm64 | ABISysV64 | ABIWin64
 
-data Target = TargetDarwinArm64 | TargetLinuxArm64
+data Target = TargetDarwinArm64 | TargetLinuxArm64 | TargetLinuxX86_64
 
 defaultTarget :: Target
 defaultTarget = TargetDarwinArm64
 
 supportedTargets :: [Target]
-supportedTargets = [TargetDarwinArm64, TargetLinuxArm64]
+supportedTargets = [TargetDarwinArm64, TargetLinuxArm64, TargetLinuxX86_64]
 
 objectBackend :: String
 objectBackend = "mlf-ncg"
@@ -64,31 +64,37 @@ eqTarget :: Target -> Target -> Bool
 eqTarget a b = case a of
   TargetDarwinArm64 -> case b of TargetDarwinArm64 -> True; _ -> False
   TargetLinuxArm64 -> case b of TargetLinuxArm64 -> True; _ -> False
+  TargetLinuxX86_64 -> case b of TargetLinuxX86_64 -> True; _ -> False
 
 targetArch :: Target -> Arch
 targetArch target = case target of
   TargetDarwinArm64 -> ArchArm64
   TargetLinuxArm64 -> ArchArm64
+  TargetLinuxX86_64 -> ArchX86_64
 
 targetOS :: Target -> TargetOS
 targetOS target = case target of
   TargetDarwinArm64 -> OSDarwin
   TargetLinuxArm64 -> OSLinux
+  TargetLinuxX86_64 -> OSLinux
 
 targetFormat :: Target -> ObjFormat
 targetFormat target = case target of
   TargetDarwinArm64 -> FormatMachO
   TargetLinuxArm64 -> FormatELF
+  TargetLinuxX86_64 -> FormatELF
 
 targetABI :: Target -> CallingConv
 targetABI target = case target of
   TargetDarwinArm64 -> ABIDarwinArm64
   TargetLinuxArm64 -> ABILinuxArm64
+  TargetLinuxX86_64 -> ABISysV64
 
 targetCapability :: Target -> String
 targetCapability target = case target of
   TargetDarwinArm64 -> "mlf-ncg-darwin-arm64-v1"
   TargetLinuxArm64 -> "mlf-ncg-linux-arm64-v1"
+  TargetLinuxX86_64 -> "mlf-ncg-linux-x86_64-v1"
 
 targetCodegen :: Target -> String
 targetCodegen = targetCapability
@@ -97,21 +103,25 @@ targetName :: Target -> String
 targetName target = case target of
   TargetDarwinArm64 -> "darwin-arm64"
   TargetLinuxArm64 -> "linux-arm64"
+  TargetLinuxX86_64 -> "linux-x86_64"
 
 targetCPU :: Target -> String
 targetCPU target = case target of
   TargetDarwinArm64 -> "arm64-generic"
   TargetLinuxArm64 -> "arm64-generic"
+  TargetLinuxX86_64 -> "x86-64-v2"
 
 targetLayout :: Target -> String
 targetLayout target = case target of
   TargetDarwinArm64 -> "mach-o-64-le-mh-object-v1"
   TargetLinuxArm64 -> "elf-64-le-et-rel-v1"
+  TargetLinuxX86_64 -> "elf-64-le-et-rel-v1"
 
 targetTriple :: Target -> String
 targetTriple target = case target of
   TargetDarwinArm64 -> "arm64-apple-macos"
   TargetLinuxArm64 -> "aarch64-unknown-linux-gnu"
+  TargetLinuxX86_64 -> "x86_64-unknown-linux-gnu"
 
 targetKeyFields :: Target -> String -> [String]
 targetKeyFields target runtimeAbi =
@@ -121,16 +131,19 @@ targetDescription :: Target -> String
 targetDescription target = case target of
   TargetDarwinArm64 -> "Darwin arm64"
   TargetLinuxArm64 -> "Linux arm64"
+  TargetLinuxX86_64 -> "Linux x86_64"
 
 targetSymbolPrefix :: Target -> String
 targetSymbolPrefix target = case target of
   TargetDarwinArm64 -> "_"
   TargetLinuxArm64 -> ""
+  TargetLinuxX86_64 -> ""
 
 targetDataLayoutPrefix :: Target -> String
 targetDataLayoutPrefix target = case target of
   TargetDarwinArm64 -> "e-"
   TargetLinuxArm64 -> "e-"
+  TargetLinuxX86_64 -> "e-"
 
 capabilitiesText :: String
 capabilitiesText = L.intercalate " " (L.map targetCapability supportedTargets)
@@ -158,13 +171,14 @@ validVersionSuffix suffix =
 hasPrefixWithVersion :: String -> String -> Bool
 hasPrefixWithVersion prefix text =
   let n = stringLength prefix
-   in stringLength text >= n
+   in stringLength text
+        >= n
         && eqString (stringSlice text 0 n) prefix
         && validVersionSuffix (stringSlice text n (stringLength text - n))
 
 -- Darwin aliases: "darwin" (clang -dumpmachine), "macosx" (Clang LLVM IR),
 -- and "macos" (canonical alias), with optional dotted numeric OS version.
--- Linux ARM64 accepts exact gnu/musl triples without arbitrary suffixes.
+-- Linux ARM64 and x86_64 accept exact gnu/musl triples without arbitrary suffixes.
 parseTriple :: String -> Maybe Target
 parseTriple triple =
   if hasPrefixWithVersion "arm64-apple-darwin" triple
@@ -184,7 +198,21 @@ parseTriple triple =
         || eqString triple "arm64-unknown-linux-musl"
         || eqString triple "arm64-linux-musl"
         then Just TargetLinuxArm64
-        else Nothing
+        else
+          if eqString triple "x86_64-unknown-linux-gnu"
+            || eqString triple "x86_64-pc-linux-gnu"
+            || eqString triple "x86_64-linux-gnu"
+            || eqString triple "x86_64-unknown-linux-musl"
+            || eqString triple "x86_64-pc-linux-musl"
+            || eqString triple "x86_64-linux-musl"
+            || eqString triple "amd64-unknown-linux-gnu"
+            || eqString triple "amd64-pc-linux-gnu"
+            || eqString triple "amd64-linux-gnu"
+            || eqString triple "amd64-unknown-linux-musl"
+            || eqString triple "amd64-pc-linux-musl"
+            || eqString triple "amd64-linux-musl"
+            then Just TargetLinuxX86_64
+            else Nothing
 
 matchesTargetTriple :: Target -> String -> Bool
 matchesTargetTriple expected triple = case parseTriple triple of
@@ -198,13 +226,16 @@ hostTarget system machine =
     else
       if eqString system "Linux" && (eqString machine "aarch64" || eqString machine "arm64")
         then Just TargetLinuxArm64
-        else Nothing
+        else
+          if eqString system "Linux" && (eqString machine "x86_64" || eqString machine "amd64")
+            then Just TargetLinuxX86_64
+            else Nothing
 
 unsupportedHostMessage :: String
-unsupportedHostMessage = "mlf-ncg requires Darwin arm64 or Linux arm64"
+unsupportedHostMessage = "mlf-ncg requires Darwin arm64, Linux arm64 or Linux x86_64"
 
 unsupportedTripleMessage :: String -> String
-unsupportedTripleMessage triple = "mlf-ncg requires Darwin arm64 or Linux arm64, requested " ++ triple
+unsupportedTripleMessage triple = "mlf-ncg requires Darwin arm64, Linux arm64 or Linux x86_64, requested " ++ triple
 
 unsupportedTripleForMessage :: Target -> String -> String
 unsupportedTripleForMessage expected triple =

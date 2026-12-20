@@ -424,6 +424,71 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.NCG.X86_64.Physical",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/Physical.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.X86_64.Encode",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/Encode.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.X86_64.Fixup",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/Fixup.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.X86_64.Layout",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/Layout.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.X86_64.Machine",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/Machine.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.X86_64.Alloc",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/Alloc.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.X86_64.Frame",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/Frame.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.X86_64.MachineVerify",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/MachineVerify.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.X86_64.AllocDense",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/AllocDense.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.X86_64.Select",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/Select.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.X86_64.LowerMoves",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/LowerMoves.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.X86_64.Lower",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/Lower.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.X86_64.Profile",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/X86_64/Profile.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.Native.Case",
       "path": "libraries/mlf-llvm/Bootstrap/Native/Case.hs",
       "role": "implementation"

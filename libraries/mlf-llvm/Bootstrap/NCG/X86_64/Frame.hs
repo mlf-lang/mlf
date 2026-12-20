@@ -1,0 +1,270 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+module Bootstrap.NCG.X86_64.Frame where
+
+import qualified Bootstrap.IntMap as IM
+import Bootstrap.NCG.X86_64.Alloc
+import Bootstrap.NCG.X86_64.Machine
+import Bootstrap.NCG.X86_64.Physical
+import Bootstrap.Native.LowIR
+import qualified Bootstrap.Std as L
+import Bootstrap.Types
+import MLF.Primitive
+
+-- Stack offsets are relative to outgoing RSP (for sends) or to the
+-- caller's outgoing area above the 8-byte return address (for receives:
+-- actual body RSP offset is frameSize frame + 8 + off).
+data Place = Register X64Reg | Stack Int
+
+data Arguments = Arguments [Place] !Int
+
+alignUp :: Int -> Int -> Int
+alignUp n a = ((n + a - 1) / a) * a
+
+-- Both SysV64 and Win64 assign 8-byte stack slots for excess scalar
+-- arguments. SysV64 fills 6 GP + 8 FP registers independently and
+-- starts stack args at offset 0. Win64 fills 4 positional slots (each
+-- slot consumes both banks) and reserves 32-byte shadow space at 0..31.
+-- Strict accumulators keep stack depth O(1) for long argument lists.
+abi :: CallingConv -> Int -> Int -> Int -> [Place] -> [LowType] -> Arguments
+abi cc gp fp off rev types =
+  seq
+    gp
+    ( seq
+        fp
+        ( seq
+            off
+            ( case types of
+                [] -> Arguments (L.reverse rev) off
+                ty : rest ->
+                  let nextOff = off + 8
+                      stackedRev = Stack off : rev
+                      stacked = seq nextOff (seq stackedRev (abi cc gp fp nextOff stackedRev rest))
+                   in case cc of
+                        ABISysV64 ->
+                          if isDouble ty
+                            then
+                              if fp < 8
+                                then
+                                  let nextRev = Register (XMM fp) : rev
+                                   in seq nextRev (abi cc gp (fp + 1) off nextRev rest)
+                                else stacked
+                            else
+                              let r = argGPReg ABISysV64 gp
+                               in if r >= 0
+                                    then
+                                      let nextRev = Register (R r) : rev
+                                       in seq nextRev (abi cc (gp + 1) fp off nextRev rest)
+                                    else stacked
+                        ABIWin64 ->
+                          if gp < 4
+                            then
+                              let reg = if isDouble ty then XMM gp else R (argGPReg ABIWin64 gp)
+                                  nextRev = Register reg : rev
+                               in seq nextRev (abi cc (gp + 1) (fp + 1) off nextRev rest)
+                            else stacked
+            )
+        )
+    )
+
+arguments :: CallingConv -> [LowType] -> Arguments
+arguments cc types = case cc of
+  ABISysV64 -> abi ABISysV64 0 0 0 [] types
+  ABIWin64 -> abi ABIWin64 0 0 32 [] types
+
+argumentBytes :: CallingConv -> [(LowType, Operand)] -> Int
+argumentBytes cc args = case cc of
+  ABISysV64 ->
+    if L.length args <= 6
+      then 0
+      else case arguments ABISysV64 (L.map L.fst args) of
+        Arguments _ n -> n
+  ABIWin64 ->
+    case arguments ABIWin64 (L.map L.fst args) of
+      Arguments _ n -> n
+
+-- CallingConv, saved GP registers (excluding RBP), locals (sub rsp, S),
+-- first spill offset, stack-object offsets, incoming argument capacity,
+-- and whether RBP is pushed as frame pointer.
+data Frame = Frame CallingConv [X64Reg] !Int !Int !(IntMap Int) !Int !Bool
+
+pushCount :: Frame -> Int
+pushCount (Frame _ regs _ _ _ _ hasFP) =
+  (if hasFP then 1 else 0) + L.length regs
+
+savedBytes :: Frame -> Int
+savedBytes frame = 8 * pushCount frame
+
+-- Total bytes subtracted from RSP_entry by prologue: 8*k + S.
+-- When non-leaf or using any stack frame, (8 + frameSize) === 0 (mod 16)
+-- because `call` pushed an 8-byte return address on entry.
+frameSize :: Frame -> Int
+frameSize frame = case frame of
+  Frame _ _ locals _ _ _ _ -> locals + savedBytes frame
+
+spillOffset :: Frame -> Int -> Int
+spillOffset (Frame _ _ _ base _ _ _) index = base + index * 8
+
+frameOffset :: Frame -> Int -> Maybe Int
+frameOffset (Frame _ _ _ _ indexes _ _) v = IM.lookup v indexes
+
+canTail :: Frame -> [(LowType, Operand)] -> Bool
+canTail (Frame cc _ _ _ indexes incoming _) args =
+  IM.null indexes && argumentBytes cc args <= incoming
+
+data Need = Need !Int !Int !(IntMap Int) !Bool
+
+plan :: CallingConv -> Int -> Need -> MachineInst -> Either String Need
+plan cc incoming state inst = case state of
+  Need out size offsets calls -> case inst of
+    FrameIndex r bytes align -> case virtualId r of
+      Nothing -> Left "physical register used as a frame index"
+      Just v ->
+        if align < 1 || align > 16 || andInt align (align - 1) /= 0 || bytes < 0 || bytes > 67108864
+          then Left "invalid stack allocation size or alignment"
+          else
+            let offset = alignUp size align
+                next = offset + L.max bytes 1
+             in if next > 67108864
+                  then Left "stack allocation exceeds 64 MiB"
+                  else Right (Need out next (IM.insert v offset offsets) calls)
+    Call _ _ args -> Right (Need (L.max out (argumentBytes cc args)) size offsets True)
+    Tail _ args ->
+      let n = argumentBytes cc args
+       in if n > incoming then Right (Need (L.max out n) size offsets True) else Right state
+    _ -> Right state
+
+hasStack :: MachineBlock -> Bool
+hasStack (MachineBlock _ body _) =
+  L.any
+    ( \inst -> case inst of
+        FrameIndex _ _ _ -> True
+        _ -> False
+    )
+    body
+
+saveRegisters :: Int -> [X64Reg]
+saveRegisters mask =
+  if mask == 0
+    then []
+    else R (countTrailingZerosInt mask) : saveRegisters (andInt mask (mask - 1))
+
+data Calls = Leaf | Single !Int | Several | General
+
+callsIn :: CallingConv -> MachineFunction -> Calls
+callsIn cc (MachineFunction _ _ _ _ blocks) =
+  let regLimit = case cc of
+        ABISysV64 -> 6
+        ABIWin64 -> 4
+      scan acc remaining = case remaining of
+        [] -> acc
+        MachineBlock label body _ : more -> code label acc body more
+      code label acc body more = case body of
+        [] -> scan acc more
+        inst : rest -> case inst of
+          FrameIndex _ _ _ -> General
+          Call _ _ args ->
+            case cc of
+              ABIWin64 -> General
+              ABISysV64 ->
+                if L.length args > regLimit
+                  then General
+                  else case acc of
+                    Leaf -> code label (Single label) rest more
+                    _ -> code label Several rest more
+          Tail _ args ->
+            if L.length args > regLimit then General else code label acc rest more
+          _ -> code label acc rest more
+   in scan Leaf blocks
+
+-- Choose S (locals) >= rawLocals so that (8 + 8*k + S) === 0 (mod 16),
+-- except for a completely frameless leaf (rawLocals == 0, k == 0, no calls).
+alignedLocals :: Int -> Int -> Bool -> Int
+alignedLocals rawLocals k calls =
+  if rawLocals == 0 && k == 0 && L.not calls
+    then 0
+    else
+      if remInt k 2 == 1
+        then alignUp rawLocals 16
+        else alignUp (rawLocals + 8) 16 - 8
+
+buildFrame :: CallingConv -> MachineFunction -> Allocation -> Either String Frame
+buildFrame cc fn alloc = buildPlanned cc (callsIn cc fn) fn alloc
+
+buildPlanned :: CallingConv -> Calls -> MachineFunction -> Allocation -> Either String Frame
+buildPlanned cc info (MachineFunction _ _ params _ blocks) (Allocation _ slots saved) =
+  let incoming = case cc of
+        ABISysV64 ->
+          if L.length params <= 6
+            then 0
+            else case arguments ABISysV64 (L.map L.snd params) of
+              Arguments _ bytes -> bytes
+        ABIWin64 ->
+          case arguments ABIWin64 (L.map L.snd params) of
+            Arguments _ bytes -> bytes
+      capacity = if L.any hasStack blocks then 0 - 1 else incoming
+      block state (MachineBlock _ body _) = L.foldEither (plan cc capacity) state body
+      needs = case info of
+        General -> L.foldEither block (Need 0 0 IM.empty False) blocks
+        Leaf -> Right (Need 0 0 IM.empty False)
+        _ -> Right (Need 0 0 IM.empty True)
+   in case needs of
+        Left err -> Left err
+        Right (Need outgoing size offsets calls) ->
+          let minOut = case cc of
+                ABIWin64 -> if calls then L.max outgoing 32 else outgoing
+                ABISysV64 -> outgoing
+              area = alignUp minOut 16
+              base = area + alignUp size 8
+              rawLocals = base + slots * 8
+              savedRegs = saveRegisters saved
+              hasFP = calls
+              k = (if hasFP then 1 else 0) + L.length savedRegs
+              locals = alignedLocals rawLocals k calls
+              totalFrame = locals + 8 * k
+              indexes = IM.map (\n -> area + n) offsets
+              win64TooLarge = case cc of
+                ABIWin64 -> totalFrame >= 4096
+                ABISysV64 -> False
+           in if win64TooLarge
+                then Left "Win64 stack probe not yet implemented for frame >= 4096"
+                else
+                  if locals > 67108864 || slots < 0 || slots > 8388608
+                    then Left "stack frame exceeds 64 MiB"
+                    else Right (Frame cc savedRegs locals base indexes incoming hasFP)
+
+-- Transient frame for a deferred single call (SysV64 only, no locals/spills).
+-- Maintains (8 + 8*k + S) === 0 (mod 16) around the call.
+transientFrame :: CallingConv -> Int -> Frame
+transientFrame cc mask =
+  let regs = saveRegisters mask
+      hasFP = True
+      k = 1 + L.length regs
+      locals = alignedLocals 0 k True
+   in Frame cc regs locals 0 IM.empty 0 hasFP
+
+stackAccess :: Bool -> Int -> X64Reg -> Int -> [X64Inst]
+stackAccess load bits r offset =
+  [if load then XLoad bits r rsp offset else XStore bits r rsp offset]
+
+prologue :: Frame -> [X64Inst]
+prologue (Frame _ regs locals _ _ _ hasFP) =
+  let fp = if hasFP then [XPush rbp, XMov rbp rsp] else []
+      pushes = L.map XPush regs
+      sub = if locals > 0 then [XSubI rsp locals] else []
+   in L.append fp (L.append pushes sub)
+
+epilogue :: Frame -> [X64Inst]
+epilogue (Frame _ regs locals _ _ _ hasFP) =
+  let add = if locals > 0 then [XAddI rsp locals] else []
+      pops = L.map XPop (L.reverse regs)
+      fp = if hasFP then [XPop rbp] else []
+   in L.append add (L.append pops fp)

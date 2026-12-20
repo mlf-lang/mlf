@@ -10,6 +10,7 @@ import qualified Bootstrap.NCG.ELF as ELF
 import Bootstrap.NCG.MachO
 import Bootstrap.NCG.Object
 import qualified Bootstrap.NCG.Target as Target
+import qualified Bootstrap.NCG.X86_64.Physical as X64
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
@@ -150,12 +151,45 @@ targetChecks =
           "mlf_require_runtime_v10_abi",
           "elf-64-le-et-rel-v1"
         ]
-      hostChecks = case (Target.hostTarget "Darwin" "arm64", Target.hostTarget "Linux" "aarch64", Target.hostTarget "Linux" "x86_64") of
-        (Just d, Just l, Nothing) ->
+      validX86_64 =
+        [ "x86_64-unknown-linux-gnu",
+          "x86_64-pc-linux-gnu",
+          "x86_64-linux-gnu",
+          "x86_64-unknown-linux-musl",
+          "x86_64-pc-linux-musl",
+          "x86_64-linux-musl",
+          "amd64-unknown-linux-gnu",
+          "amd64-pc-linux-gnu",
+          "amd64-linux-gnu",
+          "amd64-unknown-linux-musl",
+          "amd64-pc-linux-musl",
+          "amd64-linux-musl"
+        ]
+      invalidX86_64 =
+        [ "x86_64-unknown-linux-gnuBAD",
+          "x86_64-pc-linux-gnuBAD",
+          "x86_64-pc-linux-gnux32",
+          "x86_64-apple-darwin",
+          "x86_64-pc-windows-msvc",
+          "aarch64-unknown-linux-gnu",
+          ""
+        ]
+      expectedX86_64Keys =
+        [ "mlf-ncg",
+          "mlf-ncg-linux-x86_64-v1",
+          "linux-x86_64",
+          "x86-64-v2",
+          "mlf_require_runtime_v10_abi",
+          "elf-64-le-et-rel-v1"
+        ]
+      hostChecks = case (Target.hostTarget "Darwin" "arm64", Target.hostTarget "Linux" "aarch64", Target.hostTarget "Linux" "x86_64", Target.hostTarget "Linux" "riscv64") of
+        (Just d, Just l, Just x, Nothing) ->
           Target.eqTarget d Target.TargetDarwinArm64
             && Target.eqTarget l Target.TargetLinuxArm64
+            && Target.eqTarget x Target.TargetLinuxX86_64
             && eqString (Target.targetSymbolPrefix d) "_"
             && eqString (Target.targetSymbolPrefix l) ""
+            && eqString (Target.targetSymbolPrefix x) ""
         _ -> False
    in L.all (Target.matchesTargetTriple Target.TargetDarwinArm64) valid
         && L.all (\t -> L.not (Target.matchesTargetTriple Target.TargetDarwinArm64 t)) invalidTriples
@@ -163,6 +197,9 @@ targetChecks =
         && L.all (Target.matchesTargetTriple Target.TargetLinuxArm64) validLinux
         && L.all (\t -> L.not (Target.matchesTargetTriple Target.TargetLinuxArm64 t)) invalidLinux
         && L.eqList eqString (Target.targetKeyFields Target.TargetLinuxArm64 "mlf_require_runtime_v10_abi") expectedLinuxKeys
+        && L.all (Target.matchesTargetTriple Target.TargetLinuxX86_64) validX86_64
+        && L.all (\t -> L.not (Target.matchesTargetTriple Target.TargetLinuxX86_64 t)) invalidX86_64
+        && L.eqList eqString (Target.targetKeyFields Target.TargetLinuxX86_64 "mlf_require_runtime_v10_abi") expectedX86_64Keys
         && hostChecks
 
 checkBytesAt :: ByteArray -> Int -> [Int] -> IO ()
@@ -363,6 +400,87 @@ extraELFChecks =
                       assertEq "ELF data-only .symtab sh_size (STN_UNDEF + onlyData)" 48 dSymSize
                       assertEq "ELF data-only .symtab sh_info (no $x)" 1 dSymInfo
 
+extraX86_64ELFChecks :: IO ()
+extraX86_64ELFChecks =
+  let built = do
+        a <-
+          ELF.addX86_64Function
+            "localFn"
+            Local
+            [X64.XLeaSym X64.rax "roData", X64.XCallSym "exportedFn", X64.XRet]
+            ELF.emptyX86_64Object
+        b <-
+          ELF.addX86_64Function
+            "exportedFn"
+            Exported
+            [X64.XLeaSym X64.r10 "extSym", X64.XJmpSym "extTail"]
+            a
+        c <- ELF.addX86_64Static (Static "roData" Exported ReadOnly 8 [Pointer "exportedFn" (0 - 16)]) b
+        ELF.addX86_64Static (Static "rwData" Local Writable 8 [Pointer "localFn" 8]) c
+   in case built of
+        Left err -> panic err
+        Right obj -> do
+          case ELF.addX86_64Function "badCall" Local [X64.XCallSym "roData"] obj of
+            Left err -> panic err
+            Right badObj -> do
+              res <- ELF.x86_64ObjectBytes badObj
+              case res of
+                Left _ -> ioReturn ()
+                Right _ -> panic "ELF x86_64 RelPC32 call to data accepted"
+          result <- ELF.x86_64ObjectBytes obj
+          case result of
+            Left err -> panic err
+            Right bytes -> do
+              checkBytesAt bytes 0 [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]
+              eType <- readHalfLE bytes 16
+              eMachine <- readHalfLE bytes 18
+              eShNum <- readHalfLE bytes 60
+              eShStrNdx <- readHalfLE bytes 62
+              assertEq "X86_64 ELF e_type" 1 eType
+              assertEq "X86_64 ELF e_machine" 62 eMachine
+              assertEq "X86_64 ELF e_shnum" 11 eShNum
+              assertEq "X86_64 ELF e_shstrndx" 10 eShStrNdx
+              eShOff <- readWordLE bytes 40
+              textOff <- readWordLE bytes (eShOff + 64 + 24)
+              roOff <- readWordLE bytes (eShOff + 128 + 24)
+              rwOff <- readWordLE bytes (eShOff + 192 + 24)
+              textRelaOff <- readWordLE bytes (eShOff + 5 * 64 + 24)
+              textRelaSize <- readWordLE bytes (eShOff + 5 * 64 + 32)
+              roRelaOff <- readWordLE bytes (eShOff + 6 * 64 + 24)
+              rwRelaOff <- readWordLE bytes (eShOff + 7 * 64 + 24)
+              symOff <- readWordLE bytes (eShOff + 8 * 64 + 24)
+              symSize <- readWordLE bytes (eShOff + 8 * 64 + 32)
+              symInfo <- readWordLE bytes (eShOff + 8 * 64 + 44)
+              strOff <- readWordLE bytes (eShOff + 9 * 64 + 24)
+              -- 7 entries: STN_UNDEF + 2 locals + 2 globals + 2 undefined (NO "$x"!).
+              assertEq "X86_64 ELF .symtab sh_size (no $x)" 168 symSize
+              assertEq "X86_64 ELF .symtab sh_info (1 + 2 locals, no $x)" 3 symInfo
+              assertEq "X86_64 ELF .rela.text sh_size (4 relocs)" 96 textRelaSize
+              -- localFn: local RipRel32 stays LEA (0x8d); exportedFn (+13): external RipRel32 rewritten to MOV (0x8b)!
+              checkBytesAt bytes textOff [0x48, 0x8d, 0x05, 0, 0, 0, 0]
+              checkBytesAt bytes (textOff + 13) [0x4c, 0x8b, 0x15, 0, 0, 0, 0]
+              -- .data.rel.ro and .data pointer slots stay zeroed (addends in RELA).
+              checkBytesAt bytes roOff [0, 0, 0, 0, 0, 0, 0, 0]
+              checkBytesAt bytes rwOff [0, 0, 0, 0, 0, 0, 0, 0]
+              -- Verify sym[1] is "localFn" (not "$x") and exportedFn (sym[3]) has st_value 13.
+              checkSymbolName bytes symOff strOff 1 [108, 111, 99, 97, 108, 70, 110]
+              sym3Val <- readWordLE bytes (symOff + 3 * 24 + 8)
+              assertEq "X86_64 ELF exportedFn st_value" 13 sym3Val
+              -- Verify .rela.text entries (reverse fixup order):
+              --   extTail (PLT32=4 @ 21), extSym (REX_GOTPCRELX=42 @ 16),
+              --   exportedFn (PLT32=4 @ 8), roData (PC32=2 @ 3), all addend -4.
+              checkRela bytes symOff strOff textRelaOff 21 4 6 [101, 120, 116, 84, 97, 105, 108]
+              checkRela bytes symOff strOff (textRelaOff + 24) 16 42 5 [101, 120, 116, 83, 121, 109]
+              checkRela bytes symOff strOff (textRelaOff + 48) 8 4 3 [101, 120, 112, 111, 114, 116, 101, 100, 70, 110]
+              checkRela bytes symOff strOff (textRelaOff + 72) 3 2 4 [114, 111, 68, 97, 116, 97]
+              addLo <- readWordLE bytes (textRelaOff + 16)
+              addHi <- readWordLE bytes (textRelaOff + 20)
+              assertEq "X86_64 ELF text addend lo (-4)" 0xfffffffc addLo
+              assertEq "X86_64 ELF text addend hi (-4)" 0xffffffff addHi
+              -- Verify data relocs use R_X86_64_64 (1) with signed addends (-16 and +8).
+              checkRela bytes symOff strOff roRelaOff 0 1 3 [101, 120, 112, 111, 114, 116, 101, 100, 70, 110]
+              checkRela bytes symOff strOff rwRelaOff 0 1 1 [108, 111, 99, 97, 108, 70, 110]
+
 main :: IO ()
 main = case fixture of
   Left err -> panic err
@@ -371,6 +489,7 @@ main = case fixture of
       then ioReturn () else panic "invalid physical program accepted"
     extraMachOChecks
     extraELFChecks
+    extraX86_64ELFChecks
     case addFunction "bad" Local [ABL "message"] obj of
       Left err -> panic err
       Right invalidObject -> do

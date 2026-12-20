@@ -648,6 +648,22 @@ checkProviderObject expectedTarget bytes size = case expectedTarget of
           c <- readByteArray bytes (offset + 2)
           d <- readByteArray bytes (offset + 3)
           ioReturn (a + shiftLInt b 8 + shiftLInt c 16 + shiftLInt d 24)
+        checkElf64 expectedMachine label =
+          if size < 64
+            then ioReturn (Left ("native object target mismatch: expected " ++ label ++ " ELF64 object"))
+            else do
+              magic <- word 0
+              eiClass <- readByteArray bytes 4
+              eiData <- readByteArray bytes 5
+              eiVersion <- readByteArray bytes 6
+              eType <- half 16
+              eMachine <- half 18
+              eVersion <- word 20
+              ioReturn
+                ( S.ensure
+                    (magic == 0x464c457f && eiClass == 2 && eiData == 1 && eiVersion == 1 && eType == 1 && eMachine == expectedMachine && eVersion == 1)
+                    ("native object target mismatch: expected " ++ label ++ " ELF64 object")
+                )
      in case target of
           Target.TargetDarwinArm64 ->
             if size < 32
@@ -661,22 +677,8 @@ checkProviderObject expectedTarget bytes size = case expectedTarget of
                       (magic == 4277009103 && cpu == 16777228 && kind == 1)
                       "native object target mismatch: expected Darwin arm64 Mach-O object"
                   )
-          Target.TargetLinuxArm64 ->
-            if size < 64
-              then ioReturn (Left "native object target mismatch: expected Linux arm64 ELF64 object")
-              else do
-                magic <- word 0
-                eiClass <- readByteArray bytes 4
-                eiData <- readByteArray bytes 5
-                eiVersion <- readByteArray bytes 6
-                eType <- half 16
-                eMachine <- half 18
-                eVersion <- word 20
-                ioReturn
-                  ( S.ensure
-                      (magic == 0x464c457f && eiClass == 2 && eiData == 1 && eiVersion == 1 && eType == 1 && eMachine == 183 && eVersion == 1)
-                      "native object target mismatch: expected Linux arm64 ELF64 object"
-                  )
+          Target.TargetLinuxArm64 -> checkElf64 183 "Linux arm64"
+          Target.TargetLinuxX86_64 -> checkElf64 62 "Linux x86_64"
 
 -- The object is a binary file with no crate syntax. Read failures are local
 -- eligibility misses just like digest mismatches, including raced removal.
