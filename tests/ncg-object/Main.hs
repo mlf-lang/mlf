@@ -8,6 +8,7 @@ import qualified Bootstrap.NCG.Arm64.Encode as E
 import Bootstrap.NCG.Arm64.Physical
 import Bootstrap.NCG.MachO
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
@@ -91,12 +92,83 @@ unencodable result = case result of
   Left _ -> True
   Right _ -> False
 
+targetChecks :: Bool
+targetChecks =
+  let valid =
+        [ "arm64-apple-darwin",
+          "arm64-apple-darwin25.6.0",
+          "arm64-apple-macosx26.0.0",
+          "arm64-apple-macos",
+          "arm64-apple-macos15.0",
+          "aarch64-apple-darwin24",
+          "aarch64-apple-macosx15.2.1",
+          "aarch64-apple-macos14"
+        ]
+      invalidTriples =
+        [ "aarch64-apple-darwinBAD",
+          "arm64-apple-darwin25.6.0BAD",
+          "arm64-apple-macos.",
+          "arm64-apple-macos15.",
+          "arm64-apple-macos15..0",
+          "arm64-apple-macos-gnu",
+          "x86_64-apple-macos",
+          "aarch64-unknown-linux-gnu",
+          ""
+        ]
+      expectedKeys =
+        [ "mlf-ncg",
+          "mlf-ncg-darwin-arm64-v1",
+          "darwin-arm64",
+          "arm64-generic",
+          "mlf_require_runtime_v10_abi",
+          "mach-o-64-le-mh-object-v1"
+        ]
+   in L.all (Target.matchesTargetTriple Target.TargetDarwinArm64) valid
+        && L.all (\t -> L.not (Target.matchesTargetTriple Target.TargetDarwinArm64 t)) invalidTriples
+        && L.eqList eqString (Target.targetKeyFields Target.TargetDarwinArm64 "mlf_require_runtime_v10_abi") expectedKeys
+
+checkBytesAt :: ByteArray -> Int -> [Int] -> IO ()
+checkBytesAt bytes offset expected = case expected of
+  [] -> ioReturn ()
+  x : rest -> do
+    actual <- readByteArray bytes offset
+    if actual == x
+      then checkBytesAt bytes (offset + 1) rest
+      else panic ("byte mismatch at offset " ++ showInt offset)
+
+-- Verify signed negative inline pointer addend and local page-pair emission
+-- (PAGEOFF12 before PAGE21 with ADD x0, x0, #0 patch) for an exported symbol.
+extraMachOChecks :: IO ()
+extraMachOChecks =
+  let built = do
+        withFn <- addFunction "exportedFn" Exported [AAddress (X 0) "exportedData", ARet] emptyObject
+        addStatic (Static "exportedData" Exported ReadOnly 8 [Pointer "exportedFn" (0 - 16)]) withFn
+   in case built of
+        Left err -> panic err
+        Right obj -> do
+          result <- objectBytes obj
+          case result of
+            Left err -> panic err
+            Right bytes -> do
+              -- __TEXT,__text starts at 480 (12 bytes: ADRP, LDR, RET).
+              -- Local exported symbol page pair patches word at 484 to ADD x0, x0, #0.
+              checkBytesAt bytes 484 [0x00, 0x00, 0x00, 0x91]
+              -- __DATA,__const starts at alignTo (480 + 12) 8 = 496; inline -16 LE.
+              checkBytesAt bytes 496 [0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+              -- Text relocations start at alignTo (480 + 24) 8 = 504:
+              -- descending PAGEOFF12 (offset 4, flag 0x4c) then PAGE21 (offset 0, flag 0x3d).
+              checkBytesAt bytes 504 [0x04, 0x00, 0x00, 0x00]
+              checkBytesAt bytes 511 [0x4c]
+              checkBytesAt bytes 512 [0x00, 0x00, 0x00, 0x00]
+              checkBytesAt bytes 519 [0x3d]
+
 main :: IO ()
 main = case fixture of
   Left err -> panic err
   Right obj -> do
-    if rejects && boundaryWords && invalid (addFunction "state" Local [ARet] obj)
+    if rejects && boundaryWords && targetChecks && invalid (addFunction "state" Local [ARet] obj)
       then ioReturn () else panic "invalid physical program accepted"
+    extraMachOChecks
     case addFunction "bad" Local [ABTail "message"] obj of
       Left err -> panic err
       Right invalidObject -> do

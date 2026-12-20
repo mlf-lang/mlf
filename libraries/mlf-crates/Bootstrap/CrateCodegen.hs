@@ -20,6 +20,7 @@ import qualified Bootstrap.LLVM.Build as Build
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.NameEncoding as NameEncoding
 import qualified Bootstrap.Native.Prepare as Native
 import qualified Bootstrap.Separate as Separate
@@ -391,29 +392,44 @@ emitFileReport directory requireIO path report =
           ioReturn (mapEither codeChunks saved)
 
 -- Direct objects are final code, not a serialization of the prepared
--- program. A cache for this fixed target has its own immutable namespace.
+-- program. Each target keeps its own immutable cache namespace.
 objectBackend :: String
-objectBackend = "mlf-ncg"
+objectBackend = Target.objectBackend
+
+objectCodegenFor :: Target.Target -> String
+objectCodegenFor = Target.targetCodegen
+
+objectTargetFor :: Target.Target -> String
+objectTargetFor = Target.targetName
+
+objectCPUFor :: Target.Target -> String
+objectCPUFor = Target.targetCPU
+
+objectLayoutFor :: Target.Target -> String
+objectLayoutFor = Target.targetLayout
+
+objectKeyFieldsFor :: Target.Target -> [String]
+objectKeyFieldsFor target = Target.targetKeyFields target Native.runtimeAbi
 
 objectCodegen :: String
-objectCodegen = "mlf-ncg-darwin-arm64-v1"
+objectCodegen = objectCodegenFor Target.defaultTarget
 
 objectTarget :: String
-objectTarget = "darwin-arm64"
+objectTarget = objectTargetFor Target.defaultTarget
 
 objectCPU :: String
-objectCPU = "arm64-generic"
+objectCPU = objectCPUFor Target.defaultTarget
 
 objectLayout :: String
-objectLayout = "mach-o-64-le-mh-object-v1"
+objectLayout = objectLayoutFor Target.defaultTarget
 
 objectKeyFields :: [String]
-objectKeyFields = [objectBackend, objectCodegen, objectTarget, objectCPU, Native.runtimeAbi, objectLayout]
+objectKeyFields = objectKeyFieldsFor Target.defaultTarget
 
 -- Inspect the same byte snapshot that is hashed and eventually published.
--- The output format is a relocatable 64-bit little-endian arm64 Mach-O.
-checkObject :: ByteArray -> IO (Either String ())
-checkObject bytes = do
+-- The Mach-O format is a relocatable 64-bit little-endian arm64 object.
+checkMachOArm64 :: ByteArray -> IO (Either String ())
+checkMachOArm64 bytes = do
   size <- lengthByteArray bytes
   if size < 32 || size > Storage.maxBytes
     then ioReturn (Left "invalid native object size")
@@ -445,6 +461,13 @@ checkObject bytes = do
         then walk 32 count
         else ioReturn (Left "expected a Darwin arm64 Mach-O object")
 
+checkObjectFor :: Target.Target -> ByteArray -> IO (Either String ())
+checkObjectFor target bytes = case target of
+  Target.TargetDarwinArm64 -> checkMachOArm64 bytes
+
+checkObject :: ByteArray -> IO (Either String ())
+checkObject = checkObjectFor Target.defaultTarget
+
 -- Reject a backend receipt wider than the checked unit even when the
 -- backend did produce a structurally correct object file.
 checkWorkers (Native.PreparedNativeUnit (Native.NativeBody _ _ _ _ _ bindings) entry) exports references =
@@ -465,12 +488,12 @@ checkWorkers (Native.PreparedNativeUnit (Native.NativeBody _ _ _ _ _ bindings) e
                 "object emitter exported a worker outside the approved library slots"
         _ -> ensure (null exports) "unexpected direct worker export from an executable root"
 
-lowerObject lower unit = do
+lowerObjectFor target lower unit = do
   result <- lower unit
   case result of
     Left message -> ioReturn (Left message)
     Right native@(Native.NativeObject bytes exports references) -> do
-      checked <- checkObject bytes
+      checked <- checkObjectFor target bytes
       ioReturn
         ( do
             _ <- checked
@@ -478,14 +501,18 @@ lowerObject lower unit = do
             Right native
         )
 
-lowerRootObject lower unit = do
-  result <- lowerObject lower unit
+lowerObject = lowerObjectFor Target.defaultTarget
+
+lowerRootObjectFor target lower unit = do
+  result <- lowerObjectFor target lower unit
   ioReturn
     ( do
         Native.NativeObject bytes exports _ <- result
         ensure (null exports) "unexpected direct worker export from an executable root"
         Right bytes
     )
+
+lowerRootObject = lowerRootObjectFor Target.defaultTarget
 
 -- Exclusive markers for operations outside the in-process emitter. Use
 -- fixed diagnostic keys only, and do not force pure data on normal builds.
@@ -502,23 +529,25 @@ nativePhase label demand action = do
       ioReturn result
     else action
 
-emitCheckedObject lower newtypes checked = do
+emitCheckedObjectFor target lower newtypes checked = do
   let prepare = LLVM.prepareCheckedWithNewtypes newtypes False checked
       demand entry = LLVM.demandNativeUnit (LLVM.preparedNativeUnit entry)
   result <- nativePhase "prepare_ms" (Host.phaseEither demand) (ioReturn prepare)
   case result of
     Left message -> ioReturn (Left message)
-    Right prepared -> lowerRootObject lower (LLVM.preparedNativeUnit prepared)
+    Right prepared -> lowerRootObjectFor target lower (LLVM.preparedNativeUnit prepared)
+
+emitCheckedObject = emitCheckedObjectFor Target.defaultTarget
 
 data ObjectResult = ObjectResult ByteArray String Bool Bool String String String
 
 objectBytes (ObjectResult bytes _ _ _ _ _ _) = bytes
 
-reportObject (ObjectResult _ digest inputHit preparedHit input optimized compiler) =
+reportObjectFor target (ObjectResult _ digest inputHit preparedHit input optimized compiler) =
   concatStringList
     [ "{\"format\":1,\"kind\":\"object\",\"backend\":", Query.jsonString objectBackend,
-      ",\"target\":", Query.jsonString objectTarget,
-      ",\"codegen_id\":", Query.jsonString objectCodegen,
+      ",\"target\":", Query.jsonString (objectTargetFor target),
+      ",\"codegen_id\":", Query.jsonString (objectCodegenFor target),
       ",\"runtime_abi\":", Query.jsonString Native.runtimeAbi,
       ",\"object_sha256\":", Query.jsonString digest,
       ",\"input_reused\":", Query.boolean inputHit,
@@ -529,13 +558,17 @@ reportObject (ObjectResult _ digest inputHit preparedHit input optimized compile
       "}\n"
     ]
 
+reportObject = reportObjectFor Target.defaultTarget
+
 -- The frontend input key and the optimized key both include the producer,
 -- runtime ABI and target. The caller's context binds additional runtime,
 -- toolchain, import contract and option digests for package builds.
-objectCacheKey compiler context phase key =
+objectCacheKeyFor target compiler context phase key =
   ioBind
-    (byteArrayFromString (Separate.pack (append objectKeyFields [compiler, context, phase, key])))
+    (byteArrayFromString (Separate.pack (append (objectKeyFieldsFor target) [compiler, context, phase, key])))
     byteArrayDigest
+
+objectCacheKey = objectCacheKeyFor Target.defaultTarget
 
 objectPath cache identity = cache ++ "/objects/" ++ identity ++ ".o"
 
@@ -547,7 +580,7 @@ readObjectIndex path key = do
 
 -- Authenticate both levels on an input hit. An altered pointer cannot
 -- bypass the prepared record, even if it still names an existing file.
-readPreparedObject cache identity expected = do
+readPreparedObjectFor target cache identity expected = do
   index <- readObjectIndex (objectIndex cache identity) identity
   case index of
     Left message -> ioReturn (Left message)
@@ -563,8 +596,10 @@ readPreparedObject cache identity expected = do
               if not (eqString actual digest)
                 then ioReturn (Left "cached native object checksum mismatch")
                 else do
-                  checked <- checkObject bytes
+                  checked <- checkObjectFor target bytes
                   ioReturn (mapEither (\_ -> (bytes, actual)) checked)
+
+readPreparedObject = readPreparedObjectFor Target.defaultTarget
 
 publishPreparedObject cache identity bytes = do
   digest <- byteArrayDigest bytes
@@ -575,18 +610,18 @@ publishPreparedObject cache identity bytes = do
       indexed <- Query.writeCache (objectIndex cache identity) (encodeCached identity digest identity)
       ioReturn (mapEither (\_ -> (bytes, digest)) indexed)
 
-emitObjectLocked lower newtypes cache compiler context checked key = do
-  input <- objectCacheKey compiler context "input" key
+emitObjectLockedFor target lower newtypes cache compiler context checked key = do
+  input <- objectCacheKeyFor target compiler context "input" key
   let index = cache ++ "/inputs/" ++ input ++ ".mlfcgo"
       prepare = case LLVM.prepareCheckedWithNewtypes newtypes False checked of
         Left message -> ioReturn (Left message)
         Right prepared -> do
-          optimized <- objectCacheKey compiler context "prepared" (LLVM.preparedKey prepared)
-          prior <- readPreparedObject cache optimized Nothing
+          optimized <- objectCacheKeyFor target compiler context "prepared" (LLVM.preparedKey prepared)
+          prior <- readPreparedObjectFor target cache optimized Nothing
           result <- case prior of
             Right entry -> ioReturn (Right entry)
             Left _ -> do
-              generated <- lowerRootObject lower (LLVM.preparedNativeUnit prepared)
+              generated <- lowerRootObjectFor target lower (LLVM.preparedNativeUnit prepared)
               case generated of
                 Left message -> ioReturn (Left message)
                 Right bytes -> publishPreparedObject cache optimized bytes
@@ -599,24 +634,28 @@ emitObjectLocked lower newtypes cache compiler context checked key = do
   case direct of
     Left _ -> prepare
     Right (digest, optimized) -> do
-      prior <- readPreparedObject cache optimized (Just digest)
+      prior <- readPreparedObjectFor target cache optimized (Just digest)
       case prior of
         Left _ -> prepare
         Right (bytes, _) -> ioReturn (Right (ObjectResult bytes digest True False input optimized compiler))
 
-emitCachedObject lower newtypes compiler context directory checked =
+emitObjectLocked = emitObjectLockedFor Target.defaultTarget
+
+emitCachedObjectFor target lower newtypes compiler context directory checked =
   case LLVM.checkedInputKeyWithNewtypes newtypes False checked of
     Left message -> ioReturn (Left message)
     Right key ->
       if eqString directory "" || not (validDigest compiler)
         then ioReturn (Left "invalid native object cache directory or producer digest")
         else do
-          let cache = Query.cachePath directory ++ "/" ++ objectCodegen
+          let cache = Query.cachePath directory ++ "/" ++ objectCodegenFor target
           made <- Host.mkdirNative [cache ++ "/inputs", cache ++ "/prepared", cache ++ "/objects"]
           if not made
             then ioReturn (Left "cannot create native object cache")
             else do
               lock <- acquireFileLock (cache ++ "/.lock")
-              result <- emitObjectLocked lower newtypes cache compiler context checked key
+              result <- emitObjectLockedFor target lower newtypes cache compiler context checked key
               releaseFileLock lock
               ioReturn result
+
+emitCachedObject = emitCachedObjectFor Target.defaultTarget

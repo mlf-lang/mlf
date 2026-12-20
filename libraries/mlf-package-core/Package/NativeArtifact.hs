@@ -17,6 +17,7 @@ import qualified Bootstrap.Host as Host
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.NativeCrate as NativeCrate
 import qualified Bootstrap.Set as Set
 import qualified Bootstrap.Std as S
@@ -540,9 +541,10 @@ filePin value = do
 -- binds the Clang probe (including cross targets) and producer provenance
 -- to the authorized plan. Check the ABI and the compiler actually running.
 activeTarget :: String -> String -> IO (Either String ())
-activeTarget = activeTargetFor False
+activeTarget = activeTargetFor Nothing
 
-activeTargetFor direct path expected = do
+activeTargetFor :: Maybe Target.Target -> String -> String -> IO (Either String ())
+activeTargetFor directTarget path expected = do
   result <- pinnedJson path expected
   case S.bindEither
     result
@@ -550,12 +552,15 @@ activeTargetFor direct path expected = do
         triple <- pinText "target_triple" target
         layout <- pinText "data_layout" target
         S.ensure (O.starts "e-" layout || O.starts "E-" layout) ("invalid LLVM data layout for " ++ triple)
-        S.ensure
-          (S.not direct || (O.starts "arm64-apple-macos" triple && O.starts "e-" layout))
-          ("mlf-ncg requires Darwin arm64, requested " ++ triple)
-        S.ensure
-          (S.not direct || (S.not (J.has "ncg" target) && J.equal J.empty (J.getObject "profile" target)))
-          "an external --ncg or LLVM PGO target cannot authorize mlf-ncg"
+        case directTarget of
+          Nothing -> Right ()
+          Just required -> do
+            S.ensure
+              (Target.matchesTargetTriple required triple && O.starts (Target.targetDataLayoutPrefix required) layout)
+              (Target.unsupportedTripleMessage triple)
+            S.ensure
+              (S.not (J.has "ncg" target) && J.equal J.empty (J.getObject "profile" target))
+              "an external --ncg or LLVM PGO target cannot authorize mlf-ncg"
         let abi =
               [ ("runtime_abi", LLVM.runtimeAbi),
                 ("primitive_abi", Lexer.primitiveAbi),
@@ -689,11 +694,11 @@ readPinnedPlan ::
   IO (Either String [Pinned])
 readPinnedPlan = readPinnedPlanWith M.empty
 
-readPinnedPlanWith = readPinnedPlanFor False
+readPinnedPlanWith = readPinnedPlanFor Nothing
 
 readPinnedPlanFor = readPinnedPlanGuarded (\_ -> ioReturn ())
 
-readPinnedPlanGuarded protect direct headers path digest target rows = do
+readPinnedPlanGuarded protect directTarget headers path digest target rows = do
   plan <- pinnedJson path digest
   let graph = Artifact.interfaceMap (S.map S.snd rows)
       parse value = do
@@ -708,7 +713,7 @@ readPinnedPlanGuarded protect direct headers path digest target rows = do
   case S.bindEither plan parse of
     Left message -> ioReturn (Left message)
     Right (targetHash, providers) -> do
-      current <- activeTargetFor direct target targetHash
+      current <- activeTargetFor directTarget target targetHash
       let admit = do
             let paths (_, row) =
                   S.mapMaybe
@@ -725,5 +730,5 @@ readPinnedPlanGuarded protect direct headers path digest target rows = do
       -- target is unavailable. A direct object is tied to one target and
       -- cannot be emitted against an unauthenticated or incompatible plan.
       case current of
-        Left message -> if direct then ioReturn (Left message) else admit
+        Left message -> if S.isJust directTarget then ioReturn (Left message) else admit
         Right () -> admit

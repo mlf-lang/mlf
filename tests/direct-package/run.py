@@ -181,6 +181,37 @@ def exercise(tools, work):
     _, restored = package(DIRECT)
     require(restored[ROOT_ID]["object"] == units[ROOT_ID]["object"], "forged object checksum reused")
 
+    # Even when both artifact.json and codegen-query.json digests match a
+    # forged non-Mach-O object, outer cache validation rejects the header.
+    query_path = root_object.parent / "codegen-query.json"
+    query_doc = json.loads(query_path.read_text())
+    stamp = json.loads(stamp_path.read_text())
+    root_object.write_bytes(b"not-a-mach-o-object" * 4)
+    forged_digest = sha(root_object)
+    query_doc["object_sha256"] = forged_digest
+    query_path.write_text(json.dumps(query_doc))
+    stamp["files"]["program.o"] = forged_digest
+    stamp["files"]["codegen-query.json"] = sha(query_path)
+    stamp_path.write_text(json.dumps(stamp))
+    _, repaired_header = package(DIRECT)
+    require(repaired_header[ROOT_ID]["object"] == units[ROOT_ID]["object"], "forged object header reused")
+
+    # Same header check for a forged cached library unit.o + native.json.
+    lib_object = Path(units[LIBRARY]["object"]["path"])
+    lib_native_path = lib_object.parent / "native.json"
+    lib_stamp_path = lib_object.parent / "artifact.json"
+    lib_native = json.loads(lib_native_path.read_text())
+    lib_stamp = json.loads(lib_stamp_path.read_text())
+    lib_object.write_bytes(b"not-a-mach-o-object" * 4)
+    forged_lib_digest = sha(lib_object)
+    lib_native["sha256"] = forged_lib_digest
+    lib_native_path.write_text(json.dumps(lib_native))
+    lib_stamp["files"]["unit.o"] = forged_lib_digest
+    lib_stamp["files"]["native.json"] = sha(lib_native_path)
+    lib_stamp_path.write_text(json.dumps(lib_stamp))
+    _, repaired_lib_header = package(DIRECT)
+    require(repaired_lib_header[LIBRARY]["object"] == units[LIBRARY]["object"], "forged library object header reused")
+
     for backend, other in (("llvm", DIRECT), (DIRECT, "llvm")):
         _, mixed = package(backend, override=other)
         for owner in (ROOT_ID, LIBRARY):
@@ -257,6 +288,7 @@ def exercise(tools, work):
 
     snapshot = cold["toolchain"]["native-crate-target"]
     rejected_plan(dict(snapshot, target_triple="x86_64-apple-macos"), [], b"Darwin arm64")
+    rejected_plan(dict(snapshot, target_triple="aarch64-apple-darwinBAD"), [], b"Darwin arm64")
     rejected_plan(dict(snapshot, profile={"mode": "generate"}), [], b"LLVM PGO")
     rejected_plan(snapshot, [{"crate_id": LIBRARY, "object": {"path": str(output), "sha256": digest}}], b"replace")
     for victim in (metadata, Path(units[LIBRARY]["metadata"]).with_suffix(".mlfco")):

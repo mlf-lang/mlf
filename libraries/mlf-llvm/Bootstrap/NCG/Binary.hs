@@ -1,0 +1,197 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+module Bootstrap.NCG.Binary where
+
+import qualified Bootstrap.Map as M
+import Bootstrap.NCG.Object
+import qualified Bootstrap.Std as L
+import Bootstrap.Types
+import MLF.Primitive
+
+-- Format-independent object accumulation and little-endian byte writers
+-- shared by MachO, ELF and COFF emitters. Kept independent of ISA modules.
+data Symbol = Defined Visibility !Int !Int | Undefined
+
+-- The accumulation node owns its fields directly. A list of pairs
+-- would retain two heap objects per field until the final copy.
+data Chunks = EmptyChunks | Chunk !Int !Datum !Chunks
+
+-- Data relocations store the signed addend explicitly so Mach-O/COFF
+-- (inline addends) and ELF64 Elf64_Rela (RELA addends with zeroed section
+-- bytes) share the same static blob representation.
+data DataFixups = NoDataFixups | DataFixup !Int !String !Int !DataFixups
+
+data Blob = Blob !Int !Int !Chunks !DataFixups
+
+emptyBlob :: Blob
+emptyBlob = Blob 0 8 EmptyChunks NoDataFixups
+
+maxOffset :: Int
+maxOffset = 2147483647
+
+alignTo :: Int -> Int -> Int
+alignTo n boundary = andInt (n + boundary - 1) (0 - boundary)
+
+validName :: String -> Bool
+validName name =
+  let end = stringLength name
+      scan i = if i == end then True else stringCodeAt name i /= 0 && scan (i + 1)
+   in end > 0 && scan 0
+
+define :: String -> Symbol -> Map String Symbol -> Either String (Map String Symbol)
+define name symbol table =
+  let next = M.insert compareString name symbol table
+   in if M.size next == M.size table
+        then Left ("duplicate object definition " ++ name)
+        else
+          if validName name
+            then Right next
+            else Left "invalid object symbol name"
+
+byteValue :: Int -> Bool
+byteValue n = n >= 0 && n <= 255
+
+fieldBytes :: Datum -> Int
+fieldBytes datum = case datum of
+  Byte n -> if byteValue n then 1 else 0 - 1
+  Word32 n -> if n >= (0 - 2147483648) && n <= 4294967295 then 4 else 0 - 1
+  Word64 _ -> 8
+  Bytes xs -> if L.all byteValue xs then L.length xs else 0 - 1
+  UTF8 name term -> stringUtf8Length name + (if term then 1 else 0)
+  Zeros n -> n
+  Pointer _ _ -> 8
+
+fields :: Int -> Int -> Chunks -> DataFixups -> [Datum] -> Either String Blob
+fields pos alignment chunks refs remaining = case remaining of
+  [] -> Right (Blob pos alignment chunks refs)
+  item : rest ->
+    let n = fieldBytes item
+        next rs =
+          let updated = Chunk pos item chunks
+           in seq updated (seq rs (fields (pos + n) alignment updated rs rest))
+     in if n < 0 || n > maxOffset - pos
+          then Left "invalid or oversized static data field"
+          else case item of
+            Pointer name addend ->
+              if remInt pos 8 /= 0
+                then Left "misaligned static pointer"
+                else next (DataFixup pos name addend refs)
+            _ -> next refs
+
+dataReferences :: Map String Symbol -> DataFixups -> Either String (Map String Symbol)
+dataReferences table refs =
+  seq
+    table
+    ( case refs of
+        NoDataFixups -> Right table
+        DataFixup _ name _ rest -> case M.lookup compareString name table of
+          Nothing ->
+            if validName name
+              then dataReferences (M.insert compareString name Undefined table) rest
+              else Left "invalid relocation target name"
+          Just _ -> dataReferences table rest
+    )
+
+dataRelocationCount :: Int -> DataFixups -> Int
+dataRelocationCount count refs =
+  seq
+    count
+    ( case refs of
+        NoDataFixups -> count
+        DataFixup _ _ _ rest -> dataRelocationCount (count + 1) rest
+    )
+
+-- Keep adjacent primitive writes and their return in one IO action. On
+-- the native host this avoids allocating an action per partial word.
+putHalf :: ByteArray -> Int -> Int -> IO ()
+putHalf out p value = do
+  writeByteArray out p (andInt value 255)
+  writeByteArray out (p + 1) (andInt (unsignedShiftRInt value 8) 255)
+  ioReturn ()
+
+putWord :: ByteArray -> Int -> Int -> IO ()
+putWord out p value = do
+  writeByteArray out p (andInt value 255)
+  writeByteArray out (p + 1) (andInt (unsignedShiftRInt value 8) 255)
+  writeByteArray out (p + 2) (andInt (unsignedShiftRInt value 16) 255)
+  writeByteArray out (p + 3) (andInt (unsignedShiftRInt value 24) 255)
+  ioReturn ()
+
+putWide :: ByteArray -> Int -> Int -> IO ()
+putWide out p value = do
+  putWord out p value
+  putWord out (p + 4) (unsignedShiftRInt value 32)
+
+putWords :: ByteArray -> Int -> [Int] -> IO ()
+putWords out p values = case values of
+  [] -> ioReturn ()
+  x : rest -> do
+    putWord out p x
+    putWords out (p + 4) rest
+
+putWides :: ByteArray -> Int -> [Int] -> IO ()
+putWides out p values = case values of
+  [] -> ioReturn ()
+  x : rest -> do
+    putWide out p x
+    putWides out (p + 8) rest
+
+putText :: ByteArray -> Int -> String -> IO ()
+putText out p value = do
+  input <- byteArrayFromString value
+  n <- lengthByteArray input
+  copyText input out p n 0
+
+copyText :: ByteArray -> ByteArray -> Int -> Int -> Int -> IO ()
+copyText input out p n i =
+  if i == n
+    then ioReturn ()
+    else
+      if n - i >= 4
+        then do
+          a <- readByteArray input i
+          writeByteArray out (p + i) a
+          b <- readByteArray input (i + 1)
+          writeByteArray out (p + i + 1) b
+          c <- readByteArray input (i + 2)
+          writeByteArray out (p + i + 2) c
+          d <- readByteArray input (i + 3)
+          writeByteArray out (p + i + 3) d
+          copyText input out p n (i + 4)
+        else do
+          x <- readByteArray input i
+          writeByteArray out (p + i) x
+          copyText input out p n (i + 1)
+
+putBytesAt :: ByteArray -> Int -> [Int] -> IO ()
+putBytesAt out p xs = case xs of
+  [] -> ioReturn ()
+  x : rest -> do
+    writeByteArray out p x
+    putBytesAt out (p + 1) rest
+
+putFieldsWith :: Bool -> ByteArray -> Int -> Chunks -> IO ()
+putFieldsWith inlineAddend out base chunks = case chunks of
+  EmptyChunks -> ioReturn ()
+  Chunk offset datum rest -> do
+    let p = base + offset
+    case datum of
+      Byte n -> writeByteArray out p n
+      Word32 n -> putWord out p n
+      Word64 n -> putWide out p n
+      Pointer _ addend -> if inlineAddend then putWide out p addend else ioReturn ()
+      Bytes xs -> putBytesAt out p xs
+      UTF8 s _ -> putText out p s
+      Zeros _ -> ioReturn ()
+    putFieldsWith inlineAddend out base rest
+
+putFields :: ByteArray -> Int -> Chunks -> IO ()
+putFields = putFieldsWith True
