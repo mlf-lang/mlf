@@ -2109,10 +2109,14 @@ emitUnit b work direct library output arguments =
             digest <- fingerprint b contextInputs
             ioReturn ["--object-context", digest]
       let stage = if library then "library-object" else "object"
+          targetArgs =
+            if Target.eqTarget target Target.defaultTarget
+              then []
+              else ["--target", Target.targetTriple target]
       runCompilerCommand
         b
         work
-        (S.append ["build", "--emit", stage, "--object", output] (S.append context arguments))
+        (S.append ["build", "--emit", stage, "--object", output] (S.append targetArgs (S.append context arguments)))
         ""
       bytes <- Storage.readRaw output
       case bytes of

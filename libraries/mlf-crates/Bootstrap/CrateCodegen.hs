@@ -461,9 +461,106 @@ checkMachOArm64 bytes = do
         then walk 32 count
         else ioReturn (Left "expected a Darwin arm64 Mach-O object")
 
+checkELF64 :: Int -> String -> ByteArray -> IO (Either String ())
+checkELF64 expectedMachine description bytes = do
+  size <- lengthByteArray bytes
+  if size < 64 || size > Storage.maxBytes
+    then ioReturn (Left ("expected a " ++ description ++ " ELF64 object"))
+    else do
+      let half offset = do
+            a <- readByteArray bytes offset
+            b <- readByteArray bytes (offset + 1)
+            ioReturn (a + shiftLInt b 8)
+          word offset = do
+            a <- readByteArray bytes offset
+            b <- readByteArray bytes (offset + 1)
+            c <- readByteArray bytes (offset + 2)
+            d <- readByteArray bytes (offset + 3)
+            ioReturn (a + shiftLInt b 8 + shiftLInt c 16 + shiftLInt d 24)
+          wide offset = do
+            lo <- word offset
+            hi <- word (offset + 4)
+            ioReturn (if hi == 0 && lo >= 0 then lo else 0 - 1)
+      magic <- word 0
+      eiClass <- readByteArray bytes 4
+      eiData <- readByteArray bytes 5
+      eiVersion <- readByteArray bytes 6
+      eType <- half 16
+      eMachine <- half 18
+      eVersion <- word 20
+      eShOff <- wide 40
+      eEhSize <- half 52
+      eShEntSize <- half 58
+      eShNum <- half 60
+      eShStrNdx <- half 62
+      let walk index =
+            if index == eShNum
+              then ioReturn (Right ())
+              else do
+                let p = eShOff + index * 64
+                shType <- word (p + 4)
+                shOff <- wide (p + 24)
+                shSize <- wide (p + 32)
+                shLink <- word (p + 40)
+                shInfo <- word (p + 44)
+                shEntSize <- wide (p + 56)
+                if index == 0
+                  then
+                    if shType == 0 && shOff == 0 && shSize == 0
+                      then walk 1
+                      else ioReturn (Left "invalid ELF64 null section header")
+                  else
+                    if shType /= 0 && shType /= 8 && (shOff < 0 || shSize < 0 || shOff > size || shSize > size - shOff)
+                      then ioReturn (Left "ELF64 section extends past object")
+                      else
+                        if index == eShStrNdx && (shType /= 3 || shSize <= 0)
+                          then ioReturn (Left "invalid ELF64 section string table")
+                          else
+                            if shType == 2
+                              then
+                                if shEntSize /= 24 || shSize < 24 || remInt shSize 24 /= 0 || shLink == 0 || shLink >= eShNum || shInfo < 1 || shInfo > shSize / 24
+                                  then ioReturn (Left "invalid ELF64 symbol table")
+                                  else do
+                                    linkType <- word (eShOff + shLink * 64 + 4)
+                                    if linkType /= 3
+                                      then ioReturn (Left "invalid ELF64 symbol table")
+                                      else walk (index + 1)
+                              else
+                                if shType == 4
+                                  then
+                                    if shEntSize /= 24 || remInt shSize 24 /= 0 || shLink == 0 || shLink >= eShNum || shInfo == 0 || shInfo >= eShNum
+                                      then ioReturn (Left "invalid ELF64 relocation table")
+                                      else do
+                                        linkType <- word (eShOff + shLink * 64 + 4)
+                                        infoType <- word (eShOff + shInfo * 64 + 4)
+                                        infoSize <- wide (eShOff + shInfo * 64 + 32)
+                                        if linkType /= 2 || (infoType /= 1 && infoType /= 8) || (shSize > 0 && infoSize <= 0)
+                                          then ioReturn (Left "invalid ELF64 relocation table")
+                                          else walk (index + 1)
+                                  else walk (index + 1)
+      if magic == 0x464c457f
+        && eiClass == 2
+        && eiData == 1
+        && eiVersion == 1
+        && eType == 1
+        && eMachine == expectedMachine
+        && eVersion == 1
+        && eEhSize == 64
+        && eShEntSize == 64
+        && eShNum > 0
+        && eShStrNdx > 0
+        && eShStrNdx < eShNum
+        && eShOff >= 64
+        && andInt eShOff 7 == 0
+        && eShOff <= size
+        && eShNum <= (size - eShOff) / 64
+        then walk 0
+        else ioReturn (Left ("expected a " ++ description ++ " ELF64 object"))
+
 checkObjectFor :: Target.Target -> ByteArray -> IO (Either String ())
 checkObjectFor target bytes = case target of
   Target.TargetDarwinArm64 -> checkMachOArm64 bytes
+  Target.TargetLinuxArm64 -> checkELF64 183 "Linux arm64" bytes
 
 checkObject :: ByteArray -> IO (Either String ())
 checkObject = checkObjectFor Target.defaultTarget

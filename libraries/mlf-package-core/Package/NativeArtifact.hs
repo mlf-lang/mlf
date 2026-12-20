@@ -557,7 +557,7 @@ activeTargetFor directTarget path expected = do
           Just required -> do
             S.ensure
               (Target.matchesTargetTriple required triple && O.starts (Target.targetDataLayoutPrefix required) layout)
-              (Target.unsupportedTripleMessage triple)
+              (Target.unsupportedTripleForMessage required triple)
             S.ensure
               (S.not (J.has "ncg" target) && J.equal J.empty (J.getObject "profile" target))
               "an external --ncg or LLVM PGO target cannot authorize mlf-ncg"
@@ -632,25 +632,74 @@ checkInterfaces graph hashes owner row = do
       closure
   Right ()
 
+-- Lightweight target header check for pinned native provider objects.
+-- Compatible with both mlf-ncg and same-target LLVM objects (no fixed 11-section assumption).
+checkProviderObject :: Maybe Target.Target -> ByteArray -> Int -> IO (Either String ())
+checkProviderObject expectedTarget bytes size = case expectedTarget of
+  Nothing -> ioReturn (Right ())
+  Just target ->
+    let half offset = do
+          a <- readByteArray bytes offset
+          b <- readByteArray bytes (offset + 1)
+          ioReturn (a + shiftLInt b 8)
+        word offset = do
+          a <- readByteArray bytes offset
+          b <- readByteArray bytes (offset + 1)
+          c <- readByteArray bytes (offset + 2)
+          d <- readByteArray bytes (offset + 3)
+          ioReturn (a + shiftLInt b 8 + shiftLInt c 16 + shiftLInt d 24)
+     in case target of
+          Target.TargetDarwinArm64 ->
+            if size < 32
+              then ioReturn (Left "native object target mismatch: expected Darwin arm64 Mach-O object")
+              else do
+                magic <- word 0
+                cpu <- word 4
+                kind <- word 12
+                ioReturn
+                  ( S.ensure
+                      (magic == 4277009103 && cpu == 16777228 && kind == 1)
+                      "native object target mismatch: expected Darwin arm64 Mach-O object"
+                  )
+          Target.TargetLinuxArm64 ->
+            if size < 64
+              then ioReturn (Left "native object target mismatch: expected Linux arm64 ELF64 object")
+              else do
+                magic <- word 0
+                eiClass <- readByteArray bytes 4
+                eiData <- readByteArray bytes 5
+                eiVersion <- readByteArray bytes 6
+                eType <- half 16
+                eMachine <- half 18
+                eVersion <- word 20
+                ioReturn
+                  ( S.ensure
+                      (magic == 0x464c457f && eiClass == 2 && eiData == 1 && eiVersion == 1 && eType == 1 && eMachine == 183 && eVersion == 1)
+                      "native object target mismatch: expected Linux arm64 ELF64 object"
+                  )
+
 -- The object is a binary file with no crate syntax. Read failures are local
 -- eligibility misses just like digest mismatches, including raced removal.
-verifyObject :: (String, String) -> IO (Either String ())
-verifyObject (path, expected) = do
+verifyObject :: Maybe Target.Target -> (String, String) -> IO (Either String ())
+verifyObject expectedTarget (path, expected) = do
   (error, bytes) <- readByteFileOrError path 1152921504606846975
   if S.not (eqString error "")
     then ioReturn (Left (path ++ ": " ++ error))
     else do
       size <- lengthByteArray bytes
       actual <- byteArrayDigest bytes
-      ioReturn (S.ensure (size > 0 && eqString expected actual) ("native object SHA-256 mismatch: " ++ path))
+      if S.not (size > 0 && eqString expected actual)
+        then ioReturn (Left ("native object SHA-256 mismatch: " ++ path))
+        else checkProviderObject expectedTarget bytes size
 
 readProvider ::
+  Maybe Target.Target ->
   Either String () ->
   Map String Artifact.CrateInterface ->
   Map String (Either String String) ->
   (String, J.Json) ->
   IO Pinned
-readProvider target graph hashes (owner, row) = do
+readProvider expectedTarget target graph hashes (owner, row) = do
   let symbol = S.either (\_ -> "") S.id (pinText "identity" row)
       checked = if J.has "checked" row then S.either (\_ -> Nothing) Just (filePin (J.get "checked" row)) else Nothing
       ownerInterfaceDigest = case S.find
@@ -682,7 +731,7 @@ readProvider target graph hashes (owner, row) = do
           if S.not (J.equal (J.get "status" contract) (J.str "eligible"))
             then ioReturn (Left (J.getText "reason" "unsupported native crate" contract))
             else do
-              verified <- verifyObject object
+              verified <- verifyObject expectedTarget object
               ioReturn (S.mapEither (\_ -> (contract, object)) verified)
   ioReturn (PinnedWithUnfoldings owner symbol checked unfoldingsPin result)
 
@@ -724,7 +773,7 @@ readPinnedPlanGuarded protect directTarget headers path digest target rows = do
                 required = S.bindEither current (\_ -> Artifact.dependencyClosure graph [] [] owners)
                 wanted = Set.fromList compareString (S.either (\_ -> []) (S.map Artifact.crateId) required)
             proofs <- S.mapM (headerProofWith headers) (S.filter (\(_, iface) -> Set.member compareString (Artifact.crateId iface) wanted) rows)
-            admitted <- S.mapM (readProvider current graph (M.fromList compareString proofs)) providers
+            admitted <- S.mapM (readProvider directTarget current graph (M.fromList compareString proofs)) providers
             ioReturn (Right admitted)
       -- Legacy LLVM requests may fall back to checked dependencies when a
       -- target is unavailable. A direct object is tied to one target and

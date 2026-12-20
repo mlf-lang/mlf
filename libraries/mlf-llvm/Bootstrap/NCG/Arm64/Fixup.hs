@@ -16,7 +16,7 @@ import MLF.Primitive
 
 -- AAddress owns two consecutive instruction words and two relocations.
 -- Preserve the pair until the writer has resolved the destination once.
-data Relocation = Branch26 | PagePair !Int | Absolute64
+data Relocation = Call26 | Jump26 | PagePair !Int | Absolute64
 -- Keep one strict node per reference so that adding a symbol does not
 -- retain a list cell and a suspended record for each use.
 data Fixups = NoFixups | Fixup !Int !String !Relocation !Fixups
@@ -109,8 +109,8 @@ encodePositioned (Code start prior oldRefs) (Positioned size targets instruction
             let next rs = if pending < 0 then emit labels end (pc + 4) words word rs rest
                           else emit labels end (pc + 4) (CodePair word pending words) (0 - 1) rs rest
              in seq word (case i of
-                  ABL name -> next (Fixup (start + pc) name Branch26 refs)
-                  ABTail name -> next (Fixup (start + pc) name Branch26 refs)
+                  ABL name -> next (Fixup (start + pc) name Call26 refs)
+                  ABTail name -> next (Fixup (start + pc) name Jump26 refs)
                   AAddress d name ->
                     let reg = E.index d
                         load = 0xf9400000 + 33 * reg

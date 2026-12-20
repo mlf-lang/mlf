@@ -19,7 +19,7 @@ import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
 
-data Env = Env Allocation Frame (Maybe Frame)
+data Env = Env !Arm64ABI Allocation Frame (Maybe Frame)
 
 data Source = At Place | Number Int | Address String
 
@@ -28,7 +28,7 @@ data Transfer = Transfer Place Source
 -- Homes are always full-width. A W-register write canonicalizes the
 -- 64-bit home. An incoming narrow ABI value is normalized explicitly.
 location :: Env -> Int -> Place
-location (Env (Allocation homes _ _) frame _) v =
+location (Env _ (Allocation homes _ _) frame _) v =
   case lookupReg v homes of
     Just (GP n) -> Register (X n)
     Just (FP n) -> Register (D n)
@@ -221,7 +221,9 @@ receive env bindings = case bindings of
 
 receiveMany :: Env -> [(Int, LowType)] -> [A64Inst]
 receiveMany env bindings =
-  let step (v, ty) loc rest = case rest of
+  let variant = case env of
+        Env abi _ _ _ -> abi
+      step (v, ty) loc rest = case rest of
         Moves early moves late ->
           let dst = location env v
            in case loc of
@@ -233,22 +235,32 @@ receiveMany env bindings =
                 Stack off ->
                   let bits = stackWidth ty
                       offset = case env of
-                        Env _ frame _ -> frameSize frame + off
+                        Env _ _ frame _ -> frameSize frame + off
                       temp = if bits < 64 then W 8 else X 8
                       prepare = stackAccess True bits temp (X 9) offset
                       mask = if bitWidth ty == 1 then [AAndI (W 8) (W 8) 1] else []
                       put = transfer (Transfer dst (At (Register (X 8))))
                    in Moves early moves (L.append prepare (L.append mask (L.append put late)))
-   in case arguments (L.map L.snd bindings) of
+   in case argumentsFor variant (L.map L.snd bindings) of
         Arguments places _ -> case pairMoves step bindings places of
           Moves early moves late -> L.append early (L.append (parallel moves) late)
 
 pairMoves :: forall a. (a -> Place -> Moves -> Moves) -> [a] -> [Place] -> Moves
-pairMoves step xs slots = case xs of
-  [] -> Moves [] [] []
-  x : more -> case slots of
-    [] -> Moves [] [] []
-    p : rest -> step x p (pairMoves step more rest)
+pairMoves step xs slots =
+  let zipRev acc as ps =
+        seq
+          acc
+          ( case as of
+              [] -> acc
+              x : more -> case ps of
+                [] -> acc
+                p : rest -> zipRev ((x, p) : acc) more rest
+          )
+      foldMoves acc pairs = case acc of
+        Moves _ _ _ -> case pairs of
+          [] -> acc
+          (x, p) : rest -> foldMoves (step x p acc) rest
+   in foldMoves (Moves [] [] []) (zipRev [] xs slots)
 
 -- Stack arguments must be written before register arguments overwrite
 -- any of their sources. A true tail call uses the incoming stack area.
@@ -269,13 +281,15 @@ send env base args = case args of
 
 sendMany :: Env -> Int -> [(LowType, Operand)] -> [A64Inst]
 sendMany env base args =
-  let step (ty, arg) loc rest = case rest of
+  let variant = case env of
+        Env abi _ _ _ -> abi
+      step (ty, arg) loc rest = case rest of
         Moves early moves late ->
           let x = source env arg
            in case loc of
                 Register _ -> Moves early (Transfer loc x : moves) late
                 Stack off -> Moves (L.append (store (stackWidth ty) (base + off) x) early) moves late
-   in case arguments (L.map L.fst args) of
+   in case argumentsFor variant (L.map L.fst args) of
         Arguments places _ -> case pairMoves step args places of
           Moves early moves _ -> L.append early (parallel moves)
 
@@ -296,11 +310,11 @@ callTarget jump src args = case src of
 
 invoke :: Env -> Bool -> Operand -> [(LowType, Operand)] -> [(Int, LowType)] -> [A64Inst]
 invoke env tail target args results = case env of
-  Env _ frame transient ->
+  Env abi _ frame transient ->
     let save code = case transient of
           Nothing -> code
           Just tmp -> if tail then code else L.append (prologue tmp) (L.append code (epilogue tmp))
-        jump = tail && canTail frame args
+        jump = tail && canTailFor abi frame args
         pass = send env (if jump then frameSize frame else 0) args
         finish call =
           if jump

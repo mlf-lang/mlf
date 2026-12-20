@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Generate Mach-O helpers with both hosts, then link and stress the real runtime."""
+"""Generate Mach-O or ELF64 helpers with both hosts, then link and stress the real runtime."""
 
 import argparse
 import hashlib
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 
@@ -30,11 +32,13 @@ def exercise(directory, obj):
     library = directory / "mlf_runtime.o"
     cflags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "gmp"], text=True))
     libs = shlex.split(subprocess.check_output(["pkg-config", "--libs", "gmp"], text=True))
-    cc = ["/usr/bin/clang", "-O2", "-I", runtime]
+    clang = shutil.which("clang") or "/usr/bin/clang"
+    cc = [clang, "-O2", "-I", runtime]
     subprocess.run([*cc, *cflags, "-c", runtime / "mlf_runtime.c", "-o", library], check=True)
     exe = directory / "test"
+    extra_libs = ["-lm"] if platform.system() == "Linux" else []
     subprocess.run([*cc, "-Wall", "-Wextra", "-Werror", HERE / "caller.c", library, obj,
-                    *libs, "-o", exe], check=True)
+                    *libs, *extra_libs, "-o", exe], check=True)
     for enabled in (0, 1):
         env = dict(os.environ, MLF_GC_VERIFY="2", MLF_NURSERY_MB="1", MLF_NURSERY=str(enabled),
                    MLF_NURSERY_DISABLE=str(1 - enabled))
@@ -88,11 +92,16 @@ def run(args, directory):
         ROOT / "host/ghc/cbits/host.c", ROOT / "runtime/mlf_process_supervisor.c",
         "-o", host,
     ], cwd=build, check=True)
-    ghc = generate(directory, [host], "ghc")
+    is_linux = platform.system() == "Linux"
+    target_args = ["aarch64-unknown-linux-gnu"] if is_linux else []
+    ghc = generate(directory, [host, *target_args], "ghc")
     seed = [args.emlf.resolve(), "--no-prelude"]
     for path in paths:
         seed.extend(["-i", path])
-    mlf = generate(directory, [*seed, "--run", source], "seed")
+    seed_cmd = [*seed, "--run", source]
+    if target_args:
+        seed_cmd.extend(["--", *target_args])
+    mlf = generate(directory, seed_cmd, "seed")
     code = mlf.read_bytes()
     if code != ghc.read_bytes():
         raise ValueError("native runtime object differs between GHC and MLF")

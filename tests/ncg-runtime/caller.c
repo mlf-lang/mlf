@@ -1,27 +1,33 @@
-/* Darwin ABI oracle. These symbols are the actual LowIR helper definitions,
+/* Cross-platform ABI oracle. These symbols are the actual LowIR helper definitions,
  * with export visibility for this test only. */
 #include "mlf_runtime.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
+#ifdef __APPLE__
+#define MLF_ASM(name) __asm__("_" name)
+#else
+#define MLF_ASM(name) __asm__(name)
+#endif
+
 typedef MlfValue V;
-extern V *force(V *) __asm__("_mlf.force");
-extern V *force_app(V *, V *) __asm__("_mlf.force.application");
-extern V *thunk(MlfCode, MlfEnv *) __asm__("_mlf.thunk.inline");
-extern V *thunk2(MlfCode, V *, V *) __asm__("_mlf.allocate.thunk.fill.2");
-extern V *closure(MlfCode, MlfEnv *) __asm__("_mlf.closure.inline");
-extern V *closure1(MlfCode, V *) __asm__("_mlf.closure.capture.1");
-extern V *application(V *, V *) __asm__("_mlf.application.inline");
-extern V *pair(int64_t, V *, V *) __asm__("_mlf.construct.2");
-extern V *unary(int64_t, V *) __asm__("_mlf.construct.1");
-extern V *wide(int64_t, uint64_t) __asm__("_mlf.construct.wide");
-extern V *rows(const uintptr_t *, size_t, int64_t, int64_t, V *) __asm__("_mlf.construct.rows.2");
+extern V *force(V *) MLF_ASM("mlf.force");
+extern V *force_app(V *, V *) MLF_ASM("mlf.force.application");
+extern V *thunk(MlfCode, MlfEnv *) MLF_ASM("mlf.thunk.inline");
+extern V *thunk2(MlfCode, V *, V *) MLF_ASM("mlf.allocate.thunk.fill.2");
+extern V *closure(MlfCode, MlfEnv *) MLF_ASM("mlf.closure.inline");
+extern V *closure1(MlfCode, V *) MLF_ASM("mlf.closure.capture.1");
+extern V *application(V *, V *) MLF_ASM("mlf.application.inline");
+extern V *pair(int64_t, V *, V *) MLF_ASM("mlf.construct.2");
+extern V *unary(int64_t, V *) MLF_ASM("mlf.construct.1");
+extern V *wide(int64_t, uint64_t) MLF_ASM("mlf.construct.wide");
+extern V *rows(const uintptr_t *, size_t, int64_t, int64_t, V *) MLF_ASM("mlf.construct.rows.2");
 extern V *strides(int64_t, int64_t, int64_t, int64_t, size_t, int64_t,
-                  int64_t, V *) __asm__("_mlf.construct.strides.2");
-extern V *eq_string(V *, V *) __asm__("_mlf.eq.string");
-extern V *cmp_string(V *, V *) __asm__("_mlf.compare.string");
-extern V *chain(MlfEnv *, V *, int64_t, const void *) __asm__("_mlf.closure.chain");
+                  int64_t, V *) MLF_ASM("mlf.construct.strides.2");
+extern V *eq_string(V *, V *) MLF_ASM("mlf.eq.string");
+extern V *cmp_string(V *, V *) MLF_ASM("mlf.compare.string");
+extern V *chain(MlfEnv *, V *, int64_t, const void *) MLF_ASM("mlf.closure.chain");
 
 extern V *fixture_text(void), *fixture_pair(void), *fixture_add(void), *fixture_wide(void);
 extern V *fixture_zero(void), *fixture_large(void), *fixture_multi(void);
@@ -100,9 +106,9 @@ V *fixture_pick(MlfEnv *env, V *arg) {
 }
 
 extern V *thunk7(MlfCode, V *, V *, V *, V *, V *, V *, V *)
-    __asm__("_mlf.allocate.thunk.fill.7");
+    MLF_ASM("mlf.allocate.thunk.fill.7");
 extern V *closure7(MlfCode, V *, V *, V *, V *, V *, V *, V *)
-    __asm__("_mlf.closure.capture.7");
+    MLF_ASM("mlf.closure.capture.7");
 
 static V *last_capture(MlfEnv *env, V *arg) {
     uint16_t count;
@@ -175,9 +181,9 @@ static void clients(void) {
     }
 }
 
-extern V *text_code(V *, V *) __asm__("_mlf.code.string");
-extern V *text_len(V *) __asm__("_mlf.length.string");
-extern V *text_utf(V *) __asm__("_mlf.length.utf8");
+extern V *text_code(V *, V *) MLF_ASM("mlf.code.string");
+extern V *text_len(V *) MLF_ASM("mlf.length.string");
+extern V *text_utf(V *) MLF_ASM("mlf.length.utf8");
 
 static int text_order;
 static V *defer_text(MlfEnv *env, V *arg) {
@@ -248,12 +254,12 @@ static void compare_bytes(void) {
     assert(cmp_string(promise,rhs) == small(0) && text_calls == 2);
 }
 
-extern V *st_return(V *) __asm__("_mlf.st.return");
-extern V *st_new(V *,V *) __asm__("_mlf.st.new");
-extern V *st_read(V *,V *) __asm__("_mlf.st.read");
-extern V *st_write(V *,V *,V *) __asm__("_mlf.st.write");
-extern V *st_length(V *) __asm__("_mlf.st.length");
-extern V *st_freeze(V *) __asm__("_mlf.st.freeze");
+extern V *st_return(V *) MLF_ASM("mlf.st.return");
+extern V *st_new(V *,V *) MLF_ASM("mlf.st.new");
+extern V *st_read(V *,V *) MLF_ASM("mlf.st.read");
+extern V *st_write(V *,V *,V *) MLF_ASM("mlf.st.write");
+extern V *st_length(V *) MLF_ASM("mlf.st.length");
+extern V *st_freeze(V *) MLF_ASM("mlf.st.freeze");
 
 static V *pass_action(MlfEnv *env, V *arg) {
     assert(!env);
@@ -449,8 +455,8 @@ static void chains(void) {
     assert(mlf_apply3(direct, small(3), small(4), small(5)) == small(5));
 }
 
-extern int64_t shared_tag(V *) __asm__("_mlf.tag");
-extern V *shared_field(V *,uint64_t) __asm__("_mlf.field");
+extern int64_t shared_tag(V *) MLF_ASM("mlf.tag");
+extern V *shared_field(V *,uint64_t) MLF_ASM("mlf.field");
 extern int64_t fixture_tag(V *);
 extern V *fixture_read(V *), *fixture_last(V *), *fixture_slot(V *), *fixture_case(V *);
 
@@ -781,6 +787,26 @@ static void constructors(void) {
     assert(list == empty);
 }
 
+#define STACK_ARGS int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h, \
+    double i, double j, double k, double l, double m, double n, double o, double p, \
+    uint8_t q, uint16_t r, uint32_t s, uint64_t t, double u, uint16_t v, uint8_t w
+
+extern int64_t fixture_stack_args(STACK_ARGS);
+extern int64_t fixture_stack_from_zero(void);
+
+int64_t fixture_stack_oracle(STACK_ARGS) {
+    assert(a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6 && g == 7 && h == 8);
+    assert(i == 9 && j == 10 && k == 11 && l == 12 && m == 13 && n == 14 && o == 15 && p == 16);
+    assert(q == 17 && r == 18 && s == 19 && t == 20 && u == 21 && v == 22 && w == 23);
+    return 101;
+}
+
+static void stack_args(void) {
+    assert(fixture_stack_args(8, 7, 6, 5, 4, 3, 2, 1, 16, 15, 14, 13, 12, 11, 10, 9,
+                              17, 18, 19, 20, 21, 22, 23) == 101);
+    assert(fixture_stack_from_zero() == 101);
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
     mlf_set_args(argc, argv);
@@ -792,6 +818,7 @@ int main(int argc, char **argv) {
         invalid(argv[1], !strcmp(argv[2],"direct"));
         return 0;
     }
+    stack_args();
     integers();
     projections();
     text_indices();
