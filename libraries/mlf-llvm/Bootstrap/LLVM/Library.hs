@@ -31,6 +31,8 @@ module Bootstrap.LLVM.Library
     emitClosedCrateLibraryWithImports,
     emitClosedCrateLibraryWithDirect,
     emitClosedCrateLibraryWithDirectAndFacts,
+    prepareClosedCrateLibraryWithDirectAndFacts,
+    emitPreparedLibrary,
     emitCrateLibrary,
     emitCrateProgram,
     emitCrateExecutable,
@@ -38,6 +40,8 @@ module Bootstrap.LLVM.Library
     emitCrateExecutableWithDirectFallbacks,
     emitCrateExecutableWithDirectFallbacksAndFacts,
     emitCrateExecutableWithDirectWorkersAndFacts,
+    prepareCrateExecutableWithDirectWorkersAndFacts,
+    emitPreparedRoot,
     crateConstructorTags,
   )
 where
@@ -55,6 +59,7 @@ import qualified Bootstrap.LLVM.Optimize as Optimize
 import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.Native.Prepare as Native
 import qualified Bootstrap.RuntimeIR as IR
 import qualified Bootstrap.Set as S
 import Bootstrap.Std
@@ -235,79 +240,69 @@ libraryTerm layout linked = do
     "native library independent product check changed type"
   Right combined
 
-typeNames :: XType -> Set String
-typeNames ty = case ty of
-  XCon name arguments -> S.insert compareString name (S.unions compareString (map typeNames arguments))
-  XArrow a b -> S.union compareString (typeNames a) (typeNames b)
-  XApply a b -> S.union compareString (typeNames a) (typeNames b)
-  XForall _ bound body -> S.union compareString (typeNames bound) (typeNames body)
-  _ -> S.empty
+-- Accumulate nominal references in one set. The same type can appear in
+-- many annotations, arguments and export rows. Repeated occurrences do
+-- not need a new path through the set or unions of intermediate trees.
+recordName :: Set String -> String -> Set String
+recordName seen name =
+  if S.member compareString name seen then seen else S.insert compareString name seen
 
-fieldNames :: Field -> Set String
-fieldNames field = case field of
-  Parameter _ -> S.empty
-  Function a b -> S.union compareString (fieldNames a) (fieldNames b)
-  Applied name arguments -> S.insert compareString name (S.unions compareString (map fieldNames arguments))
-  Application a b -> S.union compareString (fieldNames a) (fieldNames b)
-  Quantified _ _ body -> fieldNames body
+typeNames :: Set String -> XType -> Set String
+typeNames seen ty = seq seen (case ty of
+  XCon name arguments -> foldlStrict typeNames (recordName seen name) arguments
+  XArrow a b -> typeNames (typeNames seen a) b
+  XApply a b -> typeNames (typeNames seen a) b
+  XForall _ bound body -> typeNames (typeNames seen bound) body
+  _ -> seen)
 
-declarationNames :: DataDecl -> Set String
-declarationNames declaration =
-  S.insert
-    compareString
-    (D.datatypeName declaration)
-    ( S.unions
-        compareString
-        ( concatMap
-            (\constructor -> map fieldNames (D.constructorFields constructor))
-            (D.datatypeConstructors declaration)
-        )
-    )
+fieldNames :: Set String -> Field -> Set String
+fieldNames seen field = seq seen (case field of
+  Parameter _ -> seen
+  Function a b -> fieldNames (fieldNames seen a) b
+  Applied name arguments -> foldlStrict fieldNames (recordName seen name) arguments
+  Application a b -> fieldNames (fieldNames seen a) b
+  Quantified _ _ body -> fieldNames seen body)
 
-proofNames :: XComputation -> Set String
-proofNames proof = case proof of
-  XBottom ty -> typeNames ty
-  XInner body -> proofNames body
-  XOuter _ body -> proofNames body
-  XThen a b -> S.union compareString (proofNames a) (proofNames b)
-  _ -> S.empty
+declarationNames :: Set String -> DataDecl -> Set String
+declarationNames seen declaration =
+  foldlStrict
+    (\current constructor -> foldlStrict fieldNames current (D.constructorFields constructor))
+    (recordName seen (D.datatypeName declaration))
+    (D.datatypeConstructors declaration)
 
-termNames :: XTerm -> Set String
-termNames source =
-  let join = S.unions compareString
-   in case source of
-        XAbs _ annotation body -> join [typeNames annotation, termNames body]
-        XApp a b -> join [termNames a, termNames b]
-        XTypeAbs _ bound body -> join [typeNames bound, termNames body]
-        XInstantiationSpine _ rows ->
-          join
-            ( concatMap
-                ( \(constructor, _, value) ->
-                    [S.singleton constructor, termNames value]
-                )
-                rows
-            )
-        XTypeApp body proof -> join [termNames body, proofNames proof]
-        XLet _ rhs body -> join [termNames rhs, termNames body]
-        XLetRec definitions body -> join (termNames body : concatMap (\(_, annotation, rhs) -> [typeNames annotation, termNames rhs]) definitions)
-        XPrimitive _ arguments -> join (map typeNames arguments)
-        XConstructor _ arguments -> join (map typeNames arguments)
-        XCase subject result alternatives -> join (termNames subject : typeNames result : map (\(XAlternative _ body) -> termNames body) alternatives)
-        XWithData ds body -> join (termNames body : map declarationNames ds)
-        _ -> S.empty
+proofNames :: Set String -> XComputation -> Set String
+proofNames seen proof = seq seen (case proof of
+  XBottom ty -> typeNames seen ty
+  XInner body -> proofNames seen body
+  XOuter _ body -> proofNames seen body
+  XThen a b -> proofNames (proofNames seen a) b
+  _ -> seen)
+
+termNames :: Set String -> XTerm -> Set String
+termNames seen source = seq seen (case source of
+  XAbs _ annotation body -> termNames (typeNames seen annotation) body
+  XApp a b -> termNames (termNames seen a) b
+  XTypeAbs _ bound body -> termNames (typeNames seen bound) body
+  XInstantiationSpine _ rows ->
+    foldlStrict (\current (constructor, _, value) -> termNames (recordName current constructor) value) seen rows
+  XTypeApp body proof -> proofNames (termNames seen body) proof
+  XLet _ rhs body -> termNames (termNames seen rhs) body
+  XLetRec definitions body ->
+    foldlStrict (\current (_, annotation, rhs) -> termNames (typeNames current annotation) rhs) (termNames seen body) definitions
+  XPrimitive _ arguments -> foldlStrict typeNames seen arguments
+  XConstructor _ arguments -> foldlStrict typeNames seen arguments
+  XCase subject result alternatives ->
+    foldlStrict (\current (XAlternative _ body) -> termNames current body) (typeNames (termNames seen subject) result) alternatives
+  XWithData ds body -> foldlStrict declarationNames (termNames seen body) ds
+  _ -> seen)
 
 checkedTypeNames :: ExportLayout -> Checked.CheckedTerm -> [String]
 checkedTypeNames layout checked =
-  S.toList
-    ( S.unions
-        compareString
-        [ termNames (Checked.term checked),
-          typeNames (Checked.typeOf checked),
-          S.unions compareString (map (\(_, _, ty) -> typeNames ty) (exports layout)),
-          S.unions compareString (map declarationNames (append D.builtinDeclarations (declarations layout))),
-          S.fromList compareString (M.keys D.primitiveKinds)
-        ]
-    )
+  let body = termNames S.empty (Checked.term checked)
+      product = typeNames body (Checked.typeOf checked)
+      rows = foldlStrict (\current (_, _, ty) -> typeNames current ty) product (exports layout)
+      declared = foldlStrict declarationNames rows (append D.builtinDeclarations (declarations layout))
+   in S.toList (foldlStrict recordName declared (M.keys D.primitiveKinds))
 
 libraryTypeNames :: ExportLayout -> Checked.LinkedSpine -> Either String [String]
 libraryTypeNames layout linked = mapEither (checkedTypeNames layout) (libraryTerm layout linked)
@@ -711,7 +706,22 @@ emitClosedCrateLibraryWithDirectAndFacts ::
   IntMap Build.DirectWorker ->
   ClosedCrate ->
   Either String ([String], [Codegen.DirectWorkerExport], Set String)
-emitClosedCrateLibraryWithDirectAndFacts
+emitClosedCrateLibraryWithDirectAndFacts strictRows newtypeRows importKeys localKeyIds importCount logicalCount outer direct closed = do
+  prepared <- prepareClosedCrateLibraryWithDirectAndFacts strictRows newtypeRows importKeys localKeyIds importCount logicalCount outer direct closed
+  emitPreparedLibrary prepared
+
+prepareClosedCrateLibraryWithDirectAndFacts ::
+  [(String, [Bool], String)] ->
+  [(String, String, String)] ->
+  IntMap String ->
+  [(String, Int)] ->
+  Int ->
+  Int ->
+  Bool ->
+  IntMap Build.DirectWorker ->
+  ClosedCrate ->
+  Either String Native.PreparedNativeUnit
+prepareClosedCrateLibraryWithDirectAndFacts
   strictRows
   newtypeRows
   importKeys
@@ -766,14 +776,7 @@ emitClosedCrateLibraryWithDirectAndFacts
             live = if importCount <= 0 then S.empty else Optimize.free body
             indexed = zip (range 0 (importCount - 1)) importNames
             liveIndexed = filter (\(_, name) -> S.member Optimize.compareName name live) indexed
-            staticMap =
-              IM.fromList
-                ( map
-                    ( \(i, name) ->
-                        (Optimize.nameId name, importSlotExpr prefix importCount exportCount i)
-                    )
-                    liveIndexed
-                )
+            importSlots = IM.fromList (map (\(i, name) -> (Optimize.nameId name, i)) liveIndexed)
             directMap =
               IM.fromList
                 ( mapMaybe
@@ -783,9 +786,7 @@ emitClosedCrateLibraryWithDirectAndFacts
                     )
                     liveIndexed
                 )
-            static = Build.staticBindingsWithDirect staticMap IM.empty directMap IM.empty
-            plans = crateFamilyPlans tags ds
-            families = crateExhaustiveness ds
+            bindings = Native.NativeBindings importSlots IM.empty directMap IM.empty
             codegenFacts =
               finishLibraryCodegenFacts
                 ctorFacts
@@ -794,20 +795,33 @@ emitClosedCrateLibraryWithDirectAndFacts
                 importKeys
                 liveIndexed
                 origins
-        (entry, llvm, exportedDirect, usedDirect) <-
-          Codegen.generatePreparedProgramWithDirectFamiliesFacts codegenFacts static families prefix exportSlots False S.empty tags plans body
-        Right
-          ( chunks
-              ( concat
-                  [ crateHeader,
-                    llvm,
-                    [LLVM.abiDeclaration, LLVM.rootsDeclaration],
-                    libraryAdapter prefix importCount exportCount (map fst liveIndexed) entry effectivePaths
-                  ]
-              ),
-            exportedDirect,
-            usedDirect
-          )
+            prepared = Native.prepareBody body tags (LLVM.entryFamilies ds) codegenFacts bindings
+            plan = Native.LibraryEntry prefix importCount exportCount (map fst liveIndexed) effectivePaths exportSlots
+        Right (Native.PreparedNativeUnit prepared plan)
+
+emitPreparedLibrary ::
+  Native.PreparedNativeUnit ->
+  Either String ([String], [Codegen.DirectWorkerExport], Set String)
+emitPreparedLibrary (Native.PreparedNativeUnit (Native.NativeBody body tags plans families facts (Native.NativeBindings slots factories direct fallbacks)) plan) =
+  case plan of
+    Native.LibraryEntry prefix importCount exportCount liveSlots paths exportSlots -> do
+      let globals = IM.map (importSlotExpr prefix importCount exportCount) slots
+          static = Build.staticBindingsWithDirect globals factories direct fallbacks
+      (entry, llvm, exportedDirect, usedDirect) <-
+        Codegen.generatePreparedProgramWithDirectFamiliesFacts facts static families prefix exportSlots False S.empty tags plans body
+      Right
+        ( chunks
+            ( concat
+                [ crateHeader,
+                  llvm,
+                  [LLVM.abiDeclaration, LLVM.rootsDeclaration],
+                  libraryAdapter prefix importCount exportCount liveSlots entry paths
+                ]
+            ),
+          exportedDirect,
+          usedDirect
+        )
+    _ -> Left "native library emitter expected a library entry"
 
 crateParameters selected term ty = case selected of
   [] -> Right ([], ty)
@@ -854,6 +868,19 @@ emitCrateExecutableWithDirectFallbacksAndFacts ::
   Either String [String]
 emitCrateExecutableWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds =
   emitCrateExecutableWithDirectWorkersAndFacts strictRows newtypeRows localKeyIds IM.empty
+
+prepareCrateExecutableWithDirectWorkersAndFacts ::
+  [(String, [Bool], String)] ->
+  [(String, String, String)] ->
+  [(String, Int)] ->
+  IntMap Build.DirectWorker ->
+  [(ExportLayout, String, Int)] ->
+  [(String, Int)] ->
+  Map String [(Int, Int)] ->
+  Checked.CheckedTerm ->
+  Either String Native.PreparedNativeUnit
+prepareCrateExecutableWithDirectWorkersAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers =
+  prepareCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers T.checkExecutableType
 
 emitCrateExecutableWithDirectWorkersAndFacts ::
   [(String, [Bool], String)] ->
@@ -929,6 +956,22 @@ emitCrateRootWithDirectFallbacksAndFacts ::
   Checked.CheckedTerm ->
   Either String [String]
 emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers validate selected fallbackStubs factoryFallbacks checked = do
+  prepared <-
+    prepareCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers validate selected fallbackStubs factoryFallbacks checked
+  emitPreparedRoot prepared
+
+prepareCrateRootWithDirectFallbacksAndFacts ::
+  [(String, [Bool], String)] ->
+  [(String, String, String)] ->
+  [(String, Int)] ->
+  IntMap Build.DirectWorker ->
+  (XType -> Either String ()) ->
+  [(ExportLayout, String, Int)] ->
+  [(String, Int)] ->
+  Map String [(Int, Int)] ->
+  Checked.CheckedTerm ->
+  Either String Native.PreparedNativeUnit
+prepareCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawDirectWorkers validate selected fallbackStubs factoryFallbacks checked = do
   let plain = map (\(layout, key, _) -> (layout, key)) selected
       arities = map (\(_, _, arity) -> arity) selected
       parts = checkedParts checked
@@ -982,8 +1025,6 @@ emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawD
               )
               IM.empty
               (IM.toList origins)
-      plans = crateFamilyPlans tags ds
-      families = crateExhaustiveness ds
       codegenFacts =
         finishLibraryCodegenFacts
           ctorFacts
@@ -992,20 +1033,14 @@ emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawD
           IM.empty
           []
           origins
+      root term factories fallbacks getters initializers stubs arguments =
+        let direct = saturatedDirectOnly directMap term
+            bindings = Native.NativeBindings IM.empty factories direct fallbacks
+            prepared = Native.prepareBody term tags (LLVM.entryFamilies ds) codegenFacts bindings
+            plan = Native.RootEntry (LLVM.ioType result) getters initializers stubs arguments
+         in Native.PreparedNativeUnit prepared plan
   if all (\arity -> arity == 0) arities
-    then do
-      let safeDirect = saturatedDirectOnly directMap optimized
-          static = Build.staticBindingsWithDirect IM.empty IM.empty safeDirect IM.empty
-      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts static families False S.empty tags plans optimized
-      Right
-        ( chunks
-            ( concat
-                [ crateHeader,
-                  snd generated,
-                  rootAdapter (map crateSymbol (M.elems layouts)) [] [] (fst generated) imports (LLVM.ioType result)
-                ]
-            )
-        )
+    then Right (root optimized IM.empty IM.empty (map crateSymbol (M.elems layouts)) [] [] imports)
     else do
       (binders, stripped) <- stripOuterAbs (length plain) optimized
       let rows = zip binders (zip imports arities)
@@ -1034,18 +1069,25 @@ emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds rawD
                   factoryRows
               )
           finalTerm = IR.mkLam (map (\n -> (n, IR.RepPtr)) (map fst zeroRows)) stripped
-          safeDirect = saturatedDirectOnly directMap finalTerm
-          static = Build.staticBindingsWithDirect IM.empty factoryMap safeDirect fallbackMap
-      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts static families False S.empty tags plans finalTerm
+      Right (root finalTerm factoryMap fallbackMap getSymbols initSymbols fallbackStubs zeroImports)
+
+emitPreparedRoot :: Native.PreparedNativeUnit -> Either String [String]
+emitPreparedRoot (Native.PreparedNativeUnit (Native.NativeBody term tags plans families facts (Native.NativeBindings slots factories direct fallbacks)) plan) =
+  case plan of
+    Native.RootEntry executeIO getters initializers stubs imports -> do
+      let static = Build.staticBindingsWithDirect IM.empty factories direct fallbacks
+      ensure (IM.null slots) "native root entry cannot contain library import slots"
+      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts facts static families False S.empty tags plans term
       Right
         ( chunks
             ( concat
                 [ crateHeader,
                   snd generated,
-                  rootAdapter getSymbols initSymbols fallbackStubs (fst generated) zeroImports (LLVM.ioType result)
+                  rootAdapter getters initializers stubs (fst generated) imports executeIO
                 ]
             )
         )
+    _ -> Left "native root emitter expected an executable entry"
 
 libraryAdapter :: String -> Int -> Int -> [Int] -> String -> [(Int, [Int])] -> [String]
 libraryAdapter prefix importCount exportCount liveSlots entry paths =

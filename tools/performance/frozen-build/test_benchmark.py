@@ -710,6 +710,20 @@ class WatchdogAndConfigTest(unittest.TestCase):
         got = benchmark._parse_ps_group_pids(sample_ps, 500, getsid_fn=lambda pid: sids[pid])
         self.assertEqual(got, [501, 502, 506])
 
+    def test_darwin_ps_reports_live_session_rss_in_kib(self) -> None:
+        snapshot = '501 500 R 11\n502 500 Z 77\n503 601 S 4\n504 600 S 99'
+        session = {503: 500, 504: 600}
+        self.assertEqual(benchmark._ps_group_rss_bytes(
+            snapshot, 500, getsid_fn=session.get), 15 * 1024)
+        with self.assertRaises(benchmark.WatchdogError):
+            benchmark._ps_group_rss_bytes('501 500 S -', 500)
+
+    def test_measures_live_process_group_rss(self) -> None:
+        if sys.platform in ('darwin', 'linux'):
+            self.assertGreater(benchmark.proc_group_rss_bytes(os.getpgrp()), 0)
+        else:
+            self.assertEqual(benchmark.proc_group_rss_bytes(os.getpgrp()), 0)
+
     def test_extract_git_commit_in_isolated_temp_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td).resolve()

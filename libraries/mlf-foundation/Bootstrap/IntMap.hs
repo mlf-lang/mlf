@@ -107,15 +107,19 @@ module Bootstrap.IntMap where {
   };
   notMember :: forall a. Int -> IntMap a -> Bool;
   notMember key tree = L.not (member key tree);
+  -- A bin spans [smallest prefix, greatest prefix] in unsigned order.
+  -- Choosing the child first leaves only its outer boundary to check.
   insertTree :: forall a. Int -> a -> IntMapTree a -> IntMapTree a;
   insertTree key value tree = case tree of {
     IntMapNil -> tip key value;
     IntMapTip previous old -> if key == previous then tip key value
       else link key (tip key value) previous tree;
     IntMapBin count prefix left right ->
-      if P.nomatch key prefix then link key (tip key value) prefix tree
-      else if P.left key prefix then node prefix (insertTree key value left) right
-      else node prefix left (insertTree key value right)
+      if P.left key prefix
+      then if P.unsignedLess key (P.smallest prefix) then link key (tip key value) prefix tree
+           else node prefix (insertTree key value left) right
+      else if P.unsignedLess (P.greatest prefix) key then link key (tip key value) prefix tree
+           else node prefix left (insertTree key value right)
   };
   insertWithTree :: forall a. (a -> a -> a) -> Int -> a -> IntMapTree a -> IntMapTree a;
   insertWithTree combine key value tree = case tree of {
@@ -123,9 +127,11 @@ module Bootstrap.IntMap where {
     IntMapTip previous old -> if key == previous then tip key (combine value old)
       else link key (tip key value) previous tree;
     IntMapBin count prefix left right ->
-      if P.nomatch key prefix then link key (tip key value) prefix tree
-      else if P.left key prefix then node prefix (insertWithTree combine key value left) right
-      else node prefix left (insertWithTree combine key value right)
+      if P.left key prefix
+      then if P.unsignedLess key (P.smallest prefix) then link key (tip key value) prefix tree
+           else node prefix (insertWithTree combine key value left) right
+      else if P.unsignedLess (P.greatest prefix) key then link key (tip key value) prefix tree
+           else node prefix left (insertWithTree combine key value right)
   };
   insert :: forall a. Int -> a -> IntMap a -> IntMap a;
   insert key value (IntMap tree) = wrap (insertTree key value tree);
@@ -138,9 +144,11 @@ module Bootstrap.IntMap where {
     IntMapNil -> IntMapNil;
     IntMapTip previous value -> if key == previous then IntMapNil else tree;
     IntMapBin count prefix left right ->
-      if P.nomatch key prefix then tree
-      else if P.left key prefix then bin prefix (deleteTree key left) right
-      else bin prefix left (deleteTree key right)
+      if P.left key prefix
+      then if P.unsignedLess key (P.smallest prefix) then tree
+           else bin prefix (deleteTree key left) right
+      else if P.unsignedLess (P.greatest prefix) key then tree
+           else bin prefix left (deleteTree key right)
   };
   delete :: forall a. Int -> IntMap a -> IntMap a;
   delete key (IntMap tree) = wrap (deleteTree key tree);
@@ -149,9 +157,11 @@ module Bootstrap.IntMap where {
     IntMapNil -> IntMapNil;
     IntMapTip previous value -> if key == previous then tip key (action key value) else tree;
     IntMapBin count prefix left right ->
-      if P.nomatch key prefix then tree
-      else if P.left key prefix then node prefix (adjustTree action key left) right
-      else node prefix left (adjustTree action key right)
+      if P.left key prefix
+      then if P.unsignedLess key (P.smallest prefix) then tree
+           else node prefix (adjustTree action key left) right
+      else if P.unsignedLess (P.greatest prefix) key then tree
+           else node prefix left (adjustTree action key right)
   };
   adjustWithKey :: forall a. (Int -> a -> a) -> Int -> IntMap a -> IntMap a;
   adjustWithKey action key (IntMap tree) = wrap (adjustTree action key tree);
@@ -169,9 +179,11 @@ module Bootstrap.IntMap where {
         Nothing -> IntMapNil; Just value -> tip key value
       } else alterMissing action key previous tree;
     IntMapBin count prefix left right ->
-      if P.nomatch key prefix then alterMissing action key prefix tree
-      else if P.left key prefix then bin prefix (alterTree action key left) right
-      else bin prefix left (alterTree action key right)
+      if P.left key prefix
+      then if P.unsignedLess key (P.smallest prefix) then alterMissing action key prefix tree
+           else bin prefix (alterTree action key left) right
+      else if P.unsignedLess (P.greatest prefix) key then alterMissing action key prefix tree
+           else bin prefix left (alterTree action key right)
   };
   alter :: forall a. (Maybe a -> Maybe a) -> Int -> IntMap a -> IntMap a;
   alter action key (IntMap tree) = wrap (alterTree action key tree);

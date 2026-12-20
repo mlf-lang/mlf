@@ -11,6 +11,7 @@ import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateCodegen as CrateCodegen
 import qualified Bootstrap.LLVM.Library as Lib
 import qualified Bootstrap.LLVM.StrictFields as Fields
+import qualified Bootstrap.LLVM.StrictWrappers as Wrappers
 import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.NativeCrate as NativeCrate
 import qualified Bootstrap.OpenFragment as Open
@@ -202,6 +203,21 @@ referenceWith families fs local term = case term of
 
 mergeChecks :: IO ()
 mergeChecks = do
+  let keys = [minBound, maxBound] ++ [-80 .. 79]
+      rows hint stride salt = IM.fromList
+        [(i, O.UseCount (T.XName i hint) (1 + (i + salt) `mod` 2)) |
+         i <- keys, i `mod` stride == 0]
+      inputs = [rows hint stride salt | hint <- ["same", "other"],
+                stride <- [1, 2, 3, 17, 101], salt <- [0, 1]] ++
+               [IM.fromList [(i, O.UseCount (name i) 2) | i <- take n keys] |
+                n <- [0, 1, 63, 64, 65, 100, 162]]
+      add (O.UseCount x a) (O.UseCount _ b) = O.UseCount x (min 2 (a + b))
+      snapshot index = [(key, i, H.unpack hint, count) |
+                        (key, O.UseCount (T.XName i hint) count) <- IM.toList index]
+  forM_ [(x,y) | x <- inputs, y <- inputs] $ \(x,y) -> do
+    let reference = if IM.size x <= IM.size y then IM.unionWith add x y else IM.unionWith add y x
+    check "use counts preserve saturation and the smaller map's name hint"
+      (snapshot reference) (snapshot (O.mergeCountIndex x y))
   let a = T.XName 1 "first hint"
       b = T.XName 1 "second hint"
       leaves = [(xs, complete) | xs <- [[], [a], [b, name 2], [name 2, a, b],
@@ -361,6 +377,30 @@ captureChecks = do
         check "capture propagation retains bodies" True (X.equalErased (A.functionBody original) (A.functionBody updated))
         check "capture propagation retains strict facts" (map O.nameId (S.toList (A.strict original))) (map O.nameId (S.toList (A.strict updated)))
         check "capture propagation retains entry order and completeness" (observe (actual (A.entrySummary original))) (observe (actual (A.entrySummary updated)))
+
+  let outer = T.XName 11 "first"
+      duplicate = T.XName 11 "other"
+      defs = [(outer, lamE (name 20) (var 20)),
+              (duplicate, lamE (name 21) (var 21))]
+      nested = letE duplicate (lamE (name 22) (var 22)) (var 11)
+      collect term = [(O.nameId n, H.unpack hint, map O.nameId (A.parameters f))
+                      | (n@(T.XName _ hint),f) <- M.toList (A.collect term)]
+  check "worker collection keeps the first binder and spelling of a repeated identity"
+    [(11,"first",[20])] (collect (letRecE defs nested))
+  check "worker collection visits application operands left to right"
+    [(11,"first",[20])] (collect (appE (letRecE defs (var 11)) nested))
+  let graph = [worker 1 [] (pair (var 2) (var 3)),
+               worker 2 [900] (pair (var 4) (var 901)),
+               worker 3 [901] (var 4),
+               worker 4 [] (pair (var 1) (pair (var 900) (var 902)))]
+      observed excluded workers =
+        [(O.nameId n, map O.nameId (A.captures f)) |
+          (n,f) <- M.toList (A.captureFixedExcluding excluded (M.fromList O.compareName workers))]
+  check "capture deltas respect parameter boundaries, exclusions and cyclic re-entry"
+    [(1,[900,901]), (2,[901]), (3,[900]), (4,[900,901])] (observed (IS.singleton 902) graph)
+  let seeded = (name 1, A.WorkerFunction [] (var 2) [name 999] S.empty (A.EntryDemand [] False))
+  check "pre-seeded capture sets can shrink"
+    [(1,[900]), (2,[900])] (observed IS.empty [seeded, worker 2 [] (var 900)])
 
 -- Evaluate each body against the preceding host Map until the whole table
 -- stops changing. Prefixes, strict sets and hints all come from the list
@@ -596,6 +636,13 @@ freeNameChecks = do
   check "a recursive let visits its body before collecting binding names" [(7,"first")] (rows (names recursive))
   check "an incoming representative survives duplicate names" [(7,"incoming")]
     (rows (O.applicationFree IS.empty (IM.singleton 7 (T.XName 7 "incoming")) recursive))
+  let joined = IR.CJoin IR.JoinPure (name 4) [(IR.RepPtr, name 5)] (appE (var 5) first)
+        (IR.CJoinRec IR.JoinPure [(name 8, [(IR.RepPtr, name 6)], IR.CJump (name 4) [var 6, later])]
+          (IR.CJump (name 8) [IR.CJump (name (-2)) [var 5]]))
+      representatives names = [(i, H.unpack hint) | T.XName i hint <- names]
+  forM_ [left,right,scoped,recursive,joined] $ \term ->
+    check "capture inputs preserve the scoped free list, signed order and first spelling"
+      (representatives (S.toList (IR.free term))) (representatives (A.freeNames term))
   let bad = IR.CApp (error "earlier shape") (error "later shape")
   result <- try (evaluate (IM.size (O.applicationFree (error "scope") (error "seed") bad)))
     :: IO (Either ErrorCall H.Int)
@@ -1100,8 +1147,99 @@ checkedSpineChecks = do
     check ("partial worker preserves " ++ label) True
       (after == 100 && O.sameStableInput kept (letE (name 0) rhs (useAlias value)))
 
+ownedWrapperChecks :: IO ()
+ownedWrapperChecks = do
+  let unary c = T.DataDecl c ["a"] [T.ConstructorDecl c [T.Parameter "a"]]
+      ds = map unary ["Box", "Wrap"]
+      tags = M.fromList H.v_compareString [("Box", (80, 1)), ("Wrap", (81, 1)), ("Pair", (82, 2))]
+      box = appE (IR.CCon "Box")
+      wrap = appE (IR.CCon "Wrap")
+      both a b = appE (appE (IR.CCon "Pair") a) b
+      seqCore = IR.mkSeqCore IR.RepPtr
+      branch body = caseE (var 7) [IR.CoreAlt (T.XConstructorPattern "Wrap" [T.Just (name 8)]) body]
+      workerCall = letE (name 1) (lamE (name 2) (var 2)) (box (var 1))
+      samples =
+        [ ("no sites", intLit 1)
+        , ("nested constructors", box (wrap (intLit 1)))
+        , ("lazy callback", lamE (name 2) (appE (var 3) (box (var 2))))
+        , ("forced callback", lamE (name 2) (seqCore (var 2) (box (var 2))))
+        , ("forced worker", letE (name 1) (lamE (name 2) (seqCore (var 2) (box (var 2)))) (var 1))
+        , ("worker as field", workerCall)
+        , ("lazy worker parameter", letRecE [(name 1, lamE (name 2) (box (var 2)))] (var 1))
+        , ("lazy field", branch (box (var 8)))
+        , ("forced field", branch (seqCore (var 8) (box (var 8))))
+        , ("different forced name", branch (seqCore (var 7) (box (var 8))))
+        , ("primitive seq", prim T.PSeq [var 9, box (var 9)])
+        , ("mixed immediates", both (box (IR.CCon "Pair")) (box (IR.CPrim T.PAddInt)))
+        , ("partial payload", box (appE (IR.CCon "Pair") (intLit 4)))
+        , ("escape before unresolved", both (IR.CCon "Box") workerCall)
+        , ("escape after unresolved", both workerCall (IR.CCon "Box"))
+        , ("oversaturated", appE (box (intLit 1)) (intLit 2))
+        , ("case default binder", caseE (var 4) [IR.CoreAlt (T.XDefaultPattern (T.Just (name 5))) (box (var 5))])
+        ]
+  forM_ samples $ \(label, term) -> do
+    let old = Wrappers.candidates ds tags term
+        new = Wrappers.ownedCandidates ds tags term
+    check ("owned wrapper facts " ++ label) (map H.unpack (S.toList old)) (map H.unpack (S.toList new))
+    check ("owned wrapper rewrite " ++ label) True
+      (O.sameStableInput (Wrappers.optimize ds tags term) (Wrappers.optimizeOwned ds tags term))
+
 intMapProjectionChecks :: IO ()
 intMapProjectionChecks = do
+  let tagChild child = do
+        v <- O.freshName
+        O.freshPure (appE (IR.CVar v) child)
+      numbered term = O.runFresh (O.children tagChild term) 100
+      ordered n child = appE (IR.CVar (T.XName n "native")) child
+      samples =
+        [var 1, appE (var 1) (var 2), lamE (name 1) (var 1), letE (name 1) (var 2) (var 3),
+         letRecE [(name 1,var 2),(name 3,var 4)] (var 5),
+         IR.CJoin IR.JoinPure (name 1) [] (var 2) (var 3),
+         IR.CJoinRec IR.JoinPure [(name 1,[],var 2),(name 3,[],var 4)] (var 5),
+         IR.CJump (name 1) [var 2,var 3,var 4],
+         caseE (var 1) [IR.CoreAlt (T.XConstructorPattern "Box" []) (var 2),
+                        IR.CoreAlt (T.XDefaultPattern T.Nothing) (var 3)]]
+  forM_ samples $ \term -> do
+    let (result,end) = numbered term
+        expected = zipWith ordered [100..] (IR.subterms term)
+    check "children consumes one name for each child" (100 + fromIntegral (length expected)) end
+    check "children visits in source order" True (O.sameStableInput (IR.CJump (name 0) expected)
+      (IR.CJump (name 0) (IR.subterms result)))
+  -- Keep a simple full traversal as an oracle for the sparse projector.
+  -- Include changed children on both sides and in discarded case arms.
+  let slot n = IR.CoreAlt (T.XConstructorPattern "Box" [T.Just (name n)]) (var n)
+      proj x = caseE x [slot 31]
+      identity = lamE (name 32) (var 32)
+      terms = [var 33, proj (var 40), proj (var 41), proj (proj (var 42)),
+               IR.CCase (var 40) (T.Just (name 50)) IR.RepPtr [slot 51],
+               caseE (var 40) [slot 52, IR.CoreAlt (T.XDefaultPattern T.Nothing) (proj (var 41))]]
+      facts = IM.fromList [(40, O.SmallConstructor "Box" [identity]),
+                           (41, O.CallableFields "Box" [T.Just identity]),
+                           (42, O.CallableFields "Box" [T.Just (var 40)])]
+      reference term = do
+        node <- O.children reference term
+        let selected = case node of
+              IR.CCase (IR.CVar n) mb _ alts | T.Nothing <- IR.isSeqCore node ->
+                case IM.lookup (O.nameId n) facts of
+                  T.Just (O.SmallConstructor c args) -> O.selectConstructorWithMb mb c args alts
+                  T.Just (O.CallableFields c slots) | T.Nothing <- mb ->
+                    case O.selectedField c slots alts of
+                      T.Just field -> field
+                      T.Nothing -> T.Nothing
+                  _ -> T.Nothing
+              _ -> T.Nothing
+        case selected of
+          T.Just field -> O.copyInt IM.empty field
+          T.Nothing -> O.freshPure node
+  forM_ [(a,b) | a <- terms, b <- terms] $ \(a,b) ->
+    forM_ [appE a b, lamE (name 1) a, letE (name 1) a b, letRecE [(name 1,a)] b,
+           IR.CJoin IR.JoinPure (name 2) [] a b, IR.CJoinRec IR.JoinPure [(name 2,[],a)] b,
+           IR.CJump (name 2) [a,b], caseE a [IR.CoreAlt (T.XDefaultPattern T.Nothing) b]] $ \term -> do
+      let (expected, seed) = O.runFresh (reference term) 1000
+          (actual, end) = O.runFresh (O.projectDeclarationSpineInt facts term) 1000
+      check "projection preserves the order of fresh names" seed end
+      check "projection preserves the projected term and binder identities" True (O.sameStableInput expected actual)
+  ownedWrapperChecks
   let lazyEnv = IM.singleton 1 (error "copy forced the replacement")
       (_, trackedSeed, _) = O.copyIntTracked True IS.empty lazyEnv 42 IM.empty (var 1)
       (_, plainSeed) = O.runFresh (O.copyInt lazyEnv (var 1)) 42
@@ -1166,6 +1304,26 @@ intMapProjectionChecks = do
   check "stableDeclarationIterations eliminates projected Wrap/Pair cases" True
     (X.equalErased expectedFolded
       (fst (O.runFresh (O.stableDeclarationIterations arities 4 IM.empty projProgram) 400)))
+  -- Losing the set of recognized constructor roles at a recursive group
+  -- must preserve the plain identity pass, including its exact fresh supply.
+  let aliasPrefix tailTerm =
+        foldr (\i rest ->
+            if i `mod` 7 == 0
+              then letRecE [(name i, lamE (name (100 + i)) (appE (var (i-1)) (var i)))] rest
+              else letE (name i) (var (i-1)) rest)
+          tailTerm [1..75]
+      aliasBody = IR.CLet (name 79) IR.RepDouble (dblLit 4) $
+        letE (name 80) (var 75) $
+        IR.CCase (var 80) (T.Just (name 81)) IR.RepPtr
+          [IR.CoreAlt (T.XConstructorPattern "Wrap" [T.Just (name 13)])
+            (prim T.PAddInt [var 13, var 13])]
+  forM_ [("nested", aliasBody), ("return", var 75), ("unrelated", var 78)] $ \(label, tailTerm) ->
+    forM_ [20, 1000] $ \start -> do
+      let term = aliasPrefix tailTerm
+          (plain, plainEnd) = O.runFresh (O.identitiesWith O.reduceCheckedIdentity term) start
+          (batched, batchedEnd) = O.runFresh (O.constructorIdentitiesInt IM.empty term) start
+      check ("empty role aliases seed " ++ label) plainEnd batchedEnd
+      check ("empty role aliases term " ++ label) True (O.sameStableInput plain batched)
   -- Deep declaration spine strictness regression (prevents thunk-chain stack/mark-stack blowup on native emlf).
   let deepN = 2000 :: H.Int
       deepSpine =
@@ -1774,6 +1932,14 @@ staticStringExportChecks = do
     (IM.null (Codegen.topLevelStaticStrings IS.empty shadowAbs))
   check "topLevelStaticStrings excludes binder shadowed by XConstructorPattern" True
     (IM.null (Codegen.topLevelStaticStrings IS.empty shadowPat))
+  let duplicates = letE sName (strLit "first")
+        (letRecE [(fName, strLit "keep"), (sName, strLit "second"), (xName, strLit "blocked")]
+          (letE sName (strLit "third") (IR.CVar fName)))
+      strings = Codegen.topLevelStaticStrings (IS.singleton (IR.xNameId xName)) duplicates
+  check "topLevelStaticStrings retains only unique, unexcluded candidates"
+    [(IR.xNameId fName, "keep")] (map (\(i, s) -> (i, H.unpack s)) (IM.toList strings))
+  check "topLevelStaticStrings skips nested scopes when no candidate exists" True
+    (IM.null (Codegen.topLevelStaticStrings IS.empty (letE fName (lamE xName (error "unused body")) (IR.CVar fName))))
 
 branchDemandChecks :: IO ()
 branchDemandChecks = do
@@ -4543,6 +4709,26 @@ wave4cChecks = do
           IR.CLam _ _ (IR.CLam _ _ (IR.CCase _ _ _ _)) -> True
           _ -> False)
 
+  -- A unique call below a lambda can move its recursive group there only
+  -- if the lambda does not capture an otherwise free name in a definition.
+  let rec = name 4433
+      arg = name 4434
+      nested = name 4435
+      sinkable rhs callBody = Core.contifyCore True IR.JoinPure IS.empty $
+        letRecE [(rec, lamE arg rhs)] (lamE nested callBody)
+      soleCall = appE (IR.CVar rec) (IR.CVar nested)
+      joined t = case t of
+        IR.CLam _ _ (IR.CJoinRec IR.JoinPure _ _) -> True
+        _ -> False
+      held t = case t of
+        IR.CLetRec _ (IR.CLam _ _ _) -> True
+        _ -> False
+  check "unique recursive call permits locally shadowed captures" True
+    (joined (sinkable (letE nested (IR.CVar arg) (IR.CVar nested)) soleCall))
+  check "unique recursive call retains group outside capturing lambda" True
+    (held (sinkable (IR.CVar nested) soleCall))
+  check "multiple recursive calls block unique-site sinking" False
+    (joined (sinkable (IR.CVar arg) (prim T.PAddInt [soleCall, soleCall])))
   -- 3. Wave 4C-2b-i: Loop-safe single-branch CLet sinking positive + negative guardrails.
   let cFlag = name 4440
       cA = name 4441
@@ -4728,6 +4914,26 @@ wave4cChecks = do
       ctEscapesOpt = Core.contifyCore True IR.JoinPure IS.empty ctEscapes
   check "Wave 4C-2a checkTailCall0 rejects non-tail use in sibling branch" False
     (hasZeroArgJoin ctEscapesOpt)
+
+  let target = name 4480
+      value = IR.CVar target
+      singleUse arg = letE target (lamE ctArg (IR.CVar ctArg)) (appE value arg)
+      becomesJoin arg = case Core.contifyCore True IR.JoinPure IS.empty (singleUse arg) of
+        IR.CJoin _ j _ _ _ -> X.nameId j == X.nameId target
+        _ -> False
+      args = [value, appE (var 33) value, lamE target value, letE target value value,
+              letRecE [(target,value)] value,
+              IR.CJoin IR.JoinPure target [] value (IR.CJump target []),
+              IR.CJoinRec IR.JoinPure [(target,[],value)] (IR.CJump target []),
+              IR.CJoin IR.JoinPure ctLet [(IR.RepPtr,target)] value (IR.CJump ctLet [var 33]),
+              IR.CCase value (T.Just target) IR.RepPtr [IR.CoreAlt (T.XDefaultPattern T.Nothing) value],
+              caseE (var 33) [IR.CoreAlt (T.XConstructorPattern "Box" [T.Just target]) value]]
+  forM_ args $ \arg ->
+    check "tail-call argument escape follows the independent lexical free-name set"
+      (Set.notMember (X.nameId target) (free arg)) (becomesJoin arg)
+  let targets = IS.singleton (X.nameId target)
+  check "jump-only search ignores ordinary variables" False (Core.hasJumpTo targets value)
+  check "jump-only search sees a free jump target" True (Core.hasJumpTo targets (IR.CJump target []))
 
   -- 5. Wave 4C v2 Astra Max HOLD Closure Regressions:
   -- 5a. P0: StrictFields.readyBeforeLet across 4097-instruction outline boundary (0-skip soundness).
@@ -4986,6 +5192,37 @@ wave5bChecks = do
          not ("call ptr @mlf.construct." `isInfixOf` ir) &&
          not ("call ptr @mlf_concat_string_list(" `isInfixOf` ir))
 
+  let primitivePair a b = appsE (IR.CCon (H.literal "Pair")) [IR.CPrim a, IR.CPrim b]
+      compilePair a b =
+        case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty False S.empty csList M.empty (primitivePair a b) of
+          T.Left err -> fail ("primitive pair codegen failed: " ++ H.unpack err)
+          T.Right (_, chunks) -> pure (unlines (map H.unpack chunks))
+  purePair <- compilePair T.PAddInt T.PAddInt
+  check "closed primitive dictionaries have static fields and no primitive factory calls"
+    True
+    ("@mlf.primitive.const.8 = " `isInfixOf` purePair &&
+     "@mlf.ctor.const." `isInfixOf` purePair &&
+     not ("call ptr @mlf_primitive(" `isInfixOf` purePair))
+  effectPair <- compilePair T.PGetLine T.PEmptyCallStack
+  check "nullary actions and call stacks keep runtime construction"
+    True
+    (not ("@mlf.primitive.const." `isInfixOf` effectPair) &&
+     "call ptr @mlf_primitive(i64 4)" `isInfixOf` effectPair &&
+     "call ptr @mlf_primitive(i64 103)" `isInfixOf` effectPair)
+
+  let charsIr text =
+        case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty False S.empty csList M.empty
+               (prim T.PTextToChars [strLit text]) of
+          T.Left err -> fail ("literal characters codegen failed: " ++ H.unpack err)
+          T.Right (_, chunks) -> pure (unlines (map H.unpack chunks))
+  shortChars <- charsIr (replicate 31 'λ' ++ "𐀀")
+  longChars <- charsIr (replicate 33 'a')
+  check "literal character spines use scalar count and preserve the long lazy path"
+    True
+    ("@mlf.ctor.const." `isInfixOf` shortChars &&
+     not ("call ptr @mlf_prim1(i64 95," `isInfixOf` shortChars) &&
+     "call ptr @mlf_prim1(i64 95," `isInfixOf` longChars)
+
   -- 4. PSeq on trivial WHNF collapses so nested strict constructors fold into .rodata;
   --    non-WHNF PSeq preserves strictness (negative control).
   let seqPosExpr =
@@ -5073,6 +5310,26 @@ wave5bChecks = do
         (not ("@mlf.numeric.entry." `isInfixOf` ir) &&
          "@mlf_crate_dep_globals" `isInfixOf` w &&
          "call ptr @mlf.force(" `isInfixOf` w)
+
+  -- A strict field over a crate import is lowered to seq imported (Pair imported y).
+  -- The slot may still point to an updated thunk after force. The reader
+  -- is allowed to inspect that field without another force.
+  let strictImport = prim T.PSeq
+        [IR.CVar extFlag, appsE (IR.CCon (H.literal "Pair")) [IR.CVar extFlag, IR.CVar extLazy]]
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts p0Static M.empty True S.empty csList M.empty strictImport of
+    T.Left err -> fail ("strict imported field codegen failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let body = lines (unlines (map H.unpack chunks))
+          results text = [reg | row <- body, text `isInfixOf` row, reg : _ <- [words row]]
+          loaded = results "load ptr, ptr @mlf_crate_dep_globals,"
+          lazy = results "load ptr, ptr @mlf_crate_dep_globals_lazy,"
+          forced = concatMap (\reg -> results ("call ptr @mlf.force(ptr " ++ reg ++ ")")) loaded
+      check "strict imported field does not reload an indirection" 1 (length loaded)
+      case (forced, lazy) of
+        ([ready], [other]) -> check "constructor uses the forced handle and leaves its lazy field untouched" True
+          (any (\row -> "call ptr @mlf.construct.2(" `isInfixOf` row &&
+                       ("ptr " ++ ready ++ ", ptr " ++ other ++ ")") `isInfixOf` row) body)
+        _ -> fail "missing forced import or lazy import"
 
   let p0UnusedLetExpr =
         letE p0Fn
@@ -5315,12 +5572,15 @@ wave5bChecks = do
       shadowFsName = T.XName 94013 (H.literal "fromString")
       shadowDArg = T.XName 94014 (H.literal "d")
       shadowCsArg = T.XName 94015 (H.literal "cs")
+      -- Use a long custom input to preserve the dynamic decoder control.
+      -- Short constant character spines are independently tested above.
+      customInput = "custom-kept-" ++ replicate 32 'a'
       charsOf s = T.XApp (T.XPrimitive T.PTextToChars []) (T.XStringTerm (H.literal s))
       consumerBody =
         T.XLet okStrName
           (T.XApp (T.XApp (T.XTypeApp (T.XVarTerm fsParam) (X.typeApplication strTy)) (T.XVarTerm strDictParam)) (charsOf "builtin-folded"))
         (T.XLet customStrName
-          (T.XApp (T.XApp (T.XTypeApp (T.XVarTerm fsParam) (X.typeApplication myTextTy)) (T.XVarTerm myDictParam)) (charsOf "custom-kept"))
+          (T.XApp (T.XApp (T.XTypeApp (T.XVarTerm fsParam) (X.typeApplication myTextTy)) (T.XVarTerm myDictParam)) (charsOf customInput))
         (T.XLet shadowedStrName
           (T.XLet shadowFsName
             (T.XAbs shadowDArg strDictTy (T.XAbs shadowCsArg charsTy (T.XStringTerm (H.literal "shadowed-result"))))
@@ -5357,7 +5617,7 @@ wave5bChecks = do
          toCharsCalls == 1)
       check "Wave 5B v2 8b: custom IsString MyText and shadowed binder are NOT lowered to PTextFromChars"
         True
-        (hexStr "custom-kept" `isInfixOf` ir &&
+        (hexStr customInput `isInfixOf` ir &&
          hexStr "shadowed-result" `isInfixOf` ir &&
          not (hexStr "shadow-kept" `isInfixOf` ir))
 
@@ -6023,7 +6283,26 @@ step3a1aCurryCollapseChecks = do
     ( null (perWorkerCurries ir9)
         && "define private ptr @mlf.curry.step0.env(" `isInfixOf` ir9
         && "define private ptr @mlf.curry.env.step(" `isInfixOf` ir9
+        && "call ptr @mlf.closure.capture.2(ptr @mlf.curry.env.step," `isInfixOf` ir9
+        && "call ptr @mlf.allocate.closure(ptr %code, i64 %count)" `isInfixOf` ir9
+        && not (hasCallTo "@mlf_env_new" ir9)
         && verifySharedCurryTerminal "@mlf.curry.term.9.0_1_2_3_4_5_6_7_8" 9 [0 .. 8] ir9
+    )
+
+  let wideCurry n =
+        let args = take n [72000 ..]
+         in ir (letE (name 71000) (lams args (sumVars args)) (var 71000))
+  ir62 <- wideCurry 62
+  ir63 <- wideCurry 63
+  check "Shared variable-width currying fits the smallest nursery block at 62 slots" True
+    ( null (perWorkerCurries ir62)
+        && hasCallTo "@mlf.allocate.closure" ir62
+        && not (hasCallTo "@mlf_env_new" ir62)
+    )
+  check "Larger workers use unrestricted currying with no truncated capture count" True
+    ( not (null (perWorkerCurries ir63))
+        && null (curryDescLines ir63)
+        && not ("@mlf.curry.env.step" `isInfixOf` ir63)
     )
 
   -- 2. entryOrder preservation: forcing second parameter BEFORE first parameter (exact slot trace).
@@ -6210,9 +6489,11 @@ step3a1aCurryCollapseChecks = do
         && not (hasCallTo "@mlf_env_new" irCapT7)
         && not ("@mlf.curry.env.step" `isInfixOf` irCapT7)
     )
-  check "Step 3A-1a captured T=8 (width=3, arity=5) uses independent env path with exact term.8 trace" True
+  check "Step 3A-1a captured T=8 (width=3, arity=5) uses inline variable-width captures with exact term.8 trace" True
     ( null (perWorkerCurries irCapT8)
-        && "call ptr @mlf_env_new(i64 4)" `isInfixOf` irCapT8
+        && "call ptr @mlf.allocate.closure(ptr @mlf.curry.env.step, i64 4)" `isInfixOf` irCapT8
+        && not (hasCallTo "@mlf_env_new" irCapT8)
+        && "%size = and i64 %aux, 65535" `isInfixOf` irCapT8
         && "define private ptr @mlf.curry.env.step(" `isInfixOf` irCapT8
         && verifySharedCurryTerminal "@mlf.curry.term.8.0_1_2_3_4_5_6_7" 8 [0 .. 7] irCapT8
         && not ("define private ptr @mlf.curry.compact.step." `isInfixOf` irCapT8)

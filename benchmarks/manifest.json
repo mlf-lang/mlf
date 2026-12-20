@@ -106,12 +106,12 @@
     "benchmarks/k-nucleotide/mlf/main.emlf": "99686aede38336770313c09f722d0b40a8a7c00c6af82df7c5dc4dafcda5a578",
     "benchmarks/regex-redux/mlf/main.emlf": "3121df83ab5cc09493a49f29248288ca025e6eb7a26020e372f70ad5f197c717",
     "libraries/mlf-foundation/Bootstrap/Regex.hs": "016cda4d5a9cd2ed0161976ab4150d74c1b2843cb6a5a046aef72eccc1945b0d",
-    "libraries/mlf-foundation/Bootstrap/Types.hs": "296603ed760fb8a8ab7a375e7274ee0f0bf6f029eb1218ff53aed07b59d01b67",
+    "libraries/mlf-foundation/Bootstrap/Types.hs": "ad229e531f638b2a54ab80b07e7e172ce18605e8dc0880354196489c6a976b3a",
     "libraries/mlf-foundation/Bootstrap/Std.hs": "f812f607a7098c41f42aa8f109fa0c7018f17da5da6507e79a8b678847e85709",
-    "libraries/mlf-foundation/Bootstrap/IntMap.hs": "fa40ad03c9c3e78bfa1ede3bc0571d8415a2af01ea8ee4f390b99007b48855b4",
-    "libraries/mlf-foundation/Bootstrap/IntSet.hs": "08a969877ec8a822f18a2bef191aba81dbe5563051dae1911b112b234335a7e9",
+    "libraries/mlf-foundation/Bootstrap/IntMap.hs": "64c4bf3aade938f2f3254e1729e363e49ba10070cb1f827f421066a9d57f07ab",
+    "libraries/mlf-foundation/Bootstrap/IntSet.hs": "22ba53629634df644111a12bf821e9fc8bd14885f58c3bd169c763d33b80db0c",
     "libraries/mlf-foundation/Bootstrap/Map.hs": "44de1ce46b1d59297089275ba3e6dc9ce1ed3e009c5ed8594feee041dd6f7320",
-    "libraries/mlf-foundation/Bootstrap/IntTree.hs": "56eb5a37686fa07b5cfa9d5beb978c922bfa490659c0bd4f153510eb5224af49",
+    "libraries/mlf-foundation/Bootstrap/IntTree.hs": "fd9bb706ab6062e17b8f6ac2a715415b9459311d7a42bc63e3f01cd5aee38b63",
     "libraries/mlf-foundation/Bootstrap/IntRank.hs": "0589c0dbdf264e245b5a880f057ad54b4ce150cec8aa87cb659e3b8a7ea2f725"
   },
   "workloads": [

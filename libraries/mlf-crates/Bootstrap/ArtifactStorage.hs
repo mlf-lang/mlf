@@ -20,6 +20,7 @@ import qualified Bootstrap.Parser as Parser
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Set as Set
+import qualified Bootstrap.SourceEquality as Equality
 import Bootstrap.Std
 import Bootstrap.Types
 import qualified Bootstrap.Unicode as U
@@ -389,8 +390,8 @@ admit tasks = case tasks of
 
 -- The old decoder's interface admission, now over typed structural fields.
 -- No CheckedTerm/evidence is deserialized or accepted from the wire.
-validateUnitInterface :: Separate.UnitInterface -> Either String ()
-validateUnitInterface iface = do
+validateUnitFields :: Separate.UnitInterface -> Either String ()
+validateUnitFields iface = do
   let dependencies = Separate.unitDependencies iface
       instances = Separate.unitInstances iface
       bindings = Separate.unitBindings iface
@@ -421,14 +422,23 @@ validateUnitInterface iface = do
             (map fst dependencies)
             (map Modules.owner (Separate.unitExports iface))
       )
-  admit
-    [ AdmitData True (Separate.unitData iface),
-      AdmitClasses (Separate.unitClasses iface),
-      AdmitInstances instances,
-      AdmitBindings bindings
-    ]
+  Right ()
+
+validateUnitInterface :: Separate.UnitInterface -> Either String ()
+validateUnitInterface iface = do
+  validateUnitFields iface
+  admit [AdmitData True (Separate.unitData iface)]
+  admitUnitSignatures iface
   _ <- D.validateDeclarations (Separate.unitData iface)
   Right ()
+
+admitUnitSignatures :: Separate.UnitInterface -> Either String ()
+admitUnitSignatures iface =
+  admit
+    [ AdmitClasses (Separate.unitClasses iface),
+      AdmitInstances (Separate.unitInstances iface),
+      AdmitBindings (Separate.unitBindings iface)
+    ]
 
 checkUnit :: Separate.UnitObject -> Either String Separate.UnitObject
 checkUnit object = do
@@ -443,6 +453,41 @@ checkUnit object = do
     "module object checksum mismatch"
   checked <- Checked.check term
   Right (Separate.CheckedUnitObject iface checked)
+
+-- Closed SCCs frequently carry an identical datatype context in both
+-- the interface and the term. Share only exact declarations in this object.
+-- Keep syntax admission, fingerprint and type checking in wire order.
+checkUnits :: [Separate.UnitObject] -> Either String [Separate.UnitObject]
+checkUnits objects = case objects of
+  first : _ : _ ->
+    let common = Separate.unitData (Separate.objectInterface first)
+        matches = eqList Equality.eqDataDecl common
+        metadata = admit [AdmitData True common]
+        payload = admit [AdmitData False common]
+        validated = Checked.singleContext common
+        prefix = Separate.fingerprintStateFrom (unlines (map D.prettyDeclaration common)) 0 0 1
+        check object =
+          let iface = Separate.objectInterface object
+              term = Separate.objectTerm object
+           in case term of
+                XWithData ds body ->
+                  if matches (Separate.unitData iface) && matches ds
+                    then do
+                      validateUnitFields iface
+                      metadata
+                      admitUnitSignatures iface
+                      (_, contexts) <- validated
+                      payload
+                      admit [AdmitTerm body]
+                      ensure
+                        (eqString (Separate.fingerprintAfter prefix (Pretty.prettyTerm body)) (Separate.unitObjectFingerprint iface))
+                        "module object checksum mismatch"
+                      checked <- Checked.checkWithContexts contexts term
+                      Right (Separate.CheckedUnitObject iface checked)
+                    else checkUnit object
+                _ -> checkUnit object
+     in traverseEither check objects
+  _ -> traverseEither checkUnit objects
 
 -- V2-only bounded exact legacy rendering. Bounds reserve scalar characters
 -- and UTF-8 bytes separately: pack/fingerprint use scalars, not UTF-8.

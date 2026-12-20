@@ -1578,6 +1578,16 @@ static void check_nursery_sizing_child(const char *init_heap,
         if (nursery_mb) setenv("MLF_NURSERY_MB", nursery_mb, 1);
         if (api_cap_bytes > 0u) mlf_gc_set_max_heap_bytes(api_cap_bytes);
         (void)mlf_env_new(1);
+#if defined(__APPLE__) && defined(__aarch64__)
+        size_t default_block_bytes = 4096u;
+#else
+        size_t default_block_bytes = 2048u;
+#endif
+        if (!mlf_nursery_fast.block_start ||
+            mlf_nursery_fast.limit != mlf_nursery_fast.block_start + default_block_bytes) {
+            fprintf(stderr, "runtime nursery: %s: unexpected default block size\n", label);
+            _exit(92);
+        }
         if (mlf_nursery_span != expected_span_bytes) {
             fprintf(stderr,
                     "runtime nursery: %s: expected mlf_nursery_span=%zu, got %zu\n",

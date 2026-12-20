@@ -82,7 +82,13 @@ mkAppCore = mkApp
 
 -- True if expr contains a free CJump targeting any join id in targets (respecting shadowing).
 hasJumpTo :: IntSet -> CoreExpr -> Bool
-hasJumpTo targets expr =
+hasJumpTo = mentionsFree False
+
+-- Scan just the queried identities, dropping them as they are shadowed.
+-- Tail-call checks include value references as well as jump targets, and
+-- can stop at the first escaping use without materializing a free set.
+mentionsFree :: Bool -> IntSet -> CoreExpr -> Bool
+mentionsFree includeValues targets expr =
   if IS.null targets
     then False
     else
@@ -91,6 +97,7 @@ hasJumpTo targets expr =
             if IS.null s
               then False
               else case term of
+                CVar n -> includeValues && IS.member (X.nameId n) s
                 CJump j args -> IS.member (X.nameId j) s || L.any (go s) args
                 CLam p _ body -> go (IS.delete (X.nameId p) s) body
                 CApp fn arg -> go s fn || go s arg
@@ -1391,9 +1398,8 @@ checkTailCall0Bounded budget0 nId expr =
 -- otherwise Just count of tail calls found.
 checkTailCalls :: JoinKind -> IntMap Int -> CoreExpr -> Maybe Int
 checkTailCalls ctx targets expr =
-  let disjointFrom term =
-        let freeIds = freeCoreIds IS.empty IS.empty term
-         in IM.allWithKey (\k _ -> IS.notMember k freeIds) targets
+  let disjoint m term = L.not (mentionsFree True (IM.keysSet m) term)
+      disjointFrom = disjoint targets
       dropIds names m = L.foldlStrict (\acc n -> IM.delete (X.nameId n) acc) m names
       addCount a b =
         case (a, b) of
@@ -1419,16 +1425,16 @@ checkTailCalls ctx targets expr =
                in if IM.null m'
                     then Just 0
                     else
-                      if IM.allWithKey (\k _ -> IS.notMember k (freeCoreIds IS.empty IS.empty body)) m'
+                      if disjoint m' body
                         then Just 0
                         else Nothing
             CLet n _ rhs body ->
-              if IM.allWithKey (\k _ -> IS.notMember k (freeCoreIds IS.empty IS.empty rhs)) m
+              if disjoint m rhs
                 then go (IM.delete (X.nameId n) m) body
                 else Nothing
             CLetRec defs body ->
               let m' = dropIds (L.map (\(n, _, _) -> n) defs) m
-               in if L.all (\(_, _, rhs) -> IM.allWithKey (\k _ -> IS.notMember k (freeCoreIds IS.empty IS.empty rhs)) m') defs
+               in if L.all (\(_, _, rhs) -> disjoint m' rhs) defs
                     then go m' body
                     else Nothing
             CJoin kind j ps rhs body ->
@@ -1445,11 +1451,11 @@ checkTailCalls ctx targets expr =
                       step acc (_, ps, rhs) = addCount acc (go (dropIds (L.map L.snd ps) mBase) rhs)
                    in L.foldlStrict step (go mBase body) defs
             CJump _ args ->
-              if L.all (\a -> IM.allWithKey (\k _ -> IS.notMember k (freeCoreIds IS.empty IS.empty a)) m) args
+              if L.all (disjoint m) args
                 then Just 0
                 else Nothing
             CCase scrut mb _ alts ->
-              if IM.allWithKey (\k _ -> IS.notMember k (freeCoreIds IS.empty IS.empty scrut)) m
+              if disjoint m scrut
                 then
                   let m1 = case mb of Nothing -> m; Just n -> IM.delete (X.nameId n) m
                       step acc (CoreAlt pat b) = addCount acc (go (dropIds (X.patternNames pat) m1) b)
@@ -1462,30 +1468,30 @@ checkTailCalls ctx targets expr =
                     Just arity ->
                       if L.length args
                         == arity
-                        && L.all (\a -> IM.allWithKey (\k _ -> IS.notMember k (freeCoreIds IS.empty IS.empty a)) m) args
+                        && L.all (disjoint m) args
                         then Just 1
                         else Nothing
                     Nothing ->
-                      if L.all (\a -> IM.allWithKey (\k _ -> IS.notMember k (freeCoreIds IS.empty IS.empty a)) m) args
+                      if L.all (disjoint m) args
                         then Just 0
                         else Nothing
                 (CPrim PIfThenElse, [cond, yes, no]) ->
-                  if IM.allWithKey (\k _ -> IS.notMember k (freeCoreIds IS.empty IS.empty cond)) m
+                  if disjoint m cond
                     then addCount (go m yes) (go m no)
                     else Nothing
                 (CPrim PSTBind, [act, CLam x _ next]) ->
                   if eqJoinKind ctx JoinST
-                    && IM.allWithKey (\k _ -> IS.notMember k (freeCoreIds IS.empty IS.empty act)) m
+                    && disjoint m act
                     then go (IM.delete (X.nameId x) m) next
                     else if disjointFrom term then Just 0 else Nothing
                 (CPrim PIOBind, [act, CLam x _ next]) ->
                   if eqJoinKind ctx JoinIO
                     && isDirectIOAction act
-                    && IM.allWithKey (\k _ -> IS.notMember k (freeCoreIds IS.empty IS.empty act)) m
+                    && disjoint m act
                     then go (IM.delete (X.nameId x) m) next
                     else if disjointFrom term then Just 0 else Nothing
                 _ ->
-                  if IM.allWithKey (\k _ -> IS.notMember k (freeCoreIds IS.empty IS.empty term)) m
+                  if disjoint m term
                     then Just 0
                     else Nothing
    in go targets expr
@@ -1544,19 +1550,21 @@ rewriteTailToJumps ctx targets expr =
 
 -- Check if a CLetRec group of self-tail-recursive functions has exactly ONE
 -- free occurrence in body, at a saturated call site (possibly non-tail or under
--- PRunST / CLam) with no shadowed captures. If so, sink the CJoinRec directly to
--- that single call site!
-data SinkResult = SinkNone | SinkOne JoinKind | SinkInvalid
+-- PRunST / CLam). Only after establishing uniqueness do we need to check
+-- the intervening binders against the functions being moved.
+data SinkResult = SinkNone | SinkOne (JoinKind, IntSet) | SinkInvalid
 
 mergeSink :: SinkResult -> SinkResult -> SinkResult
 mergeSink a b =
-  case (a, b) of
-    (SinkNone, x) -> x
-    (x, SinkNone) -> x
-    _ -> SinkInvalid
+  case a of
+    SinkInvalid -> SinkInvalid
+    SinkNone -> b
+    SinkOne _ -> case b of
+      SinkNone -> a
+      _ -> SinkInvalid
 
-findUniqueCallSite :: IntSet -> IntMap Int -> IntSet -> JoinKind -> IntSet -> CoreExpr -> SinkResult
-findUniqueCallSite defsFree tMap tSet curCtx shadowed expr =
+findUniqueCallSite :: IntMap Int -> IntSet -> JoinKind -> IntSet -> CoreExpr -> SinkResult
+findUniqueCallSite tMap tSet curCtx shadowed expr =
   let dropNames ns m = L.foldlStrict (\acc n -> IM.delete (X.nameId n) acc) m ns
       addNames ns s = L.foldlStrict (\acc n -> IS.insert (X.nameId n) acc) s ns
       go m ctx shad term =
@@ -1616,9 +1624,8 @@ findUniqueCallSite defsFree tMap tSet curCtx shadowed expr =
                     Just arity ->
                       if L.length args
                         == arity
-                        && L.all (\a -> IS.null (IS.intersection tSet (freeCoreIds IS.empty IS.empty a))) args
-                        && IS.null (IS.intersection defsFree shad)
-                        then SinkOne ctx
+                        && L.all (\a -> L.not (mentionsFree True tSet a)) args
+                        then SinkOne (ctx, shad)
                         else SinkInvalid
                     Nothing ->
                       L.foldlStrict (\acc a -> mergeSink acc (go m JoinPure shad a)) SinkNone args
@@ -2006,13 +2013,11 @@ contifyCore insideFn ctx protected expr =
                             defs
                         )
                     tSet = IS.fromList (L.map (\(n, _, _) -> X.nameId n) defs)
-                    defsFree =
-                      IS.difference
-                        (L.foldlStrict (\acc (_, _, rhs) -> IS.union acc (freeCoreIds IS.empty IS.empty rhs)) IS.empty defs)
-                        tSet
-                 in case findUniqueCallSite defsFree tMap tSet ctx IS.empty body' of
-                      SinkOne siteCtx ->
-                        let tryAt targetCtx =
+                 in case findUniqueCallSite tMap tSet ctx IS.empty body' of
+                      SinkOne (siteCtx, shadowed) ->
+                        let blocked = IS.difference shadowed tSet
+                            unsafe = L.any (\(_, _, rhs) -> mentionsFree True blocked rhs) defs
+                            tryAt targetCtx =
                               let pairs =
                                     L.map
                                       ( \(n, _, rhs) ->
@@ -2031,18 +2036,15 @@ contifyCore insideFn ctx protected expr =
                                               pairs
                                        in Just (replaceUniqueCallSite tSet (\callee callArgs -> CJoinRec targetCtx jDefs (CJump callee callArgs)) body')
                                     else Nothing
-                         in tryAt siteCtx
+                         in if unsafe then Nothing else tryAt siteCtx
                       _ -> Nothing
               tryPushUnderLam () =
                 case lambdasWithRep body' of
                   (outerPs@(_ : _), outerBody) ->
                     let outerSet = IS.fromList (L.map (\(p, _) -> X.nameId p) outerPs)
                         tSet = IS.fromList (L.map (\(n, _, _) -> X.nameId n) defs)
-                        defsFree =
-                          IS.difference
-                            (L.foldlStrict (\acc (_, _, rhs) -> IS.union acc (freeCoreIds IS.empty IS.empty rhs)) IS.empty defs)
-                            tSet
-                     in if IS.null (IS.intersection outerSet defsFree) && IS.null (IS.intersection outerSet tSet)
+                        captures = L.any (\(_, _, rhs) -> mentionsFree True outerSet rhs) defs
+                     in if IS.null (IS.intersection outerSet tSet) && L.not captures
                           then Just (mkLam outerPs (contifyCore True JoinPure protected (CLetRec defs outerBody)))
                           else Nothing
                   _ -> Nothing
@@ -2434,12 +2436,12 @@ countJumps jid expr =
 -- Inline a single-use 0-arg or 1-arg JoinPure at its sole CJump site.
 -- Verify that inlining `rhs` at the single CJump to `jid` will not capture any
 -- free variable of `rhs` under an intervening binder in `expr`.
-safeInlineSingleJoin :: Int -> IntSet -> CoreExpr -> Bool
-safeInlineSingleJoin jid rhsFree expr =
+safeInlineSingleJoin :: Int -> IntSet -> CoreExpr -> CoreExpr -> Bool
+safeInlineSingleJoin jid params rhs expr =
   let go shadowed term =
         case term of
           CJump j _ ->
-            if X.nameId j == jid then IS.null (IS.intersection shadowed rhsFree) else True
+            if X.nameId j == jid then L.not (mentionsFree True (IS.difference shadowed params) rhs) else True
           CLet n _ _ b ->
             if X.nameId n == jid then True else go (IS.insert (X.nameId n) shadowed) b
           CLetRec ds b ->
@@ -2890,8 +2892,8 @@ simplifyCoreWith strictReps kind seed expr =
                     CCase (CVar v) mb resRep alts ->
                       if X.nameId v
                         == X.nameId n
-                        && IS.notMember (X.nameId n) (freeCoreIds IS.empty IS.empty (CCase (CHole 0) mb resRep alts))
                         && (isKnownCtorCore rhs' || canCaseOfCase rhs' alts)
+                        && L.not (mentionsFree True (IS.singleton (X.nameId n)) (CCase (CHole 0) mb resRep alts))
                         then recur kind (L.advanceIdentity s2 1) (CCase rhs' mb resRep alts)
                         else (s2, CLet n rep rhs' body')
                     _ -> (s2, CLet n rep rhs' body')
@@ -2922,10 +2924,8 @@ simplifyCoreWith strictReps kind seed expr =
                             && L.null (L.drop 1 ps)
                             && safeInlineSingleJoin
                               (X.nameId j)
-                              ( IS.difference
-                                  (freeCoreIds IS.empty IS.empty rhs')
-                                  (L.foldlStrict (\s (_, p) -> IS.insert (X.nameId p) s) IS.empty ps)
-                              )
+                              (L.foldlStrict (\s (_, p) -> IS.insert (X.nameId p) s) IS.empty ps)
+                              rhs'
                               body'
                             then (L.advanceIdentity s2 1, inlineSingleJoin (X.nameId j) (L.map L.snd ps) rhs' body')
                             else (s2, CJoin jKind j ps rhs' body')

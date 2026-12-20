@@ -411,25 +411,37 @@ validateConstructor ::
 validateConstructor declarations env d =
   validateConstructorUsing (fieldKind declarations env (M.fromList compareString (datatypeBinders d)))
 
-validateConstructorUsing kindOf c =
+validateConstructorUsing kindOf c = do
+  validateConstructorHeader c
+  validateConstructorFields kindOf c
+
+validateConstructorHeader c =
   do
     let name = constructorName c
     upper "data constructor" name
     when
       (eqString name "True" || eqString name "False")
       (Left "cannot redefine a primitive constructor")
-    mapM_
-      ( \field ->
-          do
-            k <- kindOf field
-            unless (K.eqKind k Star) (Left "constructor field must have kind *")
-      )
-      (constructorFields c)
+
+validateConstructorFields :: (Field -> Either String Kind) -> ConstructorDecl -> Either String ()
+validateConstructorFields kindOf c =
+  mapM_
+    ( \field ->
+        do
+          k <- kindOf field
+          unless (K.eqKind k Star) (Left "constructor field must have kind *")
+    )
+    (constructorFields c)
 
 validateDeclaration :: [DataDecl] -> DataEnv -> DataDecl -> Either String ()
 validateDeclaration declarations env = validateDeclarationUsing (fieldKind declarations env)
 
-validateDeclarationUsing kindOf d =
+validateDeclarationUsing kindOf d = do
+  validateDeclarationHeader d
+  let binders = M.fromList compareString (datatypeBinders d)
+  mapM_ (validateConstructorUsing (kindOf binders)) (datatypeConstructors d)
+
+validateDeclarationHeader d =
   do
     let name = datatypeName d
     upper "data type" name
@@ -450,11 +462,26 @@ validateDeclarationUsing kindOf d =
     when
       (null (datatypeConstructors d))
       (Left ("data type has no constructors: " ++ datatypeName d))
-    let binders = M.fromList compareString (datatypeBinders d)
-    mapM_ (validateConstructorUsing (kindOf binders)) (datatypeConstructors d)
+
+-- Only the headers and local binder kinds are independent of the other
+-- declarations in scope. Check each field in the caller's own environment,
+-- interleaved with the original ordered constructor diagnostics.
+prepareDeclaration :: DataDecl -> Map String Kind -> Either String ()
+prepareDeclaration d =
+  let header = validateDeclarationHeader d
+      binders = M.fromList compareString (datatypeBinders d)
+      constructors = map (\c -> (validateConstructorHeader c, c)) (datatypeConstructors d)
+   in \kinds -> do
+        header
+        let kindOf = fieldKindUsing (knownAllFieldKind kinds) binders
+        mapM_ (\(checked, c) -> do checked; validateConstructorFields kindOf c) constructors
 
 validateDeclarations :: [DataDecl] -> Either String DataEnv
 validateDeclarations ds =
+  validateDeclarationGroup ds (\kinds -> mapM_ (validateDeclarationUsing (fieldKindUsing (knownAllFieldKind kinds))) ds)
+
+validateDeclarationGroup :: [DataDecl] -> (Map String Kind -> Either String ()) -> Either String DataEnv
+validateDeclarationGroup ds validate =
   do
     distinct "data type" (map datatypeName ds)
     distinct
@@ -470,7 +497,7 @@ validateDeclarations ds =
             (extendDatatypes builtinDatatypes ds)
             (extendConstructors builtinConstructors ds)
             allKinds
-    mapM_ (validateDeclarationUsing (fieldKindUsing (knownAllFieldKind allKinds))) ds
+    validate allKinds
     Right env
 
 alternativeNames :: [(Maybe String, Int)] -> [String]

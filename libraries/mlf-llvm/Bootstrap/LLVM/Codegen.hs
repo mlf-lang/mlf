@@ -590,7 +590,7 @@ generateWorkerProgramWithLintFacts codegenFacts runLint static families directPr
                       needCurryEnvStep = needs "@mlf.curry.env.step" || needsClosureStep0Env
                       captureNeeds sym =
                         needs sym
-                          || (eqString sym (closureCaptureHelper 2) && (needsClosureStep02 || needsClosureStep0Compact))
+                          || (eqString sym (closureCaptureHelper 2) && (needsClosureStep02 || needsClosureStep0Compact || needsClosureStep0Env))
                           || (eqString sym (closureCaptureHelper 3) && needCompactStep2)
                           || (eqString sym (closureCaptureHelper 4) && needCompactStep3)
                           || (eqString sym (closureCaptureHelper 5) && needCompactStep4)
@@ -610,14 +610,17 @@ generateWorkerProgramWithLintFacts codegenFacts runLint static families directPr
                         if needsEqString || needsCompareString
                           then ["declare i32 @memcmp(ptr, ptr, i64)"]
                           else []
-                      needsClosureInline = needs "@mlf.closure.inline" || needs "@mlf.closure.chain" || needCurryEnvStep
+                      needsClosureInline = needs "@mlf.closure.inline" || needs "@mlf.closure.chain"
                       needsApplicationInline = needs "@mlf.application.inline" || needs forcedApplicationSymbol
                       needsBump32 =
                         needsClosureInline
                           || needs "@mlf.closure.multi.inline"
                           || needs "@mlf.thunk.inline"
                           || needsApplicationInline
-                      needsClosureAllocate = L.any (\w -> captureNeeds (closureCaptureHelper w)) (L.range 2 compactClosureWidth)
+                      needsClosureAllocate =
+                        needCurryEnvStep
+                          || needs "@mlf.allocate.closure"
+                          || L.any (\w -> captureNeeds (closureCaptureHelper w)) (L.range 2 compactClosureWidth)
                       support =
                         L.concat
                           [ clearDeclaration,
@@ -841,14 +844,45 @@ lookupName scope name =
                                   else emitClosure scope code captures
                           cgPure (CGBinding value True)
 
+-- Function-valued primitives have no arguments yet. A module-local
+-- immutable primitive can be stored directly in a static dictionary.
+-- Nullary primitives still go through the runtime for actions and stacks.
+primitiveValue :: Primitive -> Build String
+primitiveValue p =
+  if P.primitiveArity p == 0
+    then call "@mlf_primitive" (args1 (number (P.primitiveCode p)))
+    else do
+      state <- get
+      let code = showInt (P.primitiveCode p)
+          key = packStringFields ["static-primitive", code]
+      case M.lookup compareString key (callbacks state) of
+        Just found -> cgPure found
+        Nothing -> do
+          let symbol = "@mlf.primitive.const." ++ code
+              row =
+                concatStringList
+                  [ symbol,
+                    " = private local_unnamed_addr constant { i64, i32, i32, ptr, i64 } { i64 10, i32 ",
+                    code,
+                    ", i32 0, ptr @mlf_static_empty_env, i64 0 }, align 16"
+                  ]
+              tagged = "getelementptr inbounds (i8, ptr " ++ symbol ++ ", i64 8)"
+          modify
+            ( \current ->
+                withConstants
+                  (row : constants current)
+                  (withCallbacks (M.insert compareString key tagged (callbacks current)) current)
+            )
+          cgPure tagged
+
 staticClosureConstant :: String -> Build String
 staticClosureConstant code = staticClosureConstantWithEnv code "null"
 
 staticClosureConstantWithEnv :: String -> String -> Build String
 staticClosureConstantWithEnv code env = do
   state <- get
-  let key = ["static-closure", code, env]
-  case M.lookup (L.compareList compareString) key (callbacks state) of
+  let key = packStringFields ["static-closure", code, env]
+  case M.lookup compareString key (callbacks state) of
     Just found -> cgPure found
     Nothing -> do
       symbol <- fresh "@mlf.closure.const."
@@ -864,7 +898,7 @@ staticClosureConstantWithEnv code env = do
         ( \current ->
             withConstants
               (row : constants current)
-              (withCallbacks (M.insert (L.compareList compareString) key tagged (callbacks current)) current)
+              (withCallbacks (M.insert compareString key tagged (callbacks current)) current)
         )
       cgPure tagged
 
@@ -874,8 +908,8 @@ staticClosureMultiConstant code desc = staticClosureMultiConstantWithEnv code "n
 staticClosureMultiConstantWithEnv :: String -> String -> String -> Build String
 staticClosureMultiConstantWithEnv code env desc = do
   state <- get
-  let key = ["static-closure-multi", code, env, desc]
-  case M.lookup (L.compareList compareString) key (callbacks state) of
+  let key = packStringFields ["static-closure-multi", code, env, desc]
+  case M.lookup compareString key (callbacks state) of
     Just found -> cgPure found
     Nothing -> do
       symbol <- fresh "@mlf.closure.const."
@@ -893,7 +927,7 @@ staticClosureMultiConstantWithEnv code env desc = do
         ( \current ->
             withConstants
               (row : constants current)
-              (withCallbacks (M.insert (L.compareList compareString) key tagged (callbacks current)) current)
+              (withCallbacks (M.insert compareString key tagged (callbacks current)) current)
         )
       cgPure tagged
 
@@ -918,6 +952,7 @@ isStaticConstantOperand value =
     || ( suffixOf ", i64 8)" value
            && ( prefixOf "getelementptr inbounds (i8, ptr @mlf.ctor.const." value
                   || prefixOf "getelementptr inbounds (i8, ptr @mlf.closure.const." value
+                  || prefixOf "getelementptr inbounds (i8, ptr @mlf.primitive.const." value
                   || prefixOf "getelementptr inbounds (i8, ptr @mlf.double.const." value
                   || (prefixOf "getelementptr inbounds (i8, ptr @mlf.bytes." value && suffixOf ".value, i64 8)" value)
               )
@@ -932,58 +967,84 @@ staticStringLiteral expression = case expression of
   IR.CApp (IR.CPrim PTextFromChars) (IR.CApp (IR.CPrim PTextToChars) (IR.CString text)) -> Just text
   _ -> Nothing
 
-addBinderCount :: IntMap Int -> XName -> IntMap Int
-addBinderCount counts name =
-  let identity = O.nameId name
-      next = IM.findWithDefault 0 identity counts + 1
-   in seq next (IM.insert identity next counts)
+-- Build a bounded literal character spine in the immutable constant pool.
+-- textToChars uses the runtime list ABI (SOURCE_NIL = 2, SOURCE_CONS = 3).
+-- Non-literals and longer texts keep lazy decoding. Interning suffixes also
+-- shares the tails of distinct constants without any per-process memo.
+staticTextOperand :: IR.CoreExpr -> Maybe (Build String)
+staticTextOperand expression = case expression of
+  IR.CApp (IR.CPrim PTextToChars) (IR.CString text) ->
+    let size = stringLength text
+     in if size <= 32 then Just (literalCharacterSpine text size (immediate 20)) else Nothing
+  _ -> case staticStringLiteral expression of
+    Nothing -> Nothing
+    Just text -> Just (staticStringValue text)
 
-collectBinderCounts :: IntMap Int -> IR.CoreExpr -> IntMap Int
-collectBinderCounts counts expression =
+literalCharacterSpine :: String -> Int -> String -> Build String
+literalCharacterSpine text end rest =
+  if end == 0
+    then cgPure rest
+    else do
+      let index = end - 1
+          scalar = stringCodeAt text index
+      _ <- liftBuild (utf8 scalar)
+      cell <- staticConstructorConstant 3 [immediate (2 * scalar + 1), rest]
+      literalCharacterSpine text index cell
+
+-- Only top-level string literals can become static. Check these names for
+-- shadowing in every binder position, without indexing unrelated binders.
+-- The first occurrence marks the candidate and a second removes it for good.
+observeStringBinder :: IntMap (Bool, String) -> XName -> IntMap (Bool, String)
+observeStringBinder counts name =
+  let identity = O.nameId name
+   in case IM.lookup identity counts of
+        Nothing -> counts
+        Just (False, text) -> IM.insert identity (True, text) counts
+        Just (True, _) -> IM.delete identity counts
+
+uniqueStringBinders :: IntMap (Bool, String) -> IR.CoreExpr -> IntMap (Bool, String)
+uniqueStringBinders counts expression =
   seq
     counts
     ( case expression of
-        IR.CLam n _ body -> collectBinderCounts (addBinderCount counts n) body
-        IR.CLet name _ rhs body -> collectBinderCounts (collectBinderCounts (addBinderCount counts name) rhs) body
+        IR.CLam n _ body -> uniqueStringBinders (observeStringBinder counts n) body
+        IR.CLet name _ rhs body -> uniqueStringBinders (uniqueStringBinders (observeStringBinder counts name) rhs) body
         IR.CLetRec bindings body ->
-          let next = L.foldlStrict (\acc (name, _, rhs) -> collectBinderCounts (addBinderCount acc name) rhs) counts bindings
-           in collectBinderCounts next body
+          let next = L.foldlStrict (\acc (name, _, rhs) -> uniqueStringBinders (observeStringBinder acc name) rhs) counts bindings
+           in uniqueStringBinders next body
         IR.CJoin _ name params rhs body ->
-          let withJoin = addBinderCount counts name
-              withParams = L.foldlStrict (\m (_, n) -> addBinderCount m n) withJoin params
-           in collectBinderCounts (collectBinderCounts withParams rhs) body
+          let withJoin = observeStringBinder counts name
+              withParams = L.foldlStrict (\m (_, n) -> observeStringBinder m n) withJoin params
+           in uniqueStringBinders (uniqueStringBinders withParams rhs) body
         IR.CJoinRec _ bindings body ->
           let step acc (name, params, rhs) =
-                let withJoin = addBinderCount acc name
-                    withParams = L.foldlStrict (\m (_, n) -> addBinderCount m n) withJoin params
-                 in collectBinderCounts withParams rhs
-           in collectBinderCounts (L.foldlStrict step counts bindings) body
-        IR.CJump _ args -> L.foldlStrict collectBinderCounts counts args
+                let withJoin = observeStringBinder acc name
+                    withParams = L.foldlStrict (\m (_, n) -> observeStringBinder m n) withJoin params
+                 in uniqueStringBinders withParams rhs
+           in uniqueStringBinders (L.foldlStrict step counts bindings) body
+        IR.CJump _ args -> L.foldlStrict uniqueStringBinders counts args
         IR.CCase subject mb _ alternatives ->
-          let afterSubject = collectBinderCounts counts subject
-              afterMb = case mb of Just n -> addBinderCount afterSubject n; Nothing -> afterSubject
+          let afterSubject = uniqueStringBinders counts subject
+              afterMb = case mb of Just n -> observeStringBinder afterSubject n; Nothing -> afterSubject
               step acc (IR.CoreAlt pattern body) =
                 let withPat = case pattern of
                       XConstructorPattern _ fields ->
-                        L.foldlStrict (\m entry -> case entry of Just n -> addBinderCount m n; Nothing -> m) acc fields
-                      XDefaultPattern (Just n) -> addBinderCount acc n
+                        L.foldlStrict (\m entry -> case entry of Just n -> observeStringBinder m n; Nothing -> m) acc fields
+                      XDefaultPattern (Just n) -> observeStringBinder acc n
                       XDefaultPattern Nothing -> acc
-                 in collectBinderCounts withPat body
+                 in uniqueStringBinders withPat body
            in L.foldlStrict step afterMb alternatives
-        IR.CApp f a -> collectBinderCounts (collectBinderCounts counts f) a
+        IR.CApp f a -> uniqueStringBinders (uniqueStringBinders counts f) a
         _ -> counts
     )
 
 topLevelStaticStrings :: IntSet -> IR.CoreExpr -> IntMap String
 topLevelStaticStrings excluded expression =
-  let counts = collectBinderCounts IM.empty expression
-      admit acc name rhs =
-        let identity = O.nameId name
-         in if IS.member identity excluded || IM.findWithDefault 0 identity counts /= 1
-              then acc
-              else case staticStringLiteral rhs of
-                Just text -> IM.insert identity text acc
-                Nothing -> acc
+  let admit acc name rhs = case staticStringLiteral rhs of
+        Nothing -> acc
+        Just text ->
+          let identity = O.nameId name
+           in if IS.member identity excluded then acc else IM.insert identity (False, text) acc
       walk acc term =
         seq
           acc
@@ -992,13 +1053,14 @@ topLevelStaticStrings excluded expression =
               IR.CLetRec bindings body -> walk (L.foldlStrict (\m (n, _, r) -> admit m n r) acc bindings) body
               _ -> acc
           )
-   in walk IM.empty expression
+      candidates = walk IM.empty expression
+   in if IM.null candidates then IM.empty else IM.map L.snd (uniqueStringBinders candidates expression)
 
 staticStringValue :: String -> Build String
 staticStringValue text = do
   state <- get
-  let key = ["static-string", text]
-  case M.lookup (L.compareList compareString) key (callbacks state) of
+  let key = packStringFields ["static-string", text]
+  case M.lookup compareString key (callbacks state) of
     Just found -> cgPure found
     Nothing -> do
       literal <- stringConstant text
@@ -1015,7 +1077,7 @@ staticStringValue text = do
         ( \current ->
             withConstants
               (value : constants current)
-              (withCallbacks (M.insert (L.compareList compareString) key tagged (callbacks current)) current)
+              (withCallbacks (M.insert compareString key tagged (callbacks current)) current)
         )
       cgPure tagged
 
@@ -1023,8 +1085,8 @@ staticDoubleConstant :: Double -> Build String
 staticDoubleConstant value = do
   state <- get
   let lit = doubleLiteral value
-      key = ["static-double", lit]
-  case M.lookup (L.compareList compareString) key (callbacks state) of
+      key = packStringFields ["static-double", lit]
+  case M.lookup compareString key (callbacks state) of
     Just found -> cgPure found
     Nothing -> do
       symbol <- fresh "@mlf.double.const."
@@ -1038,7 +1100,7 @@ staticDoubleConstant value = do
         ( \current ->
             withConstants
               (row : constants current)
-              (withCallbacks (M.insert (L.compareList compareString) key tagged (callbacks current)) current)
+              (withCallbacks (M.insert compareString key tagged (callbacks current)) current)
         )
       cgPure tagged
 
@@ -1047,8 +1109,8 @@ staticConstructorConstant tag fields = case fields of
   [] -> failure "LLVM empty static constructor"
   _ -> do
     state <- get
-    let key = "static-ctor" : showInt tag : fields
-    case M.lookup (L.compareList compareString) key (callbacks state) of
+    let key = packStringFields ("static-ctor" : showInt tag : fields)
+    case M.lookup compareString key (callbacks state) of
       Just found -> cgPure found
       Nothing -> do
         symbol <- fresh "@mlf.ctor.const."
@@ -1115,7 +1177,7 @@ staticConstructorConstant tag fields = case fields of
           ( \current ->
               withConstants
                 (row : constants current)
-                (withCallbacks (M.insert (L.compareList compareString) key tagged (callbacks current)) current)
+                (withCallbacks (M.insert compareString key tagged (callbacks current)) current)
           )
         cgPure tagged
 
@@ -1265,23 +1327,25 @@ callback captures argument body = callbackWithClear False captures argument body
 callbackWithClear :: Bool -> [XName] -> Maybe XName -> IR.CoreExpr -> Build String
 callbackWithClear private captures argument body = do
   state <- get
-  let key = callbackKey state private captures argument body
+  let key = case callbackKey state private captures argument body of
+        Nothing -> Nothing
+        Just fields -> Just (packStringFields fields)
   case key of
-    Just fields -> case M.lookup (L.compareList compareString) fields (callbacks state) of
+    Just fields -> case M.lookup compareString fields (callbacks state) of
       Just name -> cgPure name
       Nothing -> do
         name <- callbackFresh private captures argument body
         modify
           ( \current ->
               withCallbacks
-                (M.insert (L.compareList compareString) fields name (callbacks current))
+                (M.insert compareString fields name (callbacks current))
                 current
           )
         cgPure name
     Nothing -> callbackFresh private captures argument body
 
 -- Code alone is shared; every use still allocates its own closure/environment.
--- Keys are exact token lists, never hashes. Local identities denote capture
+-- The key is an exact length-prefixed token stream. Local identities denote capture
 -- slots or lexical binders, while static workers retain their identity AND
 -- the slot mapping of their implicit captures. Definition entry resets all
 -- flow facts; primitive inlining is the remaining variable emission mode.
@@ -1555,6 +1619,9 @@ closureChainDefinition needs =
 -- Data-driven shared currying (Step 3A-1a, 0 runtime changes, ABI v10):
 -- Every align-16 .rodata descriptor { ptr target, ptr terminal, i64 endSlots }
 -- stays strictly private to closure env/slot 0 and is ignored by minor/major GC.
+-- Even the variable-width steps store captures directly in the closure. With
+-- 62 slots plus its two header words it fits the smallest supported 512-byte
+-- nursery object limit. Larger arities keep the unrestricted worker wrapper.
 sharedCurryOrder :: Output -> XName -> A.WorkerFunction -> Maybe [Int]
 sharedCurryOrder state name f =
   if L.not (closureChainsEnabled state)
@@ -1563,6 +1630,8 @@ sharedCurryOrder state name f =
     /= 0
     || L.length (A.captures f)
     >= 16
+    || L.length (A.captures f) + L.length (A.parameters f)
+    > 62
     || L.null (A.parameters f)
     then Nothing
     else
@@ -1579,8 +1648,8 @@ curryOrderKey order = if L.null order then "lazy" else L.intercalate "_" (L.map 
 curryDescriptor :: String -> String -> Int -> Build String
 curryDescriptor target terminal endSlots = do
   state <- get
-  let key = ["curry-desc", target, terminal, showInt endSlots]
-  case M.lookup (L.compareList compareString) key (callbacks state) of
+  let key = packStringFields ["curry-desc", target, terminal, showInt endSlots]
+  case M.lookup compareString key (callbacks state) of
     Just found -> cgPure found
     Nothing -> do
       symbol <- fresh "@mlf.curry.desc."
@@ -1597,7 +1666,7 @@ curryDescriptor target terminal endSlots = do
         ( \current ->
             withConstants
               (row : constants current)
-              (withCallbacks (M.insert (L.compareList compareString) key symbol (callbacks current)) current)
+              (withCallbacks (M.insert compareString key symbol (callbacks current)) current)
         )
       cgPure symbol
 
@@ -1640,11 +1709,11 @@ sharedCurryTerminal passNullEnv totalArity order = do
         if passNullEnv
           then "@mlf.curry.term.nullenv." ++ showInt totalArity
           else "@mlf.curry.term." ++ showInt totalArity ++ "." ++ oKey
-      key = ["curry-term", sym]
-  case M.lookup (L.compareList compareString) key (callbacks state) of
+      key = packStringFields ["curry-term", sym]
+  case M.lookup compareString key (callbacks state) of
     Just found -> cgPure found
     Nothing -> do
-      modify (\current -> withCallbacks (M.insert (L.compareList compareString) key sym (callbacks current)) current)
+      modify (\current -> withCallbacks (M.insert compareString key sym (callbacks current)) current)
       definition
         sym
         (args2 "ptr %env" "ptr %arg")
@@ -1682,12 +1751,12 @@ sharedCurryTerminal passNullEnv totalArity order = do
 startCompactCurryWorker :: XName -> Int -> Int -> String -> String -> Build String
 startCompactCurryWorker name width arity desc termSym = do
   state <- get
-  let key = ["compact-curry-entry", showInt (O.nameId name)]
-  case M.lookup (L.compareList compareString) key (callbacks state) of
+  let key = packStringFields ["compact-curry-entry", showInt (O.nameId name)]
+  case M.lookup compareString key (callbacks state) of
     Just found -> cgPure found
     Nothing -> do
       sym <- fresh "@mlf.curry."
-      modify (\current -> withCallbacks (M.insert (L.compareList compareString) key sym (callbacks current)) current)
+      modify (\current -> withCallbacks (M.insert compareString key sym (callbacks current)) current)
       emitCompactCurryEntry sym width arity desc termSym
       cgPure sym
 
@@ -1717,10 +1786,10 @@ emitSharedCapturedCurry scope captures width arity totalArity desc termSym = do
     else do
       let code = if arity == 1 then termSym else "@mlf.curry.env.step"
       if arity > 1 then markSharedCurryWorker "@mlf.curry.env.step" else cgPure ()
-      env <- call "@mlf_env_new" (args1 (number initSlots))
+      env <- callCompactAllocation "@mlf.allocate.closure" (args2 (pointer code) (number initSlots))
       storeEnvironment env 0 desc
       L.mapM_ (\(idx, val) -> storeEnvironment env idx val) (L.zip (L.range 1 width) capVals)
-      callPrivateHelper "@mlf.closure.inline" (args2 (pointer code) (pointer env))
+      cgPure env
 
 sharedCurryCompactStepDef :: Int -> [String]
 sharedCurryCompactStepDef k =
@@ -1789,12 +1858,7 @@ sharedCurryDefinitions s02 s0c s0e c2 c3 c4 c5 c6 envStep =
         then
           [ "define private ptr @mlf.curry.step0.env(ptr %env, ptr %arg) noinline {",
             "entry:",
-            "  %next = call ptr @mlf_env_new(i64 2)",
-            "  %s0 = getelementptr inbounds i8, ptr %next, i64 8",
-            "  store ptr %env, ptr %s0, align 8",
-            "  %s1 = getelementptr inbounds i8, ptr %next, i64 16",
-            "  store ptr %arg, ptr %s1, align 8",
-            "  %cl = tail call ptr @mlf.closure.inline(ptr @mlf.curry.env.step, ptr %next)",
+            "  %cl = tail call ptr @mlf.closure.capture.2(ptr @mlf.curry.env.step, ptr %env, ptr %arg)",
             "  ret ptr %cl",
             "}"
           ]
@@ -1808,25 +1872,26 @@ sharedCurryDefinitions s02 s0c s0e c2 c3 c4 c5 c6 envStep =
         then
           [ "define private ptr @mlf.curry.env.step(ptr %env, ptr %arg) noinline {",
             "entry:",
-            "  %raw = load i64, ptr %env, align 8",
-            "  %size = and i64 %raw, 4294967295",
+            "  %header = getelementptr inbounds i8, ptr %env, i64 -8",
+            "  %raw = load i64, ptr %header, align 8",
+            "  %aux = lshr i64 %raw, 16",
+            "  %size = and i64 %aux, 65535",
             "  %desc.p = getelementptr inbounds i8, ptr %env, i64 8",
             "  %desc = load ptr, ptr %desc.p, align 8",
             "  %end.p = getelementptr inbounds i8, ptr %desc, i64 16",
             "  %end = load i64, ptr %end.p, align 8",
             "  %count = add i64 %size, 1",
-            "  %next = call ptr @mlf_env_new(i64 %count)",
+            "  %last = icmp eq i64 %count, %end",
+            "  %term.p = getelementptr inbounds i8, ptr %desc, i64 8",
+            "  %term = load ptr, ptr %term.p, align 8",
+            "  %code = select i1 %last, ptr %term, ptr @mlf.curry.env.step",
+            "  %next = call ptr @mlf.allocate.closure(ptr %code, i64 %count)",
             "  %dst = getelementptr inbounds i8, ptr %next, i64 8",
             "  %bytes = shl i64 %size, 3",
             "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %desc.p, i64 %bytes, i1 false)",
             "  %slot = getelementptr ptr, ptr %dst, i64 %size",
             "  store ptr %arg, ptr %slot, align 8",
-            "  %last = icmp eq i64 %count, %end",
-            "  %term.p = getelementptr inbounds i8, ptr %desc, i64 8",
-            "  %term = load ptr, ptr %term.p, align 8",
-            "  %code = select i1 %last, ptr %term, ptr @mlf.curry.env.step",
-            "  %cl = tail call ptr @mlf.closure.inline(ptr %code, ptr %next)",
-            "  ret ptr %cl",
+            "  ret ptr %next",
             "}"
           ]
         else []
@@ -1871,15 +1936,15 @@ multiWorkerAvailable state name f =
 workerMultiDesc :: XName -> A.WorkerFunction -> Build String
 workerMultiDesc name f = do
   state <- get
-  let key = ["multi-worker", showInt (O.nameId name)]
-  case M.lookup (L.compareList compareString) key (callbacks state) of
+  let key = packStringFields ["multi-worker", showInt (O.nameId name)]
+  case M.lookup compareString key (callbacks state) of
     Just found -> cgPure found
     Nothing -> do
       descName <- fresh "@mlf.multi.desc."
       modify
         ( \current ->
             withCallbacks
-              (M.insert (L.compareList compareString) key descName (callbacks current))
+              (M.insert compareString key descName (callbacks current))
               current
         )
       let params = A.parameters f
@@ -1989,10 +2054,10 @@ multiLambdaPair captures params firstParam firstBody inner = do
             cgPure (code0, "", desc0)
   case key of
     Just fields ->
-      let codeKey = "multi-abs-code" : fields
-          envKey = "multi-abs-env" : fields
-          descKey = "multi-abs-desc" : fields
-       in case (M.lookup (L.compareList compareString) codeKey (callbacks state), M.lookup (L.compareList compareString) envKey (callbacks state), M.lookup (L.compareList compareString) descKey (callbacks state)) of
+      let codeKey = packStringFields ("multi-abs-code" : fields)
+          envKey = packStringFields ("multi-abs-env" : fields)
+          descKey = packStringFields ("multi-abs-desc" : fields)
+       in case (M.lookup compareString codeKey (callbacks state), M.lookup compareString envKey (callbacks state), M.lookup compareString descKey (callbacks state)) of
             (Just code0, Just env0, Just desc0) -> cgPure (code0, env0, desc0)
             _ -> do
               triple <- buildPair
@@ -2002,14 +2067,14 @@ multiLambdaPair captures params firstParam firstBody inner = do
                     ( \current ->
                         withCallbacks
                           ( M.insert
-                              (L.compareList compareString)
+                              compareString
                               codeKey
                               code0
                               ( M.insert
-                                  (L.compareList compareString)
+                                  compareString
                                   envKey
                                   env0
-                                  (M.insert (L.compareList compareString) descKey desc0 (callbacks current))
+                                  (M.insert compareString descKey desc0 (callbacks current))
                               )
                           )
                           current
@@ -2063,12 +2128,12 @@ optionalFrameCallback captures body = do
   case callbackKey before True captures Nothing body of
     Nothing -> build
     Just fields ->
-      let key = "optional-frame" : fields
-       in case M.lookup (L.compareList compareString) key (callbacks before) of
+      let key = packStringFields ("optional-frame" : fields)
+       in case M.lookup compareString key (callbacks before) of
             Just found -> cgPure found
             Nothing -> do
               found <- build
-              modify (\current -> withCallbacks (M.insert (L.compareList compareString) key found (callbacks current)) current)
+              modify (\current -> withCallbacks (M.insert compareString key found (callbacks current)) current)
               cgPure found
 
 callbackFreshWith finish private captures argument body =
@@ -3899,28 +3964,28 @@ worker name f = do
 
 canonicalWorkerSymbol state name =
   let own = workerSymbol name
-   in M.findWithDefault (L.compareList compareString) own [own] (callbacks state)
+   in M.findWithDefault compareString own own (callbacks state)
 
 workerSymbol name = "@mlf.worker." ++ showInt (O.nameId name)
 
--- A singleton worker symbol and a callback's structured body key are
--- disjoint. Seed the canonical symbols before their first demand so recursive
--- and forward calls use the same private entry regardless of emission order.
-workerSymbols :: Map XName XName -> Map [String] String
+-- Worker names begin with @, while packStringFields starts a nonempty
+-- token sequence with a decimal length. Preseed all canonical symbols so
+-- recursive and forward calls find the same private entry.
+workerSymbols :: Map XName XName -> Map String String
 workerSymbols canonical = workerSymbolsWithDirect canonical M.empty
 
-workerSymbolsWithDirect :: Map XName XName -> Map XName String -> Map [String] String
+workerSymbolsWithDirect :: Map XName XName -> Map XName String -> Map String String
 workerSymbolsWithDirect canonical direct =
   let seeded =
         M.foldlWithKeyStrict
-          (\table rep sym -> M.insert (L.compareList compareString) [workerSymbol rep] sym table)
+          (\table rep sym -> M.insert compareString (workerSymbol rep) sym table)
           M.empty
           direct
    in M.foldlWithKeyStrict
         ( \table name target ->
             M.insert
-              (L.compareList compareString)
-              [workerSymbol name]
+              compareString
+              (workerSymbol name)
               (M.findWithDefault O.compareName (workerSymbol target) target direct)
               table
         )
@@ -4408,7 +4473,14 @@ emitWorkerEntry deferred symbol name f =
 markForcedScope :: XName -> String -> Map XName CGBinding -> Build (Map XName CGBinding)
 markForcedScope name val scope =
   case M.lookup O.compareName name scope of
-    Nothing -> cgPure scope
+    -- Imports live in static slots outside the lexical scope. A force
+    -- can leave an updated thunk in the slot. Retain its result on this
+    -- path so a strict field gets the WHNF pointer the reader expects.
+    Nothing -> do
+      state <- get
+      case lookupStaticGlobal state name of
+        Just _ -> cgPure (M.insert O.compareName name (CGBinding val True) scope)
+        Nothing -> cgPure scope
     Just (CGSlot slot forced) ->
       if forced
         then cgPure scope
@@ -6418,17 +6490,22 @@ readyStaticConstant cs depth expression =
         _ -> False
 
 readyTotal :: Map String (Int, Int) -> IntSet -> Map XName CGBinding -> Map String String -> IR.CoreExpr -> Bool
-readyTotal cs whnf scope known expression =
-  O.remainingSize 32 expression >= 0 && readyTotalAt cs whnf scope known 8 expression
+readyTotal cs whnf scope known = readyTotalBy cs (readyName whnf scope known)
 
-readyTotalAt :: Map String (Int, Int) -> IntSet -> Map XName CGBinding -> Map String String -> Int -> IR.CoreExpr -> Bool
-readyTotalAt cs whnf scope known depth expression =
+-- The eligibility proof depends on ready names, never on an LLVM slot or
+-- operand spelling. Both lowering paths use the same bounds and primitives.
+readyTotalBy :: Map String (Int, Int) -> (XName -> Bool) -> IR.CoreExpr -> Bool
+readyTotalBy cs known expression =
+  O.remainingSize 32 expression >= 0 && readyTotalAt cs known 8 expression
+
+readyTotalAt :: Map String (Int, Int) -> (XName -> Bool) -> Int -> IR.CoreExpr -> Bool
+readyTotalAt cs known depth expression =
   if depth <= 0
     then False
     else
-      let child = readyTotalAt cs whnf scope known (depth - 1)
+      let child = readyTotalAt cs known (depth - 1)
        in case expression of
-            IR.CVar name -> readyName whnf scope known name
+            IR.CVar name -> known name
             IR.CInt _ -> True
             IR.CBool _ -> True
             IR.CString _ -> True
@@ -6573,8 +6650,8 @@ thunkWithReady scope expression =
     IR.CLam _ _ _ -> do val <- evaluate scope expression; cgPure (val, True)
     IR.CHole _ -> failure "LLVM unresolved dictionary evidence"
     _ ->
-      case staticStringLiteral expression of
-        Just text -> do val <- staticStringValue text; cgPure (val, True)
+      case staticTextOperand expression of
+        Just literal -> do val <- literal; cgPure (val, True)
         Nothing ->
           case O.applications expression of
             (IR.CCon c, args) ->
@@ -6660,7 +6737,7 @@ evaluateBodySkippingCases noTailJoin skipped demands scope expression =
     IR.CDouble n -> staticDoubleConstant n
     IR.CBool b -> cgPure (immediate (if b then 6 else 2))
     IR.CString text -> staticStringValue text
-    IR.CPrim p -> call "@mlf_primitive" (args1 (number (P.primitiveCode p)))
+    IR.CPrim p -> primitiveValue p
     IR.CCon c ->
       do
         constructor <- lookupConstructor c
@@ -6752,8 +6829,8 @@ evaluateBodySkippingCases noTailJoin skipped demands scope expression =
                         Just (tag, 2) -> evaluateConstructorSpine scope scrutinee constructor tag depth next found fallback
                         _ -> ordinary (depth - 1)
                     Left remaining -> ordinary remaining
-    IR.CApp _ _ -> case staticStringLiteral expression of
-      Just text -> staticStringValue text
+    IR.CApp _ _ -> case staticTextOperand expression of
+      Just literal -> literal
       Nothing ->
         case O.applications expression of
           (IR.CPrim PIfThenElse, [_, yes, no]) ->
@@ -8133,6 +8210,72 @@ literalConstructorPrefix scope cs name tag first rest =
                   _ -> finish
    in collect (capacity - 1) [first] [] rest
 
+-- Inside a strict expression Int operations wrap at 64 bits, independently of
+-- the tagged representation. Keep the intermediate words raw and tag only
+-- the result. Dynamic and out-of-range shifts retain the runtime's semantics.
+wordOpcode :: Primitive -> IR.CoreExpr -> Maybe String
+wordOpcode p rhs =
+  let shift op = case rhs of
+        IR.CInt n -> if n >= 0 && n < 64 then Just op else Nothing
+        _ -> Nothing
+   in case p of
+        PAddInt -> Just "add"
+        PSubInt -> Just "sub"
+        PMulInt -> Just "mul"
+        PAndInt -> Just "and"
+        POrInt -> Just "or"
+        PXorInt -> Just "xor"
+        PShiftLInt -> shift "shl"
+        PShiftRInt -> shift "ashr"
+        PUnsignedShiftRInt -> shift "lshr"
+        _ -> Nothing
+
+wordExpression :: IR.CoreExpr -> Maybe (String, IR.CoreExpr, IR.CoreExpr)
+wordExpression expression = case expression of
+  IR.CApp (IR.CApp (IR.CPrim p) a) b -> case wordOpcode p b of
+    Nothing -> Nothing
+    Just op -> Just (op, a, b)
+  _ -> Nothing
+
+wordOperand :: Map XName CGBinding -> IR.CoreExpr -> Build String
+wordOperand scope expr = case expr of
+  IR.CInt n -> cgPure (showInt n)
+  _ -> case wordExpression expr of
+    Just (op, a, b) -> emitWordOperation scope op a b
+    Nothing -> do
+      value <- evaluate scope expr
+      bits <- unboxInt64Ptr value
+      facts <- gets scalarRanges
+      N.unboxInt64Value facts value bits
+
+emitWordOperation :: Map XName CGBinding -> String -> IR.CoreExpr -> IR.CoreExpr -> Build String
+emitWordOperation scope op a b = do
+  x <- wordOperand scope a
+  y <- wordOperand scope b
+  result (op ++ " i64 " ++ x ++ ", " ++ y)
+
+-- A single primitive already has a compact tagged path. Require a nested
+-- operation to avoid adding unboxing branches to ordinary comparisons.
+wordChain :: Map XName CGBinding -> Primitive -> IR.CoreExpr -> IR.CoreExpr -> Build String -> Build String
+wordChain scope p a b fallback =
+  let nested e = case wordExpression e of
+        Nothing -> False
+        Just _ -> True
+      compareWords predicate = do
+        test <- emitWordOperation scope predicate a b
+        result ("select i1 " ++ test ++ ", ptr " ++ immediate 6 ++ ", ptr " ++ immediate 2)
+   in if nested a || nested b
+        then case p of
+          PEqInt -> compareWords "icmp eq"
+          PLtInt -> compareWords "icmp slt"
+          PUnsignedLtInt -> compareWords "icmp ult"
+          _ -> case wordOpcode p b of
+            Nothing -> fallback
+            Just op -> do
+              value <- emitWordOperation scope op a b
+              N.tryTagInt64OrSlow value (call "@mlf_box_int64" (args1 ("i64 " ++ value)))
+        else fallback
+
 primitiveApplication :: Map XName CGBinding -> Primitive -> [IR.CoreExpr] -> Build String
 primitiveApplication scope p args =
   do
@@ -8146,7 +8289,7 @@ primitiveApplication scope p args =
           PDivDouble -> do x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; r <- doubleArithUnboxed p x y; boxDoubleVal r
           PEqDouble -> do x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; doubleCompareUnboxed p x y
           PLtDouble -> do x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; doubleCompareUnboxed p x y
-          _ -> primitiveApplicationBoxed inline scope p args
+          _ -> wordChain scope p argA argB (primitiveApplicationBoxed inline scope p args)
       (True, [argA]) ->
         case p of
           PSqrtDouble -> do x <- evaluateDouble scope argA; r <- result ("call double @llvm.sqrt.f64(double " ++ (x ++ ")")); boxDoubleVal r
@@ -8307,7 +8450,7 @@ stringCodeAtValue text index = do
 primitiveCall :: Primitive -> [String] -> Build String
 primitiveCall p values =
   if L.null values
-    then call "@mlf_primitive" (args1 (number (P.primitiveCode p)))
+    then primitiveValue p
     else
       call
         ("@mlf_prim" ++ showInt (L.length values))
@@ -8562,8 +8705,10 @@ runtimeDeclarations :: [String]
 runtimeDeclarations =
   L.append
     [ "declare void @llvm.sideeffect()",
+      "declare dso_local ptr @mlf_box_int64(i64)",
       "declare dso_local ptr @mlf_st_freeze_array(ptr)",
       "@mlf_ascii_string_indices = external dso_local global i64",
+      "@mlf_static_empty_env = external dso_local global i64",
       "@mlf_nursery_base = external dso_local global i64",
       "@mlf_nursery_span = external dso_local global i64",
       "@mlf_nursery_fast = external dso_local global { ptr, ptr, ptr, ptr }",

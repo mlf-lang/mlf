@@ -453,7 +453,7 @@ data EntryBucket = UniqueEntry Entry Int | CollidingEntries (Map Entry Int)
 -- Canonical-node interning needs exact lookup and insertion, never rank or
 -- cardinality. Keep only Patricia prefixes and lazy payloads in this private
 -- index; physical node counts remain in NodeState and the codec limits.
-data KeyIndex a = KeyEmpty | KeyTip Int a | KeyBranch Int (KeyIndex a) (KeyIndex a)
+data KeyIndex a = KeyEmpty | KeyTip !Int a | KeyBranch !Int !(KeyIndex a) !(KeyIndex a)
 
 keyTip :: forall a. Int -> a -> KeyIndex a
 keyTip key value = seq key (KeyTip key value)

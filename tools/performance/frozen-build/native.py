@@ -62,7 +62,7 @@ def _native_env(benchmark: Any, *, stats: bool,
 
 def _run(benchmark: Any, name: str, argv: list[Any], *, cwd: Path,
          log_dir: Path, env: dict[str, str], cfg: dict[str, Any],
-         pin_cpu: int, setup: bool = False) -> dict[str, Any]:
+         pin_cpu: int | None, setup: bool = False) -> dict[str, Any]:
     record = benchmark.run_bounded_command(
         name, [str(arg) for arg in argv], cwd=cwd,
         stdout_path=log_dir / (name + '.stdout'),
@@ -86,12 +86,16 @@ def _verify_pins(benchmark: Any, pins: dict[str, str]) -> None:
 
 def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
                             setup_dir: Path, clang: Path, config: dict[str, Any],
-                            pin_cpu: int | None) -> dict[str, Any]:
+                            pin_cpu: int | None, *, ncg=None, seed_ncg=None,
+                            seed_backend=None, output_backend=None) -> dict[str, Any]:
     """Build authenticated current-commit native emlf/mlfpkg before any timing."""
     cfg = config['native']
+    audit = benchmark.arm64
+    seed_backend = audit.backend_name(seed_backend, seed_ncg)
+    output_backend = audit.backend_name(output_backend, ncg)
     _require(cfg['endpoint'] == ENDPOINT, 'unsupported Native benchmark endpoint')
-    _require(sys.platform == 'linux' and pin_cpu is not None,
-             'Native production split benchmark requires Linux CPU affinity')
+    _require(benchmark.supported_native_cpu(pin_cpu),
+             'Native benchmark requires Linux CPU affinity or Apple Silicon')
     setup_dir = benchmark.ensure_cold_directory(setup_dir, 'native-producer-setup')
     head = benchmark.git_output(repo_root, 'rev-parse', 'HEAD^{commit}')
     runtime_inputs = [p for p in (repo_root / 'runtime').iterdir()
@@ -99,7 +103,14 @@ def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
     runtime_sha = benchmark.runtime_tree_sha256(repo_root / 'runtime')
     inputs = [producer / 'receipt.json', producer / 'bin/emlf', producer / 'bin/mlfpkg',
               clang, repo_root / 'tools/shared/build_native_seed.py', *runtime_inputs]
+    verifier = repo_root / 'tools/shared/arm64_audit.py'
+    if verifier.is_file():
+        inputs.append(verifier)
     pins = {str(p.resolve()): benchmark.sha256_file(p) for p in inputs}
+    for selected in (ncg, seed_ncg):
+        if selected:
+            pins[selected['path']] = selected['sha256']
+    _verify_pins(benchmark, pins)
     seed = setup_dir / 'seed'
     env = _native_env(benchmark, stats=False,
                       divisor=int(cfg['gc_free_space_divisor']))
@@ -107,12 +118,14 @@ def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
     record = _run(
         benchmark, 'native-producer-build',
         [sys.executable, '-B', repo_root / 'tools/shared/build_native_seed.py', seed,
-         '--ghc-build-dir', producer], cwd=repo_root, log_dir=setup_dir,
+         '--ghc-build-dir', producer, *(['--ncg', seed_ncg['path']] if seed_ncg else []),
+         *(['--backend=mlf-ncg'] if seed_backend == audit.DIRECT else [])], cwd=repo_root, log_dir=setup_dir,
         env=env, cfg=cfg, pin_cpu=pin_cpu, setup=True)
     receipt_path = seed / 'bootstrap.json'
     receipt = benchmark.load_json_unique(receipt_path)
     _require(receipt.get('complete') is True and receipt.get('source') == head
-             and receipt.get('route') == 'ghc-to-native',
+             and audit.backend_name(receipt.get('backend'), receipt.get('ncg')) == seed_backend
+             and receipt.get('route') == 'ghc-to-native' and receipt.get('ncg') == seed_ncg,
              'Native producer is not a complete current-commit bootstrap')
     stage0, stage1 = receipt['stage0'], receipt['stage1']
     _require(stage0['receipt']['sha256'] == pins[str((producer / 'receipt.json').resolve())]
@@ -129,7 +142,20 @@ def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
     pins.update({tool['path']: tool['sha256'] for tool in tools.values()})
     pins[str(receipt_path)] = benchmark.sha256_file(receipt_path)
     pins[stage1['report']['path']] = stage1['report']['sha256']
+    seed_actions = None
+    if seed_backend == audit.DIRECT:
+        seed_actions = audit.pack_trace(
+            benchmark.load_json_unique(Path(stage1['report']['path'])), str(producer / 'bin/emlf'),
+            str(clang), str(repo_root / 'runtime/mlf_runtime.c'),
+            libraries=config['frozen_source']['crate_count'] - 1, programs=2)
+        _require(seed_actions == receipt['object_trace'], 'Native seed object trace mismatch')
+    else:
+        _verify_pins(benchmark, pins)
+        seed_actions = benchmark.matrix.object_actions(
+            benchmark.load_json_unique(Path(stage1['report']['path'])), seed_ncg, str(clang), 2)
     result = {
+        'ncg': ncg, 'seed_ncg': seed_ncg, 'seed_object_actions': seed_actions,
+        'seed_backend': seed_backend, 'output_backend': output_backend,
         'source_commit': head, 'identity': NATIVE_IDENTITY, 'tools': tools, 'endpoint': ENDPOINT,
         'bootstrap_receipt': _file(benchmark, receipt_path),
         'hosted_compiler': str((producer / 'bin/emlf').resolve()),
@@ -164,7 +190,8 @@ def prepare_hosted_split(benchmark: Any, repo_root: Path, producer: Path,
              'Hosted split producer differs from the authenticated tools')
     return {
         'source_commit': head_sha, 'identity': HOSTED_IDENTITY, 'endpoint': HOSTED_ENDPOINT,
-        'cpu_pinned': native_setup['cpu_pinned'],
+        'cpu_pinned': native_setup['cpu_pinned'], 'ncg': native_setup.get('ncg'),
+        'output_backend': native_setup.get('output_backend'),
         'tools': {'emlf': compiler, 'mlfpkg': manager, 'runner': native_setup['tools']['runner']},
         'hosted_compiler': native_setup['hosted_compiler'], 'clang': native_setup['clang'],
         'runtime': native_setup['runtime'],
@@ -277,6 +304,16 @@ def _verify_split_tools(report: dict[str, Any], setup: dict[str, Any]) -> None:
         _require(chain[name]['path'] == path and chain[name]['sha256'] == pins[path],
                  'Split cold build used a different ' + name)
     commands = [row['argv'] for row in report['commands']]
+    ncg = setup.get('ncg')
+    _require((chain.get('backend') == 'mlf-ncg') == (setup.get('output_backend') == 'mlf-ncg'),
+             'Split build selected a different object backend')
+    _require(chain.get('ncg') == ncg, 'Split build has a different IR compiler')
+    if ncg:
+        _require(pins[ncg['path']] == ncg['sha256'], 'Split IR compiler digest mismatch')
+        calls = [argv for argv in commands if any(arg.endswith('.ll') for arg in argv) and '-o' in argv
+                 and argv[-1].endswith('.o')]
+        _require(calls and all(len(argv) == 4 and argv[0] == ncg['path'] and argv[2] == '-o'
+                               for argv in calls), 'Split IR compiler missing or mixed with Clang')
     compilers = {argv[0] for argv in commands if argv[1:3] == ['build', '--emit']}
     _require(compilers == {compiler}, 'Split build command used a different or missing compiler')
     links = [argv for argv in commands if argv and argv[0] == setup['clang']
@@ -389,8 +426,9 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
     endpoint = split_setup.get('endpoint', ENDPOINT)
     hosted = endpoint == HOSTED_ENDPOINT
     _require(endpoint in (ENDPOINT, HOSTED_ENDPOINT) and config['native']['endpoint'] == ENDPOINT
-             and pin_cpu is not None and split_setup['cpu_pinned'] == pin_cpu,
-             'Split endpoint requires a supported route and the same pinned CPU')
+             and (pin_cpu is not None or benchmark.darwin_arm64())
+             and split_setup['cpu_pinned'] == pin_cpu,
+             'Split endpoint requires a supported route and the same CPU policy')
     _require(split_setup['source_commit'] == head_sha
              and split_setup['identity'] == (HOSTED_IDENTITY if hosted else NATIVE_IDENTITY),
              'Split producer has a different source/implementation identity')
@@ -410,8 +448,12 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
     compiler, manager, runner = (Path(tools[name]['path']) for name in ('emlf', 'mlfpkg', 'runner'))
     env = _native_env(benchmark, stats=not hosted,
                       divisor=int(config['native']['gc_free_space_divisor']), runner=str(runner))
+    backend = benchmark.arm64.backend_name(split_setup.get('output_backend'), split_setup.get('ncg'))
+    direct = backend == benchmark.arm64.DIRECT
     command = [manager, '--manifest', projection / 'mlf-package.json', '--compiler', compiler,
                '--runtime', split_setup['runtime'], '--clang', split_setup['clang'],
+               *(['--ncg', split_setup['ncg']['path']] if split_setup.get('ncg') else []),
+               *(['--backend=mlf-ncg'] if direct else []),
                '--locked', '--jobs', '1',
                '--timeout', str(cfg['wall_limit_seconds']), '--cache-dir', cache,
                '--build-dir', products, 'build', '--target', 'emlf',
@@ -424,6 +466,11 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
     _require(report.get('complete') is True and report.get('cache_directory') == str(cache),
              'Split cold build lacks a complete report for the empty target cache')
     _verify_split_tools(report, split_setup)
+    if direct:
+        actions = benchmark.arm64.pack_trace(report, str(compiler), split_setup['clang'],
+                                             split_setup['runtime'], libraries=len(crate_rows)-1, programs=1)
+    else:
+        actions = benchmark.matrix.object_actions(report, split_setup.get('ncg'), split_setup['clang'], 1)
     evidence = benchmark.split_run.report_evidence(
         report, ['emlf'], 'cold', tools['runner']['sha256'], 'native',
         wall_seconds=measured['wall_seconds'], cpu_seconds=measured['cpu_seconds'])
@@ -451,7 +498,12 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
     _require(len(publications) == 1 and publications[0]['name'] == 'emlf'
              and publications[0]['files']['program'] == benchmark.sha256_file(binary),
              'Split published emlf differs from the admitted artifact')
-    artifacts = {'emlf': _file(benchmark, binary), 'llvm': _llvm_inventory(benchmark, cache, len(crate_rows))}
+    artifacts = {'emlf': _file(benchmark, binary)}
+    if direct:
+        files = [_file(benchmark, Path(row['object']['path'])) for row in actions['units']]
+        artifacts['objects'] = benchmark.arm64.object_summary(files, actions['units'])
+    else:
+        artifacts['llvm'] = _llvm_inventory(benchmark, cache, len(crate_rows))
     gc = {} if hosted else {
         'gc_environment': {k: env[k] for k in ('GC_PRINT_STATS', 'GC_FREE_SPACE_DIVISOR', 'GC_MARKERS')},
         'gc': collect_gc_stats(benchmark, report, products, Path(measured['stderr']), compiler),
@@ -461,6 +513,8 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
     verify_inputs()
     return {
         'label': label, 'commit_sha': head_sha, 'passed': True,
+        'ncg': split_setup.get('ncg'), 'object_actions': actions,
+        'output_backend': backend, 'producer_path': str(compiler),
         'endpoint': endpoint, 'schedule': 'split', 'crate_layout': 'multi', 'link_mode': 'native',
         'producer_sha256': tools['emlf']['sha256'], 'manager_sha256': tools['mlfpkg']['sha256'],
         'runtime_sha256': split_setup['runtime_sha256'],

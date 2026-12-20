@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Generate Mach-O helpers with both hosts, then link and stress the real runtime."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+
+
+def generate(directory, cmd, name):
+    cwd = directory / name
+    cwd.mkdir()
+    subprocess.run(cmd, cwd=cwd, env=dict(os.environ, PATH=str(cwd / "no-tools")), check=True)
+    obj = cwd / "runtime.o"
+    outputs = {p for p in cwd.rglob("*") if p.suffix in {".s", ".o", ".ll", ".bc"}}
+    if outputs != {obj}:
+        raise ValueError(f"unexpected generator output {outputs}")
+    return obj
+
+
+def exercise(directory, obj):
+    runtime = ROOT / "runtime"
+    library = directory / "mlf_runtime.o"
+    cflags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "gmp"], text=True))
+    libs = shlex.split(subprocess.check_output(["pkg-config", "--libs", "gmp"], text=True))
+    cc = ["/usr/bin/clang", "-O2", "-I", runtime]
+    subprocess.run([*cc, *cflags, "-c", runtime / "mlf_runtime.c", "-o", library], check=True)
+    exe = directory / "test"
+    subprocess.run([*cc, "-Wall", "-Wextra", "-Werror", HERE / "caller.c", library, obj,
+                    *libs, "-o", exe], check=True)
+    for enabled in (0, 1):
+        env = dict(os.environ, MLF_GC_VERIFY="2", MLF_NURSERY_MB="1", MLF_NURSERY=str(enabled),
+                   MLF_NURSERY_DISABLE=str(1 - enabled))
+        subprocess.run(["/bin/sh", "-c", 'ulimit -s 2048 && exec "$1" spine', "spine", exe],
+                       env=env, check=True, timeout=60)
+    for case in ("st-null-first", "st-null-second", "st-null-third", "st-index",
+                 "force-null", "force-hole", "force-busy",
+                 "cyclic-update", "partial", "uninitialized", "wrong-type", "bounds", "null-first", "null-second",
+                 "null-tail", "int-type", "quot-zero", "rem-zero", "quot-overflow", "negative-shift",
+                 "shared-div-zero", "shared-shift-negative",
+                 "null-thunk-code", "null-closure-code",
+                 "shared-partial", "shared-uninitialized", "shared-index",
+                 "branch-type", "text-negative", "text-upper", "text-big", "text-index-type", "text-type",
+                 "text-empty", "text-invalid", "bad-utf8", "bad-unicode"):
+        oracle, direct = [
+            subprocess.run([exe, case, path], capture_output=True, timeout=30)
+            for path in ("oracle", "direct")
+        ]
+        if oracle.returncode <= 0 or not oracle.stderr or (
+            oracle.returncode, oracle.stdout, oracle.stderr
+        ) != (direct.returncode, direct.stdout, direct.stderr):
+            raise ValueError(f"wrong failure for {case}: {oracle} / {direct}")
+    for level, block in ((1, 0), (1, 2), (2, 0), (2, 1), (2, 2), (2, 4)):
+        enabled = block > 0
+        env = dict(os.environ, MLF_GC_VERIFY=str(level), MLF_GC_STATS="1", MLF_NURSERY_MB="1",
+                   MLF_NURSERY=str(int(enabled)), MLF_NURSERY_DISABLE=str(int(not enabled)),
+                   MLF_NURSERY_BLOCK_KB=str(block or 2))
+        result = subprocess.run([exe], env=env, stderr=subprocess.PIPE, text=True, timeout=60)
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr)
+        n = int(re.search(r"\bminor_gcs=(\d+)", result.stderr).group(1))
+        m = int(re.search(r"\bmajor_gcs=(\d+)", result.stderr).group(1))
+        remset = int(re.search(r"\bremset_peak=(\d+)", result.stderr).group(1))
+        if (n > 0) != enabled or (remset > 0) != enabled or m < 11:
+            raise RuntimeError(f"collection paths were not exercised\n{result.stderr}")
+        print(f"verify={level} block_kb={block} minor={n} major={m}")
+
+
+def run(args, directory):
+    paths = [p.resolve() for p in args.include]
+    paths += [ROOT / "libraries" / name for name in ("mlf-foundation", "mlf-language-core", "mlf-llvm")]
+    build = directory / "build"
+    build.mkdir()
+    host = build / "emit"
+    source = HERE / "Emit.hs"
+    subprocess.run([
+        "ghc", "-j1", "-O0", "-v0", "-Wno-deprecations", "-Wno-star-is-type",
+        "-Werror=incomplete-patterns", "-Werror=incomplete-uni-patterns",
+        "-i" + str(ROOT / "host/ghc"), *["-i" + str(p) for p in paths],
+        "-outputdir", build, "-I" + str(ROOT / "runtime"), source,
+        ROOT / "host/ghc/cbits/host.c", ROOT / "runtime/mlf_process_supervisor.c",
+        "-o", host,
+    ], cwd=build, check=True)
+    ghc = generate(directory, [host], "ghc")
+    seed = [args.emlf.resolve(), "--no-prelude"]
+    for path in paths:
+        seed.extend(["-i", path])
+    mlf = generate(directory, [*seed, "--run", source], "seed")
+    code = mlf.read_bytes()
+    if code != ghc.read_bytes():
+        raise ValueError("native runtime object differs between GHC and MLF")
+    print(f"object bytes={len(code)} sha256={hashlib.sha256(code).hexdigest()}")
+    exercise(directory, mlf)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("emlf", type=Path)
+    parser.add_argument("-i", "--include", type=Path, action="append", default=[])
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if args.output:
+        args.output.mkdir(parents=True)
+        run(args, args.output.resolve())
+    else:
+        with tempfile.TemporaryDirectory(prefix="ncg-runtime-") as tmp:
+            run(args, Path(tmp))
+
+
+if __name__ == "__main__":
+    main()

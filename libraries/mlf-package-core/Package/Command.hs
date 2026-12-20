@@ -23,7 +23,7 @@ import qualified Package.Scheduler as Scheduler
 
 usage :: String
 usage =
-  "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage builds default to --schedule "
+  "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL] [--ncg TOOL | --backend=llvm|mlf-ncg]\n              [--backend-crate CRATE=llvm|mlf-ncg ...]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage builds default to --schedule "
     ++ Scheduler.buildSchedule J.empty
     ++ ".\nFor multi-crate builds with --jobs 1 and --timeout, the runner limits each action unless --schedule split is explicit. Explicit split limits individual commands.\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n"
 
@@ -58,12 +58,26 @@ writeDependencyLock path snapshot =
         else do J.write path lock; putStrLn path
 
 options :: J.Json -> [String] -> IO (J.Json, [String])
-options config args = case args of
+options config args = backendOptions options otherOptions config args
+
+backendOptions next other config args = case args of
+  "--backend-crate" : value : rest -> do
+    updated <- B.overrideBackend config value
+    next updated rest
+  flag : rest ->
+    if O.starts "--backend=" flag
+      then do
+        updated <- B.chooseBackend config (O.drop 10 flag)
+        next updated rest
+      else other config args
+  [] -> other config args
+
+otherOptions config args = case args of
   "--locked" : rest -> options (J.set "locked" (J.Boolean True) config) rest
   "--offline" : rest -> options (J.set "offline" (J.Boolean True) config) rest
   "build" : rest -> buildOptions config [] rest
   flag : value : rest ->
-    if S.elem eqString flag (O.words "--manifest --build-dir --cache-dir --compiler --clang --pkg-config --runtime --runtime-libs --timeout --jobs --pgo-generate --pgo-target --pgo-use")
+    if S.elem eqString flag (O.words "--manifest --build-dir --cache-dir --compiler --clang --ncg --pkg-config --runtime --runtime-libs --timeout --jobs --pgo-generate --pgo-target --pgo-use")
       then options (J.set (O.drop 2 flag) (J.str value) config) rest
       else
         if Scheduler.strategyFlag flag
@@ -83,7 +97,14 @@ strategyOption config flag value = do
   O.require (S.not (J.has key config)) ("duplicate " ++ flag)
   ioReturn (J.set key (J.str value) config)
 
-buildOptions config reversed args = case args of
+buildOptions config reversed args =
+  backendOptions
+    (\updated -> buildOptions updated reversed)
+    (\updated -> otherBuildOptions updated reversed)
+    config
+    args
+
+otherBuildOptions config reversed args = case args of
   [] -> ioReturn (config, "build" : S.reverse reversed)
   "--target" : name : rest -> buildOptions config (name : "--target" : reversed) rest
   flag : value : rest ->
@@ -110,7 +131,7 @@ planPaths cwd config =
             (key, J.String value) ->
               let path = S.elem eqString key ["build-dir", "cache-dir", "runtime", "runtime-libs", "pgo-use"]
                   tool =
-                    S.elem eqString key ["clang", "pkg-config", "compiler"]
+                    S.elem eqString key ["clang", "ncg", "pkg-config", "compiler"]
                       && S.length (O.split 47 (O.normalize value))
                       > 1
                in if (path || tool) && S.not (eqString value "") then (key, J.str (O.join cwd value)) else row
@@ -324,12 +345,13 @@ nativeTest b p built name target =
                         (description ++ ("): unexpected stderr " ++ J.quote err))
                     else ioReturn observation
     check [] "interpreter" command
-    llvm <- check ["interpreter"] "llvm" (binary : J.getStrings "arguments" target)
-    let output = testDir ++ "/llvm.stdout"
-    hash <- testCapture b llvm output (fileDigest output)
+    let backend = B.crateBackend b (M.crateIdentity p ("target-test-" ++ name))
+    observed <- check ["interpreter"] backend (binary : J.getStrings "arguments" target)
+    let output = J.getText "stdout" "" observed
+    hash <- testCapture b observed output (fileDigest output)
     ioReturn
       ( B.info
-          [("name", J.str name), ("backends", J.stringArray (O.words "interpreter llvm")), ("stdout_sha256", J.str hash)]
+          [("name", J.str name), ("backends", J.stringArray ["interpreter", backend]), ("stdout_sha256", J.str hash)]
       )
 
 runTests :: B.Builder -> M.Package -> [(String, String)] -> [String] -> IO ()
@@ -433,6 +455,7 @@ run args =
     case boundValueShared27 of
       (parsed, command) ->
         do
+          B.validateBackend parsed
           unsetEnv "MLF_RUNNER_TASK_SUPERVISED"
           config <-
             if Scheduler.hasStrategy parsed || case command of ["plan"] -> True; _ -> False

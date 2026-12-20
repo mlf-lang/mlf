@@ -115,18 +115,25 @@ environment ds =
 -- The name is only a lookup key. A different declaration gets a fresh
 -- encoding, and every new list still passes the full context checker.
 data DeclarationInventory
-  = DeclarationInventory (Map String (DataDecl, Separate.FingerprintEncoding))
+  = DeclarationInventory (Map String (Checked.DeclarationCheck, Separate.FingerprintEncoding))
+
+declarationEntry d = (Checked.declarationCheck d, framedDeclaration d)
 
 declarationInventory ds =
   DeclarationInventory
-    (M.fromList compareString (map (\d -> (D.datatypeName d, (d, framedDeclaration d))) ds))
+    (M.fromList compareString (map (\d -> (D.datatypeName d, declarationEntry d)) ds))
+
+selectedEnvironment values encoded = do
+  let checks = map fst values
+  (env, proof) <- Checked.selectedContext checks
+  Right (Environment (map Checked.checkedDeclaration checks) env proof encoded (ParameterInventory M.empty))
 
 environmentFrom (DeclarationInventory table) ds =
-  let encode d = case M.lookup compareString (D.datatypeName d) table of
-        Just (original, encoded) ->
-          if E.eqDataDecl original d then encoded else framedDeclaration d
-        Nothing -> framedDeclaration d
-   in environmentWithEncoding ds (Separate.encodingConcat (map encode ds))
+  let select d = case M.lookup compareString (D.datatypeName d) table of
+        Just item -> if E.eqDataDecl (Checked.checkedDeclaration (fst item)) d then item else declarationEntry d
+        Nothing -> declarationEntry d
+      values = map select ds
+   in selectedEnvironment values (Separate.encodingConcat (map snd values))
 
 -- An imported scheme can occur in many overlapping candidate scopes. Its
 -- parameter record has one fragment-local field (the binder ID) and a suffix
@@ -1807,7 +1814,7 @@ readPackage8Profiled schema profile bytes expected compiler metadata allBindings
                   let types = V.fromList (map snd rows)
                       fields = V.fromList (map (\(name, ty) -> namedBindingEncoding name ty) rows)
                       table = M.fromDistinctAscList (zip (map fst rows) (V.indices types))
-                      declarationRow (name, d) = (name, (d, framedDeclaration d))
+                      declarationRow (name, d) = (name, declarationEntry d)
                       declarationsByName = M.fromDistinctAscList (map declarationRow checkedDeclarations)
                   headers <-
                     Host.phaseValue
@@ -1905,7 +1912,7 @@ prepareFinals8 graph types declarations contexts seen entries =
                     )
                     names
                 let encoded = Separate.encodingConcat (map snd values)
-                env <- environmentWithEncoding (map fst values) encoded
+                env <- selectedEnvironment values encoded
                 let saved = (env, encoded)
                 Right (saved, IM.insert ds saved current)
             (params, paramSlots) <- finalBindings graph types ps

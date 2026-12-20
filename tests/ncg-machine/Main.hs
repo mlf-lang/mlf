@@ -1,0 +1,1042 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+module Main where
+
+import qualified Bootstrap.Host as Host
+import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.NCG.Arm64.Alloc as A
+import qualified Bootstrap.NCG.Arm64.AllocDense as Dense
+import qualified Bootstrap.NCG.Arm64.Fixup as F
+import qualified Bootstrap.NCG.Arm64.Frame as Frame
+import qualified Bootstrap.NCG.Arm64.Layout as Layout
+import Bootstrap.NCG.Arm64.Lower
+import Bootstrap.NCG.Arm64.Physical
+import qualified Bootstrap.NCG.Arm64.Profile as Profile
+import qualified Bootstrap.NCG.Arm64.Select as Select
+import Bootstrap.NCG.MachO
+import qualified Bootstrap.NCG.Machine as M
+import qualified Bootstrap.NCG.MachineVerify as V
+import Bootstrap.NCG.Object
+import Bootstrap.Native.LowIR
+import qualified Bootstrap.Std as L
+import Bootstrap.Types
+import qualified IntegerMatrix
+import MLF.Primitive
+
+-- The function exercises an external call with a live-through argument,
+-- two branch targets and a stack-free local join.
+branchCall :: LowFunction
+branchCall =
+  LowFunction
+    "branchCall"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [LCmp 2 LI64 LSLt (LReg 0) (LImm 7)]
+        (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock
+        1
+        []
+        [LCall [(3, LI64)] (LSymbol "hostCall") [(LI64, LReg 1), (LI64, LReg 0)]]
+        (LJump (LowEdge 3 [LReg 3])),
+      LowBlock
+        2
+        []
+        [LBin 4 LI64 LSub (LReg 1) (LImm 23)]
+        (LJump (LowEdge 3 [LReg 4])),
+      LowBlock
+        3
+        [(5, LI64)]
+        [LBin 6 LI64 LAdd (LReg 5) (LReg 0)]
+        (LRet [LReg 6])
+    ]
+
+-- The first form preserves NZCV while setting the low bit. The second
+-- emits a fresh compare, so the earlier overflow bit must be saved.
+taggedAdd :: String -> Bool -> LowFunction
+taggedAdd name clobber =
+  let v = LReg
+      test = LOverflow 2 3 LAdd (v 0) (v 1)
+      finish =
+        if clobber
+          then [LCmp 4 LI64 LSLt (v 2) (LImm 0), LUnary 5 LI64 (LZExt LI1) (v 4)]
+          else [LBin 5 LI64 LOr (v 2) (LImm 1)]
+   in LowFunction
+        name
+        True
+        [(0, LI64), (1, LI64)]
+        [LI64]
+        [ LowBlock 0 [] (test : finish) (LBranch (v 3) (LowEdge 1 []) (LowEdge 2 [])),
+          LowBlock 1 [] [] (LRet [LImm (0 - 7)]),
+          LowBlock 2 [] [] (LRet [v 5])
+        ]
+
+exchange :: LowFunction
+exchange =
+  LowFunction
+    "exchange"
+    True
+    [(0, LI64), (1, LI64), (2, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [] (LJump (LowEdge 1 [LReg 0, LReg 1, LReg 2])),
+      LowBlock
+        1
+        [(3, LI64), (4, LI64), (5, LI64)]
+        [LCmp 6 LI64 LEq (LReg 5) (LImm 0), LBin 7 LI64 LSub (LReg 5) (LImm 1)]
+        (LBranch (LReg 6) (LowEdge 2 [LReg 3]) (LowEdge 1 [LReg 4, LReg 3, LReg 7])),
+      LowBlock 2 [(8, LI64)] [] (LRet [LReg 8])
+    ]
+
+overflow :: String -> LowBin -> LowFunction
+overflow name op =
+  LowFunction
+    name
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64, LI64]
+    [ LowBlock
+        0
+        []
+        [LOverflow 2 3 op (LReg 0) (LReg 1), LUnary 4 LI64 (LZExt LI1) (LReg 3)]
+        (LRet [LReg 2, LReg 4])
+    ]
+
+overflowSelect :: String -> LowBin -> Int -> Bool -> LowFunction
+overflowSelect name op n shared =
+  let ops = [LOverflow 1 2 op (LReg 0) (LImm n), LSelect 3 LI64 (LReg 2) (LImm 6) (LImm 2)]
+      code = if shared then L.snoc ops (LUnary 4 LI64 (LZExt LI1) (LReg 2)) else ops
+   in LowFunction
+        name
+        True
+        [(0, LI64)]
+        [LI64, LI64]
+        [LowBlock 0 [] code (LRet [LReg (if shared then 4 else 1), LReg 3])]
+
+indices :: Int -> Int -> [Int]
+indices n end = if n >= end then [] else n : indices (n + 1) end
+
+stackTypes :: [LowType]
+stackTypes =
+  L.concat
+    [ L.replicate 8 LI64,
+      L.replicate 8 LF64,
+      [LI8, LI16, LI32, LI64, LF64, LI16, LI8]
+    ]
+
+stack :: LowFunction
+stack =
+  let params = L.mapIndexed (\i ty -> (i, ty)) stackTypes
+      pass i ty =
+        let source = if i < 8 then 7 - i else if i < 16 then 23 - i else i
+         in (ty, LReg source)
+   in LowFunction
+        "stack"
+        True
+        params
+        [LI64]
+        [LowBlock 0 [] [] (LTail (LSymbol "hostStack") (L.mapIndexed pass stackTypes))]
+
+stackFromZero :: LowFunction
+stackFromZero =
+  let pass i ty = case ty of
+        LF64 -> (ty, LBits (doubleToBits (intToDouble (i + 1))))
+        _ -> (ty, LImm (i + 1))
+   in LowFunction
+        "stackFromZero"
+        True
+        []
+        [LI64]
+        [LowBlock 0 [] [] (LTail (LSymbol "hostStack") (L.mapIndexed pass stackTypes))]
+
+pressure :: LowFunction
+pressure =
+  let values = indices 0 32
+      prepare i = LBin (10 + i) LI64 LAdd (LReg 1) (LImm (i + 1))
+      consume i = LBin (101 + i) LI64 LAdd (LReg (100 + i)) (LReg (10 + i))
+      body =
+        L.concat
+          [ [LAlloca 2 70000 16, LStore LI64 (LReg 1) (LReg 2) 69989],
+            L.map prepare values,
+            [ LCall [(3, LI64)] (LReg 0) [(LPtr, LReg 2), (LI64, LReg 1)],
+              LLoad 4 LI64 (LReg 2) 69989,
+              LBin 100 LI64 LAdd (LReg 3) (LReg 4)
+            ],
+            L.map consume values
+          ]
+   in LowFunction
+        "pressure"
+        True
+        [(0, LPtr), (1, LI64)]
+        [LI64]
+        [LowBlock 0 [] body (LRet [LReg 132])]
+
+-- Keep every allocatable GPR busy across the reservation. Each seed
+-- is used six times, more often than the raw allocation result.
+pressureBump :: Int -> Int -> [LowInst] -> LowFunction
+pressureBump bytes mask prefix =
+  let values = indices 0 28
+      seed i = LBin (10 + i) LI64 LAdd (LReg 0) (LImm (i + 1))
+      consume i =
+        let n = LReg (10 + i)
+         in [ LBin (40 + i) LI64 LAdd n n,
+              LBin (140 + i) LI64 LSub n n,
+              LBin (170 + i) LI64 LXor n n,
+              LBin (200 + i) LI64 LAdd (LReg (140 + i)) (LReg (170 + i)),
+              LBin (230 + i) LI64 LAdd (LReg (200 + i)) (LReg (40 + i)),
+              LBin (101 + i) LI64 LAdd (LReg (100 + i)) (LReg (230 + i))
+            ]
+      field off = [LStore LI64 (LImm 268) (LReg 1) off, LStore LI64 (LReg 0) (LReg 1) (off + 8)]
+      body = L.concat [prefix, field 0, field 16, [LCopy 100 LI64 (LImm 0)], L.concatMap consume values]
+   in LowFunction
+        "pressureBump"
+        True
+        [(0, LI64)]
+        [LI64]
+        [ LowBlock 0 [] (L.map seed values) (LTryBump bytes mask 2 1),
+          LowBlock 1 [] [] (LRet [LImm 0]),
+          LowBlock 2 [(1, LPtr)] body (LRet [LReg 128])
+        ]
+
+-- The loop header has a second predecessor. A failed attempt must
+-- preserve the parameter from the most recent successful reservation.
+sharedBump :: LowFunction
+sharedBump =
+  LowFunction
+    "sharedBump"
+    True
+    [(0, LPtr)]
+    [LPtr]
+    [ LowBlock 0 [] [] (LJump (LowEdge 1 [LReg 0])),
+      LowBlock 1 [(1, LPtr)] [LStore LI64 (LImm 268) (LReg 1) 0, LStore LGc (LImm 1) (LReg 1) 8] (LTryBump 16 1 1 2),
+      LowBlock 2 [] [] (LRet [LReg 1])
+    ]
+
+mixed :: LowFunction
+mixed =
+  LowFunction
+    "mixed"
+    True
+    [(0, LI64), (1, LF64)]
+    [LF64, LI64]
+    [ LowBlock
+        0
+        []
+        [ LBin 2 LF64 LFAdd (LReg 1) (LBits (doubleToBits 0.25)),
+          LBin 3 LI64 LXor (LReg 0) (LImm 123456789012345)
+        ]
+        (LRet [LReg 2, LReg 3])
+    ]
+
+floats :: LowFunction
+floats =
+  LowFunction
+    "floats"
+    True
+    [(0, LF64), (1, LI64)]
+    [LF64]
+    [ LowBlock
+        0
+        []
+        [ LCall [(2, LF64), (3, LI64)] (LSymbol "mixed") [(LI64, LReg 1), (LF64, LReg 0)],
+          LBin 4 LI64 LXor (LReg 3) (LImm 123456789012345),
+          LUnary 5 LF64 LSIToFP (LReg 4),
+          LUnary 6 LF64 LFSqrt (LReg 5),
+          LBin 7 LF64 LFMul (LReg 0) (LReg 2),
+          LBin 8 LF64 LFSub (LReg 7) (LReg 6),
+          LBin 9 LF64 LFDiv (LReg 8) (LBits (doubleToBits 2.0)),
+          LCmp 10 LF64 LFOLt (LReg 9) (LBits (doubleToBits 0.0)),
+          LSelect 11 LF64 (LReg 10) (LReg 9) (LBits (shiftLInt 1 63))
+        ]
+        (LRet [LReg 11])
+    ]
+
+counts :: LowFunction
+counts =
+  LowFunction
+    "counts"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LUnary 1 LI64 LClz (LReg 0),
+          LUnary 2 LI64 LCtz (LReg 0),
+          LUnary 3 LI64 LPopCount (LReg 0),
+          LBin 4 LI64 LShl (LReg 1) (LImm 16),
+          LBin 5 LI64 LShl (LReg 2) (LImm 8),
+          LBin 6 LI64 LOr (LReg 3) (LReg 4),
+          LBin 7 LI64 LOr (LReg 6) (LReg 5)
+        ]
+        (LRet [LReg 7])
+    ]
+
+narrow :: LowFunction
+narrow =
+  LowFunction
+    "narrow"
+    True
+    [(0, LI8), (1, LI8)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LBin 2 LI8 LAdd (LReg 0) (LReg 1),
+          LBin 3 LI8 LAShr (LReg 2) (LImm 2),
+          LCmp 4 LI8 LSLt (LReg 2) (LReg 0),
+          LSelect 5 LI8 (LReg 4) (LReg 3) (LReg 2),
+          LUnary 6 LI64 (LSExt LI8) (LReg 5)
+        ]
+        (LRet [LReg 6])
+    ]
+
+-- A masked pointer check can elide both temporaries. The shared forms
+-- retain a second consumer through the edge, forcing materialization.
+masked :: String -> Int -> Int -> LowFunction
+masked name bits shared =
+  let result = if shared == 2 then LI1 else LI64
+      yes = if shared == 0 then LImm 37 else LReg shared
+   in LowFunction
+        name
+        True
+        [(0, LI64)]
+        [result]
+        [ LowBlock
+            0
+            []
+            [ LBin 1 LI64 LAnd (LReg 0) (LImm bits),
+              LCmp 2 LI64 LNe (LReg 1) (LImm 0)
+            ]
+            (LBranch (LReg 2) (LowEdge 1 [yes]) (LowEdge 1 [LImm 0])),
+          LowBlock 1 [(3, result)] [] (LRet [LReg 3])
+        ]
+
+bitcastMask :: LowFunction
+bitcastMask =
+  LowFunction
+    "bitcastMask"
+    True
+    [(0, LGc)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LUnary 1 LI64 (LBitcast LGc) (LReg 0),
+          LBin 2 LI64 LAnd (LReg 1) (LImm 15),
+          LCmp 3 LI64 LNe (LReg 2) (LImm 0)
+        ]
+        (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LImm 15]),
+      LowBlock 2 [] [] (LRet [LImm 0])
+    ]
+
+bitField :: String -> Bool -> LowFunction
+bitField name shared =
+  let body = [LBin 1 LI64 LLShr (LReg 0) (LImm 17), LBin 2 LI64 LAnd (LReg 1) (LImm 1023)]
+      extra = if shared then [LBin 3 LI64 LAdd (LReg 1) (LReg 2)] else []
+   in LowFunction
+        name
+        True
+        [(0, LI64)]
+        [LI64]
+        [LowBlock 0 [] (L.append body extra) (LRet [LReg (if shared then 3 else 2)])]
+
+dispatch :: LowFunction
+dispatch =
+  let edge n = LowEdge 1 [LImm n]
+   in LowFunction
+        "dispatch"
+        True
+        [(0, LI8)]
+        [LI64]
+        [ LowBlock
+            0
+            []
+            []
+            (LSwitch LI8 (LReg 0) [(0, edge 971), (4, edge 17), (0 - 1, edge 6)] (edge 55)),
+          LowBlock 1 [(1, LI64)] [] (LRet [LReg 1])
+        ]
+
+-- Five live inputs occupy argument registers across an indirect call.
+-- Its result must be copied out of x0 before restoring the old inputs.
+-- Check conditional unary calls with and without a cast, a live
+-- original source, and entry to the slow arm from a different block.
+guardOne :: String -> Int -> LowFunction
+guardOne name variant =
+  let v = LReg
+      pass = LowEdge 3 [v 0]
+      slow = LowEdge 2 []
+      start = if variant == 2 then [LowBlock 0 [] [LCmp 7 LI64 LEq (v 0) (LImm 33)] (LBranch (v 7) slow (LowEdge 1 []))] else []
+      setup = if variant == 1 then [] else [LUnary 1 LI64 (LBitcast LI64) (v 0)]
+      mask = LBin 2 LI64 LAnd (if variant == 1 then v 0 else v 1) (LImm 15)
+      test = LCmp 3 LI64 LNe (v 2) (LImm 0)
+      branch = LowBlock 1 [] (L.append setup [mask, test]) (LBranch (v 3) pass slow)
+      fallback = LowBlock 2 [] [LCall [(4, LI64)] (LSymbol "hostUnary") [(LI64, v 0)]] (LJump (LowEdge 3 [v 4]))
+      finish = LowBlock 3 [(5, LI64)]
+      join = if variant == 1 then finish [LBin 6 LI64 LSub (v 5) (v 0)] (LRet [v 6]) else finish [] (LRet [v 5])
+   in LowFunction name True [(0, LI64)] [LI64] (L.append start [branch, fallback, join])
+
+-- An x0/x1 swap must leave the function pointer in x2 untouched.
+indirectSwap :: LowFunction
+indirectSwap =
+  LowFunction
+    "indirectSwap"
+    True
+    [(0, LI64), (1, LI64), (2, LPtr)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCall [(3, LI64)] (LReg 2) [(LI64, LReg 1), (LI64, LReg 0)],
+          LBin 4 LI64 LAdd (LReg 3) (LImm 1)
+        ]
+        (LRet [LReg 4])
+    ]
+
+-- A direct call returns another callable, while a second indirect
+-- target and an FP argument are live. End with a direct tail call.
+mixedDispatch :: LowFunction
+mixedDispatch =
+  LowFunction
+    "mixedDispatch"
+    True
+    [(0, LPtr), (1, LF64), (2, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCall [(3, LPtr)] (LSymbol "chooseMethod") [(LI64, LReg 2)],
+          LCall [(4, LI64)] (LReg 3) [(LI64, LReg 2), (LF64, LReg 1), (LI64, LImm 11)],
+          LCall [(5, LI64)] (LReg 0) [(LI64, LReg 4), (LI64, LReg 2)]
+        ]
+        (LTail (LSymbol "finishDispatch") [(LI64, LReg 5)])
+    ]
+
+indirectCheck :: Bool
+indirectCheck =
+  let held i = case i of
+        ABLR (X 2) -> True
+        _ -> False
+      tailReg i = case i of
+        ABR (X 16) -> True
+        _ -> False
+   in case (lowerFunction indirectSwap, lowerFunction aliasEdge) of
+        (Right regular, Right tail) -> L.any held regular && L.any tailReg tail
+        _ -> False
+
+-- The narrow argument is used as a full word on a block edge and an
+-- indirect tail call. Its original bits also have to survive a callback.
+aliasEdge :: LowFunction
+aliasEdge =
+  let v = LReg
+      args = [(LI64, v 4), (LI64, LImm 3)]
+   in LowFunction
+        "aliasEdge"
+        True
+        [(0, LPtr), (1, LI8)]
+        [LI64]
+        [ LowBlock
+            0
+            []
+            [ LCopy 2 LPtr (v 0),
+              LUnary 3 LI64 (LZExt LI8) (v 1),
+              LCopy 4 LI64 (v 3),
+              LCmp 5 LI8 LUGt (v 1) (LImm 127)
+            ]
+            (LBranch (v 5) (LowEdge 1 [v 4]) (LowEdge 2 [])),
+          LowBlock
+            1
+            [(6, LI64)]
+            [LCall [(7, LI64)] (v 2) [(LI64, v 6), (LI64, LImm 3)], LBin 8 LI64 LAdd (v 7) (v 4)]
+            (LRet [v 8]),
+          LowBlock 2 [] [] (LTail (v 2) args)
+        ]
+
+-- A final call with the returned value unmodified may jump, except
+-- when an argument points into the current frame.
+terminal :: Bool -> LowFunction
+terminal local =
+  let v = LReg
+      name = if local then "terminalLocal" else "terminalSwap"
+      ops =
+        if local
+          then
+            [ LAlloca 2 16 8,
+              LStore LI64 (v 0) (v 2) 8,
+              LCall [(3, LI64)] (LSymbol "hostRead") [(LPtr, v 2), (LI64, v 1)]
+            ]
+          else [LCall [(3, LI64)] (LSymbol "hostCall") [(LI64, v 1), (LI64, v 0)]]
+   in LowFunction name True [(0, LI64), (1, LI64)] [LI64] [LowBlock 0 [] ops (LRet [v 3])]
+
+tailChecks :: Bool
+tailChecks =
+  let jump i = case i of
+        ABTail _ -> True
+        _ -> False
+   in case (lowerFunction (terminal True), lowerFunction (terminal False)) of
+        (Right live, Right free) -> L.not (L.any jump live) && L.any jump free
+        _ -> False
+
+guarded :: LowFunction
+guarded =
+  LowFunction
+    "guarded"
+    True
+    [(0, LI64), (1, LI64), (2, LI64), (3, LI64), (4, LI64), (5, LPtr)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [LCmp 6 LPtr LEq (LReg 5) (LImm 0)]
+        (LBranch (LReg 6) (LowEdge 2 [LImm 0]) (LowEdge 1 [])),
+      LowBlock
+        1
+        []
+        [LCall [(7, LI64)] (LReg 5) [(LI64, LReg 1), (LI64, LReg 0)]]
+        (LJump (LowEdge 2 [LReg 7])),
+      LowBlock
+        2
+        [(8, LI64)]
+        [ LBin 9 LI64 LAdd (LReg 0) (LReg 8),
+          LBin 10 LI64 LSub (LReg 9) (LReg 1),
+          LBin 11 LI64 LAdd (LReg 10) (LReg 2),
+          LBin 12 LI64 LSub (LReg 11) (LReg 3),
+          LBin 13 LI64 LAdd (LReg 12) (LReg 4)
+        ]
+        (LRet [LReg 13])
+    ]
+
+callLoop :: LowFunction
+callLoop =
+  LowFunction
+    "callLoop"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [] (LJump (LowEdge 1 [LReg 0, LReg 1])),
+      LowBlock
+        1
+        [(2, LI64), (3, LI64)]
+        [ LCall [(4, LI64)] (LSymbol "hostCall") [(LI64, LReg 2), (LI64, LImm 1)],
+          LBin 5 LI64 LSub (LReg 3) (LImm 1),
+          LCmp 6 LI64 LEq (LReg 5) (LImm 0)
+        ]
+        (LBranch (LReg 6) (LowEdge 2 []) (LowEdge 1 [LReg 4, LReg 5])),
+      LowBlock 2 [] [] (LRet [LReg 4])
+    ]
+
+-- The backward jump is a reverse layout edge, not a loop. The first
+-- sum lives through both the call and the second sum even though its
+-- last textual use precedes its definition.
+reverseEdge :: LowFunction
+reverseEdge =
+  LowFunction
+    "reverseEdge"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [] (LJump (LowEdge 2 [])),
+      LowBlock 1 [] [LBin 5 LI64 LSub (LReg 2) (LReg 4)] (LRet [LReg 5]),
+      LowBlock
+        2
+        []
+        [ LBin 2 LI64 LAdd (LReg 0) (LReg 1),
+          LCall [(3, LI64)] (LSymbol "hostCall") [(LI64, LReg 0), (LI64, LReg 1)],
+          LBin 4 LI64 LAdd (LReg 3) (LImm 11)
+        ]
+        (LJump (LowEdge 1 []))
+    ]
+
+loopFrame :: Bool
+loopFrame = case lowerFunction callLoop of
+  Right (AStpPre _ _ SP _ : _) -> True
+  _ -> False
+
+pairWords :: LowFunction
+pairWords =
+  LowFunction
+    "pairWords"
+    True
+    [(0, LPtr), (1, LI64), (2, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LStore LI64 (LReg 1) (LReg 0) 504,
+          LStore LI64 (LReg 2) (LReg 0) 512,
+          LLoad 3 LI64 (LReg 0) 0,
+          LLoad 4 LI64 (LReg 0) 8,
+          LBin 5 LI64 LSub (LReg 3) (LReg 4)
+        ]
+        (LRet [LReg 5])
+    ]
+
+fixture :: [LowFunction]
+fixture =
+  [ reverseEdge,
+    callLoop,
+    guarded,
+    terminal True,
+    terminal False,
+    aliasEdge,
+    indirectSwap,
+    mixedDispatch,
+    guardOne "guardOne" 0,
+    guardOne "guardOriginal" 1,
+    guardOne "guardShared" 2,
+    bitField "bitField" False,
+    bitField "bitFieldShared" True,
+    dispatch,
+    bitcastMask,
+    masked "flag" 15 0,
+    masked "topBit" (shiftLInt 1 63) 0,
+    masked "flagWord" 15 1,
+    masked "flagShared" 15 2,
+    stack,
+    stackFromZero,
+    pressure,
+    pressureBump 32 3 [],
+    sharedBump,
+    pairWords,
+    mixed,
+    floats,
+    counts,
+    narrow,
+    branchCall,
+    exchange,
+    taggedAdd "taggedAdd" False,
+    taggedAdd "comparedAdd" True,
+    overflowSelect "subTwo" LSub 2 False,
+    overflowSelect "negativePage" LAdd (0 - 4096) False,
+    overflowSelect "sharedOverflow" LSub (0 - 1) True,
+    overflow "checkedAdd" LAdd,
+    overflow "checkedSub" LSub,
+    overflow "checkedMul" LMul
+  ]
+
+emitOne :: Object -> LowFunction -> Either String Object
+emitOne obj fn = case fn of
+  LowFunction name _ _ _ _ -> case lowerPositioned fn of
+    Left err -> Left err
+    Right code -> addPositioned name Exported code obj
+
+rejects :: forall a. Either String a -> Bool
+rejects result = case result of
+  Left _ -> True
+  Right _ -> False
+
+-- Compare every endpoint, register bank, use count, ABI preference,
+-- live-through set and final register assignment with the graph path.
+sameTable :: forall a. (a -> a -> Bool) -> A.Registers a -> A.Registers a -> Bool
+sameTable equal xs ys =
+  let count table = A.foldRegs (\n _ _ -> n + 1) 0 table
+      check ok key x = case A.lookupReg key ys of
+        Nothing -> False
+        Just y -> ok && equal x y
+   in count xs == count ys && A.foldRegs check True xs
+
+sameHome :: A.Home -> A.Home -> Bool
+sameHome a b = case (a, b) of
+  (A.GP i, A.GP j) -> i == j
+  (A.FP i, A.FP j) -> i == j
+  (A.Spill i, A.Spill j) -> i == j
+  _ -> False
+
+sameRange :: A.Interval -> A.Interval -> Bool
+sameRange (A.Interval a b c d e) (A.Interval f g h i j) =
+  a == f && b == g && c == h && d == i && e == j
+
+-- Compare the normal frame decision with the full stack planner,
+-- including functions that cannot use the dense register table.
+frameAgrees :: LowFunction -> Bool
+frameAgrees low = case Select.selectFunction low of
+  Left _ -> False
+  Right machine ->
+    let alloc = A.Allocation (A.Sparse IM.empty) 3 (A.bit 19)
+        offsetExists table ok key value = case IM.lookup key table of
+          Nothing -> False
+          Just other -> ok && value == other
+     in case (Frame.buildFrame machine alloc, Frame.buildPlanned Frame.General machine alloc) of
+          (Right a@(Frame.Frame _ n base offsets incoming calls), Right b@(Frame.Frame _ m pos stack args lr)) ->
+            Frame.frameSize a
+              == Frame.frameSize b
+              && n
+              == m
+              && base
+              == pos
+              && incoming
+              == args
+              && calls
+              == lr
+              && IM.size offsets
+              == IM.size stack
+              && IM.foldlWithKey (offsetExists stack) True offsets
+          _ -> False
+
+invalidFrame :: Bool
+invalidFrame =
+  let frame bytes align =
+        M.MachineFunction
+          "invalidFrame"
+          []
+          []
+          [M.MachineBlock 0 [M.FrameIndex (VInt 0) bytes align, M.Return []] []]
+   in rejects (assignMachine (frame 8 3))
+        && rejects (assignMachine (frame 67108865 16))
+        && rejects (assignMachine (frame (0 - 1) 8))
+
+agree :: Bool -> LowFunction -> Bool
+agree required low = case Select.selectFunction low of
+  Left _ -> False
+  Right machine -> case Dense.prepare machine of
+    Nothing -> L.not required
+    Just (Dense.Dense (A.Ranges compact crossed) sorted _) ->
+      case V.verifyMachine machine of
+        Left _ -> False
+        Right general@(A.Ranges sparse through) ->
+          let A.Allocation homes slots saved = A.allocateOrdered sorted crossed
+              A.Allocation expected count mask = A.allocateRanges general
+           in IS.size crossed
+                == IS.size through
+                && IS.null (IS.difference crossed through)
+                && sameTable sameRange sparse compact
+                && sameTable sameHome expected homes
+                && slots
+                == count
+                && saved
+                == mask
+
+-- The invariant first argument is read by a call, and again only
+-- after taking the backedge. It must be live through that call.
+invariantLoop :: LowFunction
+invariantLoop =
+  LowFunction
+    "invariantLoop"
+    False
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [] (LJump (LowEdge 1 [LReg 1])),
+      LowBlock
+        1
+        [(2, LI64)]
+        [ LCall [(3, LI64)] (LSymbol "hostCall") [(LI64, LReg 0), (LI64, LReg 2)],
+          LCmp 4 LI64 LEq (LReg 3) (LImm 0)
+        ]
+        (LBranch (LReg 4) (LowEdge 2 []) (LowEdge 1 [LReg 3])),
+      LowBlock 2 [] [] (LRet [LReg 3])
+    ]
+
+-- A definition on the forward edge to block 2 is insufficient.
+-- Propagating block 2's demands through block 3 must reject this use.
+uncoveredInput :: Bool
+uncoveredInput =
+  let branch n = M.Native (AB n)
+      fn =
+        M.MachineFunction
+          "uncovered"
+          [(0, LI64)]
+          [LI64]
+          [ M.MachineBlock 0 [M.Native (ACBZ (VInt 0) 1), branch 3] [1, 3],
+            M.MachineBlock 1 [M.Constant (VInt 2) 1, branch 2] [2],
+            M.MachineBlock 2 [M.Return [(LI64, M.Reg (VInt 2))]] [],
+            M.MachineBlock 3 [branch 2] [2]
+          ]
+   in rejects (assignMachine fn) && rejects (V.verifyMachine fn)
+
+fallbacks :: Bool
+fallbacks =
+  let sparse v = M.MachineFunction "sparse" [] [] [M.MachineBlock 0 [M.Constant (VInt v) 1, M.Return []] []]
+      fallback fn = case Dense.prepare fn of
+        Just _ -> False
+        Nothing -> L.not (rejects (assignMachine fn))
+      loop fn = case Select.selectFunction fn of
+        Left _ -> False
+        Right selected -> fallback selected
+   in fallback (sparse (shiftLInt 1 62))
+        && fallback (sparse (shiftLInt 1 63))
+        && agree True callLoop
+        && agree True invariantLoop
+        && uncoveredInput
+        && loop reverseEdge
+
+-- Results share one ABI counter only when they use the same bank.
+-- The graph allocator derives its preferences independently.
+resultHints :: LowType -> LowType -> Bool
+resultHints first second =
+  let fn =
+        LowFunction
+          "resultHints"
+          False
+          []
+          []
+          [ LowBlock
+              0
+              []
+              [ LCall [(0, first), (1, second)] (LSymbol "pair") [],
+                LCall [] (LSymbol "effect") []
+              ]
+              (LRet [])
+          ]
+   in agree True fn
+
+-- All input registers remain live through a call. Exercise every bit
+-- of the compact mask, then the first positions in the wide path.
+allLive :: Int -> Bool
+allLive count =
+  let ids = indices 0 count
+      params = L.map (\v -> (v, LI64)) ids
+      args = L.map (\v -> (LI64, LReg v)) ids
+      body = [LCall [] (LSymbol "barrier") [], LCall [] (LSymbol "use") args]
+   in agree True (LowFunction "allLive" False params [] [LowBlock 0 [] body (LRet [])])
+
+-- Repeated immediate stores each require just one scratch id. The
+-- indirect symbol and large displacement need distinct ids even when
+-- those stores are adjacent to another two-instruction expansion.
+scratchIds :: Bool
+scratchIds =
+  let stores = L.replicate 32 (LStore LI64 (LImm 27) (LReg 0) 8)
+      also =
+        [ LStore LI64 (LReg 1) (LSymbol "cells") 8,
+          LStore LI64 (LImm 23) (LSymbol "cells") 65536,
+          LStore LI64 (LImm 29) (LReg 0) 0
+        ]
+      emit = Select.selectInst (Select.Aliases IM.empty)
+      init = Select.Body (0 - 1) []
+      definitions i = case M.operands i of
+        (_, outputs) -> L.mapMaybe M.virtualId outputs
+   in case L.foldEither emit init stores of
+        Left _ -> False
+        Right body@(Select.Body n _) -> case L.foldEither emit body also of
+          Left _ -> False
+          Right (Select.Body next rev) ->
+            let ids = L.concatMap definitions rev
+             in n == 0 - 33 && IS.size (IS.fromList ids) == L.length ids && L.all (\v -> next < v && v < 0) ids
+
+checkDense :: IO ()
+checkDense =
+  if fallbacks
+    && agree True (guardOne "dense" 0)
+    && agree True aliasEdge
+    && agree True pressure
+    && resultHints LI64 LI64
+    && resultHints LI64 LF64
+    && resultHints LF64 LI64
+    && resultHints LF64 LF64
+    && L.all allLive [0, 1, 61, 62, 63, 64, 65]
+    && scratchIds
+    && invalidFrame
+    && L.all frameAgrees (L.append fixture IntegerMatrix.integerMatrix)
+    && L.all (agree False) (L.append fixture IntegerMatrix.integerMatrix)
+    then ioReturn ()
+    else panic "dense and graph allocation mismatch"
+
+invalidMachine :: Bool
+invalidMachine =
+  let bad body successors =
+        let machine = M.MachineFunction "bad" [] [] [M.MachineBlock 0 body successors]
+         in rejects (V.verifyMachine machine) && rejects (assignMachine machine)
+      ret = M.Return []
+      make k = M.Constant (VInt k) k
+      aliases = A.Ranges (A.Sparse (IM.fromList [(1, A.Interval 0 2 False 1 0), (2, A.Interval 2 3 False 1 0)])) IS.empty
+      shared = A.Allocation (A.Sparse (IM.fromList [(1, A.GP 0), (2, A.GP 0)])) 0 0
+      cross = A.Ranges (A.Sparse (IM.singleton 1 (A.Interval 0 8 False 1 0))) (IS.singleton 1)
+      early = A.Allocation (A.Sparse (IM.singleton 1 (A.GP 7))) 0 0
+   in bad [M.Native (ACSet (VW 1) CEQ), ret] []
+        && bad [M.Native (AMov (VInt 1) (X 18)), ret] []
+        && bad [M.Native (AMov XZR XZR), ret] []
+        && bad [make 1, M.Constant (VFloat 1) 0, ret] []
+        && bad [make 1, M.Native (AStore 64 (VFloat 1) (VInt 1) 0), ret] []
+        && bad [M.Native (AMov (VInt 1) (VInt 2)), ret] []
+        && bad [make 1, M.Parallel [(VW 2, M.Reg (VW 1)), (VInt 2, M.Literal 0)], ret] []
+        && bad [M.Call [(1, LI64), (1, LF64)] (M.Symbol "duplicate") [], ret] []
+        && bad [M.Call [(1, LI64), (2, LI64), (3, LI64)] (M.Symbol "large") [], ret] []
+        && bad [M.Return [(LI64, M.Literal 0)]] []
+        && bad [make 1, M.Native (AB 1)] [1]
+        && bad [M.FrameIndex (VInt 2) 16 16, M.Native (AB 0)] [0]
+        && bad [M.Native (AB 0)] []
+        && bad [M.Bump (VInt 8) 32 1 0 0] [0, 0]
+        && rejects (lowerFunction (pressureBump 32 1 []))
+        && rejects (lowerFunction (pressureBump 24 3 []))
+        && rejects (lowerFunction (pressureBump 32 3 [LCall [] (LSymbol "collect") []]))
+        && bad [ret, ret] []
+        && rejects (V.verifyAllocation aliases shared)
+        && rejects (V.verifyAllocation cross early)
+        && rejects (V.verifyPhysical [AMov (VInt 1) (X 0), ARet])
+        && rejects (V.verifyPhysical [AAddI (X 0) (X 0) 4097, ARet])
+        && rejects (V.verifyPhysical [ASubI SP SP 8, ABL "hostCall", AAddI SP SP 8, ARet])
+        && rejects (V.verifyPhysical [ASubI SP SP 16, ARet])
+        && rejects (V.verifyPhysical [ALabel 0, AB 1])
+
+-- Test-and-branch has only 14 signed word-offset bits. Expansion must
+-- invert the guard and skip a single long-range unconditional branch.
+-- Local branches must use function-relative coordinates, even when
+-- code starts at a nonzero section offset and spans an address pair.
+-- The relocation itself keeps its section-relative offset.
+positionChecks :: Bool
+positionChecks =
+  let placed code = case F.position code of
+        Left _ -> False
+        Right ready -> case V.verifyPositioned ready of
+          Left _ -> False
+          Right () -> case F.encodePositioned (F.Code 12 F.CodeEnd F.NoFixups) ready of
+            Right (F.Code 28 (F.CodePair 0x17fffffd _ (F.CodePair _ 0x14000003 F.CodeEnd)) (F.Fixup 16 _ (F.PagePair 1) F.NoFixups)) -> True
+            _ -> False
+      bad code = case F.position code of
+        Left _ -> True
+        Right ready -> rejects (V.verifyPositioned ready)
+      unbalanced code = bad code && rejects (V.verifyPhysical code)
+      twoReturns = [ASubI SP SP 16, ACBNZ (X 0) 7, AAddI SP SP 16, ARet, ALabel 7, AAddI SP SP 16, ARet]
+      balanced = case F.position twoReturns of
+        Left _ -> False
+        Right ready -> case V.verifyPositioned ready of
+          Left _ -> False
+          Right () -> case V.verifyPhysical twoReturns of
+            Left _ -> False
+            Right () -> True
+      limit = case F.position [ARet] of
+        Left _ -> False
+        Right ready -> rejects (F.encodePositioned (F.Code 2147483644 F.CodeEnd F.NoFixups) ready)
+   in placed [ALabel 0, AB 1, AAddress (X 1) "external", ALabel 1, AB 0]
+        && bad [ALabel 1, ALabel 1, ARet]
+        && bad [AB 1, ARet]
+        && bad [ACBNZ (X 0) 1, ALabel 1]
+        && bad [ASubI SP SP 16, ARet]
+        && bad [AAddI SP SP 8, ARet]
+        && unbalanced [ASubI SP SP 16, ACBNZ (X 0) 7, AAddI SP SP 16, ALabel 7, ARet]
+        && unbalanced [ASubI SP SP 16, AB 7, AAddI SP SP 16, ARet, ALabel 7, ARet]
+        && balanced
+        && rejects (F.encodeFunction F.emptyCode [])
+        && limit
+
+longBranch :: Bool
+longBranch =
+  let body = ALabel 0 : ATBZ (X 0) 5 1 : L.append (L.replicate 8192 ANop) [ALabel 1, ARet]
+      -- 4095 address pairs put the target exactly 32764 bytes ahead.
+      pairs = L.replicate 4095 (AAddress (X 1) "external")
+      edge = ATBZ (X 0) 5 1 : L.append pairs [ALabel 1, ARet]
+      retained = case Layout.layout edge of
+        Right (ATBZ _ 5 1 : _) -> True
+        _ -> False
+      expanded = case Layout.layout body of
+        Right (ALabel 0 : ATBNZ (X 0) 5 dest : AB 1 : ALabel skip : _) -> dest == skip
+        _ -> False
+   in expanded
+        && retained
+        && rejects (Layout.layout [ALabel 1, ALabel 1, ARet])
+        && rejects (Layout.layout [AB 1, ARet])
+        && rejects (Layout.layout [ATBZ (X 0) 5 1, ALabel 1])
+
+threadChecks :: Bool
+threadChecks =
+  let append (Layout.Blocks hops rev) block =
+        Layout.finishBlock hops (L.foldlStrict (\xs i -> i : xs) rev block)
+      code = Layout.Blocks IM.empty []
+      entry = append code [ALabel 0, AB 1]
+      first = append entry [ALabel 1, AB 2]
+      run = Layout.threadJumps
+      shortcut = case run (append first [ALabel 2, ARet]) of
+        [ALabel 0, AB 2, ALabel 2, ARet] -> True
+        _ -> False
+      chain = case run (append (append first [ALabel 2, AB 3]) [ALabel 3, ARet]) of
+        [ALabel 0, AB 1, ALabel 1, AB 3, ALabel 3, ARet] -> True
+        _ -> False
+      cycle = case run (append first [ALabel 2, AB 1]) of
+        [ALabel 0, AB 1, ALabel 1, AB 2, ALabel 2, AB 1] -> True
+        _ -> False
+      fall = append code [ALabel 0, ACBZ (X 0) 1]
+      preserve = case run (append fall [ALabel 1, AB 0]) of
+        [ALabel 0, ACBZ (X 0) 1, ALabel 1, AB 0] -> True
+        _ -> False
+   in shortcut && chain && cycle && preserve
+
+copyChecks :: Bool
+copyChecks =
+  let src = X 0
+      dst = X 1
+      source = AAddI src dst 8
+      move = AMov dst src
+      overwrite = AMovZ src 5 0
+      keep last = case Layout.fallthrough [source, move, last] of
+        [AAddI (X 0) (X 1) 8, AMov (X 1) (X 0), _] -> True
+        _ -> False
+      replaced = case Layout.fallthrough [source, move, overwrite] of
+        [AAddI (X 1) (X 1) 8, AMovZ (X 0) 5 0] -> True
+        _ -> False
+      address = case Layout.fallthrough [AAddress src "name", move, AAddress src "next"] of
+        [AAddress (X 1) a, AAddress (X 0) b] -> eqString a "name" && eqString b "next"
+        _ -> False
+      load = case Layout.fallthrough [ALoad 64 src dst 8, move, AMov src (X 2)] of
+        [ALoad 64 (X 1) (X 1) 8, AMov (X 0) (X 2)] -> True
+        _ -> False
+   in replaced
+        && load
+        && address
+        && keep (AMovK src 5 16)
+        && keep (AAddI src src 2)
+        && keep (ALabel 5)
+        && keep (AMov (X 2) src)
+        && keep (AAddress dst "other")
+
+pairChecks :: Bool
+pairChecks =
+  let a = X 0
+      b = X 1
+      base = X 2
+      separate x y = case Layout.fallthrough [x, y] of
+        [_, _] -> True
+        _ -> False
+      compact = Layout.fallthrough [AStore 64 a base 504, AStore 64 XZR base 512, ALoad 64 b base 0, ALoad 64 base base 8]
+   in case compact of
+        [AStp (X 0) XZR (X 2) 504, ALdp (X 1) (X 2) (X 2) 0] ->
+          separate (ALoad 64 base base 0) (ALoad 64 b base 8)
+            && separate (ALoad 64 a base 0) (ALoad 64 a base 8)
+            && separate (ALoad 64 a base 0) (ALoad 64 b a 8)
+            && separate (ALoad 64 a SP 0) (ALoad 64 b SP 8)
+            && separate (AStore 64 a base 512) (AStore 64 b base 520)
+            && separate (AStore 64 a base 1) (AStore 64 b base 9)
+            && separate (AStore 64 a base 8) (AStore 64 b base 0)
+            && separate (AStore 64 a base 0) (AStore 64 (D 0) base 8)
+        _ -> False
+
+checkProfile :: IO ()
+checkProfile = do
+  profile <- Host.newPhaseProfile Profile.labels
+  deep <- Profile.profileMachine profile pressure
+  cold <- Profile.profileMachine profile guarded
+  case deep of
+    Left err -> panic err
+    Right (Profile.Measured _ stores loads frame) ->
+      if stores >= 22 && loads >= 22 && frame >= 70000 && frame % 16 == 0
+        then ioReturn ()
+        else panic "incorrect spill or frame counts"
+  case cold of
+    Left err -> panic err
+    Right (Profile.Measured _ stores loads frame) ->
+      if stores == 0 && loads == 0 && frame >= 48 && frame % 16 == 0
+        then ioReturn ()
+        else panic "incorrect deferred frame counts"
+
+main :: IO ()
+main =
+  case L.foldEither emitOne emptyObject (L.append fixture IntegerMatrix.integerMatrix) of
+    Left err -> panic err
+    Right obj -> do
+      if tailChecks && indirectCheck && loopFrame && invalidMachine && longBranch && pairChecks && copyChecks && threadChecks && positionChecks then ioReturn () else panic "machine validation or branch layout"
+      checkProfile
+      checkDense
+      result <- writeObject "generated.o" obj
+      case result of
+        Left err -> panic err
+        Right () -> ioReturn ()

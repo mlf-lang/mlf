@@ -487,7 +487,7 @@ class FreshLeg(unittest.TestCase):
         def call():
             with patch.dict(g, EMPTY_SHA256=g['sha'](source / g['DATA']),
                             subprocess=types.SimpleNamespace(run=run,PIPE=-1),
-                            producer_closure=lambda _: {}, native_tool_inputs=lambda _: {},
+                            producer_closure=lambda *_: {}, native_tool_inputs=lambda _: {},
                             manifest_for=lambda *_: {}, runtime_contract=lambda _: {},
                             registry=lambda *_: b'installed',verify=lambda _: None):
                 install(job, config)

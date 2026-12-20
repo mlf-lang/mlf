@@ -12,6 +12,7 @@ module Bootstrap.LLVM.Optimize where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.IntTree as Radix
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Primitive as P
 import Bootstrap.RuntimeIR (CoreAlt (..), CoreExpr (..), JoinKind (..), RuntimeRep (..))
@@ -290,14 +291,14 @@ occurrenceTerms limit name expressions =
          in (used + occurrenceTerms (limit - used) name rest)
 
 traverseFresh :: forall a b. (a -> Fresh b) -> [a] -> Fresh [b]
-traverseFresh f values =
-  case values of
-    [] -> freshPure []
-    a : rest ->
-      do
-        value <- f a
-        tail <- traverseFresh f rest
-        freshPure (value : tail)
+traverseFresh f values = Fresh (traverseFreshAt f values)
+
+traverseFreshAt :: forall a b. (a -> Fresh b) -> [a] -> Int -> ([b], Int)
+traverseFreshAt f values seed = case values of
+  [] -> ([], seed)
+  a : rest -> case runFresh (f a) seed of
+    (value, next) -> case traverseFreshAt f rest next of
+      (tail, end) -> (value : tail, end)
 
 nameMapToIntMap :: forall a. Map XName a -> IntMap a
 nameMapToIntMap entries =
@@ -673,69 +674,43 @@ copyAlternative env alternative = copyAlternativeInt (nameMapToIntMap env) alter
 renameMaybe :: Map XName XName -> Maybe XName -> Maybe XName
 renameMaybe renaming optional = renameMaybeInt (nameMapToIntMap renaming) optional
 
+-- Keep one action per node. Pass the supply directly through sibling
+-- expressions in the same source order as the traversal of lists.
 children :: (CoreExpr -> Fresh CoreExpr) -> CoreExpr -> Fresh CoreExpr
-children f expression =
-  case expression of
-    CLam n rep b ->
-      do
-        body <- f b
-        freshPure (CLam n rep body)
-    CApp a b ->
-      do
-        function <- f a
-        argument <- f b
-        freshPure (CApp function argument)
-    CLet n rep a b ->
-      do
+children f expression = Fresh (childrenAt f expression)
+
+childrenAt :: (CoreExpr -> Fresh CoreExpr) -> CoreExpr -> Int -> (CoreExpr, Int)
+childrenAt f expression seed =
+  let binding (n, rep, a) = do
         value <- f a
-        body <- f b
-        freshPure (CLet n rep value body)
-    CLetRec ds b ->
-      do
-        definitions <-
-          traverseFresh
-            ( \(n, rep, a) ->
-                do
-                  value <- f a
-                  freshPure (n, rep, value)
-            )
-            ds
-        body <- f b
-        freshPure (CLetRec definitions body)
-    CJoin kind j ps rhs body ->
-      do
-        rhs' <- f rhs
-        body' <- f body
-        freshPure (CJoin kind j ps rhs' body')
-    CJoinRec kind ds body ->
-      do
-        definitions <-
-          traverseFresh
-            ( \(j, ps, rhs) ->
-                do
-                  value <- f rhs
-                  freshPure (j, ps, value)
-            )
-            ds
-        body' <- f body
-        freshPure (CJoinRec kind definitions body')
-    CJump j args ->
-      do
-        args' <- traverseFresh f args
-        freshPure (CJump j args')
-    CCase a mb rep branches ->
-      do
-        subject <- f a
-        alternatives <-
-          traverseFresh
-            ( \(CoreAlt p b) ->
-                do
-                  body <- f b
-                  freshPure (CoreAlt p body)
-            )
-            branches
-        freshPure (CCase subject mb rep alternatives)
-    _ -> freshPure expression
+        freshPure (n, rep, value)
+      branch (CoreAlt p b) = do
+        value <- f b
+        freshPure (CoreAlt p value)
+   in case expression of
+        CLam n rep b -> case runFresh (f b) seed of
+          (body, end) -> (CLam n rep body, end)
+        CApp a b -> case runFresh (f a) seed of
+          (fn, next) -> case runFresh (f b) next of
+            (arg, end) -> (CApp fn arg, end)
+        CLet n rep a b -> case runFresh (f a) seed of
+          (value, next) -> case runFresh (f b) next of
+            (body, end) -> (CLet n rep value body, end)
+        CLetRec ds b -> case traverseFreshAt binding ds seed of
+          (definitions, next) -> case runFresh (f b) next of
+            (body, end) -> (CLetRec definitions body, end)
+        CJoin kind j ps rhs body -> case runFresh (f rhs) seed of
+          (r, next) -> case runFresh (f body) next of
+            (b, end) -> (CJoin kind j ps r b, end)
+        CJoinRec kind ds body -> case traverseFreshAt binding ds seed of
+          (definitions, next) -> case runFresh (f body) next of
+            (b, end) -> (CJoinRec kind definitions b, end)
+        CJump j args -> case traverseFreshAt f args seed of
+          (as, end) -> (CJump j as, end)
+        CCase a mb rep branches -> case runFresh (f a) seed of
+          (subject, next) -> case traverseFreshAt branch branches next of
+            (alts, end) -> (CCase subject mb rep alts, end)
+        _ -> (expression, seed)
 
 identities :: CoreExpr -> Fresh CoreExpr
 identities = identitiesWith reduceIdentity
@@ -1078,10 +1053,16 @@ aliasTerm :: CoreExpr -> AliasSpine
 aliasTerm expr = AliasSpine (termBinders expr) (AliasTerm expr)
 
 planConstructorSpineInt :: IntMap UnaryConstructorUse -> CoreExpr -> Fresh AliasSpine
-planConstructorSpineInt known expression = case expression of
+planConstructorSpineInt known expression = planIdentitySpine (constructorApplicationsInt known) expression
+
+-- Both checked identity passes remove aliases in the same order. Keep
+-- their child rewrites distinct: even with no known roles the constructor
+-- pass can reassociate integer sums, unlike the plain identity pass.
+planIdentitySpine :: (CoreExpr -> Fresh CoreExpr) -> CoreExpr -> Fresh AliasSpine
+planIdentitySpine visit expression = case expression of
   CLet name rep value body -> do
-    rhs <- constructorApplicationsInt known value
-    rest <- planConstructorSpineInt known body
+    rhs <- visit value
+    rest <- planIdentitySpine visit body
     case rest of
       AliasSpine _ (AliasTerm (CVar returned)) ->
         freshPure (aliasTerm (if eqName name returned then rhs else CVar returned))
@@ -1097,14 +1078,14 @@ planConstructorSpineInt known expression = case expression of
     values <-
       traverseFresh
         ( \(name, rep, value) -> do
-            rhs <- constructorApplicationsInt known value
+            rhs <- visit value
             freshPure (name, rep, rhs)
         )
         bindings
-    rest <- planConstructorSpineInt known body
+    rest <- planIdentitySpine visit body
     let width = L.foldlStrict (\total (_, _, rhs) -> total + 1 + termBinders rhs) (spineWidth rest) values
     freshPure (AliasSpine width (AliasRec values rest))
-  _ -> do result <- constructorApplicationsInt known expression; freshPure (aliasTerm result)
+  _ -> do result <- visit expression; freshPure (aliasTerm result)
 
 planConstructorSpine :: Map XName UnaryConstructorUse -> CoreExpr -> Fresh AliasSpine
 planConstructorSpine known expression = planConstructorSpineInt (nameMapToIntMap known) expression
@@ -1147,17 +1128,20 @@ longConstructorSpine count expr =
       _ -> False
 
 ownedConstructorApplicationsInt :: IntMap UnaryConstructorUse -> CoreExpr -> Fresh CoreExpr
-ownedConstructorApplicationsInt known expr =
+ownedConstructorApplicationsInt known expr = ownedIdentitySpine (constructorApplicationsInt known) expr
+
+ownedIdentitySpine :: (CoreExpr -> Fresh CoreExpr) -> CoreExpr -> Fresh CoreExpr
+ownedIdentitySpine visit expr =
   if longConstructorSpine 64 expr
     then
       Fresh
         ( \seed ->
             if seed > maxIdentity expr
-              then case runFresh (planConstructorSpineInt known expr) seed of
+              then case runFresh (planIdentitySpine visit expr) seed of
                 (spine, after) -> (finishSpine spine, after)
-              else runFresh (constructorApplicationsInt known expr) seed
+              else runFresh (visit expr) seed
         )
-    else constructorApplicationsInt known expr
+    else visit expr
 
 ownedConstructorApplications :: Map XName UnaryConstructorUse -> CoreExpr -> Fresh CoreExpr
 ownedConstructorApplications known expr = ownedConstructorApplicationsInt (nameMapToIntMap known) expr
@@ -1165,7 +1149,7 @@ ownedConstructorApplications known expr = ownedConstructorApplicationsInt (nameM
 constructorIdentitiesInt :: IntMap UnaryConstructorUse -> CoreExpr -> Fresh CoreExpr
 constructorIdentitiesInt known expression =
   if IM.null known
-    then identitiesWith reduceCheckedIdentity expression
+    then ownedIdentitySpine (identitiesWith reduceCheckedIdentity) expression
     else ownedConstructorApplicationsInt known expression
 
 constructorIdentities known expression = constructorIdentitiesInt (nameMapToIntMap known) expression
@@ -1560,31 +1544,86 @@ collectConstructorFacts allowCallableFields arities known expression =
 constructorFacts :: Map String (Maybe Int) -> CoreExpr -> Map XName ConstructorFact
 constructorFacts arities expression = collectConstructorFacts False arities M.empty expression
 
+-- Unless a descendant was projected there is no new term or name supply
+-- to return. Most subtrees do not contain any eligible case at all.
+data Projection a = NoProjection | Projected a Int
+
+projectPair ::
+  forall a b c.
+  (a -> b -> c) -> a -> Projection a -> b -> (b -> Int -> Projection b) -> Int -> Projection c
+projectPair combine left changed right visit seed = case changed of
+  NoProjection -> case visit right seed of
+    NoProjection -> NoProjection
+    Projected value end -> Projected (combine left value) end
+  Projected value next -> case visit right next of
+    NoProjection -> Projected (combine value right) next
+    Projected other end -> Projected (combine value other) end
+
+projectList :: forall a. (a -> Int -> Projection a) -> [a] -> Int -> Projection [a]
+projectList visit values seed = case values of
+  [] -> NoProjection
+  a : rest -> projectPair (:) a (visit a seed) rest (projectList visit) seed
+
+-- Both ordinary recursive bindings and join definitions carry the
+-- expression in the third slot.
+projectBinding ::
+  forall a b.
+  IntMap ConstructorFact -> (a, b, CoreExpr) -> Int -> Projection (a, b, CoreExpr)
+projectBinding facts (name, info, value) seed = case projectChanges facts value seed of
+  NoProjection -> NoProjection
+  Projected result end -> Projected (name, info, result) end
+
+projectAlternative :: IntMap ConstructorFact -> CoreAlt -> Int -> Projection CoreAlt
+projectAlternative facts (CoreAlt pat body) seed = case projectChanges facts body seed of
+  NoProjection -> NoProjection
+  Projected result end -> Projected (CoreAlt pat result) end
+
+-- Project after visiting the whole case. Rewriting the subject can expose
+-- a constructor variable, and even discarded arms can consume fresh names.
+projectCase :: IntMap ConstructorFact -> CoreExpr -> Projection CoreExpr -> Int -> Projection CoreExpr
+projectCase facts term changed seed =
+  let copied value = case copyIntAt IM.empty value seed of
+        (result, end) -> Projected result end
+   in case term of
+        CCase (CVar name) mb _ branches -> case IR.isSeqCore term of
+          Just _ -> changed
+          Nothing -> case IM.lookup (nameId name) facts of
+            Just (CallableFields c slots) -> case mb of
+              Nothing -> case selectedField c slots branches of
+                Just (Just field) -> copied field
+                _ -> changed
+              Just _ -> changed
+            Just (SmallConstructor c args) -> case selectConstructorWithMb mb c args branches of
+              Just selected -> copied selected
+              Nothing -> changed
+            Nothing -> changed
+        _ -> changed
+
+projectChanges :: IntMap ConstructorFact -> CoreExpr -> Int -> Projection CoreExpr
+projectChanges facts term seed = case term of
+  CLam n rep b -> case projectChanges facts b seed of
+    NoProjection -> NoProjection
+    Projected value end -> Projected (CLam n rep value) end
+  CApp f a -> projectPair CApp f (projectChanges facts f seed) a (projectChanges facts) seed
+  CLet n rep a b -> projectPair (CLet n rep) a (projectChanges facts a seed) b (projectChanges facts) seed
+  CLetRec ds b -> projectPair CLetRec ds (projectList (projectBinding facts) ds seed) b (projectChanges facts) seed
+  CJoin kind j ps rhs b -> projectPair (CJoin kind j ps) rhs (projectChanges facts rhs seed) b (projectChanges facts) seed
+  CJoinRec kind ds b -> projectPair (CJoinRec kind) ds (projectList (projectBinding facts) ds seed) b (projectChanges facts) seed
+  CJump j args -> case projectList (projectChanges facts) args seed of
+    NoProjection -> NoProjection
+    Projected values end -> Projected (CJump j values) end
+  CCase a mb rep branches ->
+    let build subject alts = CCase subject mb rep alts
+     in case projectPair build a (projectChanges facts a seed) branches (projectList (projectAlternative facts)) seed of
+          NoProjection -> projectCase facts term NoProjection seed
+          changed@(Projected result end) -> projectCase facts result changed end
+  _ -> NoProjection
+
 projectConstructorsInt :: IntMap ConstructorFact -> CoreExpr -> Fresh CoreExpr
--- Small lifted values may have inlined back into fields. Freshen any
--- copied binders so repeated projections keep global identities unique.
 projectConstructorsInt facts expression =
-  do
-    normalized <- children (projectConstructorsInt facts) expression
-    case normalized of
-      CCase (CVar name) mb _ branches ->
-        case IR.isSeqCore normalized of
-          Just _ -> freshPure normalized
-          Nothing ->
-            case IM.lookup (nameId name) facts of
-              Just (CallableFields c slots) ->
-                case mb of
-                  Nothing ->
-                    case selectedField c slots branches of
-                      Just (Just field) -> copyInt IM.empty field
-                      _ -> freshPure normalized
-                  Just _ -> freshPure normalized
-              Just (SmallConstructor c args) ->
-                case selectConstructorWithMb mb c args branches of
-                  Just selected -> copyInt IM.empty selected
-                  Nothing -> freshPure normalized
-              Nothing -> freshPure normalized
-      _ -> freshPure normalized
+  Fresh (\seed -> case projectChanges facts expression seed of
+    NoProjection -> (expression, seed)
+    Projected result end -> (result, end))
 
 projectConstructors :: Map XName ConstructorFact -> CoreExpr -> Fresh CoreExpr
 projectConstructors facts expression = projectConstructorsInt (nameMapToIntMap facts) expression
@@ -1707,9 +1746,57 @@ mergeCountIndex left right =
                 if a >= 2
                   then first
                   else let total = addUses a b in seq total (UseCount name total)
-           in if IM.size left <= IM.size right
-                then IM.unionWith merge left right
-                else IM.unionWith merge right left
+              -- Both trees are nonempty. An empty result denotes that
+              -- the second tree already contains every requested use.
+              changed old delta = case delta of
+                IntMapNil -> old
+                _ -> delta
+              leftChanged prefix next other = case next of
+                IntMapNil -> IntMapNil
+                _ -> IM.node prefix next other
+              rightChanged prefix other next = case next of
+                IntMapNil -> IntMapNil
+                _ -> IM.node prefix other next
+              add tip k v tree = case tree of
+                IntMapNil -> tip
+                IntMapTip j old ->
+                  if k == j
+                    then case (v, old) of
+                      (UseCount n x, UseCount m y) ->
+                        if y == 2 && x >= 0 && x <= 2 && sameOwnedName n m
+                          then IntMapNil
+                          else IM.tip k (merge v old)
+                    else IM.link k tip j tree
+                IntMapBin _ p l r ->
+                  if Radix.left k p
+                    then if Radix.unsignedLess k (Radix.smallest p)
+                      then IM.link k tip p tree
+                      else leftChanged p (add tip k v l) r
+                    else if Radix.unsignedLess (Radix.greatest p) k
+                      then IM.link k tip p tree
+                      else rightChanged p l (add tip k v r)
+              combine a b = case a of
+                IntMapNil -> IntMapNil
+                IntMapTip k v -> add a k v b
+                IntMapBin _ p l r -> case b of
+                  IntMapNil -> a
+                  IntMapTip k v -> IM.insertWithTree (\x y -> merge y x) k v a
+                  IntMapBin _ q x y -> case Radix.relation p q of
+                    IntTreeABL -> IM.node p (changed b (combine l b)) r
+                    IntTreeABR -> IM.node p l (changed b (combine r b))
+                    IntTreeBAL -> leftChanged q (combine a x) y
+                    IntTreeBAR -> rightChanged q x (combine a y)
+                    IntTreeEQL -> case combine l x of
+                      IntMapNil -> rightChanged q x (combine r y)
+                      next -> IM.node q next (changed y (combine r y))
+                    IntTreeNOM -> IM.link p a q b
+              union small@(IntMap a) large@(IntMap b) =
+                if IM.size large >= 64
+                  then case combine a b of
+                    IntMapNil -> large
+                    merged -> IM.wrap merged
+                  else IM.unionWith merge small large
+           in if IM.size left <= IM.size right then union left right else union right left
 
 dropCountIndex :: [XName] -> IntMap UseCount -> IntMap UseCount
 dropCountIndex names counts = L.foldlStrict (\current name -> IM.delete (nameId name) current) counts names
@@ -5286,24 +5373,7 @@ hasConstructorProjection :: Map XName ConstructorFact -> CoreExpr -> Bool
 hasConstructorProjection facts expression = hasConstructorProjectionInt (nameMapToIntMap facts) expression
 
 projectDeclarationSpineInt :: IntMap ConstructorFact -> CoreExpr -> Fresh CoreExpr
-projectDeclarationSpineInt facts expression =
-  let project value = if hasConstructorProjectionInt facts value then projectConstructorsInt facts value else freshPure value
-   in case expression of
-        CLet name rep value body -> do
-          rhs <- project value
-          rest <- projectDeclarationSpineInt facts body
-          freshPure (CLet name rep rhs rest)
-        CLetRec bindings body -> do
-          rhs <-
-            traverseFresh
-              ( \(name, rep, value) -> do
-                  projected <- project value
-                  freshPure (name, rep, projected)
-              )
-              bindings
-          rest <- projectDeclarationSpineInt facts body
-          freshPure (CLetRec rhs rest)
-        _ -> project expression
+projectDeclarationSpineInt = projectConstructorsInt
 
 projectDeclarationSpine :: Map XName ConstructorFact -> CoreExpr -> Fresh CoreExpr
 projectDeclarationSpine facts expression = projectDeclarationSpineInt (nameMapToIntMap facts) expression

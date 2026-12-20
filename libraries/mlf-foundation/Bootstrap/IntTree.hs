@@ -52,7 +52,9 @@ module Bootstrap.IntTree where {
   -- The caller must supply distinct keys/prefixes.
   branchMask a b = unsignedShiftRInt signBit (countLeadingZerosInt (xorInt a b));
   nomatch :: Int -> Int -> Bool;
-  nomatch key prefix = andInt (xorInt key prefix) (xorInt prefix (0 - prefix)) /= 0;
+  -- Test the raw mask for any set bit, including the sign bit. Keeping
+  -- this a primitive comparison lets the native worker avoid boxing it.
+  nomatch key prefix = unsignedLtInt 0 (andInt (xorInt key prefix) (xorInt prefix (0 - prefix)));
   left :: Int -> Int -> Bool;
   left key prefix = unsignedLess key prefix;
   greatest :: Int -> Int;

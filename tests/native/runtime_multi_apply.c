@@ -161,6 +161,11 @@ static MlfValue *curried3_plus1_multi(MlfEnv *env, MlfValue *a, MlfValue *b, Mlf
 static const MlfMultiDesc curried3_plus1_desc = { 3, { .enter3 = curried3_plus1_multi } };
 
 /* Laziness & left-to-right demand checks. */
+static MlfValue *return_argument(MlfEnv *env, MlfValue *a) {
+    (void)env;
+    return a;
+}
+
 static MlfValue *lazy_first_multi(MlfEnv *env, MlfValue *a, MlfValue *b) {
     (void)env;
     (void)b;
@@ -323,6 +328,20 @@ int main(int argc, char **argv) {
     MlfValue *lazy_first = mlf_closure_multi(add2_step1, NULL, &lazy_first_desc);
     MlfValue *poison = mlf_thunk(poison_thunk, NULL);
     assert(mlf_apply2(lazy_first, mlf_integer("99"), poison) == mlf_integer("99"));
+
+    /* Both closure entries can return a thunk. Demand it exactly once,
+     * including a collection, and follow its memoized result on reuse. */
+    MlfValue *identity = mlf_closure(return_argument, NULL);
+    MlfValue *x = defer_comparison("0", mlf_string("one", 3));
+    MlfValue *y = defer_comparison("1", mlf_string("two", 3));
+    MlfValue *first = mlf_apply1(identity, x);
+    assert(comparison_demands == 1 && first == mlf_peek(x));
+    assert(mlf_apply1(identity, x) == first);
+    MlfValue *second = mlf_apply2(lazy_first, y, poison);
+    assert(comparison_demands == 2 && second == mlf_peek(y));
+    assert(mlf_apply2(lazy_first, y, poison) == second);
+    assert(comparison_demands == 2);
+    comparison_demands = 0;
 
     /* 7. Constructors and primitives work through mlf_apply2. */
     MlfValue *pair_con = mlf_constructor(17, 2);

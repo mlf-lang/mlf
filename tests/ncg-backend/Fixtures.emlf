@@ -1,0 +1,40 @@
+-- mlf:syntax mlf-haskell-v1
+module Main where
+
+import qualified Bootstrap.Map as M
+import qualified Bootstrap.LLVM.WorkerWrapper as Workers
+import Bootstrap.Native.Prepare
+import Bootstrap.NCG (emitObject)
+import Bootstrap.Types
+import qualified Tests.NativeOptimization as Fixtures
+import MLF.Primitive
+import qualified Bootstrap.Std as S
+import qualified Package.Json as J
+import Tests.Helpers (Quint(..))
+import Tests.Modules (modulePrograms)
+
+-- Read the existing definitions so this route exercises the same source,
+-- dependency names and expected output as Tests.ModuleBackends.
+render (Quint label mode libraries input expected) =
+  let prelude = case mode of { ImplicitPrelude -> True; NoImplicitPrelude -> False }
+      entry = (,) "source" (J.str input)
+      modules = S.map (\((,) name text) -> (,) name (J.str text)) libraries
+   in J.object ((:) entry
+      ((:) ((,) "libraries" (J.object modules))
+      ((:) ((,) "label" (J.str label))
+      ((:) ((,) "prelude" (J.Boolean prelude))
+      ((:) ((,) "expected" (J.str expected)) [])))))
+
+-- Tests.NativeOptimization executes two additional LLVM modules outside
+-- the checked xMLF coordinates. Reuse the same erased term and source.
+main :: IO ()
+main = do
+  let body = prepareBody Fixtures.rawShadowedWorkers M.empty [] Workers.emptyCodegenFacts emptyBindings
+  result <- emitObject (PreparedNativeUnit body (FusedEntry True))
+  case result of
+    Left message -> panic message
+    Right (NativeObject bytes _ _) -> do
+      message <- writeByteFileOrError "program.o" bytes
+      let source = Fixtures.mlfSource Fixtures.unboxedResultReturnSource
+      let record = J.object [("modules", J.array (S.map render modulePrograms)), ("unboxed", J.str source)]
+      if eqString message "" then putStrLn (J.render record) else panic message

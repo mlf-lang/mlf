@@ -93,6 +93,8 @@ module Bootstrap.IntSet where {
   };
   notMember :: Int -> IntSet -> Bool;
   notMember key tree = L.not (member key tree);
+  -- As in IntMap, the selected side already establishes one of the
+  -- two bounds of the bin's unsigned interval.
   insertBM :: Int -> Int -> IntSetTree -> IntSetTree;
   insertBM key bits tree = seq tree (seq key (seq bits (case tree of {
     IntSetNil -> tip key bits;
@@ -100,9 +102,11 @@ module Bootstrap.IntSet where {
       if key == prefix then tip key (orInt bits old)
       else link key (tip key bits) prefix tree;
     IntSetBin count prefix left right ->
-      if P.nomatch key prefix then link key (tip key bits) prefix tree
-      else if P.left key prefix then node prefix (insertBM key bits left) right
-      else node prefix left (insertBM key bits right)
+      if P.left key prefix
+      then if P.unsignedLess key (P.smallest prefix) then link key (tip key bits) prefix tree
+           else node prefix (insertBM key bits left) right
+      else if P.unsignedLess (P.greatest prefix) key then link key (tip key bits) prefix tree
+           else node prefix left (insertBM key bits right)
   })));
   insert :: Int -> IntSet -> IntSet;
   insert key set = seq set (case set of {
@@ -115,9 +119,11 @@ module Bootstrap.IntSet where {
     IntSetTip count prefix old ->
       if key == prefix then tip prefix (andInt old (P.complement bits)) else tree;
     IntSetBin count prefix left right ->
-      if P.nomatch key prefix then tree
-      else if P.left key prefix then bin prefix (deleteBM key bits left) right
-      else bin prefix left (deleteBM key bits right)
+      if P.left key prefix
+      then if P.unsignedLess key (P.smallest prefix) then tree
+           else bin prefix (deleteBM key bits left) right
+      else if P.unsignedLess (P.greatest prefix) key then tree
+           else bin prefix left (deleteBM key bits right)
   };
   delete :: Int -> IntSet -> IntSet;
   delete key (IntSet tree) = wrap (deleteBM (P.prefixOf key) (P.bitmapOf key) tree);

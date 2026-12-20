@@ -2302,6 +2302,17 @@ class GraphAnalyzerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'fresh/reused counts'):
                 analyze.Q.check_reference_inventory(inventory, recorded, *args)
 
+    def test_retained_legs_use_the_whole_case_and_numeric_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            case = 'recursive_lookup_workers-128'
+            for name in ('012-strict_' + case + '-mlf', '999-' + case + '-mlf',
+                         '1000-' + case + '-mlf', '998-' + case + '-reference'):
+                (folder / 'legs' / name).mkdir(parents=True)
+            matched = analyze.retained_legs(folder, case, 'mlf')
+            self.assertEqual([p.name for p in matched],
+                             ['999-' + case + '-mlf', '1000-' + case + '-mlf'])
+
     def test_file_count_alone_cannot_qualify_a_cohort(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = write_cohort(directory)

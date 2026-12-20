@@ -254,21 +254,46 @@ boundOrder graph =
       ranks = IM.fromList (zip ordered (range 0 (length ordered - 1)))
    in BoundOrder trees ranks
 
+-- Most multi-bound queries reach a small part of a much larger graph.
+-- Try the root's postorder directly, marking representatives on entry
+-- but only recording candidates on exit. Count edges as well as distinct
+-- nodes so repeated children cannot make the speculative walk unbounded.
+-- A deep or wide query still pays for the shared forest index only once.
+data BoundWalk = LargeWalk | BoundWalk Int IntSet [Int]
+
+localBoundOrder :: Graph -> IntSet -> Int -> IntSet -> [Int] -> Int -> BoundWalk
+localBoundOrder graph candidates fuel seen output original =
+  if fuel <= 0
+    then LargeWalk
+    else
+      let live = G.resolve graph original
+          left = fuel - 1
+          visit rest visited acc children = case children of
+            [] -> BoundWalk rest visited (if IS.member live candidates then live : acc else acc)
+            child : more -> case localBoundOrder graph candidates rest visited acc child of
+              LargeWalk -> LargeWalk
+              BoundWalk next done result -> visit next done result more
+       in if IS.member live seen
+            then BoundWalk left seen output
+            else visit left (IS.insert live seen) output (G.children (G.tag (G.nodeAtRepresentative graph live live)))
+
 orderedBoundCandidates :: BoundOrder -> Graph -> Int -> IntSet -> [Int]
 orderedBoundCandidates order graph root candidates = case IS.toList candidates of
   [] -> []
   [one] -> [one]
-  several -> case order of
-    BoundOrder trees ranks ->
-      if IM.findWithDefault False root trees
-        then
-          map
-            snd
-            ( sortBy
-                (\a b -> compareInt (fst a) (fst b))
-                (map (\n -> (IM.get n ranks, n)) several)
-            )
-        else filter (\identity -> IS.member identity candidates) (G.orderedBelow graph root)
+  several -> case localBoundOrder graph candidates 192 IS.empty [] root of
+    BoundWalk _ _ output -> reverse output
+    LargeWalk -> case order of
+      BoundOrder trees ranks ->
+        if IM.findWithDefault False root trees
+          then
+            map
+              snd
+              ( sortBy
+                  (\a b -> compareInt (fst a) (fst b))
+                  (map (\n -> (IM.get n ranks, n)) several)
+              )
+          else filter (\identity -> IS.member identity candidates) (G.orderedBelow graph root)
 
 -- A solved, normalized graph certifies that a type binder reaches its
 -- children, and normalization makes unreachable Gen children rigid. Use

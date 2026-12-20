@@ -8,7 +8,7 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module Bootstrap.X.Checked (CheckedTerm, check, term, typeOf, declarationBindings, ContextPool, contextPool, singleContext, checkWithContexts, validateContext, LinkedSpine, emptySpine, appendSpine, finishSpine, materializeSpine, FreshFragment, freshFragment, freshSerial, freshTerm, freshBindings, appendFreshSpine, latestSpineBody) where
+module Bootstrap.X.Checked (CheckedTerm, check, term, typeOf, declarationBindings, ContextPool, contextPool, singleContext, DeclarationCheck, declarationCheck, checkedDeclaration, selectedContext, checkWithContexts, validateContext, LinkedSpine, emptySpine, appendSpine, finishSpine, materializeSpine, FreshFragment, freshFragment, freshSerial, freshTerm, freshBindings, appendFreshSpine, latestSpineBody) where
 
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.IntMap as IM
@@ -44,6 +44,22 @@ contextPool declarations = ContextPool (L.map (\ds -> (ds, D.validateDeclaration
 singleContext declarations = do
   env <- D.validateDeclarations declarations
   Right (env, ContextPool [(declarations, Right env)])
+
+-- Keep the reusable check paired with the exact declaration that created
+-- it. No external validator or list of purported identities can be used
+-- to create a ContextPool. Every selection checks its own full kind map.
+data DeclarationCheck = DeclarationCheck DataDecl (Map String Kind -> Either String ())
+
+declarationCheck d = DeclarationCheck d (D.prepareDeclaration d)
+
+checkedDeclaration (DeclarationCheck d _) = d
+
+selectedContext :: [DeclarationCheck] -> Either String (DataEnv, ContextPool)
+selectedContext checks = do
+  let ds = L.map checkedDeclaration checks
+      validate kinds = L.mapM_ (\(DeclarationCheck _ run) -> run kinds) checks
+  env <- D.validateDeclarationGroup ds validate
+  Right (env, ContextPool [(ds, Right env)])
 
 contextIn (ContextPool entries) declarations = contextLookup entries declarations
 

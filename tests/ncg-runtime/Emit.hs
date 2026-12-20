@@ -1,0 +1,259 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+module Main where
+
+import qualified Bootstrap.NCG.Arm64.Lower as A
+import qualified Bootstrap.NCG.MachO as O
+import Bootstrap.NCG.Object
+import qualified Bootstrap.Native.Helpers as H
+import Bootstrap.Native.LowIR
+import qualified Bootstrap.Native.Primitive as NP
+import qualified Bootstrap.Native.Runtime as R
+import qualified Bootstrap.Native.Specialize as I
+import qualified Bootstrap.Native.Static as S
+import qualified Bootstrap.Native.Verify as V
+import qualified Bootstrap.Primitive as P
+import qualified Bootstrap.Std as L
+import Bootstrap.Types
+import MLF.Primitive
+
+signature :: String -> Maybe R.Signature
+signature name = case R.runtimeSignature name of
+  Nothing -> H.helperSignature name
+  known -> known
+
+-- Export the actual helpers to the C oracle under their normal bare names.
+emit :: O.Object -> LowFunction -> Either String O.Object
+emit obj fn = do
+  V.verifyLow signature fn
+  let optimized = I.specialize fn
+  V.verifyLow signature optimized
+  code <- A.lowerFunction optimized
+  O.addFunction (H.helperName fn) Exported code obj
+
+literal :: String -> LowFunction
+literal name =
+  LowFunction
+    ("fixture_" ++ name)
+    True
+    []
+    [LGc]
+    [LowBlock 0 [] (S.staticHandle 0 name) (LRet [LReg 0])]
+
+-- Use sparse ids and keep both the original input and its evaluated
+-- value alive across successive fast and fallback blocks.
+client :: String -> [LowInst] -> LowValue -> LowFunction
+client name ops result =
+  LowFunction
+    name
+    True
+    [(0, LGc), (1, LGc)]
+    [LGc]
+    [LowBlock 19 [] ops (LRet [result])]
+
+inlineClient :: LowFunction
+inlineClient =
+  client
+    "fixture_inline"
+    [ H.helperCall 91 "mlf.allocate.thunk.fill.2" [LSymbol "fixture_lazy", LReg 0, LReg 1],
+      H.helperCall 2 "mlf.force" [LReg 91],
+      H.helperCall 3 "mlf.force" [LReg 91],
+      H.helperCall 4 "mlf.closure.capture.1" [LSymbol "fixture_addenv", LReg 3],
+      H.helperCall 5 "mlf.force" [LReg 4],
+      H.helperCall 6 "mlf.application.inline" [LReg 5, LReg 2],
+      R.runtimeCall 7 "mlf_force" [LReg 6],
+      H.helperCall 8 "mlf.construct.1" [LImm 23, LReg 7],
+      H.helperCall 9 "mlf.construct.2" [LImm 24, LReg 8, LReg 91],
+      H.helperCall 10 "mlf.force" [LReg 9]
+    ]
+    (LReg 10)
+
+standardClient :: LowFunction
+standardClient =
+  client
+    "fixture_standard"
+    [ H.helperCall 2 "mlf.thunk.inline" [LSymbol "fixture_constant", LImm 0],
+      H.helperCall 3 "mlf.closure.inline" [LSymbol "fixture_identity", LImm 0],
+      H.helperCall 4 "mlf.closure.multi.inline" [LSymbol "fixture_identity", LImm 0, LSymbol "two"],
+      R.runtimeCall 5 "mlf_constructor_new" [LImm 32, LImm 3],
+      LStore LGc (LReg 2) (LReg 5) 0,
+      LStore LGc (LReg 3) (LReg 5) 8,
+      LStore LGc (LReg 4) (LReg 5) 16
+    ]
+    (LReg 5)
+
+-- All six allocations depend on earlier members. The runtime layouts
+-- span five different aligned sizes and cross bitmap words in the loop.
+batchClient :: LowFunction
+batchClient =
+  let pick = LSymbol "fixture_pick"
+   in client
+        "fixture_batch"
+        [ H.helperCall 2 "mlf.construct.1" [LImm 50, LReg 0],
+          H.helperCall 3 "mlf.construct.2" [LImm 51, LReg 2, LReg 1],
+          H.helperCall 4 "mlf.allocate.thunk.fill.3" [pick, LReg 1, LReg 0, LReg 3],
+          H.helperCall 5 "mlf.closure.capture.5" [pick, LReg 0, LReg 1, LReg 4, LReg 3, LReg 2],
+          H.helperCall 6 "mlf.allocate.thunk.fill.7" [pick, LReg 2, LReg 3, LReg 4, LReg 5, LReg 0, LReg 1, LReg 5],
+          H.helperCall 7 "mlf.construct.2" [LImm 52, LReg 6, LReg 5]
+        ]
+        (LReg 7)
+
+stClient :: LowFunction
+stClient =
+  client
+    "fixture_st"
+    [ R.runtimeCall 2 "mlf_st_new_array" [LImm 5, LReg 0],
+      R.runtimeCall 3 "mlf_st_read_array" [LReg 2, LImm 1],
+      R.runtimeCall 4 "mlf_st_write_array" [LReg 2, LImm 1, LReg 1],
+      R.runtimeCall 5 "mlf_st_read_array" [LReg 2, LImm 1],
+      H.helperCall 6 "mlf.construct.2" [LImm 41, LReg 3, LReg 5]
+    ]
+    (LReg 6)
+
+projectionClients :: [LowFunction]
+projectionClients =
+  let op name ty ops result =
+        LowFunction name True [(0, LGc)] [ty] [LowBlock 0 [] ops (LRet [result])]
+      field dest index = R.runtimeCall dest "mlf_field" [LReg 0, LImm index]
+      tag = R.runtimeCall 1 "mlf_tag" [LReg 0]
+   in [ op "fixture_tag" LI64 [tag] (LReg 1),
+        op
+          "fixture_read"
+          LGc
+          [field 1 0, field 2 1, H.helperCall 3 "mlf.construct.2" [LImm 33, LReg 2, LReg 1]]
+          (LReg 3),
+        op "fixture_last" LGc [field 1 255] (LReg 1),
+        op "fixture_slot" LGc [field 1 2] (LReg 1),
+        LowFunction
+          "fixture_case"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock 0 [] [tag] (LSwitch LI64 (LReg 1) [(41, LowEdge 1 []), (19, LowEdge 2 [])] (LowEdge 3 [])),
+            LowBlock 1 [] [field 2 3, field 3 0, field 4 2] (LRet [LReg 4]),
+            LowBlock 2 [] [] (LRet [LImm 23]),
+            LowBlock 3 [] [] (LRet [LImm 13])
+          ]
+      ]
+
+environment :: String -> Int -> Bool -> LowFunction
+environment name width pause =
+  let capture i =
+        if i == 0
+          then LReg 0
+          else
+            if i == 1
+              then LReg 1
+              else
+                if width > 100
+                  then LImm (2 * i + 1)
+                  else if remInt i 2 == 0 then LReg 0 else LReg 1
+      write i = R.runtimeCall 0 "mlf_env_set" [LReg 2, LImm i, capture i]
+      ops =
+        L.concat
+          [ [R.runtimeCall 2 "mlf_env_new" [LImm width]],
+            if pause then [R.runtimeCall 0 "mlf_gc_collect" []] else [],
+            L.map write (L.range 0 (width - 1)),
+            [H.helperCall 3 "mlf.closure.inline" [LSymbol "fixture_lookup", LReg 2]]
+          ]
+   in client name ops (LReg 3)
+
+environmentClients :: [LowFunction]
+environmentClients =
+  [ environment "fixture_environment" 12 False,
+    client
+      "fixture_tail_environment"
+      ( L.concat
+          [ [R.runtimeCall 2 "mlf_env_new" [LImm 11]],
+            L.map (\i -> R.runtimeCall 0 "mlf_env_set" [LReg 2, LImm i, LReg 0]) (L.range 0 9),
+            [ R.runtimeCall 0 "mlf_env_set" [LReg 2, LImm 10, LReg 1],
+              H.helperCall 3 "mlf.closure.inline" [LSymbol "fixture_lookup", LReg 2]
+            ]
+          ]
+      )
+      (LReg 3),
+    environment "fixture_old_environment" 404 False,
+    environment "fixture_recursive_environment" 12 True
+  ]
+
+branchClients :: [LowFunction]
+branchClients =
+  let one p =
+        let op = R.requireCall (NP.primitiveCall 2 p [LReg 0, LReg 1])
+            name = "fixture_branch_" ++ showInt (P.primitiveCode p)
+         in LowFunction
+              name
+              True
+              [(0, LGc), (1, LGc)]
+              [LGc]
+              [ LowBlock 0 [] [op, LCmp 3 LGc LEq (LReg 2) (LImm 6)] (H.branch 3 1 2),
+                LowBlock 1 [] [] (LRet [LImm 23]),
+                LowBlock 2 [] [] (LRet [LImm 19])
+              ]
+   in L.map one [PEqInt, PLtInt, PUnsignedLtInt]
+
+integerClients :: [LowFunction]
+integerClients =
+  let one p =
+        let rhs = case p of
+              PShiftLInt -> LImm 3
+              PShiftRInt -> LImm 3
+              PUnsignedShiftRInt -> LImm 3
+              _ -> LImm (0 - 1)
+            make prefix x y =
+              let op = R.requireCall (NP.primitiveCall 2 p [x, y])
+               in client (prefix ++ showInt (P.primitiveCode p)) [op] (LReg 2)
+         in [ make "fixture_int_" (LReg 0) (LReg 1),
+              I.specializeWith 0 (make "fixture_shared_" (LReg 0) (LReg 1)),
+              make "fixture_lit_" (LReg 0) rhs,
+              make "fixture_fold_" (LImm 9223372036854775807) rhs
+            ]
+   in L.concatMap one [PAddInt, PSubInt, PMulInt, PAndInt, POrInt, PXorInt, PEqInt, PLtInt, PUnsignedLtInt, PRemInt, PQuotInt, PShiftLInt, PShiftRInt, PUnsignedShiftRInt]
+
+fixtures :: Either String O.Object
+fixtures = do
+  add <- S.staticPrimitive "add" PAddInt
+  pair <- S.staticConstructor "pair" 29 [Pointer "text" 8, Word64 37]
+  wide <- S.staticConstructor "wide" 111 (L.replicate 256 (Word64 27))
+  let flags = ["text", "add", "pair", "wide", "zero", "large", "multi", "binary", "compact", "env", "env62", "env63"]
+      funcs = L.concat [H.helpersFor H.helperNames, L.map literal flags, [inlineClient, standardClient, batchClient, stClient], projectionClients, environmentClients, integerClients, branchClients]
+      dataItems =
+        L.append
+          (S.staticString "text" "λ雪")
+          [ add,
+            pair,
+            wide,
+            S.staticDouble "zero" (doubleFromBits (0 - 9223372036854775807 - 1)),
+            S.staticInt "large" 9223372036854775807,
+            S.staticMultiDesc "two" 2 "fixture_sum",
+            S.staticMultiClosure "multi" "fixture_identity" (Word64 0) "two",
+            S.staticCurryDesc "desc2" "fixture_identity" "fixture_terminal" 2,
+            S.staticClosureWithEnv "binary" "mlf.curry.step0.2" (Pointer "desc2" 0),
+            S.staticCurryDesc "desc7" "fixture_identity" "fixture_terminal" 7,
+            S.staticClosureWithEnv "compact" "mlf.curry.step0.compact" (Pointer "desc7" 0),
+            S.staticCurryDesc "desc11" "fixture_identity" "fixture_terminal" 11,
+            S.staticClosureWithEnv "env" "mlf.curry.step0.env" (Pointer "desc11" 0),
+            S.staticCurryDesc "desc62" "fixture_identity" "fixture_terminal" 62,
+            S.staticClosureWithEnv "env62" "mlf.curry.step0.env" (Pointer "desc62" 0),
+            S.staticCurryDesc "desc63" "fixture_identity" "fixture_terminal" 63,
+            S.staticClosureWithEnv "env63" "mlf.curry.step0.env" (Pointer "desc63" 0)
+          ]
+  code <- L.foldEither emit O.emptyObject funcs
+  L.foldEither (\obj item -> O.addStatic item obj) code dataItems
+
+main :: IO ()
+main = case fixtures of
+  Left message -> panic message
+  Right obj -> do
+    written <- O.writeObject "runtime.o" obj
+    case written of
+      Left message -> panic message
+      Right () -> ioReturn ()

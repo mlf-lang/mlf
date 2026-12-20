@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import importlib.util
 import json
+import struct
 from pathlib import Path
 import tempfile
 
@@ -115,6 +116,38 @@ def main():
         unsupported_object = {**metadata, 'providers': [providers[0], {**providers[1], 'llvm': 'library-1.ll'}, providers[2]]}
         rejects('unsupported provider with LLVM', lambda: N.provider_rows(unsupported_object))
         print('PASS mixed provider inventory preserves stable indices')
+
+        direct_rows = [{'contract': row['contract'], 'object': f'library-{index}.o' if row['llvm'] else None}
+                       for index, row in enumerate(providers)]
+        direct = {**metadata, 'backend': 'mlf-ncg', 'codegen': dict(N.OBJECT_FORMAT), 'providers': direct_rows}
+        request = {'backend': 'mlf-ncg', 'clang': {'path': '/fixture/clang'}, 'runtime_flags': []}
+        require(N.producer_name(request) == 'GenerateNativeObject.hs', 'wrong direct producer')
+        require(N.producer_name({}) == 'GenerateNative.hs', 'default producer changed')
+        direct_commands = N.native_commands(root / 'native', request, direct)
+        require(set(direct_commands) == {'target', 'runtime'}, 'external object compilation on direct path')
+        require(direct_commands['target'][-1].endswith('/target.txt'), 'wrong target probe')
+        direct_outputs = N.output_names(direct)
+        require({name for name in direct_outputs if name.endswith(('.ll', '.o'))} ==
+                {'runtime.o', 'library-0.o', 'library-2.o'}, 'invalid direct output inventory')
+        installed = N.runtime_contract({**manifest, 'backend': 'mlf-ncg', 'codegen': direct['codegen']})
+        require(installed['codegen'] == direct['codegen'] and installed['backend'] == 'mlf-ncg',
+                'sealed contract lost its producer')
+        rejects('ambiguous direct provider', lambda: N.provider_rows({**direct, 'providers': providers}))
+        rejects('direct producer using LLVM request', lambda: N.native_commands(root, {'clang': request['clang']}, direct))
+        rejects('missing native codegen fields', lambda: N.provider_rows({**direct, 'codegen': {}}))
+        rejects('unknown provider backend', lambda: N.provider_rows({**metadata, 'backend': 'other'}))
+        rejects('direct provider aliases runtime', lambda: N.provider_rows(
+            {**direct, 'providers': [{**direct_rows[0], 'object': 'runtime.o'}]}))
+        obj = root / 'provider.o'
+        for name, payload in [
+                ('empty object', b''),
+                ('LLVM text masquerading as object', b'define void @test() { ret void }'),
+                ('executable instead of object', struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 2, 1, 8, 0, 0) + bytes(8)),
+                ('invalid command width', struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 1, 1, 8, 0, 0) + bytes(8)),
+                ('truncated load commands', struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 1, 1, 8, 0, 0))]:
+            obj.write_bytes(payload)
+            rejects(name, lambda: N.check_object(obj))
+        print('PASS direct provider command, inventory and ABI isolation')
     if args.disposable_idle_sources is None:
         return
     root = args.disposable_idle_sources.resolve()

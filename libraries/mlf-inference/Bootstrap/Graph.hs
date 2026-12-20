@@ -4063,17 +4063,29 @@ normalResults state entries =
             )
 
 -- Reverse accumulation makes the postorder traversal linear in its output.
--- The public accumulator helper retains its forward-prefix contract.
+-- Reuse the representative for lookup and visit fixed-arity children
+-- directly. The public accumulator retains its forward-prefix contract.
 orderedVisitReverse :: Graph -> (IntSet, [Int]) -> Int -> (IntSet, [Int])
-orderedVisitReverse graph (seen, order) original =
-  let identity = resolve graph original
-   in if IS.member identity seen
-        then (seen, order)
-        else case L.foldl
-          (orderedVisitReverse graph)
-          (IS.insert identity seen, order)
-          (children (tag (nodeAt graph identity))) of
-          (visited, result) -> (visited, identity : result)
+orderedVisitReverse graph state original =
+  let visit (seen, order) requested =
+        let identity = resolve graph requested
+         in if IS.member identity seen
+              then (seen, order)
+              else
+                let next = (IS.insert identity seen, order)
+                    traversed = case tag (nodeAtRepresentative graph identity identity) of
+                      GArr a b -> visit (visit next a) b
+                      GTyApp f a -> visit (visit next f) a
+                      GGen n -> visit next n
+                      GCon _ arguments -> visitAll next arguments
+                      _ -> next
+                 in case traversed of
+                      (visited, result) -> (visited, identity : result)
+      -- Keep the lazy left fold for variable-length constructor arguments.
+      visitAll current remaining = case remaining of
+        [] -> current
+        child : rest -> visitAll (visit current child) rest
+   in visit state original
 
 orderedVisit :: Graph -> (IntSet, [Int]) -> Int -> (IntSet, [Int])
 orderedVisit graph (seen, prefix) original =

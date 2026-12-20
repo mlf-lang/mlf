@@ -1,0 +1,84 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+module Main where
+
+import MLF.Primitive
+
+-- Binding order is deliberately different from demand order. Neither
+-- callback may be entered while constructing the unselected branch.
+ordered :: Int -> Int
+ordered x =
+  let late = if eqInt x 0 then 41 else panic "late-demand"
+      first = if ltInt x 2 then 1 else panic "first-demand"
+      alias = late
+      total = addInt first alias
+   in if ltInt x 3 then total else addInt x 4
+
+-- An operation that can fail is a barrier even with both inputs at WHNF.
+unchosen :: Int -> Int
+unchosen x =
+  let zero = subInt x x
+      delayed = quotInt x zero
+   in if ltInt x 0 then delayed else x
+
+-- The second comparison is only reachable after the first one fails.
+-- Its operands are available on the final else edge alone.
+guarded :: Int -> Int
+guarded n =
+  let x = if eqInt n 102 then panic "left-test" else n
+      y = if ltInt n 103 then panic "right-test" else subInt n 100
+   in if (if eqInt x 100 then True else if ltInt 0 y then False else True)
+        then 100
+        else addInt (subInt x 1) (subInt y 1)
+
+data Record = Record !Int !Int Int
+
+-- Both strict fields may fail. The unused record never demands either,
+-- and the third field stays lazy even when rebuilding from known fields.
+record :: Int -> Int
+record n =
+  let first = if ltInt n 202 then panic "first-field" else n
+      second = if ltInt n 203 then panic "second-field" else 7
+      value = Record first second (panic "lazy-field")
+   in if eqInt n 200
+        then 1
+        else case value of
+          Record x y z ->
+            let rebuilt = Record y x z
+             in case rebuilt of
+                  Record a b _ -> addInt a b
+
+data Pair = Pair Int Int
+
+sequenceFields :: Int -> Int
+sequenceFields n =
+  let x = if ltInt n 302 then panic "first-seq" else n
+      y = if ltInt n 303 then panic "second-seq" else 9
+      both = seq x (seq y (Pair x y))
+      other = seq (panic "unrelated-seq" :: Int) (Pair n n)
+      chosen = if eqInt n 304 then other else both
+   in if eqInt n 300
+        then 1
+        else case chosen of
+          Pair left right -> addInt left right
+
+main :: IO ()
+main =
+  ioBind
+    (getArg 0)
+    ( \text ->
+        let x = readInt text
+         in printInt
+              ( if ltInt x 100
+                  then ordered (unchosen x)
+                  else if ltInt x 200 then guarded x else if ltInt x 300 then record x else sequenceFields x
+              )
+    )

@@ -31,6 +31,7 @@ module Bootstrap.LLVM.Demand
     orderedDemandIn,
     orderedDemandInWithWrappers,
     orderedDemandCore,
+    exportWorkerPrefix,
     analyzeWorkerDemands,
     analyzeWorkerDemandsWithWrappers,
     prodCaseFieldBinders,
@@ -1121,6 +1122,24 @@ analyzeOneWorkerBase ctx staticWhnf constructors families direct ctorFacts wrapp
               rawArgs = L.map classifyParam (A.parameters f)
               cappedArgs = capRegisterBudget (L.length (A.captures f)) rawArgs
            in Just (WorkerBase cappedArgs prefix complete prefixIds)
+
+-- Public boxed wrappers need the same ordered entry prefix as the full
+-- demand plan. Project it before classifying parameters and scanning return
+-- CPR so a unit can publish its contract without a private layout plan.
+exportWorkerPrefix ::
+  IntSet ->
+  Map String (Int, Int) ->
+  Map String (Int, Int) ->
+  IntMap (Int, [Int]) ->
+  CF.ConstructorFieldFacts ->
+  IntMap (String, [Bool]) ->
+  Map XName A.WorkerFunction ->
+  A.WorkerFunction ->
+  [XName]
+exportWorkerPrefix staticWhnf constructors families direct ctorFacts wrappers fs f =
+  case analyzeOneWorkerBase PureValue staticWhnf constructors families direct ctorFacts wrappers fs f of
+    Nothing -> []
+    Just (WorkerBase _ prefix _ _) -> prefix
 
 -- Top-level unified M2 Demand analyzer over all CoreExpr workers (empty wrapperIds convenience entry).
 analyzeWorkerDemands ::

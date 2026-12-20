@@ -1,0 +1,818 @@
+/* Darwin ABI oracle. These symbols are the actual LowIR helper definitions,
+ * with export visibility for this test only. */
+#include "mlf_runtime.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef MlfValue V;
+extern V *force(V *) __asm__("_mlf.force");
+extern V *force_app(V *, V *) __asm__("_mlf.force.application");
+extern V *thunk(MlfCode, MlfEnv *) __asm__("_mlf.thunk.inline");
+extern V *thunk2(MlfCode, V *, V *) __asm__("_mlf.allocate.thunk.fill.2");
+extern V *closure(MlfCode, MlfEnv *) __asm__("_mlf.closure.inline");
+extern V *closure1(MlfCode, V *) __asm__("_mlf.closure.capture.1");
+extern V *application(V *, V *) __asm__("_mlf.application.inline");
+extern V *pair(int64_t, V *, V *) __asm__("_mlf.construct.2");
+extern V *unary(int64_t, V *) __asm__("_mlf.construct.1");
+extern V *wide(int64_t, uint64_t) __asm__("_mlf.construct.wide");
+extern V *rows(const uintptr_t *, size_t, int64_t, int64_t, V *) __asm__("_mlf.construct.rows.2");
+extern V *strides(int64_t, int64_t, int64_t, int64_t, size_t, int64_t,
+                  int64_t, V *) __asm__("_mlf.construct.strides.2");
+extern V *eq_string(V *, V *) __asm__("_mlf.eq.string");
+extern V *cmp_string(V *, V *) __asm__("_mlf.compare.string");
+extern V *chain(MlfEnv *, V *, int64_t, const void *) __asm__("_mlf.closure.chain");
+
+extern V *fixture_text(void), *fixture_pair(void), *fixture_add(void), *fixture_wide(void);
+extern V *fixture_zero(void), *fixture_large(void), *fixture_multi(void);
+extern V *fixture_binary(void), *fixture_compact(void), *fixture_env(void);
+extern V *fixture_env62(void), *fixture_env63(void);
+
+static V *small(int64_t x) {
+    return (V *)(uintptr_t)(2 * x + 1);
+}
+
+static uintptr_t word(void *base, size_t index) {
+    uintptr_t result;
+    memcpy(&result, (char *)base + 8 * index, sizeof result);
+    return result;
+}
+
+V *fixture_identity(MlfEnv *env, V *argument) {
+    (void)env;
+    return argument;
+}
+
+V *fixture_sum(MlfEnv *env, V *a, V *b) {
+    (void)env;
+    return mlf_add_int(a, b);
+}
+
+V *fixture_terminal(MlfEnv *env, V *last) {
+    size_t count = word((void *)word(env, 1), 2);
+    assert(count == 2 || count == 7 || count == 11 || count == 62 || count == 63);
+    assert(last == small(count));
+    for (size_t i = 1; i < count; i++) {
+        assert(word(env, i + 1) == (uintptr_t)small(i));
+    }
+    return last;
+}
+
+static V *finish_chain(MlfEnv *env, V *arg) {
+    for (size_t i = 0; i < 4; i++) {
+        assert(mlf_env_get(env, i) == small((int64_t)i + 1));
+    }
+    return arg;
+}
+
+static int evaluations;
+
+static V *increment(MlfEnv *env, V *arg) {
+    return mlf_add_int((V *)word(env, 1), arg);
+}
+
+static V *compute(MlfEnv *env, V *arg) {
+    assert(!arg);
+    evaluations++;
+    /* Entering the thunk preserves its compact captures in the BUSY header. */
+    assert(word((char *)env - 8,0) == (UINT64_C(2) << 16 | 1));
+    mlf_gc_collect();
+    assert(word((char *)env - 8,0) == (UINT64_C(2) << 16 | 1));
+    return mlf_add_int((V *)word(env, 1), (V *)word(env, 2));
+}
+
+static V *produce(MlfEnv *env, V *arg) {
+    assert(!arg);
+    evaluations++;
+    return pair(17, mlf_env_get(env, 0), small(2));
+}
+
+extern V *fixture_inline(V *, V *), *fixture_standard(V *, V *), *fixture_st(V *, V *);
+extern V *fixture_batch(V *, V *);
+static int lazy_calls;
+
+V *fixture_pick(MlfEnv *env, V *arg) {
+    uint16_t count;
+    memcpy(&count, (char *)env - 6, 2);
+    assert(count == 3 || count == 5 || count == 7);
+    assert((arg != NULL) == (count == 5));
+    return (V *)word(env, count == 5 ? 3 : count);
+}
+
+extern V *thunk7(MlfCode, V *, V *, V *, V *, V *, V *, V *)
+    __asm__("_mlf.allocate.thunk.fill.7");
+extern V *closure7(MlfCode, V *, V *, V *, V *, V *, V *, V *)
+    __asm__("_mlf.closure.capture.7");
+
+static V *last_capture(MlfEnv *env, V *arg) {
+    uint16_t count;
+    memcpy(&count,(char *)env - 6,2);
+    assert(count == 7);
+    V *first = (V *)word(env,1), *last = (V *)word(env,7);
+    assert(mlf_tag(first) == 57);
+    assert(mlf_field(first,0) == last);
+    return arg ? first : last;
+}
+
+static void shared_captures(void) {
+    for (int i = 0; i < 9000; i++) {
+        V *last = small(i), *first = unary(57,last);
+        V *lazy = thunk7(last_capture,first,small(2),small(3),small(4),small(5),small(6),last);
+        V *fun = closure7(last_capture,first,small(2),small(3),small(4),small(5),small(6),last);
+        if (i % 3000 == 0) mlf_gc_collect();
+        assert(force(lazy) == last && mlf_apply1(fun,small(1)) == first);
+    }
+}
+
+static void batches(void) {
+    for (int i = 0; i < 8000; i++) {
+        V *result = fixture_batch(small(i), small(-i));
+        if (i % 1024 == 0) mlf_gc_collect();
+        assert(mlf_tag(result) == 52);
+        V *target = mlf_field(result, 1);
+        assert(force(mlf_field(result, 0)) == target);
+        V *cell = mlf_apply1(target, small(1));
+        assert(mlf_tag(cell) == 51 && mlf_field(cell, 1) == small(-i));
+        assert(mlf_field(mlf_field(cell, 0), 0) == small(i));
+    }
+}
+
+V *fixture_lazy(MlfEnv *env, V *arg) {
+    assert(!arg);
+    lazy_calls++;
+    return mlf_add_int((V *)word(env, 1), (V *)word(env, 2));
+}
+
+V *fixture_addenv(MlfEnv *env, V *arg) {
+    return increment(env, arg);
+}
+
+V *fixture_constant(MlfEnv *env, V *arg) {
+    assert(!env && !arg);
+    lazy_calls++;
+    return small(9);
+}
+
+static void clients(void) {
+    for (int i = 0; i < 8000; i++) {
+        V *value = fixture_inline(small(i), small(11));
+        assert(mlf_tag(value) == 24);
+        V *first = mlf_field(value, 0);
+        assert(mlf_tag(first) == 23 && mlf_field(first, 0) == small(2 * (i + 11)));
+        assert(force(mlf_field(value, 1)) == small(i + 11));
+        assert(lazy_calls == 2 * i + 1);
+        V *triple = fixture_standard(small(0), small(1));
+        assert(mlf_tag(triple) == 32);
+        V *promise = mlf_field(triple, 0);
+        V *identity = mlf_field(triple, 1);
+        V *sum = mlf_field(triple, 2);
+        V *snapshot = fixture_st(promise, small(i));
+        assert(mlf_field(snapshot, 0) == promise && mlf_field(snapshot, 1) == small(i));
+        assert(lazy_calls == 2 * i + 1);
+        assert(mlf_apply1(identity, promise) == small(9));
+        assert(mlf_apply2(sum, promise, small(i)) == small(i + 9));
+        assert(lazy_calls == 2 * i + 2);
+    }
+}
+
+extern V *text_code(V *, V *) __asm__("_mlf.code.string");
+extern V *text_len(V *) __asm__("_mlf.length.string");
+extern V *text_utf(V *) __asm__("_mlf.length.utf8");
+
+static int text_order;
+static V *defer_text(MlfEnv *env, V *arg) {
+    assert(!env && !arg);
+    text_order = text_order * 10 + 1;
+    return mlf_string("a\0b",3);
+}
+static V *defer_index(MlfEnv *env, V *arg) {
+    assert(!env && !arg);
+    text_order = text_order * 10 + 2;
+    return small(1);
+}
+
+static void text_indices(void) {
+    V *empty = mlf_string("",0);
+    assert(text_len(empty) == small(0) && text_utf(empty) == small(0));
+    V *a = mlf_string("a\0b",3);
+    assert(text_code(a,small(0)) == small('a'));
+    assert(word(a,2) == (uintptr_t)&mlf_ascii_string_indices);
+    assert(text_code(a,small(1)) == small(0) && text_code(a,small(2)) == small('b'));
+    assert(text_len(a) == small(3) && text_utf(a) == small(3));
+    V *text = thunk(defer_text,NULL), *index = thunk(defer_index,NULL);
+    assert(text_code(text,index) == small(0) && text_order == 12);
+    assert(text_code(text,index) == small(0) && text_order == 12);
+    V *dense = fixture_text();
+    assert(text_utf(dense) == small(5) && text_len(dense) == small(2));
+    assert(text_code(dense,small(0)) == small(0x3bb));
+    assert(text_code(dense,small(1)) == small(0x96ea));
+    const char sparse_bytes[] = "a雪bcdefghijklmnopqrstuvwxyz";
+    V *sparse = mlf_string(sparse_bytes,sizeof sparse_bytes - 1);
+    assert(text_len(sparse) == small(27) && text_utf(sparse) == small(29));
+    assert(text_code(sparse,small(26)) == small('z'));
+    assert(text_code(sparse,small(1)) == small(0x96ea));
+    assert(text_code(sparse,small(0)) == small('a'));
+}
+
+static int text_calls;
+
+static V *suspended_text(MlfEnv *env, V *arg) {
+    assert(!env && !arg);
+    text_calls++;
+    return fixture_text();
+}
+
+static void compare_bytes(void) {
+    static const struct { const char *data; size_t length; } strings[] = {
+        {"",0}, {"a",1}, {"b",1}, {"abc",3}, {"abc",3}, {"aB",2},
+        {"λ",2}, {"雪",3}, {"λ雪",5}, {"a\0b",3}, {"a\0c",3},
+        {"x0123456789abcdefghijk",22}, {"x0123456789abcdefghijl",22}
+    };
+    const size_t count = sizeof strings / sizeof strings[0];
+    for (size_t i = 0; i < count; ++i) {
+        size_t n = strings[i].length;
+        V *a = mlf_string(strings[i].data, n);
+        assert(mlf_truth(eq_string(a,a)) && cmp_string(a,a) == small(0));
+        for (size_t j = 0; j < count; ++j) {
+            size_t m = strings[j].length;
+            V *b = mlf_string(strings[j].data, m);
+            int cmp = memcmp(strings[i].data, strings[j].data, n < m ? n : m);
+            int order = cmp ? (cmp > 0) - (cmp < 0) : (n > m) - (n < m);
+            assert(mlf_truth(eq_string(a,b)) == (order == 0));
+            assert(cmp_string(a,b) == small(order));
+        }
+    }
+    V *promise = thunk(suspended_text, NULL);
+    assert(mlf_truth(eq_string(promise,promise)) && text_calls == 1);
+    V *rhs = thunk(suspended_text, NULL);
+    assert(cmp_string(promise,rhs) == small(0) && text_calls == 2);
+}
+
+extern V *st_return(V *) __asm__("_mlf.st.return");
+extern V *st_new(V *,V *) __asm__("_mlf.st.new");
+extern V *st_read(V *,V *) __asm__("_mlf.st.read");
+extern V *st_write(V *,V *,V *) __asm__("_mlf.st.write");
+extern V *st_length(V *) __asm__("_mlf.st.length");
+extern V *st_freeze(V *) __asm__("_mlf.st.freeze");
+
+static V *pass_action(MlfEnv *env, V *arg) {
+    assert(!env);
+    return st_return(arg);
+}
+
+static void lazy_actions(void) {
+    int before = text_calls;
+    V *value = thunk(suspended_text,NULL);
+    V *action = st_return(value);
+    V *step = closure(pass_action,NULL);
+    /* Real stBind must still recognize and iteratively unwind its own code. */
+    for (int i = 0; i < 5000; ++i) action = mlf_prim2(67,action,step);
+    assert(mlf_execute_st_lazy(action) == value && text_calls == before);
+    V *a = mlf_execute_st_lazy(st_new(small(4),value));
+    assert(mlf_execute_st_lazy(st_length(a)) == small(4));
+    V *read = st_read(a,small(1));
+    V *write = st_write(a,small(1),small(37));
+    V *pending = st_freeze(a);
+    mlf_gc_collect();
+    assert(mlf_execute_st_lazy(read) == value && text_calls == before);
+    assert(mlf_tag(mlf_execute_st_lazy(write)) == 1);
+    assert(mlf_execute_st_lazy(read) == small(37));
+    V *snapshot = mlf_execute_st_lazy(pending);
+    (void)mlf_execute_st_lazy(st_write(a,small(1),small(41)));
+    mlf_gc_collect();
+    assert(mlf_apply1(snapshot,small(1)) == small(37));
+    assert(mlf_execute_st_lazy(read) == small(41));
+    assert(text_calls == before);
+}
+
+static void constants(void) {
+    V *literal = fixture_text();
+    V *dynamic = mlf_string("λ雪", 5);
+    assert(mlf_string_length(literal) == small(2));
+    assert(mlf_string_utf8_length(literal) == small(5));
+    assert(mlf_string_code_at(literal, small(1)) == small(0x96ea));
+    assert(mlf_truth(eq_string(literal, dynamic)));
+    assert(cmp_string(literal, dynamic) == small(0));
+    assert(mlf_tag(fixture_pair()) == 29 && mlf_field(fixture_pair(), 0) == literal);
+    assert(mlf_field(fixture_pair(), 1) == small(18));
+    assert(mlf_tag(fixture_wide()) == 111 && mlf_field(fixture_wide(), 255) == small(13));
+    assert(word(fixture_zero(), 0) == UINT64_C(0x8000000000000000));
+    assert(mlf_truth(mlf_eq_int(fixture_large(), mlf_integer("9223372036854775807"))));
+    assert(mlf_apply2(fixture_add(), small(-42), small(6)) == small(-36));
+    assert(mlf_apply2(fixture_multi(), small(17), small(4)) == small(21));
+    assert(force_app(fixture_multi(), small(17)) == small(17));
+}
+
+static int entries;
+static V *next_thunk(MlfEnv *env, V *arg) {
+    assert(!arg);
+    if (++entries == 50000) mlf_gc_collect();
+    return (V *)word(env,1);
+}
+
+static void deep_spine(void) {
+    V *root = small(42), *middle = NULL;
+    for (int i = 0; i < 100000; ++i) {
+        root = thunk2(next_thunk,root,small(i));
+        if (i == 49999) middle = root;
+    }
+    assert(force(root) == small(42) && entries == 100000);
+    assert(force(middle) == small(42) && entries == 100000);
+    assert(word(root,0) == 2 && !word(root,2));
+    mlf_gc_collect();
+    assert(mlf_force(root) == small(42) && entries == 100000);
+}
+
+/* Allocate an old compact cell larger than every tested nursery block.
+ * Clear the fresh-object queue before its callback returns a young pair. */
+static V *young_pair(MlfEnv *env, V *arg) {
+    assert(!arg);
+    assert(word((char *)env - 8,0) == (UINT64_C(1024) << 16 | 1));
+    return pair(93,(V *)word(env,1),(V *)word(env,1024));
+}
+
+static V *defer_immediate(MlfEnv *env, V *arg) {
+    assert(!arg);
+    return thunk2(next_thunk,(V *)word(env,1),small(0));
+}
+
+__attribute__((noinline)) static void publish_pair(V *root) {
+    V *result = force(root);
+    assert(mlf_tag(result) == 93 && (uintptr_t)result == word(root,1));
+    assert(mlf_peek(root) == result);
+}
+
+static void old_update(void) {
+    V *root = mlf_thunk_new(young_pair,1024);
+    for (int i = 0; i < 1024; i++) {
+        V *entry = small(i);
+        memcpy((char *)root + 16 + 8*i,&entry,8);
+    }
+    mlf_gc_collect();
+    publish_pair(root);
+    mlf_gc_collect();
+    V *value = force(root);
+    assert(mlf_field(value,0) == small(0) && mlf_field(value,1) == small(1023));
+
+    /* Force a deferred callback result that looks in range but is tagged
+     * as an immediate. It must never be interpreted as a nursery pointer. */
+    V *immediate = (V *)(mlf_nursery_base | (uintptr_t)1);
+    V *outer = mlf_thunk_new(defer_immediate,1024);
+    for (int i = 0; i < 1024; i++)
+        memcpy((char *)outer + 16 + 8*i,&immediate,8);
+    mlf_gc_collect();
+    assert(force(outer) == immediate);
+    mlf_gc_collect();
+    assert(mlf_peek(outer) == immediate && force(outer) == immediate);
+}
+
+static void lazy(void) {
+    V *promise = thunk2(compute, small(20), small(22));
+    V *value = pair(15, promise, small(-1));
+    assert(mlf_field(force(value), 0) == promise && evaluations == 0);
+    assert(force(promise) == small(42) && evaluations == 1);
+    assert(force(promise) == small(42) && evaluations == 1);
+    assert(mlf_force(promise) == small(42) && evaluations == 1);
+    V *func = closure1(increment, small(3));
+    assert(force_app(func, promise) == small(45));
+    assert(force(application(func, small(5))) == small(8));
+    V *alias = mlf_hole();
+    mlf_fill(alias, application(func, small(9)));
+    assert(force(alias) == small(12));
+    assert(force(alias) == small(12) && mlf_peek(alias) == small(12));
+    assert(force_app(closure(fixture_identity, NULL), promise) == small(42));
+    V *plus = force_app(fixture_add(), small(18));
+    assert(force_app(plus, small(7)) == small(25));
+    MlfEnv *env = mlf_env_new(1);
+    mlf_env_set(env, 0, small(13));
+    V *deferred = thunk(produce, env);
+    mlf_gc_collect();
+    assert(mlf_tag(force(deferred)) == 17);
+    mlf_gc_collect();
+    assert(mlf_field(force(deferred), 0) == small(13));
+    assert(evaluations == 2);
+}
+
+static void curried(V *entry, int64_t count) {
+    V *result = entry;
+    for (int64_t i = 1; i <= count; i++) {
+        result = mlf_apply1(result, small(i));
+        if (count >= 62 && (i == 31 || i >= 60)) mlf_gc_collect();
+    }
+    assert(result == small(count));
+}
+
+/* Retain a shared prefix across collections. No argument may be
+ * evaluated while the chain is built or when the terminal is closed. */
+static int demands;
+static V *chain_thunk(MlfEnv *env, V *arg) {
+    assert(!arg);
+    demands++;
+    return (V *)env;
+}
+
+static V *finish_wide_chain(MlfEnv *env, V *arg) {
+    mlf_gc_collect();
+    for (int i = 0; i < 259; ++i) {
+        V *expected = i < 129 ? small(i) : small(i + (int64_t)(uintptr_t)arg);
+        assert(mlf_force(mlf_env_get(env, i)) == expected);
+    }
+    return arg;
+}
+
+static void shared_chain(void) {
+    static const struct { MlfCode terminal; uint64_t count; } layout = {finish_wide_chain, 259};
+    V *prefix = chain(NULL, mlf_thunk(chain_thunk, (MlfEnv *)small(0)), 0, &layout);
+    for (int i = 1; i < 129; ++i) {
+        prefix = mlf_apply1(prefix, mlf_thunk(chain_thunk, (MlfEnv *)small(i)));
+    }
+    mlf_gc_collect();
+    for (int j = 0; j < 2; ++j) {
+        V *suffix = prefix, *last = small(j);
+        int before = demands;
+        for (int i = 129; i < 259; ++i) {
+            V *item = small(i + (int64_t)(uintptr_t)last);
+            suffix = mlf_apply1(suffix, mlf_thunk(chain_thunk, (MlfEnv *)item));
+            if (i % 61 == 0) mlf_gc_collect();
+        }
+        assert(demands == before);
+        assert(mlf_apply1(suffix, last) == last);
+        assert(demands == 129 + 130 * (j + 1));
+    }
+}
+
+static void chains(void) {
+    static const struct { MlfCode terminal; uint64_t count; } layout = {finish_chain, 4};
+    V *begin = chain(NULL, small(1), 0, &layout);
+    assert(mlf_apply4(begin, small(2), small(3), small(4), small(5)) == small(5));
+    V *direct = chain((MlfEnv *)small(1), small(2), -1, &layout);
+    assert(mlf_apply3(direct, small(3), small(4), small(5)) == small(5));
+}
+
+extern int64_t shared_tag(V *) __asm__("_mlf.tag");
+extern V *shared_field(V *,uint64_t) __asm__("_mlf.field");
+extern int64_t fixture_tag(V *);
+extern V *fixture_read(V *), *fixture_last(V *), *fixture_slot(V *), *fixture_case(V *);
+
+static V *lazy_pair(MlfEnv *env, V *arg) {
+    assert(!env && !arg);
+    return pair(77,small(9),small(11));
+}
+
+static void projections(void) {
+    assert(shared_tag(mlf_constructor(INT64_C(1) << 59,0)) == (INT64_C(1) << 59));
+    assert(shared_tag(fixture_wide()) == 111);
+    assert(shared_field(fixture_wide(),255) == small(13));
+    assert(shared_tag(thunk(lazy_pair,NULL)) == 77);
+    assert(shared_field(thunk(lazy_pair,NULL),0) == small(9));
+    V *nullable = pair(31,NULL,small(2));
+    assert(shared_tag(nullable) == 31);
+    assert(!shared_field(nullable,0) && shared_field(nullable,1) == small(2));
+    assert(fixture_tag(mlf_constructor(19,0)) == 19);
+    assert(fixture_case(mlf_constructor(19,0)) == small(11));
+    assert(fixture_case(mlf_constructor(20,0)) == small(6));
+    assert(fixture_tag(mlf_constructor(INT64_C(1) << 59,0)) == (INT64_C(1) << 59));
+    assert(fixture_tag(unary((INT64_C(1) << 47)-1,small(2))) == (INT64_C(1) << 47)-1);
+    assert(fixture_tag(fixture_wide()) == 111);
+    assert(fixture_last(fixture_wide()) == small(13));
+    assert(fixture_slot(fixture_wide()) == small(13));
+    assert(fixture_tag(thunk(lazy_pair, NULL)) == 77);
+    V *swapped = fixture_read(thunk(lazy_pair, NULL));
+    assert(mlf_field(swapped,0) == small(11) && mlf_field(swapped,1) == small(9));
+    V *large = wide(41, 255);
+    for (int i = 0; i < 255; i++) {
+        V *v = small(42 + i);
+        memcpy((char *)large + 8*i, &v, 8);
+    }
+    assert(shared_field(large,254) == small(296));
+    assert(fixture_case(large) == small(44));
+    assert(fixture_slot(large) == small(44));
+    V *flipped = fixture_read(large);
+    assert(mlf_field(flipped,0) == small(43) && mlf_field(flipped,1) == small(42));
+}
+
+extern V *fixture_environment(V *, V *), *fixture_old_environment(V *, V *);
+extern V *fixture_recursive_environment(V *, V *), *fixture_tail_environment(V *, V *);
+
+V *fixture_lookup(MlfEnv *env, V *index) {
+    return mlf_env_get(env, ((uintptr_t)index) >> 1);
+}
+
+__attribute__((noinline)) static V *large_environment(void) {
+    /* The first young value should survive solely through the old
+     * environment. Its final slot is deliberately an immediate. */
+    return fixture_old_environment(unary(79, small(117)), small(1));
+}
+
+static void environments(void) {
+    int before = text_calls;
+    V *a = fixture_environment(thunk(suspended_text, NULL), small(51));
+    assert(mlf_apply1(a, small(7)) == small(51));
+    assert(text_calls == before);
+    assert(mlf_apply1(a, small(10)) == fixture_text());
+    assert(text_calls == before + 1);
+    V *b = fixture_recursive_environment(small(6), small(7));
+    for (int i = 0; i < 12; i++) {
+        assert(mlf_apply1(b, small(i)) == small(6 + (i & 1)));
+    }
+    V *tail = fixture_tail_environment(small(3), small(55));
+    assert(mlf_apply1(tail, small(10)) == small(55));
+    V *c = large_environment();
+    for (int i = 0; i < 150000; i++) {
+        (void)pair(93, small(i), small(-i));
+    }
+    mlf_gc_collect();
+    V *first = mlf_apply1(c, small(0));
+    assert(mlf_tag(first) == 79 && mlf_field(first, 0) == small(117));
+    for (int i = 1; i < 404; i++) {
+        assert(mlf_apply1(c, small(i)) == small(i));
+    }
+}
+
+typedef V *(*Binary)(V *, V *);
+extern V *fixture_branch_10(V *, V *), *fixture_branch_11(V *, V *), *fixture_branch_128(V *, V *);
+#define BINARY(n) \
+    extern V *fixture_int_##n(V *, V *), *fixture_shared_##n(V *, V *), *fixture_lit_##n(V *, V *), *fixture_fold_##n(V *, V *);
+BINARY(8) BINARY(9) BINARY(10) BINARY(11) BINARY(14)
+BINARY(45) BINARY(108) BINARY(109) BINARY(128)
+BINARY(15) BINARY(16) BINARY(110) BINARY(111) BINARY(112)
+#undef BINARY
+
+#define OP(n) {n, fixture_int_##n, fixture_shared_##n, fixture_lit_##n, fixture_fold_##n}
+static const struct { int code; Binary both, shared, literal, folded; } integer_ops[] = {
+    OP(8), OP(9), OP(10), OP(11), OP(14), OP(45), OP(108), OP(109), OP(128),
+    OP(15), OP(16), OP(110), OP(111), OP(112)
+};
+#undef OP
+
+static void check_result(int op, V *value, int64_t x, int64_t y) {
+    uint64_t a = (uint64_t)x, b = (uint64_t)y, bits;
+    switch (op) {
+    case 8: bits = a + b; break;
+    case 9: bits = a - b; break;
+    case 14: bits = a * b; break;
+    case 15: bits = (uint64_t)(x / y); break;
+    case 16: bits = x == INT64_MIN && y == -1 ? 0 : (uint64_t)(x % y); break;
+    case 110: bits = b >= 64 ? 0 : a << b; break;
+    case 111: bits = b >= 64 ? (x < 0 ? UINT64_MAX : 0) : (uint64_t)(x >> b); break;
+    case 112: bits = b >= 64 ? 0 : a >> b; break;
+    case 45: bits = a & b; break;
+    case 108: bits = a | b; break;
+    case 109: bits = a ^ b; break;
+    case 10: assert(mlf_truth(value) == (x == y)); return;
+    case 11: assert(mlf_truth(value) == (x < y)); return;
+    case 128: assert(mlf_truth(value) == (a < b)); return;
+    default: assert(0); return;
+    }
+    int64_t expected;
+    memcpy(&expected, &bits, sizeof expected);
+    if (expected >= -(INT64_C(1) << 62) && expected < (INT64_C(1) << 62)) {
+        assert((uintptr_t)value == (bits * 2 + 1));
+    } else {
+        assert(((uintptr_t)value & 15) == 8 && word(value,0) == bits);
+        assert(mlf_truth(mlf_eq_int(value, mlf_box_int64(expected))));
+    }
+}
+
+static int force_order;
+static V *left_int(MlfEnv *env, V *arg) {
+    assert(!env && !arg);
+    force_order = 10 * force_order + 1;
+    return small(9);
+}
+static V *right_int(MlfEnv *env, V *arg) {
+    assert(!env && !arg);
+    force_order = 10 * force_order + 2;
+    return small(-7);
+}
+
+static V *right_count(MlfEnv *env, V *arg) {
+    assert(!env && !arg);
+    force_order = 10 * force_order + 2;
+    return small(7);
+}
+
+static void integers(void) {
+    const int64_t bound = INT64_C(1) << 62;
+    const int64_t values[] = {
+        INT64_MIN, -bound-1, -bound, -bound+1, -3037000500, -2, -1, 0,
+        1, 2, 31, 32, 61, 62, 63, 64, 65, 3037000500, bound-2, bound-1, bound, INT64_MAX
+    };
+    const size_t count = sizeof values / sizeof values[0];
+    for (size_t k = 0; k < sizeof integer_ops / sizeof integer_ops[0]; k++) {
+        int op = integer_ops[k].code;
+        int shift = op >= 110 && op <= 112;
+        int rhs = shift ? 1 : -1;
+        check_result(op, integer_ops[k].folded(small(1),small(2)), bound-1, rhs);
+        for (size_t i = 0; i < count; i++) {
+            int64_t x = values[i];
+            V *a = mlf_box_int64(x);
+            if (op != 15 || x != INT64_MIN)
+                check_result(op, integer_ops[k].literal(a,small(1)), x, rhs);
+            for (size_t j = 0; j < count; j++) {
+                int64_t y = values[j];
+                if ((op == 15 || op == 16) && !y) continue;
+                if (op == 15 && x == INT64_MIN && y == -1) continue;
+                if (shift && y < 0) continue;
+                V *b = mlf_box_int64(y);
+                check_result(op, integer_ops[k].both(a,b), x, y);
+                check_result(op, integer_ops[k].shared(a,b), x, y);
+                if (op == 10) assert(fixture_branch_10(a,b) == small(x == y ? 11 : 9));
+                if (op == 11) assert(fixture_branch_11(a,b) == small(x < y ? 11 : 9));
+                if (op == 128) assert(fixture_branch_128(a,b) == small((uint64_t)x < (uint64_t)y ? 11 : 9));
+            }
+        }
+        for (int shared = 0; shared < 2; shared++) {
+            force_order = 0;
+            V *left = thunk(left_int,NULL), *right = thunk(shift ? right_count : right_int,NULL);
+            Binary call = shared ? integer_ops[k].shared : integer_ops[k].both;
+            check_result(op, call(left,right), 9, shift ? 7 : -7);
+            assert(force_order == 12);
+        }
+    }
+}
+
+/* Re-enter a compact BUSY cell through the selected force path.
+ * The capture count is live until the callback finishes. */
+static V *busy_again(MlfEnv *env, V *arg) {
+    assert(env && !arg);
+    V *owner = (V *)((char *)env - 8);
+    assert(word(owner,0) == (UINT64_C(2) << 16 | 1));
+    return (V *)word(env,1) == small(1) ? force(owner) : mlf_force(owner);
+}
+
+/* Run one invalid operation per subprocess, comparing stderr and
+ * termination with the same C ABI call. */
+static void invalid(const char *name, int direct) {
+    if (!strcmp(name,"st-null-first")) {
+        if (direct) st_return(NULL); else mlf_prim1(66,NULL);
+    } else if (!strcmp(name,"st-null-second")) {
+        if (direct) st_new(small(1),NULL); else mlf_prim2(69,small(1),NULL);
+    } else if (!strcmp(name,"st-null-third")) {
+        if (direct) st_write(small(1),small(1),NULL); else mlf_prim3(71,small(1),small(1),NULL);
+    } else if (!strcmp(name,"st-index")) {
+        V *array = mlf_st_new_array(small(1),small(0));
+        V *action = direct ? st_read(array,small(1)) : mlf_prim2(70,array,small(1));
+        mlf_execute_st_lazy(action);
+    } else if (!strcmp(name,"force-null")) {
+        if (direct) force(NULL); else mlf_force(NULL);
+    } else if (!strcmp(name,"force-hole")) {
+        V *hole = mlf_hole();
+        if (direct) force(hole); else mlf_force(hole);
+    } else if (!strcmp(name,"force-busy")) {
+        V *value = thunk2(busy_again,small(direct),small(0));
+        if (direct) force(value); else mlf_force(value);
+    } else if (!strcmp(name,"cyclic-update")) {
+        V *hole = mlf_hole();
+        V *value = thunk2(next_thunk,hole,small(0));
+        mlf_fill(hole,value);
+        if (direct) force(value); else mlf_force(value);
+    } else if (!strcmp(name,"shared-div-zero")) {
+        if (direct) fixture_shared_15(small(1),small(0)); else mlf_prim2(15,small(1),small(0));
+    } else if (!strcmp(name,"shared-shift-negative")) {
+        if (direct) fixture_shared_112(small(2),small(-1)); else mlf_prim2(112,small(2),small(-1));
+    } else if (!strcmp(name,"null-thunk-code")) {
+        if (direct) thunk2(NULL,small(1),small(2)); else mlf_thunk_new(NULL,2);
+    } else if (!strcmp(name,"null-closure-code")) {
+        if (direct) closure1(NULL,small(1)); else mlf_closure_new(NULL,1);
+    } else if (!strcmp(name,"shared-partial")) {
+        V *value = mlf_constructor(11,3);
+        if (direct) shared_tag(value); else mlf_tag(value);
+    } else if (!strcmp(name,"shared-uninitialized")) {
+        V *value = wide(23,3);
+        if (direct) shared_field(value,2); else mlf_field(value,2);
+    } else if (!strcmp(name,"shared-index")) {
+        V *value = pair(23,small(2),small(3));
+        if (direct) shared_field(value,UINT64_MAX); else mlf_field(value,UINT64_MAX);
+    } else if (!strcmp(name,"branch-type")) {
+        V *a = mlf_boolean(0);
+        if (direct) fixture_branch_11(a,a); else mlf_lt_int(a,a);
+    } else if (!strncmp(name,"text-",5)) {
+        V *s = mlf_string("abc",3);
+        assert(mlf_string_length(s) == small(3));
+        V *i = small(0);
+        if (!strcmp(name,"text-negative")) i = small(-1);
+        else if (!strcmp(name,"text-upper")) i = small(3);
+        else if (!strcmp(name,"text-big")) i = mlf_box_int64(INT64_MAX);
+        else if (!strcmp(name,"text-index-type")) i = mlf_boolean(1);
+        else if (!strcmp(name,"text-type")) s = fixture_large();
+        else if (!strcmp(name,"text-empty")) s = mlf_string("",0);
+        else if (!strcmp(name,"text-invalid")) s = mlf_string("\xff",1);
+        else assert(0);
+        if (direct) text_code(s,i); else mlf_string_code_at(s,i);
+    } else if (!strcmp(name,"bad-utf8")) {
+        V *s = mlf_string("\xc0\x80",2);
+        if (direct) text_utf(s); else mlf_string_utf8_length(s);
+    } else if (!strcmp(name,"bad-unicode")) {
+        V *s = mlf_string("\x80",1);
+        if (direct) text_len(s); else mlf_string_length(s);
+    } else if (!strcmp(name, "quot-zero")) {
+        if (direct) fixture_int_15(small(1),small(0)); else mlf_prim2(15,small(1),small(0));
+    } else if (!strcmp(name, "rem-zero")) {
+        if (direct) fixture_int_16(small(1),small(0)); else mlf_prim2(16,small(1),small(0));
+    } else if (!strcmp(name, "quot-overflow")) {
+        V *a = mlf_box_int64(INT64_MIN);
+        if (direct) fixture_lit_15(a,a); else mlf_prim2(15,a,small(-1));
+    } else if (!strcmp(name, "negative-shift")) {
+        if (direct) fixture_int_110(small(1),small(-1)); else mlf_prim2(110,small(1),small(-1));
+    } else if (!strcmp(name, "int-type")) {
+        V *a = mlf_boolean(1);
+        if (direct) fixture_int_10(a,a); else mlf_eq_int(a,a);
+    } else if (!strcmp(name, "null-tail")) {
+        if (direct) fixture_tail_environment(small(3), NULL);
+        else mlf_env_set(mlf_env_new(11), 10, NULL);
+    } else if (!strcmp(name, "null-first") || !strcmp(name, "null-second")) {
+        V *a = !strcmp(name, "null-first") ? NULL : small(5);
+        V *b = !strcmp(name, "null-second") ? NULL : small(6);
+        if (direct) fixture_environment(a,b);
+        else {
+            MlfEnv *env = mlf_env_new(12);
+            mlf_env_set(env,0,a);
+            mlf_env_set(env,1,b);
+        }
+    } else if (!strcmp(name, "partial")) {
+        V *value = mlf_constructor(11,3);
+        if (direct) fixture_tag(value); else mlf_tag(value);
+    } else if (!strcmp(name, "uninitialized")) {
+        V *value = wide(23,3);
+        if (direct) fixture_slot(value); else mlf_field(value,2);
+    } else if (!strcmp(name, "wrong-type")) {
+        if (direct) fixture_tag(small(8)); else mlf_tag(small(8));
+    } else {
+        V *value = pair(91,small(1),small(2));
+        if (direct) fixture_slot(value); else mlf_field(value,2);
+    }
+}
+
+static void constructors(void) {
+    V *empty = mlf_constructor(1, 0);
+    assert(mlf_field(unary(33, small(3)), 0) == small(3));
+    V *large = wide(71, 255);
+    for (int i = 0; i < 255; ++i) {
+        V *v = small(i);
+        memcpy((char *)large + i * 8, &v, 8);
+    }
+    assert(mlf_field(large, 254) == small(254));
+    const uintptr_t table[] = {3, 17, 7, 15, 11, 13};
+    V *a = rows(table, 3, 91, 93, empty);
+    V *b = strides(3, 17, 4, -2, 3, 91, 93, empty);
+    for (int i = 2; i >= 0; i--) {
+        assert(mlf_tag(a) == 93 && mlf_tag(b) == 93);
+        V *first = mlf_field(a, 0), *second = mlf_field(b, 0);
+        assert(mlf_tag(first) == 91 && mlf_tag(second) == 91);
+        for (int j = 0; j < 2; j++) {
+            assert(mlf_field(first, j) == (V *)table[2*i+j]);
+            assert(mlf_field(second, j) == (V *)table[2*i+j]);
+        }
+        a = mlf_field(a, 1);
+        b = mlf_field(b, 1);
+    }
+    assert(a == empty && b == empty);
+    assert(rows(NULL, 0, 91, 93, empty) == empty);
+    /* Repeat with enough live cells to cross nursery block and GC boundaries. */
+    const int n = 40000;
+    V *list = strides(1, 3, 2, 2, n, 91, 93, empty);
+    for (int i = n - 1; i >= 0; i--) {
+        V *row = mlf_field(list, 0);
+        assert(mlf_field(row, 0) == small(i));
+        assert(mlf_field(row, 1) == small(i+1));
+        list = mlf_field(list, 1);
+    }
+    assert(list == empty);
+}
+
+int main(int argc, char **argv) {
+    mlf_require_runtime_v10_abi();
+    mlf_set_args(argc, argv);
+    if (argc == 2 && !strcmp(argv[1],"spine")) {
+        deep_spine();
+        return 0;
+    }
+    if (argc == 3) {
+        invalid(argv[1], !strcmp(argv[2],"direct"));
+        return 0;
+    }
+    integers();
+    projections();
+    text_indices();
+    constants();
+    compare_bytes();
+    lazy_actions();
+    environments();
+    lazy();
+    old_update();
+    curried(fixture_binary(), 2);
+    curried(fixture_compact(), 7);
+    curried(fixture_env(), 11);
+    /* Exactly 512 bytes at 62 slots, then the checked C fallback. */
+    curried(fixture_env62(), 62);
+    curried(fixture_env63(), 63);
+    chains();
+    shared_chain();
+    clients();
+    shared_captures();
+    batches();
+    constructors();
+    puts("native runtime helpers passed");
+    return 0;
+}

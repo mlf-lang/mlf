@@ -83,7 +83,7 @@ resolvedPlan graph snapshot config sourceCache =
           ( S.filter
               ( \row ->
                   S.not (eqString (S.fst row) "compiler" && J.equal (S.snd row) (J.str ""))
-                    && S.elem eqString (S.fst row) (S.append strategyKeys (O.words "cache-dir compiler clang pkg-config runtime runtime-libs timeout pgo-generate pgo-target pgo-use offline locked"))
+                    && S.elem eqString (S.fst row) (S.append strategyKeys (O.words "cache-dir compiler clang ncg backend backend-crates pkg-config runtime runtime-libs timeout pgo-generate pgo-target pgo-use offline locked"))
               )
               (J.items config)
           )
@@ -130,7 +130,8 @@ runPlanJob b selected = do
       -- Workers execute from their private directory. Preserve the paths
       -- the parent resolved even when the user selected relative tools.
       path key = J.getText "path" "" (J.get key (B.tools b))
-      settings =
+      settings = if J.has "ncg" (B.tools b) then J.set "ncg" (J.str (path "ncg")) baseSettings else baseSettings
+      baseSettings =
         J.set
           "compiler"
           (J.str (path "compiler"))
@@ -692,7 +693,7 @@ mergeReportWith :: Bool -> B.Builder -> String -> J.Json -> IO ()
 mergeReportWith emitModes b identity report =
   S.mapM_
     ( \(key, value) ->
-        if S.elem eqString key (O.words "commands builds crates releases codegen native_inputs runtime_header_bindings dependency_modes")
+        if S.elem eqString key (O.words "commands builds crates releases codegen object_producers native_inputs runtime_header_bindings dependency_modes")
           then
             S.mapM_
               ( \row -> do
@@ -1176,6 +1177,19 @@ execute b buildExecutables libraryOnly requests =
                   if libraryOnly
                     then libraryJobs (B.graph b) (M.rootPackage (B.graph b)) J.empty
                     else planned
+            let overrideRows = J.items (J.getObject "backend-crates" config)
+            if S.null overrideRows
+              then ioReturn ()
+              else do
+                O.require (S.not singleLayout && S.not (eqString (J.getText "link-mode" "" config) "ir")) "backend overrides require multi-crate native linking"
+                let identity selected = case J.getText "kind" "" selected of
+                      "library" -> M.crateIdentity (jobPackage (B.graph b) selected) "library"
+                      "target" -> M.crateIdentity (M.rootPackage (B.graph b)) ("target-" ++ J.getText "name" "" selected)
+                      _ -> ""
+                    available = S.map identity jobs
+                S.mapM_
+                  (\(owner, _) -> O.require (S.elem eqString owner available) ("backend override does not name a selected crate: " ++ owner))
+                  overrideRows
             nonce <-
               B.raw (B.directory b) [J.getText "path" "" helper, "--new-invocation-id"]
             O.require

@@ -49,6 +49,18 @@ def compatibility(plan):
             'builtin':builtin,'host_platform':plan['host'].get('platform'),'host_machine':plan['host'].get('machine')}
 
 
+def retained_legs(folder, case_id, lane):
+    # Each directory begins with a sequence number. A suffix match would
+    # conflate e.g. strict_recursive_lookup_workers with recursive_lookup_workers.
+    identity = case_id + '-' + lane
+    matches = []
+    for path in (folder / 'legs').iterdir():
+        index, _, remainder = path.name.partition('-')
+        if remainder == identity and index.isdecimal() and path.is_dir():
+            matches.append((int(index), path))
+    return [path for _, path in sorted(matches)]
+
+
 def analyze(folder):
     folder=Path(folder);plan=load(folder/'plan.json');receipt=load(folder/'receipt.json')
     require(plan.get('benchmark',{}).get('schema') in (2,3),
@@ -119,7 +131,7 @@ def analyze(folder):
                     for metric in ['wall_seconds','user_seconds','system_seconds']:
                         require(all(math.isfinite(s[metric]) and s[metric]>=0 for s in ss),'valid stage timings')
                         row[prefix+stage+'_'+metric+'_median']=S.median(s[metric] for s in ss)
-                directories=sorted(p for p in (folder/'legs').iterdir() if p.name.endswith(case['id']+'-'+lane))
+                directories=retained_legs(folder, case['id'], lane)
                 require(len(directories)==repeats,'all retained leg directories')
                 if row['endpoint'] == worker.CACHED_ENDPOINT:
                     producer = plan['toolchain']['producer'] if lane == 'mlf' else plan['compiler_reference']

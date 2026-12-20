@@ -23,6 +23,12 @@ elif sys.argv[1] == '--help':
 elif sys.argv[1] == '--show-crate':
     print(Path(sys.argv[2]).read_text())
 else:
+    direct = sys.argv[3] == 'object'
+    if direct:
+        import struct
+        assert sys.argv[4] == '--object' and Path(sys.argv[5]).name == 'program.o'
+        Path(sys.argv[5]).write_bytes(struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 1, 1, 8, 0, 0) + bytes(8))
+        sys.argv[3:6] = ['llvm']
     assert sys.argv[1:5] == ['build', '--emit', 'llvm', '--steps']
     assert Path(sys.argv[5]).read_text().startswith('16:MLF-CRATE-PLAN-1')
     assert Path(sys.argv[6]).is_file() and sys.argv[7] == '-o'
@@ -41,7 +47,8 @@ else:
         'reused_groups': 0, 'inferred_groups': 1,
         'groups': [{'id': 'g', 'members': ['entry'], 'cached': False}],
     }))
-    print('LLVM')
+    if not direct:
+        print('LLVM')
 '''
 
 CLANG = '''
@@ -53,7 +60,8 @@ if '-c' in sys.argv:
     assert Path('program.ll').read_text() == 'LLVM\\n'
     out.write_text('object')
 else:
-    assert Path(sys.argv[2]).read_text() == 'object' and Path(sys.argv[3]).name == 'runtime.o'
+    assert Path(sys.argv[2]).read_bytes()[:4] in (b'obje', bytes.fromhex('cffaedfe'))
+    assert Path(sys.argv[3]).name == 'runtime.o'
     shutil.copy(Path(__file__).with_name('seed'), out)
 '''
 
@@ -118,6 +126,42 @@ class DirectPlan(unittest.TestCase):
             self.assertEqual(run['wall_seconds'], round(sum(s['wall_seconds'] for s in stages), 6))
             self.assertEqual(run['artifacts']['program_o']['bytes'], len('object'))
             self.assertEqual((run['fresh_groups'], run['reused_groups']), (1, 0))
+
+    def test_explicit_ir_compiler_is_timed_and_pinned_for_both_producers(self):
+        tool = self.args['producer'] / 'ncg'
+        tool.write_text(f'#!{sys.executable}\nfrom pathlib import Path\nimport sys\n'
+                        'assert len(sys.argv) == 4 and sys.argv[2] == "-o"\n'
+                        'assert Path(sys.argv[1]).read_text().strip() == "LLVM"\n'
+                        'Path(sys.argv[3]).write_text("object")\n')
+        tool.chmod(0o755)
+        self.setup['ncg'] = {'path': str(tool), 'sha256': benchmark.sha256_file(tool)}
+        for name, seed in [('hosted', None), ('native', self.native)]:
+            run = self.measure(name, seed)
+            self.assertEqual(run['ncg'], self.setup['ncg'])
+            self.assertEqual(run['input_sha256'][str(tool)], run['ncg']['sha256'])
+            self.assertEqual(run['stages'][1]['argv'][0], str(tool))
+            self.assertEqual(run['stages'][2]['argv'][0], self.setup['clang'])
+        tool.write_text('changed')
+        with self.assertRaisesRegex(benchmark.ContractError, 'IR compiler changed'):
+            self.measure('replaced', self.native)
+
+    @mock.patch.object(benchmark, 'darwin_arm64', return_value=True)
+    def test_in_process_object_uses_one_planned_emission_and_one_link(self, _):
+        self.setup['output_backend'] = 'mlf-ncg'
+        for name, seed in [('hosted', None), ('native', self.native)]:
+            run = self.measure(name, seed)
+            self.assertEqual(run['output_backend'], 'mlf-ncg')
+            self.assertEqual([s['name'].split(':')[-1] for s in run['stages']],
+                             ['source-to-object', 'native-link'])
+            self.assertEqual(run['wall_seconds'], round(sum(s['wall_seconds'] for s in run['stages']), 6))
+            self.assertNotIn('program_ll', run['artifacts'])
+            self.assertFalse((Path(run['cold_dir']) / 'program.ll').exists())
+            self.assertEqual(run['artifacts']['program_o']['bytes'], 40)
+        tool = Path(self.setup['emlf_rts'])
+        tool.write_text(tool.read_text() + "\nPath('hidden.ll').touch()\n")
+        self.setup['emlf_rts_sha256'] = benchmark.sha256_file(tool)
+        with self.assertRaises(benchmark.ContractError):
+            self.measure('leaked', None)
 
     def test_pinned_hosted_substitute_and_modified_seed_are_rejected(self):
         tool = self.native['tools']['emlf']

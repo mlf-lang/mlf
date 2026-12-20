@@ -31,16 +31,19 @@ module MLF.PreparedCompiler
     linkCrateFile,
     linkCrateFileProfiled,
     linkCrateFileWithNewtypes,
+    linkInterfacesWithNewtypes,
     linkCrateFileWithNewtypesProfiled,
     compiledNewtypes,
     linkCompiledCrate,
     linkCompiledCrateRetaining,
+    linkCompiledCrateRetainingProfiled,
     emitNativeFileChunks,
     emitNativeSourceChunks,
     nativeInstallInfo,
     NativeCompilation,
     compileNative,
     compileNativeWithDecisions,
+    prepareNativeWithDecisions,
     compileNativeFile,
     compileNativeSource,
     NativeLink (..),
@@ -73,6 +76,7 @@ import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.Native.Prepare as Prepare
 import qualified Bootstrap.NativeCrate as NativeCrate
 import qualified Bootstrap.Parser as Parser
 import qualified Bootstrap.Prelude as Prelude
@@ -325,10 +329,10 @@ loadNativeInstallation =
                   pins <- mapM (installedProvider expected) rows
                   ioReturn (Right (InstalledNative text manifest raw link pins))
 
-data NativeCompilation
+data NativeCompilation output
   = NativeCompilation
       InstalledNative
-      NativeCommand.Program
+      (NativeCommand.Program output)
       String
       [(String, String)]
       [Mode.Decision]
@@ -359,17 +363,22 @@ nativeInputs (NativeCompilation _ _ _ inputs _) = inputs
 
 nativeDecisions (NativeCompilation _ _ _ _ rows) = rows
 
-compileNativeFile :: PreludeMode -> [String] -> String -> IO (Either CompileError NativeCompilation)
+compileNativeFile :: PreludeMode -> [String] -> String -> IO (Either CompileError (NativeCompilation [String]))
 compileNativeFile mode paths file = compileNative mode paths (SourceFile file)
 
-compileNativeSource :: PreludeMode -> [String] -> String -> String -> IO (Either CompileError NativeCompilation)
+compileNativeSource :: PreludeMode -> [String] -> String -> String -> IO (Either CompileError (NativeCompilation [String]))
 compileNativeSource mode paths file input = compileNative mode paths (SourceText file input)
 
-compileNative :: PreludeMode -> [String] -> Source -> IO (Either CompileError NativeCompilation)
+compileNative :: PreludeMode -> [String] -> Source -> IO (Either CompileError (NativeCompilation [String]))
 compileNative = compileNativeWithDecisions (\_ -> ioReturn ())
 
-compileNativeWithDecisions :: (Mode.Decision -> IO ()) -> PreludeMode -> [String] -> Source -> IO (Either CompileError NativeCompilation)
-compileNativeWithDecisions report mode paths source =
+compileNativeWithDecisions :: (Mode.Decision -> IO ()) -> PreludeMode -> [String] -> Source -> IO (Either CompileError (NativeCompilation [String]))
+compileNativeWithDecisions = compileNativeUsing NativeCommand.emitDependencies
+
+prepareNativeWithDecisions :: (Mode.Decision -> IO ()) -> PreludeMode -> [String] -> Source -> IO (Either CompileError (NativeCompilation Prepare.PreparedNativeUnit))
+prepareNativeWithDecisions = compileNativeUsing NativeCommand.prepareDependencies
+
+compileNativeUsing produce report mode paths source =
   withSource
     source
     ( \input ->
@@ -393,12 +402,12 @@ compileNativeWithDecisions report mode paths source =
                     reportNativeFallback err
                     ioReturn (Left err)
                   Left err -> ioReturn (Left err)
-                  Right graph -> compileLoadedSource report source mode paths (Just dependency) graph (emitNativeRoot dependency graph)
+                  Right graph -> compileLoadedSource report source mode paths (Just dependency) graph (emitNativeRoot produce dependency graph)
     )
 
 reportNativeFallback err = putErr ("native library fallback: " ++ Core.prettyError err ++ "\n")
 
-emitNativeRoot installed graph (CompiledRoot root dependencies admission input interfaces) =
+emitNativeRoot produce installed graph (CompiledRoot root dependencies admission input interfaces) =
   let inputs = map (\entry -> (Modules.sourcePath (Modules.loadedSource entry), Modules.loadedText entry)) (Modules.loadedEntries graph)
       selected = do
         verified <- Core.atPhase Verification (installationLibrary installed)
@@ -450,7 +459,7 @@ emitNativeRoot installed graph (CompiledRoot root dependencies admission input i
           )
           choices
    in do
-        emitted <- NativeCommand.emitDependencies pins headers load initial
+        emitted <- produce pins headers load initial
         ioReturn
           ( do
               program <- Core.atPhase Verification emitted
@@ -599,10 +608,12 @@ linkCrateFileWithNewtypesProfiled profile path = do
   loaded <- Artifact.loadInterfacesProfiled profile [path]
   case loaded of
     Left message -> ioReturn (Left message)
-    Right interfaces -> do
-      let newtypes = CrateCodegen.closureNewtypeRows (map snd interfaces)
-      linked <- Artifact.linkCheckedClosure profile (admitLinkedPrelude profile) M.empty interfaces Nothing
-      ioReturn (mapEither (\checked -> (checked, newtypes)) linked)
+    Right interfaces -> linkInterfacesWithNewtypes profile interfaces
+
+linkInterfacesWithNewtypes profile interfaces = do
+  let newtypes = CrateCodegen.closureNewtypeRows (map snd interfaces)
+  linked <- Artifact.linkCheckedClosure profile (admitLinkedPrelude profile) M.empty interfaces Nothing
+  ioReturn (mapEither (\checked -> (checked, newtypes)) linked)
 
 compiledNewtypes :: Session.CompiledCrate -> [(String, String, String)]
 compiledNewtypes compiled =
@@ -616,10 +627,12 @@ linkCompiledCrateRetaining ::
   Map String Artifact.CrateObject ->
   Session.CompiledCrate ->
   IO (Either String Checked.CheckedTerm)
-linkCompiledCrateRetaining retained compiled =
+linkCompiledCrateRetaining = linkCompiledCrateRetainingProfiled Nothing
+
+linkCompiledCrateRetainingProfiled profile retained compiled =
   Artifact.linkCheckedClosure
-    Nothing
-    (admitLinkedPrelude Nothing)
+    profile
+    (admitLinkedPrelude profile)
     retained
     (Session.compiledInterfaces compiled)
     (Just (Session.compiledObject compiled))

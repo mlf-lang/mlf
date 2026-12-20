@@ -249,6 +249,176 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.NCG.Arm64.Physical",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Arm64/Physical.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Object",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Object.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.LowIR",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/LowIR.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Prepare",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Prepare.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Arm64.Encode",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Arm64/Encode.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Arm64.Fixup",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Arm64/Fixup.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Machine",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Machine.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Arm64.Select",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Arm64/Select.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.MachO",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/MachO.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Builder",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Builder.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Primitive",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Primitive.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Runtime",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Runtime.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Scalar",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Scalar.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Static",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Static.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Arm64.Alloc",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Arm64/Alloc.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Arm64.Frame",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Arm64/Frame.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Arm64.Layout",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Arm64/Layout.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Helpers",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Helpers.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Verify",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Verify.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Arm64.Lower",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Arm64/Lower.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Arm64.LowerMoves",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Arm64/LowerMoves.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Entry",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Entry.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Closure",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Closure.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Workers",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Workers.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.MachineVerify",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/MachineVerify.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Lower",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Lower.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Specialize",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Specialize.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Effects",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Effects.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Arm64.Profile",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Arm64/Profile.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Profile",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Profile.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Arm64.AllocDense",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Arm64/AllocDense.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Case",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Case.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.Results",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/Results.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.LLVM",
       "path": "libraries/mlf-llvm/Bootstrap/LLVM.hs",
       "role": "implementation"

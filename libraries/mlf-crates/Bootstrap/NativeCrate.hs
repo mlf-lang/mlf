@@ -30,11 +30,14 @@ module Bootstrap.NativeCrate
     unfoldingsFromTable,
     allUnfoldingsFromTable,
     emitLibraryWithDirect,
+    prepareLibraryWithDirect,
     emitLibraryWithUnfoldings,
     emitLibraryFromObjects,
+    prepareLibraryFromObjects,
     emitLibrary,
     emitProgramFromInterfaces,
     emitProgramFromInterfacesWithDirect,
+    prepareProgramFromInterfacesWithDirect,
   )
 where
 
@@ -1783,15 +1786,53 @@ splitExportedWrappers exported serial spine =
 emitLibrary :: String -> [A.CrateInterface] -> A.CrateObject -> Either String (Either String ([String], Contract))
 emitLibrary = emitLibraryWithUnfoldings M.empty
 
-emitLibraryFromObjects identity objects object =
+emitLibraryFromObjects = libraryFromObjectsUsing emitLibraryWithDirect
+
+prepareLibraryFromObjects = libraryFromObjectsUsing prepareLibraryWithDirect
+
+libraryFromObjectsUsing generate identity objects object =
   let wanted = unfoldingRequests object
       add known source = collectUnfoldings wanted source known
       templates = if S.null wanted then M.empty else foldlStrict add M.empty objects
-   in emitLibraryWithUnfoldings templates identity (map A.objectInterface objects) object
+   in generate templates M.empty identity (map A.objectInterface objects) object
 
 emitLibraryWithUnfoldings templates = emitLibraryWithDirect templates M.empty
 
+-- Discover the certified factory and its typed direct import slots once.
+-- The backend reports which candidate exports and imports were emitted.
 emitLibraryWithDirect templates directProviders identity headers object = do
+  result <- libraryWithDirect ABI.emitClosedCrateLibraryWithDirectAndFacts templates directProviders identity headers object
+  case result of
+    Left reason -> Right (Left reason)
+    Right ((chunks, exported, declarations), contract, matched) ->
+      let used dw =
+            S.member
+              compareString
+              (Build.directWorkerDeclaration (Build.directWorkerSymbol dw) (Build.directWorkerArity dw))
+              declarations
+       in Right (Right (chunks, confirmedContract contract matched exported used))
+
+confirmedContract contract matched exported used =
+  let imports = mapMaybe (\(_, dw, use) -> if used dw then Just use else Nothing) matched
+   in withContractDirect exported imports contract
+
+prepareLibraryWithDirect templates directProviders identity headers object = do
+  result <- libraryWithDirect ABI.prepareClosedCrateLibraryWithDirectAndFacts templates directProviders identity headers object
+  case result of
+    Left reason -> Right (Left reason)
+    Right (unit, contract, matched) ->
+      let confirm exported references = do
+            let candidates = M.fromList compareString (map (\(_, dw, _) -> (Build.directWorkerSymbol dw, Build.directWorkerArity dw)) matched)
+                matches (symbol, arity) = case M.lookup compareString symbol candidates of
+                  Just expected -> arity == expected
+                  Nothing -> False
+                actual = S.fromList compareString (map fst references)
+                used dw = S.member compareString (Build.directWorkerSymbol dw) actual
+            ensure (all matches references) "object references a direct worker outside its admitted import contract"
+            Right (confirmedContract contract matched exported used)
+       in Right (Right (unit, confirm))
+
+libraryWithDirect produce templates directProviders identity headers object = do
   let target = A.objectInterface object; crate = A.crateId target
   context <- prepareContext headers [object] crate
   case context of
@@ -1844,8 +1885,8 @@ emitLibraryWithDirect templates directProviders identity headers object = do
                   newtypeRows = CrateCodegen.closureNewtypeRows ordered
                   importKeys = IM.fromList (map (\(impSlot, (key, _)) -> (impSlot, key)) (indexed (contractImports c)))
                   localKeyIds = map (\(key, (n, _)) -> (key, X.nameId n)) (M.toList (A.fragmentBindings state))
-              (chunks, exportedDirect, usedDecls) <-
-                ABI.emitClosedCrateLibraryWithDirectAndFacts
+              output <-
+                produce
                   strictRows
                   newtypeRows
                   importKeys
@@ -1855,18 +1896,7 @@ emitLibraryWithDirect templates directProviders identity headers object = do
                   (null imports)
                   directByImport
                   closed
-              let usedImports =
-                    mapMaybe
-                      ( \(_, dw, use) ->
-                          if S.member
-                            compareString
-                            (Build.directWorkerDeclaration (Build.directWorkerSymbol dw) (Build.directWorkerArity dw))
-                            usedDecls
-                            then Just use
-                            else Nothing
-                      )
-                      matchedDirect
-              Right (Right (chunks, withContractDirect exportedDirect usedImports c))
+              Right (Right (output, c, matchedDirect))
 
 -- Visit the actual declaration graph. Reaching any native export requires
 -- its factory's exact external arguments. IR groups keep their own edges.
@@ -1934,7 +1964,7 @@ bindFactory ids needed c binder (A.FragmentState serial bindings bodies ds group
       spine = if zeroArgs then tail else XLet product (foldl XApp (XVarTerm binder) args) tail
   Right (A.FragmentState end table (spine : bodies) ds groups)
 
-data ProgramAttempt = MissingBodies [String] | ProgramAttempt (Set String) (Set String) (Either String [String])
+data ProgramAttempt a = MissingBodies [String] | ProgramAttempt (Set String) (Set String) (Either String a)
 
 decision :: Set String -> Set String -> Map String String -> String -> (String, String, String)
 decision native checked reasons crate =
@@ -1975,7 +2005,7 @@ uniqueRequest crate identity owners identities =
     (M.findWithDefault compareString 0 crate owners == 1 && M.findWithDefault compareString 0 identity identities == 1)
     "duplicate native crate or ABI identity"
 
-emitMixed templates (A.EnvelopeKnownObjects ordered byName objectMap admitted layouts) index@(A.OpenIndex ids _ _ _) root contracts = do
+emitMixed fused executable templates (A.EnvelopeKnownObjects ordered byName objectMap admitted layouts) index@(A.OpenIndex ids _ _ _) root contracts = do
   iface <- requireKey root byName
   ensure (not (eqString (A.crateEntry iface) "")) "native program requires a crate entry"
   let actual = mapMaybe (\i -> M.lookup compareString (A.crateId i) objectMap) ordered
@@ -2094,7 +2124,7 @@ emitMixed templates (A.EnvelopeKnownObjects ordered byName objectMap admitted la
                   then do
                     let newtypeRows = CrateCodegen.closureNewtypeRows ordered
                     T.checkExecutableType (Checked.typeOf checked)
-                    LLVM.emitCheckedChunksWithNewtypes newtypeRows False checked
+                    fused newtypeRows False checked
                   else
                     let workerTable c = IM.fromList (map (\dw -> (Codegen.directExportSlot dw, (Codegen.directExportArity dw, Codegen.directExportStrictOrder dw))) (contractDirectWorkers c))
                         selectedWorkers =
@@ -2177,7 +2207,7 @@ emitMixed templates (A.EnvelopeKnownObjects ordered byName objectMap admitted la
                                   )
                                   IM.empty
                                   selected
-                          ABI.emitCrateExecutableWithDirectWorkersAndFacts
+                          executable
                             strictRows
                             newtypeRows
                             localKeyIds
@@ -2209,12 +2239,13 @@ prepareContext headers objects root = do
 -- factories. Probe checked alternatives already in memory before asking for
 -- another body. A probed provider is still eligible to join the final link.
 selectProgram ::
-  ([Contract] -> Either String ProgramAttempt) ->
+  forall a.
+  ([Contract] -> Either String (ProgramAttempt a)) ->
   Map String A.CrateObject ->
   [Contract] ->
   Map String String ->
   [String] ->
-  Either String (Either [(String, String)] ([String], [(String, String, String)]))
+  Either String (Either [(String, String)] (a, [(String, String, String)]))
 selectProgram probe available eligible rejections owners =
   let report reasons used checked chunks = Right (Right (chunks, map (decision used checked reasons) owners))
       need missing =
@@ -2307,7 +2338,17 @@ emitProgramFromInterfacesWithDirect ::
   [A.CrateObject] ->
   String ->
   Either String (Either [(String, String)] ([String], [(String, String, String)]))
-emitProgramFromInterfacesWithDirect templates verify requests headers objects root = do
+emitProgramFromInterfacesWithDirect =
+  programFromInterfacesWithDirect LLVM.emitCheckedChunksWithNewtypes ABI.emitCrateExecutableWithDirectWorkersAndFacts
+
+-- Selection can retry a checked implementation when linking a candidate
+-- fails. Lower only the selected plan, so backend failures never cause a
+-- provider retry or a change of code generator.
+prepareProgramFromInterfacesWithDirect =
+  let fused rows requireIO checked = mapEither LLVM.preparedNativeUnit (LLVM.prepareCheckedWithNewtypes rows requireIO checked)
+   in programFromInterfacesWithDirect fused ABI.prepareCrateExecutableWithDirectWorkersAndFacts
+
+programFromInterfacesWithDirect fused executable templates verify requests headers objects root = do
   context <- prepareContext headers objects root
   case context of
     A.EnvelopeKnownObjects ordered byName objectMap _ _ -> do
@@ -2363,4 +2404,4 @@ emitProgramFromInterfacesWithDirect templates verify requests headers objects ro
           eligible = reverse (fst filtered)
           rejections = snd filtered
       index <- A.openIndex ordered actual
-      selectProgram (emitMixed templates context index root) objectMap eligible rejections (reportOwners owners root ordered)
+      selectProgram (emitMixed fused executable templates context index root) objectMap eligible rejections (reportOwners owners root ordered)

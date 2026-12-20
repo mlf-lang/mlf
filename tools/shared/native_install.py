@@ -10,10 +10,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import runpy
 import shutil
 import subprocess
+import struct
 import time
 
 DATA = 'bootstrap/MLF/PreparedNativeData.hs'
@@ -32,6 +34,39 @@ def dump(path, data):
 def require(ok, message):
     if not ok:
         raise ValueError('native installation: ' + message)
+
+DIRECT = 'mlf-ncg'
+OBJECT_FORMAT = {'backend': DIRECT, 'codegen_id': 'mlf-ncg-darwin-arm64-v1',
+                 'target': 'darwin-arm64', 'cpu': 'arm64-generic', 'layout': 'mach-o-64-le-mh-object-v1'}
+
+def direct_backend(value):
+    backend = value.get('backend', 'llvm')
+    require(backend in ('llvm', DIRECT), 'unknown backend')
+    return backend == DIRECT
+
+def producer_name(request):
+    return 'GenerateNativeObject.hs' if direct_backend(request) else 'GenerateNative.hs'
+
+def target_name(value):
+    return 'target.txt' if direct_backend(value) else 'target.ll'
+
+def check_object(path):
+    require(path.is_file() and not path.is_symlink(), 'missing or indirect native object')
+    with path.open('rb') as stream:
+        header = stream.read(32)
+        require(len(header) == 32, 'truncated native object')
+        magic, cpu, _, kind, count, size, _, _ = struct.unpack('<8I', header)
+        require((magic, cpu, kind) == (0xfeedfacf, 0x0100000c, 1)
+                and 0 < count * 8 <= size <= os.fstat(stream.fileno()).st_size - 32,
+                'expected Darwin arm64 Mach-O object')
+        for _ in range(count):
+            command = stream.read(8)
+            require(len(command) == 8 and stream.tell() <= size + 32, 'truncated Mach-O load command')
+            _, width = struct.unpack('<II', command)
+            require(width >= 8 and width % 8 == 0 and stream.tell() + width - 8 <= size + 32,
+                    'invalid Mach-O command size')
+            stream.seek(width - 8, 1)
+        require(stream.tell() == size + 32, 'incomplete Mach-O commands')
 
 def registry(manifest, manifest_path):
     def text(value):
@@ -67,7 +102,7 @@ def commands(root, job, request, generation, fresh):
         result[name] = command
     command = list(prior['build-generate-prepared-libraries'])
     command = [value.replace(str(root / 'tools/experimental/prepared-libraries/Generate.hs'),
-                             str(root / 'tools/experimental/prepared-libraries/GenerateNative.hs'))
+                             str(root / 'tools/experimental/prepared-libraries' / producer_name(request)))
                .replace(str(job / 'build/host.o'), str(work / 'host.o'))
                .replace(str(job / 'build/supervisor.o'), str(work / 'supervisor.o')) for value in command]
     for flag in ['-odir', '-hidir']:
@@ -85,11 +120,15 @@ def provider_rows(metadata):
     require(metadata.get('format') == 'MLF-NATIVE-INSTALLATION-1', 'metadata format')
     require(metadata.get('export_abi') == 'mlf-crate-boxed/2', 'metadata ABI')
     require(metadata.get('runtime_abi') == 'mlf_require_runtime_v10_abi', 'runtime ABI')
+    direct = direct_backend(metadata)
+    if direct:
+        require(metadata.get('codegen') == OBJECT_FORMAT, 'wrong native object format')
+    field, suffix = ('object', 'o') if direct else ('llvm', 'll')
     rows = metadata.get('providers')
     require(isinstance(rows, list), 'provider inventory')
     owners, identities = [], []
     for index, row in enumerate(rows):
-        require(isinstance(row, dict) and set(row) == {'contract', 'llvm'}, 'provider metadata fields')
+        require(isinstance(row, dict) and set(row) == {'contract', field}, 'provider metadata fields')
         contract = row['contract']
         require(isinstance(contract, dict) and contract.get('format') == 'MLF-NATIVE-CRATE-1'
                 and contract.get('export_abi') == metadata['export_abi']
@@ -101,11 +140,11 @@ def provider_rows(metadata):
         status = contract.get('status')
         require(status in ('eligible', 'unsupported'), 'provider eligibility')
         if status == 'eligible':
-            require(row['llvm'] == f'library-{index}.ll', 'provider LLVM path')
+            require(row[field] == f'library-{index}.{suffix}', 'provider output path')
             require(all(isinstance(contract.get(field), list) for field in
                         ('imports', 'exports', 'constructor_tags')), 'provider layout inventory')
         else:
-            require(row['llvm'] is None and isinstance(contract.get('reason'), str)
+            require(row[field] is None and isinstance(contract.get('reason'), str)
                     and contract['reason'], 'unsupported provider reason')
     require(owners == sorted(set(owners)) and len(set(identities)) == len(identities),
             'duplicate or unordered native providers')
@@ -113,9 +152,10 @@ def provider_rows(metadata):
 
 def native_commands(native, request, metadata):
     clang = request['clang']['path']
-    result = {'target': [clang, '-S', '-emit-llvm', '-x', 'c', '/dev/null', '-o', str(native / 'target.ll')]}
+    require(direct_backend(request) == direct_backend(metadata), 'producer backend mismatch')
+    result = {'target': [clang, '-S', '-emit-llvm', '-x', 'c', '/dev/null', '-o', str(native / target_name(request))]}
     for index, row in enumerate(provider_rows(metadata)):
-        if row['llvm'] is not None:
+        if row.get('llvm') is not None:
             result[f'library-{index}'] = [clang, '-O2', '-Wno-override-module', '-c',
                 str(native / row['llvm']), '-o', str(native / f'library-{index}.o')]
     root = native.parent / 'sources'
@@ -124,16 +164,18 @@ def native_commands(native, request, metadata):
     return result
 
 def output_names(metadata):
-    names = ['metadata.json', 'runtime.o', 'runtime.d', 'target.ll', 'manifest.json',
+    names = ['metadata.json', 'runtime.o', 'runtime.d', target_name(metadata), 'manifest.json',
              'runtime-contract.json', 'PreparedNativeData.hs']
     for index, row in enumerate(provider_rows(metadata)):
-        if row['llvm'] is not None:
+        if row.get('llvm') is not None:
             names += [row['llvm'], f'library-{index}.o']
+        elif row.get('object') is not None:
+            names.append(row['object'])
     return names
 
-def producer_closure(root):
+def producer_closure(root, request=None):
     sources = {row['module']: row['path'] for row in read(root / 'shared-sources.json')['modules']}
-    pending = [root / 'tools/experimental/prepared-libraries/GenerateNative.hs']; found = {}
+    pending = [root / 'tools/experimental/prepared-libraries' / producer_name(request or {})]; found = {}
     while pending:
         path = pending.pop()
         if str(path) in found:
@@ -184,7 +226,13 @@ def manifest_for(root, native, request):
     result = read(native / 'metadata.json')
     rows = provider_rows(result)
     require(result['identity'] == read(root.parent / 'request.json')['input_identity'], 'metadata input identity mismatch')
-    target = (native / 'target.ll').read_text()
+    direct = direct_backend(request)
+    require(direct == direct_backend(result), 'manifest backend mismatch')
+    if direct:
+        require(request['target_triple'].startswith('arm64-apple-macos') and request['data_layout'].startswith('e-'),
+                'mlf-ncg requires the macOS arm64 target')
+        require(not any(native.glob('*.ll')), 'unexpected LLVM output from direct installation')
+    target = (native / target_name(request)).read_text()
     require(('target triple = "' + request['target_triple'] + '"') in target
             and ('target datalayout = "' + request['data_layout'] + '"') in target, 'native target probe differs')
     def recorded(path):
@@ -192,7 +240,12 @@ def manifest_for(root, native, request):
     providers, objects = [], []
     for index, row in enumerate(rows):
         object_record = None
-        if row['llvm'] is not None:
+        if row.get('object') is not None:
+            path = native / row['object']
+            check_object(path)
+            object_record = recorded(path)
+            objects.append(object_record)
+        elif row.get('llvm') is not None:
             ir = (native / row['llvm']).read_text()
             require('target triple =' not in ir or ('target triple = "' + request['target_triple'] + '"') in ir,
                     'emitted target differs from installation')
@@ -213,6 +266,9 @@ def runtime_contract(manifest):
     require(manifest.get('runtime_abi') == 'mlf_require_runtime_v10_abi', 'runtime ABI mismatch')
     fields = ['format', 'identity', 'target_triple', 'data_layout', 'primitive_abi', 'runtime_abi',
               'export_abi', 'providers', 'runtime', 'objects', 'clang', 'link_args', 'link_inputs', 'source_roots']
+    if direct_backend(manifest):
+        require(manifest.get('codegen') == OBJECT_FORMAT, 'wrong installed object format')
+        fields.extend(['backend', 'codegen'])
     return {field: manifest[field] for field in fields}
 
 def checked_replay_helper(job):
@@ -239,7 +295,9 @@ def install(job, config, module_tools=None):
     require(sha(root / DATA) == EMPTY_SHA256, 'producer source must have exact disabled native registry')
     native.mkdir(exist_ok=False)
     config = read(config)
-    require(set(config) == {'clang', 'runtime_flags', 'link_args'}, 'config keys')
+    require(set(config) - {'backend'} == {'clang', 'runtime_flags', 'link_args'}, 'config keys')
+    if direct_backend(config):
+        require(platform.system() == 'Darwin' and platform.machine() == 'arm64', 'mlf-ncg requires Darwin arm64')
     clang = Path(shutil.which(config['clang']) or config['clang']).resolve(strict=True)
     for field in ['runtime_flags', 'link_args']:
         require(isinstance(config[field], list) and all(isinstance(x, str) for x in config[field]), 'argv array required')
@@ -253,16 +311,18 @@ def install(job, config, module_tools=None):
     request = {**config, 'clang': {'path': str(clang), 'sha256': sha(clang)},
                'target_triple': re.search(r'target triple = "([^"]+)"', target_text).group(1),
                'data_layout': re.search(r'target datalayout = "([^"]+)"', target_text).group(1)}
+    if direct_backend(request):
+        require(request['target_triple'].startswith('arm64-apple-macos') and request['data_layout'].startswith('e-'),
+                'mlf-ncg requires the macOS arm64 target')
     dump(native / 'request.json', request)
-    # target.stdout above is the configuration probe. Leave target.ll
-    # absent until the required per-leg target command creates it.
+    # The C target-layout probe is independently repeated in both legs.
     helper, replay_hash = checked_replay_helper(job)
     FirstOutputs = runpy.run_path(str(helper))['FirstOutputs']
     generation = read(job / 'build/receipt.json')
     require(('native_module_seed' in generation) == bool(module_tools), 'module handoff scope changed')
     receipt = {'format': 'MLF-NATIVE-INSTALL-2', 'complete': False,
                'measurement_scope': 'installation only; concurrency not controlled; not a user-program benchmark',
-               'request_sha256': sha(native / 'request.json'), 'source_inputs': producer_closure(root),
+               'request_sha256': sha(native / 'request.json'), 'source_inputs': producer_closure(root, request),
                'commands': [], 'first_outputs': {}, 'comparisons': [],
                'helper_sha256': sha(root / 'tools/shared/native_install.py')}
     inputs = {str(root / row['path']): sha(root / row['path']) for row in read(root / 'shared-sources.json')['modules']}
@@ -369,7 +429,7 @@ def verify(root):
     require(receipt['format'] == 'MLF-NATIVE-INSTALL-2' and receipt['complete'], 'incomplete receipt')
     require(receipt['helper_sha256'] == sha(root / 'tools/shared/native_install.py'), 'installer source changed')
     require(receipt['request_sha256'] == sha(native / 'request.json'), 'request changed')
-    require(receipt['source_inputs'] == producer_closure(root), 'producer source closure changed')
+    require(receipt['source_inputs'] == producer_closure(root, request), 'producer source closure changed')
     generation = read(job / 'build/receipt.json')
     if 'native_module_seed' in generation:
         seed = generation['native_module_seed']

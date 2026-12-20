@@ -133,6 +133,35 @@ static void build_hash(const unsigned char *bytes,size_t length,char hex[65]) {
  */
 #include <stdint.h>
 #include <stddef.h>
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && defined(__AARCH64EL__)
+#include <arm_acle.h>
+#include <string.h>
+
+/* CRC32X consumes each word least-significant byte first. Only load complete
+ * words inside the current segment, since the zero range may be unaligned. */
+static inline uint32_t mlf_crc32_zeros(const unsigned char *bytes, size_t length,
+                                       size_t zero_start, size_t zero_count) {
+  uint32_t crc = 0xffffffffu;
+  size_t i = 0, end = zero_start + zero_count;
+  for (;;) {
+    while (zero_start - i >= sizeof(uint64_t)) {
+      uint64_t word;
+      memcpy(&word, bytes + i, sizeof(word));
+      crc = __crc32d(crc, word);
+      i += sizeof(word);
+    }
+    while (i < zero_start) crc = __crc32b(crc, bytes[i++]);
+    if (i == length) break;
+    while (end - i >= sizeof(uint64_t)) {
+      crc = __crc32d(crc, 0);
+      i += sizeof(uint64_t);
+    }
+    while (i < end) { crc = __crc32b(crc, 0); ++i; }
+    zero_start = length;
+  }
+  return crc ^ 0xffffffffu;
+}
+#else
 static const uint32_t mlf_crc32_table[256] = {
   0x0u, 0x77073096u, 0xee0e612cu, 0x990951bau, 0x76dc419u, 0x706af48fu, 0xe963a535u, 0x9e6495a3u,
   0xedb8832u, 0x79dcb8a4u, 0xe0d5e91eu, 0x97d2d988u, 0x9b64c2bu, 0x7eb17cbdu, 0xe7b82d07u, 0x90bf1d91u,
@@ -175,6 +204,7 @@ static inline uint32_t mlf_crc32_zeros(const unsigned char *bytes, size_t length
   while (i < length) { crc = (crc >> 8) ^ mlf_crc32_table[(crc ^ bytes[i]) & 255u]; ++i; }
   return crc ^ 0xffffffffu;
 }
+#endif
 
 #endif
 

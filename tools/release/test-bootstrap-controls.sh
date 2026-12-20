@@ -170,7 +170,7 @@ TOOL
     if release_selected "release/bootstrap-controls/dispatch/source-change-and-retry"; then
       release_begin "release/bootstrap-controls/dispatch/source-change-and-retry"
       (
-        cp "$root/tools/shared/"{prepare_current_async,prepare_async_ghc,build_native_seed,test_direct}.py "$project/tools/shared/"
+        cp "$root/tools/shared/"{prepare_current_async,prepare_async_ghc,build_native_seed,arm64_audit,test_direct}.py "$project/tools/shared/"
         printf '{"modules":[{"path":"fixture.hs"}]}\n' > "$project/shared-sources.json"
         printf 'module Fixture where\n' > "$project/fixture.hs"
         printf '{}\n' > "$project/mlf-package.json"
