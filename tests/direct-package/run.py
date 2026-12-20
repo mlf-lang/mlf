@@ -30,17 +30,19 @@ def sha(path):
 
 def check_object(path, fmt=None):
     data = path.read_bytes()
-    if fmt == "elf64-arm64":
+    if fmt is None:
+        if platform.system() == "Linux":
+            arch = platform.machine().lower()
+            fmt = "elf64-x86_64" if arch in ("x86_64", "amd64") else "elf64-arm64"
+        else:
+            fmt = "macho"
+    if fmt in ("elf64-arm64", "elf64-x86_64"):
+        expected_machine = 62 if fmt == "elf64-x86_64" else 183
         require(len(data) >= 64, f"truncated ELF64 object in {path}")
         require(data[:7] == b"\x7fELF\x02\x01\x01", f"wrong ELF64 ident in {path}")
         e_type, e_machine, e_version = struct.unpack_from("<HHI", data, 16)
-        require((e_type, e_machine, e_version) == (1, 183, 1), f"wrong ELF64 target or type in {path}")
+        require((e_type, e_machine, e_version) == (1, expected_machine, 1), f"wrong ELF64 target or type in {path}")
         return
-    if fmt is None:
-        fmt = "elf64-arm64" if platform.system() == "Linux" else "macho"
-        if fmt == "elf64-arm64":
-            check_object(path, "elf64-arm64")
-            return
     require(len(data) >= 32, f"truncated Mach-O object in {path}")
     magic, cpu, _, kind = struct.unpack_from("<4I", data, 0)
     require((magic, cpu, kind) == (0xfeedfacf, 0x100000c, 1), f"wrong target or object type in {path}")
@@ -100,7 +102,7 @@ def exercise(tools, work):
             require(result.returncode == 0, (args, result.stderr))
         return result.stdout
 
-    # Exercise direct emission for both supported targets and reject bad triples.
+    # Exercise direct emission for all supported targets and reject bad triples.
     source = work / "Tiny.emlf"
     source.write_text("module Main where\nmain = printInt (addInt 7 20)\n")
     output = work / "tiny.o"
@@ -108,12 +110,16 @@ def exercise(tools, work):
     check_object(output, "macho")
     cross_darwin = work / "tiny-darwin.o"
     cross_linux = work / "tiny-linux.o"
+    cross_x86_64 = work / "tiny-x86_64.o"
     run(emlf, "--emit-object", "--object", cross_darwin, "--target", "arm64-apple-macos", source)
     check_object(cross_darwin, "macho")
     run(emlf, "--emit-object", "--object", cross_linux, "--target", "aarch64-unknown-linux-gnu", source)
     check_object(cross_linux, "elf64-arm64")
-    run(emlf, "--emit-object", "--object", output, "--target", "x86_64-unknown-linux-gnu", source, error=b"Linux arm64")
-    run(emlf, "--emit-object", "--object", output, "--target", "aarch64-unknown-linux-gnuBAD", source, error=b"Linux arm64")
+    run(emlf, "--emit-object", "--object", cross_x86_64, "--target", "x86_64-unknown-linux-gnu", source)
+    check_object(cross_x86_64, "elf64-x86_64")
+    run(emlf, "--emit-object", "--object", output, "--target", "riscv64-unknown-linux-gnu", source, error=b"Linux x86_64")
+    run(emlf, "--emit-object", "--object", output, "--target", "aarch64-unknown-linux-gnuBAD", source, error=b"Linux x86_64")
+    run(emlf, "--emit-object", "--object", output, "--target", "x86_64-pc-linux-gnuBAD", source, error=b"Linux x86_64")
     # A minimal script uses no checked Prelude. In a split LLVM-built
     # compiler this can leave the imported empty-map slot pointing to an
     # updated thunk when the object writer inserts the first symbol.
@@ -163,17 +169,26 @@ def exercise(tools, work):
         host_triple = "arm64-apple-macos"
         other_triple = "aarch64-unknown-linux-gnu"
         host_desc = b"Darwin arm64"
+        other_desc = b"Linux arm64"
     elif host_key == ("Linux", "aarch64") or host_key == ("Linux", "arm64"):
         host_fmt = "elf64-arm64"
         host_triple = "aarch64-unknown-linux-gnu"
         other_triple = "arm64-apple-macos"
         host_desc = b"Linux arm64"
+        other_desc = b"Darwin arm64"
+    elif host_key == ("Linux", "x86_64") or host_key == ("Linux", "amd64"):
+        host_fmt = "elf64-x86_64"
+        host_triple = "x86_64-unknown-linux-gnu"
+        other_triple = "arm64-apple-macos"
+        host_desc = b"Linux x86_64"
+        other_desc = b"Darwin arm64"
     else:
         run(*options, "--backend=mlf-ncg", *stages, error=b"Darwin arm64")
         run(*options, "--backend=llvm", *stages)
         require(run(build / "bin/demo") == b"42\n", "LLVM control result")
         print("PASS direct cross-emission, unsupported package host rejection and LLVM control")
         return
+    is_elf = host_fmt.startswith("elf64-")
 
     for backend in (DIRECT, "llvm"):
         target, folder = work / ("standalone-" + backend), work / ("stage-" + backend)
@@ -257,11 +272,11 @@ def exercise(tools, work):
     orig_root = root_object.read_bytes()
     forged_cases = [
         ("non-object", b"not-an-object" * 6),
-        ("cross-format", cross_darwin.read_bytes() if host_fmt == "elf64-arm64" else cross_linux.read_bytes()),
-        ("wrong-arch", mutate_elf64_machine(orig_root, 62) if host_fmt == "elf64-arm64" else mutate_macho_cpu(orig_root, 0x01000007)),
+        ("cross-format", cross_darwin.read_bytes() if is_elf else cross_linux.read_bytes()),
+        ("wrong-arch", mutate_elf64_machine(orig_root, 183 if host_fmt == "elf64-x86_64" else 62) if is_elf else mutate_macho_cpu(orig_root, 0x01000007)),
         ("truncated-elf", b"\x7fELF\x02\x01\x01" + bytes(20)),
     ]
-    if host_fmt == "elf64-arm64":
+    if is_elf:
         forged_cases.extend([
             ("bad-shstrndx", mutate_elf64_shstrndx(orig_root, 0)),
             ("bad-symtab-link", mutate_elf64_section_field(orig_root, 2, 40, 1)),
@@ -363,7 +378,7 @@ def exercise(tools, work):
         check_object(output, fmt)
         return json.loads(query.read_text()), sha(output), cmd
 
-    # Verify target-isolated object caching across Darwin -> Linux -> Darwin on the same metadata & cache dir.
+    # Verify target-isolated object caching across Darwin -> Linux ARM64 -> Linux x86_64 -> Darwin on the same metadata & cache dir.
     q_d1, darwin_digest, _ = emit_cached("arm64-apple-macos", "macho")
     require(not q_d1["input_reused"], "unexpected cold Darwin cache hit")
     q_d2, darwin_digest_2, _ = emit_cached("arm64-apple-macos", "macho")
@@ -372,11 +387,18 @@ def exercise(tools, work):
     require(not q_l1["input_reused"] and linux_digest != darwin_digest, "Linux cache collided with Darwin")
     q_l2, linux_digest_2, _ = emit_cached("aarch64-unknown-linux-gnu", "elf64-arm64")
     require(q_l2["input_reused"] and linux_digest_2 == linux_digest, "Linux object input cache miss")
+    q_x1, x86_digest, _ = emit_cached("x86_64-unknown-linux-gnu", "elf64-x86_64")
+    require(not q_x1["input_reused"] and x86_digest not in (darwin_digest, linux_digest), "Linux x86_64 cache collided")
+    q_x2, x86_digest_2, _ = emit_cached("x86_64-unknown-linux-gnu", "elf64-x86_64")
+    require(q_x2["input_reused"] and x86_digest_2 == x86_digest, "Linux x86_64 object input cache miss")
     q_d3, darwin_digest_3, _ = emit_cached("arm64-apple-macos", "macho")
     require(q_d3["input_reused"] and darwin_digest_3 == darwin_digest, "Darwin cache evicted by Linux emission")
     if host_fmt == "elf64-arm64":
         q_l3, digest, command = emit_cached("aarch64-unknown-linux-gnu", "elf64-arm64")
         require(q_l3["input_reused"] and digest == linux_digest, "Linux cache evicted by Darwin roundtrip")
+    elif host_fmt == "elf64-x86_64":
+        q_x3, digest, command = emit_cached("x86_64-unknown-linux-gnu", "elf64-x86_64")
+        require(q_x3["input_reused"] and digest == x86_digest, "Linux x86_64 cache evicted by Darwin roundtrip")
     else:
         digest = darwin_digest
         command = [emlf, "build", "--emit", "object", "--object", output, "--target", host_triple, "--interface", metadata,
@@ -399,7 +421,7 @@ def exercise(tools, work):
     rejected_plan(dict(snapshot, target_triple=other_triple), [], host_desc)
     other_layout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128" if host_fmt == "macho" else "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
     rejected_plan(dict(snapshot, target_triple=other_triple, data_layout=other_layout), [], host_desc)
-    rejected_plan(snapshot, [], b"Linux arm64" if host_fmt == "macho" else b"Darwin arm64", emit_target=other_triple)
+    rejected_plan(snapshot, [], other_desc, emit_target=other_triple)
     rejected_plan(dict(snapshot, profile={"mode": "generate"}), [], b"LLVM PGO")
     rejected_plan(snapshot, [{"crate_id": LIBRARY, "object": {"path": str(output), "sha256": digest}}], b"replace")
 
@@ -426,7 +448,7 @@ def exercise(tools, work):
     require(ctrl_dep["mode"] == "native" and LIBRARY in ctrl_modes["selected"] and str(lib_obj) in ctrl_obj_paths,
             ("expected native provider", ctrl_modes))
 
-    other_obj = (cross_darwin if host_fmt == "elf64-arm64" else cross_linux).resolve()
+    other_obj = (cross_darwin if is_elf else cross_linux).resolve()
     bad_row = dict(provider_row, object={"path": str(other_obj), "sha256": sha(other_obj)})
     bad_modes = run_pinned(bad_row, work / "pinned-wrong.o", work / "modes-wrong.json")
     bad_dep = {d["dependency"]: d for d in bad_modes["dependency_modes"]}[LIBRARY]

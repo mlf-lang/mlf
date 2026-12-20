@@ -1,0 +1,762 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE NoMonomorphismRestriction #-}
+
+module Bootstrap.NCG.X86_64.MachineVerify where
+
+import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
+import Bootstrap.NCG.X86_64.Alloc
+import qualified Bootstrap.NCG.X86_64.Fixup as F
+import qualified Bootstrap.NCG.X86_64.Layout as Layout
+import Bootstrap.NCG.X86_64.Machine
+import Bootstrap.NCG.X86_64.Physical
+import Bootstrap.Native.LowIR
+import qualified Bootstrap.Std as L
+import Bootstrap.Types
+import MLF.Primitive
+
+-- Allowed private two-word return shapes (matching Bootstrap.Native.Results):
+--   Product width=2 -> [LGc, LGc]   (RAX, RDX)
+--   Choice          -> [LI64, LGc]  (RAX, RDX)
+-- Floating-point types are never admitted in private dual-return workers.
+validPrivateDualShape :: [LowType] -> Bool
+validPrivateDualShape ts = case ts of
+  [LGc, LGc] -> True
+  [LI64, LGc] -> True
+  _ -> False
+
+sameReturnTypes :: [LowType] -> [LowType] -> Bool
+sameReturnTypes xs ys = case (xs, ys) of
+  ([], []) -> True
+  (x : xr, y : yr) -> sameType x y && sameReturnTypes xr yr
+  _ -> False
+
+-- Multi-return ABI verification policy:
+-- - StrictReturns privateDualTypes (production default on both ABIs):
+--     * public definitions must have <= 1 return value;
+--     * private dual-return definitions must match validPrivateDualShape
+--       ([LGc, LGc] or [LI64, LGc]) and match their unit declaration;
+--     * dual-return Call or Tail must target a named Symbol whose unit
+--       declaration is a validPrivateDualShape matching the call/tail types.
+-- - OptInPublicPair (explicit opt-in for low-level SysV64 C pair tests):
+--     * permits public 2-return under ABISysV64 only;
+--     * still rejects public 2-return under ABIWin64, > 2 returns on both
+--       ABIs, and indirect dual-return Call/Tail on both ABIs.
+data ReturnPolicy
+  = StrictReturns (String -> Maybe [LowType])
+  | OptInPublicPair
+
+unique :: [X64Reg] -> Bool
+unique regs = case regs of
+  [] -> True
+  [a] -> case virtualId a of
+    Nothing -> False
+    Just _ -> True
+  [a, b] -> case (virtualId a, virtualId b) of
+    (Just x, Just y) -> x /= y
+    _ -> False
+  _ ->
+    let ids = L.mapMaybe virtualId regs
+     in IS.size (IS.fromList ids) == L.length regs
+
+typed :: (LowType, Operand) -> Bool
+typed (ty, op) = case op of
+  Reg r -> floating r == isDouble ty && word32 r == (bitWidth ty <= 32)
+  Symbol s -> bitWidth ty == 64 && L.not (isDouble ty) && stringLength s > 0
+  Literal _ -> True
+
+targetOK :: Operand -> Bool
+targetOK target = case target of
+  Symbol s -> stringLength s > 0
+  Reg r -> case r of
+    VInt _ -> True
+    _ -> False
+  _ -> False
+
+-- Indirect dual-return calls and tails are unconditionally forbidden on
+-- both ABIs. In production mode, direct dual-return calls/tails must also
+-- target a declared private dual-return worker whose exact return types
+-- match the call/tail result types and validPrivateDualShape.
+dualTargetOK :: ReturnPolicy -> [LowType] -> Operand -> Bool
+dualTargetOK policy expected target = case target of
+  Symbol s ->
+    stringLength s
+      > 0
+      && case policy of
+        StrictReturns privateDualTypes -> case privateDualTypes s of
+          Just declared -> validPrivateDualShape declared && sameReturnTypes declared expected
+          Nothing -> False
+        OptInPublicPair -> True
+  _ -> False
+
+callResults :: [(Int, LowType)] -> Bool
+callResults values = case values of
+  [] -> True
+  [_] -> True
+  [(a, _), (b, _)] -> a /= b
+  _ -> False
+
+matches :: [LowType] -> [(LowType, Operand)] -> Bool
+matches returns args = case returns of
+  [] -> L.null args
+  t : ts -> case args of
+    [] -> False
+    value@(u, _) : more -> sameType t u && typed value && matches ts more
+
+isVGP :: X64Reg -> Bool
+isVGP r = case r of
+  VInt _ -> True
+  VE _ -> True
+  _ -> False
+
+isVInt :: X64Reg -> Bool
+isVInt r = case r of
+  VInt _ -> True
+  _ -> False
+
+isVE :: X64Reg -> Bool
+isVE r = case r of
+  VE _ -> True
+  _ -> False
+
+isVFP :: X64Reg -> Bool
+isVFP r = case r of
+  VFloat _ -> True
+  _ -> False
+
+sameVGP :: X64Reg -> X64Reg -> Bool
+sameVGP a b = (isVInt a && isVInt b) || (isVE a && isVE b)
+
+-- Every parallel copy pair must preserve register class (GP vs FP) and width.
+validCopy :: (X64Reg, Operand) -> Bool
+validCopy (dst, src) = case src of
+  Reg s -> (isVInt dst && isVInt s) || (isVE dst && isVE s) || (isVFP dst && isVFP s)
+  Symbol sym -> isVInt dst && stringLength sym > 0
+  Literal _ -> isVGP dst || isVFP dst
+
+-- Track block termination, switch-tail mode (after an early JumpIfEq*),
+-- pending key Constant temporary, all switch-tail defined ids (which must
+-- never escape the block), and remaining successor list.
+data State = State !Bool !Bool !(Maybe Int) !IntSet [Int] | Invalid String
+
+instruction :: ReturnPolicy -> [LowType] -> State -> MachineInst -> State
+instruction _ _ bad@(Invalid _) _ = bad
+instruction policy returns (State ended inSwitch pendingTmp switchDefs targets) inst =
+  let next = State False inSwitch pendingTmp switchDefs targets
+      finish = State True inSwitch pendingTmp switchDefs targets
+      edge target end nextSwitch nextPending = case targets of
+        [] -> Invalid "branch omitted from successor list"
+        t : rest ->
+          if t == target
+            then State end nextSwitch nextPending switchDefs rest
+            else Invalid "branch and successor list disagree"
+      twoEdges yes no = case targets of
+        [a, b] ->
+          if a == yes && b == no
+            then State True inSwitch pendingTmp switchDefs []
+            else Invalid "two-way branch and successor list disagree"
+        _ -> Invalid "two-way branch requires exactly two successors"
+      checkNotSwitch body =
+        if inSwitch
+          then Invalid "non-switch instruction after early switch jump"
+          else body
+   in if ended
+        then Invalid "instruction after terminator"
+        else case inst of
+          Native i -> case i of
+            XJmp l -> case pendingTmp of
+              Nothing -> edge l True inSwitch Nothing
+              Just _ -> Invalid "unconsumed switch key constant before fallback jump"
+            XUd2 -> checkNotSwitch finish
+            XNop -> checkNotSwitch next
+            XMov d a -> checkNotSwitch (if sameVGP d a then next else Invalid "invalid virtual XMov")
+            XMovSD d a -> checkNotSwitch (if isVFP d && isVFP a then next else Invalid "invalid virtual XMovSD")
+            _ -> Invalid "physical-only instruction in virtual program"
+          Constant d _ ->
+            if L.not (isVGP d || isVFP d)
+              then Invalid "constant target must be virtual"
+              else
+                if inSwitch
+                  then case (pendingTmp, virtualId d) of
+                    (Nothing, Just v) ->
+                      if isVGP d
+                        then
+                          let defs' = IS.insert v switchDefs
+                           in seq defs' (State False True (Just v) defs' targets)
+                        else Invalid "non-GP switch key constant"
+                    _ -> Invalid "nested or malformed constant in switch tail"
+                  else next
+          Address d s -> checkNotSwitch (if isVInt d && stringLength s > 0 then next else Invalid "invalid virtual address")
+          Alu _ d a b -> checkNotSwitch (if sameVGP d a && sameVGP d b then next else Invalid "mismatched Alu operands")
+          AluImm _ d a imm ->
+            checkNotSwitch
+              ( if sameVGP d a && (if isVInt d then fitsImm32 imm else imm >= (0 - 2147483648) && imm <= 4294967295)
+                  then next
+                  else Invalid "invalid AluImm operands"
+              )
+          ShiftImm _ d a n ->
+            checkNotSwitch
+              ( if sameVGP d a && n >= 0 && n < (if isVInt d then 64 else 32)
+                  then next
+                  else Invalid "invalid ShiftImm operands"
+              )
+          ShiftVar _ d a b -> checkNotSwitch (if sameVGP d a && sameVGP d b then next else Invalid "mismatched ShiftVar operands")
+          DivRem _ d a b -> checkNotSwitch (if sameVGP d a && sameVGP d b then next else Invalid "mismatched DivRem operands")
+          Overflow _ d f a b ->
+            checkNotSwitch
+              ( if isVInt d && isVE f && isVInt a && isVInt b && unique [d, f]
+                  then next
+                  else Invalid "invalid Overflow operands"
+              )
+          FAlu _ d a b -> checkNotSwitch (if isVFP d && isVFP a && isVFP b then next else Invalid "invalid FAlu operands")
+          Unary op d a ->
+            checkNotSwitch
+              ( let ok = case op of
+                      MClz -> sameVGP d a
+                      MCtz -> sameVGP d a
+                      MPopCount -> sameVGP d a
+                      MSIToFP -> isVFP d && isVGP a
+                      MFSqrt -> isVFP d && isVFP a
+                      MBitcastGPToFP -> isVFP d && isVInt a
+                      MBitcastFPToGP -> isVInt d && isVFP a
+                      MZExt8 -> isVGP d && isVE a
+                      MZExt16 -> isVGP d && isVE a
+                      MZExt32 -> isVInt d && isVE a
+                      MSExt8 -> isVGP d && isVE a
+                      MSExt16 -> isVGP d && isVE a
+                      MSExt32 -> isVInt d && isVE a
+                      MTrunc8 -> isVE d && isVGP a
+                      MTrunc16 -> isVE d && isVGP a
+                      MTrunc32 -> isVE d && isVInt a
+                 in if ok then next else Invalid "invalid Unary operands"
+              )
+          ICmp _ d a b -> checkNotSwitch (if isVE d && sameVGP a b then next else Invalid "invalid ICmp operands")
+          ICmpImm _ d a imm ->
+            checkNotSwitch
+              ( if isVE d && isVGP a && (if isVInt a then fitsImm32 imm else imm >= (0 - 2147483648) && imm <= 4294967295)
+                  then next
+                  else Invalid "invalid ICmpImm operands"
+              )
+          FCmp _ d a b -> checkNotSwitch (if isVE d && isVFP a && isVFP b then next else Invalid "invalid FCmp operands")
+          SelectVal d p a b ->
+            checkNotSwitch
+              ( if isVE p && ((sameVGP d a && sameVGP d b) || (isVFP d && isVFP a && isVFP b))
+                  then next
+                  else Invalid "invalid SelectVal operands"
+              )
+          Load w d base disp ->
+            checkNotSwitch
+              ( let okDst = if w == 64 then isVInt d || isVFP d else (w == 8 || w == 16 || w == 32) && isVE d
+                 in if okDst && isVInt base && fitsImm32 disp then next else Invalid "invalid Load"
+              )
+          Store w val base disp ->
+            checkNotSwitch
+              ( let okVal = if w == 64 then isVInt val || isVFP val else (w == 8 || w == 16 || w == 32) && isVE val
+                 in if okVal && isVInt base && fitsImm32 disp then next else Invalid "invalid Store"
+              )
+          BranchNZ p yes no -> checkNotSwitch (if isVGP p then twoEdges yes no else Invalid "invalid BranchNZ")
+          BranchCmp _ a b yes no -> checkNotSwitch (if sameVGP a b then twoEdges yes no else Invalid "invalid BranchCmp")
+          BranchCmpImm _ a imm yes no ->
+            checkNotSwitch
+              ( if isVGP a && (if isVInt a then fitsImm32 imm else imm >= (0 - 2147483648) && imm <= 4294967295)
+                  then twoEdges yes no
+                  else Invalid "invalid BranchCmpImm"
+              )
+          BranchTestImm _ a imm yes no ->
+            checkNotSwitch
+              ( if isVGP a && (if isVInt a then fitsImm32 imm else imm >= (0 - 2147483648) && imm <= 4294967295)
+                  then twoEdges yes no
+                  else Invalid "invalid BranchTestImm"
+              )
+          JumpIfEq a b target ->
+            if L.not (sameVGP a b)
+              then Invalid "invalid JumpIfEq"
+              else case pendingTmp of
+                Nothing -> edge target False True Nothing
+                Just v -> case virtualId b of
+                  Just u ->
+                    if u == v
+                      then edge target False True Nothing
+                      else Invalid "switch key constant not consumed by JumpIfEq"
+                  Nothing -> Invalid "switch key constant not consumed by JumpIfEq"
+          JumpIfEqImm a imm target ->
+            case pendingTmp of
+              Just _ -> Invalid "unconsumed switch key constant before JumpIfEqImm"
+              Nothing ->
+                if isVGP a && (if isVInt a then fitsImm32 imm else imm >= (0 - 2147483648) && imm <= 4294967295)
+                  then edge target False True Nothing
+                  else Invalid "invalid JumpIfEqImm"
+          Bump d bytes mask y n ->
+            checkNotSwitch
+              ( if isVInt d && validBump bytes mask && y /= n
+                  then twoEdges y n
+                  else Invalid "invalid nursery bump result or edges"
+              )
+          FrameIndex d _ _ -> checkNotSwitch (if isVInt d then next else Invalid "frame index must be an address")
+          Parallel pairs ->
+            checkNotSwitch
+              ( if unique (L.map L.fst pairs) && L.all validCopy pairs
+                  then next
+                  else Invalid "invalid or duplicate parallel copy"
+              )
+          Call result fn args ->
+            checkNotSwitch
+              ( if L.not (callResults result)
+                  then Invalid "invalid call result registers"
+                  else
+                    if L.length result > 1 && L.not (dualTargetOK policy (L.map L.snd result) fn)
+                      then Invalid "indirect or unverified dual-return call"
+                      else if targetOK fn && L.all typed args then next else Invalid "invalid call operands"
+              )
+          Tail fn args ->
+            checkNotSwitch
+              ( if L.length returns > 1 && L.not (dualTargetOK policy returns fn)
+                  then Invalid "indirect or unverified dual-return tail call"
+                  else if targetOK fn && L.all typed args then finish else Invalid "invalid tail call operands"
+              )
+          Return args ->
+            checkNotSwitch (if matches returns args then finish else Invalid "inconsistent machine return")
+
+cyclic :: IntMap [Int] -> Int -> Bool
+cyclic preds label =
+  let before n = IM.findWithDefault [] n preds
+      visit seen todo = case todo of
+        [] -> False
+        n : rest ->
+          if n == label
+            then True
+            else
+              if IS.member n seen
+                then visit seen rest
+                else visit (IS.insert n seen) (L.append (before n) rest)
+   in visit IS.empty (before label)
+
+checkBlock :: ReturnPolicy -> Analysis -> [LowType] -> () -> MachineBlock -> Either String ()
+checkBlock policy (Analysis _ blocks preds outputs _) returns _ (MachineBlock label code succs) =
+  let index i = case i of
+        FrameIndex _ _ _ -> True
+        _ -> False
+      err text = Left ("block " ++ showInt label ++ ": " ++ text)
+      outgoing = IM.findWithDefault IS.empty label outputs
+   in if L.not (L.all (\n -> IM.member n blocks) succs)
+        then err "unknown successor"
+        else
+          if L.any index code && cyclic preds label
+            then err "stack allocation inside a loop"
+            else case L.foldlStrict (instruction policy returns) (State False False Nothing IS.empty succs) code of
+              Invalid msg -> err msg
+              State True _ Nothing switchDefs [] ->
+                if IS.null (IS.intersection switchDefs outgoing)
+                  then Right ()
+                  else err "switch-tail temporary escapes block"
+              _ -> err "missing terminator or unused successor"
+
+-- Verify return arity and private dual-return declaration contract:
+-- Always reject > 2 returns.
+-- Under StrictReturns (production): reject public > 1 return on BOTH ABIs,
+-- and require any private 2-return definition to match validPrivateDualShape
+-- and its unit declaration.
+-- Under OptInPublicPair: permit SysV64 public 2-return for C pair tests;
+-- still reject ABIWin64 public > 1 return.
+validReturnArity :: CallingConv -> ReturnPolicy -> String -> Bool -> [LowType] -> Either String ()
+validReturnArity cc policy name isPublic returns =
+  if L.length returns > 2
+    then Left "more than two machine results"
+    else case policy of
+      StrictReturns privateDualTypes ->
+        if L.length returns > 1
+          then
+            if isPublic
+              then Left "public function has more than one return value"
+              else
+                if L.not (validPrivateDualShape returns)
+                  then Left "private dual-return function must return [LGc, LGc] or [LI64, LGc]"
+                  else case privateDualTypes name of
+                    Just declared ->
+                      if validPrivateDualShape declared && sameReturnTypes declared returns
+                        then Right ()
+                        else Left "private dual-return definition disagrees with unit declaration"
+                    Nothing -> Left "undeclared private dual-return definition"
+          else Right ()
+      OptInPublicPair -> case cc of
+        ABIWin64 ->
+          if isPublic && L.length returns > 1
+            then Left "Win64 public function has more than one return value"
+            else Right ()
+        ABISysV64 -> Right ()
+
+verifyMachine :: CallingConv -> ReturnPolicy -> MachineFunction -> Either String Ranges
+verifyMachine cc policy fn = L.mapEither (\(Analysis live _ _ _ _) -> live) (verifyAnalysis cc policy fn)
+
+verifyAnalysis :: CallingConv -> ReturnPolicy -> MachineFunction -> Either String Analysis
+verifyAnalysis cc policy fn = case fn of
+  MachineFunction name isPublic params returns body -> case body of
+    [] -> Left "machine function has no blocks"
+    MachineBlock first _ _ : _ ->
+      case validReturnArity cc policy name isPublic returns of
+        Left err -> Left err
+        Right () ->
+          let analysis = analyze cc fn
+           in case analysis of
+                Analysis _ _ _ _ False -> Left "unexpected physical register or inconsistent virtual register class"
+                Analysis _ blocks _ outputs True ->
+                  let inputs = IS.fromList (L.map L.fst params)
+                      outgoing = IM.findWithDefault IS.empty first outputs
+                   in if IM.size blocks /= L.length body
+                        then Left "duplicate machine label"
+                        else
+                          if IS.size inputs /= L.length params
+                            then Left "duplicate function parameter"
+                            else case IM.lookup first blocks of
+                              Nothing -> Left "missing entry summary"
+                              Just (Summary _ _ _ exposed defs _) ->
+                                let needed = IS.union exposed (IS.difference outgoing defs)
+                                 in if IS.null (IS.difference needed inputs)
+                                      then L.mapEither (\_ -> analysis) (L.foldEither (checkBlock policy analysis returns) () body)
+                                      else Left "undominated machine input"
+
+-- Independent allocation audit: verifies disjoint live intervals, ABI
+-- callee-save compliance, reserved scratch isolation (R10/R11/XMM15 on SysV,
+-- R10/R11/XMM5 and non-volatile XMM6..15 on Win64), and fixed-register
+-- clobber avoidance (RAX:RDX for DivRem, RCX for ShiftVar/Bump).
+allocationKey :: CallingConv -> Int -> Allocation -> Crossings -> Int -> Bool -> Either String Int
+allocationKey cc savedAtCall (Allocation homes slots saved) (Crossings acrossCall acrossDiv acrossRcx) v fp =
+  let crossCall = IS.member v acrossCall
+      crossDiv = IS.member v acrossDiv
+      crossRcx = IS.member v acrossRcx
+      pres = preserved cc
+      valid n mask = n >= 0 && n < 16 && andInt (bit n) mask /= 0
+   in case lookupReg v homes of
+        Nothing -> Left "missing register assignment"
+        Just (Spill n) -> if n >= 0 && n < slots then Right (32 + n) else Left "spill slot outside frame"
+        Just (GP n) ->
+          if fp || L.not (valid n general)
+            then Left "invalid general register assignment"
+            else
+              if crossCall && L.not (valid n pres) && L.not (valid n savedAtCall)
+                then Left "call would destroy a live value"
+                else
+                  if valid n pres && L.not (valid n saved)
+                    then Left "missing callee save"
+                    else
+                      if crossDiv && (n == 0 || n == 2)
+                        then Left "div/rem would clobber RAX or RDX"
+                        else
+                          if crossRcx && n == 1
+                            then Left "shift/bump would clobber RCX"
+                            else Right n
+        Just (FP n) ->
+          if fp && valid n (simd cc) && L.not crossCall
+            then Right (16 + n)
+            else Left "invalid SIMD register assignment"
+
+verifyAllocation :: CallingConv -> Ranges -> Allocation -> Either String ()
+verifyAllocation cc = verifyWithSaves cc 0
+
+verifyWithSaves :: CallingConv -> Int -> Ranges -> Allocation -> Either String ()
+verifyWithSaves cc savedAtCall live@(Ranges _ crossings) allocation =
+  verifyOrdered cc savedAtCall (orderIntervals live) crossings allocation
+
+verifyOrdered :: CallingConv -> Int -> Ordered -> Crossings -> Allocation -> Either String ()
+verifyOrdered cc savedAtCall (Ordered _ _ ordered) crossings allocation@(Allocation _ slots _) =
+  if slots < 0 || slots > 8388608
+    then Left "invalid spill slot count"
+    else
+      runST
+        ( stBind
+            (newSTArray (32 + slots) (0 - 1))
+            (\ends -> audit cc ends savedAtCall crossings allocation ordered)
+        )
+
+audit :: forall s. CallingConv -> STArray s Int -> Int -> Crossings -> Allocation -> [Entry] -> ST s (Either String ())
+audit cc ends savedAtCall crossings allocation entries = case entries of
+  [] -> stReturn (Right ())
+  Entry v (Interval start end fp _ _) : rest ->
+    case allocationKey cc savedAtCall allocation crossings v fp of
+      Left err -> stReturn (Left err)
+      Right key ->
+        stBind
+          (readSTArray ends key)
+          ( \previous ->
+              if previous >= start
+                then stReturn (Left "overlapping register assignments")
+                else stBind (writeSTArray ends key end) (\_ -> audit cc ends savedAtCall crossings allocation rest)
+          )
+
+-- Exhaustive destination-register checks (no catch-all wildcard so adding
+-- a new X64Inst constructor forces explicit classification under -Werror).
+isRSPReg :: X64Reg -> Bool
+isRSPReg r = case r of
+  R 4 -> True
+  E 4 -> True
+  _ -> False
+
+writesRSP :: X64Inst -> Bool
+writesRSP inst = case inst of
+  XLabel _ -> False
+  XJmp _ -> False
+  XJcc _ _ -> False
+  XCallSym _ -> False
+  XJmpSym _ -> False
+  XCallReg _ -> False
+  XJmpReg _ -> False
+  XRet -> False
+  XNop -> False
+  XUd2 -> False
+  XLeaSym d _ -> isRSPReg d
+  XLoadGotSym d _ -> isRSPReg d
+  XLea d _ _ -> isRSPReg d
+  XLeaIdx d _ _ _ _ -> isRSPReg d
+  XPush _ -> False
+  XPop d -> isRSPReg d
+  XMov d _ -> isRSPReg d
+  XMovImm32 d _ -> isRSPReg d
+  XMovAbs d _ -> isRSPReg d
+  XLoad _ d _ _ -> isRSPReg d
+  XStore _ _ _ _ -> False
+  XStoreImm _ _ _ _ -> False
+  XAdd d _ -> isRSPReg d
+  XSub d _ -> isRSPReg d
+  XAnd d _ -> isRSPReg d
+  XOr d _ -> isRSPReg d
+  XXor d _ -> isRSPReg d
+  XCmp _ _ -> False
+  XTest _ _ -> False
+  XAddI d _ -> isRSPReg d
+  XSubI d _ -> isRSPReg d
+  XAndI d _ -> isRSPReg d
+  XOrI d _ -> isRSPReg d
+  XXorI d _ -> isRSPReg d
+  XCmpI _ _ -> False
+  XTestI _ _ -> False
+  XImul d _ -> isRSPReg d
+  XImulI d _ _ -> isRSPReg d
+  XNeg d -> isRSPReg d
+  XNot d -> isRSPReg d
+  XCqo -> False
+  XCdq -> False
+  XIdiv _ -> False
+  XDiv _ -> False
+  XShlI d _ -> isRSPReg d
+  XShrI d _ -> isRSPReg d
+  XSarI d _ -> isRSPReg d
+  XShlCL d -> isRSPReg d
+  XShrCL d -> isRSPReg d
+  XSarCL d -> isRSPReg d
+  XSetCC _ d -> isRSPReg d
+  XCmov _ d _ -> isRSPReg d
+  XMovZX8 d _ -> isRSPReg d
+  XMovZX16 d _ -> isRSPReg d
+  XMovSX8 d _ -> isRSPReg d
+  XMovSX16 d _ -> isRSPReg d
+  XMovSXD d _ -> isRSPReg d
+  XBsr d _ -> isRSPReg d
+  XBsf d _ -> isRSPReg d
+  XPopcnt d _ -> isRSPReg d
+  XBswap d -> isRSPReg d
+  XMovSD _ _ -> False
+  XAddSD _ _ -> False
+  XSubSD _ _ -> False
+  XMulSD _ _ -> False
+  XDivSD _ _ -> False
+  XSqrtSD _ _ -> False
+  XUcomisd _ _ -> False
+  XXorPD _ _ -> False
+  XAddSDM _ _ _ -> False
+  XSubSDM _ _ _ -> False
+  XMulSDM _ _ _ -> False
+  XDivSDM _ _ _ -> False
+  XUcomisdM _ _ _ -> False
+  XCvtsi2sd _ _ -> False
+  XCvttsd2si d _ -> isRSPReg d
+  XMovqToXmm _ _ -> False
+  XMovqFromXmm d _ -> isRSPReg d
+
+isWin64NonVolXMM :: X64Reg -> Bool
+isWin64NonVolXMM r = case r of
+  XMM n -> n >= 6
+  _ -> False
+
+writesWin64NonVolXMM :: X64Inst -> Bool
+writesWin64NonVolXMM inst = case inst of
+  XLabel _ -> False
+  XJmp _ -> False
+  XJcc _ _ -> False
+  XCallSym _ -> False
+  XJmpSym _ -> False
+  XCallReg _ -> False
+  XJmpReg _ -> False
+  XRet -> False
+  XNop -> False
+  XUd2 -> False
+  XLeaSym _ _ -> False
+  XLoadGotSym _ _ -> False
+  XLea _ _ _ -> False
+  XLeaIdx _ _ _ _ _ -> False
+  XPush _ -> False
+  XPop _ -> False
+  XMov _ _ -> False
+  XMovImm32 _ _ -> False
+  XMovAbs _ _ -> False
+  XLoad _ d _ _ -> isWin64NonVolXMM d
+  XStore _ _ _ _ -> False
+  XStoreImm _ _ _ _ -> False
+  XAdd _ _ -> False
+  XSub _ _ -> False
+  XAnd _ _ -> False
+  XOr _ _ -> False
+  XXor _ _ -> False
+  XCmp _ _ -> False
+  XTest _ _ -> False
+  XAddI _ _ -> False
+  XSubI _ _ -> False
+  XAndI _ _ -> False
+  XOrI _ _ -> False
+  XXorI _ _ -> False
+  XCmpI _ _ -> False
+  XTestI _ _ -> False
+  XImul _ _ -> False
+  XImulI _ _ _ -> False
+  XNeg _ -> False
+  XNot _ -> False
+  XCqo -> False
+  XCdq -> False
+  XIdiv _ -> False
+  XDiv _ -> False
+  XShlI _ _ -> False
+  XShrI _ _ -> False
+  XSarI _ _ -> False
+  XShlCL _ -> False
+  XShrCL _ -> False
+  XSarCL _ -> False
+  XSetCC _ _ -> False
+  XCmov _ _ _ -> False
+  XMovZX8 _ _ -> False
+  XMovZX16 _ _ -> False
+  XMovSX8 _ _ -> False
+  XMovSX16 _ _ -> False
+  XMovSXD _ _ -> False
+  XBsr _ _ -> False
+  XBsf _ _ -> False
+  XPopcnt _ _ -> False
+  XBswap _ -> False
+  XMovSD d _ -> isWin64NonVolXMM d
+  XAddSD d _ -> isWin64NonVolXMM d
+  XSubSD d _ -> isWin64NonVolXMM d
+  XMulSD d _ -> isWin64NonVolXMM d
+  XDivSD d _ -> isWin64NonVolXMM d
+  XSqrtSD d _ -> isWin64NonVolXMM d
+  XUcomisd _ _ -> False
+  XXorPD d _ -> isWin64NonVolXMM d
+  XAddSDM d _ _ -> isWin64NonVolXMM d
+  XSubSDM d _ _ -> isWin64NonVolXMM d
+  XMulSDM d _ _ -> isWin64NonVolXMM d
+  XDivSDM d _ _ -> isWin64NonVolXMM d
+  XUcomisdM _ _ _ -> False
+  XCvtsi2sd d _ -> isWin64NonVolXMM d
+  XCvttsd2si _ _ -> False
+  XMovqToXmm d _ -> isWin64NonVolXMM d
+  XMovqFromXmm _ _ -> False
+
+-- Verify physical stack discipline, 16-byte RSP alignment, Win64 32-byte
+-- shadow space on calls, and Win64 non-volatile XMM6..15 preservation.
+-- `depth` tracks total bytes subtracted from RSP_entry (8*k + S).
+-- `subDepth` tracks bytes subtracted via `sub rsp, S` (excluding register pushes),
+-- so Win64 never counts pushed callee-saved registers as call shadow space.
+depthAt :: CallingConv -> Maybe F.Positioned -> Int -> Int -> Int -> Int -> Bool -> [X64Inst] -> Either String ()
+depthAt cc positions depth subDepth entryDepth entrySub terminated code = case code of
+  [] -> if terminated then Right () else Left "physical function falls through"
+  i : rest ->
+    let checkNonVol body = case cc of
+          ABIWin64 ->
+            if writesWin64NonVolXMM i
+              then Left "Win64 physical instruction writes non-volatile XMM6..XMM15"
+              else body
+          ABISysV64 -> body
+        jump label end =
+          if entryDepth >= 0 && (depth /= entryDepth || subDepth /= entrySub)
+            then Left "branch with unbalanced stack"
+            else case positions of
+              Nothing -> depthAt cc positions depth subDepth depth subDepth end rest
+              Just ready -> case IM.lookup label (F.labelTable ready) of
+                Nothing -> Left ("unbound machine label " ++ showInt label)
+                Just pc ->
+                  if pc >= F.codeSize ready
+                    then Left "branch beyond function"
+                    else depthAt cc positions depth subDepth depth subDepth end rest
+        callCheck =
+          if remInt (depth + 8) 16 /= 0
+            then Left "call with misaligned RSP (need (8 + depth) === 0 mod 16)"
+            else case cc of
+              ABIWin64 ->
+                if subDepth < 32
+                  then Left "Win64 call missing 32-byte shadow space"
+                  else depthAt cc positions depth subDepth entryDepth entrySub False rest
+              ABISysV64 -> depthAt cc positions depth subDepth entryDepth entrySub False rest
+        exit =
+          if depth /= 0 || subDepth /= 0
+            then Left "return or tail jump with unbalanced stack"
+            else depthAt cc positions 0 0 entryDepth entrySub True rest
+     in checkNonVol
+          ( case i of
+              XLabel _ ->
+                if entryDepth < 0
+                  then depthAt cc positions depth subDepth depth subDepth False rest
+                  else
+                    if terminated || (depth == entryDepth && subDepth == entrySub)
+                      then depthAt cc positions entryDepth entrySub entryDepth entrySub False rest
+                      else Left "block entered at inconsistent stack depth"
+              XPush _ ->
+                if subDepth /= 0
+                  then Left "push after sub rsp"
+                  else depthAt cc positions (depth + 8) 0 entryDepth entrySub False rest
+              XPop r ->
+                if isRSPReg r
+                  then Left "unexpected write to RSP"
+                  else
+                    if subDepth /= 0 || depth < 8
+                      then Left "invalid pop stack state"
+                      else depthAt cc positions (depth - 8) 0 entryDepth entrySub False rest
+              XSubI (R 4) n ->
+                if n < 0
+                  then Left "negative sub rsp amount"
+                  else depthAt cc positions (depth + n) (subDepth + n) entryDepth entrySub False rest
+              XAddI (R 4) n ->
+                if n < 0 || n > subDepth || n > depth
+                  then Left "invalid add rsp amount"
+                  else depthAt cc positions (depth - n) (subDepth - n) entryDepth entrySub False rest
+              XCallSym _ -> callCheck
+              XCallReg _ -> callCheck
+              XRet -> exit
+              XJmpSym _ -> exit
+              XJmpReg _ -> exit
+              XUd2 -> depthAt cc positions depth subDepth entryDepth entrySub True rest
+              _ ->
+                if writesRSP i
+                  then Left "unexpected write to RSP"
+                  else case Layout.branch i of
+                    Layout.Unconditional label -> jump label True
+                    Layout.Conditional label _ -> jump label False
+                    Layout.Ordinary -> depthAt cc positions depth subDepth entryDepth entrySub terminated rest
+          )
+
+verifyPositioned :: CallingConv -> F.Positioned -> Either String ()
+verifyPositioned cc ready = depthAt cc (Just ready) 0 0 (0 - 1) (0 - 1) False (F.stream ready)
+
+verifyDepth :: CallingConv -> Int -> Int -> Bool -> [X64Inst] -> Either String ()
+verifyDepth cc depth entry terminated code = depthAt cc Nothing depth 0 entry 0 terminated code
+
+verifyStack :: CallingConv -> [X64Inst] -> Either String ()
+verifyStack cc code = depthAt cc Nothing 0 0 (0 - 1) (0 - 1) False code
+
+verifyPhysical :: CallingConv -> [X64Inst] -> Either String ()
+verifyPhysical cc code = case verifyStack cc code of
+  Left err -> Left err
+  Right () -> L.mapEither (\_ -> ()) (F.encodeFunction F.emptyCode code)

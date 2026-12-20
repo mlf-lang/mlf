@@ -85,7 +85,7 @@ def run(args, directory):
     host = build / "emit"
     source = HERE / "Emit.hs"
     subprocess.run([
-        "ghc", "-j1", "-O0", "-v0", "-Wno-deprecations", "-Wno-star-is-type",
+        args.ghc, "-j1", "-O0", "-v0", "-Wno-deprecations", "-Wno-star-is-type",
         "-Werror=incomplete-patterns", "-Werror=incomplete-uni-patterns",
         "-i" + str(ROOT / "host/ghc"), *["-i" + str(p) for p in paths],
         "-outputdir", build, "-I" + str(ROOT / "runtime"), source,
@@ -93,7 +93,11 @@ def run(args, directory):
         "-o", host,
     ], cwd=build, check=True)
     is_linux = platform.system() == "Linux"
-    target_args = ["aarch64-unknown-linux-gnu"] if is_linux else []
+    if is_linux:
+        arch = platform.machine().lower()
+        target_args = ["x86_64-unknown-linux-gnu"] if arch in ("x86_64", "amd64") else ["aarch64-unknown-linux-gnu"]
+    else:
+        target_args = []
     ghc = generate(directory, [host, *target_args], "ghc")
     seed = [args.emlf.resolve(), "--no-prelude"]
     for path in paths:
@@ -112,6 +116,7 @@ def run(args, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("emlf", type=Path)
+    parser.add_argument("--ghc", default="ghc")
     parser.add_argument("-i", "--include", type=Path, action="append", default=[])
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()

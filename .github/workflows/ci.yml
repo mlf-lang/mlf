@@ -556,6 +556,39 @@ jobs:
       - name: Qualify hosted tuple and list interpreter and LLVM parity
         if: matrix.preparation == 'routine'
         run: python3 -B tools/testing/run.py tuple-list-native -- "$PWD/.mlf-build/shared-ghc/bin/emlf" .mlf-build/tuple-list-runtime
+      - name: Qualify Linux x86_64 NCG encoder, machine and runtime oracles
+        if: matrix.preparation == 'routine'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          source tools/release/native-environment.sh
+          if ! command -v llvm-objdump >/dev/null 2>&1 && ! compgen -G '/usr/lib/llvm-*/bin/llvm-objdump' >/dev/null; then
+            sources=/etc/apt/sources.list.d/ubuntu.sources
+            test -s "$sources"
+            apt_options=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=/dev/null)
+            sudo apt-get "${apt_options[@]}" update --error-on=any --no-list-cleanup
+            sudo apt-get "${apt_options[@]}" install -y llvm
+          fi
+          clang --version | head -n 1
+          echo "host_triple=$(clang -dumpmachine)"
+          emlf="$PWD/.mlf-build/shared-ghc/bin/emlf"
+          ghc_bin="$(command -v ghc)"
+          python3 -B tests/ncg-x86_64-encode/run.py --ghc "$ghc_bin"
+          python3 -B tests/ncg-machine/run.py "$emlf" --ghc "$ghc_bin"
+          python3 -B tests/ncg-runtime/run.py "$emlf" --ghc "$ghc_bin"
+          probe_dir="$PWD/.mlf-build/ncg-x86_64-probe"
+          rm -rf "$probe_dir"
+          mkdir -p "$probe_dir"
+          MLF_RUNTIME="$PWD/runtime/mlf_runtime.c" "$emlf" build --backend=mlf-ncg --no-prelude \
+            tests/ncg-effects/Parts.hs -o "$probe_dir/parts-normal" --build-dir "$probe_dir/normal"
+          MLF_RUNTIME="$PWD/runtime/mlf_runtime.c" MLF_NCG_PROFILE=1 "$emlf" build --backend=mlf-ncg --no-prelude \
+            tests/ncg-effects/Parts.hs -o "$probe_dir/parts-profile" --build-dir "$probe_dir/profile"
+          cmp "$probe_dir/normal/program.o" "$probe_dir/profile/program.o"
+          sha256sum "$probe_dir/normal/program.o" "$probe_dir/profile/program.o"
+          nm "$probe_dir/normal/program.o" | grep -E ' t mlf\.parts\.'
+          test "$("$probe_dir/parts-normal" 4)" = "$(printf '28\n28')"
+          test "$("$probe_dir/parts-normal" -3)" = "$(printf '%s\n%s' -15 -15)"
+          test "$("$probe_dir/parts-profile" 4)" = "$(printf '28\n28')"
       - name: Qualify exact maintained Figure12 fixtures
         id: routine_fixtures
         if: matrix.preparation == 'routine'

@@ -28,6 +28,10 @@ import Bootstrap.NCG.MachO
 import qualified Bootstrap.NCG.Machine as M
 import qualified Bootstrap.NCG.MachineVerify as V
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.X86_64.Lower as X86Lower
+import qualified Bootstrap.NCG.X86_64.MachineVerify as X86Verify
+import qualified Bootstrap.NCG.X86_64.Physical as X64
+import qualified Bootstrap.NCG.X86_64.Profile as X86Profile
 import Bootstrap.Native.LowIR
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
@@ -585,6 +589,49 @@ pairWords =
         (LRet [LReg 5])
     ]
 
+-- Keep 4th GP argument (RCX on SysV64) live across LTryBump and variable shift.
+rcxAcrossBump :: LowFunction
+rcxAcrossBump =
+  LowFunction
+    "rcxAcrossBump"
+    True
+    [(0, LI64), (1, LI64), (2, LI64), (3, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [] (LTryBump 16 1 2 1),
+      LowBlock 1 [] [LBin 4 LI64 LAdd (LReg 0) (LReg 3)] (LRet [LReg 4]),
+      LowBlock
+        2
+        [(5, LPtr)]
+        [ LStore LI64 (LImm 268) (LReg 5) 0,
+          LStore LI64 (LReg 3) (LReg 5) 8,
+          LBin 6 LI64 LShl (LReg 1) (LReg 2),
+          LBin 7 LI64 LAdd (LReg 6) (LReg 3),
+          LBin 8 LI64 LAdd (LReg 7) (LReg 0)
+        ]
+        (LRet [LReg 8])
+    ]
+
+-- Return bit 0 = LFOEq(a, b), bit 1 = LFOLt(a, b) (both 0 for NaN).
+nanOrdered :: LowFunction
+nanOrdered =
+  LowFunction
+    "nanOrdered"
+    True
+    [(0, LF64), (1, LF64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCmp 2 LF64 LFOEq (LReg 0) (LReg 1),
+          LCmp 3 LF64 LFOLt (LReg 0) (LReg 1),
+          LUnary 4 LI64 (LZExt LI1) (LReg 2),
+          LUnary 5 LI64 (LZExt LI1) (LReg 3),
+          LBin 6 LI64 LShl (LReg 5) (LImm 1),
+          LBin 7 LI64 LOr (LReg 4) (LReg 6)
+        ]
+        (LRet [LReg 7])
+    ]
+
 fixture :: [LowFunction]
 fixture =
   [ reverseEdge,
@@ -611,6 +658,8 @@ fixture =
     pressure,
     pressureBump 32 3 [],
     sharedBump,
+    rcxAcrossBump,
+    nanOrdered,
     pairWords,
     mixed,
     floats,
@@ -1018,6 +1067,12 @@ emitOneElf obj fn = case fn of
     Left err -> Left err
     Right code -> ELF.addPositioned name Exported code obj
 
+emitOneX86Elf :: ELF.X86_64Object -> LowFunction -> Either String ELF.X86_64Object
+emitOneX86Elf obj fn = case fn of
+  LowFunction name _ _ _ _ -> case X86Lower.lowerPositionedOptInPair X64.ABISysV64 fn of
+    Left err -> Left err
+    Right code -> ELF.addX86_64Positioned name Exported code obj
+
 abiOffsetChecks :: Bool
 abiOffsetChecks =
   let stackOffsets places = case places of
@@ -1028,9 +1083,11 @@ abiOffsetChecks =
       linux = Frame.argumentsFor Frame.LinuxAAPCS64 stackTypes
    in case (darwin, linux) of
         (Frame.Arguments dPlaces dTotal, Frame.Arguments lPlaces lTotal) ->
-          dTotal == 27
+          dTotal
+            == 27
             && L.eqList (==) (stackOffsets dPlaces) [0, 2, 4, 8, 16, 24, 26]
-            && lTotal == 56
+            && lTotal
+            == 56
             && L.eqList (==) (stackOffsets lPlaces) [0, 8, 16, 24, 32, 40, 48]
 
 -- Exercise large excess stack-argument lists (8 GP regs + 40000 stack slots)
@@ -1050,10 +1107,16 @@ largeArgStackCheck =
       alloc = A.Allocation (A.Indexed 0 total (\_ -> Just (A.GP 19))) 0 0
       frame = Frame.Frame [] 64 0 IM.empty expectedBytes False
       checkPlaces count lastOff remaining =
-        seq count (seq lastOff (case remaining of
-          [] -> count == total && lastOff == expectedLast
-          Frame.Stack off : rest -> checkPlaces (count + 1) off rest
-          Frame.Register _ : rest -> checkPlaces (count + 1) lastOff rest))
+        seq
+          count
+          ( seq
+              lastOff
+              ( case remaining of
+                  [] -> count == total && lastOff == expectedLast
+                  Frame.Stack off : rest -> checkPlaces (count + 1) off rest
+                  Frame.Register _ : rest -> checkPlaces (count + 1) lastOff rest
+              )
+          )
       countInsts c inst = seq inst (c + 1)
       checkAbi abi =
         let env = LowerMoves.Env abi alloc frame Nothing
@@ -1088,6 +1151,27 @@ checkProfile = do
       if frame >= 64 && frame % 16 == 0
         then ioReturn ()
         else panic ("incorrect Linux AAPCS64 stack frame size: " ++ showInt frame)
+  x86Deep <- X86Profile.profilePositionedWith X64.ABISysV64 X86Verify.OptInPublicPair profile pressure
+  x86Cold <- X86Profile.profilePositionedWith X64.ABISysV64 X86Verify.OptInPublicPair profile guarded
+  x86Stack <- X86Profile.profilePositionedWith X64.ABISysV64 X86Verify.OptInPublicPair profile stackFromZero
+  case x86Deep of
+    Left err -> panic err
+    Right (X86Profile.Measured _ stores loads frame, _) ->
+      if stores >= 22 && loads >= 22 && frame >= 70000 && (frame + 8) % 16 == 0
+        then ioReturn ()
+        else panic "incorrect x86_64 spill or frame counts"
+  case x86Cold of
+    Left err -> panic err
+    Right (X86Profile.Measured _ stores loads frame, _) ->
+      if stores == 0 && loads == 0 && frame >= 24 && (frame + 8) % 16 == 0
+        then ioReturn ()
+        else panic "incorrect x86_64 deferred frame counts"
+  case x86Stack of
+    Left err -> panic err
+    Right (X86Profile.Measured _ _ _ frame, _) ->
+      if frame >= 72 && (frame + 8) % 16 == 0
+        then ioReturn ()
+        else panic ("incorrect Linux x86_64 stack frame size: " ++ showInt frame)
 
 main :: IO ()
 main = do
@@ -1107,10 +1191,19 @@ main = do
         case result of
           Left err -> panic err
           Right () -> ioReturn ()
-    else case L.foldEither emitOne emptyObject funcs of
-      Left err -> panic err
-      Right obj -> do
-        result <- writeObject "generated.o" obj
-        case result of
+    else
+      if eqString targetArg "x86_64-unknown-linux-gnu"
+        then case L.foldEither emitOneX86Elf ELF.emptyX86_64Object funcs of
           Left err -> panic err
-          Right () -> ioReturn ()
+          Right obj -> do
+            result <- ELF.writeX86_64Object "generated.o" obj
+            case result of
+              Left err -> panic err
+              Right () -> ioReturn ()
+        else case L.foldEither emitOne emptyObject funcs of
+          Left err -> panic err
+          Right obj -> do
+            result <- writeObject "generated.o" obj
+            case result of
+              Left err -> panic err
+              Right () -> ioReturn ()

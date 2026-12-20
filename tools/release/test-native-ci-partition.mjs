@@ -362,7 +362,8 @@ function verifyPartition(value) {
   }
   const routine=['tests/shared-host/run.py','tools/release/source-smoke.sh',
     'tools/shared/run_direct.py','tools/shared/test_figure12_direct.py','tools/release/test-tuple-list.sh',
-    'tools/release/native-ci.sh pr-smoke','tools/shared/test_build_strategies.py'];
+    'tools/release/native-ci.sh pr-smoke','tools/shared/test_build_strategies.py',
+    'tests/ncg-x86_64-encode/run.py'];
   const optimizedShards={
     'tools/performance/datatype-context/run_controls.py':'graphs',
     'tools/performance/contract-context/run_controls.py':'graphs',

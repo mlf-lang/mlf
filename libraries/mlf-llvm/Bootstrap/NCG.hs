@@ -22,6 +22,11 @@ import qualified Bootstrap.NCG.MachO as MachO
 import Bootstrap.NCG.Object
 import qualified Bootstrap.NCG.Profile as Stats
 import qualified Bootstrap.NCG.Target as Target
+import qualified Bootstrap.NCG.X86_64.Fixup as X64F
+import qualified Bootstrap.NCG.X86_64.Lower as X86
+import qualified Bootstrap.NCG.X86_64.MachineVerify as X86Verify
+import qualified Bootstrap.NCG.X86_64.Physical as X64
+import qualified Bootstrap.NCG.X86_64.Profile as X86P
 import qualified Bootstrap.Native.Helpers as H
 import Bootstrap.Native.LowIR
 import qualified Bootstrap.Native.Lower as Lower
@@ -34,10 +39,13 @@ import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
 
--- The object accumulates encoded words, symbols and fixups only. The
--- helper set tracks reachable private runtime routines as functions leave
--- the pipeline. No textual or external code generator is involved.
+-- Each production pipeline keeps a monomorphic object accumulator and
+-- lowering path so there is zero cross-ISA typeclass overhead.
 data Assembly = Assembly MachO.Object (Set String)
+
+data ElfAssembly = ElfAssembly ELF.Object (Set String)
+
+data X86ElfAssembly = X86ElfAssembly ELF.X86_64Object (Set String)
 
 support :: Map String R.Signature
 support = M.fromList compareString (L.append R.runtimeFunctions H.helperFunctions)
@@ -49,6 +57,21 @@ validate declarations fn =
         Nothing -> M.lookup compareString target declarations
    in Verify.verifyLow signature fn
 
+-- Derive the unit's declared private dual-return workers directly from
+-- Native.Lower's declaration table (never by symbol prefix). Only
+-- validPrivateDualShape ([LGc, LGc] or [LI64, LGc]) entries are admitted.
+privateDualReturns :: Map String R.Signature -> String -> Maybe [LowType]
+privateDualReturns declarations name = case M.lookup compareString name declarations of
+  Just (R.Signature _ rets) ->
+    if X86Verify.validPrivateDualShape rets then Just rets else Nothing
+  Nothing -> Nothing
+
+reachableFor :: Set String -> [Static] -> [LowFunction]
+reachableFor needed definitions =
+  let used = L.foldlStrict H.includeHelper needed (L.concatMap H.staticSymbols definitions)
+   in L.filter (\fn -> S.member compareString (H.helperName fn) used) H.helperDefinitions
+
+-- Monomorphic Darwin ARM64 Mach-O pipeline.
 encode :: Assembly -> LowFunction -> Positioned -> Either String Assembly
 encode (Assembly obj needed) fn@(LowFunction name public _ _ _) code =
   let visibility = if public then Exported else Local
@@ -66,9 +89,7 @@ emitFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
     Right code -> encode assembly fn code
 
 reachable :: Assembly -> [Static] -> [LowFunction]
-reachable (Assembly _ needed) definitions =
-  let used = L.foldlStrict H.includeHelper needed (L.concatMap H.staticSymbols definitions)
-   in L.filter (\fn -> S.member compareString (H.helperName fn) used) H.helperDefinitions
+reachable (Assembly _ needed) = reachableFor needed
 
 addStatics :: Assembly -> [Static] -> Either String MachO.Object
 addStatics (Assembly obj _) definitions =
@@ -82,24 +103,6 @@ finishUnit assembly definitions = do
 start :: Assembly
 start = Assembly MachO.emptyObject S.empty
 
-emitObject :: PreparedNativeUnit -> IO (Either String NativeObject)
-emitObject = emitObjectFor Target.defaultTarget
-
-emitObjectFor :: Target.Target -> PreparedNativeUnit -> IO (Either String NativeObject)
-emitObjectFor target unit = do
-  option <- getEnv "MLF_NCG_PROFILE"
-  if eqString option "1" then profileObjectFor target unit else emitNormalFor target unit
-
-emitNormalFor :: Target.Target -> PreparedNativeUnit -> IO (Either String NativeObject)
-emitNormalFor target unit = case target of
-  Target.TargetDarwinArm64 -> emitNormal unit
-  Target.TargetLinuxArm64 -> emitElfNormal unit
-
-profileObjectFor :: Target.Target -> PreparedNativeUnit -> IO (Either String NativeObject)
-profileObjectFor target unit = case target of
-  Target.TargetDarwinArm64 -> profileObject unit
-  Target.TargetLinuxArm64 -> profileElfObject unit
-
 emitNormal :: PreparedNativeUnit -> IO (Either String NativeObject)
 emitNormal unit =
   case Lower.foldNative (\s acc fn -> emitFunction s acc (Specialize.specialize fn)) start unit of
@@ -111,81 +114,7 @@ emitNormal unit =
           answer <- MachO.objectBytes obj
           ioReturn (L.mapEither (\bytes -> NativeObject bytes exports refs) answer)
 
--- Timing uses the same stream, specializer, checkers and object writer.
--- The tally includes private helpers. They already contain LowIR and must
--- not be run through helper specialization again.
-data Progress = Progress !Assembly !Stats.Tally
-
-profileFunction :: Maybe Host.PhaseProfile -> Map String R.Signature -> Progress -> LowFunction -> IO (Either String Progress)
-profileFunction profile signatures (Progress assembly stats) fn = do
-  checked <- Host.phaseValue profile "verify_ms" (Host.phaseEither P.force) (validate signatures fn)
-  case checked of
-    Left msg -> ioReturn (Left msg)
-    Right () -> do
-      result <- P.profilePositioned profile fn
-      case result of
-        Left msg -> ioReturn (Left msg)
-        Right (measured, code) -> do
-          made <- Host.phaseValue profile "encode_ms" (Host.phaseEither P.force) (encode assembly fn code)
-          case made of
-            Left msg -> ioReturn (Left msg)
-            Right obj -> let after = Progress obj (Stats.record stats fn measured) in seq after (ioReturn (Right after))
-
-profileHelpers :: Maybe Host.PhaseProfile -> Progress -> [LowFunction] -> IO (Either String Progress)
-profileHelpers profile progress helpers = case helpers of
-  [] -> ioReturn (Right progress)
-  fn : more -> do
-    result <- profileFunction profile M.empty progress fn
-    case result of
-      Left msg -> ioReturn (Left msg)
-      Right after -> profileHelpers profile after more
-
-profileFinish :: Maybe Host.PhaseProfile -> Progress -> [Static] -> IO (Either String ByteArray)
-profileFinish profile state@(Progress assembly _) definitions = do
-  helpers <- Host.phaseValue profile "low_ms" (P.demandList Stats.low) (reachable assembly definitions)
-  done <- profileHelpers profile state helpers
-  case done of
-    Left msg -> ioReturn (Left msg)
-    Right (Progress functions stats) -> do
-      obj <- Host.phaseValue profile "statics_ms" (Host.phaseEither P.force) (addStatics functions definitions)
-      case obj of
-        Left msg -> ioReturn (Left msg)
-        Right complete -> do
-          answer <- Host.phaseIO profile "object_ms" (MachO.objectBytes complete)
-          case answer of
-            Left msg -> ioReturn (Left msg)
-            Right bytes -> do
-              size <- lengthByteArray bytes
-              Stats.report profile stats (L.length definitions) size
-              ioReturn (Right bytes)
-
-profileStream :: Maybe Host.PhaseProfile -> Map String R.Signature -> Progress -> Either String Lower.Step -> IO (Either String NativeObject)
-profileStream profile signatures state next = do
-  result <- Host.phaseValue profile "low_ms" (Host.phaseEither Stats.step) next
-  case result of
-    Left msg -> ioReturn (Left msg)
-    Right (Lower.Complete definitions exports refs) -> do
-      answer <- profileFinish profile state definitions
-      ioReturn (L.mapEither (\bytes -> NativeObject bytes exports refs) answer)
-    Right (Lower.Emit fn rest) -> do
-      specialized <- Host.phaseValue profile "specialize_ms" Stats.low (Specialize.specialize fn)
-      made <- profileFunction profile signatures state specialized
-      case made of
-        Left msg -> ioReturn (Left msg)
-        Right after -> profileStream profile signatures after rest
-
-profileObject :: PreparedNativeUnit -> IO (Either String NativeObject)
-profileObject unit = do
-  profile <- Host.newPhaseProfile Stats.labels
-  ready <- Host.phaseValue profile "force_prepared_ms" LLVM.demandNativeUnit unit
-  lowered <- Host.phaseValue profile "workers_ms" (Host.phaseEither Stats.stream) (Lower.streamNative ready)
-  case lowered of
-    Left msg -> ioReturn (Left msg)
-    Right (Lower.NativeStream signatures cursor) -> profileStream profile signatures (Progress start Stats.empty) cursor
-
--- Monomorphic Linux ARM64 ELF64 pipeline (no cross-ISA or cross-format dispatch overhead).
-data ElfAssembly = ElfAssembly ELF.Object (Set String)
-
+-- Monomorphic Linux ARM64 ELF64 pipeline.
 encodeElf :: ElfAssembly -> LowFunction -> Positioned -> Either String ElfAssembly
 encodeElf (ElfAssembly obj needed) fn@(LowFunction name public _ _ _) code =
   let visibility = if public then Exported else Local
@@ -203,9 +132,7 @@ emitElfFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
     Right code -> encodeElf assembly fn code
 
 reachableElf :: ElfAssembly -> [Static] -> [LowFunction]
-reachableElf (ElfAssembly _ needed) definitions =
-  let used = L.foldlStrict H.includeHelper needed (L.concatMap H.staticSymbols definitions)
-   in L.filter (\fn -> S.member compareString (H.helperName fn) used) H.helperDefinitions
+reachableElf (ElfAssembly _ needed) = reachableFor needed
 
 addElfStatics :: ElfAssembly -> [Static] -> Either String ELF.Object
 addElfStatics (ElfAssembly obj _) definitions =
@@ -230,71 +157,164 @@ emitElfNormal unit =
           answer <- ELF.objectBytes obj
           ioReturn (L.mapEither (\bytes -> NativeObject bytes exports refs) answer)
 
-data ElfProgress = ElfProgress !ElfAssembly !Stats.Tally
+-- Monomorphic Linux x86_64 SysV64 ELF64 pipeline.
+encodeX86Elf :: X86ElfAssembly -> LowFunction -> X64F.Positioned -> Either String X86ElfAssembly
+encodeX86Elf (X86ElfAssembly obj needed) fn@(LowFunction name public _ _ _) code =
+  let visibility = if public then Exported else Local
+   in case ELF.addX86_64Positioned name visibility code obj of
+        Left err -> Left (name ++ ": object emission: " ++ err)
+        Right after ->
+          let used = L.foldlStrict H.includeHelper needed (H.referencedSymbols fn)
+           in seq used (seq after (Right (X86ElfAssembly after used)))
 
-profileElfFunction :: Maybe Host.PhaseProfile -> Map String R.Signature -> ElfProgress -> LowFunction -> IO (Either String ElfProgress)
-profileElfFunction profile signatures (ElfProgress assembly stats) fn = do
-  checked <- Host.phaseValue profile "verify_ms" (Host.phaseEither P.force) (validate signatures fn)
-  case checked of
+emitX86ElfFunction :: Map String R.Signature -> X86ElfAssembly -> LowFunction -> Either String X86ElfAssembly
+emitX86ElfFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
+  validate declarations fn
+  case X86.lowerPositioned X64.ABISysV64 (privateDualReturns declarations) fn of
+    Left err -> Left (name ++ ": machine lowering: " ++ err)
+    Right code -> encodeX86Elf assembly fn code
+
+reachableX86Elf :: X86ElfAssembly -> [Static] -> [LowFunction]
+reachableX86Elf (X86ElfAssembly _ needed) = reachableFor needed
+
+addX86ElfStatics :: X86ElfAssembly -> [Static] -> Either String ELF.X86_64Object
+addX86ElfStatics (X86ElfAssembly obj _) definitions =
+  L.foldM (\o item -> ELF.addX86_64Static item o) obj definitions
+
+finishX86ElfUnit :: X86ElfAssembly -> [Static] -> Either String ELF.X86_64Object
+finishX86ElfUnit assembly definitions = do
+  emitted <- L.foldM (emitX86ElfFunction M.empty) assembly (reachableX86Elf assembly definitions)
+  addX86ElfStatics emitted definitions
+
+startX86Elf :: X86ElfAssembly
+startX86Elf = X86ElfAssembly ELF.emptyX86_64Object S.empty
+
+emitX86ElfNormal :: PreparedNativeUnit -> IO (Either String NativeObject)
+emitX86ElfNormal unit =
+  case Lower.foldNative (\s acc fn -> emitX86ElfFunction s acc (Specialize.specialize fn)) startX86Elf unit of
     Left msg -> ioReturn (Left msg)
-    Right () -> do
-      result <- P.profilePositionedFor Frame.LinuxAAPCS64 profile fn
-      case result of
+    Right (Lower.Lowered assembly definitions exports refs) ->
+      case finishX86ElfUnit assembly definitions of
         Left msg -> ioReturn (Left msg)
-        Right (measured, code) -> do
-          made <- Host.phaseValue profile "encode_ms" (Host.phaseEither P.force) (encodeElf assembly fn code)
-          case made of
-            Left msg -> ioReturn (Left msg)
-            Right obj -> let after = ElfProgress obj (Stats.record stats fn measured) in seq after (ioReturn (Right after))
+        Right obj -> do
+          answer <- ELF.x86_64ObjectBytes obj
+          ioReturn (L.mapEither (\bytes -> NativeObject bytes exports refs) answer)
 
-profileElfHelpers :: Maybe Host.PhaseProfile -> ElfProgress -> [LowFunction] -> IO (Either String ElfProgress)
-profileElfHelpers profile progress helpers = case helpers of
-  [] -> ioReturn (Right progress)
-  fn : more -> do
-    result <- profileElfFunction profile M.empty progress fn
-    case result of
-      Left msg -> ioReturn (Left msg)
-      Right after -> profileElfHelpers profile after more
+-- Shared diagnostic profile driver (only active when MLF_NCG_PROFILE=1).
+-- Timing uses the same stream, specializer, checkers and object writer.
+-- Private helpers already contain LowIR and skip helper specialization.
+data ProfileStats code = ProfileStats !Int !Int !Int !Int code
 
-profileElfFinish :: Maybe Host.PhaseProfile -> ElfProgress -> [Static] -> IO (Either String ByteArray)
-profileElfFinish profile state@(ElfProgress assembly _) definitions = do
-  helpers <- Host.phaseValue profile "low_ms" (P.demandList Stats.low) (reachableElf assembly definitions)
-  done <- profileElfHelpers profile state helpers
-  case done of
-    Left msg -> ioReturn (Left msg)
-    Right (ElfProgress functions stats) -> do
-      obj <- Host.phaseValue profile "statics_ms" (Host.phaseEither P.force) (addElfStatics functions definitions)
-      case obj of
-        Left msg -> ioReturn (Left msg)
-        Right complete -> do
-          answer <- Host.phaseIO profile "object_ms" (ELF.objectBytes complete)
-          case answer of
-            Left msg -> ioReturn (Left msg)
-            Right bytes -> do
-              size <- lengthByteArray bytes
-              Stats.report profile stats (L.length definitions) size
-              ioReturn (Right bytes)
+data ProfileProgress asm = ProfileProgress !asm !Stats.Tally
 
-profileElfStream :: Maybe Host.PhaseProfile -> Map String R.Signature -> ElfProgress -> Either String Lower.Step -> IO (Either String NativeObject)
-profileElfStream profile signatures state next = do
-  result <- Host.phaseValue profile "low_ms" (Host.phaseEither Stats.step) next
-  case result of
-    Left msg -> ioReturn (Left msg)
-    Right (Lower.Complete definitions exports refs) -> do
-      answer <- profileElfFinish profile state definitions
-      ioReturn (L.mapEither (\bytes -> NativeObject bytes exports refs) answer)
-    Right (Lower.Emit fn rest) -> do
-      specialized <- Host.phaseValue profile "specialize_ms" Stats.low (Specialize.specialize fn)
-      made <- profileElfFunction profile signatures state specialized
-      case made of
-        Left msg -> ioReturn (Left msg)
-        Right after -> profileElfStream profile signatures after rest
+data ProfileBackend asm obj code
+  = ProfileBackend
+      asm
+      (Map String R.Signature -> Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (ProfileStats code)))
+      (asm -> LowFunction -> code -> Either String asm)
+      (asm -> [Static] -> [LowFunction])
+      (asm -> [Static] -> Either String obj)
+      (obj -> IO (Either String ByteArray))
 
-profileElfObject :: PreparedNativeUnit -> IO (Either String NativeObject)
-profileElfObject unit = do
+runProfile :: forall asm obj code. ProfileBackend asm obj code -> PreparedNativeUnit -> IO (Either String NativeObject)
+runProfile (ProfileBackend initial lowerFn encodeFn helpersFn staticsFn bytesFn) unit = do
   profile <- Host.newPhaseProfile Stats.labels
   ready <- Host.phaseValue profile "force_prepared_ms" LLVM.demandNativeUnit unit
   lowered <- Host.phaseValue profile "workers_ms" (Host.phaseEither Stats.stream) (Lower.streamNative ready)
+  let profileOne signatures (ProfileProgress assembly stats) fn = do
+        checked <- Host.phaseValue profile "verify_ms" (Host.phaseEither P.force) (validate signatures fn)
+        case checked of
+          Left msg -> ioReturn (Left msg)
+          Right () -> do
+            result <- lowerFn signatures profile fn
+            case result of
+              Left msg -> ioReturn (Left msg)
+              Right (ProfileStats instCount stores loads frame code) -> do
+                made <- Host.phaseValue profile "encode_ms" (Host.phaseEither P.force) (encodeFn assembly fn code)
+                case made of
+                  Left msg -> ioReturn (Left msg)
+                  Right obj ->
+                    let after = ProfileProgress obj (Stats.recordCounts stats fn instCount stores loads frame)
+                     in seq after (ioReturn (Right after))
+      profileHelpers progress helpers = case helpers of
+        [] -> ioReturn (Right progress)
+        fn : more -> do
+          result <- profileOne M.empty progress fn
+          case result of
+            Left msg -> ioReturn (Left msg)
+            Right after -> profileHelpers after more
+      profileFinish state@(ProfileProgress assembly _) definitions = do
+        helpers <- Host.phaseValue profile "low_ms" (P.demandList Stats.low) (helpersFn assembly definitions)
+        done <- profileHelpers state helpers
+        case done of
+          Left msg -> ioReturn (Left msg)
+          Right (ProfileProgress functions stats) -> do
+            obj <- Host.phaseValue profile "statics_ms" (Host.phaseEither P.force) (staticsFn functions definitions)
+            case obj of
+              Left msg -> ioReturn (Left msg)
+              Right complete -> do
+                answer <- Host.phaseIO profile "object_ms" (bytesFn complete)
+                case answer of
+                  Left msg -> ioReturn (Left msg)
+                  Right bytes -> do
+                    size <- lengthByteArray bytes
+                    Stats.report profile stats (L.length definitions) size
+                    ioReturn (Right bytes)
+      profileStream signatures state next = do
+        result <- Host.phaseValue profile "low_ms" (Host.phaseEither Stats.step) next
+        case result of
+          Left msg -> ioReturn (Left msg)
+          Right (Lower.Complete definitions exports refs) -> do
+            answer <- profileFinish state definitions
+            ioReturn (L.mapEither (\bytes -> NativeObject bytes exports refs) answer)
+          Right (Lower.Emit fn rest) -> do
+            specialized <- Host.phaseValue profile "specialize_ms" Stats.low (Specialize.specialize fn)
+            made <- profileOne signatures state specialized
+            case made of
+              Left msg -> ioReturn (Left msg)
+              Right after -> profileStream signatures after rest
   case lowered of
     Left msg -> ioReturn (Left msg)
-    Right (Lower.NativeStream signatures cursor) -> profileElfStream profile signatures (ElfProgress startElf Stats.empty) cursor
+    Right (Lower.NativeStream signatures cursor) -> profileStream signatures (ProfileProgress initial Stats.empty) cursor
+
+arm64ProfileStep :: Frame.Arm64ABI -> Map String R.Signature -> Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (ProfileStats Positioned))
+arm64ProfileStep variant _ profile fn = do
+  res <- P.profilePositionedFor variant profile fn
+  ioReturn (L.mapEither (\(P.Measured code stores loads frame, ready) -> ProfileStats (L.length code) stores loads frame ready) res)
+
+x86ProfileStep :: X64.CallingConv -> Map String R.Signature -> Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (ProfileStats X64F.Positioned))
+x86ProfileStep cc declarations profile fn = do
+  res <- X86P.profilePositionedFor cc (privateDualReturns declarations) profile fn
+  ioReturn (L.mapEither (\(X86P.Measured code stores loads frame, ready) -> ProfileStats (L.length code) stores loads frame ready) res)
+
+profileObject :: PreparedNativeUnit -> IO (Either String NativeObject)
+profileObject =
+  runProfile (ProfileBackend start (arm64ProfileStep Frame.DarwinArm64ABI) encode reachable addStatics MachO.objectBytes)
+
+profileElfObject :: PreparedNativeUnit -> IO (Either String NativeObject)
+profileElfObject =
+  runProfile (ProfileBackend startElf (arm64ProfileStep Frame.LinuxAAPCS64) encodeElf reachableElf addElfStatics ELF.objectBytes)
+
+profileX86ElfObject :: PreparedNativeUnit -> IO (Either String NativeObject)
+profileX86ElfObject =
+  runProfile (ProfileBackend startX86Elf (x86ProfileStep X64.ABISysV64) encodeX86Elf reachableX86Elf addX86ElfStatics ELF.x86_64ObjectBytes)
+
+emitObject :: PreparedNativeUnit -> IO (Either String NativeObject)
+emitObject = emitObjectFor Target.defaultTarget
+
+emitObjectFor :: Target.Target -> PreparedNativeUnit -> IO (Either String NativeObject)
+emitObjectFor target unit = do
+  option <- getEnv "MLF_NCG_PROFILE"
+  if eqString option "1" then profileObjectFor target unit else emitNormalFor target unit
+
+emitNormalFor :: Target.Target -> PreparedNativeUnit -> IO (Either String NativeObject)
+emitNormalFor target unit = case target of
+  Target.TargetDarwinArm64 -> emitNormal unit
+  Target.TargetLinuxArm64 -> emitElfNormal unit
+  Target.TargetLinuxX86_64 -> emitX86ElfNormal unit
+
+profileObjectFor :: Target.Target -> PreparedNativeUnit -> IO (Either String NativeObject)
+profileObjectFor target unit = case target of
+  Target.TargetDarwinArm64 -> profileObject unit
+  Target.TargetLinuxArm64 -> profileElfObject unit
+  Target.TargetLinuxX86_64 -> profileX86ElfObject unit
