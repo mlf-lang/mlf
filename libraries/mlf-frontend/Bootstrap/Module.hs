@@ -2331,14 +2331,7 @@ resolveFixityPattern env entityFixities pattern =
         _ -> Right pattern
 
 makeSection :: Bool -> SExpr -> SExpr -> Either String SExpr
-makeSection isLeft operandExpr opExpr =
-  Fresh.runFresh
-    (append (Desugar.allNames operandExpr) (Desugar.allNames opExpr))
-    ( do
-        arg <- Fresh.freshName "section"
-        let apply a b = SApp (SApp opExpr a) b
-        Fresh.freshPure (SLam arg Nothing (if isLeft then apply operandExpr (SVar arg) else apply (SVar arg) operandExpr))
-    )
+makeSection = Parser.makeSection
 
 resolveMlfInfixExpr :: Interface -> Map Entity Fixity -> SExpr -> Either String SExpr
 resolveMlfInfixExpr = resolveFixityExpr
@@ -2361,14 +2354,7 @@ resolveFixityExpr env entityFixities expression =
         let sub = walk local M.empty
             parseInfixHead =
               Parser.resolveInfixChainWith True (lookupOpFixity env entityFixities local) Parser.infixItemExpr sub
-            checkLeftSectionTop secFixity mTop =
-              case mTop of
-                Nothing -> Right ()
-                Just topF ->
-                  case Parser.bindsToRight topF secFixity of
-                    Right False -> Right ()
-                    Right True -> Left "ambiguous or lower-precedence operator in left section; add parentheses"
-                    Left err -> Left err
+            checkLeftSectionTop = Parser.checkLeftSectionTop
          in case expr of
               SFixityScope decls body ->
                 let newPending =

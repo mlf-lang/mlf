@@ -14,15 +14,15 @@ join = B.v_concatStringList
 
 -- Frozen pre-worker semantics, independent of the maintained pSatisfy helper.
 reference predicate expected = C.Parser $ \state -> case state of
-  C.ParseState file tokens finish syntax source package _ -> case tokens of
+  C.ParseState file tokens finish syntax allowTupleSections source package _ -> case tokens of
     [] -> C.PFailure (append (literal "unexpected end of input; expected ") expected) state False
     token : rest -> if predicate (L.tokenText token)
-      then C.PSuccess (L.tokenText token) (C.ParseState file rest finish syntax source package tokens) True
+      then C.PSuccess (L.tokenText token) (C.ParseState file rest finish syntax allowTupleSections source package tokens) True
       else C.PFailure (append (literal "unexpected ") (append (L.tokenText token) (append (literal "; expected ") expected))) state False
 
 tokenView (L.Token value a b c d) = (B.unpack value,a,b,c,d)
-stateView (C.ParseState file tokens finish syntax source package _) =
-  (B.unpack file,map tokenView tokens,tokenView finish,B.unpack (L.sourceSyntaxName syntax),B.unpack source,B.unpack package)
+stateView (C.ParseState file tokens finish syntax allowTupleSections source package _) =
+  (B.unpack file,map tokenView tokens,tokenView finish,B.unpack (L.sourceSyntaxName syntax),allowTupleSections,B.unpack source,B.unpack package)
 resultView result = case result of
   C.PFailure message state consumed -> (False,B.unpack message,stateView state,consumed)
   C.PSuccess value state consumed -> (True,B.unpack value,stateView state,consumed)

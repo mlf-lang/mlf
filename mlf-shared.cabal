@@ -18,6 +18,7 @@ library
   other-modules: MLF.Primitive, MLF.Host.Base, MLF.Host.Async
   build-depends: base >= 4.22 && < 4.23, array >= 0.5.8 && < 0.6, bytestring >= 0.12.2 && < 0.13, text >= 2.1.3 && < 2.2, containers >= 0.8 && < 0.9, directory >= 1.3.10 && < 1.4
   default-language: Haskell2010
+  other-extensions: TupleSections
   ghc-options: -fpedantic-bottoms -fno-state-hack
   c-sources: host/ghc/cbits/host.c, runtime/mlf_process_supervisor.c
   include-dirs: runtime

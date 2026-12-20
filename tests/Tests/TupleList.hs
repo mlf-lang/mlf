@@ -718,22 +718,6 @@ parserCases =
                       "fixed-ast"
                       sameFields,
                     leaf
-                      "tuple-list/focused/malformed-28612c29"
-                      "malformed (a,)"
-                      "parse-rejection"
-                      ( parseRejected
-                          "malformed (a,)"
-                          "(a,)"
-                      ),
-                    leaf
-                      "tuple-list/focused/malformed-282c6129"
-                      "malformed (,a)"
-                      "parse-rejection"
-                      ( parseRejected
-                          "malformed (,a)"
-                          "(,a)"
-                      ),
-                    leaf
                       "tuple-list/focused/tuple-arities-2-through-64"
                       "tuple arities 2 through 64"
                       "independent-reference"
@@ -1424,8 +1408,264 @@ canonicalCases =
       "tuple-list/focused/explicit-custom-unit-remains-available"
       "explicit custom Unit remains available"
       "independent-reference"
-      (accepted "explicit custom Unit remains available" "data Unit = Unit; (Unit :: Unit)" (XCon "Unit" []))
+      (accepted "explicit custom Unit remains available" "data Unit = Unit; (Unit :: Unit)" (XCon "Unit" [])),
+    leaf
+      "tuple-list/focused/tuple-section-ast"
+      "tuple section AST shapes"
+      "fixed-ast"
+      tupleSectionAstChecks,
+    leaf
+      "tuple-list/focused/tuple-section-arities-2-through-64-and-65-rejected"
+      "tuple section arities 2 through 64 and 65 rejected"
+      "independent-reference"
+      tupleSectionArityChecks,
+    leaf
+      "tuple-list/focused/tuple-section-rejected-in-patterns-types-and-fields"
+      "tuple sections rejected in patterns, types, and datatype fields"
+      "parse-rejection"
+      tupleSectionRejectedPositions,
+    leaf
+      "tuple-list/focused/tuple-section-inferred-and-independently-checked"
+      "tuple sections inferred and independently checked"
+      "independent-reference"
+      tupleSectionInferenceChecks,
+    leaf
+      "tuple-list/focused/tuple-section-capture-avoiding-runtime"
+      "tuple section capture avoidance runtime"
+      "independent-reference"
+      tupleSectionCaptureRuntime,
+    leaf
+      "tuple-list/focused/tuple-section-laziness-and-order-runtime"
+      "tuple section laziness and parameter order runtime"
+      "independent-reference"
+      tupleSectionLazinessRuntime,
+    leaf
+      "tuple-list/focused/tuple-section-shared-profile-head-forms"
+      "tuple section shared-haskell-v1 head forms"
+      "independent-reference"
+      tupleSectionSharedHeadForms,
+    leaf
+      "tuple-list/focused/tuple-section-shared-pragma-gating"
+      "tuple section shared pragma gating and mlf duplicate rejection"
+      "parse-rejection"
+      tupleSectionSharedPragmaGating
   ]
+
+sectionShape :: SExpr -> SExpr
+sectionShape expression =
+  case expression of
+    SCallSite _ _ body -> sectionShape body
+    SLam name ann body -> SLam name ann (sectionShape body)
+    SApp function argument -> SApp (sectionShape function) (sectionShape argument)
+    SAnn body annotation -> SAnn (sectionShape body) annotation
+    SCase value alternatives ->
+      SCase
+        (sectionShape value)
+        (S.map (\(SAlternative pattern body) -> SAlternative pattern (sectionShape body)) alternatives)
+    _ -> expression
+
+tupleSectionAstChecks :: A.Test ()
+tupleSectionAstChecks =
+  let sameParsed label source expected = do
+        parsed <- right (Parser.parseExpr "tuple-list.emlf" source)
+        actual <- resolveInfix parsed
+        require (Equality.eqExpr (sectionShape actual) expected) (label ++ ": unexpected tuple section AST")
+      triple a b c = SApp (SApp (SApp (SConstructor "(,,)") a) b) c
+   in do
+        sameParsed "(a,)" "(a,)" (SLam "tuple0" Nothing (pair (SVar "a") (SVar "tuple0")))
+        sameParsed "(,b)" "(,b)" (SLam "tuple0" Nothing (pair (SVar "tuple0") (SVar "b")))
+        sameParsed
+          "(a, , c)"
+          "(a, , c)"
+          (SLam "tuple0" Nothing (triple (SVar "a") (SVar "tuple0") (SVar "c")))
+        sameParsed
+          "(, b, )"
+          "(, b, )"
+          (SLam "tuple0" Nothing (SLam "tuple1" Nothing (triple (SVar "tuple0") (SVar "b") (SVar "tuple1"))))
+        sameParsed "(,)" "(,)" (SConstructor "(,)")
+        sameParsed "(,,)" "(,,)" (SConstructor "(,,)")
+
+tupleSectionArityChecks :: A.Test ()
+tupleSectionArityChecks =
+  let repeatCommas n =
+        let go k acc chunk =
+              if k <= 0
+                then acc
+                else go (quotInt k 2) (if remInt k 2 == 1 then acc ++ chunk else acc) (chunk ++ chunk)
+         in go n "" ","
+      checkArity arity = do
+        let commas = repeatCommas (arity - 1)
+        let trailing = "(a" ++ (commas ++ ")")
+        let leading = "(" ++ (commas ++ "a)")
+        let label = "tuple section arity " ++ showInt arity
+        _ <- right (Parser.parseExpr "tuple-list.emlf" trailing)
+        _ <- right (Parser.parseExpr "tuple-list.emlf" leading)
+        require True label
+      commas63 = repeatCommas 63
+      commas64 = repeatCommas 64
+      commas40000 = repeatCommas 40000
+      nested =
+        let wrap n e = if n <= 0 then e else wrap (n - 1) ("(" ++ (e ++ ",)"))
+         in wrap 16 "1"
+   in do
+        S.mapM_ checkArity (S.range 2 64)
+        _ <- right (Parser.parseExpr "tuple-list.emlf" ("(" ++ (commas63 ++ ")")))
+        _ <- right (Parser.parseExpr "tuple-list.emlf" nested)
+        parseDiagnostic
+          "tuple section trailing arity 65 rejected"
+          ("(a" ++ (commas64 ++ ")"))
+          "tuple arity must be between 2 and 64"
+        parseDiagnostic
+          "tuple section leading arity 65 rejected"
+          ("(" ++ (commas64 ++ "a)"))
+          "tuple arity must be between 2 and 64"
+        parseDiagnostic
+          "tuple section all-empty arity 65 rejected"
+          ("(" ++ (commas64 ++ ")"))
+          "tuple arity must be between 2 and 64"
+        parseDiagnostic
+          "tuple section trailing 40000 commas rejected"
+          ("(a" ++ (commas40000 ++ ")"))
+          "tuple arity must be between 2 and 64"
+        parseDiagnostic
+          "tuple section leading 40000 commas rejected"
+          ("(" ++ (commas40000 ++ "a)"))
+          "tuple arity must be between 2 and 64"
+
+tupleSectionRejectedPositions :: A.Test ()
+tupleSectionRejectedPositions =
+  let rejectModule label src =
+        case Parser.parseModule "tuple-list.emlf" src of
+          Left error -> require (contains "tuple-list.emlf:" error) (label ++ ": missing source location")
+          Right _ -> fatal (label ++ ": malformed module accepted")
+   in do
+        parseRejected "pattern lambda (a,)" "\\(a,) -> a"
+        parseRejected "pattern lambda (,a)" "\\(,a) -> a"
+        parseRejected "pattern case (a,)" "case (1, 2) of { (a,) -> a }"
+        parseRejected "pattern case (,a)" "case (1, 2) of { (,a) -> a }"
+        parseRejected "type annotation (Int,)" "x :: (Int,)"
+        parseRejected "type annotation (,Int)" "x :: (,Int)"
+        parseRejected "list trailing comma [1,]" "[1,]"
+        parseRejected "list leading comma [,1]" "[,1]"
+        rejectModule "datatype field (Int,)" "data D = D (Int,); main = 42;"
+        rejectModule "datatype field (,Int)" "data D = D (,Int); main = 42;"
+
+tupleSectionInferenceChecks :: A.Test ()
+tupleSectionInferenceChecks =
+  let a = XTyVar 0
+      b = XTyVar 1
+      c = XTyVar 2
+   in do
+        accepted "(42,) type" "(42,)" (XForall a XBot (XArrow (XVar a) (XCon "(,)" (two int (XVar a)))))
+        accepted "(, True) type" "(, True)" (XForall a XBot (XArrow (XVar a) (XCon "(,)" (two (XVar a) bool))))
+        accepted
+          "(, 42, ) type"
+          "(, 42, )"
+          ( XForall
+              a
+              XBot
+              ( XForall
+                  b
+                  (XForall c XBot (XArrow (XVar c) (XCon "(,,)" (three (XVar a) int (XVar c)))))
+                  (XArrow (XVar a) (XVar b))
+              )
+          )
+        accepted
+          "polymorphic tuple section reuse"
+          "let f = (42,) in case (f 1, f True) of { ((x, y), (z, w)) -> if w then x + y + z else 0 }"
+          int
+
+tupleSectionCaptureRuntime :: A.Test ()
+tupleSectionCaptureRuntime = do
+  evaluates
+    "capture-avoiding (tuple0,)"
+    (Compiler.compile "tuple-list.emlf" "let tuple0 = 40 in case (tuple0,) 2 of { (a, b) -> a + b }")
+    42
+  evaluates
+    "capture-avoiding (, tuple0, , tuple1)"
+    (Compiler.compile "tuple-list.emlf" "let tuple0 = 10; tuple1 = 20 in case (, tuple0, , tuple1) 5 7 of { (a, b, c, d) -> a + b + c + d }")
+    42
+
+tupleSectionLazinessRuntime :: A.Test ()
+tupleSectionLazinessRuntime = do
+  evaluates
+    "lazy present field (panic \"boom\",)"
+    (Compiler.compile "tuple-list.emlf" "case (panic \"boom\",) 42 of { (_, y) -> y }")
+    42
+  evaluates
+    "lazy present field (, panic \"boom\")"
+    (Compiler.compile "tuple-list.emlf" "case (, panic \"boom\") 42 of { (x, _) -> x }")
+    42
+  evaluates
+    "lazy omitted argument (42,) (panic \"boom\")"
+    (Compiler.compile "tuple-list.emlf" "case (42,) (panic \"boom\") of { (x, _) -> x }")
+    42
+  evaluates
+    "left-to-right parameter order (, 2, )"
+    (Compiler.compile "tuple-list.emlf" "case (, 2, ) 100 58 of { (a, b, c) -> a - b - c }")
+    40
+
+tupleSectionSharedHeadForms :: A.Test ()
+tupleSectionSharedHeadForms =
+  let header =
+        "-- mlf:syntax shared-haskell-v1\n"
+          ++ "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings, TupleSections #-}\n"
+          ++ "module Main where\nimport MLF.Primitive\n"
+      evalShared label body expected =
+        evaluates label (Compiler.compile "Main.hs" (header ++ body)) expected
+   in do
+        evalShared "shared (True,)" "main = case (True,) 42 of { (True, n) -> n; (False, _) -> 0 }" 42
+        evalShared "shared (1,)" "main = case (1,) 41 of { (a, b) -> a + b }" 42
+        evalShared "shared ((1, 2),)" "main = case ((1, 2),) 39 of { ((a, b), c) -> a + b + c }" 42
+        evalShared "shared ((-1),)" "main = case ((-1),) 43 of { (a, b) -> a + b }" 42
+        evalShared "shared ((+ 1),)" "main = case ((+ 1),) 2 of { (f, b) -> f 39 + b }" 42
+        evalShared "shared (\\x -> x,)" "main = case (\\x -> x,) 1 of { (f, b) -> f 41 + b }" 42
+
+tupleSectionSharedPragmaGating :: A.Test ()
+tupleSectionSharedPragmaGating =
+  let baseHeader =
+        "-- mlf:syntax shared-haskell-v1\n"
+          ++ "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
+          ++ "module Main where\nimport MLF.Primitive\n"
+      tupleHeader =
+        "-- mlf:syntax shared-haskell-v1\n"
+          ++ "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings, TupleSections #-}\n"
+          ++ "module Main where\nimport MLF.Primitive\n"
+      mlfHeader = "-- mlf:syntax mlf-haskell-v1\n"
+      rejectContains file label src needle =
+        case Parser.parseModule file src of
+          Left err ->
+            require (contains (file ++ ":") err && contains needle err) (label ++ (": " ++ err))
+          Right _ -> fatal (label ++ ": unexpectedly accepted")
+   in do
+        rejectContains
+          "NoPragma.hs"
+          "shared trailing section without TupleSections rejected"
+          (baseHeader ++ "main = (1,) 2\n")
+          "{-# LANGUAGE TupleSections #-}"
+        rejectContains
+          "NoPragma.hs"
+          "shared leading section without TupleSections rejected"
+          (baseHeader ++ "main = (, 2) 1\n")
+          "{-# LANGUAGE TupleSections #-}"
+        _ <- right (Parser.parseModule "NoPragma.hs" (baseHeader ++ "main = ((), (1), (,) 1 2, (,,) 1 2 3, (1, 2))\n"))
+        _ <- right (Parser.parseModule "WithPragma.hs" (tupleHeader ++ "main = ((1,) 2, (, 2) 1)\n"))
+        case Parser.parseModule "Bare.hs" ("{-# TupleSections #-}\n" ++ (baseHeader ++ "main = (1,) 2\n")) of
+          Left _ -> require True "bare TupleSections rejected in shared"
+          Right _ -> fatal "bare TupleSections accepted in shared"
+        case Parser.parseModule "Bare.emlf" (mlfHeader ++ "{-# TupleSections #-}\nmain = (1,) 2\n") of
+          Left _ -> require True "bare TupleSections rejected in mlf"
+          Right _ -> fatal "bare TupleSections accepted in mlf"
+        rejectContains
+          "Dup.emlf"
+          "same-line duplicate TupleSections rejected in mlf"
+          (mlfHeader ++ "{-# LANGUAGE TupleSections, TupleSections #-}\nmain = 1\n")
+          "duplicate optional LANGUAGE pragma in mlf-haskell-v1"
+        rejectContains
+          "Dup.emlf"
+          "two-line duplicate TupleSections rejected in mlf"
+          (mlfHeader ++ "{-# LANGUAGE TupleSections #-}\n{-# LANGUAGE TupleSections #-}\nmain = 1\n")
+          "duplicate optional LANGUAGE pragma in mlf-haskell-v1"
 
 cases :: [C.Case]
 cases =

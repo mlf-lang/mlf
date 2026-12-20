@@ -31,9 +31,13 @@ system.
 Canonical modules omit `RebindableSyntax`. GHC uses `Haskell2010` with the explicit
 allowlist `NoImplicitPrelude`, `NoMonomorphismRestriction`, `RankNTypes`,
 `KindSignatures`, `FlexibleContexts`, `FlexibleInstances`, `MultiParamTypeClasses`
-and `OverloadedStrings`. The marker remains a source/cache identity, not a code
-transform. `NoImplicitPrelude` only controls imports; it does not redirect wired
-syntax operations.
+and `OverloadedStrings`, plus optional `TupleSections` (declared via
+`other-extensions: TupleSections` in `mlf-shared.cabal`, never as a default
+extension, accepted at most once per module in both `shared-haskell-v1` and
+`mlf-haskell-v1`; bare non-`LANGUAGE` pragmas such as `{-# TupleSections #-}`
+are rejected). The marker remains a source/cache identity, not a code transform.
+`NoImplicitPrelude` only controls imports; it does not redirect wired syntax
+operations.
 
 * `if` uses the real `Prelude.Bool`. The host adapter already uses this type.
   There is no custom `ifThenElse` syntax hook. Guarded equations/alternatives
@@ -125,6 +129,15 @@ because a local binding without a declaration has Haskell's default `infixl 9`,
 not the shadowed facade's fixity. Supporting arbitrary scoped fixities requires
 scope-aware infix-chain reassociation and is not claimed by this cutover.
 Tests cover local and qualified shadowing and standard method identities.
+Left and right operator sections (`(1 +)`, `(+ 1)`, `(x :)`, `(: xs)`) are
+enabled in `shared-haskell-v1` for the canonical `sharedOperatorFixities`
+operators and wired `:`, lowered directly via `resolveSharedInfix` with exact
+GHC 9.14.1 precedence, associativity, and unary-minus disambiguation (`(-x)`
+never parses as a right section of `(-)`; `(-1)` remains a negative integer
+literal). Section operators always retain the `$MLF.Infix.` origin marker
+(including `==`, `/=`, and qualified forms such as `Q.==` and `Q./=`) while
+preserving the level-4 call-site policy, so locally shadowed or non-canonical
+operators remain rejected in section form under the same bounded fixity rule.
 Native parsing must not silently bypass lexical lookup by replacing a shadowed
 operator with a primitive ID. The facade may expose deliberately monomorphic operations:
 for example its `(/)` can be integer quotient under `NoImplicitPrelude`; that is
@@ -143,7 +156,17 @@ meaning. This is an incomplete supported subset, not complete Haskell syntax.
 are ordinary algebraic library types and remain readable shared source. Their
 existence does not require Haskell list or tuple sugar to be rebound. Do not map
 `[]`, `(:)`, `(,)` or `()` to unrelated custom constructors while calling that
-Haskell-compatible syntax. The initial shared subset can explicitly exclude
+Haskell-compatible syntax. Expression-level tuple sections of arity 2 through 64
+(`(a,)`, `(,b)`, `(a, , c)`, `(, b, )`) are supported in `mlf-haskell-v1`
+and in `shared-haskell-v1` (complete `shared-haskell-v1` modules require a
+valid `{-# LANGUAGE TupleSections #-}` pragma for GHC 9.14.1 alignment;
+expression-fragment APIs, `.emlf` sources, full tuples, and all-empty prefix
+constructors `(,)`, `(,,)`, ... do not require the pragma, though `.emlf`
+also rejects duplicate `TupleSections` declarations). They desugar to
+capture-avoiding lambdas that preserve lazy present fields and left-to-right
+parameter order. `()`, `(x)`, `(,)`, `(,,)` and rejection of empty slots in
+patterns, types, list literals, and arity > 64 (rejected immediately at the
+65th slot) are unchanged. The initial shared subset can explicitly exclude
 unused sugar; admitting it later requires its actual Haskell identities and
 semantics. The baseline inventory had no list brackets or `Char` use, so there
 is no measured need for a speculative collection rewrite.

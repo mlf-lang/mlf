@@ -18,11 +18,15 @@ import MLF.Primitive
 -- While measuring a span, keep the input cell of its last whole token.
 -- A split symbol leaves a suffix in the same slot. Reusing the input
 -- cell needs no counter or extra allocation for each consumed token.
-data ParseState = ParseState String [Token] Token SourceSyntax String String [Token]
+data ParseState = ParseState String [Token] Token SourceSyntax Bool String String [Token]
 
 initialParseState :: String -> [Token] -> Token -> SourceSyntax -> String -> String -> ParseState
 initialParseState file tokens finish syntax owner packageName =
-  ParseState file tokens finish syntax owner packageName []
+  initialParseStateWithTupleSections file tokens finish syntax True owner packageName
+
+initialParseStateWithTupleSections :: String -> [Token] -> Token -> SourceSyntax -> Bool -> String -> String -> ParseState
+initialParseStateWithTupleSections file tokens finish syntax allowTupleSections owner packageName =
+  ParseState file tokens finish syntax allowTupleSections owner packageName []
 
 data PResult a = PSuccess a ParseState Bool | PFailure String ParseState Bool
 
@@ -151,7 +155,7 @@ pState :: Parser ParseState
 pState = Parser (\state -> PSuccess state state False)
 
 stateToken :: ParseState -> Token
-stateToken (ParseState _ tokens finish _ _ _ _) =
+stateToken (ParseState _ tokens finish _ _ _ _ _) =
   case tokens of
     [] -> finish
     t : _ -> t
@@ -162,7 +166,7 @@ stateOffset state =
    in ((tokenLine token * 1000000) + tokenColumn token)
 
 stateError :: ParseState -> String -> String
-stateError (ParseState file tokens finish _ _ _ _) message =
+stateError (ParseState file tokens finish _ _ _ _ _) message =
   let token =
         case tokens of
           [] -> finish
@@ -181,12 +185,12 @@ pSatisfy predicate expected = Parser (pSatisfyState predicate expected)
 pSatisfyState :: (String -> Bool) -> String -> ParseState -> PResult String
 pSatisfyState predicate expected state =
   case state of
-    ParseState file tokens finish syntax sourceModule sourcePackage _ ->
+    ParseState file tokens finish syntax allowTupleSections sourceModule sourcePackage _ ->
       case tokens of
         [] -> PFailure ("unexpected end of input; expected " ++ expected) state False
         t : rest ->
           if predicate (tokenText t)
-            then PSuccess (tokenText t) (ParseState file rest finish syntax sourceModule sourcePackage tokens) True
+            then PSuccess (tokenText t) (ParseState file rest finish syntax allowTupleSections sourceModule sourcePackage tokens) True
             else
               PFailure
                 ("unexpected " ++ (tokenText t ++ ("; expected " ++ expected)))
@@ -206,7 +210,7 @@ pExpecting expected parser =
           PFailure message end False ->
             if stateOffset end == stateOffset state
               then case state of
-                ParseState _ tokens _ _ _ _ _ ->
+                ParseState _ tokens _ _ _ _ _ _ ->
                   case tokens of
                     [] -> PFailure ("unexpected end of input; expected " ++ expected) state False
                     t : _ ->
@@ -220,7 +224,7 @@ pEof =
   Parser
     ( \state ->
         case state of
-          ParseState _ tokens _ _ _ _ _ ->
+          ParseState _ tokens _ _ _ _ _ _ ->
             case tokens of
               [] -> PSuccess () state False
               t : _ ->
@@ -253,8 +257,20 @@ runParserWithProfileInPackage ::
   String ->
   Scanned ->
   Either String a
-runParserWithProfileInPackage sourcePackage syntax parser file (Scanned tokens finish) =
-  case pRun (pBefore parser pEof) (initialParseState file tokens finish syntax "Main" sourcePackage) of
+runParserWithProfileInPackage sourcePackage syntax =
+  runParserWithProfileAndTupleSectionsInPackage sourcePackage syntax True
+
+runParserWithProfileAndTupleSectionsInPackage ::
+  forall a.
+  String ->
+  SourceSyntax ->
+  Bool ->
+  Parser a ->
+  String ->
+  Scanned ->
+  Either String a
+runParserWithProfileAndTupleSectionsInPackage sourcePackage syntax allowTupleSections parser file (Scanned tokens finish) =
+  case pRun (pBefore parser pEof) (initialParseStateWithTupleSections file tokens finish syntax allowTupleSections "Main" sourcePackage) of
     PFailure message state _ -> Left (stateError state message)
     PSuccess a _ _ -> Right a
 
@@ -292,7 +308,7 @@ pSymbolPrefix symbol =
   Parser
     ( \state ->
         case state of
-          ParseState file tokens finish syntax sourceModule sourcePackage previous ->
+          ParseState file tokens finish syntax allowTupleSections sourceModule sourcePackage previous ->
             case tokens of
               Token text line column endLine endColumn : rest ->
                 let size = stringLength symbol
@@ -301,7 +317,7 @@ pSymbolPrefix symbol =
                         let accept remaining endpoint =
                               PSuccess
                                 symbol
-                                (ParseState file remaining finish syntax sourceModule sourcePackage endpoint)
+                                (ParseState file remaining finish syntax allowTupleSections sourceModule sourcePackage endpoint)
                                 True
                          in if stringLength text == size
                               then accept rest tokens
@@ -324,8 +340,8 @@ pSetSourceModule :: String -> Parser ()
 pSetSourceModule name =
   Parser
     ( \state -> case state of
-        ParseState file tokens finish syntax _ sourcePackage previous ->
-          PSuccess () (ParseState file tokens finish syntax name sourcePackage previous) False
+        ParseState file tokens finish syntax allowTupleSections _ sourcePackage previous ->
+          PSuccess () (ParseState file tokens finish syntax allowTupleSections name sourcePackage previous) False
     )
 
 -- Empty and prefix-only spans end at their first token (or EOF). Restore
@@ -337,15 +353,15 @@ pSpanStartingAt :: forall a. ParseState -> Parser a -> Parser (SourceSpan, a)
 pSpanStartingAt original parser =
   Parser
     ( \state -> case state of
-        ParseState file tokens finish syntax owner packageName previous ->
-          let start = ParseState file tokens finish syntax owner packageName []
+        ParseState file tokens finish syntax allowTupleSections owner packageName previous ->
+          let start = ParseState file tokens finish syntax allowTupleSections owner packageName []
               restore end = case end of
-                ParseState path rest eof profile name pkg [] -> ParseState path rest eof profile name pkg previous
+                ParseState path rest eof profile allow name pkg [] -> ParseState path rest eof profile allow name pkg previous
                 _ -> end
            in case pRun parser start of
                 PFailure message end used -> PFailure message (restore end) used
                 PSuccess value end used -> case original of
-                  ParseState path originalTokens eof _ name pkg _ ->
+                  ParseState path originalTokens eof _ _ name pkg _ ->
                     let located first final result =
                           PSuccess
                             ( SourceSpan
@@ -361,7 +377,7 @@ pSpanStartingAt original parser =
                             result
                             used
                      in case end of
-                          ParseState _ _ _ _ _ _ (final : _) -> case originalTokens of
+                          ParseState _ _ _ _ _ _ _ (final : _) -> case originalTokens of
                             first : _ -> located first final end
                             [] -> located eof final end
                           _ -> let first = stateToken original in located first first (restore end)
@@ -372,7 +388,15 @@ pSourceSyntax =
   Parser
     ( \state ->
         case state of
-          ParseState _ _ _ syntax _ _ _ -> PSuccess syntax state False
+          ParseState _ _ _ syntax _ _ _ _ -> PSuccess syntax state False
+    )
+
+pAllowTupleSections :: Parser Bool
+pAllowTupleSections =
+  Parser
+    ( \state ->
+        case state of
+          ParseState _ _ _ _ allowTupleSections _ _ _ -> PSuccess allowTupleSections state False
     )
 
 pBySyntax :: forall a. Parser a -> Parser a -> Parser a

@@ -1351,8 +1351,27 @@ main = printInt (first (sum [10, 20, 12], True))
 `(x, y)`, `(x, y, z)`, ... through 64 components use the wired tuple types and
 constructors `(,)`, `(,,)`, ...; prefix tuple constructors such as `(,)` and
 `(,,)` work in expressions, types, and patterns. `(x)` remains grouping, and
-`()` is the built-in unit type and constructor. Singleton tuples, tuple
-sections, and trailing commas are rejected.
+`()` is the built-in unit type and constructor. In expression position, both
+`mlf-haskell-v1` and, with a valid `{-# LANGUAGE TupleSections #-}` pragma
+(accepted at most once per module in both profiles; bare non-`LANGUAGE`
+pragmas such as `{-# TupleSections #-}` are rejected), complete
+`shared-haskell-v1` modules also support tuple sections of arity 2 through 64
+such as `(a,)`, `(,b)`, `(a, , c)`, and `(, b, )`. Expression-fragment APIs,
+`.emlf` sources, full tuples, and all-empty forms `(,)`, `(,,)`, ... do not
+require the pragma. Omitted slots desugar from left to right into a
+capture-avoiding lambda `\p1 ... pk -> (..., p1, ..., pk)`, preserving lazy
+evaluation of present fields and full MLF polymorphism; all-empty forms `(,)`,
+`(,,)`, ... remain prefix tuple constructors. Singleton tuples, arity above 64
+(rejected immediately at the 65th slot), and empty slots or trailing commas in
+patterns, types, datatype fields, and list literals (`[1,]`, `[,1]`) remain
+rejected.
+
+`shared-haskell-v1` also supports left and right operator sections such as
+`(1 +)`, `(+ 1)`, `(x :)`, and `(: xs)` for the canonical `MLF.Primitive` infix
+operators and wired `:`, matching GHC 9.14.1 precedence, associativity, and
+unary-minus disambiguation (`(-x)` is never parsed as a right section of `(-)`,
+and shadowed or non-canonical operators — including `==`, `/=`, and qualified
+forms such as `Q.==` and `Q./=` — remain rejected in section form).
 
 `[]` is the built-in empty list constructor; `[x, y]` is `x : y : []`, and
 `[A]` is the built-in list type `[] A`. List and tuple types also work in

@@ -150,8 +150,8 @@ referenceToken :: Parser Token
 referenceToken =
   Parser
     ( \state -> case state of
-        ParseState _ (token : _) _ _ _ _ _ -> PSuccess token state False
-        ParseState _ [] finish _ _ _ _ -> PSuccess finish state False
+        ParseState _ (token : _) _ _ _ _ _ _ -> PSuccess token state False
+        ParseState _ [] finish _ _ _ _ _ -> PSuccess finish state False
     )
 
 -- The final identifier consumes one whole token; a successful qualifier
@@ -173,7 +173,7 @@ locatedLowerReference = do
           )
       )
   case original of
-    ParseState file _ _ _ sourceModule sourcePackage _ ->
+    ParseState file _ _ _ _ sourceModule sourcePackage _ ->
       let final = fst result
        in referenceAt
             ( SourceSpan
@@ -290,15 +290,18 @@ parseModuleSelectedInPackage = parseModuleWithProfileInPackage
 parseSourceModule sourcePackage requested file source =
   do
     -- Layout scans the selected source and checks late directives here.
-    syntax <- selectSourcePrologue file source
+    (syntax, extensions, _) <- selectSourcePrologueDetails file source
+    let allowTupleSections =
+          not (isSharedSyntax syntax) || elem eqString "TupleSections" extensions
     case requested of
       Nothing -> Right ()
       Just expected -> checkSelectedProfile expected syntax file
     tokens <- layoutTokensWithProfile syntax True file source
     result <-
-      runParserWithProfileInPackage
+      runParserWithProfileAndTupleSectionsInPackage
         sourcePackage
         syntax
+        allowTupleSections
         (sourceModuleWith (equationExpressionWith True) file)
         file
         tokens
@@ -1178,7 +1181,7 @@ equationExpression = equationExpressionWith False
 equationExpressionWith scanned =
   Parser
     ( \state -> case state of
-        ParseState file tokens end syntax owner packageName previous ->
+        ParseState file tokens end syntax allowTupleSections owner packageName previous ->
           if not (isHaskellSurfaceSyntax syntax)
             then pRun expr state
             else
@@ -1248,7 +1251,7 @@ equationExpressionWith scanned =
                       Just
                         ( PSuccess
                             body
-                            (ParseState file remaining end syntax owner packageName endpoint)
+                            (ParseState file remaining end syntax allowTupleSections owner packageName endpoint)
                             True
                         )
                     _ -> Nothing
@@ -1332,8 +1335,8 @@ closesExpression text =
 
 applicationArguments :: SExpr -> ParseState -> Bool -> PResult SExpr
 applicationArguments function state used = case state of
-  ParseState _ [] _ _ _ _ _ -> PSuccess function state used
-  ParseState _ (token : _) _ _ _ _ _ ->
+  ParseState _ [] _ _ _ _ _ _ -> PSuccess function state used
+  ParseState _ (token : _) _ _ _ _ _ _ ->
     let text = tokenText token
      in if closesExpression text
           then PSuccess function state used
@@ -1547,7 +1550,7 @@ sharedPatternAtom =
     ( \state ->
         let ordinary = pRun generalSharedPatternAtom state
          in case state of
-              ParseState file tokens@(Token name _ _ _ _ : rest) end syntax owner pkg _ ->
+              ParseState file tokens@(Token name _ _ _ _ : rest) end syntax allowTupleSections owner pkg _ ->
                 if not (isHaskellSurfaceSyntax syntax)
                   then ordinary
                   else
@@ -1555,7 +1558,7 @@ sharedPatternAtom =
                         accept variable =
                           PSuccess
                             (SDefaultPattern variable)
-                            (ParseState file rest end syntax owner pkg tokens)
+                            (ParseState file rest end syntax allowTupleSections owner pkg tokens)
                             True
                         first = if stringLength name == 0 then 0 else stringCodeAt name 0
                         asPattern = case rest of
@@ -1707,7 +1710,7 @@ surfaceAtom =
   Parser
     ( \state -> case pRun sharedAtom state of
         PSuccess base nextState used -> case nextState of
-          ParseState _ (tok : _) _ syntax _ _ _ ->
+          ParseState _ (tok : _) _ syntax _ _ _ _ ->
             let t = tokenText tok
              in if isHaskellSurfaceSyntax syntax && stringLength t == 1 && stringCodeAt t 0 == 123 && not (isVirtualToken tok)
                   then
@@ -1730,7 +1733,7 @@ sharedAtom :: Parser SExpr
 sharedAtom =
   Parser
     ( \state -> case state of
-        ParseState file (Token text sl sc el ec : _) _ syntax sourceModule sourcePackage _ ->
+        ParseState file (Token text sl sc el ec : _) _ syntax _ sourceModule sourcePackage _ ->
           let first = stringCodeAt text 0
            in if stringLength text > 0 && first >= 97 && first <= 122
                 then case pRun lowerIdentifier state of
@@ -1941,7 +1944,8 @@ lowerListQualifiers qualifiers result = case qualifiers of
       ListGuard condition -> Right (conditional condition continuation (SConstructor "[]"))
       ListLet values -> bindBlock values continuation
 
--- Nonempty collections never admit a trailing comma or tuple sections.
+-- Nonempty collection items (patterns, types, datatype fields, and list
+-- literals) never admit empty slots or a trailing comma.
 -- The separator check also gives ranges/comprehensions a direct diagnostic.
 collectionItems :: forall a. String -> Parser a -> Parser [a]
 collectionItems closing item =
@@ -3137,7 +3141,7 @@ operatorReferenceSpan = do
           pPure (final, name)
       )
   case original of
-    ParseState file _ _ _ sourceModule sourcePackage _ ->
+    ParseState file _ _ _ _ sourceModule sourcePackage _ ->
       let final = fst located
        in pPure
             ( SourceSpan
@@ -3241,13 +3245,13 @@ infixItemExpr (SInfixItem name isCon span) =
       Nothing -> SVar name
       Just location -> SCallSite (operatorLeaf name) location (SVar name)
 
-sharedInfixItemExpr :: SInfixItem -> SExpr
-sharedInfixItemExpr (SInfixItem name isCon span) =
+sharedOperatorItemExpr :: (String -> String) -> SInfixItem -> SExpr
+sharedOperatorItemExpr markName (SInfixItem name isCon span) =
   if isCon
     then SConstructor name
     else
       let leaf = operatorLeaf name
-          target = SVar (sourceOperatorName name)
+          target = SVar (markName name)
           isLevel4 = case M.lookup compareString leaf sharedOperatorFixities of
             Just f -> precedence f == 4
             Nothing -> False
@@ -3256,6 +3260,12 @@ sharedInfixItemExpr (SInfixItem name isCon span) =
             else case span of
               Nothing -> target
               Just location -> SCallSite leaf location target
+
+sharedInfixItemExpr :: SInfixItem -> SExpr
+sharedInfixItemExpr = sharedOperatorItemExpr sourceOperatorName
+
+sharedSectionItemExpr :: SInfixItem -> SExpr
+sharedSectionItemExpr = sharedOperatorItemExpr (\name -> "$MLF.Infix." ++ name)
 
 lookupSharedFixity :: SInfixItem -> Either String Fixity
 lookupSharedFixity (SInfixItem op isCon _) =
@@ -3304,6 +3314,26 @@ resolveInfixChainWith allowUnaryNeg lookupFixity itemExpr resolveSub =
                 else Right (left, topFixity, rest)
    in headStep
 
+checkLeftSectionTop :: Fixity -> Maybe Fixity -> Either String ()
+checkLeftSectionTop secFixity mTop =
+  case mTop of
+    Nothing -> Right ()
+    Just topF ->
+      case bindsToRight topF secFixity of
+        Right False -> Right ()
+        Right True -> Left "ambiguous or lower-precedence operator in left section; add parentheses"
+        Left err -> Left err
+
+makeSection :: Bool -> SExpr -> SExpr -> Either String SExpr
+makeSection isLeft operandExpr opExpr =
+  runFresh
+    (append (Desugar.allNames operandExpr) (Desugar.allNames opExpr))
+    ( do
+        arg <- freshName "section"
+        let apply a b = SApp (SApp opExpr a) b
+        freshPure (SLam arg Nothing (if isLeft then apply operandExpr (SVar arg) else apply (SVar arg) operandExpr))
+    )
+
 resolveSharedInfix :: SExpr -> Either String SExpr
 resolveSharedInfix expression =
   case expression of
@@ -3313,6 +3343,36 @@ resolveSharedInfix expression =
           resolveInfixChainWith False lookupSharedFixity sharedInfixItemExpr Right (InfixLeft (-1)) first items
         unless (null leftover) (Left "malformed infix expression")
         Right result
+    SLeftSection lhs item ->
+      do
+        secFixity <- lookupSharedFixity item
+        let opExpr = sharedSectionItemExpr item
+        leftExpr <-
+          case lhs of
+            SInfixChain inner (firstItem : more) ->
+              do
+                (resolved, topFixity, leftover) <-
+                  resolveInfixChainWith False lookupSharedFixity sharedInfixItemExpr Right (InfixLeft (-1)) inner (firstItem : more)
+                unless (null leftover) (Left "malformed infix expression in left section")
+                checkLeftSectionTop secFixity topFixity
+                Right resolved
+            _ -> resolveSharedInfix lhs
+        makeSection True leftExpr opExpr
+    SRightSection item rhs ->
+      do
+        secFixity <- lookupSharedFixity item
+        let opExpr = sharedSectionItemExpr item
+        rightExpr <-
+          case rhs of
+            SInfixChain inner (firstItem : more) ->
+              do
+                (resolved, _, leftover) <-
+                  resolveInfixChainWith False lookupSharedFixity sharedInfixItemExpr Right secFixity inner (firstItem : more)
+                if null leftover
+                  then Right resolved
+                  else Left "ambiguous or lower-precedence operator in right section; add parentheses"
+            _ -> resolveSharedInfix rhs
+        makeSection False rightExpr opExpr
     SUnaryNeg _ -> Left "unary negation is outside shared-haskell-v1"
     _ -> Right expression
 
@@ -3326,7 +3386,7 @@ mlfSignedOperand :: Parser SExpr
 mlfSignedOperand =
   Parser
     ( \state -> case state of
-        ParseState _ (token : _) _ _ _ _ _ ->
+        ParseState _ (token : _) _ _ _ _ _ _ ->
           if eqString (tokenText token) "-"
             then pRun (pThen (pToken "-") (pMap SUnaryNeg mlfSignedOperand)) state
             else pRun operand state
@@ -3353,8 +3413,8 @@ mlfFlatInfixExpr =
     ( \first ->
         Parser
           ( \state -> case state of
-              ParseState _ [] _ _ _ _ _ -> PSuccess first state False
-              ParseState _ (token : _) _ _ _ _ _ ->
+              ParseState _ [] _ _ _ _ _ _ -> PSuccess first state False
+              ParseState _ (token : _) _ _ _ _ _ _ ->
                 if closesExpression (tokenText token)
                   then PSuccess first state False
                   else
@@ -3394,6 +3454,83 @@ negateOperand value = case value of
   SDoubleLit d -> SDoubleLit (SharedSyntax.negateDouble d)
   _ -> negateValue value
 
+tupleSectionSlot :: Parser (Maybe SExpr)
+tupleSectionSlot =
+  do
+    state <- pState
+    let next = tokenText (stateToken state)
+    if eqString next "," || eqString next ")"
+      then pPure Nothing
+      else pMap Just expr
+
+tupleSectionTail :: Int -> [Maybe SExpr] -> Parser [Maybe SExpr]
+tupleSectionTail count acc =
+  do
+    state <- pState
+    let next = tokenText (stateToken state)
+    if eqString next ","
+      then
+        if count >= 64
+          then pThen (sourceTupleName 65) (pPure [])
+          else do
+            pToken ","
+            slot <- tupleSectionSlot
+            let nextCount = count + 1
+                nextAcc = slot : acc
+            seq nextCount (seq nextAcc (tupleSectionTail nextCount nextAcc))
+      else pPure (reverse acc)
+
+presentTupleExprs :: [Maybe SExpr] -> [SExpr]
+presentTupleExprs slots =
+  case slots of
+    [] -> []
+    Nothing : rest -> presentTupleExprs rest
+    Just e : rest -> e : presentTupleExprs rest
+
+allocateTupleSlots :: [Maybe SExpr] -> Fresh ([String], [SExpr])
+allocateTupleSlots slots =
+  case slots of
+    [] -> freshPure ([], [])
+    Just e : rest -> do
+      pair <- allocateTupleSlots rest
+      case pair of
+        (params, args) -> freshPure (params, e : args)
+    Nothing : rest -> do
+      param <- freshName "tuple"
+      pair <- allocateTupleSlots rest
+      case pair of
+        (params, args) -> freshPure (param : params, SVar param : args)
+
+buildTupleSection :: [Maybe SExpr] -> Parser SExpr
+buildTupleSection slots = do
+  ctorName <- sourceTupleName (length slots)
+  if all isNothing slots
+    then pPure (SConstructor ctorName)
+    else
+      let present = presentTupleExprs slots
+       in if length present == length slots
+            then pPure (foldl SApp (SConstructor ctorName) present)
+            else do
+              syntax <- pSourceSyntax
+              case syntax of
+                MetadataSyntax -> pFail "tuple sections are not supported in metadata syntax"
+                _ -> do
+                  allowed <- pAllowTupleSections
+                  unless
+                    allowed
+                    (pFail "tuple sections in shared-haskell-v1 require {-# LANGUAGE TupleSections #-}")
+                  pEither
+                    ( runFresh
+                        (concatMap Desugar.allNames present)
+                        ( do
+                            pair <- allocateTupleSlots slots
+                            case pair of
+                              (params, args) ->
+                                let tupleExpr = foldl SApp (SConstructor ctorName) args
+                                 in freshPure (foldr (\p acc -> SLam p Nothing acc) tupleExpr params)
+                        )
+                    )
+
 mlfParenthesizedExpr = do
   syntax <- pSourceSyntax
   start <- pState
@@ -3402,20 +3539,20 @@ mlfParenthesizedExpr = do
   case part of
     Left sectionExpr ->
       if isSharedSyntax syntax
-        then pFail "operator sections are outside shared-haskell-v1"
+        then pEither (resolveSharedInfix sectionExpr)
         else pPure sectionExpr
     Right raw -> do
       value <- if isSharedSyntax syntax then pEither (resolveSharedInfix raw) else pPure raw
       annotated <- expressionAnnotation start value
-      rest <- collectionRest ")" expr
-      if null rest
-        then pPure (if isSharedSyntax syntax then annotated else parenthesizeInfix annotated)
-        else sourceTupleValue (SConstructor "()") (\n fields -> foldl SApp (SConstructor n) fields) (annotated : rest)
+      slots <- tupleSectionTail 1 [Just annotated]
+      case slots of
+        [_] -> pPure (if isSharedSyntax syntax then annotated else parenthesizeInfix annotated)
+        _ -> buildTupleSection slots
 
 mlfParenthesizedAtom =
   Parser
     ( \state -> case state of
-        ParseState _ (token : _) _ _ _ _ _ ->
+        ParseState _ (token : _) _ _ _ _ _ _ ->
           let text = tokenText token; first = stringCodeAt text 0
            in if stringLength text > 0 && ((first >= 97 && first <= 122) || (first >= 48 && first <= 57) || first == 40)
                 then pRun mlfParenthesizedExpr state
@@ -3426,7 +3563,13 @@ mlfParenthesizedAtom =
 mlfParenthesizedAtomChoices =
   pChoices
     [ pThen (pLook (pToken ")")) (pPure (SConstructor "()")),
-      pBind (pSome (pToken ",")) (\cs -> pMap SConstructor (sourceTupleName (1 + length cs))),
+      pThen
+        (pToken ",")
+        ( do
+            second <- tupleSectionSlot
+            slots <- tupleSectionTail 2 [second, Nothing]
+            buildTupleSection slots
+        ),
       pMap infixItemExpr (pTry (pBefore mlfInfixItem (pLook (pToken ")")))),
       pTry
         ( do
@@ -3442,7 +3585,7 @@ mlfParenthesizedAtomChoices =
             right <- mlfFlatInfixExpr
             pLook (pToken ")")
             if isSharedSyntax syntax
-              then pFail "operator sections are outside shared-haskell-v1"
+              then pEither (resolveSharedInfix (SRightSection item right))
               else pPure (SRightSection item right)
         ),
       mlfParenthesizedExpr

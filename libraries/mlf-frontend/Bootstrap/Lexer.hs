@@ -928,10 +928,14 @@ selectSourcePrologue file source = mapEither fst (selectSourcePrologueWithEnd fi
 
 selectSourcePrologueWithEnd :: String -> String -> Either String (SourceSyntax, Cursor)
 selectSourcePrologueWithEnd file source =
+  mapEither (\(syntax, _, end) -> (syntax, end)) (selectSourcePrologueDetails file source)
+
+selectSourcePrologueDetails :: String -> String -> Either String (SourceSyntax, [String], Cursor)
+selectSourcePrologueDetails file source =
   do
     prologue <- inspectPrologue file source
     case prologue of
-      SourcePrologue declared _ end ->
+      SourcePrologue declared extensions end ->
         do
           syntax <-
             case declared of
@@ -944,7 +948,7 @@ selectSourcePrologueWithEnd file source =
             (sourceHasSuffix file ".hs" && not (isSharedSyntax syntax))
             (Left (file ++ ": .hs sources require shared-haskell-v1"))
           validateSourceProfile syntax file source prologue
-          Right (syntax, end)
+          Right (syntax, extensions, end)
 
 mlfSyntaxPrefix :: String
 mlfSyntaxPrefix = "mlf:syntax"
@@ -1058,20 +1062,36 @@ checkSelectedProfile expected actual file =
 sharedExtensions :: [String]
 sharedExtensions = ["NoImplicitPrelude", "NoMonomorphismRestriction", "RankNTypes", "KindSignatures", "FlexibleContexts", "FlexibleInstances", "MultiParamTypeClasses", "OverloadedStrings"]
 
+sharedOptionalExtensions :: [String]
+sharedOptionalExtensions = ["TupleSections"]
+
+sharedAllowedExtensions :: [String]
+sharedAllowedExtensions = append sharedExtensions sharedOptionalExtensions
+
+noDuplicateStrings :: [String] -> Bool
+noDuplicateStrings xs =
+  case xs of
+    [] -> True
+    x : rest -> not (elem eqString x rest) && noDuplicateStrings rest
+
 validateSourceProfile :: SourceSyntax -> String -> String -> SourcePrologue -> Either String ()
 validateSourceProfile syntax file source (SourcePrologue declared extensions end) =
   if isMlfHaskellSyntax syntax
-    then
+    then do
       unless
-        (all (\extension -> elem eqString extension sharedExtensions) extensions)
+        (all (\extension -> elem eqString extension sharedAllowedExtensions) extensions)
         (Left (file ++ ": unsupported LANGUAGE pragma in mlf-haskell-v1"))
+      unless
+        (all (\extension -> length (filter (eqString extension) extensions) <= 1) sharedOptionalExtensions)
+        (Left (file ++ ": duplicate optional LANGUAGE pragma in mlf-haskell-v1"))
     else
       if not (isSharedSyntax syntax)
         then Right ()
         else do
           unless
-            ( (length extensions == length sharedExtensions)
+            ( noDuplicateStrings extensions
                 && all (\extension -> elem eqString extension extensions) sharedExtensions
+                && all (\extension -> elem eqString extension sharedAllowedExtensions) extensions
             )
             ( Left
                 ( file
@@ -1140,7 +1160,7 @@ prologueAt file source size cursor declared extensions =
                                 (stringSlice text 8 (stringLength text - 8)) of
                                 Left _ -> ["<invalid LANGUAGE pragma>"]
                                 Right names -> names
-                              else [text]
+                              else ["<invalid pragma>"]
                       prologueAt file source size end declared (append extensions names)
                     else
                       if textStartsAt source i "{-"

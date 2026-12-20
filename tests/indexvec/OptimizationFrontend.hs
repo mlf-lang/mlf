@@ -21,8 +21,8 @@ check :: String -> Bool -> IO ()
 check label passed = unless passed (fail label)
 
 tokenView (Lexer.Token text sl sc el ec) = (H.unpack text,sl,sc,el,ec)
-stateView (Parsec.ParseState file tokens finish syntax owner packageName endpoint) =
-  (H.unpack file,map tokenView tokens,tokenView finish,profile syntax,H.unpack owner,H.unpack packageName,
+stateView (Parsec.ParseState file tokens finish syntax allowTupleSections owner packageName endpoint) =
+  (H.unpack file,map tokenView tokens,tokenView finish,profile syntax,allowTupleSections,H.unpack owner,H.unpack packageName,
    map tokenView (take 1 endpoint))
   where
     profile T.SharedHaskellV1 = (1 :: Int)
@@ -47,10 +47,10 @@ stateFor syntax spellings = Parsec.initialParseState "Operators.hs" (tokensFor s
 
 -- Reconstruct spans from the consumed prefix as the original parser did.
 -- This oracle uses only the token streams, independently of the endpoint cursor.
-oldSpan parser = Parsec.Parser $ \state@(Parsec.ParseState file tokens _ _ owner packageName _) ->
+oldSpan parser = Parsec.Parser $ \state@(Parsec.ParseState file tokens _ _ _ owner packageName _) ->
   case Parsec.pRun parser state of
     Parsec.PFailure message end consumed -> Parsec.PFailure message end consumed
-    Parsec.PSuccess value end@(Parsec.ParseState _ rest _ _ _ _ _) consumed ->
+    Parsec.PSuccess value end@(Parsec.ParseState _ rest _ _ _ _ _ _) consumed ->
       let first = Parsec.stateToken state
           count = length tokens - length rest
           final = if count == 0 then first else last (take count tokens)
@@ -154,7 +154,7 @@ operatorChecks = do
         (T.SourceSpan "span-package" "Operators" "Operators.hs" 3 5 3 14)
         (T.SVar "M.N.++")
   case Parsec.pRun Parser.parenthesizedOperatorReference state of
-    Parsec.PSuccess tree (Parsec.ParseState _ rest _ _ _ _ _) True -> do
+    Parsec.PSuccess tree (Parsec.ParseState _ rest _ _ _ _ _ _) True -> do
       check "qualified prefix has exact package/module/file and token endpoints"
         (Equality.eqSExpr expected tree)
       check "prefix leaves closing delimiter and continuation untouched"

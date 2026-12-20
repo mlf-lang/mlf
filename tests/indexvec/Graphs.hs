@@ -4055,7 +4055,7 @@ lexicalRunChecks = do
       "ordinary planner" (H.unpack why)
     _ -> fail "unsupported first operand bypassed the ordinary planner"
   let text = H.literal "F (A (B (C x))) y; next"
-      result (Parsec.PSuccess tree (Parsec.ParseState _ rest _ _ _ _ _) consumed) =
+      result (Parsec.PSuccess tree (Parsec.ParseState _ rest _ _ _ _ _ _) consumed) =
         Right (H.unpack (CQ.encodeExpression tree),map (H.unpack . Lexer.tokenText) rest,consumed)
       result (Parsec.PFailure why _ consumed) = Left (H.unpack why,consumed)
   case Lexer.scanSourceTokens "group.hs" text of
