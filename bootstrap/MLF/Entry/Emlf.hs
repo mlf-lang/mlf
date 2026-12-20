@@ -20,6 +20,7 @@ import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.Map as SourceMap
 import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.NCG as NCG
+import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.Parser as SourceParser
 import qualified Bootstrap.Runtime as Runtime
 import qualified Bootstrap.Std as L
@@ -482,8 +483,9 @@ sourceCommand mode paths command args arguments = case parseSource True argument
         EmitObject output -> do
           NativeCommand.protectObject output (L.map L.fst (Prepared.compiledInputs result))
           let checked = Prepared.checkedTerm result
+              target = Target.defaultTarget
           _ <- requireResult (checkExecutable checked)
-          bytes <- ioBind (CrateCodegen.emitCheckedObject NCG.emitObject (Prepared.frontendNewtypes result) checked) requireResult
+          bytes <- ioBind (CrateCodegen.emitCheckedObjectFor target (NCG.emitObjectFor target) (Prepared.frontendNewtypes result) checked) requireResult
           NativeCommand.writeObject output bytes
         _ -> fatal "invalid source command"
 
@@ -589,7 +591,8 @@ targetCommand command args arguments = case parseSource False arguments of
                   Prepared.SourceFile path -> [path]
                   _ -> []
             NativeCommand.protectObject output inputs
-            bytes <- ioBind (CrateCodegen.lowerRootObject NCG.emitObject (LLVM.preparedNativeUnit prepared)) requireResult
+            let target = Target.defaultTarget
+            bytes <- ioBind (CrateCodegen.lowerRootObjectFor target (NCG.emitObjectFor target) (LLVM.preparedNativeUnit prepared)) requireResult
             NativeCommand.writeObject output bytes
           _ -> fatal "invalid target command"
 
@@ -719,7 +722,9 @@ usage =
     ++ "Use emlf --version for the compiler version or emlf --help tools for stage and package commands.\n\n"
     ++
     -- Package managers and benchmark tools probe these exact words.
-    "Tool capabilities: --implementation-identity crate-build-v1 build --codegen-cache --query-report --native-target-flags --link-mode --native-request retained-native-library-v1 unified-dag-session-v1 mlf-ncg-darwin-arm64-v1\n"
+    "Tool capabilities: --implementation-identity crate-build-v1 build --codegen-cache --query-report --native-target-flags --link-mode --native-request retained-native-library-v1 unified-dag-session-v1 "
+      ++ Target.capabilitiesText
+      ++ "\n"
 
 toolsUsage :: String
 toolsUsage =

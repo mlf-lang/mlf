@@ -15,6 +15,7 @@ import qualified Bootstrap.CrateCodegen as CrateCodegen
 import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.NCG as NCG
+import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
 import qualified Bootstrap.X.Checked as Checked
@@ -371,30 +372,31 @@ runObjectCommand retain pending session verify kind args = do
       O.require (CrateCodegen.validDigest digest) "invalid native object context digest"
       ioReturn (digest, rest)
     _ -> ioReturn ("", fields)
+  let target = Target.defaultTarget
   if eqString kind "object"
     then case arguments of
       "--steps" : plan : rest -> do
         Native.protectObject output [plan]
         active <- ioBind (Session.loadPlan Prepared.installCompilerPrelude plan) requireResult
-        emitObjectStage retain pending active verify False output context rest
-      _ -> emitObjectStage retain pending session verify False output context arguments
+        emitObjectStage target retain pending active verify False output context rest
+      _ -> emitObjectStage target retain pending session verify False output context arguments
     else if eqString kind "library-object"
-      then emitObjectStage retain pending session verify True output context arguments
+      then emitObjectStage target retain pending session verify True output context arguments
       else O.fatal "unknown native object stage"
   ioReturn (Right ())
 
-emitObjectStage retain pending session verify library output context args =
+emitObjectStage target retain pending session verify library output context args =
   let invalid = O.fatal "invalid direct object emission arguments"
       publish checked rows compiler cache report = do
         _ <- requireResult (TargetType.checkExecutableType (Checked.typeOf checked))
         bytes <- case cache of
-          Nothing -> ioBind (CrateCodegen.emitCheckedObject NCG.emitObject rows checked) requireResult
+          Nothing -> ioBind (CrateCodegen.emitCheckedObjectFor target (NCG.emitObjectFor target) rows checked) requireResult
           Just directory -> do
             producer <- compiler
-            cached <- ioBind (CrateCodegen.emitCachedObject NCG.emitObject rows producer context directory checked) requireResult
+            cached <- ioBind (CrateCodegen.emitCachedObjectFor target (NCG.emitObjectFor target) rows producer context directory checked) requireResult
             case report of
               Nothing -> ioReturn ()
-              Just path -> O.writeAtomic path (CrateCodegen.reportObject cached)
+              Just path -> O.writeAtomic path (CrateCodegen.reportObjectFor target cached)
             ioReturn (CrateCodegen.objectBytes cached)
         Native.writeObject output bytes
       libraryOutput load request closure = do
@@ -402,7 +404,7 @@ emitObjectStage retain pending session verify library output context args =
         proof <- case closure of
           Nothing -> ioReturn supplied
           Just (report, metadata, rows) -> Native.recordedLibraryProof report metadata rows supplied providers tables
-        Native.emitLibraryObjectRetaining NCG.emitObject output load identity contract proof providers unfoldingsOut tables
+        Native.emitLibraryObjectRetainingFor target (NCG.emitObjectFor target) output load identity contract proof providers unfoldingsOut tables
       protectClosure extra rows =
         Native.protectObject output (S.append extra (S.concatMap (\(path, _) -> [path, Artifact.objectPath path]) rows))
       fromDisk metadata cache report = do
@@ -449,14 +451,15 @@ emitObjectStage retain pending session verify library output context args =
           ["--interface", metadata, "--native-request", request] -> do
             Native.protectObject output [metadata, request]
             (plan, report) <- Native.programRequest request
-            Native.emitObjectFile NCG.emitObject output plan report metadata
+            Native.emitObjectFileFor target (NCG.emitObjectFor target) output plan report metadata
           [spec, "-o", prefix] -> fromSpec spec prefix Nothing Nothing
           [spec, "-o", prefix, "--codegen-cache", cache, "--query-report", report] -> fromSpec spec prefix (Just cache) (Just report)
           [spec, "-o", prefix, "--native-request", request] -> do
             compiled <- compile spec prefix [request]
             (plan, report) <- Native.programRequest request
-            Native.emitObjectRetained
-              NCG.emitObject
+            Native.emitObjectRetainedFor
+              target
+              (NCG.emitObjectFor target)
               output
               plan
               report

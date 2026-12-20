@@ -98,11 +98,17 @@ def main():
     ir_compiler = adapter('compiler-with-fused-IR', [b'--link-mode'])
     evidence['ir_adapter_sha256'] = sha(ir_compiler)
 
-    def build(name, *, directory=None, store=None, jobs=2, compiler=None, success=True):
+    def build(name, *, directory=None, store=None, jobs=2, compiler=None, clang=None, backend=None, extra=(), success=True):
         directory = directory or output / 'build'
-        run(name, [manager, '--manifest', manifest, '--compiler', compiler or ir_compiler,
-            '--runtime', ROOT / 'runtime/mlf_runtime.c', '--build-dir', directory,
-            '--cache-dir', store or cache, '--jobs', str(jobs), 'build'], success=success)
+        argv = [manager, '--manifest', manifest, '--compiler', compiler or ir_compiler,
+                '--runtime', ROOT / 'runtime/mlf_runtime.c', '--build-dir', directory,
+                '--cache-dir', store or cache, '--jobs', str(jobs)]
+        if clang is not None:
+            argv += ['--clang', clang]
+        if backend is not None:
+            argv += ['--backend=' + backend]
+        argv += ['build', *extra]
+        run(name, argv, success=success)
         report = directory / 'build-report.json'
         saved = output / (name + '.build-report.json')
         shutil.copyfile(report, saved)
@@ -221,6 +227,37 @@ def main():
     binaries('legacy-output', changed_output, legacy_dir)
     legacy_warm = build('legacy-warm', compiler=wrapper, directory=legacy_dir, store=output / 'legacy-cache')
     check('staged fallback retains its independent caches', all(row['cached'] for row in legacy_warm['builds']))
+
+    # Simulate a Clang target-layout probe failure on pure LLVM IR cold/warm
+    # builds so missing native-crate-target never panics in generic caching.
+    real_clang = shutil.which('clang')
+    check('clang is available for probe-failure regression', real_clang is not None)
+    probe_clang = output / 'clang-without-target-probe'
+    probe_clang.write_text('#!' + sys.executable + '\nimport os, sys\nreal = ' + repr(real_clang) + '\n'
+        'if "-S" in sys.argv and "-emit-llvm" in sys.argv and any(a.endswith("native-target.c") for a in sys.argv):\n'
+        '    sys.stderr.write("simulated target probe failure\\n")\n'
+        '    raise SystemExit(1)\n'
+        'os.execv(real, [real, *sys.argv[1:]])\n')
+    probe_clang.chmod(0o755)
+    evidence['probe_clang_adapter_sha256'] = sha(probe_clang)
+    probe_dir, probe_cache = output / 'probe-fail-build', output / 'probe-fail-cache'
+    probe_cold = build('probe-fail-cold', compiler=emlf, clang=probe_clang, backend='llvm',
+                       extra=['--link-mode', 'ir'], directory=probe_dir, store=probe_cache)
+    check('probe failure omits native-crate-target and records unavailability',
+          'native-crate-target' not in probe_cold['toolchain']
+          and 'native-crate-unavailable' in probe_cold['toolchain'])
+    binaries('probe-fail-cold-output', changed_output, probe_dir)
+    probe_warm = build('probe-fail-warm', compiler=emlf, clang=probe_clang, backend='llvm',
+                       extra=['--link-mode', 'ir'], directory=probe_dir, store=probe_cache)
+    check('probe failure pure LLVM warm build reuses every artifact',
+          all(row['cached'] for row in probe_warm['builds']))
+    binaries('probe-fail-warm-output', changed_output, probe_dir)
+    run('probe-fail-direct', [manager, '--manifest', manifest, '--compiler', emlf,
+        '--clang', probe_clang, '--runtime', ROOT / 'runtime/mlf_runtime.c',
+        '--build-dir', output / 'probe-direct-build', '--cache-dir', output / 'probe-direct-cache',
+        '--jobs', '1', '--backend=mlf-ncg', 'build', '--link-mode', 'native'], success=False)
+    check('probe failure rejects mlf-ncg without JSON panic',
+          b'expected JSON object' not in (output / 'probe-fail-direct.stderr').read_bytes())
 
     authenticate_build(receipt, producer / 'bin')
     check('producer, driver, runner and original fixtures stayed pinned',

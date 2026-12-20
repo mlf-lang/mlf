@@ -17,9 +17,13 @@ module MLF.CrateNativeCommand
     emitLibraryUsing,
     emitLibraryRetaining,
     emitLibraryObjectRetaining,
+    emitLibraryObjectRetainingFor,
     lowerLibraryObject,
+    lowerLibraryObjectFor,
     emitObjectFile,
+    emitObjectFileFor,
     emitObjectRetained,
+    emitObjectRetainedFor,
     protectObject,
     writeObject,
     recordedLibraryProof,
@@ -43,6 +47,7 @@ import qualified Bootstrap.CrateCodegen as CrateCodegen
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.Map as SourceMap
+import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.Native.Prepare as Prepare
 import qualified Bootstrap.NativeCrate as NativeCrate
 import qualified Bootstrap.Set as Set
@@ -564,11 +569,11 @@ emitLibrarySnapshot =
 
 -- Both package builds and sealed installations lower a checked provider
 -- through this gate before publishing any native bytes.
-lowerLibraryObject lower symbol prepared = case prepared of
+lowerLibraryObjectFor target lower symbol prepared = case prepared of
   Left message -> ioReturn (Left message)
   Right (Left reason) -> ioReturn (Right (Left reason))
   Right (Right (unit, confirm)) -> do
-    generated <- CrateCodegen.lowerObject lower unit
+    generated <- CrateCodegen.lowerObjectFor target lower unit
     ioReturn
       ( do
           Prepare.NativeObject bytes exported references <- generated
@@ -577,14 +582,16 @@ lowerLibraryObject lower symbol prepared = case prepared of
           Right (Right (bytes, contract))
       )
 
-emitLibraryObjectRetaining lower output load identity report proof providers unfoldingsOut tables = do
+lowerLibraryObject = lowerLibraryObjectFor Target.defaultTarget
+
+emitLibraryObjectRetainingFor target lower output load identity report proof providers unfoldingsOut tables = do
   let generate templates workers symbol headers root = do
         let prepared = NativeCrate.prepareLibraryWithDirect templates workers symbol headers root
             demand result = case result of
               Right (Right (unit, _)) -> LLVM.demandNativeUnit unit
               _ -> ()
         ready <- CrateCodegen.nativePhase "prepare_library_ms" demand (ioReturn prepared)
-        lowerLibraryObject lower symbol ready
+        lowerLibraryObjectFor target lower symbol ready
   let inputs = L.map (\(_, row) -> J.getText "path" "" row) (J.items tables)
       protected = report : (report ++ ".new") : (case unfoldingsOut of Nothing -> inputs; Just path -> path : (path ++ ".new") : inputs)
       guarded = do
@@ -596,6 +603,8 @@ emitLibraryObjectRetaining lower output load identity report proof providers unf
             ioReturn loaded
   bytes <- libraryRetaining generate fatal guarded identity report proof providers unfoldingsOut tables
   writeObject output bytes
+
+emitLibraryObjectRetaining = emitLibraryObjectRetainingFor Target.defaultTarget
 
 libraryRetaining generate unsupported load identity report proof providersJson unfoldingsOut unfoldingTablesJson = do
   if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity"
@@ -717,24 +726,28 @@ emitRetained plan report prefix snapshots retained interfaces root = do
 -- identifies reachable implementors from declaration references and native
 -- factory arguments, and requests checked bodies only when it needs them.
 emitPinned plan report snapshots retained rows initial = do
-  result <- buildPinned (\_ -> ioReturn ()) False emitDependenciesUsing plan snapshots retained rows initial
+  result <- buildPinned (\_ -> ioReturn ()) Nothing emitDependenciesUsing plan snapshots retained rows initial
   saveProgram report result
 
-emitObjectFile lower output plan report file = do
+emitObjectFileFor target lower output plan report file = do
   (snapshots, (rows, root)) <- ioBind (CrateCodegen.loadNativeFileSnapshot file) requireResult
-  emitObjectPinned lower output plan report snapshots SourceMap.empty rows root
+  emitObjectPinnedFor target lower output plan report snapshots SourceMap.empty rows root
 
-emitObjectRetained lower output plan report prefix snapshots retained interfaces root = do
+emitObjectFile = emitObjectFileFor Target.defaultTarget
+
+emitObjectRetainedFor target lower output plan report prefix snapshots retained interfaces root = do
   metadata <- canonicalPath (prefix ++ ".mlfci")
   let iface = Artifact.objectInterface root
-  emitObjectPinned lower output plan report (snapshots metadata) retained (L.snoc interfaces (metadata, iface)) root
+  emitObjectPinnedFor target lower output plan report (snapshots metadata) retained (L.snoc interfaces (metadata, iface)) root
 
-emitObjectPinned lower output plan@(Plan path _ target _ _) report snapshots retained rows initial = do
-  let prepare = buildPinned (protectObject output) True prepareDependenciesUsing plan snapshots retained rows initial
+emitObjectRetained = emitObjectRetainedFor Target.defaultTarget
+
+emitObjectPinnedFor target lower output plan@(Plan path _ targetFile _ _) report snapshots retained rows initial = do
+  let prepare = buildPinned (protectObject output) (Just target) prepareDependenciesUsing plan snapshots retained rows initial
   program <- CrateCodegen.nativePhase "prepare_pinned_ms" (\p -> LLVM.demandNativeUnit (programChunks p)) prepare
   let metadata = L.concatMap (\(file, _) -> [file, Artifact.objectPath file]) rows
-  protectObject output (path : target : report : (report ++ ".new") : metadata)
-  Prepare.NativeObject bytes _ references <- ioBind (CrateCodegen.lowerObject lower (programChunks program)) requireResult
+  protectObject output (path : targetFile : report : (report ++ ".new") : metadata)
+  Prepare.NativeObject bytes _ references <- ioBind (CrateCodegen.lowerObjectFor target lower (programChunks program)) requireResult
   digest <- byteArrayDigest bytes
   let reference (symbol, arity) = J.object [("symbol", J.str symbol), ("arity", J.num arity)]
       enrich modes =
@@ -745,8 +758,8 @@ emitObjectPinned lower output plan@(Plan path _ target _ _) report snapshots ret
   _ <- saveProgramWith enrich report program
   writeObject output bytes
 
-buildPinned protect direct generate (Plan path digest target proof unfoldingTables) snapshots retained rows initial = do
-  pins <- ioBind (NativeArtifact.readPinnedPlanGuarded protect direct snapshots path digest target rows) requireResult
+buildPinned protect directTarget generate (Plan path digest target proof unfoldingTables) snapshots retained rows initial = do
+  pins <- ioBind (NativeArtifact.readPinnedPlanGuarded protect directTarget snapshots path digest target rows) requireResult
   let byCrate = SourceMap.fromList compareString (L.map (\pin -> (NativeArtifact.pinnedCrate pin, pin)) pins)
       findPin crate = SourceMap.lookup compareString crate byCrate
       headers = L.map L.snd rows

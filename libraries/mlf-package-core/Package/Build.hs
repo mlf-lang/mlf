@@ -17,6 +17,7 @@ import qualified Bootstrap.CrateCodegen as Codegen
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Map as Map
+import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
 import MLF.Primitive
@@ -971,11 +972,15 @@ create g options buildDirectory =
     managerHash <- fileDigest manager
     system <- raw buildDirectory ["/usr/bin/uname", "-s"]
     machine <- raw buildDirectory ["/usr/bin/uname", "-m"]
+    let directTarget = if direct then Target.hostTarget (O.trim system) (O.trim machine) else Nothing
     if direct
-      then do
-        O.require (eqString (O.trim system) "Darwin" && eqString (O.trim machine) "arm64") "mlf-ncg requires Darwin arm64"
-        O.require (supports Codegen.objectCodegen && nativeCrates && fusedCodegen) "compiler lacks direct Darwin arm64 object support"
-        O.require (S.null (J.items profile)) "mlf-ncg does not support LLVM PGO"
+      then case directTarget of
+        Nothing -> O.fatal Target.unsupportedHostMessage
+        Just selected -> do
+          O.require
+            (supports (Target.targetCapability selected) && nativeCrates && fusedCodegen)
+            ("compiler lacks direct " ++ Target.targetDescription selected ++ " object support")
+          O.require (S.null (J.items profile)) "mlf-ncg does not support LLVM PGO"
       else ioReturn ()
     version <- raw buildDirectory [J.getText "path" "" cc, "--version"]
     windows <- O.isWindows
@@ -1024,7 +1029,7 @@ create g options buildDirectory =
     ncg <-
       if J.has "ncg" options
         then do
-          O.require (eqString (O.trim system) "Darwin" && eqString (O.trim machine) "arm64") "--ncg requires Darwin arm64"
+          O.require (S.maybe False (Target.eqTarget Target.TargetDarwinArm64) (Target.hostTarget (O.trim system) (O.trim machine))) "--ncg requires Darwin arm64"
           O.require (S.null (J.items profile)) "--ncg does not support LLVM PGO"
           tool (J.getText "ncg" "" options)
         else ioReturn J.empty
@@ -1118,11 +1123,17 @@ create g options buildDirectory =
       then case nativeTarget of
         Left message -> O.fatal message
         Right target ->
-          O.require
-            ( O.starts "arm64-apple-macos" (J.getText "target_triple" "" target)
-                && (S.not direct || O.starts "e-" (J.getText "data_layout" "" target))
-            )
-            (if direct then "mlf-ncg requires the macOS arm64 target" else "--ncg requires the macOS arm64 target")
+          let triple = J.getText "target_triple" "" target
+              layout = J.getText "data_layout" "" target
+           in case directTarget of
+                Just expected ->
+                  O.require
+                    (Target.matchesTargetTriple expected triple && O.starts (Target.targetDataLayoutPrefix expected) layout)
+                    ("mlf-ncg requires the " ++ Target.targetDescription expected ++ " target")
+                Nothing ->
+                  O.require
+                    (Target.matchesTargetTriple Target.TargetDarwinArm64 triple)
+                    "--ncg requires the macOS arm64 target"
       else ioReturn ()
     let toolchain = case nativeTarget of
           Left reason -> J.set "native-crate-unavailable" (J.str reason) identity
@@ -1466,7 +1477,7 @@ cachedWhileLocked b kind inputs validate action key destination =
   do
     ownValid <- cachedCacheValid b destination key
     matched <-
-      if ownValid && directInputs inputs
+      if ownValid && directInputsFor b inputs
         then validDirectStamp b inputs destination
         else ioReturn ownValid
     reusable <- if matched then validate destination else ioReturn False
@@ -1499,7 +1510,7 @@ cachedWhileLocked b kind inputs validate action key destination =
               info
                 [("key", J.str key), ("inputs", inputs), ("files", J.Object hashes)]
         J.write (work ++ "/artifact.json") stampDoc
-        if directInputs inputs
+        if directInputsFor b inputs
           then do
             confirmed <- validDirectStamp b inputs work
             if confirmed
@@ -1980,29 +1991,86 @@ compileCrateResultUsing = compileCrateResultWithLibrary Nothing
 
 -- Checked metadata remains portable between backends. An object producer
 -- additionally binds code generation, ABI, runtime and the target probe.
-objectFormat =
+builderTargetMaybe :: Builder -> Maybe Target.Target
+builderTargetMaybe b =
+  case J.get "native-crate-target" (tools b) of
+    targetObj@(J.Object _) -> case J.get "target_triple" targetObj of
+      J.String triple -> Target.parseTriple triple
+      _ -> Nothing
+    _ -> Nothing
+
+requireBuilderTarget :: Builder -> IO Target.Target
+requireBuilderTarget b = case builderTargetMaybe b of
+  Just target -> ioReturn target
+  Nothing -> O.fatal Target.unsupportedHostMessage
+
+objectFormatFor :: Target.Target -> J.Json
+objectFormatFor target =
   info
-    [ ("backend", J.str Codegen.objectBackend),
-      ("codegen_id", J.str Codegen.objectCodegen),
-      ("target", J.str Codegen.objectTarget),
-      ("cpu", J.str Codegen.objectCPU),
-      ("layout", J.str Codegen.objectLayout)
+    [ ("backend", J.str Target.objectBackend),
+      ("codegen_id", J.str (Target.targetCodegen target)),
+      ("target", J.str (Target.targetName target)),
+      ("cpu", J.str (Target.targetCPU target)),
+      ("layout", J.str (Target.targetLayout target))
     ]
+
+objectFormat :: J.Json
+objectFormat = objectFormatFor Target.defaultTarget
 
 objectInputs b direct inputs =
   if direct
-    then J.set "codegen" objectFormat (J.set "object-target" (J.get "native-crate-target" (tools b)) inputs)
-    else inputs
+    then do
+      target <- requireBuilderTarget b
+      ioReturn (J.set "codegen" (objectFormatFor target) (J.set "object-target" (J.get "native-crate-target" (tools b)) inputs))
+    else ioReturn inputs
 
 libraryInputs b inputs =
-  if directCrate b (J.getText "crate_id" "" inputs) then J.set "codegen" objectFormat inputs else inputs
+  if directCrate b (J.getText "crate_id" "" inputs)
+    then do
+      target <- requireBuilderTarget b
+      ioReturn (J.set "codegen" (objectFormatFor target) inputs)
+    else ioReturn inputs
 
-directInputs inputs = J.equal (J.get "codegen" inputs) objectFormat
+hasDirectCodegen :: J.Json -> Bool
+hasDirectCodegen inputs = case inputs of
+  J.Object _ -> case J.get "codegen" inputs of
+    codegen@(J.Object _) -> case J.get "backend" codegen of
+      J.String backend -> eqString backend Target.objectBackend
+      _ -> False
+    _ -> False
+  _ -> False
+
+directInputsFor :: Builder -> J.Json -> Bool
+directInputsFor b inputs =
+  hasDirectCodegen inputs
+    && case builderTargetMaybe b of
+      Just target -> J.equal (J.get "codegen" inputs) (objectFormatFor target)
+      Nothing -> False
+
+directInputs :: J.Json -> Bool
+directInputs inputs =
+  hasDirectCodegen inputs
+    && S.any (\target -> J.equal (J.get "codegen" inputs) (objectFormatFor target)) Target.supportedTargets
 
 -- The ordinary cache check authenticates every listed file. In addition,
 -- bind direct inputs to the scheduled producer and require the actual
 -- machine code digest recorded by the compiler. A missing output in an
 -- otherwise consistent stamp is a miss, including after interrupted writes.
+validDirectObjectFile :: Builder -> String -> J.Json -> IO Bool
+validDirectObjectFile b path expectedDigest = case builderTargetMaybe b of
+  Nothing -> ioReturn False
+  Just target -> do
+    raw <- Storage.readRaw path
+    case raw of
+      Left _ -> ioReturn False
+      Right bytes -> do
+        actual <- byteArrayDigest bytes
+        if S.not (J.equal expectedDigest (J.str actual))
+          then ioReturn False
+          else do
+            checked <- Codegen.checkObjectFor target bytes
+            ioReturn (S.isRight checked)
+
 validDirectStamp b inputs dir = do
   stamp <- cachedReadJson b (dir ++ "/artifact.json")
   let files = J.get "files" stamp
@@ -2013,26 +2081,32 @@ validDirectStamp b inputs dir = do
         J.equal inputs (J.get "inputs" stamp)
           && validDigest digest
           && S.not (S.any (\key -> J.has key files) ["retained.ll", "library.ll", "program.ll"])
-  if library || S.not correct
-    then ioReturn correct
+  if S.not correct
+    then ioReturn False
     else do
-      let report =
-            if J.has "emission" inputs
-              then if J.has "native-plan" inputs then "retained-native-report.json" else "retained-codegen-query.json"
-              else "codegen-query.json"
-      query <- cachedReadJsonMaybe b (dir ++ "/" ++ report)
-      ioReturn (J.has report files && S.maybe False (\value -> J.equal digest (J.get "object_sha256" value)) query)
+      validObj <- validDirectObjectFile b (dir ++ "/" ++ name) digest
+      if library || S.not validObj
+        then ioReturn validObj
+        else do
+          let report =
+                if J.has "emission" inputs
+                  then if J.has "native-plan" inputs then "retained-native-report.json" else "retained-codegen-query.json"
+                  else "codegen-query.json"
+          query <- cachedReadJsonMaybe b (dir ++ "/" ++ report)
+          ioReturn (J.has report files && S.maybe False (\value -> J.equal digest (J.get "object_sha256" value)) query)
 
 -- stdout is diagnostic-only for objects. Failure is fatal before the cache
 -- stamp, including a compiler which silently emitted text for an object job.
 emitUnit b work direct library output arguments =
   if direct
     then do
+      target <- requireBuilderTarget b
       context <-
         if library
           then ioReturn []
           else do
-            digest <- fingerprint b (objectInputs b True J.empty)
+            contextInputs <- objectInputs b True J.empty
+            digest <- fingerprint b contextInputs
             ioReturn ["--object-context", digest]
       let stage = if library then "library-object" else "object"
       runCompilerCommand
@@ -2044,7 +2118,7 @@ emitUnit b work direct library output arguments =
       case bytes of
         Left message -> O.fatal message
         Right value -> do
-          checked <- Codegen.checkObject value
+          checked <- Codegen.checkObjectFor target value
           case checked of { Left message -> O.fatal message; Right () -> ioReturn () }
     else
       runCompilerCommand b work (S.append ["build", "--emit", if library then "library-llvm" else "llvm"] arguments) output
@@ -2079,14 +2153,20 @@ objectEvidence b result owner library emitted contract extra = do
   let target = J.get "native-crate-target" (tools b)
       backend = if direct then Codegen.objectBackend else "llvm"
       stage = if direct then "object" else "llvm"
-      proof =
+  codegen <-
+    if direct
+      then do
+        selected <- requireBuilderTarget b
+        ioReturn (objectFormatFor selected)
+      else ioReturn (info [("backend", J.str backend), ("compiler", J.get "clang" (tools b))])
+  let proof =
         info
           ( S.append
               [ ("backend", J.str backend),
                 ("crate_id", J.str owner),
                 ("kind", J.str (if library then "library-" ++ stage else stage)),
                 ("producer", J.get "compiler" (tools b)),
-                ("codegen", if direct then objectFormat else info [("backend", J.str backend), ("compiler", J.get "clang" (tools b))]),
+                ("codegen", codegen),
                 ("runtime_abi", J.get "runtime_abi" target),
                 ("export_abi", J.get "export_abi" target),
                 ("data_layout", J.get "data_layout" target),
@@ -2135,13 +2215,15 @@ compileCrateResultWithLibrary retained codegenIdentity b p kind entry modules de
     let checkedInputs =
           info
             [("compiler", J.get "compiler" (tools b)), ("manager", J.get "manager" (tools b)), ("crate", J.str identity), ("entry", J.str entry), ("no-prelude", J.Boolean noPrelude), ("sources", J.Object sources), ("dependencies", J.Array imports)]
-    let inputs = case codegenIdentity of
-          Nothing -> checkedInputs
-          Just (_, rows) ->
-            let generated = objectInputs b direct (J.set "emission" (J.str (emission direct (S.not (S.null rows)))) checkedInputs)
-             in if S.null rows
-                  then generated
-                  else J.set "native-plan" (J.Array (S.map nativeChoiceKey rows)) generated
+    inputs <- case codegenIdentity of
+      Nothing -> ioReturn checkedInputs
+      Just (_, rows) -> do
+        generated <- objectInputs b direct (J.set "emission" (J.str (emission direct (S.not (S.null rows)))) checkedInputs)
+        ioReturn
+          ( if S.null rows
+              then generated
+              else J.set "native-plan" (J.Array (S.map nativeChoiceKey rows)) generated
+          )
     let queries =
           ( cacheDirectory b
               ++ ( "/.queries/"
@@ -2755,7 +2837,7 @@ nativeLibraryInputs b metadata = do
       (cachedDigestFile b)
       (J.get "native-crate-target" (tools b))
       metadata
-  case result of { Left message -> O.fatal message; Right inputs -> ioReturn (libraryInputs b inputs) }
+  case result of { Left message -> O.fatal message; Right inputs -> libraryInputs b inputs }
 
 primeNativeLibrary b metadata = ensureNativeLibrary b metadata False
 
@@ -2916,10 +2998,24 @@ libraryRequestOptions work identity closure providers unfoldingTables =
 
 -- This proof lives in a fresh worker-private directory. Rebind only the
 -- root's two staging paths; every dependency path and digest stays exact.
-retainedLibraryMatches scratch metadata inputs providersDigest unfoldingTables = do
+retainedLibraryMatches b scratch metadata inputs providersDigest unfoldingTables = do
   unfoldingsDigest <- requestPinsDigest unfoldingTables
   report <- readProofJson (scratch ++ "/closure.json")
-  product <- fileExists (scratch ++ libraryFile (directInputs inputs))
+  let direct = directInputsFor b inputs
+      productPath = scratch ++ libraryFile direct
+  productExists <- fileExists productPath
+  product <-
+    if S.not direct || S.not productExists
+      then ioReturn productExists
+      else case builderTargetMaybe b of
+        Nothing -> ioReturn False
+        Just target -> do
+          raw <- Storage.readRaw productPath
+          case raw of
+            Left _ -> ioReturn False
+            Right bytes -> do
+              checked <- Codegen.checkObjectFor target bytes
+              ioReturn (S.isRight checked)
   contract <- fileExists (scratch ++ "/contract.json")
   case report of
     Just saved@(J.Object _) ->
@@ -2965,7 +3061,7 @@ buildNativeLibraryUsing retained b metadata inputs = do
 
 buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest unfoldingTables = do
   let owner = J.getText "crate_id" "" inputs
-      direct = directInputs inputs
+      direct = directInputsFor b inputs
       source = libraryFile direct
   identity <- nativeSymbol b owner
   emitted <- stToIO (newSTArray 1 "")
@@ -2989,7 +3085,7 @@ buildNativeLibraryWithProviders retained b metadata inputs providers providersDi
           case retained of
             Nothing -> fromFile
             Just scratch -> do
-              same <- retainedLibraryMatches scratch metadata inputs providersDigest unfoldingTables
+              same <- retainedLibraryMatches b scratch metadata inputs providersDigest unfoldingTables
               if same
                 then do
                   O.move (scratch ++ source) product
@@ -3276,7 +3372,7 @@ nativeChoices b profile paths = do
                              in do
                                   digest <- selectionProvidersDigest depChoices
                                   unfoldingsDigest <- unfoldingTablesDigest unfoldingTables
-                                  ioReturn (libraryInputs b (withUnfoldingTablesDigest unfoldingsDigest (withDirectProvidersDigest digest baseInputs)))
+                                  libraryInputs b (withUnfoldingTablesDigest unfoldingsDigest (withDirectProvidersDigest digest baseInputs))
                       choice <- nativeSelectionWithInputs b profile rows inputs row
                       let nextMap = Map.insert compareString cid choice chosenById
                           nextRev = (cid, selectedNative choice) : chosenRev
@@ -3347,7 +3443,7 @@ validRetainedFor b direct crate metadataHash objectHash native = do
               else eqString (J.getText "emission" "" inputs) (emission direct False)
       if S.not
         ( basis
-            && (S.not direct || (directInputs inputs && J.equal (J.get "object-target" inputs) (J.get "native-crate-target" (tools b))))
+            && (S.not direct || (directInputsFor b inputs && J.equal (J.get "object-target" inputs) (J.get "native-crate-target" (tools b))))
             && J.equal (J.get "compiler" inputs) (J.get "compiler" (tools b))
             && eqString (J.getText "unit.mlfci" "" files) metadataHash
             && eqString (J.getText "unit.mlfco" "" files) objectHash
@@ -3367,7 +3463,9 @@ validRetainedFor b direct crate metadataHash objectHash native = do
                         Just digest -> ioReturn (J.equal expected (J.str digest))
               )
               [retainedFile direct, if nativeMode then "retained-native-report.json" else "retained-codegen-query.json"]
-          ioReturn (S.and matches)
+          if S.not direct || S.not (S.and matches)
+            then ioReturn (S.and matches)
+            else validDirectObjectFile b (crate ++ "/" ++ retainedFile True) (J.get (retainedFile True) files)
 
 emitCrateResult :: Builder -> String -> String -> String -> String -> IO J.Json
 -- Query storage follows a stable target identity, never invocation IDs or the
@@ -3473,11 +3571,12 @@ emitCrateResultUsing b targetIdentity crate metadataHash objectHash choices =
     codegen <- codegenDirectory b targetIdentity
     O.mkdir codegen
     retained <- validRetainedFor b direct crate metadataHash objectHash native
+    emissionInputs <- objectInputs b direct inputs
     result <-
       cachedResult
         b
         (if direct then "MLF object emission" else "LLVM emission")
-        (objectInputs b direct inputs)
+        emissionInputs
         ( \work -> do
             let report = work ++ "/codegen-query.json"
                 product = work ++ programFile direct
@@ -3610,7 +3709,7 @@ nativeLLVMObjectWithPgoResult b emitted profile =
             -- The emit action owns program.o. The runner still validates
             -- the declared predecessor before handing it to the linker.
             O.require
-              ( directInputs inputs
+              ( directInputsFor b inputs
                   && J.equal (J.get "object-target" inputs) (J.get "native-crate-target" (tools b))
                   && J.equal (J.get "compiler" inputs) (J.get "compiler" (tools b))
                   && S.null (J.items profile)
@@ -3618,10 +3717,10 @@ nativeLLVMObjectWithPgoResult b emitted profile =
                   && S.not (J.has "program.ll" files)
               )
               "invalid direct object predecessor"
-            digest <- cachedFileDigest b (emitted ++ "/program.o")
             query <- cachedReadJson b (emitted ++ "/codegen-query.json")
+            validObj <- validDirectObjectFile b (emitted ++ "/program.o") (J.get "program.o" files)
             O.require
-              (J.equal (J.str digest) (J.get "program.o" files) && J.equal (J.str digest) (J.get "object_sha256" query))
+              (validObj && J.equal (J.get "program.o" files) (J.get "object_sha256" query))
               "direct object changed after emission"
             ioReturn
               ( info
@@ -3743,7 +3842,7 @@ linkNativeObjects b llvm runtime profile objects =
       if directBackend (config b)
         then do
           producer <- cachedReadJson b (llvm ++ "/artifact.json")
-          ioReturn (directInputs (J.get "inputs" producer))
+          ioReturn (directInputsFor b (J.get "inputs" producer))
         else ioReturn False
     runtimeStamp <- cachedReadJson b (runtime ++ "/artifact.json")
     let stampInputs = J.get "inputs" runtimeStamp

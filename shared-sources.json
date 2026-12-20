@@ -289,6 +289,16 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.NCG.Target",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Target.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Binary",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Binary.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.NCG.MachO",
       "path": "libraries/mlf-llvm/Bootstrap/NCG/MachO.hs",
       "role": "implementation"

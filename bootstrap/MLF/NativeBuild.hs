@@ -15,6 +15,7 @@ import qualified Bootstrap.CompilerCore as Core
 import qualified Bootstrap.CrateCodegen as Codegen
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.NCG as NCG
+import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.Native.Prepare as Prepare
 import qualified Bootstrap.Std as S
 import Bootstrap.Types
@@ -289,13 +290,15 @@ generateProduct build receipt compiler clang target flags product = case product
     -- the machine code or a serialization of the prepared unit to a compiler.
     probed <- runPhase build receipt "target" [clang, "-dumpmachine"]
     triple <- ioBind (readFile (build ++ "/target.stdout")) (S.compose ioReturn O.trim)
-    if S.not (O.starts "arm64-apple-darwin" triple || O.starts "arm64-apple-macos" triple)
-      || S.not (eqString target "" || O.starts "arm64-apple-macos" target)
-      then failBuild build probed "mlf-ncg requires Darwin arm64"
-      else ioReturn ()
+    resolved <- case Target.parseTriple triple of
+      Nothing -> failBuild build probed Target.unsupportedHostMessage
+      Just probedTarget ->
+        if eqString target "" || Target.matchesTargetTriple probedTarget target
+          then ioReturn probedTarget
+          else failBuild build probed Target.unsupportedHostMessage
     let object = build ++ "/program.o"
     producer <- fileDigest compiler
-    result <- Codegen.lowerRootObject NCG.emitObject unit
+    result <- Codegen.lowerRootObjectFor resolved (NCG.emitObjectFor resolved) unit
     bytes <- S.either (failBuild build probed) ioReturn result
     written <- Storage.writeRawAtomic object bytes
     _ <- S.either (failBuild build probed) ioReturn written
@@ -303,10 +306,10 @@ generateProduct build receipt compiler clang target flags product = case product
     let updated =
           J.object
             ( S.append
-                [ ("backend", J.str Codegen.objectBackend),
+                [ ("backend", J.str Target.objectBackend),
                   ("producer", Build.obj2 "path" (J.str compiler) "sha256" (J.str producer)),
                   ("object", Build.obj2 "path" (J.str object) "sha256" (J.str digest)),
-                  ("codegen", Build.objectFormat),
+                  ("codegen", Build.objectFormatFor resolved),
                   ("runtime_abi", J.str Prepare.runtimeAbi),
                   ("object_jobs", J.num 1)
                 ]
@@ -418,7 +421,7 @@ runStandalone direct selected roots sourceText outputText requestedBuild = do
           systemText <- Build.raw probeDir ["/usr/bin/uname", "-s"]
           machineText <- Build.raw probeDir ["/usr/bin/uname", "-m"]
           let system = O.trim systemText; machine = O.trim machineText
-          require (S.not direct || (eqString system "Darwin" && eqString machine "arm64")) "mlf-ncg requires Darwin arm64"
+          require (S.not direct || S.isJust (Target.hostTarget system machine)) Target.unsupportedHostMessage
           gmpText <- Build.raw probeDir (S.append [pkg] (O.words "--cflags --libs gmp"))
           let gmpFlags = Build.flags gmpText
           gmp <- Build.flagIdentity gmpFlags
@@ -668,7 +671,7 @@ run :: PreludeMode -> [String] -> [String] -> IO ()
 run mode paths arguments = case parse (Options mode paths "" "" "" "") arguments of
   Left message -> fatal message
   Right (Options selected roots sourceText outputText requestedBuild backend) ->
-    let direct = eqString backend Codegen.objectBackend
+    let direct = eqString backend Target.objectBackend
         installed compile wrap = runInstalled direct selected roots sourceText outputText requestedBuild compile wrap
      in if S.not Native.enabled
           then runStandalone direct selected roots sourceText outputText requestedBuild

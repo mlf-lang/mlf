@@ -23,6 +23,8 @@
       "Bootstrap.NCG.Arm64.Fixup": "Bootstrap/NCG/Arm64/Fixup.hs",
       "Bootstrap.NCG.Machine": "Bootstrap/NCG/Machine.hs",
       "Bootstrap.NCG.Arm64.Select": "Bootstrap/NCG/Arm64/Select.hs",
+      "Bootstrap.NCG.Target": "Bootstrap/NCG/Target.hs",
+      "Bootstrap.NCG.Binary": "Bootstrap/NCG/Binary.hs",
       "Bootstrap.NCG.MachO": "Bootstrap/NCG/MachO.hs",
       "Bootstrap.Native.Builder": "Bootstrap/Native/Builder.hs",
       "Bootstrap.Native.Primitive": "Bootstrap/Native/Primitive.hs",

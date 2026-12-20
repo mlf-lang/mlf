@@ -19,6 +19,7 @@ import qualified Bootstrap.NCG.Arm64.Profile as P
 import qualified Bootstrap.NCG.MachO as MachO
 import Bootstrap.NCG.Object
 import qualified Bootstrap.NCG.Profile as Stats
+import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.Native.Helpers as H
 import Bootstrap.Native.LowIR
 import qualified Bootstrap.Native.Lower as Lower
@@ -80,9 +81,20 @@ start :: Assembly
 start = Assembly MachO.emptyObject S.empty
 
 emitObject :: PreparedNativeUnit -> IO (Either String NativeObject)
-emitObject unit = do
+emitObject = emitObjectFor Target.defaultTarget
+
+emitObjectFor :: Target.Target -> PreparedNativeUnit -> IO (Either String NativeObject)
+emitObjectFor target unit = do
   option <- getEnv "MLF_NCG_PROFILE"
-  if eqString option "1" then profileObject unit else emitNormal unit
+  if eqString option "1" then profileObjectFor target unit else emitNormalFor target unit
+
+emitNormalFor :: Target.Target -> PreparedNativeUnit -> IO (Either String NativeObject)
+emitNormalFor target unit = case target of
+  Target.TargetDarwinArm64 -> emitNormal unit
+
+profileObjectFor :: Target.Target -> PreparedNativeUnit -> IO (Either String NativeObject)
+profileObjectFor target unit = case target of
+  Target.TargetDarwinArm64 -> profileObject unit
 
 emitNormal :: PreparedNativeUnit -> IO (Either String NativeObject)
 emitNormal unit =
