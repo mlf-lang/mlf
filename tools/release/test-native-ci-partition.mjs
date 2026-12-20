@@ -733,7 +733,7 @@ function verifyAggregate(value) {
   const gate=job(value,'pr-gate');
   const fastNames=new Set(['metadata','ghc-o2','windows-runtime','native-runtime']);
   const fastAsyncNames=new Set([...fastNames,'async-language']);
-  const names=['metadata','ghc-o2','backends-suite','llvm-control',...smokeJobs,'windows-runtime','native-runtime','async-language','frozen-build-benchmark'];
+  const names=['metadata','ghc-o2','backends-suite','llvm-control','win64-ncg-bundle','win64-ncg-qualify',...smokeJobs,'windows-runtime','native-runtime','async-language','frozen-build-benchmark'];
   assert.deepEqual(new Set(list(gate.needs)),new Set(names));
   const modes=[
     ['fast',{event_name:'pull_request',event:{pull_request:{labels:[]}}}],
@@ -761,6 +761,7 @@ function verifyAggregate(value) {
       for (const [name,numbers] of Object.entries(shardJobs)) good[name].outputs=Object.fromEntries(numbers.map(n=>['shard_'+n,String(n)]));
       for (const role of preparationRoles) good[role+'-checks'].outputs={verified:'passed'};
       good['llvm-control'].outputs={verified:'passed'};
+      good['win64-ncg-qualify'].outputs={verified:'passed'};
       good.optimizer.outputs={optimizer_stdlib:'stdlib',optimizer_patricia:'patricia',optimizer_graphs:'graphs',optimizer_shapes:'shapes'};
     }
     assert.equal(execute(good),0);

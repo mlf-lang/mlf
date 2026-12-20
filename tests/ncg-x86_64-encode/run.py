@@ -5,6 +5,7 @@
 import argparse
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import struct
@@ -482,7 +483,7 @@ def parse_objdump(text):
             continue
         if current is None:
             continue
-        m_rel = re.match(r"^\s*([0-9a-f]+):\s+(R_X86_64_\S+)\s+(.+)$", raw_line)
+        m_rel = re.match(r"^\s*([0-9a-f]+):\s+((?:R_X86_64_|IMAGE_REL_AMD64_)\S+)\s+(.+)$", raw_line)
         if m_rel:
             r_addr = int(m_rel.group(1), 16)
             r_type = m_rel.group(2)
@@ -582,12 +583,12 @@ def verify_disassembly(disasm_text):
 def run(ghc, objdump, work):
     if not __debug__:
         raise SystemExit("run with Python assertions enabled")
-    ver = subprocess.run([objdump, "--version"], capture_output=True, text=True, check=True)
+    ver = subprocess.run([objdump, "--version"], capture_output=True, text=True, encoding="utf-8", check=True)
     ver_line = next((l.strip() for l in ver.stdout.splitlines() if l.strip()), objdump)
     print(f"Using objdump: {objdump} ({ver_line})")
     build = work / "build"
     build.mkdir()
-    host = build / "x86_64-encode-oracle"
+    host = build / ("x86_64-encode-oracle.exe" if platform.system() == "Windows" else "x86_64-encode-oracle")
     include = [
         "-i" + str(ROOT / "libraries" / pkg)
         for pkg in ("mlf-foundation", "mlf-llvm")
@@ -625,7 +626,7 @@ def run(ghc, objdump, work):
 
     def load_groups(path):
         loaded = []
-        for line in path.read_text().splitlines():
+        for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             name, hex_bytes, reloc_str = line.split("|")
@@ -646,10 +647,11 @@ def run(ghc, objdump, work):
         [objdump, "-dr", "--x86-asm-syntax=intel", str(obj_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     disasm_path = out_dir / "llvm-objdump.txt"
-    disasm_path.write_text(res.stdout)
+    disasm_path.write_text(res.stdout, encoding="utf-8")
 
     total = verify_disassembly(res.stdout)
 
@@ -660,10 +662,11 @@ def run(ghc, objdump, work):
         [objdump, "-dr", "--x86-asm-syntax=intel", str(pipe_obj_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     pipe_disasm_path = out_dir / "llvm-objdump-pipeline.txt"
-    pipe_disasm_path.write_text(pipe_res.stdout)
+    pipe_disasm_path.write_text(pipe_res.stdout, encoding="utf-8")
     assert "<unknown>" not in pipe_res.stdout and "(bad)" not in pipe_res.stdout
     pipe_parsed = parse_objdump(pipe_res.stdout)
     assert len(pipe_parsed) == len(pipe_groups)
@@ -697,10 +700,17 @@ def run(ghc, objdump, work):
     real_elf_bytes = real_elf_path.read_bytes()
     verify_real_elf(real_elf_bytes, real_elf_path, objdump, out_dir / "llvm-objdump-elf-real.txt")
 
+    # Verify real COFF.hs AMD64 object (no GOT rewrite, no -4 addend, Win64 ___chkstk_ms probes, v2-only).
+    real_coff_path = out_dir / "coff_real.obj"
+    real_coff_bytes = real_coff_path.read_bytes()
+    readobj = find_readobj(objdump)
+    verify_real_coff(real_coff_bytes, real_coff_path, objdump, readobj, out_dir / "llvm-objdump-coff-real.txt")
+
     print(
         f"PASS: verified {len(groups)} oracle groups ({total} instructions + 4 relocations + layout + rejections), "
         f"{len(pipe_groups)} lowered pipeline functions ({pipe_insns} x86-64-v2 instructions + MachineVerify), "
-        f"and real ELF.hs EM_X86_64 object ({len(real_elf_bytes)} bytes, GOT rewrite + zero $x) "
+        f"real ELF.hs EM_X86_64 object ({len(real_elf_bytes)} bytes, GOT rewrite + zero $x), "
+        f"and real COFF.hs AMD64 object ({len(real_coff_bytes)} bytes, Win64 ___chkstk_ms + REL32/ADDR64) "
         f"against {objdump}"
     )
     print(f"Object: {obj_path}")
@@ -709,6 +719,8 @@ def run(ghc, objdump, work):
     print(f"Pipeline disassembly: {pipe_disasm_path}")
     print(f"Real ELF object: {real_elf_path}")
     print(f"Real ELF disassembly: {out_dir / 'llvm-objdump-elf-real.txt'}")
+    print(f"Real COFF object: {real_coff_path}")
+    print(f"Real COFF disassembly: {out_dir / 'llvm-objdump-coff-real.txt'}")
 
 
 def verify_real_elf(data, path, objdump, disasm_out):
@@ -797,9 +809,10 @@ def verify_real_elf(data, path, objdump, disasm_out):
         [objdump, "-dr", "--x86-asm-syntax=intel", str(path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
-    disasm_out.write_text(res.stdout)
+    disasm_out.write_text(res.stdout, encoding="utf-8")
     assert "<unknown>" not in res.stdout and "(bad)" not in res.stdout
     parsed = parse_objdump(res.stdout)
     assert {"local_helper", "exported_fn", "mlf.parts.pair", "call_priv_dual", "bump_batch"} <= set(parsed)
@@ -832,6 +845,121 @@ def verify_real_elf(data, path, objdump, disasm_out):
             if kind == "insn":
                 mnem = val[1].split()[0]
                 assert mnem in ALLOWED_V2_MNEMONICS, f"non-v2 or unexpected instruction {val[1]!r} in {sym}"
+
+
+def find_readobj(objdump):
+    sibling = Path(objdump).with_name(Path(objdump).name.replace("objdump", "readobj"))
+    if sibling.is_file():
+        return str(sibling)
+    for name in ("llvm-readobj", "llvm-readobj-18", "llvm-readobj-19", "llvm-readobj-20"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def verify_real_coff(data, path, objdump, readobj, disasm_out):
+    machine, nsecs, _ts, sym_off, nsyms, opt_sz, _chars = struct.unpack_from("<HHIIIHH", data, 0)
+    assert (machine, nsecs, opt_sz) == (0x8664, 3, 0), (hex(machine), nsecs, opt_sz)
+    sec_names = []
+    sec_info = {}
+    for i in range(nsecs):
+        p = 20 + i * 40
+        sname = data[p : p + 8].split(b"\0", 1)[0].decode()
+        raw_sz, raw_off, rel_off, _ln, nrel = struct.unpack_from("<IIIIH", data, p + 16)
+        sec_names.append(sname)
+        sec_info[sname] = (raw_sz, raw_off, rel_off, nrel)
+    assert sec_names == [".text", ".rdata", ".data"], sec_names
+
+    # Verify .rdata and .data inline signed addends (-16, +8, 0) and Word64 literal.
+    ro_sz, ro_off, _, ro_nrel = sec_info[".rdata"]
+    rw_sz, rw_off, _, rw_nrel = sec_info[".data"]
+    assert (ro_sz, ro_nrel) == (24, 3), sec_info[".rdata"]
+    assert (rw_sz, rw_nrel) == (16, 1), sec_info[".data"]
+    assert struct.unpack_from("<qqq", data, ro_off) == (-16, 8, 0)
+    assert struct.unpack_from("<qQ", data, rw_off) == (0, 0x1122334455667788)
+
+    # Verify NO ELF GOT rewrite on COFF64: both local & external LEA stay 0x8d with inline 0 disp32!
+    text_off = sec_info[".text"][1]
+    assert data[text_off : text_off + 7] == bytes.fromhex("488d0500000000")
+    assert data[text_off + 7 : text_off + 14] == bytes.fromhex("4c8d1500000000")
+    assert data[text_off + 20 : text_off + 27] == bytes.fromhex("488d0d00000000")
+    assert data[text_off + 27 : text_off + 34] == bytes.fromhex("4c8d2500000000")
+
+    res = subprocess.run(
+        [objdump, "-dr", "--x86-asm-syntax=intel", str(path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    disasm_out.write_text(res.stdout, encoding="utf-8")
+    assert "<unknown>" not in res.stdout and "(bad)" not in res.stdout
+    parsed = parse_objdump(res.stdout)
+    expected_syms = {
+        "local_helper",
+        "exported_fn",
+        "mlf.parts.pair",
+        "call_priv_dual",
+        "bump_batch",
+        "win64_frame_4088",
+        "win64_frame_4096",
+        "win64_frame_8200",
+        "win64_frame_16392",
+    }
+    assert expected_syms <= set(parsed), sorted(parsed)
+
+    # Verify COFF64 relocations have NO -4 addend and NO GOT rewrite.
+    lh_insns = [v[1] for k, v in parsed["local_helper"] if k == "insn"]
+    lh_relocs = [(v[1], v[2]) for k, v in parsed["local_helper"] if k == "reloc"]
+    assert lh_insns[0].startswith("lea rax, [rip") and lh_insns[1].startswith("lea r10, [rip"), lh_insns
+    assert lh_relocs == [
+        ("IMAGE_REL_AMD64_REL32", "local_ro"),
+        ("IMAGE_REL_AMD64_REL32", "ext_data"),
+        ("IMAGE_REL_AMD64_REL32", "exported_fn"),
+    ], lh_relocs
+
+    bump_insns = [v[1] for k, v in parsed["bump_batch"] if k == "insn"]
+    bump_relocs = [(v[1], v[2]) for k, v in parsed["bump_batch"] if k == "reloc"]
+    assert any(s.startswith("lea r10, [rip") for s in bump_insns), bump_insns
+    assert ("IMAGE_REL_AMD64_REL32", "mlf_nursery_fast") in bump_relocs, bump_relocs
+
+    # Verify Win64 stack probe thresholds: 4088 has NO ___chkstk_ms; 4096/8200/16392 DO probe!
+    f4088_relocs = [v[2] for k, v in parsed["win64_frame_4088"] if k == "reloc"]
+    assert "___chkstk_ms" not in f4088_relocs, f4088_relocs
+    f4088_insns = [v[1] for k, v in parsed["win64_frame_4088"] if k == "insn"]
+    assert any(s == "sub rsp, 0xff8" or s == "sub rsp, 4088" for s in f4088_insns), f4088_insns
+
+    for n, hx in ((4096, "0x1000"), (8200, "0x2008"), (16392, "0x4008")):
+        fname = f"win64_frame_{n}"
+        insns = [v[1] for k, v in parsed[fname] if k == "insn"]
+        relocs = [(v[1], v[2]) for k, v in parsed[fname] if k == "reloc"]
+        assert ("IMAGE_REL_AMD64_REL32", "___chkstk_ms") in relocs, (fname, relocs)
+        assert any(s in (f"mov rax, {hx}", f"mov rax, {n}") for s in insns), (fname, insns)
+        assert any(s in (f"sub rsp, {hx}", f"sub rsp, {n}") for s in insns), (fname, insns)
+
+    # Strict v2-only + zero Win64 non-volatile XMM6..XMM15 writes across ALL COFF functions.
+    win64_nonvol_xmm = re.compile(r"\bxmm(?:[6-9]|1[0-5])\b")
+    for sym, entries in parsed.items():
+        for kind, val in entries:
+            if kind == "insn":
+                mnem = val[1].split()[0]
+                assert mnem in ALLOWED_V2_MNEMONICS, f"non-v2 or unexpected instruction {val[1]!r} in COFF {sym}"
+                assert not win64_nonvol_xmm.search(val[1]), f"Win64 COFF touched non-volatile XMM in {sym}: {val[1]!r}"
+
+    if readobj:
+        ro = subprocess.run(
+            [readobj, "--file-header", "--sections", "--relocations", "--symbols", str(path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        assert "IMAGE_FILE_MACHINE_AMD64" in ro.stdout
+        assert "IMAGE_REL_AMD64_REL32" in ro.stdout
+        assert "IMAGE_REL_AMD64_ADDR64" in ro.stdout
+        assert "___chkstk_ms" in ro.stdout
+        assert "Name: $x" not in ro.stdout
 
 
 if __name__ == "__main__":

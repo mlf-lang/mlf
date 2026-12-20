@@ -106,7 +106,19 @@ static MlfValue *host_canonical_path(MlfValue *name) {
 }
 static MlfValue *host_executable_path(void) {
   char *buffer=NULL;
-#if defined(__APPLE__)
+#if defined(_WIN32)
+  DWORD capacity=256;
+  for (;;) {
+    wchar_t *wide=allocate((size_t)capacity*sizeof(wchar_t));
+    DWORD size=GetModuleFileNameW(NULL,wide,capacity);
+    if (!size) { free(wide); fail("IO error: executable path failed"); }
+    if (size<capacity) { buffer=mlf_utf8(wide); free(wide); break; }
+    free(wide);
+    if (capacity>32768) fail("IO error: executable path failed");
+    capacity*=2;
+  }
+  if (!buffer) fail("IO error: executable path failed");
+#elif defined(__APPLE__)
   uint32_t capacity=0;
   (void)_NSGetExecutablePath(NULL,&capacity);
   if (!capacity) fail("IO error: executable path failed");

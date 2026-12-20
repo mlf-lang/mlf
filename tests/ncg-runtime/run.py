@@ -35,15 +35,19 @@ def exercise(directory, obj):
     clang = shutil.which("clang") or "/usr/bin/clang"
     cc = [clang, "-O2", "-I", runtime]
     subprocess.run([*cc, *cflags, "-c", runtime / "mlf_runtime.c", "-o", library], check=True)
-    exe = directory / "test"
-    extra_libs = ["-lm"] if platform.system() == "Linux" else []
+    is_windows = platform.system() == "Windows"
+    exe = directory / ("test.exe" if is_windows else "test")
+    extra_libs = ["-lm"] if platform.system() == "Linux" else (["-lm", "-lshell32", "-Wl,--stack,2097152"] if is_windows else [])
     subprocess.run([*cc, "-Wall", "-Wextra", "-Werror", HERE / "caller.c", library, obj,
                     *libs, *extra_libs, "-o", exe], check=True)
     for enabled in (0, 1):
         env = dict(os.environ, MLF_GC_VERIFY="2", MLF_NURSERY_MB="1", MLF_NURSERY=str(enabled),
                    MLF_NURSERY_DISABLE=str(1 - enabled))
-        subprocess.run(["/bin/sh", "-c", 'ulimit -s 2048 && exec "$1" spine', "spine", exe],
-                       env=env, check=True, timeout=60)
+        if is_windows:
+            subprocess.run([exe, "spine"], env=env, check=True, timeout=60)
+        else:
+            subprocess.run(["/bin/sh", "-c", 'ulimit -s 2048 && exec "$1" spine', "spine", exe],
+                           env=env, check=True, timeout=60)
     for case in ("st-null-first", "st-null-second", "st-null-third", "st-index",
                  "force-null", "force-hole", "force-busy",
                  "cyclic-update", "partial", "uninitialized", "wrong-type", "bounds", "null-first", "null-second",
@@ -82,7 +86,8 @@ def run(args, directory):
     paths += [ROOT / "libraries" / name for name in ("mlf-foundation", "mlf-language-core", "mlf-llvm")]
     build = directory / "build"
     build.mkdir()
-    host = build / "emit"
+    sys_name = platform.system()
+    host = build / ("emit.exe" if sys_name == "Windows" else "emit")
     source = HERE / "Emit.hs"
     subprocess.run([
         args.ghc, "-j1", "-O0", "-v0", "-Wno-deprecations", "-Wno-star-is-type",
@@ -92,10 +97,11 @@ def run(args, directory):
         ROOT / "host/ghc/cbits/host.c", ROOT / "runtime/mlf_process_supervisor.c",
         "-o", host,
     ], cwd=build, check=True)
-    is_linux = platform.system() == "Linux"
-    if is_linux:
+    if sys_name == "Linux":
         arch = platform.machine().lower()
         target_args = ["x86_64-unknown-linux-gnu"] if arch in ("x86_64", "amd64") else ["aarch64-unknown-linux-gnu"]
+    elif sys_name == "Windows":
+        target_args = ["x86_64-pc-windows-gnu"]
     else:
         target_args = []
     ghc = generate(directory, [host, *target_args], "ghc")

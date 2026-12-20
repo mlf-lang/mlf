@@ -76,8 +76,7 @@ parseArgument options argument rest = case options of
                 _ -> Left "-i requires a module search directory"
               else
                 if O.starts "-i" argument && stringLength argument > 2
-                  then
-                    parse (Options mode (S.snoc paths (O.drop 2 argument)) source output build backend) rest
+                  then parse (Options mode (S.snoc paths (O.drop 2 argument)) source output build backend) rest
                   else
                     if eqString argument "--no-prelude"
                       then parse (Options NoImplicitPrelude paths source output build backend) rest
@@ -385,6 +384,7 @@ runStandalone direct selected roots sourceText outputText requestedBuild = do
                 protect output [cleanTarget, buildLockPath]
                 freshDirectory selectedBuild
                 ioReturn selectedBuild
+          programPath <- O.executable (build ++ "/program")
           protect
             output
             ( S.map
@@ -393,6 +393,7 @@ runStandalone direct selected roots sourceText outputText requestedBuild = do
                   "program.ll",
                   "program.o",
                   "program",
+                  O.base programPath,
                   "mlf_runtime_core.o",
                   "mlf_runtime_sys.o",
                   "mlf_process_supervisor.o",
@@ -628,7 +629,7 @@ runStandalone direct selected roots sourceText outputText requestedBuild = do
                   [clang, "-O2", "-Wno-override-module", build ++ "/program.o"]
                   ( S.append
                       linkItems
-                      (S.append libraries (S.append ["-lm"] (S.append (standaloneStackFlags system) ["-o", build ++ "/program"])))
+                      (S.append libraries (S.append ["-lm"] (S.append (standaloneStackFlags system) ["-o", programPath])))
                   )
               )
           _ <- validateFiles runtimeInputs
@@ -638,7 +639,7 @@ runStandalone direct selected roots sourceText outputText requestedBuild = do
           require (eqString sourceHash sourceAfter) "source changed during compilation"
           outIsDirNow <- directoryExists output
           require (S.not outIsDirNow) "output is a directory"
-          builtHash <- fileDigest (build ++ "/program")
+          builtHash <- fileDigest programPath
           let rawPublishPrefix = O.join (O.parent output) ".emlf-publish-"
               publishPrefix =
                 if O.starts rawPublishPrefix output
@@ -648,8 +649,8 @@ runStandalone direct selected roots sourceText outputText requestedBuild = do
             (O.join (O.parent output) ".emlf-publish.lock")
             publishPrefix
             ( \publish -> do
-                let staged = O.join publish "program"
-                O.copy (build ++ "/program") staged
+                let staged = O.join publish (O.base programPath)
+                O.copy programPath staged
                 stagedHash <- fileDigest staged
                 require (eqString builtHash stagedHash) "staged binary changed during publication"
                 O.move staged output
@@ -680,9 +681,10 @@ run mode paths arguments = case parse (Options mode paths "" "" "" "") arguments
         installed compile wrap = runInstalled direct selected roots sourceText outputText requestedBuild compile wrap
      in if S.not Native.enabled
           then runStandalone direct selected roots sourceText outputText requestedBuild
-          else if direct
-            then installed Prepared.prepareNativeWithDecisions ObjectUnit
-            else installed Prepared.compileNativeWithDecisions LLVMSource
+          else
+            if direct
+              then installed Prepared.prepareNativeWithDecisions ObjectUnit
+              else installed Prepared.compileNativeWithDecisions LLVMSource
 
 runInstalled direct selected roots sourceText outputText requestedBuild compile wrap = do
   source <- canonicalPath sourceText
@@ -771,8 +773,7 @@ runInstalled direct selected roots sourceText outputText requestedBuild compile 
           "output would modify an installed standard-library source directory"
         let selectedBuild =
               if eqString requestedBuild ""
-                then
-                  O.join (O.parent output) (".emlf-" ++ O.base output ++ "-")
+                then O.join (O.parent output) (".emlf-" ++ O.base output ++ "-")
                 else O.join cwd requestedBuild
         canonicalBuild <- destinationPath selectedBuild
         require

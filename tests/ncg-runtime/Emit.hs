@@ -12,6 +12,7 @@ module Main where
 
 import qualified Bootstrap.NCG.Arm64.Frame as Frame
 import qualified Bootstrap.NCG.Arm64.Lower as A
+import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
 import qualified Bootstrap.NCG.MachO as O
 import Bootstrap.NCG.Object
@@ -92,6 +93,14 @@ emitX86Elf obj fn = do
   V.verifyLow signature optimized
   code <- X86.lowerPositioned X64.ABISysV64 (\_ -> Nothing) optimized
   ELF.addX86_64Positioned (H.helperName fn) Exported code obj
+
+emitX86Coff :: COFF.X86_64Object -> LowFunction -> Either String COFF.X86_64Object
+emitX86Coff obj fn = do
+  V.verifyLow signature fn
+  let optimized = I.specialize fn
+  V.verifyLow signature optimized
+  code <- X86.lowerPositioned X64.ABIWin64 (\_ -> Nothing) optimized
+  COFF.addX86_64Positioned (H.helperName fn) Exported code obj
 
 literal :: String -> LowFunction
 literal name =
@@ -324,6 +333,12 @@ x86ElfFixtures = do
   code <- L.foldEither emitX86Elf ELF.emptyX86_64Object (L.fst fixtureParts)
   L.foldEither (\obj item -> ELF.addX86_64Static item obj) code dataItems
 
+x86CoffFixtures :: Either String COFF.X86_64Object
+x86CoffFixtures = do
+  dataItems <- fixtureData
+  code <- L.foldEither emitX86Coff COFF.emptyX86_64Object (L.fst fixtureParts)
+  L.foldEither (\obj item -> COFF.addX86_64Static item obj) code dataItems
+
 main :: IO ()
 main = do
   argc <- getArgCount
@@ -345,10 +360,19 @@ main = do
             case written of
               Left message -> panic message
               Right () -> ioReturn ()
-        else case fixtures of
-          Left message -> panic message
-          Right obj -> do
-            written <- O.writeObject "runtime.o" obj
-            case written of
+        else
+          if eqString targetArg "x86_64-pc-windows-gnu"
+            then case x86CoffFixtures of
               Left message -> panic message
-              Right () -> ioReturn ()
+              Right obj -> do
+                written <- COFF.writeX86_64Object "runtime.o" obj
+                case written of
+                  Left message -> panic message
+                  Right () -> ioReturn ()
+            else case fixtures of
+              Left message -> panic message
+              Right obj -> do
+                written <- O.writeObject "runtime.o" obj
+                case written of
+                  Left message -> panic message
+                  Right () -> ioReturn ()

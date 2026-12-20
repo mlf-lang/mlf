@@ -27,6 +27,7 @@
       "Bootstrap.NCG.Binary": "Bootstrap/NCG/Binary.hs",
       "Bootstrap.NCG.MachO": "Bootstrap/NCG/MachO.hs",
       "Bootstrap.NCG.ELF": "Bootstrap/NCG/ELF.hs",
+      "Bootstrap.NCG.COFF": "Bootstrap/NCG/COFF.hs",
       "Bootstrap.Native.Builder": "Bootstrap/Native/Builder.hs",
       "Bootstrap.Native.Primitive": "Bootstrap/Native/Primitive.hs",
       "Bootstrap.Native.Runtime": "Bootstrap/Native/Runtime.hs",

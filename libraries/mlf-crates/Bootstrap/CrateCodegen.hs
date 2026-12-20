@@ -20,6 +20,7 @@ import qualified Bootstrap.LLVM.Build as Build
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.Target as Target
 import qualified Bootstrap.NameEncoding as NameEncoding
 import qualified Bootstrap.Native.Prepare as Native
@@ -450,13 +451,14 @@ checkMachOArm64 bytes = do
           walk offset remaining =
             if remaining == 0
               then ioReturn (ensure (offset == end) "Mach-O load command size mismatch")
-              else if offset + 8 > end
-                then invalid
-                else do
-                  width <- word (offset + 4)
-                  if width < 8 || andInt width 7 /= 0 || width > end - offset
-                    then invalid
-                    else walk (offset + width) (remaining - 1)
+              else
+                if offset + 8 > end
+                  then invalid
+                  else do
+                    width <- word (offset + 4)
+                    if width < 8 || andInt width 7 /= 0 || width > end - offset
+                      then invalid
+                      else walk (offset + width) (remaining - 1)
       if magic == 4277009103 && cpu == 16777228 && kind == 1 && count > 0 && count * 8 <= commands && commands <= size - 32
         then walk 32 count
         else ioReturn (Left "expected a Darwin arm64 Mach-O object")
@@ -538,30 +540,51 @@ checkELF64 expectedMachine description bytes = do
                                           then ioReturn (Left "invalid ELF64 relocation table")
                                           else walk (index + 1)
                                   else walk (index + 1)
-      if magic == 0x464c457f
-        && eiClass == 2
-        && eiData == 1
-        && eiVersion == 1
-        && eType == 1
-        && eMachine == expectedMachine
-        && eVersion == 1
-        && eEhSize == 64
-        && eShEntSize == 64
-        && eShNum > 0
-        && eShStrNdx > 0
-        && eShStrNdx < eShNum
-        && eShOff >= 64
-        && andInt eShOff 7 == 0
-        && eShOff <= size
-        && eShNum <= (size - eShOff) / 64
+      if magic
+        == 0x464c457f
+        && eiClass
+        == 2
+        && eiData
+        == 1
+        && eiVersion
+        == 1
+        && eType
+        == 1
+        && eMachine
+        == expectedMachine
+        && eVersion
+        == 1
+        && eEhSize
+        == 64
+        && eShEntSize
+        == 64
+        && eShNum
+        > 0
+        && eShStrNdx
+        > 0
+        && eShStrNdx
+        < eShNum
+        && eShOff
+        >= 64
+        && andInt eShOff 7
+        == 0
+        && eShOff
+        <= size
+        && eShNum
+        <= (size - eShOff)
+        / 64
         then walk 0
         else ioReturn (Left ("expected a " ++ description ++ " ELF64 object"))
+
+checkCOFF64 :: ByteArray -> IO (Either String ())
+checkCOFF64 bytes = COFF.validateCOFF64 Storage.maxBytes bytes
 
 checkObjectFor :: Target.Target -> ByteArray -> IO (Either String ())
 checkObjectFor target bytes = case target of
   Target.TargetDarwinArm64 -> checkMachOArm64 bytes
   Target.TargetLinuxArm64 -> checkELF64 183 "Linux arm64" bytes
   Target.TargetLinuxX86_64 -> checkELF64 62 "Linux x86_64" bytes
+  Target.TargetWindowsX86_64 -> checkCOFF64 bytes
 
 checkObject :: ByteArray -> IO (Either String ())
 checkObject = checkObjectFor Target.defaultTarget
@@ -572,7 +595,8 @@ checkWorkers (Native.PreparedNativeUnit (Native.NativeBody _ _ _ _ _ bindings) e
   case bindings of
     Native.NativeBindings _ _ workers _ -> do
       let admitted =
-            M.fromList compareString
+            M.fromList
+              compareString
               (map (\worker -> (Build.directWorkerSymbol worker, Build.directWorkerArity worker)) (IM.elems workers))
           valid (name, arity) = case M.lookup compareString name admitted of
             Just expected -> arity == expected
@@ -643,16 +667,26 @@ objectBytes (ObjectResult bytes _ _ _ _ _ _) = bytes
 
 reportObjectFor target (ObjectResult _ digest inputHit preparedHit input optimized compiler) =
   concatStringList
-    [ "{\"format\":1,\"kind\":\"object\",\"backend\":", Query.jsonString objectBackend,
-      ",\"target\":", Query.jsonString (objectTargetFor target),
-      ",\"codegen_id\":", Query.jsonString (objectCodegenFor target),
-      ",\"runtime_abi\":", Query.jsonString Native.runtimeAbi,
-      ",\"object_sha256\":", Query.jsonString digest,
-      ",\"input_reused\":", Query.boolean inputHit,
-      ",\"optimized_reused\":", Query.boolean preparedHit,
-      ",\"compiler\":", Query.jsonString compiler,
-      ",\"input_key\":", Query.jsonString input,
-      ",\"optimized_key\":", Query.jsonString optimized,
+    [ "{\"format\":1,\"kind\":\"object\",\"backend\":",
+      Query.jsonString objectBackend,
+      ",\"target\":",
+      Query.jsonString (objectTargetFor target),
+      ",\"codegen_id\":",
+      Query.jsonString (objectCodegenFor target),
+      ",\"runtime_abi\":",
+      Query.jsonString Native.runtimeAbi,
+      ",\"object_sha256\":",
+      Query.jsonString digest,
+      ",\"input_reused\":",
+      Query.boolean inputHit,
+      ",\"optimized_reused\":",
+      Query.boolean preparedHit,
+      ",\"compiler\":",
+      Query.jsonString compiler,
+      ",\"input_key\":",
+      Query.jsonString input,
+      ",\"optimized_key\":",
+      Query.jsonString optimized,
       "}\n"
     ]
 

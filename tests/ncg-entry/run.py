@@ -17,15 +17,20 @@ OBJECTS = ('fused.o', 'provider.o', 'consumer.o', 'root.o')
 def run(emlf, ghc, work):
     includes = sorted((ROOT / 'libraries').glob('mlf-*'))
     src = HERE / 'Main.hs'
-    is_linux = platform.system() == 'Linux'
+    sys_name = platform.system()
+    is_linux = sys_name == 'Linux'
+    is_windows = sys_name == 'Windows'
+    exe_suffix = '.exe' if is_windows else ''
     if is_linux:
         arch = platform.machine().lower()
         target_args = ['x86_64-unknown-linux-gnu'] if arch in ('x86_64', 'amd64') else ['aarch64-unknown-linux-gnu']
+    elif is_windows:
+        target_args = ['x86_64-pc-windows-gnu']
     else:
         target_args = []
     build = work / 'build'
     build.mkdir()
-    generator = build / 'generator'
+    generator = build / ('generator' + exe_suffix)
     subprocess.run([ghc, '--make', '-v0', '-j1', '-O0', '-Wno-deprecations',
                     '-Wno-star-is-type', '-Werror=incomplete-patterns', '-Werror=incomplete-uni-patterns',
                     '-i' + str(ROOT / 'host/ghc'), *['-i' + str(p) for p in includes],
@@ -52,7 +57,7 @@ def run(emlf, ghc, work):
 
     clang = shutil.which('clang') or '/usr/bin/clang'
     for label, flags, objects in [('fused', ['-DFUSED'], OBJECTS[:1]), ('split', [], OBJECTS[1:])]:
-        exe = work / label
+        exe = work / (label + exe_suffix)
         subprocess.run([clang, '-Wall', '-Wextra', '-Werror', '-O2', *flags,
                         HERE / 'runtime.c', *(work / 'seed' / obj for obj in objects), '-o', exe],
                        cwd=work, check=True)
@@ -60,7 +65,7 @@ def run(emlf, ghc, work):
         if result.stdout != (label + '\n').encode():
             raise SystemExit(f'unexpected {label} output {result.stdout!r}')
     for mode in ('unready', 'missing', 'cycle', 'negative', 'bounds'):
-        result = subprocess.run([work / 'split', mode], timeout=10)
+        result = subprocess.run([work / ('split' + exe_suffix), mode], timeout=10)
         if result.returncode != 77:
             raise SystemExit(f'{mode} expected native trap, got {result.returncode}')
     print('Native entry, factory, direct worker, fallback and invalid-state controls passed')

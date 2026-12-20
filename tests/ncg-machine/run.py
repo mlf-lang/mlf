@@ -18,15 +18,17 @@ def run(args, out):
     source = HERE / "Main.hs"
     paths = [HERE, ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-llvm"]
     paths.extend(p.resolve() for p in args.include)
-    is_linux = platform.system() == "Linux"
-    if is_linux:
+    sys_name = platform.system()
+    if sys_name == "Linux":
         arch = platform.machine().lower()
         target_args = ["x86_64-unknown-linux-gnu"] if arch in ("x86_64", "amd64") else ["aarch64-unknown-linux-gnu"]
+    elif sys_name == "Windows":
+        target_args = ["x86_64-pc-windows-gnu"]
     else:
         target_args = []
     build = out / "build"
     build.mkdir()
-    host = build / "generate"
+    host = build / ("generate.exe" if sys_name == "Windows" else "generate")
     subprocess.run([
         args.ghc, "--make", "-j1", "-O0", "-v0", "-Werror=incomplete-patterns",
         "-Werror=incomplete-uni-patterns", "-i" + str(ROOT / "host/ghc"),
@@ -54,9 +56,9 @@ def run(args, out):
         artifacts.append(target.read_bytes())
     if artifacts[0] != artifacts[1]:
         raise SystemExit("GHC and seed MLF disagree on the machine code")
-    exe = out / "check"
+    exe = out / ("check.exe" if sys_name == "Windows" else "check")
     clang = shutil.which("clang") or "/usr/bin/clang"
-    extra_libs = ["-lm"] if is_linux else []
+    extra_libs = ["-lm"] if sys_name in ("Linux", "Windows") else []
     subprocess.run([clang, "-Wall", "-Wextra", "-Werror", "-O2",
                     HERE / "caller.c", HERE / "integer.c", out / "seed/generated.o", *extra_libs, "-o", exe], check=True)
     subprocess.run([exe], check=True)

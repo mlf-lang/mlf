@@ -16,6 +16,7 @@ import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.NCG as NCG
+import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
 import qualified Bootstrap.NCG.MachO as Mach
 import qualified Bootstrap.NCG.Object as Obj
@@ -103,6 +104,9 @@ emitArm64Elf assembly fn = NCG.emitElfFunction sampleDecls assembly (Specialize.
 emitX86Elf :: NCG.X86ElfAssembly -> LowFunction -> Either String NCG.X86ElfAssembly
 emitX86Elf assembly fn = NCG.emitX86ElfFunction sampleDecls assembly (Specialize.specialize fn)
 
+emitX86Coff :: NCG.X86CoffAssembly -> LowFunction -> Either String NCG.X86CoffAssembly
+emitX86Coff assembly fn = NCG.emitX86CoffFunction sampleDecls assembly (Specialize.specialize fn)
+
 finish :: forall a o. (a -> LowFunction -> Either String a) -> (a -> [Obj.Static] -> Either String o) -> a -> Supply -> Either String o
 finish emitFn doneFn assembly (Supply serial jobs defs pool seen refs) = case jobs of
   [] -> doneFn assembly defs
@@ -127,9 +131,12 @@ main :: IO ()
 main = do
   argc <- getArgCount
   targetArg <- if argc > 0 then getArg 0 else ioReturn ""
-  if eqString targetArg "x86_64-unknown-linux-gnu"
-    then runPlan NCG.startX86Elf emitX86Elf NCG.finishX86ElfUnit ELF.writeX86_64Object
+  if eqString targetArg "x86_64-pc-windows-gnu"
+    then runPlan NCG.startX86Coff emitX86Coff NCG.finishX86CoffUnit COFF.writeX86_64Object
     else
-      if eqString targetArg "aarch64-unknown-linux-gnu"
-        then runPlan NCG.startElf emitArm64Elf NCG.finishElfUnit ELF.writeObject
-        else runPlan NCG.start emitMach NCG.finishUnit Mach.writeObject
+      if eqString targetArg "x86_64-unknown-linux-gnu"
+        then runPlan NCG.startX86Elf emitX86Elf NCG.finishX86ElfUnit ELF.writeX86_64Object
+        else
+          if eqString targetArg "aarch64-unknown-linux-gnu"
+            then runPlan NCG.startElf emitArm64Elf NCG.finishElfUnit ELF.writeObject
+            else runPlan NCG.start emitMach NCG.finishUnit Mach.writeObject
