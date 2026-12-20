@@ -232,6 +232,60 @@ class SourcePrologueTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'shared-haskell-v1 marker'):
                     BUILD.load_manifest()
 
+    def test_tuple_sections_optional_extension_allowlist(self):
+        tuple_sections = '{-# LANGUAGE TupleSections #-}\n'
+        mlf = '-- mlf:syntax mlf-haskell-v1\n'
+        split_with_ext = tuple_sections + MARKER + APPROVED
+        combined = MARKER + APPROVED.replace('OverloadedStrings #-}', 'OverloadedStrings, TupleSections #-}')
+        for source in (split_with_ext + BODY, combined + BODY):
+            with self.subTest(source=source):
+                self.assertEqual(BUILD.source_header('Example.hs', source), ('Example', 'shared-haskell-v1'))
+                self.assertEqual(NATIVE.source_profile('Example.hs', source.encode()), 'shared-haskell-v1')
+        self.assertEqual(
+            NATIVE.source_profile('Example.emlf', (mlf + tuple_sections + BODY).encode()),
+            'mlf-haskell-v1',
+        )
+        self.assertEqual(
+            BUILD.source_header('Example.emlf', mlf + '{-# LANGUAGE RankNTypes, RankNTypes #-}\n' + BODY),
+            ('Example', 'mlf-haskell-v1'),
+        )
+        self.assertEqual(
+            NATIVE.source_profile('Example.emlf', (mlf + '{-# LANGUAGE RankNTypes, RankNTypes #-}\n' + BODY).encode()),
+            'mlf-haskell-v1',
+        )
+        for bad in (
+            split_with_ext + tuple_sections + BODY,
+            MARKER + APPROVED.replace('RankNTypes, ', 'TupleSections, ') + BODY,
+            split_with_ext + '{-# LANGUAGE GADTs #-}\n' + BODY,
+            '{-# TupleSections #-}\n' + MARKER + APPROVED + BODY,
+            '{-# RankNTypes #-}\n' + MARKER + APPROVED + BODY,
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'approved LANGUAGE extension set'):
+                    BUILD.source_header('Example.hs', bad)
+                with self.assertRaisesRegex(ValueError, 'approved LANGUAGE extension set'):
+                    NATIVE.source_profile('Example.hs', bad.encode())
+        for bad in (
+            mlf + tuple_sections + '{-# LANGUAGE GADTs #-}\n' + BODY,
+            mlf + '{-# TupleSections #-}\n' + BODY,
+            mlf + '{-# RankNTypes #-}\n' + BODY,
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'unsupported LANGUAGE pragma in mlf-haskell-v1'):
+                    BUILD.source_header('Example.emlf', bad)
+                with self.assertRaisesRegex(ValueError, 'unsupported LANGUAGE pragma in mlf-haskell-v1'):
+                    NATIVE.source_profile('Example.emlf', bad.encode())
+        for bad in (
+            mlf + '{-# LANGUAGE TupleSections, TupleSections #-}\n' + BODY,
+            mlf + tuple_sections + tuple_sections + BODY,
+            mlf + '{-# LANGUAGE RankNTypes, TupleSections #-}\n' + tuple_sections + BODY,
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'duplicate optional LANGUAGE pragma in mlf-haskell-v1'):
+                    BUILD.source_header('Example.emlf', bad)
+                with self.assertRaisesRegex(ValueError, 'duplicate optional LANGUAGE pragma in mlf-haskell-v1'):
+                    NATIVE.source_profile('Example.emlf', bad.encode())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -2755,7 +2755,7 @@ module MLF.Tests.SharedFrontend where {
     disjunction = Parsing.pChainr conjunction (at ["||"]);
     reference = Parsing.pChainl disjunction (at [">>=",">>"]);
     fullRef = Parsing.pChainr reference (at ["$"]);
-    remaining = \(Parsing.ParseState _ tokens _ _ _ _ _) -> map Lexer.tokenText tokens;
+    remaining = \(Parsing.ParseState _ tokens _ _ _ _ _ _) -> map Lexer.tokenText tokens;
     sameState = \a b -> Parsing.stateOffset a == Parsing.stateOffset b && eqList eqString (remaining a) (remaining b);
     agrees = \spellings -> let {
       tokens = zipWith (\index word -> Lexer.Token word 3 (index * 5) 3 (index * 5 + stringLength word))
@@ -2791,7 +2791,7 @@ module MLF.Tests.SharedFrontend where {
   applicationParserChecks :: IO ();
   applicationParserChecks = let {
     reference = Parsing.pBind P.atom (\first -> Parsing.pMap (foldl SApp first) (Parsing.pMany P.atom));
-    remaining = \(Parsing.ParseState _ tokens _ _ _ _ _) -> map Lexer.tokenText tokens;
+    remaining = \(Parsing.ParseState _ tokens _ _ _ _ _ _) -> map Lexer.tokenText tokens;
     sameState = \a b -> Parsing.stateOffset a == Parsing.stateOffset b &&
       eqList eqString (remaining a) (remaining b);
     agrees expected actual syntax spellings = let {
@@ -3104,7 +3104,8 @@ module MLF.Tests.SharedFrontend where {
     check "source-only declaration boundary"
       (all reject ["data R = R { field :: Int }","infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int","newtype N = N { unN :: Int }"]);
     check "shared operators and fixities stay fixed" (all reject
-      ["main = (1 +)","main = (+ 1)","a %% b = a","a + b = a","main = f . g","main = a <> b","main = a <$> b",
+      ["main = (1 %%)","main = (%% 1)","main = (f .)","main = (. g)","main = (a <>)","main = (<$> x)",
+       "a %% b = a","a + b = a","main = f . g","main = a <> b","main = a <$> b",
        "instance C Int where { (%%) a b = a }","instance C Int where { (.) a b = a }",
        "import Foo ((%%))","import Foo ((.))"]);
     check "shared level-4 infix operators keep bare SVar while prefix and level-5 keep SCallSite"
@@ -3126,14 +3127,35 @@ module MLF.Tests.SharedFrontend where {
        (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "(-1)" of {
           Right (SIntLit (-1)) -> True; _ -> False
         }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "(-x)" of {
+          Left msg -> Lexer.textStartsAt msg 0 "Eq.hs:"; _ -> False
+        }) &&
        (case P.parseExprWithProfile MlfHaskellV1 "Eq.emlf" "(-1)" of {
           Right (SInfixChain (SUnaryNeg (SIntLit 1)) []) -> True; _ -> False
         }) &&
        (case P.parseExprWithProfile SharedHaskellV1 "Expr.hs" "(1 +)" of {
-          Left msg -> Lexer.textStartsAt msg 0 "Expr.hs:"; Right _ -> False
+          Right (SLam arg Nothing (SApp (SApp (SCallSite "+" _ (SVar "$MLF.Infix.+")) (SIntLit 1)) (SVar v))) -> eqString arg v; _ -> False
         }) &&
        (case P.parseExprWithProfile SharedHaskellV1 "Expr.hs" "(+ 1)" of {
-          Left msg -> Lexer.textStartsAt msg 0 "Expr.hs:"; Right _ -> False
+          Right (SLam arg Nothing (SApp (SApp (SCallSite "+" _ (SVar "$MLF.Infix.+")) (SVar v)) (SIntLit 1))) -> eqString arg v; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "(1 ==)" of {
+          Right (SLam arg Nothing (SApp (SApp (SVar "$MLF.Infix.==") (SIntLit 1)) (SVar v))) -> eqString arg v; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "(== 1)" of {
+          Right (SLam arg Nothing (SApp (SApp (SVar "$MLF.Infix.==") (SVar v)) (SIntLit 1))) -> eqString arg v; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "(1 /=)" of {
+          Right (SLam arg Nothing (SApp (SApp (SVar "$MLF.Infix./=") (SIntLit 1)) (SVar v))) -> eqString arg v; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "(/= 1)" of {
+          Right (SLam arg Nothing (SApp (SApp (SVar "$MLF.Infix./=") (SVar v)) (SIntLit 1))) -> eqString arg v; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "(1 Q.==)" of {
+          Right (SLam arg Nothing (SApp (SApp (SVar "$MLF.Infix.Q.==") (SIntLit 1)) (SVar v))) -> eqString arg v; _ -> False
+        }) &&
+       (case P.parseExprWithProfile SharedHaskellV1 "Eq.hs" "(Q./= 1)" of {
+          Right (SLam arg Nothing (SApp (SApp (SVar "$MLF.Infix.Q./=") (SVar v)) (SIntLit 1))) -> eqString arg v; _ -> False
         }) &&
        (case P.parseExprWithProfile SharedHaskellV1 "Expr.hs" "x < y == z && q" of {
           Left msg -> Lexer.textStartsAt msg 0 "Expr.hs:"; Right _ -> False
@@ -6175,6 +6197,262 @@ module MLF.Tests.SharedFrontend where {
           _ -> False
         }))
   };
+  sharedSectionAndTupleSectionChecks :: IO ();
+  sharedSectionAndTupleSectionChecks = let {
+    basePragmas =
+      "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n";
+    tuplePragmas =
+      "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings, TupleSections #-}\n";
+    sharedModWith pragmas body =
+      "-- mlf:syntax shared-haskell-v1\n" ++ pragmas ++ "module Example where\nimport MLF.Primitive\n" ++ body ++ "\n";
+    tupleSource body = sharedModWith tuplePragmas body;
+    sharedInt label body expected = checkIO label (evaluatesInt body expected);
+    sharedTupleInt label body expected = do {
+      result <- C.compileModulesWithPrelude ImplicitPrelude M.empty "TupleSection.hs" (tupleSource body);
+      case result of {
+        Right c -> groundLocalInt label (C.compiledTerm c) expected;
+        Left err -> check (label ++ ": " ++ C.prettyError err) False
+      }
+    };
+    sharedParseAccept label text =
+      check label (isRight (P.parseExprWithProfile SharedHaskellV1 "Section.hs" text));
+    sharedParseReject label text =
+      check label (isLeft (P.parseExprWithProfile SharedHaskellV1 "Section.hs" text));
+    sharedModReject label phase text = do {
+      result <- C.compile "Section.hs" (source text);
+      check label (case result of {
+        Left (CompileError actual msg) ->
+          eqString (C.prettyPhase actual) phase &&
+          eqString msg "Section.hs: shared infix use requires a canonical MLF.Primitive binding; use the symbolic binding in prefix form";
+        Right _ -> False
+      })
+    };
+    nonCanonLib =
+      M.singleton "CustomOps"
+        ((,) "CustomOps.hs"
+          ("-- mlf:syntax shared-haskell-v1\n" ++ basePragmas ++
+           "module CustomOps where\nimport MLF.Primitive hiding ((+), (==), (/=))\n" ++
+           "(+) :: Int -> Int -> Int\n(+) a b = subInt a b\n" ++
+           "(==) :: Int -> Int -> Int\n(==) a b = subInt a b\n" ++
+           "(/=) :: Int -> Int -> Int\n(/=) a b = addInt a b\n"));
+    sharedTupleParseReject label text =
+      check label (isLeft (P.parseModule "TupleNeg.hs" (tupleSource text)));
+    mlfTupleParseReject label text =
+      check label (isLeft (P.parseModule "TupleNeg.emlf" (mlfHeader ++ text)));
+    repeatCommas = \n -> let {
+      go k acc chunk =
+        if k <= 0
+          then acc
+          else go (quotInt k 2) (if remInt k 2 == 1 then acc ++ chunk else acc) (chunk ++ chunk)
+    } in go n "" ",";
+    evalMlfTuple label body expected = mlfInt body expected
+  } in do {
+    -- Part A: shared-haskell-v1 operator sections (GHC 9.14.1 precedence, associativity, unary minus, bounded fixity)
+    sharedInt "shared canonical arithmetic sections"
+      "main = ((1 +) 2) + ((+ 3) 4) + ((10 -) 3) + ((2 *) 5) + ((* 2) 5) + ((10 /) 2) + ((/ 2) 10) + ((7 %) 4) + ((% 4) 7) - 11" 42;
+    sharedInt "shared canonical cons and append sections"
+      "main = case ((1 :) [2], (: [2]) 1, (: 1 : []) 0, (: 1 + 2 : []) 0, (\"ab\" ++) \"c\" == \"abc\", (++ \"c\") \"ab\" == \"abc\") of { ([a, b], [c, d], [e, f], [g, h], True, True) -> a + b + c + d + e + f + g + h + 32; _ -> 0 }" 42;
+    sharedInt "shared canonical logic, comparison, and application sections"
+      "main = if (True &&) True && (&& True) True && (False ||) True && (|| False) True && (1 ==) 1 && (== 2) 2 && (1 /=) 2 && (/= 1) 2 && (1 <) 2 && (< 2) 1 && (1 <=) 1 && (<= 2) 1 && (2 >) 1 && (> 1) 2 && (2 >=) 2 && (>= 1) 2 && ((\\x -> x + 1) $) 41 == 42 then 42 else 0" 42;
+    sharedInt "shared canonical functor, applicative, and monad sections"
+      "data Box a = Box a\ninstance Functor Box where { fmap f (Box x) = Box (f x) }\ninstance Applicative Box where { pure = Box; (<*>) (Box f) (Box x) = Box (f x) }\ninstance Monad Box where { (>>=) (Box x) k = k x }\nmain = case ((42 <$) (Box 0), (<$ Box 0) 42, (Box (\\x -> x + 1) <*>) (Box 41), (<*> Box 41) (Box (\\x -> x + 1)), (Box 1 *>) (Box 2), (*> Box 2) (Box 1), (Box 1 <*) (Box 2), (<* Box 2) (Box 1), (Box 40 >>=) (\\x -> Box (x + 2)), (>>= (\\x -> Box (x + 2))) (Box 40), (Box 1 >>) (Box 2), (>> Box 2) (Box 1)) of { (Box a, Box b, Box c, Box d, Box e, Box f, Box g, Box h, Box i, Box j, Box k, Box l) -> if a == b && c == d && e == f && g == h && i == j && k == l then 42 else 0 }" 42;
+    sharedInt "shared unary minus literals inside sections"
+      "main = ((-1) +) 23 + (+ (-1)) 21" 42;
+    sharedInt "shared capture avoidance in operator sections"
+      "main = let { section0 = 40 } in ((section0 +) 2) + ((+ 0) 0)" 42;
+    sharedInt "shared right-section capture avoidance"
+      "main = let { section0 = 2 } in (+ section0) 40" 42;
+    do {
+      qualRes <- C.compileModulesWithPrelude ImplicitPrelude M.empty "QualSection.hs"
+        ("-- mlf:syntax shared-haskell-v1\n" ++ basePragmas ++
+         "module Main where\nimport qualified MLF.Primitive as P\nmain = ((1 P.+) 20) P.+ ((P.+ 1) 20)\n");
+      case qualRes of {
+        Right c -> groundLocalInt "shared qualified canonical operator sections" (C.compiledTerm c) 42;
+        Left err -> check ("shared qualified canonical operator sections: " ++ C.prettyError err) False
+      }
+    };
+    mapM_ (\e -> sharedParseAccept ("shared section accepted: " ++ e) e)
+      ["(1 * 2 +)","(1 + 2 +)","((1 + 2) *)","(* (1 + 2))","(+ 1 * 2)",
+       "(1 + 2 :)","(: 1 : [])","(: 1 + 2 : [])","(++ \"a\" ++ \"b\")",
+       "((-1) +)","(+ (-1))","(1 == 2 &&)","(1 + 2 ==)"];
+    mapM_ (\e -> sharedParseReject ("shared section rejected: " ++ e) e)
+      ["(1 + 2 *)","(* 1 + 2)","(+ 1 + 2)","(1 : 2 :)","(1 == 2 ==)",
+       "(== 1 == 2)","(1 == 2 <*>)","(1 <*> 2 ==)","(\"a\" ++ \"b\" ++)",
+       "(-x)","(-x +)","(+ -x)","(1 %%)","(%% 1)","(f .)","(. g)","(a <>)","(<$> x)"];
+    check "shared (-x) is rejected while mlf (-x) parses as unary negation"
+      (isLeft (P.parseExprWithProfile SharedHaskellV1 "Minus.hs" "(-x)") &&
+       (case P.parseExprWithProfile MlfHaskellV1 "Minus.emlf" "(-x)" of {
+          Right (SInfixChain (SUnaryNeg _) []) -> True; _ -> False
+        }));
+    sharedModReject "shared locally shadowed (+) left section rejected" "ModuleResolution"
+      "main = let { (+) a b = subInt a b } in (1 +) 2";
+    sharedModReject "shared locally shadowed (+) right section rejected" "ModuleResolution"
+      "main = let { (+) a b = subInt a b } in (+ 2) 1";
+    sharedModReject "shared locally shadowed (==) precedence left section rejected" "ModuleResolution"
+      "main = let { (==) a b = subInt a b } in (1 + 2 ==) 3";
+    sharedModReject "shared locally shadowed (/=) precedence right section rejected" "ModuleResolution"
+      "main = let { (/=) a b = subInt a b } in (/= 1 + 2) 3";
+    sharedModReject "shared locally shadowed (==) left section rejected" "ModuleResolution"
+      "main = let { (==) a b = subInt a b } in (1 ==) 2";
+    sharedModReject "shared locally shadowed (==) right section rejected" "ModuleResolution"
+      "main = let { (==) a b = subInt a b } in (== 2) 1";
+    sharedModReject "shared locally shadowed (/=) left section rejected" "ModuleResolution"
+      "main = let { (/=) a b = subInt a b } in (1 /=) 2";
+    sharedModReject "shared locally shadowed (/=) right section rejected" "ModuleResolution"
+      "main = let { (/=) a b = subInt a b } in (/= 2) 1";
+    sharedInt "shared canonical Eq method and precedence sections"
+      "data Tag = TagA | TagB\ninstance Eq Tag where { (==) TagA TagA = True; (==) TagB TagB = True; (==) _ _ = False; (/=) TagA TagB = True; (/=) TagB TagA = True; (/=) _ _ = False }\nmain = if (1 + 2 ==) 3 && (/= 1 + 2) 2 && (TagA ==) TagA && (== TagB) TagB && (TagA /=) TagB && (/= TagA) TagB then 42 else 0" 42;
+    sharedInt "shared shadowed (==) and (/=) prefix and explicit parenthesized controls"
+      "main = let { (==) a b = subInt a b; (/=) a b = addInt a b } in ((\\x -> (==) (1 + 2) x) 1) + ((\\x -> (/=) x (1 + 2)) 37)" 42;
+    do {
+      qualEqRes <- C.compileModulesWithPrelude ImplicitPrelude M.empty "QualEqSection.hs"
+        ("-- mlf:syntax shared-haskell-v1\n" ++ basePragmas ++
+         "module Main where\nimport qualified MLF.Primitive as P\nmain = if (1 P.==) 1 P.&& (P.== 1) 1 P.&& (1 P./=) 2 P.&& (P./= 1) 2 then 42 else 0\n");
+      case qualEqRes of {
+        Right c -> groundLocalInt "shared qualified canonical (==) and (/=) sections" (C.compiledTerm c) 42;
+        Left err -> check ("shared qualified canonical (==) and (/=) sections: " ++ C.prettyError err) False
+      };
+      impUnqual <- C.compileModulesWithPrelude ImplicitPrelude nonCanonLib "ImpUnqual.hs"
+        ("-- mlf:syntax shared-haskell-v1\n" ++ basePragmas ++
+         "module Main where\nimport MLF.Primitive hiding ((+))\nimport CustomOps ((+))\nmain = (1 +) 2\n");
+      check "shared imported non-canonical unqualified (+) section rejected"
+        (case impUnqual of { Left (CompileError ModuleResolution msg) -> recursiveContains "shared infix use requires a canonical MLF.Primitive binding" msg; _ -> False });
+      impQual <- C.compileModulesWithPrelude ImplicitPrelude nonCanonLib "ImpQual.hs"
+        ("-- mlf:syntax shared-haskell-v1\n" ++ basePragmas ++
+         "module Main where\nimport MLF.Primitive\nimport qualified CustomOps as Q\nmain = (Q.+ 2) 1\n");
+      check "shared imported non-canonical qualified (Q.+) section rejected"
+        (case impQual of { Left (CompileError ModuleResolution msg) -> recursiveContains "shared infix use requires a canonical MLF.Primitive binding" msg; _ -> False });
+      mapM_ (\(label, body) -> do {
+        r <- C.compileModulesWithPrelude ImplicitPrelude nonCanonLib "ImpEqUnqual.hs"
+          ("-- mlf:syntax shared-haskell-v1\n" ++ basePragmas ++
+           "module Main where\nimport MLF.Primitive hiding ((==), (/=))\nimport CustomOps ((==), (/=))\n" ++ body ++ "\n");
+        check label (case r of { Left (CompileError ModuleResolution msg) -> recursiveContains "shared infix use requires a canonical MLF.Primitive binding" msg; _ -> False })
+      }) [("shared imported non-canonical unqualified (1 ==) rejected", "main = (1 ==) 2"),
+          ("shared imported non-canonical unqualified (1 + 2 ==) rejected", "main = (1 + 2 ==) 3"),
+          ("shared imported non-canonical unqualified (== 2) rejected", "main = (== 2) 1"),
+          ("shared imported non-canonical unqualified (1 /=) rejected", "main = (1 /=) 2"),
+          ("shared imported non-canonical unqualified (/= 2) rejected", "main = (/= 2) 1"),
+          ("shared imported non-canonical unqualified (/= 1 + 2) rejected", "main = (/= 1 + 2) 3")];
+      mapM_ (\(label, body) -> do {
+        r <- C.compileModulesWithPrelude ImplicitPrelude nonCanonLib "ImpEqQual.hs"
+          ("-- mlf:syntax shared-haskell-v1\n" ++ basePragmas ++
+           "module Main where\nimport MLF.Primitive\nimport qualified CustomOps as Q\n" ++ body ++ "\n");
+        check label (case r of { Left (CompileError ModuleResolution msg) -> recursiveContains "shared infix use requires a canonical MLF.Primitive binding" msg; _ -> False })
+      }) [("shared imported non-canonical qualified (1 Q.==) rejected", "main = (1 Q.==) 2"),
+          ("shared imported non-canonical qualified (1 + 2 Q.==) rejected", "main = (1 + 2 Q.==) 3"),
+          ("shared imported non-canonical qualified (Q.== 2) rejected", "main = (Q.== 2) 1"),
+          ("shared imported non-canonical qualified (1 Q./=) rejected", "main = (1 Q./=) 2"),
+          ("shared imported non-canonical qualified (Q./= 2) rejected", "main = (Q./= 2) 1"),
+          ("shared imported non-canonical qualified (Q./= 1 + 2) rejected", "main = (Q./= 1 + 2) 3")];
+      nonCanonUnqualCtrl <- C.compileModulesWithPrelude ImplicitPrelude nonCanonLib "ImpEqUnqualCtrl.hs"
+        ("-- mlf:syntax shared-haskell-v1\n" ++ basePragmas ++
+         "module Main where\nimport MLF.Primitive hiding ((==), (/=))\nimport CustomOps ((==), (/=))\nmain = (==) 5 2 + (/=) 19 20\n");
+      case nonCanonUnqualCtrl of {
+        Right c -> groundLocalInt "shared imported non-canonical unqualified (==) and (/=) prefix controls" (C.compiledTerm c) 42;
+        Left err -> check ("shared imported non-canonical unqualified prefix controls: " ++ C.prettyError err) False
+      };
+      nonCanonCtrl <- C.compileModulesWithPrelude ImplicitPrelude nonCanonLib "ImpEqCtrl.hs"
+        ("-- mlf:syntax shared-haskell-v1\n" ++ basePragmas ++
+         "module Main where\nimport MLF.Primitive\nimport qualified CustomOps as Q\nmain = (Q.==) 5 2 + (Q./=) 19 20\n");
+      case nonCanonCtrl of {
+        Right c -> groundLocalInt "shared imported non-canonical (Q.==) and (Q./=) prefix controls" (C.compiledTerm c) 42;
+        Left err -> check ("shared imported non-canonical prefix controls: " ++ C.prettyError err) False
+      }
+    };
+
+    -- Part B: TupleSections pragma allowlist and gating
+    check "TupleSections pragma allowlist (single, split, duplicate, missing base, unknown, bare, mlf)"
+      (isRight (Lexer.sourceSyntax "T.hs" (tupleSource "main = 1")) &&
+       isRight (Lexer.sourceSyntax "T.hs" ("{-# LANGUAGE TupleSections #-}\n" ++ source "main = 1")) &&
+       isLeft (Lexer.sourceSyntax "T.hs" ("{-# LANGUAGE TupleSections #-}\n" ++ tupleSource "main = 1")) &&
+       isLeft (Lexer.sourceSyntax "T.hs" ("-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings, TupleSections #-}\nmodule T where\nmain = 1\n")) &&
+       isLeft (Lexer.sourceSyntax "T.hs" ("{-# LANGUAGE GADTs #-}\n" ++ tupleSource "main = 1")) &&
+       isLeft (Lexer.sourceSyntax "T.hs" ("{-# TupleSections #-}\n" ++ source "main = 1")) &&
+       isLeft (Lexer.sourceSyntax "T.hs" ("{-# RankNTypes #-}\n" ++ source "main = 1")) &&
+       isLeft (P.parseModule "T.hs" ("{-# TupleSections #-}\n" ++ source "main = 1")) &&
+       isRight (Lexer.sourceSyntax "T.emlf" (mlfHeader ++ "{-# LANGUAGE TupleSections #-}\nmain = 1\n")) &&
+       isLeft (Lexer.sourceSyntax "T.emlf" (mlfHeader ++ "{-# TupleSections #-}\nmain = 1\n")) &&
+       isLeft (Lexer.sourceSyntax "T.emlf" (mlfHeader ++ "{-# RankNTypes #-}\nmain = 1\n")) &&
+       isLeft (P.parseModule "T.emlf" (mlfHeader ++ "{-# TupleSections #-}\nmain = 1\n")) &&
+       isLeft (Lexer.sourceSyntax "T.emlf" (mlfHeader ++ "{-# LANGUAGE TupleSections, TupleSections #-}\nmain = 1\n")) &&
+       isLeft (Lexer.sourceSyntax "T.emlf" (mlfHeader ++ "{-# LANGUAGE TupleSections #-}\n{-# LANGUAGE TupleSections #-}\nmain = 1\n")) &&
+       isLeft (Lexer.sourceSyntax "T.emlf" (mlfHeader ++ "{-# LANGUAGE RankNTypes, TupleSections #-}\n{-# LANGUAGE TupleSections #-}\nmain = 1\n")) &&
+       isLeft (P.parseModule "T.emlf" (mlfHeader ++ "{-# LANGUAGE TupleSections, TupleSections #-}\nmain = 1\n")) &&
+       isLeft (P.parseModule "T.emlf" (mlfHeader ++ "{-# LANGUAGE TupleSections #-}\n{-# LANGUAGE TupleSections #-}\nmain = 1\n")) &&
+       isRight (Lexer.sourceSyntax "T.emlf" (mlfHeader ++ "{-# LANGUAGE RankNTypes, RankNTypes #-}\nmain = 1\n")) &&
+       isRight (P.parseModule "T.emlf" (mlfHeader ++ "{-# LANGUAGE RankNTypes, RankNTypes #-}\nmain = 1\n")));
+    check "shared module without TupleSections pragma rejects mixed-slot tuple sections while preserving constructors and fragments"
+      ((case P.parseModule "NoPragma.hs" (sharedModWith basePragmas "main = (1,) 2") of {
+          Left msg -> recursiveContains "{-# LANGUAGE TupleSections #-}" msg; _ -> False
+        }) &&
+       (case P.parseModule "NoPragma.hs" (sharedModWith basePragmas "main = (, 2) 1") of {
+          Left msg -> recursiveContains "{-# LANGUAGE TupleSections #-}" msg; _ -> False
+        }) &&
+       isRight (P.parseModule "NoPragma.hs" (sharedModWith basePragmas "main = ((), (1), (,) 1 2, (,,) 1 2 3, (1, 2))")) &&
+       isRight (P.parseModule "WithPragma.hs" (tupleSource "main = ((1,) 2, (, 2) 1)")) &&
+       isRight (P.parseModule "SplitPragma.hs" ("{-# LANGUAGE TupleSections #-}\n" ++ sharedModWith basePragmas "main = (1,) 2")) &&
+       isRight (P.parseExprWithProfile SharedHaskellV1 "Frag.hs" "(1,)"));
+
+    -- Part B: Tuple sections across head forms, laziness, order, capture avoidance, and polymorphism
+    sharedTupleInt "shared tuple section basic positions"
+      "main = case ((10,) 1, (, 2) 10, (1, , 3) 2, (, 5, ) 3 4, (,, 6) 1 0, (1,,) 0 0) of { ((a, b), (c, d), (e, f, g), (h, i, j), (k, l, m), (n, o, p)) -> a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p - 7 }" 42;
+    sharedTupleInt "shared tuple section head forms"
+      "main = case ((True,) 1, (1,) 2, (\"hi\" :: String,) 3, ([1, 2],) 4, ((10, 20),) 5, ((-1),) 6, ((+ 1),) 7, ((1 +),) 8, (\\x -> x,) 9, (let { x = 1 } in x,) 10, (if True then 1 else 0,) 11, (case True of { True -> 1; False -> 0 },) 12, (1 :: Int,) 13, (, 1 :: Int) 14) of { ((True, a), (b, _), (s, _), ([_, _], _), ((p, q), _), (neg, _), (rf, _), (lf, _), (idf, _), (lx, _), (ix, _), (cx, _), (ax, _), (_, ay)) -> if s == (\"hi\" :: String) then a + b + p + q + neg + rf 0 + lf 0 + idf 0 + lx + ix + cx + ax + ay + 4 else 0; _ -> 0 }" 42;
+    sharedTupleInt "shared tuple section existing forms unchanged"
+      "main = case ((), (40), (,) 1 1, (,,) 0 0 0) of { ((), x, (y, z), (0, 0, 0)) -> x + y + z; _ -> 0 }" 42;
+    sharedTupleInt "shared tuple section capture avoidance"
+      "main = let { tuple0 = 10; tuple1 = 20 } in case ((tuple0,) 5, (, tuple0, , tuple1) 3 4, ((tuple0,),) 0) of { ((a, b), (c, d, e, f), (_, _)) -> a + b + c + d + e + f - 10 }" 42;
+    sharedTupleInt "shared tuple section laziness and left-to-right order"
+      "main = let { s1 = case (panic \"boom\" :: Int,) 42 of { (_, y) -> y }; s2 = case (, panic \"boom\" :: Int) 42 of { (x, _) -> x }; s3 = case (42,) (panic \"boom\" :: Int) of { (x, _) -> x }; ord = case (, 2, ) 100 58 of { (a, b, c) -> a - b - c } } in if s1 == 42 && s2 == 42 && s3 == 42 && ord == 40 then 42 else 0" 42;
+    sharedTupleInt "shared tuple section polymorphism"
+      "main = let { f = (, 1, ) } in case (f 40 True, f (\"ok\" :: String) 1) of { ((x, y, True), (s, z, w)) -> if s == (\"ok\" :: String) then x + y + z + w - 1 else 0; _ -> 0 }" 42;
+    evalMlfTuple "mlf tuple section capture avoidance and laziness"
+      "let { tuple0 = 10; tuple1 = 20 } in case ((tuple0,) 5, (, tuple0, , tuple1) 3 4, case (panic \"boom\",) 10 of { (_, y) -> y }, case (, panic \"boom\") 0 of { (x, _) -> x }) of { ((a, b), (c, d, e, f), s1, s2) -> a + b + c + d + e + f + s1 + s2 - 20 }" 42;
+    check "tuple section arity 64 accepted, 65 and 40k commas rejected immediately on both profiles"
+      (let {
+        arityMsg file text = case P.parseExprWithProfile SharedHaskellV1 file text of {
+          Left msg -> Lexer.textStartsAt msg 0 (file ++ ":") && recursiveContains "tuple arity must be between 2 and 64" msg;
+          Right _ -> False
+        };
+        mlfArityMsg file text = case P.parseExprWithProfile MlfHaskellV1 file text of {
+          Left msg -> Lexer.textStartsAt msg 0 (file ++ ":") && recursiveContains "tuple arity must be between 2 and 64" msg;
+          Right _ -> False
+        };
+        nested = let { wrap n e = if n <= 0 then e else wrap (n - 1) ("(" ++ e ++ ",)") } in wrap 16 "1"
+      } in
+       isRight (P.parseExprWithProfile SharedHaskellV1 "A64.hs" ("(a" ++ repeatCommas 63 ++ ")")) &&
+       isRight (P.parseExprWithProfile SharedHaskellV1 "A64.hs" ("(" ++ repeatCommas 63 ++ "a)")) &&
+       isRight (P.parseExprWithProfile SharedHaskellV1 "A64.hs" ("(" ++ repeatCommas 63 ++ ")")) &&
+       arityMsg "A65.hs" ("(a" ++ repeatCommas 64 ++ ")") &&
+       arityMsg "A65.hs" ("(" ++ repeatCommas 64 ++ "a)") &&
+       arityMsg "A65.hs" ("(" ++ repeatCommas 64 ++ ")") &&
+       arityMsg "A40k.hs" ("(a" ++ repeatCommas 40000 ++ ")") &&
+       arityMsg "A40k.hs" ("(" ++ repeatCommas 40000 ++ "a)") &&
+       isRight (P.parseExprWithProfile MlfHaskellV1 "A64.emlf" ("(a" ++ repeatCommas 63 ++ ")")) &&
+       isRight (P.parseExprWithProfile MlfHaskellV1 "A64.emlf" ("(" ++ repeatCommas 63 ++ "a)")) &&
+       isRight (P.parseExprWithProfile MlfHaskellV1 "A64.emlf" ("(" ++ repeatCommas 63 ++ ")")) &&
+       mlfArityMsg "A65.emlf" ("(a" ++ repeatCommas 64 ++ ")") &&
+       mlfArityMsg "A65.emlf" ("(" ++ repeatCommas 64 ++ "a)") &&
+       mlfArityMsg "A65.emlf" ("(" ++ repeatCommas 64 ++ ")") &&
+       mlfArityMsg "A40k.emlf" ("(a" ++ repeatCommas 40000 ++ ")") &&
+       mlfArityMsg "A40k.emlf" ("(" ++ repeatCommas 40000 ++ "a)") &&
+       isRight (P.parseExprWithProfile SharedHaskellV1 "Nested16.hs" nested) &&
+       isRight (P.parseExprWithProfile MlfHaskellV1 "Nested16.emlf" nested));
+    mapM_ (\(label, text) -> do {
+      sharedTupleParseReject ("shared tuple section negative: " ++ label) text;
+      mlfTupleParseReject ("mlf tuple section negative: " ++ label) text
+    }) [("lambda pattern (a,)", "f = \\(a,) -> a"),
+        ("lambda pattern (,a)", "f = \\(,a) -> a"),
+        ("case pattern (a,)", "f x = case x of { (a,) -> a }"),
+        ("type (Int,)", "f :: (Int,)\nf = 1"),
+        ("type (,Int)", "f :: (,Int)\nf = 1"),
+        ("data field (Int,)", "data D = D (Int,)"),
+        ("list [1,]", "main = [1,]"),
+        ("list [,1]", "main = [,1]"),
+        ("list [1, , 2]", "main = [1, , 2]"),
+        ("unparenthesized (1 +,)", "main = (1 +,)"),
+        ("unparenthesized (, + 1)", "main = (, + 1)")]
+  };
   frontendChecks :: IO ();
   frontendChecks = do { frontendGrammarChecks; recursiveInferenceChecks; frontendPassed };
   frontendPassed :: IO ();
@@ -6187,6 +6465,7 @@ module MLF.Tests.SharedFrontend where {
       mlfWhereChecks;
       mlfPatternChecks;
       sharedWhereAndLetPatternChecks;
+      sharedSectionAndTupleSectionChecks;
       readableDiagnosticsChecks;
       mlfRangeChecks;
       mlfOperatorChecks;

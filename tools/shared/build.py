@@ -292,6 +292,8 @@ APPROVED_EXTENSIONS = {
     'NoImplicitPrelude', 'NoMonomorphismRestriction', 'RankNTypes', 'KindSignatures',
     'FlexibleContexts', 'FlexibleInstances', 'MultiParamTypeClasses', 'OverloadedStrings',
 }
+OPTIONAL_APPROVED_EXTENSIONS = {'TupleSections'}
+ALLOWED_EXTENSIONS = APPROVED_EXTENSIONS | OPTIONAL_APPROVED_EXTENSIONS
 
 
 def pragma_extensions(pragma):
@@ -300,7 +302,7 @@ def pragma_extensions(pragma):
     raw = pragma[3:-3].strip(SOURCE_SPACE)
     if raw.startswith(('LANGUAGE ', 'LANGUAGE\n')):
         return [name.strip(SOURCE_SPACE) for name in raw[8:].split(',')]
-    return [raw]
+    return ['']
 
 
 def inspect_source(path, text, *, module=False):
@@ -316,10 +318,16 @@ def inspect_source(path, text, *, module=False):
         raise ValueError('unknown source syntax profile')
     extensions = [name for pragma in pragmas for name in pragma_extensions(pragma)]
     if profile == 'shared-haskell-v1':
-        if len(extensions) != len(APPROVED_EXTENSIONS) or set(extensions) != APPROVED_EXTENSIONS:
+        unique = set(extensions)
+        if (len(extensions) != len(unique)
+                or not APPROVED_EXTENSIONS.issubset(unique)
+                or not unique.issubset(ALLOWED_EXTENSIONS)):
             raise ValueError('shared-haskell-v1 requires exactly the approved LANGUAGE extension set')
-    elif not all(name in APPROVED_EXTENSIONS for name in extensions):
-        raise ValueError('unsupported LANGUAGE pragma in mlf-haskell-v1')
+    else:
+        if not all(name in ALLOWED_EXTENSIONS for name in extensions):
+            raise ValueError('unsupported LANGUAGE pragma in mlf-haskell-v1')
+        if any(extensions.count(name) > 1 for name in OPTIONAL_APPROVED_EXTENSIONS):
+            raise ValueError('duplicate optional LANGUAGE pragma in mlf-haskell-v1')
     validate_source_text(text, start, markers, module=module)
     return profile, start
 

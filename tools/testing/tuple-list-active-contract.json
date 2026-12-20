@@ -27,8 +27,6 @@
     "tuple-list/focused/list-type-ast",
     "tuple-list/focused/function-tuple-component",
     "tuple-list/focused/datatype-field-asts",
-    "tuple-list/focused/malformed-28612c29",
-    "tuple-list/focused/malformed-282c6129",
     "tuple-list/focused/tuple-arities-2-through-64",
     "tuple-list/focused/malformed-5b612c5d",
     "tuple-list/focused/malformed-5b2c615d",
@@ -106,6 +104,14 @@
     "tuple-list/focused/qualified-custom-list-rejects-standard-pattern",
     "tuple-list/focused/qualified-custom-pair-rejects-standard-pattern",
     "tuple-list/focused/standard-unit-with-custom-declaration",
-    "tuple-list/focused/explicit-custom-unit-remains-available"
+    "tuple-list/focused/explicit-custom-unit-remains-available",
+    "tuple-list/focused/tuple-section-ast",
+    "tuple-list/focused/tuple-section-arities-2-through-64-and-65-rejected",
+    "tuple-list/focused/tuple-section-rejected-in-patterns-types-and-fields",
+    "tuple-list/focused/tuple-section-inferred-and-independently-checked",
+    "tuple-list/focused/tuple-section-capture-avoiding-runtime",
+    "tuple-list/focused/tuple-section-laziness-and-order-runtime",
+    "tuple-list/focused/tuple-section-shared-profile-head-forms",
+    "tuple-list/focused/tuple-section-shared-pragma-gating"
   ]
 }
