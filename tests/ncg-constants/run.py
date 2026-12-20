@@ -3,27 +3,43 @@
 import argparse
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
+
+
+def host_target_args():
+    if platform.system() == 'Linux':
+        arch = platform.machine().lower()
+        triple = 'x86_64-unknown-linux-gnu' if arch in ('x86_64', 'amd64') else 'aarch64-unknown-linux-gnu'
+        return ['--target', triple]
+    return []
 
 
 def build(emlf, runtime, directory, stem):
     source = Path(__file__).with_name(stem + '.hs').resolve()
     driver = [emlf, '--no-prelude']
+    target_args = host_target_args()
+    is_linux = platform.system() == 'Linux'
     obj = directory / (stem + '.o')
     program = directory / stem
     repeat = directory / (stem + '.repeat.o')
     for target in (obj, repeat):
-        subprocess.run([*driver, '--emit-object', '--object', target, source],
+        subprocess.run([*driver, '--emit-object', *target_args, '--object', target, source],
                        cwd=directory, env=dict(os.environ, PATH=str(directory / 'no-tools')),
                        timeout=60, check=True)
     if obj.read_bytes() != repeat.read_bytes():
         raise ValueError('non-deterministic literal pool')
-    symbols = subprocess.check_output(['nm', obj], text=True)
+    nm = shutil.which('nm') or '/usr/bin/nm'
+    symbols = subprocess.check_output([nm, obj], text=True)
+    clang = shutil.which('clang') or '/usr/bin/clang'
+    cflags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'gmp'], text=True))
     libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True))
-    subprocess.run(['/usr/bin/clang', obj, runtime, *libs, '-o', program], cwd=directory, check=True)
+    extra_libs = ['-lm'] if is_linux else []
+    subprocess.run([clang, *cflags, obj, runtime, *libs, *extra_libs, '-o', program], cwd=directory, check=True)
     return program, symbols, [*driver, '--run', source, '--']
 
 

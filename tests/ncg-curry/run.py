@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -26,6 +27,12 @@ def generate(work, mode, command):
 def run(work, emlf, ghc):
     source = HERE / 'Emit.hs'
     includes = sorted((ROOT / 'libraries').glob('mlf-*'))
+    is_linux = platform.system() == 'Linux'
+    if is_linux:
+        arch = platform.machine().lower()
+        target_args = ['x86_64-unknown-linux-gnu'] if arch in ('x86_64', 'amd64') else ['aarch64-unknown-linux-gnu']
+    else:
+        target_args = []
     build = work / 'build'
     build.mkdir()
     emitter = build / 'emitter'
@@ -35,24 +42,30 @@ def run(work, emlf, ghc):
                     '-i' + str(ROOT / 'host/ghc'), *['-i' + str(p) for p in includes],
                     '-outputdir', build, '-I' + str(runtime), source, ROOT / 'host/ghc/cbits/host.c',
                     runtime / 'mlf_process_supervisor.c', '-o', emitter], cwd=build, check=True)
-    hosted = generate(work, 'ghc', [emitter])
-    seed = generate(work, 'seed', [emlf, '--no-prelude',
-                                   *[x for p in includes for x in ('-i', p)], '--run', source])
+    hosted = generate(work, 'ghc', [emitter, *target_args])
+    seed_cmd = [emlf, '--no-prelude', *[x for p in includes for x in ('-i', p)], '--run', source]
+    if target_args:
+        seed_cmd.extend(['--', *target_args])
+    seed = generate(work, 'seed', seed_cmd)
     if hosted.read_bytes() != seed.read_bytes():
         raise RuntimeError('GHC and MLF worker objects differ')
-    names = subprocess.check_output(['/usr/bin/nm', '-j', seed], text=True).splitlines()
-    terminal = '_mlf.curry.finish.4.3_0'
+    nm = shutil.which('nm') or '/usr/bin/nm'
+    names = [line.split()[0] for line in subprocess.check_output([nm, '-P', seed], text=True).splitlines() if line.strip()]
+    sym_prefix = '' if is_linux else '_'
+    terminal = sym_prefix + 'mlf.curry.finish.4.3_0'
     if any(names.count(terminal + suffix) != 1 for suffix in ('', '.multi', '.multi.desc')):
         raise RuntimeError('equivalent worker layouts should share callbacks and arity descriptors')
     if any('.curry.1' in x for x in names):
         raise RuntimeError('unexpected per-argument callback')
-    cc = ['/usr/bin/clang', '-O2', '-I', runtime]
+    clang = shutil.which('clang') or '/usr/bin/clang'
+    cc = [clang, '-O2', '-I', runtime]
     flags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'gmp'], text=True))
     libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True))
+    extra_libs = ['-lm'] if is_linux else []
     lib = work / 'runtime.o'
     exe = work / 'test'
     subprocess.run([*cc, *flags, '-c', runtime / 'mlf_runtime.c', '-o', lib], check=True)
-    subprocess.run([*cc, '-Wall', '-Wextra', '-Werror', HERE / 'caller.c', seed, lib, *libs,
+    subprocess.run([*cc, '-Wall', '-Wextra', '-Werror', HERE / 'caller.c', seed, lib, *libs, *extra_libs,
                     '-o', exe], check=True)
     for size in (0, 1, 2, 4):
         env = dict(os.environ, MLF_GC_VERIFY='2', MLF_GC_STATS='1', MLF_NURSERY_MB='1',

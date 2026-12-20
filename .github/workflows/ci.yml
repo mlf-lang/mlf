@@ -556,9 +556,9 @@ jobs:
       - name: Qualify hosted tuple and list interpreter and LLVM parity
         if: matrix.preparation == 'routine'
         run: python3 -B tools/testing/run.py tuple-list-native -- "$PWD/.mlf-build/shared-ghc/bin/emlf" .mlf-build/tuple-list-runtime
-      - name: Qualify Linux x86_64 NCG encoder, machine and runtime oracles
+      - name: Qualify Linux x86_64 NCG M1, M2 and direct-package oracles
         if: matrix.preparation == 'routine'
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           source tools/release/native-environment.sh
@@ -571,11 +571,19 @@ jobs:
           fi
           clang --version | head -n 1
           echo "host_triple=$(clang -dumpmachine)"
-          emlf="$PWD/.mlf-build/shared-ghc/bin/emlf"
+          toolset="$PWD/.mlf-build/shared-ghc/bin"
+          emlf="$toolset/emlf"
           ghc_bin="$(command -v ghc)"
           python3 -B tests/ncg-x86_64-encode/run.py --ghc "$ghc_bin"
           python3 -B tests/ncg-machine/run.py "$emlf" --ghc "$ghc_bin"
           python3 -B tests/ncg-runtime/run.py "$emlf" --ghc "$ghc_bin"
+          python3 -B tests/ncg-constants/run.py "$emlf" "$PWD/runtime/mlf_runtime.c"
+          python3 -B tests/ncg-effects/run.py "$emlf" "$PWD/runtime/mlf_runtime.c"
+          python3 -B tests/ncg-effects/results.py "$emlf" "$PWD/runtime/mlf_runtime.c"
+          python3 -B tests/ncg-curry/run.py "$emlf" --ghc "$ghc_bin"
+          python3 -B tests/ncg-entry/run.py "$emlf" --ghc "$ghc_bin"
+          python3 -B tests/direct-package/run.py --emlf "$emlf" --mlfpkg "$toolset/mlfpkg" \
+            --runner "$toolset/mlf-build-runner" --clang "$(command -v clang)"
           probe_dir="$PWD/.mlf-build/ncg-x86_64-probe"
           rm -rf "$probe_dir"
           mkdir -p "$probe_dir"
@@ -585,10 +593,30 @@ jobs:
             tests/ncg-effects/Parts.hs -o "$probe_dir/parts-profile" --build-dir "$probe_dir/profile"
           cmp "$probe_dir/normal/program.o" "$probe_dir/profile/program.o"
           sha256sum "$probe_dir/normal/program.o" "$probe_dir/profile/program.o"
-          nm "$probe_dir/normal/program.o" | grep -E ' t mlf\.parts\.'
-          test "$("$probe_dir/parts-normal" 4)" = "$(printf '28\n28')"
-          test "$("$probe_dir/parts-normal" -3)" = "$(printf '%s\n%s' -15 -15)"
-          test "$("$probe_dir/parts-profile" 4)" = "$(printf '28\n28')"
+          nm -P "$probe_dir/normal/program.o" | awk '$1 ~ /^mlf\.parts\./ && $2 != "U" { print; if ($2 != "t") bad = 1; n++ } END { exit (bad || n < 3) }'
+          out="$("$probe_dir/parts-normal" 4)"
+          test "$out" = "$(printf '28\n28')"
+          out="$("$probe_dir/parts-normal" -3)"
+          test "$out" = "$(printf '%s\n%s' -15 -15)"
+          out="$("$probe_dir/parts-profile" 4)"
+          test "$out" = "$(printf '28\n28')"
+      - name: Qualify Linux x86_64 NCG M3 mixed linking and M4 cold self-host
+        if: matrix.preparation == 'routine'
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          source tools/release/native-environment.sh
+          toolset="$PWD/.mlf-build/shared-ghc/bin"
+          rm -rf "$PWD/.mlf-build/ncg-x86_64-m3-m4"
+          python3 -B tests/ncg-x86_64-m3-m4/run.py \
+            --emlf "$toolset/emlf" \
+            --mlfpkg "$toolset/mlfpkg" \
+            --runner "$toolset/mlf-build-runner" \
+            --runtime "$PWD/runtime/mlf_runtime.c" \
+            --ghc-receipt "$PWD/.mlf-build/shared-ghc/receipt.json" \
+            --jobs 2 \
+            --output "$PWD/.mlf-build/ncg-x86_64-m3-m4"
+          cat "$PWD/.mlf-build/ncg-x86_64-m3-m4/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Qualify exact maintained Figure12 fixtures
         id: routine_fixtures
         if: matrix.preparation == 'routine'
@@ -960,6 +988,10 @@ jobs:
             .mlf-build/guest-state-laws/**/*.log
             .mlf-build/guest-state-laws/**/*.stdout
             .mlf-build/guest-state-laws/**/*.stderr
+            .mlf-build/ncg-x86_64-m3-m4/report.json
+            .mlf-build/ncg-x86_64-m3-m4/summary.md
+            .mlf-build/ncg-x86_64-m3-m4/stages/*.json
+            .mlf-build/ncg-x86_64-m3-m4/logs/*.stderr.log
   routine-checks:
     name: *smoke_name
     needs: ghc-o2

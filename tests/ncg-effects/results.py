@@ -3,23 +3,63 @@
 import argparse
 import os
 from pathlib import Path
+import platform
 import shlex
+import shutil
 import subprocess
 import tempfile
 
 
+def host_target_args():
+    if platform.system() == 'Linux':
+        arch = platform.machine().lower()
+        triple = 'x86_64-unknown-linux-gnu' if arch in ('x86_64', 'amd64') else 'aarch64-unknown-linux-gnu'
+        return ['--target', triple]
+    return []
+
+
+def check_private_parts_symbols(nm, obj, marker, is_linux, min_unique):
+    lines = subprocess.check_output([nm, '-P', obj], text=True).splitlines()
+    defined = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        name, sym_type = parts[0], parts[1]
+        if not name.startswith(marker) or sym_type == 'U':
+            continue
+        defined.append((name, sym_type))
+    if is_linux:
+        non_local = [(n, t) for n, t in defined if t != 't']
+        if non_local:
+            raise ValueError(f'private result workers must be local (t) in ELF, got {non_local}')
+    else:
+        bad_kind = [(n, t) for n, t in defined if t not in ('t', 'T')]
+        if bad_kind:
+            raise ValueError(f'unexpected symbol type for private result workers: {bad_kind}')
+    unique_names = {n for n, _ in defined}
+    if len(unique_names) < min_unique:
+        raise ValueError(f'expected at least {min_unique} unique private result workers in {obj}, got {sorted(unique_names)}')
+
+
 def exercise(compiler, runtime, work):
     source = Path(__file__).resolve().with_name('Parts.hs')
+    is_linux = platform.system() == 'Linux'
+    target_args = host_target_args()
+    sym_prefix = '' if is_linux else '_'
+    nm = shutil.which('nm') or '/usr/bin/nm'
+    clang = shutil.which('clang') or '/usr/bin/clang'
+    cflags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'gmp'], text=True))
+    libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True))
+    extra_libs = ['-lm'] if is_linux else []
     obj = work/'parts.o'
     exe = work/'parts'
     driver = [compiler, '--no-prelude']
-    subprocess.run([*driver, '--emit-object', '--object', obj, source], check=True, cwd=work,
+    subprocess.run([*driver, '--emit-object', *target_args, '--object', obj, source], check=True, cwd=work,
                    env=dict(os.environ, PATH=str(work/'no-tools')))
-    symbols = subprocess.check_output(['/usr/bin/nm', obj], text=True).splitlines()
-    if sum(' T _mlf.parts.' in s or ' t _mlf.parts.' in s for s in symbols) < 3:
-        raise ValueError('fixture did not exercise three private return workers')
-    libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True))
-    subprocess.run(['/usr/bin/clang', obj, runtime, *libs, '-o', exe], check=True, cwd=work)
+    marker = sym_prefix + 'mlf.parts.'
+    check_private_parts_symbols(nm, obj, marker, is_linux, 3)
+    subprocess.run([clang, *cflags, obj, runtime, *libs, *extra_libs, '-o', exe], check=True, cwd=work)
     for x in (-10, -1, 0, 1, 9, 150000):
         answer = 2*x-9 if x < 0 else 3*x+16
         expected = f'{answer}\n{answer}\n'.encode()
@@ -34,11 +74,10 @@ def exercise(compiler, runtime, work):
     source = source.with_name('StaticResults.hs')
     obj = work / 'static-results.o'
     exe = work / 'static-results'
-    subprocess.run([*driver, '--emit-object', '--object', obj, source], check=True, cwd=work,
+    subprocess.run([*driver, '--emit-object', *target_args, '--object', obj, source], check=True, cwd=work,
                    env=dict(os.environ, PATH=str(work/'no-tools')))
-    if b'mlf.parts.' not in obj.read_bytes():
-        raise ValueError('missing private result worker in register reuse test')
-    subprocess.run(['/usr/bin/clang', obj, runtime, *libs, '-o', exe], check=True, cwd=work)
+    check_private_parts_symbols(nm, obj, marker, is_linux, 1)
+    subprocess.run([clang, *cflags, obj, runtime, *libs, *extra_libs, '-o', exe], check=True, cwd=work)
     for value in ('different', '', 'old'):
         expected = f'3\n{len(value)}\n{len(value)}\n'.encode()
         for command in ([exe, value], [*driver, '--run', source, '--', value]):

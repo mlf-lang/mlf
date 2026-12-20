@@ -16,7 +16,9 @@ import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.NCG as NCG
+import qualified Bootstrap.NCG.ELF as ELF
 import qualified Bootstrap.NCG.MachO as Mach
+import qualified Bootstrap.NCG.Object as Obj
 import Bootstrap.Native.Builder
 import Bootstrap.Native.Closure
 import Bootstrap.Native.LowIR
@@ -64,8 +66,8 @@ signature (i, width, arity) =
 
 -- Exercise workerValue directly, to retain specific capture layouts
 -- independent of source inlining or lambda lifting.
-one :: (NCG.Assembly, Supply) -> (Int, Int, Int) -> Either String (NCG.Assembly, Supply)
-one (assembly, supply) (i, width, arity) = do
+one :: forall a. (a -> LowFunction -> Either String a) -> (a, Supply) -> (Int, Int, Int) -> Either String (a, Supply)
+one emitFn (assembly, supply) (i, width, arity) = do
   let total = width + arity
       names = L.map (\j -> XName j "field") (L.range 0 (total - 1))
       captures = L.take width names
@@ -85,30 +87,49 @@ one (assembly, supply) (i, width, arity) = do
         close (LRet [obj])
   (target, before) <- entryFunction (W.symbol entry) False (L.replicate total LGc) [LGc] invoke supply
   (factory, after) <- entryFunction ("make_" ++ showInt i) True [LPtr] [LGc] produce before
-  emitted <- emitOne assembly target
-  more <- emitOne emitted factory
+  emitted <- emitFn assembly target
+  more <- emitFn emitted factory
   Right (more, after)
 
-emitOne assembly fn = NCG.emitFunction (M.fromList compareString (L.map signature samples)) assembly (Specialize.specialize fn)
+sampleDecls :: Map String Signature
+sampleDecls = M.fromList compareString (L.map signature samples)
 
-finish :: NCG.Assembly -> Supply -> Either String Mach.Object
-finish assembly (Supply serial jobs defs pool seen refs) = case jobs of
-  [] -> NCG.finishUnit assembly defs
+emitMach :: NCG.Assembly -> LowFunction -> Either String NCG.Assembly
+emitMach assembly fn = NCG.emitFunction sampleDecls assembly (Specialize.specialize fn)
+
+emitArm64Elf :: NCG.ElfAssembly -> LowFunction -> Either String NCG.ElfAssembly
+emitArm64Elf assembly fn = NCG.emitElfFunction sampleDecls assembly (Specialize.specialize fn)
+
+emitX86Elf :: NCG.X86ElfAssembly -> LowFunction -> Either String NCG.X86ElfAssembly
+emitX86Elf assembly fn = NCG.emitX86ElfFunction sampleDecls assembly (Specialize.specialize fn)
+
+finish :: forall a o. (a -> LowFunction -> Either String a) -> (a -> [Obj.Static] -> Either String o) -> a -> Supply -> Either String o
+finish emitFn doneFn assembly (Supply serial jobs defs pool seen refs) = case jobs of
+  [] -> doneFn assembly defs
   Job name types make : rest -> do
     (fn, after) <- entryFunction name False types [LGc] make (Supply serial rest defs pool seen refs)
-    next <- emitOne assembly fn
-    finish next after
+    next <- emitFn assembly fn
+    finish emitFn doneFn next after
 
-plan :: Either String Mach.Object
-plan = do
-  (assembly, supply) <- L.foldEither one (NCG.Assembly Mach.emptyObject S.empty, initial) samples
-  finish assembly supply
+runPlan :: forall a o. a -> (a -> LowFunction -> Either String a) -> (a -> [Obj.Static] -> Either String o) -> (String -> o -> IO (Either String ())) -> IO ()
+runPlan emptyAsm emitFn doneFn writeFn =
+  case do
+    (assembly, supply) <- L.foldEither (one emitFn) (emptyAsm, initial) samples
+    finish emitFn doneFn assembly supply of
+    Left message -> panic message
+    Right object -> do
+      status <- writeFn "workers.o" object
+      case status of
+        Left message -> panic message
+        Right () -> putStrLn "workers.o"
 
 main :: IO ()
-main = case plan of
-  Left message -> panic message
-  Right object -> do
-    status <- Mach.writeObject "workers.o" object
-    case status of
-      Left message -> panic message
-      Right () -> putStrLn "workers.o"
+main = do
+  argc <- getArgCount
+  targetArg <- if argc > 0 then getArg 0 else ioReturn ""
+  if eqString targetArg "x86_64-unknown-linux-gnu"
+    then runPlan NCG.startX86Elf emitX86Elf NCG.finishX86ElfUnit ELF.writeX86_64Object
+    else
+      if eqString targetArg "aarch64-unknown-linux-gnu"
+        then runPlan NCG.startElf emitArm64Elf NCG.finishElfUnit ELF.writeObject
+        else runPlan NCG.start emitMach NCG.finishUnit Mach.writeObject

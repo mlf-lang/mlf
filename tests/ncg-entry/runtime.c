@@ -7,8 +7,8 @@
 
 typedef uintptr_t Value;
 static int phase;
-static const char *mode;
 #ifndef FUSED
+static const char *mode;
 extern Value provider_init(Value *);
 extern Value consumer_init(Value *);
 extern Value provider_get(uint64_t);
@@ -17,16 +17,24 @@ extern Value provider_w_0(Value, Value);
 extern Value fallback(Value, Value, Value, Value, Value, Value);
 static Value *slots[3];
 static void native_trap(int sig) {
+#if defined(__x86_64__) || defined(_M_X64)
+    _Exit(sig == SIGILL ? 77 : 78);
+#else
     _Exit(sig == SIGTRAP ? 77 : 78);
+#endif
 }
 #endif
 
 void mlf_set_args(int32_t argc, char **argv) {
-    assert(argc == 2 && argv && !phase);
-    mode = argv[1];
+    assert(argc == 2 && argv && argv[1] && !phase);
     phase = 1;
 #ifndef FUSED
+    mode = argv[1];
+#if defined(__x86_64__) || defined(_M_X64)
+    signal(SIGILL, native_trap);
+#else
     signal(SIGTRAP, native_trap);
+#endif
     if (!strcmp(mode, "unready")) (void)consumer_get(0);
     if (!strcmp(mode, "missing")) (void)consumer_init(NULL);
 #endif

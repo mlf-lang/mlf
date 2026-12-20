@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -16,6 +17,12 @@ OBJECTS = ('fused.o', 'provider.o', 'consumer.o', 'root.o')
 def run(emlf, ghc, work):
     includes = sorted((ROOT / 'libraries').glob('mlf-*'))
     src = HERE / 'Main.hs'
+    is_linux = platform.system() == 'Linux'
+    if is_linux:
+        arch = platform.machine().lower()
+        target_args = ['x86_64-unknown-linux-gnu'] if arch in ('x86_64', 'amd64') else ['aarch64-unknown-linux-gnu']
+    else:
+        target_args = []
     build = work / 'build'
     build.mkdir()
     generator = build / 'generator'
@@ -26,7 +33,9 @@ def run(emlf, ghc, work):
                     ROOT / 'host/ghc/cbits/host.c', ROOT / 'runtime/mlf_process_supervisor.c',
                     '-o', generator], check=True, cwd=build)
     seed = [emlf, '--no-prelude', *[x for p in includes for x in ('-i', p)], '--run', src]
-    for label, command in [('ghc', [generator]), ('seed', seed)]:
+    if target_args:
+        seed.extend(['--', *target_args])
+    for label, command in [('ghc', [generator, *target_args]), ('seed', seed)]:
         out = work / label
         out.mkdir()
         # Keep the seed's normal checked-source cache out of the object directory.
@@ -41,9 +50,10 @@ def run(emlf, ghc, work):
             raise SystemExit(f'object bytes disagree for {name}')
         print(name, hashlib.sha256(raw).hexdigest())
 
+    clang = shutil.which('clang') or '/usr/bin/clang'
     for label, flags, objects in [('fused', ['-DFUSED'], OBJECTS[:1]), ('split', [], OBJECTS[1:])]:
         exe = work / label
-        subprocess.run(['/usr/bin/clang', '-Wall', '-Wextra', '-Werror', '-O2', *flags,
+        subprocess.run([clang, '-Wall', '-Wextra', '-Werror', '-O2', *flags,
                         HERE / 'runtime.c', *(work / 'seed' / obj for obj in objects), '-o', exe],
                        cwd=work, check=True)
         result = subprocess.run([exe, 'normal'], stdout=subprocess.PIPE, check=True)

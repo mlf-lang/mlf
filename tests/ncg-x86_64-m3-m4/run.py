@@ -1,0 +1,1013 @@
+#!/usr/bin/env python3
+"""Verify M3 (10-crate bidirectional mixed linking) and M4 (cold self-host fixed point)."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
+
+if not __debug__:
+    raise SystemExit("run without -O so checks remain active")
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+EXPECTED_CRATE_COUNT = 10
+ROOT_CRATE_ID = "mlf-compiler/0.3.0/target-emlf"
+NATIVE_IDENTITY = "MLF/shared-haskell-v1 native-MLF"
+GHC_IDENTITY = "MLF/shared-haskell-v1 GHC"
+
+
+def require(cond, detail):
+    if not cond:
+        raise RuntimeError(f"verification failed: {detail}")
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def host_spec():
+    sys_name = platform.system()
+    arch = platform.machine().lower()
+    if sys_name == "Darwin" and arch in ("arm64", "aarch64"):
+        return ("macho-arm64", None)
+    if sys_name == "Linux" and arch in ("x86_64", "amd64"):
+        return ("elf64-x86_64", "x86_64-unknown-linux-gnu")
+    if sys_name == "Linux" and arch in ("aarch64", "arm64"):
+        return ("elf64-arm64", "aarch64-unknown-linux-gnu")
+    raise RuntimeError(f"unsupported host for native M3/M4: {sys_name} {arch}")
+
+
+def check_object_format(path, expected_fmt):
+    raw = path.read_bytes()
+    require(len(raw) >= 24, f"truncated object {path}")
+    if expected_fmt == "macho-arm64":
+        magic, cputype = struct.unpack_from("<II", raw, 0)
+        require(magic == 0xFEEDFACF and cputype == 0x0100000C,
+                f"{path}: expected Mach-O arm64, got magic={magic:#x} cputype={cputype:#x}")
+    elif expected_fmt == "elf64-x86_64":
+        require(raw[:7] == b"\x7fELF\x02\x01\x01", f"{path}: bad ELF64 header")
+        e_type, e_machine = struct.unpack_from("<HH", raw, 16)
+        require(e_type == 1 and e_machine == 62,
+                f"{path}: expected ET_REL EM_X86_64 (1, 62), got ({e_type}, {e_machine})")
+    elif expected_fmt == "elf64-arm64":
+        require(raw[:7] == b"\x7fELF\x02\x01\x01", f"{path}: bad ELF64 header")
+        e_type, e_machine = struct.unpack_from("<HH", raw, 16)
+        require(e_type == 1 and e_machine == 183,
+                f"{path}: expected ET_REL EM_AARCH64 (1, 183), got ({e_type}, {e_machine})")
+    else:
+        raise RuntimeError(f"unknown object format {expected_fmt}")
+
+
+def run_measured(cmd, cwd, env, log_dir, label):
+    log_dir.mkdir(parents=True, exist_ok=True)
+    out_path = log_dir / f"{label}.stdout.log"
+    err_path = log_dir / f"{label}.stderr.log"
+    t0 = time.monotonic()
+    with open(out_path, "wb") as fout, open(err_path, "wb") as ferr:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=fout, stderr=ferr)
+        _, status, ru = os.wait4(proc.pid, 0)
+    wall = time.monotonic() - t0
+    code = os.waitstatus_to_exitcode(status)
+    if code != 0:
+        err_tail = err_path.read_text(errors="replace").splitlines()[-80:]
+        out_tail = out_path.read_text(errors="replace").splitlines()[-40:]
+        raise RuntimeError(
+            f"command {label} failed (exit={code}): {cmd}\n"
+            f"--- stdout tail ---\n" + "\n".join(out_tail) + "\n"
+            f"--- stderr tail ---\n" + "\n".join(err_tail)
+        )
+    maxrss_bytes = ru.ru_maxrss if platform.system() == "Darwin" else ru.ru_maxrss * 1024
+    return {
+        "wall_seconds": round(wall, 3),
+        "user_seconds": round(ru.ru_utime, 3),
+        "system_seconds": round(ru.ru_stime, 3),
+        "peak_rss_bytes": int(maxrss_bytes),
+        "peak_rss_mib": round(maxrss_bytes / (1024.0 * 1024.0), 1),
+    }
+
+
+def smoke_test_emlf(emlf_bin, host_fmt, target_triple, work_dir, label):
+    smoke_dir = work_dir / "smoke" / label
+    smoke_dir.mkdir(parents=True, exist_ok=True)
+    ident = subprocess.check_output([str(emlf_bin), "--implementation-identity"], text=True).strip()
+    require(ident == NATIVE_IDENTITY, f"{label}: unexpected identity {ident!r} (expected {NATIVE_IDENTITY!r})")
+    expr_out = subprocess.check_output(
+        [str(emlf_bin), "--run", "--expr", "printInt (addInt 20 22)"],
+        cwd=ROOT,
+        stderr=subprocess.DEVNULL,
+        timeout=60,
+    )
+    require(expr_out == b"42\n", f"{label}: --expr returned {expr_out!r}")
+    obj = smoke_dir / "parts.o"
+    emit_cmd = [str(emlf_bin), "--no-prelude", "--emit-object"]
+    if target_triple:
+        emit_cmd += ["--target", target_triple]
+    emit_cmd += ["--object", str(obj), str(ROOT / "tests/ncg-effects/Parts.hs")]
+    subprocess.run(
+        emit_cmd,
+        cwd=smoke_dir,
+        env=dict(os.environ, PATH=str(smoke_dir / "no-tools"), MLF_SOURCE_CACHE_DIR=str(smoke_dir / "queries")),
+        check=True,
+        timeout=120,
+    )
+    check_object_format(obj, host_fmt)
+    digest = sha256_file(obj)
+    shutil.rmtree(smoke_dir, ignore_errors=True)
+    return digest
+
+
+def load_stamp(cache_dir, key, label):
+    stamp_path = cache_dir / key / "artifact.json"
+    require(stamp_path.is_file(), f"{label}: missing artifact stamp {stamp_path}")
+    stamp = json.loads(stamp_path.read_text())
+    require(stamp.get("key") == key, f"{label}: stamp key mismatch at {stamp_path}")
+    return stamp
+
+
+def verify_scheduler_path(report, schedule, effective_jobs, label):
+    scheds = report.get("scheduler", [])
+    results = report.get("scheduler_results", [])
+    require(len(scheds) == 1 and len(results) == 1,
+            f"{label}: expected 1 scheduler & 1 scheduler_results row, got {len(scheds)}/{len(results)}")
+    sched = scheds[0]
+    res = results[0]
+    inv_id = sched.get("invocation_id", "")
+    require(bool(inv_id) and res.get("invocation_id") == inv_id,
+            f"{label}: scheduler invocation_id mismatch")
+    require(res.get("complete") is True and res.get("exit_code") == 0,
+            f"{label}: scheduler_results not complete/zero: {res}")
+    require(res.get("plan_digest") == sched.get("plan_digest"),
+            f"{label}: plan_digest mismatch between scheduler and scheduler_results")
+    plan_path = Path(sched["plan"])
+    inv_dir = plan_path.parent
+    require(plan_path.is_file(), f"{label}: missing scheduler plan {plan_path}")
+
+    expected_ids = [j["id"] for j in sched.get("jobs", [])]
+    tasks = res.get("tasks", [])
+    actual_ids = [t["id"] for t in tasks]
+    require(expected_ids and actual_ids == expected_ids,
+            f"{label}: scheduler task IDs disagree with plan jobs")
+    for task in tasks:
+        require(task.get("state") == "succeeded" and task.get("exit_code") == 0,
+                f"{label}: scheduler task failed: {task}")
+
+    runner_result_path = inv_dir / "runner-result.json"
+    require(runner_result_path.is_file(), f"{label}: missing {runner_result_path}")
+    disk_res = json.loads(runner_result_path.read_text())
+    require(disk_res == res, f"{label}: runner-result.json differs from build-report scheduler_results")
+
+    dag_reports_path = inv_dir / "dag-reports.json"
+    if schedule == "fused":
+        require(res.get("jobs") == 1, f"{label}: fused execution expected jobs=1, got {res.get('jobs')}")
+        require(dag_reports_path.is_file(),
+                f"{label}: fused schedule did not enter executeFusedInCompiler (missing {dag_reports_path})")
+        dag_reports = json.loads(dag_reports_path.read_text())
+        require(isinstance(dag_reports, dict) and set(dag_reports.keys()) == set(expected_ids),
+                f"{label}: dag-reports.json keys disagree with scheduled job IDs")
+        for jid in expected_ids:
+            job_rep_path = inv_dir / "jobs" / jid / "build-report.json"
+            require(job_rep_path.is_file(), f"{label}: missing fused job report {job_rep_path}")
+            require(json.loads(job_rep_path.read_text()) == dag_reports[jid],
+                    f"{label}: dag-reports.json mismatch for job {jid}")
+        exec_path = "fused-in-compiler-dag"
+    else:
+        require(not dag_reports_path.exists(),
+                f"{label}: split schedule unexpectedly produced {dag_reports_path}")
+        require(res.get("jobs") == effective_jobs,
+                f"{label}: split execution expected jobs={effective_jobs}, got {res.get('jobs')}")
+        exec_path = "split-external-runner"
+
+    return {
+        "execution_path": exec_path,
+        "invocation_id": inv_id,
+        "scheduled_jobs": len(expected_ids),
+        "jobs": res.get("jobs"),
+    }
+
+
+def find_native_link_cmds(report):
+    cmds = []
+    for entry in report.get("commands", []):
+        argv = entry.get("argv", [])
+        if "-c" in argv or "-o" not in argv:
+            continue
+        out_idx = argv.index("-o") + 1
+        if out_idx < len(argv) and (argv[out_idx].endswith("/program") or argv[out_idx].endswith("/program.exe")):
+            cmds.append(argv)
+    return cmds
+
+
+def verify_build_provenance(
+    report,
+    cache_dir,
+    out_bin,
+    expected_compiler_sha,
+    backend,
+    override_map,
+    host_fmt,
+    label,
+    expect_cold=False,
+    expect_all_cached=False,
+):
+    is_direct_build = (backend == "mlf-ncg") or any(v == "mlf-ncg" for v in override_map.values())
+    root_backend = override_map.get(ROOT_CRATE_ID, backend)
+
+    builds = report.get("builds", [])
+    require(bool(builds), f"{label}: empty builds list in build-report.json")
+    for row in builds:
+        require(isinstance(row.get("kind"), str) and isinstance(row.get("key"), str),
+                f"{label}: malformed build row {row}")
+        require(type(row.get("cached")) is bool,
+                f"{label}: build row missing boolean cached field: {row}")
+        if expect_cold:
+            require(row["cached"] is False,
+                    f"{label}: cold build had cached build row: {row}")
+        if expect_all_cached:
+            require(row["cached"] is True,
+                    f"{label}: warm rerun had non-cached build row: {row}")
+
+    if expect_all_cached:
+        require(not report.get("commands"),
+                f"{label}: warm rerun executed commands: {len(report.get('commands', []))}")
+
+    # 1. Verify all 9 library crates from immutable cache stamps ("native crate library").
+    lib_rows = [r for r in builds if r["kind"] == "native crate library"]
+    require(len(lib_rows) == EXPECTED_CRATE_COUNT - 1,
+            f"{label}: expected {EXPECTED_CRATE_COUNT - 1} native crate library rows, got {len(lib_rows)}")
+    artifacts = {}
+    for row in lib_rows:
+        key = row["key"]
+        stamp = load_stamp(cache_dir, key, label)
+        inputs = stamp.get("inputs", {})
+        files = stamp.get("files", {})
+        cid = inputs.get("crate_id", "")
+        require(bool(cid) and cid not in artifacts, f"{label}: missing/duplicate library crate_id in {key}")
+        exp_be = override_map.get(cid, backend)
+        require(inputs.get("target", {}).get("compiler", {}).get("sha256") == expected_compiler_sha,
+                f"{label}: library {cid} producer compiler sha256 mismatch")
+        require("unit.o" in files, f"{label}: library {cid} stamp missing unit.o")
+        if exp_be == "mlf-ncg":
+            require(inputs.get("codegen", {}).get("backend") == "mlf-ncg",
+                    f"{label}: direct library {cid} inputs.codegen.backend != mlf-ncg")
+            require("library.ll" not in files, f"{label}: direct library {cid} unexpectedly has library.ll")
+        else:
+            require("codegen" not in inputs, f"{label}: LLVM library {cid} unexpectedly has inputs.codegen")
+            require("library.ll" in files, f"{label}: LLVM library {cid} missing library.ll")
+        obj_path = cache_dir / key / "unit.o"
+        require(obj_path.is_file(), f"{label}: missing library object {obj_path}")
+        obj_sha = sha256_file(obj_path)
+        require(obj_sha == files["unit.o"], f"{label}: library {cid} unit.o disk sha256 != stamp")
+        check_object_format(obj_path, host_fmt)
+        artifacts[cid] = {
+            "backend": exp_be,
+            "key": key,
+            "path": str(obj_path),
+            "sha256": obj_sha,
+            "cached": row["cached"],
+            "producer_sha256": expected_compiler_sha,
+        }
+
+    # 2. Verify root crate emission & object compilation chain.
+    if root_backend == "mlf-ncg":
+        emit_rows = [r for r in builds if r["kind"] == "MLF object emission"]
+        require(len(emit_rows) == 1, f"{label}: expected 1 MLF object emission row, got {len(emit_rows)}")
+        require(not [r for r in builds if r["kind"] in ("LLVM emission", "LLVM object")],
+                f"{label}: direct root unexpectedly ran LLVM emission/object")
+        emit_row = emit_rows[0]
+        emit_key = emit_row["key"]
+        emit_stamp = load_stamp(cache_dir, emit_key, label)
+        require(emit_stamp.get("inputs", {}).get("compiler", {}).get("sha256") == expected_compiler_sha,
+                f"{label}: root MLF object emission producer compiler sha256 mismatch")
+        files = emit_stamp.get("files", {})
+        require("program.o" in files and "program.ll" not in files,
+                f"{label}: direct root files invalid: {sorted(files.keys())}")
+        root_obj_path = cache_dir / emit_key / "program.o"
+        require(root_obj_path.is_file(), f"{label}: missing root object {root_obj_path}")
+        root_obj_sha = sha256_file(root_obj_path)
+        require(root_obj_sha == files["program.o"], f"{label}: root program.o disk sha256 != stamp")
+        check_object_format(root_obj_path, host_fmt)
+        native_deps_path = cache_dir / emit_key / "native-dependencies.json"
+        root_key = emit_key
+        root_cached = emit_row["cached"]
+        root_emit_cached = emit_row["cached"]
+        root_ll_sha = None
+    else:
+        emit_rows = [r for r in builds if r["kind"] == "LLVM emission"]
+        obj_rows = [r for r in builds if r["kind"] == "LLVM object"]
+        require(len(emit_rows) == 1 and len(obj_rows) == 1,
+                f"{label}: expected 1 LLVM emission + 1 LLVM object row, got {len(emit_rows)}/{len(obj_rows)}")
+        require(not [r for r in builds if r["kind"] == "MLF object emission"],
+                f"{label}: LLVM root unexpectedly ran MLF object emission")
+        emit_row, obj_row = emit_rows[0], obj_rows[0]
+        emit_stamp = load_stamp(cache_dir, emit_row["key"], label)
+        require(emit_stamp.get("inputs", {}).get("compiler", {}).get("sha256") == expected_compiler_sha,
+                f"{label}: root LLVM emission producer compiler sha256 mismatch")
+        ll_sha = emit_stamp.get("files", {}).get("program.ll")
+        require(bool(ll_sha), f"{label}: LLVM emission missing program.ll")
+        ll_path = cache_dir / emit_row["key"] / "program.ll"
+        require(ll_path.is_file() and sha256_file(ll_path) == ll_sha,
+                f"{label}: root program.ll missing or sha256 mismatch")
+        native_deps_path = cache_dir / emit_row["key"] / "native-dependencies.json"
+
+        obj_stamp = load_stamp(cache_dir, obj_row["key"], label)
+        require(obj_stamp.get("inputs", {}).get("llvm") == ll_sha,
+                f"{label}: LLVM object inputs.llvm != LLVM emission program.ll sha256")
+        root_obj_path = cache_dir / obj_row["key"] / "program.o"
+        require(root_obj_path.is_file(), f"{label}: missing LLVM root object {root_obj_path}")
+        root_obj_sha = sha256_file(root_obj_path)
+        require(root_obj_sha == obj_stamp.get("files", {}).get("program.o"),
+                f"{label}: LLVM root program.o disk sha256 != stamp")
+        check_object_format(root_obj_path, host_fmt)
+        root_key = obj_row["key"]
+        root_cached = obj_row["cached"]
+        root_emit_cached = emit_row["cached"]
+        root_ll_sha = ll_sha
+
+    artifacts[ROOT_CRATE_ID] = {
+        "backend": root_backend,
+        "key": root_key,
+        "path": str(root_obj_path),
+        "sha256": root_obj_sha,
+        "cached": root_cached,
+        "emit_cached": root_emit_cached,
+        "producer_sha256": expected_compiler_sha,
+        "llvm_sha256": root_ll_sha,
+    }
+    require(len(artifacts) == EXPECTED_CRATE_COUNT,
+            f"{label}: expected {EXPECTED_CRATE_COUNT} total crates, got {len(artifacts)}")
+
+    # 3. Verify native-dependencies.json (all 9 selected native) AND "native link" stamp (1+9).
+    require(native_deps_path.is_file(), f"{label}: missing {native_deps_path}")
+    inventory = json.loads(native_deps_path.read_text())
+    dep_modes = inventory.get("dependency_modes", [])
+    lib_cids = {c for c in artifacts if c != ROOT_CRATE_ID}
+    native_dep_cids = set()
+    for mode_row in dep_modes:
+        dep = mode_row.get("dependency", "")
+        mode = mode_row.get("mode", "")
+        if dep.startswith("mlf:builtin-"):
+            require(mode == "ir", f"{label}: unexpected builtin prelude mode: {mode_row}")
+        else:
+            require(mode == "native", f"{label}: dependency fell back out of native mode: {mode_row}")
+            require(dep not in native_dep_cids, f"{label}: duplicate dependency_modes entry: {dep}")
+            native_dep_cids.add(dep)
+    require(native_dep_cids == lib_cids,
+            f"{label}: native dependency_modes {sorted(native_dep_cids)} != library crates {sorted(lib_cids)}")
+    inv_objects = inventory.get("objects", [])
+    require(len(inv_objects) == EXPECTED_CRATE_COUNT - 1,
+            f"{label}: expected {EXPECTED_CRATE_COUNT - 1} native_report objects, got {len(inv_objects)}")
+    inv_map = {}
+    for obj in inv_objects:
+        cid = obj["dependency"]
+        require(cid in artifacts and cid != ROOT_CRATE_ID and cid not in inv_map,
+                f"{label}: unexpected/duplicate native_report dependency {cid}")
+        require(Path(obj["path"]).resolve() == Path(artifacts[cid]["path"]).resolve(),
+                f"{label}: native_report path mismatch for {cid}")
+        require(obj["sha256"] == artifacts[cid]["sha256"],
+                f"{label}: native_report sha256 mismatch for {cid}")
+        inv_map[cid] = obj
+
+    link_rows = [r for r in builds if r["kind"] == "native link"]
+    require(len(link_rows) == 1, f"{label}: expected 1 native link build row, got {len(link_rows)}")
+    link_row = link_rows[0]
+    link_stamp = load_stamp(cache_dir, link_row["key"], label)
+    link_inputs = link_stamp.get("inputs", {})
+    root_input_key = "program-object" if root_backend == "mlf-ncg" else "llvm-object"
+    other_input_key = "llvm-object" if root_backend == "mlf-ncg" else "program-object"
+    require(link_inputs.get(root_input_key) == root_obj_sha and other_input_key not in link_inputs,
+            f"{label}: native link {root_input_key} mismatch")
+    link_crates = link_inputs.get("native-crates", [])
+    require(link_crates == inv_objects,
+            f"{label}: native link inputs.native-crates disagrees with native-dependencies.json objects")
+    out_bin_sha = sha256_file(out_bin)
+    require(link_stamp.get("files", {}).get("program") == out_bin_sha,
+            f"{label}: native link stamp program sha256 != published binary")
+
+    link_cmds = find_native_link_cmds(report)
+    if link_row["cached"]:
+        require(not link_cmds, f"{label}: cached native link unexpectedly executed clang link command")
+    else:
+        require(len(link_cmds) == 1, f"{label}: cold native link expected 1 clang link command, got {len(link_cmds)}")
+        argv = link_cmds[0]
+        prog_args = [Path(a).resolve() for a in argv if a.endswith("/program.o")]
+        unit_args = {Path(a).resolve() for a in argv if a.endswith("/unit.o")}
+        require(prog_args == [root_obj_path.resolve()],
+                f"{label}: clang link program.o disagrees with root object")
+        expected_units = {Path(artifacts[c]["path"]).resolve() for c in artifacts if c != ROOT_CRATE_ID}
+        require(unit_args == expected_units,
+                f"{label}: clang link unit.o set disagrees with 9 library objects")
+
+    # 4. Cross-check report["codegen"] according to directBackend vs pure LLVM protocol.
+    codegen = report.get("codegen", [])
+    if is_direct_build:
+        require(len(codegen) == EXPECTED_CRATE_COUNT,
+                f"{label}: direct/mixed build expected {EXPECTED_CRATE_COUNT} codegen rows, got {len(codegen)}")
+        seen_cids = set()
+        for row in codegen:
+            cid = row.get("crate_id", "")
+            require(cid in artifacts and cid not in seen_cids,
+                    f"{label}: missing/duplicate crate_id {cid!r} in report['codegen']")
+            seen_cids.add(cid)
+            require(type(row.get("cached")) is bool, f"{label}: codegen row {cid} missing bool cached")
+            art = artifacts[cid]
+            require(row.get("backend") == art["backend"],
+                    f"{label}: codegen backend mismatch for {cid}")
+            require(row.get("key") == art["key"],
+                    f"{label}: codegen key mismatch for {cid}: {row.get('key')} != {art['key']}")
+            require(Path(row["object"]["path"]).resolve() == Path(art["path"]).resolve(),
+                    f"{label}: codegen object path mismatch for {cid}")
+            require(row["object"]["sha256"] == art["sha256"],
+                    f"{label}: codegen object sha256 mismatch for {cid}")
+            if cid != ROOT_CRATE_ID or root_backend == "mlf-ncg":
+                require(row.get("producer", {}).get("sha256") == expected_compiler_sha,
+                        f"{label}: codegen producer sha256 mismatch for {cid}")
+        require(seen_cids == set(artifacts.keys()), f"{label}: codegen crate IDs incomplete")
+    else:
+        require(len(codegen) == 1,
+                f"{label}: pure LLVM build expected 1 root codegen row, got {len(codegen)}")
+        require(Path(codegen[0].get("native_report", "")).resolve() == native_deps_path.resolve(),
+                f"{label}: pure LLVM codegen native_report disagrees with LLVM emission artifact")
+
+    return {
+        "artifacts": artifacts,
+        "link_key": link_row["key"],
+        "link_cached": link_row["cached"],
+        "binary_sha256": out_bin_sha,
+    }
+
+
+def build_emlf(
+    mlfpkg,
+    compiler,
+    clang,
+    runtime,
+    runner,
+    build_dir,
+    cache_dir,
+    backend,
+    schedule,
+    split_jobs,
+    host_fmt,
+    log_dir,
+    label,
+    overrides=None,
+    expect_cold=False,
+    expect_all_cached=False,
+):
+    if build_dir.exists():
+        shutil.rmtree(build_dir)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    if expect_cold:
+        require(not cache_dir.exists() or not any(cache_dir.iterdir()),
+                f"{label}: cold stage requires an empty cache directory: {cache_dir}")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    effective_jobs = 1 if schedule == "fused" else int(split_jobs)
+    expected_compiler_sha = sha256_file(compiler)
+    cmd = [
+        str(mlfpkg),
+        "--manifest", str(ROOT / "mlf-package.json"),
+        "--compiler", str(compiler),
+        "--clang", str(clang),
+        "--runtime", str(runtime),
+        "--build-dir", str(build_dir),
+        "--cache-dir", str(cache_dir),
+        "--jobs", str(effective_jobs),
+        "--locked",
+        f"--backend={backend}",
+    ]
+    # Omitting --timeout on fused lets Package/Scheduler.hs enter executeFusedInCompiler
+    # (limit == 1 && !supervisedTimeout); workflow step timeout still bounds wall clock.
+    if schedule != "fused":
+        cmd += ["--timeout", "1800"]
+    for crate_id, crate_backend in (overrides or []):
+        cmd += ["--backend-crate", f"{crate_id}={crate_backend}"]
+    cmd += [
+        "build",
+        "--target", "emlf",
+        "--crate-layout", "multi",
+        "--link-mode", "native",
+        "--schedule", schedule,
+    ]
+    env = dict(os.environ, MLF_BUILD_RUNNER=str(runner))
+    env.pop("MLF_NCG_PROFILE", None)
+    metrics = run_measured(cmd, ROOT, env, log_dir, label)
+
+    report_path = build_dir / "build-report.json"
+    require(report_path.is_file(), f"{label}: missing build-report.json")
+    report = json.loads(report_path.read_text())
+    require(report.get("complete") is True, f"{label}: build-report not complete")
+    require(report["toolchain"]["backend"] == backend,
+            f"{label}: expected toolchain backend {backend}, got {report['toolchain']['backend']}")
+    require(report["toolchain"]["compiler"]["sha256"] == expected_compiler_sha,
+            f"{label}: toolchain.compiler.sha256 != {expected_compiler_sha}")
+
+    sched_info = verify_scheduler_path(report, schedule, effective_jobs, label)
+
+    out_bin = build_dir / "bin/emlf"
+    require(out_bin.is_file(), f"{label}: missing output binary {out_bin}")
+
+    override_map = dict(overrides or [])
+    prov = verify_build_provenance(
+        report, cache_dir, out_bin, expected_compiler_sha, backend, override_map,
+        host_fmt, label, expect_cold=expect_cold, expect_all_cached=expect_all_cached,
+    )
+
+    if backend == "mlf-ncg" and not overrides:
+        ll_files = list(build_dir.rglob("*.ll"))
+        if expect_cold:
+            ll_files += list(cache_dir.rglob("*.ll"))
+        require(not ll_files, f"{label}: pure mlf-ncg build emitted LLVM IR files: {ll_files[:5]}")
+    elif backend == "llvm" and not overrides and expect_cold:
+        ll_files = list(cache_dir.rglob("*.ll"))
+        require(len(ll_files) >= EXPECTED_CRATE_COUNT,
+                f"{label}: pure cold LLVM build expected >= {EXPECTED_CRATE_COUNT} .ll files, found {len(ll_files)}")
+
+    return {
+        "label": label,
+        "backend": backend,
+        "schedule": schedule,
+        "effective_jobs": effective_jobs,
+        "scheduler": sched_info,
+        "compiler_sha256": expected_compiler_sha,
+        "overrides": override_map,
+        "metrics": metrics,
+        "link_key": prov["link_key"],
+        "link_cached": prov["link_cached"],
+        "binary_path": str(out_bin),
+        "binary_sha256": prov["binary_sha256"],
+        "binary_bytes": out_bin.stat().st_size,
+        "artifacts": prov["artifacts"],
+        "crate_objects_sha256": {cid: a["sha256"] for cid, a in prov["artifacts"].items()},
+    }
+
+
+def write_stage_receipt(stages_dir, name, payload):
+    stages_dir.mkdir(parents=True, exist_ok=True)
+    compact = dict(payload)
+    compact.pop("binary_path", None)
+    compact.pop("kept_binary", None)
+    (stages_dir / f"{name}.json").write_text(json.dumps(compact, indent=2) + "\n")
+
+
+def save_report(work, report):
+    (work / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    (work / "summary.md").write_text(render_summary(report))
+
+
+def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None):
+    print("=== M4: Cold self-host fixed point (S1 == S2) ===", flush=True)
+    m4_dir = work / "m4"
+    stages_dir = work / "stages"
+    log_dir = work / "logs"
+    stages = {}
+    parts_ref = None
+    report["m4"] = {"fixed_point": {}, "stages": stages}
+
+    def run_stage(key, compiler, backend, schedule, keep_bin=False, cache_override=None):
+        nonlocal parts_ref
+        sdir = m4_dir / key
+        bdir = sdir / "build"
+        cdir = cache_override if cache_override is not None else (sdir / "cache")
+        res = build_emlf(
+            args.mlfpkg, compiler, args.clang, args.runtime, args.runner,
+            bdir, cdir, backend, schedule, args.jobs,
+            host_fmt, log_dir, f"m4-{key}",
+            expect_cold=True,
+        )
+        parts_sha = smoke_test_emlf(Path(res["binary_path"]), host_fmt, target_triple, work, f"m4-{key}")
+        if parts_ref is None:
+            parts_ref = parts_sha
+        else:
+            require(parts_sha == parts_ref, f"m4-{key}: Parts.o sha {parts_sha} != {parts_ref}")
+        res["parts_object_sha256"] = parts_sha
+        kept_bin = None
+        if keep_bin:
+            kept_bin = m4_dir / f"{key}.emlf"
+            shutil.copy2(res["binary_path"], kept_bin)
+            res["kept_binary"] = str(kept_bin)
+        shutil.rmtree(sdir, ignore_errors=True)
+        m = res["metrics"]
+        print(
+            f"  STAGE {key:15s} | {backend:7s} {schedule:5s} ({res['scheduler']['execution_path']}) "
+            f"| wall={m['wall_seconds']:6.2f}s | peak_rss={m['peak_rss_mib']:6.1f} MiB "
+            f"| bin={res['binary_sha256'][:12]}",
+            flush=True,
+        )
+        stages[key] = {k: v for k, v in res.items() if k not in ("binary_path", "kept_binary")}
+        write_stage_receipt(stages_dir, f"m4-{key}", stages[key])
+        save_report(work, report)
+        return kept_bin
+
+    # 1. NCG split: S0 (GHC) -> S1_split (into fresh m3_cache if M3 will reuse it) -> S2_split
+    s1_split_bin = run_stage("ncg_split_s1", args.emlf, "mlf-ncg", "split",
+                             keep_bin=True, cache_override=m3_cache)
+    run_stage("ncg_split_s2", s1_split_bin, "mlf-ncg", "split")
+    s1_split_bin.unlink(missing_ok=True)
+
+    require(stages["ncg_split_s2"]["compiler_sha256"] == stages["ncg_split_s1"]["binary_sha256"],
+            "M4 ncg_split S2 compiler_sha256 != S1 binary_sha256")
+    require(
+        stages["ncg_split_s1"]["crate_objects_sha256"] == stages["ncg_split_s2"]["crate_objects_sha256"],
+        "M4 ncg_split fixed-point failure: crate .o hashes differ between S1 and S2",
+    )
+    require(
+        stages["ncg_split_s1"]["binary_sha256"] == stages["ncg_split_s2"]["binary_sha256"],
+        f"M4 ncg_split fixed-point failure: binary S1 {stages['ncg_split_s1']['binary_sha256']} "
+        f"!= S2 {stages['ncg_split_s2']['binary_sha256']}",
+    )
+    print(f"  FIXED-POINT VERIFIED (native_split): S1 == S2 == {stages['ncg_split_s2']['binary_sha256']} (10/10 crates identical)", flush=True)
+
+    # 2. NCG fused: S0 (GHC) -> S1_fused -> S2_fused (true executeFusedInCompiler DAG session)
+    s1_fused_bin = run_stage("ncg_fused_s1", args.emlf, "mlf-ncg", "fused", keep_bin=True)
+    run_stage("ncg_fused_s2", s1_fused_bin, "mlf-ncg", "fused")
+    s1_fused_bin.unlink(missing_ok=True)
+
+    require(stages["ncg_fused_s2"]["compiler_sha256"] == stages["ncg_fused_s1"]["binary_sha256"],
+            "M4 ncg_fused S2 compiler_sha256 != S1 binary_sha256")
+    require(
+        stages["ncg_fused_s1"]["crate_objects_sha256"] == stages["ncg_fused_s2"]["crate_objects_sha256"],
+        "M4 ncg_fused fixed-point failure: crate .o hashes differ between S1 and S2",
+    )
+    require(
+        stages["ncg_fused_s1"]["binary_sha256"] == stages["ncg_fused_s2"]["binary_sha256"],
+        f"M4 ncg_fused fixed-point failure: binary S1 {stages['ncg_fused_s1']['binary_sha256']} "
+        f"!= S2 {stages['ncg_fused_s2']['binary_sha256']}",
+    )
+    require(
+        stages["ncg_split_s2"]["crate_objects_sha256"] == stages["ncg_fused_s2"]["crate_objects_sha256"],
+        "M4 cross-schedule mismatch: ncg_split_s2 crate .o != ncg_fused_s2 crate .o",
+    )
+    require(
+        stages["ncg_split_s2"]["binary_sha256"] == stages["ncg_fused_s2"]["binary_sha256"],
+        "M4 cross-schedule mismatch: ncg_split_s2 binary != ncg_fused_s2 binary",
+    )
+    print(f"  FIXED-POINT VERIFIED (native_fused): S1 == S2 == split == {stages['ncg_fused_s2']['binary_sha256']} (10/10 crates identical)", flush=True)
+
+    # 3. LLVM controls on the exact same machine (each with a fresh empty cache):
+    #    split L1 + fused L1 -> L2 self-host fixed point
+    run_stage("llvm_split_s1", args.emlf, "llvm", "split")
+    l1_fused_bin = run_stage("llvm_fused_s1", args.emlf, "llvm", "fused", keep_bin=True)
+    run_stage("llvm_fused_s2", l1_fused_bin, "llvm", "fused")
+    l1_fused_bin.unlink(missing_ok=True)
+
+    require(stages["llvm_fused_s2"]["compiler_sha256"] == stages["llvm_fused_s1"]["binary_sha256"],
+            "M4 llvm_fused L2 compiler_sha256 != L1 binary_sha256")
+    require(
+        stages["llvm_fused_s1"]["crate_objects_sha256"] == stages["llvm_fused_s2"]["crate_objects_sha256"]
+        and stages["llvm_fused_s1"]["binary_sha256"] == stages["llvm_fused_s2"]["binary_sha256"],
+        "LLVM fused self-host L1 != L2",
+    )
+    print(f"  FIXED-POINT VERIFIED (llvm_fused): L1 == L2 == {stages['llvm_fused_s2']['binary_sha256']} (10/10 crates identical)", flush=True)
+
+    report["m4"] = {
+        "fixed_point": {
+            "ncg_split_s1_eq_s2": True,
+            "ncg_fused_s1_eq_s2": True,
+            "ncg_split_eq_fused": True,
+            "ncg_binary_sha256": stages["ncg_fused_s2"]["binary_sha256"],
+            "llvm_fused_l1_eq_l2": True,
+            "llvm_binary_sha256": stages["llvm_fused_s2"]["binary_sha256"],
+        },
+        "reference_parts_object_sha256": parts_ref,
+        "crate_ids": sorted(stages["ncg_split_s1"]["crate_objects_sha256"].keys()),
+        "stages": stages,
+    }
+    save_report(work, report)
+    return report["m4"]
+
+
+def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None):
+    print("=== M3: 10-crate bidirectional mixed linking ===", flush=True)
+    m3_dir = work / "m3"
+    stages_dir = work / "stages"
+    log_dir = work / "logs"
+
+    base_llvm = build_emlf(
+        args.mlfpkg, args.emlf, args.clang, args.runtime, args.runner,
+        m3_dir / "base-llvm", m3_cache, "llvm", "split", args.jobs,
+        host_fmt, log_dir, "m3-base-llvm",
+    )
+    parts_llvm = smoke_test_emlf(Path(base_llvm["binary_path"]), host_fmt, target_triple, work, "m3-base-llvm")
+    shutil.rmtree(m3_dir / "base-llvm", ignore_errors=True)
+    pure_llvm_arts = base_llvm["artifacts"]
+    pure_llvm_bin = base_llvm["binary_sha256"]
+
+    if seed_m4 is not None:
+        parts_ref = seed_m4["reference_parts_object_sha256"]
+        require(parts_llvm == parts_ref, f"m3-base-llvm Parts.o mismatch: {parts_llvm} != {parts_ref}")
+        pure_ncg_arts = seed_m4["stages"]["ncg_split_s1"]["artifacts"]
+        pure_ncg_bin = seed_m4["stages"]["ncg_split_s1"]["binary_sha256"]
+        require(
+            {c: a["sha256"] for c, a in pure_llvm_arts.items()}
+            == seed_m4["stages"]["llvm_split_s1"]["crate_objects_sha256"],
+            "m3-base-llvm crate objects disagree with M4 llvm_split_s1",
+        )
+        print(f"M3 cache ready (reused M4 NCG split cache + verified LLVM split cache); "
+              f"reference Parts.o sha256={parts_ref}", flush=True)
+    else:
+        parts_ref = parts_llvm
+        base_ncg = build_emlf(
+            args.mlfpkg, args.emlf, args.clang, args.runtime, args.runner,
+            m3_dir / "base-ncg", m3_cache, "mlf-ncg", "split", args.jobs,
+            host_fmt, log_dir, "m3-base-ncg",
+        )
+        parts_ncg = smoke_test_emlf(Path(base_ncg["binary_path"]), host_fmt, target_triple, work, "m3-base-ncg")
+        require(parts_ncg == parts_ref, f"m3-base-ncg Parts.o mismatch: {parts_ncg} != {parts_ref}")
+        shutil.rmtree(m3_dir / "base-ncg", ignore_errors=True)
+        pure_ncg_arts = base_ncg["artifacts"]
+        pure_ncg_bin = base_ncg["binary_sha256"]
+        print(f"M3 base caches populated ({len(pure_ncg_arts)} crates); reference Parts.o sha256={parts_ref}", flush=True)
+
+    crate_ids = sorted(pure_ncg_arts.keys())
+    require(len(crate_ids) == EXPECTED_CRATE_COUNT and set(crate_ids) == set(pure_llvm_arts.keys()),
+            f"crate inventory mismatch: ncg={crate_ids} llvm={sorted(pure_llvm_arts.keys())}")
+    for cid in crate_ids:
+        require(pure_ncg_arts[cid]["sha256"] != pure_llvm_arts[cid]["sha256"],
+                f"pure NCG and pure LLVM produced identical object for {cid}: {pure_ncg_arts[cid]['sha256']}")
+        require(pure_ncg_arts[cid]["key"] != pure_llvm_arts[cid]["key"],
+                f"pure NCG and pure LLVM cache key collision for {cid}")
+    require(pure_ncg_bin != pure_llvm_bin, "pure NCG and pure LLVM produced identical emlf binary")
+
+    results = []
+    warm_reruns = []
+    report["m3"] = {
+        "crate_ids": crate_ids,
+        "reference_parts_object_sha256": parts_ref,
+        "pure_ncg_binary_sha256": pure_ncg_bin,
+        "pure_llvm_binary_sha256": pure_llvm_bin,
+        "combinations_verified": 0,
+        "cases": results,
+        "warm_reruns": warm_reruns,
+    }
+
+    for direction, default_be, override_be in (
+        ("llvm-with-1-ncg", "llvm", "mlf-ncg"),
+        ("ncg-with-1-llvm", "mlf-ncg", "llvm"),
+    ):
+        for idx, cid in enumerate(crate_ids):
+            label = f"m3-{direction}-{idx:02d}"
+            bdir = m3_dir / label
+            res = build_emlf(
+                args.mlfpkg, args.emlf, args.clang, args.runtime, args.runner,
+                bdir, m3_cache, default_be, "split", args.jobs,
+                host_fmt, log_dir, label,
+                overrides=[(cid, override_be)],
+            )
+            require(set(res["artifacts"].keys()) == set(crate_ids),
+                    f"{label}: artifact crate set disagrees with target 10 crates")
+            require(res["link_cached"] is False,
+                    f"{label}: first build of unique 1+9 mix unexpectedly skipped link")
+            # Cross-verify every actually linked crate object against the two pure baselines.
+            rebuilt_crates = []
+            for k in crate_ids:
+                exp_be = override_be if k == cid else default_be
+                pure = pure_ncg_arts[k] if exp_be == "mlf-ncg" else pure_llvm_arts[k]
+                got = res["artifacts"][k]
+                require(got["backend"] == exp_be, f"{label}: backend mismatch for {k}")
+                require(got["sha256"] == pure["sha256"],
+                        f"{label} ({cid}={override_be}): linked object for {k} ({exp_be}) "
+                        f"got {got['sha256']} != expected {pure['sha256']}")
+                if k != ROOT_CRATE_ID:
+                    if got["key"] == pure["key"]:
+                        require(got["cached"] is True and Path(got["path"]).resolve() == Path(pure["path"]).resolve(),
+                                f"{label}: unchanged library {k} did not reuse expected cache artifact")
+                    else:
+                        require(got["cached"] is False,
+                                f"{label}: library {k} changed key without rebuilding")
+                        rebuilt_crates.append(k)
+                else:
+                    # Switching any library changes root's dependency-artifacts key, so root
+                    # emission misses outer cache while producing identical object bytes.
+                    if cid != ROOT_CRATE_ID or got["key"] != pure["key"]:
+                        require(got["emit_cached"] is False,
+                                f"{label}: root emission unexpectedly reported cached on changed dependency key")
+                        rebuilt_crates.append(k)
+            require(res["binary_sha256"] != pure_ncg_bin and res["binary_sha256"] != pure_llvm_bin,
+                    f"{label}: mixed binary hash unexpectedly matched a pure baseline")
+            parts_sha = smoke_test_emlf(Path(res["binary_path"]), host_fmt, target_triple, work, label)
+            require(parts_sha == parts_ref,
+                    f"{label} ({cid}={override_be}): Parts.o sha {parts_sha} != {parts_ref}")
+            cached_libs = sum(1 for k in crate_ids if k != ROOT_CRATE_ID and res["artifacts"][k]["cached"])
+            print(
+                f"  PASS {direction} [{idx+1:2d}/{len(crate_ids)}] {cid}={override_be} "
+                f"({res['metrics']['wall_seconds']:.2f}s, cached_libs={cached_libs}/9, "
+                f"root_emit_cached={res['artifacts'][ROOT_CRATE_ID]['emit_cached']}, bin={res['binary_sha256'][:12]})",
+                flush=True,
+            )
+            case_record = {
+                "direction": direction,
+                "default_backend": default_be,
+                "override_crate": cid,
+                "override_backend": override_be,
+                "cached_libraries": cached_libs,
+                "root_emit_cached": res["artifacts"][ROOT_CRATE_ID]["emit_cached"],
+                "rebuilt_crates": rebuilt_crates,
+                "link_key": res["link_key"],
+                "wall_seconds": res["metrics"]["wall_seconds"],
+                "binary_sha256": res["binary_sha256"],
+                "parts_object_sha256": parts_sha,
+                "linked_objects": {
+                    k: {
+                        "backend": res["artifacts"][k]["backend"],
+                        "key": res["artifacts"][k]["key"],
+                        "sha256": res["artifacts"][k]["sha256"],
+                        "cached": res["artifacts"][k]["cached"],
+                    }
+                    for k in crate_ids
+                },
+            }
+            results.append(case_record)
+            write_stage_receipt(stages_dir, label, case_record)
+            shutil.rmtree(bdir, ignore_errors=True)
+
+            # Warm rerun check on representative root (idx=0) and leaf-library (idx=2) overrides (P1-4).
+            if idx in (0, 2):
+                warm_label = f"{label}-warm"
+                warm_dir = m3_dir / warm_label
+                warm = build_emlf(
+                    args.mlfpkg, args.emlf, args.clang, args.runtime, args.runner,
+                    warm_dir, m3_cache, default_be, "split", args.jobs,
+                    host_fmt, log_dir, warm_label,
+                    overrides=[(cid, override_be)],
+                    expect_all_cached=True,
+                )
+                require(warm["link_key"] == res["link_key"] and warm["binary_sha256"] == res["binary_sha256"],
+                        f"{warm_label}: warm rerun link_key/binary_sha256 differed from initial mixed build")
+                print(
+                    f"  PASS {warm_label} (100% cached rerun, 0 commands, bin={warm['binary_sha256'][:12]})",
+                    flush=True,
+                )
+                warm_record = {
+                    "direction": direction,
+                    "override_crate": cid,
+                    "override_backend": override_be,
+                    "link_key": warm["link_key"],
+                    "binary_sha256": warm["binary_sha256"],
+                    "wall_seconds": warm["metrics"]["wall_seconds"],
+                }
+                warm_reruns.append(warm_record)
+                write_stage_receipt(stages_dir, warm_label, warm_record)
+                shutil.rmtree(warm_dir, ignore_errors=True)
+
+            report["m3"]["combinations_verified"] = len(results)
+            save_report(work, report)
+
+    shutil.rmtree(m3_cache, ignore_errors=True)
+    print(f"M3 PASSED: all {len(results)} bidirectional 10-crate mixed-link combinations + "
+          f"{len(warm_reruns)} warm reruns verified", flush=True)
+    return report["m3"]
+
+
+def read_host_info(args):
+    clang_ver = subprocess.check_output([str(args.clang), "--version"], text=True).splitlines()[0]
+    clang_triple = subprocess.check_output([str(args.clang), "-dumpmachine"], text=True).strip()
+    seed_id = subprocess.check_output([str(args.emlf), "--implementation-identity"], text=True).strip()
+    require(seed_id == GHC_IDENTITY,
+            f"seed compiler identity must be {GHC_IDENTITY!r}, got {seed_id!r}")
+    pkg_id = subprocess.check_output([str(args.mlfpkg), "--implementation-identity"], text=True).strip()
+    ghc_version = None
+    if args.ghc_receipt and args.ghc_receipt.is_file():
+        r = json.loads(args.ghc_receipt.read_text())
+        ghc_info = r.get("ghc")
+        if isinstance(ghc_info, dict) and isinstance(ghc_info.get("version"), str):
+            ghc_version = ghc_info["version"]
+    return {
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "release": platform.release(),
+        "cpu_count": os.cpu_count(),
+        "split_jobs": int(args.jobs),
+        "fused_jobs": 1,
+        "gc_free_space_divisor": os.environ.get("GC_FREE_SPACE_DIVISOR", ""),
+        "clang_version": clang_ver,
+        "clang_triple": clang_triple,
+        "seed_compiler_identity": seed_id,
+        "seed_compiler_sha256": sha256_file(args.emlf),
+        "manager_identity": pkg_id,
+        "ghc_version": ghc_version,
+    }
+
+
+def render_summary(report):
+    host = report["host"]
+    lines = [
+        "## M3 & M4 Native Multi-Crate Verification Summary",
+        "",
+        f"- **Host**: `{host['system']} {host['machine']}` ({host['cpu_count']} CPUs, split `--jobs {host['split_jobs']}`, fused `--jobs {host['fused_jobs']}` without `--timeout`, `GC_FREE_SPACE_DIVISOR={host['gc_free_space_divisor'] or 'default'}`)",
+        f"- **Clang**: `{host['clang_version']}` (`{host['clang_triple']}`)",
+        f"- **Seed**: `{host['seed_compiler_identity']}` (`{host['seed_compiler_sha256'][:12]}`)",
+    ]
+    if host.get("ghc_version"):
+        lines.append(f"- **GHC**: `{host['ghc_version']}` (from `shared-ghc/receipt.json`)")
+    m3 = report.get("m3")
+    if m3 and m3.get("combinations_verified"):
+        lines.append(
+            f"- **M3 bidirectional mixed linking**: PASS ({m3['combinations_verified']}/20 combinations + "
+            f"{len(m3.get('warm_reruns', []))} warm reruns across {len(m3['crate_ids'])} crates; "
+            f"1+9 link inputs & pure baselines verified; identical `Parts.o` `{m3['reference_parts_object_sha256'][:12]}`)"
+        )
+    m4 = report.get("m4")
+    if m4 and m4.get("stages"):
+        fp = m4.get("fixed_point") or {}
+        if fp.get("ncg_split_eq_fused"):
+            lines.append(
+                f"- **M4 fixed point (`S1 == S2`)**: PASS (`native_split == native_fused == {fp['ncg_binary_sha256']}`; "
+                f"`llvm_fused L1 == L2 == {fp.get('llvm_binary_sha256', '')}`)"
+            )
+        lines += [
+            "",
+            "| Stage | Seed -> Output | Backend | Schedule | Execution Path | Wall (s) | Peak RSS (MiB) | Binary (MiB) | SHA-256 (12) |",
+            "|---|---|---|---|---|---:|---:|---:|---|",
+        ]
+        labels = [
+            ("ncg_split_s1", "GHC -> S1"),
+            ("ncg_split_s2", "S1(NCG) -> S2"),
+            ("ncg_fused_s1", "GHC -> S1"),
+            ("ncg_fused_s2", "S1(NCG) -> S2"),
+            ("llvm_split_s1", "GHC -> L1"),
+            ("llvm_fused_s1", "GHC -> L1"),
+            ("llvm_fused_s2", "L1(LLVM) -> L2"),
+        ]
+        for key, flow in labels:
+            st = m4["stages"].get(key)
+            if not st:
+                continue
+            m = st["metrics"]
+            size_mib = st["binary_bytes"] / (1024.0 * 1024.0)
+            lines.append(
+                f"| `{key}` | {flow} | `{st['backend']}` | `{st['schedule']}` | "
+                f"`{st['scheduler']['execution_path']}` | "
+                f"{m['wall_seconds']:.2f} | {m['peak_rss_mib']:.1f} | {size_mib:.2f} | `{st['binary_sha256'][:12]}` |"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--emlf", type=Path, required=True)
+    parser.add_argument("--mlfpkg", type=Path, required=True)
+    parser.add_argument("--runner", type=Path, required=True)
+    parser.add_argument("--runtime", type=Path, default=ROOT / "runtime/mlf_runtime.c")
+    parser.add_argument("--clang", type=Path, default=Path(shutil.which("clang") or "/usr/bin/clang"))
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--ghc-receipt", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--skip-m3", action="store_true")
+    parser.add_argument("--skip-m4", action="store_true")
+    args = parser.parse_args()
+
+    args.emlf = args.emlf.resolve()
+    args.mlfpkg = args.mlfpkg.resolve()
+    args.runner = args.runner.resolve()
+    args.runtime = args.runtime.resolve()
+    args.clang = args.clang.resolve()
+    if args.ghc_receipt:
+        args.ghc_receipt = args.ghc_receipt.resolve()
+
+    host_fmt, target_triple = host_spec()
+    host_info = read_host_info(args)
+
+    def execute(work):
+        report = {"complete": False, "host": host_info, "m3": None, "m4": None}
+        save_report(work, report)
+        m3_cache = work / "m3" / "cache"
+        if not args.skip_m4:
+            run_m4(
+                work, args, host_fmt, target_triple, report,
+                m3_cache=m3_cache if not args.skip_m3 else None,
+            )
+        if not args.skip_m3:
+            run_m3(
+                work, args, host_fmt, target_triple, report,
+                m3_cache=m3_cache,
+                seed_m4=report["m4"],
+            )
+        report["complete"] = True
+        save_report(work, report)
+        print("\n" + render_summary(report), flush=True)
+
+    if args.output:
+        args.output.mkdir(parents=True, exist_ok=True)
+        execute(args.output.resolve())
+    else:
+        with tempfile.TemporaryDirectory(prefix="ncg-m3-m4-") as tmp:
+            execute(Path(tmp))
+
+
+if __name__ == "__main__":
+    main()
