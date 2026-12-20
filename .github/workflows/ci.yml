@@ -19,9 +19,17 @@ on:
         description: Run only the native Windows runtime regressions
         type: boolean
         default: false
+      backend:
+        description: Primary native backend for this CI run (mlf-ncg default, llvm rollback)
+        type: choice
+        default: mlf-ncg
+        options:
+          - mlf-ncg
+          - llvm
 # Opt-in paired qualification, not the production async route. Existing labels
 # select the cohort without adding an event or making macOS depend on Linux.
 env:
+  MLF_CI_BACKEND: ${{ inputs.backend || 'mlf-ncg' }}
   ASYNC_O2_PILOT: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') && contains(github.event.pull_request.labels.*.name, 'ci:async-parity') }}
   ASYNC_O2_PILOT_PRODUCER_CC: /usr/bin/cc
 permissions:
@@ -186,12 +194,12 @@ jobs:
         run: |
           set -euo pipefail
           clang -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o "$PWD/.mlf-build/shared-ghc/bin/mlf-build-runner"
-          tools/release/pr-smoke-cli.sh "$PWD/.mlf-build/shared-ghc/bin/emlf" "$PWD/.mlf-build/fast-pr-smoke/cli"
+          tools/release/pr-smoke-cli.sh "--backend=$MLF_CI_BACKEND" "$PWD/.mlf-build/shared-ghc/bin/emlf" "$PWD/.mlf-build/fast-pr-smoke/cli"
           MLF_BUILD_RUNNER="$PWD/.mlf-build/shared-ghc/bin/mlf-build-runner" \
-            tools/release/pr-smoke-packages.sh "$PWD/.mlf-build/shared-ghc/bin/emlf" "$PWD/.mlf-build/shared-ghc/bin/mlfpkg" "$PWD/.mlf-build/fast-pr-smoke/packages"
+            tools/release/pr-smoke-packages.sh "--backend=$MLF_CI_BACKEND" "$PWD/.mlf-build/shared-ghc/bin/emlf" "$PWD/.mlf-build/shared-ghc/bin/mlfpkg" "$PWD/.mlf-build/fast-pr-smoke/packages"
           python3 -B tools/testing/run.py fast-language-smoke \
             --report .mlf-build/test-framework/fast-language-smoke.json \
-            -- "$PWD/.mlf-build/shared-ghc/bin/emlf" "$PWD/.mlf-build/fast-pr-smoke/examples"
+            -- "--backend=$MLF_CI_BACKEND" "$PWD/.mlf-build/shared-ghc/bin/emlf" "$PWD/.mlf-build/fast-pr-smoke/examples"
       - uses: ./.github/actions/shared-ghc-cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
@@ -249,18 +257,19 @@ jobs:
         with:
           operation: restore
           optimization: '2'
+          backend: ${{ env.MLF_CI_BACKEND }}
       - name: Build shared backend suite
         run: |
           . tools/release/native-environment.sh
           toolset="$PWD/.mlf-build/shared-ghc/bin"
           export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
-          "$toolset/mlfpkg" --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" \
+          "$toolset/mlfpkg" "--backend=$MLF_CI_BACKEND" --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" \
             --runtime "$PWD/runtime/mlf_runtime.c" --build-dir "$PWD/.mlf-build/compiler-tests/backends/selected/backends/suite-build" \
             --cache-dir "$PWD/.mlf-build/cache" --timeout 21600 --jobs 2 build --target backends
       - name: Authenticate and pack the backend suite
         id: suite_pack
         run: |
-          time python3 -B tools/testing/backend_suite_cache.py pack \
+          time python3 -B tools/testing/backend_suite_cache.py pack --backend "$MLF_CI_BACKEND" \
             "$PWD/.mlf-build/compiler-tests/backends/selected/backends/suite-build/build-report.json" "$RUNNER_TEMP/backends-suite.zip"
       - name: Upload the shared backend suite
         id: suite_upload
@@ -277,10 +286,13 @@ jobs:
         with:
           operation: save
           optimization: '2'
+          backend: ${{ env.MLF_CI_BACKEND }}
           suite-digest: ${{ steps.suite_pack.outputs.suite_digest }}
       - name: Warm verified hosted backend drivers
         continue-on-error: true
         uses: ./.github/actions/prepare-backend-drivers
+        with:
+          backend: ${{ env.MLF_CI_BACKEND }}
       - name: Retain failed suite build evidence
         if: failure()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -363,13 +375,13 @@ jobs:
           set -euo pipefail
           export PATH="${ASYNC_LLVM_BIN:+$ASYNC_LLVM_BIN:}$PATH"
           compiler="$PWD/$ASYNC_TOOLS/bin/emlf"
-          MLF_ASYNC_COMPLETION_BUILD_DIR="$ASYNC_RESULTS/async-completion-gate" EMLF="$compiler" python3 -B tools/testing/run.py async-completion
+          MLF_ASYNC_COMPLETION_BUILD_DIR="$ASYNC_RESULTS/async-completion-gate" EMLF="$compiler" python3 -B tools/testing/run.py async-completion -- "--backend=$MLF_CI_BACKEND"
           # Local arm64 GHC O0 source times were 1452s for Process and 1842s for Task Processes.
-          MLF_ASYNC_SOURCE_COMPILE_TIMEOUT=1800 python3 -B tools/testing/run.py async-process -- "$compiler" "$ASYNC_RESULTS/async-process-parity"
-          MLF_ASYNC_SOURCE_COMPILE_TIMEOUT=2100 python3 -B tools/testing/run.py async-task -- "$compiler" "$ASYNC_RESULTS/async-task-parity"
-          jq -e '.complete == true and .backends == ["source-interpreter", "target-interpreter", "llvm"]' "$ASYNC_RESULTS/async-completion-gate/result.json"
+          MLF_ASYNC_SOURCE_COMPILE_TIMEOUT=1800 python3 -B tools/testing/run.py async-process -- "--backend=$MLF_CI_BACKEND" "$compiler" "$ASYNC_RESULTS/async-process-parity"
+          MLF_ASYNC_SOURCE_COMPILE_TIMEOUT=2100 python3 -B tools/testing/run.py async-task -- "--backend=$MLF_CI_BACKEND" "$compiler" "$ASYNC_RESULTS/async-task-parity"
+          jq -e --arg backend "$MLF_CI_BACKEND" '.complete == true and .backends == ["source-interpreter", "target-interpreter", $backend]' "$ASYNC_RESULTS/async-completion-gate/result.json"
           for suite in async-process-parity async-task-parity; do
-            jq -e '.complete == true and .backends == ["interpreter", "llvm"]' "$ASYNC_RESULTS/$suite/result.json"
+            jq -e --arg backend "$MLF_CI_BACKEND" '.complete == true and .backends == ["interpreter", $backend]' "$ASYNC_RESULTS/$suite/result.json"
           done
       - name: Run checked-package oracles with transferred tools
         if: env.ASYNC_O2_PILOT == 'true' && matrix.preparation == 'parity'
@@ -379,8 +391,8 @@ jobs:
           export PATH="${ASYNC_LLVM_BIN:+$ASYNC_LLVM_BIN:}$PATH"
           compiler="$PWD/$ASYNC_TOOLS/bin/emlf"
           manager="$PWD/$ASYNC_TOOLS/bin/mlfpkg"
-          python3 -B tools/testing/run.py async-package -- "$compiler" "$manager" "$ASYNC_RESULTS/async-package-parity"
-          jq -e '.complete == true and .backend == "llvm" and .cache_replay == true and .opaque_rejections == 6 and .type_rejections == 1' \
+          python3 -B tools/testing/run.py async-package -- "--backend=$MLF_CI_BACKEND" "$compiler" "$manager" "$ASYNC_RESULTS/async-package-parity"
+          jq -e --arg backend "$MLF_CI_BACKEND" '.complete == true and .backend == $backend and .cache_replay == true and .opaque_rejections == 6 and .type_rejections == 1' \
             "$ASYNC_RESULTS/async-package-parity/result.json"
       - name: Match the four suite results to the authenticated transfer
         if: env.ASYNC_O2_PILOT == 'true' && matrix.preparation == 'parity'
@@ -521,7 +533,7 @@ jobs:
         if: matrix.preparation == 'routine'
         env:
           MLF_GHC_BUILD_DIR: .mlf-build/shared-ghc
-        run: tools/release/native-ci.sh pr-smoke
+        run: tools/release/native-ci.sh pr-smoke "--backend=$MLF_CI_BACKEND"
       - name: Qualify authenticated direct async and frontend execution
         if: matrix.preparation == 'routine'
         run: |
@@ -552,10 +564,10 @@ jobs:
           toolset="$PWD/.mlf-build/shared-ghc/bin"
           export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
           python3 -B tools/testing/run.py build-strategies -- \
-            --compiler "$toolset/emlf" --manager "$toolset/mlfpkg"
+            "--backend=$MLF_CI_BACKEND" --compiler "$toolset/emlf" --manager "$toolset/mlfpkg"
       - name: Qualify hosted tuple and list interpreter and LLVM parity
         if: matrix.preparation == 'routine'
-        run: python3 -B tools/testing/run.py tuple-list-native -- "$PWD/.mlf-build/shared-ghc/bin/emlf" .mlf-build/tuple-list-runtime
+        run: python3 -B tools/testing/run.py tuple-list-native -- "--backend=$MLF_CI_BACKEND" "$PWD/.mlf-build/shared-ghc/bin/emlf" .mlf-build/tuple-list-runtime
       - name: Qualify Linux x86_64 NCG M1, M2 and direct-package oracles
         if: matrix.preparation == 'routine'
         timeout-minutes: 15
@@ -630,6 +642,7 @@ jobs:
           toolset="$PWD/.mlf-build/shared-ghc/bin"
           export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
           "$toolset/compiler-tests" parity --manager "$toolset/mlfpkg" --compiler "$toolset/emlf" \
+            "--backend=$MLF_CI_BACKEND" \
             --build-dir "$PWD/.mlf-build/compiler-tests/parity" --cache-dir "$PWD/.mlf-build/cache" \
             --compiler-receipt "$PWD/.mlf-build/shared-ghc/receipt.json"
       - name: Run native lifecycle contracts with hosted tools
@@ -639,6 +652,7 @@ jobs:
           set -euo pipefail
           toolset="$PWD/.mlf-build/shared-ghc/bin"
           MLF_PACKAGE_MANAGER="$toolset/mlfpkg" MLF_BUILD_RUNNER="$toolset/mlf-build-runner" "$toolset/mlfpkg" \
+            "--backend=$MLF_CI_BACKEND" \
             --manifest testing/tools/mlf-package.json --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
             --build-dir "$PWD/.mlf-build/compiler-tests/lifecycle" --cache-dir "$PWD/.mlf-build/cache" --locked test --target lifecycle
       - name: Run native core-solver suite with hosted tools
@@ -651,7 +665,7 @@ jobs:
           toolset="$PWD/.mlf-build/shared-ghc/bin"
           export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
           export MLF_TEST_WORK="$PWD/.mlf-build/compiler-tests/core-solver/work"
-          "$toolset/mlfpkg" --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
+          "$toolset/mlfpkg" "--backend=$MLF_CI_BACKEND" --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
             --build-dir "$PWD/.mlf-build/compiler-tests/core-solver/build" --cache-dir "$PWD/.mlf-build/cache" \
             --timeout 600 --jobs 2 build --target core-solver
           "$PWD/.mlf-build/compiler-tests/core-solver/build/bin/core-solver" \
@@ -664,6 +678,8 @@ jobs:
           ${{ !cancelled() && steps.hosted_campaign_tools.outcome == 'success' &&
           matrix.backend_shard > 0 }}
         uses: ./.github/actions/prepare-backend-drivers
+        with:
+          backend: ${{ env.MLF_CI_BACKEND }}
       - name: Receive the shared backend suite
         id: received_suite
         if: ${{ !cancelled() && matrix.backend_shard > 0 && steps.hosted_campaign_tools.outcome == 'success' }}
@@ -672,6 +688,7 @@ jobs:
           suite-id: ${{ env.SUITE_ID }}
           suite-digest: ${{ env.SUITE_DIGEST }}
           suite-attempt: ${{ env.SUITE_ATTEMPT }}
+          backend: ${{ env.MLF_CI_BACKEND }}
       - name: Exercise hosted backend matrix
         id: hosted_backends
         if: >-
@@ -682,7 +699,7 @@ jobs:
           . tools/release/native-environment.sh
           toolset="$PWD/.mlf-build/shared-ghc/bin"
           export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
-          python3 -B tools/testing/backend_shard.py '${{ matrix.backend_shard }}' "$toolset" \
+          python3 -B tools/testing/backend_shard.py --backend "$MLF_CI_BACKEND" '${{ matrix.backend_shard }}' "$toolset" \
             "$PWD/.mlf-build/compiler-tests/backends" "$PWD/.mlf-build/cache"
       - name: Check batched inlining against frozen optimizer
         if: matrix.optimizer_shard == 'shapes'
@@ -735,7 +752,7 @@ jobs:
         if: matrix.optimizer_shard == 'stdlib'
         run: |
           set -euo pipefail
-          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/shared/build.py --optimization 2 --ghc-jobs 4 --build-dir .mlf-build/stdlib-default --object-cache .mlf-build/shared-ghc
+          MLF_STDLIB_BACKEND="$MLF_CI_BACKEND" PYTHONDONTWRITEBYTECODE=1 python3 -B tools/shared/build.py --optimization 2 --ghc-jobs 4 --build-dir .mlf-build/stdlib-default --object-cache .mlf-build/shared-ghc
       - name: Check the installed standard library
         if: matrix.optimizer_shard == 'stdlib'
         run: |
@@ -809,6 +826,9 @@ jobs:
             .mlf-build/compiler-tests/parity/parity/*.interpreter.err
             .mlf-build/compiler-tests/parity/parity/*.llvm.out
             .mlf-build/compiler-tests/parity/parity/*.llvm.err
+            .mlf-build/compiler-tests/parity/parity/*.mlf-ncg.out
+            .mlf-build/compiler-tests/parity/parity/*.mlf-ncg.err
+            .mlf-build/compiler-tests/parity/parity/*.emit.err
             .mlf-build/shared-ghc/receipt.json
             .mlf-build/shared-ghc/ghc-install-cleanup.json
             .mlf-build/shared-ghc/*.log
@@ -1413,12 +1433,181 @@ jobs:
             .mlf-build/frozen-build-benchmark/**/*.stderr
             .mlf-build/frozen-build-benchmark/cold-a-ghc/ghc.stdout
             .mlf-build/frozen-build-benchmark/setup/base-producer-build.log
+  llvm-control:
+    name: LLVM control${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
+    needs: ghc-o2
+    if: *shared_scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      MLF_CI_BACKEND: llvm
+      MLF_BACKEND: llvm
+      SHARED_ID: ${{ needs.ghc-o2.outputs.shared_id }}
+      SHARED_DIGEST: ${{ needs.ghc-o2.outputs.shared_digest }}
+    outputs:
+      verified: ${{ steps.attest.outputs.verified }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/shared-ghc-receive
+        with:
+          install: 'false'
+          optimization: '2'
+          shared-id: ${{ env.SHARED_ID }}
+          shared-digest: ${{ env.SHARED_DIGEST }}
+      - name: Build LLVM control scheduler
+        run: |
+          set -euo pipefail
+          . tools/release/native-environment.sh
+          clang -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o "$PWD/.mlf-build/shared-ghc/bin/mlf-build-runner"
+      - name: Warm verified LLVM backend drivers
+        uses: ./.github/actions/prepare-backend-drivers
+        with:
+          backend: llvm
+      - name: Exercise LLVM smoke and representative backend families
+        run: |
+          set -euo pipefail
+          . tools/release/native-environment.sh
+          toolset="$PWD/.mlf-build/shared-ghc/bin"
+          export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
+          tools/release/pr-smoke-cli.sh --backend=llvm "$toolset/emlf" "$PWD/.mlf-build/llvm-control/cli"
+          tools/release/pr-smoke-packages.sh --backend=llvm "$toolset/emlf" "$toolset/mlfpkg" "$PWD/.mlf-build/llvm-control/packages"
+          python3 -B tools/testing/run.py fast-language-smoke \
+            --report .mlf-build/test-framework/llvm-control-fast-smoke.json \
+            -- --backend=llvm "$toolset/emlf" "$PWD/.mlf-build/llvm-control/examples"
+          "$toolset/mlfpkg" --backend=llvm --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" \
+            --runtime "$PWD/runtime/mlf_runtime.c" \
+            --build-dir "$PWD/.mlf-build/llvm-control/backends/selected/backends/suite-build" \
+            --cache-dir "$PWD/.mlf-build/cache" --timeout 21600 --jobs 2 build --target backends
+          cp "$PWD/.mlf-build/llvm-control/backends/selected/backends/suite-build/build-report.json" \
+            "$PWD/.mlf-build/llvm-control/backends/initial-suite-build-report.json"
+          "$toolset/compiler-tests" select --backend=llvm \
+            --family backends/io-monad-laws --family backends/boolean-lowering \
+            --manager "$toolset/mlfpkg" --compiler "$toolset/emlf" \
+            --build-dir "$PWD/.mlf-build/llvm-control/backends" \
+            --cache-dir "$PWD/.mlf-build/cache"
+      - name: Attest LLVM control identity and non-zero observations
+        id: attest
+        run: |
+          set -euo pipefail
+          jq -e '.complete == true and .backends == ["interpreter", "llvm"]' .mlf-build/llvm-control/cli/result.json
+          jq -e '.complete == true and .backends == ["interpreter", "llvm"]' .mlf-build/llvm-control/packages/result.json
+          jq -e '.complete == true and .status == "pass" and (.results | length) == 17' .mlf-build/test-framework/llvm-control-fast-smoke.json
+          jq -e '.complete == true and .backend == "llvm" and .cases == 17 and .passed == 17 and .failed == 0' .mlf-build/llvm-control/examples/receipt.json
+          jq -e '.complete == true and (.backend // "llvm") == "llvm"' .mlf-build/llvm-control/backends/verification.json
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def load_suite_report(path, require_explicit_backend=False):
+              report = json.loads(path.read_text())
+              require(report.get('complete') is True, f'incomplete suite report: {path}')
+              toolchain = report.get('toolchain', {})
+              if require_explicit_backend:
+                  require(toolchain.get('backend') == 'llvm', f'missing explicit llvm backend in {path}')
+              else:
+                  require(toolchain.get('backend', 'llvm') == 'llvm', f'unexpected backend in {path}')
+              kinds = {entry.get('kind') for entry in report.get('builds', [])}
+              require('LLVM emission' in kinds and 'LLVM object' in kinds,
+                      f'missing LLVM emission/object in {path}: {sorted(k for k in kinds if k)}')
+              require('MLF object emission' not in kinds,
+                      f'unexpected MLF object emission in {path}: {sorted(k for k in kinds if k)}')
+              pubs = [entry for entry in report.get('pending-publications', []) if entry.get('name') == 'backends']
+              require(len(pubs) == 1, f'expected unique backends publication in {path}, got {len(pubs)}')
+              return pubs[0]
+
+          def verify_publication(pub, label):
+              artifact = pub.get('artifact')
+              key = pub.get('key')
+              require(isinstance(artifact, str) and bool(artifact), f'missing {label} backends artifact')
+              require(isinstance(key, str) and bool(key), f'missing {label} backends key')
+              pub_dir = Path(artifact).resolve()
+              expected_dir = (cache_root / key).resolve()
+              require(pub_dir == expected_dir and pub_dir.parent == cache_root,
+                      f'{label} backends artifact/key mismatch or escaped cache root: {pub_dir} vs {expected_dir}')
+              files = pub.get('files')
+              require(isinstance(files, dict), f'missing {label} backends files map')
+              require('program.o' not in files, f'unexpected program.o in {label} LLVM backends publication')
+              ll_sha = files.get('program.ll')
+              require(isinstance(ll_sha, str) and len(ll_sha) == 64
+                      and all(c in '0123456789abcdef' for c in ll_sha),
+                      f'missing or invalid program.ll digest in {label} backends pending-publications')
+              ll_path = (pub_dir / 'program.ll').resolve()
+              require(ll_path.is_relative_to(cache_root), f'{label} suite program.ll escaped cache root: {ll_path}')
+              require(ll_path.is_file() and ll_path.stat().st_size > 0,
+                      f'missing or empty {label} suite program.ll: {ll_path}')
+              actual_sha = hashlib.sha256(ll_path.read_bytes()).hexdigest()
+              require(actual_sha == ll_sha, f'{label} suite program.ll digest mismatch: {actual_sha} != {ll_sha}')
+              return ll_sha
+
+          root = Path('.mlf-build/llvm-control')
+          cache_root = Path('.mlf-build/cache').resolve()
+          initial_pub = load_suite_report(root / 'backends/initial-suite-build-report.json', require_explicit_backend=True)
+          select_pub = load_suite_report(root / 'backends/selected/backends/suite-build/build-report.json')
+          initial_ll_sha = verify_publication(initial_pub, 'initial')
+          select_ll_sha = verify_publication(select_pub, 'select')
+          require(initial_ll_sha == select_ll_sha,
+                  f'suite program.ll digest mismatch between initial and select reports: {initial_ll_sha} != {select_ll_sha}')
+          suite_ll_sha = select_ll_sha
+
+          matrix = root / 'backends/selected/backends/matrix-compact-gc'
+          rows = [json.loads(line) for line in (matrix / 'rows.jsonl').read_text().splitlines() if line.strip()]
+          require(bool(rows), 'llvm-control recorded zero matrix rows')
+          seen_coords = set()
+          for row in rows:
+              require(row.get('backends') == ['interpreter', 'llvm'], f'unexpected row backends: {row}')
+              idx = row['index']
+              pair_identities = set()
+              for backend in ('interpreter', 'llvm'):
+                  obs = json.loads((matrix / f'case-{idx}-{backend}.observation.json').read_text())
+                  require(obs.get('status') == 'observed' and obs.get('backend') == backend, f'bad obs: {obs}')
+                  case_id = obs.get('case_id')
+                  coord = obs.get('coordinate')
+                  target_sha = obs.get('target_sha256')
+                  require(isinstance(case_id, str) and bool(case_id) and type(coord) is int and coord >= 0
+                          and obs.get('label') == row.get('label')
+                          and isinstance(target_sha, str) and bool(target_sha),
+                          f'obs identity mismatch: {obs}')
+                  pair_identities.add((case_id, coord, target_sha))
+              require(len(pair_identities) == 1, f'mismatched pair identity at index {idx}: {pair_identities}')
+              pair_key = next(iter(pair_identities))[:2]
+              require(pair_key not in seen_coords, f'duplicate matrix coordinate at index {idx}: {pair_key}')
+              seen_coords.add(pair_key)
+
+          ll_files = [p for p in cache_root.rglob('program.ll') if p.is_file() and p.stat().st_size > 0]
+          require(bool(ll_files), 'llvm-control produced no non-empty program.ll')
+          print(f"LLVM_CONTROL_ATTESTED rows={len(rows)} initial_key={initial_pub['key']} select_key={select_pub['key']} suite_ll_sha256={suite_ll_sha} program_ll={len(ll_files)}")
+          PY
+          echo 'verified=passed' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: llvm-control-evidence-${{ github.run_attempt }}
+          include-hidden-files: true
+          retention-days: 14
+          path: |
+            .mlf-build/test-framework/llvm-control-fast-smoke.json
+            .mlf-build/llvm-control/cli/result.json
+            .mlf-build/llvm-control/packages/result.json
+            .mlf-build/llvm-control/examples/receipt.json
+            .mlf-build/llvm-control/backends/verification.json
+            .mlf-build/llvm-control/backends/initial-suite-build-report.json
+            .mlf-build/llvm-control/backends/selected/backends/verification.json
+            .mlf-build/llvm-control/backends/selected/backends/matrix-compact-gc/rows.jsonl
+            .mlf-build/llvm-control/backends/selected/backends/matrix-compact-gc/*.observation.json
+            .mlf-build/llvm-control/backends/selected/backends/suite-build/build-report.json
   pr-gate:
     # A skipped manual job must not satisfy the required check on the same SHA.
     name: ${{ github.event_name == 'workflow_dispatch' && 'Manual CI summary' || (github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full') && 'Unrelated PR label' || 'PR gate' }}
     if: always() && github.event_name != 'workflow_dispatch' && (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full')
     # Matrix status covers job failures. The outputs identify the backend and optimizer selections that finished.
-    needs: [metadata, ghc-o2, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, native-runtime, async-language, frozen-build-benchmark]
+    needs: [metadata, ghc-o2, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, native-runtime, async-language, frozen-build-benchmark, llvm-control]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1428,7 +1617,7 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
             and all(.[]; .result == "skipped")
           ' <<< "$CHECKS"
           printf '%s\n' 'The ci:skip PR label skipped the CI test jobs.' >> "$GITHUB_STEP_SUMMARY"
@@ -1439,21 +1628,21 @@ jobs:
           ASYNC_OPT_IN: ${{ contains(github.event.pull_request.labels.*.name, 'ci:async-parity') }}
         run: |
           jq -e '
-            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
             and all(."ghc-o2", .metadata, ."native-runtime", ."windows-runtime"; .result == "success")
             and (if env.ASYNC_OPT_IN == "true" then ."async-language".result == "success" else ."async-language".result == "skipped" end)
-            and all(."backends-suite", ."frozen-build-benchmark", ."lifecycle-checks", .native, ."native-lifecycle", ."native-parity", .optimizer, ."parity-checks", ."routine-checks"; .result == "skipped")
+            and all(."backends-suite", ."frozen-build-benchmark", ."lifecycle-checks", ."llvm-control", .native, ."native-lifecycle", ."native-parity", .optimizer, ."parity-checks", ."routine-checks"; .result == "skipped")
           ' <<< "$CHECKS"
-          printf '%s\n' 'Fast PR gate passed (GHC build + language smoke, C runtime/ASan, Windows runtime, fast metadata/policy). Full 19-job suite runs in Merge Queue or when labeled ci:full.' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' 'Fast PR gate passed (GHC build + language smoke, C runtime/ASan, Windows runtime, fast metadata/policy). Full 20-job suite runs in Merge Queue or when labeled ci:full.' >> "$GITHUB_STEP_SUMMARY"
       - name: Require every merge check to succeed
         if: github.event_name != 'pull_request' || (!contains(github.event.pull_request.labels.*.name, 'ci:skip') && contains(github.event.pull_request.labels.*.name, 'ci:full'))
         env:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
             and all(.[]; .result == "success")
-            and all(."routine-checks", ."parity-checks", ."lifecycle-checks"; .outputs == {"verified":"passed"})
+            and all(."routine-checks", ."parity-checks", ."lifecycle-checks", ."llvm-control"; .outputs == {"verified":"passed"})
             and (.native.outputs == {"shard_1":"1", "shard_4":"4"})
             and (."native-parity".outputs == {"shard_2":"2"})
             and (."native-lifecycle".outputs == {"shard_3":"3"})

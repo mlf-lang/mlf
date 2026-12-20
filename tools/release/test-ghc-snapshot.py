@@ -32,6 +32,8 @@ class SnapshotTests(unittest.TestCase):
                                   GITHUB_RUN_ATTEMPT='1', GITHUB_SHA='code', GITHUB_REPOSITORY='mlf-lang/mlf',
                                   RUNNER_OS='Linux', RUNNER_ARCH='X64', ImageVersion='pinned',
                                   GITHUB_OUTPUT=str(self.root / 'outputs')))
+        os.environ.pop('MLF_CI_BACKEND', None)
+        os.environ.pop('MLF_BACKEND', None)
         self.start(mock.patch.object(snapshot, 'SHARED', self.root / 'shared'))
         self.start(mock.patch.object(snapshot, 'CLEANUP', self.root / 'cleanup.json'))
         self.start(mock.patch.object(snapshot, 'restore_receipt',

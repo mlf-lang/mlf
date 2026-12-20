@@ -467,6 +467,15 @@ class BackendTests(unittest.TestCase):
             with self.subTest(bad_codegen=field), self.assertRaises(ValueError):
                 matrix.validate(bench, bad_cg, CONFIG)
 
+        # P2 from #432 r3: deleting head_producer.output_backend from a modern report
+        # must raise ValueError cleanly (never UnboundLocalError).
+        missing_hosted_backend = deepcopy(linux_llvm)
+        del missing_hosted_backend['head_producer']['output_backend']
+        with self.assertRaisesRegex(ValueError, 'lacks seed/output provenance'):
+            matrix.validate(bench, missing_hosted_backend, CONFIG)
+        with self.assertRaisesRegex(ValueError, 'lacks seed/output provenance'):
+            dispatch.payload(missing_hosted_backend, missing_hosted_backend['head_sha'], '42')
+
         darwin_missing_os = fixture(self.root / 'd-mac-no-os', audit.LLVM, audit.LLVM,
                                     os_name='darwin', machine='arm64')
         del darwin_missing_os['host']['os']

@@ -234,6 +234,8 @@ class DirectEvidenceTests(unittest.TestCase):
                 elf64_object(shstr_bytes=b'x.text\x00.symtab\x00.shstrtab\x00'),
                 elf64_object(shstr_bytes=b'\x00.text\x00.symtab\x00.shstrtabx'),
                 elf64_object(text_offset=128, text_size=4),
+                elf64_object(text_offset=72, text_size=4),
+                elf64_object(text_offset=64, text_size=36),
                 elf64_object(text_type=0),
                 elf64_object(sym_type=0),
                 elf64_object(sym_entsize=16),

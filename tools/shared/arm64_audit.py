@@ -182,6 +182,7 @@ def object_file(path, *, target='darwin-arm64'):
                 raise ValueError(f'invalid {target} ELF64 section headers: {path}')
             has_payload = False
             has_symtab = False
+            ranges = []
             for idx, sec in enumerate(sections[1:], start=1):
                 sh_type, sh_offset, sh_size, sh_link, sh_info, sh_entsize = (
                     sec[1], sec[4], sec[5], sec[6], sec[7], sec[9]
@@ -190,6 +191,7 @@ def object_file(path, *, target='darwin-arm64'):
                     if (sh_offset < 64 or sh_offset + sh_size > size
                             or not (sh_offset + sh_size <= e_shoff or sh_offset >= sh_end)):
                         raise ValueError(f'invalid or overlapping {target} ELF64 section: {path}')
+                    ranges.append((sh_offset, sh_offset + sh_size))
                 if sh_type in (1, 8):
                     has_payload = True
                 elif sh_type == 2:
@@ -199,6 +201,10 @@ def object_file(path, *, target='darwin-arm64'):
                             or sections[sh_link][1] != 3 or sections[sh_link][5] <= 0):
                         raise ValueError(f'invalid {target} ELF64 symbol table: {path}')
                     has_symtab = True
+            ranges.sort()
+            for (_, prev_end), (next_start, _) in zip(ranges, ranges[1:]):
+                if next_start < prev_end:
+                    raise ValueError(f'overlapping {target} ELF64 sections: {path}')
             shstr = sections[e_shstrndx]
             if shstr[1] != 3 or shstr[5] <= 0:
                 raise ValueError(f'invalid {target} ELF64 section headers: {path}')

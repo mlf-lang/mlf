@@ -17,6 +17,13 @@ on:
         description: Optional base git ref/SHA when mode is compare
         type: string
         default: ''
+      backend:
+        description: Codegen backend (main push stays llvm; mlf-ncg collects artifact only and skips legacy mlf-perf dispatch)
+        type: choice
+        default: llvm
+        options:
+          - llvm
+          - mlf-ncg
 permissions:
   contents: read
   actions: read
@@ -52,6 +59,7 @@ jobs:
         env:
           BENCH_MODE: ${{ inputs.mode || 'trend' }}
           BASE_REF: ${{ inputs.base_ref || '' }}
+          BENCH_BACKEND: ${{ inputs.backend || 'llvm' }}
         run: |
           args=(
             run
@@ -62,6 +70,12 @@ jobs:
             --output .mlf-build/frozen-build-benchmark
             --step-summary "$GITHUB_STEP_SUMMARY"
           )
+          if [ "$BENCH_BACKEND" = mlf-ncg ]; then
+            args+=(--seed-backend mlf-ncg --output-backend mlf-ncg)
+          elif [ "$BENCH_BACKEND" != llvm ]; then
+            printf 'Unsupported backend: %s\n' "$BENCH_BACKEND" >&2
+            exit 2
+          fi
           if [ "$BENCH_MODE" = compare ]; then
             args+=(--repeats 2)
           fi
@@ -72,7 +86,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
-          name: frozen-build-trend-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.backend == 'mlf-ncg' && 'frozen-build-trend-ncg' || 'frozen-build-trend' }}-${{ github.run_id }}-${{ github.run_attempt }}
           include-hidden-files: true
           retention-days: 90
           path: |
@@ -94,7 +108,7 @@ jobs:
             .mlf-build/frozen-build-benchmark/**/cold-*/products/**/*.json
             .mlf-build/frozen-build-benchmark/**/cold-*/**/*.queries
       - name: Trigger mlf-perf benchmark dispatch
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (inputs.backend || 'llvm') == 'llvm'
         env:
           PERF_REPO_DISPATCH_TOKEN: ${{ secrets.PERF_REPO_DISPATCH_TOKEN }}
         run: |
