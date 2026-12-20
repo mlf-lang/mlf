@@ -4,17 +4,34 @@ import argparse
 import json
 import os
 from pathlib import Path
+import platform
 import shlex
+import shutil
 import subprocess
 import tempfile
 
 
+def host_target_args():
+    if platform.system() == 'Linux':
+        arch = platform.machine().lower()
+        triple = 'x86_64-unknown-linux-gnu' if arch in ('x86_64', 'amd64') else 'aarch64-unknown-linux-gnu'
+        return ['--target', triple]
+    return []
+
+
 def exercise(emlf, runtime, work):
     source = Path(__file__).resolve().with_name('Main.hs')
+    is_linux = platform.system() == 'Linux'
+    target_args = host_target_args()
+    sym_prefix = b'' if is_linux else b'_'
+    clang = shutil.which('clang') or '/usr/bin/clang'
+    cflags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'gmp'], text=True))
+    libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True))
+    extra_libs = ['-lm'] if is_linux else []
     obj = work / 'loops.o'
     program = work / 'loops'
     def compile_object(target, profile):
-        command = [emlf, '--no-prelude', '--emit-object', '--object', target, source]
+        command = [emlf, '--no-prelude', '--emit-object', *target_args, '--object', target, source]
         env = dict(os.environ, PATH=str(work / 'no-tools'), MLF_NCG_PROFILE=profile)
         output = subprocess.run(command, cwd=work, capture_output=True, env=env)
         if output.returncode:
@@ -39,8 +56,7 @@ def exercise(emlf, runtime, work):
             or not 0 < stats['functions'] <= stats['blocks']
             or any(type(n) is not int or n < 0 for row in phases for n in row.values())):
         raise ValueError(phases)
-    libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True))
-    subprocess.run(['/usr/bin/clang', obj, runtime, *libs, '-o', program], cwd=work, check=True)
+    subprocess.run([clang, *cflags, obj, runtime, *libs, *extra_libs, '-o', program], cwd=work, check=True)
     for n in (0, 1, 120000):
         process = subprocess.run([program, str(n)], cwd=work, capture_output=True, timeout=60,
                                  env=dict(os.environ, MLF_NURSERY_MB='1', MLF_GC_VERIFY='2'))
@@ -50,10 +66,10 @@ def exercise(emlf, runtime, work):
     ordered = source.with_name('Ordered.hs')
     other = work / 'ordered.o'
     driver = [emlf, '--no-prelude']
-    subprocess.run([*driver, '--emit-object', '--object', other, ordered], cwd=work, check=True,
+    subprocess.run([*driver, '--emit-object', *target_args, '--object', other, ordered], cwd=work, check=True,
                    env=dict(os.environ, PATH=str(work / 'no-tools')))
     executable = work / 'ordered'
-    subprocess.run(['/usr/bin/clang', other, runtime, *libs, '-o', executable], check=True, cwd=work)
+    subprocess.run([clang, *cflags, other, runtime, *libs, *extra_libs, '-o', executable], check=True, cwd=work)
     cases = [(0, b'42\n', b''), (1, b'', b'Runtime: late-demand\n'),
              (2, b'', b'Runtime: first-demand\n'), (3, b'7\n', b''), (17, b'21\n', b''),
              (100, b'100\n', b''), (101, b'', b'Runtime: right-test\n'),
@@ -76,11 +92,11 @@ def exercise(emlf, runtime, work):
     state = source.with_name('State.hs')
     obj = work / 'state.o'
     program = work / 'state'
-    subprocess.run([*driver, '--emit-object', '--object', obj, state], cwd=work, check=True,
+    subprocess.run([*driver, '--emit-object', *target_args, '--object', obj, state], cwd=work, check=True,
                    env=dict(os.environ, PATH=str(work / 'no-tools')))
     if b'mlf.st.worker.' not in obj.read_bytes():
         raise ValueError('missing ST worker for nested bind')
-    subprocess.run(['/usr/bin/clang', obj, runtime, *libs, '-o', program], check=True, cwd=work)
+    subprocess.run([clang, *cflags, obj, runtime, *libs, *extra_libs, '-o', program], check=True, cwd=work)
     for n in (-2, -1, 0, 2, 511, 512, 513, 30000):
         expected = f'{n+44}\n'.encode() if n >= 0 else b''
         error = b'Runtime: array index out of bounds\n' if n < 0 else b''
@@ -96,12 +112,12 @@ def exercise(emlf, runtime, work):
     repeat = source.with_name('Repeat.hs')
     obj = work / 'repeat.o'
     program = work / 'repeat'
-    subprocess.run([*driver, '--emit-object', '--object', obj, repeat], cwd=work, check=True,
+    subprocess.run([*driver, '--emit-object', *target_args, '--object', obj, repeat], cwd=work, check=True,
                    env=dict(os.environ, PATH=str(work / 'no-tools')))
-    for symbol in (b'_mlf_native_io\0', b'_mlf_native_io_value\0'):
+    for symbol in (sym_prefix + b'mlf_native_io\0', sym_prefix + b'mlf_native_io_value\0'):
         if symbol not in obj.read_bytes():
             raise ValueError(('missing direct IO path', symbol))
-    subprocess.run(['/usr/bin/clang', obj, runtime, *libs, '-o', program], check=True, cwd=work)
+    subprocess.run([clang, *cflags, obj, runtime, *libs, *extra_libs, '-o', program], check=True, cwd=work)
     for n in (0, 3, 117):
         expected = f'{30 + 4 * n}\n99\n43\n'.encode()
         ref = subprocess.run([*driver, '--run', repeat, '--', str(n)], cwd=work,
@@ -116,11 +132,11 @@ def exercise(emlf, runtime, work):
     workers = source.with_name('Workers.hs')
     obj = work / 'workers.o'
     program = work / 'workers'
-    subprocess.run([*driver, '--emit-object', '--object', obj, workers], cwd=work, check=True,
+    subprocess.run([*driver, '--emit-object', *target_args, '--object', obj, workers], cwd=work, check=True,
                    env=dict(os.environ, PATH=str(work / 'no-tools')))
     if b'mlf.io.worker.' not in obj.read_bytes():
         raise ValueError('missing direct IO worker for recursive action')
-    subprocess.run(['/usr/bin/clang', obj, runtime, *libs, '-o', program], check=True, cwd=work)
+    subprocess.run([clang, *cflags, obj, runtime, *libs, *extra_libs, '-o', program], check=True, cwd=work)
     for n in (0, 3, 120000):
         values = [8 + 2*n, 5 + 3*n, 7 + 3*n, 7 + 4*n, 7 + 5*n]
         expected = ''.join(f'{x}\n' for x in values).encode()
