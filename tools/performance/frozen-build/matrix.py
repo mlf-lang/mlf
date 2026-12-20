@@ -278,8 +278,15 @@ def validate_codegen(bench, key, lane, host, hosted, native, run, config):
     output = audit.backend_name(hosted.get('output_backend'), ncg)
     source = audit.backend_name(native.get('seed_backend'), seed)
     target = audit.host_target(host.get('os'), host.get('machine'))
-    if ('output_backend' in hosted and
-            ('seed_backend' not in native or 'output_backend' not in native or 'output_backend' not in run)):
+    has_backend_fields = any(
+        'output_backend' in item or 'seed_backend' in item
+        for item in (hosted, native, run)
+    )
+    if has_backend_fields and (
+            'output_backend' not in hosted
+            or 'seed_backend' not in native
+            or 'output_backend' not in native
+            or 'output_backend' not in run):
         raise ValueError(f'{key} lacks seed/output provenance')
     if any(item.get('ncg') != ncg or audit.backend_name(item.get('output_backend'), ncg) != output
            for item in (native, run)):

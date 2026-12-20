@@ -24,6 +24,11 @@ def checksum(data):
 @unittest.skipUnless(os.name == 'posix', 'the hosted suite runs on POSIX')
 class BackendSuiteCacheTests(unittest.TestCase):
     def setUp(self):
+        env_patch = mock.patch.dict(os.environ, {}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop('MLF_CI_BACKEND', None)
+        os.environ.pop('MLF_BACKEND', None)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.cache = self.root / '.mlf-build/cache'
         self.archive = self.root / 'suite.zip'

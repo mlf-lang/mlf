@@ -39,7 +39,7 @@ check() {
   release_pass
 }
 fast_jobs=(metadata ghc-o2 native-runtime windows-runtime)
-heavy_jobs=(async-language backends-suite routine-checks parity-checks lifecycle-checks native native-parity native-lifecycle optimizer frozen-build-benchmark)
+heavy_jobs=(async-language backends-suite routine-checks parity-checks lifecycle-checks llvm-control native native-parity native-lifecycle optimizer frozen-build-benchmark)
 required=("${fast_jobs[@]}" "${heavy_jobs[@]}")
 base=$(printf '%s\n' "${required[@]}" | jq -Rn '[inputs | {key:.,value:{result:"success"}}] | from_entries')
 base=$(jq '
@@ -47,9 +47,9 @@ base=$(jq '
   | .["native-parity"].outputs={shard_2:"2"}
   | .["native-lifecycle"].outputs={shard_3:"3"}
   | .optimizer.outputs={optimizer_stdlib:"stdlib",optimizer_patricia:"patricia",optimizer_graphs:"graphs",optimizer_shapes:"shapes"}
-  | (.["routine-checks","parity-checks","lifecycle-checks"].outputs)={verified:"passed"}' <<< "$base")
+  | (.["routine-checks","parity-checks","lifecycle-checks","llvm-control"].outputs)={verified:"passed"}' <<< "$base")
 fast_base=$(jq '
-  .["async-language","backends-suite","routine-checks","parity-checks","lifecycle-checks","native","native-parity","native-lifecycle","optimizer","frozen-build-benchmark"] = {result:"skipped"}' <<< "$base")
+  .["async-language","backends-suite","routine-checks","parity-checks","lifecycle-checks","llvm-control","native","native-parity","native-lifecycle","optimizer","frozen-build-benchmark"] = {result:"skipped"}' <<< "$base")
 fast_async_base=$(jq '.["async-language"] = {result:"success"}' <<< "$fast_base")
 skipped=$(jq 'map_values({result:"skipped"})' <<< "$base")
 check normal/complete pass "$full_filter" "$base"
@@ -99,8 +99,7 @@ for shard in stdlib patricia graphs shapes; do
   check "normal/optimizer-$shard/missing" fail "$full_filter" "$(jq --arg k "$key" 'del(.optimizer.outputs[$k])' <<< "$base")"
   check "normal/optimizer-$shard/substituted" fail "$full_filter" "$(jq --arg k "$key" '.optimizer.outputs[$k]="other"' <<< "$base")"
 done
-for role in routine parity lifecycle; do
-  owner="$role-checks"
+for owner in routine-checks parity-checks lifecycle-checks llvm-control; do
   check "normal/$owner/missing-receipt" fail "$full_filter" "$(jq --arg owner "$owner" 'del(.[$owner].outputs.verified)' <<< "$base")"
   check "normal/$owner/wrong-receipt" fail "$full_filter" "$(jq --arg owner "$owner" '.[$owner].outputs.verified="failed"' <<< "$base")"
 done

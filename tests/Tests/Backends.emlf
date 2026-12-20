@@ -272,12 +272,13 @@ native context stem sourceHash arguments entry input = do
   if eqString (nativeBackend context) "mlf-ncg"
    then do
     let mode = (case entry of { IOEntry -> "--xmlf-to-object-io"; ProgramEntry -> "--xmlf-to-object" })
-    emitted <- TC.emittedObjectWithIdentity service (compilationProducer selected) mode ((:) "--target" ((:) (targetTriple context) [])) (stem ++ ".xmlf") (candidateBudget context)
+    let targetFile = stem ++ ".xmlf"
+    emitted <- TC.emittedObjectWithIdentity service (compilationProducer selected) mode ((:) "--target" ((:) (targetTriple context) [])) targetFile (candidateBudget context)
     case emitted of
       Left ((,,) code _ error) -> do
         writeFile (stem ++ ".emit.err") error
         if code == 1
-         then ioReturn (Observation (Left (RuntimeError (normalize (stripFinalNewline error)))) [] (decodeInput input (encodedInput input)))
+         then ioReturn (Observation (Left (RuntimeError (normalizeTarget targetFile (stripFinalNewline error)))) [] (decodeInput input (encodedInput input)))
          else failCase ("mlf-ncg emitter failed (" ++ showInt code ++ "): " ++ error)
       Right artifact -> do
         let object = artifact ++ "/program.o"
@@ -409,6 +410,10 @@ normalize message = let text = if O.starts "LLVM " message then O.drop 5 message
       if H.contains "cyclic evaluation" text then "cyclic evaluation of a recursive binding" else
         if eqString text "IO error: file write failed" then text else
           if H.contains "write failed" text || H.contains "output failed" text then "IO error: write failed" else text
+normalizeTarget targetFile message =
+  let text = normalize message in
+  let prefix = targetFile ++ ":" in
+  if O.starts prefix text then "<target>:" ++ O.drop (stringLength prefix) text else text
 parseTrace input text = traceLoop input [] (O.nonempty (H.lines text))
 traceLoop :: Input -> [] Event -> [] String -> IO ((,) ([] Event) String)
 traceLoop input accumulated lines = case lines of

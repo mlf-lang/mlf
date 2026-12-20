@@ -10,6 +10,10 @@ inputs:
   suite-digest:
     required: true
     description: SHA-256 of the suite producer's archive
+  backend:
+    required: false
+    default: 'llvm'
+    description: Native backend (llvm or mlf-ncg)
 runs:
   using: composite
   steps:
@@ -29,7 +33,8 @@ runs:
       env:
         SUITE_DIGEST: ${{ inputs.suite-digest }}
         SUITE_ATTEMPT: ${{ inputs.suite-attempt }}
+        BACKEND: ${{ inputs.backend }}
       run: |
         . tools/release/native-environment.sh
         time python3 -B tools/testing/backend_suite_cache.py restore \
-          "$RUNNER_TEMP/backend-suite/backends-suite.zip" "$SUITE_DIGEST" "$PWD/.mlf-build/cache" --producer-attempt "$SUITE_ATTEMPT"
+          "$RUNNER_TEMP/backend-suite/backends-suite.zip" "$SUITE_DIGEST" "$PWD/.mlf-build/cache" --producer-attempt "$SUITE_ATTEMPT" --backend "$BACKEND"

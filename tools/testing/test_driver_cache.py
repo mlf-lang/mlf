@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import driver_cache as cache
 
@@ -22,6 +23,11 @@ def write(path, value):
 
 class DriverCacheTests(unittest.TestCase):
     def setUp(self):
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop('MLF_CI_BACKEND', None)
+        os.environ.pop('MLF_BACKEND', None)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.source = self.root / 'build-cache'
         self.snapshot = self.root / 'snapshot'
@@ -464,6 +470,11 @@ class DriverCacheTests(unittest.TestCase):
 
 class DriverCacheKeyTests(unittest.TestCase):
     def setUp(self):
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop('MLF_CI_BACKEND', None)
+        os.environ.pop('MLF_BACKEND', None)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.repo = self.root / 'repo'
         self.toolset = self.root / 'toolset'

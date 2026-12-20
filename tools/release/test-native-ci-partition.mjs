@@ -248,27 +248,29 @@ function verifyPartition(value) {
       requireFailurePropagation(independent.run,options,calls);
     }
     // Execute the registered fixture invocations and their receipt checks on both routes.
-    for (const [jobEntry,dir,out,binPath] of [
-      [entry,'.mlf-build/async-o2-pilot','.mlf-build/async-o2-pilot/oracles','/usr/lib/llvm-19/bin:/nonexistent'],
-      [control,'.mlf-build/async-ghc','.mlf-build','/nonexistent']]) {
-      const compiler=path.join(process.cwd(),dir,'bin/emlf'), manager=path.join(process.cwd(),dir,'bin/mlfpkg');
-      const [language,packages]=oracleScripts.map(script=>commandStep(jobEntry,script));
-      for (const [step,expected] of [[language,[
-        ['tests/fixtures/async-completion/check.sh','--language-only'],
-        ['tools/release/test-async-process.sh',compiler,out+'/async-process-parity'],
-        ['tools/release/test-async-task.sh',compiler,out+'/async-task-parity']]],
-        [packages,[['tools/release/test-async-package.sh',compiler,manager,out+'/async-package-parity']]]]) {
-        const options={env:step.env,commands:['bash','jq'],
-          variables:['EMLF','MLF_ASYNC_COMPLETION_BUILD_DIR','MLF_ASYNC_SOURCE_COMPILE_TIMEOUT','PATH']};
-        const calls=argvCalls(step,{},options), fixtures=calls.filter(c=>c.argv[0]==='bash');
-        assert.deepEqual(fixtures.map(c=>c.argv.slice(1)),expected);
-        assert.ok(fixtures.every(c=>c.PATH===binPath));
-        if (step===language) {
-          assert.equal(fixtures[0].EMLF,compiler);
-          assert.equal(fixtures[0].MLF_ASYNC_COMPLETION_BUILD_DIR,out+'/async-completion-gate');
-          assert.deepEqual(fixtures.slice(1).map(c=>c.MLF_ASYNC_SOURCE_COMPILE_TIMEOUT),['1800','2100']);
+    for (const backend of ['mlf-ncg', 'llvm']) {
+      for (const [jobEntry,dir,out,binPath] of [
+        [entry,'.mlf-build/async-o2-pilot','.mlf-build/async-o2-pilot/oracles','/usr/lib/llvm-19/bin:/nonexistent'],
+        [control,'.mlf-build/async-ghc','.mlf-build','/nonexistent']]) {
+        const compiler=path.join(process.cwd(),dir,'bin/emlf'), manager=path.join(process.cwd(),dir,'bin/mlfpkg');
+        const [language,packages]=oracleScripts.map(script=>commandStep(jobEntry,script));
+        for (const [step,expected] of [[language,[
+          ['tests/fixtures/async-completion/check.sh','--language-only','--backend='+backend],
+          ['tools/release/test-async-process.sh','--backend='+backend,compiler,out+'/async-process-parity'],
+          ['tools/release/test-async-task.sh','--backend='+backend,compiler,out+'/async-task-parity']]],
+          [packages,[['tools/release/test-async-package.sh','--backend='+backend,compiler,manager,out+'/async-package-parity']]]]) {
+          const options={env:{...step.env,MLF_CI_BACKEND:backend},commands:['bash','jq'],
+            variables:['EMLF','MLF_ASYNC_COMPLETION_BUILD_DIR','MLF_ASYNC_SOURCE_COMPILE_TIMEOUT','PATH']};
+          const calls=argvCalls(step,{},options), fixtures=calls.filter(c=>c.argv[0]==='bash');
+          assert.deepEqual(fixtures.map(c=>c.argv.slice(1)),expected);
+          assert.ok(fixtures.every(c=>c.PATH===binPath));
+          if (step===language) {
+            assert.equal(fixtures[0].EMLF,compiler);
+            assert.equal(fixtures[0].MLF_ASYNC_COMPLETION_BUILD_DIR,out+'/async-completion-gate');
+            assert.deepEqual(fixtures.slice(1).map(c=>c.MLF_ASYNC_SOURCE_COMPILE_TIMEOUT),['1800','2100']);
+          }
+          requireFailurePropagation(step.run,options,calls);
         }
-        requireFailurePropagation(step.run,options,calls);
       }
     }
     inFixture(root=>{
@@ -513,7 +515,7 @@ function verifyPartition(value) {
   assert.equal(new Set(legs.map(matrix=>render(upload.with.name,{matrix}))).size,legs.length);
   for (const pattern of ['compiler-tests/**/*.json*','compiler-tests/**/*.stderr','shared-ghc/receipt.json',
     'source-smoke/*.log*','shared-host-contracts/receipt.json','direct-host-tests/build-receipts-report.*.events.jsonl','ghc-install-cleanup.json','tuple-list-runtime/','figure12-direct/*.stderr',
-    ...['interpreter.out','interpreter.err','llvm.out','llvm.err'].map(extension=>'compiler-tests/parity/parity/*.'+extension)]) {
+    ...['interpreter.out','interpreter.err','llvm.out','llvm.err','mlf-ncg.out','mlf-ncg.err','emit.err'].map(extension=>'compiler-tests/parity/parity/*.'+extension)]) {
     assert.ok(paths(upload).includes('.mlf-build/'+pattern),'Retain failure diagnostics: '+pattern);
   }
   assert.ok(entry.steps.indexOf(receipt)<entry.steps.indexOf(upload),
@@ -660,34 +662,37 @@ function verifyCampaignCalls(value) {
     fs.mkdirSync(path.join(root,'tools/release'),{recursive:true});
     fs.writeFileSync(path.join(root,'tools/release/native-environment.sh'),'# Environment setup is covered by its own controls.\n');
     const toolset=root+'/.mlf-build/shared-ghc/bin';
-    {
+    for (const ciBackend of ['mlf-ncg', 'llvm']) {
       const step=campaignStep(value,'parity');
-      const options={cwd:root,variables};
+      const options={cwd:root,env:{MLF_CI_BACKEND:ciBackend},variables};
       const calls=argvCalls(step,{},options);
       const argv=['compiler-tests','parity','--manager',toolset+'/mlfpkg','--compiler',toolset+'/emlf',
+        '--backend='+ciBackend,
         '--build-dir',root+'/.mlf-build/compiler-tests/parity','--cache-dir',root+'/.mlf-build/cache'];
       argv.push('--compiler-receipt',root+'/.mlf-build/shared-ghc/receipt.json');
       assert.deepEqual(calls,[{argv,MLF_BUILD_RUNNER:toolset+'/mlf-build-runner',MLF_PACKAGE_MANAGER:''}]);
       requireFailurePropagation(step.run,options,calls);
     }
     const backend=command(value,'tools/testing/backend_shard.py');
-    for (const matrix of allLegs(value).filter(leg=>leg.backend_shard)) {
-      const options={cwd:root,variables};
+    for (const ciBackend of ['mlf-ncg', 'llvm']) for (const matrix of allLegs(value).filter(leg=>leg.backend_shard)) {
+      const options={cwd:root,env:{MLF_CI_BACKEND:ciBackend},variables};
       const script=render(backend.run,{matrix});
       const calls=argvCalls(backend,{matrix},options);
-      assert.deepEqual(calls,[{argv:['python3','-B','tools/testing/backend_shard.py',String(matrix.backend_shard),toolset,
+      assert.deepEqual(calls,[{argv:['python3','-B','tools/testing/backend_shard.py','--backend',ciBackend,String(matrix.backend_shard),toolset,
         root+'/.mlf-build/compiler-tests/backends',root+'/.mlf-build/cache'],MLF_BUILD_RUNNER:toolset+'/mlf-build-runner',MLF_PACKAGE_MANAGER:''}]);
       requireFailurePropagation(script,options,calls);
     }
-    const step=command(value,'--locked test --target lifecycle');
-    const options={cwd:root,variables};
-    const calls=argvCalls(step,{},options);
-    assert.equal(calls.length,1);
-    assert.deepEqual(calls,[{argv:['mlfpkg','--manifest','testing/tools/mlf-package.json','--compiler',toolset+'/emlf',
-      '--runtime',root+'/runtime/mlf_runtime.c','--build-dir',root+'/.mlf-build/compiler-tests/lifecycle',
-      '--cache-dir',root+'/.mlf-build/cache','--locked','test','--target','lifecycle'],
-      MLF_BUILD_RUNNER:toolset+'/mlf-build-runner',MLF_PACKAGE_MANAGER:toolset+'/mlfpkg'}]);
-    requireFailurePropagation(step.run,options,calls);
+    for (const ciBackend of ['mlf-ncg', 'llvm']) {
+      const step=command(value,'--locked test --target lifecycle');
+      const options={cwd:root,env:{MLF_CI_BACKEND:ciBackend},variables};
+      const calls=argvCalls(step,{},options);
+      assert.equal(calls.length,1);
+      assert.deepEqual(calls,[{argv:['mlfpkg','--backend='+ciBackend,'--manifest','testing/tools/mlf-package.json','--compiler',toolset+'/emlf',
+        '--runtime',root+'/runtime/mlf_runtime.c','--build-dir',root+'/.mlf-build/compiler-tests/lifecycle',
+        '--cache-dir',root+'/.mlf-build/cache','--locked','test','--target','lifecycle'],
+        MLF_BUILD_RUNNER:toolset+'/mlf-build-runner',MLF_PACKAGE_MANAGER:toolset+'/mlfpkg'}]);
+      requireFailurePropagation(step.run,options,calls);
+    }
   });
 }
 const qualificationAction = () => parseWorkflow(fs.readFileSync('.github/actions/posix-qualification/action.yml','utf8'));
@@ -728,7 +733,7 @@ function verifyAggregate(value) {
   const gate=job(value,'pr-gate');
   const fastNames=new Set(['metadata','ghc-o2','windows-runtime','native-runtime']);
   const fastAsyncNames=new Set([...fastNames,'async-language']);
-  const names=['metadata','ghc-o2','backends-suite',...smokeJobs,'windows-runtime','native-runtime','async-language','frozen-build-benchmark'];
+  const names=['metadata','ghc-o2','backends-suite','llvm-control',...smokeJobs,'windows-runtime','native-runtime','async-language','frozen-build-benchmark'];
   assert.deepEqual(new Set(list(gate.needs)),new Set(names));
   const modes=[
     ['fast',{event_name:'pull_request',event:{pull_request:{labels:[]}}}],
@@ -755,6 +760,7 @@ function verifyAggregate(value) {
     if (mode==='full') {
       for (const [name,numbers] of Object.entries(shardJobs)) good[name].outputs=Object.fromEntries(numbers.map(n=>['shard_'+n,String(n)]));
       for (const role of preparationRoles) good[role+'-checks'].outputs={verified:'passed'};
+      good['llvm-control'].outputs={verified:'passed'};
       good.optimizer.outputs={optimizer_stdlib:'stdlib',optimizer_patricia:'patricia',optimizer_graphs:'graphs',optimizer_shapes:'shapes'};
     }
     assert.equal(execute(good),0);
@@ -830,8 +836,10 @@ function verifySharing(value) {
   for (const outcome of ['success','failure','skipped']) for (const key of ['driver-key','']) {
     assert.equal(selected(driverSave,{steps:{[driverExport.id]:{outcome},[driverKey.id]:{outputs:{key}}}}),outcome==='success' && !!key);
   }
-  assert.deepEqual(mainRestore.with,{operation:'restore',optimization:'2'});
-  assert.deepEqual(resolve(mainSave.with,{steps:suiteSteps}),{operation:'save',optimization:'2','suite-digest':'suite-hash'});
+  assert.deepEqual(mainRestore.with,{operation:'restore',optimization:'2',backend:'${{ env.MLF_CI_BACKEND }}'});
+  assert.deepEqual(resolve(mainSave.with,{steps:suiteSteps,env:{MLF_CI_BACKEND:'mlf-ncg'}}),{operation:'save',optimization:'2',backend:'mlf-ncg','suite-digest':'suite-hash'});
+  assert.equal(mainSave.with.backend,'${{ env.MLF_CI_BACKEND }}');
+  assert.deepEqual(suiteDrivers.with,{backend:'${{ env.MLF_CI_BACKEND }}'});
   assert.ok(!mainRestore.if);
   assert.ok(!scheduler.if && !scheduler['continue-on-error'] && !buildStep.if && !buildStep['continue-on-error']);
   const cacheDownload=actionStep(mainAction,'actions/cache/restore'),cacheSave=actionStep(mainAction,'actions/cache/save');
@@ -846,16 +854,18 @@ function verifySharing(value) {
   assert.equal(cacheSave.uses,'actions/cache/save@'+cachePin);
   assert.equal(authority.uses,suiteUpload.uses);
   const cacheCtx={runner:{temp:'/workflow-test'},github:{token:'read-token',run_attempt:2},
-    inputs:{operation:'restore',optimization:'2','suite-digest':'suite-hash'},
-    steps:{keys:{outputs:{key:'exact',source:'matching-',family:'family-'}},restore:{outcome:'success',outputs:{'cache-matched-key':'matched'}}}};
+    inputs:{operation:'restore',optimization:'2',backend:'mlf-ncg','suite-digest':'suite-hash'},
+    steps:{keys:{outputs:{key:'exact',source:'matching-',family:'family-',variant:'suite-mlf-ncg-linux-x86_64'}},restore:{outcome:'success',outputs:{'cache-matched-key':'matched'}}}};
   assert.deepEqual(resolve(cacheDownload.with,cacheCtx),{path:'/workflow-test/suite.zip',key:'exact','restore-keys':'matching-\nfamily-\n'});
   assert.deepEqual(resolve(cacheSave.with,cacheCtx),{path:'/workflow-test/suite.zip',key:'exact'});
-  assert.equal(interpolate(authority.with.name,cacheCtx),'ghc-authority-suite-2');
+  assert.equal(interpolate(authority.with.name,cacheCtx),'ghc-authority-suite-mlf-ncg-linux-x86_64-2');
+  assert.equal(interpolate(authority.with.name,{...cacheCtx,steps:{...cacheCtx.steps,keys:{outputs:{...cacheCtx.steps.keys.outputs,variant:'suite'}}}}),'ghc-authority-suite-2');
   assert.equal(interpolate(authority.with.path,cacheCtx),'/workflow-test/suite-authority.json');
   assert.equal(interpolate(cacheKeys.env.OPERATION,cacheCtx),'restore');
   assert.equal(interpolate(cacheKeys.env.LEVEL,cacheCtx),'2');
-  assert.deepEqual(resolve(cacheVerify.env,cacheCtx),{MATCHED_KEY:'matched',GH_TOKEN:'read-token',LEVEL:'2'});
-  assert.deepEqual(resolve(authorize.env,cacheCtx),{EXPECTED_SHA256:'suite-hash',CACHE_KEY:'exact',LEVEL:'2'});
+  assert.equal(interpolate(cacheKeys.env.BACKEND,cacheCtx),'mlf-ncg');
+  assert.deepEqual(resolve(cacheVerify.env,cacheCtx),{MATCHED_KEY:'matched',GH_TOKEN:'read-token',LEVEL:'2',BACKEND:'mlf-ncg'});
+  assert.deepEqual(resolve(authorize.env,cacheCtx),{EXPECTED_SHA256:'suite-hash',CACHE_KEY:'exact',LEVEL:'2',BACKEND:'mlf-ncg'});
   for(const operation of ['restore','save']) for(const key of ['exact','']) for(const outcome of ['success','failure']) {
     assert.equal(selected(cacheDownload,{inputs:{operation},steps:{keys:{outcome,outputs:{key}}}}),operation==='restore' && outcome==='success' && !!key);
   }
@@ -899,39 +909,67 @@ function verifySharing(value) {
     fs.mkdirSync(path.join(root,'tools/release'),{recursive:true});
     fs.writeFileSync(path.join(root,'tools/release/native-environment.sh'),'');
     fixtureProgram(root,'mlfpkg',['MLF_BUILD_RUNNER']);
+    fixtureProgram(root,'compiler-tests',['MLF_BUILD_RUNNER']);
     const buildOptions={cwd:root,commands:['clang'],variables:['MLF_BUILD_RUNNER']};
     const compilerCalls=argvCalls(scheduler,{},buildOptions);
     assert.deepEqual(compilerCalls.map(c=>c.argv),[
       ['clang','-O2','-std=c11','-Wall','-Wextra','-Werror','runtime/mlf_build_runner.c','-o',toolset+'/mlf-build-runner']]);
     requireFailurePropagation(scheduler.run,buildOptions,compilerCalls);
-    const calls=argvCalls(buildStep,{},buildOptions);
-    assert.deepEqual(calls.map(call=>call.argv),[
-      ['mlfpkg','--manifest',root+'/tests/mlf-package.json','--compiler',toolset+'/emlf','--runtime',root+'/runtime/mlf_runtime.c',
-        '--build-dir',buildRoot,'--cache-dir',cache,'--timeout','21600','--jobs','2','build','--target','backends'],
-    ]);
-    assert.equal(calls[0].MLF_BUILD_RUNNER,toolset+'/mlf-build-runner');
-    requireFailurePropagation(buildStep.run,buildOptions,calls);
-    for (const [step,verb] of [[cacheKeys,'keys'],[cacheVerify,'restore'],[authorize,'authorize']]) {
-      assert.deepEqual(argvCalls(step,{},{env:{LEVEL:'2'}}),[{argv:['python3','-B','tools/release/ghc-snapshot.py',verb,'suite','2']}]);
+    const artifactName=path.basename(paths(suiteUpload)[0]);
+    const transferred=render(suiteDownload.with.path,{runner:{temp:'/workflow-test'}})+'/'+artifactName;
+    for (const ciBackend of ['mlf-ncg', 'llvm']) {
+      const ciEnv={...env,MLF_CI_BACKEND:ciBackend};
+      const mainRestoreInputs=resolve(mainRestore.with,{env:ciEnv,steps:suiteSteps});
+      const mainSaveInputs=resolve(mainSave.with,{env:ciEnv,steps:suiteSteps});
+      const suiteReceiveInputs=resolve(suiteReceive.with,{env:ciEnv,needs});
+      const suiteDriverInputs=resolve(suiteDrivers.with,{env:ciEnv});
+      const entryDrivers=actionStep(entry,'./.github/actions/prepare-backend-drivers');
+      const entryDriverInputs=resolve(entryDrivers.with,{env:ciEnv});
+      assert.deepEqual(entryDriverInputs,suiteDriverInputs);
+      const buildOpts={...buildOptions,env:{MLF_CI_BACKEND:ciBackend}};
+      const calls=argvCalls(buildStep,{},buildOpts);
+      assert.deepEqual(calls.map(call=>call.argv),[
+        ['mlfpkg','--backend='+ciBackend,'--manifest',root+'/tests/mlf-package.json','--compiler',toolset+'/emlf','--runtime',root+'/runtime/mlf_runtime.c',
+          '--build-dir',buildRoot,'--cache-dir',cache,'--timeout','21600','--jobs','2','build','--target','backends'],
+      ]);
+      assert.equal(calls[0].MLF_BUILD_RUNNER,toolset+'/mlf-build-runner');
+      requireFailurePropagation(buildStep.run,buildOpts,calls);
+      for (const [step,verb,actionInputs] of [[cacheKeys,'keys',mainRestoreInputs],[cacheVerify,'restore',mainRestoreInputs],[authorize,'authorize',mainSaveInputs]]) {
+        const stepEnv=resolve(step.env,{inputs:actionInputs,steps:{keys:{outputs:{key:'exact'}},restore:{outputs:{'cache-matched-key':'matched'}}},github:{token:'read-token'}});
+        assert.deepEqual(argvCalls(step,{},{env:stepEnv}),[{argv:['python3','-B','tools/release/ghc-snapshot.py',verb,'suite','2','--backend',ciBackend]}]);
+      }
+      const restoreOptions={cwd:root,env:{...resolve(suiteRestore.env,{inputs:suiteReceiveInputs}),TIMEFORMAT:''}};
+      const restoreCalls=argvCalls(suiteRestore,{},restoreOptions);
+      assert.deepEqual(restoreCalls.map(c=>c.argv),[
+        ['python3','-B','tools/testing/backend_suite_cache.py','restore',transferred,'suite-hash',cache,'--producer-attempt','2','--backend',ciBackend],
+      ]);
+      requireFailurePropagation(suiteRestore.run,restoreOptions,restoreCalls);
+      const packOptions={cwd:root,env:{TIMEFORMAT:'',MLF_CI_BACKEND:ciBackend}};
+      const packCalls=argvCalls(suitePack,{},packOptions);
+      assert.deepEqual(packCalls.map(c=>c.argv),[
+        ['python3','-B','tools/testing/backend_suite_cache.py','pack','--backend',ciBackend,buildRoot+'/build-report.json',
+          render(paths(suiteUpload)[0],{runner:{temp:'/workflow-test'}})],
+      ]);
+      requireFailurePropagation(suitePack.run,packOptions,packCalls);
+      const driverKeyEnv={cwd:root,env:{...resolve(driverKey.env,{inputs:suiteDriverInputs}),GITHUB_OUTPUT:path.join(root,'driver-out')},variables:['MLF_BUILD_RUNNER']};
+      const driverKeyCalls=argvCalls(driverKey,{},driverKeyEnv);
+      assert.deepEqual(driverKeyCalls,[{argv:['python3','-B','tools/testing/driver_cache.py','key','--backend',ciBackend,'--toolset',toolset,'--github-output',path.join(root,'driver-out')],MLF_BUILD_RUNNER:toolset+'/mlf-build-runner'}]);
+      requireFailurePropagation(driverKey.run,driverKeyEnv,driverKeyCalls);
+      const driverImportEnv={cwd:root,env:resolve(driverImport.env,{inputs:suiteDriverInputs})};
+      const driverImportCalls=argvCalls(driverImport,{},driverImportEnv);
+      assert.deepEqual(driverImportCalls.map(c=>c.argv),[['python3','-B','tools/testing/driver_cache.py','import','--backend',ciBackend,'--snapshot','.mlf-build/driver-cache','--cache','.mlf-build/cache']]);
+      requireFailurePropagation(driverImport.run,driverImportEnv,driverImportCalls);
+      const driverBuildEnv={cwd:root,env:resolve(driverBuild.env,{inputs:suiteDriverInputs}),variables:['MLF_BUILD_RUNNER']};
+      const driverBuildCalls=argvCalls(driverBuild,{},driverBuildEnv);
+      assert.deepEqual(driverBuildCalls,[{argv:['compiler-tests','backend-prepare','--backend='+ciBackend,'--manager',toolset+'/mlfpkg','--compiler',toolset+'/emlf','--build-dir',root+'/.mlf-build/compiler-tests/backend-prepare','--cache-dir',cache],MLF_BUILD_RUNNER:toolset+'/mlf-build-runner'}]);
+      requireFailurePropagation(driverBuild.run,driverBuildEnv,driverBuildCalls);
+      const driverExportEnv={cwd:root,env:resolve(driverExport.env,{inputs:suiteDriverInputs})};
+      const driverExportCalls=argvCalls(driverExport,{},driverExportEnv);
+      assert.deepEqual(driverExportCalls.map(c=>c.argv),[['python3','-B','tools/testing/driver_cache.py','export','--backend',ciBackend,'--report','.mlf-build/compiler-tests/backend-prepare/verification.json','--output','.mlf-build/driver-cache']]);
+      requireFailurePropagation(driverExport.run,driverExportEnv,driverExportCalls);
     }
     assert.deepEqual(argvCalls(stage,{},{cwd:root,commands:['cp']}).map(c=>c.argv),[
       ['cp','--remove-destination','--no-target-directory','--','/workflow-test/backends-suite.zip','/workflow-test/suite.zip']]);
-    const artifactName=path.basename(paths(suiteUpload)[0]);
-    const transferred=render(suiteDownload.with.path,{runner:{temp:'/workflow-test'}})+'/'+artifactName;
-    const restoreEnv=resolve(suiteRestore.env,{inputs:suiteInputs});
-    const restoreOptions={cwd:root,env:{...restoreEnv,TIMEFORMAT:''}};
-    const restoreCalls=argvCalls(suiteRestore,{},restoreOptions);
-    assert.deepEqual(restoreCalls.map(c=>c.argv),[
-      ['python3','-B','tools/testing/backend_suite_cache.py','restore',transferred,'suite-hash',cache,'--producer-attempt','2'],
-    ]);
-    requireFailurePropagation(suiteRestore.run,restoreOptions,restoreCalls);
-    const packOptions={cwd:root,env:{TIMEFORMAT:''}};
-    const packCalls=argvCalls(suitePack,{},packOptions);
-    assert.deepEqual(packCalls.map(c=>c.argv),[
-      ['python3','-B','tools/testing/backend_suite_cache.py','pack',buildRoot+'/build-report.json',
-        render(paths(suiteUpload)[0],{runner:{temp:'/workflow-test'}})],
-    ]);
-    requireFailurePropagation(suitePack.run,packOptions,packCalls);
   });
   const receive=actionStep(entry,'./.github/actions/shared-ghc-receive');
   assert.ok(!receive['continue-on-error']);
@@ -1073,15 +1111,18 @@ const cases=[
       };
       writeRecorder('.mlf-build/shared-ghc/bin/mlfpkg','mlfpkg');
       writeRecorder('.mlf-build/compiler-tests/core-solver/build/bin/core-solver','core-solver');
-      const options={cwd:root,commands:[],shell:step.shell};
-      const calls=argvCalls(step,{},options);
-      assert.equal(calls.length,2);
-      assert.equal(calls[0].argv[0],'mlfpkg');
-      assert.equal(calls[1].argv[0],'core-solver');
-      const caseTimeout=positive(option(calls[1].argv,'--timeout'),'core-solver per-case timeout');
-      assert.ok(caseTimeout>=300,'core-solver per-case timeout must leave slow-runner headroom (>=300s)');
-      assert.ok(caseTimeout<outerSeconds,'core-solver per-case timeout must fit within step timeout');
-      requireFailurePropagation(step.run,options,calls);
+      for (const ciBackend of ['mlf-ncg', 'llvm']) {
+        const options={cwd:root,env:{MLF_CI_BACKEND:ciBackend},commands:[],shell:step.shell};
+        const calls=argvCalls(step,{},options);
+        assert.equal(calls.length,2);
+        assert.equal(calls[0].argv[0],'mlfpkg');
+        assert.equal(calls[0].argv[1],'--backend='+ciBackend);
+        assert.equal(calls[1].argv[0],'core-solver');
+        const caseTimeout=positive(option(calls[1].argv,'--timeout'),'core-solver per-case timeout');
+        assert.ok(caseTimeout>=300,'core-solver per-case timeout must leave slow-runner headroom (>=300s)');
+        assert.ok(caseTimeout<outerSeconds,'core-solver per-case timeout must fit within step timeout');
+        requireFailurePropagation(step.run,options,calls);
+      }
     });
   }],
   ['qualification-evidence-transport',()=>verifyQualificationEvidence(qualificationAction())],

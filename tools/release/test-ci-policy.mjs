@@ -25,9 +25,9 @@ process.on('uncaughtExceptionMonitor', error => {
   if (active) releaseTestEvent(suite, {id: active, status: 'fail', detail: String(error)});
 });
 const ci = readWorkflow('ci'), qualify = readWorkflow('native-qualification'), release = readWorkflow('platform-release'),
-  frozenBench = readWorkflow('frozen-build-benchmark');
+  frozenBench = readWorkflow('frozen-build-benchmark'), bootstrap = readWorkflow('bootstrap');
 const requiredJobs = ['metadata', 'ghc-o2', 'backends-suite', 'routine-checks', 'parity-checks', 'lifecycle-checks',
-  'native', 'native-parity', 'native-lifecycle', 'optimizer', 'windows-runtime',
+  'llvm-control', 'native', 'native-parity', 'native-lifecycle', 'optimizer', 'windows-runtime',
   'native-runtime', 'async-language', 'frozen-build-benchmark'];
 const context = github => ({github, matrix: {optimization: '2', suite: 'routine', os: 'ubuntu-24.04'}});
 
@@ -67,6 +67,29 @@ check('required-checks', () => {
   }
 
   assert.deepEqual(ci.on.push.branches, ['main']);
+  assert.deepEqual(ci.on.workflow_dispatch.inputs.backend.options, ['mlf-ncg', 'llvm']);
+  assert.equal(ci.on.workflow_dispatch.inputs.backend.default, 'mlf-ncg');
+  assert.equal(render(ci.env.MLF_CI_BACKEND, {inputs: {}}), 'mlf-ncg');
+  assert.equal(render(ci.env.MLF_CI_BACKEND, {inputs: {backend: 'llvm'}}), 'llvm');
+  const control = job(ci, 'llvm-control');
+  assert.deepEqual(list(control.needs), ['ghc-o2']);
+  assert.equal(control.env.MLF_CI_BACKEND, 'llvm');
+  assert.equal(control.env.MLF_BACKEND, 'llvm');
+  assert.equal(control.outputs.verified, '${{ steps.attest.outputs.verified }}');
+  const attest = commandStep(control, 'LLVM_CONTROL_ATTESTED');
+  assert.ok(attest.run.includes('LLVM emission') && attest.run.includes('program.ll'));
+  assert.ok(attest.run.includes('initial-suite-build-report.json') && attest.run.includes('pending-publications'));
+  assert.ok(!/^\s*assert\b/m.test(attest.run), 'llvm-control attestation must not rely on removable Python assert statements');
+  assert.equal(qualify.on.workflow_call.inputs.backend, undefined, 'native-qualification.yml relies on workflow and script default LLVM until Phase 3');
+  assert.ok(!JSON.stringify(qualify).includes('mlf-ncg'), 'native-qualification.yml must not select mlf-ncg until Phase 3');
+  assert.equal(job(ci, 'qualification').with.backend, undefined);
+  assert.deepEqual(bootstrap.on.workflow_dispatch.inputs.backend.options, ['mlf-ncg', 'llvm']);
+  assert.equal(bootstrap.on.workflow_dispatch.inputs.backend.default, 'mlf-ncg');
+  const macBootstrap = job(bootstrap, 'bootstrap');
+  const macBootStep = commandStep(macBootstrap, 'bootstrap-macos-native');
+  assert.equal(render(macBootStep.env.MLF_BOOTSTRAP_BACKEND, {inputs: {}}), 'mlf-ncg');
+  assert.equal(render(macBootStep.env.MLF_BOOTSTRAP_BACKEND, {inputs: {backend: 'llvm'}}), 'llvm');
+  assert.ok(macBootStep.run.includes('"--backend=$MLF_BOOTSTRAP_BACKEND"'));
   assert.equal(job(ci, 'qualification').uses, './.github/workflows/native-qualification.yml');
   assert.equal(job(ci, 'qualification').with.build_packages, false);
   assert.equal(render(job(ci, 'qualification').with.source, {github:{sha:'checked-source'}}), 'checked-source');
@@ -409,16 +432,49 @@ check('native-and-publishing', () => {
   const gate = commandStep(benchCi, 'tools/performance/frozen-build/benchmark.py');
   assert.ok(!gate.run.includes('--full-matrix'), 'Keep the matrix off the PR gate');
   const mainRun = commandStep(benchMain, 'tools/performance/frozen-build/benchmark.py');
+  assert.deepEqual(frozenBench.on.workflow_dispatch.inputs.backend.options, ['llvm', 'mlf-ncg']);
+  assert.equal(frozenBench.on.workflow_dispatch.inputs.backend.default, 'llvm');
+  const mainUpload = actionStep(benchMain, 'actions/upload-artifact');
+  const mainDispatch = commandStep(benchMain, 'tools/performance/frozen-build/dispatch.py');
+  assert.equal(render(mainRun.env.BENCH_BACKEND, {inputs: {}}), 'llvm');
   for (const mode of ['trend', 'compare']) {
-    const calls = successfulCalls(mainRun.run, {
-      env: {BENCH_MODE: mode, BASE_REF: '', GITHUB_STEP_SUMMARY: '/step-summary'},
-    });
-    assert.equal(calls.length, 1);
-    assert.ok(calls[0].argv.includes('--full-matrix'), 'Main and dispatch measure all four MLF lanes');
-    const repeat = calls[0].argv.indexOf('--repeats');
-    assert.equal(repeat >= 0 ? calls[0].argv[repeat + 1] : '1', mode === 'compare' ? '2' : '1');
-    assert.equal(calls[0].argv[calls[0].argv.indexOf('--mode') + 1], mode);
+    for (const backend of ['llvm', 'mlf-ncg']) {
+      const calls = successfulCalls(mainRun.run, {
+        env: {
+          BENCH_MODE: render(mainRun.env.BENCH_MODE, {inputs: {mode}}),
+          BASE_REF: '',
+          BENCH_BACKEND: render(mainRun.env.BENCH_BACKEND, {inputs: {backend}}),
+          GITHUB_STEP_SUMMARY: '/step-summary',
+        },
+      });
+      assert.equal(calls.length, 1);
+      assert.ok(calls[0].argv.includes('--full-matrix'), 'Main and dispatch measure all four MLF lanes');
+      const repeat = calls[0].argv.indexOf('--repeats');
+      assert.equal(repeat >= 0 ? calls[0].argv[repeat + 1] : '1', mode === 'compare' ? '2' : '1');
+      assert.equal(calls[0].argv[calls[0].argv.indexOf('--mode') + 1], mode);
+      const hasSeed = calls[0].argv.includes('--seed-backend');
+      const hasOutput = calls[0].argv.includes('--output-backend');
+      if (backend === 'mlf-ncg') {
+        assert.equal(calls[0].argv[calls[0].argv.indexOf('--seed-backend') + 1], 'mlf-ncg');
+        assert.equal(calls[0].argv[calls[0].argv.indexOf('--output-backend') + 1], 'mlf-ncg');
+      } else {
+        assert.equal(hasSeed, false);
+        assert.equal(hasOutput, false);
+      }
+      const artifactName = render(mainUpload.with.name, {inputs: {backend}, github: {run_id: '7', run_attempt: '1'}});
+      assert.equal(artifactName, backend === 'mlf-ncg' ? 'frozen-build-trend-ncg-7-1' : 'frozen-build-trend-7-1');
+    }
   }
+  const badBench = shellCalls(mainRun.run, {
+    env: {BENCH_MODE: 'trend', BASE_REF: '', BENCH_BACKEND: 'unsupported', GITHUB_STEP_SUMMARY: '/step-summary'},
+  });
+  assert.notEqual(badBench.status, 0, 'Unsupported BENCH_BACKEND must fail closed');
+  assert.equal(badBench.calls.length, 0, 'Unsupported BENCH_BACKEND must not invoke benchmark.py');
+  assert.equal(selected(mainDispatch, {github: {event_name: 'push', ref: 'refs/heads/main'}, inputs: {}, success: () => true}), true);
+  assert.equal(selected(mainDispatch, {github: {event_name: 'push', ref: 'refs/heads/main'}, inputs: {backend: 'llvm'}, success: () => true}), true);
+  assert.equal(selected(mainDispatch, {github: {event_name: 'push', ref: 'refs/heads/main'}, inputs: {backend: 'mlf-ncg'}, success: () => true}), false);
+  assert.equal(selected(mainDispatch, {github: {event_name: 'workflow_dispatch', ref: 'refs/heads/main'}, inputs: {backend: 'llvm'}, success: () => true}), false);
+  assert.equal(selected(mainDispatch, {github: {event_name: 'workflow_dispatch', ref: 'refs/heads/main'}, inputs: {backend: 'mlf-ncg'}, success: () => true}), false);
   const trendGroup = run_id => render(frozenBench.concurrency.group,
     {github: {ref: 'refs/heads/main', run_id, run_attempt: 1}});
   assert.notEqual(trendGroup(1), trendGroup(2), 'Later main pushes must not replace pending measurements');

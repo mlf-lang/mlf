@@ -239,6 +239,8 @@ def main():
                 ('ELF out-of-bounds shstrtab', make_elf(shstr_size=400)),
                 ('ELF overlapping shstrtab', make_elf(shstr_offset=128, shstr_size=1)),
                 ('ELF overlapping text section', make_elf(text_offset=128)),
+                ('ELF overlapping text and symtab sections', make_elf(text_offset=72)),
+                ('ELF overlapping shstrtab and symtab sections', make_elf(shstr_offset=80)),
                 ('ELF missing payload section', make_elf(text_type=0)),
                 ('ELF missing symtab', make_elf(sym_type=0)),
                 ('ELF low shstrtab offset', make_elf(shstr_offset=63)),
