@@ -2,6 +2,8 @@
 """Focused current-source Patricia qualification, before ordinary producer build."""
 from pathlib import Path
 import argparse
+import os
+import signal
 import sys
 import types
 
@@ -57,6 +59,7 @@ def main():
     p.add_argument('--framework-list', action='store_true')
     p.add_argument('--purpose', choices=sorted(set(PURPOSES.values())))
     p.add_argument('--ghc-jobs', type=int, choices=(1, 2, 4), default=1)
+    p.add_argument('--lock-dir', type=Path, default=None)
     p.add_argument('--reference-source',type=Path,required=not listing)
     p.add_argument('--reference-producer',type=Path,required=not listing)
     p.add_argument('--output',type=Path,required=not listing)
@@ -91,8 +94,21 @@ def main():
     ghc=auth['ghc']['path']
     common=['-fpedantic-bottoms','-fno-state-hack','-Werror=incomplete-patterns','-Werror=incomplete-uni-patterns',
             '-package-env','-','-i','-i'+str(HERE),*['-i'+str(ROOT/x) for x in manifest['source_roots']]]
+    def _handle_sigterm(signum, _frame):
+        raise SystemExit(128 + int(signum))
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm) if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL else None
+    if a.lock_dir is None:
+        lock_dir = ROOT/'.mlf-build'
+    else:
+        token = os.environ.get('MLF_PATRICIA_SUITE_LOCK_TOKEN', '')
+        owner_file = a.lock_dir.resolve().parent / '.suite-owner'
+        if not token or not owner_file.is_file() or owner_file.read_text(encoding='utf-8').strip() != token:
+            raise ValueError('--lock-dir is reserved for managed patricia/run_suite.py invocations')
+        lock_dir = a.lock_dir.resolve()
     try:
-        with H.SerialLock(ROOT/'.mlf-build'):
+        with H.SerialLock(lock_dir):
+            if a.lock_dir is None and os.path.lexists(lock_dir / '.patricia-suite.tainted'):
+                raise RuntimeError('Patricia workspace is tainted by an unconfirmed prior cleanup: ' + str(lock_dir / '.patricia-suite.tainted'))
             for opt in OPTIMIZATIONS:
                 for name,source,_ in CONTROLS:
                     label=name+'-'+opt
@@ -117,6 +133,9 @@ def main():
             record['complete']=True;save()
     except BaseException as error:
         record['error']=repr(error);save();raise
+    finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
     print('PASS Patricia focused qualification: '+', '.join(record['checks']),flush=True)
 
 if __name__=='__main__':main()

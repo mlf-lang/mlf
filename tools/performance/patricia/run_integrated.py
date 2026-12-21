@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Retained finite regressions across the explicitly reviewed Int64/Patricia ABI."""
 from pathlib import Path
-import argparse, json, shutil, sys, types, struct, zlib
+import argparse, json, os, shutil, signal, sys, types, struct, zlib
 from legacy_controls import prepare
 ROOT=Path(__file__).resolve().parents[3]
 HERE=Path(__file__).resolve().parent
@@ -31,6 +31,7 @@ def main():
     p.add_argument('--producer',type=Path,required=not listing)
     p.add_argument('--source',type=Path,default=ROOT)
     p.add_argument('--output',type=Path,required=not listing)
+    p.add_argument('--lock-dir',type=Path,default=None)
     a=p.parse_args()
     labels = []
     for suite in ([a.suite] if a.suite else SUITES):
@@ -55,8 +56,21 @@ def main():
             'driver_inputs':{str(p):H.sha(p) for p in [Path(__file__),HERE/'adapt_oracles.py',HERE/'legacy_controls.py',HERE/'runtime_sources.py',hp,ROOT/'tools/performance/c4-local-transaction/contracts.py',ROOT/'tools/testing/receipt_selection.py']}}
     save=lambda:H.save(out/'receipt.json',record)
     save()
+    def _handle_sigterm(signum, _frame):
+        raise SystemExit(128 + int(signum))
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm) if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL else None
+    if a.lock_dir is None:
+        lock_dir = ROOT/'.mlf-build'
+    else:
+        token = os.environ.get('MLF_PATRICIA_SUITE_LOCK_TOKEN', '')
+        owner_file = a.lock_dir.resolve().parent / '.suite-owner'
+        if not token or not owner_file.is_file() or owner_file.read_text(encoding='utf-8').strip() != token:
+            raise ValueError('--lock-dir is reserved for managed patricia/run_suite.py invocations')
+        lock_dir = a.lock_dir.resolve()
     try:
-        with H.SerialLock(ROOT/'.mlf-build'):
+        with H.SerialLock(lock_dir):
+            if a.lock_dir is None and os.path.lexists(lock_dir / '.patricia-suite.tainted'):
+                raise RuntimeError('Patricia workspace is tainted by an unconfirmed prior cleanup: ' + str(lock_dir / '.patricia-suite.tainted'))
             auth=H.authenticate(producer,source)
             record['producer_receipt_sha256']=H.sha(producer/'receipt.json')
             if a.suite in ['graph','validation']:
@@ -168,5 +182,8 @@ def main():
             H.check_pins(record['control_sources']);H.require(H.authenticate(producer,source)==auth,'producer unchanged')
             record.update(complete=True,ordinary_production_objects_unchanged=True);save()
     except BaseException as e:record['error']=repr(e);save();raise
+    finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
     print('PASS explicit Int64/Patricia migration controls: '+a.suite,flush=True)
 if __name__=='__main__':main()

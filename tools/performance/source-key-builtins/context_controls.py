@@ -14,9 +14,30 @@ import helper as guard
 from receipt_selection import select
 
 LEVELS = ('0', '2')
+GHC_JOBS_CHOICES = (1, 2, 4)
 LIMITS = dict(address_space_per_process_bytes=6*1024**3, disk_free_floor_bytes=5*1024**3,
               host_available_floor_bytes=3*1024**3, process_tree_rss_bytes=5*1024**3,
               max_work_bytes=2*1024**3, wall_seconds=600)
+
+
+def available_cpu_count():
+    if hasattr(os, 'sched_getaffinity'):
+        try:
+            cpus = len(os.sched_getaffinity(0))
+            if cpus >= 1:
+                return cpus
+        except OSError:
+            pass
+    return os.cpu_count() or 1
+
+
+def default_ghc_jobs(cpu_count=None):
+    cpus = cpu_count if cpu_count is not None else available_cpu_count()
+    if cpus >= 4:
+        return 4
+    if cpus >= 2:
+        return 2
+    return 1
 
 
 def module_pairs(directory):
@@ -80,10 +101,13 @@ def run(script, suite, banner, description):
     parser.add_argument('--producer', type=Path, required=True)
     parser.add_argument('--source', type=Path, default=ROOT)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--ghc-jobs', type=int, choices=GHC_JOBS_CHOICES, default=None,
+                        help='GHC module workers for --make (default: auto up to 4 within CPU count)')
     if suite != 'datatype-context':
         parser.add_argument('--reuse-datatype', nargs=2, metavar=('RECEIPT', 'SHA256'),
                             help='verified outputs of the preceding datatype step in this job')
     args = parser.parse_args()
+    ghc_jobs = args.ghc_jobs if args.ghc_jobs is not None else default_ghc_jobs()
     chosen = select(suite + '/', LEVELS)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -131,7 +155,7 @@ def run(script, suite, banner, description):
                 label = 'O' + opt
                 objects, binary = out / (label+'-objects'), out / (label+'-binary')
                 imported = import_pairs(*seed, label, objects) if seed else 0
-                argv = [auth['ghc']['path'], '--make', '-j1', '-'+label, *flags,
+                argv = [auth['ghc']['path'], '--make', f'-j{ghc_jobs}', '-'+label, *flags,
                         '-odir', objects, '-hidir', objects, Path(script).resolve().with_name('Main.hs'),
                         producer/'host.o', producer/'supervisor.o', '-o', binary]
                 runner.run(argv, ROOT, out / (label+'-build'))

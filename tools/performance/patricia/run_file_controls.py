@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the nine authored C4 file controls on the current file session."""
 from pathlib import Path
-import argparse,importlib.util,shutil,sys
+import argparse,importlib.util,os,shutil,signal,sys
 import file_cases as Files
 import run_open_file_controls as OpenFiles
 ROOT=Path(__file__).resolve().parents[3]
@@ -24,6 +24,7 @@ def main():
  for arg in ['producer','builtin-prefix','output']:
   p.add_argument('--'+arg,type=Path,required=not listing)
  p.add_argument('--source',type=Path,default=ROOT)
+ p.add_argument('--lock-dir',type=Path,default=None)
  a=p.parse_args()
  case_names=[row['name'] for row in Files.load_cases()]
  exact=select(PREFIX,case_names)
@@ -48,8 +49,21 @@ def main():
   record['checks']=[row['name'] for row in session.get('file_cases',[]) if row['complete']]
   H.save(out/'receipt.json',record)
  save()
+ def _handle_sigterm(signum, _frame):
+  raise SystemExit(128 + int(signum))
+ prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm) if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL else None
+ if a.lock_dir is None:
+  lock_dir = ROOT/'.mlf-build'
+ else:
+  token = os.environ.get('MLF_PATRICIA_SUITE_LOCK_TOKEN', '')
+  owner_file = a.lock_dir.resolve().parent / '.suite-owner'
+  if not token or not owner_file.is_file() or owner_file.read_text(encoding='utf-8').strip() != token:
+   raise ValueError('--lock-dir is reserved for managed patricia/run_suite.py invocations')
+  lock_dir = a.lock_dir.resolve()
  try:
-  with H.SerialLock(ROOT/'.mlf-build'):
+  with H.SerialLock(lock_dir):
+   if a.lock_dir is None and os.path.lexists(lock_dir / '.patricia-suite.tainted'):
+    raise RuntimeError('Patricia workspace is tainted by an unconfirmed prior cleanup: ' + str(lock_dir / '.patricia-suite.tainted'))
    producer=a.producer.resolve();source=a.source.resolve()
    auth=authenticate(H,producer,source)
    inputs[str(producer/'receipt.json')]=H.sha(producer/'receipt.json')
@@ -86,6 +100,9 @@ def main():
    record['complete']=True;save()
  except BaseException as error:
   record['error']=repr(error);save();raise
+ finally:
+  if prev_sigterm is not None:
+   signal.signal(signal.SIGTERM, prev_sigterm)
  print('PASS selected file case: '+exact if exact is not None else
        'PASS nine current file cases against frozen semantics and exact open bytes',flush=True)
 if __name__=='__main__':main()

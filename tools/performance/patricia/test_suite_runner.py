@@ -1,10 +1,17 @@
 """Unit controls for the unified Patricia suite dispatcher."""
 
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
 import tempfile
+import textwrap
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -19,8 +26,12 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
         self.producer = self.root / "producer"
         self.source = self.root / "source"
         self.output = self.root / "output"
+        self.lock_dir = self.root / "suite-lock"
         self.producer.mkdir()
         self.source.mkdir()
+        lock_patch = patch.object(run_suite, "SUITE_LOCK_DIR", self.lock_dir)
+        lock_patch.start()
+        self.addCleanup(lock_patch.stop)
 
     def write_stage_receipt(self, stage_out, checks, complete=True, nested=False):
         target = stage_out / "checks" / "receipt.json" if nested else stage_out / "receipt.json"
@@ -495,6 +506,1037 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
                     "--output", str(self.output),
                 ])
         self.assertFalse(self.output.exists())
+
+    def test_parallel_ghc_jobs_4_respects_budget_deps_locks_and_canonical_receipt(self):
+        import receipt_adapter
+
+        stages = run_suite.stage_definitions("standalone")
+        expected_by_stage = {name: labels for name, _, _, labels in stages}
+        canonical_names = [name for name, _, _, _ in stages]
+        suites = json.loads((run_suite.ROOT / "tests/external-suites.json").read_text(encoding="utf-8"))
+        spec = suites["patricia-controls"]
+        buf = io.StringIO()
+        with patch.dict(os.environ, {}, clear=False), patch("sys.stdout", buf):
+            os.environ.pop("MLF_TEST_EXACT", None)
+            run_suite.main(["--framework-list"])
+        available = json.loads(buf.getvalue())
+
+        # Baseline serial receipt (--ghc-jobs 1)
+        serial_out = self.root / "serial-out"
+
+        def fake_serial(stage, argv, env):
+            stage_out = Path(argv[argv.index("--output") + 1])
+            self.write_stage_receipt(stage_out, expected_by_stage[stage], complete=True, nested=(stage == "fingerprint"))
+            return 0
+
+        with patch.object(run_suite, "run_stage_process", side_effect=fake_serial), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MLF_TEST_EXACT", None)
+            self.assertEqual(run_suite.main([
+                "--producer", str(self.producer),
+                "--source", str(self.source),
+                "--ghc-jobs", "1",
+                "--output", str(serial_out),
+            ]), 0)
+        serial_receipt = json.loads((serial_out / "receipt.json").read_text(encoding="utf-8"))
+
+        # Concurrent run (--ghc-jobs 4)
+        par_out = self.root / "par-out"
+        state_lock = threading.Lock()
+        active_slots = 0
+        peak_slots = 0
+        seen_argv = {}
+        lock_dirs = {}
+        cache_dirs = {}
+        tmp_dirs = {}
+        timestamps = {}
+        overlap_barrier = threading.Barrier(2, timeout=3.0)
+
+        def fake_parallel(stage, argv, env):
+            nonlocal active_slots, peak_slots
+            slots = int(argv[argv.index("--ghc-jobs") + 1]) if "--ghc-jobs" in argv else 1
+            stage_out = Path(argv[argv.index("--output") + 1])
+            lock_dir = Path(argv[argv.index("--lock-dir") + 1])
+            self.assertTrue(env.get("MLF_PATRICIA_SUITE_LOCK_TOKEN"))
+            owner_file = lock_dir.parent / ".suite-owner"
+            self.assertEqual(owner_file.read_text(encoding="utf-8").strip(), env["MLF_PATRICIA_SUITE_LOCK_TOKEN"])
+            with state_lock:
+                seen_argv[stage] = list(argv)
+                lock_dirs[stage] = lock_dir
+                cache_dirs[stage] = Path(env["MLF_SOURCE_CACHE_DIR"]).resolve()
+                tmp_dirs[stage] = Path(env["TMPDIR"]).resolve()
+                active_slots += slots
+                peak_slots = max(peak_slots, active_slots)
+                start_t = time.monotonic()
+            try:
+                if stage in ("design", "focused"):
+                    overlap_barrier.wait()
+                time.sleep(0.02)
+                self.write_stage_receipt(
+                    stage_out, expected_by_stage[stage], complete=True, nested=(stage == "fingerprint")
+                )
+            finally:
+                end_t = time.monotonic()
+                with state_lock:
+                    timestamps[stage] = (start_t, end_t)
+                    active_slots -= slots
+            return 0
+
+        with patch.object(run_suite, "run_stage_process", side_effect=fake_parallel), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MLF_TEST_EXACT", None)
+            self.assertEqual(run_suite.main([
+                "--producer", str(self.producer),
+                "--source", str(self.source),
+                "--ghc-jobs", "4",
+                "--output", str(par_out),
+            ]), 0)
+
+        self.assertLessEqual(peak_slots, 4)
+        self.assertEqual(peak_slots, 4)
+        self.assertEqual(seen_argv["design"][seen_argv["design"].index("--ghc-jobs") + 1], "2")
+        self.assertEqual(seen_argv["focused"][seen_argv["focused"].index("--ghc-jobs") + 1], "2")
+        # Genuine overlap between design and focused
+        self.assertLess(timestamps["design"][0], timestamps["focused"][1])
+        self.assertLess(timestamps["focused"][0], timestamps["design"][1])
+        # Strict dependency: builtin completes before files starts
+        self.assertLessEqual(timestamps["builtin"][1], timestamps["files"][0])
+        # Disjoint per-stage lock, cache, and tmp dirs outside stage output directories
+        for mapping in (lock_dirs, cache_dirs, tmp_dirs):
+            self.assertEqual(len(set(mapping.values())), len(canonical_names))
+            for stage, dpath in mapping.items():
+                stage_out = (par_out / stage).resolve()
+                self.assertFalse(dpath.resolve().is_relative_to(stage_out))
+
+        par_receipt = json.loads((par_out / "receipt.json").read_text(encoding="utf-8"))
+        self.assertTrue(par_receipt["complete"])
+        self.assertEqual(list(par_receipt["stages"].keys()), sorted(canonical_names))
+        self.assertEqual(list(par_receipt["stages"].keys()), list(serial_receipt["stages"].keys()))
+        self.assertEqual(par_receipt["checks"], serial_receipt["checks"])
+        self.assertEqual(par_receipt["planned_checks"], serial_receipt["planned_checks"])
+        evidence = {"expected_ids": list(available), "started_ids": [], "results": []}
+        self.assertTrue(
+            receipt_adapter.import_results(
+                par_out / "receipt.json", None, spec, evidence, 0, set(available), exact=None
+            )
+        )
+        self.assertEqual(len(evidence["results"]), len(available))
+
+    def test_parallel_ghc_jobs_2_caps_slots_and_single_stage_keeps_full_budget(self):
+        stages = run_suite.stage_definitions("standalone")
+        expected_by_stage = {name: labels for name, _, _, labels in stages}
+
+        # --ghc-jobs 2 across multiple stages must never exceed 2 slots
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        ghc_seen = {}
+
+        def fake_two(stage, argv, env):
+            nonlocal active, peak
+            slots = int(argv[argv.index("--ghc-jobs") + 1]) if "--ghc-jobs" in argv else 1
+            with lock:
+                active += slots
+                peak = max(peak, active)
+                if "--ghc-jobs" in argv:
+                    ghc_seen[stage] = slots
+            time.sleep(0.02)
+            stage_out = Path(argv[argv.index("--output") + 1])
+            self.write_stage_receipt(stage_out, expected_by_stage[stage], complete=True)
+            with lock:
+                active -= slots
+            return 0
+
+        out_two = self.root / "two-out"
+        with patch.object(run_suite, "run_stage_process", side_effect=fake_two), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MLF_TEST_EXACT", None)
+            self.assertEqual(run_suite.main([
+                "--suite", "design,focused,p123",
+                "--producer", str(self.producer),
+                "--source", str(self.source),
+                "--ghc-jobs", "2",
+                "--output", str(out_two),
+            ]), 0)
+        self.assertLessEqual(peak, 2)
+        self.assertEqual(ghc_seen, {"design": 1, "focused": 1})
+
+        # Single-stage --suite design --ghc-jobs 4 preserves full -j4
+        single_argv = []
+
+        def fake_single(stage, argv, env):
+            single_argv.extend(argv)
+            stage_out = Path(argv[argv.index("--output") + 1])
+            self.write_stage_receipt(stage_out, expected_by_stage[stage], complete=True)
+            return 0
+
+        out_single = self.root / "single-out"
+        with patch.object(run_suite, "run_stage_process", side_effect=fake_single), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MLF_TEST_EXACT", None)
+            self.assertEqual(run_suite.main([
+                "--suite", "design",
+                "--producer", str(self.producer),
+                "--source", str(self.source),
+                "--ghc-jobs", "4",
+                "--output", str(out_single),
+            ]), 0)
+        self.assertEqual(single_argv[single_argv.index("--ghc-jobs") + 1], "4")
+        self.assertIn("--lock-dir", single_argv)
+
+    def test_concurrent_suite_fails_closed_when_reproduction_lock_is_held(self):
+        lock_path = self.lock_dir / ".reproduction.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with patch.object(run_suite, "run_stage_process") as launch, \
+                        patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("MLF_TEST_EXACT", None)
+                    with self.assertRaisesRegex(RuntimeError, "another reproduction owns this work directory"):
+                        run_suite.main([
+                            "--suite", "design,focused",
+                            "--producer", str(self.producer),
+                            "--source", str(self.source),
+                            "--ghc-jobs", "4",
+                            "--output", str(self.output),
+                        ])
+                    launch.assert_not_called()
+            finally:
+                fcntl.flock(held, fcntl.LOCK_UN)
+
+    def _pid_dead(self, pid, timeout=4.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                pass
+            time.sleep(0.02)
+        try:
+            os.kill(pid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+
+    def test_sibling_failure_cleans_up_nested_helper_runner_grandchild(self):
+        """Verify sibling failure sends SIGTERM -> child H.Runner kills second-session grandchild."""
+        ready_file = self.root / "nested-gc.pid"
+        helper_path = run_suite.ROOT / "tools/performance/a1-private-index/helper.py"
+        gc_script = self.root / "gc_ignore_term.py"
+        gc_script.write_text(
+            textwrap.dedent(
+                f"""\
+                import os, signal, time
+                from pathlib import Path
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                Path({str(ready_file)!r}).write_text(str(os.getpid()))
+                time.sleep(60)
+                """
+            ),
+            encoding="utf-8",
+        )
+        stage_a_script = self.root / "stage_a.py"
+        stage_a_script.write_text(
+            textwrap.dedent(
+                f"""\
+                import importlib.util, signal, sys
+                from pathlib import Path
+                def _on_term(signum, _frame):
+                    raise SystemExit(128 + int(signum))
+                signal.signal(signal.SIGTERM, _on_term)
+                spec = importlib.util.spec_from_file_location("helper_mod", {str(helper_path)!r})
+                H = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(H)
+                out = Path(sys.argv[1])
+                out.mkdir(parents=True, exist_ok=True)
+                limits = dict(
+                    address_space_per_process_bytes=6 * 1024**3,
+                    disk_free_floor_bytes=1024**2,
+                    host_available_floor_bytes=1024**2,
+                    process_tree_rss_bytes=5 * 1024**3,
+                    max_work_bytes=2 * 1024**3,
+                    wall_seconds=120,
+                )
+                H.Runner(out, limits).run([sys.executable, {str(gc_script)!r}], out, out / "run")
+                """
+            ),
+            encoding="utf-8",
+        )
+        stage_b_script = self.root / "stage_b.py"
+        stage_b_script.write_text(
+            textwrap.dedent(
+                f"""\
+                import sys, time
+                from pathlib import Path
+                ready = Path({str(ready_file)!r})
+                deadline = time.monotonic() + 5.0
+                while not ready.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                raise SystemExit(9)
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        def fake_stage_cmd(stage, args, out, builtin_prefix, *, stage_ghc_jobs=None, lock_dir=None):
+            if stage == "design":
+                return [sys.executable, "-B", str(stage_a_script), str(out / stage)]
+            return [sys.executable, "-B", str(stage_b_script), str(out / stage)]
+
+        t0 = time.monotonic()
+        with patch.object(run_suite, "stage_command", side_effect=fake_stage_cmd), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MLF_TEST_EXACT", None)
+            with self.assertRaisesRegex(RuntimeError, "focused"):
+                run_suite.main([
+                    "--suite", "design,focused",
+                    "--producer", str(self.producer),
+                    "--source", str(self.source),
+                    "--ghc-jobs", "4",
+                    "--output", str(self.output),
+                ])
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertTrue(ready_file.is_file(), "nested H.Runner grandchild did not start")
+        gc_pid = int(ready_file.read_text(encoding="utf-8").strip())
+        self.assertTrue(self._pid_dead(gc_pid), f"nested H.Runner grandchild {gc_pid} leaked")
+        receipt = json.loads((self.output / "receipt.json").read_text(encoding="utf-8"))
+        self.assertFalse(receipt["complete"])
+        self.assertEqual(receipt["failed_stage"], "focused")
+
+    def test_external_sigterm_to_run_suite_cleans_up_nested_helper_runner_grandchild(self):
+        ready_file = self.root / "sigterm-gc.pid"
+        helper_path = run_suite.ROOT / "tools/performance/a1-private-index/helper.py"
+        gc_script = self.root / "gc_term_ignore.py"
+        gc_script.write_text(
+            textwrap.dedent(
+                f"""\
+                import os, signal, time
+                from pathlib import Path
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                Path({str(ready_file)!r}).write_text(str(os.getpid()))
+                time.sleep(60)
+                """
+            ),
+            encoding="utf-8",
+        )
+        stage_script = self.root / "stage_hang.py"
+        stage_script.write_text(
+            textwrap.dedent(
+                f"""\
+                import importlib.util, signal, sys
+                from pathlib import Path
+                def _on_term(signum, _frame):
+                    raise SystemExit(128 + int(signum))
+                signal.signal(signal.SIGTERM, _on_term)
+                spec = importlib.util.spec_from_file_location("helper_mod", {str(helper_path)!r})
+                H = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(H)
+                out = Path(sys.argv[1])
+                out.mkdir(parents=True, exist_ok=True)
+                limits = dict(
+                    address_space_per_process_bytes=6 * 1024**3,
+                    disk_free_floor_bytes=1024**2,
+                    host_available_floor_bytes=1024**2,
+                    process_tree_rss_bytes=5 * 1024**3,
+                    max_work_bytes=2 * 1024**3,
+                    wall_seconds=120,
+                )
+                H.Runner(out, limits).run([sys.executable, {str(gc_script)!r}], out, out / "run")
+                """
+            ),
+            encoding="utf-8",
+        )
+        driver = self.root / "driver.py"
+        driver.write_text(
+            textwrap.dedent(
+                f"""\
+                import sys
+                from pathlib import Path
+                from unittest.mock import patch
+                sys.path.insert(0, {str(run_suite.HERE)!r})
+                import run_suite
+                def fake_cmd(stage, args, out, builtin_prefix, *, stage_ghc_jobs=None, lock_dir=None):
+                    return [sys.executable, "-B", {str(stage_script)!r}, str(out / stage)]
+                with patch.object(run_suite, "SUITE_LOCK_DIR", Path({str(self.lock_dir)!r})), \
+                        patch.object(run_suite, "stage_command", side_effect=fake_cmd):
+                    run_suite.main([
+                        "--suite", "design,focused",
+                        "--producer", {str(self.producer)!r},
+                        "--source", {str(self.source)!r},
+                        "--ghc-jobs", "4",
+                        "--output", {str(self.output)!r},
+                    ])
+                """
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(driver)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready_file.is_file(), "nested grandchild never started")
+            gc_pid = int(ready_file.read_text(encoding="utf-8").strip())
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=5.0)
+            self.assertLess(time.monotonic() - t0, 4.0)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertTrue(self._pid_dead(gc_pid), f"nested grandchild {gc_pid} survived SIGTERM")
+            receipt = json.loads((self.output / "receipt.json").read_text(encoding="utf-8"))
+            self.assertFalse(receipt["complete"])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    def test_stage_coordinator_never_calls_killpg_after_wait4(self):
+        coord = run_suite._StageCoordinator(cancel_grace=0.1)
+        events = []
+        orig_killpg = os.killpg
+        orig_wait4 = os.wait4
+
+        def traced_killpg(pgid, sig):
+            events.append(("killpg", pgid, sig))
+            return orig_killpg(pgid, sig)
+
+        def traced_wait4(pid, opts):
+            events.append(("wait4", pid))
+            return orig_wait4(pid, opts)
+
+        with patch("os.killpg", side_effect=traced_killpg), \
+                patch("os.wait4", side_effect=traced_wait4):
+            rc = coord.run_process([sys.executable, "-c", "pass"], self.root, os.environ.copy())
+        self.assertEqual(rc, 0)
+        wait_indices = [i for i, e in enumerate(events) if e[0] == "wait4"]
+        self.assertEqual(len(wait_indices), 1)
+        wait_idx = wait_indices[0]
+        leader = events[wait_idx][1]
+        kill_indices = [i for i, e in enumerate(events) if e[0] == "killpg" and e[1] == leader]
+        self.assertTrue(kill_indices)
+        self.assertTrue(all(i < wait_idx for i in kill_indices), f"post-wait killpg: {events}")
+
+    def test_no_post_reap_killpg_or_second_wait4_on_echild_or_status_error(self):
+        for mode in ("status_error", "echild"):
+            with self.subTest(mode=mode):
+                coord = run_suite._StageCoordinator(cancel_grace=0.05)
+                events = []
+                orig_killpg = os.killpg
+                orig_wait4 = os.wait4
+
+                def traced_killpg(pgid, sig):
+                    events.append(("killpg", pgid, sig))
+                    return orig_killpg(pgid, sig)
+
+                def traced_wait4(pid, opts):
+                    events.append(("wait4", pid))
+                    res = orig_wait4(pid, opts)
+                    if mode == "echild":
+                        raise ChildProcessError("injected ECHILD")
+                    return res
+
+                with patch("os.killpg", side_effect=traced_killpg), \
+                        patch("os.wait4", side_effect=traced_wait4):
+                    if mode == "status_error":
+                        with patch("os.waitstatus_to_exitcode", side_effect=ValueError("injected status")), \
+                                self.assertRaisesRegex(ValueError, "injected status"):
+                            coord.run_process([sys.executable, "-c", "pass"], self.root, os.environ.copy())
+                    else:
+                        with self.assertRaisesRegex(ChildProcessError, "injected ECHILD"):
+                            coord.run_process([sys.executable, "-c", "pass"], self.root, os.environ.copy())
+                wait_indices = [i for i, e in enumerate(events) if e[0] == "wait4"]
+                self.assertEqual(len(wait_indices), 1, f"double wait4: {events}")
+                wait_idx = wait_indices[0]
+                leader = events[wait_idx][1]
+                post_kills = [e for i, e in enumerate(events) if i > wait_idx and e[0] == "killpg" and e[1] == leader]
+                self.assertEqual(post_kills, [], f"post-reap killpg: {events}")
+                self.assertFalse(coord.cleanup_confirmed)
+
+    def test_late_sigterm_during_final_receipt_never_publishes_complete_serial_or_parallel(self):
+        stages = run_suite.stage_definitions("standalone")
+        expected_by_stage = {name: labels for name, _, _, labels in stages}
+        for jobs in (1, 4):
+            with self.subTest(ghc_jobs=jobs):
+                out = self.root / f"late-sig-j{jobs}"
+                orig_save = run_suite.save_json
+                calls = 0
+
+                def fake_run(stage, argv, env):
+                    stage_out = Path(argv[argv.index("--output") + 1])
+                    self.write_stage_receipt(stage_out, expected_by_stage[stage], complete=True)
+                    return 0
+
+                def inject_term_on_last_stage_save(path, payload):
+                    nonlocal calls
+                    orig_save(path, payload)
+                    if path == out.resolve() / "receipt.json" and len(payload.get("stages", {})) == 2 and not payload.get("complete"):
+                        calls += 1
+                        if calls == 1:
+                            os.kill(os.getpid(), signal.SIGTERM)
+                            os.kill(os.getpid(), signal.SIGINT)
+
+                with patch.object(run_suite, "run_stage_process", side_effect=fake_run), \
+                        patch.object(run_suite, "save_json", side_effect=inject_term_on_last_stage_save), \
+                        patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("MLF_TEST_EXACT", None)
+                    with self.assertRaises(SystemExit) as ctx:
+                        run_suite.main([
+                            "--suite", "design,p123",
+                            "--producer", str(self.producer),
+                            "--source", str(self.source),
+                            "--ghc-jobs", str(jobs),
+                            "--output", str(out),
+                        ])
+                self.assertEqual(ctx.exception.code, 128 + int(signal.SIGTERM))
+                rec = json.loads((out / "receipt.json").read_text(encoding="utf-8"))
+                self.assertFalse(rec["complete"])
+
+    def test_thread_start_and_save_failure_join_writers_before_unlocking_global_lock(self):
+        stages = run_suite.stage_definitions("standalone")
+        expected_by_stage = {name: labels for name, _, _, labels in stages}
+        lock_path = self.lock_dir / ".reproduction.lock"
+
+        for failure_mode in ("second_start", "save_json"):
+            with self.subTest(mode=failure_mode):
+                out = self.root / f"lock-hold-{failure_mode}"
+                ready = self.root / f"writer-{failure_mode}.pid"
+                gc_script = self.root / f"writer-{failure_mode}.py"
+                gc_script.write_text(
+                    "import os, time\n"
+                    "from pathlib import Path\n"
+                    f"Path({str(ready)!r}).write_text(str(os.getpid()))\n"
+                    "time.sleep(60)\n",
+                    encoding="utf-8",
+                )
+                fast_script = self.root / f"fast-{failure_mode}.py"
+                fast_script.write_text(
+                    "import json, sys, time\n"
+                    "from pathlib import Path\n"
+                    f"ready = Path({str(ready)!r})\n"
+                    "end = time.monotonic() + 3.0\n"
+                    "while not ready.is_file() and time.monotonic() < end: time.sleep(0.01)\n"
+                    "out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)\n"
+                    f"(out / 'receipt.json').write_text(json.dumps({{'complete': True, 'checks': {expected_by_stage['p123']!r}}}))\n",
+                    encoding="utf-8",
+                )
+
+                def fake_cmd(stage, args, out_dir, builtin_prefix, *, stage_ghc_jobs=None, lock_dir=None):
+                    if stage == "design":
+                        return [sys.executable, "-B", str(gc_script)]
+                    return [sys.executable, "-B", str(fast_script), str(out_dir / stage)]
+
+                orig_start = threading.Thread.start
+                orig_save = run_suite.save_json
+                starts = 0
+
+                def fail_second_start(self_t):
+                    nonlocal starts
+                    starts += 1
+                    if starts == 2:
+                        end = time.monotonic() + 3.0
+                        while not ready.is_file() and time.monotonic() < end:
+                            time.sleep(0.01)
+                        raise RuntimeError("injected thread start error")
+                    return orig_start(self_t)
+
+                def fail_stage_save(path, payload):
+                    if path == out.resolve() / "receipt.json" and "p123" in payload.get("stages", {}):
+                        raise OSError("injected save failure")
+                    return orig_save(path, payload)
+
+                ctx_mgr = (
+                    patch.object(threading.Thread, "start", fail_second_start)
+                    if failure_mode == "second_start"
+                    else patch.object(run_suite, "save_json", side_effect=fail_stage_save)
+                )
+                with patch.object(run_suite, "stage_command", side_effect=fake_cmd), ctx_mgr, \
+                        patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("MLF_TEST_EXACT", None)
+                    with self.assertRaises((RuntimeError, OSError)):
+                        run_suite.main([
+                            "--suite", "design,p123",
+                            "--producer", str(self.producer),
+                            "--source", str(self.source),
+                            "--ghc-jobs", "4",
+                            "--output", str(out),
+                        ])
+
+                # Immediately probe global lock from another process: writer MUST already be dead!
+                probe = subprocess.run(
+                    [sys.executable, "-c",
+                     "import fcntl, os, sys; "
+                     f"f = open({str(lock_path)!r}, 'a+'); "
+                     "fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); "
+                     f"pid = int(open({str(ready)!r}).read().strip()); "
+                     "alive = True\n"
+                     "try: os.kill(pid, 0)\n"
+                     "except ProcessLookupError: alive = False\n"
+                     "fcntl.flock(f, fcntl.LOCK_UN); f.close(); "
+                     "sys.exit(0 if not alive else 1)"],
+                    check=False,
+                )
+                self.assertEqual(probe.returncode, 0, "global lock released while writer still alive")
+
+    def test_parallel_partial_failure_preserves_completed_checks_in_canonical_order(self):
+        """P2: both serial and parallel preserve verified passed prefix from failed stage, rejecting unknown/duplicate IDs."""
+        import receipt_adapter
+
+        stages = run_suite.stage_definitions("standalone")
+        expected_by_stage = {name: labels for name, _, _, labels in stages}
+        suites = json.loads((run_suite.ROOT / "tests/external-suites.json").read_text(encoding="utf-8"))
+        spec = suites["patricia-controls"]
+        focused_prefix = expected_by_stage["focused"][:2]
+        noisy_focused = [focused_prefix[0], focused_prefix[1], "unknown-bogus-check", focused_prefix[0]]
+        expected_passed_ids = [
+            run_suite.identity(run_suite.PREFIX, f"focused/{lbl}") for lbl in focused_prefix
+        ] + [
+            run_suite.identity(run_suite.PREFIX, f"design/{lbl}") for lbl in expected_by_stage["design"]
+        ]
+        available = [run_suite.identity(run_suite.PREFIX, f"focused/{lbl}") for lbl in expected_by_stage["focused"]] + [
+            run_suite.identity(run_suite.PREFIX, f"design/{lbl}") for lbl in expected_by_stage["design"]
+        ]
+
+        imported_by_jobs = {}
+        for jobs in (1, 4):
+            with self.subTest(ghc_jobs=jobs):
+                out = self.root / f"partial-prefix-j{jobs}"
+                done_design = threading.Event()
+
+                def fake_run(stage, argv, env):
+                    stage_out = Path(argv[argv.index("--output") + 1])
+                    if stage == "design":
+                        self.write_stage_receipt(stage_out, expected_by_stage["design"], complete=True)
+                        done_design.set()
+                        return 0
+                    if jobs > 1:
+                        done_design.wait(timeout=3.0)
+                    self.write_stage_receipt(stage_out, noisy_focused, complete=False)
+                    return 1
+
+                with patch.object(run_suite, "run_stage_process", side_effect=fake_run), \
+                        patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("MLF_TEST_EXACT", None)
+                    with self.assertRaisesRegex(RuntimeError, "focused"):
+                        run_suite.main([
+                            "--suite", "focused,design",
+                            "--producer", str(self.producer),
+                            "--source", str(self.source),
+                            "--ghc-jobs", str(jobs),
+                            "--output", str(out),
+                        ])
+                rec = json.loads((out / "receipt.json").read_text(encoding="utf-8"))
+                self.assertFalse(rec["complete"])
+                self.assertEqual(rec["failed_stage"], "focused")
+                evidence = {"expected_ids": list(available), "started_ids": [], "results": []}
+                receipt_adapter.import_results(
+                    out / "receipt.json", None, spec, evidence, 1, set(available), exact=None
+                )
+                passed_ids = [r["id"] for r in evidence["results"] if r["status"] == "pass"]
+                imported_by_jobs[jobs] = passed_ids
+                if jobs == 1:
+                    # Serial stops at focused before reaching design; still retains verified focused prefix.
+                    self.assertEqual(
+                        passed_ids,
+                        [run_suite.identity(run_suite.PREFIX, f"focused/{lbl}") for lbl in focused_prefix],
+                    )
+                else:
+                    # Parallel retains BOTH completed design AND verified focused prefix in canonical order.
+                    self.assertEqual(passed_ids, expected_passed_ids)
+
+        # P2-3 negative controls: non-list checks container and skipped-first pseudo-prefix must yield 0 passes.
+        for bad_label, bad_checks in (
+            ("dict-container", {expected_by_stage["focused"][0]: False}),
+            ("missing-first-item", [expected_by_stage["focused"][1]]),
+        ):
+            with self.subTest(bad_checks=bad_label):
+                out_bad = self.root / f"bad-prefix-{bad_label}"
+
+                def fake_bad(stage, argv, env):
+                    stage_out = Path(argv[argv.index("--output") + 1])
+                    stage_out.mkdir(parents=True, exist_ok=True)
+                    (stage_out / "receipt.json").write_text(
+                        json.dumps({"complete": False, "checks": bad_checks}) + "\n", encoding="utf-8"
+                    )
+                    return 1
+
+                with patch.object(run_suite, "run_stage_process", side_effect=fake_bad), \
+                        patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("MLF_TEST_EXACT", None)
+                    with self.assertRaisesRegex(RuntimeError, "focused"):
+                        run_suite.main([
+                            "--suite", "focused",
+                            "--producer", str(self.producer),
+                            "--source", str(self.source),
+                            "--ghc-jobs", "1",
+                            "--output", str(out_bad),
+                        ])
+                rec = json.loads((out_bad / "receipt.json").read_text(encoding="utf-8"))
+                self.assertFalse(rec["complete"])
+                self.assertEqual(rec["checks"], [], f"{bad_label} must not emit fabricated pass rows")
+
+    def test_tainted_workspace_blocks_serial_single_concurrent_and_preserves_marker(self):
+        """P1-2: isolated lock root; existing taint marker blocks serial/single/concurrent & standalone without mutating marker."""
+        taint_path = self.lock_dir / run_suite.TAINT_FILENAME
+        taint_path.parent.mkdir(parents=True, exist_ok=True)
+        sentinel = "prior-unconfirmed-attempt-keep-me\n"
+        taint_path.write_text(sentinel, encoding="utf-8")
+        for suite_arg, jobs in (("design", "1"), ("design,focused", "1"), ("design,focused", "4")):
+            with self.subTest(suite=suite_arg, jobs=jobs), \
+                    patch.object(run_suite, "run_stage_process") as launch, \
+                    patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MLF_TEST_EXACT", None)
+                with self.assertRaisesRegex(RuntimeError, "tainted"):
+                    run_suite.main([
+                        "--suite", suite_arg,
+                        "--producer", str(self.producer),
+                        "--source", str(self.source),
+                        "--ghc-jobs", jobs,
+                        "--output", str(self.root / f"taint-{suite_arg.replace(',', '_')}-j{jobs}"),
+                    ])
+                launch.assert_not_called()
+                self.assertEqual(taint_path.read_text(encoding="utf-8"), sentinel)
+
+        # Standalone caller passing --lock-dir without valid suite token must be rejected.
+        res = subprocess.run(
+            [sys.executable, "-B", str(run_suite.HERE / "run_fingerprint.py"),
+             "--producer", str(self.producer), "--source", str(run_suite.ROOT),
+             "--output", str(self.root / "fp-bypass"), "--lock-dir", str(self.root / "fake-lock")],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--lock-dir is reserved", res.stderr)
+
+        # Standalone child script with default global lock must also reject tainted workspace (isolated ROOT).
+        fake_root = self.root / "fake-repo"
+        (fake_root / ".mlf-build").mkdir(parents=True)
+        (fake_root / "tools").symlink_to(run_suite.ROOT / "tools")
+        (fake_root / ".mlf-build" / run_suite.TAINT_FILENAME).write_text(sentinel, encoding="utf-8")
+        probe = subprocess.run(
+            [sys.executable, "-B", "-c",
+             f"import sys; from pathlib import Path; "
+             f"sys.path.insert(0, {str(run_suite.HERE)!r}); "
+             f"import run_fingerprint as rf; "
+             f"rf.ROOT = Path({str(fake_root)!r}); "
+             f"sys.argv = ['run_fingerprint.py', '--producer', {str(self.producer)!r}, "
+             f"'--source', {str(run_suite.ROOT)!r}, '--output', {str(self.root / 'fp-taint')!r}]; "
+             f"rf.main()"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(probe.returncode, 0)
+        self.assertIn("tainted", probe.stderr)
+        self.assertEqual((fake_root / ".mlf-build" / run_suite.TAINT_FILENAME).read_text(encoding="utf-8"), sentinel)
+
+    def test_watcher_oserror_keeps_launch_unconfirmed_and_retains_taint_marker(self):
+        """P1-2: watcher OSError skips token/clean confirmation, leaving taint marker on disk."""
+        out = self.root / "watcher-err-out"
+        taint_path = self.lock_dir / run_suite.TAINT_FILENAME
+        stage_script = self.root / "slow_stage.py"
+        stage_script.write_text("import time; time.sleep(60)\n", encoding="utf-8")
+
+        def fake_cmd(stage, args, out_dir, builtin_prefix, *, stage_ghc_jobs=None, lock_dir=None):
+            return [sys.executable, "-B", str(stage_script)]
+
+        if hasattr(os, "waitid"):
+            watch_patch = patch("os.waitid", side_effect=OSError("injected waitid error"))
+        else:
+            class _BadKqueue:
+                def control(self, *_a, **_kw):
+                    raise OSError("injected kqueue error")
+
+                def close(self):
+                    pass
+
+            watch_patch = patch.object(run_suite.select_mod, "kqueue", return_value=_BadKqueue())
+
+        with patch.object(run_suite, "stage_command", side_effect=fake_cmd), \
+                watch_patch, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MLF_TEST_EXACT", None)
+            with self.assertRaisesRegex(OSError, "injected"):
+                run_suite.main([
+                    "--suite", "design",
+                    "--producer", str(self.producer),
+                    "--source", str(self.source),
+                    "--ghc-jobs", "1",
+                    "--output", str(out),
+                ])
+        self.assertTrue(taint_path.is_file(), "taint marker was wrongly deleted after unconfirmed watcher OSError")
+
+    def test_sigterm_before_or_during_final_complete_replace_exits_143_without_pass(self):
+        """P1-1: SIGTERM after complete=true tmp write or during replace exits 143, prints no PASS, leaves complete=false."""
+        stages = run_suite.stage_definitions("standalone")
+        expected_by_stage = {name: labels for name, _, _, labels in stages}
+        for jobs in (1, 4):
+            for inject_point in ("after_write", "during_replace", "control"):
+                with self.subTest(ghc_jobs=jobs, inject_point=inject_point):
+                    out = self.root / f"commit-j{jobs}-{inject_point}"
+                    orig_write_text = Path.write_text
+                    orig_replace = Path.replace
+                    injected = [False]
+
+                    def fake_run(stage, argv, env):
+                        stage_out = Path(argv[argv.index("--output") + 1])
+                        self.write_stage_receipt(stage_out, expected_by_stage[stage], complete=True)
+                        return 0
+
+                    def _is_final_complete_payload(text):
+                        obj = json.loads(text)
+                        return (
+                            isinstance(obj, dict)
+                            and obj.get("complete") is True
+                            and set(obj.get("stages", {}).keys()) == {"design", "p123"}
+                        )
+
+                    def hooked_write_text(self_path, data, *a, **kw):
+                        res = orig_write_text(self_path, data, *a, **kw)
+                        if (
+                            inject_point == "after_write"
+                            and not injected[0]
+                            and self_path == out.resolve() / "receipt.json.tmp"
+                            and _is_final_complete_payload(data)
+                        ):
+                            injected[0] = True
+                            os.kill(os.getpid(), signal.SIGTERM)
+                        return res
+
+                    def hooked_replace(self_path, target):
+                        if (
+                            inject_point == "during_replace"
+                            and not injected[0]
+                            and self_path == out.resolve() / "receipt.json.tmp"
+                            and Path(target) == out.resolve() / "receipt.json"
+                            and _is_final_complete_payload(self_path.read_text(encoding="utf-8"))
+                        ):
+                            injected[0] = True
+                            os.kill(os.getpid(), signal.SIGTERM)
+                        return orig_replace(self_path, target)
+
+                    stdout_buf = io.StringIO()
+                    with patch.object(run_suite, "run_stage_process", side_effect=fake_run), \
+                            patch.object(Path, "write_text", hooked_write_text), \
+                            patch.object(Path, "replace", hooked_replace), \
+                            patch("sys.stdout", stdout_buf), \
+                            patch.dict(os.environ, {}, clear=False):
+                        os.environ.pop("MLF_TEST_EXACT", None)
+                        argv = [
+                            "--suite", "design,p123",
+                            "--producer", str(self.producer),
+                            "--source", str(self.source),
+                            "--ghc-jobs", str(jobs),
+                            "--output", str(out),
+                        ]
+                        if inject_point == "control":
+                            rc = run_suite.main(argv)
+                            self.assertEqual(rc, 0)
+                            self.assertIn("PASS Patricia controls:", stdout_buf.getvalue())
+                            rec = json.loads((out / "receipt.json").read_text(encoding="utf-8"))
+                            self.assertTrue(rec["complete"])
+                        else:
+                            with self.assertRaises(SystemExit) as ctx:
+                                run_suite.main(argv)
+                            self.assertTrue(injected[0], f"failed to inject {inject_point}")
+                            self.assertEqual(ctx.exception.code, 128 + int(signal.SIGTERM))
+                            self.assertNotIn("PASS Patricia controls:", stdout_buf.getvalue())
+                            rec = json.loads((out / "receipt.json").read_text(encoding="utf-8"))
+                            self.assertFalse(rec["complete"])
+                            self.assertFalse((out / "receipt.json.tmp").exists())
+
+        # Simultaneous non-cancel stage exception + external signal must preserve original error and exit 128+sig.
+        out_mix = self.root / "stage-err-plus-sig"
+
+        def fail_with_sig(stage, argv, env):
+            os.kill(os.getpid(), signal.SIGTERM)
+            raise RuntimeError("boom-stage-error")
+
+        err_buf = io.StringIO()
+        with patch.object(run_suite, "run_stage_process", side_effect=fail_with_sig), \
+                patch("sys.stderr", err_buf), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MLF_TEST_EXACT", None)
+            with self.assertRaises(SystemExit) as ctx:
+                run_suite.main([
+                    "--suite", "design",
+                    "--producer", str(self.producer),
+                    "--source", str(self.source),
+                    "--ghc-jobs", "1",
+                    "--output", str(out_mix),
+                ])
+        self.assertEqual(ctx.exception.code, 128 + int(signal.SIGTERM))
+        self.assertIn("boom-stage-error", err_buf.getvalue())
+        rec = json.loads((out_mix / "receipt.json").read_text(encoding="utf-8"))
+        self.assertFalse(rec["complete"])
+        self.assertIn("boom-stage-error", rec["error"])
+
+        # P2-1: publish_complete_receipt must restore caller's prior sigmask (e.g. pre-blocked SIGINT).
+        if hasattr(signal, "pthread_sigmask"):
+            saved_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+            try:
+                coord = run_suite._StageCoordinator()
+                rf = self.root / "sigmask-receipt.json"
+                rec_sm = {"complete": False, "stages": {}}
+                run_suite.publish_complete_receipt(rf, rec_sm, coord, 0.1)
+                current_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+                self.assertIn(signal.SIGINT, current_mask)
+                self.assertTrue(rec_sm["complete"])
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, saved_mask)
+
+    def test_kqueue_fallback_branch_without_waitid_and_selection_preserved(self):
+        """P1-4: hiding os.waitid exercises select_mod.kqueue() without shadowing receipt_selection.select."""
+        self.assertIsNot(run_suite.select_mod, run_suite.select)
+        had_waitid = hasattr(os, "waitid")
+        orig_waitid = getattr(os, "waitid", None)
+        if had_waitid:
+            delattr(os, "waitid")
+        try:
+            coord = run_suite._StageCoordinator(cancel_grace=0.1)
+            if hasattr(run_suite.select_mod, "kqueue"):
+                # Real kernel kqueue path (macOS / BSD).
+                rc = coord.run_process([sys.executable, "-c", "raise SystemExit(0)"], self.root, os.environ.copy())
+                self.assertEqual(rc, 0)
+                self.assertTrue(coord.cleanup_confirmed)
+            else:
+                # Linux lacks kernel kqueue; inject a minimal fake onto select_mod to verify
+                # unshadowed import separation and kqueue branch dispatch (not kernel kqueue).
+                kqueue_calls = []
+
+                class _FakeKqueue:
+                    def __init__(self):
+                        self.pid = None
+                        self.closed = False
+
+                    def control(self, changelist, max_events, timeout=None):
+                        if changelist:
+                            self.pid = changelist[0][0]
+                            kqueue_calls.append(("register", self.pid))
+                            return []
+                        kqueue_calls.append(("poll", self.pid))
+                        # Poll non-reaping via saved orig_waitid so real child finishes before returning event.
+                        if orig_waitid is not None and self.pid is not None:
+                            if orig_waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                                return [("exited", self.pid)]
+                            time.sleep(0.01)
+                            return []
+                        return [("exited", self.pid)]
+
+                    def close(self):
+                        self.closed = True
+                        kqueue_calls.append(("close", self.pid))
+
+                def _fake_kevent(ident, *, filter, flags, fflags):
+                    return (ident, filter, flags, fflags)
+
+                with patch.object(run_suite.select_mod, "kqueue", _FakeKqueue, create=True), \
+                        patch.object(run_suite.select_mod, "kevent", _fake_kevent, create=True), \
+                        patch.object(run_suite.select_mod, "KQ_FILTER_PROC", 1, create=True), \
+                        patch.object(run_suite.select_mod, "KQ_EV_ADD", 2, create=True), \
+                        patch.object(run_suite.select_mod, "KQ_NOTE_EXIT", 4, create=True):
+                    rc = coord.run_process([sys.executable, "-c", "raise SystemExit(0)"], self.root, os.environ.copy())
+                self.assertEqual(rc, 0)
+                self.assertTrue(coord.cleanup_confirmed)
+                self.assertTrue(any(tag == "register" for tag, _ in kqueue_calls), kqueue_calls)
+                self.assertTrue(any(tag == "close" for tag, _ in kqueue_calls), kqueue_calls)
+        finally:
+            if had_waitid:
+                setattr(os, "waitid", orig_waitid)
+
+        # Ensure receipt_selection.select still powers --framework-list and exact selection.
+        buf = io.StringIO()
+        exact = run_suite.identity(run_suite.PREFIX, "design/" + run_suite.run_design_controls.LABELS[0])
+        with patch.dict(os.environ, {"MLF_TEST_ID_PREFIX": run_suite.PREFIX, "MLF_TEST_EXACT": exact}), \
+                patch("sys.stdout", buf):
+            self.assertEqual(run_suite.main(["--framework-list"]), 0)
+        self.assertEqual(json.loads(buf.getvalue()), [exact])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux PR_SET_CHILD_SUBREAPER tree enforcement")
+    def test_linux_concurrent_launches_confirm_individually_and_clear_taint_only_when_all_finish(self):
+        """P1-1: sibling B still active must NOT fail healthy A; global cleanup_confirmed turns True only after B exits."""
+        coord = run_suite._StageCoordinator(token_dir=self.root / "conc-tokens")
+        b_ready = self.root / "b.ready"
+        b_release = self.root / "b.release"
+        b_script = self.root / "stage_b.py"
+        b_script.write_text(
+            "import time; from pathlib import Path\n"
+            f"Path({str(b_ready)!r}).write_text('ready', encoding='utf-8')\n"
+            f"end = time.monotonic() + 5.0\n"
+            f"while not Path({str(b_release)!r}).is_file() and time.monotonic() < end: time.sleep(0.01)\n",
+            encoding="utf-8",
+        )
+        b_rc = []
+        b_err = []
+
+        def run_b():
+            try:
+                b_rc.append(coord.run_process([sys.executable, "-B", str(b_script)], self.root, os.environ.copy()))
+            except BaseException as exc:
+                b_err.append(exc)
+
+        t_b = threading.Thread(target=run_b)
+        t_b.start()
+        try:
+            end = time.monotonic() + 3.0
+            while not b_ready.is_file() and time.monotonic() < end:
+                time.sleep(0.01)
+            self.assertTrue(b_ready.is_file(), "stage B did not start")
+            # A finishes cleanly while B is still running -> A MUST return 0, global still unconfirmed!
+            rc_a = coord.run_process([sys.executable, "-B", "-c", "raise SystemExit(0)"], self.root, os.environ.copy())
+            self.assertEqual(rc_a, 0)
+            self.assertFalse(coord.cleanup_confirmed, "global cleanup_confirmed must stay False while B is running")
+        finally:
+            b_release.write_text("go", encoding="utf-8")
+            t_b.join(timeout=5.0)
+        self.assertEqual(b_err, [])
+        self.assertEqual(b_rc, [0])
+        self.assertTrue(coord.cleanup_confirmed, "global cleanup_confirmed must become True once both A and B finish")
+
+        # Missing token (launcher exits without writing token) must fail this launch AND keep taint on disk.
+        out_missing = self.root / "missing-token-out"
+        taint_path = self.lock_dir / run_suite.TAINT_FILENAME
+        with patch.object(run_suite, "_has_valid_token", return_value=False), \
+                patch.object(run_suite, "stage_command", return_value=[sys.executable, "-B", "-c", "raise SystemExit(0)"]), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MLF_TEST_EXACT", None)
+            with self.assertRaisesRegex(RuntimeError, "failed to confirm ECHILD"):
+                run_suite.main([
+                    "--suite", "design",
+                    "--producer", str(self.producer),
+                    "--source", str(self.source),
+                    "--ghc-jobs", "1",
+                    "--output", str(out_missing),
+                ])
+        self.assertTrue(taint_path.is_file(), "missing reaped token must retain taint marker")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux PR_SET_CHILD_SUBREAPER tree enforcement")
+    def test_linux_subreaper_reaps_escaped_grandchild_when_stage_exits_early(self):
+        ready = self.root / "escaped-gc.pid"
+        stage_script = self.root / "early_exit_stage.py"
+        stage_script.write_text(
+            "import os, signal, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "gc = subprocess.Popen([sys.executable, '-c', "
+            f"\"import os, signal, time; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"Path({str(ready)!r}).write_text(str(os.getpid())); time.sleep(60)\"], start_new_session=True)\n"
+            f"end = time.monotonic() + 3.0\n"
+            f"while not Path({str(ready)!r}).is_file() and time.monotonic() < end: time.sleep(0.01)\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        coord = run_suite._StageCoordinator(token_dir=self.root / "tokens")
+        rc = coord.run_process([sys.executable, "-B", str(stage_script)], self.root, os.environ.copy())
+        self.assertEqual(rc, 126, "subreaper must fail closed when a detached descendant outlives stage")
+        self.assertTrue(coord.cleanup_confirmed)
+        self.assertTrue(ready.is_file())
+        self.assertTrue(self._pid_dead(int(ready.read_text(encoding="utf-8").strip())))
 
 
 if __name__ == "__main__":

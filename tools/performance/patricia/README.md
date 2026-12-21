@@ -59,9 +59,15 @@ output and empty stderr. The focused receipt records build plus execution
 time per check in `command_seconds`. Shared compilation time is charged to
 the first program that needs it.
 
-`--ghc-jobs` accepts 1 (the default), 2 or 4 module workers for focused and
-design builds. CI uses four. The executables and source type checks still
-run serially. Design keeps separate fresh O0, O2 and O2-narrow builds.
+`--ghc-jobs` accepts 1 (the default), 2 or 4 total worker slots. CI uses four.
+When `--ghc-jobs 1` or only a single stage is selected, `run_suite.py` runs
+serially (and a single `focused` or `design` stage retains the full `--ghc-jobs`
+GHC worker count). When `--ghc-jobs > 1` across multiple stages, `run_suite.py`
+acquires `.mlf-build/.reproduction.lock` once at the suite level and schedules
+disjoint stages concurrently within the `--ghc-jobs` slot budget (`design` and
+`focused` take 2 slots / `-j2` at budget 4 or 1 slot / `-j1` at budget 2; the
+remaining single-core stages take 1 slot each, preserving `builtin -> files`).
+Design keeps separate fresh O0, O2 and O2-narrow builds.
 
 ### Independent checks
 

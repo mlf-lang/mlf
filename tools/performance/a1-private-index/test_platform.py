@@ -444,6 +444,8 @@ class RunnerAccounting(unittest.TestCase):
                 process_groups.side_effect = group_replies
             stack.enter_context(mock.patch.object(HELPER.threading, 'Event', Event))
             stack.enter_context(mock.patch.object(HELPER.threading, 'Thread', Thread))
+            stack.enter_context(mock.patch.object(HELPER, '_wait_exit_without_reap', return_value=None))
+            stack.enter_context(mock.patch.object(HELPER, '_wait_exit_bounded', return_value=True))
             stack.enter_context(mock.patch.object(HELPER.subprocess, 'Popen', side_effect=popen))
             stack.enter_context(mock.patch.object(HELPER.os, 'wait4', return_value=(321, wait_status, usage)))
             setrlimit = stack.enter_context(mock.patch.object(HELPER.resource, 'setrlimit'))
@@ -593,6 +595,174 @@ class RunnerAccounting(unittest.TestCase):
         self.assertIsNotNone(failure)
         self.assertFalse(receipt['complete'])
         self.assertEqual(receipt['exit_code'], 3)
+
+    def test_exception_between_popen_and_thread_start_kills_and_reaps_child(self):
+        """Eliminate Popen -> try window: SystemExit/RuntimeError on Thread.start kills & reaps."""
+        usage = types.SimpleNamespace(ru_utime=0.1, ru_stime=0.05, ru_maxrss=10, ru_nvcsw=1, ru_nivcsw=1)
+        limits = {'address_space_per_process_bytes': 64 * 1024**2,
+                  'host_available_floor_bytes': 1, 'disk_free_floor_bytes': 1,
+                  'process_tree_rss_bytes': 5120, 'max_work_bytes': 1024**2, 'wall_seconds': 30}
+        events = []
+
+        class FailingThread:
+            def __init__(self, target, daemon):
+                pass
+            def start(self):
+                raise SystemExit(143)
+
+        def popen(argv, **kwargs):
+            return types.SimpleNamespace(pid=444, returncode=None)
+
+        def traced_killpg(pgid, sig):
+            events.append(('killpg', pgid, sig))
+
+        def traced_wait4(pid, opts):
+            events.append(('wait4', pid))
+            return (444, 9, usage)
+
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            stack.enter_context(mock.patch.object(HELPER.sys, 'platform', 'linux'))
+            stack.enter_context(mock.patch.object(HELPER, 'memory_available', return_value=1024**3))
+            stack.enter_context(mock.patch.object(HELPER, 'process_group', return_value=[]))
+            stack.enter_context(mock.patch.object(HELPER.threading, 'Thread', FailingThread))
+            stack.enter_context(mock.patch.object(HELPER, '_wait_exit_bounded', return_value=True))
+            stack.enter_context(mock.patch.object(HELPER.subprocess, 'Popen', side_effect=popen))
+            stack.enter_context(mock.patch.object(HELPER.os, 'killpg', side_effect=traced_killpg))
+            stack.enter_context(mock.patch.object(HELPER.os, 'wait4', side_effect=traced_wait4))
+            with self.assertRaises(SystemExit) as ctx:
+                HELPER.Runner(root, limits).run(['mock-compiler'], root, root / 'command')
+            self.assertEqual(ctx.exception.code, 143)
+            receipt = json.loads((root / 'command/command.json').read_text())
+            self.assertFalse(receipt['complete'])
+            self.assertTrue(receipt['child_reaped'])
+            self.assertEqual(events, [('killpg', 444, signal.SIGKILL), ('wait4', 444)])
+
+    def test_exception_after_observer_sees_exit_before_thread_started_flag_kills_strictly_before_wait4(self):
+        """P1-2: observer never reaps; even if SystemExit interrupts thread.start(), wait4 runs once after killpg."""
+        usage = types.SimpleNamespace(ru_utime=0.1, ru_stime=0.05, ru_maxrss=10, ru_nvcsw=1, ru_nivcsw=1)
+        limits = {'address_space_per_process_bytes': 64 * 1024**2,
+                  'host_available_floor_bytes': 1, 'disk_free_floor_bytes': 1,
+                  'process_tree_rss_bytes': 5120, 'max_work_bytes': 1024**2, 'wall_seconds': 30}
+        events = []
+
+        class InterruptedAfterObserveThread:
+            def __init__(self, target, daemon):
+                self.target = target
+            def start(self):
+                # Background observer finishes WNOWAIT/kqueue before SystemExit hits before thread_started = True.
+                self.target()
+                raise SystemExit(143)
+            def join(self):
+                pass
+
+        def popen(argv, **kwargs):
+            return types.SimpleNamespace(pid=445, returncode=None)
+
+        def traced_killpg(pgid, sig):
+            events.append(('killpg', pgid, sig))
+
+        def traced_wait4(pid, opts):
+            events.append(('wait4', pid))
+            return (445, 0, usage)
+
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            stack.enter_context(mock.patch.object(HELPER.sys, 'platform', 'linux'))
+            stack.enter_context(mock.patch.object(HELPER, 'memory_available', return_value=1024**3))
+            stack.enter_context(mock.patch.object(HELPER, 'process_group', return_value=[]))
+            stack.enter_context(mock.patch.object(HELPER, '_wait_exit_without_reap', return_value=None))
+            stack.enter_context(mock.patch.object(HELPER, '_wait_exit_bounded', return_value=True))
+            stack.enter_context(mock.patch.object(HELPER.threading, 'Thread', InterruptedAfterObserveThread))
+            stack.enter_context(mock.patch.object(HELPER.subprocess, 'Popen', side_effect=popen))
+            stack.enter_context(mock.patch.object(HELPER.os, 'killpg', side_effect=traced_killpg))
+            stack.enter_context(mock.patch.object(HELPER.os, 'wait4', side_effect=traced_wait4))
+            with self.assertRaises(SystemExit) as ctx:
+                HELPER.Runner(root, limits).run(['mock-compiler'], root, root / 'command')
+            self.assertEqual(ctx.exception.code, 143)
+            receipt = json.loads((root / 'command/command.json').read_text())
+            self.assertFalse(receipt['complete'])
+            self.assertTrue(receipt['child_reaped'])
+            self.assertEqual(events, [('killpg', 445, signal.SIGKILL), ('wait4', 445)])
+
+    def test_child_exiting_during_guard_save_still_kills_strictly_before_single_wait4(self):
+        """P1-2 barrier: child exits while main thread is in save(); all killpg/kill strictly precede wait4."""
+        limits = {'address_space_per_process_bytes': 64 * 1024**2,
+                  'host_available_floor_bytes': 1, 'disk_free_floor_bytes': 1,
+                  'process_tree_rss_bytes': 1, 'max_work_bytes': 1024**2, 'wall_seconds': 30}
+        events = []
+        orig_save = HELPER.save
+        orig_wait4 = HELPER.os.wait4
+        orig_kill_group = HELPER.kill_group
+        orig_killpg = HELPER.os.killpg
+        orig_kill = HELPER.os.kill
+        orig_observe = HELPER._wait_exit_without_reap
+        observed_exit = HELPER.threading.Event()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release = root / 'release.flag'
+            child_script = root / 'exit_on_flag.py'
+            child_script.write_text(
+                f"import time; from pathlib import Path\n"
+                f"flag = Path({str(release)!r})\n"
+                f"end = time.monotonic() + 5.0\n"
+                f"while not flag.is_file() and time.monotonic() < end: time.sleep(0.01)\n",
+                encoding='utf-8',
+            )
+            save_hits = [0]
+
+            def hooked_observe(pid):
+                orig_observe(pid)
+                observed_exit.set()
+
+            def hooked_save(path, payload):
+                save_hits[0] += 1
+                # Second save is the pre-cleanup guard save in finally: release child and wait
+                # until the background observer confirms exit BEFORE save() returns!
+                if save_hits[0] == 2 and payload.get('reason'):
+                    release.write_text('go', encoding='utf-8')
+                    self.assertTrue(observed_exit.wait(3.0), 'observer did not see child exit during save')
+                return orig_save(path, payload)
+
+            def traced_kill_group(pgid, *a, **kw):
+                events.append(('kill_group', pgid))
+                return orig_kill_group(pgid, *a, **kw)
+
+            def traced_killpg(pgid, sig):
+                events.append(('killpg', pgid, sig))
+                return orig_killpg(pgid, sig)
+
+            def traced_kill(pid, sig):
+                events.append(('kill', pid, sig))
+                return orig_kill(pid, sig)
+
+            def traced_wait4(pid, opts):
+                events.append(('wait4', pid))
+                return orig_wait4(pid, opts)
+
+            with mock.patch.object(HELPER, 'save', side_effect=hooked_save), \
+                 mock.patch.object(HELPER, '_wait_exit_without_reap', side_effect=hooked_observe), \
+                 mock.patch.object(HELPER, 'kill_group', side_effect=traced_kill_group), \
+                 mock.patch.object(HELPER.os, 'killpg', side_effect=traced_killpg), \
+                 mock.patch.object(HELPER.os, 'kill', side_effect=traced_kill), \
+                 mock.patch.object(HELPER.os, 'wait4', side_effect=traced_wait4):
+                with self.assertRaisesRegex(RuntimeError, 'command failed/guarded'):
+                    HELPER.Runner(root, limits).run(
+                        [sys.executable, '-B', str(child_script)], root, root / 'command'
+                    )
+            wait_indices = [i for i, e in enumerate(events) if e[0] == 'wait4']
+            self.assertEqual(len(wait_indices), 1, f'expected exactly 1 wait4: {events}')
+            wait_idx = wait_indices[0]
+            post_signals = [e for i, e in enumerate(events) if i > wait_idx and e[0] in ('kill_group', 'killpg', 'kill')]
+            self.assertEqual(post_signals, [], f'signals sent after wait4: {events}')
+            self.assertTrue(any(i < wait_idx and e[0] == 'kill_group' for i, e in enumerate(events)), events)
+            if sys.platform == 'linux':
+                self.assertTrue(any(i < wait_idx and e[0] == 'killpg' for i, e in enumerate(events)), events)
+            receipt = json.loads((root / 'command/command.json').read_text())
+            self.assertEqual(receipt['reason'], 'process-tree RSS limit')
+            self.assertTrue(receipt['child_reaped'])
+            self.assertFalse(receipt['complete'])
 
 
 if __name__ == '__main__':

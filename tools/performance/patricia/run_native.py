@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise compiled Int64 Patricia operations against an independent dict/set model."""
 from pathlib import Path
-import argparse,json,random,shlex,shutil,subprocess,sys,types
+import argparse,json,os,random,shlex,shutil,signal,subprocess,sys,types
 ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT/'tools/testing'))
 from receipt_selection import inventory_json, select
@@ -123,7 +123,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     listing = '--framework-list' in sys.argv[1:]
     p.add_argument('--framework-list', action='store_true')
-    p.add_argument('--producer',type=Path,required=not listing);p.add_argument('--source',type=Path,default=ROOT);p.add_argument('--output',type=Path,required=not listing);p.add_argument('--mode',choices=['standalone','installed','both'],default='standalone');p.add_argument('--clang',default='/usr/bin/clang');p.add_argument('--runtime-source',type=Path,help='Exact runtime C source; defaults to SOURCE/runtime/mlf_runtime.c')
+    p.add_argument('--producer',type=Path,required=not listing);p.add_argument('--source',type=Path,default=ROOT);p.add_argument('--output',type=Path,required=not listing);p.add_argument('--mode',choices=['standalone','installed','both'],default='standalone');p.add_argument('--clang',default='/usr/bin/clang');p.add_argument('--runtime-source',type=Path,help='Exact runtime C source; defaults to SOURCE/runtime/mlf_runtime.c');p.add_argument('--lock-dir',type=Path,default=None)
     a=p.parse_args()
     labels = case_labels(a.mode)
     exact = select(PREFIX, labels)
@@ -157,8 +157,21 @@ def main():
         H.require(b'selected-payload' in stderr and b'unselected' not in stderr if failure else not stderr,'payload demand '+label)
         record['checks'].append(label);save()
     save()
+    def _handle_sigterm(signum, _frame):
+        raise SystemExit(128 + int(signum))
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm) if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL else None
+    if a.lock_dir is None:
+        lock_dir = ROOT/'.mlf-build'
+    else:
+        token = os.environ.get('MLF_PATRICIA_SUITE_LOCK_TOKEN', '')
+        owner_file = a.lock_dir.resolve().parent / '.suite-owner'
+        if not token or not owner_file.is_file() or owner_file.read_text(encoding='utf-8').strip() != token:
+            raise ValueError('--lock-dir is reserved for managed patricia/run_suite.py invocations')
+        lock_dir = a.lock_dir.resolve()
     try:
-        with H.SerialLock(ROOT/'.mlf-build'):
+        with H.SerialLock(lock_dir):
+            if a.lock_dir is None and os.path.lexists(lock_dir / '.patricia-suite.tainted'):
+                raise RuntimeError('Patricia workspace is tainted by an unconfirmed prior cleanup: ' + str(lock_dir / '.patricia-suite.tainted'))
             if any(label.startswith('ghc-') for label in planned):
                 objects=out/'objects';shutil.copytree(producer/'objects',objects);flags=[]
                 for token in auth['flags']:flags.append(str(objects) if token==str(producer/'objects') else token)
@@ -198,6 +211,9 @@ def main():
                     H.require(b''.join(outputs)==expected,'complete native output '+mode)
             H.check_pins(pins);H.require(H.authenticate(producer,source)==auth,'ordinary producer unchanged');record['complete']=True
     except BaseException as error:record['error']=repr(error);raise
-    finally:save()
+    finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        save()
     print('PASS compiled Patricia signed keys, bulk/rank operations and lazy payloads: '+str(inventory),flush=True)
 if __name__=='__main__':main()
