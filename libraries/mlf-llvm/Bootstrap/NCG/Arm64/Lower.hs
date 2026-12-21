@@ -101,8 +101,7 @@ bump env d bytes mask yes no =
             check =
               if mask == 1
                 then []
-                else
-                  [AUBFX guardReg index 4 6, ACmpI guardReg (countLeadingZerosInt mask), ACond CHI no]
+                else [AUBFX guardReg index 4 6, ACmpI guardReg (countLeadingZerosInt mask), ACond CHI no]
          in L.concat
               [ [AAddress state "mlf_nursery_fast", ALdp raw index state 0],
                 capacity,
@@ -411,8 +410,8 @@ planFunction = planFunctionFor DarwinArm64ABI
 -- switching clocks. No instrumentation is needed in normal builds.
 data Assigned = Assigned Ranges Plan
 
-assignMachineFor :: Arm64ABI -> MachineFunction -> Either String Assigned
-assignMachineFor variant fn =
+assignMachineWith :: Arm64ABI -> Verify.ReturnPolicy -> MachineFunction -> Either String Assigned
+assignMachineWith variant policy fn =
   let finish live@(Ranges _ across) predecessors sorted = case planFunctionFor variant fn predecessors sorted across of
         Left err -> Left err
         Right plan -> case plan of
@@ -420,11 +419,14 @@ assignMachineFor variant fn =
             case Verify.verifyOrdered saved sorted across alloc of
               Left err -> Left err
               Right () -> Right (Assigned live plan)
-   in case Dense.prepare fn of
+   in case Dense.prepareWith policy fn of
         Just (Dense.Dense live sorted predecessors) -> finish live predecessors sorted
-        Nothing -> case Verify.verifyAnalysis fn of
+        Nothing -> case Verify.verifyAnalysisWith policy fn of
           Left err -> Left err
           Right (Analysis live _ predecessors _ _) -> finish live predecessors (orderIntervals live)
+
+assignMachineFor :: Arm64ABI -> MachineFunction -> Either String Assigned
+assignMachineFor variant = assignMachineWith variant Verify.OptInPublicPair
 
 assignMachine :: MachineFunction -> Either String Assigned
 assignMachine = assignMachineFor DarwinArm64ABI
@@ -436,18 +438,30 @@ emitAssignedFor variant fn (Assigned live (Plan alloc frame _ transient)) =
 emitAssigned :: MachineFunction -> Assigned -> Either String F.Positioned
 emitAssigned = emitAssignedFor DarwinArm64ABI
 
+positionMachineWith :: Arm64ABI -> Verify.ReturnPolicy -> MachineFunction -> Either String F.Positioned
+positionMachineWith variant policy fn = L.bindEither (assignMachineWith variant policy fn) (emitAssignedFor variant fn)
+
 positionMachineFor :: Arm64ABI -> MachineFunction -> Either String F.Positioned
-positionMachineFor variant fn = L.bindEither (assignMachineFor variant fn) (emitAssignedFor variant fn)
+positionMachineFor variant = positionMachineWith variant Verify.OptInPublicPair
 
 positionMachine :: MachineFunction -> Either String F.Positioned
 positionMachine = positionMachineFor DarwinArm64ABI
 
+lowerPositionedWith :: Arm64ABI -> Verify.ReturnPolicy -> LowFunction -> Either String F.Positioned
+lowerPositionedWith variant policy fn = case fn of
+  LowFunction name public _ rets _ ->
+    let publicRejected = case policy of
+          Verify.StrictReturns _ -> public && L.length rets > 1
+          Verify.OptInPublicPair -> False
+     in if publicRejected
+          then Left ("native function " ++ name ++ ": public function cannot return multiple values")
+          else
+            L.mapLeft
+              (\msg -> "native function " ++ name ++ ": " ++ msg)
+              (L.bindEither (Select.selectFunction fn) (positionMachineWith variant policy))
+
 lowerPositionedFor :: Arm64ABI -> LowFunction -> Either String F.Positioned
-lowerPositionedFor variant fn = case fn of
-  LowFunction name _ _ _ _ ->
-    L.mapLeft
-      (\msg -> "native function " ++ name ++ ": " ++ msg)
-      (L.bindEither (Select.selectFunction fn) (positionMachineFor variant))
+lowerPositionedFor variant = lowerPositionedWith variant Verify.OptInPublicPair
 
 lowerPositioned :: LowFunction -> Either String F.Positioned
 lowerPositioned = lowerPositionedFor DarwinArm64ABI

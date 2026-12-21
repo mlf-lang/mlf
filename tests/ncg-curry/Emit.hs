@@ -76,7 +76,7 @@ one emitFn (assembly, supply) (i, width, arity) = do
       demands = if total == 1 then names else [L.index names (total - 1), L.head names]
       f = A.WorkerFunction params (IR.CInt 0) captures S.empty (A.EntryDemand demands True)
       entry = workerName i
-      context = Context M.empty IS.empty IM.empty M.empty emptyBindings (FusedEntry False) WW.emptyCodegenFacts (UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty IM.empty)
+      context = Context M.empty IS.empty IM.empty M.empty emptyBindings (FusedEntry False) WW.emptyCodegenFacts (UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty M.empty)
       produce values = case values of
         [base] -> do
           saved <- L.mapM (\j -> load LGc base (j * 8)) (L.range 0 (width - 1))

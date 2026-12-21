@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
+
 module NativePrepare (run, main) where
 
-import Control.Monad (unless, forM_)
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.LLVM as LLVM
@@ -9,30 +9,34 @@ import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.Build as B
 import qualified Bootstrap.LLVM.Codegen as C
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
+import qualified Bootstrap.LLVM.Demand as D
 import qualified Bootstrap.LLVM.Library as Lib
+import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
+import qualified Bootstrap.Map as M
 import qualified Bootstrap.NCG as NCG
 import qualified Bootstrap.NCG.Arm64.Frame as Arm64Frame
 import qualified Bootstrap.NCG.Arm64.Lower as Arm64Lower
 import qualified Bootstrap.NCG.Arm64.Physical as Arm64Phys
+import qualified Bootstrap.NCG.MachineVerify as ArmVerify
 import qualified Bootstrap.NCG.X86_64.Lower as X64Lower
 import qualified Bootstrap.NCG.X86_64.Physical as X64Phys
-import qualified Bootstrap.Native.Lower as Lower
 import qualified Bootstrap.Native.Builder as Build
 import qualified Bootstrap.Native.Case as Case
 import qualified Bootstrap.Native.Closure as Closure
-import qualified Bootstrap.Map as M
-import qualified Bootstrap.Set as S
-import qualified Bootstrap.Std as Std
-import qualified Bootstrap.Native.Prepare as N
 import Bootstrap.Native.LowIR
-import Bootstrap.Native.Runtime (Signature(..), runtimeSignature)
+import qualified Bootstrap.Native.Lower as Lower
+import qualified Bootstrap.Native.Prepare as N
+import Bootstrap.Native.Runtime (Signature (..), runtimeSignature)
 import qualified Bootstrap.Native.Specialize as Specialize
-import Bootstrap.Native.Verify (verifyLow)
+import Bootstrap.Native.Verify (verifyLow, verifyLowWithPolicy)
 import qualified Bootstrap.Native.Workers as W
 import qualified Bootstrap.RuntimeIR as IR
+import qualified Bootstrap.Set as S
+import qualified Bootstrap.Std as Std
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.X.Checked as Checked
+import Control.Monad (forM_, unless)
 import qualified MLF.Host.Base as H
 
 checked :: T.Either H.String a -> IO a
@@ -47,9 +51,10 @@ text :: [H.String] -> String
 text = concatMap H.unpack
 
 contract (chunks, workers, uses) =
-  (text chunks,
-   [(C.directExportSlot w, C.directExportArity w, C.directExportStrictOrder w) | w <- workers],
-   map H.unpack (S.toList uses))
+  ( text chunks,
+    [(C.directExportSlot w, C.directExportArity w, C.directExportStrictOrder w) | w <- workers],
+    map H.unpack (S.toList uses)
+  )
 
 assert :: String -> Bool -> IO ()
 assert label value = unless value (fail label)
@@ -60,30 +65,30 @@ main = run
 caseSwitches :: IO ()
 caseSwitches = do
   let runCase plan tags width hasDefault expectedMask expectedKeys = do
-        let layouts = M.fromList Std.compareInt [(tag,(42,width,plan)) | tag <- tags]
-            arms = zip tags [10..]
+        let layouts = M.fromList Std.compareInt [(tag, (42, width, plan)) | tag <- tags]
+            arms = zip tags [10 ..]
             block i = Build.begin i [] >> Build.close (LRet [])
             body [value] = do
               used <- Case.dispatch layouts value hasDefault 9 arms
               if used then block 9 else pure ()
               mapM_ (block . snd) arms
             body _ = Build.failure "expected one argument"
-        (fn@(LowFunction _ _ _ _ blocks),()) <- checked (Build.function "cases" False [LGc] [] body ())
+        (fn@(LowFunction _ _ _ _ blocks), ()) <- checked (Build.function "cases" False [LGc] [] body ())
         checked (verifyLow runtimeSignature fn)
         let masks = [() | LowBlock _ _ ops _ <- blocks, LBin _ LI64 LAnd _ (LImm 4095) <- ops]
             switches = [map fst rows | LowBlock _ _ _ (LSwitch _ _ rows _) <- blocks]
         assert "case masks only complete injective families" ((not . null) masks == expectedMask)
         assert "case switches preserve explicit defaults and tag order" (switches == [expectedKeys])
-      tags = [4097,8194,12291]
-  runCase B.HeapCases tags 3 False True [2,3]
-  runCase B.ImmediateCases tags 3 False True [20,28]
-  runCase (B.NullaryAndHeap 99) (99:tags) 4 False True [2,3]
+      tags = [4097, 8194, 12291]
+  runCase B.HeapCases tags 3 False True [2, 3]
+  runCase B.ImmediateCases tags 3 False True [20, 28]
+  runCase (B.NullaryAndHeap 99) (99 : tags) 4 False True [2, 3]
   runCase B.HeapCases tags 4 True False tags
   runCase B.HeapCases tags 3 True False tags
   -- The implicit destination participates in the injectivity check.
-  runCase B.HeapCases [4097,8193,12291] 3 False False [8193,12291]
-  runCase B.HeapCases [4097,8194,12290] 3 False False [8194,12290]
-  runCase B.ImmediateCases [4097,4609,12291] 3 False False [36876,98332]
+  runCase B.HeapCases [4097, 8193, 12291] 3 False False [8193, 12291]
+  runCase B.HeapCases [4097, 8194, 12290] 3 False False [8194, 12290]
+  runCase B.ImmediateCases [4097, 4609, 12291] 3 False False [36876, 98332]
 
 run :: IO ()
 run = do
@@ -120,7 +125,8 @@ run = do
   let hidden = T.XArrow (T.XCon "ZMissing" []) (T.XCon "IO" [T.XCon "AMissing" []])
   undeclared <- checked (Lib.prepareLayout (sha 'd') [("D.f", "f", hidden)] [])
   firstMissing <- expectError (Lib.closeCrateTypes undeclared provider)
-  assert "all nominal references are checked in name order"
+  assert
+    "all nominal references are checked in name order"
     (firstMissing == "native crate uses an undeclared nominal type: AMissing")
   let emitLib = Lib.emitClosedCrateLibraryWithDirectAndFacts [] [] IM.empty [] 0 1 False IM.empty
   plain <- checked (emitLib closed)
@@ -168,59 +174,78 @@ run = do
       isFused _ = Nothing
       binds (N.PreparedNativeUnit (N.NativeBody _ _ _ _ _ bs) _) = bs
       entry (N.PreparedNativeUnit _ plan) = plan
-      directRows m = [(H.unpack (B.directWorkerSymbol dw), B.directWorkerArity dw, B.directWorkerStrictOrder dw)
-                     | (_, dw) <- IM.toList m]
+      directRows m =
+        [ (H.unpack (B.directWorkerSymbol dw), B.directWorkerArity dw, B.directWorkerStrictOrder dw)
+          | (_, dw) <- IM.toList m
+        ]
       expectedCall = [(H.unpack symbol, 1, [0])]
-  assert "fused value and IO plans retain their respective entry modes"
+  assert
+    "fused value and IO plans retain their respective entry modes"
     (isFused fusedValue == Just False && isFused fusedAction == Just True)
-  assert "fused entry emission agrees with its checked wrapper" =<<
-    ((== text fused) . text <$> checked (LLVM.emitCheckedChunks False pureChecked))
-  assert "fused IO emission agrees with its checked wrapper" =<<
-    ((== text fusedIO) . text <$> checked (LLVM.emitCheckedChunks True ioChecked))
+  assert "fused entry emission agrees with its checked wrapper"
+    =<< ((== text fused) . text <$> checked (LLVM.emitCheckedChunks False pureChecked))
+  assert "fused IO emission agrees with its checked wrapper"
+    =<< ((== text fusedIO) . text <$> checked (LLVM.emitCheckedChunks True ioChecked))
   case entry plainPlan of
     N.LibraryEntry sym 0 1 [] [(0, [1])] [(0, _)] ->
       assert "provider prefix" (H.unpack sym == prefix 'a')
     _ -> fail "missing single-export envelope or direct worker candidate"
   case (entry factoryPlan, binds factoryPlan) of
     (N.LibraryEntry sym 1 1 [0] [(0, [])] [(0, _)], N.NativeBindings slots _ directMap _) ->
-      assert "factory keeps its import index and remapped direct worker"
-        (H.unpack sym == prefix 'b' && map snd (IM.toList slots) == [0]
-         && map fst (IM.toList slots) == map fst (IM.toList directMap) && directRows directMap == expectedCall)
+      assert
+        "factory keeps its import index and remapped direct worker"
+        ( H.unpack sym == prefix 'b'
+            && map snd (IM.toList slots) == [0]
+            && map fst (IM.toList slots) == map fst (IM.toList directMap)
+            && directRows directMap == expectedCall
+        )
     _ -> fail "factory failed to unwrap its physical import binder"
   case (entry rootPlan, binds rootPlan) of
     (N.RootEntry True [getter] [] [] [(providerName, 0)], N.NativeBindings _ _ directMap _) ->
-      assert "saturated root uses its canonical getter and direct import"
+      assert
+        "saturated root uses its canonical getter and direct import"
         (map H.unpack [getter, providerName] == replicate 2 (prefix 'a') && directRows directMap == expectedCall)
     _ -> fail "zero-arity import escaped root preparation"
   case (entry mixedPlan, binds mixedPlan) of
     (N.RootEntry True [getter] [initializer] [(stub, 1)] [(providerName, 0)], N.NativeBindings _ factories _ pairs) ->
-      assert "factory imports retain order, fallback slot and initializer"
-        (map H.unpack [getter, initializer, stub, providerName] ==
-          [prefix 'a', prefix 'c', H.unpack symbol, prefix 'a']
-         && [(H.unpack name, arity) | (_, (name, arity)) <- IM.toList factories] == [(prefix 'c', 1)]
-         && map fst (IM.toList factories) == map fst (IM.toList pairs)
-         && map snd (IM.toList pairs) == [[(0, 0)]])
+      assert
+        "factory imports retain order, fallback slot and initializer"
+        ( map H.unpack [getter, initializer, stub, providerName]
+            == [prefix 'a', prefix 'c', H.unpack symbol, prefix 'a']
+            && [(H.unpack name, arity) | (_, (name, arity)) <- IM.toList factories] == [(prefix 'c', 1)]
+            && map fst (IM.toList factories) == map fst (IM.toList pairs)
+            && map snd (IM.toList pairs) == [[(0, 0)]]
+        )
     _ -> fail "mixed root lost getter, initializer or fallback"
   let (plainBody, exported, references) = contract plain
       (factoryBodyText, factoryExports, factoryReferences) = contract factoryLib
-  assert "ordinary library confirms one strict direct export"
+  assert
+    "ordinary library confirms one strict direct export"
     (exported == [(0, 1, [0])] && null references)
-  assert "factory confirms the imported symbol and strict demand order"
+  assert
+    "factory confirms the imported symbol and strict demand order"
     (factoryExports == exported && factoryReferences == ["declare dso_local ptr " ++ H.unpack symbol ++ "(ptr)"])
   replayPlain <- checked (Lib.emitPreparedLibrary plainPlan)
   replayFactory <- checked (Lib.emitPreparedLibrary factoryPlan)
   replayRoot <- checked (Lib.emitPreparedRoot rootPlan)
   replayMixed <- checked (Lib.emitPreparedRoot mixedPlan)
-  assert "prepared emission retains all bytes, exports and references"
-    (contract replayPlain == (plainBody, exported, references)
-     && contract replayFactory == (factoryBodyText, factoryExports, factoryReferences)
-     && text replayRoot == text plainRoot && text replayMixed == text mixedRoot)
+  assert
+    "prepared emission retains all bytes, exports and references"
+    ( contract replayPlain == (plainBody, exported, references)
+        && contract replayFactory == (factoryBodyText, factoryExports, factoryReferences)
+        && text replayRoot == text plainRoot
+        && text replayMixed == text mixedRoot
+    )
   badLibPlan <- expectError (prepareLib invalid)
   badRootPlan <- expectError (prepareRoot (selected ++ selected) [] M.empty consumer)
-  assert "preparation preserves validation before emission"
-    (badFused == "program must have type IO a to run"
-     && badLib == "native crate export product type mismatch" && badLibPlan == badLib
-     && badRoot == "duplicate native crate import" && badRootPlan == badRoot)
+  assert
+    "preparation preserves validation before emission"
+    ( badFused == "program must have type IO a to run"
+        && badLib == "native crate export product type mismatch"
+        && badLibPlan == badLib
+        && badRoot == "duplicate native crate import"
+        && badRootPlan == badRoot
+    )
 
   -- Check actual wrapper metadata against the independently emitted LLVM
   -- contract. Merely copying the candidate list loses the demand order.
@@ -232,7 +257,8 @@ run = do
                 _ -> runtimeSignature name
             (_, actual, _) = contract ([], metadata, S.empty)
             (_, expected, _) = contract library
-        assert "native wrapper slots and strict prefix agree with LLVM"
+        assert
+          "native wrapper slots and strict prefix agree with LLVM"
           (actual == expected && length wrappers == length expected)
         mapM_ (checked . verifyLow signature) wrappers
   compareWorkers plainPlan plain
@@ -249,19 +275,23 @@ run = do
     message <- expectError (W.plan plan)
     assert "reject fallback stores outside registered roots" (message == "invalid native direct fallback binding")
   let internal = A.WorkerFunction [f, g] (IR.CVar x) [x] S.empty (A.EntryDemand [g, x, f] True)
-  assert "strict evaluation follows demand order across parameters and captures"
+  assert
+    "strict evaluation follows demand order across parameters and captures"
     (W.order internal == [2, 0, 1])
   let extra = T.XName 4 "extra"
       wide demands = A.WorkerFunction [f, g, extra] (IR.CVar x) [x] S.empty (A.EntryDemand demands True)
-  assert "long demand schedules preserve the same capture offsets"
+  assert
+    "long demand schedules preserve the same capture offsets"
     (W.order (wide [extra, x, g, f]) == [3, 0, 2, 1])
-  assert "a demand outside the worker signature invalidates the whole prefix"
+  assert
+    "a demand outside the worker signature invalidates the whole prefix"
     (null (W.order (wide [x, T.XName 5 "absent"])))
   checkSharedRoots
   checkDirectCalls
   checkStrictConstructors
   checkCaseLayouts
   checkTailPadding
+  checkWaveB1Invariants
 
 -- An executable direct import can have no local boxed closure at all.
 -- Lowering a delayed unary application must still call its static target
@@ -280,22 +310,31 @@ checkDirectCalls = do
             collect _ acc fn = T.Right (fn : acc)
         Lower.Lowered fs _ _ refs <- checked (Lower.foldNative collect [] (N.PreparedNativeUnit body entry))
         let targets (LowBlock _ _ insts end) =
-              [H.unpack name | LCall _ (LSymbol name) _ <- insts] ++
-              case end of LTail (LSymbol name) _ -> [H.unpack name]; _ -> []
-        pure ([(H.unpack name, concatMap targets blocks) | LowFunction name _ _ _ blocks <- fs],
-              [(H.unpack name, ar) | (name, ar) <- refs])
+              [H.unpack name | LCall _ (LSymbol name) _ <- insts]
+                ++ case end of LTail (LSymbol name) _ -> [H.unpack name]; _ -> []
+        pure
+          ( [(H.unpack name, concatMap targets blocks) | LowFunction name _ _ _ blocks <- fs],
+            [(H.unpack name, ar) | (name, ar) <- refs]
+          )
       expected = [("@provider_w_0", 1)]
       bodyCalls fs = concat [calls | (name, calls) <- fs, name == "mlf.unit.body"]
   (later, delayedRefs) <- lower execute IM.empty 1 (IR.CApp (IR.CPrim T.PIOReturn) unary)
-  assert "a delayed direct call lives in its callback"
-    (delayedRefs == expected && "provider_w_0" `notElem` bodyCalls later &&
-      any (elem "provider_w_0" . snd) later)
+  assert
+    "a delayed direct call lives in its callback"
+    ( delayedRefs == expected
+        && "provider_w_0" `notElem` bodyCalls later
+        && any (elem "provider_w_0" . snd) later
+    )
   (over, overRefs) <- lower execute IM.empty 1 (IR.CApp unary (IR.CInt 5))
-  assert "apply only the surplus argument to the returned closure"
-    (overRefs == expected && filter (`elem` ["provider_w_0", "mlf_apply1"]) (bodyCalls over)
-     == ["provider_w_0", "mlf_apply1"])
+  assert
+    "apply only the surplus argument to the returned closure"
+    ( overRefs == expected
+        && filter (`elem` ["provider_w_0", "mlf_apply1"]) (bodyCalls over)
+          == ["provider_w_0", "mlf_apply1"]
+    )
   (under, underRefs) <- lower library (IM.singleton 1 0) 2 unary
-  assert "a partial application uses the imported closure"
+  assert
+    "a partial application uses the imported closure"
     (null underRefs && "mlf_apply1" `elem` bodyCalls under)
 
 -- A strict field must contain the result of the force operation. Keeping
@@ -309,70 +348,82 @@ checkStrictConstructors = do
       y = IR.CVar (T.XName 2 "y")
       z = IR.CVar (T.XName 3 "z")
       wrapper = IR.CVar (T.XName 9 "opaque")
-      apply head = IR.mkApp head [x,y,z]
+      apply head = IR.mkApp head [x, y, z]
       raw = apply (IR.CCon ctor)
       tags = M.singleton ctor (17, 3)
       table = CF.fromFrontendMetadata tags [(ctor, bits, "wrapper")] []
       facts = WW.CodegenFacts table (IM.singleton 9 (ctor, bits)) IM.empty
-      slots = IM.fromList [(1,0),(2,1),(3,2),(9,3)]
+      slots = IM.fromList [(1, 0), (2, 1), (3, 2), (9, 3)]
       bindings = N.NativeBindings slots IM.empty IM.empty IM.empty
-      entry = N.LibraryEntry "consumer" 4 1 [0,1,2,3] [(0,[])] []
+      entry = N.LibraryEntry "consumer" 4 1 [0, 1, 2, 3] [(0, [])] []
       lower term = do
         let body = N.prepareBody term tags [] facts bindings
             collect _ acc fn = T.Right (fn : acc)
         Lower.Lowered fs _ _ _ <- checked (Lower.foldNative collect [] (N.PreparedNativeUnit body entry))
-        pure [(H.unpack name, concat [insts | LowBlock _ _ insts _ <- blocks])
-             | LowFunction name False _ _ blocks <- fs]
+        pure
+          [ (H.unpack name, concat [insts | LowBlock _ _ insts _ <- blocks])
+            | LowFunction name False _ _ blocks <- fs
+          ]
       bodyCode fs = concat [insts | ("mlf.unit.body", insts) <- fs]
       calls code = [H.unpack target | LCall _ (LSymbol target) _ <- code]
       stored code = do
         let imported = [(offset, reg) | LLoad reg LGc (LSymbol _) offset <- code]
-            forced = [(arg, result) | LCall [(result, LGc)] (LSymbol target) [(LGc, LReg arg)] <- code,
-                                      H.unpack target == "mlf.force"]
-            fields = [(offset,reg) | LStore LGc (LReg reg) _ offset <- code]
+            forced =
+              [ (arg, result) | LCall [(result, LGc)] (LSymbol target) [(LGc, LReg arg)] <- code, H.unpack target == "mlf.force"
+              ]
+            fields = [(offset, reg) | LStore LGc (LReg reg) _ offset <- code]
         case (lookup 8 imported, lookup 16 imported, lookup 24 imported, forced) of
           (Just a, Just b, Just c, [(a', left), (c', right)]) ->
-            assert "strict fields keep ordered WHNF values and the lazy field keeps its original pointer"
-              (a == a' && c == c' && fields == [(0,left),(8,b),(16,right)])
+            assert
+              "strict fields keep ordered WHNF values and the lazy field keeps its original pointer"
+              (a == a' && c == c' && fields == [(0, left), (8, b), (16, right)])
           _ -> fail "expected exactly two field demands"
   forM_ [raw, apply wrapper, IR.mkApp (IR.CPrim T.PSeq) [x, raw]] $ \term ->
     lower term >>= stored . bodyCode
   lazy <- lower (IR.CApp (IR.CPrim T.PIOReturn) raw)
-  assert "suspended constructor fields cannot force in their enclosing body"
+  assert
+    "suspended constructor fields cannot force in their enclosing body"
     ("mlf.force" `notElem` calls (bodyCode lazy))
-  case [code | (_,code) <- lazy, "mlf_constructor_new" `elem` calls code] of
+  case [code | (_, code) <- lazy, "mlf_constructor_new" `elem` calls code] of
     [callback] -> stored callback
     _ -> fail "expected a single constructor callback"
   let field = T.XName 61 "field"
-      project i expr = IR.CCase x T.Nothing IR.RepPtr
-        [IR.CoreAlt (T.XConstructorPattern ctor [if i == j then T.Just field else T.Nothing | j <- [0..2]]) expr]
+      project i expr =
+        IR.CCase
+          x
+          T.Nothing
+          IR.RepPtr
+          [IR.CoreAlt (T.XConstructorPattern ctor [if i == j then T.Just field else T.Nothing | j <- [0 .. 2]]) expr]
       forces = length . filter (== "mlf.force") . calls
       suspended = IR.CApp (IR.CPrim T.PIOReturn) (IR.mkApp (IR.CPrim T.PQuotInt) [IR.CVar field, y])
-  forM_ [(0,1),(1,2),(2,1)] $ \(index,count) -> do
+  forM_ [(0, 1), (1, 2), (2, 1)] $ \(index, count) -> do
     projected <- lower (project index (IR.CVar field))
     assert "field strictness applies to the matching position only" (forces (bodyCode projected) == count)
     callback <- lower (project index suspended)
-    assert "a thunk retains WHNF information only for captured evaluated fields"
-      (forces (bodyCode callback) == 1 && sum [forces ops | (name,ops) <- callback, take 13 name == "mlf.callback."] == count)
+    assert
+      "a thunk retains WHNF information only for captured evaluated fields"
+      (forces (bodyCode callback) == 1 && sum [forces ops | (name, ops) <- callback, take 13 name == "mlf.callback."] == count)
   unused <- lower (project 1 (IR.CInt 100))
-  assert "unused named fields keep the scrutinee demand but require no load"
+  assert
+    "unused named fields keep the scrutinee demand but require no load"
     (forces (bodyCode unused) == 1 && null [r | LLoad r LGc (LReg _) _ <- bodyCode unused])
-  partial <- lower (IR.mkApp wrapper [x,y])
-  assert "a partial strict wrapper is a normal closure application"
+  partial <- lower (IR.mkApp wrapper [x, y])
+  assert
+    "a partial strict wrapper is a normal closure application"
     ("mlf_apply2" `elem` calls (bodyCode partial))
   -- The public prefix includes strict wrapper facts even when the private
   -- entry cannot see the constructor hidden behind an imported closure.
   let name = T.XName 10 "makeRecord"
-      target = IR.mkApp wrapper [z,y,x]
-      rhs = foldr (\n -> IR.CLam n IR.RepPtr) target [n | IR.CVar n <- [x,y,z]]
+      target = IR.mkApp wrapper [z, y, x]
+      rhs = foldr (\n -> IR.CLam n IR.RepPtr) target [n | IR.CVar n <- [x, y, z]]
       term = IR.CLet name IR.RepPtr rhs (IR.CVar name)
       inputs = N.NativeBindings (IM.singleton 9 0) IM.empty IM.empty IM.empty
       body = N.prepareBody term tags [] facts inputs
-      published = N.LibraryEntry "provider" 1 1 [0] [(0,[])] [(0,name)]
+      published = N.LibraryEntry "provider" 1 1 [0] [(0, [])] [(0, name)]
   W.WorkerPlan _ _ _ _ _ metadata _ <- checked (W.plan (N.PreparedNativeUnit body published))
-  assert "published prefix preserves wrapper order and skips the lazy field"
-    (map C.directExportStrictOrder metadata == [[2,0]])
-
+  assert
+    "published prefix preserves wrapper order and skips the lazy field"
+    (map C.directExportStrictOrder metadata == [[2, 0]])
 
 -- A worker can capture both a top-level thunk and a fresh value belonging
 -- to its invocation. Stop its demand prefix at the first global. Moving
@@ -386,19 +437,28 @@ checkSharedRoots = do
       arg = T.XName 5 "value"
       next = T.XName 6 "later"
       unused = T.XName 7 "unused"
-      worker = A.WorkerFunction [arg,next] (IR.CVar local) [top,local] S.empty
-                    (A.EntryDemand [arg,top,next] True)
+      worker =
+        A.WorkerFunction
+          [arg, next]
+          (IR.CVar local)
+          [top, local]
+          S.empty
+          (A.EntryDemand [arg, top, next] True)
       body = IR.CLam arg IR.RepPtr (IR.CLet local IR.RepPtr (IR.CVar arg) (IR.CVar local))
-      expr = IR.CLetRec [(top,IR.RepPtr,IR.CInt 3)] $
-                IR.CLet unused IR.RepPtr (IR.CInt 4) (IR.CLet f IR.RepPtr body (IR.CVar f))
+      expr =
+        IR.CLetRec [(top, IR.RepPtr, IR.CInt 3)] $
+          IR.CLet unused IR.RepPtr (IR.CInt 4) (IR.CLet f IR.RepPtr body (IR.CVar f))
       roots = W.sharedRoots expr (M.singleton g worker)
       projected = W.localWorker roots worker
-  assert "only outer bindings captured by a worker get static root slots" (IM.toList roots == [(1,0)])
-  assert "the invocation's captured value keeps its own private slot"
+  assert "only outer bindings captured by a worker get static root slots" (IM.toList roots == [(1, 0)])
+  assert
+    "the invocation's captured value keeps its own private slot"
     (map IR.xNameId (A.captures projected) == [2])
-  assert "a possibly failing static thunk terminates the force prefix"
+  assert
+    "a possibly failing static thunk terminates the force prefix"
     (W.order projected == [1] && not (A.demandComplete (A.entrySummary projected)))
-  assert "a branch-local binding cannot become a static root"
+  assert
+    "a branch-local binding cannot become a static root"
     (IM.size (W.sharedRoots body (M.singleton g worker)) == 0)
 
 -- Check pre-specialization LowIR. Retain a failure edge unless the
@@ -408,57 +468,68 @@ checkCaseLayouts = do
   let x = T.XName 1 "import"
       y = T.XName 2 "field"
       bindings = N.NativeBindings (IM.singleton 1 0) IM.empty IM.empty IM.empty
-      entry = N.LibraryEntry "consumer" 1 1 [0] [(0,[])] []
+      entry = N.LibraryEntry "consumer" 1 1 [0] [(0, [])] []
       lower sizes groups selected def = do
-        let records = zip (map (H.literal . show) [1::Int ..]) sizes
-            tags = M.fromList H.v_compareString [(n,(k,fromIntegral sz)) | (k,(n,sz)) <- zip [1..] records]
+        let records = zip (map (H.literal . show) [1 :: Int ..]) sizes
+            tags = M.fromList H.v_compareString [(n, (k, fromIntegral sz)) | (k, (n, sz)) <- zip [1 ..] records]
             names indices = [fst (records !! i) | i <- indices]
-            arm (n,sz) = IR.CoreAlt (T.XConstructorPattern n fields) term
-              where fields = if sz == 0 then [] else replicate (sz-1) T.Nothing ++ [T.Just y]
-                    term = if sz == 0 then IR.CInt 7 else IR.CVar y
+            arm (n, sz) = IR.CoreAlt (T.XConstructorPattern n fields) term
+              where
+                fields = if sz == 0 then [] else replicate (sz - 1) T.Nothing ++ [T.Just y]
+                term = if sz == 0 then IR.CInt 7 else IR.CVar y
             fallback = [IR.CoreAlt (T.XDefaultPattern T.Nothing) (IR.CInt 8) | def]
             term = IR.CCase (IR.CVar x) T.Nothing IR.RepPtr (map (arm . (records !!)) selected ++ fallback)
             body = N.prepareBody term tags (map names groups) WW.emptyCodegenFacts bindings
             collect _ acc fn = T.Right (fn : acc)
         Lower.Lowered fs _ _ _ <- checked (Lower.foldNative collect [] (N.PreparedNativeUnit body entry))
-        let code = concat [ops | LowFunction n _ _ _ blocks <- fs, H.unpack n == "mlf.unit.body",
-                                 LowBlock _ _ ops _ <- blocks]
+        let code =
+              concat
+                [ ops | LowFunction n _ _ _ blocks <- fs, H.unpack n == "mlf.unit.body", LowBlock _ _ ops _ <- blocks
+                ]
             calls = [H.unpack n | LCall _ (LSymbol n) _ <- code]
         assert "pattern projection needs no dynamic field accessor" (notElem "mlf_field" calls)
-        pure (elem "mlf_tag" calls, elem "mlf_match_failure" calls,
-              [offset | LLoad _ LGc (LReg _) offset <- code],
-              length [() | LLoad _ LI64 (LReg _) (-8) <- code])
-  forM_ [1,2,255,256,257] $ \n -> do
+        pure
+          ( elem "mlf_tag" calls,
+            elem "mlf_match_failure" calls,
+            [offset | LLoad _ LGc (LReg _) offset <- code],
+            length [() | LLoad _ LI64 (LReg _) (-8) <- code]
+          )
+  forM_ [1, 2, 255, 256, 257] $ \n -> do
     actual <- lower [n] [[0]] [0] False
-    assert "packed and wide product payload offsets"
-      (actual == (False,False,[8*fromIntegral (n-1) + if n > 255 then 8 else 0],0))
-  forM_ [([0,0],0),([1,1],1),([0,1],0),([1,0,1],1)] $ \(sizes,reads) -> do
+    assert
+      "packed and wide product payload offsets"
+      (actual == (False, False, [8 * fromIntegral (n - 1) + if n > 255 then 8 else 0], 0))
+  forM_ [([0, 0], 0), ([1, 1], 1), ([0, 1], 0), ([1, 0, 1], 1)] $ \(sizes, reads) -> do
     let indices = [0 .. length sizes - 1]
-    (tag,trap,_,headers) <- lower sizes [indices] indices False
+    (tag, trap, _, headers) <- lower sizes [indices] indices False
     assert "complete homogeneous or one-immediate family" (not tag && not trap && headers == reads)
-  binary <- lower [0,1] [[0,1]] [0] True
-  assert "a partial binary family uses its explicit default" (binary == (False,False,[],0))
-  forM_ [([], [0,1]), ([[0],[1]], [0,1]), ([[0,1]], [1])] $ \(families,indices) -> do
-    (tag,trap,_,_) <- lower [0,1] families indices False
+  binary <- lower [0, 1] [[0, 1]] [0] True
+  assert "a partial binary family uses its explicit default" (binary == (False, False, [], 0))
+  forM_ [([], [0, 1]), ([[0], [1]], [0, 1]), ([[0, 1]], [1])] $ \(families, indices) -> do
+    (tag, trap, _, _) <- lower [0, 1] families indices False
     assert "unknown, mixed and partial families retain checked failure" (tag && trap)
 
 -- Code sharing must not identify independent environments, hints or workers.
 callbackKeys :: IO ()
 callbackKeys = do
-  let [a,b,c,d,f,g] = [T.XName i "local" | i <- [1..6]]
+  let [a, b, c, d, f, g] = [T.XName i "local" | i <- [1 .. 6]]
       worker captures = A.WorkerFunction [d] (IR.CVar d) captures S.empty (A.EntryDemand [] True)
-      table = M.fromList IR.compareXName [(f,worker [c]),(g,worker [])]
-      info = Closure.UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty IM.empty
+      table = M.fromList IR.compareXName [(f, worker [c]), (g, worker [])]
+      info = Closure.UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty M.empty
       ctx = Closure.Context table IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts info
       key flags names param expr = case Lower.callbackKey ctx flags names param expr of
         T.Nothing -> Nothing
         T.Just xs -> Just xs
       sub x y = IR.CApp (IR.CApp (IR.CPrim T.PSubInt) (IR.CVar x)) (IR.CVar y)
-      ref = key [1] [a,b] T.Nothing (sub a b)
-  assert "same body and order with fresh identities" (ref /= Nothing && ref == key [1] [c,d] T.Nothing (sub c d))
+      ref = key [1] [a, b] T.Nothing (sub a b)
+  assert "same body and order with fresh identities" (ref /= Nothing && ref == key [1] [c, d] T.Nothing (sub c d))
   assert "different order, entry facts and capture modes stay distinct" $
-    all (/= ref) [key [1] [b,a] T.Nothing (sub a b), key [0] [a,b] T.Nothing (sub a b),
-                  key [] [a] (T.Just b) (sub a b)]
+    all
+      (/= ref)
+      [ key [1] [b, a] T.Nothing (sub a b),
+        key [0] [a, b] T.Nothing (sub a b),
+        key [] [a] (T.Just b) (sub a b)
+      ]
   assert "private implicit captures prevent sharing" (key [] [c] T.Nothing (IR.CVar f) == Nothing)
   assert "closed worker ids stay distinct from slots" $
     key [] [c] T.Nothing (IR.CVar g) /= key [] [c] T.Nothing (IR.CVar c)
@@ -646,14 +717,24 @@ checkTailPadding = do
             decW = IR.mkApp (IR.CPrim T.PSubInt) [w0, IR.CInt 1]
             wideCall = IR.mkApp (IR.CVar wName) (decN : map IR.CVar (take 10 (drop 1 (cycle np))))
             narrowCall = IR.mkApp (IR.CVar nName) (decW : map IR.CVar (take 4 (drop 1 wp)))
-            narrowBody = IR.mkApp (IR.CPrim T.PIfThenElse) [IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, n0], buildNarrowCall n0 wideCall, n0]
-            wideBody = IR.mkApp (IR.CPrim T.PIfThenElse) [IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, w0], narrowCall, w0]
+            sumVars xs = foldl1 (\a b -> IR.mkApp (IR.CPrim T.PAddInt) [a, b]) (map IR.CVar xs)
+            lazyKeep p xs = IR.mkApp (IR.CPrim T.PIfThenElse) [IR.mkApp (IR.CPrim T.PLtInt) [p, IR.CInt (-1)], sumVars xs, p]
+            narrowBody = IR.mkApp (IR.CPrim T.PIfThenElse) [IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, n0], buildNarrowCall n0 wideCall, lazyKeep n0 np]
+            wideBody = IR.mkApp (IR.CPrim T.PIfThenElse) [IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, w0], narrowCall, lazyKeep w0 wp]
             mkLam ps b = foldr (\p acc -> IR.CLam p IR.RepPtr acc) b ps
-            rootCall = IR.mkApp (IR.CVar nName) (replicate 5 (IR.CInt 3))
+            escName = T.XName 702 "esc5"
+            escFn = T.XName 703 "fn"
+            rootCall =
+              IR.mkApp
+                (IR.CPrim T.PAddInt)
+                [ IR.mkApp (IR.CVar nName) (replicate 5 (IR.CInt 3)),
+                  IR.CApp (IR.CVar escName) (IR.CVar nName)
+                ]
             program =
               IR.CLetRec
                 [ (nName, IR.RepPtr, mkLam np narrowBody),
-                  (wName, IR.RepPtr, mkLam wp wideBody)
+                  (wName, IR.RepPtr, mkLam wp wideBody),
+                  (escName, IR.RepPtr, IR.CLam escFn IR.RepPtr (IR.mkApp (IR.CVar escFn) (replicate 5 (IR.CInt 2))))
                 ]
                 rootCall
             body = N.prepareBody program (M.singleton "Just" (17, 1)) [] WW.emptyCodegenFacts N.emptyBindings
@@ -686,6 +767,20 @@ checkTailPadding = do
       findFn label fns = case [fn | fn@(LowFunction n _ _ _ _) <- fns, H.unpack n == label] of
         [fn] -> pure fn
         _ -> fail ("missing lowered function " ++ label)
+      emitProdPrivate rawFs targetName = do
+        let entries = W.finalizePrivateEntries M.empty IS.empty IS.empty rawFs (IR.CInt 0) WW.emptyPlan
+            info = Closure.UnitInfo IM.empty (A.letBodyDemands rawFs) M.empty entries IM.empty M.empty
+            ctx = Closure.Context rawFs IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts info
+            decls = Lower.declarations ctx []
+        case (M.lookup IR.compareXName targetName rawFs, IM.lookup (IR.xNameId targetName) entries) of
+          (T.Just f, T.Just priv) -> do
+            let enter values = do
+                  local <- Build.checked (Lower.privateScope ctx f priv values)
+                  Lower.lowerForReturn ctx local targetName (W.peReturn priv) (A.functionBody f)
+            (fn, _) <- checked (Closure.entryFunction (W.peSymbol priv) False (W.peArgTypes priv) (W.peRetTypes priv) enter Closure.initial)
+            checked (NCG.validate decls fn)
+            pure fn
+          _ -> fail ("missing production private entry for " ++ show (IR.xNameId targetName))
       rVar = T.XName 760 "r"
       sVar = T.XName 761 "s"
       xVar = T.XName 762 "x"
@@ -746,7 +841,7 @@ checkTailPadding = do
       (x2, x2bad, _) <- hasX64Tail cc "mlf.worker.700.tail" wideFn
       assert (desc ++ ": X86_64 emits bidirectional XJmpSym with zero XCallSym") (x1 && not x1bad && x2 && not x2bad)
 
-  -- Also verify raw unoptimized Core (bypassing Core.optimizeProgramCore) through both W.tailPadding and Lower.tailWorkerJob
+  -- Also verify raw unoptimized Core (bypassing Core.optimizeProgramCore) through production W.finalizePrivateEntries + Lower.privateScope
   forM_ positiveShapes $ \(desc, builder) -> do
     let nName = T.XName 800 "rawNarrow5"
         wName = T.XName 801 "rawWide11"
@@ -761,12 +856,7 @@ checkTailPadding = do
         rawFs = M.fromList IR.compareXName [(nName, mkWorker np narrowBody []), (wName, mkWorker wp wideBody [])]
         rawPad = W.tailPadding IS.empty rawFs
     assert ("raw Core " ++ desc ++ ": width delta == 6") (IM.toList rawPad == [(800, 6)])
-    let info = Closure.UnitInfo IM.empty (A.letBodyDemands rawFs) M.empty IM.empty IM.empty rawPad
-        ctx = Closure.Context rawFs IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts info
-        decls = Lower.declarations ctx []
-        Closure.Job jName jArgs jEnter = Lower.tailWorkerJob ctx 6 (nName, mkWorker np narrowBody [])
-    (narrowTail, _) <- checked (Closure.entryFunction jName False jArgs [LGc] jEnter Closure.initial)
-    checked (NCG.validate decls narrowTail)
+    narrowTail <- emitProdPrivate rawFs nName
     assert ("raw Core " ++ desc ++ ": Lower emits direct LTail without Call+Jump") (hasLowTail "mlf.worker.801" narrowTail)
     forM_ [Arm64Frame.DarwinArm64ABI, Arm64Frame.LinuxAAPCS64] $ \abi -> do
       (a1, a1bad, _) <- hasArm64Tail abi "mlf.worker.801" narrowTail
@@ -793,15 +883,8 @@ checkTailPadding = do
         rawFs = M.fromList IR.compareXName [(nName, mkWorker np narrowBody []), (wName, mkWorker wp wideBody [])]
         rawPad = W.tailPadding IS.empty rawFs
     assert "raw P1-1B known-predecessor seq r (seq n0 r) pads narrow by +6" (IM.toList rawPad == [(840, 6)])
-    let info = Closure.UnitInfo IM.empty (A.letBodyDemands rawFs) M.empty IM.empty IM.empty rawPad
-        ctx = Closure.Context rawFs IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts info
-        decls = Lower.declarations ctx []
-        Closure.Job jName jArgs jEnter = Lower.tailWorkerJob ctx 6 (nName, mkWorker np narrowBody [])
-        Closure.Job wJName wJArgs wJEnter = Lower.workerJob ctx (wName, mkWorker wp wideBody [])
-    (narrowTail, _) <- checked (Closure.entryFunction jName False jArgs [LGc] jEnter Closure.initial)
-    (wideFn, _) <- checked (Closure.entryFunction wJName False wJArgs [LGc] wJEnter Closure.initial)
-    checked (NCG.validate decls narrowTail)
-    checked (NCG.validate decls wideFn)
+    narrowTail <- emitProdPrivate rawFs nName
+    wideFn <- emitProdPrivate rawFs wName
     forM_ [Arm64Frame.DarwinArm64ABI, Arm64Frame.LinuxAAPCS64] $ \abi -> do
       (t1, c1, _) <- hasArm64Tail abi "mlf.worker.841" narrowTail
       (t2, c2, _) <- hasArm64Tail abi "mlf.worker.840.tail" wideFn
@@ -937,15 +1020,8 @@ checkTailPadding = do
         rawFs = M.fromList IR.compareXName [(nName, mkWorker np narrowBody []), (wName, mkWorker wp wideBody [])]
         rawPad = W.tailPadding IS.empty rawFs
     assert ("raw pre-demand (" ++ desc ++ ") pads narrow worker by +6") (IM.toList rawPad == [(850, 6)])
-    let info = Closure.UnitInfo IM.empty (A.letBodyDemands rawFs) M.empty IM.empty IM.empty rawPad
-        ctx = Closure.Context rawFs IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts info
-        decls = Lower.declarations ctx []
-        Closure.Job jName jArgs jEnter = Lower.tailWorkerJob ctx 6 (nName, mkWorker np narrowBody [])
-        Closure.Job wJName wJArgs wJEnter = Lower.workerJob ctx (wName, mkWorker wp wideBody [])
-    (narrowTail, _) <- checked (Closure.entryFunction jName False jArgs [LGc] jEnter Closure.initial)
-    (wideFn, _) <- checked (Closure.entryFunction wJName False wJArgs [LGc] wJEnter Closure.initial)
-    checked (NCG.validate decls narrowTail)
-    checked (NCG.validate decls wideFn)
+    narrowTail <- emitProdPrivate rawFs nName
+    wideFn <- emitProdPrivate rawFs wName
     assert ("raw pre-demand (" ++ desc ++ ") forces 2nd param (LReg 1) strictly before fusible 11-arg call to 851") $
       hasPreForceAndFusibleTail "mlf.worker.851" narrowTail
     forM_ [Arm64Frame.DarwinArm64ABI, Arm64Frame.LinuxAAPCS64] $ \abi -> do
@@ -1216,12 +1292,7 @@ checkTailPadding = do
         succPad = W.tailPadding IS.empty succFs
     assert "5000-let failing prefix does not overshoot and still forwards final tail let" $
       IM.toList succPad == [(900, 6)]
-    let info = Closure.UnitInfo IM.empty (A.letBodyDemands succFs) M.empty IM.empty IM.empty succPad
-        ctx = Closure.Context succFs IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts info
-        decls = Lower.declarations ctx []
-        Closure.Job jName jArgs jEnter = Lower.tailWorkerJob ctx 6 (nName, mkWorker np prefixThenTail [])
-    (loweredChain, _) <- checked (Closure.entryFunction jName False jArgs [LGc] jEnter Closure.initial)
-    checked (NCG.validate decls loweredChain)
+    loweredChain <- emitProdPrivate succFs nName
     assert "5000-let prefix + tail suffix lowers in O(n) with direct LTail" (hasLowTail "mlf.worker.901" loweredChain)
     -- 5000-let succeeding alias chain (c0 = wide ..., c1 = c0, ..., c4999) MUST succeed in O(n) and O(1) stack!
     let succeedingChain = buildAliasChain wideCall (IR.CVar (chainVar (chainLen - 1)))
@@ -1308,3 +1379,1393 @@ checkTailPadding = do
     assert "R4 P1-2 saturated 2000-arg control records edge and pads caller by 1998" $
       W.tailEdges IS.empty satArities 960 satCallBody == [961]
         && IM.toList (W.tailPadding IS.empty satFs) == [(960, fromIntegral (wideArity - 2))]
+
+checkWaveB1Invariants :: IO ()
+checkWaveB1Invariants = do
+  -- 1. P1-1: FusedEntry vs LibraryEntry vs RootEntry closed-world canonical facts,
+  --    C-runtime constructor exclusions (:, (,), MLFStackFrame), erased newtypes, and INDIRECT alias.
+  let mkName i s = T.XName i s
+      tags =
+        M.fromList
+          H.v_compareString
+          [ ("Wrap", (17, 1)),
+            ("BoxA", (18, 1)),
+            ("BoxB", (19, 1)),
+            (":", (3, 2)),
+            ("(,)", (4, 2)),
+            ("MLFStackFrame", (7, 2)),
+            ("NewBox", (20, 1)),
+            ("LeftC", (21, 1)),
+            ("RightC", (22, 1))
+          ]
+      fams =
+        M.fromList
+          H.v_compareString
+          [ ("Wrap", (1, 1)),
+            ("BoxA", (2, 1)),
+            ("BoxB", (3, 1)),
+            ("LeftC", (4, 2)),
+            ("RightC", (4, 2))
+          ]
+      ntFacts = CF.fromFrontendMetadata tags [] [("NewBoxTy", "NewBox", "")]
+      cgFacts = WW.CodegenFacts ntFacts IM.empty IM.empty
+      -- Closed program constructing Wrap 1, (:) 1 2, (,) 1 2, MLFStackFrame 1 2, NewBox 1 eagerly:
+      x = mkName 10 "x"
+      eagerRoot =
+        IR.CLet
+          (mkName 11 "w")
+          IR.RepPtr
+          (IR.CApp (IR.CCon "Wrap") (IR.CInt 1))
+          ( IR.CLet
+              (mkName 12 "c")
+              IR.RepPtr
+              (IR.mkApp (IR.CCon ":") [IR.CInt 1, IR.CInt 2])
+              ( IR.CLet
+                  (mkName 13 "t")
+                  IR.RepPtr
+                  (IR.mkApp (IR.CCon "(,)") [IR.CInt 1, IR.CInt 2])
+                  ( IR.CLet
+                      (mkName 14 "sf")
+                      IR.RepPtr
+                      (IR.mkApp (IR.CCon "MLFStackFrame") [IR.CInt 1, IR.CInt 2])
+                      (IR.CApp (IR.CCon "NewBox") (IR.CInt 1))
+                  )
+              )
+          )
+      planFor entryKind =
+        W.planPrivate entryKind tags fams IM.empty cgFacts IS.empty IS.empty IM.empty IM.empty M.empty eagerRoot
+      W.PrivatePlan _ fusedCanon = planFor (N.FusedEntry False)
+      W.PrivatePlan _ libCanon = planFor (N.LibraryEntry "libA" 0 1 [] [] [])
+      W.PrivatePlan _ rootCanon = planFor (N.RootEntry False [] [] [] [])
+      toMb (T.Just v) = Just v
+      toMb T.Nothing = Nothing
+  assert "P1-1 FusedEntry infers canonical strict bit for closed Wrap and excludes :, (,), MLFStackFrame, NewBox" $
+    toMb (M.lookup H.v_compareString "Wrap" fusedCanon) == Just [True]
+      && toMb (M.lookup H.v_compareString ":" fusedCanon) == Nothing
+      && toMb (M.lookup H.v_compareString "(,)" fusedCanon) == Nothing
+      && toMb (M.lookup H.v_compareString "MLFStackFrame" fusedCanon) == Nothing
+      && toMb (M.lookup H.v_compareString "NewBox" fusedCanon) == Nothing
+  assert "P1-1 LibraryEntry and RootEntry keep empty canonical inferred field facts" $
+    M.null libCanon && M.null rootCanon
+  -- INDIRECT alias counterexample: `a` is suspended as a lazy thunk (not demanded on else branch),
+  -- `b = a` copies the thunk pointer, then the `then` branch forces `a` (updating heap thunk to INDIRECT)
+  -- and stores the un-updated alias `b` into `Wrap b`. `inferNativeFields False` MUST NOT mark `Wrap` canonical strict.
+  let p = mkName 20 "p"
+      a = mkName 21 "a"
+      b = mkName 22 "b"
+      indirectBody =
+        IR.CLet
+          a
+          IR.RepPtr
+          (IR.mkApp (IR.CPrim T.PAddInt) [IR.CVar p, IR.CInt 1])
+          ( IR.CLet
+              b
+              IR.RepPtr
+              (IR.CVar a)
+              ( IR.mkApp
+                  (IR.CPrim T.PIfThenElse)
+                  [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, IR.CVar p],
+                    IR.mkSeqCore IR.RepPtr (IR.CVar a) (IR.CApp (IR.CCon "Wrap") (IR.CVar b)),
+                    IR.CApp (IR.CCon "Wrap") (IR.CInt 0)
+                  ]
+              )
+          )
+      fAlias = mkName 23 "fAlias"
+      aliasFs = M.singleton fAlias (A.WorkerFunction [p] indirectBody [] S.empty (A.EntryDemand [] True))
+      canonAlias = W.inferNativeFields False tags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty (W.workerArities aliasFs) aliasFs (IR.CInt 0)
+  assert "P1-1 INDIRECT alias (suspended a, alias b=a, branch seq a (Wrap b)) must NOT be inferred canonical strict" $
+    toMb (M.lookup H.v_compareString "Wrap" canonAlias) == Nothing
+
+  -- 2. P1-3: Non-exhaustive CPR case on Choice2 lowers cleanly via emitPartsCase with mlf_match_failure + LTrap
+  do
+    let choiceFn = mkName 30 "mkChoice"
+        p0 = mkName 31 "n"
+        p1 = mkName 32 "x"
+        choiceBody =
+          IR.mkApp
+            (IR.CPrim T.PIfThenElse)
+            [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CVar p0, IR.CInt 1],
+              IR.mkApp
+                (IR.CPrim T.PIfThenElse)
+                [IR.mkApp (IR.CPrim T.PLtInt) [IR.CVar p1, IR.CInt 0], IR.CApp (IR.CCon "LeftC") (IR.CVar p1), IR.CApp (IR.CCon "RightC") (IR.CVar p1)],
+              IR.mkApp (IR.CVar choiceFn) [IR.mkApp (IR.CPrim T.PSubInt) [IR.CVar p0, IR.CInt 1], IR.CVar p1]
+            ]
+        lv = mkName 33 "v"
+        rootExpr =
+          IR.CLetRec
+            [(choiceFn, IR.RepPtr, IR.CLam p0 IR.RepPtr (IR.CLam p1 IR.RepPtr choiceBody))]
+            ( IR.CCase
+                (IR.mkApp (IR.CVar choiceFn) [IR.CInt 2, IR.CInt 5])
+                T.Nothing
+                IR.RepPtr
+                [IR.CoreAlt (T.XConstructorPattern "LeftC" [T.Just lv]) (IR.CVar lv)]
+            )
+        unit = N.PreparedNativeUnit (N.prepareBody rootExpr tags [["LeftC", "RightC"]] WW.emptyCodegenFacts N.emptyBindings) (N.FusedEntry False)
+    Lower.NativeStream decls firstStep <- checked (Lower.streamNative unit)
+    let drain acc step = case step of
+          T.Left err -> fail (H.unpack err)
+          T.Right (Lower.Complete _ _ _) -> pure (reverse acc)
+          T.Right (Lower.Emit fn rest) -> do
+            checked (NCG.validate decls fn)
+            drain (fn : acc) rest
+    fns <- drain [] firstStep
+    let hasParts = any (\(LowFunction n _ _ _ _) -> H.unpack n == "mlf.parts.30") fns
+        hasTrapInBody =
+          any
+            ( \(LowFunction n _ _ _ blocks) ->
+                H.unpack n == "mlf.unit.body"
+                  && any
+                    ( \(LowBlock _ _ ops term) ->
+                        case term of
+                          LTrap -> any (\op -> case op of LCall _ (LSymbol s) _ -> H.unpack s == "mlf_match_failure"; _ -> False) ops
+                          _ -> False
+                    )
+                    blocks
+            )
+            fns
+    assert "P1-3 non-exhaustive CPR case keeps mlf.parts.30, traps via mlf_match_failure + LTrap, and omits zero-ref boxed adapter mlf.worker.30" $
+      hasParts && hasTrapInBody && all (\(LowFunction n _ _ _ _) -> H.unpack n /= "mlf.worker.30") fns
+
+  -- 3. P1-4: Same physical return [LGc] with DIFFERENT semantic ReturnConv demotes mutual SCC to RetBoxed
+  --    (RetProd "BoxA" vs RetProd "BoxB", AND RetProd "BoxA" vs RetBoxed), while matching RetProd stays unboxed.
+  do
+    let mkSpec n p ret =
+          WW.WorkerSpec
+            n
+            False
+            (D.WorkerDemand [D.HeadStrict] [p] True D.CprTop)
+            [WW.ParamBoxedStrict 0 p]
+            [D.ForceParam 0]
+            [IR.RepPtr]
+            ret
+            True
+        fnA = mkName 40 "semA"
+        fnB = mkName 41 "semB"
+        fnC = mkName 42 "semC"
+        fnD = mkName 43 "semD"
+        fnE = mkName 44 "semE"
+        fnF = mkName 45 "semF"
+        pa = mkName 50 "pa"
+        pb = mkName 51 "pb"
+        pc = mkName 52 "pc"
+        pd = mkName 53 "pd"
+        pe = mkName 54 "pe"
+        pf = mkName 55 "pf"
+        mkMutual f1 p1 f2 ctor =
+          IR.mkApp
+            (IR.CPrim T.PIfThenElse)
+            [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, IR.CVar p1],
+              IR.CApp (IR.CVar f2) (IR.mkApp (IR.CPrim T.PSubInt) [IR.CVar p1, IR.CInt 1]),
+              IR.CApp (IR.CCon ctor) (IR.CVar p1)
+            ]
+        semFs =
+          M.fromList
+            IR.compareXName
+            [ (fnA, A.WorkerFunction [pa] (mkMutual fnA pa fnB "BoxA") [] S.empty (A.EntryDemand [pa] True)),
+              (fnB, A.WorkerFunction [pb] (mkMutual fnB pb fnA "BoxB") [] S.empty (A.EntryDemand [pb] True)),
+              (fnC, A.WorkerFunction [pc] (mkMutual fnC pc fnD "BoxA") [] S.empty (A.EntryDemand [pc] True)),
+              (fnD, A.WorkerFunction [pd] (IR.CApp (IR.CVar fnC) (IR.CVar pd)) [] S.empty (A.EntryDemand [pd] True)),
+              (fnE, A.WorkerFunction [pe] (mkMutual fnE pe fnF "BoxA") [] S.empty (A.EntryDemand [pe] True)),
+              (fnF, A.WorkerFunction [pf] (mkMutual fnF pf fnE "BoxA") [] S.empty (A.EntryDemand [pf] True))
+            ]
+        x1 = mkName 56 "x1"
+        semRoot =
+          IR.CLet
+            (mkName 57 "u1")
+            IR.RepPtr
+            (IR.CCase (IR.CApp (IR.CVar fnA) (IR.CInt 2)) T.Nothing IR.RepPtr [IR.CoreAlt (T.XConstructorPattern "BoxA" [T.Just x1]) (IR.CVar x1)])
+            ( IR.CLet
+                (mkName 58 "u2")
+                IR.RepPtr
+                (IR.CCase (IR.CApp (IR.CVar fnB) (IR.CInt 2)) T.Nothing IR.RepPtr [IR.CoreAlt (T.XConstructorPattern "BoxB" [T.Just x1]) (IR.CVar x1)])
+                ( IR.CLet
+                    (mkName 59 "u3")
+                    IR.RepPtr
+                    (IR.CCase (IR.CApp (IR.CVar fnC) (IR.CInt 2)) T.Nothing IR.RepPtr [IR.CoreAlt (T.XConstructorPattern "BoxA" [T.Just x1]) (IR.CVar x1)])
+                    (IR.CCase (IR.CApp (IR.CVar fnE) (IR.CInt 2)) T.Nothing IR.RepPtr [IR.CoreAlt (T.XConstructorPattern "BoxA" [T.Just x1]) (IR.CVar x1)])
+                )
+            )
+        retBoxA = WW.ReturnProd2 "BoxA" [(D.CprWhnf, IR.RepPtr)]
+        retBoxB = WW.ReturnProd2 "BoxB" [(D.CprWhnf, IR.RepPtr)]
+        specs =
+          M.fromList
+            IR.compareXName
+            [ (fnA, mkSpec fnA pa retBoxA),
+              (fnB, mkSpec fnB pb retBoxB),
+              (fnC, mkSpec fnC pc retBoxA),
+              (fnD, mkSpec fnD pd WW.ReturnBoxed),
+              (fnE, mkSpec fnE pe retBoxA),
+              (fnF, mkSpec fnF pf retBoxA)
+            ]
+        handPlan = WW.WorkerWrapperPlan specs M.empty CF.emptyFacts IM.empty IM.empty
+        entries = W.finalizePrivateEntries tags IS.empty IS.empty semFs semRoot handPlan
+        isBoxed nid = case IM.lookup nid entries of
+          T.Just e -> case W.peReturn e of W.RetBoxed -> True; _ -> False
+          T.Nothing -> False
+        isBoxA nid = case IM.lookup nid entries of
+          T.Just e -> case W.peReturn e of W.RetProd c _ 1 -> H.unpack c == "BoxA"; _ -> False
+          T.Nothing -> False
+    assert "P1-4 same physical [LGc] with distinct semantic constructors (BoxA vs BoxB, BoxA vs Boxed) demotes SCC to RetBoxed while matching BoxA<->BoxA stays RetProd" $
+      isBoxed 40 && isBoxed 41 && isBoxed 42 && isBoxed 43 && isBoxA 44 && isBoxA 45
+
+  -- 4. P1-4: Native/Verify.hs (verifyLowWithPolicy True) & Arm64 MachineVerify (StrictReturns)
+  --    reject public dual-return, indirect dual-return, non-whitelisted dual-return, and undeclared dual-return,
+  --    while OptInPublicPair / verifyLow accept standalone public pair ABI tests.
+  do
+    let pubDual =
+          LowFunction
+            "pub_pair"
+            True
+            [(0, LGc), (1, LGc)]
+            [LGc, LGc]
+            [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+        privDualOk =
+          LowFunction
+            "mlf.parts.99"
+            False
+            [(0, LGc), (1, LGc)]
+            [LGc, LGc]
+            [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+        privDualBadShape =
+          LowFunction
+            "mlf.parts.100"
+            False
+            [(0, LF64), (1, LGc)]
+            [LF64, LGc]
+            [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+        indirectDualCall =
+          LowFunction
+            "call_ind_dual"
+            False
+            [(0, LPtr), (1, LGc)]
+            [LGc]
+            [ LowBlock
+                0
+                []
+                [LCall [(2, LGc), (3, LGc)] (LReg 0) [(LGc, LReg 1)]]
+                (LRet [LReg 2])
+            ]
+        sigMap =
+          M.fromList
+            H.v_compareString
+            [ ("pub_pair", Signature [LGc, LGc] [LGc, LGc]),
+              ("mlf.parts.99", Signature [LGc, LGc] [LGc, LGc]),
+              ("mlf.parts.100", Signature [LF64, LGc] [LF64, LGc]),
+              ("call_ind_dual", Signature [LPtr, LGc] [LGc])
+            ]
+        lookupSig s = case M.lookup H.v_compareString s sigMap of
+          T.Just sig -> T.Just sig
+          T.Nothing -> runtimeSignature s
+        lookupDual s = if H.unpack s == "mlf.parts.99" then T.Just [LGc, LGc] else T.Nothing
+        strictPol = ArmVerify.StrictReturns lookupDual
+    -- Standalone ABI mode (False / OptInPublicPair) accepts pubDual:
+    checked (verifyLow lookupSig pubDual)
+    _ <- checked (Arm64Lower.lowerPositionedWith Arm64Frame.DarwinArm64ABI ArmVerify.OptInPublicPair pubDual)
+    -- Production StrictReturns rejects pubDual, privDualBadShape, indirectDualCall, undeclared private dual:
+    _ <- expectError (verifyLowWithPolicy True lookupSig pubDual)
+    _ <- expectError (verifyLowWithPolicy True lookupSig privDualBadShape)
+    _ <- expectError (verifyLowWithPolicy True lookupSig indirectDualCall)
+    _ <- expectError (verifyLowWithPolicy True runtimeSignature privDualOk)
+    checked (verifyLowWithPolicy True lookupSig privDualOk)
+    forM_ [Arm64Frame.DarwinArm64ABI, Arm64Frame.LinuxAAPCS64] $ \abi -> do
+      _ <- expectError (Arm64Lower.lowerPositionedWith abi strictPol pubDual)
+      _ <- expectError (Arm64Lower.lowerPositionedWith abi strictPol privDualBadShape)
+      _ <- expectError (Arm64Lower.lowerPositionedWith abi strictPol indirectDualCall)
+      _ <- expectError (Arm64Lower.lowerPositionedWith abi (ArmVerify.StrictReturns (\_ -> T.Nothing)) privDualOk)
+      _ <- checked (Arm64Lower.lowerPositionedWith abi strictPol privDualOk)
+      pure ()
+
+  -- 5. P1-4: FrameIndex (LAlloca stack object) negative case refuses tail call across all 4 ABIs
+  do
+    let allocaTailFn =
+          LowFunction
+            "mlf.worker.alloca"
+            False
+            [(0, LGc), (1, LGc)]
+            [LGc]
+            [ LowBlock
+                0
+                []
+                [LAlloca 2 16 8, LStore LGc (LReg 0) (LReg 2) 0, LLoad 3 LGc (LReg 2) 0]
+                (LTail (LSymbol "mlf.worker.target") [(LGc, LReg 3), (LGc, LReg 1)])
+            ]
+        targetSig s =
+          if H.unpack s == "mlf.worker.target" || H.unpack s == "mlf.worker.alloca"
+            then T.Just (Signature [LGc, LGc] [LGc])
+            else runtimeSignature s
+    checked (verifyLowWithPolicy True targetSig allocaTailFn)
+    forM_ [Arm64Frame.DarwinArm64ABI, Arm64Frame.LinuxAAPCS64] $ \abi -> do
+      insts <- checked (Arm64Lower.lowerFunctionFor abi allocaTailFn)
+      let hasTail = any (\i -> case i of Arm64Phys.ABTail s -> H.unpack s == "mlf.worker.target"; _ -> False) insts
+          hasCall = any (\i -> case i of Arm64Phys.ABL s -> H.unpack s == "mlf.worker.target"; _ -> False) insts
+      assert "P1-4 FrameIndex (LAlloca) demotes Arm64 LTail to ABL" (not hasTail && hasCall)
+    forM_ [X64Phys.ABISysV64, X64Phys.ABIWin64] $ \cc -> do
+      insts <- checked (X64Lower.lowerFunction cc (\_ -> T.Nothing) allocaTailFn)
+      let hasTail = any (\i -> case i of X64Phys.XJmpSym s -> H.unpack s == "mlf.worker.target"; _ -> False) insts
+          hasCall = any (\i -> case i of X64Phys.XCallSym s -> H.unpack s == "mlf.worker.target"; _ -> False) insts
+      assert "P1-4 FrameIndex (LAlloca) demotes X86_64 LTail to XCallSym" (not hasTail && hasCall)
+
+  -- 6. P1-5: Full W.planPrivate + Lower.streamNative + NCG.validate stress under 2 MiB stack:
+  --    (a) 2,000-let chain (verifies inferNativeFields + Demand.collectFreeIds O(N) & O(1) C stack);
+  --    (b) 64-parameter wide worker (verifies Demand.callSiteEvalPlanWithCaptures IntMap O(N)).
+  do
+    let chainLen :: Int
+        chainLen = 2000
+        v i = mkName (fromIntegral (800000 + i)) "lc"
+        pStart = mkName 799999 "p0"
+        letChain =
+          foldr
+            (\i acc -> IR.CLet (v i) IR.RepPtr (IR.mkApp (IR.CPrim T.PAddInt) [IR.CVar (if i == 0 then pStart else v (i - 1)), IR.CInt 1]) acc)
+            (IR.CVar (v (chainLen - 1)))
+            [0 .. chainLen - 1]
+        wide64Params = [mkName (fromIntegral (810000 + i)) "wp" | i <- [0 .. 63]]
+        wide64Body = foldl1 (\acc p' -> IR.mkApp (IR.CPrim T.PAddInt) [acc, p']) (map IR.CVar wide64Params)
+        wChainName = mkName 820000 "chainWorker"
+        wWideName = mkName 820001 "wide64Worker"
+        mkLam ps b = foldr (\p' acc -> IR.CLam p' IR.RepPtr acc) b ps
+        stressRoot =
+          IR.CLetRec
+            [ (wChainName, IR.RepPtr, mkLam [pStart] letChain),
+              (wWideName, IR.RepPtr, mkLam wide64Params wide64Body)
+            ]
+            ( IR.mkApp
+                (IR.CPrim T.PAddInt)
+                [ IR.CApp (IR.CVar wChainName) (IR.CInt 0),
+                  IR.mkApp (IR.CVar wWideName) [IR.CInt (fromIntegral i) | i <- [0 .. 63]]
+                ]
+            )
+        stressUnit = N.PreparedNativeUnit (N.prepareBody stressRoot M.empty [] WW.emptyCodegenFacts N.emptyBindings) (N.FusedEntry False)
+    Lower.NativeStream decls firstStep <- checked (Lower.streamNative stressUnit)
+    let drain n step = case step of
+          T.Left err -> fail (H.unpack err)
+          T.Right (Lower.Complete _ _ _) -> pure n
+          T.Right (Lower.Emit fn rest) -> do
+            checked (NCG.validate decls fn)
+            drain (n + 1) rest
+    emittedCount <- drain (0 :: Int) firstStep
+    assert "P1-5 2000-let + 64-param stress lowers and validates cleanly under 2 MiB stack" (emittedCount >= 3)
+
+  -- 7. Round 2 P1-1: Saturated bare CCon with unready declared-strict subfield (`Outer (Inner bad)`).
+  --    BOTH `inferNativeFields False` (canonical) and `inferNativeFields True` (semantic WHNF) AND
+  --    `planPrivate (FusedEntry False)` MUST keep `Outer[0]` lazy and never upgrade unpacked `x` to FStrict,
+  --    while preserving semantic vs canonical distinction on shared roots and keeping ready `Outer (Inner 1)` strict.
+  do
+    let oiTags =
+          M.fromList
+            H.v_compareString
+            [ ("Inner", (30, 1)),
+              ("Outer", (31, 1)),
+              ("Box", (32, 1)),
+              ("Wrap", (33, 1))
+            ]
+        oiFams =
+          M.fromList
+            H.v_compareString
+            [ ("Inner", (30, 1)),
+              ("Outer", (31, 1)),
+              ("Box", (32, 1)),
+              ("Wrap", (33, 1))
+            ]
+        innerDecl = CF.mergeFacts oiTags CF.emptyFacts (M.singleton "Inner" [True])
+        oiCg = WW.CodegenFacts innerDecl IM.empty IM.empty
+        fnF = mkName 830001 "outerWorker"
+        pO = mkName 830002 "p"
+        xO = mkName 830003 "x"
+        fnBody =
+          IR.CCase
+            (IR.CVar pO)
+            T.Nothing
+            IR.RepPtr
+            [IR.CoreAlt (T.XConstructorPattern "Outer" [T.Just xO]) (IR.CApp (IR.CCon "Box") (IR.CVar xO))]
+        badExpr = IR.mkApp (IR.CPrim T.PAddInt) [IR.CInt 1, IR.CApp (IR.CPrim T.PPanic) (IR.CString "boom")]
+        outerBadRoot =
+          IR.CLetRec
+            [(fnF, IR.RepPtr, IR.CLam pO IR.RepPtr fnBody)]
+            (IR.CApp (IR.CVar fnF) (IR.CApp (IR.CCon "Outer") (IR.CApp (IR.CCon "Inner") badExpr)))
+        oiFs = M.singleton fnF (A.WorkerFunction [pO] fnBody [] (S.singleton pO) (A.EntryDemand [pO] True))
+        oiArities = W.workerArities oiFs
+        semInfer = W.inferNativeFields True oiTags innerDecl IM.empty IS.empty IM.empty IM.empty oiArities oiFs outerBadRoot
+        canInfer = W.inferNativeFields False oiTags innerDecl IM.empty IS.empty IM.empty IM.empty oiArities oiFs outerBadRoot
+        W.PrivatePlan oiEntries oiCanon =
+          W.planPrivate (N.FusedEntry False) oiTags oiFams IM.empty oiCg IS.empty IS.empty IM.empty IM.empty oiFs outerBadRoot
+        outerFieldStrict = case IM.lookup 830001 oiEntries of
+          T.Just entry ->
+            any
+              ( \pp -> case pp of
+                  W.PUnboxedProd _ _ _ _ flds -> any (\(_, d, _) -> case d of D.FLazy -> False; _ -> True) flds
+                  _ -> False
+              )
+              (W.peParams entry)
+          T.Nothing -> True
+        -- Positive control: `Outer (Inner 1)` where declared-strict subfield IS ready (`CInt 1`).
+        outerReadyRoot = IR.CApp (IR.CCon "Outer") (IR.CApp (IR.CCon "Inner") (IR.CInt 1))
+        semReady = W.inferNativeFields True oiTags innerDecl IM.empty IS.empty IM.empty IM.empty IM.empty M.empty outerReadyRoot
+        canReady = W.inferNativeFields False oiTags innerDecl IM.empty IS.empty IM.empty IM.empty IM.empty M.empty outerReadyRoot
+        -- Semantic vs canonical distinction on a shared root: `seq root (Wrap root)` is semantic WHNF (True), NOT canonical direct ptr (False).
+        rootVar = mkName 830010 "sharedRoot"
+        rootSeqExpr = IR.mkSeqCore IR.RepPtr (IR.CVar rootVar) (IR.CApp (IR.CCon "Wrap") (IR.CVar rootVar))
+        rootMap = IM.singleton 830010 0
+        semRootOnly = W.inferNativeFields True oiTags CF.emptyFacts IM.empty IS.empty rootMap IM.empty IM.empty M.empty rootSeqExpr
+        canRootOnly = W.inferNativeFields False oiTags CF.emptyFacts IM.empty IS.empty rootMap IM.empty IM.empty M.empty rootSeqExpr
+    assert "R2 P1-1 Outer (Inner bad) keeps Outer[0] lazy in both inferNativeFields modes and FusedEntry planPrivate" $
+      toMb (M.lookup H.v_compareString "Outer" semInfer) == Nothing
+        && toMb (M.lookup H.v_compareString "Outer" canInfer) == Nothing
+        && toMb (M.lookup H.v_compareString "Outer" oiCanon) == Nothing
+        && not outerFieldStrict
+    assert "R2 P1-1 Outer (Inner 1) with ready strict subfield still infers Outer[0] strict in both modes" $
+      toMb (M.lookup H.v_compareString "Outer" semReady) == Just [True]
+        && toMb (M.lookup H.v_compareString "Outer" canReady) == Just [True]
+    assert "R2 P1-1 semantic vs canonical distinction preserved on shared-root seq root (Wrap root)" $
+      toMb (M.lookup H.v_compareString "Wrap" semRootOnly) == Just [True]
+        && toMb (M.lookup H.v_compareString "Wrap" canRootOnly) == Nothing
+
+    -- R3 P1-1: Cyclic non-worker `letrec` RHS lowers via `callbackWith Return []` (empty `known`),
+    -- so `seq x (letrec r = Outer2 (Inner x) r in case r of Outer2 k _ -> case k of Inner v -> v)`
+    -- suspends `Inner x` as a thunk; `inferNativeFields` MUST NOT mark `Outer2[0]` canonical strict,
+    -- and the lowered reader MUST emit `mlf.force` on the projected `k` slot!
+    let cycTags =
+          M.fromList
+            H.v_compareString
+            [ ("Inner", (30, 1)),
+              ("Outer2", (34, 2))
+            ]
+        cycFams =
+          M.fromList
+            H.v_compareString
+            [ ("Inner", (30, 1)),
+              ("Outer2", (34, 1))
+            ]
+        cycDecl = CF.mergeFacts cycTags CF.emptyFacts (M.singleton "Inner" [True])
+        cycCg = WW.CodegenFacts cycDecl IM.empty IM.empty
+        cycFn = mkName 830020 "cycWorker"
+        cycN = mkName 830025 "n"
+        cycX = mkName 830021 "x"
+        cycR = mkName 830022 "r"
+        cycK = mkName 830023 "k"
+        cycV = mkName 830024 "v"
+        cycInner =
+          IR.mkSeqCore
+            IR.RepPtr
+            (IR.CVar cycX)
+            ( IR.CLetRec
+                [(cycR, IR.RepPtr, IR.mkApp (IR.CCon "Outer2") [IR.CApp (IR.CCon "Inner") (IR.CVar cycX), IR.CVar cycR])]
+                ( IR.CCase
+                    (IR.CVar cycR)
+                    T.Nothing
+                    IR.RepPtr
+                    [ IR.CoreAlt
+                        (T.XConstructorPattern "Outer2" [T.Just cycK, T.Nothing])
+                        ( IR.CCase
+                            (IR.CVar cycK)
+                            T.Nothing
+                            IR.RepPtr
+                            [IR.CoreAlt (T.XConstructorPattern "Inner" [T.Just cycV]) (IR.CVar cycV)]
+                        )
+                    ]
+                )
+            )
+        cycBody =
+          IR.mkApp
+            (IR.CPrim T.PIfThenElse)
+            [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, IR.CVar cycN],
+              IR.mkApp (IR.CVar cycFn) [IR.mkApp (IR.CPrim T.PSubInt) [IR.CVar cycN, IR.CInt 1], IR.mkApp (IR.CPrim T.PAddInt) [IR.CVar cycX, IR.CInt 1]],
+              cycInner
+            ]
+        cycFs = M.singleton cycFn (A.WorkerFunction [cycN, cycX] cycBody [] (S.singleton cycN) (A.EntryDemand [cycN] True))
+        cycRoot =
+          IR.CLetRec
+            [(cycFn, IR.RepPtr, IR.CLam cycN IR.RepPtr (IR.CLam cycX IR.RepPtr cycBody))]
+            (IR.mkApp (IR.CVar cycFn) [IR.CInt 2, IR.CInt 7])
+        cycAr = W.workerArities cycFs
+        cycSem = W.inferNativeFields True cycTags cycDecl IM.empty IS.empty IM.empty IM.empty cycAr cycFs cycRoot
+        cycCan = W.inferNativeFields False cycTags cycDecl IM.empty IS.empty IM.empty IM.empty cycAr cycFs cycRoot
+        W.PrivatePlan _ cycPlanCan =
+          W.planPrivate (N.FusedEntry False) cycTags cycFams IM.empty cycCg IS.empty IS.empty IM.empty IM.empty cycFs cycRoot
+        firstSlotTrue m = case toMb (M.lookup H.v_compareString "Outer2" m) of
+          Just (True : _) -> True
+          _ -> False
+    assert "R3 P1-1 cyclic letrec Outer2 (Inner x) r does NOT mark Outer2[0] strict in either mode or planPrivate" $
+      not (firstSlotTrue cycSem) && not (firstSlotTrue cycCan) && not (firstSlotTrue cycPlanCan)
+    let cycUnit = N.PreparedNativeUnit (N.prepareBody cycRoot cycTags [["Inner"], ["Outer2"]] cycCg N.emptyBindings) (N.FusedEntry False)
+    Lower.NativeStream cycDecls cycStep <- checked (Lower.streamNative cycUnit)
+    let drainCyc acc step = case step of
+          T.Left err -> fail ("R3 P1-1 cycUnit: " ++ H.unpack err)
+          T.Right (Lower.Complete _ _ _) -> pure (reverse acc)
+          T.Right (Lower.Emit fn rest) -> do
+            checked (NCG.validate cycDecls fn)
+            drainCyc (fn : acc) rest
+    cycFns <- drainCyc [] cycStep
+    let cycWorkerFns = [fn | fn@(LowFunction n _ _ _ _) <- cycFns, H.unpack n `elem` ["mlf.worker.830020", "mlf.worker.830020.ww", "mlf.unit.body"]]
+        -- R4 P2-1: Bind specifically to `r` thunk (`mlf.thunk.inline`) -> forced `Outer2` base pointer
+        -- (via `mlf.force` and diamond join phi/block params) -> exact slot-0 load (`LLoad kReg LGc (LReg base) 0`)
+        -- -> `mlf.force` on `kReg`, preventing any unrelated load from satisfying the assertion.
+        forcesProjectedField (LowFunction _ _ _ _ blocks) =
+          let blockParams = IM.fromList [(bid, map fst ps) | LowBlock bid ps _ _ <- blocks]
+              thunkRegs = IS.fromList [dst | LowBlock _ _ ops _ <- blocks, LCall [(dst, LGc)] (LSymbol s) _ <- ops, H.unpack s == "mlf.thunk.inline"]
+              stepRegs regs =
+                let fromForce =
+                      [ dst
+                        | LowBlock _ _ ops _ <- blocks,
+                          LCall [(dst, LGc)] (LSymbol s) [(_, LReg arg)] <- ops,
+                          H.unpack s == "mlf.force",
+                          IS.member arg regs
+                      ]
+                    fromCopy =
+                      [ dst
+                        | LowBlock _ _ ops _ <- blocks,
+                          LCopy dst _ (LReg arg) <- ops,
+                          IS.member arg regs
+                      ]
+                    edgesOf term = case term of
+                      LJump e -> [e]
+                      LBranch _ e1 e2 -> [e1, e2]
+                      LSwitch _ _ rows defE -> defE : map snd rows
+                      _ -> []
+                    fromEdges =
+                      [ pReg
+                        | LowBlock _ _ _ term <- blocks,
+                          LowEdge target args <- edgesOf term,
+                          T.Just pList <- [IM.lookup target blockParams],
+                          (pReg, LReg arg) <- zip pList args,
+                          IS.member arg regs
+                      ]
+                 in foldr IS.insert regs (fromForce ++ fromCopy ++ fromEdges)
+              fixpoint s =
+                let s' = stepRegs s
+                 in if IS.size s' == IS.size s then s else fixpoint s'
+              outer2Bases = fixpoint thunkRegs
+              slot0Loads =
+                [ dst
+                  | LowBlock _ _ ops _ <- blocks,
+                    LLoad dst LGc (LReg base) 0 <- ops,
+                    IS.member base outer2Bases
+                ]
+              forcedRegs =
+                IS.fromList
+                  [ r
+                    | LowBlock _ _ ops _ <- blocks,
+                      LCall _ (LSymbol s) [(_, LReg r)] <- ops,
+                      H.unpack s == "mlf.force"
+                  ]
+           in any (`IS.member` forcedRegs) slot0Loads
+    assert "R3 P1-1 / R4 P2-1 lowered cyclic Outer2 reader emits mlf.force on Outer2 slot-0 projected field k" $
+      not (null cycWorkerFns) && any forcesProjectedField cycWorkerFns
+
+  -- 8. Round 2 P1-2: Unpacked product case with balanced non-foldable >= 2049-node body
+  --    covering `Just dead`, `Nothing`, and `Just live` through full Lower.streamNative + NCG.validate.
+  do
+    let kTags = M.singleton "KBox" (40, 1)
+        kFams = [["KBox"]]
+        mkBalancedTree :: Int -> IR.CoreExpr -> IR.CoreExpr -> IR.CoreExpr
+        mkBalancedTree depth leafA leafB
+          | depth <= 0 = leafA
+          | otherwise =
+              let sub = mkBalancedTree (depth - 1) leafA leafB
+               in IR.mkApp (IR.CPrim T.PAddInt) [sub, if depth == 1 then leafB else sub]
+        -- depth 11 -> 2^12 - 1 = 4095 AST nodes (> 2049!), non-foldable because leaves reference parameter `x` / `k`.
+        runProdCaseTest label useBinder binderLive = do
+          let wName = mkName 840001 "prodLarge"
+              pN = mkName 840002 "n"
+              pK = mkName 840003 "k"
+              xV = mkName 840004 "x"
+              bV = mkName 840005 "caseBinder"
+              binderOpt = if useBinder then T.Just bV else T.Nothing
+              liveLeaf =
+                if binderLive
+                  then
+                    IR.CCase
+                      (IR.CVar bV)
+                      T.Nothing
+                      IR.RepPtr
+                      [IR.CoreAlt (T.XConstructorPattern "KBox" [T.Just (mkName 840006 "x2")]) (IR.CVar (mkName 840006 "x2"))]
+                  else IR.CVar xV
+              bigBody = mkBalancedTree 11 (IR.CVar xV) liveLeaf
+              recBranch =
+                IR.mkApp
+                  (IR.CPrim T.PIfThenElse)
+                  [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CVar pN, IR.CInt 1],
+                    bigBody,
+                    IR.mkApp (IR.CVar wName) [IR.mkApp (IR.CPrim T.PSubInt) [IR.CVar pN, IR.CInt 1], IR.CApp (IR.CCon "KBox") (IR.CVar xV)]
+                  ]
+              wBody =
+                IR.CCase
+                  (IR.CVar pK)
+                  binderOpt
+                  IR.RepPtr
+                  [IR.CoreAlt (T.XConstructorPattern "KBox" [T.Just xV]) recBranch]
+              rootProg =
+                IR.CLetRec
+                  [(wName, IR.RepPtr, IR.CLam pN IR.RepPtr (IR.CLam pK IR.RepPtr wBody))]
+                  (IR.mkApp (IR.CVar wName) [IR.CInt 2, IR.CApp (IR.CCon "KBox") (IR.CInt 7)])
+              unit = N.PreparedNativeUnit (N.prepareBody rootProg kTags kFams WW.emptyCodegenFacts N.emptyBindings) (N.FusedEntry False)
+          W.WorkerPlan optCore optLocals optExcluded optStrings optRoots _ _ <- checked (W.plan unit)
+          let kFamMap = M.singleton "KBox" (1, 1)
+              optWhnf = IM.keysSet optStrings
+              W.PrivatePlan optEntries _ =
+                W.planPrivate (N.FusedEntry False) kTags kFamMap IM.empty WW.emptyCodegenFacts optWhnf optExcluded optRoots IM.empty optLocals optCore
+              param1Shape = case IM.lookup 840001 optEntries of
+                T.Just pe -> [pp | pp <- W.peParams pe, case pp of W.PUnboxedProd 1 _ "KBox" 1 _ -> True; W.PBoxedStrict 1 _ -> True; W.PBoxedLazy 1 _ -> True; _ -> False]
+                T.Nothing -> []
+          Lower.NativeStream decls firstStep <- checked (Lower.streamNative unit)
+          let drain acc step = case step of
+                T.Left err -> fail (label ++ ": " ++ H.unpack err)
+                T.Right (Lower.Complete _ _ _) -> pure (reverse acc)
+                T.Right (Lower.Emit fn rest) -> do
+                  checked (NCG.validate decls fn)
+                  drain (fn : acc) rest
+          fns <- drain [] firstStep
+          let hasWw = any (\(LowFunction n _ _ _ _) -> H.unpack n == "mlf.worker.840001.ww") fns
+              plainFn = [fn | fn@(LowFunction n _ _ _ _) <- fns, H.unpack n == "mlf.worker.840001"]
+              liveConsumesBoxed (LowFunction _ _ ps _ blocks) =
+                length ps == 2
+                  && length [() | LowBlock _ _ ops _ <- blocks, LLoad _ LGc _ _ <- ops] >= 2
+          if binderLive
+            then assert (label ++ ": live binder keeps pK PBoxedStrict (no .ww) and consumes boxed KBox") $
+              case (param1Shape, plainFn) of
+                ([W.PBoxedStrict 1 _], [fn]) -> not hasWw && liveConsumesBoxed fn
+                _ -> False
+            else assert (label ++ ": dead/Nothing binder unpacks pK as PUnboxedProd and emits .ww") $
+              case param1Shape of
+                [W.PUnboxedProd 1 _ "KBox" 1 _] -> hasWw
+                _ -> False
+    runProdCaseTest "R2 P1-2 Just dead (>2049 nodes)" True False
+    runProdCaseTest "R2 P1-2 Nothing (>2049 nodes)" False False
+    runProdCaseTest "R2 P1-2 Just live (>2049 nodes)" True True
+
+  -- 9. Round 2 P1-3: RetDouble through strict RepDouble let + two-layer mkSeqCore (`seq r (seq n r)`),
+  --    both self-recursive and mutual-recursive across ALL 4 ABIs (true tail jump / local loop, ZERO mlf_double,
+  --    ZERO non-tail call), PLUS unknown `other` preserving post-call `mlf.force` order without `mlf_double`.
+  do
+    let hasArm64CallTo abi sym fn = do
+          insts <- checked (Arm64Lower.lowerFunctionFor abi (Specialize.specialize fn))
+          pure
+            ( any (\i -> case i of Arm64Phys.ABTail s -> H.unpack s == sym; _ -> False) insts,
+              any (\i -> case i of Arm64Phys.ABL s -> H.unpack s == sym; _ -> False) insts
+            )
+        hasX64CallTo cc sym fn = do
+          insts <- checked (X64Lower.lowerFunction cc (\_ -> T.Nothing) (Specialize.specialize fn))
+          pure
+            ( any (\i -> case i of X64Phys.XJmpSym s -> H.unpack s == sym; _ -> False) insts,
+              any (\i -> case i of X64Phys.XCallSym s -> H.unpack s == sym; _ -> False) insts
+            )
+        hasMlfDouble (LowFunction _ _ _ _ blocks) =
+          any
+            ( \(LowBlock _ _ ops _) ->
+                any (\op -> case op of LCall _ (LSymbol s) _ -> H.unpack s == "mlf_double"; _ -> False) ops
+            )
+            blocks
+        drainUnit unit = do
+          Lower.NativeStream decls firstStep <- checked (Lower.streamNative unit)
+          let go acc step = case step of
+                T.Left err -> fail (H.unpack err)
+                T.Right (Lower.Complete _ _ _) -> pure (reverse acc)
+                T.Right (Lower.Emit fn rest) -> do
+                  checked (NCG.validate decls fn)
+                  go (fn : acc) rest
+          go [] firstStep
+        hasLowSelfTail sym (LowFunction _ _ _ _ blocks) =
+          any (\blk -> case blk of LowBlock _ _ _ (LTail (LSymbol s) _) -> H.unpack s == sym; _ -> False) blocks
+        -- Non-kernel guard (`CCase` is not a Kernel safeScalarPrimitive, while `RepDouble` preserves ReturnDouble).
+        nonKernelBase nExpr valExpr =
+          IR.CCase nExpr T.Nothing IR.RepDouble [IR.CoreAlt (T.XDefaultPattern T.Nothing) valExpr]
+        -- (a) Self-recursive RetDouble: `f n = if 0 < n then let r = f (n-1) in seq r (seq n r) else 0.0`
+        fSelf = mkName 850001 "rdSelf"
+        pN = mkName 850002 "n"
+        rSelf = mkName 850003 "r"
+        selfBody =
+          IR.mkApp
+            (IR.CPrim T.PIfThenElse)
+            [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, IR.CVar pN],
+              IR.CLet
+                rSelf
+                IR.RepDouble
+                (IR.CApp (IR.CVar fSelf) (IR.mkApp (IR.CPrim T.PSubInt) [IR.CVar pN, IR.CInt 1]))
+                (IR.mkSeqCore IR.RepDouble (IR.CVar rSelf) (IR.mkSeqCore IR.RepDouble (IR.CVar pN) (IR.CVar rSelf))),
+              nonKernelBase (IR.CVar pN) (IR.CDouble 0.0)
+            ]
+        selfRoot =
+          IR.CLetRec
+            [(fSelf, IR.RepPtr, IR.CLam pN IR.RepPtr selfBody)]
+            (IR.CApp (IR.CVar fSelf) (IR.CInt 10))
+        selfUnit = N.PreparedNativeUnit (N.prepareBody selfRoot M.empty [] WW.emptyCodegenFacts N.emptyBindings) (N.FusedEntry False)
+    selfFns <- drainUnit selfUnit
+    selfFn <- case [fn | fn@(LowFunction n _ _ [LF64] _) <- selfFns, H.unpack n == "mlf.parts.850001"] of
+      [fn] -> pure fn
+      _ -> fail ("R2 P1-3 expected RetDouble mlf.parts.850001, got " ++ show [(H.unpack n, length rs) | LowFunction n _ _ rs _ <- selfFns])
+    assert "R2 P1-3 self RetDouble emits direct LTail to self and has zero mlf_double" $
+      hasLowSelfTail "mlf.parts.850001" selfFn && not (hasMlfDouble selfFn)
+    forM_ [Arm64Frame.DarwinArm64ABI, Arm64Frame.LinuxAAPCS64] $ \abi -> do
+      (_, c) <- hasArm64CallTo abi "mlf.parts.850001" selfFn
+      assert "R2 P1-3 self RetDouble Arm64 has zero ABL to self (tail/local loop)" (not c)
+    forM_ [X64Phys.ABISysV64, X64Phys.ABIWin64] $ \cc -> do
+      (_, c) <- hasX64CallTo cc "mlf.parts.850001" selfFn
+      assert "R2 P1-3 self RetDouble X86_64 has zero XCallSym to self (tail/local loop)" (not c)
+
+    -- (b) Mutual RetDouble (3 args <-> 9 args, pads narrower worker) with strict RepDouble let + `seq r (seq n r)`
+    let mA = mkName 850010 "rdMutA"
+        mB = mkName 850011 "rdMutB"
+        a0N = mkName 850020 "a0"
+        a1N = mkName 850021 "a1"
+        a2N = mkName 850022 "a2"
+        aPs = [a0N, a1N, a2N]
+        b0N = mkName 850030 "b0"
+        bRest = [mkName (fromIntegral (850030 + i)) "b" | i <- [1 .. 8]]
+        bPs = b0N : bRest
+        a0 = IR.CVar a0N
+        b0 = IR.CVar b0N
+        rA = mkName 850040 "ra"
+        rB = mkName 850041 "rb"
+        callB = IR.mkApp (IR.CVar mB) (IR.mkApp (IR.CPrim T.PSubInt) [a0, IR.CInt 1] : map IR.CVar (take 8 (cycle [a1N, a2N])))
+        callA = IR.mkApp (IR.CVar mA) (IR.mkApp (IR.CPrim T.PSubInt) [b0, IR.CInt 1] : map IR.CVar (take 2 bRest))
+        mABody =
+          IR.mkApp
+            (IR.CPrim T.PIfThenElse)
+            [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, a0],
+              IR.CLet rA IR.RepDouble callB (IR.mkSeqCore IR.RepDouble (IR.CVar rA) (IR.mkSeqCore IR.RepDouble a0 (IR.CVar rA))),
+              nonKernelBase a0 (IR.CApp (IR.CPrim T.PIntToDouble) (IR.mkApp (IR.CPrim T.PAddInt) [IR.CVar a1N, IR.CVar a2N]))
+            ]
+        mBBody =
+          IR.mkApp
+            (IR.CPrim T.PIfThenElse)
+            [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, b0],
+              IR.CLet rB IR.RepDouble callA (IR.mkSeqCore IR.RepDouble (IR.CVar rB) (IR.mkSeqCore IR.RepDouble b0 (IR.CVar rB))),
+              nonKernelBase b0 (IR.CApp (IR.CPrim T.PIntToDouble) (foldl1 (\x y -> IR.mkApp (IR.CPrim T.PAddInt) [x, y]) (map IR.CVar bRest)))
+            ]
+        mkLam ps b = foldr (\p' acc -> IR.CLam p' IR.RepPtr acc) b ps
+        mutRoot =
+          IR.CLetRec
+            [(mA, IR.RepPtr, mkLam aPs mABody), (mB, IR.RepPtr, mkLam bPs mBBody)]
+            (IR.mkApp (IR.CVar mA) [IR.CInt 10, IR.CInt 1, IR.CInt 2])
+        mutUnit = N.PreparedNativeUnit (N.prepareBody mutRoot M.empty [] WW.emptyCodegenFacts N.emptyBindings) (N.FusedEntry False)
+    mutFns <- drainUnit mutUnit
+    fnA <- case [fn | fn@(LowFunction n _ _ [LF64] _) <- mutFns, H.unpack n == "mlf.parts.850010"] of
+      [fn] -> pure fn
+      _ -> fail ("R2 P1-3 expected RetDouble mlf.parts.850010, got " ++ show [(H.unpack n, length rs) | LowFunction n _ _ rs _ <- mutFns])
+    fnB <- case [fn | fn@(LowFunction n _ _ [LF64] _) <- mutFns, H.unpack n == "mlf.parts.850011"] of
+      [fn] -> pure fn
+      _ -> fail ("R2 P1-3 expected RetDouble mlf.parts.850011, got " ++ show [(H.unpack n, length rs) | LowFunction n _ _ rs _ <- mutFns])
+    assert "R2 P1-3 mutual RetDouble has zero mlf_double" (not (hasMlfDouble fnA) && not (hasMlfDouble fnB))
+    forM_ [Arm64Frame.DarwinArm64ABI, Arm64Frame.LinuxAAPCS64] $ \abi -> do
+      (t1, c1) <- hasArm64CallTo abi "mlf.parts.850011" fnA
+      (t2, c2) <- hasArm64CallTo abi "mlf.parts.850010" fnB
+      assert "R2 P1-3 mutual RetDouble Arm64 emits bidirectional ABTail with zero ABL" (t1 && not c1 && t2 && not c2)
+    forM_ [X64Phys.ABISysV64, X64Phys.ABIWin64] $ \cc -> do
+      (t1, c1) <- hasX64CallTo cc "mlf.parts.850011" fnA
+      (t2, c2) <- hasX64CallTo cc "mlf.parts.850010" fnB
+      assert "R2 P1-3 mutual RetDouble X86_64 emits bidirectional XJmpSym with zero XCallSym" (t1 && not c1 && t2 && not c2)
+
+    -- (c) Unknown `other` counterexample: `let r = f (n-1) other in seq r (seq other r)` MUST keep post-call `mlf.force` order & zero `mlf_double`.
+    let fOrd = mkName 850050 "rdOrd"
+        oN = mkName 850051 "n"
+        oOther = mkName 850052 "other"
+        oR = mkName 850053 "r"
+        ordBody =
+          IR.mkApp
+            (IR.CPrim T.PIfThenElse)
+            [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, IR.CVar oN],
+              IR.CLet
+                oR
+                IR.RepDouble
+                (IR.mkApp (IR.CVar fOrd) [IR.mkApp (IR.CPrim T.PSubInt) [IR.CVar oN, IR.CInt 1], IR.CVar oOther])
+                (IR.mkSeqCore IR.RepDouble (IR.CVar oR) (IR.mkSeqCore IR.RepDouble (IR.CVar oOther) (IR.CVar oR))),
+              nonKernelBase (IR.CVar oN) (IR.CDouble 2.5)
+            ]
+        ordRoot =
+          IR.CLetRec
+            [(fOrd, IR.RepPtr, mkLam [oN, oOther] ordBody)]
+            (IR.mkApp (IR.CVar fOrd) [IR.CInt 2, IR.CInt 9])
+        ordUnit = N.PreparedNativeUnit (N.prepareBody ordRoot M.empty [] WW.emptyCodegenFacts N.emptyBindings) (N.FusedEntry False)
+    ordFns <- drainUnit ordUnit
+    fnOrd@(LowFunction _ _ ordParams _ ordBlocks) <- case [fn | fn@(LowFunction n _ _ [LF64] _) <- ordFns, H.unpack n == "mlf.parts.850050"] of
+      [fn] -> pure fn
+      _ -> fail ("R2 P1-3 expected RetDouble mlf.parts.850050, got " ++ show [(H.unpack n, length rs) | LowFunction n _ _ rs _ <- ordFns])
+    otherReg <- case ordParams of
+      _ : (rReg, LGc) : _ -> pure rReg
+      _ -> fail "R3 P2-2 expected 2nd param (other) LGc register on mlf.parts.850050"
+    let isForceOnOther op = case op of
+          LCall _ (LSymbol s) [(_, LReg r)] -> H.unpack s == "mlf.force" && r == otherReg
+          _ -> False
+        isRecCall op = case op of
+          LCall _ (LSymbol s) _ -> H.unpack s == "mlf.parts.850050"
+          _ -> False
+        -- No block may force `otherReg` before the recursive call (neither in entry/pre-branch nor earlier in the recursive block).
+        earlyForceOnOther =
+          any
+            ( \(LowBlock _ _ ops _) ->
+                let checkBefore [] = False
+                    checkBefore (op : restOps)
+                      | isRecCall op = False
+                      | isForceOnOther op = True
+                      | otherwise = checkBefore restOps
+                 in checkBefore ops
+            )
+            ordBlocks
+        hasOrderedCallThenForceOther =
+          any
+            ( \(LowBlock _ _ ops _) ->
+                let findAfterRec [] = False
+                    findAfterRec (op : restOps)
+                      | isRecCall op = any isForceOnOther restOps
+                      | otherwise = findAfterRec restOps
+                 in findAfterRec ops
+            )
+            ordBlocks
+    assert "R2 P1-3 / R3 P2-2 unknown-other RetDouble binds exact otherReg, excludes early force, forces other after rec call, and avoids mlf_double" $
+      not earlyForceOnOther && hasOrderedCallThenForceOther && not (hasMlfDouble fnOrd)
+
+  -- 10. Round 2 P1-4: Strictness stress tests under 2 MiB C stack:
+  --     (a) 5,000 duplicate DupCtor [False, True, True, True] through inferNativeFields False/True (consume all columns);
+  --     (b) 256-param wide worker + 1,000-node mutual SCC through finalizePrivateEntries & Lower.privateScope;
+  --     (c) 3,000 plain no-adapter workers through full Lower.streamNative + NCG.validate.
+  do
+    let dupTags = M.singleton "DupCtor" (50, 4)
+        pLazy = mkName 860000 "lazyArg"
+        dupCtorExpr = IR.mkApp (IR.CCon "DupCtor") [IR.CVar pLazy, IR.CInt 1, IR.CInt 2, IR.CInt 3]
+        dupCount :: Int
+        dupCount = 5000
+        dupChain =
+          foldr
+            (\i acc -> IR.CLet (mkName (fromIntegral (861000 + i)) "d") IR.RepPtr dupCtorExpr acc)
+            (IR.CInt 0)
+            [1 .. dupCount]
+        dupF = mkName 860001 "dupW"
+        dupFs = M.singleton dupF (A.WorkerFunction [pLazy] dupChain [] S.empty (A.EntryDemand [] True))
+        dupAr = W.workerArities dupFs
+        dupCan = W.inferNativeFields False dupTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty dupAr dupFs (IR.CInt 0)
+        dupSem = W.inferNativeFields True dupTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty dupAr dupFs (IR.CInt 0)
+    assert "R2 P1-4 5000x DupCtor [False,True,True,True] forces all columns in O(1) stack" $
+      toMb (M.lookup H.v_compareString "DupCtor" dupCan) == Just [False, True, True, True]
+        && toMb (M.lookup H.v_compareString "DupCtor" dupSem) == Just [False, True, True, True]
+
+    -- (b) 256-param wide worker + 1,000-node SCC through finalizePrivateEntries & Lower.privateScope
+    let w0N = mkName 870000 "w0"
+        wide256 = w0N : [mkName (fromIntegral (870000 + i)) "w" | i <- [1 .. 255]]
+        sccCount :: Int
+        sccCount = 1000
+        sccName i = mkName (fromIntegral (871000 + i)) "s"
+        sccP i = mkName (fromIntegral (873000 + i)) "p"
+        sccEntriesList =
+          (sccName 0, A.WorkerFunction wide256 (IR.CApp (IR.CVar (sccName 1)) (IR.CVar w0N)) [] S.empty (A.EntryDemand [] True))
+            : [ ( sccName i,
+                  let nextTarget = if i == sccCount - 1 then sccName 0 else sccName (i + 1)
+                      callArgs =
+                        if i == sccCount - 1
+                          then replicate 256 (IR.CVar (sccP i))
+                          else [IR.CVar (sccP i)]
+                   in A.WorkerFunction [sccP i] (IR.mkApp (IR.CVar nextTarget) callArgs) [] S.empty (A.EntryDemand [] True)
+                )
+                | i <- [1 .. sccCount - 1]
+              ]
+        sccFs = M.fromList IR.compareXName sccEntriesList
+        sccPlan = W.finalizePrivateEntries M.empty IS.empty IS.empty sccFs (IR.CInt 0) WW.emptyPlan
+        padSum = Std.foldlStrict (\acc (_, e) -> let s = acc + W.pePadGP e + Std.length (W.peArgTypes e) in seq s s) (0 :: H.Int) (IM.toList sccPlan)
+        sccInfo = Closure.UnitInfo IM.empty (A.letBodyDemands sccFs) M.empty sccPlan IM.empty M.empty
+        sccCtx = Closure.Context sccFs IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts sccInfo
+    case (M.lookup IR.compareXName (sccName 0) sccFs, IM.lookup 871000 sccPlan) of
+      (T.Just wf0, T.Just pe0) -> do
+        _ <- checked (Lower.privateScope sccCtx wf0 pe0 [LReg (fromIntegral i) | i <- [0 .. 255]])
+        assert "R2 P1-4 256-param + 1000-node SCC forces all pads & argTypes cleanly" $
+          length (W.peArgTypes pe0) == 256 && W.pePadGP pe0 == 0 && padSum == 1000 * 256 + 999 * 255
+      _ -> fail "R2 P1-4 missing sccName 0 entry"
+
+    -- (c) 3,000 plain no-adapter workers through full Lower.streamNative + NCG.validate
+    let plainCount :: Int
+        plainCount = 3000
+        pw i = mkName (fromIntegral (880000 + i)) "pw"
+        pp i = mkName (fromIntegral (885000 + i)) "pp"
+        plainDefs =
+          [ (pw i, IR.RepPtr, IR.CLam (pp i) IR.RepPtr (IR.mkApp (IR.CPrim T.PAddInt) [IR.CVar (pp i), IR.CInt (fromIntegral i)]))
+            | i <- [1 .. plainCount]
+          ]
+        plainRoot = IR.CLetRec plainDefs (IR.CApp (IR.CVar (pw 1)) (IR.CInt 0))
+        plainUnit = N.PreparedNativeUnit (N.prepareBody plainRoot M.empty [] WW.emptyCodegenFacts N.emptyBindings) (N.FusedEntry False)
+    Lower.NativeStream plainDecls plainStep <- checked (Lower.streamNative plainUnit)
+    let drainPlain acc step = case step of
+          T.Left err -> fail (H.unpack err)
+          T.Right (Lower.Complete _ _ _) -> pure acc
+          T.Right (Lower.Emit fn rest) -> do
+            checked (NCG.validate plainDecls fn)
+            let acc1 = acc + 1
+             in seq acc1 (drainPlain acc1 rest)
+    plainEmitted <- drainPlain (0 :: Int) plainStep
+    assert "R2 P1-4 3000 no-adapter workers stream and validate cleanly under 2 MiB stack" (plainEmitted >= plainCount + 1)
+
+    -- (d) R3 P1-2: Deep 1-arg lazy constructor chain (`e0 = Z, e(i+1) = K ei`, N=15000)
+    --     testing strict worklist tail in inferNativeFields False/True and collectCprDemanded.
+    let deepLen :: Int
+        deepLen = 15000
+        kChainTags = M.fromList H.v_compareString [("Z", (60, 0)), ("K1", (61, 1))]
+        buildKChain n acc
+          | n <= 0 = acc
+          | otherwise = let next = IR.CApp (IR.CCon "K1") acc in seq next (buildKChain (n - 1) next)
+        deepK = buildKChain deepLen (IR.CCon "Z")
+        deepKCan = W.inferNativeFields False kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty IM.empty M.empty deepK
+        deepKSem = W.inferNativeFields True kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty IM.empty M.empty deepK
+        deepKCpr = W.collectCprDemanded IS.empty IM.empty IM.empty IM.empty M.empty deepK
+    assert "R3 P1-2 N=15000 single-arg K1 chain runs with O(1) worklist tail in inferNativeFields & collectCprDemanded" $
+      toMb (M.lookup H.v_compareString "K1" deepKCan) == Just [True]
+        && toMb (M.lookup H.v_compareString "K1" deepKSem) == Just [True]
+        && IS.null deepKCpr
+
+    -- (e) R3 P1-2 / R4 P2-1: Deep binderless `mkSeqCore` chain (`b0 = CVar q, b(i+1) = mkSeqCore RepPtr (CVar p) bi`, N=15000)
+    --     with absent target ID: consumes full collectFreeIds set, absent occursFreeId, altBodiesFreeOfUnbounded,
+    --     collectCprDemanded (exercises CCase armWork strict push), and inferNativeFields False/True under 2 MiB stack.
+    let seqP = mkName 889001 "sp"
+        seqQ = mkName 889002 "sq"
+        seqAbs = mkName 889999 "sabs"
+        buildSeqChain n acc
+          | n <= 0 = acc
+          | otherwise = let next = IR.mkSeqCore IR.RepPtr (IR.CVar seqP) acc in seq next (buildSeqChain (n - 1) next)
+        deepSeq = buildSeqChain deepLen (IR.CVar seqQ)
+        freeList = IS.toList (D.collectFreeIds deepSeq)
+        absentOk = not (D.occursFreeId 889999 deepSeq) && W.altBodiesFreeOfUnbounded seqAbs [IR.CoreAlt (T.XDefaultPattern T.Nothing) deepSeq]
+        deepSeqCan = W.inferNativeFields False kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty IM.empty M.empty deepSeq
+        deepSeqSem = W.inferNativeFields True kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty IM.empty M.empty deepSeq
+        deepSeqCpr = W.collectCprDemanded IS.empty IM.empty IM.empty IM.empty M.empty deepSeq
+    assert "R3 P1-2 / R4 P2-1 N=15000 binderless mkSeqCore chain runs with O(1) worklist tail in collectFreeIds/occursFreeId/collectCprDemanded/inferNativeFields" $
+      freeList == [889001, 889002] && absentOk && M.null deepSeqCan && M.null deepSeqSem && IS.null deepSeqCpr
+
+    -- (f) R4 P1: Bidirectional N=20,000 non-recursive CLet alias chains (Direction A: aliases before K;
+    --     Direction B: K before aliases) proving zero LetDemands/Analysis recursion in inferNativeFields False/True.
+    let letLen :: Int
+        letLen = 20000
+        aVar i = mkName (fromIntegral (900000 + i)) "la"
+        rDirA = mkName 950001 "rA"
+        rDirB = mkName 950002 "rB"
+        -- Direction A: let a0 = 1 in let a1 = a0 in ... in let aN = a(N-1) in let r = K1 aN in r
+        buildDirA i acc
+          | i <= 0 = IR.CLet (aVar 0) IR.RepPtr (IR.CInt 1) acc
+          | otherwise =
+              let next = IR.CLet (aVar i) IR.RepPtr (IR.CVar (aVar (i - 1))) acc
+               in seq next (buildDirA (i - 1) next)
+        dirACore = buildDirA letLen (IR.CLet rDirA IR.RepPtr (IR.CApp (IR.CCon "K1") (IR.CVar (aVar letLen))) (IR.CVar rDirA))
+        dirACan = W.inferNativeFields False kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty IM.empty M.empty dirACore
+        dirASem = W.inferNativeFields True kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty IM.empty M.empty dirACore
+        -- Direction B: let r = K1 1 in let a1 = r in ... in let aN = a(N-1) in aN
+        buildDirB i acc
+          | i <= 1 = IR.CLet (aVar 1) IR.RepPtr (IR.CVar rDirB) acc
+          | otherwise =
+              let next = IR.CLet (aVar i) IR.RepPtr (IR.CVar (aVar (i - 1))) acc
+               in seq next (buildDirB (i - 1) next)
+        dirBCore = IR.CLet rDirB IR.RepPtr (IR.CApp (IR.CCon "K1") (IR.CInt 1)) (buildDirB letLen (IR.CVar (aVar letLen)))
+        dirBCan = W.inferNativeFields False kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty IM.empty M.empty dirBCore
+        dirBSem = W.inferNativeFields True kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty IM.empty M.empty dirBCore
+    assert "R4 P1 Direction A & B N=20000 CLet alias chains run in O(1) C stack and infer K1=[True] in both modes" $
+      toMb (M.lookup H.v_compareString "K1" dirACan) == Just [True]
+        && toMb (M.lookup H.v_compareString "K1" dirASem) == Just [True]
+        && toMb (M.lookup H.v_compareString "K1" dirBCan) == Just [True]
+        && toMb (M.lookup H.v_compareString "K1" dirBSem) == Just [True]
+
+    -- (g) R5 P1: Single wide worker with N=20,000 distinct ascending strict parameters
+    --     (balanced PAddInt prefix + K1 pLast) vs same-width empty-strict control,
+    --     proving workerStrictSet builds IntSet strictly without lazy S.foldl chain.
+    let wideStrictLen :: Int
+        wideStrictLen = 20000
+        wParam i = mkName (fromIntegral (960000 + i)) "wp"
+        wideParams = [wParam i | i <- [0 .. wideStrictLen - 1]]
+        wideLastVar = IR.CVar (wParam (wideStrictLen - 1))
+        buildBalancedAdd lo hi
+          | lo >= hi = IR.CVar (wParam lo)
+          | otherwise =
+              let mid = (lo + hi) `div` 2
+                  l = buildBalancedAdd lo mid
+                  r = buildBalancedAdd (mid + 1) hi
+               in seq l (seq r (IR.mkApp (IR.CPrim T.PAddInt) [l, r]))
+        wideStrictSet = S.fromDistinctAscList wideParams
+        wideStrictBody = IR.mkSeqCore IR.RepPtr (buildBalancedAdd 0 (wideStrictLen - 1)) (IR.CApp (IR.CCon "K1") wideLastVar)
+        wideStrictFn = mkName 959998 "wideStrict20k"
+        wideStrictFs =
+          M.singleton wideStrictFn (A.WorkerFunction wideParams wideStrictBody [] wideStrictSet (A.EntryDemand wideParams True))
+        wideStrictAr = W.workerArities wideStrictFs
+        wideStrictCan = W.inferNativeFields False kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty wideStrictAr wideStrictFs (IR.CInt 0)
+        wideStrictSem = W.inferNativeFields True kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty wideStrictAr wideStrictFs (IR.CInt 0)
+        wideEmptyFn = mkName 959999 "wideEmpty20k"
+        wideEmptyFs =
+          M.singleton wideEmptyFn (A.WorkerFunction wideParams (IR.CApp (IR.CCon "K1") wideLastVar) [] S.empty (A.EntryDemand [] True))
+        wideEmptyAr = W.workerArities wideEmptyFs
+        wideEmptyCan = W.inferNativeFields False kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty wideEmptyAr wideEmptyFs (IR.CInt 0)
+        wideEmptySem = W.inferNativeFields True kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty wideEmptyAr wideEmptyFs (IR.CInt 0)
+    assert "R5 P1 N=20000 wide strict worker builds known IntSet strictly (K1=[True]) vs empty-strict control (Nothing)" $
+      toMb (M.lookup H.v_compareString "K1" wideStrictCan) == Just [True]
+        && toMb (M.lookup H.v_compareString "K1" wideStrictSem) == Just [True]
+        && toMb (M.lookup H.v_compareString "K1" wideEmptyCan) == Nothing
+        && toMb (M.lookup H.v_compareString "K1" wideEmptySem) == Nothing
+    -- R5 P2-1 / R6 P2: exact per-CApp-node budget boundary (`budget = 16`) in directlyDemandsFirst:
+    -- `let x = addInt 1 2 in if (nestAdd d x < 0) then K1 x else K1 0` peels `3 + 2 + 2*d` CApp nodes:
+    -- d = 5 leaves budget 1 -> Just [True]; d = 6 exhausts budget -> Nothing (isolating per-node deduction),
+    -- paired with the wide curried CApp smoke test.
+    let p2X = mkName 959990 "p2x"
+        nestAdd :: Int -> IR.CoreExpr -> IR.CoreExpr
+        nestAdd d e
+          | d <= 0 = e
+          | otherwise = IR.mkApp (IR.CPrim T.PAddInt) [nestAdd (d - 1) e, IR.CInt 1]
+        mkP2Depth d =
+          IR.CLet
+            p2X
+            IR.RepPtr
+            (IR.mkApp (IR.CPrim T.PAddInt) [IR.CInt 1, IR.CInt 2])
+            ( IR.mkApp
+                (IR.CPrim T.PIfThenElse)
+                [ IR.mkApp (IR.CPrim T.PLtInt) [nestAdd d (IR.CVar p2X), IR.CInt 0],
+                  IR.CApp (IR.CCon "K1") (IR.CVar p2X),
+                  IR.CApp (IR.CCon "K1") (IR.CInt 0)
+                ]
+            )
+        p2D5Can = W.inferNativeFields False kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty IM.empty M.empty (mkP2Depth 5)
+        p2D6Can = W.inferNativeFields False kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty IM.empty M.empty (mkP2Depth 6)
+        buildWideApp n acc
+          | n <= 0 = acc
+          | otherwise = let next = IR.CApp acc (IR.CInt (fromIntegral n)) in seq next (buildWideApp (n - 1) next)
+        p2WideApp = buildWideApp (2000 :: Int) (IR.CVar (mkName 959991 "fWide"))
+        p2Neg =
+          foldr
+            (\i acc -> IR.CLet (mkName (fromIntegral (950100 + i)) "lw") IR.RepPtr (IR.mkApp (IR.CPrim T.PAddInt) [IR.CInt 1, IR.CInt 2]) acc)
+            (IR.mkSeqCore IR.RepPtr p2WideApp (IR.CApp (IR.CCon "K1") (IR.CVar (mkName 950101 "lw"))))
+            [1 :: Int .. 2000]
+        p2NegCan = W.inferNativeFields False kChainTags CF.emptyFacts IM.empty IS.empty IM.empty IM.empty IM.empty M.empty p2Neg
+    assert "R5 P2-1 / R6 P2 directlyDemandsFirst exact budget boundary (d=5 Just [True], d=6 Nothing) + wide CApp smoke" $
+      toMb (M.lookup H.v_compareString "K1" p2D5Can) == Just [True]
+        && toMb (M.lookup H.v_compareString "K1" p2D6Can) == Nothing
+        && toMb (M.lookup H.v_compareString "K1" p2NegCan) == Nothing
+
+    -- (h) R6 P1: Direct call-site Lower.preparePrivateArgs O(1)-C-stack verification under 2 MiB stack
+    --     via Closure.entryFunction + LTail operand consumption for BOTH independent forms (N=20,000):
+    --     Form A: pePlainBoxed=False, N=20,000 ForceParam + 2 interleaved ForceCapture + 1 PAbsent + first-error order;
+    --     Form B: peEvalOrder=[], N=20,000 PAbsent (0 physical slots) and N=20,000 PAbsent + 1 live PBoxedLazy (1 slot + padding).
+    let prepN :: Int
+        prepN = 20000
+        prepHalf :: Int
+        prepHalf = 10000
+        prepInfo = Closure.UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty M.empty
+        prepCtx = Closure.Context M.empty IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts prepInfo
+        cap0 = mkName 980000 "cap0"
+        cap1 = mkName 980001 "cap1"
+        capBad = mkName 980099 "cBad"
+        pDead = mkName 980002 "pDead"
+        pLive = mkName 980003 "pLive"
+        argMid = mkName 980004 "argMid"
+        buildPrepParams i acc
+          | i < 0 = acc
+          | otherwise =
+              let nm = mkName (fromIntegral (990000 + i)) "pp"
+                  next = nm : acc
+               in seq nm (seq next (buildPrepParams (i - 1) next))
+        buildStrictSpecs i acc
+          | i < 0 = acc
+          | otherwise =
+              let sp = W.PBoxedStrict (fromIntegral i) (mkName (fromIntegral (990000 + i)) "pp")
+                  next = sp : acc
+               in seq sp (seq next (buildStrictSpecs (i - 1) next))
+        buildAbsentSpecs i acc
+          | i < 0 = acc
+          | otherwise =
+              let sp = W.PAbsent (fromIntegral i) (mkName (fromIntegral (990000 + i)) "pp")
+                  next = sp : acc
+               in seq sp (seq next (buildAbsentSpecs (i - 1) next))
+        buildIntArgs i acc
+          | i < 0 = acc
+          | otherwise =
+              let a = IR.CInt (fromIntegral (i + 1))
+                  next = a : acc
+               in seq a (seq next (buildIntArgs (i - 1) next))
+        buildForceSteps lo hi tailSteps =
+          let go i acc
+                | i < lo = acc
+                | otherwise =
+                    let st = D.ForceParam (fromIntegral i)
+                        next = st : acc
+                     in seq st (seq next (go (i - 1) next))
+           in go hi tailSteps
+        runPrepTest sym callerArgTys mkCallerScope wf entry callArgs =
+          Closure.entryFunction
+            sym
+            False
+            callerArgTys
+            [LGc]
+            ( \vals -> do
+                ops <- Lower.preparePrivateArgs prepCtx (mkCallerScope vals) wf entry callArgs
+                Build.close (LTail (LSymbol "mlf.worker.980000.ww") ops)
+            )
+            Closure.initial
+        extractTail (LowFunction _ _ _ _ blocks) = case blocks of
+          [LowBlock _ _ insts (LTail _ ops)] -> pure (insts, ops)
+          _ -> fail "R6 P1 expected single LTail block from preparePrivateArgs"
+        isSubstr needle haystack =
+          let startsWith [] _ = True
+              startsWith _ [] = False
+              startsWith (x : xs) (y : ys) = x == y && startsWith xs ys
+              go [] = null needle
+              go s@(_ : ys) = startsWith needle s || go ys
+           in go haystack
+        -- Form A: N=20,000 strict params + 1 PAbsent + 2 interleaved ForceCapture (cap0 before 0..9999, cap1 before 10000..19999)
+        formAParams = buildPrepParams (prepN - 1) [pDead]
+        formASpecs = buildStrictSpecs (prepN - 1) [W.PAbsent (fromIntegral prepN) pDead]
+        formAEvalOrder =
+          D.ForceCapture 0
+            : buildForceSteps 0 (prepHalf - 1) (D.ForceCapture 1 : buildForceSteps prepHalf (prepN - 1) [])
+        formAArgs = case buildIntArgs (prepN - 1) [IR.CInt 999999] of
+          _ : restArgs -> IR.CVar argMid : restArgs
+          [] -> []
+        formAWf = A.WorkerFunction formAParams (IR.CInt 0) [cap0, cap1] S.empty (A.EntryDemand [] True)
+        formAEntry = W.PrivateEntry "mlf.worker.980000.ww" True False [0, 1] formASpecs formAEvalOrder [] 0 0 W.RetBoxed [LGc] IS.empty
+        mkFormAScope vals = case vals of
+          [v0, v1, v2] ->
+            Closure.addLocal (Closure.addLocal (Closure.addLocal Closure.emptyScope cap0 v0 False) cap1 v1 False) argMid v2 False
+          _ -> Closure.emptyScope
+    (formAFn, _) <- checked (runPrepTest "r6.prep.formA" [LGc, LGc, LGc] mkFormAScope formAWf formAEntry formAArgs)
+    (formAInsts, formAOps) <- extractTail formAFn
+    let forcedRegs =
+          [ (argVal, dstReg)
+            | LCall [(dstReg, LGc)] (LSymbol s) [(LGc, argVal)] <- formAInsts,
+              H.unpack s == "mlf.force"
+          ]
+        lastOpOf xs = case xs of
+          [] -> error "empty ops"
+          y : ys -> Std.foldlStrict (\_ z -> z) y ys
+        (capOp0, capOp1, paramOp0, paramOp1) = case formAOps of
+          a : b : c : d : _ -> (a, b, c, d)
+          _ -> error "expected >=4 ops"
+        lastParamOp = lastOpOf formAOps
+        eqLowOp (t1, v1) (t2, v2) = sameType t1 t2 && eqVal v1 v2
+        eqVal a b = case (a, b) of
+          (LReg x, LReg y) -> x == y
+          (LImm x, LImm y) -> x == y
+          (LBits x, LBits y) -> x == y
+          _ -> False
+    assert "R6 P1 Form A: pePlainBoxed=False, 20002 steps/ops, interleaved ForceCapture/ForceParam order, exact first & last values" $
+      not (W.pePlainBoxed formAEntry)
+        && length (W.peEvalOrder formAEntry) == prepN + 2
+        && length formAOps == prepN + 2
+        && case forcedRegs of
+          [(LReg 0, r0), (LReg 2, r2), (LReg 1, r1)] ->
+            eqLowOp capOp0 (LGc, LReg r0)
+              && eqLowOp capOp1 (LGc, LReg r1)
+              && eqLowOp paramOp0 (LGc, LReg r2)
+              && eqLowOp paramOp1 (LGc, LImm 5)
+              && eqLowOp lastParamOp (LGc, LImm (fromIntegral (prepN * 2 + 1)))
+          _ -> False
+
+    -- Form A first-error ordering: ForceCapture unbound fails before missing param; missing param 0 fails before missing param 1
+    let errCapWf = A.WorkerFunction [pLive] (IR.CInt 0) [capBad] S.empty (A.EntryDemand [] True)
+        errCapEntry = W.PrivateEntry "mlf.worker.980001.ww" True False [0] [W.PBoxedStrict 0 pLive] [D.ForceCapture 0] [] 0 0 W.RetBoxed [LGc] IS.empty
+        errParamWf = A.WorkerFunction [pLive, pDead] (IR.CInt 0) [] S.empty (A.EntryDemand [] True)
+        errParamEntry = W.PrivateEntry "mlf.worker.980002.ww" True False [] [W.PBoxedLazy 0 pLive, W.PBoxedStrict 1 pDead] [] [] 0 0 W.RetBoxed [LGc] IS.empty
+        err1 = runPrepTest "r6.prep.err1" [] (\_ -> Closure.emptyScope) errCapWf errCapEntry []
+        err2 = runPrepTest "r6.prep.err2" [] (\_ -> Closure.emptyScope) errParamWf errParamEntry []
+        err3 = runPrepTest "r6.prep.err3" [] (\_ -> Closure.emptyScope) errParamWf errParamEntry [IR.CInt 1]
+    assert "R6 P1 Form A first-error ordering (unbound ForceCapture -> missing lazy param 0 -> missing strict param 1)" $
+      case (err1, err2, err3) of
+        (T.Left m1, T.Left m2, T.Left m3) ->
+          isSubstr "unbound runtime name cBad #980099" (H.unpack m1)
+            && isSubstr "missing WW lazy parameter" (H.unpack m2)
+            && isSubstr "missing WW strict parameter" (H.unpack m3)
+        _ -> False
+
+    -- Form B: peEvalOrder=[], N=20,000 PAbsent (B0: 0 physical slots; B1: +1 live PBoxedLazy + (2 GP, 1 FP) padding)
+    let formB0Specs = buildAbsentSpecs (prepN - 1) []
+        formB0Wf = A.WorkerFunction [] (IR.CInt 0) [] S.empty (A.EntryDemand [] True)
+        formB0Entry = W.PrivateEntry "mlf.worker.980003.ww" True False [] formB0Specs [] [] 0 0 W.RetBoxed [LGc] IS.empty
+        formB1Specs = buildAbsentSpecs (prepN - 1) [W.PBoxedLazy (fromIntegral prepN) pLive]
+        formB1Args = buildIntArgs (prepN - 1) [IR.CInt 777]
+        formB1Entry = W.PrivateEntry "mlf.worker.980004.ww" True False [] formB1Specs [] [] 2 1 W.RetBoxed [LGc] IS.empty
+    (formB0Fn, _) <- checked (runPrepTest "r6.prep.formB0" [] (\_ -> Closure.emptyScope) formB0Wf formB0Entry [])
+    (_, formB0Ops) <- extractTail formB0Fn
+    (formB1Fn, _) <- checked (runPrepTest "r6.prep.formB1" [] (\_ -> Closure.emptyScope) formB0Wf formB1Entry formB1Args)
+    (_, formB1Ops) <- extractTail formB1Fn
+    assert "R6 P1 Form B: N=20000 PAbsent produces 0 slots (B0) and 1 live + 2 GP + 1 FP padding in exact order (B1)" $
+      null formB0Ops
+        && length formB1Ops == 4
+        && case formB1Ops of
+          [liveOp, gp0, gp1, fp0] ->
+            eqLowOp liveOp (LGc, LImm 1555)
+              && eqLowOp gp0 (LGc, LImm 0)
+              && eqLowOp gp1 (LGc, LImm 0)
+              && eqLowOp fp0 (LF64, LBits 0)
+          _ -> False
+
+  -- 11. Round 2 P2-2 & P2-3:
+  --     (a) Genuine ParamAbsent physically drops unused slot (`PAbsent` & `length peArgTypes == 2`);
+  --     (b) Varying-width mutual ST workers emit fuel decrement (`LSub _ 1`), `mlf.worker.*` slow fallback,
+  --         and `mlf_execute_st_lazy`, with boxed `mlf.worker.*` preserved past dead-adapter pruning;
+  --     (c) Direct 4-ABI MixedABI `(7,1)<->(2,9)` and `(4,0)<->(0,4)` peArgTypes / (padGP, padFP) proof.
+  do
+    let mkLam ps b = foldr (\p' acc -> IR.CLam p' IR.RepPtr acc) b ps
+        -- (a) Genuine ParamAbsent
+        uf = mkName 890001 "useFirst"
+        uN = mkName 890002 "n"
+        uA = mkName 890003 "a"
+        uDead = mkName 890004 "unused"
+        ufBody =
+          IR.mkApp
+            (IR.CPrim T.PIfThenElse)
+            [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CVar uN, IR.CInt 1],
+              IR.mkApp (IR.CPrim T.PAddInt) [IR.CVar uA, IR.CInt 1],
+              IR.mkApp (IR.CVar uf) [IR.mkApp (IR.CPrim T.PSubInt) [IR.CVar uN, IR.CInt 1], IR.CVar uA, IR.CInt 0]
+            ]
+        ufFs = M.singleton uf (A.WorkerFunction [uN, uA, uDead] ufBody [] (S.fromList IR.compareXName [uN, uA]) (A.EntryDemand [uN] True))
+        W.PrivatePlan ufEntries _ =
+          W.planPrivate (N.FusedEntry False) M.empty M.empty IM.empty WW.emptyCodegenFacts IS.empty IS.empty IM.empty IM.empty ufFs (IR.mkApp (IR.CVar uf) [IR.CInt 3, IR.CInt 41, IR.CInt 0])
+    case IM.lookup 890001 ufEntries of
+      T.Just pe ->
+        let hasAbsent2 = any (\p' -> case p' of W.PAbsent 2 _ -> True; _ -> False) (W.peParams pe)
+         in assert "R2 P2-2 genuine ParamAbsent drops physical slot (PAbsent 2, len peArgTypes == 2)" $
+              hasAbsent2 && length (W.peArgTypes pe) == 2
+      T.Nothing -> fail "R2 P2-2 missing useFirst entry"
+
+    -- (b) Varying-width mutual ST loop (2-arg <-> 3-arg) lowers with fuel decrement + mlf.worker.* fallback + mlf_execute_st_lazy
+    let stA = mkName 890010 "stA"
+        stB = mkName 890011 "stB"
+        sa0 = mkName 890012 "n"
+        sa1 = mkName 890013 "acc"
+        sb0 = mkName 890014 "n"
+        sb1 = mkName 890015 "acc"
+        sb2 = mkName 890016 "step"
+        nxA = mkName 890017 "nxA"
+        nxB = mkName 890018 "nxB"
+        stABody =
+          IR.mkApp
+            (IR.CPrim T.PIfThenElse)
+            [ IR.mkApp (IR.CPrim T.PEqInt) [IR.CVar sa0, IR.CInt 0],
+              IR.CApp (IR.CPrim T.PSTReturn) (IR.CVar sa1),
+              IR.mkApp
+                (IR.CPrim T.PSTBind)
+                [ IR.CApp (IR.CPrim T.PSTReturn) (IR.mkApp (IR.CPrim T.PAddInt) [IR.CVar sa1, IR.CInt 1]),
+                  IR.CLam nxA IR.RepPtr (IR.mkApp (IR.CVar stB) [IR.mkApp (IR.CPrim T.PSubInt) [IR.CVar sa0, IR.CInt 1], IR.CVar nxA, IR.CInt 1])
+                ]
+            ]
+        stBBody =
+          IR.mkApp
+            (IR.CPrim T.PIfThenElse)
+            [ IR.mkApp (IR.CPrim T.PEqInt) [IR.CVar sb0, IR.CInt 0],
+              IR.CApp (IR.CPrim T.PSTReturn) (IR.mkApp (IR.CPrim T.PAddInt) [IR.CVar sb1, IR.CVar sb2]),
+              IR.mkApp
+                (IR.CPrim T.PSTBind)
+                [ IR.CApp (IR.CPrim T.PSTReturn) (IR.mkApp (IR.CPrim T.PAddInt) [IR.CVar sb1, IR.CVar sb2]),
+                  IR.CLam nxB IR.RepPtr (IR.mkApp (IR.CVar stA) [IR.mkApp (IR.CPrim T.PSubInt) [IR.CVar sb0, IR.CInt 1], IR.CVar nxB])
+                ]
+            ]
+        stRoot =
+          IR.CLetRec
+            [(stA, IR.RepPtr, mkLam [sa0, sa1] stABody), (stB, IR.RepPtr, mkLam [sb0, sb1, sb2] stBBody)]
+            (IR.CApp (IR.CPrim T.PRunST) (IR.mkApp (IR.CVar stA) [IR.CInt 600, IR.CInt 1]))
+        stUnit = N.PreparedNativeUnit (N.prepareBody stRoot M.empty [] WW.emptyCodegenFacts N.emptyBindings) (N.FusedEntry False)
+    Lower.NativeStream stDecls stStep <- checked (Lower.streamNative stUnit)
+    let drainSt acc step = case step of
+          T.Left err -> fail (H.unpack err)
+          T.Right (Lower.Complete _ _ _) -> pure (reverse acc)
+          T.Right (Lower.Emit fn rest) -> do
+            checked (NCG.validate stDecls fn)
+            drainSt (fn : acc) rest
+    stFns <- drainSt [] stStep
+    let fnNames = [H.unpack n | LowFunction n _ _ _ _ <- stFns]
+        hasFuelDecAndFallback stSym wSym =
+          any
+            ( \(LowFunction n _ _ _ blocks) ->
+                H.unpack n == stSym
+                  && any (\(LowBlock _ _ ops _) -> any (\op -> case op of LBin _ LI64 LSub _ (LImm 1) -> True; _ -> False) ops) blocks
+                  && any (\(LowBlock _ _ ops _) -> any (\op -> case op of LCall _ (LSymbol s) _ -> H.unpack s == wSym; _ -> False) ops) blocks
+                  && any (\(LowBlock _ _ ops _) -> any (\op -> case op of LCall _ (LSymbol s) _ -> H.unpack s == "mlf_execute_st_lazy"; _ -> False) ops) blocks
+            )
+            stFns
+    assert "R2 P2-2 varying-width ST workers emit fuel decrement, mlf.worker.* slow path, mlf_execute_st_lazy, and retain boxed fallbacks" $
+      hasFuelDecAndFallback "mlf.st.worker.890010" "mlf.worker.890010"
+        && hasFuelDecAndFallback "mlf.st.worker.890011" "mlf.worker.890011"
+        && "mlf.worker.890010" `elem` fnNames
+        && "mlf.worker.890011" `elem` fnNames
+
+    -- (c) Direct 4-ABI MixedABI slot shape verification: (7,1)<->(2,9) and (4,0)<->(0,4)
+    let g7f1 = mkName 890020 "g7f1"
+        g2f9 = mkName 890021 "g2f9"
+        gp7_0 = mkName 890030 "g0"
+        gp7Rest = [mkName (fromIntegral (890030 + i)) "g" | i <- [1 .. 6]]
+        gp7 = gp7_0 : gp7Rest
+        fp1 = mkName 890037 "f"
+        gp2_0 = mkName 890040 "g0"
+        gp2_1 = mkName 890041 "g1"
+        gp2 = [gp2_0, gp2_1]
+        fp9 = [mkName (fromIntegral (890042 + i)) "f" | i <- [0 .. 8]]
+        np40 = mkName 890060 "np40"
+        np04 = mkName 890061 "np04"
+        g4_0 = mkName 890070 "g0"
+        g4 = g4_0 : [mkName (fromIntegral (890070 + i)) "g" | i <- [1 .. 3]]
+        f4_0 = mkName 890074 "f0"
+        f4 = f4_0 : [mkName (fromIntegral (890074 + i)) "f" | i <- [1 .. 3]]
+        addD a b = IR.mkApp (IR.CPrim T.PAddDouble) [a, b]
+        addI a b = IR.mkApp (IR.CPrim T.PAddInt) [a, b]
+        -- Non-kernel guard (`CCase`) keeps all 4 workers eligible for WW Double parameter unboxing.
+        nkGuard x e = IR.CCase x T.Nothing IR.RepPtr [IR.CoreAlt (T.XDefaultPattern T.Nothing) e]
+        seqAll vars body = foldr (\v acc -> IR.mkSeqCore IR.RepPtr (IR.CVar v) acc) body vars
+        g7Body =
+          nkGuard
+            (IR.CVar gp7_0)
+            ( seqAll
+                [fp1]
+                ( IR.mkApp
+                    (IR.CPrim T.PIfThenElse)
+                    [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, IR.CVar gp7_0],
+                      IR.mkApp (IR.CVar g2f9) ([IR.mkApp (IR.CPrim T.PSubInt) [IR.CVar gp7_0, IR.CInt 1], foldl1 addI (map IR.CVar gp7Rest)] ++ replicate 9 (addD (IR.CVar fp1) (IR.CDouble 1.0))),
+                      addD (IR.CVar fp1) (IR.CApp (IR.CPrim T.PIntToDouble) (foldl1 addI (map IR.CVar gp7)))
+                    ]
+                )
+            )
+        g2Body =
+          let fsumExpr = foldl1 addD (map IR.CVar fp9)
+           in nkGuard
+                (IR.CVar gp2_0)
+                ( seqAll
+                    fp9
+                    ( IR.mkApp
+                        (IR.CPrim T.PIfThenElse)
+                        [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, IR.CVar gp2_0],
+                          IR.mkApp (IR.CVar g7f1) ([IR.mkApp (IR.CPrim T.PSubInt) [IR.CVar gp2_0, IR.CInt 1]] ++ replicate 6 (IR.CVar gp2_1) ++ [fsumExpr]),
+                          addD fsumExpr (IR.CApp (IR.CPrim T.PIntToDouble) (IR.CVar gp2_1))
+                        ]
+                    )
+                )
+        np40Body =
+          nkGuard
+            (IR.CVar g4_0)
+            ( IR.mkApp
+                (IR.CPrim T.PIfThenElse)
+                [ IR.mkApp (IR.CPrim T.PLtInt) [IR.CInt 0, IR.CVar g4_0],
+                  IR.mkApp (IR.CVar np04) (map (IR.CApp (IR.CPrim T.PIntToDouble) . IR.CVar) g4),
+                  IR.CApp (IR.CPrim T.PIntToDouble) (foldl1 addI (map IR.CVar g4))
+                ]
+            )
+        np04Body =
+          let fsumExpr = foldl1 addD (map IR.CVar f4)
+           in nkGuard
+                (IR.CVar f4_0)
+                ( seqAll
+                    f4
+                    ( IR.mkApp
+                        (IR.CPrim T.PIfThenElse)
+                        [ IR.mkApp (IR.CPrim T.PLtDouble) [IR.CDouble 0.5, IR.CVar f4_0],
+                          IR.mkApp (IR.CVar np40) (replicate 4 (IR.CInt 0)),
+                          fsumExpr
+                        ]
+                    )
+                )
+        mFs =
+          M.fromList
+            IR.compareXName
+            [ (g7f1, A.WorkerFunction (gp7 ++ [fp1]) g7Body [] (S.fromList IR.compareXName (gp7 ++ [fp1])) (A.EntryDemand (gp7 ++ [fp1]) True)),
+              (g2f9, A.WorkerFunction (gp2 ++ fp9) g2Body [] (S.fromList IR.compareXName (gp2 ++ fp9)) (A.EntryDemand (gp2 ++ fp9) True)),
+              (np40, A.WorkerFunction g4 np40Body [] (S.fromList IR.compareXName g4) (A.EntryDemand g4 True)),
+              (np04, A.WorkerFunction f4 np04Body [] (S.fromList IR.compareXName f4) (A.EntryDemand f4 True))
+            ]
+        mRoot =
+          addD
+            (IR.mkApp (IR.CVar g7f1) (replicate 7 (IR.CInt 1) ++ [IR.CDouble 0.5]))
+            (IR.mkApp (IR.CVar np40) (replicate 4 (IR.CInt 1)))
+        doubleHints = IM.fromList [(IR.xNameId x, SH.HintDouble) | x <- fp1 : fp9 ++ f4]
+        mFacts = WW.CodegenFacts CF.emptyFacts IM.empty doubleHints
+        W.PrivatePlan mEntries _ =
+          W.planPrivate (N.FusedEntry False) M.empty M.empty IM.empty mFacts IS.empty IS.empty IM.empty IM.empty mFs mRoot
+        countTy target tys = length [() | t <- tys, sameType t target]
+        shapeOf nid = case IM.lookup nid mEntries of
+          T.Just pe -> Just (countTy LGc (W.peArgTypes pe), countTy LF64 (W.peArgTypes pe), W.pePadGP pe, W.pePadFP pe)
+          T.Nothing -> Nothing
+        gotShapes = (shapeOf 890020, shapeOf 890021, shapeOf 890060, shapeOf 890061)
+    assert ("R2 P2-3 MixedABI exact slot shapes got=" ++ show gotShapes) $
+      gotShapes == (Just (7, 9, 0, 8), Just (7, 9, 5, 0), Just (4, 0, 0, 0), Just (0, 4, 0, 0))

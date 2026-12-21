@@ -22,6 +22,49 @@ import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
 
+validPrivateDualShape :: [LowType] -> Bool
+validPrivateDualShape ts = case ts of
+  [LGc, LGc] -> True
+  [LI64, LGc] -> True
+  _ -> False
+
+sameReturnTypes :: [LowType] -> [LowType] -> Bool
+sameReturnTypes xs ys = case (xs, ys) of
+  ([], []) -> True
+  (x : xr, y : yr) -> sameType x y && sameReturnTypes xr yr
+  _ -> False
+
+data ReturnPolicy
+  = StrictReturns (String -> Maybe [LowType])
+  | OptInPublicPair
+
+dualTargetOK :: ReturnPolicy -> [LowType] -> Operand -> Bool
+dualTargetOK policy expected target = case target of
+  Symbol s ->
+    stringLength s
+      > 0
+      && case policy of
+        StrictReturns privateDualTypes -> case privateDualTypes s of
+          Just declared -> validPrivateDualShape declared && sameReturnTypes declared expected
+          Nothing -> False
+        OptInPublicPair -> True
+  _ -> False
+
+definitionReturnsOK :: ReturnPolicy -> String -> [LowType] -> Bool
+definitionReturnsOK policy name returns =
+  if L.length returns <= 1
+    then True
+    else
+      if L.length returns > 2
+        then False
+        else case policy of
+          OptInPublicPair -> True
+          StrictReturns privateDualTypes ->
+            validPrivateDualShape returns
+              && case privateDualTypes name of
+                Just declared -> sameReturnTypes declared returns
+                Nothing -> False
+
 unique :: [A64Reg] -> Bool
 unique regs = case regs of
   [] -> True
@@ -69,16 +112,19 @@ matches returns args = case returns of
 -- jumps. No NZCV value is assumed to survive a call or a block edge.
 data State = State !Bool !Bool [Int] | Invalid String
 
+instructionWith :: ReturnPolicy -> [LowType] -> State -> MachineInst -> State
+instructionWith policy returns state inst = case inst of
+  Native i -> checkShapeWith policy returns state inst (shape i)
+  _ -> checkShapeWith policy returns state inst PhysicalOnly
+
 instruction :: [LowType] -> State -> MachineInst -> State
-instruction returns state inst = case inst of
-  Native i -> checkShape returns state inst (shape i)
-  _ -> checkShape returns state inst PhysicalOnly
+instruction = instructionWith OptInPublicPair
 
 -- The allocator also consumes the decoded shape. For a Native i the
 -- final argument must be shape i, and other instructions ignore it.
-checkShape :: [LowType] -> State -> MachineInst -> Shape -> State
-checkShape _ bad@(Invalid _) _ _ = bad
-checkShape returns (State ready ended targets) inst form =
+checkShapeWith :: ReturnPolicy -> [LowType] -> State -> MachineInst -> Shape -> State
+checkShapeWith _ _ bad@(Invalid _) _ _ = bad
+checkShapeWith policy returns (State ready ended targets) inst form =
   let available = case flags inst of
         Writes -> True
         Clobbers -> False
@@ -111,9 +157,14 @@ checkShape returns (State ready ended targets) inst form =
               Call result fn args ->
                 if L.not (callResults result)
                   then Invalid "invalid call result registers"
-                  else if targetOK fn && L.all typed args then next else Invalid "invalid call operands"
+                  else
+                    if L.length result > 1 && L.not (dualTargetOK policy (L.map L.snd result) fn)
+                      then Invalid "invalid multi-return call target"
+                      else if targetOK fn && L.all typed args then next else Invalid "invalid call operands"
               Tail fn args ->
-                if targetOK fn && L.all typed args then finish else Invalid "invalid tail call operands"
+                if L.length returns > 1 && L.not (dualTargetOK policy returns fn)
+                  then Invalid "invalid multi-return tail call target"
+                  else if targetOK fn && L.all typed args then finish else Invalid "invalid tail call operands"
               Return args ->
                 if matches returns args
                   then finish
@@ -131,6 +182,9 @@ checkShape returns (State ready ended targets) inst form =
                 _ -> Invalid "invalid nursery bump result or edges"
               Constant _ _ -> next
 
+checkShape :: [LowType] -> State -> MachineInst -> Shape -> State
+checkShape = checkShapeWith OptInPublicPair
+
 -- Re-entering an alloca would allocate a distinct address each time.
 -- A static frame index cannot represent this, even for a small object.
 cyclic :: IntMap [Int] -> Int -> Bool
@@ -147,8 +201,8 @@ cyclic preds label =
                 else visit (IS.insert n seen) (L.append (before n) rest)
    in visit IS.empty (before label)
 
-checkBlock :: Analysis -> [LowType] -> () -> MachineBlock -> Either String ()
-checkBlock (Analysis _ blocks preds _ _) returns _ (MachineBlock label code succs) =
+checkBlock :: ReturnPolicy -> Analysis -> [LowType] -> () -> MachineBlock -> Either String ()
+checkBlock policy (Analysis _ blocks preds _ _) returns _ (MachineBlock label code succs) =
   let index i = case i of
         FrameIndex _ _ _ -> True
         _ -> False
@@ -158,19 +212,22 @@ checkBlock (Analysis _ blocks preds _ _) returns _ (MachineBlock label code succ
         else
           if L.any index code && cyclic preds label
             then err "stack allocation inside a loop"
-            else case L.foldlStrict (instruction returns) (State False False succs) code of
+            else case L.foldlStrict (instructionWith policy returns) (State False False succs) code of
               Invalid msg -> err msg
               State _ True [] -> Right ()
               _ -> err "missing terminator or unused successor"
 
 -- An undominated use propagates backwards to the virtual predecessor
 -- of the entry unless every predecessor path defines the value.
-verifyMachine :: MachineFunction -> Either String Ranges
-verifyMachine fn = L.mapEither (\(Analysis live _ _ _ _) -> live) (verifyAnalysis fn)
+verifyMachineWith :: ReturnPolicy -> MachineFunction -> Either String Ranges
+verifyMachineWith policy fn = L.mapEither (\(Analysis live _ _ _ _) -> live) (verifyAnalysisWith policy fn)
 
-verifyAnalysis :: MachineFunction -> Either String Analysis
-verifyAnalysis fn = case fn of
-  MachineFunction _ params returns body -> case body of
+verifyMachine :: MachineFunction -> Either String Ranges
+verifyMachine = verifyMachineWith OptInPublicPair
+
+verifyAnalysisWith :: ReturnPolicy -> MachineFunction -> Either String Analysis
+verifyAnalysisWith policy fn = case fn of
+  MachineFunction name params returns body -> case body of
     [] -> Left "machine function has no blocks"
     MachineBlock first _ _ : _ ->
       let analysis = analyze fn
@@ -187,13 +244,19 @@ verifyAnalysis fn = case fn of
                         else
                           if L.length returns > 2
                             then Left "more than two machine results"
-                            else case IM.lookup first blocks of
-                              Nothing -> Left "missing entry summary"
-                              Just (Summary _ _ _ exposed defs _) ->
-                                let needed = IS.union exposed (IS.difference outgoing defs)
-                                 in if IS.null (IS.difference needed inputs)
-                                      then L.mapEither (\_ -> analysis) (L.foldEither (checkBlock analysis returns) () body)
-                                      else Left "undominated machine input"
+                            else
+                              if L.not (definitionReturnsOK policy name returns)
+                                then Left "disallowed multi-return machine function definition"
+                                else case IM.lookup first blocks of
+                                  Nothing -> Left "missing entry summary"
+                                  Just (Summary _ _ _ exposed defs _) ->
+                                    let needed = IS.union exposed (IS.difference outgoing defs)
+                                     in if IS.null (IS.difference needed inputs)
+                                          then L.mapEither (\_ -> analysis) (L.foldEither (checkBlock policy analysis returns) () body)
+                                          else Left "undominated machine input"
+
+verifyAnalysis :: MachineFunction -> Either String Analysis
+verifyAnalysis = verifyAnalysisWith OptInPublicPair
 
 -- Independent allocation audit. Each X/W alias, D register and spill
 -- slot has a single physical key. Check sorted intervals against the
