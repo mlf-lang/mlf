@@ -32,7 +32,11 @@ lookupReg v regs = case regs of
 
 foldRegs :: forall a b. (b -> Int -> a -> b) -> b -> Registers a -> b
 foldRegs step initial regs = case regs of
-  Sparse entries -> IM.foldlWithKey step initial entries
+  Sparse entries ->
+    L.foldlStrict
+      (\state (v, x) -> let next = step state v x in seq next next)
+      initial
+      (IM.toList entries)
   Indexed low high get ->
     let loop v state =
           if v >= high
@@ -272,9 +276,13 @@ scanBlock cc (LiveGraph start initial blocks predecessors work) (MachineBlock la
   case L.foldlStrict (scan cc) (Scan start initial IS.empty IS.empty []) body of
     Scan end intervals live defs rev ->
       let info = Summary label start end live defs rev
-          pred = L.foldlStrict (\m target -> IM.insertWith L.append target [label] m) predecessors successors
+          addPred m target =
+            let prev = IM.findWithDefault [] target m
+                next = label : prev
+             in seq prev (seq next (IM.insert target next m))
+          pred = L.foldlStrict addPred predecessors successors
           pending = if IS.null live then work else (label, live) : work
-       in LiveGraph (end + 1) intervals (IM.insert label info blocks) pred pending
+       in seq info (seq pred (seq pending (LiveGraph (end + 1) intervals (IM.insert label info blocks) pred pending)))
 
 data Pending = Pending !(IntMap IntSet) [(Int, IntSet)]
 
@@ -346,8 +354,8 @@ extendBlock blocks preds outputs (Spans intervals crossings) (Summary label star
       outgoing = IM.findWithDefault IS.empty label outputs
       hasClob (References _ _ clob) = clob /= 0
       extend incoming =
-        let atStart = IS.foldl (stretch start) intervals incoming
-         in IS.foldl (stretch lastPred) atStart incoming
+        let atStart = L.foldlStrict (stretch start) intervals (IS.toList incoming)
+         in L.foldlStrict (stretch lastPred) atStart (IS.toList incoming)
       result incoming next =
         if lastPred >= start then Spans (extend incoming) next else Spans intervals next
    in if L.any hasClob rev
@@ -365,13 +373,111 @@ analyze cc (MachineFunction _ _ params _ body) =
    in case L.foldlStrict (scanBlock cc) graph body of
         LiveGraph _ (Checked intervals ok) blocks preds work ->
           let outputs = liveOut blocks preds (Pending IM.empty work)
-              live = case IM.foldl (extendBlock blocks preds outputs) (Spans intervals emptyCrossings) blocks of
-                Spans spans crossed -> Ranges (Sparse spans) crossed
+              live =
+                case L.foldlStrict
+                  (\acc (_, blk) -> extendBlock blocks preds outputs acc blk)
+                  (Spans intervals emptyCrossings)
+                  (IM.toList blocks) of
+                  Spans spans crossed -> Ranges (Sparse spans) crossed
            in Analysis live blocks preds outputs ok
 
 ranges :: CallingConv -> MachineFunction -> Ranges
 ranges cc fn = case analyze cc fn of
   Analysis live _ _ _ _ -> live
+
+-- Per-call-site live-through sets derived directly from true CFG live-out.
+-- Walks each call-containing block backwards, killing writes before adding
+-- reads and prepending each call's live-through set to recover forward order.
+data SiteBlock = SiteBlock !Int !IntSet !IntSet [MachineInst]
+
+data SiteScan = SiteScan !IntSet !IntSet !Bool [MachineInst]
+
+data SiteGraph = SiteGraph !(IntMap SiteBlock) !(IntMap [Int]) [(Int, IntSet)]
+
+data SiteBack = SiteBack !IntSet [IntSet]
+
+callSiteLiveThrough :: MachineFunction -> IntMap [IntSet]
+callSiteLiveThrough (MachineFunction _ _ _ _ blocks) =
+  let isCallInst inst = case inst of
+        Call _ _ _ -> True
+        _ -> False
+      scanInst (SiteScan exposed defs hasCall rev) inst = case operands inst of
+        (reads, writes) ->
+          let nextExposed = L.foldlStrict (expose defs) exposed reads
+              nextDefs = L.foldlStrict define defs writes
+              nextHas = hasCall || isCallInst inst
+              nextRev = inst : rev
+           in seq nextExposed (seq nextDefs (seq nextRev (SiteScan nextExposed nextDefs nextHas nextRev)))
+      scanSiteBlock (SiteGraph infoMap preds work) (MachineBlock label body successors) =
+        case L.foldlStrict scanInst (SiteScan IS.empty IS.empty False []) body of
+          SiteScan exposed defs hasCall rev ->
+            let kept = if hasCall then rev else []
+                info = SiteBlock label exposed defs kept
+                addPred m target =
+                  let prev = IM.findWithDefault [] target m
+                      next = label : prev
+                   in seq prev (seq next (IM.insert target next m))
+                nextPreds = L.foldlStrict addPred preds successors
+                nextWork = if IS.null exposed then work else (label, exposed) : work
+             in seq info (seq nextPreds (seq nextWork (SiteGraph (IM.insert label info infoMap) nextPreds nextWork)))
+      propagateSite infoMap demand state pred = case state of
+        Pending outputs work ->
+          let prior = IM.findWithDefault IS.empty pred outputs
+              delta = IS.difference demand prior
+           in if IS.null delta
+                then state
+                else case IM.lookup pred infoMap of
+                  Nothing -> state
+                  Just (SiteBlock _ exposed defs _) ->
+                    let more = IS.difference (IS.difference delta defs) exposed
+                        rest = if IS.null more then work else (pred, more) : work
+                        updated = IS.union prior delta
+                     in seq updated (seq rest (Pending (IM.insert pred updated outputs) rest))
+      solveLiveOut infoMap preds pending = case pending of
+        Pending outputs [] -> outputs
+        Pending outputs ((label, demand) : work) ->
+          let ps = IM.findWithDefault [] label preds
+              next = L.foldlStrict (propagateSite infoMap demand) (Pending outputs work) ps
+           in seq next (solveLiveOut infoMap preds next)
+      backInst (SiteBack live sites) inst = case operands inst of
+        (reads, writes) ->
+          let through = L.foldlStrict kill live writes
+              before = L.foldlStrict define through reads
+              nextSites = if isCallInst inst then through : sites else sites
+           in seq through (seq before (seq nextSites (SiteBack before nextSites)))
+      mergeSuccs known acc succs = case succs of
+        [] -> Just acc
+        s : more -> case IM.lookup s known of
+          Nothing -> Nothing
+          Just live ->
+            let next = if IS.null acc then live else IS.union acc live
+             in seq next (mergeSuccs known next more)
+      fastDag known sitesMap remaining = case remaining of
+        [] -> Just sitesMap
+        MachineBlock label body succs : rest ->
+          if IM.member label known
+            then Nothing
+            else case mergeSuccs known IS.empty succs of
+              Nothing -> Nothing
+              Just outLive -> case L.foldlStrict backInst (SiteBack outLive []) (L.reverse body) of
+                SiteBack liveIn sites ->
+                  let nextKnown = seq liveIn (IM.insert label liveIn known)
+                      nextSites = if L.null sites then sitesMap else seq sites (IM.insert label sites sitesMap)
+                   in seq nextKnown (seq nextSites (fastDag nextKnown nextSites rest))
+      collectSites outputs acc (_, SiteBlock label _ _ rev) =
+        if L.null rev
+          then acc
+          else case L.foldlStrict backInst (SiteBack (IM.findWithDefault IS.empty label outputs) []) rev of
+            SiteBack _ sites ->
+              if L.null sites
+                then acc
+                else seq sites (IM.insert label sites acc)
+   in case fastDag IM.empty IM.empty (L.reverse blocks) of
+        Just dagSites -> dagSites
+        Nothing -> case L.foldlStrict scanSiteBlock (SiteGraph IM.empty IM.empty []) blocks of
+          SiteGraph infoMap preds work ->
+            let outputs = solveLiveOut infoMap preds (Pending IM.empty work)
+             in L.foldlStrict (collectSites outputs) IM.empty (IM.toList infoMap)
 
 -- Reserved GP registers: RSP (4), RBP (5, frame pointer), R10 (10, scratch), R11 (11, scratch).
 -- Reserved FP register:  XMM15 (15, FP scratch).
@@ -462,9 +568,11 @@ assignHome cc (Crossings acrossCall acrossDiv acrossRcx) (Assignment homes slots
      in case bank of
           Bank free active ->
             let available = andInt allowed free
-                preferred = andInt available hints
+                volatileAvail = without available pres
+                pool = if L.not floatingPoint && volatileAvail /= 0 then volatileAvail else available
+                preferred = andInt pool hints
              in if available /= 0
-                  then place homes slots free active (countTrailingZerosInt (if preferred == 0 then available else preferred))
+                  then place homes slots free active (countTrailingZerosInt (if preferred == 0 then pool else preferred))
                   else case L.foldlStrict (evict allowed) (Active end v 0 count) active of
                     Active _ target reg _ ->
                       let allocated = (target, Spill slots) : homes
@@ -474,12 +582,23 @@ assignHome cc (Crossings acrossCall acrossDiv acrossRcx) (Assignment homes slots
 
 byStart :: IntMap [Entry] -> Int -> Interval -> IntMap [Entry]
 byStart groups v interval = case interval of
-  Interval start _ _ _ _ -> IM.insertWith L.append start [Entry v interval] groups
+  Interval start _ _ _ _ ->
+    let entry = Entry v interval
+        prev = IM.findWithDefault [] start groups
+        next = entry : prev
+     in seq entry (seq prev (seq next (IM.insert start next groups)))
 
 data Ordered = Ordered !Int !Int [Entry]
 
 orderIntervals :: Ranges -> Ordered
-orderIntervals (Ranges intervals _) = Ordered 0 0 (L.concat (IM.elems (foldRegs byStart IM.empty intervals)))
+orderIntervals (Ranges intervals _) =
+  let groups = foldRegs byStart IM.empty intervals
+      rev =
+        L.foldlStrict
+          (\acc (_, entries) -> L.foldlStrict (\xs x -> let next = x : xs in seq next next) acc entries)
+          []
+          (IM.toList groups)
+   in Ordered 0 0 (L.reverse rev)
 
 allocateRanges :: CallingConv -> Ranges -> Allocation
 allocateRanges cc live@(Ranges _ crossings) = allocateOrdered cc (orderIntervals live) crossings

@@ -332,6 +332,8 @@ sendArgs env@(Env cc _ _ _) base args extra =
           RevMoves early moves _ ->
             L.append (L.reverse early) (parallel (scratchFP cc) (L.append extra (L.reverse moves)))
 
+-- Only ordinary Calls may consume a transient frame. True Tails never wrap in
+-- a transient frame, and functions with any demoted Tail stay entry-framed.
 invoke :: Env -> Bool -> Operand -> [(LowType, Operand)] -> [(Int, LowType)] -> [X64Inst]
 invoke env@(Env _ _ frame transient) tail target args results =
   let save code = case transient of

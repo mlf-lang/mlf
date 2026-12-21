@@ -29,10 +29,13 @@ import Bootstrap.NCG.MachO
 import qualified Bootstrap.NCG.Machine as M
 import qualified Bootstrap.NCG.MachineVerify as V
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.X86_64.Alloc as X86Alloc
+import qualified Bootstrap.NCG.X86_64.Frame as X86Frame
 import qualified Bootstrap.NCG.X86_64.Lower as X86Lower
 import qualified Bootstrap.NCG.X86_64.MachineVerify as X86Verify
 import qualified Bootstrap.NCG.X86_64.Physical as X64
 import qualified Bootstrap.NCG.X86_64.Profile as X86Profile
+import qualified Bootstrap.NCG.X86_64.Select as X86Select
 import Bootstrap.Native.LowIR
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
@@ -605,6 +608,168 @@ loopFrame = case lowerFunction callLoop of
   Right (AStpPre _ _ SP _ : _) -> True
   _ -> False
 
+-- Two cold slow-path calls in the same conditional block with strictly
+-- different live-through GP sets (3 live across C1, 1 live across C2).
+multiSiteCold :: LowFunction
+multiSiteCold =
+  LowFunction
+    "multiSiteCold"
+    True
+    [(0, LI64), (1, LI64), (2, LI64), (3, LI64), (4, LI64), (5, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [LCmp 6 LI64 LEq (LReg 0) (LImm 0)]
+        (LBranch (LReg 6) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock
+        1
+        []
+        [ LCall [(7, LI64)] (LSymbol "mlf_add_int") [(LI64, LReg 1), (LI64, LReg 2)],
+          LBin 8 LI64 LAdd (LReg 3) (LReg 4),
+          LBin 9 LI64 LAdd (LReg 8) (LReg 5),
+          LCall [(10, LI64)] (LSymbol "mlf_sub_int") [(LI64, LReg 7), (LI64, LReg 9)],
+          LBin 11 LI64 LAdd (LReg 7) (LReg 10)
+        ]
+        (LRet [LReg 11]),
+      LowBlock
+        2
+        []
+        [ LBin 12 LI64 LAdd (LReg 0) (LReg 1),
+          LBin 13 LI64 LAdd (LReg 12) (LReg 2)
+        ]
+        (LRet [LReg 13])
+    ]
+
+-- Self-tail loop with a conditional cold runtime slow path (IntMap.lookupTree
+-- shape): must stay frameless on the hot loop on Arm64 and SysV64.
+cyclicColdLoop :: LowFunction
+cyclicColdLoop =
+  LowFunction
+    "cyclicColdLoop"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [] (LJump (LowEdge 1 [LReg 0, LReg 1])),
+      LowBlock
+        1
+        [(2, LI64), (3, LI64)]
+        [LCmp 4 LI64 LSLe (LReg 2) (LImm 0)]
+        (LBranch (LReg 4) (LowEdge 4 []) (LowEdge 2 [])),
+      LowBlock
+        2
+        []
+        [ LBin 5 LI64 LAnd (LReg 2) (LImm 3),
+          LCmp 6 LI64 LEq (LReg 5) (LImm 0)
+        ]
+        (LBranch (LReg 6) (LowEdge 3 []) (LowEdge 5 [])),
+      LowBlock
+        3
+        []
+        [LCall [(7, LI64)] (LSymbol "mlf_eq_int") [(LI64, LReg 2), (LI64, LReg 3)]]
+        (LJump (LowEdge 6 [LReg 7])),
+      LowBlock
+        5
+        []
+        [LBin 8 LI64 LAdd (LReg 2) (LReg 3)]
+        (LJump (LowEdge 6 [LReg 8])),
+      LowBlock
+        6
+        [(9, LI64)]
+        [LBin 10 LI64 LSub (LReg 2) (LImm 1)]
+        (LJump (LowEdge 1 [LReg 10, LReg 9])),
+      LowBlock 4 [] [] (LRet [LReg 3])
+    ]
+
+-- Leaf function with exactly 5 simultaneously live GPs: volatile-first GP
+-- allocation keeps saved == 0 (no push rbx/rsi/rdi) on both SysV64 and Win64.
+volatileLeafX64 :: LowFunction
+volatileLeafX64 =
+  LowFunction
+    "volatileLeafX64"
+    True
+    [(0, LI64), (1, LI64), (2, LI64), (3, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LBin 8 LI64 LXor (LReg 0) (LReg 1),
+          LBin 4 LI64 LAdd (LReg 0) (LImm 1),
+          LBin 5 LI64 LAdd (LReg 1) (LImm 2),
+          LBin 6 LI64 LAdd (LReg 2) (LImm 3),
+          LBin 7 LI64 LAdd (LReg 3) (LImm 4),
+          LBin 9 LI64 LAdd (LReg 4) (LReg 5),
+          LBin 10 LI64 LAdd (LReg 6) (LReg 7),
+          LBin 11 LI64 LAdd (LReg 9) (LReg 10),
+          LBin 12 LI64 LAdd (LReg 11) (LReg 8)
+        ]
+        (LRet [LReg 12])
+    ]
+
+shrinkWrapChecks :: Bool
+shrinkWrapChecks =
+  let armFrameless fn = case lowerFunction fn of
+        Right (AStpPre _ _ SP _ : _) -> False
+        Right (_ : _) -> True
+        _ -> False
+      x64Frameless cc fn = case X86Lower.lowerFunctionOptInPair cc fn of
+        Right (X64.XPush _ : _) -> False
+        Right (_ : _) -> True
+        _ -> False
+      x64Framed cc fn = case X86Lower.lowerFunctionOptInPair cc fn of
+        Right (X64.XPush _ : _) -> True
+        _ -> False
+      x64LeafZeroSaved cc = case X86Select.selectFunction volatileLeafX64 of
+        Left _ -> False
+        Right m -> case X86Lower.assignMachineWith cc X86Verify.OptInPublicPair m of
+          Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ 0 0) _ _ _)) -> True
+          _ -> False
+      armMultiPeak = case Select.selectFunction multiSiteCold of
+        Left _ -> False
+        Right m -> case assignMachine m of
+          Right (Assigned _ (Plan _ normal _ transient)) ->
+            case IM.lookup 1 transient of
+              Just [f1, f2] ->
+                Frame.frameSize normal
+                  == 0
+                  && Frame.frameSize f1
+                  /= Frame.frameSize f2
+                  && Frame.frameSize f1
+                  == 48
+                  && Frame.frameSize f2
+                  == 32
+              _ -> False
+          _ -> False
+      x64MultiPeak = case X86Select.selectFunction multiSiteCold of
+        Left _ -> False
+        Right m -> case X86Lower.assignMachineWith X64.ABISysV64 X86Verify.OptInPublicPair m of
+          Right (X86Lower.Assigned _ (X86Lower.Plan _ normal _ transient)) ->
+            case IM.lookup 1 transient of
+              Just [f1, f2] ->
+                X86Frame.frameSize normal
+                  == 0
+                  && X86Frame.frameSize f1
+                  /= X86Frame.frameSize f2
+                  && X86Frame.frameSize f1
+                  == 40
+                  && X86Frame.frameSize f2
+                  == 24
+              _ -> False
+          _ -> False
+   in armFrameless multiSiteCold
+        && armFrameless cyclicColdLoop
+        && armMultiPeak
+        && x64Frameless X64.ABISysV64 multiSiteCold
+        && x64Frameless X64.ABISysV64 cyclicColdLoop
+        && x64Framed X64.ABISysV64 callLoop
+        && x64Framed X64.ABIWin64 multiSiteCold
+        && x64Framed X64.ABIWin64 cyclicColdLoop
+        && x64MultiPeak
+        && x64LeafZeroSaved X64.ABISysV64
+        && x64LeafZeroSaved X64.ABIWin64
+        && x64Frameless X64.ABISysV64 volatileLeafX64
+        && x64Frameless X64.ABIWin64 volatileLeafX64
+
 pairWords :: LowFunction
 pairWords =
   LowFunction
@@ -736,6 +901,9 @@ commonFixture :: [LowFunction]
 commonFixture =
   [ reverseEdge,
     callLoop,
+    multiSiteCold,
+    cyclicColdLoop,
+    volatileLeafX64,
     guarded,
     terminal True,
     terminal False,
@@ -1302,6 +1470,20 @@ checkProfile = do
   winDeep <- X86Profile.profilePositionedFor X64.ABIWin64 (\_ -> Nothing) profile pressure
   winBig <- X86Profile.profilePositionedFor X64.ABIWin64 (\_ -> Nothing) profile win64BigFrame
   winStack <- X86Profile.profilePositionedFor X64.ABIWin64 (\_ -> Nothing) profile stackFromZero
+  armMulti <- Profile.profileMachine profile multiSiteCold
+  x86Multi <- X86Profile.profilePositionedWith X64.ABISysV64 X86Verify.OptInPublicPair profile multiSiteCold
+  case armMulti of
+    Left err -> panic err
+    Right (Profile.Measured _ stores loads frame) ->
+      if stores == 0 && loads == 0 && frame == 48
+        then ioReturn ()
+        else panic ("incorrect Arm64 multi-site peak frame: " ++ showInt frame)
+  case x86Multi of
+    Left err -> panic err
+    Right (X86Profile.Measured _ stores loads frame, _) ->
+      if stores == 0 && loads == 0 && frame == 40
+        then ioReturn ()
+        else panic ("incorrect SysV64 multi-site peak frame: " ++ showInt frame)
   case winDeep of
     Left err -> panic err
     Right (X86Profile.Measured _ stores loads frame, _) ->
@@ -1325,7 +1507,7 @@ main :: IO ()
 main = do
   argc <- getArgCount
   targetArg <- if argc > 0 then getArg 0 else ioReturn ""
-  if largeArgStackCheck && abiOffsetChecks && tailChecks && indirectCheck && loopFrame && invalidMachine && longBranch && pairChecks && copyChecks && threadChecks && positionChecks
+  if largeArgStackCheck && abiOffsetChecks && tailChecks && indirectCheck && loopFrame && shrinkWrapChecks && invalidMachine && longBranch && pairChecks && copyChecks && threadChecks && positionChecks
     then ioReturn ()
     else panic "machine validation or branch layout"
   checkProfile

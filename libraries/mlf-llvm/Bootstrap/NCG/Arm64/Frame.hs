@@ -188,6 +188,64 @@ callsIn (MachineFunction _ _ _ blocks) =
           _ -> code label acc rest more
    in scan Leaf blocks
 
+incomingBytesFor :: Arm64ABI -> [(Int, LowType)] -> Int
+incomingBytesFor variant params =
+  if L.length params <= 8
+    then 0
+    else case argumentsFor variant (L.map L.snd params) of
+      Arguments _ bytes -> bytes
+
+emptyFrameFor :: Arm64ABI -> [(Int, LowType)] -> Frame
+emptyFrameFor variant params = Frame [] 0 0 IM.empty (incomingBytesFor variant params) False
+
+maxDeferredOutgoingBytes :: Int
+maxDeferredOutgoingBytes = 512
+
+transientFrame :: Int -> Int -> Frame
+transientFrame outgoing mask =
+  Frame (savePairs (saveRegisters mask) True) (alignUp outgoing 16) 0 IM.empty 0 True
+
+data PairCheck = PairCheck !Int !Bool
+
+-- Extract the exact saved GP bitmask directly from a transient Frame's actual
+-- register pairs and verify its outgoing stack area and (X29, X30) link pair.
+transientSavedMask :: Arm64ABI -> [(LowType, Operand)] -> Frame -> Either String Int
+transientSavedMask variant args (Frame pairs locals base offsets incoming hasLR) =
+  let outBytes = argumentBytesFor variant args
+      expectedLocals = alignUp outBytes 16
+      addGP mask r = case r of
+        X n ->
+          if n >= 0 && n < 29 && andInt (bit n) general /= 0
+            then
+              if andInt mask (bit n) /= 0
+                then Left "duplicate saved GP register in transient frame"
+                else Right (orInt mask (bit n))
+            else Left "invalid saved GP register in transient frame"
+        _ -> Left "non-GP register in transient frame"
+      step (PairCheck mask sawLink) (a, b) =
+        if sawLink
+          then Left "transient frame places registers after (X29, X30)"
+          else case (a, b) of
+            (X 29, X 30) -> Right (PairCheck mask True)
+            _ -> case addGP mask a of
+              Left err -> Left err
+              Right m1 -> case b of
+                XZR -> Right (PairCheck m1 False)
+                _ -> case addGP m1 b of
+                  Left err -> Left err
+                  Right m2 -> Right (PairCheck m2 False)
+   in if outBytes > maxDeferredOutgoingBytes
+        then Left "transient frame outgoing area exceeds 512 bytes"
+        else
+          if locals /= expectedLocals || base /= 0 || L.not (IM.null offsets) || incoming /= 0 || L.not hasLR
+            then Left "invalid transient frame layout"
+            else case L.foldEither step (PairCheck 0 False) pairs of
+              Left err -> Left err
+              Right (PairCheck mask sawLink) ->
+                if sawLink
+                  then Right mask
+                  else Left "transient frame missing (X29, X30) pair"
+
 buildFrameFor :: Arm64ABI -> MachineFunction -> Allocation -> Either String Frame
 buildFrameFor variant fn alloc = buildPlannedFor variant (callsIn fn) fn alloc
 
@@ -196,11 +254,7 @@ buildFrame = buildFrameFor DarwinArm64ABI
 
 buildPlannedFor :: Arm64ABI -> Calls -> MachineFunction -> Allocation -> Either String Frame
 buildPlannedFor variant info (MachineFunction _ params _ blocks) (Allocation _ slots saved) =
-  let incoming =
-        if L.length params <= 8
-          then 0
-          else case argumentsFor variant (L.map L.snd params) of
-            Arguments _ bytes -> bytes
+  let incoming = incomingBytesFor variant params
       -- A tail callee could have an argument pointing into this frame.
       -- In that case retain the frame until the callee has returned.
       capacity = if L.any hasStack blocks then 0 - 1 else incoming
