@@ -196,20 +196,35 @@ alignedLocals rawLocals k calls =
         then alignUp rawLocals 16
         else alignUp (rawLocals + 8) 16 - 8
 
+incomingBytes :: CallingConv -> [(Int, LowType)] -> Int
+incomingBytes cc params = case cc of
+  ABISysV64 ->
+    if L.length params <= 6
+      then 0
+      else case arguments ABISysV64 (L.map L.snd params) of
+        Arguments _ bytes -> bytes
+  ABIWin64 ->
+    case arguments ABIWin64 (L.map L.snd params) of
+      Arguments _ bytes -> bytes
+
+emptyFrame :: CallingConv -> [(Int, LowType)] -> Frame
+emptyFrame cc params = Frame cc [] 0 0 IM.empty (incomingBytes cc params) False
+
+maxDeferredOutgoingBytes :: Int
+maxDeferredOutgoingBytes = 512
+
+sameCallingConv :: CallingConv -> CallingConv -> Bool
+sameCallingConv a b = case (a, b) of
+  (ABISysV64, ABISysV64) -> True
+  (ABIWin64, ABIWin64) -> True
+  _ -> False
+
 buildFrame :: CallingConv -> MachineFunction -> Allocation -> Either String Frame
 buildFrame cc fn alloc = buildPlanned cc (callsIn cc fn) fn alloc
 
 buildPlanned :: CallingConv -> Calls -> MachineFunction -> Allocation -> Either String Frame
 buildPlanned cc info (MachineFunction _ _ params _ blocks) (Allocation _ slots saved) =
-  let incoming = case cc of
-        ABISysV64 ->
-          if L.length params <= 6
-            then 0
-            else case arguments ABISysV64 (L.map L.snd params) of
-              Arguments _ bytes -> bytes
-        ABIWin64 ->
-          case arguments ABIWin64 (L.map L.snd params) of
-            Arguments _ bytes -> bytes
+  let incoming = incomingBytes cc params
       capacity = if L.any hasStack blocks then 0 - 1 else incoming
       block state (MachineBlock _ body _) = L.foldEither (plan cc capacity) state body
       needs = case info of
@@ -234,15 +249,54 @@ buildPlanned cc info (MachineFunction _ _ params _ blocks) (Allocation _ slots s
                 then Left "stack frame exceeds 64 MiB"
                 else Right (Frame cc savedRegs locals base indexes incoming hasFP)
 
--- Transient frame for a deferred single call (SysV64 only, no locals/spills).
--- Maintains (8 + 8*k + S) === 0 (mod 16) around the call.
-transientFrame :: CallingConv -> Int -> Frame
-transientFrame cc mask =
+-- Transient frame for a deferred call with optional outgoing stack area
+-- (capped at 512 bytes so Win64 never emits ___chkstk_ms inside a cold call).
+-- Maintains (8 + 8*k + S) === 0 (mod 16) and Win64 32-byte shadow space.
+transientFrame :: CallingConv -> Int -> Int -> Frame
+transientFrame cc outgoing mask =
   let regs = saveRegisters mask
       hasFP = True
+      minOut = case cc of
+        ABIWin64 -> L.max outgoing 32
+        ABISysV64 -> outgoing
+      area = alignUp minOut 16
       k = 1 + L.length regs
-      locals = alignedLocals 0 k True
+      locals = alignedLocals area k True
    in Frame cc regs locals 0 IM.empty 0 hasFP
+
+-- Extract the exact saved GP bitmask directly from a transient Frame's actual
+-- saved register list and verify its alignment, outgoing area, and ABI rules.
+transientSavedMask :: CallingConv -> [(LowType, Operand)] -> Frame -> Either String Int
+transientSavedMask cc args frame@(Frame frameCC regs locals base offsets incoming hasFP) =
+  let outBytes = argumentBytes cc args
+      minOut = case cc of
+        ABIWin64 -> L.max outBytes 32
+        ABISysV64 -> outBytes
+      expectedLocals = alignedLocals (alignUp minOut 16) (1 + L.length regs) True
+      win64Ok = case cc of
+        ABIWin64 -> locals >= 32 && locals < win64StackProbeSize
+        ABISysV64 -> True
+      addGP mask r = case r of
+        R n ->
+          if n >= 0 && n < 16 && andInt (bit n) general /= 0
+            then
+              if andInt mask (bit n) /= 0
+                then Left "duplicate saved GP register in transient frame"
+                else Right (orInt mask (bit n))
+            else Left "invalid saved GP register in transient frame"
+        _ -> Left "non-GP register in transient frame"
+   in if L.not (sameCallingConv frameCC cc)
+        then Left "transient frame calling convention mismatch"
+        else
+          if outBytes > maxDeferredOutgoingBytes
+            then Left "transient frame outgoing area exceeds 512 bytes"
+            else
+              if locals /= expectedLocals || base /= 0 || L.not (IM.null offsets) || incoming /= 0 || L.not hasFP
+                then Left "invalid transient frame layout"
+                else
+                  if remInt (8 + frameSize frame) 16 /= 0 || L.not win64Ok
+                    then Left "transient frame violates stack alignment or Win64 shadow/probe limit"
+                    else L.foldEither addGP 0 regs
 
 stackAccess :: Bool -> Int -> X64Reg -> Int -> [X64Inst]
 stackAccess load bits r offset =

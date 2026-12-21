@@ -164,7 +164,7 @@ selected (MachineFunction name params results blocks) =
 frame :: Frame -> ()
 frame (Frame pairs local base offsets incoming calls) =
   let saved = demandList (\(a, b) -> seq (reg a) (reg b)) pairs
-      slots = IM.foldl (\prev v -> seq prev (force v)) () offsets
+      slots = L.foldlStrict (\prev (_, v) -> seq prev (force v)) () (IM.toList offsets)
    in seq saved (seq local (seq base (seq slots (seq incoming (force calls)))))
 
 home :: Home -> ()
@@ -178,19 +178,15 @@ home h = case h of
 assigned :: Lower.Assigned -> ()
 assigned (Lower.Assigned (Ranges intervals across) (Lower.Plan (Allocation homes slots saved) normal mask transient)) =
   let live = case intervals of
-        Sparse table -> IM.foldl (\prev x -> seq prev (force x)) () table
+        Sparse table -> L.foldlStrict (\prev (_, x) -> seq prev (force x)) () (IM.toList table)
         Indexed _ _ get -> force get
       crossed = IS.size across
       ready = case homes of
-        Sparse table -> IM.foldl (\prev h -> seq prev (home h)) () table
+        Sparse table -> L.foldlStrict (\prev (_, h) -> seq prev (home h)) () (IM.toList table)
         Indexed _ _ get -> force get
-      frames =
-        seq
-          (frame normal)
-          ( case transient of
-              Nothing -> ()
-              Just tmp -> frame tmp
-          )
+      transientForced =
+        L.foldlStrict (\prev (_, fs) -> seq prev (demandList frame fs)) () (IM.toList transient)
+      frames = seq (frame normal) transientForced
    in seq live (seq crossed (seq ready (seq slots (seq saved (seq mask frames)))))
 
 -- Count accesses in the allocator's spill interval, excluding incoming,
@@ -227,12 +223,12 @@ measure :: Lower.Assigned -> [A64Inst] -> Measured
 measure (Lower.Assigned _ (Lower.Plan (Allocation _ slots _) normal _ transient)) code =
   let low = spillOffset normal 0
       high = spillOffset normal slots
-      peak =
-        frameSize normal
-          + ( case transient of
-                Nothing -> 0
-                Just temporary -> frameSize temporary
-            )
+      maxTransient =
+        L.foldlStrict
+          (\best (_, fs) -> L.foldlStrict (\m f -> let s = frameSize f in seq s (L.max m s)) best fs)
+          0
+          (IM.toList transient)
+      peak = frameSize normal + maxTransient
       counters = L.foldlStrict (count low high) (Counts 0 0 (0 - 1) 0) code
    in case counters of
         Counts stores loads _ _ -> Measured code stores loads peak

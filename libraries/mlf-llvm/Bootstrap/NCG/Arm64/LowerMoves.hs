@@ -308,6 +308,8 @@ callTarget jump src args = case src of
      in if jump || L.not safe then X 16 else r
   _ -> X 16
 
+-- Only ordinary Calls may consume a transient frame. True Tails never wrap in
+-- a transient frame, and functions with any demoted Tail stay entry-framed.
 invoke :: Env -> Bool -> Operand -> [(LowType, Operand)] -> [(Int, LowType)] -> [A64Inst]
 invoke env tail target args results = case env of
   Env abi _ frame transient ->

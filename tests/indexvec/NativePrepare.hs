@@ -2,6 +2,7 @@
 
 module NativePrepare (run, main) where
 
+import qualified Bootstrap.Host as Host
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.LLVM as LLVM
@@ -15,15 +16,21 @@ import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.NCG as NCG
+import qualified Bootstrap.NCG.Arm64.Alloc as Arm64Alloc
 import qualified Bootstrap.NCG.Arm64.Frame as Arm64Frame
 import qualified Bootstrap.NCG.Arm64.Lower as Arm64Lower
 import qualified Bootstrap.NCG.Arm64.Physical as Arm64Phys
+import qualified Bootstrap.NCG.Arm64.Profile as Arm64Profile
 import qualified Bootstrap.NCG.Arm64.Select as Arm64Select
 import qualified Bootstrap.NCG.Machine as Arm64Machine
 import qualified Bootstrap.NCG.MachineVerify as ArmVerify
+import qualified Bootstrap.NCG.X86_64.Alloc as X64Alloc
+import qualified Bootstrap.NCG.X86_64.Frame as X64Frame
 import qualified Bootstrap.NCG.X86_64.Lower as X64Lower
 import qualified Bootstrap.NCG.X86_64.Machine as X64Machine
+import qualified Bootstrap.NCG.X86_64.MachineVerify as X64Verify
 import qualified Bootstrap.NCG.X86_64.Physical as X64Phys
+import qualified Bootstrap.NCG.X86_64.Profile as X64Profile
 import qualified Bootstrap.NCG.X86_64.Select as X64Select
 import qualified Bootstrap.Native.Builder as Build
 import qualified Bootstrap.Native.Case as Case
@@ -299,6 +306,7 @@ run = do
   checkTailPadding
   checkWaveB1Invariants
   checkWaveB2aInvariants
+  checkWaveB2bShrinkWrap
 
 -- An executable direct import can have no local boxed closure at all.
 -- Lowering a delayed unary application must still call its static target
@@ -3153,4 +3161,755 @@ checkWaveB2aInvariants = do
     _ <- checked (Arm64Lower.lowerFunctionFor Arm64Frame.LinuxAAPCS64 narrowEdge)
     _ <- checked (X64Lower.lowerPositioned X64Phys.ABISysV64 (\_ -> T.Nothing) narrowEdge)
     _ <- checked (X64Lower.lowerPositioned X64Phys.ABIWin64 (\_ -> T.Nothing) narrowEdge)
+    pure ()
+
+checkWaveB2bShrinkWrap :: IO ()
+checkWaveB2bShrinkWrap = do
+  let armDeferred abi fn = do
+        m <- checked (Arm64Select.selectFunction fn)
+        a@(Arm64Lower.Assigned _ (Arm64Lower.Plan _ normal _ transient)) <- checked (Arm64Lower.assignMachineFor abi m)
+        _ <- checked (Arm64Lower.emitAssignedFor abi m a)
+        pure (not (IM.null transient), normal, transient)
+      x64Deferred cc fn = do
+        m <- checked (X64Select.selectFunction fn)
+        a@(X64Lower.Assigned _ (X64Lower.Plan _ normal _ transient)) <- checked (X64Lower.assignMachineWith cc X64Verify.OptInPublicPair m)
+        _ <- checked (X64Lower.emitAssigned m a)
+        pure (not (IM.null transient), normal, transient)
+      checkBothDeferred label expected fn = do
+        (dDar, _, _) <- armDeferred Arm64Frame.DarwinArm64ABI fn
+        (dLin, _, _) <- armDeferred Arm64Frame.LinuxAAPCS64 fn
+        (dSysV, _, _) <- x64Deferred X64Phys.ABISysV64 fn
+        (dWin, _, _) <- x64Deferred X64Phys.ABIWin64 fn
+        assert ("B2b Darwin Arm64 " ++ label) (dDar == expected)
+        assert ("B2b Linux Arm64 " ++ label) (dLin == expected)
+        assert ("B2b SysV64 " ++ label) (dSysV == expected)
+        assert ("B2b Win64 stays entry-framed for " ++ label) (not dWin)
+
+  -- 1. Multi-site non-clobber & distinct per-site frame peaks + Win64 static transient invariants.
+  do
+    let twoSite =
+          LowFunction
+            "b2b.twoSite"
+            False
+            [(0, LI64), (1, LI64), (2, LI64), (3, LI64), (4, LI64), (5, LI64)]
+            [LI64]
+            [ LowBlock 0 [] [LCmp 6 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 6) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock
+                1
+                []
+                [ LCall [(7, LI64)] (LSymbol "mlf_add_int") [(LI64, LReg 1), (LI64, LReg 2)],
+                  LBin 8 LI64 LAdd (LReg 3) (LReg 4),
+                  LBin 9 LI64 LAdd (LReg 8) (LReg 5),
+                  LCall [(10, LI64)] (LSymbol "mlf_sub_int") [(LI64, LReg 7), (LI64, LReg 9)],
+                  LBin 11 LI64 LAdd (LReg 7) (LReg 10)
+                ]
+                (LRet [LReg 11]),
+              LowBlock 2 [] [LBin 12 LI64 LAdd (LReg 0) (LReg 1)] (LRet [LReg 12])
+            ]
+    checkBothDeferred "twoSite distinct peaks" True twoSite
+    prof <- Host.newPhaseProfile Arm64Profile.labels
+    Arm64Profile.Measured _ _ _ armPeak <- checked =<< Arm64Profile.profileMachine prof twoSite
+    (X64Profile.Measured _ _ _ x64Peak, _) <- checked =<< X64Profile.profilePositionedWith X64Phys.ABISysV64 X64Verify.OptInPublicPair prof twoSite
+    assert "B2b Arm64 multi-site peak == max (48, not 48+32)" (armPeak == 48)
+    assert "B2b SysV64 multi-site peak == max (40, not 40+24)" (x64Peak == 40)
+
+    -- Win64 static transientFrame invariants: 32B shadow, (depth+8)%16==0, < 4096, zero XMM6..15.
+    forM_ [0, 32, 64, 512] $ \outBytes -> do
+      let nArgs = if outBytes <= 32 then 4 else 4 + (outBytes - 32) `div` 8
+          args = [(LI64, X64Machine.Literal i) | i <- [0 .. nArgs - 1]]
+          mask = X64Alloc.bit 0 + X64Alloc.bit 1 + X64Alloc.bit 8
+          tf@(X64Frame.Frame _ _ locals _ _ _ _) = X64Frame.transientFrame X64Phys.ABIWin64 outBytes mask
+          code = X64Frame.prologue tf ++ [X64Phys.XCallSym "mlf_force"] ++ X64Frame.epilogue tf ++ [X64Phys.XRet]
+      checked (X64Frame.transientSavedMask X64Phys.ABIWin64 args tf)
+      checked (X64Verify.verifyStack X64Phys.ABIWin64 code)
+      assert "B2b Win64 transient frame meets shadow/alignment/probe bounds" (locals >= 32 && locals < 4096 && (8 + X64Frame.frameSize tf) `mod` 16 == 0)
+    let overArgs = [(LI64, X64Machine.Literal i) | i <- [0 .. 64]] -- 32 + 61*8 = 520 > 512
+        badOver = X64Frame.transientFrame X64Phys.ABIWin64 520 0
+        badShadow = X64Frame.Frame X64Phys.ABIWin64 [] 16 0 IM.empty 0 True
+    _ <- expectError (X64Frame.transientSavedMask X64Phys.ABIWin64 overArgs badOver)
+    _ <- expectError (X64Frame.transientSavedMask X64Phys.ABIWin64 [(LI64, X64Machine.Literal 0)] badShadow)
+    pure ()
+
+  -- 2. Call count boundaries: 0 (leaf) / 1 (Rule A) / 24 (Rule B max) / 25 (rejected).
+  do
+    let leaf0 = LowFunction "b2b.calls0" False [(0, LI64)] [LI64] [LowBlock 0 [] [LBin 1 LI64 LAdd (LReg 0) (LImm 1)] (LRet [LReg 1])]
+        single1 =
+          LowFunction
+            "b2b.calls1"
+            False
+            [(0, LI64)]
+            [LI64]
+            [ LowBlock 0 [] [LCmp 1 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 1) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock 1 [] [LCall [(2, LI64)] (LSymbol "hostCall") [(LI64, LReg 0)], LBin 3 LI64 LAdd (LReg 2) (LImm 1)] (LRet [LReg 3]),
+              LowBlock 2 [] [] (LRet [LReg 0])
+            ]
+        mkColdCalls k =
+          LowFunction
+            (H.literal ("b2b.calls" ++ show k))
+            False
+            [(0, LI64)]
+            [LI64]
+            [ LowBlock 0 [] [LCmp 1 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 1) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock 1 [] ([LCall [(10 + i, LI64)] (LSymbol "mlf_force") [(LI64, LReg (if i == 0 then 0 else 9 + i))] | i <- [0 .. k - 1]] ++ [LBin (10 + k) LI64 LAdd (LReg (9 + k)) (LImm 1)]) (LRet [LReg (10 + k)]),
+              LowBlock 2 [] [] (LRet [LReg 0])
+            ]
+    checkBothDeferred "0 calls leaf" False leaf0
+    checkBothDeferred "1 call Rule A" True single1
+    checkBothDeferred "24 cold calls boundary" True (mkColdCalls 24)
+    checkBothDeferred "25 cold calls over limit" False (mkColdCalls 25)
+
+  -- 3. Outgoing argument bytes boundary: 512 B (deferred) vs 520 B (normal entry frame).
+  do
+    let mkWideCall name nArgs =
+          LowFunction
+            name
+            False
+            [(0, LI64)]
+            [LI64]
+            [ LowBlock 0 [] [LCmp 1 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 1) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock 1 [] [LCall [(2, LI64)] (LSymbol "mlf_force") [(LI64, LImm i) | i <- [0 .. nArgs - 1]], LBin 3 LI64 LAdd (LReg 2) (LReg 0)] (LRet [LReg 3]),
+              LowBlock 2 [] [] (LRet [LReg 0])
+            ]
+    (a512, _, t512) <- armDeferred Arm64Frame.DarwinArm64ABI (mkWideCall "b2b.arm512" 72) -- 8 regs + 64*8 = 512 B
+    (a520, _, _) <- armDeferred Arm64Frame.DarwinArm64ABI (mkWideCall "b2b.arm520" 73) -- 520 B
+    (aLin512, _, _) <- armDeferred Arm64Frame.LinuxAAPCS64 (mkWideCall "b2b.armLin512" 72)
+    (aLin520, _, _) <- armDeferred Arm64Frame.LinuxAAPCS64 (mkWideCall "b2b.armLin520" 73)
+    (x512, _, _) <- x64Deferred X64Phys.ABISysV64 (mkWideCall "b2b.x64_512" 70) -- 6 regs + 64*8 = 512 B
+    (x520, _, _) <- x64Deferred X64Phys.ABISysV64 (mkWideCall "b2b.x64_520" 71) -- 520 B
+    assert "B2b Arm64 Darwin 512B deferred and locals==512" $
+      a512 && case IM.lookup 1 t512 of T.Just [Arm64Frame.Frame _ loc _ _ _ _] -> loc == 512; _ -> False
+    assert "B2b Arm64 Darwin 520B falls back" (not a520)
+    assert "B2b Arm64 Linux 512B/520B boundary" (aLin512 && not aLin520)
+    assert "B2b SysV64 512B/520B boundary" (x512 && not x520)
+
+  -- 4. Wide-argument true Tail (deferred, incoming preserved) vs demoted Tail (rejected).
+  --    Arm64 has 8 GP arg regs (9 params => 8B incoming stack, <= 14 volatile GPs);
+  --    SysV64 has 6 GP arg regs (7 params => 8B incoming stack, <= 7 volatile GPs).
+  do
+    let mkWideTail name nIn nOut =
+          LowFunction
+            name
+            False
+            [(i, LI64) | i <- [0 .. nIn - 1]]
+            [LI64]
+            [ LowBlock 0 [] [LCmp 100 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 100) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock 1 [] [LCall [(101, LI64)] (LSymbol "mlf_force") [(LI64, LReg 0)], LBin 102 LI64 LAdd (LReg 101) (LReg 0)] (LRet [LReg 102]),
+              LowBlock 2 [] [] (LTail (LSymbol "tailTarget") [(LI64, LImm i) | i <- [0 .. nOut - 1]])
+            ]
+    (aDarTrue, Arm64Frame.Frame _ _ _ _ armInc _, _) <- armDeferred Arm64Frame.DarwinArm64ABI (mkWideTail "b2b.trueTailArm" 9 9)
+    (aLinTrue, _, _) <- armDeferred Arm64Frame.LinuxAAPCS64 (mkWideTail "b2b.trueTailArmLin" 9 9)
+    (aDarDem, _, _) <- armDeferred Arm64Frame.DarwinArm64ABI (mkWideTail "b2b.demotedTailArm" 2 9)
+    (xSysTrue, X64Frame.Frame _ _ _ _ _ x64Inc _, _) <- x64Deferred X64Phys.ABISysV64 (mkWideTail "b2b.trueTailX64" 7 7)
+    (xSysDem, _, _) <- x64Deferred X64Phys.ABISysV64 (mkWideTail "b2b.demotedTailX64" 2 7)
+    assert "B2b Arm64 wide true tail deferred and emptyFrame keeps incoming==8" (aDarTrue && aLinTrue && armInc == 8)
+    assert "B2b Arm64 wide demoted tail falls back" (not aDarDem)
+    assert "B2b SysV64 wide true tail deferred and emptyFrame keeps incoming==8" (xSysTrue && x64Inc == 8)
+    assert "B2b SysV64 wide demoted tail falls back" (not xSysDem)
+
+  -- 5. Interleaved GP / FP: dead FP deferred; live FP across call falls back.
+  do
+    let deadFP =
+          LowFunction
+            "b2b.deadFP"
+            False
+            [(0, LI64), (1, LF64)]
+            [LI64]
+            [ LowBlock
+                0
+                []
+                [ LBin 2 LF64 LFAdd (LReg 1) (LReg 1),
+                  LCmp 3 LF64 LFOEq (LReg 2) (LReg 1)
+                ]
+                (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock 1 [] [LCall [(4, LI64)] (LSymbol "mlf_force") [(LI64, LReg 0)], LBin 5 LI64 LAdd (LReg 4) (LReg 0)] (LRet [LReg 5]),
+              LowBlock 2 [] [] (LRet [LReg 0])
+            ]
+        liveFP =
+          LowFunction
+            "b2b.liveFP"
+            False
+            [(0, LI64), (1, LF64)]
+            [LF64]
+            [ LowBlock 0 [] [LCmp 2 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock 1 [] [LCall [(3, LI64)] (LSymbol "mlf_force") [(LI64, LReg 0)], LUnary 4 LF64 LSIToFP (LReg 3), LBin 5 LF64 LFAdd (LReg 4) (LReg 1)] (LRet [LReg 5]),
+              LowBlock 2 [] [] (LRet [LReg 1])
+            ]
+    checkBothDeferred "dead FP before cold call" True deadFP
+    checkBothDeferred "live FP across cold call" False liveFP
+
+  -- 6. Indirect targets: single non-cyclic (Rule A) deferred; multi-site or cyclic rejected.
+  do
+    let singleIndirect =
+          LowFunction
+            "b2b.indSingle"
+            False
+            [(0, LI64), (1, LPtr)]
+            [LI64]
+            [ LowBlock 0 [] [LCmp 2 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock 1 [] [LCall [(3, LI64)] (LReg 1) [(LI64, LReg 0)], LBin 4 LI64 LAdd (LReg 3) (LReg 0)] (LRet [LReg 4]),
+              LowBlock 2 [] [] (LRet [LReg 0])
+            ]
+        multiIndirect =
+          LowFunction
+            "b2b.indMulti"
+            False
+            [(0, LI64), (1, LPtr)]
+            [LI64]
+            [ LowBlock 0 [] [LCmp 2 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock 1 [] [LCall [(3, LI64)] (LReg 1) [(LI64, LReg 0)], LCall [(4, LI64)] (LReg 1) [(LI64, LReg 3)], LBin 5 LI64 LAdd (LReg 4) (LReg 0)] (LRet [LReg 5]),
+              LowBlock 2 [] [] (LRet [LReg 0])
+            ]
+    checkBothDeferred "single indirect Rule A" True singleIndirect
+    checkBothDeferred "multi indirect Rule B rejected" False multiIndirect
+
+  -- 7. P1-4 CFG & Bump.no tightening: cyclic cold + pure Bump.no accepted;
+  --    mixed worker in Bump.no, non-pure Bump.no, duplicate Switch target,
+  --    self-loop back to first, and unreachable blocks all rejected.
+  do
+    let cyclicBumpCold =
+          LowFunction
+            "b2b.cyclicBumpCold"
+            False
+            [(0, LI64), (1, LGc)]
+            [LGc]
+            [ LowBlock 0 [] [] (LJump (LowEdge 1 [LReg 0, LReg 1])),
+              LowBlock 1 [(2, LI64), (3, LGc)] [LCmp 4 LI64 LSLe (LReg 2) (LImm 0)] (LBranch (LReg 4) (LowEdge 7 []) (LowEdge 2 [])),
+              LowBlock 2 [] [] (LTryBump 16 1 3 4),
+              LowBlock 3 [(5, LPtr)] [LStore LI64 (LImm 268) (LReg 5) 0, LStore LGc (LReg 3) (LReg 5) 8, LUnary 6 LGc (LBitcast LPtr) (LReg 5)] (LJump (LowEdge 5 [LReg 6])),
+              LowBlock 4 [] [LCall [(7, LGc)] (LSymbol "mlf.construct.1") [(LI64, LImm 0), (LGc, LReg 3)]] (LJump (LowEdge 5 [LReg 7])),
+              LowBlock 5 [(8, LGc)] [LBin 9 LI64 LSub (LReg 2) (LImm 1), LCmp 10 LI64 LEq (LReg 9) (LImm 7)] (LBranch (LReg 10) (LowEdge 6 []) (LowEdge 1 [LReg 9, LReg 8])),
+              LowBlock 6 [] [LCall [(11, LGc)] (LSymbol "mlf_prim2") [(LI64, LImm 0), (LGc, LReg 8), (LGc, LReg 3)]] (LJump (LowEdge 1 [LReg 9, LReg 11])),
+              LowBlock 7 [] [] (LRet [LReg 3])
+            ]
+        cyclicBumpMixedWorker =
+          LowFunction
+            "b2b.cyclicBumpMixed"
+            False
+            [(0, LI64), (1, LGc)]
+            [LGc]
+            [ LowBlock 0 [] [] (LJump (LowEdge 1 [LReg 0, LReg 1])),
+              LowBlock 1 [(2, LI64), (3, LGc)] [LCmp 4 LI64 LSLe (LReg 2) (LImm 0)] (LBranch (LReg 4) (LowEdge 6 []) (LowEdge 2 [])),
+              LowBlock 2 [] [] (LTryBump 16 1 3 4),
+              LowBlock 3 [(5, LPtr)] [LStore LI64 (LImm 268) (LReg 5) 0, LStore LGc (LReg 3) (LReg 5) 8, LUnary 6 LGc (LBitcast LPtr) (LReg 5)] (LJump (LowEdge 5 [LReg 6])),
+              LowBlock 4 [] [LCall [(7, LGc)] (LSymbol "mlf.construct.1") [(LI64, LImm 0), (LGc, LReg 3)], LCall [(12, LGc)] (LSymbol "mlf.worker.1") [(LGc, LReg 7)]] (LJump (LowEdge 5 [LReg 12])),
+              LowBlock 5 [(8, LGc)] [LBin 9 LI64 LSub (LReg 2) (LImm 1)] (LJump (LowEdge 1 [LReg 9, LReg 8])),
+              LowBlock 6 [] [] (LRet [LReg 3])
+            ]
+        cyclicNonPureBump =
+          LowFunction
+            "b2b.cyclicNonPureBump"
+            False
+            [(0, LI64), (1, LGc)]
+            [LGc]
+            [ LowBlock 0 [] [] (LJump (LowEdge 1 [LReg 0, LReg 1])),
+              LowBlock 1 [(2, LI64), (3, LGc)] [LCmp 4 LI64 LSLe (LReg 2) (LImm 0)] (LBranch (LReg 4) (LowEdge 6 []) (LowEdge 7 [])),
+              LowBlock 7 [] [LCmp 12 LI64 LEq (LReg 2) (LImm 5)] (LBranch (LReg 12) (LowEdge 4 []) (LowEdge 2 [])),
+              LowBlock 2 [] [] (LTryBump 16 1 3 4),
+              LowBlock 3 [(5, LPtr)] [LStore LI64 (LImm 268) (LReg 5) 0, LStore LGc (LReg 3) (LReg 5) 8, LUnary 6 LGc (LBitcast LPtr) (LReg 5)] (LJump (LowEdge 5 [LReg 6])),
+              LowBlock 4 [] [LCall [(7, LGc)] (LSymbol "mlf.construct.1") [(LI64, LImm 0), (LGc, LReg 3)]] (LJump (LowEdge 5 [LReg 7])),
+              LowBlock 5 [(8, LGc)] [LBin 9 LI64 LSub (LReg 2) (LImm 1)] (LJump (LowEdge 1 [LReg 9, LReg 8])),
+              LowBlock 6 [] [] (LRet [LReg 3])
+            ]
+        dupSwitchCyclic =
+          LowFunction
+            "b2b.dupSwitchCyclic"
+            False
+            [(0, LI64)]
+            [LI64]
+            [ LowBlock 0 [] [LCmp 1 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 1) (LowEdge 3 []) (LowEdge 1 [])),
+              LowBlock 1 [] [] (LSwitch LI64 (LReg 0) [(1, LowEdge 2 [])] (LowEdge 2 [])),
+              LowBlock 2 [] [LCall [(2, LI64)] (LSymbol "mlf_force") [(LI64, LReg 0)], LCmp 3 LI64 LEq (LReg 2) (LImm 0)] (LBranch (LReg 3) (LowEdge 3 []) (LowEdge 1 [])),
+              LowBlock 3 [] [] (LRet [LReg 0])
+            ]
+        loopToFirst =
+          LowFunction
+            "b2b.loopToFirst"
+            False
+            [(0, LI64)]
+            [LI64]
+            [ LowBlock 0 [] [LCmp 1 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 1) (LowEdge 2 []) (LowEdge 1 [])),
+              LowBlock 1 [] [LCall [(2, LI64)] (LSymbol "mlf_force") [(LI64, LReg 0)]] (LJump (LowEdge 0 [])),
+              LowBlock 2 [] [] (LRet [LReg 0])
+            ]
+        unreachArm =
+          Arm64Machine.MachineFunction
+            "b2b.unreachArm"
+            [(0, LI64)]
+            [LI64]
+            [ Arm64Machine.MachineBlock 0 [Arm64Machine.Native (Arm64Phys.ACBZ (Arm64Phys.VInt 0) 1), Arm64Machine.Native (Arm64Phys.AB 2)] [1, 2],
+              Arm64Machine.MachineBlock 1 [Arm64Machine.Call [(1, LI64)] (Arm64Machine.Symbol "mlf_force") [(LI64, Arm64Machine.Reg (Arm64Phys.VInt 0))], Arm64Machine.Return [(LI64, Arm64Machine.Reg (Arm64Phys.VInt 1))]] [],
+              Arm64Machine.MachineBlock 2 [Arm64Machine.Return [(LI64, Arm64Machine.Reg (Arm64Phys.VInt 0))]] [],
+              Arm64Machine.MachineBlock 99 [Arm64Machine.Return [(LI64, Arm64Machine.Reg (Arm64Phys.VInt 0))]] []
+            ]
+        unreachX64 =
+          X64Machine.MachineFunction
+            "b2b.unreachX64"
+            False
+            [(0, LI64)]
+            [LI64]
+            [ X64Machine.MachineBlock 0 [X64Machine.BranchNZ (X64Phys.VInt 0) 2 1] [2, 1],
+              X64Machine.MachineBlock 1 [X64Machine.Call [(1, LI64)] (X64Machine.Symbol "mlf_force") [(LI64, X64Machine.Reg (X64Phys.VInt 0))], X64Machine.Return [(LI64, X64Machine.Reg (X64Phys.VInt 1))]] [],
+              X64Machine.MachineBlock 2 [X64Machine.Return [(LI64, X64Machine.Reg (X64Phys.VInt 0))]] [],
+              X64Machine.MachineBlock 99 [X64Machine.Return [(LI64, X64Machine.Reg (X64Phys.VInt 0))]] []
+            ]
+    checkBothDeferred "cyclic cold + pure Bump.no" True cyclicBumpCold
+    checkBothDeferred "cyclic Bump.no mixed worker rejected" False cyclicBumpMixedWorker
+    checkBothDeferred "cyclic non-pure Bump.no rejected" False cyclicNonPureBump
+    checkBothDeferred "cyclic Switch duplicate target rejected" False dupSwitchCyclic
+    -- loopToFirst: block 1 has predecessor 0 with 2 distinct succs (2 and 1), and calls mlf_force (cold runtime);
+    -- verify an unconditional entry to loopToFirst (single succ) is rejected instead:
+    let uncondLoopToFirst =
+          LowFunction
+            "b2b.uncondLoopToFirst"
+            False
+            [(0, LI64)]
+            [LI64]
+            [ LowBlock 0 [] [] (LJump (LowEdge 1 [])),
+              LowBlock 1 [] [LCall [(2, LI64)] (LSymbol "mlf_force") [(LI64, LReg 0)], LCmp 3 LI64 LEq (LReg 2) (LImm 0)] (LBranch (LReg 3) (LowEdge 2 []) (LowEdge 0 [])),
+              LowBlock 2 [] [] (LRet [LReg 0])
+            ]
+    checkBothDeferred "loopToFirst conditional cold accepted" True loopToFirst
+    checkBothDeferred "uncondLoopToFirst rejected" False uncondLoopToFirst
+    assert "B2b Arm64 unreachable block rejected by canDeferFor" (not (Arm64Lower.canDeferFor Arm64Frame.DarwinArm64ABI unreachArm))
+    assert "B2b SysV64 unreachable block rejected by canDefer" (not (X64Lower.canDefer X64Phys.ABISysV64 X64Frame.General unreachX64 IM.empty))
+
+  -- 8. P1-3: X86_64 volatile-first GP allocation on SysV64 & Win64 + DivRem/ShiftVar/Bump preservation.
+  do
+    let clobberLeaf =
+          LowFunction
+            "b2b.x64Clobbers"
+            False
+            [(0, LI64), (1, LI64), (2, LI64), (3, LI64)]
+            [LI64]
+            [ LowBlock
+                0
+                []
+                [ LBin 4 LI64 LSDiv (LReg 0) (LReg 1),
+                  LBin 5 LI64 LShl (LReg 2) (LReg 3),
+                  LBin 6 LI64 LAdd (LReg 4) (LReg 5),
+                  LBin 7 LI64 LAdd (LReg 6) (LReg 3)
+                ]
+                (LRet [LReg 7])
+            ]
+    forM_ [X64Phys.ABISysV64, X64Phys.ABIWin64] $ \cc -> do
+      m <- checked (X64Select.selectFunction clobberLeaf)
+      r <- checked (X64Verify.verifyMachine cc X64Verify.OptInPublicPair m)
+      let alloc@(X64Alloc.Allocation _ slots saved) = X64Alloc.allocateRanges cc r
+      checked (X64Verify.verifyAllocation cc r alloc)
+      assert "B2b X86_64 volatile-first preserves DivRem/ShiftVar with 0 spills and 0 callee saves" (slots == 0 && saved == 0)
+
+  -- 9. P1-1 Negative tampering tests for verifyDeferredCalls & emit (Arm64 & SysV64).
+  do
+    let twoSite =
+          LowFunction
+            "b2b.tamper"
+            False
+            [(0, LGc), (1, LGc), (2, LGc), (3, LGc), (4, LGc), (5, LGc)]
+            [LGc]
+            [ LowBlock 0 [] [LCmp 6 LGc LEq (LReg 0) (LImm 0)] (LBranch (LReg 6) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock
+                1
+                []
+                [ LCall [(7, LGc)] (LSymbol "mlf_add_int") [(LGc, LReg 1), (LGc, LReg 2)],
+                  LCall [(8, LGc)] (LSymbol "mlf_sub_int") [(LGc, LReg 3), (LGc, LReg 4)],
+                  LCall [(9, LGc)] (LSymbol "mlf_eq_int") [(LGc, LReg 7), (LGc, LReg 8)],
+                  LCall [(10, LGc)] (LSymbol "mlf_lt_int") [(LGc, LReg 9), (LGc, LReg 5)],
+                  LUnary 11 LI64 (LBitcast LGc) (LReg 10),
+                  LUnary 12 LI64 (LBitcast LGc) (LReg 5),
+                  LBin 13 LI64 LOr (LReg 11) (LReg 12),
+                  LUnary 14 LGc (LBitcast LI64) (LReg 13)
+                ]
+                (LRet [LReg 14]),
+              LowBlock 2 [] [] (LRet [LReg 0])
+            ]
+    -- Arm64 tampering: swapped frames, dropped LGc save, extra frame, missing frame, stray key, wrong locals.
+    armM <- checked (Arm64Select.selectFunction twoSite)
+    Arm64Lower.Assigned armLive (Arm64Lower.Plan armAlloc armNorm _ armTrans) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI armM)
+    let armOrd = Arm64Alloc.orderIntervals armLive
+    case IM.lookup 1 armTrans of
+      T.Just fs@[f1, f2, f3, f4] -> do
+        -- Swapped frames in same block (f1 saves {3,4,5}; f4 saves {} -> swapping omits live LGc / clobbers result!)
+        _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI armM armLive armOrd armAlloc armNorm (IM.singleton 1 [f4, f2, f3, f1]))
+        -- Missing LGc save in f1 (drop all GP saves, leave only (X29, X30))
+        let emptyF = Arm64Frame.transientFrame 0 0
+        _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI armM armLive armOrd armAlloc armNorm (IM.singleton 1 [emptyF, f2, f3, f4]))
+        -- Extra frame & missing frame in both verifyDeferredCalls and emitFor
+        _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI armM armLive armOrd armAlloc armNorm (IM.singleton 1 (f1 : fs)))
+        _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI armM armLive armOrd armAlloc armNorm (IM.singleton 1 [f1, f2, f3]))
+        _ <- expectError (Arm64Lower.emitFor Arm64Frame.DarwinArm64ABI armLive armM armAlloc armNorm (IM.singleton 1 (f1 : fs)))
+        _ <- expectError (Arm64Lower.emitFor Arm64Frame.DarwinArm64ABI armLive armM armAlloc armNorm (IM.singleton 1 [f1, f2, f3]))
+        -- Stray key for call-free block 2 and unknown block 999
+        _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI armM armLive armOrd armAlloc armNorm (IM.insert 2 [emptyF] armTrans))
+        _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI armM armLive armOrd armAlloc armNorm (IM.insert 999 [emptyF] armTrans))
+        _ <- expectError (Arm64Lower.emitFor Arm64Frame.DarwinArm64ABI armLive armM armAlloc armNorm (IM.insert 999 [emptyF] armTrans))
+        -- Wrong locals (non-zero locals for register-only call)
+        let badLoc = case f1 of Arm64Frame.Frame ps _ b o inc lr -> Arm64Frame.Frame ps 16 b o inc lr
+        _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI armM armLive armOrd armAlloc armNorm (IM.singleton 1 [badLoc, f2, f3, f4]))
+        -- R2 P1-2: Dropping the entire transientMap (IM.empty) while keeping the empty entry frame
+        -- MUST fail closed with exact entry-call-frame diagnostics in both verifyDeferredCalls /
+        -- verifyDeferredCallsWith and emitFor (both ABIs, deferred alloc, normal alloc where
+        -- verifyOrdered 0 alone would pass, and spilled slots>0 emitOps path).
+        let armSiteLives = Arm64Alloc.callSiteLiveThrough armM
+            armNormalAlloc = Arm64Alloc.allocateRanges armLive
+            armSpilledAlloc = case armNormalAlloc of Arm64Alloc.Allocation hs _ sv -> Arm64Alloc.Allocation hs 1 sv
+        checked (ArmVerify.verifyDeferredCallsWith Arm64Frame.DarwinArm64ABI armM armSiteLives armLive armOrd armAlloc armNorm armTrans)
+        forM_ [Arm64Frame.DarwinArm64ABI, Arm64Frame.LinuxAAPCS64] $ \abi -> do
+          e1 <- expectError (ArmVerify.verifyDeferredCalls abi armM armLive armOrd armAlloc armNorm IM.empty)
+          e2 <- expectError (ArmVerify.verifyDeferredCalls abi armM armLive armOrd armNormalAlloc armNorm IM.empty)
+          e3 <- expectError (ArmVerify.verifyDeferredCallsWith abi armM IM.empty armLive armOrd armNormalAlloc armNorm IM.empty)
+          e4 <- expectError (Arm64Lower.emitFor abi armLive armM armAlloc armNorm IM.empty)
+          e5 <- expectError (Arm64Lower.emitFor abi armLive armM armNormalAlloc armNorm IM.empty)
+          e6 <- expectError (Arm64Lower.emitFor abi armLive armM armSpilledAlloc armNorm IM.empty)
+          assert "R2 P1-2 Arm64 empty transientMap + empty frame fails with entry-call-frame error" $
+            e1 == "non-deferred call requires an entry call frame"
+              && e2 == "non-deferred call requires an entry call frame"
+              && e3 == "non-deferred call requires an entry call frame"
+              && e4 == "block 1: non-deferred call requires an entry call frame"
+              && e5 == "block 1: non-deferred call requires an entry call frame"
+              && e6 == "block 1: non-deferred call requires an entry call frame"
+        -- R2 P1-2: Extra keys in siteLives (call-free block 2, unknown block 999, or non-empty siteLives with IM.empty transientMap).
+        es1 <- expectError (ArmVerify.verifyDeferredCallsWith Arm64Frame.DarwinArm64ABI armM (IM.insert 2 [IS.empty] armSiteLives) armLive armOrd armAlloc armNorm armTrans)
+        es2 <- expectError (ArmVerify.verifyDeferredCallsWith Arm64Frame.DarwinArm64ABI armM (IM.insert 2 [] armSiteLives) armLive armOrd armAlloc armNorm armTrans)
+        es3 <- expectError (ArmVerify.verifyDeferredCallsWith Arm64Frame.DarwinArm64ABI armM (IM.insert 999 [IS.empty] armSiteLives) armLive armOrd armAlloc armNorm armTrans)
+        es4 <- expectError (ArmVerify.verifyDeferredCallsWith Arm64Frame.DarwinArm64ABI armM (IM.insert 999 [] armSiteLives) armLive armOrd armAlloc armNorm armTrans)
+        armNormalFrame <- checked (Arm64Frame.buildFrameFor Arm64Frame.DarwinArm64ABI armM armNormalAlloc)
+        checked (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI armM armLive armOrd armNormalAlloc armNormalFrame IM.empty)
+        _ <- checked (Arm64Lower.emitFor Arm64Frame.DarwinArm64ABI armLive armM armNormalAlloc armNormalFrame IM.empty)
+        es5 <- expectError (ArmVerify.verifyDeferredCallsWith Arm64Frame.DarwinArm64ABI armM armSiteLives armLive armOrd armNormalAlloc armNormalFrame IM.empty)
+        assert "R2 P1-2 Arm64 extra siteLives keys rejected with exact diagnostics" $
+          es1 == "block 2: extra call-site liveness"
+            && es2 == "block 2: unexpected call-site liveness for call-free block"
+            && es3 == "call-site liveness map contains unknown block label"
+            && es4 == "call-site liveness map contains unknown block label"
+            && es5 == "unexpected call-site liveness for non-deferred function"
+        pure ()
+      _ -> fail "B2b expected 4 transient frames in Arm64 tamper fixture"
+
+    -- SysV64 tampering: swapped frames, dropped LGc save, extra/missing/stray/wrong locals.
+    x64M <- checked (X64Select.selectFunction twoSite)
+    X64Lower.Assigned x64Live (X64Lower.Plan x64Alloc x64Norm _ x64Trans) <- checked (X64Lower.assignMachineWith X64Phys.ABISysV64 X64Verify.OptInPublicPair x64M)
+    let x64Ord = X64Alloc.orderIntervals x64Live
+    case IM.lookup 1 x64Trans of
+      T.Just fs@[f1, f2, f3, f4] -> do
+        _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm (IM.singleton 1 [f4, f2, f3, f1]))
+        let emptyF = X64Frame.transientFrame X64Phys.ABISysV64 0 0
+        _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm (IM.singleton 1 [emptyF, f2, f3, f4]))
+        _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm (IM.singleton 1 (f1 : fs)))
+        _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm (IM.singleton 1 [f1, f2, f3]))
+        _ <- expectError (X64Lower.emit x64Live x64M x64Alloc x64Norm (IM.singleton 1 (f1 : fs)))
+        _ <- expectError (X64Lower.emit x64Live x64M x64Alloc x64Norm (IM.singleton 1 [f1, f2, f3]))
+        _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm (IM.insert 2 [emptyF] x64Trans))
+        _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm (IM.insert 999 [emptyF] x64Trans))
+        _ <- expectError (X64Lower.emit x64Live x64M x64Alloc x64Norm (IM.insert 999 [emptyF] x64Trans))
+        let badLoc = case f1 of X64Frame.Frame cc rs loc b o inc fp -> X64Frame.Frame cc rs (loc + 16) b o inc fp
+        _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm (IM.singleton 1 [badLoc, f2, f3, f4]))
+        -- R2 P1-2: Dropping the entire transientMap (IM.empty) while keeping the empty entry frame
+        -- MUST fail closed with exact entry-call-frame diagnostics in both verifyDeferredCalls /
+        -- verifyDeferredCallsWith and emit (SysV64 & Win64, both deferred and normal alloc).
+        let x64SiteLives = X64Alloc.callSiteLiveThrough x64M
+            x64NormalAlloc = X64Alloc.allocateRanges X64Phys.ABISysV64 x64Live
+        checked (X64Verify.verifyDeferredCallsWith X64Phys.ABISysV64 x64M x64SiteLives x64Live x64Ord x64Alloc x64Norm x64Trans)
+        xe1 <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm IM.empty)
+        xe2 <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64NormalAlloc x64Norm IM.empty)
+        xe3 <- expectError (X64Verify.verifyDeferredCallsWith X64Phys.ABISysV64 x64M IM.empty x64Live x64Ord x64NormalAlloc x64Norm IM.empty)
+        xe4 <- expectError (X64Lower.emit x64Live x64M x64Alloc x64Norm IM.empty)
+        xe5 <- expectError (X64Lower.emit x64Live x64M x64NormalAlloc x64Norm IM.empty)
+        let win64Empty = X64Frame.emptyFrame X64Phys.ABIWin64 [(0, LGc), (1, LGc), (2, LGc), (3, LGc), (4, LGc), (5, LGc)]
+        xe6 <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABIWin64 x64M x64Live x64Ord x64NormalAlloc win64Empty IM.empty)
+        xe7 <- expectError (X64Lower.emit x64Live x64M x64NormalAlloc win64Empty IM.empty)
+        assert "R2 P1-2 X86_64 empty transientMap + empty frame fails with entry-call-frame error" $
+          xe1 == "non-deferred call requires an entry call frame"
+            && xe2 == "non-deferred call requires an entry call frame"
+            && xe3 == "non-deferred call requires an entry call frame"
+            && xe4 == "block 1: non-deferred call requires an entry call frame"
+            && xe5 == "block 1: non-deferred call requires an entry call frame"
+            && xe6 == "non-deferred call requires an entry call frame"
+            && xe7 == "block 1: non-deferred call requires an entry call frame"
+        -- R2 P1-2: Extra keys in siteLives (call-free block 2, unknown block 999, or non-empty siteLives with IM.empty transientMap).
+        xes1 <- expectError (X64Verify.verifyDeferredCallsWith X64Phys.ABISysV64 x64M (IM.insert 2 [IS.empty] x64SiteLives) x64Live x64Ord x64Alloc x64Norm x64Trans)
+        xes2 <- expectError (X64Verify.verifyDeferredCallsWith X64Phys.ABISysV64 x64M (IM.insert 2 [] x64SiteLives) x64Live x64Ord x64Alloc x64Norm x64Trans)
+        xes3 <- expectError (X64Verify.verifyDeferredCallsWith X64Phys.ABISysV64 x64M (IM.insert 999 [IS.empty] x64SiteLives) x64Live x64Ord x64Alloc x64Norm x64Trans)
+        xes4 <- expectError (X64Verify.verifyDeferredCallsWith X64Phys.ABISysV64 x64M (IM.insert 999 [] x64SiteLives) x64Live x64Ord x64Alloc x64Norm x64Trans)
+        x64NormalFrame <- checked (X64Frame.buildFrame X64Phys.ABISysV64 x64M x64NormalAlloc)
+        checked (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64NormalAlloc x64NormalFrame IM.empty)
+        _ <- checked (X64Lower.emit x64Live x64M x64NormalAlloc x64NormalFrame IM.empty)
+        xes5 <- expectError (X64Verify.verifyDeferredCallsWith X64Phys.ABISysV64 x64M x64SiteLives x64Live x64Ord x64NormalAlloc x64NormalFrame IM.empty)
+        assert "R2 P1-2 X86_64 extra siteLives keys rejected with exact diagnostics" $
+          xes1 == "block 2: extra call-site liveness"
+            && xes2 == "block 2: unexpected call-site liveness for call-free block"
+            && xes3 == "call-site liveness map contains unknown block label"
+            && xes4 == "call-site liveness map contains unknown block label"
+            && xes5 == "unexpected call-site liveness for non-deferred function"
+        pure ()
+      _ -> fail "B2b expected 4 transient frames in SysV64 tamper fixture"
+
+    -- R2 P1-2: Demoted Tail (>8 args Arm64, >6 args SysV64) with empty entry frame & IM.empty transientMap
+    -- MUST fail closed in both verify and emit; pure leaf and pure true Tail with emptyFrame MUST still pass.
+    let demotedTailFn =
+          LowFunction
+            "b2b.demotedTail"
+            False
+            [(0, LI64)]
+            [LI64]
+            [LowBlock 0 [] [] (LTail (LSymbol "wideTarget") [(LI64, LReg 0) | _ <- [1 :: H.Int .. 9]])]
+        pureLeafFn =
+          LowFunction
+            "b2b.pureLeaf"
+            False
+            [(0, LI64)]
+            [LI64]
+            [LowBlock 0 [] [LBin 1 LI64 LAdd (LReg 0) (LImm 1)] (LRet [LReg 1])]
+        pureTailFn =
+          LowFunction
+            "b2b.pureTail"
+            False
+            [(0, LI64)]
+            [LI64]
+            [LowBlock 0 [] [] (LTail (LSymbol "sameTarget") [(LI64, LReg 0)])]
+    dtArmM <- checked (Arm64Select.selectFunction demotedTailFn)
+    Arm64Lower.Assigned dtArmLive (Arm64Lower.Plan dtArmAlloc _ _ _) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI dtArmM)
+    let dtArmEmpty = Arm64Frame.emptyFrameFor Arm64Frame.DarwinArm64ABI [(0, LI64)]
+    dta1 <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI dtArmM dtArmLive (Arm64Alloc.orderIntervals dtArmLive) dtArmAlloc dtArmEmpty IM.empty)
+    dta2 <- expectError (Arm64Lower.emitFor Arm64Frame.DarwinArm64ABI dtArmLive dtArmM dtArmAlloc dtArmEmpty IM.empty)
+    assert "R2 P1-2 Arm64 demoted Tail + empty frame fails closed" $
+      dta1 == "non-deferred call requires an entry call frame"
+        && dta2 == "block 0: non-deferred demoted tail call requires an entry call frame"
+    dtX64M <- checked (X64Select.selectFunction demotedTailFn)
+    X64Lower.Assigned dtX64Live (X64Lower.Plan dtX64Alloc _ _ _) <- checked (X64Lower.assignMachineWith X64Phys.ABISysV64 X64Verify.OptInPublicPair dtX64M)
+    let dtX64Empty = X64Frame.emptyFrame X64Phys.ABISysV64 [(0, LI64)]
+    dtx1 <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 dtX64M dtX64Live (X64Alloc.orderIntervals dtX64Live) dtX64Alloc dtX64Empty IM.empty)
+    dtx2 <- expectError (X64Lower.emit dtX64Live dtX64M dtX64Alloc dtX64Empty IM.empty)
+    assert "R2 P1-2 X86_64 demoted Tail + empty frame fails closed" $
+      dtx1 == "non-deferred call requires an entry call frame"
+        && dtx2 == "block 0: non-deferred demoted tail call requires an entry call frame"
+    forM_ [pureLeafFn, pureTailFn] $ \fn -> do
+      am <- checked (Arm64Select.selectFunction fn)
+      aa@(Arm64Lower.Assigned _ (Arm64Lower.Plan _ af _ at)) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI am)
+      _ <- checked (Arm64Lower.emitAssignedFor Arm64Frame.DarwinArm64ABI am aa)
+      assert "R2 P1-2 Arm64 pure leaf/true-tail stays frameless" (Arm64Frame.frameSize af == 0 && IM.null at)
+      xm <- checked (X64Select.selectFunction fn)
+      xa@(X64Lower.Assigned _ (X64Lower.Plan _ xf _ xt)) <- checked (X64Lower.assignMachineWith X64Phys.ABISysV64 X64Verify.OptInPublicPair xm)
+      _ <- checked (X64Lower.emitAssigned xm xa)
+      assert "R2 P1-2 SysV64 pure leaf/true-tail stays frameless" (X64Frame.frameSize xf == 0 && IM.null xt)
+
+    -- Negative: same-numbered GP saved for live-across FP (both Arm64 & SysV64).
+    let fpSameNumArm =
+          Arm64Machine.MachineFunction
+            "b2b.fpSameArm"
+            [(0, LI64), (1, LF64)]
+            [LF64]
+            [ Arm64Machine.MachineBlock 0 [Arm64Machine.Native (Arm64Phys.ACBZ (Arm64Phys.VInt 0) 1), Arm64Machine.Native (Arm64Phys.AB 2)] [1, 2],
+              Arm64Machine.MachineBlock 1 [Arm64Machine.Call [] (Arm64Machine.Symbol "mlf_force") [], Arm64Machine.Return [(LF64, Arm64Machine.Reg (Arm64Phys.VFloat 1))]] [],
+              Arm64Machine.MachineBlock 2 [Arm64Machine.Return [(LF64, Arm64Machine.Reg (Arm64Phys.VFloat 1))]] []
+            ]
+    fpArmLive <- checked (ArmVerify.verifyMachine fpSameNumArm)
+    let fpArmOrd = Arm64Alloc.orderIntervals fpArmLive
+        fpArmAlloc = Arm64Alloc.Allocation (Arm64Alloc.Sparse (IM.fromList [(0, Arm64Alloc.GP 0), (1, Arm64Alloc.FP 2)])) 0 0
+        fpArmFrame = Arm64Frame.transientFrame 0 (Arm64Alloc.bit 2) -- saves GP X2, NOT FP D2!
+    _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI fpSameNumArm fpArmLive fpArmOrd fpArmAlloc (Arm64Frame.emptyFrameFor Arm64Frame.DarwinArm64ABI [(0, LI64), (1, LF64)]) (IM.singleton 1 [fpArmFrame]))
+
+    let fpSameNumX64 =
+          X64Machine.MachineFunction
+            "b2b.fpSameX64"
+            False
+            [(0, LI64), (1, LF64)]
+            [LF64]
+            [ X64Machine.MachineBlock 0 [X64Machine.BranchNZ (X64Phys.VInt 0) 2 1] [2, 1],
+              X64Machine.MachineBlock 1 [X64Machine.Call [] (X64Machine.Symbol "mlf_force") [], X64Machine.Return [(LF64, X64Machine.Reg (X64Phys.VFloat 1))]] [],
+              X64Machine.MachineBlock 2 [X64Machine.Return [(LF64, X64Machine.Reg (X64Phys.VFloat 1))]] []
+            ]
+    fpX64Live <- checked (X64Verify.verifyMachine X64Phys.ABISysV64 X64Verify.OptInPublicPair fpSameNumX64)
+    let fpX64Ord = X64Alloc.orderIntervals fpX64Live
+        fpX64Alloc = X64Alloc.Allocation (X64Alloc.Sparse (IM.fromList [(0, X64Alloc.GP 7), (1, X64Alloc.FP 2)])) 0 0
+        fpX64Frame = X64Frame.transientFrame X64Phys.ABISysV64 0 (X64Alloc.bit 2) -- saves GP R2, NOT XMM2!
+    _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 fpSameNumX64 fpX64Live fpX64Ord fpX64Alloc (X64Frame.emptyFrame X64Phys.ABISysV64 [(0, LI64), (1, LF64)]) (IM.singleton 1 [fpX64Frame]))
+
+    -- Negative: dual-return second value conflict (both Arm64 & SysV64).
+    let dualFn =
+          LowFunction
+            "b2b.dualConflict"
+            False
+            [(0, LGc), (1, LGc)]
+            [LGc]
+            [ LowBlock 0 [] [LCmp 2 LGc LEq (LReg 0) (LImm 0)] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock
+                1
+                []
+                [ LCall [(3, LGc), (4, LGc)] (LSymbol "dualHelper") [(LGc, LReg 1)],
+                  LUnary 5 LI64 (LBitcast LGc) (LReg 3),
+                  LUnary 6 LI64 (LBitcast LGc) (LReg 4),
+                  LBin 7 LI64 LOr (LReg 5) (LReg 6),
+                  LUnary 8 LGc (LBitcast LI64) (LReg 7)
+                ]
+                (LRet [LReg 8]),
+              LowBlock 2 [] [] (LRet [LReg 0])
+            ]
+    dualArmM <- checked (Arm64Select.selectFunction dualFn)
+    Arm64Lower.Assigned dualArmLive (Arm64Lower.Plan dualArmAlloc@(Arm64Alloc.Allocation dualArmHomes _ _) dualArmNorm _ _) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI dualArmM)
+    case Arm64Alloc.lookupReg 4 dualArmHomes of
+      T.Just (Arm64Alloc.GP r1Reg) -> do
+        let clobberSecond = Arm64Frame.transientFrame 0 (Arm64Alloc.bit r1Reg)
+        _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI dualArmM dualArmLive (Arm64Alloc.orderIntervals dualArmLive) dualArmAlloc dualArmNorm (IM.singleton 1 [clobberSecond]))
+        pure ()
+      _ -> fail "B2b expected GP home for Arm64 dual second return"
+
+    dualX64M <- checked (X64Select.selectFunction dualFn)
+    X64Lower.Assigned dualX64Live (X64Lower.Plan dualX64Alloc@(X64Alloc.Allocation dualX64Homes _ _) dualX64Norm _ _) <- checked (X64Lower.assignMachineWith X64Phys.ABISysV64 X64Verify.OptInPublicPair dualX64M)
+    case X64Alloc.lookupReg 4 dualX64Homes of
+      T.Just (X64Alloc.GP r1Reg) -> do
+        let clobberSecond = X64Frame.transientFrame X64Phys.ABISysV64 0 (X64Alloc.bit r1Reg)
+        _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 dualX64M dualX64Live (X64Alloc.orderIntervals dualX64Live) dualX64Alloc dualX64Norm (IM.singleton 1 [clobberSecond]))
+        pure ()
+      _ -> fail "B2b expected GP home for SysV64 dual second return"
+
+    -- Negative: Arm64 redirect target conflict (`Call [(v, LGc)] : Parallel [(dst, Reg v)]`).
+    let redirArm =
+          Arm64Machine.MachineFunction
+            "b2b.redirConflict"
+            [(0, LGc), (1, LGc)]
+            [LGc]
+            [ Arm64Machine.MachineBlock 0 [Arm64Machine.Native (Arm64Phys.ACBZ (Arm64Phys.VInt 0) 1), Arm64Machine.Native (Arm64Phys.AB 2)] [1, 2],
+              Arm64Machine.MachineBlock
+                1
+                [ Arm64Machine.Call [(2, LGc)] (Arm64Machine.Symbol "mlf_force") [(LGc, Arm64Machine.Reg (Arm64Phys.VInt 1))],
+                  Arm64Machine.Parallel [(Arm64Phys.VInt 3, Arm64Machine.Reg (Arm64Phys.VInt 2))],
+                  Arm64Machine.Native (Arm64Phys.AB 2)
+                ]
+                [2],
+              Arm64Machine.MachineBlock 2 [Arm64Machine.Return [(LGc, Arm64Machine.Reg (Arm64Phys.VInt 3))]] []
+            ]
+        redirArmValid =
+          Arm64Machine.MachineFunction
+            "b2b.redirValid"
+            [(0, LGc), (1, LGc)]
+            [LGc]
+            [ Arm64Machine.MachineBlock 0 [Arm64Machine.Native (Arm64Phys.ACBZ (Arm64Phys.VInt 0) 1), Arm64Machine.Parallel [(Arm64Phys.VInt 3, Arm64Machine.Reg (Arm64Phys.VInt 1))], Arm64Machine.Native (Arm64Phys.AB 2)] [1, 2],
+              Arm64Machine.MachineBlock
+                1
+                [ Arm64Machine.Call [(2, LGc)] (Arm64Machine.Symbol "mlf_force") [(LGc, Arm64Machine.Reg (Arm64Phys.VInt 1))],
+                  Arm64Machine.Parallel [(Arm64Phys.VInt 3, Arm64Machine.Reg (Arm64Phys.VInt 2))],
+                  Arm64Machine.Native (Arm64Phys.AB 2)
+                ]
+                [2],
+              Arm64Machine.MachineBlock 2 [Arm64Machine.Return [(LGc, Arm64Machine.Reg (Arm64Phys.VInt 3))]] []
+            ]
+    _ <- expectError (ArmVerify.verifyMachine redirArm) -- undominated sanity check
+    Arm64Lower.Assigned rLive (Arm64Lower.Plan rAlloc@(Arm64Alloc.Allocation rHomes _ _) rNorm _ rTrans) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI redirArmValid)
+    assert "B2b Arm64 redirect fixture defers cleanly" (not (IM.null rTrans))
+    case Arm64Alloc.lookupReg 3 rHomes of
+      T.Just (Arm64Alloc.GP dstReg) -> do
+        let badRedir = Arm64Frame.transientFrame 0 (Arm64Alloc.bit dstReg)
+        _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI redirArmValid rLive (Arm64Alloc.orderIntervals rLive) rAlloc rNorm (IM.singleton 1 [badRedir]))
+        pure ()
+      _ -> fail "B2b expected GP home for Arm64 redirect destination"
+
+  -- 10. Large CFG with negative & sparse labels, deep chain, backedge, and wide fan-in/fan-out.
+  do
+    let n = 4000 :: H.Int
+        chainArm =
+          Arm64Machine.MachineFunction
+            "b2b.deepArm"
+            [(0, LI64)]
+            [LI64]
+            ( Arm64Machine.MachineBlock (-100000) [Arm64Machine.Native (Arm64Phys.ACBZ (Arm64Phys.VInt 0) (-99999)), Arm64Machine.Native (Arm64Phys.AB (-1))] [-99999, -1]
+                : Arm64Machine.MachineBlock (-99999) [Arm64Machine.Call [(1, LI64)] (Arm64Machine.Symbol "mlf_force") [(LI64, Arm64Machine.Reg (Arm64Phys.VInt 0))], Arm64Machine.Return [(LI64, Arm64Machine.Reg (Arm64Phys.VInt 1))]] []
+                : [Arm64Machine.MachineBlock (-i) [Arm64Machine.Native (Arm64Phys.AB (-(i + 1)))] [-(i + 1)] | i <- [1 .. n - 1]]
+                ++ [Arm64Machine.MachineBlock (-n) [Arm64Machine.Return [(LI64, Arm64Machine.Reg (Arm64Phys.VInt 0))]] []]
+            )
+        chainX64 =
+          X64Machine.MachineFunction
+            "b2b.deepX64"
+            False
+            [(0, LI64)]
+            [LI64]
+            ( X64Machine.MachineBlock (-100000) [X64Machine.BranchNZ (X64Phys.VInt 0) (-1) (-99999)] [-1, -99999]
+                : X64Machine.MachineBlock (-99999) [X64Machine.Call [(1, LI64)] (X64Machine.Symbol "mlf_force") [(LI64, X64Machine.Reg (X64Phys.VInt 0))], X64Machine.Return [(LI64, X64Machine.Reg (X64Phys.VInt 1))]] []
+                : [X64Machine.MachineBlock (-i) [X64Machine.Native (X64Phys.XJmp (-(i + 1)))] [-(i + 1)] | i <- [1 .. n - 1]]
+                ++ [X64Machine.MachineBlock (-n) [X64Machine.Return [(LI64, X64Machine.Reg (X64Phys.VInt 0))]] []]
+            )
+    aArm@(Arm64Lower.Assigned _ (Arm64Lower.Plan _ _ _ tArm)) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI chainArm)
+    _ <- checked (Arm64Lower.emitAssignedFor Arm64Frame.DarwinArm64ABI chainArm aArm)
+    aX64@(X64Lower.Assigned _ (X64Lower.Plan _ _ _ tX64)) <- checked (X64Lower.assignMachineWith X64Phys.ABISysV64 X64Verify.OptInPublicPair chainX64)
+    _ <- checked (X64Lower.emitAssigned chainX64 aX64)
+    assert "B2b deep negative/sparse CFG defers cleanly on Arm64 & SysV64" (not (IM.null tArm) && not (IM.null tX64))
+
+    -- R2 P1-1: Multi-call cold block + 4,000 forward call-free cold-tail blocks in topological order:
+    -- (a) hot Return exit placed after cold tail -> deferred framing accepted;
+    -- (b) no hot exit (both entry arms hit cold calls before the 4,000-block tail) -> normal entry frame.
+    let coldTailN = 4000 :: H.Int
+        armColdTailBlocks withHot =
+          let entryBlk =
+                if withHot
+                  then Arm64Machine.MachineBlock 0 [Arm64Machine.Native (Arm64Phys.ACBZ (Arm64Phys.VInt 0) 1), Arm64Machine.Native (Arm64Phys.AB (coldTailN + 4))] [1, coldTailN + 4]
+                  else Arm64Machine.MachineBlock 0 [Arm64Machine.Native (Arm64Phys.ACBZ (Arm64Phys.VInt 0) 1), Arm64Machine.Native (Arm64Phys.AB 2)] [1, 2]
+              cold1 =
+                Arm64Machine.MachineBlock
+                  1
+                  [ Arm64Machine.Call [(1, LI64)] (Arm64Machine.Symbol "mlf_force") [(LI64, Arm64Machine.Reg (Arm64Phys.VInt 0))],
+                    Arm64Machine.Call [(2, LI64)] (Arm64Machine.Symbol "mlf_add_int") [(LI64, Arm64Machine.Reg (Arm64Phys.VInt 1)), (LI64, Arm64Machine.Reg (Arm64Phys.VInt 0))],
+                    Arm64Machine.Native (Arm64Phys.AB 3)
+                  ]
+                  [3]
+              cold2 =
+                if withHot
+                  then []
+                  else
+                    [ Arm64Machine.MachineBlock
+                        2
+                        [ Arm64Machine.Call [(2, LI64)] (Arm64Machine.Symbol "mlf_force") [(LI64, Arm64Machine.Reg (Arm64Phys.VInt 0))],
+                          Arm64Machine.Native (Arm64Phys.AB 3)
+                        ]
+                        [3]
+                    ]
+              chain = [Arm64Machine.MachineBlock i [Arm64Machine.Native (Arm64Phys.AB (i + 1))] [i + 1] | i <- [3 .. coldTailN + 2]]
+              coldExit = Arm64Machine.MachineBlock (coldTailN + 3) [Arm64Machine.Return [(LI64, Arm64Machine.Reg (Arm64Phys.VInt 2))]] []
+              hotExit = if withHot then [Arm64Machine.MachineBlock (coldTailN + 4) [Arm64Machine.Return [(LI64, Arm64Machine.Reg (Arm64Phys.VInt 0))]] []] else []
+           in entryBlk : cold1 : cold2 ++ chain ++ (coldExit : hotExit)
+        x64ColdTailBlocks withHot =
+          let entryBlk =
+                if withHot
+                  then X64Machine.MachineBlock 0 [X64Machine.BranchNZ (X64Phys.VInt 0) (coldTailN + 4) 1] [coldTailN + 4, 1]
+                  else X64Machine.MachineBlock 0 [X64Machine.BranchNZ (X64Phys.VInt 0) 2 1] [2, 1]
+              cold1 =
+                X64Machine.MachineBlock
+                  1
+                  [ X64Machine.Call [(1, LI64)] (X64Machine.Symbol "mlf_force") [(LI64, X64Machine.Reg (X64Phys.VInt 0))],
+                    X64Machine.Call [(2, LI64)] (X64Machine.Symbol "mlf_add_int") [(LI64, X64Machine.Reg (X64Phys.VInt 1)), (LI64, X64Machine.Reg (X64Phys.VInt 0))],
+                    X64Machine.Native (X64Phys.XJmp 3)
+                  ]
+                  [3]
+              cold2 =
+                if withHot
+                  then []
+                  else
+                    [ X64Machine.MachineBlock
+                        2
+                        [ X64Machine.Call [(2, LI64)] (X64Machine.Symbol "mlf_force") [(LI64, X64Machine.Reg (X64Phys.VInt 0))],
+                          X64Machine.Native (X64Phys.XJmp 3)
+                        ]
+                        [3]
+                    ]
+              chain = [X64Machine.MachineBlock i [X64Machine.Native (X64Phys.XJmp (i + 1))] [i + 1] | i <- [3 .. coldTailN + 2]]
+              coldExit = X64Machine.MachineBlock (coldTailN + 3) [X64Machine.Return [(LI64, X64Machine.Reg (X64Phys.VInt 2))]] []
+              hotExit = if withHot then [X64Machine.MachineBlock (coldTailN + 4) [X64Machine.Return [(LI64, X64Machine.Reg (X64Phys.VInt 0))]] []] else []
+           in entryBlk : cold1 : cold2 ++ chain ++ (coldExit : hotExit)
+        armCTHot = Arm64Machine.MachineFunction "b2b.ctHotArm" [(0, LI64)] [LI64] (armColdTailBlocks True)
+        armCTNoHot = Arm64Machine.MachineFunction "b2b.ctNoHotArm" [(0, LI64)] [LI64] (armColdTailBlocks False)
+        x64CTHot = X64Machine.MachineFunction "b2b.ctHotX64" False [(0, LI64)] [LI64] (x64ColdTailBlocks True)
+        x64CTNoHot = X64Machine.MachineFunction "b2b.ctNoHotX64" False [(0, LI64)] [LI64] (x64ColdTailBlocks False)
+    ctAH@(Arm64Lower.Assigned _ (Arm64Lower.Plan _ _ _ ctAHT)) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI armCTHot)
+    _ <- checked (Arm64Lower.emitAssignedFor Arm64Frame.DarwinArm64ABI armCTHot ctAH)
+    ctAN@(Arm64Lower.Assigned _ (Arm64Lower.Plan _ ctANF _ ctANT)) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI armCTNoHot)
+    _ <- checked (Arm64Lower.emitAssignedFor Arm64Frame.DarwinArm64ABI armCTNoHot ctAN)
+    ctXH@(X64Lower.Assigned _ (X64Lower.Plan _ _ _ ctXHT)) <- checked (X64Lower.assignMachineWith X64Phys.ABISysV64 X64Verify.OptInPublicPair x64CTHot)
+    _ <- checked (X64Lower.emitAssigned x64CTHot ctXH)
+    ctXN@(X64Lower.Assigned _ (X64Lower.Plan _ ctXNF _ ctXNT)) <- checked (X64Lower.assignMachineWith X64Phys.ABISysV64 X64Verify.OptInPublicPair x64CTNoHot)
+    _ <- checked (X64Lower.emitAssigned x64CTNoHot ctXN)
+    assert "R2 P1-1 multi-call cold tail accepts deferred framing with hot exit and falls back to entry frame without hot exit" $
+      not (IM.null ctAHT)
+        && IM.null ctANT
+        && Arm64Frame.frameSize ctANF > 0
+        && not (IM.null ctXHT)
+        && IM.null ctXNT
+        && X64Frame.frameSize ctXNF > 0
     pure ()

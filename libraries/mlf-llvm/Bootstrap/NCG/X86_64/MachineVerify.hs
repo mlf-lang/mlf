@@ -14,6 +14,7 @@ import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import Bootstrap.NCG.X86_64.Alloc
 import qualified Bootstrap.NCG.X86_64.Fixup as F
+import Bootstrap.NCG.X86_64.Frame
 import qualified Bootstrap.NCG.X86_64.Layout as Layout
 import Bootstrap.NCG.X86_64.Machine
 import Bootstrap.NCG.X86_64.Physical
@@ -335,7 +336,10 @@ cyclic preds label =
             else
               if IS.member n seen
                 then visit seen rest
-                else visit (IS.insert n seen) (L.append (before n) rest)
+                else
+                  let nextSeen = IS.insert n seen
+                      nextTodo = L.foldlStrict (\xs x -> x : xs) rest (before n)
+                   in seq nextSeen (seq nextTodo (visit nextSeen nextTodo))
    in visit IS.empty (before label)
 
 checkBlock :: ReturnPolicy -> Analysis -> [LowType] -> () -> MachineBlock -> Either String ()
@@ -474,6 +478,150 @@ verifyOrdered cc savedAtCall (Ordered _ _ ordered) crossings allocation@(Allocat
             (newSTArray (32 + slots) (0 - 1))
             (\ends -> audit cc ends savedAtCall crossings allocation ordered)
         )
+
+data DeferredCheck = DeferredCheck !Int !IntSet !Int
+
+hasEntryCallFrame :: CallingConv -> Frame -> Bool
+hasEntryCallFrame cc frame@(Frame frameCC _ locals _ _ _ hasFP) =
+  sameCallingConv frameCC cc
+    && hasFP
+    && frameSize frame
+    > 0
+    && remInt (8 + frameSize frame) 16
+    == 0
+    && case cc of
+      ABIWin64 -> locals >= 32
+      ABISysV64 -> True
+
+requiresEntryCallFrame :: Frame -> [MachineBlock] -> Bool
+requiresEntryCallFrame frame =
+  L.any
+    ( \(MachineBlock _ body _) ->
+        L.any
+          ( \inst -> case inst of
+              Call _ _ _ -> True
+              Tail _ args -> L.not (canTail frame args)
+              _ -> False
+          )
+          body
+    )
+
+-- Independently audit per-call-site transient frames against true CFG liveness,
+-- actual saved GP registers inside each emitted Frame, call results (both
+-- single and dual return), tail calls, and full interval/clobber invariants.
+verifyDeferredCalls :: CallingConv -> MachineFunction -> Ranges -> Ordered -> Allocation -> Frame -> IntMap [Frame] -> Either String ()
+verifyDeferredCalls cc fn live sorted alloc normalFrame transientMap =
+  if IM.null transientMap
+    then verifyDeferredCallsWith cc fn IM.empty live sorted alloc normalFrame transientMap
+    else verifyDeferredCallsWith cc fn (callSiteLiveThrough fn) live sorted alloc normalFrame transientMap
+
+verifyDeferredCallsWith :: CallingConv -> MachineFunction -> IntMap [IntSet] -> Ranges -> Ordered -> Allocation -> Frame -> IntMap [Frame] -> Either String ()
+verifyDeferredCallsWith cc (MachineFunction _ _ params _ blocks) siteLives (Ranges _ crossings@(Crossings acrossCall _ _)) sorted alloc@(Allocation homes slots saved) normalFrame transientMap =
+  if IM.null transientMap
+    then
+      if L.not (IM.null siteLives)
+        then Left "unexpected call-site liveness for non-deferred function"
+        else
+          if requiresEntryCallFrame normalFrame blocks && L.not (hasEntryCallFrame cc normalFrame)
+            then Left "non-deferred call requires an entry call frame"
+            else verifyOrdered cc 0 sorted crossings alloc
+    else
+      let normalOk = case normalFrame of
+            Frame frameCC [] 0 0 offsets incoming False ->
+              sameCallingConv frameCC cc && IM.null offsets && incoming == incomingBytes cc params
+            _ -> False
+          checkLive frameMask () v = case lookupReg v homes of
+            Nothing -> Left "missing register assignment"
+            Just (Spill _) -> Left "deferred function cannot have spill slots"
+            Just (FP _) -> Left "transient frame cannot preserve floating-point value across call"
+            Just (GP n) ->
+              if andInt (bit n) frameMask /= 0
+                then Right ()
+                else Left "transient frame omits live GP register"
+          checkResult frameMask () r = case lookupReg r homes of
+            Nothing -> Left "missing call result assignment"
+            Just (Spill _) -> Left "deferred function cannot have spill slots"
+            Just (FP _) -> Right ()
+            Just (GP n) ->
+              if andInt (bit n) frameMask /= 0
+                then Left "transient frame epilogue would clobber call result"
+                else Right ()
+       in if slots /= 0 || saved /= 0
+            then Left "deferred function must have zero spills and zero entry callee saves"
+            else
+              if L.not normalOk
+                then Left "invalid base frame for deferred function"
+                else case blocks of
+                  [] -> Left "machine function has no blocks"
+                  MachineBlock first _ _ : _ ->
+                    let checkBlockSites (DeferredCheck callBlocks unionThrough unionMask) (MachineBlock label body _) =
+                          let walk insts frames lives sawCall uThrough uMask =
+                                seq
+                                  uThrough
+                                  ( seq
+                                      uMask
+                                      ( case insts of
+                                          [] ->
+                                            if L.not (L.null frames)
+                                              then Left ("block " ++ showInt label ++ ": extra transient frame")
+                                              else
+                                                if L.not (L.null lives)
+                                                  then Left ("block " ++ showInt label ++ ": extra call-site liveness")
+                                                  else
+                                                    if sawCall
+                                                      then Right (DeferredCheck (callBlocks + 1) uThrough uMask)
+                                                      else
+                                                        if IM.member label transientMap
+                                                          then Left ("block " ++ showInt label ++ ": unexpected transient frame for call-free block")
+                                                          else
+                                                            if IM.member label siteLives
+                                                              then Left ("block " ++ showInt label ++ ": unexpected call-site liveness for call-free block")
+                                                              else Right (DeferredCheck callBlocks uThrough uMask)
+                                          inst : rest -> case inst of
+                                            FrameIndex _ _ _ -> Left ("block " ++ showInt label ++ ": frame index forbidden in deferred function")
+                                            Tail _ args ->
+                                              if canTail normalFrame args
+                                                then walk rest frames lives sawCall uThrough uMask
+                                                else Left ("block " ++ showInt label ++ ": demoted tail call forbidden in deferred function")
+                                            Call results _ args ->
+                                              if label == first
+                                                then Left "cannot defer call in entry block"
+                                                else case (frames, lives) of
+                                                  (tmp : moreFrames, through : moreLives) ->
+                                                    case transientSavedMask cc args tmp of
+                                                      Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
+                                                      Right frameMask ->
+                                                        case L.foldEither (checkLive frameMask) () (IS.toList through) of
+                                                          Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
+                                                          Right () ->
+                                                            case L.foldEither (\() (r, _) -> checkResult frameMask () r) () results of
+                                                              Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
+                                                              Right () ->
+                                                                walk
+                                                                  rest
+                                                                  moreFrames
+                                                                  moreLives
+                                                                  True
+                                                                  (IS.union uThrough through)
+                                                                  (orInt uMask frameMask)
+                                                  ([], _) -> Left ("block " ++ showInt label ++ ": missing transient frame for call")
+                                                  (_, []) -> Left ("block " ++ showInt label ++ ": missing call-site liveness")
+                                            _ -> walk rest frames lives sawCall uThrough uMask
+                                      )
+                                  )
+                           in walk body (IM.findWithDefault [] label transientMap) (IM.findWithDefault [] label siteLives) False unionThrough unionMask
+                     in case L.foldEither checkBlockSites (DeferredCheck 0 IS.empty 0) blocks of
+                          Left err -> Left err
+                          Right (DeferredCheck callBlocks unionThrough unionMask) ->
+                            if callBlocks /= IM.size transientMap
+                              then Left "transient frame map contains unknown block label"
+                              else
+                                if callBlocks /= IM.size siteLives
+                                  then Left "call-site liveness map contains unknown block label"
+                                  else
+                                    if L.not (IS.isSubsetOf acrossCall unionThrough && IS.isSubsetOf unionThrough acrossCall)
+                                      then Left "call-site liveness disagrees with interval crossings"
+                                      else verifyOrdered cc unionMask sorted crossings alloc
 
 audit :: forall s. CallingConv -> STArray s Int -> Int -> Crossings -> Allocation -> [Entry] -> ST s (Either String ())
 audit cc ends savedAtCall crossings allocation entries = case entries of

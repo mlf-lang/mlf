@@ -15,6 +15,9 @@ extern uint64_t pairWords(uint64_t *, uint64_t, uint64_t);
 extern int64_t branchCall(int64_t, int64_t);
 extern int64_t reverseEdge(int64_t, int64_t);
 extern int64_t callLoop(int64_t, int64_t);
+extern int64_t multiSiteCold(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t cyclicColdLoop(int64_t, int64_t);
+extern int64_t volatileLeafX64(int64_t, int64_t, int64_t, int64_t);
 extern int64_t guarded(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t (*)(int64_t, int64_t));
 extern int64_t exchange(int64_t, int64_t, int64_t);
 typedef struct { int64_t value, overflow; } Pair;
@@ -62,6 +65,19 @@ extern int64_t guardOne(int64_t);
 extern int64_t guardOriginal(int64_t);
 extern int64_t guardShared(int64_t);
 static int calls;
+static int coldCalls;
+int64_t mlf_add_int(int64_t a, int64_t b) {
+    ++coldCalls;
+    return a + b;
+}
+int64_t mlf_sub_int(int64_t a, int64_t b) {
+    ++coldCalls;
+    return a - b;
+}
+int64_t mlf_eq_int(int64_t a, int64_t b) {
+    ++coldCalls;
+    return a + b * 2;
+}
 int64_t hostUnary(int64_t a) {
     ++calls;
     return a + 19;
@@ -304,6 +320,16 @@ int main(void) {
     assert(guarded(2, 3, 7, 11, 19, NULL) == 14 && calls == 1);
     assert(guarded(2, 3, 7, 11, 19, hostCall) == 13 && calls == 2);
     assert(callLoop(3, 4) == 43 && calls == 6);
+    assert(multiSiteCold(5, 10, 20, 1, 2, 3) == 35 && coldCalls == 0);
+    assert(multiSiteCold(0, 10, 20, 1, 2, 3) == 54 && coldCalls == 2);
+    {
+        int64_t acc = 7;
+        for (int64_t n = 20; n > 0; --n) {
+            acc = ((n & 3) == 0) ? (n + acc * 2) : (n + acc);
+        }
+        assert(cyclicColdLoop(20, 7) == acc && coldCalls == 7);
+    }
+    assert(volatileLeafX64(11, 22, 33, 44) == 149);
     assert(reverseEdge(3, 7) == 25 && calls == 7);
     assert(guardOne(17) == 17 && calls == 7);
     assert(guardOne(0) == 19 && calls == 8);
