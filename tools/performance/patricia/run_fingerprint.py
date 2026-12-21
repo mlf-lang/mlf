@@ -8,8 +8,10 @@ not rewrite or execute a historical Python driver.
 from pathlib import Path
 import argparse
 import importlib.util
+import os
 import re
 import shutil
+import signal
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -276,6 +278,7 @@ def main():
     parser.add_argument('--producer', type=Path, required=not listing)
     parser.add_argument('--source', type=Path, default=ROOT)
     parser.add_argument('--output', type=Path, required=not listing)
+    parser.add_argument('--lock-dir', type=Path, default=None)
     args = parser.parse_args()
     exact = select(PREFIX, LABELS)
     planned = [exact] if exact is not None else LABELS
@@ -289,9 +292,26 @@ def main():
     paths = [Path(__file__), helper, ROOT / 'tools/testing/receipt_selection.py',
              args.source.resolve() / 'tools/shared/test_direct.py']
     driver_inputs = {str(path): guard.sha(path) for path in paths}
-    with guard.SerialLock(ROOT / '.mlf-build'):
-        qualify(guard, args.source, args.producer, args.output, planned,
-                driver_inputs=driver_inputs)
+    def _handle_sigterm(signum, _frame):
+        raise SystemExit(128 + int(signum))
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm) if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL else None
+    if args.lock_dir is None:
+        lock_dir = ROOT / '.mlf-build'
+    else:
+        token = os.environ.get('MLF_PATRICIA_SUITE_LOCK_TOKEN', '')
+        owner_file = args.lock_dir.resolve().parent / '.suite-owner'
+        if not token or not owner_file.is_file() or owner_file.read_text(encoding='utf-8').strip() != token:
+            raise ValueError('--lock-dir is reserved for managed patricia/run_suite.py invocations')
+        lock_dir = args.lock_dir.resolve()
+    try:
+        with guard.SerialLock(lock_dir):
+            if args.lock_dir is None and os.path.lexists(lock_dir / '.patricia-suite.tainted'):
+                raise RuntimeError('Patricia workspace is tainted by an unconfirmed prior cleanup: ' + str(lock_dir / '.patricia-suite.tainted'))
+            qualify(guard, args.source, args.producer, args.output, planned,
+                    driver_inputs=driver_inputs)
+    finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
     print('PASS Int64 fingerprint qualification: ' + ', '.join(planned) + '; no speed claim')
 
 

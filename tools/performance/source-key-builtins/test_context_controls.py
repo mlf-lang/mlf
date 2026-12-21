@@ -124,6 +124,71 @@ class ContextObjects(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'linked'):
             self.stage()
 
+    def test_default_ghc_jobs_stays_within_cpu_budget_and_choices(self):
+        self.assertEqual(controls.default_ghc_jobs(1), 1)
+        self.assertEqual(controls.default_ghc_jobs(2), 2)
+        self.assertEqual(controls.default_ghc_jobs(3), 2)
+        self.assertEqual(controls.default_ghc_jobs(4), 4)
+        self.assertEqual(controls.default_ghc_jobs(16), 4)
+        for cpus in (1, 2, 3, 4, 8):
+            self.assertIn(controls.default_ghc_jobs(cpus), controls.GHC_JOBS_CHOICES)
+        with mock.patch.object(controls.os, 'sched_getaffinity', return_value={0, 1}, create=True):
+            self.assertEqual(controls.available_cpu_count(), 2)
+            self.assertEqual(controls.default_ghc_jobs(), 2)
+        with mock.patch.object(controls.os, 'sched_getaffinity', return_value={0}, create=True):
+            self.assertEqual(controls.available_cpu_count(), 1)
+            self.assertEqual(controls.default_ghc_jobs(), 1)
+
+    def test_run_passes_ghc_jobs_in_argv_without_mutating_compilation_flags(self):
+        # Execute context_controls.run() directly with mocked Runner and verify
+        # -jN is passed in GHC argv while record['compilation']['flags'] stays
+        # identical across worker counts so downstream reuse hashes match.
+        receipts = {}
+        observed_argvs = {}
+        fake_auth = {'ghc': {'path': '/fake/ghc'}}
+        for jobs in (1, 4):
+            out = self.root / f'run-j{jobs}'
+            producer = self.root / 'producer'
+            producer.mkdir(exist_ok=True)
+            argvs = []
+
+            class FakeRunner:
+                def __init__(self, _out, _limits):
+                    pass
+
+                def run(self, argv, _cwd, log_dir):
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    argvs.append(list(map(str, argv)))
+                    if '--make' in argv:
+                        odir = Path(argv[argv.index('-odir') + 1])
+                        odir.mkdir(parents=True, exist_ok=True)
+                        (odir / 'Mod.hi').write_text('hi')
+                        (odir / 'Mod.o').write_text('o')
+                        (log_dir / 'stdout').write_bytes(b'')
+                        (log_dir / 'stderr').write_bytes(b'')
+                    else:
+                        (log_dir / 'stdout').write_bytes(b'PASS datatype context reuse: ok\n')
+                        (log_dir / 'stderr').write_bytes(b'')
+
+            fake_direct = mock.Mock()
+            fake_direct.authenticate_build.return_value = fake_auth
+            script = controls.HERE.parent / 'datatype-context' / 'run_controls.py'
+            with mock.patch.object(controls.sys, 'argv', [
+                str(script), '--producer', str(producer), '--output', str(out), '--ghc-jobs', str(jobs),
+            ]), mock.patch.object(controls.guard, 'module', return_value=fake_direct), \
+                mock.patch.object(controls.guard, 'Runner', FakeRunner), \
+                mock.patch.object(controls.guard, 'SerialLock', mock.MagicMock()):
+                controls.run(str(script), 'datatype-context', 'datatype context reuse', 'doc')
+            receipts[jobs] = controls.guard.load(out / 'receipt.json')
+            observed_argvs[jobs] = [a for a in argvs if '--make' in a]
+
+        self.assertTrue(receipts[1]['complete'] and receipts[4]['complete'])
+        self.assertEqual(receipts[1]['compilation'], receipts[4]['compilation'])
+        for flag in receipts[4]['compilation']['flags']:
+            self.assertFalse(flag.startswith('-j'), f'unexpected -j in compilation.flags: {flag}')
+        self.assertTrue(all('-j1' in a for a in observed_argvs[1]))
+        self.assertTrue(all('-j4' in a for a in observed_argvs[4]))
+
 
 if __name__ == '__main__':
     unittest.main()

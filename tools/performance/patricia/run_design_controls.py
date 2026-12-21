@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Independent controls for slot supplies, rank views and integer state stores."""
 from pathlib import Path
-import argparse, json, sys, types, traceback
+import argparse, json, os, signal, sys, types, traceback
 
 ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
@@ -29,6 +29,7 @@ def main():
     listing = '--framework-list' in sys.argv[1:]
     p.add_argument('--framework-list', action='store_true')
     p.add_argument('--ghc-jobs', type=int, choices=(1, 2, 4), default=1)
+    p.add_argument('--lock-dir', type=Path, default=None)
     p.add_argument('--reference-producer', type=Path, required=not listing)
     p.add_argument('--reference-source', type=Path, required=not listing)
     p.add_argument('--output', type=Path, required=not listing)
@@ -80,11 +81,23 @@ def qualify(a, out, record, save):
         builtin_source_identity=identity,
         narrow_scope='selects the lossless fallback on this host; not a 32-bit ABI emulation')
     save()
+    def _handle_sigterm(signum, _frame):
+        raise SystemExit(128 + int(signum))
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm) if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL else None
     try:
         stage('qualification-lock')
-        build_dir = ROOT / '.mlf-build'
-        build_dir.mkdir(exist_ok=True)
+        if a.lock_dir is None:
+            build_dir = ROOT / '.mlf-build'
+        else:
+            token = os.environ.get('MLF_PATRICIA_SUITE_LOCK_TOKEN', '')
+            owner_file = a.lock_dir.resolve().parent / '.suite-owner'
+            if not token or not owner_file.is_file() or owner_file.read_text(encoding='utf-8').strip() != token:
+                raise ValueError('--lock-dir is reserved for managed patricia/run_suite.py invocations')
+            build_dir = a.lock_dir.resolve()
+        build_dir.mkdir(parents=True, exist_ok=True)
         with H.SerialLock(build_dir):
+            if a.lock_dir is None and os.path.lexists(build_dir / '.patricia-suite.tainted'):
+                raise RuntimeError('Patricia workspace is tainted by an unconfirmed prior cleanup: ' + str(build_dir / '.patricia-suite.tainted'))
             stage('authenticate-producer')
             auth = authenticate()
             for rel in ['host/ghc/cbits/host.c','runtime/mlf_process_supervisor.c']:
@@ -119,5 +132,8 @@ def qualify(a, out, record, save):
             record['complete']=True;record['stage']='complete';save()
     except BaseException as error:
         record['error']=repr(error);save();raise
+    finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 if __name__=='__main__':main()

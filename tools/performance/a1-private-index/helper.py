@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import resource
+import select
 import signal
 import subprocess
 import sys
@@ -275,6 +276,58 @@ class SerialLock:
         self.stream.close()
 
 
+def _wait_exit_without_reap(pid):
+    if hasattr(os, 'waitid'):
+        try:
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        except ChildProcessError:
+            return
+        return
+    kq = select.kqueue()
+    try:
+        ev = select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                           flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
+        try:
+            kq.control([ev], 0, 0)
+        except ProcessLookupError:
+            return
+        while True:
+            if kq.control(None, 1):
+                return
+    finally:
+        kq.close()
+
+
+def _wait_exit_bounded(pid, timeout):
+    deadline = time.monotonic() + timeout
+    if hasattr(os, 'waitid'):
+        while True:
+            try:
+                if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                    return True
+            except ChildProcessError:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+    kq = select.kqueue()
+    try:
+        ev = select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                           flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
+        try:
+            kq.control([ev], 0, 0)
+        except ProcessLookupError:
+            return True
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if kq.control(None, 1, min(remaining, 0.05)):
+                return True
+    finally:
+        kq.close()
+
+
 class Runner:
     """Serial child launch with platform resource guards and exact-child wait4 usage.
 
@@ -309,27 +362,33 @@ class Runner:
                 'process_group_rss': 'ps RSS sampled every 100 ms; short peaks may be missed',
                 'host_available': 'vm_stat free + inactive + speculative estimate; not Linux MemAvailable'}
         save(receipt, record)
-        done, waited, errors = threading.Event(), [], []
+        done, exited_at, waited, errors = threading.Event(), [], [], []
         def limits():
             maximum = limit['address_space_per_process_bytes']
             if sys.platform != 'darwin':
                 resource.setrlimit(resource.RLIMIT_AS, (maximum, maximum))
         with (output / 'stdout').open('wb') as stdout, (output / 'stderr').open('wb') as stderr:
             begin = time.perf_counter_ns()
-            process = subprocess.Popen(argv, cwd=cwd, env=child_env, stdin=subprocess.DEVNULL,
-                                       stdout=stdout, stderr=stderr, start_new_session=True, preexec_fn=limits)
-            def wait():
-                try:
-                    pid, status, usage = os.wait4(process.pid, 0)
-                    waited.append((status, usage, time.perf_counter_ns()))
-                except BaseException as error:
-                    errors.append(error)
-                finally:
-                    done.set()
-            thread = threading.Thread(target=wait, daemon=True)
-            thread.start()
             reason, peak, next_disk = None, 0, time.monotonic()
+            process = None
+            thread = None
+            thread_started = False
             try:
+                process = subprocess.Popen(argv, cwd=cwd, env=child_env, stdin=subprocess.DEVNULL,
+                                           stdout=stdout, stderr=stderr, start_new_session=True, preexec_fn=limits)
+                # Background thread observes exit WITHOUT reaping (WNOWAIT/kqueue) so the
+                # leader zombie keeps pinning PID/PGID until all cleanup finishes before wait4.
+                def wait():
+                    try:
+                        _wait_exit_without_reap(process.pid)
+                        exited_at.append(time.perf_counter_ns())
+                    except BaseException as error:
+                        errors.append(error)
+                    finally:
+                        done.set()
+                thread = threading.Thread(target=wait, daemon=True)
+                thread.start()
+                thread_started = True
                 while not done.wait(0.1):
                     rows = process_group(process.pid)
                     peak = max(peak, sum(row['rss'] for row in rows))
@@ -350,61 +409,87 @@ class Runner:
             except BaseException as error:
                 errors.append(error)
             finally:
-                # Keep the guard and the known session even if signaling or the
-                # final process inventory fails. wait4 remains the sole reaper.
-                record.update(pid=process.pid, process_group=process.pid, reason=reason,
-                              sampled_process_tree_peak_rss_bytes=peak)
-                def stop_worker_group():
+                if process is None:
+                    record['child_reaped'] = False
+                    if errors:
+                        record['supervision_errors'] = [repr(error) for error in errors]
+                    record['complete'] = False
+                    save(receipt, record)
+                else:
+                    # Single-owner lifecycle: all kill_group / live_group_members calls
+                    # happen strictly BEFORE the sole os.wait4 reap point below.
+                    record.update(pid=process.pid, process_group=process.pid, reason=reason,
+                                  sampled_process_tree_peak_rss_bytes=peak)
+                    def stop_worker_group():
+                        try:
+                            kill_group(process.pid)
+                        except Exception as error:
+                            errors.append(error)
+                    if not thread_started:
+                        try:
+                            save(receipt, record)
+                        except OSError as error:
+                            errors.append(error)
+                        finally:
+                            stop_worker_group()
+                        reaped_ready = _wait_exit_bounded(process.pid, 5.0)
+                        if not reaped_ready:
+                            errors.append(RuntimeError('worker did not exit within five seconds of cleanup'))
+                    else:
+                        if reason or errors:
+                            # Preserve the observed guard before attempting termination.
+                            try:
+                                save(receipt, record)
+                            except OSError as error:
+                                errors.append(error)
+                            finally:
+                                stop_worker_group()
+                        # A genuine permission failure must not wedge the recorder on
+                        # join(). The daemon observer can finish if the child exits later.
+                        reaped_ready = done.wait(5)
+                        if not reaped_ready:
+                            errors.append(RuntimeError('worker did not exit within five seconds of cleanup'))
                     try:
-                        kill_group(process.pid)
+                        survivors = live_group_members(process.pid, process_group, settle_exit=True)
+                        record['terminal_live_descendants'] = survivors
+                        if survivors:
+                            record['reason'] = reason or 'live descendants after leader completion'
+                            stop_worker_group()
+                            deadline = time.monotonic() + 5
+                            while survivors and time.monotonic() < deadline:
+                                survivors = live_group_members(process.pid, process_group)
+                                if survivors:
+                                    time.sleep(0.05)
+                            record['remaining_live_after_cleanup'] = survivors
+                            if survivors:
+                                errors.append(RuntimeError('live group members remain after cleanup'))
                     except Exception as error:
                         errors.append(error)
-                if reason or errors:
-                    # Preserve the observed guard before attempting termination.
-                    try:
-                        save(receipt, record)
-                    except OSError as error:
-                        errors.append(error)
-                    finally:
+                        # A failed inventory cannot establish that every child exited.
                         stop_worker_group()
-                # A genuine permission failure must not wedge the recorder on
-                # join(). The daemon waiter can still reap a child that exits later.
-                reaped = done.wait(5)
-                if not reaped:
-                    errors.append(RuntimeError('worker did not exit within five seconds of cleanup'))
-                try:
-                    survivors = live_group_members(process.pid, process_group, settle_exit=True)
-                    record['terminal_live_descendants'] = survivors
-                    if survivors:
-                        record['reason'] = reason or 'live descendants after leader completion'
-                        stop_worker_group()
-                        deadline = time.monotonic() + 5
-                        while survivors and time.monotonic() < deadline:
-                            survivors = live_group_members(process.pid, process_group)
-                            if survivors:
-                                time.sleep(0.05)
-                        record['remaining_live_after_cleanup'] = survivors
-                        if survivors:
-                            errors.append(RuntimeError('live group members remain after cleanup'))
-                except Exception as error:
-                    errors.append(error)
-                    # A failed inventory cannot establish that every child exited.
-                    stop_worker_group()
-                if reaped or done.wait(0):
-                    thread.join()
-                if waited:
-                    status, usage, end = waited[0]
-                    process.returncode = os.waitstatus_to_exitcode(status)
-                    record.update(exit_code=process.returncode, wall_seconds=(end-begin)/1e9,
-                                  child_user_seconds=usage.ru_utime, child_system_seconds=usage.ru_stime,
-                                  max_individual_child_rss_bytes=usage.ru_maxrss if sys.platform == 'darwin' else usage.ru_maxrss*1024,
-                                  voluntary_context_switches=usage.ru_nvcsw,
-                                  involuntary_context_switches=usage.ru_nivcsw)
-                record['child_reaped'] = bool(waited)
-                if errors:
-                    record['supervision_errors'] = [repr(error) for error in errors]
-                record['complete'] = bool(waited and not errors and not record['reason'] and process.returncode == expected_exit)
-                save(receipt, record)
+                    can_reap = reaped_ready or (thread_started and done.wait(0))
+                    if thread_started and can_reap:
+                        thread.join()
+                    if can_reap:
+                        try:
+                            _, status, usage = os.wait4(process.pid, 0)
+                            end_ns = exited_at[0] if exited_at else time.perf_counter_ns()
+                            waited.append((status, usage, end_ns))
+                        except BaseException as error:
+                            errors.append(error)
+                    if waited:
+                        status, usage, end = waited[0]
+                        process.returncode = os.waitstatus_to_exitcode(status)
+                        record.update(exit_code=process.returncode, wall_seconds=(end-begin)/1e9,
+                                      child_user_seconds=usage.ru_utime, child_system_seconds=usage.ru_stime,
+                                      max_individual_child_rss_bytes=usage.ru_maxrss if sys.platform == 'darwin' else usage.ru_maxrss*1024,
+                                      voluntary_context_switches=usage.ru_nvcsw,
+                                      involuntary_context_switches=usage.ru_nivcsw)
+                    record['child_reaped'] = bool(waited)
+                    if errors:
+                        record['supervision_errors'] = [repr(error) for error in errors]
+                    record['complete'] = bool(waited and not errors and not record['reason'] and process.returncode == expected_exit)
+                    save(receipt, record)
         record['logs'] = {str(output/name): sha(output/name) for name in ['stdout','stderr']}
         save(receipt, record)
         if errors:
