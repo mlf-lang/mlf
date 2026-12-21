@@ -140,22 +140,47 @@ data DomLink = DomLink !Int !Int
 domOrder :: Int -> IntMap LowBlock -> Either String ([Int], IntMap [Int])
 domOrder root blocks = walk IS.empty IM.empty [] [OpenBlock root]
   where
-    walk seen incoming order pending = case pending of
-      [] -> do
-        check (IS.size seen == IM.size blocks) "unreachable block"
-        return (order, incoming)
-      CloseBlock i : rest -> walk seen incoming (i : order) rest
-      OpenBlock i : rest ->
-        if IS.member i seen
-          then walk seen incoming order rest
-          else case IM.lookup i blocks of
-            Nothing -> Left ("unknown block " ++ showInt i)
-            Just (LowBlock _ _ _ term) ->
-              let out = edges term
-                  record preds (LowEdge j _) = IM.insertWith L.append j [i] preds
-                  after = L.foldlStrict record incoming out
-                  tasks = L.foldr (\(LowEdge j _) todo -> OpenBlock j : todo) (CloseBlock i : rest) out
-               in seq after (walk (IS.insert i seen) after order tasks)
+    pushOut base xs =
+      seq
+        base
+        ( L.foldlStrict
+            (\todo (LowEdge j _) -> let t = OpenBlock j : todo in seq t t)
+            base
+            (L.reverse xs)
+        )
+    walk seen incoming order pending =
+      seq
+        seen
+        ( seq
+            incoming
+            ( seq
+                order
+                ( case pending of
+                    [] -> do
+                      check (IS.size seen == IM.size blocks) "unreachable block"
+                      return (order, incoming)
+                    CloseBlock i : rest ->
+                      let nextOrder = i : order
+                       in seq nextOrder (walk seen incoming nextOrder rest)
+                    OpenBlock i : rest ->
+                      if IS.member i seen
+                        then walk seen incoming order rest
+                        else case IM.lookup i blocks of
+                          Nothing -> Left ("unknown block " ++ showInt i)
+                          Just (LowBlock _ _ _ term) ->
+                            let out = edges term
+                                record preds (LowEdge j _) =
+                                  let prev = IM.findWithDefault [] j preds
+                                      xs = i : prev
+                                      next = IM.insert j xs preds
+                                   in seq prev (seq xs (seq next next))
+                                after = L.foldlStrict record incoming out
+                                tasks = pushOut (CloseBlock i : rest) out
+                                nextSeen = IS.insert i seen
+                             in seq after (seq tasks (seq nextSeen (walk nextSeen after order tasks)))
+                )
+            )
+        )
 
 commonDominator :: IntMap DomLink -> Int -> Int -> Int
 commonDominator links a b =
@@ -167,22 +192,39 @@ commonDominator links a b =
       _ -> panic "missing predecessor in dominator tree"
 
 domParents :: Int -> [Int] -> IntMap [Int] -> IntMap DomLink
-domParents entry order incoming = loop (IM.singleton entry (DomLink 0 entry)) False 1 order
+domParents entry order incoming =
+  let rootLink = DomLink 0 entry
+      initLinks = seq rootLink (IM.singleton entry rootLink)
+   in seq initLinks (loop initLinks False 1 order)
   where
-    loop links changed rank rest = case rest of
-      [] -> if changed then loop links False 1 order else links
-      i : more ->
-        let consider best p =
-              if IM.member p links
-                then if best < 0 then p else commonDominator links best p
-                else best
-            parent = L.foldlStrict consider (0 - 1) (IM.findWithDefault [] i incoming)
-            update = let after = IM.insert i (DomLink rank parent) links in seq after (loop after True (rank + 1) more)
-         in if parent < 0
-              then panic "reachable block has no predecessor"
-              else case IM.lookup i links of
-                Just (DomLink _ old) -> if old == parent then loop links changed (rank + 1) more else update
-                Nothing -> update
+    loop links changed rank rest =
+      seq
+        links
+        ( seq
+            rank
+            ( case rest of
+                [] -> if changed then loop links False 1 order else links
+                i : more ->
+                  let consider best p =
+                        if IM.member p links
+                          then if best < 0 then p else commonDominator links best p
+                          else best
+                      parent = L.foldlStrict consider (0 - 1) (IM.findWithDefault [] i incoming)
+                      nextRank = rank + 1
+                      update =
+                        let link = DomLink rank parent
+                            after = IM.insert i link links
+                         in seq link (seq after (seq nextRank (loop after True nextRank more)))
+                   in if parent < 0
+                        then panic "reachable block has no predecessor"
+                        else case IM.lookup i links of
+                          Just (DomLink _ old) ->
+                            if old == parent
+                              then seq nextRank (loop links changed nextRank more)
+                              else update
+                          Nothing -> update
+            )
+        )
 
 dominators :: Int -> IntMap LowBlock -> Either String (IntMap IntSet)
 dominators entry blocks =

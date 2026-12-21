@@ -4,6 +4,10 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #ifdef __APPLE__
 #define MLF_ASM(name) __asm__("_" name)
@@ -27,6 +31,8 @@ extern V *strides(int64_t, int64_t, int64_t, int64_t, size_t, int64_t,
                   int64_t, V *) MLF_ASM("mlf.construct.strides.2");
 extern V *eq_string(V *, V *) MLF_ASM("mlf.eq.string");
 extern V *cmp_string(V *, V *) MLF_ASM("mlf.compare.string");
+extern V *apply1(V *, V *) MLF_ASM("mlf.apply.1");
+extern V *apply2(V *, V *, V *) MLF_ASM("mlf.apply.2");
 extern V *chain(MlfEnv *, V *, int64_t, const void *) MLF_ASM("mlf.closure.chain");
 
 extern V *fixture_text(void), *fixture_pair(void), *fixture_add(void), *fixture_wide(void);
@@ -252,6 +258,82 @@ static void compare_bytes(void) {
     assert(mlf_truth(eq_string(promise,promise)) && text_calls == 1);
     V *rhs = thunk(suspended_text, NULL);
     assert(cmp_string(promise,rhs) == small(0) && text_calls == 2);
+    V *same_cmp = thunk(suspended_text, NULL);
+    assert(cmp_string(same_cmp, same_cmp) == small(0) && text_calls == 3);
+
+    /* Equal-XOR cancel trap across 16B/32B chunks: OR reduction must reject. */
+    static const char trap16_a[16] = {'A',0,0,0,0,0,0,0,'A',0,0,0,0,0,0,0};
+    static const char trap16_b[16] = {'B',0,0,0,0,0,0,0,'B',0,0,0,0,0,0,0};
+    V *ta = mlf_string(trap16_a, 16), *tb = mlf_string(trap16_b, 16);
+    assert(!mlf_truth(eq_string(ta, tb)) && cmp_string(ta, tb) == small(-1) && cmp_string(tb, ta) == small(1));
+    char trap32_a[32], trap32_b[32];
+    memcpy(trap32_a, trap16_a, 16); memcpy(trap32_a + 16, trap16_a, 16);
+    memcpy(trap32_b, trap16_b, 16); memcpy(trap32_b + 16, trap16_b, 16);
+    V *ta32 = mlf_string(trap32_a, 32), *tb32 = mlf_string(trap32_b, 32);
+    assert(!mlf_truth(eq_string(ta32, tb32)) && cmp_string(ta32, tb32) == small(-1));
+
+    /* Lengths spanning 0..65, every differing byte position, embedded NUL,
+     * and unsigned 0x00/0x7f/0x80/0xff across all 8 byte lanes. */
+    static const size_t lens[] = {0,1,2,3,4,5,6,7,8,9,15,16,17,23,24,25,31,32,33,48,63,64,65};
+    for (size_t li = 0; li < sizeof lens / sizeof lens[0]; ++li) {
+        size_t len = lens[li];
+        char buf1[66], buf2[66];
+        for (size_t k = 0; k < len; ++k) buf1[k] = (char)(k & 3 ? ('a' + (k % 23)) : 0);
+        memcpy(buf2, buf1, len);
+        V *s1 = mlf_string(buf1, len), *s2 = mlf_string(buf2, len);
+        assert(mlf_truth(eq_string(s1, s2)) && cmp_string(s1, s2) == small(0));
+        if (len > 0) {
+            V *pref = mlf_string(buf1, len - 1);
+            assert(!mlf_truth(eq_string(pref, s1)) && cmp_string(pref, s1) == small(-1) && cmp_string(s1, pref) == small(1));
+        }
+        for (size_t pos = 0; pos < len; ++pos) {
+            static const unsigned char pairs[][2] = {{0x00, 0x01}, {0x7f, 0x80}, {0x00, 0xff}, {0x80, 0xff}};
+            for (size_t pi = 0; pi < sizeof pairs / sizeof pairs[0]; ++pi) {
+                memcpy(buf2, buf1, len);
+                buf1[pos] = (char)pairs[pi][0];
+                buf2[pos] = (char)pairs[pi][1];
+                V *u1 = mlf_string(buf1, len), *u2 = mlf_string(buf2, len);
+                assert(!mlf_truth(eq_string(u1, u2)));
+                assert(cmp_string(u1, u2) == small(-1) && cmp_string(u2, u1) == small(1));
+            }
+            buf1[pos] = (char)(pos & 3 ? ('a' + (pos % 23)) : 0);
+        }
+    }
+
+#ifndef _WIN32
+    /* Hardware guard-page end test: zero over-read past bytes + len and
+     * zero payload dereference on empty strings across unaligned offsets 0..7. */
+    {
+        long ps = sysconf(_SC_PAGESIZE);
+        assert(ps > 0);
+        size_t psz = (size_t)ps;
+        char *region = (char *)mmap(NULL, 2 * psz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        assert(region != MAP_FAILED);
+        assert(mprotect(region + psz, psz, PROT_NONE) == 0);
+        struct __attribute__((aligned(16))) {
+            uint64_t hdr;
+            uint64_t len;
+            const char *bytes;
+            void *indices;
+        } sa = {8, 0, region + psz, NULL}, sb = {8, 0, region + psz, NULL};
+        V *va = (V *)((char *)&sa + 8), *vb = (V *)((char *)&sb + 8);
+        /* Empty string pointing directly at PROT_NONE page must not fault. */
+        assert(mlf_truth(eq_string(va, vb)) && cmp_string(va, vb) == small(0));
+        static const size_t glens[] = {1,2,3,4,5,6,7,8,9,15,16,17,24,31,32,33};
+        for (size_t gi = 0; gi < sizeof glens / sizeof glens[0]; ++gi) {
+            size_t len = glens[gi];
+            char *pa = region + psz - len;
+            char *pb = region + psz - len - 64 + (gi & 7);
+            for (size_t k = 0; k < len; ++k) { pa[k] = (char)(0x41 + (k % 26)); pb[k] = pa[k]; }
+            sa.len = len; sa.bytes = pa;
+            sb.len = len; sb.bytes = pb;
+            assert(mlf_truth(eq_string(va, vb)) && cmp_string(va, vb) == small(0));
+            pb[len - 1] = (char)(pa[len - 1] + 1);
+            assert(!mlf_truth(eq_string(va, vb)) && cmp_string(va, vb) == small(-1) && cmp_string(vb, va) == small(1));
+        }
+        assert(munmap(region, 2 * psz) == 0);
+    }
+#endif
 }
 
 extern V *st_return(V *) MLF_ASM("mlf.st.return");
@@ -744,10 +826,261 @@ static void invalid(const char *name, int direct) {
         if (direct) fixture_slot(value); else mlf_field(value,2);
     } else if (!strcmp(name, "wrong-type")) {
         if (direct) fixture_tag(small(8)); else mlf_tag(small(8));
+    } else if (!strcmp(name, "construct1-neg")) {
+        if (direct) unary(-1, small(1)); else mlf_constructor1(-1, small(1));
+    } else if (!strcmp(name, "construct1-high")) {
+        if (direct) unary(INT64_C(1) << 47, small(1)); else mlf_constructor1(INT64_C(1) << 47, small(1));
+    } else if (!strcmp(name, "construct2-neg")) {
+        if (direct) pair(-1, small(1), small(2)); else mlf_constructor2(-1, small(1), small(2));
+    } else if (!strcmp(name, "construct2-high")) {
+        if (direct) pair(INT64_C(1) << 47, small(1), small(2)); else mlf_constructor2(INT64_C(1) << 47, small(1), small(2));
+    } else if (!strcmp(name, "apply1-nonfn")) {
+        if (direct) apply1(small(5), small(1)); else mlf_apply1(small(5), small(1));
+    } else if (!strcmp(name, "apply2-nonfn")) {
+        if (direct) apply2(small(5), small(1), small(2)); else mlf_apply2(small(5), small(1), small(2));
+    } else if (!strcmp(name, "apply2-corrupt-env-hi")) {
+        V *s = mlf_string("abc", 3);
+        V *prim = mlf_primitive(50);
+        MlfEnv *empty = mlf_env_new(0);
+        size_t count = 0;
+        memcpy(&count, empty, sizeof count);
+        count ^= (size_t)1u << 32;
+        memcpy(empty, &count, sizeof count);
+        if (direct) apply2(prim, s, s); else mlf_apply2(prim, s, s);
+    } else if (!strcmp(name, "apply2-corrupt-env-lo")) {
+        V *s = mlf_string("abc", 3);
+        V *prim = mlf_primitive(50);
+        MlfEnv *empty = mlf_env_new(0);
+        size_t count = 0;
+        memcpy(&count, empty, sizeof count);
+        /* Set low 32 bits to 2 (>= arity) while preserving valid high tag so C
+         * fails cleanly with "primitive arity mismatch" before reading slots[0]. */
+        count = (count & ~((size_t)UINT32_MAX)) | (size_t)2u;
+        memcpy(empty, &count, sizeof count);
+        if (direct) apply2(prim, s, s); else mlf_apply2(prim, s, s);
+    } else if (!strcmp(name, "eqstr-same-nonstring")) {
+        if (direct) eq_string(small(7), small(7)); else mlf_prim2(12, small(7), small(7));
+    } else if (!strcmp(name, "cmpstr-same-nonstring")) {
+        if (direct) cmp_string(small(7), small(7)); else mlf_prim2(50, small(7), small(7));
+    } else if (!strcmp(name, "eqstr-left-err")) {
+        V *r = thunk(busy_again, NULL);
+        if (direct) eq_string(small(7), r); else mlf_prim2(12, small(7), r);
+    } else if (!strcmp(name, "cmpstr-left-err")) {
+        V *r = thunk(busy_again, NULL);
+        if (direct) cmp_string(small(7), r); else mlf_prim2(50, small(7), r);
     } else {
         V *value = pair(91,small(1),small(2));
         if (direct) fixture_slot(value); else mlf_field(value,2);
     }
+}
+
+static V *deferred_sum2(MlfEnv *env, V *a, V *b) {
+    (void)env;
+    return thunk2(compute, a, b);
+}
+
+static V *gc_then_inner(MlfEnv *env, V *arg) {
+    (void)env;
+    return mlf_add_int((V *)word(env, 1), mlf_field(arg, 0));
+}
+
+static V *gc_first_stage(MlfEnv *env, V *a0) {
+    (void)env;
+    for (int i = 0; i < 4000; ++i) (void)pair(95, small(i), small(-i));
+    mlf_gc_collect();
+    return closure1(gc_then_inner, a0);
+}
+
+static V *multi3_step2(MlfEnv *env, V *a2) {
+    V *a0 = mlf_env_get(env, 0);
+    V *a1 = mlf_env_get(env, 1);
+    return mlf_add_int(mlf_add_int(a0, a1), a2);
+}
+
+static V *multi3_step1(MlfEnv *env, V *a1) {
+    MlfEnv *next = mlf_env_new(2);
+    mlf_env_set(next, 0, mlf_env_get(env, 0));
+    mlf_env_set(next, 1, a1);
+    return closure(multi3_step2, next);
+}
+
+static V *multi3_step0(MlfEnv *env, V *a0) {
+    (void)env;
+    MlfEnv *next = mlf_env_new(1);
+    mlf_env_set(next, 0, a0);
+    return closure(multi3_step1, next);
+}
+
+static V *multi3_enter(MlfEnv *env, V *a0, V *a1, V *a2) {
+    (void)env;
+    return mlf_add_int(mlf_add_int(a0, a1), a2);
+}
+
+static V *defer_fn_inc(MlfEnv *env, V *arg) {
+    assert(!env && !arg);
+    return closure1(increment, small(5));
+}
+
+static V *defer_fn_multi(MlfEnv *env, V *arg) {
+    assert(!env && !arg);
+    return fixture_multi();
+}
+
+static V *return_deferred(MlfEnv *env, V *arg) {
+    (void)env;
+    return thunk2(compute, arg, small(10));
+}
+
+static void apply_fast_tests(void) {
+    /* mlf.apply.1: compact CLOSURE, standard CLOSURE, CLOSURE_MULTI, deferred fn,
+     * deferred callback return, PRIMITIVE, and CONSTRUCTOR. */
+    V *inc5 = closure1(increment, small(5));
+    assert(apply1(inc5, small(7)) == small(12));
+    assert(apply1(closure(fixture_identity, NULL), small(33)) == small(33));
+    assert(apply1(fixture_multi(), small(17)) == small(17));
+    assert(apply1(thunk(defer_fn_inc, NULL), small(9)) == small(14));
+    V *forced_res = apply1(closure(return_deferred, NULL), small(32));
+    assert(forced_res == small(42));
+    assert(apply1(apply1(fixture_add(), small(10)), small(32)) == small(42));
+    V *ctor_res = apply1(apply1(mlf_constructor(99, 2), small(1)), small(2));
+    assert(mlf_tag(ctor_res) == 99 && mlf_field(ctor_res, 0) == small(1) && mlf_field(ctor_res, 1) == small(2));
+
+    /* mlf.apply.2: CLOSURE_MULTI arity 2 (direct + deferred return), arity 3 (under-applied),
+     * curried CLOSURE with GC inside first callback keeping a1 live as LGc root,
+     * PRIMITIVE 50/10/12 + other binary + partial have>0, CONSTRUCTOR, deferred operands. */
+    assert(apply2(fixture_multi(), small(17), small(4)) == small(21));
+    static const MlfMultiDesc deferred_desc = {2, {.enter2 = deferred_sum2}};
+    V *def_multi = mlf_closure_multi(fixture_identity, NULL, &deferred_desc);
+    assert(apply2(def_multi, small(19), small(23)) == small(42));
+    static const MlfMultiDesc desc3 = {3, {.enter3 = multi3_enter}};
+    V *m3 = mlf_closure_multi(multi3_step0, NULL, &desc3);
+    V *m3_partial = apply2(m3, small(10), small(20));
+    assert(apply1(m3_partial, small(12)) == small(42));
+
+    /* GC inside first callback while a1 is a fresh young unary cell. */
+    V *curried_gc = closure(gc_first_stage, NULL);
+    for (int i = 0; i < 6; ++i) {
+        V *young_a1 = unary(88, small(100 + i));
+        assert(apply2(curried_gc, small(23), young_a1) == small(123 + i));
+    }
+
+    /* Hot binary primitives (50=compare.string, 10=eq.int, 12=eq.string) vs C oracle. */
+    V *p_cmp = mlf_primitive(50), *p_eqi = mlf_primitive(10), *p_eqs = mlf_primitive(12);
+    V *sa = mlf_string("alpha", 5), *sb = mlf_string("beta", 4);
+    assert(apply2(p_cmp, sa, sb) == mlf_apply2(p_cmp, sa, sb));
+    assert(apply2(p_cmp, sa, sa) == small(0));
+    assert(apply2(p_eqs, sa, sa) == mlf_apply2(p_eqs, sa, sa));
+    assert(apply2(p_eqs, sa, sb) == mlf_apply2(p_eqs, sa, sb));
+    assert(apply2(p_eqi, small(7), small(7)) == mlf_apply2(p_eqi, small(7), small(7)));
+    assert(apply2(p_eqi, fixture_large(), mlf_box_int64(INT64_MAX)) == mlf_apply2(p_eqi, fixture_large(), mlf_box_int64(INT64_MAX)));
+    assert(apply2(fixture_add(), small(18), small(24)) == small(42));
+
+    /* Partial 3-arg primitive (have == 1, non-empty env) takes slow fallback. */
+    V *st_arr = mlf_execute_st_lazy(st_new(small(2), small(0)));
+    V *partial_write = apply1(mlf_primitive(71), st_arr);
+    V *w_act = apply2(partial_write, small(1), small(99));
+    assert(mlf_tag(mlf_execute_st_lazy(w_act)) == 1);
+    assert(mlf_execute_st_lazy(st_read(st_arr, small(1))) == small(99));
+
+    /* Constructor and deferred function/arguments through apply2. */
+    V *c2 = apply2(mlf_constructor(77, 2), small(8), small(9));
+    assert(mlf_tag(c2) == 77 && mlf_field(c2, 0) == small(8) && mlf_field(c2, 1) == small(9));
+    V *da = thunk2(compute, small(10), small(11));
+    V *db = thunk2(compute, small(20), small(1));
+    assert(apply2(thunk(defer_fn_multi, NULL), da, db) == small(42));
+}
+
+static void construct_fixed_tests(void) {
+    /* Max valid 47-bit identity and zero identity, plus NULL fields. */
+    const int64_t max_id = (INT64_C(1) << 47) - 1;
+    V *u0 = unary(0, small(11));
+    V *um = unary(max_id, NULL);
+    V *p0 = pair(0, NULL, small(22));
+    V *pm = pair(max_id, small(33), NULL);
+    assert(mlf_tag(u0) == 0 && mlf_field(u0, 0) == small(11));
+    assert(mlf_tag(um) == max_id && mlf_field(um, 0) == NULL);
+    assert(mlf_tag(p0) == 0 && mlf_field(p0, 0) == NULL && mlf_field(p0, 1) == small(22));
+    assert(mlf_tag(pm) == max_id && mlf_field(pm, 0) == small(33) && mlf_field(pm, 1) == NULL);
+    /* Binary cell +24 padding word must be zero even under VERIFY poison. */
+    assert(word((char *)p0 - 8, 3) == 0 && word((char *)pm - 8, 3) == 0);
+
+    /* Cross nursery block boundaries, bit-63 word boundary, exact-to-end (16B/32B),
+     * and 1-granule-short (16B left for pair) when nursery is enabled. */
+    int nursery_active = (mlf_nursery_fast.cursor != NULL && mlf_nursery_fast.limit > mlf_nursery_fast.cursor);
+    size_t block_bytes = nursery_active ? (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.block_start) : 0u;
+    int hit_bit63 = 0, hit_bit63_pair = 0, hit_rem16 = 0, hit_full = 0;
+    for (int i = 0; i < 6000; ++i) {
+        V *a = unary(43, small(i));
+        V *b = pair(44, a, small(-i));
+        assert(word((char *)b - 8, 3) == 0);
+        assert(mlf_tag(a) == 43 && mlf_field(a, 0) == small(i));
+        assert(mlf_tag(b) == 44 && mlf_field(b, 0) == a && mlf_field(b, 1) == small(-i));
+    }
+    if (nursery_active) {
+        /* Deterministically walk with 16B unary until granule 63 (mod 64) to exercise
+         * bit-63 word-boundary start_bits update (32B pair on >=2KiB blocks, 16B unary on 1KiB). */
+        for (int step = 0; step < 512 && !hit_bit63; ++step) {
+            if (mlf_nursery_fast.cursor != NULL &&
+                mlf_nursery_fast.limit > mlf_nursery_fast.cursor &&
+                (((size_t)(mlf_nursery_fast.cursor - mlf_nursery_fast.block_start) >> 4) & 63u) == 63u) {
+                size_t rem = (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor);
+                if (rem >= 32u) {
+                    hit_bit63 = 1;
+                    hit_bit63_pair = 1;
+                    V *bp = pair(44, small(63), small(64));
+                    assert(mlf_tag(bp) == 44 && mlf_field(bp, 0) == small(63) && mlf_field(bp, 1) == small(64));
+                    assert(word((char *)bp - 8, 3) == 0);
+                } else if (rem == 16u) {
+                    hit_bit63 = 1;
+                    V *bu = unary(43, small(63));
+                    assert(mlf_tag(bu) == 43 && mlf_field(bu, 0) == small(63));
+                }
+                break;
+            }
+            V *u = unary(45, small(step));
+            assert(mlf_tag(u) == 45);
+        }
+        /* Ensure active block has >= 16B before walking down to exactly 16B remaining. */
+        if (mlf_nursery_fast.cursor == NULL ||
+            (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) < 16u) {
+            V *open_u = unary(45, small(0));
+            assert(mlf_tag(open_u) == 45);
+        }
+        /* Advance with unary (16B) until exactly 16B remain: test 1-granule-short pair. */
+        while (mlf_nursery_fast.cursor != NULL &&
+               (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) > 16u) {
+            V *u = unary(45, small(1));
+            assert(mlf_tag(u) == 45);
+        }
+        if (mlf_nursery_fast.cursor != NULL &&
+            (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) == 16u) {
+            hit_rem16 = 1;
+            V *short_pair = pair(46, small(7), small(8));
+            assert(mlf_tag(short_pair) == 46 && mlf_field(short_pair, 0) == small(7) && mlf_field(short_pair, 1) == small(8));
+            assert(word((char *)short_pair - 8, 3) == 0);
+        }
+        /* Advance to exact-to-end (0B remaining, non-zero cursor == limit). */
+        while (mlf_nursery_fast.cursor != NULL &&
+               (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) >= 16u) {
+            V *u = unary(47, small(2));
+            assert(mlf_tag(u) == 47);
+        }
+        if (mlf_nursery_fast.cursor != NULL && mlf_nursery_fast.cursor == mlf_nursery_fast.limit) {
+            hit_full = 1;
+            V *full_u = unary(48, small(9));
+            V *full_p = pair(49, full_u, small(10));
+            assert(mlf_tag(full_u) == 48 && mlf_field(full_u, 0) == small(9));
+            assert(mlf_tag(full_p) == 49 && mlf_field(full_p, 0) == full_u && mlf_field(full_p, 1) == small(10));
+            assert(word((char *)full_p - 8, 3) == 0);
+        }
+        assert(hit_bit63);
+        assert(hit_rem16);
+        assert(hit_full);
+        if (block_bytes >= 2048u) assert(hit_bit63_pair);
+    }
+    mlf_gc_collect();
+    assert(mlf_tag(u0) == 0 && mlf_field(u0, 0) == small(11));
+    assert(mlf_tag(pm) == max_id && mlf_field(pm, 0) == small(33));
 }
 
 static void constructors(void) {
@@ -840,6 +1173,8 @@ int main(int argc, char **argv) {
     shared_captures();
     batches();
     constructors();
+    construct_fixed_tests();
+    apply_fast_tests();
     puts("native runtime helpers passed");
     return 0;
 }

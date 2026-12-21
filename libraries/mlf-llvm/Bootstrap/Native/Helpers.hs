@@ -33,14 +33,16 @@ helperDefinitions =
         forceEnter,
         forward "mlf.force.spine" "mlf_force",
         forceApplication,
+        applySingle,
+        applyPair,
         writeBarrier,
         checkEnvironment,
         constructorTag,
         constructorField,
         bump32,
         allocateConstructor,
-        forward "mlf.construct.1" "mlf_constructor1",
-        forward "mlf.construct.2" "mlf_constructor2",
+        constructFixed 1,
+        constructFixed 2,
         forward "mlf.construct.wide" "mlf_constructor_new",
         constructRows False False,
         constructRows True False,
@@ -355,6 +357,143 @@ forceApplication =
       block 3 [helperCall 17 "mlf.application.inline" [LReg 2, LReg 1]] (LTail (LSymbol "mlf_force") [(LGc, LReg 17)])
     ]
 
+-- Native fast paths for dynamic arity-1 and arity-2 application (ABI v10).
+-- Inspects tag only after proving (fn & 15) == 8; CLOSURE (5) uses aux to
+-- select inline pseudo-env vs +8, while CLOSURE_MULTI (41) always uses +8.
+-- PRIMITIVE (10) verifies the full empty-env header 0xC54E560100000000 before
+-- tail-dispatching hot binary primitives. Every other case tail-calls C.
+applySingle :: LowFunction
+applySingle =
+  function
+    "mlf.apply.1"
+    [LGc, LGc]
+    [LGc]
+    [ block
+        0
+        [ LUnary 2 LI64 (LBitcast LGc) (LReg 0),
+          LBin 3 LI64 LAnd (LReg 2) (LImm 15),
+          LCmp 4 LI64 LEq (LReg 3) (LImm 8)
+        ]
+        (branch 4 1 6),
+      block
+        1
+        [ LLoad 5 LI8 (LReg 0) (-8),
+          LCmp 6 LI8 LEq (LReg 5) (LImm 5)
+        ]
+        (branch 6 2 3),
+      block
+        2
+        [ LLoad 7 LPtr (LReg 0) 0,
+          LLoad 8 LI16 (LReg 0) (-6),
+          LCmp 9 LI16 LNe (LReg 8) (LImm 0),
+          LLoad 10 LPtr (LReg 0) 8,
+          LUnary 11 LPtr (LBitcast LGc) (LReg 0),
+          LSelect 12 LPtr (LReg 9) (LReg 11) (LReg 10)
+        ]
+        (LJump (LowEdge 4 [LReg 7, LReg 12])),
+      block 3 [LCmp 13 LI8 LEq (LReg 5) (LImm 41)] (branch 13 8 6),
+      block
+        8
+        [ LLoad 14 LPtr (LReg 0) 0,
+          LLoad 15 LPtr (LReg 0) 8
+        ]
+        (LJump (LowEdge 4 [LReg 14, LReg 15])),
+      LowBlock
+        4
+        [(16, LPtr), (17, LPtr)]
+        (LCall [(18, LGc)] (LReg 16) [(LPtr, LReg 17), (LGc, LReg 1)] : readyTest 19 (LReg 18))
+        (branch 21 5 7),
+      block 5 [] (ret 18),
+      block 6 [] (LTail (LSymbol "mlf_apply1") [(LGc, LReg 0), (LGc, LReg 1)]),
+      block 7 [] (LTail (LSymbol "mlf.force.deferred") [(LGc, LReg 18)])
+    ]
+
+applyPair :: LowFunction
+applyPair =
+  function
+    "mlf.apply.2"
+    [LGc, LGc, LGc]
+    [LGc]
+    [ block
+        0
+        [ LUnary 3 LI64 (LBitcast LGc) (LReg 0),
+          LBin 4 LI64 LAnd (LReg 3) (LImm 15),
+          LCmp 5 LI64 LEq (LReg 4) (LImm 8)
+        ]
+        (branch 5 1 12),
+      block
+        1
+        [ LLoad 6 LI8 (LReg 0) (-8),
+          LCmp 7 LI8 LEq (LReg 6) (LImm 41)
+        ]
+        (branch 7 2 5),
+      block
+        2
+        [ LLoad 8 LPtr (LReg 0) 16,
+          LLoad 9 LI64 (LReg 8) 0,
+          LLoad 10 LPtr (LReg 0) 8,
+          LCmp 11 LI64 LEq (LReg 9) (LImm 2)
+        ]
+        (branch 11 3 4),
+      block
+        3
+        ( LLoad 12 LPtr (LReg 8) 8
+            : LCall [(13, LGc)] (LReg 12) [(LPtr, LReg 10), (LGc, LReg 1), (LGc, LReg 2)]
+            : readyTest 14 (LReg 13)
+        )
+        (branch 16 14 13),
+      block 14 [] (ret 13),
+      block 13 [] (LTail (LSymbol "mlf.force.deferred") [(LGc, LReg 13)]),
+      block
+        4
+        [ LLoad 17 LPtr (LReg 0) 0,
+          LCall [(18, LGc)] (LReg 17) [(LPtr, LReg 10), (LGc, LReg 1)]
+        ]
+        (LTail (LSymbol "mlf.apply.1") [(LGc, LReg 18), (LGc, LReg 2)]),
+      block 5 [LCmp 19 LI8 LEq (LReg 6) (LImm 5)] (branch 19 6 7),
+      block
+        6
+        [ LLoad 20 LPtr (LReg 0) 0,
+          LLoad 21 LI16 (LReg 0) (-6),
+          LCmp 22 LI16 LNe (LReg 21) (LImm 0),
+          LLoad 23 LPtr (LReg 0) 8,
+          LUnary 24 LPtr (LBitcast LGc) (LReg 0),
+          LSelect 25 LPtr (LReg 22) (LReg 24) (LReg 23),
+          LCall [(26, LGc)] (LReg 20) [(LPtr, LReg 25), (LGc, LReg 1)]
+        ]
+        (LTail (LSymbol "mlf.apply.1") [(LGc, LReg 26), (LGc, LReg 2)]),
+      block 7 [LCmp 27 LI8 LEq (LReg 6) (LImm 10)] (branch 27 8 12),
+      block
+        8
+        [ LLoad 28 LPtr (LReg 0) 8,
+          LCmp 29 LPtr LEq (LReg 28) (LSymbol "mlf_static_empty_env")
+        ]
+        (branch 29 15 12),
+      -- Verify the full empty-env header word (0xC54E560100000000) via two
+      -- LI32 loads so corrupted high/low halves still fall back to C.
+      block
+        15
+        [ LLoad 30 LI32 (LReg 28) 0,
+          LLoad 31 LI32 (LReg 28) 4,
+          LCmp 32 LI32 LEq (LReg 30) (LImm 0),
+          LCmp 33 LI32 LEq (LReg 31) (LImm 3310245377),
+          LBin 34 LI1 LAnd (LReg 32) (LReg 33)
+        ]
+        (branch 34 9 12),
+      block
+        9
+        [ LLoad 35 LI32 (LReg 0) 0,
+          LCmp 36 LI32 LEq (LReg 35) (LImm 50)
+        ]
+        (branch 36 16 10),
+      block 16 [] (LTail (LSymbol "mlf.compare.string") [(LGc, LReg 1), (LGc, LReg 2)]),
+      block 10 [LCmp 37 LI32 LEq (LReg 35) (LImm 10)] (branch 37 17 11),
+      block 17 [] (LTail (LSymbol "mlf.integer.10") [(LGc, LReg 1), (LGc, LReg 2)]),
+      block 11 [LCmp 38 LI32 LEq (LReg 35) (LImm 12)] (branch 38 18 12),
+      block 18 [] (LTail (LSymbol "mlf.eq.string") [(LGc, LReg 1), (LGc, LReg 2)]),
+      block 12 [] (LTail (LSymbol "mlf_apply2") [(LGc, LReg 0), (LGc, LReg 1), (LGc, LReg 2)])
+    ]
+
 -- Sites beyond the inlining budget share a leaf implementation. Use
 -- the original tail call for a deferred value, partial constructor, wide
 -- field access, null slot or invalid operand. It owns error reporting.
@@ -595,6 +734,65 @@ allocateConstructor =
     [LI64, LI64, LI64]
     [LPtr]
     [block 0 [] (LTail (LSymbol "mlf_constructor_allocate") [(LI64, LReg 0), (LI64, LReg 1)])]
+
+-- Dynamic 1- and 2-field packed constructors bump-allocate directly in the
+-- nursery when identity < 2^47 and cursor is non-null, 16-byte aligned and has
+-- capacity. Binary cells zero +24 (D13) so VERIFY poison bytes never survive;
+-- unary cells never touch +16. All slow/disabled/audit/error paths tail-call C.
+constructFixed :: Int -> LowFunction
+constructFixed width =
+  let binary = width == 2
+      name = if binary then "mlf.construct.2" else "mlf.construct.1"
+      fallback = if binary then "mlf_constructor2" else "mlf_constructor1"
+      bytes = if binary then 32 else 16
+      headerBits = if binary then 524 else 268
+      base = width + 1
+      r i = LReg (base + i)
+      argTypes = LI64 : L.replicate width LGc
+      fallbackArgs =
+        if binary
+          then [(LI64, LReg 0), (LGc, LReg 1), (LGc, LReg 2)]
+          else [(LI64, LReg 0), (LGc, LReg 1)]
+      guardBump =
+        L.append
+          (bumpCheck base bytes)
+          [ LCmp (base + 28) LI64 LULe (r 3) (r 2),
+            LCmp (base + 19) LI64 LNe (r 3) (LImm 0),
+            LBin (base + 20) LI64 LAnd (r 3) (LImm 15),
+            LCmp (base + 21) LI64 LEq (r 20) (LImm 0),
+            LBin (base + 29) LI1 LAnd (r 5) (r 28),
+            LBin (base + 22) LI1 LAnd (r 29) (r 19),
+            LBin (base + 23) LI1 LAnd (r 22) (r 21)
+          ]
+      fieldStores =
+        if binary
+          then
+            [ LStore LGc (LReg 1) (r 1) 8,
+              LStore LGc (LReg 2) (r 1) 16,
+              LStore LI64 (LImm 0) (r 1) 24
+            ]
+          else [LStore LGc (LReg 1) (r 1) 8]
+      initFast =
+        L.concat
+          [ bumpPublish base bytes,
+            [ LBin (base + 24) LI64 LShl (LReg 0) (LImm 16),
+              LBin (base + 25) LI64 LOr (r 24) (LImm headerBits),
+              LStore LI64 (r 25) (r 1) 0
+            ],
+            fieldStores,
+            [ LBin (base + 26) LPtr LAdd (r 1) (LImm 8),
+              LUnary (base + 27) LGc (LBitcast LPtr) (r 26)
+            ]
+          ]
+   in function
+        name
+        argTypes
+        [LGc]
+        [ block 0 [LCmp (base + 18) LI64 LULt (LReg 0) (LImm 140737488355328)] (branch (base + 18) 1 3),
+          block 1 guardBump (branch (base + 23) 2 3),
+          block 2 initFast (ret (base + 27)),
+          block 3 [] (LTail (LSymbol fallback) fallbackArgs)
+        ]
 
 -- Rows contain complete handle words. Strides are differences in those
 -- encoded words, not in unboxed integers. Each iteration prepends to the
@@ -860,96 +1058,202 @@ textCodeAt =
         ]
     )
 
--- Compare UTF-8 bytes. A pointer equality shortcut is valid only after
--- establishing both operands are strings. Deferred arguments take the
--- checked C path, preserving left-to-right forcing and exceptions.
+-- Compare UTF-8 bytes without calling memcmp. Pointer equality splits early
+-- so equal pointers validate only one side, still proving (bits & 15) == 8 in
+-- a separate block before reading the header byte. Unequal pointers prove both
+-- nibbles via LI64 bitwise ops before reading either header. Unaligned chunk
+-- loads are guarded strictly by remaining length on all four little-endian
+-- targets; empty strings never touch payload bytes.
 compareText :: String -> Bool -> LowFunction
 compareText name equality =
   let code = if equality then 12 else 50
-      byLength = if equality then 9 else 8
-      different = if equality then 10 else 6
-      lengths =
-        [ LLoad 12 LI64 (LReg 0) 0,
-          LLoad 13 LI64 (LReg 1) 0
+      commonPrefix =
+        [ block 0 [LCmp 2 LGc LEq (LReg 0) (LReg 1)] (branch 2 1 3),
+          block
+            1
+            [ LUnary 3 LI64 (LBitcast LGc) (LReg 0),
+              LBin 4 LI64 LAnd (LReg 3) (LImm 15),
+              LCmp 5 LI64 LEq (LReg 4) (LImm 8)
+            ]
+            (branch 5 2 20),
+          block
+            2
+            [ LLoad 6 LI8 (LReg 0) (-8),
+              LCmp 7 LI8 LEq (LReg 6) (LImm 8)
+            ]
+            (branch 7 19 20),
+          block
+            3
+            [ LUnary 8 LI64 (LBitcast LGc) (LReg 0),
+              LUnary 9 LI64 (LBitcast LGc) (LReg 1),
+              LBin 10 LI64 LXor (LReg 8) (LImm 8),
+              LBin 11 LI64 LXor (LReg 9) (LImm 8),
+              LBin 12 LI64 LOr (LReg 10) (LReg 11),
+              LBin 13 LI64 LAnd (LReg 12) (LImm 15),
+              LCmp 14 LI64 LEq (LReg 13) (LImm 0)
+            ]
+            (branch 14 4 20),
+          block
+            4
+            [ LLoad 15 LI8 (LReg 0) (-8),
+              LLoad 16 LI8 (LReg 1) (-8),
+              LBin 17 LI8 LXor (LReg 15) (LImm 8),
+              LBin 18 LI8 LXor (LReg 16) (LImm 8),
+              LBin 19 LI8 LOr (LReg 17) (LReg 18),
+              LCmp 20 LI8 LEq (LReg 19) (LImm 0)
+            ]
+            (branch 20 5 20)
         ]
-      compareLengths =
+      commonSuffix =
+        [ block 19 [] (LRet [LImm (if equality then 6 else 1)]),
+          block 20 [] (LTail (LSymbol "mlf_prim2") [(LI64, LImm code), (LGc, LReg 0), (LGc, LReg 1)])
+        ]
+      body =
         if equality
-          then block 3 (L.append lengths [LCmp 14 LI64 LEq (LReg 12) (LReg 13), LCopy 15 LI64 (LReg 12)]) (branch 14 4 10)
-          else block 3 (L.append lengths [LCmp 14 LI64 LULt (LReg 12) (LReg 13), LSelect 15 LI64 (LReg 14) (LReg 12) (LReg 13)]) (LJump (LowEdge 4 []))
-      first =
-        [ LLoad 17 LPtr (LReg 0) 8,
-          LLoad 18 LPtr (LReg 1) 8,
-          LLoad 19 LI8 (LReg 17) 0,
-          LLoad 20 LI8 (LReg 18) 0,
-          LCmp 21 LI8 LEq (LReg 19) (LReg 20)
-        ]
-      rest =
-        [ LBin 25 LI64 LSub (LReg 15) (LImm 1),
-          LBin 26 LPtr LAdd (LReg 17) (LImm 1),
-          LBin 27 LPtr LAdd (LReg 18) (LImm 1),
-          runtimeCall 28 "memcmp" [LReg 26, LReg 27, LReg 25],
-          LCmp 29 LI32 LEq (LReg 28) (LImm 0)
-        ]
-      order =
-        if equality
-          then [block 10 [] (LRet [LImm 2])]
-          else
+          then
             [ block
-                6
-                [ LCmp 22 LI8 LUGt (LReg 19) (LReg 20),
-                  LSelect 23 LGc (LReg 22) (LImm 3) (LImm (0 - 1))
+                5
+                [ LLoad 21 LI64 (LReg 0) 0,
+                  LLoad 22 LI64 (LReg 1) 0,
+                  LCmp 23 LI64 LEq (LReg 21) (LReg 22)
                 ]
-                (ret 23),
+                (branch 23 6 18),
+              block 6 [LCmp 24 LI64 LEq (LReg 21) (LImm 0)] (branch 24 19 7),
+              block
+                7
+                [ LLoad 25 LPtr (LReg 0) 8,
+                  LLoad 26 LPtr (LReg 1) 8
+                ]
+                (LJump (LowEdge 8 [LReg 25, LReg 26, LReg 21])),
+              LowBlock 8 [(27, LPtr), (28, LPtr), (29, LI64)] [LCmp 30 LI64 LUGe (LReg 29) (LImm 16)] (branch 30 9 10),
+              block
+                9
+                [ LLoad 31 LI64 (LReg 27) 0,
+                  LLoad 32 LI64 (LReg 28) 0,
+                  LBin 33 LI64 LXor (LReg 31) (LReg 32),
+                  LLoad 34 LI64 (LReg 27) 8,
+                  LLoad 35 LI64 (LReg 28) 8,
+                  LBin 36 LI64 LXor (LReg 34) (LReg 35),
+                  -- Bitwise OR prevents equal non-zero XOR halves from canceling.
+                  LBin 37 LI64 LOr (LReg 33) (LReg 36),
+                  LCmp 38 LI64 LEq (LReg 37) (LImm 0),
+                  LBin 39 LPtr LAdd (LReg 27) (LImm 16),
+                  LBin 40 LPtr LAdd (LReg 28) (LImm 16),
+                  LBin 41 LI64 LSub (LReg 29) (LImm 16)
+                ]
+                (LBranch (LReg 38) (LowEdge 8 [LReg 39, LReg 40, LReg 41]) (LowEdge 18 [])),
               block
                 10
-                [ LCmp 30 LI32 LSGt (LReg 28) (LImm 0),
-                  LSelect 31 LGc (LReg 30) (LImm 3) (LImm (0 - 1))
+                [LCmp 42 LI64 LUGe (LReg 29) (LImm 8)]
+                (LBranch (LReg 42) (LowEdge 11 []) (LowEdge 12 [LReg 27, LReg 28, LReg 29])),
+              block
+                11
+                [ LLoad 43 LI64 (LReg 27) 0,
+                  LLoad 44 LI64 (LReg 28) 0,
+                  LCmp 45 LI64 LEq (LReg 43) (LReg 44),
+                  LBin 46 LPtr LAdd (LReg 27) (LImm 8),
+                  LBin 47 LPtr LAdd (LReg 28) (LImm 8),
+                  LBin 48 LI64 LSub (LReg 29) (LImm 8)
                 ]
-                (ret 31),
+                (LBranch (LReg 45) (LowEdge 12 [LReg 46, LReg 47, LReg 48]) (LowEdge 18 [])),
+              LowBlock
+                12
+                [(49, LPtr), (50, LPtr), (51, LI64)]
+                [LCmp 52 LI64 LUGe (LReg 51) (LImm 4)]
+                (LBranch (LReg 52) (LowEdge 13 []) (LowEdge 14 [LReg 49, LReg 50, LReg 51])),
+              block
+                13
+                [ LLoad 53 LI32 (LReg 49) 0,
+                  LLoad 54 LI32 (LReg 50) 0,
+                  LCmp 55 LI32 LEq (LReg 53) (LReg 54),
+                  LBin 56 LPtr LAdd (LReg 49) (LImm 4),
+                  LBin 57 LPtr LAdd (LReg 50) (LImm 4),
+                  LBin 58 LI64 LSub (LReg 51) (LImm 4)
+                ]
+                (LBranch (LReg 55) (LowEdge 14 [LReg 56, LReg 57, LReg 58]) (LowEdge 18 [])),
+              LowBlock 14 [(59, LPtr), (60, LPtr), (61, LI64)] [LCmp 62 LI64 LEq (LReg 61) (LImm 0)] (branch 62 19 15),
+              block
+                15
+                [ LLoad 63 LI8 (LReg 59) 0,
+                  LLoad 64 LI8 (LReg 60) 0,
+                  LCmp 65 LI8 LEq (LReg 63) (LReg 64),
+                  LBin 66 LPtr LAdd (LReg 59) (LImm 1),
+                  LBin 67 LPtr LAdd (LReg 60) (LImm 1),
+                  LBin 68 LI64 LSub (LReg 61) (LImm 1)
+                ]
+                (LBranch (LReg 65) (LowEdge 14 [LReg 66, LReg 67, LReg 68]) (LowEdge 18 [])),
+              block 18 [] (LRet [LImm 2])
+            ]
+          else
+            [ block
+                5
+                [ LLoad 21 LI64 (LReg 0) 0,
+                  LLoad 22 LI64 (LReg 1) 0,
+                  LCmp 23 LI64 LULt (LReg 21) (LReg 22),
+                  LSelect 24 LI64 (LReg 23) (LReg 21) (LReg 22),
+                  LCmp 25 LI64 LEq (LReg 24) (LImm 0)
+                ]
+                (branch 25 17 6),
+              block
+                6
+                [ LLoad 26 LPtr (LReg 0) 8,
+                  LLoad 27 LPtr (LReg 1) 8
+                ]
+                (LJump (LowEdge 7 [LReg 26, LReg 27, LReg 24])),
+              LowBlock
+                7
+                [(28, LPtr), (29, LPtr), (30, LI64)]
+                [LCmp 31 LI64 LUGe (LReg 30) (LImm 8)]
+                (LBranch (LReg 31) (LowEdge 8 []) (LowEdge 10 [LReg 28, LReg 29, LReg 30])),
               block
                 8
-                [ LCmp 32 LI64 LEq (LReg 12) (LReg 13),
-                  LSelect 33 LGc (LReg 14) (LImm (0 - 1)) (LImm 3),
-                  LSelect 34 LGc (LReg 32) (LImm 1) (LReg 33)
+                [ LLoad 32 LI64 (LReg 28) 0,
+                  LLoad 33 LI64 (LReg 29) 0,
+                  LBin 34 LI64 LXor (LReg 32) (LReg 33),
+                  LCmp 35 LI64 LEq (LReg 34) (LImm 0),
+                  LBin 36 LPtr LAdd (LReg 28) (LImm 8),
+                  LBin 37 LPtr LAdd (LReg 29) (LImm 8),
+                  LBin 38 LI64 LSub (LReg 30) (LImm 8)
                 ]
-                (ret 34)
-            ]
-   in function
-        name
-        [LGc, LGc]
-        [LGc]
-        ( L.append
-            [ block
-                0
-                [ LUnary 2 LI64 (LBitcast LGc) (LReg 0),
-                  LUnary 3 LI64 (LBitcast LGc) (LReg 1),
-                  LBin 4 LI64 LAnd (LReg 2) (LImm 15),
-                  LBin 5 LI64 LAnd (LReg 3) (LImm 15),
-                  LCmp 6 LI64 LEq (LReg 4) (LImm 8),
-                  LCmp 7 LI64 LEq (LReg 5) (LImm 8),
-                  LBin 8 LI1 LAnd (LReg 6) (LReg 7)
-                ]
-                (branch 8 1 12),
+                (LBranch (LReg 35) (LowEdge 7 [LReg 36, LReg 37, LReg 38]) (LowEdge 9 [])),
               block
-                1
-                [ LLoad 9 LI8 (LReg 0) (-8),
-                  LLoad 10 LI8 (LReg 1) (-8),
-                  LCmp 35 LI8 LEq (LReg 9) (LImm 8),
-                  LCmp 36 LI8 LEq (LReg 10) (LImm 8),
-                  LBin 37 LI1 LAnd (LReg 35) (LReg 36)
+                9
+                [ LUnary 39 LI64 LCtz (LReg 34),
+                  LBin 40 LI64 LAnd (LReg 39) (LImm (0 - 8)),
+                  LBin 41 LI64 LLShr (LReg 32) (LReg 40),
+                  LBin 42 LI64 LLShr (LReg 33) (LReg 40),
+                  LBin 43 LI64 LAnd (LReg 41) (LImm 255),
+                  LBin 44 LI64 LAnd (LReg 42) (LImm 255),
+                  LCmp 45 LI64 LUGt (LReg 43) (LReg 44),
+                  LSelect 46 LGc (LReg 45) (LImm 3) (LImm (0 - 1))
                 ]
-                (branch 37 2 12),
-              block 2 [LCmp 11 LGc LEq (LReg 0) (LReg 1)] (branch 11 9 3),
-              compareLengths,
-              block 4 [LCmp 16 LI64 LEq (LReg 15) (LImm 0)] (branch 16 byLength 5),
-              block 5 first (branch 21 7 different),
-              block 7 [LCmp 24 LI64 LEq (LReg 15) (LImm 1)] (branch 24 byLength 11),
-              block 11 rest (branch 29 byLength 10),
-              block 9 [] (LRet [LImm (if equality then 6 else 1)]),
-              block 12 [] (LTail (LSymbol "mlf_prim2") [(LI64, LImm code), (LGc, LReg 0), (LGc, LReg 1)])
+                (ret 46),
+              LowBlock 10 [(47, LPtr), (48, LPtr), (49, LI64)] [LCmp 50 LI64 LEq (LReg 49) (LImm 0)] (branch 50 17 11),
+              block
+                11
+                [ LLoad 51 LI8 (LReg 47) 0,
+                  LLoad 52 LI8 (LReg 48) 0,
+                  LCmp 53 LI8 LEq (LReg 51) (LReg 52),
+                  LBin 54 LPtr LAdd (LReg 47) (LImm 1),
+                  LBin 55 LPtr LAdd (LReg 48) (LImm 1),
+                  LBin 56 LI64 LSub (LReg 49) (LImm 1)
+                ]
+                (LBranch (LReg 53) (LowEdge 10 [LReg 54, LReg 55, LReg 56]) (LowEdge 12 [])),
+              block
+                12
+                [ LCmp 57 LI8 LUGt (LReg 51) (LReg 52),
+                  LSelect 58 LGc (LReg 57) (LImm 3) (LImm (0 - 1))
+                ]
+                (ret 58),
+              block
+                17
+                [ LCmp 59 LI64 LEq (LReg 21) (LReg 22),
+                  LSelect 60 LGc (LReg 23) (LImm (0 - 1)) (LImm 3),
+                  LSelect 61 LGc (LReg 59) (LImm 1) (LReg 60)
+                ]
+                (ret 61)
             ]
-            order
-        )
+   in function name [LGc, LGc] [LGc] (L.concat [commonPrefix, body, commonSuffix])
 
 captureName :: Bool -> Int -> String
 captureName thunk width =

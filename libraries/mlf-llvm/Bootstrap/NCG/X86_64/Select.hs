@@ -109,7 +109,14 @@ binary :: Int -> Int -> LowType -> LowBin -> LowValue -> LowValue -> [MachineIns
 binary tmp dst ty op x y =
   let w = bitWidth ty
       result = virtual ty dst
-      d = if w < 32 then VE (tmp - 5) else result
+      preservesNarrow = case op of
+        LAnd -> True
+        LOr -> True
+        LXor -> True
+        LLShr -> True
+        _ -> False
+      needsMask = w < 32 && L.not preservesNarrow
+      d = if needsMask then VE (tmp - 5) else result
       at = case op of
         LSDiv -> signedInput
         LSRem -> signedInput
@@ -119,7 +126,7 @@ binary tmp dst ty op x y =
         LSDiv -> signedInput
         LSRem -> signedInput
         _ -> input
-      finish = if w < 32 then truncNarrow w result d else []
+      finish = if needsMask then truncNarrow w result d else []
    in case at tmp ty x of
         Input a ca ->
           L.append

@@ -604,7 +604,10 @@ apply ctx scope fn args = case args of
   _ -> do
     let split = L.splitAt 4 args
     values <- L.mapM (delay ctx scope) (L.fst split)
-    v <- runtime ("mlf_apply" ++ showInt (L.length values)) (fn : values)
+    v <- case values of
+      [a0] -> helper "mlf.apply.1" [fn, a0]
+      [a0, a1] -> helper "mlf.apply.2" [fn, a0, a1]
+      _ -> runtime ("mlf_apply" ++ showInt (L.length values)) (fn : values)
     apply ctx scope v (L.snd split)
 
 scheduleArgs :: Context -> Scope -> [Int] -> [IR.CoreExpr] -> Build Supply [LowValue]

@@ -66,6 +66,8 @@ sites =
         [ "mlf.force.application",
           "mlf.force.enter",
           "mlf.force.deferred",
+          "mlf.apply.1",
+          "mlf.apply.2",
           "mlf_constructor",
           "mlf_constructor1",
           "mlf_constructor2",
@@ -160,10 +162,17 @@ object site args = case site of
     _ -> Nothing
   _ -> Nothing
 
+-- Separate per-category budgets prevent allocation batches from starving
+-- force or scalar/field specialization while capping inline LTryBump growth.
+data Budget = Budget !Int !Int !Int
+
 -- New value ids and labels are above every existing definition, including
--- block parameters. The budget limits CFG and register-pressure growth in
--- large functions. Only original instructions are visited.
-data Stream = Stream (IntMap Bool) Int Int Int [LowBlock]
+-- block parameters. Only original instructions are visited.
+data Stream = Stream (IntMap Bool) !Int !Int !Budget ![LowBlock]
+
+data RewriteDone = RewriteDone !Stream !(IntMap LowValue)
+
+data WalkState = WalkState !Stream !(IntMap (IntMap LowValue))
 
 -- This map is lazy. Functions with no candidate comparison branch
 -- never traverse the uses.
@@ -183,108 +192,171 @@ nextBlockValue high (LowBlock _ params ops _) =
   L.foldlStrict (\n inst -> nextValue n (V.definitions inst)) (nextValue high params) ops
 
 specialize :: LowFunction -> LowFunction
-specialize = specializeWith 24
+specialize = specializeWithBudget (Budget 1024 256 24)
 
 specializeWith :: Int -> LowFunction -> LowFunction
-specializeWith budget (LowFunction name exported params results blocks) =
+specializeWith budget = specializeWithBudget (Budget budget budget budget)
+
+-- Index original blocks only when every label is non-negative and unique so
+-- malformed CFGs bypass RPO and reach Verify intact.
+indexUniqueBlocks :: [LowBlock] -> Maybe (IntMap LowBlock)
+indexUniqueBlocks = go IM.empty
+  where
+    go acc remaining =
+      seq
+        acc
+        ( case remaining of
+            [] -> Just acc
+            blk@(LowBlock i _ _ _) : more ->
+              if i < 0 || IM.member i acc
+                then Nothing
+                else let next = IM.insert i blk acc in seq next (go next more)
+        )
+
+specializeWithBudget :: Budget -> LowFunction -> LowFunction
+specializeWithBudget budget fn@(LowFunction name exported params results blocks) =
   let value = L.foldlStrict nextBlockValue (nextValue 0 params) blocks
       label = L.foldlStrict (\n (LowBlock i _ _ _) -> L.max n (i + 1)) 0 blocks
       start = Stream (singleUses blocks) value label budget []
-   in case L.foldlStrict rewriteBlock start blocks of
+      finishStream doneSt = case doneSt of
         Stream _ _ _ _ done -> LowFunction name exported params results (L.reverse done)
-
-rewriteBlock :: Stream -> LowBlock -> Stream
-rewriteBlock stream (LowBlock label params ops term) =
-  rewrite stream label params [] IM.empty ops term
-
-rewrite :: Stream -> Int -> [(Int, LowType)] -> [LowInst] -> IntMap LowValue -> [LowInst] -> LowTerm -> Stream
-rewrite stream@(Stream uses base next fuel done) label params rev known ops term =
-  let finish exit = Stream uses base next fuel (LowBlock label params (L.reverse rev) exit : done)
-      close extra exit = LowBlock label params (L.append (L.reverse rev) extra) exit
-   in case ops of
-        [] -> case term of
-          LTail (LSymbol name) [(LGc, x)] -> case M.lookup compareString name sites of
-            Just Force -> case forced known x of
-              Just result -> finish (LRet [result])
-              Nothing ->
-                if fuel <= 0
-                  then finish term
+   in case blocks of
+        [] -> fn
+        [only@(LowBlock entryLbl _ _ term)] ->
+          if entryLbl >= 0 && L.all (\(LowEdge j _) -> j == entryLbl) (V.edges term)
+            then case rewriteBlockWith IM.empty start only of
+              RewriteDone nextSt _ -> finishStream nextSt
+            else fn
+        LowBlock entryLbl _ _ _ : _ -> case indexUniqueBlocks blocks of
+          Nothing -> fn
+          Just blockMap -> case V.domOrder entryLbl blockMap of
+            Left _ -> fn
+            Right (rpoOrder, incoming) -> case rpoOrder of
+              first : sorted ->
+                if first /= entryLbl
+                  then fn
                   else
-                    let entry = close (H.readyTest base x) (H.branch (base + 2) next (next + 1))
-                        fast = H.block next [] (LRet [x])
-                        slow = H.block (next + 1) [] (LTail (LSymbol "mlf.force.deferred") [(LGc, x)])
-                     in Stream uses (base + 3) (next + 2) (fuel - 1) (slow : fast : entry : done)
-            _ -> finish term
-          _ -> finish term
-        inst : rest ->
-          let keep facts op = rewrite stream label params (op : rev) facts rest term
-              original = keep known inst
-           in case inst of
-                LCopy dest LGc x -> case forced known x of
-                  Just ready -> keep (IM.insert dest ready known) inst
-                  Nothing -> original
-                LCall [(dest, LPtr)] (LSymbol name) [(LI64, LImm size)] ->
-                  if size > 1 && size <= 4294967295 && eqString name "mlf_env_new"
-                    then case initializeEnv dest size known 0 False (inst : rev) rest of
+                    let idomMap = V.domParents entryLbl sorted incoming
+                        visit (WalkState st exitMap) lbl =
+                          case IM.lookup lbl blockMap of
+                            Nothing -> WalkState st exitMap
+                            Just blk ->
+                              let inKnown =
+                                    if lbl == entryLbl
+                                      then IM.empty
+                                      else case IM.lookup lbl idomMap of
+                                        Just (V.DomLink _ idom) -> IM.findWithDefault IM.empty idom exitMap
+                                        Nothing -> IM.empty
+                               in case rewriteBlockWith inKnown st blk of
+                                    RewriteDone nextSt outKnown ->
+                                      let nextExit = seq outKnown (IM.insert lbl outKnown exitMap)
+                                       in seq nextExit (WalkState nextSt nextExit)
+                     in case L.foldlStrict visit (WalkState start IM.empty) rpoOrder of
+                          WalkState doneSt _ -> finishStream doneSt
+              [] -> fn
+
+rewriteBlockWith :: IntMap LowValue -> Stream -> LowBlock -> RewriteDone
+rewriteBlockWith inKnown stream (LowBlock label params ops term) =
+  rewrite stream label params [] inKnown ops term
+
+rewrite :: Stream -> Int -> [(Int, LowType)] -> [LowInst] -> IntMap LowValue -> [LowInst] -> LowTerm -> RewriteDone
+rewrite stream@(Stream uses base next budget@(Budget forceFuel scalarFuel allocFuel) done) label params rev known ops term =
+  seq
+    known
+    ( let finish exit =
+            let blk = LowBlock label params (L.reverse rev) exit
+                nextDone = blk : done
+             in seq blk (seq nextDone (RewriteDone (Stream uses base next budget nextDone) known))
+          close extra exit = LowBlock label params (L.append (L.reverse rev) extra) exit
+       in case ops of
+            [] -> case term of
+              LTail (LSymbol name) [(LGc, x)] -> case M.lookup compareString name sites of
+                Just Force -> case forced known x of
+                  Just result -> finish (LRet [result])
+                  Nothing ->
+                    if forceFuel <= 0
+                      then finish term
+                      else
+                        let entry = close (H.readyTest base x) (H.branch (base + 2) next (next + 1))
+                            fast = H.block next [] (LRet [x])
+                            slow = H.block (next + 1) [] (LTail (LSymbol "mlf.force.deferred") [(LGc, x)])
+                            nextBudget = Budget (forceFuel - 1) scalarFuel allocFuel
+                         in seq nextBudget (RewriteDone (Stream uses (base + 3) (next + 2) nextBudget (slow : fast : entry : done)) known)
+                _ -> finish term
+              _ -> finish term
+            inst : rest ->
+              let keep facts op =
+                    let nextRev = op : rev
+                     in seq facts (seq nextRev (rewrite stream label params nextRev facts rest term))
+                  original = keep known inst
+               in case inst of
+                    LCopy dest LGc x -> case forced known x of
+                      Just ready -> keep (IM.insert dest ready known) inst
                       Nothing -> original
-                      Just (Initialized output remaining) ->
-                        rewrite stream label params output known remaining term
-                    else original
-                LCall [(dest, LI64)] (LSymbol name) [(LGc, value)] ->
-                  if eqString name "mlf_tag"
-                    then case value of
-                      LImm bits ->
-                        if andInt bits 7 == 4
-                          then keep known (LCopy dest LI64 (LImm (unsignedShiftRInt bits 3)))
-                          else original
-                      _ -> if fuel >= 3 then readTag stream close known dest value rest term else keep known (H.helperCall dest "mlf.tag" [value])
-                    else original
-                LCall [(dest, LGc)] target@(LSymbol name) args -> case callSite name of
-                  Nothing -> original
-                  Just (IntegerEntry p) -> case args of
-                    [(LGc, x), (LGc, y)] -> case Scalar.integerOp p of
-                      Just op -> integerCall stream close keep known dest target args p op x y rest term
+                    LCall [(dest, LPtr)] (LSymbol name) [(LI64, LImm size)] ->
+                      if size > 1 && size <= 4294967295 && eqString name "mlf_env_new"
+                        then case initializeEnv dest size known 0 False (inst : rev) rest of
+                          Nothing -> original
+                          Just (Initialized output remaining) ->
+                            rewrite stream label params output known remaining term
+                        else original
+                    LCall [(dest, LI64)] (LSymbol name) [(LGc, value)] ->
+                      if eqString name "mlf_tag"
+                        then case value of
+                          LImm bits ->
+                            if andInt bits 7 == 4
+                              then keep known (LCopy dest LI64 (LImm (unsignedShiftRInt bits 3)))
+                              else original
+                          _ -> if scalarFuel >= 3 then readTag stream close known dest value rest term else keep known (H.helperCall dest "mlf.tag" [value])
+                        else original
+                    LCall [(dest, LGc)] target@(LSymbol name) args -> case callSite name of
                       Nothing -> original
+                      Just (IntegerEntry p) -> case args of
+                        [(LGc, x), (LGc, y)] -> case Scalar.integerOp p of
+                          Just op -> integerCall stream close keep known dest target args p op x y rest term
+                          Nothing -> original
+                        _ -> original
+                      Just PrimitivePair -> case args of
+                        [(LI64, LImm code), (LGc, x), (LGc, y)] -> case IM.lookup code integerOps of
+                          Just (p, op) -> integerCall stream close keep known dest target args p op x y rest term
+                          Nothing -> original
+                        _ -> original
+                      Just Field -> case args of
+                        [(LGc, obj), (LI64, ix)] ->
+                          let shared = keep known (H.helperCall dest "mlf.field" [obj, ix])
+                           in case (obj, ix) of
+                                (LReg r, LImm index) ->
+                                  if scalarFuel >= 3 && fieldIndex index
+                                    then readFields stream close known r (dest, index) rest term
+                                    else shared
+                                _ -> shared
+                        _ -> original
+                      Just Force -> case args of
+                        [(LGc, x)] ->
+                          let facts = remember dest x known
+                           in case forced known x of
+                                Just result -> keep facts (LCopy dest LGc result)
+                                Nothing ->
+                                  if forceFuel <= 0
+                                    then keep facts (H.helperCall dest "mlf.force" [x])
+                                    else
+                                      let join = next + 1
+                                          entry = close (H.readyTest base x) (LBranch (LReg (base + 2)) (LowEdge join [x]) (LowEdge next []))
+                                          fallback = H.helperCall (base + 3) "mlf.force.deferred" [x]
+                                          slow = H.block next [fallback] (LJump (LowEdge join [LReg (base + 3)]))
+                                          nextBudget = Budget (forceFuel - 1) scalarFuel allocFuel
+                                          more = Stream uses (base + 4) (next + 2) nextBudget (slow : entry : done)
+                                       in seq nextBudget (rewrite more join [(dest, LGc)] [] facts rest term)
+                        _ -> original
+                      Just site ->
+                        let facts = if readyResult site then IM.insert dest (LReg dest) known else known
+                         in if allocFuel < 4
+                              then keep facts inst
+                              else case object site args of
+                                Nothing -> keep facts inst
+                                Just obj -> allocate stream close known (Request dest target args obj) rest term
                     _ -> original
-                  Just PrimitivePair -> case args of
-                    [(LI64, LImm code), (LGc, x), (LGc, y)] -> case IM.lookup code integerOps of
-                      Just (p, op) -> integerCall stream close keep known dest target args p op x y rest term
-                      Nothing -> original
-                    _ -> original
-                  Just Field -> case args of
-                    [(LGc, obj), (LI64, ix)] ->
-                      let shared = keep known (H.helperCall dest "mlf.field" [obj, ix])
-                       in case (obj, ix) of
-                            (LReg r, LImm index) ->
-                              if fuel >= 3 && fieldIndex index
-                                then readFields stream close known r (dest, index) rest term
-                                else shared
-                            _ -> shared
-                    _ -> original
-                  Just Force -> case args of
-                    [(LGc, x)] ->
-                      let facts = remember dest x known
-                       in case forced known x of
-                            Just result -> keep facts (LCopy dest LGc result)
-                            Nothing ->
-                              if fuel <= 0
-                                then keep facts (H.helperCall dest "mlf.force" [x])
-                                else
-                                  let join = next + 1
-                                      entry = close (H.readyTest base x) (LBranch (LReg (base + 2)) (LowEdge join [x]) (LowEdge next []))
-                                      fallback = H.helperCall (base + 3) "mlf.force.deferred" [x]
-                                      slow = H.block next [fallback] (LJump (LowEdge join [LReg (base + 3)]))
-                                      more = Stream uses (base + 4) (next + 2) (fuel - 1) (slow : entry : done)
-                                   in rewrite more join [(dest, LGc)] [] facts rest term
-                    _ -> original
-                  Just site ->
-                    let facts = if readyResult site then IM.insert dest (LReg dest) known else known
-                     in if fuel < 4
-                          then keep facts inst
-                          else case object site args of
-                            Nothing -> keep facts inst
-                            Just obj -> allocate stream close known (Request dest target args obj) rest term
-                _ -> original
+    )
 
 -- Only consecutive allocating calls can share the cursor check. All
 -- intervening instructions, including stores and ordinary calls, stop the
@@ -353,9 +425,9 @@ callMember env (Member reg _ (Request _ target args _)) =
 -- At most six adjacent objects of at most 80 bytes each. Test that every
 -- start bit fits one bitmap word before performing any store. A miss uses
 -- the ordinary sequence of calls, so a partial batch is never visible.
-allocate :: Stream -> ([LowInst] -> LowTerm -> LowBlock) -> IntMap LowValue -> Request -> [LowInst] -> LowTerm -> Stream
-allocate (Stream uses base next fuel done) close known req rest term =
-  case collect (L.min 6 (fuel - 3)) (base + 1) 0 req rest of
+allocate :: Stream -> ([LowInst] -> LowTerm -> LowBlock) -> IntMap LowValue -> Request -> [LowInst] -> LowTerm -> RewriteDone
+allocate (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) close known req rest term =
+  case collect (L.min 6 (allocFuel - 3)) (base + 1) 0 req rest of
     (members, remaining) ->
       let count = L.length members
           join = next + 2
@@ -371,21 +443,22 @@ allocate (Stream uses base next fuel done) close known req rest term =
           stores = L.concatMap (writeMember raw fastEnv) members
           calls = L.map (callMember slowEnv) members
           facts = L.foldlStrict memberReady known members
-          more entry fast slow = Stream uses (base + 1 + 3 * count) (next + 3) (fuel - 3 - count) (slow : fast : entry : done)
+          nextBudget = Budget forceFuel scalarFuel (allocFuel - 3 - count)
+          more entry fast slow = Stream uses (base + 1 + 3 * count) (next + 3) nextBudget (slow : fast : entry : done)
        in case L.last members of
             Member _ lastStart (Request _ _ _ lastObject) ->
               let bytes = lastStart + objectBytes lastObject
                   entry = close [] (LTryBump bytes mask next (next + 1))
                   fast = LowBlock next [(base, LPtr)] stores (LJump (LowEdge join fastResults))
                   slow = H.block (next + 1) calls (LJump (LowEdge join slowResults))
-               in rewrite (more entry fast slow) join params [] facts remaining term
+               in seq nextBudget (rewrite (more entry fast slow) join params [] facts remaining term)
 
 -- Constructor identities occupy bits 3..63 of a nullary immediate and
 -- bits 16..62 of a packed or wide heap header. A partial constructor,
 -- deferred cell or non-constructor must still go through the checked C
 -- operation. Never inspect a header until verifying the WHNF displacement.
-readTag :: Stream -> ([LowInst] -> LowTerm -> LowBlock) -> IntMap LowValue -> Int -> LowValue -> [LowInst] -> LowTerm -> Stream
-readTag (Stream uses base next fuel done) close known dest value rest term =
+readTag :: Stream -> ([LowInst] -> LowTerm -> LowBlock) -> IntMap LowValue -> Int -> LowValue -> [LowInst] -> LowTerm -> RewriteDone
+readTag (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) close known dest value rest term =
   let r i = LReg (base + i)
       join = next + 4
       result i = LowEdge join [r i]
@@ -426,8 +499,9 @@ readTag (Stream uses base next fuel done) close known dest value rest term =
           [ R.runtimeCall (base + 10) "mlf_tag" [value]
           ]
           (LJump (result 10))
-      more = Stream uses (base + 11) (next + 5) (fuel - 3) (slow : inspect : heap : immediate : entry : done)
-   in rewrite more join [(dest, LI64)] [] known rest term
+      nextBudget = Budget forceFuel (scalarFuel - 3) allocFuel
+      more = Stream uses (base + 11) (next + 5) nextBudget (slow : inspect : heap : immediate : entry : done)
+   in seq nextBudget (rewrite more join [(dest, LI64)] [] known rest term)
 
 -- Cap offsets at the naturally scaled addressing range. Larger or dynamic
 -- indices continue to use the original checked field operation.
@@ -448,8 +522,8 @@ collectFields source room rev ops =
               else stop
           _ -> stop
 
-readFields :: Stream -> ([LowInst] -> LowTerm -> LowBlock) -> IntMap LowValue -> Int -> (Int, Int) -> [LowInst] -> LowTerm -> Stream
-readFields (Stream uses base next fuel done) close known source first rest term =
+readFields :: Stream -> ([LowInst] -> LowTerm -> LowBlock) -> IntMap LowValue -> Int -> (Int, Int) -> [LowInst] -> LowTerm -> RewriteDone
+readFields (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) close known source first rest term =
   case collectFields source 7 [first] rest of
     (fields, remaining) ->
       let value = LReg source
@@ -502,9 +576,10 @@ readFields (Stream uses base next fuel done) close known source first rest term 
               (next + 2)
               (L.map call reads)
               (LJump (LowEdge join (L.map (\i -> LReg (result i + 3)) ids)))
-          more = Stream uses (result count) (next + 4) (fuel - 3) (slow : fast : check : entry : done)
+          nextBudget = Budget forceFuel (scalarFuel - 3) allocFuel
+          more = Stream uses (result count) (next + 4) nextBudget (slow : fast : check : entry : done)
           params = L.map (\(dest, _) -> (dest, LGc)) fields
-       in rewrite more join params [] known remaining term
+       in seq nextBudget (rewrite more join params [] known remaining term)
 
 -- mlf_env_new registers every old allocation as FRESH_OLD_ENV, whose
 -- entire slot range the next minor GC scans. Until the first intervening
@@ -579,9 +654,10 @@ integerBits dest v = case v of
 -- A boxed comparison immediately consumed by an if can branch on the
 -- integer flags instead. Keep the original checked call and its boolean
 -- test on the fallback path. Neither temporary can be live on an edge
--- or in another block, including a loop back to this one.
-comparisonBranch :: Stream -> LowBlock -> Int -> LowValue -> [(LowType, LowValue)] -> Scalar.ScalarOp -> LowValue -> LowValue -> [LowInst] -> LowTerm -> Maybe Stream
-comparisonBranch (Stream uses base next fuel done) entry dest target args op x y rest term =
+-- or in another block, including a loop back to this one. Exports ONLY
+-- pre-fusion `known` (never leaking slow-only `dest`/`flag` or fast temps).
+comparisonBranch :: Stream -> IntMap LowValue -> LowBlock -> Int -> LowValue -> [(LowType, LowValue)] -> Scalar.ScalarOp -> LowValue -> LowValue -> [LowInst] -> LowTerm -> Maybe RewriteDone
+comparisonBranch (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) known entry dest target args op x y rest term =
   case (op, rest, term) of
     (Scalar.Relation cmp, [test@(LCmp flag LGc LEq (LReg input) (LImm 6))], LBranch (LReg condition) yes no) ->
       let once r = IM.findWithDefault False r uses
@@ -589,12 +665,13 @@ comparisonBranch (Stream uses base next fuel done) entry dest target args op x y
             then
               let fast = H.block next [LCmp (base + 5) LI64 cmp x y] (LBranch (LReg (base + 5)) yes no)
                   slow = H.block (next + 1) [LCall [(dest, LGc)] target args, test] term
-               in Just (Stream uses (base + 6) (next + 2) (fuel - 2) (slow : fast : entry : done))
+                  nextBudget = Budget forceFuel (scalarFuel - 2) allocFuel
+               in seq nextBudget (Just (RewriteDone (Stream uses (base + 6) (next + 2) nextBudget (slow : fast : entry : done)) known))
             else Nothing
     _ -> Nothing
 
-integerCall :: Stream -> ([LowInst] -> LowTerm -> LowBlock) -> (IntMap LowValue -> LowInst -> Stream) -> IntMap LowValue -> Int -> LowValue -> [(LowType, LowValue)] -> Primitive -> Scalar.ScalarOp -> LowValue -> LowValue -> [LowInst] -> LowTerm -> Stream
-integerCall stream@(Stream uses base next fuel done) close keep known dest target args p op x y rest term =
+integerCall :: Stream -> ([LowInst] -> LowTerm -> LowBlock) -> (IntMap LowValue -> LowInst -> RewriteDone) -> IntMap LowValue -> Int -> LowValue -> [(LowType, LowValue)] -> Primitive -> Scalar.ScalarOp -> LowValue -> LowValue -> [LowInst] -> LowTerm -> RewriteDone
+integerCall stream@(Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) close keep known dest target args p op x y rest term =
   let join = next + 2
       facts = IM.insert dest (LReg dest) known
       r i = LReg (base + i)
@@ -632,10 +709,11 @@ integerCall stream@(Stream uses base next fuel done) close keep known dest targe
           if L.not valid || (smallLiteral x && smallLiteral y)
             then local (LCall [(dest, LGc)] target args)
             else
-              if fuel < 2
+              if scalarFuel < 2
                 then local (H.helperCall dest (H.integerName p) [x, y])
-                else case comparisonBranch stream entry dest target args op (L.snd ax) (L.snd by) rest term of
+                else case comparisonBranch stream known entry dest target args op (L.snd ax) (L.snd by) rest term of
                   Just fused -> fused
                   Nothing ->
-                    let more = Stream uses (base + 14) (next + 3 + L.length checks) (fuel - 2) (slow : fast : L.append checks (entry : done))
-                     in rewrite more join [(dest, LGc)] [] facts rest term
+                    let nextBudget = Budget forceFuel (scalarFuel - 2) allocFuel
+                        more = Stream uses (base + 14) (next + 3 + L.length checks) nextBudget (slow : fast : L.append checks (entry : done))
+                     in seq nextBudget (rewrite more join [(dest, LGc)] [] facts rest term)
