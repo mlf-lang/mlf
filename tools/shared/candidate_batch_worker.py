@@ -127,21 +127,39 @@ def execute():
             state['physical_commands'].append(row); self.receipt['commands'].append(row); persist(); self.original_save()
             start=time.monotonic(); stdout=stderr=b''; process=None
             try:
-                # No setsid. Timeout aborts worker; outer subreaper owns cleanup.
-                process=subprocess.Popen(argv,cwd=self.root,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-                row['pid']=process.pid
-                try: stdout,stderr=process.communicate(timeout=timeout)
-                except subprocess.TimeoutExpired as error:
-                    stdout,stderr=error.stdout or b'',error.stderr or b''
-                    row['cleanup_delegated_to_supervisor']=True
-                    raise
-                row['exit_code']=process.returncode
+                if len(argv)>=2 and Path(argv[0]).name=='compiler-tests' and argv[1]=='prepare-direct-runtime':
+                    # Shared-runtime preparation runs while holding the cross-process flock;
+                    # reap its entire session BEFORE returning/raising so flock is never dropped
+                    # while a clang writer is still alive.
+                    outcome=direct.run_owned_process(
+                        argv,cwd=self.root,timeout=timeout,expected_status=status,
+                        cancel_grace=0.05,install_local_signals=True,
+                        on_spawn=lambda p: row.__setitem__('pid',p.pid),
+                    )
+                    stdout,stderr=outcome['stdout'],outcome['stderr']
+                    if outcome['cleanup'] is not None: row['cleanup']=outcome['cleanup']
+                    row['exit_code']=outcome['returncode']
+                    if outcome['timed_out']: raise subprocess.TimeoutExpired(argv,timeout,output=stdout,stderr=stderr)
+                    if outcome['cancelled_signal'] is not None: raise KeyboardInterrupt(name+' cancelled: '+str(outcome['cancelled_signal']))
+                    require(outcome['eof_complete'] and not outcome['read_errors'],'incomplete stdio for '+name)
+                    rc=outcome['returncode']
+                else:
+                    # No setsid. Timeout aborts worker; outer subreaper owns cleanup.
+                    process=subprocess.Popen(argv,cwd=self.root,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                    row['pid']=process.pid
+                    try: stdout,stderr=process.communicate(timeout=timeout)
+                    except subprocess.TimeoutExpired as error:
+                        stdout,stderr=error.stdout or b'',error.stderr or b''
+                        row['cleanup_delegated_to_supervisor']=True
+                        raise
+                    rc=process.returncode
+                    row['exit_code']=rc
                 modes, diagnostics = direct.command_diagnostics(argv, stderr)
                 if modes:
                     row['dependency_modes'] = modes
-                require(process.returncode==status and (expected is None or stdout==expected) and (status!=0 or not diagnostics),'physical command failed: '+name)
+                require(rc==status and (expected is None or stdout==expected) and (status!=0 or not diagnostics),'physical command failed: '+name)
                 row['state']='passed'
-                return subprocess.CompletedProcess(argv,process.returncode,stdout,diagnostics),row
+                return subprocess.CompletedProcess(argv,rc,stdout,diagnostics),row
             except BaseException as error:
                 row.update(state='failed',error=repr(error)); raise
             finally:

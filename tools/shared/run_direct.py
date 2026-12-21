@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import test_direct
@@ -20,35 +21,66 @@ FRONTEND_REAP_TIMEOUT = 5
 def frontend_groups(runner, binary, timeout):
     """Run disjoint parts as one case with one deadline and one receipt writer."""
     name = 'shared-frontend-frontend'
+    cancel_event = getattr(runner, 'cancel_event', None)
+    if cancel_event is not None and cancel_event.is_set():
+        raise test_direct._SuiteCancelled(name)
     parts = [{'name': part, 'argv': [str(binary), '--frontend-' + part]}
              for part, _ in test_direct.FRONTEND_PARTS]
     entry = dict(name=name, parts=parts, cwd=str(runner.root), started=time.time(),
                  timeout_seconds=timeout, state='running')
-    runner.receipt['commands'].append(entry)
-    runner.save()
+    if hasattr(runner, 'record_command'):
+        runner.record_command(entry)
+    else:
+        runner.receipt['commands'].append(entry)
+        runner.save()
     cancelled = []
     previous = {}
+    hook = None
+    on_main = threading.current_thread() is threading.main_thread()
+    outer_signals = bool(getattr(runner, 'signal_scope_active', False))
+    install_local_signals = on_main and not outer_signals
     started = time.monotonic()
     cpu = test_direct.child_cpu_sample()
 
     def cancel(signum, frame):
         cancelled.append(signum)
 
+    if not install_local_signals and hasattr(runner, 'register_cancel_hook'):
+        hook = runner.register_cancel_hook(lambda sig: cancelled.append(sig))
+
+    def _update_entry(**fields):
+        if hasattr(runner, 'update_entry'):
+            runner.update_entry(entry, **fields)
+        else:
+            entry.update(fields)
+
+    def _update_part(part, **fields):
+        lock = getattr(runner, '_lock', None)
+        if lock is not None:
+            with lock:
+                part.update(fields)
+        else:
+            part.update(fields)
+
     def run_part(part, expected):
+        if cancel_event is not None and cancel_event.is_set():
+            raise test_direct._SuiteCancelled(part['name'])
         out = runner.output / (name + '-' + part['name'] + '.stdout')
         err = out.with_suffix('.stderr')
         start = time.monotonic()
         with out.open('xb') as stdout, err.open('xb') as stderr:
+            if cancel_event is not None and cancel_event.is_set():
+                raise test_direct._SuiteCancelled(part['name'])
             child = subprocess.Popen(part['argv'], cwd=runner.root, start_new_session=True,
                                      stdout=stdout, stderr=stderr)
             try:
                 status = wait_for_group(child, cancelled, cancellation_grace=0,
                                         reap_timeout=FRONTEND_REAP_TIMEOUT)
             except subprocess.TimeoutExpired as error:
-                part.update(seconds=time.monotonic() - start, pid=child.pid, reap_confirmed=False)
+                _update_part(part, seconds=time.monotonic() - start, pid=child.pid, reap_confirmed=False)
                 raise RuntimeError(f"could not confirm reaping {part['name']} frontend checks") from error
-        part.update(seconds=time.monotonic() - start, exit_code=status,
-                    stdout_sha256=test_direct.sha(out), stderr_sha256=test_direct.sha(err))
+        _update_part(part, seconds=time.monotonic() - start, exit_code=status,
+                     stdout_sha256=test_direct.sha(out), stderr_sha256=test_direct.sha(err))
         marker = ('completed ' + part['argv'][1] + '\n').encode()
         actual = out.read_bytes()
         if status or err.stat().st_size or actual != expected + marker:
@@ -56,6 +88,10 @@ def frontend_groups(runner, binary, timeout):
         return actual[:-len(marker)]
 
     def execute():
+        if cancelled or (cancel_event is not None and cancel_event.is_set()):
+            if not on_main and cancel_event is not None and cancel_event.is_set():
+                raise test_direct._SuiteCancelled(name)
+            raise KeyboardInterrupt('frontend checks cancelled')
         with ThreadPoolExecutor(max_workers=len(parts)) as pool:
             try:
                 tasks = [pool.submit(run_part, part, expected)
@@ -63,11 +99,13 @@ def frontend_groups(runner, binary, timeout):
                 done, pending = wait(tasks, timeout=max(0, timeout - (time.monotonic() - started)),
                                      return_when=FIRST_EXCEPTION)
                 if cancelled:
+                    if not on_main and getattr(runner, 'cancel_event', None) and runner.cancel_event.is_set():
+                        raise test_direct._SuiteCancelled(name)
                     raise KeyboardInterrupt('frontend checks cancelled')
                 for task in done:
                     task.result()
                 if pending or time.monotonic() - started > timeout:
-                    entry['timed_out'] = True
+                    _update_entry(timed_out=True)
                     raise RuntimeError(f'{name} exceeded {timeout} seconds')
                 return b''.join(task.result() for task in tasks)
             except BaseException:
@@ -78,27 +116,35 @@ def frontend_groups(runner, binary, timeout):
 
     try:
         try:
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                previous[sig] = signal.signal(sig, cancel)
+            if install_local_signals:
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    previous[sig] = signal.signal(sig, cancel)
             output = execute()
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
         if cancelled:
+            if not on_main and getattr(runner, 'cancel_event', None) and runner.cancel_event.is_set():
+                raise test_direct._SuiteCancelled(name)
             raise KeyboardInterrupt('frontend checks cancelled')
         stdout = runner.output / (name + '.stdout')
         stderr = runner.output / (name + '.stderr')
         stdout.write_bytes(output)
         stderr.write_bytes(b'')
-        entry.update(state='passed', exit_code=0, stdout_sha256=test_direct.sha(stdout),
-                     stderr_sha256=test_direct.sha(stderr))
+        _update_entry(state='passed', exit_code=0, stdout_sha256=test_direct.sha(stdout),
+                      stderr_sha256=test_direct.sha(stderr))
     except BaseException as error:
-        entry.update(state='failed', error=repr(error))
+        _update_entry(state='failed', error=repr(error))
         raise
     finally:
-        entry['seconds'] = time.monotonic() - started
-        entry['child_cpu'] = test_direct.child_cpu_interval(cpu, test_direct.child_cpu_sample())
-        runner.save()
+        if hasattr(runner, 'unregister_cancel_hook'):
+            runner.unregister_cancel_hook(hook)
+        _update_entry(seconds=time.monotonic() - started,
+                      child_cpu=test_direct.child_cpu_interval(cpu, test_direct.child_cpu_sample()))
+        if hasattr(runner, 'save_locked'):
+            runner.save_locked()
+        else:
+            runner.save()
 
 
 def main():
@@ -111,8 +157,10 @@ def main():
             cores = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()
         except OSError:
             cores = 1
-        groups = frontend_groups if (cores or 1) >= len(test_direct.FRONTEND_PARTS) else None
-        test_direct.main(runner_factory=ManagedRunner, frontend_groups=groups, runtime_service=True)
+        effective_cores = max(1, cores or 1)
+        groups = frontend_groups if effective_cores >= len(test_direct.FRONTEND_PARTS) else None
+        jobs = test_direct.default_jobs(effective_cores)
+        test_direct.main(runner_factory=ManagedRunner, frontend_groups=groups, runtime_service=True, jobs=jobs)
 
 
 if __name__ == '__main__':

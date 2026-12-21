@@ -48,6 +48,8 @@ def main():
     parser.add_argument('--build-receipt', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--clang', default='clang')
+    parser.add_argument('--ghc-jobs', type=int, default=None, choices=(1, 2, 4),
+                        help='explicit GHC --make -j concurrency cap (default: producer ghc_jobs)')
     args = parser.parse_args()
     receipt = args.build_receipt.resolve(strict=True)
     build, output = receipt.parent, args.output.resolve()
@@ -108,9 +110,12 @@ def main():
         expected = (b'PASS JSON: 4705 strings at four suffix positions; 1112064 Unicode scalars; '
                     b'4 demand controls; independent literal report\n')
         producer_optimization = producer['optimization']
-        ghc_jobs = producer.get('ghc_jobs', 1)
-        if type(ghc_jobs) is not int or ghc_jobs not in (1, 2, 4):
-            ghc_jobs = 1
+        if args.ghc_jobs is not None:
+            ghc_jobs = args.ghc_jobs
+        else:
+            ghc_jobs = producer.get('ghc_jobs', 1)
+            if type(ghc_jobs) is not int or ghc_jobs not in (1, 2, 4):
+                ghc_jobs = 1
         for optimization in ['0', '2']:
             directory = output / ('host-O' + optimization)
             directory.mkdir()
@@ -138,7 +143,8 @@ def main():
         boolean_end = text.index('\nencodeKind ::', boolean_start) + 1
         functions = text[boolean_start:boolean_end] + text[start:end]
         template = TEMPLATE.read_text()
-        assert template.count('-- INSERT_EXACT_QUERY_JSON_FUNCTIONS\n') == 1
+        if template.count('-- INSERT_EXACT_QUERY_JSON_FUNCTIONS\n') != 1:
+            raise RuntimeError('expected exactly one query JSON insertion marker in template')
         fixture = output / 'QueryJson.hs'
         fixture.write_text(template.replace('-- INSERT_EXACT_QUERY_JSON_FUNCTIONS\n', functions))
         artifact(fixture)
@@ -174,7 +180,8 @@ def main():
                 for position in [-1, len(value) // 2]:
                     wanted = value if position < 0 else value[position:]
                     expected_bytes = (quote(wanted) + '\n').encode()
-                    assert json.loads(expected_bytes) == wanted
+                    if json.loads(expected_bytes) != wanted:
+                        raise RuntimeError('quoted JSON oracle round-trip mismatch')
                     runner.run(f'native-O{optimization}-{mode}-{count}-{position}',
                                [program, mode, count, position], expected=expected_bytes, timeout=30)
                     executions += 1
@@ -183,7 +190,9 @@ def main():
             for mode, message in [('position','position-first'),('value','value'),('bounds','string index out of bounds')]:
                 result = runner.run('error-O' + optimization + '-' + mode, [program, mode],
                                     status=1, expected=b'', timeout=30)
-                assert result.stderr == ('Runtime: ' + message + '\n').encode(), result.stderr
+                expected_err = ('Runtime: ' + message + '\n').encode()
+                if result.stderr != expected_err:
+                    raise RuntimeError(f'unexpected query JSON error stderr: {result.stderr!r} != {expected_err!r}')
                 executions += 1
         for path, digest in {**record['inputs'], **record['artifacts']}.items():
             if sha(path) != digest:

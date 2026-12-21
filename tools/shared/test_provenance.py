@@ -769,26 +769,24 @@ class CommandEvidence(unittest.TestCase):
     @unittest.skipUnless(os.name == 'posix' and Path('/proc').is_dir(), 'requires POSIX groups and /proc liveness')
     def test_cancellation_kills_grandchild_after_leader_exit(self):
         command, marker = self.child_command('cancelled-child', redirected=True, leader_exits=True)
-        real_popen = direct.subprocess.Popen
+        real_watcher = direct._LeaderWatcher
 
-        def cancellable_popen(*args, **kwargs):
-            process = real_popen(*args, **kwargs)
-            communicate = process.communicate
-            first = True
+        class CancellingWatcher(real_watcher):
+            def __init__(self, pid):
+                super().__init__(pid)
+                self._injected = False
 
-            def cancel_once(*args, **kwargs):
-                nonlocal first
-                if first:
-                    first = False
-                    # Only inject cancellation; the leader and grandchild are
-                    # real processes, and the leader has already exited here.
-                    self.assertEqual(process.wait(timeout=5), 0)
+            def poll(self):
+                exited = super().poll()
+                if exited and not self._injected:
+                    self._injected = True
+                    # Only inject cancellation once the real leader has exited
+                    # while still un-reaped (PGID reserved) and the redirected
+                    # SIGTERM-ignoring grandchild is alive.
                     raise KeyboardInterrupt('test cancellation')
-                return communicate(*args, **kwargs)
-            process.communicate = cancel_once
-            return process
+                return exited
 
-        with patch.object(direct.subprocess, 'Popen', side_effect=cancellable_popen), \
+        with patch.object(direct, '_LeaderWatcher', CancellingWatcher), \
                 self.assertRaisesRegex(KeyboardInterrupt, 'test cancellation'):
             self.runner.run('cancelled-child', command)
         self.assert_child_stopped(marker)
