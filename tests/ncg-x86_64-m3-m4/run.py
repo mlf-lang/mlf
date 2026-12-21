@@ -6,14 +6,16 @@ import json
 import os
 from pathlib import Path
 import platform
+import queue
+import select
 import shutil
+import signal
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
-
-if not __debug__:
-    raise SystemExit("run without -O so checks remain active")
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -21,6 +23,245 @@ EXPECTED_CRATE_COUNT = 10
 ROOT_CRATE_ID = "mlf-compiler/0.3.0/target-emlf"
 NATIVE_IDENTITY = "MLF/shared-haskell-v1 native-MLF"
 GHC_IDENTITY = "MLF/shared-haskell-v1 GHC"
+DEFAULT_CANCEL_GRACE_SECONDS = 0.20
+DEFAULT_BUILD_TIMEOUT_SECONDS = 1800
+CANONICAL_M4_STAGES = (
+    "ncg_split_s1",
+    "ncg_split_s2",
+    "ncg_fused_s1",
+    "ncg_fused_s2",
+    "llvm_split_s1",
+    "llvm_fused_s1",
+    "llvm_fused_s2",
+)
+_SCOPE_BIND_CODE = (
+    "import os, sys; "
+    "os.environ['MLF_BUILD_SCOPE'] = str(os.getpgrp()); "
+    "os.execvp(sys.argv[1], sys.argv[1:])"
+)
+
+
+class _CancelledError(RuntimeError):
+    """Raised when a sibling failure or SIGINT/SIGTERM cancels an active stage."""
+
+
+def available_cpu_count():
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            cpus = len(os.sched_getaffinity(0))
+            if cpus >= 1:
+                return cpus
+        except OSError:
+            pass
+    return os.cpu_count() or 1
+
+
+def resolve_m4_workers(split_jobs, requested=None, cpu_count=None):
+    if type(split_jobs) is not int or split_jobs < 1:
+        raise ValueError(f"--jobs must be a positive integer, got {split_jobs!r}")
+    if requested is not None:
+        if type(requested) is not int or requested not in (1, 2):
+            raise ValueError(f"--m4-workers must be 1 or 2, got {requested!r}")
+        return requested
+    cpus = cpu_count if cpu_count is not None else available_cpu_count()
+    # Concurrent M4 runs one split chain (split_jobs) alongside one fused chain (1 job).
+    return 2 if cpus >= split_jobs + 1 else 1
+
+
+def _signal_group(pgid, sig):
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin reports EPERM when the only remaining group members are zombies.
+        if sys.platform != "darwin":
+            raise
+
+
+class _ProcessCoordinator:
+    """Lock-free cancellation state and single-block pre-wait PGID supervision."""
+
+    def __init__(self, cancel_grace=DEFAULT_CANCEL_GRACE_SECONDS):
+        self.cancel_grace = float(cancel_grace)
+        self._cancelled = False
+        self._signal_received = None
+
+    def record_signal(self, signum):
+        """Async-signal-safe: touches no locks, events, or subprocesses."""
+        if self._signal_received is None:
+            self._signal_received = signum
+        self._cancelled = True
+
+    def cancel(self, signum=None):
+        if signum is not None and self._signal_received is None:
+            self._signal_received = signum
+        self._cancelled = True
+
+    def is_cancelled(self):
+        return self._cancelled or self._signal_received is not None
+
+    @property
+    def signal_received(self):
+        return self._signal_received
+
+    def run_process(self, cmd, cwd, env, stdout_path, stderr_path, timeout=None, bind_scope=True):
+        """Spawn in a new POSIX session with MLF_BUILD_SCOPE bound, clean PGID strictly before wait4."""
+        if self.is_cancelled():
+            raise _CancelledError("cancelled before process launch")
+
+        launch_cmd = (
+            [sys.executable, "-B", "-c", _SCOPE_BIND_CODE, *[str(x) for x in cmd]]
+            if bind_scope
+            else [str(x) for x in cmd]
+        )
+        use_waitid = hasattr(os, "waitid")
+        kq = None if use_waitid else select.kqueue()
+        t0 = time.monotonic()
+        try:
+            fout = open(stdout_path, "wb")
+            try:
+                ferr = open(stderr_path, "wb")
+            except BaseException:
+                fout.close()
+                raise
+            try:
+                proc = subprocess.Popen(
+                    launch_cmd,
+                    cwd=cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=fout,
+                    stderr=ferr,
+                    start_new_session=True,
+                )
+            except BaseException:
+                fout.close()
+                ferr.close()
+                raise
+
+            # Single ownership block immediately after Popen returns.
+            pgid = proc.pid
+            exited = False
+            timed_out = False
+            cancelled = False
+            status = None
+            ru = None
+            try:
+                try:
+                    fout.close()
+                finally:
+                    ferr.close()
+
+                if kq is not None:
+                    ev = select.kevent(
+                        pgid,
+                        filter=select.KQ_FILTER_PROC,
+                        flags=select.KQ_EV_ADD,
+                        fflags=select.KQ_NOTE_EXIT,
+                    )
+                    try:
+                        kq.control([ev], 0, 0)
+                    except ProcessLookupError:
+                        exited = True
+
+                def poll_exited():
+                    if use_waitid:
+                        return os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+                    return bool(kq.control(None, 1, 0))
+
+                if self.is_cancelled():
+                    cancelled = True
+
+                deadline = None if timeout is None else (t0 + float(timeout))
+                while not exited and not cancelled:
+                    if self.is_cancelled():
+                        cancelled = True
+                        break
+                    if poll_exited():
+                        exited = True
+                        break
+                    if deadline is not None and time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                    if use_waitid:
+                        step = 0.05
+                        if deadline is not None:
+                            step = min(step, max(0.005, deadline - time.monotonic()))
+                        time.sleep(step)
+                    else:
+                        step = 0.05
+                        if deadline is not None:
+                            step = min(step, max(0.005, deadline - time.monotonic()))
+                        if kq.control(None, 1, step):
+                            exited = True
+                            break
+            finally:
+                # Phase A: All group signals happen strictly while the leader PID pins PGID.
+                # Inner finally guarantees SIGKILL is never skipped even if SIGTERM/grace raises.
+                try:
+                    if not exited:
+                        try:
+                            _signal_group(pgid, signal.SIGTERM)
+                            _signal_group(pgid, signal.SIGCONT)
+                            grace_end = time.monotonic() + self.cancel_grace
+                            while time.monotonic() < grace_end:
+                                try:
+                                    if use_waitid:
+                                        if os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                                            break
+                                        time.sleep(0.02)
+                                    elif kq is not None and kq.control(None, 1, 0.02):
+                                        break
+                                except OSError:
+                                    break
+                        finally:
+                            _signal_group(pgid, signal.SIGKILL)
+                    else:
+                        # Even on natural leader exit, clear any stopped or SIGTERM-ignoring
+                        # same-group descendants before releasing the PID via wait4.
+                        _signal_group(pgid, signal.SIGKILL)
+                finally:
+                    # Phase B: Single reap point. Entering wait4 surrenders PGID ownership;
+                    # never send signals to pgid or call wait4 again after this point.
+                    try:
+                        _, status, ru = os.wait4(pgid, 0)
+                    except ChildProcessError:
+                        proc.returncode = -1
+                        raise
+                    else:
+                        try:
+                            proc.returncode = os.waitstatus_to_exitcode(status)
+                        except BaseException:
+                            proc.returncode = -1
+                            raise
+        finally:
+            if kq is not None:
+                kq.close()
+
+        wall = time.monotonic() - t0
+        if cancelled or self.is_cancelled():
+            raise _CancelledError(f"cancelled while running {cmd[0]}")
+        if timed_out:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return proc.returncode, ru, wall
+
+
+def _install_signal_handlers(coordinator):
+    previous = {}
+
+    def handle(signum, _frame):
+        coordinator.record_signal(signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        if signal.getsignal(sig) != signal.SIG_IGN:
+            previous[sig] = signal.signal(sig, handle)
+    return previous
+
+
+def _restore_signal_handlers(previous):
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
 
 
 def require(cond, detail):
@@ -72,16 +313,12 @@ def check_object_format(path, expected_fmt):
         raise RuntimeError(f"unknown object format {expected_fmt}")
 
 
-def run_measured(cmd, cwd, env, log_dir, label):
+def run_measured(cmd, cwd, env, log_dir, label, coordinator=None, timeout=DEFAULT_BUILD_TIMEOUT_SECONDS):
     log_dir.mkdir(parents=True, exist_ok=True)
     out_path = log_dir / f"{label}.stdout.log"
     err_path = log_dir / f"{label}.stderr.log"
-    t0 = time.monotonic()
-    with open(out_path, "wb") as fout, open(err_path, "wb") as ferr:
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=fout, stderr=ferr)
-        _, status, ru = os.wait4(proc.pid, 0)
-    wall = time.monotonic() - t0
-    code = os.waitstatus_to_exitcode(status)
+    coord = coordinator if coordinator is not None else _ProcessCoordinator()
+    code, ru, wall = coord.run_process(cmd, cwd, env, out_path, err_path, timeout=timeout)
     if code != 0:
         err_tail = err_path.read_text(errors="replace").splitlines()[-80:]
         out_tail = out_path.read_text(errors="replace").splitlines()[-40:]
@@ -100,34 +337,62 @@ def run_measured(cmd, cwd, env, log_dir, label):
     }
 
 
-def smoke_test_emlf(emlf_bin, host_fmt, target_triple, work_dir, label):
+def _run_checked_bytes(cmd, cwd, env, work_dir, step_name, timeout, coordinator=None):
+    out_path = work_dir / f"{step_name}.stdout"
+    err_path = work_dir / f"{step_name}.stderr"
+    coord = coordinator if coordinator is not None else _ProcessCoordinator()
+    code, _, _ = coord.run_process(cmd, cwd, env, out_path, err_path, timeout=timeout)
+    if code != 0:
+        err_text = err_path.read_text(errors="replace")[-1200:]
+        raise subprocess.CalledProcessError(code, cmd, output=out_path.read_bytes(), stderr=err_text)
+    return out_path.read_bytes()
+
+
+def smoke_test_emlf(emlf_bin, host_fmt, target_triple, work_dir, label, coordinator=None):
     smoke_dir = work_dir / "smoke" / label
     smoke_dir.mkdir(parents=True, exist_ok=True)
-    ident = subprocess.check_output([str(emlf_bin), "--implementation-identity"], text=True).strip()
-    require(ident == NATIVE_IDENTITY, f"{label}: unexpected identity {ident!r} (expected {NATIVE_IDENTITY!r})")
-    expr_out = subprocess.check_output(
-        [str(emlf_bin), "--run", "--expr", "printInt (addInt 20 22)"],
-        cwd=ROOT,
-        stderr=subprocess.DEVNULL,
-        timeout=60,
-    )
-    require(expr_out == b"42\n", f"{label}: --expr returned {expr_out!r}")
-    obj = smoke_dir / "parts.o"
-    emit_cmd = [str(emlf_bin), "--no-prelude", "--emit-object"]
-    if target_triple:
-        emit_cmd += ["--target", target_triple]
-    emit_cmd += ["--object", str(obj), str(ROOT / "tests/ncg-effects/Parts.hs")]
-    subprocess.run(
-        emit_cmd,
-        cwd=smoke_dir,
-        env=dict(os.environ, PATH=str(smoke_dir / "no-tools"), MLF_SOURCE_CACHE_DIR=str(smoke_dir / "queries")),
-        check=True,
-        timeout=120,
-    )
-    check_object_format(obj, host_fmt)
-    digest = sha256_file(obj)
-    shutil.rmtree(smoke_dir, ignore_errors=True)
-    return digest
+    smoke_tmp = smoke_dir / "tmp"
+    smoke_tmp.mkdir(parents=True, exist_ok=True)
+    base_env = dict(os.environ, TMPDIR=str(smoke_tmp))
+    try:
+        ident = _run_checked_bytes(
+            [str(emlf_bin), "--implementation-identity"],
+            smoke_dir,
+            dict(base_env, MLF_SOURCE_CACHE_DIR=str(smoke_dir / "ident-queries")),
+            smoke_dir,
+            "ident",
+            timeout=60,
+            coordinator=coordinator,
+        ).decode("utf-8", errors="replace").strip()
+        require(ident == NATIVE_IDENTITY, f"{label}: unexpected identity {ident!r} (expected {NATIVE_IDENTITY!r})")
+        expr_out = _run_checked_bytes(
+            [str(emlf_bin), "--run", "--expr", "printInt (addInt 20 22)"],
+            ROOT,
+            dict(base_env, MLF_SOURCE_CACHE_DIR=str(smoke_dir / "expr-queries")),
+            smoke_dir,
+            "expr",
+            timeout=60,
+            coordinator=coordinator,
+        )
+        require(expr_out == b"42\n", f"{label}: --expr returned {expr_out!r}")
+        obj = smoke_dir / "parts.o"
+        emit_cmd = [str(emlf_bin), "--no-prelude", "--emit-object"]
+        if target_triple:
+            emit_cmd += ["--target", target_triple]
+        emit_cmd += ["--object", str(obj), str(ROOT / "tests/ncg-effects/Parts.hs")]
+        _run_checked_bytes(
+            emit_cmd,
+            smoke_dir,
+            dict(base_env, PATH=str(smoke_dir / "no-tools"), MLF_SOURCE_CACHE_DIR=str(smoke_dir / "queries")),
+            smoke_dir,
+            "emit",
+            timeout=120,
+            coordinator=coordinator,
+        )
+        check_object_format(obj, host_fmt)
+        return sha256_file(obj)
+    finally:
+        shutil.rmtree(smoke_dir, ignore_errors=True)
 
 
 def load_stamp(cache_dir, key, label):
@@ -470,6 +735,8 @@ def build_emlf(
     overrides=None,
     expect_cold=False,
     expect_all_cached=False,
+    scratch_dir=None,
+    coordinator=None,
 ):
     if build_dir.exists():
         shutil.rmtree(build_dir)
@@ -478,6 +745,14 @@ def build_emlf(
         require(not cache_dir.exists() or not any(cache_dir.iterdir()),
                 f"{label}: cold stage requires an empty cache directory: {cache_dir}")
     cache_dir.mkdir(parents=True, exist_ok=True)
+
+    isolated_scratch = scratch_dir if scratch_dir is not None else (build_dir.parent / f".{build_dir.name}-{label}-scratch")
+    if isolated_scratch.exists():
+        shutil.rmtree(isolated_scratch)
+    source_cache_dir = isolated_scratch / "source-cache"
+    tmp_dir = isolated_scratch / "tmp"
+    source_cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
 
     effective_jobs = 1 if schedule == "fused" else int(split_jobs)
     expected_compiler_sha = sha256_file(compiler)
@@ -506,9 +781,18 @@ def build_emlf(
         "--link-mode", "native",
         "--schedule", schedule,
     ]
-    env = dict(os.environ, MLF_BUILD_RUNNER=str(runner))
+    env = dict(
+        os.environ,
+        MLF_BUILD_RUNNER=str(runner),
+        MLF_SOURCE_CACHE_DIR=str(source_cache_dir),
+        TMPDIR=str(tmp_dir),
+    )
     env.pop("MLF_NCG_PROFILE", None)
-    metrics = run_measured(cmd, ROOT, env, log_dir, label)
+    try:
+        metrics = run_measured(cmd, ROOT, env, log_dir, label, coordinator=coordinator)
+    finally:
+        if scratch_dir is None:
+            shutil.rmtree(isolated_scratch, ignore_errors=True)
 
     report_path = build_dir / "build-report.json"
     require(report_path.is_file(), f"{label}: missing build-report.json")
@@ -560,17 +844,70 @@ def build_emlf(
     }
 
 
+def atomic_write_text(path, text):
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def write_stage_receipt(stages_dir, name, payload):
     stages_dir.mkdir(parents=True, exist_ok=True)
     compact = dict(payload)
     compact.pop("binary_path", None)
     compact.pop("kept_binary", None)
-    (stages_dir / f"{name}.json").write_text(json.dumps(compact, indent=2) + "\n")
+    atomic_write_text(stages_dir / f"{name}.json", json.dumps(compact, indent=2) + "\n")
 
 
 def save_report(work, report):
-    (work / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    (work / "summary.md").write_text(render_summary(report))
+    atomic_write_text(work / "report.json", json.dumps(report, indent=2) + "\n")
+    atomic_write_text(work / "summary.md", render_summary(report))
+
+
+def publish_complete_report(work, report, coordinator):
+    """Commit complete=True at a single atomic commit point that never contradicts signal exit."""
+    final_report = dict(report, complete=True)
+    report_text = json.dumps(final_report, indent=2) + "\n"
+    summary_text = render_summary(final_report)
+    report_path = work / "report.json"
+    summary_path = work / "summary.md"
+    suffix = f"{os.getpid()}.{threading.get_ident()}.tmp"
+    report_tmp = work / f".report.json.{suffix}"
+    summary_tmp = work / f".summary.md.{suffix}"
+    committed = False
+    try:
+        summary_tmp.write_text(summary_text)
+        report_tmp.write_text(report_text)
+        has_sigmask = hasattr(signal, "pthread_sigmask")
+        sigs = {signal.SIGINT, signal.SIGTERM}
+        if has_sigmask:
+            signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+        try:
+            if coordinator.is_cancelled():
+                raise _CancelledError("cancelled before publishing completion")
+            summary_tmp.replace(summary_path)
+            report_tmp.replace(report_path)
+            committed = True
+            report["complete"] = True
+        finally:
+            if has_sigmask:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, sigs)
+    except BaseException:
+        summary_tmp.unlink(missing_ok=True)
+        report_tmp.unlink(missing_ok=True)
+        if committed:
+            report["complete"] = False
+            save_report(work, report)
+        raise
+
+    if coordinator.is_cancelled():
+        report["complete"] = False
+        save_report(work, report)
+        raise _CancelledError("cancelled during completion commit")
+    return summary_text
 
 
 def select_m3_cases(crate_ids, mode):
@@ -655,31 +992,134 @@ def select_m3_cases(crate_ids, mode):
     return cases
 
 
-def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None):
-    print(f"=== M4 ({args.mode}): Cold self-host fixed point (S1 == S2) ===", flush=True)
+def _run_chains_wave(chains, max_workers, coordinator, on_stage_ready=None):
+    """Execute independent M4 stage chains with fail-fast cancellation and safe thread teardown."""
+    if max_workers <= 1 or len(chains) <= 1:
+        def direct_emit(key, stage_record):
+            if on_stage_ready is not None:
+                on_stage_ready(key, stage_record)
+
+        return [fn(direct_emit) for _, fn in chains]
+
+    stage_queue = queue.Queue()
+    results = [None] * len(chains)
+    errors = [None] * len(chains)
+    started = []
+    start_error = None
+    callback_error = None
+    callbacks_enabled = True
+
+    def drain_stages():
+        nonlocal callback_error, callbacks_enabled
+        if on_stage_ready is None or not callbacks_enabled:
+            return
+        while callbacks_enabled:
+            try:
+                key, stage_record = stage_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                on_stage_ready(key, stage_record)
+            except BaseException as exc:
+                if callback_error is None:
+                    callback_error = exc
+                callbacks_enabled = False
+                coordinator.cancel()
+                break
+
+    def worker(idx, fn):
+        def emit(key, stage_record):
+            stage_queue.put((key, stage_record))
+
+        try:
+            results[idx] = fn(emit)
+        except BaseException as exc:
+            errors[idx] = exc
+            coordinator.cancel()
+
+    try:
+        try:
+            for idx, (name, fn) in enumerate(chains):
+                t = threading.Thread(target=worker, args=(idx, fn), name=f"m4-{name}")
+                t.start()
+                started.append(t)
+        except BaseException as exc:
+            start_error = exc
+            coordinator.cancel()
+
+        while any(t.is_alive() for t in started):
+            for t in started:
+                if t.is_alive():
+                    t.join(timeout=0.05)
+            drain_stages()
+        drain_stages()
+    except BaseException as exc:
+        if callback_error is None:
+            callback_error = exc
+        callbacks_enabled = False
+        coordinator.cancel()
+    finally:
+        # Unconditional join-only teardown: no I/O or callbacks here so every started thread exits.
+        if any(t.is_alive() for t in started):
+            coordinator.cancel()
+        for t in started:
+            while t.is_alive():
+                t.join(timeout=0.05)
+
+    if start_error is not None:
+        raise start_error
+    if callback_error is not None:
+        raise callback_error
+    real_errors = [err for err in errors if err is not None and not isinstance(err, _CancelledError)]
+    if real_errors:
+        raise real_errors[0]
+    cancelled_errors = [err for err in errors if err is not None]
+    if cancelled_errors:
+        raise cancelled_errors[0]
+    if coordinator.is_cancelled():
+        raise _CancelledError("cancelled during M4 wave")
+    return results
+
+
+def _ordered_m4_stages(stage_map):
+    ordered = {}
+    for key in CANONICAL_M4_STAGES:
+        if key in stage_map:
+            ordered[key] = stage_map[key]
+    for key, value in stage_map.items():
+        if key not in ordered:
+            ordered[key] = value
+    return ordered
+
+
+def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None, m4_workers=1, coordinator=None):
+    coord = coordinator if coordinator is not None else _ProcessCoordinator()
+    print(f"=== M4 ({args.mode}, m4_workers={m4_workers}): Cold self-host fixed point (S1 == S2) ===", flush=True)
     m4_dir = work / "m4"
     stages_dir = work / "stages"
     log_dir = work / "logs"
     stages = {}
     parts_ref = None
+    print_lock = threading.Lock()
     report["m4"] = {"mode": args.mode, "fixed_point": {}, "stages": stages}
+    save_report(work, report)
 
-    def run_stage(key, compiler, backend, schedule, keep_bin=False, cache_override=None):
-        nonlocal parts_ref
+    def execute_stage(key, compiler, backend, schedule, keep_bin=False, cache_override=None):
         sdir = m4_dir / key
         bdir = sdir / "build"
         cdir = cache_override if cache_override is not None else (sdir / "cache")
+        scratch = sdir / "scratch"
         res = build_emlf(
             args.mlfpkg, compiler, args.clang, args.runtime, args.runner,
             bdir, cdir, backend, schedule, args.jobs,
             host_fmt, log_dir, f"m4-{key}",
             expect_cold=True,
+            scratch_dir=scratch,
+            coordinator=coord,
         )
-        parts_sha = smoke_test_emlf(Path(res["binary_path"]), host_fmt, target_triple, work, f"m4-{key}")
-        if parts_ref is None:
-            parts_ref = parts_sha
-        else:
-            require(parts_sha == parts_ref, f"m4-{key}: Parts.o sha {parts_sha} != {parts_ref}")
+        parts_sha = smoke_test_emlf(
+            Path(res["binary_path"]), host_fmt, target_triple, work, f"m4-{key}", coordinator=coord
+        )
         res["parts_object_sha256"] = parts_sha
         kept_bin = None
         if keep_bin:
@@ -688,22 +1128,66 @@ def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None):
             res["kept_binary"] = str(kept_bin)
         shutil.rmtree(sdir, ignore_errors=True)
         m = res["metrics"]
-        print(
-            f"  STAGE {key:15s} | {backend:7s} {schedule:5s} ({res['scheduler']['execution_path']}) "
-            f"| wall={m['wall_seconds']:6.2f}s | peak_rss={m['peak_rss_mib']:6.1f} MiB "
-            f"| bin={res['binary_sha256'][:12]}",
-            flush=True,
-        )
-        stages[key] = {k: v for k, v in res.items() if k not in ("binary_path", "kept_binary")}
+        with print_lock:
+            print(
+                f"  STAGE {key:15s} | {backend:7s} {schedule:5s} ({res['scheduler']['execution_path']}) "
+                f"| wall={m['wall_seconds']:6.2f}s | peak_rss={m['peak_rss_mib']:6.1f} MiB "
+                f"| bin={res['binary_sha256'][:12]}",
+                flush=True,
+            )
+        stage_record = {k: v for k, v in res.items() if k not in ("binary_path", "kept_binary")}
+        return stage_record, kept_bin
+
+    def record_stage_main(key, stage_record):
+        stages[key] = stage_record
+        ordered = _ordered_m4_stages(stages)
+        stages.clear()
+        stages.update(ordered)
         write_stage_receipt(stages_dir, f"m4-{key}", stages[key])
         save_report(work, report)
-        return kept_bin
 
-    # 1. NCG split: S0 (GHC) -> S1_split (into fresh m3_cache if M3 will reuse it) -> S2_split
-    s1_split_bin = run_stage("ncg_split_s1", args.emlf, "mlf-ncg", "split",
-                             keep_bin=True, cache_override=m3_cache)
-    run_stage("ncg_split_s2", s1_split_bin, "mlf-ncg", "split")
-    s1_split_bin.unlink(missing_ok=True)
+    def verify_parts_ref(keys):
+        nonlocal parts_ref
+        for key in keys:
+            parts_sha = stages[key]["parts_object_sha256"]
+            if parts_ref is None:
+                parts_ref = parts_sha
+            else:
+                require(parts_sha == parts_ref, f"m4-{key}: Parts.o sha {parts_sha} != {parts_ref}")
+
+    def chain_ncg_split(emit):
+        s1_rec, s1_bin = execute_stage(
+            "ncg_split_s1", args.emlf, "mlf-ncg", "split",
+            keep_bin=True, cache_override=m3_cache,
+        )
+        try:
+            emit("ncg_split_s1", s1_rec)
+            s2_rec, _ = execute_stage("ncg_split_s2", s1_bin, "mlf-ncg", "split")
+        finally:
+            if s1_bin is not None:
+                s1_bin.unlink(missing_ok=True)
+        emit("ncg_split_s2", s2_rec)
+        return ("ncg_split_s1", "ncg_split_s2")
+
+    def chain_ncg_fused(emit):
+        s1_rec, s1_bin = execute_stage("ncg_fused_s1", args.emlf, "mlf-ncg", "fused", keep_bin=True)
+        try:
+            emit("ncg_fused_s1", s1_rec)
+            s2_rec, _ = execute_stage("ncg_fused_s2", s1_bin, "mlf-ncg", "fused")
+        finally:
+            if s1_bin is not None:
+                s1_bin.unlink(missing_ok=True)
+        emit("ncg_fused_s2", s2_rec)
+        return ("ncg_fused_s1", "ncg_fused_s2")
+
+    # 1 & 2. NCG split (S0 -> S1 -> S2) || NCG fused (S0 -> S1 -> S2), physically isolated.
+    _run_chains_wave(
+        [("ncg_split", chain_ncg_split), ("ncg_fused", chain_ncg_fused)],
+        m4_workers,
+        coord,
+        on_stage_ready=record_stage_main,
+    )
+    verify_parts_ref(("ncg_split_s1", "ncg_split_s2", "ncg_fused_s1", "ncg_fused_s2"))
 
     require(stages["ncg_split_s2"]["compiler_sha256"] == stages["ncg_split_s1"]["binary_sha256"],
             "M4 ncg_split S2 compiler_sha256 != S1 binary_sha256")
@@ -717,11 +1201,6 @@ def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None):
         f"!= S2 {stages['ncg_split_s2']['binary_sha256']}",
     )
     print(f"  FIXED-POINT VERIFIED (native_split): S1 == S2 == {stages['ncg_split_s2']['binary_sha256']} (10/10 crates identical)", flush=True)
-
-    # 2. NCG fused: S0 (GHC) -> S1_fused -> S2_fused (true executeFusedInCompiler DAG session)
-    s1_fused_bin = run_stage("ncg_fused_s1", args.emlf, "mlf-ncg", "fused", keep_bin=True)
-    run_stage("ncg_fused_s2", s1_fused_bin, "mlf-ncg", "fused")
-    s1_fused_bin.unlink(missing_ok=True)
 
     require(stages["ncg_fused_s2"]["compiler_sha256"] == stages["ncg_fused_s1"]["binary_sha256"],
             "M4 ncg_fused S2 compiler_sha256 != S1 binary_sha256")
@@ -745,15 +1224,34 @@ def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None):
     print(f"  FIXED-POINT VERIFIED (native_fused): S1 == S2 == split == {stages['ncg_fused_s2']['binary_sha256']} (10/10 crates identical)", flush=True)
 
     # 3. LLVM controls on the exact same machine in full mode (each with a fresh empty cache):
-    #    split L1 + fused L1 -> L2 self-host fixed point.
+    #    split L1 || fused (L1 -> L2 self-host fixed point).
     #    PR mode skips redundant pure-LLVM M4 stages (covered by llvm-control + nightly full).
     llvm_fixed_point = None
     llvm_binary_sha = None
     if args.mode == "full":
-        run_stage("llvm_split_s1", args.emlf, "llvm", "split")
-        l1_fused_bin = run_stage("llvm_fused_s1", args.emlf, "llvm", "fused", keep_bin=True)
-        run_stage("llvm_fused_s2", l1_fused_bin, "llvm", "fused")
-        l1_fused_bin.unlink(missing_ok=True)
+        def chain_llvm_split(emit):
+            l1_rec, _ = execute_stage("llvm_split_s1", args.emlf, "llvm", "split")
+            emit("llvm_split_s1", l1_rec)
+            return ("llvm_split_s1",)
+
+        def chain_llvm_fused(emit):
+            l1_rec, l1_bin = execute_stage("llvm_fused_s1", args.emlf, "llvm", "fused", keep_bin=True)
+            try:
+                emit("llvm_fused_s1", l1_rec)
+                l2_rec, _ = execute_stage("llvm_fused_s2", l1_bin, "llvm", "fused")
+            finally:
+                if l1_bin is not None:
+                    l1_bin.unlink(missing_ok=True)
+            emit("llvm_fused_s2", l2_rec)
+            return ("llvm_fused_s1", "llvm_fused_s2")
+
+        _run_chains_wave(
+            [("llvm_split", chain_llvm_split), ("llvm_fused", chain_llvm_fused)],
+            m4_workers,
+            coord,
+            on_stage_ready=record_stage_main,
+        )
+        verify_parts_ref(("llvm_split_s1", "llvm_fused_s1", "llvm_fused_s2"))
 
         require(stages["llvm_fused_s2"]["compiler_sha256"] == stages["llvm_fused_s1"]["binary_sha256"],
                 "M4 llvm_fused L2 compiler_sha256 != L1 binary_sha256")
@@ -778,13 +1276,14 @@ def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None):
         },
         "reference_parts_object_sha256": parts_ref,
         "crate_ids": sorted(stages["ncg_split_s1"]["crate_objects_sha256"].keys()),
-        "stages": stages,
+        "stages": _ordered_m4_stages(stages),
     }
     save_report(work, report)
     return report["m4"]
 
 
-def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None):
+def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None, coordinator=None):
+    coord = coordinator if coordinator is not None else _ProcessCoordinator()
     print(f"=== M3 ({args.mode}): 10-crate bidirectional mixed linking ===", flush=True)
     m3_dir = work / "m3"
     stages_dir = work / "stages"
@@ -794,8 +1293,9 @@ def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None):
         args.mlfpkg, args.emlf, args.clang, args.runtime, args.runner,
         m3_dir / "base-llvm", m3_cache, "llvm", "split", args.jobs,
         host_fmt, log_dir, "m3-base-llvm",
+        coordinator=coord,
     )
-    parts_llvm = smoke_test_emlf(Path(base_llvm["binary_path"]), host_fmt, target_triple, work, "m3-base-llvm")
+    parts_llvm = smoke_test_emlf(Path(base_llvm["binary_path"]), host_fmt, target_triple, work, "m3-base-llvm", coordinator=coord)
     shutil.rmtree(m3_dir / "base-llvm", ignore_errors=True)
     pure_llvm_arts = base_llvm["artifacts"]
     pure_llvm_bin = base_llvm["binary_sha256"]
@@ -819,8 +1319,9 @@ def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None):
             args.mlfpkg, args.emlf, args.clang, args.runtime, args.runner,
             m3_dir / "base-ncg", m3_cache, "mlf-ncg", "split", args.jobs,
             host_fmt, log_dir, "m3-base-ncg",
+            coordinator=coord,
         )
-        parts_ncg = smoke_test_emlf(Path(base_ncg["binary_path"]), host_fmt, target_triple, work, "m3-base-ncg")
+        parts_ncg = smoke_test_emlf(Path(base_ncg["binary_path"]), host_fmt, target_triple, work, "m3-base-ncg", coordinator=coord)
         require(parts_ncg == parts_ref, f"m3-base-ncg Parts.o mismatch: {parts_ncg} != {parts_ref}")
         shutil.rmtree(m3_dir / "base-ncg", ignore_errors=True)
         pure_ncg_arts = base_ncg["artifacts"]
@@ -876,6 +1377,7 @@ def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None):
             bdir, m3_cache, default_be, "split", args.jobs,
             host_fmt, log_dir, label,
             overrides=overrides,
+            coordinator=coord,
         )
         require(set(res["artifacts"].keys()) == set(crate_ids),
                 f"{label}: artifact crate set disagrees with target 10 crates")
@@ -913,7 +1415,7 @@ def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None):
         require(res["binary_sha256"] not in seen_binaries,
                 f"{label}: mixed binary hash unexpectedly matched a baseline or earlier combination")
         seen_binaries.add(res["binary_sha256"])
-        parts_sha = smoke_test_emlf(Path(res["binary_path"]), host_fmt, target_triple, work, label)
+        parts_sha = smoke_test_emlf(Path(res["binary_path"]), host_fmt, target_triple, work, label, coordinator=coord)
         require(parts_sha == parts_ref,
                 f"{label} ({override_map}): Parts.o sha {parts_sha} != {parts_ref}")
         cached_libs = sum(1 for k in crate_ids if k != ROOT_CRATE_ID and res["artifacts"][k]["cached"])
@@ -964,6 +1466,7 @@ def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None):
                 host_fmt, log_dir, warm_label,
                 overrides=overrides,
                 expect_all_cached=True,
+                coordinator=coord,
             )
             require(warm["link_key"] == res["link_key"] and warm["binary_sha256"] == res["binary_sha256"],
                     f"{warm_label}: warm rerun link_key/binary_sha256 differed from initial mixed build")
@@ -1002,7 +1505,7 @@ def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None):
     return report["m3"]
 
 
-def read_host_info(args):
+def read_host_info(args, m4_workers):
     clang_ver = subprocess.check_output([str(args.clang), "--version"], text=True).splitlines()[0]
     clang_triple = subprocess.check_output([str(args.clang), "-dumpmachine"], text=True).strip()
     seed_id = subprocess.check_output([str(args.emlf), "--implementation-identity"], text=True).strip()
@@ -1020,8 +1523,11 @@ def read_host_info(args):
         "machine": platform.machine(),
         "release": platform.release(),
         "cpu_count": os.cpu_count(),
+        "available_cpus": available_cpu_count(),
         "split_jobs": int(args.jobs),
         "fused_jobs": 1,
+        "m4_workers": int(m4_workers),
+        "m4_workers_explicit": args.m4_workers is not None,
         "gc_free_space_divisor": os.environ.get("GC_FREE_SPACE_DIVISOR", ""),
         "clang_version": clang_ver,
         "clang_triple": clang_triple,
@@ -1035,10 +1541,15 @@ def read_host_info(args):
 def render_summary(report):
     host = report["host"]
     mode = report.get("mode", "full")
+    worker_note = (
+        f"{host.get('m4_workers', 1)} (explicit)"
+        if host.get("m4_workers_explicit")
+        else f"{host.get('m4_workers', 1)} (auto)"
+    )
     lines = [
         f"## M3 & M4 Native Multi-Crate Verification Summary (`--mode {mode}`)",
         "",
-        f"- **Host**: `{host['system']} {host['machine']}` ({host['cpu_count']} CPUs, split `--jobs {host['split_jobs']}`, fused `--jobs {host['fused_jobs']}` without `--timeout`, `GC_FREE_SPACE_DIVISOR={host['gc_free_space_divisor'] or 'default'}`)",
+        f"- **Host**: `{host['system']} {host['machine']}` ({host['cpu_count']} CPUs / {host.get('available_cpus', host['cpu_count'])} available, split `--jobs {host['split_jobs']}`, fused `--jobs {host['fused_jobs']}` without `--timeout`, M4 chains `{worker_note}`, `GC_FREE_SPACE_DIVISOR={host['gc_free_space_divisor'] or 'default'}`)",
         f"- **Clang**: `{host['clang_version']}` (`{host['clang_triple']}`)",
         f"- **Seed**: `{host['seed_compiler_identity']}` (`{host['seed_compiler_sha256'][:12]}`)",
     ]
@@ -1092,7 +1603,7 @@ def render_summary(report):
     return "\n".join(lines) + "\n"
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--emlf", type=Path, required=True)
     parser.add_argument("--mlfpkg", type=Path, required=True)
@@ -1100,12 +1611,16 @@ def main():
     parser.add_argument("--runtime", type=Path, default=ROOT / "runtime/mlf_runtime.c")
     parser.add_argument("--clang", type=Path, default=Path(shutil.which("clang") or "/usr/bin/clang"))
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--m4-workers", type=int, choices=(1, 2), default=None,
+                        help="Concurrent M4 chains (1=serial, 2=split||fused; default auto within CPU budget)")
     parser.add_argument("--mode", choices=("pr", "full"), default="full")
     parser.add_argument("--ghc-receipt", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--skip-m3", action="store_true")
     parser.add_argument("--skip-m4", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    m4_workers = resolve_m4_workers(args.jobs, args.m4_workers)
 
     args.emlf = args.emlf.resolve()
     args.mlfpkg = args.mlfpkg.resolve()
@@ -1116,26 +1631,47 @@ def main():
         args.ghc_receipt = args.ghc_receipt.resolve()
 
     host_fmt, target_triple = host_spec()
-    host_info = read_host_info(args)
+    host_info = read_host_info(args, m4_workers)
+    coordinator = _ProcessCoordinator()
 
     def execute(work):
         report = {"complete": False, "mode": args.mode, "host": host_info, "m3": None, "m4": None}
         save_report(work, report)
         m3_cache = work / "m3" / "cache"
-        if not args.skip_m4:
-            run_m4(
-                work, args, host_fmt, target_triple, report,
-                m3_cache=m3_cache if not args.skip_m3 else None,
-            )
-        if not args.skip_m3:
-            run_m3(
-                work, args, host_fmt, target_triple, report,
-                m3_cache=m3_cache,
-                seed_m4=report["m4"],
-            )
-        report["complete"] = True
-        save_report(work, report)
-        print("\n" + render_summary(report), flush=True)
+        previous_handlers = _install_signal_handlers(coordinator)
+        try:
+            if not args.skip_m4:
+                run_m4(
+                    work, args, host_fmt, target_triple, report,
+                    m3_cache=m3_cache if not args.skip_m3 else None,
+                    m4_workers=m4_workers,
+                    coordinator=coordinator,
+                )
+            if not args.skip_m3:
+                run_m3(
+                    work, args, host_fmt, target_triple, report,
+                    m3_cache=m3_cache,
+                    seed_m4=report["m4"],
+                    coordinator=coordinator,
+                )
+            summary_text = publish_complete_report(work, report, coordinator)
+            print("\n" + summary_text, flush=True)
+        except _CancelledError:
+            if report.get("complete"):
+                report["complete"] = False
+                save_report(work, report)
+            sig = coordinator.signal_received
+            if sig is not None:
+                raise SystemExit(128 + int(sig))
+            raise
+        finally:
+            _restore_signal_handlers(previous_handlers)
+        sig = coordinator.signal_received
+        if sig is not None:
+            if report.get("complete"):
+                report["complete"] = False
+                save_report(work, report)
+            raise SystemExit(128 + int(sig))
 
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
