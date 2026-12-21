@@ -2837,11 +2837,250 @@ static NOINLINE void test_slot_fanout(void) {
     }
 }
 
+static inline int is_nursery_addr(const void *p) {
+    return mlf_nursery_span != 0 &&
+           ((uintptr_t)p - mlf_nursery_base) < mlf_nursery_span;
+}
+
+static inline uint64_t rd_u64_at(const void *base, size_t offset) {
+    uint64_t w = 0;
+    memcpy(&w, (const char *)base + offset, sizeof w);
+    return w;
+}
+
+static MlfValue *pr_r1_dummy_cb(MlfEnv *env, MlfValue *arg) {
+    (void)env;
+    return arg;
+}
+
+static MlfValue *pr_r1_busy_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    MlfValue *s0 = compact_slot_get(env, 0);
+    MlfValue *s1 = compact_slot_get(env, 1);
+    require(rd_small(mlf_field(s0, 0)) == 501, "BUSY compact capture 0");
+    require(rd_small(mlf_field(s1, 0)) == 502, "BUSY compact capture 1");
+    return mk_small(503);
+}
+
+static NOINLINE void build_c4_c6_roots(void) {
+    MlfValue *c4 = mlf_constructor_new(210, 4);
+    MlfValue *c6 = mlf_constructor_new(211, 6);
+    void *r4 = untag_val(c4);
+    void *r6 = untag_val(c6);
+    for (size_t i = 0; i < 4; ++i) wr_ptr_at(r4, 8u + i * 8u, mk_small((int64_t)(400 + i)));
+    for (size_t i = 0; i < 6; ++i) wr_ptr_at(r6, 8u + i * 8u, mk_small((int64_t)(600 + i)));
+    g_roots[0] = c4;
+    g_roots[1] = c6;
+}
+
+static NOINLINE void build_all_shapes_roots(void) {
+    /* Packed arity 1..8 */
+    g_roots[0] = mlf_constructor1(221, mk_small(1));
+    g_roots[1] = mlf_constructor2(222, mk_small(2), mk_small(3));
+    for (size_t ar = 3; ar <= 8; ++ar) {
+        MlfValue *c = mlf_constructor_new(220 + (int64_t)ar, ar);
+        void *rc = untag_val(c);
+        for (size_t j = 0; j < ar; ++j) wr_ptr_at(rc, 8u + j * 8u, mk_small((int64_t)(ar * 10 + j)));
+        g_roots[ar - 1] = c;
+    }
+    /* Compact THUNK & CLOSURE aux 1..5 */
+    for (size_t ax = 1; ax <= 5; ++ax) {
+        MlfValue *th = mlf_thunk_new(pr_r1_dummy_cb, ax);
+        MlfValue *cl = mlf_closure_new(pr_r1_dummy_cb, ax);
+        for (size_t j = 0; j < ax; ++j) {
+            compact_slot_set(th, j, mk_small((int64_t)(1000 + ax * 10 + j)));
+            compact_slot_set(untag_val(cl), j, mk_small((int64_t)(2000 + ax * 10 + j)));
+        }
+        g_roots[7 + ax] = th;  /* g_roots[8..12] */
+        g_roots[12 + ax] = cl; /* g_roots[13..17] */
+    }
+    g_roots[18] = mlf_application(mlf_closure(pr_r1_dummy_cb, NULL), mk_small(77));
+    /* Compact THUNK that transitions to BUSY (+8 pred + 2 inline captures) across Minor+Major GC */
+    MlfValue *busy_th = mlf_thunk_new(pr_r1_busy_cb, 2);
+    compact_slot_set(busy_th, 0, mlf_constructor1(229, mk_small(501)));
+    compact_slot_set(busy_th, 1, mlf_constructor1(230, mk_small(502)));
+    g_roots[19] = busy_th;
+}
+
+static NOINLINE void build_partial_pin_pair(uintptr_t *out_pin_a) {
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        MlfValue *a = mlf_constructor1(230, mk_small(11));
+        char *blk_a = mlf_nursery_fast.block_start;
+        char *lim_a = mlf_nursery_fast.limit;
+        if (!blk_a) {
+            *out_pin_a = (uintptr_t)a;
+            g_roots[20] = mlf_constructor1(231, mk_small(22));
+            return;
+        }
+        if ((uintptr_t)untag_val(a) < (uintptr_t)blk_a ||
+            (uintptr_t)untag_val(a) >= (uintptr_t)lim_a) {
+            continue;
+        }
+        if ((uintptr_t)lim_a - (uintptr_t)mlf_nursery_fast.cursor < 16u) {
+            continue;
+        }
+        MlfValue *b = mlf_constructor1(231, mk_small(22));
+        if (mlf_nursery_fast.block_start == blk_a &&
+            (uintptr_t)untag_val(b) >= (uintptr_t)blk_a &&
+            (uintptr_t)untag_val(b) < (uintptr_t)lim_a) {
+            *out_pin_a = (uintptr_t)a;
+            g_roots[20] = b;
+            return;
+        }
+    }
+    require(0, "failed to place A and B in same nursery block");
+}
+
+static NOINLINE void build_indirect_edge_cases(MlfValue *old_def, MlfValue *old_whnf) {
+    MlfValue *h_imm = mlf_hole(); mlf_fill(h_imm, mk_small(88));
+    MlfValue *h_whnf = mlf_hole(); mlf_fill(h_whnf, old_whnf);
+    MlfValue *h_def = mlf_hole(); mlf_fill(h_def, old_def);
+    MlfValue *nur_target = mlf_constructor1(240, mk_small(33));
+    MlfValue *h_nur = mlf_hole(); mlf_fill(h_nur, nur_target);
+    MlfValue *h_self = mlf_hole(); mlf_fill(h_self, h_self);
+    /* 64-hop chain */
+    MlfValue *chain = mk_small(64);
+    for (int i = 0; i < 64; ++i) {
+        MlfValue *h = mlf_hole();
+        mlf_fill(h, chain);
+        chain = h;
+    }
+    g_roots[21] = h_imm;
+    g_roots[22] = h_whnf;
+    g_roots[23] = h_def;
+    g_roots[24] = h_nur;
+    g_roots[25] = h_self;
+    g_roots[26] = chain;
+}
+
+static NOINLINE void test29_pr_r1_promo_stats_cli(void) {
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    require(mlf_nursery_span != 0, "promo-stats requires nursery enabled");
+    build_c4_c6_roots();
+    scrub_stack_16kb();
+    size_t old_before = mlf_gc_total_alloc_bytes();
+    mlf_nursery_collect_for_test();
+    size_t old_delta = mlf_gc_total_alloc_bytes() - old_before;
+    require(old_delta == 112u, "C4+C6 old slot bytes must equal 112");
+    old_before = mlf_gc_total_alloc_bytes();
+    mlf_nursery_collect_for_test();
+    require(mlf_gc_total_alloc_bytes() - old_before == 0u, "repeat GC must add 0 old bytes");
+    printf("old_delta=%zu\n", old_delta);
+}
+
+static NOINLINE void test29_pr_r1_multiclass_promo_pin_indirect_and_d13(void) {
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+
+    /* 1. Exact C4 + C6 accounting: 112 B slot (logical 96 B verified via promo-stats + MLF_GC_STATS=1). */
+    if (mlf_nursery_span != 0) {
+        build_c4_c6_roots();
+        scrub_stack_16kb();
+        size_t old_before = mlf_gc_total_alloc_bytes();
+        mlf_nursery_collect_for_test();
+        size_t old_delta = mlf_gc_total_alloc_bytes() - old_before;
+        require(old_delta == 112u, "C4+C6 old slot bytes must equal 112");
+        /* Duplicate FWD / already-promoted objects add 0 bytes! */
+        old_before = mlf_gc_total_alloc_bytes();
+        mlf_nursery_collect_for_test();
+        require(mlf_gc_total_alloc_bytes() - old_before == 0u, "repeat GC must add 0 old bytes");
+        /* Check D13 trailing 8B zeros on promoted C4 (+40) and C6 (+56). */
+        require(rd_u64_at(untag_val(g_roots[0]), 40u) == 0u, "C4 tail zero at +40");
+        require(rd_u64_at(untag_val(g_roots[1]), 56u) == 0u, "C6 tail zero at +56");
+    }
+
+    /* 2. All shapes (packed 1..8, compact THUNK/CLOSURE 1..5, APPLICATION, BUSY) + D13 tail zeros. */
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    build_all_shapes_roots();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    require(rd_small(mlf_field(g_roots[0], 0)) == 1, "packed1");
+    require(rd_small(mlf_field(g_roots[1], 1)) == 3, "packed2");
+    if (mlf_nursery_span != 0) {
+        require(rd_u64_at(untag_val(g_roots[1]), 24u) == 0u, "packed2 tail +24");
+        require(rd_u64_at(untag_val(g_roots[3]), 40u) == 0u, "packed4 tail +40");
+        require(rd_u64_at(untag_val(g_roots[5]), 56u) == 0u, "packed6 tail +56");
+        require(rd_u64_at(untag_val(g_roots[8]), 24u) == 0u, "thunk aux1 tail +24");
+        require(rd_u64_at(untag_val(g_roots[10]), 40u) == 0u, "thunk aux3 tail +40");
+        require(rd_u64_at(untag_val(g_roots[13]), 24u) == 0u, "closure aux1 tail +24");
+        require(rd_u64_at(untag_val(g_roots[15]), 40u) == 0u, "closure aux3 tail +40");
+        require(rd_u64_at(untag_val(g_roots[18]), 24u) == 0u, "application tail +24");
+    }
+    for (size_t ar = 3; ar <= 8; ++ar) {
+        require(rd_small(mlf_field(g_roots[ar - 1], ar - 1)) == (int64_t)(ar * 10 + ar - 1), "packed arity tail");
+    }
+    for (size_t ax = 1; ax <= 5; ++ax) {
+        MlfEnv *th_env = (MlfEnv *)((char *)untag_val(g_roots[7 + ax]) + 8u);
+        MlfEnv *cl_env = (MlfEnv *)((char *)untag_val(g_roots[12 + ax]) + 8u);
+        require(rd_small(compact_slot_get(th_env, ax - 1)) == (int64_t)(1000 + ax * 10 + ax - 1), "compact thunk slot");
+        require(rd_small(compact_slot_get(cl_env, ax - 1)) == (int64_t)(2000 + ax * 10 + ax - 1), "compact closure slot");
+    }
+    require(rd_small(mlf_force(g_roots[19])) == 503, "BUSY force with Minor+Major GC");
+
+    /* 3. INV-6: Partial pin in BLOCK_PINNED (A pinned on stack stays; B unpinned in same block moves!). */
+    if (mlf_nursery_span != 0) {
+        for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+        volatile uintptr_t pin_a = 0;
+        build_partial_pin_pair((uintptr_t *)&pin_a);
+        require(is_nursery_addr(g_roots[20]), "B starts in nursery");
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        require(is_nursery_addr((MlfValue *)pin_a), "pinned A stays in nursery");
+        require(!is_nursery_addr(g_roots[20]), "unpinned B in BLOCK_PINNED block MUST evacuate");
+        require(rd_small(mlf_field(g_roots[20], 0)) == 22, "B payload after evacuate");
+        require(rd_small(mlf_field((MlfValue *)pin_a, 0)) == 11, "pinned A stays valid");
+        pin_a = 0;
+        /* Major GC with nursery roots in same 2 MiB region (INV-7: old_trace_obj_hook must NOT use parent_chunk). */
+        mlf_gc_collect();
+        require(rd_small(mlf_field(g_roots[20], 0)) == 22, "B survives major GC");
+    }
+
+    /* 4. INV-6: 1-hop INDIRECT edge cases + 0B old-gen charge for non-nursery fold. */
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    g_roots[27] = mlf_thunk(pr_r1_dummy_cb, NULL);
+    g_roots[28] = mlf_string("old-ind-whnf", 12);
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test(); /* ensure old_def and old_whnf are promoted into old gen */
+    MlfValue *old_def = g_roots[27];
+    MlfValue *old_whnf = g_roots[28];
+    build_indirect_edge_cases(old_def, old_whnf);
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    if (mlf_nursery_span != 0) {
+        require(rd_small(g_roots[21]) == 88, "INDIRECT immediate");
+        require(g_roots[22] == old_whnf, "INDIRECT old WHNF folded");
+        require(g_roots[23] == old_def, "INDIRECT old deferred folded");
+    } else {
+        require(rd_small(mlf_force(g_roots[21])) == 88, "INDIRECT immediate (no nursery)");
+        require(mlf_force(g_roots[22]) == old_whnf, "INDIRECT old WHNF (no nursery)");
+        require(g_roots[23] != NULL, "INDIRECT old deferred (no nursery)");
+    }
+    require(rd_small(mlf_field(g_roots[24], 0)) == 33, "INDIRECT nursery movable");
+    require(g_roots[25] != NULL, "INDIRECT self loop");
+    require(rd_small(mlf_force(g_roots[26])) == 64, "INDIRECT 64-hop chain");
+
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    mlf_gc_collect();
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
     if (argc == 2 && strcmp(argv[1], "tenure") == 0) {
         mlf_register_roots(&g_roots[0], &g_roots[32]);
         test12_block_tenured();
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "promo-stats") == 0) {
+        mlf_register_roots(&g_roots[0], &g_roots[32]);
+        test29_pr_r1_promo_stats_cli();
         return 0;
     }
     const char *leak_env = getenv("MLF_OLDGEN_LEAK_TEST");
@@ -2886,6 +3125,7 @@ int main(int argc, char **argv) {
     test28_abi_v10_packed_ctor_16b_compact_busy_and_guards();
     test_interior_pin();
     test_slot_fanout();
+    test29_pr_r1_multiclass_promo_pin_indirect_and_d13();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif

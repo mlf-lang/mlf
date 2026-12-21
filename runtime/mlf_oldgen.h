@@ -316,13 +316,15 @@ _Static_assert(sizeof(OldAuxPrefix) == 16u && _Alignof(OldAuxPrefix) == 16u,
                "OldAuxPrefix must be 16B and 16B-aligned");
 
 typedef struct OldPoolCursor {
-    OldSpanMeta *span;
-    OldChunkHeader *chunk;
     char *bump_ptr;
     char *bump_end;
-    void *free_head;
+    char *span_start;
     uint16_t slot_size;
-    uint8_t mode; /* 0=none, 1=fresh_bump, 2=recycled_freelist */
+    uint8_t word_idx;
+    uint8_t mode; /* 0=none, 1=fresh_bump, 2=recycled_bitmap */
+    OldSpanMeta *span;
+    OldChunkHeader *chunk;
+    uint64_t free_bits[OLD_SPAN_BITMAP_WORDS];
 } OldPoolCursor;
 
 typedef struct OldSizePool {
@@ -967,14 +969,10 @@ static void old_flush_cursor(OldSizePool *pool) {
             }
         }
     } else if (cur->mode == 2u) {
-        /* Recycled freelist span: alloc_bits was batch-set to vmask; clear unused free_head slots! */
-        void *p = cur->free_head;
-        while (p) {
-            void *next = NULL;
-            memcpy(&next, p, sizeof next);
-            size_t g = ((uintptr_t)p & OLD_CHUNK_MASK) >> OLD_GRANULE_SHIFT;
-            ch->alloc_bits[g >> 6] &= ~(UINT64_C(1) << (g & 63u));
-            p = next;
+        /* Recycled bitmap span: free_bits[0..15] is the sole mutable truth.
+         * Restore alloc_bits = V & ~F (original live bits union popped bits). */
+        for (size_t w = 0; w < OLD_SPAN_BITMAP_WORDS; ++w) {
+            ch->alloc_bits[base_w + w] = vmask[w] & ~cur->free_bits[w];
         }
     }
 
@@ -1094,6 +1092,70 @@ static OldSpanMeta *old_acquire_free_span(OldSpanKind kind, uint8_t size_class) 
 /* Forward declaration for watermark trigger inside refill */
 static void old_collect_internal(void);
 
+static int old_activate_recycled_span(OldSizePool *pool, OldSpanMeta *sp) {
+    OldChunkHeader *ch = old_span_chunk(sp);
+    size_t base_w = (size_t)sp->span_idx * OLD_SPAN_BITMAP_WORDS;
+    const uint64_t *vmask = old_class_valid_mask[sp->size_class];
+    OldPoolCursor *cur = &pool->active;
+    uint8_t first_w = (uint8_t)OLD_SPAN_BITMAP_WORDS;
+    for (size_t w = 0; w < OLD_SPAN_BITMAP_WORDS; ++w) {
+        uint64_t fw = (~ch->alloc_bits[base_w + w]) & vmask[w];
+        cur->free_bits[w] = fw;
+        ch->alloc_bits[base_w + w] = vmask[w];
+        if (fw != 0u && first_w == OLD_SPAN_BITMAP_WORDS) {
+            first_w = (uint8_t)w;
+        }
+    }
+    if (MLF_UNLIKELY(first_w == OLD_SPAN_BITMAP_WORDS)) {
+        /* All valid slots already allocated: reclassify FULL and keep scanning. */
+        sp->state = OLD_SPAN_FULL;
+        sp->live_count = sp->capacity;
+        old_pool_push_span(pool, sp, OLD_BUCKET_FULL);
+        memset(cur, 0, sizeof(*cur));
+        return 0;
+    }
+    sp->state = OLD_SPAN_ACTIVE;
+    cur->span = sp;
+    cur->chunk = ch;
+    cur->bump_ptr = NULL;
+    cur->bump_end = NULL;
+    cur->span_start = old_span_start(ch, sp->span_idx);
+    cur->slot_size = sp->slot_size;
+    cur->word_idx = first_w;
+    cur->mode = 2u;
+    return 1;
+}
+
+static MLF_NOINLINE void *old_cursor_pop_recycled_next_word(OldPoolCursor *cur) {
+    uint32_t wi = (uint32_t)cur->word_idx;
+    if (wi < OLD_SPAN_BITMAP_WORDS) ++wi;
+    while (wi < OLD_SPAN_BITMAP_WORDS) {
+        uint64_t fw = cur->free_bits[wi];
+        if (fw != 0u) {
+            unsigned bit = old_ctz64(fw);
+            cur->free_bits[wi] = fw & (fw - 1u);
+            cur->word_idx = (uint8_t)wi;
+            return cur->span_start + ((((size_t)wi << 6) + bit) << OLD_GRANULE_SHIFT);
+        }
+        ++wi;
+    }
+    cur->word_idx = (uint8_t)OLD_SPAN_BITMAP_WORDS;
+    return NULL;
+}
+
+static inline void *old_cursor_pop_recycled(OldPoolCursor *cur) {
+    uint32_t wi = (uint32_t)cur->word_idx;
+    if (MLF_LIKELY(wi < OLD_SPAN_BITMAP_WORDS)) {
+        uint64_t fw = cur->free_bits[wi];
+        if (MLF_LIKELY(fw != 0u)) {
+            unsigned bit = old_ctz64(fw);
+            cur->free_bits[wi] = fw & (fw - 1u);
+            return cur->span_start + ((((size_t)wi << 6) + bit) << OLD_GRANULE_SHIFT);
+        }
+    }
+    return old_cursor_pop_recycled_next_word(cur);
+}
+
 static int old_refill_pool(OldSpanKind kind, uint8_t size_class) {
     OldSizePool *pool = &old_pools[kind][size_class];
     old_flush_cursor(pool);
@@ -1106,37 +1168,10 @@ static int old_refill_pool(OldSpanKind kind, uint8_t size_class) {
     }
 
     /* OPT-3 Most-Full-First: prefer partial_high, then partial_low, then fresh free span. */
-    OldSpanMeta *sp = old_pool_pop_span(pool, OLD_BUCKET_PARTIAL_HIGH);
-    if (!sp) sp = old_pool_pop_span(pool, OLD_BUCKET_PARTIAL_LOW);
-
-    if (sp) {
-        /* Lazy ctz64 freelist activation + batch alloc_bits set (OPT-1 & OPT-3). */
-        OldChunkHeader *ch = old_span_chunk(sp);
-        size_t base_w = (size_t)sp->span_idx * OLD_SPAN_BITMAP_WORDS;
-        const uint64_t *vmask = old_class_valid_mask[size_class];
-        char *sstart = old_span_start(ch, sp->span_idx);
-        void *head = NULL;
-        for (int w = (int)OLD_SPAN_BITMAP_WORDS - 1; w >= 0; --w) {
-            uint64_t free_w = (~ch->alloc_bits[base_w + (size_t)w]) & vmask[w];
-            while (free_w) {
-                unsigned bit = old_ctz64(free_w);
-                free_w &= free_w - 1u;
-                size_t g_in_span = ((size_t)w << 6) + bit;
-                void *slot = sstart + (g_in_span << OLD_GRANULE_SHIFT);
-                memcpy(slot, &head, sizeof head);
-                head = slot;
-            }
-            ch->alloc_bits[base_w + (size_t)w] = vmask[w];
-        }
-        sp->state = OLD_SPAN_ACTIVE;
-        pool->active.span = sp;
-        pool->active.chunk = ch;
-        pool->active.bump_ptr = NULL;
-        pool->active.bump_end = NULL;
-        pool->active.free_head = head;
-        pool->active.slot_size = sp->slot_size;
-        pool->active.mode = 2u;
-        return head != NULL;
+    OldSpanMeta *sp;
+    while ((sp = old_pool_pop_span(pool, OLD_BUCKET_PARTIAL_HIGH)) != NULL ||
+           (sp = old_pool_pop_span(pool, OLD_BUCKET_PARTIAL_LOW)) != NULL) {
+        if (old_activate_recycled_span(pool, sp)) return 1;
     }
 
     sp = old_acquire_free_span(kind, size_class);
@@ -1144,32 +1179,9 @@ static int old_refill_pool(OldSpanKind kind, uint8_t size_class) {
         /* Pre-OOM emergency collection (respecting P0-5 pre_major_gc hook!) */
         if (old_hooks.pre_major_gc) old_hooks.pre_major_gc();
         old_collect_internal();
-        sp = old_pool_pop_span(pool, OLD_BUCKET_PARTIAL_HIGH);
-        if (!sp) sp = old_pool_pop_span(pool, OLD_BUCKET_PARTIAL_LOW);
-        if (sp) {
-            OldChunkHeader *ch = old_span_chunk(sp);
-            size_t base_w = (size_t)sp->span_idx * OLD_SPAN_BITMAP_WORDS;
-            const uint64_t *vmask = old_class_valid_mask[size_class];
-            char *sstart = old_span_start(ch, sp->span_idx);
-            void *head = NULL;
-            for (int w = (int)OLD_SPAN_BITMAP_WORDS - 1; w >= 0; --w) {
-                uint64_t free_w = (~ch->alloc_bits[base_w + (size_t)w]) & vmask[w];
-                while (free_w) {
-                    unsigned bit = old_ctz64(free_w);
-                    free_w &= free_w - 1u;
-                    void *slot = sstart + ((((size_t)w << 6) + bit) << OLD_GRANULE_SHIFT);
-                    memcpy(slot, &head, sizeof head);
-                    head = slot;
-                }
-                ch->alloc_bits[base_w + (size_t)w] = vmask[w];
-            }
-            sp->state = OLD_SPAN_ACTIVE;
-            pool->active.span = sp;
-            pool->active.chunk = ch;
-            pool->active.free_head = head;
-            pool->active.slot_size = sp->slot_size;
-            pool->active.mode = 2u;
-            return head != NULL;
+        while ((sp = old_pool_pop_span(pool, OLD_BUCKET_PARTIAL_HIGH)) != NULL ||
+               (sp = old_pool_pop_span(pool, OLD_BUCKET_PARTIAL_LOW)) != NULL) {
+            if (old_activate_recycled_span(pool, sp)) return 1;
         }
         sp = old_acquire_free_span(kind, size_class);
     }
@@ -1181,7 +1193,8 @@ static int old_refill_pool(OldSpanKind kind, uint8_t size_class) {
     pool->active.chunk = ch;
     pool->active.bump_ptr = sstart;
     pool->active.bump_end = sstart + (size_t)sp->capacity * (size_t)sp->slot_size;
-    pool->active.free_head = NULL;
+    pool->active.span_start = sstart;
+    pool->active.word_idx = 0u;
     pool->active.slot_size = sp->slot_size;
     pool->active.mode = 1u;
     return 1;
@@ -1197,32 +1210,39 @@ static MLF_NOINLINE void *old_alloc_small_refill_uninit(OldSpanKind kind, uint8_
         p = cur->bump_ptr;
         cur->bump_ptr += slot_sz;
     } else {
-        p = cur->free_head;
-        void *next = NULL;
-        memcpy(&next, p, sizeof next);
-        cur->free_head = next;
+        p = old_cursor_pop_recycled(cur);
+        if (!p) old_oom("recycled span exhausted");
     }
     return p;
 }
 
+static inline void *old_alloc_from_cursor_cls(OldSpanKind kind, uint8_t cls) {
+    OldPoolCursor *cur = &old_pools[kind][cls].active;
+    if (MLF_LIKELY(cur->mode == 1u && cur->bump_ptr < cur->bump_end)) {
+        void *p = cur->bump_ptr;
+        cur->bump_ptr += old_class_sizes[cls];
+        return p;
+    }
+    if (cur->mode == 2u) {
+        uint32_t wi = (uint32_t)cur->word_idx;
+        if (MLF_LIKELY(wi < OLD_SPAN_BITMAP_WORDS)) {
+            uint64_t fw = cur->free_bits[wi];
+            if (MLF_LIKELY(fw != 0u)) {
+                unsigned bit = old_ctz64(fw);
+                cur->free_bits[wi] = fw & (fw - 1u);
+                return cur->span_start + ((((size_t)wi << 6) + bit) << OLD_GRANULE_SHIFT);
+            }
+        }
+        void *p = old_cursor_pop_recycled_next_word(cur);
+        if (MLF_LIKELY(p != NULL)) return p;
+    }
+    return old_alloc_small_refill_uninit(kind, cls);
+}
+
 static inline void *old_alloc_small_uninit(OldSpanKind kind, size_t size, size_t *out_slot_size) {
     uint8_t cls = old_class_for_size(size);
-    OldSizePool *pool = &old_pools[kind][cls];
-    OldPoolCursor *cur = &pool->active;
     uint16_t slot_sz = old_class_sizes[cls];
-    void *p = NULL;
-
-    if (MLF_LIKELY(cur->mode == 1u && cur->bump_ptr < cur->bump_end)) {
-        p = cur->bump_ptr;
-        cur->bump_ptr += slot_sz;
-    } else if (MLF_LIKELY(cur->mode == 2u && cur->free_head != NULL)) {
-        p = cur->free_head;
-        void *next = NULL;
-        memcpy(&next, p, sizeof next);
-        cur->free_head = next;
-    } else {
-        p = old_alloc_small_refill_uninit(kind, cls);
-    }
+    void *p = old_alloc_from_cursor_cls(kind, cls);
 
     old_bytes_since_gc += slot_sz;
     old_stats.total_alloc_bytes += slot_sz;
@@ -1231,45 +1251,27 @@ static inline void *old_alloc_small_uninit(OldSpanKind kind, size_t size, size_t
     return p;
 }
 
-/* Fast 16-byte OLD_SPAN_OBJ class-0 allocator for Minor GC promotion of
- * 1-field CONSTRUCTOR_PACKED (16B): skips size-class LUT and per-object
- * watermark checks (caller batch-accounts before Minor GC exits). */
-static inline void *old_promote_obj16_uninit(void) {
-    OldPoolCursor *cur = &old_pools[OLD_SPAN_OBJ][0].active;
-    if (MLF_LIKELY(cur->mode == 1u && cur->bump_ptr < cur->bump_end)) {
-        void *p = cur->bump_ptr;
-        cur->bump_ptr += 16u;
-        return p;
-    }
-    if (MLF_LIKELY(cur->mode == 2u && cur->free_head != NULL)) {
-        void *p = cur->free_head;
-        void *next = NULL;
-        memcpy(&next, p, sizeof next);
-        cur->free_head = next;
-        return p;
-    }
-    return old_alloc_small_refill_uninit(OLD_SPAN_OBJ, 0u);
+/* Fast 16/32/48/64-byte OLD_SPAN_OBJ class 0..3 allocators for Minor GC promotion:
+ * skip size-class LUT and per-object watermark checks (caller batch-accounts
+ * old_bytes_since_gc & old_stats.total_alloc_bytes before Minor GC exits). */
+static inline void *old_promote_obj_cls_uninit(uint8_t cls) {
+    return old_alloc_from_cursor_cls(OLD_SPAN_OBJ, cls);
 }
 
-/* Fast 32-byte OLD_SPAN_OBJ class-1 allocator for Minor GC promotion:
- * skips size-class LUT, *72 pool indexing, and per-object watermark checks
- * (caller batch-accounts old_bytes_since_gc & old_stats.total_alloc_bytes
- * before Minor GC exits and checks Major GC watermark). */
+static inline void *old_promote_obj16_uninit(void) {
+    return old_alloc_from_cursor_cls(OLD_SPAN_OBJ, 0u);
+}
+
 static inline void *old_promote_obj32_uninit(void) {
-    OldPoolCursor *cur = &old_pools[OLD_SPAN_OBJ][1].active;
-    if (MLF_LIKELY(cur->mode == 1u && cur->bump_ptr < cur->bump_end)) {
-        void *p = cur->bump_ptr;
-        cur->bump_ptr += 32u;
-        return p;
-    }
-    if (MLF_LIKELY(cur->mode == 2u && cur->free_head != NULL)) {
-        void *p = cur->free_head;
-        void *next = NULL;
-        memcpy(&next, p, sizeof next);
-        cur->free_head = next;
-        return p;
-    }
-    return old_alloc_small_refill_uninit(OLD_SPAN_OBJ, 1u);
+    return old_alloc_from_cursor_cls(OLD_SPAN_OBJ, 1u);
+}
+
+static inline void *old_promote_obj48_uninit(void) {
+    return old_alloc_from_cursor_cls(OLD_SPAN_OBJ, 2u);
+}
+
+static inline void *old_promote_obj64_uninit(void) {
+    return old_alloc_from_cursor_cls(OLD_SPAN_OBJ, 3u);
 }
 
 /* ============================================================================
@@ -1945,27 +1947,26 @@ static MLF_UNUSED_OK int old_is_live_obj_ptr(const void *raw_ptr) {
         const OldSpanMeta *sp = &ch->spans[off >> OLD_SPAN_SHIFT];
         if (sp->state == OLD_SPAN_FREE || sp->kind != OLD_SPAN_OBJ) return 0;
         char *sstart = old_span_start(ch, sp->span_idx);
-        if ((((uintptr_t)raw_ptr - (uintptr_t)sstart) % sp->slot_size) != 0u) return 0;
+        size_t span_off = (size_t)((uintptr_t)raw_ptr - (uintptr_t)sstart);
+        size_t usable_bytes = (size_t)sp->capacity * (size_t)sp->slot_size;
+        if (span_off >= usable_bytes || (span_off % sp->slot_size) != 0u) return 0;
+        size_t g_in_span = span_off >> OLD_GRANULE_SHIFT;
+        size_t w = g_in_span >> 6;
+        uint64_t bit = UINT64_C(1) << (g_in_span & 63u);
+        size_t base_w = (size_t)sp->span_idx * OLD_SPAN_BITMAP_WORDS;
         if (sp->state == OLD_SPAN_ACTIVE) {
             /* Check active cursor cleanly without mutating state */
             const OldPoolCursor *cur = &old_pools[OLD_SPAN_OBJ][sp->size_class].active;
             if (cur->span == sp && cur->mode == 1u) {
-                return (const char *)raw_ptr >= sstart && (const char *)raw_ptr < cur->bump_ptr;
+                return (const char *)raw_ptr < cur->bump_ptr;
             }
             if (cur->span == sp && cur->mode == 2u) {
-                /* Active recycled span: reject slots still sitting on free_head. */
-                void *fp = cur->free_head;
-                while (fp) {
-                    if (fp == raw_ptr) return 0;
-                    void *next = NULL;
-                    memcpy(&next, fp, sizeof next);
-                    fp = next;
-                }
-                return 1;
+                /* Active recycled span: valid start with alloc_bits set and free_bits clear. */
+                return (int)(((ch->alloc_bits[base_w + w] & bit) != 0u) &&
+                             ((cur->free_bits[w] & bit) == 0u));
             }
         }
-        size_t g = off >> OLD_GRANULE_SHIFT;
-        return (int)((ch->alloc_bits[g >> 6] >> (g & 63u)) & 1u);
+        return (int)((ch->alloc_bits[base_w + w] & bit) != 0u);
     }
     if (d == OLD_DIR_LARGE) {
         old_large_rebuild_index();
