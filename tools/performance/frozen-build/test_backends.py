@@ -482,6 +482,155 @@ class BackendTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dispatch.payload(darwin_missing_os, darwin_missing_os['head_sha'], '42')
 
+    def test_dispatch_mlf_ncg_dual_series_and_strict_isolation(self):
+        import json
+
+        def ncg_report(name='ncg-ok', *, os_name='linux', machine='x86_64',
+                       seed=audit.DIRECT, output=audit.DIRECT):
+            report = fixture(self.root / name, seed, output, os_name=os_name, machine=machine)
+            cohort = report['matrix']['rounds'][0]
+            cohort['ghc']['stages'][0]['name'] = 'ghc-o2-cold'
+            report['cold_build_a_ghc'] = cohort['ghc']
+            for lane, stage_name in (('hosted_split', 'hosted-cold-build'),
+                                     ('native_split', 'native-cold-build')):
+                cohort['head'][lane]['stages'][0]['name'] = stage_name
+            report['cold_build_head_hosted_mlf'] = cohort['head']['hosted_fused']
+            report['cold_build_head_native_mlf'] = cohort['head']['native_split']
+            return report
+
+        good = ncg_report('ncg-dispatch-ok')
+        # Strict cross-series isolation: mlf-ncg report MUST NEVER dispatch to mlf-main-push.
+        with self.assertRaises(ValueError):
+            dispatch.payload(good, good['head_sha'], '9001')
+        with self.assertRaises(ValueError):
+            dispatch.payload(good, good['head_sha'], '9001', backend=audit.LLVM)
+
+        raw = dispatch.payload(good, good['head_sha'], '9001', backend=audit.DIRECT)
+        self.assertLess(len(raw.encode()), 65535)
+        self.assertNotIn(str(self.root), raw)
+        self.assertNotIn('argv', raw)
+        envelope = json.loads(raw)
+        self.assertEqual(envelope['event_type'], 'mlf-main-push-ncg')
+        self.assertEqual(envelope['client_payload']['sha'], good['head_sha'])
+        self.assertEqual(envelope['client_payload']['run_id'], '9001')
+        compact = envelope['client_payload']['report']
+        self.assertEqual(compact['seed_backend'], audit.DIRECT)
+        self.assertEqual(compact['output_backend'], audit.DIRECT)
+        self.assertEqual(compact['host'], {'os': 'linux', 'machine': 'x86_64',
+                                           'scheduling': 'linux-affinity', 'cpu_pinned': 0})
+        self.assertNotIn('cpu_model', compact['host'])
+        self.assertEqual(compact['head_producer']['output_backend'], audit.DIRECT)
+        self.assertEqual(compact['native_producer']['seed_backend'], audit.DIRECT)
+        self.assertEqual(compact['native_producer']['output_backend'], audit.DIRECT)
+        self.assertEqual(compact['split_projection'], CONFIG['split_projection'])
+        row, = compact['matrix']['rounds']
+        self.assertEqual(compact['cold_build_a_ghc'], row['ghc'])
+        self.assertNotIn('output_backend', row['ghc'])
+        self.assertEqual(row['ghc']['stages'][0]['name'], 'ghc-o2-cold')
+        self.assertEqual(compact['cold_build_head_hosted_mlf'], row['head']['hosted_fused'])
+        self.assertEqual(compact['cold_build_head_native_mlf'], row['head']['native_split'])
+        for lane, run in row['head'].items():
+            self.assertEqual(run['output_backend'], audit.DIRECT)
+            if lane.endswith('_fused'):
+                self.assertEqual([s['name'].rsplit(':', 1)[-1] for s in run['stages']],
+                                 ['source-to-object', 'native-link'])
+                self.assertIn('program_o', run['artifacts'])
+                self.assertNotIn('program_ll', run['artifacts'])
+                self.assertNotIn('llvm', run['artifacts'])
+                self.assertNotIn('objects', run['artifacts'])
+            else:
+                expected_stage = 'hosted-cold-build' if lane == 'hosted_split' else 'native-cold-build'
+                self.assertEqual([s['name'] for s in run['stages']], [expected_stage])
+                self.assertEqual(run['artifacts']['objects']['count'], CONFIG['frozen_source']['crate_count'])
+                self.assertNotIn('llvm', run['artifacts'])
+                self.assertNotIn('program_ll', run['artifacts'])
+
+        # CLI --backend=mlf-ncg and --backend=llvm routing.
+        report_path = self.root / 'ncg-report.json'
+        report_path.write_text(json.dumps(good), encoding='utf-8')
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = dispatch.main(['--backend', 'mlf-ncg', '--report', str(report_path),
+                                '--sha', good['head_sha'], '--run-id', '9001'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(buf.getvalue()), envelope)
+        with self.assertRaises(ValueError):
+            dispatch.main(['--backend', 'llvm', '--report', str(report_path),
+                           '--sha', good['head_sha'], '--run-id', '9001'])
+
+        # Reject LLVM / mixed / Darwin / aarch64 / unsupported backend on mlf-main-push-ncg.
+        for name, factory in [
+                ('pure-llvm', lambda: ncg_report('ncg-bad-llvm', seed=audit.LLVM, output=audit.LLVM)),
+                ('mixed-seed', lambda: ncg_report('ncg-bad-seed', seed=audit.LLVM, output=audit.DIRECT)),
+                ('mixed-out', lambda: ncg_report('ncg-bad-out', seed=audit.DIRECT, output=audit.LLVM)),
+                ('darwin-arm64', lambda: ncg_report('ncg-bad-mac', os_name='darwin', machine='arm64')),
+                ('linux-aarch64', lambda: ncg_report('ncg-bad-arm', os_name='linux', machine='aarch64'))]:
+            with self.subTest(rejected=name), self.assertRaises(ValueError):
+                bad = factory()
+                dispatch.payload(bad, bad['head_sha'], '9001', backend=audit.DIRECT)
+
+        # Reject invalid backend selector, bad SHA (including matched malformed head_sha),
+        # bad run_id, error/base_sha/type mutations, and cross-backend LLVM single-field conflicts.
+        with self.assertRaises(ValueError):
+            dispatch.payload(good, good['head_sha'], '9001', backend='cpp-ncg')
+        for bad_run_id in ('', '0', '-5', 'abc', True):
+            with self.subTest(bad_run_id=bad_run_id), self.assertRaises(ValueError):
+                dispatch.payload(good, good['head_sha'], bad_run_id, backend=audit.DIRECT)
+        for label, mutator in [
+                ('cpu_model', lambda r: r['host'].update(cpu_model='AMD EPYC')),
+                ('missing_os', lambda r: r['host'].pop('os')),
+                ('missing_machine', lambda r: r['host'].pop('machine')),
+                ('missing_scheduling', lambda r: r['host'].pop('scheduling')),
+                ('ghc_stage', lambda r: r['matrix']['rounds'][0]['ghc']['stages'][0].update(name='ghc')),
+                ('ghc_backend', lambda r: r['matrix']['rounds'][0]['ghc'].update(output_backend=audit.DIRECT)),
+                ('split_stage', lambda r: r['matrix']['rounds'][0]['head']['hosted_split']['stages'][0].update(name='cold-d-head')),
+                ('objects_count', lambda r: r['matrix']['rounds'][0]['head']['native_split']['artifacts']['objects'].update(count=9)),
+                ('fused_program_ll', lambda r: r['matrix']['rounds'][0]['head']['hosted_fused']['artifacts'].update(program_ll={'bytes': 10})),
+                ('split_llvm', lambda r: r['matrix']['rounds'][0]['head']['native_split']['artifacts'].update(llvm={'bytes': 10, 'count': 10})),
+                ('top_backend_llvm', lambda r: r.update(backend=audit.LLVM)),
+                ('bad_ghc_version', lambda r: r['head_producer'].update(ghc_version='9.12.2')),
+                ('bad_schema', lambda r: r.update(schema='frozen-build-report-v0')),
+                ('non_empty_error', lambda r: r.update(error='post-step failure')),
+                ('passed_string_false', lambda r: r['evaluation'].update(passed='false')),
+                ('complete_string_true', lambda r: r.update(complete='true')),
+                ('non_none_base_sha', lambda r: r.update(base_sha='a' * 40))]:
+            bad = deepcopy(good)
+            mutator(bad)
+            with self.subTest(ncg_mutation=label), self.assertRaises(ValueError):
+                dispatch.payload(bad, bad['head_sha'], '9001', backend=audit.DIRECT)
+
+        # Matched malformed SHA must be rejected even when report['head_sha'] == sha.
+        for target_be, sample in ((audit.LLVM, ncg_report('bad-sha-llvm', seed=audit.LLVM, output=audit.LLVM)),
+                                  (audit.DIRECT, deepcopy(good))):
+            bad_sha = 'not-a-40-char-hex-sha'
+            sample['head_sha'] = bad_sha
+            with self.subTest(malformed_sha_backend=target_be), self.assertRaises(ValueError):
+                dispatch.payload(sample, bad_sha, '9001', backend=target_be)
+
+        # P1-1 + P2-3: LLVM dispatch accepts legal program_o + program_ll coexistence,
+        # and rejects contradictory single-field backend annotations, error/base_sha/string bools.
+        llvm_good = ncg_report('llvm-dispatch-ok', seed=audit.LLVM, output=audit.LLVM)
+        llvm_payload = json.loads(dispatch.payload(llvm_good, llvm_good['head_sha'], '9002', backend=audit.LLVM))
+        self.assertEqual(llvm_payload['event_type'], 'mlf-main-push')
+        hosted_arts = llvm_payload['client_payload']['report']['matrix']['rounds'][0]['head']['hosted_fused']['artifacts']
+        self.assertIn('program_ll', hosted_arts)
+        self.assertIn('program_o', hosted_arts)
+        for label, mutator in [
+                ('top_seed_backend_ncg', lambda r: r.update(seed_backend=audit.DIRECT)),
+                ('top_backend_ncg', lambda r: r.update(backend=audit.DIRECT)),
+                ('top_ncg_tool', lambda r: r.update(ncg=NCG)),
+                ('native_fused_backend_ncg', lambda r: r['matrix']['rounds'][0]['head']['native_fused'].update(backend=audit.DIRECT)),
+                ('ghc_backend_ncg', lambda r: r['matrix']['rounds'][0]['ghc'].update(output_backend=audit.DIRECT)),
+                ('bad_schema', lambda r: r.update(schema='frozen-build-report-v0')),
+                ('non_empty_error', lambda r: r.update(error='post-step failure')),
+                ('passed_string_false', lambda r: r['evaluation'].update(passed='false')),
+                ('complete_string_true', lambda r: r.update(complete='true')),
+                ('non_none_base_sha', lambda r: r.update(base_sha='a' * 40))]:
+            bad = deepcopy(llvm_good)
+            mutator(bad)
+            with self.subTest(llvm_mutation=label), self.assertRaises(ValueError):
+                dispatch.payload(bad, bad['head_sha'], '9002', backend=audit.LLVM)
+
     def test_native_linux_x86_64_forwards_target_to_pack_trace(self):
         import json
         import struct

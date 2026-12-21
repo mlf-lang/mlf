@@ -25,9 +25,10 @@ process.on('uncaughtExceptionMonitor', error => {
   if (active) releaseTestEvent(suite, {id: active, status: 'fail', detail: String(error)});
 });
 const ci = readWorkflow('ci'), qualify = readWorkflow('native-qualification'), release = readWorkflow('platform-release'),
-  frozenBench = readWorkflow('frozen-build-benchmark'), bootstrap = readWorkflow('bootstrap');
+  frozenBench = readWorkflow('frozen-build-benchmark'), frozenBenchNcg = readWorkflow('frozen-build-benchmark-ncg'),
+  bootstrap = readWorkflow('bootstrap'), nightly = readWorkflow('nightly-qualification');
 const requiredJobs = ['metadata', 'ghc-o2', 'backends-suite', 'routine-checks', 'parity-checks', 'lifecycle-checks',
-  'llvm-control', 'win64-ncg-bundle', 'win64-ncg-qualify', 'native', 'native-parity', 'native-lifecycle', 'optimizer',
+  'llvm-control', 'ncg-x86_64-m3-m4', 'win64-ncg-bundle', 'win64-ncg-qualify', 'native', 'native-parity', 'native-lifecycle', 'optimizer',
   'windows-runtime', 'native-runtime', 'async-language', 'frozen-build-benchmark'];
 const context = github => ({github, matrix: {optimization: '2', suite: 'routine', os: 'ubuntu-24.04'}});
 
@@ -80,6 +81,26 @@ check('required-checks', () => {
   assert.ok(attest.run.includes('LLVM emission') && attest.run.includes('program.ll'));
   assert.ok(attest.run.includes('initial-suite-build-report.json') && attest.run.includes('pending-publications'));
   assert.ok(!/^\s*assert\b/m.test(attest.run), 'llvm-control attestation must not rely on removable Python assert statements');
+  const m3m4 = job(ci, 'ncg-x86_64-m3-m4');
+  assert.deepEqual(list(m3m4.needs), ['ghc-o2']);
+  assert.equal(m3m4['runs-on'], 'ubuntu-24.04');
+  assert.equal(m3m4.outputs.verified, '${{ steps.qualify.outputs.verified }}');
+  const m3m4Step = commandStep(m3m4, 'tests/ncg-x86_64-m3-m4/run.py');
+  assert.match(m3m4Step.run, /--mode\s+pr\b/);
+  assert.ok(m3m4Step.run.includes('.m3.combinations_verified == 4')
+    && m3m4Step.run.includes('.command_count == 0')
+    && m3m4Step.run.includes('.source_label')
+    && m3m4Step.run.includes('verified=passed'));
+  assert.ok(!steps(job(ci, 'routine-checks')).some(step => (step.run || '').includes('tests/ncg-x86_64-m3-m4/run.py')),
+    'routine-checks must delegate M3/M4 to the parallel ncg-x86_64-m3-m4 job');
+  const nightlyM3M4 = job(nightly, 'ncg-x86_64-m3-m4-full');
+  assert.equal(nightlyM3M4['runs-on'], 'ubuntu-24.04');
+  const nightlyM3M4Step = commandStep(nightlyM3M4, 'tests/ncg-x86_64-m3-m4/run.py');
+  assert.match(nightlyM3M4Step.run, /--mode\s+full\b/);
+  assert.ok(nightlyM3M4Step.run.includes('.m3.combinations_verified == 20')
+    && nightlyM3M4Step.run.includes('.command_count == 0')
+    && nightlyM3M4Step.run.includes('.source_label')
+    && nightlyM3M4Step.run.includes('.m4.fixed_point.llvm_fused_l1_eq_l2 == true'));
   const winBundle = job(ci, 'win64-ncg-bundle'), winQualify = job(ci, 'win64-ncg-qualify');
   assert.deepEqual(list(winBundle.needs), ['ghc-o2']);
   assert.equal(winBundle['runs-on'], 'ubuntu-24.04');
@@ -410,12 +431,12 @@ check('async-platforms', () => {
   for (const os of ['Linux','macOS']) for (const required of ['true','false','']) {
     assert.equal(selected(archive,{steps:{[scope.id]:{outputs:{required}}},runner:{os}}),os === 'Linux' && required !== 'false');
   }
-  for (const name of ['native-runtime','windows-runtime','native','frozen-build-benchmark','win64-ncg-bundle','win64-ncg-qualify']) {
+  for (const name of ['native-runtime','windows-runtime','native','frozen-build-benchmark','ncg-x86_64-m3-m4','win64-ncg-bundle','win64-ncg-qualify']) {
     assert.ok(!steps(job(ci,name)).some(step => (step.run || '').includes('async-change-scope')));
   }
 });
 check('native-and-publishing', () => {
-  for (const workflow of [ci,qualify,frozenBench]) {
+  for (const workflow of [ci,qualify,frozenBench,frozenBenchNcg,nightly]) {
     assert.equal(workflow.permissions.contents,'read');
     for (const [id,entry] of Object.entries(workflow.jobs)) {
       assert.ok(!entry['continue-on-error']);
@@ -435,8 +456,19 @@ check('native-and-publishing', () => {
   assert.ok(frozenBench.on.workflow_dispatch);
   assert.equal(frozenBench.permissions.actions, 'read');
   assert.equal(frozenBench.concurrency['cancel-in-progress'], false);
+  assert.deepEqual(Object.keys(frozenBench.jobs), ['benchmark'],
+    'LLVM frozen-build-benchmark.yml must remain an independent single-job workflow');
+  assert.deepEqual(Object.keys(frozenBenchNcg.on), ['push'],
+    'frozen-build-benchmark-ncg.yml must trigger on main pushes only');
+  assert.deepEqual(frozenBenchNcg.on.push.branches, ['main']);
+  assert.equal(frozenBenchNcg.permissions.actions, 'read');
+  assert.equal(frozenBenchNcg.concurrency['cancel-in-progress'], false);
+  assert.deepEqual(Object.keys(frozenBenchNcg.jobs), ['benchmark-ncg'],
+    'mlf-ncg trend must run in its own independent workflow/run_id');
   const benchCi = job(ci, 'frozen-build-benchmark');
   const benchMain = job(frozenBench, 'benchmark');
+  const benchNcg = job(frozenBenchNcg, 'benchmark-ncg');
+  const nightlyNcg = job(nightly, 'ncg-x86_64-m3-m4-full');
   // A different worker count makes the builder discard verified O2 objects.
   for (const hit of ['', 'false', 'true']) {
     const prepare = owner => {
@@ -448,7 +480,7 @@ check('native-and-publishing', () => {
       return successfulCalls(step.run, {env: {VERIFIED_OBJECTS: verified}});
     };
     const published = prepare(job(ci, 'ghc-o2'));
-    for (const consumer of [benchCi, benchMain]) assert.deepEqual(prepare(consumer), published);
+    for (const consumer of [benchCi, benchMain, benchNcg, nightlyNcg]) assert.deepEqual(prepare(consumer), published);
   }
   const gate = commandStep(benchCi, 'tools/performance/frozen-build/benchmark.py');
   assert.ok(!gate.run.includes('--full-matrix'), 'Keep the matrix off the PR gate');
@@ -496,9 +528,32 @@ check('native-and-publishing', () => {
   assert.equal(selected(mainDispatch, {github: {event_name: 'push', ref: 'refs/heads/main'}, inputs: {backend: 'mlf-ncg'}, success: () => true}), false);
   assert.equal(selected(mainDispatch, {github: {event_name: 'workflow_dispatch', ref: 'refs/heads/main'}, inputs: {backend: 'llvm'}, success: () => true}), false);
   assert.equal(selected(mainDispatch, {github: {event_name: 'workflow_dispatch', ref: 'refs/heads/main'}, inputs: {backend: 'mlf-ncg'}, success: () => true}), false);
+  assert.ok(!mainDispatch.run.includes('mlf-ncg') && !mainDispatch.run.includes('mlf-main-push-ncg'),
+    'LLVM frozen-build-benchmark.yml dispatch must stay isolated from mlf-ncg');
+
+  // Independent mlf-ncg trend workflow runs on main pushes only and dispatches mlf-main-push-ncg.
+  const ncgRun = commandStep(benchNcg, 'tools/performance/frozen-build/benchmark.py');
+  const ncgCalls = successfulCalls(ncgRun.run, {env: {GITHUB_STEP_SUMMARY: '/step-summary'}});
+  assert.equal(ncgCalls.length, 1);
+  assert.ok(ncgCalls[0].argv.includes('--full-matrix'));
+  assert.equal(ncgCalls[0].argv[ncgCalls[0].argv.indexOf('--mode') + 1], 'trend');
+  assert.equal(ncgCalls[0].argv[ncgCalls[0].argv.indexOf('--seed-backend') + 1], 'mlf-ncg');
+  assert.equal(ncgCalls[0].argv[ncgCalls[0].argv.indexOf('--output-backend') + 1], 'mlf-ncg');
+  const ncgUpload = actionStep(benchNcg, 'actions/upload-artifact');
+  assert.equal(render(ncgUpload.with.name, {github: {run_id: '7', run_attempt: '1'}}), 'frozen-build-trend-ncg-7-1');
+  const ncgDispatch = commandStep(benchNcg, 'tools/performance/frozen-build/dispatch.py');
+  assert.equal(selected(ncgDispatch, {github: {event_name: 'push', ref: 'refs/heads/main'}, success: () => true}), true);
+  assert.equal(selected(ncgDispatch, {github: {event_name: 'push', ref: 'refs/heads/topic'}, success: () => true}), false);
+  assert.equal(selected(ncgDispatch, {github: {event_name: 'workflow_dispatch', ref: 'refs/heads/main'}, success: () => true}), false);
+  assert.match(ncgDispatch.run, /tools\/performance\/frozen-build\/dispatch\.py\s+--backend=mlf-ncg\b/);
+  assert.ok(ncgDispatch.run.includes('"mlf-main-push-ncg"'));
   const trendGroup = run_id => render(frozenBench.concurrency.group,
     {github: {ref: 'refs/heads/main', run_id, run_attempt: 1}});
+  const ncgTrendGroup = run_id => render(frozenBenchNcg.concurrency.group,
+    {github: {ref: 'refs/heads/main', run_id, run_attempt: 1}});
   assert.notEqual(trendGroup(1), trendGroup(2), 'Later main pushes must not replace pending measurements');
+  assert.notEqual(ncgTrendGroup(1), ncgTrendGroup(2), 'Later main pushes must not replace pending mlf-ncg measurements');
+  assert.notEqual(trendGroup(1), ncgTrendGroup(1), 'LLVM and mlf-ncg trend concurrency groups must be disjoint');
   for (const [event_name, labels] of [['pull_request', []], ['pull_request', [{name:'ci:full'}]], ['merge_group', []], ['push', []], ['workflow_dispatch', []]]) {
     for (const windows_runtime_only of [false, true]) {
       const expected = event_name === 'pull_request'

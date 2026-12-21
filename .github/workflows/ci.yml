@@ -613,23 +613,6 @@ jobs:
           test "$out" = "$(printf '%s\n%s' -15 -15)"
           out="$("$probe_dir/parts-profile" 4)"
           test "$out" = "$(printf '28\n28')"
-      - name: Qualify Linux x86_64 NCG M3 mixed linking and M4 cold self-host
-        if: matrix.preparation == 'routine'
-        timeout-minutes: 45
-        run: |
-          set -euo pipefail
-          source tools/release/native-environment.sh
-          toolset="$PWD/.mlf-build/shared-ghc/bin"
-          rm -rf "$PWD/.mlf-build/ncg-x86_64-m3-m4"
-          python3 -B tests/ncg-x86_64-m3-m4/run.py \
-            --emlf "$toolset/emlf" \
-            --mlfpkg "$toolset/mlfpkg" \
-            --runner "$toolset/mlf-build-runner" \
-            --runtime "$PWD/runtime/mlf_runtime.c" \
-            --ghc-receipt "$PWD/.mlf-build/shared-ghc/receipt.json" \
-            --jobs 2 \
-            --output "$PWD/.mlf-build/ncg-x86_64-m3-m4"
-          cat "$PWD/.mlf-build/ncg-x86_64-m3-m4/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Qualify exact maintained Figure12 fixtures
         id: routine_fixtures
         if: matrix.preparation == 'routine'
@@ -1009,10 +992,6 @@ jobs:
             .mlf-build/guest-state-laws/**/*.log
             .mlf-build/guest-state-laws/**/*.stdout
             .mlf-build/guest-state-laws/**/*.stderr
-            .mlf-build/ncg-x86_64-m3-m4/report.json
-            .mlf-build/ncg-x86_64-m3-m4/summary.md
-            .mlf-build/ncg-x86_64-m3-m4/stages/*.json
-            .mlf-build/ncg-x86_64-m3-m4/logs/*.stderr.log
   routine-checks:
     name: *smoke_name
     needs: ghc-o2
@@ -1603,6 +1582,101 @@ jobs:
             .mlf-build/llvm-control/backends/selected/backends/matrix-compact-gc/rows.jsonl
             .mlf-build/llvm-control/backends/selected/backends/matrix-compact-gc/*.observation.json
             .mlf-build/llvm-control/backends/selected/backends/suite-build/build-report.json
+  ncg-x86_64-m3-m4:
+    name: Linux x86_64 NCG M3/M4 (PR)${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
+    needs: ghc-o2
+    if: *shared_scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SHARED_ID: ${{ needs.ghc-o2.outputs.shared_id }}
+      SHARED_DIGEST: ${{ needs.ghc-o2.outputs.shared_digest }}
+    outputs:
+      verified: ${{ steps.qualify.outputs.verified }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/shared-ghc-receive
+        with:
+          install: 'false'
+          optimization: '2'
+          shared-id: ${{ env.SHARED_ID }}
+          shared-digest: ${{ env.SHARED_DIGEST }}
+      - name: Verify GHC O2 producer and build scheduler runner
+        run: |
+          set -euo pipefail
+          . tools/release/native-environment.sh
+          jq -e '.complete == true and .producer_host == "GHC" and .typecheck_only == false' .mlf-build/shared-ghc/receipt.json
+          clang -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o "$PWD/.mlf-build/shared-ghc/bin/mlf-build-runner"
+      - name: Qualify Linux x86_64 NCG M3 mixed linking and M4 cold self-host (PR mode)
+        id: qualify
+        run: |
+          set -euo pipefail
+          . tools/release/native-environment.sh
+          toolset="$PWD/.mlf-build/shared-ghc/bin"
+          rm -rf "$PWD/.mlf-build/ncg-x86_64-m3-m4"
+          mkdir -p "$PWD/.mlf-build/ncg-x86_64-m3-m4"
+          python3 -B tests/ncg-x86_64-m3-m4/run.py \
+            --mode pr \
+            --emlf "$toolset/emlf" \
+            --mlfpkg "$toolset/mlfpkg" \
+            --runner "$toolset/mlf-build-runner" \
+            --runtime "$PWD/runtime/mlf_runtime.c" \
+            --ghc-receipt "$PWD/.mlf-build/shared-ghc/receipt.json" \
+            --jobs 2 \
+            --output "$PWD/.mlf-build/ncg-x86_64-m3-m4"
+          cat "$PWD/.mlf-build/ncg-x86_64-m3-m4/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          jq -e '
+            .complete == true
+            and .mode == "pr"
+            and .m3.expected_combinations == 4
+            and .m3.combinations_verified == 4
+            and (.m3.cases | type == "array" and length == 4)
+            and (.m3.cases | all(
+              (.label | type == "string" and length > 0)
+              and (.link_key | type == "string" and length > 0)
+              and (.binary_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+            ))
+            and ((.m3.cases | map(.label) | unique | length) == 4)
+            and ((.m3.cases | map(.root_backend) | map(select(. == "llvm")) | length) == 2)
+            and ((.m3.cases | map(.root_backend) | map(select(. == "mlf-ncg")) | length) == 2)
+            and .m3.expected_warm_reruns == 2
+            and (.m3.warm_reruns | type == "array" and length == 2)
+            and ((.m3.warm_reruns | map(.label) | unique | length) == 2)
+            and ((.m3.warm_reruns | map(.source_label) | unique | length) == 2)
+            and ((.m3.warm_reruns | map(.root_backend) | sort) == ["llvm", "mlf-ncg"])
+            and (
+              (.m3.cases | map({key: .label, value: {link_key, binary_sha256, root_backend}}) | from_entries) as $cases
+              | (.m3.warm_reruns | all(
+                  (.label | type == "string" and length > 0)
+                  and (.source_label | type == "string" and length > 0)
+                  and (.link_key | type == "string" and length > 0)
+                  and (.binary_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+                  and .command_count == 0
+                  and ($cases[.source_label] != null)
+                  and .link_key == $cases[.source_label].link_key
+                  and .binary_sha256 == $cases[.source_label].binary_sha256
+                  and .root_backend == $cases[.source_label].root_backend
+                ))
+            )
+            and .m4.fixed_point.ncg_split_s1_eq_s2 == true
+            and .m4.fixed_point.ncg_fused_s1_eq_s2 == true
+            and .m4.fixed_point.ncg_split_eq_fused == true
+            and (.m4.stages | keys | sort) == ["ncg_fused_s1", "ncg_fused_s2", "ncg_split_s1", "ncg_split_s2"]
+          ' "$PWD/.mlf-build/ncg-x86_64-m3-m4/report.json"
+          echo 'verified=passed' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: ncg-x86_64-m3-m4-evidence-${{ github.run_attempt }}
+          include-hidden-files: true
+          retention-days: 14
+          path: |
+            .mlf-build/ncg-x86_64-m3-m4/report.json
+            .mlf-build/ncg-x86_64-m3-m4/summary.md
+            .mlf-build/ncg-x86_64-m3-m4/stages/*.json
+            .mlf-build/ncg-x86_64-m3-m4/logs/*.stderr.log
   win64-ncg-bundle:
     name: Prepare Windows x86_64 NCG bundle${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
     needs: ghc-o2
@@ -1777,7 +1851,7 @@ jobs:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Manual CI summary' || (github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full') && 'Unrelated PR label' || 'PR gate' }}
     if: always() && github.event_name != 'workflow_dispatch' && (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full')
     # Matrix status covers job failures. The outputs identify the backend and optimizer selections that finished.
-    needs: [metadata, ghc-o2, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, native-runtime, async-language, frozen-build-benchmark, llvm-control, win64-ncg-bundle, win64-ncg-qualify]
+    needs: [metadata, ghc-o2, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, native-runtime, async-language, frozen-build-benchmark, llvm-control, ncg-x86_64-m3-m4, win64-ncg-bundle, win64-ncg-qualify]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1787,7 +1861,7 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "ncg-x86_64-m3-m4", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
             and all(.[]; .result == "skipped")
           ' <<< "$CHECKS"
           printf '%s\n' 'The ci:skip PR label skipped the CI test jobs.' >> "$GITHUB_STEP_SUMMARY"
@@ -1798,21 +1872,21 @@ jobs:
           ASYNC_OPT_IN: ${{ contains(github.event.pull_request.labels.*.name, 'ci:async-parity') }}
         run: |
           jq -e '
-            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "ncg-x86_64-m3-m4", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
             and all(."ghc-o2", .metadata, ."native-runtime", ."windows-runtime"; .result == "success")
             and (if env.ASYNC_OPT_IN == "true" then ."async-language".result == "success" else ."async-language".result == "skipped" end)
-            and all(."backends-suite", ."frozen-build-benchmark", ."lifecycle-checks", ."llvm-control", .native, ."native-lifecycle", ."native-parity", .optimizer, ."parity-checks", ."routine-checks", ."win64-ncg-bundle", ."win64-ncg-qualify"; .result == "skipped")
+            and all(."backends-suite", ."frozen-build-benchmark", ."lifecycle-checks", ."llvm-control", .native, ."native-lifecycle", ."native-parity", ."ncg-x86_64-m3-m4", .optimizer, ."parity-checks", ."routine-checks", ."win64-ncg-bundle", ."win64-ncg-qualify"; .result == "skipped")
           ' <<< "$CHECKS"
-          printf '%s\n' 'Fast PR gate passed (GHC build + language smoke, C runtime/ASan, Windows runtime, fast metadata/policy). Full 22-job suite runs in Merge Queue or when labeled ci:full.' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' 'Fast PR gate passed (GHC build + language smoke, C runtime/ASan, Windows runtime, fast metadata/policy). Full 23-job suite runs in Merge Queue or when labeled ci:full.' >> "$GITHUB_STEP_SUMMARY"
       - name: Require every merge check to succeed
         if: github.event_name != 'pull_request' || (!contains(github.event.pull_request.labels.*.name, 'ci:skip') && contains(github.event.pull_request.labels.*.name, 'ci:full'))
         env:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "ncg-x86_64-m3-m4", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
             and all(.[]; .result == "success")
-            and all(."routine-checks", ."parity-checks", ."lifecycle-checks", ."llvm-control", ."win64-ncg-qualify"; .outputs == {"verified":"passed"})
+            and all(."routine-checks", ."parity-checks", ."lifecycle-checks", ."llvm-control", ."ncg-x86_64-m3-m4", ."win64-ncg-qualify"; .outputs == {"verified":"passed"})
             and (.native.outputs == {"shard_1":"1", "shard_4":"4"})
             and (."native-parity".outputs == {"shard_2":"2"})
             and (."native-lifecycle".outputs == {"shard_3":"3"})

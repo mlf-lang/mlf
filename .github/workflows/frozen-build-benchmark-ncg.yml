@@ -1,0 +1,90 @@
+name: Frozen build benchmark (mlf-ncg)
+# Track cold-build compilation cost of the pinned frozen MLF compiler closure on
+# main with the direct mlf-ncg seed and output backend in an independent run.
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  # Keep each main revision, including pending runs during a burst of merges.
+  group: frozen-build-benchmark-ncg-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
+jobs:
+  benchmark-ncg:
+    name: Frozen cold builds (mlf-ncg — GHC, hosted and native MLF × direct and split)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/shared-ghc-install
+      - name: Restore verified module candidates for O2 producer
+        id: objects
+        uses: ./.github/actions/shared-ghc-cache
+        with:
+          kind: objects
+          operation: restore
+          optimization: '2'
+      - name: Build the current O2 GHC-hosted producer
+        env:
+          VERIFIED_OBJECTS: ${{ steps.objects.outputs.hit }}
+        run: |
+          objects=()
+          if [[ "$VERIFIED_OBJECTS" == true ]]; then objects+=(--object-cache "$RUNNER_TEMP/prior-objects"); fi
+          python3 tools/shared/build.py --bootstrap-only --optimization 2 --ghc-jobs 4 --build-dir .mlf-build/shared-ghc "${objects[@]}"
+      - name: Run same-machine cold builds on frozen MLF source (mlf-ncg)
+        run: |
+          python3 -B tools/performance/frozen-build/benchmark.py \
+            run \
+            --mode trend \
+            --full-matrix \
+            --seed-backend mlf-ncg \
+            --output-backend mlf-ncg \
+            --producer .mlf-build/shared-ghc \
+            --config tools/performance/frozen-build/config.json \
+            --output .mlf-build/frozen-build-benchmark \
+            --step-summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: frozen-build-trend-ncg-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          retention-days: 90
+          path: |
+            .mlf-build/frozen-build-benchmark/report.json
+            .mlf-build/frozen-build-benchmark/summary.md
+            .mlf-build/frozen-build-benchmark/**/*.rts.stats
+            .mlf-build/frozen-build-benchmark/**/*.stderr
+            .mlf-build/frozen-build-benchmark/**/ghc.stdout
+            .mlf-build/frozen-build-benchmark/setup/base-producer-build.log
+            .mlf-build/frozen-build-benchmark/setup/*native/native-producer*.json
+            .mlf-build/frozen-build-benchmark/setup/*native/native-producer-build.stdout
+            .mlf-build/frozen-build-benchmark/setup/*native/seed/bootstrap.json
+            .mlf-build/frozen-build-benchmark/setup/*native/seed/build-report.json
+            .mlf-build/frozen-build-benchmark/**/cold-*/build.plan
+            .mlf-build/frozen-build-benchmark/**/cold-*/**/crate.spec
+            .mlf-build/frozen-build-benchmark/**/cold-*/*-cold-build.json
+            .mlf-build/frozen-build-benchmark/**/cold-*/*-cold-build.stdout
+            .mlf-build/frozen-build-benchmark/**/cold-*/source/**/*.json
+            .mlf-build/frozen-build-benchmark/**/cold-*/products/**/*.json
+            .mlf-build/frozen-build-benchmark/**/cold-*/**/*.queries
+      - name: Trigger mlf-perf mlf-ncg benchmark dispatch
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          PERF_REPO_DISPATCH_TOKEN: ${{ secrets.PERF_REPO_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$PERF_REPO_DISPATCH_TOKEN" ]; then
+            echo "::notice::PERF_REPO_DISPATCH_TOKEN is not configured; skipping mlf-perf mlf-ncg dispatch."
+            exit 0
+          fi
+          payload=$(python3 -B tools/performance/frozen-build/dispatch.py --backend=mlf-ncg)
+          jq -e '.event_type == "mlf-main-push-ncg"' <<< "$payload" >/dev/null
+          curl --fail-with-body --silent --show-error -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${PERF_REPO_DISPATCH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/mlf-lang/mlf-perf/dispatches" \
+            -d "$payload"
