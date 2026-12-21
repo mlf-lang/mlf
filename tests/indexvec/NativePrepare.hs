@@ -18,18 +18,24 @@ import qualified Bootstrap.NCG as NCG
 import qualified Bootstrap.NCG.Arm64.Frame as Arm64Frame
 import qualified Bootstrap.NCG.Arm64.Lower as Arm64Lower
 import qualified Bootstrap.NCG.Arm64.Physical as Arm64Phys
+import qualified Bootstrap.NCG.Arm64.Select as Arm64Select
+import qualified Bootstrap.NCG.Machine as Arm64Machine
 import qualified Bootstrap.NCG.MachineVerify as ArmVerify
 import qualified Bootstrap.NCG.X86_64.Lower as X64Lower
+import qualified Bootstrap.NCG.X86_64.Machine as X64Machine
 import qualified Bootstrap.NCG.X86_64.Physical as X64Phys
+import qualified Bootstrap.NCG.X86_64.Select as X64Select
 import qualified Bootstrap.Native.Builder as Build
 import qualified Bootstrap.Native.Case as Case
 import qualified Bootstrap.Native.Closure as Closure
+import qualified Bootstrap.Native.Helpers as NativeHelpers
 import Bootstrap.Native.LowIR
 import qualified Bootstrap.Native.Lower as Lower
 import qualified Bootstrap.Native.Prepare as N
 import Bootstrap.Native.Runtime (Signature (..), runtimeSignature)
 import qualified Bootstrap.Native.Specialize as Specialize
 import Bootstrap.Native.Verify (verifyLow, verifyLowWithPolicy)
+import qualified Bootstrap.Native.Verify as Verify
 import qualified Bootstrap.Native.Workers as W
 import qualified Bootstrap.RuntimeIR as IR
 import qualified Bootstrap.Set as S
@@ -292,6 +298,7 @@ run = do
   checkCaseLayouts
   checkTailPadding
   checkWaveB1Invariants
+  checkWaveB2aInvariants
 
 -- An executable direct import can have no local boxed closure at all.
 -- Lowering a delayed unary application must still call its static target
@@ -329,13 +336,13 @@ checkDirectCalls = do
   assert
     "apply only the surplus argument to the returned closure"
     ( overRefs == expected
-        && filter (`elem` ["provider_w_0", "mlf_apply1"]) (bodyCalls over)
-          == ["provider_w_0", "mlf_apply1"]
+        && filter (`elem` ["provider_w_0", "mlf.apply.1"]) (bodyCalls over)
+          == ["provider_w_0", "mlf.apply.1"]
     )
   (under, underRefs) <- lower library (IM.singleton 1 0) 2 unary
   assert
     "a partial application uses the imported closure"
-    (null underRefs && "mlf_apply1" `elem` bodyCalls under)
+    (null underRefs && "mlf.apply.1" `elem` bodyCalls under)
 
 -- A strict field must contain the result of the force operation. Keeping
 -- the original pointer can expose an indirection to a different crate
@@ -410,7 +417,7 @@ checkStrictConstructors = do
   partial <- lower (IR.mkApp wrapper [x, y])
   assert
     "a partial strict wrapper is a normal closure application"
-    ("mlf_apply2" `elem` calls (bodyCode partial))
+    ("mlf.apply.2" `elem` calls (bodyCode partial))
   -- The public prefix includes strict wrapper facts even when the private
   -- entry cannot see the constructor hidden behind an imported closure.
   let name = T.XName 10 "makeRecord"
@@ -2769,3 +2776,381 @@ checkWaveB1Invariants = do
         gotShapes = (shapeOf 890020, shapeOf 890021, shapeOf 890060, shapeOf 890061)
     assert ("R2 P2-3 MixedABI exact slot shapes got=" ++ show gotShapes) $
       gotShapes == (Just (7, 9, 0, 8), Just (7, 9, 5, 0), Just (4, 0, 0, 0), Just (0, 4, 0, 0))
+
+checkWaveB2aInvariants :: IO ()
+checkWaveB2aInvariants = do
+  let sig name = case runtimeSignature name of
+        T.Nothing -> NativeHelpers.helperSignature name
+        found -> found
+      verifyFn fn = checked (verifyLow sig fn)
+      countSym sym fn = length [() | s <- NativeHelpers.referencedSymbols fn, H.unpack s == sym]
+      hasSelect (LowFunction _ _ _ _ blks) = any (\(LowBlock _ _ ops _) -> any (\op -> case op of LSelect {} -> True; _ -> False) ops) blks
+
+  -- 1. P1-1: Cross-block dominator known elimination (diamond + nested branches)
+  --    at both default budget and specializeWith 0.
+  do
+    let diamond =
+          LowFunction
+            "b2a.diamond"
+            False
+            [(0, LGc), (1, LI1)]
+            [LGc]
+            [ LowBlock 0 [] [NativeHelpers.helperCall 2 "mlf.force" [LReg 0]] (LBranch (LReg 1) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock 1 [] [NativeHelpers.helperCall 3 "mlf.force" [LReg 0]] (LJump (LowEdge 3 [LReg 3])),
+              LowBlock 2 [] [NativeHelpers.helperCall 4 "mlf.force" [LReg 0]] (LJump (LowEdge 3 [LReg 4])),
+              LowBlock 3 [(5, LGc)] [NativeHelpers.helperCall 6 "mlf.force" [LReg 0]] (LRet [LReg 6])
+            ]
+        opt = Specialize.specialize diamond
+        opt0 = Specialize.specializeWith 0 diamond
+    mapM_ verifyFn [diamond, opt, opt0]
+    assert "B2a diamond eliminates all 3 dominated forces (default budget)" (countSym "mlf.force.deferred" opt == 1 && countSym "mlf.force" opt == 0)
+    assert "B2a diamond eliminates all 3 dominated forces (specializeWith 0)" (countSym "mlf.force" opt0 == 1 && countSym "mlf.force.deferred" opt0 == 0)
+
+  -- 2. P1-1: Loop header must NOT inherit latch facts; backedge with block params.
+  do
+    let loopFn =
+          LowFunction
+            "b2a.loop"
+            False
+            [(0, LGc), (1, LGc), (2, LI1)]
+            [LGc]
+            [ LowBlock 0 [] [] (LJump (LowEdge 1 [LReg 0])),
+              LowBlock
+                1
+                [(3, LGc)]
+                [ NativeHelpers.helperCall 4 "mlf.force" [LReg 0],
+                  NativeHelpers.helperCall 5 "mlf.force" [LReg 1]
+                ]
+                (LBranch (LReg 2) (LowEdge 2 [LReg 5]) (LowEdge 3 [])),
+              LowBlock 2 [(6, LGc)] [] (LRet [LReg 6]),
+              LowBlock
+                3
+                []
+                [ NativeHelpers.helperCall 7 "mlf.force" [LReg 0],
+                  NativeHelpers.helperCall 8 "mlf.force" [LReg 1]
+                ]
+                (LJump (LowEdge 1 [LReg 7]))
+            ]
+        opt = Specialize.specialize loopFn
+    mapM_ verifyFn [loopFn, opt]
+    -- Entry 0 does not force; header 1 forces %0 and %1 (2 dynamic forces);
+    -- latch 3 is dominated by header 1 so both forces in 3 are reused (0 extra forces).
+    assert "B2a loop header forces both args and latch reuses both without leaking back" (countSym "mlf.force.deferred" opt == 2)
+
+  -- 3. P1-1: Irreducible 2-entry loop + non-dominated sibling join.
+  do
+    let irred =
+          LowFunction
+            "b2a.irred"
+            False
+            [(0, LGc), (1, LGc), (2, LGc), (3, LI1)]
+            [LGc]
+            [ LowBlock 0 [] [NativeHelpers.helperCall 4 "mlf.force" [LReg 0]] (LBranch (LReg 3) (LowEdge 1 [LReg 4]) (LowEdge 2 [LReg 4])),
+              LowBlock
+                1
+                [(5, LGc)]
+                [ NativeHelpers.helperCall 6 "mlf.force" [LReg 0],
+                  NativeHelpers.helperCall 7 "mlf.force" [LReg 1]
+                ]
+                (LBranch (LReg 3) (LowEdge 2 [LReg 7]) (LowEdge 3 [LReg 6])),
+              LowBlock
+                2
+                [(8, LGc)]
+                [ NativeHelpers.helperCall 9 "mlf.force" [LReg 0],
+                  NativeHelpers.helperCall 10 "mlf.force" [LReg 2]
+                ]
+                (LBranch (LReg 3) (LowEdge 1 [LReg 10]) (LowEdge 3 [LReg 9])),
+              LowBlock
+                3
+                [(11, LGc)]
+                [ NativeHelpers.helperCall 12 "mlf.force" [LReg 1],
+                  NativeHelpers.helperCall 13 "mlf.force" [LReg 0]
+                ]
+                (LRet [LReg 12])
+            ]
+        opt = Specialize.specialize irred
+    mapM_ verifyFn [irred, opt]
+    -- %0 forced once in 0 (reused in 1, 2, 3); %1 forced in 1 and 3 (not dominated); %2 forced in 2. Total = 4.
+    assert "B2a irreducible CFG reuses entry dominator only and keeps non-dominated forces" (countSym "mlf.force.deferred" opt == 4)
+
+  -- 4. P1-1: comparisonBranch exports ONLY pre-fusion known (no leak of dest/flag)
+  --    and rejects fusion when comparison result or flag is passed as an edge arg.
+  do
+    let cmpDom =
+          LowFunction
+            "b2a.cmpDom"
+            False
+            [(0, LGc), (1, LGc)]
+            [LGc]
+            [ LowBlock
+                0
+                []
+                [ NativeHelpers.helperCall 2 "mlf.force" [LReg 0],
+                  LCall [(3, LGc)] (LSymbol "mlf_lt_int") [(LGc, LReg 2), (LGc, LReg 1)],
+                  LCmp 4 LGc LEq (LReg 3) (LImm 6)
+                ]
+                (LBranch (LReg 4) (LowEdge 1 []) (LowEdge 2 [])),
+              LowBlock 1 [] [NativeHelpers.helperCall 5 "mlf.force" [LReg 0]] (LRet [LReg 5]),
+              LowBlock 2 [] [NativeHelpers.helperCall 6 "mlf.force" [LReg 2]] (LRet [LReg 6])
+            ]
+        cmpDomOpt = Specialize.specialize cmpDom
+        cmpEdgeArg =
+          LowFunction
+            "b2a.cmpEdgeArg"
+            False
+            [(0, LGc), (1, LGc)]
+            [LGc]
+            [ LowBlock
+                0
+                []
+                [ LCall [(2, LGc)] (LSymbol "mlf_lt_int") [(LGc, LReg 0), (LGc, LReg 1)],
+                  LCmp 3 LGc LEq (LReg 2) (LImm 6)
+                ]
+                (LBranch (LReg 3) (LowEdge 1 [LReg 2]) (LowEdge 2 [])),
+              LowBlock 1 [(4, LGc)] [] (LRet [LReg 4]),
+              LowBlock 2 [] [] (LRet [LImm 2])
+            ]
+        cmpEdgeOpt = Specialize.specialize cmpEdgeArg
+    mapM_ verifyFn [cmpDom, cmpDomOpt, cmpEdgeArg, cmpEdgeOpt]
+    assert "B2a comparisonBranch fuses without leaking dest/flag while still propagating pre-fusion known" (not (hasSelect cmpDomOpt) && countSym "mlf.force.deferred" cmpDomOpt == 1)
+    assert "B2a comparisonBranch refuses fusion when comparison result is an edge argument" (hasSelect cmpEdgeOpt)
+
+  -- 5. P1-1 / R1 P1-A: Malformed / negative / duplicate / unreachable / missing-target CFGs
+  --    (including single-block and multi-block dynamic force where missing label == next)
+  --    are returned untouched so Specialize can never swallow missing edges into new blocks.
+  do
+    let blockShape (LowFunction _ _ _ _ blks) =
+          [ (lbl, length ops, case t of LJump (LowEdge dst _) -> Just dst; _ -> Nothing)
+            | LowBlock lbl _ ops t <- blks
+          ]
+        missingSingle =
+          LowFunction
+            "b2a.missingNextSingle"
+            False
+            [(0, LGc)]
+            [LGc]
+            [LowBlock 0 [] [NativeHelpers.helperCall 1 "mlf.force" [LReg 0]] (LJump (LowEdge 1 []))]
+        missingMulti =
+          LowFunction
+            "b2a.missingNextMulti"
+            False
+            [(0, LGc)]
+            [LGc]
+            [ LowBlock 0 [] [NativeHelpers.helperCall 1 "mlf.force" [LReg 0]] (LJump (LowEdge 1 [])),
+              LowBlock 1 [] [] (LJump (LowEdge 2 []))
+            ]
+        negSingle =
+          LowFunction "b2a.negSingle" False [(0, LGc)] [LGc] [LowBlock (-1) [] [NativeHelpers.helperCall 1 "mlf.force" [LReg 0]] (LRet [LReg 1])]
+        malformed =
+          [ missingSingle,
+            missingMulti,
+            negSingle,
+            LowFunction "b2a.negLbl" False [] [] [LowBlock (-1) [] [] (LRet []), LowBlock 0 [] [] (LRet [])],
+            LowFunction "b2a.dupLbl" False [] [] [LowBlock 0 [] [] (LJump (LowEdge 1 [])), LowBlock 1 [] [] (LRet []), LowBlock 1 [] [] (LRet [])],
+            LowFunction "b2a.unknown" False [] [] [LowBlock 0 [] [] (LJump (LowEdge 99 []))],
+            LowFunction "b2a.unreach" False [] [] [LowBlock 0 [] [] (LRet []), LowBlock 5 [] [] (LRet [])]
+          ]
+    forM_ malformed $ \bad -> do
+      let after = Specialize.specialize bad
+      errBefore <- expectError (verifyLow sig bad)
+      errAfter <- expectError (verifyLow sig after)
+      assert "B2a malformed CFG is returned untouched by Specialize" (blockShape after == blockShape bad && errAfter == errBefore)
+      pure ()
+    let startsWith [] _ = True
+        startsWith _ [] = False
+        startsWith (a : as) (b : bs) = a == b && startsWith as bs
+        hasSub needle [] = null needle
+        hasSub needle hay@(_ : xs) = startsWith needle hay || hasSub needle xs
+    forM_ [missingSingle, missingMulti] $ \bad -> do
+      err <- expectError (verifyLow sig (Specialize.specialize bad))
+      assert ("B2a missing-target-equals-next fails with unknown block: " ++ err) (hasSub "unknown block" err)
+
+  -- 6. P1-1: Late-join deep chain (N=5000) + wide fan-out/fan-in (W=3000) under 2 MiB stack.
+  do
+    let n = 5000 :: H.Int
+        joinLbl = n + 1
+        chainBlocks =
+          LowBlock 0 [] [NativeHelpers.helperCall 2 "mlf.force" [LReg 0]] (LBranch (LReg 1) (LowEdge 1 []) (LowEdge joinLbl []))
+            : [LowBlock i [] [] (LJump (LowEdge (i + 1) [])) | i <- [1 .. n]]
+            ++ [LowBlock joinLbl [] [NativeHelpers.helperCall 3 "mlf.force" [LReg 0]] (LRet [LReg 3])]
+        chainFn = LowFunction "b2a.lateJoin" False [(0, LGc), (1, LI1)] [LGc] chainBlocks
+        chainMap = IM.fromList [(i, b) | b@(LowBlock i _ _ _) <- chainBlocks]
+    (rpo, inc) <- checked (Verify.domOrder 0 chainMap)
+    let idoms = Verify.domParents 0 (drop 1 rpo) inc
+        chainOpt = Specialize.specialize chainFn
+    assert "B2a late-join deep chain idom(join) == 0 and rank forced" $
+      case IM.lookup joinLbl idoms of
+        T.Just (Verify.DomLink r p) -> p == 0 && r > 0
+        T.Nothing -> False
+    assert "B2a late-join deep chain eliminates dominated force at join" (countSym "mlf.force.deferred" chainOpt == 1)
+
+    let w = 3000 :: H.Int
+        fanJoin = w + 1
+        fanBlocks =
+          LowBlock 0 [] [NativeHelpers.helperCall 2 "mlf.force" [LReg 0]] (LSwitch LI64 (LReg 1) [(i, LowEdge i []) | i <- [1 .. w]] (LowEdge fanJoin []))
+            : [LowBlock i [] [] (LJump (LowEdge fanJoin [])) | i <- [1 .. w]]
+            ++ [LowBlock fanJoin [] [NativeHelpers.helperCall 3 "mlf.force" [LReg 0]] (LRet [LReg 3])]
+        fanFn = LowFunction "b2a.wideFan" False [(0, LGc), (1, LI64)] [LGc] fanBlocks
+        fanMap = IM.fromList [(i, b) | b@(LowBlock i _ _ _) <- fanBlocks]
+    (fanRpo, fanInc) <- checked (Verify.domOrder 0 fanMap)
+    let fanIdoms = Verify.domParents 0 (drop 1 fanRpo) fanInc
+        fanOpt = Specialize.specialize fanFn
+    assert "B2a wide fan-out/fan-in idom(join) == 0 and eliminates dominated force" $
+      (case IM.lookup fanJoin fanIdoms of T.Just (Verify.DomLink r p) -> p == 0 && r > 0; T.Nothing -> False)
+        && countSym "mlf.force.deferred" fanOpt == 1
+
+  -- 7. P1-1 / R1 P2-2: Per-category Budget locks exact LTryBump batches (6+6+3),
+  --    LOverflow count (10), and exact boundary transitions at forceFuel=1024 and scalarFuel=256.
+  do
+    let tryBumps (LowFunction _ _ _ _ blks) = [(bytes, mask) | LowBlock _ _ _ (LTryBump bytes mask _ _) <- blks]
+        addOverflows (LowFunction _ _ _ _ blks) =
+          length [() | LowBlock _ _ ops _ <- blks, LOverflow _ _ LAdd _ _ <- ops]
+        allocs = [NativeHelpers.helperCall (100 + i) "mlf.construct.1" [LImm 7, LReg 0] | i <- [0 .. 19]]
+        forces = [NativeHelpers.helperCall (200 + i) "mlf.force" [LReg i] | i <- [0 .. 29]]
+        adds = [LCall [(300 + i, LGc)] (LSymbol "mlf_add_int") [(LGc, LReg (200 + i)), (LGc, LImm 3)] | i <- [0 .. 9]]
+        budgetFn =
+          LowFunction
+            "b2a.budget"
+            False
+            [(i, LGc) | i <- [0 .. 29]]
+            [LGc]
+            [LowBlock 0 [] (allocs ++ forces ++ adds) (LRet [LReg 309])]
+        budgetOpt = Specialize.specialize budgetFn
+    mapM_ verifyFn [budgetFn, budgetOpt]
+    assert
+      "B2a separate budgets lock exact 6+6+3 LTryBump batches, 30 inline forces, and 10 LOverflow LAdd"
+      ( tryBumps budgetOpt == [(96, 63), (96, 63), (48, 7)]
+          && addOverflows budgetOpt == 10
+          && countSym "mlf.force.deferred" budgetOpt == 30
+          && countSym "mlf.force" budgetOpt == 0
+          && countSym "mlf.integer.8" budgetOpt == 0
+      )
+    -- Boundary check: 1024 vs 1025 distinct dynamic forces (forceFuel = 1024).
+    let mkForces k =
+          LowFunction
+            "b2a.forceBound"
+            False
+            [(i, LGc) | i <- [0 .. k - 1]]
+            [LGc]
+            [LowBlock 0 [] [NativeHelpers.helperCall (k + i) "mlf.force" [LReg i] | i <- [0 .. k - 1]] (LRet [LReg (2 * k - 1)])]
+        f1024 = Specialize.specialize (mkForces 1024)
+        f1025 = Specialize.specialize (mkForces 1025)
+    assert
+      "B2a forceFuel=1024 boundary: 1024 all inline, 1025 leaves 1 mlf.force"
+      ( countSym "mlf.force.deferred" f1024 == 1024
+          && countSym "mlf.force" f1024 == 0
+          && countSym "mlf.force.deferred" f1025 == 1024
+          && countSym "mlf.force" f1025 == 1
+      )
+    -- Boundary check: 128 vs 129 non-folding mlf_add_int calls (scalarFuel = 256, cost 2 each).
+    let mkAdds k =
+          LowFunction
+            "b2a.scalarBound"
+            False
+            [(0, LGc)]
+            [LGc]
+            [LowBlock 0 [] [LCall [(i + 1, LGc)] (LSymbol "mlf_add_int") [(LGc, LReg i), (LGc, LImm 3)] | i <- [0 .. k - 1]] (LRet [LReg k])]
+        a128 = Specialize.specialize (mkAdds 128)
+        a129 = Specialize.specialize (mkAdds 129)
+    assert
+      "B2a scalarFuel=256 boundary: 128 all inline LOverflow, 129 leaves 1 mlf.integer.8"
+      ( addOverflows a128 == 128
+          && countSym "mlf.integer.8" a128 == 0
+          && addOverflows a129 == 128
+          && countSym "mlf.integer.8" a129 == 1
+      )
+
+  -- 8. P1-3 / R1 P2-1: Production raw helpers AND specialized helpers lower & verify across all 4 ABIs,
+  --    and mlf.construct.{1,2} guard unsigned cursor <= limit against subtraction wraparound.
+  do
+    let targetNames = ["mlf.construct.1", "mlf.construct.2", "mlf.apply.1", "mlf.apply.2", "mlf.eq.string", "mlf.compare.string"]
+        helpers = [fn | fn <- NativeHelpers.helperDefinitions, H.unpack (NativeHelpers.helperName fn) `elem` targetNames]
+        hasCursorLeLimit (LowFunction _ _ _ _ blks) =
+          any (\(LowBlock _ _ ops _) -> any (\op -> case op of LCmp _ LI64 LULe _ _ -> True; _ -> False) ops) blks
+    assert "B2a found all 6 production helpers" (length helpers == 6)
+    forM_ [fn | fn <- helpers, H.unpack (NativeHelpers.helperName fn) `elem` ["mlf.construct.1", "mlf.construct.2"]] $ \cfn ->
+      assert "B2a mlf.construct.{1,2} includes unsigned cursor <= limit guard" (hasCursorLeLimit cfn)
+    forM_ helpers $ \rawFn ->
+      forM_ [rawFn, Specialize.specialize rawFn] $ \fn -> do
+        verifyFn fn
+        _ <- checked (Arm64Lower.lowerFunctionFor Arm64Frame.DarwinArm64ABI fn)
+        _ <- checked (Arm64Lower.lowerFunctionFor Arm64Frame.LinuxAAPCS64 fn)
+        _ <- checked (X64Lower.lowerPositioned X64Phys.ABISysV64 (\_ -> T.Nothing) fn)
+        _ <- checked (X64Lower.lowerPositioned X64Phys.ABIWin64 (\_ -> T.Nothing) fn)
+        pure ()
+
+  -- 9. P1-5: Narrow bitwise/LLShr mask elimination on Arm64 & X86_64 while preserving
+  --    masks on arithmetic/left-shift/AShr and ABI entry/return/load/trunc across all 4 ABIs.
+  do
+    let hasArmMask = any (\i -> case i of Arm64Machine.Native (Arm64Phys.AUBFX {}) -> True; _ -> False)
+        hasX64Mask w =
+          any
+            ( \i -> case (w, i) of
+                (8, X64Machine.Unary X64Machine.MTrunc8 _ _) -> True
+                (16, X64Machine.Unary X64Machine.MTrunc16 _ _) -> True
+                (1, X64Machine.AluImm X64Machine.MAnd _ _ 1) -> True
+                _ -> False
+            )
+    forM_ [(LI1, 1), (LI8, 8), (LI16, 16)] $ \(ty, w) -> do
+      forM_ [LAnd, LOr, LXor, LLShr] $ \op -> do
+        let armOps = Arm64Select.binary (-1) 2 ty op (LReg 0) (LReg 1)
+            x64Ops = X64Select.binary (-1) 2 ty op (LReg 0) (LReg 1)
+        assert ("B2a Arm64 skips trailing AUBFX for narrow " ++ show w) (not (hasArmMask armOps))
+        assert ("B2a X86_64 skips trailing truncNarrow for narrow " ++ show w) (not (hasX64Mask w x64Ops))
+      forM_ [LAdd, LSub, LMul, LShl, LAShr] $ \op -> do
+        let armOps = Arm64Select.binary (-1) 2 ty op (LReg 0) (LReg 1)
+            x64Ops = X64Select.binary (-1) 2 ty op (LReg 0) (LReg 1)
+        assert ("B2a Arm64 keeps trailing AUBFX for arithmetic/shift " ++ show w) (hasArmMask armOps)
+        assert ("B2a X86_64 keeps trailing truncNarrow for arithmetic/shift " ++ show w) (hasX64Mask w x64Ops)
+
+    -- Full 4-ABI lowering & MachineVerify for narrow edge cases:
+    -- LI1 load (0xff byte), backedge narrow param, LOverflow flag, negative literal,
+    -- shifts w-1 / w / 31 / 32 / 33 feeding LZExt and unsigned compare.
+    let narrowEdge =
+          LowFunction
+            "b2a.narrowEdge"
+            True
+            [(0, LPtr), (1, LI8), (2, LI16), (3, LI1), (4, LI64)]
+            [LI64]
+            [ LowBlock
+                0
+                []
+                [ LLoad 5 LI1 (LReg 0) 0,
+                  LBin 6 LI1 LXor (LReg 5) (LReg 3),
+                  LBin 7 LI1 LAnd (LReg 6) (LImm 1),
+                  LOverflow 8 9 LAdd (LReg 4) (LImm 1),
+                  LBin 10 LI1 LOr (LReg 7) (LReg 9),
+                  LBin 11 LI8 LLShr (LReg 1) (LImm 7),
+                  LBin 12 LI8 LLShr (LReg 1) (LImm 8),
+                  LBin 13 LI8 LLShr (LReg 1) (LImm 31),
+                  LBin 14 LI8 LLShr (LReg 1) (LImm 32),
+                  LBin 15 LI8 LLShr (LReg 1) (LImm 33),
+                  LBin 16 LI8 LOr (LReg 11) (LReg 12),
+                  LBin 17 LI8 LXor (LReg 16) (LReg 13),
+                  LBin 18 LI8 LOr (LReg 17) (LReg 14),
+                  LBin 19 LI8 LOr (LReg 18) (LReg 15),
+                  LBin 33 LI8 LAnd (LReg 19) (LImm (-1)),
+                  LBin 20 LI16 LLShr (LReg 2) (LImm 15),
+                  LBin 21 LI16 LAnd (LReg 20) (LImm (-1))
+                ]
+                (LJump (LowEdge 1 [LReg 10, LReg 33, LReg 21])),
+              LowBlock
+                1
+                [(22, LI1), (23, LI8), (24, LI16)]
+                [ LUnary 25 LI64 (LZExt LI1) (LReg 22),
+                  LUnary 26 LI64 (LZExt LI8) (LReg 23),
+                  LUnary 27 LI64 (LZExt LI16) (LReg 24),
+                  LCmp 28 LI8 LULt (LReg 23) (LImm 255),
+                  LBin 29 LI1 LAnd (LReg 22) (LReg 28),
+                  LBin 30 LI64 LAdd (LReg 25) (LReg 26),
+                  LBin 31 LI64 LAdd (LReg 30) (LReg 27)
+                ]
+                (LBranch (LReg 29) (LowEdge 1 [LImm 0, LReg 23, LReg 24]) (LowEdge 2 [LReg 31])),
+              LowBlock 2 [(32, LI64)] [] (LRet [LReg 32])
+            ]
+    verifyFn narrowEdge
+    _ <- checked (Arm64Lower.lowerFunctionFor Arm64Frame.DarwinArm64ABI narrowEdge)
+    _ <- checked (Arm64Lower.lowerFunctionFor Arm64Frame.LinuxAAPCS64 narrowEdge)
+    _ <- checked (X64Lower.lowerPositioned X64Phys.ABISysV64 (\_ -> T.Nothing) narrowEdge)
+    _ <- checked (X64Lower.lowerPositioned X64Phys.ABIWin64 (\_ -> T.Nothing) narrowEdge)
+    pure ()

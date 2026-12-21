@@ -109,7 +109,14 @@ binary :: Int -> Int -> LowType -> LowBin -> LowValue -> LowValue -> [MachineIns
 binary tmp dst ty op x y =
   let w = bitWidth ty
       result = virtual ty dst
-      d = if w < 32 then VW (tmp - 4) else result
+      preservesNarrow = case op of
+        LAnd -> True
+        LOr -> True
+        LXor -> True
+        LLShr -> True
+        _ -> False
+      needsMask = w < 32 && L.not preservesNarrow
+      d = if needsMask then VW (tmp - 4) else result
       at = case op of
         LSDiv -> signedInput
         LSRem -> signedInput
@@ -119,7 +126,7 @@ binary tmp dst ty op x y =
         LSDiv -> signedInput
         LSRem -> signedInput
         _ -> input
-      finish = if w < 32 then [Native (AUBFX result d 0 w)] else []
+      finish = if needsMask then [Native (AUBFX result d 0 w)] else []
    in case at tmp ty x of
         Input a ca ->
           L.append
@@ -446,6 +453,7 @@ selectTerm (Context aliases params name entry formals returns loop) tmp term =
             if validBumpInit bytes mask success
               then -- A separate success-edge definition keeps a parameter of
               -- a shared loop header alive on a failed reservation.
+
                 let temp = VInt tmp
                     transfer = MachineBlock tmp [Parallel [(VInt r, Reg temp)], Native (AB yes)] [yes]
                  in Right (Exit [Bump temp bytes mask tmp no] [tmp, no] [transfer] (tmp - 1))

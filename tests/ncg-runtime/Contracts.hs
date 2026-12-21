@@ -60,6 +60,24 @@ checkHelpers = do
   check "unreferenced helpers" (null (names ["mlf_apply1", "user.symbol"]))
   check "recursive curry dependency" (names ["mlf.curry.env.step"] == ["mlf.allocate.closure", "mlf.curry.env.step"])
   check "static code reference" (names (H.staticSymbols (S.staticClosure "entry" "mlf.force")) == force)
+  check "apply.1 and apply.2 registered" ("mlf.apply.1" `elem` H.helperNames && "mlf.apply.2" `elem` H.helperNames)
+  let apply2Reach = names ["mlf.apply.2"]
+  check
+    "apply.2 transitive closure reaches apply.1, force.deferred and hot binary helpers"
+    ( all
+        (`elem` apply2Reach)
+        ["mlf.apply.2", "mlf.apply.1", "mlf.force.deferred", "mlf.compare.string", "mlf.integer.10", "mlf.eq.string"]
+    )
+  let noCalls name =
+        case filter ((== name) . H.helperName) H.helperDefinitions of
+          [LowFunction _ _ _ _ blks] -> null [() | LowBlock _ _ ops _ <- blks, LCall {} <- ops]
+          _ -> False
+  check
+    "construct.{1,2} and compareText helpers have zero LCall instructions"
+    (all noCalls ["mlf.construct.1", "mlf.construct.2", "mlf.eq.string", "mlf.compare.string"])
+  check
+    "string comparison helpers do not reference memcmp"
+    (all (\name -> "memcmp" `notElem` concatMap H.referencedSymbols (filter ((== name) . H.helperName) H.helperDefinitions)) ["mlf.eq.string", "mlf.compare.string"])
   forM_ H.helperFunctions (checkEntry H.checkedHelperCall)
   forM_ (H.helpersFor H.helperNames) $ \fn -> do
     verify fn
@@ -113,7 +131,11 @@ checkSpecialization = do
   verify batch
   check "six-object limit and second batch" (length starts == 2)
   let bump bytes mask initCode =
-        LowFunction "try" False [] []
+        LowFunction
+          "try"
+          False
+          []
+          []
           [ LowBlock 0 [] [] (LTryBump bytes mask 1 2),
             LowBlock 1 [(0, LPtr)] initCode (LRet []),
             LowBlock 2 [] [] (LRet [])
@@ -123,13 +145,18 @@ checkSpecialization = do
       full = fields ++ [store 24 0]
   verify (bump 32 1 full)
   forM_
-    [ bump 32 0 full, bump 32 3 full, bump 32 5 full,
-      bump 24 1 fields, bump 32 1 fields, bump 32 1 (fields ++ [store 24 1]),
+    [ bump 32 0 full,
+      bump 32 3 full,
+      bump 32 5 full,
+      bump 24 1 fields,
+      bump 32 1 fields,
+      bump 32 1 (fields ++ [store 24 1]),
       bump 32 1 (R.runtimeCall 7 "mlf_force" [LImm 3] : full)
     ]
-    (\bad -> case V.verifyLow signature bad of
-       T.Left _ -> pure ()
-       T.Right () -> fail "accepted invalid nursery reservation")
+    ( \bad -> case V.verifyLow signature bad of
+        T.Left _ -> pure ()
+        T.Right () -> fail "accepted invalid nursery reservation"
+    )
   let cold =
         LowFunction
           "cold"
@@ -142,6 +169,32 @@ checkSpecialization = do
   check "out-of-line guards at zero budget" (H.referencedSymbols shared == ["mlf.force", "mlf.tag", "mlf.field"])
   let fallback = H.referencedSymbols (I.specialize H.forceDeferred)
   check "C force fallback must not recurse" ("mlf_force" `elem` fallback && "mlf.force.deferred" `notElem` fallback)
+  -- mlf.apply.{1,2} always return canonical WHNF; mlf_prim2 stays conservative.
+  let applyReady =
+        LowFunction
+          "applyReady"
+          False
+          [(0, LGc), (1, LGc), (2, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 3 "mlf.apply.1" [LReg 0, LReg 1],
+                H.helperCall 4 "mlf.force" [LReg 3],
+                H.helperCall 5 "mlf.apply.2" [LReg 4, LReg 1, LReg 2],
+                H.helperCall 6 "mlf.force" [LReg 5],
+                R.runtimeCall 7 "mlf_prim2" [LImm 100, LReg 6, LReg 1],
+                H.helperCall 8 "mlf.force" [LReg 7]
+              ]
+              (LRet [LReg 8])
+          ]
+      applyOpt = I.specialize applyReady
+      applyRefs = H.referencedSymbols applyOpt
+  verify applyReady
+  verify applyOpt
+  check
+    "apply.{1,2} results are Ready while mlf_prim2 stays conservative"
+    (length (filter (== "mlf.force.deferred") applyRefs) == 1 && "mlf.force" `notElem` applyRefs)
 
 checkComparisonBranch :: IO ()
 checkComparisonBranch = do
