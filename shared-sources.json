@@ -499,11 +499,6 @@
       "role": "implementation"
     },
     {
-      "module": "Bootstrap.Native.Results",
-      "path": "libraries/mlf-llvm/Bootstrap/Native/Results.hs",
-      "role": "implementation"
-    },
-    {
       "module": "Bootstrap.LLVM",
       "path": "libraries/mlf-llvm/Bootstrap/LLVM.hs",
       "role": "implementation"

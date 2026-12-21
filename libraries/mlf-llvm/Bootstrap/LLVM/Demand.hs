@@ -34,6 +34,8 @@ module Bootstrap.LLVM.Demand
     exportWorkerPrefix,
     analyzeWorkerDemands,
     analyzeWorkerDemandsWithWrappers,
+    collectFreeIds,
+    occursFreeId,
     prodCaseFieldBinders,
     callSiteEvalPlan,
     callSiteEvalPlanWithCaptures,
@@ -519,6 +521,119 @@ orderedDemandInWithWrappers wrappers ctx staticWhnf families direct fs local exp
                           Nothing -> A.barrierAfter (pureEval local (IR.CVar name))
             (fn, _) -> A.barrierAfter (pureEval local fn)
 
+-- Strict O(N) free-variable ID collection over CoreExpr (tail-recursive
+-- worklist; avoids O(P * |body|) repeated scans in analyzeOneWorkerBase).
+data FreeWork
+  = FreeVisit IR.CoreExpr
+  | FreeScope [Int] IR.CoreExpr
+  | FreePop [Int]
+
+collectFreeIds :: IR.CoreExpr -> IntSet
+collectFreeIds root =
+  let patIds pat =
+        case pat of
+          XDefaultPattern Nothing -> []
+          XDefaultPattern (Just n) -> [IR.xNameId n]
+          XConstructorPattern _ fields ->
+            L.mapMaybe (\opt -> case opt of Just n -> Just (IR.xNameId n); Nothing -> Nothing) fields
+      addBound bound ids =
+        L.foldlStrict
+          ( \m i ->
+              let c1 = case IM.lookup i m of
+                    Just c -> c + 1
+                    Nothing -> 1
+               in seq c1 (IM.insert i c1 m)
+          )
+          bound
+          ids
+      delBound bound ids =
+        L.foldlStrict
+          ( \m i ->
+              case IM.lookup i m of
+                Just c ->
+                  if c <= 1
+                    then IM.delete i m
+                    else let c1 = c - 1 in seq c1 (IM.insert i c1 m)
+                Nothing -> m
+          )
+          bound
+          ids
+      pushStrict f base xs =
+        seq base (L.foldlStrict (\w x -> let w' = f x w in seq w' w') base (L.reverse xs))
+      pushScope ids expr rest =
+        seq
+          rest
+          ( if L.null ids
+              then FreeVisit expr : rest
+              else FreeScope ids expr : rest
+          )
+      go free bound work =
+        seq
+          free
+          ( seq
+              bound
+              ( case work of
+                  [] -> free
+                  FreePop ids : rest -> go free (delBound bound ids) rest
+                  FreeScope ids expr : rest ->
+                    let nextBound = addBound bound ids
+                     in seq nextBound (go free nextBound (FreeVisit expr : FreePop ids : rest))
+                  FreeVisit term : rest ->
+                    case term of
+                      IR.CVar n ->
+                        let nid = IR.xNameId n
+                            nextFree = if IM.member nid bound then free else IS.insert nid free
+                         in go nextFree bound rest
+                      IR.CLam n _ body ->
+                        go free bound (pushScope [IR.xNameId n] body rest)
+                      IR.CApp fn arg ->
+                        go free bound (FreeVisit fn : FreeVisit arg : rest)
+                      IR.CLet n _ rhs body ->
+                        let wBody = pushScope [IR.xNameId n] body rest
+                         in seq wBody (go free bound (FreeVisit rhs : wBody))
+                      IR.CLetRec defs body ->
+                        let ids = L.map (\(n, _, _) -> IR.xNameId n) defs
+                            nextBound = addBound bound ids
+                            nextWork = pushStrict (\(_, _, rhs) w -> FreeVisit rhs : w) (FreeVisit body : FreePop ids : rest) defs
+                         in if L.null ids
+                              then go free bound (FreeVisit body : rest)
+                              else seq nextBound (seq nextWork (go free nextBound nextWork))
+                      IR.CJoin _ j params rhs body ->
+                        let pids = L.map (\(_, n) -> IR.xNameId n) params
+                            wBody = pushScope [IR.xNameId j] body rest
+                            wAll = seq wBody (pushScope pids rhs wBody)
+                         in seq wAll (go free bound wAll)
+                      IR.CJoinRec _ defs body ->
+                        let jids = L.map (\(j, _, _) -> IR.xNameId j) defs
+                            nextBound = addBound bound jids
+                            pushDef (_, params, rhs) w =
+                              pushScope (L.map (\(_, n) -> IR.xNameId n) params) rhs w
+                            nextWork = pushStrict pushDef (FreeVisit body : FreePop jids : rest) defs
+                         in if L.null jids
+                              then go free bound (FreeVisit body : rest)
+                              else seq nextBound (seq nextWork (go free nextBound nextWork))
+                      IR.CJump j args ->
+                        let jid = IR.xNameId j
+                            nextFree = if IM.member jid bound then free else IS.insert jid free
+                            nextWork = pushStrict (\a w -> FreeVisit a : w) rest args
+                         in seq nextWork (go nextFree bound nextWork)
+                      IR.CCase scrut mb _ alts ->
+                        let mbIds = case mb of Nothing -> []; Just n -> [IR.xNameId n]
+                            pushAlt (IR.CoreAlt pat body) w =
+                              pushScope (L.append mbIds (patIds pat)) body w
+                            armWork = pushStrict pushAlt rest alts
+                         in seq armWork (go free bound (FreeVisit scrut : armWork))
+                      IR.CInt _ -> go free bound rest
+                      IR.CDouble _ -> go free bound rest
+                      IR.CBool _ -> go free bound rest
+                      IR.CString _ -> go free bound rest
+                      IR.CPrim _ -> go free bound rest
+                      IR.CCon _ -> go free bound rest
+                      IR.CHole _ -> go free bound rest
+              )
+          )
+   in go IS.empty IM.empty [FreeVisit root]
+
 -- Strict O(N) free-variable presence check over CoreExpr (tail-recursive worklist).
 occursFreeId :: Int -> IR.CoreExpr -> Bool
 occursFreeId target root =
@@ -528,6 +643,8 @@ occursFreeId target root =
           XDefaultPattern (Just n) -> IR.xNameId n == target
           XConstructorPattern _ fields ->
             L.any (\opt -> case opt of Just n -> IR.xNameId n == target; Nothing -> False) fields
+      pushStrict f base xs =
+        seq base (L.foldlStrict (\w x -> let w' = f x w in seq w' w') base (L.reverse xs))
       go work =
         case work of
           [] -> False
@@ -546,14 +663,19 @@ occursFreeId target root =
               IR.CLetRec defs body ->
                 if L.any (\(n, _, _) -> IR.xNameId n == target) defs
                   then go rest
-                  else go (L.foldr (\(_, _, rhs) w -> rhs : w) (body : rest) defs)
+                  else
+                    let nextWork = pushStrict (\(_, _, rhs) w -> rhs : w) (body : rest) defs
+                     in seq nextWork (go nextWork)
               IR.CJoin _ j params rhs body ->
                 let wBody = if IR.xNameId j == target then rest else body : rest
                     wAll =
-                      if L.any (\(_, n) -> IR.xNameId n == target) params
-                        then wBody
-                        else rhs : wBody
-                 in go wAll
+                      seq
+                        wBody
+                        ( if L.any (\(_, n) -> IR.xNameId n == target) params
+                            then wBody
+                            else rhs : wBody
+                        )
+                 in seq wAll (go wAll)
               IR.CJoinRec _ defs body ->
                 if L.any (\(j, _, _) -> IR.xNameId j == target) defs
                   then go rest
@@ -562,9 +684,14 @@ occursFreeId target root =
                           if L.any (\(_, n) -> IR.xNameId n == target) params
                             then w
                             else rhs : w
-                     in go (L.foldr pushDef (body : rest) defs)
+                        nextWork = pushStrict pushDef (body : rest) defs
+                     in seq nextWork (go nextWork)
               IR.CJump j args ->
-                if IR.xNameId j == target then True else go (L.append args rest)
+                if IR.xNameId j == target
+                  then True
+                  else
+                    let nextWork = pushStrict (:) rest args
+                     in seq nextWork (go nextWork)
               IR.CCase scrut mb _ alts ->
                 let mbShadows =
                       case mb of
@@ -574,13 +701,13 @@ occursFreeId target root =
                       if mbShadows
                         then rest
                         else
-                          L.foldr
+                          pushStrict
                             ( \(IR.CoreAlt pat body) w ->
                                 if patBinds pat then w else body : w
                             )
                             rest
                             alts
-                 in go (scrut : armWork)
+                 in seq armWork (go (scrut : armWork))
               IR.CInt _ -> go rest
               IR.CDouble _ -> go rest
               IR.CBool _ -> go rest
@@ -1107,9 +1234,10 @@ analyzeOneWorkerBase ctx staticWhnf constructors families direct ctorFacts wrapp
               prefix = A.demandNames restricted
               complete = A.demandComplete restricted
               prefixIds = IS.fromList (L.map IR.xNameId prefix)
+              freeIds = collectFreeIds body
               classifyParam p =
                 let pid = IR.xNameId p
-                 in if L.not (occursFreeId pid body)
+                 in if L.not (IS.member pid freeIds)
                       then Abs
                       else
                         if L.not (IS.member pid prefixIds)
@@ -1226,11 +1354,16 @@ callSiteEvalPlanWithCaptures captures params demand =
           IM.empty
           (L.zip (L.range 0 (L.length captures - 1)) captures)
       args = wdArgs demand
+      argByIdx =
+        L.foldlStrict
+          (\acc (idx, ad) -> let next = IM.insert idx ad acc in seq next next)
+          IM.empty
+          (L.zip (L.range 0 (L.length args - 1)) args)
       stepFor p =
         let pid = IR.xNameId p
          in case IM.lookup pid paramIndex of
               Just idx ->
-                case L.at idx args of
+                case IM.lookup idx argByIdx of
                   Just (ProdUnpack ctor fieldDems fieldOrder) ->
                     Just (UnpackParam idx ctor fieldDems fieldOrder)
                   _ -> Just (ForceParam idx)

@@ -65,7 +65,6 @@
       "Bootstrap.NCG.X86_64.Lower": "Bootstrap/NCG/X86_64/Lower.hs",
       "Bootstrap.NCG.X86_64.Profile": "Bootstrap/NCG/X86_64/Profile.hs",
       "Bootstrap.Native.Case": "Bootstrap/Native/Case.hs",
-      "Bootstrap.Native.Results": "Bootstrap/Native/Results.hs",
       "Bootstrap.LLVM": "Bootstrap/LLVM.hs",
       "Bootstrap.LLVM.Analysis": "Bootstrap/LLVM/Analysis.hs",
       "Bootstrap.LLVM.Build": "Bootstrap/LLVM/Build.hs",

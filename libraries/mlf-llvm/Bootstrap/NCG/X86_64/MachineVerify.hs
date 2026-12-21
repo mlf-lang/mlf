@@ -22,7 +22,7 @@ import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
 
--- Allowed private two-word return shapes (matching Bootstrap.Native.Results):
+-- Allowed private two-word return shapes (matching Bootstrap.Native.Workers):
 --   Product width=2 -> [LGc, LGc]   (RAX, RDX)
 --   Choice          -> [LI64, LGc]  (RAX, RDX)
 -- Floating-point types are never admitted in private dual-return workers.

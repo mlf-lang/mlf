@@ -20,6 +20,7 @@ import qualified Bootstrap.NCG.Arm64.Profile as P
 import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
 import qualified Bootstrap.NCG.MachO as MachO
+import qualified Bootstrap.NCG.MachineVerify as ArmVerify
 import Bootstrap.NCG.Object
 import qualified Bootstrap.NCG.Profile as Stats
 import qualified Bootstrap.NCG.Target as Target
@@ -58,7 +59,7 @@ validate declarations fn =
   let signature target = case M.lookup compareString target support of
         Just s -> Just s
         Nothing -> M.lookup compareString target declarations
-   in Verify.verifyLow signature fn
+   in Verify.verifyLowWithPolicy True signature fn
 
 -- Derive the unit's declared private dual-return workers directly from
 -- Native.Lower's declaration table (never by symbol prefix). Only
@@ -87,7 +88,7 @@ encode (Assembly obj needed) fn@(LowFunction name public _ _ _) code =
 emitFunction :: Map String R.Signature -> Assembly -> LowFunction -> Either String Assembly
 emitFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
   validate declarations fn
-  case Arm64.lowerPositioned fn of
+  case Arm64.lowerPositionedWith Frame.DarwinArm64ABI (ArmVerify.StrictReturns (privateDualReturns declarations)) fn of
     Left err -> Left (name ++ ": machine lowering: " ++ err)
     Right code -> encode assembly fn code
 
@@ -130,7 +131,7 @@ encodeElf (ElfAssembly obj needed) fn@(LowFunction name public _ _ _) code =
 emitElfFunction :: Map String R.Signature -> ElfAssembly -> LowFunction -> Either String ElfAssembly
 emitElfFunction declarations assembly fn@(LowFunction name _ _ _ _) = do
   validate declarations fn
-  case Arm64.lowerPositionedFor Frame.LinuxAAPCS64 fn of
+  case Arm64.lowerPositionedWith Frame.LinuxAAPCS64 (ArmVerify.StrictReturns (privateDualReturns declarations)) fn of
     Left err -> Left (name ++ ": machine lowering: " ++ err)
     Right code -> encodeElf assembly fn code
 
@@ -324,8 +325,8 @@ runProfile (ProfileBackend initial lowerFn encodeFn helpersFn staticsFn bytesFn)
     Right (Lower.NativeStream signatures cursor) -> profileStream signatures (ProfileProgress initial Stats.empty) cursor
 
 arm64ProfileStep :: Frame.Arm64ABI -> Map String R.Signature -> Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (ProfileStats Positioned))
-arm64ProfileStep variant _ profile fn = do
-  res <- P.profilePositionedFor variant profile fn
+arm64ProfileStep variant declarations profile fn = do
+  res <- P.profilePositionedWith variant (ArmVerify.StrictReturns (privateDualReturns declarations)) profile fn
   ioReturn (L.mapEither (\(P.Measured code stores loads frame, ready) -> ProfileStats (L.length code) stores loads frame ready) res)
 
 x86ProfileStep :: X64.CallingConv -> Map String R.Signature -> Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (ProfileStats X64F.Positioned))

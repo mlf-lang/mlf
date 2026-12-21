@@ -69,8 +69,8 @@ invokeAt pos fn args acc = case fn of
   Reg r -> readsAt pos 0 0 (Read pos 0 r acc) args
   _ -> readsAt pos 0 0 acc args
 
-inspect :: [LowType] -> Bounds -> V.State -> Ops -> [MachineInst] -> Maybe (Bounds, Ops)
-inspect returns bounds state rev code = case code of
+inspect :: V.ReturnPolicy -> [LowType] -> Bounds -> V.State -> Ops -> [MachineInst] -> Maybe (Bounds, Ops)
+inspect policy returns bounds state rev code = case code of
   [] -> case state of
     V.State _ True [] -> Just (bounds, rev)
     _ -> Nothing
@@ -80,10 +80,10 @@ inspect returns bounds state rev code = case code of
           form = case i of
             Native n -> shape n
             _ -> PhysicalOnly
-       in case V.checkShape returns state i form of
+       in case V.checkShapeWith policy returns state i form of
             V.Invalid _ -> Nothing
             next ->
-              let go updated ops = seq updated (seq ops (inspect returns updated next ops more))
+              let go updated ops = seq updated (seq ops (inspect policy returns updated next ops more))
                   consume d before = go (enlarge point d) (Write (pos + 1) 0 d before)
                   read a earlier = Read pos 0 a earlier
                in case form of
@@ -123,9 +123,9 @@ inspect returns bounds state rev code = case code of
                               [pair@(d, _)] -> consume d (takeInput rev pair)
                               _ -> go (L.foldlStrict (\b (d, _) -> enlarge b d) point pairs) (L.foldlStrict putOutput seen pairs)
 
-outline :: [LowType] -> Outline -> MachineBlock -> Either String Outline
-outline returns (Outline (Bounds pos low high) rev) (MachineBlock label code succs) =
-  case inspect returns (Bounds (pos + 1) low high) (V.State False False succs) Done code of
+outline :: V.ReturnPolicy -> [LowType] -> Outline -> MachineBlock -> Either String Outline
+outline policy returns (Outline (Bounds pos low high) rev) (MachineBlock label code succs) =
+  case inspect policy returns (Bounds (pos + 1) low high) (V.State False False succs) Done code of
     Just (bounds, ops) -> Right (Outline bounds (Block label pos ops succs : rev))
     Nothing -> Left "unsupported control flow"
 
@@ -432,13 +432,13 @@ blocks table@(Table low high _) fn known reached omitted current pending = case 
 -- The bounds are fast-path limits, not limits on valid machine code.
 -- Gate both signed extrema separately before subtracting them. A sparse
 -- id, even minBound, must never cause a huge allocation or wrap around.
-prepare :: MachineFunction -> Maybe Dense
-prepare fn@(MachineFunction _ params returns body) =
+prepareWith :: V.ReturnPolicy -> MachineFunction -> Maybe Dense
+prepareWith policy fn@(MachineFunction name params returns body) =
   let start = L.foldlStrict enlarge (Bounds 0 0 (0 - 1)) (L.map binding params)
       empty = Interval 0 (0 - 1) False 0 0
-   in if L.length params > 262144 || L.length returns > 2 || L.null body
+   in if L.length params > 262144 || L.length returns > 2 || L.null body || L.not (V.definitionReturnsOK policy name returns)
         then Nothing
-        else case L.foldEither (outline returns) (Outline start []) body of
+        else case L.foldEither (outline policy returns) (Outline start []) body of
           Left _ -> Nothing
           Right (Outline (Bounds end low high) rev) ->
             if end > 786432 || low < 0 - 2 * end - 8 || high > end + L.length params + 8
@@ -451,3 +451,6 @@ prepare fn@(MachineFunction _ params returns body) =
                           blocks (Table low (high + 1) cells) (Traversal fn (4 * end + 16) rev) IM.empty IS.empty [] (Walk end (emptyLive low (high + 1)) (emptyLive low (high + 1)) []) rev
                       )
                   )
+
+prepare :: MachineFunction -> Maybe Dense
+prepare = prepareWith V.OptInPublicPair

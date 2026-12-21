@@ -24,7 +24,6 @@ import qualified Bootstrap.Native.Helpers as H
 import Bootstrap.Native.LowIR
 import Bootstrap.Native.Prepare
 import qualified Bootstrap.Native.Primitive as P
-import qualified Bootstrap.Native.Results as Parts
 import qualified Bootstrap.Native.Runtime as R
 import qualified Bootstrap.Native.Static as Static
 import qualified Bootstrap.Native.Workers as W
@@ -46,17 +45,34 @@ data Context
       WW.CodegenFacts
       UnitInfo
 
-data UnitInfo = UnitInfo (IntMap Int) (IR.CoreExpr -> A.LetDemands) (Map Int (Int, Int, ABI.CaseDispatch)) (IntMap Parts.Shape) (IntMap (Int, Core.DirectIOMode)) (IntMap Int)
+data UnitInfo
+  = UnitInfo
+      (IntMap Int)
+      (IR.CoreExpr -> A.LetDemands)
+      (Map Int (Int, Int, ABI.CaseDispatch))
+      (IntMap W.PrivateEntry)
+      (IntMap (Int, Core.DirectIOMode))
+      (Map String [Bool])
 
 rootName :: String
 rootName = "mlf.unit.values"
 
-data LocalBinding = Bound LowValue Bool | Projection LowValue Int Bool
+data FieldBinding
+  = FieldBoxed LowValue Bool
+  | FieldDouble LowValue
+
+data LocalBinding
+  = Bound LowValue Bool
+  | Projection LowValue Int Bool
+  | UnboxedDouble LowValue
+  | UnpackedProd String !Int (IntMap FieldBinding)
 
 knownBinding :: LocalBinding -> Bool
 knownBinding place = case place of
   Bound _ known -> known
   Projection _ _ known -> known
+  UnboxedDouble _ -> True
+  UnpackedProd _ _ _ -> True
 
 data Target = Target Int Int [Int]
 
@@ -101,16 +117,20 @@ addLocal scope name v ready = addBinding scope name (Bound v ready)
 
 addBinding :: Scope -> XName -> LocalBinding -> Scope
 addBinding (Scope values targets) name value =
-  Scope (IM.insert (nameId name) value values) targets
+  let values' = IM.insert (nameId name) value values
+   in seq values' (Scope values' targets)
 
 setTarget :: Scope -> XName -> Target -> Scope
 setTarget (Scope values targets) name target =
-  Scope values (IM.insert (nameId name) target targets)
+  let targets' = IM.insert (nameId name) target targets
+   in seq targets' (Scope values targets')
 
 localScope :: [XName] -> [LowValue] -> [Int] -> Scope
 localScope names values order =
   let strict = IS.fromList order
-      bindOne env (i, (n, v)) = addLocal env n v (IS.member i strict)
+      bindOne env (i, (n, v)) =
+        let next = addLocal env n v (IS.member i strict)
+         in seq next next
    in L.foldlStrict bindOne emptyScope (L.zip (L.range 0 (L.length names - 1)) (L.zip names values))
 
 worker :: Context -> XName -> Maybe A.WorkerFunction
@@ -295,13 +315,23 @@ forceBound place = do
   value <- operand place
   if knownBinding place then result value else force value
 
+boxDouble :: LowValue -> Build Supply LowValue
+boxDouble d = call LGc (LSymbol "mlf_double") [(LF64, d)]
+
+unboxDouble :: LowValue -> Build Supply LowValue
+unboxDouble v = load LF64 v 0
+
 -- The pattern has already selected the constructor. Its fields cannot
 -- change, and retaining the tagged base keeps them live across calls.
 -- A name never used in this arm never needs a physical register.
+-- Any unboxed scalar is re-boxed before entering a heap slot, closure,
+-- thunk, root table, ST/IO, or boxed API.
 operand :: LocalBinding -> Build Supply LowValue
 operand place = case place of
   Bound v _ -> result v
   Projection base offset _ -> load LGc base offset
+  UnboxedDouble d -> boxDouble d
+  UnpackedProd ctor _ _ -> failure ("unexpected escaping unpacked product " ++ ctor)
 
 boxed :: LowValue -> (LowType, LowValue)
 boxed v = (LGc, v)

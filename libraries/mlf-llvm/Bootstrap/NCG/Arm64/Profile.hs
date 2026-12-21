@@ -20,6 +20,7 @@ import qualified Bootstrap.NCG.Arm64.Lower as Lower
 import Bootstrap.NCG.Arm64.Physical
 import qualified Bootstrap.NCG.Arm64.Select as Select
 import Bootstrap.NCG.Machine
+import qualified Bootstrap.NCG.MachineVerify as Verify
 import Bootstrap.Native.LowIR
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
@@ -247,23 +248,32 @@ profileMachineFor variant profile low = do
 profileMachine :: Maybe Host.PhaseProfile -> LowFunction -> IO (Either String Measured)
 profileMachine = profileMachineFor DarwinArm64ABI
 
-profilePositionedFor :: Arm64ABI -> Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (Measured, F.Positioned))
-profilePositionedFor variant profile low = case low of
-  LowFunction name _ _ _ _ -> do
+profilePositionedWith :: Arm64ABI -> Verify.ReturnPolicy -> Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (Measured, F.Positioned))
+profilePositionedWith variant policy profile low = case low of
+  LowFunction name public _ rets _ -> do
     let failAt msg = ioReturn (Left ("native function " ++ name ++ ": " ++ msg))
-    selection <- Host.phaseValue profile "select_ms" (Host.phaseEither selected) (Select.selectFunction low)
-    case selection of
-      Left err -> failAt err
-      Right machine -> do
-        allocation <- Host.phaseValue profile "allocate_ms" (Host.phaseEither assigned) (Lower.assignMachineFor variant machine)
-        case allocation of
+        publicRejected = case policy of
+          Verify.StrictReturns _ -> public && L.length rets > 1
+          Verify.OptInPublicPair -> False
+    if publicRejected
+      then failAt "public function cannot return multiple values"
+      else do
+        selection <- Host.phaseValue profile "select_ms" (Host.phaseEither selected) (Select.selectFunction low)
+        case selection of
           Left err -> failAt err
-          Right plan -> do
-            let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitAssignedFor variant machine plan)
-            finished <- Host.phaseValue profile "registers_ms" (Host.phaseEither (\(metric, _) -> measured metric)) result
-            case finished of
+          Right machine -> do
+            allocation <- Host.phaseValue profile "allocate_ms" (Host.phaseEither assigned) (Lower.assignMachineWith variant policy machine)
+            case allocation of
               Left err -> failAt err
-              Right output -> ioReturn (Right output)
+              Right plan -> do
+                let result = L.mapEither (\ready -> (measure plan (F.stream ready), ready)) (Lower.emitAssignedFor variant machine plan)
+                finished <- Host.phaseValue profile "registers_ms" (Host.phaseEither (\(metric, _) -> measured metric)) result
+                case finished of
+                  Left err -> failAt err
+                  Right output -> ioReturn (Right output)
+
+profilePositionedFor :: Arm64ABI -> Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (Measured, F.Positioned))
+profilePositionedFor variant = profilePositionedWith variant Verify.OptInPublicPair
 
 profilePositioned :: Maybe Host.PhaseProfile -> LowFunction -> IO (Either String (Measured, F.Positioned))
 profilePositioned = profilePositionedFor DarwinArm64ABI

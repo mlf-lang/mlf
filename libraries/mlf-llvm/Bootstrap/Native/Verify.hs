@@ -80,22 +80,38 @@ denseIndex cells limit args blocks =
         (r, t) : rest ->
           if r < 0 || r >= limit
             then stReturn False
-            else stBind (readSTArray cells r) (\old -> case old of
-              Just _ -> stReturn False
-              Nothing -> stBind (writeSTArray cells r (Just (Definition block pos t))) (\_ -> put block pos rest))
+            else
+              stBind
+                (readSTArray cells r)
+                ( \old -> case old of
+                    Just _ -> stReturn False
+                    Nothing -> stBind (writeSTArray cells r (Just (Definition block pos t))) (\_ -> put block pos rest)
+                )
       walk known remaining = case remaining of
-        [] -> stBind (freezeSTArray cells) (\read ->
-          let lookup r = if r < 0 || r >= limit then Nothing else read r
-           in stReturn (Just (ControlGraph known lookup)))
+        [] ->
+          stBind
+            (freezeSTArray cells)
+            ( \read ->
+                let lookup r = if r < 0 || r >= limit then Nothing else read r
+                 in stReturn (Just (ControlGraph known lookup))
+            )
         block@(LowBlock i params code _) : more ->
           let collect k ops = case ops of
                 [] -> walk (IM.insert i block known) more
-                op : rest -> stBind (put i k (definitions op)) (\ok ->
-                  if ok then collect (k + 1) rest else stReturn Nothing)
+                op : rest ->
+                  stBind
+                    (put i k (definitions op))
+                    ( \ok ->
+                        if ok then collect (k + 1) rest else stReturn Nothing
+                    )
            in if i < 0 || IM.member i known
                 then stReturn Nothing
-                else stBind (put i 0 params) (\ok ->
-                  if ok then collect 1 code else stReturn Nothing)
+                else
+                  stBind
+                    (put i 0 params)
+                    ( \ok ->
+                        if ok then collect 1 code else stReturn Nothing
+                    )
    in stBind (put (0 - 1) 0 args) (\ok -> if ok then walk IM.empty blocks else stReturn Nothing)
 
 indexGraph :: [(Int, LowType)] -> [LowBlock] -> Either String ControlGraph
@@ -232,16 +248,29 @@ sameTypes xs ys = case xs of
     [] -> False
     b : rest -> sameType a b && sameTypes more rest
 
-invocation :: Site -> [LowType] -> LowValue -> [(LowType, LowValue)] -> Either String ()
-invocation s@(Site signature _ _ _ _) rets target args = do
+validPrivateDualShape :: [LowType] -> Bool
+validPrivateDualShape ts = case ts of
+  [LGc, LGc] -> True
+  [LI64, LGc] -> True
+  _ -> False
+
+invocation :: Bool -> Site -> [LowType] -> LowValue -> [(LowType, LowValue)] -> Either String ()
+invocation strictReturns s@(Site signature _ _ _ _) rets target args = do
   use s LPtr target
   L.mapM_ (\(t, v) -> use s t v) args
+  check (L.length rets <= 2) "too many call results"
   case target of
     LSymbol name -> case signature name of
       Nothing -> Left ("unknown call target " ++ name)
-      Just (Signature ts rs) ->
+      Just (Signature ts rs) -> do
         check (sameTypes ts (L.map L.fst args) && sameTypes rs rets) ("invalid call signature for " ++ name)
-    LReg _ -> Right ()
+        if strictReturns && L.length rets > 1
+          then check (validPrivateDualShape rets) ("unsupported private multi-return shape for " ++ name)
+          else Right ()
+    LReg _ ->
+      if strictReturns && L.length rets > 1
+        then Left "indirect call or tail call cannot return multiple values"
+        else Right ()
     _ -> Left "invalid call target"
 
 integer :: LowType -> Bool
@@ -278,8 +307,8 @@ floating op = case op of
   LFDiv -> True
   _ -> False
 
-instruction :: Site -> LowInst -> Either String ()
-instruction s op = case op of
+instruction :: Bool -> Site -> LowInst -> Either String ()
+instruction strictReturns s op = case op of
   LCopy _ t x -> use s t x
   LBin _ LPtr bin x y -> do
     case bin of
@@ -321,10 +350,10 @@ instruction s op = case op of
     address s base
   LAlloca _ bytes align ->
     check (bytes > 0 && align > 0 && andInt align (align - 1) == 0) "invalid stack allocation"
-  LCall rets target args -> invocation s (L.map L.snd rets) target args
+  LCall rets target args -> invocation strictReturns s (L.map L.snd rets) target args
 
-terminator :: Site -> [LowType] -> LowTerm -> Either String ()
-terminator s@(Site _ (ControlGraph blocks _) _ _ _) rets term = do
+terminator :: Bool -> Site -> [LowType] -> LowTerm -> Either String ()
+terminator strictReturns s@(Site _ (ControlGraph blocks _) _ _ _) rets term = do
   let edge (LowEdge target args) = case IM.lookup target blocks of
         Nothing -> Left "unknown branch target"
         Just (LowBlock _ params _ _) -> values s (L.map L.snd params) args
@@ -347,37 +376,53 @@ terminator s@(Site _ (ControlGraph blocks _) _ _ _) rets term = do
       L.mapM_ (\(_, e) -> edge e) arms
       edge fallback
     LRet xs -> values s rets xs
-    LTail target args -> invocation s rets target args
+    LTail target args -> invocation strictReturns s rets target args
     LTrap -> Right ()
 
-verifyBlock :: (String -> Maybe Signature) -> ControlGraph -> IntMap IntSet -> [LowType] -> LowBlock -> Either String ()
-verifyBlock signature graph doms results (LowBlock i _ code term) =
+verifyBlock :: Bool -> (String -> Maybe Signature) -> ControlGraph -> IntMap IntSet -> [LowType] -> LowBlock -> Either String ()
+verifyBlock strictReturns signature graph doms results (LowBlock i _ code term) =
   case IM.lookup i doms of
     Nothing -> Left "unreachable block"
     Just dom ->
       let go position rest =
             let s = Site signature graph i dom position
              in case rest of
-                  [] -> terminator s results term
+                  [] -> terminator strictReturns s results term
                   op : ops -> do
-                    instruction s op
+                    instruction strictReturns s op
                     go (position + 1) ops
        in case go 1 code of
             Left err -> Left ("block " ++ showInt i ++ ": " ++ err)
             Right () -> Right ()
 
-verifyLow :: (String -> Maybe Signature) -> LowFunction -> Either String ()
-verifyLow signature (LowFunction name _ args rets blocks) =
+verifyLowWithPolicy :: Bool -> (String -> Maybe Signature) -> LowFunction -> Either String ()
+verifyLowWithPolicy strictReturns signature (LowFunction name public args rets blocks) =
   let verify = case blocks of
         [] -> Left "no entry block"
         LowBlock i params _ _ : _ -> do
           check (L.length params == 0) "entry block has parameters"
           check (stringLength name > 0) "empty function symbol"
+          check (L.length rets <= 2) "more than two return values"
+          if strictReturns
+            then do
+              check (L.not public || L.length rets <= 1) "public function cannot return multiple values"
+              check (L.length rets <= 1 || validPrivateDualShape rets) "unsupported private multi-return shape"
+              case signature name of
+                Just (Signature dArgs dRets) ->
+                  check
+                    (sameTypes dArgs (L.map L.snd args) && sameTypes dRets rets)
+                    ("definition signature disagrees with declaration for " ++ name)
+                Nothing ->
+                  check (L.length rets <= 1) ("undeclared multi-return definition for " ++ name)
+            else Right ()
           graph <- indexGraph args blocks
           case graph of
             ControlGraph table _ -> do
               doms <- dominators i table
-              L.mapM_ (verifyBlock signature graph doms rets) blocks
+              L.mapM_ (verifyBlock strictReturns signature graph doms rets) blocks
    in case verify of
         Left msg -> Left (name ++ ": " ++ msg)
         Right () -> Right ()
+
+verifyLow :: (String -> Maybe Signature) -> LowFunction -> Either String ()
+verifyLow = verifyLowWithPolicy False

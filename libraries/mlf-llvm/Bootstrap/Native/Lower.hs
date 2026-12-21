@@ -17,6 +17,7 @@ import qualified Bootstrap.LLVM.Build as ABI
 import qualified Bootstrap.LLVM.Codegen as CG
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
 import qualified Bootstrap.LLVM.Core as Core
+import qualified Bootstrap.LLVM.Demand as D
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.NCG.Object as Obj
@@ -29,7 +30,6 @@ import qualified Bootstrap.Native.Helpers as H
 import Bootstrap.Native.LowIR
 import Bootstrap.Native.Prepare
 import qualified Bootstrap.Native.Primitive as P
-import qualified Bootstrap.Native.Results as Parts
 import qualified Bootstrap.Native.Runtime as R
 import qualified Bootstrap.Native.Workers as W
 import qualified Bootstrap.Primitive as Prim
@@ -41,18 +41,40 @@ import MLF.Primitive
 
 -- A tail expression terminates its block. An expression used in a demand
 -- context can instead transfer the result to a typed continuation block.
-data Exit = Return | ReturnParts XName Parts.Shape | Continue Int | StateResult StateDepth Exit | DirectResult Exit | IOAction (Maybe Int) Exit
+data Exit
+  = Return
+  | ReturnDouble
+  | ReturnParts XName W.ReturnConv
+  | Continue Int
+  | ContinueDouble Int
+  | StateResult StateDepth Exit
+  | DirectResult Exit
+  | IOAction (Maybe Int) Exit
 
 data StateDepth = StateEntry | StateFrame Int LowValue
 
 finish :: Exit -> LowValue -> Build Supply ()
 finish dest value = case dest of
   Return -> close (LRet [value])
+  ReturnDouble -> do
+    d <- unboxDouble value
+    close (LRet [d])
   ReturnParts _ _ -> failure "boxed return in a private result worker"
   Continue k -> jump k [value]
+  ContinueDouble k -> do
+    d <- unboxDouble value
+    jump k [d]
   StateResult _ outer -> finish outer value
   DirectResult outer -> finish outer value
   IOAction _ outer -> finish outer value
+
+finishDouble :: Exit -> LowValue -> Build Supply ()
+finishDouble dest value = case dest of
+  ReturnDouble -> close (LRet [value])
+  ContinueDouble k -> jump k [value]
+  _ -> do
+    v <- boxDouble value
+    finish dest v
 
 invoke :: Exit -> String -> [LowValue] -> Build Supply ()
 invoke dest name args =
@@ -63,6 +85,22 @@ invoke dest name args =
         _ -> do
           v <- call LGc target actual
           finish dest v
+
+invokePrivate :: Exit -> String -> [(LowType, LowValue)] -> W.ReturnConv -> Build Supply ()
+invokePrivate dest name actual retConv =
+  let target = LSymbol name
+   in case retConv of
+        W.RetBoxed -> case dest of
+          Return -> close (LTail target actual)
+          _ -> do
+            v <- call LGc target actual
+            finish dest v
+        W.RetDouble -> case dest of
+          ReturnDouble -> close (LTail target actual)
+          _ -> do
+            d <- call LF64 target actual
+            finishDouble dest d
+        _ -> failure ("unexpected non-scalar invokePrivate for " ++ name)
 
 -- A closure is suspended until the current function is consumed. Never
 -- carry an SSA id or a local join label across a function boundary.
@@ -457,6 +495,13 @@ delayedProjection ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _ _)) scope
           Nothing -> find (i + 1) more
           Just n -> if nameId n == nameId selected then Just i else find (i + 1) more
    in case (IM.lookup (nameId base) locals, find 0 fields) of
+        (Just (UnpackedProd ctor arity fieldMap), Just index) ->
+          if eqString ctor name && arity == L.length fields
+            then case IM.lookup index fieldMap of
+              Just (FieldBoxed fv _) -> result fv
+              Just (FieldDouble d) -> boxDouble d
+              Nothing -> ordinary
+            else ordinary
         (Just place, Just index) -> do
           (tag, arity) <- constructor ctx name
           case M.lookup L.compareInt tag layouts of
@@ -586,18 +631,427 @@ initialize ctx scope prefix fallbacks args = do
           result value
         else failure "invalid factory temporary count"
 
-workerPadding :: Context -> XName -> Int
-workerPadding (Context _ _ _ _ _ _ _ (UnitInfo _ _ _ _ _ padding)) name =
-  IM.findWithDefault 0 (nameId name) padding
+privateEntry :: Context -> XName -> Maybe W.PrivateEntry
+privateEntry (Context _ _ _ _ _ _ _ (UnitInfo _ _ _ entries _ _)) name =
+  IM.lookup (nameId name) entries
 
-padArgs :: Int -> [LowValue] -> [LowValue]
-padArgs extra values =
-  if extra <= 0 then values else L.append values (L.replicate extra (LImm 0))
+readStrictBits :: Context -> String -> [Bool]
+readStrictBits (Context _ _ _ _ _ _ facts (UnitInfo _ _ _ _ _ readFacts)) cname =
+  W.canonicalReadBits (WW.cgfConstructorFacts facts) readFacts cname
+
+paramIndexOf :: W.PrivateParam -> Int
+paramIndexOf pp = case pp of
+  W.PBoxedLazy i _ -> i
+  W.PBoxedStrict i _ -> i
+  W.PUnboxedDouble i _ -> i
+  W.PUnboxedProd i _ _ _ _ -> i
+  W.PAbsent i _ -> i
+
+isFieldStrictDem :: D.FieldDemand -> Bool
+isFieldStrictDem fd = case fd of
+  D.FStrict -> True
+  _ -> False
+
+isUnboxedBinding :: Scope -> XName -> Bool
+isUnboxedBinding (Scope locals _) name = case IM.lookup (nameId name) locals of
+  Just (UnboxedDouble _) -> True
+  Just (UnpackedProd _ _ _) -> True
+  _ -> False
+
+data PreparedArg
+  = PrepBoxed LowValue Bool
+  | PrepDouble LowValue
+  | PrepProd (IntMap FieldBinding)
+
+data PrepState = PrepState !Scope !(IntMap LowValue) !(IntMap PreparedArg)
+
+coerceFieldBinding :: D.FieldDemand -> LowType -> FieldBinding -> Build Supply FieldBinding
+coerceFieldBinding fDem ty fb =
+  if sameType ty LF64
+    then case fb of
+      FieldDouble _ -> result fb
+      FieldBoxed v known -> do
+        readyVal <- if known then result v else force v
+        d <- unboxDouble readyVal
+        result (FieldDouble d)
+    else
+      if isFieldStrictDem fDem
+        then case fb of
+          FieldDouble d -> do
+            v <- boxDouble d
+            result (FieldBoxed v True)
+          FieldBoxed v known ->
+            if known
+              then result fb
+              else do
+                readyVal <- force v
+                result (FieldBoxed readyVal True)
+        else case fb of
+          FieldDouble d -> do
+            v <- boxDouble d
+            result (FieldBoxed v True)
+          FieldBoxed _ _ -> result fb
+
+coerceUnpackedFields ::
+  [(Int, D.FieldDemand, LowType)] ->
+  [Int] ->
+  IntMap FieldBinding ->
+  Build Supply (IntMap FieldBinding)
+coerceUnpackedFields liveFields fieldOrder rawMap =
+  let liveSpec = IM.fromList (L.map (\(i, d, t) -> (i, (d, t))) liveFields)
+      step (done, acc) fIdx =
+        if IS.member fIdx done
+          then result (done, acc)
+          else case IM.lookup fIdx liveSpec of
+            Nothing -> result (done, acc)
+            Just (fDem, ty) -> case IM.lookup fIdx acc of
+              Nothing -> result (done, acc)
+              Just fb -> do
+                fb' <- coerceFieldBinding fDem ty fb
+                result (IS.insert fIdx done, IM.insert fIdx fb' acc)
+   in do
+        (done1, map1) <- L.foldM step (IS.empty, rawMap) fieldOrder
+        (_, map2) <- L.foldM (\(d, a) (i, _, _) -> step (d, a) i) (done1, map1) liveFields
+        result map2
+
+evalProdFieldByType :: Context -> Scope -> LowType -> IR.CoreExpr -> Build Supply FieldBinding
+evalProdFieldByType ctx scope ty arg =
+  if sameType ty LF64
+    then do
+      d <- evaluateDouble ctx scope arg
+      result (FieldDouble d)
+    else do
+      v <- evaluate ctx scope arg
+      result (FieldBoxed v True)
+
+-- Three-phase product field evaluation matching Codegen.hs:2335-2380 and P1-2:
+--   Phase 1: declared/wrapper strict bits left-to-right (including FAbs);
+--   Phase 2: consumer-demanded lazy fields in exact fieldOrder (including FAbs);
+--   Phase 3: remaining live fields (FLazy suspended via delay).
+unpackProdFromArgs ::
+  Context ->
+  Scope ->
+  [(Int, D.FieldDemand, LowType)] ->
+  [Int] ->
+  [Bool] ->
+  [IR.CoreExpr] ->
+  Build Supply (IntMap FieldBinding)
+unpackProdFromArgs ctx scope liveFields fieldOrder strictBits cArgs =
+  let liveSpec = IM.fromList (L.map (\(i, d, t) -> (i, (d, t))) liveFields)
+      paddedBits = if L.null strictBits then L.replicate (L.length cArgs) False else strictBits
+      indexed = L.zip (L.range 0 (L.length cArgs - 1)) (L.zip paddedBits cArgs)
+      argByIdx = IM.fromList indexed
+      phase1 acc (fIdx, (isStrict, cArg)) =
+        if L.not isStrict
+          then result acc
+          else case IM.lookup fIdx liveSpec of
+            Nothing -> do
+              _ <- evaluate ctx scope cArg
+              result acc
+            Just (_, ty) -> do
+              fb <- evalProdFieldByType ctx scope ty cArg
+              result (IM.insert fIdx fb acc)
+      phase2 acc fIdx =
+        if IM.member fIdx acc
+          then result acc
+          else case IM.lookup fIdx argByIdx of
+            Nothing -> result acc
+            Just (_, cArg) -> case IM.lookup fIdx liveSpec of
+              Nothing -> do
+                _ <- evaluate ctx scope cArg
+                result acc
+              Just (_, ty) -> do
+                fb <- evalProdFieldByType ctx scope ty cArg
+                result (IM.insert fIdx fb acc)
+      phase3 acc (fIdx, fDem, ty) =
+        if IM.member fIdx acc
+          then result acc
+          else case IM.lookup fIdx argByIdx of
+            Nothing -> result acc
+            Just (_, cArg) ->
+              if sameType ty LF64 || isFieldStrictDem fDem
+                then do
+                  fb <- evalProdFieldByType ctx scope ty cArg
+                  result (IM.insert fIdx fb acc)
+                else do
+                  v <- delay ctx scope cArg
+                  result (IM.insert fIdx (FieldBoxed v False) acc)
+   in do
+        m1 <- L.foldM phase1 IM.empty indexed
+        m2 <- L.foldM phase2 m1 fieldOrder
+        L.foldM phase3 m2 liveFields
+
+unpackProdFromHeap ::
+  Context ->
+  String ->
+  Int ->
+  [(Int, D.FieldDemand, LowType)] ->
+  [Int] ->
+  LowValue ->
+  Build Supply (IntMap FieldBinding)
+unpackProdFromHeap ctx ctor arity liveFields fieldOrder val =
+  let canonBits = readStrictBits ctx ctor
+      loadOne acc (fIdx, _, _) = do
+        raw <- load LGc val (Case.fieldOffset arity fIdx)
+        let known = L.fromMaybe False (L.at fIdx canonBits)
+        result (IM.insert fIdx (FieldBoxed raw known) acc)
+   in do
+        rawMap <- L.foldM loadOne IM.empty liveFields
+        coerceUnpackedFields liveFields fieldOrder rawMap
+
+-- Unpack a ParamUnboxedProd argument preserving exact scrutiny & panic order.
+-- Even when liveFields == [] (all FAbs, e.g. `case p of Pair _ _ -> 42`),
+-- the fallback ALWAYS evaluates `arg` so scrutiny of `p` is never skipped.
+unpackProdArg ::
+  Context ->
+  Scope ->
+  String ->
+  Int ->
+  [(Int, D.FieldDemand, LowType)] ->
+  [Int] ->
+  IR.CoreExpr ->
+  Build Supply (IntMap FieldBinding)
+unpackProdArg ctx@(Context _ _ _ _ _ _ facts _) scope@(Scope locals _) ctor arity liveFields fieldOrder arg =
+  let fromHeap = do
+        val <- evaluate ctx scope arg
+        unpackProdFromHeap ctx ctor arity liveFields fieldOrder val
+      stepSeq first next = case first of
+        IR.CVar x ->
+          if isUnboxedBinding scope x
+            then unpackProdArg ctx scope ctor arity liveFields fieldOrder next
+            else do
+              v <- evaluate ctx scope first
+              unpackProdArg ctx (markForced scope first v) ctor arity liveFields fieldOrder next
+        _ -> do
+          v <- evaluate ctx scope first
+          unpackProdArg ctx (markForced scope first v) ctor arity liveFields fieldOrder next
+   in case arg of
+        IR.CVar v -> case IM.lookup (nameId v) locals of
+          Just (UnpackedProd ctor' _ existingMap) ->
+            if eqString ctor ctor'
+              then do
+                let pick acc (fIdx, _, _) = case IM.lookup fIdx existingMap of
+                      Just fb -> result (IM.insert fIdx fb acc)
+                      Nothing -> failure ("missing live field in unpacked product " ++ ctor)
+                rawMap <- L.foldM pick IM.empty liveFields
+                coerceUnpackedFields liveFields fieldOrder rawMap
+              else fromHeap
+          _ -> fromHeap
+        IR.CCase _ _ _ _ -> case IR.isSeqCore arg of
+          Just (first, next) -> stepSeq first next
+          Nothing -> fromHeap
+        _ -> case WW.matchStrictWrapperCore (WW.cgfStrictWrappers facts) arg of
+          Just (WW.StrictCtorCall ctor' bits cArgs) ->
+            if eqString ctor ctor' && L.length cArgs == arity && L.length bits == arity
+              then unpackProdFromArgs ctx scope liveFields fieldOrder bits cArgs
+              else fromHeap
+          Nothing -> case IR.applications arg of
+            (IR.CPrim PSeq, [first, next]) -> stepSeq first next
+            (IR.CCon ctor', cArgs) ->
+              if eqString ctor ctor' && L.length cArgs == arity
+                then
+                  let declBits = CF.constructorStrictBits (WW.cgfConstructorFacts facts) ctor'
+                   in unpackProdFromArgs ctx scope liveFields fieldOrder declBits cArgs
+                else fromHeap
+            _ -> fromHeap
+
+emitUnpackedProdOperands :: [(Int, D.FieldDemand, LowType)] -> IntMap FieldBinding -> Build Supply [(LowType, LowValue)]
+emitUnpackedProdOperands liveFields fMap =
+  L.mapM
+    ( \(fIdx, fDem, ty) -> case IM.lookup fIdx fMap of
+        Nothing -> failure "missing unpacked product field at call site"
+        Just fb -> do
+          fb' <- coerceFieldBinding fDem ty fb
+          case fb' of
+            FieldDouble d -> result (LF64, d)
+            FieldBoxed v _ -> result (LGc, v)
+    )
+    liveFields
+
+-- Strictly execute wsEvalOrder (interleaving ForceCapture, ForceParam,
+-- UnpackParam) BEFORE marshalling physical operands and 4-ABI tail padding.
+-- All accumulator maps and operand-marshalling loops are strictly forced and
+-- tail-recursive so wide private calls run in O(1) C stack (R6 P1).
+preparePrivateArgs ::
+  Context ->
+  Scope ->
+  A.WorkerFunction ->
+  W.PrivateEntry ->
+  [IR.CoreExpr] ->
+  Build Supply [(LowType, LowValue)]
+preparePrivateArgs ctx scope f entry args =
+  let caps = A.captures f
+      indexList xs =
+        let go i acc rest =
+              seq
+                i
+                ( seq
+                    acc
+                    ( case rest of
+                        [] -> acc
+                        x : more ->
+                          let next = IM.insert i x acc
+                              i1 = i + 1
+                           in seq next (seq i1 (go i1 next more))
+                    )
+                )
+         in go 0 IM.empty xs
+      capByIdx = indexList caps
+      argByIdx = indexList args
+      specByIdx = IM.fromList (L.map (\pp -> (paramIndexOf pp, pp)) (W.peParams entry))
+      mkState s fc pp =
+        seq s (seq fc (seq pp (result (PrepState s fc pp))))
+      runStep curScope fCaps pParams step = case step of
+        D.ForceCapture ci -> case IM.lookup ci capByIdx of
+          Nothing -> mkState curScope fCaps pParams
+          Just capName -> do
+            v <- lookupForced ctx curScope capName
+            mkState (addLocal curScope capName v True) (IM.insert ci v fCaps) pParams
+        D.ForceParam idx -> case IM.lookup idx argByIdx of
+          Nothing -> mkState curScope fCaps pParams
+          Just arg -> case IM.lookup idx specByIdx of
+            Just (W.PUnboxedDouble _ _) -> do
+              d <- evaluateDouble ctx curScope arg
+              mkState curScope fCaps (IM.insert idx (PrepDouble d) pParams)
+            Just (W.PUnboxedProd _ _ ctor arity fields) -> do
+              fMap <- unpackProdArg ctx curScope ctor arity fields [] arg
+              mkState curScope fCaps (IM.insert idx (PrepProd fMap) pParams)
+            _ -> do
+              v <- evaluate ctx curScope arg
+              mkState (markForced curScope arg v) fCaps (IM.insert idx (PrepBoxed v True) pParams)
+        D.UnpackParam idx _ _ fieldOrder -> case IM.lookup idx argByIdx of
+          Nothing -> mkState curScope fCaps pParams
+          Just arg -> case IM.lookup idx specByIdx of
+            Just (W.PUnboxedProd _ _ ctor arity fields) -> do
+              fMap <- unpackProdArg ctx curScope ctor arity fields fieldOrder arg
+              mkState curScope fCaps (IM.insert idx (PrepProd fMap) pParams)
+            _ -> do
+              v <- evaluate ctx curScope arg
+              mkState (markForced curScope arg v) fCaps (IM.insert idx (PrepBoxed v True) pParams)
+      runSteps (PrepState curScope fCaps pParams) steps =
+        seq
+          curScope
+          ( seq
+              fCaps
+              ( seq
+                  pParams
+                  ( case steps of
+                      [] -> result (PrepState curScope fCaps pParams)
+                      step : more -> do
+                        next <- runStep curScope fCaps pParams step
+                        runSteps next more
+                  )
+              )
+          )
+      marshalCap curScope forcedCaps ci capName = case IM.lookup ci forcedCaps of
+        Just v -> result (LGc, v)
+        Nothing -> do
+          v <- argument ctx curScope capName
+          result (LGc, v)
+      marshalParam curScope preparedParams pp = case pp of
+        W.PAbsent _ _ -> result []
+        W.PBoxedLazy idx _ -> case IM.lookup idx preparedParams of
+          Just (PrepBoxed v _) -> result [(LGc, v)]
+          Just (PrepDouble d) -> do
+            v <- boxDouble d
+            result [(LGc, v)]
+          _ -> case IM.lookup idx argByIdx of
+            Nothing -> failure "missing WW lazy parameter"
+            Just arg -> do
+              v <- delay ctx curScope arg
+              result [(LGc, v)]
+        W.PBoxedStrict idx _ -> case IM.lookup idx preparedParams of
+          Just (PrepBoxed v known) -> do
+            v' <- if known then result v else force v
+            result [(LGc, v')]
+          Just (PrepDouble d) -> do
+            v <- boxDouble d
+            result [(LGc, v)]
+          _ -> case IM.lookup idx argByIdx of
+            Nothing -> failure "missing WW strict parameter"
+            Just arg -> do
+              v <- evaluate ctx curScope arg
+              result [(LGc, v)]
+        W.PUnboxedDouble idx _ -> case IM.lookup idx preparedParams of
+          Just (PrepDouble d) -> result [(LF64, d)]
+          Just (PrepBoxed v known) -> do
+            v' <- if known then result v else force v
+            d <- unboxDouble v'
+            result [(LF64, d)]
+          _ -> case IM.lookup idx argByIdx of
+            Nothing -> failure "missing WW double parameter"
+            Just arg -> do
+              d <- evaluateDouble ctx curScope arg
+              result [(LF64, d)]
+        W.PUnboxedProd idx _ ctor arity fields -> case IM.lookup idx preparedParams of
+          Just (PrepProd fMap) -> emitUnpackedProdOperands fields fMap
+          _ -> case IM.lookup idx argByIdx of
+            Nothing -> failure "missing WW product parameter"
+            Just arg -> do
+              fMap <- unpackProdArg ctx curScope ctor arity fields [] arg
+              emitUnpackedProdOperands fields fMap
+      prependSlots revAcc slots =
+        L.foldlStrict (\acc slot -> let next = slot : acc in seq slot (seq next next)) revAcc slots
+      marshalCaps afterScope forcedCaps ci revAcc remaining =
+        seq
+          ci
+          ( seq
+              revAcc
+              ( case remaining of
+                  [] -> result revAcc
+                  capName : more -> do
+                    slot <- marshalCap afterScope forcedCaps ci capName
+                    let nextAcc = slot : revAcc
+                        nextCi = ci + 1
+                     in seq slot (seq nextAcc (seq nextCi (marshalCaps afterScope forcedCaps nextCi nextAcc more)))
+              )
+          )
+      marshalParams afterScope preparedParams revAcc remaining =
+        seq
+          revAcc
+          ( case remaining of
+              [] -> result revAcc
+              pp : more -> do
+                slots <- marshalParam afterScope preparedParams pp
+                let nextAcc = prependSlots revAcc slots
+                 in seq nextAcc (marshalParams afterScope preparedParams nextAcc more)
+          )
+      appendPadding revAcc =
+        let addMany n val acc =
+              seq
+                n
+                ( seq
+                    acc
+                    ( if n <= 0
+                        then acc
+                        else
+                          let next = val : acc
+                           in seq next (addMany (n - 1) val next)
+                    )
+                )
+            withGP = addMany (W.pePadGP entry) (LGc, LImm 0) revAcc
+         in addMany (W.pePadFP entry) (LF64, LBits 0) withGP
+   in do
+        PrepState afterScope forcedCaps preparedParams <-
+          runSteps (PrepState scope IM.empty IM.empty) (W.peEvalOrder entry)
+        revCaps <- marshalCaps afterScope forcedCaps 0 [] caps
+        revParams <- marshalParams afterScope preparedParams revCaps (W.peParams entry)
+        let revAll = appendPadding revParams
+         in seq revAll (result (L.reverse revAll))
 
 -- The same named application may occur at the end of a function or
 -- inside a strict expression. A scalar result already dominates the
 -- next instruction, so only branching expressions need a join there.
-namedCall :: forall a. Context -> Scope -> IR.CoreExpr -> XName -> [IR.CoreExpr] -> (String -> [LowValue] -> Build Supply a) -> (LowValue -> Build Supply a) -> Build Supply a
+namedCall ::
+  forall a.
+  Context ->
+  Scope ->
+  IR.CoreExpr ->
+  XName ->
+  [IR.CoreExpr] ->
+  (String -> [(LowType, LowValue)] -> W.ReturnConv -> Build Supply a) ->
+  (LowValue -> Build Supply a) ->
+  Build Supply a
 namedCall ctx@(Context _ _ _ _ (NativeBindings _ factories direct fallbacks) _ facts _) scope term n args enter done =
   let id = nameId n
       count = L.length args
@@ -607,12 +1061,14 @@ namedCall ctx@(Context _ _ _ _ (NativeBindings _ factories direct fallbacks) _ f
         fn <- lookupForced ctx scope n
         v <- apply ctx scope fn args
         done v
-      saturated symbol values rest = case rest of
-        [] -> enter symbol values
-        _ -> do
-          fn <- callWorker symbol values
-          value <- apply ctx scope fn rest
-          done value
+      saturated symbol values retConv rest = case rest of
+        [] -> enter symbol values retConv
+        _ -> case retConv of
+          W.RetBoxed -> do
+            fn <- call LGc (LSymbol symbol) values
+            value <- apply ctx scope fn rest
+            done value
+          _ -> failure ("oversaturated non-boxed worker " ++ symbol)
    in case matched of
         Just (WW.StrictCtorCall name bits fields) -> do
           desc <- constructor ctx name
@@ -638,13 +1094,36 @@ namedCall ctx@(Context _ _ _ _ (NativeBindings _ factories direct fallbacks) _ f
                   recordDirect dw
                   let split = L.splitAt (ABI.directWorkerArity dw) args
                   values <- scheduleArgs ctx scope (ABI.directWorkerStrictOrder dw) (L.fst split)
-                  saturated (Entry.directSymbol dw) values (L.snd split)
+                  saturated (Entry.directSymbol dw) (L.map boxed values) W.RetBoxed (L.snd split)
                 else generic
             Nothing -> case worker ctx n of
               Just f ->
                 let arity = L.length (A.parameters f)
-                    pad = workerPadding ctx n
-                    target = if pad > 0 then W.tailSymbol n else W.symbol n
+                    callScalar actual rest = case privateEntry ctx n of
+                      Just entry ->
+                        if W.pePlainBoxed entry
+                          then do
+                            boxedArgs <- workerArgs ctx scope f actual
+                            saturated (W.symbol n) (L.map boxed boxedArgs) W.RetBoxed rest
+                          else case W.peReturn entry of
+                            W.RetBoxed -> do
+                              privArgs <- preparePrivateArgs ctx scope f entry actual
+                              saturated (W.peSymbol entry) privArgs W.RetBoxed rest
+                            W.RetDouble ->
+                              if L.null rest
+                                then do
+                                  privArgs <- preparePrivateArgs ctx scope f entry actual
+                                  enter (W.peSymbol entry) privArgs W.RetDouble
+                                else do
+                                  boxedArgs <- workerArgs ctx scope f actual
+                                  saturated (W.symbol n) (L.map boxed boxedArgs) W.RetBoxed rest
+                            _ -> do
+                              -- Escaping / non-case consumer of a CPR worker routes through its boxed adapter.
+                              boxedArgs <- workerArgs ctx scope f actual
+                              saturated (W.symbol n) (L.map boxed boxedArgs) W.RetBoxed rest
+                      Nothing -> do
+                        boxedArgs <- workerArgs ctx scope f actual
+                        saturated (W.symbol n) (L.map boxed boxedArgs) W.RetBoxed rest
                  in if count < arity
                       then case partialWorker ctx scope n f args of
                         Just build -> do
@@ -653,17 +1132,19 @@ namedCall ctx@(Context _ _ _ _ (NativeBindings _ factories direct fallbacks) _ f
                         Nothing -> generic
                       else
                         if count == arity
-                          then do
-                            actual <- workerArgs ctx scope f args
-                            enter target (padArgs pad actual)
-                          else do
+                          then callScalar args []
+                          else
                             let split = L.splitAt arity args
-                            actual <- workerArgs ctx scope f (L.fst split)
-                            saturated target (padArgs pad actual) (L.snd split)
+                             in callScalar (L.fst split) (L.snd split)
               Nothing -> generic
 
-callWorker :: String -> [LowValue] -> Build Supply LowValue
-callWorker symbol values = call LGc (LSymbol symbol) (L.map boxed values)
+callWorker :: String -> [(LowType, LowValue)] -> W.ReturnConv -> Build Supply LowValue
+callWorker symbol values retConv = case retConv of
+  W.RetBoxed -> call LGc (LSymbol symbol) values
+  W.RetDouble -> do
+    d <- call LF64 (LSymbol symbol) values
+    boxDouble d
+  _ -> failure ("unexpected boxed callWorker on " ++ symbol)
 
 -- All arguments of case and join continuations are boxed at this
 -- boundary. A discarded scrutinee is still evaluated to WHNF.
@@ -691,7 +1172,7 @@ bindFields scope value bits fields =
 data Alternative = Alternative Int Int [Bool] [Maybe XName] IR.CoreExpr
 
 caseOf :: Context -> Scope -> Exit -> LowValue -> [IR.CoreAlt] -> Build Supply ()
-caseOf ctx@(Context _ _ _ _ _ _ facts (UnitInfo _ _ layouts _ _ _)) scope dest value alternatives =
+caseOf ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _ _)) scope dest value alternatives =
   let collect (arms, def) (IR.CoreAlt pat body) = case pat of
         XDefaultPattern name -> case def of
           Nothing -> result (arms, Just (name, body))
@@ -700,7 +1181,7 @@ caseOf ctx@(Context _ _ _ _ _ _ facts (UnitInfo _ _ layouts _ _ _)) scope dest v
           pair <- constructor ctx name
           block <- label
           if L.snd pair == L.length fields
-            then result (Alternative (L.fst pair) block (CF.constructorStrictBits (WW.cgfConstructorFacts facts) name) fields body : arms, def)
+            then result (Alternative (L.fst pair) block (readStrictBits ctx name) fields body : arms, def)
             else failure ("wrong number of fields for " ++ name)
       branchFor (Alternative tag i _ _ _) = (tag, i)
       generate (Alternative _ i bits fields body) = do
@@ -801,15 +1282,40 @@ skipLet :: Context -> XName -> Bool
 skipLet ctx@(Context _ excluded _ _ _ _ _ (UnitInfo roots _ _ _ _ _)) name =
   (IS.member (nameId name) excluded && L.not (IM.member (nameId name) roots)) || L.isJust (worker ctx name)
 
+knownInScope :: Scope -> Int -> Bool
+knownInScope (Scope locals _) nid = case IM.lookup nid locals of
+  Just place -> knownBinding place
+  Nothing -> False
+
+isDirectDoubleCall :: Context -> IR.CoreExpr -> Bool
+isDirectDoubleCall ctx expr = case IR.applications expr of
+  (IR.CVar n, args) -> case (worker ctx n, privateEntry ctx n) of
+    (Just f, Just entry) ->
+      L.length args
+        == L.length (A.parameters f)
+        && case W.peReturn entry of
+          W.RetDouble -> True
+          _ -> False
+    _ -> False
+  _ -> False
+
 bindLet :: Context -> Scope -> XName -> IR.CoreExpr -> Build Supply Scope
-bindLet ctx scope name rhs =
+bindLet ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _)) scope name rhs =
   if skipLet ctx name
     then result scope
     else case rhs of
       IR.CVar n -> do
         place <- binding ctx scope n
-        value <- operand place
-        publish ctx scope name value (knownBinding place)
+        case place of
+          UnboxedDouble d ->
+            if IM.member (nameId name) roots
+              then do
+                value <- boxDouble d
+                publish ctx scope name value True
+              else result (addBinding scope name (UnboxedDouble d))
+          _ -> do
+            value <- operand place
+            publish ctx scope name value (knownBinding place)
       _ -> do
         let known = case rhs of
               IR.CInt _ -> True
@@ -855,13 +1361,21 @@ lowerLets ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots analyze _ _ _ _)) scope des
         Just saved -> saved
         Nothing -> analyze body
       blocked n = skipLet ctx n || IM.member (nameId n) roots
+      letCpr = case dest of
+        StateResult _ _ -> Nothing
+        DirectResult _ -> Nothing
+        IOAction _ _ -> Nothing
+        _ -> matchLetParts ctx scope dest name rhs body
+      forwardTail =
+        if skip > 0
+          then (Nothing, skip - 1)
+          else case W.tailReturnForwardStepWith blocked (knownInScope scope) (IR.CLet name IR.RepPtr rhs body) of
+            W.ForwardTo inner -> (Just inner, 0)
+            W.NoForward k -> (Nothing, k)
       (immediate, nextSkip) = case dest of
-        Return ->
-          if skip > 0
-            then (Nothing, skip - 1)
-            else case W.tailReturnForwardStep blocked (IR.CLet name IR.RepPtr rhs body) of
-              W.ForwardTo inner -> (Just inner, 0)
-              W.NoForward k -> (Nothing, k)
+        Return -> forwardTail
+        ReturnDouble -> forwardTail
+        ReturnParts _ _ -> forwardTail
         StateResult _ _ ->
           (if IM.member (nameId name) roots then Nothing else singleStateUse name rhs body, 0)
         _ -> (Nothing, 0)
@@ -870,18 +1384,25 @@ lowerLets ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots analyze _ _ _ _)) scope des
         result (addLocal local n value True)
    in if skipLet ctx name
         then next scope remaining (if skip > 0 then skip - 1 else 0)
-        else case immediate of
-          Just action -> lower ctx scope dest action
-          Nothing ->
-            if L.not demandable || IM.member (nameId name) roots || isFactory ctx rhs
-              then ordinary remaining nextSkip
-              else case demand of
-                A.LetDemands entry rest -> case forcePrefix ctx scope name (A.demandNames entry) of
-                  Nothing -> ordinary rest nextSkip
-                  Just prefix -> do
-                    local <- L.foldM enter scope prefix
-                    value <- evaluate ctx local rhs
-                    next (addLocal local name value True) rest nextSkip
+        else case letCpr of
+          Just emitCpr -> emitCpr
+          Nothing -> case immediate of
+            Just action -> lower ctx scope dest action
+            Nothing ->
+              if L.not demandable || IM.member (nameId name) roots || isFactory ctx rhs
+                then ordinary remaining nextSkip
+                else case demand of
+                  A.LetDemands entry rest -> case forcePrefix ctx scope name (A.demandNames entry) of
+                    Nothing -> ordinary rest nextSkip
+                    Just prefix -> do
+                      local <- L.foldM enter scope prefix
+                      if isDirectDoubleCall ctx rhs
+                        then do
+                          d <- evaluateDouble ctx local rhs
+                          next (addBinding local name (UnboxedDouble d)) rest nextSkip
+                        else do
+                          value <- evaluate ctx local rhs
+                          next (addLocal local name value True) rest nextSkip
 
 -- An action in administrative normal form is often named immediately
 -- before it runs. Preserve the ordinary binding if the continuation
@@ -1141,76 +1662,145 @@ valueIn mode ctx scope term = do
   begin k [(r, LGc)]
   result (LReg r)
 
--- Only a private, single-convention producer can enter this exit. No
--- constructor is created here. The caller receives the original lazy
--- field pointers, or the exact results of the ordered strict demands.
-returnParts :: Context -> Scope -> XName -> Parts.Shape -> IR.CoreExpr -> Build Supply ()
-returnParts ctx@(Context _ _ _ _ _ _ facts _) scope name shape expr =
+-- Unpack a boxed LGc value into a private ReturnConv when a non-CPR
+-- callee or fallback expression sits in tail position of a CPR worker.
+unpackBoxedReturn :: Context -> W.ReturnConv -> LowValue -> Build Supply ()
+unpackBoxedReturn ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _ _)) retConv value = case retConv of
+  W.RetProd _ _ arity -> do
+    fields <- L.mapM (\i -> load LGc value (Case.fieldOffset arity i)) (L.range 0 (arity - 1))
+    close (LRet fields)
+  W.RetSum [(_, t0, a0), (_, t1, a1)] -> do
+    b0 <- label
+    b1 <- label
+    other <- label
+    needsDefault <- Case.dispatch layouts value False other [(t0, b0), (t1, b1)]
+    let emitArm key arity = do
+          payload <- if arity == 0 then result (LImm 0) else load LGc value (Case.fieldOffset arity 0)
+          close (LRet [LImm key, payload])
+    begin b0 []
+    emitArm 0 a0
+    begin b1 []
+    emitArm 1 a1
+    if needsDefault
+      then do
+        begin other []
+        emit (R.runtimeCall 0 "mlf_match_failure" [])
+        close LTrap
+      else result ()
+  _ -> failure "invalid boxed return unpack shape"
+
+callPartsRaw :: String -> [LowType] -> [(LowType, LowValue)] -> Build Supply [LowValue]
+callPartsRaw sym retTypes actual = do
+  ids <- L.mapM (\_ -> fresh) retTypes
+  emit (LCall (L.zip ids retTypes) (LSymbol sym) actual)
+  result (L.map LReg ids)
+
+-- Only a private CPR producer enters ReturnParts. Constructor writes always
+-- use declared strict bits (never inferred bits). Compatible worker calls
+-- emit real LTail; narrower RetProd inside RetSum tags without allocating.
+returnParts :: Context -> Scope -> XName -> W.ReturnConv -> IR.CoreExpr -> Build Supply ()
+returnParts ctx@(Context _ _ _ _ _ _ facts _) scope _ shape expr =
   let fields c bits args = do
         values <- constructorFields ctx scope bits args
         case shape of
-          Parts.Product (Parts.Part expected _ count) ->
+          W.RetProd expected _ count ->
             if eqString c expected && L.length values == count
               then close (LRet values)
               else failure "inconsistent private product result"
-          Parts.Choice a b ->
-            -- The arm index fits one instruction. Only the escaping
-            -- wrapper needs the original, potentially wide constructor tag.
-            let out key (Parts.Part expected _ width) =
-                  if eqString expected c && L.length values == width
+          W.RetSum [(c0, _, a0), (c1, _, a1)] ->
+            let out key expected width =
+                  if eqString c expected && L.length values == width
                     then case values of
                       [] -> close (LRet [LImm key, LImm 0])
                       [v] -> close (LRet [LImm key, v])
-                      _ -> invalid
-                    else invalid
-             in if Parts.same c a then out 0 a else out 1 b
-      invalid = failure "inconsistent private sum result"
-   in case IR.applications expr of
-        (IR.CCon c, args) -> fields c (CF.constructorStrictBits (WW.cgfConstructorFacts facts) c) args
-        (IR.CVar n, args) ->
-          if nameId n == nameId name
-            then case worker ctx name of
-              Just f -> do
-                actual <- workerArgs ctx scope f args
-                close (LTail (LSymbol (Parts.symbol name)) (L.map boxed actual))
-              Nothing -> failure "missing recursive private worker"
-            else case WW.matchStrictWrapperCore (WW.cgfStrictWrappers facts) expr of
-              Just (WW.StrictCtorCall c bits actual) -> fields c bits actual
-              Nothing -> invalid
-        _ -> invalid
+                      _ -> failure "inconsistent private sum result"
+                    else failure "inconsistent private sum result"
+             in if eqString c c0 then out 0 c0 a0 else out 1 c1 a1
+          _ -> failure "inconsistent private result convention"
+      fallbackBoxed = do
+        v <- evaluate ctx scope expr
+        unpackBoxedReturn ctx shape v
+   in case expr of
+        IR.CCon c -> fields c (CF.constructorStrictBits (WW.cgfConstructorFacts facts) c) []
+        _ -> case IR.applications expr of
+          (IR.CCon c, args) -> fields c (CF.constructorStrictBits (WW.cgfConstructorFacts facts) c) args
+          (IR.CVar callee, args) -> case WW.matchStrictWrapperCore (WW.cgfStrictWrappers facts) expr of
+            Just (WW.StrictCtorCall c bits actual) -> fields c bits actual
+            Nothing -> case (worker ctx callee, privateEntry ctx callee) of
+              (Just f, Just calleeEntry) ->
+                if L.length args == L.length (A.parameters f)
+                  then
+                    if W.sameReturnConv shape (W.peReturn calleeEntry)
+                      then do
+                        actual <- preparePrivateArgs ctx scope f calleeEntry args
+                        close (LTail (LSymbol (W.peSymbol calleeEntry)) actual)
+                      else case (shape, W.peReturn calleeEntry) of
+                        (W.RetSum [(c0, _, _), (c1, _, _)], W.RetProd pc _ pa) ->
+                          let keyOpt = if eqString pc c0 then Just 0 else if eqString pc c1 then Just 1 else Nothing
+                           in case keyOpt of
+                                Just key ->
+                                  if pa <= 1
+                                    then do
+                                      actual <- preparePrivateArgs ctx scope f calleeEntry args
+                                      vs <- callPartsRaw (W.peSymbol calleeEntry) (W.peRetTypes calleeEntry) actual
+                                      let payload = case vs of
+                                            [v] -> v
+                                            _ -> LImm 0
+                                      close (LRet [LImm key, payload])
+                                    else fallbackBoxed
+                                Nothing -> fallbackBoxed
+                        _ -> fallbackBoxed
+                  else fallbackBoxed
+              _ -> fallbackBoxed
+          _ -> fallbackBoxed
 
-callParts :: XName -> Parts.Shape -> [LowValue] -> Build Supply [LowValue]
-callParts n shape args = do
-  let types = Parts.types shape
-  ids <- L.mapM (\_ -> fresh) types
-  emit (LCall (L.zip ids types) (LSymbol (Parts.symbol n)) (L.map boxed args))
-  result (L.map LReg ids)
+-- Reconstruct the boxed entry `mlf.worker.<id>` for escaping closures,
+-- partial applications, exports, ST fuel-exhaustion fallback, and non-case
+-- consumers. Unpacks in exact wsEvalOrder via preparePrivateArgs.
+boxedAdapter :: Context -> XName -> A.WorkerFunction -> W.PrivateEntry -> [LowValue] -> Build Supply ()
+boxedAdapter ctx _ f entry values = do
+  let names = L.append (A.captures f) (A.parameters f)
+      adapterScope = localScope names values (W.order f)
+  actual <- preparePrivateArgs ctx adapterScope f entry (L.map IR.CVar (A.parameters f))
+  let sym = W.peSymbol entry
+  case W.peReturn entry of
+    W.RetBoxed -> close (LTail (LSymbol sym) actual)
+    W.RetDouble -> do
+      d <- call LF64 (LSymbol sym) actual
+      v <- boxDouble d
+      close (LRet [v])
+    W.RetProd _ tag _ -> do
+      vs <- callPartsRaw sym (W.peRetTypes entry) actual
+      v <- construct tag vs
+      close (LRet [v])
+    W.RetSum [(_, t0, a0), (_, t1, a1)] -> do
+      vs <- callPartsRaw sym [LI64, LGc] actual
+      case vs of
+        [key, field] -> do
+          test <- compareValue LI64 LEq key (LImm 0)
+          yes <- label
+          no <- label
+          branch test yes no
+          begin yes []
+          v0 <- construct t0 (if a0 == 0 then [] else [field])
+          close (LRet [v0])
+          begin no []
+          v1 <- construct t1 (if a1 == 0 then [] else [field])
+          close (LRet [v1])
+        _ -> failure "bad private sum adapter"
+    _ -> failure "bad private result adapter"
 
--- Reconstruct the public object for arbitrary consumers. This also keeps
--- partial applications, closure callbacks and exported workers boxed.
-boxedParts :: XName -> Parts.Shape -> [LowValue] -> Build Supply ()
-boxedParts n shape args = do
-  values <- callParts n shape args
-  let pack tag fields = do
-        v <- construct tag fields
-        finish Return v
-      restore (Parts.Part _ tag width) field =
-        pack tag (if width == 0 then [] else [field])
-  case (shape, values) of
-    (Parts.Product (Parts.Part _ tag _), xs) -> pack tag xs
-    (Parts.Choice a b, [key, field]) -> do
-      test <- compareValue LI64 LEq key (LImm 0)
-      yes <- label
-      no <- label
-      branch test yes no
-      begin yes []
-      restore a field
-      begin no []
-      restore b field
-    _ -> failure "bad private result wrapper"
-
-partsCase :: Context -> Scope -> Exit -> IR.CoreExpr -> Maybe XName -> [IR.CoreAlt] -> Maybe (Build Supply ())
-partsCase ctx@(Context _ _ _ _ _ _ facts (UnitInfo _ _ _ plans _ _)) scope dest scrutinee binder alts =
+emitPartsCase ::
+  Context ->
+  Scope ->
+  Exit ->
+  XName ->
+  A.WorkerFunction ->
+  W.PrivateEntry ->
+  [IR.CoreExpr] ->
+  [IR.CoreAlt] ->
+  Build Supply ()
+emitPartsCase ctx scope dest _ f entry args alts =
   let bind fields strict local values = case (fields, values) of
         ([], _) -> local
         (field : rest, v : more) ->
@@ -1221,36 +1811,209 @@ partsCase ctx@(Context _ _ _ _ _ _ facts (UnitInfo _ _ _ plans _ _)) scope dest 
                 [] -> step False []
                 flag : tail -> step flag tail
         _ -> local
-      consume (IR.CoreAlt pat body) values = case pat of
-        XConstructorPattern c fields ->
-          let strict = CF.constructorStrictBits (WW.cgfConstructorFacts facts) c
-           in lower ctx (bind fields strict scope values) dest body
-        _ -> failure "unexpected default on a private result"
-      run n f args shape = do
-        actual <- workerArgs ctx scope f args
-        values <- callParts n shape actual
-        case (shape, values, alts) of
-          (Parts.Product _, xs, [alt]) -> consume alt xs
-          (Parts.Choice (Parts.Part c _ _) _, [key, x], [a@(IR.CoreAlt (XConstructorPattern first _) _), b]) -> do
+      findCtor expected remaining = case remaining of
+        [] -> Nothing
+        IR.CoreAlt (XConstructorPattern c fields) body : rest ->
+          if eqString c expected then Just (fields, body) else findCtor expected rest
+        _ : rest -> findCtor expected rest
+      findDefault remaining = case remaining of
+        [] -> Nothing
+        IR.CoreAlt (XDefaultPattern _) body : _ -> Just body
+        _ : rest -> findDefault rest
+      defOpt = findDefault alts
+      runArm ctor payloadOpt = case findCtor ctor alts of
+        Just (fields, body) ->
+          let strict = readStrictBits ctx ctor
+              vals = case payloadOpt of
+                Nothing -> []
+                Just xs -> xs
+           in lower ctx (bind fields strict scope vals) dest body
+        Nothing -> case defOpt of
+          Just body -> lower ctx scope dest body
+          Nothing -> do
+            emit (R.runtimeCall 0 "mlf_match_failure" [])
+            close LTrap
+   in do
+        actual <- preparePrivateArgs ctx scope f entry args
+        values <- callPartsRaw (W.peSymbol entry) (W.peRetTypes entry) actual
+        case (W.peReturn entry, values) of
+          (W.RetProd ctor _ arity, xs) ->
+            if L.length xs == arity
+              then runArm ctor (Just xs)
+              else failure "unexpected product arity on private result"
+          (W.RetSum [(c0, _, a0), (c1, _, a1)], [key, x]) -> do
             test <- compareValue LI64 LEq key (LImm 0)
             yes <- label
             no <- label
             branch test yes no
             begin yes []
-            consume (if eqString first c then a else b) [x]
+            runArm c0 (if a0 == 0 then Nothing else Just [x])
             begin no []
-            consume (if eqString first c then b else a) [x]
-          _ -> failure "unexpected case on a private result"
-   in case IR.applications scrutinee of
-        (IR.CVar n, args@(_ : _)) -> case IM.lookup (nameId n) plans of
-          Just shape -> case worker ctx n of
-            Just f ->
-              if L.length args == L.length (A.parameters f) && Parts.matches shape binder alts
-                then Just (run n f args shape)
-                else Nothing
-            Nothing -> Nothing
-          Nothing -> Nothing
-        _ -> Nothing
+            runArm c1 (if a1 == 0 then Nothing else Just [x])
+          _ -> failure "unexpected case on private result"
+
+partsCase :: Context -> Scope -> Exit -> IR.CoreExpr -> Maybe XName -> [IR.CoreAlt] -> Maybe (Build Supply ())
+partsCase ctx scope dest scrutinee binder alts =
+  case IR.applications scrutinee of
+    (IR.CVar n, args@(_ : _)) -> case (worker ctx n, privateEntry ctx n) of
+      (Just f, Just entry) ->
+        let retConv = W.peReturn entry
+         in case retConv of
+              W.RetProd _ _ _ ->
+                if L.length args == L.length (A.parameters f) && W.matchesReturnConv retConv binder alts
+                  then Just (emitPartsCase ctx scope dest n f entry args alts)
+                  else Nothing
+              W.RetSum _ ->
+                if L.length args == L.length (A.parameters f) && W.matchesReturnConv retConv binder alts
+                  then Just (emitPartsCase ctx scope dest n f entry args alts)
+                  else Nothing
+              _ -> Nothing
+      _ -> Nothing
+    _ -> Nothing
+
+matchLetParts :: Context -> Scope -> Exit -> XName -> IR.CoreExpr -> IR.CoreExpr -> Maybe (Build Supply ())
+matchLetParts ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots _ _ entries _ _)) scope dest r rhs body =
+  let blocked n = skipLet ctx n || IM.member (nameId n) roots
+      lookupRet cid = case IM.lookup cid entries of
+        Just entry -> case W.peReturn entry of
+          rc@(W.RetProd _ _ _) -> Just rc
+          rc@(W.RetSum _) -> Just rc
+          _ -> Nothing
+        Nothing -> Nothing
+      lookupArity callee = case worker ctx callee of
+        Just f -> Just (L.length (A.parameters f))
+        Nothing -> Nothing
+   in case W.matchLetCprConsumer blocked lookupArity lookupRet r rhs body of
+        Nothing -> Nothing
+        Just (W.LetCprMatch callee args _ alts) -> case (worker ctx callee, privateEntry ctx callee) of
+          (Just f, Just entry) -> Just (emitPartsCase ctx scope dest callee f entry args alts)
+          _ -> Nothing
+
+-- Zero-allocation pattern match on an already-unpacked ParamUnboxedProd binding.
+-- Uses unbounded W.altBodiesFreeOfUnbounded (shared D.occursFreeId with Demand)
+-- so planning and emission agree on all body sizes (P1-2).
+unpackedProdCase :: Context -> Scope -> Exit -> IR.CoreExpr -> Maybe XName -> [IR.CoreAlt] -> Maybe (Build Supply ())
+unpackedProdCase ctx scope@(Scope locals _) dest scrutinee binder alts =
+  case scrutinee of
+    IR.CVar v -> case IM.lookup (nameId v) locals of
+      Just (UnpackedProd ctor arity fieldMap) ->
+        let binderDead = case binder of
+              Nothing -> True
+              Just b -> W.altBodiesFreeOfUnbounded b alts
+         in if L.not binderDead
+              then Nothing
+              else
+                let bindPat local i remaining = case remaining of
+                      [] -> local
+                      mf : rest ->
+                        let next = case mf of
+                              Nothing -> local
+                              Just n -> case IM.lookup i fieldMap of
+                                Just (FieldBoxed val known) -> addLocal local n val known
+                                Just (FieldDouble d) -> addBinding local n (UnboxedDouble d)
+                                Nothing -> local
+                            i1 = i + 1
+                         in seq next (seq i1 (bindPat next i1 rest))
+                    findArm remaining = case remaining of
+                      [] -> Nothing
+                      IR.CoreAlt (XConstructorPattern c fields) body : rest ->
+                        if eqString c ctor && L.length fields == arity
+                          then Just (lower ctx (bindPat scope 0 fields) dest body)
+                          else findArm rest
+                      IR.CoreAlt (XDefaultPattern Nothing) body : _ ->
+                        Just (lower ctx scope dest body)
+                      _ : rest -> findArm rest
+                 in findArm alts
+      _ -> Nothing
+    _ -> Nothing
+
+-- Direct unboxed Double evaluation for ReturnDouble, ParamUnboxedDouble,
+-- and RepDouble product fields. Control-flow expressions reuse `lower` via
+-- ContinueDouble so joins, cases, lets, and if/seq share one lowering path.
+-- Restrict the boxed-context primitive fast path strictly to locals already
+-- proven UnboxedDouble (never bare CDouble literals) so untyped runtime
+-- error tests like `addDouble 1.0 "bad"` still route through mlf_prim2.
+isUnboxedLocalDouble :: Scope -> IR.CoreExpr -> Bool
+isUnboxedLocalDouble (Scope locals _) expr = case expr of
+  IR.CVar n -> case IM.lookup (nameId n) locals of
+    Just (UnboxedDouble _) -> True
+    _ -> False
+  _ -> False
+
+evaluateDoubleLeaf :: Context -> Scope -> IR.CoreExpr -> Build Supply LowValue
+evaluateDoubleLeaf ctx scope@(Scope locals _) expr = case expr of
+  IR.CDouble d -> result (LBits (doubleToBits d))
+  IR.CVar n -> case IM.lookup (nameId n) locals of
+    Just (UnboxedDouble d) -> result d
+    _ -> do
+      v <- lookupForced ctx scope n
+      unboxDouble v
+  IR.CApp _ _ -> case IR.applications expr of
+    (IR.CPrim PAddDouble, [a, b]) -> do
+      x <- evaluateDouble ctx scope a
+      y <- evaluateDouble ctx scope b
+      binary LF64 LFAdd x y
+    (IR.CPrim PSubDouble, [a, b]) -> do
+      x <- evaluateDouble ctx scope a
+      y <- evaluateDouble ctx scope b
+      binary LF64 LFSub x y
+    (IR.CPrim PMulDouble, [a, b]) -> do
+      x <- evaluateDouble ctx scope a
+      y <- evaluateDouble ctx scope b
+      binary LF64 LFMul x y
+    (IR.CPrim PDivDouble, [a, b]) -> do
+      x <- evaluateDouble ctx scope a
+      y <- evaluateDouble ctx scope b
+      binary LF64 LFDiv x y
+    (IR.CPrim PSqrtDouble, [a]) -> do
+      x <- evaluateDouble ctx scope a
+      define (\r -> LUnary r LF64 LFSqrt x)
+    (IR.CPrim PIntToDouble, [a]) -> do
+      x <- evaluate ctx scope a
+      call LF64 (LSymbol "mlf_int_to_double") [(LGc, x)]
+    (IR.CVar callee, args) -> case (worker ctx callee, privateEntry ctx callee) of
+      (Just f, Just entry) -> case W.peReturn entry of
+        W.RetDouble ->
+          if L.length args == L.length (A.parameters f)
+            then do
+              actual <- preparePrivateArgs ctx scope f entry args
+              call LF64 (LSymbol (W.peSymbol entry)) actual
+            else do
+              v <- evaluate ctx scope expr
+              unboxDouble v
+        _ -> do
+          v <- evaluate ctx scope expr
+          unboxDouble v
+      _ -> do
+        v <- evaluate ctx scope expr
+        unboxDouble v
+    _ -> do
+      v <- evaluate ctx scope expr
+      unboxDouble v
+  _ -> do
+    v <- evaluate ctx scope expr
+    unboxDouble v
+
+evaluateDouble :: Context -> Scope -> IR.CoreExpr -> Build Supply LowValue
+evaluateDouble ctx scope expr = case expr of
+  IR.CLet _ _ _ _ -> continuationDouble ctx scope expr
+  IR.CLetRec _ _ -> continuationDouble ctx scope expr
+  IR.CJoin _ _ _ _ _ -> continuationDouble ctx scope expr
+  IR.CJoinRec _ _ _ -> continuationDouble ctx scope expr
+  IR.CCase _ _ _ _ -> continuationDouble ctx scope expr
+  IR.CApp _ _ -> case IR.applications expr of
+    (IR.CPrim PIfThenElse, [_, _, _]) -> continuationDouble ctx scope expr
+    (IR.CPrim PSeq, [_, _]) -> continuationDouble ctx scope expr
+    _ -> evaluateDoubleLeaf ctx scope expr
+  _ -> evaluateDoubleLeaf ctx scope expr
+
+continuationDouble :: Context -> Scope -> IR.CoreExpr -> Build Supply LowValue
+continuationDouble ctx scope term = do
+  k <- label
+  lower ctx scope (ContinueDouble k) term
+  r <- fresh
+  begin k [(r, LF64)]
+  result (LReg r)
 
 -- A strict comparison often guards arithmetic on the same operands.
 -- Keep each force result, including an updated pointer, in evaluation
@@ -1263,9 +2026,13 @@ testValue ctx scope expr =
       enter (local, values) arg = do
         (after, value) <- testValue ctx local arg
         result (after, value : values)
+      unboxedDoubleCmp p args = case (p, args) of
+        (PEqDouble, [a, b]) -> isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
+        (PLtDouble, [a, b]) -> isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
+        _ -> False
    in case IR.applications expr of
         (IR.CPrim p, args) ->
-          if CG.totalReadyPrimitive p && Prim.primitiveStrict p && L.length args == Prim.primitiveArity p
+          if CG.totalReadyPrimitive p && Prim.primitiveStrict p && L.length args == Prim.primitiveArity p && L.not (unboxedDoubleCmp p args)
             then do
               (after, values) <- L.foldM enter (scope, []) args
               v <- emitPrimitive p (L.reverse values)
@@ -1290,6 +2057,12 @@ testBranches ctx scope yes no expr =
         cond <- compareValue LGc LEq tested (LImm 6)
         branch cond yes no
         result (after, after)
+      doubleBranch cmp a b = do
+        x <- evaluateDouble ctx scope a
+        y <- evaluateDouble ctx scope b
+        cond <- compareValue LF64 cmp x y
+        branch cond yes no
+        result (scope, scope)
    in case IR.applications expr of
         (IR.CPrim PIfThenElse, [c, IR.CBool True, IR.CBool False]) -> testBranches ctx scope yes no c
         (IR.CPrim PIfThenElse, [c, IR.CBool False, IR.CBool True]) -> do
@@ -1297,20 +2070,39 @@ testBranches ctx scope yes no expr =
           result (n, y)
         (IR.CPrim PIfThenElse, [c, IR.CBool b, n]) -> chain c n True b
         (IR.CPrim PIfThenElse, [c, y, IR.CBool b]) -> chain c y False b
+        (IR.CPrim PEqDouble, [a, b]) ->
+          if isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
+            then doubleBranch LFOEq a b
+            else ordinary
+        (IR.CPrim PLtDouble, [a, b]) ->
+          if isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
+            then doubleBranch LFOLt a b
+            else ordinary
         _ -> ordinary
 
 lower :: Context -> Scope -> Exit -> IR.CoreExpr -> Build Supply ()
 lower ctx scope dest term =
-  let done expr = case dest of
+  let wantDouble = case dest of
+        ReturnDouble -> True
+        ContinueDouble _ -> True
+        _ -> False
+      done expr = case dest of
         ReturnParts name shape -> returnParts ctx scope name shape expr
         StateResult depth next -> stepState ctx scope depth next expr
         IOAction width next -> stepIO ctx scope width next False expr
         DirectResult next -> stepIO ctx scope Nothing next True expr
-        _ -> case IR.applications expr of
-          (IR.CVar n, args@(_ : _)) -> namedCall ctx scope expr n args (invoke dest) (finish dest)
-          _ -> do
-            value <- evaluate ctx scope expr
-            finish dest value
+        _ ->
+          if wantDouble
+            then case IR.applications expr of
+              (IR.CVar n, args@(_ : _)) -> namedCall ctx scope expr n args (invokePrivate dest) (finish dest)
+              _ -> do
+                d <- evaluateDoubleLeaf ctx scope expr
+                finishDouble dest d
+            else case IR.applications expr of
+              (IR.CVar n, args@(_ : _)) -> namedCall ctx scope expr n args (invokePrivate dest) (finish dest)
+              _ -> do
+                value <- evaluate ctx scope expr
+                finish dest value
    in case term of
         IR.CLet n _ rhs body -> lowerLets ctx scope dest Nothing 0 n rhs body
         IR.CLetRec defs body -> do
@@ -1320,18 +2112,29 @@ lower ctx scope dest term =
         IR.CJoinRec _ defs body -> joins ctx scope dest True defs body
         IR.CJump n args -> transfer ctx scope n args
         IR.CCase scrutinee binder _ alternatives ->
-          let returnForwarded = case dest of
-                Return -> case ctx of
-                  Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _) ->
-                    W.tailReturnForward (\n -> skipLet ctx n || IM.member (nameId n) roots) term
+          let checkForward = case ctx of
+                Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _) ->
+                  W.tailReturnForwardWith (\n -> skipLet ctx n || IM.member (nameId n) roots) (knownInScope scope) term
+              returnForwarded = case dest of
+                Return -> checkForward
+                ReturnDouble -> checkForward
+                ReturnParts _ _ -> checkForward
                 _ -> Nothing
-           in case returnForwarded of
-                Just inner -> lower ctx scope dest inner
+              normalCase = case unpackedProdCase ctx scope dest scrutinee binder alternatives of
+                Just emitUnpacked -> emitUnpacked
                 Nothing -> case partsCase ctx scope dest scrutinee binder alternatives of
                   Just emitParts -> emitParts
                   Nothing -> do
                     v <- evaluate ctx scope scrutinee
                     caseOf ctx (optional (markForced scope scrutinee v) binder v) dest v alternatives
+           in case returnForwarded of
+                Just inner -> lower ctx scope dest inner
+                Nothing -> case IR.isSeqCore term of
+                  Just (IR.CVar first, next) ->
+                    if isUnboxedBinding scope first
+                      then lower ctx scope dest next
+                      else normalCase
+                  _ -> normalCase
         IR.CApp _ _ -> case IR.applications term of
           (IR.CPrim PIfThenElse, [c, y, n]) -> do
             yes <- label
@@ -1341,9 +2144,16 @@ lower ctx scope dest term =
             lower ctx passed dest y
             begin no []
             lower ctx failed dest n
-          (IR.CPrim PSeq, [first, next]) -> do
-            value <- evaluate ctx scope first
-            lower ctx (markForced scope first value) dest next
+          (IR.CPrim PSeq, [first, next]) ->
+            let evalSeq = do
+                  value <- evaluate ctx scope first
+                  lower ctx (markForced scope first value) dest next
+             in case first of
+                  IR.CVar x ->
+                    if isUnboxedBinding scope x
+                      then lower ctx scope dest next
+                      else evalSeq
+                  _ -> evalSeq
           _ -> done term
         _ -> done term
 
@@ -1376,7 +2186,50 @@ evaluate ctx scope term = case term of
       if directIO ctx act
         then ioDescriptor ctx scope term (directIO ctx body)
         else ioBindValue ctx scope act x body lambda
-    (IR.CPrim p, args) -> primitive ctx scope p args
+    (IR.CPrim PEqDouble, [a, b]) ->
+      if isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
+        then do
+          x <- evaluateDouble ctx scope a
+          y <- evaluateDouble ctx scope b
+          cmp <- compareValue LF64 LFOEq x y
+          define (\r -> LSelect r LGc cmp (LImm 6) (LImm 2))
+        else primitive ctx scope PEqDouble [a, b]
+    (IR.CPrim PLtDouble, [a, b]) ->
+      if isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
+        then do
+          x <- evaluateDouble ctx scope a
+          y <- evaluateDouble ctx scope b
+          cmp <- compareValue LF64 LFOLt x y
+          define (\r -> LSelect r LGc cmp (LImm 6) (LImm 2))
+        else primitive ctx scope PLtDouble [a, b]
+    (IR.CPrim PDoubleToBits, [a]) ->
+      if isUnboxedLocalDouble scope a
+        then do
+          x <- evaluateDouble ctx scope a
+          bits <- define (\r -> LUnary r LI64 (LBitcast LF64) x)
+          runtime "mlf_box_int64" [bits]
+        else primitive ctx scope PDoubleToBits [a]
+    (IR.CPrim PSqrtDouble, [a]) ->
+      if isUnboxedLocalDouble scope a
+        then do
+          d <- evaluateDoubleLeaf ctx scope term
+          boxDouble d
+        else primitive ctx scope PSqrtDouble [a]
+    (IR.CPrim p, args) ->
+      let isBinDouble = case p of
+            PAddDouble -> True
+            PSubDouble -> True
+            PMulDouble -> True
+            PDivDouble -> True
+            _ -> False
+       in case args of
+            [a, b] ->
+              if isBinDouble && (isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b)
+                then do
+                  d <- evaluateDoubleLeaf ctx scope term
+                  boxDouble d
+                else primitive ctx scope p args
+            _ -> primitive ctx scope p args
     (IR.CCon name, args) -> knownConstructor ctx scope name args
     (IR.CVar n, args) -> namedCall ctx scope term n args callWorker result
     (head, args) -> do
@@ -1385,39 +2238,111 @@ evaluate ctx scope term = case term of
   IR.CHole index -> failure ("unresolved dictionary evidence " ++ showInt index)
   _ -> continuation ctx scope term
 
+privateScope :: Context -> A.WorkerFunction -> W.PrivateEntry -> [LowValue] -> Either String Scope
+privateScope ctx f entry values =
+  let caps = A.captures f
+      strictCapSet = IS.fromList (W.peStrictCaptures entry)
+      bindCaps env idx capList vals =
+        seq
+          env
+          ( seq
+              idx
+              ( case (capList, vals) of
+                  ([], rest) -> Right (env, rest)
+                  (c : cs, v : vs) ->
+                    let env' = addLocal env c v (IS.member idx strictCapSet)
+                        idx' = idx + 1
+                     in seq env' (seq idx' (bindCaps env' idx' cs vs))
+                  _ -> Left "insufficient values for private worker captures"
+              )
+          )
+      takeN n xs =
+        let go acc remCount remXs =
+              seq
+                remCount
+                ( if remCount <= 0
+                    then Right (L.reverse acc, remXs)
+                    else case remXs of
+                      [] -> Left "insufficient values for unpacked product parameter"
+                      v : vs ->
+                        let acc' = v : acc
+                            rem1 = remCount - 1
+                         in seq acc' (seq rem1 (go acc' rem1 vs))
+                )
+         in go [] n xs
+      bindParams env paramList vals =
+        seq
+          env
+          ( case paramList of
+              [] -> Right env
+              pp : more -> case pp of
+                W.PAbsent _ _ -> bindParams env more vals
+                W.PBoxedLazy _ p -> case vals of
+                  v : vs ->
+                    let env' = addLocal env p v False
+                     in seq env' (bindParams env' more vs)
+                  [] -> Left "missing boxed lazy parameter value"
+                W.PBoxedStrict _ p -> case vals of
+                  v : vs ->
+                    let env' = addLocal env p v True
+                     in seq env' (bindParams env' more vs)
+                  [] -> Left "missing boxed strict parameter value"
+                W.PUnboxedDouble _ p -> case vals of
+                  d : vs ->
+                    let env' = addBinding env p (UnboxedDouble d)
+                     in seq env' (bindParams env' more vs)
+                  [] -> Left "missing unboxed double parameter value"
+                W.PUnboxedProd _ p ctor arity fields ->
+                  case takeN (L.length fields) vals of
+                    Left err -> Left err
+                    Right (fVals, restVals) ->
+                      let canonBits = readStrictBits ctx ctor
+                          addField m ((fIdx, fDem, ty), fv) =
+                            let fb =
+                                  if sameType ty LF64
+                                    then FieldDouble fv
+                                    else FieldBoxed fv (isFieldStrictDem fDem || L.fromMaybe False (L.at fIdx canonBits))
+                                m' = IM.insert fIdx fb m
+                             in seq fb (seq m' m')
+                          fMap = L.foldlStrict addField IM.empty (L.zip fields fVals)
+                          env' = addBinding env p (UnpackedProd ctor arity fMap)
+                       in seq fMap (seq env' (bindParams env' more restVals))
+          )
+   in case bindCaps emptyScope 0 caps values of
+        Left err -> Left err
+        Right (capScope, afterCaps) -> bindParams capScope (W.peParams entry) afterCaps
+
+lowerForReturn :: Context -> Scope -> XName -> W.ReturnConv -> IR.CoreExpr -> Build Supply ()
+lowerForReturn ctx scope name retConv body = case retConv of
+  W.RetBoxed -> lower ctx scope Return body
+  W.RetDouble -> lower ctx scope ReturnDouble body
+  _ -> lower ctx scope (ReturnParts name retConv) body
+
 workerJob :: Context -> (XName, A.WorkerFunction) -> Job
 workerJob ctx (name, f) =
   let names = L.append (A.captures f) (A.parameters f)
       enter values = lower ctx (localScope names values (W.order f)) Return (A.functionBody f)
    in Job (W.symbol name) (L.replicate (L.length names) LGc) enter
 
-tailWorkerJob :: Context -> Int -> (XName, A.WorkerFunction) -> Job
-tailWorkerJob ctx pad (name, f) =
-  let names = L.append (A.captures f) (A.parameters f)
-      enter values = lower ctx (localScope names values (W.order f)) Return (A.functionBody f)
-   in Job (W.tailSymbol name) (L.replicate (L.length names + pad) LGc) enter
-
 data Lowered a = Lowered a [Obj.Static] [CG.DirectWorkerExport] [(String, Int)]
 
--- Derive legal forward calls from definitions and the admitted import
--- contracts. A call site cannot manufacture a signature for itself.
+-- Derive legal forward calls from the single finalized PrivateEntry table
+-- and the admitted import contracts. A call site cannot manufacture a signature.
 declarations :: Context -> [LowFunction] -> Map String R.Signature
-declarations (Context fs _ _ _ (NativeBindings _ factories direct _) entry _ (UnitInfo _ _ _ plans modes padding)) adapters =
+declarations (Context fs _ _ _ (NativeBindings _ factories direct _) entry _ (UnitInfo _ _ _ entries modes _)) adapters =
   let boxedSignature n = R.Signature (L.replicate n LGc) [LGc]
       addWorker table n f =
         let logical = L.length (A.parameters f) + L.length (A.captures f)
             args = L.replicate logical LGc
-            pad = IM.findWithDefault 0 (nameId n) padding
             ordinary = M.insert compareString (W.symbol n) (R.Signature args [LGc]) table
-            withTail =
-              if pad > 0
-                then M.insert compareString (W.tailSymbol n) (R.Signature (L.replicate (logical + pad) LGc) [LGc]) ordinary
-                else ordinary
-            ioEntry = if IM.member (nameId n) modes then M.insert compareString (ioSymbol n) (R.Signature args [LGc]) withTail else withTail
-            stateEntry = M.insert compareString (stateSymbol n) (R.Signature (LI64 : args) [LGc]) ioEntry
-         in case IM.lookup (nameId n) plans of
-              Just shape -> M.insert compareString (Parts.symbol n) (R.Signature args (Parts.types shape)) stateEntry
-              Nothing -> stateEntry
+            withPrivate = case IM.lookup (nameId n) entries of
+              Just priv ->
+                if W.peNeedsAdapter priv
+                  then M.insert compareString (W.peSymbol priv) (R.Signature (W.peArgTypes priv) (W.peRetTypes priv)) ordinary
+                  else ordinary
+              Nothing -> ordinary
+            ioEntry = if IM.member (nameId n) modes then M.insert compareString (ioSymbol n) (R.Signature args [LGc]) withPrivate else withPrivate
+         in M.insert compareString (stateSymbol n) (R.Signature (LI64 : args) [LGc]) ioEntry
       signature (LowFunction n _ args rets _) = (n, R.Signature (L.map L.snd args) rets)
       name dw = (Entry.directSymbol dw, boxedSignature (ABI.directWorkerArity dw))
       factory (prefix, _) = (prefix ++ "_init", R.Signature [LPtr] [LGc])
@@ -1435,7 +2360,7 @@ declarations (Context fs _ _ _ (NativeBindings _ factories direct _) entry _ (Un
                 roots
               ]
           )
-   in M.foldlWithKey addWorker table fs
+   in M.foldlWithKeyStrict addWorker table fs
 
 -- A single lazy cursor is shared by production and optional phase
 -- profiling. Advancing constructs one function. Do not hold the head of
@@ -1447,53 +2372,139 @@ data Step
   = Emit LowFunction (Either String Step)
   | Complete [Obj.Static] [CG.DirectWorkerExport] [(String, Int)]
 
+-- Collect references to candidate boxed adapters (`mlf.worker.<id>`) from
+-- already-emitted LowFunctions and Statics so provably zero-reference adapters
+-- are omitted without extra buffering or code bloat (P1-3).
+collectAdapterRefsFromFn :: Set String -> LowFunction -> Set String -> Set String
+collectAdapterRefsFromFn candidates (LowFunction _ _ _ _ blocks) seen0 =
+  let addVal acc v = case v of
+        LSymbol s ->
+          if S.member compareString s candidates
+            then S.insert compareString s acc
+            else acc
+        _ -> acc
+      addVals = L.foldlStrict addVal
+      addEdge acc (LowEdge _ vs) = addVals acc vs
+      addInst acc inst = case inst of
+        LCopy _ _ a -> addVal acc a
+        LBin _ _ _ a b -> addVal (addVal acc a) b
+        LCmp _ _ _ a b -> addVal (addVal acc a) b
+        LSelect _ _ a b c -> addVal (addVal (addVal acc a) b) c
+        LUnary _ _ _ a -> addVal acc a
+        LOverflow _ _ _ a b -> addVal (addVal acc a) b
+        LLoad _ _ a _ -> addVal acc a
+        LStore _ a b _ -> addVal (addVal acc a) b
+        LAlloca _ _ _ -> acc
+        LCall _ fn args -> L.foldlStrict (\s (_, a) -> addVal s a) (addVal acc fn) args
+      addTerm acc term = case term of
+        LRet vs -> addVals acc vs
+        LJump e -> addEdge acc e
+        LBranch v a b -> addEdge (addEdge (addVal acc v) a) b
+        LTryBump _ _ _ _ -> acc
+        LSwitch _ v arms def -> addEdge (L.foldlStrict (\s (_, e) -> addEdge s e) (addVal acc v) arms) def
+        LTail fn args -> L.foldlStrict (\s (_, a) -> addVal s a) (addVal acc fn) args
+        LTrap -> acc
+      addBlock acc (LowBlock _ _ ops term) =
+        let afterOps = L.foldlStrict addInst acc ops
+         in addTerm afterOps term
+   in L.foldlStrict addBlock seen0 blocks
+
+collectAdapterRefsFromStatics :: Set String -> [Obj.Static] -> Set String -> Set String
+collectAdapterRefsFromStatics candidates statics seen0 =
+  let addDatum acc d = case d of
+        Obj.Pointer s _ ->
+          if S.member compareString s candidates
+            then S.insert compareString s acc
+            else acc
+        _ -> acc
+      addStatic acc (Obj.Static _ _ _ _ ds) = L.foldlStrict addDatum acc ds
+   in L.foldlStrict addStatic seen0 statics
+
 streamNative :: PreparedNativeUnit -> Either String NativeStream
-streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts bindings@(NativeBindings _ _ direct _)) entry) = do
+streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts bindings@(NativeBindings _ factories direct _)) entry) = do
   prepared <- W.plan unit
   case prepared of
     W.WorkerPlan term fs excluded strings roots exports wrappers -> do
       adapters <- Entry.functions entry
       let demands = IM.map (\dw -> (ABI.directWorkerArity dw, ABI.directWorkerStrictOrder dw)) direct
-          plans = Parts.plan tags (WW.cgfStrictWrappers facts) fs term
-          padding = W.tailPadding (IM.keysSet plans) fs
-          info = UnitInfo roots (A.letBodyDemandsWith (IM.keysSet strings) families demands fs) layouts plans (ioPlan fs) padding
+          analyze = A.letBodyDemandsWith (IM.keysSet strings) families demands fs
+          W.PrivatePlan entries readFacts =
+            W.planPrivate entry tags families demands facts (IM.keysSet strings) excluded roots factories fs term
+          info = UnitInfo roots analyze layouts entries (ioPlan fs) readFacts
           ctx = Context fs (IS.union excluded (IM.keysSet roots)) strings tags bindings entry facts info
           other = L.append wrappers adapters
           signatures = declarations ctx other
+          adapterCandidates =
+            M.foldlWithKeyStrict
+              ( \acc n _ -> case IM.lookup (nameId n) entries of
+                  Just priv ->
+                    if W.peNeedsAdapter priv
+                      then S.insert compareString (W.symbol n) acc
+                      else acc
+                  Nothing -> acc
+              )
+              S.empty
+              fs
+          staticRefs0 = collectAdapterRefsFromStatics adapterCandidates (Entry.statics entry) S.empty
+          otherRefs0 = L.foldlStrict (\s fn -> collectAdapterRefsFromFn adapterCandidates fn s) staticRefs0 other
           body = Job Entry.bodySymbol [] (\_ -> do registerGlobals roots; lower ctx emptyScope Return term)
-          next supply rest = case supply of
+          emitAdapterJobs supply used pendingAdapters = case pendingAdapters of
+            [] -> case supply of
+              Supply _ _ static _ _ refs ->
+                let definitions = L.append (Entry.statics entry) (L.reverse static)
+                    end = Right (Complete definitions exports (M.toList refs))
+                 in L.foldr (\fn tail -> Right (Emit fn tail)) end other
+            (sym, Job jName jTypes jBuild) : more ->
+              if S.member compareString sym used
+                then case entryFunction jName False jTypes [LGc] jBuild supply of
+                  Left msg -> Left msg
+                  Right (fn, after) ->
+                    -- An adapter never calls another worker adapter, only its own primary
+                    -- private entry and runtime helpers; drain any helper jobs if queued.
+                    Right (Emit fn (drainAdapterHelpers after used more))
+                else emitAdapterJobs supply used more
+          drainAdapterHelpers supply used more = case supply of
             Supply serial jobs static pool seen refs -> case jobs of
-              job : pending -> generate (Supply serial pending static pool seen refs) rest job
-              [] -> case rest of
-                item@(n, f) : more -> case IM.lookup (nameId n) plans of
-                  Nothing ->
-                    let pad = workerPadding ctx n
-                     in if pad == 0
-                          then generate supply more (workerJob ctx item)
-                          else do
-                            let logical = L.length (A.captures f) + L.length (A.parameters f)
-                                adapt values = close (LTail (LSymbol (W.tailSymbol n)) (L.map boxed (padArgs pad values)))
-                            (fn, after) <- entryFunction (W.symbol n) False (L.replicate logical LGc) [LGc] adapt supply
-                            Right (Emit fn (generate after more (tailWorkerJob ctx pad item)))
-                  Just shape ->
-                    if workerPadding ctx n > 0
-                      then Left "padded private result worker"
-                      else do
-                        let names = L.append (A.captures f) (A.parameters f)
-                            args = L.replicate (L.length names) LGc
-                            enter values = lower ctx (localScope names values (W.order f)) (ReturnParts n shape) (A.functionBody f)
-                            wrapper = Job (W.symbol n) args (boxedParts n shape)
-                        (fn, after) <- entryFunction (Parts.symbol n) False args (Parts.types shape) enter supply
-                        Right (Emit fn (generate after more wrapper))
-                [] ->
-                  let definitions = L.append (Entry.statics entry) (L.reverse static)
-                      end = Right (Complete definitions exports (M.toList refs))
-                   in L.foldr (\fn tail -> Right (Emit fn tail)) end other
-          generate supply rest (Job name types build) = do
+              Job jName jTypes jBuild : pending ->
+                case entryFunction jName False jTypes [LGc] jBuild (Supply serial pending static pool seen refs) of
+                  Left msg -> Left msg
+                  Right (fn, after) -> Right (Emit fn (drainAdapterHelpers after used more))
+              [] -> emitAdapterJobs supply used more
+          next supply used deferredAdapters rest =
+            seq
+              deferredAdapters
+              ( case supply of
+                  Supply serial jobs static pool seen refs -> case jobs of
+                    job : pending -> generate (Supply serial pending static pool seen refs) used deferredAdapters rest job
+                    [] -> case rest of
+                      item@(n, f) : more -> case IM.lookup (nameId n) entries of
+                        Nothing -> generate supply used deferredAdapters more (workerJob ctx item)
+                        Just priv ->
+                          let enterPrivate values = do
+                                local <- checked (privateScope ctx f priv values)
+                                lowerForReturn ctx local n (W.peReturn priv) (A.functionBody f)
+                              logical = L.length (A.captures f) + L.length (A.parameters f)
+                              sym = W.symbol n
+                              adapterJob = Job sym (L.replicate logical LGc) (boxedAdapter ctx n f priv)
+                              nextDeferred =
+                                if W.peNeedsAdapter priv
+                                  then (sym, adapterJob) : deferredAdapters
+                                  else deferredAdapters
+                           in do
+                                (fn, after) <- entryFunction (W.peSymbol priv) False (W.peArgTypes priv) (W.peRetTypes priv) enterPrivate supply
+                                let used' = collectAdapterRefsFromFn adapterCandidates fn used
+                                seq used' (seq nextDeferred (Right (Emit fn (next after used' nextDeferred more))))
+                      [] ->
+                        let usedFinal = collectAdapterRefsFromStatics adapterCandidates static used
+                         in seq usedFinal (emitAdapterJobs supply usedFinal (L.reverse deferredAdapters))
+              )
+          generate supply used deferredAdapters rest (Job name types build) = do
             pair <- entryFunction name False types [LGc] build supply
             case pair of
-              (fn, after) -> Right (Emit fn (next after rest))
-      return (NativeStream signatures (generate initial (M.toList fs) body))
+              (fn, after) ->
+                let used' = collectAdapterRefsFromFn adapterCandidates fn used
+                 in seq used' (Right (Emit fn (next after used' deferredAdapters rest)))
+      return (NativeStream signatures (generate initial otherRefs0 [] (M.toList fs) body))
 
 foldNative :: forall a. (Map String R.Signature -> a -> LowFunction -> Either String a) -> a -> PreparedNativeUnit -> Either String (Lowered a)
 foldNative makeConsumer start unit = do
