@@ -1,5 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
+backend=llvm
+seen_backend=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend=*)
+      if [ "$seen_backend" -eq 1 ]; then printf '%s\n' 'Duplicate --backend option.' >&2; exit 2; fi
+      backend=${1#--backend=}
+      case "$backend" in
+        llvm|mlf-ncg) ;;
+        *) printf 'Unsupported backend: %s\n' "$backend" >&2; exit 2 ;;
+      esac
+      seen_backend=1
+      shift
+      ;;
+    --) shift; break ;;
+    -*) printf 'Usage: %s [--backend=llvm|mlf-ncg] PACKAGE_DIR\n' "$0" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+test "$#" -eq 1 || { printf 'Usage: %s [--backend=llvm|mlf-ncg] PACKAGE_DIR\n' "$0" >&2; exit 2; }
+if [ -n "${MLF_BACKEND:-}" ] && [ "$MLF_BACKEND" != "$backend" ]; then
+  printf 'Conflicting MLF_BACKEND=%s and --backend=%s.\n' "$MLF_BACKEND" "$backend" >&2
+  exit 2
+fi
 release_begin() { :; }
 release_pass() { :; }
 if [ "${MLF_TEST_SUITE:-}" = sdk-smoke-posix ]; then
@@ -38,14 +62,27 @@ printf 'native release\n' > expected
 "$bin/emlf" --run Main.emlf > interpreted
 cmp expected interpreted
 release_pass
-release_begin sdk/posix/llvm
-"$bin/emlf" --emit-llvm Main.emlf > main.ll
-runtime=$("$bin/emlf" --llvm-runtime)
+release_begin "sdk/posix/$backend"
 # pkg-config emits native linker flags, as in the seed bootstrap script.
-# shellcheck disable=SC2046
-clang -O2 -std=c11 $(pkg-config --cflags gmp) -c "$runtime" -o runtime.o
-# shellcheck disable=SC2046
-clang -O2 -Wno-override-module main.ll runtime.o $(pkg-config --libs gmp) -lm -o native
+if [ "$backend" = mlf-ncg ]; then
+  target_triple=$(clang -dumpmachine)
+  test -n "$target_triple"
+  "$bin/emlf" --emit-object --target "$target_triple" --object main.o Main.emlf
+  test -s main.o
+  test ! -e main.ll
+  runtime=$("$bin/emlf" --llvm-runtime)
+  # shellcheck disable=SC2046
+  clang -O2 -std=c11 $(pkg-config --cflags gmp) -c "$runtime" -o runtime.o
+  # shellcheck disable=SC2046
+  clang -O2 main.o runtime.o $(pkg-config --libs gmp) -lm -o native
+else
+  "$bin/emlf" --emit-llvm Main.emlf > main.ll
+  runtime=$("$bin/emlf" --llvm-runtime)
+  # shellcheck disable=SC2046
+  clang -O2 -std=c11 $(pkg-config --cflags gmp) -c "$runtime" -o runtime.o
+  # shellcheck disable=SC2046
+  clang -O2 -Wno-override-module main.ll runtime.o $(pkg-config --libs gmp) -lm -o native
+fi
 ./native > compiled
 cmp expected compiled
 release_pass
@@ -53,7 +90,12 @@ release_begin sdk/posix/package-test
 cat > mlf-package.json <<'JSON'
 {"format":1,"name":"release-smoke","version":"0.1.0","library":{"modules":{"Message":"Message.emlf"}},"executables":{"hello":{"main":"Main.emlf"}},"tests":{"hello":{"main":"Main.emlf","stdout":"native release\n"}}}
 JSON
-MLF_COMPILER="$bin/emlf" "$bin/mlfpkg" --jobs 2 test > package.log
+if [ "$backend" = mlf-ncg ]; then
+  MLF_COMPILER="$bin/emlf" "$bin/mlfpkg" --jobs 2 --backend=mlf-ncg --build-dir "$work/pkg-build" test > package.log
+  jq -e '.complete == true and .toolchain.backend == "mlf-ncg" and (.tests | length > 0) and all(.tests[]; .passed == true and .backends == ["interpreter", "mlf-ncg"])' "$work/pkg-build/build-report.json" >/dev/null
+else
+  MLF_COMPILER="$bin/emlf" "$bin/mlfpkg" --jobs 2 test > package.log
+fi
 grep -q 'test passed' package.log
 release_pass
 release_begin sdk/posix/reinstall
@@ -68,4 +110,4 @@ if "$package/install.sh" "$work/conflict" > conflict.log 2>&1; then
 fi
 test "$(cat "$work/conflict/bin/emlf")" = unrelated
 release_pass
-printf '%s\n' 'Release smoke passed: relocated install, modules, interpreter, LLVM, package tests, safe reinstall.'
+printf 'Release smoke passed (%s): relocated install, modules, interpreter, native, package tests, safe reinstall.\n' "$backend"

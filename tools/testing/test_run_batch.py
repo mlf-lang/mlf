@@ -222,6 +222,35 @@ class RunBatchTests(unittest.TestCase):
             self.assertEqual(full_data["status"], "fail")
             self.assertEqual(len(full_data["missing_ids"]), 39)
 
+    def test_powershell_backend_flag_and_release_suite_replacements(self):
+        catalog = runner.read_catalog()
+        self.assertEqual(runner.resolve_backend(["-Backend", "mlf-ncg"], {}), "mlf-ncg")
+        self.assertEqual(runner.resolve_backend(["-Backend=mlf-ncg"], {}), "mlf-ncg")
+        self.assertEqual(runner.resolve_backend(["-Backend", "llvm"], {"MLF_BACKEND": "mlf-ncg"}), "llvm")
+        for bad in (["-Backend"], ["-Backend", "mlf-ncg", "-Backend", "llvm"],
+                    ["--backend=llvm", "-Backend", "mlf-ncg"], ["-Backend", "unknown"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                runner.resolve_backend(bad, {})
+
+        self.assertIn(
+            "self-host/posix/object-fixed-point",
+            runner.declared_ids(catalog["self-host-native"], ["--backend=mlf-ncg"], {}),
+        )
+        self.assertIn(
+            "self-host/posix/llvm-fixed-point",
+            runner.declared_ids(catalog["self-host-native"], [], {}),
+        )
+        win_ncg = runner.declared_ids(catalog["windows-release-qualification"], ["-Backend", "mlf-ncg"], {})
+        self.assertIn("self-host/windows/emlf-object-fixed-point", win_ncg)
+        self.assertIn("self-host/windows/mlfpkg-object-fixed-point", win_ncg)
+        self.assertNotIn("self-host/windows/emlf-llvm-fixed-point", win_ncg)
+        self.assertIn(
+            "sdk/posix/mlf-ncg",
+            runner.declared_ids(catalog["sdk-smoke-posix"], ["--backend=mlf-ncg"], {}),
+        )
+        self.assertIn("bootstrap/windows/pre-pack-audit", catalog["bootstrap-windows-ncg"]["ids"])
+        self.assertIn("bootstrap/windows/cross-coff-seed", catalog["bootstrap-windows-ncg"]["ids"])
+
 
 if __name__ == "__main__":
     unittest.main()

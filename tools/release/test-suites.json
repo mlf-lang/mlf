@@ -42,6 +42,23 @@
       "bootstrap/windows/stage2"
     ]
   },
+  "bootstrap-windows-ncg": {
+    "kind": "events",
+    "command": [
+      "pwsh",
+      "-NoProfile",
+      "-File",
+      "tools/release/bootstrap-windows-release.ps1"
+    ],
+    "ids": [
+      "bootstrap/windows/cross-coff-seed",
+      "bootstrap/windows/native-seed",
+      "bootstrap/windows/native-manager",
+      "bootstrap/windows/stage1",
+      "bootstrap/windows/stage2",
+      "bootstrap/windows/pre-pack-audit"
+    ]
+  },
   "self-host-native": {
     "kind": "events",
     "command": [
@@ -56,7 +73,10 @@
       "self-host/posix/producer-chain",
       "self-host/posix/llvm-fixed-point",
       "self-host/posix/binary-fixed-point"
-    ]
+    ],
+    "backend_id_replacements": {
+      "mlf-ncg": [["/llvm-fixed-point", "/object-fixed-point"]]
+    }
   },
   "windows-release-qualification": {
     "kind": "events",
@@ -79,7 +99,13 @@
       "release/windows/package-evidence",
       "release/windows/parity-evidence",
       "release/windows/final-provenance"
-    ]
+    ],
+    "backend_id_replacements": {
+      "mlf-ncg": [
+        ["emlf-llvm-fixed-point", "emlf-object-fixed-point"],
+        ["mlfpkg-llvm-fixed-point", "mlfpkg-object-fixed-point"]
+      ]
+    }
   },
   "sdk-smoke-posix": {
     "kind": "events",
@@ -96,7 +122,10 @@
       "sdk/posix/package-test",
       "sdk/posix/reinstall",
       "sdk/posix/conflict"
-    ]
+    ],
+    "backend_id_replacements": {
+      "mlf-ncg": [["/llvm", "/mlf-ncg"]]
+    }
   },
   "sdk-smoke-windows": {
     "kind": "events",
@@ -590,7 +619,9 @@
       "release/shared-candidate/scheduler",
       "release/shared-candidate/dependency-receipt",
       "release/shared-candidate/clean-import",
-      "release/shared-candidate/consumer-campaign"
+      "release/shared-candidate/consumer-campaign",
+      "release/shared-candidate/ncg-rejects-llvm-candidate",
+      "release/shared-candidate/ncg-export-verify-and-leaked-ir"
     ]
   },
   "release-unit-evidence": {
@@ -767,6 +798,26 @@
     "allow_skip": false,
     "exact": true
   },
+  "release-windows-cross-seed": {
+    "kind": "unittest",
+    "command": [
+      "python3",
+      "-B",
+      "tools/release/test-windows-cross-seed.py"
+    ],
+    "prefix": "release-windows-cross-seed/",
+    "exact": true
+  },
+  "release-package-controls": {
+    "kind": "unittest",
+    "command": [
+      "python3",
+      "-B",
+      "tools/release/test-package-controls.py"
+    ],
+    "prefix": "release-package-controls/",
+    "exact": true
+  },
   "release-tuple-list-qualification": {
     "kind": "events",
     "command": [
@@ -776,6 +827,8 @@
     ],
     "ids": [
       "release/tuple-list-qualification/pass",
+      "release/tuple-list-qualification/pass-ncg",
+      "release/tuple-list-qualification/wrong-backend-report",
       "release/tuple-list-qualification/dirty-source",
       "release/tuple-list-qualification/unauthenticated",
       "release/tuple-list-qualification/build-failure",

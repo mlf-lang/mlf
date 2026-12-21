@@ -7,7 +7,7 @@ cd -- "$scripts/../.."
 
 gate_jobs=(
   benchmark-game linux-candidate linux-port linux-port-preparation linux-tests
-  mac-bootstrap mac-bootstrap-manager mac-bootstrap-root mac-port mac-port-preparation mac-prerequisites mac-started
+  mac-bootstrap-manager mac-bootstrap-root mac-port mac-port-preparation mac-prerequisites mac-started
   mac-tests mac-unit metadata windows
 )
 all_ids=("release/qualification-controls/gate/complete")
@@ -20,6 +20,7 @@ done
 all_ids+=(
   "release/qualification-controls/gate/empty"
   "release/qualification-controls/gate/additional-job"
+  "release/qualification-controls/gate/legacy-mac-bootstrap"
   "release/qualification-controls/jobs/default"
   "release/qualification-controls/jobs/linux-parallel"
   "release/qualification-controls/jobs/low-memory"
@@ -58,6 +59,7 @@ if release_group_selected "release/qualification-controls/gate/"; then
     done
     reject_gate empty '{}'
     reject_gate additional-job "$(jq '.extra={result:"success"}' <<< "$base")"
+    reject_gate legacy-mac-bootstrap "$(jq '.["mac-bootstrap"]={result:"success"}' <<< "$base")"
   )
 fi
 

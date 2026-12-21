@@ -48,7 +48,7 @@ case "$backend" in
   *) printf 'Unsupported backend: %s\n' "$backend" >&2; exit 2 ;;
 esac
 case "$group" in
-  source-smoke|extended-pr-smoke|self-host)
+  source-smoke|extended-pr-smoke)
     if [ "$backend" = mlf-ncg ]; then
       printf '%s does not support --backend=mlf-ncg.\n' "$group" >&2
       exit 2
@@ -64,7 +64,11 @@ if $backend_set || [ -n "${MLF_BACKEND+x}" ]; then
 fi
 case "$group" in smoke|source-smoke|pr-smoke|extended-pr-smoke|unit|packages|self-host|parity|backends|backends-shard-1|backends-shard-2|backends-shard-3|backends-shard-4|port|port-prepare-StateTypes|port-prepare-SolverReuse|port-prepare-InferenceConformance|port-prepare-other) ;; *) exit 2 ;; esac
 if [ "$group" = self-host ] && [ "${MLF_TEST_SUITE:-}" != self-host-native ]; then
-  exec python3 -B tools/testing/run.py self-host-native
+  if [ "${#backend_args[@]}" -gt 0 ]; then
+    exec python3 -B tools/testing/run.py self-host-native -- "${backend_args[@]}"
+  else
+    exec python3 -B tools/testing/run.py self-host-native
+  fi
 fi
 test -z "${MLF_TEST_RUNTIME_PROFILE:-}" || test "$MLF_TEST_RUNTIME_PROFILE" = compact-gc || exit 2
 evidence_group=$group
@@ -233,7 +237,7 @@ else
     fi
   }
   if [ "${MLF_CI_SHARED_CANDIDATE:-0}" = 1 ]; then
-    tools/release/shared-candidate.sh verify
+    tools/release/shared-candidate.sh verify --backend="$backend"
     ./mlfpkg --locked plan > .mlf-build/tests/source-plan.json
     # Only the authenticated final-compiler runner is reused. Every campaign
     # still executes here, producing a fresh source-bound verification report.
@@ -242,7 +246,7 @@ else
       --build-dir "$PWD/.mlf-build/compiler-tests/$evidence_group" \
       --cache-dir "$PWD/.mlf-build/cache" > ".mlf-build/tests/$group.log" 2>&1
     check_verification_backend
-    tools/release/shared-candidate.sh verify
+    tools/release/shared-candidate.sh verify --backend="$backend"
   elif [ "$backend" = mlf-ncg ]; then
     ./mlfpkg --runtime "$PWD/runtime/mlf_runtime.c" --timeout 21600 --locked --backend=mlf-ncg \
       build --target emlf --target mlfpkg --target compiler-tests

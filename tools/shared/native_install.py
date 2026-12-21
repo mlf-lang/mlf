@@ -45,17 +45,18 @@ def _load_audit():
 
 AUDIT = _load_audit()
 DIRECT = AUDIT.DIRECT
-OBJECT_FORMATS = AUDIT.OBJECT_FORMATS
+POSIX_DIRECT_TARGETS = ('darwin-arm64', 'linux-arm64', 'linux-x86_64')
+OBJECT_FORMATS = {t: AUDIT.OBJECT_FORMATS[t] for t in POSIX_DIRECT_TARGETS}
 OBJECT_FORMAT = OBJECT_FORMATS['darwin-arm64']
 
 def direct_target_for_host():
     target = AUDIT.host_target(platform.system(), platform.machine())
-    require(target is not None, 'mlf-ncg requires Darwin arm64, Linux arm64 or Linux x86_64')
+    require(target in POSIX_DIRECT_TARGETS, 'mlf-ncg requires Darwin arm64, Linux arm64 or Linux x86_64')
     return target
 
 def direct_target_for_triple(triple):
     target = AUDIT.parse_triple(triple)
-    require(target is not None, f'mlf-ncg requires Darwin arm64, Linux arm64 or Linux x86_64, requested {triple}')
+    require(target in POSIX_DIRECT_TARGETS, f'mlf-ncg requires Darwin arm64, Linux arm64 or Linux x86_64, requested {triple}')
     return target
 
 def direct_backend(value):

@@ -2,7 +2,33 @@
 # Transport genuine native outputs within one source/platform/toolchain only.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
-mode=${1:?export, import or verify required}
+mode=
+backend=llvm
+seen_backend=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend=*)
+      if [ "$seen_backend" -eq 1 ]; then printf '%s\n' 'Duplicate --backend option.' >&2; exit 2; fi
+      backend=${1#--backend=}
+      case "$backend" in
+        llvm|mlf-ncg) ;;
+        *) printf 'Unsupported backend: %s\n' "$backend" >&2; exit 2 ;;
+      esac
+      seen_backend=1
+      shift
+      ;;
+    export|import|verify)
+      if [ -n "$mode" ]; then printf '%s\n' 'Unexpected duplicate mode.' >&2; exit 2; fi
+      mode=$1
+      shift
+      ;;
+    *)
+      printf 'Usage: %s [--backend=llvm|mlf-ncg] export|import|verify\n' "$0" >&2
+      exit 2
+      ;;
+  esac
+done
+test -n "$mode" || { printf '%s\n' 'export, import or verify required' >&2; exit 2; }
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 digest() { sha256 "$1" | awk '{print $1}'; }
 case "$(uname -s):$(uname -m)" in
@@ -121,8 +147,9 @@ verify_runner() {
   done < <(jq -r '.toolchain.native_environment | to_entries[] | [.key,.value] | @tsv' "$runner_report")
 }
 verify() {
-  jq -e --arg source "$(git rev-parse HEAD)" --arg platform "$platform" --arg root "$PWD" '
+  jq -e --arg source "$(git rev-parse HEAD)" --arg platform "$platform" --arg root "$PWD" --arg backend "$backend" '
     .format == 2 and .source == $source and .platform == $platform and .root == $root and
+    (if $backend == "mlf-ncg" then .backend == "mlf-ncg" else (.backend // "llvm") == "llvm" end) and
     (.artifact_keys | length > 0) and .artifact_keys == (.artifact_keys | unique) and
     all(.artifact_keys[]; test("^[0-9a-f]{64}$")) and (.files | length > 0)
   ' "$shared/manifest.json" >/dev/null
@@ -138,15 +165,32 @@ verify() {
     test "$(digest "$path")" = "$expected" || { printf 'Changed shared candidate output: %s\n' "$path" >&2; exit 1; }
   done < <(jq -r '.files | to_entries[] | [.key,.value] | @tsv' "$shared/manifest.json")
   for report in "${reports[@]}"; do
-    jq -e '.complete == true and .implementation == "MLF" and
-      all(.scheduler_results[]; .complete == true and .exit_code == 0)' "$report" >/dev/null
+    jq -e --arg backend "$backend" '
+      .complete == true and .implementation == "MLF" and
+      all(.scheduler_results[]; .complete == true and .exit_code == 0) and
+      (if $backend == "mlf-ncg"
+       then .toolchain.backend == "mlf-ncg" and (.toolchain | has("ncg") | not) and (.toolchain | has("backend-crates") | not)
+       else (.toolchain.backend // "llvm") == "llvm" end)
+    ' "$report" >/dev/null
   done
   verify_artifacts
   for tool in emlf mlfpkg; do
     verify_publication .mlf-build/build-report.json "$tool" ".mlf-build/bin/$tool"
+    if [ "$backend" = mlf-ncg ]; then
+      jq -e --arg name "$tool" '
+        all(."pending-publications"[] | select(.name == $name);
+          (.files | has("program.o")) and (.files | has("program.ll") | not))
+      ' .mlf-build/build-report.json >/dev/null
+    fi
     identity=$(".mlf-build/bin/$tool" --implementation-identity)
     test "$identity" = 'MLF/shared-haskell-v1 native-MLF'
   done
+  if [ "$backend" = mlf-ncg ]; then
+    jq -e '
+      all(."pending-publications"[] | select(.name == "compiler-tests");
+        (.files | has("program.o")) and (.files | has("program.ll") | not))
+    ' "$runner_report" >/dev/null
+  fi
   test "$(.mlf-build/bin/mlf-build-runner --protocol-version)" = 1
   helper_hash=$(digest .mlf-build/bin/mlf-build-runner)
   jq -se --arg hash "$helper_hash" 'all(.[]; all(.scheduler[]?; .helper.sha256 == $hash))' "${reports[@]}" >/dev/null
@@ -159,9 +203,9 @@ case "$mode" in
     test -z "$(git status --porcelain)" || { echo 'Commit candidate infrastructure before exporting.' >&2; exit 1; }
     test ! -e "$shared"
     mkdir -p "$shared"
-    jq -s --arg source "$(git rev-parse HEAD)" --arg platform "$platform" --arg root "$PWD" '
+    jq -s --arg source "$(git rev-parse HEAD)" --arg platform "$platform" --arg root "$PWD" --arg backend "$backend" '
       def hashes: to_entries | map({key:.key,value:.value});
-      {format:2,source:$source,platform:$platform,root:$root,
+      {format:2,backend:$backend,source:$source,platform:$platform,root:$root,
        artifact_keys:([.[] | .builds[].key] | unique),inputs:(
         [ .[] | .toolchain as $t |
           {key:$t.clang.path,value:$t.clang.sha256},

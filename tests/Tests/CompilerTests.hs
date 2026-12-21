@@ -897,11 +897,11 @@ testCompilation c name =
     )
     (output c ++ ("/" ++ name))
 
-testBuilder :: TestContext -> String -> String -> IO B.Builder
+testBuilderWithOverride :: TestContext -> String -> String -> Bool -> IO B.Builder
 -- Build.create fingerprints the executable actually running its build/cache
 -- code. Here that is the campaign runner, distinct from the package manager
 -- used for nested CLI builds and recorded separately in verification.json.
-testBuilder c manifest name =
+testBuilderWithOverride c manifest name allowLlvmTargetOverride =
   do
     graph <- M.load (O.join (root c) manifest)
     let base =
@@ -910,13 +910,22 @@ testBuilder c manifest name =
         options =
           if eqString (nativeBackend c) "mlf-ncg"
             then
-              let llvmTargetId = M.crateIdentity (M.rootPackage graph) "target-llvm"
-               in J.set
-                    "backend-crates"
-                    (J.Object [(llvmTargetId, J.str "llvm")])
-                    (J.set "backend" (J.str "mlf-ncg") base)
+              if allowLlvmTargetOverride
+                then
+                  let llvmTargetId = M.crateIdentity (M.rootPackage graph) "target-llvm"
+                   in J.set
+                        "backend-crates"
+                        (J.Object [(llvmTargetId, J.str "llvm")])
+                        (J.set "backend" (J.str "mlf-ncg") base)
+                else J.set "backend" (J.str "mlf-ncg") base
             else base
     B.create graph options (output c ++ ("/" ++ name))
+
+testBuilder :: TestContext -> String -> String -> IO B.Builder
+testBuilder c manifest name = testBuilderWithOverride c manifest name False
+
+driverBuilder :: TestContext -> String -> String -> IO B.Builder
+driverBuilder c manifest name = testBuilderWithOverride c manifest name True
 
 driverObject :: B.Builder -> String -> String -> IO String
 driverObject builder name targetName = do
@@ -987,7 +996,7 @@ driverIR builder name targetName = do
 prepareDrivers :: TestContext -> Bool -> IO [String]
 prepareDrivers c portFixtures =
   do
-    builder <- testBuilder c "bootstrap/mlf-package.json" "driver-build"
+    builder <- driverBuilder c "bootstrap/mlf-package.json" "driver-build"
     flags <- nativeFlags c
     native <- TD.nativeIdentity builder (S.append flags ["-lm"])
     let cflags =
@@ -2351,24 +2360,32 @@ parityOutput c row decisionPrefix argv stem backend =
               )
       )
 
-findArtifact :: String -> String -> [String] -> IO String
-findArtifact hash cache names =
+findArtifact :: String -> String -> String -> [String] -> IO String
+findArtifact backend hash cache names =
   case names of
     [] -> O.fatal "cannot find the package artifact that produced the candidate"
     name : rest ->
       do
-        let binary = (cache ++ ("/" ++ (name ++ "/program")))
+        let dir = cache ++ ("/" ++ name)
+            binary = dir ++ "/program"
+            isNcg = eqString backend "mlf-ncg"
         present <- fileExists binary
-        irPresent <- fileExists (O.parent binary ++ "/program.ll")
+        payloadPresent <-
+          if isNcg
+            then do
+              obj <- fileExists (dir ++ "/program.o")
+              ir <- fileExists (dir ++ "/program.ll")
+              ioReturn (obj && S.not ir)
+            else fileExists (dir ++ "/program.ll")
         valid <-
-          if (present && irPresent) then B.cacheValid (O.parent binary) name else ioReturn False
+          if present && payloadPresent then B.cacheValid dir name else ioReturn False
         if valid
           then do
             actual <- fileDigest binary
             if eqString actual hash
-              then ioReturn (O.parent binary)
-              else findArtifact hash cache rest
-          else findArtifact hash cache rest
+              then ioReturn dir
+              else findArtifact backend hash cache rest
+          else findArtifact backend hash cache rest
 
 selfHostEvents :: TestContext -> String
 selfHostEvents c = output c ++ "/self-host.events.jsonl"
@@ -2401,14 +2418,17 @@ selfHostObservation c identity passed detail =
     (B.info [("id", J.str (selfHostId identity)), ("status", J.str (if passed then "pass" else "fail")), ("detail", detail)])
 
 selfHost :: TestContext -> IO ()
--- A shared store can contain equal native binaries from different LLVM
+-- A shared store can contain equal native binaries from different compiler
 -- inputs. Select the candidate's actual producer, not the first hash match.
 selfHost c =
   do
-    O.require
-      (S.not (eqString (nativeBackend c) "mlf-ncg"))
-      "self-host does not support --backend=mlf-ncg"
-    let manager = packageManager c
+    let backend = nativeBackend c
+        isNcg = eqString backend "mlf-ncg"
+        manager = packageManager c
+        backendMatches tc =
+          S.not (J.has "ncg" tc)
+            && S.not (J.has "backend-crates" tc)
+            && (if isNcg then eqString (J.getText "backend" "" tc) "mlf-ncg" else eqString (J.getText "backend" "llvm" tc) "llvm")
     writeFile (selfHostEvents c) ""
     selfHostStart c "candidate-provenance"
     hash <- fileDigest (compiler c)
@@ -2422,12 +2442,14 @@ selfHost c =
     produced <- J.read provenance
     graph <- M.load (root c ++ "/mlf-package.json")
     snapshot <- M.snapshot graph
-    let authentic =
+    let producedToolchain = J.get "toolchain" produced
+        authentic =
           J.getBool "complete" False produced
             && eqString (J.getText "implementation" "" produced) "MLF"
             && J.equal snapshot (J.get "packages" produced)
+            && backendMatches producedToolchain
     if authentic then ioReturn () else selfHostObservation c "candidate-provenance" False (J.str provenance)
-    O.require authentic "candidate build source provenance differs"
+    O.require authentic "candidate build source or backend provenance differs"
     let cache = J.getText "cache_directory" (sharedCache c) produced
     let names =
           S.nubBy
@@ -2439,7 +2461,7 @@ selfHost c =
                     (J.values (J.get "builds" produced))
                 )
             )
-    original <- findArtifact hash cache names
+    original <- findArtifact backend hash cache names
     provenanceHash <- fileDigest provenance
     record
       c
@@ -2451,11 +2473,17 @@ selfHost c =
       c
       "candidate-provenance"
       True
-      (B.info [("compiler_sha256", J.str hash), ("build_report_sha256", J.str provenanceHash)])
+      (B.info [("compiler_sha256", J.str hash), ("build_report_sha256", J.str provenanceHash), ("backend", J.str backend)])
     selfHostStart c "native-toolchain"
     stamp <- J.read (original ++ "/artifact.json")
     let inputs = J.get "inputs" stamp
-    let profile = J.getObject "native-pgo" inputs
+        originalFiles = J.get "files" stamp
+        profile = J.getObject "native-pgo" inputs
+    O.require
+      ( S.not isNcg
+          || S.null (J.items profile)
+      )
+      "self-host with --backend=mlf-ncg does not permit LLVM PGO"
     O.require
       ( S.null (J.items profile)
           || ( eqString (J.getText "mode" "" profile) "use"
@@ -2465,6 +2493,11 @@ selfHost c =
       "self-host requires an ordinary or profile-use compiler"
     B.verifyPgo profile
     let toolchain = J.get "toolchain" inputs
+        candidateArtifactValid =
+          backendMatches toolchain
+            && eqString (J.getText "program" "" originalFiles) hash
+            && (if isNcg then J.has "program.o" originalFiles && S.not (J.has "program.ll" originalFiles) else J.has "program.ll" originalFiles)
+    O.require candidateArtifactValid "candidate artifact backend or payload mismatch"
     let cc = J.get "clang" toolchain
     ccHash <- fileDigest (J.getText "path" "" cc)
     let sameClang = eqString ccHash (J.getText "sha256" "" cc)
@@ -2472,7 +2505,7 @@ selfHost c =
       c
       "native-toolchain"
       sameClang
-      (B.info [("clang_sha256", J.str ccHash), ("native_pgo", profile)])
+      (B.info [("clang_sha256", J.str ccHash), ("native_pgo", profile), ("backend", J.str backend)])
     O.require sameClang "self-host native compiler changed"
     let profileArgs =
           if S.null (J.items profile)
@@ -2481,7 +2514,8 @@ selfHost c =
               S.append
                 (O.words "--pgo-target emlf --pgo-use")
                 [J.getText "path" "" (J.get "profile" profile)]
-    let nativeArgs = "--clang" : J.getText "path" "" cc : profileArgs
+        backendArgs = (if isNcg then ["--backend=mlf-ncg"] else []) :: [String]
+        nativeArgs = S.append ("--clang" : J.getText "path" "" cc : backendArgs) profileArgs
     let next = (output c ++ "/next-stage")
     selfHostStart c "fresh-rebuild"
     O.remove next
@@ -2502,46 +2536,82 @@ selfHost c =
           (B.info [("exit_code", J.num code)])
     O.require (code == 0) ("self-host compiler build failed (" ++ (showInt code ++ ")"))
     saved <- J.read (next ++ "/build-report.json")
-    let complete = J.getBool "complete" False saved
+    let complete =
+          J.getBool "complete" False saved
+            && eqString (J.getText "implementation" "" saved) "MLF"
+            && eqString (J.getText "cache_directory" "" saved) (next ++ "/cache")
     if complete then ioReturn () else selfHostObservation c "fresh-rebuild" False (J.str (next ++ "/build-report.json"))
     O.require complete "next-stage package build incomplete"
-    let row =
+    let builds = J.values (J.get "builds" saved)
+        row =
           S.fromMaybe
             (panic "missing next compiler artifact")
             ( S.find
-                (\row -> eqString (J.getText "kind" "" row) "executable mlf-compiler:emlf")
-                (J.values (J.get "builds" saved))
+                (\item -> eqString (J.getText "kind" "" item) "executable mlf-compiler:emlf")
+                builds
             )
-    let fresh = S.not (J.getBool "cached" True row)
+        nextKey = J.getText "key" "" row
+        nextDir = next ++ ("/cache/" ++ nextKey)
+        allFresh = S.not (S.null builds) && S.all (\item -> S.not (J.getBool "cached" True item)) builds
+        publications =
+          S.filter
+            (\item -> eqString (J.getText "name" "" item) "emlf")
+            (J.values (J.get "pending-publications" saved))
+        uniquePublication =
+          case publications of
+            [pub] -> eqString (J.getText "key" "" pub) nextKey
+            _ -> False
+    let fresh = allFresh && uniquePublication
     selfHostObservation
       c
       "fresh-rebuild"
       fresh
-      (B.info [("build_report", J.str (next ++ "/build-report.json")), ("cached", J.get "cached" row)])
-    O.require fresh "next compiler reused a previous build"
+      (B.info [("build_report", J.str (next ++ "/build-report.json")), ("cached", J.get "cached" row), ("all_fresh", J.Boolean allFresh), ("unique_publication", J.Boolean uniquePublication)])
+    O.require fresh "next compiler reused a previous build or publication was ambiguous"
     selfHostStart c "producer-chain"
     managerHash <- fileDigest manager
     let producedBy = J.get "toolchain" saved
         bound =
           eqString hash (J.getText "sha256" "" (J.get "compiler" producedBy))
             && eqString managerHash (J.getText "sha256" "" (J.get "manager" producedBy))
+            && backendMatches producedBy
     selfHostObservation c "producer-chain" bound producedBy
-    O.require bound "next stage did not use the selected compiler and manager"
-    let ir = (next ++ ("/cache/" ++ (J.getText "key" "" row ++ "/program.ll")))
-    selfHostStart c "llvm-fixed-point"
-    old <- fileDigest (original ++ "/program.ll")
-    new <- fileDigest ir
-    let llvmFixed = eqString old new
+    O.require bound "next stage did not use the selected compiler, manager and backend"
+    nextStamp <- J.read (nextDir ++ "/artifact.json")
+    let nextFiles = J.get "files" nextStamp
+        payloadName = (if isNcg then "program.o" else "program.ll") :: String
+        fixedStep = (if isNcg then "object-fixed-point" else "llvm-fixed-point") :: String
+    if isNcg
+      then do
+        leakedIr <- fileExists (nextDir ++ "/program.ll")
+        O.require
+          (S.not leakedIr && J.has "program.o" nextFiles && S.not (J.has "program.ll" nextFiles))
+          "next mlf-ncg compiler artifact must contain program.o and no program.ll"
+      else O.require (J.has "program.ll" nextFiles) "next llvm compiler artifact is missing program.ll"
+    selfHostStart c fixedStep
+    old <- fileDigest (original ++ ("/" ++ payloadName))
+    new <- fileDigest (nextDir ++ ("/" ++ payloadName))
+    let payloadFixed =
+          eqString old new
+            && eqString old (J.getText payloadName "" originalFiles)
+            && eqString new (J.getText payloadName "" nextFiles)
     selfHostObservation
       c
-      "llvm-fixed-point"
-      llvmFixed
-      (B.info [("candidate_sha256", J.str old), ("rebuilt_sha256", J.str new)])
-    O.require llvmFixed "package self-build did not reach an LLVM fixed point"
+      fixedStep
+      payloadFixed
+      (B.info [("candidate_sha256", J.str old), ("rebuilt_sha256", J.str new), ("payload", J.str payloadName)])
+    O.require
+      payloadFixed
+      ( if isNcg
+          then "package self-build did not reach a native object fixed point"
+          else "package self-build did not reach an LLVM fixed point"
+      )
     selfHostStart c "binary-fixed-point"
     binary <- fileDigest (next ++ "/bin/emlf")
     B.verifyPgo profile
-    let binaryFixed = eqString hash binary
+    let binaryFixed =
+          eqString hash binary
+            && eqString binary (J.getText "program" "" nextFiles)
     selfHostObservation
       c
       "binary-fixed-point"
@@ -2558,7 +2628,10 @@ selfHost c =
       c
       "fixed_point"
       ( B.info
-          [("llvm_sha256", J.str new), ("next_compiler_sha256", J.str binary), ("reused_candidate_build", J.get "cached" row)]
+          ( if isNcg
+              then [("backend", J.str "mlf-ncg"), ("object_sha256", J.str new), ("next_compiler_sha256", J.str binary), ("reused_candidate_build", J.Boolean False)]
+              else [("llvm_sha256", J.str new), ("next_compiler_sha256", J.str binary), ("reused_candidate_build", J.get "cached" row)]
+          )
       )
 
 -- Campaign-specific options stay outside the generic package-manager CLI.

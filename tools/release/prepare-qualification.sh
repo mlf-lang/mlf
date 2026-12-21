@@ -2,6 +2,30 @@
 # Build prerequisites, never execution verdicts. Every group still runs itself.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
+backend=llvm
+seen_backend=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend=*)
+      if [ "$seen_backend" -eq 1 ]; then printf '%s\n' 'Duplicate --backend option.' >&2; exit 2; fi
+      backend=${1#--backend=}
+      case "$backend" in
+        llvm|mlf-ncg) ;;
+        *) printf 'Unsupported backend: %s\n' "$backend" >&2; exit 2 ;;
+      esac
+      seen_backend=1
+      shift
+      ;;
+    *)
+      printf 'Usage: %s [--backend=llvm|mlf-ncg]\n' "$0" >&2
+      exit 2
+      ;;
+  esac
+done
+backend_args=()
+if [ "$backend" = mlf-ncg ]; then
+  backend_args=(--backend=mlf-ncg)
+fi
 . tools/release/native-environment.sh
 export MLF_COMPILER="$PWD/.mlf-build/bin/emlf"
 export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/bin/mlfpkg"
@@ -15,7 +39,7 @@ test "$("$MLF_BUILD_RUNNER" --protocol-version)" = 1
 ./mlfpkg --locked --compiler "$MLF_COMPILER" \
   --runtime "$PWD/runtime/mlf_runtime.c" --timeout 21600 --jobs "$MLF_TEST_BUILD_JOBS" \
   --cache-dir "$PWD/.mlf-build/cache" \
-  --build-dir "$PWD/.mlf-build/prerequisites/compiler-tests" build --target compiler-tests
+  --build-dir "$PWD/.mlf-build/prerequisites/compiler-tests" ${backend_args[@]+"${backend_args[@]}"} build --target compiler-tests
 cp .mlf-build/prerequisites/compiler-tests/bin/compiler-tests .mlf-build/bin/compiler-tests
 # This builds the shared libraries and the port executable. All consumers
 # re-enter the ordinary content-addressed builder, including dependency proofs.
@@ -23,4 +47,4 @@ cp .mlf-build/prerequisites/compiler-tests/bin/compiler-tests .mlf-build/bin/com
 ./mlfpkg --manifest tests/mlf-package.json --compiler "$MLF_COMPILER" \
   --runtime "$PWD/runtime/mlf_runtime.c" --timeout 21600 --jobs "$MLF_TEST_BUILD_JOBS" \
   --cache-dir "$PWD/.mlf-build/cache" \
-  --build-dir "$PWD/.mlf-build/prerequisites/tests" build --target port
+  --build-dir "$PWD/.mlf-build/prerequisites/tests" ${backend_args[@]+"${backend_args[@]}"} build --target port

@@ -58,6 +58,16 @@ def resolve_backend(extra, env):
                 raise ValueError("invalid --backend option")
             selected = extra[i + 1]
             i += 2
+        elif token.startswith("-Backend="):
+            if selected is not None:
+                raise ValueError("duplicate -Backend option")
+            selected = token.split("=", 1)[1]
+            i += 1
+        elif token == "-Backend":
+            if selected is not None or i + 1 >= len(extra):
+                raise ValueError("invalid -Backend option")
+            selected = extra[i + 1]
+            i += 2
         else:
             i += 1
     if selected is None:

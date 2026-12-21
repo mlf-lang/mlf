@@ -5,7 +5,35 @@ set -euo pipefail
 root=${MLF_RELEASE_SOURCE_ROOT:-$(cd -- "$(dirname -- "$0")/../.." && pwd)}
 root=$(cd -- "$root" && pwd)
 cd "$root"
-build=${1:?usage: package.sh BUILD_DIRECTORY OUTPUT_DIRECTORY}
+backend=llvm
+seen_backend=0
+legacy_recovery=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend=*)
+      if [ "$seen_backend" -eq 1 ]; then printf '%s\n' 'Duplicate --backend option.' >&2; exit 2; fi
+      backend=${1#--backend=}
+      case "$backend" in
+        llvm|mlf-ncg) ;;
+        *) printf 'Unsupported backend: %s\n' "$backend" >&2; exit 2 ;;
+      esac
+      seen_backend=1
+      shift
+      ;;
+    --legacy-recovery)
+      legacy_recovery=1
+      shift
+      ;;
+    --) shift; break ;;
+    -*) printf 'Usage: %s [--backend=llvm|mlf-ncg] [--legacy-recovery] BUILD_DIRECTORY OUTPUT_DIRECTORY\n' "$0" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+if [ "$legacy_recovery" -eq 1 ] && [ "$backend" = mlf-ncg ]; then
+  printf '%s\n' '--legacy-recovery cannot be combined with --backend=mlf-ncg.' >&2
+  exit 2
+fi
+build=${1:?usage: package.sh [--backend=llvm|mlf-ncg] [--legacy-recovery] BUILD_DIRECTORY OUTPUT_DIRECTORY}
 output=${2:?output directory required}
 build=$(cd "$build" && pwd)
 test ! -e "$output" || { printf '%s\n' 'Use a new output directory.' >&2; exit 1; }
@@ -18,13 +46,25 @@ case "$(uname -s):$(uname -m)" in
 esac
 version=$(cat VERSION)
 commit=$(git rev-parse HEAD)
-# Support both 4-shard CI backends (9 artifacts) and legacy unsharded recovery (6 artifacts).
+# Support 4-shard CI backends (9 artifacts) and explicit legacy unsharded recovery (6 artifacts).
 artifact_root=$build
-if [ -d "$artifact_root/native-$platform-backends-shard-1" ]; then
+if [ "$legacy_recovery" -eq 1 ]; then
+  if [ -d "$artifact_root/native-$platform-backends-shard-1" ]; then
+    printf '%s\n' 'Legacy recovery refuses sharded modern artifacts.' >&2
+    exit 1
+  fi
+  backends_sharded=0
+  parts='unit packages self-host parity backends port'
+  expected_artifact_count=6
+elif [ -d "$artifact_root/native-$platform-backends-shard-1" ]; then
   backends_sharded=1
   parts='unit packages self-host parity backends-shard-1 backends-shard-2 backends-shard-3 backends-shard-4 port'
   expected_artifact_count=9
+elif [ "$backend" = mlf-ncg ]; then
+  printf '%s\n' 'mlf-ncg packaging requires the 9-artifact sharded qualification layout.' >&2
+  exit 1
 else
+  legacy_recovery=1
   backends_sharded=0
   parts='unit packages self-host parity backends port'
   expected_artifact_count=6
@@ -56,9 +96,15 @@ test "$("$build/bin/mlf-build-runner" --protocol-version)" = 1
 producer="$package_artifact/campaign-runner/build-report.json"
 producer_hash=$(sha256 "$producer" | awk '{print $1}')
 jq -se --arg compiler "$compiler_hash" --arg manager "$manager_hash" --arg runner "$runner_hash" \
-  --arg helper "$build_runner_hash" --arg producer "$producer_hash" --arg source "$commit" '
+  --arg helper "$build_runner_hash" --arg producer "$producer_hash" --arg source "$commit" \
+  --arg backend "$backend" --argjson legacy "$legacy_recovery" '
   .[0] as $m | .[1] as $b |
   $m.format == 2 and $m.source == $source and
+  (if $backend == "mlf-ncg"
+   then $m.backend == "mlf-ncg" and $b.toolchain.backend == "mlf-ncg" and ($b.toolchain | has("ncg") | not) and ($b.toolchain | has("backend-crates") | not)
+   elif $legacy == 1
+   then ($m.backend // "llvm") == "llvm" and ($b.toolchain.backend // "llvm") == "llvm"
+   else ($m.backend // "llvm") == "llvm" and ($b.toolchain.backend // "llvm") == "llvm" end) and
   $m.campaign_runner.report_sha256 == $producer and $m.campaign_runner.sha256 == $runner and
   $m.campaign_runner.compiler_sha256 == $compiler and $m.campaign_runner.manager_sha256 == $manager and
   $m.campaign_runner.build_runner_sha256 == $helper and
@@ -73,7 +119,10 @@ groups=$parts
 for group in $groups; do
   report="$build/compiler-tests/$group/verification.json"
   jq -e --arg group "$group" --arg hash "$compiler_hash" --arg manager "$manager_hash" --arg runner "$runner_hash" --arg build_runner "$build_runner_hash" \
-    '.complete == true and .implementation == "MLF" and .group == $group and .compiler_sha256 == $hash and .manager_sha256 == $manager and .runner_sha256 == $runner and .build_runner_sha256 == $build_runner' "$report" >/dev/null
+    --arg backend "$backend" --argjson legacy "$legacy_recovery" \
+    '.complete == true and .implementation == "MLF" and .group == $group and .compiler_sha256 == $hash and .manager_sha256 == $manager and .runner_sha256 == $runner and .build_runner_sha256 == $build_runner and
+     (if $backend == "mlf-ncg" then .backend == "mlf-ncg" else (.backend // "llvm") == "llvm" end) and
+     (if $legacy == 1 then (.backend // "llvm") == "llvm" else true end)' "$report" >/dev/null
   cmp <(jq -S .sources "$base") <(jq -S .sources "$report")
   while IFS=$'\t' read -r suite expected; do
     test "$(sha256 "$build/compiler-tests/$group/$suite.log" | awk '{print $1}')" = "$expected"
@@ -97,7 +146,7 @@ for group in $groups; do
       driver_report="$build/compiler-tests/$group/driver-build/build-report.json"
       driver_hash=$(sha256 "$driver_report" | awk '{print $1}')
       # Builder.manager identifies the executing campaign, not its nested CLI.
-      jq -se --arg group "$group" --arg driver_hash "$driver_hash" '
+      jq -se --arg group "$group" --arg driver_hash "$driver_hash" --arg backend "$backend" --arg version "$version" '
     def digest: type == "string" and test("^[0-9a-f]{64}$");
     .[0] as $v | .[1] as $b |
     $v.group == $group and $v.driver_build.sha256 == $driver_hash and
@@ -105,6 +154,15 @@ for group in $groups; do
     ($v.compiler_sha256 | digest) and ($v.runner_sha256 | digest) and
     all([$v.compiler,$v.runner,$b.cache_directory][]; type == "string" and startswith("/")) and
     $b.format == 1 and $b.complete == true and $b.implementation == "MLF" and
+    (if $backend == "mlf-ncg" then
+      $b.toolchain.backend == "mlf-ncg" and
+      ($b.toolchain | has("ncg") | not) and
+      $b.toolchain["backend-crates"] == {("mlf-backend-drivers/" + $version + "/target-llvm"): "llvm"}
+     else
+      ($b.toolchain.backend // "llvm") == "llvm" and
+      ($b.toolchain | has("ncg") | not) and
+      ($b.toolchain | has("backend-crates") | not)
+     end) and
     $b.toolchain.compiler.path == $v.compiler and
     $b.toolchain.compiler.sha256 == $v.compiler_sha256 and
     $b.toolchain.manager.path == $v.runner and
@@ -113,24 +171,46 @@ for group in $groups; do
     ($v.drivers | keys) == (if $group == "port" then ["LLVMDriver"] else ["LLVMDriver","RuntimeDriver"] end) and
     all($v.drivers | to_entries[];
       .key as $name | .value as $driver |
-      $driver.frontend == "crate" and
-      ($driver.sha256 | digest) and ($driver.llvm_sha256 | digest) and
-      ($driver.artifacts | keys) ==
-        (if $name == "RuntimeDriver" then ["linked","llvm","object","runtime","trace"] else ["linked","llvm","object","runtime"] end) and
-      all($driver.artifacts | to_entries[];
-        .key as $stage | .value as $receipt |
-        ($receipt | keys) == ["artifact_sha256","cached","directory","files","key","kind"] and
-        ($receipt.key | digest) and ($receipt.artifact_sha256 | digest) and
-        ($receipt.cached | type == "boolean") and
-        $receipt.directory == ($b.cache_directory + "/" + $receipt.key) and
-        $receipt.kind ==
-          (if $stage == "llvm" then $driver.frontend + " " + $name + " LLVM" elif $stage == "object" then "LLVM object" elif $stage == "linked" then "test native link" else "test driver C object" end) and
-        any($b.builds[]; . == ($receipt | {kind,key,cached})) and
-        ($receipt.files | keys) ==
-          [if $stage == "llvm" then "program.ll" elif $stage == "object" then "program.o" elif $stage == "linked" then "program" else "object.o" end] and
-        all($receipt.files[]; digest)) and
-      $driver.artifacts.llvm.files["program.ll"] == $driver.llvm_sha256 and
-      $driver.artifacts.linked.files.program == $driver.sha256)
+      $driver.frontend == "crate" and ($driver.sha256 | digest) and
+      (if $backend == "mlf-ncg" and $name == "RuntimeDriver" then
+        $driver.backend == "mlf-ncg" and
+        ($driver.object_sha256 | digest) and
+        ($driver | has("llvm_sha256") | not) and
+        ($driver.artifacts | keys) == ["linked","object","runtime","trace"] and
+        all($driver.artifacts | to_entries[];
+          .key as $stage | .value as $receipt |
+          ($receipt | keys) == ["artifact_sha256","cached","directory","files","key","kind"] and
+          ($receipt.key | digest) and ($receipt.artifact_sha256 | digest) and
+          ($receipt.cached | type == "boolean") and
+          $receipt.directory == ($b.cache_directory + "/" + $receipt.key) and
+          $receipt.kind ==
+            (if $stage == "object" then "crate RuntimeDriver object" elif $stage == "linked" then "test native link" else "test driver C object" end) and
+          any($b.builds[]; . == ($receipt | {kind,key,cached})) and
+          ($receipt.files | keys) ==
+            [if $stage == "object" then "program.o" elif $stage == "linked" then "program" else "object.o" end] and
+          all($receipt.files[]; digest)) and
+        $driver.artifacts.object.files["program.o"] == $driver.object_sha256 and
+        $driver.artifacts.linked.files.program == $driver.sha256
+      else
+        (if $backend == "mlf-ncg" then $driver.backend == "llvm" else ($driver.backend // "llvm") == "llvm" end) and
+        ($driver.llvm_sha256 | digest) and
+        ($driver.artifacts | keys) ==
+          (if $name == "RuntimeDriver" then ["linked","llvm","object","runtime","trace"] else ["linked","llvm","object","runtime"] end) and
+        all($driver.artifacts | to_entries[];
+          .key as $stage | .value as $receipt |
+          ($receipt | keys) == ["artifact_sha256","cached","directory","files","key","kind"] and
+          ($receipt.key | digest) and ($receipt.artifact_sha256 | digest) and
+          ($receipt.cached | type == "boolean") and
+          $receipt.directory == ($b.cache_directory + "/" + $receipt.key) and
+          $receipt.kind ==
+            (if $stage == "llvm" then $driver.frontend + " " + $name + " LLVM" elif $stage == "object" then "LLVM object" elif $stage == "linked" then "test native link" else "test driver C object" end) and
+          any($b.builds[]; . == ($receipt | {kind,key,cached})) and
+          ($receipt.files | keys) ==
+            [if $stage == "llvm" then "program.ll" elif $stage == "object" then "program.o" elif $stage == "linked" then "program" else "object.o" end] and
+          all($receipt.files[]; digest)) and
+        $driver.artifacts.llvm.files["program.ll"] == $driver.llvm_sha256 and
+        $driver.artifacts.linked.files.program == $driver.sha256
+      end))
       ' "$report" "$driver_report" >/dev/null
       ;;
   esac
@@ -149,14 +229,21 @@ cmp <(jq -r '.sources | keys[]' "$base" | LC_ALL=C sort) <(
     -type f \( -path 'benchmarks/*' -o -name '*.hs' -o -name '*.emlf' -o -name '*.c' -o -name '*.h' -o -name '*.ps1' -o -name '*.sh' -o -name '*.expected' -o -name '*.json' -o -name '*.gz' \) -print
     printf '%s\n' mlfpkg mlf-package.json; } | LC_ALL=C sort
 )
-jq -e --arg hash "$compiler_hash" '.fixed_point.reused_candidate_build == false and .fixed_point.next_compiler_sha256 == $hash' "$build/compiler-tests/self-host/verification.json" >/dev/null
+jq -e --arg hash "$compiler_hash" --arg backend "$backend" '
+  def digest: type == "string" and test("^[0-9a-f]{64}$");
+  .fixed_point.reused_candidate_build == false and
+  .fixed_point.next_compiler_sha256 == $hash and
+  (if $backend == "mlf-ncg"
+   then .fixed_point.backend == "mlf-ncg" and (.fixed_point.object_sha256 | digest)
+   else (.fixed_point.backend // "llvm") == "llvm" and (.fixed_point.llvm_sha256 | digest) end)
+' "$build/compiler-tests/self-host/verification.json" >/dev/null
 jq -e '.parity.cases == 7086 and .parity.source_compilations == 7075 and .parity.shared_source_cases == 11 and .parity.runtime_executions == 160' "$build/compiler-tests/parity/verification.json" >/dev/null
 if [ "$backends_sharded" -eq 1 ]; then
-  tools/release/verify-backends-evidence.sh "$build/compiler-tests" tests/test-catalog.json
+  tools/release/verify-backends-evidence.sh --backend="$backend" "$build/compiler-tests" tests/test-catalog.json
 else
-  jq -e '(.matrices | keys) == ["compact-gc"] and all(.matrices[]; .backends == 2 and .rows == 599)' "$build/compiler-tests/backends/verification.json" >/dev/null
+  jq -e '(.backend // "llvm") == "llvm" and (.matrices | keys) == ["compact-gc"] and all(.matrices[]; .backends == 2 and .backend_names == ["interpreter","llvm"] and .rows == 599)' "$build/compiler-tests/backends/verification.json" >/dev/null
 fi
-jq -e '.requested_profiles == ["compact-gc"] and (.matrices | keys) == ["compact-gc"] and all(.matrices[]; .backends == 1 and .backend_names == ["llvm"] and .rows == 25)' "$build/compiler-tests/port/verification.json" >/dev/null
+jq -e --arg backend "$backend" '.requested_profiles == ["compact-gc"] and (.matrices | keys) == ["compact-gc"] and all(.matrices[]; .backends == 1 and .backend_names == [$backend] and .rows == 25)' "$build/compiler-tests/port/verification.json" >/dev/null
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
 bundle="$output/mlf-$version-$platform"
@@ -209,9 +296,9 @@ if [ "$platform" = macos-arm64 ]; then
 else
   build_glibc=$(getconf GNU_LIBC_VERSION)
 fi
-jq -n --arg version "$version" --arg commit "$commit" --arg compiler "$compiler_hash" --arg manager "$manager_hash" --arg runner "$runner_hash" --arg build_runner "$build_runner_hash" \
+jq -n --arg version "$version" --arg commit "$commit" --arg backend "$backend" --arg compiler "$compiler_hash" --arg manager "$manager_hash" --arg runner "$runner_hash" --arg build_runner "$build_runner_hash" \
   --arg platform "$platform" --arg minos "$minimum_macos" --arg glibc "$build_glibc" \
-  '{schema_version:1,version:$version,commit:$commit,platform:$platform,compiler_sha256:$compiler,manager_sha256:$manager,runner_sha256:$runner,build_runner_sha256:$build_runner,build_runner_protocol:1,test_implementation:"MLF",test_groups:["unit","packages","self-host","parity","backends","port"],port_profiles:["compact-gc"],performance_gate:"not rerun for this preview"} + (if $platform == "macos-arm64" then {minimum_macos:$minos} else {build_glibc:$glibc} end)' > "$bundle/release.json"
+  '{schema_version:1,version:$version,commit:$commit,backend:$backend,platform:$platform,compiler_sha256:$compiler,manager_sha256:$manager,runner_sha256:$runner,build_runner_sha256:$build_runner,build_runner_protocol:1,test_implementation:"MLF",test_groups:["unit","packages","self-host","parity","backends","port"],port_profiles:["compact-gc"],performance_gate:"not rerun for this preview"} + (if $platform == "macos-arm64" then {minimum_macos:$minos} else {build_glibc:$glibc} end)' > "$bundle/release.json"
 if [ "$platform" = macos-arm64 ]; then
 cat > "$bundle/README.md" <<'README'
 # MLF native developer preview
@@ -263,7 +350,13 @@ README
 # Recovery can package older sources. Use the selected revision's own
 # smoke entry point if that revision predates the registry.
 if [ -f tools/testing/run.py ]; then
-  python3 -B tools/testing/run.py sdk-smoke-posix --report "$output/smoke-framework.json" -- "$bundle" | tee "$output/smoke.log"
+  if [ "$backend" = mlf-ncg ]; then
+    python3 -B tools/testing/run.py sdk-smoke-posix --report "$output/smoke-framework.json" -- --backend=mlf-ncg "$bundle" | tee "$output/smoke.log"
+  else
+    python3 -B tools/testing/run.py sdk-smoke-posix --report "$output/smoke-framework.json" -- "$bundle" | tee "$output/smoke.log"
+  fi
+elif [ "$backend" = mlf-ncg ]; then
+  tools/release/smoke.sh --backend=mlf-ncg "$bundle" | tee "$output/smoke.log"
 else
   tools/release/smoke.sh "$bundle" | tee "$output/smoke.log"
 fi

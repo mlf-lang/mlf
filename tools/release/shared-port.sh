@@ -3,8 +3,32 @@
 # independent runtime references remain in the final port group.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
-mode=${1:?export or import required}
-shard=${2:?port preparation shard required}
+mode=
+shard=
+backend=llvm
+seen_backend=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend=*)
+      if [ "$seen_backend" -eq 1 ]; then printf '%s\n' 'Duplicate --backend option.' >&2; exit 2; fi
+      backend=${1#--backend=}
+      case "$backend" in
+        llvm|mlf-ncg) ;;
+        *) printf 'Unsupported backend: %s\n' "$backend" >&2; exit 2 ;;
+      esac
+      seen_backend=1
+      shift
+      ;;
+    *)
+      if [ -z "$mode" ]; then mode=$1
+      elif [ -z "$shard" ]; then shard=$1
+      else printf 'Usage: %s [--backend=llvm|mlf-ncg] export|import SHARD\n' "$0" >&2; exit 2
+      fi
+      shift
+      ;;
+  esac
+done
+test -n "$mode" && test -n "$shard" || { printf 'Usage: %s [--backend=llvm|mlf-ncg] export|import SHARD\n' "$0" >&2; exit 2; }
 case "$shard" in StateTypes|SolverReuse|InferenceConformance) count=1 ;; other) count=22 ;; *) exit 2 ;; esac
 case "$(uname -s):$(uname -m)" in Darwin:arm64) platform=macos-arm64 ;; Linux:x86_64) platform=linux-x64 ;; *) exit 2 ;; esac
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
@@ -19,15 +43,25 @@ verify_files() {
   jq -es --arg compiler "$PWD/.mlf-build/bin/emlf" --arg manager "$PWD/.mlf-build/bin/mlfpkg" '
     .[0].compiler_sha256 == .[1].inputs[$compiler] and .[0].manager_sha256 == .[1].inputs[$manager]
   ' "$producer/verification.json" .mlf-build/shared-candidate/manifest.json >/dev/null
-  jq -e --arg group "port-prepare-$shard" --argjson count "$count" '
+  jq -e --arg group "port-prepare-$shard" --argjson count "$count" --arg backend "$backend" '
     .complete == true and .implementation == "MLF" and .group == $group and
+    (if $backend == "mlf-ncg" then .backend == "mlf-ncg" else (.backend // "llvm") == "llvm" end) and
     .requested_profiles == [] and .prepared_port.targets == $count and
     (.prepared_port.target_hashes | length) == $count and (has("matrices") | not)
   ' "$producer/verification.json" >/dev/null
-  jq -e --argjson count "$count" '
+  jq -e --argjson count "$count" --arg backend "$backend" '
     .complete == true and .implementation == "MLF" and (.builds | length) == $count and
-    all(.builds[]; .kind | startswith("checked port target "))
+    all(.builds[]; .kind | startswith("checked port target ")) and
+    (if $backend == "mlf-ncg"
+     then .toolchain.backend == "mlf-ncg" and (.toolchain | has("ncg") | not) and (.toolchain | has("backend-crates") | not)
+     else (.toolchain.backend // "llvm") == "llvm" end)
   ' "$producer/port-preparation/build-report.json" >/dev/null
+  jq -e --arg backend "$backend" '
+    .complete == true and .implementation == "MLF" and
+    (if $backend == "mlf-ncg"
+     then .toolchain.backend == "mlf-ncg" and (.toolchain | has("ncg") | not) and (.toolchain | has("backend-crates") | not)
+     else (.toolchain.backend // "llvm") == "llvm" end)
+  ' "$producer/suite-build/build-report.json" >/dev/null
   jq -es '
     .[0].compiler_sha256 == .[1].compiler_sha256 and .[0].manager_sha256 == .[1].manager_sha256 and
     (.[0].cache_keys | sort) == ([.[2].builds[].key] | sort)
@@ -48,16 +82,16 @@ verify_files() {
     ' "$target.checks.json" >/dev/null
   done < <(jq -r '.targets[] | [.fixture,.target,.target_sha256,.checks_sha256] | @tsv' "$producer/prepared-port.json")
 }
-tools/release/shared-candidate.sh verify
+tools/release/shared-candidate.sh verify --backend="$backend"
 case "$mode" in
   export)
     test -z "$(git status --porcelain)"
     test ! -e "$archive"
     mkdir -p "$archive"
     jq -n --arg source "$(git rev-parse HEAD)" --arg root "$PWD" --arg platform "$platform" \
-      --arg shard "$shard" --arg candidate "$candidate" \
+      --arg shard "$shard" --arg candidate "$candidate" --arg backend "$backend" \
       --slurpfile report "$producer/verification.json" --slurpfile build "$producer/port-preparation/build-report.json" '
-      {format:1,source:$source,root:$root,platform:$platform,shard:$shard,candidate_manifest_sha256:$candidate,
+      {format:1,backend:$backend,source:$source,root:$root,platform:$platform,shard:$shard,candidate_manifest_sha256:$candidate,
        compiler_sha256:$report[0].compiler_sha256,manager_sha256:$report[0].manager_sha256,
        fixtures:($report[0].prepared_port.target_hashes | keys),cache_keys:[$build[0].builds[].key]}
     ' > "$archive/manifest.json"
@@ -85,8 +119,9 @@ case "$mode" in
   import)
     (cd "$archive" && sha256 -c SHA256SUMS)
     jq -e --arg source "$(git rev-parse HEAD)" --arg root "$PWD" --arg platform "$platform" --arg shard "$shard" \
-      --arg candidate "$candidate" --argjson count "$count" '
+      --arg candidate "$candidate" --argjson count "$count" --arg backend "$backend" '
       .format == 1 and .source == $source and .root == $root and .platform == $platform and .shard == $shard and
+      (if $backend == "mlf-ncg" then .backend == "mlf-ncg" else (.backend // "llvm") == "llvm" end) and
       .candidate_manifest_sha256 == $candidate and (.cache_keys | length) == $count and
       (.cache_keys | unique | length) == $count and (.fixtures | length) == $count and (.fixtures | unique | length) == $count and
       (if $shard == "other" then all(.fixtures[]; . != "StateTypes" and . != "SolverReuse" and . != "InferenceConformance") else .fixtures == [$shard] end)
@@ -107,7 +142,7 @@ case "$mode" in
     done < "$archive/entries.txt"
     tar -xzf "$archive/outputs.tar.gz"
     verify_files
-    tools/release/shared-candidate.sh verify
+    tools/release/shared-candidate.sh verify --backend="$backend"
     ;;
   *) exit 2 ;;
 esac

@@ -163,4 +163,43 @@ test "$(grep -c '^ran compiler-tests$' "$TEST_SHARED_CALLS")" = 1
 test "$(grep -c '^--locked plan$' "$TEST_SHARED_CALLS")" = 1
 if grep -q 'build --target' "$TEST_SHARED_CALLS"; then false; fi
 pass 'consumer executes a fresh campaign without rebuilding runner'
+release_begin "release/shared-candidate/ncg-rejects-llvm-candidate"
+if tools/release/shared-candidate.sh verify --backend=mlf-ncg > "$scratch/rejected.log" 2>&1; then
+  printf '%s\n' 'Unexpected acceptance: LLVM candidate verified as mlf-ncg' >&2; false
+fi
+pass 'LLVM candidate rejected when mlf-ncg is required'
+release_begin "release/shared-candidate/ncg-export-verify-and-leaked-ir"
+rm -rf .mlf-build/shared-candidate
+for pair in "emlf:$compiler_key" "mlfpkg:$manager_key" "compiler-tests:$runner_key" "port:$port_key"; do
+  name=${pair%%:*}; key=${pair#*:}
+  printf 'fixture object\n' > ".mlf-build/cache/$key/program.o"
+  jq --arg obj "$(sha256 ".mlf-build/cache/$key/program.o")" '.files["program.o"]=$obj' ".mlf-build/cache/$key/artifact.json" > "$scratch/stamp.tmp"
+  mv "$scratch/stamp.tmp" ".mlf-build/cache/$key/artifact.json"
+done
+for rep in .mlf-build/build-report.json .mlf-build/prerequisites/tests/build-report.json "$report"; do
+  jq '.toolchain.backend="mlf-ncg"' "$rep" > "$scratch/rep.tmp"
+  mv "$scratch/rep.tmp" "$rep"
+done
+for row in "emlf:$compiler_key:.mlf-build/build-report.json" "mlfpkg:$manager_key:.mlf-build/build-report.json" "compiler-tests:$runner_key:$report"; do
+  name=${row%%:*}; rest=${row#*:}; key=${rest%%:*}; rep=${rest#*:}
+  jq --arg name "$name" --slurpfile stamp ".mlf-build/cache/$key/artifact.json" \
+    '."pending-publications" = (."pending-publications" | map(if .name == $name then .files = $stamp[0].files else . end))' "$rep" > "$scratch/rep.tmp"
+  mv "$scratch/rep.tmp" "$rep"
+done
+tools/release/shared-candidate.sh export --backend=mlf-ncg
+tools/release/shared-candidate.sh verify --backend=mlf-ncg
+jq -e '.backend == "mlf-ncg"' .mlf-build/shared-candidate/manifest.json >/dev/null
+if tools/release/shared-candidate.sh verify --backend=llvm > "$scratch/rejected.log" 2>&1; then
+  printf '%s\n' 'Unexpected acceptance: mlf-ncg candidate verified as llvm' >&2; false
+fi
+printf '; leaked\n' > ".mlf-build/cache/$compiler_key/program.ll"
+jq --arg ir "$(sha256 ".mlf-build/cache/$compiler_key/program.ll")" '.files["program.ll"]=$ir' ".mlf-build/cache/$compiler_key/artifact.json" > "$scratch/stamp.tmp"
+mv "$scratch/stamp.tmp" ".mlf-build/cache/$compiler_key/artifact.json"
+jq --slurpfile stamp ".mlf-build/cache/$compiler_key/artifact.json" \
+  '."pending-publications" = (."pending-publications" | map(if .name == "emlf" then .files = $stamp[0].files else . end))' .mlf-build/build-report.json > "$scratch/rep.tmp"
+mv "$scratch/rep.tmp" .mlf-build/build-report.json
+if tools/release/shared-candidate.sh verify --backend=mlf-ncg > "$scratch/rejected.log" 2>&1; then
+  printf '%s\n' 'Unexpected acceptance: mlf-ncg candidate with program.ll accepted' >&2; false
+fi
+pass 'mlf-ncg candidate verifies, rejects llvm expectation, and rejects leaked program.ll'
 printf '%s shared candidate transport checks passed\n' "$passed"

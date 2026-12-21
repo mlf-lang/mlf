@@ -2549,64 +2549,76 @@ data CaseArmTarget
 
 prepareArmTargets :: Int -> Maybe XName -> [CoreAlt] -> (Int, [CaseArmTarget])
 prepareArmTargets seed mb alts =
-  case alts of
-    [] -> (seed, [])
-    alt@(CoreAlt pat body) : rest ->
-      if remainingCoreSize 12 body >= 0
-        then case prepareArmTargets seed mb rest of
-          (s1, rest') -> (s1, ArmInline alt : rest')
-        else case mb of
-          Nothing ->
-            let jName = XName seed "join.arm"
-                s1 = L.advanceIdentity seed 1
-                params = X.patternNames pat
-             in case prepareArmTargets s1 mb rest of
-                  (s2, rest') -> (s2, ArmJoin jName pat params body : rest')
-          Just _ ->
-            case prepareArmTargets seed mb rest of
-              (s1, rest') -> (s1, ArmFallback alt : rest')
+  seq
+    seed
+    ( case alts of
+        [] -> (seed, [])
+        alt@(CoreAlt pat body) : rest ->
+          if remainingCoreSize 12 body >= 0
+            then case prepareArmTargets seed mb rest of
+              (s1, rest') -> (s1, ArmInline alt : rest')
+            else case mb of
+              Nothing ->
+                let jName = XName seed "join.arm"
+                    s1 = L.advanceIdentity seed 1
+                    params = X.patternNames pat
+                 in case prepareArmTargets s1 mb rest of
+                      (s2, rest') -> (s2, ArmJoin jName pat params body : rest')
+              Just _ ->
+                case prepareArmTargets seed mb rest of
+                  (s1, rest') -> (s1, ArmFallback alt : rest')
+    )
 
 fallbackAltsFromTargets :: Int -> [CaseArmTarget] -> (Int, [CoreAlt])
 fallbackAltsFromTargets seed targets =
-  case targets of
-    [] -> (seed, [])
-    t : rest ->
-      case t of
-        ArmInline alt ->
-          case fallbackAltsFromTargets seed rest of
-            (s1, rest') -> (s1, alt : rest')
-        ArmFallback alt ->
-          case fallbackAltsFromTargets seed rest of
-            (s1, rest') -> (s1, alt : rest')
-        ArmJoin jName pat _ _ ->
-          let freshPat s p =
-                case p of
-                  XConstructorPattern c fields ->
-                    let goFields cur fs =
-                          case fs of
-                            [] -> (cur, [], [])
-                            opt : tl ->
-                              case opt of
-                                Nothing ->
-                                  case goFields cur tl of
-                                    (s1, fs', ps') -> (s1, Nothing : fs', ps')
-                                Just (XName _ hint) ->
-                                  let fn = XName cur hint; s1 = L.advanceIdentity cur 1
-                                   in case goFields s1 tl of
-                                        (s2, fs', ps') -> (s2, Just fn : fs', fn : ps')
-                     in case goFields s fields of
-                          (s1, fs', ps') -> (s1, XConstructorPattern c fs', ps')
-                  XDefaultPattern opt ->
-                    case opt of
-                      Nothing -> (s, XDefaultPattern Nothing, [])
-                      Just (XName _ hint) ->
-                        let fn = XName s hint; s1 = L.advanceIdentity s 1
-                         in (s1, XDefaultPattern (Just fn), [fn])
-           in case freshPat seed pat of
-                (s1, pat', ps') ->
-                  let jumpArm = CoreAlt pat' (CJump jName (L.map CVar ps'))
-                   in case fallbackAltsFromTargets s1 rest of
-                        (s2, rest') -> (s2, jumpArm : rest')
+  seq
+    seed
+    ( case targets of
+        [] -> (seed, [])
+        t : rest ->
+          case t of
+            ArmInline alt ->
+              case fallbackAltsFromTargets seed rest of
+                (s1, rest') -> (s1, alt : rest')
+            ArmFallback alt ->
+              case fallbackAltsFromTargets seed rest of
+                (s1, rest') -> (s1, alt : rest')
+            ArmJoin jName pat _ _ ->
+              let freshPat s p =
+                    seq
+                      s
+                      ( case p of
+                          XConstructorPattern c fields ->
+                            let goFields cur fs =
+                                  seq
+                                    cur
+                                    ( case fs of
+                                        [] -> (cur, [], [])
+                                        opt : tl ->
+                                          case opt of
+                                            Nothing ->
+                                              case goFields cur tl of
+                                                (s1, fs', ps') -> (s1, Nothing : fs', ps')
+                                            Just (XName _ hint) ->
+                                              let fn = XName cur hint; s1 = L.advanceIdentity cur 1
+                                               in case goFields s1 tl of
+                                                    (s2, fs', ps') -> (s2, Just fn : fs', fn : ps')
+                                    )
+                             in case goFields s fields of
+                                  (s1, fs', ps') -> (s1, XConstructorPattern c fs', ps')
+                          XDefaultPattern opt ->
+                            case opt of
+                              Nothing -> (s, XDefaultPattern Nothing, [])
+                              Just (XName _ hint) ->
+                                let fn = XName s hint; s1 = L.advanceIdentity s 1
+                                 in (s1, XDefaultPattern (Just fn), [fn])
+                      )
+               in case freshPat seed pat of
+                    (s1, pat', ps') ->
+                      let jumpArm = CoreAlt pat' (CJump jName (L.map CVar ps'))
+                       in case fallbackAltsFromTargets s1 rest of
+                            (s2, rest') -> (s2, jumpArm : rest')
+    )
 
 matchLeafTarget :: CoreExpr -> Maybe XName -> [CaseArmTarget] -> Maybe (Either CoreExpr (XName, [CoreExpr]))
 matchLeafTarget leaf mb targets =
@@ -2854,21 +2866,27 @@ simplifyCoreWith :: Bool -> JoinKind -> Int -> CoreExpr -> (Int, CoreExpr)
 simplifyCoreWith strictReps kind seed expr =
   let recur = simplifyCoreWith strictReps
       goList k s xs =
-        case xs of
-          [] -> (s, [])
-          x : rest ->
-            case recur k s x of
-              (s1, x') ->
-                case goList k s1 rest of
-                  (s2, rest') -> (s2, x' : rest')
+        seq
+          s
+          ( case xs of
+              [] -> (s, [])
+              x : rest ->
+                case recur k s x of
+                  (s1, x') ->
+                    case goList k s1 rest of
+                      (s2, rest') -> (s2, x' : rest')
+          )
       goAlts k s as =
-        case as of
-          [] -> (s, [])
-          CoreAlt pat b : rest ->
-            case recur k s b of
-              (s1, b') ->
-                case goAlts k s1 rest of
-                  (s2, rest') -> (s2, CoreAlt pat b' : rest')
+        seq
+          s
+          ( case as of
+              [] -> (s, [])
+              CoreAlt pat b : rest ->
+                case recur k s b of
+                  (s1, b') ->
+                    case goAlts k s1 rest of
+                      (s2, rest') -> (s2, CoreAlt pat b' : rest')
+          )
       hasCtorArms as =
         L.any
           ( \(CoreAlt pat _) ->
@@ -2880,214 +2898,217 @@ simplifyCoreWith strictReps kind seed expr =
           && isBranchingCore s'
           && scrutineeBenefitsCaseOfCase s'
           && (eqJoinKind kind JoinPure || L.not (hasJoin s'))
-   in case expr of
-        CLam p rep body ->
-          case recur JoinPure seed body of (s1, b') -> (s1, CLam p rep b')
-        CLet n rep rhs body ->
-          case (if isStaticDataCore rhs then (seed, rhs) else recur JoinPure seed rhs) of
-            (s1, rhs') ->
-              case recur kind s1 body of
-                (s2, body') ->
-                  case body' of
-                    CCase (CVar v) mb resRep alts ->
-                      if X.nameId v
-                        == X.nameId n
-                        && (isKnownCtorCore rhs' || canCaseOfCase rhs' alts)
-                        && L.not (mentionsFree True (IS.singleton (X.nameId n)) (CCase (CHole 0) mb resRep alts))
-                        then recur kind (L.advanceIdentity s2 1) (CCase rhs' mb resRep alts)
-                        else (s2, CLet n rep rhs' body')
-                    _ -> (s2, CLet n rep rhs' body')
-        CLetRec defs body ->
-          let goDefs s ds =
-                case ds of
-                  [] -> (s, [])
-                  (n, rep, rhs) : rest ->
-                    case (if isStaticDataCore rhs then (s, rhs) else recur JoinPure s rhs) of
-                      (s1, rhs') ->
-                        case goDefs s1 rest of
-                          (s2, rest') -> (s2, (n, rep, rhs') : rest')
-           in case goDefs seed defs of
-                (s1, defs') ->
-                  case recur kind s1 body of (s2, body') -> (s2, CLetRec defs' body')
-        CJoin jKind j ps rhs body ->
-          case recur jKind seed rhs of
-            (s1, rhs') ->
-              case recur jKind s1 body of
-                (s2, body') ->
-                  let uses = countJumps (X.nameId j) body'
-                   in if uses == 0
-                        then (L.advanceIdentity s2 1, body')
-                        else
-                          if uses
-                            == 1
-                            && eqJoinKind jKind JoinPure
-                            && L.null (L.drop 1 ps)
-                            && safeInlineSingleJoin
-                              (X.nameId j)
-                              (L.foldlStrict (\s (_, p) -> IS.insert (X.nameId p) s) IS.empty ps)
-                              rhs'
-                              body'
-                            then (L.advanceIdentity s2 1, inlineSingleJoin (X.nameId j) (L.map L.snd ps) rhs' body')
-                            else (s2, CJoin jKind j ps rhs' body')
-        CJoinRec jKind defs body ->
-          let goDefs s ds =
-                case ds of
-                  [] -> (s, [])
-                  (j, ps, rhs) : rest ->
-                    case recur jKind s rhs of
-                      (s1, rhs') ->
-                        case goDefs s1 rest of
-                          (s2, rest') -> (s2, (j, ps, rhs') : rest')
-           in case goDefs seed defs of
-                (s1, defs') ->
+   in seq
+        seed
+        ( case expr of
+            CLam p rep body ->
+              case recur JoinPure seed body of (s1, b') -> (s1, CLam p rep b')
+            CLet n rep rhs body ->
+              case (if isStaticDataCore rhs then (seed, rhs) else recur JoinPure seed rhs) of
+                (s1, rhs') ->
+                  case recur kind s1 body of
+                    (s2, body') ->
+                      case body' of
+                        CCase (CVar v) mb resRep alts ->
+                          if X.nameId v
+                            == X.nameId n
+                            && (isKnownCtorCore rhs' || canCaseOfCase rhs' alts)
+                            && L.not (mentionsFree True (IS.singleton (X.nameId n)) (CCase (CHole 0) mb resRep alts))
+                            then recur kind (L.advanceIdentity s2 1) (CCase rhs' mb resRep alts)
+                            else (s2, CLet n rep rhs' body')
+                        _ -> (s2, CLet n rep rhs' body')
+            CLetRec defs body ->
+              let goDefs s ds =
+                    case ds of
+                      [] -> (s, [])
+                      (n, rep, rhs) : rest ->
+                        case (if isStaticDataCore rhs then (s, rhs) else recur JoinPure s rhs) of
+                          (s1, rhs') ->
+                            case goDefs s1 rest of
+                              (s2, rest') -> (s2, (n, rep, rhs') : rest')
+               in case goDefs seed defs of
+                    (s1, defs') ->
+                      case recur kind s1 body of (s2, body') -> (s2, CLetRec defs' body')
+            CJoin jKind j ps rhs body ->
+              case recur jKind seed rhs of
+                (s1, rhs') ->
                   case recur jKind s1 body of
                     (s2, body') ->
-                      let pruned = pruneJoinRec jKind defs' body'
-                          changed = case pruned of
-                            CJoinRec _ kept _ -> L.length kept /= L.length defs'
-                            _ -> True
-                          s3 = if changed then L.advanceIdentity s2 1 else s2
-                       in (s3, pruned)
-        CJump j args ->
-          case goList JoinPure seed args of (s1, args') -> (s1, CJump j args')
-        CCase scrut mb resRep alts ->
-          case recur JoinPure seed scrut of
-            (s1, scrut') ->
-              case goAlts kind s1 alts of
-                (s2, alts') ->
-                  case scrut' of
-                    -- Rule 1: Abortive jump absorbs enclosing case
-                    CJump j args -> (L.advanceIdentity s2 1, CJump j args)
-                    _ ->
-                      case selectKnownCore scrut' mb alts' of
-                        Just reduced -> recur kind (L.advanceIdentity s2 1) reduced
-                        Nothing ->
-                          if canCaseOfCase scrut' alts'
-                            then
-                              let kName = XName s2 "join.case"
-                                  rName = XName (L.advanceIdentity s2 1) "join.scrut"
-                                  s3 = L.advanceIdentity s2 2
-                               in case prepareArmTargets s3 mb alts' of
-                                    (s4, targets) ->
-                                      case pushJoinIntoScrutinee s4 kName mb targets scrut' of
-                                        (s5, pushed) ->
-                                          let kUses = countJumps (X.nameId kName) pushed
-                                           in case ( if kUses == 0
-                                                       then (s5, pushed)
-                                                       else case fallbackAltsFromTargets s5 targets of
-                                                         (s6, fbAlts) ->
-                                                           let rhsJoin = CCase (CVar rName) mb resRep fbAlts
-                                                            in if kUses == 1 && eqJoinKind kind JoinPure
-                                                                 then (s6, inlineSingleJoin (X.nameId kName) [rName] rhsJoin pushed)
-                                                                 else (s6, CJoin kind kName [(RepPtr, rName)] rhsJoin pushed)
-                                                   ) of
-                                                (s7, withFallback) ->
-                                                  let wrapArm t acc =
-                                                        case t of
-                                                          ArmJoin jName _ armParams armBody ->
-                                                            let aUses = countJumps (X.nameId jName) acc
-                                                             in if aUses == 0
-                                                                  then acc
-                                                                  else CJoin kind jName (L.map (\p -> (RepPtr, p)) armParams) armBody acc
-                                                          _ -> acc
-                                                   in (s7, L.foldr wrapArm withFallback targets)
-                            else (s2, CCase scrut' mb resRep alts')
-        CApp (CApp (CApp (CPrim PIfThenElse) cond) y) n ->
-          case recur JoinPure seed cond of
-            (s1, cond') ->
-              case recur kind s1 y of
-                (s2, y') ->
-                  case recur kind s2 n of
-                    (s3, n') ->
-                      case cond' of
-                        CJump j jargs -> (L.advanceIdentity s3 1, CJump j jargs)
-                        CBool True -> (L.advanceIdentity s3 1, y')
-                        CBool False -> (L.advanceIdentity s3 1, n')
+                      let uses = countJumps (X.nameId j) body'
+                       in if uses == 0
+                            then (L.advanceIdentity s2 1, body')
+                            else
+                              if uses
+                                == 1
+                                && eqJoinKind jKind JoinPure
+                                && L.null (L.drop 1 ps)
+                                && safeInlineSingleJoin
+                                  (X.nameId j)
+                                  (L.foldlStrict (\s (_, p) -> IS.insert (X.nameId p) s) IS.empty ps)
+                                  rhs'
+                                  body'
+                                then (L.advanceIdentity s2 1, inlineSingleJoin (X.nameId j) (L.map L.snd ps) rhs' body')
+                                else (s2, CJoin jKind j ps rhs' body')
+            CJoinRec jKind defs body ->
+              let goDefs s ds =
+                    case ds of
+                      [] -> (s, [])
+                      (j, ps, rhs) : rest ->
+                        case recur jKind s rhs of
+                          (s1, rhs') ->
+                            case goDefs s1 rest of
+                              (s2, rest') -> (s2, (j, ps, rhs') : rest')
+               in case goDefs seed defs of
+                    (s1, defs') ->
+                      case recur jKind s1 body of
+                        (s2, body') ->
+                          let pruned = pruneJoinRec jKind defs' body'
+                              changed = case pruned of
+                                CJoinRec _ kept _ -> L.length kept /= L.length defs'
+                                _ -> True
+                              s3 = if changed then L.advanceIdentity s2 1 else s2
+                           in (s3, pruned)
+            CJump j args ->
+              case goList JoinPure seed args of (s1, args') -> (s1, CJump j args')
+            CCase scrut mb resRep alts ->
+              case recur JoinPure seed scrut of
+                (s1, scrut') ->
+                  case goAlts kind s1 alts of
+                    (s2, alts') ->
+                      case scrut' of
+                        -- Rule 1: Abortive jump absorbs enclosing case
+                        CJump j args -> (L.advanceIdentity s2 1, CJump j args)
                         _ ->
-                          if isBranchingCore y' && remainingCoreSize 24 n' < 0
-                            then
-                              let failName = XName s3 "join.fail"
-                                  s4 = L.advanceIdentity s3 1
-                               in case replaceFallthroughCore strictReps 4 n' failName y' of
-                                    Just y'' ->
-                                      ( s4,
-                                        CJoin
-                                          kind
-                                          failName
-                                          []
-                                          n'
-                                          (CApp (CApp (CApp (CPrim PIfThenElse) cond') y'') (CJump failName []))
-                                      )
-                                    Nothing -> (s3, CApp (CApp (CApp (CPrim PIfThenElse) cond') y') n')
-                            else (s3, CApp (CApp (CApp (CPrim PIfThenElse) cond') y') n')
-        CApp (CPrim PRunST) act ->
-          case recur JoinST seed act of
-            (s1, act') -> (s1, CApp (CPrim PRunST) act')
-        CApp (CApp (CPrim PSTBind) act) (CLam x xRep next) ->
-          let stKind = if eqJoinKind kind JoinST then JoinST else JoinPure
-           in case recur stKind seed act of
-                (s1, act') ->
-                  case recur stKind s1 next of
-                    (s2, next') ->
-                      (s2, CApp (CApp (CPrim PSTBind) act') (CLam x xRep next'))
-        CApp (CApp (CPrim PIOBind) act) (CLam x xRep next) ->
-          let wasDirect = eqJoinKind kind JoinIO && isDirectIOAction act
-           in case recur JoinPure seed act of
-                (s1, act0) ->
-                  case (if wasDirect && L.not (isDirectIOAction act0) then (seed, act) else (s1, act0)) of
-                    (s1', act') ->
-                      case recur JoinIO s1' next of
-                        (s2, next') ->
-                          (s2, CApp (CApp (CPrim PIOBind) act') (CLam x xRep next'))
-        CApp _ _ ->
-          case applications expr of
-            (fn, args) ->
-              case recur JoinPure seed fn of
-                (s1, fn') ->
-                  case goList JoinPure s1 args of
-                    (s2, args') ->
-                      case fn' of
-                        -- Rule 1: Abortive jump absorbs enclosing application
-                        CJump j jargs -> (L.advanceIdentity s2 1, CJump j jargs)
-                        _ ->
-                          let rebuilt = mkApp fn' args'
-                           in case rebuilt of
-                                CApp (CPrim PRunST) act' ->
-                                  if hasJoin act'
-                                    then (L.advanceIdentity s2 1, CApp (CPrim PRunST) (eraseJoinsCore act'))
-                                    else (s2, rebuilt)
-                                CApp (CApp (CPrim PSTBind) act') (CLam x xRep next') ->
-                                  if eqJoinKind kind JoinST && (hasJoin act' || hasJoin next')
-                                    then
-                                      ( L.advanceIdentity s2 1,
-                                        CApp
-                                          (CApp (CPrim PSTBind) (eraseJoinsCore act'))
-                                          (CLam x xRep (eraseJoinsCore next'))
-                                      )
-                                    else (s2, rebuilt)
-                                CApp (CApp (CPrim PIOBind) act') (CLam x xRep next') ->
-                                  if hasJoin next'
-                                    then
-                                      ( L.advanceIdentity s2 1,
-                                        CApp
-                                          (CApp (CPrim PIOBind) act')
-                                          (CLam x xRep (eraseJoinsCore next'))
-                                      )
-                                    else (s2, rebuilt)
-                                CApp (CApp (CApp (CPrim PIfThenElse) cond') yes') no' ->
-                                  if L.not (eqJoinKind kind JoinPure) && (hasJoin yes' || hasJoin no')
-                                    then
-                                      ( L.advanceIdentity s2 1,
-                                        CApp
-                                          ( CApp
-                                              (CApp (CPrim PIfThenElse) cond')
-                                              (eraseJoinsCore yes')
+                          case selectKnownCore scrut' mb alts' of
+                            Just reduced -> recur kind (L.advanceIdentity s2 1) reduced
+                            Nothing ->
+                              if canCaseOfCase scrut' alts'
+                                then
+                                  let kName = XName s2 "join.case"
+                                      rName = XName (L.advanceIdentity s2 1) "join.scrut"
+                                      s3 = L.advanceIdentity s2 2
+                                   in case prepareArmTargets s3 mb alts' of
+                                        (s4, targets) ->
+                                          case pushJoinIntoScrutinee s4 kName mb targets scrut' of
+                                            (s5, pushed) ->
+                                              let kUses = countJumps (X.nameId kName) pushed
+                                               in case ( if kUses == 0
+                                                           then (s5, pushed)
+                                                           else case fallbackAltsFromTargets s5 targets of
+                                                             (s6, fbAlts) ->
+                                                               let rhsJoin = CCase (CVar rName) mb resRep fbAlts
+                                                                in if kUses == 1 && eqJoinKind kind JoinPure
+                                                                     then (s6, inlineSingleJoin (X.nameId kName) [rName] rhsJoin pushed)
+                                                                     else (s6, CJoin kind kName [(RepPtr, rName)] rhsJoin pushed)
+                                                       ) of
+                                                    (s7, withFallback) ->
+                                                      let wrapArm t acc =
+                                                            case t of
+                                                              ArmJoin jName _ armParams armBody ->
+                                                                let aUses = countJumps (X.nameId jName) acc
+                                                                 in if aUses == 0
+                                                                      then acc
+                                                                      else CJoin kind jName (L.map (\p -> (RepPtr, p)) armParams) armBody acc
+                                                              _ -> acc
+                                                       in (s7, L.foldr wrapArm withFallback targets)
+                                else (s2, CCase scrut' mb resRep alts')
+            CApp (CApp (CApp (CPrim PIfThenElse) cond) y) n ->
+              case recur JoinPure seed cond of
+                (s1, cond') ->
+                  case recur kind s1 y of
+                    (s2, y') ->
+                      case recur kind s2 n of
+                        (s3, n') ->
+                          case cond' of
+                            CJump j jargs -> (L.advanceIdentity s3 1, CJump j jargs)
+                            CBool True -> (L.advanceIdentity s3 1, y')
+                            CBool False -> (L.advanceIdentity s3 1, n')
+                            _ ->
+                              if isBranchingCore y' && remainingCoreSize 24 n' < 0
+                                then
+                                  let failName = XName s3 "join.fail"
+                                      s4 = L.advanceIdentity s3 1
+                                   in case replaceFallthroughCore strictReps 4 n' failName y' of
+                                        Just y'' ->
+                                          ( s4,
+                                            CJoin
+                                              kind
+                                              failName
+                                              []
+                                              n'
+                                              (CApp (CApp (CApp (CPrim PIfThenElse) cond') y'') (CJump failName []))
                                           )
-                                          (eraseJoinsCore no')
-                                      )
-                                    else (s2, rebuilt)
-                                _ -> (s2, rebuilt)
-        _ -> (seed, expr)
+                                        Nothing -> (s3, CApp (CApp (CApp (CPrim PIfThenElse) cond') y') n')
+                                else (s3, CApp (CApp (CApp (CPrim PIfThenElse) cond') y') n')
+            CApp (CPrim PRunST) act ->
+              case recur JoinST seed act of
+                (s1, act') -> (s1, CApp (CPrim PRunST) act')
+            CApp (CApp (CPrim PSTBind) act) (CLam x xRep next) ->
+              let stKind = if eqJoinKind kind JoinST then JoinST else JoinPure
+               in case recur stKind seed act of
+                    (s1, act') ->
+                      case recur stKind s1 next of
+                        (s2, next') ->
+                          (s2, CApp (CApp (CPrim PSTBind) act') (CLam x xRep next'))
+            CApp (CApp (CPrim PIOBind) act) (CLam x xRep next) ->
+              let wasDirect = eqJoinKind kind JoinIO && isDirectIOAction act
+               in case recur JoinPure seed act of
+                    (s1, act0) ->
+                      case (if wasDirect && L.not (isDirectIOAction act0) then (seed, act) else (s1, act0)) of
+                        (s1', act') ->
+                          case recur JoinIO s1' next of
+                            (s2, next') ->
+                              (s2, CApp (CApp (CPrim PIOBind) act') (CLam x xRep next'))
+            CApp _ _ ->
+              case applications expr of
+                (fn, args) ->
+                  case recur JoinPure seed fn of
+                    (s1, fn') ->
+                      case goList JoinPure s1 args of
+                        (s2, args') ->
+                          case fn' of
+                            -- Rule 1: Abortive jump absorbs enclosing application
+                            CJump j jargs -> (L.advanceIdentity s2 1, CJump j jargs)
+                            _ ->
+                              let rebuilt = mkApp fn' args'
+                               in case rebuilt of
+                                    CApp (CPrim PRunST) act' ->
+                                      if hasJoin act'
+                                        then (L.advanceIdentity s2 1, CApp (CPrim PRunST) (eraseJoinsCore act'))
+                                        else (s2, rebuilt)
+                                    CApp (CApp (CPrim PSTBind) act') (CLam x xRep next') ->
+                                      if eqJoinKind kind JoinST && (hasJoin act' || hasJoin next')
+                                        then
+                                          ( L.advanceIdentity s2 1,
+                                            CApp
+                                              (CApp (CPrim PSTBind) (eraseJoinsCore act'))
+                                              (CLam x xRep (eraseJoinsCore next'))
+                                          )
+                                        else (s2, rebuilt)
+                                    CApp (CApp (CPrim PIOBind) act') (CLam x xRep next') ->
+                                      if hasJoin next'
+                                        then
+                                          ( L.advanceIdentity s2 1,
+                                            CApp
+                                              (CApp (CPrim PIOBind) act')
+                                              (CLam x xRep (eraseJoinsCore next'))
+                                          )
+                                        else (s2, rebuilt)
+                                    CApp (CApp (CApp (CPrim PIfThenElse) cond') yes') no' ->
+                                      if L.not (eqJoinKind kind JoinPure) && (hasJoin yes' || hasJoin no')
+                                        then
+                                          ( L.advanceIdentity s2 1,
+                                            CApp
+                                              ( CApp
+                                                  (CApp (CPrim PIfThenElse) cond')
+                                                  (eraseJoinsCore yes')
+                                              )
+                                              (eraseJoinsCore no')
+                                          )
+                                        else (s2, rebuilt)
+                                    _ -> (s2, rebuilt)
+            _ -> (seed, expr)
+        )
 
 -- Ordered head-strict parameter indices for a join point RHS (mirrors Analysis.entryOrder soundness).
 -- Only indices guaranteed to be forced on entry before any potential panic/barrier are returned.

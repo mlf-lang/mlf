@@ -8,7 +8,7 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module MLF.NativeBuild (run, protect, destinationPath, freshDirectory, allocateDirectory) where
+module MLF.NativeBuild (run, protect, destinationPath, freshDirectory, allocateDirectory, withExclusiveDirectory) where
 
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.CompilerCore as Core
@@ -157,19 +157,22 @@ freshDirectory path = do
   require created ("build directory must be fresh: " ++ path)
 
 allocateDirectory :: String -> Int -> IO String
-allocateDirectory prefix serial = do
-  require (serial < 10000) "too many retained build directories; choose --build-dir"
-  let path = prefix ++ showInt serial
-  present <- exists path
-  if present
-    then allocateDirectory prefix (serial + 1)
-    else do
-      code <- O.exec "" ["/bin/mkdir", "-m", "700", path] "" "" "" 1800
-      if code == 0
-        then ioReturn path
-        else do
-          raced <- exists path
-          if raced then allocateDirectory prefix (serial + 1) else fatal ("cannot create build directory: " ++ path)
+allocateDirectory prefix _ = do
+  let parent = O.parent prefix
+  ensureDirectory parent
+  canonicalParent <- canonicalPath parent
+  let canonicalPrefix = O.join canonicalParent (O.base prefix)
+      lockPath = O.join canonicalParent ".emlf-build.lock"
+  RuntimeLibs.allocateExclusiveDir lockPath canonicalPrefix
+
+withExclusiveDirectory :: forall a. String -> (String -> IO a) -> IO a
+withExclusiveDirectory prefix action = do
+  let parent = O.parent prefix
+  ensureDirectory parent
+  canonicalParent <- canonicalPath parent
+  let canonicalPrefix = O.join canonicalParent (O.base prefix)
+      lockPath = O.join canonicalParent ".emlf-build.lock"
+  RuntimeLibs.withExclusiveDir lockPath canonicalPrefix action
 
 save build receipt = writeFile (build ++ "/receipt.json") (J.render receipt ++ "\n")
 
@@ -781,10 +784,16 @@ runInstalled direct selected roots sourceText outputText requestedBuild compile 
           "build directory would modify an installed standard-library source directory"
         validateSources sourceInputs
         ensureDirectory (O.parent output)
+        canonicalOutParent <- canonicalPath (O.parent output)
+        let outLockPath = O.join canonicalOutParent ".emlf-build.lock"
+        protect output [outLockPath]
         build <-
           if eqString requestedBuild ""
             then allocateDirectory selectedBuild 0
             else do
+              let cleanBuild = stripTrailingSlashes canonicalBuild
+                  buildLockPath = O.join (O.parent cleanBuild) ".emlf-build.lock"
+              protect output [cleanBuild, buildLockPath]
               freshDirectory selectedBuild
               ioReturn selectedBuild
         protect

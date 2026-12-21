@@ -94,8 +94,8 @@ class CheckpointTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output([*GIT, *args], cwd=self.repo, env=self.env, text=True).strip()
 
-    def checkpoint(self, action, stage, build=None, *, error=False, **env):
-        child = subprocess.run([sys.executable, '-B', SCRIPT, action, stage, build or self.build, self.transfer],
+    def checkpoint(self, action, stage, build=None, *, error=False, extra_args=(), **env):
+        child = subprocess.run([sys.executable, '-B', SCRIPT, action, stage, *extra_args, build or self.build, self.transfer],
                                cwd=self.repo, env={**self.env, **env}, text=True, capture_output=True, timeout=30)
         if error:
             self.assertNotEqual(child.returncode, 0, child.stdout)
@@ -103,7 +103,7 @@ class CheckpointTests(unittest.TestCase):
             self.assertEqual(child.returncode, 0, child.stderr)
         return child
 
-    def bridge(self):
+    def bridge(self, backend='llvm'):
         seed, manager = self.build / 'current-seed', self.build / 'manager-bootstrap'
         # The producer and consumer enforce the native bridge separately. These bytes
         # exercise only the transport boundary; none are compiler qualification evidence.
@@ -111,27 +111,30 @@ class CheckpointTests(unittest.TestCase):
                                  (manager, ('mlfpkg', 'mlf-build-runner'))]:
             for name in names:
                 write(directory / 'bin' / name, 'fixture tool ' + name + '\n', True)
-            save(directory / 'bootstrap.json', {'complete': True, 'source': self.head})
-            save(directory / 'build-report.json', {'complete': True})
+            save(directory / 'bootstrap.json', {'complete': True, 'source': self.head, 'backend': backend})
+            save(directory / 'build-report.json', {'complete': True, 'toolchain': {'backend': backend}})
         save(seed / 'stage0/receipt.json', {'complete': True, 'producer_host': 'GHC'})
-        save(self.build / 'timing/context.json', {'commit': self.head, 'memory_budget_bytes': BUDGET})
+        save(self.build / 'timing/context.json', {'commit': self.head, 'backend': backend, 'memory_budget_bytes': BUDGET})
         write(self.build / 'timing/host.txt', 'test producer\n')
         measure(self.build, 'manager-bootstrap', [self.repo / 'tools/release/bootstrap-manager.sh', manager],
                 self.repo, '01', '09')
         events(self.build / 'bridge.events.jsonl', case_events(CASES[:2]))
 
-    def add_native_library(self, name, dep_id=None):
+    def add_native_library(self, name, dep_id=None, *, backend='llvm'):
         build = self.build
         dep = dep_id or f'pkg/{name}@0.3.0:library'
         lib_id = hashlib.sha256(('symbol:' + dep).encode()).hexdigest()
         lib_key = hashlib.sha256(('cache:' + dep).encode()).hexdigest()
         lib_dir = build / 'cache' / lib_key
         lib_dir.mkdir(parents=True, exist_ok=True)
-        ir = ('; Generated from checked xMLF using the boxed crate object ABI.\n'
-              'source_filename = "emlf-native-crate"\n'
-              f'define ptr @mlf_crate_{lib_id}_get(i64 %index) {{\nentry:\n  ret ptr null\n}}\n')
-        write(lib_dir / 'library.ll', ir)
-        write(lib_dir / 'unit.o', 'fixture native object ' + name)
+        if backend == 'llvm':
+            ir = ('; Generated from checked xMLF using the boxed crate object ABI.\n'
+                  'source_filename = "emlf-native-crate"\n'
+                  f'define ptr @mlf_crate_{lib_id}_get(i64 %index) {{\nentry:\n  ret ptr null\n}}\n')
+            write(lib_dir / 'library.ll', ir)
+            write(lib_dir / 'unit.o', 'fixture native object ' + name)
+        else:
+            (lib_dir / 'unit.o').write_bytes(mach_o_arm64_object(b'lib-' + name.encode()))
         save(lib_dir / 'contract.json', {
             'format': 'MLF-NATIVE-CRATE-1', 'export_abi': 'boxed-crate-v1',
             'runtime_abi': 'mlf_require_runtime_v7_abi', 'crate_id': dep,
@@ -152,15 +155,17 @@ class CheckpointTests(unittest.TestCase):
                     'sha256': obj_sha, 'contract_sha256': contract_sha},
         }
 
-    def root(self, with_libraries=True):
+    def root(self, with_libraries=True, *, backend='llvm'):
         build = self.build
+        is_ncg = backend == 'mlf-ncg'
         write(build / 'bin/mlf-build-runner', 'fixture helper', executable=True)
         dependency = write(build / 'cache/.queries/builtin-prelude/hash/unit.mlfci', 'fixture prelude')
+        query_dep = write(build / 'cache/.queries/builtin-prelude/hash/unit.queries', '{}')
         libs = {}
         builds = []
         if with_libraries:
-            libs['shared'] = self.add_native_library('mlf-foundation')
-            libs['emlf_only'] = self.add_native_library('mlf-llvm')
+            libs['shared'] = self.add_native_library('mlf-foundation', backend=backend)
+            libs['emlf_only'] = self.add_native_library('mlf-llvm', backend=backend)
             for lib in libs.values():
                 builds.append({'kind': 'native crate library', 'key': lib['key']})
         publications = []
@@ -172,17 +177,23 @@ class CheckpointTests(unittest.TestCase):
             shutil.copy2(program, target / 'program')
             for member in ('unit.mlfci', 'unit.mlfco'):
                 write(target / member, tool + ' ' + member)
-            write(target / 'program.ll',
-                  '; Generated from checked xMLF using the boxed crate object ABI.\n'
-                  'source_filename = "emlf-native-crate"\n'
-                  f'; fixture {tool}\n')
+            if is_ncg:
+                (target / 'program.o').write_bytes(mach_o_arm64_object(b'prog-' + tool.encode()))
+            else:
+                write(target / 'program.ll',
+                      '; Generated from checked xMLF using the boxed crate object ABI.\n'
+                      'source_filename = "emlf-native-crate"\n'
+                      f'; fixture {tool}\n')
             tool_objects = []
             if with_libraries:
                 tool_objects.append(libs['shared']['row'])
                 if tool == 'emlf':
                     tool_objects.append(libs['emlf_only']['row'])
             save(target / 'native-dependencies.json', {'dependency_modes': [], 'objects': tool_objects})
-            save(target / 'dependency-files.json', {str(dependency): identify(dependency)['sha256']})
+            save(target / 'dependency-files.json', {
+                str(dependency): identify(dependency)['sha256'],
+                str(query_dep): identify(query_dep)['sha256'],
+            })
             files = {p.name: identify(p)['sha256'] for p in target.iterdir()}
             save(target / 'artifact.json', {'key': key, 'files': files})
             publications.append({'name': tool, 'key': key, 'artifact': str(target),
@@ -190,19 +201,128 @@ class CheckpointTests(unittest.TestCase):
             builds.append({'kind': 'executable mlf-compiler:' + tool, 'key': key})
         save(build / 'build-report.json', {
             'complete': True, 'implementation': 'MLF', 'cache_directory': str(build / 'cache'),
+            'toolchain': {'backend': backend},
             'pending-publications': publications, 'builds': builds})
+        if is_ncg:
+            cache = build / 'cache'
+            compiler_path = str(build / 'bin/emlf')
+            clang_path = '/clang'
+            runtime_path = '/runtime.c'
+            runtime_obj = str(cache / 'runtime.o')
+            probe_src = cache / 'native-target.c'
+            probe_src.write_bytes(b'')
+            probe = {
+                'cwd': str(build),
+                'exit_code': 0,
+                'argv': [clang_path, '-O2', '-Wno-override-module', '-mno-outline',
+                         '-S', '-emit-llvm', '-x', 'c', str(probe_src), '-o', '-'],
+                'stdout': str(probe_src.with_suffix('.txt')),
+                'stderr': str(probe_src.with_suffix('.err')),
+            }
+            codegen_rows = []
+            commands = []
+            lib_items = list(libs.values())
+            for lib in lib_items:
+                lobj = lib['dir'] / 'unit.o'
+                lsha = identify(lobj)['sha256']
+                codegen_rows.append({
+                    'backend': 'mlf-ncg',
+                    'emitted_path': str(lobj),
+                    'kind': 'library-object',
+                    'object': {'path': str(lobj), 'sha256': lsha},
+                    'crate_id': lib['row']['dependency'],
+                    'key': lib['key'],
+                    'producer': {'path': compiler_path, 'sha256': 'e' * 64},
+                    'cached': False,
+                    'codegen': {
+                        'backend': 'mlf-ncg', 'codegen_id': 'mlf-ncg-darwin-arm64-v1',
+                        'target': 'darwin-arm64', 'cpu': 'arm64-generic', 'layout': 'mach-o-64-le-mh-object-v1',
+                    },
+                    'runtime_abi': 'abi', 'export_abi': 'export', 'data_layout': 'layout',
+                    'exports_sha256': lib['key'], 'imports_sha256': lib['key'], 'constructor_tags_sha256': lib['key'],
+                })
+                commands.append({
+                    'cwd': str(build),
+                    'exit_code': 0,
+                    'argv': [compiler_path, 'build', '--emit', 'library-object', '--object', str(lobj),
+                             '/lib.spec', '-o', '/lib'],
+                })
+            commands.append({
+                'cwd': str(build),
+                'exit_code': 0,
+                'argv': [clang_path, '-O2', '-std=c11', '-c', runtime_path, '-o', runtime_obj],
+            })
+            for tool in ('emlf', 'mlfpkg'):
+                key = hashlib.sha256(tool.encode()).hexdigest()
+                pobj = cache / key / 'program.o'
+                psha = identify(pobj)['sha256']
+                codegen_rows.append({
+                    'backend': 'mlf-ncg',
+                    'emitted_path': str(pobj),
+                    'kind': 'object',
+                    'object': {'path': str(pobj), 'sha256': psha},
+                    'crate_id': f'mlf-compiler/0.3.0/target-{tool}',
+                    'key': key,
+                    'producer': {'path': compiler_path, 'sha256': 'e' * 64},
+                    'cached': False,
+                    'codegen': {
+                        'backend': 'mlf-ncg', 'codegen_id': 'mlf-ncg-darwin-arm64-v1',
+                        'target': 'darwin-arm64', 'cpu': 'arm64-generic', 'layout': 'mach-o-64-le-mh-object-v1',
+                    },
+                    'runtime_abi': 'abi', 'export_abi': 'export', 'data_layout': 'layout',
+                    'exports_sha256': key, 'imports_sha256': key, 'constructor_tags_sha256': key,
+                    'queries': {
+                        'backend': 'mlf-ncg', 'cache_source': 'retained-root',
+                        'object_sha256': psha, 'input_reused': False,
+                        'optimized_reused': False, 'outer_cached': False,
+                    },
+                })
+                commands.append({
+                    'cwd': str(build),
+                    'exit_code': 0,
+                    'argv': [compiler_path, 'build', '--emit', 'object', '--object', str(pobj),
+                             '--object-context', key, f'/{tool}.spec', '-o', f'/{tool}'],
+                })
+                tool_libs = [str(libs['shared']['dir'] / 'unit.o')] if with_libraries else []
+                if with_libraries and tool == 'emlf':
+                    tool_libs.append(str(libs['emlf_only']['dir'] / 'unit.o'))
+                commands.append({
+                    'cwd': str(build),
+                    'exit_code': 0,
+                    'argv': [clang_path, '-O2', str(pobj), *tool_libs, runtime_obj, '-lgmp', '-o', str(cache / key / 'program')],
+                })
+            save(build / 'build-report.json', {
+                'complete': True, 'implementation': 'MLF', 'cache_directory': str(cache),
+                'toolchain': {
+                    'backend': backend,
+                    'compiler': {'path': compiler_path, 'sha256': 'e' * 64},
+                    'clang': {'path': clang_path},
+                    'runtime-path': runtime_path,
+                    'machine': 'arm64',
+                    'system': 'Darwin',
+                },
+                'scheduler': [{'jobs': [{'kind': 'library'} for _ in lib_items]}],
+                'probes': [probe],
+                'codegen': codegen_rows,
+                'commands': commands,
+                'pending-publications': publications,
+                'builds': builds,
+            })
         kinds = ('manager-bootstrap', 'package-manager', 'native-helper', 'mlf', 'clang')
         rows = [measure(build, k, [k], self.repo, '00', '04') for k in kinds]
-        save(build / 'timing/context.json', {'commit': self.head, 'gc_environment': {'GC_FREE_SPACE_DIVISOR': '1'},
+        save(build / 'timing/context.json', {'commit': self.head, 'backend': backend,
+                                             'gc_environment': {'GC_FREE_SPACE_DIVISOR': '1'},
                                              'memory_budget_bytes': BUDGET})
         save(build / 'timing/summary.json', {'commands': rows, 'memory_budget': {
             'limit_bytes': BUDGET, 'passed': True, 'peak_process_rss_bytes': 1024}})
         self.framework = build.parent / 'mac-bootstrap-root-framework.json'
         stream = events(build.parent / 'framework.fixture.events.jsonl', case_events(CASES))
+        producer = [*self.spec['command'], *(['--backend=mlf-ncg'] if is_ncg else []),
+                    '.mlf-build/bootstrap-stage1', '--from-manager']
         save(self.framework, {
             'suite': self.suite, 'status': 'pass', 'complete': True, 'schema': 'mlf-external-test-run-v1',
             'platform': {'system': 'Darwin', 'machine': 'arm64'}, 'missing_ids': [], 'exit_code': 0,
-            'producer': [*self.spec['command'], '.mlf-build/bootstrap-stage1', '--from-manager'],
+            'producer': producer,
             'results': case_events(CASES)[1::2], 'expected_ids': CASES, 'started_ids': CASES,
             'events': str(stream), 'events_sha256': identify(stream)['sha256'],
             'adapter_sha256': hashlib.sha256(json.dumps(self.spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()})
@@ -330,7 +450,7 @@ class CheckpointTests(unittest.TestCase):
         self.checkpoint('pack', 'manager')
         manifest = json.loads((self.transfer / 'manifest.json').read_text())
         archive = self.transfer / 'state.tar.gz'
-        expected = {'format': 1, 'stage': 'manager', 'repository': self.env['GITHUB_REPOSITORY'],
+        expected = {'format': 1, 'stage': 'manager', 'backend': 'llvm', 'repository': self.env['GITHUB_REPOSITORY'],
                     'run': '1234', 'attempt': '2', 'commit': self.head, 'tree': self.git('rev-parse', 'HEAD^{tree}'),
                     'build_path': str(self.build), 'archive_sha256': identify(archive)['sha256']}
         self.assertEqual({key: manifest[key] for key in expected}, expected)
@@ -403,6 +523,103 @@ class CheckpointTests(unittest.TestCase):
         prior.rmdir()
         (self.build / 'current-seed/stage0/receipt.json').unlink()
         self.checkpoint('pack', 'manager', error=True)
+
+    def test_ncg_manager_round_trip_and_cross_backend_rejection(self):
+        self.bridge(backend='mlf-ncg')
+        self.checkpoint('pack', 'manager', extra_args=('--backend', 'mlf-ncg'))
+        manifest = json.loads((self.transfer / 'manifest.json').read_text())
+        self.assertEqual(manifest['backend'], 'mlf-ncg')
+        self.checkpoint('restore', 'manager', self.destination, extra_args=('--backend', 'mlf-ncg'))
+        shutil.rmtree(self.destination)
+        self.checkpoint('restore', 'manager', self.destination, extra_args=('--backend', 'llvm'), error=True)
+        self.assertFalse(self.destination.exists())
+
+    def test_ncg_root_local_verify_export_and_tamper_rejection(self):
+        _, libs = self.root(backend='mlf-ncg')
+        # pack/restore root are rejected for mlf-ncg (no cross-job consumer).
+        self.checkpoint('pack', 'root', extra_args=('--backend', 'mlf-ncg'), error=True)
+        verify = subprocess.run(
+            [sys.executable, '-B', SCRIPT, 'verify', 'root', '--backend', 'mlf-ncg', str(self.build)],
+            cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(verify.returncode, 0, verify.stderr)
+
+        # Leaked library.ll fails local verify even if untracked.
+        leaked = libs['shared']['dir'] / 'library.ll'
+        write(leaked, '; leaked ir\n')
+        bad_verify = subprocess.run(
+            [sys.executable, '-B', SCRIPT, 'verify', 'root', '--backend', 'mlf-ncg', str(self.build)],
+            cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertNotEqual(bad_verify.returncode, 0)
+        self.assertIn('forbidden library.ll', bad_verify.stderr)
+        leaked.unlink()
+
+        # export-candidate + verify-candidate with independent outputs.
+        gh_out = self.base / 'gh_output.txt'
+        exp = subprocess.run(
+            [sys.executable, '-B', SCRIPT, 'export-candidate', 'root', '--backend', 'mlf-ncg',
+             '--framework-report', str(self.framework), '--github-output', str(gh_out),
+             str(self.build), str(self.transfer)],
+            cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(exp.returncode, 0, exp.stderr)
+        outputs = dict(line.split('=', 1) for line in gh_out.read_text().splitlines())
+        extract_dir = self.base / 'extracted'
+        base_args = [
+            sys.executable, '-B', SCRIPT, 'verify-candidate', 'root', '--backend', 'mlf-ncg',
+            '--expected-source', outputs['source'],
+            '--expected-attempt', outputs['attempt'],
+            '--expected-manifest-digest', outputs['manifest-digest'],
+            '--expected-archive-digest', outputs['archive-digest'],
+            '--expected-emlf-sha256', outputs['emlf-sha256'],
+            '--expected-mlfpkg-sha256', outputs['mlfpkg-sha256'],
+            str(self.transfer),
+        ]
+        ok = subprocess.run([*base_args, '--extract-to', str(extract_dir)],
+                            cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue((extract_dir / 'bin/emlf').is_file())
+        self.assertTrue((extract_dir / 'bin/mlfpkg').is_file())
+        self.assertTrue((extract_dir / 'bin/mlf-build-runner').is_file())
+
+        # Independent binding rejects wrong emlf digest, empty digest, wrong attempt, manifest, archive, and source.
+        for flag, replacement, expected_msg in (
+            ('--expected-emlf-sha256', '0' * 64, 'emlf digest mismatch'),
+            ('--expected-emlf-sha256', '', 'invalid or empty expected-emlf-sha256'),
+            ('--expected-attempt', '99', 'attempt mismatch'),
+            ('--expected-manifest-digest', '0' * 64, 'manifest digest mismatch'),
+            ('--expected-archive-digest', '0' * 64, 'archive digest mismatch'),
+            ('--expected-source', '0' * 40, 'checkout differs'),
+        ):
+            bad_args = list(base_args)
+            bad_args[bad_args.index(flag) + 1] = replacement
+            bad = subprocess.run(bad_args, cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=30)
+            self.assertNotEqual(bad.returncode, 0, f'accepted tampered {flag}={replacement!r}')
+            self.assertIn(expected_msg, bad.stderr, f'unexpected stderr for {flag}={replacement!r}: {bad.stderr}')
+
+        # Missing any of codegen/commands/probes in mlf-ncg build-report.json must fail verify (never skip pack_trace).
+        report_path = self.build / 'build-report.json'
+        good_report = report_path.read_text()
+        for missing_key in ('codegen', 'commands', 'probes'):
+            mutated = json.loads(good_report)
+            del mutated[missing_key]
+            report_path.write_text(json.dumps(mutated, indent=2) + '\n')
+            bad_trace = subprocess.run(
+                [sys.executable, '-B', SCRIPT, 'verify', 'root', '--backend', 'mlf-ncg', str(self.build)],
+                cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=30,
+            )
+            self.assertNotEqual(bad_trace.returncode, 0, f'accepted missing {missing_key}')
+            self.assertIn(f'missing mlf-ncg trace section in build-report.json: {missing_key}', bad_trace.stderr)
+        report_path.write_text(good_report)
+
+        # Wrong backend in manifest or build report rejected.
+        bad_backend = subprocess.run(
+            [sys.executable, '-B', SCRIPT, 'verify-candidate', 'root', '--backend', 'llvm',
+             *base_args[7:]],
+            cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertNotEqual(bad_backend.returncode, 0)
 
 
 class InstallCpuPreflightTests(unittest.TestCase):
@@ -953,7 +1170,8 @@ class BridgeVerifyTests(unittest.TestCase):
         native_receipt = {
             'format': 1, 'complete': True, 'source': self.commit, 'route': 'ghc-to-native', 'backend': backend,
             'commands': [{'argv': [sys.executable, '-B', str(repo / 'tools/shared/build.py'),
-                                   '--bootstrap-only', '--build-dir', str(seed / 'stage0')],
+                                   '--bootstrap-only', '--optimization', '2', '--ghc-jobs', '4',
+                                   '--build-dir', str(seed / 'stage0')],
                           'cwd': str(repo), 'exit_code': 0}],
             'inputs': [clang_id,
                        identify(repo / 'tools/shared/build_native_seed.py'),
@@ -1062,6 +1280,55 @@ class BridgeVerifyTests(unittest.TestCase):
         audit_file.write_text('# tampered\n')
         with self.assertRaisesRegex(ValueError, 'current seed input bytes differ'):
             self._run_verify(repo, build, True, 'llvm')
+
+    def test_verify_cold_ghc_stage0_argv_validation(self):
+        repo, build = self._build_fixture('llvm', name='stage0-argv')
+        native_path = build / 'current-seed/bootstrap.json'
+        good_native = json.loads(native_path.read_text())
+        build_py = str(repo / 'tools/shared/build.py')
+        stage0 = str(build / 'current-seed/stage0')
+
+        for jobs in ('1', '2', '4'):
+            ok_native = deepcopy(good_native)
+            ok_native['commands'][0]['argv'] = [
+                sys.executable, '-B', build_py, '--bootstrap-only',
+                '--optimization', '2', '--ghc-jobs', jobs,
+                '--build-dir', stage0,
+            ]
+            save(native_path, ok_native)
+            with self.subTest(ghc_jobs=jobs):
+                self._run_verify(repo, build, True, 'llvm')
+
+        invalid_argvs = [
+            ('legacy-5-arg', [sys.executable, '-B', build_py, '--bootstrap-only', '--build-dir', stage0]),
+            ('optimization-0', [sys.executable, '-B', build_py, '--bootstrap-only', '--optimization', '0',
+                                '--ghc-jobs', '4', '--build-dir', stage0]),
+            ('missing-optimization', [sys.executable, '-B', build_py, '--bootstrap-only',
+                                      '--ghc-jobs', '4', '--build-dir', stage0]),
+            ('missing-ghc-jobs', [sys.executable, '-B', build_py, '--bootstrap-only',
+                                  '--optimization', '2', '--build-dir', stage0]),
+            ('ghc-jobs-3', [sys.executable, '-B', build_py, '--bootstrap-only', '--optimization', '2',
+                            '--ghc-jobs', '3', '--build-dir', stage0]),
+            ('ghc-jobs-0', [sys.executable, '-B', build_py, '--bootstrap-only', '--optimization', '2',
+                            '--ghc-jobs', '0', '--build-dir', stage0]),
+            ('ghc-jobs-8', [sys.executable, '-B', build_py, '--bootstrap-only', '--optimization', '2',
+                            '--ghc-jobs', '8', '--build-dir', stage0]),
+            ('ghc-jobs-int', [sys.executable, '-B', build_py, '--bootstrap-only', '--optimization', '2',
+                              '--ghc-jobs', 4, '--build-dir', stage0]),
+            ('extra-flag', [sys.executable, '-B', build_py, '--bootstrap-only', '--optimization', '2',
+                            '--ghc-jobs', '4', '--build-dir', stage0, '--extra']),
+            ('empty-argv0', ['', '-B', build_py, '--bootstrap-only', '--optimization', '2',
+                             '--ghc-jobs', '4', '--build-dir', stage0]),
+            ('non-list-argv', 'not-a-list'),
+        ]
+        for label, bad_argv in invalid_argvs:
+            bad_native = deepcopy(good_native)
+            bad_native['commands'][0]['argv'] = bad_argv
+            save(native_path, bad_native)
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, 'missing cold GHC invocation'):
+                self._run_verify(repo, build, True, 'llvm')
+
+        save(native_path, good_native)
 
     def test_verify_rejects_backend_mismatches(self):
         repo, build = self._build_fixture('llvm', name='mismatch-llvm')

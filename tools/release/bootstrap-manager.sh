@@ -39,10 +39,13 @@ build=$1
 test ! -e "$build" || { printf 'Use a fresh manager bootstrap directory: %s\n' "$build" >&2; exit 2; }
 backend_args=()
 if [ "$backend" = mlf-ncg ]; then
-  test "$(uname -s):$(uname -m)" = Darwin:arm64 || {
-    echo 'mlf-ncg bootstrap requires Darwin arm64.' >&2
-    exit 2
-  }
+  case "$(uname -s):$(uname -m)" in
+    Darwin:arm64|Linux:x86_64|Linux:aarch64) ;;
+    *)
+      echo 'mlf-ncg bootstrap requires Darwin arm64, Linux x86_64, or Linux aarch64.' >&2
+      exit 2
+      ;;
+  esac
   backend_args=(--backend=mlf-ncg)
 fi
 if [ -z "${MLF_COMPILER:-}" ] && [ -z "${MLF_PACKAGE_MANAGER:-}" ]; then
@@ -72,7 +75,7 @@ trap cleanup EXIT
 if [ "$backend" = mlf-ncg ]; then
   jq -e '.complete == true and .implementation == "MLF" and .toolchain.backend == "mlf-ncg"' "$build/build-report.json" >/dev/null
   trace_file=$(mktemp "${TMPDIR:-/tmp}/mlf-object-trace.XXXXXXXX")
-  python3 -B - "$root" "$build" "$compiler" "$clang" "$trace_file" <<'PY'
+  python3 -B - "$root" "$build" "$compiler" "$clang" "$trace_file" "$(uname -s)" "$(uname -m)" <<'PY'
 import importlib.util
 import json
 from pathlib import Path
@@ -84,11 +87,16 @@ build = Path(sys.argv[2])
 expected_compiler = shutil.which(sys.argv[3]) or sys.argv[3]
 expected_clang = shutil.which(sys.argv[4]) or sys.argv[4]
 out_path = Path(sys.argv[5])
+sys_name = sys.argv[6]
+mach_name = sys.argv[7]
 
 spec = importlib.util.spec_from_file_location("arm64_audit", root / "tools/shared/arm64_audit.py")
 arm64_audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(arm64_audit)
 
+expected_target = arm64_audit.host_target(sys_name, mach_name)
+if expected_target is None:
+    raise ValueError(f"unsupported mlf-ncg host: {sys_name}:{mach_name}")
 report = json.loads((build / "build-report.json").read_text())
 tc = report["toolchain"]
 compiler_path = tc["compiler"]["path"]
@@ -105,6 +113,7 @@ trace = arm64_audit.pack_trace(
     str(root / "runtime/mlf_runtime.c"),
     libraries=libraries,
     programs=1,
+    target=expected_target,
 )
 out_path.write_text(json.dumps(trace) + "\n")
 PY
@@ -117,7 +126,7 @@ if [ "$manager_identity" != "$identity" ]; then
   exit 2
 fi
 tools/release/ensure-build-runner.sh "$build/bin" "$clang"
-sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{print $1}'; }
 if [ -n "$trace_file" ]; then
   jq -n --arg backend "$backend" --arg compiler "$compiler" --arg compiler_hash "$(sha256 "$compiler")" \
     --arg manager_hash "$(sha256 "$manager")" --arg output_hash "$(sha256 "$build/bin/mlfpkg")" \

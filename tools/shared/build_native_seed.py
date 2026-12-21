@@ -17,6 +17,27 @@ import arm64_audit
 GHC = 'MLF/shared-haskell-v1 GHC'
 NATIVE = 'MLF/shared-haskell-v1 native-MLF'
 TOOLS = ('emlf', 'mlfpkg')
+VALID_GHC_JOBS = (1, 2, 4)
+
+
+def available_cpu_count():
+    if hasattr(os, 'sched_getaffinity'):
+        try:
+            return max(1, len(os.sched_getaffinity(0)))
+        except OSError:
+            pass
+    return max(1, os.cpu_count() or 1)
+
+
+def default_ghc_jobs(cpus=None):
+    count = available_cpu_count() if cpus is None else cpus
+    if type(count) is not int or count < 1:
+        raise ValueError(f'CPU count must be a positive integer: {count!r}')
+    if count >= 4:
+        return 4
+    if count >= 2:
+        return 2
+    return 1
 
 
 def authenticate_hosted(receipt, binaries):
@@ -94,7 +115,8 @@ def build(output, product, ghc_build, ncg=None, backend=None):
             raise ValueError(f'unexpected output from {entry["argv"]}: {result.stdout!r}')
 
     if not ghc_build:
-        run([sys.executable, '-B', ROOT / 'tools/shared/build.py', '--bootstrap-only', '--build-dir', hosted])
+        run([sys.executable, '-B', ROOT / 'tools/shared/build.py', '--bootstrap-only',
+             '--optimization', '2', '--ghc-jobs', str(default_ghc_jobs()), '--build-dir', hosted])
     producer = authenticate_hosted(hosted / 'receipt.json', host_bin)
     receipt['stage0'] = {'identity': GHC, 'receipt': identified(hosted / 'receipt.json'),
                          'tools': {name: producer['outputs'][name] for name in TOOLS}}
