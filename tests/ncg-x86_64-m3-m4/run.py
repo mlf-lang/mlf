@@ -240,9 +240,11 @@ def verify_build_provenance(
             require(row["cached"] is True,
                     f"{label}: warm rerun had non-cached build row: {row}")
 
+    commands = report.get("commands")
+    require(isinstance(commands, list), f"{label}: build-report missing commands list")
     if expect_all_cached:
-        require(not report.get("commands"),
-                f"{label}: warm rerun executed commands: {len(report.get('commands', []))}")
+        require(commands == [],
+                f"{label}: warm rerun executed commands: {len(commands)}")
 
     # 1. Verify all 9 library crates from immutable cache stamps ("native crate library").
     lib_rows = [r for r in builds if r["kind"] == "native crate library"]
@@ -444,6 +446,7 @@ def verify_build_provenance(
 
     return {
         "artifacts": artifacts,
+        "command_count": len(commands),
         "link_key": link_row["key"],
         "link_cached": link_row["cached"],
         "binary_sha256": out_bin_sha,
@@ -546,6 +549,7 @@ def build_emlf(
         "compiler_sha256": expected_compiler_sha,
         "overrides": override_map,
         "metrics": metrics,
+        "command_count": prov["command_count"],
         "link_key": prov["link_key"],
         "link_cached": prov["link_cached"],
         "binary_path": str(out_bin),
@@ -569,14 +573,96 @@ def save_report(work, report):
     (work / "summary.md").write_text(render_summary(report))
 
 
+def select_m3_cases(crate_ids, mode):
+    require(mode in ("pr", "full"), f"unsupported M3/M4 mode: {mode!r}")
+    require(len(crate_ids) == EXPECTED_CRATE_COUNT,
+            f"expected {EXPECTED_CRATE_COUNT} crates, got {len(crate_ids)}: {crate_ids}")
+    require(ROOT_CRATE_ID in crate_ids, f"missing root crate {ROOT_CRATE_ID} in {crate_ids}")
+
+    if mode == "full":
+        cases = []
+        for direction, default_be, override_be in (
+            ("llvm-with-1-ncg", "llvm", "mlf-ncg"),
+            ("ncg-with-1-llvm", "mlf-ncg", "llvm"),
+        ):
+            for idx, cid in enumerate(crate_ids):
+                cases.append({
+                    "label": f"m3-{direction}-{idx:02d}",
+                    "direction": direction,
+                    "default_backend": default_be,
+                    "overrides": [(cid, override_be)],
+                    "warm": idx in (0, 2),
+                })
+    else:
+        def unique_by_prefix(prefix):
+            matches = [cid for cid in crate_ids if cid.startswith(prefix)]
+            require(len(matches) == 1, f"expected 1 crate matching {prefix!r}, got {matches}")
+            return matches[0]
+
+        bottom_crate = unique_by_prefix("mlf-foundation/")
+        mid_crate = unique_by_prefix("mlf-llvm/")
+        top_crate = ROOT_CRATE_ID
+        lib_crates = [cid for cid in crate_ids if cid != ROOT_CRATE_ID]
+        checkerboard = [(cid, "llvm") for i, cid in enumerate(lib_crates) if i % 2 == 1]
+        if bottom_crate not in dict(checkerboard):
+            checkerboard = [(cid, "llvm") for i, cid in enumerate(lib_crates) if i % 2 == 0]
+        cases = [
+            {
+                "label": "m3-pr-00-bottom-ncg-in-llvm",
+                "direction": "llvm-with-1-ncg",
+                "default_backend": "llvm",
+                "overrides": [(bottom_crate, "mlf-ncg")],
+                "warm": True,
+            },
+            {
+                "label": "m3-pr-01-mid-llvm-in-ncg",
+                "direction": "ncg-with-1-llvm",
+                "default_backend": "mlf-ncg",
+                "overrides": [(mid_crate, "llvm")],
+                "warm": True,
+            },
+            {
+                "label": "m3-pr-02-top-llvm-in-ncg",
+                "direction": "ncg-with-1-llvm",
+                "default_backend": "mlf-ncg",
+                "overrides": [(top_crate, "llvm")],
+                "warm": False,
+            },
+            {
+                "label": "m3-pr-03-checkerboard",
+                "direction": "alternating-checkerboard",
+                "default_backend": "mlf-ncg",
+                "overrides": checkerboard,
+                "warm": False,
+            },
+        ]
+
+    seen_vectors = set()
+    covered_ncg = set()
+    covered_llvm = set()
+    for case in cases:
+        override_map = dict(case["overrides"])
+        vector = tuple((cid, override_map.get(cid, case["default_backend"])) for cid in crate_ids)
+        backends_used = {be for _, be in vector}
+        require(backends_used == {"llvm", "mlf-ncg"},
+                f"{case['label']}: mixed case must exercise both backends, got {backends_used}")
+        require(vector not in seen_vectors, f"{case['label']}: duplicate backend assignment vector")
+        seen_vectors.add(vector)
+        for cid, be in vector:
+            (covered_ncg if be == "mlf-ncg" else covered_llvm).add(cid)
+    require(covered_ncg == set(crate_ids) and covered_llvm == set(crate_ids),
+            f"mode {mode!r} did not cover both backends for all crates")
+    return cases
+
+
 def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None):
-    print("=== M4: Cold self-host fixed point (S1 == S2) ===", flush=True)
+    print(f"=== M4 ({args.mode}): Cold self-host fixed point (S1 == S2) ===", flush=True)
     m4_dir = work / "m4"
     stages_dir = work / "stages"
     log_dir = work / "logs"
     stages = {}
     parts_ref = None
-    report["m4"] = {"fixed_point": {}, "stages": stages}
+    report["m4"] = {"mode": args.mode, "fixed_point": {}, "stages": stages}
 
     def run_stage(key, compiler, backend, schedule, keep_bin=False, cache_override=None):
         nonlocal parts_ref
@@ -658,30 +744,37 @@ def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None):
     )
     print(f"  FIXED-POINT VERIFIED (native_fused): S1 == S2 == split == {stages['ncg_fused_s2']['binary_sha256']} (10/10 crates identical)", flush=True)
 
-    # 3. LLVM controls on the exact same machine (each with a fresh empty cache):
-    #    split L1 + fused L1 -> L2 self-host fixed point
-    run_stage("llvm_split_s1", args.emlf, "llvm", "split")
-    l1_fused_bin = run_stage("llvm_fused_s1", args.emlf, "llvm", "fused", keep_bin=True)
-    run_stage("llvm_fused_s2", l1_fused_bin, "llvm", "fused")
-    l1_fused_bin.unlink(missing_ok=True)
+    # 3. LLVM controls on the exact same machine in full mode (each with a fresh empty cache):
+    #    split L1 + fused L1 -> L2 self-host fixed point.
+    #    PR mode skips redundant pure-LLVM M4 stages (covered by llvm-control + nightly full).
+    llvm_fixed_point = None
+    llvm_binary_sha = None
+    if args.mode == "full":
+        run_stage("llvm_split_s1", args.emlf, "llvm", "split")
+        l1_fused_bin = run_stage("llvm_fused_s1", args.emlf, "llvm", "fused", keep_bin=True)
+        run_stage("llvm_fused_s2", l1_fused_bin, "llvm", "fused")
+        l1_fused_bin.unlink(missing_ok=True)
 
-    require(stages["llvm_fused_s2"]["compiler_sha256"] == stages["llvm_fused_s1"]["binary_sha256"],
-            "M4 llvm_fused L2 compiler_sha256 != L1 binary_sha256")
-    require(
-        stages["llvm_fused_s1"]["crate_objects_sha256"] == stages["llvm_fused_s2"]["crate_objects_sha256"]
-        and stages["llvm_fused_s1"]["binary_sha256"] == stages["llvm_fused_s2"]["binary_sha256"],
-        "LLVM fused self-host L1 != L2",
-    )
-    print(f"  FIXED-POINT VERIFIED (llvm_fused): L1 == L2 == {stages['llvm_fused_s2']['binary_sha256']} (10/10 crates identical)", flush=True)
+        require(stages["llvm_fused_s2"]["compiler_sha256"] == stages["llvm_fused_s1"]["binary_sha256"],
+                "M4 llvm_fused L2 compiler_sha256 != L1 binary_sha256")
+        require(
+            stages["llvm_fused_s1"]["crate_objects_sha256"] == stages["llvm_fused_s2"]["crate_objects_sha256"]
+            and stages["llvm_fused_s1"]["binary_sha256"] == stages["llvm_fused_s2"]["binary_sha256"],
+            "LLVM fused self-host L1 != L2",
+        )
+        llvm_fixed_point = True
+        llvm_binary_sha = stages["llvm_fused_s2"]["binary_sha256"]
+        print(f"  FIXED-POINT VERIFIED (llvm_fused): L1 == L2 == {llvm_binary_sha} (10/10 crates identical)", flush=True)
 
     report["m4"] = {
+        "mode": args.mode,
         "fixed_point": {
             "ncg_split_s1_eq_s2": True,
             "ncg_fused_s1_eq_s2": True,
             "ncg_split_eq_fused": True,
             "ncg_binary_sha256": stages["ncg_fused_s2"]["binary_sha256"],
-            "llvm_fused_l1_eq_l2": True,
-            "llvm_binary_sha256": stages["llvm_fused_s2"]["binary_sha256"],
+            "llvm_fused_l1_eq_l2": llvm_fixed_point,
+            "llvm_binary_sha256": llvm_binary_sha,
         },
         "reference_parts_object_sha256": parts_ref,
         "crate_ids": sorted(stages["ncg_split_s1"]["crate_objects_sha256"].keys()),
@@ -692,7 +785,7 @@ def run_m4(work, args, host_fmt, target_triple, report, m3_cache=None):
 
 
 def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None):
-    print("=== M3: 10-crate bidirectional mixed linking ===", flush=True)
+    print(f"=== M3 ({args.mode}): 10-crate bidirectional mixed linking ===", flush=True)
     m3_dir = work / "m3"
     stages_dir = work / "stages"
     log_dir = work / "logs"
@@ -712,11 +805,12 @@ def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None):
         require(parts_llvm == parts_ref, f"m3-base-llvm Parts.o mismatch: {parts_llvm} != {parts_ref}")
         pure_ncg_arts = seed_m4["stages"]["ncg_split_s1"]["artifacts"]
         pure_ncg_bin = seed_m4["stages"]["ncg_split_s1"]["binary_sha256"]
-        require(
-            {c: a["sha256"] for c, a in pure_llvm_arts.items()}
-            == seed_m4["stages"]["llvm_split_s1"]["crate_objects_sha256"],
-            "m3-base-llvm crate objects disagree with M4 llvm_split_s1",
-        )
+        if "llvm_split_s1" in seed_m4["stages"]:
+            require(
+                {c: a["sha256"] for c, a in pure_llvm_arts.items()}
+                == seed_m4["stages"]["llvm_split_s1"]["crate_objects_sha256"],
+                "m3-base-llvm crate objects disagree with M4 llvm_split_s1",
+            )
         print(f"M3 cache ready (reused M4 NCG split cache + verified LLVM split cache); "
               f"reference Parts.o sha256={parts_ref}", flush=True)
     else:
@@ -743,132 +837,167 @@ def run_m3(work, args, host_fmt, target_triple, report, m3_cache, seed_m4=None):
                 f"pure NCG and pure LLVM cache key collision for {cid}")
     require(pure_ncg_bin != pure_llvm_bin, "pure NCG and pure LLVM produced identical emlf binary")
 
+    cases = select_m3_cases(crate_ids, args.mode)
+    expected_warm = sum(1 for c in cases if c["warm"])
+    seen_lib_keys = {
+        a["key"]
+        for arts in (pure_ncg_arts, pure_llvm_arts)
+        for c, a in arts.items()
+        if c != ROOT_CRATE_ID
+    }
+    seen_binaries = {pure_ncg_bin, pure_llvm_bin}
+
     results = []
     warm_reruns = []
     report["m3"] = {
+        "mode": args.mode,
         "crate_ids": crate_ids,
         "reference_parts_object_sha256": parts_ref,
         "pure_ncg_binary_sha256": pure_ncg_bin,
         "pure_llvm_binary_sha256": pure_llvm_bin,
+        "expected_combinations": len(cases),
+        "expected_warm_reruns": expected_warm,
         "combinations_verified": 0,
         "cases": results,
         "warm_reruns": warm_reruns,
     }
 
-    for direction, default_be, override_be in (
-        ("llvm-with-1-ncg", "llvm", "mlf-ncg"),
-        ("ncg-with-1-llvm", "mlf-ncg", "llvm"),
-    ):
-        for idx, cid in enumerate(crate_ids):
-            label = f"m3-{direction}-{idx:02d}"
-            bdir = m3_dir / label
-            res = build_emlf(
-                args.mlfpkg, args.emlf, args.clang, args.runtime, args.runner,
-                bdir, m3_cache, default_be, "split", args.jobs,
-                host_fmt, log_dir, label,
-                overrides=[(cid, override_be)],
-            )
-            require(set(res["artifacts"].keys()) == set(crate_ids),
-                    f"{label}: artifact crate set disagrees with target 10 crates")
-            require(res["link_cached"] is False,
-                    f"{label}: first build of unique 1+9 mix unexpectedly skipped link")
-            # Cross-verify every actually linked crate object against the two pure baselines.
-            rebuilt_crates = []
-            for k in crate_ids:
-                exp_be = override_be if k == cid else default_be
-                pure = pure_ncg_arts[k] if exp_be == "mlf-ncg" else pure_llvm_arts[k]
-                got = res["artifacts"][k]
-                require(got["backend"] == exp_be, f"{label}: backend mismatch for {k}")
-                require(got["sha256"] == pure["sha256"],
-                        f"{label} ({cid}={override_be}): linked object for {k} ({exp_be}) "
-                        f"got {got['sha256']} != expected {pure['sha256']}")
-                if k != ROOT_CRATE_ID:
-                    if got["key"] == pure["key"]:
-                        require(got["cached"] is True and Path(got["path"]).resolve() == Path(pure["path"]).resolve(),
-                                f"{label}: unchanged library {k} did not reuse expected cache artifact")
-                    else:
-                        require(got["cached"] is False,
-                                f"{label}: library {k} changed key without rebuilding")
-                        rebuilt_crates.append(k)
+    for case_idx, case in enumerate(cases):
+        label = case["label"]
+        direction = case["direction"]
+        default_be = case["default_backend"]
+        overrides = case["overrides"]
+        override_map = dict(overrides)
+        root_be = override_map.get(ROOT_CRATE_ID, default_be)
+        has_diff_lib = any(override_map.get(c, default_be) != root_be for c in crate_ids if c != ROOT_CRATE_ID)
+        bdir = m3_dir / label
+        res = build_emlf(
+            args.mlfpkg, args.emlf, args.clang, args.runtime, args.runner,
+            bdir, m3_cache, default_be, "split", args.jobs,
+            host_fmt, log_dir, label,
+            overrides=overrides,
+        )
+        require(set(res["artifacts"].keys()) == set(crate_ids),
+                f"{label}: artifact crate set disagrees with target 10 crates")
+        require(res["link_cached"] is False,
+                f"{label}: first build of unique mixed link unexpectedly skipped link")
+        # Cross-verify every actually linked crate object against the two pure baselines.
+        rebuilt_crates = []
+        for k in crate_ids:
+            exp_be = override_map.get(k, default_be)
+            pure = pure_ncg_arts[k] if exp_be == "mlf-ncg" else pure_llvm_arts[k]
+            got = res["artifacts"][k]
+            require(got["backend"] == exp_be, f"{label}: backend mismatch for {k}")
+            require(got["sha256"] == pure["sha256"],
+                    f"{label} ({override_map}): linked object for {k} ({exp_be}) "
+                    f"got {got['sha256']} != expected {pure['sha256']}")
+            if k != ROOT_CRATE_ID:
+                if got["key"] == pure["key"]:
+                    require(got["cached"] is True and Path(got["path"]).resolve() == Path(pure["path"]).resolve(),
+                            f"{label}: unchanged library {k} did not reuse expected cache artifact")
+                elif got["key"] in seen_lib_keys:
+                    require(got["cached"] is True,
+                            f"{label}: previously built library key for {k} did not hit cache")
                 else:
-                    # Switching any library changes root's dependency-artifacts key, so root
-                    # emission misses outer cache while producing identical object bytes.
-                    if cid != ROOT_CRATE_ID or got["key"] != pure["key"]:
-                        require(got["emit_cached"] is False,
-                                f"{label}: root emission unexpectedly reported cached on changed dependency key")
-                        rebuilt_crates.append(k)
-            require(res["binary_sha256"] != pure_ncg_bin and res["binary_sha256"] != pure_llvm_bin,
-                    f"{label}: mixed binary hash unexpectedly matched a pure baseline")
-            parts_sha = smoke_test_emlf(Path(res["binary_path"]), host_fmt, target_triple, work, label)
-            require(parts_sha == parts_ref,
-                    f"{label} ({cid}={override_be}): Parts.o sha {parts_sha} != {parts_ref}")
-            cached_libs = sum(1 for k in crate_ids if k != ROOT_CRATE_ID and res["artifacts"][k]["cached"])
+                    require(got["cached"] is False,
+                            f"{label}: library {k} changed key without rebuilding")
+                    seen_lib_keys.add(got["key"])
+                    rebuilt_crates.append(k)
+            else:
+                # Switching any library changes root's dependency-artifacts key, so root
+                # emission misses outer cache while producing identical object bytes.
+                if has_diff_lib or got["key"] != pure["key"]:
+                    require(got["emit_cached"] is False,
+                            f"{label}: root emission unexpectedly reported cached on changed dependency key")
+                    rebuilt_crates.append(k)
+        require(res["binary_sha256"] not in seen_binaries,
+                f"{label}: mixed binary hash unexpectedly matched a baseline or earlier combination")
+        seen_binaries.add(res["binary_sha256"])
+        parts_sha = smoke_test_emlf(Path(res["binary_path"]), host_fmt, target_triple, work, label)
+        require(parts_sha == parts_ref,
+                f"{label} ({override_map}): Parts.o sha {parts_sha} != {parts_ref}")
+        cached_libs = sum(1 for k in crate_ids if k != ROOT_CRATE_ID and res["artifacts"][k]["cached"])
+        override_desc = (f"{overrides[0][0]}={overrides[0][1]}"
+                         if len(overrides) == 1 else f"{len(overrides)} crates={overrides[0][1]}")
+        print(
+            f"  PASS {direction} [{case_idx+1:2d}/{len(cases)}] {override_desc} "
+            f"({res['metrics']['wall_seconds']:.2f}s, cached_libs={cached_libs}/9, "
+            f"root_emit_cached={res['artifacts'][ROOT_CRATE_ID]['emit_cached']}, bin={res['binary_sha256'][:12]})",
+            flush=True,
+        )
+        case_record = {
+            "label": label,
+            "direction": direction,
+            "default_backend": default_be,
+            "root_backend": root_be,
+            "overrides": override_map,
+            "cached_libraries": cached_libs,
+            "root_emit_cached": res["artifacts"][ROOT_CRATE_ID]["emit_cached"],
+            "rebuilt_crates": rebuilt_crates,
+            "link_key": res["link_key"],
+            "wall_seconds": res["metrics"]["wall_seconds"],
+            "binary_sha256": res["binary_sha256"],
+            "parts_object_sha256": parts_sha,
+            "linked_objects": {
+                k: {
+                    "backend": res["artifacts"][k]["backend"],
+                    "key": res["artifacts"][k]["key"],
+                    "sha256": res["artifacts"][k]["sha256"],
+                    "cached": res["artifacts"][k]["cached"],
+                }
+                for k in crate_ids
+            },
+        }
+        if len(overrides) == 1:
+            case_record["override_crate"] = overrides[0][0]
+            case_record["override_backend"] = overrides[0][1]
+        results.append(case_record)
+        write_stage_receipt(stages_dir, label, case_record)
+        shutil.rmtree(bdir, ignore_errors=True)
+
+        if case["warm"]:
+            warm_label = f"{label}-warm"
+            warm_dir = m3_dir / warm_label
+            warm = build_emlf(
+                args.mlfpkg, args.emlf, args.clang, args.runtime, args.runner,
+                warm_dir, m3_cache, default_be, "split", args.jobs,
+                host_fmt, log_dir, warm_label,
+                overrides=overrides,
+                expect_all_cached=True,
+            )
+            require(warm["link_key"] == res["link_key"] and warm["binary_sha256"] == res["binary_sha256"],
+                    f"{warm_label}: warm rerun link_key/binary_sha256 differed from initial mixed build")
+            require(warm["command_count"] == 0,
+                    f"{warm_label}: warm rerun expected command_count=0, got {warm['command_count']}")
+            require(warm["artifacts"][ROOT_CRATE_ID]["backend"] == root_be,
+                    f"{warm_label}: warm rerun root_backend differed from initial mixed build")
             print(
-                f"  PASS {direction} [{idx+1:2d}/{len(crate_ids)}] {cid}={override_be} "
-                f"({res['metrics']['wall_seconds']:.2f}s, cached_libs={cached_libs}/9, "
-                f"root_emit_cached={res['artifacts'][ROOT_CRATE_ID]['emit_cached']}, bin={res['binary_sha256'][:12]})",
+                f"  PASS {warm_label} (100% cached rerun, 0 commands, root={root_be}, bin={warm['binary_sha256'][:12]})",
                 flush=True,
             )
-            case_record = {
+            warm_record = {
+                "label": warm_label,
+                "source_label": label,
                 "direction": direction,
-                "default_backend": default_be,
-                "override_crate": cid,
-                "override_backend": override_be,
-                "cached_libraries": cached_libs,
-                "root_emit_cached": res["artifacts"][ROOT_CRATE_ID]["emit_cached"],
-                "rebuilt_crates": rebuilt_crates,
-                "link_key": res["link_key"],
-                "wall_seconds": res["metrics"]["wall_seconds"],
-                "binary_sha256": res["binary_sha256"],
-                "parts_object_sha256": parts_sha,
-                "linked_objects": {
-                    k: {
-                        "backend": res["artifacts"][k]["backend"],
-                        "key": res["artifacts"][k]["key"],
-                        "sha256": res["artifacts"][k]["sha256"],
-                        "cached": res["artifacts"][k]["cached"],
-                    }
-                    for k in crate_ids
-                },
+                "root_backend": root_be,
+                "command_count": warm["command_count"],
+                "overrides": override_map,
+                "link_key": warm["link_key"],
+                "binary_sha256": warm["binary_sha256"],
+                "wall_seconds": warm["metrics"]["wall_seconds"],
             }
-            results.append(case_record)
-            write_stage_receipt(stages_dir, label, case_record)
-            shutil.rmtree(bdir, ignore_errors=True)
+            if len(overrides) == 1:
+                warm_record["override_crate"] = overrides[0][0]
+                warm_record["override_backend"] = overrides[0][1]
+            warm_reruns.append(warm_record)
+            write_stage_receipt(stages_dir, warm_label, warm_record)
+            shutil.rmtree(warm_dir, ignore_errors=True)
 
-            # Warm rerun check on representative root (idx=0) and leaf-library (idx=2) overrides (P1-4).
-            if idx in (0, 2):
-                warm_label = f"{label}-warm"
-                warm_dir = m3_dir / warm_label
-                warm = build_emlf(
-                    args.mlfpkg, args.emlf, args.clang, args.runtime, args.runner,
-                    warm_dir, m3_cache, default_be, "split", args.jobs,
-                    host_fmt, log_dir, warm_label,
-                    overrides=[(cid, override_be)],
-                    expect_all_cached=True,
-                )
-                require(warm["link_key"] == res["link_key"] and warm["binary_sha256"] == res["binary_sha256"],
-                        f"{warm_label}: warm rerun link_key/binary_sha256 differed from initial mixed build")
-                print(
-                    f"  PASS {warm_label} (100% cached rerun, 0 commands, bin={warm['binary_sha256'][:12]})",
-                    flush=True,
-                )
-                warm_record = {
-                    "direction": direction,
-                    "override_crate": cid,
-                    "override_backend": override_be,
-                    "link_key": warm["link_key"],
-                    "binary_sha256": warm["binary_sha256"],
-                    "wall_seconds": warm["metrics"]["wall_seconds"],
-                }
-                warm_reruns.append(warm_record)
-                write_stage_receipt(stages_dir, warm_label, warm_record)
-                shutil.rmtree(warm_dir, ignore_errors=True)
-
-            report["m3"]["combinations_verified"] = len(results)
-            save_report(work, report)
+        report["m3"]["combinations_verified"] = len(results)
+        save_report(work, report)
 
     shutil.rmtree(m3_cache, ignore_errors=True)
-    print(f"M3 PASSED: all {len(results)} bidirectional 10-crate mixed-link combinations + "
+    print(f"M3 ({args.mode}) PASSED: all {len(results)} bidirectional 10-crate mixed-link combinations + "
           f"{len(warm_reruns)} warm reruns verified", flush=True)
     return report["m3"]
 
@@ -905,8 +1034,9 @@ def read_host_info(args):
 
 def render_summary(report):
     host = report["host"]
+    mode = report.get("mode", "full")
     lines = [
-        "## M3 & M4 Native Multi-Crate Verification Summary",
+        f"## M3 & M4 Native Multi-Crate Verification Summary (`--mode {mode}`)",
         "",
         f"- **Host**: `{host['system']} {host['machine']}` ({host['cpu_count']} CPUs, split `--jobs {host['split_jobs']}`, fused `--jobs {host['fused_jobs']}` without `--timeout`, `GC_FREE_SPACE_DIVISOR={host['gc_free_space_divisor'] or 'default'}`)",
         f"- **Clang**: `{host['clang_version']}` (`{host['clang_triple']}`)",
@@ -916,8 +1046,9 @@ def render_summary(report):
         lines.append(f"- **GHC**: `{host['ghc_version']}` (from `shared-ghc/receipt.json`)")
     m3 = report.get("m3")
     if m3 and m3.get("combinations_verified"):
+        expected_combos = m3.get("expected_combinations", 20)
         lines.append(
-            f"- **M3 bidirectional mixed linking**: PASS ({m3['combinations_verified']}/20 combinations + "
+            f"- **M3 bidirectional mixed linking (`{m3.get('mode', mode)}`)**: PASS ({m3['combinations_verified']}/{expected_combos} combinations + "
             f"{len(m3.get('warm_reruns', []))} warm reruns across {len(m3['crate_ids'])} crates; "
             f"1+9 link inputs & pure baselines verified; identical `Parts.o` `{m3['reference_parts_object_sha256'][:12]}`)"
         )
@@ -925,9 +1056,13 @@ def render_summary(report):
     if m4 and m4.get("stages"):
         fp = m4.get("fixed_point") or {}
         if fp.get("ncg_split_eq_fused"):
+            llvm_note = (
+                f"`llvm_fused L1 == L2 == {fp['llvm_binary_sha256']}`"
+                if fp.get("llvm_fused_l1_eq_l2")
+                else "pure LLVM M4 stages skipped in `pr` mode"
+            )
             lines.append(
-                f"- **M4 fixed point (`S1 == S2`)**: PASS (`native_split == native_fused == {fp['ncg_binary_sha256']}`; "
-                f"`llvm_fused L1 == L2 == {fp.get('llvm_binary_sha256', '')}`)"
+                f"- **M4 fixed point (`S1 == S2`)**: PASS (`native_split == native_fused == {fp['ncg_binary_sha256']}`; {llvm_note})"
             )
         lines += [
             "",
@@ -965,6 +1100,7 @@ def main():
     parser.add_argument("--runtime", type=Path, default=ROOT / "runtime/mlf_runtime.c")
     parser.add_argument("--clang", type=Path, default=Path(shutil.which("clang") or "/usr/bin/clang"))
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--mode", choices=("pr", "full"), default="full")
     parser.add_argument("--ghc-receipt", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--skip-m3", action="store_true")
@@ -983,7 +1119,7 @@ def main():
     host_info = read_host_info(args)
 
     def execute(work):
-        report = {"complete": False, "host": host_info, "m3": None, "m4": None}
+        report = {"complete": False, "mode": args.mode, "host": host_info, "m3": None, "m4": None}
         save_report(work, report)
         m3_cache = work / "m3" / "cache"
         if not args.skip_m4:

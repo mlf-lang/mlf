@@ -17,3 +17,99 @@ jobs:
     with:
       source: ${{ github.sha }}
       build_packages: false
+  ncg-x86_64-m3-m4-full:
+    name: Nightly Linux x86_64 NCG M3/M4 (full 20/20 + 7-stage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/shared-ghc-install
+      - name: Restore verified module candidates for O2 producer
+        id: objects
+        uses: ./.github/actions/shared-ghc-cache
+        with:
+          kind: objects
+          operation: restore
+          optimization: '2'
+      - name: Build the current O2 GHC-hosted producer
+        env:
+          VERIFIED_OBJECTS: ${{ steps.objects.outputs.hit }}
+        run: |
+          objects=()
+          if [[ "$VERIFIED_OBJECTS" == true ]]; then objects+=(--object-cache "$RUNNER_TEMP/prior-objects"); fi
+          python3 tools/shared/build.py --bootstrap-only --optimization 2 --ghc-jobs 4 --build-dir .mlf-build/shared-ghc "${objects[@]}"
+      - name: Verify GHC O2 producer and build scheduler runner
+        run: |
+          set -euo pipefail
+          . tools/release/native-environment.sh
+          jq -e '.complete == true and .producer_host == "GHC" and .typecheck_only == false' .mlf-build/shared-ghc/receipt.json
+          clang -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o "$PWD/.mlf-build/shared-ghc/bin/mlf-build-runner"
+      - name: Qualify full Linux x86_64 NCG M3 (20/20) and M4 (7-stage)
+        run: |
+          set -euo pipefail
+          . tools/release/native-environment.sh
+          toolset="$PWD/.mlf-build/shared-ghc/bin"
+          rm -rf "$PWD/.mlf-build/ncg-x86_64-m3-m4"
+          mkdir -p "$PWD/.mlf-build/ncg-x86_64-m3-m4"
+          python3 -B tests/ncg-x86_64-m3-m4/run.py \
+            --mode full \
+            --emlf "$toolset/emlf" \
+            --mlfpkg "$toolset/mlfpkg" \
+            --runner "$toolset/mlf-build-runner" \
+            --runtime "$PWD/runtime/mlf_runtime.c" \
+            --ghc-receipt "$PWD/.mlf-build/shared-ghc/receipt.json" \
+            --jobs 2 \
+            --output "$PWD/.mlf-build/ncg-x86_64-m3-m4"
+          cat "$PWD/.mlf-build/ncg-x86_64-m3-m4/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          jq -e '
+            .complete == true
+            and .mode == "full"
+            and .m3.expected_combinations == 20
+            and .m3.combinations_verified == 20
+            and (.m3.cases | type == "array" and length == 20)
+            and (.m3.cases | all(
+              (.label | type == "string" and length > 0)
+              and (.link_key | type == "string" and length > 0)
+              and (.binary_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+            ))
+            and ((.m3.cases | map(.label) | unique | length) == 20)
+            and ((.m3.cases | map(.root_backend) | map(select(. == "llvm")) | length) == 10)
+            and ((.m3.cases | map(.root_backend) | map(select(. == "mlf-ncg")) | length) == 10)
+            and .m3.expected_warm_reruns == 4
+            and (.m3.warm_reruns | type == "array" and length == 4)
+            and ((.m3.warm_reruns | map(.label) | unique | length) == 4)
+            and ((.m3.warm_reruns | map(.source_label) | unique | length) == 4)
+            and ((.m3.warm_reruns | map(.root_backend) | sort) == ["llvm", "llvm", "mlf-ncg", "mlf-ncg"])
+            and (
+              (.m3.cases | map({key: .label, value: {link_key, binary_sha256, root_backend}}) | from_entries) as $cases
+              | (.m3.warm_reruns | all(
+                  (.label | type == "string" and length > 0)
+                  and (.source_label | type == "string" and length > 0)
+                  and (.link_key | type == "string" and length > 0)
+                  and (.binary_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+                  and .command_count == 0
+                  and ($cases[.source_label] != null)
+                  and .link_key == $cases[.source_label].link_key
+                  and .binary_sha256 == $cases[.source_label].binary_sha256
+                  and .root_backend == $cases[.source_label].root_backend
+                ))
+            )
+            and .m4.fixed_point.ncg_split_s1_eq_s2 == true
+            and .m4.fixed_point.ncg_fused_s1_eq_s2 == true
+            and .m4.fixed_point.ncg_split_eq_fused == true
+            and .m4.fixed_point.llvm_fused_l1_eq_l2 == true
+            and (.m4.stages | keys | sort) == ["llvm_fused_s1", "llvm_fused_s2", "llvm_split_s1", "ncg_fused_s1", "ncg_fused_s2", "ncg_split_s1", "ncg_split_s2"]
+          ' "$PWD/.mlf-build/ncg-x86_64-m3-m4/report.json"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: nightly-ncg-x86_64-m3-m4-full-${{ github.run_attempt }}
+          include-hidden-files: true
+          retention-days: 14
+          path: |
+            .mlf-build/ncg-x86_64-m3-m4/report.json
+            .mlf-build/ncg-x86_64-m3-m4/summary.md
+            .mlf-build/ncg-x86_64-m3-m4/stages/*.json
+            .mlf-build/ncg-x86_64-m3-m4/logs/*.stderr.log
