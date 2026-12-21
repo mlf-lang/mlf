@@ -338,6 +338,58 @@ static int gc_spine(void) {
     return 0;
 }
 
+static MlfValue *pr_r1_leaf_cb(MlfEnv *env, MlfValue *arg) {
+    (void)env;
+    return arg;
+}
+
+static void test_pr_r1_leaf_allocators(void) {
+    /* Verify INV-10/INV-11 across hits, refills, mid-init GCs, and D13 tail zeros
+     * without touching the global `calls` counter checked at end of main(). */
+    for (int round = 0; round < 300; ++round) {
+        MlfValue *c1 = mlf_constructor1(31, mlf_integer("11"));
+        MlfValue *c2 = mlf_constructor2(32, mlf_integer("22"), mlf_integer("33"));
+        require(mlf_tag(c1) == 31 && mlf_tag(c2) == 32, "leaf ctor1/2 tags");
+        if (mlf_nursery_span != 0) {
+            uint64_t tail2 = 0;
+            memcpy(&tail2, (const unsigned char *)base_of(c2) + 24, sizeof tail2);
+            require(tail2 == 0u, "mlf_constructor2 D13 tail +24 must be 0");
+        }
+        for (size_t count = 3; count <= 8; ++count) {
+            MlfValue *cn = mlf_constructor_new(40 + (int64_t)count, count);
+            unsigned char *f = fields_of(cn);
+            for (size_t j = 0; j < count; ++j) {
+                require(field_at(f, j) == NULL, "mlf_constructor_new slot must start NULL");
+            }
+            if (round == 0) mlf_gc_collect(); /* mid-init GC while slots still NULL (INV-10) */
+            for (size_t j = 0; j < count; ++j) put_field(f, j, mlf_integer("7"));
+            require(mlf_tag(cn) == 40 + (int64_t)count, "mlf_constructor_new tag");
+        }
+        MlfValue *app = mlf_application(mlf_closure(pr_r1_leaf_cb, NULL), mlf_integer("5"));
+        if (mlf_nursery_span != 0) {
+            uint64_t tail_app = 0;
+            memcpy(&tail_app, (const unsigned char *)base_of(app) + 24, sizeof tail_app);
+            require(tail_app == 0u, "mlf_application D13 tail +24 must be 0");
+        }
+        for (size_t ax = 0; ax <= 5; ++ax) {
+            MlfValue *th = mlf_thunk_new(pr_r1_leaf_cb, ax);
+            MlfValue *cl = mlf_closure_new(pr_r1_leaf_cb, ax);
+            for (size_t j = 0; j < ax; ++j) {
+                MlfValue *ts = NULL, *cs = NULL;
+                memcpy(&ts, (const unsigned char *)base_of(th) + 16 + 8 * j, sizeof ts);
+                memcpy(&cs, (const unsigned char *)base_of(cl) + 16 + 8 * j, sizeof cs);
+                require(ts == NULL && cs == NULL, "compact thunk/closure slot must start NULL");
+            }
+            if (round == 1 && ax <= 4) mlf_gc_collect();
+        }
+    }
+    /* High boundary packed constructors (255/256) */
+    MlfValue *c255 = mlf_constructor_new(55, 255);
+    MlfValue *c256 = mlf_constructor_new(56, 256);
+    require(mlf_tag(c255) == 55 && mlf_tag(c256) == 56, "255/256 constructor tags");
+    mlf_gc_collect();
+}
+
 int main(int argc, char **argv) {
     require(argc == 2, "expected one probe mode");
     const char *mode = argv[1];
@@ -356,6 +408,7 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < sizeof arities / sizeof *arities; ++i) constructor(arities[i]);
         check_granules_and_atomic(!strcmp(mode, "success") || !strcmp(mode, "no-interior"));
         zero_environments();
+        test_pr_r1_leaf_allocators();
         size_t retained = 0;
         retained = check_retention();
         /* Exercise ordinary collector registration/release, then allocate

@@ -375,13 +375,23 @@ static MLF_NOINLINE void test_active_pool_flush_phase1(void) {
 }
 
 static MLF_NOINLINE void test_active_pool_flush_phase2(void) {
+    uint8_t cls = old_class_for_size(64u);
     MockObj *recycled = (MockObj *)old_alloc_obj(64u);
     recycled->tag = MOCK_LEAF;
     recycled->payload = 9999u;
-    assert(old_pools[OLD_SPAN_OBJ][old_class_for_size(64u)].active.mode == 2u);
+    OldPoolCursor *cur = &old_pools[OLD_SPAN_OBJ][cls].active;
+    assert(cur->mode == 2u);
     assert(old_is_live_obj_ptr(recycled) == 1);
-    void *free_slot = old_pools[OLD_SPAN_OBJ][old_class_for_size(64u)].active.free_head;
-    assert(free_slot != NULL);
+    /* Independently pick a free slot from cursor bitmap (not equal to recycled). */
+    void *free_slot = NULL;
+    for (size_t w = 0; w < OLD_SPAN_BITMAP_WORDS; ++w) {
+        if (cur->free_bits[w] != 0u) {
+            unsigned bit = old_ctz64(cur->free_bits[w]);
+            free_slot = cur->span_start + ((((size_t)w << 6) + bit) << OLD_GRANULE_SHIFT);
+            break;
+        }
+    }
+    assert(free_slot != NULL && free_slot != (void *)recycled);
     assert(old_is_live_obj_ptr(free_slot) == 0);
     root_add(recycled, OLD_SPAN_OBJ);
 }
@@ -1162,6 +1172,114 @@ static void test_growth_after_sweep(void) {
     old_max_heap_bytes = saved_max;
 }
 
+/* ============================================================================
+ * Test 12: PR-R1 Bitmap Cursor, 48B Tail Hole, Cross-Word Flush & Mark Hint
+ * ============================================================================ */
+
+static MockObj *pr_r1_arr16[1024];
+
+static MLF_NOINLINE void pr_r1_fill_span16(OldChunkHeader **out_ch, uint32_t *out_sidx, char **out_start) {
+    uint8_t c16 = old_class_for_size(16u);
+    assert(old_class_sizes[c16] == 16u && old_class_cap[c16] == 1024u);
+    for (int i = 0; i < 1024; ++i) {
+        pr_r1_arr16[i] = (MockObj *)old_alloc_obj(16u);
+        pr_r1_arr16[i]->tag = MOCK_LEAF;
+        pr_r1_arr16[i]->payload = (uint64_t)(10000 + i);
+    }
+    /* Keep sparse survivors across word 0, word 1, and word 15 so recycled span spans 16 words. */
+    root_add(pr_r1_arr16[0], OLD_SPAN_OBJ);
+    root_add(pr_r1_arr16[63], OLD_SPAN_OBJ);
+    root_add(pr_r1_arr16[65], OLD_SPAN_OBJ);
+    root_add(pr_r1_arr16[1023], OLD_SPAN_OBJ);
+    OldSpanMeta *sp = old_pools[OLD_SPAN_OBJ][c16].active.span;
+    *out_ch = old_span_chunk(sp);
+    *out_sidx = sp->span_idx;
+    *out_start = old_span_start(*out_ch, *out_sidx);
+    memset(pr_r1_arr16, 0, sizeof pr_r1_arr16);
+}
+
+static MLF_NOINLINE void test_pr_r1_bitmap_cursor(void) {
+    printf("[12] Testing PR-R1 33-class valid masks, 48B tail hole, cross-word flush & exhaustion refill...\n");
+    root_clear();
+    clean_collect();
+
+    /* 1. Verify valid masks for all 33 classes against exact i * slot_size starts. */
+    for (uint8_t c = 0; c < OLD_NUM_CLASSES; ++c) {
+        uint16_t sz = old_class_sizes[c];
+        uint16_t cap = old_class_cap[c];
+        uint64_t expected[OLD_SPAN_BITMAP_WORDS];
+        memset(expected, 0, sizeof expected);
+        for (uint16_t i = 0; i < cap; ++i) {
+            size_t g = ((size_t)i * (size_t)sz) >> OLD_GRANULE_SHIFT;
+            assert(g < OLD_SPAN_BITMAP_WORDS * 64u);
+            expected[g >> 6] |= UINT64_C(1) << (g & 63u);
+        }
+        assert(memcmp(old_class_valid_mask[c], expected, sizeof expected) == 0);
+    }
+
+    /* 2. INV-2: 48B class has 341 slots (last start 16320); offset 16368 is divisible by 48 but invalid! */
+    uint8_t c48 = old_class_for_size(48u);
+    assert(old_class_sizes[c48] == 48u && old_class_cap[c48] == 341u);
+    MockObj *p48 = (MockObj *)old_alloc_obj(48u);
+    p48->tag = MOCK_LEAF;
+    p48->payload = 48u;
+    root_add(p48, OLD_SPAN_OBJ);
+    OldSpanMeta *sp48 = old_pools[OLD_SPAN_OBJ][c48].active.span;
+    char *s48 = old_span_start(old_span_chunk(sp48), sp48->span_idx);
+    assert(old_is_live_obj_ptr(s48 + 16368u) == 0);
+    assert(old_is_live_obj_ptr(p48) == 1);
+
+    /* 3. INV-1 + INV-3: Cross-word exhaustion, partial mid-span flush & refill on 16B class (1024 slots). */
+    root_clear();
+    clean_collect();
+    uint8_t c16 = old_class_for_size(16u);
+    OldChunkHeader *ch16 = NULL;
+    uint32_t sidx16 = 0u;
+    char *sstart16 = NULL;
+    pr_r1_fill_span16(&ch16, &sidx16, &sstart16);
+    clean_collect();
+
+    /* First pop enters recycled mode=2u; exhaust all of word 0 (62 free slots) plus 1 slot in word 1 (63 total). */
+    MockObj *popped[63];
+    for (int i = 0; i < 63; ++i) {
+        popped[i] = (MockObj *)old_alloc_obj(16u);
+        popped[i]->tag = MOCK_LEAF;
+        popped[i]->payload = (uint64_t)(20000 + i);
+    }
+    OldSizePool *pool16 = &old_pools[OLD_SPAN_OBJ][c16];
+    assert(pool16->active.mode == 2u);
+    assert(pool16->active.word_idx == 1u);
+    assert(pool16->active.free_bits[0] == 0u);
+
+    /* Flush mid-span and check alloc_bits against independent expected bitmap! */
+    old_flush_cursor(pool16);
+    size_t bw16 = (size_t)sidx16 * OLD_SPAN_BITMAP_WORDS;
+    assert(ch16->alloc_bits[bw16 + 0] == ~UINT64_C(0)); /* ALL 64 slots of word 0 MUST stay allocated! */
+    assert((ch16->alloc_bits[bw16 + 1] & (UINT64_C(1) << 0)) != 0u); /* popped slot 64 */
+    assert((ch16->alloc_bits[bw16 + 1] & (UINT64_C(1) << 1)) != 0u); /* survivor 65 */
+    assert((ch16->alloc_bits[bw16 + 1] & (UINT64_C(1) << 2)) == 0u); /* unpopped slot 66 */
+    assert(old_is_live_obj_ptr(sstart16 + 64u * 16u) == 1);
+    assert(old_is_live_obj_ptr(sstart16 + 66u * 16u) == 0);
+    for (int i = 0; i < 63; ++i) root_add(popped[i], OLD_SPAN_OBJ);
+    clean_collect();
+    /* Verify popped word-0 objects survived the major GC without being wiped! */
+    for (int i = 0; i < 63; ++i) {
+        assert(popped[i]->tag == MOCK_LEAF && popped[i]->payload == (uint64_t)(20000 + i));
+    }
+
+    /* Fully exhaust remaining slots of a recycled span and trigger next refill. */
+    size_t rem = 1024u - 4u - 63u;
+    for (size_t i = 0; i < rem + 5u; ++i) {
+        MockObj *o = (MockObj *)old_alloc_obj(16u);
+        o->tag = MOCK_LEAF;
+        o->payload = (uint64_t)(30000 + i);
+        if (i == rem - 1u || i == rem) root_add(o, OLD_SPAN_OBJ);
+    }
+
+    root_clear();
+    printf("    PASS (33 masks, 48B tail hole, cross-word flush, exhaustion refill)\n");
+}
+
 int main(int argc, char **argv) {
     OldGenHooks hooks;
     memset(&hooks, 0, sizeof hooks);
@@ -1228,6 +1346,8 @@ int main(int argc, char **argv) {
     test_external_bytes_accounting();
     scrub_stack_frame();
     test_large_object_reuse_pool();
+    scrub_stack_frame();
+    test_pr_r1_bitmap_cursor();
     clean_collect();
     assert(old_stats.live_bytes == 0u);
     assert(g_pre_major_calls > 0u);

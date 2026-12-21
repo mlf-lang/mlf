@@ -577,9 +577,8 @@ static NurseryKeptBlock *nursery_kept_blocks;
 static size_t nursery_kept_count;
 static size_t nursery_kept_cap;
 static size_t nursery_alloc_blocks_since_gc;
-static size_t nursery_minor_promo16_count;
-static size_t nursery_minor_promo32_count;
-static size_t nursery_minor_promo32_logical_bytes;
+static size_t nursery_minor_promo_count[4];
+static size_t nursery_minor_promo_logical_bytes;
 
 static RemSlotVec remset, remset_next;
 static RemEnvVec remset_env, remset_env_next;
@@ -1273,23 +1272,22 @@ static MLF_NOINLINE MLF_COLD _Noreturn void nursery_corrupt_value_fail(uint64_t 
     abort();
 }
 
-static inline void *nursery_promote_obj16(void) {
-    void *dst = old_promote_obj16_uninit();
+static inline void *nursery_promote_small_cls(uint8_t cls, size_t logical_sz) {
+    void *dst = old_promote_obj_cls_uninit(cls);
     if (MLF_UNLIKELY(nursery_verify >= 1 && ((uintptr_t)dst & 15u) != 0u)) {
-        nursery_verify_align_fail("nursery_promote_obj16", 16u, dst);
+        nursery_verify_align_fail("nursery_promote_small_cls", ((size_t)cls + 1u) << 4, dst);
     }
-    ++nursery_minor_promo16_count;
+    ++nursery_minor_promo_count[cls];
+    nursery_minor_promo_logical_bytes += logical_sz;
     return dst;
 }
 
+static inline void *nursery_promote_obj16(void) {
+    return nursery_promote_small_cls(0u, 16u);
+}
+
 static inline void *nursery_promote_obj32(size_t logical_sz) {
-    void *dst = old_promote_obj32_uninit();
-    if (MLF_UNLIKELY(nursery_verify >= 1 && ((uintptr_t)dst & 15u) != 0u)) {
-        nursery_verify_align_fail("nursery_promote_obj32", 32u, dst);
-    }
-    ++nursery_minor_promo32_count;
-    nursery_minor_promo32_logical_bytes += logical_sz;
-    return dst;
+    return nursery_promote_small_cls(1u, logical_sz);
 }
 
 static inline void *nursery_promote_obj(size_t sz) {
@@ -1325,11 +1323,13 @@ static inline void trace_value_slot(void *owner, MlfValue **slot) {
     MlfValue *v = *slot;
     if (!is_nursery_ptr(v)) return;
     uint8_t st = nursery_block_state[nursery_block_index(v)];
-    if (MLF_UNLIKELY(nursery_stays(v, st))) {
-        if (owner && st == BLOCK_PINNED) {
-            remset_push_vec(&remset_next, owner, slot);
+    if (MLF_UNLIKELY(st != BLOCK_EVACUATED)) {
+        if (nursery_stays(v, st)) {
+            if (owner && st == BLOCK_PINNED) {
+                remset_push_vec(&remset_next, owner, slot);
+            }
+            return;
         }
-        return;
     }
     if (MLF_UNLIKELY(evac_worklist.count == evac_worklist.cap)) grow_evac_worklist();
     evac_worklist.data[evac_worklist.count++] = (WorkItem){owner, slot, v};
@@ -1370,15 +1370,32 @@ static MLF_NOINLINE MlfValue *evacuate_nursery_slow(MlfValue *p, MlfObj *raw, ui
     }
 
     if (tag == CONSTRUCTOR_PACKED) {
-        size_t arity = (size_t)mlf_packed_ctor_arity_from_w0(w0);
-        size_t sz = 8u + arity * sizeof(MlfValue *);
+        uint8_t arity = mlf_packed_ctor_arity_from_w0(w0);
+        if (arity >= 4u && arity <= 7u) {
+            uint8_t cls = (uint8_t)(arity >> 1);
+            size_t sz = 8u + (size_t)arity * sizeof(MlfValue *);
+            MlfValue *const *src = ctor_fields_const(raw);
+            MlfObj *dst = (MlfObj *)nursery_promote_small_cls(cls, sz);
+            nursery_write_u64(dst, w0);
+            MlfValue **fields = ctor_fields_ptr(dst);
+            for (size_t i = 0; i < (size_t)arity; ++i) fields[i] = src[i];
+            if ((arity & 1u) == 0u) nursery_write_u64((char *)dst + sz, 0u);
+            MlfValue *canon = mlf_tag_whnf(dst);
+            nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
+            nursery_write_ptr((char *)raw + 8, canon);
+            for (size_t i = 0; i < (size_t)arity; ++i)
+                trace_value_slot(dst, &fields[i]);
+            return canon;
+        }
+        size_t sz = 8u + (size_t)arity * sizeof(MlfValue *);
         MlfObj *dst = (MlfObj *)nursery_promote_obj(sz);
         memcpy(dst, raw, sz);
+        if ((sz & 15u) != 0u && sz <= OLD_MAX_SMALL_SIZE) nursery_write_u64((char *)dst + sz, 0u);
         MlfValue *canon = mlf_tag_whnf(dst);
         nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
         nursery_write_ptr((char *)raw + 8, canon);
         MlfValue **fields = ctor_fields_ptr(dst);
-        for (size_t i = 0; i < arity; ++i)
+        for (size_t i = 0; i < (size_t)arity; ++i)
             trace_value_slot(dst, &fields[i]);
         return canon;
     }
@@ -1388,10 +1405,30 @@ static MLF_NOINLINE MlfValue *evacuate_nursery_slow(MlfValue *p, MlfObj *raw, ui
         size_t sz = sizeof(WideConstructor) + (size_t)wc->count * sizeof(MlfValue *);
         MlfObj *dst = (MlfObj *)nursery_promote_obj(sz);
         memcpy(dst, raw, sz);
+        if ((sz & 15u) != 0u && sz <= OLD_MAX_SMALL_SIZE) nursery_write_u64((char *)dst + sz, 0u);
         MlfValue *canon = mlf_tag_whnf(dst);
         nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
         nursery_write_ptr((char *)raw + 8, canon);
         trace_value_common(dst, dst);
+        return canon;
+    }
+
+    if ((tag == CLOSURE || tag == THUNK) && aux >= 1u && aux <= 4u) {
+        uint8_t cls = (aux <= 2u) ? 1u : 2u;
+        size_t sz = 16u + (size_t)aux * sizeof(MlfValue *);
+        MlfCode code = raw->as.closure.code;
+        MlfValue *const *src = compact_slots_const(raw);
+        MlfObj *dst = (MlfObj *)nursery_promote_small_cls(cls, sz);
+        nursery_write_u64(dst, w0);
+        dst->as.closure.code = code;
+        MlfValue **slots = compact_slots_ptr(dst);
+        for (size_t i = 0; i < (size_t)aux; ++i) slots[i] = src[i];
+        if ((aux & 1u) != 0u) nursery_write_u64((char *)dst + sz, 0u);
+        MlfValue *canon = (tag == CLOSURE) ? mlf_tag_whnf(dst) : mlf_tag_deferred(dst);
+        nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
+        nursery_write_ptr((char *)raw + 8, canon);
+        for (size_t i = 0; i < (size_t)aux; ++i)
+            trace_value_slot(dst, &slots[i]);
         return canon;
     }
 
@@ -1401,6 +1438,7 @@ static MLF_NOINLINE MlfValue *evacuate_nursery_slow(MlfValue *p, MlfObj *raw, ui
             ? (MlfObj *)nursery_promote_obj32(sz)
             : (MlfObj *)nursery_promote_obj(sz);
         memcpy(dst, raw, sz);
+        if ((sz & 15u) != 0u && sz <= OLD_MAX_SMALL_SIZE) nursery_write_u64((char *)dst + sz, 0u);
         MlfValue *canon = (tag == CLOSURE) ? mlf_tag_whnf(dst) : mlf_tag_deferred(dst);
         nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
         nursery_write_ptr((char *)raw + 8, canon);
@@ -1467,9 +1505,10 @@ static MLF_HOT inline MlfValue *evacuate_nursery_movable_ptr(MlfValue *p) {
             trace_value_slot(dst, &ctor_fields_ptr(dst)[0]);
             return canon;
         }
-        if (arity <= 3u) {
+        if (arity <= 3u && arity >= 2u) {
             MlfObj *dst = (MlfObj *)nursery_promote_obj32(8u + (size_t)arity * sizeof(MlfValue *));
             *dst = *raw;
+            if (arity == 2u) nursery_write_u64((char *)dst + 24u, 0u);
             MlfValue *canon = mlf_tag_whnf(dst);
             nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
             nursery_write_ptr((char *)raw + 8, canon);
@@ -1484,12 +1523,22 @@ static MLF_HOT inline MlfValue *evacuate_nursery_movable_ptr(MlfValue *p) {
     if (tag == APPLICATION) {
         MlfObj *dst = (MlfObj *)nursery_promote_obj32(offsetof(MlfObj, as) + 2u * sizeof(void *));
         *dst = *raw;
+        nursery_write_u64((char *)dst + 24u, 0u);
         MlfValue *canon = mlf_tag_deferred(dst);
         nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
         nursery_write_ptr((char *)raw + 8, canon);
         trace_value_slot(dst, &dst->as.application.function);
         trace_value_slot(dst, &dst->as.application.argument);
         return canon;
+    }
+    if (tag == INDIRECT) {
+        MlfValue *cur = raw->as.indirect;
+        if (cur && cur != p && !is_nursery_ptr(cur)) {
+            nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
+            nursery_write_ptr((char *)raw + 8, cur);
+            return cur;
+        }
+        return evacuate_nursery_slow(p, raw, w0);
     }
     return evacuate_nursery_slow(p, raw, w0);
 }
@@ -1987,9 +2036,8 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     remset_tables_next.count = 0;
     remset_fresh_old_next.count = 0;
     evac_worklist.count = 0;
-    nursery_minor_promo16_count = 0;
-    nursery_minor_promo32_count = 0;
-    nursery_minor_promo32_logical_bytes = 0;
+    memset(nursery_minor_promo_count, 0, sizeof nursery_minor_promo_count);
+    nursery_minor_promo_logical_bytes = 0u;
 
     /* 1. Static global import roots (#148) */
     for (size_t i = 0; i < static_root_count; ++i) {
@@ -2166,17 +2214,19 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
 
     /* 8. Drain reachable nursery edges before closing promotion accounting. */
     drain_evac_worklist();
-    /* Batch-account fast 16B & 32B promotions into Old-Gen watermark & stats. */
-    if (nursery_minor_promo16_count > 0u || nursery_minor_promo32_count > 0u) {
-        size_t p16_bytes = nursery_minor_promo16_count << 4;
-        size_t p32_slot_bytes = nursery_minor_promo32_count << 5;
-        old_bytes_since_gc += p16_bytes + p32_slot_bytes;
-        old_stats.total_alloc_bytes += p16_bytes + p32_slot_bytes;
-        nursery_stats.promoted_bytes += p16_bytes + nursery_minor_promo32_logical_bytes;
+    /* Batch-account fast 16/32/48/64B promotions into Old-Gen watermark & stats. */
+    if (nursery_minor_promo_count[0] | nursery_minor_promo_count[1] |
+        nursery_minor_promo_count[2] | nursery_minor_promo_count[3]) {
+        size_t slot_total = (nursery_minor_promo_count[0] << 4) +
+                            (nursery_minor_promo_count[1] << 5) +
+                            (nursery_minor_promo_count[2] * 48u) +
+                            (nursery_minor_promo_count[3] << 6);
+        old_bytes_since_gc += slot_total;
+        old_stats.total_alloc_bytes += slot_total;
+        nursery_stats.promoted_bytes += nursery_minor_promo_logical_bytes;
         if (old_bytes_since_gc >= old_next_gc_bytes) old_major_gc_pending = 1;
-        nursery_minor_promo16_count = 0;
-        nursery_minor_promo32_count = 0;
-        nursery_minor_promo32_logical_bytes = 0;
+        memset(nursery_minor_promo_count, 0, sizeof nursery_minor_promo_count);
+        nursery_minor_promo_logical_bytes = 0u;
     }
     /* 9. Swap double-buffered remembered sets */
     { RemSlotVec tmp = remset; remset = remset_next; remset_next = tmp; remset_next.count = 0; }
@@ -2758,7 +2808,7 @@ static int nursery_acquire_block(size_t aligned) {
                 nursery_block_state[i] = BLOCK_ACTIVE;
                 b->pin_streak = 0;
                 b->bump = b->start;
-                memset(b->start_bits, 0, nursery_words_per_block * sizeof(uint64_t));
+                memset(b->start_bits, 0, sizeof(b->start_bits));
                 ++nursery_alloc_blocks_since_gc;
                 nursery_active_idx = i;
                 mlf_nursery_fast.cursor = b->start;
@@ -2798,28 +2848,61 @@ static int nursery_acquire_block(size_t aligned) {
  * that trace_value_common could mistake for ENV_EMBEDDED_TAG under VERIFY=1/2).
  * Use mlf_nursery_fast.{block_start,start_bits} directly. Synchronize the
  * block's bump pointer only on block close or major GC. */
+static inline void *nursery_try_bump_inline(size_t aligned) {
+    char *p = mlf_nursery_fast.cursor;
+    if (MLF_UNLIKELY(!p)) return NULL;
+    uintptr_t p_addr = (uintptr_t)p;
+    uintptr_t l_addr = (uintptr_t)mlf_nursery_fast.limit;
+    if (MLF_UNLIKELY(p_addr > l_addr || aligned > l_addr - p_addr)) return NULL;
+    mlf_nursery_fast.cursor = p + aligned;
+    size_t granule = (size_t)(p_addr - (uintptr_t)mlf_nursery_fast.block_start) >> MLF_NURSERY_GRANULE_SHIFT;
+    mlf_nursery_fast.start_bits[granule >> 6] |= (uint64_t)1u << (granule & 63u);
+    return p;
+}
+
+static inline void nursery_zero_small(void *p, size_t aligned) {
+    if (MLF_LIKELY(aligned >= 16u && aligned <= 128u && (aligned & 15u) == 0u)) {
+        char *c = (char *)p;
+        nursery_write_u64(c + 0u, 0u); nursery_write_u64(c + 8u, 0u);
+        if (aligned >= 32u) { nursery_write_u64(c + 16u, 0u); nursery_write_u64(c + 24u, 0u); }
+        if (aligned >= 48u) { nursery_write_u64(c + 32u, 0u); nursery_write_u64(c + 40u, 0u); }
+        if (aligned >= 64u) { nursery_write_u64(c + 48u, 0u); nursery_write_u64(c + 56u, 0u); }
+        if (aligned >= 80u) { nursery_write_u64(c + 64u, 0u); nursery_write_u64(c + 72u, 0u); }
+        if (aligned >= 96u) { nursery_write_u64(c + 80u, 0u); nursery_write_u64(c + 88u, 0u); }
+        if (aligned >= 112u) { nursery_write_u64(c + 96u, 0u); nursery_write_u64(c + 104u, 0u); }
+        if (aligned == 128u) { nursery_write_u64(c + 112u, 0u); nursery_write_u64(c + 120u, 0u); }
+        return;
+    }
+    memset(p, 0, aligned);
+}
+
 static inline void *nursery_alloc_uninit(size_t size) {
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
     if (MLF_UNLIKELY(!nursery_enabled)) return NULL;
     size_t aligned = (size + 15u) & ~(size_t)15u;
     if (aligned < 16u) aligned = 16u;
-    char *p = mlf_nursery_fast.cursor;
-    if (MLF_UNLIKELY(!p || (size_t)(mlf_nursery_fast.limit - p) < aligned)) {
+    char *p = (char *)nursery_try_bump_inline(aligned);
+    if (MLF_UNLIKELY(!p)) {
         if (!nursery_acquire_block(aligned)) return NULL;
-        p = mlf_nursery_fast.cursor;
+        p = (char *)nursery_try_bump_inline(aligned);
+        if (MLF_UNLIKELY(!p)) return NULL;
     }
-    mlf_nursery_fast.cursor = p + aligned;
-    size_t granule = (size_t)(p - mlf_nursery_fast.block_start) >> MLF_NURSERY_GRANULE_SHIFT;
-    mlf_nursery_fast.start_bits[granule >> 6] |= (uint64_t)1u << (granule & 63u);
     nursery_write_u64(p + aligned - 8u, 0u);
     return p;
 }
 
 static void *nursery_alloc(size_t size) {
+    if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
+    if (MLF_UNLIKELY(!nursery_enabled)) return NULL;
     size_t aligned = (size + 15u) & ~(size_t)15u;
     if (aligned < 16u) aligned = 16u;
-    void *p = nursery_alloc_uninit(size);
-    if (p) memset(p, 0, aligned);
+    void *p = nursery_try_bump_inline(aligned);
+    if (MLF_UNLIKELY(!p)) {
+        if (!nursery_acquire_block(aligned)) return NULL;
+        p = nursery_try_bump_inline(aligned);
+        if (MLF_UNLIKELY(!p)) return NULL;
+    }
+    nursery_zero_small(p, aligned);
     return p;
 }
 
@@ -2831,14 +2914,12 @@ static inline void *nursery_alloc_string_inline(size_t len) {
     size_t total = sizeof(MlfObj) + len + 1u;
     size_t aligned = (total + 15u) & ~(size_t)15u;
     if (MLF_UNLIKELY(aligned > nursery_max_obj)) return NULL;
-    char *p = mlf_nursery_fast.cursor;
-    if (MLF_UNLIKELY(!p || (size_t)(mlf_nursery_fast.limit - p) < aligned)) {
+    char *p = (char *)nursery_try_bump_inline(aligned);
+    if (MLF_UNLIKELY(!p)) {
         if (!nursery_acquire_block(aligned)) return NULL;
-        p = mlf_nursery_fast.cursor;
+        p = (char *)nursery_try_bump_inline(aligned);
+        if (MLF_UNLIKELY(!p)) return NULL;
     }
-    mlf_nursery_fast.cursor = p + aligned;
-    size_t granule = (size_t)(p - mlf_nursery_fast.block_start) >> MLF_NURSERY_GRANULE_SHIFT;
-    mlf_nursery_fast.start_bits[granule >> 6] |= (uint64_t)1u << (granule & 63u);
     /* Caller initializes all 4 MlfObj header words + payload bytes [0..len);
      * zero the final 16B granule directly with two 64-bit stores (eliminating
      * variable-length memset -> DYLD-STUB$$bzero on every inline string). */
@@ -2935,15 +3016,13 @@ static MLF_NOINLINE MLF_COLD MlfObj *value_uninit_slow(Tag tag) {
 }
 
 static inline MlfObj *value_uninit(Tag tag) {
-    char *p = mlf_nursery_fast.cursor;
-    if (MLF_LIKELY(tag_nursery_eligible(tag) && p != NULL &&
-                   (size_t)(mlf_nursery_fast.limit - p) >= 32u)) {
-        mlf_nursery_fast.cursor = p + 32u;
-        size_t granule = (size_t)(p - mlf_nursery_fast.block_start) >> MLF_NURSERY_GRANULE_SHIFT;
-        mlf_nursery_fast.start_bits[granule >> 6] |= (uint64_t)1u << (granule & 63u);
-        nursery_write_u64(p + 24u, 0u);
-        nursery_write_u64(p, (uint64_t)(uint32_t)tag);
-        return (MlfObj *)p;
+    if (MLF_LIKELY(tag_nursery_eligible(tag))) {
+        char *p = (char *)nursery_try_bump_inline(32u);
+        if (MLF_LIKELY(p != NULL)) {
+            nursery_write_u64(p + 24u, 0u);
+            nursery_write_u64(p, (uint64_t)(uint32_t)tag);
+            return (MlfObj *)p;
+        }
     }
     return value_uninit_slow(tag);
 }
@@ -3041,20 +3120,93 @@ static MlfObj *alloc_compact_code_value(Tag tag, MlfCode code, uint64_t count) {
     return result;
 }
 
-MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
+static MLF_NOINLINE MlfValue *mlf_thunk_new_slow(MlfCode code, uint64_t count) {
     if (!code) fail("missing native code");
     if (!count) return code_value(THUNK, code, NULL);
     return mlf_tag_deferred(alloc_compact_code_value(THUNK, code, count));
 }
 
-MlfValue *mlf_closure_new(MlfCode code, uint64_t count) {
+MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
+    if (MLF_LIKELY(code != NULL && count >= 1u && count <= 4u && nursery_verify == 0)) {
+        size_t aligned = (16u + (size_t)count * sizeof(MlfValue *) + 15u) & ~(size_t)15u;
+        MlfObj *p = (MlfObj *)nursery_try_bump_inline(aligned);
+        if (MLF_LIKELY(p != NULL)) {
+            char *c = (char *)p;
+            nursery_write_u64(c + 16u, 0u);
+            nursery_write_u64(c + 24u, 0u);
+            if (aligned >= 48u) {
+                nursery_write_u64(c + 32u, 0u);
+                nursery_write_u64(c + 40u, 0u);
+            }
+            nursery_write_u64(c, mlf_pack_obj_header(THUNK, (uint16_t)count));
+            p->as.closure.code = code;
+            return (MlfValue *)p;
+        }
+    }
+    return mlf_thunk_new_slow(code, count);
+}
+
+static MLF_NOINLINE MlfValue *mlf_closure_new_slow(MlfCode code, uint64_t count) {
     if (!code) fail("missing native code");
     if (!count) return code_value(CLOSURE, code, NULL);
     return mlf_tag_whnf(alloc_compact_code_value(CLOSURE, code, count));
 }
 
-MlfValue *mlf_thunk(MlfCode code, MlfEnv *env) { return code_value(THUNK, code, env); }
-MlfValue *mlf_closure(MlfCode code, MlfEnv *env) { return code_value(CLOSURE, code, env); }
+MlfValue *mlf_closure_new(MlfCode code, uint64_t count) {
+    if (MLF_LIKELY(code != NULL && count >= 1u && count <= 4u && nursery_verify == 0)) {
+        size_t aligned = (16u + (size_t)count * sizeof(MlfValue *) + 15u) & ~(size_t)15u;
+        MlfObj *p = (MlfObj *)nursery_try_bump_inline(aligned);
+        if (MLF_LIKELY(p != NULL)) {
+            char *c = (char *)p;
+            nursery_write_u64(c + 16u, 0u);
+            nursery_write_u64(c + 24u, 0u);
+            if (aligned >= 48u) {
+                nursery_write_u64(c + 32u, 0u);
+                nursery_write_u64(c + 40u, 0u);
+            }
+            nursery_write_u64(c, mlf_pack_obj_header(CLOSURE, (uint16_t)count));
+            p->as.closure.code = code;
+            return (MlfValue *)(c + 8u);
+        }
+    }
+    return mlf_closure_new_slow(code, count);
+}
+
+static MLF_NOINLINE MlfValue *mlf_thunk_slow(MlfCode code, MlfEnv *env) {
+    return code_value(THUNK, code, env);
+}
+
+MlfValue *mlf_thunk(MlfCode code, MlfEnv *env) {
+    if (MLF_LIKELY(code != NULL && nursery_verify == 0)) {
+        MlfObj *p = (MlfObj *)nursery_try_bump_inline(32u);
+        if (MLF_LIKELY(p != NULL)) {
+            nursery_write_u64((char *)p + 24u, 0u);
+            nursery_write_u64(p, (uint64_t)(uint32_t)THUNK);
+            p->as.closure.code = code;
+            p->as.closure.env = env;
+            return (MlfValue *)p;
+        }
+    }
+    return mlf_thunk_slow(code, env);
+}
+
+static MLF_NOINLINE MlfValue *mlf_closure_slow(MlfCode code, MlfEnv *env) {
+    return code_value(CLOSURE, code, env);
+}
+
+MlfValue *mlf_closure(MlfCode code, MlfEnv *env) {
+    if (MLF_LIKELY(code != NULL && nursery_verify == 0)) {
+        MlfObj *p = (MlfObj *)nursery_try_bump_inline(32u);
+        if (MLF_LIKELY(p != NULL)) {
+            nursery_write_u64((char *)p + 24u, 0u);
+            nursery_write_u64(p, (uint64_t)(uint32_t)CLOSURE);
+            p->as.closure.code = code;
+            p->as.closure.env = env;
+            return (MlfValue *)((char *)p + 8u);
+        }
+    }
+    return mlf_closure_slow(code, env);
+}
 MlfValue *mlf_closure_multi(MlfCode code, MlfEnv *env, const MlfMultiDesc *desc) {
     if (!code || !desc) fail("missing native multi-argument code");
     switch (desc->arity) {
@@ -3082,11 +3234,25 @@ void mlf_fill(MlfValue *hole, MlfValue *entry) {
     mlf_wb_slot(h, &h->as.indirect, entry);
 }
 
-MlfValue *mlf_application(MlfValue *function, MlfValue *argument) {
+static MLF_NOINLINE MlfValue *mlf_application_slow(MlfValue *function, MlfValue *argument) {
     MlfObj *result = value_uninit(APPLICATION);
     result->as.application.function = function;
     result->as.application.argument = argument;
     return mlf_tag_deferred(result);
+}
+
+MlfValue *mlf_application(MlfValue *function, MlfValue *argument) {
+    if (MLF_LIKELY(nursery_verify == 0)) {
+        MlfObj *p = (MlfObj *)nursery_try_bump_inline(32u);
+        if (MLF_LIKELY(p != NULL)) {
+            nursery_write_u64((char *)p + 24u, 0u);
+            nursery_write_u64(p, (uint64_t)(uint32_t)APPLICATION);
+            p->as.application.function = function;
+            p->as.application.argument = argument;
+            return (MlfValue *)p;
+        }
+    }
+    return mlf_application_slow(function, argument);
 }
 
 static MlfValue *fixed_integer(int64_t n) {
@@ -3299,45 +3465,51 @@ MlfValue *mlf_constructor(int64_t identity, int64_t arity) {
     return mlf_tag_whnf(result);
 }
 
-MlfValue *mlf_constructor1(int64_t identity, MlfValue *a) {
-    if (MLF_UNLIKELY(identity < 0 || (uint64_t)identity >= MLF_MAX_CTOR_IDENTITY))
-        fail("invalid constructor descriptor");
-    char *p = mlf_nursery_fast.cursor;
-    MlfObj *result;
-    if (MLF_LIKELY(p != NULL && (size_t)(mlf_nursery_fast.limit - p) >= 16u)) {
-        mlf_nursery_fast.cursor = p + 16u;
-        size_t granule = (size_t)(p - mlf_nursery_fast.block_start) >> MLF_NURSERY_GRANULE_SHIFT;
-        mlf_nursery_fast.start_bits[granule >> 6] |= (uint64_t)1u << (granule & 63u);
-        result = (MlfObj *)p;
-        CONSTRUCTED(identity);
-    } else {
-        result = (MlfObj *)mlf_constructor_allocate(identity, 1u);
-    }
+static MLF_NOINLINE MlfValue *mlf_constructor1_slow(int64_t identity, MlfValue *a) {
+    MlfObj *result = (MlfObj *)mlf_constructor_allocate(identity, 1u);
     nursery_write_u64(result, mlf_pack_ctor_header(CONSTRUCTOR_PACKED, 1u, (uint64_t)identity));
     ctor_fields_ptr(result)[0] = a;
     return mlf_tag_whnf(result);
 }
 
-MlfValue *mlf_constructor2(int64_t identity, MlfValue *a, MlfValue *b) {
-    if (MLF_UNLIKELY(identity < 0 || (uint64_t)identity >= MLF_MAX_CTOR_IDENTITY))
-        fail("invalid constructor descriptor");
-    char *p = mlf_nursery_fast.cursor;
-    MlfObj *result;
-    if (MLF_LIKELY(p != NULL && (size_t)(mlf_nursery_fast.limit - p) >= 32u)) {
-        mlf_nursery_fast.cursor = p + 32u;
-        size_t granule = (size_t)(p - mlf_nursery_fast.block_start) >> MLF_NURSERY_GRANULE_SHIFT;
-        mlf_nursery_fast.start_bits[granule >> 6] |= (uint64_t)1u << (granule & 63u);
-        nursery_write_u64(p + 24u, 0u);
-        result = (MlfObj *)p;
-        CONSTRUCTED(identity);
-    } else {
-        result = (MlfObj *)mlf_constructor_allocate(identity, 2u);
+MlfValue *mlf_constructor1(int64_t identity, MlfValue *a) {
+#ifndef MLF_ALLOCATION_AUDIT
+    if (MLF_LIKELY((uint64_t)identity < MLF_MAX_CTOR_IDENTITY && nursery_verify == 0)) {
+        MlfObj *result = (MlfObj *)nursery_try_bump_inline(16u);
+        if (MLF_LIKELY(result != NULL)) {
+            nursery_write_u64(result, mlf_pack_ctor_header(CONSTRUCTOR_PACKED, 1u, (uint64_t)identity));
+            ctor_fields_ptr(result)[0] = a;
+            return (MlfValue *)((char *)result + 8u);
+        }
     }
+#endif
+    return mlf_constructor1_slow(identity, a);
+}
+
+static MLF_NOINLINE MlfValue *mlf_constructor2_slow(int64_t identity, MlfValue *a, MlfValue *b) {
+    MlfObj *result = (MlfObj *)mlf_constructor_allocate(identity, 2u);
     nursery_write_u64(result, mlf_pack_ctor_header(CONSTRUCTOR_PACKED, 2u, (uint64_t)identity));
     MlfValue **f = ctor_fields_ptr(result);
     f[0] = a;
     f[1] = b;
     return mlf_tag_whnf(result);
+}
+
+MlfValue *mlf_constructor2(int64_t identity, MlfValue *a, MlfValue *b) {
+#ifndef MLF_ALLOCATION_AUDIT
+    if (MLF_LIKELY((uint64_t)identity < MLF_MAX_CTOR_IDENTITY && nursery_verify == 0)) {
+        MlfObj *result = (MlfObj *)nursery_try_bump_inline(32u);
+        if (MLF_LIKELY(result != NULL)) {
+            nursery_write_u64((char *)result + 24u, 0u);
+            nursery_write_u64(result, mlf_pack_ctor_header(CONSTRUCTOR_PACKED, 2u, (uint64_t)identity));
+            MlfValue **f = ctor_fields_ptr(result);
+            f[0] = a;
+            f[1] = b;
+            return (MlfValue *)((char *)result + 8u);
+        }
+    }
+#endif
+    return mlf_constructor2_slow(identity, a, b);
 }
 
 MlfValue *mlf_constructor_fields(int64_t identity, MlfEnv *fields) {
@@ -3354,8 +3526,35 @@ MlfValue *mlf_constructor_fields(int64_t identity, MlfEnv *fields) {
     return mlf_tag_whnf(result);
 }
 
-MlfValue *mlf_constructor_new(int64_t identity, uint64_t count) {
+static MLF_NOINLINE MlfValue *mlf_constructor_new_slow(int64_t identity, uint64_t count) {
     return mlf_tag_whnf(alloc_constructor_new(identity, count));
+}
+
+MlfValue *mlf_constructor_new(int64_t identity, uint64_t count) {
+#ifndef MLF_ALLOCATION_AUDIT
+    if (MLF_LIKELY((uint64_t)identity < MLF_MAX_CTOR_IDENTITY &&
+                   count >= 3u && count <= 7u && nursery_verify == 0)) {
+        size_t aligned = (8u + (size_t)count * sizeof(MlfValue *) + 15u) & ~(size_t)15u;
+        MlfObj *result = (MlfObj *)nursery_try_bump_inline(aligned);
+        if (MLF_LIKELY(result != NULL)) {
+            char *c = (char *)result;
+            nursery_write_u64(c + 8u, 0u);
+            nursery_write_u64(c + 16u, 0u);
+            nursery_write_u64(c + 24u, 0u);
+            if (aligned >= 48u) {
+                nursery_write_u64(c + 32u, 0u);
+                nursery_write_u64(c + 40u, 0u);
+            }
+            if (aligned >= 64u) {
+                nursery_write_u64(c + 48u, 0u);
+                nursery_write_u64(c + 56u, 0u);
+            }
+            nursery_write_u64(c, mlf_pack_ctor_header(CONSTRUCTOR_PACKED, (uint8_t)count, (uint64_t)identity));
+            return (MlfValue *)(c + 8u);
+        }
+    }
+#endif
+    return mlf_constructor_new_slow(identity, count);
 }
 
 static MlfValue *action(Primitive operation, MlfValue *first, MlfValue *second) {
