@@ -15,6 +15,7 @@ import qualified Bootstrap.Classes as C
 import qualified Bootstrap.Fresh as F
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.Map as M
 import Bootstrap.Std
 import Bootstrap.Types
 import MLF.Primitive
@@ -417,13 +418,75 @@ orderedSeedEquations = do
   ensure (first == 0 && second == 1) "seed slots changed allocation order"
   assertSlots plan 9 [first, second]
 
+buildAppSpine :: Int -> SExpr -> SExpr
+buildAppSpine n acc =
+  seq
+    n
+    ( seq
+        acc
+        ( if n <= 0
+            then acc
+            else buildAppSpine (n - 1) (SApp (SVar "plain") acc)
+        )
+    )
+
+buildDoStmts :: Int -> [SStatement] -> [SStatement]
+buildDoStmts n acc =
+  seq
+    n
+    ( seq
+        acc
+        ( if n <= 0
+            then acc
+            else buildDoStmts (n - 1) (SDoBind (SDefaultPattern (Just "x")) (SVar "plain") : acc)
+        )
+    )
+
+activeInstanceMaskConstantStack :: Either String ()
+activeInstanceMaskConstantStack =
+  let entries =
+        [ ("Active", C.Info (SClassDecl "Active" [] [] []) "dictActive" "Active" [] []),
+          ("Unused", C.Info (SClassDecl "Unused" [] [] []) "dictUnused" "Unused" [] [])
+        ]
+      checkedInstances =
+        [ SInstanceDecl [] [] "Active" [] [],
+          SInstanceDecl [] [] "Unused" [] []
+        ]
+      names = ["instActive", "instUnused"]
+      externalSchemes = M.fromList compareString [("instActive", ()), ("instUnused", ())]
+      methodEnv = M.singleton "useActive" ((), ["Active"])
+      maskApp =
+        C.activeInstanceMask
+          entries
+          checkedInstances
+          names
+          externalSchemes
+          methodEnv
+          Nothing
+          Nothing
+          (buildAppSpine 40000 (SVar "useActive"))
+      maskDo =
+        C.activeInstanceMask
+          entries
+          checkedInstances
+          names
+          externalSchemes
+          methodEnv
+          Nothing
+          Nothing
+          (SDo (buildDoStmts 40000 []) (SVar "useActive"))
+   in ensure
+        (IS.eqIntSet maskApp (IS.singleton 0) && IS.eqIntSet maskDo (IS.singleton 0))
+        "activeInstanceMask did not retain only active instance"
+
 checks :: [(String, Either String ())]
 checks =
   append
     [ ("ordered seed equations share final slot sets", orderedSeedEquations),
       ("plain applications and evidence boundaries", plainApplication),
       ("inherited uses share fixed-point input sets", inheritedExact),
-      ("one copying instantiation preserves breadth-first origin order", singleCopyOrder)
+      ("one copying instantiation preserves breadth-first origin order", singleCopyOrder),
+      ("active instance mask stays constant-stack on deep AST and do chains", activeInstanceMaskConstantStack)
     ]
     ( append
         [("slot supply independent of cardinality", independentSupply), ("seedless exact plan across all demand forms", emptyDemandKinds), ("seedless exact validation and error order", emptyValidation)]

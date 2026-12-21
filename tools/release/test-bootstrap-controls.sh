@@ -931,10 +931,27 @@ SH
         "$project/tools/release/bootstrap-manager.sh" $args > "$work/mcli.log" 2>&1 || status=$?
         test "$status" -eq 2 || { printf 'expected exit 2 for: %s (got %s)\n' "$args" "$status" >&2; exit 1; }
       done
-      status=0
-      TEST_UNAME_S=Linux TEST_UNAME_M=x86_64 "$project/tools/release/bootstrap-manager.sh" --backend=mlf-ncg "$work/m-linux" > "$work/m-linux.log" 2>&1 || status=$?
-      test "$status" -eq 2
-      grep -F 'Darwin arm64' "$work/m-linux.log" >/dev/null
+      for pair in "Linux:x86_64" "Linux:aarch64"; do
+        sys_name=${pair%%:*}
+        mach_name=${pair#*:}
+        seed_stub="$work/seed-$sys_name-$mach_name"
+        cat > "$project/tools/shared/build_native_seed.py" <<'PY'
+from pathlib import Path
+import sys
+out = Path(sys.argv[-1])
+out.mkdir(parents=True, exist_ok=True)
+(out / "manager.path").write_text(str(out / "bin/mlfpkg") + "\n")
+PY
+        TEST_UNAME_S="$sys_name" TEST_UNAME_M="$mach_name" "$project/tools/release/bootstrap-manager.sh" --backend=mlf-ncg "$seed_stub" >/dev/null
+      done
+      for pair in "Darwin:x86_64" "Linux:riscv64"; do
+        sys_name=${pair%%:*}
+        mach_name=${pair#*:}
+        status=0
+        TEST_UNAME_S="$sys_name" TEST_UNAME_M="$mach_name" "$project/tools/release/bootstrap-manager.sh" --backend=mlf-ncg "$work/m-bad-$sys_name-$mach_name" > "$work/m-bad.log" 2>&1 || status=$?
+        test "$status" -eq 2
+        grep -F 'Darwin arm64, Linux x86_64, or Linux aarch64' "$work/m-bad.log" >/dev/null
+      done
       release_pass
     fi
 
@@ -1068,9 +1085,8 @@ exit 0
 CAP
     chmod +x "$work/bin/python3" "$project/tools/release/pr-smoke.sh.capture"
 
-    # 1. Fixed-LLVM groups fail closed on --backend=mlf-ncg and MLF_BACKEND=mlf-ncg
-    #    (self-host must reject before re-dispatching to tools/testing/run.py).
-    for g in source-smoke extended-pr-smoke self-host; do
+    # 1. Fixed-LLVM groups fail closed on --backend=mlf-ncg and MLF_BACKEND=mlf-ncg.
+    for g in source-smoke extended-pr-smoke; do
       rm -f "$work/python.log"
       status=0
       (cd "$project" && PATH="$work/bin:$PATH" TEST_PYTHON_LOG="$work/python.log" \
@@ -1084,11 +1100,15 @@ CAP
       test ! -e "$work/python.log"
     done
 
-    # 2. Explicit --backend=llvm overrides inherited MLF_BACKEND=mlf-ncg on self-host and pr-smoke.
+    # 2. self-host forwards --backend=mlf-ncg and lets explicit --backend=llvm override inherited MLF_BACKEND=mlf-ncg.
+    rm -f "$work/python.log"
+    (cd "$project" && PATH="$work/bin:$PATH" TEST_PYTHON_LOG="$work/python.log" \
+      tools/release/native-ci.sh self-host --backend=mlf-ncg)
+    grep -Fx 'python3 -B tools/testing/run.py self-host-native -- --backend=mlf-ncg | MLF_BACKEND=mlf-ncg' "$work/python.log" >/dev/null
     rm -f "$work/python.log"
     (cd "$project" && PATH="$work/bin:$PATH" TEST_PYTHON_LOG="$work/python.log" \
       MLF_BACKEND=mlf-ncg tools/release/native-ci.sh self-host --backend=llvm)
-    grep -Fx 'python3 -B tools/testing/run.py self-host-native | MLF_BACKEND=llvm' "$work/python.log" >/dev/null
+    grep -Fx 'python3 -B tools/testing/run.py self-host-native -- --backend=llvm | MLF_BACKEND=llvm' "$work/python.log" >/dev/null
 
     cp "$project/tools/release/pr-smoke.sh" "$work/real-pr-smoke.sh"
     cp "$project/tools/release/pr-smoke.sh.capture" "$project/tools/release/pr-smoke.sh"

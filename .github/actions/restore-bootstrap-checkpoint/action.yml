@@ -16,6 +16,10 @@ inputs:
   manifest-digest:
     description: SHA-256 of the original checkpoint manifest
     required: true
+  backend:
+    description: Expected native bootstrap backend
+    required: false
+    default: 'llvm'
 runs:
   using: composite
   steps:
@@ -24,6 +28,7 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         PHASE: ${{ inputs.phase }}
+        BACKEND: ${{ inputs.backend }}
         MLF_BOOTSTRAP_PRODUCER_ATTEMPT: ${{ inputs.producer-attempt }}
         ARTIFACT_ID: ${{ inputs.artifact-id }}
         ARTIFACT_DIGEST: ${{ inputs.artifact-digest }}
@@ -31,6 +36,7 @@ runs:
       run: |
         set -euo pipefail
         [[ "$PHASE" == manager || "$PHASE" == root ]]
+        case "$BACKEND" in llvm|mlf-ncg) ;; *) echo "unsupported backend: $BACKEND" >&2; exit 2 ;; esac
         [[ "$MLF_BOOTSTRAP_PRODUCER_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
         test "$MLF_BOOTSTRAP_PRODUCER_ATTEMPT" -le "$GITHUB_RUN_ATTEMPT"
         [[ "$MANIFEST_DIGEST" =~ ^[0-9a-f]{64}$ ]]
@@ -38,4 +44,4 @@ runs:
         name="mac-bootstrap-$PHASE-$MLF_BOOTSTRAP_PRODUCER_ATTEMPT"
         tools/release/download-artifact.sh "$GITHUB_RUN_ID" "$name" "$input" "$GITHUB_SHA" "$ARTIFACT_ID" "$ARTIFACT_DIGEST"
         printf '%s  %s\n' "$MANIFEST_DIGEST" "$input/manifest.json" | shasum -a 256 -c -
-        python3 -B tools/release/bootstrap-checkpoint.py restore "$PHASE" .mlf-build/bootstrap-stage1 "$input"
+        python3 -B tools/release/bootstrap-checkpoint.py restore "$PHASE" --backend "$BACKEND" .mlf-build/bootstrap-stage1 "$input"

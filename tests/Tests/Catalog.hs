@@ -283,16 +283,10 @@ validateMatrixRowsWith port nativeBackend selected actual =
       expected
 
 validateBackendSelection :: String -> String -> [J.Json] -> Either String ()
-validateBackendSelection selectedBackend group selected =
+validateBackendSelection selectedBackend _ _ =
   ensure
-    ( S.not
-        ( eqString selectedBackend "mlf-ncg"
-            && ( eqString group "self-host"
-                   || S.any (\entry -> eqString (unitName entry) "self-host") selected
-               )
-        )
-    )
-    "self-host does not support --backend=mlf-ncg"
+    (S.elem eqString selectedBackend ["llvm", "mlf-ncg"])
+    ("unsupported native backend: " ++ selectedBackend)
 
 fixtures selected = S.map (J.getText "fixture" "") selected
 

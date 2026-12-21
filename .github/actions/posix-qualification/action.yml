@@ -14,6 +14,10 @@ inputs:
     required: false
     default: '1'
     description: Measured, memory-bounded native build parallelism
+  backend:
+    required: false
+    default: 'llvm'
+    description: Native code generation backend (llvm or mlf-ncg)
 runs:
   using: composite
   steps:
@@ -41,11 +45,13 @@ runs:
         GH_TOKEN: ${{ github.token }}
         PLATFORM: ${{ inputs.platform }}
         SOURCE_COMMIT: ${{ inputs.source }}
+        BACKEND: ${{ inputs.backend }}
       run: |
         tools/release/time-stage.sh artifact-import bash -e -o pipefail <<'SH'
+        case "$BACKEND" in llvm|mlf-ncg) ;; *) echo "unsupported backend: $BACKEND" >&2; exit 2 ;; esac
         . tools/release/native-environment.sh
         tools/release/download-artifact.sh "$GITHUB_RUN_ID" "candidate-$PLATFORM" .mlf-build/shared-candidate "$SOURCE_COMMIT"
-        tools/release/shared-candidate.sh import
+        tools/release/shared-candidate.sh import --backend="$BACKEND"
         SH
     - name: Import authenticated checked port prerequisites
       if: inputs.group == 'port'
@@ -54,12 +60,14 @@ runs:
         GH_TOKEN: ${{ github.token }}
         PLATFORM: ${{ inputs.platform }}
         SOURCE_COMMIT: ${{ inputs.source }}
+        BACKEND: ${{ inputs.backend }}
       run: |
         tools/release/time-stage.sh port-artifact-import bash -e -o pipefail <<'SH'
+        case "$BACKEND" in llvm|mlf-ncg) ;; *) echo "unsupported backend: $BACKEND" >&2; exit 2 ;; esac
         . tools/release/native-environment.sh
         for shard in StateTypes SolverReuse InferenceConformance other; do
           tools/release/download-artifact.sh "$GITHUB_RUN_ID" "prepared-$PLATFORM-port-prepare-$shard" ".mlf-build/shared-port/$shard" "$SOURCE_COMMIT"
-          tools/release/shared-port.sh import "$shard"
+          tools/release/shared-port.sh import --backend="$BACKEND" "$shard"
         done
         SH
     - name: Run complete native compiler group
@@ -68,7 +76,9 @@ runs:
         TEST_GROUP: ${{ inputs.group }}
         MLF_TEST_BUILD_JOBS: ${{ inputs.build-jobs }}
         PLATFORM: ${{ inputs.platform }}
+        BACKEND: ${{ inputs.backend }}
       run: |
+        case "$BACKEND" in llvm|mlf-ncg) ;; *) echo "unsupported backend: $BACKEND" >&2; exit 2 ;; esac
         if [ "$PLATFORM" = linux-x64 ] && [ "$TEST_GROUP" = unit ]; then
           . tools/release/native-environment.sh
           tools/release/time-stage.sh qualification python3 tools/profile/measure-process-tree.py \
@@ -78,25 +88,27 @@ runs:
             --tool .mlf-build/bin/emlf --tool .mlf-build/bin/mlfpkg \
             --tool .mlf-build/bin/mlf-build-runner --tool .mlf-build/bin/compiler-tests \
             --tool "$(command -v clang)" \
-            -- tools/release/native-ci.sh "$TEST_GROUP"
+            -- tools/release/native-ci.sh "$TEST_GROUP" "--backend=$BACKEND"
         elif [ "$TEST_GROUP" = self-host ]; then
-          tools/release/time-stage.sh qualification python3 -B tools/testing/run.py self-host-native
+          tools/release/time-stage.sh qualification python3 -B tools/testing/run.py self-host-native -- "--backend=$BACKEND"
         else
-          tools/release/time-stage.sh qualification tools/release/native-ci.sh "$TEST_GROUP"
+          tools/release/time-stage.sh qualification tools/release/native-ci.sh "$TEST_GROUP" "--backend=$BACKEND"
         fi
     - name: Qualify tuple/list compiler and native runtime supplement
       if: inputs.group == 'unit'
       shell: bash
       env:
         MLF_TEST_BUILD_JOBS: ${{ inputs.build-jobs }}
-      run: tools/release/time-stage.sh tuple-list-qualification tools/release/qualify-tuple-list.sh
+        BACKEND: ${{ inputs.backend }}
+      run: tools/release/time-stage.sh tuple-list-qualification tools/release/qualify-tuple-list.sh "--backend=$BACKEND"
     - name: Export genuine checked port build artifacts
       if: startsWith(inputs.group, 'port-prepare-')
       id: port-export
       shell: bash
       env:
         TEST_GROUP: ${{ inputs.group }}
-      run: tools/release/time-stage.sh port-artifact-export tools/release/shared-port.sh export "${TEST_GROUP#port-prepare-}"
+        BACKEND: ${{ inputs.backend }}
+      run: tools/release/time-stage.sh port-artifact-export tools/release/shared-port.sh export "--backend=$BACKEND" "${TEST_GROUP#port-prepare-}"
     - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
       if: startsWith(inputs.group, 'port-prepare-') && success()
       with:

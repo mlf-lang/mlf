@@ -6,6 +6,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -51,6 +52,7 @@ def real_clang_object(tmp_dir, target):
         'darwin-arm64': 'arm64-apple-macos',
         'linux-arm64': 'aarch64-unknown-linux-gnu',
         'linux-x86_64': 'x86_64-unknown-linux-gnu',
+        'windows-x86_64': 'x86_64-pc-windows-gnu',
     }[target]
     result = subprocess.run([clang, '--target=' + triple, '-c', str(src), '-o', str(obj)],
                             capture_output=True)
@@ -132,7 +134,7 @@ class DirectEvidenceTests(unittest.TestCase):
                     audit.object_file(path)
 
     def test_target_helpers(self):
-        self.assertEqual(audit.SUPPORTED_TARGETS, ('darwin-arm64', 'linux-arm64', 'linux-x86_64'))
+        self.assertEqual(audit.SUPPORTED_TARGETS, ('darwin-arm64', 'linux-arm64', 'linux-x86_64', 'windows-x86_64'))
         for system, machine, expected in [
                 ('Darwin', 'arm64', 'darwin-arm64'),
                 ('darwin', 'aarch64', 'darwin-arm64'),
@@ -140,14 +142,32 @@ class DirectEvidenceTests(unittest.TestCase):
                 ('linux', 'arm64', 'linux-arm64'),
                 ('Linux', 'x86_64', 'linux-x86_64'),
                 ('linux', 'AMD64', 'linux-x86_64'),
+                ('Windows', 'AMD64', 'windows-x86_64'),
+                ('windows', 'x86_64', 'windows-x86_64'),
+                ('Windows', 'arm64', None),
                 ('Darwin', 'x86_64', None),
                 ('Linux', 'riscv64', None),
-                ('Windows', 'AMD64', None),
                 (None, 'x86_64', None)]:
             with self.subTest(system=system, machine=machine):
                 self.assertEqual(audit.host_target(system, machine), expected)
         self.assertEqual(audit.target_args('darwin-arm64'), [])
         self.assertEqual(audit.target_args('linux-arm64'), ['--target', 'aarch64-unknown-linux-gnu'])
+        self.assertEqual(audit.target_args('windows-x86_64'), ['--target', 'x86_64-pc-windows-gnu'])
+        self.assertEqual(audit.OBJECT_FORMATS['windows-x86_64'], {
+            'backend': 'mlf-ncg',
+            'codegen_id': 'mlf-ncg-windows-x86_64-v1',
+            'target': 'windows-x86_64',
+            'cpu': 'x86-64-v2',
+            'layout': 'coff-64-le-amd64-v1',
+        })
+        for triple in (
+                'x86_64-pc-windows-gnu', 'x86_64-w64-windows-gnu', 'x86_64-w64-mingw32',
+                'x86_64-unknown-windows-gnu', 'x86_64-windows-gnu',
+                'amd64-pc-windows-gnu', 'amd64-w64-windows-gnu', 'amd64-w64-mingw32',
+                'amd64-unknown-windows-gnu', 'amd64-windows-gnu'):
+            self.assertEqual(audit.parse_triple(triple), 'windows-x86_64')
+        for bad in ('x86_64-pc-windows-msvc', 'aarch64-pc-windows-gnu', 'i686-w64-mingw32'):
+            self.assertIsNone(audit.parse_triple(bad))
         self.assertEqual(audit.target_args('linux-x86_64'), ['--target', 'x86_64-unknown-linux-gnu'])
         for bad in ('linux-riscv64', 'darwin-x86_64', None):
             with self.assertRaises(ValueError):
@@ -254,11 +274,13 @@ class DirectEvidenceTests(unittest.TestCase):
                 if obj is None:
                     continue
                 emitted += 1
-                self.assertEqual(audit.object_file(obj, target=target)['path'], str(obj))
+                self.assertEqual(
+                    audit.object_file(obj, target=target, strict_ncg=(target != 'windows-x86_64'))['path'],
+                    str(obj))
                 for wrong in audit.SUPPORTED_TARGETS:
                     if wrong != target:
                         with self.subTest(real=target, wrong=wrong), self.assertRaises(ValueError):
-                            audit.object_file(obj, target=wrong)
+                            audit.object_file(obj, target=wrong, strict_ncg=(wrong != 'windows-x86_64'))
             self.assertGreaterEqual(emitted, 1)
 
     def test_target_binding_and_platform_flags(self):
@@ -443,6 +465,61 @@ class DirectEvidenceTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'cpp-ncg requires a native Darwin arm64 seed'):
                         seed_builder.build(existing, 'native-tools', None, ncg=Path('/ncg'), backend=audit.CPP)
 
+    def test_build_native_seed_stage0_o2_and_ghc_jobs(self):
+        for cpus, expected in [(1, 1), (2, 2), (3, 2), (4, 4), (16, 4)]:
+            with self.subTest(cpus=cpus):
+                self.assertEqual(seed_builder.default_ghc_jobs(cpus), expected)
+        for bad_cpus in (0, -1, True, '4'):
+            with self.subTest(bad_cpus=bad_cpus), self.assertRaises(ValueError):
+                seed_builder.default_ghc_jobs(bad_cpus)
+
+        with mock.patch.object(seed_builder.os, 'sched_getaffinity', return_value={0, 1, 2}, create=True):
+            self.assertEqual(seed_builder.available_cpu_count(), 3)
+            self.assertEqual(seed_builder.default_ghc_jobs(), 2)
+        with mock.patch.object(seed_builder.os, 'sched_getaffinity', return_value=set(), create=True):
+            self.assertEqual(seed_builder.available_cpu_count(), 1)
+            self.assertEqual(seed_builder.default_ghc_jobs(), 1)
+        for cpu_count, expected_cpus, expected_jobs in [(8, 8, 4), (3, 3, 2), (None, 1, 1), (0, 1, 1)]:
+            with (self.subTest(affinity_error=cpu_count),
+                  mock.patch.object(seed_builder.os, 'sched_getaffinity',
+                                    side_effect=OSError('no affinity'), create=True),
+                  mock.patch.object(seed_builder.os, 'cpu_count', return_value=cpu_count)):
+                self.assertEqual(seed_builder.available_cpu_count(), expected_cpus)
+                self.assertEqual(seed_builder.default_ghc_jobs(), expected_jobs)
+        for cpu_count, expected_cpus, expected_jobs in [(3, 3, 2), (8, 8, 4), (None, 1, 1), (0, 1, 1)]:
+            with (self.subTest(no_affinity=cpu_count),
+                  mock.patch.object(seed_builder, 'os',
+                                    types.SimpleNamespace(cpu_count=lambda c=cpu_count: c))):
+                self.assertEqual(seed_builder.available_cpu_count(), expected_cpus)
+                self.assertEqual(seed_builder.default_ghc_jobs(), expected_jobs)
+
+        class StopAfterStage0(RuntimeError):
+            pass
+
+        for affinity, expected_jobs in [({0, 1, 2}, '2'), ({0, 1, 2, 3}, '4')]:
+            with self.subTest(build_affinity=sorted(affinity)), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'seed'
+                seen = []
+
+                def fake_run(argv, **kwargs):
+                    seen.append(argv)
+                    raise StopAfterStage0()
+
+                with (mock.patch.object(seed_builder.platform, 'system', return_value='Linux'),
+                      mock.patch.object(seed_builder.platform, 'machine', return_value='x86_64'),
+                      mock.patch.object(seed_builder.os, 'sched_getaffinity',
+                                        return_value=affinity, create=True),
+                      mock.patch.object(seed_builder.subprocess, 'check_output', return_value='0' * 40 + '\n'),
+                      mock.patch.object(seed_builder.subprocess, 'run', side_effect=fake_run)):
+                    with self.assertRaises(StopAfterStage0):
+                        seed_builder.build(output, 'native-tools', None, backend=audit.DIRECT)
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(seen[0][1:], [
+                    '-B', str(seed_builder.ROOT / 'tools/shared/build.py'),
+                    '--bootstrap-only', '--optimization', '2', '--ghc-jobs', expected_jobs,
+                    '--build-dir', str(output / 'stage0'),
+                ])
+
     def test_cold_cache_record_and_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)
@@ -507,6 +584,93 @@ class DirectEvidenceTests(unittest.TestCase):
             report['commands'].insert(1, {'cwd': tmp, **command('/external', 'program.ll', '-o', 'unit.o')})
             with self.assertRaisesRegex(ValueError, 'undeclared'):
                 audit.pack_trace(report, *args, libraries=1, programs=1)
+
+    def test_coff64_structure_positive_and_negatives(self):
+        def build_coff(machine=0x8664, timestamp=0, raw_text=b'\xc3\xe8\x00\x00\x00\x00',
+                       relocs=None, ovfl=False, sec_name=b'.text\x00\x00\x00',
+                       sym_sec=1, sym_naux=0, strtab=None, rela_off_override=None):
+            if relocs is None:
+                relocs = [(2, 0, 4)]
+            raw_off = 60
+            rela_off = raw_off + len(raw_text) if rela_off_override is None else rela_off_override
+            rel_bytes = bytearray()
+            if ovfl:
+                rel_bytes.extend(struct.pack('<IIH', len(relocs) + 1, 0, 0))
+            for va, sym, ty in relocs:
+                rel_bytes.extend(struct.pack('<IIH', va, sym, ty))
+            sym_off = max(raw_off + len(raw_text), rela_off + len(rel_bytes))
+            sym = struct.pack('<8sIHHBB', b'main\x00\x00\x00\x00', 0, sym_sec, 0x20, 2, sym_naux)
+            str_data = struct.pack('<I', 4) if strtab is None else strtab
+            nrel_field = 0xFFFF if ovfl else len(relocs)
+            sflags = 0x20 | 0x40 | (0x01000000 if ovfl else 0)
+            hdr = struct.pack('<HHIIIHH', machine, 1, timestamp, sym_off, 1, 0, 0)
+            sec = struct.pack('<8sIIIIIIHHI', sec_name, 0, 0, len(raw_text), raw_off, rela_off, 0, nrel_field, 0, sflags)
+            body = bytearray(hdr + sec + raw_text)
+            if len(body) < rela_off:
+                body.extend(b'\x00' * (rela_off - len(body)))
+            body.extend(rel_bytes)
+            if len(body) < sym_off:
+                body.extend(b'\x00' * (sym_off - len(body)))
+            body.extend(sym)
+            body.extend(str_data)
+            return bytes(body)
+
+        good = build_coff()
+        summary = audit.validate_coff64_structure('good.obj', good, strict_ncg=True)
+        self.assertEqual(summary['total_relocs'], 1)
+        self.assertEqual(summary['rel32_zero_checked'], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'good.obj'
+            p.write_bytes(good)
+            rec = audit.object_file(p, target='windows-x86_64')
+            self.assertEqual(rec['path'], str(p))
+            with self.assertRaises(ValueError):
+                audit.object_file(p, target='linux-x86_64')
+
+        ovfl_good = build_coff(relocs=[(2, 0, 4)] * 65536, ovfl=True)
+        self.assertTrue(audit.validate_coff64_structure('ovfl.obj', ovfl_good, strict_ncg=True)['sections']['.text']['overflow'])
+
+        for label, bad in [
+            ('bad-machine', build_coff(machine=0xAA64)),
+            ('nonzero-timestamp', build_coff(timestamp=123)),
+            ('nonzero-rel32', build_coff(raw_text=b'\xc3\xe8\x01\x00\x00\x00')),
+            ('overlap-relocs', build_coff(rela_off_override=61)),
+            ('bad-sym-sec', build_coff(sym_sec=9)),
+            ('aux-overflow', build_coff(sym_naux=1)),
+            ('bad-strtab-size', build_coff(strtab=struct.pack('<I', 99))),
+            ('reloc-oob', build_coff(relocs=[(4, 0, 4)])),
+            ('non-ncg-reloc', build_coff(relocs=[(2, 0, 3)])),
+            ('signed-long-sec-name', build_coff(sec_name=b'/+4\x00\x00\x00\x00\x00', strtab=struct.pack('<I', 10) + b'.text\x00')),
+            ('empty-long-sec-name', build_coff(sec_name=b'/4\x00\x00\x00\x00\x00\x00', strtab=struct.pack('<I', 5) + b'\x00')),
+        ]:
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                audit.validate_coff64_structure(label, bad, strict_ncg=True)
+
+        # 65,535 relocations without IMAGE_SCN_LNK_NRELOC_OVFL must be rejected by strict_ncg,
+        # while non-NCG callers retain compatibility for signed/empty section names.
+        no_ovfl_65535 = build_coff(relocs=[(2, 0, 4)] * 65535, ovfl=False)
+        with self.assertRaisesRegex(ValueError, '65535'):
+            audit.validate_coff64_structure('no-ovfl-65535', no_ovfl_65535, strict_ncg=True)
+        signed_sec = build_coff(sec_name=b'/+4\x00\x00\x00\x00\x00', strtab=struct.pack('<I', 10) + b'.text\x00')
+        self.assertIn('.text', audit.validate_coff64_structure('non-ncg-signed', signed_sec, strict_ncg=False)['sections'])
+
+        # Duplicate COMDAT section names are allowed only when strict_ncg=False and still fully validated.
+        raw1 = b'\xc3\xe8\x00\x00\x00\x00'
+        raw2 = b'\x90\xe8\x00\x00\x00\x00'
+        hdr2 = struct.pack('<HHIIIHH', 0x8664, 2, 0, 20 + 80 + 12 + 20, 1, 0, 0)
+        sec1 = struct.pack('<8sIIIIIIHHI', b'.text\x00\x00\x00', 0, 0, len(raw1), 100, 112, 0, 1, 0, 0x60)
+        sec2 = struct.pack('<8sIIIIIIHHI', b'.text\x00\x00\x00', 0, 0, len(raw2), 106, 122, 0, 1, 0, 0x60)
+        rel1 = struct.pack('<IIH', 2, 0, 4)
+        rel2 = struct.pack('<IIH', 2, 0, 4)
+        sym2 = struct.pack('<8sIHHBB', b'main\x00\x00\x00\x00', 0, 1, 0x20, 2, 0)
+        dup_coff = hdr2 + sec1 + sec2 + raw1 + raw2 + rel1 + rel2 + sym2 + struct.pack('<I', 4)
+        dup_summary = audit.validate_coff64_structure('dup-comdat', dup_coff, strict_ncg=False)
+        self.assertIn('.text', dup_summary['sections'])
+        self.assertIn('.text#2', dup_summary['sections'])
+        self.assertEqual(dup_summary['total_relocs'], 2)
+        with self.assertRaisesRegex(ValueError, 'duplicate section'):
+            audit.validate_coff64_structure('dup-comdat', dup_coff, strict_ncg=True)
 
 
 if __name__ == '__main__':

@@ -5,11 +5,15 @@ param(
     [Parameter(Mandatory)][string]$NativePrefix,
     [Parameter(Mandatory)][string]$Evidence,
     [Parameter(Mandatory)][string]$Output,
-    [Parameter(Mandatory)][string]$Clang
+    [Parameter(Mandatory)][string]$Clang,
+    [ValidateSet('llvm','mlf-ncg')][string]$Backend = 'llvm'
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/windows-common.ps1"
 Assert-Release $IsWindows 'Package Windows releases on native Windows PowerShell 7'
+if ($env:MLF_BACKEND -and $env:MLF_BACKEND -ne $Backend) {
+    throw "Conflicting MLF_BACKEND=$($env:MLF_BACKEND) and -Backend=$Backend"
+}
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
 $Build = (Resolve-Path -LiteralPath $Build).Path
 $NativePrefix = (Resolve-Path -LiteralPath $NativePrefix).Path
@@ -27,6 +31,13 @@ foreach ($path in (@('mlf-package.json','tests/mlf-package.json') + @(Get-ChildI
 Assert-Release ((Get-Content "$root/CHANGELOG.md" -Raw) -match "(?m)^## $([regex]::Escape($version)) ") 'Missing versioned changelog entry'
 $qualification = Read-ReleaseJson "$Evidence/release-validation.json"
 Assert-Release ($qualification.complete -eq $true -and $qualification.platform -eq 'windows-x64' -and $qualification.version -eq $version) 'Incomplete or stale Windows qualification'
+if ($Backend -eq 'mlf-ncg') {
+    Assert-Release ($qualification.backend -eq 'mlf-ncg' -and $qualification.tests.fixed_point.backend -eq 'mlf-ncg') 'Windows qualification backend is not mlf-ncg'
+    Assert-Release ($qualification.tests.fixed_point.tools.emlf.object_sha256 -match '^[0-9a-f]{64}$' -and $qualification.tests.fixed_point.tools.mlfpkg.object_sha256 -match '^[0-9a-f]{64}$') 'Missing mlf-ncg object fixed-point digests'
+    Assert-Release ($qualification.tests.integration.runner_backend -eq 'mlf-ncg' -and $qualification.tests.integration.nested_package_backend -eq 'llvm' -and $qualification.tests.parity.backend -eq 'mlf-ncg') 'Windows package runner or parity qualification backend mismatch'
+} else {
+    Assert-Release (($null -eq $qualification.backend) -or ($qualification.backend -eq 'llvm')) 'Windows qualification backend mismatch'
+}
 $compilerHash = Get-ReleaseHash "$Build/bin/emlf.exe"
 $managerHash = Get-ReleaseHash "$Build/bin/mlfpkg.exe"
 Assert-Release ($qualification.compiler_sha256 -eq $compilerHash -and $qualification.manager_sha256 -eq $managerHash) 'Release tools differ from the qualified binaries'
@@ -76,7 +87,7 @@ foreach ($relative in @('examples/io-hello.emlf','examples/modules/Main.emlf','e
 }
 Copy-Item -LiteralPath "$Evidence/release-validation.json" -Destination "$bundle/evidence"
 foreach ($file in $qualification.evidence.Keys) { Copy-Item -LiteralPath (Join-Path $Evidence $file) -Destination "$bundle/evidence" }
-$release = [ordered]@{schema_version=1;version=$version;commit=$commit;platform='windows-x64';compiler_sha256=$compilerHash;manager_sha256=$managerHash;host_helper_sha256=$qualification.helper_sha256;build_runner_sha256=$qualification.build_runner_sha256;build_runner_protocol=1;qualification='evidence/release-validation.json';compiler_parity_cases=7086;compiler_source_compilations=7075;compiler_shared_source_cases=11;compiler_runtime_executions=160;package_resolver_tests=22;package_integration_cases=29;target_dependency_cases=1;build_runner_lifecycle_cases=22;native_fixed_point=@('emlf','mlfpkg');runtime_profiles=@('compact-gc');internal_compiler_release_groups='POSIX transports; not qualified on Windows';external_tools=@('PowerShell 7 for helper scripts','MinGW-targeting Clang for native compilation')}
+$release = [ordered]@{schema_version=1;version=$version;commit=$commit;backend=$Backend;platform='windows-x64';compiler_sha256=$compilerHash;manager_sha256=$managerHash;host_helper_sha256=$qualification.helper_sha256;build_runner_sha256=$qualification.build_runner_sha256;build_runner_protocol=1;qualification='evidence/release-validation.json';compiler_parity_cases=7086;compiler_source_compilations=7075;compiler_shared_source_cases=11;compiler_runtime_executions=160;package_resolver_tests=22;package_integration_cases=29;target_dependency_cases=1;build_runner_lifecycle_cases=22;native_fixed_point=@('emlf','mlfpkg');runtime_profiles=@('compact-gc');internal_compiler_release_groups='POSIX transports; not qualified on Windows';external_tools=@('PowerShell 7 for helper scripts','MinGW-targeting Clang for native compilation')}
 Write-ReleaseJson "$bundle/release.json" $release
 [IO.File]::WriteAllText("$bundle/README.md", @'
 # MLF native Windows developer preview
@@ -103,10 +114,19 @@ internal POSIX release/benchmark groups are not qualified on Windows.
 MLF is BSD-3-Clause. Dependency notices and redistribution sources are bundled
 under licenses/ and sources/. The binaries are unsigned developer previews.
 '@ + "`n")
-& python -B "$PSScriptRoot/../testing/run.py" sdk-smoke-windows --report "$Output/smoke-framework.json" -- -Package $bundle -Clang $Clang -Output "$Output/smoke-work" | Tee-Object -FilePath "$Output/smoke.log"
+& python -B "$PSScriptRoot/../testing/run.py" sdk-smoke-windows --report "$Output/smoke-framework.json" -- -Package $bundle -Clang $Clang -Output "$Output/smoke-work" -Backend $Backend | Tee-Object -FilePath "$Output/smoke.log"
 Assert-Release ($LASTEXITCODE -eq 0) 'Windows SDK smoke adapter failed'
 Copy-Item -LiteralPath "$Output/smoke-work/verification.json" -Destination "$bundle/evidence/release-smoke.json"
 Copy-Item -LiteralPath "$Output/smoke.log" -Destination "$bundle/evidence/release-smoke.log"
+if ($Backend -eq 'mlf-ncg') {
+    $smokeReceipt = Read-ReleaseJson "$bundle/evidence/release-smoke.json"
+    $smokeReportSrc = "$Output/smoke-work/package-test-build-report.json"
+    Assert-Release (Test-Path -LiteralPath $smokeReportSrc -PathType Leaf) 'Missing Windows SDK mlf-ncg package test build report'
+    $smokeReportSha = Get-ReleaseHash $smokeReportSrc
+    Assert-Release ($smokeReceipt.package_test_report_sha256 -eq $smokeReportSha) 'Windows SDK release-smoke.json package_test_report_sha256 mismatch'
+    Copy-Item -LiteralPath $smokeReportSrc -Destination "$bundle/evidence/release-smoke-package-test-build-report.json"
+    Copy-Item -LiteralPath $smokeReportSrc -Destination "$Output/package-test-build-report.json"
+}
 $checksums = foreach ($file in (Get-ChildItem -LiteralPath $bundle -Recurse -File | Sort-Object FullName)) {
     $relative = [IO.Path]::GetRelativePath($bundle,$file.FullName).Replace('\','/')
     "$(Get-ReleaseHash $file.FullName)  $relative"

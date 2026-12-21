@@ -2,7 +2,26 @@
 # Verify the four sharded native backends qualification receipts form an exact,
 # pairwise-disjoint union covering all 53 catalog families, 541 cases, and 599 rows.
 set -euo pipefail
-dir=${1:?usage: verify-backends-evidence.sh COMPILER_TESTS_DIR [CATALOG_JSON]}
+backend=llvm
+seen_backend=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --backend=*)
+      if [ "$seen_backend" -eq 1 ]; then printf '%s\n' 'Duplicate --backend option.' >&2; exit 2; fi
+      backend=${1#--backend=}
+      case "$backend" in
+        llvm|mlf-ncg) ;;
+        *) printf 'Unsupported backend: %s\n' "$backend" >&2; exit 2 ;;
+      esac
+      seen_backend=1
+      shift
+      ;;
+    --) shift; break ;;
+    -*) printf 'Usage: %s [--backend=llvm|mlf-ncg] COMPILER_TESTS_DIR [CATALOG_JSON]\n' "$0" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+dir=${1:?usage: verify-backends-evidence.sh [--backend=llvm|mlf-ncg] COMPILER_TESTS_DIR [CATALOG_JSON]}
 catalog=${2:-tests/test-catalog.json}
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
@@ -40,6 +59,7 @@ for s in $shards; do
 
   jq -e \
     --arg group "$group" \
+    --arg backend "$backend" \
     --arg log_hash "$log_hash" \
     --arg cases_hash "$cases_hash" \
     --arg families_hash "$families_hash" \
@@ -49,6 +69,7 @@ for s in $shards; do
     .complete == true and
     .implementation == "MLF" and
     .group == $group and
+    (if $backend == "mlf-ncg" then .backend == "mlf-ncg" else (.backend // "llvm") == "llvm" end) and
     (.compiler_sha256 | digest) and
     (.manager_sha256 | digest) and
     (.runner_sha256 | digest) and
@@ -56,7 +77,7 @@ for s in $shards; do
     .driver_build.sha256 == $driver_hash and
     (.matrices | keys) == ["compact-gc"] and
     .matrices["compact-gc"].backends == 2 and
-    .matrices["compact-gc"].backend_names == ["interpreter", "llvm"] and
+    .matrices["compact-gc"].backend_names == ["interpreter", $backend] and
     (.matrices["compact-gc"].rows | type == "number" and . > 0) and
     .matrices["compact-gc"].log_sha256 == $log_hash and
     .matrices["compact-gc"].case_report_sha256 == $cases_hash and
@@ -101,10 +122,10 @@ for s in $shards; do
   ' "$report" "$cases" >/dev/null
 
   # Verify per-shard rows.jsonl matches recorded matrix row count and paired backends.
-  jq -se '
+  jq -se --arg backend "$backend" '
     .[0] as $v | .[1:] as $rows |
     ($rows | length) == $v.matrices["compact-gc"].rows and
-    ($rows | all(.backends == ["interpreter", "llvm"]))
+    ($rows | all(.backends == ["interpreter", $backend]))
   ' "$report" "$rows" >/dev/null
 
   report_files+=("$report")

@@ -96,7 +96,7 @@ jobs:
           expected=("mlf-$RELEASE_VERSION-linux-x64.tar.gz" "mlf-$RELEASE_VERSION-macos-arm64.tar.gz" "mlf-$RELEASE_VERSION-windows-x64.zip")
           test "$(find . -maxdepth 1 -type f | wc -l)" -eq 3
           for file in "${expected[@]}"; do test -s "$file"; done
-          sha256sum "${expected[@]}" > SHA256SUMS
+          python3 -B "$GITHUB_WORKSPACE/tools/release/verify-release-archives.py" --flat --version "$RELEASE_VERSION" --source "$SOURCE_COMMIT" --backend mlf-ncg --checksums-out SHA256SUMS .
           sha256sum --check --strict SHA256SUMS
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo 'Refusing to replace an existing release or its assets.' >&2
@@ -115,24 +115,21 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.metadata.outputs.source }}
-      - name: Check all three packaged source commits without publishing
+      - name: Check all three packaged source commits, backend, and digests without publishing
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_COMMIT: ${{ needs.metadata.outputs.source }}
           RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
         run: |
           set -euo pipefail
+          mkdir -p .mlf-build/validation/archives
           for platform in macos-arm64 linux-x64 windows-x64; do
             tools/release/download-artifact.sh "$GITHUB_RUN_ID" "release-$platform" ".mlf-build/validation/$platform" "$SOURCE_COMMIT"
-            name="mlf-$RELEASE_VERSION-$platform"
-            if [ "$platform" = windows-x64 ]; then
-              test "$(unzip -p ".mlf-build/validation/$platform/$name.zip" "$name/COMMIT")" = "$SOURCE_COMMIT"
-            else
-              test "$(tar -xOf ".mlf-build/validation/$platform/$name.tar.gz" "$name/COMMIT")" = "$SOURCE_COMMIT"
-            fi
+            cp ".mlf-build/validation/$platform/"* .mlf-build/validation/archives/
           done
-          find .mlf-build/validation -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec sha256sum {} + > .mlf-build/validation/SHA256SUMS
-          jq -n --arg source "$SOURCE_COMMIT" --arg run "$GITHUB_RUN_ID" '{complete:true,published:false,source:$source,run:$run,platforms:["macos-arm64","linux-x64","windows-x64"]}' > .mlf-build/validation/validation.json
+          python3 -B tools/release/verify-release-archives.py --flat --version "$RELEASE_VERSION" --source "$SOURCE_COMMIT" --backend mlf-ncg --checksums-out .mlf-build/validation/SHA256SUMS .mlf-build/validation/archives
+          (cd .mlf-build/validation/archives && sha256sum --check --strict ../SHA256SUMS)
+          jq -n --arg source "$SOURCE_COMMIT" --arg run "$GITHUB_RUN_ID" '{complete:true,published:false,backend:"mlf-ncg",source:$source,run:$run,platforms:["macos-arm64","linux-x64","windows-x64"]}' > .mlf-build/validation/validation.json
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: validation-summary

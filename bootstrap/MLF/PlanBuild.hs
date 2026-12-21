@@ -392,9 +392,10 @@ runObjectCommand retain pending session verify kind args = do
         active <- ioBind (Session.loadPlan Prepared.installCompilerPrelude plan) requireResult
         emitObjectStage target retain pending active verify False output context rest
       _ -> emitObjectStage target retain pending session verify False output context arguments
-    else if eqString kind "library-object"
-      then emitObjectStage target retain pending session verify True output context arguments
-      else O.fatal "unknown native object stage"
+    else
+      if eqString kind "library-object"
+        then emitObjectStage target retain pending session verify True output context arguments
+        else O.fatal "unknown native object stage"
   ioReturn (Right ())
 
 emitObjectStage target retain pending session verify library output context args =
@@ -679,13 +680,16 @@ publishResult b pkg name output result protected = do
       files = primary : S.append companions runner
   if S.null companions && S.null runner
     then do
-      private <- Output.allocateDirectory (privatePrefix (O.join dir ".emlf-publish-") (output : protected)) 0
-      let staged = private ++ "/program"
-      O.copy binary staged
-      actual <- fileDigest staged
-      O.require (eqString actual (J.getText "sha256" "" primary)) "staged binary changed"
-      O.move staged output
-      O.remove private
+      Output.protect output [O.join dir ".emlf-build.lock"]
+      Output.withExclusiveDirectory
+        (privatePrefix (O.join dir ".emlf-publish-") (output : protected))
+        ( \private -> do
+            let staged = private ++ "/program"
+            O.copy binary staged
+            actual <- fileDigest staged
+            O.require (eqString actual (J.getText "sha256" "" primary)) "staged binary changed"
+            O.move staged output
+        )
     else do
       let journal = dir ++ "/.emlf-publications"
       S.mapM_ (\file -> Output.protect (O.join dir (J.getText "name" "" file)) protected) files
@@ -706,11 +710,14 @@ privatePrefix prefix paths =
 publishReport path value = do
   let parent = O.parent path
   O.mkdir parent
-  staging <- Output.allocateDirectory (privatePrefix (O.join parent ".emlf-report-") [path, J.getText "output" "" value]) 0
-  let file = O.join staging "report.json"
-  writeFile file (J.render value ++ "\n")
-  O.move file path
-  O.remove staging
+  Output.protect path [O.join parent ".emlf-build.lock"]
+  Output.withExclusiveDirectory
+    (privatePrefix (O.join parent ".emlf-report-") [path, J.getText "output" "" value])
+    ( \staging -> do
+        let file = O.join staging "report.json"
+        writeFile file (J.render value ++ "\n")
+        O.move file path
+    )
 
 -- Joining an empty component normalizes away the separator. A sibling
 -- compiler-report.json must remain distinct from the compiler directory.
@@ -840,7 +847,7 @@ protectInputs (Request _ path destination compiler explicit) graph settings = do
             S.concat sources
           ]
   Output.protect destination inputs
-  case explicit of { Just report -> Output.protect report inputs; Nothing -> ioReturn () }
+  case explicit of Just report -> Output.protect report inputs; Nothing -> ioReturn ()
   ioReturn (configured, inputs)
 
 workingPaths (Request args _ destination _ explicit) settings = do

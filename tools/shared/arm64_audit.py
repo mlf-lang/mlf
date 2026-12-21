@@ -6,7 +6,7 @@ hide an undeclared assembler or Clang fallback.
 """
 
 import hashlib
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import struct
 
@@ -14,7 +14,7 @@ DIRECT = 'mlf-ncg'
 CPP = 'cpp-ncg'
 LLVM = 'llvm'
 BACKENDS = (LLVM, CPP, DIRECT)
-SUPPORTED_TARGETS = ('darwin-arm64', 'linux-arm64', 'linux-x86_64')
+SUPPORTED_TARGETS = ('darwin-arm64', 'linux-arm64', 'linux-x86_64', 'windows-x86_64')
 OBJECT_FORMATS = {
     'darwin-arm64': {
         'backend': DIRECT,
@@ -37,11 +37,19 @@ OBJECT_FORMATS = {
         'cpu': 'x86-64-v2',
         'layout': 'elf-64-le-et-rel-v1',
     },
+    'windows-x86_64': {
+        'backend': DIRECT,
+        'codegen_id': 'mlf-ncg-windows-x86_64-v1',
+        'target': 'windows-x86_64',
+        'cpu': 'x86-64-v2',
+        'layout': 'coff-64-le-amd64-v1',
+    },
 }
 _TARGET_TRIPLES = {
     'darwin-arm64': 'arm64-apple-macos',
     'linux-arm64': 'aarch64-unknown-linux-gnu',
     'linux-x86_64': 'x86_64-unknown-linux-gnu',
+    'windows-x86_64': 'x86_64-pc-windows-gnu',
 }
 DARWIN_ARM64_TRIPLE_RE = re.compile(
     r'^(arm64|aarch64)-apple-(darwin|macosx|macos)([0-9]+(\.[0-9]+)*)?$'
@@ -70,14 +78,31 @@ LINUX_X86_64_TRIPLES = frozenset((
     'amd64-pc-linux-musl',
     'amd64-linux-musl',
 ))
+WINDOWS_X86_64_TRIPLES = frozenset((
+    'x86_64-pc-windows-gnu',
+    'x86_64-w64-windows-gnu',
+    'x86_64-w64-mingw32',
+    'x86_64-unknown-windows-gnu',
+    'x86_64-windows-gnu',
+    'amd64-pc-windows-gnu',
+    'amd64-w64-windows-gnu',
+    'amd64-w64-mingw32',
+    'amd64-unknown-windows-gnu',
+    'amd64-windows-gnu',
+))
 _ELF_MACHINES = {
     'linux-arm64': 183,
     'linux-x86_64': 62,
+}
+_COFF_RELOC_WIDTHS = {
+    0: 0, 1: 8, 2: 4, 3: 4, 4: 4, 5: 4, 6: 4, 7: 4, 8: 4, 9: 4,
+    10: 2, 11: 4, 12: 1, 13: 4, 14: 4, 15: 0, 16: 4,
 }
 _PROBE_FLAGS = {
     'darwin-arm64': ((), ('-mno-outline',)),
     'linux-arm64': ((),),
     'linux-x86_64': ((), ('-fno-plt', '-march=x86-64-v3')),
+    'windows-x86_64': ((), ('-mno-incremental-linker-compatible',)),
 }
 
 
@@ -92,6 +117,8 @@ def host_target(system, machine):
         return 'linux-arm64'
     if pair in (('linux', 'x86_64'), ('linux', 'amd64')):
         return 'linux-x86_64'
+    if pair in (('windows', 'x86_64'), ('windows', 'amd64')):
+        return 'windows-x86_64'
     return None
 
 
@@ -105,6 +132,8 @@ def parse_triple(triple):
         return 'linux-arm64'
     if triple in LINUX_X86_64_TRIPLES:
         return 'linux-x86_64'
+    if triple in WINDOWS_X86_64_TRIPLES:
+        return 'windows-x86_64'
     return None
 
 
@@ -130,7 +159,158 @@ def backend_name(selected, ncg):
     return selected
 
 
-def object_file(path, *, target='darwin-arm64'):
+def _require_coff(cond, msg):
+    if not cond:
+        raise ValueError(msg)
+
+
+def validate_coff64_structure(name, data, *, strict_ncg=True):
+    """Validate PE/COFF64 x86_64 object headers, section bounds, symbols, and relocations."""
+    size = len(data)
+    _require_coff(size >= 20, f'{name}: truncated COFF header ({size} bytes)')
+    machine, nsects, timestamp, sym_off, nsyms, opt_size, chars = struct.unpack_from('<HHIIIHH', data, 0)
+    _require_coff(machine == 0x8664, f'{name}: expected AMD64 0x8664, got {machine:#x}')
+    _require_coff(nsects > 0 and opt_size == 0, f'{name}: bad nsects={nsects} opt_size={opt_size}')
+    if strict_ncg:
+        _require_coff(timestamp == 0, f'{name}: non-zero TimeDateStamp {timestamp}')
+        _require_coff(chars == 0, f'{name}: unexpected COFF characteristics {chars:#x}')
+    header_end = 20 + nsects * 40
+    _require_coff(header_end <= size, f'{name}: truncated section table')
+    _require_coff(nsyms > 0 and header_end <= sym_off and nsyms <= (size - sym_off) // 18,
+                  f'{name}: bad symbol table offset/count')
+    str_off = sym_off + nsyms * 18
+    _require_coff(size - str_off >= 4, f'{name}: truncated string table size')
+    str_size = struct.unpack_from('<I', data, str_off)[0]
+    _require_coff(4 <= str_size <= size - str_off, f'{name}: bad string table size {str_size}')
+    str_end = str_off + str_size
+
+    ranges = [(sym_off, str_end, 'symtab+strtab')]
+    sections = {}
+    reloc_tasks = []
+    for i in range(nsects):
+        off = 20 + i * 40
+        raw_name = data[off : off + 8]
+        vsize, vaddr, raw_size, raw_off, rela_off, line_off, nrel, nline, sflags = struct.unpack_from(
+            '<IIIIIIHHI', data, off + 8
+        )
+        if raw_name.startswith(b'/'):
+            soff_txt = raw_name.rstrip(b'\0')[1:].decode('ascii')
+            if strict_ncg:
+                _require_coff(bool(re.fullmatch(r'[0-9]+', soff_txt)),
+                              f'{name}: non-decimal long section name offset {soff_txt!r}')
+            soff = int(soff_txt)
+            _require_coff(4 <= soff < str_size, f'{name}: section name offset OOB {soff}')
+            nul = data.find(b'\0', str_off + soff, str_end)
+            _require_coff(nul != -1, f'{name}: unterminated section name at {soff}')
+            sec_name = data[str_off + soff : nul].decode('utf-8')
+            if strict_ncg:
+                _require_coff(len(sec_name) > 0, f'{name}: empty long section name at offset {soff}')
+        else:
+            sec_name = raw_name.rstrip(b'\0').decode('ascii')
+        if strict_ncg:
+            _require_coff(sec_name not in sections, f'{name}: duplicate section {sec_name}')
+        sec_key = sec_name if sec_name not in sections else f'{sec_name}#{i + 1}'
+        _require_coff(vsize == 0 and vaddr == 0 and line_off == 0 and nline == 0,
+                      f'{name}/{sec_key}: non-zero vaddr/line')
+        is_code = bool(sflags & 0x20)
+        is_init = bool(sflags & 0x40)
+        is_uninit = bool(sflags & 0x80)
+        ovfl = bool(sflags & 0x01000000)
+        _require_coff(not ((is_code or is_init) and is_uninit), f'{name}/{sec_key}: conflicting flags')
+        if raw_size > 0 and not (is_uninit and raw_off == 0):
+            _require_coff(header_end <= raw_off and raw_size <= size - raw_off,
+                          f'{name}/{sec_key}: raw OOB')
+            ranges.append((raw_off, raw_off + raw_size, f'{sec_key}.raw'))
+        if ovfl:
+            _require_coff(nrel == 0xFFFF and header_end <= rela_off <= size - 10,
+                          f'{name}/{sec_key}: bad overflow header')
+            s_cnt, s_sym, s_ty = struct.unpack_from('<IIH', data, rela_off)
+            _require_coff(s_cnt > 65535 and s_sym == 0 and s_ty == 0 and s_cnt <= (size - rela_off) // 10,
+                          f'{name}/{sec_key}: bad overflow sentinel {(s_cnt, s_sym, s_ty)}')
+            ranges.append((rela_off, rela_off + s_cnt * 10, f'{sec_key}.relocs'))
+            actual_relocs = s_cnt - 1
+            reloc_tasks.append((sec_key, raw_off, raw_size, rela_off + 10, actual_relocs))
+        elif nrel > 0:
+            if strict_ncg:
+                _require_coff(nrel < 0xFFFF, f'{name}/{sec_key}: 65535 relocations require IMAGE_SCN_LNK_NRELOC_OVFL')
+            _require_coff(header_end <= rela_off and nrel <= (size - rela_off) // 10,
+                          f'{name}/{sec_key}: relocs OOB')
+            ranges.append((rela_off, rela_off + nrel * 10, f'{sec_key}.relocs'))
+            actual_relocs = nrel
+            reloc_tasks.append((sec_key, raw_off, raw_size, rela_off, actual_relocs))
+        else:
+            _require_coff(rela_off == 0, f'{name}/{sec_key}: non-zero rela_off on 0 relocs')
+            actual_relocs = 0
+        sections[sec_key] = {
+            'raw_size': raw_size,
+            'relocs': actual_relocs,
+            'overflow': ovfl,
+            'reloc_types': {},
+        }
+
+    ranges.sort(key=lambda r: r[0])
+    prev_end = header_end
+    for start, end, label in ranges:
+        _require_coff(prev_end <= start < end <= size,
+                      f'{name}: overlapping range {label} ({start}, {end}) vs {prev_end}')
+        prev_end = end
+
+    aux_slots = set()
+    idx = 0
+    while idx < nsyms:
+        p = sym_off + idx * 18
+        zero, name_off = struct.unpack_from('<II', data, p)
+        sec_num = struct.unpack_from('<H', data, p + 12)[0]
+        naux = data[p + 17]
+        _require_coff(sec_num <= nsects or sec_num in (65534, 65535),
+                      f'{name}: bad sym {idx} sec_num {sec_num}')
+        _require_coff(idx + 1 + naux <= nsyms, f'{name}: sym {idx} aux overflow')
+        if zero == 0:
+            _require_coff(4 <= name_off < str_size and data.find(b'\0', str_off + name_off, str_end) != -1,
+                          f'{name}: sym {idx} long name OOB {name_off}')
+        for a in range(idx + 1, idx + 1 + naux):
+            aux_slots.add(a)
+        idx += 1 + naux
+
+    total_relocs = 0
+    rel32_zero_checked = 0
+    for sec_name, raw_off, raw_size, base, count in reloc_tasks:
+        _require_coff(raw_size > 0, f'{name}/{sec_name}: relocs on empty section')
+        type_counts = {}
+        for j in range(count):
+            r_va, r_sym, r_ty = struct.unpack_from('<IIH', data, base + j * 10)
+            _require_coff(r_ty in _COFF_RELOC_WIDTHS, f'{name}/{sec_name}: unsupported reloc type {r_ty}')
+            _require_coff(0 <= r_sym < nsyms and r_sym not in aux_slots,
+                          f'{name}/{sec_name}: bad reloc sym {r_sym}')
+            w = _COFF_RELOC_WIDTHS[r_ty]
+            if w == 0:
+                _require_coff(0 <= r_va <= raw_size, f'{name}/{sec_name}: zero-width reloc OOB {r_va}')
+            else:
+                _require_coff(0 <= r_va < raw_size and w <= raw_size - r_va,
+                              f'{name}/{sec_name}: reloc field OOB va={r_va} width={w} raw={raw_size}')
+            if strict_ncg:
+                _require_coff(r_ty in (1, 4), f'{name}/{sec_name}: unexpected NCG COFF reloc type {r_ty}')
+                if r_ty == 4:
+                    inline = data[raw_off + r_va : raw_off + r_va + 4]
+                    _require_coff(inline == b'\x00\x00\x00\x00',
+                                  f'{name}/{sec_name}: non-zero inline REL32 addend {inline.hex()} at va={r_va:#x}')
+                    rel32_zero_checked += 1
+            key = str(r_ty)
+            type_counts[key] = type_counts.get(key, 0) + 1
+        sections[sec_name]['reloc_types'] = type_counts
+        total_relocs += count
+
+    return {
+        'bytes': size,
+        'symbols': nsyms,
+        'string_table_bytes': str_size,
+        'total_relocs': total_relocs,
+        'rel32_zero_checked': rel32_zero_checked,
+        'sections': sections,
+    }
+
+
+def object_file(path, *, target='darwin-arm64', strict_ncg=True):
     """Require a newly produced object matching the selected target format."""
     target_triple(target)
     path = Path(path)
@@ -138,6 +318,10 @@ def object_file(path, *, target='darwin-arm64'):
         raise ValueError(f'missing or indirect object file: {path}')
     size = path.stat().st_size
     with path.open('rb') as stream:
+        if target == 'windows-x86_64':
+            data = stream.read()
+            validate_coff64_structure(str(path), data, strict_ncg=strict_ncg)
+            return {'path': str(path), 'sha256': hashlib.sha256(data).hexdigest()}
         if target == 'darwin-arm64':
             header = stream.read(32)
             if len(header) != 32:
@@ -219,9 +403,16 @@ def object_file(path, *, target='darwin-arm64'):
         return {'path': str(path), 'sha256': hashlib.file_digest(stream, 'sha256').hexdigest()}
 
 
-def _absolute(token):
-    path = PurePosixPath(token)
-    if not path.is_absolute() or '..' in path.parts or str(path) != token:
+def _path_cls(producer_os='posix'):
+    return PureWindowsPath if producer_os == 'windows' else PurePosixPath
+
+
+def _absolute(token, *, producer_os='posix'):
+    cls = _path_cls(producer_os)
+    path = cls(token)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError(f'noncanonical path: {token}')
+    if producer_os == 'posix' and str(path) != token:
         raise ValueError(f'noncanonical path: {token}')
     return token
 
@@ -232,7 +423,7 @@ def _option(args, key):
     return args[args.index(key) + 1]
 
 
-def emitted_object(args, compiler, *, target='darwin-arm64'):
+def emitted_object(args, compiler, *, target='darwin-arm64', producer_os='posix'):
     """Return the object kind and explicit output of one emlf command."""
     expected_target = target_args(target)
     if (len(args) < 5 or args[0] != compiler
@@ -243,11 +434,11 @@ def emitted_object(args, compiler, *, target='darwin-arm64'):
         if args[4:4 + len(expected_target)] != expected_target:
             raise ValueError(f'unexpected --target for {target} direct object emission')
         kind = 'probe'
-        _absolute(args[-1])
+        _absolute(args[-1], producer_os=producer_os)
     elif (args[1:3] == ['build', '--emit'] and args[3] in ('object', 'library-object')
           and args[4] == '--object' and args.count('--emit') == 1):
         kind = args[3]
-        _absolute(_option(args, '-o'))
+        _absolute(_option(args, '-o'), producer_os=producer_os)
         if '--object-context' in args and not re.fullmatch('[0-9a-f]{64}', _option(args, '--object-context')):
             raise ValueError('invalid object context digest')
         if any(arg.startswith('-') and arg not in
@@ -263,42 +454,64 @@ def emitted_object(args, compiler, *, target='darwin-arm64'):
             raise ValueError('unexpected --target for darwin-arm64 direct object emission')
     else:
         raise ValueError('expected explicit in-process MLF object emission')
-    path = _absolute(_option(args, '--object'))
+    path = _absolute(_option(args, '--object'), producer_os=producer_os)
     if not path.endswith('.o') or args.count(path) != 1 or any(a != path and a.endswith('.o') for a in args):
         raise ValueError('ambiguous direct output path')
     return kind, path
 
 
-def _published(path):
+def _published(path, *, producer_os='posix'):
     # mlfpkg renames a .work directory after all producer checks pass.
-    return re.sub(r'/([0-9a-f]{64})\.work-[^/]+/', r'/\g<1>/', _absolute(path))
+    checked = _absolute(path, producer_os=producer_os)
+    if producer_os == 'windows':
+        return re.sub(r'([\\/])([0-9a-f]{64})\.work-[^\\/]+([\\/])', r'\g<1>\g<2>\g<3>', checked)
+    return re.sub(r'/([0-9a-f]{64})\.work-[^/]+/', r'/\g<1>/', checked)
 
 
-def _link_flag(arg, *, target='darwin-arm64'):
+def _link_flag(arg, *, target='darwin-arm64', producer_os='posix'):
     target_triple(target)
     flags = {'-O2', '-Wno-override-module', '-lgmp', '-lm', '-lpthread', '-ldl'}
     if target == 'darwin-arm64':
         flags.add('-Wl,-stack_size,0x10000000')
-    return arg in flags or (arg.startswith(('-I/', '-L/')) and ',' not in arg)
+    elif target == 'windows-x86_64':
+        flags.update((
+            '-mno-incremental-linker-compatible',
+            '-Wl,--no-insert-timestamp',
+            '-Wl,--stack,268435456',
+            '-lshell32',
+        ))
+        if arg.endswith('libgmp.dll.a'):
+            return True
+    if arg in flags:
+        return True
+    if producer_os == 'windows':
+        return (arg.startswith(('-I', '-L')) and len(arg) > 2
+                and PureWindowsPath(arg[2:]).is_absolute() and ',' not in arg)
+    return arg.startswith(('-I/', '-L/')) and ',' not in arg
 
 
 def validate_direct(commands, compiler, clang, units, *, libraries, programs,
-                    runtime=None, runtime_source=None, target='darwin-arm64'):
+                    runtime=None, runtime_source=None, target='darwin-arm64', producer_os=None):
     """Validate fresh MLF generation, C-only runtime compilation, and every final link.
 
     Each unit pairs the file produced by emlf with the published object consumed
     by the linker. A prebuilt C runtime may be pinned instead of compiling one.
     """
     target_triple(target)
+    if producer_os is None:
+        producer_os = 'windows' if target == 'windows-x86_64' else 'posix'
+    cls = _path_cls(producer_os)
     if not compiler or not clang or compiler == clang or bool(runtime) == bool(runtime_source):
         raise ValueError('expected separate compiler, linker and runtime inputs')
     runtime_flags = {'-O2', '-std=c11'}
     if target == 'linux-x86_64':
         runtime_flags.update(('-fno-plt', '-march=x86-64-v3'))
+    elif target == 'windows-x86_64':
+        runtime_flags.add('-mno-incremental-linker-compatible')
     expected, published = {}, set()
     for unit in units:
-        source = _absolute(unit['emitted_path'])
-        path = _absolute(unit['object']['path'])
+        source = _absolute(unit['emitted_path'], producer_os=producer_os)
+        path = _absolute(unit['object']['path'], producer_os=producer_os)
         if (source in expected or path in published or not path.endswith('.o')
                 or not re.fullmatch('[0-9a-f]{64}', unit['object']['sha256'])
                 or unit.get('backend') != DIRECT):
@@ -313,7 +526,7 @@ def validate_direct(commands, compiler, clang, units, *, libraries, programs,
                 or type(command.get('exit_code')) is not int or command['exit_code'] != 0):
             raise ValueError('missing or unsuccessful direct command')
         if args[0] == compiler:
-            kind, obj = emitted_object(args, compiler, target=target)
+            kind, obj = emitted_object(args, compiler, target=target, producer_os=producer_os)
             record = expected.get(obj)
             if record is None or record[0] != kind or record[1] in ready:
                 raise ValueError('unrecorded, mismatched, or repeated object emission')
@@ -321,21 +534,26 @@ def validate_direct(commands, compiler, clang, units, *, libraries, programs,
             if kind != 'library-object':
                 roots.add(record[1])
         elif args[0] == clang and '-c' in args:
+            valid_include = (
+                (lambda a: a.startswith('-I') and len(a) > 2 and PureWindowsPath(a[2:]).is_absolute())
+                if producer_os == 'windows'
+                else (lambda a: a.startswith('-I/'))
+            )
             if (runtime is not None or args[-4:-2] != ['-c', runtime_source]
-                    or args[-2] != '-o' or PurePosixPath(args[-1]).name != 'runtime.o'
-                    or any(a not in runtime_flags and not a.startswith('-I/')
+                    or args[-2] != '-o' or cls(args[-1]).name != 'runtime.o'
+                    or any(a not in runtime_flags and not valid_include(a)
                            for a in args[1:-4])):
                 raise ValueError('Clang may compile only the declared C runtime')
-            runtime = _published(args[-1])
+            runtime = _published(args[-1], producer_os=producer_os)
         elif args[0] == clang:
-            dest = _absolute(_option(args, '-o'))
+            dest = _absolute(_option(args, '-o'), producer_os=producer_os)
             if args[-2:] != ['-o', dest] or dest in outputs or dest in published or dest == runtime:
                 raise ValueError('unexpected direct link destination')
             inputs = []
             for arg in args[1:-2]:
                 if arg.endswith('.o'):
-                    inputs.append(_absolute(arg))
-                elif not _link_flag(arg, target=target):
+                    inputs.append(_absolute(arg, producer_os=producer_os))
+                elif not _link_flag(arg, target=target, producer_os=producer_os):
                     raise ValueError(f'unapproved linker input: {arg}')
             if len(inputs) != len(set(inputs)) or inputs.count(runtime) != 1:
                 raise ValueError('expected one declared runtime and distinct linker inputs')
@@ -351,14 +569,17 @@ def validate_direct(commands, compiler, clang, units, *, libraries, programs,
         raise ValueError('incomplete direct object or link inventory')
 
 
-def validate_probe(probes, clang, *, target='darwin-arm64'):
+def validate_probe(probes, clang, *, target='darwin-arm64', producer_os=None):
     """Only the empty C translation unit may request a target-layout header."""
     target_triple(target)
+    if producer_os is None:
+        producer_os = 'windows' if target == 'windows-x86_64' else 'posix'
+    cls = _path_cls(producer_os)
     if not isinstance(probes, list) or len(probes) != 1:
         raise ValueError('expected one C platform probe')
     probe = probes[0]
     args = probe['argv']
-    source = PurePosixPath(_absolute(args[-3]))
+    source = cls(_absolute(args[-3], producer_os=producer_os))
     if (probe['exit_code'] != 0 or args[:3] != [clang, '-O2', '-Wno-override-module']
             or tuple(args[3:-7]) not in _PROBE_FLAGS[target]
             or args[-7:] != ['-S', '-emit-llvm', '-x', 'c', str(source), '-o', '-']

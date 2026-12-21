@@ -7,8 +7,13 @@ if [ "${1:-}" = --framework-list ]; then
   exec python3 -B tools/bench/framework_inventory.py
 fi
 test "$(uname -s):$(uname -m)" = Darwin:arm64
+candidate_backend=${MLF_QUALIFICATION_BACKEND:-llvm}
+case "$candidate_backend" in
+  llvm|mlf-ncg) ;;
+  *) printf 'Unsupported candidate backend: %s\n' "$candidate_backend" >&2; exit 2 ;;
+esac
 . tools/release/native-environment.sh
-tools/release/shared-candidate.sh verify
+tools/release/shared-candidate.sh verify --backend="$candidate_backend"
 python3 -B tools/testing/run.py benchmark-provenance
 output=$PWD/.mlf-build/benchmark-game
 test ! -e "$output"
@@ -78,7 +83,7 @@ MLF_BENCH_MLF_CLANG="$output/backend/clang-mlf" MLF_BENCH_STREAM_LLVM=1 MLF_BENC
   > "$output/benchmark.log" 2>&1 || status=$?
 cat "$output/benchmark.log"
 # Even a failed benchmark must not mutate any selected tool or source input.
-tools/release/shared-candidate.sh verify
+tools/release/shared-candidate.sh verify --backend="$candidate_backend"
 shasum -a 256 -c "$output/candidate-runtime.sha256"
 node tools/release/verify-benchmarks.mjs "$output/results/results.json" benchmarks/manifest.json \
   "$candidate" "$clang" "$output/backend" "$output/llvm-backend" "$output/linker-helper"

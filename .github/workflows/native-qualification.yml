@@ -15,6 +15,7 @@ permissions:
   actions: read
 env:
   GC_FREE_SPACE_DIVISOR: '1'
+  MLF_QUALIFICATION_BACKEND: 'mlf-ncg'
   # Remains serial until paired measurements establish a safe jobs=2 budget.
   MLF_TEST_BUILD_JOBS: '1'
 jobs:
@@ -59,12 +60,12 @@ jobs:
       - run: tools/release/setup-macos.sh
       - uses: ./.github/actions/macos-stage0-ghc
       - name: Build the current native seed and rebuild the manager
-        run: tools/release/timed-bootstrap.sh .mlf-build/bootstrap-stage1 --through-manager
+        run: tools/release/timed-bootstrap.sh --backend=mlf-ncg .mlf-build/bootstrap-stage1 --through-manager
       - name: Seal the manager checkpoint
         id: checkpoint
         run: |
           set -euo pipefail
-          python3 -B tools/release/bootstrap-checkpoint.py pack manager .mlf-build/bootstrap-stage1 "$RUNNER_TEMP/bootstrap-output"
+          python3 -B tools/release/bootstrap-checkpoint.py pack manager --backend mlf-ncg .mlf-build/bootstrap-stage1 "$RUNNER_TEMP/bootstrap-output"
           sha=$(shasum -a 256 "$RUNNER_TEMP/bootstrap-output/manifest.json")
           printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           printf 'manifest-digest=%s\n' "${sha%% *}" >> "$GITHUB_OUTPUT"
@@ -111,8 +112,12 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
-      manifest-digest: ${{ steps.checkpoint.outputs.manifest-digest }}
-      attempt: ${{ steps.checkpoint.outputs.attempt }}
+      manifest-digest: ${{ steps.export.outputs.manifest-digest }}
+      archive-digest: ${{ steps.export.outputs.archive-digest }}
+      attempt: ${{ steps.export.outputs.attempt }}
+      source: ${{ steps.export.outputs.source }}
+      emlf-sha256: ${{ steps.export.outputs.emlf-sha256 }}
+      mlfpkg-sha256: ${{ steps.export.outputs.mlfpkg-sha256 }}
     runs-on: macos-26
     timeout-minutes: 360
     steps:
@@ -123,26 +128,27 @@ jobs:
       - uses: ./.github/actions/restore-bootstrap-checkpoint
         with:
           phase: manager
+          backend: mlf-ncg
           producer-attempt: ${{ needs.mac-bootstrap-manager.outputs.attempt }}
           artifact-id: ${{ needs.mac-bootstrap-manager.outputs.artifact-id }}
           artifact-digest: ${{ needs.mac-bootstrap-manager.outputs.artifact-digest }}
           manifest-digest: ${{ needs.mac-bootstrap-manager.outputs.manifest-digest }}
       - name: Build and qualify the fresh root using the checked manager
         run: |
-          python3 -B tools/testing/run.py bootstrap-macos-native --report "$GITHUB_WORKSPACE/.mlf-build/mac-bootstrap-root-framework.json" -- .mlf-build/bootstrap-stage1 --from-manager
-      - name: Seal the root checkpoint
-        id: checkpoint
+          python3 -B tools/testing/run.py bootstrap-macos-native --report "$GITHUB_WORKSPACE/.mlf-build/mac-bootstrap-root-framework.json" -- --backend=mlf-ncg .mlf-build/bootstrap-stage1 --from-manager
+      - name: Verify the local root candidate and export authenticated tools
+        id: export
         run: |
           set -euo pipefail
-          python3 -B tools/release/bootstrap-checkpoint.py pack root .mlf-build/bootstrap-stage1 "$RUNNER_TEMP/bootstrap-output"
-          sha=$(shasum -a 256 "$RUNNER_TEMP/bootstrap-output/manifest.json")
-          printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          printf 'manifest-digest=%s\n' "${sha%% *}" >> "$GITHUB_OUTPUT"
+          python3 -B tools/release/bootstrap-checkpoint.py export-candidate root --backend mlf-ncg \
+            --framework-report "$GITHUB_WORKSPACE/.mlf-build/mac-bootstrap-root-framework.json" \
+            --github-output "$GITHUB_OUTPUT" \
+            .mlf-build/bootstrap-stage1 .mlf-build/mac-candidate
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         id: upload
         with:
-          name: mac-bootstrap-root-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/bootstrap-output/
+          name: mac-candidate-${{ github.run_attempt }}
+          path: .mlf-build/mac-candidate/
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
@@ -153,43 +159,8 @@ jobs:
           include-hidden-files: true
           path: *bootstrap-diagnostic-paths
           retention-days: 14
-  mac-bootstrap:
-    needs: [metadata, mac-bootstrap-root]
-    runs-on: macos-26
-    timeout-minutes: 360
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.metadata.outputs.source }}
-      - run: tools/release/setup-macos.sh
-      - uses: ./.github/actions/restore-bootstrap-checkpoint
-        with:
-          phase: root
-          producer-attempt: ${{ needs.mac-bootstrap-root.outputs.attempt }}
-          artifact-id: ${{ needs.mac-bootstrap-root.outputs.artifact-id }}
-          artifact-digest: ${{ needs.mac-bootstrap-root.outputs.artifact-digest }}
-          manifest-digest: ${{ needs.mac-bootstrap-root.outputs.manifest-digest }}
-      - name: Export checked LLVM for native Linux and Windows bootstraps
-        run: tools/release/export-bootstrap-llvm.sh .mlf-build/bootstrap-stage1
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: portable-llvm
-          path: .mlf-build/portable-llvm/
-          retention-days: 14
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: mac-candidate
-          path: .mlf-build/mac-candidate/
-          retention-days: 14
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: always()
-        with:
-          name: platform-bootstrap-diagnostics
-          include-hidden-files: true
-          path: *bootstrap-diagnostic-paths
-          retention-days: 14
   mac-prerequisites:
-    needs: [metadata, mac-bootstrap]
+    needs: [metadata, mac-bootstrap-root]
     runs-on: macos-26
     timeout-minutes: 360
     steps:
@@ -211,28 +182,48 @@ jobs:
             test -x "$llvm_bin/llvm-profdata"
             echo "$llvm_bin" >> "$GITHUB_PATH"
           fi
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: mac-candidate
-          path: .mlf-build/mac-candidate
+      - name: Download and authenticate the macOS root candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ needs.metadata.outputs.source }}
+          EXPECTED_SOURCE: ${{ needs.mac-bootstrap-root.outputs.source }}
+          PRODUCER_ATTEMPT: ${{ needs.mac-bootstrap-root.outputs.attempt }}
+          ARTIFACT_ID: ${{ needs.mac-bootstrap-root.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ needs.mac-bootstrap-root.outputs.artifact-digest }}
+          MANIFEST_DIGEST: ${{ needs.mac-bootstrap-root.outputs.manifest-digest }}
+          ARCHIVE_DIGEST: ${{ needs.mac-bootstrap-root.outputs.archive-digest }}
+          EMLF_SHA256: ${{ needs.mac-bootstrap-root.outputs.emlf-sha256 }}
+          MLFPKG_SHA256: ${{ needs.mac-bootstrap-root.outputs.mlfpkg-sha256 }}
+        run: |
+          set -euo pipefail
+          test "$EXPECTED_SOURCE" = "$SOURCE_COMMIT"
+          tools/release/download-artifact.sh "$GITHUB_RUN_ID" "mac-candidate-$PRODUCER_ATTEMPT" .mlf-build/mac-candidate-bundle "$SOURCE_COMMIT" "$ARTIFACT_ID" "$ARTIFACT_DIGEST"
+          python3 -B tools/release/bootstrap-checkpoint.py verify-candidate root --backend mlf-ncg \
+            --expected-source "$EXPECTED_SOURCE" \
+            --expected-attempt "$PRODUCER_ATTEMPT" \
+            --expected-manifest-digest "$MANIFEST_DIGEST" \
+            --expected-archive-digest "$ARCHIVE_DIGEST" \
+            --expected-emlf-sha256 "$EMLF_SHA256" \
+            --expected-mlfpkg-sha256 "$MLFPKG_SHA256" \
+            --extract-to .mlf-build/mac-candidate \
+            .mlf-build/mac-candidate-bundle
       - name: Build the macOS qualification candidate once
         run: |
-          tar -xzf .mlf-build/mac-candidate/tools.tar.gz -C .mlf-build/mac-candidate
           export MLF_COMPILER="$PWD/.mlf-build/mac-candidate/bin/emlf"
           export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/mac-candidate/bin/mlfpkg"
           . tools/release/native-environment.sh
-          ./mlfpkg --runtime "$PWD/runtime/mlf_runtime.c" --timeout 21600 --locked build
+          ./mlfpkg --runtime "$PWD/runtime/mlf_runtime.c" --backend=mlf-ncg --timeout 21600 --locked build
       - name: Build final-compiler campaign runner and shared prerequisites
-        run: tools/release/prepare-qualification.sh
+        run: tools/release/prepare-qualification.sh --backend=mlf-ncg
       - name: Preserve the direct CLI and package-cache smoke checks
         run: |
           set -euo pipefail
           . tools/release/native-environment.sh
           export MLF_BUILD_RUNNER="$PWD/.mlf-build/bin/mlf-build-runner"
-          python3 -B tools/testing/run.py candidate-smoke-cli -- "$PWD/.mlf-build/bin/emlf" .mlf-build/candidate-smoke/cli
-          python3 -B tools/testing/run.py candidate-smoke-packages -- "$PWD/.mlf-build/bin/emlf" "$PWD/.mlf-build/bin/mlfpkg" .mlf-build/candidate-smoke/packages
+          python3 -B tools/testing/run.py candidate-smoke-cli -- --backend=mlf-ncg "$PWD/.mlf-build/bin/emlf" .mlf-build/candidate-smoke/cli
+          python3 -B tools/testing/run.py candidate-smoke-packages -- --backend=mlf-ncg "$PWD/.mlf-build/bin/emlf" "$PWD/.mlf-build/bin/mlfpkg" .mlf-build/candidate-smoke/packages
       - name: Verify and archive genuine native outputs
-        run: tools/release/shared-candidate.sh export
+        run: tools/release/shared-candidate.sh export --backend=mlf-ncg
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: candidate-macos-arm64
@@ -254,13 +245,23 @@ jobs:
             .mlf-build/test-framework/
           retention-days: 14
   linux-candidate:
-    needs: [metadata, mac-bootstrap]
+    needs: [metadata]
+    outputs:
+      win64-seed-artifact-id: ${{ steps.win64_seed_upload.outputs.artifact-id }}
+      win64-seed-artifact-digest: ${{ steps.win64_seed_upload.outputs.artifact-digest }}
+      win64-seed-manifest-sha256: ${{ steps.win64_seed.outputs.manifest-sha256 }}
+      win64-seed-source: ${{ steps.win64_seed.outputs.source }}
+      win64-seed-attempt: ${{ steps.win64_seed.outputs.attempt }}
+      win64-seed-producer-emlf-sha256: ${{ steps.win64_seed.outputs.producer-emlf-sha256 }}
+      win64-seed-emlf-obj-sha256: ${{ steps.win64_seed.outputs.emlf-obj-sha256 }}
+      win64-seed-mlfpkg-obj-sha256: ${{ steps.win64_seed.outputs.mlfpkg-obj-sha256 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.metadata.outputs.source }}
+      - uses: ./.github/actions/shared-ghc-install
       - name: Native dependencies
         env:
           PLATFORM: linux-x64
@@ -276,23 +277,54 @@ jobs:
             test -x "$llvm_bin/llvm-profdata"
             echo "$llvm_bin" >> "$GITHUB_PATH"
           fi
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: portable-llvm
-          path: .mlf-build/portable-llvm
-      - name: Build the Linux candidate once from verified LLVM
+      - name: Cold-bootstrap the Linux mlf-ncg seed, manager, and workspace candidate
         run: |
+          set -euo pipefail
           . tools/release/native-environment.sh
-          python3 -B tools/testing/run.py bootstrap-linux-llvm -- .mlf-build/portable-llvm .mlf-build/linux-bootstrap .mlf-build
+          build="$PWD/.mlf-build/linux-bootstrap"
+          test ! -e "$build/seed"
+          test ! -e "$build/manager-bootstrap"
+          test ! -e "$PWD/.mlf-build/bin"
+          python3 -B tools/shared/build_native_seed.py --backend=mlf-ncg "$build/seed"
+          seed_compiler=$(cat "$build/seed/compiler.path")
+          seed_manager=$(cat "$build/seed/manager.path")
+          test -x "$seed_compiler"
+          test -x "$seed_manager"
+          MLF_COMPILER="$seed_compiler" MLF_PACKAGE_MANAGER="$seed_manager" \
+            tools/release/bootstrap-manager.sh --backend=mlf-ncg "$build/manager-bootstrap"
+          fresh_compiler=$(cat "$build/manager-bootstrap/compiler.path")
+          fresh_manager=$(cat "$build/manager-bootstrap/manager.path")
+          test -x "$fresh_compiler"
+          test -x "$fresh_manager"
+          jq -e '.complete == true and .backend == "mlf-ncg" and .build_runner_protocol == 1' "$build/manager-bootstrap/bootstrap.json" >/dev/null
+          test "$(sha256sum "$fresh_compiler" | awk '{print $1}')" = "$(jq -er '.compiler_sha256' "$build/manager-bootstrap/bootstrap.json")"
+          test "$(sha256sum "$fresh_manager" | awk '{print $1}')" = "$(jq -er '.manager_sha256' "$build/manager-bootstrap/bootstrap.json")"
+          test "$("$(dirname -- "$fresh_manager")/mlf-build-runner" --protocol-version)" = 1
+          "$fresh_manager" --compiler "$fresh_compiler" --clang "$(command -v clang)" \
+            --runtime "$PWD/runtime/mlf_runtime.c" --backend=mlf-ncg \
+            --timeout 21600 --locked --build-dir "$PWD/.mlf-build" build
       - name: Build final-compiler campaign runner and shared prerequisites
-        run: tools/release/prepare-qualification.sh
+        run: tools/release/prepare-qualification.sh --backend=mlf-ncg
       - name: Verify and archive genuine native outputs
-        run: tools/release/shared-candidate.sh export
+        run: tools/release/shared-candidate.sh export --backend=mlf-ncg
+      - name: Cross-emit and audit Windows x86_64 COFF64 seed bundle
+        id: win64_seed
+        run: |
+          set -euo pipefail
+          python3 -B tools/release/windows-cross-seed.py emit .mlf-build .mlf-build/windows-coff-seed --github-output "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: candidate-linux-x64
           path: .mlf-build/shared-candidate/
           compression-level: 0
+          retention-days: 14
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        id: win64_seed_upload
+        with:
+          name: windows-coff-seed-${{ github.run_attempt }}
+          path: .mlf-build/windows-coff-seed/
+          compression-level: 0
+          if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
@@ -305,6 +337,8 @@ jobs:
             .mlf-build/prerequisites/compiler-tests/commands/*.stderr
             .mlf-build/prerequisites/tests/build-report.json
             .mlf-build/prerequisites/tests/commands/*.stderr
+            .mlf-build/windows-coff-seed/manifest.json
+            .mlf-build/windows-coff-seed/SHA256SUMS
           retention-days: 14
   mac-port-preparation:
     name: macos-arm64 prepare port ${{ matrix.shard }}
@@ -323,6 +357,7 @@ jobs:
         with:
           platform: macos-arm64
           build-jobs: '1'
+          backend: mlf-ncg
           group: port-prepare-${{ matrix.shard }}
           source: ${{ needs.metadata.outputs.source }}
   mac-port:
@@ -338,6 +373,7 @@ jobs:
         with:
           platform: macos-arm64
           build-jobs: '1'
+          backend: mlf-ncg
           group: port
           source: ${{ needs.metadata.outputs.source }}
   mac-unit:
@@ -353,6 +389,7 @@ jobs:
         with:
           platform: macos-arm64
           build-jobs: '1'
+          backend: mlf-ncg
           group: unit
           source: ${{ needs.metadata.outputs.source }}
   mac-started:
@@ -377,6 +414,7 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         group: [backends-shard-1, backends-shard-2, backends-shard-3, backends-shard-4, parity, packages, self-host]
     steps:
@@ -387,6 +425,7 @@ jobs:
         with:
           platform: macos-arm64
           build-jobs: '1'
+          backend: mlf-ncg
           group: ${{ matrix.group }}
           source: ${{ needs.metadata.outputs.source }}
   linux-port-preparation:
@@ -406,6 +445,7 @@ jobs:
         with:
           platform: linux-x64
           build-jobs: '1'
+          backend: mlf-ncg
           group: port-prepare-${{ matrix.shard }}
           source: ${{ needs.metadata.outputs.source }}
   linux-port:
@@ -421,6 +461,7 @@ jobs:
         with:
           platform: linux-x64
           build-jobs: '1'
+          backend: mlf-ncg
           group: port
           source: ${{ needs.metadata.outputs.source }}
   linux-tests:
@@ -430,6 +471,7 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      max-parallel: 5
       matrix:
         group: [unit, backends-shard-1, backends-shard-2, backends-shard-3, backends-shard-4, parity, packages, self-host]
     steps:
@@ -440,6 +482,7 @@ jobs:
         with:
           platform: linux-x64
           build-jobs: '1'
+          backend: mlf-ncg
           group: ${{ matrix.group }}
           source: ${{ needs.metadata.outputs.source }}
   mac-package:
@@ -488,7 +531,7 @@ jobs:
           done
       - name: Verify six groups and test the relocated installation
         run: |
-          tools/release/package.sh .mlf-build/release-input .mlf-build/release
+          tools/release/package.sh --backend=mlf-ncg .mlf-build/release-input .mlf-build/release
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-macos-arm64
@@ -546,7 +589,7 @@ jobs:
           done
       - name: Verify six groups and test the relocated installation
         run: |
-          tools/release/package.sh .mlf-build/release-input .mlf-build/release
+          tools/release/package.sh --backend=mlf-ncg .mlf-build/release-input .mlf-build/release
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-linux-x64
@@ -559,12 +602,13 @@ jobs:
           path: .mlf-build/release/smoke-framework*.json*
           retention-days: 14
   windows-bootstrap:
-    needs: [metadata, mac-bootstrap]
+    needs: [metadata, linux-candidate]
     runs-on: windows-2025
     timeout-minutes: 360
     outputs:
       artifact-id: ${{ steps.checkpoint.outputs.artifact-id }}
       sha256: ${{ steps.pack.outputs.sha256 }}
+      audit-sha256: ${{ steps.pack.outputs.audit-sha256 }}
     defaults:
       run:
         shell: pwsh
@@ -574,17 +618,31 @@ jobs:
           ref: ${{ needs.metadata.outputs.source }}
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: portable-llvm
-          path: .mlf-build/portable-llvm
+          artifact-ids: ${{ needs.linux-candidate.outputs.win64-seed-artifact-id }}
+          merge-multiple: true
+          path: .mlf-build/windows-coff-seed
       - name: Install pinned native Windows dependencies
         run: tools/release/setup-windows.ps1 -Output .mlf-build/windows-dependencies
-      - name: Bootstrap and self-build both native Windows tools
-        run: python -B tools/testing/run.py bootstrap-windows-llvm -- -Seed .mlf-build/portable-llvm -NativePrefix $env:MLF_NATIVE_PREFIX -Clang $env:MLF_CLANG -Output .mlf-build/windows-native
-      - name: Collect the native tools and their fixed-point inputs
+      - name: Bootstrap, self-build, and pre-pack audit both native Windows tools
+        env:
+          MLF_BACKEND: mlf-ncg
+          EXPECTED_COMMIT: ${{ needs.linux-candidate.outputs.win64-seed-source }}
+          EXPECTED_MANIFEST_SHA256: ${{ needs.linux-candidate.outputs.win64-seed-manifest-sha256 }}
+          EXPECTED_PRODUCER_EMLF_SHA256: ${{ needs.linux-candidate.outputs.win64-seed-producer-emlf-sha256 }}
+          EXPECTED_ATTEMPT: ${{ needs.linux-candidate.outputs.win64-seed-attempt }}
+          EXPECTED_EMLF_OBJ_SHA256: ${{ needs.linux-candidate.outputs.win64-seed-emlf-obj-sha256 }}
+          EXPECTED_MLFPKG_OBJ_SHA256: ${{ needs.linux-candidate.outputs.win64-seed-mlfpkg-obj-sha256 }}
+        run: |
+          if ($env:EXPECTED_COMMIT -ne '${{ needs.metadata.outputs.source }}') { throw 'Cross-seed commit mismatch' }
+          python -B tools/testing/run.py bootstrap-windows-ncg -- -Backend mlf-ncg -Seed .mlf-build/windows-coff-seed -NativePrefix $env:MLF_NATIVE_PREFIX -Clang $env:MLF_CLANG -Output .mlf-build/windows-native -ExpectedCommit $env:EXPECTED_COMMIT -ExpectedManifestSha256 $env:EXPECTED_MANIFEST_SHA256 -ExpectedProducerEmlfSha256 $env:EXPECTED_PRODUCER_EMLF_SHA256 -ExpectedAttempt $env:EXPECTED_ATTEMPT -ExpectedEmlfObjSha256 $env:EXPECTED_EMLF_OBJ_SHA256 -ExpectedMlfpkgObjSha256 $env:EXPECTED_MLFPKG_OBJ_SHA256
+      - name: Collect the native tools and their audited fixed-point inputs
         id: pack
         run: |
           $root = '.mlf-build/windows-native'
-          $files = foreach ($stage in 'stage1','stage2') {
+          $auditPath = "$root/bootstrap-audit.json"
+          if (!(Test-Path -LiteralPath $auditPath -PathType Leaf)) { throw 'Missing bootstrap-audit.json' }
+          $files = @('seed/COFF-MANIFEST.json','seed/COFF-SHA256SUMS','seed/seed-provenance.json','manager-bootstrap/bootstrap.json','bootstrap-audit.json')
+          $files += foreach ($stage in 'stage1','stage2') {
             "$stage/build-report.json"
             $report = Get-Content "$root/$stage/build-report.json" -Raw | ConvertFrom-Json
             foreach ($name in 'emlf','mlfpkg') {
@@ -592,7 +650,8 @@ jobs:
               if ($targets.Count -ne 1 -or $targets[0].key -cnotmatch '^[0-9a-f]{64}$') { throw "Missing unique $stage/$name build" }
               "$stage/bin/$name.exe"
               "$stage/cache/$($targets[0].key)/program.exe"
-              "$stage/cache/$($targets[0].key)/program.ll"
+              "$stage/cache/$($targets[0].key)/program.o"
+              "$stage/cache/$($targets[0].key)/artifact.json"
             }
           }
           $files += 'stage2/bin/mlf-host.exe','stage2/bin/mlf-build-runner.exe'
@@ -600,6 +659,7 @@ jobs:
           tar -cf $archive -C $root @files
           if ($LASTEXITCODE) { throw 'Could not archive both Windows stages' }
           "sha256=$((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash)" >> $env:GITHUB_OUTPUT
+          "audit-sha256=$((Get-FileHash -LiteralPath $auditPath -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         id: checkpoint
         with:
@@ -638,19 +698,26 @@ jobs:
       - name: Verify and restore both native Windows stages
         env:
           CHECKPOINT_SHA256: ${{ needs.windows-bootstrap.outputs.sha256 }}
+          AUDIT_SHA256: ${{ needs.windows-bootstrap.outputs.audit-sha256 }}
         run: |
           $archive = "$env:RUNNER_TEMP/windows-checkpoint/windows-tools.tar"
           if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $env:CHECKPOINT_SHA256) { throw 'Windows checkpoint digest mismatch' }
           $root = New-Item -ItemType Directory -Path .mlf-build/windows-native -Force
           tar -xf $archive -C $root.FullName
           if ($LASTEXITCODE) { throw 'Could not restore the Windows bootstrap checkpoint' }
+          if ((Get-FileHash -LiteralPath "$($root.FullName)/bootstrap-audit.json" -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:AUDIT_SHA256) { throw 'Windows bootstrap audit digest mismatch' }
       - name: Install pinned native Windows dependencies
         run: tools/release/setup-windows.ps1 -Output .mlf-build/windows-dependencies
       - name: Qualify exact Windows candidate and independent oracles
-        run: python -B tools/testing/run.py windows-release-qualification -- -Stage1 .mlf-build/windows-native/stage1 -Stage2 .mlf-build/windows-native/stage2 -NativePrefix $env:MLF_NATIVE_PREFIX -Clang $env:MLF_CLANG -Output .mlf-build/windows-evidence
+        env:
+          MLF_BACKEND: mlf-ncg
+          AUDIT_SHA256: ${{ needs.windows-bootstrap.outputs.audit-sha256 }}
+        run: python -B tools/testing/run.py windows-release-qualification -- -Stage1 .mlf-build/windows-native/stage1 -Stage2 .mlf-build/windows-native/stage2 -NativePrefix $env:MLF_NATIVE_PREFIX -Clang $env:MLF_CLANG -Output .mlf-build/windows-evidence -Backend mlf-ncg -ExpectedAuditSha256 $env:AUDIT_SHA256
       - name: Package and relocate Windows SDK
         if: inputs.build_packages
-        run: tools/release/package-windows.ps1 -Build .mlf-build/windows-native/stage2 -NativePrefix $env:MLF_NATIVE_PREFIX -Evidence .mlf-build/windows-evidence -Clang $env:MLF_CLANG -Output .mlf-build/windows-release
+        env:
+          MLF_BACKEND: mlf-ncg
+        run: tools/release/package-windows.ps1 -Build .mlf-build/windows-native/stage2 -NativePrefix $env:MLF_NATIVE_PREFIX -Evidence .mlf-build/windows-evidence -Clang $env:MLF_CLANG -Output .mlf-build/windows-release -Backend mlf-ncg
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: inputs.build_packages
         with:
@@ -669,6 +736,8 @@ jobs:
             .mlf-build/windows-evidence/**/*.err
             .mlf-build/windows-evidence/**/*.stderr
             .mlf-build/windows-release/smoke-framework*.json*
+            .mlf-build/windows-release/smoke-work/package-test-build-report.json
+            .mlf-build/windows-release/smoke-work/verification.json
           retention-days: 14
   benchmark-game:
     name: Complete Benchmark Game (macos-arm64)
@@ -691,7 +760,7 @@ jobs:
           set -euo pipefail
           . tools/release/native-environment.sh
           tools/release/download-artifact.sh "$GITHUB_RUN_ID" candidate-macos-arm64 .mlf-build/shared-candidate "$SOURCE_COMMIT"
-          tools/release/shared-candidate.sh import
+          tools/release/shared-candidate.sh import --backend=mlf-ncg
       - name: Run all ten workloads, correctness checks and 3x/2x performance gates
         env:
           GH_TOKEN: ${{ github.token }}
@@ -713,7 +782,7 @@ jobs:
   qualification-gate:
     name: Complete qualification gate
     if: always()
-    needs: [metadata, mac-bootstrap-manager, mac-bootstrap-root, mac-bootstrap, mac-prerequisites, linux-candidate, mac-port-preparation, mac-port, mac-unit, mac-started, mac-tests, linux-port-preparation, linux-port, linux-tests, windows, benchmark-game]
+    needs: [metadata, mac-bootstrap-manager, mac-bootstrap-root, mac-prerequisites, linux-candidate, mac-port-preparation, mac-port, mac-unit, mac-started, mac-tests, linux-port-preparation, linux-port, linux-tests, windows, benchmark-game]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

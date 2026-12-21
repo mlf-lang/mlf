@@ -62,6 +62,8 @@ python3 -B tools/testing/run.py --batch \
   release-fetch-seed \
   release-pinned-seed \
   release-bootstrap-checkpoint \
+  release-windows-cross-seed \
+  release-package-controls \
   release-portable-llvm \
   release-pr-gate \
   benchmark-gate-controls \
@@ -96,5 +98,7 @@ python3 -B tools/testing/run.py --batch \
 python3 -B tools/testing/run.py --python-optimization --batch \
   python-testing-backend-suite-cache \
   python-shared-darwin-toolchain \
-  python-frozen-build-benchmark
+  python-frozen-build-benchmark \
+  release-windows-cross-seed \
+  release-package-controls
 printf 'Release metadata and shell syntax passed for %s.\n' "$(cat VERSION)"

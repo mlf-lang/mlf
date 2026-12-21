@@ -16,6 +16,7 @@ GHC = "MLF/shared-haskell-v1 GHC"
 NATIVE = "MLF/shared-haskell-v1 native-MLF"
 BUDGET = 5_500_000_000
 BACKENDS = ("llvm", "mlf-ncg")
+VALID_GHC_JOBS = ("1", "2", "4")
 UNIT_KEYS = (
     "backend", "crate_id", "kind", "key", "object", "emitted_path", "codegen",
     "runtime_abi", "export_abi", "data_layout", "exports_sha256",
@@ -316,9 +317,19 @@ def verify(build, producer, expected_backend="llvm"):
             and native["commands"] and all(c["exit_code"] == 0 for c in native["commands"]),
             "current cold seed producer required")
     commands = native["commands"]
-    require(commands[0]["argv"][1:] == ["-B", str(source/"tools/shared/build.py"), "--bootstrap-only",
-            "--build-dir", str(orig_seed/"stage0")] and all(c["cwd"] == str(source) for c in commands),
-            "missing cold GHC invocation")
+    stage0_argv = commands[0].get("argv")
+    require(
+        isinstance(stage0_argv, list) and len(stage0_argv) == 10
+        and type(stage0_argv[0]) is str and bool(stage0_argv[0])
+        and stage0_argv[1:7] == [
+            "-B", str(source / "tools/shared/build.py"), "--bootstrap-only",
+            "--optimization", "2", "--ghc-jobs",
+        ]
+        and type(stage0_argv[7]) is str and stage0_argv[7] in VALID_GHC_JOBS
+        and stage0_argv[8:] == ["--build-dir", str(orig_seed / "stage0")]
+        and all(c["cwd"] == str(source) for c in commands),
+        "missing cold GHC invocation",
+    )
     modules = {m['module']: m['path'] for m in read(repo/"shared-sources.json")['modules']}
     require(modules.keys() == ghc["shared_inputs"].keys(), "incomplete GHC source inventory")
     for name, rel in modules.items():

@@ -1236,7 +1236,7 @@ prepareClassesInBody newtypes bodyOpt signature conventions config imported valu
 -- stdlib growth from inflating every group's candidate environment.
 activeInstanceMask entries checkedInstances names externalSchemes methodEnv generation context rootBody =
   let dictToClass = M.fromList compareString (map (\(cls, Info _ dict _ _ _) -> (dict, cls)) entries)
-      addAll acc xs = foldlStrict (\set item -> S.insert compareString item set) acc xs
+      addAll acc xs = seq acc (foldlStrict (\set item -> S.insert compareString item set) acc xs)
       varClasses name = case M.lookup compareString name methodEnv of
         Just (_, cs) -> cs
         Nothing -> []
@@ -1277,68 +1277,77 @@ activeInstanceMask entries checkedInstances names externalSchemes methodEnv gene
         SInfixPatternChain first items -> append (patternClasses first) (concatMap (\(_, p) -> patternClasses p) items)
         SRecordPattern _ fields -> concatMap (\(_, p) -> patternClasses p) fields
         _ -> []
-      walk acc pending = case pending of
-        [] -> acc
-        expr : rest -> case expr of
-          SVar n -> walk (addAll acc (varClasses n)) rest
-          SGlobal i n -> walk (addAll acc (slotClasses i n)) rest
-          SApp a b -> walk acc (a : b : rest)
-          SLet _ a b -> walk acc (a : b : rest)
-          SLocalLet _ a b -> walk acc (a : b : rest)
-          SLam _ ann b -> walk (addAll acc (maybeAnnPredicates ann)) (b : rest)
-          SLocalLambda _ ann b -> walk (addAll acc (maybeAnnPredicates ann)) (b : rest)
-          SAnn b ann -> walk (addAll acc (annPredicates ann)) (b : rest)
-          SSignature b ann -> walk (addAll acc (annPredicates ann)) (b : rest)
-          SChecked ty b -> walk (addAll acc (typePredicates ty)) (b : rest)
-          SLetRec defs b ->
-            let acc1 = foldlStrict (\s (_, mode, _) -> addAll s (modePredicates mode)) acc defs
-                next = foldr (\(_, _, rhs) tl -> rhs : tl) (b : rest) defs
-             in walk acc1 next
-          SLocalRec defs b ->
-            let acc1 = foldlStrict (\s (_, mode, _) -> addAll s (modePredicates mode)) acc defs
-                next = foldr (\(_, _, rhs) tl -> rhs : tl) (b : rest) defs
-             in walk acc1 next
-          SCase subj alts ->
-            let acc1 = foldlStrict (\s (SAlternative p _) -> addAll s (patternClasses p)) acc alts
-                next = foldr (\(SAlternative _ b) tl -> b : tl) rest alts
-             in walk acc1 (subj : next)
-          SEquations rows ->
-            let acc1 = foldlStrict (\s (ps, _) -> addAll s (concatMap patternClasses ps)) acc rows
-                next = foldr (\(_, b) tl -> b : tl) rest rows
-             in walk acc1 next
-          SWanted dict _ -> walk (case M.lookup compareString dict dictToClass of Just c -> S.insert compareString c acc; Nothing -> acc) rest
-          SWantedRefs dict _ -> walk (case M.lookup compareString dict dictToClass of Just c -> S.insert compareString c acc; Nothing -> acc) rest
-          SWantedScope dict _ -> walk (case M.lookup compareString dict dictToClass of Just c -> S.insert compareString c acc; Nothing -> acc) rest
-          SApplyDictionaries fn dicts ->
-            let acc1 = addAll acc (refClasses fn)
-                acc2 = foldlStrict (\s d -> case M.lookup compareString d dictToClass of Just c -> S.insert compareString c s; Nothing -> s) acc1 dicts
-             in walk acc2 rest
-          SSharedBind pat a c m f -> walk (addAll acc (patternClasses pat)) (a : c : m : f : rest)
-          SDo stmts b ->
-            let acc0 = if null stmts then acc else addAll acc (append (varClasses ">>=") (append (varClasses ">>") (append (varClasses "return") (varClasses "fail"))))
-                step (s, stk) stmt = case stmt of
-                  SDoBind pat e -> (addAll s (patternClasses pat), e : stk)
-                  SDoThen e -> (s, e : stk)
-                  SDoLet _ ann e -> (addAll s (maybeAnnPredicates ann), e : stk)
-                  SDoLetRec defs -> (foldlStrict (\t (_, mode, _) -> addAll t (modePredicates mode)) s defs, foldr (\(_, _, rhs) tl -> rhs : tl) stk defs)
-                pair = foldlStrict step (acc0, b : rest) stmts
-             in walk (fst pair) (snd pair)
-          SInfixChain a items ->
-            let acc1 = foldlStrict (\s (SInfixItem op _ _, _) -> addAll s (varClasses op)) acc items
-             in walk acc1 (a : foldr (\(_, rhs) tl -> rhs : tl) rest items)
-          SLeftSection a (SInfixItem op _ _) -> walk (addAll acc (varClasses op)) (a : rest)
-          SRightSection (SInfixItem op _ _) a -> walk (addAll acc (varClasses op)) (a : rest)
-          SUnaryNeg a -> walk acc (a : rest)
-          SRecordConstruct _ fields -> walk acc (foldr (\(_, e) tl -> e : tl) rest fields)
-          SRecordUpdate a fields -> walk acc (a : foldr (\(_, e) tl -> e : tl) rest fields)
-          SGuard c b f -> walk acc (c : b : f : rest)
-          SBindDictionaries _ b -> walk acc (b : rest)
-          SGivenScope _ b -> walk acc (b : rest)
-          SDeclScope _ b -> walk acc (b : rest)
-          SSourceDefinition b -> walk acc (b : rest)
-          SCallSite _ _ b -> walk acc (b : rest)
-          SFixityScope _ b -> walk acc (b : rest)
-          _ -> walk acc rest
+      walk acc pending =
+        seq
+          acc
+          ( case pending of
+              [] -> acc
+              expr : rest -> case expr of
+                SVar n -> walk (addAll acc (varClasses n)) rest
+                SGlobal i n -> walk (addAll acc (slotClasses i n)) rest
+                SApp a b -> walk acc (a : b : rest)
+                SLet _ a b -> walk acc (a : b : rest)
+                SLocalLet _ a b -> walk acc (a : b : rest)
+                SLam _ ann b -> walk (addAll acc (maybeAnnPredicates ann)) (b : rest)
+                SLocalLambda _ ann b -> walk (addAll acc (maybeAnnPredicates ann)) (b : rest)
+                SAnn b ann -> walk (addAll acc (annPredicates ann)) (b : rest)
+                SSignature b ann -> walk (addAll acc (annPredicates ann)) (b : rest)
+                SChecked ty b -> walk (addAll acc (typePredicates ty)) (b : rest)
+                SLetRec defs b ->
+                  let acc1 = foldlStrict (\s (_, mode, _) -> addAll s (modePredicates mode)) acc defs
+                      next = foldr (\(_, _, rhs) tl -> rhs : tl) (b : rest) defs
+                   in walk acc1 next
+                SLocalRec defs b ->
+                  let acc1 = foldlStrict (\s (_, mode, _) -> addAll s (modePredicates mode)) acc defs
+                      next = foldr (\(_, _, rhs) tl -> rhs : tl) (b : rest) defs
+                   in walk acc1 next
+                SCase subj alts ->
+                  let acc1 = foldlStrict (\s (SAlternative p _) -> addAll s (patternClasses p)) acc alts
+                      next = foldr (\(SAlternative _ b) tl -> b : tl) rest alts
+                   in walk acc1 (subj : next)
+                SEquations rows ->
+                  let acc1 = foldlStrict (\s (ps, _) -> addAll s (concatMap patternClasses ps)) acc rows
+                      next = foldr (\(_, b) tl -> b : tl) rest rows
+                   in walk acc1 next
+                SWanted dict _ -> walk (case M.lookup compareString dict dictToClass of Just c -> S.insert compareString c acc; Nothing -> acc) rest
+                SWantedRefs dict _ -> walk (case M.lookup compareString dict dictToClass of Just c -> S.insert compareString c acc; Nothing -> acc) rest
+                SWantedScope dict _ -> walk (case M.lookup compareString dict dictToClass of Just c -> S.insert compareString c acc; Nothing -> acc) rest
+                SApplyDictionaries fn dicts ->
+                  let acc1 = addAll acc (refClasses fn)
+                      acc2 = foldlStrict (\s d -> case M.lookup compareString d dictToClass of Just c -> S.insert compareString c s; Nothing -> s) acc1 dicts
+                   in walk acc2 rest
+                SSharedBind pat a c m f -> walk (addAll acc (patternClasses pat)) (a : c : m : f : rest)
+                SDo stmts b ->
+                  let acc0 = if null stmts then acc else addAll acc (append (varClasses ">>=") (append (varClasses ">>") (append (varClasses "return") (varClasses "fail"))))
+                      step (s, stk) stmt = case stmt of
+                        SDoBind pat e ->
+                          let s' = addAll s (patternClasses pat)
+                           in seq s' (s', e : stk)
+                        SDoThen e -> seq s (s, e : stk)
+                        SDoLet _ ann e ->
+                          let s' = addAll s (maybeAnnPredicates ann)
+                           in seq s' (s', e : stk)
+                        SDoLetRec defs ->
+                          let s' = foldlStrict (\t (_, mode, _) -> addAll t (modePredicates mode)) s defs
+                           in seq s' (s', foldr (\(_, _, rhs) tl -> rhs : tl) stk defs)
+                   in seq acc0 (case foldlStrict step (acc0, b : rest) stmts of (nextAcc, nextPending) -> walk nextAcc nextPending)
+                SInfixChain a items ->
+                  let acc1 = foldlStrict (\s (SInfixItem op _ _, _) -> addAll s (varClasses op)) acc items
+                   in walk acc1 (a : foldr (\(_, rhs) tl -> rhs : tl) rest items)
+                SLeftSection a (SInfixItem op _ _) -> walk (addAll acc (varClasses op)) (a : rest)
+                SRightSection (SInfixItem op _ _) a -> walk (addAll acc (varClasses op)) (a : rest)
+                SUnaryNeg a -> walk acc (a : rest)
+                SRecordConstruct _ fields -> walk acc (foldr (\(_, e) tl -> e : tl) rest fields)
+                SRecordUpdate a fields -> walk acc (a : foldr (\(_, e) tl -> e : tl) rest fields)
+                SGuard c b f -> walk acc (c : b : f : rest)
+                SBindDictionaries _ b -> walk acc (b : rest)
+                SGivenScope _ b -> walk acc (b : rest)
+                SDeclScope _ b -> walk acc (b : rest)
+                SSourceDefinition b -> walk acc (b : rest)
+                SCallSite _ _ b -> walk acc (b : rest)
+                SFixityScope _ b -> walk acc (b : rest)
+                _ -> walk acc rest
+          )
       localSeeds =
         foldlStrict
           ( \acc (name, inst) ->

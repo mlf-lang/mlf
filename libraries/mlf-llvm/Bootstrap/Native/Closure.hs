@@ -203,7 +203,8 @@ stringValue text = do
         Nothing -> do
           let name = "mlf.text." ++ showInt serial
               after = M.insert compareString text name pool
-          seq after (set (Supply (serial + 1) jobs defs (Constants after ctors regs) curries refs))
+              next = serial + 1
+          seq after (seq next (set (Supply next jobs defs (Constants after ctors regs) curries refs)))
           staticData (Static.staticString name text)
           handle name
 
@@ -265,8 +266,9 @@ constantConstructor tag fields = do
             Nothing -> do
               let name = "mlf.ctor.const." ++ showInt serial
                   after = M.insert compareString key name ctors
+                  next = serial + 1
               def <- checked (Static.staticConstructor name tag (L.map datum fields))
-              seq after (set (Supply (serial + 1) jobs (def : defs) (Constants texts after regs) curries refs))
+              seq after (seq next (set (Supply next jobs (def : defs) (Constants texts after regs) curries refs)))
               result name
 
 -- Match the bounded static textToChars representation of the LLVM path.

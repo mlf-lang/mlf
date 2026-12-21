@@ -27,7 +27,7 @@ import MLF.Primitive
 data Fresh a = Fresh (Int -> (a, Int))
 
 runFresh :: forall a. Fresh a -> Int -> (a, Int)
-runFresh (Fresh f) seed = f seed
+runFresh (Fresh f) seed = seq seed (f seed)
 
 freshPure :: forall a. a -> Fresh a
 freshPure value = Fresh (\seed -> (value, seed))
@@ -37,7 +37,7 @@ freshBind action next =
   Fresh
     ( \seed ->
         case runFresh action seed of
-          (value, after) -> runFresh (next value) after
+          (value, after) -> seq after (runFresh (next value) after)
     )
 
 instance Functor Fresh where
@@ -52,7 +52,12 @@ instance Monad Fresh where
   (>>=) = freshBind
 
 freshName :: Fresh XName
-freshName = Fresh (\seed -> (XName seed "native", L.advanceIdentity seed 1))
+freshName =
+  Fresh
+    ( \seed ->
+        let next = L.advanceIdentity seed 1
+         in seq next (XName seed "native", next)
+    )
 
 nameId :: XName -> Int
 nameId (XName n hint) = n
@@ -1071,7 +1076,8 @@ planIdentitySpine visit expression = case expression of
           let width = spineWidth rest
            in Fresh
                 ( \seed ->
-                    (AliasSpine width (AliasCopy seed name target rest), L.advanceIdentity seed width)
+                    let next = L.advanceIdentity seed width
+                     in seq next (AliasSpine width (AliasCopy seed name target rest), next)
                 )
         _ -> freshPure (AliasSpine (1 + termBinders rhs + spineWidth rest) (AliasLet name rep rhs rest))
   CLetRec bindings body -> do

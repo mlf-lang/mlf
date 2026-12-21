@@ -59,7 +59,10 @@ check('required-checks', () => {
   assert.equal(String(qualify.env.MLF_TEST_BUILD_JOBS), '1');
   const consumers = Object.values(qualify.jobs).flatMap(entry => actionSteps(entry, './.github/actions/posix-qualification'));
   assert.equal(consumers.length, 7);
-  for (const step of consumers) assert.equal(String(step.with['build-jobs']), '1');
+  for (const step of consumers) {
+    assert.equal(String(step.with['build-jobs']), '1');
+    assert.equal(step.with.backend, 'mlf-ncg');
+  }
   for (const name of ['mac-prerequisites','linux-candidate']) {
     const retained=actionSteps(job(qualify,name),'actions/upload-artifact').filter(step=>
       paths(step).includes('.mlf-build/prerequisites/compiler-tests/build-report.json'));
@@ -122,8 +125,17 @@ check('required-checks', () => {
     assert.ok(runWinStep.run.includes(flag), 'win64-ncg-qualify missing ' + flag);
   }
   assert.deepEqual(list(job(ci, 'windows-runtime').needs), [], 'fast windows-runtime must remain independent of ghc-o2');
-  assert.equal(qualify.on.workflow_call.inputs.backend, undefined, 'native-qualification.yml relies on workflow and script default LLVM until Phase 3');
-  assert.ok(!JSON.stringify(qualify).includes('mlf-ncg'), 'native-qualification.yml must not select mlf-ncg until Phase 3');
+  assert.equal(qualify.on.workflow_call.inputs.backend, undefined, 'native-qualification.yml fixes mlf-ncg at workflow layer without changing ci.yml inputs');
+  assert.equal(qualify.env.MLF_QUALIFICATION_BACKEND, 'mlf-ncg');
+  assert.ok(!('mac-bootstrap' in qualify.jobs), 'mac-bootstrap must be removed in Phase 3b');
+  const rawQualify = JSON.stringify(qualify);
+  assert.ok(!rawQualify.includes('portable-llvm'), 'native-qualification.yml must not reference portable-llvm');
+  assert.ok(!rawQualify.includes('export-bootstrap-llvm.sh'), 'native-qualification.yml must not call export-bootstrap-llvm.sh');
+  const recover = readWorkflow('recover-release');
+  assert.ok(!JSON.stringify(recover).includes('mlf-ncg'), 'recover-release.yml must remain isolated to legacy LLVM recovery');
+  assert.ok(commandStep(job(recover, 'macos-package'), 'package.sh').run.includes('--legacy-recovery'));
+  assert.ok(commandStep(job(release, 'publish'), 'verify-release-archives.py').run.includes('--backend mlf-ncg'));
+  assert.ok(commandStep(job(release, 'validation'), 'verify-release-archives.py').run.includes('--backend mlf-ncg'));
   assert.equal(job(ci, 'qualification').with.backend, undefined);
   assert.deepEqual(bootstrap.on.workflow_dispatch.inputs.backend.options, ['mlf-ncg', 'llvm']);
   assert.equal(bootstrap.on.workflow_dispatch.inputs.backend.default, 'mlf-ncg');
@@ -226,88 +238,112 @@ check('required-checks', () => {
 check('bootstrap-checkpoints', () => {
   const build = '.mlf-build/bootstrap-stage1';
   const receiver = './.github/actions/restore-bootstrap-checkpoint';
+  const expectedGateNeeds = [
+    'metadata', 'mac-bootstrap-manager', 'mac-bootstrap-root', 'mac-prerequisites',
+    'linux-candidate', 'mac-port-preparation', 'mac-port', 'mac-unit', 'mac-started',
+    'mac-tests', 'linux-port-preparation', 'linux-port', 'linux-tests', 'windows', 'benchmark-game',
+  ];
   const verify = workflow => {
     const gate = job(workflow, 'qualification-gate');
+    assert.deepEqual(new Set(list(gate.needs)), new Set(expectedGateNeeds));
+    assert.equal(list(gate.needs).length, 15);
+    assert.ok(!('mac-bootstrap' in workflow.jobs));
     const manager = job(workflow, 'mac-bootstrap-manager');
+    const rootJob = job(workflow, 'mac-bootstrap-root');
     assert.deepEqual(list(manager.needs), ['metadata']);
+    assert.deepEqual(list(rootJob.needs), ['metadata', 'mac-bootstrap-manager']);
     actionStep(manager, './.github/actions/macos-stage0-ghc');
-    const entries = [
-      ['mac-bootstrap-manager', 'tools/release/timed-bootstrap.sh', [build, '--through-manager']],
-      ['mac-bootstrap-root', 'python3', ['-B', 'tools/testing/run.py', 'bootstrap-macos-native',
-        '--report', '/checkout/.mlf-build/mac-bootstrap-root-framework.json', '--', build, '--from-manager']],
-      ['mac-bootstrap', 'tools/release/export-bootstrap-llvm.sh', [build]],
-    ];
-    for (const [name, command, args] of entries) {
-      const stage = job(workflow, name);
-      const step = commandStep(stage, command === 'python3' ? 'tools/testing/run.py bootstrap-macos-native' : command);
-      const env = {...workflow.env, ...stage.env, ...step.env, GITHUB_WORKSPACE: '/checkout'};
-      assert.equal(env.GC_FREE_SPACE_DIVISOR, '1');
-      assert.equal(stage['runs-on'], 'macos-26');
-      assert.equal(stage['timeout-minutes'], 360);
-      assert.deepEqual(successfulCalls(step.run, {env, commands: [command]}).map(call => call.argv),
-        [[command, ...args]]);
+    const managerStep = commandStep(manager, 'tools/release/timed-bootstrap.sh');
+    assert.deepEqual(
+      successfulCalls(managerStep.run, {env: {...workflow.env, ...manager.env, ...managerStep.env}, commands: ['tools/release/timed-bootstrap.sh']}).map(c => c.argv),
+      [['tools/release/timed-bootstrap.sh', '--backend=mlf-ncg', build, '--through-manager']],
+    );
+    const rootStep = commandStep(rootJob, 'tools/testing/run.py bootstrap-macos-native');
+    assert.deepEqual(
+      successfulCalls(rootStep.run, {env: {...workflow.env, ...rootJob.env, ...rootStep.env, GITHUB_WORKSPACE: '/checkout'}, commands: ['python3']}).map(c => c.argv),
+      [['python3', '-B', 'tools/testing/run.py', 'bootstrap-macos-native',
+        '--report', '/checkout/.mlf-build/mac-bootstrap-root-framework.json', '--',
+        '--backend=mlf-ncg', build, '--from-manager']],
+    );
+    const pack = commandStep(manager, 'bootstrap-checkpoint.py pack manager --backend mlf-ncg');
+    const managerUpload = actionSteps(manager, 'actions/upload-artifact')
+      .find(step => step.with.name === 'mac-bootstrap-manager-${{ github.run_attempt }}');
+    assert.ok(managerUpload);
+    assert.equal(managerUpload.with['if-no-files-found'], 'error');
+    assert.ok(steps(manager).indexOf(pack) < steps(manager).indexOf(managerUpload));
+    const restore = actionStep(rootJob, receiver);
+    assert.equal(restore.with.phase, 'manager');
+    assert.equal(restore.with.backend, 'mlf-ncg');
+    assert.equal(restore.with['producer-attempt'], '${{ needs.mac-bootstrap-manager.outputs.attempt }}');
+    for (const key of ['artifact-id', 'artifact-digest', 'manifest-digest']) {
+      assert.equal(restore.with[key], '${{ needs.mac-bootstrap-manager.outputs.' + key + ' }}');
     }
-    for (const [phase, next] of [['manager', 'mac-bootstrap-root'], ['root', 'mac-bootstrap']]) {
-      const name = 'mac-bootstrap-' + phase;
-      const producer = job(workflow, name);
-      const consumer = job(workflow, next);
-      assert.ok(list(gate.needs).includes(name));
-      assert.deepEqual(list(consumer.needs), ['metadata', name]);
-      assert.equal(consumer.if, undefined);
-      assert.deepEqual(actionStep(consumer, 'actions/checkout').with, {ref: '${{ needs.metadata.outputs.source }}'});
-      const restore = actionStep(consumer, receiver);
-      assert.equal(restore.with.phase, phase);
-      assert.equal(restore.with['producer-attempt'], '${{ needs.' + name + '.outputs.attempt }}');
-      const upload = actionSteps(producer, 'actions/upload-artifact')
-        .find(step => step.with.name === name + '-${{ github.run_attempt }}');
-      assert.ok(upload);
-      assert.equal(upload.if, undefined);
-      assert.equal(upload.with['if-no-files-found'], 'error');
-      const pack = commandStep(producer, 'bootstrap-checkpoint.py pack ' + phase);
-      assert.equal(producer.outputs.attempt, '${{ steps.' + pack.id + '.outputs.attempt }}');
-      assert.ok(steps(producer).indexOf(pack) < steps(producer).indexOf(upload));
-      for (const key of ['artifact-id', 'artifact-digest', 'manifest-digest']) {
-        assert.equal(restore.with[key], '${{ needs.' + name + '.outputs.' + key + ' }}');
-        const id = key === 'manifest-digest' ? pack.id : upload.id;
-        assert.equal(producer.outputs[key], '${{ steps.' + id + '.outputs.' + key + ' }}');
-      }
-      const diagnostic = actionSteps(producer, 'actions/upload-artifact').find(step => step.if === 'always()');
-      assert.ok(paths(diagnostic).includes(build + '/timing/'));
-      assert.ok(paths(diagnostic).includes(build + '/bridge.events.jsonl'));
-      assert.ok(paths(diagnostic).includes(build + '/manager-bootstrap/**/*.json'));
-      const entry = phase === 'manager' ? 'tools/testing/run.py bootstrap-macos-native' : 'tools/release/export-bootstrap-llvm.sh';
-      assert.ok(steps(consumer).indexOf(restore) < steps(consumer).indexOf(commandStep(consumer, entry)));
+    const rootExport = commandStep(rootJob, 'bootstrap-checkpoint.py export-candidate root --backend mlf-ncg');
+    const rootUpload = actionSteps(rootJob, 'actions/upload-artifact')
+      .find(step => step.with.name === 'mac-candidate-${{ github.run_attempt }}');
+    assert.ok(rootUpload);
+    assert.equal(rootUpload.with['if-no-files-found'], 'error');
+    assert.ok(steps(rootJob).indexOf(restore) < steps(rootJob).indexOf(rootStep));
+    assert.ok(steps(rootJob).indexOf(rootStep) < steps(rootJob).indexOf(rootExport));
+    assert.ok(steps(rootJob).indexOf(rootExport) < steps(rootJob).indexOf(rootUpload));
+    for (const key of ['manifest-digest', 'archive-digest', 'attempt', 'source', 'emlf-sha256', 'mlfpkg-sha256']) {
+      assert.equal(rootJob.outputs[key], '${{ steps.' + rootExport.id + '.outputs.' + key + ' }}');
     }
-    const exporter = job(workflow, 'mac-bootstrap');
-    assert.deepEqual(actionSteps(exporter, 'actions/upload-artifact').map(step => step.with.name),
-      ['portable-llvm', 'mac-candidate', 'platform-bootstrap-diagnostics']);
-    for (const name of ['mac-prerequisites', 'linux-candidate', 'windows-bootstrap']) {
-      assert.deepEqual(list(job(workflow, name).needs), ['metadata', 'mac-bootstrap']);
-    }
-    const bootstrap = job(workflow, 'windows-bootstrap'), windows = job(workflow, 'windows');
+    const macPrereq = job(workflow, 'mac-prerequisites');
+    assert.deepEqual(list(macPrereq.needs), ['metadata', 'mac-bootstrap-root']);
+    const macVerify = commandStep(macPrereq, 'bootstrap-checkpoint.py verify-candidate root --backend mlf-ncg');
+    assert.ok(macVerify.run.includes('--expected-emlf-sha256') && macVerify.run.includes('--expected-mlfpkg-sha256'));
+    assert.ok(commandStep(macPrereq, 'prepare-qualification.sh').run.includes('--backend=mlf-ncg'));
+    assert.ok(commandStep(macPrereq, 'shared-candidate.sh export').run.includes('--backend=mlf-ncg'));
+
+    const linux = job(workflow, 'linux-candidate');
+    assert.deepEqual(list(linux.needs), ['metadata']);
+    actionStep(linux, './.github/actions/shared-ghc-install');
+    const linuxEmit = commandStep(linux, 'windows-cross-seed.py emit');
+    const linuxSeedUpload = actionSteps(linux, 'actions/upload-artifact')
+      .find(step => step.with.name === 'windows-coff-seed-${{ github.run_attempt }}');
+    assert.ok(linuxSeedUpload);
+    assert.equal(linuxSeedUpload.with['if-no-files-found'], 'error');
+    assert.ok(steps(linux).indexOf(linuxEmit) < steps(linux).indexOf(linuxSeedUpload));
+    assert.equal(linux.outputs['win64-seed-artifact-id'], '${{ steps.' + linuxSeedUpload.id + '.outputs.artifact-id }}');
+    assert.equal(linux.outputs['win64-seed-manifest-sha256'], '${{ steps.' + linuxEmit.id + '.outputs.manifest-sha256 }}');
+    assert.equal(linux.outputs['win64-seed-producer-emlf-sha256'], '${{ steps.' + linuxEmit.id + '.outputs.producer-emlf-sha256 }}');
+
+    const winBoot = job(workflow, 'windows-bootstrap'), windows = job(workflow, 'windows');
+    assert.deepEqual(list(winBoot.needs), ['metadata', 'linux-candidate']);
     assert.deepEqual(list(windows.needs), ['metadata', 'windows-bootstrap']);
-    for (const stage of [bootstrap, windows]) {
+    for (const stage of [winBoot, windows]) {
       assert.equal(stage['runs-on'], 'windows-2025');
       assert.equal(stage['timeout-minutes'], 360);
       assert.deepEqual(actionStep(stage, 'actions/checkout').with, {ref: '${{ needs.metadata.outputs.source }}'});
     }
-    const archive = actionSteps(bootstrap, 'actions/upload-artifact').find(s => s.id === 'checkpoint');
+    const seedDownload = actionStep(winBoot, 'actions/download-artifact');
+    assert.equal(seedDownload.with['artifact-ids'], '${{ needs.linux-candidate.outputs.win64-seed-artifact-id }}');
+    const winBootRun = commandStep(winBoot, 'run.py bootstrap-windows-ncg');
+    assert.ok(winBootRun.run.includes('-Backend mlf-ncg') && winBootRun.run.includes('-ExpectedManifestSha256'));
+    const archive = actionSteps(winBoot, 'actions/upload-artifact').find(s => s.id === 'checkpoint');
     assert.equal(archive.with['if-no-files-found'], 'error');
-    assert.equal(bootstrap.outputs['artifact-id'], '${{ steps.checkpoint.outputs.artifact-id }}');
-    assert.equal(bootstrap.outputs.sha256, '${{ steps.pack.outputs.sha256 }}');
-    const restore = actionStep(windows, 'actions/download-artifact');
-    assert.equal(restore.with['artifact-ids'], '${{ needs.windows-bootstrap.outputs.artifact-id }}');
-    const extract = commandStep(windows, 'tar -xf');
-    assert.equal(extract.env.CHECKPOINT_SHA256, '${{ needs.windows-bootstrap.outputs.sha256 }}');
-    const ordered = (stage, sequence) => sequence.map(step => steps(stage).indexOf(step));
-    const increasing = indices => indices.every((index, i) => index >= 0 && (!i || index > indices[i - 1]));
-    assert.ok(increasing(ordered(bootstrap, [commandStep(bootstrap, 'run.py bootstrap-windows-llvm'), commandStep(bootstrap, 'tar -cf'), archive])));
-    assert.ok(increasing(ordered(windows, [restore, extract, commandStep(windows, 'run.py windows-release-qualification'), commandStep(windows, 'package-windows.ps1')])));
+    assert.equal(winBoot.outputs['artifact-id'], '${{ steps.checkpoint.outputs.artifact-id }}');
+    assert.equal(winBoot.outputs.sha256, '${{ steps.pack.outputs.sha256 }}');
+    assert.equal(winBoot.outputs['audit-sha256'], '${{ steps.pack.outputs.audit-sha256 }}');
+    assert.ok(commandStep(winBoot, 'tar -cf').run.includes('program.o'));
+    assert.ok(!commandStep(winBoot, 'tar -cf').run.includes('program.ll'));
+    const winRestore = actionStep(windows, 'actions/download-artifact');
+    assert.equal(winRestore.with['artifact-ids'], '${{ needs.windows-bootstrap.outputs.artifact-id }}');
+    const winExtract = commandStep(windows, 'tar -xf');
+    assert.equal(winExtract.env.CHECKPOINT_SHA256, '${{ needs.windows-bootstrap.outputs.sha256 }}');
+    assert.equal(winExtract.env.AUDIT_SHA256, '${{ needs.windows-bootstrap.outputs.audit-sha256 }}');
+    const winQual = commandStep(windows, 'run.py windows-release-qualification');
+    assert.ok(winQual.run.includes('-Backend mlf-ncg'));
+    const winPkg = commandStep(windows, 'package-windows.ps1');
+    assert.ok(winPkg.run.includes('-Backend mlf-ncg'));
+    assert.equal(job(workflow, 'mac-tests').strategy['max-parallel'], 4);
+    assert.equal(job(workflow, 'linux-tests').strategy['max-parallel'], 5);
   };
   verify(qualify);
   verify(reformatted(qualify));
   const wrong = clone(qualify);
-  job(wrong, 'mac-bootstrap').needs = ['metadata', 'mac-bootstrap-manager'];
+  job(wrong, 'windows-bootstrap').needs = ['metadata', 'mac-bootstrap-root'];
   assert.throws(() => verify(wrong));
   const stale = clone(qualify);
   actionStep(job(stale, 'mac-bootstrap-root'), receiver).with['artifact-id'] = '123';
@@ -317,8 +353,6 @@ check('bootstrap-checkpoints', () => {
   const restore = commandStep(action, 'bootstrap-checkpoint.py restore');
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'mlf-checkpoint-policy-'));
   try {
-    // Exercise the composite's actual download script, ZIP extraction and digest
-    // checks. Only the network and the separately tested checkpoint parser are mocked.
     const archive = path.join(temp, 'artifact.zip');
     const manifest = Buffer.from('{}\n');
     const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -343,7 +377,7 @@ esac
       workflow_run: {id: 42, head_sha: 'c'.repeat(40)}};
     const input = path.join(temp, 'bootstrap-input');
     const env = {PATH: temp + path.delimiter + process.env.PATH, RUNNER_TEMP: temp,
-      PHASE: 'manager', ARTIFACT_ID: '12', ARTIFACT_DIGEST: zipDigest, MANIFEST_DIGEST: digest(manifest),
+      PHASE: 'manager', BACKEND: 'mlf-ncg', ARTIFACT_ID: '12', ARTIFACT_DIGEST: zipDigest, MANIFEST_DIGEST: digest(manifest),
       MLF_BOOTSTRAP_PRODUCER_ATTEMPT: '2', GITHUB_REPOSITORY: 'example/repo', GITHUB_RUN_ID: '42',
       GITHUB_RUN_ATTEMPT: '2', GITHUB_SHA: row.workflow_run.head_sha, ZIP: archive};
     const inspect = (artifact, extra = {}) => {
@@ -354,7 +388,7 @@ esac
       const result = inspect(row, {GITHUB_RUN_ATTEMPT: attempt});
       assert.equal(result.status, 0, result.stderr);
       assert.deepEqual(result.calls.map(call => call.argv),
-        [['python3', '-B', 'tools/release/bootstrap-checkpoint.py', 'restore', 'manager', build, input]]);
+        [['python3', '-B', 'tools/release/bootstrap-checkpoint.py', 'restore', 'manager', '--backend', 'mlf-ncg', build, input]]);
       assert.deepEqual(fs.readFileSync(path.join(input, 'manifest.json')), manifest);
     }
     const reject = (artifact, extra) => {
@@ -367,7 +401,7 @@ esac
       {workflow_run:{...row.workflow_run, head_sha:'a'.repeat(40)}}]) {
       reject({...row, ...changed});
     }
-    for (const extra of [{ARTIFACT_ID:''}, {ARTIFACT_DIGEST:''}, {MANIFEST_DIGEST:'e'.repeat(64)},
+    for (const extra of [{BACKEND:'cpp-ncg'}, {ARTIFACT_ID:''}, {ARTIFACT_DIGEST:''}, {MANIFEST_DIGEST:'e'.repeat(64)},
       {GITHUB_RUN_ATTEMPT:'1'}, {MLF_BOOTSTRAP_PRODUCER_ATTEMPT:''}]) reject(row, extra);
     const original = shellCalls('tools/release/download-artifact.sh 42 "$NAME" "$RUNNER_TEMP/legacy" "$GITHUB_SHA"',
       {env: {...env, NAME: row.name, ROW: JSON.stringify(row)}});
@@ -619,6 +653,7 @@ check('native-and-publishing', () => {
       delete env.MLF_TEST_MATRIX_GC_DIVISOR;
       delete env.MLF_SOURCE_SMOKE_RUNNER;
       delete env.MLF_TEST_RUNTIME_PROFILE;
+      delete env.MLF_BACKEND;
       execFileSync('bash', [path.join(divTemp, 'tools/release/native-ci.sh'), group], {env, stdio: 'pipe'});
       const [g, gc, matrix] = fs.readFileSync(cap, 'utf8').trim().split(' ');
       assert.equal(g, group);
@@ -643,6 +678,7 @@ check('native-and-publishing', () => {
     const unitEnv = {...process.env, PATH: fakeBin + path.delimiter + process.env.PATH,
       FAKE_MEM_BYTES: '17179869184', MLF_CI_SHARED_CANDIDATE: '1',
       MLF_COMPILER: '/fake/emlf', MLF_PACKAGE_MANAGER: '/fake/mlfpkg', GC_FREE_SPACE_DIVISOR: '1'};
+    delete unitEnv.MLF_BACKEND;
     const unitRes = spawnSync('bash', [path.join(divTemp, 'tools/release/native-ci.sh'), 'unit'],
       {cwd: divTemp, env: unitEnv, encoding: 'utf8'});
     assert.equal(unitRes.status, 1);
