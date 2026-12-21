@@ -186,7 +186,7 @@ data Fixup = Fixup LowValue [XName]
 -- Initialize registered slots as bindings come into scope. A recursive
 -- group publishes every handle before its first environment is filled.
 publish :: Context -> Scope -> XName -> LowValue -> Bool -> Build Supply Scope
-publish (Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _)) scope name value ready =
+publish (Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _)) scope name value ready =
   case IM.lookup (nameId name) roots of
     Nothing -> result (addLocal scope name value ready)
     Just index -> do
@@ -449,7 +449,7 @@ projectThunk base offset = do
 -- projection is to defer the demand on its base. When the base is
 -- already in WHNF, return the original field pointer without forcing it.
 delayedProjection :: Context -> Scope -> IR.CoreExpr -> XName -> String -> [Maybe XName] -> XName -> Build Supply LowValue
-delayedProjection ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _)) scope@(Scope locals _) term base name fields selected =
+delayedProjection ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _ _)) scope@(Scope locals _) term base name fields selected =
   let ordinary = suspend ctx scope Nothing term term
       find i rest = case rest of
         [] -> Nothing
@@ -586,6 +586,14 @@ initialize ctx scope prefix fallbacks args = do
           result value
         else failure "invalid factory temporary count"
 
+workerPadding :: Context -> XName -> Int
+workerPadding (Context _ _ _ _ _ _ _ (UnitInfo _ _ _ _ _ padding)) name =
+  IM.findWithDefault 0 (nameId name) padding
+
+padArgs :: Int -> [LowValue] -> [LowValue]
+padArgs extra values =
+  if extra <= 0 then values else L.append values (L.replicate extra (LImm 0))
+
 -- The same named application may occur at the end of a function or
 -- inside a strict expression. A scalar result already dominates the
 -- next instruction, so only branching expressions need a join there.
@@ -635,6 +643,8 @@ namedCall ctx@(Context _ _ _ _ (NativeBindings _ factories direct fallbacks) _ f
             Nothing -> case worker ctx n of
               Just f ->
                 let arity = L.length (A.parameters f)
+                    pad = workerPadding ctx n
+                    target = if pad > 0 then W.tailSymbol n else W.symbol n
                  in if count < arity
                       then case partialWorker ctx scope n f args of
                         Just build -> do
@@ -645,11 +655,11 @@ namedCall ctx@(Context _ _ _ _ (NativeBindings _ factories direct fallbacks) _ f
                         if count == arity
                           then do
                             actual <- workerArgs ctx scope f args
-                            enter (W.symbol n) actual
+                            enter target (padArgs pad actual)
                           else do
                             let split = L.splitAt arity args
                             actual <- workerArgs ctx scope f (L.fst split)
-                            saturated (W.symbol n) actual (L.snd split)
+                            saturated target (padArgs pad actual) (L.snd split)
               Nothing -> generic
 
 callWorker :: String -> [LowValue] -> Build Supply LowValue
@@ -681,7 +691,7 @@ bindFields scope value bits fields =
 data Alternative = Alternative Int Int [Bool] [Maybe XName] IR.CoreExpr
 
 caseOf :: Context -> Scope -> Exit -> LowValue -> [IR.CoreAlt] -> Build Supply ()
-caseOf ctx@(Context _ _ _ _ _ _ facts (UnitInfo _ _ layouts _ _)) scope dest value alternatives =
+caseOf ctx@(Context _ _ _ _ _ _ facts (UnitInfo _ _ layouts _ _ _)) scope dest value alternatives =
   let collect (arms, def) (IR.CoreAlt pat body) = case pat of
         XDefaultPattern name -> case def of
           Nothing -> result (arms, Just (name, body))
@@ -788,7 +798,7 @@ forcePrefix ctx scope@(Scope locals _) binder names =
    in go 0 [] names
 
 skipLet :: Context -> XName -> Bool
-skipLet ctx@(Context _ excluded _ _ _ _ _ (UnitInfo roots _ _ _ _)) name =
+skipLet ctx@(Context _ excluded _ _ _ _ _ (UnitInfo roots _ _ _ _ _)) name =
   (IS.member (nameId name) excluded && L.not (IM.member (nameId name) roots)) || L.isJust (worker ctx name)
 
 bindLet :: Context -> Scope -> XName -> IR.CoreExpr -> Build Supply Scope
@@ -816,17 +826,21 @@ bindLet ctx scope name rhs =
 
 -- Consume one lexical demand spine. The suffix belongs to the next let
 -- alone. Never re-use it in a branch, callback, join, or recursive group.
-lowerLets :: Context -> Scope -> Exit -> Maybe A.LetDemands -> XName -> IR.CoreExpr -> IR.CoreExpr -> Build Supply ()
-lowerLets ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots analyze _ _ _)) scope dest pending name rhs body =
-  let next local tail = case body of
-        IR.CLet n _ value more -> lowerLets ctx local dest tail n value more
-        _ -> lower ctx local dest body
+lowerLets :: Context -> Scope -> Exit -> Maybe A.LetDemands -> Int -> XName -> IR.CoreExpr -> IR.CoreExpr -> Build Supply ()
+lowerLets ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots analyze _ _ _ _)) scope dest pending skip name rhs body =
+  let next local tail nextSkip =
+        seq
+          nextSkip
+          ( case body of
+              IR.CLet n _ value more -> lowerLets ctx local dest tail nextSkip n value more
+              _ -> lower ctx local dest body
+          )
       remaining = case pending of
         Just (A.LetDemands _ rest) -> rest
         Nothing -> Nothing
-      ordinary rest = do
+      ordinary rest nextSkip = do
         inner <- bindLet ctx scope name rhs
-        next inner rest
+        next inner rest nextSkip
       demandable = case rhs of
         IR.CVar _ -> False
         IR.CInt _ -> False
@@ -840,27 +854,34 @@ lowerLets ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots analyze _ _ _)) scope dest 
       demand = case pending of
         Just saved -> saved
         Nothing -> analyze body
-      immediate = case dest of
+      blocked n = skipLet ctx n || IM.member (nameId n) roots
+      (immediate, nextSkip) = case dest of
+        Return ->
+          if skip > 0
+            then (Nothing, skip - 1)
+            else case W.tailReturnForwardStep blocked (IR.CLet name IR.RepPtr rhs body) of
+              W.ForwardTo inner -> (Just inner, 0)
+              W.NoForward k -> (Nothing, k)
         StateResult _ _ ->
-          if IM.member (nameId name) roots then Nothing else singleStateUse name rhs body
-        _ -> Nothing
+          (if IM.member (nameId name) roots then Nothing else singleStateUse name rhs body, 0)
+        _ -> (Nothing, 0)
       enter local n = do
         value <- lookupForced ctx local n
         result (addLocal local n value True)
    in if skipLet ctx name
-        then next scope remaining
+        then next scope remaining (if skip > 0 then skip - 1 else 0)
         else case immediate of
           Just action -> lower ctx scope dest action
           Nothing ->
             if L.not demandable || IM.member (nameId name) roots || isFactory ctx rhs
-              then ordinary remaining
+              then ordinary remaining nextSkip
               else case demand of
                 A.LetDemands entry rest -> case forcePrefix ctx scope name (A.demandNames entry) of
-                  Nothing -> ordinary rest
+                  Nothing -> ordinary rest nextSkip
                   Just prefix -> do
                     local <- L.foldM enter scope prefix
                     value <- evaluate ctx local rhs
-                    next (addLocal local name value True) rest
+                    next (addLocal local name value True) rest nextSkip
 
 -- An action in administrative normal form is often named immediately
 -- before it runs. Preserve the ordinary binding if the continuation
@@ -994,7 +1015,7 @@ ioPlan fs =
    in L.foldlStrict record IM.empty candidates
 
 ioModes :: Context -> IntMap (Int, Core.DirectIOMode)
-ioModes (Context _ _ _ _ _ _ _ (UnitInfo _ _ _ _ modes)) = modes
+ioModes (Context _ _ _ _ _ _ _ (UnitInfo _ _ _ _ modes _)) = modes
 
 directIO :: Context -> IR.CoreExpr -> Bool
 directIO ctx = Core.isDirectIOActionWith (ioModes ctx)
@@ -1189,7 +1210,7 @@ boxedParts n shape args = do
     _ -> failure "bad private result wrapper"
 
 partsCase :: Context -> Scope -> Exit -> IR.CoreExpr -> Maybe XName -> [IR.CoreAlt] -> Maybe (Build Supply ())
-partsCase ctx@(Context _ _ _ _ _ _ facts (UnitInfo _ _ _ plans _)) scope dest scrutinee binder alts =
+partsCase ctx@(Context _ _ _ _ _ _ facts (UnitInfo _ _ _ plans _ _)) scope dest scrutinee binder alts =
   let bind fields strict local values = case (fields, values) of
         ([], _) -> local
         (field : rest, v : more) ->
@@ -1291,18 +1312,26 @@ lower ctx scope dest term =
             value <- evaluate ctx scope expr
             finish dest value
    in case term of
-        IR.CLet n _ rhs body -> lowerLets ctx scope dest Nothing n rhs body
+        IR.CLet n _ rhs body -> lowerLets ctx scope dest Nothing 0 n rhs body
         IR.CLetRec defs body -> do
           inner <- recursive ctx scope defs
           lower ctx inner dest body
         IR.CJoin _ n args rhs body -> joins ctx scope dest False [(n, args, rhs)] body
         IR.CJoinRec _ defs body -> joins ctx scope dest True defs body
         IR.CJump n args -> transfer ctx scope n args
-        IR.CCase scrutinee binder _ alternatives -> case partsCase ctx scope dest scrutinee binder alternatives of
-          Just emitParts -> emitParts
-          Nothing -> do
-            v <- evaluate ctx scope scrutinee
-            caseOf ctx (optional (markForced scope scrutinee v) binder v) dest v alternatives
+        IR.CCase scrutinee binder _ alternatives ->
+          let returnForwarded = case dest of
+                Return -> case ctx of
+                  Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _) ->
+                    W.tailReturnForward (\n -> skipLet ctx n || IM.member (nameId n) roots) term
+                _ -> Nothing
+           in case returnForwarded of
+                Just inner -> lower ctx scope dest inner
+                Nothing -> case partsCase ctx scope dest scrutinee binder alternatives of
+                  Just emitParts -> emitParts
+                  Nothing -> do
+                    v <- evaluate ctx scope scrutinee
+                    caseOf ctx (optional (markForced scope scrutinee v) binder v) dest v alternatives
         IR.CApp _ _ -> case IR.applications term of
           (IR.CPrim PIfThenElse, [c, y, n]) -> do
             yes <- label
@@ -1362,17 +1391,29 @@ workerJob ctx (name, f) =
       enter values = lower ctx (localScope names values (W.order f)) Return (A.functionBody f)
    in Job (W.symbol name) (L.replicate (L.length names) LGc) enter
 
+tailWorkerJob :: Context -> Int -> (XName, A.WorkerFunction) -> Job
+tailWorkerJob ctx pad (name, f) =
+  let names = L.append (A.captures f) (A.parameters f)
+      enter values = lower ctx (localScope names values (W.order f)) Return (A.functionBody f)
+   in Job (W.tailSymbol name) (L.replicate (L.length names + pad) LGc) enter
+
 data Lowered a = Lowered a [Obj.Static] [CG.DirectWorkerExport] [(String, Int)]
 
 -- Derive legal forward calls from definitions and the admitted import
 -- contracts. A call site cannot manufacture a signature for itself.
 declarations :: Context -> [LowFunction] -> Map String R.Signature
-declarations (Context fs _ _ _ (NativeBindings _ factories direct _) entry _ (UnitInfo _ _ _ plans modes)) adapters =
+declarations (Context fs _ _ _ (NativeBindings _ factories direct _) entry _ (UnitInfo _ _ _ plans modes padding)) adapters =
   let boxedSignature n = R.Signature (L.replicate n LGc) [LGc]
       addWorker table n f =
-        let args = L.replicate (L.length (A.parameters f) + L.length (A.captures f)) LGc
+        let logical = L.length (A.parameters f) + L.length (A.captures f)
+            args = L.replicate logical LGc
+            pad = IM.findWithDefault 0 (nameId n) padding
             ordinary = M.insert compareString (W.symbol n) (R.Signature args [LGc]) table
-            ioEntry = if IM.member (nameId n) modes then M.insert compareString (ioSymbol n) (R.Signature args [LGc]) ordinary else ordinary
+            withTail =
+              if pad > 0
+                then M.insert compareString (W.tailSymbol n) (R.Signature (L.replicate (logical + pad) LGc) [LGc]) ordinary
+                else ordinary
+            ioEntry = if IM.member (nameId n) modes then M.insert compareString (ioSymbol n) (R.Signature args [LGc]) withTail else withTail
             stateEntry = M.insert compareString (stateSymbol n) (R.Signature (LI64 : args) [LGc]) ioEntry
          in case IM.lookup (nameId n) plans of
               Just shape -> M.insert compareString (Parts.symbol n) (R.Signature args (Parts.types shape)) stateEntry
@@ -1414,7 +1455,8 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
       adapters <- Entry.functions entry
       let demands = IM.map (\dw -> (ABI.directWorkerArity dw, ABI.directWorkerStrictOrder dw)) direct
           plans = Parts.plan tags (WW.cgfStrictWrappers facts) fs term
-          info = UnitInfo roots (A.letBodyDemandsWith (IM.keysSet strings) families demands fs) layouts plans (ioPlan fs)
+          padding = W.tailPadding (IM.keysSet plans) fs
+          info = UnitInfo roots (A.letBodyDemandsWith (IM.keysSet strings) families demands fs) layouts plans (ioPlan fs) padding
           ctx = Context fs (IS.union excluded (IM.keysSet roots)) strings tags bindings entry facts info
           other = L.append wrappers adapters
           signatures = declarations ctx other
@@ -1424,14 +1466,25 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
               job : pending -> generate (Supply serial pending static pool seen refs) rest job
               [] -> case rest of
                 item@(n, f) : more -> case IM.lookup (nameId n) plans of
-                  Nothing -> generate supply more (workerJob ctx item)
-                  Just shape -> do
-                    let names = L.append (A.captures f) (A.parameters f)
-                        args = L.replicate (L.length names) LGc
-                        enter values = lower ctx (localScope names values (W.order f)) (ReturnParts n shape) (A.functionBody f)
-                        wrapper = Job (W.symbol n) args (boxedParts n shape)
-                    (fn, after) <- entryFunction (Parts.symbol n) False args (Parts.types shape) enter supply
-                    Right (Emit fn (generate after more wrapper))
+                  Nothing ->
+                    let pad = workerPadding ctx n
+                     in if pad == 0
+                          then generate supply more (workerJob ctx item)
+                          else do
+                            let logical = L.length (A.captures f) + L.length (A.parameters f)
+                                adapt values = close (LTail (LSymbol (W.tailSymbol n)) (L.map boxed (padArgs pad values)))
+                            (fn, after) <- entryFunction (W.symbol n) False (L.replicate logical LGc) [LGc] adapt supply
+                            Right (Emit fn (generate after more (tailWorkerJob ctx pad item)))
+                  Just shape ->
+                    if workerPadding ctx n > 0
+                      then Left "padded private result worker"
+                      else do
+                        let names = L.append (A.captures f) (A.parameters f)
+                            args = L.replicate (L.length names) LGc
+                            enter values = lower ctx (localScope names values (W.order f)) (ReturnParts n shape) (A.functionBody f)
+                            wrapper = Job (W.symbol n) args (boxedParts n shape)
+                        (fn, after) <- entryFunction (Parts.symbol n) False args (Parts.types shape) enter supply
+                        Right (Emit fn (generate after more wrapper))
                 [] ->
                   let definitions = L.append (Entry.statics entry) (L.reverse static)
                       end = Right (Complete definitions exports (M.toList refs))

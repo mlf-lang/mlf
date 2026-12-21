@@ -592,6 +592,7 @@ jobs:
           python3 -B tests/ncg-constants/run.py "$emlf" "$PWD/runtime/mlf_runtime.c"
           python3 -B tests/ncg-effects/run.py "$emlf" "$PWD/runtime/mlf_runtime.c"
           python3 -B tests/ncg-effects/results.py "$emlf" "$PWD/runtime/mlf_runtime.c"
+          python3 -B tests/ncg-tail-padding/run.py "$emlf" "$PWD/runtime/mlf_runtime.c"
           python3 -B tests/ncg-curry/run.py "$emlf" --ghc "$ghc_bin"
           python3 -B tests/ncg-entry/run.py "$emlf" --ghc "$ghc_bin"
           python3 -B tests/direct-package/run.py --emlf "$emlf" --mlfpkg "$toolset/mlfpkg" \
