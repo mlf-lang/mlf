@@ -1860,6 +1860,102 @@ module MLF.Tests.SharedFrontend where {
       (parameter selector) (unsigned use);
     check "result variable in a selector argument prevents elimination"
       (isNothing (Inference.groundBoundArrow b result (XArrow (XCon "Cell" [xb]) xb)));
+    let { shadowedDomain = XForall b XBot (XArrow xb xb);
+          boundOccDomain = XForall b (XCon "Cell" [xb]) (XArrow recursiveInt recursiveInt);
+          freeUnderOther = XForall c XBot (XArrow xb xc) };
+    check "forall binder shadows itself in body for result elimination"
+      (case Inference.groundBoundArrow b result (XArrow shadowedDomain xb) of {
+        Just actual -> XT.alphaEq actual (XArrow shadowedDomain result);
+        Nothing -> False
+      });
+    check "forall binder remains free in its own bound for result elimination"
+      (isNothing (Inference.groundBoundArrow b result (XArrow boundOccDomain xb)));
+    check "distinct forall binder leaves result variable free in body"
+      (isNothing (Inference.groundBoundArrow b result (XArrow freeUnderOther xb)));
+    let { consumePartial = (,,) (Index.fromInt 4) "consumePartial"
+            (XArrow (XArrow recursiveInt (XArrow recursiveBool recursiveInt)) recursiveInt);
+          partialUse = SApp (SGlobal (Index.fromInt 4) "consumePartial")
+            (SApp use (SApp (SConstructor "Cell") (SIntLit 8))) };
+    viaHigher "under-applied selector declines direct path to ordinary ground use" True box
+      (consumePartial : parameter selector) (unsigned partialUse);
+    let { overAppliedSelector = SApp (SApp (SApp (SApp use (SApp (SConstructor "Cell") localIdentity))
+            (SIntLit 0)) (SBoolLit True)) (SIntLit 7) };
+    viaHigher "over-applied selector stays on direct ground path" True box
+      (parameter selector) (unsigned overAppliedSelector);
+    let { dictData = [DataDecl "Dict" ["a"] [ConstructorDecl "Dict" [Parameter "a"]]];
+          dictTy = XCon "Dict" [xa];
+          nestId = XForall a XBot (XArrow dictTy (XForall b XBot (XArrow xb xb)));
+          dictInt = XCon "Dict" [recursiveInt];
+          nestParams = [(,,) (Index.fromInt 4) "dictInt" dictInt, (,,) (Index.fromInt 3) "nestId" nestId];
+          overAppliedNested = SApp (SApp (SApp (SGlobal (Index.fromInt 3) "nestId")
+            (SGlobal (Index.fromInt 4) "dictInt")) localIdentity) (SIntLit 7) };
+    inferenceGroupCaseWithData Inference.groundIndexed
+      "over-applied nested scheme stays on direct ground path" True dictData nestParams
+      (row int overAppliedNested);
+    let { badNested = XForall a XBot (XArrow xa (XForall b (XCon "Int" []) (XArrow xb xb)));
+          badNestedUse = row int (SApp (SApp use (SIntLit 1)) (SIntLit 2)) };
+    badNestedPrepared <- recursiveRight "nested non-result bound preparation"
+      (Inference.prepareIndexedGroup (parameter badNested) [] badNestedUse);
+    check "nested scheme with non-result bound declines direct path"
+      (isLeft (Inference.groundIndexed (parameter badNested) badNestedUse (snd badNestedPrepared)));
+    check "ordinary solver rejects nested non-result bound"
+      (isLeft (Inference.finishOpenGroup (fst badNestedPrepared) (map snd badNestedUse) (snd badNestedPrepared)));
+    check "combined route rejects nested non-result bound"
+      (isLeft (Inference.compileOpenGroupIndexed "control" (parameter badNested) [] badNestedUse));
+    let { seqMethod = XForall a XBot (XArrow dictTy (XForall b XBot (XForall c XBot (XArrow xb (XArrow xc xc)))));
+          nestSeq n tail = if n == 0 then tail
+            else SApp (SApp (SApp (SGlobal (Index.fromInt 3) "seqMethod") (SGlobal (Index.fromInt 4) "dictInt"))
+              (SIntLit 0)) (nestSeq (n - 1) tail);
+          seqLeaf = SLet "id" localIdentity (SApp (SVar "id") (SIntLit 7)) };
+    inferenceGroupCaseWithData Inference.groundIndexed
+      "deep nested chain fallback stays linear" False dictData
+      [(,,) (Index.fromInt 4) "dictInt" dictInt, (,,) (Index.fromInt 3) "seqMethod" seqMethod]
+      (row int (nestSeq 28 seqLeaf));
+    boxEnv <- recursiveRight "direct precheck box data" (Open.environmentUsing Nothing box);
+    dictEnv <- recursiveRight "direct precheck dict data" (Open.environmentUsing Nothing dictData);
+    let { directCtx ds = Inference.GroundContext Inference.GroundSingleUseLets ds [];
+          directState = Inference.GroundState 0 IM.empty IM.empty 10;
+          selectorBinding = Inference.GroundPrincipalSelector (XName 3 "poly") selector 3;
+          selectorGlobals = M.singleton 3 selectorBinding;
+          badNestedGlobals = M.singleton 3 (Inference.GroundImport (XName 3 "poly") badNested);
+          higherDomain = XForall a XBot (XArrow (XForall b XBot (XArrow xb xb)) (XForall c XBot (XArrow xc xc)));
+          higherDomainGlobals = M.singleton 3 (Inference.GroundImport (XName 3 "poly") higherDomain);
+          nestGlobals = M.fromList compareInt
+            [(,) 3 (Inference.GroundImport (XName 3 "nestId") nestId),
+             (,) 4 (Inference.GroundImport (XName 4 "dictInt") dictInt)];
+          seqGlobals = M.fromList compareInt
+            [(,) 3 (Inference.GroundImport (XName 3 "seqMethod") seqMethod),
+             (,) 4 (Inference.GroundImport (XName 4 "dictInt") dictInt)];
+          returnsInt answer = case answer of {
+            Just (Right ((,,) _ ty solved)) -> case Inference.groundClosed solved ty of {
+              Right closed -> XT.alphaEq closed recursiveInt;
+              Left _ -> False
+            };
+            _ -> False
+          };
+          isDirectLeft answer = case answer of { Just (Left _) -> True; _ -> False } };
+    check "direct precheck declines under-applied selector with Nothing"
+      (isNothing (Inference.groundImportedApplication (directCtx (Open.dataEnvironment boxEnv))
+        selectorGlobals M.empty directState (SApp use (SApp (SConstructor "Cell") (SIntLit 8)))));
+    check "direct precheck declines nested non-result bound with Nothing"
+      (isNothing (Inference.groundImportedApplication (directCtx Data.emptyDataEnv)
+        badNestedGlobals M.empty directState (SApp (SApp use (SIntLit 1)) (SIntLit 2))));
+    check "direct precheck declines higher-rank-domain nested scheme with Nothing"
+      (isNothing (Inference.groundImportedApplication (directCtx Data.emptyDataEnv)
+        higherDomainGlobals M.empty directState (SApp (SApp use localIdentity) (SIntLit 7))));
+    check "direct precheck accepts over-applied selector with Just Right"
+      (returnsInt (Inference.groundImportedApplication (directCtx (Open.dataEnvironment boxEnv))
+        selectorGlobals M.empty directState overAppliedSelector));
+    check "direct precheck accepts over-applied nested scheme with Just Right"
+      (returnsInt (Inference.groundImportedApplication (directCtx (Open.dataEnvironment dictEnv))
+        nestGlobals M.empty directState overAppliedNested));
+    check "direct precheck propagates committed selector argument error with Just Left"
+      (isDirectLeft (Inference.groundImportedApplication (directCtx (Open.dataEnvironment boxEnv))
+        selectorGlobals M.empty directState (SApp (SApp (SApp use (SIntLit 0)) (SIntLit 0)) (SBoolLit True))));
+    check "direct precheck propagates committed continuation failure with Just Left"
+      (isDirectLeft (Inference.groundImportedApplication
+        (Inference.GroundContext Inference.GroundMonomorphicLets (Open.dataEnvironment dictEnv) [])
+        seqGlobals M.empty directState (nestSeq 3 seqLeaf)));
     let { localBody value = SLet "id" localIdentity
             (conditional (SApp (SVar "id") (SBoolLit True))
               (SApp (SVar "id") value) value);
@@ -2237,13 +2333,18 @@ module MLF.Tests.SharedFrontend where {
   -- in a polymorphic local's RHS. Check the original resolution error.
   groundLocalEvidenceChecks = let {
     ds = [DataDecl "Evidence" ["a"] [ConstructorDecl "Evidence" [Parameter "a"]]];
-    a = XTyVar 100; evidence ty = XCon "Evidence" [ty];
+    a = XTyVar 100; b = XTyVar 101; c = XTyVar 102;
+    evidence ty = XCon "Evidence" [ty];
     get = XForall a XBot (XArrow (evidence (XVar a)) (XVar a));
-    i = Index.fromInt 1; j = Index.fromInt 2;
-    ps = [(,,) i "get" get, (,,) j "given" (evidence recursiveInt)];
+    seqEv = XForall a XBot (XArrow (evidence (XVar a))
+      (XForall b XBot (XForall c XBot (XArrow (XVar b) (XArrow (XVar c) (XVar c))))));
+    i = Index.fromInt 1; j = Index.fromInt 2; k = Index.fromInt 3;
+    ps = [(,,) i "get" get, (,,) j "given" (evidence recursiveInt), (,,) k "seqEv" seqEv];
     scope = CandidateEnvironment (ModuleScope (Index.fromInt 1)) [(,) GivenEvidence (DeclRef j "given")];
     read = SApp (SGlobal i "get") (SWantedScope "Evidence" scope);
     demand value = SApp (SApp (SPrimitive PAddInt) value) (SIntLit 1);
+    nestEv n tail = if n == 0 then tail
+      else SApp (SApp (SApp (SGlobal k "seqEv") (SGlobal j "given")) (SIntLit 0)) (nestEv (n - 1) tail);
     f = Binder (Index.fromInt 30) "f"; x = Binder (Index.fromInt 31) "x";
     member value = [(,) (Index.fromInt 10) ((,,) "test" Nothing value)];
     reject label value = do {
@@ -2257,6 +2358,21 @@ module MLF.Tests.SharedFrontend where {
     }
   } in do {
     reject "single use cannot choose local evidence" (SLet "f" read (demand (SVar "f")));
+    reject "deep do-style chain with ambiguous local evidence fails fast"
+      (nestEv 28 (SLet "f" read (demand (SVar "f"))));
+    evEnv <- recursiveRight "direct precheck evidence data" (Open.environmentUsing Nothing ds);
+    let { evCtx = Inference.GroundContext Inference.GroundGeneralizeLets (Open.dataEnvironment evEnv) [];
+          evGlobals = M.fromList compareInt
+            [(,) 1 (Inference.GroundImport (XName 1 "get") get),
+             (,) 2 (Inference.GroundImport (XName 2 "given") (evidence recursiveInt)),
+             (,) 3 (Inference.GroundImport (XName 3 "seqEv") seqEv)];
+          evState = Inference.GroundState 0 IM.empty IM.empty 10 };
+    check "direct precheck propagates local evidence failure with Just Left"
+      (case Inference.groundImportedApplication evCtx evGlobals M.empty evState
+              (nestEv 3 (SLet "f" read (demand (SVar "f")))) of {
+        Just (Left _) -> True;
+        _ -> False
+      });
     reject "nested local evidence is checked before use" (SLocalLet f
       (SLocalLet x read (SLocalUse x)) (demand (SLocalUse f)));
     reject "recursive local cannot defer evidence until application" (SLocalRec

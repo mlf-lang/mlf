@@ -1100,7 +1100,8 @@ data GroundTerm
   | GroundWanted GroundType (Map XTyVar XType -> GroundState -> Either String XTerm)
 
 groundFresh (GroundState next known ranks serial) =
-  (GroundVar next, GroundState (advanceIdentity next 1) known ranks serial)
+  let after = advanceIdentity next 1
+   in seq after (GroundVar next, GroundState after known ranks serial)
 
 groundDeref state ty = case (state, ty) of
   (GroundState _ known _ _, GroundVar i) -> case IM.lookup i known of
@@ -1157,15 +1158,65 @@ groundBind state identity value = case state of
     ensure (not (groundOccurs state identity value)) "recursive ground type"
     Right (GroundState next (IM.insert identity value known) ranks serial)
 
+data GroundTypeFrame
+  = GroundArrowLeft XType
+  | GroundArrowRight GroundType
+  | GroundApplyLeft XType
+  | GroundApplyRight GroundType
+  | GroundConArgs String [GroundType] [XType]
+
 groundType :: Map XTyVar GroundType -> XType -> Either String GroundType
-groundType variables ty = case ty of
-  XVar v -> case M.lookup T.compareTyVar v variables of
-    Just value -> Right value
-    Nothing -> Left "free ground type variable"
-  XArrow a b -> do x <- groundType variables a; y <- groundType variables b; Right (GroundArrow x y)
-  XCon n args -> mapEither (GroundCon n) (traverseEither (groundType variables) args)
-  XApply f a -> do x <- groundType variables f; y <- groundType variables a; Right (GroundApply x y)
-  _ -> Left "ground specialization needs a monotype body"
+groundType variables root =
+  let descend frames ty = case ty of
+        XVar v -> case M.lookup T.compareTyVar v variables of
+          Just value -> ascend frames value
+          Nothing -> Left "free ground type variable"
+        XArrow a b ->
+          let frame = GroundArrowLeft b
+              next = frame : frames
+           in seq frame (seq next (descend next a))
+        XCon n args -> case args of
+          [] -> ascend frames (GroundCon n [])
+          first : rest ->
+            let frame = GroundConArgs n [] rest
+                next = frame : frames
+             in seq frame (seq next (descend next first))
+        XApply f a ->
+          let frame = GroundApplyLeft a
+              next = frame : frames
+           in seq frame (seq next (descend next f))
+        _ -> Left "ground specialization needs a monotype body"
+      ascend frames value =
+        seq
+          value
+          ( case frames of
+              [] -> Right value
+              frame : rest -> case frame of
+                GroundArrowLeft right ->
+                  let nextFrame = GroundArrowRight value
+                      next = nextFrame : rest
+                   in seq nextFrame (seq next (descend next right))
+                GroundArrowRight left ->
+                  ascend rest (GroundArrow left value)
+                GroundApplyLeft right ->
+                  let nextFrame = GroundApplyRight value
+                      next = nextFrame : rest
+                   in seq nextFrame (seq next (descend next right))
+                GroundApplyRight left ->
+                  ascend rest (GroundApply left value)
+                GroundConArgs name reversed pending ->
+                  let done = value : reversed
+                   in seq
+                        done
+                        ( case pending of
+                            [] -> ascend rest (GroundCon name (reverse done))
+                            nextArg : more ->
+                              let nextFrame = GroundConArgs name done more
+                                  next = nextFrame : rest
+                               in seq nextFrame (seq next (descend next nextArg))
+                        )
+          )
+   in descend [] root
 
 groundClosed :: GroundState -> GroundType -> Either String XType
 groundClosed = groundResult (Left "ground specialization is ambiguous")
@@ -1192,9 +1243,9 @@ groundScheme variables reversed state ty = case ty of
   _ -> mapEither (\body -> (body, reverse reversed, state)) (groundType variables ty)
 
 -- Resolve the local type-variable slots once for an imported scheme.
--- Within a prefix of bottom bounds, instantiation only reserves successive
--- identities. Both the arguments and the returned state keep those identity
--- advances lazy, just as repeated calls to groundFresh do.
+-- Within a bounded prefix (count < 32) of bottom bounds, instantiation only
+-- reserves successive identities lazily; groundFresh itself advances the
+-- identity supply strictly so deep spines cannot build an advanceIdentity thunk.
 prepareGroundScheme :: XType -> GroundState -> Either String (GroundType, [(XTyVar, GroundType)], GroundState)
 prepareGroundScheme source =
   let ordinary state = groundScheme M.empty [] state source
@@ -1812,24 +1863,125 @@ groundInfer = groundInferIn (GroundContext GroundSingleUseLets Data.emptyDataEnv
 -- occurrence is the final result. Its argument domains can mention any
 -- outer type variable, but never this binder. Each domain is still checked
 -- as a monotype when the actual arguments are consumed.
+groundPushStrict items stack = case items of
+  [] -> stack
+  item : more ->
+    let next = item : stack
+     in seq next (groundPushStrict more next)
+
+tyVarFreeIn variable root =
+  let worklist stack = case stack of
+        [] -> False
+        ty : rest -> case ty of
+          XVar other ->
+            if T.equalTyVar variable other
+              then True
+              else worklist rest
+          XBot -> worklist rest
+          XBotKind _ -> worklist rest
+          XArrow a b ->
+            let tail1 = b : rest
+                next = a : tail1
+             in seq tail1 (seq next (worklist next))
+          XCon _ args -> worklist (groundPushStrict args rest)
+          XApply f a ->
+            let tail1 = a : rest
+                next = f : tail1
+             in seq tail1 (seq next (worklist next))
+          XForall binder bound body ->
+            if T.equalTyVar variable binder
+              then
+                let next = bound : rest
+                 in seq next (worklist next)
+              else
+                let tail1 = body : rest
+                    next = bound : tail1
+                 in seq tail1 (seq next (worklist next))
+      start = [root]
+   in seq start (worklist start)
+
 groundBoundArrow variable bound body =
-  let visit ty = case ty of
+  let visit domains ty = case ty of
         XArrow domain rest ->
-          if S.member T.compareTyVar variable (T.freeVars domain)
+          if tyVarFreeIn variable domain
             then Nothing
-            else mapOptional (XArrow domain) (visit rest)
-        XVar result -> if T.equalTyVar variable result then Just bound else Nothing
+            else
+              let nextDomains = domain : domains
+               in seq nextDomains (visit nextDomains rest)
+        XVar result ->
+          if T.equalTyVar variable result
+            then
+              let erased = foldlStrict (\acc domain -> XArrow domain acc) bound domains
+               in seq erased (Just erased)
+            else Nothing
         _ -> Nothing
    in case body of
-        XArrow _ _ -> visit body
+        XArrow _ _ -> visit [] body
         _ -> Nothing
 
+groundProjectionLayout ty =
+  let findSelected target index binders = case binders of
+        [] -> 0 - 1
+        a : rest ->
+          if T.equalTyVar a target
+            then index
+            else
+              let prev = index - 1
+               in seq prev (findSelected target prev rest)
+      walk index binders source = case source of
+        XForall a XBot (XForall r bound (XArrow (XVar input) (XVar output))) ->
+          if T.equalTyVar a input && T.equalTyVar r output && not (T.equalTyVar a r)
+            then
+              let nextIndex = index + 1
+                  nextBinders = a : binders
+               in seq nextIndex (seq nextBinders (walk nextIndex nextBinders bound))
+            else Nothing
+        XForall a XBot (XArrow (XVar input) (XVar output)) ->
+          if T.equalTyVar a input
+            then
+              let width = index + 1
+                  selected =
+                    if T.equalTyVar a output
+                      then index
+                      else
+                        let prev = index - 1
+                         in seq prev (findSelected output prev binders)
+               in if width >= 2 && selected >= 0 then seq width (seq selected (Just (width, selected))) else Nothing
+            else Nothing
+        _ -> Nothing
+   in walk 0 [] ty
+
+groundApplyCall function functionType argument argumentType following =
+  case groundFresh following of
+    (allocated, fresh) ->
+      let applied = GroundApplication function argument
+       in seq
+            applied
+            ( case groundDeref following functionType of
+                GroundArrow domain result ->
+                  -- The result already belongs to this type. Preserve the identity
+                  -- supply but avoid storing an alias for a new result variable.
+                  case groundUnify fresh domain argumentType of
+                    Left message -> Left message
+                    Right solved -> Right (applied, result, solved)
+                unknown ->
+                  case groundUnify fresh unknown (GroundArrow argumentType allocated) of
+                    Left message -> Left message
+                    Right solved -> Right (applied, allocated, solved)
+            )
+
 groundImportedApplication context globals names state expression =
-  let spine term arguments = case term of
-        SApp f a -> spine f (a : arguments)
+  let prependVars vars tail = case vars of
+        [] -> tail
+        v : rest ->
+          let next = SVar v : tail
+           in seq next (prependVars rest next)
+      spine term arguments = case term of
+        SApp f a ->
+          let next = a : arguments
+           in seq next (spine f next)
         SApplyDictionaries function dictionaries ->
-          let head = referenceExpr function
-           in spine head (append (map SVar dictionaries) arguments)
+          spine (referenceExpr function) (prependVars (reverse dictionaries) arguments)
         SCallSite _ _ body -> spine body arguments
         SSourceDefinition body -> spine body arguments
         SGlobal i _ -> (M.lookup compareInt (V.toInt i) globals, arguments)
@@ -1841,7 +1993,7 @@ groundImportedApplication context globals names state expression =
         GroundArrowOperand original _ -> imported original
         _ -> groundCandidateType state binding
       nested seen ty = case ty of
-        XForall _ _ body -> seen || nested seen body
+        XForall _ _ body -> if seen then True else nested False body
         XArrow _ body -> nested True body
         _ -> False
       instantiateArgument eliminate actual ty =
@@ -1850,11 +2002,14 @@ groundImportedApplication context globals names state expression =
       argumentType independent variables actual tail rest following =
         case rest of
           [] -> Left "direct selector needs a saturated argument"
-          argument : remaining -> do
-            (operand, ty, solved) <- groundInferIn context globals names following argument
-            let fn = instantiateArgument (snd independent) actual ty
-                bindings = M.insert T.compareTyVar (fst independent) ty variables
-            apply bindings (GroundApplication fn operand) tail remaining solved
+          argument : remaining ->
+            case groundInferIn context globals names following argument of
+              Left message -> Left message
+              Right (operand, ty, solved) ->
+                let fn = instantiateArgument (snd independent) actual ty
+                    bindings = M.insert T.compareTyVar (fst independent) ty variables
+                    applied = GroundApplication fn operand
+                 in seq fn (seq bindings (seq applied (apply bindings applied tail remaining solved)))
       apply variables actual ty arguments following =
         let ordinary = applyOrdinary variables actual ty arguments following
             solved a result tail = argumentType (a, result) variables actual tail arguments following
@@ -1868,29 +2023,118 @@ groundImportedApplication context globals names state expression =
                 XForall a XBot (XArrow (XVar input) result) ->
                   if T.equalTyVar a input then solved a False result else ordinary
                 _ -> ordinary
+      monotypeWorklist boundVars stack = case stack of
+        [] -> True
+        ty : rest -> case ty of
+          XVar v -> if S.member T.compareTyVar v boundVars then monotypeWorklist boundVars rest else False
+          XArrow a b ->
+            let tail1 = b : rest
+                next = a : tail1
+             in seq tail1 (seq next (monotypeWorklist boundVars next))
+          XCon _ args -> monotypeWorklist boundVars (groundPushStrict args rest)
+          XApply f a ->
+            let tail1 = a : rest
+                next = f : tail1
+             in seq tail1 (seq next (monotypeWorklist boundVars next))
+          _ -> False
+      monotypeIn boundVars ty =
+        let start = [ty]
+         in seq start (monotypeWorklist boundVars start)
+      directSchemeEligible boundVars ty remaining =
+        let checkOrdinary = case ty of
+              XForall v bound result -> case bound of
+                XBot ->
+                  let nextBound = S.insert T.compareTyVar v boundVars
+                   in seq nextBound (directSchemeEligible nextBound result remaining)
+                XBotKind _ ->
+                  let nextBound = S.insert T.compareTyVar v boundVars
+                   in seq nextBound (directSchemeEligible nextBound result remaining)
+                _ -> case groundBoundArrow v bound result of
+                  Just erased -> directSchemeEligible boundVars erased remaining
+                  Nothing -> False
+              _ ->
+                if remaining == 0
+                  then monotypeIn boundVars ty
+                  else case ty of
+                    XArrow from to ->
+                      if monotypeIn boundVars from
+                        then
+                          let nextRemaining = remaining - 1
+                           in seq nextRemaining (directSchemeEligible boundVars to nextRemaining)
+                        else False
+                    _ -> monotypeIn boundVars ty
+         in if remaining == 0
+              then checkOrdinary
+              else case ty of
+                XForall a XBot (XForall r bound (XArrow (XVar input) (XVar output))) ->
+                  if T.equalTyVar a input && T.equalTyVar r output && not (T.equalTyVar a r)
+                    then
+                      let nextBound = S.insert T.compareTyVar a boundVars
+                          nextRemaining = remaining - 1
+                       in seq nextBound (seq nextRemaining (directSchemeEligible nextBound bound nextRemaining))
+                    else checkOrdinary
+                XForall a XBot (XArrow (XVar input) result) ->
+                  if T.equalTyVar a input
+                    then
+                      let nextBound = S.insert T.compareTyVar a boundVars
+                          nextRemaining = remaining - 1
+                       in seq nextBound (seq nextRemaining (directSchemeEligible nextBound result nextRemaining))
+                    else checkOrdinary
+                _ -> checkOrdinary
+      splitExact allArgs count reversed xs =
+        if count <= 0
+          then case xs of
+            [] -> Just (allArgs, [])
+            _ -> Just (reverse reversed, xs)
+          else case xs of
+            [] -> Nothing
+            x : rest ->
+              let next = count - 1
+                  acc = x : reversed
+               in seq next (seq acc (splitExact allArgs next acc rest))
+      applyExcess fn fnType remaining following = case remaining of
+        [] -> Right (fn, fnType, following)
+        argument : rest ->
+          case groundInferIn context globals names following argument of
+            Left message -> Left message
+            Right (operand, argumentType, next) ->
+              case groundApplyCall fn fnType operand argumentType next of
+                Left message -> Left message
+                Right (applied, resultType, solved) ->
+                  seq applied (seq resultType (seq solved (applyExcess applied resultType rest solved)))
       applyOrdinary variables actual ty arguments following = case ty of
         XForall v bound result -> case bound of
           XBot -> instantiate variables actual v result arguments following
           XBotKind _ -> instantiate variables actual v result arguments following
           _ -> case groundBoundArrow v bound result of
-            Just erased -> apply variables (GroundBoundUse actual) erased arguments following
+            Just erased ->
+              let nextActual = GroundBoundUse actual
+               in seq nextActual (apply variables nextActual erased arguments following)
             Nothing -> Left "direct selector needs bottom or result-only bounds"
         _ -> case arguments of
-          [] -> mapEither (\answer -> (actual, answer, following)) (groundType variables ty)
+          [] -> case groundType variables ty of
+            Left message -> Left message
+            Right answer -> Right (actual, answer, following)
           argument : rest -> case ty of
-            XArrow from to -> do
-              wanted <- groundType variables from
-              (operand, solved) <- groundCheckBody context globals names following wanted argument
-              apply variables (GroundApplication actual operand) to rest solved
-            _ -> Left "direct selector has too many arguments"
-      instantiate variables actual variable result arguments following = case groundFresh following of
-        (argument, next) ->
-          apply
-            (M.insert T.compareTyVar variable argument variables)
-            (GroundTypeUse actual argument)
-            result
-            arguments
-            next
+            XArrow from to ->
+              case groundType variables from of
+                Left message -> Left message
+                Right wanted ->
+                  case groundCheckBody context globals names following wanted argument of
+                    Left message -> Left message
+                    Right (operand, solved) ->
+                      let applied = GroundApplication actual operand
+                       in seq applied (seq solved (apply variables applied to rest solved))
+            _ ->
+              case groundType variables ty of
+                Left message -> Left message
+                Right headType -> applyExcess actual headType arguments following
+      instantiate variables actual variable result arguments following =
+        case groundFresh following of
+          (argument, next) ->
+            let nextVars = M.insert T.compareTyVar variable argument variables
+                nextActual = GroundTypeUse actual argument
+             in seq nextVars (seq nextActual (seq next (apply nextVars nextActual result arguments next)))
       direct name scheme arguments =
         let root = GroundLiteral (XVarTerm name)
             ordinary = apply M.empty root scheme arguments state
@@ -1898,12 +2142,15 @@ groundImportedApplication context globals names state expression =
               [] -> case answer of
                 Just ty -> Right (GroundProjectionApplication name (reverse reversed), ty, following)
                 Nothing -> Left "projection does not select an argument"
-              argument : rest -> do
-                (operand, ty, solved) <- groundInferIn context globals names following argument
-                let next = (ty, not (null rest), operand) : reversed
-                    result = if index == selected then Just ty else answer
-                project selected (index + 1) result next rest solved
-         in case T.projectionTypeLayout scheme of
+              argument : rest ->
+                case groundInferIn context globals names following argument of
+                  Left message -> Left message
+                  Right (operand, ty, solved) ->
+                    let next = (ty, not (null rest), operand) : reversed
+                        result = if index == selected then Just ty else answer
+                        nextIndex = index + 1
+                     in seq next (seq result (seq nextIndex (project selected nextIndex result next rest solved)))
+         in case groundProjectionLayout scheme of
               Just (width, selected) ->
                 if width == length arguments
                   then project selected 0 Nothing [] arguments state
@@ -1911,17 +2158,24 @@ groundImportedApplication context globals names state expression =
               Nothing -> ordinary
    in case spine expression [] of
         (Just (GroundPrincipalSelector name ty width), arguments) ->
-          Just
-            ( do
-                ensure (length arguments == width) "inferred selector must be fully applied"
-                direct name ty arguments
-            )
+          case splitExact arguments width [] arguments of
+            Nothing -> Nothing
+            Just (prefix, []) -> Just (direct name ty prefix)
+            Just (prefix, extra) ->
+              Just
+                ( case direct name ty prefix of
+                    Left message -> Left message
+                    Right (fn, fnType, after) -> applyExcess fn fnType extra after
+                )
         (Just binding, arguments) -> case imported binding of
           Right (name, ty) ->
-            if nested False ty
-              then
-                Just (direct name ty arguments)
-              else Nothing
+            let argCount = length arguments
+             in seq
+                  argCount
+                  ( if nested False ty && directSchemeEligible S.empty ty argCount
+                      then Just (direct name ty arguments)
+                      else Nothing
+                  )
           Left _ -> Nothing
         _ -> Nothing
 
@@ -1987,20 +2241,7 @@ groundInferWith inspect context localLets datatypes givens select globals names 
     groundInferIn context globals names state (foldr (\name -> SLam name Nothing) body parameters)
   SApplyDictionaries function arguments -> let head = referenceExpr function in groundInferApplication inspect context globals names state (foldlStrict SApp head (map SVar arguments))
   SApp f a ->
-    let apply function functionType argument argumentType following =
-          let allocated = groundFresh following
-              fresh = snd allocated
-              applied = GroundApplication function argument
-           in case groundDeref following functionType of
-                GroundArrow domain result -> do
-                  -- The result already belongs to this type. Preserve the identity
-                  -- supply but avoid storing an alias for a new result variable.
-                  solved <- groundUnify fresh domain argumentType
-                  Right (applied, result, solved)
-                unknown -> do
-                  let result = fst allocated
-                  solved <- groundUnify fresh unknown (GroundArrow argumentType result)
-                  Right (applied, result, solved)
+    let apply = groundApplyCall
         ordinary = ordinaryOn a
         ordinaryOn operand operator = do
           (function, functionType, next) <- operator
@@ -2065,16 +2306,14 @@ groundInferWith inspect context localLets datatypes givens select globals names 
             SVar name -> pair (M.lookup compareString name names) operand
             _ -> ordinary (groundInferApplication rescan context globals names state f)
           _ -> ordinary (groundInferApplication rescan context globals names state f)
-        -- The complete source application owns this selector attempt. Its
-        -- argument subexpressions still inspect their own application spines.
+        -- The complete source application owns this selector attempt. Head/shape
+        -- mismatches decline with Nothing before inferring any argument; once
+        -- direct inference commits to arguments, propagate its result directly
+        -- instead of re-inferring nested continuations through solveOrdinary.
         direct = if inspect then groundImportedApplication context globals names state expression else Nothing
      in case direct of
           Nothing -> solveOrdinary False
-          Just result -> case result of
-            Right correct -> Right correct
-            Left reason -> case solveOrdinary True of
-              Right ordinary -> Right ordinary
-              Left _ -> Left reason
+          Just result -> result
   SConstructor name -> do
     (owner, arguments, fields, next) <- groundConstructorTypes datatypes state name
     Right (GroundConstructor name arguments, foldr GroundArrow (GroundCon owner arguments) fields, next)
@@ -2449,20 +2688,40 @@ groundIndexedUsing localLets known parameters members lowered = case (members, l
   _ -> Left "ground specialization requires a signed monotype"
 
 principalSelectorArity ty =
-  let mono t = case t of
-        XVar _ -> True
-        XArrow from to -> mono from && mono to
-        XApply f a -> mono f && mono a
-        XCon _ fields -> all mono fields
-        _ -> False
+  let monoWorklist stack = case stack of
+        [] -> True
+        t : rest -> case t of
+          XVar _ -> monoWorklist rest
+          XArrow from to ->
+            let tail1 = to : rest
+                next = from : tail1
+             in seq tail1 (seq next (monoWorklist next))
+          XApply f a ->
+            let tail1 = a : rest
+                next = f : tail1
+             in seq tail1 (seq next (monoWorklist next))
+          XCon _ fields -> monoWorklist (groundPushStrict fields rest)
+          _ -> False
+      mono t =
+        let start = [t]
+         in seq start (monoWorklist start)
       visit count afterArrow t = case t of
         XForall variable bound body -> case bound of
-          XBot -> visit count (afterArrow || count > 0) body
-          XBotKind _ -> visit count (afterArrow || count > 0) body
+          XBot ->
+            let nextAfter = if afterArrow then True else count > 0
+             in seq nextAfter (visit count nextAfter body)
+          XBotKind _ ->
+            let nextAfter = if afterArrow then True else count > 0
+             in seq nextAfter (visit count nextAfter body)
           _ -> case groundBoundArrow variable bound body of
             Just substituted -> visit count True substituted
             Nothing -> Nothing
-        XArrow from to -> if mono from then visit (count + 1) afterArrow to else Nothing
+        XArrow from to ->
+          if mono from
+            then
+              let next = count + 1
+               in seq next (visit next afterArrow to)
+            else Nothing
         _ -> if afterArrow && mono t then Just count else Nothing
    in visit 0 False ty
 
