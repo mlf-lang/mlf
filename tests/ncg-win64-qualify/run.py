@@ -16,19 +16,24 @@ Two modes:
 """
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import select
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -36,6 +41,8 @@ WIN64_TRIPLE = "x86_64-pc-windows-gnu"
 BUNDLE_FORMAT = "mlf-win64-qualify-bundle-v1"
 GHC_EMLF_IDENTITY = "MLF/shared-haskell-v1 GHC"
 NATIVE_MLF_IDENTITY = "MLF/shared-haskell-v1 native-MLF"
+DEFAULT_MAX_JOBS = 4
+MAX_ALLOWED_JOBS = 8
 DIRECT_PACKAGE_FULL_PASS = (
     "PASS standalone, split, cross-schedule reuse, object repair, mixed links and source-free admission"
 )
@@ -158,6 +165,472 @@ RUNTIME_ERROR_CASES = (
 def require(cond, msg):
     if not cond:
         raise AssertionError(msg)
+
+
+def available_cpu_count() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            return max(1, len(os.sched_getaffinity(0)))
+        except OSError:
+            pass
+    return max(1, os.cpu_count() or 1)
+
+
+def default_jobs(cpus: int | None = None) -> int:
+    count = available_cpu_count() if cpus is None else cpus
+    if type(count) is not int or count < 1:
+        raise ValueError(f"CPU count must be a positive integer: {count!r}")
+    return min(DEFAULT_MAX_JOBS, count)
+
+
+def resolve_jobs(raw_jobs: int | None) -> int:
+    if raw_jobs is None:
+        return default_jobs()
+    if type(raw_jobs) is not int or raw_jobs < 1 or raw_jobs > MAX_ALLOWED_JOBS:
+        raise ValueError(f"--jobs must be an integer between 1 and {MAX_ALLOWED_JOBS}, got {raw_jobs!r}")
+    return raw_jobs
+
+
+def _signal_pgid(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin reports EPERM when the only group members are zombies.
+        if sys.platform != "darwin":
+            raise
+
+
+def _leader_exited_nowait(proc: subprocess.Popen) -> bool:
+    """Check whether proc exited WITHOUT reaping it, keeping its PID/PGID reserved on POSIX."""
+    if os.name != "posix":
+        return proc.poll() is not None
+    if hasattr(os, "waitid"):
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    event = select.kevent(
+        proc.pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT,
+    )
+    with closing(select.kqueue()) as queue:
+        try:
+            queue.control([event], 0, 0)
+        except ProcessLookupError:
+            return True
+        return bool(queue.control(None, 1, 0))
+
+
+def _wait_leader_exit(
+    proc: subprocess.Popen,
+    deadline: float | None,
+    cancel_event: threading.Event,
+) -> tuple[bool, bool, bool]:
+    """Wait without reaping until leader exits, cancel_event fires, or deadline expires.
+
+    Returns (leader_exited, was_cancelled, timed_out).
+    """
+    if os.name == "posix" and not hasattr(os, "waitid"):
+        event = select.kevent(
+            proc.pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT,
+        )
+        with closing(select.kqueue()) as queue:
+            try:
+                queue.control([event], 0, 0)
+            except ProcessLookupError:
+                return True, False, False
+            while True:
+                if cancel_event.is_set():
+                    return False, True, False
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    return False, False, True
+                slice_s = 0.02 if deadline is None else min(0.02, max(0.0, deadline - now))
+                if queue.control(None, 1, slice_s):
+                    return True, False, False
+
+    while True:
+        if _leader_exited_nowait(proc):
+            return True, False, False
+        if cancel_event.is_set():
+            return False, True, False
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            return False, False, True
+        slice_s = 0.02 if deadline is None else min(0.02, max(0.0, deadline - now))
+        time.sleep(slice_s)
+
+
+class _TaskCancelled(Exception):
+    """Internal signal that sibling failure or SIGINT/SIGTERM cancelled a worker."""
+
+
+class _TrackedProc:
+    """Guard PGID signaling against PID reuse by locking reap transitions."""
+
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self.proc = proc
+        self.pgid = proc.pid
+        self.lock = threading.Lock()
+        self.reaped = False
+
+
+class _ProcessTracker:
+    """Supervise child process groups spawned during parallel bundle emission.
+
+    On POSIX (where official CI bundle emission runs), every child starts in its
+    own session (`start_new_session=True`), the leader PID is kept unreaped until
+    the entire PGID has been killed (`SIGKILL`), and `run()` captures stdout/stderr
+    to temporary files so pipe-holding grandchildren can never block cleanup.
+    On Windows (local debug emission only; official CI Windows only runs
+    `--run-windows`), `proc.kill()` terminates the direct child process only.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: set[_TrackedProc] = set()
+        self._cancelled = threading.Event()
+        self._cancel_signal: int | None = None
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    @property
+    def cancel_signal(self) -> int | None:
+        return self._cancel_signal
+
+    def spawn(self, cmd, **kwargs) -> _TrackedProc:
+        with self._lock:
+            if self._cancelled.is_set():
+                raise _TaskCancelled()
+            if os.name == "posix":
+                kwargs.setdefault("start_new_session", True)
+            proc = subprocess.Popen(cmd, **kwargs)
+            handle = _TrackedProc(proc)
+            self._active.add(handle)
+            return handle
+
+    def terminate_handle(self, handle: _TrackedProc, sig: int) -> None:
+        """Signal an unreaped handle's process group (POSIX) or direct child (Windows)."""
+        with handle.lock:
+            if handle.reaped:
+                return
+            if os.name == "posix":
+                _signal_pgid(handle.pgid, sig)
+            else:
+                try:
+                    handle.proc.kill()
+                except OSError:
+                    pass
+
+    def reap(
+        self,
+        handle: _TrackedProc,
+        *,
+        sigterm_first: bool = False,
+        sig: int | None = None,
+        grace: float = 0.25,
+    ) -> int:
+        """Terminate the entire process group while PGID is reserved, then reap the leader."""
+        if os.name == "posix":
+            if sigterm_first:
+                first_sig = sig if sig is not None else signal.SIGTERM
+                with handle.lock:
+                    if not handle.reaped:
+                        _signal_pgid(handle.pgid, first_sig)
+                        _signal_pgid(handle.pgid, signal.SIGCONT)
+                deadline = time.monotonic() + grace
+                while time.monotonic() < deadline and not _leader_exited_nowait(handle.proc):
+                    time.sleep(0.02)
+            # Always SIGKILL the entire PGID BEFORE reaping the leader so any
+            # stopped or SIGTERM-ignoring grandchild (holding or closing pipes)
+            # is terminated while the unreaped leader still reserves the PGID.
+            with handle.lock:
+                if not handle.reaped:
+                    _signal_pgid(handle.pgid, signal.SIGKILL)
+                    try:
+                        handle.proc.wait(timeout=10)
+                    finally:
+                        handle.reaped = True
+        else:
+            with handle.lock:
+                if not handle.reaped:
+                    if handle.proc.poll() is None:
+                        try:
+                            handle.proc.kill()
+                        except OSError:
+                            pass
+                    try:
+                        handle.proc.wait(timeout=10)
+                    finally:
+                        handle.reaped = True
+        with self._lock:
+            self._active.discard(handle)
+        return handle.proc.returncode if handle.proc.returncode is not None else -1
+
+    def cancel_all(self, sig: int | None = None, *, grace: float = 0.25) -> None:
+        with self._lock:
+            if sig is not None and self._cancel_signal is None:
+                self._cancel_signal = sig
+            self._cancelled.set()
+            handles = list(self._active)
+        if not handles:
+            return
+        if os.name == "posix":
+            first_sig = sig if sig is not None else signal.SIGTERM
+            for handle in handles:
+                with handle.lock:
+                    if not handle.reaped:
+                        _signal_pgid(handle.pgid, first_sig)
+                        _signal_pgid(handle.pgid, signal.SIGCONT)
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                if all(h.reaped for h in handles):
+                    break
+                time.sleep(0.02)
+            for handle in handles:
+                with handle.lock:
+                    if not handle.reaped:
+                        _signal_pgid(handle.pgid, signal.SIGKILL)
+        else:
+            for handle in handles:
+                self.terminate_handle(handle, 9)
+
+    def run(
+        self,
+        cmd,
+        *,
+        cwd=None,
+        env=None,
+        capture_output: bool = True,
+        text: bool = False,
+        encoding: str | None = None,
+        timeout: float | None = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess:
+        # Write child stdout/stderr to temporary files rather than pipes so a
+        # SIGTERM-ignoring grandchild inheriting stdio can never stall cleanup.
+        with tempfile.TemporaryFile(mode="w+b") as out_fh, tempfile.TemporaryFile(mode="w+b") as err_fh:
+            handle = self.spawn(
+                cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                stdout=out_fh, stderr=err_fh,
+            )
+            deadline = None if timeout is None else time.monotonic() + timeout
+            leader_exited = False
+            was_cancelled = False
+            timed_out = False
+            try:
+                leader_exited, was_cancelled, timed_out = _wait_leader_exit(
+                    handle.proc, deadline, self._cancelled,
+                )
+            finally:
+                need_term = was_cancelled or timed_out or not leader_exited
+                rc = self.reap(
+                    handle,
+                    sigterm_first=need_term,
+                    sig=self._cancel_signal if was_cancelled else None,
+                )
+            out_fh.seek(0)
+            err_fh.seek(0)
+            raw_out = out_fh.read()
+            raw_err = err_fh.read()
+        if text:
+            enc = encoding or "utf-8"
+            stdout = raw_out.decode(enc, errors="replace")
+            stderr = raw_err.decode(enc, errors="replace")
+        else:
+            stdout = raw_out
+            stderr = raw_err
+        if timed_out:
+            raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr)
+        if (was_cancelled or self._cancelled.is_set()) and rc != 0:
+            raise _TaskCancelled()
+        res = subprocess.CompletedProcess(cmd, rc, stdout, stderr)
+        if check and res.returncode != 0:
+            if not self._cancelled.is_set():
+                err_text = stderr if isinstance(stderr, str) else stderr.decode("utf-8", errors="replace")
+                out_text = stdout if isinstance(stdout, str) else stdout.decode("utf-8", errors="replace")
+                detail = err_text.strip() or out_text.strip()
+                if detail:
+                    print(f"Command failed (rc={res.returncode}): {cmd}\n{detail[-4000:]}", file=sys.stderr)
+            raise subprocess.CalledProcessError(res.returncode, cmd, output=stdout, stderr=stderr)
+        return res
+
+
+def effective_slots(task: dict, max_slots: int) -> int:
+    raw = task.get("slots", 1)
+    if type(raw) is not int or raw < 1:
+        raise ValueError(f"task {task['id']} slots must be a positive integer, got {raw!r}")
+    return min(raw, max_slots)
+
+
+def run_dag_tasks(tasks: list[dict], jobs: int, tracker: _ProcessTracker) -> dict[str, object]:
+    """Run dependency-constrained tasks across a bounded LPT thread pool with slot & process-group control."""
+    jobs = resolve_jobs(jobs)
+    by_id: dict[str, dict] = {}
+    for task in tasks:
+        tid = task["id"]
+        require(tid not in by_id, f"duplicate task id: {tid}")
+        effective_slots(task, jobs)
+        by_id[tid] = task
+    for task in tasks:
+        for dep in task.get("deps", ()):
+            require(dep in by_id, f"task {task['id']} depends on unknown task {dep}")
+
+    previous_handlers: dict[int, object] = {}
+    pending_signals: list[int] = []
+    install_signals = os.name == "posix" and threading.current_thread() is threading.main_thread()
+
+    def handle_signal(signum, _frame):
+        # Signal handlers must stay lock-free; the main wait loop performs reaping.
+        if not pending_signals:
+            pending_signals.append(signum)
+
+    if install_signals:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                previous_handlers[sig] = signal.signal(sig, handle_signal)
+
+    pending = dict(by_id)
+    completed: set[str] = set()
+    results: dict[str, object] = {}
+    running: dict[object, tuple[str, int]] = {}
+    used_slots = 0
+    first_error: BaseException | None = None
+
+    try:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            try:
+                while pending or running:
+                    if pending_signals and not tracker.cancelled:
+                        pending.clear()
+                        tracker.cancel_all(pending_signals[0], grace=0.2)
+                    if first_error is None and not tracker.cancelled:
+                        ready = [
+                            task for task in pending.values()
+                            if all(dep in completed for dep in task.get("deps", ()))
+                        ]
+                        ready.sort(key=lambda t: (-t["weight"], t["id"]))
+                        for task in ready:
+                            if tracker.cancelled or pending_signals:
+                                break
+                            need = effective_slots(task, jobs)
+                            if used_slots + need > jobs:
+                                continue
+                            tid = task["id"]
+                            del pending[tid]
+                            used_slots += need
+                            fut = pool.submit(task["fn"])
+                            running[fut] = (tid, need)
+                        if not running and pending and not pending_signals:
+                            raise RuntimeError(f"cyclic or unsatisfiable task dependencies: {sorted(pending)}")
+                    if not running:
+                        break
+                    done, _ = wait(list(running.keys()), timeout=0.05, return_when=FIRST_COMPLETED)
+                    if pending_signals and not tracker.cancelled:
+                        pending.clear()
+                        tracker.cancel_all(pending_signals[0], grace=0.2)
+                    for fut in done:
+                        tid, need = running.pop(fut)
+                        used_slots -= need
+                        try:
+                            results[tid] = fut.result()
+                            completed.add(tid)
+                        except _TaskCancelled:
+                            pass
+                        except BaseException as exc:
+                            if first_error is None:
+                                first_error = exc
+                            pending.clear()
+                            tracker.cancel_all()
+                    if tracker.cancelled:
+                        pending.clear()
+            except BaseException:
+                pending.clear()
+                tracker.cancel_all()
+                raise
+            finally:
+                # Drain any still-running workers before releasing temporary workdirs.
+                if running:
+                    tracker.cancel_all(pending_signals[0] if pending_signals else None)
+                    for fut in list(running.keys()):
+                        try:
+                            fut.result()
+                        except BaseException:
+                            pass
+    finally:
+        for sig, prev in previous_handlers.items():
+            signal.signal(sig, prev)
+
+    if pending_signals or tracker.cancel_signal is not None:
+        sig_num = pending_signals[0] if pending_signals else tracker.cancel_signal
+        raise KeyboardInterrupt(f"bundle emission cancelled by signal {sig_num}")
+    if first_error is not None:
+        raise first_error
+    return results
+
+
+NCG_PROFILE_TIMING_KEYS = frozenset({
+    "force_prepared_ms", "workers_ms", "low_ms", "specialize_ms", "verify_ms",
+    "select_ms", "allocate_ms", "registers_ms", "encode_ms", "statics_ms", "object_ms",
+})
+NCG_PROFILE_COUNT_KEYS = (
+    "functions", "blocks", "low_ops", "physical_ops",
+    "spill_stores", "reloads", "max_frame_bytes", "statics", "object_bytes",
+)
+NCG_PROFILE_REQUIRED_KEYS = NCG_PROFILE_TIMING_KEYS | frozenset(NCG_PROFILE_COUNT_KEYS)
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, val in pairs:
+        require(key not in out, f"duplicate JSON key in NCG profile row: {key!r}")
+        out[key] = val
+    return out
+
+
+def validate_ncg_profile_stderr(
+    stderr_text: str,
+    *,
+    rel: str,
+    expected_object_bytes: int,
+) -> tuple[list[dict], dict[str, int]]:
+    """Strictly validate prepare/profile/write rows and return (raw_rows, deterministic_counts)."""
+    tagged: list[tuple[str, dict]] = []
+    for line in stderr_text.splitlines():
+        if line.startswith(("MLF_NCG_PHASE ", "MLF_NCG_PROFILE ")):
+            tag, payload = line.split(" ", 1)
+            row = json.loads(payload, object_pairs_hook=_unique_json_object)
+            require(isinstance(row, dict) and bool(row), f"{rel}: invalid profile row {row!r}")
+            tagged.append((tag, row))
+    require(len(tagged) == 3, f"{rel}: expected 3 NCG profile rows (prepare/profile/write), got {len(tagged)}: {tagged}")
+    (t0, r0), (t1, r1), (t2, r2) = tagged
+    require(t0 == "MLF_NCG_PHASE" and set(r0.keys()) == {"prepare_ms"},
+            f"{rel}: row 0 must be MLF_NCG_PHASE {{prepare_ms}}, got {t0} {r0!r}")
+    require(t1 == "MLF_NCG_PROFILE" and NCG_PROFILE_REQUIRED_KEYS.issubset(r1.keys()),
+            f"{rel}: row 1 must be MLF_NCG_PROFILE with keys {sorted(NCG_PROFILE_REQUIRED_KEYS)}, got {t1} {sorted(r1.keys())}")
+    require(t2 == "MLF_NCG_PHASE" and set(r2.keys()) == {"write_ms"},
+            f"{rel}: row 2 must be MLF_NCG_PHASE {{write_ms}}, got {t2} {r2!r}")
+    rows = [r0, r1, r2]
+    for row in rows:
+        for key, val in row.items():
+            require(isinstance(key, str) and type(val) is int and val >= 0,
+                    f"{rel}: invalid profile metric {key!r}={val!r}")
+    require(r1["object_bytes"] == expected_object_bytes,
+            f"{rel}: profile object_bytes {r1['object_bytes']} != actual {expected_object_bytes}")
+    require(0 < r1["functions"] <= r1["blocks"],
+            f"{rel}: invalid function/block counts in profile: functions={r1['functions']} blocks={r1['blocks']}")
+    counts = {key: r1[key] for key in NCG_PROFILE_COUNT_KEYS}
+    return rows, counts
+
+
+def format_pass_line(rel: str, entry: dict) -> str:
+    ovfl_tags = [k for k, v in entry["sections"].items() if v["overflow"]]
+    ovfl_note = f" OVFL={','.join(ovfl_tags)}" if ovfl_tags else ""
+    return (
+        f"PASS {rel:30s} bytes={entry['bytes']:9d} sha256={entry['sha256'][:16]} "
+        f"funcs={entry['functions']:5d} insns={entry['instructions']:7d} syms={entry['symbols']:6d} "
+        f"relocs={entry['total_relocs']:6d} chkstk={entry['chkstk_calls']:3d}{ovfl_note}"
+    )
 
 
 def sha256_file(path: Path) -> str:
@@ -475,18 +948,21 @@ def audit_coff64(
     expect_chkstk: bool = False,
     expect_local_parts: int = 0,
     save_disasm: Path | None = None,
+    tracker: _ProcessTracker | None = None,
+    quiet: bool = False,
 ) -> dict:
+    active_tracker = tracker if tracker is not None else _ProcessTracker()
     data = obj.read_bytes()
     struct_stats = validate_coff64_structure(rel, data, strict_ncg=True)
     check_fixture_symbols(rel, data)
 
-    ro = subprocess.run(
+    ro = active_tracker.run(
         [readobj, "--file-header", "--sections", str(obj)],
         capture_output=True, text=True, encoding="utf-8", timeout=120, check=True,
     ).stdout
     require("IMAGE_FILE_MACHINE_AMD64" in ro, f"{rel}: llvm-readobj missing AMD64")
 
-    nm_out = subprocess.run(
+    nm_out = active_tracker.run(
         [llvm_nm, "-P", str(obj)],
         capture_output=True, text=True, encoding="utf-8", timeout=120, check=True,
     ).stdout
@@ -518,26 +994,26 @@ def audit_coff64(
     chkstk_calls = 0
     timed_out = False
     with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stderr_fh:
-        proc = subprocess.Popen(
-            [objdump, "-dr", "-z", "--x86-asm-syntax=intel", str(obj)],
-            stdout=subprocess.PIPE, stderr=stderr_fh, text=True, encoding="utf-8",
+        objdump_cmd = [objdump, "-dr", "-z", "--x86-asm-syntax=intel", str(obj)]
+        handle = active_tracker.spawn(
+            objdump_cmd, stdout=subprocess.PIPE, stderr=stderr_fh, text=True, encoding="utf-8",
         )
-
-        def kill_on_timeout() -> None:
-            nonlocal timed_out
-            timed_out = True
-            try:
-                proc.kill()
-            except OSError:
-                pass
-
-        timer = threading.Timer(300.0, kill_on_timeout)
-        timer.daemon = True
-        timer.start()
-        disasm_fh = save_disasm.open("w", encoding="utf-8") if save_disasm else None
+        proc = handle.proc
+        timer = None
+        disasm_fh = None
         rc = -1
         try:
-            assert proc.stdout is not None
+            def kill_on_timeout() -> None:
+                nonlocal timed_out
+                timed_out = True
+                active_tracker.terminate_handle(handle, signal.SIGKILL if os.name == "posix" else 9)
+
+            timer = threading.Timer(300.0, kill_on_timeout)
+            timer.daemon = True
+            timer.start()
+            if save_disasm:
+                disasm_fh = save_disasm.open("w", encoding="utf-8")
+            require(proc.stdout is not None, f"{rel}: llvm-objdump missing stdout pipe")
             for line in proc.stdout:
                 if disasm_fh:
                     disasm_fh.write(line)
@@ -595,20 +1071,20 @@ def audit_coff64(
                     insn_count += 1
                     continue
                 raise AssertionError(f"{rel}: unrecognized disassembly line in .text: {s!r}")
-            # Wait for normal process exit while the watchdog timer is still armed.
-            rc = proc.wait()
+            # Wait for normal leader exit (without reaping yet) while the watchdog timer is still armed.
+            _wait_leader_exit(proc, None, active_tracker._cancelled)
         finally:
-            timer.cancel()
-            if disasm_fh:
-                disasm_fh.close()
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                proc.wait(timeout=10)
+            if timer is not None:
+                timer.cancel()
+            try:
+                rc = active_tracker.reap(handle, sigterm_first=(timed_out or active_tracker.cancelled))
+            finally:
+                if disasm_fh is not None:
+                    disasm_fh.close()
         if timed_out:
             raise TimeoutError(f"{rel}: llvm-objdump exceeded 300s timeout")
+        if active_tracker.cancelled and rc != 0:
+            raise _TaskCancelled()
         stderr_fh.seek(0)
         stderr_out = stderr_fh.read()
     require(rc == 0 and stderr_out == "", f"{rel}: llvm-objdump failed (rc={rc}): {stderr_out}")
@@ -637,13 +1113,8 @@ def audit_coff64(
         "local_parts": len(parts_local),
         **struct_stats,
     }
-    ovfl_tags = [k for k, v in struct_stats["sections"].items() if v["overflow"]]
-    ovfl_note = f" OVFL={','.join(ovfl_tags)}" if ovfl_tags else ""
-    print(
-        f"PASS {rel:30s} bytes={entry['bytes']:9d} sha256={entry['sha256'][:16]} "
-        f"funcs={func_count:5d} insns={insn_count:7d} syms={entry['symbols']:6d} "
-        f"relocs={entry['total_relocs']:6d} chkstk={chkstk_calls:3d}{ovfl_note}"
-    )
+    if not quiet:
+        print(format_pass_line(rel, entry))
     return entry
 
 
@@ -759,8 +1230,7 @@ def validate_bundle_manifest(
 
 
 def emit_bundle(args):
-    if not __debug__:
-        raise SystemExit("run with Python assertions enabled")
+    jobs = resolve_jobs(getattr(args, "jobs", None))
 
     # Validate arguments & inputs BEFORE creating any output directory.
     # Passing --allow-partial ALWAYS forces partial mode so PARTIAL is guaranteed by the flag contract.
@@ -808,10 +1278,15 @@ def emit_bundle(args):
     with tempfile.TemporaryDirectory(prefix="mlf-win64-emit-") as tmp_dir:
         work = Path(tmp_dir)
         # Explicitly drop any inherited MLF_NCG_PROFILE so normal emissions stay unprofiled.
-        no_tools_env = dict(os.environ)
-        no_tools_env.pop("MLF_NCG_PROFILE", None)
-        no_tools_env["PATH"] = str(work / "no-tools")
-        no_tools_env["MLF_SOURCE_CACHE_DIR"] = str(work / "queries")
+        base_env = dict(os.environ)
+        base_env.pop("MLF_NCG_PROFILE", None)
+
+        def isolated_task_env(task_work: Path) -> dict[str, str]:
+            task_work.mkdir(parents=True, exist_ok=True)
+            env = dict(base_env)
+            env["PATH"] = str(task_work / "no-tools")
+            env["MLF_SOURCE_CACHE_DIR"] = str(task_work / "queries")
+            return env
 
         manifest = {
             "format": BUNDLE_FORMAT,
@@ -825,181 +1300,302 @@ def emit_bundle(args):
             "objects": {},
         }
 
-        def run_ghc_and_seed(label: str, hs_path: Path, includes: list[Path], out_files: list[str], dest_dir: Path):
-            build = work / f"build-{label}"
-            build.mkdir(parents=True)
-            exe_ext = ".exe" if platform.system() == "Windows" else ""
-            host = build / ("gen" + exe_ext)
-            subprocess.run([
-                ghc, "--make", "-j1", "-O0", "-v0", "-Wno-deprecations", "-Wno-star-is-type",
-                "-Werror=incomplete-patterns", "-Werror=incomplete-uni-patterns",
-                "-i" + str(ROOT / "host/ghc"), *("-i" + str(p) for p in includes),
-                "-outputdir", str(build), "-I" + str(ROOT / "runtime"), str(hs_path),
-                str(ROOT / "host/ghc/cbits/host.c"), str(ROOT / "runtime/mlf_process_supervisor.c"),
-                "-o", str(host),
-            ], cwd=build, timeout=300, check=True)
-            ghc_dir = work / f"{label}-ghc"
-            seed_dir = work / f"{label}-seed"
-            ghc_dir.mkdir()
-            seed_dir.mkdir()
-            subprocess.run([str(host), WIN64_TRIPLE], cwd=ghc_dir, env=no_tools_env, timeout=180, check=True)
-            if not args.skip_seed_parity:
-                seed_cmd = [str(emlf), "--no-prelude", *[x for p in includes for x in ("-i", str(p))],
-                            "--run", str(hs_path), "--", WIN64_TRIPLE]
-                subprocess.run(seed_cmd, cwd=seed_dir, env=no_tools_env, timeout=900, check=True)
-                for fname in out_files:
-                    require((ghc_dir / fname).read_bytes() == (seed_dir / fname).read_bytes(),
-                            f"{label}/{fname}: GHC and seed disagree")
+        tracker = _ProcessTracker()
+        object_entries: dict[str, dict] = {}
+        profile_timings: dict[str, list[dict]] = {}
+        results_lock = threading.Lock()
+        tasks: list[dict] = []
+
+        def record_entry(rel: str, entry: dict) -> None:
+            with results_lock:
+                require(rel not in object_entries, f"duplicate emission for {rel}")
+                object_entries[rel] = entry
+
+        # Pre-compile the shared C support objects ONCE inside a signal-supervised
+        # DAG task (`c-support`) into an isolated temp directory before the four
+        # concurrent `ghc --make` tasks link them read-only. Passing absolute .c
+        # paths directly to concurrent `ghc --make` invocations causes GHC 9.14
+        # to write overlapping `host.o(.tmp)` / `mlf_process_supervisor.o(.tmp)`
+        # beside the source tree.
+        c_support_dir = work / "c-support"
+        c_support_objs: list[Path] = [
+            c_support_dir / "host.o",
+            c_support_dir / "mlf_process_supervisor.o",
+        ]
+        if not args.compiler_only:
+            def run_c_support():
+                c_support_dir.mkdir(parents=True, exist_ok=True)
+                for c_src, obj_out in (
+                    (ROOT / "host/ghc/cbits/host.c", c_support_objs[0]),
+                    (ROOT / "runtime/mlf_process_supervisor.c", c_support_objs[1]),
+                ):
+                    tracker.run([
+                        ghc, "-c", "-I" + str(ROOT / "runtime"), str(c_src), "-o", str(obj_out),
+                    ], cwd=c_support_dir, timeout=120, check=True)
+
+            tasks.append({
+                "id": "c-support",
+                "weight": 900,
+                "slots": 1,
+                "fn": run_c_support,
+            })
+
+        def make_ghc_and_seed_task(
+            label: str,
+            hs_path: Path,
+            includes: list[Path],
+            out_files: list[str],
+            *,
+            expect_chkstk: bool = False,
+        ):
+            dest_dir = bundle / label
             dest_dir.mkdir(parents=True, exist_ok=True)
-            for fname in out_files:
-                shutil.copyfile(ghc_dir / fname, dest_dir / fname)
+
+            def run_task():
+                task_work = work / f"task-{label}"
+                no_tools_env = isolated_task_env(task_work)
+                build = task_work / "build"
+                build.mkdir(parents=True)
+                exe_ext = ".exe" if platform.system() == "Windows" else ""
+                host = build / ("gen" + exe_ext)
+                tracker.run([
+                    ghc, "--make", "-j1", "-O0", "-v0", "-Wno-deprecations", "-Wno-star-is-type",
+                    "-Werror=incomplete-patterns", "-Werror=incomplete-uni-patterns",
+                    "-i" + str(ROOT / "host/ghc"), *("-i" + str(p) for p in includes),
+                    "-outputdir", str(build), "-I" + str(ROOT / "runtime"), str(hs_path),
+                    *(str(obj) for obj in c_support_objs),
+                    "-o", str(host),
+                ], cwd=build, timeout=300, check=True)
+                ghc_dir = task_work / "ghc"
+                seed_dir = task_work / "seed"
+                ghc_dir.mkdir()
+                seed_dir.mkdir()
+                tracker.run([str(host), WIN64_TRIPLE], cwd=ghc_dir, env=no_tools_env, timeout=180, check=True)
+                if not args.skip_seed_parity:
+                    seed_cmd = [str(emlf), "--no-prelude", *[x for p in includes for x in ("-i", str(p))],
+                                "--run", str(hs_path), "--", WIN64_TRIPLE]
+                    tracker.run(seed_cmd, cwd=seed_dir, env=no_tools_env, timeout=900, check=True)
+                    for fname in out_files:
+                        require((ghc_dir / fname).read_bytes() == (seed_dir / fname).read_bytes(),
+                                f"{label}/{fname}: GHC and seed disagree")
+                for fname in out_files:
+                    rel = f"{label}/{fname}"
+                    out = dest_dir / fname
+                    shutil.copyfile(ghc_dir / fname, out)
+                    entry = audit_coff64(
+                        rel, out, objdump, readobj, llvm_nm,
+                        expect_chkstk=expect_chkstk, tracker=tracker, quiet=True,
+                    )
+                    record_entry(rel, entry)
+
+            return run_task
 
         if not args.compiler_only:
-            # 1. ncg-machine
-            run_ghc_and_seed(
-                "ncg-machine", ROOT / "tests/ncg-machine/Main.hs",
-                [ROOT / "tests/ncg-machine", ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-llvm"],
-                ["generated.o"], bundle / "ncg-machine",
-            )
-            manifest["objects"]["ncg-machine/generated.o"] = audit_coff64(
-                "ncg-machine/generated.o", bundle / "ncg-machine/generated.o", objdump, readobj, llvm_nm,
-                expect_chkstk=True,
-            )
-
-            # 2. ncg-runtime
-            run_ghc_and_seed(
-                "ncg-runtime", ROOT / "tests/ncg-runtime/Emit.hs",
-                [ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-language-core", ROOT / "libraries/mlf-llvm"],
-                ["runtime.o"], bundle / "ncg-runtime",
-            )
-            manifest["objects"]["ncg-runtime/runtime.o"] = audit_coff64(
-                "ncg-runtime/runtime.o", bundle / "ncg-runtime/runtime.o", objdump, readobj, llvm_nm,
-            )
-
-            # 3. ncg-curry
-            run_ghc_and_seed(
-                "ncg-curry", ROOT / "tests/ncg-curry/Emit.hs", libs,
-                ["workers.o"], bundle / "ncg-curry",
-            )
-            manifest["objects"]["ncg-curry/workers.o"] = audit_coff64(
-                "ncg-curry/workers.o", bundle / "ncg-curry/workers.o", objdump, readobj, llvm_nm,
-            )
-
-            # 4. ncg-entry
-            entry_files = ["fused.o", "provider.o", "consumer.o", "root.o"]
-            run_ghc_and_seed("ncg-entry", ROOT / "tests/ncg-entry/Main.hs", libs, entry_files, bundle / "ncg-entry")
-            for fname in entry_files:
-                rel = f"ncg-entry/{fname}"
-                manifest["objects"][rel] = audit_coff64(
-                    rel, bundle / rel, objdump, readobj, llvm_nm,
-                )
+            # 1-4. GHC + seed parity M2 suites (depend on c-support pre-compilation)
+            tasks.append({
+                "id": "ncg-machine",
+                "weight": 250,
+                "deps": ("c-support",),
+                "fn": make_ghc_and_seed_task(
+                    "ncg-machine", ROOT / "tests/ncg-machine/Main.hs",
+                    [ROOT / "tests/ncg-machine", ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-llvm"],
+                    ["generated.o"], expect_chkstk=True,
+                ),
+            })
+            tasks.append({
+                "id": "ncg-runtime",
+                "weight": 260,
+                "deps": ("c-support",),
+                "fn": make_ghc_and_seed_task(
+                    "ncg-runtime", ROOT / "tests/ncg-runtime/Emit.hs",
+                    [ROOT / "libraries/mlf-foundation", ROOT / "libraries/mlf-language-core", ROOT / "libraries/mlf-llvm"],
+                    ["runtime.o"],
+                ),
+            })
+            tasks.append({
+                "id": "ncg-curry",
+                "weight": 390,
+                "deps": ("c-support",),
+                "fn": make_ghc_and_seed_task(
+                    "ncg-curry", ROOT / "tests/ncg-curry/Emit.hs", libs, ["workers.o"],
+                ),
+            })
+            tasks.append({
+                "id": "ncg-entry",
+                "weight": 400,
+                "deps": ("c-support",),
+                "fn": make_ghc_and_seed_task(
+                    "ncg-entry", ROOT / "tests/ncg-entry/Main.hs", libs,
+                    ["fused.o", "provider.o", "consumer.o", "root.o"],
+                ),
+            })
 
             # 5. ncg-effects (7 fixtures: clean normal == MLF_NCG_PROFILE=1 parity)
-            effects_dir = bundle / "ncg-effects"
-            effects_dir.mkdir(parents=True)
+            (bundle / "ncg-effects").mkdir(parents=True, exist_ok=True)
             for stem, min_parts in (
                 ("Main", 0), ("Ordered", 0), ("State", 0), ("Repeat", 0), ("Workers", 0),
                 ("Parts", 3), ("StaticResults", 1),
             ):
-                src = ROOT / "tests/ncg-effects" / f"{stem}.hs"
-                rel = f"ncg-effects/{stem}.o"
-                out = bundle / rel
-                prof_out = work / f"effects-{stem}.profile.o"
-                norm = subprocess.run(
-                    [str(emlf), "--no-prelude", "--emit-object", "--target", WIN64_TRIPLE, "--object", str(out), str(src)],
-                    cwd=work, env=no_tools_env, capture_output=True, text=True, encoding="utf-8",
-                    timeout=180, check=True,
-                )
-                norm_prof_lines = [
-                    row for row in norm.stderr.splitlines()
-                    if row.startswith(("MLF_NCG_PHASE ", "MLF_NCG_PROFILE "))
-                ]
-                require(not norm_prof_lines, f"{rel}: normal build emitted profiling counters: {norm_prof_lines}")
-                prof = subprocess.run(
-                    [str(emlf), "--no-prelude", "--emit-object", "--target", WIN64_TRIPLE, "--object", str(prof_out), str(src)],
-                    cwd=work, env=dict(no_tools_env, MLF_NCG_PROFILE="1"),
-                    capture_output=True, text=True, encoding="utf-8", timeout=180, check=True,
-                )
-                require(out.read_bytes() == prof_out.read_bytes(), f"{rel}: normal != profile bytes")
-                phases = [
-                    json.loads(row.split(" ", 1)[1])
-                    for row in prof.stderr.splitlines()
-                    if row.startswith(("MLF_NCG_PHASE ", "MLF_NCG_PROFILE "))
-                ]
-                require(len(phases) == 3 and "prepare_ms" in phases[0] and "write_ms" in phases[-1],
-                        f"{rel}: unexpected profile rows: {phases}")
-                if stem == "Main":
-                    stats = phases[1]
-                    req_keys = {
-                        "force_prepared_ms", "workers_ms", "low_ms", "specialize_ms", "verify_ms",
-                        "select_ms", "allocate_ms", "registers_ms", "encode_ms", "statics_ms", "object_ms",
-                        "physical_ops", "low_ops", "blocks", "functions", "max_frame_bytes",
-                        "spill_stores", "reloads", "statics", "object_bytes",
-                    }
-                    require(
-                        req_keys.issubset(stats)
-                        and stats["object_bytes"] == out.stat().st_size
-                        and 0 < stats["functions"] <= stats["blocks"]
-                        and all(type(n) is int and n >= 0 for row in phases for n in row.values()),
-                        f"{rel}: invalid profile stats: {phases}",
-                    )
-                manifest["objects"][rel] = audit_coff64(
-                    rel, out, objdump, readobj, llvm_nm, expect_local_parts=min_parts,
-                )
+                def make_effect_task(stem=stem, min_parts=min_parts):
+                    def run_task():
+                        task_work = work / f"task-effects-{stem}"
+                        no_tools_env = isolated_task_env(task_work)
+                        src = ROOT / "tests/ncg-effects" / f"{stem}.hs"
+                        rel = f"ncg-effects/{stem}.o"
+                        out = bundle / rel
+                        prof_out = task_work / f"effects-{stem}.profile.o"
+                        norm = tracker.run(
+                            [str(emlf), "--no-prelude", "--emit-object", "--target", WIN64_TRIPLE,
+                             "--object", str(out), str(src)],
+                            cwd=task_work, env=no_tools_env, capture_output=True, text=True,
+                            encoding="utf-8", timeout=180, check=True,
+                        )
+                        norm_prof_lines = [
+                            row for row in norm.stderr.splitlines()
+                            if row.startswith(("MLF_NCG_PHASE ", "MLF_NCG_PROFILE "))
+                        ]
+                        require(not norm_prof_lines, f"{rel}: normal build emitted profiling counters: {norm_prof_lines}")
+                        prof = tracker.run(
+                            [str(emlf), "--no-prelude", "--emit-object", "--target", WIN64_TRIPLE,
+                             "--object", str(prof_out), str(src)],
+                            cwd=task_work, env=dict(no_tools_env, MLF_NCG_PROFILE="1"),
+                            capture_output=True, text=True, encoding="utf-8", timeout=180, check=True,
+                        )
+                        require(out.read_bytes() == prof_out.read_bytes(), f"{rel}: normal != profile bytes")
+                        validate_ncg_profile_stderr(
+                            prof.stderr, rel=rel, expected_object_bytes=out.stat().st_size,
+                        )
+                        entry = audit_coff64(
+                            rel, out, objdump, readobj, llvm_nm,
+                            expect_local_parts=min_parts, tracker=tracker, quiet=True,
+                        )
+                        record_entry(rel, entry)
+                    return run_task
+
+                tasks.append({
+                    "id": f"ncg-effects-{stem}",
+                    "weight": 80,
+                    "fn": make_effect_task(),
+                })
 
             # 6. ncg-constants (6 fixtures: deterministic repeat)
-            const_dir = bundle / "ncg-constants"
-            const_dir.mkdir(parents=True)
+            (bundle / "ncg-constants").mkdir(parents=True, exist_ok=True)
             for stem in ("Main", "Wide", "Lambda", "Primitive", "Delayed", "Projection"):
-                src = ROOT / "tests/ncg-constants" / f"{stem}.hs"
-                rel = f"ncg-constants/{stem}.o"
-                out = bundle / rel
-                rep = work / f"constants-{stem}.repeat.o"
-                for target_obj in (out, rep):
-                    subprocess.run(
-                        [str(emlf), "--no-prelude", "--emit-object", "--target", WIN64_TRIPLE,
-                         "--object", str(target_obj), str(src)],
-                        cwd=work, env=no_tools_env, timeout=180, check=True,
-                    )
-                require(out.read_bytes() == rep.read_bytes(), f"{rel}: non-deterministic output")
-                manifest["objects"][rel] = audit_coff64(rel, out, objdump, readobj, llvm_nm)
+                def make_const_task(stem=stem):
+                    def run_task():
+                        task_work = work / f"task-constants-{stem}"
+                        no_tools_env = isolated_task_env(task_work)
+                        src = ROOT / "tests/ncg-constants" / f"{stem}.hs"
+                        rel = f"ncg-constants/{stem}.o"
+                        out = bundle / rel
+                        rep = task_work / f"constants-{stem}.repeat.o"
+                        for target_obj in (out, rep):
+                            tracker.run(
+                                [str(emlf), "--no-prelude", "--emit-object", "--target", WIN64_TRIPLE,
+                                 "--object", str(target_obj), str(src)],
+                                cwd=task_work, env=no_tools_env, timeout=180, check=True,
+                            )
+                        require(out.read_bytes() == rep.read_bytes(), f"{rel}: non-deterministic output")
+                        entry = audit_coff64(
+                            rel, out, objdump, readobj, llvm_nm, tracker=tracker, quiet=True,
+                        )
+                        record_entry(rel, entry)
+                    return run_task
+
+                tasks.append({
+                    "id": f"ncg-constants-{stem}",
+                    "weight": 70,
+                    "fn": make_const_task(),
+                })
 
         if args.with_compiler or args.compiler_only:
-            comp_dir = bundle / "compiler"
-            comp_dir.mkdir(parents=True)
+            (bundle / "compiler").mkdir(parents=True, exist_ok=True)
             comp_includes = [*libs, ROOT / "bootstrap", ROOT / "package"]
             inc_args = [x for p in comp_includes for x in ("-i", str(p))]
-            for cname, entry_rel in (
-                ("emlf", "bootstrap/MLF/Entry/Emlf.hs"),
-                ("mlfpkg", "package/MLF/Entry/Mlfpkg.hs"),
+            compiler_profile_stderr: dict[str, str] = {}
+            for cname, entry_rel, base_weight in (
+                ("emlf", "bootstrap/MLF/Entry/Emlf.hs", 1000),
+                ("mlfpkg", "package/MLF/Entry/Mlfpkg.hs", 700),
             ):
                 src = ROOT / entry_rel
                 rel = f"compiler/{cname}.obj"
                 out = bundle / rel
-                prof_out = work / f"{cname}.profile.obj"
+                prof_out = work / f"task-compiler-{cname}-prof" / f"{cname}.profile.obj"
                 cmd_base = [str(emlf), "--no-prelude", *inc_args, "--emit-object", "--target", WIN64_TRIPLE]
-                norm = subprocess.run(
-                    [*cmd_base, "--object", str(out), str(src)],
-                    cwd=work, env=no_tools_env, capture_output=True, text=True, encoding="utf-8",
-                    timeout=3600, check=True,
-                )
-                norm_prof = [r for r in norm.stderr.splitlines() if r.startswith(("MLF_NCG_PHASE ", "MLF_NCG_PROFILE "))]
-                require(not norm_prof, f"{rel}: normal build emitted profiling counters")
-                prof = subprocess.run(
-                    [*cmd_base, "--object", str(prof_out), str(src)],
-                    cwd=work, env=dict(no_tools_env, MLF_NCG_PROFILE="1"),
-                    capture_output=True, text=True, encoding="utf-8", timeout=3600, check=True,
-                )
-                require(out.read_bytes() == prof_out.read_bytes(), f"{rel}: normal != profile bytes")
-                profile_rows = [
-                    json.loads(line.split(" ", 1)[1])
-                    for line in prof.stderr.splitlines()
-                    if line.startswith(("MLF_NCG_PHASE ", "MLF_NCG_PROFILE "))
-                ]
-                require(len(profile_rows) >= 2, f"{rel}: missing profile rows")
-                entry = audit_coff64(rel, out, objdump, readobj, llvm_nm)
-                entry["profile"] = profile_rows
+
+                def make_compiler_tasks(
+                    cname=cname, src=src, rel=rel, out=out, prof_out=prof_out, cmd_base=cmd_base,
+                ):
+                    def run_norm():
+                        task_work = work / f"task-compiler-{cname}-norm"
+                        no_tools_env = isolated_task_env(task_work)
+                        norm = tracker.run(
+                            [*cmd_base, "--object", str(out), str(src)],
+                            cwd=task_work, env=no_tools_env, capture_output=True, text=True,
+                            encoding="utf-8", timeout=3600, check=True,
+                        )
+                        norm_prof = [
+                            r for r in norm.stderr.splitlines()
+                            if r.startswith(("MLF_NCG_PHASE ", "MLF_NCG_PROFILE "))
+                        ]
+                        require(not norm_prof, f"{rel}: normal build emitted profiling counters")
+
+                    def run_prof():
+                        task_work = work / f"task-compiler-{cname}-prof"
+                        no_tools_env = isolated_task_env(task_work)
+                        prof = tracker.run(
+                            [*cmd_base, "--object", str(prof_out), str(src)],
+                            cwd=task_work, env=dict(no_tools_env, MLF_NCG_PROFILE="1"),
+                            capture_output=True, text=True, encoding="utf-8", timeout=3600, check=True,
+                        )
+                        with results_lock:
+                            compiler_profile_stderr[rel] = prof.stderr
+
+                    def run_audit():
+                        require(out.read_bytes() == prof_out.read_bytes(), f"{rel}: normal != profile bytes")
+                        with results_lock:
+                            stderr_text = compiler_profile_stderr[rel]
+                        rows, counts = validate_ncg_profile_stderr(
+                            stderr_text, rel=rel, expected_object_bytes=out.stat().st_size,
+                        )
+                        entry = audit_coff64(
+                            rel, out, objdump, readobj, llvm_nm, tracker=tracker, quiet=True,
+                        )
+                        entry["profile"] = counts
+                        with results_lock:
+                            profile_timings[rel] = rows
+                        record_entry(rel, entry)
+
+                    return run_norm, run_prof, run_audit
+
+                norm_fn, prof_fn, audit_fn = make_compiler_tasks()
+                # Fused compiler emissions hold multi-GiB heaps; charge 2 slots so at most
+                # two heavy compiler emissions overlap on a 4-CPU / 16 GiB CI runner.
+                tasks.append({"id": f"compiler-{cname}-norm", "weight": base_weight, "slots": 2, "fn": norm_fn})
+                tasks.append({"id": f"compiler-{cname}-prof", "weight": base_weight - 10, "slots": 2, "fn": prof_fn})
+                tasks.append({
+                    "id": f"compiler-{cname}-audit",
+                    "weight": base_weight - 50,
+                    "deps": (f"compiler-{cname}-norm", f"compiler-{cname}-prof"),
+                    "fn": audit_fn,
+                })
+
+        run_dag_tasks(tasks, jobs, tracker)
+
+        # Populate manifest and print PASS lines in strict canonical OFFICIAL_22_OBJECTS order.
+        for rel in OFFICIAL_22_OBJECTS:
+            if rel in object_entries:
+                entry = object_entries[rel]
                 manifest["objects"][rel] = entry
+                print(format_pass_line(rel, entry))
+        extra_entries = sorted(set(object_entries.keys()) - set(OFFICIAL_22_OBJECTS))
+        require(not extra_entries, f"unexpected emitted objects: {extra_entries}")
+
+        if profile_timings:
+            ordered_timings = {rel: profile_timings[rel] for rel in OFFICIAL_22_OBJECTS if rel in profile_timings}
+            (bundle / "profile-timings.json").write_text(
+                json.dumps(ordered_timings, indent=2) + "\n", encoding="utf-8",
+            )
 
     if not is_partial:
         require(set(manifest["objects"].keys()) == set(OFFICIAL_22_OBJECTS),
@@ -1025,7 +1621,7 @@ def emit_bundle(args):
     total_chkstk = sum(v["chkstk_calls"] for v in manifest["objects"].values())
     tag = "BUNDLE_PARTIAL" if is_partial else "BUNDLE_READY"
     print(
-        f"\n{tag} mode={manifest['mode']} objects={len(manifest['objects'])} funcs={total_funcs} "
+        f"\n{tag} mode={manifest['mode']} objects={len(manifest['objects'])} jobs={jobs} funcs={total_funcs} "
         f"insns={total_insns} relocs={total_relocs} chkstk={total_chkstk} "
         f"git_commit={commit_sha} emlf_sha256={manifest['emlf_sha256']} "
         f"manifest_sha256={manifest_sha} manifest={manifest_path}"
@@ -1041,8 +1637,8 @@ def resolve_windows_toolchain(args) -> tuple[str, str, str, str, list[str], list
     raw_clang = args.clang or os.environ.get("MLF_CLANG") or shutil.which("clang")
     require(bool(raw_clang), "missing Clang: pass --clang or set MLF_CLANG")
     clang_found = str(Path(raw_clang).resolve()) if Path(raw_clang).is_file() else shutil.which(raw_clang)
-    require(bool(clang_found), f"Clang executable not found: {raw_clang!r}")
-    assert clang_found is not None
+    if clang_found is None:
+        raise AssertionError(f"Clang executable not found: {raw_clang!r}")
     clang = str(Path(clang_found).resolve())
 
     clang_ver = subprocess.run(
@@ -1103,9 +1699,6 @@ def resolve_windows_toolchain(args) -> tuple[str, str, str, str, list[str], list
 
 
 def run_windows(args):
-    if not __debug__:
-        raise SystemExit("run with Python assertions enabled")
-
     bundle = args.bundle.resolve(strict=True)
     if args.work:
         work = prepare_fresh_dir(args.work, "--work", forbid_paths=(ROOT, bundle))
@@ -1306,8 +1899,8 @@ def run_windows(args):
                 m_min = re.search(r"\bminor_gcs=(\d+)", res.stderr)
                 m_maj = re.search(r"\bmajor_gcs=(\d+)", res.stderr)
                 m_rem = re.search(r"\bremset_peak=(\d+)", res.stderr)
-                require(bool(m_min and m_maj and m_rem), f"missing GC stats: {res.stderr}")
-                assert m_min and m_maj and m_rem
+                if not (m_min and m_maj and m_rem):
+                    raise AssertionError(f"missing GC stats: {res.stderr}")
                 n, m, rem = int(m_min.group(1)), int(m_maj.group(1)), int(m_rem.group(1))
                 require((n > 0) == enabled and (rem > 0) == enabled and m >= 11, res.stderr)
                 gc_matrix.append({"verify": level, "block_kb": block, "minor_gcs": n, "major_gcs": m, "remset_peak": rem})
@@ -1706,12 +2299,16 @@ def main():
     parser.add_argument("--expected-emlf-identity", default=None,
                         help=f"require producer emlf identity (defaults to {GHC_EMLF_IDENTITY!r} in official mode)")
     parser.add_argument("--work", type=Path, help="fresh working directory for --run-windows")
+    parser.add_argument("--jobs", type=int, default=None,
+                        help=f"concurrent worker slots for --emit-bundle (1-{MAX_ALLOWED_JOBS}; default: min({DEFAULT_MAX_JOBS}, available CPUs))")
     args = parser.parse_args()
     if args.bundle is not None:
         if not args.emlf:
             parser.error("--emit-bundle requires --emlf")
         emit_bundle(args)
     else:
+        if args.jobs is not None:
+            parser.error("--jobs is only supported with --emit-bundle")
         args.bundle = args.run_bundle
         run_windows(args)
 

@@ -12,8 +12,37 @@ import types
 
 ROOT = Path(__file__).resolve().parents[2]
 IDENTITY = 'MLF/shared-haskell-v1 GHC'
+VALID_GHC_JOBS = (1, 2, 4)
 PROCESS = r'do { reply <- processSupervisor "MLF-PROCESS-1\0version\0"; printInt (if eqString reply ("0\0" ++ "1\0") then 1 else 0) }'
 COMPLETION = r'do { scope <- asyncScopeNew 1 1; asyncNewCompletion scope (\cell -> do { code <- asyncResolveCompletion cell 41; asyncReadCompletion cell printInt (printInt 0) }) (printInt 0); asyncScopeClose scope }'
+
+
+def available_cpu_count() -> int:
+    if hasattr(os, 'sched_getaffinity'):
+        try:
+            return max(1, len(os.sched_getaffinity(0)))
+        except OSError:
+            pass
+    return max(1, os.cpu_count() or 1)
+
+
+def default_ghc_jobs(cpus: int | None = None) -> int:
+    count = available_cpu_count() if cpus is None else cpus
+    if type(count) is not int or count < 1:
+        raise ValueError(f'CPU count must be a positive integer: {count!r}')
+    if count >= 4:
+        return 4
+    if count >= 2:
+        return 2
+    return 1
+
+
+def resolve_ghc_jobs(ghc_jobs: int | None) -> int:
+    if ghc_jobs is None:
+        return default_ghc_jobs()
+    if type(ghc_jobs) is not int or ghc_jobs not in VALID_GHC_JOBS:
+        raise ValueError(f'--ghc-jobs must be one of {VALID_GHC_JOBS}, got {ghc_jobs!r}')
+    return ghc_jobs
 
 
 def authenticator(root):
@@ -40,7 +69,8 @@ def shared_o2(auth, root, receipt, producer_cc):
     return producer
 
 
-def prepare(root, output, clang, optimization="0", *, producer_cc=None, reuse_shared_o2=False):
+def prepare(root, output, clang, optimization="0", *, producer_cc=None, reuse_shared_o2=False, ghc_jobs=None):
+    jobs = resolve_ghc_jobs(ghc_jobs)
     root, output = root.resolve(strict=True), output.resolve()
     if output == root or root.is_relative_to(output):
         raise ValueError('build directory must not contain the checkout')
@@ -124,7 +154,8 @@ def prepare(root, output, clang, optimization="0", *, producer_cc=None, reuse_sh
         proof.update(route='shared-o2', archive_sha256=os.environ['SHARED_DIGEST'])
     else:
         run('build', [sys.executable, '-B', root / 'tools/shared/build.py', '--bootstrap-only',
-                     '--optimization', optimization, '--cc', build_cc, '--build-dir', output], 18000)
+                     '--optimization', optimization, '--ghc-jobs', str(jobs),
+                     '--cc', build_cc, '--build-dir', output], 18000)
         producer = authenticate()
         tools = producer['outputs']
         proof['route'] = 'local-build'
@@ -169,11 +200,14 @@ def main():
     parser.add_argument('--producer-cc',
                         help='expected C compiler for the GHC host inputs; defaults to --clang')
     parser.add_argument('--optimization', choices=('0', '2'), default='0')
+    parser.add_argument('--ghc-jobs', type=int, choices=VALID_GHC_JOBS, default=None,
+                        help='GHC module workers for local builds (default: largest of 1, 2, 4 within CPU count)')
     parser.add_argument('--reuse-shared-o2', action='store_true',
                         help='use a current-run, SDK-checked Linux shared O2 transfer; requires a new build directory')
     options = parser.parse_args()
     prepare(ROOT, options.build_dir, options.clang, options.optimization,
-            producer_cc=options.producer_cc, reuse_shared_o2=options.reuse_shared_o2)
+            producer_cc=options.producer_cc, reuse_shared_o2=options.reuse_shared_o2,
+            ghc_jobs=options.ghc_jobs)
 
 
 if __name__ == '__main__':

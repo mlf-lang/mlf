@@ -81,7 +81,7 @@ class Preparation(unittest.TestCase):
             raise subprocess.TimeoutExpired(argv, 1)
         return subprocess.CompletedProcess(argv, 1 if self.bad == 'exit' else 0)
 
-    def execute(self, *, producer_cc=None):
+    def execute(self, *, producer_cc=None, ghc_jobs=None):
         def which(name):
             path = self.root / 'tools' / name
             return str(path) if path.is_file() else None
@@ -90,7 +90,8 @@ class Preparation(unittest.TestCase):
              patch.object(self.auth, 'authenticate_build', side_effect=self.authenticate), \
              patch.object(prepare.shutil, 'which', side_effect=which), \
              patch.object(prepare.subprocess, 'run', side_effect=self.command):
-            return prepare.prepare(self.root, self.output, 'clang', producer_cc=producer_cc)
+            return prepare.prepare(self.root, self.output, 'clang',
+                                   producer_cc=producer_cc, ghc_jobs=ghc_jobs)
 
     def fails(self):
         self.output.mkdir(exist_ok=True)
@@ -109,9 +110,45 @@ class Preparation(unittest.TestCase):
         self.assertEqual(result['runner']['path'], str(self.output / 'bin/mlf-build-runner'))
         self.assertIn('--bootstrap-only', self.calls[0])
         self.assertIn('--optimization', self.calls[0])
+        self.assertIn('--ghc-jobs', self.calls[0])
+        self.assertEqual(self.calls[0][self.calls[0].index('--ghc-jobs') + 1], str(prepare.default_ghc_jobs()))
         self.assertEqual(self.calls[1][1:6], ['-O2', '-std=c11', '-Wall', '-Wextra', '-Werror'])
         self.assertEqual(len(self.calls), 7)
         self.assertEqual(result['producer_receipt'], self.auth.identified(self.output / 'receipt.json'))
+
+    def test_ghc_jobs_default_and_explicit_overrides(self):
+        for cpus, expected in ((1, 1), (2, 2), (3, 2), (4, 4), (10, 4)):
+            with self.subTest(cpus=cpus):
+                self.assertEqual(prepare.default_ghc_jobs(cpus), expected)
+        for bad_cpus in (0, -1, True, '4'):
+            with self.subTest(bad_cpus=bad_cpus), self.assertRaises(ValueError):
+                prepare.default_ghc_jobs(bad_cpus)
+        for workers in (1, 2, 4):
+            with self.subTest(workers=workers):
+                self.calls.clear()
+                self.auth_count = 0
+                result = self.execute(ghc_jobs=workers)
+                self.assertTrue(result['complete'])
+                self.assertEqual(self.calls[0][self.calls[0].index('--ghc-jobs') + 1], str(workers))
+        for bad in (0, -2, 3, 8, True, '4'):
+            with self.subTest(bad=bad):
+                self.calls.clear()
+                with self.assertRaises(ValueError):
+                    self.execute(ghc_jobs=bad)
+                self.assertEqual(self.calls, [])
+
+    def test_available_cpu_count_prefers_affinity_and_falls_back(self):
+        with patch.object(prepare.os, 'sched_getaffinity', return_value={0, 1, 2}, create=True):
+            self.assertEqual(prepare.available_cpu_count(), 3)
+            self.assertEqual(prepare.default_ghc_jobs(), 2)
+        with patch.object(prepare.os, 'sched_getaffinity', side_effect=OSError('no affinity'), create=True), \
+             patch.object(prepare.os, 'cpu_count', return_value=8):
+            self.assertEqual(prepare.available_cpu_count(), 8)
+            self.assertEqual(prepare.default_ghc_jobs(), 4)
+        with patch.object(prepare.os, 'sched_getaffinity', side_effect=OSError('no affinity'), create=True), \
+             patch.object(prepare.os, 'cpu_count', return_value=None):
+            self.assertEqual(prepare.available_cpu_count(), 1)
+            self.assertEqual(prepare.default_ghc_jobs(), 1)
 
     def test_distinct_producer_compiler_only_changes_the_ghc_host_inputs(self):
         result = self.execute(producer_cc='cc')
