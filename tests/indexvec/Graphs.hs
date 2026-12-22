@@ -5306,6 +5306,7 @@ main = do
   OptimizationLLVM.run
   encoderListChecks
   bitstreamDirectReaderChecks
+  bitstreamMutablePlannerChecks
   OptimizationMetadata.run
   FingerprintPageChecks.run
   manualSurvivorDemand
@@ -5708,3 +5709,468 @@ denseLoadValidationTreeStrictnessChecks = do
   expectErr "CONT" (evaluate contErrVal)
   expectErr "BINDER" (evaluate forcedRootsVal)
   expectErr "BINDER" (evaluate validateDenseVal)
+
+bitstreamMutablePlannerChecks :: IO ()
+bitstreamMutablePlannerChecks = do
+  let tryErrorCall :: IO a -> IO (Either ErrorCall a)
+      tryErrorCall = try
+      expectErrorTag :: String -> String -> IO a -> IO ()
+      expectErrorTag label tag action = do
+        res <- tryErrorCall action
+        case res of
+          Left err ->
+            unless (tag `isInfixOf` displayException err) $
+              fail (label ++ ": expected error containing " ++ show tag ++ ", got: " ++ displayException err)
+          Right _ -> fail (label ++ ": expected error " ++ show tag ++ ", got value")
+      readBytes :: Prim.ByteArray -> IO [H.Int]
+      readBytes arr = do
+        n <- Prim.lengthByteArray arr
+        mapM (Prim.readByteArray arr) [0 .. n - 1]
+      encodeBytes :: IO (T.Either H.String Prim.ByteArray) -> IO (Either String [H.Int])
+      encodeBytes action = do
+        res <- action
+        case res of
+          T.Left why -> pure (Left (H.unpack why))
+          T.Right arr -> Right <$> readBytes arr
+      parityCheck :: String -> W.Limits -> H.Int -> [W.Value] -> IO ()
+      parityCheck label limits schema roots = do
+        direct <- encodeBytes (W.encode limits schema roots)
+        viaTables <- case W.plan limits roots of
+          T.Left why -> pure (Left (H.unpack why))
+          T.Right tbl -> case W.layout limits tbl of
+            T.Left why -> pure (Left (H.unpack why))
+            T.Right geo -> encodeBytes (W.encodeTables schema geo tbl)
+        check (label ++ " (encode == plan+layout+encodeTables)") viaTables direct
+      sameVal (W.VInt a) (W.VInt b) = a == b
+      sameVal (W.VBits a) (W.VBits b) = a == b
+      sameVal (W.VText a) (W.VText b) = H.v_eqString a b
+      sameVal (W.VNode t1 cs1) (W.VNode t2 cs2) =
+        t1 == t2 && length cs1 == length cs2 && and (zipWith sameVal cs1 cs2)
+      sameVal _ _ = False
+      sameVals xs ys = length xs == length ys && and (zipWith sameVal xs ys)
+      roundTrip :: String -> W.Limits -> [W.Value] -> IO ()
+      roundTrip label limits roots = do
+        parityCheck label limits 8 roots
+        res <- W.encode limits 8 roots
+        case res of
+          T.Left why -> fail (label ++ ": encode failed: " ++ H.unpack why)
+          T.Right bs -> do
+            dec <- W.decode limits 8 bs
+            case dec of
+              T.Left why -> fail (label ++ ": decode failed: " ++ H.unpack why)
+              T.Right out -> check (label ++ " round-trip") True (sameVals roots out)
+      planSummary :: T.Either H.String W.Tables -> Either String (H.Int, H.Int, H.Int, H.Int, [H.Int])
+      planSummary res = case res of
+        T.Left why -> Left (H.unpack why)
+        T.Right (W.Tables _ _ rs sc nc rc ec) -> Right (sc, nc, rc, ec, rs)
+      forcePlan :: T.Either H.String W.Tables -> IO (Either String (H.Int, H.Int, H.Int, H.Int, [H.Int]))
+      forcePlan res = evaluate (case planSummary res of
+        Left s -> length s `seq` Left s
+        Right t@(sc, nc, rc, ec, rs) -> sc `seq` nc `seq` rc `seq` ec `seq` length rs `seq` Right t)
+
+  -- [P0-1] Column 1024 long-run empty-int forcing, exact budget boundary 1028 vs 1027,
+  -- short-run 1023 laziness, direct-slot vs HT short index, width-32 bomb, width/tag edges.
+  let column k lastValue = W.VNode 7 (replicate (k + 1) (W.VNode 5 []) ++ [lastValue])
+      colBomb = error "P0-1-COL-BOMB" :: H.Int
+  expectErrorTag "column 1024 (VInt bomb) forces bomb under defaultLimits" "P0-1-COL-BOMB"
+    (forcePlan (W.plan W.defaultLimits [column 1024 (W.VInt colBomb)]))
+  expectErrorTag "column 1024 (VNode 6 [VInt bomb]) forces bomb under defaultLimits" "P0-1-COL-BOMB"
+    (forcePlan (W.plan W.defaultLimits [column 1024 (W.VNode 6 [W.VInt colBomb])]))
+  expectErrorTag "column 1024 (VInt bomb) forces bomb at tight work=1028" "P0-1-COL-BOMB"
+    (forcePlan (W.plan (W.Limits 4096 0 0 0 1 1026 4 1028) [column 1024 (W.VInt colBomb)]))
+  col1027 <- forcePlan (W.plan (W.Limits 4096 0 0 0 1 1026 4 1027) [column 1024 (W.VInt colBomb)])
+  check "column 1024 (VInt bomb) stays lazy at work=1027 and hits node count"
+    (Left "binary node count limit exceeded") col1027
+  col1023a <- forcePlan (W.plan W.defaultLimits [column 1023 (W.VInt colBomb)])
+  check "column 1023 (VInt bomb) stays lazy in empty int index" (Right (0, 3, 1, 1025, [2])) col1023a
+  col1023b <- forcePlan (W.plan W.defaultLimits [column 1023 (W.VNode 6 [W.VInt colBomb])])
+  check "column 1023 (VNode 6 [VInt bomb]) stays lazy in empty int index" (Right (0, 4, 1, 1026, [3])) col1023b
+  let limW32 = W.Limits 4096 0 0 0 32 32 8 1024
+      width32EntryBomb = W.VNode 7 (W.VNode 17 (error "R1-WIDTH32-BOMB" : replicate 32 (W.VInt 0)) : replicate 31 (W.VInt 0))
+      width32EntryPayload = W.VNode 7 (W.VNode 17 (W.VInt (error "R1-WIDTH32-PAYLOAD") : replicate 32 (W.VInt 0)) : replicate 31 (W.VInt 0))
+      width32InColBomb = W.VNode 7 ([W.VNode 5 [], W.VNode 5 [], W.VNode 17 (error "P0-1-IN-COL-BOMB" : replicate 32 (W.VInt 0))] ++ replicate 29 (W.VInt 0))
+      width32InColPayload = W.VNode 7 ([W.VNode 5 [], W.VNode 5 [], W.VNode 17 (W.VInt (error "P0-1-IN-COL-PAYLOAD") : replicate 32 (W.VInt 0))] ++ replicate 29 (W.VInt 0))
+  expectErrorTag "P0-1 width-32 entry forces head before tail" "R1-WIDTH32-BOMB"
+    (forcePlan (W.plan limW32 [width32EntryBomb]))
+  w32EntryPay <- forcePlan (W.plan limW32 [width32EntryPayload])
+  check "P0-1 width-32 entry VInt payload stays lazy and fails list count limit"
+    (Left "binary list count limit exceeded") w32EntryPay
+  expectErrorTag "P0-1 width-32 inside-column forces head before tail" "P0-1-IN-COL-BOMB"
+    (forcePlan (W.plan limW32 [width32InColBomb]))
+  w32InColPay <- forcePlan (W.plan limW32 [width32InColPayload])
+  check "P0-1 width-32 inside-column VInt payload stays lazy and fails list count limit"
+    (Left "binary list count limit exceeded") w32InColPay
+  -- Direct-slot vs HT-admitted unary int parent inside column, plus exact width 31/32/33, runs 1023/1024/1025, tags 65535/65536, nullary 0/1/127/128.
+  roundTrip "column direct-slot unary int parent" W.defaultLimits
+    [W.VNode 6 [W.VInt 0], W.VNode 7 (replicate 64 (W.VNode 6 [W.VInt 0]))]
+  roundTrip "column HT-admitted unary int parent" W.defaultLimits
+    [W.VInt 0, W.VNode 5 [], W.VNode 6 [W.VInt 0], W.VNode 7 (replicate 64 (W.VNode 6 [W.VInt 0]))]
+  forM_ [31, 32, 33] $ \w -> do
+    let colChildren = replicate (w - 4) (W.VNode 5 []) ++ [W.VNode 65535 [], W.VNode 65536 [], W.VNode 65535 [W.VInt 9], W.VNode 65536 [W.VInt 9]]
+    check ("column exact width " ++ show w) w (length colChildren)
+    roundTrip ("column width " ++ show w) W.defaultLimits [W.VNode 7 colChildren]
+  forM_ [1023, 1024, 1025] $ \rlen ->
+    roundTrip ("column run length " ++ show rlen) W.defaultLimits
+      [W.VNode 7 (replicate rlen (W.VNode 5 []) ++ [W.VInt 11, W.VNode 6 [W.VInt 11]])]
+  roundTrip "nullarySmall boundary tags 0/1/127/128/65535/65536" W.defaultLimits
+    [W.VNode 0 [], W.VNode 1 [], W.VNode 127 [], W.VNode 128 [], W.VNode 65535 [], W.VNode 65536 [],
+     W.VNode 127 [], W.VNode 128 [], W.VNode 0 []]
+
+  -- [P0-2] Deferred-scalar forcing order (old before new) + all 5 R1 counterexamples
+  -- + cross-kind resize survival + migration across HT resize + equal hit at maxNodes.
+  expectErrorTag "VInt deferred old key forced before new key" "OLD-INT-BOMB"
+    (forcePlan (W.plan W.defaultLimits [W.VInt (error "OLD-INT-BOMB"), W.VInt (error "NEW-INT-BOMB")]))
+  expectErrorTag "VBits deferred old key forced before new key" "OLD-BITS-BOMB"
+    (forcePlan (W.plan W.defaultLimits [W.VBits (error "OLD-BITS-BOMB"), W.VBits (error "NEW-BITS-BOMB")]))
+  let lim80 = W.Limits 80 0 0 0 1 1 1 1
+  r1Plan <- forcePlan (W.plan lim80 [W.VInt 0])
+  check "R1-1: maxBytes=80 plan [VInt 0] succeeds" (Right (0, 1, 1, 0, [0])) r1Plan
+  r1Layout <- case W.plan lim80 [W.VInt 0] of
+    T.Right tbl -> pure (case W.layout lim80 tbl of T.Left why -> Left (H.unpack why); T.Right _ -> Right ())
+    T.Left why -> fail ("R1-1 unexpected plan failure: " ++ H.unpack why)
+  check "R1-1: maxBytes=80 layout [VInt 0] fails byte limit" (Left "binary file byte limit exceeded") r1Layout
+  r1Enc <- encodeBytes (W.encode lim80 8 [W.VInt 0])
+  check "R1-1: maxBytes=80 encode [VInt 0] fails byte limit" (Left "binary file byte limit exceeded") r1Enc
+  let limZeroNodes = W.Limits 4096 0 0 0 0 10 4 10
+  r2Int <- forcePlan (W.plan limZeroNodes [W.VInt (error "R1-2-INT")])
+  check "R1-2: maxNodes=0 VInt bomb stays lazy" (Left "binary node count limit exceeded") r2Int
+  r2Bits <- forcePlan (W.plan limZeroNodes [W.VBits (error "R1-2-BITS")])
+  check "R1-2: maxNodes=0 VBits bomb stays lazy" (Left "binary node count limit exceeded") r2Bits
+  r3Res <- forcePlan (W.plan W.defaultLimits [W.VInt (error "R1-3-INT"), W.VNode (-1) (error "R1-3-CHILDREN")])
+  check "R1-3: invalid tag fires without forcing deferred VInt" (Left "binary constructor tag out of range") r3Res
+  r4Res <- case W.plan W.defaultLimits [W.VBits (error "R1-4-BITS")] of
+    T.Left why -> fail ("R1-4 plan failed: " ++ H.unpack why)
+    T.Right tbl -> case W.layout W.defaultLimits tbl of
+      T.Left why -> fail ("R1-4 layout failed: " ++ H.unpack why)
+      T.Right (W.Layout total sc sl nc no nl ec rc ro rl nw sw) ->
+        evaluate (total `seq` sc `seq` sl `seq` nc `seq` no `seq` nl `seq` ec `seq` rc `seq` ro `seq` rl `seq` nw `seq` sw `seq` total)
+  check "R1-4: single VBits bomb stays lazy through plan and layout" (90 :: H.Int) r4Res
+  let limSym0 = W.Limits 4096 0 1 1 8 8 4 64
+  r5Res <- forcePlan (W.plan limSym0 [W.VText "λ"])
+  check "R1-5: symbol count checked before UTF-8 byte length" (Left "binary symbol count limit exceeded") r5Res
+  -- Deferred first scalar surviving multiple cross-kind resizes without forcing.
+  let crossResizeRoots =
+        W.VInt (error "SURVIVE-RESIZE-INT")
+          : [W.VNode (fromIntegral (200 + i)) [] | i <- [0 .. 120 :: Int]]
+          ++ [W.VText (H.literal ("sym_" ++ show i)) | i <- [0 .. 40 :: Int]]
+  crossRes <- forcePlan (W.plan W.defaultLimits crossResizeRoots)
+  check "deferred first VInt survives cross-kind resizes without forcing"
+    (Right (41, 163, 163, 0, [0 .. 162])) crossRes
+  -- Deferred first scalar migrating across HT resize on 2nd distinct scalar (64 -> 128 HT boundary at htUsed=31).
+  let migrateRoots =
+        W.VInt 42
+          : [W.VNode (fromIntegral (200 + i)) [] | i <- [0 .. 30 :: Int]]
+          ++ [W.VInt 99, W.VInt 42, W.VInt 99]
+  roundTrip "deferred VInt promotion crossing HT resize" W.defaultLimits migrateRoots
+  let migrateBitsRoots =
+        W.VBits 42
+          : [W.VNode (fromIntegral (200 + i)) [] | i <- [0 .. 30 :: Int]]
+          ++ [W.VBits 99, W.VBits 42, W.VBits 99]
+  roundTrip "deferred VBits promotion crossing HT resize" W.defaultLimits migrateBitsRoots
+  -- Equal-value scalar hit at exact maxNodes=1 capacity.
+  eqCapInt <- forcePlan (W.plan (W.Limits 4096 0 0 0 1 10 4 10) [W.VInt 7, W.VInt 7])
+  check "equal VInt hit succeeds at exact maxNodes=1" (Right (0, 1, 2, 0, [0, 0])) eqCapInt
+  eqCapBits <- forcePlan (W.plan (W.Limits 4096 0 0 0 1 10 4 10) [W.VBits 7, W.VBits 7])
+  check "equal VBits hit succeeds at exact maxNodes=1" (Right (0, 1, 2, 0, [0, 0])) eqCapBits
+
+  -- [P0-3] Repeated-left independent parent-frozen golden controls (origin/main@9a26333c):
+  -- 8/32/96/256 right-spine chains, last-field mutation, LastProof switch, invalid/partial/bottom tail,
+  -- and 2000-deep left-spine.
+  let mkVar i hint = W.VNode 70 [W.VNode 31 [W.VInt i, W.VText hint]]
+      mkLeaf ty = W.VNode 58 [W.VNode 53 [W.VNode 51 [W.VNode 44 [W.VText ty, W.VNode 1 []]]], W.VNode 55 []]
+      mkHead i hint pr = W.VNode 72 [W.VNode 74 [mkVar i hint, pr], mkVar 0 "step"]
+      prA = W.VNode 58 [W.VNode 58 [mkLeaf "λ", mkLeaf ""], mkLeaf "Int"]
+      prB = W.VNode 58 [W.VNode 58 [mkLeaf "Bool", mkLeaf ""], mkLeaf "String"]
+      headA = mkHead 1 "compose" prA
+      headB = mkHead 1 "compose" prB
+      headMut = W.VNode 72 [W.VNode 74 [mkVar 1 "compose", prA], mkVar 0 "step2"]
+      mkChain tailNode hs = foldr (\h z -> W.VNode 72 [h, z]) tailNode hs
+      hashBytes62 :: [H.Int] -> H.Int
+      hashBytes62 =
+        Std.foldlStrict
+          (\h b -> Prim.andInt (Prim.xorInt (h * 1099511628211) b) 4611686018427387903)
+          1469598103934665603
+      checkGoldenCase lbl rs expectedMeta expectedLen expectedHash = do
+        let ordPlan = case W.planRootBounded W.defaultLimits 100000 rs of
+              T.Left why -> Left (H.unpack why)
+              T.Right (W.Tables _ _ roots sc nc rc ec, ow) -> Right (sc, nc, rc, ec, roots, ow)
+            idxWork = case W.planRootBounded (W.IndexedText W.defaultLimits) 100000 rs of
+              T.Left why -> Left (H.unpack why)
+              T.Right (_, iw) -> Right iw
+        check (lbl ++ " golden plan & ordinary work") (Right (fst expectedMeta)) ordPlan
+        check (lbl ++ " golden indexed work") (Right (snd expectedMeta)) idxWork
+        plain <- encodeBytes (W.encodeRootBounded W.defaultLimits 100000 8 rs)
+        atoms <- encodeBytes (W.encodeRootsWithAtoms Structure.termAtomShapes W.defaultLimits 100000 8 rs)
+        viaTables <- case W.planRootBounded W.defaultLimits 100000 rs of
+          T.Left why -> fail (lbl ++ " plan failed: " ++ H.unpack why)
+          T.Right (tbl, _) -> case W.layout W.defaultLimits tbl of
+            T.Left why -> fail (lbl ++ " layout failed: " ++ H.unpack why)
+            T.Right geo -> encodeBytes (W.encodeTables 8 geo tbl)
+        check (lbl ++ " plain == atoms") plain atoms
+        check (lbl ++ " plain == tables") plain viaTables
+        case plain of
+          Left why -> fail (lbl ++ " unexpected encode error: " ++ why)
+          Right bs -> do
+            check (lbl ++ " golden wire byte length") expectedLen (length bs)
+            check (lbl ++ " golden wire hash62") expectedHash (hashBytes62 bs)
+  forM_
+    [ (8 :: Int, 225 :: Int, 2444805870921217532 :: H.Int)
+    , (32, 328, 2128167647124598833)
+    , (96, 612, 1615370663673119009)
+    , (256, 1361, 3299342026209057606)
+    ]
+    $ \(len, gLen, gHash) -> do
+      let n = fromIntegral len :: H.Int
+          rs = [mkChain (mkVar 2 "tail") (replicate len headA)]
+      checkGoldenCase
+        ("P0-3 right-spine len=" ++ show len)
+        rs
+        ((6, n + 33, 1, 2 * n + 35, [n + 32], 50 * n + 8), 34 * n + 4)
+        gLen
+        gHash
+  checkGoldenCase
+    "P0-3 last-field mutation"
+    [mkChain (mkVar 2 "tail") (replicate 12 headA ++ [headMut, headA])]
+    ((7, 51, 1, 68, [50], 709), 480)
+    265
+    3321482670374664564
+  checkGoldenCase
+    "P0-3 LastProof switch mid-chain"
+    [mkChain (mkVar 2 "tail") (replicate 10 headA ++ replicate 10 headB ++ replicate 5 headA)]
+    ((8, 72, 1, 105, [71], 1308), 854)
+    357
+    3743386617724082882
+  checkGoldenCase
+    "P0-3 partial tail node"
+    [mkChain (W.VNode 70 [W.VInt 9]) (replicate 10 headA)]
+    ((5, 41, 1, 53, [40], 502), 342)
+    223
+    4012017729374379307
+  -- Invalid tail tag must return the exact tag error on both plain and atoms paths.
+  let invalidTailRs = [mkChain (W.VNode (-1) []) (replicate 10 headA)]
+  invPlain <- encodeBytes (W.encodeRootBounded W.defaultLimits 100000 8 invalidTailRs)
+  invAtoms <- encodeBytes (W.encodeRootsWithAtoms Structure.termAtomShapes W.defaultLimits 100000 8 invalidTailRs)
+  check "P0-3 invalid tail tag plain exact error" (Left "binary constructor tag out of range") invPlain
+  check "P0-3 invalid tail tag atoms exact error" (Left "binary constructor tag out of range") invAtoms
+  -- Bottom tail: tight expanded-work limit (499 < 500) must reject before forcing tail;
+  -- generous limit must force tail on both plain and atoms paths.
+  let bottomTailRs = [mkChain (error "P0-3-TAIL-BOMB") (replicate 10 headA)]
+  btTightPlain <- encodeBytes (W.encodeRootBounded W.defaultLimits 499 8 bottomTailRs)
+  btTightAtoms <- encodeBytes (W.encodeRootsWithAtoms Structure.termAtomShapes W.defaultLimits 499 8 bottomTailRs)
+  check "P0-3 bottom tail tight work=499 plain fails before tail" (Left "binary expanded-work limit exceeded") btTightPlain
+  check "P0-3 bottom tail tight work=499 atoms fails before tail" (Left "binary expanded-work limit exceeded") btTightAtoms
+  expectErrorTag "P0-3 bottom tail generous plain forces tail" "P0-3-TAIL-BOMB"
+    (encodeBytes (W.encodeRootBounded W.defaultLimits 100000 8 bottomTailRs))
+  expectErrorTag "P0-3 bottom tail generous atoms forces tail" "P0-3-TAIL-BOMB"
+    (encodeBytes (W.encodeRootsWithAtoms Structure.termAtomShapes W.defaultLimits 100000 8 bottomTailRs))
+  -- 2000-deep left-spine chain (within defaultLimits maxDepth=4096), locked to parent-frozen golden bytes.
+  let leftSpine2000 = Std.foldlStrict (\acc i -> W.VNode 72 [acc, W.VInt (fromIntegral (i `mod` 17))]) (W.VInt 0) [1 .. 2000 :: Int]
+  checkGoldenCase
+    "P0-3 2000-deep left-spine chain"
+    [leftSpine2000]
+    ((0, 2017, 1, 4000, [2016], 4001), 4001)
+    10104
+    1067878127487913236
+  roundTrip "P0-3 2000-deep left-spine chain" W.defaultLimits [leftSpine2000]
+
+  -- [P1-1] Independent hand-computed 7-node anchor (G:4341-4352):
+  -- Layout 101 1 2 7 82 17 10 3 99 2 3 1, 30 ordinary / 26 indexed work, 101/100 maxBytes.
+  let aEmpty = W.VNode 1 []
+      aUnary = W.VNode 11 [W.VInt 4]
+      aAtom = W.VNode 82 [W.VText "A", aEmpty]
+      aBranch = W.VNode 72 [aAtom, aUnary]
+      aRoots = [W.VNode 13 [aBranch, aUnary, aEmpty, aAtom, aBranch], aBranch, aEmpty]
+      aTables = W.Tables [W.Symbol "A" 1]
+        [W.EText 0, W.ENode 1 [], W.ENode 82 [0, 1], W.EInt 4, W.ENode 11 [3],
+         W.ENode 72 [2, 4], W.ENode 13 [5, 4, 1, 2, 5]] [6, 5, 1] 1 7 3 10
+      unpackLayout (W.Layout a b c d e f g h i j k l) = (a, b, c, d, e, f, g, h, i, j, k, l)
+  case W.layout W.defaultLimits aTables of
+    T.Left why -> fail ("P1-1 anchor layout failed: " ++ H.unpack why)
+    T.Right geo ->
+      check "P1-1 exact hand-computed 12-field Layout"
+        (101, 1, 2, 7, 82, 17, 10, 3, 99, 2, 3, 1 :: H.Int)
+        (unpackLayout geo)
+  check "P1-1 planRootBounded ordinary work == 30"
+    (Right (1, 7, 3, 10, [6, 5, 1], 30 :: H.Int))
+    (case W.planRootBounded W.defaultLimits 30 aRoots of
+      T.Left why -> Left (H.unpack why)
+      T.Right (W.Tables _ _ rs sc nc rc ec, w) -> Right (sc, nc, rc, ec, rs, w))
+  check "P1-1 planRootBounded ordinary work 29 fails"
+    (Left "binary expanded-work limit exceeded")
+    (case W.planRootBounded W.defaultLimits 29 aRoots of
+      T.Left why -> Left (H.unpack why)
+      T.Right (_, w) -> Right w)
+  check "P1-1 planRootBounded indexed work == 26"
+    (Right (26 :: H.Int))
+    (case W.planRootBounded (W.IndexedText W.defaultLimits) 26 aRoots of
+      T.Left why -> Left (H.unpack why)
+      T.Right (_, w) -> Right w)
+  check "P1-1 planRootBounded indexed work 25 fails"
+    (Left "binary expanded-work limit exceeded")
+    (case W.planRootBounded (W.IndexedText W.defaultLimits) 25 aRoots of
+      T.Left why -> Left (H.unpack why)
+      T.Right (_, w) -> Right w)
+  parityCheck "P1-1 anchor exact maxBytes=101 passes" (W.Limits 101 8 32 64 16 16 16 64) 8 aRoots
+  lim100Enc <- encodeBytes (W.encode (W.Limits 100 8 32 64 16 16 16 64) 8 aRoots)
+  check "P1-1 anchor maxBytes=100 fails byte limit" (Left "binary file byte limit exceeded") lim100Enc
+  -- planRootBounded empty roots, remaining=0, repeated roots, per-root vs aggregate limit.
+  check "planRootBounded empty roots -> (empty, 0)"
+    (Right (0, 0, 0, 0, [], 0 :: H.Int))
+    (case W.planRootBounded W.defaultLimits 10 [] of
+      T.Left why -> Left (H.unpack why)
+      T.Right (W.Tables _ _ rs sc nc rc ec, w) -> Right (sc, nc, rc, ec, rs, w))
+  check "planRootBounded remaining=0 with nonempty roots fails"
+    (Left "binary list count limit exceeded")
+    (case W.planRootBounded W.defaultLimits 0 [W.VInt 1] of
+      T.Left why -> Left (H.unpack why)
+      T.Right (_, w) -> Right w)
+  check "planRootBounded repeated roots charge each occurrence"
+    (Right ([0, 0, 0], 3 :: H.Int))
+    (case W.planRootBounded W.defaultLimits 3 [W.VInt 1, W.VInt 1, W.VInt 1] of
+      T.Left why -> Left (H.unpack why)
+      T.Right (W.Tables _ _ rs _ _ _ _, w) -> Right (rs, w))
+  check "planRootBounded cap=mWork-1=1 rejects 2-child root via list count"
+    (Left "binary list count limit exceeded")
+    (case W.planRootBounded (W.Limits 4096 8 32 64 16 16 8 2) 100 [W.VNode 1 [W.VInt 1, W.VInt 2]] of
+      T.Left why -> Left (H.unpack why)
+      T.Right (_, w) -> Right w)
+  check "planRootBounded per-root limit rejects single large root under large aggregate"
+    (Left "binary expanded-work limit exceeded")
+    (case W.planRootBounded (W.Limits 4096 8 32 64 16 16 8 3) 100 [W.VNode 1 [W.VNode 2 [W.VInt 1], W.VInt 2]] of
+      T.Left why -> Left (H.unpack why)
+      T.Right (_, w) -> Right w)
+  check "planRootBounded aggregate limit rejects sum across roots within per-root limit"
+    (Left "binary expanded-work limit exceeded")
+    (case W.planRootBounded (W.Limits 4096 8 32 64 16 16 8 5) 5 [W.VNode 1 [W.VNode 2 [W.VInt 1]], W.VNode 1 [W.VNode 2 [W.VInt 1]]] of
+      T.Left why -> Left (H.unpack why)
+      T.Right (_, w) -> Right w)
+  -- [VInt 9, VText "x", VText "x"] -> roots [0, 1, 1], EText 0 (symId != nodeId).
+  case W.plan W.defaultLimits [W.VInt 9, W.VText "x", W.VText "x"] of
+    T.Left why -> fail ("symId != nodeId test failed: " ++ H.unpack why)
+    T.Right (W.Tables syms entries rs sc nc rc ec) -> do
+      check "symId != nodeId counts and roots" (1, 2, 3, 0, [0, 1, 1] :: [H.Int]) (sc, nc, rc, ec, rs)
+      check "symId != nodeId symbol count" 1 (length syms)
+      check "symId != nodeId entries [EInt 9, EText 0]" [0, 0 :: H.Int]
+        [case e of W.EInt 9 -> 0; W.EText 0 -> 0; _ -> 1 | e <- entries]
+  -- Empty roots, pure scalars, and bad schema must not force AtomShapes.
+  let bombShapes = error "LAZY-ATOM-SHAPES" :: W.AtomShapes
+  badSchemaRes <- encodeBytes (W.encodeAtoms bombShapes W.defaultLimits (-1) [W.VNode 1 []])
+  check "bad schema does not force AtomShapes" (Left "binary schema ID out of range") badSchemaRes
+  emptyAtomRes <- encodeBytes (W.encodeAtoms bombShapes W.defaultLimits 8 [])
+  check "empty roots do not force AtomShapes" True (either (const False) (\bs -> length bs == 80) emptyAtomRes)
+  scalarAtomRes <- encodeBytes (W.encodeAtoms bombShapes W.defaultLimits 8 [W.VInt 42, W.VBits 99])
+  check "pure scalars do not force AtomShapes" True (either (const False) (not . null) scalarAtomRes)
+
+  -- [P1-2] Adversarial HT collisions, >= 5 consecutive resizes, probe 15/16/17+ overflow,
+  -- post-resize early-empty overflow Map hit, direct-slot [1,0] vs [0,1] & revisit,
+  -- Int64 extremes, -0.0/+0.0/NaN VBits, long-arity last-child diff, sampled string lengths & NUL/UTF-8.
+  -- True post-resize early-empty symOv probe:
+  -- 1-char codepoints 65+64*i (i=0..16) all hash to bucket 45 mod 64, so item 16 overflows into symOv
+  -- at cap=64; 16 items 97+64*i (bucket 13 mod 64) trigger 64->128 resize, splitting the 16 resident
+  -- items into 8 at slot 45 and 8 at slot 109; revisiting item 16 hits an early empty slot at probe 8
+  -- (< 16) and must still look up symOv to reuse ID 16 under tight maxSymbols=33.
+  let ovStrs1 = [H.literal [toEnum (65 + 64 * i)] | i <- [0 .. 16 :: Int]]
+      ovStrs2 = [H.literal [toEnum (97 + 64 * i)] | i <- [0 .. 15 :: Int]]
+      symOvEarlyRoots = map W.VText (ovStrs1 ++ ovStrs2 ++ [ovStrs1 !! 16])
+      limSym33 = W.Limits 65536 33 4096 4096 33 64 8 4096
+  symOvEarlyRes <- forcePlan (W.plan limSym33 symOvEarlyRoots)
+  check "P1-2 post-resize early-empty symOv lookup hits ID 16 under maxSymbols=33"
+    (Right (33, 33, 34, 0, [0 .. 32] ++ [16])) symOvEarlyRes
+  roundTrip "P1-2 post-resize early-empty symOv round-trip" limSym33 symOvEarlyRoots
+  -- 24 strings identical at all 8 sampled indices (0,1,16,32,48,61,62,63) of a 64-char string,
+  -- differing only at index 7 => guaranteed identical 62-bit hash => exercises probe 0..15 + >=5 resizes!
+  let mkCollidingStr i =
+        H.literal (replicate 7 'A' ++ [toEnum (65 + i)] ++ replicate 56 'A')
+      collidingStrs = [mkCollidingStr i | i <- [0 .. 23 :: Int]]
+      symStressRoots =
+        map W.VText collidingStrs
+          ++ [W.VText (H.literal ("resize_sym_" ++ show i)) | i <- [0 .. 1200 :: Int]]
+          ++ map W.VText (reverse collidingStrs)
+  roundTrip "P1-2 adversarial same-hash string overflow + >=5 resizes + symOv hit" W.defaultLimits symStressRoots
+  -- Multi-resize nodeHT (>= 6 resizes: 64->128->256->512->1024->2048->4096->8192) + direct-slot [1,0] vs [0,1] & revisit.
+  let directOrderRoots =
+        [ W.VInt 10, W.VInt 20
+        , W.VNode 9 [W.VInt 20, W.VInt 10]
+        , W.VNode 9 [W.VInt 10, W.VInt 20]
+        , W.VNode 9 [W.VInt 20, W.VInt 10]
+        , W.VNode 9 [W.VInt 10, W.VInt 20]
+        ]
+          ++ [W.VNode (fromIntegral (200 + i)) [] | i <- [0 .. 4200 :: Int]]
+          ++ [W.VNode 9 [W.VInt 20, W.VInt 10], W.VNode 9 [W.VInt 10, W.VInt 20]]
+  roundTrip "P1-2 >=6 node resizes + direct-slot [1,0]/[0,1] order & post-resize revisit" W.defaultLimits directOrderRoots
+  -- Node HT overflow stress: craft 24 distinct nodes whose hashes collide mod 64 (and mod 128),
+  -- then trigger resizes and re-query to verify nodeOv preservation and post-resize lookup.
+  let hashMix h w = Prim.andInt (Prim.xorInt (h * 1099511628211) w) 4611686018427387903
+      tagColliders = take 24 [t | t <- [200 .. 50000 :: H.Int], Prim.andInt (hashMix 4 t) 63 == 63]
+      nodeOvRoots =
+        [W.VNode t [] | t <- tagColliders]
+          ++ [W.VNode (fromIntegral (60000 + i)) [] | i <- [0 .. 300 :: Int]]
+          ++ [W.VNode t [] | t <- reverse tagColliders]
+  roundTrip "P1-2 nodeHT tail-wraparound probe 15/16/17+ overflow + resize + post-resize nodeOv hit" W.defaultLimits nodeOvRoots
+  -- Cross-kind, Int64 extremes, -0.0/+0.0/NaN VBits, long-arity last-child diff, sampled string lengths/NUL/UTF-8.
+  let edgeValues =
+        [ W.VInt 0, W.VBits 0, W.VInt (-1), W.VBits (-1)
+        , W.VInt minBound, W.VInt (minBound + 1), W.VInt maxBound, W.VInt (maxBound - 1)
+        , W.VBits minBound, W.VBits 0, W.VBits 9221120237041090561, W.VBits 9221120237041090562
+        , W.VNode 50 [W.VInt 0, W.VInt 1, W.VInt 2, W.VInt 3, W.VInt 4, W.VInt 5, W.VInt 6, W.VInt 7]
+        , W.VNode 50 [W.VInt 0, W.VInt 1, W.VInt 2, W.VInt 3, W.VInt 4, W.VInt 5, W.VInt 6, W.VInt 8]
+        , W.VNode 50 [W.VInt 0, W.VInt 1, W.VInt 2, W.VInt 3, W.VInt 4, W.VInt 5, W.VInt 6, W.VInt 7]
+        , W.VText (H.literal "\0a"), W.VText (H.literal "\0b"), W.VText (H.literal "\0a")
+        , W.VText "λ", W.VText "型😀", W.VText "λ"
+        ]
+          ++ [W.VText (H.literal (replicate n 'x')) | n <- [0, 1, 2, 3, 4, 5, 6, 7, 31, 32, 33]]
+          ++ [W.VText (H.literal (replicate 80 'p' ++ show i)) | i <- [0 .. 30 :: Int]]
+  roundTrip "P1-2 cross-kind, Int64 extremes, -0/NaN VBits, long-arity last-child, sampled strings & NUL/UTF-8" W.defaultLimits edgeValues
+
+  -- [P1-3] encode byte parity across all FlatEntry variants, nodeWidth 12->13 boundary,
+  -- varint 127/128/16383/16384 boundaries, and exact 4 MiB +/- 1 bulk/non-bulk boundary!
+  let width13Roots =
+        [W.VNode (fromIntegral (128 + i)) [] | i <- [0 .. 4110 :: Int]]
+          ++ [ W.VNode 1 []
+             , W.VNode 2 [W.VInt 0]
+             , W.VNode 3 [W.VInt 0, W.VInt 1]
+             , W.VNode 4 [W.VInt 0, W.VInt 1, W.VInt 2]
+             , W.VNode 5 [W.VInt 0, W.VInt 1, W.VInt 2, W.VInt 3]
+             , W.VNode 127 [W.VInt 0, W.VInt 1, W.VInt 2]
+             , W.VNode 128 [W.VInt 0, W.VInt 1, W.VInt 2]
+             , W.VInt 63, W.VInt (-64), W.VInt 64, W.VInt (-65)
+             , W.VInt 8191, W.VInt (-8192), W.VInt 8192, W.VInt (-8193)
+             , W.VInt minBound, W.VInt maxBound
+             , W.VBits 0x123456789abcdef
+             , W.VText (H.literal (replicate 127 's'))
+             , W.VText (H.literal (replicate 128 's'))
+             , W.VText (H.literal (replicate 16383 't'))
+             , W.VText (H.literal (replicate 16384 't'))
+             ]
+  roundTrip "P1-3 nodeWidth=13 + all FlatEntry variants + varint/symbol boundaries" W.defaultLimits width13Roots
+  -- Exact 4 MiB +/- 1 bulk/non-bulk boundary (4194303, 4194304, 4194305 total wire bytes):
+  -- For [VText s] with len(s) = L (2^21 <= L < 2^28 -> varBytes(L) = 4):
+  -- header=80, symbol=4+L, node=ceil((2+1)/8)=1, root=ceil(1/8)=1 => total = 86 + L!
+  let lim5MiB = W.Limits 5000000 4 5000000 5000000 16 16 8 5000000
+      chunk1024 = replicate 1024 'z'
+      mkBigStr targetLen =
+        let (q, r) = targetLen `divMod` 1024
+         in H.literal (concat (replicate q chunk1024) ++ replicate r 'z')
+  forM_ [4194303, 4194304, 4194305 :: Int] $ \targetTotal -> do
+    let s = mkBigStr (targetTotal - 86)
+        roots = [W.VText s]
+    direct <- W.encode lim5MiB 8 roots
+    viaTbl <- case W.plan lim5MiB roots of
+      T.Left why -> fail ("4MiB plan failed: " ++ H.unpack why)
+      T.Right tbl -> case W.layout lim5MiB tbl of
+        T.Left why -> fail ("4MiB layout failed: " ++ H.unpack why)
+        T.Right geo@(W.Layout tot _ _ _ _ _ _ _ _ _ _ _) -> do
+          check ("4MiB boundary exact total=" ++ show targetTotal) (fromIntegral targetTotal) tot
+          W.encodeTables 8 geo tbl
+    case (direct, viaTbl) of
+      (T.Right b1, T.Right b2) -> do
+        eq <- Prim.byteArrayEqual b1 b2
+        check ("4MiB boundary encode == encodeTables total=" ++ show targetTotal) True eq
+      _ -> fail ("4MiB boundary encode failed at total=" ++ show targetTotal)
+    -- Exact maxBytes = targetTotal - 1 rejects cleanly!
+    let tightCap = fromIntegral (targetTotal - 1)
+        limTight = W.Limits tightCap 4 tightCap tightCap 16 16 8 5000000
+    tightRes <- W.encode limTight 8 roots
+    check ("4MiB boundary maxBytes=" ++ show (targetTotal - 1) ++ " fails")
+      (Left "binary file byte limit exceeded")
+      (case tightRes of T.Left why -> Left (H.unpack why); T.Right _ -> Right ())
