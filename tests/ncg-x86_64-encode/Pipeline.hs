@@ -945,6 +945,7 @@ checkVerifyContracts =
       iv = Alloc.Interval 0 10 False 2 0
       rangesDiv = Alloc.Ranges (Alloc.Sparse (IM.fromList [(0, iv)])) (Alloc.Crossings IS.empty (IS.fromList [0]) IS.empty)
       rangesRcx = Alloc.Ranges (Alloc.Sparse (IM.fromList [(0, iv)])) (Alloc.Crossings IS.empty IS.empty (IS.fromList [0]))
+      rangesCall = Alloc.Ranges (Alloc.Sparse (IM.fromList [(0, iv)])) (Alloc.Crossings (IS.fromList [0]) IS.empty IS.empty)
       rangesPlain = Alloc.Ranges (Alloc.Sparse (IM.fromList [(0, iv)])) Alloc.emptyCrossings
       rangesFP = Alloc.Ranges (Alloc.Sparse (IM.fromList [(0, Alloc.Interval 0 10 True 2 0)])) Alloc.emptyCrossings
       allocGP r saved = Alloc.Allocation (Alloc.Sparse (IM.fromList [(0, Alloc.GP r)])) 0 saved
@@ -959,11 +960,86 @@ checkVerifyContracts =
             Verify.verifyAllocation ABISysV64 rangesPlain (allocGP 5 0),
             Verify.verifyAllocation ABISysV64 rangesPlain (allocGP 10 0),
             Verify.verifyAllocation ABISysV64 rangesPlain (allocGP 11 0),
+            Verify.verifyAllocation ABIWin64 rangesPlain (allocGP 5 0),
+            Verify.verifyAllocation ABIWin64 rangesPlain (allocGP 5 (Alloc.bit 5)),
             Verify.verifyAllocation ABISysV64 rangesFP (allocFP 15),
             Verify.verifyAllocation ABIWin64 rangesFP (allocFP 5),
             Verify.verifyAllocation ABIWin64 rangesFP (allocFP 6),
             Verify.verifyAllocation ABIWin64 rangesFP (allocFP 15)
           ]
+          && L.not (isLeft (Verify.verifyAllocation ABISysV64 rangesPlain (allocGP 5 (Alloc.bit 5))))
+          && L.not (isLeft (Verify.verifyAllocation ABISysV64 rangesCall (allocGP 5 (Alloc.bit 5))))
+      -- PR-B3d-1 P1-1 / P1-2: emitted-instruction saved-register audits (defeats
+      -- equal-depth sub rsp, 8 leak, early pop + clobber, unsaved/deferred non-volatile
+      -- GP writes, and stuffing RBP/callee-saved into transient frames).
+      savedAuditChecks =
+        L.all
+          isLeft
+          [ Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XSubI rsp 8, XAddI rsp 8, XRet],
+            Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XSubI rsp 8, XAddI rsp 8, XJmpSym "foo"],
+            Verify.verifyStackSaved ABISysV64 (Alloc.bit 3 + Alloc.bit 5) False [XPush rbx, XPush rbp, XPop rbx, XPop rbp, XRet],
+            Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XPush rbp, XPush rbp, XPop rbp, XPop rbp, XRet],
+            Verify.verifyStackSaved ABISysV64 0 False [XPush rbp, XPop rbp, XRet],
+            Verify.verifyStackSaved ABISysV64 0 True [XLabel 0, XPush rbp, XCallSym "foo", XPop rbp, XRet],
+            Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XPush rbp, XLabel 0, XPop rbp, XSubI rsp 8, XMov rbp rax, XCallSym "foo", XAddI rsp 8, XRet],
+            Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XPush rbp, XLabel 0, XPop rbp, XSubI rsp 8, XAddI rsp 8, XRet],
+            Verify.verifyStackSaved ABISysV64 (Alloc.bit 3 + Alloc.bit 5) False [XPush rbx, XPush rbp, XLabel 0, XPop rbp, XJmp 0],
+            Verify.verifyStackSaved ABISysV64 0 False [XMov rbp rax, XRet],
+            Verify.verifyStackSaved ABISysV64 0 False [XMov (E 5) (E 0), XRet],
+            Verify.verifyStackSaved ABISysV64 0 False [XSetCC CE (E 5), XRet],
+            Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XPush rbp, XMov rbx rax, XPop rbp, XRet],
+            Verify.verifyStackSaved ABIWin64 0 False [XMov rbp rsp, XRet],
+            Verify.verifyStackSaved ABISysV64 0 True [XLabel 0, XMov rbp rax, XRet],
+            Verify.verifyStackSaved ABISysV64 0 True [XLabel 0, XSetCC CE (E 5), XRet],
+            Verify.verifyStackSaved ABISysV64 0 True [XLabel 0, XMov rbx rax, XRet],
+            Verify.verifyStack ABIWin64 [XSubRM rsp r10 16, XRet],
+            Verify.verifyStack ABISysV64 [XSubRM rsp r10 16, XRet]
+          ]
+          && L.all
+            isLeft
+            [ Frame.transientSavedMask ABISysV64 [] (Frame.transientFrame ABISysV64 0 (Alloc.bit 5)),
+              Frame.transientSavedMask ABISysV64 [] (Frame.transientFrame ABISysV64 0 (Alloc.bit 3)),
+              Frame.transientSavedMask ABISysV64 [] (Frame.Frame ABISysV64 [] 8 0 IM.empty 0 True)
+            ]
+          && L.not (isLeft (Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XPush rbp, XPop rbp, XRet]))
+          && L.not (isLeft (Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XPush rbp, XSubI rsp 16, XLabel 0, XMov rbp rdi, XTest rbp rbp, XJcc CE 1, XCallSym "foo", XSubI rbp 1, XJmp 0, XLabel 1, XMov rax rbp, XAddI rsp 16, XPop rbp, XRet]))
+          && L.not (isLeft (Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XPush rbp, XSubI rsp 16, XLabel 0, XTest rdi rdi, XJcc CNE 2, XAddI rsp 16, XPop rbp, XJmpSym "tail_fn", XLabel 2, XMov rbp rdi, XCallSym "foo", XJmp 0]))
+          && L.not (isLeft (Verify.verifyStackSaved ABISysV64 0 True [XLabel 0, XPush rax, XCallSym "foo", XPop rax, XRet]))
+          && L.not (isLeft (Verify.verifyStackSaved ABISysV64 0 True [XLabel 0, XPush rax, XCallSym "foo", XPop rax, XAdd rax rdi, XRet]))
+          && L.not (isLeft (Verify.verifyStack ABISysV64 [XCmpRM r11 r10 8, XOrMR r10 0 r11, XRet]))
+      -- PR-B3d-1 P1-3: StoreImm selection boundaries and MachineVerify/AllocDense rejection.
+      hasStoreImm fn = case Select.selectFunction fn of
+        Right (MachineFunction _ _ _ _ blocks) ->
+          L.any (\(MachineBlock _ body _) -> L.any (\i -> case i of StoreImm _ _ _ _ -> True; _ -> False) body) blocks
+        Left _ -> False
+      hasConstantAndStore fn = case Select.selectFunction fn of
+        Right (MachineFunction _ _ _ _ blocks) ->
+          L.any
+            ( \(MachineBlock _ body _) ->
+                L.any (\i -> case i of Constant _ _ -> True; _ -> False) body
+                  && L.any (\i -> case i of Store _ _ _ _ -> True; _ -> False) body
+            )
+            blocks
+        Left _ -> False
+      mkStoreImmTest nm ty val off =
+        LowFunction nm True [(0, LPtr)] [LI64] [LowBlock 0 [] [LStore ty val (LReg 0) off] (LRet [LImm 0])]
+      badStoreImmFn =
+        MachineFunction
+          "bad_store_imm"
+          True
+          [(0, LPtr)]
+          [LI64]
+          [MachineBlock 0 [StoreImm 64 (VInt 0) 0 2147483648, Return [(LI64, Literal 0)]] []]
+      storeImmChecks =
+        hasStoreImm (mkStoreImmTest "si_ok" LI64 (LImm (0 - 2147483648)) 0)
+          && hasStoreImm (mkStoreImmTest "si_i1" LI1 (LImm 3) 0)
+          && hasStoreImm (mkStoreImmTest "si_f0" LF64 (LBits 0) 0)
+          && hasConstantAndStore (mkStoreImmTest "si_hi" LI64 (LImm 2147483648) 0)
+          && hasConstantAndStore (mkStoreImmTest "si_u32" LI64 (LImm 4294967295) 0)
+          && hasConstantAndStore (mkStoreImmTest "si_neg0" LF64 (LBits (0 - 9223372036854775807 - 1)) 0)
+          && hasConstantAndStore (mkStoreImmTest "si_nan" LF64 (LBits 9221120237041090560) 0)
+          && isLeft (Verify.verifyMachine ABISysV64 (Verify.StrictReturns noPriv) badStoreImmFn)
+          && (case Dense.prepare ABISysV64 (Verify.StrictReturns noPriv) badStoreImmFn of Nothing -> True; Just _ -> False)
       -- 5. P1-3, P1-4, P2-5: Physical stack alignment, Win64 32B shadow,
       -- Win64 XMM6..15 write rejection, and exhaustive ESP/SPL write rejection.
       stackChecks =
@@ -1097,15 +1173,68 @@ checkVerifyContracts =
         && threeRejected
         && win64FrameChecks
         && clobberChecks
+        && savedAuditChecks
+        && storeImmChecks
         && stackChecks
         && virtualChecks
         && checkFixedCycles ABISysV64
         && checkFixedCycles ABIWin64
 
+fnRbpSixLive :: LowFunction
+fnRbpSixLive =
+  LowFunction
+    "rbp_six_live"
+    True
+    [(0, LI64), (1, LI64), (2, LI64), (3, LI64), (4, LI64), (5, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCall [(6, LI64)] (LSymbol "hostCall") [(LI64, LReg 0), (LI64, LReg 1)],
+          LBin 7 LI64 LAdd (LReg 6) (LReg 0),
+          LBin 8 LI64 LAdd (LReg 7) (LReg 1),
+          LBin 9 LI64 LAdd (LReg 8) (LReg 2),
+          LBin 10 LI64 LAdd (LReg 9) (LReg 3),
+          LBin 11 LI64 LAdd (LReg 10) (LReg 4),
+          LBin 12 LI64 LAdd (LReg 11) (LReg 5)
+        ]
+        (LRet [LReg 12])
+    ]
+
+fnStoreImmCases :: LowFunction
+fnStoreImmCases =
+  LowFunction
+    "store_imm_cases"
+    True
+    [(0, LPtr)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LStore LI64 (LImm 0) (LReg 0) 0,
+          LStore LI64 (LImm (0 - 2147483648)) (LReg 0) 8,
+          LStore LI64 (LImm 2147483647) (LReg 0) 16,
+          LStore LI64 (LImm 2147483648) (LReg 0) 24,
+          LStore LI64 (LImm 4294967295) (LReg 0) 32,
+          LStore LI32 (LImm 0xdeadbeef) (LReg 0) 40,
+          LStore LI16 (LImm 0xbeef) (LReg 0) 44,
+          LStore LI8 (LImm 0xfe) (LReg 0) 46,
+          LStore LI1 (LImm 3) (LReg 0) 47,
+          LStore LF64 (LBits 0) (LReg 0) 48,
+          LStore LF64 (LBits (0 - 9223372036854775807 - 1)) (LReg 0) 56,
+          LStore LF64 (LBits 9221120237041090560) (LReg 0) 64,
+          LStore LI64 (LImm 7) (LReg 0) 2147483648,
+          LStore LI64 (LImm 9) (LSymbol "ext_buf") 0
+        ]
+        (LRet [LImm 1])
+    ]
+
 -- (LowFunction, expectDenseHit, useOptInPair)
 commonFunctions :: [(LowFunction, Bool, Bool)]
 commonFunctions =
   [ (fnPrivDual, True, False),
+    (fnRbpSixLive, True, False),
+    (fnStoreImmCases, True, False),
     (fnCallPrivDual, True, False),
     (fnDivRem, True, False),
     (fnDivRem32, True, False),

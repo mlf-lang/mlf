@@ -467,6 +467,56 @@ EXPECTED_INTEL = {
         "movq r12, xmm15",
         "ret",
     ],
+    "pr_b3d1_rbp_mem_ops": [
+        "lea rax, [rbx + 8*rbp]",
+        "lea rbp, [rbp + 8*rbp]",
+        "lea r10, [r13 + 4*rbp - 0x8]",
+        "lea r12, [r12 + 8*rbp]",
+        "lea r13, [r13 + 8*rbp + 0x10]",
+        "lea rax, [r12 + 4*r13]",
+        "movzx eax, bpl",
+        "movzx ebp, bpl",
+        "movzx rax, bpl",
+        "movsx eax, bpl",
+        "movsx rbp, bpl",
+        "mov byte ptr [rbp], bpl",
+        "sete bpl",
+        "call rbp",
+        "jmp rbp",
+        "mov qword ptr [rbp], -0x80000000",
+        "mov qword ptr [rbp + 0x8], 0x7fffffff",
+        "mov qword ptr [r12], 0x2a",
+        "mov qword ptr [r13], -0x1",
+        "mov dword ptr [rbp], 0x80000000",
+        "mov dword ptr [r12], 0x80000000",
+        "mov word ptr [rbp], 0xffff",
+        "mov word ptr [r13], 0xffff",
+        "mov byte ptr [rbp], -0x1",
+        "mov byte ptr [r12], -0x1",
+        "mov byte ptr [r13], -0x1",
+        "cmp r11, qword ptr [r10 + 0x8]",
+        "cmp rax, qword ptr [rbp]",
+        "cmp r12, qword ptr [r12]",
+        "cmp r13, qword ptr [r13]",
+        "cmp rbx, qword ptr [rsp + 0x10]",
+        "cmp rbp, qword ptr [r12]",
+        "cmp r12, qword ptr [r13 + 0x8]",
+        "sub rcx, qword ptr [r10 + 0x10]",
+        "sub rbp, qword ptr [rbp]",
+        "sub r12, qword ptr [r12]",
+        "sub r13, qword ptr [r13]",
+        "sub rax, qword ptr [rsp + 0x8]",
+        "sub r12, qword ptr [rbp]",
+        "sub r13, qword ptr [r12 + 0x10]",
+        "or qword ptr [r10], r11",
+        "or qword ptr [rbp], rax",
+        "or qword ptr [r12], r12",
+        "or qword ptr [r13], r13",
+        "or qword ptr [rsp + 0x10], rbx",
+        "or qword ptr [r12 + 0x8], r13",
+        "or qword ptr [r13], rbp",
+        "ret",
+    ],
 }
 
 
@@ -828,7 +878,7 @@ def verify_real_elf(data, path, objdump, disasm_out):
     disasm_out.write_text(res.stdout, encoding="utf-8")
     assert "<unknown>" not in res.stdout and "(bad)" not in res.stdout
     parsed = parse_objdump(res.stdout)
-    assert {"local_helper", "exported_fn", "mlf.parts.pair", "call_priv_dual", "bump_batch"} <= set(parsed)
+    assert {"local_helper", "exported_fn", "mlf.parts.pair", "call_priv_dual", "bump_batch", "rbp_got"} <= set(parsed)
 
     lh_insns = [v[1] for k, v in parsed["local_helper"] if k == "insn"]
     lh_relocs = [(v[1], v[2]) for k, v in parsed["local_helper"] if k == "reloc"]
@@ -852,6 +902,11 @@ def verify_real_elf(data, path, objdump, disasm_out):
     bump_relocs = [(v[1], v[2]) for k, v in parsed["bump_batch"] if k == "reloc"]
     assert any(s.startswith("mov r10, qword ptr [rip") for s in bump_insns), bump_insns
     assert ("R_X86_64_REX_GOTPCRELX", "mlf_nursery_fast-0x4") in bump_relocs, bump_relocs
+
+    rbp_insns = [v[1] for k, v in parsed["rbp_got"] if k == "insn"]
+    rbp_relocs = [(v[1], v[2]) for k, v in parsed["rbp_got"] if k == "reloc"]
+    assert len(rbp_insns) == 2 and rbp_insns[0].startswith("mov rbp, qword ptr [rip") and rbp_insns[1] == "ret", rbp_insns
+    assert rbp_relocs == [("R_X86_64_REX_GOTPCRELX", "ext_rbp_sym-0x4")], rbp_relocs
 
     for sym, entries in parsed.items():
         for kind, val in entries:

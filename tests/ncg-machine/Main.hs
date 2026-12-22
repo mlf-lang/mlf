@@ -32,6 +32,7 @@ import Bootstrap.NCG.Object
 import qualified Bootstrap.NCG.X86_64.Alloc as X86Alloc
 import qualified Bootstrap.NCG.X86_64.Frame as X86Frame
 import qualified Bootstrap.NCG.X86_64.Lower as X86Lower
+import qualified Bootstrap.NCG.X86_64.Machine as X86Machine
 import qualified Bootstrap.NCG.X86_64.MachineVerify as X86Verify
 import qualified Bootstrap.NCG.X86_64.Physical as X64
 import qualified Bootstrap.NCG.X86_64.Profile as X86Profile
@@ -249,6 +250,109 @@ pressureBump bytes mask prefix =
           LowBlock 1 [] [] (LRet [LImm 0]),
           LowBlock 2 [(1, LPtr)] body (LRet [LReg 128])
         ]
+
+-- Sparse multi-bit bump (bytes=48, mask=5) exercising atomic boundary check at bit 61/62.
+sparseBump :: LowFunction
+sparseBump =
+  LowFunction
+    "sparseBump"
+    True
+    [(0, LI64)]
+    [LPtr]
+    [ LowBlock 0 [] [] (LTryBump 48 5 1 2),
+      LowBlock
+        1
+        [(1, LPtr)]
+        [ LStore LI64 (LImm 41) (LReg 1) 0,
+          LStore LI64 (LReg 0) (LReg 1) 8,
+          LStore LI64 (LImm 0) (LReg 1) 16,
+          LStore LI64 (LImm 0) (LReg 1) 24,
+          LStore LI64 (LImm 268) (LReg 1) 32,
+          LStore LI64 (LReg 0) (LReg 1) 40
+        ]
+        (LRet [LReg 1]),
+      LowBlock 2 [] [] (LRet [LImm 0])
+    ]
+
+-- High GP pressure forcing the single-bit bump destination into a spill slot (Stack off).
+stackBump1 :: LowFunction
+stackBump1 =
+  let values = indices 0 28
+      seed i = LBin (10 + i) LI64 LAdd (LReg 0) (LImm (i + 1))
+      consume i =
+        let n = LReg (10 + i)
+         in [ LBin (40 + i) LI64 LAdd n n,
+              LBin (140 + i) LI64 LSub n n,
+              LBin (170 + i) LI64 LXor n n,
+              LBin (200 + i) LI64 LAdd (LReg (140 + i)) (LReg (170 + i)),
+              LBin (230 + i) LI64 LAdd (LReg (200 + i)) (LReg (40 + i)),
+              LBin (101 + i) LI64 LAdd (LReg (100 + i)) (LReg (230 + i))
+            ]
+      body =
+        L.concat
+          [ [LStore LI64 (LImm 268) (LReg 1) 0, LStore LI64 (LReg 0) (LReg 1) 8, LCopy 100 LI64 (LImm 0)],
+            L.concatMap consume values
+          ]
+   in LowFunction
+        "stackBump1"
+        True
+        [(0, LI64)]
+        [LI64]
+        [ LowBlock 0 [] (L.map seed values) (LTryBump 16 1 2 1),
+          LowBlock 1 [] [] (LRet [LImm 0]),
+          LowBlock 2 [(1, LPtr)] body (LRet [LReg 128])
+        ]
+
+-- Six live GPs across a host call: fits entirely in SysV64 callee-saved GPs once RBP is unlocked.
+rbpSixLive :: LowFunction
+rbpSixLive =
+  LowFunction
+    "rbpSixLive"
+    True
+    [(0, LI64), (1, LI64), (2, LI64), (3, LI64), (4, LI64), (5, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCall [(6, LI64)] (LSymbol "hostCall") [(LI64, LReg 0), (LI64, LReg 1)],
+          LBin 7 LI64 LAdd (LReg 6) (LReg 0),
+          LBin 8 LI64 LAdd (LReg 7) (LReg 1),
+          LBin 9 LI64 LAdd (LReg 8) (LReg 2),
+          LBin 10 LI64 LAdd (LReg 9) (LReg 3),
+          LBin 11 LI64 LAdd (LReg 10) (LReg 4),
+          LBin 12 LI64 LAdd (LReg 11) (LReg 5)
+        ]
+        (LRet [LReg 12])
+    ]
+
+storeImmCheck :: LowFunction
+storeImmCheck =
+  LowFunction
+    "storeImmCheck"
+    True
+    [(0, LPtr)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LStore LI64 (LImm 0) (LReg 0) 0,
+          LStore LI64 (LImm (0 - 1)) (LReg 0) 8,
+          LStore LI64 (LImm 2147483647) (LReg 0) 16,
+          LStore LI64 (LImm (0 - 2147483648)) (LReg 0) 24,
+          LStore LI64 (LImm 2147483648) (LReg 0) 32,
+          LStore LI64 (LImm 4294967295) (LReg 0) 40,
+          LStore LF64 (LBits 0) (LReg 0) 48,
+          LStore LF64 (LBits (0 - 9223372036854775807 - 1)) (LReg 0) 56,
+          LStore LF64 (LBits 9221120237041090560) (LReg 0) 64,
+          LStore LI32 (LImm 0xdeadbeef) (LReg 0) 72,
+          LStore LI16 (LImm 0xbeef) (LReg 0) 76,
+          LStore LI8 (LImm 0xfe) (LReg 0) 78,
+          LStore LI1 (LImm 0) (LReg 0) 79,
+          LStore LI1 (LImm 1) (LReg 0) 80,
+          LStore LI1 (LImm 3) (LReg 0) 81
+        ]
+        (LRet [LImm 1])
+    ]
 
 -- The loop header has a second predecessor. A failed attempt must
 -- preserve the parameter from the most recent successful reservation.
@@ -714,10 +818,12 @@ shrinkWrapChecks =
         _ -> False
       x64Frameless cc fn = case X86Lower.lowerFunctionOptInPair cc fn of
         Right (X64.XPush _ : _) -> False
+        Right (X64.XSubI (X64.R 4) _ : _) -> False
         Right (_ : _) -> True
         _ -> False
       x64Framed cc fn = case X86Lower.lowerFunctionOptInPair cc fn of
         Right (X64.XPush _ : _) -> True
+        Right (X64.XSubI (X64.R 4) _ : _) -> True
         _ -> False
       x64LeafZeroSaved cc = case X86Select.selectFunction volatileLeafX64 of
         Left _ -> False
@@ -751,11 +857,51 @@ shrinkWrapChecks =
                   && X86Frame.frameSize f1
                   /= X86Frame.frameSize f2
                   && X86Frame.frameSize f1
-                  == 40
-                  && X86Frame.frameSize f2
                   == 24
+                  && X86Frame.frameSize f2
+                  == 8
               _ -> False
           _ -> False
+      x64RbpAllocCheck = case X86Select.selectFunction rbpSixLive of
+        Left _ -> False
+        Right m ->
+          let sysvOk = case X86Lower.assignMachineWith X64.ABISysV64 (X86Verify.StrictReturns (\_ -> Nothing)) m of
+                Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ 0 saved) _ _ _)) ->
+                  andInt saved (X86Alloc.bit 5) /= 0
+                _ -> False
+              winOk = case X86Lower.assignMachineWith X64.ABIWin64 (X86Verify.StrictReturns (\_ -> Nothing)) m of
+                Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ _ saved) _ _ _)) ->
+                  andInt saved (X86Alloc.bit 5) == 0
+                _ -> False
+           in sysvOk && winOk
+      x64BumpHomeCheck cc fn wantBytes wantMask wantSpill = case X86Select.selectFunction fn of
+        Left _ -> False
+        Right m@(X86Machine.MachineFunction _ _ _ _ blocks) ->
+          let searchBlocks bs = case bs of
+                [] -> Nothing
+                X86Machine.MachineBlock _ body _ : rest ->
+                  let searchBody is = case is of
+                        [] -> searchBlocks rest
+                        X86Machine.Bump d b mk _ _ : _ ->
+                          if b == wantBytes && mk == wantMask then X86Machine.virtualId d else Nothing
+                        _ : more -> searchBody more
+                   in searchBody body
+           in case searchBlocks blocks of
+                Nothing -> False
+                Just vid -> case X86Lower.assignMachineWith cc (X86Verify.StrictReturns (\_ -> Nothing)) m of
+                  Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation homes _ _) _ _ _)) ->
+                    case X86Alloc.lookupReg vid homes of
+                      Just (X86Alloc.GP _) -> L.not wantSpill
+                      Just (X86Alloc.Spill _) -> wantSpill
+                      _ -> False
+                  _ -> False
+      x64BumpHomeChecks =
+        let checkCC cc =
+              x64BumpHomeCheck cc sharedBump 16 1 False
+                && x64BumpHomeCheck cc sparseBump 48 5 False
+                && x64BumpHomeCheck cc stackBump1 16 1 True
+                && x64BumpHomeCheck cc (pressureBump 32 3 []) 32 3 True
+         in checkCC X64.ABISysV64 && checkCC X64.ABIWin64
    in armFrameless multiSiteCold
         && armFrameless cyclicColdLoop
         && armMultiPeak
@@ -765,6 +911,8 @@ shrinkWrapChecks =
         && x64Framed X64.ABIWin64 multiSiteCold
         && x64Framed X64.ABIWin64 cyclicColdLoop
         && x64MultiPeak
+        && x64RbpAllocCheck
+        && x64BumpHomeChecks
         && x64LeafZeroSaved X64.ABISysV64
         && x64LeafZeroSaved X64.ABIWin64
         && x64Frameless X64.ABISysV64 volatileLeafX64
@@ -925,6 +1073,10 @@ commonFixture =
     stackFromZero,
     pressure,
     pressureBump 32 3 [],
+    sparseBump,
+    stackBump1,
+    rbpSixLive,
+    storeImmCheck,
     sharedBump,
     rcxAcrossBump,
     nanOrdered,
@@ -1458,9 +1610,9 @@ checkProfile = do
   case x86Cold of
     Left err -> panic err
     Right (X86Profile.Measured _ stores loads frame, _) ->
-      if stores == 0 && loads == 0 && frame >= 24 && (frame + 8) % 16 == 0
+      if stores == 0 && loads == 0 && frame == 40 && (frame + 8) % 16 == 0
         then ioReturn ()
-        else panic "incorrect x86_64 deferred frame counts"
+        else panic ("incorrect x86_64 deferred frame counts: " ++ showInt frame)
   case x86Stack of
     Left err -> panic err
     Right (X86Profile.Measured _ _ _ frame, _) ->
@@ -1481,7 +1633,7 @@ checkProfile = do
   case x86Multi of
     Left err -> panic err
     Right (X86Profile.Measured _ stores loads frame, _) ->
-      if stores == 0 && loads == 0 && frame == 40
+      if stores == 0 && loads == 0 && frame == 24
         then ioReturn ()
         else panic ("incorrect SysV64 multi-site peak frame: " ++ showInt frame)
   case winDeep of

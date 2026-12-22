@@ -479,19 +479,23 @@ callSiteLiveThrough (MachineFunction _ _ _ _ blocks) =
             let outputs = solveLiveOut infoMap preds (Pending IM.empty work)
              in L.foldlStrict (collectSites outputs) IM.empty (IM.toList infoMap)
 
--- Reserved GP registers: RSP (4), RBP (5, frame pointer), R10 (10, scratch), R11 (11, scratch).
+-- Reserved GP registers: RSP (4), R10 (10, scratch), R11 (11, scratch);
+--   RBP (5) is allocatable callee-saved on SysV64 (supported by #449 LP64
+--   runtime unmangled RBP root capture) and remains reserved as FP on Win64.
 -- Reserved FP register:  XMM15 (15, FP scratch).
 -- Callee-saved GP:
---   SysV64: RBX(3), R12(12), R13(13), R14(14), R15(15).
+--   SysV64: RBX(3), RBP(5), R12(12), R13(13), R14(14), R15(15).
 --   Win64:  RBX(3), RSI(6), RDI(7), R12(12), R13(13), R14(14), R15(15).
 preserved :: CallingConv -> Int
 preserved cc = case cc of
-  ABISysV64 -> bit 3 + bit 12 + bit 13 + bit 14 + bit 15
+  ABISysV64 -> bit 3 + bit 5 + bit 12 + bit 13 + bit 14 + bit 15
   ABIWin64 -> bit 3 + bit 6 + bit 7 + bit 12 + bit 13 + bit 14 + bit 15
 
--- All 12 allocatable GP registers (identical set under both ABIs).
-general :: Int
-general = bit 0 + bit 1 + bit 2 + bit 3 + bit 6 + bit 7 + bit 8 + bit 9 + bit 12 + bit 13 + bit 14 + bit 15
+-- All allocatable GP registers: 13 on SysV64 (includes RBP), 12 on Win64.
+general :: CallingConv -> Int
+general cc = case cc of
+  ABISysV64 -> bit 0 + bit 1 + bit 2 + bit 3 + bit 5 + bit 6 + bit 7 + bit 8 + bit 9 + bit 12 + bit 13 + bit 14 + bit 15
+  ABIWin64 -> bit 0 + bit 1 + bit 2 + bit 3 + bit 6 + bit 7 + bit 8 + bit 9 + bit 12 + bit 13 + bit 14 + bit 15
 
 -- Allocatable volatile XMM registers:
 --   SysV64: XMM0..XMM14 (XMM15 reserved as FP scratch).
@@ -553,7 +557,7 @@ assignHome cc (Crossings acrossCall acrossDiv acrossRcx) (Assignment homes slots
         baseAllowed =
           if crossCall
             then if floatingPoint then 0 else pres
-            else if floatingPoint then simd cc else general
+            else if floatingPoint then simd cc else general cc
         noDiv = if L.not floatingPoint && crossDiv then without baseAllowed divMask else baseAllowed
         allowed = if L.not floatingPoint && crossRcx then without noDiv rcxMask else noDiv
         bank = expire start (if floatingPoint then fp else gp)
@@ -605,7 +609,7 @@ allocateRanges cc live@(Ranges _ crossings) = allocateOrdered cc (orderIntervals
 
 allocateOrdered :: CallingConv -> Ordered -> Crossings -> Allocation
 allocateOrdered cc (Ordered low high sorted) crossings =
-  let initial = Assignment [] 0 0 (Bank general []) (Bank (simd cc) [])
+  let initial = Assignment [] 0 0 (Bank (general cc) []) (Bank (simd cc) [])
    in case L.foldlStrict (assignHome cc crossings) initial sorted of
         Assignment changes slots saved _ _ -> Allocation (homeTable low high changes) slots saved
 

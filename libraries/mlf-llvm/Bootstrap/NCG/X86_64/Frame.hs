@@ -91,9 +91,10 @@ argumentBytes cc args = case cc of
     case arguments ABIWin64 (L.map L.fst args) of
       Arguments _ n -> n
 
--- CallingConv, saved GP registers (excluding RBP), locals (sub rsp, S),
--- first spill offset, stack-object offsets, incoming argument capacity,
--- and whether RBP is pushed as frame pointer.
+-- CallingConv, saved GP registers (excluding fixed frame pointer; SysV64
+-- normal saved sets may include RBP), locals (sub rsp, S), first spill
+-- offset, stack-object offsets, incoming argument capacity, and whether
+-- RBP is pushed as a fixed frame pointer.
 data Frame = Frame CallingConv [X64Reg] !Int !Int !(IntMap Int) !Int !Bool
 
 pushCount :: Frame -> Int
@@ -241,7 +242,9 @@ buildPlanned cc info (MachineFunction _ _ params _ blocks) (Allocation _ slots s
               base = area + alignUp size 8
               rawLocals = base + slots * 8
               savedRegs = saveRegisters saved
-              hasFP = calls
+              hasFP = case cc of
+                ABISysV64 -> False
+                ABIWin64 -> calls
               k = (if hasFP then 1 else 0) + L.length savedRegs
               locals = alignedLocals rawLocals k calls
               indexes = IM.map (\n -> area + n) offsets
@@ -252,15 +255,20 @@ buildPlanned cc info (MachineFunction _ _ params _ blocks) (Allocation _ slots s
 -- Transient frame for a deferred call with optional outgoing stack area
 -- (capped at 512 bytes so Win64 never emits ___chkstk_ms inside a cold call).
 -- Maintains (8 + 8*k + S) === 0 (mod 16) and Win64 32-byte shadow space.
+-- SysV64 omits the fixed frame pointer push because #449 captures unmangled
+-- caller RBP directly during LP64 GC stack scanning and transient frames
+-- only spill live volatile GP registers.
 transientFrame :: CallingConv -> Int -> Int -> Frame
 transientFrame cc outgoing mask =
   let regs = saveRegisters mask
-      hasFP = True
+      hasFP = case cc of
+        ABISysV64 -> False
+        ABIWin64 -> True
       minOut = case cc of
         ABIWin64 -> L.max outgoing 32
         ABISysV64 -> outgoing
       area = alignUp minOut 16
-      k = 1 + L.length regs
+      k = (if hasFP then 1 else 0) + L.length regs
       locals = alignedLocals area k True
    in Frame cc regs locals 0 IM.empty 0 hasFP
 
@@ -272,13 +280,17 @@ transientSavedMask cc args frame@(Frame frameCC regs locals base offsets incomin
       minOut = case cc of
         ABIWin64 -> L.max outBytes 32
         ABISysV64 -> outBytes
-      expectedLocals = alignedLocals (alignUp minOut 16) (1 + L.length regs) True
+      expectedHasFP = case cc of
+        ABISysV64 -> False
+        ABIWin64 -> True
+      expectedLocals = alignedLocals (alignUp minOut 16) ((if expectedHasFP then 1 else 0) + L.length regs) True
+      volatileGP = without (general cc) (preserved cc)
       win64Ok = case cc of
         ABIWin64 -> locals >= 32 && locals < win64StackProbeSize
         ABISysV64 -> True
       addGP mask r = case r of
         R n ->
-          if n >= 0 && n < 16 && andInt (bit n) general /= 0
+          if n >= 0 && n < 16 && andInt (bit n) volatileGP /= 0
             then
               if andInt mask (bit n) /= 0
                 then Left "duplicate saved GP register in transient frame"
@@ -291,12 +303,38 @@ transientSavedMask cc args frame@(Frame frameCC regs locals base offsets incomin
           if outBytes > maxDeferredOutgoingBytes
             then Left "transient frame outgoing area exceeds 512 bytes"
             else
-              if locals /= expectedLocals || base /= 0 || L.not (IM.null offsets) || incoming /= 0 || L.not hasFP
+              if locals /= expectedLocals || base /= 0 || L.not (IM.null offsets) || incoming /= 0 || hasFP /= expectedHasFP
                 then Left "invalid transient frame layout"
                 else
                   if remInt (8 + frameSize frame) 16 /= 0 || L.not win64Ok
                     then Left "transient frame violates stack alignment or Win64 shadow/probe limit"
                     else L.foldEither addGP 0 regs
+
+-- Extract and verify the exact callee-saved GP bitmask of a normal entry Frame.
+normalSavedMask :: CallingConv -> Frame -> Either String Int
+normalSavedMask cc frame@(Frame frameCC regs _ _ _ _ hasFP) =
+  let pres = preserved cc
+      fpOk = case cc of
+        ABISysV64 -> L.not hasFP
+        ABIWin64 -> True
+      addSaved mask r = case r of
+        R n ->
+          if n >= 0 && n < 16 && andInt (bit n) pres /= 0
+            then
+              if andInt mask (bit n) /= 0
+                then Left "duplicate saved GP register in normal frame"
+                else Right (orInt mask (bit n))
+            else Left "invalid saved GP register in normal frame"
+        _ -> Left "non-GP register in normal frame"
+   in if L.not (sameCallingConv frameCC cc)
+        then Left "normal frame calling convention mismatch"
+        else
+          if L.not fpOk
+            then Left "invalid fixed frame pointer flag for calling convention"
+            else
+              if (frameSize frame == 0 && L.not hasFP) || remInt (8 + frameSize frame) 16 == 0
+                then L.foldEither addSaved 0 regs
+                else Left "normal frame violates stack alignment"
 
 stackAccess :: Bool -> Int -> X64Reg -> Int -> [X64Inst]
 stackAccess load bits r offset =

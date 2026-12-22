@@ -149,6 +149,9 @@ data X64Inst
   | XOr X64Reg X64Reg
   | XXor X64Reg X64Reg
   | XCmp X64Reg X64Reg
+  | XCmpRM X64Reg X64Reg Int
+  | XSubRM X64Reg X64Reg Int
+  | XOrMR X64Reg Int X64Reg
   | XTest X64Reg X64Reg
   | XAddI X64Reg Int
   | XSubI X64Reg Int
@@ -217,6 +220,27 @@ fitsImm8 n = n >= (0 - 128) && n <= 127
 
 fitsImm32 :: Int -> Bool
 fitsImm32 n = n >= (0 - 2147483648) && n <= 2147483647
+
+fitsU32OrI32 :: Int -> Bool
+fitsU32OrI32 n = n >= (0 - 2147483648) && n <= 4294967295
+
+fitsU16OrI16 :: Int -> Bool
+fitsU16OrI16 n = n >= (0 - 32768) && n <= 65535
+
+fitsU8OrI8 :: Int -> Bool
+fitsU8OrI8 n = n >= (0 - 128) && n <= 255
+
+fitsStoreImm :: Int -> Int -> Bool
+fitsStoreImm width imm =
+  if width == 64
+    then fitsImm32 imm
+    else
+      if width == 32
+        then fitsU32OrI32 imm
+        else
+          if width == 16
+            then fitsU16OrI16 imm
+            else width == 8 && fitsU8OrI8 imm
 
 rexBytes :: Bool -> Int -> Int -> Int -> Bool -> Int
 rexBytes wide r x b force =
@@ -325,6 +349,9 @@ instSize inst =
         XOr d s -> aluRR d s
         XXor d s -> aluRR d s
         XCmp a b -> aluRR a b
+        XCmpRM _ base disp -> 2 + memTailBytes (regIndex base) disp
+        XSubRM _ base disp -> 2 + memTailBytes (regIndex base) disp
+        XOrMR base disp _ -> 2 + memTailBytes (regIndex base) disp
         XTest a b -> aluRR a b
         XAddI d imm -> aluRI d imm
         XSubI d imm -> aluRI d imm
