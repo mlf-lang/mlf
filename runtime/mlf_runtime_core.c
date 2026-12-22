@@ -981,6 +981,50 @@ static size_t nursery_cap_blocks_for_max_heap(size_t max_heap_bytes) {
     return units * nursery_blocks_per_unit;
 }
 
+#define MLF_NURSERY_4G_LOW_GUARD ((size_t)65536u)
+
+static inline size_t nursery_guard_slop(size_t protect_unit) {
+    return (protect_unit >= MLF_NURSERY_4G_LOW_GUARD)
+        ? protect_unit : MLF_NURSERY_4G_LOW_GUARD;
+}
+
+/* Align raw_base up to protect_unit and, on 64-bit targets, keep the base out
+ * of the first 64 KiB of any 4 GiB boundary (low 32 bits < 65536) whenever the
+ * reservation budget permits. On Win64 MinGW-w64/UCRT, __tmainCRTStartup leaves
+ * a torn 64-bit word (heap_hi32 << 32) | 0x2 in shadow space above main; when
+ * VirtualAlloc lands at 0xNNN_0000_0000 (~4% of launches), block 0 would
+ * otherwise be permanently false-pinned on every Minor GC (mirroring Old-Gen's
+ * 64 KiB OldChunkHeader skip in mlf_oldgen.h). */
+static inline uintptr_t nursery_align_base_skip_low64k(uintptr_t raw_base,
+                                                       size_t alloc_size,
+                                                       size_t max_span,
+                                                       size_t protect_unit) {
+    if (protect_unit == 0u || (protect_unit & (protect_unit - 1u)) != 0u) {
+        return 0u;
+    }
+    uintptr_t mask = (uintptr_t)(protect_unit - 1u);
+    if (raw_base > UINTPTR_MAX - mask) return 0u;
+    uintptr_t aligned = (raw_base + mask) & ~mask;
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    if ((aligned & (uintptr_t)0xFFFFFFFFu) < (uintptr_t)MLF_NURSERY_4G_LOW_GUARD) {
+        size_t guard_slop = nursery_guard_slop(protect_unit);
+        uintptr_t slab_base = aligned & ~(uintptr_t)0xFFFFFFFFu;
+        if (slab_base <= UINTPTR_MAX - (uintptr_t)guard_slop) {
+            uintptr_t bumped = slab_base + (uintptr_t)guard_slop;
+            if (bumped >= aligned &&
+                max_span <= alloc_size &&
+                (bumped - raw_base) <= (uintptr_t)(alloc_size - max_span)) {
+                aligned = bumped;
+            }
+        }
+    }
+#else
+    (void)alloc_size;
+    (void)max_span;
+#endif
+    return aligned;
+}
+
 static void nursery_init(void) {
     if (nursery_initialized) return;
     nursery_initialized = 1;
@@ -1146,7 +1190,12 @@ static void nursery_init(void) {
     }
     size_t max_span = max_blocks << nursery_block_shift;
     size_t init_span = init_blocks << nursery_block_shift;
-    size_t alloc_size = max_span + nursery_protect_unit;
+    size_t guard_slop = nursery_guard_slop(nursery_protect_unit);
+    if (nursery_protect_unit > SIZE_MAX - guard_slop ||
+        max_span > SIZE_MAX - (nursery_protect_unit + guard_slop)) {
+        fail("out of memory");
+    }
+    size_t alloc_size = max_span + nursery_protect_unit + guard_slop;
     void *raw_region = NULL;
 #if defined(_WIN32)
     /* Reserve the full virtual range with zero commit charge; commit only [0..init_span)
@@ -1162,8 +1211,20 @@ static void nursery_init(void) {
 #endif
     if (!raw_region) fail("out of memory");
 
-    uintptr_t aligned = ((uintptr_t)raw_region + (nursery_protect_unit - 1u)) &
-                        ~(uintptr_t)(nursery_protect_unit - 1u);
+    uintptr_t raw_addr = (uintptr_t)raw_region;
+    uintptr_t aligned = nursery_align_base_skip_low64k(raw_addr, alloc_size,
+                                                       max_span, nursery_protect_unit);
+    if (aligned < raw_addr ||
+        (aligned & (uintptr_t)(nursery_protect_unit - 1u)) != 0u ||
+        max_span > alloc_size ||
+        (aligned - raw_addr) > (uintptr_t)(alloc_size - max_span)) {
+#if defined(_WIN32)
+        (void)VirtualFree(raw_region, 0, MEM_RELEASE);
+#else
+        (void)munmap(raw_region, alloc_size);
+#endif
+        fail("invalid nursery base alignment");
+    }
 #if defined(_WIN32)
     if (!VirtualAlloc((void *)aligned, init_span, MEM_COMMIT, PAGE_READWRITE)) {
         (void)VirtualFree(raw_region, 0, MEM_RELEASE);
@@ -3156,6 +3217,11 @@ void mlf_nursery_geometry_for_test(size_t *out_block_size, size_t *out_os_page_s
 void mlf_nursery_grow_for_test(size_t target_blocks) {
     gc_start();
     if (nursery_enabled) nursery_grow_to(target_blocks);
+}
+
+uintptr_t mlf_nursery_align_base_for_test(uintptr_t raw_base, size_t alloc_size,
+                                          size_t max_span, size_t protect_unit) {
+    return nursery_align_base_skip_low64k(raw_base, alloc_size, max_span, protect_unit);
 }
 
 void mlf_oldgen_set_mark_hard_cap_for_test(size_t cap) {
