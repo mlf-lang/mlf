@@ -1585,8 +1585,10 @@ static inline void old_mark_obj_ptr(const void *raw_ptr) {
      * for scans with many non-heap candidates, such as stack words. */
     uint8_t d = old_dir_get_slot_raw(raw);
     if (d == OLD_DIR_CHUNK) {
+        size_t off = (size_t)(raw & OLD_CHUNK_MASK);
+        if (off < OLD_CHUNK_HEADER_SIZE) return;
         OldChunkHeader *ch = (OldChunkHeader *)(raw & ~(uintptr_t)OLD_CHUNK_MASK);
-        size_t g = (size_t)((raw & OLD_CHUNK_MASK) >> OLD_GRANULE_SHIFT);
+        size_t g = off >> OLD_GRANULE_SHIFT;
         uint64_t mask = UINT64_C(1) << (g & 63u);
         uint64_t *word = &ch->mark_bits[g >> 6];
         if (*word & mask) return;
