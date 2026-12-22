@@ -313,7 +313,7 @@ jobs:
   native:
     name: &smoke_name Shared compiler source smoke (GHC O${{ matrix.optimization }}, ${{ matrix.suite }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
     needs: [ghc-o2, backends-suite]
-    env: &native_inputs
+    env:
       SUITE_ID: ${{ needs.backends-suite.outputs.suite_id }}
       SUITE_DIGEST: ${{ needs.backends-suite.outputs.suite_digest }}
       SUITE_ATTEMPT: ${{ needs.backends-suite.outputs.suite_attempt }}
@@ -325,7 +325,8 @@ jobs:
     # Each matrix child publishes only its verified shard's nonempty output.
     outputs:
       shard_1: ${{ steps.hosted_backends.outputs.shard_1 }}
-      shard_4: ${{ steps.hosted_backends.outputs.shard_4 }}
+      shard_2: ${{ steps.hosted_backends.outputs.shard_2 }}
+      shard_3: ${{ steps.hosted_backends.outputs.shard_3 }}
     strategy:
       fail-fast: false
       matrix:
@@ -336,8 +337,13 @@ jobs:
             preparation: ''
             optimizer_shard: ''
           - optimization: '2'
-            suite: backends-4
-            backend_shard: 4
+            suite: backends-2
+            backend_shard: 2
+            preparation: ''
+            optimizer_shard: ''
+          - optimization: '2'
+            suite: backends-3
+            backend_shard: 3
             preparation: ''
             optimizer_shard: ''
     steps: &smoke_steps
@@ -639,7 +645,7 @@ jobs:
             --compiler-receipt "$PWD/.mlf-build/shared-ghc/receipt.json"
       - name: Run native lifecycle contracts with hosted tools
         id: native_lifecycle
-        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' && matrix.preparation == 'lifecycle' }}
+        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' && matrix.preparation == 'parity' }}
         run: |
           set -euo pipefail
           toolset="$PWD/.mlf-build/shared-ghc/bin"
@@ -649,7 +655,7 @@ jobs:
             --build-dir "$PWD/.mlf-build/compiler-tests/lifecycle" --cache-dir "$PWD/.mlf-build/cache" --locked test --target lifecycle
       - name: Run native core-solver suite with hosted tools
         id: native_core_solver
-        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' && matrix.preparation == 'lifecycle' }}
+        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' && matrix.preparation == 'parity' }}
         timeout-minutes: 15
         run: |
           set -euo pipefail
@@ -784,8 +790,7 @@ jobs:
         env:
           VERIFIED: >-
             ${{ (matrix.preparation == 'routine' && steps.routine_fixtures.outcome == 'success') ||
-            (matrix.preparation == 'parity' && steps.hosted_parity.outcome == 'success') ||
-            (matrix.preparation == 'lifecycle' && steps.native_lifecycle.outcome == 'success' && steps.native_core_solver.outcome == 'success') }}
+            (matrix.preparation == 'parity' && steps.hosted_parity.outcome == 'success' && steps.native_lifecycle.outcome == 'success' && steps.native_core_solver.outcome == 'success') }}
         run: |
           test "$VERIFIED" = true
           echo 'verified=passed' >> "$GITHUB_OUTPUT"
@@ -1036,65 +1041,6 @@ jobs:
             suite: checks-parity
             preparation: parity
             backend_shard: 0
-            optimizer_shard: ''
-    steps: *smoke_steps
-  lifecycle-checks:
-    name: *smoke_name
-    needs: ghc-o2
-    if: *shared_scope
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    env: *preparation_inputs
-    outputs: *preparation_outputs
-    strategy:
-      matrix:
-        include:
-          - optimization: '2'
-            suite: checks-lifecycle
-            preparation: lifecycle
-            backend_shard: 0
-            optimizer_shard: ''
-    steps: *smoke_steps
-  native-parity:
-    name: *smoke_name
-    needs: [ghc-o2, backends-suite, parity-checks]
-    if: >-
-      ${{ !cancelled() && needs['ghc-o2'].result == 'success' && needs['backends-suite'].result == 'success' &&
-      (needs['parity-checks'].result == 'success' || needs['parity-checks'].result == 'failure') &&
-      needs['parity-checks'].outputs.verified == 'passed' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    env: *native_inputs
-    outputs:
-      shard_2: ${{ steps.hosted_backends.outputs.shard_2 }}
-    strategy:
-      matrix:
-        include:
-          - optimization: '2'
-            suite: backends-2
-            backend_shard: 2
-            preparation: ''
-            optimizer_shard: ''
-    steps: *smoke_steps
-  native-lifecycle:
-    name: *smoke_name
-    needs: [ghc-o2, backends-suite, lifecycle-checks]
-    if: >-
-      ${{ !cancelled() && needs['ghc-o2'].result == 'success' && needs['backends-suite'].result == 'success' &&
-      (needs['lifecycle-checks'].result == 'success' || needs['lifecycle-checks'].result == 'failure') &&
-      needs['lifecycle-checks'].outputs.verified == 'passed' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    env: *native_inputs
-    outputs:
-      shard_3: ${{ steps.hosted_backends.outputs.shard_3 }}
-    strategy:
-      matrix:
-        include:
-          - optimization: '2'
-            suite: backends-3
-            backend_shard: 3
-            preparation: ''
             optimizer_shard: ''
     steps: *smoke_steps
   optimizer:
@@ -1860,7 +1806,7 @@ jobs:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Manual CI summary' || (github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full') && 'Unrelated PR label' || 'PR gate' }}
     if: always() && github.event_name != 'workflow_dispatch' && (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full')
     # Matrix status covers job failures. The outputs identify the backend and optimizer selections that finished.
-    needs: [metadata, ghc-o2, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, native-runtime, async-language, frozen-build-benchmark, llvm-control, ncg-x86_64-m3-m4, win64-ncg-bundle, win64-ncg-qualify]
+    needs: [metadata, ghc-o2, backends-suite, routine-checks, parity-checks, native, optimizer, windows-runtime, native-runtime, async-language, frozen-build-benchmark, llvm-control, ncg-x86_64-m3-m4, win64-ncg-bundle, win64-ncg-qualify]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1870,7 +1816,7 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "ncg-x86_64-m3-m4", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "llvm-control", "metadata", "native", "native-runtime", "ncg-x86_64-m3-m4", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
             and all(.[]; .result == "skipped")
           ' <<< "$CHECKS"
           printf '%s\n' 'The ci:skip PR label skipped the CI test jobs.' >> "$GITHUB_STEP_SUMMARY"
@@ -1881,24 +1827,22 @@ jobs:
           ASYNC_OPT_IN: ${{ contains(github.event.pull_request.labels.*.name, 'ci:async-parity') }}
         run: |
           jq -e '
-            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "ncg-x86_64-m3-m4", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "llvm-control", "metadata", "native", "native-runtime", "ncg-x86_64-m3-m4", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
             and all(."ghc-o2", .metadata, ."native-runtime", ."windows-runtime"; .result == "success")
             and (if env.ASYNC_OPT_IN == "true" then ."async-language".result == "success" else ."async-language".result == "skipped" end)
-            and all(."backends-suite", ."frozen-build-benchmark", ."lifecycle-checks", ."llvm-control", .native, ."native-lifecycle", ."native-parity", ."ncg-x86_64-m3-m4", .optimizer, ."parity-checks", ."routine-checks", ."win64-ncg-bundle", ."win64-ncg-qualify"; .result == "skipped")
+            and all(."backends-suite", ."frozen-build-benchmark", ."llvm-control", .native, ."ncg-x86_64-m3-m4", .optimizer, ."parity-checks", ."routine-checks", ."win64-ncg-bundle", ."win64-ncg-qualify"; .result == "skipped")
           ' <<< "$CHECKS"
-          printf '%s\n' 'Fast PR gate passed (GHC build + language smoke, C runtime/ASan, Windows runtime, fast metadata/policy). Full 23-job suite runs in Merge Queue or when labeled ci:full.' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' 'Fast PR gate passed (GHC build + language smoke, C runtime/ASan, Windows runtime, fast metadata/policy). Full 21-job suite runs in Merge Queue or when labeled ci:full.' >> "$GITHUB_STEP_SUMMARY"
       - name: Require every merge check to succeed
         if: github.event_name != 'pull_request' || (!contains(github.event.pull_request.labels.*.name, 'ci:skip') && contains(github.event.pull_request.labels.*.name, 'ci:full'))
         env:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "llvm-control", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "ncg-x86_64-m3-m4", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "llvm-control", "metadata", "native", "native-runtime", "ncg-x86_64-m3-m4", "optimizer", "parity-checks", "routine-checks", "win64-ncg-bundle", "win64-ncg-qualify", "windows-runtime"]
             and all(.[]; .result == "success")
-            and all(."routine-checks", ."parity-checks", ."lifecycle-checks", ."llvm-control", ."ncg-x86_64-m3-m4", ."win64-ncg-qualify"; .outputs == {"verified":"passed"})
-            and (.native.outputs == {"shard_1":"1", "shard_4":"4"})
-            and (."native-parity".outputs == {"shard_2":"2"})
-            and (."native-lifecycle".outputs == {"shard_3":"3"})
+            and all(."routine-checks", ."parity-checks", ."llvm-control", ."ncg-x86_64-m3-m4", ."win64-ncg-qualify"; .outputs == {"verified":"passed"})
+            and (.native.outputs == {"shard_1":"1", "shard_2":"2", "shard_3":"3"})
             and (.optimizer.outputs == {"optimizer_graphs":"graphs", "optimizer_patricia":"patricia", "optimizer_shapes":"shapes", "optimizer_stdlib":"stdlib"})
           ' <<< "$CHECKS"
   qualification:

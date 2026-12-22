@@ -48,22 +48,23 @@ and optimizer shards described [below](#required-compiler-source-coverage).
 ## Reading the PR gate
 
 The aggregate runs even when a prerequisite fails. It checks the exact set
-of 14 direct `needs` entries in the [CI workflow](../.github/workflows/ci.yml).
+of 15 direct `needs` entries in the [CI workflow](../.github/workflows/ci.yml).
 Each matrix contributes one entry regardless of how many jobs it expands to.
 
 | Event or PR labels | Required results |
 | --- | --- |
-| PR with `ci:skip`, including any other CI labels | All 14 report `skipped`. A green gate confirms only the skip. |
-| PR without CI labels | `metadata`, `ghc-o2`, `native-runtime` and `windows-runtime` report `success`. The other ten report `skipped`. |
-| PR with only `ci:async-parity` among the CI labels | The four fast checks and `async-language` report `success`. The other nine report `skipped`. |
-| PR with `ci:full` and no `ci:skip`, merge group, or push to `main` | All 14 report `success` and the full set of outputs below must match. |
+| PR with `ci:skip`, including any other CI labels | All 15 report `skipped`. A green gate confirms only the skip. |
+| PR without CI labels | `metadata`, `ghc-o2`, `native-runtime` and `windows-runtime` report `success`. The other eleven report `skipped`. |
+| PR with only `ci:async-parity` among the CI labels | The four fast checks and `async-language` report `success`. The other ten report `skipped`. |
+| PR with `ci:full` and no `ci:skip`, merge group, or push to `main` | All 15 report `success` and the full set of outputs below must match. |
 
 The full gate requires an exact match for each of these output maps.
 
-- `routine-checks`, `parity-checks` and `lifecycle-checks` each return
-  `{"verified":"passed"}`.
-- `native` returns `{"shard_1":"1","shard_4":"4"}`, `native-parity` returns
-  `{"shard_2":"2"}` and `native-lifecycle` returns `{"shard_3":"3"}`.
+- `routine-checks`, `parity-checks`, `llvm-control`, `ncg-x86_64-m3-m4` and
+  `win64-ncg-qualify` each return `{"verified":"passed"}` (`parity-checks`
+  covers the hosted parity corpus, native lifecycle contracts and native
+  core-solver suite).
+- `native` returns `{"shard_1":"1","shard_2":"2","shard_3":"3"}`.
 - `optimizer` returns four `optimizer_<shard>` outputs, each equal to its
   shard name (`stdlib`, `patricia`, `graphs`, `shapes`).
 
@@ -240,7 +241,8 @@ repository branch protection.
 On a fast PR, `ghc-o2` runs the CLI, package and language smoke tests itself.
 In the full suite, `routine-checks` runs the five-case `source-smoke` harness
 using the authenticated GHC `-O2` build. After the shared `ghc-o2` producer
-finishes, three jobs run the routine, parity and native lifecycle checks
+finishes, two preparation jobs run the routine checks (`routine-checks`) and
+the combined parity, native lifecycle and core-solver checks (`parity-checks`)
 alongside the shared backend suite build and four `optimizer` shards
 (`optimizer-stdlib`, `optimizer-patricia`, `optimizer-graphs`,
 `optimizer-shapes`). The routine, parity and optimizer jobs install the GHC SDK
@@ -278,15 +280,14 @@ in the preceding GHC compile or link command.
 
 ### Backend shards
 
-All four backend shards require `ghc-o2` and `backends-suite` to succeed.
-Shards 1 (`routine`) and 4 (`backends-4`) can then start independently of
-`routine-checks` (`checks-routine`). Shard 2 also needs the parity receipt.
-Shard 3 needs the lifecycle receipt, which covers both the native lifecycle
-and core-solver suites. Each preparation records its result before uploading
-evidence. If only the upload fails, the corresponding shard can still run
-for diagnostics, and the failed preparation job fails the PR gate. A missing
-receipt or a cancelled run blocks the dependent shard. Each backend and
-optimizer shard publishes its output only after verifying its selection.
+All three backend shards (`routine`, `backends-2`, `backends-3`) run in the
+single `native` matrix and require only `ghc-o2` and `backends-suite` to
+succeed, starting immediately without waiting on `routine-checks` or
+`parity-checks`. Each preparation job records its `verified=passed` receipt
+before uploading evidence; `parity-checks` requires hosted parity, native
+lifecycle contracts and the native core-solver suite to all succeed before
+emitting `verified=passed`. Each backend and optimizer shard publishes its
+output only after verifying its selection.
 
 The backend suite producer receives the current run's GHC O2 tools and builds
 the native `backends` target once. Before the manager invocation it can import
@@ -319,9 +320,8 @@ and `backends/primitive-host-io` separately. It also splits
 `backends/numeric-failures` from `backends/numeric-runtime`.
 Family weights use elapsed wall time from completed GitHub-hosted GHC O2 run
 [47658640088](https://github.com/mlf-lang/mlf/actions/runs/47658640088)
-(PR #146). The planner starts shards 1–4 with loads of 0, 1200, 400 and 0
-sequential family-seconds, respectively. These offsets estimate the extra
-parity and lifecycle prerequisites. Measure queue delays separately.
+(PR #146). The planner starts all three shards evenly at zero offset
+(`CAMPAIGN_SECONDS = (0, 0, 0)`). Measure queue delays separately.
 
 On each runner the [shard driver](../tools/testing/backend_shard.py) checks
 the full catalog counts, then runs only its assigned families. By default it
@@ -329,8 +329,10 @@ uses up to four concurrent `compiler-tests select` workers, each with its own
 `--build-dir` and a shared, file-locked `--cache-dir`. Each worker's selection
 preserves catalog order. The driver verifies the paired observations and
 checks that the workers cover exactly that shard's cases without overlap
-before publishing its output. The four disjoint shards together cover all
-53 families, 541 cases and 599 paired interpreter/LLVM rows.
+before publishing its output. The three disjoint shards together cover all
+53 families, 541 cases and 599 paired rows comparing the interpreter against
+the selected native backend (defaulting to `mlf-ncg`, with `llvm` available
+via workflow dispatch).
 
 `backends-suite` builds the shared target with `--jobs 2`. The `async-language`
 job prepares its GHC-origin async tools with `--optimization 2` (matching

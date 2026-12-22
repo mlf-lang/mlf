@@ -22,8 +22,8 @@ const projected = value => {
 };
 const composite = name => parseWorkflow(fs.readFileSync('.github/actions/'+name+'/action.yml','utf8')).runs;
 const native = value => job(value,'native');
-const preparationRoles=['routine','parity','lifecycle'];
-const shardJobs={native:[1,4],'native-parity':[2],'native-lifecycle':[3]};
+const preparationRoles=['routine','parity'];
+const shardJobs={native:[1,2,3]};
 const smokeJobs=[...Object.keys(shardJobs),...preparationRoles.map(role=>role+'-checks'),'optimizer'];
 const allLegs=value=>smokeJobs.flatMap(id=>job(value,id).strategy.matrix.include);
 const command = (value, needle) => commandStep(native(value),needle);
@@ -203,30 +203,15 @@ function verifyPartition(value) {
   assert.equal(upstream.needs,undefined);
   assert.equal(upstream['continue-on-error'],undefined);
   assert.equal(value.jobs['ghc-o0'],undefined);
+  for (const retired of ['lifecycle-checks','native-parity','native-lifecycle']) {
+    assert.equal(value.jobs[retired],undefined,'Retired split job must remain absent: '+retired);
+  }
   for (const [owner,shards] of Object.entries(shardJobs)) {
     const worker=job(value,owner);
-    const role=owner.slice('native-'.length);
-    const prerequisite=role && role+'-checks';
-    const expected=['ghc-o2','backends-suite',...(prerequisite?[prerequisite]:[])];
-    assert.deepEqual(new Set(list(worker.needs)),new Set(expected));
+    assert.deepEqual(new Set(list(worker.needs)),new Set(['ghc-o2','backends-suite']));
     assert.deepEqual(worker.strategy.matrix.include.map(leg=>[leg.backend_shard,leg.suite,leg.optimization]).sort(),
       shards.map(n=>[n,n===1?'routine':'backends-'+n,'2']).sort());
     assert.deepEqual(Object.keys(worker.outputs).sort(),shards.map(n=>'shard_'+n).sort());
-    if (!prerequisite) continue;
-    const condition=worker.if.replace(/needs[.]([a-z]+-[a-z0-9-]+)/g,"needs['$1']");
-    const jobStates=['success','failure','cancelled','skipped'];
-    for (const producer of jobStates) for (const suite of jobStates) for (const prep of jobStates) {
-      for (const receipt of ['passed','failed','',undefined]) for (const cancelled of [false,true]) {
-        const needs={'ghc-o2':{result:producer},'backends-suite':{result:suite},
-          [prerequisite]:{result:prep,outputs:{verified:receipt}}};
-        const success=()=>[producer,suite,prep].every(outcome=>outcome==='success');
-        const usesStatus=/\b(?:success|failure|always|cancelled)\s*\(/.test(condition);
-        const scheduled=(usesStatus || success()) && selected({if:condition},{needs,success,cancelled:()=>cancelled});
-        assert.equal(scheduled,!cancelled && producer==='success' && suite==='success' &&
-          ['success','failure'].includes(prep) && receipt==='passed');
-      }
-    }
-
   }
   for (const role of preparationRoles) {
     const worker=job(value,role+'-checks');
@@ -530,8 +515,8 @@ function verifyPartition(value) {
     const ctx=context(leg,{[producer.id]:state,[campaign.id]:state,[drivers.id]:state,[receiveSuite.id]:state},cancelled);
     assert.equal(selected(campaign,ctx),enabled && !leg.optimizer_shard);
     assert.equal(selected(parity,ctx),enabled && leg.preparation==='parity');
-    assert.equal(selected(lifecycle,ctx),enabled && leg.preparation==='lifecycle');
-    assert.equal(selected(coreSolver,ctx),enabled && leg.preparation==='lifecycle');
+    assert.equal(selected(lifecycle,ctx),enabled && leg.preparation==='parity');
+    assert.equal(selected(coreSolver,ctx),enabled && leg.preparation==='parity');
     assert.ok(!drivers['continue-on-error']);
     assert.equal(selected(drivers,ctx),enabled && !!leg.backend_shard);
     assert.equal(selected(receiveSuite,ctx),enabled && !!leg.backend_shard);
@@ -554,15 +539,17 @@ function verifyPartition(value) {
     assert.equal(selected(receiveSuite,afterDriver),true);
     assert.equal(selected(backends,afterDriver),true);
   }
-  // A failed lifecycle contract still leaves native core-solver observable.
-  for (const leg of legs.filter(leg=>leg.preparation==='lifecycle')) {
-    const outcomes={[producer.id]:'success',[campaign.id]:'success',[lifecycle.id]:'failure'};
-    const afterLifecycle={...context(leg,outcomes),success:()=>false,failure:()=>true};
+  // Failed parity or lifecycle checks still leave downstream diagnostics observable in parity-checks.
+  for (const leg of legs.filter(leg=>leg.preparation==='parity')) {
+    const afterParity={...context(leg,{[producer.id]:'success',[campaign.id]:'success',[parity.id]:'failure'}),success:()=>false,failure:()=>true};
+    assert.equal(selected(lifecycle,afterParity),true);
+    assert.equal(selected(coreSolver,afterParity),true);
+    const afterLifecycle={...context(leg,{[producer.id]:'success',[campaign.id]:'success',[parity.id]:'success',[lifecycle.id]:'failure'}),success:()=>false,failure:()=>true};
     assert.equal(selected(coreSolver,afterLifecycle),true);
   }
   const receipt=command(value,'verified=passed');
   const fixtures=command(value,'tools/shared/test_figure12_direct.py');
-  const roleSteps={routine:[fixtures],parity:[parity],lifecycle:[lifecycle,coreSolver]};
+  const roleSteps={routine:[fixtures],parity:[parity,lifecycle,coreSolver]};
   const allRoleSteps=Object.values(roleSteps).flat();
   for (const leg of legs) {
     const matrix={preparation:'',...leg};
@@ -1393,9 +1380,9 @@ const cases=[
   },verifySharing)],
   ['mutation/routine-waits-for-suite',()=>mutate(workflow,value=>job(value,'routine-checks').needs='backends-suite')],
   ['mutation/unrelated-shards-wait-for-parity',()=>mutate(workflow,value=>native(value).needs.push('parity-checks'))],
-  ['mutation/parity-shard-missing-prerequisite',()=>mutate(workflow,value=>job(value,'native-parity').needs.pop())],
-  ['mutation/upload-failure-hides-selection',()=>mutate(workflow,value=>{
-    job(value,'native-parity').if="needs['parity-checks'].outputs.verified == 'passed'";
+  ['mutation/parity-drops-lifecycle-verification',()=>mutate(workflow,value=>{
+    const receipt=command(value,'verified=passed');
+    receipt.env.VERIFIED=receipt.env.VERIFIED.replace(" && steps.native_lifecycle.outcome == 'success'",'');
   })],
   ['mutation/suite-warms-drivers-before-pack',()=>mutate(workflow,value=>{
     const suite=job(value,'backends-suite');

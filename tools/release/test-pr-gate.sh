@@ -39,17 +39,15 @@ check() {
   release_pass
 }
 fast_jobs=(metadata ghc-o2 native-runtime windows-runtime)
-heavy_jobs=(async-language backends-suite routine-checks parity-checks lifecycle-checks llvm-control ncg-x86_64-m3-m4 win64-ncg-bundle win64-ncg-qualify native native-parity native-lifecycle optimizer frozen-build-benchmark)
+heavy_jobs=(async-language backends-suite routine-checks parity-checks llvm-control ncg-x86_64-m3-m4 win64-ncg-bundle win64-ncg-qualify native optimizer frozen-build-benchmark)
 required=("${fast_jobs[@]}" "${heavy_jobs[@]}")
 base=$(printf '%s\n' "${required[@]}" | jq -Rn '[inputs | {key:.,value:{result:"success"}}] | from_entries')
 base=$(jq '
-  .native.outputs={shard_1:"1",shard_4:"4"}
-  | .["native-parity"].outputs={shard_2:"2"}
-  | .["native-lifecycle"].outputs={shard_3:"3"}
+  .native.outputs={shard_1:"1",shard_2:"2",shard_3:"3"}
   | .optimizer.outputs={optimizer_stdlib:"stdlib",optimizer_patricia:"patricia",optimizer_graphs:"graphs",optimizer_shapes:"shapes"}
-  | (.["routine-checks","parity-checks","lifecycle-checks","llvm-control","ncg-x86_64-m3-m4","win64-ncg-qualify"].outputs)={verified:"passed"}' <<< "$base")
+  | (.["routine-checks","parity-checks","llvm-control","ncg-x86_64-m3-m4","win64-ncg-qualify"].outputs)={verified:"passed"}' <<< "$base")
 fast_base=$(jq '
-  .["async-language","backends-suite","routine-checks","parity-checks","lifecycle-checks","llvm-control","ncg-x86_64-m3-m4","win64-ncg-bundle","win64-ncg-qualify","native","native-parity","native-lifecycle","optimizer","frozen-build-benchmark"] = {result:"skipped"}' <<< "$base")
+  .["async-language","backends-suite","routine-checks","parity-checks","llvm-control","ncg-x86_64-m3-m4","win64-ncg-bundle","win64-ncg-qualify","native","optimizer","frozen-build-benchmark"] = {result:"skipped"}' <<< "$base")
 fast_async_base=$(jq '.["async-language"] = {result:"success"}' <<< "$fast_base")
 skipped=$(jq 'map_values({result:"skipped"})' <<< "$base")
 check normal/complete pass "$full_filter" "$base"
@@ -84,22 +82,18 @@ check labeled/empty fail "$skipped_filter" '{}'
 check normal/additional-job fail "$full_filter" "$(printf '%s\n' "$base" | jq '.extra={result:"success"}')"
 check fast/additional-job fail "$fast_filter" "$(printf '%s\n' "$fast_base" | jq '.extra={result:"success"}')"
 check labeled/additional-job fail "$skipped_filter" "$(printf '%s\n' "$skipped" | jq '.extra={result:"skipped"}')"
-for shard in 1 2 3 4; do
+for shard in 1 2 3; do
   key="shard_$shard"
-  case "$shard" in
-    2) owner=native-parity ;;
-    3) owner=native-lifecycle ;;
-    *) owner=native ;;
-  esac
+  owner=native
   check "normal/shard-$shard/missing" fail "$full_filter" "$(jq --arg owner "$owner" --arg k "$key" 'del(.[$owner].outputs[$k])' <<< "$base")"
-  check "normal/shard-$shard/substituted" fail "$full_filter" "$(jq --arg owner "$owner" --arg k "$key" --arg other "$((shard % 4 + 1))" '.[$owner].outputs[$k]=$other' <<< "$base")"
+  check "normal/shard-$shard/substituted" fail "$full_filter" "$(jq --arg owner "$owner" --arg k "$key" --arg other "$((shard % 3 + 1))" '.[$owner].outputs[$k]=$other' <<< "$base")"
 done
 for shard in stdlib patricia graphs shapes; do
   key="optimizer_$shard"
   check "normal/optimizer-$shard/missing" fail "$full_filter" "$(jq --arg k "$key" 'del(.optimizer.outputs[$k])' <<< "$base")"
   check "normal/optimizer-$shard/substituted" fail "$full_filter" "$(jq --arg k "$key" '.optimizer.outputs[$k]="other"' <<< "$base")"
 done
-for owner in routine-checks parity-checks lifecycle-checks llvm-control ncg-x86_64-m3-m4 win64-ncg-qualify; do
+for owner in routine-checks parity-checks llvm-control ncg-x86_64-m3-m4 win64-ncg-qualify; do
   check "normal/$owner/missing-receipt" fail "$full_filter" "$(jq --arg owner "$owner" 'del(.[$owner].outputs.verified)' <<< "$base")"
   check "normal/$owner/wrong-receipt" fail "$full_filter" "$(jq --arg owner "$owner" '.[$owner].outputs.verified="failed"' <<< "$base")"
 done

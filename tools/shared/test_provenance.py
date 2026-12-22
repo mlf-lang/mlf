@@ -53,8 +53,9 @@ class FrontendExecutionBudget(unittest.TestCase):
     def smoke_jobs(self):
         parser = runpy.run_path(str(ROOT / 'tools/testing/workflow_yaml.py'))['load']
         jobs = parser((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
-        names = ('native', 'native-parity', 'native-lifecycle', 'routine-checks',
-                 'parity-checks', 'lifecycle-checks', 'optimizer')
+        names = ('native', 'routine-checks', 'parity-checks', 'optimizer')
+        for retired in ('native-parity', 'native-lifecycle', 'lifecycle-checks'):
+            self.assertNotIn(retired, jobs)
         return {name: jobs[name] for name in names}
 
     def test_ci_partitions_o2_with_bounded_jobs(self):
@@ -65,14 +66,12 @@ class FrontendExecutionBudget(unittest.TestCase):
         base = ['ghc-o2', 'backends-suite']
         self.assertCountEqual(jobs['native']['needs'], base)
         self.assertEqual(optimizer['needs'], 'ghc-o2')
-        shards = []
-        for name in ('native', 'native-parity', 'native-lifecycle'):
-            for row in jobs[name]['strategy']['matrix']['include']:
-                shards.append((row['backend_shard'], row['optimization']))
-        self.assertCountEqual(shards, [(number, '2') for number in range(1, 5)])
-        for role in ('parity', 'lifecycle'):
-            self.assertCountEqual(jobs['native-' + role]['needs'], [*base, role + '-checks'])
-        for role in ('routine', 'parity', 'lifecycle'):
+        shards = [
+            (row['backend_shard'], row['optimization'])
+            for row in jobs['native']['strategy']['matrix']['include']
+        ]
+        self.assertCountEqual(shards, [(number, '2') for number in range(1, 4)])
+        for role in ('routine', 'parity'):
             self.assertEqual(jobs[role + '-checks']['needs'], 'ghc-o2')
         self.assertEqual([(row['suite'], row['optimization'], row['optimizer_shard'])
                           for row in optimizer['strategy']['matrix']['include']],
