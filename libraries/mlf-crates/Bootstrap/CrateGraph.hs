@@ -13,6 +13,7 @@ module Bootstrap.CrateGraph where
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.ArtifactStructure as A
 import qualified Bootstrap.Bitstream as W
+import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.CrateQuery as Q
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Dependency as Dependency
@@ -50,6 +51,7 @@ data InferenceCaches
       (Maybe ContractHash)
       (Maybe LoweredSyntax)
       (Maybe EvidenceMemo)
+      (Maybe String)
 
 data State
   = State
@@ -567,8 +569,7 @@ remainingPreparedBytes slots budget fields =
       field : rest ->
         if slots <= 0
           then Nothing
-          else
-            remainingPreparedBytes (slots - 1) (budget - stringUtf8Length field) rest
+          else remainingPreparedBytes (slots - 1) (budget - stringUtf8Length field) rest
 
 fitsPreparedFields slots budget fields = case remainingPreparedBytes slots budget fields of
   Just _ -> True
@@ -1343,7 +1344,9 @@ preparedWith = preparedUsing Q.referenceTableUsing
 
 preparedUsing = preparedReading False
 
-preparedReading owned readTable create previous slots prepared =
+preparedReading = preparedReadingWithRegistry Nothing
+
+preparedReadingWithRegistry registryMetadata owned readTable create previous slots prepared =
   let source = Source.groupOriginal prepared
       checked = Source.groupMembers prepared
       stackSites = any Q.memberObservesStack source || any Q.memberObservesStack checked
@@ -1370,7 +1373,9 @@ preparedReading owned readTable create previous slots prepared =
       original = map member source
       lowered = map member checked
       names = Q.referenceDefinitions table
-      metadata = Q.sourceGroupMetadataWith token candidate prepared
+      metadata = case registryMetadata of
+        Just encoded -> Q.sourceGroupMetadataWithRegistry encoded token candidate prepared
+        Nothing -> Q.sourceGroupMetadataWith token candidate prepared
       location = case (owned, source) of
         (True, [(_, _, raw)]) -> Just (filePreparedOrigin raw)
         _ -> Nothing
@@ -1629,8 +1634,10 @@ preparedInputCached = preparedInputReading Q.referenceTableUsing
 
 preparedInputReading = preparedInputFor False
 
-preparedInputFor owned readTable previous slots prepared session =
-  case preparedReading owned readTable hashPrepared previous slots prepared of
+preparedInputFor = preparedInputForWithRegistry Nothing
+
+preparedInputForWithRegistry registryMetadata owned readTable previous slots prepared session =
+  case preparedReadingWithRegistry registryMetadata owned readTable hashPrepared previous slots prepared of
     (action, cached) -> do
       answer <- action
       ioReturn
@@ -1708,7 +1715,8 @@ compileGroupsReadingWithFiles memberFile begin owned occurrences declarationRead
     Right (plan, inventory, checked, steps) of
     Left e -> ioReturn (Left e)
     Right (plan, inventory, checked, steps) ->
-      startGroupWithFiles
+      startGroupWithRegistry
+        (Just (Q.encodeRegistryMetadata (Classes.inventoryOrdinaryRegistry (Source.planInventory plan))))
         memberFile
         (Source.planNewtypes plan)
         Nothing
@@ -1859,7 +1867,9 @@ startGroupUsing owned occurrences declarationReads selectData verify crateId com
 
 startGroupWith = startGroupWithFiles noMemberFile
 
-startGroupWithFiles memberFile newtypes scriptEntry begin owned occurrences declarationReads selectData verify crateId compilerHash flavor inventory datatypes contracts groups = do
+startGroupWithFiles = startGroupWithRegistry Nothing
+
+startGroupWithRegistry registryMetadata memberFile newtypes scriptEntry begin owned occurrences declarationReads selectData verify crateId compilerHash flavor inventory datatypes contracts groups = do
   statistics <- G.profile
   graphStarted <- G.clock statistics
   auditSetting <- getEnv "MLF_QUERY_SEMANTIC_AUDIT"
@@ -1889,7 +1899,7 @@ startGroupWithFiles memberFile newtypes scriptEntry begin owned occurrences decl
         initial
         (Nothing, Nothing)
         groups
-        (State session contracts (InferenceCaches (Open.declarationInventory datatypes) parameterFields M.empty M.empty M.empty Nothing Nothing Nothing) [] 0 0 [] statistics)
+        (State session contracts (InferenceCaches (Open.declarationInventory datatypes) parameterFields M.empty M.empty M.empty Nothing Nothing Nothing registryMetadata) [] 0 0 [] statistics)
 
 runGroups verify audit crateId = runGroupsWithOwner verify audit (Separate.compactOpenGroupName crateId)
 
@@ -1990,7 +2000,7 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
         LocalEvidenceCheck -> isJust (Source.groupAuthority prepared)
         _ -> False
    in case state of
-        State session contracts (InferenceCaches declarationFields parameterFields contexts templates payloads contractHash preparedCache evidenceMemo) objects inferred reused reports statistics ->
+        State session contracts (InferenceCaches declarationFields parameterFields contexts templates payloads contractHash preparedCache evidenceMemo registryMetadata) objects inferred reused reports statistics ->
           let scope = Source.checkedScope contracts; names = map (Source.declName scope) owners
            in do
                 let declarations =
@@ -2005,7 +2015,7 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                 case demanded of
                   Left e -> ioReturn (Left e)
                   Right (candidateNodes, bindingNodes, dataNodes, ready) -> do
-                    source <- preparedInputFor owned (Q.referenceTableReading (occurrences True)) preparedCache slots prepared ready
+                    source <- preparedInputForWithRegistry registryMetadata owned (Q.referenceTableReading (occurrences True)) preparedCache slots prepared ready
                     case source of
                       Left e -> ioReturn (Left e)
                       Right ((sourceNode, first), nextPreparedCache) -> do
@@ -2215,7 +2225,7 @@ runOneCheckedGroupWithFiles memberFile newtypes scriptEntry owned occurrences de
                                                                               ( State
                                                                                   next
                                                                                   (Source.publishContracts contracts delta)
-                                                                                  (InferenceCaches declarationFields parameterFields currentContexts nextTemplates nextPayloads nextContractHash nextPreparedCache nextEvidenceMemo)
+                                                                                  (InferenceCaches declarationFields parameterFields currentContexts nextTemplates nextPayloads nextContractHash nextPreparedCache nextEvidenceMemo registryMetadata)
                                                                                   ((group, final, map fst delta) : objects)
                                                                                   (inferred + if hit then 0 else 1)
                                                                                   (reused + if hit then 1 else 0)
@@ -2429,12 +2439,58 @@ evidencePayloadReads refs = case refs of
     _ -> refs
   [] -> []
 
+evidenceReadsVersion :: String
+evidenceReadsVersion = "MLF-EvidenceReads-v1"
+
+evidenceReadsDigestKey :: String
+evidenceReadsDigestKey = G.key "EvidenceReadsDigest" ""
+
+evidenceReadsFramingLimit :: Int
+evidenceReadsFramingLimit = W.maxBytes W.defaultLimits / 4
+
+data EvidenceReadsMode
+  = EvidenceReadsDigest String
+  | EvidenceReadsLegacy
+
+sameEvidenceReadsMode :: EvidenceReadsMode -> EvidenceReadsMode -> Bool
+sameEvidenceReadsMode a b = case (a, b) of
+  (EvidenceReadsDigest x, EvidenceReadsDigest y) -> eqString x y
+  (EvidenceReadsLegacy, EvidenceReadsLegacy) -> True
+  _ -> False
+
+evidencePayloadRefs :: EvidenceReadsMode -> [(String, String)] -> [(String, String)]
+evidencePayloadRefs mode refs = case mode of
+  EvidenceReadsDigest digest -> [(evidenceReadsDigestKey, digest)]
+  EvidenceReadsLegacy -> refs
+
+flattenReadPairs :: [(String, String)] -> [String] -> [String]
+flattenReadPairs pairs acc = case pairs of
+  [] -> reverse acc
+  (k, v) : rest -> flattenReadPairs rest (v : k : acc)
+
+evidenceReadsFields :: [(String, String)] -> [String]
+evidenceReadsFields canonical =
+  evidenceReadsVersion : flattenReadPairs canonical []
+
+hashEvidenceReadsWith :: Int -> [(String, String)] -> IO (Either String EvidenceReadsMode)
+hashEvidenceReadsWith limit canonical =
+  let fields = evidenceReadsFields canonical
+   in case framedSize limit 0 fields of
+        Nothing -> ioReturn (Right EvidenceReadsLegacy)
+        Just _ -> do
+          hashed <- hashTextFields fields
+          ioReturn (mapEither EvidenceReadsDigest hashed)
+
+hashEvidenceReads :: [(String, String)] -> IO (Either String EvidenceReadsMode)
+hashEvidenceReads = hashEvidenceReadsWith evidenceReadsFramingLimit
+
 sameEvidenceReads = eqList (eqPair eqString eqString)
 
 data StoredEvidence = StoredEvidence W.Value XTerm String ByteArray
 
 data EvidenceMemo
   = EvidenceMemo
+      EvidenceReadsMode
       [(String, String)]
       [Boundary.Candidate]
       [(XName, XName)]
@@ -2449,17 +2505,18 @@ sameEvidenceCandidate a b = case (Boundary.candidateTriple a, Boundary.candidate
 
 reverseEvidenceNames = map (\(a, b) -> (b, a))
 
-evidenceForBatch memo refs candidates aliases = case memo of
-  Just (EvidenceMemo oldRefs oldCandidates oldAliases (StoredEvidence goal proof digest bytes)) ->
-    if sameEvidenceReads oldRefs refs
+evidenceForBatch mode memo refs candidates aliases = case memo of
+  Just (EvidenceMemo oldMode oldRefs oldCandidates oldAliases (StoredEvidence goal proof digest bytes)) ->
+    if sameEvidenceReadsMode oldMode mode
+      && sameEvidenceReads oldRefs refs
       && eqList sameEvidenceCandidate oldCandidates candidates
       && eqList (\a b -> sameEvidenceName (snd a) (snd b)) oldAliases aliases
       then Just (StoredEvidence goal (renameEvidence (reverseEvidenceNames aliases) proof) digest bytes)
       else Nothing
   Nothing -> Nothing
 
-persistEvidenceMemo refs candidates aliases (StoredEvidence goal proof digest bytes) =
-  EvidenceMemo refs candidates aliases (StoredEvidence goal (renameEvidence aliases proof) digest bytes)
+persistEvidenceMemo mode refs candidates aliases (StoredEvidence goal proof digest bytes) =
+  EvidenceMemo mode refs candidates aliases (StoredEvidence goal (renameEvidence aliases proof) digest bytes)
 
 renameEvidence aliases proof =
   let names = M.fromList X.compareName aliases
@@ -2474,7 +2531,12 @@ evidenceValue goal references aliases answer =
           A.toMaybe A.toXTerm canonical
         ]
 
-decodeEvidence graph goal references aliases = do
+decodeEvidence = decodeEvidenceWith EvidenceReadsLegacy
+
+-- The digest mode must come from hashing the current complete dependencies'
+-- evidencePayloadReads for the same batch; EvidenceReadsLegacy disables
+-- digest-marker matching and accepts only legacy raw or canonical lists.
+decodeEvidenceWith mode graph goal references aliases = do
   root <- case W.graphRoots graph of [root] -> Right root; _ -> Left "evidence root count"
   value <- W.lookupGraphNode graph root
   case value of
@@ -2483,11 +2545,19 @@ decodeEvidence graph goal references aliases = do
       ensure (T.alphaEq savedGoal goal) "evidence goal changed"
       raw <- A.decodeGraphValue (A.ShapeList (A.ShapePair A.ShapeText A.ShapeText)) graph rs
       savedReferences <- A.expectList (A.expectPair A.expectText A.expectText) raw
-      ensure
-        ( sameEvidenceReads savedReferences references
-            || sameEvidenceReads savedReferences (evidencePayloadReads references)
-        )
-        "evidence environment changed"
+      let matchesReferences = case savedReferences of
+            [(k, d)] ->
+              if eqString k evidenceReadsDigestKey
+                then
+                  G.validHash d
+                    && case mode of
+                      EvidenceReadsDigest expected -> eqString d expected
+                      EvidenceReadsLegacy -> False
+                else sameEvidenceReads savedReferences references || sameEvidenceReads savedReferences (evidencePayloadReads references)
+            _ ->
+              not (any (\(k, _) -> eqString k evidenceReadsDigestKey) savedReferences)
+                && (sameEvidenceReads savedReferences references || sameEvidenceReads savedReferences (evidencePayloadReads references))
+      ensure matchesReferences "evidence environment changed"
       decoded <- A.decodeGraphValue (A.ShapeMaybe A.ShapeXTerm) graph p
       proof <- A.expectMaybe A.expectXTerm decoded
       let replacements = M.fromList X.compareName (map (\(a, b) -> (b, a)) aliases)
@@ -2523,94 +2593,101 @@ resolveRequestsUsing trial env slots dependencies requests session = case reques
 -- The checked plan supplies one ordered candidate environment for all its
 -- requests. Admit that environment and map its binders once, then record
 -- each source site with its complete current reads.
-resolveRequestsBatch memo trial env slots dependencies (Boundary.RequestBatch candidates requests) session =
+resolveRequestsBatch = resolveRequestsBatchWith evidenceReadsFramingLimit
+
+resolveRequestsBatchWith framingLimit memo trial env slots dependencies (Boundary.RequestBatch candidates requests) session =
   case requests of
     [] -> ioReturn (Right ([], [], session, memo))
     _ -> case evidenceNames slots candidates of
       Left e -> ioReturn (Left e)
-      Right aliases ->
+      Right aliases -> do
         let refs = evidencePayloadReads dependencies
-            enabled = not trial && length candidates <= 128
-            retained = if enabled then evidenceForBatch memo refs candidates aliases else Nothing
-            group = groupIdentity slots
-            resolver =
-              Evidence.indexedResolver
-                (Open.dataEnvironment env)
-                M.empty
-                (map Boundary.candidateTriple candidates)
-            walk proofMemo remaining active = case remaining of
-              [] ->
-                ioReturn
-                  ( Right
-                      ( [],
-                        [],
-                        active,
-                        case proofMemo of
-                          Nothing -> memo
-                          Just proof -> Just (persistEvidenceMemo refs candidates aliases proof)
+        hashedReads <- hashEvidenceReadsWith framingLimit refs
+        case hashedReads of
+          Left e -> ioReturn (Left e)
+          Right mode ->
+            let payloadRefs = evidencePayloadRefs mode refs
+                enabled = not trial && length candidates <= 128
+                retained = if enabled then evidenceForBatch mode memo refs candidates aliases else Nothing
+                group = groupIdentity slots
+                resolver =
+                  Evidence.indexedResolver
+                    (Open.dataEnvironment env)
+                    M.empty
+                    (map Boundary.candidateTriple candidates)
+                walk proofMemo remaining active = case remaining of
+                  [] ->
+                    ioReturn
+                      ( Right
+                          ( [],
+                            [],
+                            active,
+                            case proofMemo of
+                              Nothing -> memo
+                              Just proof -> Just (persistEvidenceMemo mode refs candidates aliases proof)
+                          )
                       )
-                  )
-              (ordinal, goal) : rest -> do
-                let normal = Separate.normalType goal
-                    goalValue = A.toXType normal
-                    wanted = G.key "Evidence" (Separate.pack [group, showInt ordinal, Pretty.prettyType normal])
-                    validated = G.validateExpected wanted dependencies active
-                    previous = fst validated
-                    current = snd validated
-                    publish digest bytes = G.recordDigest wanted dependencies (Just digest) digest (Just bytes) current
-                    proceed proof next (node, updated) = do
-                      tail <- walk next rest updated
-                      ioReturn
-                        ( mapEither
-                            ( \(answers, edges, final, remembered) ->
-                                ((ordinal, proof) : answers, G.edge node : edges, final, remembered)
+                  (ordinal, goal) : rest -> do
+                    let normal = Separate.normalType goal
+                        goalValue = A.toXType normal
+                        wanted = G.key "Evidence" (Separate.pack [group, showInt ordinal, Pretty.prettyType normal])
+                        validated = G.validateExpected wanted dependencies active
+                        previous = fst validated
+                        current = snd validated
+                        publish digest bytes = G.recordDigest wanted dependencies (Just digest) digest (Just bytes) current
+                        proceed proof next (node, updated) = do
+                          tail <- walk next rest updated
+                          ioReturn
+                            ( mapEither
+                                ( \(answers, edges, final, remembered) ->
+                                    ((ordinal, proof) : answers, G.edge node : edges, final, remembered)
+                                )
+                                tail
                             )
-                            tail
-                        )
-                    fresh = case resolver goal of
-                      Left (Evidence.NoEntailment _) -> Right Nothing
-                      Left (Evidence.InvalidEvidence message) -> if trial then Right Nothing else Left message
-                      Right proof -> Right (Just proof)
-                    record = case fresh of
-                      Left e -> ioReturn (Left e)
-                      Right proof -> do
-                        encoded <- G.encodeHashed (evidenceValue goal refs aliases proof)
-                        case encoded of
+                        fresh = case resolver goal of
+                          Left (Evidence.NoEntailment _) -> Right Nothing
+                          Left (Evidence.InvalidEvidence message) -> if trial then Right Nothing else Left message
+                          Right proof -> Right (Just proof)
+                        record = case fresh of
                           Left e -> ioReturn (Left e)
-                          Right (digest, bytes) -> do
-                            next <- case proof of
-                              Just checked ->
-                                if not enabled
-                                  then ioReturn proofMemo
-                                  else do
-                                    size <- lengthByteArray bytes
-                                    ioReturn
-                                      ( if size <= 65536
-                                          then case contractHashBudget 1 128 goalValue of
-                                            Just _ -> Just (StoredEvidence goalValue checked digest bytes)
-                                            Nothing -> proofMemo
-                                          else proofMemo
-                                      )
-                              Nothing -> ioReturn proofMemo
-                            proceed proof next (publish digest bytes)
-                cached <- case previous of
-                  Nothing -> ioReturn (Left "dirty evidence query")
-                  Just node -> case G.nodePayload node of
-                    Nothing -> ioReturn (Left "missing evidence payload")
-                    Just digest -> do
-                      read <- G.readPayloadValue current digest
-                      ioReturn (bindEither read (\graph -> decodeEvidence graph goal dependencies aliases))
-                case cached of
-                  Right proof -> case previous of
-                    Just node -> proceed proof proofMemo (node, current)
-                    Nothing -> ioReturn (Left "evidence validation invariant")
-                  Left _ -> case proofMemo of
-                    Just (StoredEvidence saved proof digest bytes) ->
-                      if sameContractValue saved goalValue
-                        then proceed (Just proof) proofMemo (publish digest bytes)
-                        else record
-                    Nothing -> record
-         in walk retained requests session
+                          Right proof -> do
+                            encoded <- G.encodeHashed (evidenceValue goal payloadRefs aliases proof)
+                            case encoded of
+                              Left e -> ioReturn (Left e)
+                              Right (digest, bytes) -> do
+                                next <- case proof of
+                                  Just checked ->
+                                    if not enabled
+                                      then ioReturn proofMemo
+                                      else do
+                                        size <- lengthByteArray bytes
+                                        ioReturn
+                                          ( if size <= 65536
+                                              then case contractHashBudget 1 128 goalValue of
+                                                Just _ -> Just (StoredEvidence goalValue checked digest bytes)
+                                                Nothing -> proofMemo
+                                              else proofMemo
+                                          )
+                                  Nothing -> ioReturn proofMemo
+                                proceed proof next (publish digest bytes)
+                    cached <- case previous of
+                      Nothing -> ioReturn (Left "dirty evidence query")
+                      Just node -> case G.nodePayload node of
+                        Nothing -> ioReturn (Left "missing evidence payload")
+                        Just digest -> do
+                          read <- G.readPayloadValue current digest
+                          ioReturn (bindEither read (\graph -> decodeEvidenceWith mode graph goal dependencies aliases))
+                    case cached of
+                      Right proof -> case previous of
+                        Just node -> proceed proof proofMemo (node, current)
+                        Nothing -> ioReturn (Left "evidence validation invariant")
+                      Left _ -> case proofMemo of
+                        Just (StoredEvidence saved proof digest bytes) ->
+                          if sameContractValue saved goalValue
+                            then proceed (Just proof) proofMemo (publish digest bytes)
+                            else record
+                        Nothing -> record
+             in walk retained requests session
 
 -- The standalone source-root boundary publishes only after every SCC has
 -- completed. CrateSession uses compile/result and owns the later IO boundary.
