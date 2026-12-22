@@ -52,12 +52,16 @@ sites =
           ("mlf_prim2", PrimitivePair),
           ("mlf.construct.1", Construct 1),
           ("mlf.construct.2", Construct 2),
+          ("mlf.construct.3", Construct 3),
+          ("mlf.construct.4", Construct 4),
+          ("mlf.construct.5", Construct 5),
+          ("mlf.construct.6", Construct 6),
+          ("mlf.construct.7", Construct 7),
           ("mlf.construct.wide", Construct 0),
           ("mlf_constructor_new", Construct 0),
           ("mlf.thunk.inline", Standard 3),
           ("mlf.application.inline", Standard 4),
           ("mlf.closure.inline", Standard 5),
-          ("mlf.closure.multi.inline", Standard 41),
           ("mlf.allocate.thunk", Allocate True),
           ("mlf.allocate.closure", Allocate False)
         ]
@@ -68,6 +72,7 @@ sites =
           "mlf.force.deferred",
           "mlf.apply.1",
           "mlf.apply.2",
+          "mlf.closure.multi.inline",
           "mlf_constructor",
           "mlf_constructor1",
           "mlf_constructor2",
@@ -98,7 +103,7 @@ readyResult :: Site -> Bool
 readyResult site = case site of
   Field -> False
   PrimitivePair -> False
-  Standard tag -> tag == 5 || tag == 41
+  Standard tag -> tag == 5
   Compact thunk _ -> L.not thunk
   Allocate thunk -> L.not thunk
   _ -> True
@@ -145,20 +150,42 @@ compact thunk size code fields =
   let tag = if thunk then 3 else 5
    in Just (Object (L.not thunk) (header (tag + 65536 * size) : code : fields))
 
+staticSymbol :: LowValue -> Bool
+staticSymbol value = case value of
+  LSymbol _ -> True
+  _ -> False
+
 object :: Site -> [(LowType, LowValue)] -> Maybe Object
 object site args = case site of
   Construct width -> constructor width args
   Standard tag ->
-    let values = if tag == 41 then args else L.snoc args (header 0)
-     in if L.length values == 3 then Just (Object (readyResult site) (header tag : values)) else Nothing
+    if tag == 3 || tag == 5
+      then case args of
+        [code@(_, codeVal), env] ->
+          if staticSymbol codeVal
+            then Just (Object (readyResult site) [header tag, code, env, header 0])
+            else Nothing
+        _ -> Nothing
+      else
+        if tag == 4
+          then case args of
+            [fn, arg] -> Just (Object (readyResult site) [header tag, fn, arg, header 0])
+            _ -> Nothing
+          else Nothing
   Compact thunk width -> case args of
-    code : fields -> if L.length fields == width then compact thunk width code fields else Nothing
+    code@(_, codeVal) : fields ->
+      if staticSymbol codeVal && L.length fields == width
+        then compact thunk width code fields
+        else Nothing
     _ -> Nothing
   Allocate thunk -> case args of
-    [code, (LI64, LImm n)] ->
-      if n > 0 && n <= 7
-        then compact thunk n code (L.replicate n (header 0))
-        else if n == 0 then compact thunk 0 code [header 0, header 0] else Nothing
+    [code@(_, codeVal), (LI64, LImm n)] ->
+      if staticSymbol codeVal
+        then
+          if n > 0 && n <= 7
+            then compact thunk n code (L.replicate n (header 0))
+            else if n == 0 then compact thunk 0 code [header 0, header 0] else Nothing
+        else Nothing
     _ -> Nothing
   _ -> Nothing
 
@@ -192,7 +219,7 @@ nextBlockValue high (LowBlock _ params ops _) =
   L.foldlStrict (\n inst -> nextValue n (V.definitions inst)) (nextValue high params) ops
 
 specialize :: LowFunction -> LowFunction
-specialize = specializeWithBudget (Budget 1024 256 24)
+specialize = specializeWithBudget (Budget 1024 256 64)
 
 specializeWith :: Int -> LowFunction -> LowFunction
 specializeWith budget = specializeWithBudget (Budget budget budget budget)

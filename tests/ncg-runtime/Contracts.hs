@@ -73,8 +73,22 @@ checkHelpers = do
           [LowFunction _ _ _ _ blks] -> null [() | LowBlock _ _ ops _ <- blks, LCall {} <- ops]
           _ -> False
   check
-    "construct.{1,2} and compareText helpers have zero LCall instructions"
-    (all noCalls ["mlf.construct.1", "mlf.construct.2", "mlf.eq.string", "mlf.compare.string"])
+    "construct.{1,2}, standard inline helpers, and compareText helpers have zero LCall instructions"
+    ( all
+        noCalls
+        [ "mlf.construct.1",
+          "mlf.construct.2",
+          "mlf.thunk.inline",
+          "mlf.closure.inline",
+          "mlf.application.inline",
+          "mlf.closure.multi.inline",
+          "mlf.eq.string",
+          "mlf.compare.string"
+        ]
+    )
+  check
+    "construct.{3..7} helpers registered"
+    (all (`elem` H.helperNames) ["mlf.construct.3", "mlf.construct.4", "mlf.construct.5", "mlf.construct.6", "mlf.construct.7"])
   check
     "string comparison helpers do not reference memcmp"
     (all (\name -> "memcmp" `notElem` concatMap H.referencedSymbols (filter ((== name) . H.helperName) H.helperDefinitions)) ["mlf.eq.string", "mlf.compare.string"])

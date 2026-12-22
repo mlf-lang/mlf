@@ -307,6 +307,11 @@ dynamicConstructor :: Int -> [LowValue] -> Build Supply LowValue
 dynamicConstructor tag values = case values of
   [a] -> helper "mlf.construct.1" [LImm tag, a]
   [a, b] -> helper "mlf.construct.2" [LImm tag, a, b]
+  [a, b, c] -> helper "mlf.construct.3" [LImm tag, a, b, c]
+  [a, b, c, d] -> helper "mlf.construct.4" [LImm tag, a, b, c, d]
+  [a, b, c, d, e] -> helper "mlf.construct.5" [LImm tag, a, b, c, d, e]
+  [a, b, c, d, e, f] -> helper "mlf.construct.6" [LImm tag, a, b, c, d, e, f]
+  [a, b, c, d, e, f, g] -> helper "mlf.construct.7" [LImm tag, a, b, c, d, e, f, g]
   _ -> do
     let n = L.length values
         offset = if n <= 255 then 0 else 8

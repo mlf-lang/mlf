@@ -50,6 +50,7 @@ import qualified Bootstrap.Std as Std
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.X.Checked as Checked
 import Control.Monad (forM_, unless)
+import Data.List (isInfixOf)
 import qualified MLF.Host.Base as H
 
 checked :: T.Either H.String a -> IO a
@@ -386,12 +387,16 @@ checkStrictConstructors = do
             forced =
               [ (arg, result) | LCall [(result, LGc)] (LSymbol target) [(LGc, LReg arg)] <- code, H.unpack target == "mlf.force"
               ]
-            fields = [(offset, reg) | LStore LGc (LReg reg) _ offset <- code]
+            constructed =
+              [ [r0, r1, r2]
+                | LCall _ (LSymbol target) [(LI64, LImm 17), (LGc, LReg r0), (LGc, LReg r1), (LGc, LReg r2)] <- code,
+                  H.unpack target == "mlf.construct.3"
+              ]
         case (lookup 8 imported, lookup 16 imported, lookup 24 imported, forced) of
           (Just a, Just b, Just c, [(a', left), (c', right)]) ->
             assert
               "strict fields keep ordered WHNF values and the lazy field keeps its original pointer"
-              (a == a' && c == c' && fields == [(0, left), (8, b), (16, right)])
+              (a == a' && c == c' && constructed == [[left, b, right]])
           _ -> fail "expected exactly two field demands"
   forM_ [raw, apply wrapper, IR.mkApp (IR.CPrim T.PSeq) [x, raw]] $ \term ->
     lower term >>= stored . bodyCode
@@ -399,7 +404,7 @@ checkStrictConstructors = do
   assert
     "suspended constructor fields cannot force in their enclosing body"
     ("mlf.force" `notElem` calls (bodyCode lazy))
-  case [code | (_, code) <- lazy, "mlf_constructor_new" `elem` calls code] of
+  case [code | (_, code) <- lazy, "mlf.construct.3" `elem` calls code] of
     [callback] -> stored callback
     _ -> fail "expected a single constructor callback"
   let field = T.XName 61 "field"
@@ -3007,8 +3012,9 @@ checkWaveB2aInvariants = do
       (case IM.lookup fanJoin fanIdoms of T.Just (Verify.DomLink r p) -> p == 0 && r > 0; T.Nothing -> False)
         && countSym "mlf.force.deferred" fanOpt == 1
 
-  -- 7. P1-1 / R1 P2-2: Per-category Budget locks exact LTryBump batches (6+6+3),
-  --    LOverflow count (10), and exact boundary transitions at forceFuel=1024 and scalarFuel=256.
+  -- 7. P1-1 / R1 P2-2 / PR-B3a P1-5: Per-category Budget locks exact LTryBump batches
+  --    (6+6+6+2 for 20 objects under allocFuel=64), LOverflow count (10), and exact boundary
+  --    transitions at forceFuel=1024, scalarFuel=256, and allocFuel=64 (16/17 unbatched, 42/43 batched).
   do
     let tryBumps (LowFunction _ _ _ _ blks) = [(bytes, mask) | LowBlock _ _ _ (LTryBump bytes mask _ _) <- blks]
         addOverflows (LowFunction _ _ _ _ blks) =
@@ -3026,12 +3032,61 @@ checkWaveB2aInvariants = do
         budgetOpt = Specialize.specialize budgetFn
     mapM_ verifyFn [budgetFn, budgetOpt]
     assert
-      "B2a separate budgets lock exact 6+6+3 LTryBump batches, 30 inline forces, and 10 LOverflow LAdd"
-      ( tryBumps budgetOpt == [(96, 63), (96, 63), (48, 7)]
+      "B3a separate budgets lock exact 6+6+6+2 LTryBump batches, 30 inline forces, and 10 LOverflow LAdd"
+      ( tryBumps budgetOpt == [(96, 63), (96, 63), (96, 63), (32, 3)]
           && addOverflows budgetOpt == 10
           && countSym "mlf.force.deferred" budgetOpt == 30
           && countSym "mlf.force" budgetOpt == 0
           && countSym "mlf.integer.8" budgetOpt == 0
+      )
+    -- Boundary check: allocFuel=64 unbatched (16 vs 17 separated sites, 4 fuel each)
+    -- and batched (42 vs 43 consecutive mlf.construct.1 calls: 7*6 = 42, cost 7*9 = 63, rem 1 < 4).
+    let mkUnbatched k =
+          LowFunction
+            "b3a.unbatched"
+            False
+            [(0, LGc), (1, LPtr)]
+            [LGc]
+            [ LowBlock
+                0
+                []
+                ( concat
+                    [ [ NativeHelpers.helperCall (10 + i) "mlf.construct.1" [LImm 7, LReg (if i == 0 then 0 else 10 + i - 1)],
+                        LStore LGc (LReg (10 + i)) (LReg 1) 0
+                      ]
+                      | i <- [0 .. k - 1]
+                    ]
+                )
+                (LRet [LReg (10 + k - 1)])
+            ]
+        u16 = Specialize.specialize (mkUnbatched 16)
+        u17 = Specialize.specialize (mkUnbatched 17)
+        mkBatched k =
+          LowFunction
+            "b3a.batched"
+            False
+            [(0, LGc)]
+            [LGc]
+            [ LowBlock
+                0
+                []
+                [NativeHelpers.helperCall (10 + i) "mlf.construct.1" [LImm 7, LReg (if i == 0 then 0 else 10 + i - 1)] | i <- [0 .. k - 1]]
+                (LRet [LReg (10 + k - 1)])
+            ]
+        b42 = Specialize.specialize (mkBatched 42)
+        b43 = Specialize.specialize (mkBatched 43)
+    mapM_ verifyFn [u16, u17, b42, b43]
+    assert
+      "B3a allocFuel=64 boundary: 16/17 unbatched and 42/43 batched"
+      ( length (tryBumps u16) == 16
+          && length (tryBumps u17) == 16
+          && countSym "mlf.construct.1" u16 == 16
+          && countSym "mlf.construct.1" u17 == 17
+          && length (tryBumps b42) == 7
+          && tryBumps b42 == replicate 7 (96, 63)
+          && tryBumps b43 == replicate 7 (96, 63)
+          && countSym "mlf.construct.1" b42 == 42
+          && countSym "mlf.construct.1" b43 == 43
       )
     -- Boundary check: 1024 vs 1025 distinct dynamic forces (forceFuel = 1024).
     let mkForces k =
@@ -3912,4 +3967,294 @@ checkWaveB2bShrinkWrap = do
         && not (IM.null ctXHT)
         && IM.null ctXNT
         && X64Frame.frameSize ctXNF > 0
+
+  -- 11. Wave B PR-B3a (Lever D1): mlf.construct.{3..7} emission/batching without double-zeroing,
+  --     Standard 41 (mlf.closure.multi.inline) non-inlining & dynamic-code preservation (P1-2),
+  --     4-ABI verification & framing of all bump helpers (P1-3/P1-4), and bumpFallbackCallees (P1-5).
+  do
+    let mkName = T.XName
+        countSymIn sym (LowFunction _ _ _ _ blks) =
+          length
+            [ ()
+              | LowBlock _ _ ops term <- blks,
+                s <-
+                  [n | LCall _ (LSymbol n) _ <- ops]
+                    ++ [n | LTail (LSymbol n) _ <- [term]],
+                H.unpack s == sym
+            ]
+        countBumps (LowFunction _ _ _ _ blks) =
+          length [() | LowBlock _ _ _ (LTryBump {}) <- blks]
+        lookupHelperSig name = case NativeHelpers.helperSignature name of
+          T.Just s -> T.Just s
+          T.Nothing -> runtimeSignature name
+        verifyB3a fn = checked (verifyLow lookupHelperSig fn)
+
+    -- 11a. Lower.streamNative emits mlf.construct.{3..7} for arity 3..7 (0 mlf_constructor_new,
+    --      0 double-zero LStore 0 on payload fields) and keeps mlf_constructor_new for arity 8;
+    --      consecutive 3..7-field constructors batch into a single LTryBump!
+    let ctorTags =
+          M.fromList
+            H.v_compareString
+            [ ("C3", (3, 3)),
+              ("C4", (4, 4)),
+              ("C7", (7, 7)),
+              ("C8", (8, 8))
+            ]
+        px = mkName 910001 "px"
+        mkC name n = IR.mkApp (IR.CCon name) (replicate n (IR.CVar px))
+        c347Expr =
+          IR.CLet
+            (mkName 910002 "a")
+            IR.RepPtr
+            (mkC "C3" 3)
+            ( IR.CLet
+                (mkName 910003 "b")
+                IR.RepPtr
+                (mkC "C4" 4)
+                (IR.mkApp (IR.CCon "C7") [IR.CVar (mkName 910002 "a"), IR.CVar (mkName 910003 "b"), IR.CVar px, IR.CVar px, IR.CVar px, IR.CVar px, IR.CVar px])
+            )
+        c8Expr = mkC "C8" 8
+        c347Fn = mkName 910010 "build347"
+        c8Fn = mkName 910011 "build8"
+        rootB3a =
+          IR.CLetRec
+            [ (c347Fn, IR.RepPtr, IR.CLam px IR.RepPtr c347Expr),
+              (c8Fn, IR.RepPtr, IR.CLam px IR.RepPtr c8Expr)
+            ]
+            (IR.mkApp (IR.CCon "C3") [IR.CApp (IR.CVar c347Fn) (IR.CInt 1), IR.CApp (IR.CVar c8Fn) (IR.CInt 2), IR.CInt 3])
+        unitB3a = N.PreparedNativeUnit (N.prepareBody rootB3a ctorTags [] WW.emptyCodegenFacts N.emptyBindings) (N.FusedEntry False)
+    Lower.NativeStream declsB3a firstB3a <- checked (Lower.streamNative unitB3a)
+    let drainB3a acc step = case step of
+          T.Left err -> fail (H.unpack err)
+          T.Right (Lower.Complete _ _ _) -> pure (reverse acc)
+          T.Right (Lower.Emit fn rest) -> do
+            checked (NCG.validate declsB3a fn)
+            drainB3a (fn : acc) rest
+    b3aFns <- drainB3a [] firstB3a
+    let findBySub sub = [fn | fn@(LowFunction n _ _ _ _) <- b3aFns, sub `isInfixOf` H.unpack n]
+    case (findBySub "910010", findBySub "910011") of
+      (f347 : _, f8 : _) -> do
+        let opt347 = Specialize.specialize f347
+        assert "PR-B3a 3..7-field constructors emit mlf.construct.{3,4,7} with 0 mlf_constructor_new and batch into 1 LTryBump" $
+          countSymIn "mlf.construct.3" f347 >= 1
+            && countSymIn "mlf.construct.4" f347 >= 1
+            && countSymIn "mlf.construct.7" f347 >= 1
+            && countSymIn "mlf_constructor_new" f347 == 0
+            && countBumps opt347 == 1
+        assert "PR-B3a 8-field constructor retains mlf_constructor_new" $
+          countSymIn "mlf_constructor_new" f8 >= 1
+      _ -> fail "PR-B3a expected lowered functions for build347 and build8"
+
+    -- 11b. P1-2: mlf.closure.multi.inline MUST NOT inline LTryBump (standalone or mid-batch) even
+    --      with static symbols, MUST split surrounding batch into exact [(16,1),(16,1)] LTryBumps,
+    --      and MUST still mark result Ready (eliminating trailing mlf.force); dynamic code on
+    --      thunk/closure/capture/allocate MUST stay as helper calls; static code thunk &
+    --      application DO inline LTryBump.
+    let bumpSpecs (LowFunction _ _ _ _ blks) =
+          [(bytes, count) | LowBlock _ _ _ (LTryBump bytes count _ _) <- blks]
+        multiMidBatch =
+          LowFunction
+            "b3a.multiMid"
+            False
+            [(0, LGc)]
+            [LGc]
+            [ LowBlock
+                0
+                []
+                [ NativeHelpers.helperCall 1 "mlf.construct.1" [LImm 10, LReg 0],
+                  NativeHelpers.helperCall 2 "mlf.closure.multi.inline" [LSymbol "some_code", LImm 0, LSymbol "bad_desc"],
+                  NativeHelpers.helperCall 3 "mlf.force" [LReg 2],
+                  NativeHelpers.helperCall 4 "mlf.construct.1" [LImm 11, LReg 3]
+                ]
+                (LRet [LReg 4])
+            ]
+        multiMidOpt = Specialize.specialize multiMidBatch
+        multiOnlyFn =
+          LowFunction
+            "b3a.multiOnly"
+            False
+            [(0, LPtr)]
+            [LGc]
+            [ LowBlock
+                0
+                []
+                [NativeHelpers.helperCall 1 "mlf.closure.multi.inline" [LSymbol "some_code", LReg 0, LSymbol "bad_desc"]]
+                (LRet [LReg 1])
+            ]
+        multiOnlyOpt = Specialize.specialize multiOnlyFn
+        dynCodeFn =
+          LowFunction
+            "b3a.dynCode"
+            False
+            [(0, LPtr), (1, LGc)]
+            [LGc]
+            [ LowBlock
+                0
+                []
+                [ NativeHelpers.helperCall 2 "mlf.thunk.inline" [LImm 0, LImm 0],
+                  NativeHelpers.helperCall 3 "mlf.closure.inline" [LReg 0, LImm 0],
+                  NativeHelpers.helperCall 4 "mlf.closure.capture.1" [LReg 0, LReg 1],
+                  NativeHelpers.helperCall 5 "mlf.allocate.thunk" [LReg 0, LImm 2],
+                  NativeHelpers.helperCall 6 "mlf.allocate.closure" [LReg 0, LImm 2]
+                ]
+                (LRet [LReg 4])
+            ]
+        dynCodeOpt = Specialize.specialize dynCodeFn
+        staticStdFn =
+          LowFunction
+            "b3a.staticStd"
+            False
+            [(0, LGc), (1, LGc)]
+            [LGc]
+            [ LowBlock
+                0
+                []
+                [ NativeHelpers.helperCall 2 "mlf.thunk.inline" [LSymbol "fn_ok", LImm 0],
+                  NativeHelpers.helperCall 3 "mlf.application.inline" [LReg 0, LReg 1]
+                ]
+                (LRet [LReg 3])
+            ]
+        staticStdOpt = Specialize.specialize staticStdFn
+    mapM_ verifyB3a [multiMidBatch, multiMidOpt, multiOnlyFn, multiOnlyOpt, dynCodeFn, dynCodeOpt, staticStdFn, staticStdOpt]
+    assert "PR-B3a P1-2 mlf.closure.multi.inline splits mid-batch into exact [(16,1),(16,1)] and stays Ready" $
+      countSymIn "mlf.closure.multi.inline" multiMidOpt == 1
+        && bumpSpecs multiMidOpt == [(16, 1), (16, 1)]
+        && countSymIn "mlf.force" multiMidOpt == 0
+        && countSymIn "mlf.force.deferred" multiMidOpt == 0
+    assert "PR-B3a P1-2 standalone mlf.closure.multi.inline emits 0 LTryBump and retains 1 helper call" $
+      bumpSpecs multiOnlyOpt == []
+        && countSymIn "mlf.closure.multi.inline" multiOnlyOpt == 1
+    assert "PR-B3a P1-2 dynamic/null code on thunk/closure/capture/allocate keeps hardened helper calls (0 LTryBump)" $
+      countBumps dynCodeOpt == 0
+        && countSymIn "mlf.thunk.inline" dynCodeOpt == 1
+        && countSymIn "mlf.closure.inline" dynCodeOpt == 1
+        && countSymIn "mlf.closure.capture.1" dynCodeOpt == 1
+        && countSymIn "mlf.allocate.thunk" dynCodeOpt == 1
+        && countSymIn "mlf.allocate.closure" dynCodeOpt == 1
+    assert "PR-B3a P1-2 static-code thunk and application still batch into 1 LTryBump (64B, mask 0b101 = 5)" $
+      bumpSpecs staticStdOpt == [(64, 5)]
+
+    -- 11c. P1-3 + P1-4 + P2-1 + P2-3: All 25 bump helpers have hardened LULe cursor<=limit guard
+    --      bound directly to mlf_nursery_fast cursor/limit and the fast publish edge; closure.multi
+    --      short-circuits desc->enter behind valid arity; verify raw + specialized across all 4 ABIs;
+    --      and assert actual per-ABI framing on DarwinArm64, LinuxAAPCS64, SysV64, and Win64.
+    let bumpHelperNames =
+          ["mlf.construct." ++ show i | i <- [1 :: H.Int .. 7]]
+            ++ ["mlf.thunk.inline", "mlf.closure.inline", "mlf.application.inline", "mlf.closure.multi.inline"]
+            ++ ["mlf.allocate.thunk.fill." ++ show i | i <- [1 :: H.Int .. 7]]
+            ++ ["mlf.closure.capture." ++ show i | i <- [1 :: H.Int .. 7]]
+        bumpHelpers = [fn | fn <- NativeHelpers.helperDefinitions, H.unpack (NativeHelpers.helperName fn) `elem` bumpHelperNames]
+        andFeeds ops src dst
+          | src == dst = True
+          | otherwise =
+              any
+                ( \op -> case op of
+                    LBin out LI1 LAnd (LReg a) (LReg b)
+                      | a == src || b == src -> andFeeds ops out dst
+                    _ -> False
+                )
+                ops
+        hasGuardedCursorLeLimit (LowFunction _ _ _ _ blks) =
+          let blkMap = M.fromList Std.compareInt [(bid, ops) | LowBlock bid _ ops _ <- blks]
+              blockPublishes fastReg targetBid =
+                case M.lookup Std.compareInt targetBid blkMap of
+                  T.Just targetOps ->
+                    any (\op -> case op of LStore LPtr _ (LReg r) 0 -> r == fastReg; _ -> False) targetOps
+                  T.Nothing -> False
+              checkBlock (LowBlock _ _ ops (LBranch (LReg condReg) (LowEdge trueTarget _) _)) =
+                let fastRegs = [r | LCopy r LPtr (LSymbol "mlf_nursery_fast") <- ops]
+                 in any
+                      ( \fastReg ->
+                          let curPtrs = [r | LLoad r LPtr (LReg b) 0 <- ops, b == fastReg]
+                              limRegs = [r | LLoad r LI64 (LReg b) 8 <- ops, b == fastReg]
+                              curI64s = [r | LUnary r LI64 (LBitcast LPtr) (LReg p) <- ops, p `elem` curPtrs]
+                              leRegs = [r | LCmp r LI64 LULe (LReg c) (LReg l) <- ops, c `elem` curI64s, l `elem` limRegs]
+                           in blockPublishes fastReg trueTarget && any (\leR -> andFeeds ops leR condReg) leRegs
+                      )
+                      fastRegs
+              checkBlock _ = False
+           in any checkBlock blks
+    assert "PR-B3a found all 25 hardened bump helpers" (length bumpHelpers == 25)
+    forM_ bumpHelpers $ \rawFn -> do
+      assert ("PR-B3a hardened cursor<=limit guard bound to publish edge on " ++ H.unpack (NativeHelpers.helperName rawFn)) (hasGuardedCursorLeLimit rawFn)
+      forM_ [rawFn, Specialize.specialize rawFn] $ \fn -> do
+        verifyB3a fn
+        _ <- checked (Arm64Lower.lowerFunctionFor Arm64Frame.DarwinArm64ABI fn)
+        _ <- checked (Arm64Lower.lowerFunctionFor Arm64Frame.LinuxAAPCS64 fn)
+        _ <- checked (X64Lower.lowerPositioned X64Phys.ABISysV64 (\_ -> T.Nothing) fn)
+        _ <- checked (X64Lower.lowerPositioned X64Phys.ABIWin64 (\_ -> T.Nothing) fn)
+        pure ()
+    -- P2-1: mlf.closure.multi.inline must gate desc+8 (enter) load strictly behind valid arity branch.
+    case [fn | fn <- bumpHelpers, H.unpack (NativeHelpers.helperName fn) == "mlf.closure.multi.inline"] of
+      [LowFunction _ _ _ _ mBlks] -> do
+        let enterLoadBlocks = [bid | LowBlock bid _ ops _ <- mBlks, LLoad _ LPtr (LReg 2) 8 <- ops]
+            arityBranchTargets =
+              [ tBid
+                | LowBlock _ _ ops (LBranch (LReg c) (LowEdge tBid _) _) <- mBlks,
+                  LLoad _ LI64 (LReg 2) 0 <- ops,
+                  LCmp r LI64 LULe _ (LImm 2) <- ops,
+                  r == c
+              ]
+        assert "PR-B3a P2-1 closure.multi.inline loads desc+8 only in block dominated by valid arity branch" $
+          length enterLoadBlocks == 1 && enterLoadBlocks == arityBranchTargets
+      _ -> fail "missing helper mlf.closure.multi.inline"
+    -- P1-4 + P2-3: Check actual framing separately for all 4 ABIs on mlf.construct.{3..7}:
+    -- DarwinArm64 & LinuxAAPCS64 defer all 3..7 via Rule A; SysV64 takes normal entry frame on 7
+    -- (and valid frame on 3..6); Win64 always uses normal entry frame (deferred frames disabled).
+    forM_ [3 :: H.Int .. 7] $ \w -> do
+      let cname = "mlf.construct." ++ show w
+      case [fn | fn <- bumpHelpers, H.unpack (NativeHelpers.helperName fn) == cname] of
+        [cfn] -> do
+          am <- checked (Arm64Select.selectFunction cfn)
+          aAss@(Arm64Lower.Assigned _ (Arm64Lower.Plan _ aNorm _ aTrans)) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI am)
+          _ <- checked (Arm64Lower.emitAssignedFor Arm64Frame.DarwinArm64ABI am aAss)
+          assert ("PR-B3a P1-4 DarwinArm64 Rule A defers " ++ cname) (Arm64Frame.frameSize aNorm == 0 && not (IM.null aTrans))
+          lAss@(Arm64Lower.Assigned _ (Arm64Lower.Plan _ lNorm _ lTrans)) <- checked (Arm64Lower.assignMachineFor Arm64Frame.LinuxAAPCS64 am)
+          _ <- checked (Arm64Lower.emitAssignedFor Arm64Frame.LinuxAAPCS64 am lAss)
+          assert ("PR-B3a P2-3 LinuxAAPCS64 Rule A defers " ++ cname) (Arm64Frame.frameSize lNorm == 0 && not (IM.null lTrans))
+          xm <- checked (X64Select.selectFunction cfn)
+          xAss@(X64Lower.Assigned _ (X64Lower.Plan _ xNorm _ xTrans)) <- checked (X64Lower.assignMachineWith X64Phys.ABISysV64 X64Verify.OptInPublicPair xm)
+          _ <- checked (X64Lower.emitAssigned xm xAss)
+          if w == 7
+            then assert "PR-B3a P1-4 SysV64 mlf.construct.7 uses normal entry frame (8 params > 7 volatile GPs)" (X64Frame.frameSize xNorm > 0 && IM.null xTrans)
+            else assert ("PR-B3a P1-4 SysV64 valid frame on " ++ cname) ((X64Frame.frameSize xNorm > 0 && IM.null xTrans) || (X64Frame.frameSize xNorm == 0 && not (IM.null xTrans)))
+          wAss@(X64Lower.Assigned _ (X64Lower.Plan _ wNorm _ wTrans)) <- checked (X64Lower.assignMachineWith X64Phys.ABIWin64 X64Verify.OptInPublicPair xm)
+          _ <- checked (X64Lower.emitAssigned xm wAss)
+          assert ("PR-B3a P2-3 Win64 uses normal entry frame on " ++ cname) (X64Frame.frameSize wNorm > 0 && IM.null wTrans)
+        _ -> fail ("missing helper " ++ cname)
+
+    -- 11d. P1-5: bumpFallbackCallees includes mlf.construct.{3..7} for pureBumpNo Rule B shrink-wrapping.
+    let cyclicBumpC4 =
+          LowFunction
+            "b3a.cyclicC4"
+            False
+            [(0, LI64), (1, LGc)]
+            [LGc]
+            [ LowBlock 0 [] [] (LJump (LowEdge 1 [LReg 0, LReg 1])),
+              LowBlock 1 [(2, LI64), (3, LGc)] [LCmp 4 LI64 LSLe (LReg 2) (LImm 0)] (LBranch (LReg 4) (LowEdge 6 []) (LowEdge 2 [])),
+              LowBlock 2 [] [] (LTryBump 48 1 3 4),
+              LowBlock
+                3
+                [(5, LPtr)]
+                [ LStore LI64 (LImm 1036) (LReg 5) 0,
+                  LStore LGc (LReg 3) (LReg 5) 8,
+                  LStore LGc (LReg 3) (LReg 5) 16,
+                  LStore LGc (LReg 3) (LReg 5) 24,
+                  LStore LGc (LReg 3) (LReg 5) 32,
+                  LStore LI64 (LImm 0) (LReg 5) 40,
+                  LBin 11 LPtr LAdd (LReg 5) (LImm 8),
+                  LUnary 6 LGc (LBitcast LPtr) (LReg 11)
+                ]
+                (LJump (LowEdge 5 [LReg 6])),
+              LowBlock 4 [] [NativeHelpers.helperCall 7 "mlf.construct.4" [LImm 0, LReg 3, LReg 3, LReg 3, LReg 3]] (LJump (LowEdge 5 [LReg 7])),
+              LowBlock 5 [(8, LGc)] [LBin 9 LI64 LSub (LReg 2) (LImm 1)] (LJump (LowEdge 1 [LReg 9, LReg 8])),
+              LowBlock 6 [] [] (LRet [LReg 3])
+            ]
+    verifyB3a cyclicBumpC4
+    am4 <- checked (Arm64Select.selectFunction cyclicBumpC4)
+    Arm64Lower.Assigned _ (Arm64Lower.Plan _ _ _ aT4) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI am4)
+    xm4 <- checked (X64Select.selectFunction cyclicBumpC4)
+    X64Lower.Assigned _ (X64Lower.Plan _ _ _ xT4) <- checked (X64Lower.assignMachineWith X64Phys.ABISysV64 X64Verify.OptInPublicPair xm4)
+    assert "PR-B3a P1-5 mlf.construct.4 inside pureBumpNo qualifies for cyclic Rule B shrink-wrapping on Arm64 & SysV64" $
+      not (IM.null aT4) && not (IM.null xT4)
     pure ()

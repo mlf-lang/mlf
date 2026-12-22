@@ -169,6 +169,40 @@ batchClient =
         ]
         (LReg 7)
 
+-- Consecutive 3..7-field constructors with inter-object dependencies batch into
+-- a single LTryBump without double-zeroing (5 objects = 256 bytes <= 480 bytes).
+constructBatchClient :: LowFunction
+constructBatchClient =
+  client
+    "fixture_construct_batch"
+    [ H.helperCall 2 "mlf.construct.3" [LImm 63, LReg 0, LReg 1, LReg 0],
+      H.helperCall 3 "mlf.construct.4" [LImm 64, LReg 2, LReg 0, LReg 1, LReg 2],
+      H.helperCall 4 "mlf.construct.5" [LImm 65, LReg 3, LReg 2, LReg 1, LReg 0, LReg 3],
+      H.helperCall 5 "mlf.construct.6" [LImm 66, LReg 4, LReg 3, LReg 2, LReg 1, LReg 0, LReg 4],
+      H.helperCall 6 "mlf.construct.7" [LImm 67, LReg 5, LReg 4, LReg 3, LReg 2, LReg 1, LReg 0, LReg 5]
+    ]
+    (LReg 6)
+
+-- P1-2: Specialize must keep mlf.closure.multi.inline calls intact even with
+-- static symbols so bad MlfMultiDesc payloads still fail with C diagnostics.
+badDescArity1Client :: LowFunction
+badDescArity1Client =
+  client
+    "fixture_bad_desc_arity1"
+    [ H.helperCall 2 "mlf.construct.1" [LImm 70, LReg 0],
+      H.helperCall 3 "mlf.closure.multi.inline" [LSymbol "fixture_identity", LImm 0, LSymbol "bad_arity1"],
+      H.helperCall 4 "mlf.construct.1" [LImm 71, LReg 3]
+    ]
+    (LReg 4)
+
+badDescNullEnterClient :: LowFunction
+badDescNullEnterClient =
+  client
+    "fixture_bad_desc_null_enter"
+    [ H.helperCall 2 "mlf.closure.multi.inline" [LSymbol "fixture_identity", LImm 0, LSymbol "bad_null_enter"]
+    ]
+    (LReg 2)
+
 stClient :: LowFunction
 stClient =
   client
@@ -284,7 +318,7 @@ integerClients =
 fixtureParts :: ([LowFunction], [Static])
 fixtureParts =
   let flags = ["text", "add", "pair", "wide", "zero", "large", "multi", "binary", "compact", "env", "env62", "env63"]
-      funcs = L.concat [H.helpersFor H.helperNames, L.map literal flags, [inlineClient, standardClient, batchClient, stClient], stackClients, projectionClients, environmentClients, integerClients, branchClients]
+      funcs = L.concat [H.helpersFor H.helperNames, L.map literal flags, [inlineClient, standardClient, batchClient, constructBatchClient, badDescArity1Client, badDescNullEnterClient, stClient], stackClients, projectionClients, environmentClients, integerClients, branchClients]
    in (funcs, [])
 
 fixtureData :: Either String [Static]
@@ -301,6 +335,8 @@ fixtureData = do
           S.staticDouble "zero" (doubleFromBits (0 - 9223372036854775807 - 1)),
           S.staticInt "large" 9223372036854775807,
           S.staticMultiDesc "two" 2 "fixture_sum",
+          S.staticMultiDesc "bad_arity1" 1 "fixture_sum",
+          Static "bad_null_enter" Local ReadOnly 8 [Word64 2, Word64 0],
           S.staticMultiClosure "multi" "fixture_identity" (Word64 0) "two",
           S.staticCurryDesc "desc2" "fixture_identity" "fixture_terminal" 2,
           S.staticClosureWithEnv "binary" "mlf.curry.step0.2" (Pointer "desc2" 0),
