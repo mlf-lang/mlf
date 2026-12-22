@@ -143,6 +143,9 @@ inspect cc policy returns bounds state rev code = case code of
                     Overflow _ d f a b ->
                       let ops = writeR 0 f (writeR 0 d (readR b (readR a rev)))
                        in go (enlarge (enlarge point d) f) ops
+                    OverflowImm _ d f a _ ->
+                      let ops = writeR 0 f (writeR 0 d (readR a rev))
+                       in go (enlarge (enlarge point d) f) ops
                     FAlu _ d a b -> consume d (readR b (readR a rev))
                     Unary _ d a -> consume d (readR a rev)
                     ICmp _ d a b -> consume d (readR b (readR a rev))
@@ -153,6 +156,10 @@ inspect cc policy returns bounds state rev code = case code of
                     Store _ val base _ -> go point (readR base (readR val rev))
                     StoreImm _ base _ _ -> go point (readR base rev)
                     BranchNZ p _ _ -> go point (readR p rev)
+                    BranchOverflow _ d a b _ _ ->
+                      let ops = writeR 0 d (readR b (readR a rev))
+                       in go (enlarge point d) ops
+                    BranchOverflowImm _ d a _ _ _ -> consume d (readR a rev)
                     BranchCmp _ a b _ _ -> go point (readR b (readR a rev))
                     BranchCmpImm _ a _ _ _ -> go point (readR a rev)
                     BranchTestImm _ a _ _ _ -> go point (readR a rev)

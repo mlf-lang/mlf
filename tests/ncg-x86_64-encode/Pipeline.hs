@@ -14,6 +14,7 @@ import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.NCG.X86_64.Alloc as Alloc
 import qualified Bootstrap.NCG.X86_64.AllocDense as Dense
+import qualified Bootstrap.NCG.X86_64.Encode as Encode
 import qualified Bootstrap.NCG.X86_64.Fixup as F
 import qualified Bootstrap.NCG.X86_64.Frame as Frame
 import qualified Bootstrap.NCG.X86_64.Lower as Lower
@@ -23,6 +24,7 @@ import qualified Bootstrap.NCG.X86_64.MachineVerify as Verify
 import Bootstrap.NCG.X86_64.Physical
 import qualified Bootstrap.NCG.X86_64.Select as Select
 import Bootstrap.Native.LowIR
+import qualified Bootstrap.Native.Verify as NativeVerify
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
@@ -1229,12 +1231,711 @@ fnStoreImmCases =
         (LRet [LImm 1])
     ]
 
+fnPrB3d2ZeroConst :: LowFunction
+fnPrB3d2ZeroConst =
+  LowFunction
+    "pr_b3d2_zero_const"
+    True
+    [(0, LI64), (1, LF64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LBin 2 LI64 LAdd (LReg 0) (LImm 0),
+          LCmp 3 LI64 LEq (LReg 2) (LImm 0),
+          LSelect 4 LI64 (LReg 3) (LImm 0) (LReg 0),
+          LSelect 5 LF64 (LReg 3) (LBits 0) (LReg 1),
+          LUnary 6 LI64 (LBitcast LF64) (LReg 5),
+          LBin 7 LI64 LAdd (LReg 4) (LReg 6)
+        ]
+        (LRet [LReg 7])
+    ]
+
+fnPrB3d2OverflowImm :: LowFunction
+fnPrB3d2OverflowImm =
+  LowFunction
+    "pr_b3d2_overflow_imm"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LOverflow 1 2 LAdd (LReg 0) (LImm 7),
+          LOverflow 3 4 LAdd (LImm 11) (LReg 1),
+          LOverflow 5 6 LSub (LReg 3) (LImm (0 - 2147483648)),
+          LOverflow 7 8 LSub (LImm 13) (LReg 5),
+          LOverflow 9 10 LMul (LReg 7) (LImm 9),
+          LOverflow 11 12 LMul (LImm 5) (LReg 9),
+          LOverflow 13 14 LAdd (LReg 11) (LImm 2147483648),
+          LBin 15 LI1 LOr (LReg 2) (LReg 4),
+          LBin 16 LI1 LOr (LReg 15) (LReg 6),
+          LBin 17 LI1 LOr (LReg 16) (LReg 8),
+          LBin 18 LI1 LOr (LReg 17) (LReg 10),
+          LBin 19 LI1 LOr (LReg 18) (LReg 12),
+          LBin 20 LI1 LOr (LReg 19) (LReg 14),
+          LUnary 21 LI64 (LZExt LI1) (LReg 20),
+          LBin 22 LI64 LAdd (LReg 13) (LReg 21)
+        ]
+        (LRet [LReg 22])
+    ]
+
+fnPrB3d2BranchOverflowAdd :: LowFunction
+fnPrB3d2BranchOverflowAdd =
+  LowFunction
+    "pr_b3d2_branch_overflow_add"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [LOverflow 2 3 LAdd (LReg 0) (LReg 1)] (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LImm (0 - 1)]),
+      LowBlock 2 [] [] (LRet [LReg 2])
+    ]
+
+fnPrB3d2BranchOverflowImm :: LowFunction
+fnPrB3d2BranchOverflowImm =
+  LowFunction
+    "pr_b3d2_branch_overflow_imm"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [LOverflow 1 2 LAdd (LReg 0) (LImm 1)] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LImm (0 - 1)]),
+      LowBlock 2 [] [] (LRet [LReg 1])
+    ]
+
+fnPrB3d2BranchOverflowSubMin :: LowFunction
+fnPrB3d2BranchOverflowSubMin =
+  LowFunction
+    "pr_b3d2_branch_overflow_sub_min"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [LOverflow 1 2 LSub (LReg 0) (LImm (0 - 2147483648))] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LImm (0 - 1)]),
+      LowBlock 2 [] [] (LRet [LReg 1])
+    ]
+
+fnPrB3d2BranchOverflowUnfused :: LowFunction
+fnPrB3d2BranchOverflowUnfused =
+  LowFunction
+    "pr_b3d2_branch_overflow_unfused"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LOverflow 2 3 LMul (LReg 0) (LReg 1),
+          LBin 4 LI64 LOr (LReg 2) (LImm 1)
+        ]
+        (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LImm (0 - 7)]),
+      LowBlock 2 [] [] (LRet [LReg 4])
+    ]
+
+fnPrB3d2TagDiamondUnshared :: LowFunction
+fnPrB3d2TagDiamondUnshared =
+  LowFunction
+    "pr_b3d2_tag_diamond_unshared"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LBin 1 LI64 LAnd (LReg 0) (LImm 15),
+          LCmp 2 LI64 LEq (LReg 1) (LImm 0)
+        ]
+        (LBranch (LReg 2) (LowEdge 2 [LReg 0]) (LowEdge 1 [])),
+      LowBlock
+        1
+        []
+        [ LCall [(3, LI64)] (LSymbol "ext_unary") [(LI64, LReg 0)]
+        ]
+        (LJump (LowEdge 2 [LReg 3])),
+      LowBlock
+        2
+        [(4, LI64)]
+        []
+        (LRet [LReg 4])
+    ]
+
+fnPrB3d2TagDiamondShared :: LowFunction
+fnPrB3d2TagDiamondShared =
+  LowFunction
+    "pr_b3d2_tag_diamond_shared"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCmp 7 LI64 LEq (LReg 0) (LImm 33)
+        ]
+        (LBranch (LReg 7) (LowEdge 2 []) (LowEdge 1 [])),
+      LowBlock
+        1
+        []
+        [ LBin 1 LI64 LAnd (LReg 0) (LImm 15),
+          LCmp 2 LI64 LEq (LReg 1) (LImm 0)
+        ]
+        (LBranch (LReg 2) (LowEdge 3 [LReg 0]) (LowEdge 2 [])),
+      LowBlock
+        2
+        []
+        [ LCall [(3, LI64)] (LSymbol "ext_unary") [(LI64, LReg 0)]
+        ]
+        (LJump (LowEdge 3 [LReg 3])),
+      LowBlock
+        3
+        [(4, LI64)]
+        []
+        (LRet [LReg 4])
+    ]
+
+fnPrB3d2SelectAliases :: LowFunction
+fnPrB3d2SelectAliases =
+  LowFunction
+    "pr_b3d2_select_aliases"
+    True
+    [(0, LI64), (1, LI64), (2, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCmp 3 LI64 LSLt (LReg 0) (LReg 1),
+          LSelect 4 LI64 (LReg 3) (LReg 0) (LReg 1),
+          LSelect 5 LI64 (LReg 3) (LReg 1) (LReg 4),
+          LSelect 6 LI64 (LReg 3) (LReg 4) (LReg 4),
+          LSelect 7 LI64 (LReg 3) (LReg 2) (LReg 5),
+          LBin 8 LI64 LAdd (LReg 6) (LReg 7)
+        ]
+        (LRet [LReg 8])
+    ]
+
+fnPrB3d2RedirectCases :: LowFunction
+fnPrB3d2RedirectCases =
+  LowFunction
+    "pr_b3d2_redirect_cases"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCmp 2 LI64 LEq (LReg 0) (LImm 0)
+        ]
+        (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock
+        1
+        []
+        [ LCall [(3, LI64)] (LSymbol "ext_unary") [(LI64, LReg 1)]
+        ]
+        (LJump (LowEdge 3 [LReg 3])),
+      LowBlock
+        2
+        []
+        [ LBin 4 LI64 LShl (LReg 0) (LReg 1)
+        ]
+        (LJump (LowEdge 3 [LReg 4])),
+      LowBlock
+        3
+        [(5, LI64)]
+        [ LBin 6 LI64 LAdd (LReg 5) (LReg 0)
+        ]
+        (LRet [LReg 6])
+    ]
+
+fnPrB3d2DeferredNoRedirect :: LowFunction
+fnPrB3d2DeferredNoRedirect =
+  LowFunction
+    "pr_b3d2_deferred_no_redirect"
+    True
+    [(0, LI64), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCmp 2 LI64 LEq (LReg 0) (LImm 0)
+        ]
+        (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock
+        1
+        []
+        []
+        (LRet [LReg 1]),
+      LowBlock
+        2
+        []
+        [ LCall [(3, LI64)] (LSymbol "cold_helper") [(LI64, LReg 0)]
+        ]
+        (LJump (LowEdge 3 [LReg 3])),
+      LowBlock
+        3
+        [(4, LI64)]
+        [ LBin 5 LI64 LAdd (LReg 4) (LReg 1)
+        ]
+        (LRet [LReg 5])
+    ]
+
+fnPrB3d2AllocaEdgeDense :: LowFunction
+fnPrB3d2AllocaEdgeDense =
+  LowFunction
+    "pr_b3d2_alloca_edge_dense"
+    True
+    []
+    [LI64]
+    [ LowBlock 0 [] [LAlloca 0 8 8] (LJump (LowEdge 1 [LReg 0])),
+      LowBlock 1 [(1, LPtr)] [LStore LI64 (LImm 7) (LReg 1) 0, LLoad 2 LI64 (LReg 1) 0] (LRet [LReg 2])
+    ]
+
+fnPrB3d2AllocaEdgeSparse :: LowFunction
+fnPrB3d2AllocaEdgeSparse =
+  LowFunction
+    "pr_b3d2_alloca_edge_sparse"
+    True
+    []
+    [LI64]
+    [ LowBlock 0 [] [LAlloca 0 8 8] (LJump (LowEdge 1 [LReg 0])),
+      LowBlock 1 [(1000000, LPtr)] [LStore LI64 (LImm 7) (LReg 1000000) 0, LLoad 1000001 LI64 (LReg 1000000) 0] (LRet [LReg 1000001])
+    ]
+
+fnPrB3d2OverflowFlagSecondUse :: LowFunction
+fnPrB3d2OverflowFlagSecondUse =
+  LowFunction
+    "pr_b3d2_overflow_flag_second_use"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [LOverflow 1 2 LAdd (LReg 0) (LImm 7)] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [LUnary 3 LI64 (LZExt LI1) (LReg 2)] (LRet [LReg 3]),
+      LowBlock 2 [] [LUnary 4 LI64 (LZExt LI1) (LReg 2), LBin 5 LI64 LAdd (LReg 1) (LReg 4)] (LRet [LReg 5])
+    ]
+
+fnPrB3d2BranchOverflowInverted :: LowFunction
+fnPrB3d2BranchOverflowInverted =
+  LowFunction
+    "pr_b3d2_branch_overflow_inverted"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [LOverflow 1 2 LAdd (LReg 0) (LImm 2147483647)] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LImm (0 - 1)]),
+      LowBlock 2 [] [] (LRet [LReg 1])
+    ]
+
+fnPrB3d2BranchOverflowNormalFall :: LowFunction
+fnPrB3d2BranchOverflowNormalFall =
+  LowFunction
+    "pr_b3d2_branch_overflow_normal_fall"
+    True
+    [(0, LI64)]
+    [LI64]
+    [ LowBlock 0 [] [LOverflow 1 2 LAdd (LReg 0) (LImm 2147483647)] (LBranch (LReg 2) (LowEdge 2 []) (LowEdge 1 [])),
+      LowBlock 1 [] [] (LRet [LReg 1]),
+      LowBlock 2 [] [] (LRet [LImm (0 - 1)])
+    ]
+
+checkPrB3d2Contracts :: Bool
+checkPrB3d2Contracts =
+  let noPriv _ = Nothing
+      strictPol = Verify.StrictReturns noPriv
+      sameReg a b = case (a, b) of
+        (R i, R j) -> i == j
+        (E i, E j) -> i == j
+        (XMM i, XMM j) -> i == j
+        _ -> False
+      sameCond a b = case (a, b) of
+        (CE, CE) -> True
+        (CNE, CNE) -> True
+        _ -> False
+      sameInst a b = case (a, b) of
+        (XXor x1 y1, XXor x2 y2) -> sameReg x1 x2 && sameReg y1 y2
+        (XXorPD x1 y1, XXorPD x2 y2) -> sameReg x1 x2 && sameReg y1 y2
+        (XMovImm32 x1 n1, XMovImm32 x2 n2) -> sameReg x1 x2 && n1 == n2
+        (XTest x1 y1, XTest x2 y2) -> sameReg x1 x2 && sameReg y1 y2
+        (XMov x1 y1, XMov x2 y2) -> sameReg x1 x2 && sameReg y1 y2
+        (XCmov c1 x1 y1, XCmov c2 x2 y2) -> sameCond c1 c2 && sameReg x1 x2 && sameReg y1 y2
+        _ -> False
+      sameInsts xs ys = case (xs, ys) of
+        ([], []) -> True
+        (x : xt, y : yt) -> sameInst x y && sameInsts xt yt
+        _ -> False
+      sameBytes xs ys = case (xs, ys) of
+        ([], []) -> True
+        (x : xt, y : yt) -> x == y && sameBytes xt yt
+        _ -> False
+      encBytes inst want = case Encode.encode inst 0 of
+        Right enc -> sameBytes (Encode.encodedToBytes enc) want
+        Left _ -> False
+      -- Stage A: zero constants emit xor e, e / xorpd xmm, xmm including r8d/r15d encodings.
+      zeroChecks =
+        sameInsts (Moves.constant rax 0) [XXor (E 0) (E 0)]
+          && sameInsts (Moves.constant (E 5) 0) [XXor (E 5) (E 5)]
+          && sameInsts (Moves.constant (R 8) 0) [XXor (E 8) (E 8)]
+          && sameInsts (Moves.constant (E 8) 0) [XXor (E 8) (E 8)]
+          && sameInsts (Moves.constant (R 15) 0) [XXor (E 15) (E 15)]
+          && sameInsts (Moves.constant (E 15) 0) [XXor (E 15) (E 15)]
+          && encBytes (XXor (E 8) (E 8)) [0x45, 0x31, 0xc0]
+          && encBytes (XXor (E 15) (E 15)) [0x45, 0x31, 0xff]
+          && sameInsts (Moves.constant (XMM 0) 0) [XXorPD (XMM 0) (XMM 0)]
+          && sameInsts (Moves.constant rax 1) [XMovImm32 (E 0) 1]
+      isR10Move i = case i of
+        XMov (R 10) _ -> True
+        XMov (E 10) _ -> True
+        XMov _ (R 10) -> True
+        XMov _ (E 10) -> True
+        XSetCC _ (E 10) -> True
+        XMovZX8 (E 10) _ -> True
+        _ -> False
+      isR11Move i = case i of
+        XMov (R 11) _ -> True
+        XMov (E 11) _ -> True
+        XMov _ (R 11) -> True
+        XMov _ (E 11) -> True
+        _ -> False
+      mkEnv cc slots entries =
+        let homes = Alloc.Sparse (IM.fromList entries)
+            alloc = Alloc.Allocation homes slots 0
+            frameBytes = slots * 8 + (if remInt (slots * 8) 16 == 0 then 0 else 8)
+            frame = Frame.Frame cc [] frameBytes 0 IM.empty 0 False
+         in (frame, Moves.Env cc alloc frame Nothing)
+      validLower cc frame insts =
+        L.not (isLeft (Verify.verifyPhysical cc (L.concat [Frame.prologue frame, insts, Frame.epilogue frame, [XRet]])))
+      -- Stage A: ICmp / ICmpImm direct-write without E10/R10 bounce on register targets.
+      cmpDirect cc =
+        let (frame, env) = mkEnv cc 0 [(0, Alloc.GP 0), (1, Alloc.GP 1), (2, Alloc.GP 2)]
+         in case (Lower.lowerInst env (ICmp CE (VE 0) (VInt 1) (VInt 2)), Lower.lowerInst env (ICmpImm CL (VE 0) (VInt 1) 7)) of
+              (Right i1, Right i2) ->
+                L.not (L.any isR10Move i1)
+                  && L.not (L.any isR10Move i2)
+                  && L.any (\i -> case i of XSetCC CE (E 0) -> True; _ -> False) i1
+                  && L.any (\i -> case i of XMovZX8 (E 0) (E 0) -> True; _ -> False) i1
+                  && L.any (\i -> case i of XSetCC CL (E 0) -> True; _ -> False) i2
+                  && L.any (\i -> case i of XMovZX8 (E 0) (E 0) -> True; _ -> False) i2
+                  && validLower cc frame i1
+                  && validLower cc frame i2
+              _ -> False
+      -- Stage A: SelectVal alias matrix locking exact CE (d==a), CNE (d==b),
+      -- and TEST-before-MOV (d==p) sequences alongside spilled operands/dest.
+      selectCase cc slots entries d p a b check =
+        let (frame, env) = mkEnv cc slots entries
+         in case Lower.lowerInst env (SelectVal d p a b) of
+              Left _ -> False
+              Right insts -> check insts && validLower cc frame insts
+      noBounce insts = L.not (L.any isR10Move insts) && L.not (L.any isR11Move insts)
+      selectChecks cc =
+        selectCase cc 0 [(0, Alloc.GP 0), (1, Alloc.GP 1), (2, Alloc.GP 2)] (VInt 0) (VE 2) (VInt 0) (VInt 1) (\xs -> noBounce xs && sameInsts xs [XTest (E 2) (E 2), XCmov CE (R 0) (R 1)])
+          && selectCase cc 0 [(0, Alloc.GP 0), (1, Alloc.GP 1), (2, Alloc.GP 2)] (VInt 0) (VE 2) (VInt 1) (VInt 0) (\xs -> noBounce xs && sameInsts xs [XTest (E 2) (E 2), XCmov CNE (R 0) (R 1)])
+          && selectCase cc 0 [(0, Alloc.GP 0), (1, Alloc.GP 1), (2, Alloc.GP 2)] (VInt 0) (VE 0) (VInt 1) (VInt 2) (\xs -> noBounce xs && sameInsts xs [XTest (E 0) (E 0), XMov (R 0) (R 1), XCmov CE (R 0) (R 2)])
+          && selectCase cc 0 [(0, Alloc.GP 0), (1, Alloc.GP 1)] (VInt 0) (VE 1) (VInt 0) (VInt 0) L.null
+          && selectCase cc 2 [(0, Alloc.GP 0), (1, Alloc.GP 1), (2, Alloc.Spill 0), (3, Alloc.Spill 1)] (VInt 0) (VE 1) (VInt 2) (VInt 3) noBounce
+          && selectCase cc 1 [(0, Alloc.GP 0), (1, Alloc.GP 1), (2, Alloc.Spill 0)] (VInt 0) (VE 1) (VInt 2) (VInt 0) noBounce
+          && selectCase cc 1 [(0, Alloc.GP 0), (1, Alloc.GP 1), (2, Alloc.Spill 0)] (VInt 0) (VE 1) (VInt 0) (VInt 2) noBounce
+          && selectCase cc 1 [(0, Alloc.GP 0), (1, Alloc.GP 1), (2, Alloc.GP 2), (3, Alloc.Spill 0)] (VInt 0) (VE 3) (VInt 1) (VInt 2) noBounce
+          && selectCase cc 3 [(0, Alloc.Spill 0), (1, Alloc.GP 0), (2, Alloc.Spill 1), (3, Alloc.Spill 2)] (VInt 0) (VE 1) (VInt 2) (VInt 3) (\xs -> L.any (\i -> case i of XCmov CE (R 10) (R 11) -> True; _ -> False) xs)
+      -- Stage B: OverflowImm selection, boundaries (2^31-1, -2^31-1, -2^31 sub),
+      -- second consumer, spilled result, inverted/normal fallthrough, verify/dense.
+      allInsts fn = case Select.selectFunction fn of
+        Left _ -> []
+        Right (MachineFunction _ _ _ _ blocks) -> L.concatMap (\(MachineBlock _ body _) -> body) blocks
+      hasImmOp kind n ops =
+        L.any
+          ( \i -> case i of
+              OverflowImm k _ _ _ imm ->
+                imm == n && (case (k, kind) of (MOAdd, MOAdd) -> True; (MOSub, MOSub) -> True; (MOMul, MOMul) -> True; _ -> False)
+              _ -> False
+          )
+          ops
+      hasRegOp kind ops =
+        L.any
+          ( \i -> case i of
+              Overflow k _ _ _ _ ->
+                case (k, kind) of (MOAdd, MOAdd) -> True; (MOSub, MOSub) -> True; (MOMul, MOMul) -> True; _ -> False
+              _ -> False
+          )
+          ops
+      mkOvfBoundaryFn name op imm =
+        LowFunction name True [(0, LI64)] [LI64] [LowBlock 0 [] [LOverflow 1 2 op (LReg 0) (LImm imm), LUnary 3 LI64 (LZExt LI1) (LReg 2), LBin 4 LI64 LAdd (LReg 1) (LReg 3)] (LRet [LReg 4])]
+      selOverflowImm =
+        let ops = allInsts fnPrB3d2OverflowImm
+            maxI32 = 2147483647
+            belowMinI32 = 0 - 2147483649
+            addMaxOps = allInsts (mkOvfBoundaryFn "ovf_add_max32" LAdd maxI32)
+            subMaxOps = allInsts (mkOvfBoundaryFn "ovf_sub_max32" LSub maxI32)
+            mulMaxOps = allInsts (mkOvfBoundaryFn "ovf_mul_max32" LMul maxI32)
+            addUnderOps = allInsts (mkOvfBoundaryFn "ovf_add_under32" LAdd belowMinI32)
+            subUnderOps = allInsts (mkOvfBoundaryFn "ovf_sub_under32" LSub belowMinI32)
+            mulUnderOps = allInsts (mkOvfBoundaryFn "ovf_mul_under32" LMul belowMinI32)
+         in hasImmOp MOAdd 7 ops
+              && hasImmOp MOAdd 11 ops
+              && hasImmOp MOSub (0 - 2147483648) ops
+              && hasRegOp MOSub ops
+              && hasImmOp MOMul 9 ops
+              && hasImmOp MOMul 5 ops
+              && hasRegOp MOAdd ops
+              && hasImmOp MOAdd maxI32 addMaxOps
+              && hasImmOp MOSub maxI32 subMaxOps
+              && hasImmOp MOMul maxI32 mulMaxOps
+              && hasRegOp MOAdd addUnderOps
+              && L.not (hasImmOp MOAdd belowMinI32 addUnderOps)
+              && hasRegOp MOSub subUnderOps
+              && L.not (hasImmOp MOSub belowMinI32 subUnderOps)
+              && hasRegOp MOMul mulUnderOps
+              && L.not (hasImmOp MOMul belowMinI32 mulUnderOps)
+      hasSubImm n insts = L.any (\i -> case i of XSubI _ m -> m == n; _ -> False) insts
+      hasAddImm insts = L.any (\i -> case i of XAddI _ _ -> True; _ -> False) insts
+      hasLea insts = L.any (\i -> case i of XLea _ _ _ -> True; _ -> False) insts
+      hasJccExact cond insts = L.any (\i -> case (cond, i) of (CO, XJcc CO _) -> True; (CNO, XJcc CNO _) -> True; _ -> False) insts
+      hasJccO insts = hasJccExact CO insts || hasJccExact CNO insts
+      hasSetO insts = L.any (\i -> case i of XSetCC CO _ -> True; _ -> False) insts
+      hasTestI insts = L.any (\i -> case i of XTestI _ _ -> True; _ -> False) insts
+      storeBeforePred pred xs = case xs of
+        [] -> False
+        XStore 64 (R 10) (R 4) _ : rest -> L.any pred rest
+        _ : rest -> storeBeforePred pred rest
+      spillOvfChecks cc =
+        let (frame, env) = mkEnv cc 1 [(0, Alloc.Spill 0), (1, Alloc.GP 1), (2, Alloc.GP 2), (3, Alloc.GP 0)]
+            checkSpill inst pred = case Lower.lowerInst env inst of
+              Right xs -> storeBeforePred pred xs && validLower cc frame xs
+              Left _ -> False
+            checkSpillBr inst = case Lower.lowerInst env inst of
+              Right xs ->
+                storeBeforePred (\i -> case i of XJcc CO _ -> True; _ -> False) xs
+                  && L.not (isLeft (Verify.verifyStack cc (L.concat [Frame.prologue frame, [XLabel 0], xs, [XLabel 1], Frame.epilogue frame, [XRet], [XLabel 2], Frame.epilogue frame, [XRet]])))
+              Left _ -> False
+            isSetO i = case i of XSetCC CO _ -> True; _ -> False
+         in checkSpill (OverflowImm MOAdd (VInt 0) (VE 3) (VInt 1) 7) isSetO
+              && checkSpill (OverflowImm MOSub (VInt 0) (VE 3) (VInt 1) (0 - 2147483648)) isSetO
+              && checkSpill (OverflowImm MOMul (VInt 0) (VE 3) (VInt 1) 9) isSetO
+              && checkSpillBr (BranchOverflow MOAdd (VInt 0) (VInt 1) (VInt 2) 1 2)
+              && checkSpillBr (BranchOverflowImm MOSub (VInt 0) (VInt 1) (0 - 2147483648) 1 2)
+      mkSubMinImmFn =
+        LowFunction
+          "ovf_sub_min"
+          True
+          [(0, LI64)]
+          [LI64]
+          [LowBlock 0 [] [LOverflow 1 2 LSub (LReg 0) (LImm (0 - 2147483648)), LUnary 3 LI64 (LZExt LI1) (LReg 2), LBin 4 LI64 LAdd (LReg 1) (LReg 3)] (LRet [LReg 4])]
+      overflowLowerChecks cc =
+        case ( Lower.lowerFunction cc noPriv mkSubMinImmFn,
+               Lower.lowerFunction cc noPriv fnPrB3d2BranchOverflowAdd,
+               Lower.lowerFunction cc noPriv fnPrB3d2BranchOverflowImm,
+               Lower.lowerFunction cc noPriv fnPrB3d2BranchOverflowSubMin,
+               Lower.lowerFunction cc noPriv fnPrB3d2BranchOverflowUnfused,
+               Lower.lowerFunction cc noPriv fnPrB3d2OverflowFlagSecondUse,
+               Lower.lowerFunction cc noPriv fnPrB3d2BranchOverflowInverted,
+               Lower.lowerFunction cc noPriv fnPrB3d2BranchOverflowNormalFall
+             ) of
+          (Right iSub, Right iBrAdd, Right iBrImm, Right iBrSubMin, Right iUnfused, Right iSecondUse, Right iInv, Right iNorm) ->
+            hasSubImm (0 - 2147483648) iSub
+              && L.not (hasAddImm iSub)
+              && L.not (hasLea iSub)
+              && hasJccO iBrAdd
+              && L.not (hasSetO iBrAdd)
+              && hasJccO iBrImm
+              && L.not (hasSetO iBrImm)
+              && hasSubImm (0 - 2147483648) iBrSubMin
+              && L.not (hasAddImm iBrSubMin)
+              && L.not (hasLea iBrSubMin)
+              && hasJccO iBrSubMin
+              && L.not (hasSetO iBrSubMin)
+              && hasSetO iUnfused
+              && hasSetO iSecondUse
+              && L.not (hasJccO iSecondUse)
+              && hasJccExact CNO iInv
+              && L.not (hasSetO iInv)
+              && hasJccExact CO iNorm
+              && L.not (hasSetO iNorm)
+              && spillOvfChecks cc
+          _ -> False
+      badOvfImmRange =
+        MachineFunction "bad_ovf_range" True [(0, LI64)] [LI64] [MachineBlock 0 [OverflowImm MOAdd (VInt 1) (VE 2) (VInt 0) 2147483648, Return [(LI64, Reg (VInt 1))]] []]
+      badOvfImmAlias =
+        MachineFunction "bad_ovf_alias" True [(0, LI64)] [LI64] [MachineBlock 0 [OverflowImm MOAdd (VInt 1) (VE 1) (VInt 0) 7, Return [(LI64, Reg (VInt 1))]] []]
+      badBrOvfImmRange =
+        MachineFunction
+          "bad_br_ovf_range"
+          True
+          [(0, LI64)]
+          [LI64]
+          [ MachineBlock 0 [BranchOverflowImm MOAdd (VInt 1) (VInt 0) 2147483648 1 2] [1, 2],
+            MachineBlock 1 [Return [(LI64, Literal 0)]] [],
+            MachineBlock 2 [Return [(LI64, Reg (VInt 1))]] []
+          ]
+      goodBrOvfImm =
+        MachineFunction
+          "good_br_ovf_imm"
+          True
+          [(0, LI64)]
+          [LI64]
+          [ MachineBlock 0 [BranchOverflowImm MOAdd (VInt 1) (VInt 0) 7 1 2] [1, 2],
+            MachineBlock 1 [Return [(LI64, Literal 0)]] [],
+            MachineBlock 2 [Return [(LI64, Reg (VInt 1))]] []
+          ]
+      isNothing m = case m of
+        Nothing -> True
+        Just _ -> False
+      overflowVerifyChecks =
+        L.all
+          (\fn -> isLeft (Verify.verifyMachine ABISysV64 strictPol fn) && isNothing (Dense.prepare ABISysV64 strictPol fn))
+          [badOvfImmRange, badOvfImmAlias, badBrOvfImmRange]
+          && L.not (isLeft (Verify.verifyMachine ABISysV64 strictPol goodBrOvfImm))
+          && L.not (isNothing (Dense.prepare ABISysV64 strictPol goodBrOvfImm))
+      -- Stage C: guardedCopies (unshared vs shared diamond), redirect guards,
+      -- P1 FrameIndex preservation (dense + sparse, dual ABI), and P2-3 deferred plan checks.
+      hasCallWithArg wantArg blocks =
+        L.any
+          ( \(MachineBlock _ body _) ->
+              L.any
+                ( \i -> case i of
+                    Call _ _ [(_, Reg (VInt a))] -> a == wantArg
+                    _ -> False
+                )
+                body
+          )
+          blocks
+      guardedChecks =
+        case ( Select.selectFunction fnPrB3d2TagDiamondUnshared,
+               Lower.lowerFunction ABISysV64 noPriv fnPrB3d2TagDiamondUnshared,
+               Select.selectFunction fnPrB3d2TagDiamondShared
+             ) of
+          (Right (MachineFunction _ _ _ _ uBlocks), Right uInsts, Right (MachineFunction _ _ _ _ sBlocks)) ->
+            L.all (\(MachineBlock l _ _) -> l >= 0) uBlocks
+              && hasCallWithArg 4 uBlocks
+              && hasTestI uInsts
+              && L.any (\(MachineBlock l _ _) -> l < 0) sBlocks
+              && hasCallWithArg 0 sBlocks
+          _ -> False
+      soleLive = Alloc.Ranges (Alloc.Sparse (IM.fromList [(1, Alloc.Interval 0 4 False 1 0)])) Alloc.emptyCrossings
+      callCopy = [Call [(1, LI64)] (Symbol "f") [], Parallel [(VInt 2, Reg (VInt 1))]]
+      aluCopy = [Alu MAdd (VInt 1) (VInt 0) (VInt 3), Parallel [(VInt 2, Reg (VInt 1))]]
+      selCopy = [SelectVal (VInt 1) (VE 4) (VInt 0) (VInt 3), Parallel [(VInt 2, Reg (VInt 1))]]
+      shiftCopy = [ShiftVar MShl (VInt 1) (VInt 0) (VInt 3), Parallel [(VInt 2, Reg (VInt 1))]]
+      frameIdxCopy = [FrameIndex (VInt 1) 8 8, Parallel [(VInt 2, Reg (VInt 1))]]
+      redirectChecks =
+        ( case Lower.foldTests soleLive False callCopy of
+            [Call [(2, LI64)] (Symbol "f") []] -> True
+            _ -> False
+        )
+          && ( case Lower.foldTests soleLive True callCopy of
+                 [Call [(1, LI64)] (Symbol "f") [], Parallel [(VInt 2, Reg (VInt 1))]] -> True
+                 _ -> False
+             )
+          && ( case Lower.foldTests soleLive False aluCopy of
+                 [Alu MAdd (VInt 2) (VInt 0) (VInt 3)] -> True
+                 _ -> False
+             )
+          && ( case Lower.foldTests soleLive False selCopy of
+                 [SelectVal (VInt 2) (VE 4) (VInt 0) (VInt 3)] -> True
+                 _ -> False
+             )
+          && ( case Lower.foldTests soleLive False shiftCopy of
+                 [ShiftVar MShl (VInt 1) (VInt 0) (VInt 3), Parallel [(VInt 2, Reg (VInt 1))]] -> True
+                 _ -> False
+             )
+          && ( case Lower.foldTests soleLive False frameIdxCopy of
+                 [FrameIndex (VInt 1) 8 8, Parallel [(VInt 2, Reg (VInt 1))]] -> True
+                 _ -> False
+             )
+      checkAllocaEdge cc expectDense dstId fn =
+        case NativeVerify.verifyLowWithPolicy True (\_ -> Nothing) fn of
+          Left _ -> False
+          Right () -> case Select.selectFunction fn of
+            Left _ -> False
+            Right mfn@(MachineFunction _ _ _ _ (MachineBlock _ body0 _ : _)) ->
+              let denseMatch = isNothing (Dense.prepare cc strictPol mfn) == L.not expectDense
+               in denseMatch && case Lower.assignMachineWith cc strictPol mfn of
+                    Left _ -> False
+                    Right assigned@(Lower.Assigned live (Lower.Plan _ (Frame.Frame _ _ _ _ offsets _ _) _ _)) ->
+                      let preservedOrigKey = IM.member 0 offsets && L.not (IM.member dstId offsets)
+                          foldedPreserves = case Lower.foldTests live False body0 of
+                            FrameIndex (VInt 0) 8 8 : Parallel [(VInt d, Reg (VInt 0))] : _ -> d == dstId
+                            _ -> False
+                       in preservedOrigKey && foldedPreserves && L.not (isLeft (Lower.emitAssigned mfn assigned))
+            Right _ -> False
+      allocaRedirectChecks =
+        checkAllocaEdge ABISysV64 True 1 fnPrB3d2AllocaEdgeDense
+          && checkAllocaEdge ABIWin64 True 1 fnPrB3d2AllocaEdgeDense
+          && checkAllocaEdge ABISysV64 False 1000000 fnPrB3d2AllocaEdgeSparse
+          && checkAllocaEdge ABIWin64 False 1000000 fnPrB3d2AllocaEdgeSparse
+      frameExcludesResult resultHome (Frame.Frame _ savedRegs _ _ _ _ _) = case resultHome of
+        Just (Alloc.GP r) -> L.not (L.any (\sr -> Moves.regKey sr == r) savedRegs)
+        _ -> False
+      -- Verify call result in `resReg` is saved from RAX before any `pop rax`
+      -- and is never overwritten by a transient-frame `pop` during restore.
+      resultSurvivesRestore sym resReg insts =
+        let afterCall xs = case xs of
+              [] -> False
+              XCallSym s : rest -> if eqString s sym then checkRestore (resReg == 0) rest else afterCall rest
+              _ : rest -> afterCall rest
+            checkRestore moved xs = case xs of
+              [] -> moved
+              XMov (R d) (R 0) : rest -> checkRestore (moved || d == resReg) rest
+              XPop (R r) : rest ->
+                if r == resReg || (r == 0 && L.not moved)
+                  then False
+                  else checkRestore moved rest
+              XLabel _ : _ -> moved
+              XRet : _ -> moved
+              XJmp _ : _ -> moved
+              _ : rest -> checkRestore moved rest
+         in afterCall insts
+      deferredPlanChecks =
+        case Select.selectFunction fnPrB3d2DeferredNoRedirect of
+          Left _ -> False
+          Right mfn ->
+            let sysvOk = case Lower.assignMachineWith ABISysV64 strictPol mfn of
+                  Left _ -> False
+                  Right assigned@(Lower.Assigned _ (Lower.Plan (Alloc.Allocation homes _ _) _ _ tMap)) ->
+                    case (IM.lookup 2 tMap, Alloc.lookupReg 3 homes, Lower.emitAssigned mfn assigned) of
+                      (Just [siteFrame], Just (Alloc.GP resReg), Right pos) ->
+                        L.not (IM.null tMap)
+                          && frameExcludesResult (Just (Alloc.GP resReg)) siteFrame
+                          && resultSurvivesRestore "cold_helper" resReg (F.stream pos)
+                      _ -> False
+                winOk = case Lower.assignMachineWith ABIWin64 strictPol mfn of
+                  Left _ -> False
+                  Right assigned@(Lower.Assigned _ (Lower.Plan _ _ _ tMap)) ->
+                    IM.null tMap && L.not (isLeft (Lower.emitAssigned mfn assigned))
+             in sysvOk && winOk
+   in zeroChecks
+        && cmpDirect ABISysV64
+        && cmpDirect ABIWin64
+        && selectChecks ABISysV64
+        && selectChecks ABIWin64
+        && selOverflowImm
+        && overflowLowerChecks ABISysV64
+        && overflowLowerChecks ABIWin64
+        && overflowVerifyChecks
+        && guardedChecks
+        && redirectChecks
+        && allocaRedirectChecks
+        && deferredPlanChecks
+
 -- (LowFunction, expectDenseHit, useOptInPair)
 commonFunctions :: [(LowFunction, Bool, Bool)]
 commonFunctions =
   [ (fnPrivDual, True, False),
     (fnRbpSixLive, True, False),
     (fnStoreImmCases, True, False),
+    (fnPrB3d2ZeroConst, True, False),
+    (fnPrB3d2OverflowImm, True, False),
+    (fnPrB3d2BranchOverflowAdd, True, False),
+    (fnPrB3d2BranchOverflowImm, True, False),
+    (fnPrB3d2BranchOverflowSubMin, True, False),
+    (fnPrB3d2BranchOverflowUnfused, True, False),
+    (fnPrB3d2TagDiamondUnshared, True, False),
+    (fnPrB3d2TagDiamondShared, True, False),
+    (fnPrB3d2SelectAliases, True, False),
+    (fnPrB3d2RedirectCases, True, False),
+    (fnPrB3d2DeferredNoRedirect, True, False),
+    (fnPrB3d2AllocaEdgeDense, True, False),
+    (fnPrB3d2AllocaEdgeSparse, False, False),
+    (fnPrB3d2OverflowFlagSecondUse, True, False),
+    (fnPrB3d2BranchOverflowInverted, True, False),
+    (fnPrB3d2BranchOverflowNormalFall, True, False),
     (fnCallPrivDual, True, False),
     (fnDivRem, True, False),
     (fnDivRem32, True, False),
@@ -1292,8 +1993,11 @@ runAll :: Either String [(String, F.Code)]
 runAll =
   if L.not checkVerifyContracts
     then Left "MachineVerify negative contract checks failed"
-    else case L.mapM (lowerAndEncode ABISysV64 "sysv_") sysvFunctions of
-      Left err -> Left err
-      Right a -> case L.mapM (lowerAndEncode ABIWin64 "win64_") win64Functions of
-        Left err -> Left err
-        Right b -> Right (L.append a b)
+    else
+      if L.not checkPrB3d2Contracts
+        then Left "PR-B3d-2 contract checks failed"
+        else case L.mapM (lowerAndEncode ABISysV64 "sysv_") sysvFunctions of
+          Left err -> Left err
+          Right a -> case L.mapM (lowerAndEncode ABIWin64 "win64_") win64Functions of
+            Left err -> Left err
+            Right b -> Right (L.append a b)

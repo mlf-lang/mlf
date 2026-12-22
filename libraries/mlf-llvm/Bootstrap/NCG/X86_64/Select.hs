@@ -219,9 +219,26 @@ overflow tmp dst flag op x y =
         _ -> Left "expected signed add, subtract or multiply with overflow"
    in case mOp of
         Left err -> Left err
-        Right kind -> case input tmp LI64 x of
-          Input a ca -> case input (tmp - 1) LI64 y of
-            Input b cb -> Right (L.append ca (L.append cb [Overflow kind d f a b]))
+        Right kind ->
+          let comm = case kind of
+                MOSub -> False
+                _ -> True
+              normal = case input tmp LI64 x of
+                Input a ca -> case input (tmp - 1) LI64 y of
+                  Input b cb -> Right (L.append ca (L.append cb [Overflow kind d f a b]))
+           in case y of
+                LImm n ->
+                  if fitsImm32 n
+                    then case input tmp LI64 x of
+                      Input a ca -> Right (L.append ca [OverflowImm kind d f a n])
+                    else normal
+                _ -> case x of
+                  LImm n ->
+                    if comm && fitsImm32 n
+                      then case input tmp LI64 y of
+                        Input b cb -> Right (L.append cb [OverflowImm kind d f b n])
+                      else normal
+                  _ -> normal
 
 unary :: Int -> Int -> LowType -> LowUnary -> LowValue -> [MachineInst]
 unary tmp dst ty op x =
@@ -548,10 +565,44 @@ hasFrame (LowBlock _ _ body _) =
     )
     body
 
--- Collapse private nursery reservation split-edges when the success block
--- has no other predecessor.
-collapseBumpEdges :: [MachineBlock] -> [MachineBlock]
-collapseBumpEdges blocks =
+-- A common diamond forwards one value on the fast path and replaces it
+-- by a unary call's result otherwise. Copy to the join parameter before
+-- the tag test; the slow arm has no other predecessor and overwrites the
+-- parameter before the join. No call or load moves across the branch.
+guardTest :: Int -> Int -> Int -> Int -> Int -> [MachineInst] -> Maybe [MachineInst]
+guardTest src dst edgeLabel slow join body = case L.reverse body of
+  BranchNZ (VE t) a b : cmp@(ICmpImm _ (VE flag) (VInt n) 0) : op@(AluImm MAnd (VInt d) (VInt x) maskBits) : before ->
+    let copyValue = Parallel [(VInt dst, Reg (VInt src))]
+        branch =
+          if a == edgeLabel && b == slow
+            then Just (BranchNZ (VE t) join slow)
+            else
+              if a == slow && b == edgeLabel
+                then Just (BranchNZ (VE t) slow join)
+                else Nothing
+        build prefix ops br =
+          let suffix = copyValue : L.append ops [cmp, br]
+           in Just (L.foldlStrict (\xs i -> i : xs) suffix prefix)
+     in case branch of
+          Nothing -> Nothing
+          Just br ->
+            if d /= n || flag /= t || d == dst || flag == dst || dst == src
+              then Nothing
+              else
+                if x == src
+                  then build before [AluImm MAnd (VInt d) (VInt dst) maskBits] br
+                  else case before of
+                    Native (XMov (VInt cast) (VInt src')) : prefix ->
+                      if cast == x && cast /= dst && src' == src
+                        then build prefix [Native (XMov (VInt cast) (VInt dst)), op] br
+                        else Nothing
+                    _ -> Nothing
+  _ -> Nothing
+
+-- Collapse private nursery reservation split-edges and tag-test diamond
+-- split-edges when the target/slow block has no other predecessor.
+guardedCopies :: [MachineBlock] -> [MachineBlock]
+guardedCopies blocks =
   let note index target = if target < 0 then index else IM.insertWith (\_ _ -> True) target False index
       record index (MachineBlock _ _ succs) = L.foldlStrict note index succs
       shared = L.foldlStrict record IM.empty blocks
@@ -563,6 +614,45 @@ collapseBumpEdges blocks =
               first : rest ->
                 let keep = go (first : acc) rest
                  in case pending of
+                      MachineBlock slow [Call [(r, rt)] (Symbol fn) [(ty, Reg (VInt arg))], Parallel [(VInt result, Reg (VInt value))], Native (XJmp target)] _
+                        : MachineBlock split [Parallel [(VInt dst, Reg (VInt src))], Native (XJmp join)] _
+                        : MachineBlock label test succs
+                        : more ->
+                          let newSuccs = case succs of
+                                [sa, sb] ->
+                                  if sa == split && sb == slow
+                                    then Just [join, slow]
+                                    else
+                                      if sa == slow && sb == split
+                                        then Just [slow, join]
+                                        else Nothing
+                                _ -> Nothing
+                              wordOK t = L.not (isDouble t) && bitWidth t == 64
+                           in case newSuccs of
+                                Nothing -> keep
+                                Just updatedSuccs ->
+                                  if split
+                                    < 0
+                                    && r
+                                    == value
+                                    && arg
+                                    == src
+                                    && dst
+                                    == result
+                                    && join
+                                    == target
+                                    && dst
+                                    /= src
+                                    && wordOK ty
+                                    && wordOK rt
+                                    && L.not (IM.findWithDefault True slow shared)
+                                    then case guardTest src dst split slow join test of
+                                      Nothing -> keep
+                                      Just code ->
+                                        let call = Call [(r, rt)] (Symbol fn) [(ty, Reg (VInt dst))]
+                                            done = Parallel [(VInt dst, Reg (VInt value))]
+                                         in go (MachineBlock label code updatedSuccs : MachineBlock slow [call, done, Native (XJmp join)] [join] : acc) more
+                                    else keep
                       MachineBlock split [Parallel [(VInt dst, Reg (VInt src))], Native (XJmp join)] _
                         : MachineBlock label test [edgeId, fallback]
                         : more ->
@@ -626,5 +716,5 @@ selectFunction (LowFunction name isPublic params result blocks) =
             then Left "duplicate block"
             else case L.foldEither (appendBlock context) (Built (0 - 1) []) blocks of
               Left err -> Left err
-              Right (Built _ rev) -> Right (MachineFunction name isPublic params result (collapseBumpEdges rev))
+              Right (Built _ rev) -> Right (MachineFunction name isPublic params result (guardedCopies rev))
     _ -> Left "entry block has edge parameters"
