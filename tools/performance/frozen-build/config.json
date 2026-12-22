@@ -8,6 +8,17 @@
     "crate_count": 10,
     "workload_tree_sha256": "09503fa3315a614778141b74780af3dbc42d4f848ec5c69ae1d644edfe1cf60c"
   },
+  "pinned_codegen_source": {
+    "schema": "pinned-codegen-source-v1",
+    "commit": "b58dab38143101ee877f81bdeeb403514900e07a",
+    "target": "emlf",
+    "output_backend": "mlf-ncg",
+    "file_count": 207,
+    "library_count": 9,
+    "manifest_sha256": "16c87b8d90f864bcbe69b9b447165584fdee8c2c99541c818892371bef7135b2",
+    "runtime_tree_sha256": "0d7c0e99fcf5ebfc7f1f5b07d84f6f5376f6f64a3ca7f38db169e2517be7929d",
+    "source_tree_sha256": "cc6452a40ce60fb01822ec380a75feac3343f65646957aa85e517e0d245edfbf"
+  },
   "split_projection": {
     "schema": "frozen-split-projection-v2",
     "profile": "compact-gc",

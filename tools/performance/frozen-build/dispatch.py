@@ -228,6 +228,8 @@ def payload(report, sha, run_id, backend=None):
     if target_backend == audit.LLVM:
         if 'cross_seed_llvm' in report:
             raise ValueError('llvm trend dispatch rejects cross_seed_llvm metadata')
+        if 'pinned_codegen' in report:
+            raise ValueError('llvm trend dispatch rejects pinned_codegen metadata')
         modern = (
             any(key in host for key in ('os', 'scheduling', 'machine', 'platform', 'node', 'python'))
             or any(key in item
@@ -325,6 +327,56 @@ def payload(report, sha, run_id, backend=None):
                     for k in ('native_fused', 'native_split')
                 },
                 'ratios': cross.get('ratios'),
+            }
+        if 'pinned_codegen' in report:
+            pinned = report['pinned_codegen']
+            pin_cfg = config.get('pinned_codegen_source')
+            if (not isinstance(pinned, dict)
+                    or not isinstance(pin_cfg, dict)
+                    or pinned.get('schema') != benchmark.pinned_codegen.SCHEMA
+                    or pinned.get('pin_commit') != pin_cfg.get('commit')
+                    or pinned.get('pin_source_tree_sha256') != pin_cfg.get('source_tree_sha256')
+                    or pinned.get('pin_runtime_tree_sha256') != pin_cfg.get('runtime_tree_sha256')
+                    or pinned.get('output_backend') != audit.DIRECT):
+                raise ValueError('pinned_codegen metadata does not match pinned_codegen_source config')
+            pin_lanes = pinned.get('lanes')
+            if not isinstance(pin_lanes, dict) or set(pin_lanes) != set(benchmark.pinned_codegen.SEEDS):
+                raise ValueError('pinned_codegen requires ghc_seed, llvm_seed, and ncg_seed lanes')
+            for seed_key in benchmark.pinned_codegen.SEEDS:
+                lane_run = pin_lanes[seed_key]
+                if (not isinstance(lane_run, dict)
+                        or lane_run.get('status') != 'passed'
+                        or lane_run.get('passed') is not True
+                        or lane_run.get('commit_sha') != pin_cfg['commit']
+                        or lane_run.get('output_backend') != audit.DIRECT
+                        or lane_run.get('ncg') is not None
+                        or lane_run.get('seed_ncg') is not None):
+                    raise ValueError(f'pinned_codegen.{seed_key} must pass at pin_commit with output_backend=mlf-ncg')
+                artifacts = lane_run.get('artifacts') if isinstance(lane_run.get('artifacts'), dict) else {}
+                if (_stage_names(lane_run, fused=True) != FUSED_STAGES_NCG
+                        or not _artifact_positive(artifacts, 'emlf')
+                        or not _artifact_positive(artifacts, 'program_o')
+                        or 'program_ll' in artifacts or 'llvm' in artifacts or 'objects' in artifacts):
+                    raise ValueError(f'pinned_codegen.{seed_key} requires emlf + program_o without LLVM IR')
+            ratios = pinned.get('ratios')
+            if (not isinstance(ratios, dict)
+                    or any(not benchmark._is_pos_number(ratios.get(k))
+                           for k in ('ncg_over_llvm_wall', 'ncg_over_ghc_wall', 'llvm_over_ghc_wall'))):
+                raise ValueError('pinned_codegen requires positive ratios')
+            compact['pinned_codegen'] = {
+                'schema': pinned['schema'],
+                'pin_commit': pinned['pin_commit'],
+                'pin_source_tree_sha256': pinned['pin_source_tree_sha256'],
+                'pin_runtime_tree_sha256': pinned['pin_runtime_tree_sha256'],
+                'compiler_runtime_tree_sha256': pinned.get('compiler_runtime_tree_sha256'),
+                'output_backend': audit.DIRECT,
+                'setup_wall_seconds': pinned.get('setup_wall_seconds'),
+                'producers': pinned.get('producers'),
+                'lanes': {
+                    k: metrics(pin_lanes[k], include_output_backend=True)
+                    for k in benchmark.pinned_codegen.SEEDS
+                },
+                'ratios': ratios,
             }
         run_id_value = str(run_id)
 
