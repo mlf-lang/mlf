@@ -72,59 +72,69 @@ replaces src i = case i of
   AAddress (X n) _ -> n == src
   _ -> False
 
+redirectA64 :: Int -> Int -> A64Inst -> A64Inst -> Maybe A64Inst
+redirectA64 dst src overwrite i =
+  let check n op =
+        if n == src && n < 16 && dst /= src && replaces src overwrite
+          then Just op
+          else Nothing
+   in case i of
+        AAddI (X d) a k -> check d (AAddI (X dst) a k)
+        AAddress (X d) name -> check d (AAddress (X dst) name)
+        ALoad 64 (X d) a k -> check d (ALoad 64 (X dst) a k)
+        AMovZ (X d) k shift -> check d (AMovZ (X dst) k shift)
+        _ -> Nothing
+
 -- Remove explicit jumps to the next block and use either polarity of
 -- a conditional transfer. This pass runs once, before distance expansion.
+-- Strict tail-recursive accumulation keeps stack usage O(1).
 fallthrough :: [A64Inst] -> [A64Inst]
-fallthrough stream = case stream of
-  [] -> []
-  AMov (X a) (X b) : rest ->
-    if a == b
-      then fallthrough rest
-      else case rest of
-        AMov (X c) (X d) : more ->
-          if b == c && a == d
-            then AMov (X a) (X b) : fallthrough more
-            else AMov (X a) (X b) : fallthrough rest
-        _ -> AMov (X a) (X b) : fallthrough rest
-  i : rest ->
-    let normal = i : fallthrough rest
-     in case rest of
-          AMov (X dst) (X src) : overwrite : more ->
-            let redirect n op =
-                  if n == src && n < 16 && dst /= src && replaces src overwrite
-                    then op : fallthrough (overwrite : more)
-                    else normal
-             in case i of
-                  AAddI (X d) a k -> redirect d (AAddI (X dst) a k)
-                  AAddress (X d) name -> redirect d (AAddress (X dst) name)
-                  ALoad 64 (X d) a k -> redirect d (ALoad 64 (X dst) a k)
-                  AMovZ (X d) k shift -> redirect d (AMovZ (X dst) k shift)
-                  _ -> normal
-          ALoad 64 (X b) (X q) y : more -> case i of
-            ALoad 64 (X a) (X p) x ->
-              if p == q && a /= p && a /= b && pairOffsets x y
-                then ALdp (X a) (X b) (X p) x : fallthrough more
-                else normal
-            _ -> normal
-          AStore 64 b (X q) y : more -> case i of
-            AStore 64 a (X p) x ->
-              if p == q && pairOffsets x y && integerSource a && integerSource b
-                then AStp a b (X p) x : fallthrough more
-                else normal
-            _ -> normal
-          AB b : ALabel next : more -> case branch i of
-            Conditional a _ invert ->
-              if a == next
-                then
-                  if b == next
-                    then fallthrough (ALabel next : more)
-                    else invert b : fallthrough (ALabel next : more)
-                else normal
-            _ -> normal
-          ALabel next : _ -> case i of
-            AB a -> if a == next then fallthrough rest else normal
-            _ -> normal
-          _ -> normal
+fallthrough instructions = L.reverse (go [] instructions)
+  where
+    go acc stream =
+      seq
+        acc
+        ( case stream of
+            [] -> acc
+            AMov (X a) (X b) : rest ->
+              if a == b
+                then go acc rest
+                else case rest of
+                  AMov (X c) (X d) : more ->
+                    if b == c && a == d
+                      then go (AMov (X a) (X b) : acc) more
+                      else go (AMov (X a) (X b) : acc) rest
+                  _ -> go (AMov (X a) (X b) : acc) rest
+            i : rest -> case rest of
+              AMov (X dst) (X src) : overwrite : more -> case redirectA64 dst src overwrite i of
+                Just op -> go (op : acc) (overwrite : more)
+                Nothing -> go (i : acc) rest
+              ALoad 64 (X b) (X q) y : more -> case i of
+                ALoad 64 (X a) (X p) x ->
+                  if p == q && a /= p && a /= b && pairOffsets x y
+                    then go (ALdp (X a) (X b) (X p) x : acc) more
+                    else go (i : acc) rest
+                _ -> go (i : acc) rest
+              AStore 64 b (X q) y : more -> case i of
+                AStore 64 a (X p) x ->
+                  if p == q && pairOffsets x y && integerSource a && integerSource b
+                    then go (AStp a b (X p) x : acc) more
+                    else go (i : acc) rest
+                _ -> go (i : acc) rest
+              AB b : ALabel next : more -> case branch i of
+                Conditional a _ invert ->
+                  if a == next
+                    then
+                      if b == next
+                        then go acc (ALabel next : more)
+                        else go (invert b : acc) (ALabel next : more)
+                    else go (i : acc) rest
+                _ -> go (i : acc) rest
+              ALabel next : _ -> case i of
+                AB a -> if a == next then go acc rest else go (i : acc) rest
+                _ -> go (i : acc) rest
+              _ -> go (i : acc) rest
+        )
 
 data Positions = Positions !Int !(IntMap Int)
 
@@ -241,6 +251,13 @@ threadJumps (Blocks hops rev) =
       walk done xs = case xs of
         [] -> done
         AB dest : ALabel l : rest ->
-          if target l /= l then walk done rest else walk (ALabel l : AB (target dest) : done) rest
-        i : rest -> walk (rewrite i : done) rest
+          if target l /= l
+            then walk done rest
+            else
+              let next = ALabel l : AB (target dest) : done
+               in seq next (walk next rest)
+        i : rest ->
+          let item = rewrite i
+              next = item : done
+           in seq next (walk next rest)
    in if IM.null hops then L.reverse rev else walk [] rev

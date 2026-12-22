@@ -245,34 +245,9 @@ addFunctionSlice name visibility src fnLen relocs (Object table (CodeSection sta
               let nextChunks = CodeSlice start src fnLen chunks
                in seq nextChunks (Right (Object nextTable (CodeSection (start + fnLen) nextChunks nextRelocs) constants globals))
 
-placeStatic :: Static -> Map String Symbol -> Blob -> Blob -> Either String (Map String Symbol, Blob, Blob)
-placeStatic (Static name visibility section alignment payload) table constants globals =
-  let place index (Blob size boundary chunks refs) =
-        let offset = alignTo size alignment
-            newBoundary = if boundary < alignment then alignment else boundary
-         in if offset < 0 || offset > maxOffset
-              then Left ("COFF64 static section overflow for " ++ name)
-              else case define name (Defined visibility index offset) table of
-                Left err -> Left err
-                Right next -> case fields offset newBoundary chunks refs payload of
-                  Left err -> Left ("static " ++ name ++ " " ++ err)
-                  Right blob -> case blob of
-                    Blob total _ _ _ ->
-                      if total == offset
-                        then Left ("empty static definition " ++ name)
-                        else
-                          if index == 2
-                            then Right (next, blob, globals)
-                            else Right (next, constants, blob)
-   in if alignment < 1 || alignment > 16 || andInt alignment (alignment - 1) /= 0
-        then Left ("invalid static alignment for " ++ name)
-        else case section of
-          ReadOnly -> place 2 constants
-          Writable -> place 3 globals
-
 addStatic :: Static -> Object -> Either String Object
 addStatic item (Object table code constants globals) =
-  case placeStatic item table constants globals of
+  case placeStatic (Just "COFF64 static section overflow for ") item table constants globals of
     Left err -> Left err
     Right (next, nextRO, nextRW) -> Right (Object next code nextRO nextRW)
 
@@ -303,7 +278,7 @@ addX86_64Positioned name visibility ready =
 
 addX86_64Static :: Static -> X86_64Object -> Either String X86_64Object
 addX86_64Static item (X86_64Object table code constants globals) =
-  case placeStatic item table constants globals of
+  case placeStatic (Just "COFF64 static section overflow for ") item table constants globals of
     Left err -> Left err
     Right (next, nextRO, nextRW) -> Right (X86_64Object next code nextRO nextRW)
 
@@ -427,7 +402,7 @@ coffSymbolsFromTable table =
         SymbolPart localsRev exportsRev importsRev nlocals npublic nimport strSize ->
           let count = nlocals + npublic + nimport
               entries = revAppend localsRev (revAppend exportsRev (revAppend importsRev []))
-              names = M.fromDistinctAscList (assignNumbers 0 nlocals (nlocals + npublic) [] ordered)
+              names = M.fromDistinctAscList (assignSymbolNumbers 0 nlocals (nlocals + npublic) ordered)
            in if count > maxOffset / symbolEntrySize || strSize < 4 || strSize > maxOffset
                 then Left "COFF64 symbol or string table too large"
                 else Right (CoffSymbols nlocals npublic count strSize entries names)
@@ -441,27 +416,6 @@ coffSymbols defs code constants globals = do
   t2 <- dataReferences t1 constants
   table <- dataReferences t2 globals
   coffSymbolsFromTable table
-
-assignNumbers :: Int -> Int -> Int -> [(String, Int)] -> [(String, Symbol)] -> [(String, Int)]
-assignNumbers local public imported acc entries =
-  seq
-    local
-    ( seq
-        public
-        ( seq
-            imported
-            ( seq
-                acc
-                ( case entries of
-                    [] -> L.reverse acc
-                    (name, symbol) : rest -> case symbol of
-                      Defined Local _ _ -> assignNumbers (local + 1) public imported ((name, local) : acc) rest
-                      Defined Exported _ _ -> assignNumbers local (public + 1) imported ((name, public) : acc) rest
-                      Undefined -> assignNumbers local public (imported + 1) ((name, imported) : acc) rest
-                )
-            )
-        )
-    )
 
 checkCodeSlices :: CodeChunks -> IO (Either String ())
 checkCodeSlices chunks = case chunks of

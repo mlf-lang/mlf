@@ -58,27 +58,10 @@ addEncoded name visibility encode (Object table code constants globals) =
           Right encoded -> Right (Object next encoded constants globals)
 
 addStatic :: Static -> Object -> Either String Object
-addStatic (Static name visibility section alignment payload) (Object table code constants globals) =
-  let place index (Blob size boundary chunks refs) =
-        let offset = alignTo size alignment
-            newBoundary = if boundary < alignment then alignment else boundary
-         in case define name (Defined visibility index offset) table of
-              Left err -> Left err
-              Right next -> case fields offset newBoundary chunks refs payload of
-                Left err -> Left ("static " ++ name ++ " " ++ err)
-                Right blob -> case blob of
-                  Blob total _ _ _ ->
-                    if total == offset
-                      then Left ("empty static definition " ++ name)
-                      else
-                        if index == 2
-                          then Right (Object next code blob globals)
-                          else Right (Object next code constants blob)
-   in if alignment < 1 || alignment > 16 || andInt alignment (alignment - 1) /= 0
-        then Left ("invalid static alignment for " ++ name)
-        else case section of
-          ReadOnly -> place 2 constants
-          Writable -> place 3 globals
+addStatic item (Object table code constants globals) =
+  case placeStatic Nothing item table constants globals of
+    Left err -> Left err
+    Right (next, nextRO, nextRW) -> Right (Object next code nextRO nextRW)
 
 -- Resolve references after the last definition. This includes forward
 -- references from text to data, mutually recursive functions and imported
@@ -104,39 +87,15 @@ symbols defs code constants globals = do
   t1 <- references defs code
   t2 <- dataReferences t1 constants
   table <- dataReferences t2 globals
-  let local entry = case L.snd entry of
-        Defined Local _ _ -> True
-        _ -> False
-      exported entry = case L.snd entry of
-        Defined Exported _ _ -> True
-        _ -> False
-      imported entry = case L.snd entry of
-        Undefined -> True
-        _ -> False
-      ordered = M.toAscList table
-      locals = L.filter local ordered
-      exports = L.filter exported ordered
-      imports = L.filter imported ordered
-      entries = L.append locals (L.append exports imports)
-      nlocals = L.length locals
-      npublic = L.length exports
+  let ordered = M.toAscList table
       count = M.size table
       size = L.foldlStrict (\n entry -> n + 2 + stringUtf8Length (L.fst entry)) 1 ordered
-      names = M.fromDistinctAscList (symbolNumbers 0 nlocals (nlocals + npublic) ordered)
-   in if count > 16777216 || size > maxOffset
-        then Left "Mach-O symbol table too large"
-        else Right (Symbols nlocals npublic count (alignTo size 8) entries names)
-
--- The symbol map already has a total key order. Assign one increasing
--- counter per Mach-O group while preserving that order, so its index
--- can be built linearly without repeated long symbol comparisons.
-symbolNumbers :: Int -> Int -> Int -> [(String, Symbol)] -> [(String, Int)]
-symbolNumbers local public imported entries = case entries of
-  [] -> []
-  (name, symbol) : rest -> case symbol of
-    Defined Local _ _ -> (name, local) : symbolNumbers (local + 1) public imported rest
-    Defined Exported _ _ -> (name, public) : symbolNumbers local (public + 1) imported rest
-    Undefined -> (name, imported) : symbolNumbers local public (imported + 1) rest
+   in case groupSymbols ordered of
+        SymbolGroups nlocals npublic entries ->
+          let names = M.fromDistinctAscList (assignSymbolNumbers 0 nlocals (nlocals + npublic) ordered)
+           in if count > 16777216 || size > maxOffset
+                then Left "Mach-O symbol table too large"
+                else Right (Symbols nlocals npublic count (alignTo size 8) entries names)
 
 -- The four load commands occupy 440 bytes after mach_header_64. Leave
 -- eight bytes of padding so each 16-byte aligned symbol also has an

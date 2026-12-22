@@ -169,38 +169,15 @@ addX86_64Encoded name visibility encode (X86_64Object table code constants globa
           Left err -> Left ("x86_64 function " ++ name ++ " " ++ err)
           Right encoded -> Right (X86_64Object next encoded constants globals)
 
-placeStatic :: Static -> Map String Symbol -> Blob -> Blob -> Either String (Map String Symbol, Blob, Blob)
-placeStatic (Static name visibility section alignment payload) table constants globals =
-  let place index (Blob size boundary chunks refs) =
-        let offset = alignTo size alignment
-            newBoundary = if boundary < alignment then alignment else boundary
-         in case define name (Defined visibility index offset) table of
-              Left err -> Left err
-              Right next -> case fields offset newBoundary chunks refs payload of
-                Left err -> Left ("static " ++ name ++ " " ++ err)
-                Right blob -> case blob of
-                  Blob total _ _ _ ->
-                    if total == offset
-                      then Left ("empty static definition " ++ name)
-                      else
-                        if index == 2
-                          then Right (next, blob, globals)
-                          else Right (next, constants, blob)
-   in if alignment < 1 || alignment > 16 || andInt alignment (alignment - 1) /= 0
-        then Left ("invalid static alignment for " ++ name)
-        else case section of
-          ReadOnly -> place 2 constants
-          Writable -> place 3 globals
-
 addStatic :: Static -> Object -> Either String Object
 addStatic item (Object table code constants globals) =
-  case placeStatic item table constants globals of
+  case placeStatic Nothing item table constants globals of
     Left err -> Left err
     Right (next, nextRO, nextRW) -> Right (Object next code nextRO nextRW)
 
 addX86_64Static :: Static -> X86_64Object -> Either String X86_64Object
 addX86_64Static item (X86_64Object table code constants globals) =
-  case placeStatic item table constants globals of
+  case placeStatic Nothing item table constants globals of
     Left err -> Left err
     Right (next, nextRO, nextRW) -> Right (X86_64Object next code nextRO nextRW)
 
@@ -251,28 +228,15 @@ elfSymbolsFromTable :: Bool -> Map String Symbol -> Either String ElfSymbols
 elfSymbolsFromTable emitArm64Mapping table =
   let mappingCount = if emitArm64Mapping then 1 else 0
       mappingStrBytes = if emitArm64Mapping then 3 else 0
-      local entry = case L.snd entry of
-        Defined Local _ _ -> True
-        _ -> False
-      exported entry = case L.snd entry of
-        Defined Exported _ _ -> True
-        _ -> False
-      imported entry = case L.snd entry of
-        Undefined -> True
-        _ -> False
       ordered = M.toAscList table
-      locals = L.filter local ordered
-      exports = L.filter exported ordered
-      imports = L.filter imported ordered
-      entries = L.append locals (L.append exports imports)
-      nlocals = L.length locals
-      npublic = L.length exports
       count = M.size table
       strSize = L.foldlStrict (\n entry -> n + 1 + stringUtf8Length (L.fst entry)) (1 + mappingStrBytes) ordered
-      names = M.fromDistinctAscList (assignNumbers (1 + mappingCount) (1 + mappingCount + nlocals) (1 + mappingCount + nlocals + npublic) [] ordered)
-   in if count + mappingCount > 16777215 || strSize > maxOffset
-        then Left "ELF64 symbol table too large"
-        else Right (ElfSymbols mappingCount nlocals npublic count strSize entries names)
+   in case groupSymbols ordered of
+        SymbolGroups nlocals npublic entries ->
+          let names = M.fromDistinctAscList (assignSymbolNumbers (1 + mappingCount) (1 + mappingCount + nlocals) (1 + mappingCount + nlocals + npublic) ordered)
+           in if count + mappingCount > 16777215 || strSize > maxOffset
+                then Left "ELF64 symbol table too large"
+                else Right (ElfSymbols mappingCount nlocals npublic count strSize entries names)
 
 elfSymbols :: Bool -> Map String Symbol -> Fixups -> DataFixups -> DataFixups -> Either String ElfSymbols
 elfSymbols emitArm64Mapping defs code constants globals = do
@@ -280,27 +244,6 @@ elfSymbols emitArm64Mapping defs code constants globals = do
   t2 <- dataReferences t1 constants
   table <- dataReferences t2 globals
   elfSymbolsFromTable emitArm64Mapping table
-
-assignNumbers :: Int -> Int -> Int -> [(String, Int)] -> [(String, Symbol)] -> [(String, Int)]
-assignNumbers local public imported acc entries =
-  seq
-    local
-    ( seq
-        public
-        ( seq
-            imported
-            ( seq
-                acc
-                ( case entries of
-                    [] -> L.reverse acc
-                    (name, symbol) : rest -> case symbol of
-                      Defined Local _ _ -> assignNumbers (local + 1) public imported ((name, local) : acc) rest
-                      Defined Exported _ _ -> assignNumbers local (public + 1) imported ((name, public) : acc) rest
-                      Undefined -> assignNumbers local public (imported + 1) ((name, imported) : acc) rest
-                )
-            )
-        )
-    )
 
 putCode :: ByteArray -> Int -> CodeWords -> IO ()
 putCode out end words = case words of

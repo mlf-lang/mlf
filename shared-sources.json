@@ -299,6 +299,16 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.NCG.Defer",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Defer.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.LinearScan",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/LinearScan.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.NCG.MachO",
       "path": "libraries/mlf-llvm/Bootstrap/NCG/MachO.hs",
       "role": "implementation"

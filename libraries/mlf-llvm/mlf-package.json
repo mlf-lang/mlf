@@ -25,6 +25,8 @@
       "Bootstrap.NCG.Arm64.Select": "Bootstrap/NCG/Arm64/Select.hs",
       "Bootstrap.NCG.Target": "Bootstrap/NCG/Target.hs",
       "Bootstrap.NCG.Binary": "Bootstrap/NCG/Binary.hs",
+      "Bootstrap.NCG.Defer": "Bootstrap/NCG/Defer.hs",
+      "Bootstrap.NCG.LinearScan": "Bootstrap/NCG/LinearScan.hs",
       "Bootstrap.NCG.MachO": "Bootstrap/NCG/MachO.hs",
       "Bootstrap.NCG.ELF": "Bootstrap/NCG/ELF.hs",
       "Bootstrap.NCG.COFF": "Bootstrap/NCG/COFF.hs",

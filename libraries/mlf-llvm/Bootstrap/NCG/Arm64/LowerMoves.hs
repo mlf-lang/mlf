@@ -155,16 +155,53 @@ replaceSource :: Place -> Transfer -> Transfer
 replaceSource old t = case t of
   Transfer d _ -> if reads old t then Transfer d (At (Register (X 17))) else t
 
+appendRev :: forall a. [a] -> [a] -> [a]
+appendRev acc xs = L.foldlStrict (\ys y -> y : ys) acc xs
+
+mapStrict :: forall a b. (a -> b) -> [a] -> [b]
+mapStrict f xs = L.reverse (L.foldlStrict (\acc x -> let y = f x in seq y (y : acc)) [] xs)
+
+filterStrict :: forall a. (a -> Bool) -> [a] -> [a]
+filterStrict keep xs = L.reverse (L.foldlStrict (\acc x -> if keep x then x : acc else acc) [] xs)
+
+data SplitReady = NoReady | FoundReady [Transfer] Transfer [Transfer]
+
+-- Strictly tail-recursive prefix scan avoiding non-tail L.break/L.span.
+splitReady :: (Transfer -> Bool) -> [Transfer] -> [Transfer] -> SplitReady
+splitReady isReady revBefore remaining =
+  seq
+    revBefore
+    ( case remaining of
+        [] -> NoReady
+        op : after ->
+          if isReady op
+            then FoundReady revBefore op after
+            else splitReady isReady (op : revBefore) after
+    )
+
+-- Strictly tail-recursive parallel move scheduler.
+-- x16 may hold an indirect target throughout argument setup. x8 and
+-- x9 are memory/address scratch. x17 is reserved for an entire cycle,
+-- including cycles involving SIMD values and stack slots.
 schedule :: [Transfer] -> [A64Inst]
-schedule todo = case todo of
-  [] -> []
-  Transfer first _ : _ ->
-    let ready (Transfer dst _) = L.not (L.any (reads dst) todo)
-     in case L.break ready todo of
-          (before, op : after) -> L.append (transfer op) (schedule (L.append before after))
-          (_, []) ->
-            let save = load (X 17) (At first)
-             in L.append save (schedule (L.map (replaceSource first) todo))
+schedule initial = L.reverse (go [] initial)
+  where
+    go rev todo =
+      seq
+        rev
+        ( case todo of
+            [] -> rev
+            Transfer first _ : _ ->
+              let ready (Transfer dst _) = L.not (L.any (reads dst) todo)
+               in case splitReady ready [] todo of
+                    FoundReady revBefore op after ->
+                      let rest = appendRev after revBefore
+                       in seq rest (go (appendRev rev (transfer op)) rest)
+                    NoReady ->
+                      let save = load (X 17) (At first)
+                          replaced = mapStrict (replaceSource first) todo
+                       in seq replaced (go (appendRev rev save) replaced)
+        )
 
 -- Short parallel copies dominate calls and block edges. Keep source
 -- order where possible and use the same cycle register as the scheduler.
@@ -188,7 +225,7 @@ parallel moves = case moves of
   [] -> []
   [a] -> if needed a then transfer a else []
   [a, b] -> transferPair a b
-  _ -> schedule (L.filter needed moves)
+  _ -> schedule (filterStrict needed moves)
 
 copyGroup :: Env -> [(A64Reg, Operand)] -> [A64Inst]
 copyGroup env moves =
