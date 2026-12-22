@@ -1511,6 +1511,115 @@ static MLF_NOINLINE void test_x86_64_unmangled_rbp_root(void) {
     printf("    PASS (direct injection + neg controls; x86_64 trampoline where supported; final live=0)\n");
 }
 
+static MLF_NOINLINE void test_lever_r1_same_chunk_mark_body(void) {
+    root_clear();
+
+    /* Allocate parent + same-chunk child in chunk A. */
+    MockObj *same_leaf = (MockObj *)old_alloc_obj(sizeof(MockObj));
+    same_leaf->tag = MOCK_LEAF;
+    same_leaf->payload = 0x11112222u;
+    MockObj *parent = (MockObj *)old_alloc_obj(sizeof(MockObj));
+    parent->tag = MOCK_NODE;
+    parent->child = same_leaf;
+    OldChunkHeader *ch_a = (OldChunkHeader *)((uintptr_t)parent & ~(uintptr_t)OLD_CHUNK_MASK);
+    assert(((uintptr_t)same_leaf & ~(uintptr_t)OLD_CHUNK_MASK) == (uintptr_t)ch_a);
+
+    /* Direct negative checks: header addresses (< 64 KiB), immediates, NULL, misaligned,
+     * and >48-bit addresses MUST be rejected before setting any mark bit or pushing. */
+    old_flush_all_active_pools();
+    memset(ch_a->mark_bits, 0, sizeof ch_a->mark_bits);
+    size_t top_before = old_mark_top;
+    old_mark_obj_ptr((const char *)ch_a + 16u);
+    old_mark_obj_ptr((const char *)ch_a + OLD_CHUNK_HEADER_SIZE - 16u);
+    old_mark_obj_ptr(NULL);
+    old_mark_obj_ptr((const void *)((uintptr_t)same_leaf | 1u));
+    old_mark_obj_ptr((const void *)((uintptr_t)same_leaf | 2u));
+    old_mark_obj_ptr((const void *)((uintptr_t)same_leaf | 4u));
+    old_mark_obj_ptr((const void *)((uintptr_t)same_leaf | 8u));
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    old_mark_obj_ptr((const void *)((uintptr_t)same_leaf | (UINT64_C(1) << 48)));
+#endif
+    assert(old_mark_top == top_before);
+    for (size_t w = 0; w < (OLD_HEADER_SPANS * OLD_SPAN_BITMAP_WORDS); ++w) {
+        assert(ch_a->mark_bits[w] == 0u);
+    }
+
+    /* Force a second 2 MiB chunk B for a cross-chunk child, plus a Large OBJ child. */
+    void **filler = (void **)old_alloc_ptr_array(1400u);
+    MockObj *cross_leaf = NULL;
+    for (size_t i = 0; i < 1400u; ++i) {
+        MockObj *o = (MockObj *)old_alloc_obj(2048u);
+        o->tag = MOCK_LEAF;
+        o->payload = 0x33330000u + (uint64_t)i;
+        filler[i] = o;
+        if (!cross_leaf && ((uintptr_t)o & ~(uintptr_t)OLD_CHUNK_MASK) != (uintptr_t)ch_a) {
+            cross_leaf = o;
+        }
+    }
+    assert(cross_leaf != NULL);
+    assert(((uintptr_t)cross_leaf & ~(uintptr_t)OLD_CHUNK_MASK) != (uintptr_t)ch_a);
+
+    MockObj *large_leaf = (MockObj *)old_alloc_obj(OLD_MAX_SMALL_SIZE + 8192u);
+    large_leaf->tag = MOCK_LEAF;
+    large_leaf->payload = 0x44445555u;
+
+    /* Build a fan-out of 64 same-chunk chains + cross-chunk + large edges under tiny mark cap. */
+    void **fan = (void **)old_alloc_ptr_array(66u);
+    for (size_t i = 0; i < 64u; ++i) {
+        MockObj *tail = (MockObj *)old_alloc_obj(sizeof(MockObj));
+        tail->tag = MOCK_LEAF;
+        tail->payload = 0x55000000u + (uint64_t)i;
+        MockObj *head = (MockObj *)old_alloc_obj(sizeof(MockObj));
+        head->tag = MOCK_NODE;
+        head->child = tail;
+        fan[i] = head;
+    }
+    MockObj *cross_parent = (MockObj *)old_alloc_obj(sizeof(MockObj));
+    cross_parent->tag = MOCK_NODE;
+    cross_parent->child = cross_leaf;
+    MockObj *large_parent = (MockObj *)old_alloc_obj(sizeof(MockObj));
+    large_parent->tag = MOCK_NODE;
+    large_parent->child = large_leaf;
+    fan[64] = cross_parent;
+    fan[65] = large_parent;
+
+    root_add(parent, OLD_SPAN_OBJ);
+    root_add(fan, OLD_SPAN_PTR_ARRAY);
+    (void)filler; /* filler itself is unrooted; only cross_leaf is kept via cross_parent! */
+
+    old_mark_hard_cap = 16u;
+    old_mark_cap = 0u;
+    old_sys_free(old_mark_stack);
+    old_mark_stack = NULL;
+
+    uint64_t ov_before = old_stats.mark_overflows;
+    clean_collect();
+    assert(old_stats.mark_overflows > ov_before);
+    assert(same_leaf->payload == 0x11112222u);
+    assert(cross_leaf->tag == MOCK_LEAF && (cross_leaf->payload & 0xFFFF0000u) == 0x33330000u);
+    assert(large_leaf->payload == 0x44445555u);
+    for (size_t i = 0; i < 64u; ++i) {
+        MockObj *head = (MockObj *)fan[i];
+        assert(head->tag == MOCK_NODE && head->child->tag == MOCK_LEAF);
+        assert(head->child->payload == 0x55000000u + (uint64_t)i);
+    }
+
+    old_mark_hard_cap = 0u;
+    root_clear();
+}
+
+static MLF_NOINLINE void test_lever_r1_header_guard_and_overflow(void) {
+    printf("[14] Testing Lever R1 old_mark_obj_ptr header rejection and overflow convergence...\n");
+    root_clear();
+    clean_collect();
+    assert(old_stats.live_bytes == 0u);
+    test_lever_r1_same_chunk_mark_body();
+    scrub_stack_frame();
+    clean_collect();
+    assert(old_stats.live_bytes == 0u);
+    printf("    PASS (header base+16 rejected, same/cross/large + forced overflow converged, final live=0)\n");
+}
+
 int main(int argc, char **argv) {
     OldGenHooks hooks;
     memset(&hooks, 0, sizeof hooks);
@@ -1581,6 +1690,8 @@ int main(int argc, char **argv) {
     test_pr_r1_bitmap_cursor();
     scrub_stack_frame();
     test_x86_64_unmangled_rbp_root();
+    scrub_stack_frame();
+    test_lever_r1_header_guard_and_overflow();
     clean_collect();
     assert(old_stats.live_bytes == 0u);
     assert(g_pre_major_calls > 0u);

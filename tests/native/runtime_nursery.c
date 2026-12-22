@@ -15,13 +15,24 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+#include <errno.h>
 #include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#include <windows.h>
 #endif
 
 extern void mlf_nursery_collect_for_test(void);
 extern void mlf_nursery_collect_with_masked_rbp_for_test(uintptr_t masked_rbp, uintptr_t mask);
+extern void mlf_nursery_geometry_for_test(size_t *out_block_size, size_t *out_os_page_size,
+                                          size_t *out_protect_unit, int *out_verify);
+extern void mlf_nursery_grow_for_test(size_t target_blocks);
+extern void mlf_oldgen_set_mark_hard_cap_for_test(size_t cap);
+extern uint64_t mlf_oldgen_mark_overflows_for_test(void);
+extern void mlf_oldgen_collect_no_pre_minor_for_test(void);
 
 #if defined(MLF_ALLOCATION_AUDIT)
 static size_t nursery_audit_ctors;
@@ -46,6 +57,10 @@ static inline int64_t rd_small(MlfValue *v) {
     require(((uintptr_t)v & 1u) == 1u, "expected small tagged integer");
     return (int64_t)(intptr_t)v >> 1;
 }
+
+static inline void *untag_val(MlfValue *v);
+static inline int is_nursery_addr(const void *p);
+static void scrub_stack_16kb(void);
 
 static inline void *untag_val(MlfValue *v) {
     return (void *)((uintptr_t)v & ~(uintptr_t)15u);
@@ -74,6 +89,12 @@ static MlfValue *g_roots[32];
 #else
 #define NOINLINE
 #endif
+
+static const uintptr_t k_r1_ptr_mask = (uintptr_t)UINT64_C(0xA5A5A5A55A5A5A5A);
+
+static NOINLINE int r1_matches_masked_ptr(const void *v, uintptr_t masked, uintptr_t mask) {
+    return (((uintptr_t)v) ^ mask) == masked;
+}
 
 static NOINLINE void churn_nursery(size_t iters) {
     for (size_t i = 0; i < iters; ++i) {
@@ -490,7 +511,9 @@ static MlfValue *tenured_thunk_returns_young_cb(MlfEnv *env, MlfValue *ignored) 
     return mlf_constructor2(122, inner, mk_small(12222));
 }
 
-static NOINLINE void test12_block_tenured_helper(MlfValue *tenured_thunk, MlfValue *tenured_val) {
+static NOINLINE void test12_block_tenured_helper(void) {
+    MlfValue *tenured_thunk = mlf_thunk(tenured_thunk_returns_young_cb, NULL);
+    MlfValue *tenured_val = mlf_constructor1(120, mk_small(12012));
     for (int r = 0; r < 18; ++r) {
         churn_nursery(3000);
         mlf_nursery_collect_for_test();
@@ -505,20 +528,41 @@ static NOINLINE void test12_block_tenured_helper(MlfValue *tenured_thunk, MlfVal
     churn_nursery(60000);
 }
 
-static NOINLINE void test12_block_tenured(void) {
-    MlfValue *t_thunk = mlf_thunk(tenured_thunk_returns_young_cb, NULL);
-    MlfValue *t_val = mlf_constructor1(120, mk_small(12012));
-    test12_block_tenured_helper(t_thunk, t_val);
-    t_thunk = NULL;
-    t_val = NULL;
-    churn_nursery(100000);
-    mlf_gc_collect();
-    churn_nursery(60000);
-
+static NOINLINE uintptr_t test12_prepare_indirect_to_tenured_masked(uintptr_t mask) {
     MlfValue *v0 = mlf_st_read_array(g_roots[15], mk_small(0));
     MlfValue *v63 = mlf_st_read_array(g_roots[15], mk_small(63));
     require(mlf_tag(v0) == 120 && rd_small(mlf_field(v0, 0)) == 12012, "old->tenured slot 0");
     require(mlf_tag(v63) == 120 && rd_small(mlf_field(v63, 0)) == 12012, "old->tenured slot 63");
+    if (!is_nursery_addr(v0)) return 0u;
+    /* v0 survived unwind + scrub + Minor GC without stack refs -> genuinely BLOCK_TENURED.
+     * Build a fresh movable INDIRECT -> v0 in a different block and return ONLY the
+     * masked address so test12_block_tenured never holds a raw nursery pointer across GC. */
+    MlfValue *h = mlf_hole();
+    mlf_fill(h, v0);
+    g_roots[17] = h;
+    return ((uintptr_t)v0) ^ mask;
+}
+
+static NOINLINE void test12_block_tenured(void) {
+    test12_block_tenured_helper();
+    scrub_stack_16kb();
+    churn_nursery(100000);
+    mlf_gc_collect();
+    churn_nursery(60000);
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+
+    uintptr_t ten_masked = test12_prepare_indirect_to_tenured_masked(k_r1_ptr_mask);
+    if (ten_masked != 0u) {
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        require(r1_matches_masked_ptr(g_roots[17], ten_masked, k_r1_ptr_mask) &&
+                is_nursery_addr(g_roots[17]),
+                "INDIRECT->BLOCK_TENURED must fold to exact tenured address in nursery");
+        require(mlf_tag(g_roots[17]) == 120 && rd_small(mlf_field(g_roots[17], 0)) == 12012,
+                "INDIRECT->BLOCK_TENURED payload intact");
+        g_roots[17] = NULL;
+    }
 
     MlfValue *memo = mlf_force(g_roots[16]);
     require(mlf_tag(memo) == 122, "tenured->young memo tag");
@@ -626,31 +670,51 @@ static NOINLINE void scrub_stack_16kb(void) {
     for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = 0;
 }
 
-static NOINLINE size_t pin_all_blocks_and_allocate(void) {
+static NOINLINE size_t pin_all_blocks_and_allocate(size_t *out_total_blocks) {
     MlfValue * volatile stack_pins[1024];
-    for (size_t i = 0; i < 1024; ++i) stack_pins[i] = NULL;
+    char *seen_blks[1024];
+    for (size_t i = 0; i < 1024; ++i) {
+        stack_pins[i] = NULL;
+        seen_blks[i] = NULL;
+    }
 
     mlf_nursery_collect_for_test();
+    size_t blk_sz = 0u;
+    mlf_nursery_geometry_for_test(&blk_sz, NULL, NULL, NULL);
+    require(blk_sz >= 1024u, "valid nursery block size in saturation test");
+    size_t total_blocks = (size_t)mlf_nursery_span / blk_sz;
+    if (out_total_blocks) *out_total_blocks = total_blocks;
+
     size_t pinned_n = 0;
+    size_t max_pad = blk_sz / 16u + 4u;
     for (size_t i = 0; i < 1024; ++i) {
         MlfValue *pin = mlf_constructor1(140, mk_small((int64_t)i));
-        stack_pins[pinned_n++] = pin;
         char *cur_blk = mlf_nursery_fast.block_start;
         if (!cur_blk) break;
-        for (int pad = 0; pad < 256 && mlf_nursery_fast.block_start == cur_blk; ++pad) {
-            (void)mlf_constructor2(142, mk_small(pad), mk_small((int64_t)i));
+        /* Verify every pin lands in a strictly distinct block. */
+        int dup = 0;
+        for (size_t k = 0; k < pinned_n; ++k) {
+            if (seen_blks[k] == cur_blk) { dup = 1; break; }
+        }
+        require(!dup, "pin_all_blocks_and_allocate reused a block instead of advancing");
+        seen_blks[pinned_n] = cur_blk;
+        stack_pins[pinned_n++] = pin;
+        for (size_t pad = 0; pad < max_pad && mlf_nursery_fast.block_start == cur_blk; ++pad) {
+            (void)mlf_constructor2(142, mk_small((int64_t)pad), mk_small((int64_t)i));
         }
         if (!mlf_nursery_fast.block_start) break;
     }
 
     /* Trigger minor GC while every block is pinned on this stack frame. */
+    require(pinned_n > 0u, "saturation test must pin at least one nursery block");
     mlf_nursery_collect_for_test();
     require(mlf_nursery_fast.cursor == NULL && mlf_nursery_fast.limit == NULL,
             "saturated nursery must enter old-gen bypass mode");
 
-    /* Allocate >1 MiB (32,000 objects, crossing multiple bypass cooldown windows)
-     * while 100% of nursery blocks remain pinned; link Old-Gen bypass objects
+    /* Allocate ~1 MiB (32,000 x 32 B = 1,024,000 B, crossing multiple bypass cooldown
+     * windows) while 100% of nursery blocks remain pinned; link Old-Gen bypass objects
      * directly to pinned nursery targets to stress remset_fresh_old + remset. */
+    size_t old_before_bypass = mlf_gc_total_alloc_bytes();
     MlfValue *list = mlf_constructor(0, 0);
     for (int i = 0; i < 2000; ++i) {
         for (int j = 0; j < 15; ++j) {
@@ -660,6 +724,9 @@ static NOINLINE size_t pin_all_blocks_and_allocate(void) {
         list = mlf_constructor2(141, pinned_ref, list);
         if (i == 1000) mlf_gc_collect();
     }
+    require(mlf_gc_total_alloc_bytes() >= old_before_bypass + 900u * 1024u,
+            "saturated bypass must allocate directly in Old-Gen");
+    require(!is_nursery_addr(list), "bypass list head must live in Old-Gen");
     g_roots[18] = list;
 
     for (size_t i = 0; i < pinned_n; ++i) {
@@ -674,8 +741,11 @@ static NOINLINE void test14_deep_stack_pin_saturation(void) {
     if (mlf_nursery_span == 0 || mlf_nursery_span > 2u * 1024u * 1024u) {
         return;
     }
-    size_t pinned_n = pin_all_blocks_and_allocate();
-    require(pinned_n >= 128, "expected to pin nursery blocks to saturation");
+    size_t total_blocks = 0u;
+    size_t pinned_n = pin_all_blocks_and_allocate(&total_blocks);
+    size_t min_unique = (total_blocks * 3u) / 4u + 1u;
+    if (min_unique > 1024u) min_unique = 1024u;
+    require(pinned_n >= min_unique, "expected to pin >=75% of distinct nursery blocks to saturation");
 
     /* Unwind and scrub dead stack words, then verify automatic recovery from
      * bypass cooldown back to fast bump-pointer nursery allocation. */
@@ -1579,14 +1649,14 @@ static void check_nursery_sizing_child(const char *init_heap,
         if (nursery_mb) setenv("MLF_NURSERY_MB", nursery_mb, 1);
         if (api_cap_bytes > 0u) mlf_gc_set_max_heap_bytes(api_cap_bytes);
         (void)mlf_env_new(1);
-#if defined(__APPLE__) && defined(__aarch64__)
-        size_t default_block_bytes = 4096u;
-#else
-        size_t default_block_bytes = 2048u;
-#endif
-        if (!mlf_nursery_fast.block_start ||
+        size_t default_block_bytes = 8192u;
+        size_t got_b = 0u, got_p = 0u, got_u = 0u;
+        int got_v = -1;
+        mlf_nursery_geometry_for_test(&got_b, &got_p, &got_u, &got_v);
+        if (got_b != default_block_bytes ||
+            !mlf_nursery_fast.block_start ||
             mlf_nursery_fast.limit != mlf_nursery_fast.block_start + default_block_bytes) {
-            fprintf(stderr, "runtime nursery: %s: unexpected default block size\n", label);
+            fprintf(stderr, "runtime nursery: %s: unexpected default block size (%zu)\n", label, got_b);
             _exit(92);
         }
         if (mlf_nursery_span != expected_span_bytes) {
@@ -3313,8 +3383,1264 @@ static NOINLINE void test30_x86_64_unmangled_rbp_minor_and_major_gc(void) {
     mlf_gc_collect();
 }
 
+/* --- Test 31: Lever R1 1-hop Nursery WHNF INDIRECT matrix (P0-3 / P1-2 / P1-3) --- */
+static NOINLINE void build_r1_ind_shared_k4(int visit_h_first,
+                                            MlfEnv *owner_a, MlfEnv *owner_b) {
+    MlfValue *h = mlf_hole();
+    MlfValue *k4 = mlf_constructor_new(260, 4);
+    void *rk = untag_val(k4);
+    wr_ptr_at(rk, 8u, h);
+    wr_ptr_at(rk, 16u, mk_small(101));
+    wr_ptr_at(rk, 24u, mk_small(102));
+    wr_ptr_at(rk, 32u, mk_small(103));
+    mlf_fill(h, k4);
+    if (mlf_nursery_span != 0) {
+        require(is_nursery_addr(h) && is_nursery_addr(k4), "shared K4 graph must start in nursery");
+    }
+    mlf_env_set(owner_a, 0, h);
+    mlf_env_set(owner_b, 0, h);
+    if (visit_h_first) {
+        g_roots[0] = h;
+        g_roots[1] = k4;
+    } else {
+        g_roots[0] = k4;
+        g_roots[1] = h;
+    }
+}
+
+/* Build a single ownerless h -> target graph in Nursery so tests can force
+ * strictly h-first (only g_roots[0]=h, zero direct root to target!) OR
+ * strictly K-first (g_roots[0]=h, g_roots[1]=target -> LIFO worklist pops
+ * target first so h hits FWD_TAG). */
+static NOINLINE void build_r1_ind_single_shape(int shape, int k_first) {
+    MlfValue *h = mlf_hole();
+    MlfValue *k = NULL;
+    switch (shape) {
+    case 1: /* Packed 1: h -> K1(h) */
+        k = mlf_constructor1(261, h);
+        break;
+    case 2: /* Packed 2: h -> K2(h, 22) */
+        k = mlf_constructor2(262, h, mk_small(22));
+        break;
+    case 3: /* Packed 3: h -> K3(h, 31, 32) */
+        k = mlf_constructor_new(263, 3);
+        wr_ptr_at(untag_val(k), 8u, h);
+        wr_ptr_at(untag_val(k), 16u, mk_small(31));
+        wr_ptr_at(untag_val(k), 24u, mk_small(32));
+        break;
+    case 4: /* Packed 4: h -> K4(h, 101, 102, 103) */
+        k = mlf_constructor_new(260, 4);
+        wr_ptr_at(untag_val(k), 8u, h);
+        wr_ptr_at(untag_val(k), 16u, mk_small(101));
+        wr_ptr_at(untag_val(k), 24u, mk_small(102));
+        wr_ptr_at(untag_val(k), 32u, mk_small(103));
+        break;
+    case 5: /* Packed 5 (slow path): h -> K5(h, 51..54) */
+        k = mlf_constructor_new(265, 5);
+        wr_ptr_at(untag_val(k), 8u, h);
+        for (size_t j = 1; j < 5; ++j) wr_ptr_at(untag_val(k), 8u + j * 8u, mk_small((int64_t)(50 + j)));
+        break;
+    case 6: /* Inline string: h -> STRING */
+        k = mlf_string("r1-ind-inline-str", 17);
+        break;
+    case 7: /* Closure aux=0 with single-capture env=h (self-cycle through closure.env) */
+        k = mlf_closure(pr_r1_dummy_cb, (MlfEnv *)h);
+        break;
+    default:
+        require(0, "unknown shape in build_r1_ind_single_shape");
+        break;
+    }
+    mlf_fill(h, k);
+    if (mlf_nursery_span != 0) {
+        require(is_nursery_addr(h) && is_nursery_addr(k), "ownerless shape must start in nursery");
+    }
+    g_roots[0] = h;
+    g_roots[1] = k_first ? k : NULL;
+}
+
+static NOINLINE void build_r1_ind_multi_cycle_deferred(void) {
+    /* 2-hop chain: h_a -> h_b -> k2b */
+    MlfValue *k2b = mlf_constructor1(266, mk_small(66));
+    MlfValue *hb = mlf_hole(); mlf_fill(hb, k2b);
+    MlfValue *ha = mlf_hole(); mlf_fill(ha, hb);
+    /* 2-cycle: c1 -> c2 -> c1 */
+    MlfValue *c1 = mlf_hole();
+    MlfValue *c2 = mlf_hole();
+    mlf_fill(c1, c2);
+    mlf_fill(c2, c1);
+    /* Deferred target: hd -> THUNK */
+    MlfValue *th = mlf_thunk(pr_r1_dummy_cb, NULL);
+    MlfValue *hd = mlf_hole(); mlf_fill(hd, th);
+
+    if (mlf_nursery_span != 0) {
+        require(is_nursery_addr(ha) && is_nursery_addr(hb) && is_nursery_addr(k2b) &&
+                is_nursery_addr(c1) && is_nursery_addr(c2) &&
+                is_nursery_addr(hd) && is_nursery_addr(th),
+                "multi/cycle/deferred shapes must start in nursery");
+    }
+    g_roots[12] = ha; g_roots[13] = hb;
+    g_roots[14] = c1; g_roots[15] = c2;
+    g_roots[16] = hd; g_roots[17] = th;
+}
+
+static NOINLINE void build_r1_ind_partial_pin(volatile uintptr_t *out_pin_k,
+                                              MlfEnv *owner1, MlfEnv *owner2) {
+    /* Pin K on stack while h (in a different granule) points to K; two Old-Gen
+     * owners point to h via write barriers. */
+    MlfValue *k = mlf_constructor1(267, mk_small(777));
+    MlfValue *h = mlf_hole();
+    mlf_fill(h, k);
+    mlf_env_set(owner1, 0, h);
+    mlf_env_set(owner2, 0, h);
+    *out_pin_k = (uintptr_t)k;
+    g_roots[20] = h;
+}
+
+static NOINLINE void build_r1_ind_unpinned_sibling_in_pinned_block(volatile uintptr_t *out_pin_anchor) {
+    /* Place pin_anchor, a 32B separator, k_sib, and h_sib -> k_sib ALL inside the
+     * exact same Nursery block; stack-pin ONLY pin_anchor so block becomes BLOCK_PINNED
+     * while k_sib's granule stays UNPINNED (exercising cst==BLOCK_PINNED && !nursery_stays). */
+    mlf_nursery_collect_for_test();
+    MlfValue *anchor = mlf_constructor1(268, mk_small(888));
+    char *blk = mlf_nursery_fast.block_start;
+    require(blk != NULL, "fresh block for unpinned-sibling test");
+    (void)mlf_constructor2(268, mk_small(0), mk_small(0)); /* separator against one-past pin */
+    MlfValue *h_sib = mlf_hole();
+    MlfValue *k_sib = mlf_constructor2(269, h_sib, mk_small(889));
+    mlf_fill(h_sib, k_sib);
+    size_t B = 0u;
+    mlf_nursery_geometry_for_test(&B, NULL, NULL, NULL);
+    uintptr_t mask = ~(uintptr_t)(B - 1u);
+    require(((uintptr_t)untag_val(anchor) & mask) == (uintptr_t)blk &&
+            ((uintptr_t)untag_val(h_sib) & mask) == (uintptr_t)blk &&
+            ((uintptr_t)untag_val(k_sib) & mask) == (uintptr_t)blk,
+            "anchor, h_sib, and k_sib must share one nursery block");
+    *out_pin_anchor = (uintptr_t)anchor;
+    g_roots[20] = h_sib; /* strictly h-first, no direct stack ref to h_sib or k_sib */
+}
+
+#if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT) && !NURSERY_TEST_HAS_ASAN
+static NOINLINE uintptr_t r1_build_single_pinned_corrupt_indirect(int whnf_tag, uintptr_t mask) {
+    /* Build ONE single INDIRECT h (no g_roots reference) pointing into reclaimed
+     * PROT_NONE BLOCK_FREE block 120 (+8 or +0), returning masked address so the
+     * caller pins h deterministically via mlf_nursery_collect_with_masked_rbp_for_test
+     * and reaches h->as.indirect strictly via kept-block trace_value_slot(). */
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    MlfValue *h = mlf_hole();
+    mlf_fill(h, (MlfValue *)(mlf_nursery_base + 120u * 8192u + (whnf_tag ? 8u : 0u)));
+    return ((uintptr_t)h) ^ mask;
+}
+
+static NOINLINE void r1_build_corrupt_indirect_roots(int mode) {
+    /* Spread 16 corrupt INDIRECT objects across 16 distinct 8 KiB blocks so an
+     * accidental conservative stack-word pin from dyld/libc above main() cannot
+     * suppress evacuation of every candidate. */
+    for (int i = 0; i < 16; ++i) {
+        MlfValue *h = mlf_hole();
+        char *blk = mlf_nursery_fast.block_start;
+        if (mode == 0) {
+            /* 1-node WHNF self-alias: cur == raw + 8 */
+            mlf_fill(h, (MlfValue *)((char *)untag_val(h) + 8u));
+            g_roots[i] = h;
+        } else if (mode == 1) {
+            /* WHNF-tagged dangling pointer into reclaimed PROT_NONE BLOCK_FREE (block 120) */
+            mlf_fill(h, (MlfValue *)(mlf_nursery_base + 120u * 8192u + 8u));
+            g_roots[i] = h;
+        } else if (mode == 2) {
+            /* Non-WHNF dangling pointer into reclaimed PROT_NONE BLOCK_FREE (block 120) */
+            mlf_fill(h, (MlfValue *)(mlf_nursery_base + 120u * 8192u));
+            g_roots[i] = h;
+        } else if (mode == 3) {
+            /* Direct corrupt 2-node WHNF-tagged cycle: a->raw(b)+8 <-> b->raw(a)+8 */
+            MlfValue *b = mlf_hole();
+            mlf_fill(h, (MlfValue *)((char *)untag_val(b) + 8u));
+            mlf_fill(b, (MlfValue *)((char *)untag_val(h) + 8u));
+            g_roots[i] = h;
+        } else {
+            /* Slow-path 2-hop entry into corrupt 2-node WHNF-tagged cycle: h0 -> a -> raw(b)+8 */
+            MlfValue *a = mlf_hole();
+            MlfValue *b = mlf_hole();
+            mlf_fill(h, a);
+            mlf_fill(a, (MlfValue *)((char *)untag_val(b) + 8u));
+            mlf_fill(b, (MlfValue *)((char *)untag_val(a) + 8u));
+            g_roots[i] = h;
+        }
+        while (mlf_nursery_fast.block_start == blk) {
+            (void)mlf_constructor2(269, mk_small(0), mk_small(0));
+        }
+    }
+}
+
+static void r1_corrupt_indirect_abort_child(int mode) {
+    unsetenv("MLF_NURSERY");
+    unsetenv("MLF_NURSERY_DISABLE");
+    unsetenv("GC_MAXIMUM_HEAP_SIZE");
+    unsetenv("GC_INITIAL_HEAP_SIZE");
+    unsetenv("MLF_OLD_GC_CAP_MB");
+    setenv("MLF_NURSERY_MB", "1", 1);
+    setenv("MLF_NURSERY_BLOCK_KB", "8", 1);
+    setenv("MLF_GC_VERIFY", "2", 1);
+    unsetenv("MLF_GC_STATS");
+    unsetenv("GC_PRINT_STATS");
+    mlf_register_roots(&g_roots[0], &g_roots[32]);
+    if (mode == 5 || mode == 6) {
+        uintptr_t masked_h = r1_build_single_pinned_corrupt_indirect(mode == 5, k_r1_ptr_mask);
+        scrub_stack_16kb();
+        mlf_nursery_collect_with_masked_rbp_for_test(masked_h, k_r1_ptr_mask);
+        _exit(0);
+    }
+    r1_build_corrupt_indirect_roots(mode);
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    _exit(0);
+}
+#endif
+
+static NOINLINE void build_r1_ind_owners_in_roots(void) {
+    MlfEnv *oa = mlf_env_new(1);
+    MlfEnv *ob = mlf_env_new(1);
+    g_roots[28] = mlf_closure(pr_r1_dummy_cb, oa);
+    g_roots[29] = mlf_closure(pr_r1_dummy_cb, ob);
+}
+
+static NOINLINE void test31_lever_r1_indirect_one_hop_and_identities(void) {
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+
+    /* 1. Independent ownerless h-first vs K-first tests for EVERY shape (1/2/3/4/5/string/closure):
+     *    - h-first has ONLY g_roots[0]=h (zero direct root to K -> strictly exercises
+     *      evacuate_nursery_indirect_whnf and verifies all child fields are traced!).
+     *    - K-first has g_roots[0]=h, g_roots[1]=K (LIFO worklist pops K first -> h hits FWD_TAG).
+     *    All identity, payload, D13 tail-zero, and exact promo-byte checks run BEFORE Major GC! */
+    static const size_t shape_expected_bytes[8] = {0u, 16u, 32u, 32u, 48u, 48u, 32u, 32u};
+    for (int k_first = 0; k_first < 2; ++k_first) {
+        for (int shape = 1; shape <= 7; ++shape) {
+            for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+            scrub_stack_16kb();
+            mlf_nursery_collect_for_test();
+            build_r1_ind_single_shape(shape, k_first);
+            scrub_stack_16kb();
+            size_t old_before = mlf_gc_total_alloc_bytes();
+            mlf_nursery_collect_for_test();
+            size_t old_delta = mlf_gc_total_alloc_bytes() - old_before;
+
+            MlfValue *r = g_roots[0];
+            if (mlf_nursery_span != 0) {
+                require(!is_nursery_addr(r), "ownerless shape must evacuate out of nursery");
+                if (k_first) {
+                    require(r == g_roots[1], "K-first h and K must fold to identical canonical ptr");
+                }
+                if (shape == 6) {
+                    /* Inline 17B string promotes exact 64B (32B STRING header + 32B SPAN_RAW buffer) */
+                    require(old_delta == 64u,
+                            "h->inline string must promote exact 64B (32B header + 32B RAW) once and h 0B");
+                } else {
+                    require(old_delta == shape_expected_bytes[shape],
+                            "ownerless h->K must promote target exact bytes once and h 0B");
+                }
+                switch (shape) {
+                case 1:
+                    require(mlf_tag(r) == 261 && mlf_field(r, 0) == r, "K1 back-edge identity");
+                    break;
+                case 2:
+                    require(mlf_tag(r) == 262 && mlf_field(r, 0) == r &&
+                            rd_small(mlf_field(r, 1)) == 22 &&
+                            rd_u64_at(untag_val(r), 24u) == 0u, "K2 back-edge + payload + D13");
+                    break;
+                case 3:
+                    require(mlf_tag(r) == 263 && mlf_field(r, 0) == r &&
+                            rd_small(mlf_field(r, 1)) == 31 && rd_small(mlf_field(r, 2)) == 32,
+                            "K3 back-edge + payload");
+                    break;
+                case 4:
+                    require(mlf_tag(r) == 260 && mlf_field(r, 0) == r &&
+                            rd_small(mlf_field(r, 1)) == 101 && rd_small(mlf_field(r, 2)) == 102 &&
+                            rd_small(mlf_field(r, 3)) == 103 &&
+                            rd_u64_at(untag_val(r), 40u) == 0u, "K4 back-edge + payload + D13");
+                    break;
+                case 5:
+                    require(mlf_tag(r) == 265 && mlf_field(r, 0) == r &&
+                            rd_small(mlf_field(r, 1)) == 51 && rd_small(mlf_field(r, 2)) == 52 &&
+                            rd_small(mlf_field(r, 3)) == 53 && rd_small(mlf_field(r, 4)) == 54,
+                            "K5 back-edge + all 4 payloads");
+                    break;
+                case 6:
+                    require(mlf_truth(mlf_prim2(12, r, mlf_string("r1-ind-inline-str", 17))),
+                            "inline string value intact before Major GC");
+                    break;
+                case 7:
+                    require(rd_ptr_at(untag_val(r), 16u) == (void *)r,
+                            "closure(env=h) back-edge identity before Major GC");
+                    break;
+                }
+            }
+            mlf_gc_collect();
+            if (shape == 6) {
+                require(mlf_truth(mlf_prim2(12, g_roots[0], mlf_string("r1-ind-inline-str", 17))),
+                        "inline string survives Major GC");
+            } else if (shape == 7) {
+                if (mlf_nursery_span != 0) {
+                    require(rd_ptr_at(untag_val(g_roots[0]), 16u) == (void *)g_roots[0],
+                            "closure(env=h) survives Major GC");
+                }
+            } else if (mlf_nursery_span != 0) {
+                require(mlf_field(g_roots[0], 0) == g_roots[0], "shape back-edge survives Major GC");
+            }
+        }
+    }
+
+    /* 2. Shared h -> K4(h, 101, 102, 103) with two Old-Gen owners + exact 48B promo delta. */
+    for (int order = 0; order < 2; ++order) {
+        for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+        build_r1_ind_owners_in_roots();
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test(); /* promote ownerA and ownerB to Old-Gen first */
+        MlfEnv *oa = (MlfEnv *)rd_ptr_at(untag_val(g_roots[28]), 16u);
+        MlfEnv *ob = (MlfEnv *)rd_ptr_at(untag_val(g_roots[29]), 16u);
+        require(!is_nursery_addr(oa) && !is_nursery_addr(ob),
+                "ownerA and ownerB must live in Old-Gen");
+
+        build_r1_ind_shared_k4(order == 0, oa, ob);
+        scrub_stack_16kb();
+        size_t old_before = mlf_gc_total_alloc_bytes();
+        mlf_nursery_collect_for_test();
+        size_t old_delta = mlf_gc_total_alloc_bytes() - old_before;
+        if (mlf_nursery_span != 0) {
+            require(old_delta == 48u, "shared h->K4(h,...) must promote K4 once (48B) and h 0B");
+            require(g_roots[0] == g_roots[1], "h and K4 must fold to identical canonical pointer");
+            require(mlf_field(g_roots[0], 0) == g_roots[0], "K4 back-edge must equal canonical K4");
+            require(mlf_env_get(oa, 0) == g_roots[0], "ownerA slot must fold to canonical K4");
+            require(mlf_env_get(ob, 0) == g_roots[0], "ownerB slot must fold to canonical K4");
+            require(rd_u64_at(untag_val(g_roots[0]), 40u) == 0u, "K4 D13 tail zero at +40");
+        }
+        require(mlf_tag(g_roots[0]) == 260 && rd_small(mlf_field(g_roots[0], 1)) == 101 &&
+                rd_small(mlf_field(g_roots[0], 2)) == 102 && rd_small(mlf_field(g_roots[0], 3)) == 103,
+                "K4 payload intact after 1-hop INDIRECT fold");
+        mlf_gc_collect();
+        if (mlf_nursery_span != 0) {
+            require(mlf_field(g_roots[0], 0) == g_roots[0] && mlf_env_get(oa, 0) == g_roots[0],
+                    "K4 identity survives Major GC");
+        } else {
+            require(mlf_force(mlf_field(g_roots[0], 0)) == mlf_force(g_roots[0]) &&
+                    mlf_force(mlf_env_get(oa, 0)) == mlf_force(g_roots[0]),
+                    "K4 force-identity survives Major GC (no nursery)");
+        }
+    }
+
+    /* 3. Multi-hop (ha->hb->K), 2-cycle (c1<->c2), and deferred target (hd->THUNK) with exact identity checks. */
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    build_r1_ind_multi_cycle_deferred();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    if (mlf_nursery_span != 0) {
+        require(!is_nursery_addr(g_roots[12]) && g_roots[12] == g_roots[13] &&
+                rd_small(mlf_field(g_roots[12], 0)) == 66, "2-hop ha->hb->K identity");
+        require(!is_nursery_addr(g_roots[14]) && g_roots[14] == g_roots[15] &&
+                (((uintptr_t)g_roots[14] & 8u) == 0u) &&
+                (uint8_t)rd_u64_at(untag_val(g_roots[14]), 0u) == 2u &&
+                rd_ptr_at(untag_val(g_roots[14]), 8u) == (void *)g_roots[14],
+                "2-cycle c1<->c2 collapses to canonical non-WHNF INDIRECT self-loop");
+        require(!is_nursery_addr(g_roots[16]) && g_roots[16] == g_roots[17] &&
+                (((uintptr_t)g_roots[16] & 8u) == 0u) &&
+                (uint8_t)rd_u64_at(untag_val(g_roots[16]), 0u) == 3u,
+                "hd->THUNK folds to exact promoted non-WHNF THUNK");
+    }
+    mlf_gc_collect();
+    if (mlf_nursery_span != 0) {
+        require(g_roots[12] == g_roots[13] && rd_small(mlf_field(g_roots[12], 0)) == 66, "2-hop survives Major");
+        require(g_roots[14] == g_roots[15] &&
+                (uint8_t)rd_u64_at(untag_val(g_roots[14]), 0u) == 2u &&
+                rd_ptr_at(untag_val(g_roots[14]), 8u) == (void *)g_roots[14], "2-cycle self-loop survives Major");
+        require(g_roots[16] == g_roots[17] && (uint8_t)rd_u64_at(untag_val(g_roots[16]), 0u) == 3u,
+                "deferred target survives Major");
+    }
+
+    /* 4. Unpinned sibling in the SAME BLOCK_PINNED block (cst == BLOCK_PINNED && !nursery_stays). */
+    if (mlf_nursery_span != 0) {
+        for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+        volatile uintptr_t pin_anchor = 0u;
+        build_r1_ind_unpinned_sibling_in_pinned_block(&pin_anchor);
+        scrub_stack_16kb();
+        size_t old_before = mlf_gc_total_alloc_bytes();
+        mlf_nursery_collect_for_test();
+        size_t old_delta = mlf_gc_total_alloc_bytes() - old_before;
+        require(is_nursery_addr((MlfValue *)pin_anchor), "anchor stays pinned in BLOCK_PINNED");
+        require(rd_small(mlf_field((MlfValue *)pin_anchor, 0)) == 888, "pinned anchor payload intact");
+        require(!is_nursery_addr(g_roots[20]) && old_delta == 32u &&
+                mlf_tag(g_roots[20]) == 269 && mlf_field(g_roots[20], 0) == g_roots[20] &&
+                rd_small(mlf_field(g_roots[20], 1)) == 889 &&
+                rd_u64_at(untag_val(g_roots[20]), 24u) == 0u,
+                "unpinned sibling in BLOCK_PINNED must fold via 1-hop WHNF path (exact 32B)");
+        pin_anchor = 0u;
+        mlf_gc_collect();
+        require(mlf_field(g_roots[20], 0) == g_roots[20] && rd_small(mlf_field(g_roots[20], 1)) == 889,
+                "evacuated unpinned sibling survives Major GC");
+    }
+
+    /* 5. Partial pin + two Old-Gen owners + next-GC unpin evacuation. */
+    if (mlf_nursery_span != 0) {
+        for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+        build_r1_ind_owners_in_roots();
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        MlfEnv *o1 = (MlfEnv *)rd_ptr_at(untag_val(g_roots[28]), 16u);
+        MlfEnv *o2 = (MlfEnv *)rd_ptr_at(untag_val(g_roots[29]), 16u);
+        require(!is_nursery_addr(o1) && !is_nursery_addr(o2),
+                "o1 and o2 must live in Old-Gen");
+
+        volatile uintptr_t pin_k = 0;
+        build_r1_ind_partial_pin(&pin_k, o1, o2);
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        /* Round 1: K is pinned in nursery; h folded to K; BOTH o1 & o2 retained in remset_next! */
+        require(is_nursery_addr((MlfValue *)pin_k), "K stays pinned in round 1");
+        require(mlf_env_get(o1, 0) == (MlfValue *)pin_k && mlf_env_get(o2, 0) == (MlfValue *)pin_k &&
+                g_roots[20] == (MlfValue *)pin_k,
+                "o1, o2, root20 all point to pinned K after round 1");
+        /* Round 2: unpin K -> K evacuates to Old-Gen and BOTH o1 & o2 update! */
+        pin_k = 0;
+        g_roots[20] = NULL;
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        MlfValue *p1 = mlf_env_get(o1, 0);
+        MlfValue *p2 = mlf_env_get(o2, 0);
+        require(!is_nursery_addr(p1) && p1 == p2,
+                "unpinned K evacuated and both owners updated to same Old-Gen address");
+        require(mlf_tag(p1) == 267 && rd_small(mlf_field(p1, 0)) == 777, "evacuated K payload");
+        mlf_gc_collect();
+        require(mlf_env_get(o1, 0) == p1 && rd_small(mlf_field(p1, 0)) == 777, "survives Major GC");
+    }
+
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    mlf_gc_collect();
+}
+
+/* --- Test 32: Lever R1 Real Packed Hook (same/cross/Large + both Nursery entries + overflow) --- */
+static NOINLINE void build_r1_real_packed_same_in_root0(void) {
+    /* 1. Same-chunk packed chain (64 nodes); return so stack unwinds before Minor GC. */
+    MlfValue *same = mk_small(0);
+    for (int i = 1; i <= 64; ++i) {
+        same = mlf_constructor2(270, mk_small(i), same);
+    }
+    g_roots[0] = same;
+}
+
+static NOINLINE void build_r1_real_packed_fan_in_root0(void) {
+    /* 2. Force >2.5 MiB filler into Old-Gen to reach a different 2 MiB chunk B,
+     *    then allocate cross_leaf in chunk B (filler itself is unrooted!). */
+    uintptr_t ch_a = (uintptr_t)untag_val(g_roots[0]) & ~(uintptr_t)0x1FFFFFu;
+    MlfValue *cross_leaf = NULL;
+    MlfValue *keep_filler = mk_small(0);
+    for (int i = 0; i < 1600; ++i) {
+        MlfEnv *e = mlf_env_new(256u); /* 2056 B -> Old-Gen 2560 B slot */
+        MlfValue *c = mlf_constructor_new(271, 200u); /* 1608 B -> Old-Gen 1792 B slot */
+        wr_ptr_at(untag_val(c), 8u, mk_small(8000 + i));
+        keep_filler = mlf_constructor2(272, mlf_closure(pr_r1_dummy_cb, e), keep_filler);
+        if (!cross_leaf && !is_nursery_addr(c) &&
+            (((uintptr_t)untag_val(c) & ~(uintptr_t)0x1FFFFFu) != ch_a)) {
+            cross_leaf = c;
+        }
+    }
+    (void)keep_filler;
+    require(cross_leaf != NULL, "real packed hook test must obtain a cross-chunk packed child");
+
+    /* 3. Large OBJ child (> 16 KiB -> WideConstructor in Large OBJ mapping) */
+    MlfEnv *large_fields = mlf_env_new(2100u);
+    mlf_env_set(large_fields, 0, mk_small(9001));
+    mlf_env_set(large_fields, 2099, mk_small(9002));
+    MlfValue *large_obj = mlf_constructor_fields(273, large_fields);
+
+    /* 4. Wide 48-way packed fan-out parent linking same, cross_leaf, large_obj */
+    MlfValue *fan = mlf_constructor_new(274, 48u);
+    void *rf = untag_val(fan);
+    wr_ptr_at(rf, 8u, g_roots[0]);
+    wr_ptr_at(rf, 16u, cross_leaf);
+    wr_ptr_at(rf, 24u, large_obj);
+    for (size_t i = 3; i < 48u; ++i) {
+        wr_ptr_at(rf, 8u + i * 8u, mlf_constructor1(275, mk_small((int64_t)(700 + i))));
+    }
+    g_roots[0] = fan;
+}
+
+static NOINLINE void build_r1_nursery_2mib_pair(MlfValue *old_leaf,
+                                              volatile uintptr_t *out_pin_a,
+                                              volatile uintptr_t *out_pin_b) {
+    /* Place two Nursery packed constructors in the SAME 2 MiB virtual region
+     * separated by >= 64 KiB so P0-1 (!is_large misuse) would fault/corrupt!
+     * First pick `a` with >= 128 KiB remaining before the next 2 MiB boundary
+     * so `b` is guaranteed to fit >= 64 KiB ahead in the exact same 2 MiB window. */
+    MlfValue *a = mlf_constructor2(276, mk_small(601), old_leaf);
+    uintptr_t a_addr = (uintptr_t)untag_val(a);
+    for (int pre = 0; pre < 8192 && (a_addr & (uintptr_t)0x1FFFFFu) > (uintptr_t)(2u * 1024u * 1024u - 128u * 1024u); ++pre) {
+        a = mlf_constructor2(276, mk_small(601), old_leaf);
+        a_addr = (uintptr_t)untag_val(a);
+    }
+    MlfValue *b = NULL;
+    for (int i = 0; i < 8192; ++i) {
+        MlfValue *cand = mlf_constructor2(277, a, mk_small(602));
+        uintptr_t c_addr = (uintptr_t)untag_val(cand);
+        if ((c_addr & ~(uintptr_t)0x1FFFFFu) == (a_addr & ~(uintptr_t)0x1FFFFFu) &&
+            (c_addr & (uintptr_t)0x1FFFFFu) >= 65536u &&
+            (c_addr > a_addr ? c_addr - a_addr : a_addr - c_addr) >= 65536u) {
+            b = cand;
+            break;
+        }
+    }
+    require(b != NULL, "failed to place Nursery packed pair >=64KiB apart in same 2MiB region");
+    *out_pin_a = (uintptr_t)a;
+    *out_pin_b = (uintptr_t)b;
+}
+
+static NOINLINE void test32_lever_r1_body(void) {
+    /* Part A: Real packed hook (same-chunk + cross-chunk + Large) under forced mark-stack overflow */
+    build_r1_real_packed_same_in_root0();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    require(!is_nursery_addr(g_roots[0]), "same-chunk chain head must promote to Old-Gen");
+    build_r1_real_packed_fan_in_root0();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    {
+        MlfValue *fan_same = mlf_field(g_roots[0], 0);
+        MlfValue *fan_cross = mlf_field(g_roots[0], 1);
+        require(!is_nursery_addr(g_roots[0]) && !is_nursery_addr(fan_same) && !is_nursery_addr(fan_cross),
+                "fan, same, and cross endpoints must live in Old-Gen");
+        uintptr_t ch_fan = (uintptr_t)untag_val(g_roots[0]) & ~(uintptr_t)0x1FFFFFu;
+        uintptr_t ch_same = (uintptr_t)untag_val(fan_same) & ~(uintptr_t)0x1FFFFFu;
+        uintptr_t ch_cross = (uintptr_t)untag_val(fan_cross) & ~(uintptr_t)0x1FFFFFu;
+        require(ch_same != ch_cross && (ch_fan != ch_same || ch_fan != ch_cross),
+                "fan parent must have a genuine cross-chunk packed child edge");
+    }
+    mlf_oldgen_set_mark_hard_cap_for_test(16u);
+    uint64_t ov_before = mlf_oldgen_mark_overflows_for_test();
+    scrub_stack_16kb();
+    mlf_gc_collect();
+    require(mlf_oldgen_mark_overflows_for_test() > ov_before,
+            "real packed hook test must trigger and converge mark-stack overflow");
+    require(mlf_tag(g_roots[0]) == 274, "fan parent intact");
+    MlfValue *same = mlf_field(g_roots[0], 0);
+    for (int i = 64; i >= 1; --i) {
+        require(mlf_tag(same) == 270 && rd_small(mlf_field(same, 0)) == i, "same-chunk chain intact");
+        same = mlf_field(same, 1);
+    }
+    MlfValue *cross = mlf_field(g_roots[0], 1);
+    require(mlf_tag(cross) == 271 && rd_small(mlf_field(cross, 0)) >= 8000, "cross-chunk child intact");
+    MlfValue *large_obj = mlf_field(g_roots[0], 2);
+    require(mlf_tag(large_obj) == 273 && rd_small(mlf_field(large_obj, 0)) == 9001 &&
+            rd_small(mlf_field(large_obj, 2099)) == 9002, "large OBJ child intact");
+    for (size_t i = 3; i < 48u; ++i) {
+        require(rd_small(mlf_field(mlf_field(g_roots[0], (int64_t)i), 0)) == (int64_t)(700 + i),
+                "fan leaf intact");
+    }
+
+    /* Part B: Both Nursery root-scan entries (C:2605 active path + C:2579 kept-blocks path)
+     * with two Nursery packed constructors >=64 KiB apart in the same 2 MiB region! */
+    if (mlf_nursery_span >= 256u * 1024u) {
+        /* Create an Old-Gen leaf reachable ONLY through the Nursery packed pair b -> a -> old_leaf. */
+        g_roots[2] = mlf_constructor1(278, mk_small(603));
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        MlfValue *old_leaf = g_roots[2];
+        g_roots[2] = NULL;
+        volatile uintptr_t pin_a = 0;
+        volatile uintptr_t pin_b = 0;
+        build_r1_nursery_2mib_pair(old_leaf, &pin_a, &pin_b);
+        old_leaf = NULL;
+        /* Entry 1 (C:2605): nursery_next_free_scan > 0, active Nursery blocks scanned directly! */
+        mlf_oldgen_collect_no_pre_minor_for_test();
+        require(mlf_tag((MlfValue *)pin_b) == 277 && rd_small(mlf_field((MlfValue *)pin_b, 1)) == 602 &&
+                rd_small(mlf_field(mlf_field((MlfValue *)pin_b, 0), 0)) == 601 &&
+                rd_small(mlf_field(mlf_field(mlf_field((MlfValue *)pin_b, 0), 1), 0)) == 603,
+                "Nursery packed pair + Old-Gen leaf survived active-nursery Major GC (C:2605)");
+        /* Entry 2 (C:2579): post-Minor-GC kept-blocks path (nursery_next_free_scan == 0)! */
+        mlf_nursery_collect_for_test();
+        require(is_nursery_addr((MlfValue *)pin_a) && is_nursery_addr((MlfValue *)pin_b),
+                "Nursery pair both pinned in kept blocks >=64 KiB apart");
+        mlf_gc_collect();
+        require(mlf_tag((MlfValue *)pin_b) == 277 &&
+                rd_small(mlf_field(mlf_field((MlfValue *)pin_b, 0), 0)) == 601 &&
+                rd_small(mlf_field(mlf_field(mlf_field((MlfValue *)pin_b, 0), 1), 0)) == 603,
+                "Nursery packed pair + Old-Gen leaf survived kept-blocks Major GC (C:2579)");
+        pin_a = 0;
+        pin_b = 0;
+    }
+
+    mlf_oldgen_set_mark_hard_cap_for_test(0u);
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+}
+
+static NOINLINE void test32_lever_r1_real_packed_same_chunk_and_nursery_entries(void) {
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    size_t base_live = mlf_gc_live_bytes();
+
+    test32_lever_r1_body();
+
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    require(mlf_gc_live_bytes() <= base_live + 4096u,
+            "real packed hook graph must reclaim cleanly after dropping roots");
+}
+
+/* --- Test 33: Lever R1 Multi-Page Guard, Last-Bit Pin, Growth & 2U+-1 Cap Matrix (P0-4 / P1-2) --- */
+#if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+#if !NURSERY_TEST_HAS_ASAN
+static sigjmp_buf r1_fault_jmp;
+static volatile sig_atomic_t r1_expect_fault;
+
+static void r1_fault_handler(int sig) {
+    (void)sig;
+    if (r1_expect_fault) {
+        r1_expect_fault = 0;
+        siglongjmp(r1_fault_jmp, 1);
+    }
+    _exit(99);
+}
+#endif
+
+static int r1_probe_read_faults(const volatile unsigned char *addr) {
+#if NURSERY_TEST_HAS_ASAN
+    (void)addr;
+    return 1; /* ASan owns SIGSEGV/SIGBUS */
+#else
+    struct sigaction sa, old_segv, old_bus;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = r1_fault_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &old_segv);
+    sigaction(SIGBUS, &sa, &old_bus);
+    int faulted = 0;
+    if (sigsetjmp(r1_fault_jmp, 1) == 0) {
+        r1_expect_fault = 1;
+        volatile unsigned char v = *addr;
+        (void)v;
+        r1_expect_fault = 0;
+    } else {
+        faulted = 1;
+    }
+    sigaction(SIGSEGV, &old_segv, NULL);
+    sigaction(SIGBUS, &old_bus, NULL);
+    return faulted;
+#endif
+}
+
+static NOINLINE size_t r1_place_cross_and_last_in_block(size_t B, size_t P,
+                                                        uintptr_t *out_pin_cross,
+                                                        uintptr_t *out_pin_last) {
+    mlf_nursery_collect_for_test();
+    MlfValue *first = mlf_constructor1(280, mk_small(1));
+    char *blk = mlf_nursery_fast.block_start;
+    require(blk != NULL && mlf_nursery_fast.limit == blk + B, "fresh block geometry");
+    (void)first;
+    size_t blk_off = (size_t)((uintptr_t)blk - mlf_nursery_base);
+    MlfValue *cross_obj = NULL;
+    size_t cross_target = (P < B) ? P : (B / 2u);
+    while (mlf_nursery_fast.block_start == blk &&
+           (size_t)(mlf_nursery_fast.cursor - blk) + 512u <= cross_target) {
+        (void)mlf_constructor2(281, mk_small(0), mk_small(0));
+    }
+    if (mlf_nursery_fast.block_start == blk &&
+        (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) >= 528u) {
+        MlfValue *cross = mlf_constructor_new(282, 64u);
+        void *rc = untag_val(cross);
+        wr_ptr_at(rc, 8u, mk_small(2820));
+        wr_ptr_at(rc, 8u + 63u * 8u, mk_small(2829));
+        cross_obj = cross;
+    }
+    require(cross_obj != NULL && is_nursery_addr(cross_obj),
+            "cross-page object placed inside nursery block");
+    while (mlf_nursery_fast.block_start == blk &&
+           (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) > 16u) {
+        (void)mlf_constructor1(283, mk_small(0));
+    }
+    require(mlf_nursery_fast.block_start == blk &&
+            mlf_nursery_fast.cursor == blk + B - 16u,
+            "reached exact last 16B granule of block");
+    MlfValue *last_obj = mlf_constructor1(284, mk_small(9999));
+    require((char *)untag_val(last_obj) == blk + B - 16u,
+            "last_obj landed at exact offset B-16 (last bitmap bit)");
+    *out_pin_cross = (uintptr_t)cross_obj;
+    *out_pin_last = (uintptr_t)last_obj;
+    g_roots[0] = cross_obj;
+    g_roots[1] = last_obj;
+    return blk_off;
+}
+
+static NOINLINE void r1_verify_cross_page_and_last_bit_pin(size_t B, size_t P) {
+    volatile uintptr_t pin_cross = 0u;
+    volatile uintptr_t pin_last = 0u;
+    size_t blk_off = r1_place_cross_and_last_in_block(B, P,
+                                                      (uintptr_t *)&pin_cross,
+                                                      (uintptr_t *)&pin_last);
+    /* Round 1: Both pinned on stack -> stay in nursery across Minor GC! */
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    require(is_nursery_addr((MlfValue *)pin_cross) && is_nursery_addr((MlfValue *)pin_last),
+            "cross-page and last-bit objects stayed pinned in nursery");
+    require(rd_small(mlf_field((MlfValue *)pin_cross, 0)) == 2820 &&
+            rd_small(mlf_field((MlfValue *)pin_cross, 63)) == 2829 &&
+            rd_small(mlf_field((MlfValue *)pin_last, 0)) == 9999,
+            "pinned cross-page and last-bit payloads intact");
+
+    /* Round 2: Unpin both -> evacuate to Old-Gen and re-protect EVERY OS page of blk! */
+    pin_cross = 0u;
+    pin_last = 0u;
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    require(!is_nursery_addr(g_roots[0]) && !is_nursery_addr(g_roots[1]),
+            "unpinned cross-page and last-bit objects evacuated to Old-Gen");
+    require(rd_small(mlf_field(g_roots[0], 0)) == 2820 &&
+            rd_small(mlf_field(g_roots[0], 63)) == 2829 &&
+            rd_small(mlf_field(g_roots[1], 0)) == 9999,
+            "evacuated cross-page and last-bit payloads intact");
+    /* Every OS page inside blk (first page AND last page) MUST now fault PROT_NONE! */
+    size_t pages = (B >= P) ? (B / P) : 1u;
+    for (size_t pg = 0; pg < pages; ++pg) {
+        require(r1_probe_read_faults((const volatile unsigned char *)(mlf_nursery_base + blk_off + pg * P)),
+                "freed block OS page must be PROT_NONE under VERIFY=2");
+    }
+    g_roots[0] = NULL;
+    g_roots[1] = NULL;
+}
+
+static NOINLINE size_t r1_setup_shared_page_blocks(size_t B, uintptr_t *out_pin0) {
+    mlf_nursery_collect_for_test();
+    MlfValue *p0 = mlf_constructor1(285, mk_small(505));
+    char *blk0 = mlf_nursery_fast.block_start;
+    size_t blk0_off = (size_t)((uintptr_t)blk0 - mlf_nursery_base);
+    while (mlf_nursery_fast.block_start == blk0) {
+        (void)mlf_constructor2(286, mk_small(1), mk_small(2));
+    }
+    char *blk1 = mlf_nursery_fast.block_start;
+    require(blk1 == blk0 + B, "expected sibling block 1 in same OS page");
+    (void)mlf_constructor1(287, mk_small(606));
+    *out_pin0 = (uintptr_t)p0;
+    return blk0_off;
+}
+
+static NOINLINE void r1_verify_shared_page_pin_if_p_gt_b(size_t B, size_t P) {
+    if (P <= B) return;
+    volatile uintptr_t pin0 = 0u;
+    size_t blk0_off = r1_setup_shared_page_blocks(B, (uintptr_t *)&pin0);
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    /* Block 0 is PINNED while block 1 is FREE -> shared OS page MUST stay readable! */
+    require(is_nursery_addr((MlfValue *)pin0), "block 0 stayed pinned");
+#if NURSERY_TEST_HAS_ASAN
+    {
+        volatile unsigned char v = *(const volatile unsigned char *)(mlf_nursery_base + blk0_off);
+        (void)v;
+    }
+#else
+    require(!r1_probe_read_faults((const volatile unsigned char *)(mlf_nursery_base + blk0_off)),
+            "shared OS page with pinned sibling MUST NOT be PROT_NONE");
+#endif
+    require(rd_small(mlf_field((MlfValue *)pin0, 0)) == 505, "pinned sibling payload intact");
+    /* Unpin block 0 -> BOTH blocks FREE -> shared OS page MUST now fault PROT_NONE! */
+    pin0 = 0u;
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    require(r1_probe_read_faults((const volatile unsigned char *)(mlf_nursery_base + blk0_off)),
+            "shared OS page must become PROT_NONE once all sibling blocks are FREE");
+}
+
+static NOINLINE void r1_assert_pages_fault(size_t byte_off, size_t P, size_t count, const char *msg) {
+    for (size_t pg = 0; pg < count; ++pg) {
+        require(r1_probe_read_faults((const volatile unsigned char *)(mlf_nursery_base + byte_off + pg * P)), msg);
+    }
+}
+
+static NOINLINE void r1_fill_first_two_blocks(size_t B) {
+    char *b0 = (char *)mlf_nursery_base;
+    char *b1 = (char *)(mlf_nursery_base + B);
+    (void)mlf_constructor1(288, mk_small(1));
+    while (mlf_nursery_fast.block_start == b0) {
+        (void)mlf_constructor2(289, mk_small(1), mk_small(2));
+    }
+    require(mlf_nursery_fast.block_start == b1, "expected acquisition of block 1");
+    while (mlf_nursery_fast.block_start == b1) {
+        (void)mlf_constructor2(289, mk_small(3), mk_small(4));
+    }
+}
+
+static NOINLINE void r1_reacquire_block0_and_verify(size_t P, size_t pages_per_blk) {
+    (void)mlf_constructor1(288, mk_small(9));
+    require(mlf_nursery_fast.block_start == (char *)mlf_nursery_base,
+            "expected re-acquisition of reclaimed block 0");
+#if !NURSERY_TEST_HAS_ASAN
+    for (size_t pg = 0; pg < pages_per_blk; ++pg) {
+        require(!r1_probe_read_faults((const volatile unsigned char *)(mlf_nursery_base + pg * P)),
+                "re-acquired block 0 OS page must be readable/writable under VERIFY=2");
+    }
+#else
+    (void)P;
+    (void)pages_per_blk;
+#endif
+}
+
+static void run_r1_geom_child(const char *block_kb_env, size_t expected_b, const char *label) {
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    require(pid >= 0, "fork failed in Lever R1 geom child");
+    if (pid == 0) {
+        unsetenv("MLF_NURSERY");
+        unsetenv("MLF_NURSERY_DISABLE");
+        unsetenv("MLF_NURSERY_MB");
+        unsetenv("MLF_NURSERY_BLOCK_KB");
+        unsetenv("MLF_GC_STATS");
+        unsetenv("GC_PRINT_STATS");
+        unsetenv("GC_INITIAL_HEAP_SIZE");
+        unsetenv("GC_MAXIMUM_HEAP_SIZE");
+        setenv("MLF_GC_VERIFY", "2", 1);
+        if (block_kb_env) setenv("MLF_NURSERY_BLOCK_KB", block_kb_env, 1);
+        mlf_register_roots(&g_roots[0], &g_roots[32]);
+
+        size_t B = 0u, P = 0u, U = 0u;
+        int V = 0;
+        mlf_nursery_geometry_for_test(&B, &P, &U, &V);
+        require(B == expected_b, "unexpected B in geom child");
+        require(P >= 4096u && (P & (P - 1u)) == 0u, "unexpected P in geom child");
+        require(U == (B >= P ? B : P), "unexpected U=max(B,P) in geom child");
+        require(V == 2, "expected VERIFY=2 in geom child");
+
+        /* 1. Verify EVERY OS page of block 0 & block 1 starts PROT_NONE, becomes RW on
+         *    acquire, returns to PROT_NONE after GC, and becomes RW again on reuse!
+         *    All probes run in NOINLINE scalar-offset helpers so this frame never holds
+         *    any nursery pointer that could conservatively pin block 0/1. */
+        size_t pages_per_blk = (B >= P) ? (B / P) : 1u;
+        r1_assert_pages_fault(0u, P, pages_per_blk, "initial free block 0 page must fault PROT_NONE");
+        r1_assert_pages_fault(B, P, pages_per_blk, "initial free block 1 page must fault PROT_NONE");
+        scrub_stack_16kb();
+        r1_fill_first_two_blocks(B);
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        r1_assert_pages_fault(0u, P, pages_per_blk, "reclaimed block 0 page must fault PROT_NONE");
+        r1_assert_pages_fault(B, P, pages_per_blk, "reclaimed block 1 page must fault PROT_NONE");
+        scrub_stack_16kb();
+        r1_reacquire_block0_and_verify(P, pages_per_blk);
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        r1_assert_pages_fault(0u, P, pages_per_blk, "re-reclaimed block 0 page must fault PROT_NONE");
+
+        /* 2. Cross-page object + exact last granule bit (w=15, bit=63 for 16 KiB) + unpin.
+         *    Scrub stack BEFORE entering the helper so uninitialized -O0 slots in its frame
+         *    cannot inherit mlf_nursery_base from r1_assert_pages_fault above. */
+        scrub_stack_16kb();
+        r1_verify_cross_page_and_last_bit_pin(B, P);
+
+        /* 3. Shared-page pin when P > B (macOS 16 KiB page with 8 KiB blocks). */
+        scrub_stack_16kb();
+        r1_verify_shared_page_pin_if_p_gt_b(B, P);
+
+        /* 4. Growth under VERIFY=2: grow by 4 protection units, verify new pages start PROT_NONE. */
+        size_t span_before = (size_t)mlf_nursery_span;
+        size_t blocks_before = span_before / B;
+        size_t grow_blocks = blocks_before + 4u * (U / B);
+        mlf_nursery_grow_for_test(grow_blocks);
+        require((size_t)mlf_nursery_span == span_before + 4u * U,
+                "nursery_grow_to must expand by exact whole protection units");
+        r1_assert_pages_fault(span_before, P, (4u * U) / P,
+                              "newly grown OS page must start PROT_NONE under VERIFY=2");
+
+        /* 5. Post-init tighten + recover round-trip under B=8/16 KiB + VERIFY=2. */
+        g_roots[0] = mlf_constructor1(290, mk_small(4242));
+        mlf_gc_set_max_heap_bytes(4u * 1024u * 1024u);
+        require(mlf_nursery_fast.cursor == NULL && mlf_nursery_fast.limit == NULL,
+                "post-init tighten must close fast bump");
+        require(rd_small(mlf_field(g_roots[0], 0)) == 4242, "live object survives tighten");
+        mlf_gc_set_max_heap_bytes(0u);
+        MlfValue *after_rec = mlf_constructor1(291, mk_small(5353));
+        require(is_nursery_addr(after_rec) && rd_small(mlf_field(after_rec, 0)) == 5353,
+                "nursery bump allocation must resume after uncap");
+        g_roots[0] = NULL;
+        _exit(0);
+    }
+    int status = 0;
+    pid_t wr;
+    do { wr = waitpid(pid, &status, 0); } while (wr < 0 && errno == EINTR);
+    require(wr == pid, "waitpid failed in Lever R1 geom child");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0, label);
+}
+
+static void run_r1_cap_2u_boundary_child(const char *block_kb_env, size_t B, int minus_one, const char *label) {
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    require(pid >= 0, "fork failed in Lever R1 2U boundary child");
+    if (pid == 0) {
+        unsetenv("MLF_NURSERY");
+        unsetenv("MLF_NURSERY_DISABLE");
+        unsetenv("MLF_NURSERY_MB");
+        unsetenv("MLF_GC_STATS");
+        unsetenv("GC_PRINT_STATS");
+        unsetenv("GC_INITIAL_HEAP_SIZE");
+        setenv("MLF_GC_VERIFY", "2", 1);
+        setenv("MLF_NURSERY_BLOCK_KB", block_kb_env, 1);
+        long ps = sysconf(_SC_PAGESIZE);
+        size_t P = (ps >= 4096) ? (size_t)ps : 4096u;
+        size_t U = (B >= P) ? B : P;
+        size_t cap = minus_one ? (2u * U - 1u) : (2u * U);
+        char buf[64];
+        snprintf(buf, sizeof buf, "%zu", cap);
+        setenv("GC_MAXIMUM_HEAP_SIZE", buf, 1);
+        mlf_register_roots(&g_roots[0], &g_roots[32]);
+        /* Calling mlf_nursery_geometry_for_test runs gc_start() without forcing OOM alloc. */
+        size_t got_b = 0u, got_p = 0u, got_u = 0u;
+        int got_v = 0;
+        mlf_nursery_geometry_for_test(&got_b, &got_p, &got_u, &got_v);
+        if (minus_one) {
+            if (mlf_nursery_span != 0u || mlf_nursery_fast.cursor != NULL) {
+                fprintf(stderr, "runtime nursery: %s: expected disabled nursery at cap=2U-1 (%zu), got span=%zu\n",
+                        label, cap, (size_t)mlf_nursery_span);
+                _exit(93);
+            }
+        } else {
+            if (got_b != B || got_p != P || got_u != U || got_v != 2 ||
+                (size_t)mlf_nursery_span != U) {
+                fprintf(stderr, "runtime nursery: %s: expected span=U (%zu) at cap=2U (%zu), got span=%zu\n",
+                        label, U, cap, (size_t)mlf_nursery_span);
+                _exit(94);
+            }
+            /* Verify that single protection unit is genuinely usable under VERIFY=2! */
+            MlfValue *v = mlf_constructor1(292, mk_small(77));
+            if (!is_nursery_addr(v) || rd_small(mlf_field(v, 0)) != 77) _exit(95);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    pid_t wr;
+    do { wr = waitpid(pid, &status, 0); } while (wr < 0 && errno == EINTR);
+    require(wr == pid, "waitpid failed in Lever R1 2U boundary child");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0, label);
+}
+
+static NOINLINE uintptr_t r1_pin_until_tenured_masked(uintptr_t mask) {
+    MlfValue *k_ten = mlf_constructor1(293, mk_small(9393));
+    volatile uintptr_t pin = (uintptr_t)k_ten;
+    g_roots[0] = k_ten;
+    /* With MLF_NURSERY_TENURE_AGE=2, 3 Minor GCs transition k_ten's block to BLOCK_TENURED. */
+    for (int r = 0; r < 3; ++r) {
+        mlf_nursery_collect_for_test();
+        require(is_nursery_addr((MlfValue *)pin), "k_ten stayed in nursery while tenuring");
+    }
+    uintptr_t masked = pin ^ mask;
+    pin = 0u;
+    return masked;
+}
+
+static NOINLINE void r1_build_indirect_to_tenured_in_other_block(MlfEnv *owner) {
+    MlfValue *k_ten = g_roots[0];
+    MlfValue *h = mlf_hole();
+    mlf_fill(h, k_ten);
+    size_t B = 0u;
+    mlf_nursery_geometry_for_test(&B, NULL, NULL, NULL);
+    require((((uintptr_t)untag_val(h)) & ~(uintptr_t)(B - 1u)) !=
+            (((uintptr_t)untag_val(k_ten)) & ~(uintptr_t)(B - 1u)),
+            "movable INDIRECT must live in a different block from BLOCK_TENURED target");
+    mlf_env_set(owner, 0, h);
+    g_roots[1] = h;
+}
+
+static void run_r1_tenured_indirect_child(void) {
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    require(pid >= 0, "fork failed in Lever R1 tenured INDIRECT child");
+    if (pid == 0) {
+        unsetenv("MLF_NURSERY");
+        unsetenv("MLF_NURSERY_DISABLE");
+        unsetenv("GC_MAXIMUM_HEAP_SIZE");
+        unsetenv("GC_INITIAL_HEAP_SIZE");
+        unsetenv("MLF_GC_STATS");
+        unsetenv("GC_PRINT_STATS");
+        setenv("MLF_NURSERY_MB", "1", 1);
+        setenv("MLF_NURSERY_BLOCK_KB", "8", 1);
+        setenv("MLF_NURSERY_TENURE_AGE", "2", 1);
+        setenv("MLF_NURSERY_TENURE_MAX_MB", "1", 1);
+        setenv("MLF_GC_VERIFY", "2", 1);
+        mlf_register_roots(&g_roots[0], &g_roots[32]);
+
+        uintptr_t ten_masked = r1_pin_until_tenured_masked(k_r1_ptr_mask);
+        /* Verify k_ten stays at exact address WITHOUT any raw stack pin -> true BLOCK_TENURED! */
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        require(r1_matches_masked_ptr(g_roots[0], ten_masked, k_r1_ptr_mask) &&
+                is_nursery_addr(g_roots[0]),
+                "k_ten must remain in BLOCK_TENURED after stack unpin");
+
+        build_r1_ind_owners_in_roots();
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        MlfEnv *oa = (MlfEnv *)rd_ptr_at(untag_val(g_roots[28]), 16u);
+        require(!is_nursery_addr(oa), "tenured test owner must live in Old-Gen");
+        r1_build_indirect_to_tenured_in_other_block(oa);
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        require(r1_matches_masked_ptr(g_roots[1], ten_masked, k_r1_ptr_mask) &&
+                r1_matches_masked_ptr(mlf_env_get(oa, 0), ten_masked, k_r1_ptr_mask) &&
+                is_nursery_addr(g_roots[1]),
+                "INDIRECT -> BLOCK_TENURED must fold cleanly to tenured address without moving it");
+        require(mlf_tag(g_roots[1]) == 293 && rd_small(mlf_field(g_roots[1], 0)) == 9393,
+                "BLOCK_TENURED payload intact");
+        mlf_gc_collect();
+        require(r1_matches_masked_ptr(g_roots[1], ten_masked, k_r1_ptr_mask) &&
+                r1_matches_masked_ptr(mlf_env_get(oa, 0), ten_masked, k_r1_ptr_mask) &&
+                rd_small(mlf_field(g_roots[1], 0)) == 9393,
+                "BLOCK_TENURED INDIRECT target survives Major GC");
+        _exit(0);
+    }
+    int status = 0;
+    pid_t wr;
+    do { wr = waitpid(pid, &status, 0); } while (wr < 0 && errno == EINTR);
+    require(wr == pid, "waitpid failed in Lever R1 tenured INDIRECT child");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "Lever R1 INDIRECT -> real BLOCK_TENURED VERIFY=2 child");
+}
+
+#if !NURSERY_TEST_HAS_ASAN
+static void run_r1_corrupt_indirect_abort_child(int mode, const char *label) {
+    int err_pipe[2];
+    require(pipe(err_pipe) == 0, "pipe failed for corrupt INDIRECT negative test");
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    require(pid >= 0, "fork failed for corrupt INDIRECT negative test");
+    if (pid == 0) {
+        close(err_pipe[0]);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(err_pipe[1]);
+        r1_corrupt_indirect_abort_child(mode);
+        _exit(0);
+    }
+    close(err_pipe[1]);
+    char errbuf[512];
+    size_t used = 0;
+    for (;;) {
+        ssize_t n = read(err_pipe[0], errbuf + used, sizeof(errbuf) - 1u - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        used += (size_t)n;
+        if (used >= sizeof(errbuf) - 1u) break;
+    }
+    errbuf[used] = '\0';
+    close(err_pipe[0]);
+    int status = 0;
+    pid_t wr;
+    do {
+        wr = waitpid(pid, &status, 0);
+    } while (wr < 0 && errno == EINTR);
+    require(wr == pid, "waitpid failed for corrupt INDIRECT negative test");
+    if (!(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT &&
+          strstr(errbuf, "FATAL corrupt nursery value") != NULL)) {
+        fprintf(stderr, "runtime nursery: %s (sig=%d exited=%d code=%d err=[%s])\n",
+                label, WIFSIGNALED(status) ? WTERMSIG(status) : -1,
+                WIFEXITED(status), WIFEXITED(status) ? WEXITSTATUS(status) : -1, errbuf);
+        exit(90);
+    }
+}
+#endif
+
+static void test33_lever_r1_multipage_guard_and_cap_matrix(void) {
+#if NURSERY_TEST_HAS_ASAN
+    const char *force_asan = getenv("MLF_NURSERY_FORCE_ASAN");
+    if (!force_asan || force_asan[0] != '1') return;
+#endif
+    run_r1_geom_child(NULL, 8192u, "Lever R1 default 8 KiB VERIFY=2 geometry & guard pages");
+    run_r1_geom_child("8", 8192u, "Lever R1 explicit 8 KiB VERIFY=2 geometry & guard pages");
+    run_r1_geom_child("16", 16384u, "Lever R1 explicit 16 KiB VERIFY=2 geometry & guard pages");
+    run_r1_cap_2u_boundary_child("8", 8192u, 1, "Lever R1 8 KiB cap 2U-1 disables nursery");
+    run_r1_cap_2u_boundary_child("8", 8192u, 0, "Lever R1 8 KiB cap 2U admits exact 1 unit");
+    run_r1_cap_2u_boundary_child("16", 16384u, 1, "Lever R1 16 KiB cap 2U-1 disables nursery");
+    run_r1_cap_2u_boundary_child("16", 16384u, 0, "Lever R1 16 KiB cap 2U admits exact 1 unit");
+    run_r1_tenured_indirect_child();
+#if !NURSERY_TEST_HAS_ASAN
+    run_r1_corrupt_indirect_abort_child(0, "corrupt INDIRECT cur==raw+8 must SIGABRT via nursery_corrupt_value_fail");
+    run_r1_corrupt_indirect_abort_child(1, "corrupt INDIRECT FREE+8 must SIGABRT before touching PROT_NONE page");
+    run_r1_corrupt_indirect_abort_child(2, "corrupt INDIRECT FREE+0 must SIGABRT before touching PROT_NONE page");
+    run_r1_corrupt_indirect_abort_child(3, "corrupt INDIRECT 2-node WHNF-tagged cycle (fast path) must SIGABRT");
+    run_r1_corrupt_indirect_abort_child(4, "corrupt INDIRECT 2-hop into 2-node WHNF-tagged cycle (slow path) must SIGABRT");
+    run_r1_corrupt_indirect_abort_child(5, "pinned single INDIRECT -> FREE+8 must SIGABRT via trace_value_slot before PROT_NONE");
+    run_r1_corrupt_indirect_abort_child(6, "pinned single INDIRECT -> FREE+0 must SIGABRT via trace_value_slot before PROT_NONE");
+#endif
+}
+#elif defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+static NOINLINE int win_check_pages_protect(size_t byte_off, size_t P, size_t count,
+                                            DWORD want_prot, const char *mode, const char *phase) {
+    for (size_t pg = 0; pg < count; ++pg) {
+        const void *addr = (const void *)(mlf_nursery_base + byte_off + pg * P);
+        MEMORY_BASIC_INFORMATION mbi;
+        memset(&mbi, 0, sizeof mbi);
+        SIZE_T q = VirtualQuery(addr, &mbi, sizeof mbi);
+        DWORD st = (q >= sizeof mbi) ? mbi.State : 0u;
+        DWORD pr = (q >= sizeof mbi) ? mbi.Protect : 0u;
+        /* Scrub VirtualQuery output (AllocationBase / BaseAddress) before return so no
+         * nursery pointer lingers on the caller's stack to conservatively pin blocks. */
+        SecureZeroMemory(&mbi, sizeof mbi);
+        if (q < sizeof mbi || st != MEM_COMMIT || (pr & 0xFFu) != want_prot) {
+            fprintf(stderr,
+                    "runtime nursery win-geom FAIL: mode=%s phase=%s pg=%zu off=%zu q=%zu state=0x%lx prot=0x%lx want=0x%lx\n",
+                    mode, phase, pg, byte_off, (size_t)q, (unsigned long)st,
+                    (unsigned long)pr, (unsigned long)want_prot);
+            fflush(stderr);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static NOINLINE int r1_win_fill_two_blocks(size_t B, size_t P, size_t pages, const char *mode) {
+    char *b0 = (char *)mlf_nursery_base;
+    char *b1 = (char *)(mlf_nursery_base + B);
+    (void)mlf_constructor1(288, mk_small(1));
+    if (!win_check_pages_protect(0u, P, pages, PAGE_READWRITE, mode, "fill-b0")) return 93;
+    while (mlf_nursery_fast.block_start == b0) (void)mlf_constructor2(289, mk_small(1), mk_small(2));
+    if (mlf_nursery_fast.block_start != b1) return 94;
+    if (!win_check_pages_protect(B, P, pages, PAGE_READWRITE, mode, "fill-b1")) return 95;
+    while (mlf_nursery_fast.block_start == b1) (void)mlf_constructor2(289, mk_small(3), mk_small(4));
+    return 0;
+}
+
+static NOINLINE int r1_win_reacquire_block0_rw(size_t P, size_t pages, const char *mode) {
+    (void)mlf_constructor1(288, mk_small(9));
+    if (mlf_nursery_fast.block_start != (char *)mlf_nursery_base) return 99;
+    if (!win_check_pages_protect(0u, P, pages, PAGE_READWRITE, mode, "reuse-b0")) return 100;
+    return 0;
+}
+
+static NOINLINE int r1_win_verify_cap_unit_alloc(void) {
+    MlfValue *v = mlf_constructor1(292, mk_small(77));
+    return (is_nursery_addr(v) && rd_small(mlf_field(v, 0)) == 77) ? 0 : 95;
+}
+
+static int run_win_geom_child_entry(const char *mode) {
+    mlf_register_roots(&g_roots[0], &g_roots[32]);
+    size_t B = 0u, P = 0u, U = 0u;
+    int V = 0;
+    mlf_nursery_geometry_for_test(&B, &P, &U, &V);
+    if (strcmp(mode, "cap-8-minus") == 0 || strcmp(mode, "cap-16-minus") == 0) {
+        return (mlf_nursery_span == 0u && mlf_nursery_fast.cursor == NULL) ? 0 : 93;
+    }
+    if (strcmp(mode, "cap-8-exact") == 0 || strcmp(mode, "cap-16-exact") == 0) {
+        size_t want_cap_b = (strcmp(mode, "cap-16-exact") == 0) ? 16384u : 8192u;
+        if ((size_t)mlf_nursery_span != U || B != want_cap_b || V != 2) return 94;
+        return r1_win_verify_cap_unit_alloc();
+    }
+    size_t want_b = (strcmp(mode, "16") == 0) ? 16384u : 8192u;
+    if (B != want_b || U != (B >= P ? B : P) || V != 2) return 91;
+    size_t pages = (B >= P) ? (B / P) : 1u;
+    if (!win_check_pages_protect(0u, P, pages, PAGE_NOACCESS, mode, "init-b0") ||
+        !win_check_pages_protect(B, P, pages, PAGE_NOACCESS, mode, "init-b1")) return 92;
+    scrub_stack_16kb();
+    int frc = r1_win_fill_two_blocks(B, P, pages, mode);
+    if (frc != 0) return frc;
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    if (!win_check_pages_protect(0u, P, pages, PAGE_NOACCESS, mode, "reclaim-b0") ||
+        !win_check_pages_protect(B, P, pages, PAGE_NOACCESS, mode, "reclaim-b1")) return 96;
+    scrub_stack_16kb();
+    int rrc = r1_win_reacquire_block0_rw(P, pages, mode);
+    if (rrc != 0) return rrc;
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    if (!win_check_pages_protect(0u, P, pages, PAGE_NOACCESS, mode, "re-reclaim-b0")) return 101;
+    size_t span_before = (size_t)mlf_nursery_span;
+    mlf_nursery_grow_for_test(span_before / B + 4u * (U / B));
+    if ((size_t)mlf_nursery_span != span_before + 4u * U) return 97;
+    if (!win_check_pages_protect(span_before, P, (4u * U) / P, PAGE_NOACCESS, mode, "grow")) return 98;
+    return 0;
+}
+
+static void win_save_env(const char *name, char *buf, size_t cap, int *out_present) {
+    DWORD n = GetEnvironmentVariableA(name, buf, (DWORD)cap);
+    if (n > 0 && n < (DWORD)cap) {
+        *out_present = 1;
+    } else {
+        buf[0] = '\0';
+        *out_present = 0;
+    }
+}
+
+static void spawn_win_geom_child(const char *exe_path, const char *mode,
+                                 const char *bkb, const char *max_heap, const char *label) {
+    static const char *const k_vars[9] = {
+        "MLF_NURSERY", "MLF_NURSERY_DISABLE", "MLF_NURSERY_MB",
+        "MLF_NURSERY_BLOCK_KB", "MLF_GC_VERIFY", "MLF_GC_STATS",
+        "GC_PRINT_STATS", "GC_INITIAL_HEAP_SIZE", "GC_MAXIMUM_HEAP_SIZE"
+    };
+    char saved[9][64];
+    int present[9];
+    for (size_t i = 0; i < 9u; ++i) {
+        win_save_env(k_vars[i], saved[i], sizeof saved[i], &present[i]);
+        SetEnvironmentVariableA(k_vars[i], NULL);
+    }
+    SetEnvironmentVariableA("MLF_NURSERY_BLOCK_KB", bkb);
+    SetEnvironmentVariableA("MLF_GC_VERIFY", "2");
+    SetEnvironmentVariableA("GC_MAXIMUM_HEAP_SIZE", max_heap);
+
+    char cmdline[1024];
+    snprintf(cmdline, sizeof cmdline, "\"%s\" --win-geom-child %s", exe_path, mode);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    DWORD exit_code = 999u;
+    BOOL ok = CreateProcessA(exe_path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    if (ok) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    for (size_t i = 0; i < 9u; ++i) {
+        SetEnvironmentVariableA(k_vars[i], present[i] ? saved[i] : NULL);
+    }
+    if (!ok || exit_code != 0u) {
+        fprintf(stderr, "runtime nursery: %s (mode=%s ok=%d exit_code=%lu)\n",
+                label, mode, (int)ok, (unsigned long)exit_code);
+        fflush(stderr);
+    }
+    require(ok && exit_code == 0u, label);
+}
+
+static void test33_lever_r1_multipage_guard_and_cap_matrix_win(void) {
+    char exe_path[MAX_PATH];
+    DWORD len = GetModuleFileNameA(NULL, exe_path, (DWORD)sizeof exe_path);
+    require(len > 0 && len < (DWORD)sizeof exe_path, "GetModuleFileNameA failed");
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    size_t P = (si.dwPageSize >= 4096u) ? (size_t)si.dwPageSize : 4096u;
+    size_t U8 = (8192u >= P) ? 8192u : P;
+    size_t U16 = (16384u >= P) ? 16384u : P;
+    char cap8_m[64], cap8_e[64], cap16_m[64], cap16_e[64];
+    snprintf(cap8_m, sizeof cap8_m, "%zu", 2u * U8 - 1u);
+    snprintf(cap8_e, sizeof cap8_e, "%zu", 2u * U8);
+    snprintf(cap16_m, sizeof cap16_m, "%zu", 2u * U16 - 1u);
+    snprintf(cap16_e, sizeof cap16_e, "%zu", 2u * U16);
+    spawn_win_geom_child(exe_path, "default", NULL, NULL, "Win64 default 8 KiB VERIFY=2 multi-page guard");
+    spawn_win_geom_child(exe_path, "8", "8", NULL, "Win64 explicit 8 KiB VERIFY=2 multi-page guard");
+    spawn_win_geom_child(exe_path, "16", "16", NULL, "Win64 explicit 16 KiB VERIFY=2 multi-page guard");
+    spawn_win_geom_child(exe_path, "cap-8-minus", "8", cap8_m, "Win64 8 KiB cap 2U-1 disables nursery");
+    spawn_win_geom_child(exe_path, "cap-8-exact", "8", cap8_e, "Win64 8 KiB cap 2U admits 1 unit");
+    spawn_win_geom_child(exe_path, "cap-16-minus", "16", cap16_m, "Win64 16 KiB cap 2U-1 disables nursery");
+    spawn_win_geom_child(exe_path, "cap-16-exact", "16", cap16_e, "Win64 16 KiB cap 2U admits 1 unit");
+}
+#endif
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
+#if defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+    if (argc == 3 && strcmp(argv[1], "--win-geom-child") == 0) {
+        return run_win_geom_child_entry(argv[2]);
+    }
+#endif
     if (argc == 2 && strcmp(argv[1], "tenure") == 0) {
         mlf_register_roots(&g_roots[0], &g_roots[32]);
         test12_block_tenured();
@@ -3329,6 +4655,11 @@ int main(int argc, char **argv) {
 #if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
     if (!leak_env || leak_env[0] != '1') {
         test23_nursery_sizing_env_guard();
+        test33_lever_r1_multipage_guard_and_cap_matrix();
+    }
+#elif defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+    if (!leak_env || leak_env[0] != '1') {
+        test33_lever_r1_multipage_guard_and_cap_matrix_win();
     }
 #endif
     mlf_register_roots(&g_roots[0], &g_roots[32]);
@@ -3369,6 +4700,8 @@ int main(int argc, char **argv) {
     test_slot_fanout();
     test29_pr_r1_multiclass_promo_pin_indirect_and_d13();
     test30_x86_64_unmangled_rbp_minor_and_major_gc();
+    test31_lever_r1_indirect_one_hop_and_identities();
+    test32_lever_r1_real_packed_same_chunk_and_nursery_entries();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
