@@ -54,20 +54,20 @@ module Main where {
   };
   memoryControls = do {
     expectOrder "multi-dependency/root-last"
-      [(,) "A" (source "A" ["C"]), (,) "B" (source "B" []), (,) "C" (source "C" [])]
+      [("A", source "A" ["C"]), ("B", source "B" []), ("C", source "C" [])]
       (source "Root" ["A", "B"]) ["C", "A", "B", "Root"];
     expectOrder "diamond/dedup"
-      [(,) "A" (source "A" ["C"]), (,) "B" (source "B" ["C"]), (,) "C" (source "C" [])]
+      [("A", source "A" ["C"]), ("B", source "B" ["C"]), ("C", source "C" [])]
       (source "Root" ["A", "B", "A"]) ["C", "A", "B", "Root"];
     expectOrder "cycle/root-backedge"
-      [(,) "A" (source "A" ["Root"])] (source "Root" ["A"]) ["A", "Root"];
+      [("A", source "A" ["Root"])] (source "Root" ["A"]) ["A", "Root"];
     expectOrder "cycle/child-backedge"
-      [(,) "A" (source "A" ["B"]), (,) "B" (source "B" ["A"])]
+      [("A", source "A" ["B"]), ("B", source "B" ["A"])]
       (source "Root" ["A"]) ["B", "A", "Root"];
     expectError "first-missing" [] (source "Root" ["First", "Second"]) "missing:First";
-    expectError "wrong-module" [(,) "A" (source "Wrong" [])] (source "Root" ["A"])
+    expectError "wrong-module" [("A", source "Wrong" [])] (source "Root" ["A"])
       "A.emlf: expected module A, found Wrong";
-    expectError "imported-expression" [(,) "A" "module A where\n1\n"] (source "Root" ["A"])
+    expectError "imported-expression" [("A", "module A where\n1\n")] (source "Root" ["A"])
       "A.emlf:3:1: named modules contain declarations only; define main for the entry point";
     syntheticBodyControl
   };

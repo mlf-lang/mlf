@@ -24,8 +24,8 @@ data Entry = IOEntry | ProgramEntry
 data Event = ReadLine | Write String | WriteBytes Bytes.Bytes | WriteError String
 data Input = Input String Bool | RawInput Bytes.Bytes Bool
 data RuntimeError = RuntimeError String
-data Observation = Observation (Either RuntimeError ()) ([] Event) String
-data Compilation = Compilation TC.Service J.Json J.Json ([] String)
+data Observation = Observation (Either RuntimeError ()) [Event] String
+data Compilation = Compilation TC.Service J.Json J.Json [String]
 data Backends = Backends String IntArray Int Int Int (Maybe Compilation) String String
 instance H.Eq RuntimeError where { eq (RuntimeError a) (RuntimeError b) = eqString a b }
 instance H.Show RuntimeError where { show (RuntimeError a) = a }
@@ -93,11 +93,11 @@ recoverCase action = A.Test (catchIOError (do { action; ioReturn (Right ()) }) (
 reportArgs args = do
   path <- getEnv "MLF_TEST_CASE_REPORT"
   if eqString path "" || S.elem eqString "--report" args then ioReturn args
-   else ioReturn (S.append args ((:) "--report" ((:) path [])))
+   else ioReturn (S.append args ["--report", path])
 
 removeGenerated directory names = case S.splitAt 128 names of
-  (,) [] _ -> ioReturn ()
-  (,) batch remaining -> do
+  ([], _) -> ioReturn ()
+  (batch, remaining) -> do
     O.run "" (S.append (O.words "/bin/rm -f") (S.map (\name -> directory ++ "/" ++ name) batch))
     removeGenerated directory remaining
 
@@ -125,7 +125,7 @@ withBackends action = do
   -- A source-only selection does not prepare the compiler or native toolchain.
   -- Execution owns a fresh report; only successful immutable products cross
   -- suite directories through the package builder's checked artifact store.
-  (,) service triple <- if emitterPresent then do
+  (service, triple) <- if emitterPresent then do
     sourceRoot <- getEnv "MLF_TEST_SOURCE_ROOT"
     compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
     cache <- getEnv "MLF_TEST_COMPILATION_CACHE"
@@ -135,11 +135,11 @@ withBackends action = do
     producer <- TC.registerProducer value emitter
     flagsFile <- getEnv "MLF_TEST_LINK_FLAGS_FILE"
     packedFlags <- readFile flagsFile
-    let flags = S.append (O.unpack packedFlags) ((:) "-lm" [])
+    let flags = S.append (O.unpack packedFlags) ["-lm"]
     native <- TC.nativeIdentity value flags
     probed <- if isDirect then TC.hostTargetTriple value else ioReturn ""
-    ioReturn ((,) (Just (Compilation value producer native flags)) probed)
-   else ioReturn ((,) Nothing "")
+    ioReturn (Just (Compilation value producer native flags), probed)
+   else ioReturn (Nothing, "")
   setEnv rowReport (dir ++ "/rows.jsonl")
   Journal.begin rowReport (dir ++ "/rows.jsonl") ""
   writeFile (dir ++ "/current-label") "<unlabelled>"
@@ -164,11 +164,11 @@ rowReport :: String
 rowReport = "MLF_TEST_BACKEND_ROWS"
 flushRows :: IO ()
 flushRows = Journal.flush rowReport
-auditBackends context = auditMatrix False context ((:) "interpreter" ((:) (nativeBackend context) []))
+auditBackends context = auditMatrix False context ["interpreter", nativeBackend context]
 -- Explicit family selections can consist entirely of source/type assertions.
 -- A reviewed zero-row selection still checks that no execution rows occurred.
-auditSelectedBackends context = auditMatrix True context ((:) "interpreter" ((:) (nativeBackend context) []))
-auditNativeBackends context = auditMatrix False context ((:) (nativeBackend context) [])
+auditSelectedBackends context = auditMatrix True context ["interpreter", nativeBackend context]
+auditNativeBackends context = auditMatrix False context [nativeBackend context]
 auditMatrix allowEmpty context expected = do
   count <- readIntArray (serial context) 0
   flushRows
@@ -176,14 +176,14 @@ auditMatrix allowEmpty context expected = do
   rows <- S.mapM (\line -> H.right (J.parse line)) (O.nonempty (H.lines text))
   H.assert ((allowEmpty || count > 0) && count >= 0 && S.length rows == count) "missing backend executions"
   H.assert (S.all (\row -> J.equal (J.get "backends" row) (J.stringArray expected)) rows) "incomplete backend row"
-  H.assert (S.all (\((,) index row) -> J.equal (J.get "index" row) (J.num index))
+  H.assert (S.all (\(index, row) -> J.equal (J.get "index" row) (J.num index))
              (S.zip (S.range 0 (count - 1)) rows)) "backend row indices are missing or out of order"
   putStrLn ("Backend matrix: " ++ showInt count ++ " rows x " ++ showInt (S.length expected) ++ " backends; no missing executions")
   ioReturn count
 capture context term inputs = do
   observed <- execute context IOEntry (Input (S.unlines inputs) False) term
   assertCase (eqString (remaining observed) "") ("unused input: " ++ remaining observed)
-  ioReturn ((,) (outcome observed) (events observed))
+  ioReturn (outcome observed, events observed)
 execute context entry input term = executeWithArguments context [] entry input term
 serializeTerm term = Pretty.prettyTerm (transportNames term)
 executeWithArguments context arguments entry input term = executeSerializedWithArguments context arguments entry input (serializeTerm term)
@@ -197,10 +197,10 @@ executeSerialized context entry input source = executeSerializedWithArguments co
 executeNativeSerialized :: Backends -> Entry -> Input -> String -> IO Observation
 executeNativeSerialized context entry input source = do
   let backend = nativeBackend context
-  (,,) index coordinate hash <- beginExecution context source
+  (index, coordinate, hash) <- beginExecution context source
   attempt <- runCoordinate context index coordinate hash backend (native context (stem context index) hash [] entry input)
   observed <- case attempt of { Left error -> ioError error; Right value -> ioReturn value }
-  recordExecution context index ((:) backend [])
+  recordExecution context index [backend]
   ioReturn observed
 stem context index = directory context ++ "/case-" ++ showInt index
 beginExecution context source = do
@@ -211,24 +211,24 @@ beginExecution context source = do
   let target = stem context index ++ ".xmlf"
   writeFile target source
   hash <- fileDigest target
-  ioReturn ((,,) index coordinate hash)
+  ioReturn (index, coordinate, hash)
 recordExecution context index backends = do
   label <- readFile (directory context ++ "/current-label")
-  let row = J.Object ((:) ((,) "label" (J.str label)) ((:) ((,) "index" (J.num index)) ((:) ((,) "backends" (J.stringArray backends)) [])))
+  let row = J.Object [("label", J.str label), ("index", J.num index), ("backends", J.stringArray backends)]
   Journal.append rowReport (directory context ++ "/rows.jsonl") (J.render row ++ "\n")
 executeSerializedWithArguments context arguments entry input source = do
-  (,,) index coordinate hash <- beginExecution context source
+  (index, coordinate, hash) <- beginExecution context source
   let path = stem context index
   interpreter <- getEnv "MLF_BOOTSTRAP_INTERPRETER"
   let mode = case entry of { IOEntry -> "--run-xmlf"; ProgramEntry -> "--run-program-xmlf" }
   interpreted <- runCoordinate context index coordinate hash "interpreter"
     (observe (withExecutionTimeout (interpreterBudget context) context) (path ++ "-interpreter")
-      (S.append ((:) interpreter ((:) mode ((:) (path ++ ".xmlf") ((:) "--" [])))) arguments) input)
+      (S.append [interpreter, mode, path ++ ".xmlf", "--"] arguments) input)
   let backend = nativeBackend context
   emitted <- runCoordinate context index coordinate hash backend (native context path hash arguments entry input)
   first <- case interpreted of { Left error -> ioError error; Right value -> ioReturn value }
   second <- case emitted of { Left error -> ioError error; Right value -> ioReturn value }
-  recordExecution context index ((:) "interpreter" ((:) backend []))
+  recordExecution context index ["interpreter", backend]
   let label = if eqString backend "mlf-ncg" then "mlf-ncg: " else "LLVM: "
   assertCase (H.eq first second) ("backend mismatch\ninterpreter: " ++ H.show first ++ "\n" ++ label ++ H.show second)
   ioReturn first
@@ -263,7 +263,7 @@ runCoordinate context index coordinate hash backend action = do
     withProcess (J.set "status" (J.str "error")
       (J.set "diagnostic" (J.str (textFromChars (ioeGetErrorString error))) fields))
     ioReturn (Left error))
-native :: Backends -> String -> String -> [] String -> Entry -> Input -> IO Observation
+native :: Backends -> String -> String -> [String] -> Entry -> Input -> IO Observation
 native context stem sourceHash arguments entry input = do
   actual <- fileDigest (stem ++ ".xmlf")
   assertCase (eqString actual sourceHash) "backend serialized target changed before emission"
@@ -273,9 +273,9 @@ native context stem sourceHash arguments entry input = do
    then do
     let mode = (case entry of { IOEntry -> "--xmlf-to-object-io"; ProgramEntry -> "--xmlf-to-object" })
     let targetFile = stem ++ ".xmlf"
-    emitted <- TC.emittedObjectWithIdentity service (compilationProducer selected) mode ((:) "--target" ((:) (targetTriple context) [])) targetFile (candidateBudget context)
+    emitted <- TC.emittedObjectWithIdentity service (compilationProducer selected) mode ["--target", targetTriple context] targetFile (candidateBudget context)
     case emitted of
-      Left ((,,) code _ error) -> do
+      Left (code, _, error) -> do
         writeFile (stem ++ ".emit.err") error
         if code == 1
          then ioReturn (Observation (Left (RuntimeError (normalizeTarget targetFile (stripFinalNewline error)))) [] (decodeInput input (encodedInput input)))
@@ -292,7 +292,7 @@ native context stem sourceHash arguments entry input = do
     let mode = (case entry of { IOEntry -> "--xmlf-to-llvm-io"; ProgramEntry -> "--xmlf-to-llvm" })
     emitted <- TC.emittedLLVMWithIdentity service (compilationProducer selected) mode [] (stem ++ ".xmlf") (candidateBudget context)
     case emitted of
-      Left ((,,) code text error) -> do
+      Left (code, text, error) -> do
         writeFile (stem ++ ".ll") text
         writeFile (stem ++ ".emit.err") error
         if code == 1
@@ -327,12 +327,12 @@ runLinkedLLVM context stem llvm hash arguments input = do
   let runtime = directory context ++ "/runtime.o"
   let selected = compilation context
   let service = compilationService selected
-  let options = S.append (O.unpack flags) ((:) "-lm" [])
+  let options = S.append (O.unpack flags) ["-lm"]
   assertCase (S.eqList eqString options (compilationFlags selected)) "backend native options changed during the matrix"
   result <- TC.nativeLLVMWithIdentityResult service (compilationNative selected) llvm
-    ((:) runtime ((:) (root ++ "/trace.o") [])) options
+    [runtime, root ++ "/trace.o"] options
   linked <- case result of
-    Left ((,,) code out err) -> do
+    Left (code, out, err) -> do
       writeFile (stem ++ ".link.out") out
       writeFile (stem ++ ".link.err") err
       failCase ("LLVM link failed (" ++ showInt code ++ "); see " ++ stem ++ ".link.err")
@@ -345,7 +345,7 @@ runLinkedLLVM context stem llvm hash arguments input = do
   program <- O.executable (linked ++ "/program")
   -- The artifact is shared; arguments, stdin, status, traces and all assertions
   -- belong to this coordinate and always execute again.
-  observe context (stem ++ "-llvm") ((:) program arguments) input
+  observe context (stem ++ "-llvm") (program : arguments) input
 runLinkedObject context stem object hash arguments input = do
   actual <- fileDigest object
   assertCase (eqString actual hash) "backend object changed before linking"
@@ -355,12 +355,12 @@ runLinkedObject context stem object hash arguments input = do
   let runtime = directory context ++ "/runtime.o"
   let selected = compilation context
   let service = compilationService selected
-  let options = S.append (O.unpack flags) ((:) "-lm" [])
+  let options = S.append (O.unpack flags) ["-lm"]
   assertCase (S.eqList eqString options (compilationFlags selected)) "backend native options changed during the matrix"
   result <- TC.linkObjectsResult service (compilationNative selected)
-    ((:) object ((:) runtime ((:) (root ++ "/trace.o") []))) options
+    [object, runtime, root ++ "/trace.o"] options
   linked <- case result of
-    Left ((,,) code out err) -> do
+    Left (code, out, err) -> do
       writeFile (stem ++ ".link.out") out
       writeFile (stem ++ ".link.err") err
       failCase ("mlf-ncg link failed (" ++ showInt code ++ "); see " ++ stem ++ ".link.err")
@@ -371,15 +371,15 @@ runLinkedObject context stem object hash arguments input = do
   saved <- TC.receipt service linked
   J.write (stem ++ ".native.json") saved
   program <- O.executable (linked ++ "/program")
-  observe context (stem ++ "-mlf-ncg") ((:) program arguments) input
-observe :: Backends -> String -> [] String -> Input -> IO Observation
+  observe context (stem ++ "-mlf-ncg") (program : arguments) input
+observe :: Backends -> String -> [String] -> Input -> IO Observation
 observe context stem argv input = do
   Bytes.writeFile (stem ++ ".stdin") (encodedInput input)
   setEnv "MLF_TEST_TRACE" (stem ++ ".trace")
   if failWrites input then setEnv "MLF_TEST_FAIL_WRITE" "1" else unsetEnv "MLF_TEST_FAIL_WRITE"
   host <- getEnv "MLF_TEST_HOST_SUPPORT"
   let sample = stem ++ ".status.json"
-  supervisor <- O.exec "" (S.append ((:) host ((:) "measure" ((:) (showInt (budget context)) ((:) (stem ++ ".stdin") ((:) (stem ++ ".stdout") ((:) (stem ++ ".stderr") [])))))) argv) "" sample (sample ++ ".stderr") (budget context + 5)
+  supervisor <- O.exec "" (S.append [host, "measure", showInt (budget context), stem ++ ".stdin", stem ++ ".stdout", stem ++ ".stderr"] argv) "" sample (sample ++ ".stderr") (budget context + 5)
   unsetEnv "MLF_TEST_TRACE"
   unsetEnv "MLF_TEST_FAIL_WRITE"
   assertCase (supervisor == 0) "backend supervisor failed or was interrupted"
@@ -392,7 +392,7 @@ observe context stem argv input = do
   assertCase (code >= 0 && code <= 255) ("backend timed out or crashed: " ++ showInt code ++ ": " ++ diagnostics)
   assertCase (S.not (H.contains "Sanitizer" diagnostics || H.contains "runtime error:" diagnostics)) diagnostics
   trace <- readFile (stem ++ ".trace")
-  (,) recorded unused <- parseTrace input trace
+  (recorded, unused) <- parseTrace input trace
   bytes <- Bytes.readFile (stem ++ ".stdout")
   let observed = Observation (Right ()) recorded unused
   assertCase (H.eq bytes (outputBytes observed)) "stdout and write trace disagree"
@@ -415,26 +415,26 @@ normalizeTarget targetFile message =
   let prefix = targetFile ++ ":" in
   if O.starts prefix text then "<target>:" ++ O.drop (stringLength prefix) text else text
 parseTrace input text = traceLoop input [] (O.nonempty (H.lines text))
-traceLoop :: Input -> [] Event -> [] String -> IO ((,) ([] Event) String)
+traceLoop :: Input -> [Event] -> [String] -> IO ([Event], String)
 traceLoop input accumulated lines = case lines of
-  (:) line [] -> if O.starts "U " line then ioReturn ((,) (S.reverse accumulated) (decodeInput input (Bytes.fromHex (O.drop 2 line)))) else failCase ("malformed trace: " ++ line)
-  (:) line rest -> if eqString line "R" then traceLoop input ((:) ReadLine accumulated) rest else
-    if O.starts "W " line then traceLoop input ((:) (bytesEvent (Bytes.fromHex (O.drop 2 line))) accumulated) rest else
-      if O.starts "E " line then traceLoop input ((:) (WriteError (Bytes.decodeText (Bytes.fromHex (O.drop 2 line)))) accumulated) rest else failCase ("malformed trace: " ++ line)
+  [line] -> if O.starts "U " line then ioReturn (S.reverse accumulated, decodeInput input (Bytes.fromHex (O.drop 2 line))) else failCase ("malformed trace: " ++ line)
+  line : rest -> if eqString line "R" then traceLoop input (ReadLine : accumulated) rest else
+    if O.starts "W " line then traceLoop input (bytesEvent (Bytes.fromHex (O.drop 2 line)) : accumulated) rest else
+      if O.starts "E " line then traceLoop input (WriteError (Bytes.decodeText (Bytes.fromHex (O.drop 2 line))) : accumulated) rest else failCase ("malformed trace: " ++ line)
   [] -> failCase "empty native event trace"
 bytesEvent bytes = case Bytes.decode bytes of { Right text -> Write text; Left error -> WriteBytes bytes }
 transportNames term = let identities = IS.toList (IS.fromList (collectNames term)) in rewriteNames (M.fromList S.compareInt (S.zip identities (S.range 0 (S.length identities - 1)))) term
-collectNames :: XTerm -> [] Int
+collectNames :: XTerm -> [Int]
 collectNames term = case term of
-  XVarTerm n -> (:) (S.nameId n) []
-  XProjection rows selected -> (:) (S.nameId selected) (S.map (\((,,) name _ _) -> S.nameId name) rows)
-  XInstantiationSpine name rows -> (:) (S.nameId name) (S.concatMap (\((,,) _ _ operand) -> collectNames operand) rows)
-  XAbs n _ b -> (:) (S.nameId n) (collectNames b)
+  XVarTerm n -> [S.nameId n]
+  XProjection rows selected -> S.nameId selected : S.map (\(name, _, _) -> S.nameId name) rows
+  XInstantiationSpine name rows -> S.nameId name : S.concatMap (\(_, _, operand) -> collectNames operand) rows
+  XAbs n _ b -> S.nameId n : collectNames b
   XApp f a -> S.append (collectNames f) (collectNames a)
   XTypeAbs _ _ b -> collectNames b
   XTypeApp a _ -> collectNames a
-  XLet n a b -> (:) (S.nameId n) (S.append (collectNames a) (collectNames b))
-  XLetRec ds b -> S.append (S.concatMap (\((,,) n _ a) -> (:) (S.nameId n) (collectNames a)) ds) (collectNames b)
+  XLet n a b -> S.nameId n : S.append (collectNames a) (collectNames b)
+  XLetRec ds b -> S.append (S.concatMap (\(n, _, a) -> S.nameId n : collectNames a) ds) (collectNames b)
   XCase a _ bs -> S.append (collectNames a) (S.concatMap (\(XAlternative p b) -> S.append (S.map S.nameId (X.patternNames p)) (collectNames b)) bs)
   XWithData _ b -> collectNames b
   _ -> []
@@ -448,13 +448,13 @@ rewriteNames table term = case term of
   XVarTerm n -> XVarTerm (transportName table n)
   XProjection rows selected -> X.mapProjection (transportName table) (\variable -> variable) rows selected
   XInstantiationSpine name rows -> XInstantiationSpine (transportName table name)
-    (S.map (\((,,) ty result operand) -> (,,) ty result (rewriteNames table operand)) rows)
+    (S.map (\(ty, result, operand) -> (ty, result, rewriteNames table operand)) rows)
   XAbs n t b -> XAbs (transportName table n) t (rewriteNames table b)
   XApp f a -> XApp (rewriteNames table f) (rewriteNames table a)
   XTypeAbs a t b -> XTypeAbs a t (rewriteNames table b)
   XTypeApp a c -> XTypeApp (rewriteNames table a) c
   XLet n a b -> XLet (transportName table n) (rewriteNames table a) (rewriteNames table b)
-  XLetRec ds b -> XLetRec (S.map (\((,,) n t a) -> (,,) (transportName table n) t (rewriteNames table a)) ds) (rewriteNames table b)
+  XLetRec ds b -> XLetRec (S.map (\(n, t, a) -> (transportName table n, t, rewriteNames table a)) ds) (rewriteNames table b)
   XCase a t bs -> XCase (rewriteNames table a) t (S.map (\(XAlternative p b) -> XAlternative (transportPattern table p) (rewriteNames table b)) bs)
   XWithData ds b -> XWithData ds (rewriteNames table b)
   _ -> term

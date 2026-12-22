@@ -16,7 +16,7 @@ main = H.withScratch (\scratch -> do
  root <- canonicalPath "."
  compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
  self <- getExecutablePath
- O.run "" ((:) "/bin/cp" ((:) "-R" ((:) (root ++ "/runtime") ((:) (directory ++ "/runtime") []))))
+ O.run "" ["/bin/cp", "-R", root ++ "/runtime", directory ++ "/runtime"]
  O.mkdir (directory ++ "/runtime/sub")
  writeFile (directory ++ "/runtime/sub/cache.h") "/* nested dependency version 1 */\n"
  runtime <- readFile (directory ++ "/runtime/mlf_runtime.c")
@@ -31,7 +31,7 @@ main = H.withScratch (\scratch -> do
  writeFile (directory ++ "/bootstrap/LLVMDriver.emlf") "module LLVMDriver where\nimport DriverCacheShared\nmain = printInt shared\n"
  writeFile (directory ++ "/bootstrap/RuntimeDriver.emlf") "module RuntimeDriver where\nimport DriverCacheShared\nmain = printInt (shared + 10)\n"
  writeFile (directory ++ "/bootstrap/mlf-package.json") "{\"format\":1,\"name\":\"driver-cache-probe\",\"version\":\"0.1.0\",\"dependencies\":{\"driver-cache-dependency\":{\"path\":\"../dependency\"}},\"library\":{\"modules\":{\"DriverCacheShared\":\"DriverCacheShared.emlf\"}},\"executables\":{\"llvm\":{\"main\":\"LLVMDriver.emlf\"},\"runtime\":{\"main\":\"RuntimeDriver.emlf\"}}}\n"
- code <- O.exec directory ((:) self ((:) "--driver-cache-case" ((:) compiler []))) "" (directory ++ "/case.out") (directory ++ "/case.err") 1800
+ code <- O.exec directory [self, "--driver-cache-case", compiler] "" (directory ++ "/case.out") (directory ++ "/case.err") 1800
  out <- readFile (directory ++ "/case.out")
  err <- readFile (directory ++ "/case.err")
  H.assert (code == 0 && H.contains "PASS checked native driver cache" out) ("driver cache regression failed: " ++ out ++ err)
@@ -61,7 +61,7 @@ runDriver root name expected = do
  let stem = root ++ "/run-" ++ name
  binary <- O.executable (root ++ "/current/" ++ name)
  setEnv "MLF_TEST_TRACE" (stem ++ ".trace")
- code <- O.exec root ((:) binary []) "" (stem ++ ".out") (stem ++ ".err") 60
+ code <- O.exec root [binary] "" (stem ++ ".out") (stem ++ ".err") 60
  unsetEnv "MLF_TEST_TRACE"
  out <- readFile (stem ++ ".out")
  err <- readFile (stem ++ ".err")

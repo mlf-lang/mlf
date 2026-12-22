@@ -667,7 +667,7 @@ sourceStringChunks source i size =
           let end = unescapedEnd source i size; text = stringSlice source i (end - i)
            in if stringAny (\c -> not (U.isPrint c)) text
                 then Left "unescaped non-printable character in source string"
-                else mapEither ((:) (ScalarString text)) (sourceStringChunks source end size)
+                else mapEither (ScalarString text :) (sourceStringChunks source end size)
 
 sourceEscapeCode :: String -> Int -> Int -> Either String (Maybe Int, Int)
 sourceEscapeCode source i size =
@@ -1193,7 +1193,7 @@ pragmaExtensionsAt text begin i =
             else
               if (i >= stringLength text)
                 then Right [name]
-                else mapEither ((:) name) (pragmaExtensionsAt text (i + 1) (i + 1))
+                else mapEither (name :) (pragmaExtensionsAt text (i + 1) (i + 1))
     else pragmaExtensionsAt text begin (i + 1)
 
 -- Printable ASCII with no quote or comment opener stays on the same line.

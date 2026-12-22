@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Desugar where
 
@@ -816,7 +817,7 @@ go expression =
         end <- go result
         block statements end
     SLocalRec defs body -> do
-      ds <- mapM (\(b, mode, rhs) -> fmap ((,,) b mode) (go rhs)) defs
+      ds <- mapM (\(b, mode, rhs) -> fmap (b, mode,) (go rhs)) defs
       fmap (SLocalRec ds) (go body)
     SLetRec definitions body ->
       do

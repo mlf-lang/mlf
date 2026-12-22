@@ -23,9 +23,9 @@ module Main where {
     if mode == 10 then SDo [SDoBind (SDefaultPattern Nothing) value] (SIntLit 0) else
     if mode == 11 then SDo [SDoThen value] (SIntLit 0) else
     if mode == 12 then SDo [SDoLet "x" Nothing value] (SIntLit 0) else
-    if mode == 13 then SDo [SDoLetRec [(,,) "x" InferRecursive value]] (SIntLit 0) else
-    if mode == 14 then SEquations [(,) [] value] else
-    if mode == 15 then SLetRec [(,,) "x" (CheckRecursive annotation) value] (SIntLit 0) else
+    if mode == 13 then SDo [SDoLetRec [("x", InferRecursive, value)]] (SIntLit 0) else
+    if mode == 14 then SEquations [([], value)] else
+    if mode == 15 then SLetRec [("x", CheckRecursive annotation, value)] (SIntLit 0) else
     if mode == 16 then SChecked (SCon "Double" []) value else
     SDeclScope [V.fromInt 0] value;
   vectors index count =

@@ -20,7 +20,7 @@ import time
 
 DATA = 'bootstrap/MLF/PreparedNativeData.hs'
 REPLAY_HELPER = 'tools/experimental/prepared-libraries/regenerate.py'
-EMPTY_SHA256 = '55dc609cf3911b383589f47d2e043af74b48b816c16774c4be4038b922541d6f'
+EMPTY_SHA256 = '15c64dcadc612c6e87820c2c53d3c1d436df31b8d3bec585c1b26ec527c06570'
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -95,8 +95,8 @@ def registry(manifest, manifest_path):
         '  enabled :: Bool; enabled = True;']
     for name, value in fields:
         lines += [f'  {name} :: String; {name} = {text(value)};']
-    values = ', '.join('(,) ' + text(row['path']) + ' ' + text(row['sha256']) for row in manifest['objects'])
-    lines += ['  objectPaths :: [] ((,) String String);', '  objectPaths = [' + values + ']', '}']
+    values = ', '.join('(' + text(row['path']) + ', ' + text(row['sha256']) + ')' for row in manifest['objects'])
+    lines += ['  objectPaths :: [(String, String)];', '  objectPaths = [' + values + ']', '}']
     return ('\n'.join(lines) + '\n').encode()
 
 def commands(root, job, request, generation, fresh):

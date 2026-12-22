@@ -17,14 +17,14 @@ isRight (T.Right _) = True
 isRight _ = False
 list = P.foldr (:) []
 toList [] = []
-toList ((:) x xs) = x : toList xs
+toList (x : xs) = x : toList xs
 main :: IO ()
 main = do
   check "all append-only primitive codes" $
     toList (S.map Prim.primitiveCode Prim.allPrimitives) == [0..106]
   check "metadata arity agrees" $
     S.all (\p -> case Prim.primitiveSignature p of
-      (,) _ f -> Prim.primitiveArity p == Prim.fieldArity f) Prim.allPrimitives
+      (_, f) -> Prim.primitiveArity p == Prim.fieldArity f) Prim.allPrimitives
   check "managed frame/evidence ABI positions" $
     P.take 9 (P.map (B.unpack . D.constructorName) (toList (S.concatMap D.datatypeConstructors D.builtinDeclarations)))
       == ["MLFLegacyUnit", "()", "[]", ":", "(,)", "(,,)", "(,,,)", "MLFStackFrame", "MLFStackEvidence"]

@@ -35,7 +35,7 @@ module Main (main) where {
   tree mode n = let {
     value i = if i == 3 && (eqString mode "tree-short" || eqString mode "tree-poison")
       then panic "tree payload" else i - 1;
-    nodes = M.fromDistinctAscList (S.map (\i -> (,) i (value i)) (S.range 1 n));
+    nodes = M.fromDistinctAscList (S.map (\i -> (i, value i)) (S.range 1 n));
     visit i x rest = if i == 2 && eqString mode "tree-short" then False
       else x < i && rest
   } in if eqString mode "tree-size" then M.size nodes

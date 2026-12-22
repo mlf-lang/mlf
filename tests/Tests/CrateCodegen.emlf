@@ -28,19 +28,20 @@ import qualified Bootstrap.X.Pretty as Pretty
 import qualified Tests.Helpers as H
 import qualified Tests.System as System
 
-suite :: [] ((,) String (IO ()))
-suite = (:) ((,) "code generation query agrees with uncached checked emission" agreement)
-  ((:) ((,) "erased query reuses alpha and annotation changes" annotationReuse)
-  ((:) ((,) "optimized query reuses changed unused bodies" unusedReuse)
-  ((:) ((,) "code generation cache separates IO and constructor ABIs" abiSeparation)
-  ((:) ((,) "corrupt cached LLVM is rebuilt" corruption)
-  ((:) ((,) "prepared entries and stale crate dependencies retain visibility" opaque) [])))))
+suite :: [(String, IO ())]
+suite = [ ("code generation query agrees with uncached checked emission", agreement)
+  , ("erased query reuses alpha and annotation changes", annotationReuse)
+  , ("optimized query reuses changed unused bodies", unusedReuse)
+  , ("code generation cache separates IO and constructor ABIs", abiSeparation)
+  , ("corrupt cached LLVM is rebuilt", corruption)
+  , ("prepared entries and stale crate dependencies retain visibility", opaque)
+  ]
 
 emit :: String -> Bool -> Checked.CheckedTerm -> IO Cache.CodegenResult
 emit directory requireIO checked = do
   result <- Cache.emitChecked directory requireIO checked
   H.right result
-sameCode :: [] String -> Cache.CodegenResult -> IO ()
+sameCode :: [String] -> Cache.CodegenResult -> IO ()
 sameCode expected actual = H.assert (eqString (S.concatStrings expected) (S.concatStrings (Cache.codeChunks actual))) "cached LLVM differs from checked emission"
 identityTerm :: Int -> XType -> XTerm
 identityTerm identity ty = XLet (XName identity "private") (XAbs (XName (identity+1) "argument") ty (XVarTerm (XName (identity+1) "argument"))) (XIntTerm 42)
@@ -63,17 +64,8 @@ agreement = System.withScratch (\directory -> do
 -- several decimal frame widths and a long declaration spine.
 keyCompatibility :: IO ()
 keyCompatibility = do
-  let fixtures = (:) ((,) (CVar (XName 7 "free")) "8:variable1:7")
-        ((:) ((,) (CLam (XName 80 "x") RepPtr (CVar (XName 80 "x"))) "6:lambda1:013:8:variable1:0")
-        ((:) ((,) (CApp (CPrim PAddInt) (CInt (-3))) "11:application19:9:primitive6:addInt13:7:integer2:-3")
-        ((:) ((,) (CLet (XName 91 "x") RepPtr (CString "λ😀\0:") (CVar (XName 91 "x"))) "3:let1:014:6:string4:λ😀\0:13:8:variable1:0")
-        ((:) ((,) (CLetRec ((:) ((,,) (XName 20 "rec") RepPtr (CLam (XName 21 "x") RepPtr (CApp (CVar (XName 20 "rec")) (CVar (XName 21 "x"))))) []) (CVar (XName 20 "rec"))) "9:recursive69:66:1:060:6:lambda1:146:11:application13:8:variable1:013:8:variable1:113:8:variable1:0")
-        ((:) ((,) (CDouble (doubleFromBits 1)) "6:double1:1")
-        ((:) ((,) (CBool True) "7:boolean4:true")
-        ((:) ((,) (CCon "Box") "11:constructor3:Box")
-        ((:) ((,) (CHole 5) "4:hole1:5")
-        ((:) ((,) (CCase (CCon "Box") Nothing RepPtr ((:) (CoreAlt (XConstructorPattern "Box" ((:) Nothing ((:) (Just (XName 7 "field")) []))) (CVar (XName 7 "field"))) ((:) (CoreAlt (XDefaultPattern (Just (XName 8 "other"))) (CVar (XName 8 "other"))) []))) "4:case19:11:constructor3:Box103:58:39:11:constructor3:Box17:4:none9:4:some1:013:8:variable1:039:20:7:default9:4:some1:113:8:variable1:1") ([]))))))))))
-  S.mapM_ (\((,) term expected) -> H.assert (eqString (LLVM.canonicalErasedKey term) expected) "code generation key framing changed") fixtures
+  let fixtures = (CVar (XName 7 "free"), "8:variable1:7") : (CLam (XName 80 "x") RepPtr (CVar (XName 80 "x")), "6:lambda1:013:8:variable1:0") : (CApp (CPrim PAddInt) (CInt (-3)), "11:application19:9:primitive6:addInt13:7:integer2:-3") : (CLet (XName 91 "x") RepPtr (CString "λ😀\0:") (CVar (XName 91 "x")), "3:let1:014:6:string4:λ😀\0:13:8:variable1:0") : (CLetRec [(XName 20 "rec", RepPtr, CLam (XName 21 "x") RepPtr (CApp (CVar (XName 20 "rec")) (CVar (XName 21 "x"))))] (CVar (XName 20 "rec")), "9:recursive69:66:1:060:6:lambda1:146:11:application13:8:variable1:013:8:variable1:113:8:variable1:0") : (CDouble (doubleFromBits 1), "6:double1:1") : (CBool True, "7:boolean4:true") : (CCon "Box", "11:constructor3:Box") : (CHole 5, "4:hole1:5") : (CCase (CCon "Box") Nothing RepPtr (CoreAlt (XConstructorPattern "Box" [Nothing, Just (XName 7 "field")]) (CVar (XName 7 "field")) : [CoreAlt (XDefaultPattern (Just (XName 8 "other"))) (CVar (XName 8 "other"))]), "4:case19:11:constructor3:Box103:58:39:11:constructor3:Box17:4:none9:4:some1:013:8:variable1:039:20:7:default9:4:some1:113:8:variable1:1") : []
+  S.mapM_ (\(term, expected) -> H.assert (eqString (LLVM.canonicalErasedKey term) expected) "code generation key framing changed") fixtures
   let large = S.foldr (\i body -> CLet (XName i "value") RepPtr (CInt i) body) (CInt 42) (S.range 0 1999)
   let encoded = LLVM.canonicalErasedKey large
   H.assert (stringLength encoded == 67465 && eqString (Separate.fingerprint encoded) "339481977-767634940") "large code generation key differs from its frozen framing"
@@ -113,14 +105,16 @@ entryRecursive delta useDead =
   let int = XCon "Int" [] in
   let dead = XName 10 "dead" in let live = XName 20 "live" in let argument = XName 30 "argument" in let liveArgument = XName 40 "liveArgument" in
   let advance = XApp (XApp (XPrimitive PAddInt []) (XVarTerm argument)) (XIntTerm delta) in
-  XLetRec ((:) ((,,) dead (XArrow int int) (XAbs argument int (XApp (XVarTerm dead) advance)))
-    ((:) ((,,) live (XArrow int int) (XAbs liveArgument int (XVarTerm liveArgument))) []))
+  XLetRec [ (dead, XArrow int int, XAbs argument int (XApp (XVarTerm dead) advance))
+    , (live, XArrow int int, XAbs liveArgument int (XVarTerm liveArgument))
+    ]
     (XApp (XVarTerm (if useDead then dead else live)) (XIntTerm 42))
 entryMutual :: Int -> XTerm
 entryMutual value =
   let int = XCon "Int" [] in let f = XName 1 "f" in let g = XName 2 "g" in let x = XName 3 "x" in let y = XName 4 "y" in
-  XLetRec ((:) ((,,) f (XArrow int int) (XAbs x int (XApp (XVarTerm g) (XVarTerm x))))
-    ((:) ((,,) g (XArrow int int) (XAbs y int (XApp (XVarTerm f) (XIntTerm value)))) []))
+  XLetRec [ (f, XArrow int int, XAbs x int (XApp (XVarTerm g) (XVarTerm x)))
+    , (g, XArrow int int, XAbs y int (XApp (XVarTerm f) (XIntTerm value)))
+    ]
     (XApp (XVarTerm f) (XIntTerm 0))
 entryCapture :: Int -> Bool -> XTerm
 entryCapture value shadow =
@@ -142,9 +136,9 @@ crateInputDependencies directory = do
   let nested = XName 3 "nested"
   let spine = \rhs -> XLet unused rhs (XLet live (XIntTerm 42) (XVarTerm live))
   crateKeyAgreement "irrelevant binder allocation moves live entry identities" True (spine (XIntTerm 1)) (spine (XLet nested (XIntTerm 2) (XVarTerm nested)))
-  let patternScope = \value -> XLet unused (XIntTerm value) (XCase (XIntTerm 42) int ((:) (XAlternative (XDefaultPattern (Just unused)) (XVarTerm unused)) []))
+  let patternScope = \value -> XLet unused (XIntTerm value) (XCase (XIntTerm 42) int [XAlternative (XDefaultPattern (Just unused)) (XVarTerm unused)])
   H.reject (Checked.check (patternScope 1))
-  let branchCapture = \value -> XLet unused (XIntTerm value) (XAbs nested (XCon "Bool" []) (XCase (XVarTerm nested) int ((:) (XAlternative (XDefaultPattern Nothing) (XVarTerm unused)) [])))
+  let branchCapture = \value -> XLet unused (XIntTerm value) (XAbs nested (XCon "Bool" []) (XCase (XVarTerm nested) int [XAlternative (XDefaultPattern Nothing) (XVarTerm unused)]))
   crateKeyAgreement "branch capture is omitted from the entry key" False (branchCapture 1) (branchCapture 2)
   original <- H.right (Checked.check (entryRecursive 1 False))
   changed <- H.right (Checked.check (entryRecursive 2 False))
@@ -160,9 +154,9 @@ crateInputDependencies directory = do
   H.assert (H.contains "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-4-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-3-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3-DIRECT-IO-1-WAVE4C-1-WAVE5B-1-WAVE6A-1-P2A-1-STEP3A1A-1-STEP3B1A-1" key) "crate input key omits its format"
   checkedKey <- H.right (LLVM.checkedInputKey False original)
   prepared <- H.right (LLVM.prepareChecked False original)
-  H.assert (S.all (H.contains "mlf_require_runtime_v10_abi") ((:) key ((:) checkedKey ((:) (LLVM.preparedKey prepared) [])))) "code generation key omits the current runtime ABI"
+  H.assert (S.all (H.contains "mlf_require_runtime_v10_abi") [key, checkedKey, LLVM.preparedKey prepared]) "code generation key omits the current runtime ABI"
   H.reject (LLVM.crateInputKey True original)
-  let withData = \name -> XWithData ((:) (DataDecl name [] ((:) (ConstructorDecl name []) [])) []) (XIntTerm 42)
+  let withData = \name -> XWithData [DataDecl name [] [ConstructorDecl name []]] (XIntTerm 42)
   crateKeyAgreement "entry key omits unused constructor ABI entries" False (withData "First") (withData "Second")
   writeFile (directory ++ "/objects/" ++ Cache.optimizedDigest first ++ ".ll") "corrupted LLVM output"
   repairedResult <- Cache.emitCrateChecked directory False changed
@@ -173,17 +167,17 @@ crateInputDependencies directory = do
 
 abiSeparation :: IO ()
 abiSeparation = System.withScratch (\directory -> do
-  pure <- H.right (Checked.check (XApp (XPrimitive PPanic ((:) (XCon "Int" []) [])) (XStringTerm "entry")))
-  action <- H.right (Checked.check (XApp (XPrimitive PPanic ((:) (XCon "IO" ((:) (XCon "Int" []) [])) [])) (XStringTerm "entry")))
+  pure <- H.right (Checked.check (XApp (XPrimitive PPanic [XCon "Int" []]) (XStringTerm "entry")))
+  action <- H.right (Checked.check (XApp (XPrimitive PPanic [XCon "IO" [XCon "Int" []]]) (XStringTerm "entry")))
   ordinary <- emit directory False pure
   io <- emit directory True action
   H.assert (S.not (Cache.inputReused io) && S.not (Cache.optimizedReused io)) "IO execution ABI reused a pure entry"
   H.assert (S.not (eqString (S.concatStrings (Cache.codeChunks ordinary)) (S.concatStrings (Cache.codeChunks io)))) "IO execution flag did not affect emitted entry"
   rejected <- Cache.emitChecked directory True pure
   H.reject rejected
-  let declaration = \name -> DataDecl name [] ((:) (ConstructorDecl name []) [])
-  firstLayout <- H.right (Checked.check (XWithData ((:) (declaration "First") []) (XConstructor "()" [])))
-  secondLayout <- H.right (Checked.check (XWithData ((:) (declaration "Second") []) (XConstructor "()" [])))
+  let declaration = \name -> DataDecl name [] [ConstructorDecl name []]
+  firstLayout <- H.right (Checked.check (XWithData [declaration "First"] (XConstructor "()" [])))
+  secondLayout <- H.right (Checked.check (XWithData [declaration "Second"] (XConstructor "()" [])))
   _ <- emit directory False firstLayout
   different <- emit directory False secondLayout
   H.assert (S.not (Cache.inputReused different) && S.not (Cache.optimizedReused different)) "different nominal constructor tables reused a code generation ABI")
@@ -260,7 +254,7 @@ crossCrateNewtypeErasure directory = do
         ++ "newtype Priv = MkPriv Int\n"
         ++ "main = case MkPriv 7 of { MkPriv x -> x }\n"
     )
-  compileFixture directory "nt-consumer" "" ((:) provDep ((:) hiddenDep [])) cons "NtCons"
+  compileFixture directory "nt-consumer" "" [provDep, hiddenDep] cons "NtCons"
     ( "module NtCons (satRoundtrip, hoMap, hoUnsat, botLazy, botStrict, applyFn, useHidden) where\n"
         ++ "import MLF.Primitive\n"
         ++ "import NtProv\n"
@@ -285,12 +279,12 @@ crossCrateNewtypeErasure directory = do
   -- Visibility isolation negative control: hidden constructor MkSecret MUST NOT leak downstream.
   let badPath = badVis ++ ".emlf"
   let prefixSource = "-- mlf:syntax mlf-haskell-v1\nmodule NtBad where\nimport NtHidden\nmain = "
-  badCompiled <- tryCompileFixture directory "nt-badvis" "NtBad" ((:) hiddenDep []) badVis "NtBad" (prefixSource ++ "MkSecret 1\n")
+  badCompiled <- tryCompileFixture directory "nt-badvis" "NtBad" [hiddenDep] badVis "NtBad" (prefixSource ++ "MkSecret 1\n")
   case badCompiled of
     Left msg -> H.assert (eqString msg (badPath ++ ": name is not in scope: MkSecret")) msg
     Right _ -> H.fail "hidden newtype constructor MkSecret leaked into downstream module scope"
 
-  goodCompiled <- tryCompileFixture directory "nt-badvis" "NtBad" ((:) hiddenDep []) badVis "NtBad" (prefixSource ++ "mkSecret 1\n")
+  goodCompiled <- tryCompileFixture directory "nt-badvis" "NtBad" [hiddenDep] badVis "NtBad" (prefixSource ++ "mkSecret 1\n")
   _ <- H.right goodCompiled
 
   builtinObj <- H.right Artifact.builtinPrelude
@@ -319,7 +313,7 @@ crossCrateNewtypeErasure directory = do
   H.assert (S.null (Modules.frontendNewtypes (Artifact.crateFrontend hiddenMeta))) "hidden newtype leaked into public .mlfci frontendNewtypes"
   let secretKey = Artifact.definitionName "nt-hidden" (Modules.Entity "NtHidden" "$newtype$MkSecret" Modules.Value)
   case Cache.interfaceNewtypeRows hiddenMeta of
-    (:) ((,,) _ _ key) [] -> H.assert (eqString key secretKey) "owner recovered the wrong hidden wrapper"
+    [(_, _, key)] -> H.assert (eqString key secretKey) "owner recovered the wrong hidden wrapper"
     _ -> H.fail "owner failed to recover hidden newtype MkSecret"
   H.assert (S.not (Set.member compareString secretKey (Artifact.exportedBindingNames hiddenMeta))) "private wrapper exposed as a public binding"
   H.assert (S.null (Modules.frontendNewtypes (Artifact.crateFrontend mainOnlyMeta))) "main-only newtype leaked into public .mlfci frontendNewtypes"
@@ -327,89 +321,89 @@ crossCrateNewtypeErasure directory = do
   H.assert (S.null (Cache.interfaceNewtypeRows plainMeta)) "ordinary 1-field data NtPlain.Secret misclassified as newtype"
 
   let checkPrivate = \ifaces -> case Cache.closureNewtypeRows ifaces of
-        (:) ((,,) _ _ key) [] -> H.assert (eqString key secretKey) "same-spelling ordinary data captured the wrapper"
+        [(_, _, key)] -> H.assert (eqString key secretKey) "same-spelling ordinary data captured the wrapper"
         _ -> H.fail "unexpected number of private newtype rows"
-  checkPrivate ((:) hiddenMeta ((:) plainMeta []))
-  checkPrivate ((:) plainMeta ((:) hiddenMeta []))
+  checkPrivate [hiddenMeta, plainMeta]
+  checkPrivate [plainMeta, hiddenMeta]
   case hiddenMeta of
     Artifact.CrateInterface cid deps mods exports imports ds cs inst layouts bs entry fp protection frontend -> do
       let altered = \owners -> \decls -> Artifact.CrateInterface cid deps owners exports imports ds cs inst decls bs entry fp protection frontend
       H.assert (S.null (Cache.interfaceNewtypeRows (altered [] layouts))) "accepted wrapper owner outside crate modules"
       let wrongParent = Artifact.definitionName cid (Modules.Entity "NtHidden" "Other" Modules.Datatype)
       let ctor = Artifact.definitionName cid (Modules.Entity "NtHidden" "MkSecret" (Modules.Constructor "Secret"))
-      let stale = DataDecl wrongParent [] ((:) (ConstructorDecl ctor ((:) (Applied "Int" []) [])) [])
-      H.assert (S.null (Cache.interfaceNewtypeRows (altered mods ((:) stale [])))) "accepted mismatched constructor parent"
+      let stale = DataDecl wrongParent [] [ConstructorDecl ctor [Applied "Int" []]]
+      H.assert (S.null (Cache.interfaceNewtypeRows (altered mods [stale]))) "accepted mismatched constructor parent"
 
   -- Provider, hidden-ctor owner, main-only, and plain-data control emission assertions.
   let provSha = "0000000000000000000000000000000000000000000000000000000000000001"
   let hiddenSha = "0000000000000000000000000000000000000000000000000000000000000002"
   let plainSha = "0000000000000000000000000000000000000000000000000000000000000003"
   let consSha = "0000000000000000000000000000000000000000000000000000000000000004"
-  provOuter <- H.right (NativeCrate.emitLibraryFromObjects provSha ((:) builtinObj ((:) provObj [])) provObj)
+  provOuter <- H.right (NativeCrate.emitLibraryFromObjects provSha [builtinObj, provObj] provObj)
   provEmitted <- H.right provOuter
   let provLL = S.concatStrings (S.fst provEmitted)
   let provContract = S.snd provEmitted
   H.assert (S.not (H.contains "@mlf.construct.1(" provLL)) "provider newtype library still allocates unary constructor"
-  hiddenOuter <- H.right (NativeCrate.emitLibraryFromObjects hiddenSha ((:) builtinObj ((:) hiddenObj [])) hiddenObj)
+  hiddenOuter <- H.right (NativeCrate.emitLibraryFromObjects hiddenSha [builtinObj, hiddenObj] hiddenObj)
   hiddenEmitted <- H.right hiddenOuter
   let hiddenLL = S.concatStrings (S.fst hiddenEmitted)
   H.assert (S.not (H.contains "@mlf.construct.1(" hiddenLL)) "hidden-ctor owner library still allocates unary constructor for escaping mkSecret"
-  plainOuter <- H.right (NativeCrate.emitLibraryFromObjects plainSha ((:) builtinObj ((:) plainObj [])) plainObj)
+  plainOuter <- H.right (NativeCrate.emitLibraryFromObjects plainSha [builtinObj, plainObj] plainObj)
   plainEmitted <- H.right plainOuter
   let plainLL = S.concatStrings (S.fst plainEmitted)
   H.assert (H.contains "@mlf.construct.1(" plainLL) "negative control: ordinary 1-field data NtPlain.Secret did not emit @mlf.construct.1("
 
   -- Main-only checked emission (IR path) erases private MkPriv.
-  mainOnlyChecked <- H.right (Artifact.linkCheckedObjects ((:) builtinObj ((:) mainOnlyObj [])) "nt-mainonly")
+  mainOnlyChecked <- H.right (Artifact.linkCheckedObjects [builtinObj, mainOnlyObj] "nt-mainonly")
   mainOnlyChunks <- H.right (LLVM.emitCheckedChunksWithNewtypes (Cache.interfaceNewtypeRows mainOnlyMeta) False mainOnlyChecked)
   H.assert (S.not (H.contains "@mlf.construct.1(" (S.concatStrings mainOnlyChunks))) "main-only IR emission still allocates private newtype MkPriv"
 
   -- Keep the consumer with unfoldings, then exercise direct imports without inlining.
-  let objects = (:) builtinObj ((:) provObj ((:) hiddenObj ((:) consObj [])))
+  let objects = [builtinObj, provObj, hiddenObj, consObj]
   consOuter <- H.right (NativeCrate.emitLibraryFromObjects consSha objects consObj)
   consEmitted <- H.right consOuter
-  let provNtKeys = S.map (\((,,) _ _ w) -> w) (Modules.frontendNewtypes (Artifact.crateFrontend provMeta))
+  let provNtKeys = S.map (\(_, _, w) -> w) (Modules.frontendNewtypes (Artifact.crateFrontend provMeta))
   checkConsumerSlots provNtKeys (S.concatStrings (S.fst consEmitted)) (S.snd consEmitted)
   checkDirectConsumer provContract provNtKeys consSha (S.map Artifact.objectInterface objects) consObj
 
-checkDirectConsumer :: NativeCrate.Contract -> [] String -> String -> [] Artifact.CrateInterface -> Artifact.CrateObject -> IO ()
+checkDirectConsumer :: NativeCrate.Contract -> [String] -> String -> [Artifact.CrateInterface] -> Artifact.CrateObject -> IO ()
 checkDirectConsumer provContract provNtKeys consSha headers consObj = do
   let owner = NativeCrate.contractCrate provContract
   let provSha = NativeCrate.contractIdentity provContract
   let exports = NativeCrate.contractExports provContract
   let provider = \(Codegen.DirectWorkerExport slot arity order) ->
-        (,) (S.fst (S.index exports slot)) (NativeCrate.DirectProviderWorker owner provSha slot arity order)
+        (S.fst (S.index exports slot), NativeCrate.DirectProviderWorker owner provSha slot arity order)
   let providers = BootstrapMap.fromList compareString (S.map provider (NativeCrate.contractDirectWorkers provContract))
-  let provNtSlots = S.filter (\((,) _ ((,) key _)) -> S.elem eqString key provNtKeys) (S.mapIndexed (,) exports)
+  let provNtSlots = S.filter (\(_, (key, _)) -> S.elem eqString key provNtKeys) (S.mapIndexed (,) exports)
   H.assert (S.length provNtSlots == 2) "expected 2 provider export slots for $newtype$BoxInt and $newtype$WrapFn"
   outer <- H.right (NativeCrate.emitLibraryWithDirect BootstrapMap.empty providers consSha headers consObj)
-  (,) chunks contract <- H.right outer
+  (chunks, contract) <- H.right outer
   let consLL = S.concatStrings chunks
   let symbol = \slot -> "@mlf_crate_" ++ provSha ++ "_w_" ++ showInt slot ++ "("
   let applyKey = Artifact.definitionName owner (Modules.Entity "NtProv" "applyWrap" Modules.Value)
   case NativeCrate.contractDirectImports contract of
-    (:) (NativeCrate.DirectImportUse crate identity slot impSlot arity _) [] -> do
+    [NativeCrate.DirectImportUse crate identity slot impSlot arity _] -> do
       H.assert (eqString crate owner && eqString identity provSha && arity == 2
         && eqString (S.fst (S.index exports slot)) applyKey
         && eqString (S.fst (S.index (NativeCrate.contractImports contract) impSlot)) applyKey)
         "expected direct import of NtProv.applyWrap"
       H.assert (H.contains ("call ptr " ++ symbol slot) consLL) "missing direct call to NtProv.applyWrap"
     _ -> H.fail "expected only NtProv.applyWrap as a direct import"
-  S.mapM_ (\((,) slot ((,) key _)) -> do
+  S.mapM_ (\(slot, (key, _)) -> do
     case BootstrapMap.lookup compareString key providers of
       Just (NativeCrate.DirectProviderWorker _ _ actual 1 _) -> H.assert (actual == slot) ("wrong direct worker slot for " ++ key)
       _ -> H.fail ("missing unary direct worker for " ++ key)
     H.assert (S.not (H.contains (symbol slot) consLL)) ("consumer library directly called provider newtype wrapper slot: " ++ symbol slot)) provNtSlots
   checkConsumerSlots provNtKeys consLL contract
 
-checkConsumerSlots :: [] String -> String -> NativeCrate.Contract -> IO ()
+checkConsumerSlots :: [String] -> String -> NativeCrate.Contract -> IO ()
 checkConsumerSlots provNtKeys consLL contract = do
   H.assert (S.not (H.contains "@mlf.construct.1(" consLL)) "consumer newtype library still allocates unary constructor for BoxInt/WrapFn"
   -- Also verify consumer does not keep live loads/stores for imported newtype wrapper slots.
   let consImports = S.mapIndexed (,) (NativeCrate.contractImports contract)
-  let consNtImpSlots = S.filter (\((,) _ ((,) key _)) -> S.elem eqString key provNtKeys) consImports
+  let consNtImpSlots = S.filter (\(_, (key, _)) -> S.elem eqString key provNtKeys) consImports
   H.assert (S.length consNtImpSlots == 2) "expected 2 consumer import slots for $newtype$BoxInt and $newtype$WrapFn"
-  S.mapM_ (\((,) impIdx _) -> do
+  S.mapM_ (\(impIdx, _) -> do
     let gepStatic = "_globals, i32 0, i32 1, i64 " ++ showInt impIdx ++ ")"
     let gepInit = "_globals, i32 0, i32 1, i64 " ++ showInt impIdx ++ "\n"
     let loadInit = "load ptr, ptr %imp.src." ++ showInt impIdx ++ ","
@@ -418,7 +412,7 @@ checkConsumerSlots provNtKeys consLL contract = do
     H.assert (S.not (H.contains loadInit consLL)) ("consumer adapter kept live load of imported newtype wrapper slot " ++ showInt impIdx)) consNtImpSlots
   return ()
 
-tryCompileFixture :: String -> String -> String -> [] String -> String -> String -> String -> IO (Either String ())
+tryCompileFixture :: String -> String -> String -> [String] -> String -> String -> String -> IO (Either String ())
 tryCompileFixture directory identity entry dependencies prefix moduleName text = do
   let path = prefix ++ ".emlf"
   let body = if O.starts "-- mlf:syntax " text then text else "-- mlf:syntax mlf-haskell-v1\n" ++ text
@@ -426,12 +420,12 @@ tryCompileFixture directory identity entry dependencies prefix moduleName text =
   source <- H.right (Parser.parseModule path body)
   loaded <- Artifact.loadInterfaces dependencies
   interfaces <- H.right loaded
-  let spec = Crate.CrateSpec identity entry NoImplicitPrelude ((:) ((,) moduleName path) []) dependencies (directory ++ "/queries/" ++ identity) (directory ++ "/builtin")
-  compiled <- Session.compileSources spec ((:) source []) interfaces prefix
+  let spec = Crate.CrateSpec identity entry NoImplicitPrelude [(moduleName, path)] dependencies (directory ++ "/queries/" ++ identity) (directory ++ "/builtin")
+  compiled <- Session.compileSources spec [source] interfaces prefix
   System.removeFile path
   ioReturn compiled
 
-compileFixture :: String -> String -> String -> [] String -> String -> String -> String -> IO ()
+compileFixture :: String -> String -> String -> [String] -> String -> String -> String -> IO ()
 compileFixture directory identity entry dependencies prefix moduleName text = do
   compiled <- tryCompileFixture directory identity entry dependencies prefix moduleName text
   _ <- H.right compiled
@@ -456,7 +450,7 @@ compileFixture directory identity entry dependencies prefix moduleName text = do
   H.assert (eqString aggregate (S.fst summarized)) "summarized crate fingerprint differs from canonical pooled bytes"
   H.assert (S.length fragments == S.length (S.snd summarized)) "summarized fragment inventory differs"
   S.mapM_ (\pair -> case pair of
-    (,) fragment summary -> do
+    (fragment, summary) -> do
       let body = Pretty.prettyTerm (Separate.objectBody fragment)
       let interface = Separate.encodingInterface BootstrapMap.empty (Separate.objectInterface fragment)
       let interfaceText = Separate.encodeInterface (Separate.objectInterface fragment)
@@ -464,10 +458,10 @@ compileFixture directory identity entry dependencies prefix moduleName text = do
       H.assert (Separate.encodingLength summary == stringLength body) "fragment summary scalar length differs"
       H.assert (eqString (Separate.encodingFingerprint summary) (Separate.fingerprint body)) "fragment summary checksum differs") (S.zip fragments (S.snd summarized))
   -- Reconstruct the old bytes independently with matching metadata and digest.
-  let pair = \fragment -> Separate.pairEncoding ((,) (Separate.encodeInterface (Separate.objectInterface fragment)) (Separate.encodeObject fragment))
+  let pair = \fragment -> Separate.pairEncoding (Separate.encodeInterface (Separate.objectInterface fragment), Separate.encodeObject fragment)
   let retiredBody = Separate.pack (S.map pair fragments)
   let retiredIface = Artifact.withObjectFingerprint iface (Separate.fingerprint retiredBody)
-  let retiredFields = (:) "MLFCO-1" ((:) (Artifact.crateId retiredIface) ((:) (Separate.fingerprint (Artifact.encodeInterface retiredIface)) ((:) retiredBody [])))
+  let retiredFields = ["MLFCO-1", Artifact.crateId retiredIface, Separate.fingerprint (Artifact.encodeInterface retiredIface), retiredBody]
   expectOpenFailure "unsupported or malformed crate object (expected MLFCO-2)" (Artifact.decodeObject retiredIface (Separate.pack retiredFields))
   pooledFailures prefix iface (Artifact.encodePooledPayload fragments)
   expectOpenFailure "noncanonical crate object framing" (Artifact.decodeObject iface ("0" ++ input))
@@ -495,63 +489,63 @@ corruptStoredObject prefix iface = do
   rejected <- Artifact.readObject corrupt iface
   expectOpenFailure (corrupt ++ ": binary magic mismatch") rejected
 
-pooledPacket :: Artifact.CrateInterface -> String -> (,) Artifact.CrateInterface String
+pooledPacket :: Artifact.CrateInterface -> String -> (Artifact.CrateInterface, String)
 pooledPacket iface payload =
   let declared = Artifact.withObjectFingerprint iface (Separate.fingerprint payload) in
-  (,) declared (Separate.pack ((:) "MLFCO-2" ((:) (Artifact.crateId declared) ((:) (Separate.fingerprint (Artifact.encodeInterface declared)) ((:) payload [])))))
+  (declared, Separate.pack ["MLFCO-2", Artifact.crateId declared, Separate.fingerprint (Artifact.encodeInterface declared), payload])
 rejectPooledBecause :: String -> Artifact.CrateInterface -> String -> IO ()
 rejectPooledBecause expected iface payload = case pooledPacket iface payload of
-  (,) declared packet -> case Artifact.decodeObject declared packet of
+  (declared, packet) -> case Artifact.decodeObject declared packet of
     Left message -> H.assert (H.contains expected message) message
     Right _ -> H.fail ("pooled object accepted: " ++ expected)
-poisonContext :: [] String -> Either String (Maybe ([] String))
+poisonContext :: [String] -> Either String (Maybe [String])
 poisonContext records = case records of
   [] -> Right Nothing
-  (:) record rest -> do
+  record : rest -> do
     fields <- Artifact.canonicalFields record
     case fields of
-      (:) header ((:) body ((:) contents [])) ->
-        if S.not (eqString body "") then Right (Just ((:) (Separate.pack ((:) "" ((:) body ((:) contents [])))) rest))
+      [header, body, contents] ->
+        if S.not (eqString body "") then Right (Just (Separate.pack ["", body, contents] : rest))
         else do
           changed <- poisonContext rest
-          case changed of {Nothing -> Right Nothing; Just tail -> Right (Just ((:) record tail))}
+          case changed of {Nothing -> Right Nothing; Just tail -> Right (Just (record : tail))}
       _ -> Left "invalid test pool record"
 pooledFailures :: String -> Artifact.CrateInterface -> String -> IO ()
 pooledFailures prefix iface payload = do
   fields <- H.right (Artifact.canonicalFields payload)
   case fields of
-    (:) pool ((:) bodies []) -> do
+    [pool, bodies] -> do
       declarations <- H.right (Artifact.canonicalFields pool)
       records <- H.right (Artifact.canonicalFields bodies)
       -- All fixture identities are ASCII; this sorts after them without
       -- shifting any used index. The outer checksum is recomputed below.
       let unused = S.snoc declarations "data ΩPooledUnused = ΩPooledUnused;"
       _ <- H.right (Artifact.decodeTypePool (Separate.pack unused))
-      rejectPooledBecause "noncanonical pooled crate object" iface (Separate.pack ((:) (Separate.pack unused) ((:) bodies [])))
+      rejectPooledBecause "noncanonical pooled crate object" iface (Separate.pack [Separate.pack unused, bodies])
       case declarations of
         [] -> return ()
-        (:) first rest -> rejectPooledBecause "duplicate crate pooled datatype" iface (Separate.pack ((:) (Separate.pack (S.sortBy compareString ((:) first declarations))) ((:) bodies [])))
+        first : rest -> rejectPooledBecause "duplicate crate pooled datatype" iface (Separate.pack (Separate.pack (S.sortBy compareString (first : declarations)) : [bodies]))
       case records of
         [] -> return ()
-        (:) record rest -> do
+        record : rest -> do
           recordFields <- H.right (Artifact.canonicalFields record)
           case recordFields of
-            (:) header ((:) body ((:) contents [])) -> do
-              let outside = Separate.pack ((:) (Separate.pack ((:) "999999999" [])) ((:) body ((:) contents [])))
-              rejectPooledBecause "datatype pool reference is out of bounds" iface (Separate.pack ((:) pool ((:) (Separate.pack ((:) outside rest)) [])))
+            [header, body, contents] -> do
+              let outside = Separate.pack (Separate.pack ["999999999"] : [body, contents])
+              rejectPooledBecause "datatype pool reference is out of bounds" iface (Separate.pack [pool, Separate.pack (outside : rest)])
               compact <- H.right (Artifact.canonicalFields contents)
               case compact of
-                (:) "MLFF-2" ((:) metadata ((:) text [])) -> do
-                  let damaged = Separate.pack ((:) "MLFF-2" ((:) metadata ((:) (text ++ " ") [])))
-                  let changed = Separate.pack ((:) header ((:) body ((:) damaged [])))
-                  rejectPooledBecause "contextual fragment body checksum mismatch" iface (Separate.pack ((:) pool ((:) (Separate.pack ((:) changed rest)) [])))
+                ["MLFF-2", metadata, text] -> do
+                  let damaged = Separate.pack ["MLFF-2", metadata, text ++ " "]
+                  let changed = Separate.pack [header, body, damaged]
+                  rejectPooledBecause "contextual fragment body checksum mismatch" iface (Separate.pack [pool, Separate.pack (changed : rest)])
                 _ -> H.fail "invalid contextual test fragment"
             _ -> H.fail "invalid pooled test fragment"
       poisoned <- H.right (poisonContext records)
       case poisoned of
         Nothing -> return ()
-        Just changed -> case pooledPacket iface (Separate.pack ((:) pool ((:) (Separate.pack changed) []))) of
-          (,) declared packet -> do
+        Just changed -> case pooledPacket iface (Separate.pack [pool, Separate.pack changed]) of
+          (declared, packet) -> do
             forgedObject <- H.right (Artifact.decodeObject declared packet)
             let forged = prefix ++ ".bad-context"
             -- Preserve the exact poison through the current writer and reader.
@@ -605,7 +599,7 @@ writeLegacyObject consumer legacy = do
   let complete = \item -> do { digest <- Artifact.openMetadata item; H.right digest }
   own <- complete iface
   imports <- S.mapM complete dependencies
-  let association = Separate.pack ((:) own imports)
+  let association = Separate.pack (own : imports)
   stored <- Artifact.readObject (consumer ++ ".mlfco") iface
   object <- H.right stored
   case object of
@@ -619,7 +613,7 @@ writeLegacyObject consumer legacy = do
       result <- Artifact.writeOpenObject legacy (Artifact.withObjectFingerprint iface (Open.packageHash previous)) previous
       _ <- H.right result
       -- A valid outer checksum cannot authorize an unrelated root receipt.
-      damaged <- Open.makeCheckedPackage compiler (Separate.pack ((:) (Open.packageHash current) imports)) fragments
+      damaged <- Open.makeCheckedPackage compiler (Separate.pack (Open.packageHash current : imports)) fragments
       wrong <- H.right damaged
       rejected <- Artifact.decodeOpenObject (Open.packageBytes wrong)
         (Artifact.withObjectFingerprint iface (Open.packageHash wrong)) (Right dependencies)
@@ -642,10 +636,10 @@ checkCurrentReferences consumer = do
       let fragments = Open.packageFragments current
       -- Keep exact failures for the public binding and layout distinct from
       -- rejecting a wrong enclosing association.
-      let interfaces = (:) iface dependencies
-      let bindings = BootstrapMap.fromList compareString (S.map (\((,) n ty) -> (,) n (Separate.normalType ty)) (S.concatMap Artifact.crateBindings interfaces))
-      let declarations = BootstrapMap.fromList compareString (S.map (\d -> (,) (Data.datatypeName d) d) (S.concatMap Artifact.crateLoweredData interfaces))
-      let used = S.concatMap (\((,) _ f) -> S.map (\(XName _ n) -> n) (Open.usedParameters f)) fragments
+      let interfaces = iface : dependencies
+      let bindings = BootstrapMap.fromList compareString (S.map (\(n, ty) -> (n, Separate.normalType ty)) (S.concatMap Artifact.crateBindings interfaces))
+      let declarations = BootstrapMap.fromList compareString (S.map (\d -> (Data.datatypeName d, d)) (S.concatMap Artifact.crateLoweredData interfaces))
+      let used = S.concatMap (\(_, f) -> S.map (\(XName _ n) -> n) (Open.usedParameters f)) fragments
       let expectedBinding = Artifact.definitionName "visibility-library" (Modules.Entity "A" "f" Modules.Value)
       H.assert (S.elem eqString expectedBinding used) ("current consumer must use public binding " ++ expectedBinding)
       H.assert (BootstrapMap.member compareString expectedBinding bindings) ("dependency bindings must include " ++ expectedBinding)
@@ -671,7 +665,7 @@ assertCoincidentAssociation consumer = do
   let complete = \item -> do { digest <- Artifact.openMetadata item; H.right digest }
   own <- complete iface
   imports <- S.mapM complete dependencies
-  let association = Separate.pack ((:) own imports)
+  let association = Separate.pack (own : imports)
   stored <- Artifact.readObject (consumer ++ ".mlfco") iface
   object <- H.right stored
   case object of
@@ -689,7 +683,7 @@ staleVisibility scratch = do
   let public = "f, Box(..), Render(..)"
   let buildLibrary = \exports value hidden -> compileFixture directory "visibility-library" "" [] library "A" (visibilityLibrary exports value hidden)
   buildLibrary public "42" "0"
-  compileFixture directory "visibility-consumer" "Main" ((:) dependency []) consumer "Main"
+  compileFixture directory "visibility-consumer" "Main" [dependency] consumer "Main"
     "module Main where\nimport A\nmain = case Box (render f) of { Box x -> x }\n"
   linkFixture (consumer ++ ".mlfci")
   checkCurrentReferences consumer
@@ -708,13 +702,13 @@ staleVisibility scratch = do
     buildLibrary exports "43" "True"
     result <- Artifact.linkCheckedFile (consumer ++ ".mlfci")
     expectOpenFailure "stale crate dependency interface: visibility-consumer requires a different visibility-library; recompile visibility-consumer" result)
-    ((:) "Box(..), Render(..)" ((:) "f, Box, Render(..)" ((:) "f, Box(..), Render" [])))
+    ["Box(..), Render(..)", "f, Box, Render(..)", "f, Box(..), Render"]
   buildLibrary public "43" "True"
   let facade = directory ++ "/facade"
   let facadeConsumer = directory ++ "/facade-consumer"
-  compileFixture directory "visibility-facade" "" ((:) dependency []) facade "Facade"
+  compileFixture directory "visibility-facade" "" [dependency] facade "Facade"
     "module Facade (f, Box(..), Render(..)) where\nimport A\n"
-  compileFixture directory "visibility-facade-consumer" "Main" ((:) (facade ++ ".mlfci") []) facadeConsumer "Main"
+  compileFixture directory "visibility-facade-consumer" "Main" [facade ++ ".mlfci"] facadeConsumer "Main"
     "module Main where\nimport Facade\nmain = case Box (render f) of { Box x -> x }\n"
   linkFixture (facadeConsumer ++ ".mlfci")
   -- The facade also retains the public contract across a private scheme edit.
@@ -729,7 +723,7 @@ staleVisibility scratch = do
   let pubDep = pubLib ++ ".mlfci"
   let pubExports = "f, Box(..)"
   compileFixture directory "visibility-public-only-library" "" [] pubLib "A" (publicOnlyLibrary pubExports "42")
-  compileFixture directory "visibility-public-only-consumer" "Main" ((:) pubDep []) pubConsumer "Main"
+  compileFixture directory "visibility-public-only-consumer" "Main" [pubDep] pubConsumer "Main"
     "module Main where\nimport A\nmain = case Box f of { Box x -> x }\n"
   assertCoincidentAssociation pubConsumer
   linkFixture (pubConsumer ++ ".mlfci")
@@ -751,7 +745,7 @@ staleVisibility scratch = do
   let allPubConsumer = directory ++ "/closure-all-public-consumer"
   compileFixture directory "visibility-closure-all-public-a" "" [] allPubA "A" "module A (f) where\nimport MLF.Primitive\nf = 42\n"
   compileFixture directory "visibility-closure-all-public-b" "" [] allPubB "B" "module B (g) where\ng = 1\n"
-  compileFixture directory "visibility-closure-all-public-consumer" "Main" ((:) (allPubA ++ ".mlfci") ((:) (allPubB ++ ".mlfci") [])) allPubConsumer "Main"
+  compileFixture directory "visibility-closure-all-public-consumer" "Main" [allPubA ++ ".mlfci", allPubB ++ ".mlfci"] allPubConsumer "Main"
     "module Main where\nimport MLF.Primitive\nimport A\nimport B\nmain = f + g\n"
   assertCoincidentAssociation allPubConsumer
   linkFixture (allPubConsumer ++ ".mlfci")
@@ -765,7 +759,7 @@ staleVisibility scratch = do
   let mixLegacy = directory ++ "/closure-mixed-legacy"
   compileFixture directory "visibility-closure-mixed-a" "" [] mixA "A" "module A (f) where\nimport MLF.Primitive\nf = 42\n"
   compileFixture directory "visibility-closure-mixed-b" "" [] mixB "B" "module B (g) where\nimport MLF.Primitive\ng = 1\nsecret = True\n"
-  compileFixture directory "visibility-closure-mixed-consumer" "Main" ((:) (mixA ++ ".mlfci") ((:) (mixB ++ ".mlfci") [])) mixConsumer "Main"
+  compileFixture directory "visibility-closure-mixed-consumer" "Main" [mixA ++ ".mlfci", mixB ++ ".mlfci"] mixConsumer "Main"
     "module Main where\nimport MLF.Primitive\nimport A\nimport B\nmain = f + g\n"
   writeLegacyObject mixConsumer mixLegacy
   linkFixture (mixConsumer ++ ".mlfci")

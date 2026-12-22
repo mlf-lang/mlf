@@ -25,7 +25,7 @@ module Main where {
       else do {
         file <- getArg 1; start <- getArg 2; count <- getArg 3;
         result <- readByteFileOrError file 2097152;
-        case result of { (,) message input ->
+        case result of { (message, input) ->
           if not (eqString message "") then panic message else do {
             let { action = byteArrayCRC32 input (readInt start) (readInt count) };
             first <- action;

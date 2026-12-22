@@ -46,26 +46,28 @@ main = do
   _ <- A.run repeated
   trace2 <- readIORef events
   ensure (trace2 == ["function", "argument", "repeat", "repeat"]) "shared IO action was memoized"
-  let entries = (:) (C.test "probe/fail" "failure" [] (A.fail "expected"))
-              ((:) (C.test "probe/after" "continued" [] (tick "after" ())) [])
-  case R.plan ((:) "--list" []) entries of
+  let entries = [ C.test "probe/fail" "failure" [] (A.fail "expected")
+              , C.test "probe/after" "continued" [] (tick "after" ())
+              ]
+  case R.plan ["--list"] entries of
     T.Right _ -> pure ()
     _ -> error "list planning failed"
-  listed <- R.run ((:) "--list" ((:) "--format" ((:) "json" []))) entries
+  listed <- R.run ["--list", "--format", "json"] entries
   ensure (listed == 0) "actual discovery failed"
-  let duplicate = (:) (C.test "probe/same" "first" [] (tick "forbidden" ()))
-                 ((:) (C.test "probe/same" "second" [] (tick "forbidden" ())) [])
+  let duplicate = [ C.test "probe/same" "first" [] (tick "forbidden" ())
+                 , C.test "probe/same" "second" [] (tick "forbidden" ())
+                 ]
   case R.plan [] duplicate of
     T.Left _ -> pure ()
     _ -> error "duplicate IDs accepted"
-  case Registry.exactInventory ((:) "expected" []) ((:) "different" []) of
+  case Registry.exactInventory ["expected"] ["different"] of
     T.Left _ -> pure ()
     _ -> error "observed IDs substituted for expected inventory"
   trace3 <- readIORef events
   ensure (trace3 == trace2) "discovery executed case actions"
   results <- R.execute entries
   case results of
-    (:) first ((:) second []) -> ensure (not (R.passed first) && R.passed second) "runner stopped after value failure"
+    [first, second] -> ensure (not (R.passed first) && R.passed second) "runner stopped after value failure"
     _ -> error "runner changed result inventory"
   trace4 <- readIORef events
   ensure (trace4 == trace2 ++ ["after"]) "runner repeated or omitted action"

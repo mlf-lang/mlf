@@ -11,9 +11,9 @@ import qualified Test.Case as C
 import qualified Test.Runner as Runner
 import qualified Bootstrap.Std as S
 import qualified Tests.PackageReleases as Releases
-integration tags label action = C.fromIO ("packages/" ++ tags) ((:) "mode:integration" []) ((,) label action)
+integration tags label action = C.fromIO ("packages/" ++ tags) ["mode:integration"] (label, action)
 registry resolver build root = S.append (R.cases resolver)
- [ C.test "packages/dependency-paths" "dependency proof path shapes" ((:) "mode:integration" []) P.dependencyPathShapes
+ [ C.test "packages/dependency-paths" "dependency proof path shapes" ["mode:integration"] P.dependencyPathShapes
  , integration "build/isolated-action-results" "isolated build results and cache repair" (P.isolatedActionResults (P.work build))
  , integration "build/publication-recovery" "transaction rollback and interrupted publication recovery" (P.publicationTransactions (P.work build))
  , integration "build/local-cache" "package build, cache, compiler and collector selection" (P.buildCases build root)
@@ -23,7 +23,7 @@ registry resolver build root = S.append (R.cases resolver)
  , integration "build/shared-cache" "shared checked artifacts survive corruption, repair and movement" (P.sharedCacheCases build root)
  , integration "target-dependencies" "target dependency integration" D.integration
  , integration "scheduler" "build scheduler, independent coordinators and concurrent publication" Scheduler.integration
- , C.fromIO "packages/checked-distribution" ((:) "mode:distribution" []) ((,) "checked package release and source-free consumption" Releases.main)
+ , C.fromIO "packages/checked-distribution" ["mode:distribution"] ("checked package release and source-free consumption", Releases.main)
  ]
 
 runPackages args = do
@@ -32,7 +32,7 @@ runPackages args = do
  let inventory = registry dummyResolver dummyBuild ""
  case Runner.plan args inventory of
   Left error -> do { putErr (error ++ "\n"); exitWith 2 }
-  Right ((,) options selected) ->
+  Right (options, selected) ->
    if Runner.listing options then do { code <- Runner.runOptions options inventory selected; exitWith code }
    else do
     let identities = S.map C.id selected
@@ -56,11 +56,11 @@ main :: IO ()
 main = do
  args <- O.allArguments
  case args of
-  (:) "--fail-command" [] -> exitWith 17
-  (:) "--package-command-check" ((:) binary []) -> P.checkPackageCommand binary
-  (:) "--manifest-drift-check" ((:) mode ((:) manifestPath ((:) mutatePath []))) -> P.checkManifestDrift mode manifestPath mutatePath
-  (:) "--manifest-symlink-drift" ((:) mode ((:) manifestPath ((:) targetName ((:) dir [])))) -> P.checkManifestSymlinkDrift mode manifestPath targetName dir
-  (:) "--integration" rest -> runPackages (S.append (O.words "--tag mode:integration") rest)
-  (:) "--releases" rest -> runPackages (S.append (O.words "--tag mode:distribution") rest)
-  (:) "release" _ -> Releases.githubFixture args
+  ["--fail-command"] -> exitWith 17
+  ["--package-command-check", binary] -> P.checkPackageCommand binary
+  ["--manifest-drift-check", mode, manifestPath, mutatePath] -> P.checkManifestDrift mode manifestPath mutatePath
+  ["--manifest-symlink-drift", mode, manifestPath, targetName, dir] -> P.checkManifestSymlinkDrift mode manifestPath targetName dir
+  "--integration" : rest -> runPackages (S.append (O.words "--tag mode:integration") rest)
+  "--releases" : rest -> runPackages (S.append (O.words "--tag mode:distribution") rest)
+  "release" : _ -> Releases.githubFixture args
   _ -> runPackages args

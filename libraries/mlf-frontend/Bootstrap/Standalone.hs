@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Standalone where
 
@@ -54,7 +55,7 @@ changed :: forall a. a -> Rewrite a
 changed value = Rewrite (Right (True, value))
 
 checked :: forall a. Either String a -> Rewrite a
-checked result = Rewrite (mapEither ((,) False) result)
+checked result = Rewrite (mapEither (False,) result)
 
 reject :: forall a. String -> Rewrite a
 reject message = checked (Left message)
@@ -243,7 +244,7 @@ resolveStandaloneFixity mode env program =
       fixInstance (SInstanceDecl vars ctx cls headTy methods) =
         mapEither
           (SInstanceDecl vars ctx cls headTy)
-          (mapM (\(name, rhs) -> mapEither ((,) name) (fixExpr rhs)) methods)
+          (mapM (\(name, rhs) -> mapEither (name,) (fixExpr rhs)) methods)
    in case program of
         SProgram datatypes' body -> mapEither (SProgram datatypes') (fixExpr body)
         SClassProgram datatypes' classes' instances body -> do

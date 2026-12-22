@@ -17,7 +17,7 @@ buildGraph scopes count =
   let root = G.mkNode (GGen 1) Nothing Flexible in
   let bottom = G.mkNode GBot (Just 0) Flexible in
   let leaf = G.mkNode (if scopes then GGen 1 else GCon "Int" []) (Just 0) Flexible in
-  let entries = (:) ((,) 0 root) ((:) ((,) 1 bottom) (L.map (\identity -> (,) identity leaf) (L.range 2 (count + 1)))) in
+  let entries = (0, root) : (1, bottom) : L.map (\identity -> (identity, leaf)) (L.range 2 (count + 1)) in
   G.mkGraph (IM.fromDistinctAscList entries) IM.empty (count + 2)
 
 checkFull :: Bool -> Int -> IO ()

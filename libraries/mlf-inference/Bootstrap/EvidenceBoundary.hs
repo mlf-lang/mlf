@@ -201,7 +201,7 @@ prefixTypes count ty =
   if eqInt count 0
     then Right []
     else case ty of
-      XArrow domain body -> mapEither ((:) domain) (prefixTypes (subInt count 1) body)
+      XArrow domain body -> mapEither (domain :) (prefixTypes (subInt count 1) body)
       _ -> Left "authoritative slot prefix exceeds checked arrow arity"
 
 directPrefix :: Int -> XTerm -> XType -> Maybe ([(XName, XType)], XType)

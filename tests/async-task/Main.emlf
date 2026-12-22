@@ -19,15 +19,15 @@ failed :: forall a. Int -> T.Outcome a -> Bool
 failed code outcome = case outcome of { T.Failed error -> P.errorCode error == code; _ -> False }
 cancelled :: forall a. Int -> T.Outcome a -> Bool
 cancelled code outcome = case outcome of { T.Cancelled (T.CancelReason actual _) -> actual == code; _ -> False }
-integers :: [] Int -> [] Int -> Bool
+integers :: [Int] -> [Int] -> Bool
 integers xs ys = case xs of
   [] -> case ys of { [] -> True; _ -> False }
-  (:) x rest -> case ys of { (:) y more -> x == y && integers rest more; _ -> False }
+  x : rest -> case ys of { y : more -> x == y && integers rest more; _ -> False }
 run :: forall a. T.Task a -> IO a
 run task = do { outcome <- T.run T.defaultOptions task; success outcome }
 after :: forall a. Int -> a -> T.Task a
 after delay value = T.bind (T.sleep delay) (\_ -> T.pure value)
-list3 a b c = (:) a ((:) b ((:) c []))
+list3 a b c = [a, b, c]
 
 mixed = do
  result <- run (T.bind (T.spawn (after 1 41)) (\number ->
@@ -36,8 +36,8 @@ mixed = do
    T.bind (T.await number) (\n ->
    T.bind (T.await text) (\s ->
    T.bind (T.await function) (\f ->
-   T.bind (T.await number) (\again -> T.pure ((,,) (f n) s again)))))))))
- case result of (,,) n s again -> assert (n == 42 && eqString s "typed" && again == 41) "heterogeneous retained results"
+   T.bind (T.await number) (\again -> T.pure (f n, s, again)))))))))
+ case result of (n, s, again) -> assert (n == 42 && eqString s "typed" && again == 41) "heterogeneous retained results"
  putStrLn "PASS mixed-values-functions-repeat-await"
 
 queuedCancel = do
@@ -66,8 +66,8 @@ waitingCancel = do
    T.bind T.yield (\_ ->
    T.bind (T.cancel consumer (T.CancelReason 10 "consumer")) (\_ ->
    T.bind (T.awaitOutcome consumer) (\cancelledConsumer ->
-   T.bind (T.await shared) (\answer -> T.pure ((,) cancelledConsumer answer))))))))
- case value of (,) stopped answer -> assert (cancelled 10 stopped && answer == 17) "consumer cancelled shared prerequisite"
+   T.bind (T.await shared) (\answer -> T.pure (cancelledConsumer, answer))))))))
+ case value of (stopped, answer) -> assert (cancelled 10 stopped && answer == 17) "consumer cancelled shared prerequisite"
  putStrLn "PASS waiting-cancellation-shared-prerequisite"
 
 captureErrors = do
@@ -89,7 +89,7 @@ ordered = do
  assert (integers values (list3 10 20 30)) "all result order"
  collected <- run (T.collect 2 (list3 (T.pure 1) (T.fail (P.AsyncError 205 "collected")) (T.pure 3)))
  assert (case collected of
-   (:) (T.Succeeded 1) ((:) failure ((:) (T.Succeeded 3) [])) -> failed 205 failure
+   [T.Succeeded 1, failure, T.Succeeded 3] -> failed 205 failure
    _ -> False) "collect did not preserve failure data and order"
  let limited = T.Options 4096 64 3 (P.ScopeOptions 1 4 100)
  bounded <- T.run limited (T.mapConcurrentlyN 2 (\n -> after 0 (n + 1)) (L.replicate 40 4))
@@ -98,13 +98,13 @@ ordered = do
  putStrLn "PASS bounded-ordered-combinators"
 
 invalid = do
- width <- T.run T.defaultOptions (T.all 0 ((:) (T.pure 1) []))
+ width <- T.run T.defaultOptions (T.all 0 [T.pure 1])
  assert (failed 101 width) "zero width was accepted"
  duration <- T.run T.defaultOptions (T.sleep (0 - 1))
  assert (failed 101 duration) "negative sleep was accepted"
  limit <- T.run (T.Options 7 4 1 P.defaultOptions) (T.spawn (T.pure 1))
  assert (failed 104 limit) "live limit did not reject"
- callback <- T.run (T.Options 128 4 8 P.defaultOptions) (T.all 2 ((:) (after 1 1) ((:) (after 1 2) [])))
+ callback <- T.run (T.Options 128 4 8 P.defaultOptions) (T.all 2 [after 1 1, after 1 2])
  assert (failed 104 callback) "callback bound did not reject"
  nestedLimit <- T.run (T.Options 1024 64 2 P.defaultOptions) (T.withScope (T.spawn (T.pure 1)))
  assert (failed 104 nestedLimit) "nested group bypassed invocation live limit"
@@ -149,20 +149,7 @@ escaped = do
 main = do
  selection <- getEnv "MLF_ASYNC_CASE"
  let cases =
-       (:) ((,) "mixed-values-functions-repeat-await" (mixed)) (
-       (:) ((,) "queued-cancellation" (queuedCancel)) (
-       (:) ((,) "sleeping-cancellation" (sleepCancel)) (
-       (:) ((,) "completed-cancellation" (completedCancel)) (
-       (:) ((,) "waiting-cancellation-shared-prerequisite" (waitingCancel)) (
-       (:) ((,) "capture-and-fail-fast" (captureErrors)) (
-       (:) ((,) "nested-failure-isolation" (nested)) (
-       (:) ((,) "bounded-ordered-combinators" (ordered)) (
-       (:) ((,) "explicit-admission-errors" (invalid)) (
-       (:) ((,) "monotonic-deadline-and-join" (deadlines)) (
-       (:) ((,) "scope-cancellation" (scopeCancel)) (
-       (:) ((,) "jobs-one-dynamic-dependencies" (jobsOne)) (
-       (:) ((,) "escaped-and-cross-scope-rejection" (escaped)) (
-       [])))))))))))))
+       ("mixed-values-functions-repeat-await", mixed) : ("queued-cancellation", queuedCancel) : ("sleeping-cancellation", sleepCancel) : ("completed-cancellation", completedCancel) : ("waiting-cancellation-shared-prerequisite", waitingCancel) : ("capture-and-fail-fast", captureErrors) : ("nested-failure-isolation", nested) : ("bounded-ordered-combinators", ordered) : ("explicit-admission-errors", invalid) : ("monotonic-deadline-and-join", deadlines) : ("scope-cancellation", scopeCancel) : ("jobs-one-dynamic-dependencies", jobsOne) : ("escaped-and-cross-scope-rejection", escaped) : []
  if eqString selection "" || S.any (\entry -> eqString (S.fst entry) selection) cases
-   then S.mapM_ (\((,) label action) -> if eqString selection "" || eqString selection label then action else ioReturn ()) cases
+   then S.mapM_ (\(label, action) -> if eqString selection "" || eqString selection label then action else ioReturn ()) cases
    else exitWith 2

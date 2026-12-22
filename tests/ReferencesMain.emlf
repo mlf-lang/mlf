@@ -12,15 +12,15 @@ import qualified Tests.EmbeddingPruning as E
 main = do
  args <- O.allArguments
  case args of
-  (:) "GraphReference" [] -> G.main
-  (:) "GraphScopesReference" [] -> Sc.main
-  (:) "GraphDenseReference" [] -> D.main
-  (:) "OrderedTraversalReference" [] -> T.main
-  (:) "EmbeddingPruningReference" [] -> E.pruningConformance
-  (:) "InferenceReference" rest -> case I.fixtures of
+  ["GraphReference"] -> G.main
+  ["GraphScopesReference"] -> Sc.main
+  ["GraphDenseReference"] -> D.main
+  ["OrderedTraversalReference"] -> T.main
+  ["EmbeddingPruningReference"] -> E.pruningConformance
+  "InferenceReference" : rest -> case I.fixtures of
    Left error -> O.fatal error
    Right fixtures -> case rest of
     [] -> S.mapM_ (\fixture -> ioBind (I.report fixture) putStrLn) fixtures
-    (:) "--generate" [] -> putStr (I.program fixtures)
+    ["--generate"] -> putStr (I.program fixtures)
     _ -> O.fatal "invalid inference reference arguments"
   _ -> O.fatal "invalid reference selection"

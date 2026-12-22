@@ -27,7 +27,7 @@ def fixture(batch=None):
     entries=list(zip(keys,range(len(keys))));other=list(zip(list(reversed(keys[::3]))+[7,12345,minimum+500],range(1000,1000+len(keys[::3])+3)))
     a=dict(entries);b=dict(other);queries=[minimum,maximum,-64,-1,0,64,7,12345,1234567]
     integer=lambda n:'(readInt "'+str(n)+'")'
-    pairs=lambda xs:'['+','.join('((,) '+integer(k)+' '+str(v)+')' for k,v in xs)+']'
+    pairs=lambda xs:'['+','.join('('+integer(k)+', '+str(v)+')' for k,v in xs)+']'
     numbers=lambda xs:'['+','.join(integer(x) for x in xs)+']'
     definitions=['a :: IntMap Int; a = M.fromList '+pairs(entries)+';', 'b :: IntMap Int; b = M.fromList '+pairs(other)+';', 'sa = S.fromList '+numbers(keys)+';', 'sb = S.fromList '+numbers(k for k,_ in other)+';']
     actions=[];expected=[];partitions=[]
@@ -80,7 +80,7 @@ def fixture(batch=None):
     actions.append('dumpMaybe (Rank.mapSelect 0 (Rank.indexMap lazyMap))');expected.append(str(minimum))
     actions.append('dumpMaybe (Rank.mapRank '+integer(minimum)+' 0 (Rank.indexMap lazyMap))');expected.append('0')
     view_checks=len(actions)-view_start
-    definitions+=['lazyMap :: IntMap Int; lazyMap = M.fromList [((,) '+integer(minimum)+' (panic "unselected-payload")),((,) '+integer(maximum)+' 17)];', 'leftMap = M.singleton '+integer(minimum)+' 5;', 'rightMap :: IntMap Int; rightMap = M.singleton '+integer(minimum)+' (panic "unselected-right");']
+    definitions+=['lazyMap :: IntMap Int; lazyMap = M.fromList [('+integer(minimum)+', panic "unselected-payload"),('+integer(maximum)+', 17)];', 'leftMap = M.singleton '+integer(minimum)+' 5;', 'rightMap :: IntMap Int; rightMap = M.singleton '+integer(minimum)+' (panic "unselected-right");']
     for expr,value in [('M.size lazyMap',2),('M.findWithDefault 0 '+integer(maximum)+' lazyMap',17),('M.findWithDefault 0 '+integer(minimum)+' (M.union leftMap rightMap)',5),('M.findWithDefault 0 '+integer(minimum)+' (M.intersection leftMap rightMap)',5),('M.size (M.difference leftMap rightMap)',0),('M.size (M.map (\\x -> panic "unselected-map") a)',len(a))]:actions.append('printInt ('+expr+')');expected.append(str(value))
     header='''-- mlf:syntax shared-haskell-v1
 {-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}
@@ -90,16 +90,16 @@ import Bootstrap.Types;
 import qualified Bootstrap.IntMap as M;
 import qualified Bootstrap.IntSet as S;
 import qualified Bootstrap.IntRank as Rank;
-runActions :: [] (IO ()) -> IO ();
-runActions xs = case xs of { [] -> ioReturn (); (:) x rest -> ioBind x (\\_ -> runActions rest) };
-printNumbers :: [] Int -> IO ();
-printNumbers xs = case xs of { [] -> ioReturn (); (:) x rest -> ioBind (printInt x) (\\_ -> printNumbers rest) };
-printPairs :: [] ((,) Int Int) -> IO ();
-printPairs xs = case xs of { [] -> ioReturn (); (:) ((,) k v) rest -> ioBind (printInt k) (\\_ -> ioBind (printInt v) (\\_ -> printPairs rest)) };
+runActions :: [IO ()] -> IO ();
+runActions xs = case xs of { [] -> ioReturn (); x : rest -> ioBind x (\\_ -> runActions rest) };
+printNumbers :: [Int] -> IO ();
+printNumbers xs = case xs of { [] -> ioReturn (); x : rest -> ioBind (printInt x) (\\_ -> printNumbers rest) };
+printPairs :: [(Int, Int)] -> IO ();
+printPairs xs = case xs of { [] -> ioReturn (); (k, v) : rest -> ioBind (printInt k) (\\_ -> ioBind (printInt v) (\\_ -> printPairs rest)) };
 dumpMap label tree = runActions [putStrLn label, printInt (M.size tree), printPairs (M.toList tree)];
 dumpSet label tree = runActions [putStrLn label, printInt (S.size tree), printNumbers (S.toList tree)];
 dumpMaybe value = case value of { Nothing -> putStrLn "none"; Just x -> printInt x };
-dumpPairMaybe value = case value of { Nothing -> putStrLn "none"; Just ((,) k v) -> runActions [printInt k, printInt v] };
+dumpPairMaybe value = case value of { Nothing -> putStrLn "none"; Just (k, v) -> runActions [printInt k, printInt v] };
 '''
     if tuple(row[0] for row in partitions)!=BATCH_NAMES:
         raise ValueError('native fixture partition inventory changed')

@@ -24,10 +24,10 @@ import qualified Bootstrap.X.Type as XT
 import qualified Bootstrap.X.Syntax as XS
 import qualified Package.Json as J
 
-list :: [] a -> [a]
+list :: [a] -> [a]
 list [] = []
-list ((:) x xs) = x:list xs
-mlist :: [a] -> [] a
+list (x : xs) = x:list xs
+mlist :: [a] -> [a]
 mlist = foldr (:) []
 text = H.unpack . J.text
 field key = J.get (H.literal key)
@@ -82,11 +82,11 @@ freeNames expression = case expression of
   T.SBoolLit _ -> Set.empty
   T.SStringLit _ -> Set.empty
   T.SPrimitive _ -> Set.empty
-  T.SWanted _ candidates -> Set.fromList [H.unpack n | (,) _ n <- list candidates]
+  T.SWanted _ candidates -> Set.fromList [H.unpack n | (_, n) <- list candidates]
   T.SChecked _ a -> freeNames a
   T.SEquations equations -> Set.unions
     [(freeNames body Set.\\ Set.unions (map bound (list ps))) `Set.union`
-       Set.unions (map references (list ps)) | (,) ps body <- list equations]
+       Set.unions (map references (list ps)) | (ps, body) <- list equations]
   T.SDo _ _ -> freeNames (Desugar.desugarDo expression)
   T.SSharedBind pattern action continuation binding failure -> Set.unions
     [freeNames action, freeNames continuation Set.\\ bound pattern,
@@ -94,19 +94,19 @@ freeNames expression = case expression of
   T.SInfixChain headExpr items -> Set.unions
     (freeNames headExpr :
       [Set.union (if isCon then Set.empty else referenceFreeNames op) (freeNames rhs)
-      | (,) (T.SInfixItem op isCon _) rhs <- list items])
+      | (T.SInfixItem op isCon _, rhs) <- list items])
   T.SLeftSection lhs (T.SInfixItem op isCon _) ->
     Set.union (freeNames lhs) (if isCon then Set.empty else referenceFreeNames op)
   T.SRightSection (T.SInfixItem op isCon _) rhs ->
     Set.union (if isCon then Set.empty else referenceFreeNames op) (freeNames rhs)
   T.SUnaryNeg inner -> freeNames inner
-  T.SRecordConstruct _ fields -> Set.unions [freeNames val | (,) _ val <- list fields]
-  T.SRecordUpdate base fields -> Set.unions (freeNames base : [freeNames val | (,) _ val <- list fields])
+  T.SRecordConstruct _ fields -> Set.unions [freeNames val | (_, val) <- list fields]
+  T.SRecordUpdate base fields -> Set.unions (freeNames base : [freeNames val | (_, val) <- list fields])
   T.SGuard cond thn els -> Set.unions [freeNames cond, freeNames thn, freeNames els]
   T.SGuardFail -> Set.empty
   T.SFixityScope _ body -> freeNames body
-  T.SLetRec ds b -> Set.unions (freeNames b:[freeNames a | (,,) _ _ a <- list ds])
-    Set.\\ Set.fromList [H.unpack n | (,,) n _ _ <- list ds]
+  T.SLetRec ds b -> Set.unions (freeNames b:[freeNames a | (_, _, a) <- list ds])
+    Set.\\ Set.fromList [H.unpack n | (n, _, _) <- list ds]
   T.SCase a bs -> Set.union (freeNames a) (Set.unions
     [(freeNames b Set.\\ bound p) `Set.union` references p | T.SAlternative p b <- list bs])
   where
@@ -126,8 +126,8 @@ freeNames expression = case expression of
     bound (T.SAsPattern n p) = Set.insert (H.unpack n) (bound p)
     bound (T.SLazyPattern p) = bound p
     bound (T.SInfixPatternChain headPat items) =
-      Set.unions (bound headPat : [bound p | (,) _ p <- list items])
-    bound (T.SRecordPattern _ fields) = Set.unions [bound p | (,) _ p <- list fields]
+      Set.unions (bound headPat : [bound p | (_, p) <- list items])
+    bound (T.SRecordPattern _ fields) = Set.unions [bound p | (_, p) <- list fields]
     references (T.SLocalConstructorPattern _ _) = error "Figure12 signature oracle received SLocalConstructorPattern"
     references (T.SLocalVariablePattern _) = error "Figure12 signature oracle received SLocalVariablePattern"
     references (T.SLocalAsPattern _ _) = error "Figure12 signature oracle received SLocalAsPattern"
@@ -140,8 +140,8 @@ freeNames expression = case expression of
     references (T.SAsPattern _ p) = references p
     references (T.SLazyPattern p) = references p
     references (T.SInfixPatternChain headPat items) =
-      Set.unions (references headPat : [references p | (,) _ p <- list items])
-    references (T.SRecordPattern _ fields) = Set.unions [references p | (,) _ p <- list fields]
+      Set.unions (references headPat : [references p | (_, p) <- list items])
+    references (T.SRecordPattern _ fields) = Set.unions [references p | (_, p) <- list fields]
     references _ = Set.empty
 
 -- The direct visitor is independent of the maintained guest visitor. These
@@ -175,7 +175,7 @@ oracleControls =
     , positive "builtin-pattern" (match (legacy "$MLF.Primitive.==" "$MLF.Primitive.fromString"))
         ["body", "scrutinee"]
     , positive "legacy-evidence" (T.SWanted (t "wanted")
-        [(,) T.GivenEvidence (t "local"), (,) T.InstanceEvidence (t "instance")]) ["instance", "local"]
+        [(T.GivenEvidence, t "local"), (T.InstanceEvidence, t "instance")]) ["instance", "local"]
     , reject "resolved-global" (T.SLam (t "hint") T.Nothing (T.SGlobal slot (t "hint")))
         "Figure12 signature oracle received a resolved global"
     , reject "declaration-scope" (T.SDeclScope [slot] (variable "free"))
@@ -184,13 +184,13 @@ oracleControls =
         "Figure12 signature oracle received a given scope"
     , reject "wanted-scope" (T.SWantedScope (t "wanted") (T.CandidateEnvironment (T.ModuleScope (V.fromInt 5)) []))
         "Figure12 signature oracle received resolved evidence"
-    , reject "wanted-refs" (T.SWantedRefs (t "wanted") [(,) T.GivenEvidence (T.LexicalRef (t "local")),
-        (,) T.InstanceEvidence (T.DeclRef slot (t "hint"))])
+    , reject "wanted-refs" (T.SWantedRefs (t "wanted") [(T.GivenEvidence, T.LexicalRef (t "local")),
+        (T.InstanceEvidence, T.DeclRef slot (t "hint"))])
         "Figure12 signature oracle received resolved evidence"
     , rejectPattern "indexed-pattern" (match indexed)
     , rejectPattern "nested-indexed-pattern" (match (T.SNestedPattern (t "Wrap")
         [T.SAsPattern (t "whole") (T.SLazyPattern indexed)]))
-    , rejectPattern "indexed-equation" (T.SEquations [(,) [indexed] (variable "body")])
+    , rejectPattern "indexed-equation" (T.SEquations [([indexed], variable "body")])
     , rejectPattern "indexed-shared-bind" (T.SSharedBind indexed (variable "action")
         (variable "continuation") (variable "binding") (variable "failure"))
     ]
@@ -236,7 +236,7 @@ xtype j = case list (J.values j) of
 jsonString = J.String . H.literal
 jsonArray = J.Array . mlist
 jsonPair (a,b) = jsonArray [jsonString a,jsonString b]
-object xs = J.Object (mlist [(,) (H.literal k) v | (k,v) <- xs])
+object xs = J.Object (mlist [(H.literal k, v) | (k,v) <- xs])
 main = do
   IO.hSetBuffering IO.stdout IO.LineBuffering
   args <- Env.getArgs

@@ -19,10 +19,10 @@ compileTarget requireIO path = do
       Left message -> fatal message
       Right chunks -> printChunks chunks
 
-printChunks :: [] String -> IO ()
+printChunks :: [String] -> IO ()
 printChunks chunks = case chunks of
   [] -> ioReturn ()
-  (:) chunk rest -> do
+  chunk : rest -> do
     putStr chunk
     printChunks rest
 

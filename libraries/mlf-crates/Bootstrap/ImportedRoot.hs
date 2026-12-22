@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.ImportedRoot
   ( Compilation,
@@ -296,7 +297,7 @@ buildImported admitted datatypes ids definitions inner = do
           C.compareRefSlot
           ( mapMaybe
               ( \(i, row) ->
-                  mapOptional ((,) i) (project row)
+                  mapOptional (i,) (project row)
               )
               (zip slots imports)
           )

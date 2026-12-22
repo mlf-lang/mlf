@@ -9,30 +9,30 @@ module ConcatReference (concatStrings) where {
   -- Join adjacent pieces in rounds. Native strings are contiguous UTF-8, so
   -- a right fold copies every suffix again; balanced joins copy O(log n) times.
   -- Force pieces in source order, retaining the old failure/strictness order.
-  concatStrings :: [] String -> String;
+  concatStrings :: [String] -> String;
   concatStrings xs =
     case xs of {
       [] -> "";
-      (:) first rest ->
+      first : rest ->
         seq first
           (case rest of {
              [] -> first;
-             (:) second tail -> concatStrings (concatStringPairs xs)
+             second : tail -> concatStrings (concatStringPairs xs)
            })
     };
-  concatStringPairs :: [] String -> [] String;
+  concatStringPairs :: [String] -> [String];
   concatStringPairs xs =
     case xs of {
       [] -> [];
-      (:) first rest ->
+      first : rest ->
         seq first
           (case rest of {
-             [] -> (:) first [];
-             (:) second tail ->
+             [] -> [first];
+             second : tail ->
                let {
                  joined = concatString first second
                } in
-               seq joined ((:) joined (concatStringPairs tail))
+               seq joined (joined : concatStringPairs tail)
            })
     };
 }

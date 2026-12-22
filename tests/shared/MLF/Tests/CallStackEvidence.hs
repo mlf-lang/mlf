@@ -39,7 +39,7 @@ module MLF.Tests.CallStackEvidence where {
   contains needle haystack = containsFrom needle haystack 0;
   failCheck :: forall a. String -> IO a;
   failCheck detail = ioError (userError (textToChars ("shared frontend failure: " ++ detail)));
-  checkStack :: String -> String -> [] String -> [] String -> IO ();
+  checkStack :: String -> String -> [String] -> [String] -> IO ();
   checkStack label body present absent = do {
     result <- evaluated body;
     case result of {
@@ -71,7 +71,7 @@ module MLF.Tests.CallStackEvidence where {
     if result then putStrLn ("PASS " ++ label)
     else failCheck (label ++ ": failed");
   qualifier :: SType -> SType;
-  qualifier body = SQualified ((:) (SPredicate "MLFHasCallStack" []) []) body;
+  qualifier body = SQualified [SPredicate "MLFHasCallStack" []] body;
   structuralChecks :: IO ();
   structuralChecks = do {
     checkStructural "method field keeps evidence"
@@ -95,7 +95,7 @@ module MLF.Tests.CallStackEvidence where {
         (SArrow (qualifier (SCon "Int" [])) (SCon "Int" []))));
     checkStructural "method field rejects ordinary class qualification"
       (isLeft (Classes.field
-        (SQualified ((:) (SPredicate "Eq" ((:) (STVar "a") [])) [])
+        (SQualified [SPredicate "Eq" [STVar "a"]]
           (SArrow (STVar "a") (STVar "a")))));
     checkStructural "method field rejects qualified forall bounds"
       (isLeft (Classes.field
@@ -103,11 +103,10 @@ module MLF.Tests.CallStackEvidence where {
     checkStructural "managed evidence is never generalized"
       (case Fresh.runFresh []
               (Classes.applyEvidence
-                (Just ((,) "leaf" (SourceSpan "main" "Example" "Example.hs" 4 5 4 9)))
+                (Just ("leaf", SourceSpan "main" "Example" "Example.hs" 4 5 4 9))
                 "leaf" Map.empty (SVar "selector")
-                ((:) "MonadFail" ((:) "MLFHasCallStack" []))) of {
-         Right ((,) (SApp (SApp (SVar _) (SVar _)) (SApp (SConstructor wrapper) _))
-                     ((:) ((,) _ wanted) [])) ->
+                ["MonadFail", "MLFHasCallStack"]) of {
+         Right (SApp (SApp (SVar _) (SVar _)) (SApp (SConstructor wrapper) _), [(_, wanted)]) ->
            eqString wrapper "MLFStackEvidence" && eqString wanted "MonadFail";
          _ -> False
        });
@@ -117,7 +116,7 @@ module MLF.Tests.CallStackEvidence where {
                 (SVar "$MLF.Stack.callStack") (qualifier (SCon "MLFCallStack" []))
                 (SArrow Classes.callStackEvidenceType (SCon "MLFCallStack" []))) of {
          Right (SChecked _ (SLam given _ (SCase (SVar used)
-                   ((:) (SAlternative (SConstructorPattern wrapper _) (SVar _)) [])))) ->
+                   [SAlternative (SConstructorPattern wrapper _) (SVar _)]))) ->
            eqString given used && eqString wrapper "MLFStackEvidence";
          _ -> False
        });
@@ -130,9 +129,9 @@ module MLF.Tests.CallStackEvidence where {
        });
     checkStructural "ordinary local accessor spelling is not intrinsic"
       (case Fresh.runFresh [] (Classes.lowerExpr (Dependency.NamedScopes Map.empty) Data.emptyDataEnv Map.empty
-              (Map.insert compareString "mlfCallStack" ((,) "mlfCallStack" []) Map.empty)
+              (Map.insert compareString "mlfCallStack" ("mlfCallStack", []) Map.empty)
               [] (SVar "mlfCallStack")) of {
-         Right ((,) (SVar name) []) -> eqString name "mlfCallStack";
+         Right (SVar name, []) -> eqString name "mlfCallStack";
          _ -> False
        });
     checkStructural "ordinary code keeps class-free path"
@@ -141,21 +140,21 @@ module MLF.Tests.CallStackEvidence where {
   };
   managedTargetCompilation =
     let {
-      capture = DataDecl "Capture" ((:) "b" [])
-        ((:) (ConstructorDecl "Capture" ((:) (Applied "MLFCallStack" []) [])) []);
-      declaration = SClassDecl "Observe" ((:) ((,) "a" Star) []) []
-        ((:) ((,) "observe" (SForall Flexible "b" SBottom
-          (qualifier (SArrow (STVar "a") (SCon "Capture" ((:) (STVar "b") [])))))) []);
-      inst = SInstanceDecl [] [] "Observe" ((:) (SCon "Int" []) [])
-        ((:) ((,) "observe" (SLam "x" Nothing (SApp (SConstructor "Capture") (SVar "$MLF.Stack.callStack")))) []);
+      capture = DataDecl "Capture" ["b"]
+        [ConstructorDecl "Capture" [Applied "MLFCallStack" []]];
+      declaration = SClassDecl "Observe" [("a", Star)] []
+        [("observe", SForall Flexible "b" SBottom
+          (qualifier (SArrow (STVar "a") (SCon "Capture" [STVar "b"]))))];
+      inst = SInstanceDecl [] [] "Observe" [SCon "Int" []]
+        [("observe", SLam "x" Nothing (SApp (SConstructor "Capture") (SVar "$MLF.Stack.callStack")))];
       application = SApp
         (SCallSite "observe" (SourceSpan "main" "Example" "Example.hs" 1 1 1 8) (SVar "observe"))
         (SIntLit 42);
       body = SCase
-        (SAnn application (SAnnotation [] (SCon "Capture" ((:) (SCon "Bool" []) []))))
-        ((:) (SAlternative (SConstructorPattern "Capture" ((:) (Just "stack") [])) (SVar "stack")) [])
+        (SAnn application (SAnnotation [] (SCon "Capture" [SCon "Bool" []])))
+        [SAlternative (SConstructorPattern "Capture" [Just "stack"]) (SVar "stack")]
     } in Compiler.compileProgramWithPrelude NoImplicitPrelude
-                (SClassProgram ((:) capture []) ((:) declaration []) ((:) inst []) body);
+                (SClassProgram [capture] [declaration] [inst] body);
   managedTargetCheck :: Compiler.Compilation -> Bool;
   managedTargetCheck compiled =
     isRight (Check.checkClosed (Compiler.compiledTerm compiled)) &&
@@ -179,8 +178,8 @@ module MLF.Tests.CallStackEvidence where {
     } in do {
       before <- Compiler.compileExprWithPrelude NoImplicitPrelude plain;
       after <- Compiler.compileExprWithPrelude NoImplicitPrelude located;
-      ioReturn (case (,) before after of {
-        (,) (Right first) (Right second) ->
+      ioReturn (case (before, after) of {
+        (Right first, Right second) ->
           TargetType.alphaEq (Compiler.inferredType first) (Compiler.inferredType second);
         _ -> False
       })
@@ -192,33 +191,33 @@ module MLF.Tests.CallStackEvidence where {
     checkManagedTarget;
     checkStack "local accessor spelling is not captured"
       "main = let { mlfCallStack = 42 } in showInt mlfCallStack\n"
-      ((:) "42" []) ((:) "CallStack" []);
+      ["42"] ["CallStack"];
     checkStack "unsigned does not infer stack" (leaf ++ "unsigned x = leaf x\nmain = textFromChars (prettyCallStack (unsigned 0))\n")
-      ((:) "leaf," ((:) "CallStackCase.hs:7:14" [])) ((:) "unsigned," ((:) "callStack," []));
+      ["leaf,", "CallStackCase.hs:7:14"] ["unsigned,", "callStack,"];
     checkStack "explicit no-stack boundary" (leaf ++ "signed :: Int -> CallStack\nsigned x = leaf x\nmain = textFromChars (prettyCallStack (signed 0))\n")
-      ((:) "leaf," []) ((:) "signed," []);
+      ["leaf,"] ["signed,"];
     checkStack "explicit no-stack boundary preserves own frame for unsigned caller"
       (leaf ++ "signed :: Int -> CallStack\nsigned x = leaf x\ncaller x = signed x\nmain = textFromChars (prettyCallStack (caller 0))\n")
-      ((:) "leaf," ((:) "CallStackCase.hs:8:12" [])) ((:) "signed," ((:) "caller," []));
+      ["leaf,", "CallStackCase.hs:8:12"] ["signed,", "caller,"];
     checkStack "explicit qualified forwarding" (leaf ++ "forward :: HasCallStack => Int -> CallStack\nforward x = leaf x\nmain = textFromChars (prettyCallStack (forward 0))\n")
-      ((:) "leaf," ((:) "forward," [])) ((:) "callStack," []);
+      ["leaf,", "forward,"] ["callStack,"];
     ioReturn ()
   };
   customSourceChecks :: IO ();
   customSourceChecks = do {
     checkStack "custom fail sees method given" (probe ++ "custom :: HasCallStack => Probe Int\ncustom = fail \"failed\"\nmain = result custom\n")
-      ((:) "fail," ((:) "custom," [])) ((:) "callStack," []);
+      ["fail,", "custom,"] ["callStack,"];
     checkStack "patterned do carries its own origin" (probe ++ "data Optional a = Missing | Present a\npatterned :: HasCallStack => Probe Int\npatterned = do { Present x <- pure Missing; pure x }\nmain = result patterned\n")
-      ((:) "a do statement," ((:) "patterned," [])) ((:) "fail," []);
+      ["a do statement,", "patterned,"] ["fail,"];
     checkStack "qualified reference uses occurrence name"
       ("import qualified MLF.Primitive as P\n" ++ (probe ++ "main = result (P.fail \"failed\" :: Probe Int)\n"))
-      ((:) "fail," []) ((:) "P.fail," []);
+      ["fail,"] ["P.fail,"];
     checkStack "qualified expression annotation has its own frame"
       (probe ++ "main = result ((fail :: HasCallStack => [Char] -> Probe Int) \"failed\")\n")
-      ((:) "fail," ((:) "an expression type signature," [])) ((:) "<generated>" []);
+      ["fail,", "an expression type signature,"] ["<generated>"];
     checkStack "annotated expression does not propagate through unsigned binding"
       (probe ++ "main = let { unsigned = (fail :: HasCallStack => [Char] -> Probe Int) } in result (unsigned \"failed\")\n")
-      ((:) "fail," ((:) "an expression type signature," [])) ((:) "unsigned," []);
+      ["fail,", "an expression type signature,"] ["unsigned,"];
     ioReturn ()
   };
   negativeSourceChecks :: IO ();

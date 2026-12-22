@@ -55,7 +55,7 @@ sourceConstraints file source = do
        case normalized of
         Nothing ->
          lowerDirectConstraints Set.empty M.empty parsed
-        Just ((,,) importedClasses program display) ->
+        Just (importedClasses, program, display) ->
          if Set.null importedClasses && S.not (hasBuiltinBinding display (programBody program)) then
            lowerDirectConstraints importedClasses display program
           else
@@ -63,18 +63,18 @@ sourceConstraints file source = do
 
 programBody :: SProgram -> SExpr
 programBody program = case Prelude.programParts program of
- (,,,) _ _ _ body -> body
+ (_, _, _, body) -> body
 
 hasBuiltinBinding :: Map String String -> SExpr -> Bool
 hasBuiltinBinding display expr = case expr of
  SLet name _ _ -> M.member compareString name display
- SLetRec defs _ -> S.any (\((,,) name _ _) -> M.member compareString name display) defs
+ SLetRec defs _ -> S.any (\(name, _, _) -> M.member compareString name display) defs
  _ -> False
 
 lowerDirectConstraints :: Set String -> Map String String -> SProgram -> Either String Constraints
 lowerDirectConstraints imports display program = do
  canonical <- S.mapLeft (Modules.displayNames display) (Classes.canonicalSourceProgram imports program)
- (,) lowered _ <- S.mapLeft (Modules.displayNames display) (Classes.lowerClassesWithImports imports canonical)
+ (lowered, _) <- S.mapLeft (Modules.displayNames display) (Classes.lowerClassesWithImports imports canonical)
  Constraint.generateProgram lowered
 
 preparedBuiltin :: Either String Context.RawPrelude
@@ -85,10 +85,10 @@ collidesProtected protected program = S.any (\name ->
  Set.member compareString name protected &&
   S.not (Data.sourceBuiltinType name || Data.sourceBuiltinConstructor name)) (Standalone.programNames program)
 
-ownSupportNames :: Standalone.RewrittenRoot -> [] String
+ownSupportNames :: Standalone.RewrittenRoot -> [String]
 ownSupportNames root = case Prelude.programParts (Standalone.rewrittenProgram root) of
- (,,,) _ classes _ _ -> S.concatMap (\klass -> S.append
-  ((:) ("Dict_" ++ Modules.className klass) ((:) ("Make_" ++ Modules.className klass) []))
+ (_, classes, _, _) -> S.concatMap (\klass -> S.append
+  ["Dict_" ++ Modules.className klass, "Make_" ++ Modules.className klass]
   (S.append (S.map (\method -> "select_" ++ S.fst method) (Modules.classMethods klass))
    (S.map (\i -> "super_" ++ Modules.className klass ++ "_" ++ showInt i)
     (S.range 0 (S.length (Modules.superclasses klass) - 1))))) classes
@@ -103,10 +103,10 @@ ownSupportCollision protected root =
   in S.length support /= S.length (S.nubBy eqString support) ||
    S.any (\name -> Set.member compareString name used) support
 
-userInstanceNames :: Set String -> [] SInstanceDecl -> [] String
-userInstanceNames used instances = S.fst (S.foldl (\((,) names index) _ ->
+userInstanceNames :: Set String -> [SInstanceDecl] -> [String]
+userInstanceNames used instances = S.fst (S.foldl (\(names, index) _ ->
  case Modules.chooseName used "installedUserInstance" index of
-  (,) name next -> (,) (S.snoc names name) next) ((,) [] 0) instances)
+  (name, next) -> (S.snoc names name, next)) ([], 0) instances)
 
 lowerPreparedConstraints :: SourceSyntax -> SProgram -> Set String -> Map String String -> SProgram -> Either String Constraints
 lowerPreparedConstraints syntax parsed fallbackImports fallbackDisplay fallbackProgram = do
@@ -125,10 +125,10 @@ lowerPreparedConstraints syntax parsed fallbackImports fallbackDisplay fallbackP
       else do
        let display = Standalone.rewrittenDisplay root
        let parts = Prelude.programParts (Standalone.rewrittenProgram root)
-       let ds = case parts of { (,,,) value _ _ _ -> value }
-       let cs = case parts of { (,,,) _ value _ _ -> value }
-       let instances = case parts of { (,,,) _ _ value _ -> value }
-       let body = case parts of { (,,,) _ _ _ value -> value }
+       let ds = case parts of { (value, _, _, _) -> value }
+       let cs = case parts of { (_, value, _, _) -> value }
+       let instances = case parts of { (_, _, value, _) -> value }
+       let body = case parts of { (_, _, _, value) -> value }
        let builtinData = Artifact.crateData iface
        let builtinClasses = Artifact.crateClasses iface
        let builtinInstances = Artifact.crateInstances iface
@@ -136,7 +136,7 @@ lowerPreparedConstraints syntax parsed fallbackImports fallbackDisplay fallbackP
        let used = Set.union compareString protected (Set.fromList compareString (Standalone.programNames parsed))
        let instanceNames = S.append (S.map S.fst builtinInstances) (userInstanceNames used instances)
        let signatures = M.fromList compareString (Artifact.crateBindings iface)
-       (,) ownData ownClasses <- S.mapLeft (Modules.displayNames display)
+       (ownData, ownClasses) <- S.mapLeft (Modules.displayNames display)
         (Classes.canonicalSourceHeaders Set.empty builtinData builtinClasses ds cs)
        simplifiedInstances <- S.mapLeft (Modules.displayNames display)
         (Standalone.simplifyPreparedInstances (S.append builtinClasses ownClasses)
@@ -145,58 +145,55 @@ lowerPreparedConstraints syntax parsed fallbackImports fallbackDisplay fallbackP
         (Classes.lowerSeparateClasses externals instanceNames
          (SClassProgram (S.append builtinData ownData) (S.append builtinClasses ownClasses)
           (S.append (S.map S.snd builtinInstances) simplifiedInstances) body))
-       (,) ((,) selectedProgram _) selected <- Parameters.selectNamed (Parameters.namedImports signatures) lowered
+       ((selectedProgram, _), selected) <- Parameters.selectNamed (Parameters.namedImports signatures) lowered
        generateImportedConstraints (Parameters.namedEntries selected) selectedProgram
 
-importParameter :: (,,) String RecursiveMode SExpr -> Either String ((,,) String RecursiveMode Core)
-importParameter ((,,) name mode rhs) = case (,) mode rhs of
- (,) (CheckRecursive (SAnnotation [] annotation))
-  (SChecked checked (SApp (SPrimitive PPanic) (SStringLit message))) -> do
+importParameter :: (String, RecursiveMode, SExpr) -> Either String (String, RecursiveMode, Core)
+importParameter (name, mode, rhs) = case (mode, rhs) of
+ (CheckRecursive (SAnnotation [] annotation), SChecked checked (SApp (SPrimitive PPanic) (SStringLit message))) -> do
    S.ensure (Constraint.sameType annotation checked && eqString message "unlinked module parameter")
     "direct import parameter is not an authenticated placeholder"
-   Right ((,,) name mode (Constraint.desugar rhs))
+   Right (name, mode, Constraint.desugar rhs)
  _ -> Left "direct import parameter is not an authenticated placeholder"
 
-evidenceTemplate :: DataEnv -> Int -> XType -> Maybe ((,) XType Int)
+evidenceTemplate :: DataEnv -> Int -> XType -> Maybe (XType, Int)
 evidenceTemplate datatypes first scheme =
  let
   nominalRoot body = case body of { XCon _ _ -> True; XArrow _ _ -> True; _ -> False }
   canonicalOrder expected seen occurrences = case occurrences of
    [] -> S.null expected
-   (:) v rest ->
+   v : rest ->
     if IS.member v seen then
       canonicalOrder expected seen rest
      else case expected of
       [] -> False
-      (:) next remaining -> v == next && canonicalOrder remaining (IS.insert v seen) rest
+      next : remaining -> v == next && canonicalOrder remaining (IS.insert v seen) rest
   kindOf name = case datatypes of { DataEnv _ _ kinds -> M.lookup compareString name kinds }
   visit names body = case body of
    XVar v -> do
     w <- IM.lookup (T.tyVarId v) names
-    Just ((,,) (XVar w) 0 ((:) (T.tyVarId v) []))
+    Just (XVar w, 0, [T.tyVarId v])
    XArrow a b -> do
-    (,,) left n u <- visit names a
-    (,,) right m v <- visit names b
-    Just ((,,) (XArrow left right) (1 + n + m) (S.append u v))
+    (left, n, u) <- visit names a
+    (right, m, v) <- visit names b
+    Just (XArrow left right, 1 + n + m, S.append u v)
    XApply f a -> do
-    (,,) x n u <- visit names f
-    (,,) y m v <- visit names a
+    (x, n, u) <- visit names f
+    (y, m, v) <- visit names a
     case x of
      XCon _ _ -> Nothing
-     _ -> Just ((,,) (XApply x y) (1 + n + m) (S.append u v))
+     _ -> Just (XApply x y, 1 + n + m, S.append u v)
    XCon key xs -> do
     _ <- kindOf key
     rows <- S.mapM (visit names) xs
-    Just ((,,) (XCon key (S.map (\((,,) x _ _) -> x) rows))
-     (1 + S.length xs + S.sum (S.map (\((,,) _ n _) -> n) rows))
-     (S.concatMap (\((,,) _ _ vs) -> vs) rows))
+    Just (XCon key (S.map (\(x, _, _) -> x) rows), 1 + S.length xs + S.sum (S.map (\(_, n, _) -> n) rows), S.concatMap (\(_, _, vs) -> vs) rows)
    _ -> Nothing
   prefix ordinal names order bound t = case t of
    XForall v b body ->
     let
      ident = T.tyVarId v
      w = XTyVar (S.advanceIdentity first ordinal)
-     next = prefix (ordinal + 1) (IM.insert ident w names) ((:) ident order) ((:) ((,) w b) bound) body
+     next = prefix (ordinal + 1) (IM.insert ident w names) (ident : order) ((w, b) : bound) body
      in if IM.member ident names then
        Nothing
       else case b of
@@ -207,30 +204,30 @@ evidenceTemplate datatypes first scheme =
     if S.not (nominalRoot t) then
       Nothing
      else do
-      (,,) body n seen <- visit names t
+      (body, n, seen) <- visit names t
       if S.not (canonicalOrder (S.reverse order) IS.empty seen) then
         Nothing
        else
-        Just ((,) (S.foldl (\ty ((,) v b) -> XForall v b ty) body bound) (ordinal + n))
+        Just (S.foldl (\ty (v, b) -> XForall v b ty) body bound, ordinal + n)
   in prefix 0 IM.empty [] [] scheme
 
-evidenceOnlyImports :: [] ((,) String XType) -> SExpr -> Map String XType
+evidenceOnlyImports :: [(String, XType)] -> SExpr -> Map String XType
 evidenceOnlyImports signatures inner =
  let
   valueNames = Set.fromList compareString (S.mapMaybe (\ref -> case ref of
    LexicalRef name -> Just name
    _ -> Nothing) (Dependency.valueOccurrences False False inner))
-  in M.fromList compareString (S.filter (\((,) key _) -> S.not (Set.member compareString key valueNames)) signatures)
+  in M.fromList compareString (S.filter (\(key, _) -> S.not (Set.member compareString key valueNames)) signatures)
 
-declareCompactImport :: Map String XType -> DataEnv -> Int -> (,,) String RecursiveMode Core -> Constraint.Generate ((,) String Binding)
+declareCompactImport :: Map String XType -> DataEnv -> Int -> (String, RecursiveMode, Core) -> Constraint.Generate (String, Binding)
 declareCompactImport admitted datatypes gen d = case d of
- (,,) key mode _ ->
+ (key, mode, _) ->
   let
    ordinary = do
-    (,,,) n binder source _ <- Constraint.declareRecursive datatypes gen d
-    return ((,) n (Poly binder source))
-   in case (,) (M.lookup compareString key admitted) mode of
-    (,) (Just checked) (CheckRecursive (SAnnotation [] written)) ->
+    (n, binder, source, _) <- Constraint.declareRecursive datatypes gen d
+    return (n, Poly binder source)
+   in case (M.lookup compareString key admitted, mode) of
+    (Just checked, CheckRecursive (SAnnotation [] written)) ->
      if S.not (Constraint.sameType written (Separate.sourceSchemeIn M.empty False checked)) then
        ordinary
       else do
@@ -238,13 +235,13 @@ declareCompactImport admitted datatypes gen d = case d of
        let first = S.advanceIdentity (Graph.nextId graph) 2
        case evidenceTemplate datatypes first checked of
         Nothing -> ordinary
-        Just ((,) rebuilt width) -> do
+        Just (rebuilt, width) -> do
          name <- Constraint.freshName key
          Constraint.setGraph (Graph.mkGraph (Graph.nodes graph) (Graph.links graph) (S.advanceIdentity first width))
-         return ((,) key (DeclaredPoly name (0 - 1) rebuilt))
+         return (key, DeclaredPoly name (0 - 1) rebuilt)
     _ -> ordinary
 
-generateImportedConstraints :: [] ((,) String XType) -> SProgram -> Either String Constraints
+generateImportedConstraints :: [(String, XType)] -> SProgram -> Either String Constraints
 generateImportedConstraints signatures program = case program of
  SClassProgram _ _ _ _ -> Left "class declarations must be translated before constraint generation"
  SProgram declarations expression -> do
@@ -252,20 +249,20 @@ generateImportedConstraints signatures program = case program of
   lowered <- Surface.lowerExpression expression
   Constraint.validateAnnotations datatypes lowered
   if S.null signatures then do
-    (,) typed (Constraint.Generation graph equalities steps) <-
+    (typed, Constraint.Generation graph equalities steps) <-
      Constraint.startGeneration Constraint.SeparateEnvironments
       (Constraint.build datatypes M.empty Nothing M.empty (Constraint.desugar lowered))
     Graph.validateGraph graph
     Right (Constraints graph typed (S.reverse equalities) (S.reverse steps))
    else case Parameters.prefix lowered of
-    Just ((,,) _ parameters inner) -> do
-     S.ensure (S.eqList eqString (S.map (\((,,) name _ _) -> name) parameters) (S.map S.fst signatures))
+    Just (_, parameters, inner) -> do
+     S.ensure (S.eqList eqString (S.map (\(name, _, _) -> name) parameters) (S.map S.fst signatures))
       "direct import parameter inventory mismatch"
-     _ <- S.traverseEither (\((,) _ ty) -> S.ensure (Set.null (T.freeVars ty))
+     _ <- S.traverseEither (\(_, ty) -> S.ensure (Set.null (T.freeVars ty))
       "direct import contract is not closed") signatures
      definitions <- S.traverseEither importParameter parameters
      let admitted = evidenceOnlyImports signatures inner
-     (,) typed (Constraint.Generation graph equalities steps) <-
+     (typed, Constraint.Generation graph equalities steps) <-
       Constraint.startGeneration Constraint.SeparateEnvironments (do
        gen <- Constraint.newNode (GGen (0 - 1)) Nothing Flexible
        root <- Constraint.newNode GBot (Just gen) Flexible
@@ -312,14 +309,14 @@ assertSameType actual expected = (A.assert (T.alphaEq actual expected) (H.append
 assertCompiled :: String -> A.Test Compilation
 assertCompiled source = do { result <- (A.andThen (A.liftIO (compile "<test>" source)) (A.right H.show)); do { parsed <- (A.right H.show (XP.parseTerm "<generated xMLF>" (prettyTerm (compiledTerm result)))); do { (A.assert (H.eq (X.erase parsed) (X.erase (compiledTerm result))) "printed output changed erasure"); do { ty <- (A.right H.show (C.checkClosed parsed)); do { (assertSameType ty (inferredType result)); (return result) } } } } }
 
-hasType :: String -> String -> XType -> (,) String (A.Test ())
-hasType label source ty = ((,) label (bind (assertCompiled source) (\r -> (assertSameType (inferredType r) ty))))
+hasType :: String -> String -> XType -> (String, A.Test ())
+hasType label source ty = (label, bind (assertCompiled source) (\r -> (assertSameType (inferredType r) ty)))
 
-accepts :: String -> String -> (,) String (A.Test ())
-accepts label source = ((,) label (bind (assertCompiled source) (\ignored -> (return ()))))
+accepts :: String -> String -> (String, A.Test ())
+accepts label source = (label, bind (assertCompiled source) (\ignored -> (return ())))
 
-rejects :: String -> String -> (,) String (A.Test ())
-rejects label source = ((,) label (do { compilationResult <- A.liftIO (compile "<test>" source); case compilationResult of { (Left (CompileError Inference _)) -> (return ()); (Left err) -> (A.fail (H.append "error at the wrong phase: " (H.show err))); (Right r) -> (A.fail (H.append "unexpected type: " (prettyType (inferredType r)))) } }))
+rejects :: String -> String -> (String, A.Test ())
+rejects label source = (label, (do { compilationResult <- A.liftIO (compile "<test>" source); case compilationResult of { (Left (CompileError Inference _)) -> (return ()); (Left err) -> (A.fail (H.append "error at the wrong phase: " (H.show err))); (Right r) -> (A.fail (H.append "unexpected type: " (prettyType (inferredType r)))) } }))
 
 requireRejection :: forall e a. Either e a -> A.Test ()
 requireRejection value = case value of
@@ -327,4 +324,4 @@ requireRejection value = case value of
  Right _ -> A.fail "unexpected success"
 
 stripComputations :: XTerm -> XTerm
-stripComputations t = (case t of { (XTypeApp a _) -> (stripComputations a); (XAbs n ty b) -> (XAbs n ty (stripComputations b)); (XApp a b) -> (XApp (stripComputations a) (stripComputations b)); (XTypeAbs a ty b) -> (XTypeAbs a ty (stripComputations b)); (XLet n a b) -> (XLet n (stripComputations a) (stripComputations b)); (XLetRec ds b) -> (XLetRec (S.concatMap (\((,,) n ty a) -> ((:) ((,,) n ty (stripComputations a)) [])) ds) (stripComputations b)); (XWithData ds b) -> (XWithData ds (stripComputations b)); (XCase a ty bs) -> (XCase (stripComputations a) ty (S.concatMap (\comprehension2 -> case comprehension2 of { (XAlternative p b) -> ((:) (XAlternative p (stripComputations b)) []); _ -> [] }) bs)); _ -> t })
+stripComputations t = (case t of { (XTypeApp a _) -> (stripComputations a); (XAbs n ty b) -> (XAbs n ty (stripComputations b)); (XApp a b) -> (XApp (stripComputations a) (stripComputations b)); (XTypeAbs a ty b) -> (XTypeAbs a ty (stripComputations b)); (XLet n a b) -> (XLet n (stripComputations a) (stripComputations b)); (XLetRec ds b) -> (XLetRec (S.concatMap (\(n, ty, a) -> [(n, ty, stripComputations a)]) ds) (stripComputations b)); (XWithData ds b) -> (XWithData ds (stripComputations b)); (XCase a ty bs) -> (XCase (stripComputations a) ty (S.concatMap (\comprehension2 -> case comprehension2 of { (XAlternative p b) -> [XAlternative p (stripComputations b)]; _ -> [] }) bs)); _ -> t })

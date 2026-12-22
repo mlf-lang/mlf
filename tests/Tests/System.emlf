@@ -17,9 +17,9 @@ instance H.Show ExitCode where
 canonicalizePath = canonicalPath
 createDirectoryIfMissing :: Bool -> String -> IO ()
 createDirectoryIfMissing parents directory = O.mkdir directory
-createDirectory directory = O.run "" ((:) "/bin/mkdir" ((:) directory []))
+createDirectory directory = O.run "" ["/bin/mkdir", directory]
 removeDirectoryRecursive = O.remove
-removeFile file = O.run "" ((:) "/bin/rm" ((:) "-f" ((:) file [])))
+removeFile file = O.run "" ["/bin/rm", "-f", file]
 renameFile = O.move
 renameDirectory = O.move
 copyFile = O.copy
@@ -31,11 +31,11 @@ lookupEnv name = do { text <- getEnv name; ioReturn (if eqString text "" then No
 findExecutable name = do
   if stringLength name == 0 then ioReturn Nothing else do
     path <- getEnv "PATH"
-    findIn name (if H.contains "/" name then (:) "" [] else O.split 58 path)
-findIn :: String -> [] String -> IO (Maybe String)
+    findIn name (if H.contains "/" name then [""] else O.split 58 path)
+findIn :: String -> [String] -> IO (Maybe String)
 findIn name directories = case directories of
   [] -> ioReturn Nothing
-  (:) directory rest -> do
+  directory : rest -> do
     let file = if eqString directory "" then name else O.join directory name
     present <- fileExists file
     if present then do { path <- canonicalPath file; ioReturn (Just path) } else findIn name rest
@@ -43,16 +43,16 @@ readProcessWithExitCode command args input = do
   root <- getEnv "MLF_TEST_WORK"
   let stem = root ++ "/command"
   O.writeAtomic (stem ++ ".stdin") input
-  code <- O.exec "" ((:) command args) (stem ++ ".stdin") (stem ++ ".stdout") (stem ++ ".stderr") 1800
+  code <- O.exec "" (command : args) (stem ++ ".stdin") (stem ++ ".stdout") (stem ++ ".stderr") 1800
   output <- readFile (stem ++ ".stdout")
   errors <- readFile (stem ++ ".stderr")
-  return ((,,) (if code == 0 then ExitSuccess else ExitFailure code) output errors)
+  return (if code == 0 then ExitSuccess else ExitFailure code, output, errors)
 withScratch :: forall a. (String -> IO a) -> IO a
 withScratch action = do
   root <- getEnv "MLF_TEST_WORK"
   let output = root ++ "/mktemp.out"
-  O.run "" ((:) "/bin/mkdir" ((:) "-p" ((:) (root ++ "/scratch") [])))
-  code <- O.exec "" ((:) "mktemp" ((:) "-d" ((:) (root ++ "/scratch/test.XXXXXXXX") []))) "" output (output ++ ".stderr") 60
+  O.run "" ["/bin/mkdir", "-p", root ++ "/scratch"]
+  code <- O.exec "" ["mktemp", "-d", root ++ "/scratch/test.XXXXXXXX"] "" output (output ++ ".stderr") 60
   H.assert (code == 0) "creating test scratch directory failed"
   text <- readFile output
   let directory = O.trim text
@@ -60,5 +60,5 @@ withScratch action = do
   O.remove directory
   return result
 writeSource path text = do { O.mkdir (O.parent path); writeFile path text }
-createDirectoryLink source link = O.run "" ((:) "/bin/ln" ((:) "-s" ((:) source ((:) link []))))
+createDirectoryLink source link = O.run "" ["/bin/ln", "-s", source, link]
 createFileLink = createDirectoryLink

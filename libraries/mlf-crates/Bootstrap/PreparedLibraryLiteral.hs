@@ -95,11 +95,7 @@ encodedPiece metadata digest iface image serial =
         [ L.string metadata,
           L.string digest,
           L.interface iface,
-          L.application
-            "(,)"
-            [ "(" ++ L.objectLiteral (fst image) ++ ")",
-              "(" ++ L.objectLiteral (snd image) ++ ")"
-            ]
+          "(" ++ L.objectLiteral (fst image) ++ ", " ++ L.objectLiteral (snd image) ++ ")"
         ]
     )
 
@@ -150,7 +146,7 @@ recordedPieces headers entries serial = case entries of
                   L.TermPieces
                     (L.pieceNext tail)
                     (append (L.pieceDefinitions pieces) (L.pieceDefinitions tail))
-                    (L.application "(:)" [L.pieceText pieces, L.pieceText tail])
+                    ("(" ++ L.pieceText pieces ++ " : " ++ L.pieceText tail ++ ")")
               )
               later
           )

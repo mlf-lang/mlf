@@ -32,7 +32,7 @@ testCase c source = do
   Left err -> do
    A.assert (S.not (expectedAcceptance c)) ("expected acceptance: " ++ prettyError err)
    A.assert (H.eq (phase err) Inference) ("wrong rejection phase: " ++ prettyError err)
-   let protected = S.elem eqString (caseId c) ((:) "A8" ((:) "E1a" []))
+   let protected = S.elem eqString (caseId c) ["A8", "E1a"]
    let reason = if protected then "cannot raise a protected type variable" else "type constructor mismatch:"
    A.assert (H.contains reason (diagnostic err)) ("wrong rejection reason: " ++ prettyError err)
    A.assert (protected || H.contains "Bool" (diagnostic err) && H.contains "Int" (diagnostic err) && S.not (H.contains "Con \"" (diagnostic err))) "expected Int/Bool conflict"
@@ -52,13 +52,13 @@ typed source expected = do
 identity :: XType
 identity = (XForall (XTyVar 0) XBot (XArrow (XVar (XTyVar 0)) (XVar (XTyVar 0))))
 
-typeChecks :: ([] ( ((,) (String) (A.Test String)) ))
+typeChecks :: [(String, A.Test String)]
 -- A2 owns the choose-id principal bound and target roundtrip checks; Core's
 -- former byte-identical source and expected type no longer compile separately.
-typeChecks = ((:) ((,) "A1 principal type" (typed "\\x y -> y" (XForall (XTyVar 1) XBot (XForall (XTyVar 2) identity (XArrow (XVar (XTyVar 1)) (XVar (XTyVar 2))))))) ((:) ((,) "A2 principal type" (typed "let choose = ((\\x y -> x) :: forall a. a -> a -> a) in let id = \\x -> x in choose id" (XForall (XTyVar 1) identity (XArrow (XVar (XTyVar 1)) (XVar (XTyVar 1)))))) ((:) ((,) "A4 inferred result bound" (typed "\\(x :: forall a. a -> a) -> x x" (XForall (XTyVar 1) identity (XArrow identity (XVar (XTyVar 1)))))) ((:) ((,) "A4 admits paper signature" (typed "(\\(x :: forall a. a -> a) -> x x) :: (forall a. a -> a) -> (forall a. a -> a)" (XArrow identity identity))) []))))
+typeChecks = [("A1 principal type", typed "\\x y -> y" (XForall (XTyVar 1) XBot (XForall (XTyVar 2) identity (XArrow (XVar (XTyVar 1)) (XVar (XTyVar 2)))))), ("A2 principal type", typed "let choose = ((\\x y -> x) :: forall a. a -> a -> a) in let id = \\x -> x in choose id" (XForall (XTyVar 1) identity (XArrow (XVar (XTyVar 1)) (XVar (XTyVar 1))))), ("A4 inferred result bound", typed "\\(x :: forall a. a -> a) -> x x" (XForall (XTyVar 1) identity (XArrow identity (XVar (XTyVar 1))))), ("A4 admits paper signature", typed "(\\(x :: forall a. a -> a) -> x x) :: (forall a. a -> a) -> (forall a. a -> a)" (XArrow identity identity))]
 
 tagged identity label category body = C.test ("figure12/" ++ identity) label
- ((:) ("family:figure12/" ++ category) []) (A.andThen body (\_ -> A.succeed ()))
+ ["family:figure12/" ++ category] (A.andThen body (\_ -> A.succeed ()))
 
 paperId name = "paper/" ++ name
 paperEntry c action = tagged (paperId (caseId c)) (caseId c) "paper" action
@@ -66,17 +66,17 @@ paperEntry c action = tagged (paperId (caseId c)) (caseId c) "paper" action
 -- Aliases retain the same source and complete check action. The executor below
 -- shares its observed result, so an exact alias also works without its owner.
 paperCases seen inputs = case inputs of
- [] -> (,) [] []
- (:) ((,) c source) rest ->
+ [] -> ([], [])
+ (c, source) : rest ->
   let key = (if expectedAcceptance c then "accept:" else "reject:") ++ source in
   case Map.lookup compareString key seen of
-   Just ((,) original action) ->
+   Just (original, action) ->
     case paperCases seen rest of
-     (,) entries aliases -> (,) ((:) (paperEntry c action) entries) ((:) ((,) (caseId c) original) aliases)
+     (entries, aliases) -> (paperEntry c action : entries, (caseId c, original) : aliases)
    Nothing ->
     let action = testCase c source in
-    case paperCases (Map.insert compareString key ((,) (caseId c) action) seen) rest of
-     (,) entries aliases -> (,) ((:) (paperEntry c action) entries) aliases
+    case paperCases (Map.insert compareString key (caseId c, action) seen) rest of
+     (entries, aliases) -> (paperEntry c action : entries, aliases)
 
 repairLabels = O.words "A11 C1a C1c"
 repair label =
@@ -86,7 +86,7 @@ repair label =
  tagged ("repair/" ++ label) (label ++ " explicit annotation control") "repair"
   (A.andThen (A.right (\error -> error) (program repaired)) (testCase repaired))
 
-assumption index ((,) name signature) =
+assumption index (name, signature) =
  -- Coverage and the campaign catalog retain the original paper constructor names.
  let label = O.replace "[]" "List" (O.replace "(,)" "Pair" signature) in
  tagged ("assumption/" ++ showInt index) ("assumption " ++ name ++ " : " ++ label) "assumption" (do
@@ -95,45 +95,45 @@ assumption index ((,) name signature) =
     (A.right prettyError)
   checkOutput result)
 
-registry :: IO ((,,) ([] C.Case) ([] ((,) String String)) Int)
+registry :: IO ([C.Case], [(String, String)], Int)
 registry = do
  let names = S.map caseId cases
  let rows = S.nubBy eqString (S.map (\name -> H.stringTakeWhile (\c -> S.not (c == 46)) name) names)
- let wanted = S.concat ((:) (S.map (\i -> "A" ++ showInt i) (S.range 1 13)) ((:) (S.map (\i -> "B" ++ showInt i) (S.range 1 7)) ((:) (O.words "C1a C1b C1c C2") ((:) (S.concatMap (\i -> S.map (\suffix -> "E" ++ showInt i ++ suffix) ((:) "a" ((:) "b" []))) (S.range 1 5)) []))))
+ let wanted = S.concat [S.map (\i -> "A" ++ showInt i) (S.range 1 13), S.map (\i -> "B" ++ showInt i) (S.range 1 7), O.words "C1a C1b C1c C2", S.concatMap (\i -> S.map (\suffix -> "E" ++ showInt i ++ suffix) ["a", "b"]) (S.range 1 5)]
  H.assert (S.eqList eqString (S.sortBy compareString rows) (S.sortBy compareString wanted)) "Figure12 row coverage changed"
  H.assert (S.length cases == 43 && S.length (S.nubBy eqString names) == 43) "Figure12 expression coverage changed"
  H.assert (S.eqList eqString (S.map caseId (S.filter (\c -> S.not (paperAcceptance c)) cases)) (O.words "A11 C1a C1c E1a")) "paper expectations changed"
  H.assert (S.eqList eqString (S.map caseId (S.filter (\c -> S.not (expectedAcceptance c)) cases)) (O.words "A8 A11 C1a C1c E1a")) "regression expectations changed"
  let discrepancies = S.filter (\c -> S.not (H.eq (paperAcceptance c) (expectedAcceptance c))) cases
- H.assert (S.eqList eqString (S.map caseId discrepancies) ((:) "A8" [])) "Figure12 discrepancies changed"
+ H.assert (S.eqList eqString (S.map caseId discrepancies) ["A8"]) "Figure12 discrepancies changed"
  assumptions' <- H.right (S.mapM assumptions cases)
  programs <- H.right (S.mapM program cases)
  let signatures = S.nubBy (S.eqPair eqString eqString) (S.concat assumptions')
  let planned = paperCases Map.empty (S.zip cases programs)
  let paper = S.fst planned
  let aliases = S.snd planned
- H.assert (S.eqList (S.eqPair eqString eqString) aliases ((:) ((,) "A12.1" "A10.1") ((:) ((,) "E3a" "A12.2") []))) "Figure12 execution sharing changed"
+ H.assert (S.eqList (S.eqPair eqString eqString) aliases [("A12.1", "A10.1"), ("E3a", "A12.2")]) "Figure12 execution sharing changed"
  H.assert (S.length signatures == 29 && S.length typeChecks == 4 && S.length repairLabels == 3) "Figure12 supplementary coverage changed"
- let types = S.map (\((,) id ((,) label check)) -> tagged ("type/" ++ id) label "type" check)
+ let types = S.map (\(id, (label, check)) -> tagged ("type/" ++ id) label "type" check)
         (S.zip (O.words "A1-principal A2-principal A4-result A4-signature") typeChecks)
- let supplementary = S.append (S.map (\((,) n sig) -> assumption n sig) (S.zip (S.range 0 28) signatures))
+ let supplementary = S.append (S.map (\(n, sig) -> assumption n sig) (S.zip (S.range 0 28) signatures))
         (S.append types (S.map repair repairLabels))
- return ((,,) (S.append supplementary paper) aliases (S.length rows))
+ return (S.append supplementary paper, aliases, S.length rows)
 
 -- IO actions are repeatable, unlike the old pure compilation thunk. Cache the
 -- actual checked outcome by canonical fixture identity within this one run.
 -- Both pass and failure are retained; every selected label is still reported.
-canonicalIdentity :: [] ((,) String String) -> String -> String
+canonicalIdentity :: [(String, String)] -> String -> String
 canonicalIdentity aliases identity =
- case S.find (\((,) label _) -> eqString identity ("figure12/" ++ paperId label)) aliases of
+ case S.find (\(label, _) -> eqString identity ("figure12/" ++ paperId label)) aliases of
   Nothing -> identity
-  Just ((,) _ original) -> "figure12/" ++ paperId original
+  Just (_, original) -> "figure12/" ++ paperId original
 
-executeShared :: [] ((,) String String) -> Map String (Either A.Failure ()) ->
- (Runner.Result -> IO ()) -> [] C.Case -> IO ([] Runner.Result)
+executeShared :: [(String, String)] -> Map String (Either A.Failure ()) ->
+ (Runner.Result -> IO ()) -> [C.Case] -> IO [Runner.Result]
 executeShared aliases completed observeResult selected = case selected of
  [] -> return []
- (:) entry rest -> do
+ entry : rest -> do
   let key = canonicalIdentity aliases (C.id entry)
   outcome <- case Map.lookup compareString key completed of
    Nothing -> A.run (C.action entry)
@@ -141,14 +141,14 @@ executeShared aliases completed observeResult selected = case selected of
   let result = Runner.Result entry outcome
   observeResult result
   remaining <- executeShared aliases (Map.insert compareString key outcome completed) observeResult rest
-  return ((:) result remaining)
+  return (result : remaining)
 
-run :: [] String -> IO ()
+run :: [String] -> IO ()
 run args = do
- (,,) entries aliases rows <- registry
+ (entries, aliases, rows) <- registry
  case Runner.plan args entries of
   Left _ -> do { code <- Runner.run args entries; exitWith code }
-  Right ((,) options selected) -> do
+  Right (options, selected) -> do
    let full = S.length entries == S.length selected && S.null (Runner.selectors options)
    if Runner.listing options
      then do
@@ -175,7 +175,7 @@ run args = do
 -- A selection adapter may put an alias before its owner. Its shared action has
 -- already checked the canonical fixture, so record that completion once before
 -- recording any alias; public result ordering still follows the selection.
-observe :: [] ((,) String String) -> [] String -> Runner.Result -> IO ()
+observe :: [(String, String)] -> [String] -> Runner.Result -> IO ()
 observe aliases selected result = case result of
  Runner.Result entry (Right ()) -> do
   let identity = C.id entry

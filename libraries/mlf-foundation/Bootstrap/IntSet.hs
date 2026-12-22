@@ -127,7 +127,7 @@ module Bootstrap.IntSet where {
   };
   delete :: Int -> IntSet -> IntSet;
   delete key (IntSet tree) = wrap (deleteBM (P.prefixOf key) (P.bitmapOf key) tree);
-  fromList :: [] Int -> IntSet;
+  fromList :: [Int] -> IntSet;
   fromList values = L.foldlStrict (\tree key -> insert key tree) empty values;
   ascLinkTop :: AscStack -> Int -> IntSetTree -> Int -> AscStack;
   ascLinkTop stack key right bit = case stack of {
@@ -159,7 +159,7 @@ module Bootstrap.IntSet where {
     NoState -> IntSetNil;
     State key bits stack -> ascLinkStack stack key (tip key bits)
   });
-  fromDistinctAscList :: [] Int -> IntSet;
+  fromDistinctAscList :: [Int] -> IntSet;
   fromDistinctAscList values = finishAsc (L.foldlStrict ascInsert NoState values);
   foldBitmap :: forall a. (Int -> a -> a) -> Int -> Int -> a -> a;
   foldBitmap action prefix bits result =
@@ -191,9 +191,9 @@ module Bootstrap.IntSet where {
   };
   foldl :: forall a. (a -> Int -> a) -> a -> IntSet -> a;
   foldl action result (IntSet tree) = foldlTree action result tree;
-  toList :: IntSet -> [] Int;
+  toList :: IntSet -> [Int];
   toList tree = foldr (:) [] tree;
-  toAscList :: IntSet -> [] Int;
+  toAscList :: IntSet -> [Int];
   toAscList tree = toList tree;
   unionTree :: IntSetTree -> IntSetTree -> IntSetTree;
   unionTree a b = case a of {
@@ -214,7 +214,7 @@ module Bootstrap.IntSet where {
   };
   union :: IntSet -> IntSet -> IntSet;
   union (IntSet a) (IntSet b) = wrap (unionTree a b);
-  unions :: [] IntSet -> IntSet;
+  unions :: [IntSet] -> IntSet;
   unions trees = L.foldlStrict union empty trees;
   bitmapAt :: Int -> IntSetTree -> Int;
   bitmapAt key tree = case tree of {
@@ -334,22 +334,22 @@ module Bootstrap.IntSet where {
   findMin tree = case lookupMin tree of { Nothing -> panic "findMin: empty map"; Just value -> value };
   findMax :: IntSet -> Int;
   findMax tree = case lookupMax tree of { Nothing -> panic "findMax: empty map"; Just value -> value };
-  viewTree :: Bool -> IntSetTree -> Maybe ((,) Int IntSetTree);
+  viewTree :: Bool -> IntSetTree -> Maybe (Int, IntSetTree);
   viewTree highest tree = case tree of {
     IntSetNil -> Nothing;
     IntSetTip count prefix bits -> let {
       suffix = if highest then 63 - countLeadingZerosInt bits else countTrailingZerosInt bits;
       remaining = andInt bits (P.complement (shiftLInt 1 suffix))
-    } in Just ((,) (prefix + suffix) (tip prefix remaining));
+    } in Just (prefix + suffix, tip prefix remaining);
     IntSetBin count prefix left right ->
       if (if P.signBranch prefix then highest else L.not highest)
-      then L.mapOptional (\((,) key rest) -> (,) key (bin prefix rest right)) (viewTree highest left)
-      else L.mapOptional (\((,) key rest) -> (,) key (bin prefix left rest)) (viewTree highest right)
+      then L.mapOptional (\(key, rest) -> (key, bin prefix rest right)) (viewTree highest left)
+      else L.mapOptional (\(key, rest) -> (key, bin prefix left rest)) (viewTree highest right)
   };
-  minView :: IntSet -> Maybe ((,) Int IntSet);
-  minView (IntSet tree) = L.mapOptional (\((,) key rest) -> (,) key (wrap rest)) (viewTree False tree);
-  maxView :: IntSet -> Maybe ((,) Int IntSet);
-  maxView (IntSet tree) = L.mapOptional (\((,) key rest) -> (,) key (wrap rest)) (viewTree True tree);
+  minView :: IntSet -> Maybe (Int, IntSet);
+  minView (IntSet tree) = L.mapOptional (\(key, rest) -> (key, wrap rest)) (viewTree False tree);
+  maxView :: IntSet -> Maybe (Int, IntSet);
+  maxView (IntSet tree) = L.mapOptional (\(key, rest) -> (key, wrap rest)) (viewTree True tree);
   lookupIndexTree :: Int -> Int -> IntSetTree -> Maybe Int;
   lookupIndexTree = Rank.setRankTree;
   lookupIndex :: Int -> IntSet -> Maybe Int;

@@ -880,12 +880,12 @@ main = ioBind (getArg 0) (\\t0 -> ioBind (getArg 1) (\\t1 -> ioBind (getArg 2) (
             "variant": "build_and_foldlStrict",
             "multi_crate": False,
             "body": MIX63_HS + """
-buildDown :: Int -> [] Int;
-buildDown n = if eqInt n 0 then [] else (:) n (buildDown (subInt n 1));
-foldlS :: forall a b. (a -> b -> a) -> a -> [] b -> a;
+buildDown :: Int -> [Int];
+buildDown n = if eqInt n 0 then [] else n : buildDown (subInt n 1);
+foldlS :: forall a b. (a -> b -> a) -> a -> [b] -> a;
 foldlS f acc xs = case xs of {
   [] -> acc;
-  (:) y ys -> let { next = f acc y } in seq next (foldlS f next ys)
+  y : ys -> let { next = f acc y } in seq next (foldlS f next ys)
 };
 main :: IO ();
 main = ioBind (getArg 0) (\\t0 -> ioBind (getArg 1) (\\t1 ->
@@ -908,22 +908,22 @@ main = ioBind (getArg 0) (\\t0 -> ioBind (getArg 1) (\\t1 ->
             "variant": "map_filter_fold",
             "multi_crate": False,
             "body": MIX63_HS + """
-buildDown :: Int -> [] Int;
-buildDown n = if eqInt n 0 then [] else (:) n (buildDown (subInt n 1));
-filterL :: forall a. (a -> Bool) -> [] a -> [] a;
+buildDown :: Int -> [Int];
+buildDown n = if eqInt n 0 then [] else n : buildDown (subInt n 1);
+filterL :: forall a. (a -> Bool) -> [a] -> [a];
 filterL p xs = case xs of {
   [] -> [];
-  (:) y ys -> if p y then (:) y (filterL p ys) else filterL p ys
+  y : ys -> if p y then y : filterL p ys else filterL p ys
 };
-mapL :: forall a b. (a -> b) -> [] a -> [] b;
+mapL :: forall a b. (a -> b) -> [a] -> [b];
 mapL f xs = case xs of {
   [] -> [];
-  (:) y ys -> (:) (f y) (mapL f ys)
+  y : ys -> f y : mapL f ys
 };
-foldlS :: forall a b. (a -> b -> a) -> a -> [] b -> a;
+foldlS :: forall a b. (a -> b -> a) -> a -> [b] -> a;
 foldlS f acc xs = case xs of {
   [] -> acc;
-  (:) y ys -> let { next = f acc y } in seq next (foldlS f next ys)
+  y : ys -> let { next = f acc y } in seq next (foldlS f next ys)
 };
 main :: IO ();
 main = ioBind (getArg 0) (\\t0 -> ioBind (getArg 1) (\\t1 ->
@@ -946,12 +946,12 @@ main = ioBind (getArg 0) (\\t0 -> ioBind (getArg 1) (\\t1 ->
             "variant": "lazy_poisoned_tail_control",
             "multi_crate": False,
             "body": MIX63_HS + """
-buildPoisoned :: Int -> Int -> [] Int;
-buildPoisoned stop i = if ltInt stop i then panic "forced poisoned tail" else (:) i (buildPoisoned stop (addInt i 1));
-takeFold :: Int -> Int -> [] Int -> Int;
+buildPoisoned :: Int -> Int -> [Int];
+buildPoisoned stop i = if ltInt stop i then panic "forced poisoned tail" else i : buildPoisoned stop (addInt i 1);
+takeFold :: Int -> Int -> [Int] -> Int;
 takeFold remCount acc xs = if eqInt remCount 0 then acc else case xs of {
   [] -> acc;
-  (:) y ys -> let { next = mix63 acc y } in seq next (takeFold (subInt remCount 1) next ys)
+  y : ys -> let { next = mix63 acc y } in seq next (takeFold (subInt remCount 1) next ys)
 };
 main :: IO ();
 main = ioBind (getArg 0) (\\t0 -> ioBind (getArg 1) (\\t1 ->

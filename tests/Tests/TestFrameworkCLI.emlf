@@ -11,7 +11,7 @@ rows text = S.mapM (\line -> H.right (J.parse line)) (S.filter (\line -> stringL
 check directory binary name args expected = do
  let out = directory ++ "/" ++ name ++ ".stdout"
  let err = directory ++ "/" ++ name ++ ".stderr"
- code <- O.exec "" ((:) binary args) "" out err 120
+ code <- O.exec "" (binary : args) "" out err 120
  H.assert (code == expected) (name ++ ": unexpected exit status " ++ showInt code)
  readFile out
 summary records count failures scope = do
@@ -61,13 +61,13 @@ main work unions = do
   text <- check directory unions "unions" (O.words "--format json") 0
   records <- rows text
   summary records 1 0 "full"
-  H.assert (S.eqList eqString (J.getStrings "ids" (S.head records)) ((:) "int-set/union-sorted-list" [])) "migrated case ID changed"
+  H.assert (S.eqList eqString (J.getStrings "ids" (S.head records)) ["int-set/union-sorted-list"]) "migrated case ID changed"
   let result = S.index records 1
   H.assert (eqString (J.getText "name" "" result) "size-biased set unions agree with independent sorted lists") "migrated case label changed"
   let listing = O.words "--list --format json"
   listed <- check directory unions "inventory" listing 0
   inventory <- H.right (J.parse listed)
-  H.assert (S.eqList eqString (S.map (J.getText "id" "") (J.values (J.get "cases" inventory))) ((:) "int-set/union-sorted-list" [])) "migrated inventory changed"
+  H.assert (S.eqList eqString (S.map (J.getText "id" "") (J.values (J.get "cases" inventory))) ["int-set/union-sorted-list"]) "migrated inventory changed"
   selected <- check directory unions "exact" (S.append listing (O.words "--exact int-set/union-sorted-list --tag oracle")) 0
   H.assert (eqString selected listed) "focused selection changed the migrated case"
   categorized <- check directory unions "classified" (S.append listing (O.words "--category standard-library --technique property-based --technique differential")) 0
@@ -85,7 +85,7 @@ main work unions = do
   checkout <- fileExists (current ++ "/tests/mlf-package.json")
   parentCoverage <- getEnv "MLF_TEST_COVERAGE_REPORT"
   unsetEnv "MLF_TEST_COVERAGE_REPORT"
-  code <- O.exec (if checkout then current ++ "/tests" else current) ((:) self (O.words "--exact framework/catalog-contracts")) "" (directory ++ "/package-cwd.stdout") (directory ++ "/package-cwd.stderr") 120
+  code <- O.exec (if checkout then current ++ "/tests" else current) (self : O.words "--exact framework/catalog-contracts") "" (directory ++ "/package-cwd.stdout") (directory ++ "/package-cwd.stderr") 120
   if eqString parentCoverage "" then return () else setEnv "MLF_TEST_COVERAGE_REPORT" parentCoverage
   H.assert (code == 0) "framework failed from the tests package directory"
   packageOutput <- readFile (directory ++ "/package-cwd.stdout")
@@ -103,14 +103,14 @@ main work unions = do
   text <- check directory self "listing" (O.words "--list-probe --list --format json") 0
   records <- rows text
   H.assert (S.length records == 1 && eqString (J.getText "event" "" (S.head records)) "inventory") "listing ran tests or emitted execution results"
-  text <- check directory self "noisy" (S.append (O.words "--noisy-probe --report") ((:) report [])) 0
+  text <- check directory self "noisy" (S.append (O.words "--noisy-probe --report") [report]) 0
   H.assert (H.contains "test action output" text) "noisy action did not execute"
   saved <- readFile report
   records <- rows saved
   summary records 1 0 "full"
   -- Reuse a completed report path and deliberately crash. It must no longer
   -- contain the previous successful summary.
-  code <- O.exec "" (S.append ((:) self (O.words "--list-probe --report")) ((:) report [])) "" (directory ++ "/crash.out") (directory ++ "/crash.err") 120
+  code <- O.exec "" (S.append (self : O.words "--list-probe --report") [report]) "" (directory ++ "/crash.out") (directory ++ "/crash.err") 120
   H.assert (code /= 0) "panic probe succeeded"
   crashError <- readFile (directory ++ "/crash.err")
   H.assert (H.contains "listing executed an action" crashError) "crash probe failed for an unrelated reason"

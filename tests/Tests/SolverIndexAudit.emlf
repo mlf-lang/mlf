@@ -11,8 +11,8 @@ import qualified Bootstrap.Graph.Solver as S
 import qualified Tests.DenseNormalization as N
 import qualified Tests.Helpers as H
 
-suite :: [] ((,) String (A.Test ()))
-suite = (:) ((,) "incremental index audit agrees with independent reconstruction" audits) []
+suite :: [(String, A.Test ())]
+suite = [("incremental index audit agrees with independent reconstruction", audits)]
 
 -- Keep the previous reconstruction algorithm as an independent oracle.
 reference solver = G.bindE (G.validateGraph (S.graph solver)) (\ignored ->
@@ -30,13 +30,17 @@ setSizeWrong (IntSet tree) = IntSet (case tree of
  IntSetTip count prefix bitmap -> IntSetTip (count + 1) prefix bitmap
  IntSetBin count prefix left right -> IntSetBin (count + 1) prefix left right)
 variants index = case IM.toList index of
- [] -> (:) index []
- (:) ((,) key values) rest ->
-  (:) index ((:) (IM.delete key index) ((:) (IM.insert key IS.empty index)
-  ((:) (IM.insert key (IS.insert 999999 values) index)
-  ((:) (IM.insert 999999 values index) ((:) (sizeWrong index)
-  ((:) (IM.insert key (setSizeWrong values) index)
-  ((:) (IntMap (IntMapBin 2 (key + 1) (IntMapTip key values) (IntMapTip key values))) [])))))))
+ [] -> [index]
+ (key, values) : rest ->
+  [ index
+  , IM.delete key index
+  , IM.insert key IS.empty index
+  , IM.insert key (IS.insert 999999 values) index
+  , IM.insert 999999 values index
+  , sizeWrong index
+  , IM.insert key (setSizeWrong values) index
+  , IntMap (IntMapBin 2 (key + 1) (IntMapTip key values) (IntMapTip key values))
+  ]
 
 check solver = A.assert (H.eq (S.finish solver) (reference solver)) "incremental index audit changed acceptance or returned graph"
 audits :: A.Test ()
@@ -55,4 +59,4 @@ audits = L.mapM_ (\scale -> L.mapM_ (\shift -> do
  L.mapM_ (\d -> check (Solver graph parents d scopes)) (L.tail descendantVariants)
  check (Solver graph parents descendants (ScopeIndex IM.empty []))
  check (Solver (Graph IM.empty IM.empty 0) parents descendants scopes))
- ((:) 0 ((:) 1152921504606846976 ((:) (-1152921504606846976) [])))) ((:) 1 ((:) 100003 []))
+ [0, 1152921504606846976, (-1152921504606846976)]) [1, 100003]

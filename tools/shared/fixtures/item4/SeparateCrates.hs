@@ -20,7 +20,7 @@ import qualified Bootstrap.X.Syntax as X
 import qualified MLF.Host.Base as B
 list = foldr (:) []
 toList [] = []
-toList ((:) x xs) = x : toList xs
+toList (x : xs) = x : toList xs
 expect label value = case value of
   T.Left e -> error (label ++ ": " ++ B.unpack e)
   T.Right x -> pure x
@@ -35,9 +35,9 @@ compileText base name entry mode text deps = do
       path = B.literal (base ++ "/" ++ name ++ extension)
       prefix = B.literal (base ++ "/" ++ name)
       spec = C.CrateSpec (B.literal ("item4:" ++ name)) (B.literal entry) mode
-        (list [(,) (B.literal name) path]) (list [p | (p,_) <- deps])
+        (list [(B.literal name, path)]) (list [p | (p,_) <- deps])
         (B.literal (base ++ "/cache-" ++ name)) (B.literal (base ++ "/builtin"))
-      interfaces = list [(,) p (A.objectInterface o) | (p,o) <- deps]
+      interfaces = list [(p, A.objectInterface o) | (p,o) <- deps]
   writeFile (B.unpack path) (B.unpack text)
   parsed <- C.loadSourcesInPackage (C.specIdentity spec) (C.specSources spec) >>= expect "load own source with crate package identity"
   S.compileSources spec parsed interfaces prefix >>= expect "compile separate crate"
@@ -46,7 +46,7 @@ compileText base name entry mode text deps = do
   A.readObject (B.v_concatString prefix ".mlfco") iface >>= expect "read published open object"
 value objects root = do
   term <- expect "link decoded objects" (A.linkObjects (list objects) (A.crateId (A.objectInterface root)))
-  (,) env _ <- expect "prepare runtime" (R.prepare False term)
+  (env, _) <- expect "prepare runtime" (R.prepare False term)
   v <- expect "evaluate linked term" (R.evaluate env (R.REnv M.empty) (X.erase term))
   pure (env,v)
 main = do
@@ -90,7 +90,7 @@ main = do
   provider <- compile base "Provider" "" " (who, Choice(Only), makeOther)"
     "who :: HasCallStack => [Char]\nwho = helper\nhelper :: HasCallStack => [Char]\nhelper = prettyCallStack callStack\ndata Choice = Only | Other\nmakeOther :: IO Choice\nmakeOther = pure Other" [(bp,builtin)]
   putStrLn "PASS producer compiled and metadata/object decoded"
-  mapM_ (\((,) n ty) -> putStrLn ("EXPORT " ++ B.unpack n ++ " :: " ++ B.unpack (Pretty.prettyType ty))) (toList (A.crateBindings (A.objectInterface provider)))
+  mapM_ (\(n, ty) -> putStrLn ("EXPORT " ++ B.unpack n ++ " :: " ++ B.unpack (Pretty.prettyType ty))) (toList (A.crateBindings (A.objectInterface provider)))
   putStrLn "BEGIN infer consumer from decoded producer metadata"
   consumer <- compile base "Consumer" "Consumer" ""
     "import qualified Provider as P\nmain = textFromChars P.who" [(bp,builtin),(pp,provider)]

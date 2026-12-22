@@ -19,7 +19,7 @@ main = do
  helper <- getEnv "MLF_ASYNC_FIXTURE"
  work <- getEnv "MLF_ASYNC_WORK"
  result <- withProcessScope (ScopeOptions 1 1 1) (\scope -> do
-  submitted <- submit scope (command helper ((:) "hold" ((:) (work ++ "/panic.pid") ((:) (work ++ "/panic.release") []))) (work ++ "/panic.out") (work ++ "/panic.err"))
+  submitted <- submit scope (command helper ["hold", work ++ "/panic.pid", work ++ "/panic.release"] (work ++ "/panic.out") (work ++ "/panic.err"))
   handle <- right submitted
   ready scope handle (work ++ "/panic.pid")
   putStrLn (panic "async-scope-panic")

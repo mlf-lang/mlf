@@ -24,9 +24,9 @@ isErr _ = False
 isFatal (T.Left _) = True
 isFatal _ = False
 step st p args = R.runActionState [] D.emptyDataEnv st (act p args)
-value (T.Right ((,) st (R.RIOSuccess v))) = (st,v)
+value (T.Right (st, R.RIOSuccess v)) = (st,v)
 value _ = error "unexpected action result"
-intResult n (T.Right ((,) _ (R.RIOSuccess (T.Right (R.RInteger m))))) = n==m
+intResult n (T.Right (_, R.RIOSuccess (T.Right (R.RInteger m)))) = n==m
 intResult _ _ = False
 main = do
   assert "char-surrogate-valid" $ case prim T.PCharFromCode [rv (R.RInteger 55296)] of T.Right (R.RChar 55296) -> True; _ -> False
@@ -35,7 +35,7 @@ main = do
   assert "unicode-roundtrip" $ case prim T.PTextFromChars [prim T.PTextToChars [rv (R.RString "aλ😀")]] of T.Right (R.RString s) -> B.unpack s=="aλ😀"; _ -> False
   let surrogate = rv (R.RConstructor ":" (ls [rv (R.RChar 55296), rv (R.RConstructor "[]" [])]))
   assert "text-rejects-surrogate" $ isFatal (prim T.PTextFromChars [surrogate])
-  assert "error-message-surrogate-lossless" $ case prim T.PIOErrorString [prim T.PUserError [surrogate]] of T.Right (R.RConstructor _ ((:) (T.Right (R.RChar 55296)) _)) -> True; _ -> False
+  assert "error-message-surrogate-lossless" $ case prim T.PIOErrorString [prim T.PUserError [surrogate]] of T.Right (R.RConstructor _ (T.Right (R.RChar 55296) : _)) -> True; _ -> False
   r <- run (catch raise ret); assert "catch-user-error" (isErr r)
   r <- run (catch (act T.PIOBind [raise,T.Left "continuation forced"]) ret); assert "failure-left-zero" (isErr r)
   r <- run (catch (catch raise rethrow) ret); assert "handler-failure-outer-catch" (isErr r)

@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Parser where
 
@@ -801,7 +802,7 @@ collectMlfValues signatures values =
                 Just _ -> Left ("duplicate signature for " ++ name)
                 Nothing -> Right (Just signedType)
         (entry, remaining) <- groupEquationRows name args resultType body rest
-        mapEither ((:) entry) (collectMlfValues signatures remaining)
+        mapEither (entry :) (collectMlfValues signatures remaining)
 
 collectValues ::
   Maybe (String, SAnnotation) ->
@@ -831,7 +832,7 @@ collectValues signature values =
                   Just _ -> Left ("duplicate signature for " ++ name)
                   Nothing -> Right (Just signedType)
         (entry, remaining) <- groupEquationRows name args resultType body rest
-        mapEither ((:) entry) (collectValues Nothing remaining)
+        mapEither (entry :) (collectValues Nothing remaining)
 
 localBlock :: Parser LocalBlock
 localBlock = do
@@ -2105,7 +2106,7 @@ typeBinder =
             ( do
                 name <- typeVariable
                 let kindBound = pThen (pToken "::") (pMap (\k -> (Flexible, name, case k of Star -> SBottom; _ -> SBottomKind k)) kindParser)
-                    bound flag token = pThen (pToken token) (pMap ((,,) flag name) typ)
+                    bound flag token = pThen (pToken token) (pMap (flag, name,) typ)
                 byMlfHaskell (pChoices [kindBound, bound Flexible ">=", bound Rigid "="]) kindBound
             )
         )

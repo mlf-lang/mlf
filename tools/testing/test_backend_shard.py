@@ -42,7 +42,7 @@ class HostedBackendTests(unittest.TestCase):
         self.assertIsNotNone(match)
         suite_families = match.group(1).split()
         self.assertEqual(suite_families, [family["id"] for family in families])
-        self.assertEqual(re.findall(r'\(,\) "(backends/[^"]+)"', suite_source), suite_families)
+        self.assertEqual(re.findall(r'\("(backends/[^"]+)",', suite_source), suite_families)
         seen = {}
         for group in groups:
             cases = case_inventory(group)

@@ -41,11 +41,11 @@ lower sources file source = do
   if Frontend.standalone root
     then do
       original <- P.standaloneProgram root
-      (,) _ lowered <- L.mapLeft Core.prettyError (Frontend.lowerStandalone ImplicitPrelude original)
+      (_, lowered) <- L.mapLeft Core.prettyError (Frontend.lowerStandalone ImplicitPrelude original)
       Right lowered
     else do
       modules <- Modules.loadModuleMap sources root
-      (,) (LinkedModule program names _ instanceScopes) valueScopes <- Modules.linkModulesInScopes ImplicitPrelude modules
+      (LinkedModule program names _ instanceScopes, valueScopes) <- Modules.linkModulesInScopes ImplicitPrelude modules
       canonical <- Classes.canonicalSourceProgram Set.empty program
       Classes.lowerClassesInScopes valueScopes instanceScopes canonical
 
@@ -56,7 +56,7 @@ checkCounters constraints = case constraints of
       Right solver -> Left "checked solver reuse skipped initial freshness validation"
 
 checkFixture sources file source = do
-  (,) program names <- lower sources file source
+  (program, names) <- lower sources file source
   case program of
     SClassProgram _ _ _ _ -> Left "class lowering did not finish"
     SProgram declarations expression -> do
@@ -89,7 +89,7 @@ checkFixture sources file source = do
       assert (X.equalErased (X.erase oldTerm) (X.erase term)) "solver reuse changed runtime erasure"
       -- Compare the checked solver consumer directly. Public compilation now
       -- partitions a root into declaration groups and has no single solver graph.
-      case Core.finishCompilation ((,) program names) of
+      case Core.finishCompilation (program, names) of
         Left error -> Left (Core.prettyError error)
         Right compiled -> assert (eqString (Pretty.prettyTerm (Core.compiledTerm compiled)) (Pretty.prettyTerm term)) "compiler did not use the equivalent checked route"
 
@@ -103,10 +103,11 @@ expectFinishFailure message solver = case S.finishNormalized solver of
 
 checkFinishFailures =
   let graph = Graph (G.nodesFromDistinctAscList
-        ((:) ((,) 0 (Node (GGen 1) Nothing Flexible))
-        ((:) ((,) 1 (Node (GArr 2 3) (Just 0) Flexible))
-        ((:) ((,) 2 (Node GBot (Just 1) Flexible))
-        ((:) ((,) 3 (Node GBot (Just 1) Rigid)) []))))) IM.empty 4 in
+        [ (0, Node (GGen 1) Nothing Flexible)
+        , (1, Node (GArr 2 3) (Just 0) Flexible)
+        , (2, Node GBot (Just 1) Flexible)
+        , (3, Node GBot (Just 1) Rigid)
+        ]) IM.empty 4 in
   case S.prepare graph of
     Left message -> panic message
     Right solver -> case solver of
@@ -131,6 +132,7 @@ main = do
   run "superclass" [] "class Inspect a where { inspect :: a -> Bool }; class Inspect b => Two a b where { two :: a -> b -> Bool }; let { f :: forall a b. Two a b => a -> b -> Bool; f = \\x y -> inspect y } in 42"
   run "do-io" [] "main = do { x <- return 41; printInt (x + 1) }"
   run "module-reexport"
-    ((:) ((,) "A" ((,) "A.emlf" "module A (ident) where\nident x = x"))
-      ((:) ((,) "B" ((,) "B.emlf" "module B (module A) where\nimport A")) []))
+    [ ("A", ("A.emlf", "module A (ident) where\nident x = x"))
+    , ("B", ("B.emlf", "module B (module A) where\nimport A"))
+    ]
     "module Main where\nimport B\nmain = ident True"

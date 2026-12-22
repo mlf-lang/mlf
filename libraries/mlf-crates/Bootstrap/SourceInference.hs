@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.SourceInference where
 
@@ -1744,7 +1745,7 @@ prepareSourcePlan ::
   [(String, Maybe SAnnotation, SExpr)] ->
   Either String (Maybe SourcePlan)
 prepareSourcePlan externals datatypes classes instances valueScopes instanceScopes members = do
-  closed <- traverseEither (\(name, inst) -> mapEither ((,) name) (Separate.closeInstance members inst)) instances
+  closed <- traverseEither (\(name, inst) -> mapEither (name,) (Separate.closeInstance members inst)) instances
   mapEither (compose routePlan fst) (sourcePlanWith (NamedInput members) externals datatypes classes instances closed (Dependency.NamedScopes valueScopes) instanceScopes)
 
 prepareResolvedSourcePlan bindings externals ds cs instances closed scopes visibility =
@@ -2192,7 +2193,7 @@ slotPreparedWith references checked owners (SlotPrepared _ named _) = slotPrepar
 slotPreparedWith references checked owners (PreparedGroup original members _ registry specs authority _) = do
   let scope = checkedScope checked
       parameters = selectedContractIdsWith references scope owners members
-      materialize i = mapEither ((,) (declName scope i)) (checkedBinding checked i)
+      materialize i = mapEither (declName scope i,) (checkedBinding checked i)
   values <- traverseEither materialize parameters
   let resolveCandidate (role, name, _) = do
         i <- requireDecl scope name
@@ -2384,10 +2385,10 @@ mutualEvidenceLabels registry members specs =
                   then Nothing
                   else
                     mapOptional
-                      ((,) owner)
+                      (owner,)
                       ( mapM
                           ( \(spelling, cls) ->
-                              mapOptional ((,,) spelling cls) (M.lookup compareString cls registry)
+                              mapOptional (spelling, cls,) (M.lookup compareString cls registry)
                           )
                           (zip names classes)
                       )
@@ -2829,7 +2830,7 @@ checkedDuplicateArguments registry current i = case checkedBinding current i of
                         earlier = if eligible then findDomain label domain previous else Nothing
                         ordinal = fromMaybe position earlier
                         next = if eligible && ordinal == position then (label, domain, position) : previous else previous
-                     in mapOptional ((:) ordinal) (walk (position + 1) (changed || ordinal /= position) next rest body)
+                     in mapOptional (ordinal :) (walk (position + 1) (changed || ordinal /= position) next rest body)
               Nothing -> Nothing
             _ -> Nothing
      in if protected || length classes < 2 || elem eqString Classes.callStackPredicate classes
@@ -4069,7 +4070,7 @@ completeOpenFinish checked finish answers = case finish of
           traverseEither
             ( \name -> case M.lookup X.compareName name authority of
                 Nothing -> Left "recursive proof support lacks a declaration"
-                Just i -> mapEither ((,) name) (checkedBinding checked i)
+                Just i -> mapEither (name,) (checkedBinding checked i)
             )
             supports
         if any (compose contractProtected snd) bindings

@@ -11,17 +11,17 @@ import qualified Tests.Set as Set
 import Bootstrap.Parser (parseExpr)
 import Bootstrap.Desugar (desugarDo)
 
-data Case = Case String String Bool Bool ([] ((,) String String))
+data Case = Case String String Bool Bool [(String, String)]
 caseId (Case a _ _ _ _) = a
 expression (Case _ a _ _ _) = a
 paperAcceptance (Case _ _ a _ _) = a
 expectedAcceptance (Case _ _ _ a _) = a
 localSignatures (Case _ _ _ _ a) = a
-signatures :: ([] ( ((,) (String) (String)) ))
-signatures = ((:) ((,) "id" "forall a. a -> a") ((:) ((,) "choose" "forall a. a -> a -> a") ((:) ((,) "nil" "forall p. [] p") ((:) ((,) "ids" "[] (forall a. a -> a)") ((:) ((,) "auto" "(forall a. a -> a) -> (forall a. a -> a)") ((:) ((,) "auto'" "forall b. (forall a. a -> a) -> b -> b") ((:) ((,) "poly" "(forall a. a -> a) -> (,) Int Bool") ((:) ((,) "app" "forall a b. (a -> b) -> a -> b") ((:) ((,) "revapp" "forall a b. a -> (a -> b) -> b") ((:) ((,) "runST" "forall d. (forall s. ST s d) -> d") ((:) ((,) "argST" "forall s. ST s Int") ((:) ((,) "length" "forall p. [] p -> Int") ((:) ((,) "tail" "forall p. [] p -> [] p") ((:) ((,) "head" "forall p. [] p -> p") ((:) ((,) "single" "forall p. p -> [] p") ((:) ((,) "cons" "forall p. p -> [] p -> [] p") ((:) ((,) "append" "forall p. [] p -> [] p -> [] p") ((:) ((,) "inc" "Int -> Int") ((:) ((,) "map" "forall p q. (p -> q) -> [] p -> [] q") ((:) ((,) "compose" "forall a b c. (b -> c) -> (a -> b) -> a -> c") ((:) ((,) "pair" "forall a b. a -> b -> (,) a b") [])))))))))))))))))))))
+signatures :: [(String, String)]
+signatures = [("id", "forall a. a -> a"), ("choose", "forall a. a -> a -> a"), ("nil", "forall p. [] p"), ("ids", "[] (forall a. a -> a)"), ("auto", "(forall a. a -> a) -> (forall a. a -> a)"), ("auto'", "forall b. (forall a. a -> a) -> b -> b"), ("poly", "(forall a. a -> a) -> (,) Int Bool"), ("app", "forall a b. (a -> b) -> a -> b"), ("revapp", "forall a b. a -> (a -> b) -> b"), ("runST", "forall d. (forall s. ST s d) -> d"), ("argST", "forall s. ST s Int"), ("length", "forall p. [] p -> Int"), ("tail", "forall p. [] p -> [] p"), ("head", "forall p. [] p -> p"), ("single", "forall p. p -> [] p"), ("cons", "forall p. p -> [] p -> [] p"), ("append", "forall p. [] p -> [] p -> [] p"), ("inc", "Int -> Int"), ("map", "forall p q. (p -> q) -> [] p -> [] q"), ("compose", "forall a b c. (b -> c) -> (a -> b) -> a -> c"), ("pair", "forall a b. a -> b -> (,) a b")]
 
-cases :: ([] ( Case ))
-cases = (let { yes n e = (Case n e True True []) } in (let { no n e = (Case n e False False []) } in (let { given ss c = (Case (caseId c) (expression c) (paperAcceptance c) (expectedAcceptance c) ss) } in (let { etaSignatures = ((:) ((,) "k" "forall a. a -> [] a -> a") ((:) ((,) "h" "Int -> (forall a. a -> a)") ((:) ((,) "lst" "[] (forall a. Int -> a -> a)") []))) } in ((:) (yes "A1" "\\x y -> y") ((:) (yes "A2" "choose id") ((:) (yes "A3" "choose nil ids") ((:) (yes "A4" "\\(x :: forall a. a -> a) -> x x") ((:) (yes "A5" "id auto") ((:) (yes "A6" "id auto'") ((:) (yes "A7" "choose id auto") ((:) (Case (caseId (yes "A8" "choose id auto'")) (expression (yes "A8" "choose id auto'")) (paperAcceptance (yes "A8" "choose id auto'")) False (localSignatures (yes "A8" "choose id auto'"))) ((:) (given ((:) ((,) "f" "forall a. (a -> a) -> [] a -> a") []) (yes "A9" "f (choose id) ids")) ((:) (yes "A10.1" "poly id") ((:) (yes "A10.2" "poly (\\x -> x)") ((:) (yes "A10.3" "id poly (\\x -> x)") ((:) (given ((:) ((,) "k" "forall a. a -> [] a -> Int") ((:) ((,) "xs" "[] ((forall a. a -> a) -> (,) Int Bool)") [])) (no "A11" "k (\\f -> pair (f 1) (f True)) xs")) ((:) (yes "A12.1" "poly id") ((:) (yes "A12.2" "app poly id") ((:) (yes "A12.3" "revapp id poly") ((:) (yes "A13.1" "app runST argST") ((:) (yes "A13.2" "revapp argST runST") ((:) (yes "B1.1" "length ids") ((:) (yes "B1.2" "tail ids") ((:) (yes "B1.3" "head ids") ((:) (yes "B1.4" "single id") ((:) (yes "B2" "cons id ids") ((:) (yes "B3" "cons (\\x -> x) ids") ((:) (yes "B4" "append (single inc) (single id)") ((:) (yes "B5" "append (single id) ids") ((:) (yes "B6" "map poly (single id)") ((:) (yes "B7.1" "map head (single ids)") ((:) (yes "B7.2" "head ids True") ((:) (no "C1a" "\\f -> pair (f 1) (f True)") ((:) (yes "C1b" "\\(f :: forall a. a -> a) -> pair (f 1) (f True)") ((:) (given ((:) ((,) "g" "((forall a. a -> a) -> (,) Int Bool) -> Char") []) (no "C1c" "g (\\f -> pair (f 1) (f True))")) ((:) (given ((:) ((,) "r" "(forall a. a -> (forall b. b -> b)) -> Int") []) (yes "C2" "r (\\x y -> y)")) ((:) (given etaSignatures (no "E1a" "k h lst")) ((:) (given etaSignatures (yes "E1b" "k (\\x -> h x) lst")) ((:) (yes "E2a" "\\x -> poly x") ((:) (yes "E2b" "(\\x -> poly x) :: (forall a. a -> a) -> (,) Int Bool") ((:) (yes "E3a" "app poly id") ((:) (yes "E3b" "app (\\x -> poly x) id") ((:) (yes "E4a" "map poly ids") ((:) (yes "E4b" "map (\\x -> poly x) ids") ((:) (yes "E5a" "compose poly head") ((:) (yes "E5b" "\\xs -> poly (head xs)") [])))))))))))))))))))))))))))))))))))))))))))))))
+cases :: [Case]
+cases = (let { yes n e = (Case n e True True []) } in (let { no n e = (Case n e False False []) } in (let { given ss c = (Case (caseId c) (expression c) (paperAcceptance c) (expectedAcceptance c) ss) } in (let { etaSignatures = [("k", "forall a. a -> [] a -> a"), ("h", "Int -> (forall a. a -> a)"), ("lst", "[] (forall a. Int -> a -> a)")] } in (yes "A1" "\\x y -> y" : yes "A2" "choose id" : yes "A3" "choose nil ids" : yes "A4" "\\(x :: forall a. a -> a) -> x x" : yes "A5" "id auto" : yes "A6" "id auto'" : yes "A7" "choose id auto" : Case (caseId (yes "A8" "choose id auto'")) (expression (yes "A8" "choose id auto'")) (paperAcceptance (yes "A8" "choose id auto'")) False (localSignatures (yes "A8" "choose id auto'")) : given [("f", "forall a. (a -> a) -> [] a -> a")] (yes "A9" "f (choose id) ids") : yes "A10.1" "poly id" : yes "A10.2" "poly (\\x -> x)" : yes "A10.3" "id poly (\\x -> x)" : given [("k", "forall a. a -> [] a -> Int"), ("xs", "[] ((forall a. a -> a) -> (,) Int Bool)")] (no "A11" "k (\\f -> pair (f 1) (f True)) xs") : yes "A12.1" "poly id" : yes "A12.2" "app poly id" : yes "A12.3" "revapp id poly" : yes "A13.1" "app runST argST" : yes "A13.2" "revapp argST runST" : yes "B1.1" "length ids" : yes "B1.2" "tail ids" : yes "B1.3" "head ids" : yes "B1.4" "single id" : yes "B2" "cons id ids" : yes "B3" "cons (\\x -> x) ids" : yes "B4" "append (single inc) (single id)" : yes "B5" "append (single id) ids" : yes "B6" "map poly (single id)" : yes "B7.1" "map head (single ids)" : yes "B7.2" "head ids True" : no "C1a" "\\f -> pair (f 1) (f True)" : yes "C1b" "\\(f :: forall a. a -> a) -> pair (f 1) (f True)" : given [("g", "((forall a. a -> a) -> (,) Int Bool) -> Char")] (no "C1c" "g (\\f -> pair (f 1) (f True))") : given [("r", "(forall a. a -> (forall b. b -> b)) -> Int")] (yes "C2" "r (\\x y -> y)") : [given etaSignatures (no "E1a" "k h lst"), given etaSignatures (yes "E1b" "k (\\x -> h x) lst"), yes "E2a" "\\x -> poly x", yes "E2b" "(\\x -> poly x) :: (forall a. a -> a) -> (,) Int Bool", yes "E3a" "app poly id", yes "E3b" "app (\\x -> poly x) id", yes "E4a" "map poly ids", yes "E4b" "map (\\x -> poly x) ids", yes "E5a" "compose poly head", yes "E5b" "\\xs -> poly (head xs)"])))))
 
 -- Signature selection visits parseExpr output and legacy lexical names only.
 -- Resolved declarations and evidence cannot be identified by display hints.
@@ -30,29 +30,31 @@ freeNames e = let {
   reference :: String -> Set String;
   reference x =
     if S.elem eqString x
-      ((:) "$MLF.Primitive.fromString"
-        ((:) "$MLF.Primitive.>>="
-          ((:) "$MLF.Primitive.>>"
-            ((:) "$MLF.Primitive.fail" ((:) "$MLF.Primitive.==" [])))))
+      [ "$MLF.Primitive.fromString"
+      , "$MLF.Primitive.>>="
+      , "$MLF.Primitive.>>"
+      , "$MLF.Primitive.fail"
+      , "$MLF.Primitive.=="
+      ]
     then Set.empty else Set.singleton x;
-  bound :: SPattern -> [] String;
+  bound :: SPattern -> [String];
   bound (SLocalConstructorPattern _ _) = panic "Figure12 signature oracle received SLocalConstructorPattern";
   bound (SLocalVariablePattern _) = panic "Figure12 signature oracle received SLocalVariablePattern";
   bound (SLocalAsPattern _ _) = panic "Figure12 signature oracle received SLocalAsPattern";
   bound (SLocalAnnotatedPattern _ _) = panic "Figure12 signature oracle received SLocalAnnotatedPattern";
-  bound (SConstructorPattern _ ns) = S.concatMap (\n -> case n of { Just x -> (:) x []; _ -> [] }) ns;
-  bound (SDefaultPattern n) = case n of { Just x -> (:) x []; _ -> [] };
+  bound (SConstructorPattern _ ns) = S.concatMap (\n -> case n of { Just x -> [x]; _ -> [] }) ns;
+  bound (SDefaultPattern n) = case n of { Just x -> [x]; _ -> [] };
   bound (SNestedPattern _ ps) = H.concatMap bound ps;
-  bound (SAnnotatedPattern n _) = (:) n [];
+  bound (SAnnotatedPattern n _) = [n];
   bound (SIntPattern _) = [];
   bound (SStringPattern _) = [];
   bound (SBoolPattern _) = [];
   bound (SOverloadedStringPattern _ _ _) = [];
   bound (SIndexedStringPattern _ _ _) = [];
-  bound (SAsPattern n p) = (:) n (bound p);
+  bound (SAsPattern n p) = n : bound p;
   bound (SLazyPattern p) = bound p;
-  bound (SInfixPatternChain headPat items) = S.append (bound headPat) (H.concatMap (\((,) _ p) -> bound p) items);
-  bound (SRecordPattern _ fields) = H.concatMap (\((,) _ p) -> bound p) fields;
+  bound (SInfixPatternChain headPat items) = S.append (bound headPat) (H.concatMap (\(_, p) -> bound p) items);
+  bound (SRecordPattern _ fields) = H.concatMap (\(_, p) -> bound p) fields;
   references :: SPattern -> Set String;
   references (SLocalConstructorPattern _ _) = panic "Figure12 signature oracle received SLocalConstructorPattern";
   references (SLocalVariablePattern _) = panic "Figure12 signature oracle received SLocalVariablePattern";
@@ -63,8 +65,8 @@ freeNames e = let {
   references (SNestedPattern _ ps) = Set.unions (S.map references ps);
   references (SAsPattern _ p) = references p;
   references (SLazyPattern p) = references p;
-  references (SInfixPatternChain headPat items) = Set.union (references headPat) (Set.unions (S.map (\((,) _ p) -> references p) items));
-  references (SRecordPattern _ fields) = Set.unions (S.map (\((,) _ p) -> references p) fields);
+  references (SInfixPatternChain headPat items) = Set.union (references headPat) (Set.unions (S.map (\(_, p) -> references p) items));
+  references (SRecordPattern _ fields) = Set.unions (S.map (\(_, p) -> references p) fields);
   references _ = Set.empty
 } in case e of {
   SSourceDefinition body -> freeNames body;
@@ -95,38 +97,41 @@ freeNames e = let {
   SWanted _ candidates -> Set.fromList (S.map S.snd candidates);
   SChecked _ a -> freeNames a;
   SEquations equations -> Set.unions
-    (S.map (\((,) patterns body) ->
+    (S.map (\(patterns, body) ->
       Set.union
         (Set.difference (freeNames body) (Set.fromList (H.concatMap bound patterns)))
         (Set.unions (S.map references patterns))) equations);
   SDo _ _ -> freeNames (desugarDo e);
   SSharedBind pattern action continuation binding failure -> Set.unions
-    ((:) (freeNames action)
-      ((:) (Set.difference (freeNames continuation) (Set.fromList (bound pattern)))
-        ((:) (freeNames binding) ((:) (freeNames failure) ((:) (references pattern) [])))));
+    [ freeNames action
+    , Set.difference (freeNames continuation) (Set.fromList (bound pattern))
+    , freeNames binding
+    , freeNames failure
+    , references pattern
+    ];
   SInfixChain headExpr items -> Set.union (freeNames headExpr)
-    (Set.unions (S.map (\((,) (SInfixItem op isCon _) rhs) ->
+    (Set.unions (S.map (\(SInfixItem op isCon _, rhs) ->
       Set.union (if isCon then Set.empty else reference op) (freeNames rhs)) items));
   SLeftSection lhs (SInfixItem op isCon _) ->
     Set.union (freeNames lhs) (if isCon then Set.empty else reference op);
   SRightSection (SInfixItem op isCon _) rhs ->
     Set.union (if isCon then Set.empty else reference op) (freeNames rhs);
   SUnaryNeg inner -> freeNames inner;
-  SRecordConstruct _ fields -> Set.unions (S.map (\((,) _ val) -> freeNames val) fields);
-  SRecordUpdate base fields -> Set.union (freeNames base) (Set.unions (S.map (\((,) _ val) -> freeNames val) fields));
+  SRecordConstruct _ fields -> Set.unions (S.map (\(_, val) -> freeNames val) fields);
+  SRecordUpdate base fields -> Set.union (freeNames base) (Set.unions (S.map (\(_, val) -> freeNames val) fields));
   SGuard cond thn els -> Set.union (freeNames cond) (Set.union (freeNames thn) (freeNames els));
   SGuardFail -> Set.empty;
   SFixityScope _ body -> freeNames body;
   SLetRec ds b -> Set.difference
-    (Set.unions ((:) (freeNames b) (S.map (\((,,) _ _ a) -> freeNames a) ds)))
-    (Set.fromList (S.map (\((,,) n _ _) -> n) ds));
+    (Set.unions (freeNames b : S.map (\(_, _, a) -> freeNames a) ds))
+    (Set.fromList (S.map (\(n, _, _) -> n) ds));
   SCase a bs -> Set.union (freeNames a)
     (Set.unions (S.map (\(SAlternative p b) ->
       Set.union (Set.difference (freeNames b) (Set.fromList (bound p))) (references p)) bs))
 }
 
-assumptions :: Case -> Either String ([] ( ((,) (String) (String)) ))
-assumptions c = do { e <- (parseExpr (caseId c) (expression c)); (let { env = (Map.fromList (H.append signatures (localSignatures c))) } in (let { lookupSignature x = (case (Map.lookup x env) of { Nothing -> (Left (H.append "fixture has no signature for " x)); (Just s) -> (Right ((,) x s)) }) } in (S.mapM lookupSignature (Set.toAscList (freeNames e))))) }
+assumptions :: Case -> Either String [(String, String)]
+assumptions c = do { e <- (parseExpr (caseId c) (expression c)); (let { env = (Map.fromList (H.append signatures (localSignatures c))) } in (let { lookupSignature x = (case (Map.lookup x env) of { Nothing -> (Left (H.append "fixture has no signature for " x)); (Just s) -> (Right (x, s)) }) } in (S.mapM lookupSignature (Set.toAscList (freeNames e))))) }
 
 program :: Case -> Either String String
-program c = do { ss <- (assumptions c); (return (S.foldr (\((,) x s) e -> (H.append "\\(" (H.append x (H.append " :: " (H.append s (H.append ") -> " e)))))) (expression c) ss)) }
+program c = do { ss <- (assumptions c); (return (S.foldr (\(x, s) e -> (H.append "\\(" (H.append x (H.append " :: " (H.append s (H.append ") -> " e)))))) (expression c) ss)) }

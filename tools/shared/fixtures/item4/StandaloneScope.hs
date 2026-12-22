@@ -45,7 +45,7 @@ compileWith normalizer mode p = case normalizer mode p of
     T.Right (_,lowered) -> case C.finishCompilation lowered of
       T.Left e -> T.Left (C.prettyError e)
       T.Right c -> T.Right c
-  T.Right (T.Just ((,,) imported normalized _)) -> case Classes.lowerClassesWithImports imported normalized of
+  T.Right (T.Just (imported, normalized, _)) -> case Classes.lowerClassesWithImports imported normalized of
     T.Left e -> T.Left e
     T.Right lowered -> case C.finishCompilation lowered of
       T.Left e -> T.Left (C.prettyError e)
@@ -56,7 +56,7 @@ result mode p = case compile mode p of
     T.Left e -> T.Left e
     T.Right _ -> case R.prepare False (C.compiledTerm c) of
       T.Left e -> T.Left e
-      T.Right ((,) env _) -> R.evaluate env (R.REnv M.empty) (X.erase (C.compiledTerm c))
+      T.Right (env, _) -> R.evaluate env (R.REnv M.empty) (X.erase (C.compiledTerm c))
 announce label action = do { now <- getCurrentTime; putStrLn (show now++" BEGIN "++label); answer <- action; end <- getCurrentTime; putStrLn (show end++" END "++label); return answer }
 check label ok = if ok then putStrLn ("PASS "++label) else error ("FAIL "++label)
 integer label mode p expected = announce label $ case result mode p of
@@ -76,14 +76,14 @@ noChange label p = announce label $ case S.normalize T.ImplicitPrelude p of
   T.Left e -> error (label++": "++B.unpack e)
   _ -> error (label++": changed ordinary AST")
 abstract = T.SLam "x" (T.Just (ann (T.SArrow (ty "List" [ty "Int" []]) (ty "Pair" [ty "Bool" [],ty "Int" []])))) (v "x")
-localEq = T.SClassDecl "Eq" (ls [(,) "a" T.Star]) []
-  (ls [(,) "==" (T.SArrow (T.STVar "a") (T.SArrow (T.STVar "a") (ty "Int" [])))])
+localEq = T.SClassDecl "Eq" (ls [("a", T.Star)]) []
+  (ls [("==", T.SArrow (T.STVar "a") (T.SArrow (T.STVar "a") (ty "Int" [])))])
 localEqInstance = T.SInstanceDecl [] [] "Eq" (ls [ty "Int" []])
-  (ls [(,) "==" (lam "x" (lam "y" (lit 42)))])
-localMonad = T.SClassDecl "Monad" (ls [(,) "a" T.Star]) []
-  (ls [(,) "bind" (T.SArrow (T.STVar "a") (ty "Int" []))])
+  (ls [("==", lam "x" (lam "y" (lit 42)))])
+localMonad = T.SClassDecl "Monad" (ls [("a", T.Star)]) []
+  (ls [("bind", T.SArrow (T.STVar "a") (ty "Int" []))])
 localMonadInstance = T.SInstanceDecl [] [] "Monad" (ls [ty "Int" []])
-  (ls [(,) "bind" (lam "x" (lit 42))])
+  (ls [("bind", lam "x" (lit 42))])
 main = do
   hSetBuffering stdout LineBuffering
   args <- getArgs
@@ -196,7 +196,7 @@ allChecks = do
   let used = ["ModuleEntity"++show n | n<-[0..250::Int]] ++ ["moduleEntity"++show n | n<-[0..250::Int]]
       guarded = foldr (\name e -> T.SLam (str name) (T.Just (ann (ty name []))) e) (text "ok") used
   case S.normalize T.ImplicitPrelude (program guarded) of
-    T.Right (T.Just ((,,) imported _ _)) -> check "allocation avoids all binder and annotation names"
+    T.Right (T.Just (imported, _, _)) -> check "allocation avoids all binder and annotation names"
       (all (\n -> not (B.unpack n `elem` used)) (toList (Set.toList imported)))
     T.Left e -> error (B.unpack e)
     _ -> error "missing normalized allocation"
@@ -209,7 +209,7 @@ allChecks = do
         (withMarker (T.SCase (T.SAnn (T.SConstructor "MLFStackEvidence") (ann (ty "MLFStackEvidence" [])))
           (ls [T.SAlternative (T.SConstructorPattern "MLFStackEvidence" []) (lit 42)])))
   case S.normalize T.ImplicitPrelude privateProgram of
-    T.Right (T.Just ((,,) _ normalized display)) -> case normalized of
+    T.Right (T.Just (_, normalized, display)) -> case normalized of
       T.SClassProgram ds _ _ _ -> case toList ds of
         [T.DataDecl internal _ _] -> check "private local printed type name restored"
           (B.unpack (Modules.displayNames display internal)=="MLFStackEvidence" && internal/="MLFStackEvidence")
@@ -218,10 +218,10 @@ allChecks = do
     T.Left e -> error (B.unpack e)
     _ -> error "private declaration was not renamed"
   integer "local private type and constructor receive distinct identities" T.ImplicitPrelude privateProgram 42
-  let privateClass = T.SClassDecl "MLFHasCallStack" (ls [(,) "a" T.Star]) []
-        (ls [(,) "localStack" (T.SArrow (T.STVar "a") (ty "Int" []))])
+  let privateClass = T.SClassDecl "MLFHasCallStack" (ls [("a", T.Star)]) []
+        (ls [("localStack", T.SArrow (T.STVar "a") (ty "Int" []))])
       privateInstance = T.SInstanceDecl [] [] "MLFHasCallStack" (ls [ty "Int" []])
-        (ls [(,) "localStack" (lam "x" (lit 42))])
+        (ls [("localStack", lam "x" (lit 42))])
   integer "local managed-looking class is not compiler evidence" T.ImplicitPrelude
     (T.SClassProgram [] (ls [privateClass]) (ls [privateInstance])
       (withMarker (app (v "localStack") (lit 1)))) 42
@@ -249,4 +249,4 @@ allChecks = do
     (T.SProgram [ownTombstone] (withMarker ownTombstoneBody)) 42
   putStrLn "standalone scope controls passed"
 toList []=[]
-toList ((:) a as)=a:toList as
+toList (a : as)=a:toList as

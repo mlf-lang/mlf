@@ -8,7 +8,7 @@ module Main where {
   emit value = printInt (if value then 1 else 0);
   load file = do {
     result <- readByteFileOrError file 2097152;
-    case result of { (,) message input ->
+    case result of { (message, input) ->
       if eqString message "" then ioReturn input else panic message
     }
   };

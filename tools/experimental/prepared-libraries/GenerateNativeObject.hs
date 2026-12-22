@@ -20,19 +20,19 @@ module Main where {
   fatal message = do { putErr (message ++ "\n"); exitWith 1; panic "exitWith returned" };
   require :: forall a. Either String a -> IO a;
   require result = case result of { Left message -> fatal message; Right value -> ioReturn value };
-  emit :: Target.Target -> String -> [] Artifact.CrateObject -> (,) Int ((,) Prepared.LibraryObject Artifact.CrateObject) -> IO J.Json;
-  emit target directory objects ((,) index ((,) recorded object)) = do {
+  emit :: Target.Target -> String -> [Artifact.CrateObject] -> (Int, (Prepared.LibraryObject, Artifact.CrateObject)) -> IO J.Json;
+  emit target directory objects (index, (recorded, object)) = do {
     let {
           owner = Artifact.crateId (Artifact.objectInterface object);
           identity = Prepared.objectHash recorded;
           filename = "library-" ++ showInt index ++ ".o" };
     result <- Command.lowerLibraryObjectFor target (NCG.emitObjectFor target) identity (Native.prepareLibraryFromObjects identity objects object) >>= require;
     case result of {
-      Left reason -> ioReturn (J.object [(,) "contract" (J.set "status" (J.str "unsupported")
-        (J.set "reason" (J.str reason) (Command.nativeContractHeader owner identity))), (,) "object" J.Null]);
-      Right ((,) bytes contract) -> do {
+      Left reason -> ioReturn (J.object [("contract", J.set "status" (J.str "unsupported")
+        (J.set "reason" (J.str reason) (Command.nativeContractHeader owner identity))), ("object", J.Null)]);
+      Right (bytes, contract) -> do {
         Command.writeObject (directory ++ "/" ++ filename) bytes;
-        ioReturn (J.object [(,) "contract" (Command.nativeContract contract), (,) "object" (J.str filename)])
+        ioReturn (J.object [("contract", Command.nativeContract contract), ("object", J.str filename)])
       }
     }
   };
@@ -62,12 +62,12 @@ module Main where {
               (Artifact.crateId (Prepared.libraryInterface (fst entry))))) recorded) };
     rows <- mapM (emit target directory objects) (zip (range 0 (length providers - 1)) providers);
     writeFile manifest (J.render (J.object [
-      (,) "format" (J.str "MLF-NATIVE-INSTALLATION-1"),
-      (,) "identity" (J.str (Prepared.inputIdentity raw)),
-      (,) "export_abi" (J.str Native.nativeABI),
-      (,) "runtime_abi" (J.str Prepare.runtimeAbi),
-      (,) "backend" (J.str "mlf-ncg"),
-      (,) "codegen" (Build.objectFormatFor target),
-      (,) "providers" (J.array rows)]) ++ "\n")
+      ("format", J.str "MLF-NATIVE-INSTALLATION-1"),
+      ("identity", J.str (Prepared.inputIdentity raw)),
+      ("export_abi", J.str Native.nativeABI),
+      ("runtime_abi", J.str Prepare.runtimeAbi),
+      ("backend", J.str "mlf-ncg"),
+      ("codegen", Build.objectFormatFor target),
+      ("providers", J.array rows)]) ++ "\n")
   }
 }

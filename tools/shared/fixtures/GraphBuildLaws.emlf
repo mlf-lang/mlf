@@ -13,7 +13,7 @@ fail label = do { putErr ("FAIL graph build: " ++ label ++ "\n"); exitWith 1 }
 check :: String -> Int -> Int -> G.Build Int -> IO ()
 check label value fresh action = case G.runBuild (state 0) action of
  Left _ -> fail label
- Right ((,) actual graph) ->
+ Right (actual, graph) ->
   if actual == value && G.nextId graph == fresh && IM.null (G.nodes graph) && IM.null (G.links graph)
   then ioReturn () else fail label
 checkLeft :: String -> G.Build Int -> IO ()
@@ -38,11 +38,11 @@ main = do
  check "associativity left" 11 5 (bind (bind (pure 5) f) g)
  check "associativity right" 11 5 (bind (pure 5) (\x -> bind (f x) g))
  check "put/get" 7 7 (do { G.put (state 7); graph <- G.get; return (G.nextId graph) })
- check "applicative function-before-argument" 8 9 ((<*>) functionAction argumentAction)
+ check "applicative function-before-argument" 8 9 (functionAction <*> argumentAction)
  checkLeft "bind short circuit" (bind (G.lift (Left "stop" :: Either String Int)) (\_ -> panic "continuation evaluated"))
- checkLeft "applicative short circuit" ((<*>) (G.lift (Left "stop" :: Either String (Int -> Int))) (panic "argument action evaluated" :: G.Build Int))
+ checkLeft "applicative short circuit" (G.lift (Left "stop" :: Either String (Int -> Int)) <*> (panic "argument action evaluated" :: G.Build Int))
  check "lazy functor payload" 42 0 (fmap (\_ -> 42) (pure (panic "payload evaluated" :: Int)))
- check "lazy applicative payload" 42 0 ((<*>) (pure (\_ -> 42)) (pure (panic "argument payload evaluated" :: Int)))
+ check "lazy applicative payload" 42 0 (pure (\_ -> 42) <*> pure (panic "argument payload evaluated" :: Int))
  case S.mapOptional (\_ -> panic "Nothing mapper evaluated") (Nothing :: Maybe Int) of
   Nothing -> ioReturn ()
   Just _ -> fail "Nothing mapping"

@@ -17,7 +17,7 @@ module MLF.PreparedNativeData
   manifestPath = "";
   manifestSHA :: String;
   manifestSHA = "";
-  objectPaths :: [] ((,) String String);
+  objectPaths :: [(String, String)];
   objectPaths = [];
   targetTriple :: String;
   targetTriple = "";

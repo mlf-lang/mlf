@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module MLF.CrateNativeCommand
   ( Plan,
@@ -560,7 +561,7 @@ protectObject output paths = do
 
 emitLibraryRetaining snapshots load =
   emitLibrarySnapshot
-    (do loaded <- load; ioReturn (L.mapEither ((,) snapshots) loaded))
+    (do loaded <- load; ioReturn (L.mapEither (snapshots,) loaded))
 
 emitLibrarySnapshot =
   libraryRetaining
@@ -883,7 +884,7 @@ buildDependenciesUsing produce templates pins headers load initial =
             Left message -> ioReturn (Left message)
             Right body -> do
               later <- allBodies rest
-              ioReturn (L.mapEither ((:) (row, body)) later)
+              ioReturn (L.mapEither ((row, body) :) later)
       run bodies loadedCrates = do
         case produce templates verify requests headers bodies root of
           Left message -> ioReturn (Left message)

@@ -35,11 +35,11 @@ module Bootstrap.RuntimeIR where {
     | CLam XName RuntimeRep CoreExpr
     | CApp CoreExpr CoreExpr
     | CLet XName RuntimeRep CoreExpr CoreExpr
-    | CLetRec ([] ((,,) XName RuntimeRep CoreExpr)) CoreExpr
-    | CJoin JoinKind XName ([] ((,) RuntimeRep XName)) CoreExpr CoreExpr
-    | CJoinRec JoinKind ([] ((,,) XName ([] ((,) RuntimeRep XName)) CoreExpr)) CoreExpr
-    | CJump XName ([] CoreExpr)
-    | CCase CoreExpr (Maybe XName) RuntimeRep ([] CoreAlt)
+    | CLetRec [(XName, RuntimeRep, CoreExpr)] CoreExpr
+    | CJoin JoinKind XName [(RuntimeRep, XName)] CoreExpr CoreExpr
+    | CJoinRec JoinKind [(XName, [(RuntimeRep, XName)], CoreExpr)] CoreExpr
+    | CJump XName [CoreExpr]
+    | CCase CoreExpr (Maybe XName) RuntimeRep [CoreAlt]
     | CInt Int
     | CDouble Double
     | CBool Bool
@@ -50,23 +50,23 @@ module Bootstrap.RuntimeIR where {
 
   -- Unit-level read-only constructor metadata (arity, strictness bits,
   -- monomorphic field representations) and $strict$ wrapper lookup table.
-  data ConInfo = ConInfo Int ([] Bool) ([] RuntimeRep);
+  data ConInfo = ConInfo Int [Bool] [RuntimeRep];
 
-  data ConTable = ConTable (Map String ConInfo) (Map String ((,) String ([] Bool)));
+  data ConTable = ConTable (Map String ConInfo) (Map String (String, [Bool]));
 
   conInfoArity :: ConInfo -> Int;
   conInfoArity (ConInfo arity _ _) = arity;
 
-  conInfoStrictBits :: ConInfo -> [] Bool;
+  conInfoStrictBits :: ConInfo -> [Bool];
   conInfoStrictBits (ConInfo _ strictBits _) = strictBits;
 
-  conInfoFieldReps :: ConInfo -> [] RuntimeRep;
+  conInfoFieldReps :: ConInfo -> [RuntimeRep];
   conInfoFieldReps (ConInfo _ _ fieldReps) = fieldReps;
 
   conTableInfos :: ConTable -> Map String ConInfo;
   conTableInfos (ConTable infos _) = infos;
 
-  conTableWrappers :: ConTable -> Map String ((,) String ([] Bool));
+  conTableWrappers :: ConTable -> Map String (String, [Bool]);
   conTableWrappers (ConTable _ wrappers) = wrappers;
 
   emptyConTable :: ConTable;
@@ -86,14 +86,14 @@ module Bootstrap.RuntimeIR where {
       _ -> RepPtr
     };
 
-  dataDeclConstructors :: DataDecl -> [] ConstructorDecl;
+  dataDeclConstructors :: DataDecl -> [ConstructorDecl];
   dataDeclConstructors decl =
     case decl of {
       DataDecl _ _ ctors -> ctors;
       DataDeclK _ _ ctors -> ctors
     };
 
-  buildConTable :: [] DataDecl -> Map String ([] Bool) -> Map String ((,) String ([] Bool)) -> ConTable;
+  buildConTable :: [DataDecl] -> Map String [Bool] -> Map String (String, [Bool]) -> ConTable;
   buildConTable decls strictByCtor wrappers =
     let {
       addCtor acc (ConstructorDecl cname fields) =
@@ -117,7 +117,7 @@ module Bootstrap.RuntimeIR where {
           decls;
       withExtraStrict =
         L.foldlStrict
-          (\acc ((,) cname bits) ->
+          (\acc (cname, bits) ->
              if M.member compareString cname acc
              then acc
              else let {
@@ -128,12 +128,12 @@ module Bootstrap.RuntimeIR where {
           (M.toList strictByCtor)
     } in ConTable withExtraStrict wrappers;
 
-  mergeConTableStrict :: Map String ([] Bool) -> ConTable -> ConTable;
+  mergeConTableStrict :: Map String [Bool] -> ConTable -> ConTable;
   mergeConTableStrict extraStrict (ConTable infos wrappers) =
     if M.null extraStrict
     then ConTable infos wrappers
     else let {
-      mergeOne acc ((,) cname bits) =
+      mergeOne acc (cname, bits) =
         case M.lookup compareString cname acc of {
           Nothing ->
             let {
@@ -168,7 +168,7 @@ module Bootstrap.RuntimeIR where {
       Just (ConInfo _ bits _) -> L.fromMaybe False (L.at idx bits)
     };
 
-  lookupConWrapper :: ConTable -> String -> Maybe ((,) String ([] Bool));
+  lookupConWrapper :: ConTable -> String -> Maybe (String, [Bool]);
   lookupConWrapper (ConTable _ wrappers) key = M.lookup compareString key wrappers;
 
   xNameId :: XName -> Int;
@@ -188,7 +188,7 @@ module Bootstrap.RuntimeIR where {
          then 0
          else 1;
 
-  patternNames :: XPattern -> [] XName;
+  patternNames :: XPattern -> [XName];
   patternNames pat =
     case pat of {
       XConstructorPattern _ ns -> L.catMaybes ns;
@@ -197,45 +197,45 @@ module Bootstrap.RuntimeIR where {
 
   equalMaybeName :: Maybe XName -> Maybe XName -> Bool;
   equalMaybeName left right =
-    case (,) left right of {
-      (,) Nothing Nothing -> True;
-      (,) (Just a) (Just b) -> eqXName a b;
+    case (left, right) of {
+      (Nothing, Nothing) -> True;
+      (Just a, Just b) -> eqXName a b;
       _ -> False
     };
 
-  equalList :: forall a. (a -> a -> Bool) -> [] a -> [] a -> Bool;
+  equalList :: forall a. (a -> a -> Bool) -> [a] -> [a] -> Bool;
   equalList eq xs ys =
-    case (,) xs ys of {
-      (,) [] [] -> True;
-      (,) ((:) a as) ((:) b bs) -> eq a b && equalList eq as bs;
+    case (xs, ys) of {
+      ([], []) -> True;
+      (a : as, b : bs) -> eq a b && equalList eq as bs;
       _ -> False
     };
 
   equalPattern :: XPattern -> XPattern -> Bool;
   equalPattern left right =
-    case (,) left right of {
-      (,) (XConstructorPattern c ns) (XConstructorPattern d ms) ->
+    case (left, right) of {
+      (XConstructorPattern c ns, XConstructorPattern d ms) ->
         eqString c d && equalList equalMaybeName ns ms;
-      (,) (XDefaultPattern n) (XDefaultPattern m) -> equalMaybeName n m;
+      (XDefaultPattern n, XDefaultPattern m) -> equalMaybeName n m;
       _ -> False
     };
 
   eqRuntimeRep :: RuntimeRep -> RuntimeRep -> Bool;
   eqRuntimeRep left right =
-    case (,) left right of {
-      (,) RepPtr RepPtr -> True;
-      (,) RepInt RepInt -> True;
-      (,) RepDouble RepDouble -> True;
-      (,) RepBool RepBool -> True;
+    case (left, right) of {
+      (RepPtr, RepPtr) -> True;
+      (RepInt, RepInt) -> True;
+      (RepDouble, RepDouble) -> True;
+      (RepBool, RepBool) -> True;
       _ -> False
     };
 
   eqJoinKind :: JoinKind -> JoinKind -> Bool;
   eqJoinKind left right =
-    case (,) left right of {
-      (,) JoinPure JoinPure -> True;
-      (,) JoinST JoinST -> True;
-      (,) JoinIO JoinIO -> True;
+    case (left, right) of {
+      (JoinPure, JoinPure) -> True;
+      (JoinST, JoinST) -> True;
+      (JoinIO, JoinIO) -> True;
       _ -> False
     };
 
@@ -246,9 +246,9 @@ module Bootstrap.RuntimeIR where {
   equalCoreWith eqPrim checkRep =
     let {
       eqRep r1 r2 = L.not checkRep || eqRuntimeRep r1 r2;
-      eqJoinParam ((,) r1 n1) ((,) r2 n2) = eqRep r1 r2 && eqXName n1 n2;
-      eqLetRecDef ((,,) n1 r1 e1) ((,,) n2 r2 e2) = eqXName n1 n2 && eqRep r1 r2 && go e1 e2;
-      eqJoinRecDef ((,,) n1 ps1 e1) ((,,) n2 ps2 e2) =
+      eqJoinParam (r1, n1) (r2, n2) = eqRep r1 r2 && eqXName n1 n2;
+      eqLetRecDef (n1, r1, e1) (n2, r2, e2) = eqXName n1 n2 && eqRep r1 r2 && go e1 e2;
+      eqJoinRecDef (n1, ps1, e1) (n2, ps2, e2) =
         eqXName n1 n2 && equalList eqJoinParam ps1 ps2 && go e1 e2;
       eqAlt (CoreAlt p1 b1) (CoreAlt p2 b2) = equalPattern p1 p2 && go b1 b2;
       go a b =
@@ -342,10 +342,10 @@ module Bootstrap.RuntimeIR where {
     } in go;
 
   -- Multi-parameter / multi-argument convenience constructors (O(k), zero L.append).
-  mkLam :: [] ((,) XName RuntimeRep) -> CoreExpr -> CoreExpr;
-  mkLam params body = L.foldr (\((,) n rep) acc -> CLam n rep acc) body params;
+  mkLam :: [(XName, RuntimeRep)] -> CoreExpr -> CoreExpr;
+  mkLam params body = L.foldr (\(n, rep) acc -> CLam n rep acc) body params;
 
-  mkApp :: CoreExpr -> [] CoreExpr -> CoreExpr;
+  mkApp :: CoreExpr -> [CoreExpr] -> CoreExpr;
   mkApp fn args = L.foldlStrict CApp fn args;
 
   -- Single-step O(1) application used by X.erase and Constraint.eraseSourceWith
@@ -357,7 +357,7 @@ module Bootstrap.RuntimeIR where {
       _ -> CApp fn arg
     };
 
-  mkLetRec :: [] ((,,) XName RuntimeRep CoreExpr) -> CoreExpr -> CoreExpr;
+  mkLetRec :: [(XName, RuntimeRep, CoreExpr)] -> CoreExpr -> CoreExpr;
   mkLetRec defs body =
     case defs of {
       [] -> body;
@@ -368,76 +368,76 @@ module Bootstrap.RuntimeIR where {
   -- to WHNF before evaluating second.
   mkSeqCore :: RuntimeRep -> CoreExpr -> CoreExpr -> CoreExpr;
   mkSeqCore resRep first second =
-    CCase first Nothing resRep ((:) (CoreAlt (XDefaultPattern Nothing) second) []);
+    CCase first Nothing resRep [CoreAlt (XDefaultPattern Nothing) second];
 
-  isSeqCore :: CoreExpr -> Maybe ((,) CoreExpr CoreExpr);
+  isSeqCore :: CoreExpr -> Maybe (CoreExpr, CoreExpr);
   isSeqCore expr =
     case expr of {
-      CCase scrut Nothing _ ((:) (CoreAlt (XDefaultPattern Nothing) body) []) ->
-        Just ((,) scrut body);
+      CCase scrut Nothing _ [CoreAlt (XDefaultPattern Nothing) body] ->
+        Just (scrut, body);
       _ -> Nothing
     };
 
   -- Eliminate any leading default alternative lazily (matching surface XCase
   -- and Bootstrap.Runtime semantics where a leading default ignores scrutinee
   -- evaluation and any unreachable trailing arms).
-  mkCaseFromAltsWithScrutRep :: CoreExpr -> RuntimeRep -> RuntimeRep -> [] CoreAlt -> CoreExpr;
+  mkCaseFromAltsWithScrutRep :: CoreExpr -> RuntimeRep -> RuntimeRep -> [CoreAlt] -> CoreExpr;
   mkCaseFromAltsWithScrutRep scrut scrutRep resRep alts =
     case alts of {
-      (:) (CoreAlt (XDefaultPattern Nothing) body) _ -> body;
-      (:) (CoreAlt (XDefaultPattern (Just n)) body) _ -> CLet n scrutRep scrut body;
+      CoreAlt (XDefaultPattern Nothing) body : _ -> body;
+      CoreAlt (XDefaultPattern (Just n)) body : _ -> CLet n scrutRep scrut body;
       _ -> CCase scrut Nothing resRep alts
     };
 
-  mkCaseFromAlts :: CoreExpr -> RuntimeRep -> [] CoreAlt -> CoreExpr;
+  mkCaseFromAlts :: CoreExpr -> RuntimeRep -> [CoreAlt] -> CoreExpr;
   mkCaseFromAlts scrut resRep alts =
     mkCaseFromAltsWithScrutRep scrut RepPtr resRep alts;
 
   -- Strict O(k) tail-accumulating spine peelers (zero L.append).
-  collectApplications :: [] CoreExpr -> CoreExpr -> (,) CoreExpr ([] CoreExpr);
+  collectApplications :: [CoreExpr] -> CoreExpr -> (CoreExpr, [CoreExpr]);
   collectApplications acc expr =
     case expr of {
-      CApp fn arg -> collectApplications ((:) arg acc) fn;
-      _ -> (,) expr acc
+      CApp fn arg -> collectApplications (arg : acc) fn;
+      _ -> (expr, acc)
     };
 
-  applications :: CoreExpr -> (,) CoreExpr ([] CoreExpr);
+  applications :: CoreExpr -> (CoreExpr, [CoreExpr]);
   applications = collectApplications [];
 
-  lambdasWithRep :: CoreExpr -> (,) ([] ((,) XName RuntimeRep)) CoreExpr;
+  lambdasWithRep :: CoreExpr -> ([(XName, RuntimeRep)], CoreExpr);
   lambdasWithRep =
     let {
       go acc expr =
         case expr of {
-          CLam n rep body -> go ((:) ((,) n rep) acc) body;
-          _ -> (,) (L.reverse acc) expr
+          CLam n rep body -> go ((n, rep) : acc) body;
+          _ -> (L.reverse acc, expr)
         }
     } in go [];
 
-  lambdas :: CoreExpr -> (,) ([] XName) CoreExpr;
+  lambdas :: CoreExpr -> ([XName], CoreExpr);
   lambdas =
     let {
       go acc expr =
         case expr of {
-          CLam n _ body -> go ((:) n acc) body;
-          _ -> (,) (L.reverse acc) expr
+          CLam n _ body -> go (n : acc) body;
+          _ -> (L.reverse acc, expr)
         }
     } in go [];
 
-  subterms :: CoreExpr -> [] CoreExpr;
+  subterms :: CoreExpr -> [CoreExpr];
   subterms expr =
     case expr of {
-      CLam _ _ body -> (:) body [];
-      CApp fn arg -> (:) fn ((:) arg []);
-      CLet _ _ rhs body -> (:) rhs ((:) body []);
+      CLam _ _ body -> [body];
+      CApp fn arg -> [fn, arg];
+      CLet _ _ rhs body -> [rhs, body];
       CLetRec defs body ->
-        L.snoc (L.map (\((,,) _ _ rhs) -> rhs) defs) body;
-      CJoin _ _ _ rhs body -> (:) rhs ((:) body []);
+        L.snoc (L.map (\(_, _, rhs) -> rhs) defs) body;
+      CJoin _ _ _ rhs body -> [rhs, body];
       CJoinRec _ defs body ->
-        L.snoc (L.map (\((,,) _ _ rhs) -> rhs) defs) body;
+        L.snoc (L.map (\(_, _, rhs) -> rhs) defs) body;
       CJump _ args -> args;
       CCase scrut _ _ alts ->
-        (:) scrut (L.map (\(CoreAlt _ body) -> body) alts);
+        scrut : L.map (\(CoreAlt _ body) -> body) alts;
       CVar _ -> [];
       CInt _ -> [];
       CDouble _ -> [];
@@ -455,10 +455,10 @@ module Bootstrap.RuntimeIR where {
       CApp fn arg -> CApp (f fn) (f arg);
       CLet n rep rhs body -> CLet n rep (f rhs) (f body);
       CLetRec defs body ->
-        CLetRec (L.map (\((,,) n rep rhs) -> (,,) n rep (f rhs)) defs) (f body);
+        CLetRec (L.map (\(n, rep, rhs) -> (n, rep, f rhs)) defs) (f body);
       CJoin k n ps rhs body -> CJoin k n ps (f rhs) (f body);
       CJoinRec k defs body ->
-        CJoinRec k (L.map (\((,,) n ps rhs) -> (,,) n ps (f rhs)) defs) (f body);
+        CJoinRec k (L.map (\(n, ps, rhs) -> (n, ps, f rhs)) defs) (f body);
       CJump n args -> CJump n (L.map f args);
       CCase scrut mb rep alts ->
         CCase (f scrut) mb rep (L.map (\(CoreAlt pat body) -> CoreAlt pat (f body)) alts);
@@ -479,18 +479,18 @@ module Bootstrap.RuntimeIR where {
       go work =
         case work of {
           [] -> False;
-          (:) expr rest ->
+          expr : rest ->
             case expr of {
               CJoin _ _ _ _ _ -> True;
               CJoinRec _ _ _ -> True;
               CJump _ _ -> True;
-              CLam _ _ body -> go ((:) body rest);
-              CApp fn arg -> go ((:) fn ((:) arg rest));
-              CLet _ _ rhs body -> go ((:) rhs ((:) body rest));
+              CLam _ _ body -> go (body : rest);
+              CApp fn arg -> go (fn : arg : rest);
+              CLet _ _ rhs body -> go (rhs : body : rest);
               CLetRec defs body ->
-                go (L.foldr (\((,,) _ _ rhs) acc -> (:) rhs acc) ((:) body rest) defs);
+                go (L.foldr (\(_, _, rhs) acc -> rhs : acc) (body : rest) defs);
               CCase scrut _ _ alts ->
-                go ((:) scrut (L.foldr (\(CoreAlt _ body) acc -> (:) body acc) rest alts));
+                go (scrut : L.foldr (\(CoreAlt _ body) acc -> body : acc) rest alts);
               CVar _ -> go rest;
               CInt _ -> go rest;
               CDouble _ -> go rest;
@@ -501,7 +501,7 @@ module Bootstrap.RuntimeIR where {
               CHole _ -> go rest
             }
         }
-    } in go ((:) root []);
+    } in go [root];
 
   hasJoinRec :: CoreExpr -> Bool;
   hasJoinRec root =
@@ -509,18 +509,18 @@ module Bootstrap.RuntimeIR where {
       go work =
         case work of {
           [] -> False;
-          (:) expr rest ->
+          expr : rest ->
             case expr of {
               CJoinRec _ _ _ -> True;
-              CJoin _ _ _ rhs body -> go ((:) rhs ((:) body rest));
+              CJoin _ _ _ rhs body -> go (rhs : body : rest);
               CJump _ args -> go (L.append args rest);
-              CLam _ _ body -> go ((:) body rest);
-              CApp fn arg -> go ((:) fn ((:) arg rest));
-              CLet _ _ rhs body -> go ((:) rhs ((:) body rest));
+              CLam _ _ body -> go (body : rest);
+              CApp fn arg -> go (fn : arg : rest);
+              CLet _ _ rhs body -> go (rhs : body : rest);
               CLetRec defs body ->
-                go (L.foldr (\((,,) _ _ rhs) acc -> (:) rhs acc) ((:) body rest) defs);
+                go (L.foldr (\(_, _, rhs) acc -> rhs : acc) (body : rest) defs);
               CCase scrut _ _ alts ->
-                go ((:) scrut (L.foldr (\(CoreAlt _ body) acc -> (:) body acc) rest alts));
+                go (scrut : L.foldr (\(CoreAlt _ body) acc -> body : acc) rest alts);
               CVar _ -> go rest;
               CInt _ -> go rest;
               CDouble _ -> go rest;
@@ -531,7 +531,7 @@ module Bootstrap.RuntimeIR where {
               CHole _ -> go rest
             }
         }
-    } in go ((:) root []);
+    } in go [root];
 
   -- Zero-heap-allocation direct recursive node budget query (depth <= budget <= 128,
   -- 1:1 equivalent to former binary XErased accounting).
@@ -556,7 +556,7 @@ module Bootstrap.RuntimeIR where {
                     then b
                     else case ds of {
                            [] -> remainingSize b body;
-                           (:) ((,,) _ _ rhs) rest -> goDefs (remainingSize b rhs) rest
+                           (_, _, rhs) : rest -> goDefs (remainingSize b rhs) rest
                          }
                 } in goDefs next defs;
               CJoin _ _ _ rhs body ->
@@ -569,7 +569,7 @@ module Bootstrap.RuntimeIR where {
                     then b
                     else case ds of {
                            [] -> remainingSize b body;
-                           (:) ((,,) _ _ rhs) rest -> goDefs (remainingSize b rhs) rest
+                           (_, _, rhs) : rest -> goDefs (remainingSize b rhs) rest
                          }
                 } in goDefs next defs;
               CJump _ args ->
@@ -579,7 +579,7 @@ module Bootstrap.RuntimeIR where {
                     then b
                     else case xs of {
                            [] -> b;
-                           (:) a rest -> goArgs (remainingSize b a) rest
+                           a : rest -> goArgs (remainingSize b a) rest
                          }
                 } in goArgs next args;
               CCase scrut _ _ alts ->
@@ -589,7 +589,7 @@ module Bootstrap.RuntimeIR where {
                     then b
                     else case xs of {
                            [] -> b;
-                           (:) (CoreAlt _ body) rest -> goAlts (remainingSize b body) rest
+                           CoreAlt _ body : rest -> goAlts (remainingSize b body) rest
                          };
                   afterScrut = remainingSize next scrut
                 } in goAlts afterScrut alts;
@@ -618,52 +618,49 @@ module Bootstrap.RuntimeIR where {
       go found work =
         case work of {
           [] -> found;
-          (:) (FreeWork scope expr) rest ->
+          FreeWork scope expr : rest ->
             case expr of {
               CVar n -> go (record n scope found) rest;
-              CLam n _ body -> go found ((:) (FreeWork (addId n scope) body) rest);
+              CLam n _ body -> go found (FreeWork (addId n scope) body : rest);
               CApp fn arg ->
-                go found ((:) (FreeWork scope fn) ((:) (FreeWork scope arg) rest));
+                go found (FreeWork scope fn : FreeWork scope arg : rest);
               CLet n _ rhs body ->
                 go found
-                  ((:) (FreeWork scope rhs)
-                     ((:) (FreeWork (addId n scope) body) rest));
+                  (FreeWork scope rhs : FreeWork (addId n scope) body : rest);
               CLetRec defs body ->
                 let {
-                  inside = L.foldlStrict (\acc ((,,) n _ _) -> addId n acc) scope defs
+                  inside = L.foldlStrict (\acc (n, _, _) -> addId n acc) scope defs
                 } in
                 go found
-                  ((:) (FreeWork inside body)
-                     (L.foldr (\((,,) _ _ rhs) acc -> (:) (FreeWork inside rhs) acc) rest defs));
+                  (FreeWork inside body : L.foldr (\(_, _, rhs) acc -> FreeWork inside rhs : acc) rest defs);
               CJoin _ j params rhs body ->
                 let {
-                  rhsScope = L.foldlStrict (\acc ((,) _ n) -> addId n acc) scope params;
+                  rhsScope = L.foldlStrict (\acc (_, n) -> addId n acc) scope params;
                   bodyScope = addId j scope
                 } in
                 go found
-                  ((:) (FreeWork rhsScope rhs)
-                     ((:) (FreeWork bodyScope body) rest));
+                  (FreeWork rhsScope rhs : FreeWork bodyScope body : rest);
               CJoinRec _ defs body ->
                 let {
-                  bodyScope = L.foldlStrict (\acc ((,,) j _ _) -> addId j acc) scope defs;
-                  pushDef ((,,) _ params rhs) acc =
+                  bodyScope = L.foldlStrict (\acc (j, _, _) -> addId j acc) scope defs;
+                  pushDef (_, params, rhs) acc =
                     let {
-                      rhsScope = L.foldlStrict (\s ((,) _ n) -> addId n s) bodyScope params
-                    } in (:) (FreeWork rhsScope rhs) acc
+                      rhsScope = L.foldlStrict (\s (_, n) -> addId n s) bodyScope params
+                    } in FreeWork rhsScope rhs : acc
                 } in
-                go found ((:) (FreeWork bodyScope body) (L.foldr pushDef rest defs));
+                go found (FreeWork bodyScope body : L.foldr pushDef rest defs);
               CJump j args ->
                 go (record j scope found)
-                  (L.foldr (\arg acc -> (:) (FreeWork scope arg) acc) rest args);
+                  (L.foldr (\arg acc -> FreeWork scope arg : acc) rest args);
               CCase scrut mb _ alts ->
                 let {
                   altBase = case mb of { Nothing -> scope; Just n -> addId n scope };
                   pushAlt (CoreAlt pat body) acc =
                     let {
                       patScope = L.foldlStrict (\s n -> addId n s) altBase (patternNames pat)
-                    } in (:) (FreeWork patScope body) acc
+                    } in FreeWork patScope body : acc
                 } in
-                go found ((:) (FreeWork scope scrut) (L.foldr pushAlt rest alts));
+                go found (FreeWork scope scrut : L.foldr pushAlt rest alts);
               CInt _ -> go found rest;
               CDouble _ -> go found rest;
               CBool _ -> go found rest;
@@ -673,5 +670,5 @@ module Bootstrap.RuntimeIR where {
               CHole _ -> go found rest
             }
         }
-    } in S.fromDistinctAscList (IM.elems (go IM.empty ((:) (FreeWork IS.empty root) [])));
+    } in S.fromDistinctAscList (IM.elems (go IM.empty [FreeWork IS.empty root]));
 }

@@ -21,7 +21,7 @@ module FinalSyntaxChecks (run) where {
     };
     _ -> Left "unexpected finalized addition term"
   };
-  run :: Int -> Either String ((,) Int String);
+  run :: Int -> Either String (Int, String);
   run width = do {
     let { source = summedTerm 0 width; initial = Source.FinalSyntaxState M.empty M.empty 0 0 0 };
     graph <- Wire.planGraph Wire.defaultLimits [Structure.toXTerm source];
@@ -34,7 +34,7 @@ module FinalSyntaxChecks (run) where {
           term <- Source.finalSyntaxTerm normalized;
           answer <- sumTerm term;
           case visit (XIntTerm 0) of {
-            Left message -> Right ((,) answer message);
+            Left message -> Right (answer, message);
             Right _ -> Left "finalizer accepted a mismatched term and graph"
           }
         } else Left "finalizer changed the canonical root"

@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TupleSections #-}
 -- Test specification on the current join-free IO core, not a compiler entry.
 -- Exactness means syntax + names (including hints) + next identity. The
 -- authored IO comparison abstracts representations, and only those.
@@ -55,7 +56,7 @@ edges f e = case e of
   CCon _ -> pure e
   CHole _ -> pure e
  where
-  def (n,r,x) = (,,) n r <$> f x
+  def (n,r,x) = (n, r,) <$> f x
   alt (CoreAlt p x) = CoreAlt p <$> f x
 
 parts :: E -> [E]
@@ -131,7 +132,7 @@ rename g env e = case e of
     CLet n' r <$> rename g env rhs <*> rename g (Map.insert (key n) n' env) body
   CLetRec ds body -> do
     scope <- extend [n | (n,_,_) <- ds]
-    let copyDef (n,r,x) = (,,) (find scope n) r <$> rename g scope x
+    let copyDef (n,r,x) = (find scope n, r,) <$> rename g scope x
     CLetRec <$> traverse copyDef ds <*> rename g scope body
   CCase a T.Nothing r as ->
     CCase <$> rename g env a <*> pure T.Nothing <*> pure r <*> traverse copyAlt as

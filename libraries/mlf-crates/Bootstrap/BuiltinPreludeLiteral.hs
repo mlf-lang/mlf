@@ -733,6 +733,9 @@ assemblePieces constructor renderers serial = case collectPieces renderers seria
 listPieces renderers serial = case collectPieces renderers serial of
   (next, definitions, texts) -> TermPieces next definitions ("[" ++ L.intercalate "," texts ++ "]")
 
+tuplePieces renderers serial = case collectPieces renderers serial of
+  (next, definitions, texts) -> TermPieces next definitions ("(" ++ L.intercalate "," texts ++ ")")
+
 termPieces :: XTerm -> Int -> TermPieces
 termPieces value serial =
   let c = constantPiece
@@ -747,7 +750,7 @@ termPieces value serial =
         XLetRec definitions body ->
           assemblePieces
             "XLetRec"
-            [listPieces (L.map (\(n, ty, rhs) -> assemblePieces "(,,)" [c (name n), c (typeLiteral ty), child rhs]) definitions), child body]
+            [listPieces (L.map (\(n, ty, rhs) -> tuplePieces [c (name n), c (typeLiteral ty), child rhs]) definitions), child body]
         XCase body ty alternatives ->
           assemblePieces
             "XCase"

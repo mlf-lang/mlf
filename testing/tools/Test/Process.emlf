@@ -15,7 +15,7 @@ import qualified Test.Evidence as E
 import qualified Test.Expectation as X
 
 -- Process support is deliberately separate from the light in-process library.
-data Config = Config Int String String String ([] String) ([] String)
+data Config = Config Int String String String [String] [String]
 timeout (Config value _ _ _ _ _) = value
 work (Config _ value _ _ _ _) = value
 report (Config _ _ value _ _ _) = value
@@ -25,16 +25,16 @@ command (Config _ _ _ _ _ value) = value
 usage = "mlf-test --work-dir DIR [--timeout SECONDS] [--host-tool FILE] [--report FILE] [--list] [--filter TEXT] [--exact ID] [--tag TAG] [--format text|json] -- EXECUTABLE [PREFIX ARGS...]"
 ensure condition message = if condition then Right () else Left message
 natural text = stringLength text > 0 && S.all (\i -> let c = stringCodeAt text i in c >= 48 && c <= 57) (S.range 0 (stringLength text - 1))
-parse :: [] String -> Either String Config
+parse :: [String] -> Either String Config
 parse args = parseWith (Config 60 "" "" "" [] []) args
-parseWith :: Config -> [] String -> Either String Config
+parseWith :: Config -> [String] -> Either String Config
 parseWith (Config bound directory destination helper selectors _) args = case args of
-  (:) "--" argv -> do
+  "--" : argv -> do
     ensure (stringLength directory > 0 && S.not (S.null argv) && stringLength (S.head argv) > 0) usage
     ignored <- R.parse selectors
     Right (Config bound directory destination helper selectors argv)
-  (:) "--list" rest -> parseWith (Config bound directory destination helper (S.snoc selectors "--list") []) rest
-  (:) flag ((:) value rest) -> do
+  "--list" : rest -> parseWith (Config bound directory destination helper (S.snoc selectors "--list") []) rest
+  flag : value : rest -> do
     ensure (stringLength value > 0) "empty supervisor option"
     if
       | eqString flag "--timeout" -> do
@@ -45,7 +45,7 @@ parseWith (Config bound directory destination helper selectors _) args = case ar
       | eqString flag "--work-dir" -> parseWith (Config bound value destination helper selectors []) rest
       | eqString flag "--report" -> parseWith (Config bound directory value helper selectors []) rest
       | eqString flag "--host-tool" -> parseWith (Config bound directory destination value selectors []) rest
-      | S.elem eqString flag (O.words "--filter --exact --tag --format") -> parseWith (Config bound directory destination helper (S.append selectors ((:) flag ((:) value []))) []) rest
+      | S.elem eqString flag (O.words "--filter --exact --tag --format") -> parseWith (Config bound directory destination helper (S.append selectors [flag, value]) []) rest
       | otherwise -> Left usage
   _ -> Left usage
 
@@ -87,7 +87,7 @@ selectionFields expectedTotal expectedSelected value = do
   selected <- intField "selected" value
   scope <- textField "scope" value
   ensure (total == expectedTotal && selected == expectedSelected && eqString scope (R.scope total selected)) "incorrect inventory or selection counts"
-parseInventory :: String -> Either String ([] C.Case)
+parseInventory :: String -> Either String [C.Case]
 parseInventory text = do
   rows <- parseRows text
   ensure (S.length rows == 1) "inventory must contain one event"
@@ -121,7 +121,7 @@ validateStart total entry value = do
   event "start" value
   selectionFields total 1 value
   identities <- stringsField "ids" value
-  ensure (S.eqList eqString identities ((:) (C.id entry) [])) "child start selected a different test"
+  ensure (S.eqList eqString identities [C.id entry]) "child start selected a different test"
 validateResult entry value = do
   event "case" value
   actual <- descriptor value
@@ -153,9 +153,9 @@ validateChildReport total entry code text = do
   ensure (code == (if success then 0 else 1)) "child report contradicts its process exit status"
   Right result
 incompleteChild total entry text = if stringLength (O.trim text) == 0 then True else case parseRows text of
-  Right ((:) start []) -> case validateStart total entry start of { Right () -> True; Left _ -> False }
+  Right [start] -> case validateStart total entry start of { Right () -> True; Left _ -> False }
   _ -> False
-outcome status message = J.Object ((:) ((,) "status" (J.str status)) ((:) ((,) "message" (J.str message)) []))
+outcome status message = J.Object [("status", J.str status), ("message", J.str message)]
 -- Typed interpretation of the same validated v1 observations. In particular,
 -- cancellation is not a crash and neither can satisfy an expected rejection.
 classifyTyped :: Int -> C.Case -> Either String J.Json -> String -> T.Outcome
@@ -192,14 +192,14 @@ classify total entry measured text =
 -- The legacy helper reaps its leader and kills the process group, but has no
 -- explicit cleanup/join event. Retain that distinction instead of inventing a
 -- successful cleanup receipt or a qualification claim from exit status alone.
-rawJson (D.Raw path digest kind) = J.Object ((:) ((,) "path" (J.str path)) ((:) ((,) "digest" (J.str digest)) ((:) ((,) "kind" (J.str kind)) [])))
+rawJson (D.Raw path digest kind) = J.Object [("path", J.str path), ("digest", J.str digest), ("kind", J.str kind)]
 rawFile directory name = do
   let path = directory ++ "/" ++ name
   present <- fileExists path
   if present then do { digest <- fileDigest path; return (Just (D.Raw path digest name)) } else return Nothing
 rawEvidence directory = do
   files <- S.mapM (rawFile directory) (O.words "stdout stderr measurement.json measurement.stderr report.jsonl")
-  return (S.concatMap (\item -> case item of { Just value -> (:) value []; Nothing -> [] }) files)
+  return (S.concatMap (\item -> case item of { Just value -> [value]; Nothing -> [] }) files)
 
 -- A v1 observation can be indexed by the v2 envelope but cannot supply the
 -- missing input identities or cleanup proof. The caller supplies authenticated
@@ -213,7 +213,7 @@ evidenceObservation result = X.Observation T.Runtime (case result of
   T.ProtocolError message -> X.BadProtocol message
   _ -> X.Infrastructure "unsupported v1 process outcome") (T.message result) (case result of { T.Pass -> True; _ -> False })
 pendingEvidence binding entry typed raw = E.Receipt 2 binding
-  ((:) (E.Started (C.id entry)) ((:) (E.Finished (C.id entry) (evidenceObservation typed)) [])) raw E.CleanupPending False
+  [E.Started (C.id entry), E.Finished (C.id entry) (evidenceObservation typed)] raw E.CleanupPending False
 
 -- Every invocation owns a fresh directory. Serialize only mktemp's shared
 -- stdout/stderr transport files, not test execution or independent invocations.
@@ -221,7 +221,7 @@ newRun directory = do
   O.mkdir directory
   base <- canonicalPath directory
   lock <- acquireFileLock (base ++ "/.allocation.lock")
-  code <- O.exec "" ((:) "mktemp" ((:) "-d" ((:) (base ++ "/run.XXXXXXXX") []))) "" (base ++ "/.allocation.stdout") (base ++ "/.allocation.stderr") 60
+  code <- O.exec "" ["mktemp", "-d", base ++ "/run.XXXXXXXX"] "" (base ++ "/.allocation.stdout") (base ++ "/.allocation.stderr") 60
   selected <- if code == 0 then readFile (base ++ "/.allocation.stdout") else return ""
   releaseFileLock lock
   let path = if O.ends "\n" selected then stringSlice selected 0 (stringLength selected - 1) else selected
@@ -231,20 +231,20 @@ resolveReport runDirectory path = if eqString path "" then return (runDirectory 
   O.mkdir (O.parent path)
   directory <- canonicalPath (O.parent path)
   return (O.join directory (O.base path))
-measure :: String -> Int -> String -> String -> [] String -> IO (Either String J.Json)
+measure :: String -> Int -> String -> String -> [String] -> IO (Either String J.Json)
 measure helper bound cwd directory argv = do
   O.mkdir directory
   writeFile (directory ++ "/stdin") ""
   prior <- getEnv "MLF_TEST_CASE_WORK"
   setEnv "MLF_TEST_CASE_WORK" directory
-  let arguments = S.append ((:) helper ((:) "measure" ((:) (showInt bound) ((:) (directory ++ "/stdin") ((:) (directory ++ "/stdout") ((:) (directory ++ "/stderr") [])))))) argv
+  let arguments = S.append [helper, "measure", showInt bound, directory ++ "/stdin", directory ++ "/stdout", directory ++ "/stderr"] argv
   code <- O.exec cwd arguments "" (directory ++ "/measurement.json") (directory ++ "/measurement.stderr") (bound + 30)
   if eqString prior "" then unsetEnv "MLF_TEST_CASE_WORK" else setEnv "MLF_TEST_CASE_WORK" prior
   text <- O.readOptional (directory ++ "/measurement.json")
   return (parseMeasurement code text)
-baseEvent name = J.Object ((:) ((,) "schema_version" (J.num 1)) ((:) ((,) "event" (J.str name)) ((:) ((,) "runner" (J.str "process")) [])))
+baseEvent name = J.Object [("schema_version", J.num 1), ("event", J.str name), ("runner", J.str "process")]
 withSelection total selected value = J.set "total" (J.num total) (J.set "selected" (J.num selected) (J.set "scope" (J.str (R.scope total selected)) value))
-descriptorJson entry = J.Object ((:) ((,) "id" (J.str (C.id entry))) ((:) ((,) "name" (J.str (C.name entry))) ((:) ((,) "tags" (J.stringArray (C.tags entry))) [])))
+descriptorJson entry = J.Object [("id", J.str (C.id entry)), ("name", J.str (C.name entry)), ("tags", J.stringArray (C.tags entry))]
 startJson total entries directory = withSelection total (S.length entries) (J.set "complete" (J.Boolean False) (J.set "ids" (J.stringArray (S.map C.id entries)) (J.set "work_dir" (J.str directory) (baseEvent "start"))))
 caseJson entry directory measured result =
   let fields = S.filter (\pair -> S.not (S.elem eqString (S.fst pair) (O.words "id name tags schema_version event runner"))) (J.items result) in
@@ -274,14 +274,14 @@ showRow machine row = if machine then putStrLn (J.render row) else
   if eqString (J.getText "event" "" row) "case" then putStrLn (status row ++ " " ++ J.getText "id" "" row ++ " (" ++ J.render (J.get "wall_seconds" row) ++ "s)")
   else if eqString (J.getText "event" "" row) "summary" then putStrLn (J.render (J.get "executed" row) ++ " supervised; " ++ J.render (J.get "unsuccessful" row) ++ " unsuccessful")
   else return ()
-supervise :: Config -> String -> String -> String -> R.Options -> Int -> [] C.Case -> Int -> IO ([] J.Json)
+supervise :: Config -> String -> String -> String -> R.Options -> Int -> [C.Case] -> Int -> IO [J.Json]
 supervise config helper cwd directory options total entries index = case B.create B.serial of
   Left error -> do { O.require False error; return [] }
   Right budget -> superviseBudget budget config helper cwd directory options total entries index
-superviseBudget :: B.Budget -> Config -> String -> String -> String -> R.Options -> Int -> [] C.Case -> Int -> IO ([] J.Json)
+superviseBudget :: B.Budget -> Config -> String -> String -> String -> R.Options -> Int -> [C.Case] -> Int -> IO [J.Json]
 superviseBudget budget config helper cwd directory options total entries index = case entries of
   [] -> return []
-  (:) entry rest -> do
+  entry : rest -> do
     let acquired = (B.acquire (C.id entry) B.serial budget :: Either String (Maybe B.Budget))
     granted <- case acquired of
       Right (Just value) -> return value
@@ -291,7 +291,7 @@ superviseBudget budget config helper cwd directory options total entries index =
     let report = artifacts ++ "/report.jsonl"
     present <- fileExists report
     O.require (S.not present) "case report already exists in a fresh run"
-    let argv = S.append (command config) ((:) "--exact" ((:) (C.id entry) ((:) "--format" ((:) "json" ((:) "--report" ((:) report []))))))
+    let argv = S.append (command config) ["--exact", C.id entry, "--format", "json", "--report", report]
     measured <- measure helper (timeout config) cwd artifacts argv
     text <- O.readOptional report
     raw <- rawEvidence artifacts
@@ -304,12 +304,12 @@ superviseBudget budget config helper cwd directory options total entries index =
       Right value -> return value
       Left error -> do { O.require False error; return granted }
     remaining <- superviseBudget released config helper cwd directory options total rest (index + 1)
-    return ((:) row remaining)
+    return (row : remaining)
 discovery helper config cwd directory = do
   let artifacts = directory ++ "/inventory"
   O.mkdir artifacts
   let destination = artifacts ++ "/report.jsonl"
-  let argv = S.append (command config) ((:) "--list" ((:) "--format" ((:) "json" ((:) "--report" ((:) destination [])))))
+  let argv = S.append (command config) ["--list", "--format", "json", "--report", destination]
   measured <- measure helper (timeout config) cwd artifacts argv
   text <- O.readOptional destination
   return (do
@@ -323,36 +323,36 @@ runConfig config = do
   directory <- newRun (work config)
   destination <- resolveReport directory (report config)
   lock <- acquireFileLock (destination ++ ".lock")
-  O.writeAtomic destination (renderRows ((:) (J.set "complete" (J.Boolean False) (J.set "work_dir" (J.str directory) (baseEvent "discovery"))) []))
+  O.writeAtomic destination (renderRows [J.set "complete" (J.Boolean False) (J.set "work_dir" (J.str directory) (baseEvent "discovery"))])
   requested <- if eqString (host config) "" then getEnv "MLF_TEST_HOST_SUPPORT" else return (host config)
   O.require (stringLength requested > 0) "set --host-tool or MLF_TEST_HOST_SUPPORT to the native process measurement helper"
   helper <- O.which requested
   observed <- discovery helper config cwd directory
-  let planned = do { cases <- observed; (,) options selected <- R.plan (selection config) cases; Right ((,,) (S.length cases) options selected) }
+  let planned = do { cases <- observed; (options, selected) <- R.plan (selection config) cases; Right (S.length cases, options, selected) }
   code <- case planned of
     Left error -> do
       let row = J.set "complete" (J.Boolean False) (J.set "message" (J.str error) (baseEvent "error"))
-      O.writeAtomic destination (renderRows ((:) row []))
+      O.writeAtomic destination (renderRows [row])
       putErr ("mlf-test: " ++ error ++ "\n")
       return 2
-    Right ((,,) total options entries) ->
+    Right (total, options, entries) ->
       if R.listing options then do
         let inventory = withSelection total (S.length entries) (J.set "cases" (J.Array (S.map descriptorJson entries)) (J.set "work_dir" (J.str directory) (baseEvent "inventory")))
-        O.writeAtomic destination (renderRows ((:) inventory []))
+        O.writeAtomic destination (renderRows [inventory])
         if R.json options then putStrLn (J.render inventory) else S.mapM_ (\entry -> putStrLn (C.id entry ++ "  " ++ C.name entry)) entries
         return 0
       else do
         let start = startJson total entries directory
-        O.writeAtomic destination (renderRows ((:) start []))
+        O.writeAtomic destination (renderRows [start])
         if R.json options then putStrLn (J.render start) else return ()
         results <- supervise config helper cwd directory options total entries 0
         let summary = summaryJson total entries results
-        O.writeAtomic destination (renderRows ((:) start (S.snoc results summary)))
+        O.writeAtomic destination (renderRows (start : S.snoc results summary))
         showRow (R.json options) summary
         return (if summaryComplete total entries results && S.all (\row -> eqString (status row) "passed") results then 0 else 1)
   releaseFileLock lock
   return code
-run :: [] String -> IO Int
+run :: [String] -> IO Int
 run args = case parse args of
   Left error -> do { putErr ("mlf-test: " ++ error ++ "\n"); return 2 }
   Right config -> runConfig config

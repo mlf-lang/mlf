@@ -29,14 +29,14 @@ data XErased
   | XEBool Bool
   | XEString String
   | XEPrimitive Primitive
-  | XELetRec ([] ((,) XName XErased)) XErased
+  | XELetRec [(XName, XErased)] XErased
   | XEEvidenceHole Int
   | XEConstructor String
-  | XECase XErased ([] XErasedAlternative)
+  | XECase XErased [XErasedAlternative]
 
 data XErasedAlternative = XErasedAlternative XPattern XErased
 
-patternNames :: XPattern -> [] XName
+patternNames :: XPattern -> [XName]
 patternNames = X.patternNames
 
 equalErased :: XErased -> XErased -> Bool
@@ -50,8 +50,8 @@ coreToLegacy expr =
     IR.CApp f a -> XEApp (coreToLegacy f) (coreToLegacy a)
     IR.CLet n _ rhs b -> XELet n (coreToLegacy rhs) (coreToLegacy b)
     IR.CLetRec ds b ->
-      XELetRec (L.map (\((,,) n _ rhs) -> (,) n (coreToLegacy rhs)) ds) (coreToLegacy b)
-    IR.CCase s Nothing _ ((:) (IR.CoreAlt (XDefaultPattern Nothing) b) []) ->
+      XELetRec (L.map (\(n, _, rhs) -> (n, coreToLegacy rhs)) ds) (coreToLegacy b)
+    IR.CCase s Nothing _ [IR.CoreAlt (XDefaultPattern Nothing) b] ->
       XEApp (XEApp (XEPrimitive PSeq) (coreToLegacy s)) (coreToLegacy b)
     IR.CCase s Nothing _ alts ->
       XECase (coreToLegacy s) (L.map (\(IR.CoreAlt pat b) -> XErasedAlternative pat (coreToLegacy b)) alts)
@@ -81,7 +81,7 @@ legacyToCore expr =
     XEApp f a -> IR.CApp (legacyToCore f) (legacyToCore a)
     XELet n rhs b -> IR.CLet n IR.RepPtr (legacyToCore rhs) (legacyToCore b)
     XELetRec ds b ->
-      IR.CLetRec (L.map (\((,) n rhs) -> (,,) n IR.RepPtr (legacyToCore rhs)) ds) (legacyToCore b)
+      IR.CLetRec (L.map (\(n, rhs) -> (n, IR.RepPtr, legacyToCore rhs)) ds) (legacyToCore b)
     XECase s alts ->
       IR.CCase (legacyToCore s) Nothing IR.RepPtr
         (L.map (\(XErasedAlternative pat b) -> IR.CoreAlt pat (legacyToCore b)) alts)

@@ -12,8 +12,8 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   -- position; nullable loops terminate without recursive backtracking.
   -- Offsets and character classes use Unicode scalar values, like String itself.
   data CharacterSet =
-    Ranges Bool ([] ((,) Int Int)) |
-    Union ([] CharacterSet) |
+    Ranges Bool [(Int, Int)] |
+    Union [CharacterSet] |
     Complement CharacterSet |
     AnyCharacter;
   data Pattern =
@@ -27,7 +27,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   data Instruction =
     Consume CharacterSet Int | Fork Int Int | Loop Int Int | AtBegin Int | AtEnd Int | Accept;
   data SearchPlan = GeneralPlan | FixedPlan Int String |
-    SkipPlan Int String String String | SpanPlan String ([] Span);
+    SkipPlan Int String String String | SpanPlan String [Span];
   data Span = Single CharacterSet | Delimited CharacterSet Int CharacterSet String CharacterSet String;
   data Regex = Regex Int (IntMap Instruction) SearchPlan;
   data Parsed = Parsed Pattern Int | ParseError String;
@@ -39,7 +39,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   failure :: Int -> String -> Parsed;
   failure offset message = ParseError (message ++ (" at character " ++ showInt offset));
   literal :: Int -> CharacterSet;
-  literal code = Ranges False ((:) ((,) code code) []);
+  literal code = Ranges False [(code, code)];
   digit :: Int -> Bool;
   digit code = ((code >= 48) && (code <= 57));
   asciiLetter :: Int -> Bool;
@@ -52,14 +52,14 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
     let {
       ranges =
         if ((code == 100) || (code == 68))
-        then (:) ((,) 48 57) []
+        then [(48, 57)]
         else if ((code == 119) || (code == 87))
-             then (:) ((,) 48 57) ((:) ((,) 65 90) ((:) ((,) 95 95) ((:) ((,) 97 122) [])))
-             else (:) ((,) 9 13) ((:) ((,) 32 32) [])
+             then [(48, 57), (65, 90), (95, 95), (97, 122)]
+             else [(9, 13), (32, 32)]
     } in
     if (code == (-1))
     then Left "trailing regular-expression escape"
-    else if S.elem eqInt code ((:) 100 ((:) 68 ((:) 119 ((:) 87 ((:) 115 ((:) 83 []))))))
+    else if S.elem eqInt code [100, 68, 119, 87, 115, 83]
          then Right
                 (ClassAtom (Ranges ((code == 68) || ((code == 87) || (code == 83))) ranges) Nothing
                    (offset + 1))
@@ -81,7 +81,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
     else if (at text offset == (-1))
          then Left "unterminated character class"
          else Right (ClassAtom (literal (at text offset)) (Just (at text offset)) (offset + 1));
-  parseClass :: String -> Int -> Bool -> [] CharacterSet -> Parsed;
+  parseClass :: String -> Int -> Bool -> [CharacterSet] -> Parsed;
   parseClass text offset inverted parts =
     if (at text offset == (-1))
     then failure offset "unterminated character class"
@@ -113,11 +113,11 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                                    if (low > high)
                                    then failure next "descending character-class range"
                                    else parseClass text after inverted
-                                          ((:) (Ranges False ((:) ((,) low high) [])) parts)
+                                          (Ranges False [(low, high)] : parts)
                                }
                            }
                        }
-                  else parseClass text next inverted ((:) first parts)
+                  else parseClass text next inverted (first : parts)
               };
   parseAtom :: String -> Int -> Parsed;
   parseAtom text offset =
@@ -149,21 +149,26 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                         else if (code == 36)
                              then Parsed End (offset + 1)
                              else if S.elem eqInt code
-                                       ((:) 42
-                                          ((:) 43 ((:) 63 ((:) 123 ((:) 125 ((:) 93 []))))))
+                                       [ 42
+                                       , 43
+                                       , 63
+                                       , 123
+                                       , 125
+                                       , 93
+                                       ]
                                   then failure offset "unexpected regular-expression operator"
                                   else Parsed (Character (literal code)) (offset + 1);
-  number :: String -> Int -> Int -> (,) Int Int;
+  number :: String -> Int -> Int -> (Int, Int);
   number text offset value =
     if (digit (at text offset) && (value <= 1000))
     then number text (offset + 1) (((value * 10) + at text offset) - 48)
-    else (,) value offset;
+    else (value, offset);
   parseBound :: String -> Pattern -> Int -> Parsed;
   parseBound text body offset =
     if S.not (digit (at text offset))
     then failure offset "expected repetition count"
     else case number text offset 0 of {
-           (,) minimum next ->
+           (minimum, next) ->
              if (minimum > 1000)
              then failure offset "repetition count exceeds 1000"
              else if (at text next == 125)
@@ -175,7 +180,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                             else if S.not (digit (at text (next + 1)))
                                  then failure (next + 1) "expected repetition count"
                                  else case number text (next + 1) 0 of {
-                                        (,) maximum after ->
+                                        (maximum, after) ->
                                           if ((maximum > 1000) || (maximum < minimum))
                                           then failure next "invalid repetition bounds"
                                           else if (at text after /= 125)
@@ -221,25 +226,25 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                Parsed right after -> Parsed (Alternative left right) after
              }
     };
-  emit :: Instruction -> Build -> (,) Int Build;
+  emit :: Instruction -> Build -> (Int, Build);
   emit instruction (Build next code) =
-    (,) next (Build (next + 1) (M.insert next instruction code));
-  assemble :: Pattern -> Int -> Build -> (,) Int Build;
+    (next, Build (next + 1) (M.insert next instruction code));
+  assemble :: Pattern -> Int -> Build -> (Int, Build);
   assemble pattern continuation state =
     case pattern of {
-      Empty -> (,) continuation state;
+      Empty -> (continuation, state);
       Character set -> emit (Consume set continuation) state;
       Begin -> emit (AtBegin continuation) state;
       End -> emit (AtEnd continuation) state;
       Sequence first second ->
         case assemble second continuation state of {
-          (,) next after -> assemble first next after
+          (next, after) -> assemble first next after
         };
       Alternative first second ->
         case assemble second continuation state of {
-          (,) right afterRight ->
+          (right, afterRight) ->
             case assemble first continuation afterRight of {
-              (,) left afterLeft -> emit (Fork left right) afterLeft
+              (left, afterLeft) -> emit (Fork left right) afterLeft
             }
         };
       Repeat body minimum maximum ->
@@ -247,24 +252,24 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
         then case assemble (Repeat body (minimum - 1) (S.mapOptional (\n -> (n - 1)) maximum))
                     continuation
                     state of {
-               (,) next after -> assemble body next after
+               (next, after) -> assemble body next after
              }
         else case maximum of {
                Just remaining ->
                  if (remaining == 0)
-                 then (,) continuation state
+                 then (continuation, state)
                  else case assemble (Repeat body 0 (Just (remaining - 1))) continuation state of {
-                        (,) next after ->
+                        (next, after) ->
                           case assemble body next after of {
-                            (,) first final -> emit (Fork first continuation) final
+                            (first, final) -> emit (Fork first continuation) final
                           }
                       };
                Nothing ->
                  case state of {
                    Build loop code ->
                      case assemble body loop (Build (loop + 1) code) of {
-                       (,) first (Build next final) ->
-                         (,) loop (Build next (M.insert loop (Loop first continuation) final))
+                       (first, Build next final) ->
+                         (loop, Build next (M.insert loop (Loop first continuation) final))
                      }
                  }
              }
@@ -279,7 +284,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
         else if (patternSize pattern >= 10000)
              then Left "regular expression exceeds compilation budget"
              else case assemble pattern 0 (Build 1 (M.singleton 0 Accept)) of {
-                    (,) start (Build size code) -> Right (Regex start code (searchPlan pattern))
+                    (start, Build size code) -> Right (Regex start code (searchPlan pattern))
                   }
     };
   -- This bounds construction work as well as emitted states: an empty body costs
@@ -304,7 +309,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
       AnyCharacter -> (code /= 10);
       Ranges inverted ranges ->
         let {
-          present = S.any (\((,) low high) -> ((code >= low) && (code <= high))) ranges
+          present = S.any (\(low, high) -> ((code >= low) && (code <= high))) ranges
         } in
         if inverted then S.not present else present;
       Union parts -> S.any (\part -> contains part code) parts;
@@ -323,7 +328,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
         Nothing -> GeneralPlan
       }
     };
-  fixedWords :: Pattern -> Maybe ([] ([] CharacterSet));
+  fixedWords :: Pattern -> Maybe [[CharacterSet]];
   fixedWords pattern =
     case pattern of {
       Empty -> Just [[]];
@@ -346,14 +351,14 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
       };
       _ -> Nothing
     };
-  boundaries :: CharacterSet -> [] Int;
+  boundaries :: CharacterSet -> [Int];
   boundaries set = case set of {
     AnyCharacter -> [10,11];
-    Ranges _ ranges -> S.concatMap (\((,) low high) -> [low, high + 1]) ranges;
+    Ranges _ ranges -> S.concatMap (\(low, high) -> [low, high + 1]) ranges;
     Union parts -> S.concatMap boundaries parts;
     Complement inner -> boundaries inner
   };
-  partitionPoints :: [] CharacterSet -> [] Int;
+  partitionPoints :: [CharacterSet] -> [Int];
   partitionPoints sets = Set.toList (Set.fromList (S.append [0,1114112] (S.concatMap boundaries sets)));
   asciiSet :: CharacterSet -> Bool;
   asciiSet set = S.all (\code -> code < 128 || code >= 1114112 || S.not (contains set code))
@@ -362,45 +367,44 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   disjointSets first second = S.all
     (\code -> code >= 1114112 || S.not (contains first code && contains second code))
     (partitionPoints [first,second]);
-  fixedInstructions :: [] ([] CharacterSet) -> IntMap ((,) CharacterSet Int);
+  fixedInstructions :: [[CharacterSet]] -> IntMap (CharacterSet, Int);
   fixedInstructions words = M.fromList (S.concatMap
-    (\((,) base word) -> S.zipWith (\index set -> (,) index ((,) set
-      (if index + 1 == base + S.length word then (-1) else index + 1)))
+    (\(base, word) -> S.zipWith (\index set -> (index, (set, if index + 1 == base + S.length word then (-1) else index + 1)))
       (S.range base (base + S.length word - 1)) word)
     (S.zip (S.map (\n -> n * S.length (S.head words)) (S.range 0 (S.length words - 1))) words));
-  intervalIndex :: [] Int -> Int -> Int -> Int;
+  intervalIndex :: [Int] -> Int -> Int -> Int;
   intervalIndex points code index = case points of {
     [] -> index;
-    (:) boundary rest -> if code < boundary then index else intervalIndex rest code (index + 1)
+    boundary : rest -> if code < boundary then index else intervalIndex rest code (index + 1)
   };
-  stateIndex :: [] Int -> [] ([] Int) -> Int -> Maybe Int;
+  stateIndex :: [Int] -> [[Int]] -> Int -> Maybe Int;
   stateIndex state known index = case known of {
     [] -> Nothing;
-    (:) first rest -> if S.eqList eqInt state first then Just index else stateIndex state rest (index + 1)
+    first : rest -> if S.eqList eqInt state first then Just index else stateIndex state rest (index + 1)
   };
-  fixedStep :: IntMap ((,) CharacterSet Int) -> [] Int -> Int -> [] Int;
+  fixedStep :: IntMap (CharacterSet, Int) -> [Int] -> Int -> [Int];
   fixedStep instructions active code = Set.toList (Set.fromList (S.concatMap
     (\index -> case M.get index instructions of {
-      (,) set next -> if contains set code then [next] else []
+      (set, next) -> if contains set code then [next] else []
     }) active));
-  fixedRow :: IntMap ((,) CharacterSet Int) -> [] Int -> [] Int -> [] Int -> [] ([] Int) ->
-              [] Int -> Maybe ((,) ([] ([] Int)) ([] Int));
+  fixedRow :: IntMap (CharacterSet, Int) -> [Int] -> [Int] -> [Int] -> [[Int]] ->
+              [Int] -> Maybe ([[Int]], [Int]);
   fixedRow instructions starts state alphabet known row = case alphabet of {
-    [] -> Just ((,) known (S.reverse row));
-    (:) character rest -> let {
+    [] -> Just (known, S.reverse row);
+    character : rest -> let {
       next = fixedStep instructions (S.append starts state) character
     } in if S.elem eqInt (-1) next
-      then fixedRow instructions starts state rest known ((:) 0 row)
+      then fixedRow instructions starts state rest known (0 : row)
       else case stateIndex next known 0 of {
-        Just index -> fixedRow instructions starts state rest known ((:) (index + 1) row);
+        Just index -> fixedRow instructions starts state rest known (index + 1 : row);
         -- Keep every encoded transition in ASCII, including the state + 1
         -- representation; larger automata retain the general matcher.
         Nothing -> if S.length known >= 127 then Nothing
-          else fixedRow instructions starts state rest (S.snoc known next) ((:) (S.length known + 1) row)
+          else fixedRow instructions starts state rest (S.snoc known next) (S.length known + 1 : row)
       }
   };
-  fixedRows :: IntMap ((,) CharacterSet Int) -> [] Int -> [] Int -> [] Int -> Int -> [] ([] Int) ->
-               [] String -> Maybe String;
+  fixedRows :: IntMap (CharacterSet, Int) -> [Int] -> [Int] -> [Int] -> Int -> [[Int]] ->
+               [String] -> Maybe String;
   fixedRows instructions starts alphabet columns index known rows =
     if index == S.length known then Just (S.concatStrings (S.reverse rows))
     else case fixedRow instructions starts (S.index known index) alphabet known [] of {
@@ -408,10 +412,10 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
       -- Determinize one representative per character interval, then expand its
       -- row to direct ASCII columns. At most 127 * 128 bytes per table avoid a
       -- second dependent alphabet lookup in every subject-character step.
-      Just ((,) expanded row) -> let {
+      Just (expanded, row) -> let {
         encoded = S.concatMapString stringFromCode row;
         direct = S.concatMapString (\column -> stringFromCode (stringCodeAt encoded column)) columns
-      } in fixedRows instructions starts alphabet columns (index + 1) expanded ((:) direct rows)
+      } in fixedRows instructions starts alphabet columns (index + 1) expanded (direct : rows)
     };
   fixedPlan :: Pattern -> Maybe SearchPlan;
   fixedPlan pattern = case fixedWords pattern of {
@@ -441,15 +445,15 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   -- One bad-character table serves every equal-width alternative. Its shift
   -- is the minimum licensed by any alternative, so no possible start is
   -- skipped. The last position is excluded, as in Horspool's rule.
-  fixedShift :: [] ([] CharacterSet) -> Int -> Int -> Int;
+  fixedShift :: [[CharacterSet]] -> Int -> Int -> Int;
   fixedShift words width code = S.foldlStrict
-    (\shift word -> S.foldlStrict (\current ((,) index set) ->
+    (\shift word -> S.foldlStrict (\current (index, set) ->
       if contains set code then S.min current (width - index - 1) else current)
       shift (S.zip (S.range 0 (width - 2)) (S.take (width - 1) word))) width words;
   -- Flatten only concatenation; nullable/ambiguous regex operators are never
   -- discarded. The delimiter path requires a body/suffix partition, so there
   -- is exactly one possible end for each start and no greedy backtracking.
-  sequenceParts :: Pattern -> [] Pattern;
+  sequenceParts :: Pattern -> [Pattern];
   sequenceParts pattern = case pattern of {
     Empty -> [];
     Sequence left right -> S.append (sequenceParts left) (sequenceParts right);
@@ -469,7 +473,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   sameSet :: CharacterSet -> CharacterSet -> Bool;
   sameSet first second = S.all (\code -> code >= 1114112 || contains first code == contains second code)
     (partitionPoints [first,second]);
-  spanAlternatives :: Pattern -> Maybe ([] Span);
+  spanAlternatives :: Pattern -> Maybe [Span];
   spanAlternatives pattern = case pattern of {
     Alternative first second -> case spanAlternatives first of {
       Nothing -> Nothing;
@@ -482,12 +486,12 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   };
   spanPrefix :: Span -> CharacterSet;
   spanPrefix span = case span of { Single set -> set; Delimited prefix _ _ _ _ _ -> prefix };
-  safeSpans :: [] Span -> Bool;
+  safeSpans :: [Span] -> Bool;
   safeSpans spans = S.length spans <= 64 && safeSpanPairs spans spans;
-  safeSpanPairs :: [] Span -> [] Span -> Bool;
+  safeSpanPairs :: [Span] -> [Span] -> Bool;
   safeSpanPairs all remaining = case remaining of {
     [] -> True;
-    (:) first rest -> S.all (\second -> disjointSets (spanPrefix first) (spanPrefix second)) rest &&
+    first : rest -> S.all (\second -> disjointSets (spanPrefix first) (spanPrefix second)) rest &&
       (case first of {
         Single _ -> True;
         Delimited prefix _ body _ _ _ -> S.all (\other ->
@@ -497,17 +501,17 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   asciiMembership :: CharacterSet -> String;
   asciiMembership set = S.concatMapString (\code -> stringFromCode (if contains set code then 1 else 0))
     (S.range 0 127);
-  spanOrdinal :: [] Span -> Int -> Int -> Int;
+  spanOrdinal :: [Span] -> Int -> Int -> Int;
   spanOrdinal spans code index = case spans of {
     [] -> 0;
-    (:) span rest -> if contains (spanPrefix span) code then index else spanOrdinal rest code (index + 1)
+    span : rest -> if contains (spanPrefix span) code then index else spanOrdinal rest code (index + 1)
   };
-  spanDispatch :: [] Span -> String;
+  spanDispatch :: [Span] -> String;
   -- Disjoint prefixes let one ASCII lookup choose an alternative without
   -- allocating a predicate closure for every input character. Non-ASCII
   -- scalars still use the original character-set predicates, at scalar offsets.
   spanDispatch spans = S.concatMapString (\code -> stringFromCode (spanOrdinal spans code 1)) (S.range 0 127);
-  spanAt :: String -> [] Span -> Int -> Maybe Span;
+  spanAt :: String -> [Span] -> Int -> Maybe Span;
   spanAt dispatch spans code =
     if code < 128 then let { index = stringCodeAt dispatch code } in
       if index == 0 then Nothing else Just (S.index spans (index - 1))
@@ -596,79 +600,79 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
     if offset >= size then offset else let { code = stringCodeAt subject offset } in
       if (if code < 128 then stringCodeAt membership code /= 0 else contains body code)
       then spanBodyEnd body membership subject size (offset + 1) else offset;
-  scanSpans :: String -> [] Span -> String -> Int -> Int -> Maybe ((,) Int Int);
+  scanSpans :: String -> [Span] -> String -> Int -> Int -> Maybe (Int, Int);
   scanSpans dispatch spans subject size offset =
     if offset >= size then Nothing else case spanAt dispatch spans (stringCodeAt subject offset) of {
       Nothing -> scanSpans dispatch spans subject size (offset + 1);
-      Just (Single _) -> Just ((,) offset (offset + 1));
+      Just (Single _) -> Just (offset, offset + 1);
       Just (Delimited _ minimum body membership suffix suffixMembership) -> let {
         end = spanBodyEnd body membership subject size (offset + 1)
       } in if end < size && end - offset - 1 >= minimum &&
            (let { code = stringCodeAt subject end } in
             if code < 128 then stringCodeAt suffixMembership code /= 0 else contains suffix code)
-        then Just ((,) offset (end + 1)) else scanSpans dispatch spans subject size end
+        then Just (offset, end + 1) else scanSpans dispatch spans subject size end
     };
   closure :: IntMap Instruction ->
              Int ->
              Int ->
-             [] Thread ->
-             IntSet -> [] Thread -> (,,) ([] Thread) IntSet (Maybe ((,) Int Int));
+             [Thread] ->
+             IntSet -> [Thread] -> ([Thread], IntSet, Maybe (Int, Int));
   -- Returning to a repetition without consuming a character terminates that
   -- iteration at its current priority, before alternatives still on the stack.
   closure code size offset pending seen ready =
     case pending of {
-      [] -> (,,) (S.reverse ready) seen Nothing;
-      (:) (Thread instruction start) rest ->
+      [] -> (S.reverse ready, seen, Nothing);
+      Thread instruction start : rest ->
         if Set.member instruction seen
         then case M.get instruction code of {
                Loop body next ->
-                 closure code size offset ((:) (Thread next start) rest) seen ready;
+                 closure code size offset (Thread next start : rest) seen ready;
                _ -> closure code size offset rest seen ready
              }
         else let {
                visited = Set.insert instruction seen
              } in
              case M.get instruction code of {
-               Accept -> (,,) (S.reverse ready) visited (Just ((,) start offset));
+               Accept -> (S.reverse ready, visited, Just (start, offset));
                Consume set next ->
-                 closure code size offset rest visited ((:) (Thread instruction start) ready);
+                 closure code size offset rest visited (Thread instruction start : ready);
                Fork first second ->
                  closure code size offset
-                   ((:) (Thread first start) ((:) (Thread second start) rest))
+                   (Thread first start : Thread second start : rest)
                    visited
                    ready;
                Loop first second ->
                  closure code size offset
-                   ((:) (Thread first start) ((:) (Thread second start) rest))
+                   (Thread first start : Thread second start : rest)
                    visited
                    ready;
                AtBegin next ->
                  closure code size offset
-                   (if (offset == 0) then (:) (Thread next start) rest else rest)
+                   (if (offset == 0) then Thread next start : rest else rest)
                    visited
                    ready;
                AtEnd next ->
                  closure code size offset
-                   (if (offset == size) then (:) (Thread next start) rest else rest)
+                   (if (offset == size) then Thread next start : rest else rest)
                    visited
                    ready
              }
     };
-  advance :: IntMap Instruction -> Int -> [] Thread -> [] Thread;
+  advance :: IntMap Instruction -> Int -> [Thread] -> [Thread];
   advance code character threads =
     case threads of {
       [] -> [];
-      (:) (Thread instruction start) rest ->
+      Thread instruction start : rest ->
         case M.get instruction code of {
           Consume set next ->
             if contains set character
-            then (:) (Thread next start) (advance code character rest)
+            then Thread next start : advance code character rest
             else advance code character rest;
           _ -> panic "invalid consuming regular-expression state"
         }
     };
   search :: Regex ->
-            String -> Int -> Int -> [] Thread -> Maybe ((,) Int Int) -> Maybe ((,) Int Int);
+            String -> Int -> Int -> [Thread] -> Maybe (Int, Int) -> Maybe (Int, Int);
   search regex subject size offset pending fallback =
     case regex of {
       Regex start code _ ->
@@ -680,7 +684,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
             }
         } in
         case closure code size offset candidates Set.empty [] of {
-          (,,) ready visited accepted ->
+          (ready, visited, accepted) ->
             let {
               best =
                 case accepted of {
@@ -695,18 +699,18 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
                    best
         }
     };
-  find :: Regex -> String -> Int -> Maybe ((,) Int Int);
+  find :: Regex -> String -> Int -> Maybe (Int, Int);
   find regex subject offset =
     if ((offset < 0) || (offset > stringLength subject))
     then Nothing
     else case regex of {
       Regex _ _ (FixedPlan width table) ->
         let { end = scanFixed table subject (stringLength subject) offset 0 } in
-        if end < 0 then Nothing else Just ((,) (end - width) end);
+        if end < 0 then Nothing else Just (end - width, end);
       Regex _ _ (SkipPlan width forward backward shifts) ->
         let { end = scanSkip width forward backward shifts subject (stringLength subject)
           (offset + width - 1) (2 * width) } in
-        if end < 0 then Nothing else Just ((,) (end - width) end);
+        if end < 0 then Nothing else Just (end - width, end);
       Regex _ _ (SpanPlan dispatch spans) -> scanSpans dispatch spans subject (stringLength subject) offset;
       Regex _ _ GeneralPlan -> search regex subject (stringLength subject) offset [] Nothing
     };
@@ -714,7 +718,7 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
   countFrom regex subject offset count =
     case find regex subject offset of {
       Nothing -> count;
-      Just ((,) start end) ->
+      Just (start, end) ->
         let {
           total = (count + 1)
         } in
@@ -733,20 +737,20 @@ module Bootstrap.Regex (Regex, compile, find, countMatches, replaceAll) where {
         countSkip width forward backward shifts subject size (width - 1) (2 * width) 0;
       _ -> countFrom regex subject 0 0
     });
-  replaceFrom :: Regex -> String -> String -> Int -> Int -> [] String -> String;
+  replaceFrom :: Regex -> String -> String -> Int -> Int -> [String] -> String;
   replaceFrom regex replacement subject offset copied pieces =
     case find regex subject offset of {
       Nothing ->
         S.concatStrings
           (S.reverse (if copied == stringLength subject then pieces
-            else (:) (stringSlice subject copied (stringLength subject - copied)) pieces));
-      Just ((,) start end) ->
+            else stringSlice subject copied (stringLength subject - copied) : pieces));
+      Just (start, end) ->
         let {
           -- Skip structurally empty pieces before concatenating the result.
           -- Inspect replacement only after a match, so an
           -- unused replacement retains the public API's existing laziness.
-          prefix = if start == copied then pieces else (:) (stringSlice subject copied (start - copied)) pieces;
-          next = if stringLength replacement == 0 then prefix else (:) replacement prefix
+          prefix = if start == copied then pieces else stringSlice subject copied (start - copied) : pieces;
+          next = if stringLength replacement == 0 then prefix else replacement : prefix
         } in
         if ((start == end) && (end == stringLength subject))
         then S.concatStrings (S.reverse next)

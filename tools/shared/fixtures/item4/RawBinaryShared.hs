@@ -1,7 +1,7 @@
 -- mlf:syntax shared-haskell-v1
 {-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,
              KindSignatures, FlexibleContexts, FlexibleInstances,
-             MultiParamTypeClasses, OverloadedStrings #-}
+             MultiParamTypeClasses, OverloadedStrings, TupleSections #-}
 module Main where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -46,10 +46,10 @@ module Main where {
   fillPattern bytes count index = if index == count then return () else do {
     writeByteArray bytes index (remInt index 256); fillPattern bytes count (index + 1)
   };
-  digestBoundaries :: String -> [] Int -> IO ();
+  digestBoundaries :: String -> [Int] -> IO ();
   digestBoundaries root sizes = case sizes of {
     [] -> return ();
-    (:) size rest -> do {
+    size : rest -> do {
       bytes <- newByteArray size 0;
       fillPattern bytes size 0;
       let { name = "sha-" ++ showInt size ++ ".bin" };
@@ -138,7 +138,7 @@ module Main where {
   binaryGraph schema path = Storage.read schema path >>= right;
   oneRoot :: W.Graph -> Int;
   oneRoot graph = case W.graphRoots graph of {
-    (:) root [] -> root; _ -> panic "exactly one typed root required"
+    [root] -> root; _ -> panic "exactly one typed root required"
   };
   rawUnit :: XTerm -> Separate.UnitObject;
   rawUnit term = Separate.UnitObject
@@ -158,7 +158,7 @@ module Main where {
       [A.toKind (KArrow Star Star), A.toRawUnitObject raw] >>= right;
     graph <- binaryGraph 7 (root ++ "/typed-raw.bin");
     case W.graphRoots graph of {
-      (:) kindID ((:) rawID []) -> do {
+      [kindID, rawID] -> do {
         kind <- right (A.fromGraphKind graph kindID);
         require "native typed Kind graph" (case kind of { KArrow Star Star -> True; _ -> False });
         restored <- right (A.fromGraphRawUnitObject graph rawID);
@@ -185,7 +185,7 @@ module Main where {
     contextGraph <- binaryGraph 1 (root ++ "/typed-context.bin");
     context <- right (A.fromGraphDataContext contextGraph (oneRoot contextGraph));
     require "native schema1 declarations retained" (case context of {
-      (:) (DataDecl name [] ((:) (ConstructorDecl constructor []) [])) [] ->
+      [DataDecl name [] [ConstructorDecl constructor []]] ->
         name == "NativeToken" && constructor == "NativeToken";
       _ -> False
     });
@@ -242,16 +242,16 @@ module Main where {
   -- Compare every retained semantic field, not the storage-dependent object SHA.
   -- The task stack preserves deep syntax and IEEE bit patterns exactly.
   data SameSyntaxTask = SameSyntaxValue W.Value W.Value |
-    SameSyntaxList ([] W.Value) ([] W.Value);
-  sameSyntax :: [] SameSyntaxTask -> Bool;
+    SameSyntaxList [W.Value] [W.Value];
+  sameSyntax :: [SameSyntaxTask] -> Bool;
   sameSyntax tasks = case tasks of {
     [] -> True;
-    (:) task rest -> case task of {
+    task : rest -> case task of {
       SameSyntaxList left right -> case left of {
         [] -> case right of { [] -> sameSyntax rest; _ -> False };
-        (:) a more -> case right of {
-          (:) b following -> sameSyntax
-            ((:) (SameSyntaxValue a b) ((:) (SameSyntaxList more following) rest));
+        a : more -> case right of {
+          b : following -> sameSyntax
+            (SameSyntaxValue a b : SameSyntaxList more following : rest);
           _ -> False
         }
       };
@@ -261,13 +261,13 @@ module Main where {
         W.VText a -> case right of { W.VText b -> a == b && sameSyntax rest; _ -> False };
         W.VNode tag fields -> case right of {
           W.VNode other more -> tag == other &&
-            sameSyntax ((:) (SameSyntaxList fields more) rest);
+            sameSyntax (SameSyntaxList fields more : rest);
           _ -> False
         }
       }
     }
   };
-  fragmentSyntax ((,) name fragment) = W.VNode 433
+  fragmentSyntax (name, fragment) = W.VNode 433
     [A.toText name, A.toText (Open.fingerprint fragment),
      A.toList Open.declarationValue (Open.declarations (Open.context fragment)),
      A.toList (A.toPair A.toXName (Std.compose A.toXType Separate.normalType))
@@ -334,8 +334,8 @@ module Main where {
     case object of {
       Crate.OpenCrateObject original package -> do {
         imported <- Crate.loadInterfaces (Std.map Crate.dependencyPath (Crate.crateDependencies original)) >>= right;
-        audited <- right (Std.traverseEither (\((,) name fragment) ->
-          Std.mapEither ((,) name) (Open.audit fragment)) (Open.packageFragments package));
+        audited <- right (Std.traverseEither (\(name, fragment) ->
+          Std.mapEither (name,) (Open.audit fragment)) (Open.packageFragments package));
         require "retained checker preserves complete fragment semantics"
           (sameFragments (Open.packageFragments package) audited);
         case rebuilt of {

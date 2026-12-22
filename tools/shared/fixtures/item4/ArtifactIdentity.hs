@@ -26,7 +26,7 @@ import System.Exit (exitFailure)
 
 list = foldr (:) []
 toList [] = []
-toList ((:) x xs) = x : toList xs
+toList (x : xs) = x : toList xs
 isRight (T.Right _) = True
 isRight _ = False
 isLeft = not . isRight
@@ -37,29 +37,29 @@ builtinTypes = [T.XCon "()" [], T.XCon "[]" (list [char]),
   T.XCon "(,)" (list [int,char]), T.XCon "(,,)" (list [int,char,int]),
   T.XCon "(,,,)" (list [int,char,int,char]), T.XCon "IOError" []]
 classes = list
-  [ T.SClassDecl "Eq" (list [(,) "a" T.Star]) []
-      (list [(,) "==" (T.SArrow (T.STVar "a") (T.SArrow (T.STVar "a") (T.SCon "Bool" [])))])
-  , T.SClassDecl "IsString" (list [(,) "a" T.Star]) []
-      (list [(,) "fromString" (T.SArrow (T.SCon "[]" (list [T.SCon "Char" []])) (T.STVar "a"))])
-  , T.SClassDecl "Monad" (list [(,) "m" (T.KArrow T.Star T.Star)]) [] []
-  , T.SClassDecl "MonadFail" (list [(,) "m" (T.KArrow T.Star T.Star)])
+  [ T.SClassDecl "Eq" (list [("a", T.Star)]) []
+      (list [("==", T.SArrow (T.STVar "a") (T.SArrow (T.STVar "a") (T.SCon "Bool" [])))])
+  , T.SClassDecl "IsString" (list [("a", T.Star)]) []
+      (list [("fromString", T.SArrow (T.SCon "[]" (list [T.SCon "Char" []])) (T.STVar "a"))])
+  , T.SClassDecl "Monad" (list [("m", T.KArrow T.Star T.Star)]) [] []
+  , T.SClassDecl "MonadFail" (list [("m", T.KArrow T.Star T.Star)])
       (list [T.SPredicate "Monad" (list [T.STVar "m"])])
-      (list [(,) "fail" (T.SForall T.Flexible "a" T.SBottom
+      (list [("fail", T.SForall T.Flexible "a" T.SBottom
         (T.SArrow (T.SCon "[]" (list [T.SCon "Char" []]))
           (T.STypeApp (T.STVar "m") (T.STVar "a"))))]) ]
 family extra = T.DataDecl "Box" (list ["a"])
   (list ([T.ConstructorDecl "Box" (list [T.Parameter "a"])] ++ extra))
 iface cs bs = U.UnitInterface "Example" [] [] (list [family []]) cs [] bs "test-object"
-bindings = list (zipWith (\n ty -> (,) (B.literal ("value" ++ show n)) ty) [0::Int ..] builtinTypes)
+bindings = list (zipWith (\n ty -> (B.literal ("value" ++ show n), ty)) [0::Int ..] builtinTypes)
 roundtrip i = case U.decodeInterface (U.encodeInterface i) of
   T.Right restored -> same (U.encodeInterface restored) (U.encodeInterface i)
   T.Left _ -> False
 oldTag tag wire = case U.unpack wire of
-  T.Right ((:) _ rest) -> U.pack ((:) tag rest)
+  T.Right (_ : rest) -> U.pack (tag : rest)
   _ -> wire
 key ds = Q.queryKey "crate" "compiler" [] [] ds
 crate cs = A.CrateInterface "test:artifact" [] [] [] [] (list [family []]) cs []
-  (list [family []]) bindings "" "test-object" (S.map (\((,) n _) -> (,) n False) bindings)
+  (list [family []]) bindings "" "test-object" (S.map (\(n, _) -> (n, False)) bindings)
   M.emptyFrontendMetadata
 canonicalFamily = T.DataDecl "Envelope" [] (list [T.ConstructorDecl "Envelope"
   (list [T.Applied "[]" (list [T.Applied "Char" []]), T.Applied "()" [],
@@ -89,7 +89,7 @@ checks compiledSource =
       in not (same p (Q.encodePattern (T.SOverloadedStringPattern (T.ScalarString "x") "other" "from")))
          && not (same p (Q.encodePattern (T.SOverloadedStringPattern (T.ScalarString "x") "eq" "other"))))
   , ("string pattern method refs canonicalize", E.eqSPattern
-      (Q.canonicalPattern (Map.fromList P.compareString (list [(,) "eq" "e", (,) "from" "f"])) Map.empty 0
+      (Q.canonicalPattern (Map.fromList P.compareString (list [("eq", "e"), ("from", "f")])) Map.empty 0
         (T.SOverloadedStringPattern (T.ScalarString "x") "eq" "from")) (T.SOverloadedStringPattern (T.ScalarString "x") "e" "f"))
   , ("full Char payload exact equality", E.eqSourceString fullChars fullChars
       && not (E.eqSourceString fullChars (T.CharString (list [0,65,55297,57343,1114111])))
@@ -102,14 +102,14 @@ checks compiledSource =
             [65,0,55296,57343,1114111],[0,65,55296,57343]]]
       in all (not . same original . Q.encodeSourceString) variants)
   , ("full Char payload survives method canonicalization", E.eqSPattern
-      (Q.canonicalPattern (Map.fromList P.compareString (list [(,) "eq" "e", (,) "from" "f"])) Map.empty 0
+      (Q.canonicalPattern (Map.fromList P.compareString (list [("eq", "e"), ("from", "f")])) Map.empty 0
         (T.SOverloadedStringPattern fullChars "eq" "from")) (T.SOverloadedStringPattern fullChars "e" "f"))
   , ("tuple64 X type roundtrip", let ty = T.XCon tuple64 (list (replicate 64 int)) in
       case XP.parseType (Pretty.prettyType ty) of
         T.Right rt -> same (Pretty.prettyType rt) (Pretty.prettyType ty)
         _ -> False)
   , ("tuple64 module metadata roundtrip", roundtrip (iface []
-      (list [(,) "wide" (T.XCon tuple64 (list (replicate 64 int)))])))
+      (list [("wide", T.XCon tuple64 (list (replicate 64 int)))])))
   , ("tuple64 complete builtin family affects cache identity",
       let ds = toList D.builtinDeclarations
           wide d = same (D.datatypeName d) tuple64
@@ -125,10 +125,10 @@ checks compiledSource =
           _ -> False
         _ -> False)
   , ("declared IO write results are canonical unit", all (\p -> case Prim.primitiveSignature p of
-      (,) _ field -> E.eqField (terminal field) (T.Applied "IO" (list [T.Applied "()" []])))
+      (_, field) -> E.eqField (terminal field) (T.Applied "IO" (list [T.Applied "()" []])))
       [T.PPutStr,T.PPutStrLn,T.PWriteIntArray,T.PWriteDoubleArray,T.PWriteByteArray,T.PWriteIntTable,T.PWriteFile])
   , ("declared ST write result is canonical unit", case Prim.primitiveSignature T.PWriteSTArray of
-      (,) _ field -> E.eqField (terminal field)
+      (_, field) -> E.eqField (terminal field)
         (T.Applied "ST" (list [T.Parameter "s",T.Applied "()" []])))
   , ("lowered group key carries the current format", case U.unpack (key []) of
       T.Right (tag:_) -> same tag "MLF-CRATE-QUERY-4"
@@ -215,18 +215,18 @@ checks compiledSource =
         , T.SForall T.Rigid "c" (T.SBottomKind T.Star) (T.STVar "c")
         , T.SQualified (list [T.SPredicate "Eq" (list [T.STVar "a"])]) (T.STVar "a")
         ]
-      synonyms = zipWith (\i t -> T.TypeSynonymDecl (B.literal ("Syn" ++ show i)) (list [(,) "a" T.Star]) t) [0::Int ..] synonymTypes
+      synonyms = zipWith (\i t -> T.TypeSynonymDecl (B.literal ("Syn" ++ show i)) (list [("a", T.Star)]) t) [0::Int ..] synonymTypes
       meta = M.FrontendMetadata
-        (list [(,) (M.Entity "M" "+" M.Value) (T.InfixLeft 6),
-               (,) (M.Entity "M" ":" (M.Constructor "[]")) (T.InfixRight 5),
-               (,) (M.Entity "M" "==" (M.Method "Eq")) (T.InfixNone 4)])
+        (list [(M.Entity "M" "+" M.Value, T.InfixLeft 6),
+               (M.Entity "M" ":" (M.Constructor "[]"), T.InfixRight 5),
+               (M.Entity "M" "==" (M.Method "Eq"), T.InfixNone 4)])
         (list synonyms)
-        (list [(,,) "Box" "Box" "value0"])
-        (list [(,,) "Box" "Box" (list ["unBox"])])
-        (list [(,,) "Eq" "==" "value0"])
-        (list [(,,) "Box" (list [True]) "value0"])
+        (list [("Box", "Box", "value0")])
+        (list [("Box", "Box", list ["unBox"])])
+        (list [("Eq", "==", "value0")])
+        (list [("Box", list [True], "value0")])
       c0 = A.CrateInterface "test:frontend-meta" [] [] [] [] (list [family []]) classes []
-        (list [family []]) bindings "" "test-object" (S.map (\((,) n _) -> (,) n False) bindings) meta
+        (list [family []]) bindings "" "test-object" (S.map (\(n, _) -> (n, False)) bindings) meta
       in case A.decodeInterface (A.encodeInterface c0) of
         T.Right rt -> same (A.encodeInterface rt) (A.encodeInterface c0)
           && same (A.semanticFingerprint rt) (A.semanticFingerprint c0)

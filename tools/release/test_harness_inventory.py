@@ -38,11 +38,11 @@ def extract_harness_sources(root: Path):
     bench_suite = strip_line_comments((root / "tests/Tests/BenchmarkSuite.emlf").read_text(encoding="utf-8"))
 
     # 1. BenchmarkSuite + NativeABI dynamic (label, action) tuples
-    bench_labels = re.findall(r'\(,\)\s+"(test_[a-zA-Z0-9_]+)"', bench_suite)
+    bench_labels = re.findall(r'\("(test_[a-zA-Z0-9_]+)",', bench_suite)
     if "suite ::" not in native_abi:
         raise ValueError("tests/Tests/NativeABI.emlf is missing 'suite ::' declaration")
     native_suite_block = native_abi.split("suite ::", 1)[1]
-    native_labels = re.findall(r'\(,\)\s+"(test_[a-zA-Z0-9_]+)"', native_suite_block)
+    native_labels = re.findall(r'\("(test_[a-zA-Z0-9_]+)",', native_suite_block)
 
     # 2. Explicit family IDs registered in HarnessMain.registry (preserving order around Bench.cases)
     if "registry ::" not in harness_main or "manifestFamilies =" not in harness_main:

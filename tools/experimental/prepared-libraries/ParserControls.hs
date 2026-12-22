@@ -12,21 +12,21 @@ module Main where {
   import qualified MLF.PreparedLibraryData as Data;
 
   fatal message = do { putErr (message ++ "\n"); exitWith 1; panic "exitWith returned" };
-  check ((,) path input) = case (,) (Parser.parseModule path input) (Data.parseLibrary path input) of {
-    (,) (Left expected) (Left actual) -> if eqString expected actual then ioReturn () else fatal "parser memo changed error";
-    (,) (Right expected) (Right actual) -> if Equality.eqSourceModule expected actual then ioReturn () else fatal "parser memo changed AST";
+  check (path, input) = case (Parser.parseModule path input, Data.parseLibrary path input) of {
+    (Left expected, Left actual) -> if eqString expected actual then ioReturn () else fatal "parser memo changed error";
+    (Right expected, Right actual) -> if Equality.eqSourceModule expected actual then ioReturn () else fatal "parser memo changed AST";
     _ -> fatal "parser memo changed acceptance"
   };
   controls entry = let { path = Libraries.sourcePath entry; text = Libraries.sourceText entry } in
     mapM_ check [
-      (,) path text,
-      (,) path (text ++ "\n"),
-      (,) path "module Wrong where\nx = 3\n",
-      (,) path "λ😀 invalid",
-      (,) path (stringSlice text 0 (stringLength text - 1)),
-      (,) (path ++ ".emlf") text,
-      (,) "changed.hs" text,
-      (,) path ""
+      (path, text),
+      (path, text ++ "\n"),
+      (path, "module Wrong where\nx = 3\n"),
+      (path, "λ😀 invalid"),
+      (path, stringSlice text 0 (stringLength text - 1)),
+      (path ++ ".emlf", text),
+      ("changed.hs", text),
+      (path, "")
     ];
   main = do {
     let { entries = concatMap Libraries.librarySources Data.libraries };

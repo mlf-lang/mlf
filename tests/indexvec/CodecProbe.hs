@@ -12,10 +12,10 @@ module Main where {
     (message, bytes) <- readByteFileOrError path 268435456;
     if message == "" then ioReturn bytes else panic message
   };
-  printInts :: [] Int -> IO ();
+  printInts :: [Int] -> IO ();
   printInts values = case values of {
     [] -> ioReturn ();
-    (:) value rest -> do { printInt value; printInts rest }
+    value : rest -> do { printInt value; printInts rest }
   };
   nodes :: W.Graph -> Int -> IO ();
   nodes graph index = if index == W.graphNodeCount graph then ioReturn () else do {
@@ -93,7 +93,7 @@ module Main where {
         putStrLn "OK";
         printInt (W.graphNodeCount graph);
         case W.graphRoots graph of {
-          (:) root [] -> do {
+          [root] -> do {
             printInt root;
             case W.graphNodeDepth graph root of { Left message -> panic message; Right value -> printInt value }
           };

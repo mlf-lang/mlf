@@ -14,12 +14,13 @@ import qualified Tests.Helpers as H
 import qualified Tests.System as System
 import qualified Package.OS as O
 
-suite :: [] ((,) String (IO ()))
-suite = (:) ((,) "checked emission agrees with raw independently checked emission" agreement)
-  ((:) ((,) "external xMLF emission still rejects malformed terms" rejects)
-  ((:) ((,) "checked emission still enforces IO entry types" ioEntry)
-  ((:) ((,) "declaration and parameter spines preserve semantics at 6000+ depth" declarationSpineSemantics)
-  ((:) ((,) "checked witness and compilation constructors are private" opaque) []))))
+suite :: [(String, IO ())]
+suite = [ ("checked emission agrees with raw independently checked emission", agreement)
+  , ("external xMLF emission still rejects malformed terms", rejects)
+  , ("checked emission still enforces IO entry types", ioEntry)
+  , ("declaration and parameter spines preserve semantics at 6000+ depth", declarationSpineSemantics)
+  , ("checked witness and compilation constructors are private", opaque)
+  ]
 
 agreement :: IO ()
 agreement = S.mapM_ (\source -> do
@@ -29,18 +30,21 @@ agreement = S.mapM_ (\source -> do
   raw <- H.right (LLVM.emitEntryChunks False (C.compiledTerm compiled))
   reused <- H.right (LLVM.emitCheckedChunks False (C.checkedTerm compiled))
   H.assert (S.eqList eqString raw reused) "LLVM changed when sharing the successful check")
-  ((:) "42" ((:) "let id = \\x -> x in id id"
-  ((:) "data Box a = Box a; case Box 42 of { Box x -> x }"
-  ((:) "do { putStrLn \"checked\"; return 42 }" []))))
+  [ "42"
+  , "let id = \\x -> x in id id"
+  , "data Box a = Box a; case Box 42 of { Box x -> x }"
+  , "do { putStrLn \"checked\"; return 42 }"
+  ]
 
 rejects :: IO ()
 rejects = S.mapM_ (\term -> do
   H.reject (LLVM.emitEntryChunks False term)
   H.reject (LLVM.emitEntryChunks True term))
-  ((:) (XVarTerm (XName 0 "free"))
-  ((:) (XApp (XIntTerm 1) (XIntTerm 2))
-  ((:) (XTypeApp (XIntTerm 1) XElim)
-  ((:) (XWithData ((:) (DataDecl "Bad" [] ((:) (ConstructorDecl "Bad" ((:) (Parameter "missing") [])) [])) []) (XIntTerm 1)) []))))
+  [ XVarTerm (XName 0 "free")
+  , XApp (XIntTerm 1) (XIntTerm 2)
+  , XTypeApp (XIntTerm 1) XElim
+  , XWithData [DataDecl "Bad" [] [ConstructorDecl "Bad" [Parameter "missing"]]] (XIntTerm 1)
+  ]
 
 ioEntry :: IO ()
 ioEntry = do
@@ -51,20 +55,20 @@ ioEntry = do
   return ()
 
 opaque :: IO ()
-opaque = System.withScratch (\directory -> S.mapM_ (\((,) moduleName constructor) -> do
+opaque = System.withScratch (\directory -> S.mapM_ (\(moduleName, constructor) -> do
   let file = directory ++ "/Main.emlf"
   writeFile file ("module Main where\nimport qualified " ++ moduleName ++ " as Private\nmain = Private." ++ constructor ++ "\n")
   result <- C.compileFile (O.words "libraries/mlf-foundation libraries/mlf-language-core libraries/mlf-frontend libraries/mlf-xmlf libraries/mlf-inference libraries/mlf-interpreter libraries/mlf-llvm libraries/mlf-crates") file
   case result of
     Left (CompileError ModuleResolution message) -> H.assert (H.contains "not in scope" message || H.contains "not exported" message) ("unexpected privacy error: " ++ message)
     _ -> H.fail "private checked constructor escaped module resolution")
-  ((:) ((,) "Bootstrap.X.Checked" "CheckedTerm") ((:) ((,) "Bootstrap.Compiler" "Compilation") [])))
+  [("Bootstrap.X.Checked", "CheckedTerm"), ("Bootstrap.Compiler", "Compilation")])
 
 buildDeclSpine :: Int -> XTerm -> XTerm
 buildDeclSpine n acc =
  if n <= 0 then acc
  else if remInt n 6 == 0
- then buildDeclSpine (n - 2) (XLetRec ((:) ((,,) (XName (n - 1) "r") (XCon "Int" []) (XIntTerm (n - 1))) ((:) ((,,) (XName n "r") (XCon "Int" []) (XIntTerm n)) [])) acc)
+ then buildDeclSpine (n - 2) (XLetRec [(XName (n - 1) "r", XCon "Int" [], XIntTerm (n - 1)), (XName n "r", XCon "Int" [], XIntTerm n)] acc)
  else buildDeclSpine (n - 1) (XLet (XName n "d") (XIntTerm n) acc)
 
 buildEmptyRecSpine :: Int -> XTerm -> XTerm
@@ -77,10 +81,10 @@ buildAbsSpine n acc =
  if n <= 0 then acc
  else buildAbsSpine (n - 1) (XAbs (XName (100000 + n) "p") (XCon "Int" []) acc)
 
-verifyAscendingIds :: Int -> [] ((,) XName XType) -> Bool
+verifyAscendingIds :: Int -> [(XName, XType)] -> Bool
 verifyAscendingIds expected entries = case entries of
  [] -> expected == 7201
- (:) ((,) (XName ident _) _) rest -> ident == expected && verifyAscendingIds (expected + 1) rest
+ (XName ident _, _) : rest -> ident == expected && verifyAscendingIds (expected + 1) rest
 
 countArrows :: Int -> XType -> Int
 countArrows acc ty = case ty of
@@ -97,13 +101,13 @@ declarationSpineSemantics = do
  -- 1. 6,000 nested XLet/XLetRec layers (7,200 bindings) + deep XAbs spine.
  let deepDecl = buildDeclSpine 7200 unitTerm
  case Check.checkClosedWithBindings deepDecl of
-  Right ((,) ty (Right bindings)) -> do
+  Right (ty, Right bindings) -> do
    H.assert (T.alphaEq ty unitTy) "deep declaration spine result type mismatch"
    H.assert (verifyAscendingIds 1 bindings) "deep declaration spine binding order mismatch"
   _ -> H.fail "deep 6000-layer declaration spine check failed"
  let deepAbs = buildAbsSpine 6000 unitTerm
  case Check.checkClosedWithBindings deepAbs of
-  Right ((,) ty (Right bindings)) -> do
+  Right (ty, Right bindings) -> do
    H.assert (countArrows 0 ty == 6000) "deep parameter spine arrow depth mismatch"
    H.assert (S.null bindings) "deep parameter spine unexpected bindings"
   _ -> H.fail "deep 6000-layer parameter spine check failed"
@@ -124,35 +128,35 @@ declarationSpineSemantics = do
  -- 3. Open-type-before-non-unit-terminal priority: inner open-type wins over non-unit terminal.
  let openBeforeNonUnit = XLet (XName 2 "openBind") (XVarTerm openParam) (XIntTerm 42)
  case Check.inferDeclarationSpine D.emptyDataEnv openEnv openBeforeNonUnit of
-  Right ((,) ty (Left message)) -> do
+  Right (ty, Left message) -> do
    H.assert (T.alphaEq ty intTy) "open-before-non-unit type mismatch"
    H.assert (eqString message "inference binding has an open type") ("wrong inner error priority: " ++ message)
   _ -> H.fail "open-type binding did not take priority over non-unit terminal"
  let closedBeforeNonUnit = XLet (XName 2 "okBind") (XIntTerm 1) (XIntTerm 42)
  case Check.inferDeclarationSpine D.emptyDataEnv Check.emptyEnv closedBeforeNonUnit of
-  Right ((,) ty (Left message)) -> do
+  Right (ty, Left message) -> do
    H.assert (T.alphaEq ty intTy) "closed-before-non-unit type mismatch"
    H.assert (eqString message "invalid inference fragment: expected declarations ending in ()") ("wrong terminal error: " ++ message)
   _ -> H.fail "closed bindings before non-unit terminal did not report terminal error"
  -- 4. XLetRec binding order and duplicate/shadowed binder rejection.
- let recOrder = XLetRec ((:) ((,,) (XName 10 "a") intTy (XIntTerm 1)) ((:) ((,,) (XName 11 "b") boolTy (XBoolTerm True)) ((:) ((,,) (XName 12 "c") strTy (XStringTerm "ok")) []))) (XLet (XName 13 "d") (XIntTerm 2) unitTerm)
+ let recOrder = XLetRec [(XName 10 "a", intTy, XIntTerm 1), (XName 11 "b", boolTy, XBoolTerm True), (XName 12 "c", strTy, XStringTerm "ok")] (XLet (XName 13 "d") (XIntTerm 2) unitTerm)
  case Check.checkClosedWithBindings recOrder of
-  Right ((,) _ (Right bindings)) -> do
-   let ids = S.map (\((,) (XName ident _) _) -> ident) bindings
-   H.assert (S.eqList eqInt ids ((:) 10 ((:) 11 ((:) 12 ((:) 13 []))))) "XLetRec binding export order mismatch"
+  Right (_, Right bindings) -> do
+   let ids = S.map (\(XName ident _, _) -> ident) bindings
+   H.assert (S.eqList eqInt ids [10, 11, 12, 13]) "XLetRec binding export order mismatch"
   _ -> H.fail "XLetRec binding order check failed"
- let dupRec = XLetRec ((:) ((,,) (XName 10 "a") intTy (XIntTerm 1)) ((:) ((,,) (XName 10 "a") intTy (XIntTerm 2)) [])) unitTerm
+ let dupRec = XLetRec [(XName 10 "a", intTy, XIntTerm 1), (XName 10 "a", intTy, XIntTerm 2)] unitTerm
  case Check.checkClosedWithBindings dupRec of
   Left message -> H.assert (eqString message "duplicate recursive binder") ("wrong duplicate rec error: " ++ message)
   _ -> H.fail "duplicate recursive binder was not rejected"
- let shadowedRec = XLet (XName 10 "a") (XIntTerm 1) (XLetRec ((:) ((,,) (XName 10 "a") intTy (XIntTerm 2)) []) unitTerm)
+ let shadowedRec = XLet (XName 10 "a") (XIntTerm 1) (XLetRec [(XName 10 "a", intTy, XIntTerm 2)] unitTerm)
  case Check.checkClosedWithBindings shadowedRec of
   Left message -> H.assert (eqString message "recursive binder already in scope") ("wrong shadowed rec error: " ++ message)
   _ -> H.fail "shadowed recursive binder was not rejected"
  -- 5. XAbs right-associative arrow construction and duplicate parameter rejection.
  let absOrder = XAbs (XName 20 "x") intTy (XAbs (XName 21 "y") boolTy (XAbs (XName 22 "z") strTy unitTerm))
  case Check.checkClosedWithBindings absOrder of
-  Right ((,) ty (Right bindings)) -> do
+  Right (ty, Right bindings) -> do
    H.assert (T.alphaEq ty (XArrow intTy (XArrow boolTy (XArrow strTy unitTy)))) "XAbs arrow associativity mismatch"
    H.assert (S.null bindings) "XAbs unexpected bindings"
   _ -> H.fail "XAbs right-associativity check failed"

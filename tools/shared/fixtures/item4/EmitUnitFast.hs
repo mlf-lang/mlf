@@ -25,7 +25,7 @@ arrayTest opNew opWrite ty initial val ident code =
      step=app(p T.PIOBind[unit,unit])[write,T.XAbs(n done "done")unit recur]
      body=T.XAbs(n ar "array")ty(T.XAbs(n cnt "count")int
        (app(p T.PIfThenElse[io unit])[app(p T.PLtInt[])[v cnt "count",lit 1],write,step]))
- in T.XLetRec(ls[(,,)(n w "writer")wty body])
+ in T.XLetRec(ls[(n w "writer", wty, body)])
      (bind ident ty (app(p opNew[])[lit 1,initial]) (check (ident+1)(app(v w "writer")[v ident "bound",lit 2])code))
 sv=T.XTyVar 0
 state=T.XVar sv

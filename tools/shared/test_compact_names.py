@@ -77,7 +77,7 @@ module Main where {
   import Bootstrap.Types;
   import qualified Bootstrap.Std as S;
   import qualified Bootstrap.NameEncoding as Encoding;
-  codes a b = if a > b then [] else (:) (stringFromCode a) (codes (a + 1) b);
+  codes a b = if a > b then [] else stringFromCode a : codes (a + 1) b;
   main = do {
     mode <- getArg 0; arg <- getArg 1;
     if eqString mode "range" then do {

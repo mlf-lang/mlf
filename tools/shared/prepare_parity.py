@@ -30,7 +30,7 @@ CORPUS = ('Tests.Helpers', 'Tests.Map', 'Tests.Set', 'Tests.Figure12',
 MLF_HASKELL_PRAGMA = (
     '{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, '
     'FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings, '
-    'KindSignatures, StarIsType #-}\n'
+    'KindSignatures, StarIsType, TupleSections #-}\n'
     '{-# OPTIONS_GHC -Wno-star-is-type #-}\n'
 )
 ALLOWED_PRIMITIVE_HIDING = {

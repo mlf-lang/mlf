@@ -29,8 +29,8 @@ import Tests.GraphUnification (graphUnificationTests)
 import Tests.GraphSolver (graphSolverTests)
 import Tests.EmbeddingPruning (embeddingPruningTests)
 
-graphTests :: ([] ( (,) String (IO ()) ))
-graphTests = ((:) ((,) "recursive exports preserve scoped identities and independent copies" recursiveExportChecks) ((:) ((,) "expansion resets scheme flag and binding" do { c <- (H.right (sourceConstraints "<test>" "\\x -> x")); do { g <- (H.right (solve c)); (let { gen = (generalization (skeleton c)) } in (let { s = (G.genRoot g gen) } in do { ((,) ((,,) r _ es) expanded) <- (H.right (G.runBuild g (G.expand gen gen))); do { (H.assert (H.eq (G.flag (G.nodeAt g s)) Rigid) "scheme root not normalized"); do { (H.assert (H.eq (G.flag (G.nodeAt expanded r)) Flexible) "flag was not reset"); do { (H.assert (H.null es) "closed identity has a frontier"); (let { locals = (S.concatMap (\((,) n vn) -> (if (H.eq (G.binder vn) (Just r)) then ((:) n []) else [])) (IM.toList (G.nodes expanded))) } in (H.assert (H.eq (H.length locals) 1) "generalized variable was not rebound to expansion root")) } } } })) } }) ((:) ((,) "all inert nodes normalized" do { constraints <- H.right (sourceConstraints "<inert normalization>" "\\f x -> f x"); g <- H.right (solve constraints); (((H.forM_ (IM.toList (G.nodes g))) (\((,) n vn) -> (case (G.tag vn) of { (GGen _) -> (return ()); _ -> (S.when (G.inert g n) (H.assert (H.eq (G.flag vn) Rigid) "inert flexible node escaped")) })))) }) ((:) ((,) "well-domination enforced" (let { g = (Graph (IM.fromList ((:) ((,) 0 (Node (GGen 1) Nothing Flexible)) ((:) ((,) 1 (Node (GArr 2 3) (Just 0) Rigid)) ((:) ((,) 2 (Node (GArr 3 3) (Just 1) Rigid)) ((:) ((,) 3 (Node GBot (Just 2) Flexible)) []))))) IM.empty 4) } in (H.reject (G.validateGraph g)))) []))))
+graphTests :: [(String, IO ())]
+graphTests = [("recursive exports preserve scoped identities and independent copies", recursiveExportChecks), ("expansion resets scheme flag and binding", do { c <- (H.right (sourceConstraints "<test>" "\\x -> x")); do { g <- (H.right (solve c)); (let { gen = (generalization (skeleton c)) } in (let { s = (G.genRoot g gen) } in do { ((r, _, es), expanded) <- (H.right (G.runBuild g (G.expand gen gen))); do { (H.assert (H.eq (G.flag (G.nodeAt g s)) Rigid) "scheme root not normalized"); do { (H.assert (H.eq (G.flag (G.nodeAt expanded r)) Flexible) "flag was not reset"); do { (H.assert (H.null es) "closed identity has a frontier"); (let { locals = (S.concatMap (\(n, vn) -> (if (H.eq (G.binder vn) (Just r)) then [n] else [])) (IM.toList (G.nodes expanded))) } in (H.assert (H.eq (H.length locals) 1) "generalized variable was not rebound to expansion root")) } } } })) } }), ("all inert nodes normalized", do { constraints <- H.right (sourceConstraints "<inert normalization>" "\\f x -> f x"); g <- H.right (solve constraints); (((H.forM_ (IM.toList (G.nodes g))) (\(n, vn) -> (case (G.tag vn) of { (GGen _) -> (return ()); _ -> (S.when (G.inert g n) (H.assert (H.eq (G.flag vn) Rigid) "inert flexible node escaped")) })))) }), ("well-domination enforced", (let { g = (Graph (IM.fromList [(0, Node (GGen 1) Nothing Flexible), (1, Node (GArr 2 3) (Just 0) Rigid), (2, Node (GArr 3 3) (Just 1) Rigid), (3, Node GBot (Just 2) Flexible)]) IM.empty 4) } in (H.reject (G.validateGraph g))))]
 
 
 -- Reserved export IDs 7 and 8 are deliberately absent. The shared parameter 5
@@ -38,15 +38,16 @@ graphTests = ((:) ((,) "recursive exports preserve scoped identities and indepen
 -- Aliases exercise canonical provenance and unchanged external representatives.
 recursiveExportGraph :: Graph
 recursiveExportGraph = Graph (IM.fromList
- ((:) ((,) 0 (Node (GGen 1) Nothing Flexible))
- ((:) ((,) 1 (Node (GArr 6 6) (Just 0) Rigid))
- ((:) ((,) 2 (Node (GGen 3) (Just 0) Flexible))
- ((:) ((,) 3 (Node (GArr 4 9) (Just 2) Flexible))
- ((:) ((,) 4 (Node (GArr 5 13) (Just 2) Flexible))
- ((:) ((,) 5 (Node GBot (Just 2) Flexible))
- ((:) ((,) 6 (Node GBot (Just 0) Flexible))
- ((:) ((,) 9 (Node (GArr 5 6) (Just 2) Flexible)) [])))))))))
- (IM.fromList ((:) ((,) 12 4) ((:) ((,) 13 6) []))) 14
+ [ (0, Node (GGen 1) Nothing Flexible)
+ , (1, Node (GArr 6 6) (Just 0) Rigid)
+ , (2, Node (GGen 3) (Just 0) Flexible)
+ , (3, Node (GArr 4 9) (Just 2) Flexible)
+ , (4, Node (GArr 5 13) (Just 2) Flexible)
+ , (5, Node GBot (Just 2) Flexible)
+ , (6, Node GBot (Just 0) Flexible)
+ , (9, Node (GArr 5 6) (Just 2) Flexible)
+ ])
+ (IM.fromList [(12, 4), (13, 6)]) 14
 
 checkExportGraph :: Graph -> IO ()
 checkExportGraph graph = do
@@ -58,7 +59,7 @@ checkExportGraph graph = do
 
 unchangedExportSource :: Graph -> Graph -> IO ()
 unchangedExportSource before after = do
- S.mapM_ (\((,) n node) -> H.assert (H.eq node (NativeGraph.nodeAt after n))
+ S.mapM_ (\(n, node) -> H.assert (H.eq node (NativeGraph.nodeAt after n))
    "export changed an original node, binder or flag") (IM.toList (NativeGraph.nodes before))
  H.assert (H.eq (NativeGraph.links before) (NativeGraph.links after))
    "export changed original aliases"
@@ -76,14 +77,14 @@ sharedExportChecks :: IO ()
 sharedExportChecks = do
  let original = recursiveExportGraph
  checkExportGraph original
- (,) ((,) first firstCopies) frozen <- H.right (NativeGraph.materializeExport 2 12 7 0 original)
- (,) ((,) second secondCopies) both <- H.right (NativeGraph.materializeExport 2 9 8 0 frozen)
+ ((first, firstCopies), frozen) <- H.right (NativeGraph.materializeExport 2 12 7 0 original)
+ ((second, secondCopies), both) <- H.right (NativeGraph.materializeExport 2 9 8 0 frozen)
  checkExportGraph frozen
  checkExportGraph both
  unchangedExportSource original both
  unchangedExportSource frozen both
- H.assert (H.eq (IM.keys firstCopies) ((:) 4 ((:) 5 [])) &&
-   H.eq (IM.keys secondCopies) ((:) 5 ((:) 9 [])))
+ H.assert (H.eq (IM.keys firstCopies) [4, 5] &&
+   H.eq (IM.keys secondCopies) [5, 9])
    "export copied a frontier, alias, scaffold or unrelated member"
  H.assert (H.eq (NativeGraph.tag (NativeGraph.nodeAt both first)) (GArr (IM.get 5 firstCopies) 6) &&
    H.eq (NativeGraph.tag (NativeGraph.nodeAt both second)) (GArr (IM.get 5 secondCopies) 6))
@@ -115,12 +116,12 @@ sharedExportChecks = do
  checkExportGraph frontierChanged
  S.mapM_ (\export -> H.assert (XType.alphaEq (schemeType (NativeGraph.normalize frontierChanged) export)
    (XForall (XTyVar 100) XBot (XArrow (XVar (XTyVar 100)) (XCon "Int" []))))
-   "later environment constraints did not reach every export") ((:) 7 ((:) 8 []))
+   "later environment constraints did not reach every export") [7, 8]
 
 outerExportChecks :: IO ()
 outerExportChecks = do
  let original = recursiveExportGraph
- (,) ((,) root copies) exported <- H.right (NativeGraph.materializeExport 2 13 7 0 original)
+ ((root, copies), exported) <- H.right (NativeGraph.materializeExport 2 13 7 0 original)
  checkExportGraph exported
  unchangedExportSource original exported
  H.assert (root == 6 && IM.null copies && NativeGraph.nextId exported == NativeGraph.nextId original)
@@ -139,10 +140,10 @@ dependentExportChecks = do
        (NativeGraph.setNode 5 (Node (GArr 6 10) (Just 2) Flexible)
        (NativeGraph.setNode 4 (Node (GArr 5 5) (Just 2) Flexible) recursiveExportGraph)))
  checkExportGraph original
- (,) ((,) root copies) exported <- H.right (NativeGraph.materializeExport 2 4 7 0 original)
+ ((root, copies), exported) <- H.right (NativeGraph.materializeExport 2 4 7 0 original)
  checkExportGraph exported
  unchangedExportSource original exported
- H.assert (H.eq (IM.keys copies) ((:) 4 ((:) 5 ((:) 10 []))) && IM.notMember 6 copies)
+ H.assert (H.eq (IM.keys copies) [4, 5, 10] && IM.notMember 6 copies)
    "dependent bound copying lost its internal closure or copied its environment"
  H.assert (H.eq (NativeGraph.binder (NativeGraph.nodeAt exported (IM.get 10 copies))) (Just (IM.get 5 copies)))
    "dependent bound lost its nested quantifier owner"
@@ -160,12 +161,12 @@ nestedExportChecks = do
        (NativeGraph.setNode 5 (Node (GTyApp 10 11) (Just 4) Rigid)
        (NativeGraph.setNode 4 (Node (GArr 5 5) (Just 2) Flexible) recursiveExportGraph))))
  checkExportGraph original
- (,) ((,) root copies) exported <- H.right (NativeGraph.materializeExport 2 4 7 0 original)
+ ((root, copies), exported) <- H.right (NativeGraph.materializeExport 2 4 7 0 original)
  checkExportGraph exported
  unchangedExportSource original exported
  H.assert (IM.size copies == 4 && H.eq (NativeGraph.tag (NativeGraph.nodeAt exported root))
    (GArr (IM.get 5 copies) (IM.get 5 copies))) "export lost internal structural sharing"
- S.mapM_ (\((,) origin copy) -> do
+ S.mapM_ (\(origin, copy) -> do
   H.assert (H.eq (NativeGraph.flag (NativeGraph.nodeAt original origin))
     (NativeGraph.flag (NativeGraph.nodeAt exported copy))) "export changed a source flag"
   H.assert (H.eq (NativeGraph.kindAt original origin) (NativeGraph.kindAt exported copy))
@@ -188,7 +189,7 @@ scaffoldExportGraph first middle last =
 
 checkScaffoldOwnership :: Graph -> IO ()
 checkScaffoldOwnership graph = do
- let scaffold = IS.fromList ((:) 3 ((:) 14 []))
+ let scaffold = IS.fromList [3, 14]
  S.mapM_ (\n -> do
   H.assert (H.eq (NativeGraph.binder (NativeGraph.nodeAt graph n)) (Just 2))
     "a recursive scaffold arrow is not directly group-bound"
@@ -200,17 +201,17 @@ checkScaffoldOwnership graph = do
     Just owner -> IS.notMember owner scaffold)
    "a recursive scaffold arrow owns a binding child") (IM.elems (NativeGraph.nodes graph))
  let normalized = NativeGraph.normalize graph
- let variables = IS.fromList (S.map (\((,) (XTyVar n) _) -> n) (boundsAt normalized 2))
+ let variables = IS.fromList (S.map (\(XTyVar n, _) -> n) (boundsAt normalized 2))
  S.mapM_ (\n -> H.assert (H.eq (NativeGraph.flag (NativeGraph.nodeAt normalized n)) Rigid &&
    IS.notMember n variables) "a structural scaffold leaked into the group telescope") (IS.toList scaffold)
- H.assert (H.eq variables (IS.fromList ((:) 5 ((:) 11 []))))
+ H.assert (H.eq variables (IS.fromList [5, 11]))
    "reordering recursive roots changed the shared variable set"
 
 freezeScaffoldMembers :: Graph -> IO Graph
 freezeScaffoldMembers graph = do
- (,) _ first <- H.right (NativeGraph.materializeExport 2 4 7 0 graph)
- (,) _ second <- H.right (NativeGraph.materializeExport 2 9 8 0 first)
- (,) _ final <- H.right (NativeGraph.materializeExport 2 10 15 0 second)
+ (_, first) <- H.right (NativeGraph.materializeExport 2 4 7 0 graph)
+ (_, second) <- H.right (NativeGraph.materializeExport 2 9 8 0 first)
+ (_, final) <- H.right (NativeGraph.materializeExport 2 10 15 0 second)
  return final
 
 scaffoldExportChecks :: IO ()
@@ -231,8 +232,8 @@ scaffoldExportChecks = do
   S.mapM_ (\export -> H.assert
     (XType.alphaEq (schemeType (NativeGraph.normalize expected) export)
       (schemeType (NativeGraph.normalize result) export))
-    "recursive spine order changed a member export scheme") ((:) 7 ((:) 8 ((:) 15 []))))
-  ((:) (scaffoldExportGraph 10 4 9) ((:) (scaffoldExportGraph 9 10 4) []))
+    "recursive spine order changed a member export scheme") [7, 8, 15])
+  [scaffoldExportGraph 10 4 9, scaffoldExportGraph 9 10 4]
 
 rejectedExportChecks :: IO ()
 rejectedExportChecks = do
@@ -254,19 +255,19 @@ rejectedExportChecks = do
  let gap = Graph (NativeGraph.nodes original) (NativeGraph.links original) 10
  H.reject (NativeGraph.materializeExport 2 4 7 0 gap)
 
-families :: [] ((,) String ([] ((,) String Registry.Action)))
+families :: [(String, [(String, Registry.Action)])]
 families =
- (:) ((,) "core/component-projection" (Registry.isolated ComponentProjection.suite))
- ((:) ((,) "core/int-set-unions" (Registry.recoverable (S.map (\entry -> (,) (Case.name entry) (Case.action entry)) IntSetUnions.cases)))
- ((:) ((,) "core/index-edges" (Registry.isolated IndexEdges.suite))
- ((:) ((,) "core/projection-ranks" (Registry.isolated ProjectionRanks.suite))
- ((:) ((,) "core/projection-changes" (Registry.isolated ProjectionChanges.suite))
- ((:) ((,) "core/solver-index-audit" (Registry.recoverable SolverIndexAudit.suite))
- ((:) ((,) "core/dense-normalization" (Registry.recoverable DenseNormalization.suite))
- ((:) ((,) "core/solver-allocation" (Registry.isolated SolverAllocation.suite))
- ((:) ((,) "core/graph-expansion" (Registry.isolated graphTests))
- ((:) ((,) "core/graph-validation" (Registry.recoverable graphValidationTests))
- ((:) ((,) "core/graph-unification" (Registry.isolated graphUnificationTests))
- ((:) ((,) "core/graph-solver" (Registry.isolated graphSolverTests))
- ((:) ((,) "core/embedding-pruning" (Registry.isolated embeddingPruningTests))
- []))))))))))))
+ [ ("core/component-projection", Registry.isolated ComponentProjection.suite)
+ , ("core/int-set-unions", Registry.recoverable (S.map (\entry -> (Case.name entry, Case.action entry)) IntSetUnions.cases))
+ , ("core/index-edges", Registry.isolated IndexEdges.suite)
+ , ("core/projection-ranks", Registry.isolated ProjectionRanks.suite)
+ , ("core/projection-changes", Registry.isolated ProjectionChanges.suite)
+ , ("core/solver-index-audit", Registry.recoverable SolverIndexAudit.suite)
+ , ("core/dense-normalization", Registry.recoverable DenseNormalization.suite)
+ , ("core/solver-allocation", Registry.isolated SolverAllocation.suite)
+ , ("core/graph-expansion", Registry.isolated graphTests)
+ , ("core/graph-validation", Registry.recoverable graphValidationTests)
+ , ("core/graph-unification", Registry.isolated graphUnificationTests)
+ , ("core/graph-solver", Registry.isolated graphSolverTests)
+ , ("core/embedding-pruning", Registry.isolated embeddingPruningTests)
+ ]

@@ -1904,7 +1904,7 @@ staticStringExportChecks = do
       plans = M.empty
   case Codegen.generatePreparedProgramWithDirect B.NoStaticBindings "mlf_crate_test" [(0, fName)] False S.empty cs plans prog of
     T.Left err -> fail ("staticStringExportChecks failed: " ++ H.unpack err)
-    T.Right ((,,,) _ llvm exported _) -> do
+    T.Right (_, llvm, exported, _) -> do
       let ir = unlines (map H.unpack llvm)
       check "NoStaticBindings upgrades for top-level static strings and exports DirectWorkerExport with strict_order=[0]"
         [(0, 1, [0])]
@@ -1917,7 +1917,7 @@ staticStringExportChecks = do
   let recProg = letRecE [(sName, strLit "rec-lit"), (fName, fBody)] (IR.CVar fName)
   case Codegen.generatePreparedProgramWithDirect B.NoStaticBindings "mlf_crate_rec" [(0, fName)] False S.empty cs plans recProg of
     T.Left err -> fail ("staticStringExportChecks CLetRec failed: " ++ H.unpack err)
-    T.Right ((,,,) _ llvm exported _) -> do
+    T.Right (_, llvm, exported, _) -> do
       let ir = unlines (map H.unpack llvm)
       check "CLetRec top-level static string exports direct worker with strict_order=[0]"
         [(0, 1, [0])]
@@ -2055,13 +2055,13 @@ branchDemandChecks = do
             ])]))
   case Codegen.generatePreparedProgramWithFamilies familiesEither True S.empty csEither M.empty callProg of
     T.Left err -> fail ("branchDemandChecks codegen failed: " ++ H.unpack err)
-    T.Right ((,) _ chunks) -> do
+    T.Right (_, chunks) -> do
       let ir = unlines (map H.unpack chunks)
       check "pos5d: strict branch demand eliminates @mlf.thunk.inline for demanded worker call arg" False
         ("call ptr @mlf.thunk.inline(" `isInfixOf` ir)
   case Codegen.generatePreparedProgramWithFamilies familiesEither True S.empty csEither M.empty letCaseProg of
     T.Left err -> fail ("branchDemandChecks letCaseProg codegen failed: " ++ H.unpack err)
-    T.Right ((,) _ chunks) -> do
+    T.Right (_, chunks) -> do
       let ir = unlines (map H.unpack chunks)
       check "pos5d: emitDemandedLet + families eliminates @mlf.thunk.inline in let-before-exhaustive-case" False
         ("call ptr @mlf.thunk.inline(" `isInfixOf` ir)
@@ -2086,7 +2086,7 @@ directExportWorkerPromotionChecks = do
       recProg = letRecE [(recFn, recBody)] (var 950)
   case Codegen.generateWorkerProgramWithDirect B.NoStaticBindings "mlf_crate_promo" [(0, recFn)] False (\_ -> M.empty) True S.empty cs M.empty recProg of
     T.Left err -> fail ("directExportWorkerPromotionChecks rec failed: " ++ H.unpack err)
-    T.Right ((,,,) _ chunks _ _) -> do
+    T.Right (_, chunks, _, _) -> do
       let ir = unlines (map H.unpack chunks)
       check "promoted recursive export has no @mlf.worker.950 definition" False
         ("define private ptr @mlf.worker.950(" `isInfixOf` ir)
@@ -2113,7 +2113,7 @@ directExportWorkerPromotionChecks = do
             (appE (appE (IR.CCon "Pair") (IR.CVar fA)) (IR.CVar fB)))
   case Codegen.generateWorkerProgramWithDirect B.NoStaticBindings "mlf_crate_alias" [(0, fA), (1, fB)] False Codegen.recursiveWorkerAliases True S.empty cs M.empty aliasProg of
     T.Left err -> fail ("directExportWorkerPromotionChecks alias failed: " ++ H.unpack err)
-    T.Right ((,,,) _ chunks _ _) -> do
+    T.Right (_, chunks, _, _) -> do
       let ir = unlines (map H.unpack chunks)
       check "aliased slot 0 emitted directly with no private @mlf.worker.960" False
         ("define private ptr @mlf.worker.960(" `isInfixOf` ir)
@@ -2141,7 +2141,7 @@ directExportWorkerPromotionChecks = do
       lazyProg = letRecE [(lazyFn, lazyBody)] (var 970)
   case Codegen.generateWorkerProgramWithDirect B.NoStaticBindings "mlf_crate_lazy" [(0, lazyFn)] False (\_ -> M.empty) True S.empty cs M.empty lazyProg of
     T.Left err -> fail ("directExportWorkerPromotionChecks lazy failed: " ++ H.unpack err)
-    T.Right ((,,,) _ chunks _ _) -> do
+    T.Right (_, chunks, _, _) -> do
       let ir = unlines (map H.unpack chunks)
       check "promoted LazyTailWorker preserves noinline optnone policy" True
         ("define dso_local ptr @mlf_crate_lazy_w_0(ptr %a0) noinline optnone {" `isInfixOf` ir)
@@ -2177,7 +2177,7 @@ writeIntArrayZeroWbChecks = do
             ])
   case Codegen.generate cs prog of
     T.Left err -> fail ("writeIntArrayZeroWbChecks failed: " ++ H.unpack err)
-    T.Right ((,) _ chunks) -> do
+    T.Right (_, chunks) -> do
       let ir = unlines (map H.unpack chunks)
           numericBlocks =
             let go [] = []

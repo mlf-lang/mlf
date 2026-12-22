@@ -25,8 +25,8 @@ module GraphModel where {
   flag (Node t b f) = f;
   -- Pair fields used as strict-state accumulators must be evaluated before the
   -- next fold step; forcing only the Pair constructor leaves a deferred spine.
-  strictPair :: forall a b. a -> b -> (,) a b;
-  strictPair a b = seq a (seq b ((,) a b));
+  strictPair :: forall a b. a -> b -> (a, b);
+  strictPair a b = seq a (seq b (a, b));
   -- Match the seed's strict graph records without making general-purpose maps
   -- strict in their values (recursive runtime environments require lazy values).
   forceIntMap :: forall a. IntMap a -> ();
@@ -62,45 +62,45 @@ module GraphModel where {
       strict = strictNode value
     } in
     seq strict (IM.insert n strict ns);
-  nodesFromList :: [] ((,) Int Node) -> IntMap Node;
+  nodesFromList :: [(Int, Node)] -> IntMap Node;
   nodesFromList entries =
     L.foldlStrict
       (\ns ->
          \entry ->
            case entry of {
-             (,) n value -> insertNodeMap n value ns
+             (n, value) -> insertNodeMap n value ns
            })
       IM.empty
       entries;
   -- Linear construction when identities are already strictly ascending. Unlike
   -- the generic lazy map builder, every graph node retains strictNode's demand.
-  nodesFromDistinctAscList :: [] ((,) Int Node) -> IntMap Node;
+  nodesFromDistinctAscList :: [(Int, Node)] -> IntMap Node;
   nodesFromDistinctAscList entries =
     case buildNodeTree (L.length entries) entries of {
-      (,) tree remaining -> seq tree (IntMap tree)
+      (tree, remaining) -> seq tree (IntMap tree)
     };
-  buildNodeTree :: Int -> [] ((,) Int Node) -> (,) (Map Int Node) ([] ((,) Int Node));
+  buildNodeTree :: Int -> [(Int, Node)] -> (Map Int Node, [(Int, Node)]);
   -- Keep each completed subtree strict while consuming the list.
   -- A lazy Pair field otherwise retains a second construction
   -- spine until the final root demands all its child maps.
   buildNodeTree count entries =
     if (count <= 0)
-    then (,) MapEmpty entries
+    then (MapEmpty, entries)
     else case buildNodeTree (quotInt count 2) entries of {
-           (,) left rest ->
+           (left, rest) ->
              case rest of {
                [] -> panic "invalid sorted graph entries";
-               (:) ((,) key value) following ->
+               (key, value) : following ->
                  let {
                    node = strictNode value
                  } in
                  seq node
                    (case buildNodeTree ((count - quotInt count 2) - 1) following of {
-                      (,) right after ->
+                      (right, after) ->
                         let {
                           tree = M.node count key node left right
                         } in
-                        seq tree ((,) tree after)
+                        seq tree (tree, after)
                     })
              }
          };
@@ -136,25 +136,25 @@ module GraphModel where {
       Left message -> Left message;
       Right result -> action result
     };
-  mapE :: forall a b. (a -> Either String b) -> [] a -> Either String ([] b);
+  mapE :: forall a b. (a -> Either String b) -> [a] -> Either String [b];
   mapE action values =
     case values of {
       [] -> Right [];
-      (:) value rest ->
+      value : rest ->
         bindE (action value)
-          (\result -> bindE (mapE action rest) (\results -> Right ((:) result results)))
+          (\result -> bindE (mapE action rest) (\results -> Right (result : results)))
     };
-  mapE_ :: forall a b. (a -> Either String b) -> [] a -> Either String ();
+  mapE_ :: forall a b. (a -> Either String b) -> [a] -> Either String ();
   mapE_ action values =
     case values of {
       [] -> Right ();
-      (:) value rest -> bindE (action value) (\ignored -> mapE_ action rest)
+      value : rest -> bindE (action value) (\ignored -> mapE_ action rest)
     };
-  foldE :: forall a b. (a -> b -> Either String a) -> a -> [] b -> Either String a;
+  foldE :: forall a b. (a -> b -> Either String a) -> a -> [b] -> Either String a;
   foldE action initial values =
     case values of {
       [] -> Right initial;
-      (:) value rest -> bindE (action initial value) (\next -> foldE action next rest)
+      value : rest -> bindE (action initial value) (\next -> foldE action next rest)
     };
   check :: Bool -> String -> Either String ();
   check condition message = if condition then Right () else Left message;
@@ -224,18 +224,18 @@ module GraphModel where {
           _ -> False
         }
     };
-  equalInts :: [] Int -> [] Int -> Bool;
+  equalInts :: [Int] -> [Int] -> Bool;
   equalInts xs ys =
     case xs of {
       [] ->
         case ys of {
           [] -> True;
-          (:) _ _ -> False
+          _ : _ -> False
         };
-      (:) x rest ->
+      x : rest ->
         case ys of {
           [] -> False;
-          (:) y tail -> ((x == y) && equalInts rest tail)
+          y : tail -> ((x == y) && equalInts rest tail)
         }
     };
   equalTag :: GTag -> GTag -> Bool;
@@ -325,8 +325,8 @@ module GraphModel where {
       Nothing -> Nothing;
       Just n -> Just (f n)
     };
-  freshId :: Graph -> (,) Int Graph;
-  freshId (Graph ns ls fresh) = (,) fresh (mkGraph ns ls (fresh + 1));
+  freshId :: Graph -> (Int, Graph);
+  freshId (Graph ns ls fresh) = (fresh, mkGraph ns ls (fresh + 1));
   resolve :: Graph -> Int -> Int;
   resolve graph identity =
     case IM.lookup identity (links graph) of {
@@ -349,22 +349,22 @@ module GraphModel where {
   setNode identity node graph =
     mkGraph (insertNodeMap (resolve graph identity) node (nodes graph)) (links graph)
       (nextId graph);
-  newNode :: GTag -> Maybe Int -> Flag -> Graph -> (,) Int Graph;
+  newNode :: GTag -> Maybe Int -> Flag -> Graph -> (Int, Graph);
   newNode t b f graph =
     case freshId graph of {
-      (,) identity next -> (,) identity (setNode identity (mkNode t b f) next)
+      (identity, next) -> (identity, setNode identity (mkNode t b f) next)
     };
-  children :: GTag -> [] Int;
+  children :: GTag -> [Int];
   children t =
     case t of {
       GBot -> [];
       GBotK _ -> [];
-      GArr a b -> (:) a ((:) b []);
+      GArr a b -> [a, b];
       GCon c ns -> ns;
       GTyCon _ _ -> [];
       GSkolem _ _ -> [];
-      GTyApp f a -> (:) f ((:) a []);
-      GGen n -> (:) n []
+      GTyApp f a -> [f, a];
+      GGen n -> [n]
     };
   mapTag :: (Int -> Int) -> GTag -> GTag;
   mapTag f t =
@@ -404,13 +404,13 @@ module GraphModel where {
       _ -> panic "internal invariant: expected a generalization node"
     };
   -- A cache is shared across all roots, but only completed nodes are inserted.
-  kindVisit :: Graph -> IntSet -> IntMap Kind -> Int -> Either String ((,) Kind (IntMap Kind));
+  kindVisit :: Graph -> IntSet -> IntMap Kind -> Int -> Either String (Kind, IntMap Kind);
   kindVisit graph path known original =
     let {
       identity = resolve graph original
     } in
     case IM.lookup identity known of {
-      Just kind -> Right ((,) kind known);
+      Just kind -> Right (kind, known);
       Nothing ->
         if IS.member identity path
         then Left "infinite type (occurs check)"
@@ -419,28 +419,28 @@ module GraphModel where {
                   bindE (kindTag graph (IS.insert identity path) known (tag node))
                     (\answer ->
                        case answer of {
-                         (,) kind cache -> Right ((,) kind (IM.insert identity kind cache))
+                         (kind, cache) -> Right (kind, IM.insert identity kind cache)
                        }))
     };
-  kindTag :: Graph -> IntSet -> IntMap Kind -> GTag -> Either String ((,) Kind (IntMap Kind));
+  kindTag :: Graph -> IntSet -> IntMap Kind -> GTag -> Either String (Kind, IntMap Kind);
   kindTag graph path known t =
     case t of {
-      GBot -> Right ((,) Star known);
-      GBotK k -> Right ((,) k known);
-      GTyCon c k -> Right ((,) k known);
-      GSkolem n k -> Right ((,) k known);
+      GBot -> Right (Star, known);
+      GBotK k -> Right (k, known);
+      GTyCon c k -> Right (k, known);
+      GSkolem n k -> Right (k, known);
       GGen n -> kindVisit graph path known n;
       GArr a b ->
         bindE (kindVisit graph path known a)
           (\first ->
              case first of {
-               (,) ka next ->
+               (ka, next) ->
                  bindE (kindVisit graph path next b)
                    (\second ->
                       case second of {
-                        (,) kb final ->
+                        (kb, final) ->
                           if (equalKind ka Star && equalKind kb Star)
-                          then Right ((,) Star final)
+                          then Right (Star, final)
                           else Left "function types require kind * arguments"
                       })
              });
@@ -452,27 +452,27 @@ module GraphModel where {
                   bindE (kindVisit graph path cache n)
                     (\answer ->
                        case answer of {
-                         (,) kind next ->
+                         (kind, next) ->
                            if equalKind kind Star
                            then Right next
                            else Left "legacy type constructor has a non-* argument"
                        }))
              known
              ns)
-          (\cache -> Right ((,) Star cache));
+          (\cache -> Right (Star, cache));
       GTyApp f a ->
         bindE (kindVisit graph path known f)
           (\first ->
              case first of {
-               (,) kf next ->
+               (kf, next) ->
                  bindE (kindVisit graph path next a)
                    (\second ->
                       case second of {
-                        (,) ka final -> bindE (applyKind kf ka) (\kind -> Right ((,) kind final))
+                        (ka, final) -> bindE (applyKind kf ka) (\kind -> Right (kind, final))
                       })
              })
     };
-  kindsAt :: Graph -> [] Int -> Either String (IntMap Kind);
+  kindsAt :: Graph -> [Int] -> Either String (IntMap Kind);
   kindsAt graph starts =
     foldE
       (\known ->
@@ -480,7 +480,7 @@ module GraphModel where {
            bindE (kindVisit graph IS.empty known identity)
              (\answer ->
                 case answer of {
-                  (,) kind cache -> Right cache
+                  (kind, cache) -> Right cache
                 }))
       IM.empty
       starts;
@@ -489,13 +489,13 @@ module GraphModel where {
     bindE (kindVisit graph IS.empty IM.empty start)
       (\answer ->
          case answer of {
-           (,) kind cache -> Right kind
+           (kind, cache) -> Right kind
          });
-  reachableVisit :: Graph -> IntSet -> [] Int -> IntSet;
+  reachableVisit :: Graph -> IntSet -> [Int] -> IntSet;
   reachableVisit graph seen pending =
     case pending of {
       [] -> seen;
-      (:) original rest ->
+      original : rest ->
         let {
           identity = resolve graph original
         } in
@@ -505,14 +505,14 @@ module GraphModel where {
                (L.append (children (tag (nodeAt graph identity))) rest)
     };
   reachable :: Graph -> Int -> IntSet;
-  reachable graph start = reachableVisit graph IS.empty ((:) start []);
+  reachable graph start = reachableVisit graph IS.empty [start];
   -- Validation asks about one node. Match the seed's visited search, stopping
   -- at the first successful path instead of materializing every descendant.
-  containsVisit :: Graph -> Int -> IntSet -> [] Int -> Bool;
+  containsVisit :: Graph -> Int -> IntSet -> [Int] -> Bool;
   containsVisit graph wanted seen pending =
     case pending of {
       [] -> False;
-      (:) original rest ->
+      original : rest ->
         let {
           identity = resolve graph original
         } in
@@ -525,7 +525,7 @@ module GraphModel where {
     };
   structurallyContains :: Graph -> Int -> Int -> Bool;
   structurallyContains graph parent target =
-    containsVisit graph (resolve graph target) IS.empty ((:) parent []);
+    containsVisit graph (resolve graph target) IS.empty [parent];
   underBinderStep :: Graph -> Int -> Maybe Int -> Bool;
   underBinderStep graph wanted current =
     case current of {
@@ -538,30 +538,30 @@ module GraphModel where {
   underBinder :: Graph -> Int -> Int -> Bool;
   underBinder graph identity ancestor =
     underBinderStep graph (resolve graph ancestor) (binder (nodeAt graph identity));
-  bindingChildrenMap :: Graph -> IntMap ([] Int);
+  bindingChildrenMap :: Graph -> IntMap [Int];
   bindingChildrenMap graph =
     L.foldlStrict
       (\table ->
          \entry ->
            case entry of {
-             (,) n v ->
+             (n, v) ->
                case binder v of {
                  Nothing -> table;
                  Just parent ->
                    let {
                      previous = IM.findWithDefault [] parent table
                    } in
-                   seq previous (IM.insert parent ((:) n previous) table)
+                   seq previous (IM.insert parent (n : previous) table)
                }
            })
       IM.empty
       (IM.toList (nodes graph));
-  inertVisit :: Graph -> IntMap ([] Int) -> IntMap Bool -> Int -> (,) Bool (IntMap Bool);
+  inertVisit :: Graph -> IntMap [Int] -> IntMap Bool -> Int -> (Bool, IntMap Bool);
   -- A bottom is never inert. Match the seed's short-circuiting conjunction:
   -- even constructing the binding index is unnecessary for this query.
   inertVisit graph descendants known identity =
     case IM.lookup identity known of {
-      Just answer -> (,) answer known;
+      Just answer -> (answer, known);
       Nothing ->
         if isBottom (tag (nodeAt graph identity))
         then strictPair False (IM.insert identity False known)
@@ -574,16 +574,16 @@ module GraphModel where {
                     (\state ->
                        \child ->
                          case state of {
-                           (,) answer cache ->
+                           (answer, cache) ->
                              if answer
                              then case inertVisit graph descendants cache child of {
-                                    (,) childAnswer next -> strictPair childAnswer next
+                                    (childAnswer, next) -> strictPair childAnswer next
                                   }
                              else state
                          })
-                    ((,) True known)
+                    (True, known)
                     flexibleChildren of {
-               (,) answer cache -> strictPair answer (IM.insert identity answer cache)
+               (answer, cache) -> strictPair answer (IM.insert identity answer cache)
              }
     };
   inertNodes :: Graph -> IntMap Bool;
@@ -595,14 +595,14 @@ module GraphModel where {
       (\known ->
          \n ->
            case inertVisit graph descendants known n of {
-             (,) answer cache -> cache
+             (answer, cache) -> cache
            })
       IM.empty
       (IM.keys (nodes graph));
   inert :: Graph -> Int -> Bool;
   inert graph original =
     case inertVisit graph (bindingChildrenMap graph) IM.empty (resolve graph original) of {
-      (,) answer known -> answer
+      (answer, known) -> answer
     };
   flexiblePath :: Graph -> Int -> Bool;
   flexiblePath graph identity =
@@ -615,25 +615,25 @@ module GraphModel where {
           Just parent -> flexiblePath graph parent
         }
     };
-  flexiblePathVisit :: Graph -> IntMap Bool -> Int -> (,) Bool (IntMap Bool);
+  flexiblePathVisit :: Graph -> IntMap Bool -> Int -> (Bool, IntMap Bool);
   flexiblePathVisit graph known identity =
     case IM.lookup identity known of {
-      Just answer -> (,) answer known;
+      Just answer -> (answer, known);
       Nothing ->
         let {
           answer =
             case nodeAt graph identity of {
-              Node (GGen root) b f -> (,) True known;
-              Node t b Rigid -> (,) False known;
+              Node (GGen root) b f -> (True, known);
+              Node t b Rigid -> (False, known);
               Node t b Flexible ->
                 case b of {
-                  Nothing -> (,) True known;
+                  Nothing -> (True, known);
                   Just parent -> flexiblePathVisit graph known parent
                 }
             }
         } in
         case answer of {
-          (,) value cache -> strictPair value (IM.insert identity value cache)
+          (value, cache) -> strictPair value (IM.insert identity value cache)
         }
     };
   permissions :: Graph -> IntMap Permission;
@@ -647,7 +647,7 @@ module GraphModel where {
           (\known ->
              \n ->
                case flexiblePathVisit graph known n of {
-                 (,) answer cache -> cache
+                 (answer, cache) -> cache
                })
           IM.empty
           (IM.keys (nodes graph))
@@ -670,39 +670,39 @@ module GraphModel where {
          else if flexiblePath graph identity then Green else Red;
   -- Validating the binding tree before using ancestry makes sparse identities
   -- and disconnected cycles as safe as dense source-generated graphs.
-  bindingVisitIndexed :: IntMap ([] Int) ->
+  bindingVisitIndexed :: IntMap [Int] ->
                          Int ->
-                         (,) Int (IntMap ((,) Int Int)) -> (,) Int (IntMap ((,) Int Int));
+                         (Int, IntMap (Int, Int)) -> (Int, IntMap (Int, Int));
   bindingVisitIndexed descendants identity state =
     case state of {
-      (,) start known ->
+      (start, known) ->
         case L.foldlStrict (\current -> \n -> bindingVisitIndexed descendants n current)
                (strictPair (start + 1) known)
                (IM.findWithDefault [] identity descendants) of {
-          (,) end final -> strictPair end (IM.insert identity (strictPair start end) final)
+          (end, final) -> strictPair end (IM.insert identity (strictPair start end) final)
         }
     };
   bindingVisit :: Graph ->
-                  Int -> (,) Int (IntMap ((,) Int Int)) -> (,) Int (IntMap ((,) Int Int));
+                  Int -> (Int, IntMap (Int, Int)) -> (Int, IntMap (Int, Int));
   bindingVisit graph identity state = bindingVisitIndexed (bindingChildrenMap graph) identity state;
-  bindingIntervals :: Graph -> Either String (IntMap ((,) Int Int));
+  bindingIntervals :: Graph -> Either String (IntMap (Int, Int));
   bindingIntervals graph =
     let {
       roots =
         L.filter
           (\entry ->
              case entry of {
-               (,) n v -> equalMaybeInt (binder v) Nothing
+               (n, v) -> equalMaybeInt (binder v) Nothing
              })
           (IM.toList (nodes graph))
     } in
     case roots of {
-      (:) ((,) root node) [] ->
+      [(root, node)] ->
         bindE
           (mapE_
              (\entry ->
                 case entry of {
-                  (,) n v ->
+                  (n, v) ->
                     case binder v of {
                       Nothing -> Right ();
                       Just b -> check (IM.member b (nodes graph)) "missing binder"
@@ -710,26 +710,26 @@ module GraphModel where {
                 })
              (IM.toList (nodes graph)))
           (\ignored ->
-             case bindingVisit graph root ((,) 0 IM.empty) of {
-               (,) count intervals ->
+             case bindingVisit graph root (0, IM.empty) of {
+               (count, intervals) ->
                  if (count == IM.size (nodes graph))
                  then Right intervals
                  else Left "cyclic binding tree"
              });
       _ -> Left "graph must have one binding root"
     };
-  intervalContains :: IntMap ((,) Int Int) -> Int -> Int -> Bool;
+  intervalContains :: IntMap (Int, Int) -> Int -> Int -> Bool;
   intervalContains intervals ancestor identity =
     case IM.lookup ancestor intervals of {
       Nothing -> False;
-      Just ((,) start end) ->
+      Just (start, end) ->
         case IM.lookup identity intervals of {
           Nothing -> False;
-          Just ((,) position ignored) -> ((start <= position) && (position < end))
+          Just (position, ignored) -> ((start <= position) && (position < end))
         }
     };
-  validateNodeBinder :: Graph -> (,) Int Node -> Either String ();
-  validateNodeBinder graph ((,) identity node) =
+  validateNodeBinder :: Graph -> (Int, Node) -> Either String ();
+  validateNodeBinder graph (identity, node) =
     case binder node of {
       Nothing -> check (isGen (tag node)) "binding root must be a gen node";
       Just parent ->
@@ -741,7 +741,7 @@ module GraphModel where {
              else check (structurallyContains graph parent identity)
                     "a type binder must structurally contain its node")
     };
-  validateChild :: Graph -> IntMap ((,) Int Int) -> Int -> Int -> Either String ();
+  validateChild :: Graph -> IntMap (Int, Int) -> Int -> Int -> Either String ();
   validateChild graph intervals parent child =
     bindE (require graph child)
       (\node ->
@@ -751,8 +751,8 @@ module GraphModel where {
                 Nothing -> Left "structural child has no binder";
                 Just b -> check (intervalContains intervals b parent) "ill-dominated type graph"
               });
-  validateEdges :: Graph -> IntMap ((,) Int Int) -> (,) Int Node -> Either String ();
-  validateEdges graph intervals ((,) identity node) =
+  validateEdges :: Graph -> IntMap (Int, Int) -> (Int, Node) -> Either String ();
+  validateEdges graph intervals (identity, node) =
     if (isGen (tag node) && L.not (equalFlag (flag node) Flexible))
     then Left "gen nodes must be flexible"
     else bindE (mapE_ (validateChild graph intervals identity) (children (tag node)))
@@ -762,17 +762,17 @@ module GraphModel where {
   denseDisjoint :: forall a b. IntMap a -> IntMap b -> Bool;
   denseDisjoint left right =
     L.all (\key -> IM.notMember key right) (IM.keys left);
-  denseBounds :: Graph -> Maybe ((,) Int Int);
+  denseBounds :: Graph -> Maybe (Int, Int);
   denseBounds graph =
     case IM.lookupMin (nodes graph) of {
       Nothing -> Nothing;
-      Just ((,) low first) ->
+      Just (low, first) ->
         case IM.lookupMax (nodes graph) of {
           Nothing -> Nothing;
-          Just ((,) high last) ->
+          Just (high, last) ->
             if (((high - low) <= (8 * IM.size (nodes graph))) &&
                 denseDisjoint (nodes graph) (links graph))
-            then Just ((,) low high)
+            then Just (low, high)
             else Nothing
         }
     };
@@ -841,28 +841,28 @@ module GraphModel where {
       GTyApp f a -> ("TyApp " ++ (showInt f ++ (" " ++ showInt a)));
       GGen n -> ("Gen " ++ showInt n)
     };
-  typeMismatch :: GTag -> GTag -> Either String ((,) GTag ([] ((,) Int Int)));
+  typeMismatch :: GTag -> GTag -> Either String (GTag, [(Int, Int)]);
   typeMismatch a b =
     Left ("type constructor mismatch: " ++ (tagDescription a ++ (" versus " ++ tagDescription b)));
-  tagEquations :: GTag -> GTag -> Either String ((,) GTag ([] ((,) Int Int)));
+  tagEquations :: GTag -> GTag -> Either String (GTag, [(Int, Int)]);
   tagEquations a b =
     if (isGen a || isGen b)
     then Left "cannot unify generalization nodes"
     else if isBottom a
-         then Right ((,) b [])
+         then Right (b, [])
          else if isBottom b
-              then Right ((,) a [])
+              then Right (a, [])
               else case a of {
                      GArr x y ->
                        case b of {
-                         GArr z w -> Right ((,) a ((:) ((,) x z) ((:) ((,) y w) [])));
+                         GArr z w -> Right (a, [(x, z), (y, w)]);
                          _ -> typeMismatch a b
                        };
                      GCon c xs ->
                        case b of {
                          GCon d ys ->
                            if (eqString c d && (L.length xs == L.length ys))
-                           then Right ((,) a (L.zip xs ys))
+                           then Right (a, L.zip xs ys)
                            else typeMismatch a b;
                          _ -> typeMismatch a b
                        };
@@ -870,7 +870,7 @@ module GraphModel where {
                        case b of {
                          GTyCon d l ->
                            if (eqString c d && equalKind k l)
-                           then Right ((,) a [])
+                           then Right (a, [])
                            else typeMismatch a b;
                          _ -> typeMismatch a b
                        };
@@ -878,19 +878,19 @@ module GraphModel where {
                        case b of {
                          GSkolem d l ->
                            if ((c == d) && equalKind k l)
-                           then Right ((,) a [])
+                           then Right (a, [])
                            else typeMismatch a b;
                          _ -> typeMismatch a b
                        };
                      GTyApp f x ->
                        case b of {
-                         GTyApp h y -> Right ((,) a ((:) ((,) f h) ((:) ((,) x y) [])));
+                         GTyApp h y -> Right (a, [(f, h), (x, y)]);
                          _ -> typeMismatch a b
                        };
                      _ -> typeMismatch a b
                    };
-  firstOrder :: IntMap Kind -> Graph -> (,) Int Int -> Either String Graph;
-  firstOrder kinds graph ((,) left right) =
+  firstOrder :: IntMap Kind -> Graph -> (Int, Int) -> Either String Graph;
+  firstOrder kinds graph (left, right) =
     let {
       a = resolve graph left
     } in
@@ -912,7 +912,7 @@ module GraphModel where {
                  else bindE (tagEquations (tag (nodeAt graph a)) (tag (nodeAt graph b)))
                         (\answer ->
                            case answer of {
-                             (,) newTag equations ->
+                             (newTag, equations) ->
                                let {
                                  winner = if (a < b) then a else b
                                } in
@@ -941,13 +941,13 @@ module GraphModel where {
          (nodes graph))
       (links graph)
       (nextId graph);
-  equationNodes :: (,) Int Int -> [] Int;
-  equationNodes ((,) a b) = (:) a ((:) b []);
-  checkedFirstOrder :: [] ((,) Int Int) -> Graph -> Either String Graph;
+  equationNodes :: (Int, Int) -> [Int];
+  equationNodes (a, b) = [a, b];
+  checkedFirstOrder :: [(Int, Int)] -> Graph -> Either String Graph;
   checkedFirstOrder equations before =
     bindE (kindsAt before (L.concatMap equationNodes equations))
       (\kinds -> foldE (firstOrder kinds) before equations);
-  unify :: [] ((,) Int Int) -> Graph -> Either String Graph;
+  unify :: [(Int, Int)] -> Graph -> Either String Graph;
   unify equations before =
     bindE (validateGraph before)
       (\ignored ->
@@ -961,17 +961,17 @@ module GraphModel where {
       (\seen ->
          \entry ->
            case entry of {
-             (,) n v ->
+             (n, v) ->
                if isBottom (tag v)
                then reachableVisit skeleton seen (children (tag (nodeAt skeleton n)))
                else seen
            })
       IS.empty
       (IM.toList (nodes old));
-  classesIndex :: Graph -> Graph -> IntMap ([] Int);
+  classesIndex :: Graph -> Graph -> IntMap [Int];
   classesIndex old skeleton =
     L.foldlStrict
-      (\classes -> \n -> IM.insertWith L.append (resolve skeleton n) ((:) n []) classes)
+      (\classes -> \n -> IM.insertWith L.append (resolve skeleton n) [n] classes)
       IM.empty
       (IM.keys (nodes old));
   parentsIndex :: Graph -> IntMap IntSet;
@@ -980,7 +980,7 @@ module GraphModel where {
       (\index ->
          \entry ->
            case entry of {
-             (,) parent node ->
+             (parent, node) ->
                L.foldlStrict
                  (\known ->
                     \child ->
@@ -996,14 +996,14 @@ module GraphModel where {
            })
       IM.empty
       (IM.toList (nodes graph));
-  flagsIndex :: Graph -> IntMap ([] Int) -> IntMap Flag;
+  flagsIndex :: Graph -> IntMap [Int] -> IntMap Flag;
   flagsIndex old classes =
     IM.map
       (\members ->
          if L.any (\n -> equalFlag (flag (nodeAt old n)) Rigid) members then Rigid else Flexible)
       classes;
   candidateIndex :: Graph ->
-                    Graph -> IntMap ([] Int) -> IntMap IntSet -> IntSet -> IntMap ([] Int);
+                    Graph -> IntMap [Int] -> IntMap IntSet -> IntSet -> IntMap [Int];
   candidateIndex old skeleton classes parents grafted =
     IM.mapWithKey
       (\n ->
@@ -1025,18 +1025,18 @@ module GraphModel where {
               then IS.union originalParents (IM.findWithDefault IS.empty n parents)
               else originalParents))
       classes;
-  bindingPath :: IntMap (Maybe Int) -> Int -> [] Int;
+  bindingPath :: IntMap (Maybe Int) -> Int -> [Int];
   bindingPath tree identity =
     case IM.lookup identity tree of {
-      Nothing -> (:) identity [];
-      Just Nothing -> (:) identity [];
-      Just (Just parent) -> (:) identity (bindingPath tree parent)
+      Nothing -> [identity];
+      Just Nothing -> [identity];
+      Just (Just parent) -> identity : bindingPath tree parent
     };
-  commonAncestor :: IntMap (Maybe Int) -> [] Int -> Either String (Maybe Int);
+  commonAncestor :: IntMap (Maybe Int) -> [Int] -> Either String (Maybe Int);
   commonAncestor tree candidates =
     case candidates of {
       [] -> Right Nothing;
-      (:) first rest ->
+      first : rest ->
         case L.find
                (\candidate ->
                   L.all
@@ -1048,8 +1048,8 @@ module GraphModel where {
           Just ancestor -> Right (Just ancestor)
         }
     };
-  buildBindingTree :: IntMap ([] Int) ->
-                      IntMap ([] Int) ->
+  buildBindingTree :: IntMap [Int] ->
+                      IntMap [Int] ->
                       Int ->
                       IntMap (Maybe Int) ->
                       IntMap Int -> IntSet -> Either String (IntMap (Maybe Int));
@@ -1059,25 +1059,25 @@ module GraphModel where {
         if (IM.size tree == total)
         then Right tree
         else Left "cyclic structure/binding dependencies";
-      Just ((,) identity remaining) ->
+      Just (identity, remaining) ->
         bindE (commonAncestor tree (IM.findWithDefault [] identity candidates))
           (\parent ->
-             case L.foldlStrict releaseDependency ((,) counts remaining)
+             case L.foldlStrict releaseDependency (counts, remaining)
                     (IM.findWithDefault [] identity dependents) of {
-               (,) nextCounts nextReady ->
+               (nextCounts, nextReady) ->
                  buildBindingTree candidates dependents total (IM.insert identity parent tree)
                    nextCounts
                    nextReady
              })
     };
-  releaseDependency :: (,) (IntMap Int) IntSet -> Int -> (,) (IntMap Int) IntSet;
-  releaseDependency ((,) counts ready) child =
+  releaseDependency :: (IntMap Int, IntSet) -> Int -> (IntMap Int, IntSet);
+  releaseDependency (counts, ready) child =
     let {
       count = (IM.get child counts - 1)
     } in
     strictPair (IM.insert child count counts)
       (if (count == 0) then IS.insert child ready else ready);
-  rebuildBinders :: IntMap ([] Int) -> IntMap IntSet -> Either String (IntMap (Maybe Int));
+  rebuildBinders :: IntMap [Int] -> IntMap IntSet -> Either String (IntMap (Maybe Int));
   rebuildBinders candidates dependencies =
     let {
       counts = IM.map IS.size dependencies
@@ -1091,9 +1091,9 @@ module GraphModel where {
           (\index ->
              \entry ->
                case entry of {
-                 (,) n ds ->
+                 (n, ds) ->
                    L.foldlStrict
-                     (\known -> \dependency -> IM.insertWith L.append dependency ((:) n []) known)
+                     (\known -> \dependency -> IM.insertWith L.append dependency [n] known)
                      index
                      (IS.toList ds)
                })
@@ -1112,20 +1112,20 @@ module GraphModel where {
     };
   raisedBinder :: Graph ->
                   Graph ->
-                  IntMap (Maybe Int) -> (,) Int Node -> Either String ((,) Int (Maybe Int));
-  raisedBinder old skeleton tree ((,) n v) =
+                  IntMap (Maybe Int) -> (Int, Node) -> Either String (Int, Maybe Int);
+  raisedBinder old skeleton tree (n, v) =
     case IM.lookup (resolve skeleton n) tree of {
       Nothing -> Left "missing rebuilt binder";
-      Just Nothing -> Right ((,) n Nothing);
+      Just Nothing -> Right (n, Nothing);
       Just (Just wanted) ->
-        bindE (raisedBinderClimb old skeleton wanted (binder v)) (\parent -> Right ((,) n parent))
+        bindE (raisedBinderClimb old skeleton wanted (binder v)) (\parent -> Right (n, parent))
     };
   checkOriginalPermission :: Graph ->
                              IntMap Permission ->
                              IntMap Permission ->
                              IntMap Flag ->
-                             IntMap (Maybe Int) -> (,) Int Node -> Either String ();
-  checkOriginalPermission skeleton oldPermissions raisedPermissions newFlags up ((,) identity node) =
+                             IntMap (Maybe Int) -> (Int, Node) -> Either String ();
+  checkOriginalPermission skeleton oldPermissions raisedPermissions newFlags up (identity, node) =
     let {
       oldPermission = IM.get identity oldPermissions
     } in
@@ -1148,11 +1148,11 @@ module GraphModel where {
                   L.not (equalFlag (flag node) (IM.get image newFlags)))
               then Left "cannot weaken a protected type variable"
               else Right ();
-  checkMergePairs :: IntMap Permission -> IntMap (Maybe Int) -> [] Int -> Either String ();
+  checkMergePairs :: IntMap Permission -> IntMap (Maybe Int) -> [Int] -> Either String ();
   checkMergePairs raisedPermissions up members =
     case members of {
       [] -> Right ();
-      (:) first rest ->
+      first : rest ->
         bindE
           (mapE_
              (\other ->
@@ -1229,15 +1229,15 @@ module GraphModel where {
                              (links skeleton)
                              (nextId skeleton))))));
   insideScope :: Graph ->
-                 Int -> IntMap ((,) Int Int) -> IntMap Bool -> Int -> (,) Bool (IntMap Bool);
+                 Int -> IntMap (Int, Int) -> IntMap Bool -> Int -> (Bool, IntMap Bool);
   insideScope graph generalization intervals known identity =
     case IM.lookup identity known of {
-      Just answer -> (,) answer known;
+      Just answer -> (answer, known);
       Nothing ->
         let {
           answer =
             case binder (nodeAt graph identity) of {
-              Nothing -> (,) False known;
+              Nothing -> (False, known);
               Just parent ->
                 let {
                   p = resolve graph parent
@@ -1246,87 +1246,87 @@ module GraphModel where {
                   gen = resolve graph generalization
                 } in
                 if (p == gen)
-                then (,) True known
+                then (True, known)
                 else if (IM.member gen intervals && IM.member p intervals)
-                     then (,) (intervalContains intervals gen p) known
+                     then (intervalContains intervals gen p, known)
                      else insideScope graph generalization intervals known p
             }
         } in
         case answer of {
-          (,) value cache -> strictPair value (IM.insert identity value cache)
+          (value, cache) -> strictPair value (IM.insert identity value cache)
         }
     };
   expansionVisitCached :: Graph ->
                           Int ->
-                          IntMap ((,) Int Int) ->
-                          (,) IntSet (IntMap Bool) -> [] Int -> (,) IntSet (IntMap Bool);
+                          IntMap (Int, Int) ->
+                          (IntSet, IntMap Bool) -> [Int] -> (IntSet, IntMap Bool);
   expansionVisitCached graph generalization intervals state pending =
     case pending of {
       [] -> state;
-      (:) original rest ->
+      original : rest ->
         case state of {
-          (,) seen scopes ->
+          (seen, scopes) ->
             let {
               identity = resolve graph original
             } in
             if IS.member identity seen
             then expansionVisitCached graph generalization intervals state rest
             else case insideScope graph generalization intervals scopes identity of {
-                   (,) local known ->
+                   (local, known) ->
                      expansionVisitCached graph generalization intervals
-                       ((,) (IS.insert identity seen) known)
+                       (IS.insert identity seen, known)
                        (L.append (if local then children (tag (nodeAt graph identity)) else [])
                           rest)
                  }
         }
     };
-  expansionVisit :: Graph -> Int -> IntSet -> [] Int -> IntSet;
+  expansionVisit :: Graph -> Int -> IntSet -> [Int] -> IntSet;
   expansionVisit graph generalization seen pending =
-    case expansionVisitCached graph generalization IM.empty ((,) seen IM.empty) pending of {
-      (,) visited scopes -> visited
+    case expansionVisitCached graph generalization IM.empty (seen, IM.empty) pending of {
+      (visited, scopes) -> visited
     };
-  allocateCopiesUnordered :: Graph -> [] Int -> (,) (IntMap Int) Graph;
+  allocateCopiesUnordered :: Graph -> [Int] -> (IntMap Int, Graph);
   allocateCopiesUnordered graph originals =
     L.foldlStrict
       (\state ->
          \original ->
            case state of {
-             (,) copies current ->
+             (copies, current) ->
                case freshId current of {
-                 (,) fresh next ->
+                 (fresh, next) ->
                    seq fresh (strictPair (IM.insert original fresh copies) (strictGraph next))
                }
            })
-      ((,) IM.empty graph)
+      (IM.empty, graph)
       originals;
   -- Expansion visits enumerate distinct ascending identities. Allocate the
   -- corresponding contiguous fresh range and balanced map directly, instead
   -- of rebuilding a graph wrapper and inserting into the copy map per identity.
   -- The general public helper retains the preceding fold for other list orders.
-  ascendingCopyIdentities :: [] Int -> Bool;
+  ascendingCopyIdentities :: [Int] -> Bool;
   ascendingCopyIdentities originals =
     case originals of {
       [] -> True;
-      (:) first rest -> ascendingCopyIdentitiesAfter first rest
+      first : rest -> ascendingCopyIdentitiesAfter first rest
     };
-  ascendingCopyIdentitiesAfter :: Int -> [] Int -> Bool;
+  ascendingCopyIdentitiesAfter :: Int -> [Int] -> Bool;
   ascendingCopyIdentitiesAfter previous originals =
     case originals of {
       [] -> True;
-      (:) n rest -> ((previous < n) && ascendingCopyIdentitiesAfter n rest)
+      n : rest -> ((previous < n) && ascendingCopyIdentitiesAfter n rest)
     };
-  freshCopyEntries :: Int -> [] Int -> [] ((,) Int Int);
+  freshCopyEntries :: Int -> [Int] -> [(Int, Int)];
   freshCopyEntries first originals =
     case originals of {
       [] -> [];
-      (:) original rest ->
-        seq first ((:) ((,) original first) (freshCopyEntries (first + 1) rest))
+      original : rest ->
+        seq first ((original, first) : freshCopyEntries (first + 1) rest)
     };
-  allocateCopies :: Graph -> [] Int -> (,) (IntMap Int) Graph;
+  allocateCopies :: Graph -> [Int] -> (IntMap Int, Graph);
   allocateCopies graph originals =
     case originals of {
-      [] -> (,) IM.empty graph;
-      (:) _ _ ->
+      [] -> (IM.empty, graph);
+      _ : _ ->
         if L.not (ascendingCopyIdentities originals)
         then allocateCopiesUnordered graph originals
         else let {
@@ -1375,28 +1375,28 @@ module GraphModel where {
                 (flag node);
   expand :: Int ->
             Int ->
-            Graph -> Either String ((,) ((,,) Int (IntMap Int) ([] ((,) Int Int))) Graph);
+            Graph -> Either String ((Int, IntMap Int, [(Int, Int)]), Graph);
   expand generalization destination graph =
     expandWithScopes IM.empty generalization destination graph;
-  expandWithScopes :: IntMap ((,) Int Int) ->
+  expandWithScopes :: IntMap (Int, Int) ->
                       Int ->
                       Int ->
                       Graph ->
-                      Either String ((,) ((,,) Int (IntMap Int) ([] ((,) Int Int))) Graph);
+                      Either String ((Int, IntMap Int, [(Int, Int)]), Graph);
   expandWithScopes intervals generalization destination graph =
     let {
       source = genRoot graph generalization
     } in
-    case expansionVisitCached graph generalization intervals ((,) IS.empty IM.empty)
-           ((:) source []) of {
-      (,) visited scopes ->
+    case expansionVisitCached graph generalization intervals (IS.empty, IM.empty)
+           [source] of {
+      (visited, scopes) ->
         let {
           originals = IS.toList visited
         } in
         bindE (kindsAt graph originals)
           (\kinds ->
              case allocateCopies graph originals of {
-               (,) copies allocated ->
+               (copies, allocated) ->
                  let {
                    copy = copyIdentity graph copies
                  } in
@@ -1417,8 +1417,7 @@ module GraphModel where {
                    frontier = L.filter (\n -> L.not (IM.findWithDefault False n scopes)) originals
                  } in
                  Right
-                   ((,) ((,,) (copy source) copies (L.map (\n -> (,) n (copy n)) frontier))
-                      result)
+                   ((copy source, copies, L.map (\n -> (n, copy n)) frontier), result)
              })
     };
   -- Freeze one solved recursive member without instantiating its environment.
@@ -1431,7 +1430,7 @@ module GraphModel where {
                        Int ->
                        Int ->
                        Int ->
-                       Graph -> Either String ((,) ((,) Int (IntMap Int)) Graph);
+                       Graph -> Either String ((Int, IntMap Int), Graph);
   materializeExport generalization selected destination parent graph =
     bindE (validateGraph graph)
       (\valid ->
@@ -1470,11 +1469,11 @@ module GraphModel where {
                          Int ->
                          Int ->
                          Int ->
-                         Int -> Either String ((,) ((,) Int (IntMap Int)) Graph);
+                         Int -> Either String ((Int, IntMap Int), Graph);
   materializeExportIn graph generalization source destination parent =
-    case expansionVisitCached graph generalization IM.empty ((,) IS.empty IM.empty)
-           ((:) source []) of {
-      (,) visited scopes ->
+    case expansionVisitCached graph generalization IM.empty (IS.empty, IM.empty)
+           [source] of {
+      (visited, scopes) ->
         let {
           originals = L.filter (\n -> IM.findWithDefault False n scopes) (IS.toList visited)
         } in
@@ -1488,7 +1487,7 @@ module GraphModel where {
              "recursive export root must be group-bound or external")
           (\rootChecked ->
              case allocateCopies graph originals of {
-               (,) copies allocated ->
+               (copies, allocated) ->
                  bindE (mapE_ (validateExportCopy graph generalization source copies) originals)
                    (\copiesChecked ->
                       let {
@@ -1507,7 +1506,7 @@ module GraphModel where {
                             result
                       } in
                       bindE (validateGraph exported)
-                        (\verified -> Right ((,) ((,) (copy source) copies) exported)))
+                        (\verified -> Right ((copy source, copies), exported)))
              })
     };
   validateExportCopy :: Graph -> Int -> Int -> IntMap Int -> Int -> Either String ();
@@ -1570,7 +1569,7 @@ module GraphModel where {
   -- A field proxy already exists in the scope tree. Only its structural root
   -- is replaced; the original parameter and every external frontier identity
   -- are untouched. The returned map is the complete fresh-copy receipt.
-  materializeField :: Int -> Int -> Graph -> Either String ((,) (IntMap Int) Graph);
+  materializeField :: Int -> Int -> Graph -> Either String (IntMap Int, Graph);
   materializeField original destination graph =
     bindE (validateGraph graph)
       (\valid -> bindE
@@ -1581,7 +1580,7 @@ module GraphModel where {
         (\freshChecked -> materializeFieldIn original destination graph));
   -- Trusted solver entry: prepare has checked graph/counter invariants, and
   -- each prior solver operation preserves them. The case audits its output.
-  materializeFieldIn :: Int -> Int -> Graph -> Either String ((,) (IntMap Int) Graph);
+  materializeFieldIn :: Int -> Int -> Graph -> Either String (IntMap Int, Graph);
   materializeFieldIn original destination graph =
     bindE (knownFieldInterface graph original)
       (\eligible -> bindE (check eligible "pattern field has no known polymorphic interface")
@@ -1597,13 +1596,13 @@ module GraphModel where {
                 }) "pattern projection requires its original external-root proxy")
               (\proxyChecked ->
                 case expansionVisitCached graph source IM.empty
-                  ((,) (IS.singleton source) (IM.singleton source True))
+                  (IS.singleton source, IM.singleton source True)
                   (children (tag (nodeAt graph source))) of {
-                  (,) visited scopes ->
+                  (visited, scopes) ->
                     let { originals = L.filter (\n -> IM.findWithDefault False n scopes)
                       (IS.toList visited) } in
                     case allocateCopies graph originals of {
-                      (,) copies allocated ->
+                      (copies, allocated) ->
                         bindE (mapE_ (validateFieldCopy graph source copies) originals)
                           (\copiesChecked ->
                             let { copy = copyIdentity graph copies } in
@@ -1611,8 +1610,8 @@ module GraphModel where {
                               (\current n -> setNode (copy n)
                                 (fieldCopyNode graph source target copies n) current)
                               allocated originals } in
-                            Right ((,) copies (setNode target
-                              (mkNode (GGen (copy source)) (binder proxy) (flag proxy)) copied)))
+                            Right (copies, setNode target
+                              (mkNode (GGen (copy source)) (binder proxy) (flag proxy)) copied))
                     }
                 }))));
   validateFieldCopy :: Graph -> Int -> IntMap Int -> Int -> Either String ();
@@ -1692,25 +1691,25 @@ module GraphModel where {
          (nodes graph))
       (links graph)
       (nextId graph);
-  orderedVisitReverse :: Graph -> (,) IntSet ([] Int) -> Int -> (,) IntSet ([] Int);
-  orderedVisitReverse graph ((,) seen order) original =
+  orderedVisitReverse :: Graph -> (IntSet, [Int]) -> Int -> (IntSet, [Int]);
+  orderedVisitReverse graph (seen, order) original =
     let {
       identity = resolve graph original
     } in
     if IS.member identity seen
-    then (,) seen order
-    else case L.foldl (orderedVisitReverse graph) ((,) (IS.insert identity seen) order)
+    then (seen, order)
+    else case L.foldl (orderedVisitReverse graph) (IS.insert identity seen, order)
                 (children (tag (nodeAt graph identity))) of {
-           (,) visited result -> (,) visited ((:) identity result)
+           (visited, result) -> (visited, identity : result)
          };
-  orderedVisit :: Graph -> (,) IntSet ([] Int) -> Int -> (,) IntSet ([] Int);
-  orderedVisit graph ((,) seen prefix) original =
-    case orderedVisitReverse graph ((,) seen []) original of {
-      (,) visited result -> (,) visited (L.append prefix (L.reverse result))
+  orderedVisit :: Graph -> (IntSet, [Int]) -> Int -> (IntSet, [Int]);
+  orderedVisit graph (seen, prefix) original =
+    case orderedVisitReverse graph (seen, []) original of {
+      (visited, result) -> (visited, L.append prefix (L.reverse result))
     };
-  orderedBelow :: Graph -> Int -> [] Int;
+  orderedBelow :: Graph -> Int -> [Int];
   orderedBelow graph root =
-    case orderedVisitReverse graph ((,) IS.empty []) root of {
-      (,) seen order -> L.reverse order
+    case orderedVisitReverse graph (IS.empty, []) root of {
+      (seen, order) -> L.reverse order
     };
 }

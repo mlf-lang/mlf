@@ -2990,7 +2990,7 @@ checkedFallthroughSharingChecks = do
   forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
     case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p04Prog of
       T.Left err -> fail ("P0-4 codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
-      T.Right ((,,,) _ chunks _ _) ->
+      T.Right (_, chunks, _, _) ->
         let ir = unlines (map H.unpack chunks)
          in check ("P0-4 (" ++ tag ++ ") emits no joinrec.st. outside runST") False ("joinrec.st." `isInfixOf` ir)
   let mkBigByteArr v = prim T.PNewByteArray [IR.CInt 1, iterate addOne v !! 28]
@@ -3023,7 +3023,7 @@ checkedFallthroughSharingChecks = do
   forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
     case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p06Prog of
       T.Left err -> fail ("P0-6 codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
-      T.Right ((,,,) _ chunks _ _) ->
+      T.Right (_, chunks, _, _) ->
         let ir = unlines (map H.unpack chunks)
          in check ("P0-6 (" ++ tag ++ ") retains joinrec.io. loop") True ("joinrec.io." `isInfixOf` ir)
   let p11Prog =
@@ -3046,7 +3046,7 @@ checkedFallthroughSharingChecks = do
   forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
     case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p11Prog of
       T.Left err -> fail ("P1-1 codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
-      T.Right ((,,,) _ chunks _ _) ->
+      T.Right (_, chunks, _, _) ->
         let ir = unlines (map H.unpack chunks)
          in check ("P1-1 (" ++ tag ++ ") preserves musttail on recursive worker with local JoinRec arg") True
               ("musttail call ptr @mlf.worker.930(" `isInfixOf` ir)
@@ -3074,7 +3074,7 @@ checkedFallthroughSharingChecks = do
   forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
     case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p15BoxedProg of
       T.Left err -> fail ("P1 #5 CoreTailWW codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
-      T.Right ((,,,) _ chunks _ _) ->
+      T.Right (_, chunks, _, _) ->
         let ir = unlines (map H.unpack chunks)
          in check ("P1 #5 CoreTailWW (" ++ tag ++ ") preserves musttail on @mlf.result.935 with JoinRec arg") True
               ("musttail call ptr @mlf.result.935(" `isInfixOf` ir)
@@ -3104,7 +3104,7 @@ checkedFallthroughSharingChecks = do
   forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
     case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p15DoubleProg of
       T.Left err -> fail ("P1 #5 ReturnDouble codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
-      T.Right ((,,,) _ chunks _ _) ->
+      T.Right (_, chunks, _, _) ->
         let ir = unlines (map H.unpack chunks)
          in check ("P1 #5 ReturnDouble (" ++ tag ++ ") preserves musttail on @mlf.result.990 with JoinRec arg") True
               ("musttail call double @mlf.result.990(" `isInfixOf` ir)
@@ -3114,12 +3114,12 @@ checkedFallthroughSharingChecks = do
         [ ( "linted-chains",
             case Codegen.generateCoreLinted Build.NoStaticBindings M.empty "" [] True Codegen.recursiveWorkerAliases True S.empty M.empty M.empty prog of
               T.Left err -> T.Left err
-              T.Right ((,,,) _ chunks _ _) -> T.Right (unlines (map H.unpack chunks))
+              T.Right (_, chunks, _, _) -> T.Right (unlines (map H.unpack chunks))
           ),
           ( "prepared-chains",
             case Codegen.generatePreparedProgram True S.empty M.empty M.empty prog of
               T.Left err -> T.Left err
-              T.Right ((,) _ chunks) -> T.Right (unlines (map H.unpack chunks))
+              T.Right (_, chunks) -> T.Right (unlines (map H.unpack chunks))
           )
         ]
       bindSinkSTProg =

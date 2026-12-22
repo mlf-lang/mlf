@@ -14,17 +14,17 @@ module MLF.Entry.BuiltinPrelude where {
   -- exact nongenerated source identity and saves this deterministic output.
   source identity = case (do {
     object <- Artifact.builtinPrelude; raw <- Context.prepareObject identity object;
-    Right ((,) object raw)
+    Right (object, raw)
   }) of {
     Left message -> ioReturn (Left message);
-    Right ((,) object raw) -> do {
+    Right (object, raw) -> do {
       images <- Literal.imageFields Literal.literalImage object;
       ioReturn (do { pair <- images; Right (renderSource raw object pair) })
     }
   };
-  renderSource raw object ((,) ((,) interfaceImage ifields) ((,) objectImage ofields)) =
+  renderSource raw object ((interfaceImage, ifields), (objectImage, ofields)) =
     let { pieces = Literal.rawPreludePieces raw;
-      fields ((,) low patches) = "(,) (" ++ Literal.objectLiteral low ++ ") (" ++ Literal.objectLiteral patches ++ ")"
+      fields (low, patches) = "(" ++ Literal.objectLiteral low ++ ", " ++ Literal.objectLiteral patches ++ ")"
     } in
     concatStringList
       ["-- mlf:syntax shared-haskell-v1\n",
@@ -43,8 +43,8 @@ module MLF.Entry.BuiltinPrelude where {
        Literal.objectLiteral (Artifact.encodeObject object),
        ";\n  interfaceImage :: String;\n  interfaceImage = ", Literal.objectLiteral interfaceImage,
        ";\n  objectImage :: String;\n  objectImage = ", Literal.objectLiteral objectImage,
-       ";\n  interfaceOctets :: (,) String String;\n  interfaceOctets = ", fields ifields,
-       ";\n  objectOctets :: (,) String String;\n  objectOctets = ", fields ofields, "\n}\n"];
+       ";\n  interfaceOctets :: (String, String);\n  interfaceOctets = ", fields ifields,
+       ";\n  objectOctets :: (String, String);\n  objectOctets = ", fields ofields, "\n}\n"];
   main = do {
     count <- getArgCount;
     if count == 1 then do {

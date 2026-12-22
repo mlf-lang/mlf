@@ -38,7 +38,7 @@ metadata = do
   assert (Metadata.primitiveArity PConcatStringList == 1) "primitive arity"
   assert (Metadata.primitiveStrict PConcatStringList) "strict operand"
   assert (case Metadata.primitiveSignature PConcatStringList of
-    ((,) [] (Function (Applied list [Applied input []]) (Applied output []))) ->
+    ([], Function (Applied list [Applied input []]) (Applied output [])) ->
       eqString list "[]" && eqString input "String" && eqString output "String"
     _ -> False) "primitive signature"
   assert (case Metadata.lookupTargetPrimitive "concatStringList" of
@@ -129,25 +129,25 @@ main = do
     "list-bottom" ->
       printInt (stringLength (join engine (panic "list-first")))
     "head-before-tail" ->
-      printInt (stringLength (join engine ((:) (panic "head-first") (panic "tail-second"))))
+      printInt (stringLength (join engine (panic "head-first" : panic "tail-second")))
     "tail-required" ->
-      printInt (stringLength (join engine ((:) "a" (panic "tail-required"))))
+      printInt (stringLength (join engine ("a" : panic "tail-required")))
     "second-before-tail" ->
-      printInt (stringLength (join engine ((:) "a" ((:) (panic "second-first") (panic "tail-second")))))
+      printInt (stringLength (join engine ("a" : panic "second-first" : panic "tail-second")))
     "third-before-tail" ->
-      printInt (stringLength (join engine ((:) "a" ((:) "b" ((:) (panic "third-first") (panic "tail-second"))))))
+      printInt (stringLength (join engine ("a" : "b" : panic "third-first" : panic "tail-second")))
     "empty-before-second" ->
-      printInt (stringLength (join engine ((:) "" ((:) (panic "second-first") (panic "tail-second")))))
+      printInt (stringLength (join engine ("" : panic "second-first" : panic "tail-second")))
     "singleton-bottom" ->
       printInt (stringLength (join engine [panic "singleton-required"]))
     "empty-pair-tail" ->
-      printInt (stringLength (join engine ((:) "" ((:) "" (panic "tail-required")))))
+      printInt (stringLength (join engine ("" : "" : panic "tail-required")))
     "strict-string-left" ->
       printInt (stringLength (join engine [concatString (panic "string-left") (panic "string-right")]))
     "outer-head-before-suffix" ->
       printInt (stringLength (appendJoined engine [panic "head-first"] (panic "suffix-second")))
     "outer-tail-before-suffix" ->
-      printInt (stringLength (appendJoined engine ((:) "a" (panic "tail-first")) (panic "suffix-second")))
+      printInt (stringLength (appendJoined engine ("a" : panic "tail-first") (panic "suffix-second")))
     "unused-result" ->
       let unused = join engine (panic "unused-list") in printInt 1
     "untaken-result" ->

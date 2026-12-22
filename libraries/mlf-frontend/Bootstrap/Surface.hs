@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Surface where
 
@@ -459,7 +460,7 @@ closeInstanceWith project scoped projectBody scope@(HelperScope graph@(Dependenc
               roots = sortBy (Dependency.compareSlots nodes) (map Dependency.boundId members)
           ensure (Dependency.uniqueSlots nodes roots) "duplicate value declaration"
           mapEither
-            ((,) (Dependency.symbolName symbols i))
+            (Dependency.symbolName symbols i,)
             ( bindResolvedGroups
                 scoped
                 (V.at (projectedBindings project needed))
@@ -538,7 +539,7 @@ lowerSurfaceInWithNewtypes newtypes env program =
                 do
                   ms <-
                     traverseEither
-                      (\(n, value) -> mapEither ((,) n) (lowerExpressionWithNewtypes newtypes env value))
+                      (\(n, value) -> mapEither (n,) (lowerExpressionWithNewtypes newtypes env value))
                       methods
                   Right (SInstanceDecl vars context name types ms)
             )
@@ -740,7 +741,7 @@ lowerWithNewtypes newtypes env expression =
             value <- go a
             freshPure (SSignature value ty)
         SLocalRec defs body -> do
-          ds <- mapM (\(b, mode, rhs) -> fmap ((,,) b mode) (go rhs)) defs
+          ds <- mapM (\(b, mode, rhs) -> fmap (b, mode,) (go rhs)) defs
           fmap (SLocalRec ds) (go body)
         SLetRec definitions body ->
           do
@@ -1238,7 +1239,7 @@ lowerGuardRhsWithNewtypes newtypes env expression =
             (rest, result) <- goBranch next rhs
             freshPure (if isAlwaysTrueGuard c then rest else choose c rest (SBoolLit False), result)
           _ -> case guardMatchParts body of
-            Nothing -> fmap ((,) c) (go body)
+            Nothing -> fmap (c,) (go body)
             Just (source, pat, success) -> do
               -- This subset requires a refutable one-field constructor.
               -- Consult the resolved declaration before creating a strict case.
@@ -1267,10 +1268,10 @@ lowerGuardRhsWithNewtypes newtypes env expression =
           value <- go rhs
           fmap (SLocalLet binder value) (goGuard body)
         SLetRec definitions body -> do
-          ds <- mapM (\(n, mode, a) -> fmap ((,,) n mode) (go a)) definitions
+          ds <- mapM (\(n, mode, a) -> fmap (n, mode,) (go a)) definitions
           fmap (SLetRec ds) (goGuard body)
         SLocalRec definitions body -> do
-          ds <- mapM (\(b, mode, a) -> fmap ((,,) b mode) (go a)) definitions
+          ds <- mapM (\(b, mode, a) -> fmap (b, mode,) (go a)) definitions
           fmap (SLocalRec ds) (goGuard body)
         SDeclScope ids body -> fmap (SDeclScope ids) (goGuard body)
         SGivenScope names body -> fmap (SGivenScope names) (goGuard body)

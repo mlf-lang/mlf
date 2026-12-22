@@ -10,7 +10,7 @@ module MLF.PreparedLibraryData (libraries, parseLibrary) where {
 
   -- Admission remains disabled until ordinary-provenance generation and the
   -- independent source/native controls qualify a fixed library closure.
-  libraries :: [] Libraries.RawLibrary;
+  libraries :: [Libraries.RawLibrary];
   libraries = [];
   -- The disabled registry always uses the ordinary parser. Populated compiler
   -- builds independently regenerate the private exact-source parse inventory.

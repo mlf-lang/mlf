@@ -22,9 +22,9 @@ def actions(source):
 class NativeBatchTests(unittest.TestCase):
     def test_original_full_fixture_and_model_remain_byte_exact(self):
         good, expected, bad, inventory = native.fixture()
-        self.assertEqual(digest(good), "2de3d6d50d08c7cadf6e0651046aceae0d0424671e05694374fe60dc309dd8ff")
+        self.assertEqual(digest(good), "6412ac4bb4c13538f6f00b156929d2cfd6e8f59e005f1099b6492169768f4869")
         self.assertEqual(digest(expected), "4a93db24d2adfba8420650fb3d9d359be942d1cfe2a56af9b973cada336bdfc6")
-        self.assertEqual(digest(bad), "016665a1cbac56fd0fec739e4a17da27cd7608efc4e38391e87725fe36b8d706")
+        self.assertEqual(digest(bad), "6ce8c1a29fea14564d3baa4da5b7915f60aaaaf336e2753c9bb1fe70bb8c33f3")
         self.assertEqual(inventory, dict(signed_keys=199, output_lines=4107, map_cases=9,
             set_cases=7, index_view_checks=35, lazy_payload_checks=9, selected_payload_error_checks=1))
 

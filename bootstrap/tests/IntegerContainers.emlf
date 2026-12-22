@@ -9,41 +9,42 @@ import qualified Bootstrap.IntSet as IS
 -- Scalar Int64 arithmetic and an ordered association list are independent of
 -- the specialized lookup/update workers. The 35 distinct keys include both
 -- signed endpoints and values on both sides of the native tagged boundary.
-edgeKeys :: [] Int
+edgeKeys :: [Int]
 edgeKeys = L.concatMap (\center -> L.map (\offset -> center + offset) (L.range (-2) 2))
-  ((:) (-9223372036854775806)
-  ((:) (-4611686018427392000)
-  ((:) (-4611686018427387904)
-  ((:) 0
-  ((:) 4611686018427387904
-  ((:) 4611686018427392000
-  ((:) 9223372036854775805 [])))))))
+  [ (-9223372036854775806)
+  , (-4611686018427392000)
+  , (-4611686018427387904)
+  , 0
+  , 4611686018427387904
+  , 4611686018427392000
+  , 9223372036854775805
+  ]
 
 expect :: Bool -> String -> IO ()
 expect condition message = if condition then pure () else panic message
 
-oracleLookup :: Int -> [] ((,) Int Int) -> Maybe Int
+oracleLookup :: Int -> [(Int, Int)] -> Maybe Int
 oracleLookup key entries = case entries of
   [] -> Nothing
-  (:) ((,) k v) rest -> if key == k then Just v else oracleLookup key rest
+  (k, v) : rest -> if key == k then Just v else oracleLookup key rest
 
-oraclePut :: (Int -> Int -> Int -> Int) -> Int -> Int -> [] ((,) Int Int) -> [] ((,) Int Int)
+oraclePut :: (Int -> Int -> Int -> Int) -> Int -> Int -> [(Int, Int)] -> [(Int, Int)]
 oraclePut combine key value entries = case entries of
-  [] -> (:) ((,) key value) []
-  (:) ((,) k v) rest ->
-    if key < k then (:) ((,) key value) entries
-    else if key == k then (:) ((,) key (combine key value v)) rest
-    else (:) ((,) k v) (oraclePut combine key value rest)
+  [] -> [(key, value)]
+  (k, v) : rest ->
+    if key < k then (key, value) : entries
+    else if key == k then (key, combine key value v) : rest
+    else (k, v) : oraclePut combine key value rest
 
-oracleDelete :: Int -> [] ((,) Int Int) -> [] ((,) Int Int)
+oracleDelete :: Int -> [(Int, Int)] -> [(Int, Int)]
 oracleDelete key entries = case entries of
   [] -> []
-  (:) ((,) k v) rest -> if key == k then rest else (:) ((,) k v) (oracleDelete key rest)
+  (k, v) : rest -> if key == k then rest else (k, v) : oracleDelete key rest
 
 equalBool :: Bool -> Bool -> Bool
 equalBool a b = if a then b else L.not b
 
-matches :: IntMap Int -> [] ((,) Int Int) -> Int -> Bool
+matches :: IntMap Int -> [(Int, Int)] -> Int -> Bool
 matches actual expected key =
   let want = oracleLookup key expected in
   L.eqMaybe eqInt (IM.lookup key actual) want &&
@@ -51,7 +52,7 @@ matches actual expected key =
   equalBool (IM.notMember key actual) (L.isNothing want) &&
   IM.findWithDefault 987654321 key actual == L.fromMaybe 987654321 want
 
-steps :: Int -> Int -> IntMap Int -> IntSet -> [] ((,) Int Int) -> Bool
+steps :: Int -> Int -> IntMap Int -> IntSet -> [(Int, Int)] -> Bool
 steps remaining seed actual keys expected = if remaining <= 0 then True else
   let key = L.index edgeKeys (seed % L.length edgeKeys) in
   let value = seed * 3 - 101 in
@@ -67,17 +68,17 @@ steps remaining seed actual keys expected = if remaining <= 0 then True else
   IM.valid next && L.eqList (L.eqPair eqInt eqInt) (IM.toList next) want &&
   L.eqList eqInt (IM.elems next) (L.map L.snd want) &&
   L.eqList eqInt (IS.toList nextKeys) (L.map L.fst want) &&
-  L.all (matches next want) (L.append edgeKeys ((:) (key + 1) ((:) (key - 1) []))) &&
+  L.all (matches next want) (L.append edgeKeys [key + 1, key - 1]) &&
   L.all (\probe -> equalBool (IS.member probe nextKeys) (L.isJust (oracleLookup probe want))) edgeKeys &&
   steps (remaining - 1) nextSeed next nextKeys want
 
 -- Different insertion orders must produce the same Patricia prefix and key
 -- order. Every intermediate map checks cached counts and routing; the ordered
 -- association-list oracle uses only scalar comparisons and list recursion.
-insertionPrefixes :: [] Int -> IntMap Int -> [] ((,) Int Int) -> Bool
+insertionPrefixes :: [Int] -> IntMap Int -> [(Int, Int)] -> Bool
 insertionPrefixes order tree oracle = case order of
   [] -> True
-  (:) key rest ->
+  key : rest ->
     let next = IM.insert key (key * 7) tree in
     let expected = oraclePut (\k fresh old -> fresh) key (key * 7) oracle in
     IM.valid next && L.eqList (L.eqPair eqInt eqInt) (IM.toList next) expected &&
@@ -85,8 +86,8 @@ insertionPrefixes order tree oracle = case order of
 
 insertionCase :: Int -> Int -> Int -> Int -> Bool
 insertionCase offset first second third =
-  let order = L.map (\key -> offset + key) ((:) first ((:) second ((:) third []))) in
-  let tree = IM.fromList (L.map (\key -> (,) key (key * 7)) order) in
+  let order = L.map (\key -> offset + key) [first, second, third] in
+  let tree = IM.fromList (L.map (\key -> (key, key * 7)) order) in
   insertionPrefixes order IM.empty [] &&
   (case tree of { IntMap raw -> case raw of { IntMapBin count prefix left right -> count == 3 && prefix == offset + 2; _ -> False } })
 
@@ -117,10 +118,10 @@ semantics = do
   expect (L.not (IM.valid (IntMap (IntMapBin 2 1 (IntMapTip 1 10) (IntMapTip 2 20))))) "invalid child routing accepted"
   expect (L.not (IM.valid (IntMap (IntMapBin 1 1 IntMapNil (IntMapTip 1 10))))) "empty Patricia branch accepted"
   expect (steps 1200 17 IM.empty IS.empty []) "specialized integer containers differ from association-list oracle"
-  expect (IM.valid (IM.fromList (L.map (\key -> (,) key key) edgeKeys))) "ascending large-key map"
-  expect (IM.valid (IM.fromList (L.map (\key -> (,) key key) (L.reverse edgeKeys)))) "descending large-key map"
+  expect (IM.valid (IM.fromList (L.map (\key -> (key, key)) edgeKeys))) "ascending large-key map"
+  expect (IM.valid (IM.fromList (L.map (\key -> (key, key)) (L.reverse edgeKeys)))) "descending large-key map"
   expect (IS.size (IS.fromList (L.append edgeKeys edgeKeys)) == L.length edgeKeys) "set fromList duplicates"
-  let duplicates = (:) ((,) 1 10) ((:) ((,) 1 20) ((:) ((,) 1 30) []))
+  let duplicates = [(1, 10), (1, 20), (1, 30)]
   expect (IM.get 1 (IM.fromList duplicates) == 30) "fromList last key wins"
   expect (IM.get 1 (IM.fromListWith subInt duplicates) == 20) "fromListWith new old order"
   let lazy = IM.singleton 1 (panic "forced stored value")

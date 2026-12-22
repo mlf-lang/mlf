@@ -245,13 +245,13 @@ module Bootstrap.IntMap where {
   foldlWithKey action result (IntMap tree) = foldlTree action result tree;
   foldl :: forall a b. (b -> a -> b) -> b -> IntMap a -> b;
   foldl action result tree = foldlWithKey (\rest key value -> action rest value) result tree;
-  toList :: forall a. IntMap a -> [] ((,) Int a);
-  toList tree = foldrWithKey (\key value rest -> (:) ((,) key value) rest) [] tree;
-  toAscList :: forall a. IntMap a -> [] ((,) Int a);
+  toList :: forall a. IntMap a -> [(Int, a)];
+  toList tree = foldrWithKey (\key value rest -> (key, value) : rest) [] tree;
+  toAscList :: forall a. IntMap a -> [(Int, a)];
   toAscList tree = toList tree;
-  keys :: forall a. IntMap a -> [] Int;
-  keys tree = foldrWithKey (\key value rest -> (:) key rest) [] tree;
-  elems :: forall a. IntMap a -> [] a;
+  keys :: forall a. IntMap a -> [Int];
+  keys tree = foldrWithKey (\key value rest -> key : rest) [] tree;
+  elems :: forall a. IntMap a -> [a];
   elems tree = foldr (:) [] tree;
   keysBitmap :: forall a. IntMapTree a -> Int;
   keysBitmap tree = case tree of {
@@ -268,19 +268,19 @@ module Bootstrap.IntMap where {
   };
   keysSet :: forall a. IntMap a -> IntSet;
   keysSet (IntMap tree) = IS.wrap (keysSetTree tree);
-  fromList :: forall a. [] ((,) Int a) -> IntMap a;
-  fromList entries = wrap (L.foldlStrict (\tree ((,) key value) -> insertTree key value tree) IntMapNil entries);
-  fromListWith :: forall a. (a -> a -> a) -> [] ((,) Int a) -> IntMap a;
+  fromList :: forall a. [(Int, a)] -> IntMap a;
+  fromList entries = wrap (L.foldlStrict (\tree (key, value) -> insertTree key value tree) IntMapNil entries);
+  fromListWith :: forall a. (a -> a -> a) -> [(Int, a)] -> IntMap a;
   fromListWith combine entries = wrap
-    (L.foldlStrict (\tree ((,) key value) -> insertWithTree combine key value tree) IntMapNil entries);
+    (L.foldlStrict (\tree (key, value) -> insertWithTree combine key value tree) IntMapNil entries);
   ascLinkTop :: forall a. AscStack a -> Int -> IntMapTree a -> Int -> AscStack a;
   ascLinkTop stack key right bit = case stack of {
     NoStack -> Push bit right stack;
     Push old left rest -> if P.unsignedLess old bit
       then ascLinkTop rest key (node (P.mask key old) left right) bit else Push bit right stack
   };
-  ascInsert :: forall a. AscState a -> (,) Int a -> AscState a;
-  ascInsert state ((,) key value) = case state of {
+  ascInsert :: forall a. AscState a -> (Int, a) -> AscState a;
+  ascInsert state (key, value) = case state of {
     NoState -> seq key (State key value NoStack);
     State previous old stack ->
       if key == previous then State key value stack
@@ -294,7 +294,7 @@ module Bootstrap.IntMap where {
       if P.signBranch prefix then node prefix right left
       else ascLinkStack rest key (node prefix left right)
   };
-  fromDistinctAscList :: forall a. [] ((,) Int a) -> IntMap a;
+  fromDistinctAscList :: forall a. [(Int, a)] -> IntMap a;
   fromDistinctAscList entries = wrap (case L.foldlStrict ascInsert NoState entries of {
     NoState -> IntMapNil;
     State key value stack -> ascLinkStack stack key (tip key value)
@@ -320,7 +320,7 @@ module Bootstrap.IntMap where {
   unionWith combine (IntMap a) (IntMap b) = wrap (unionTree combine a b);
   union :: forall a. IntMap a -> IntMap a -> IntMap a;
   union a b = unionWith (\left right -> left) a b;
-  unions :: forall a. [] (IntMap a) -> IntMap a;
+  unions :: forall a. [IntMap a] -> IntMap a;
   unions trees = L.foldlStrict union empty trees;
   differenceTree :: forall a b. IntMapTree a -> IntMapTree b -> IntMapTree a;
   differenceTree a b = case a of {
@@ -385,54 +385,54 @@ module Bootstrap.IntMap where {
   filterWithKey predicate tree = mapMaybeWithKey (\key value -> if predicate key value then Just value else Nothing) tree;
   filter :: forall a. (a -> Bool) -> IntMap a -> IntMap a;
   filter predicate tree = filterWithKey (\key value -> predicate value) tree;
-  lookupMinTree :: forall a. IntMapTree a -> Maybe ((,) Int a);
+  lookupMinTree :: forall a. IntMapTree a -> Maybe (Int, a);
   lookupMinTree tree = case tree of {
-    IntMapNil -> Nothing; IntMapTip key value -> Just ((,) key value);
+    IntMapNil -> Nothing; IntMapTip key value -> Just (key, value);
     IntMapBin count prefix left right -> lookupMinTree (if P.signBranch prefix then right else left)
   };
-  lookupMaxTree :: forall a. IntMapTree a -> Maybe ((,) Int a);
+  lookupMaxTree :: forall a. IntMapTree a -> Maybe (Int, a);
   lookupMaxTree tree = case tree of {
-    IntMapNil -> Nothing; IntMapTip key value -> Just ((,) key value);
+    IntMapNil -> Nothing; IntMapTip key value -> Just (key, value);
     IntMapBin count prefix left right -> lookupMaxTree (if P.signBranch prefix then left else right)
   };
-  lookupMin :: forall a. IntMap a -> Maybe ((,) Int a);
+  lookupMin :: forall a. IntMap a -> Maybe (Int, a);
   lookupMin (IntMap tree) = lookupMinTree tree;
-  lookupMax :: forall a. IntMap a -> Maybe ((,) Int a);
+  lookupMax :: forall a. IntMap a -> Maybe (Int, a);
   lookupMax (IntMap tree) = lookupMaxTree tree;
-  findMin :: forall a. IntMap a -> (,) Int a;
+  findMin :: forall a. IntMap a -> (Int, a);
   findMin tree = case lookupMin tree of { Nothing -> panic "findMin: empty map"; Just result -> result };
-  findMax :: forall a. IntMap a -> (,) Int a;
+  findMax :: forall a. IntMap a -> (Int, a);
   findMax tree = case lookupMax tree of { Nothing -> panic "findMax: empty map"; Just result -> result };
-  minViewTree :: forall a. IntMapTree a -> Maybe ((,) ((,) Int a) (IntMapTree a));
+  minViewTree :: forall a. IntMapTree a -> Maybe ((Int, a), IntMapTree a);
   minViewTree tree = case tree of {
-    IntMapNil -> Nothing; IntMapTip key value -> Just ((,) ((,) key value) IntMapNil);
+    IntMapNil -> Nothing; IntMapTip key value -> Just ((key, value), IntMapNil);
     IntMapBin count prefix left right ->
       if P.signBranch prefix
-      then L.mapOptional (\((,) item rest) -> (,) item (bin prefix left rest)) (minViewTree right)
-      else L.mapOptional (\((,) item rest) -> (,) item (bin prefix rest right)) (minViewTree left)
+      then L.mapOptional (\(item, rest) -> (item, bin prefix left rest)) (minViewTree right)
+      else L.mapOptional (\(item, rest) -> (item, bin prefix rest right)) (minViewTree left)
   };
-  minViewWithKey :: forall a. IntMap a -> Maybe ((,) ((,) Int a) (IntMap a));
-  minViewWithKey (IntMap tree) = L.mapOptional (\((,) item rest) -> (,) item (wrap rest)) (minViewTree tree);
+  minViewWithKey :: forall a. IntMap a -> Maybe ((Int, a), IntMap a);
+  minViewWithKey (IntMap tree) = L.mapOptional (\(item, rest) -> (item, wrap rest)) (minViewTree tree);
   lookupIndexTree :: forall a. Int -> Int -> IntMapTree a -> Maybe Int;
   lookupIndexTree = Rank.mapRankTree;
   lookupIndex :: forall a. Int -> IntMap a -> Maybe Int;
   lookupIndex key values = Rank.mapRank key 0 (Rank.indexMap values);
-  elemAtTree :: forall a. Int -> IntMapTree a -> Maybe ((,) Int a);
+  elemAtTree :: forall a. Int -> IntMapTree a -> Maybe (Int, a);
   elemAtTree = Rank.mapEntryTree;
-  elemAt :: forall a. Int -> IntMap a -> Maybe ((,) Int a);
+  elemAt :: forall a. Int -> IntMap a -> Maybe (Int, a);
   elemAt position (IntMap tree) = elemAtTree position tree;
-  data OrderedEntry a = EndEntries | NextEntry Int a ([] (IntMapTree a));
+  data OrderedEntry a = EndEntries | NextEntry Int a [IntMapTree a];
   -- Visit leaves in the same signed order as foldrTree. The unvisited
   -- subtrees form a stack bounded by the height of the Patricia trie.
-  nextEntry :: forall a. [] (IntMapTree a) -> OrderedEntry a;
+  nextEntry :: forall a. [IntMapTree a] -> OrderedEntry a;
   nextEntry pending = case pending of {
     [] -> EndEntries;
-    (:) tree rest -> case tree of {
+    tree : rest -> case tree of {
       IntMapNil -> nextEntry rest;
       IntMapTip key value -> NextEntry key value rest;
       IntMapBin _ prefix left right -> if P.signBranch prefix
-        then nextEntry ((:) right ((:) left rest))
-        else nextEntry ((:) left ((:) right rest))
+        then nextEntry (right : left : rest)
+        else nextEntry (left : right : rest)
     }
   };
   eqIntMap :: forall a. (a -> a -> Bool) -> IntMap a -> IntMap a -> Bool;

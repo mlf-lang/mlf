@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.CrateQuery where
 
@@ -766,7 +767,7 @@ renderFields encoded = case encoded of
 -- Nested bounds contribute their bytes only to the final string.
 data FieldEncoding = FieldEncoding Int ([String] -> [String])
 
-fieldText value = FieldEncoding (stringLength value) ((:) value)
+fieldText value = FieldEncoding (stringLength value) (value :)
 
 frameFields =
   let -- Authenticate this field's payload before inspecting the following
@@ -2763,7 +2764,7 @@ runLoweredGroups prepare cacheDir inventory groups available objects inferred re
             case cached of
               Right object -> Right (True, object)
               Left _ ->
-                mapEither ((,) False) (infer datatypes)
+                mapEither (False,) (infer datatypes)
       case result of
         Left error -> ioReturn (Left error)
         Right (hit, object) ->
