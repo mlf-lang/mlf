@@ -6,6 +6,56 @@
 #include "test_case_events.h"
 #include "../../runtime/mlf_process_supervisor.h"
 #include <math.h>
+#ifndef MLF_PROCESS_SUPERVISOR_TEST_HOOKS
+#error "Compile process_supervisor_tests.c and mlf_process_supervisor.c with -DMLF_PROCESS_SUPERVISOR_TEST_HOOKS"
+#endif
+extern void (*mlf_ps_test_after_copy_spec_hook)(void);
+static unsigned after_copy_hook_hits;
+static void stall_after_copy_spec_hook(void) {
+    ++after_copy_hook_hits;
+#ifdef _WIN32
+    Sleep(80);
+#else
+    struct timespec wait_ts = {0, 80000000};
+    nanosleep(&wait_ts, NULL);
+#endif
+}
+#ifndef _WIN32
+#include <fcntl.h>
+extern int (*mlf_ps_test_kill_hook)(pid_t, int);
+extern void (*mlf_ps_test_before_ready_hook)(void);
+extern void (*mlf_ps_test_guard_after_ready_hook)(void);
+static char kill_log_path[4096];
+static int record_kill_hook(pid_t pid, int sig) {
+    int fd = open(kill_log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd >= 0) {
+        char line[96];
+        int n = snprintf(line, sizeof(line), "%ld %d\n", (long)pid, sig);
+        if (n > 0) { ssize_t w = write(fd, line, (size_t)n); (void)w; }
+        close(fd);
+    }
+    return kill(pid, sig);
+}
+static void stall_before_ready_hook(void) {
+    struct timespec five = {5, 0};
+    nanosleep(&five, NULL);
+}
+static char guard_hook_ready_path[4096];
+static char guard_hook_release_path[4096];
+static double guard_hook_sleep_until;
+static void guard_after_ready_wait_gate_hook(void) {
+    test_touch(guard_hook_ready_path);
+    (void)test_await(guard_hook_release_path, 10);
+}
+static void guard_after_ready_cross_deadline_hook(void) {
+    test_touch(guard_hook_ready_path);
+    while (mlf_process_monotonic_seconds() < guard_hook_sleep_until) {
+        struct timespec brief = {0, 5000000};
+        nanosleep(&brief, NULL);
+    }
+    test_touch(guard_hook_release_path);
+}
+#endif
 
 static const char *self, *fixture;
 static char scratch[4096];
@@ -708,6 +758,560 @@ static void shutdown_joins(void) {
     mlf_process_shutdown();
 }
 
+static void simultaneous_memory_peak(void) {
+    char r1[4096], rel1[4096], r2[4096], rel2[4096];
+    path(r1, sizeof(r1), "mem-sim-1.ready"); path(rel1, sizeof(rel1), "mem-sim-1.release");
+    path(r2, sizeof(r2), "mem-sim-2.ready"); path(rel2, sizeof(rel2), "mem-sim-2.release");
+    mlf_process_scope s = scope(2, 2, 4);
+    const char *a1[] = {self, "--child", "alloc-gate", r1, rel1, "20", NULL};
+    const char *a2[] = {self, "--child", "alloc-gate", r2, rel2, "20", NULL};
+    mlf_process_handle h1 = submit(s, a1), h2 = submit(s, a2);
+    (void)read_pid(r1); (void)read_pid(r2);
+    uint64_t current = 0, peak = 0, stored = 0;
+    status(mlf_process_scope_sample_memory(s, &current, &peak), MLF_PROCESS_OK, "sample simultaneous memory");
+    check(current >= 30ULL * 1024ULL * 1024ULL, "simultaneous memory sum covers both children");
+    check(peak >= current, "scope peak records simultaneous memory sum");
+    test_touch(rel1); test_touch(rel2);
+    mlf_process_outcome o1 = await(s, h1), o2 = await(s, h2);
+    exited(o1, 0); exited(o2, 0);
+    check(o1.aggregate_peak_rss_bytes >= 15ULL * 1024ULL * 1024ULL, "first child aggregate peak rss");
+    check(o2.aggregate_peak_rss_bytes >= 15ULL * 1024ULL * 1024ULL, "second child aggregate peak rss");
+    status(mlf_process_scope_memory_peak(s, &stored), MLF_PROCESS_OK, "query scope peak");
+    check(stored == peak, "scope peak matches sampled peak");
+    close_scope(s);
+}
+static void staggered_memory_peak(void) {
+    char r1[4096], rel1[4096], r2[4096], rel2[4096];
+    path(r1, sizeof(r1), "mem-stag-1.ready"); path(rel1, sizeof(rel1), "mem-stag-1.release");
+    path(r2, sizeof(r2), "mem-stag-2.ready"); path(rel2, sizeof(rel2), "mem-stag-2.release");
+    mlf_process_scope s = scope(2, 2, 4);
+    const char *a1[] = {self, "--child", "alloc-gate", r1, rel1, "24", NULL};
+    const char *a2[] = {self, "--child", "alloc-gate", r2, rel2, "24", NULL};
+    mlf_process_handle h1 = submit(s, a1);
+    (void)read_pid(r1);
+    uint64_t cur1 = 0, peak1 = 0, cur2 = 0, peak2 = 0;
+    status(mlf_process_scope_sample_memory(s, &cur1, &peak1), MLF_PROCESS_OK, "sample first staggered child");
+    test_touch(rel1);
+    mlf_process_outcome o1 = await(s, h1); exited(o1, 0);
+    mlf_process_handle h2 = submit(s, a2);
+    (void)read_pid(r2);
+    status(mlf_process_scope_sample_memory(s, &cur2, &peak2), MLF_PROCESS_OK, "sample second staggered child");
+    test_touch(rel2);
+    mlf_process_outcome o2 = await(s, h2); exited(o2, 0);
+    check(o1.aggregate_peak_rss_bytes >= 18ULL * 1024ULL * 1024ULL, "first staggered child rss");
+    check(o2.aggregate_peak_rss_bytes >= 18ULL * 1024ULL * 1024ULL, "second staggered child rss");
+    check(peak2 < (o1.aggregate_peak_rss_bytes + o2.aggregate_peak_rss_bytes) * 3ULL / 4ULL,
+          "staggered processes must not sum into simultaneous peak");
+    close_scope(s);
+}
+static void multi_scope_readiness_deadline(void) {
+    char ra[4096], rela[4096], rb[4096], relb[4096];
+    path(ra, sizeof(ra), "ms-a.ready"); path(rela, sizeof(rela), "ms-a.release");
+    path(rb, sizeof(rb), "ms-b.ready"); path(relb, sizeof(relb), "ms-b.release");
+    mlf_process_scope sa = scope(1, 1, 2), sb = scope(1, 1, 2);
+    const char *aa[] = {self, "--child", "pid-gate", ra, rela, NULL};
+    const char *ab[] = {self, "--child", "pid-gate", rb, relb, NULL};
+    mlf_process_spec pa = spec(aa), pb = spec(ab);
+    pa.running_timeout_seconds = 10.0;
+    pb.running_timeout_seconds = 0.25;
+    mlf_process_handle ha = submit_spec(sa, &pa), hb = submit_spec(sb, &pb);
+    (void)read_pid(ra);
+    long pid_b = read_pid(rb);
+    mlf_process_event ev;
+    status(mlf_process_wait_next(sa, 0.55, &ev), MLF_PROCESS_WAIT_TIMEOUT, "scope A wait bounded");
+    /* Verify B was already stopped and reaped while waiting on A, BEFORE calling await(sb). */
+    check(!test_alive(pid_b), "scope B child already stopped during scope A wait");
+    mlf_process_outcome ob;
+    status(mlf_process_await(sb, hb, 0.0, &ob), MLF_PROCESS_OK, "scope B already finished with zero-wait await");
+    check(ob.kind == MLF_PROCESS_TIMED_OUT && ob.exit_code == 124 && !ob.cleanup_error, "scope B timed out cleanly");
+    test_touch(rela);
+    exited(await(sa, ha), 0);
+    close_scope(sb); close_scope(sa);
+}
+static void handshake_abort_no_leak(void) {
+    /* 1. Rapid cancel-scope right after submit must never leak children. */
+    for (unsigned iter = 0; iter < 6; ++iter) {
+        char r[4096], rel[4096], name[64];
+        snprintf(name, sizeof(name), "ha-r-%u", iter); path(r, sizeof(r), name);
+        snprintf(name, sizeof(name), "ha-rel-%u", iter); path(rel, sizeof(rel), name);
+        mlf_process_scope s = scope(1, 1, 2);
+        const char *args[] = {self, "--child", "pid-gate", r, rel, NULL};
+        mlf_process_handle h = submit(s, args);
+        status(mlf_process_cancel_scope(s, 7), MLF_PROCESS_OK, "cancel scope during launch/run");
+        mlf_process_outcome o = await(s, h);
+        check(o.kind == MLF_PROCESS_CANCELLED && !o.cleanup_error, "cancelled cleanly");
+        if (test_exists(r)) {
+            long p = read_pid(r);
+            check(!test_alive(p), "cancelled child is already stopped");
+        }
+        close_scope(s);
+    }
+#ifndef _WIN32
+    /* 2. Pre-exec FIFO block: child has passed setsid() + 'R' + 'G' and is blocked
+     * in open(fifo) BEFORE execve. Cancelling must stop child without execing. */
+    {
+        char fifo[4096], forbidden[4096];
+        path(fifo, sizeof(fifo), "ha-preexec.fifo");
+        path(forbidden, sizeof(forbidden), "ha-preexec.forbidden");
+        check(mkfifo(fifo, 0600) == 0, "create pre-exec fifo");
+        mlf_process_scope s = scope(1, 1, 2);
+        const char *args[] = {fixture, "signal", forbidden, NULL};
+        mlf_process_spec p = spec(args);
+        p.input = fifo;
+        mlf_process_handle h = submit_spec(s, &p);
+        /* Give child a moment to block in open(fifo) before execve, then cancel. */
+        struct timespec brief = {0, 20000000};
+        nanosleep(&brief, NULL);
+        status(mlf_process_cancel(s, h, 9), MLF_PROCESS_OK, "cancel child blocked pre-exec");
+        mlf_process_outcome o = await(s, h);
+        check(o.kind == MLF_PROCESS_CANCELLED && o.exit_code == 125 && !o.cleanup_error, "pre-exec cancel outcome");
+        int wfd = open(fifo, O_WRONLY | O_NONBLOCK);
+        check(wfd < 0 && errno == ENXIO, "no leaked pre-exec reader on fifo");
+        if (wfd >= 0) close(wfd);
+        check(!test_exists(forbidden), "pre-exec cancelled child never reached execve");
+        close_scope(s);
+    }
+    /* 3. Abnormal guard death (SIGKILL to guard): because child completed setsid()
+     * before guard reported child PID, parent fallback session scan kills child cleanly. */
+    {
+        char rg[4096], relg[4096];
+        path(rg, sizeof(rg), "ha-guard.ready"); path(relg, sizeof(relg), "ha-guard.release");
+        mlf_process_scope s = scope(1, 1, 2);
+        const char *args[] = {self, "--child", "pid-gate-guard", rg, relg, NULL};
+        mlf_process_handle h = submit(s, args);
+        check(test_await(rg, 10), "guard-kill child ready");
+        char *text = test_read(rg);
+        check(text != NULL, "read child+guard pids");
+        long child_pid = 0, guard_pid = 0;
+        check(sscanf(text, "%ld %ld", &child_pid, &guard_pid) == 2 && child_pid > 0 && guard_pid > 0, "parse child+guard pids");
+        free(text);
+        double t_kill = test_now();
+        check(kill((pid_t)guard_pid, SIGKILL) == 0, "SIGKILL guard process");
+        mlf_process_outcome o;
+        status(mlf_process_await(s, h, 10.0, &o), MLF_PROCESS_OK, "await after guard SIGKILL");
+        check(o.exit_code == 126 && o.cleanup_error != 0, "guard SIGKILL reported as 126 with cleanup_error");
+#ifdef __linux__
+        check(!test_alive(child_pid), "child already terminated before await returned");
+#endif
+        stopped(child_pid);
+        check(test_now() - t_kill < 2.0, "child stopped immediately when guard died abnormally");
+        status(mlf_process_scope_close(s, MLF_PROCESS_CLOSE_JOIN), MLF_PROCESS_SYSTEM_ERROR, "scope close surfaces guard cleanup error");
+    }
+#endif
+}
+static void normal_exit_with_descendant(void) {
+    char gc_ready[4096], gc_release[4096];
+    path(gc_ready, sizeof(gc_ready), "ned-gc.ready");
+    path(gc_release, sizeof(gc_release), "ned-gc.release");
+    mlf_process_scope s = scope(1, 1, 2);
+    const char *args[] = {self, "--child", "spawn-detached-and-exit", gc_ready, gc_release, NULL};
+    mlf_process_handle h = submit(s, args);
+    mlf_process_outcome o = await(s, h);
+    exited(o, 0);
+    long gc_pid = read_pid(gc_ready);
+#ifdef _WIN32
+    /* Frozen Win64 Job Object cleanup waits for ActiveProcesses == 0; allow a
+     * brief kernel settle for the terminated descendant's EPROCESS SYNCHRONIZE
+     * bit (gc blocks 20s on untouched gc_release, so <2s proves job kill). */
+    double settle_begin = test_now();
+    while (test_alive(gc_pid) && test_now() - settle_begin < 2.0) test_pause();
+#endif
+    /* Descendant must ALREADY be stopped before await returned (cleaned while leader pinned SID). */
+    check(!test_alive(gc_pid), "detached descendant stopped before normal exit await returned");
+    close_scope(s);
+}
+static void submit_if_clean_rejects_unread(void) {
+    char ra[4096], rela[4096], forbidden[4096], ok_marker[4096];
+    path(ra, sizeof(ra), "sic-a.ready"); path(rela, sizeof(rela), "sic-a.release");
+    path(forbidden, sizeof(forbidden), "sic-b.forbidden");
+    path(ok_marker, sizeof(ok_marker), "sic-b.ok");
+    mlf_process_scope s = scope(2, 2, 6);
+    /* Sub-case 1: A completes with failure (reaped via await, leaving event unread in queue). */
+    const char *aa[] = {self, "--child", "pid-gate-exit", ra, rela, "7", NULL};
+    mlf_process_handle ha = submit(s, aa);
+    (void)read_pid(ra);
+    test_touch(rela);
+    mlf_process_outcome oa = await(s, ha);
+    exited(oa, 7);
+    const char *ab_forbid[] = {fixture, "signal", forbidden, NULL};
+    mlf_process_spec pb_forbid = spec(ab_forbid);
+    mlf_process_handle hb;
+    status(mlf_process_submit_if_clean(s, &pb_forbid, &hb), MLF_PROCESS_WOULD_BLOCK, "submit_if_clean refuses launch while unread event exists");
+    check(!test_exists(forbidden), "refused command B was never launched");
+    /* Drain A's event; now scope is clean. */
+    mlf_process_event ev;
+    status(mlf_process_poll(s, &ev), MLF_PROCESS_OK, "drain A event");
+    check(same_handle(ev.handle, ha) && ev.outcome.exit_code == 7, "drained A failure event");
+    /* Sub-case 2: Unpumped completion reaped inside submit_if_clean itself (no prior await/poll). */
+    char rc[4096], relc[4096];
+    path(rc, sizeof(rc), "sic-c.ready"); path(relc, sizeof(relc), "sic-c.release");
+    const char *ac[] = {self, "--child", "pid-gate-exit", rc, relc, "9", NULL};
+    mlf_process_handle hc = submit(s, ac);
+    long pid_c = read_pid(rc);
+    test_touch(relc);
+    stopped(pid_c);
+    /* Allow guard process to finish writing result and exit so pump reaps it inside submit_if_clean. */
+    for (unsigned t = 0; t < 40; ++t) test_pause();
+    status(mlf_process_submit_if_clean(s, &pb_forbid, &hb), MLF_PROCESS_WOULD_BLOCK, "submit_if_clean pumps and refuses launch on freshly finished C");
+    check(!test_exists(forbidden), "refused command B was never launched after unpumped C exit");
+    status(mlf_process_poll(s, &ev), MLF_PROCESS_OK, "drain C event");
+    check(same_handle(ev.handle, hc) && ev.outcome.exit_code == 9, "drained C failure event");
+    /* Sub-case 3: STOPPING child in scope refuses launch. */
+    char rd[4096], reld[4096];
+    path(rd, sizeof(rd), "sic-d.ready"); path(reld, sizeof(reld), "sic-d.release");
+    const char *ad[] = {self, "--child", "pid-gate", rd, reld, NULL};
+    mlf_process_handle hd = submit(s, ad);
+    (void)read_pid(rd);
+    status(mlf_process_request_cancel(s, hd, 11), MLF_PROCESS_OK, "request cancel on D");
+    status(mlf_process_submit_if_clean(s, &pb_forbid, &hb), MLF_PROCESS_WOULD_BLOCK, "submit_if_clean refuses launch while D is stopping/unread");
+    check(!test_exists(forbidden), "refused command B was never launched while D stopping");
+    mlf_process_outcome od = await(s, hd);
+    check(od.kind == MLF_PROCESS_CANCELLED, "D cancelled");
+    status(mlf_process_poll(s, &ev), MLF_PROCESS_OK, "drain D event");
+    /* Now scope is genuinely clean: submit_if_clean launches B successfully. */
+    const char *ab_ok[] = {fixture, "signal", ok_marker, NULL};
+    mlf_process_spec pb_ok = spec(ab_ok);
+    status(mlf_process_submit_if_clean(s, &pb_ok, &hb), MLF_PROCESS_OK, "submit_if_clean launches when scope is clean");
+    exited(await(s, hb), 0);
+    check(test_exists(ok_marker), "clean submit_if_clean command ran");
+    close_scope(s);
+}
+static void subreaper_zombie_no_signal(void) {
+    char dead_ready[4096], live_ready[4096], live_release[4096];
+    path(dead_ready, sizeof(dead_ready), "sz-dead.ready");
+    path(live_ready, sizeof(live_ready), "sz-live.ready");
+    path(live_release, sizeof(live_release), "sz-live.release");
+#ifndef _WIN32
+    path(kill_log_path, sizeof(kill_log_path), "sz-kills.log");
+    (void)remove(kill_log_path);
+    mlf_ps_test_kill_hook = record_kill_hook;
+#endif
+    mlf_process_scope s = scope(1, 1, 2);
+    const char *args[] = {self, "--child", "spawn-zombie-and-live-and-exit", dead_ready, live_ready, live_release, NULL};
+    mlf_process_handle h = submit(s, args);
+    mlf_process_outcome o = await(s, h);
+#ifndef _WIN32
+    mlf_ps_test_kill_hook = NULL;
+#endif
+    exited(o, 0);
+    long dead_pid = read_pid(dead_ready);
+    long live_pid = read_pid(live_ready);
+#ifdef _WIN32
+    double settle_begin = test_now();
+    while ((test_alive(live_pid) || test_alive(dead_pid)) && test_now() - settle_begin < 2.0) test_pause();
+#endif
+    check(!test_alive(live_pid), "live sibling descendant stopped before normal exit await returned");
+    check(!test_alive(dead_pid), "zombie descendant reaped before normal exit await returned");
+#ifndef _WIN32
+    char *log_text = test_read(kill_log_path);
+    check(log_text != NULL, "kill hook recorded session stop signals");
+    unsigned dead_hits = 0, leader_hits = 0, live_hits = 0;
+    const char *cursor = log_text;
+    while (*cursor) {
+        long target = 0; int sig = 0;
+        if (sscanf(cursor, "%ld %d", &target, &sig) == 2) {
+            if (target == dead_pid) ++dead_hits;
+            if ((uint64_t)target == o.pid) ++leader_hits;
+            if (target == live_pid) ++live_hits;
+        }
+        const char *nl = strchr(cursor, '\n');
+        cursor = nl ? nl + 1 : cursor + strlen(cursor);
+    }
+    free(log_text);
+    check(dead_hits == 0, "zero signals sent to already-exited/zombie subreaper descendant");
+    check(leader_hits == 0, "zero signals sent to pinned session leader");
+    check(live_hits >= 2, "live descendant received SIGSTOP and SIGKILL");
+#endif
+    close_scope(s);
+}
+static void submit_if_clean_until_deadline(void) {
+    char forbidden1[4096], forbidden2[4096], ok_marker[4096], rg[4096], relg[4096];
+    path(forbidden1, sizeof(forbidden1), "sicu-expired.forbidden");
+    path(forbidden2, sizeof(forbidden2), "sicu-copy.forbidden");
+    path(ok_marker, sizeof(ok_marker), "sicu-ok.marker");
+    path(rg, sizeof(rg), "sicu-gate.ready");
+    path(relg, sizeof(relg), "sicu-gate.release");
+    mlf_process_scope s_tight = scope(1, 1, 1);
+    /* 1. Already-expired absolute monotonic deadline refuses launch without consuming a slot. */
+    const char *f1[] = {fixture, "signal", forbidden1, NULL};
+    mlf_process_spec p1 = spec(f1);
+    mlf_process_handle h;
+    status(mlf_process_submit_if_clean_until(s_tight, &p1, mlf_process_monotonic_seconds() - 0.001, &h),
+           MLF_PROCESS_WAIT_TIMEOUT, "expired monotonic deadline refuses launch");
+    check(!test_exists(forbidden1), "expired deadline never launched command");
+    /* 2. Spec packaging/copy crossing absolute deadline refuses launch AFTER mlf_ps_copy_spec
+     *    without leaking retained slots or spec_bytes. */
+    size_t big_len = 256U * 1024U;
+    char *big_arg = malloc(big_len + 1);
+    check(big_arg != NULL, "allocate large argv payload");
+    memset(big_arg, 'a', big_len); big_arg[big_len] = 0;
+    const char *f2[] = {fixture, "signal", forbidden2, big_arg, NULL};
+    mlf_process_spec p2 = spec(f2);
+    after_copy_hook_hits = 0;
+    mlf_ps_test_after_copy_spec_hook = stall_after_copy_spec_hook;
+    status(mlf_process_submit_if_clean_until(s_tight, &p2, mlf_process_monotonic_seconds() + 0.04, &h),
+           MLF_PROCESS_WAIT_TIMEOUT, "deadline exhausted during spec packaging/copy refuses launch");
+    mlf_ps_test_after_copy_spec_hook = NULL;
+    free(big_arg);
+    check(after_copy_hook_hits == 1, "post-copy deadline check ran after mlf_ps_copy_spec");
+    check(!test_exists(forbidden2), "copy-exhausted deadline never launched command");
+    /* Confirm max_retained=1 slot was NOT consumed by either rejected submission. */
+    const char *ok_args[] = {fixture, "signal", ok_marker, NULL};
+    mlf_process_spec pok = spec(ok_args);
+    mlf_process_handle hok;
+    status(mlf_process_submit_if_clean_until(s_tight, &pok, mlf_process_monotonic_seconds() + 10.0, &hok),
+           MLF_PROCESS_OK, "future absolute deadline launches cleanly using unconsumed slot");
+    exited(await(s_tight, hok), 0);
+    check(test_exists(ok_marker), "future deadline command ran");
+    close_scope(s_tight);
+    /* 3. Tight valid deadline clamps a long running_timeout_seconds and times out cleanly. */
+    mlf_process_scope s = scope(2, 2, 4);
+    const char *gate[] = {self, "--child", "pid-gate", rg, relg, NULL};
+    mlf_process_spec pg = spec(gate);
+    pg.running_timeout_seconds = 10.0;
+    pg.total_timeout_seconds = 10.0;
+    double t0 = test_now();
+    mlf_process_handle hg;
+    status(mlf_process_submit_if_clean_until(s, &pg, mlf_process_monotonic_seconds() + 0.25, &hg),
+           MLF_PROCESS_OK, "valid tight deadline admits launch");
+    mlf_process_outcome og = await(s, hg);
+    double elapsed = test_now() - t0;
+    check(og.kind == MLF_PROCESS_TIMED_OUT && og.exit_code == 124 && !og.cleanup_error,
+          "tight absolute deadline enforces 124 timeout");
+    check(elapsed < 3.0, "tight absolute deadline clamped 10s running timeout");
+    mlf_process_event ev;
+    status(mlf_process_poll(s, &ev), MLF_PROCESS_OK, "drain timed out gate event");
+    close_scope(s);
+}
+static void pre_ready_stall_does_not_freeze_other_scope(void) {
+    char forbidden1[4096], forbidden2[4096], ok1[4096], ok2[4096];
+    path(forbidden1, sizeof(forbidden1), "prs-to.forbidden");
+    path(forbidden2, sizeof(forbidden2), "prs-cancel.forbidden");
+    path(ok1, sizeof(ok1), "prs-b1.ok");
+    path(ok2, sizeof(ok2), "prs-b2.ok");
+    mlf_process_scope sa = scope(1, 1, 4), sb = scope(1, 1, 4);
+#ifndef _WIN32
+    /* 1. Child stalled BEFORE setsid()/'R' must not block submit or freeze Scope B,
+     *    and must time out on schedule (~0.25s, not 5s) without reaching execve. */
+    mlf_ps_test_before_ready_hook = stall_before_ready_hook;
+    const char *a1[] = {fixture, "signal", forbidden1, NULL};
+    mlf_process_spec pa1 = spec(a1);
+    pa1.running_timeout_seconds = 0.25;
+    pa1.total_timeout_seconds = 0.25;
+    double t_sub = test_now();
+    mlf_process_handle ha1 = submit_spec(sa, &pa1);
+    check(test_now() - t_sub < 0.2, "submit returned immediately without blocking on R handshake");
+    mlf_ps_test_before_ready_hook = NULL;
+    const char *b1[] = {fixture, "signal", ok1, NULL};
+    double t_b = test_now();
+    exited(await(sb, submit(sb, b1)), 0);
+    check(test_exists(ok1) && test_now() - t_b < 2.0, "independent Scope B completed while Scope A stalled pre-R");
+    mlf_process_outcome oa1 = await(sa, ha1);
+    check(oa1.kind == MLF_PROCESS_TIMED_OUT && oa1.exit_code == 124 && !oa1.cleanup_error,
+          "pre-R stalled child timed out cleanly with 124");
+    check(test_now() - t_sub < 2.5, "pre-R stalled child timed out on schedule instead of waiting 5s");
+    check(!test_exists(forbidden1), "pre-R timed-out child never reached execve");
+    /* 2. Child stalled BEFORE 'R' with long timeout cancels promptly without freezing Scope B. */
+    mlf_ps_test_before_ready_hook = stall_before_ready_hook;
+    const char *a2[] = {fixture, "signal", forbidden2, NULL};
+    mlf_process_spec pa2 = spec(a2);
+    pa2.running_timeout_seconds = 10.0;
+    pa2.total_timeout_seconds = 10.0;
+    double t_sub2 = test_now();
+    mlf_process_handle ha2 = submit_spec(sa, &pa2);
+    check(test_now() - t_sub2 < 0.2, "second pre-R submit returned immediately");
+    mlf_ps_test_before_ready_hook = NULL;
+    const char *b2[] = {fixture, "signal", ok2, NULL};
+    exited(await(sb, submit(sb, b2)), 0);
+    check(test_exists(ok2), "independent Scope B completed while second Scope A child stalled pre-R");
+    double t_cancel = test_now();
+    status(mlf_process_cancel(sa, ha2, 13), MLF_PROCESS_OK, "cancel pre-R stalled child cleanly");
+    mlf_process_outcome oa2 = await(sa, ha2);
+    check(oa2.kind == MLF_PROCESS_CANCELLED && oa2.exit_code == 125 && oa2.cancel_reason == 13 && !oa2.cleanup_error,
+          "pre-R stalled child cancelled cleanly with 125");
+    check(test_now() - t_cancel < 2.0, "pre-R cancel returned promptly instead of waiting 5s");
+    check(!test_exists(forbidden2), "pre-R cancelled child never reached execve");
+#else
+    const char *b1[] = {fixture, "signal", ok1, NULL};
+    const char *b2[] = {fixture, "signal", ok2, NULL};
+    exited(await(sb, submit(sb, b1)), 0);
+    exited(await(sb, submit(sb, b2)), 0);
+    check(test_exists(ok1) && test_exists(ok2), "independent scopes run cleanly on Windows");
+#endif
+    close_scope(sb);
+    close_scope(sa);
+}
+static void write_sentinel_file(const char *file_path, const char *text) {
+    FILE *f = fopen(file_path, "wb");
+    check(f != NULL, "create sentinel output file");
+    size_t n = strlen(text);
+    check(fwrite(text, 1, n, f) == n && fclose(f) == 0, "write sentinel output file");
+}
+static void ready_with_control_eof_no_exec(void) {
+    char forbidden[4096], out_path[4096];
+    path(forbidden, sizeof(forbidden), "rce-exec.forbidden");
+    path(out_path, sizeof(out_path), "rce-out.txt");
+    const char *sentinel = "KEEP-ORIG-EOF\n";
+    write_sentinel_file(out_path, sentinel);
+#ifndef _WIN32
+    path(guard_hook_ready_path, sizeof(guard_hook_ready_path), "rce-guard.ready");
+    path(guard_hook_release_path, sizeof(guard_hook_release_path), "rce-guard.release");
+    (void)remove(guard_hook_ready_path);
+    (void)remove(guard_hook_release_path);
+    mlf_process_scope s = scope(1, 1, 2);
+    const char *args[] = {fixture, "signal", forbidden, NULL};
+    mlf_process_spec p = spec(args);
+    p.output = out_path;
+    mlf_ps_test_guard_after_ready_hook = guard_after_ready_wait_gate_hook;
+    mlf_process_handle h = submit_spec(s, &p);
+    mlf_ps_test_guard_after_ready_hook = NULL;
+    check(test_await(guard_hook_ready_path, 10), "guard received R and reached post-R gate");
+    /* Close control (EOF) BEFORE releasing guard so both 'R' and control EOF are ready
+     * prior to 'G'; guard must abort without writing 'G', truncating output, or execing. */
+    status(mlf_process_request_cancel(s, h, 21), MLF_PROCESS_OK, "request cancel while guard holds pre-G gate");
+    test_touch(guard_hook_release_path);
+    mlf_process_outcome o = await(s, h);
+    check(o.kind == MLF_PROCESS_CANCELLED && o.exit_code == 125 && o.cancel_reason == 21 && !o.cleanup_error,
+          "cancelled at post-R pre-G gate with 125");
+    check(!test_exists(forbidden), "post-R cancelled child never reached execve");
+    char *after = test_read(out_path);
+    check(after != NULL && !strcmp(after, sentinel), "post-R cancelled child did not truncate existing output file");
+    free(after);
+    close_scope(s);
+#else
+    char rb[4096], relb[4096];
+    path(rb, sizeof(rb), "rce-block.ready"); path(relb, sizeof(relb), "rce-block.release");
+    mlf_process_scope s = scope(1, 1, 2);
+    const char *blk[] = {self, "--child", "pid-gate", rb, relb, NULL};
+    mlf_process_handle hb = submit(s, blk);
+    (void)read_pid(rb);
+    const char *args[] = {fixture, "signal", forbidden, NULL};
+    mlf_process_spec p = spec(args);
+    p.output = out_path;
+    mlf_process_handle h = submit_spec(s, &p);
+    status(mlf_process_cancel(s, h, 21), MLF_PROCESS_OK, "cancel queued job before launch on Windows");
+    mlf_process_outcome o = await(s, h);
+    check(o.kind == MLF_PROCESS_CANCELLED && o.exit_code == 125 && o.cancel_reason == 21 && !o.cleanup_error,
+          "cancelled queued job with 125");
+    check(!test_exists(forbidden), "cancelled job never launched");
+    char *after = test_read(out_path);
+    check(after != NULL && !strcmp(after, sentinel), "cancelled job did not truncate existing output file");
+    free(after);
+    test_touch(relb);
+    exited(await(s, hb), 0);
+    close_scope(s);
+#endif
+}
+static void ready_past_deadline_no_exec(void) {
+    char forbidden[4096], out_path[4096];
+    path(forbidden, sizeof(forbidden), "rpd-exec.forbidden");
+    path(out_path, sizeof(out_path), "rpd-out.txt");
+    const char *sentinel = "KEEP-ORIG-DEADLINE\n";
+    write_sentinel_file(out_path, sentinel);
+#ifndef _WIN32
+    /* 1. Direct launch: 'R' arrives before deadline, then guard crosses the original
+     *    absolute deadline before issuing 'G' while control is still open. */
+    {
+        path(guard_hook_ready_path, sizeof(guard_hook_ready_path), "rpd-guard.ready");
+        path(guard_hook_release_path, sizeof(guard_hook_release_path), "rpd-guard.done");
+        (void)remove(guard_hook_ready_path);
+        (void)remove(guard_hook_release_path);
+        mlf_process_scope s = scope(1, 1, 2);
+        const char *args[] = {fixture, "signal", forbidden, NULL};
+        mlf_process_spec p = spec(args);
+        p.output = out_path;
+        p.running_timeout_seconds = 10.0;
+        p.total_timeout_seconds = 10.0;
+        double dl = mlf_process_monotonic_seconds() + 0.45;
+        guard_hook_sleep_until = dl + 0.06;
+        mlf_ps_test_guard_after_ready_hook = guard_after_ready_cross_deadline_hook;
+        mlf_process_handle h;
+        status(mlf_process_submit_if_clean_until(s, &p, dl, &h), MLF_PROCESS_OK, "submit with absolute deadline");
+        mlf_ps_test_guard_after_ready_hook = NULL;
+        check(test_await(guard_hook_ready_path, 10), "guard received R before deadline");
+        check(test_await(guard_hook_release_path, 10), "guard crossed absolute deadline after R");
+        /* Let guard complete its own post-R deadline abort with control still open. */
+        struct timespec settle = {0, 80000000};
+        nanosleep(&settle, NULL);
+        mlf_process_outcome o = await(s, h);
+        check(o.kind == MLF_PROCESS_TIMED_OUT && o.exit_code == 124 && !o.cleanup_error,
+              "past-deadline post-R timed out with 124");
+        check(!test_exists(forbidden), "past-deadline post-R child never reached execve");
+        char *after = test_read(out_path);
+        check(after != NULL && !strcmp(after, sentinel), "past-deadline post-R did not truncate existing output file");
+        free(after);
+        close_scope(s);
+    }
+    /* 2. Queued launch: verify original absolute deadline D is passed verbatim to guard
+     *    (NOT inflated to D + (t1 - t0) by queue wait time). */
+    {
+        char rb[4096], relb[4096], forbidden_q[4096], out_q[4096];
+        path(rb, sizeof(rb), "rpd-q-blk.ready"); path(relb, sizeof(relb), "rpd-q-blk.release");
+        path(forbidden_q, sizeof(forbidden_q), "rpd-q.forbidden");
+        path(out_q, sizeof(out_q), "rpd-q.out");
+        const char *sentinel_q = "KEEP-QUEUED-DEADLINE\n";
+        write_sentinel_file(out_q, sentinel_q);
+        path(guard_hook_ready_path, sizeof(guard_hook_ready_path), "rpd-q-guard.ready");
+        path(guard_hook_release_path, sizeof(guard_hook_release_path), "rpd-q-guard.done");
+        (void)remove(guard_hook_ready_path);
+        (void)remove(guard_hook_release_path);
+        mlf_process_scope s = scope(1, 1, 2);
+        const char *blk[] = {self, "--child", "pid-gate", rb, relb, NULL};
+        mlf_process_handle hb = submit(s, blk);
+        (void)read_pid(rb);
+        double t0 = mlf_process_monotonic_seconds();
+        double dl_q = t0 + 0.65;
+        guard_hook_sleep_until = dl_q + 0.06;
+        const char *args_q[] = {fixture, "signal", forbidden_q, NULL};
+        mlf_process_spec pq = spec(args_q);
+        pq.output = out_q;
+        pq.running_timeout_seconds = 10.0;
+        pq.total_timeout_seconds = 10.0;
+        mlf_process_handle hq;
+        status(mlf_process_submit_if_clean_until(s, &pq, dl_q, &hq), MLF_PROCESS_OK, "queue job with absolute deadline");
+        /* Hold slot for ~0.25s so any D + (t1 - t0) inflation would push deadline past t0 + 0.90. */
+        struct timespec hold = {0, 250000000};
+        nanosleep(&hold, NULL);
+        mlf_ps_test_guard_after_ready_hook = guard_after_ready_cross_deadline_hook;
+        test_touch(relb);
+        exited(await(s, hb), 0);
+        mlf_ps_test_guard_after_ready_hook = NULL;
+        if (mlf_process_monotonic_seconds() < dl_q) {
+            check(test_await(guard_hook_ready_path, 10), "queued job guard received R before original deadline");
+            check(test_await(guard_hook_release_path, 10), "queued job guard crossed original deadline after R");
+            struct timespec settle = {0, 80000000};
+            nanosleep(&settle, NULL);
+        }
+        mlf_process_outcome oq = await(s, hq);
+        check(oq.kind == MLF_PROCESS_TIMED_OUT && oq.exit_code == 124 && !oq.cleanup_error,
+              "queued job enforced original uninflated absolute deadline with 124");
+        check(!test_exists(forbidden_q), "queued job past original deadline never reached execve");
+        char *after_q = test_read(out_q);
+        check(after_q != NULL && !strcmp(after_q, sentinel_q),
+              "queued job past original deadline did not truncate existing output file");
+        free(after_q);
+        close_scope(s);
+    }
+#else
+    mlf_process_scope s = scope(1, 1, 1);
+    const char *args[] = {fixture, "signal", forbidden, NULL};
+    mlf_process_spec p = spec(args);
+    p.output = out_path;
+    mlf_process_handle h;
+    after_copy_hook_hits = 0;
+    mlf_ps_test_after_copy_spec_hook = stall_after_copy_spec_hook;
+    status(mlf_process_submit_if_clean_until(s, &p, mlf_process_monotonic_seconds() + 0.04, &h),
+           MLF_PROCESS_WAIT_TIMEOUT, "deadline crossed before launch on Windows refuses admission");
+    mlf_ps_test_after_copy_spec_hook = NULL;
+    check(after_copy_hook_hits == 1, "post-copy deadline check ran on Windows");
+    check(!test_exists(forbidden), "past-deadline Windows submission never launched");
+    char *after = test_read(out_path);
+    check(after != NULL && !strcmp(after, sentinel), "past-deadline Windows submission did not truncate output file");
+    free(after);
+    close_scope(s);
+#endif
+}
+
 struct scenario { const char *name; void (*run)(void); };
 static const struct scenario scenarios[] = {
     {"empty-scope", empty_scope}, {"dynamic-A-to-B-with-C", dynamic_submission},
@@ -724,11 +1328,107 @@ static const struct scenario scenarios[] = {
     {"submission-copies-data", copied_submission}, {"unicode-argv-and-streams", unicode_and_streams},
     {"redirected-input", redirected_input}, {"environment-policy", environment_policy},
     {"explicit-executable", explicit_executable}, {"completion-event-order", event_order},
-    {"invalid-arguments", invalid_arguments}, {"shutdown-joins-all-scopes", shutdown_joins}
+    {"invalid-arguments", invalid_arguments}, {"shutdown-joins-all-scopes", shutdown_joins},
+    {"simultaneous-memory-peak", simultaneous_memory_peak},
+    {"staggered-memory-peak", staggered_memory_peak},
+    {"multi-scope-readiness-deadline", multi_scope_readiness_deadline},
+    {"handshake-abort-no-leak", handshake_abort_no_leak},
+    {"normal-exit-with-descendant", normal_exit_with_descendant},
+    {"submit-if-clean-rejects-unread", submit_if_clean_rejects_unread},
+    {"subreaper-zombie-no-signal", subreaper_zombie_no_signal},
+    {"submit-if-clean-until-deadline", submit_if_clean_until_deadline},
+    {"pre-ready-stall-does-not-freeze-other-scope", pre_ready_stall_does_not_freeze_other_scope},
+    {"ready-with-control-eof-no-exec", ready_with_control_eof_no_exec},
+    {"ready-past-deadline-no-exec", ready_past_deadline_no_exec}
 };
 static int child_mode(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[2], "pid-gate")) {
         test_write_pid(argv[3]); return test_await(argv[4], 20) ? 0 : 24;
+    }
+    if (argc == 6 && !strcmp(argv[2], "pid-gate-exit")) {
+        test_write_pid(argv[3]); return test_await(argv[4], 20) ? atoi(argv[5]) : 24;
+    }
+#ifndef _WIN32
+    if (argc == 5 && !strcmp(argv[2], "pid-gate-guard")) {
+        char *tmp = NULL;
+        FILE *f = test_stage_pid(argv[3], &tmp);
+        if (!f) return 26;
+        int ok = fprintf(f, "%ld %ld\n", (long)getpid(), (long)getppid()) > 0;
+        ok = test_commit_pid(f, ok, tmp, argv[3]);
+        free(tmp);
+        if (!ok) return 26;
+        return test_await(argv[4], 20) ? 0 : 24;
+    }
+#endif
+    if (argc == 6 && !strcmp(argv[2], "spawn-zombie-and-live-and-exit")) {
+#ifdef _WIN32
+        char *dead_args[] = {argv[0], "--child", "write-pid-and-exit", argv[3], NULL};
+        test_process gd = test_spawn(dead_args);
+        (void)test_wait(gd, 10);
+        char *live_args[] = {argv[0], "--child", "pid-gate", argv[4], argv[5], NULL};
+        test_process gl = test_spawn(live_args);
+        CloseHandle(gl.handle);
+        return (test_await(argv[3], 10) && test_await(argv[4], 10)) ? 0 : 24;
+#else
+        pid_t gd = fork();
+        if (gd < 0) return 26;
+        if (!gd) {
+            test_write_pid(argv[3]);
+            _exit(0);
+        }
+        /* Wait without reaping so gd is guaranteed to be a zombie when we exit
+         * (adopted by Linux guard subreaper as an unreaped zombie). */
+        siginfo_t si;
+        memset(&si, 0, sizeof(si));
+        while (waitid(P_PID, (id_t)gd, &si, WEXITED | WNOWAIT) < 0 && errno == EINTR) {}
+        pid_t gl = fork();
+        if (gl < 0) return 26;
+        if (!gl) {
+            (void)setpgid(0, 0);
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) { (void)dup2(devnull, 0); (void)dup2(devnull, 1); (void)dup2(devnull, 2); if (devnull > 2) close(devnull); }
+            test_write_pid(argv[4]);
+            (void)test_await(argv[5], 20);
+            _exit(0);
+        }
+        return (test_await(argv[3], 10) && test_await(argv[4], 10)) ? 0 : 24;
+#endif
+    }
+    if (argc == 4 && !strcmp(argv[2], "write-pid-and-exit")) {
+        test_write_pid(argv[3]);
+        return 0;
+    }
+    if (argc == 5 && !strcmp(argv[2], "spawn-detached-and-exit")) {
+#ifdef _WIN32
+        char *gc_args[] = {argv[0], "--child", "pid-gate", argv[3], argv[4], NULL};
+        test_process gc = test_spawn(gc_args);
+        CloseHandle(gc.handle);
+        return test_await(argv[3], 10) ? 0 : 24;
+#else
+        pid_t gc = fork();
+        if (gc < 0) return 26;
+        if (!gc) {
+            (void)setpgid(0, 0);
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) { (void)dup2(devnull, 0); (void)dup2(devnull, 1); (void)dup2(devnull, 2); if (devnull > 2) close(devnull); }
+            test_write_pid(argv[3]);
+            (void)test_await(argv[4], 20);
+            _exit(0);
+        }
+        return test_await(argv[3], 10) ? 0 : 24;
+#endif
+    }
+    if (argc == 6 && !strcmp(argv[2], "alloc-gate")) {
+        size_t mb = (size_t)strtoul(argv[5], NULL, 10);
+        size_t bytes = mb * 1024U * 1024U;
+        volatile unsigned char *buf = malloc(bytes ? bytes : 4096);
+        if (!buf) return 26;
+        for (size_t i = 0; i < bytes; i += 4096) buf[i] = (unsigned char)(i & 0xffU);
+        test_write_pid(argv[3]);
+        int ok = test_await(argv[4], 20);
+        unsigned char sink = bytes ? buf[0] : 0;
+        free((void *)buf);
+        return ok ? (sink == 255 ? 0 : 0) : 24;
     }
     if (argc != 3) return 64;
     if (!strcmp(argv[2], "large-output")) {

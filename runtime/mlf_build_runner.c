@@ -187,6 +187,7 @@ static int launch(struct plan *p,struct task *t) {
     mlf_process_spec spec={0};
     spec.executable=t->argv[0]; spec.argv=(const char *const *)t->argv;
     spec.cwd=t->cwd; spec.input=t->input; spec.output=t->output; spec.error=t->error;
+    spec.running_timeout_seconds=(double)t->timeout;
     int code=mlf_ps_launch_policy(&spec,&t->native,1); t->pid=t->native.pid; return code;
 }
 static int poll_task(struct task *t) {
@@ -198,12 +199,38 @@ static int poll_task(struct task *t) {
 }
 static void cancel_task(struct task *t) { mlf_ps_cancel_task(&t->native); }
 static uint64_t sample_memory(struct plan *p) {
-    uint64_t total=0;
-    for(size_t i=0;i<p->count;++i) if(p->tasks[i].state==RUNNING) {
-        struct task *t=p->tasks+i; uint64_t current=mlf_ps_process_memory(&t->native);
-        if(current>t->aggregate_rss) t->aggregate_rss=current;
-        total+=current;
+    size_t running_count=0;
+    for(size_t i=0;i<p->count;++i) if(p->tasks[i].state==RUNNING) ++running_count;
+    if(!running_count) return 0;
+    struct mlf_ps_process *stack_procs[64];
+    struct task *stack_tasks[64];
+    uint64_t stack_rss[64];
+    struct mlf_ps_process **procs=running_count<=64 ? stack_procs : checked_alloc(running_count,sizeof(*procs));
+    struct task **tasks=running_count<=64 ? stack_tasks : checked_alloc(running_count,sizeof(*tasks));
+    uint64_t *rss=running_count<=64 ? stack_rss : checked_alloc(running_count,sizeof(*rss));
+    if(!procs || !tasks || !rss) {
+        if(procs!=stack_procs) free(procs);
+        if(tasks!=stack_tasks) free(tasks);
+        if(rss!=stack_rss) free(rss);
+        return 0;
     }
+    size_t k=0;
+    for(size_t i=0;i<p->count && k<running_count;++i) {
+        if(p->tasks[i].state==RUNNING) {
+            procs[k]=&p->tasks[i].native;
+            tasks[k]=&p->tasks[i];
+            ++k;
+        }
+    }
+    mlf_ps_sample_processes(procs,k,rss);
+    uint64_t total=0;
+    for(size_t j=0;j<k;++j) {
+        if(rss[j]>tasks[j]->aggregate_rss) tasks[j]->aggregate_rss=rss[j];
+        if(rss[j]>UINT64_MAX-total) total=UINT64_MAX; else total+=rss[j];
+    }
+    if(procs!=stack_procs) free(procs);
+    if(tasks!=stack_tasks) free(tasks);
+    if(rss!=stack_rss) free(rss);
     return total;
 }
 static int ready(struct plan *p, struct task *t) {
@@ -256,7 +283,7 @@ static int execute(struct plan *p,const char *result) {
 #ifndef _WIN32
     signal(SIGHUP,on_signal); signal(SIGPIPE,SIG_IGN);
 #endif
-    double start=now(),sampled=start-1; size_t running=0,maximum=0,remaining=p->count; int failure=0; uint64_t aggregate_peak=0;
+    double start=now(),sampled=start-1; size_t running=0,maximum=0,remaining=p->count; int failure=0; uint64_t aggregate_peak=0; int woke=0;
     while(remaining) {
 #ifdef _WIN32
         int owner_gone=WaitForSingleObject(owner,0)!=WAIT_TIMEOUT;
@@ -266,15 +293,16 @@ static int execute(struct plan *p,const char *result) {
         if(!failure && (interrupted || owner_gone)) failure=interrupted ? 128+interrupted : 125;
         if(running && now()-sampled>=0.05) { uint64_t memory=sample_memory(p); if(memory>aggregate_peak) aggregate_peak=memory; sampled=now(); }
         /* Observe all completed jobs before considering new launches. */
+        int progress=0;
         for(size_t i=0;i<p->count;++i) {
             struct task *t=p->tasks+i;
             if(t->state!=RUNNING) continue;
             if(poll_task(t)) {
-                t->finished=now()-start; --running; --remaining;
+                t->finished=now()-start; --running; --remaining; ++progress;
                 t->state=t->exit_code ? FAILED : SUCCEEDED;
                 if(t->exit_code && !failure) failure=t->exit_code;
             } else if(!failure && now()-start-t->started>=(double)t->timeout) {
-                t->exit_code=124; t->state=FAILED; failure=124;
+                t->exit_code=124; t->state=FAILED; failure=124; ++progress;
             }
         }
         if(failure) {
@@ -285,7 +313,7 @@ static int execute(struct plan *p,const char *result) {
 #ifdef _WIN32
                 int live=t->native.process!=NULL;
 #else
-                int live=t->native.pid && t->native.result>=0;
+                int live=t->native.guard>0 && t->native.result>=0;
 #endif
                 if(live) {
                     int timeout=t->state==FAILED && t->exit_code==124;
@@ -311,9 +339,18 @@ static int execute(struct plan *p,const char *result) {
             t->started=now()-start;
             int code=launch(p,t);
             if(code) { t->exit_code=code; t->state=FAILED; t->finished=now()-start; --remaining; failure=code; break; }
-            t->state=RUNNING; ++running; if(running>maximum) maximum=running;
+            t->state=RUNNING; ++running; ++progress; if(running>maximum) maximum=running;
         }
-        if(remaining) pause_loop();
+        if(remaining) {
+            double deadline=sampled+0.05;
+            for(size_t i=0;i<p->count;++i) {
+                struct task *t=p->tasks+i;
+                if(t->state!=RUNNING) continue;
+                double task_deadline=start+t->started+(double)t->timeout;
+                if(task_deadline<deadline) deadline=task_deadline;
+            }
+            woke=mlf_ps_wait_ready(deadline,woke && !progress);
+        }
     }
 #ifdef _WIN32
     CloseHandle(owner);

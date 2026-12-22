@@ -46,6 +46,7 @@
       "build-strategies/multi-fused-ir",
       "build-strategies/multi-fused-native",
       "build-strategies/unified-dag-fused",
+      "build-strategies/in-process-concurrent",
       "build-strategies/rejected-inputs",
       "build-strategies/offline-release-cache"
     ],

@@ -31,7 +31,7 @@ case "$group" in
     esac
     case ${MLF_TEST_EXACT:-} in
       ''|native-process-supervisor/*)
-        compile process-supervisor-tests tests/native/process_supervisor_tests.c runtime/mlf_process_supervisor.c
+        compile process-supervisor-tests -DMLF_PROCESS_SUPERVISOR_TEST_HOOKS tests/native/process_supervisor_tests.c runtime/mlf_process_supervisor.c
         "$output/process-supervisor-tests" "$output/build-runner-fixture" "$output/process-evidence" 2>&1 | tee "$output/process-supervisor.log"
         grep -q 'native process supervisor tests passed' "$output/process-supervisor.log"
         ;;

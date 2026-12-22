@@ -110,6 +110,20 @@ static intptr_t os_file_lock(const char *path) {
     while (fcntl(fd,F_SETLKW,&lock) < 0) if (errno != EINTR) { close(fd); return -1; }
     return fd;
 }
+/* Non-blocking exclusive lock attempt for cooperative schedulers.
+ * Returns fd >= 0 on success, -2 if held by another process, -1 on error. */
+static intptr_t os_try_file_lock(const char *path) {
+    int fd = open(path,O_RDWR|O_CREAT|O_CLOEXEC,0600);
+    struct flock lock = {0}; lock.l_type = F_WRLCK; lock.l_whence = SEEK_SET;
+    if (fd < 0) return -1;
+    for (;;) {
+        if (fcntl(fd,F_SETLK,&lock) == 0) return fd;
+        if (errno == EINTR) continue;
+        int blocked = (errno == EACCES || errno == EAGAIN);
+        close(fd);
+        return blocked ? -2 : -1;
+    }
+}
 static MlfValue *os_acquireFileLock(MlfValue *name) {
     intptr_t handle = os_file_lock(file_path(name));
     if (handle < 0) fail("IO error: acquireFileLock failed");

@@ -97,7 +97,7 @@ try {
     }
     if (Test-CaseSelected 'native-process-supervisor/') {
         $SupervisorTests = "$Output/process-supervisor-tests.exe"
-        $null = Invoke-ReleaseCommand $Clang ($runnerFlags + @("$root/tests/native/process_supervisor_tests.c","$root/runtime/mlf_process_supervisor.c",'-lpsapi','-o',$SupervisorTests)) "$Output/process-supervisor-build.log" $root
+        $null = Invoke-ReleaseCommand $Clang ($runnerFlags + @('-DMLF_PROCESS_SUPERVISOR_TEST_HOOKS',"$root/tests/native/process_supervisor_tests.c","$root/runtime/mlf_process_supervisor.c",'-lpsapi','-o',$SupervisorTests)) "$Output/process-supervisor-build.log" $root
         $text = Invoke-ReleaseCommand $SupervisorTests @($RunnerFixture,"$Output/process-supervisor") "$Output/process-supervisor.log" $Output
         Assert-Release ($text -match 'native process supervisor tests passed') 'Missing dynamic process scope success marker'
         $report.process_supervisor = @{

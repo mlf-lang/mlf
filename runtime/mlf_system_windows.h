@@ -86,6 +86,19 @@ static intptr_t os_file_lock(const char *path) {
     if (!LockFileEx(file,LOCKFILE_EXCLUSIVE_LOCK,0,MAXDWORD,MAXDWORD,&overlapped)) { CloseHandle(file); return -1; }
     return (intptr_t)file;
 }
+static intptr_t os_try_file_lock(const char *path) {
+    wchar_t *wide=mlf_wide(path);
+    HANDLE file=wide ? CreateFileW(wide,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL) : INVALID_HANDLE_VALUE;
+    free(wide);
+    if (file==INVALID_HANDLE_VALUE) return -1;
+    OVERLAPPED overlapped={0};
+    if (!LockFileEx(file,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,MAXDWORD,MAXDWORD,&overlapped)) {
+        DWORD err=GetLastError();
+        CloseHandle(file);
+        return err==ERROR_LOCK_VIOLATION ? -2 : -1;
+    }
+    return (intptr_t)file;
+}
 static MlfValue *os_acquireFileLock(MlfValue *name) {
     intptr_t handle=os_file_lock(file_path(name));
     if (handle < 0) fail("IO error: acquireFileLock failed");

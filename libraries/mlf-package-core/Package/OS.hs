@@ -342,23 +342,36 @@ run cwd argv =
 temporaryDirectory :: String -> String -> IO String
 temporaryDirectory scratch prefix =
   do
-    let output = (scratch ++ "/query.out")
-    let errors = (scratch ++ "/query.err")
-    code <-
-      exec "" ["mktemp", "-d", prefix ++ "XXXXXXXX"] "" output errors 1800
-    if (code /= 0)
+    require (S.not (eqString prefix "") && S.not (Host.hasNul prefix 0)) "invalid temporary directory prefix"
+    reply <- processSupervisor (Host.packProcessFields ["MLF-PROCESS-1", "mkdtemp", prefix])
+    if stringLength reply > 3 && eqString (stringSlice reply 0 2) "0\0" && eqString (stringSlice reply (stringLength reply - 1) 1) "\0"
       then do
-        message <- readFile errors
-        fatal ("temporary directory allocation failed: " ++ message)
-      else ioReturn ()
-    temporary <- readFile output
-    let line = S.head (lines temporary)
-    let path =
-          normalize (if ends "\r" line then stringSlice line 0 (stringLength line - 1) else line)
-    require
-      (eqString (parent path) (parent prefix) && starts (base prefix) (base path))
-      "invalid temporary directory"
-    ioReturn path
+        let path = normalize (stringSlice reply 2 (stringLength reply - 3))
+        require
+          (eqString (parent path) (parent prefix) && starts (base prefix) (base path))
+          "invalid temporary directory"
+        ioReturn path
+      else
+        if starts "1\0" reply
+          then do
+            let output = (scratch ++ "/query.out")
+            let errors = (scratch ++ "/query.err")
+            code <-
+              exec "" ["mktemp", "-d", prefix ++ "XXXXXXXX"] "" output errors 1800
+            if (code /= 0)
+              then do
+                message <- readFile errors
+                fatal ("temporary directory allocation failed: " ++ message)
+              else ioReturn ()
+            temporary <- readFile output
+            let line = S.head (lines temporary)
+            let path =
+                  normalize (if ends "\r" line then stringSlice line 0 (stringLength line - 1) else line)
+            require
+              (eqString (parent path) (parent prefix) && starts (base prefix) (base path))
+              "invalid temporary directory"
+            ioReturn path
+          else fatal ("temporary directory allocation failed: " ++ prefix)
 
 mkdir path =
   do
@@ -372,7 +385,16 @@ mkdir path =
 copy source destination =
   do
     mkdir (parent destination)
-    run "" ["/bin/cp", "-p", source, destination]
+    if eqString source "" || eqString destination "" || Host.hasNul source 0 || Host.hasNul destination 0
+      then fatal ("command failed (copy): " ++ (source ++ (" -> " ++ destination)))
+      else do
+        reply <- processSupervisor (Host.packProcessFields ["MLF-PROCESS-1", "copy-file", source, destination])
+        if eqString reply "0\0"
+          then ioReturn ()
+          else
+            if starts "1\0" reply
+              then run "" ["/bin/cp", "-p", source, destination]
+              else fatal ("command failed (copy): " ++ (source ++ (" -> " ++ destination)))
 
 move source destination =
   do
@@ -381,7 +403,13 @@ move source destination =
       then ioReturn ()
       else
         if eqString status "exdev"
-          then run "" ["/bin/mv", "-f", source, destination]
+          then do
+            isDir <- directoryExists source
+            if isDir
+              then run "" ["/bin/mv", "-f", source, destination]
+              else do
+                copy source destination
+                remove source
           else fatal ("command failed (rename): " ++ (source ++ (" -> " ++ destination)))
 
 remove path =
@@ -389,7 +417,16 @@ remove path =
     require
       (absolute path && ((stringLength path > 5) && S.not (eqString (normalize path) "/tmp")))
       "unsafe artifact removal path"
-    run "" ["/bin/rm", "-rf", path]
+    if Host.hasNul path 0
+      then fatal ("unsafe artifact removal path: " ++ path)
+      else do
+        reply <- processSupervisor (Host.packProcessFields ["MLF-PROCESS-1", "remove-tree", path])
+        if eqString reply "0\0"
+          then ioReturn ()
+          else
+            if starts "1\0" reply
+              then run "" ["/bin/rm", "-rf", path]
+              else fatal ("command failed (remove): " ++ path)
 
 writeAtomic path text =
   do

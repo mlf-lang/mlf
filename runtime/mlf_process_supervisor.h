@@ -84,7 +84,7 @@ typedef struct {
     int launch_error;           /* errno or GetLastError; zero if not relevant. */
     int cleanup_error;          /* Separate from the primary outcome. */
     int cancel_reason;          /* Caller-supplied integer; zero for deadlines. */
-    uint64_t pid, peak_rss_bytes;
+    uint64_t pid, peak_rss_bytes, aggregate_peak_rss_bytes;
     double submitted_seconds, started_seconds, finished_seconds, cpu_seconds;
 } mlf_process_outcome;
 
@@ -102,6 +102,16 @@ typedef enum {
  * rejected. create/submit copy caller data; caller retains its own buffers. */
 mlf_process_status mlf_process_scope_create(const mlf_process_options *, mlf_process_scope *);
 mlf_process_status mlf_process_submit(mlf_process_scope, const mlf_process_spec *, mlf_process_handle *);
+/* Atomic build-coordinator admission: pumps completions/timeouts once, and
+ * refuses with WOULD_BLOCK (without launching) if this scope already has any
+ * unread completion event or stopping/timed-out child. */
+mlf_process_status mlf_process_submit_if_clean(mlf_process_scope, const mlf_process_spec *, mlf_process_handle *);
+/* Same atomic admission with an absolute monotonic deadline (in the same epoch
+ * as mlf_process_monotonic_seconds(); <= 0 disables deadline enforcement).
+ * Recomputes remaining budget AFTER copying/validating spec and right before
+ * launch; returns WAIT_TIMEOUT without allocating a slot or launching if the
+ * deadline has already elapsed. */
+mlf_process_status mlf_process_submit_if_clean_until(mlf_process_scope, const mlf_process_spec *, double deadline_monotonic_seconds, mlf_process_handle *);
 /* Events are delivered at most once. await does not consume an event.
  * poll: WOULD_BLOCK while unfinished children exist, EMPTY when none remain.
  * wait_next/await: wait_seconds < 0 means infinite, 0 means nonblocking.
@@ -120,6 +130,11 @@ mlf_process_status mlf_process_request_cancel(mlf_process_scope, mlf_process_han
  * committed outcomes do not change. Both are idempotent for valid handles. */
 mlf_process_status mlf_process_cancel(mlf_process_scope, mlf_process_handle, int reason);
 mlf_process_status mlf_process_cancel_scope(mlf_process_scope, int reason);
+/* Telemetry-only simultaneous RSS sampling for live children in this scope.
+ * Updates each running entry's aggregate_peak_rss_bytes and the scope's peak
+ * sum of simultaneous resident memory across running process trees. */
+mlf_process_status mlf_process_scope_sample_memory(mlf_process_scope, uint64_t *current_total_rss_out, uint64_t *scope_peak_rss_out);
+mlf_process_status mlf_process_scope_memory_peak(mlf_process_scope, uint64_t *scope_peak_rss_out);
 /* close joins/cancels and releases all retained metadata. ID invalid afterward.
  * A cleanup failure returns SYSTEM_ERROR, but close still releases the scope. */
 mlf_process_status mlf_process_scope_close(mlf_process_scope, mlf_process_close_mode);

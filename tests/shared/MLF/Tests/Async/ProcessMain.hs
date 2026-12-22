@@ -105,6 +105,10 @@ capability =
     let nul = stringFromCode 0
     version <- processSupervisor ("MLF-PROCESS-1" ++ (nul ++ ("version" ++ nul)))
     assert (eqString version ("0" ++ (nul ++ ("1" ++ nul)))) "primitive capability version"
+    caps <- processSupervisor ("MLF-PROCESS-1" ++ (nul ++ ("capabilities" ++ nul)))
+    assert
+      (eqString caps ("0" ++ (nul ++ ("try-file-lock stats-v1 sample-memory-v1 submit-if-clean submit-if-clean-until native-fs-v1" ++ nul))))
+      "primitive capabilities reply"
     unsupported <- processSupervisor ("MLF-PROCESS-99" ++ (nul ++ ("version" ++ nul)))
     assert
       (eqString (stringSlice unsupported 0 3) ("11" ++ nul))
@@ -242,6 +246,254 @@ events helper work =
               ioReturn (Right ())
         )
     right result
+    let nul = stringFromCode 0
+        packFields fs = L.concatMapString (\f -> f ++ nul) fs
+        unpackAt text start at acc =
+          if at >= stringLength text
+            then L.reverse acc
+            else
+              if stringCodeAt text at == 0
+                then unpackAt text (at + 1) (at + 1) (stringSlice text start (at - start) : acc)
+                else unpackAt text start (at + 1) acc
+        unpackFields text = unpackAt text 0 0 []
+    lockReply <- processSupervisor (packFields ["MLF-PROCESS-1", "try-acquire-file-lock", work ++ "/try.lock"])
+    case unpackFields lockReply of
+      ["0", fdText] -> releaseFileLock (readInt fdText)
+      _ -> fail "try-acquire-file-lock failed on free lock"
+    created <- processSupervisor (packFields ["MLF-PROCESS-1", "create", "1", "1", "2"])
+    scopeId <-
+      case unpackFields created of
+        ["0", sid] -> ioReturn sid
+        _ -> fail "stats scope create failed"
+    sub <-
+      processSupervisor
+        ( packFields
+            [ "MLF-PROCESS-1",
+              "submit",
+              scopeId,
+              helper,
+              "",
+              "",
+              work ++ "/stats.out",
+              work ++ "/stats.err",
+              "0",
+              "10000",
+              "10000",
+              "4",
+              helper,
+              "hold",
+              work ++ "/stats.ready",
+              work ++ "/stats.release",
+              "0"
+            ]
+        )
+    (hScope, hGen, hSlot) <-
+      case unpackFields sub of
+        ["0", s, g, sl] -> ioReturn (s, g, sl)
+        _ -> fail "stats submit failed"
+    toReply <- processSupervisor (packFields ["MLF-PROCESS-1", "wait-stats", scopeId, "20"])
+    assert
+      (case unpackFields toReply of "10" : _ -> True; _ -> False)
+      "wait-stats timeout should return WAIT_TIMEOUT without cancelling"
+    sampleReply <- processSupervisor (packFields ["MLF-PROCESS-1", "sample-memory", scopeId])
+    assert
+      (case unpackFields sampleReply of ["0", _, _] -> True; _ -> False)
+      "sample-memory reply invalid"
+    writeFile (work ++ "/stats.release") "go\n"
+    evReply <- processSupervisor (packFields ["MLF-PROCESS-1", "wait-stats", scopeId, "5000"])
+    assert
+      ( case unpackFields evReply of
+          ["0", _, _, _, "0", "0", "0", "0", "0", pidTxt, _, _, _] -> readInt pidTxt > 0
+          _ -> False
+      )
+      "wait-stats did not return expected 13-field stats"
+    againPoll <- processSupervisor (packFields ["MLF-PROCESS-1", "poll-stats", scopeId])
+    assert
+      (case unpackFields againPoll of "9" : _ -> True; _ -> False)
+      "wait-stats did not consume event once"
+    awReply <- processSupervisor (packFields ["MLF-PROCESS-1", "await-stats", scopeId, hScope, hGen, hSlot, "5000"])
+    assert
+      ( case unpackFields awReply of
+          ["0", "0", "0", "0", "0", "0", pidTxt, _, _, _] -> readInt pidTxt > 0
+          _ -> False
+      )
+      "await-stats not repeatable"
+    peakReply <- processSupervisor (packFields ["MLF-PROCESS-1", "scope-memory-peak", scopeId])
+    assert
+      (case unpackFields peakReply of ["0", _] -> True; _ -> False)
+      "scope-memory-peak reply invalid"
+    closedReply <- processSupervisor (packFields ["MLF-PROCESS-1", "close", scopeId, "0"])
+    assert
+      (case unpackFields closedReply of ["0"] -> True; _ -> False)
+      "stats scope close failed"
+    -- Native FS ops (mkdtemp, copy-file, remove-tree)
+    mkReply <- processSupervisor (packFields ["MLF-PROCESS-1", "mkdtemp", work ++ "/native-fs-"])
+    createdDir <-
+      case unpackFields mkReply of
+        ["0", d] -> ioReturn d
+        _ -> fail "mkdtemp failed"
+    dirExists <- directoryExists createdDir
+    assert dirExists "mkdtemp directory missing"
+    writeFile (createdDir ++ "/src.txt") "native-copy-ok\n"
+    cpReply <- processSupervisor (packFields ["MLF-PROCESS-1", "copy-file", createdDir ++ "/src.txt", createdDir ++ "/dst.txt"])
+    assert (eqString cpReply ("0" ++ nul)) "copy-file failed"
+    copied <- readFile (createdDir ++ "/dst.txt")
+    assert (eqString copied "native-copy-ok\n") "copy-file content mismatch"
+    rmReply <- processSupervisor (packFields ["MLF-PROCESS-1", "remove-tree", createdDir])
+    assert (eqString rmReply ("0" ++ nul)) "remove-tree failed"
+    dirGone <- directoryExists createdDir
+    assert (L.not dirGone) "remove-tree did not delete directory"
+    -- submit-if-clean refuses launch when an unread event exists
+    sc2 <- processSupervisor (packFields ["MLF-PROCESS-1", "create", "2", "2", "4"])
+    scope2 <-
+      case unpackFields sc2 of
+        ["0", sid] -> ioReturn sid
+        _ -> fail "submit-if-clean scope create failed"
+    subA <-
+      processSupervisor
+        ( packFields
+            [ "MLF-PROCESS-1",
+              "submit-if-clean",
+              scope2,
+              helper,
+              "",
+              "",
+              work ++ "/sic-a.out",
+              work ++ "/sic-a.err",
+              "0",
+              "10000",
+              "10000",
+              "3",
+              helper,
+              "exit",
+              "7",
+              "0"
+            ]
+        )
+    (aS, aG, aSl) <-
+      case unpackFields subA of
+        ["0", s, g, sl] -> ioReturn (s, g, sl)
+        _ -> fail "submit-if-clean first submit failed"
+    awA <- processSupervisor (packFields ["MLF-PROCESS-1", "await-stats", scope2, aS, aG, aSl, "5000"])
+    assert (case unpackFields awA of "0" : "0" : "7" : _ -> True; _ -> False) "submit-if-clean await A failed"
+    subB <-
+      processSupervisor
+        ( packFields
+            [ "MLF-PROCESS-1",
+              "submit-if-clean",
+              scope2,
+              helper,
+              "",
+              "",
+              work ++ "/sic-b.out",
+              work ++ "/sic-b.err",
+              "0",
+              "10000",
+              "10000",
+              "3",
+              helper,
+              "mark",
+              work ++ "/sic-b.forbidden",
+              "0"
+            ]
+        )
+    assert (case unpackFields subB of "8" : _ -> True; _ -> False) "submit-if-clean did not reject with WOULD_BLOCK on unread event"
+    absent (work ++ "/sic-b.forbidden")
+    drainA <- processSupervisor (packFields ["MLF-PROCESS-1", "poll-stats", scope2])
+    assert (case unpackFields drainA of "0" : _ -> True; _ -> False) "poll-stats failed to drain A"
+    -- Boundary checks: 4083 argv fields allowed, 4084 rejected; multi-byte UTF-8 > 1 MiB rejected
+    let repArg n acc = if n <= 0 then acc else repArg (n - 1) ("x" : acc)
+        submitArgs n =
+          L.append
+            [ "MLF-PROCESS-1",
+              "submit-if-clean",
+              scope2,
+              helper,
+              "",
+              "",
+              work ++ "/argv.out",
+              work ++ "/argv.err",
+              "0",
+              "10000",
+              "10000",
+              showInt n,
+              helper,
+              "exit",
+              "0"
+            ]
+            (L.append (repArg (n - 3) []) ["0"])
+    overArgv <- processSupervisor (packFields (submitArgs 4084))
+    assert (case unpackFields overArgv of "1" : _ -> True; _ -> False) "4084 argv fields must be rejected (> 4096 total fields)"
+    okArgv <- processSupervisor (packFields (submitArgs 4083))
+    (kS, kG, kSl) <-
+      case unpackFields okArgv of
+        ["0", s, g, sl] -> ioReturn (s, g, sl)
+        _ -> fail "4083 argv fields must be accepted (== 4096 total fields)"
+    awK <- processSupervisor (packFields ["MLF-PROCESS-1", "await-stats", scope2, kS, kG, kSl, "5000"])
+    assert (case unpackFields awK of "0" : _ -> True; _ -> False) "4083 argv await failed"
+    _ <- processSupervisor (packFields ["MLF-PROCESS-1", "poll-stats", scope2])
+    clkReply <- processSupervisor (packFields ["MLF-PROCESS-1", "clock"])
+    nowMs <-
+      case unpackFields clkReply of
+        ["0", msTxt] -> ioReturn (readInt msTxt)
+        _ -> fail "clock query failed"
+    expiredUntil <-
+      processSupervisor
+        ( packFields
+            [ "MLF-PROCESS-1",
+              "submit-if-clean-until",
+              scope2,
+              helper,
+              "",
+              "",
+              work ++ "/until-exp.out",
+              work ++ "/until-exp.err",
+              "0",
+              showInt (if nowMs > 1 then nowMs - 1 else 1),
+              "3",
+              helper,
+              "mark",
+              work ++ "/until-exp.forbidden",
+              "0"
+            ]
+        )
+    assert
+      (case unpackFields expiredUntil of "10" : _ -> True; _ -> False)
+      "submit-if-clean-until must reject expired deadline with WAIT_TIMEOUT"
+    absent (work ++ "/until-exp.forbidden")
+    validUntil <-
+      processSupervisor
+        ( packFields
+            [ "MLF-PROCESS-1",
+              "submit-if-clean-until",
+              scope2,
+              helper,
+              "",
+              "",
+              work ++ "/until-ok.out",
+              work ++ "/until-ok.err",
+              "0",
+              showInt (nowMs + 5000),
+              "3",
+              helper,
+              "exit",
+              "0",
+              "0"
+            ]
+        )
+    (uS, uG, uSl) <-
+      case unpackFields validUntil of
+        ["0", s, g, sl] -> ioReturn (s, g, sl)
+        _ -> fail "submit-if-clean-until valid deadline failed"
+    awU <- processSupervisor (packFields ["MLF-PROCESS-1", "await-stats", scope2, uS, uG, uSl, "5000"])
+    assert (case unpackFields awU of "0" : "0" : "0" : _ -> True; _ -> False) "submit-if-clean-until valid await failed"
+    _ <- processSupervisor (packFields ["MLF-PROCESS-1", "poll-stats", scope2])
+    let dupStr k s = if k <= 0 then s else dupStr (k - 1) (s ++ s)
+        bigUtf8 = dupStr 19 "λ"
+    overUtf8 <- processSupervisor (packFields ["MLF-PROCESS-1", "try-acquire-file-lock", bigUtf8])
+    assert (case unpackFields overUtf8 of "1" : _ -> True; _ -> False) "multi-byte UTF-8 payload > 1 MiB must be rejected"
+    closed2 <- processSupervisor (packFields ["MLF-PROCESS-1", "close", scope2, "0"])
+    assert (case unpackFields closed2 of ["0"] -> True; _ -> False) "submit-if-clean scope close failed"
     putStrLn "PASS event-exactly-once"
 
 queue helper work =

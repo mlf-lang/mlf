@@ -695,6 +695,715 @@ def check_case(identity, function, *args):
     print('PASS', identity, flush=True)
 
 
+def check_inproc_concurrent(compiler, manager, output, backend='llvm'):
+    """Exercise the PR-MP1 in-process concurrent scheduler route, explicit
+    external-runner fallback boundaries, same-key/cross-process lock contention,
+    fail-fast/cleanup/exit-code fidelity, tamper rejection, and cold/warm
+    determinism across both routes."""
+    import signal
+    import time
+
+    case = output / 'inproc-concurrent'
+    case.mkdir()
+    exe = '.exe' if sys.platform == 'win32' else ''
+    backend_args = [] if backend == 'llvm' else [f'--backend={backend}']
+
+    # Unset MLF_BUILD_RUNNER explicitly so CI environments that export it still
+    # force execution through the new in-process concurrent scheduler.
+    clean_env = dict(os.environ)
+    clean_env.pop('MLF_BUILD_RUNNER', None)
+    real_runner = Path(os.environ.get('MLF_BUILD_RUNNER') or str(manager.parent / f'mlf-build-runner{exe}'))
+    require(real_runner.is_file(), f'missing mlf-build-runner beside manager: {real_runner}')
+    explicit_runner_env = dict(os.environ, MLF_BUILD_RUNNER=str(real_runner))
+
+    # Build a multi-library diamond workspace with two targets that share
+    # identical Main.emlf (so their LLVM object cache keys collide under IR
+    # mode, exercising local lock coalescing inside one coordinator).
+    manifest(case / 'lib_a', 'lib-a', library={'modules': {'LibA': 'LibA.emlf'}})
+    (case / 'lib_a' / 'LibA.emlf').write_text('module LibA (aVal) where\naVal = 19\n')
+    manifest(case / 'lib_b', 'lib-b', library={'modules': {'LibB': 'LibB.emlf'}},
+             dependencies={'lib-a': {'path': '../lib_a'}})
+    (case / 'lib_b' / 'LibB.emlf').write_text('module LibB (bVal) where\nimport LibA (aVal)\nbVal = addInt aVal 1\n')
+    manifest(case / 'lib_c', 'lib-c', library={'modules': {'LibC': 'LibC.emlf'}},
+             dependencies={'lib-a': {'path': '../lib_a'}})
+    (case / 'lib_c' / 'LibC.emlf').write_text('module LibC (cVal) where\nimport LibA (aVal)\ncVal = addInt aVal 3\n')
+    root = manifest(
+        case / 'app', 'concurrent-app',
+        dependencies={'lib-b': {'path': '../lib_b'}, 'lib-c': {'path': '../lib_c'}},
+        executables={
+            'alpha': {'main': 'Main.emlf'},
+            'beta': {'main': 'Main.emlf'},
+            'gamma': {'main': 'Gamma.emlf'},
+        },
+        tests={
+            'empty-cmd': {'command': [str(manager), '--version']},
+        },
+    )
+    (case / 'app' / 'Main.emlf').write_text(
+        'module Main where\nimport LibB (bVal)\nimport LibC (cVal)\nmain = printInt (addInt bVal cVal)\n'
+    )
+    (case / 'app' / 'Gamma.emlf').write_text(
+        'module Main where\nimport LibB (bVal)\nimport LibC (cVal)\nmain = printInt (addInt bVal (addInt cVal 1))\n'
+    )
+    run([manager, '--manifest', root, '--compiler', compiler, '--offline', *backend_args, 'lock'], case, env=clean_env)
+
+    def check_evidence_common(report, expected_jobs, expect_external_runner):
+        require(report['complete'], 'build report must be complete')
+        sched = report['scheduler'][-1]
+        outcome = report['scheduler_results'][-1]
+        inv_dir = Path(sched['plan']).parent
+        require((inv_dir / 'runner.stdout').exists() == expect_external_runner,
+                f'unexpected route: expect_external_runner={expect_external_runner}, '
+                f'runner.stdout exists={(inv_dir / "runner.stdout").exists()}')
+        expected_exec = (
+            'external-runner' if expect_external_runner
+            else ('in-process-serial' if expected_jobs == 1 else 'in-process-concurrent')
+        )
+        require(sched.get('execution') == expected_exec,
+                f'expected scheduler execution={expected_exec}, got {sched.get("execution")!r}')
+        require(sched.get('requested_schedule') in ('split', 'fused'),
+                f'missing requested_schedule in scheduler entry: {sched}')
+        require(not (inv_dir / 'dag-reports.json').exists(),
+                'concurrent multi-job route must not forge dag-reports.json')
+        require(not any(c.get('in_session') for c in report.get('commands', [])),
+                'concurrent multi-job route must not forge in_session')
+        ctx_sha = hashlib.sha256((inv_dir / 'context.json').read_bytes()).hexdigest()
+        plan_sha = hashlib.sha256((inv_dir / 'plan.bin').read_bytes()).hexdigest()
+        require(sched['invocation_id'] == ctx_sha and outcome['invocation_id'] == ctx_sha,
+                'invocation_id must equal SHA256(context.json)')
+        require(sched['plan_digest'] == plan_sha and outcome['plan_digest'] == plan_sha,
+                'plan_digest must equal SHA256(plan.bin)')
+        require(outcome['complete'] and outcome['exit_code'] == 0 and outcome['jobs'] == expected_jobs,
+                f'unexpected scheduler outcome: {outcome}')
+        tasks = outcome['tasks']
+        plan_jobs = sched['jobs']
+        require([t['id'] for t in tasks] == [j['id'] for j in plan_jobs],
+                'scheduler tasks must preserve original plan order')
+        for job in plan_jobs:
+            jdir = inv_dir / 'jobs' / job['id']
+            res_doc = json.loads((jdir / 'result.json').read_bytes())
+            disk_rep = json.loads((jdir / 'build-report.json').read_bytes())
+            require(res_doc.get('complete') is True and res_doc.get('report') == disk_rep,
+                    f'result.json.report must match build-report.json for {job["id"]}')
+        return inv_dir, outcome
+
+    # 1. Cold determinism on the SAME wiped absolute cache path: j1 vs j4 (split & fused)
+    #    PLUS bidirectional warm-hit cross-check (j1 -> j4 and j4 -> j1).
+    shared_abs_cache = case / 'det-cache'
+    cold_digests = {}
+    for label, jobs_arg, extra_flags in (
+        ('j1-split', 1, ['--schedule', 'split']),
+        ('j4-split', 4, ['--schedule', 'split']),
+        ('j4-fused', 4, ['--schedule', 'fused']),
+    ):
+        if shared_abs_cache.exists():
+            shutil.rmtree(shared_abs_cache)
+        bdir = case / f'det-{label}'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             *backend_args, '--jobs', str(jobs_arg), '--cache-dir', shared_abs_cache,
+             '--build-dir', bdir, 'build', *extra_flags], case, env=clean_env)
+        rep = json.loads((bdir / 'build-report.json').read_bytes())
+        _, outcome = check_evidence_common(rep, jobs_arg, expect_external_runner=False)
+        require(0 < outcome['maximum_parallel_jobs'] <= jobs_arg,
+                f'{label}: maximum_parallel_jobs out of range: {outcome}')
+        if jobs_arg > 1:
+            compiled_pids = [t['pid'] for t in outcome['tasks'] if t['pid'] > 0]
+            require(bool(compiled_pids), f'{label}: compiled tasks must record nonzero child command PIDs')
+        require(run([bdir / f'bin/alpha{exe}'], case).stdout == b'42\n', f'{label}: alpha output')
+        require(run([bdir / f'bin/beta{exe}'], case).stdout == b'42\n', f'{label}: beta output')
+        require(run([bdir / f'bin/gamma{exe}'], case).stdout == b'43\n', f'{label}: gamma output')
+        cold_digests[label] = {
+            name: hashlib.sha256((bdir / f'bin/{name}{exe}').read_bytes()).hexdigest()
+            for name in ('alpha', 'beta', 'gamma')
+        }
+        require(cold_digests[label]['alpha'] == cold_digests[label]['beta'],
+                f'{label}: identical targets alpha and beta must produce byte-identical binaries')
+        # Bidirectional warm hit right after cold j1 or j4
+        opp_jobs = 4 if jobs_arg == 1 else 1
+        wbdir = case / f'warm-after-{label}-j{opp_jobs}'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             *backend_args, '--jobs', str(opp_jobs), '--cache-dir', shared_abs_cache,
+             '--build-dir', wbdir, 'build'], case, env=clean_env)
+        wrep = json.loads((wbdir / 'build-report.json').read_bytes())
+        _, wout = check_evidence_common(wrep, opp_jobs, expect_external_runner=False)
+        require(all(row['cached'] for row in wrep['builds']),
+                f'warm hit after {label} with j={opp_jobs} unexpectedly rebuilt an artifact')
+        require(all(t['pid'] == 0 for t in wout['tasks']),
+                f'pure warm hit on in-process route must report pid=0: {wout["tasks"]}')
+        require(0 < wout['maximum_parallel_jobs'] <= opp_jobs,
+                f'non-empty warm hit must report 0 < maximum_parallel_jobs <= {opp_jobs}: {wout}')
+        for name in ('alpha', 'beta', 'gamma'):
+            require(hashlib.sha256((wbdir / f'bin/{name}{exe}').read_bytes()).hexdigest() == cold_digests[label][name],
+                    f'warm hit after {label} changed binary bytes for {name}')
+
+    require(cold_digests['j1-split'] == cold_digests['j4-split'] == cold_digests['j4-fused'],
+            f'cold determinism mismatch across j1/j4 split/fused: {cold_digests}')
+
+    # 2. Empty plan with j=4 on in-process route: maximum_parallel_jobs == 0
+    b_empty = case / 'empty-plan'
+    run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+         *backend_args, '--jobs', '4', '--cache-dir', case / 'empty-cache',
+         '--build-dir', b_empty, 'test', '--target', 'empty-cmd'], case, env=clean_env)
+    rep_empty = json.loads((b_empty / 'build-report.json').read_bytes())
+    _, out_empty = check_evidence_common(rep_empty, 4, expect_external_runner=False)
+    require(out_empty['maximum_parallel_jobs'] == 0 and out_empty['tasks'] == [],
+            f'empty plan must report maximum_parallel_jobs=0 and empty tasks: {out_empty}')
+
+    # 3. Same-key concurrent lock contention inside ONE coordinator (--link-mode ir,
+    #    alpha & beta produce identical program.ll -> identical LLVM object key!)
+    same_key_cache = case / 'same-key-cache'
+    b_same = case / 'same-key-build'
+    run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+         '--jobs', '4', '--cache-dir', same_key_cache, '--build-dir', b_same,
+         'build', '--link-mode', 'ir', '--target', 'alpha', '--target', 'beta'], case, env=clean_env)
+    rep_same = json.loads((b_same / 'build-report.json').read_bytes())
+    check_evidence_common(rep_same, 4, expect_external_runner=False)
+    obj_rows = [r for r in rep_same['builds'] if r['kind'] == 'LLVM object']
+    require(len(obj_rows) == 2 and obj_rows[0]['key'] == obj_rows[1]['key'],
+            f'expected alpha and beta to collide on identical LLVM object key: {obj_rows}')
+    require(sum(1 for r in obj_rows if not r['cached']) == 1,
+            f'same-key local lock coalescing must build colliding object key exactly once: {obj_rows}')
+
+    # 4. Cross-process reverse-order lock contention between two independent
+    #    in-process concurrent coordinators sharing one cache (MLF_BUILD_RUNNER unset).
+    xproc_cache = case / 'xproc-cache'
+    b_x1, b_x2 = case / 'xproc-1', case / 'xproc-2'
+    p1 = subprocess.Popen(
+        [str(manager), '--manifest', str(root), '--compiler', str(compiler), '--offline', '--locked',
+         *backend_args, '--jobs', '2', '--cache-dir', str(xproc_cache), '--build-dir', str(b_x1),
+         'build', '--target', 'alpha', '--target', 'gamma'],
+        cwd=case, env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    p2 = subprocess.Popen(
+        [str(manager), '--manifest', str(root), '--compiler', str(compiler), '--offline', '--locked',
+         *backend_args, '--jobs', '2', '--cache-dir', str(xproc_cache), '--build-dir', str(b_x2),
+         'build', '--target', 'gamma', '--target', 'alpha'],
+        cwd=case, env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    out1, err1 = p1.communicate(timeout=300)
+    out2, err2 = p2.communicate(timeout=300)
+    require(p1.returncode == 0 and p2.returncode == 0,
+            f'cross-process reverse-order contention failed: rc=({p1.returncode},{p2.returncode})\n'
+            f'{err1.decode(errors="replace")}\n{err2.decode(errors="replace")}')
+    rx1 = json.loads((b_x1 / 'build-report.json').read_bytes())
+    rx2 = json.loads((b_x2 / 'build-report.json').read_bytes())
+    check_evidence_common(rx1, 2, expect_external_runner=False)
+    check_evidence_common(rx2, 2, expect_external_runner=False)
+    combined_builds = rx1['builds'] + rx2['builds']
+    for key in {row['key'] for row in combined_builds}:
+        producers = [row for row in combined_builds if row['key'] == key and not row['cached']]
+        require(len(producers) == 1, f'cross-process lock race built key {key} {len(producers)} times')
+    for name in ('alpha', 'gamma'):
+        require((b_x1 / f'bin/{name}{exe}').read_bytes() == (b_x2 / f'bin/{name}{exe}').read_bytes(),
+                f'cross-process concurrent coordinators differed on {name}')
+
+    # 5. Explicit routing boundaries MUST still hit external mlf-build-runner:
+    #    (a) explicit MLF_BUILD_RUNNER, (b) explicit --timeout on j>=2, (c) --crate-layout single on j>=2
+    single_root = manifest(
+        case / 'single_app', 'single-layout-app',
+        library={'modules': {'Solo': 'Solo.emlf'}},
+        executables={'solo': {'main': 'Main.emlf'}},
+    )
+    (case / 'single_app' / 'Solo.emlf').write_text('module Solo (v) where\nv = 42\n')
+    (case / 'single_app' / 'Main.emlf').write_text('module Main where\nimport Solo (v)\nmain = printInt v\n')
+    run([manager, '--manifest', single_root, '--compiler', compiler, '--offline', *backend_args, 'lock'], case, env=clean_env)
+    for label, manifest_path, extra_args, env_used in (
+        ('explicit-helper', root, ['--jobs', '2', 'build', '--target', 'alpha'], explicit_runner_env),
+        ('explicit-timeout', root, ['--jobs', '2', '--timeout', '120', 'build', '--target', 'alpha'], clean_env),
+        ('single-layout', single_root, ['--jobs', '2', 'build', '--crate-layout', 'single', '--target', 'solo'], clean_env),
+    ):
+        b_ext = case / f'route-ext-{label}'
+        run([manager, '--manifest', manifest_path, '--compiler', compiler, '--offline', '--locked',
+             *backend_args, '--cache-dir', case / f'ext-cache-{label}', '--build-dir', b_ext,
+             *extra_args], case, env=env_used)
+        rep_ext = json.loads((b_ext / 'build-report.json').read_bytes())
+        check_evidence_common(rep_ext, 2, expect_external_runner=True)
+
+    # 6. Post-schedule tamper rejection BEFORE finish (P0-1):
+    #    (6a) disk build-report.json tampered alone
+    #    (6b) BOTH result.json.report AND build-report.json overwritten to {} (only caught by immutable anchor!)
+    #    (6c) runner-result.json deleted (leaving artifacts & job receipts intact!)
+    tamper_script = case / 'tamper_disk_report.py'
+    tamper_script.write_text(
+        'import json, os, pathlib\n'
+        'rep = json.loads(pathlib.Path(os.environ["MLF_BUILD_REPORT"]).read_text())\n'
+        'inv = pathlib.Path(rep["scheduler"][-1]["plan"]).parent\n'
+        'target = sorted((inv / "jobs").iterdir())[0] / "build-report.json"\n'
+        'target.write_text(\'{"complete":false,"commands":[],"builds":[]}\\n\')\n'
+    )
+    tamper_both_script = case / 'tamper_both_reports.py'
+    tamper_both_script.write_text(
+        'import json, os, pathlib\n'
+        'rep = json.loads(pathlib.Path(os.environ["MLF_BUILD_REPORT"]).read_text())\n'
+        'inv = pathlib.Path(rep["scheduler"][-1]["plan"]).parent\n'
+        'jdir = sorted((inv / "jobs").iterdir())[0]\n'
+        'res_path = jdir / "result.json"\n'
+        'res = json.loads(res_path.read_text())\n'
+        'res["report"] = {}\n'
+        'res_path.write_text(json.dumps(res) + "\\n")\n'
+        '(jdir / "build-report.json").write_text("{}\\n")\n'
+    )
+    delete_rr_script = case / 'delete_runner_result.py'
+    delete_rr_script.write_text(
+        'import json, os, pathlib\n'
+        'rep = json.loads(pathlib.Path(os.environ["MLF_BUILD_REPORT"]).read_text())\n'
+        'inv = pathlib.Path(rep["scheduler"][-1]["plan"]).parent\n'
+        '(inv / "runner-result.json").unlink()\n'
+    )
+    swap_pubs_script = case / 'swap_pending_pubs.py'
+    swap_pubs_script.write_text(
+        'import os, pathlib\n'
+        'rp = pathlib.Path(os.environ["MLF_BUILD_REPORT"])\n'
+        'raw = rp.read_text()\n'
+        'key = "\\"pending-publications\\":" \n'
+        'i = raw.index(key)\n'
+        'head, tail = raw[:i], raw[i:]\n'
+        'assert "\\"name\\":\\"ok\\"" in tail and "\\"name\\":\\"alt\\"" in tail\n'
+        'tail = tail.replace("\\"name\\":\\"ok\\"", "\\"name\\":\\"__TMP__\\"", 1)\n'
+        'tail = tail.replace("\\"name\\":\\"alt\\"", "\\"name\\":\\"ok\\"", 1)\n'
+        'tail = tail.replace("\\"name\\":\\"__TMP__\\"", "\\"name\\":\\"alt\\"", 1)\n'
+        'rp.write_text(head + tail)\n'
+    )
+    drop_pub_script = case / 'drop_pending_pub.py'
+    drop_pub_script.write_text(
+        'import json, os, pathlib\n'
+        'rp = pathlib.Path(os.environ["MLF_BUILD_REPORT"])\n'
+        'raw = rp.read_text()\n'
+        'key = "\\"pending-publications\\":" \n'
+        'i = raw.index(key) + len(key)\n'
+        'dec = json.JSONDecoder()\n'
+        'pubs, end = dec.raw_decode(raw, i)\n'
+        'assert len(pubs) == 2\n'
+        'rp.write_text(raw[:i] + json.dumps(pubs[:1], separators=(",", ":")) + raw[end:])\n'
+    )
+    tamper_sched_res_script = case / 'tamper_scheduler_results.py'
+    tamper_sched_res_script.write_text(
+        'import os, pathlib\n'
+        'rp = pathlib.Path(os.environ["MLF_BUILD_REPORT"])\n'
+        'raw = rp.read_text()\n'
+        'key = "\\"scheduler_results\\":" \n'
+        'i = raw.index(key)\n'
+        'head, tail = raw[:i], raw[i:]\n'
+        'assert "\\"exit_code\\":0" in tail\n'
+        'tail = tail.replace("\\"exit_code\\":0", "\\"exit_code\\":7", 1)\n'
+        'rp.write_text(head + tail)\n'
+    )
+    tamper_sched_exec_script = case / 'tamper_scheduler_execution.py'
+    tamper_sched_exec_script.write_text(
+        'import os, pathlib\n'
+        'rp = pathlib.Path(os.environ["MLF_BUILD_REPORT"])\n'
+        'raw = rp.read_text()\n'
+        'key = "\\"scheduler\\":" \n'
+        'i = raw.index(key)\n'
+        'head, tail = raw[:i], raw[i:]\n'
+        'assert "\\"execution\\":\\"in-process-concurrent\\"" in tail\n'
+        'tail = tail.replace("\\"execution\\":\\"in-process-concurrent\\"", "\\"execution\\":\\"external-runner\\"", 1)\n'
+        'rp.write_text(head + tail)\n'
+    )
+    tamper_sched_field_script = case / 'tamper_scheduler_field.py'
+    tamper_sched_field_script.write_text(
+        'import json, os, pathlib\n'
+        'rp = pathlib.Path(os.environ["MLF_BUILD_REPORT"])\n'
+        'rep = json.loads(rp.read_text())\n'
+        'sched = rep["scheduler"][0]\n'
+        'sched["requested_schedule"] = "fused" if sched.get("requested_schedule") != "fused" else "split"\n'
+        'rp.write_text(json.dumps(rep, separators=(",", ":")) + "\\n")\n'
+    )
+    root_tamper = manifest(
+        case / 'app_tamper', 'tamper-disk-app',
+        dependencies={'lib-a': {'path': '../lib_a'}},
+        executables={'ok': {'main': 'Ok.emlf'}, 'alt': {'main': 'Alt.emlf'}},
+        tests={
+            'tamper-disk': {'requires': ['ok'], 'command': [sys.executable, str(tamper_script)]},
+            'tamper-both': {'requires': ['ok'], 'command': [sys.executable, str(tamper_both_script)]},
+            'delete-runner-result': {'requires': ['ok'], 'command': [sys.executable, str(delete_rr_script)]},
+            'swap-pubs': {'requires': ['ok', 'alt'], 'command': [sys.executable, str(swap_pubs_script)]},
+            'drop-pub': {'requires': ['ok', 'alt'], 'command': [sys.executable, str(drop_pub_script)]},
+            'tamper-sched-res': {'requires': ['ok', 'alt'], 'command': [sys.executable, str(tamper_sched_res_script)]},
+            'tamper-sched-exec': {'requires': ['ok', 'alt'], 'command': [sys.executable, str(tamper_sched_exec_script)]},
+            'tamper-sched-field': {'requires': ['ok', 'alt'], 'command': [sys.executable, str(tamper_sched_field_script)]},
+        },
+    )
+    (case / 'app_tamper' / 'Ok.emlf').write_text('module Main where\nimport LibA (aVal)\nmain = printInt aVal\n')
+    (case / 'app_tamper' / 'Alt.emlf').write_text('module Main where\nimport LibA (aVal)\nmain = printInt (aVal + 1)\n')
+    run([manager, '--manifest', root_tamper, '--compiler', compiler, '--offline', *backend_args, 'lock'], case, env=clean_env)
+    b_dt = case / 'disk-tamper-build'
+    run([manager, '--manifest', root_tamper, '--compiler', compiler, '--offline', '--locked',
+         *backend_args, '--jobs', '2', '--cache-dir', case / 'dt-cache', '--build-dir', b_dt,
+         'build', '--target', 'ok', '--target', 'alt'], case, env=clean_env)
+    prior_ok = (b_dt / f'bin/ok{exe}').read_bytes()
+    prior_alt = (b_dt / f'bin/alt{exe}').read_bytes()
+    require(prior_ok != prior_alt, 'ok and alt binaries should be distinct for swap test')
+    dt_fail = run([manager, '--manifest', root_tamper, '--compiler', compiler, '--offline', '--locked',
+                   *backend_args, '--jobs', '2', '--cache-dir', case / 'dt-cache', '--build-dir', b_dt,
+                   'test', '--target', 'tamper-disk'], case, success=False, env=clean_env)
+    require(b'worker build-report changed during build/test' in dt_fail.stderr,
+            f'post-schedule build-report tamper not rejected: {dt_fail.stderr}')
+    require((b_dt / f'bin/ok{exe}').read_bytes() == prior_ok,
+            'post-schedule build-report tamper modified previously published binary')
+    both_fail = run([manager, '--manifest', root_tamper, '--compiler', compiler, '--offline', '--locked',
+                     *backend_args, '--jobs', '2', '--cache-dir', case / 'dt-cache', '--build-dir', b_dt,
+                     'test', '--target', 'tamper-both'], case, success=False, env=clean_env)
+    require(b'worker receipt changed during build/test' in both_fail.stderr
+            or b'worker build-report changed during build/test' in both_fail.stderr,
+            f'double-report {{}} tamper not rejected by immutable anchor: {both_fail.stderr}')
+    require((b_dt / f'bin/ok{exe}').read_bytes() == prior_ok,
+            'double-report tamper modified previously published binary')
+    rr_fail = run([manager, '--manifest', root_tamper, '--compiler', compiler, '--offline', '--locked',
+                   *backend_args, '--jobs', '2', '--cache-dir', case / 'dt-cache', '--build-dir', b_dt,
+                   'test', '--target', 'delete-runner-result'], case, success=False, env=clean_env)
+    require(b'runner result missing during build/test' in rr_fail.stderr,
+            f'deleted runner-result.json not rejected by immutable anchor: {rr_fail.stderr}')
+    require((b_dt / f'bin/ok{exe}').read_bytes() == prior_ok,
+            'runner-result.json deletion modified previously published binary')
+    # (6d) Swapping two target names in pending-publications must be rejected and preserve prior bin/
+    swap_fail = run([manager, '--manifest', root_tamper, '--compiler', compiler, '--offline', '--locked',
+                     *backend_args, '--jobs', '2', '--cache-dir', case / 'dt-cache', '--build-dir', b_dt,
+                     'test', '--target', 'swap-pubs'], case, success=False, env=clean_env)
+    require(b'pending-publications entry changed during build/test' in swap_fail.stderr,
+            f'swapped pending-publications names not rejected: {swap_fail.stderr}')
+    require((b_dt / f'bin/ok{exe}').read_bytes() == prior_ok and (b_dt / f'bin/alt{exe}').read_bytes() == prior_alt,
+            'swapped pending-publications modified previously published binaries')
+    # (6e) Deleting a pending-publications entry must be rejected and preserve prior bin/
+    drop_fail = run([manager, '--manifest', root_tamper, '--compiler', compiler, '--offline', '--locked',
+                     *backend_args, '--jobs', '2', '--cache-dir', case / 'dt-cache', '--build-dir', b_dt,
+                     'test', '--target', 'drop-pub'], case, success=False, env=clean_env)
+    require(b'pending-publications count changed during build/test' in drop_fail.stderr,
+            f'dropped pending-publications row not rejected: {drop_fail.stderr}')
+    require((b_dt / f'bin/ok{exe}').read_bytes() == prior_ok and (b_dt / f'bin/alt{exe}').read_bytes() == prior_alt,
+            'dropped pending-publications modified previously published binaries')
+    # (6f) Mutating top-level scheduler_results outcome must be rejected and preserve prior bin/
+    sr_fail = run([manager, '--manifest', root_tamper, '--compiler', compiler, '--offline', '--locked',
+                   *backend_args, '--jobs', '2', '--cache-dir', case / 'dt-cache', '--build-dir', b_dt,
+                   'test', '--target', 'tamper-sched-res'], case, success=False, env=clean_env)
+    require(b'scheduler_results changed during build/test' in sr_fail.stderr,
+            f'tampered scheduler_results not rejected: {sr_fail.stderr}')
+    require((b_dt / f'bin/ok{exe}').read_bytes() == prior_ok and (b_dt / f'bin/alt{exe}').read_bytes() == prior_alt,
+            'tampered scheduler_results modified previously published binaries')
+    # (6g) Mutating scheduler[0].execution single field must be rejected and preserve prior bin/
+    se_fail = run([manager, '--manifest', root_tamper, '--compiler', compiler, '--offline', '--locked',
+                   *backend_args, '--jobs', '2', '--cache-dir', case / 'dt-cache', '--build-dir', b_dt,
+                   'test', '--target', 'tamper-sched-exec'], case, success=False, env=clean_env)
+    require(b'scheduler entry changed during build/test' in se_fail.stderr,
+            f'tampered scheduler execution field not rejected: {se_fail.stderr}')
+    require((b_dt / f'bin/ok{exe}').read_bytes() == prior_ok and (b_dt / f'bin/alt{exe}').read_bytes() == prior_alt,
+            'tampered scheduler execution field modified previously published binaries')
+    # (6h) Mutating scheduler[0].requested_schedule single field must be rejected and preserve prior bin/
+    sf_fail = run([manager, '--manifest', root_tamper, '--compiler', compiler, '--offline', '--locked',
+                   *backend_args, '--jobs', '2', '--cache-dir', case / 'dt-cache', '--build-dir', b_dt,
+                   'test', '--target', 'tamper-sched-field'], case, success=False, env=clean_env)
+    require(b'scheduler entry changed during build/test' in sf_fail.stderr,
+            f'tampered scheduler requested_schedule field not rejected: {sf_fail.stderr}')
+    require((b_dt / f'bin/ok{exe}').read_bytes() == prior_ok and (b_dt / f'bin/alt{exe}').read_bytes() == prior_alt,
+            'tampered scheduler requested_schedule modified previously published binaries')
+
+    # 7. Fail-fast propagation, failure logs, zero leaked .work- dirs, old bin preserved,
+    #    SIGKILL exit code 137 preservation, and killed-owner descendant cleanup.
+    b_ff = case / 'fail-fast-build'
+    ff_cache = case / 'ff-cache'
+    run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+         *backend_args, '--jobs', '4', '--cache-dir', ff_cache, '--build-dir', b_ff,
+         'build'], case, env=clean_env)
+    prior_alpha = (b_ff / f'bin/alpha{exe}').read_bytes()
+    orig_lib_b = (case / 'lib_b' / 'LibB.emlf').read_text()
+    try:
+        (case / 'lib_b' / 'LibB.emlf').write_text(
+            'module LibB (bVal) where\nimport LibA (aVal)\nbVal :: Int\nbVal = True\n'
+        )
+        ff_res = run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+                      *backend_args, '--jobs', '4', '--cache-dir', ff_cache, '--build-dir', b_ff,
+                      'build'], case, success=False, env=clean_env)
+        require(ff_res.stderr, 'failed concurrent build must emit stderr')
+        rep_ff = json.loads((b_ff / 'build-report.json').read_bytes())
+        require(not rep_ff['complete'], 'failed concurrent build must not mark report complete')
+        sched_ff = rep_ff['scheduler_results'][-1]
+        inv_ff = Path(rep_ff['scheduler'][-1]['plan']).parent
+        require(not (inv_ff / 'runner.stdout').exists(), 'fail-fast test must exercise in-process concurrent route')
+        tasks_ff = {t['id']: t for t in sched_ff['tasks']}
+        require(tasks_ff['library-prelude-lib-b']['state'] == 'failed',
+                f'lib-b must be failed: {tasks_ff}')
+        require(tasks_ff['assemble-e-alpha']['state'] == 'blocked',
+                f'downstream assemble-e-alpha must be blocked: {tasks_ff}')
+        require((inv_ff / 'jobs/library-prelude-lib-b/worker.stderr').read_text().strip() != '',
+                'failed concurrent job must preserve worker.stderr')
+        require((b_ff / f'bin/alpha{exe}').read_bytes() == prior_alpha,
+                'failed concurrent build modified previously published binary')
+        leaked_work = [p for p in ff_cache.iterdir() if '.work-' in p.name]
+        require(not leaked_work, f'failed concurrent build leaked work dirs: {leaked_work}')
+    finally:
+        (case / 'lib_b' / 'LibB.emlf').write_text(orig_lib_b)
+
+    if os.name != 'nt':
+        # 7a. SIGKILL exit code 137 preservation on in-process concurrent route
+        kill_wrapper = case / 'kill-compiler.sh'
+        kill_wrapper.write_text(
+            '#!/bin/sh\n'
+            'if [ "${1:-}" = "build" ]; then\n'
+            '  kill -9 $$\n'
+            'fi\n'
+            f'exec {shlex.quote(str(compiler))} "$@"\n'
+        )
+        kill_wrapper.chmod(kill_wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        b_kill = case / 'sigkill-build'
+        run([manager, '--manifest', root, '--compiler', kill_wrapper, '--offline', '--locked',
+             *backend_args, '--jobs', '2', '--cache-dir', case / 'sigkill-cache',
+             '--build-dir', b_kill, 'build', '--target', 'alpha'], case, success=False, env=clean_env)
+        rep_kill = json.loads((b_kill / 'build-report.json').read_bytes())
+        sched_kill = rep_kill['scheduler_results'][-1]
+        inv_kill = Path(rep_kill['scheduler'][-1]['plan']).parent
+        require(not (inv_kill / 'runner.stdout').exists(), 'SIGKILL test must hit in-process concurrent route')
+        require(sched_kill['exit_code'] == 137 and any(
+            t['state'] == 'failed' and t['exit_code'] == 137 for t in sched_kill['tasks']
+        ), f'SIGKILL child must preserve exit_code 137: {sched_kill}')
+
+        # 7b. Abrupt coordinator SIGKILL terminates active child AND grandchild via guardian
+        gc_marker = case / 'grandchild.pid'
+        owner_wrapper = case / 'owner-kill-compiler.sh'
+        owner_wrapper.write_text(
+            '#!/bin/sh\n'
+            'if [ "${1:-}" = "build" ]; then\n'
+            '  /bin/sleep 60 &\n'
+            f'  printf "%s\\n" "$!" > {shlex.quote(str(gc_marker))}.tmp\n'
+            f'  mv {shlex.quote(str(gc_marker))}.tmp {shlex.quote(str(gc_marker))}\n'
+            '  exec /bin/sleep 60\n'
+            'fi\n'
+            f'exec {shlex.quote(str(compiler))} "$@"\n'
+        )
+        owner_wrapper.chmod(owner_wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        owner_proc = subprocess.Popen(
+            [str(manager), '--manifest', str(root), '--compiler', str(owner_wrapper), '--offline', '--locked',
+             *backend_args, '--jobs', '2', '--cache-dir', str(case / 'owner-kill-cache'),
+             '--build-dir', str(case / 'owner-kill-build'), 'build', '--target', 'alpha'],
+            cwd=case, env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        deadline = time.monotonic() + 20.0
+        while not gc_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        require(gc_marker.exists(), 'slow child did not publish grandchild PID marker')
+        gc_pid = int(gc_marker.read_text().strip())
+        owner_proc.send_signal(signal.SIGKILL)
+        owner_proc.wait(timeout=15)
+        stop_deadline = time.monotonic() + 10.0
+        alive = True
+        while time.monotonic() < stop_deadline:
+            try:
+                os.kill(gc_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        require(not alive, f'grandchild PID {gc_pid} survived coordinator SIGKILL')
+
+        # 7c. P1-3: True same-key local lock contention where holder fails while
+        #     waiter is queued on the same lock key K. Waiter must retain real
+        #     timestamps/cleanup and waiter's downstream dependents MUST be
+        #     classified 'blocked' (never misclassified 'cancelled').
+        sk_fail_cache = case / 'same-key-fail-cache'
+        # Pre-warm lib-a, lib-b, runtime, and emit for alpha/beta in sk_fail_cache,
+        # then remove ONLY the LLVM object cache entry so object-e-alpha and
+        # object-e-beta race immediately on the identical LLVM object lock key.
+        b_sk_warm = case / 'same-key-fail-warm'
+        run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+             '--jobs', '4', '--cache-dir', sk_fail_cache, '--build-dir', b_sk_warm,
+             'build', '--link-mode', 'ir', '--target', 'alpha', '--target', 'beta'], case, env=clean_env)
+        warm_rep = json.loads((b_sk_warm / 'build-report.json').read_bytes())
+        obj_keys = {r['key'] for r in warm_rep['builds'] if r['kind'] == 'LLVM object'}
+        require(len(obj_keys) == 1, f'expected single shared LLVM object key: {obj_keys}')
+        shared_obj_key = next(iter(obj_keys))
+        shutil.rmtree(sk_fail_cache / shared_obj_key)
+        clang_real = shutil.which('clang')
+        require(clang_real is not None, 'clang not found for same-key-fail test')
+        clang_fail_wrapper = case / 'clang-same-key-fail.sh'
+        clang_fail_wrapper.write_text(
+            '#!/bin/sh\n'
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            '    */program.o)\n'
+            '      /bin/sleep 0.2\n'
+            '      echo "simulated holder failure" >&2\n'
+            '      exit 1\n'
+            '      ;;\n'
+            '  esac\n'
+            'done\n'
+            f'exec {shlex.quote(clang_real)} "$@"\n'
+        )
+        clang_fail_wrapper.chmod(clang_fail_wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        b_sk_fail = case / 'same-key-fail-build'
+        run([manager, '--manifest', root, '--compiler', compiler, '--clang', clang_fail_wrapper,
+             '--offline', '--locked', '--jobs', '4', '--cache-dir', sk_fail_cache,
+             '--build-dir', b_sk_fail, 'build', '--link-mode', 'ir',
+             '--target', 'alpha', '--target', 'beta'], case, success=False, env=clean_env)
+        rep_skf = json.loads((b_sk_fail / 'build-report.json').read_bytes())
+        inv_skf = Path(rep_skf['scheduler'][-1]['plan']).parent
+        require(not (inv_skf / 'runner.stdout').exists(), 'same-key-fail must hit in-process concurrent route')
+        tasks_skf = {t['id']: t for t in rep_skf['scheduler_results'][-1]['tasks']}
+        obj_a = tasks_skf['object-e-alpha']
+        obj_b = tasks_skf['object-e-beta']
+        states_pair = {obj_a['state'], obj_b['state']}
+        require(states_pair == {'failed', 'cancelled'},
+                f'expected one failed holder and one cancelled local-lock waiter: alpha={obj_a}, beta={obj_b}')
+        waiter_task = obj_b if obj_a['state'] == 'failed' else obj_a
+        waiter_name = 'beta' if obj_a['state'] == 'failed' else 'alpha'
+        require(waiter_task['finished_seconds'] >= waiter_task['started_seconds'] and waiter_task['finished_seconds'] > 0,
+                f'local-lock waiter must retain real timestamps when holder fails: {waiter_task}')
+        require(tasks_skf[f'link-e-{waiter_name}']['state'] == 'blocked',
+                f'downstream link of local-lock waiter must be blocked (not cancelled): {tasks_skf}')
+        require(tasks_skf[f'assemble-e-{waiter_name}']['state'] == 'blocked',
+                f'downstream assemble of local-lock waiter must be blocked (not cancelled): {tasks_skf}')
+        leaked_skf = [p for p in sk_fail_cache.iterdir() if '.work-' in p.name]
+        require(not leaked_skf, f'same-key local-lock failure leaked work dirs: {leaked_skf}')
+
+        # 7d. P1-1: Deterministic A fails non-zero while B is actively running in-flight
+        #     and C depends on B -> exact failed / cancelled (125) / blocked (125, pid=0).
+        root_p11 = manifest(
+            case / 'app_p11', 'p11-cancel-app',
+            executables={
+                'failapp': {'main': 'MainFail.emlf'},
+                'slowapp': {'main': 'MainSlow.emlf'},
+            },
+        )
+        (case / 'app_p11' / 'MainFail.emlf').write_text('module Main where\nmain = printInt 1\n')
+        (case / 'app_p11' / 'MainSlow.emlf').write_text('module Main where\nmain = printInt 2\n')
+        slow_ready = case / 'p11-slow.ready'
+        p11_wrapper = case / 'p11-compiler.sh'
+        p11_wrapper.write_text(
+            '#!/bin/sh\n'
+            'if [ "${P11_WARM:-0}" != "1" ]; then\n'
+            '  is_fail=0\n'
+            '  is_slow=0\n'
+            '  for arg in "$@"; do\n'
+            '    case "$arg" in\n'
+            '      *MainFail.emlf) is_fail=1 ;;\n'
+            '      *MainSlow.emlf) is_slow=1 ;;\n'
+            '      *.spec)\n'
+            '        if grep -q MainFail.emlf "$arg" 2>/dev/null; then is_fail=1; fi\n'
+            '        if grep -q MainSlow.emlf "$arg" 2>/dev/null; then is_slow=1; fi\n'
+            '        ;;\n'
+            '    esac\n'
+            '  done\n'
+            '  if [ "$is_slow" = "1" ]; then\n'
+            f'    printf "ready\\n" > {shlex.quote(str(slow_ready))}.tmp\n'
+            f'    mv {shlex.quote(str(slow_ready))}.tmp {shlex.quote(str(slow_ready))}\n'
+            '    exec /bin/sleep 60\n'
+            '  fi\n'
+            '  if [ "$is_fail" = "1" ]; then\n'
+            '    i=0\n'
+            f'    while [ ! -f {shlex.quote(str(slow_ready))} ] && [ "$i" -lt 300 ]; do\n'
+            '      /bin/sleep 0.05\n'
+            '      i=$((i + 1))\n'
+            '    done\n'
+            '    echo "deterministic P1-1 failure" >&2\n'
+            '    exit 17\n'
+            '  fi\n'
+            'fi\n'
+            f'exec {shlex.quote(str(compiler))} "$@"\n'
+        )
+        p11_wrapper.chmod(p11_wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        warm_env = dict(clean_env)
+        warm_env['P11_WARM'] = '1'
+        run([manager, '--manifest', root_p11, '--compiler', p11_wrapper, '--offline', *backend_args, 'lock'], case, env=warm_env)
+        p11_cache = case / 'p11-cache'
+        # Pre-warm only the runtime object with p11_wrapper so target-e-failapp and
+        # target-e-slowapp launch simultaneously under --jobs 2 without competing for runtime.
+        b_p11_warm = case / 'p11-warm'
+        run([manager, '--manifest', root_p11, '--compiler', p11_wrapper, '--offline', '--locked',
+             *backend_args, '--jobs', '2', '--cache-dir', p11_cache, '--build-dir', b_p11_warm,
+             'build', '--target', 'failapp'], case, env=warm_env)
+        warm_p11_rep = json.loads((b_p11_warm / 'build-report.json').read_bytes())
+        for row in warm_p11_rep['builds']:
+            if row['kind'] != 'runtime':
+                target_dir = p11_cache / row['key']
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
+        b_p11 = case / 'p11-run'
+        run([manager, '--manifest', root_p11, '--compiler', p11_wrapper, '--offline', '--locked',
+             *backend_args, '--jobs', '2', '--cache-dir', p11_cache, '--build-dir', b_p11,
+             'build', '--target', 'failapp', '--target', 'slowapp'], case, success=False, env=clean_env)
+        rep_p11 = json.loads((b_p11 / 'build-report.json').read_bytes())
+        inv_p11 = Path(rep_p11['scheduler'][-1]['plan']).parent
+        require(not (inv_p11 / 'runner.stdout').exists(), 'P1-1 cancel test must hit in-process concurrent route')
+        sched_p11 = rep_p11['scheduler_results'][-1]
+        tasks_p11 = {t['id']: t for t in sched_p11['tasks']}
+        require(sched_p11['exit_code'] == 17, f'expected P1-1 exit_code 17: {sched_p11}')
+        require(tasks_p11['target-e-failapp']['state'] == 'failed' and tasks_p11['target-e-failapp']['exit_code'] == 17,
+                f'A (target-e-failapp) must be failed/17: {tasks_p11}')
+        slow_t = tasks_p11['target-e-slowapp']
+        require(slow_t['state'] == 'cancelled' and slow_t['exit_code'] == 125 and slow_t['pid'] > 0,
+                f'in-flight sibling B (target-e-slowapp) must be cancelled/125 (not failed): {slow_t}')
+        for dep_id in ('emit-e-slowapp', 'object-e-slowapp', 'link-e-slowapp', 'assemble-e-slowapp'):
+            dep_t = tasks_p11[dep_id]
+            require(dep_t['state'] == 'blocked' and dep_t['exit_code'] == 125
+                    and dep_t['pid'] == 0 and dep_t['started_seconds'] == 0 and dep_t['finished_seconds'] == 0,
+                    f'dependent C ({dep_id}) of cancelled B must be blocked/125/unstarted: {dep_t}')
+
+        # 7e. P1-2: Retained library scratch lives on the cache volume (explicit
+        #     cross-mount st_dev inequality on Linux /dev/shm, direct proof from
+        #     recorded compiler invocations that retained-library-* ran under
+        #     cache/.scratch on cache_dev with zero fallback re-emissions, and
+        #     zero leaked build/cache scratch directories).
+        p12_build = case / 'p12-build'
+        p12_cache = case / 'p12-cache'
+        p12_cross_mount = False
+        if os.name == 'posix' and Path('/dev/shm').is_dir() and os.access('/dev/shm', os.W_OK):
+            cand = Path(tempfile.mkdtemp(prefix='mlf-p12-cache-', dir='/dev/shm'))
+            if os.stat(cand).st_dev != os.stat(case).st_dev:
+                p12_cache = cand
+                p12_cross_mount = True
+            else:
+                shutil.rmtree(cand, ignore_errors=True)
+        if sys.platform.startswith('linux'):
+            require(p12_cross_mount, 'Linux 7e requires distinct st_dev mount (/dev/shm vs build dir)')
+        try:
+            run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--locked',
+                 *backend_args, '--jobs', '2', '--cache-dir', p12_cache, '--build-dir', p12_build,
+                 'build', '--target', 'alpha'], case, env=clean_env)
+            rep_p12 = json.loads((p12_build / 'build-report.json').read_bytes())
+            check_evidence_common(rep_p12, 2, expect_external_runner=False)
+            build_dev = os.stat(p12_build).st_dev
+            cache_dev = os.stat(p12_cache).st_dev
+            if p12_cross_mount:
+                require(build_dev != cache_dev, f'expected distinct mounts: build_dev={build_dev}, cache_dev={cache_dev}')
+            scratch_dir = p12_cache / '.scratch'
+            require(scratch_dir.is_dir(), 'retained library build must create cache/.scratch')
+            require(os.stat(scratch_dir).st_dev == cache_dev, 'cache/.scratch must live on cache mount')
+            if p12_cross_mount:
+                require(os.stat(scratch_dir).st_dev != build_dev, 'cache/.scratch must not share build mount')
+            scratch_resolved = scratch_dir.resolve()
+            retained_closure_dirs = []
+            fallback_lib_emits = []
+            for cmd in rep_p12.get('commands', []):
+                argv = cmd.get('argv') or []
+                closure_path = None
+                for idx, arg in enumerate(argv):
+                    if arg == '--closure-report' and idx + 1 < len(argv):
+                        closure_path = Path(argv[idx + 1])
+                        break
+                if closure_path is not None:
+                    sdir = closure_path.parent
+                    require(sdir.parent.resolve() == scratch_resolved and sdir.name.startswith('retained-library-'),
+                            f'retained scratch not under cache/.scratch/retained-library-*: {closure_path}')
+                    retained_closure_dirs.append(sdir)
+                elif '--library-symbol' in argv:
+                    fallback_lib_emits.append(argv)
+            require(len(retained_closure_dirs) >= 3,
+                    f'expected >=3 retained library hits (lib-a, lib-b, lib-c): {retained_closure_dirs}')
+            require(not fallback_lib_emits,
+                    f'retained library build unexpectedly fell back to re-emission: {fallback_lib_emits}')
+            native_lib_builds = [
+                b for b in rep_p12.get('builds', [])
+                if b.get('kind') == 'native crate library' and not b.get('cached', False)
+            ]
+            require(len(native_lib_builds) >= 3,
+                    f'expected >=3 fresh native crate library builds via retained path: {native_lib_builds}')
+            leaked_build_scratch = [p for p in p12_build.iterdir() if p.name.startswith('retained-library-')]
+            require(not leaked_build_scratch, f'retained scratch leaked into build dir: {leaked_build_scratch}')
+            leaked_cache_scratch = list(scratch_dir.iterdir())
+            require(not leaked_cache_scratch, f'retained scratch leaked in cache/.scratch: {leaked_cache_scratch}')
+        finally:
+            if p12_cache != case / 'p12-cache' and p12_cache.exists():
+                shutil.rmtree(p12_cache, ignore_errors=True)
+
+
 def exercise(manager, compiler, output, backend='llvm'):
     combinations = list(itertools.product(('single', 'multi'), ('split', 'fused'), ('ir', 'native')))
     ids = ['build-strategies/' + '-'.join(parts) for parts in combinations]
@@ -706,6 +1415,7 @@ def exercise(manager, compiler, output, backend='llvm'):
     for identity, (layout, schedule, link) in zip(ids, combinations):
         check_case(identity, compile_case, compiler, plans[layout], layout, schedule, link, backend)
     check_case('build-strategies/unified-dag-fused', check_unified_dag_fused, compiler, manager, output, backend)
+    check_case('build-strategies/in-process-concurrent', check_inproc_concurrent, compiler, manager, output, backend)
     check_case('build-strategies/offline-release-cache', check_offline_release, compiler, manager, plans, output, backend)
     check_case('build-strategies/rejected-inputs', check_rejections, compiler, manager, plans, output)
 

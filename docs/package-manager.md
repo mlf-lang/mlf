@@ -198,13 +198,22 @@ For multi-crate builds with `--jobs 1`:
 The serial manager starts separate compiler processes. A fused session requires
 a compatible compiler whose executable matches the selected image. Otherwise
 the manager uses separate commands. The session has a whole-graph limit of
-`1800 * actions + 60` seconds, capped at 2147483647. Parallel builds use
-`mlf-build-runner` with per-action limits. Single-crate builds delegate each
-target to `emlf build --plan` through the runner.
+`1800 * actions + 60` seconds, capped at 2147483647. Ordinary multi-crate
+parallel builds (`--jobs N` with `N >= 2`, without `--timeout`, explicit
+`MLF_BUILD_RUNNER`, `--runtime-libs` probes, or checked release imports) run
+through the manager's in-process concurrent scheduler over `MLF-PROCESS-1`,
+sharing the invocation's verification cache while preserving v1 plan/context,
+per-job `result.json` + `build-report.json`, and `runner-result.json` evidence.
+Single-crate builds, `--jobs >= 2` with explicit `--timeout`, and explicit
+`MLF_BUILD_RUNNER` invocations continue to execute through `mlf-build-runner`.
 
-`build_strategies` records the selected schedule. Check `in_session` on compiler
-commands and worker PIDs in `scheduler_results` for actual execution. Both
-serial manager execution and a retained session report task PID zero.
+`build_strategies` records the selected strategy, and each `scheduler` entry
+records both `requested_schedule` and actual `execution` (`in-process-serial`,
+`fused-in-compiler`, `in-process-concurrent`, or `external-runner`). Check
+`in_session` on compiler commands and worker PIDs in `scheduler_results` for
+actual execution. Serial manager execution, a retained session, and pure
+cache-hit actions in the in-process concurrent scheduler report task PID zero;
+compiled concurrent actions report their supervised child command PID.
 
 To reuse the same inputs in comparisons, save the output of
 `mlfpkg plan` once and execute it directly with the compiler.
