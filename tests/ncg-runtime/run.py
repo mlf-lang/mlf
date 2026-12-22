@@ -62,7 +62,12 @@ def exercise(directory, obj):
                  "inline-thunk-null", "inline-closure-null",
                  "multi-null-code", "multi-null-desc",
                  "multi-bad-arity0", "multi-bad-arity1", "multi-bad-arity5", "multi-null-enter",
-                 "spec-multi-bad-arity1", "spec-multi-null-enter"):
+                 "spec-multi-bad-arity1", "spec-multi-null-enter",
+                 "unary-char-neg", "unary-char-high", "unary-char-type", "unary-clz-type",
+                 "shared-unary-char-neg", "shared-unary-char-high", "shared-unary-clz-type",
+                 "shift-false-rhs", "shared-shift-false-rhs",
+                 "spec-str-neg", "spec-str-oob", "spec-str-utf8-oob",
+                 "spec-str-imm-oob", "spec-str-bad-ix", "spec-str-bad-str"):
         case_env = (
             dict(os.environ, MLF_NURSERY="1", MLF_NURSERY_DISABLE="0", MLF_NURSERY_MB="1", MLF_NURSERY_BLOCK_KB="4")
             if case in ("spec-multi-bad-arity1", "spec-multi-null-enter")

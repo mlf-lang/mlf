@@ -49,9 +49,18 @@ extern V *apply2(V *, V *, V *) MLF_ASM("mlf.apply.2");
 extern V *chain(MlfEnv *, V *, int64_t, const void *) MLF_ASM("mlf.closure.chain");
 
 extern V *fixture_text(void), *fixture_pair(void), *fixture_add(void), *fixture_wide(void);
-extern V *fixture_zero(void), *fixture_large(void), *fixture_multi(void);
+extern V *fixture_zero(void), *fixture_large(void), *fixture_one(void), *fixture_multi(void);
 extern V *fixture_binary(void), *fixture_compact(void), *fixture_env(void);
 extern V *fixture_env62(void), *fixture_env63(void);
+extern V *fixture_unary_97(V *), *fixture_unary_shared_97(V *);
+extern V *fixture_unary_98(V *), *fixture_unary_shared_98(V *);
+extern V *fixture_unary_113(V *), *fixture_unary_shared_113(V *);
+extern V *fixture_unary_114(V *), *fixture_unary_shared_114(V *);
+extern V *fixture_unary_115(V *), *fixture_unary_shared_115(V *);
+extern V *fixture_unary_fold_113_0(void), *fixture_unary_fold_114_0(void), *fixture_unary_fold_115_0(void);
+extern V *fixture_unary_fold_113_neg1(void), *fixture_unary_fold_115_neg1(void), *fixture_unary_fold_98_surr(void);
+extern V *fixture_lsr_imm1(V *), *fixture_lsr_imm2(V *);
+extern V *fixture_str_code_reg(V *, V *), *fixture_str_code_imm0(V *), *fixture_str_code_imm2(V *);
 
 static V *small(int64_t x) {
     return (V *)(uintptr_t)(2 * x + 1);
@@ -949,6 +958,45 @@ static void invalid(const char *name, int direct) {
     } else if (!strcmp(name, "cmpstr-left-err")) {
         V *r = thunk(busy_again, NULL);
         if (direct) cmp_string(small(7), r); else mlf_prim2(50, small(7), r);
+    } else if (!strcmp(name, "unary-char-neg")) {
+        if (direct) fixture_unary_98(small(-1)); else mlf_prim1(98, small(-1));
+    } else if (!strcmp(name, "unary-char-high")) {
+        if (direct) fixture_unary_98(small(0x110000)); else mlf_prim1(98, small(0x110000));
+    } else if (!strcmp(name, "unary-char-type")) {
+        if (direct) fixture_unary_97(mlf_boolean(0)); else mlf_prim1(97, mlf_boolean(0));
+    } else if (!strcmp(name, "unary-clz-type")) {
+        V *s = mlf_string("bad", 3);
+        if (direct) fixture_unary_113(s); else mlf_prim1(113, s);
+    } else if (!strcmp(name, "shared-unary-char-neg")) {
+        if (direct) fixture_unary_shared_98(small(-1)); else mlf_prim1(98, small(-1));
+    } else if (!strcmp(name, "shared-unary-char-high")) {
+        if (direct) fixture_unary_shared_98(small(0x110000)); else mlf_prim1(98, small(0x110000));
+    } else if (!strcmp(name, "shared-unary-clz-type")) {
+        V *s = mlf_string("bad", 3);
+        if (direct) fixture_unary_shared_113(s); else mlf_prim1(113, s);
+    } else if (!strcmp(name, "shift-false-rhs")) {
+        V *sb = mlf_box_int64(INT64_MIN);
+        if (direct) fixture_int_112(sb, mlf_boolean(0)); else mlf_prim2(112, sb, mlf_boolean(0));
+    } else if (!strcmp(name, "shared-shift-false-rhs")) {
+        V *sb = mlf_box_int64(INT64_MIN);
+        if (direct) fixture_shared_112(sb, mlf_boolean(0)); else mlf_prim2(112, sb, mlf_boolean(0));
+    } else if (!strcmp(name, "spec-str-neg")) {
+        V *s = mlf_string("abc", 3);
+        if (direct) fixture_str_code_reg(s, small(-1)); else mlf_string_code_at(s, small(-1));
+    } else if (!strcmp(name, "spec-str-oob")) {
+        V *s = mlf_string("abc", 3);
+        if (direct) fixture_str_code_reg(s, small(3)); else mlf_string_code_at(s, small(3));
+    } else if (!strcmp(name, "spec-str-utf8-oob")) {
+        V *s = mlf_string("a\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80", 10);
+        if (direct) fixture_str_code_reg(s, small(4)); else mlf_string_code_at(s, small(4));
+    } else if (!strcmp(name, "spec-str-imm-oob")) {
+        V *s = mlf_string("ab", 2);
+        if (direct) fixture_str_code_imm2(s); else mlf_string_code_at(s, small(2));
+    } else if (!strcmp(name, "spec-str-bad-ix")) {
+        V *s = mlf_string("abc", 3);
+        if (direct) fixture_str_code_reg(s, mlf_boolean(1)); else mlf_string_code_at(s, mlf_boolean(1));
+    } else if (!strcmp(name, "spec-str-bad-str")) {
+        if (direct) fixture_str_code_reg(small(7), small(0)); else mlf_string_code_at(small(7), small(0));
     } else {
         V *value = pair(91,small(1),small(2));
         if (direct) fixture_slot(value); else mlf_field(value,2);
@@ -1572,6 +1620,112 @@ static void rbp_gc_root_tests(void) {
     rbp_gc_oldgen_reclaim_control();
 }
 
+static V *deferred_ascii_str(MlfEnv *env, V *arg) {
+    assert(!env && !arg);
+    return mlf_string("xyz", 3);
+}
+
+static void pr3c1_fastpath_tests(void) {
+    /* 1. Static boxed INTEGER 1 vs immediate small 1: must compare equal and
+     * decode both operands across inline, shared, and comparisonBranch paths. */
+    V *one = fixture_one();
+    assert(((uintptr_t)one & 15) == 8 && word(one, 0) == 1);
+    assert(mlf_truth(fixture_int_10(one, small(1))) == 1);
+    assert(mlf_truth(fixture_int_10(small(1), one)) == 1);
+    assert(mlf_truth(fixture_int_10(one, one)) == 1);
+    assert(mlf_truth(fixture_int_10(one, small(2))) == 0);
+    assert(mlf_truth(fixture_shared_10(one, small(1))) == 1);
+    assert(mlf_truth(fixture_shared_10(small(1), one)) == 1);
+    assert(fixture_branch_10(one, small(1)) == small(11));
+    assert(fixture_branch_10(small(1), one) == small(11));
+    assert(fixture_branch_10(one, small(2)) == small(9));
+    assert(mlf_truth(fixture_int_11(one, small(1))) == 0);
+    assert(mlf_truth(fixture_int_11(one, small(2))) == 1);
+    assert(mlf_truth(fixture_int_11(small(0), one)) == 1);
+    assert(mlf_truth(fixture_shared_11(one, small(1))) == 0);
+    assert(mlf_truth(fixture_shared_11(small(0), one)) == 1);
+    assert(fixture_branch_11(one, small(1)) == small(9));
+    assert(fixture_branch_11(small(0), one) == small(11));
+    assert(mlf_truth(fixture_int_128(one, small(1))) == 0);
+    assert(mlf_truth(fixture_int_128(one, small(-1))) == 1);
+    assert(mlf_truth(fixture_int_128(small(-1), one)) == 0);
+    assert(mlf_truth(fixture_shared_128(one, small(-1))) == 1);
+    assert(fixture_branch_128(one, small(-1)) == small(11));
+    assert(fixture_branch_128(small(-1), one) == small(9));
+    assert(fixture_int_45(one, small(3)) == small(1));
+    assert(fixture_int_108(one, small(2)) == small(3));
+    assert(fixture_int_109(one, small(3)) == small(2));
+    assert(fixture_shared_110(one, small(3)) == small(8));
+    assert(fixture_shared_111(one, small(0)) == small(1));
+    assert(fixture_shared_112(one, small(0)) == small(1));
+
+    /* 2. signBit lsr 1 overflows small Int and must fall back to C boxed 2^62;
+     * signBit lsr 2 fits immediate small 2^61 directly. */
+    V *sb = mlf_box_int64(INT64_MIN);
+    V *lsr1_in = fixture_int_112(sb, small(1));
+    V *lsr1_sh = fixture_shared_112(sb, small(1));
+    V *lsr1_im = fixture_lsr_imm1(sb);
+    assert(((uintptr_t)lsr1_in & 15) == 8 && word(lsr1_in, 0) == (UINT64_C(1) << 62));
+    assert(((uintptr_t)lsr1_sh & 15) == 8 && word(lsr1_sh, 0) == (UINT64_C(1) << 62));
+    assert(((uintptr_t)lsr1_im & 15) == 8 && word(lsr1_im, 0) == (UINT64_C(1) << 62));
+    assert(fixture_int_112(sb, small(2)) == small(INT64_C(1) << 61));
+    assert(fixture_shared_112(sb, small(2)) == small(INT64_C(1) << 61));
+    assert(fixture_lsr_imm2(sb) == small(INT64_C(1) << 61));
+
+    /* 3. Unary bit counts (clz/ctz/popcount) and CharCode/CharFromCode (incl. surrogates). */
+    assert(fixture_unary_fold_113_0() == small(64));
+    assert(fixture_unary_fold_114_0() == small(64));
+    assert(fixture_unary_fold_115_0() == small(0));
+    assert(fixture_unary_fold_113_neg1() == small(0));
+    assert(fixture_unary_fold_115_neg1() == small(64));
+    assert(fixture_unary_fold_98_surr() == small(0xD800));
+    V *bit_inputs[] = {
+        small(0), small(-1), small(1), one, sb, mlf_box_int64(INT64_MAX),
+        thunk(left_int, NULL)
+    };
+    for (size_t i = 0; i < sizeof bit_inputs / sizeof bit_inputs[0]; ++i) {
+        V *v = bit_inputs[i];
+        V *e113 = mlf_prim1(113, v), *e114 = mlf_prim1(114, v), *e115 = mlf_prim1(115, v);
+        assert(fixture_unary_113(v) == e113 && fixture_unary_shared_113(v) == e113);
+        assert(fixture_unary_114(v) == e114 && fixture_unary_shared_114(v) == e114);
+        assert(fixture_unary_115(v) == e115 && fixture_unary_shared_115(v) == e115);
+    }
+    V *char_inputs[] = {
+        small(0), small('A'), small(0xD800), small(0xDFFF), small(0x10FFFF),
+        one, thunk(left_int, NULL)
+    };
+    for (size_t i = 0; i < sizeof char_inputs / sizeof char_inputs[0]; ++i) {
+        V *v = char_inputs[i];
+        V *e97 = mlf_prim1(97, v), *e98 = mlf_prim1(98, v);
+        assert(fixture_unary_97(v) == e97 && fixture_unary_shared_97(v) == e97);
+        assert(fixture_unary_98(v) == e98 && fixture_unary_shared_98(v) == e98);
+    }
+
+    /* 4. Inline mlf.code.string: ASCII fast path, static singleton, multi-byte UTF-8,
+     * static non-ASCII fixture_text(), and deferred thunk fallback. */
+    V *ascii = mlf_string("Hello, MLF!", 11);
+    for (int64_t i = 0; i < 11; ++i) {
+        assert(fixture_str_code_reg(ascii, small(i)) == small((unsigned char)"Hello, MLF!"[i]));
+    }
+    assert(fixture_str_code_imm0(ascii) == small('H'));
+    assert(fixture_str_code_imm2(ascii) == small('l'));
+    V *one_byte = mlf_string("A", 1);
+    assert(fixture_str_code_reg(one_byte, small(0)) == small('A'));
+    assert(fixture_str_code_imm0(one_byte) == small('A'));
+    V *utf8 = mlf_string("a\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80", 10);
+    const int64_t utf8_cps[4] = {0x61, 0xE9, 0x4E2D, 0x1F600};
+    for (int64_t i = 0; i < 4; ++i) {
+        assert(fixture_str_code_reg(utf8, small(i)) == small(utf8_cps[i]));
+    }
+    assert(fixture_str_code_imm0(utf8) == small(0x61));
+    assert(fixture_str_code_imm2(utf8) == small(0x4E2D));
+    assert(fixture_str_code_reg(fixture_text(), small(0)) == small(0x03BB));
+    assert(fixture_str_code_reg(fixture_text(), small(1)) == small(0x96EA));
+    assert(fixture_str_code_imm0(fixture_text()) == small(0x03BB));
+    assert(fixture_str_code_reg(thunk(deferred_ascii_str, NULL), small(1)) == small('y'));
+    assert(fixture_str_code_imm2(thunk(deferred_ascii_str, NULL)) == small('z'));
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
     mlf_set_args(argc, argv);
@@ -1608,6 +1762,7 @@ int main(int argc, char **argv) {
     construct_fixed_tests();
     construct_wide_and_standard_tests();
     apply_fast_tests();
+    pr3c1_fastpath_tests();
     rbp_gc_root_tests();
     puts("native runtime helpers passed");
     return 0;

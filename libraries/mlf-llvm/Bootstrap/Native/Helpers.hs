@@ -66,6 +66,7 @@ helperDefinitions =
         compareText "mlf.compare.string" False
       ],
       L.map sharedInteger integerOperations,
+      L.map sharedUnary unaryOperations,
       L.concatMap stateAction P.allPrimitives,
       L.map (capture True) (L.range 1 7),
       L.map (capture False) (L.range 1 7),
@@ -1022,6 +1023,290 @@ integerOperations =
         Just op -> (p, op) : ops
    in L.foldr add [] P.allPrimitives
 
+data UnaryOp = UnaryBitCount LowUnary | UnaryCharCode
+
+unaryName :: Primitive -> String
+unaryName p = "mlf.unary." ++ showInt (P.primitiveCode p)
+
+unaryOperations :: [(Primitive, UnaryOp)]
+unaryOperations =
+  [ (PCharCode, UnaryCharCode),
+    (PCharFromCode, UnaryCharCode),
+    (PCountLeadingZerosInt, UnaryBitCount LClz),
+    (PCountTrailingZerosInt, UnaryBitCount LCtz),
+    (PPopCountInt, UnaryBitCount LPopCount)
+  ]
+
+-- Valid Char codepoints are odd tagged small integers with unsigned encoding
+-- strictly below 0x220000 (= 2 * 0x10ffff + 2), matching mlf_runtime_core.c
+-- bounded_integer(..., 0x10ffff) including surrogates.
+charCodeLimit :: Int
+charCodeLimit = 2228224
+
+-- Shared unary helpers have independent [LGc] -> [LGc] signatures.
+sharedUnary :: (Primitive, UnaryOp) -> LowFunction
+sharedUnary (p, op) =
+  let fallback = case requireCall (NP.primitiveCall 12 p [LReg 0]) of
+        LCall _ target args -> LTail target args
+        _ -> panic "expected native unary entry"
+   in case op of
+        UnaryCharCode ->
+          function
+            (unaryName p)
+            [LGc]
+            [LGc]
+            [ block
+                0
+                [ LUnary 1 LI64 (LBitcast LGc) (LReg 0),
+                  LBin 2 LI64 LAnd (LReg 1) (LImm 1),
+                  LCmp 3 LI64 LNe (LReg 2) (LImm 0),
+                  LCmp 4 LI64 LULt (LReg 1) (LImm charCodeLimit),
+                  LBin 5 LI1 LAnd (LReg 3) (LReg 4)
+                ]
+                (branch 5 1 2),
+              block 1 [] (LRet [LReg 0]),
+              block 2 [] fallback
+            ]
+        UnaryBitCount un ->
+          function
+            (unaryName p)
+            [LGc]
+            [LGc]
+            [ block
+                0
+                [ LUnary 1 LI64 (LBitcast LGc) (LReg 0),
+                  LBin 2 LI64 LAnd (LReg 1) (LImm 1),
+                  LCmp 3 LI64 LNe (LReg 2) (LImm 0)
+                ]
+                (branch 3 1 2),
+              block 1 [LBin 4 LI64 LAShr (LReg 1) (LImm 1)] (LJump (LowEdge 5 [LReg 4])),
+              -- Check (bits & 15) == 8 before loading header tag == 6 (INTEGER),
+              -- then load fixed_integer at +0; never pre-read NULL/imm/deferred.
+              block
+                2
+                [ LBin 5 LI64 LAnd (LReg 1) (LImm 15),
+                  LCmp 6 LI64 LEq (LReg 5) (LImm 8)
+                ]
+                (branch 6 3 6),
+              block
+                3
+                [ LLoad 7 LI8 (LReg 0) (-8),
+                  LCmp 8 LI8 LEq (LReg 7) (LImm 6)
+                ]
+                (branch 8 4 6),
+              block 4 [LLoad 9 LI64 (LReg 0) 0] (LJump (LowEdge 5 [LReg 9])),
+              LowBlock 5 [(10, LI64)] (LUnary 11 LI64 un (LReg 10) : tagInt 12 (LReg 11)) (ret 14),
+              block 6 [] fallback
+            ]
+
+-- Exactly nine binary primitives support raw 64-bit boxed-INTEGER decoding.
+-- Division, remainder, and add/sub/mul stay on their existing paths.
+supportsBoxedBinary :: Primitive -> Bool
+supportsBoxedBinary p = case p of
+  PEqInt -> True
+  PLtInt -> True
+  PUnsignedLtInt -> True
+  PAndInt -> True
+  POrInt -> True
+  PXorInt -> True
+  PShiftLInt -> True
+  PShiftRInt -> True
+  PUnsignedShiftRInt -> True
+  _ -> False
+
+data BoxedEmit = BoxedEmit !Int !Int ![LowBlock]
+
+-- Emit raw 64-bit computation on decoded (xRaw, yRaw) for any of the nine
+-- boxed-supported operations. Bitwise and shift results always test signed
+-- 63-bit representability via LOverflow LAdd raw raw (never tagged-op reuse).
+rawBoxedResult :: Int -> Scalar.ScalarOp -> LowValue -> LowValue -> Either Int (LowEdge, LowEdge) -> Int -> (Int, [LowInst], LowTerm)
+rawBoxedResult base op xRaw yRaw outcome failLbl =
+  let r i = LReg (base + i)
+   in case op of
+        Scalar.Relation cmp -> case outcome of
+          Left joinLbl ->
+            ( base + 2,
+              [ LCmp base LI64 cmp xRaw yRaw,
+                LSelect (base + 1) LGc (r 0) (LImm 6) (LImm 2)
+              ],
+              LJump (LowEdge joinLbl [r 1])
+            )
+          Right (yesEdge, noEdge) ->
+            ( base + 1,
+              [LCmp base LI64 cmp xRaw yRaw],
+              LBranch (r 0) yesEdge noEdge
+            )
+        Scalar.Arithmetic bin -> case outcome of
+          Left joinLbl ->
+            ( base + 5,
+              [ LBin base LI64 bin xRaw yRaw,
+                LOverflow (base + 1) (base + 2) LAdd (r 0) (r 0),
+                LBin (base + 3) LI64 LOr (r 1) (LImm 1),
+                LUnary (base + 4) LGc (LBitcast LI64) (r 3)
+              ],
+              LBranch (r 2) (LowEdge failLbl []) (LowEdge joinLbl [r 4])
+            )
+          Right _ -> panic "unexpected branch outcome for arithmetic op"
+
+-- Emit the cold boxed-INTEGER slow path for the nine supported binary integer
+-- primitives. Returns Nothing when the operands statically cannot be valid
+-- boxed integers (e.g., an even immediate). Never pre-reads NULL/imm/deferred,
+-- and always compares decoded 64-bit values for mixed small/boxed relations.
+emitBoxedBinary :: Int -> Int -> Primitive -> Scalar.ScalarOp -> LowValue -> LowValue -> LowValue -> LowValue -> Either Int (LowEdge, LowEdge) -> Int -> Maybe BoxedEmit
+emitBoxedBinary startReg startLbl p op x xBits y yBits outcome failLbl =
+  if L.not (supportsBoxedBinary p)
+    then Nothing
+    else case op of
+      Scalar.Arithmetic LShl -> emitBoxedShift LShl
+      Scalar.Arithmetic LAShr -> emitBoxedShift LAShr
+      Scalar.Arithmetic LLShr -> emitBoxedShift LLShr
+      _ -> emitBoxedGeneral
+  where
+    isSmallLit v = case v of
+      LImm n -> andInt n 1 == 1
+      _ -> False
+    emitBoxedShift shiftBin = case x of
+      LReg _ -> case y of
+        LImm vy ->
+          if andInt vy 1 == 1 && unsignedLtInt vy 129
+            then
+              let yRaw = LImm (shiftRInt vy 1)
+                  r i = LReg (startReg + i)
+                  chkWhnf =
+                    block
+                      startLbl
+                      [ LBin startReg LI64 LAnd xBits (LImm 15),
+                        LCmp (startReg + 1) LI64 LEq (r 0) (LImm 8)
+                      ]
+                      (branch (startReg + 1) (startLbl + 1) failLbl)
+                  chkTag =
+                    block
+                      (startLbl + 1)
+                      [ LLoad (startReg + 2) LI8 x (-8),
+                        LCmp (startReg + 3) LI8 LEq (r 2) (LImm 6)
+                      ]
+                      (branch (startReg + 3) (startLbl + 2) failLbl)
+                  (endReg, compOps, compTerm) = rawBoxedResult (startReg + 5) (Scalar.Arithmetic shiftBin) (r 4) yRaw outcome failLbl
+                  loadBlk = block (startLbl + 2) (LLoad (startReg + 4) LI64 x 0 : compOps) compTerm
+               in Just (BoxedEmit endReg (startLbl + 3) [chkWhnf, chkTag, loadBlk])
+            else Nothing
+        LReg _ ->
+          let r i = LReg (startReg + i)
+              -- Independently verify y is odd and unsigned < 129 (0..63), and
+              -- x has displaced WHNF low nibble == 8 before any load.
+              chkEntry =
+                block
+                  startLbl
+                  [ LBin startReg LI64 LAnd yBits (LImm 1),
+                    LCmp (startReg + 1) LI64 LNe (r 0) (LImm 0),
+                    LCmp (startReg + 2) LI64 LULt yBits (LImm 129),
+                    LBin (startReg + 3) LI1 LAnd (r 1) (r 2),
+                    LBin (startReg + 4) LI64 LAnd xBits (LImm 15),
+                    LCmp (startReg + 5) LI64 LEq (r 4) (LImm 8),
+                    LBin (startReg + 6) LI1 LAnd (r 3) (r 5)
+                  ]
+                  (branch (startReg + 6) (startLbl + 1) failLbl)
+              chkTag =
+                block
+                  (startLbl + 1)
+                  [ LLoad (startReg + 7) LI8 x (-8),
+                    LCmp (startReg + 8) LI8 LEq (r 7) (LImm 6)
+                  ]
+                  (branch (startReg + 8) (startLbl + 2) failLbl)
+              (endReg, compOps, compTerm) = rawBoxedResult (startReg + 11) (Scalar.Arithmetic shiftBin) (r 9) (r 10) outcome failLbl
+              loadBlk =
+                block
+                  (startLbl + 2)
+                  (LLoad (startReg + 9) LI64 x 0 : LBin (startReg + 10) LI64 LAShr yBits (LImm 1) : compOps)
+                  compTerm
+           in Just (BoxedEmit endReg (startLbl + 3) [chkEntry, chkTag, loadBlk])
+        _ -> Nothing
+      _ -> Nothing
+    emitSingleBoxed val bits isLeft smallImm =
+      let smallRaw = LImm (shiftRInt smallImm 1)
+          r i = LReg (startReg + i)
+          chkWhnf =
+            block
+              startLbl
+              [ LBin startReg LI64 LAnd bits (LImm 15),
+                LCmp (startReg + 1) LI64 LEq (r 0) (LImm 8)
+              ]
+              (branch (startReg + 1) (startLbl + 1) failLbl)
+          chkTag =
+            block
+              (startLbl + 1)
+              [ LLoad (startReg + 2) LI8 val (-8),
+                LCmp (startReg + 3) LI8 LEq (r 2) (LImm 6)
+              ]
+              (branch (startReg + 3) (startLbl + 2) failLbl)
+          (xRaw, yRaw) = if isLeft then (r 4, smallRaw) else (smallRaw, r 4)
+          (endReg, compOps, compTerm) = rawBoxedResult (startReg + 5) op xRaw yRaw outcome failLbl
+          loadBlk = block (startLbl + 2) (LLoad (startReg + 4) LI64 val 0 : compOps) compTerm
+       in Just (BoxedEmit endReg (startLbl + 3) [chkWhnf, chkTag, loadBlk])
+    emitBoxedGeneral = case (x, y) of
+      (LImm vx, LReg _) -> if isSmallLit x then emitSingleBoxed y yBits False vx else Nothing
+      (LReg _, LImm vy) -> if isSmallLit y then emitSingleBoxed x xBits True vy else Nothing
+      (LReg _, LReg _) ->
+        -- Both operands are registers: decode x (small or verified boxed INTEGER),
+        -- join at lbl+5 with xRaw = reg+8, decode y, join at lbl+10 with yRaw = reg+17,
+        -- then compute raw 64-bit op.
+        let r i = LReg (startReg + i)
+            xJoinLbl = startLbl + 5
+            yJoinLbl = startLbl + 10
+            xRawReg = startReg + 8
+            yRawReg = startReg + 17
+            xCheck =
+              block
+                startLbl
+                [ LBin startReg LI64 LAnd xBits (LImm 1),
+                  LCmp (startReg + 1) LI64 LNe (r 0) (LImm 0)
+                ]
+                (branch (startReg + 1) (startLbl + 1) (startLbl + 2))
+            xSmall = block (startLbl + 1) [LBin (startReg + 2) LI64 LAShr xBits (LImm 1)] (LJump (LowEdge xJoinLbl [r 2]))
+            xWhnf =
+              block
+                (startLbl + 2)
+                [ LBin (startReg + 3) LI64 LAnd xBits (LImm 15),
+                  LCmp (startReg + 4) LI64 LEq (r 3) (LImm 8)
+                ]
+                (branch (startReg + 4) (startLbl + 3) failLbl)
+            xTag =
+              block
+                (startLbl + 3)
+                [ LLoad (startReg + 5) LI8 x (-8),
+                  LCmp (startReg + 6) LI8 LEq (r 5) (LImm 6)
+                ]
+                (branch (startReg + 6) (startLbl + 4) failLbl)
+            xLoad = block (startLbl + 4) [LLoad (startReg + 7) LI64 x 0] (LJump (LowEdge xJoinLbl [r 7]))
+            yCheck =
+              LowBlock
+                xJoinLbl
+                [(xRawReg, LI64)]
+                [ LBin (startReg + 9) LI64 LAnd yBits (LImm 1),
+                  LCmp (startReg + 10) LI64 LNe (r 9) (LImm 0)
+                ]
+                (branch (startReg + 10) (startLbl + 6) (startLbl + 7))
+            ySmall = block (startLbl + 6) [LBin (startReg + 11) LI64 LAShr yBits (LImm 1)] (LJump (LowEdge yJoinLbl [r 11]))
+            yWhnf =
+              block
+                (startLbl + 7)
+                [ LBin (startReg + 12) LI64 LAnd yBits (LImm 15),
+                  LCmp (startReg + 13) LI64 LEq (r 12) (LImm 8)
+                ]
+                (branch (startReg + 13) (startLbl + 8) failLbl)
+            yTag =
+              block
+                (startLbl + 8)
+                [ LLoad (startReg + 14) LI8 y (-8),
+                  LCmp (startReg + 15) LI8 LEq (r 14) (LImm 6)
+                ]
+                (branch (startReg + 15) (startLbl + 9) failLbl)
+            yLoad = block (startLbl + 9) [LLoad (startReg + 16) LI64 y 0] (LJump (LowEdge yJoinLbl [r 16]))
+            (endReg, compOps, compTerm) = rawBoxedResult (startReg + 18) op (LReg xRawReg) (LReg yRawReg) outcome failLbl
+            compBlk = LowBlock yJoinLbl [(yRawReg, LI64)] compOps compTerm
+         in Just (BoxedEmit endReg (startLbl + 11) [xCheck, xSmall, xWhnf, xTag, xLoad, yCheck, ySmall, yWhnf, yTag, yLoad, compBlk])
+      _ -> Nothing
+
 sharedInteger :: (Primitive, Scalar.ScalarOp) -> LowFunction
 sharedInteger (p, op) =
   let fallback = case requireCall (NP.primitiveCall 12 p [LReg 0, LReg 1]) of
@@ -1030,6 +1315,10 @@ sharedInteger (p, op) =
       check = case integerGuard op of
         Nothing -> []
         Just (cmp, limit) -> [block 4 [LCmp 15 LI64 cmp (LReg 3) (LImm limit)] (branch 15 1 2)]
+      boxed = emitBoxedBinary 17 5 p op (LReg 0) (LReg 2) (LReg 1) (LReg 3) (Left 3) 2
+      (missTarget, boxedBlocks) = case boxed of
+        Nothing -> (2, [])
+        Just (BoxedEmit _ _ blks) -> (5, blks)
       entry =
         block
           0
@@ -1039,9 +1328,9 @@ sharedInteger (p, op) =
             LBin 5 LI64 LAnd (LReg 4) (LImm 1),
             LCmp 6 LI64 LNe (LReg 5) (LImm 0)
           ]
-          (branch 6 (if L.null check then 1 else 4) 2)
+          (branch 6 (if L.null check then 1 else 4) missTarget)
       fast = fastInteger 1 2 op (LReg 2) (LReg 3) (LowEdge 3 [LReg 11]) (LowEdge 2 [])
-   in function (integerName p) [LGc, LGc] [LGc] (entry : L.append check [fast, LowBlock 3 [(16, LGc)] [] (ret 16), block 2 [] fallback])
+   in function (integerName p) [LGc, LGc] [LGc] (entry : L.append check (L.append [fast, LowBlock 3 [(16, LGc)] [] (ret 16), block 2 [] fallback] boxedBlocks))
 
 -- Predicates are on tagged values. Unsigned comparison also rejects
 -- negative counts. A large count uses the specified C result, never a

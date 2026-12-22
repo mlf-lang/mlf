@@ -432,10 +432,62 @@ verifySysVRbpGcAssigned name assigned =
                   else Left "fixture_rbp_gc_cold_frame post-specialize Assigned did not emit RBP-free deferred transient frame (hasFP=False)"
         else Left ("unexpected RBP GC verification target: " ++ name)
 
+unaryClients :: [LowFunction]
+unaryClients =
+  let prim1Fn nm code =
+        LowFunction nm True [(0, LGc)] [LGc] [LowBlock 0 [] [LCall [(1, LGc)] (LSymbol "mlf_prim1") [(LI64, LImm code), (LGc, LReg 0)]] (LRet [LReg 1])]
+      foldFn nm code imm =
+        LowFunction nm True [] [LGc] [LowBlock 0 [] [LCall [(0, LGc)] (LSymbol "mlf_prim1") [(LI64, LImm code), (LGc, LImm imm)]] (LRet [LReg 0])]
+      perCode code =
+        [ prim1Fn ("fixture_unary_" ++ showInt code) code,
+          I.specializeWith 0 (prim1Fn ("fixture_unary_shared_" ++ showInt code) code)
+        ]
+   in L.concat
+        [ L.concatMap perCode [97, 98, 113, 114, 115],
+          [ foldFn "fixture_unary_fold_113_0" 113 1,
+            foldFn "fixture_unary_fold_114_0" 114 1,
+            foldFn "fixture_unary_fold_115_0" 115 1,
+            foldFn "fixture_unary_fold_113_neg1" 113 (0 - 1),
+            foldFn "fixture_unary_fold_115_neg1" 115 (0 - 1),
+            foldFn "fixture_unary_fold_98_surr" 98 110593
+          ]
+        ]
+
+lsrImmClients :: [LowFunction]
+lsrImmClients =
+  let one nm imm =
+        let op = R.requireCall (NP.primitiveCall 1 PUnsignedShiftRInt [LReg 0, LImm imm])
+         in LowFunction nm True [(0, LGc)] [LGc] [LowBlock 0 [] [op] (LRet [LReg 1])]
+   in [ one "fixture_lsr_imm1" 3,
+        one "fixture_lsr_imm2" 5
+      ]
+
+stringCodeClients :: [LowFunction]
+stringCodeClients =
+  [ LowFunction
+      "fixture_str_code_reg"
+      True
+      [(0, LGc), (1, LGc)]
+      [LGc]
+      [LowBlock 0 [] [LCall [(2, LGc)] (LSymbol "mlf.code.string") [(LGc, LReg 0), (LGc, LReg 1)]] (LRet [LReg 2])],
+    LowFunction
+      "fixture_str_code_imm0"
+      True
+      [(0, LGc)]
+      [LGc]
+      [LowBlock 0 [] [LCall [(1, LGc)] (LSymbol "mlf.code.string") [(LGc, LReg 0), (LGc, LImm 1)]] (LRet [LReg 1])],
+    LowFunction
+      "fixture_str_code_imm2"
+      True
+      [(0, LGc)]
+      [LGc]
+      [LowBlock 0 [] [LCall [(1, LGc)] (LSymbol "mlf.code.string") [(LGc, LReg 0), (LGc, LImm 5)]] (LRet [LReg 1])]
+  ]
+
 fixtureParts :: ([LowFunction], [Static])
 fixtureParts =
-  let flags = ["text", "add", "pair", "wide", "zero", "large", "multi", "binary", "compact", "env", "env62", "env63"]
-      funcs = L.concat [H.helpersFor H.helperNames, L.map literal flags, [inlineClient, standardClient, batchClient, constructBatchClient, badDescArity1Client, badDescNullEnterClient, stClient, rbpGcColdFrame, rbpGcNormal], stackClients, projectionClients, environmentClients, integerClients, branchClients]
+  let flags = ["text", "add", "pair", "wide", "zero", "large", "one", "multi", "binary", "compact", "env", "env62", "env63"]
+      funcs = L.concat [H.helpersFor H.helperNames, L.map literal flags, [inlineClient, standardClient, batchClient, constructBatchClient, badDescArity1Client, badDescNullEnterClient, stClient, rbpGcColdFrame, rbpGcNormal], stackClients, projectionClients, environmentClients, integerClients, branchClients, unaryClients, lsrImmClients, stringCodeClients]
    in (funcs, [])
 
 fixtureData :: Either String [Static]
@@ -451,6 +503,7 @@ fixtureData = do
           wide,
           S.staticDouble "zero" (doubleFromBits (0 - 9223372036854775807 - 1)),
           S.staticInt "large" 9223372036854775807,
+          S.staticInt "one" 1,
           S.staticMultiDesc "two" 2 "fixture_sum",
           S.staticMultiDesc "bad_arity1" 1 "fixture_sum",
           Static "bad_null_enter" Local ReadOnly 8 [Word64 2, Word64 0],
