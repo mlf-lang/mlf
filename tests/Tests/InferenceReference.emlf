@@ -31,10 +31,10 @@ report (Fixture name modules source) = do
   Right result -> H.append "ACCEPT " (Compiler.sourceType result))))
 
 list :: forall a. ( a -> String ) -> [a] -> String
-list f = (S.foldr (\x xs -> (H.append "(:) (" (H.append (f x) (H.append ") (" (H.append xs ")"))))) "[]")
+list f xs = H.append "[" (H.append (S.intercalate ", " (S.map f xs)) "]")
 
 fixture :: Fixture -> String
-fixture (Fixture name modules source) = (let { moduleEntry (n, (f, s)) = (H.append "(,) " (H.append (H.show n) (H.append " ((,) " (H.append (H.show f) (H.append " " (H.append (H.show s) ")")))))) } in (H.append "(,,) " (H.append (H.show name) (H.append " (" (H.append (list moduleEntry modules) (H.append ") " (H.show source)))))))
+fixture (Fixture name modules source) = let { moduleEntry (n, (f, s)) = H.append "(" (H.append (H.show n) (H.append ", (" (H.append (H.show f) (H.append ", " (H.append (H.show s) "))"))))) } in H.append "(" (H.append (H.show name) (H.append ", " (H.append (list moduleEntry modules) (H.append ", " (H.append (H.show source) ")")))))
 
 program :: [Fixture] -> String
 program fs = S.unlines
@@ -46,8 +46,8 @@ program fs = S.unlines
   "import qualified Bootstrap.Map as M",
   "import qualified Bootstrap.Compiler as Compiler",
   H.append "fixtures = " (list fixture fs),
-  "report :: (,,) String ([] ((,) String ((,) String String))) String -> IO ()",
-  "report ((,,) name modules source) = do",
+  "report :: (String, [(String, (String, String))], String) -> IO ()",
+  "report (name, modules, source) = do",
   "  compilation <- Compiler.compileModules (M.fromList compareString modules) (name ++ \".emlf\") source",
   "  putStrLn (name ++ \"\\t\" ++ (case compilation of",
   "    Left err -> \"REJECT \" ++ Compiler.prettyPhase (Compiler.phase err)",
