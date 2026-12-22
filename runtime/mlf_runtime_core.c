@@ -1754,7 +1754,11 @@ static inline void nursery_pin_word(uintptr_t word) {
         nursery_pin_candidate(idx - 1u, word - 1u);
 }
 
-static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(void) {
+static uintptr_t nursery_test_rbp_masked;
+static uintptr_t nursery_test_rbp_mask;
+static int nursery_test_rbp_override;
+
+static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(uintptr_t caller_rbp, uintptr_t caller_rbp_mask) {
     jmp_buf regs;
     memset(&regs, 0, sizeof regs);
     (void)setjmp(regs);
@@ -1778,6 +1782,7 @@ static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(void) {
         memcpy(&w, p, sizeof w);
         nursery_pin_word(w);
     }
+    if (caller_rbp) nursery_pin_word(caller_rbp ^ caller_rbp_mask);
 }
 
 static void verify_value_not_evacuated(const MlfValue *p, const char *where) {
@@ -1974,6 +1979,14 @@ static MLF_NOINLINE void drain_evac_worklist(void) {
 }
 
 static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
+    uintptr_t caller_rbp = 0u;
+    uintptr_t caller_rbp_mask = 0u;
+    if (MLF_UNLIKELY(nursery_test_rbp_override)) {
+        caller_rbp = nursery_test_rbp_masked;
+        caller_rbp_mask = nursery_test_rbp_mask;
+    } else {
+        MLF_CAPTURE_X86_64_RBP(caller_rbp);
+    }
     double t0 = nursery_stats_enabled ? nursery_now_ms() : 0.0;
 
     nursery_in_gc = 1;
@@ -2003,7 +2016,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     nursery_alloc_blocks_since_gc = 0;
 
     /* Conservative C stack + register scan: pins hit ACTIVE blocks in place. */
-    nursery_pin_stack();
+    nursery_pin_stack(caller_rbp, caller_rbp_mask);
 
     size_t pinned_blocks = 0;
     nursery_kept_count = 0;
@@ -2932,6 +2945,18 @@ static inline void *nursery_alloc_string_inline(size_t len) {
 void mlf_nursery_collect_for_test(void) {
     gc_start();
     if (nursery_enabled) nursery_minor_gc();
+}
+
+void mlf_nursery_collect_with_masked_rbp_for_test(uintptr_t masked_rbp, uintptr_t mask) {
+    gc_start();
+    if (!nursery_enabled) return;
+    nursery_test_rbp_masked = masked_rbp;
+    nursery_test_rbp_mask = mask;
+    nursery_test_rbp_override = 1;
+    nursery_minor_gc();
+    nursery_test_rbp_override = 0;
+    nursery_test_rbp_masked = 0u;
+    nursery_test_rbp_mask = 0u;
 }
 
 static void push(Stack *stack, MlfValue *item) {

@@ -1280,6 +1280,237 @@ static MLF_NOINLINE void test_pr_r1_bitmap_cursor(void) {
     printf("    PASS (33 masks, 48B tail hole, cross-word flush, exhaustion refill)\n");
 }
 
+/* ============================================================================
+ * Test 13: PR-B3d unmangled x86_64 RBP root capture across Major GC
+ * ============================================================================ */
+
+static MLF_NOINLINE void old_collect_with_masked_rbp_for_test(uintptr_t masked_rbp, uintptr_t mask) {
+    old_test_rbp_masked = masked_rbp;
+    old_test_rbp_mask = mask;
+    old_test_rbp_override = 1;
+    old_collect();
+    old_test_rbp_override = 0;
+    old_test_rbp_masked = 0u;
+    old_test_rbp_mask = 0u;
+}
+
+static MLF_NOINLINE uintptr_t alloc_rbp_parent_hidden(size_t offset, uintptr_t *out_child_hidden) {
+    MockObj *child = (MockObj *)old_alloc_obj(sizeof(MockObj));
+    child->tag = MOCK_LEAF;
+    child->payload = 0xB3D00002u;
+    MockObj *parent = (MockObj *)old_alloc_obj(48u);
+    parent->tag = MOCK_NODE;
+    parent->payload = 0xB3D00001u;
+    parent->child = child;
+    *out_child_hidden = hide_ptr(child);
+    return hide_ptr((char *)parent + offset);
+}
+
+static MLF_NOINLINE uintptr_t alloc_rbp_raw_hidden(void) {
+    char *raw = (char *)old_alloc_raw(64u);
+    memcpy(raw, "x86_64-rbp-unmangled!", 22u);
+    return hide_ptr(raw + 3u);
+}
+
+static MLF_NOINLINE uintptr_t alloc_rbp_large_hidden(void) {
+    char *large = (char *)old_alloc_raw(OLD_MAX_SMALL_SIZE + 4096u);
+    memcpy(large, "x86_64-rbp-large-ok!", 21u);
+    return hide_ptr(large);
+}
+
+static MLF_NOINLINE void verify_rbp_parent_alive(uintptr_t h_parent, size_t offset, uintptr_t h_child) {
+    uintptr_t p = (uintptr_t)unhide_ptr(h_parent) - offset;
+    assert(((MockObj *)p)->tag == MOCK_NODE && ((MockObj *)p)->payload == 0xB3D00001u);
+    assert(((MockObj *)unhide_ptr(h_child))->payload == 0xB3D00002u);
+}
+
+static MLF_NOINLINE void verify_rbp_raw_alive(uintptr_t h_raw) {
+    const char *raw = (const char *)unhide_ptr(h_raw) - 3u;
+    assert(memcmp(raw, "x86_64-rbp-unmangled!", 22u) == 0);
+}
+
+static MLF_NOINLINE void verify_rbp_large_alive(uintptr_t h_large) {
+    const char *large = (const char *)unhide_ptr(h_large);
+    assert(memcmp(large, "x86_64-rbp-large-ok!", 21u) == 0);
+}
+
+static MLF_NOINLINE void verify_rbp_slot_swept(uintptr_t h_ptr, size_t offset) {
+    uintptr_t base = (uintptr_t)unhide_ptr(h_ptr) - offset;
+    OldChunkHeader *ch = (OldChunkHeader *)(base & ~(uintptr_t)OLD_CHUNK_MASK);
+    size_t g = (size_t)((base & OLD_CHUNK_MASK) >> OLD_GRANULE_SHIFT);
+    assert(((ch->alloc_bits[g >> 6] >> (g & 63u)) & 1u) == 0u);
+}
+
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(__ILP32__) && \
+    (defined(__GNUC__) || defined(__clang__))
+extern uintptr_t mlf_test_oldgen_call_with_only_rbp(uintptr_t hidden_ptr, void (*fn)(void));
+
+#if defined(__APPLE__)
+__asm__(
+    ".text\n"
+    ".globl _mlf_test_oldgen_call_with_only_rbp\n"
+    ".private_extern _mlf_test_oldgen_call_with_only_rbp\n"
+    "_mlf_test_oldgen_call_with_only_rbp:\n"
+    "  .cfi_startproc\n"
+    "  pushq %rbp\n"
+    "  .cfi_def_cfa_offset 16\n"
+    "  .cfi_offset %rbp, -16\n"
+    "  movabsq $0x5A5A5A5A5A5A5A5A, %rax\n"
+    "  xorq %rdi, %rax\n"
+    "  movq %rax, %rbp\n"
+    "  movq %rsi, %rax\n"
+    "  xorl %edi, %edi\n"
+    "  xorl %esi, %esi\n"
+    "  callq *%rax\n"
+    "  movabsq $0x5A5A5A5A5A5A5A5A, %rdx\n"
+    "  movq %rbp, %rax\n"
+    "  xorq %rdx, %rax\n"
+    "  popq %rbp\n"
+    "  .cfi_restore %rbp\n"
+    "  .cfi_def_cfa_offset 8\n"
+    "  retq\n"
+    "  .cfi_endproc\n"
+);
+#else
+__asm__(
+    ".pushsection .text,\"ax\",@progbits\n"
+    ".globl mlf_test_oldgen_call_with_only_rbp\n"
+    ".hidden mlf_test_oldgen_call_with_only_rbp\n"
+    ".type mlf_test_oldgen_call_with_only_rbp, @function\n"
+    "mlf_test_oldgen_call_with_only_rbp:\n"
+    "  .cfi_startproc\n"
+    "  pushq %rbp\n"
+    "  .cfi_def_cfa_offset 16\n"
+    "  .cfi_offset %rbp, -16\n"
+    "  movabsq $0x5A5A5A5A5A5A5A5A, %rax\n"
+    "  xorq %rdi, %rax\n"
+    "  movq %rax, %rbp\n"
+    "  movq %rsi, %rax\n"
+    "  xorl %edi, %edi\n"
+    "  xorl %esi, %esi\n"
+    "  callq *%rax\n"
+    "  movabsq $0x5A5A5A5A5A5A5A5A, %rdx\n"
+    "  movq %rbp, %rax\n"
+    "  xorq %rdx, %rax\n"
+    "  popq %rbp\n"
+    "  .cfi_restore %rbp\n"
+    "  .cfi_def_cfa_offset 8\n"
+    "  retq\n"
+    "  .cfi_endproc\n"
+    ".size mlf_test_oldgen_call_with_only_rbp, .-mlf_test_oldgen_call_with_only_rbp\n"
+    ".popsection\n"
+);
+#endif
+#endif
+
+static MLF_NOINLINE void test_x86_64_unmangled_rbp_root_body(void) {
+    /* Part A: Distinguishable direct-path controlled injection + negative control (all platforms).
+     * Only XOR-masked handles cross GC calls; plaintext inspection happens in separate NOINLINE frames. */
+    {
+        uintptr_t h_child = 0u;
+        uintptr_t h_parent = alloc_rbp_parent_hidden(0u, &h_child);
+        uintptr_t h_dead = alloc_dead_raw_hidden();
+        scrub_stack_frame();
+        old_collect_with_masked_rbp_for_test(h_parent, HIDE_KEY);
+        verify_rbp_parent_alive(h_parent, 0u, h_child);
+        verify_rbp_slot_swept(h_dead, 0u);
+        scrub_stack_frame();
+        old_collect_with_masked_rbp_for_test(h_parent, HIDE_KEY);
+        verify_rbp_parent_alive(h_parent, 0u, h_child);
+        /* Negative control: passing 0 sweeps both parent and child. */
+        scrub_stack_frame();
+        old_collect_with_masked_rbp_for_test(0u, 0u);
+        verify_rbp_slot_swept(h_parent, 0u);
+        verify_rbp_slot_swept(h_child, 0u);
+        assert(old_stats.live_bytes == 0u);
+    }
+    {
+        uintptr_t h_child = 0u;
+        uintptr_t h_whnf = alloc_rbp_parent_hidden(8u, &h_child);
+        scrub_stack_frame();
+        old_collect_with_masked_rbp_for_test(h_whnf, HIDE_KEY);
+        verify_rbp_parent_alive(h_whnf, 8u, h_child);
+        scrub_stack_frame();
+        old_collect_with_masked_rbp_for_test(0u, 0u);
+        verify_rbp_slot_swept(h_whnf, 8u);
+        verify_rbp_slot_swept(h_child, 0u);
+        assert(old_stats.live_bytes == 0u);
+    }
+    {
+        uintptr_t h_raw = alloc_rbp_raw_hidden();
+        scrub_stack_frame();
+        old_collect_with_masked_rbp_for_test(h_raw, HIDE_KEY);
+        verify_rbp_raw_alive(h_raw);
+        scrub_stack_frame();
+        old_collect_with_masked_rbp_for_test(0u, 0u);
+        verify_rbp_slot_swept(h_raw, 3u);
+        assert(old_stats.live_bytes == 0u);
+    }
+    {
+        uintptr_t h_large = alloc_rbp_large_hidden();
+        scrub_stack_frame();
+        old_collect_with_masked_rbp_for_test(h_large, HIDE_KEY);
+        verify_rbp_large_alive(h_large);
+        scrub_stack_frame();
+        old_collect_with_masked_rbp_for_test(0u, 0u);
+        assert(old_stats.live_bytes == 0u);
+    }
+
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(__ILP32__) && \
+    (defined(__GNUC__) || defined(__clang__))
+    /* Part B: Real x86_64 assembly trampoline holding only unmasked %rbp across old_collect.
+     * Trampoline returns re-masked %rbp so no plaintext pointer enters this caller frame. */
+    {
+        uintptr_t h_child = 0u;
+        uintptr_t h_parent = alloc_rbp_parent_hidden(0u, &h_child);
+        uintptr_t h_dead = alloc_dead_raw_hidden();
+        scrub_stack_frame();
+        uintptr_t r1 = mlf_test_oldgen_call_with_only_rbp(h_parent, old_collect);
+        assert(r1 == h_parent);
+        verify_rbp_parent_alive(r1, 0u, h_child);
+        verify_rbp_slot_swept(h_dead, 0u);
+        scrub_stack_frame();
+        uintptr_t r2 = mlf_test_oldgen_call_with_only_rbp(h_parent, old_collect);
+        assert(r2 == h_parent);
+        verify_rbp_parent_alive(r2, 0u, h_child);
+    }
+    {
+        uintptr_t h_child = 0u;
+        uintptr_t h_whnf = alloc_rbp_parent_hidden(8u, &h_child);
+        scrub_stack_frame();
+        uintptr_t rw = mlf_test_oldgen_call_with_only_rbp(h_whnf, old_collect);
+        assert(rw == h_whnf);
+        verify_rbp_parent_alive(rw, 8u, h_child);
+    }
+    {
+        uintptr_t h_raw = alloc_rbp_raw_hidden();
+        scrub_stack_frame();
+        uintptr_t rr = mlf_test_oldgen_call_with_only_rbp(h_raw, old_collect);
+        assert(rr == h_raw);
+        verify_rbp_raw_alive(rr);
+    }
+    {
+        uintptr_t h_large = alloc_rbp_large_hidden();
+        scrub_stack_frame();
+        uintptr_t rl = mlf_test_oldgen_call_with_only_rbp(h_large, old_collect);
+        assert(rl == h_large);
+        verify_rbp_large_alive(rl);
+    }
+#endif
+}
+
+static MLF_NOINLINE void test_x86_64_unmangled_rbp_root(void) {
+    printf("[13] Testing PR-B3d unmangled x86_64 RBP root capture across Major GC...\n");
+    root_clear();
+    clean_collect();
+    assert(old_stats.live_bytes == 0u);
+    test_x86_64_unmangled_rbp_root_body();
+    scrub_stack_frame();
+    clean_collect();
+    assert(old_stats.live_bytes == 0u);
+    printf("    PASS (direct injection + neg controls; x86_64 trampoline where supported; final live=0)\n");
+}
+
 int main(int argc, char **argv) {
     OldGenHooks hooks;
     memset(&hooks, 0, sizeof hooks);
@@ -1348,6 +1579,8 @@ int main(int argc, char **argv) {
     test_large_object_reuse_pool();
     scrub_stack_frame();
     test_pr_r1_bitmap_cursor();
+    scrub_stack_frame();
+    test_x86_64_unmangled_rbp_root();
     clean_collect();
     assert(old_stats.live_bytes == 0u);
     assert(g_pre_major_calls > 0u);

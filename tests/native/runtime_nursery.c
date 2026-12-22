@@ -21,6 +21,7 @@
 #endif
 
 extern void mlf_nursery_collect_for_test(void);
+extern void mlf_nursery_collect_with_masked_rbp_for_test(uintptr_t masked_rbp, uintptr_t mask);
 
 #if defined(MLF_ALLOCATION_AUDIT)
 static size_t nursery_audit_ctors;
@@ -3071,6 +3072,247 @@ static NOINLINE void test29_pr_r1_multiclass_promo_pin_indirect_and_d13(void) {
     mlf_gc_collect();
 }
 
+#define RBP_HIDE_KEY ((uintptr_t)UINT64_C(0x5A5A5A5A5A5A5A5A))
+static inline uintptr_t hide_rbp_ptr(const void *p) { return (uintptr_t)p ^ RBP_HIDE_KEY; }
+static inline uintptr_t unhide_rbp_ptr(uintptr_t h) { return h ^ RBP_HIDE_KEY; }
+
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(__ILP32__) && \
+    (defined(__GNUC__) || defined(__clang__))
+extern uintptr_t mlf_test_nursery_call_with_only_rbp(uintptr_t hidden_ptr, void (*fn)(void));
+
+#if defined(__APPLE__)
+__asm__(
+    ".text\n"
+    ".globl _mlf_test_nursery_call_with_only_rbp\n"
+    ".private_extern _mlf_test_nursery_call_with_only_rbp\n"
+    "_mlf_test_nursery_call_with_only_rbp:\n"
+    "  .cfi_startproc\n"
+    "  pushq %rbp\n"
+    "  .cfi_def_cfa_offset 16\n"
+    "  .cfi_offset %rbp, -16\n"
+    "  movabsq $0x5A5A5A5A5A5A5A5A, %rax\n"
+    "  xorq %rdi, %rax\n"
+    "  movq %rax, %rbp\n"
+    "  movq %rsi, %rax\n"
+    "  xorl %edi, %edi\n"
+    "  xorl %esi, %esi\n"
+    "  callq *%rax\n"
+    "  movabsq $0x5A5A5A5A5A5A5A5A, %rdx\n"
+    "  movq %rbp, %rax\n"
+    "  xorq %rdx, %rax\n"
+    "  popq %rbp\n"
+    "  .cfi_restore %rbp\n"
+    "  .cfi_def_cfa_offset 8\n"
+    "  retq\n"
+    "  .cfi_endproc\n"
+);
+#else
+__asm__(
+    ".pushsection .text,\"ax\",@progbits\n"
+    ".globl mlf_test_nursery_call_with_only_rbp\n"
+    ".hidden mlf_test_nursery_call_with_only_rbp\n"
+    ".type mlf_test_nursery_call_with_only_rbp, @function\n"
+    "mlf_test_nursery_call_with_only_rbp:\n"
+    "  .cfi_startproc\n"
+    "  pushq %rbp\n"
+    "  .cfi_def_cfa_offset 16\n"
+    "  .cfi_offset %rbp, -16\n"
+    "  movabsq $0x5A5A5A5A5A5A5A5A, %rax\n"
+    "  xorq %rdi, %rax\n"
+    "  movq %rax, %rbp\n"
+    "  movq %rsi, %rax\n"
+    "  xorl %edi, %edi\n"
+    "  xorl %esi, %esi\n"
+    "  callq *%rax\n"
+    "  movabsq $0x5A5A5A5A5A5A5A5A, %rdx\n"
+    "  movq %rbp, %rax\n"
+    "  xorq %rdx, %rax\n"
+    "  popq %rbp\n"
+    "  .cfi_restore %rbp\n"
+    "  .cfi_def_cfa_offset 8\n"
+    "  retq\n"
+    "  .cfi_endproc\n"
+    ".size mlf_test_nursery_call_with_only_rbp, .-mlf_test_nursery_call_with_only_rbp\n"
+    ".popsection\n"
+);
+#endif
+#endif
+
+static NOINLINE uintptr_t build_rbp_nursery_pair_hidden(void) {
+    MlfValue *c = mlf_constructor1(202, mk_small(888));
+    MlfValue *p = mlf_constructor2(201, mk_small(777), c);
+    require(is_nursery_addr(p), "test30 pair starts in nursery");
+    require(is_nursery_addr(c), "test30 pair child starts in nursery");
+    return hide_rbp_ptr(p);
+}
+
+static NOINLINE void verify_rbp_nursery_pair_alive(uintptr_t h_pair, int expect_child_promoted) {
+    MlfValue *pair = (MlfValue *)unhide_rbp_ptr(h_pair);
+    require(is_nursery_addr(pair), "test30 pair stayed pinned in nursery");
+    require(mlf_tag(pair) == 201, "test30 nursery pair tag");
+    require(rd_small(mlf_field(pair, 0)) == 777, "test30 nursery pair field 0");
+    MlfValue *child = mlf_field(pair, 1);
+    if (expect_child_promoted) {
+        require(!is_nursery_addr(child), "test30 unpinned child promoted to oldgen");
+    }
+    require(mlf_tag(child) == 202 && rd_small(mlf_field(child, 0)) == 888, "test30 nursery pair child");
+}
+
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(__ILP32__) && \
+    (defined(__GNUC__) || defined(__clang__))
+static NOINLINE uintptr_t build_rbp_nursery_env_interior_hidden(void) {
+    MlfEnv *env = mlf_env_new(8);
+    MlfValue *s0 = mlf_constructor1(205, mk_small(111));
+    MlfValue *s7 = mlf_constructor1(206, mk_small(222));
+    mlf_env_set(env, 0, s0);
+    mlf_env_set(env, 7, s7);
+    require(is_nursery_addr(env), "test30 env starts in nursery");
+    require(is_nursery_addr(s0), "test30 env slot 0 starts in nursery");
+    require(is_nursery_addr(s7), "test30 env slot 7 starts in nursery");
+    return hide_rbp_ptr((const char *)env + 16u);
+}
+
+static NOINLINE void verify_rbp_nursery_env_alive(uintptr_t h_env) {
+    MlfEnv *env = (MlfEnv *)(unhide_rbp_ptr(h_env) - 16u);
+    require(is_nursery_addr(env), "test30 env stayed pinned in nursery");
+    MlfValue *s0 = mlf_env_get(env, 0);
+    MlfValue *s7 = mlf_env_get(env, 7);
+    require(!is_nursery_addr(s0), "test30 nursery env slot 0 promoted to oldgen");
+    require(!is_nursery_addr(s7), "test30 nursery env slot 7 promoted to oldgen");
+    require(rd_small(mlf_field(s0, 0)) == 111, "test30 nursery env slot 0");
+    require(rd_small(mlf_field(s7, 0)) == 222, "test30 nursery env slot 7");
+}
+#endif
+
+static NOINLINE uintptr_t build_rbp_nursery_root_for_neg_ctrl_hidden(void) {
+    MlfValue *p = mlf_constructor2(207, mk_small(333), mk_small(444));
+    require(is_nursery_addr(p), "test30 neg-ctrl root starts in nursery");
+    g_roots[0] = p;
+    return hide_rbp_ptr(p);
+}
+
+static NOINLINE void verify_rbp_root_pinned_in_nursery(uintptr_t h_orig) {
+    require(is_nursery_addr(g_roots[0]), "test30 neg-ctrl root pinned in nursery");
+    require((uintptr_t)g_roots[0] == unhide_rbp_ptr(h_orig), "test30 neg-ctrl root unmoved");
+    require(mlf_tag(g_roots[0]) == 207 && rd_small(mlf_field(g_roots[0], 0)) == 333 &&
+            rd_small(mlf_field(g_roots[0], 1)) == 444, "test30 neg-ctrl root payload (pinned)");
+}
+
+static NOINLINE void verify_rbp_root_evacuated_to_oldgen(uintptr_t h_orig) {
+    require(!is_nursery_addr(g_roots[0]), "test30 neg-ctrl root evacuated out of nursery");
+    require((uintptr_t)g_roots[0] != unhide_rbp_ptr(h_orig), "test30 neg-ctrl root relocated");
+    require(mlf_tag(g_roots[0]) == 207 && rd_small(mlf_field(g_roots[0], 0)) == 333 &&
+            rd_small(mlf_field(g_roots[0], 1)) == 444, "test30 neg-ctrl root payload (evacuated)");
+}
+
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(__ILP32__) && \
+    (defined(__GNUC__) || defined(__clang__))
+static NOINLINE void alloc_rbp_old_graph_into_root0(void) {
+    MlfValue *child = mlf_constructor1(204, mk_small(999));
+    MlfValue *str = mlf_string("rbp-major-survives", 18);
+    g_roots[0] = mlf_constructor2(203, child, str);
+    if (mlf_nursery_span != 0) {
+        require(is_nursery_addr(g_roots[0]), "test30 old-graph root starts in nursery");
+        require(is_nursery_addr(child), "test30 old-graph child starts in nursery");
+        require(is_nursery_addr(str), "test30 old-graph string starts in nursery");
+    }
+}
+
+static NOINLINE uintptr_t build_rbp_promoted_old_graph_hidden(void) {
+    alloc_rbp_old_graph_into_root0();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    require(!is_nursery_addr(g_roots[0]), "test30 old-graph root promoted to oldgen");
+    require(!is_nursery_addr(mlf_field(g_roots[0], 0)), "test30 old-graph child promoted to oldgen");
+    require(!is_nursery_addr(mlf_field(g_roots[0], 1)), "test30 old-graph string promoted to oldgen");
+    uintptr_t h = hide_rbp_ptr(g_roots[0]);
+    g_roots[0] = NULL;
+    return h;
+}
+
+static NOINLINE void verify_rbp_old_graph_alive(uintptr_t h_old) {
+    MlfValue *root = (MlfValue *)unhide_rbp_ptr(h_old);
+    g_roots[0] = root;
+    require(!is_nursery_addr(root), "test30 old root stays in oldgen");
+    require(mlf_tag(root) == 203, "test30 old root tag");
+    MlfValue *child = mlf_field(root, 0);
+    require(!is_nursery_addr(child) && mlf_tag(child) == 204 && rd_small(mlf_field(child, 0)) == 999,
+            "test30 old child");
+    require(mlf_truth(mlf_prim2(12, mlf_field(root, 1), mlf_string("rbp-major-survives", 18))),
+            "test30 old string survived major GC via RBP");
+    g_roots[0] = NULL;
+}
+#endif
+
+static NOINLINE void test30_x86_64_unmangled_rbp_minor_and_major_gc(void) {
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+
+    /* Part A: Distinguishable minor-GC controlled injection + negative control (all platforms). */
+    if (mlf_nursery_span != 0) {
+        mlf_nursery_collect_for_test();
+        churn_nursery(16);
+        uintptr_t h_ctrl = build_rbp_nursery_root_for_neg_ctrl_hidden();
+        scrub_stack_16kb();
+        mlf_nursery_collect_with_masked_rbp_for_test(h_ctrl, RBP_HIDE_KEY);
+        verify_rbp_root_pinned_in_nursery(h_ctrl);
+        scrub_stack_16kb();
+        mlf_nursery_collect_with_masked_rbp_for_test(0u, 0u);
+        verify_rbp_root_evacuated_to_oldgen(h_ctrl);
+        g_roots[0] = NULL;
+
+        mlf_nursery_collect_for_test();
+        churn_nursery(16);
+        uintptr_t h_solo = build_rbp_nursery_pair_hidden();
+        scrub_stack_16kb();
+        mlf_nursery_collect_with_masked_rbp_for_test(h_solo, RBP_HIDE_KEY);
+        verify_rbp_nursery_pair_alive(h_solo, 1);
+        scrub_stack_16kb();
+        mlf_nursery_collect_with_masked_rbp_for_test(h_solo, RBP_HIDE_KEY);
+        verify_rbp_nursery_pair_alive(h_solo, 1);
+    }
+
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(__ILP32__) && \
+    (defined(__GNUC__) || defined(__clang__))
+    /* Part B: Real x86_64 trampoline integration (returns re-masked %rbp; verify in separate frame). */
+    if (mlf_nursery_span != 0) {
+        mlf_nursery_collect_for_test();
+        churn_nursery(16);
+        uintptr_t h_pair = build_rbp_nursery_pair_hidden();
+        scrub_stack_16kb();
+        uintptr_t got1 = mlf_test_nursery_call_with_only_rbp(h_pair, mlf_nursery_collect_for_test);
+        require(got1 == h_pair, "test30 nursery pair RBP pin address round 1");
+        verify_rbp_nursery_pair_alive(got1, 1);
+        scrub_stack_16kb();
+        uintptr_t got2 = mlf_test_nursery_call_with_only_rbp(h_pair, mlf_nursery_collect_for_test);
+        require(got2 == h_pair, "test30 nursery pair RBP pin address round 2");
+        verify_rbp_nursery_pair_alive(got2, 1);
+
+        mlf_nursery_collect_for_test();
+        churn_nursery(16);
+        uintptr_t h_env = build_rbp_nursery_env_interior_hidden();
+        scrub_stack_16kb();
+        uintptr_t got_env = mlf_test_nursery_call_with_only_rbp(h_env, mlf_nursery_collect_for_test);
+        require(got_env == h_env, "test30 nursery env interior RBP pin address");
+        verify_rbp_nursery_env_alive(got_env);
+    }
+
+    mlf_gc_collect();
+    churn_nursery(64);
+    uintptr_t h_old = build_rbp_promoted_old_graph_hidden();
+    scrub_stack_16kb();
+    uintptr_t got_old1 = mlf_test_nursery_call_with_only_rbp(h_old, mlf_gc_collect);
+    require(got_old1 == h_old, "test30 old root RBP address round 1");
+    verify_rbp_old_graph_alive(got_old1);
+    scrub_stack_16kb();
+    uintptr_t got_old2 = mlf_test_nursery_call_with_only_rbp(h_old, mlf_gc_collect);
+    require(got_old2 == h_old, "test30 old root RBP address round 2");
+    verify_rbp_old_graph_alive(got_old2);
+#endif
+
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    mlf_gc_collect();
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
     if (argc == 2 && strcmp(argv[1], "tenure") == 0) {
@@ -3126,6 +3368,7 @@ int main(int argc, char **argv) {
     test_interior_pin();
     test_slot_fanout();
     test29_pr_r1_multiclass_promo_pin_indirect_and_d13();
+    test30_x86_64_unmangled_rbp_minor_and_major_gc();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
