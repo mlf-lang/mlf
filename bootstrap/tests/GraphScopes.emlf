@@ -156,10 +156,17 @@ checkDemand unit = do
   putStrLn "graft guards: ok"
   let a = Node GBot Nothing Flexible
   let b = Node (GCon "Int" []) Nothing Rigid
-  -- The old prefix is deliberately unavailable. Ordered lookups of the
-  -- allocated interval need only the right branch, including its ID gaps.
-  let table = IntMap (IntMapBin 5 8 (panic "fresh indexing traversed the old prefix")
+  -- Under IntMapBin's strict spine, the old prefix uses a valid Patricia
+  -- subtree whose stored node values are panics; Solver.allocatedNodes 8 12
+  -- must still read only the right branch and never demand old-prefix values.
+  let oldPrefix = IntMapBin 3 4
+        (IntMapTip 0 (panic "fresh indexing demanded old prefix value 0"))
+        (IntMapBin 2 6
+          (IntMapTip 4 (panic "fresh indexing demanded old prefix value 4"))
+          (IntMapTip 6 (panic "fresh indexing demanded old prefix value 6")))
+  let table = IntMap (IntMapBin 5 8 oldPrefix
         (IntMapBin 2 10 (IntMapTip 8 a) (IntMapTip 10 b)))
+  assert (IM.valid table) "fresh interval fixture must satisfy Patricia invariants"
   let entries = Solver.allocatedNodes 8 12 table
   assert (L.eqList (L.eqPair (\x y -> x == y) G.equalNode) entries (list2 ((,) 8 a) ((,) 10 b))) "fresh interval changed identities, order or node values"
   assert (L.null (Solver.allocatedNodes 12 12 (panic "empty allocation read the graph"))) "empty allocation was not empty"
