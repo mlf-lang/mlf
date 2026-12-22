@@ -915,6 +915,73 @@ class BackendTests(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, 'wrong built-in code generator, target, or toolchain')):
                 run_split_case(f'split-cold-bad-{bad_sys}-{bad_mach}', system=bad_sys, machine=bad_mach)
 
+    def test_cross_seed_llvm_dispatch_and_validation(self):
+        import json
+        ncg = fixture(self.root / 'cross-seed-ok', audit.DIRECT, audit.DIRECT,
+                      os_name='linux', machine='x86_64')
+        cohort = ncg['matrix']['rounds'][0]
+        cohort['ghc']['stages'][0]['name'] = 'ghc-o2-cold'
+        ncg['cold_build_a_ghc'] = cohort['ghc']
+        for lane, stage_name in (('hosted_split', 'hosted-cold-build'),
+                                 ('native_split', 'native-cold-build')):
+            cohort['head'][lane]['stages'][0]['name'] = stage_name
+        ncg['cold_build_head_hosted_mlf'] = cohort['head']['hosted_fused']
+        ncg['cold_build_head_native_mlf'] = cohort['head']['native_split']
+        head = cohort['head']
+        nf = deepcopy(head['native_fused'])
+        ns = deepcopy(head['native_split'])
+        nf['wall_seconds'] = 80.0
+        ns['wall_seconds'] = 120.0
+        ncg['cross_seed_llvm'] = {
+            'seed_backend': audit.LLVM,
+            'output_backend': audit.DIRECT,
+            'native_producer': {
+                'seed_backend': audit.LLVM,
+                'output_backend': audit.DIRECT,
+                'setup_wall_seconds': 90.0,
+            },
+            'lanes': {
+                'native_fused': nf,
+                'native_split': ns,
+            },
+            'ratios': {
+                'fused_ncg_seed_over_llvm_seed': round(head['native_fused']['wall_seconds'] / 80.0, 6),
+                'split_ncg_seed_over_llvm_seed': round(head['native_split']['wall_seconds'] / 120.0, 6),
+            },
+        }
+        raw = dispatch.payload(ncg, ncg['head_sha'], '99', backend=audit.DIRECT)
+        self.assertLess(len(raw.encode()), 65535)
+        parsed = json.loads(raw)
+        cs = parsed['client_payload']['report']['cross_seed_llvm']
+        self.assertEqual(cs['seed_backend'], audit.LLVM)
+        self.assertEqual(cs['output_backend'], audit.DIRECT)
+        self.assertEqual(set(cs['lanes']), {'native_fused', 'native_split'})
+        self.assertEqual(cs['native_producer']['setup_wall_seconds'], 90.0)
+
+        # Reject on LLVM dispatch series.
+        with self.assertRaises(ValueError):
+            dispatch.payload(ncg, ncg['head_sha'], '99', backend=audit.LLVM)
+
+        # Reject wrong seed_backend.
+        bad_seed = deepcopy(ncg)
+        bad_seed['cross_seed_llvm']['seed_backend'] = audit.DIRECT
+        with self.assertRaises(ValueError):
+            dispatch.payload(bad_seed, bad_seed['head_sha'], '99', backend=audit.DIRECT)
+
+        # Reject IR leakage in fused lane.
+        bad_ir = deepcopy(ncg)
+        bad_ir['cross_seed_llvm']['lanes']['native_fused']['artifacts']['program_ll'] = {'bytes': 12}
+        with self.assertRaises(ValueError):
+            dispatch.payload(bad_ir, bad_ir['head_sha'], '99', backend=audit.DIRECT)
+
+        # Reject --compare-llvm-seed without mlf-ncg trend full-matrix.
+        with self.assertRaises(ValueError):
+            bench.cmd_run(bench.build_parser().parse_args([
+                'run', '--mode', 'trend', '--full-matrix', '--compare-llvm-seed',
+                '--seed-backend', 'llvm', '--output-backend', 'llvm',
+                '--producer', str(self.root), '--output', str(self.root / 'bad-out'),
+            ]))
+
 
 if __name__ == '__main__':
     unittest.main()

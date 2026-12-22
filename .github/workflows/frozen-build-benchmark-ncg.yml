@@ -43,6 +43,7 @@ jobs:
             --full-matrix \
             --seed-backend mlf-ncg \
             --output-backend mlf-ncg \
+            --compare-llvm-seed \
             --producer .mlf-build/shared-ghc \
             --config tools/performance/frozen-build/config.json \
             --output .mlf-build/frozen-build-benchmark \

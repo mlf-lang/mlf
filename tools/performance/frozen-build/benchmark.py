@@ -2150,6 +2150,15 @@ def cmd_run(args: argparse.Namespace) -> int:
             and any(b != arm64.LLVM for b in selected_backends)
             and not (seed_selected and output_selected)):
         raise ValueError('non-LLVM selection requires both seed and output backends to be explicitly selected')
+    if args.compare_llvm_seed and (
+            args.mode != 'trend'
+            or not args.full_matrix
+            or args.backend_matrix
+            or args.repeats != 1
+            or seed_backend != arm64.DIRECT
+            or output_backend != arm64.DIRECT):
+        raise ValueError('--compare-llvm-seed requires --mode trend --full-matrix --repeats 1 '
+                         '--seed-backend mlf-ncg --output-backend mlf-ncg')
     repo_root = args.repo_root.resolve(strict=True)
     head_producer = args.producer.resolve(strict=True)
     output = ensure_cold_directory(args.output, 'benchmark-output')
@@ -2369,6 +2378,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                 seeds['direct'] = second
                 hosted_split['direct'] = native_module.prepare_hosted_split(
                     bench, repo_root, head_producer, head_setup, second, head_sha)
+            if args.compare_llvm_seed:
+                seeds['llvm_seed'] = native_module.prepare_native_producer(
+                    bench, repo_root, head_producer, setup_root / 'native-llvm-seed', clang,
+                    config, pin_cpu, ncg=None, seed_ncg=None,
+                    seed_backend=arm64.LLVM, output_backend=arm64.DIRECT)
         save_json_atomic(report_path, report)
 
         def build(side, lane, label, cold_dir, *, cell='AA'):
@@ -2402,6 +2416,55 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         driver = backend_matrix if args.backend_matrix else matrix
         driver.measure(bench, report, output, build, lambda: save_json_atomic(report_path, report))
+        if args.compare_llvm_seed:
+            llvm_seed = seeds['llvm_seed']
+            cross_lanes: dict[str, Any] = {}
+            ref_probe = report['cold_build_a_ghc']['type_probe']
+            for lane_key, label, dirname in (
+                ('native_fused', 'cold-e-head-llvm-seed', 'cold-e-head-llvm-seed-native-mlf'),
+                ('native_split', 'cold-c-head-llvm-seed', 'cold-c-head-llvm-seed-native-mlf'),
+            ):
+                cold_dir = ensure_cold_directory(output / dirname, label)
+                if lane_key == 'native_split':
+                    run = native_module.run_cold_build_split_mlf(
+                        benchmark=bench, repo_root=repo_root, head_sha=head_sha, label=label,
+                        frozen_root=frozen_root, workload=workload, crate_rows=crate_rows,
+                        split_setup=llvm_seed, cold_dir=cold_dir, config=config, pin_cpu=pin_cpu)
+                else:
+                    direct_cfg = {**config['native'],
+                                  'wall_limit_seconds_per_leg': config['native']['wall_limit_seconds']}
+                    run = run_cold_build_direct_mlf(
+                        label=label, commit_sha=head_sha, workload=workload, crate_rows=crate_rows,
+                        producer=head_producer, setup=head_setup, cold_dir=cold_dir, gate_cfg=direct_cfg,
+                        pin_cpu=pin_cpu, fused_plan=fused_plan, crate_cli=crate_cli,
+                        native_setup=llvm_seed)
+                    run['runtime_sha256'] = runtime_tree_sha256(repo_root / 'runtime')
+                run['type_probe'] = matrix.smoke(bench, run)
+                if run['type_probe'] != ref_probe:
+                    raise ValueError(f'llvm-seed {lane_key} type query differs from the GHC reference')
+                run['status'] = 'passed'
+                cross_lanes[lane_key] = run
+                print(
+                    f"Round 1 head.llvm_seed.{lane_key} wall={run['wall_seconds']:.2f}s "
+                    f"cpu={run['cpu_seconds']:.2f}s peak={fmt_mib(run['peak_rss_bytes'])}",
+                    flush=True,
+                )
+            ncg_head = report['matrix']['rounds'][0]['head']
+            report['cross_seed_llvm'] = {
+                'seed_backend': arm64.LLVM,
+                'output_backend': arm64.DIRECT,
+                'native_producer': llvm_seed,
+                'lanes': cross_lanes,
+                'ratios': {
+                    'fused_ncg_seed_over_llvm_seed': round(
+                        ncg_head['native_fused']['wall_seconds'] / cross_lanes['native_fused']['wall_seconds'], 6
+                    ),
+                    'split_ncg_seed_over_llvm_seed': round(
+                        ncg_head['native_split']['wall_seconds'] / cross_lanes['native_split']['wall_seconds'], 6
+                    ),
+                },
+            }
+            save_json_atomic(report_path, report)
         cold_a = report['cold_build_a_ghc']
         cold_base = report.get('cold_build_base_hosted_mlf')
         cold_head = report['cold_build_head_hosted_mlf']
@@ -2548,6 +2611,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help='Select HEAD seed generation independently. cpp-ncg requires --seed-ncg.')
     run_p.add_argument('--output-backend', choices=arm64.BACKENDS,
                        help='Select output generation for all HEAD lanes. cpp-ncg requires --ncg.')
+    run_p.add_argument('--compare-llvm-seed', action='store_true',
+                       help='In mlf-ncg trend mode, also build and time an LLVM-seeded native compiler '
+                            'in the same round (output_backend=mlf-ncg) for apples-to-apples code quality.')
     run_p.add_argument('--ncg', type=Path, help='Compile MLF IR with this arm64 backend in all HEAD lanes')
     run_p.add_argument('--seed-ncg', type=Path, help='Also select the IR compiler building the HEAD native tools')
     run_p.add_argument('--clang', default=os.environ.get('CLANG', 'clang'), help='Clang executable')
