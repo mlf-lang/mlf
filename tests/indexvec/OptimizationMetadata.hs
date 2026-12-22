@@ -783,5 +783,41 @@ objectCacheChecks path = bracket (createDirectory path) (const (removeDirectoryR
   P.writeByteArray bytes 12 1
   Codegen.ObjectResult _ replaced False False _ _ _ <- first (generate bytes) term >>= ok
   need "stale direct object reused" (replaced /= digest)
+  -- PR-B3b-1 P1-3: emitCachedObjectWithFacts distinguishes strictRows and hits across alpha-renaming.
+  let tyInt = T.XCon "Int" []
+      tySP = T.XCon "SPObj" []
+      spDecl = T.DataDecl "SPObj" [] [T.ConstructorDecl "SPObj" [T.Applied "Int" [], T.Applied "Int" []]]
+      mkSpTerm base =
+        let w = T.XName base "Mod:$strict$SPObj"
+            p0 = T.XName (base + 1) "p0"
+            p1 = T.XName (base + 2) "p1"
+            a = T.XName (base + 3) "a"
+            b = T.XName (base + 4) "b"
+            wRhs =
+              T.XAbs p0 tyInt
+                ( T.XAbs p1 tyInt
+                    ( T.XApp
+                        (T.XApp (T.XPrimitive T.PSeq [tyInt, tySP]) (T.XVarTerm p0))
+                        (T.XApp (T.XApp (T.XConstructor "SPObj" []) (T.XVarTerm p0)) (T.XVarTerm p1))
+                    )
+                )
+            body =
+              T.XCase
+                (T.XApp (T.XApp (T.XVarTerm w) (T.XIntTerm 1)) (T.XIntTerm 2))
+                tyInt
+                [T.XAlternative (T.XConstructorPattern "SPObj" [T.Just a, T.Just b]) (T.XVarTerm a)]
+         in Checked.check (T.XWithData [spDecl] (T.XLet w wRhs body))
+  spTerm1 <- ok (mkSpTerm 88000)
+  spTerm2 <- ok (mkSpTerm 89000)
+  let runFacts lower stricts t = Codegen.emitCachedObjectWithFacts lower stricts [] (producer 'a') "runtime-1" cache t
+      rows0 = [("SPObj", [True, False], "Mod:$strict$SPObj")]
+      rows1 = [("SPObj", [False, True], "Mod:$strict$SPObj")]
+  Codegen.ObjectResult _ dSp0 False False in0 _ _ <- runFacts (generate bytes) rows0 spTerm1 >>= ok
+  Codegen.ObjectResult _ dSpHit True False inHit _ _ <- runFacts rejected rows0 spTerm2 >>= ok
+  need "B3b-1 object cache alpha-renamed warm hit" (dSpHit == dSp0 && inHit == in0)
+  miss (runFacts rejected rows1 spTerm1)
+  miss (runFacts rejected [] spTerm1)
+  Codegen.ObjectResult _ _ False False in1 _ _ <- runFacts (generate bytes) rows1 spTerm1 >>= ok
+  need "B3b-1 object cache strict bit flip changes input key" (in1 /= in0)
   llvm <- Codegen.emitChecked cache False term >>= ok
   need "native entries displaced the LLVM cache" (Codegen.inputReused llvm)

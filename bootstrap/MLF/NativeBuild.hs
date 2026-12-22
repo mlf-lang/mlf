@@ -273,11 +273,12 @@ standaloneStackFlags system =
 data Product = LLVMSource [String] | ObjectUnit Prepare.PreparedNativeUnit
 
 prepareProduct direct compilation =
-  let rows = Prepared.frontendNewtypes compilation
+  let strictRows = Prepared.frontendStrictFields compilation
+      newtypeRows = Prepared.frontendNewtypes compilation
       checked = Prepared.checkedTerm compilation
    in if direct
-        then S.mapEither (S.compose ObjectUnit LLVM.preparedNativeUnit) (LLVM.prepareCheckedWithNewtypes rows True checked)
-        else S.mapEither LLVMSource (LLVM.emitCheckedChunksWithNewtypes rows True checked)
+        then S.mapEither (S.compose ObjectUnit LLVM.preparedNativeUnit) (LLVM.prepareCheckedWithFacts strictRows newtypeRows True checked)
+        else S.mapEither LLVMSource (LLVM.emitCheckedChunksWithFacts strictRows newtypeRows True checked)
 
 generateProduct build receipt compiler clang target flags product = case product of
   LLVMSource chunks -> do

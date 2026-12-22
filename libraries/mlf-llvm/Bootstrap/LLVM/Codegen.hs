@@ -411,7 +411,7 @@ generateWorkerProgramWithLintFacts codegenFacts runLint static families directPr
    in case coreResult of
         Left lintErr -> Left lintErr
         Right coreTerm ->
-          let fs = A.analyzeWithDirect excluded whnf families directDemands coreTerm
+          let fs = A.analyzeWithDirectFacts (WW.cgfConstructorFacts codegenFacts) excluded whnf families directDemands coreTerm
               ks = K.kernelsExcluding nonWhnfStatic fs
               kernelIdsAfter = IS.fromList (L.map O.nameId (S.toList ks))
               rawWwPlan0 =

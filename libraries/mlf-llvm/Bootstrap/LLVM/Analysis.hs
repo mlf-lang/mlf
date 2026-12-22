@@ -12,6 +12,7 @@ module Bootstrap.LLVM.Analysis where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.LLVM.ConstructorFacts as CF
 import qualified Bootstrap.LLVM.Core as Core
 import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.Map as M
@@ -389,10 +390,13 @@ demandFixed :: Map XName WorkerFunction -> Map XName WorkerFunction
 demandFixed = demandFixedWith IS.empty M.empty IM.empty
 
 demandFixedWith :: IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> Map XName WorkerFunction
-demandFixedWith staticWhnf families direct fs =
+demandFixedWith = demandFixedWithFacts CF.emptyFacts
+
+demandFixedWithFacts :: CF.ConstructorFieldFacts -> IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> Map XName WorkerFunction
+demandFixedWithFacts ctorFacts staticWhnf families direct fs =
   let observe previous old =
         let direct' = L.foldlStrict (\m p -> IM.delete (IR.xNameId p) m) direct (parameters old)
-            observation = entryDemandUsingWith staticWhnf families direct' previous M.empty (functionBody old)
+            observation = entryDemandUsingWithFacts ctorFacts staticWhnf families direct' previous M.empty (functionBody old)
             demand = restrictWorkerDemand old (observedValue observation)
             fresh =
               WorkerFunction
@@ -454,10 +458,13 @@ analyzeExcluding :: IntSet -> IR.CoreExpr -> Map XName WorkerFunction
 analyzeExcluding excluded expression = analyzeWithDirect excluded IS.empty M.empty IM.empty expression
 
 analyzeWithDirect :: IntSet -> IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> IR.CoreExpr -> Map XName WorkerFunction
-analyzeWithDirect excluded staticWhnf families direct expression =
+analyzeWithDirect = analyzeWithDirectFacts CF.emptyFacts
+
+analyzeWithDirectFacts :: CF.ConstructorFieldFacts -> IntSet -> IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> IR.CoreExpr -> Map XName WorkerFunction
+analyzeWithDirectFacts ctorFacts excluded staticWhnf families direct expression =
   let collected = collect expression
       captured = if IS.null excluded then captureFixed collected else captureFixedExcluding excluded collected
-   in demandFixedWith staticWhnf families direct captured
+   in demandFixedWithFacts ctorFacts staticWhnf families direct captured
 
 -- The prefix is an ordered sequence of variable forces, not an unordered
 -- eventual-strictness set. Complete means the expression reaches WHNF after
@@ -532,6 +539,7 @@ entryTotalPrimitive :: Primitive -> Bool
 entryTotalPrimitive p = case p of
   PAddInt -> True
   PSubInt -> True
+  PMulInt -> True
   PAndInt -> True
   POrInt -> True
   PXorInt -> True
@@ -699,96 +707,132 @@ entryDemandUsing :: forall d. (DemandOperations d) => Map XName WorkerFunction -
 entryDemandUsing = entryDemandUsingWith IS.empty M.empty IM.empty
 
 entryDemandUsingWith :: forall d. (DemandOperations d) => IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> Map XName d -> IR.CoreExpr -> d
-entryDemandUsingWith staticWhnf families direct fs local expression =
-  entryDemandJoinWith staticWhnf families direct fs IM.empty local expression
+entryDemandUsingWith = entryDemandUsingWithFacts CF.emptyFacts
+
+entryDemandUsingWithFacts :: forall d. (DemandOperations d) => CF.ConstructorFieldFacts -> IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> Map XName d -> IR.CoreExpr -> d
+entryDemandUsingWithFacts ctorFacts staticWhnf families direct fs local expression =
+  entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs IM.empty local expression
 
 entryDemandJoinWith :: forall d. (DemandOperations d) => IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> IntMap [Int] -> Map XName d -> IR.CoreExpr -> d
-entryDemandJoinWith staticWhnf families direct fs joinStrict local expression = case expression of
-  IR.CVar name ->
-    if M.member IR.compareXName name fs || IS.member (IR.xNameId name) staticWhnf
-      then plainEntry [] True
-      else case M.lookup IR.compareXName name local of
-        Just demand -> demand
-        Nothing -> plainEntry [name] True
-  IR.CInt _ -> plainEntry [] True
-  IR.CDouble _ -> plainEntry [] True
-  IR.CBool _ -> plainEntry [] True
-  IR.CString _ -> plainEntry [] True
-  IR.CPrim _ -> plainEntry [] True
-  IR.CCon _ -> plainEntry [] True
-  IR.CLam _ _ _ -> plainEntry [] True
-  IR.CLet name _ rhs body ->
-    -- Lazy shared summaries preserve aliases without reanalyzing a closed
-    -- RHS at each use or visiting an unused binding.
-    entryDemandJoinWith
-      staticWhnf
-      families
-      direct
-      fs
-      (IM.delete (IR.xNameId name) joinStrict)
-      (M.insert IR.compareXName name (shareEntry (entryDemandJoinWith staticWhnf families direct fs IM.empty local rhs)) local)
-      body
-  IR.CLetRec bindings body ->
-    let nextJoin = L.foldlStrict (\m (name, _, _) -> IM.delete (IR.xNameId name) m) joinStrict bindings
-        nextLocal = L.foldr (\(name, _, _) rest -> M.insert IR.compareXName name (plainEntry [] False) rest) local bindings
-     in entryDemandJoinWith staticWhnf families direct fs nextJoin nextLocal body
-  IR.CJoin kind j ps rhs body ->
-    let order = if IR.eqJoinKind kind IR.JoinPure then Core.joinStrictOrder (L.map L.snd ps) rhs else []
-        nextJoin = IM.insert (IR.xNameId j) order joinStrict
-     in barrierEntry (entryDemandJoinWith staticWhnf families direct fs nextJoin local body)
-  IR.CJoinRec kind defs body ->
-    let nextJoin =
-          L.foldlStrict
-            ( \m (j, ps, rhs) ->
-                let order = if IR.eqJoinKind kind IR.JoinPure then Core.joinStrictOrder (L.map L.snd ps) rhs else []
-                 in IM.insert (IR.xNameId j) order m
-            )
-            joinStrict
-            defs
-     in barrierEntry (entryDemandJoinWith staticWhnf families direct fs nextJoin local body)
-  IR.CJump j args ->
-    entryJumpArguments staticWhnf families direct fs local args (IM.findWithDefault [] (IR.xNameId j) joinStrict)
-  IR.CCase subject mb _ alternatives ->
-    case IR.isSeqCore expression of
-      Just (first, second) ->
-        appendEntry
-          (entryDemandJoinWith staticWhnf families direct fs IM.empty local first)
-          (entryDemandJoinWith staticWhnf families direct fs joinStrict local second)
-      Nothing ->
-        case alternatives of
-          [] -> barrierEntry (entryDemandJoinWith staticWhnf families direct fs IM.empty local subject)
-          [IR.CoreAlt (XDefaultPattern optional) body] ->
-            let headDemand = entryDemandJoinWith staticWhnf families direct fs IM.empty local subject
-                join1 = case mb of Nothing -> joinStrict; Just n -> IM.delete (IR.xNameId n) joinStrict
-                join2 = case optional of Nothing -> join1; Just n -> IM.delete (IR.xNameId n) join1
-                local1 = case mb of Nothing -> local; Just n -> M.insert IR.compareXName n (plainEntry [] True) local
-                local2 = case optional of Nothing -> local1; Just n -> M.insert IR.compareXName n (plainEntry [] True) local1
-             in appendEntry
-                  headDemand
-                  (entryDemandJoinWith staticWhnf families direct fs join2 local2 body)
-          _ ->
-            let headDemand = entryDemandJoinWith staticWhnf families direct fs IM.empty local subject
-                join1 = case mb of Nothing -> joinStrict; Just n -> IM.delete (IR.xNameId n) joinStrict
-                local1 = case mb of Nothing -> local; Just n -> M.insert IR.compareXName n (plainEntry [] True) local
-                branchOf (IR.CoreAlt pat body) =
-                  let branchJoin = L.foldlStrict (\m n -> IM.delete (IR.xNameId n) m) join1 (IR.patternNames pat)
-                      branchLocal = case pat of
-                        XConstructorPattern _ fields ->
-                          L.foldlStrict
-                            ( \acc field -> case field of
-                                Just n -> M.insert IR.compareXName n (plainEntry [] False) acc
-                                Nothing -> acc
-                            )
-                            local1
-                            fields
-                        XDefaultPattern (Just n) -> M.insert IR.compareXName n (plainEntry [] True) local1
-                        XDefaultPattern Nothing -> local1
-                   in entryDemandJoinWith staticWhnf families direct fs branchJoin branchLocal body
-             in if isExhaustiveCase families alternatives
-                  then branchEntry headDemand (L.map branchOf alternatives)
-                  else barrierEntry headDemand
-  IR.CApp _ _ -> entryApplicationJoinWith staticWhnf families direct fs joinStrict local expression
-  IR.CHole _ -> plainEntry [] False
+entryDemandJoinWith = entryDemandJoinWithFacts CF.emptyFacts
+
+bindAnalysisBarrier :: forall d. d -> Map XName d -> [Maybe XName] -> Map XName d
+bindAnalysisBarrier barrierVal acc remaining =
+  seq
+    acc
+    ( case remaining of
+        [] -> acc
+        fopt : restFields ->
+          let nextAcc =
+                case fopt of
+                  Just n -> M.insert IR.compareXName n barrierVal acc
+                  Nothing -> acc
+           in bindAnalysisBarrier barrierVal nextAcc restFields
+    )
+
+bindAnalysisDeclared :: forall d. d -> d -> Map XName d -> [Bool] -> [Maybe XName] -> Map XName d
+bindAnalysisDeclared whnfVal barrierVal acc bits remaining =
+  seq
+    acc
+    ( case remaining of
+        [] -> acc
+        fopt : restFields ->
+          case bits of
+            b : restBits ->
+              let nextAcc =
+                    case fopt of
+                      Just n -> M.insert IR.compareXName n (if b then whnfVal else barrierVal) acc
+                      Nothing -> acc
+               in bindAnalysisDeclared whnfVal barrierVal nextAcc restBits restFields
+            [] -> bindAnalysisBarrier barrierVal acc remaining
+    )
+
+entryDemandJoinWithFacts :: forall d. (DemandOperations d) => CF.ConstructorFieldFacts -> IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> IntMap [Int] -> Map XName d -> IR.CoreExpr -> d
+entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs joinStrict local expression =
+  case expression of
+    IR.CVar name ->
+      if M.member IR.compareXName name fs || IS.member (IR.xNameId name) staticWhnf
+        then plainEntry [] True
+        else case M.lookup IR.compareXName name local of
+          Just demand -> demand
+          Nothing -> plainEntry [name] True
+    IR.CInt _ -> plainEntry [] True
+    IR.CDouble _ -> plainEntry [] True
+    IR.CBool _ -> plainEntry [] True
+    IR.CString _ -> plainEntry [] True
+    IR.CPrim _ -> plainEntry [] True
+    IR.CCon _ -> plainEntry [] True
+    IR.CLam _ _ _ -> plainEntry [] True
+    IR.CLet name _ rhs body ->
+      -- Lazy shared summaries preserve aliases without reanalyzing a closed
+      -- RHS at each use or visiting an unused binding.
+      let nextJoin = if IM.null joinStrict then joinStrict else IM.delete (IR.xNameId name) joinStrict
+          nextLocal =
+            M.insert
+              IR.compareXName
+              name
+              (shareEntry (entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs IM.empty local rhs))
+              local
+       in entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs nextJoin nextLocal body
+    IR.CLetRec bindings body ->
+      let nextJoin = if IM.null joinStrict then joinStrict else L.foldlStrict (\m (name, _, _) -> IM.delete (IR.xNameId name) m) joinStrict bindings
+          barrierVal = plainEntry [] False
+          nextLocal = L.foldlStrict (\acc (name, _, _) -> M.insert IR.compareXName name barrierVal acc) local bindings
+       in entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs nextJoin nextLocal body
+    IR.CJoin kind j ps rhs body ->
+      let order = if IR.eqJoinKind kind IR.JoinPure then Core.joinStrictOrder (L.map L.snd ps) rhs else []
+          nextJoin = IM.insert (IR.xNameId j) order joinStrict
+       in barrierEntry (entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs nextJoin local body)
+    IR.CJoinRec kind defs body ->
+      let nextJoin =
+            L.foldlStrict
+              ( \m (j, ps, rhs) ->
+                  let order = if IR.eqJoinKind kind IR.JoinPure then Core.joinStrictOrder (L.map L.snd ps) rhs else []
+                   in IM.insert (IR.xNameId j) order m
+              )
+              joinStrict
+              defs
+       in barrierEntry (entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs nextJoin local body)
+    IR.CJump j args ->
+      entryJumpArgumentsWithFacts ctorFacts staticWhnf families direct fs local args (IM.findWithDefault [] (IR.xNameId j) joinStrict)
+    IR.CCase subject mb _ alternatives ->
+      case IR.isSeqCore expression of
+        Just (first, second) ->
+          appendEntry
+            (entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs IM.empty local first)
+            (entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs joinStrict local second)
+        Nothing ->
+          case alternatives of
+            [] -> barrierEntry (entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs IM.empty local subject)
+            [IR.CoreAlt (XDefaultPattern optional) body] ->
+              let headDemand = entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs IM.empty local subject
+                  join1 = if IM.null joinStrict then joinStrict else case mb of Nothing -> joinStrict; Just n -> IM.delete (IR.xNameId n) joinStrict
+                  join2 = if IM.null join1 then join1 else case optional of Nothing -> join1; Just n -> IM.delete (IR.xNameId n) join1
+                  local1 = case mb of Nothing -> local; Just n -> M.insert IR.compareXName n (plainEntry [] True) local
+                  local2 = case optional of Nothing -> local1; Just n -> M.insert IR.compareXName n (plainEntry [] True) local1
+               in appendEntry
+                    headDemand
+                    (entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs join2 local2 body)
+            _ ->
+              let headDemand = entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs IM.empty local subject
+                  join1 = if IM.null joinStrict then joinStrict else case mb of Nothing -> joinStrict; Just n -> IM.delete (IR.xNameId n) joinStrict
+                  local1 = case mb of Nothing -> local; Just n -> M.insert IR.compareXName n (plainEntry [] True) local
+                  branchOf (IR.CoreAlt pat body) =
+                    let branchJoin = if IM.null join1 then join1 else L.foldlStrict (\m n -> IM.delete (IR.xNameId n) m) join1 (IR.patternNames pat)
+                        branchLocal = case pat of
+                          XConstructorPattern cname fields ->
+                            let declMap = CF.declaredFactMap ctorFacts
+                             in if M.null declMap
+                                  then bindAnalysisBarrier (plainEntry [] False) local1 fields
+                                  else bindAnalysisDeclared (plainEntry [] True) (plainEntry [] False) local1 (M.findWithDefault compareString [] cname declMap) fields
+                          XDefaultPattern (Just n) -> M.insert IR.compareXName n (plainEntry [] True) local1
+                          XDefaultPattern Nothing -> local1
+                     in entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs branchJoin branchLocal body
+               in if isExhaustiveCase families alternatives
+                    then branchEntry headDemand (L.map branchOf alternatives)
+                    else barrierEntry headDemand
+    IR.CApp _ _ -> entryApplicationJoinWithFacts ctorFacts staticWhnf families direct fs joinStrict local expression
+    IR.CHole _ -> plainEntry [] False
 
 entryJumpArguments ::
   forall d.
@@ -801,14 +845,28 @@ entryJumpArguments ::
   [IR.CoreExpr] ->
   [Int] ->
   d
-entryJumpArguments staticWhnf families direct fs local arguments order = case order of
+entryJumpArguments = entryJumpArgumentsWithFacts CF.emptyFacts
+
+entryJumpArgumentsWithFacts ::
+  forall d.
+  (DemandOperations d) =>
+  CF.ConstructorFieldFacts ->
+  IntSet ->
+  Map String (Int, Int) ->
+  IntMap (Int, [Int]) ->
+  Map XName WorkerFunction ->
+  Map XName d ->
+  [IR.CoreExpr] ->
+  [Int] ->
+  d
+entryJumpArgumentsWithFacts ctorFacts staticWhnf families direct fs local arguments order = case order of
   [] -> plainEntry [] False
   idx : rest -> case L.at idx arguments of
     Just arg ->
       appendEntry
-        (entryDemandJoinWith staticWhnf families direct fs IM.empty local arg)
-        (entryJumpArguments staticWhnf families direct fs local arguments rest)
-    Nothing -> entryJumpArguments staticWhnf families direct fs local arguments rest
+        (entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs IM.empty local arg)
+        (entryJumpArgumentsWithFacts ctorFacts staticWhnf families direct fs local arguments rest)
+    Nothing -> entryJumpArgumentsWithFacts ctorFacts staticWhnf families direct fs local arguments rest
 
 entryArguments :: Map XName WorkerFunction -> Map XName EntryDemand -> [IR.CoreExpr] -> EntryDemand
 entryArguments = entryArgumentsUsing
@@ -817,9 +875,12 @@ entryArgumentsUsing :: forall d. (DemandOperations d) => Map XName WorkerFunctio
 entryArgumentsUsing = entryArgumentsUsingWith IS.empty M.empty IM.empty
 
 entryArgumentsUsingWith :: forall d. (DemandOperations d) => IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> Map XName d -> [IR.CoreExpr] -> d
-entryArgumentsUsingWith staticWhnf families direct fs local arguments = case arguments of
+entryArgumentsUsingWith = entryArgumentsUsingWithFacts CF.emptyFacts
+
+entryArgumentsUsingWithFacts :: forall d. (DemandOperations d) => CF.ConstructorFieldFacts -> IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> Map XName d -> [IR.CoreExpr] -> d
+entryArgumentsUsingWithFacts ctorFacts staticWhnf families direct fs local arguments = case arguments of
   [] -> plainEntry [] True
-  first : rest -> appendEntry (entryDemandUsingWith staticWhnf families direct fs local first) (entryArgumentsUsingWith staticWhnf families direct fs local rest)
+  first : rest -> appendEntry (entryDemandUsingWithFacts ctorFacts staticWhnf families direct fs local first) (entryArgumentsUsingWithFacts ctorFacts staticWhnf families direct fs local rest)
 
 entryWorkerArgument ::
   Map XName WorkerFunction ->
@@ -853,14 +914,29 @@ entryWorkerArgumentUsingWith ::
   [IR.CoreExpr] ->
   XName ->
   d
-entryWorkerArgumentUsingWith staticWhnf families direct fs local function arguments selected =
+entryWorkerArgumentUsingWith = entryWorkerArgumentUsingWithFacts CF.emptyFacts
+
+entryWorkerArgumentUsingWithFacts ::
+  forall d.
+  (DemandOperations d) =>
+  CF.ConstructorFieldFacts ->
+  IntSet ->
+  Map String (Int, Int) ->
+  IntMap (Int, [Int]) ->
+  Map XName WorkerFunction ->
+  Map XName d ->
+  WorkerFunction ->
+  [IR.CoreExpr] ->
+  XName ->
+  d
+entryWorkerArgumentUsingWithFacts ctorFacts staticWhnf families direct fs local function arguments selected =
   case L.find
     (\binding -> IR.eqXName selected (L.fst binding))
     (L.zip (parameters function) arguments) of
-    Just (name, argument) -> entryDemandUsingWith staticWhnf families direct fs local argument
+    Just (name, argument) -> entryDemandUsingWithFacts ctorFacts staticWhnf families direct fs local argument
     Nothing ->
       if L.elem IR.eqXName selected (captures function)
-        then entryDemandUsingWith staticWhnf families direct fs local (IR.CVar selected)
+        then entryDemandUsingWithFacts ctorFacts staticWhnf families direct fs local (IR.CVar selected)
         else plainEntry [] False
 
 entryWorkerArguments ::
@@ -895,12 +971,27 @@ entryWorkerArgumentsUsingWith ::
   [IR.CoreExpr] ->
   [XName] ->
   d
-entryWorkerArgumentsUsingWith staticWhnf families direct fs local function arguments names = case names of
+entryWorkerArgumentsUsingWith = entryWorkerArgumentsUsingWithFacts CF.emptyFacts
+
+entryWorkerArgumentsUsingWithFacts ::
+  forall d.
+  (DemandOperations d) =>
+  CF.ConstructorFieldFacts ->
+  IntSet ->
+  Map String (Int, Int) ->
+  IntMap (Int, [Int]) ->
+  Map XName WorkerFunction ->
+  Map XName d ->
+  WorkerFunction ->
+  [IR.CoreExpr] ->
+  [XName] ->
+  d
+entryWorkerArgumentsUsingWithFacts ctorFacts staticWhnf families direct fs local function arguments names = case names of
   [] -> plainEntry [] (demandComplete (entrySummary function))
   first : rest ->
     appendEntry
-      (entryWorkerArgumentUsingWith staticWhnf families direct fs local function arguments first)
-      (entryWorkerArgumentsUsingWith staticWhnf families direct fs local function arguments rest)
+      (entryWorkerArgumentUsingWithFacts ctorFacts staticWhnf families direct fs local function arguments first)
+      (entryWorkerArgumentsUsingWithFacts ctorFacts staticWhnf families direct fs local function arguments rest)
 
 entryDirectArguments ::
   forall d.
@@ -914,7 +1005,22 @@ entryDirectArguments ::
   [IR.CoreExpr] ->
   [Int] ->
   d
-entryDirectArguments staticWhnf families direct fs local arity arguments order = case order of
+entryDirectArguments = entryDirectArgumentsWithFacts CF.emptyFacts
+
+entryDirectArgumentsWithFacts ::
+  forall d.
+  (DemandOperations d) =>
+  CF.ConstructorFieldFacts ->
+  IntSet ->
+  Map String (Int, Int) ->
+  IntMap (Int, [Int]) ->
+  Map XName WorkerFunction ->
+  Map XName d ->
+  Int ->
+  [IR.CoreExpr] ->
+  [Int] ->
+  d
+entryDirectArgumentsWithFacts ctorFacts staticWhnf families direct fs local arity arguments order = case order of
   [] -> plainEntry [] False
   idx : rest ->
     if idx < 0 || idx >= arity
@@ -922,8 +1028,8 @@ entryDirectArguments staticWhnf families direct fs local arity arguments order =
       else case L.at idx arguments of
         Just arg ->
           appendEntry
-            (entryDemandUsingWith staticWhnf families direct fs local arg)
-            (entryDirectArguments staticWhnf families direct fs local arity arguments rest)
+            (entryDemandUsingWithFacts ctorFacts staticWhnf families direct fs local arg)
+            (entryDirectArgumentsWithFacts ctorFacts staticWhnf families direct fs local arity arguments rest)
         Nothing -> plainEntry [] False
 
 entryApplication :: Map XName WorkerFunction -> Map XName EntryDemand -> IR.CoreExpr -> EntryDemand
@@ -933,21 +1039,27 @@ entryApplicationUsing :: forall d. (DemandOperations d) => Map XName WorkerFunct
 entryApplicationUsing = entryApplicationUsingWith IS.empty M.empty IM.empty
 
 entryApplicationUsingWith :: forall d. (DemandOperations d) => IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> Map XName d -> IR.CoreExpr -> d
-entryApplicationUsingWith staticWhnf families direct fs local expression =
-  entryApplicationJoinWith staticWhnf families direct fs IM.empty local expression
+entryApplicationUsingWith = entryApplicationUsingWithFacts CF.emptyFacts
+
+entryApplicationUsingWithFacts :: forall d. (DemandOperations d) => CF.ConstructorFieldFacts -> IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> Map XName d -> IR.CoreExpr -> d
+entryApplicationUsingWithFacts ctorFacts staticWhnf families direct fs local expression =
+  entryApplicationJoinWithFacts ctorFacts staticWhnf families direct fs IM.empty local expression
 
 entryApplicationJoinWith :: forall d. (DemandOperations d) => IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> IntMap [Int] -> Map XName d -> IR.CoreExpr -> d
-entryApplicationJoinWith staticWhnf families direct fs joinStrict local expression = case IR.applications expression of
+entryApplicationJoinWith = entryApplicationJoinWithFacts CF.emptyFacts
+
+entryApplicationJoinWithFacts :: forall d. (DemandOperations d) => CF.ConstructorFieldFacts -> IntSet -> Map String (Int, Int) -> IntMap (Int, [Int]) -> Map XName WorkerFunction -> IntMap [Int] -> Map XName d -> IR.CoreExpr -> d
+entryApplicationJoinWithFacts ctorFacts staticWhnf families direct fs joinStrict local expression = case IR.applications expression of
   (IR.CPrim PIfThenElse, [condition, yes, no]) ->
     branchEntry
-      (entryDemandJoinWith staticWhnf families direct fs IM.empty local condition)
-      [ entryDemandJoinWith staticWhnf families direct fs joinStrict local yes,
-        entryDemandJoinWith staticWhnf families direct fs joinStrict local no
+      (entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs IM.empty local condition)
+      [ entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs joinStrict local yes,
+        entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs joinStrict local no
       ]
   (IR.CPrim PSeq, [first, rest]) ->
     appendEntry
-      (entryDemandJoinWith staticWhnf families direct fs IM.empty local first)
-      (entryDemandJoinWith staticWhnf families direct fs joinStrict local rest)
+      (entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs IM.empty local first)
+      (entryDemandJoinWithFacts ctorFacts staticWhnf families direct fs joinStrict local rest)
   (IR.CPrim p, arguments) ->
     if L.length arguments < P.primitiveArity p
       then plainEntry [] True
@@ -958,7 +1070,7 @@ entryApplicationJoinWith staticWhnf families direct fs joinStrict local expressi
             if L.not (P.primitiveStrict p)
               then plainEntry [] False
               else
-                let demand = entryArgumentsUsingWith staticWhnf families direct fs local arguments
+                let demand = entryArgumentsUsingWithFacts ctorFacts staticWhnf families direct fs local arguments
                  in if entryTotalPrimitive p then demand else barrierEntry demand
   (IR.CCon name, arguments) -> plainEntry [] True
   (IR.CVar name, arguments) -> case M.lookup IR.compareXName name fs of
@@ -968,17 +1080,17 @@ entryApplicationJoinWith staticWhnf families direct fs joinStrict local expressi
         else
           if L.length arguments /= L.length (parameters function)
             then plainEntry [] False
-            else calledEntry name (entryWorkerArgumentsUsingWith staticWhnf families direct fs local function arguments (entryOrder function))
+            else calledEntry name (entryWorkerArgumentsUsingWithFacts ctorFacts staticWhnf families direct fs local function arguments (entryOrder function))
     Nothing ->
       if IM.null direct || M.member IR.compareXName name local
-        then barrierEntry (entryDemandUsingWith staticWhnf families direct fs local (IR.CVar name))
+        then barrierEntry (entryDemandUsingWithFacts ctorFacts staticWhnf families direct fs local (IR.CVar name))
         else case IM.lookup (IR.xNameId name) direct of
           Just (arity, order) ->
             if arity <= 0
-              then barrierEntry (entryDemandUsingWith staticWhnf families direct fs local (IR.CVar name))
+              then barrierEntry (entryDemandUsingWithFacts ctorFacts staticWhnf families direct fs local (IR.CVar name))
               else
                 if L.length arguments < arity
                   then plainEntry [] True
-                  else entryDirectArguments staticWhnf families direct fs local arity arguments order
-          Nothing -> barrierEntry (entryDemandUsingWith staticWhnf families direct fs local (IR.CVar name))
-  (function, arguments) -> barrierEntry (entryDemandUsingWith staticWhnf families direct fs local function)
+                  else entryDirectArgumentsWithFacts ctorFacts staticWhnf families direct fs local arity arguments order
+          Nothing -> barrierEntry (entryDemandUsingWithFacts ctorFacts staticWhnf families direct fs local (IR.CVar name))
+  (function, arguments) -> barrierEntry (entryDemandUsingWithFacts ctorFacts staticWhnf families direct fs local function)

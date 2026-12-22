@@ -151,7 +151,7 @@ emitFused emit b session native root deps = do
           _ -> O.fatal "invalid generated native request"
       else do
         checked <- ioBind (Prepared.linkCompiledCrateRetaining (Session.sessionObjects session) compiled) requireResult
-        requireResult (emit (Prepared.compiledNewtypes compiled) checked)
+        requireResult (emit (Prepared.compiledStrictFields compiled) (Prepared.compiledNewtypes compiled) checked)
   writeFile (dir ++ "/program.ll") (S.concatStrings chunks)
   choices <- if native then J.read report else ioReturn B.emptyNativeReport
   inventory <- B.nativeLinkInventory rows choices
@@ -292,11 +292,11 @@ runEmitLLVMInterface fullArgs rest output = case rest of
     writeOutputChunks output chunks
     ioReturn (Right ())
   [metadataFile, "--cache", cache, "--query-report", report] -> do
-    linked <- Prepared.linkCrateFileWithNewtypes metadataFile
+    linked <- Prepared.linkCrateFileWithFacts metadataFile
     case linked of
       Left message -> ioReturn (Left message)
-      Right (checked, newtypeRows) ->
-        emitCachedOutput (CrateCodegen.emitCrateCheckedWithNewtypes newtypeRows) cache report checked output
+      Right (checked, strictRows, newtypeRows) ->
+        emitCachedOutput (CrateCodegen.emitCrateCheckedWithFacts strictRows newtypeRows) cache report checked output
   _ -> unsupportedCommand fullArgs
 
 runEmitLLVMSpec :: Session.CompilationSession -> [String] -> String -> String -> [String] -> String -> IO (Either String ())
@@ -328,7 +328,7 @@ runEmitLLVMSpec session fullArgs spec prefix opts output = case opts of
           Left message -> ioReturn (Left message)
           Right checked ->
             emitCachedOutput
-              (CrateCodegen.emitCrateCheckedWithNewtypesUsing (Prepared.compiledNewtypes compiled) (ioReturn (Session.compiledCompilerDigest compiled)))
+              (CrateCodegen.emitCrateCheckedWithFactsUsing (Prepared.compiledStrictFields compiled) (Prepared.compiledNewtypes compiled) (ioReturn (Session.compiledCompilerDigest compiled)))
               cache
               report
               checked
@@ -400,13 +400,13 @@ runObjectCommand retain pending session verify kind args = do
 
 emitObjectStage target retain pending session verify library output context args =
   let invalid = O.fatal "invalid direct object emission arguments"
-      publish checked rows compiler cache report = do
+      publish checked strictRows newtypeRows compiler cache report = do
         _ <- requireResult (TargetType.checkExecutableType (Checked.typeOf checked))
         bytes <- case cache of
-          Nothing -> ioBind (CrateCodegen.emitCheckedObjectFor target (NCG.emitObjectFor target) rows checked) requireResult
+          Nothing -> ioBind (CrateCodegen.emitCheckedObjectWithFactsFor target (NCG.emitObjectFor target) strictRows newtypeRows checked) requireResult
           Just directory -> do
             producer <- compiler
-            cached <- ioBind (CrateCodegen.emitCachedObjectFor target (NCG.emitObjectFor target) rows producer context directory checked) requireResult
+            cached <- ioBind (CrateCodegen.emitCachedObjectWithFactsFor target (NCG.emitObjectFor target) strictRows newtypeRows producer context directory checked) requireResult
             case report of
               Nothing -> ioReturn ()
               Just path -> O.writeAtomic path (CrateCodegen.reportObjectFor target cached)
@@ -423,8 +423,8 @@ emitObjectStage target retain pending session verify library output context args
       fromDisk metadata cache report = do
         interfaces <- ioBind (Artifact.loadInterfacesProfiled Nothing [metadata]) requireResult
         protectClosure (reportPaths report) interfaces
-        (checked, rows) <- ioBind (Prepared.linkInterfacesWithNewtypes Nothing interfaces) requireResult
-        publish checked rows Session.compilerImageDigest cache report
+        (checked, strictRows, newtypeRows) <- ioBind (Prepared.linkInterfacesWithFacts Nothing interfaces) requireResult
+        publish checked strictRows newtypeRows Session.compilerImageDigest cache report
       reportPaths report = case report of
         Nothing -> []
         Just path -> [path, path ++ ".new"]
@@ -447,7 +447,7 @@ emitObjectStage target retain pending session verify library output context args
       fromSpec spec prefix cache report = do
         compiled <- compile spec prefix (reportPaths report)
         checked <- ioBind (Prepared.linkCompiledCrateRetaining (Session.sessionObjects session) compiled) requireResult
-        publish checked (Prepared.compiledNewtypes compiled) (ioReturn (Session.compiledCompilerDigest compiled)) cache report
+        publish checked (Prepared.compiledStrictFields compiled) (Prepared.compiledNewtypes compiled) (ioReturn (Session.compiledCompilerDigest compiled)) cache report
         savePendingCrate retain pending compiled
    in if library
         then case args of
@@ -563,7 +563,7 @@ compileTarget emit b pkg name target strategy =
     else compileInPlan emit b pkg name target strategy
 
 compileInPlan ::
-  ([(String, String, String)] -> Checked.CheckedTerm -> Either String [String]) ->
+  ([(String, [Bool], String)] -> [(String, String, String)] -> Checked.CheckedTerm -> Either String [String]) ->
   B.Builder ->
   M.Package ->
   String ->

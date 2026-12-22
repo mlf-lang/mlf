@@ -4257,4 +4257,361 @@ checkWaveB2bShrinkWrap = do
     X64Lower.Assigned _ (X64Lower.Plan _ _ _ xT4) <- checked (X64Lower.assignMachineWith X64Phys.ABISysV64 X64Verify.OptInPublicPair xm4)
     assert "PR-B3a P1-5 mlf.construct.4 inside pureBumpNo qualifies for cyclic Rule B shrink-wrapping on Arm64 & SysV64" $
       not (IM.null aT4) && not (IM.null xT4)
+
+    -- Test 12 (Wave B PR-B3b-1): Fused strictRows -> prepareCheckedWithFacts -> NCG dual-backend
+    -- (1) unary `!` constructor erased by StrictWrappers.optimizeOwned has its wrapper dropped cleanly
+    --     by verifyStrictWrappersSpine and emits a valid NCG object;
+    -- (2) boxed multi-field strict constructor SPair !Int Int preserves declaredStrictBits into
+    --     NativeBody and unlocks declared-! demand in NCG Lower/W.plan across all 4 ABIs.
+    let tyInt12 = T.XCon "Int" []
+        tySPair12 = T.XCon "SPair12" []
+        tySBox12 = T.XCon "SBox12" []
+        sPairDecl12 = T.DataDecl "SPair12" [] [T.ConstructorDecl "SPair12" [T.Applied "Int" [], T.Applied "Int" []]]
+        sBoxDecl12 = T.DataDecl "SBox12" [] [T.ConstructorDecl "SBox12" [T.Applied "Int" []]]
+        add12 l r = T.XApp (T.XApp (T.XPrimitive T.PAddInt []) l) r
+        mul12 l r = T.XApp (T.XApp (T.XPrimitive T.PMulInt []) l) r
+        seq12 t1 t2 e1 e2 = T.XApp (T.XApp (T.XPrimitive T.PSeq [t1, t2]) e1) e2
+        wBox = T.XName 92000 "Mod:$strict$SBox12"
+        bp0 = T.XName 92001 "p0"
+        bu = T.XName 92002 "u"
+        boxTerm =
+          T.XWithData
+            [sBoxDecl12]
+            ( T.XLet
+                wBox
+                (T.XAbs bp0 tyInt12 (seq12 tyInt12 tySBox12 (T.XVarTerm bp0) (T.XApp (T.XConstructor "SBox12" []) (T.XVarTerm bp0))))
+                ( T.XCase
+                    (T.XApp (T.XVarTerm wBox) (T.XIntTerm 7))
+                    tyInt12
+                    [T.XAlternative (T.XConstructorPattern "SBox12" [T.Just bu]) (T.XVarTerm bu)]
+                )
+            )
+    boxChecked12 <- checked (Checked.check boxTerm)
+    boxPrep12 <- checked (LLVM.prepareCheckedWithFacts [("SBox12", [True], "Mod:$strict$SBox12")] [] False boxChecked12)
+    let N.PreparedNativeUnit (N.NativeBody _ _ _ _ boxFacts12 _) _ = LLVM.preparedNativeUnit boxPrep12
+    assert "PR-B3b-1 P1-2: unary ! SBox12 erased by StrictWrappers has 0 surviving strictWrappers" (IM.null (WW.cgfStrictWrappers boxFacts12))
+    boxObj12 <- checked =<< NCG.emitObject (LLVM.preparedNativeUnit boxPrep12)
+    assert "PR-B3b-1 P1-2: unary ! SBox12 emits non-empty NCG object" (case boxObj12 of N.NativeObject _ _ _ -> True)
+
+    let wPair = T.XName 92100 "Mod:$strict$SPair12"
+        pp0 = T.XName 92101 "p0"
+        pp1 = T.XName 92102 "p1"
+        fPair = T.XName 92103 "fPair"
+        argP = T.XName 92104 "pair"
+        argY = T.XName 92105 "y"
+        fa = T.XName 92106 "a"
+        fb = T.XName 92107 "b"
+        pairTerm =
+          T.XWithData
+            [sPairDecl12]
+            ( T.XLet
+                wPair
+                ( T.XAbs
+                    pp0
+                    tyInt12
+                    ( T.XAbs
+                        pp1
+                        tyInt12
+                        (seq12 tyInt12 tySPair12 (T.XVarTerm pp0) (T.XApp (T.XApp (T.XConstructor "SPair12" []) (T.XVarTerm pp0)) (T.XVarTerm pp1)))
+                    )
+                )
+                ( T.XLet
+                    fPair
+                    ( T.XAbs
+                        argP
+                        tySPair12
+                        ( T.XAbs
+                            argY
+                            tyInt12
+                            ( T.XCase
+                                (T.XVarTerm argP)
+                                tyInt12
+                                [ T.XAlternative
+                                    (T.XConstructorPattern "SPair12" [T.Just fa, T.Just fb])
+                                    (add12 (mul12 (T.XVarTerm fa) (T.XIntTerm 5)) (T.XVarTerm argY))
+                                ]
+                            )
+                        )
+                    )
+                    (T.XApp (T.XApp (T.XVarTerm fPair) (T.XApp (T.XApp (T.XVarTerm wPair) (T.XIntTerm 3)) (T.XIntTerm 4))) (T.XIntTerm 2))
+                )
+            )
+    pairChecked12 <- checked (Checked.check pairTerm)
+    pairPrep12 <- checked (LLVM.prepareCheckedWithFacts [("SPair12", [True, False], "Mod:$strict$SPair12")] [] False pairChecked12)
+    let pairUnit12@(N.PreparedNativeUnit (N.NativeBody _ _ _ _ pairFacts12 _) _) = LLVM.preparedNativeUnit pairPrep12
+    assert
+      "PR-B3b-1 P1-3: fused NativeBody preserves declaredStrictBits for SPair12"
+      (CF.declaredStrictBits (WW.cgfConstructorFacts pairFacts12) "SPair12" == [True, False])
+    pairObj12 <- checked =<< NCG.emitObject pairUnit12
+    assert "PR-B3b-1 P1-3: fused SPair12 emits valid NCG object" (case pairObj12 of N.NativeObject _ _ _ -> True)
+
+    -- R2 P1-1a: contradicted strictRow ([False, True] against wPair forcing slot 0) and misbound
+    -- wrapper key ("fShell") must purge declaredStrictBits, effective strictBits, wrapperMap, and
+    -- cgfStrictWrappers in NCG too, AND a shell-only observation with `panic` in slot 1 must NEVER
+    -- eagerly force slot 1 in lowered LowIR.
+    pairContra12 <- checked (LLVM.prepareCheckedWithFacts [("SPair12", [False, True], "Mod:$strict$SPair12")] [] False pairChecked12)
+    let N.PreparedNativeUnit (N.NativeBody _ _ _ _ contraFacts12 _) _ = LLVM.preparedNativeUnit pairContra12
+        contraCtor12 = WW.cgfConstructorFacts contraFacts12
+    assert
+      "PR-B3b-1 R2 P1-1a: NCG contradicted strictRow purges declared/effective/wrapper/cgfStrictWrappers"
+      ( null (CF.declaredStrictBits contraCtor12 "SPair12")
+          && not (CF.hasStrictField contraCtor12 "SPair12")
+          && IM.null (WW.cgfStrictWrappers contraFacts12)
+      )
+    let fShell12 = T.XName 92150 "fShell"
+        sx12 = T.XName 92151 "sx"
+        sy12 = T.XName 92152 "sy"
+        sb12 = T.XName 92153 "sb"
+        panic12 msg = T.XApp (T.XPrimitive T.PPanic [tyInt12]) (T.XStringTerm msg)
+        mkShellOrForce12 wName forceSecond =
+          let altPat =
+                if forceSecond
+                  then T.XConstructorPattern "SPair12" [T.Nothing, T.Just sb12]
+                  else T.XConstructorPattern "SPair12" [T.Nothing, T.Nothing]
+              altBody =
+                if forceSecond
+                  then add12 (T.XVarTerm sx12) (T.XVarTerm sb12)
+                  else add12 (T.XVarTerm sx12) (T.XIntTerm 7)
+           in T.XWithData
+                [sPairDecl12]
+                ( T.XLet
+                    wName
+                    ( T.XAbs
+                        pp0
+                        tyInt12
+                        ( T.XAbs
+                            pp1
+                            tyInt12
+                            (seq12 tyInt12 tySPair12 (T.XVarTerm pp0) (T.XApp (T.XApp (T.XConstructor "SPair12" []) (T.XVarTerm pp0)) (T.XVarTerm pp1)))
+                        )
+                    )
+                    ( T.XLet
+                        fShell12
+                        ( T.XAbs
+                            sx12
+                            tyInt12
+                            ( T.XAbs
+                                sy12
+                                tyInt12
+                                ( T.XCase
+                                    (T.XApp (T.XApp (T.XVarTerm wName) (T.XVarTerm sx12)) (T.XVarTerm sy12))
+                                    tyInt12
+                                    [T.XAlternative altPat altBody]
+                                )
+                            )
+                        )
+                        (T.XApp (T.XApp (T.XVarTerm fShell12) (T.XIntTerm 1)) (panic12 "contra-slot1-must-not-force"))
+                    )
+                )
+        wOrd12 = T.XName 92160 "ordinary"
+    shellChecked12 <- checked (Checked.check (mkShellOrForce12 wPair False))
+    shellHomOrdChecked12 <- checked (Checked.check (mkShellOrForce12 wOrd12 False))
+    force1Checked12 <- checked (Checked.check (mkShellOrForce12 wPair True))
+    shellContra12 <- checked (LLVM.prepareCheckedWithFacts [("SPair12", [False, True], "Mod:$strict$SPair12")] [] False shellChecked12)
+    shellMis12 <- checked (LLVM.prepareCheckedWithFacts [("SPair12", [True, False], "fShell")] [] False shellChecked12)
+    shellHomOrd12 <- checked (LLVM.prepareCheckedWithFacts [("SPair12", [True, False], "ordinary")] [] False shellHomOrdChecked12)
+    force1Prep12 <- checked (LLVM.prepareCheckedWithFacts [("SPair12", [True, False], "Mod:$strict$SPair12")] [] False force1Checked12)
+    let shellUnit12@(N.PreparedNativeUnit (N.NativeBody _ _ _ _ scFacts12 _) _) = LLVM.preparedNativeUnit shellContra12
+        shellMisUnit12@(N.PreparedNativeUnit (N.NativeBody _ _ _ _ smFacts12 _) _) = LLVM.preparedNativeUnit shellMis12
+        shellHomOrdUnit12@(N.PreparedNativeUnit (N.NativeBody _ _ _ _ shFacts12 _) _) = LLVM.preparedNativeUnit shellHomOrd12
+        force1Unit12 = LLVM.preparedNativeUnit force1Prep12
+        allFourPurged facts wKey =
+          let cf = WW.cgfConstructorFacts facts
+           in null (CF.declaredStrictBits cf "SPair12")
+                && not (CF.hasStrictField cf "SPair12")
+                && (case CF.lookupWrapper cf wKey of T.Nothing -> True; _ -> False)
+                && IM.null (WW.cgfStrictWrappers facts)
+    assert
+      "PR-B3b-1 R3 P1-1: shell-only panic program purges contradicted, misbound, and homomorphic ordinary rows across all 4 tables"
+      ( allFourPurged scFacts12 "Mod:$strict$SPair12"
+          && allFourPurged smFacts12 "fShell"
+          && allFourPurged shFacts12 "ordinary"
+      )
+    let drainAndValidate streamUnit = do
+          Lower.NativeStream decls firstStep <- checked (Lower.streamNative streamUnit)
+          let go acc step = case step of
+                T.Left err -> fail ("PR-B3b-1 R3 streamNative failed: " ++ H.unpack err)
+                T.Right (Lower.Complete _ _ _) -> pure (reverse acc)
+                T.Right (Lower.Emit fn rest) -> do
+                  checked (NCG.validate decls fn)
+                  go (fn : acc) rest
+          go [] firstStep
+        -- PPanic compiles to `mlf_prim1(55, ...)` (Bootstrap.Native.Primitive:76-88), not `mlf_panic`.
+        hasPanic55InEntryOrWorkers fns =
+          let isCallback name = take 13 name == "mlf.callback." || take 10 name == "mlf.thunk."
+              opIsPanic55 op = case op of
+                LCall _ (LSymbol sym) ((LI64, LImm 55) : _) -> H.unpack sym == "mlf_prim1"
+                _ -> False
+              termIsPanic55 term = case term of
+                LTail (LSymbol sym) ((LI64, LImm 55) : _) -> H.unpack sym == "mlf_prim1"
+                _ -> False
+           in any
+                ( \(LowFunction n _ _ _ blocks) ->
+                    not (isCallback (H.unpack n))
+                      && any (\(LowBlock _ _ ops term) -> any opIsPanic55 ops || termIsPanic55 term) blocks
+                )
+                fns
+    shellContraFns12 <- drainAndValidate shellUnit12
+    shellMisFns12 <- drainAndValidate shellMisUnit12
+    shellHomOrdFns12 <- drainAndValidate shellHomOrdUnit12
+    force1Fns12 <- drainAndValidate force1Unit12
+    assert
+      "PR-B3b-1 R3 P1-2: NCG contradicted shell-only observation emits 0 mlf_prim1(55) in entry/workers"
+      (not (hasPanic55InEntryOrWorkers shellContraFns12))
+    assert
+      "PR-B3b-1 R3 P1-2: NCG misbound shell-only observation emits 0 mlf_prim1(55) in entry/workers"
+      (not (hasPanic55InEntryOrWorkers shellMisFns12))
+    assert
+      "PR-B3b-1 R3 P1-2: NCG homomorphic ordinary shell-only observation emits 0 mlf_prim1(55) in entry/workers"
+      (not (hasPanic55InEntryOrWorkers shellHomOrdFns12))
+    assert
+      "PR-B3b-1 R3 P1-2 positive control: NCG explicit slot-1 read DOES emit mlf_prim1(55) in entry/workers"
+      (hasPanic55InEntryOrWorkers force1Fns12)
+
+    -- R2 P2-2: P1-4 INDIRECT semantic-WHNF vs canonical distinction & projection force order.
+    -- 1. Build Outer12 (lazy field) holding a seq-forced thunk `aliasThunk = wInner12 (addInt x 9) x`
+    --    (which updates to INDIRECT at runtime) alongside a proven `Mod:$strict$Inner12` ([True, False])
+    --    wrapper on the outer spine: verify Inner12 keeps declaredStrictBits=[True, False] while
+    --    Outer12[0] is NOT marked canonical in W.planPrivate.
+    -- 2. Verify via Lower.streamNative on an imported Outer12 holding Inner12 !Int Int that the
+    --    emitted LowIR strictly orders:
+    --      LLoad ox (Outer12[0]) -> LCall oxF = mlf.force(ox) -> LLoad iv (Inner12[0] via oxF)
+    --    and NEVER emits mlf.force on `iv` (since Inner12[0] is declared strict!).
+    let tyOuter12 = T.XCon "Outer12" []
+        tyInner12 = T.XCon "Inner12" []
+        innerDecl12 = T.DataDecl "Inner12" [] [T.ConstructorDecl "Inner12" [T.Applied "Int" [], T.Applied "Int" []]]
+        outerDecl12 = T.DataDecl "Outer12" [] [T.ConstructorDecl "Outer12" [T.Applied "Inner12" []]]
+        wInner12 = T.XName 92199 "Mod:$strict$Inner12"
+        ip0 = T.XName 92198 "ip0"
+        ip1 = T.XName 92197 "ip1"
+        fInd = T.XName 92200 "fInd"
+        argO = T.XName 92201 "o"
+        ox = T.XName 92202 "ox"
+        iv = T.XName 92203 "iv"
+        mkInd = T.XName 92204 "mkInd"
+        argX = T.XName 92205 "x"
+        aliasThunk = T.XName 92206 "aliasThunk"
+        indTerm =
+          T.XWithData
+            [innerDecl12, outerDecl12]
+            ( T.XLet
+                wInner12
+                ( T.XAbs
+                    ip0
+                    tyInt12
+                    ( T.XAbs
+                        ip1
+                        tyInt12
+                        (seq12 tyInt12 tyInner12 (T.XVarTerm ip0) (T.XApp (T.XApp (T.XConstructor "Inner12" []) (T.XVarTerm ip0)) (T.XVarTerm ip1)))
+                    )
+                )
+                ( T.XLet
+                    fInd
+                    ( T.XAbs
+                        argO
+                        tyOuter12
+                        ( T.XCase
+                            (T.XVarTerm argO)
+                            tyInt12
+                            [ T.XAlternative
+                                (T.XConstructorPattern "Outer12" [T.Just ox])
+                                ( T.XCase
+                                    (T.XVarTerm ox)
+                                    tyInt12
+                                    [T.XAlternative (T.XConstructorPattern "Inner12" [T.Just iv, T.Nothing]) (add12 (T.XVarTerm iv) (T.XIntTerm 1))]
+                                )
+                            ]
+                        )
+                    )
+                    ( T.XLet
+                        mkInd
+                        ( T.XAbs
+                            argX
+                            tyInt12
+                            ( T.XLet
+                                aliasThunk
+                                (T.XApp (T.XApp (T.XVarTerm wInner12) (add12 (T.XVarTerm argX) (T.XIntTerm 9))) (T.XVarTerm argX))
+                                (seq12 tyInner12 tyInt12 (T.XVarTerm aliasThunk) (T.XApp (T.XVarTerm fInd) (T.XApp (T.XConstructor "Outer12" []) (T.XVarTerm aliasThunk))))
+                            )
+                        )
+                        (add12 (T.XApp (T.XVarTerm mkInd) (T.XIntTerm 10)) (T.XApp (T.XVarTerm mkInd) (T.XIntTerm 20)))
+                    )
+                )
+            )
+    indChecked12 <- checked (Checked.check indTerm)
+    indPrep12 <- checked (LLVM.prepareCheckedWithFacts [("Inner12", [True, False], "Mod:$strict$Inner12")] [] False indChecked12)
+    let indUnit12@(N.PreparedNativeUnit (N.NativeBody indCore12 indTags12 _ indFams12 indFacts12 _) _) = LLVM.preparedNativeUnit indPrep12
+        W.PrivatePlan _ indPlanCan =
+          W.planPrivate (N.FusedEntry False) indTags12 indFams12 IM.empty indFacts12 IS.empty IS.empty IM.empty IM.empty (A.analyzeWithDirectFacts (WW.cgfConstructorFacts indFacts12) IS.empty IS.empty indFams12 IM.empty indCore12) indCore12
+    assert
+      "PR-B3b-1 R2 P2-2: proven Inner12 keeps declaredStrictBits=[True,False] while Outer12[0] (INDIRECT alias) is NOT canonical"
+      ( CF.declaredStrictBits (WW.cgfConstructorFacts indFacts12) "Inner12" == [True, False]
+          && case M.lookup H.v_compareString "Outer12" indPlanCan of
+            T.Just (True : _) -> False
+            _ -> True
+      )
+    let indProjTags = M.fromList H.v_compareString [("Inner12", (70, 2)), ("Outer12", (71, 1))]
+        indProjFams = [["Inner12"], ["Outer12"]]
+        indProjFacts = WW.CodegenFacts (CF.fromFrontendMetadata indProjTags [("Inner12", [True, False], "Mod:$strict$Inner12")] []) IM.empty IM.empty
+        indArgO = T.XName 92211 "o"
+        indOx = T.XName 92212 "ox"
+        indIv = T.XName 92213 "iv"
+        indProjCore =
+          IR.CCase
+            (IR.CVar indArgO)
+            T.Nothing
+            IR.RepPtr
+            [ IR.CoreAlt
+                (T.XConstructorPattern "Outer12" [T.Just indOx])
+                ( IR.CCase
+                    (IR.CVar indOx)
+                    T.Nothing
+                    IR.RepPtr
+                    [ IR.CoreAlt
+                        (T.XConstructorPattern "Inner12" [T.Just indIv, T.Nothing])
+                        (IR.mkApp (IR.CPrim T.PAddInt) [IR.CVar indIv, IR.CInt 1])
+                    ]
+                )
+            ]
+        indProjBindings = N.NativeBindings (IM.singleton 92211 0) IM.empty IM.empty IM.empty
+        indProjEntry = N.LibraryEntry "indproj" 1 1 [0] [(0, [])] []
+        indProjUnit = N.PreparedNativeUnit (N.prepareBody indProjCore indProjTags indProjFams indProjFacts indProjBindings) indProjEntry
+    indFns12 <- drainAndValidate indProjUnit
+    let indBodyOps =
+          concat
+            [ ops
+              | LowFunction n _ _ _ blocks <- indFns12,
+                H.unpack n == "mlf.unit.body",
+                LowBlock _ _ ops _ <- blocks
+            ]
+        indexedIndOps = zip [0 :: Int ..] indBodyOps
+        -- Strict instruction-order proof:
+        --   i: LLoad ox LGc (LReg _) 0      (project Outer12[0])
+        --   j > i: oxF = mlf.force(ox)      (MUST force projected lazy slot to follow INDIRECT!)
+        --   k > j: LLoad iv LGc (LReg oxF) 0 (project Inner12[0] strictly AFTER force)
+        --   and `iv` is NEVER passed to `mlf.force` (declaredStrictBits[0] == True).
+        orderedIndChain =
+          [ (oxReg, oxForced, ivReg)
+            | (i, LLoad oxReg LGc (LReg _) 0) <- indexedIndOps,
+              (j, LCall [(oxForced, LGc)] (LSymbol s) [(LGc, LReg r)]) <- indexedIndOps,
+              j > i,
+              H.unpack s == "mlf.force",
+              r == oxReg,
+              (k, LLoad ivReg LGc (LReg baseReg) 0) <- indexedIndOps,
+              k > j,
+              baseReg == oxForced
+          ]
+        forcedRegs =
+          IS.fromList
+            [ r
+              | LCall _ (LSymbol s) [(LGc, LReg r)] <- indBodyOps,
+                H.unpack s == "mlf.force"
+            ]
+    assert
+      "PR-B3b-1 R2 P2-2: Outer12[0] projection strictly orders LLoad(ox) -> mlf.force(ox) -> LLoad(Inner12[0]) without forcing declared-! iv"
+      (any (\(_, _, ivReg) -> not (IS.member ivReg forcedRegs)) orderedIndChain)
+    indObj12 <- checked =<< NCG.emitObject indUnit12
+    assert
+      "PR-B3b-1 P1-4: Outer12 lazy wrapper over declared-! Inner12 lowers safely to valid NCG object"
+      (case indObj12 of N.NativeObject _ _ _ -> True)
     pure ()
