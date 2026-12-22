@@ -18,6 +18,7 @@ import qualified Bootstrap.LLVM.Codegen as CG
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
 import qualified Bootstrap.LLVM.Core as Core
 import qualified Bootstrap.LLVM.Demand as D
+import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.NCG.Object as Obj
@@ -1490,6 +1491,50 @@ stateReady action = case IR.applications action of
   (IR.CPrim PFreezeSTArray, [_]) -> True
   _ -> False
 
+-- Decide whether `delay ctx scope valExpr` is guaranteed to produce a canonical
+-- WHNF handle that can never live in the nursery. Respects local shadowing and
+-- consumes final refined ww0/ww1 ScalarHints carried in Context's CodegenFacts.
+canSkipNativeSTWriteBarrier :: Context -> Scope -> IR.CoreExpr -> Bool
+canSkipNativeSTWriteBarrier ctx@(Context _ _ strings tags _ _ facts _) scope@(Scope locals _) valExpr =
+  let hints = WW.cgfScalarHints facts
+      hintExempt nid = case IM.lookup nid hints of
+        Just h -> SH.isNurseryExemptHint h
+        Nothing -> False
+   in case valExpr of
+        IR.CInt _ -> True
+        IR.CBool _ -> True
+        IR.CDouble _ -> True
+        IR.CString _ -> True
+        IR.CCon c -> case M.lookup compareString c tags of
+          Just (tag, 0) -> tag >= 0 && tag < 1152921504606846976
+          _ -> False
+        IR.CVar n ->
+          let nid = nameId n
+           in case IM.lookup nid locals of
+                Just place -> case place of
+                  UnboxedDouble _ -> True
+                  Bound _ known -> known && hintExempt nid
+                  Projection _ _ known -> known && hintExempt nid
+                  UnpackedProd _ _ _ -> False
+                Nothing ->
+                  if L.isJust (worker ctx n)
+                    then False
+                    else IM.member nid strings
+        IR.CApp (IR.CPrim PTextFromChars) (IR.CApp (IR.CPrim PTextToChars) (IR.CString _)) -> True
+        IR.CApp _ _ -> case IR.applications valExpr of
+          (IR.CPrim PIfThenElse, [_, yes, no]) ->
+            totalValue ctx scope valExpr
+              && canSkipNativeSTWriteBarrier ctx scope yes
+              && canSkipNativeSTWriteBarrier ctx scope no
+          (IR.CPrim PSeq, [_, next]) ->
+            totalValue ctx scope valExpr
+              && canSkipNativeSTWriteBarrier ctx scope next
+          (IR.CPrim _, _) ->
+            totalValue ctx scope valExpr
+              && SH.canSkipWriteBarrier tags M.empty hints True valExpr
+          _ -> False
+        _ -> False
+
 -- Return an ST action's value without forcing it. Each continuation stays
 -- inside the caller's CFG, including jumps back to a surrounding loop.
 stepState :: Context -> Scope -> StateDepth -> Exit -> IR.CoreExpr -> Build Supply ()
@@ -1521,11 +1566,15 @@ stepState ctx scope depth next term =
               then callState ctx scope depth next n f args
               else ordinary
           Nothing -> ordinary
-        (IR.CPrim p, args) -> case E.stateOperation p (L.map (evaluate ctx scope) args) (L.map (delay ctx scope) args) of
-          Just direct -> do
-            value <- direct
-            finish next value
-          Nothing -> ordinary
+        (IR.CPrim p, args) ->
+          let skipStWb = case (p, args) of
+                (PWriteSTArray, [_, _, valExpr]) -> canSkipNativeSTWriteBarrier ctx scope valExpr
+                _ -> False
+           in case E.stateOperationWith skipStWb p (L.map (evaluate ctx scope) args) (L.map (delay ctx scope) args) of
+                Just direct -> do
+                  value <- direct
+                  finish next value
+                Nothing -> ordinary
         _ -> ordinary
 
 -- Reuse the same stack-safety and productivity analysis as the LLVM
@@ -2436,10 +2485,12 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
       adapters <- Entry.functions entry
       let demands = IM.map (\dw -> (ABI.directWorkerArity dw, ABI.directWorkerStrictOrder dw)) direct
           analyze = A.letBodyDemandsWith (IM.keysSet strings) families demands fs
-          W.PrivatePlan entries readFacts =
-            W.planPrivate entry tags families demands facts (IM.keysSet strings) excluded roots factories fs term
+          W.PrivatePlanWithHints entries readFacts refinedHints =
+            W.planPrivateWithHints entry tags families demands facts (IM.keysSet strings) excluded roots factories fs term
+          factsWithHints =
+            WW.CodegenFacts (WW.cgfConstructorFacts facts) (WW.cgfStrictWrappers facts) refinedHints
           info = UnitInfo roots analyze layouts entries (ioPlan fs) readFacts
-          ctx = Context fs (IS.union excluded (IM.keysSet roots)) strings tags bindings entry facts info
+          ctx = Context fs (IS.union excluded (IM.keysSet roots)) strings tags bindings entry factsWithHints info
           other = L.append wrappers adapters
           signatures = declarations ctx other
           adapterCandidates =

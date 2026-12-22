@@ -18,7 +18,7 @@ import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
 import qualified Bootstrap.LLVM.Core as Core
 import qualified Bootstrap.LLVM.Demand as D
-import qualified Bootstrap.LLVM.Kernel as K
+import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Native.Builder as B
@@ -131,6 +131,12 @@ data PrivatePlan
   = PrivatePlan
       (IntMap PrivateEntry)
       (Map String [Bool])
+
+data PrivatePlanWithHints
+  = PrivatePlanWithHints
+      (IntMap PrivateEntry)
+      (Map String [Bool])
+      (IntMap SH.ScalarHint)
 
 ppEntries :: PrivatePlan -> IntMap PrivateEntry
 ppEntries (PrivatePlan entries _) = entries
@@ -600,8 +606,9 @@ plan (PreparedNativeUnit (NativeBody term tags _ families facts bindings@(Native
         LibraryEntry _ _ _ _ _ candidates -> candidates
         _ -> []
       exportIds = IS.fromList (L.map (\(_, name) -> IR.xNameId name) slots)
-      kernelIds kernels = IS.fromList (L.map IR.xNameId (S.toList kernels))
-      protected = IS.union excluded (IS.union (kernelIds (K.kernelsExcluding base (A.collect term))) exportIds)
+      -- Native has no LLVM @mlf.numeric.* emitter, so kernel recognizer locks
+      -- only block Core.optimizeProgramCore from contifying local loops.
+      protected = IS.union excluded exportIds
   core <- Core.optimizeProgramCore False protected term
   let workers = A.analyzeWithDirectFacts (WW.cgfConstructorFacts facts) excluded whnf families directDemands core
       -- Private layout selection and tail-SCC demotion preserve wsDemand.
@@ -1627,6 +1634,23 @@ planPrivate ::
   IR.CoreExpr ->
   PrivatePlan
 planPrivate entry tags families directDemands facts whnf excluded roots factories locals core =
+  case planPrivateWithHints entry tags families directDemands facts whnf excluded roots factories locals core of
+    PrivatePlanWithHints entries canonicalRead _ -> PrivatePlan entries canonicalRead
+
+planPrivateWithHints ::
+  NativeEntry ->
+  Map String (Int, Int) ->
+  Map String (Int, Int) ->
+  IntMap (Int, [Int]) ->
+  WW.CodegenFacts ->
+  IntSet ->
+  IntSet ->
+  IntMap Int ->
+  IntMap (String, Int) ->
+  Map XName A.WorkerFunction ->
+  IR.CoreExpr ->
+  PrivatePlanWithHints
+planPrivateWithHints entry tags families directDemands facts whnf excluded roots factories locals core =
   let isClosed = case entry of
         FusedEntry _ -> True
         _ -> False
@@ -1636,10 +1660,10 @@ planPrivate entry tags families directDemands facts whnf excluded roots factorie
       exportIds = case entry of
         LibraryEntry _ _ _ _ _ slots -> IS.fromList (L.map (\(_, n) -> IR.xNameId n) slots)
         _ -> IS.empty
-      -- Compute kernels over locals excluding base/whnf (aligned with Codegen.hs).
-      ks = K.kernelsExcluding excluded locals
-      kernelIds = IS.fromList (L.map IR.xNameId (S.toList ks))
-      lockedIds = IS.union kernelIds (IS.union excluded (IM.keysSet strictWrappers))
+      -- Native has no LLVM @mlf.numeric.* emitter, so leave kernelIds empty
+      -- and let WW/CPR and TailGraph plan all private local workers uniformly.
+      kernelIds = IS.empty
+      lockedIds = IS.union excluded (IM.keysSet strictWrappers)
       blockedIds = IS.union excluded (IM.keysSet roots)
       tailGraph@(TailGraph arities _ _) = buildTailGraph IS.empty locals
       ww0 = WW.planWorkerWrapperWithFacts facts tags families directDemands whnf excluded kernelIds exportIds locals core
@@ -1654,25 +1678,25 @@ planPrivate entry tags families directDemands facts whnf excluded roots factorie
                     _ -> False
                in check bits decl
          in L.any strengthens (M.toList inferred)
-      finalEntries =
+      (finalEntries, finalHints) =
         if L.not isClosed
-          then entries0
+          then (entries0, WW.wwpHints ww0)
           else
             let inferredEval =
                   inferNativeFields True tags declaredFacts strictWrappers whnf roots factories arities tight0 core
              in if L.not (hasNewStrictBits inferredEval)
-                  then entries0
+                  then (entries0, WW.wwpHints ww0)
                   else
                     let effFacts = WW.CodegenFacts (CF.mergeFacts tags declaredFacts inferredEval) strictWrappers rawHints
                         ww1 = WW.planWorkerWrapperWithFacts effFacts tags families directDemands whnf excluded kernelIds exportIds locals core
                         entries1 = finalizePrivateEntriesWith tailGraph tags blockedIds lockedIds locals core ww1
                      in if strictnessMonotonic entries0 entries1
-                          then entries1
-                          else entries0
+                          then (entries1, WW.wwpHints ww1)
+                          else (entries0, WW.wwpHints ww0)
       canonicalRead =
         if L.not isClosed
           then M.empty
           else
             let tightFinal = tightenLocals lockedIds finalEntries locals
              in inferNativeFields False tags declaredFacts strictWrappers whnf roots factories arities tightFinal core
-   in PrivatePlan finalEntries canonicalRead
+   in PrivatePlanWithHints finalEntries canonicalRead finalHints

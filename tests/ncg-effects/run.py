@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -103,17 +104,27 @@ def exercise(emlf, runtime, work):
     if b'mlf.st.worker.' not in obj.read_bytes():
         raise ValueError('missing ST worker for nested bind')
     subprocess.run([clang, *cflags, obj, runtime, *libs, *extra_libs, '-o', program], check=True, cwd=work)
-    for n in (-2, -1, 0, 2, 511, 512, 513, 30000):
-        expected = f'{n+44}\n'.encode() if n >= 0 else b''
+    for n in (-2, -1, 0, 2, 511, 512, 513, 1000, 30000):
+        expected = b'168\n' if n == 1000 else (f'{n+44}\n'.encode() if n >= 0 else b'')
         error = b'Runtime: array index out of bounds\n' if n < 0 else b''
-        if n < 10:
+        if n < 10 or n == 1000:
             ref = subprocess.run([*driver, '--run', state, '--', str(n)], cwd=work,
                                  capture_output=True, timeout=60)
             if ref.returncode != int(bool(error)) or ref.stdout != expected or not ref.stderr.endswith(error):
                 raise ValueError((n, 'interpreter', ref.returncode, ref.stdout, ref.stderr))
-        result = subprocess.run([program, str(n)], cwd=work, capture_output=True, timeout=60,
-                                env=dict(os.environ, MLF_NURSERY_MB='1', MLF_GC_VERIFY='2'))
-        if (result.returncode, result.stdout, result.stderr) != (int(bool(error)), expected, error):
+        run_env = dict(os.environ, MLF_NURSERY='1', MLF_NURSERY_DISABLE='0', MLF_NURSERY_MB='1', MLF_GC_VERIFY='2')
+        if n == 1000:
+            run_env['MLF_GC_STATS'] = '1'
+        result = subprocess.run([program, str(n)], cwd=work, capture_output=True, timeout=60, env=run_env)
+        if n == 1000:
+            stderr_text = result.stderr.decode()
+            minor_m = re.search(r'\bminor_gcs=(\d+)', stderr_text)
+            remset_m = re.search(r'\bremset_peak=(\d+)', stderr_text)
+            if (result.returncode != 0 or result.stdout != expected
+                    or not minor_m or int(minor_m.group(1)) < 2
+                    or not remset_m or int(remset_m.group(1)) < 1):
+                raise ValueError((n, 'wbStress', result.returncode, result.stdout, stderr_text))
+        elif (result.returncode, result.stdout, result.stderr) != (int(bool(error)), expected, error):
             raise ValueError((n, 'nested bind', result.returncode, result.stdout, result.stderr))
     repeat = source.with_name('Repeat.hs')
     obj = work / 'repeat.o'
