@@ -60,7 +60,13 @@ def main():
               'scope': 'GHC-hosted actual CrateQuery at O0/O2; generated native programs containing the exact maintained JSON function block',
               'native_toolchain_closure_complete': False}
     def save():
-        (output / 'receipt.json').write_text(json.dumps(record, indent=2) + '\n')
+        temporary = output / 'receipt.json.new'
+        try:
+            temporary.write_text(json.dumps(record, indent=2) + '\n')
+            temporary.replace(output / 'receipt.json')
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
     def artifact(path):
         record['artifacts'][str(path)] = sha(path)
     runner = CommandRunner(ROOT, output, record, save)
