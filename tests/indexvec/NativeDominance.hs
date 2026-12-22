@@ -10,10 +10,18 @@ import qualified Bootstrap.LLVM.Kernel as K
 import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as BM
+import qualified Bootstrap.NCG.Arm64.Alloc as AAlloc
 import qualified Bootstrap.NCG.Arm64.Frame as AFrame
 import qualified Bootstrap.NCG.Arm64.Lower as Arm64
+import qualified Bootstrap.NCG.Arm64.Physical as A64
+import qualified Bootstrap.NCG.Arm64.Select as ASelect
+import qualified Bootstrap.NCG.MachineVerify as AVerify
+import qualified Bootstrap.NCG.X86_64.Alloc as XAlloc
+import qualified Bootstrap.NCG.X86_64.Frame as XFrame
 import qualified Bootstrap.NCG.X86_64.Lower as X86
+import qualified Bootstrap.NCG.X86_64.MachineVerify as XVerify
 import qualified Bootstrap.NCG.X86_64.Physical as X64
+import qualified Bootstrap.NCG.X86_64.Select as XSelect
 import qualified Bootstrap.Native.Builder as Build
 import qualified Bootstrap.Native.Closure as Closure
 import qualified Bootstrap.Native.Helpers as H
@@ -356,6 +364,9 @@ prB3c1FastPathChecks = do
   checkCond "long_str_41k ops == 42700" (countFnOps longStr == 42700)
   checkCond "long_unary_41k ops == 41000" (countFnOps longUnary == 41000)
   checkCond "long_bin_41k ops == 44456" (countFnOps longBin == 44456)
+
+  -- PR-B3e-1: Frameless helper proofs, mlf.apply.2 private continuations, and knownSmall soundness/fuel/stack checks:
+  prB3e1Checks
   pure ()
 
 -- PR-B3c-2 (structural cleanup): verify:
@@ -696,4 +707,443 @@ prB3c2StructuralChecks = do
     checkCond
       "PWriteSTArray checks bounds before delay(third) and before LStore"
       (case (bIdx, dIdx, sIdx) of (Just bi, Just di, Just si) -> bi < di && di < si; _ -> False)
+    pure ()
+
+prB3e1Checks :: IO ()
+prB3e1Checks = do
+  let checkCond label ok = unless ok (fail ("PR-B3e-1 check failed: " ++ label))
+      expectRight label res = case res of
+        T.Right v -> pure v
+        T.Left err -> fail ("PR-B3e-1 " ++ label ++ ": " ++ HBase.unpack err)
+      lookupSig name = case R.runtimeSignature name of
+        T.Nothing -> H.helperSignature name
+        known -> known
+      prim2Call dest p a b = R.requireCall (NP.primitiveCall dest p [a, b])
+      prim1Call dest code x = LCall [(dest, LGc)] (LSymbol "mlf_prim1") [(LI64, LImm code), (LGc, x)]
+      allInsts (LowFunction _ _ _ _ blks) = [op | LowBlock _ _ ops _ <- blks, op <- ops]
+      allTerms (LowFunction _ _ _ _ blks) = [t | LowBlock _ _ _ t <- blks]
+      hasCallSym sym fn =
+        any (\op -> case op of LCall _ (LSymbol s) _ -> HBase.unpack s == sym; _ -> False) (allInsts fn)
+      hasOverflow fn =
+        any (\op -> case op of LOverflow {} -> True; _ -> False) (allInsts fn)
+      blockCount (LowFunction _ _ _ _ blks) = length blks
+      verifyAndLowerAll4 label fn = do
+        _ <- expectRight (label ++ " verifyLow") (V.verifyLow lookupSig fn)
+        _ <- expectRight (label ++ " DarwinArm64") (Arm64.lowerFunction fn)
+        _ <- expectRight (label ++ " LinuxAAPCS64") (Arm64.lowerFunctionFor AFrame.LinuxAAPCS64 fn)
+        _ <- expectRight (label ++ " SysV64") (X86.lowerPositioned X64.ABISysV64 (const T.Nothing) fn)
+        _ <- expectRight (label ++ " Win64") (X86.lowerPositioned X64.ABIWin64 (const T.Nothing) fn)
+        pure ()
+
+  -- 1. Production helpers & specialized helpers: Arm64 + Linux SysV64 frameless/zero-spill proof
+  --    for mlf.compare.string, mlf.eq.string, and mlf.apply.2 (plus Win64 mlf.apply.2 zero-frame
+  --    and Win64 zero-spill checks).
+  let findHelper name = case [fn | fn@(LowFunction n _ _ _ _) <- H.helperDefinitions, HBase.unpack n == name] of
+        fn : _ -> fn
+        [] -> error ("missing helper " ++ name)
+      checkFramelessBothPaths name = forM_ [("raw", findHelper name), ("spec", Spec.specialize (findHelper name))] $ \(tag, fn) -> do
+        let lbl = name ++ "[" ++ tag ++ "]"
+        _ <- expectRight (lbl ++ " verifyLow") (V.verifyLow lookupSig fn)
+        checkCond (lbl ++ " is leaf (0 LCall)") (not (any (\op -> case op of LCall {} -> True; _ -> False) (allInsts fn)))
+        -- Arm64 Darwin & Linux AAPCS64
+        am <- expectRight (lbl ++ " arm64 select") (ASelect.selectFunction fn)
+        forM_ [("DarwinArm64", AFrame.DarwinArm64ABI), ("LinuxAAPCS64", AFrame.LinuxAAPCS64)] $ \(abiLbl, abi) -> do
+          Arm64.Assigned _ (Arm64.Plan (AAlloc.Allocation _ aSlots aSaved) aFrame _ aTrans) <-
+            expectRight (lbl ++ " " ++ abiLbl ++ " assign") (Arm64.assignMachineWith abi (AVerify.StrictReturns (const T.Nothing)) am)
+          checkCond (lbl ++ " " ++ abiLbl ++ " slots==0") (aSlots == 0)
+          checkCond (lbl ++ " " ++ abiLbl ++ " saved==0") (aSaved == 0)
+          checkCond (lbl ++ " " ++ abiLbl ++ " frameSize==0") (AFrame.frameSize aFrame == 0)
+          checkCond (lbl ++ " " ++ abiLbl ++ " no deferred frames") (M.null aTrans)
+        -- Linux SysV64
+        xm <- expectRight (lbl ++ " x64 select") (XSelect.selectFunction fn)
+        X86.Assigned _ (X86.Plan (XAlloc.Allocation _ xSlots xSaved) xFrame _ xTrans) <-
+          expectRight (lbl ++ " SysV64 assign") (X86.assignMachineWith X64.ABISysV64 (XVerify.StrictReturns (const T.Nothing)) xm)
+        checkCond (lbl ++ " SysV64 slots==0") (xSlots == 0)
+        checkCond (lbl ++ " SysV64 saved==0") (xSaved == 0)
+        checkCond (lbl ++ " SysV64 frameSize==0") (XFrame.frameSize xFrame == 0)
+        checkCond (lbl ++ " SysV64 no deferred frames") (M.null xTrans)
+        xCode <- expectRight (lbl ++ " SysV64 lower") (X86.lowerFunction X64.ABISysV64 (const T.Nothing) fn)
+        checkCond (lbl ++ " SysV64 0 XPush") (not (any (\i -> case i of X64.XPush _ -> True; _ -> False) xCode))
+        checkCond (lbl ++ " SysV64 0 XPop") (not (any (\i -> case i of X64.XPop _ -> True; _ -> False) xCode))
+        -- Win64 honest check: mlf.apply.2 is 0-frame/0-saved; string helpers have 0 stack spill slots
+        X86.Assigned _ (X86.Plan (XAlloc.Allocation _ wSlots wSaved) wFrame _ wTrans) <-
+          expectRight (lbl ++ " Win64 assign") (X86.assignMachineWith X64.ABIWin64 (XVerify.StrictReturns (const T.Nothing)) xm)
+        checkCond (lbl ++ " Win64 slots==0") (wSlots == 0)
+        checkCond (lbl ++ " Win64 no deferred frames") (M.null wTrans)
+        whenApply2 name $ do
+          checkCond (lbl ++ " Win64 apply.2 saved==0") (wSaved == 0)
+          checkCond (lbl ++ " Win64 apply.2 frameSize==0") (XFrame.frameSize wFrame == 0)
+      whenApply2 nm act = if nm == "mlf.apply.2" then act else pure ()
+
+  forM_ ["mlf.compare.string", "mlf.eq.string", "mlf.apply.2"] checkFramelessBothPaths
+
+  -- 2. mlf.apply.2 exact 0xC54E560100000000 constant, tail targets, and private continuation unique-caller proof:
+  do
+    let apply2Fn = findHelper "mlf.apply.2"
+        multiFn = findHelper "mlf.apply.2.multi"
+        closFn = findHelper "mlf.apply.2.closure"
+        isLocal (LowFunction _ pub _ _ _) = not pub
+    checkCond "mlf.apply.2.multi is Local" (isLocal multiFn)
+    checkCond "mlf.apply.2.closure is Local" (isLocal closFn)
+    -- Reachable from mlf.apply.2 via H.helpersFor
+    let pulledNames = map (\(LowFunction n _ _ _ _) -> HBase.unpack n) (H.helpersFor ["mlf.apply.2"])
+    checkCond "helpersFor mlf.apply.2 pulls .multi" ("mlf.apply.2.multi" `elem` pulledNames)
+    checkCond "helpersFor mlf.apply.2 pulls .closure" ("mlf.apply.2.closure" `elem` pulledNames)
+    -- Registered as Ready (NOT Small)
+    checkCond "mlf.apply.2.multi is Ready in Spec.sites" (case BM.lookup HBase.v_compareString "mlf.apply.2.multi" Spec.sites of T.Just Spec.Ready -> True; _ -> False)
+    checkCond "mlf.apply.2.closure is Ready in Spec.sites" (case BM.lookup HBase.v_compareString "mlf.apply.2.closure" Spec.sites of T.Just Spec.Ready -> True; _ -> False)
+    checkCond "mlf.apply.2.multi not Small" (not (Spec.smallReturningName "mlf.apply.2.multi"))
+    checkCond "mlf.apply.2.closure not Small" (not (Spec.smallReturningName "mlf.apply.2.closure"))
+    -- Machine-code dispatch check on SysV64 and Arm64
+    xApply2 <- expectRight "mlf.apply.2 SysV64 code" (X86.lowerFunction X64.ABISysV64 (const T.Nothing) apply2Fn)
+    aApply2 <- expectRight "mlf.apply.2 Arm64 code" (Arm64.lowerFunction apply2Fn)
+    let xTailSyms = [HBase.unpack s | X64.XJmpSym s <- xApply2]
+        aTailSyms = [HBase.unpack s | A64.ABTail s <- aApply2]
+        hasExactMagic = any (\i -> case i of X64.XMovAbs _ imm -> imm == (-4229348437759361024); _ -> False) xApply2
+        hasEmptyEnvRef = any (\i -> case i of X64.XLoadGotSym _ s -> HBase.unpack s == "mlf_static_empty_env"; X64.XLeaSym _ s -> HBase.unpack s == "mlf_static_empty_env"; _ -> False) xApply2
+    checkCond "mlf.apply.2 SysV64 exact 0xC54E560100000000 constant" hasExactMagic
+    checkCond "mlf.apply.2 SysV64 references mlf_static_empty_env" hasEmptyEnvRef
+    forM_ ["mlf.apply.2.multi", "mlf.apply.2.closure", "mlf.compare.string", "mlf.integer.10", "mlf.eq.string", "mlf_apply2"] $ \sym -> do
+      checkCond ("mlf.apply.2 SysV64 tail-jumps to " ++ sym) (sym `elem` xTailSyms)
+      checkCond ("mlf.apply.2 Arm64 tail-jumps to " ++ sym) (sym `elem` aTailSyms)
+    -- Unique-caller proof across ALL production helpers: only mlf.apply.2 LTail references .multi/.closure
+    forM_ ["mlf.apply.2.multi", "mlf.apply.2.closure"] $ \priv -> do
+      let valRefs v = case v of LSymbol s | HBase.unpack s == priv -> [True]; _ -> []
+          instRefs op = case op of
+            LCopy _ _ v -> valRefs v
+            LBin _ _ _ a b -> valRefs a ++ valRefs b
+            LCmp _ _ _ a b -> valRefs a ++ valRefs b
+            LSelect _ _ c a b -> valRefs c ++ valRefs a ++ valRefs b
+            LUnary _ _ _ a -> valRefs a
+            LOverflow _ _ _ a b -> valRefs a ++ valRefs b
+            LLoad _ _ a _ -> valRefs a
+            LStore _ a b _ -> valRefs a ++ valRefs b
+            LAlloca {} -> []
+            LCall _ t args -> valRefs t ++ concatMap (valRefs . snd) args
+          nonTailTermRefs t = case t of
+            LTail (LSymbol s) args -> concatMap (valRefs . snd) args ++ if HBase.unpack s == priv then [] else []
+            LTail v args -> valRefs v ++ concatMap (valRefs . snd) args
+            LRet vs -> concatMap valRefs vs
+            LJump (LowEdge _ vs) -> concatMap valRefs vs
+            LBranch c (LowEdge _ a) (LowEdge _ b) -> valRefs c ++ concatMap valRefs a ++ concatMap valRefs b
+            LSwitch _ v arms (LowEdge _ d) -> valRefs v ++ concatMap (concatMap valRefs . (\(_, LowEdge _ vs) -> vs)) arms ++ concatMap valRefs d
+            _ -> []
+          tailTargetsIn fn = [HBase.unpack s | LTail (LSymbol s) _ <- allTerms fn, HBase.unpack s == priv]
+          callers =
+            [ (HBase.unpack n, length (tailTargetsIn fn), length (concatMap instRefs (allInsts fn)) + length (concatMap nonTailTermRefs (allTerms fn)))
+              | fn@(LowFunction n _ _ _ _) <- H.helperDefinitions,
+                not (null (tailTargetsIn fn)) || not (null (concatMap instRefs (allInsts fn))) || not (null (concatMap nonTailTermRefs (allTerms fn)))
+            ]
+      checkCond (priv ++ " unique incoming edge is single LTail from mlf.apply.2") (callers == [("mlf.apply.2", 1, 0)])
+
+  -- 3. Specialize.hs knownSmall positive, negative, dominance/PHI, fuel, cursor & 41k-stack proofs:
+  do
+    -- 3a. Positive: compare.string + lt 0 branch fusion -> 0 mlf_lt_int, 1 block total
+    let cmpLtFn =
+          Spec.specialize
+            ( LowFunction
+                "small_cmp_lt"
+                False
+                [(0, LGc), (1, LGc)]
+                [LGc]
+                [ LowBlock
+                    0
+                    []
+                    [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                      prim2Call 3 T.PLtInt (LReg 2) (LImm 1),
+                      LCmp 4 LGc LEq (LReg 3) (LImm 6)
+                    ]
+                    (H.branch 4 1 2),
+                  LowBlock 1 [] [] (LRet [LImm 3]),
+                  LowBlock 2 [] [] (LRet [LImm 1])
+                ]
+            )
+    verifyAndLowerAll4 "small_cmp_lt" cmpLtFn
+    checkCond "small_cmp_lt elides mlf_lt_int" (not (hasCallSym "mlf_lt_int" cmpLtFn))
+    checkCond "small_cmp_lt keeps exact 3 blocks (no slow/boxed blocks)" (blockCount cmpLtFn == 3)
+
+    -- 3b. Positive: stringCodeAt + AND/OR/XOR/ASR/LSR(2)/REM(7) + clz straight-line
+    let chainFn =
+          Spec.specialize
+            ( LowFunction
+                "small_chain"
+                False
+                [(0, LGc), (1, LGc)]
+                [LGc]
+                [ LowBlock
+                    0
+                    []
+                    [ H.helperCall 2 "mlf.code.string" [LReg 0, LReg 1],
+                      prim2Call 3 T.PAndInt (LReg 2) (LImm 255),
+                      prim2Call 4 T.POrInt (LReg 3) (LImm 513),
+                      prim2Call 5 T.PXorInt (LReg 4) (LImm 171),
+                      prim2Call 6 T.PShiftRInt (LReg 5) (LImm 3),
+                      prim2Call 7 T.PUnsignedShiftRInt (LReg 6) (LImm 5),
+                      prim2Call 8 T.PRemInt (LReg 7) (LImm 15),
+                      prim1Call 9 113 (LReg 8)
+                    ]
+                    (LRet [LReg 9])
+                ]
+            )
+    verifyAndLowerAll4 "small_chain" chainFn
+    checkCond "small_chain 0 mlf_prim2" (not (hasCallSym "mlf_prim2" chainFn))
+    checkCond "small_chain 0 mlf_prim1" (not (hasCallSym "mlf_prim1" chainFn))
+    checkCond "small_chain 0 mlf.integer.*" (not (any (\op -> case op of LCall _ (LSymbol s) _ -> take 12 (HBase.unpack s) == "mlf.integer."; _ -> False) (allInsts chainFn)))
+    checkCond "small_chain 8 blocks (only stringCodeAt split + join, 0 extra blocks for 7 SmallInt ops)" (blockCount chainFn == 8)
+
+    -- 3c. Positive: knownSmall index into stringCodeAt skips chkIdx (6 blocks instead of 7) & preserves bitcast+bounds
+    let knownIdxStr =
+          Spec.specialize
+            ( LowFunction
+                "small_str_idx"
+                False
+                [(0, LGc), (1, LGc), (2, LGc)]
+                [LGc]
+                [ LowBlock
+                    0
+                    []
+                    [ H.helperCall 3 "mlf.compare.string" [LReg 1, LReg 2],
+                      H.helperCall 4 "mlf.code.string" [LReg 0, LReg 3]
+                    ]
+                    (LRet [LReg 4])
+                ]
+            )
+    verifyAndLowerAll4 "small_str_idx" knownIdxStr
+    checkCond "small_str_idx skips chkIdx (7 blocks instead of 8)" (blockCount knownIdxStr == 7)
+
+    -- 3d. Positive: UnaryCharCode on knownSmall skips low-bit LAnd 1 while retaining < charCodeLimit
+    let knownCharFn =
+          Spec.specialize
+            ( LowFunction
+                "small_char"
+                False
+                [(0, LGc), (1, LGc)]
+                [LGc]
+                [ LowBlock
+                    0
+                    []
+                    [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                      prim1Call 3 98 (LReg 2)
+                    ]
+                    (LRet [LReg 3])
+                ]
+            )
+    verifyAndLowerAll4 "small_char" knownCharFn
+    checkCond "small_char retains mlf_prim1 slow fallback for range check" (hasCallSym "mlf_prim1" knownCharFn)
+    checkCond "small_char skips LAnd 1 low-bit check" (not (any (\op -> case op of LBin _ LI64 LAnd _ (LImm 1) -> True; _ -> False) (allInsts knownCharFn)))
+
+    -- 3e. Negative: LSR k=1 (LImm 3) MUST NOT skip overflow even on knownSmall!
+    let lsr1Fn =
+          Spec.specialize
+            ( LowFunction
+                "small_lsr1_neg"
+                False
+                [(0, LGc), (1, LGc)]
+                [LGc]
+                [ LowBlock
+                    0
+                    []
+                    [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                      prim2Call 3 T.PUnsignedShiftRInt (LReg 2) (LImm 3)
+                    ]
+                    (LRet [LReg 3])
+                ]
+            )
+    verifyAndLowerAll4 "small_lsr1_neg" lsr1Fn
+    checkCond "small_lsr1_neg keeps LOverflow check" (hasOverflow lsr1Fn)
+    checkCond "small_lsr1_neg keeps mlf_prim2 fallback" (hasCallSym "mlf_prim2" lsr1Fn)
+
+    -- 3f. Negative: Ready != Small (mlf.force(r) creates known[r]=d, neither r nor d nor copy(r) is Small!)
+    let readyNotSmallFn =
+          Spec.specialize
+            ( LowFunction
+                "ready_not_small"
+                False
+                [(0, LGc)]
+                [LGc]
+                [ LowBlock
+                    0
+                    []
+                    [ H.helperCall 1 "mlf.force" [LReg 0],
+                      LCopy 2 LGc (LReg 0),
+                      prim2Call 3 T.PLtInt (LReg 0) (LImm 1),
+                      prim2Call 4 T.PLtInt (LReg 1) (LImm 1),
+                      prim2Call 5 T.PLtInt (LReg 2) (LImm 1)
+                    ]
+                    (LRet [LReg 5])
+                ]
+            )
+    verifyAndLowerAll4 "ready_not_small" readyNotSmallFn
+    checkCond "ready_not_small keeps 3 mlf_lt_int fallbacks" (length [() | LCall _ (LSymbol s) _ <- allInsts readyNotSmallFn, HBase.unpack s == "mlf_lt_int"] == 3)
+
+    -- 3g. Negative: non-Small Ready helpers (length.string, length.utf8, eq.string, apply.2, apply.2.multi, apply.2.closure)
+    forM_
+      [ ("mlf.length.string", [LReg 0]),
+        ("mlf.length.utf8", [LReg 0]),
+        ("mlf.eq.string", [LReg 0, LReg 1]),
+        ("mlf.apply.2", [LReg 0, LReg 1, LReg 2]),
+        ("mlf.apply.2.multi", [LReg 0, LReg 1, LReg 2]),
+        ("mlf.apply.2.closure", [LReg 0, LReg 1, LReg 2])
+      ]
+      $ \(hname, args) -> do
+        let hstr = HBase.unpack hname
+            fn =
+              Spec.specialize
+                ( LowFunction
+                    "not_small_check"
+                    False
+                    [(0, LGc), (1, LGc), (2, LGc)]
+                    [LGc]
+                    [ LowBlock
+                        0
+                        []
+                        [ H.helperCall 3 hname args,
+                          prim2Call 4 T.PLtInt (LReg 3) (LImm 1)
+                        ]
+                        (LRet [LReg 4])
+                    ]
+                )
+        verifyAndLowerAll4 ("not_small_" ++ hstr) fn
+        checkCond (hstr ++ " does NOT mark Small") (hasCallSym "mlf_lt_int" fn)
+
+    -- 3h. Negative: diamond PHI (one arm Small, one arm unknown) + sibling isolation + loop backedge PHI
+    let diamondPhiFn =
+          Spec.specialize
+            ( LowFunction
+                "diamond_phi_neg"
+                False
+                [(0, LGc), (1, LGc), (2, LI1)]
+                [LGc]
+                [ LowBlock 0 [] [] (H.branch 2 1 2),
+                  LowBlock 1 [] [H.helperCall 3 "mlf.compare.string" [LReg 0, LReg 1]] (LJump (LowEdge 3 [LReg 3])),
+                  LowBlock 2 [] [] (LJump (LowEdge 3 [LReg 0])),
+                  LowBlock 3 [(4, LGc)] [prim2Call 5 T.PLtInt (LReg 4) (LImm 1)] (LRet [LReg 5])
+                ]
+            )
+    verifyAndLowerAll4 "diamond_phi_neg" diamondPhiFn
+    checkCond "diamond_phi_neg keeps mlf_lt_int on mixed PHI" (hasCallSym "mlf_lt_int" diamondPhiFn)
+
+    let loopPhiFn =
+          Spec.specialize
+            ( LowFunction
+                "loop_phi_neg"
+                False
+                [(0, LGc), (1, LI1)]
+                [LGc]
+                [ LowBlock 0 [] [] (LJump (LowEdge 1 [LImm 3])),
+                  LowBlock
+                    1
+                    [(2, LGc)]
+                    [prim2Call 3 T.PLtInt (LReg 2) (LImm 1)]
+                    (LBranch (LReg 1) (LowEdge 2 []) (LowEdge 1 [LReg 0])),
+                  LowBlock 2 [] [] (LRet [LReg 3])
+                ]
+            )
+    verifyAndLowerAll4 "loop_phi_neg" loopPhiFn
+    checkCond "loop_phi_neg keeps mlf_lt_int on loop PHI with non-Small backedge" (hasCallSym "mlf_lt_int" loopPhiFn)
+
+    -- 3i. Fuel accounting (fuel = 0, 1, 2, 3) & sparse high register IDs & 41,000 SmallInt chain under 2 MiB stack
+    let fourSmallChain =
+          LowFunction
+            "fuel_small_4"
+            False
+            [(0, LGc), (1, LGc)]
+            [LGc]
+            [ LowBlock
+                0
+                []
+                [ H.helperCall 1000000 "mlf.compare.string" [LReg 0, LReg 1],
+                  prim2Call 1000001 T.POrInt (LReg 1000000) (LImm 5),
+                  prim2Call 1000002 T.PAndInt (LReg 1000001) (LImm 7),
+                  prim2Call 1000003 T.PXorInt (LReg 1000002) (LImm 3),
+                  prim1Call 1000004 113 (LReg 1000003)
+                ]
+                (LRet [LReg 1000004])
+            ]
+        countSharedCalls fn =
+          length
+            [ ()
+              | LCall _ (LSymbol s) _ <- allInsts fn,
+                take 12 (HBase.unpack s) == "mlf.integer." || take 10 (HBase.unpack s) == "mlf.unary."
+            ]
+    forM_ [(0, 4), (1, 3), (2, 2), (3, 1), (4, 0)] $ \(fuel, expShared) -> do
+      let out = Spec.specializeWithBudget (Spec.Budget 0 fuel 0) fourSmallChain
+      verifyAndLowerAll4 ("fuel_" ++ show fuel) out
+      checkCond ("fuel=" ++ show fuel ++ " leaves " ++ show expShared ++ " shared calls") (countSharedCalls out == expShared)
+
+    -- 3j. Alternating straight-line inline ops & CFG splits, sibling isolation, and malformed CFG bypass to Verify
+    let altSplitFn =
+          Spec.specialize
+            ( LowFunction
+                "small_alt_splits"
+                False
+                [(0, LGc), (1, LGc), (2, LGc)]
+                [LGc]
+                [ LowBlock
+                    0
+                    []
+                    [ H.helperCall 3 "mlf.compare.string" [LReg 0, LReg 1],
+                      prim2Call 4 T.POrInt (LReg 3) (LImm 5),
+                      H.helperCall 5 "mlf.force" [LReg 2],
+                      prim2Call 6 T.PAndInt (LReg 4) (LImm 7),
+                      H.helperCall 7 "mlf.code.string" [LReg 5, LReg 6],
+                      prim2Call 8 T.PXorInt (LReg 7) (LImm 3),
+                      H.helperCall 9 "mlf.construct.1" [LImm 11, LReg 8],
+                      prim1Call 10 113 (LReg 8)
+                    ]
+                    (LRet [LReg 10])
+                ]
+            )
+    verifyAndLowerAll4 "small_alt_splits" altSplitFn
+    checkCond "small_alt_splits elides mlf_prim2 and mlf_prim1" (not (hasCallSym "mlf_prim2" altSplitFn) && not (hasCallSym "mlf_prim1" altSplitFn))
+
+    -- Sibling arm B must NOT inherit Ready facts from sibling arm A
+    let siblingFn =
+          Spec.specialize
+            ( LowFunction
+                "sibling_isolation"
+                False
+                [(0, LGc), (1, LI1)]
+                [LGc]
+                [ LowBlock 0 [] [] (H.branch 1 1 2),
+                  LowBlock 1 [] [H.helperCall 2 "mlf.force" [LReg 0]] (LRet [LReg 2]),
+                  LowBlock 2 [] [H.helperCall 3 "mlf.force" [LReg 0]] (LRet [LReg 3])
+                ]
+            )
+    verifyAndLowerAll4 "sibling_isolation" siblingFn
+    checkCond "sibling_isolation keeps 2 mlf.force.deferred calls" (length [() | LCall _ (LSymbol s) _ <- allInsts siblingFn, HBase.unpack s == "mlf.force.deferred"] == 2)
+
+    -- Malformed CFGs (negative block id, duplicate block id, unreachable block) bypass RPO intact to Verify
+    let badNegBlk = LowFunction "bad_neg_blk" False [] [] [LowBlock (-1) [] [] (LRet [])]
+        badDupBlk = LowFunction "bad_dup_blk" False [] [] [LowBlock 0 [] [] (LRet []), LowBlock 0 [] [] (LRet [])]
+        badUnreach = LowFunction "bad_unreach" False [] [] [LowBlock 0 [] [] (LRet []), LowBlock 1 [] [] (LRet [])]
+    forM_ [badNegBlk, badDupBlk, badUnreach] $ \bad ->
+      case V.verifyLow lookupSig (Spec.specialize bad) of
+        T.Left _ -> pure ()
+        T.Right () -> fail "PR-B3e-1 specialize hid malformed CFG from Verify"
+
+    -- 41,000 consecutive knownSmall inline+fallback ops (O(1) stack + strict cursor)
+    let mkSmall41k =
+          let go i acc =
+                seq i $
+                  seq acc $
+                    if i < 0
+                      then acc
+                      else
+                        let inst = prim2Call (i + 3) T.POrInt (LReg (i + 2)) (LImm 5)
+                            acc' = inst : acc
+                         in seq inst (seq acc' (go (i - 1) acc'))
+           in H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1] : go (41000 - 1) []
+        small41kFn =
+          Spec.specialize
+            ( LowFunction
+                "small_chain_41k"
+                False
+                [(0, LGc), (1, LGc)]
+                [LGc]
+                [LowBlock 0 [] mkSmall41k (LRet [LReg 41002])]
+            )
+    _ <- expectRight "small_chain_41k verifyLow" (V.verifyLow lookupSig small41kFn)
+    checkCond "small_chain_41k stays single block" (blockCount small41kFn == 1)
+    checkCond "small_chain_41k caps inline at scalarFuel=256 (leaves 40744 shared calls)" (countSharedCalls small41kFn == 40744)
     pure ()

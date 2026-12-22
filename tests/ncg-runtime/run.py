@@ -63,11 +63,17 @@ def exercise(directory, obj):
                  "multi-null-code", "multi-null-desc",
                  "multi-bad-arity0", "multi-bad-arity1", "multi-bad-arity5", "multi-null-enter",
                  "spec-multi-bad-arity1", "spec-multi-null-enter",
+                 "apply1-nonfn", "apply2-nonfn", "apply2-corrupt-env-lo", "apply2-diff-addr-bad-lo",
+                 "eqstr-same-nonstring", "cmpstr-same-nonstring",
+                 "eqstr-same-boxed-nonstring", "cmpstr-same-boxed-nonstring",
+                 "eqstr-left-err", "cmpstr-left-err",
                  "unary-char-neg", "unary-char-high", "unary-char-type", "unary-clz-type",
                  "shared-unary-char-neg", "shared-unary-char-high", "shared-unary-clz-type",
                  "shift-false-rhs", "shared-shift-false-rhs",
                  "spec-str-neg", "spec-str-oob", "spec-str-utf8-oob",
-                 "spec-str-imm-oob", "spec-str-bad-ix", "spec-str-bad-str"):
+                 "spec-str-imm-oob", "spec-str-bad-ix", "spec-str-bad-str",
+                 "small-rem-zero", "small-char-neg", "small-str-neg", "small-str-oob",
+                 "small-eq-same-bool"):
         case_env = (
             dict(os.environ, MLF_NURSERY="1", MLF_NURSERY_DISABLE="0", MLF_NURSERY_MB="1", MLF_NURSERY_BLOCK_KB="4")
             if case in ("spec-multi-bad-arity1", "spec-multi-null-enter")
@@ -81,6 +87,21 @@ def exercise(directory, obj):
             oracle.returncode, oracle.stdout, oracle.stderr
         ) != (direct.returncode, direct.stdout, direct.stderr):
             raise ValueError(f"wrong failure for {case}: {oracle} / {direct}")
+    # Abort-class env verification cases (mlf_runtime_core.c:426-436): require
+    # MLF_GC_VERIFY=1, match abnormal termination mode, and normalize only the
+    # dynamic hex address after "MlfEnv " in stderr.
+    verify_env = dict(os.environ, MLF_GC_VERIFY="1")
+    for abort_case in ("apply2-corrupt-env-hi", "apply2-wrong-magic-word"):
+        oracle, direct = [
+            subprocess.run([exe, abort_case, path], env=verify_env, capture_output=True, timeout=30)
+            for path in ("oracle", "direct")
+        ]
+        norm_o = re.sub(rb"MlfEnv (?:0x)?[0-9a-fA-F]+", b"MlfEnv <ADDR>", oracle.stderr)
+        norm_d = re.sub(rb"MlfEnv (?:0x)?[0-9a-fA-F]+", b"MlfEnv <ADDR>", direct.stderr)
+        if (oracle.returncode == 0 or oracle.returncode != direct.returncode
+                or b"MLF_GC_VERIFY FAIL: non-standalone MlfEnv <ADDR>" not in norm_o
+                or oracle.stdout != direct.stdout or norm_o != norm_d):
+            raise ValueError(f"wrong abort failure for {abort_case}: {oracle} / {direct}")
     for level, block in ((1, 0), (1, 2), (2, 0), (2, 1), (2, 2), (2, 4)):
         enabled = block > 0
         env = dict(os.environ, MLF_GC_VERIFY=str(level), MLF_GC_STATS="1", MLF_NURSERY_MB="1",

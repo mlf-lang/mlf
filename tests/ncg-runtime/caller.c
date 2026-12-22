@@ -61,6 +61,15 @@ extern V *fixture_unary_fold_113_0(void), *fixture_unary_fold_114_0(void), *fixt
 extern V *fixture_unary_fold_113_neg1(void), *fixture_unary_fold_115_neg1(void), *fixture_unary_fold_98_surr(void);
 extern V *fixture_lsr_imm1(V *), *fixture_lsr_imm2(V *);
 extern V *fixture_str_code_reg(V *, V *), *fixture_str_code_imm0(V *), *fixture_str_code_imm2(V *);
+extern V *fixture_small_cmp_lt(V *, V *), *fixture_small_cmp_gt(V *, V *);
+extern V *fixture_small_code_ops(V *, V *);
+extern V *fixture_small_lsr_k0(V *, V *), *fixture_small_lsr_k1(V *, V *);
+extern V *fixture_small_lsr_k2(V *, V *), *fixture_small_lsr_k63(V *, V *);
+extern V *fixture_small_asr_k0(V *, V *), *fixture_small_asr_k63(V *, V *);
+extern V *fixture_small_rem_neg_div2(V *, V *), *fixture_small_rem_div_neg2(V *, V *);
+extern V *fixture_small_rem_min_neg1(V *, V *), *fixture_small_rem_zero(V *, V *);
+extern V *fixture_small_bitcounts(V *, V *), *fixture_small_char_check(V *, V *);
+extern V *fixture_small_str_code(V *, V *, V *), *fixture_small_eq_same_unknown(V *);
 
 static V *small(int64_t x) {
     return (V *)(uintptr_t)(2 * x + 1);
@@ -352,10 +361,30 @@ static void compare_bytes(void) {
             assert(mlf_truth(eq_string(va, vb)) && cmp_string(va, vb) == small(0));
             pb[len - 1] = (char)(pa[len - 1] + 1);
             assert(!mlf_truth(eq_string(va, vb)) && cmp_string(va, vb) == small(-1) && cmp_string(vb, va) == small(1));
+            /* Unequal-length prefix ending right at guard page (no over-read). */
+            if (len > 1) {
+                char *pa2 = region + psz - len - 64;
+                char *pb2 = region + psz - (len - 1);
+                for (size_t k = 0; k < len; ++k) pa2[k] = (char)(0x41 + (k % 26));
+                memcpy(pb2, pa2, len - 1);
+                sa.len = len; sa.bytes = pa2;
+                sb.len = len - 1; sb.bytes = pb2;
+                assert(!mlf_truth(eq_string(va, vb)) && cmp_string(va, vb) == small(1) && cmp_string(vb, va) == small(-1));
+            }
         }
         assert(munmap(region, 2 * psz) == 0);
     }
 #endif
+    /* Explicit length-9 diff at offset 8 (catches double +1 transition bug from loop8 -> loop1). */
+    {
+        V *a9 = mlf_string("01234567A", 9), *b9 = mlf_string("01234567B", 9);
+        assert(!mlf_truth(eq_string(a9, b9)));
+        assert(cmp_string(a9, b9) == small(-1) && cmp_string(b9, a9) == small(1));
+        V *a9_0 = mlf_string("A12345678", 9), *b9_0 = mlf_string("B12345678", 9);
+        assert(cmp_string(a9_0, b9_0) == small(-1) && cmp_string(b9_0, a9_0) == small(1));
+        V *a1 = mlf_string("x", 1), *b2 = mlf_string("xy", 2);
+        assert(cmp_string(a1, b2) == small(-1) && cmp_string(b2, a1) == small(1));
+    }
 }
 
 extern V *st_return(V *) MLF_ASM("mlf.st.return");
@@ -937,6 +966,15 @@ static void invalid(const char *name, int direct) {
         count ^= (size_t)1u << 32;
         memcpy(empty, &count, sizeof count);
         if (direct) apply2(prim, s, s); else mlf_apply2(prim, s, s);
+    } else if (!strcmp(name, "apply2-wrong-magic-word")) {
+        /* Exact buggy decimal constant from earlier memo draft (0xC54E54E35F8E0000):
+         * must be rejected by mlf.apply.2 and abort identically to C under VERIFY>=1. */
+        V *s = mlf_string("abc", 3);
+        V *prim = mlf_primitive(50);
+        MlfEnv *empty = mlf_env_new(0);
+        uint64_t bad = UINT64_C(0xC54E54E35F8E0000);
+        memcpy(empty, &bad, sizeof bad);
+        if (direct) apply2(prim, s, s); else mlf_apply2(prim, s, s);
     } else if (!strcmp(name, "apply2-corrupt-env-lo")) {
         V *s = mlf_string("abc", 3);
         V *prim = mlf_primitive(50);
@@ -948,16 +986,52 @@ static void invalid(const char *name, int direct) {
         count = (count & ~((size_t)UINT32_MAX)) | (size_t)2u;
         memcpy(empty, &count, sizeof count);
         if (direct) apply2(prim, s, s); else mlf_apply2(prim, s, s);
+    } else if (!strcmp(name, "apply2-diff-addr-bad-lo")) {
+        /* Same high magic header at a different env address with count=2: must
+         * fall back to C and fail cleanly with "primitive arity mismatch". */
+        V *s = mlf_string("abc", 3);
+        struct __attribute__((aligned(16))) {
+            uint64_t count;
+        } alt_env = { (UINT64_C(0xC54E5601) << 32) | 2u };
+        struct __attribute__((aligned(16))) {
+            uint64_t hdr;
+            uint64_t code;
+            void *env;
+            uint64_t pad;
+        } fake_prim = { 10u, 50u, &alt_env, 0u };
+        V *p = (V *)((char *)&fake_prim + 8);
+        if (direct) apply2(p, s, s); else mlf_apply2(p, s, s);
     } else if (!strcmp(name, "eqstr-same-nonstring")) {
         if (direct) eq_string(small(7), small(7)); else mlf_prim2(12, small(7), small(7));
     } else if (!strcmp(name, "cmpstr-same-nonstring")) {
         if (direct) cmp_string(small(7), small(7)); else mlf_prim2(50, small(7), small(7));
+    } else if (!strcmp(name, "eqstr-same-boxed-nonstring")) {
+        V *one = fixture_one();
+        if (direct) eq_string(one, one); else mlf_prim2(12, one, one);
+    } else if (!strcmp(name, "cmpstr-same-boxed-nonstring")) {
+        V *one = fixture_one();
+        if (direct) cmp_string(one, one); else mlf_prim2(50, one, one);
     } else if (!strcmp(name, "eqstr-left-err")) {
         V *r = thunk(busy_again, NULL);
         if (direct) eq_string(small(7), r); else mlf_prim2(12, small(7), r);
     } else if (!strcmp(name, "cmpstr-left-err")) {
         V *r = thunk(busy_again, NULL);
         if (direct) cmp_string(small(7), r); else mlf_prim2(50, small(7), r);
+    } else if (!strcmp(name, "small-rem-zero")) {
+        V *s = mlf_string("abc", 3);
+        if (direct) fixture_small_rem_zero(s, small(0)); else mlf_prim2(16, small('a'), small(0));
+    } else if (!strcmp(name, "small-char-neg")) {
+        V *a = mlf_string("a", 1), *b = mlf_string("b", 1);
+        if (direct) fixture_small_char_check(a, b); else mlf_prim1(98, small(-1));
+    } else if (!strcmp(name, "small-str-neg")) {
+        V *s = mlf_string("xyz", 3), *a = mlf_string("a", 1), *b = mlf_string("b", 1);
+        if (direct) fixture_small_str_code(s, a, b); else mlf_string_code_at(s, small(-1));
+    } else if (!strcmp(name, "small-str-oob")) {
+        V *s = mlf_string("x", 1), *a = mlf_string("b", 1), *b = mlf_string("a", 1);
+        if (direct) fixture_small_str_code(s, a, b); else mlf_string_code_at(s, small(1));
+    } else if (!strcmp(name, "small-eq-same-bool")) {
+        V *b = mlf_boolean(1);
+        if (direct) fixture_small_eq_same_unknown(b); else mlf_eq_int(b, b);
     } else if (!strcmp(name, "unary-char-neg")) {
         if (direct) fixture_unary_98(small(-1)); else mlf_prim1(98, small(-1));
     } else if (!strcmp(name, "unary-char-high")) {
@@ -997,9 +1071,12 @@ static void invalid(const char *name, int direct) {
         if (direct) fixture_str_code_reg(s, mlf_boolean(1)); else mlf_string_code_at(s, mlf_boolean(1));
     } else if (!strcmp(name, "spec-str-bad-str")) {
         if (direct) fixture_str_code_reg(small(7), small(0)); else mlf_string_code_at(small(7), small(0));
-    } else {
+    } else if (!strcmp(name, "bounds")) {
         V *value = pair(91,small(1),small(2));
         if (direct) fixture_slot(value); else mlf_field(value,2);
+    } else {
+        fprintf(stderr, "unknown invalid test case: %s\n", name);
+        abort();
     }
 }
 
@@ -1016,6 +1093,24 @@ static V *gc_then_inner(MlfEnv *env, V *arg) {
 static V *gc_first_stage(MlfEnv *env, V *a0) {
     (void)env;
     for (int i = 0; i < 4000; ++i) (void)pair(95, small(i), small(-i));
+    mlf_gc_collect();
+    return closure1(gc_then_inner, a0);
+}
+
+static V *gc_first_stage_compact(MlfEnv *env, V *a0) {
+    V *cap = (V *)word(env, 1);
+    for (int i = 0; i < 4000; ++i) (void)pair(95, small(i), small(-i));
+    mlf_gc_collect();
+    return closure1(gc_then_inner, mlf_add_int(cap, a0));
+}
+
+static V *multi2_env_enter(MlfEnv *env, V *a0, V *a1) {
+    return mlf_add_int(mlf_add_int(mlf_env_get(env, 0), a0), a1);
+}
+
+static V *multi3_gc_step0(MlfEnv *env, V *a0) {
+    (void)env;
+    for (int i = 0; i < 4000; ++i) (void)pair(96, small(i), small(-i));
     mlf_gc_collect();
     return closure1(gc_then_inner, a0);
 }
@@ -1086,11 +1181,42 @@ static void apply_fast_tests(void) {
     V *m3_partial = apply2(m3, small(10), small(20));
     assert(apply1(m3_partial, small(12)) == small(42));
 
-    /* GC inside first callback while a1 is a fresh young unary cell. */
+    /* GC inside first callback while a1 is a fresh young unary cell:
+     * exercises standard CLOSURE (fn-6 == 0), compact CLOSURE (fn-6 != 0),
+     * and CLOSURE_MULTI arity > 2, plus CLOSURE_MULTI arity 2 with non-null env. */
     V *curried_gc = closure(gc_first_stage, NULL);
+    V *compact_gc = closure1(gc_first_stage_compact, small(5));
+    static const MlfMultiDesc desc3_gc = {3, {.enter3 = multi3_enter}};
+    V *multi3_gc = mlf_closure_multi(multi3_gc_step0, NULL, &desc3_gc);
     for (int i = 0; i < 6; ++i) {
         V *young_a1 = unary(88, small(100 + i));
         assert(apply2(curried_gc, small(23), young_a1) == small(123 + i));
+        V *young_a2 = unary(89, small(200 + i));
+        assert(apply2(compact_gc, small(17), young_a2) == small(222 + i));
+        V *young_a3 = unary(90, small(300 + i));
+        assert(apply2(multi3_gc, small(11), young_a3) == small(311 + i));
+    }
+    MlfEnv *m2_env = mlf_env_new(1);
+    mlf_env_set(m2_env, 0, small(100));
+    static const MlfMultiDesc desc2_env = {2, {.enter2 = multi2_env_enter}};
+    V *m2_with_env = mlf_closure_multi(fixture_identity, m2_env, &desc2_env);
+    assert(apply2(m2_with_env, small(19), small(23)) == small(142));
+
+    /* Same-header different-address standalone empty env on PRIMITIVE(50):
+     * pointer inequality falls back to C mlf_apply2 and still computes exact result. */
+    {
+        struct __attribute__((aligned(16))) {
+            uint64_t count;
+        } alt_env = { UINT64_C(0xC54E5601) << 32 };
+        struct __attribute__((aligned(16))) {
+            uint64_t hdr;
+            uint64_t code;
+            void *env;
+            uint64_t pad;
+        } alt_prim = { 10u, 50u, &alt_env, 0u };
+        V *ap = (V *)((char *)&alt_prim + 8);
+        V *x = mlf_string("alpha", 5), *y = mlf_string("beta", 4);
+        assert(apply2(ap, x, y) == small(-1) && apply2(ap, y, x) == small(1) && apply2(ap, x, x) == small(0));
     }
 
     /* Hot binary primitives (50=compare.string, 10=eq.int, 12=eq.string) vs C oracle. */
@@ -1726,6 +1852,64 @@ static void pr3c1_fastpath_tests(void) {
     assert(fixture_str_code_imm2(thunk(deferred_ascii_str, NULL)) == small('z'));
 }
 
+static void pr3e1_smallint_tests(void) {
+    V *sa = mlf_string("alpha", 5), *sb = mlf_string("beta", 4);
+    /* Post-compare.string < 0 / > 0 fused SmallInt branches. */
+    assert(fixture_small_cmp_lt(sa, sb) == small(1));
+    assert(fixture_small_cmp_lt(sa, sa) == small(0));
+    assert(fixture_small_cmp_lt(sb, sa) == small(0));
+    assert(fixture_small_cmp_gt(sb, sa) == small(1));
+    assert(fixture_small_cmp_gt(sa, sa) == small(0));
+    assert(fixture_small_cmp_gt(sa, sb) == small(0));
+
+    /* Chained stringCodeAt -> AND -> OR -> XOR -> ASR -> LSR(2) -> REM(7). */
+    V *ascii = mlf_string("AZaz09", 6);
+    for (int64_t i = 0; i < 6; ++i) {
+        int64_t c = (unsigned char)"AZaz09"[i];
+        int64_t exp = ((((((c & 127) | 256) ^ 85) >> 1) >> 2) % 7);
+        assert(fixture_small_code_ops(ascii, small(i)) == small(exp));
+    }
+
+    /* Shifts on known-SmallInt (-1, 0, 1): LSR k=1 MUST box (-1)>>>1 = 2^63-1! */
+    assert(fixture_small_lsr_k0(sa, sb) == small(-1));
+    assert(fixture_small_lsr_k0(sa, sa) == small(0));
+    assert(fixture_small_lsr_k0(sb, sa) == small(1));
+    V *lsr1_neg1 = fixture_small_lsr_k1(sa, sb);
+    assert(((uintptr_t)lsr1_neg1 & 15) == 8 && word(lsr1_neg1, 0) == (uint64_t)INT64_MAX);
+    assert(fixture_small_lsr_k1(sa, sa) == small(0));
+    assert(fixture_small_lsr_k1(sb, sa) == small(0));
+    assert(fixture_small_lsr_k2(sa, sb) == small((INT64_C(1) << 62) - 1));
+    assert(fixture_small_lsr_k63(sa, sb) == small(1));
+    assert(fixture_small_lsr_k63(sb, sa) == small(0));
+    assert(fixture_small_asr_k0(sa, sb) == small(-1));
+    assert(fixture_small_asr_k63(sa, sb) == small(-1));
+    assert(fixture_small_asr_k63(sb, sa) == small(0));
+
+    /* REM on known-SmallInt: -5 rem 2 == -1, 5 rem -2 == 1, -2^62 rem -1 == 0,
+     * plus boxed INT64_MIN rem -1 == 0 via fixture_lit_16. */
+    static const char bytes[] = {4, 5, 6, 7};
+    V *bs = mlf_string(bytes, 4);
+    assert(fixture_small_rem_neg_div2(bs, small(0)) == small(-1)); /* (-5) rem 2 == -1 */
+    assert(fixture_small_rem_neg_div2(bs, small(1)) == small(0));  /* (-6) rem 2 == 0 */
+    assert(fixture_small_rem_div_neg2(bs, small(1)) == small(1));  /* 5 rem (-2) == 1 */
+    assert(fixture_small_rem_div_neg2(bs, small(2)) == small(0));  /* 6 rem (-2) == 0 */
+    assert(fixture_small_rem_min_neg1(sa, sa) == small(0));        /* (-2^62) rem (-1) == 0 */
+    assert(fixture_lit_16(mlf_box_int64(INT64_MIN), small(0)) == small(0));
+
+    /* Straight-line UnaryBitCount on known-SmallInt (-1, 0, 1). */
+    assert(fixture_small_bitcounts(sa, sb) == small(0 + 0 + 64));
+    assert(fixture_small_bitcounts(sa, sa) == small(64 + 64 + 0));
+    assert(fixture_small_bitcounts(sb, sa) == small(63 + 0 + 1));
+
+    /* UnaryCharCode (98) on known-SmallInt valid values (0, 1). */
+    assert(fixture_small_char_check(sa, sa) == small(0));
+    assert(fixture_small_char_check(sb, sa) == small(1));
+
+    /* stringCodeAt with known-SmallInt index (0, 1) and skipped chkIdx. */
+    assert(fixture_small_str_code(ascii, sa, sa) == small('A'));
+    assert(fixture_small_str_code(ascii, sb, sa) == small('Z'));
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
     mlf_set_args(argc, argv);
@@ -1763,6 +1947,7 @@ int main(int argc, char **argv) {
     construct_wide_and_standard_tests();
     apply_fast_tests();
     pr3c1_fastpath_tests();
+    pr3e1_smallint_tests();
     rbp_gc_root_tests();
     puts("native runtime helpers passed");
     return 0;

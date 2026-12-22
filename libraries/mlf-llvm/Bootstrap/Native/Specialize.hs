@@ -11,6 +11,7 @@
 module Bootstrap.Native.Specialize where
 
 import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Native.Helpers as H
 import Bootstrap.Native.LowIR
@@ -76,6 +77,8 @@ sites =
           "mlf.force.deferred",
           "mlf.apply.1",
           "mlf.apply.2",
+          "mlf.apply.2.multi",
+          "mlf.apply.2.closure",
           "mlf.closure.multi.inline",
           "mlf_constructor",
           "mlf_constructor1",
@@ -89,11 +92,17 @@ sites =
           "mlf_boolean",
           "mlf_double",
           "mlf_string",
+          "mlf_string_code_at",
           "mlf_primitive",
           "mlf.length.string",
           "mlf.length.utf8",
           "mlf.eq.string",
-          "mlf.compare.string"
+          "mlf.compare.string",
+          "mlf.unary.97",
+          "mlf.unary.98",
+          "mlf.unary.113",
+          "mlf.unary.114",
+          "mlf.unary.115"
         ]
    in M.fromList compareString (L.concat [selected, captures True, captures False, L.map (\name -> (name, Ready)) known])
 
@@ -197,13 +206,51 @@ object site args = case site of
 -- force or scalar/field specialization while capping inline LTryBump growth.
 data Budget = Budget !Int !Int !Int
 
+-- Strict per-dominator facts: Ready (WHNF) and Small (tagged odd 63-bit Int)
+-- are kept strictly separate so forcing a register never marks the original
+-- thunk handle as Small, and non-int Ready values never enter Small.
+data Facts = Facts !(IntMap LowValue) !IntSet
+
+emptyFacts :: Facts
+emptyFacts = Facts IM.empty IS.empty
+
+markReady :: Int -> Facts -> Facts
+markReady dest (Facts known smalls) =
+  let k' = IM.insert dest (LReg dest) known
+   in seq k' (Facts k' smalls)
+
+markSmall :: Int -> Facts -> Facts
+markSmall dest (Facts known smalls) =
+  let k' = IM.insert dest (LReg dest) known
+      s' = IS.insert dest smalls
+   in seq k' (seq s' (Facts k' s'))
+
+isKnownSmall :: IntSet -> LowValue -> Bool
+isKnownSmall smalls value = case value of
+  LImm n -> andInt n 1 == 1
+  LReg r -> IS.member r smalls
+  _ -> False
+
+-- Helper/runtime names whose return value on every normal returning path is
+-- guaranteed by runtime/mlf_runtime_core.c to be a tagged SmallInt.
+smallReturningName :: String -> Bool
+smallReturningName name =
+  eqString name "mlf.compare.string"
+    || eqString name "mlf.code.string"
+    || eqString name "mlf_string_code_at"
+    || eqString name "mlf.unary.97"
+    || eqString name "mlf.unary.98"
+    || eqString name "mlf.unary.113"
+    || eqString name "mlf.unary.114"
+    || eqString name "mlf.unary.115"
+
 -- New value ids and labels are above every existing definition, including
 -- block parameters. Only original instructions are visited.
 data Stream = Stream (IntMap Bool) !Int !Int !Budget ![LowBlock]
 
-data RewriteDone = RewriteDone !Stream !(IntMap LowValue)
+data RewriteDone = RewriteDone !Stream !Facts
 
-data WalkState = WalkState !Stream !(IntMap (IntMap LowValue))
+data WalkState = WalkState !Stream !(IntMap Facts)
 
 -- This map is lazy. Functions with no candidate comparison branch
 -- never traverse the uses.
@@ -255,7 +302,7 @@ specializeWithBudget budget fn@(LowFunction name exported params results blocks)
         [] -> fn
         [only@(LowBlock entryLbl _ _ term)] ->
           if entryLbl >= 0 && L.all (\(LowEdge j _) -> j == entryLbl) (V.edges term)
-            then case rewriteBlockWith IM.empty start only of
+            then case rewriteBlockWith emptyFacts start only of
               RewriteDone nextSt _ -> finishStream nextSt
             else fn
         LowBlock entryLbl _ _ _ : _ -> case indexUniqueBlocks blocks of
@@ -272,15 +319,15 @@ specializeWithBudget budget fn@(LowFunction name exported params results blocks)
                           case IM.lookup lbl blockMap of
                             Nothing -> WalkState st exitMap
                             Just blk ->
-                              let inKnown =
+                              let inFacts =
                                     if lbl == entryLbl
-                                      then IM.empty
+                                      then emptyFacts
                                       else case IM.lookup lbl idomMap of
-                                        Just (V.DomLink _ idom) -> IM.findWithDefault IM.empty idom exitMap
-                                        Nothing -> IM.empty
-                               in case rewriteBlockWith inKnown st blk of
-                                    RewriteDone nextSt outKnown ->
-                                      let nextExit = seq outKnown (IM.insert lbl outKnown exitMap)
+                                        Just (V.DomLink _ idom) -> IM.findWithDefault emptyFacts idom exitMap
+                                        Nothing -> emptyFacts
+                               in case rewriteBlockWith inFacts st blk of
+                                    RewriteDone nextSt outFacts ->
+                                      let nextExit = seq outFacts (IM.insert lbl outFacts exitMap)
                                        in seq nextExit (WalkState nextSt nextExit)
                      in case L.foldlStrict visit (WalkState start IM.empty) rpoOrder of
                           WalkState doneSt _ -> finishStream doneSt
@@ -296,23 +343,24 @@ closeBlock (BlockHead label params rev) extra exit =
   LowBlock label params (revAppend rev extra) exit
 
 data RewriteStep
-  = KeepOp !(IntMap LowValue) !LowInst
-  | SplitAt !Stream !Int ![(Int, LowType)] !(IntMap LowValue) ![LowInst]
+  = KeepOp !Facts !LowInst
+  | EmitInline !Stream !Facts ![LowInst]
+  | SplitAt !Stream !Int ![(Int, LowType)] !Facts ![LowInst]
   | FinishBlock !RewriteDone
 
-rewriteBlockWith :: IntMap LowValue -> Stream -> LowBlock -> RewriteDone
-rewriteBlockWith inKnown stream (LowBlock label params ops term) =
-  rewrite stream label params [] inKnown ops term
+rewriteBlockWith :: Facts -> Stream -> LowBlock -> RewriteDone
+rewriteBlockWith inFacts stream (LowBlock label params ops term) =
+  rewrite stream label params [] inFacts ops term
 
-rewrite :: Stream -> Int -> [(Int, LowType)] -> [LowInst] -> IntMap LowValue -> [LowInst] -> LowTerm -> RewriteDone
-rewrite stream@(Stream uses base next budget@(Budget forceFuel scalarFuel allocFuel) done) label params rev known ops term =
+rewrite :: Stream -> Int -> [(Int, LowType)] -> [LowInst] -> Facts -> [LowInst] -> LowTerm -> RewriteDone
+rewrite stream@(Stream uses base next budget@(Budget forceFuel scalarFuel allocFuel) done) label params rev facts@(Facts known smalls) ops term =
   seq
-    known
+    facts
     ( let headBlk = BlockHead label params rev
           finish exit =
             let blk = LowBlock label params (revAppend rev []) exit
                 nextDone = blk : done
-             in seq blk (seq nextDone (RewriteDone (Stream uses base next budget nextDone) known))
+             in seq blk (seq nextDone (RewriteDone (Stream uses base next budget nextDone) facts))
        in case ops of
             [] -> case term of
               LTail (LSymbol name) [(LGc, x)] -> case M.lookup compareString name sites of
@@ -326,96 +374,113 @@ rewrite stream@(Stream uses base next budget@(Budget forceFuel scalarFuel allocF
                             fast = H.block next [] (LRet [x])
                             slow = H.block (next + 1) [] (LTail (LSymbol "mlf.force.deferred") [(LGc, x)])
                             nextBudget = Budget (forceFuel - 1) scalarFuel allocFuel
-                         in seq nextBudget (RewriteDone (Stream uses (base + 3) (next + 2) nextBudget (slow : fast : entry : done)) known)
+                         in seq nextBudget (RewriteDone (Stream uses (base + 3) (next + 2) nextBudget (slow : fast : entry : done)) facts)
                 _ -> finish term
               _ -> finish term
             inst : rest ->
               let stepTo step = case step of
-                    KeepOp facts op ->
+                    KeepOp nextFacts op ->
                       let nextRev = op : rev
-                       in seq facts (seq nextRev (rewrite stream label params nextRev facts rest term))
-                    SplitAt more join joinParams facts remaining ->
-                      seq facts (rewrite more join joinParams [] facts remaining term)
+                       in seq nextFacts (seq nextRev (rewrite stream label params nextRev nextFacts rest term))
+                    EmitInline more nextFacts emitted ->
+                      let nextRev = L.foldlStrict (\acc op -> op : acc) rev emitted
+                       in seq nextFacts (seq nextRev (rewrite more label params nextRev nextFacts rest term))
+                    SplitAt more join joinParams nextFacts remaining ->
+                      seq nextFacts (rewrite more join joinParams [] nextFacts remaining term)
                     FinishBlock res -> res
-                  keep facts op =
+                  keep nextFacts op =
                     let nextRev = op : rev
-                     in seq facts (seq nextRev (rewrite stream label params nextRev facts rest term))
-                  original = keep known inst
+                     in seq nextFacts (seq nextRev (rewrite stream label params nextRev nextFacts rest term))
+                  original = keep facts inst
                in case inst of
-                    LCopy dest LGc x -> case forced known x of
-                      Just ready -> keep (IM.insert dest ready known) inst
-                      Nothing -> original
+                    LCopy dest LGc x ->
+                      let nextKnown = case forced known x of
+                            Just ready -> IM.insert dest ready known
+                            Nothing -> known
+                          nextSmalls = if isKnownSmall smalls x then IS.insert dest smalls else smalls
+                          nextFacts = seq nextKnown (seq nextSmalls (Facts nextKnown nextSmalls))
+                       in keep nextFacts inst
                     LCall [(dest, LPtr)] (LSymbol name) [(LI64, LImm size)] ->
                       if size > 1 && size <= 4294967295 && eqString name "mlf_env_new"
                         then case initializeEnv dest size known 0 False (inst : rev) rest of
                           Nothing -> original
                           Just (Initialized output remaining) ->
-                            rewrite stream label params output known remaining term
+                            rewrite stream label params output facts remaining term
                         else original
                     LCall [(dest, LI64)] (LSymbol name) [(LGc, value)] ->
                       if eqString name "mlf_tag"
                         then case value of
                           LImm bits ->
                             if andInt bits 7 == 4
-                              then keep known (LCopy dest LI64 (LImm (unsignedShiftRInt bits 3)))
+                              then keep facts (LCopy dest LI64 (LImm (unsignedShiftRInt bits 3)))
                               else original
-                          _ -> if scalarFuel >= 3 then stepTo (readTag stream headBlk known dest value rest) else keep known (H.helperCall dest "mlf.tag" [value])
+                          _ -> if scalarFuel >= 3 then stepTo (readTag stream headBlk facts dest value rest) else keep facts (H.helperCall dest "mlf.tag" [value])
                         else original
                     LCall [(dest, LGc)] target@(LSymbol name) args -> case callSite name of
                       Nothing -> original
                       Just (IntegerEntry p) -> case args of
                         [(LGc, x), (LGc, y)] -> case Scalar.integerOp p of
-                          Just op -> stepTo (integerCall stream headBlk known dest target args p op x y rest term)
+                          Just op -> stepTo (integerCall stream headBlk facts dest target args p op x y rest term)
                           Nothing -> original
                         _ -> original
                       Just PrimitiveUnary -> case args of
                         [(LI64, LImm code), (LGc, x)] -> case IM.lookup code unaryOps of
-                          Just (p, op) -> stepTo (unaryCall stream headBlk known dest target args p op x rest)
+                          Just (p, op) -> stepTo (unaryCall stream headBlk facts dest target args p op x rest)
                           Nothing -> original
                         _ -> original
                       Just PrimitivePair -> case args of
                         [(LI64, LImm code), (LGc, x), (LGc, y)] -> case IM.lookup code integerOps of
-                          Just (p, op) -> stepTo (integerCall stream headBlk known dest target args p op x y rest term)
-                          Nothing -> original
+                          Just (p, op) -> stepTo (integerCall stream headBlk facts dest target args p op x y rest term)
+                          Nothing ->
+                            if code == 50
+                              then keep (markSmall dest facts) inst
+                              else original
                         _ -> original
                       Just Field -> case args of
                         [(LGc, obj), (LI64, ix)] ->
-                          let shared = keep known (H.helperCall dest "mlf.field" [obj, ix])
+                          let shared = keep facts (H.helperCall dest "mlf.field" [obj, ix])
                            in case (obj, ix) of
                                 (LReg r, LImm index) ->
                                   if scalarFuel >= 3 && fieldIndex index
-                                    then stepTo (readFields stream headBlk known r (dest, index) rest)
+                                    then stepTo (readFields stream headBlk facts r (dest, index) rest)
                                     else shared
                                 _ -> shared
                         _ -> original
                       Just StringCodeAt -> case args of
                         [(LGc, str), (LGc, ix)] ->
-                          stepTo (stringCodeAtCall stream headBlk known dest str ix rest)
+                          stepTo (stringCodeAtCall stream headBlk facts dest str ix rest)
                         _ -> original
                       Just Force -> case args of
                         [(LGc, x)] ->
-                          let facts = remember dest x known
+                          let nextKnown = remember dest x known
                            in case forced known x of
-                                Just result -> keep facts (LCopy dest LGc result)
+                                Just result ->
+                                  let nextSmalls = if isKnownSmall smalls result then IS.insert dest smalls else smalls
+                                      nextFacts = seq nextKnown (seq nextSmalls (Facts nextKnown nextSmalls))
+                                   in keep nextFacts (LCopy dest LGc result)
                                 Nothing ->
-                                  if forceFuel <= 0
-                                    then keep facts (H.helperCall dest "mlf.force" [x])
-                                    else
-                                      let join = next + 1
-                                          entry = closeBlock headBlk (H.readyTest base x) (LBranch (LReg (base + 2)) (LowEdge join [x]) (LowEdge next []))
-                                          fallback = H.helperCall (base + 3) "mlf.force.deferred" [x]
-                                          slow = H.block next [fallback] (LJump (LowEdge join [LReg (base + 3)]))
-                                          nextBudget = Budget (forceFuel - 1) scalarFuel allocFuel
-                                          more = Stream uses (base + 4) (next + 2) nextBudget (slow : entry : done)
-                                       in seq nextBudget (rewrite more join [(dest, LGc)] [] facts rest term)
+                                  let nextFacts = seq nextKnown (Facts nextKnown smalls)
+                                   in if forceFuel <= 0
+                                        then keep nextFacts (H.helperCall dest "mlf.force" [x])
+                                        else
+                                          let join = next + 1
+                                              entry = closeBlock headBlk (H.readyTest base x) (LBranch (LReg (base + 2)) (LowEdge join [x]) (LowEdge next []))
+                                              fallback = H.helperCall (base + 3) "mlf.force.deferred" [x]
+                                              slow = H.block next [fallback] (LJump (LowEdge join [LReg (base + 3)]))
+                                              nextBudget = Budget (forceFuel - 1) scalarFuel allocFuel
+                                              more = Stream uses (base + 4) (next + 2) nextBudget (slow : entry : done)
+                                           in seq nextBudget (rewrite more join [(dest, LGc)] [] nextFacts rest term)
                         _ -> original
                       Just site ->
-                        let facts = if readyResult site then IM.insert dest (LReg dest) known else known
+                        let nextFacts =
+                              if smallReturningName name
+                                then markSmall dest facts
+                                else if readyResult site then markReady dest facts else facts
                          in if allocFuel < 4
-                              then keep facts inst
+                              then keep nextFacts inst
                               else case object site args of
-                                Nothing -> keep facts inst
-                                Just obj -> stepTo (allocate stream headBlk known (Request dest target args obj) rest)
+                                Nothing -> keep nextFacts inst
+                                Just obj -> stepTo (allocate stream headBlk facts (Request dest target args obj) rest)
                     _ -> original
     )
 
@@ -486,8 +551,8 @@ callMember env (Member reg _ (Request _ target args _)) =
 -- At most six adjacent objects of at most 80 bytes each. Test that every
 -- start bit fits one bitmap word before performing any store. A miss uses
 -- the ordinary sequence of calls, so a partial batch is never visible.
-allocate :: Stream -> BlockHead -> IntMap LowValue -> Request -> [LowInst] -> RewriteStep
-allocate (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk known req rest =
+allocate :: Stream -> BlockHead -> Facts -> Request -> [LowInst] -> RewriteStep
+allocate (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk (Facts known smalls) req rest =
   case collect (L.min 6 (allocFuel - 3)) (base + 1) 0 req rest of
     (members, remaining) ->
       let count = L.length members
@@ -503,7 +568,8 @@ allocate (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) he
           raw = LReg base
           stores = L.concatMap (writeMember raw fastEnv) members
           calls = L.map (callMember slowEnv) members
-          facts = L.foldlStrict memberReady known members
+          nextKnown = L.foldlStrict memberReady known members
+          nextFacts = seq nextKnown (Facts nextKnown smalls)
           nextBudget = Budget forceFuel scalarFuel (allocFuel - 3 - count)
           more entry fast slow = Stream uses (base + 1 + 3 * count) (next + 3) nextBudget (slow : fast : entry : done)
        in case L.last members of
@@ -512,14 +578,14 @@ allocate (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) he
                   entry = closeBlock headBlk [] (LTryBump bytes mask next (next + 1))
                   fast = LowBlock next [(base, LPtr)] stores (LJump (LowEdge join fastResults))
                   slow = H.block (next + 1) calls (LJump (LowEdge join slowResults))
-               in seq nextBudget (SplitAt (more entry fast slow) join params facts remaining)
+               in seq nextBudget (SplitAt (more entry fast slow) join params nextFacts remaining)
 
 -- Constructor identities occupy bits 3..63 of a nullary immediate and
 -- bits 16..62 of a packed or wide heap header. A partial constructor,
 -- deferred cell or non-constructor must still go through the checked C
 -- operation. Never inspect a header until verifying the WHNF displacement.
-readTag :: Stream -> BlockHead -> IntMap LowValue -> Int -> LowValue -> [LowInst] -> RewriteStep
-readTag (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk known dest value rest =
+readTag :: Stream -> BlockHead -> Facts -> Int -> LowValue -> [LowInst] -> RewriteStep
+readTag (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk facts dest value rest =
   let r i = LReg (base + i)
       join = next + 4
       result i = LowEdge join [r i]
@@ -563,7 +629,7 @@ readTag (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) hea
           (LJump (result 10))
       nextBudget = Budget forceFuel (scalarFuel - 3) allocFuel
       more = Stream uses (base + 11) (next + 5) nextBudget (slow : inspect : heap : immediate : entry : done)
-   in seq nextBudget (SplitAt more join [(dest, LI64)] known rest)
+   in seq nextBudget (SplitAt more join [(dest, LI64)] facts rest)
 
 -- Cap offsets at the naturally scaled addressing range. Larger or dynamic
 -- indices continue to use the original checked field operation.
@@ -584,8 +650,8 @@ collectFields source room rev ops =
               else stop
           _ -> stop
 
-readFields :: Stream -> BlockHead -> IntMap LowValue -> Int -> (Int, Int) -> [LowInst] -> RewriteStep
-readFields (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk known source first rest =
+readFields :: Stream -> BlockHead -> Facts -> Int -> (Int, Int) -> [LowInst] -> RewriteStep
+readFields (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk facts source first rest =
   case collectFields source 7 [first] rest of
     (fields, remaining) ->
       let value = LReg source
@@ -642,7 +708,7 @@ readFields (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) 
           nextBudget = Budget forceFuel (scalarFuel - 3) allocFuel
           more = Stream uses (result count) (next + 4) nextBudget (slow : fast : check : entry : done)
           params = L.map (\(dest, _) -> (dest, LGc)) fields
-       in seq nextBudget (SplitAt more join params known remaining)
+       in seq nextBudget (SplitAt more join params facts remaining)
 
 -- mlf_env_new registers every old allocation as FRESH_OLD_ENV, whose
 -- entire slot range the next minor GC scans. Until the first intervening
@@ -685,10 +751,10 @@ inlineBoxedBinary p = case p of
   PUnsignedShiftRInt -> True
   _ -> False
 
-stringCodeAtCall :: Stream -> BlockHead -> IntMap LowValue -> Int -> LowValue -> LowValue -> [LowInst] -> RewriteStep
-stringCodeAtCall (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk known dest str ix rest =
-  let facts = IM.insert dest (LReg dest) known
-      shared = KeepOp facts (H.helperCall dest "mlf.code.string" [str, ix])
+stringCodeAtCall :: Stream -> BlockHead -> Facts -> Int -> LowValue -> LowValue -> [LowInst] -> RewriteStep
+stringCodeAtCall (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk facts@(Facts _ smalls) dest str ix rest =
+  let nextFacts = markSmall dest facts
+      shared = KeepOp nextFacts (H.helperCall dest "mlf.code.string" [str, ix])
       r i = LReg (base + i)
       validImmIx v = andInt v 1 == 1 && v >= 0
    in if scalarFuel < 3
@@ -745,65 +811,120 @@ stringCodeAtCall (Stream uses base next (Budget forceFuel scalarFuel allocFuel) 
                       slow = H.block slowLbl [R.runtimeCall (base + 16) "mlf_string_code_at" [str, ix]] (LJump (LowEdge join [r 16]))
                       nextBudget = Budget forceFuel (scalarFuel - 3) allocFuel
                       more = Stream uses (base + 17) (next + 6) nextBudget (slow : loadByte : chkBounds : chkAscii : chkTag : entry : done)
-                   in seq nextBudget (SplitAt more join [(dest, LGc)] facts rest)
+                   in seq nextBudget (SplitAt more join [(dest, LGc)] nextFacts rest)
                 else shared
             LReg _ ->
-              let slowLbl = next + 5
-                  join = next + 6
-                  entry =
-                    closeBlock
-                      headBlk
-                      [ LUnary base LI64 (LBitcast LGc) str,
-                        LBin (base + 1) LI64 LAnd (r 0) (LImm 15),
-                        LCmp (base + 2) LI64 LEq (r 1) (LImm 8)
-                      ]
-                      (H.branch (base + 2) next slowLbl)
-                  chkTag =
-                    H.block
-                      next
-                      [ LLoad (base + 3) LI8 str (-8),
-                        LCmp (base + 4) LI8 LEq (r 3) (LImm 8)
-                      ]
-                      (H.branch (base + 4) (next + 1) slowLbl)
-                  chkAscii =
-                    H.block
-                      (next + 1)
-                      [ LLoad (base + 5) LPtr str 16,
-                        LCmp (base + 6) LPtr LEq (r 5) (LSymbol "mlf_ascii_string_indices")
-                      ]
-                      (H.branch (base + 6) (next + 2) slowLbl)
-                  chkIdx =
-                    H.block
-                      (next + 2)
-                      [ LUnary (base + 7) LI64 (LBitcast LGc) ix,
-                        LBin (base + 8) LI64 LAnd (r 7) (LImm 1),
-                        LCmp (base + 9) LI64 LNe (r 8) (LImm 0)
-                      ]
-                      (H.branch (base + 9) (next + 3) slowLbl)
-                  chkBounds =
-                    H.block
-                      (next + 3)
-                      [ LBin (base + 10) LI64 LAShr (r 7) (LImm 1),
-                        LLoad (base + 11) LI64 str 0,
-                        LCmp (base + 12) LI64 LULt (r 10) (r 11)
-                      ]
-                      (H.branch (base + 12) (next + 4) slowLbl)
-                  loadByte =
-                    H.block
-                      (next + 4)
-                      ( L.append
-                          [ LLoad (base + 13) LPtr str 8,
-                            LBin (base + 14) LPtr LAdd (r 13) (r 10),
-                            LLoad (base + 15) LI8 (r 14) 0,
-                            LUnary (base + 16) LI64 (LZExt LI8) (r 15)
+              if isKnownSmall smalls ix
+                then -- When ix is already proven SmallInt, omit the low-bit test
+                -- block while retaining bitcast, signed decode, and unsigned
+                -- bounds check in chkBounds before any payload access.
+
+                  let slowLbl = next + 4
+                      join = next + 5
+                      entry =
+                        closeBlock
+                          headBlk
+                          [ LUnary base LI64 (LBitcast LGc) str,
+                            LBin (base + 1) LI64 LAnd (r 0) (LImm 15),
+                            LCmp (base + 2) LI64 LEq (r 1) (LImm 8)
                           ]
-                          (H.tagInt (base + 17) (r 16))
-                      )
-                      (LJump (LowEdge join [r 19]))
-                  slow = H.block slowLbl [R.runtimeCall (base + 20) "mlf_string_code_at" [str, ix]] (LJump (LowEdge join [r 20]))
-                  nextBudget = Budget forceFuel (scalarFuel - 3) allocFuel
-                  more = Stream uses (base + 21) (next + 7) nextBudget (slow : loadByte : chkBounds : chkIdx : chkAscii : chkTag : entry : done)
-               in seq nextBudget (SplitAt more join [(dest, LGc)] facts rest)
+                          (H.branch (base + 2) next slowLbl)
+                      chkTag =
+                        H.block
+                          next
+                          [ LLoad (base + 3) LI8 str (-8),
+                            LCmp (base + 4) LI8 LEq (r 3) (LImm 8)
+                          ]
+                          (H.branch (base + 4) (next + 1) slowLbl)
+                      chkAscii =
+                        H.block
+                          (next + 1)
+                          [ LLoad (base + 5) LPtr str 16,
+                            LCmp (base + 6) LPtr LEq (r 5) (LSymbol "mlf_ascii_string_indices")
+                          ]
+                          (H.branch (base + 6) (next + 2) slowLbl)
+                      chkBounds =
+                        H.block
+                          (next + 2)
+                          [ LUnary (base + 7) LI64 (LBitcast LGc) ix,
+                            LBin (base + 8) LI64 LAShr (r 7) (LImm 1),
+                            LLoad (base + 9) LI64 str 0,
+                            LCmp (base + 10) LI64 LULt (r 8) (r 9)
+                          ]
+                          (H.branch (base + 10) (next + 3) slowLbl)
+                      loadByte =
+                        H.block
+                          (next + 3)
+                          ( L.append
+                              [ LLoad (base + 11) LPtr str 8,
+                                LBin (base + 12) LPtr LAdd (r 11) (r 8),
+                                LLoad (base + 13) LI8 (r 12) 0,
+                                LUnary (base + 14) LI64 (LZExt LI8) (r 13)
+                              ]
+                              (H.tagInt (base + 15) (r 14))
+                          )
+                          (LJump (LowEdge join [r 17]))
+                      slow = H.block slowLbl [R.runtimeCall (base + 18) "mlf_string_code_at" [str, ix]] (LJump (LowEdge join [r 18]))
+                      nextBudget = Budget forceFuel (scalarFuel - 3) allocFuel
+                      more = Stream uses (base + 19) (next + 6) nextBudget (slow : loadByte : chkBounds : chkAscii : chkTag : entry : done)
+                   in seq nextBudget (SplitAt more join [(dest, LGc)] nextFacts rest)
+                else
+                  let slowLbl = next + 5
+                      join = next + 6
+                      entry =
+                        closeBlock
+                          headBlk
+                          [ LUnary base LI64 (LBitcast LGc) str,
+                            LBin (base + 1) LI64 LAnd (r 0) (LImm 15),
+                            LCmp (base + 2) LI64 LEq (r 1) (LImm 8)
+                          ]
+                          (H.branch (base + 2) next slowLbl)
+                      chkTag =
+                        H.block
+                          next
+                          [ LLoad (base + 3) LI8 str (-8),
+                            LCmp (base + 4) LI8 LEq (r 3) (LImm 8)
+                          ]
+                          (H.branch (base + 4) (next + 1) slowLbl)
+                      chkAscii =
+                        H.block
+                          (next + 1)
+                          [ LLoad (base + 5) LPtr str 16,
+                            LCmp (base + 6) LPtr LEq (r 5) (LSymbol "mlf_ascii_string_indices")
+                          ]
+                          (H.branch (base + 6) (next + 2) slowLbl)
+                      chkIdx =
+                        H.block
+                          (next + 2)
+                          [ LUnary (base + 7) LI64 (LBitcast LGc) ix,
+                            LBin (base + 8) LI64 LAnd (r 7) (LImm 1),
+                            LCmp (base + 9) LI64 LNe (r 8) (LImm 0)
+                          ]
+                          (H.branch (base + 9) (next + 3) slowLbl)
+                      chkBounds =
+                        H.block
+                          (next + 3)
+                          [ LBin (base + 10) LI64 LAShr (r 7) (LImm 1),
+                            LLoad (base + 11) LI64 str 0,
+                            LCmp (base + 12) LI64 LULt (r 10) (r 11)
+                          ]
+                          (H.branch (base + 12) (next + 4) slowLbl)
+                      loadByte =
+                        H.block
+                          (next + 4)
+                          ( L.append
+                              [ LLoad (base + 13) LPtr str 8,
+                                LBin (base + 14) LPtr LAdd (r 13) (r 10),
+                                LLoad (base + 15) LI8 (r 14) 0,
+                                LUnary (base + 16) LI64 (LZExt LI8) (r 15)
+                              ]
+                              (H.tagInt (base + 17) (r 16))
+                          )
+                          (LJump (LowEdge join [r 19]))
+                      slow = H.block slowLbl [R.runtimeCall (base + 20) "mlf_string_code_at" [str, ix]] (LJump (LowEdge join [r 20]))
+                      nextBudget = Budget forceFuel (scalarFuel - 3) allocFuel
+                      more = Stream uses (base + 21) (next + 7) nextBudget (slow : loadByte : chkBounds : chkIdx : chkAscii : chkTag : entry : done)
+                   in seq nextBudget (SplitAt more join [(dest, LGc)] nextFacts rest)
             _ -> shared
           _ -> shared
 
@@ -828,68 +949,102 @@ unaryLiteralResult op v =
          in Just (LImm (orInt (shiftLInt n 1) 1))
     else Nothing
 
-unaryCall :: Stream -> BlockHead -> IntMap LowValue -> Int -> LowValue -> [(LowType, LowValue)] -> Primitive -> H.UnaryOp -> LowValue -> [LowInst] -> RewriteStep
-unaryCall (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk known dest target args p op x rest =
-  let facts = IM.insert dest (LReg dest) known
+unaryCall :: Stream -> BlockHead -> Facts -> Int -> LowValue -> [(LowType, LowValue)] -> Primitive -> H.UnaryOp -> LowValue -> [LowInst] -> RewriteStep
+unaryCall (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk facts@(Facts _ smalls) dest target args p op x rest =
+  let nextFacts = markSmall dest facts
       r i = LReg (base + i)
    in case x of
         LImm v -> case unaryLiteralResult op v of
-          Just out -> KeepOp facts (LCopy dest LGc out)
-          Nothing -> KeepOp facts (LCall [(dest, LGc)] target args)
+          Just out -> KeepOp nextFacts (LCopy dest LGc out)
+          Nothing -> KeepOp nextFacts (LCall [(dest, LGc)] target args)
         LReg _ ->
-          if scalarFuel < 2
-            then KeepOp facts (H.helperCall dest (H.unaryName p) [x])
-            else case op of
-              H.UnaryCharCode ->
-                let join = next + 1
-                    entry =
-                      closeBlock
-                        headBlk
-                        [ LUnary base LI64 (LBitcast LGc) x,
-                          LBin (base + 1) LI64 LAnd (r 0) (LImm 1),
-                          LCmp (base + 2) LI64 LNe (r 1) (LImm 0),
-                          LCmp (base + 3) LI64 LULt (r 0) (LImm H.charCodeLimit),
-                          LBin (base + 4) LI1 LAnd (r 2) (r 3)
-                        ]
-                        (LBranch (r 4) (LowEdge join [x]) (LowEdge next []))
-                    slow = H.block next [LCall [(base + 5, LGc)] target args] (LJump (LowEdge join [r 5]))
-                    nextBudget = Budget forceFuel (scalarFuel - 2) allocFuel
-                    more = Stream uses (base + 6) (next + 2) nextBudget (slow : entry : done)
-                 in seq nextBudget (SplitAt more join [(dest, LGc)] facts rest)
-              H.UnaryBitCount un ->
-                let computeLbl = next + 4
-                    slowLbl = next + 5
-                    join = next + 6
-                    entry =
-                      closeBlock
-                        headBlk
-                        [ LUnary base LI64 (LBitcast LGc) x,
-                          LBin (base + 1) LI64 LAnd (r 0) (LImm 1),
-                          LCmp (base + 2) LI64 LNe (r 1) (LImm 0)
-                        ]
-                        (H.branch (base + 2) next (next + 1))
-                    fastSmall = H.block next [LBin (base + 3) LI64 LAShr (r 0) (LImm 1)] (LJump (LowEdge computeLbl [r 3]))
-                    chkWhnf =
-                      H.block
-                        (next + 1)
-                        [ LBin (base + 4) LI64 LAnd (r 0) (LImm 15),
-                          LCmp (base + 5) LI64 LEq (r 4) (LImm 8)
-                        ]
-                        (H.branch (base + 5) (next + 2) slowLbl)
-                    chkTag =
-                      H.block
-                        (next + 2)
-                        [ LLoad (base + 6) LI8 x (-8),
-                          LCmp (base + 7) LI8 LEq (r 6) (LImm 6)
-                        ]
-                        (H.branch (base + 7) (next + 3) slowLbl)
-                    loadBoxed = H.block (next + 3) [LLoad (base + 8) LI64 x 0] (LJump (LowEdge computeLbl [r 8]))
-                    compute = LowBlock computeLbl [(base + 9, LI64)] (LUnary (base + 10) LI64 un (r 9) : H.tagInt (base + 11) (r 10)) (LJump (LowEdge join [r 13]))
-                    slow = H.block slowLbl [LCall [(base + 14, LGc)] target args] (LJump (LowEdge join [r 14]))
-                    nextBudget = Budget forceFuel (scalarFuel - 2) allocFuel
-                    more = Stream uses (base + 15) (next + 7) nextBudget (slow : compute : loadBoxed : chkTag : chkWhnf : fastSmall : entry : done)
-                 in seq nextBudget (SplitAt more join [(dest, LGc)] facts rest)
-        _ -> KeepOp facts (LCall [(dest, LGc)] target args)
+          let xSmall = isKnownSmall smalls x
+           in case op of
+                H.UnaryCharCode ->
+                  if scalarFuel < 2
+                    then KeepOp nextFacts (H.helperCall dest (H.unaryName p) [x])
+                    else
+                      let join = next + 1
+                          (checkOps, condReg, slowReg, nextBase) =
+                            if xSmall
+                              then
+                                ( [ LUnary base LI64 (LBitcast LGc) x,
+                                    LCmp (base + 1) LI64 LULt (r 0) (LImm H.charCodeLimit)
+                                  ],
+                                  r 1,
+                                  base + 2,
+                                  base + 3
+                                )
+                              else
+                                ( [ LUnary base LI64 (LBitcast LGc) x,
+                                    LBin (base + 1) LI64 LAnd (r 0) (LImm 1),
+                                    LCmp (base + 2) LI64 LNe (r 1) (LImm 0),
+                                    LCmp (base + 3) LI64 LULt (r 0) (LImm H.charCodeLimit),
+                                    LBin (base + 4) LI1 LAnd (r 2) (r 3)
+                                  ],
+                                  r 4,
+                                  base + 5,
+                                  base + 6
+                                )
+                          entry = closeBlock headBlk checkOps (LBranch condReg (LowEdge join [x]) (LowEdge next []))
+                          slow = H.block next [LCall [(slowReg, LGc)] target args] (LJump (LowEdge join [LReg slowReg]))
+                          nextBudget = Budget forceFuel (scalarFuel - 2) allocFuel
+                          more = Stream uses nextBase (next + 2) nextBudget (slow : entry : done)
+                       in seq nextBudget (SplitAt more join [(dest, LGc)] nextFacts rest)
+                H.UnaryBitCount un ->
+                  if xSmall
+                    then
+                      if scalarFuel < 1
+                        then KeepOp nextFacts (H.helperCall dest (H.unaryName p) [x])
+                        else
+                          let emitted =
+                                [ LUnary base LI64 (LBitcast LGc) x,
+                                  LBin (base + 1) LI64 LAShr (r 0) (LImm 1),
+                                  LUnary (base + 2) LI64 un (r 1),
+                                  LBin (base + 3) LI64 LShl (r 2) (LImm 1),
+                                  LBin (base + 4) LI64 LOr (r 3) (LImm 1),
+                                  LUnary dest LGc (LBitcast LI64) (r 4)
+                                ]
+                              nextBudget = Budget forceFuel (scalarFuel - 1) allocFuel
+                              more = Stream uses (base + 5) next nextBudget done
+                           in seq nextBudget (EmitInline more nextFacts emitted)
+                    else
+                      if scalarFuel < 2
+                        then KeepOp nextFacts (H.helperCall dest (H.unaryName p) [x])
+                        else
+                          let computeLbl = next + 4
+                              slowLbl = next + 5
+                              join = next + 6
+                              entry =
+                                closeBlock
+                                  headBlk
+                                  [ LUnary base LI64 (LBitcast LGc) x,
+                                    LBin (base + 1) LI64 LAnd (r 0) (LImm 1),
+                                    LCmp (base + 2) LI64 LNe (r 1) (LImm 0)
+                                  ]
+                                  (H.branch (base + 2) next (next + 1))
+                              fastSmall = H.block next [LBin (base + 3) LI64 LAShr (r 0) (LImm 1)] (LJump (LowEdge computeLbl [r 3]))
+                              chkWhnf =
+                                H.block
+                                  (next + 1)
+                                  [ LBin (base + 4) LI64 LAnd (r 0) (LImm 15),
+                                    LCmp (base + 5) LI64 LEq (r 4) (LImm 8)
+                                  ]
+                                  (H.branch (base + 5) (next + 2) slowLbl)
+                              chkTag =
+                                H.block
+                                  (next + 2)
+                                  [ LLoad (base + 6) LI8 x (-8),
+                                    LCmp (base + 7) LI8 LEq (r 6) (LImm 6)
+                                  ]
+                                  (H.branch (base + 7) (next + 3) slowLbl)
+                              loadBoxed = H.block (next + 3) [LLoad (base + 8) LI64 x 0] (LJump (LowEdge computeLbl [r 8]))
+                              compute = LowBlock computeLbl [(base + 9, LI64)] (LUnary (base + 10) LI64 un (r 9) : H.tagInt (base + 11) (r 10)) (LJump (LowEdge join [r 13]))
+                              slow = H.block slowLbl [LCall [(base + 14, LGc)] target args] (LJump (LowEdge join [r 14]))
+                              nextBudget = Budget forceFuel (scalarFuel - 2) allocFuel
+                              more = Stream uses (base + 15) (next + 7) nextBudget (slow : compute : loadBoxed : chkTag : chkWhnf : fastSmall : entry : done)
+                           in seq nextBudget (SplitAt more join [(dest, LGc)] nextFacts rest)
+        _ -> KeepOp nextFacts (LCall [(dest, LGc)] target args)
 
 integerOps :: IntMap (Primitive, Scalar.ScalarOp)
 integerOps =
@@ -900,6 +1055,32 @@ smallLiteral :: LowValue -> Bool
 smallLiteral value = case value of
   LImm n -> andInt n 1 == 1
   _ -> False
+
+-- Operations on two SmallInts that cannot overflow or trap (total fast paths).
+-- LSR k=1 is explicitly excluded because (-1) >>> 1 = 2^63-1 overflows SmallInt.
+-- REM requires a nonzero odd literal divisor v /= 1 (so INT64_MIN / -2 = 2^62
+-- never traps on x86_64 IDIV and |remainder| < 2^62 fits SmallInt).
+isTotalSmallOp :: Scalar.ScalarOp -> LowValue -> Bool
+isTotalSmallOp op y = case op of
+  Scalar.Relation _ -> True
+  Scalar.Arithmetic LAnd -> True
+  Scalar.Arithmetic LOr -> True
+  Scalar.Arithmetic LXor -> True
+  Scalar.Arithmetic LAShr -> case y of
+    LImm v -> andInt v 1 == 1 && unsignedLtInt v 129
+    _ -> False
+  Scalar.Arithmetic LLShr -> case y of
+    LImm v -> andInt v 1 == 1 && (v == 1 || (v >= 5 && unsignedLtInt v 129))
+    _ -> False
+  Scalar.Arithmetic LSRem -> case y of
+    LImm v -> andInt v 1 == 1 && v /= 1
+    _ -> False
+  _ -> False
+
+isTotalSmallIntResult :: Scalar.ScalarOp -> Bool
+isTotalSmallIntResult op = case op of
+  Scalar.Relation _ -> False
+  _ -> True
 
 -- The signed 63-bit embedding preserves both signed and unsigned order.
 -- The low bit also stays set after AND and OR. XOR needs it restored.
@@ -938,9 +1119,9 @@ integerBits dest v = case v of
 -- integer flags instead. Keep the original checked call and its boolean
 -- test on the fallback path. Neither temporary can be live on an edge
 -- or in another block, including a loop back to this one. Exports ONLY
--- pre-fusion `known` (never leaking slow-only `dest`/`flag` or fast temps).
-comparisonBranch :: Stream -> BlockHead -> [LowInst] -> IntMap LowValue -> Int -> LowValue -> [(LowType, LowValue)] -> Primitive -> Scalar.ScalarOp -> LowValue -> LowValue -> LowValue -> LowValue -> [LowInst] -> LowTerm -> Maybe RewriteDone
-comparisonBranch (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk entryOps known dest target args p op x xBits y yBits rest term =
+-- pre-fusion `facts` (never leaking slow-only `dest`/`flag` or fast temps).
+comparisonBranch :: Stream -> BlockHead -> [LowInst] -> Facts -> Int -> LowValue -> [(LowType, LowValue)] -> Primitive -> Scalar.ScalarOp -> LowValue -> LowValue -> LowValue -> LowValue -> [LowInst] -> LowTerm -> Maybe RewriteDone
+comparisonBranch (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk entryOps facts dest target args p op x xBits y yBits rest term =
   case (op, rest, term) of
     (Scalar.Relation cmp, [test@(LCmp flag LGc LEq (LReg input) (LImm 6))], LBranch (LReg condition) yes no) ->
       let once r = IM.findWithDefault False r uses
@@ -957,62 +1138,178 @@ comparisonBranch (Stream uses base next (Budget forceFuel scalarFuel allocFuel) 
                   fast = H.block next [LCmp (base + 5) LI64 cmp xBits yBits] (LBranch (LReg (base + 5)) yes no)
                   slow = H.block (next + 1) [LCall [(dest, LGc)] target args, test] term
                   nextBudget = Budget forceFuel (scalarFuel - 2) allocFuel
-               in seq nextBudget (Just (RewriteDone (Stream uses nextReg nextLbl nextBudget (L.append (L.reverse boxedBlocks) (slow : fast : entry : done))) known))
+               in seq nextBudget (Just (RewriteDone (Stream uses nextReg nextLbl nextBudget (L.append (L.reverse boxedBlocks) (slow : fast : entry : done))) facts))
             else Nothing
     _ -> Nothing
 
-integerCall :: Stream -> BlockHead -> IntMap LowValue -> Int -> LowValue -> [(LowType, LowValue)] -> Primitive -> Scalar.ScalarOp -> LowValue -> LowValue -> [LowInst] -> LowTerm -> RewriteStep
-integerCall stream@(Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk known dest target args p op x y rest term =
-  let join = next + 2
-      facts = IM.insert dest (LReg dest) known
+-- Straight-line comparison branch when both operands are already proven
+-- SmallInt: zero extra blocks, zero slow call, exports pre-fusion `facts`.
+smallComparisonBranch :: Stream -> BlockHead -> ([LowInst], LowValue) -> ([LowInst], LowValue) -> Facts -> Int -> Scalar.ScalarOp -> [LowInst] -> LowTerm -> Maybe RewriteDone
+smallComparisonBranch (Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk ax by facts dest op rest term =
+  case (op, rest, term) of
+    (Scalar.Relation cmp, [LCmp flag LGc LEq (LReg input) (LImm 6)], LBranch (LReg condition) yes no) ->
+      let once r = IM.findWithDefault False r uses
+       in if input == dest && flag == condition && once dest && once flag
+            then
+              let ops = L.concat [L.fst ax, L.fst by, [LCmp (base + 2) LI64 cmp (L.snd ax) (L.snd by)]]
+                  entry = closeBlock headBlk ops (LBranch (LReg (base + 2)) yes no)
+                  nextBudget = Budget forceFuel (scalarFuel - 1) allocFuel
+               in seq nextBudget (Just (RewriteDone (Stream uses (base + 3) next nextBudget (entry : done)) facts))
+            else Nothing
+    _ -> Nothing
+
+integerCall :: Stream -> BlockHead -> Facts -> Int -> LowValue -> [(LowType, LowValue)] -> Primitive -> Scalar.ScalarOp -> LowValue -> LowValue -> [LowInst] -> LowTerm -> RewriteStep
+integerCall stream@(Stream uses base next (Budget forceFuel scalarFuel allocFuel) done) headBlk facts@(Facts _ smalls) dest target args p op x y rest term =
+  let readyFacts = markReady dest facts
+      xSmall = isKnownSmall smalls x
+      ySmall = isKnownSmall smalls y
+      bothSmall = xSmall && ySmall
       r i = LReg (base + i)
       ax = integerBits base x
       by = integerBits (base + 1) y
-      both =
-        if smallLiteral x
-          then ([], L.snd by)
-          else
-            if smallLiteral y
-              then ([], L.snd ax)
-              else ([LBin (base + 2) LI64 LAnd (L.snd ax) (L.snd by)], r 2)
-      test = [LBin (base + 3) LI64 LAnd (L.snd both) (LImm 1), LCmp (base + 4) LI64 LNe (r 3) (LImm 0)]
-      entryOps = L.concat [L.fst ax, L.fst by, L.fst both, test]
       guard = H.integerGuard op
       valid = case (guard, y) of
         (Just (LNe, n), LImm v) -> L.not (v == n)
         (Just (LULt, n), LImm v) -> unsignedLtInt v n
         _ -> True
-      checks = case (guard, y) of
-        (Just (cmp, limit), LReg _) ->
-          [H.block (next + 3) [LCmp (base + 13) LI64 cmp (L.snd by) (LImm limit)] (H.branch (base + 13) next (next + 1))]
-        _ -> []
-      boxedStartLbl = next + 3 + L.length checks
-      boxed =
-        if inlineBoxedBinary p
-          then H.emitBoxedBinary (base + 14) boxedStartLbl p op x (L.snd ax) y (L.snd by) (Left join) (next + 1)
-          else Nothing
-      (missTarget, nextReg, nextLbl, boxedBlocks) = case boxed of
-        Nothing -> (next + 1, base + 14, boxedStartLbl, [])
-        Just (H.BoxedEmit rEnd lEnd blks) -> (boxedStartLbl, rEnd, lEnd, blks)
-      entry = closeBlock headBlk entryOps (H.branch (base + 4) (if L.null checks then next else next + 3) missTarget)
-      success = LowEdge join [r 9]
-      failure = LowEdge (next + 1) []
-      fast = H.fastInteger next base op (L.snd ax) (L.snd by) success failure
-      slow = H.block (next + 1) [LCall [(base + 10, LGc)] target args] (LJump (LowEdge join [r 10]))
       fold = case (x, y) of
         (LImm i, LImm j) -> if smallLiteral x && smallLiteral y then literalResult op i j else Nothing
         _ -> Nothing
    in case fold of
-        Just v -> KeepOp facts (LCopy dest LGc v)
+        Just v ->
+          let foldFacts = if smallLiteral v then markSmall dest facts else readyFacts
+           in KeepOp foldFacts (LCopy dest LGc v)
         Nothing ->
           if L.not valid || (smallLiteral x && smallLiteral y)
-            then KeepOp facts (LCall [(dest, LGc)] target args)
+            then KeepOp readyFacts (LCall [(dest, LGc)] target args)
             else
-              if scalarFuel < 2
-                then KeepOp facts (H.helperCall dest (H.integerName p) [x, y])
-                else case comparisonBranch stream headBlk entryOps known dest target args p op x (L.snd ax) y (L.snd by) rest term of
-                  Just fused -> FinishBlock fused
-                  Nothing ->
-                    let nextBudget = Budget forceFuel (scalarFuel - 2) allocFuel
-                        more = Stream uses nextReg nextLbl nextBudget (L.append (L.reverse boxedBlocks) (slow : fast : L.append checks (entry : done)))
-                     in seq nextBudget (SplitAt more join [(dest, LGc)] facts rest)
+              if bothSmall && isTotalSmallOp op y
+                then
+                  let totalFacts = if isTotalSmallIntResult op then markSmall dest facts else readyFacts
+                   in if scalarFuel < 1
+                        then KeepOp totalFacts (H.helperCall dest (H.integerName p) [x, y])
+                        else case smallComparisonBranch stream headBlk ax by facts dest op rest term of
+                          Just fused -> FinishBlock fused
+                          Nothing ->
+                            let nextBudget = Budget forceFuel (scalarFuel - 1) allocFuel
+                                emitInline nextBase ops =
+                                  let more = Stream uses nextBase next nextBudget done
+                                   in seq nextBudget (EmitInline more totalFacts ops)
+                             in case op of
+                                  Scalar.Relation cmp ->
+                                    emitInline
+                                      (base + 3)
+                                      (L.concat [L.fst ax, L.fst by, [LCmp (base + 2) LI64 cmp (L.snd ax) (L.snd by), LSelect dest LGc (r 2) (LImm 6) (LImm 2)]])
+                                  Scalar.Arithmetic LAnd ->
+                                    emitInline
+                                      (base + 3)
+                                      (L.concat [L.fst ax, L.fst by, [LBin (base + 2) LI64 LAnd (L.snd ax) (L.snd by), LUnary dest LGc (LBitcast LI64) (r 2)]])
+                                  Scalar.Arithmetic LOr ->
+                                    emitInline
+                                      (base + 3)
+                                      (L.concat [L.fst ax, L.fst by, [LBin (base + 2) LI64 LOr (L.snd ax) (L.snd by), LUnary dest LGc (LBitcast LI64) (r 2)]])
+                                  Scalar.Arithmetic LXor ->
+                                    emitInline
+                                      (base + 4)
+                                      (L.concat [L.fst ax, L.fst by, [LBin (base + 2) LI64 LXor (L.snd ax) (L.snd by), LBin (base + 3) LI64 LOr (r 2) (LImm 1), LUnary dest LGc (LBitcast LI64) (r 3)]])
+                                  Scalar.Arithmetic LAShr -> case y of
+                                    LImm v ->
+                                      let k = shiftRInt v 1
+                                       in if k == 0
+                                            then emitInline base [LCopy dest LGc x]
+                                            else
+                                              emitInline
+                                                (base + 4)
+                                                (L.concat [L.fst ax, [LBin (base + 2) LI64 LAShr (L.snd ax) (LImm k), LBin (base + 3) LI64 LOr (r 2) (LImm 1), LUnary dest LGc (LBitcast LI64) (r 3)]])
+                                    _ -> panic "expected literal shift for total SmallInt LAShr"
+                                  Scalar.Arithmetic LLShr -> case y of
+                                    LImm v ->
+                                      let k = shiftRInt v 1
+                                       in if k == 0
+                                            then emitInline base [LCopy dest LGc x]
+                                            else
+                                              emitInline
+                                                (base + 6)
+                                                ( L.concat
+                                                    [ L.fst ax,
+                                                      [ LBin (base + 2) LI64 LAShr (L.snd ax) (LImm 1),
+                                                        LBin (base + 3) LI64 LLShr (r 2) (LImm k),
+                                                        LBin (base + 4) LI64 LShl (r 3) (LImm 1),
+                                                        LBin (base + 5) LI64 LOr (r 4) (LImm 1),
+                                                        LUnary dest LGc (LBitcast LI64) (r 5)
+                                                      ]
+                                                    ]
+                                                )
+                                    _ -> panic "expected literal shift for total SmallInt LLShr"
+                                  Scalar.Arithmetic LSRem -> case y of
+                                    LImm v ->
+                                      emitInline
+                                        (base + 5)
+                                        ( L.concat
+                                            [ L.fst ax,
+                                              [ LBin (base + 2) LI64 LSub (L.snd ax) (LImm 1),
+                                                LBin (base + 3) LI64 LSRem (r 2) (LImm (v - 1)),
+                                                LBin (base + 4) LI64 LOr (r 3) (LImm 1),
+                                                LUnary dest LGc (LBitcast LI64) (r 4)
+                                              ]
+                                            ]
+                                        )
+                                    _ -> panic "expected literal divisor for total SmallInt LSRem"
+                                  _ -> panic "unexpected total SmallInt integer op"
+                else
+                  if scalarFuel < 2
+                    then KeepOp readyFacts (H.helperCall dest (H.integerName p) [x, y])
+                    else
+                      if bothSmall
+                        then case (guard, y) of
+                          (Just (cmp, limit), LReg _) ->
+                            let join = next + 2
+                                entry = closeBlock headBlk (L.concat [L.fst ax, L.fst by, [LCmp (base + 13) LI64 cmp (L.snd by) (LImm limit)]]) (H.branch (base + 13) next (next + 1))
+                                fast = H.fastInteger next base op (L.snd ax) (L.snd by) (LowEdge join [r 9]) (LowEdge (next + 1) [])
+                                slow = H.block (next + 1) [LCall [(base + 10, LGc)] target args] (LJump (LowEdge join [r 10]))
+                                nextBudget = Budget forceFuel (scalarFuel - 2) allocFuel
+                                more = Stream uses (base + 14) (next + 3) nextBudget (slow : fast : entry : done)
+                             in seq nextBudget (SplitAt more join [(dest, LGc)] readyFacts rest)
+                          _ ->
+                            let slowLbl = next
+                                join = next + 1
+                                LowBlock _ _ fastOps fastTerm = H.fastInteger 0 base op (L.snd ax) (L.snd by) (LowEdge join [r 9]) (LowEdge slowLbl [])
+                                entry = closeBlock headBlk (L.concat [L.fst ax, L.fst by, fastOps]) fastTerm
+                                slow = H.block slowLbl [LCall [(base + 10, LGc)] target args] (LJump (LowEdge join [r 10]))
+                                nextBudget = Budget forceFuel (scalarFuel - 2) allocFuel
+                                more = Stream uses (base + 14) (next + 2) nextBudget (slow : entry : done)
+                             in seq nextBudget (SplitAt more join [(dest, LGc)] readyFacts rest)
+                        else
+                          let join = next + 2
+                              both =
+                                if xSmall
+                                  then ([], L.snd by)
+                                  else
+                                    if ySmall
+                                      then ([], L.snd ax)
+                                      else ([LBin (base + 2) LI64 LAnd (L.snd ax) (L.snd by)], r 2)
+                              test = [LBin (base + 3) LI64 LAnd (L.snd both) (LImm 1), LCmp (base + 4) LI64 LNe (r 3) (LImm 0)]
+                              entryOps = L.concat [L.fst ax, L.fst by, L.fst both, test]
+                              checks = case (guard, y) of
+                                (Just (cmp, limit), LReg _) ->
+                                  [H.block (next + 3) [LCmp (base + 13) LI64 cmp (L.snd by) (LImm limit)] (H.branch (base + 13) next (next + 1))]
+                                _ -> []
+                              boxedStartLbl = next + 3 + L.length checks
+                              boxed =
+                                if inlineBoxedBinary p
+                                  then H.emitBoxedBinary (base + 14) boxedStartLbl p op x (L.snd ax) y (L.snd by) (Left join) (next + 1)
+                                  else Nothing
+                              (missTarget, nextReg, nextLbl, boxedBlocks) = case boxed of
+                                Nothing -> (next + 1, base + 14, boxedStartLbl, [])
+                                Just (H.BoxedEmit rEnd lEnd blks) -> (boxedStartLbl, rEnd, lEnd, blks)
+                              entry = closeBlock headBlk entryOps (H.branch (base + 4) (if L.null checks then next else next + 3) missTarget)
+                              success = LowEdge join [r 9]
+                              failure = LowEdge (next + 1) []
+                              fast = H.fastInteger next base op (L.snd ax) (L.snd by) success failure
+                              slow = H.block (next + 1) [LCall [(base + 10, LGc)] target args] (LJump (LowEdge join [r 10]))
+                           in case comparisonBranch stream headBlk entryOps facts dest target args p op x (L.snd ax) y (L.snd by) rest term of
+                                Just fused -> FinishBlock fused
+                                Nothing ->
+                                  let nextBudget = Budget forceFuel (scalarFuel - 2) allocFuel
+                                      more = Stream uses nextReg nextLbl nextBudget (L.append (L.reverse boxedBlocks) (slow : fast : L.append checks (entry : done)))
+                                   in seq nextBudget (SplitAt more join [(dest, LGc)] readyFacts rest)
