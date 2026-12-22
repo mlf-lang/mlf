@@ -721,6 +721,149 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
         except ProcessLookupError:
             return True
 
+    @staticmethod
+    def _atomic_write_text(path: Path, text: str) -> None:
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
+    @staticmethod
+    def _atomic_write_snippet(path: Path, value_expr: str) -> str:
+        return (
+            f"_p = Path({str(path)!r}); "
+            f"_t = _p.with_name(f'.{{_p.name}}.{{os.getpid()}}.tmp'); "
+            f"_t.write_text({value_expr}, encoding='utf-8'); "
+            f"os.replace(_t, _p)"
+        )
+
+    @staticmethod
+    def _wait_nonempty_text(path: Path, *, timeout: float = 5.0) -> str:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.is_file():
+                try:
+                    text = path.read_text(encoding="utf-8").strip()
+                except FileNotFoundError:
+                    text = ""
+                if text:
+                    return text
+            time.sleep(0.01)
+        if path.is_file():
+            try:
+                text = path.read_text(encoding="utf-8").strip()
+            except FileNotFoundError:
+                text = ""
+            if text:
+                return text
+        return ""
+
+    def _wait_pid_file(self, path: Path, *, timeout: float = 5.0, proc=None, msg: str = "ready pid file") -> int:
+        def check_proc_alive():
+            if proc is not None and proc.poll() is not None:
+                self.fail(f"{msg}: driver exited prematurely with rc={proc.returncode} while waiting for PID file")
+
+        deadline = time.monotonic() + timeout
+        last_text = ""
+        while time.monotonic() < deadline:
+            check_proc_alive()
+            pid = None
+            if path.is_file():
+                try:
+                    last_text = path.read_text(encoding="utf-8").strip()
+                except FileNotFoundError:
+                    last_text = ""
+                if last_text.isdigit():
+                    candidate = int(last_text)
+                    if candidate > 0:
+                        pid = candidate
+            check_proc_alive()
+            if pid is not None:
+                return pid
+            time.sleep(0.01)
+        check_proc_alive()
+        if path.is_file():
+            try:
+                last_text = path.read_text(encoding="utf-8").strip()
+            except FileNotFoundError:
+                last_text = ""
+            if last_text.isdigit():
+                candidate = int(last_text)
+                if candidate > 0:
+                    check_proc_alive()
+                    return candidate
+        self.fail(f"{msg} did not publish a valid PID within {timeout}s (exists={path.is_file()}, content={last_text!r})")
+
+    def test_wait_pid_file_waits_past_empty_file_until_atomic_publish(self):
+        ready_file = self.root / "race-probe.pid"
+        ready_file.write_text("", encoding="utf-8")
+        saw_empty = threading.Event()
+        writer_errors = []
+        orig_read_text = Path.read_text
+
+        def spy_read_text(path_self, *args, **kwargs):
+            text = orig_read_text(path_self, *args, **kwargs)
+            if path_self == ready_file and text.strip() == "":
+                saw_empty.set()
+            return text
+
+        def publish():
+            try:
+                if not saw_empty.wait(timeout=2.0):
+                    raise RuntimeError("waiter never observed empty ready_file before timeout")
+                self._atomic_write_text(ready_file, str(os.getpid()))
+            except BaseException as exc:
+                writer_errors.append(exc)
+
+        writer = threading.Thread(target=publish)
+        writer.start()
+        try:
+            with patch.object(Path, "read_text", spy_read_text):
+                self.assertEqual(self._wait_pid_file(ready_file, timeout=2.0), os.getpid())
+        finally:
+            writer.join(timeout=2.0)
+        self.assertFalse(writer.is_alive(), "atomic publisher thread did not finish")
+        self.assertEqual(writer_errors, [], f"atomic publisher thread failed: {writer_errors}")
+
+    def test_wait_pid_file_fails_when_driver_exits_even_with_valid_pid_file(self):
+        # (1) Driver already exited (rc=1) while PID file already contains a valid PID -> MUST fail.
+        with self.subTest(case="already-exited-with-valid-pid"):
+            ready_file = self.root / "exited-valid.pid"
+            self._atomic_write_text(ready_file, str(os.getpid()))
+
+            class DeadProc:
+                returncode = 1
+
+                def poll(self):
+                    return 1
+
+            with self.assertRaisesRegex(AssertionError, "rc=1"):
+                self._wait_pid_file(ready_file, timeout=1.0, proc=DeadProc(), msg="already-exited")
+
+        # (2) First read sees empty file; on poll() driver exits (rc=1) right as PID file becomes valid -> MUST fail.
+        with self.subTest(case="exits-on-poll-as-pid-appears"):
+            ready_file = self.root / "race-exit-valid.pid"
+            ready_file.write_text("", encoding="utf-8")
+
+            class RaceExitProc:
+                def __init__(self, target, pid_val, atomic_writer):
+                    self.returncode = None
+                    self._calls = 0
+                    self._target = target
+                    self._pid_val = pid_val
+                    self._atomic_writer = atomic_writer
+
+                def poll(self):
+                    self._calls += 1
+                    if self._calls == 1:
+                        return None
+                    self._atomic_writer(self._target, str(self._pid_val))
+                    self.returncode = 1
+                    return 1
+
+            proc = RaceExitProc(ready_file, os.getpid(), self._atomic_write_text)
+            with self.assertRaisesRegex(AssertionError, "rc=1"):
+                self._wait_pid_file(ready_file, timeout=1.0, proc=proc, msg="race-exit")
+
     def test_sibling_failure_cleans_up_nested_helper_runner_grandchild(self):
         """Verify sibling failure sends SIGTERM -> child H.Runner kills second-session grandchild."""
         ready_file = self.root / "nested-gc.pid"
@@ -732,7 +875,7 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
                 import os, signal, time
                 from pathlib import Path
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
-                Path({str(ready_file)!r}).write_text(str(os.getpid()))
+                {self._atomic_write_snippet(ready_file, 'str(os.getpid())')}
                 time.sleep(60)
                 """
             ),
@@ -773,8 +916,14 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
                 from pathlib import Path
                 ready = Path({str(ready_file)!r})
                 deadline = time.monotonic() + 5.0
-                while not ready.is_file() and time.monotonic() < deadline:
-                    time.sleep(0.02)
+                while time.monotonic() < deadline:
+                    if ready.is_file():
+                        try:
+                            if ready.read_text(encoding='utf-8').strip().isdigit():
+                                break
+                        except FileNotFoundError:
+                            pass
+                    time.sleep(0.01)
                 raise SystemExit(9)
                 """
             ),
@@ -799,24 +948,26 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
                     "--output", str(self.output),
                 ])
         self.assertLess(time.monotonic() - t0, 5.0)
-        self.assertTrue(ready_file.is_file(), "nested H.Runner grandchild did not start")
-        gc_pid = int(ready_file.read_text(encoding="utf-8").strip())
+        gc_pid = self._wait_pid_file(ready_file, timeout=1.0, msg="nested H.Runner grandchild")
         self.assertTrue(self._pid_dead(gc_pid), f"nested H.Runner grandchild {gc_pid} leaked")
         receipt = json.loads((self.output / "receipt.json").read_text(encoding="utf-8"))
         self.assertFalse(receipt["complete"])
         self.assertEqual(receipt["failed_stage"], "focused")
 
     def test_external_sigterm_to_run_suite_cleans_up_nested_helper_runner_grandchild(self):
-        ready_file = self.root / "sigterm-gc.pid"
+        ready_files = {stage: self.root / f"sigterm-gc-{stage}.pid" for stage in ("design", "focused")}
         helper_path = run_suite.ROOT / "tools/performance/a1-private-index/helper.py"
         gc_script = self.root / "gc_term_ignore.py"
         gc_script.write_text(
             textwrap.dedent(
-                f"""\
-                import os, signal, time
+                """\
+                import os, signal, sys, time
                 from pathlib import Path
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
-                Path({str(ready_file)!r}).write_text(str(os.getpid()))
+                p = Path(sys.argv[1])
+                tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+                tmp.write_text(str(os.getpid()), encoding="utf-8")
+                os.replace(tmp, p)
                 time.sleep(60)
                 """
             ),
@@ -835,6 +986,7 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
                 H = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(H)
                 out = Path(sys.argv[1])
+                ready_path = sys.argv[2]
                 out.mkdir(parents=True, exist_ok=True)
                 limits = dict(
                     address_space_per_process_bytes=6 * 1024**3,
@@ -844,12 +996,13 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
                     max_work_bytes=2 * 1024**3,
                     wall_seconds=120,
                 )
-                H.Runner(out, limits).run([sys.executable, {str(gc_script)!r}], out, out / "run")
+                H.Runner(out, limits).run([sys.executable, {str(gc_script)!r}, ready_path], out, out / "run")
                 """
             ),
             encoding="utf-8",
         )
         driver = self.root / "driver.py"
+        ready_map_repr = repr({k: str(v) for k, v in ready_files.items()})
         driver.write_text(
             textwrap.dedent(
                 f"""\
@@ -858,8 +1011,9 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
                 from unittest.mock import patch
                 sys.path.insert(0, {str(run_suite.HERE)!r})
                 import run_suite
+                READY_MAP = {ready_map_repr}
                 def fake_cmd(stage, args, out, builtin_prefix, *, stage_ghc_jobs=None, lock_dir=None):
-                    return [sys.executable, "-B", {str(stage_script)!r}, str(out / stage)]
+                    return [sys.executable, "-B", {str(stage_script)!r}, str(out / stage), READY_MAP[stage]]
                 with patch.object(run_suite, "SUITE_LOCK_DIR", Path({str(self.lock_dir)!r})), \
                         patch.object(run_suite, "stage_command", side_effect=fake_cmd):
                     run_suite.main([
@@ -879,17 +1033,19 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
             stderr=subprocess.PIPE,
         )
         try:
-            deadline = time.monotonic() + 5.0
-            while not ready_file.is_file() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertTrue(ready_file.is_file(), "nested grandchild never started")
-            gc_pid = int(ready_file.read_text(encoding="utf-8").strip())
+            gc_pids = {
+                stage: self._wait_pid_file(path, timeout=5.0, proc=proc, msg=f"nested grandchild ({stage})")
+                for stage, path in ready_files.items()
+            }
+            self.assertEqual(len(set(gc_pids.values())), 2, f"expected distinct grandchildren: {gc_pids}")
+            self.assertIsNone(proc.poll(), f"driver exited before SIGTERM with rc={proc.returncode}")
             t0 = time.monotonic()
             proc.send_signal(signal.SIGTERM)
             proc.wait(timeout=5.0)
             self.assertLess(time.monotonic() - t0, 4.0)
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertTrue(self._pid_dead(gc_pid), f"nested grandchild {gc_pid} survived SIGTERM")
+            self.assertEqual(proc.returncode, 128 + int(signal.SIGTERM))
+            for stage, gc_pid in gc_pids.items():
+                self.assertTrue(self._pid_dead(gc_pid), f"nested grandchild ({stage}) {gc_pid} survived SIGTERM")
             receipt = json.loads((self.output / "receipt.json").read_text(encoding="utf-8"))
             self.assertFalse(receipt["complete"])
         finally:
@@ -1015,19 +1171,28 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
                 gc_script.write_text(
                     "import os, time\n"
                     "from pathlib import Path\n"
-                    f"Path({str(ready)!r}).write_text(str(os.getpid()))\n"
+                    f"{self._atomic_write_snippet(ready, 'str(os.getpid())')}\n"
                     "time.sleep(60)\n",
                     encoding="utf-8",
                 )
                 fast_script = self.root / f"fast-{failure_mode}.py"
                 fast_script.write_text(
-                    "import json, sys, time\n"
+                    "import json, os, sys, time\n"
                     "from pathlib import Path\n"
                     f"ready = Path({str(ready)!r})\n"
                     "end = time.monotonic() + 3.0\n"
-                    "while not ready.is_file() and time.monotonic() < end: time.sleep(0.01)\n"
+                    "while time.monotonic() < end:\n"
+                    "    if ready.is_file():\n"
+                    "        try:\n"
+                    "            if ready.read_text(encoding='utf-8').strip().isdigit(): break\n"
+                    "        except FileNotFoundError:\n"
+                    "            pass\n"
+                    "    time.sleep(0.01)\n"
                     "out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)\n"
-                    f"(out / 'receipt.json').write_text(json.dumps({{'complete': True, 'checks': {expected_by_stage['p123']!r}}}))\n",
+                    "rec_path = out / 'receipt.json'\n"
+                    "tmp_path = rec_path.with_name(f'.{rec_path.name}.{os.getpid()}.tmp')\n"
+                    f"tmp_path.write_text(json.dumps({{'complete': True, 'checks': {expected_by_stage['p123']!r}}}), encoding='utf-8')\n"
+                    "os.replace(tmp_path, rec_path)\n",
                     encoding="utf-8",
                 )
 
@@ -1044,9 +1209,7 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
                     nonlocal starts
                     starts += 1
                     if starts == 2:
-                        end = time.monotonic() + 3.0
-                        while not ready.is_file() and time.monotonic() < end:
-                            time.sleep(0.01)
+                        self._wait_pid_file(ready, timeout=3.0, msg=f"writer ({failure_mode})")
                         raise RuntimeError("injected thread start error")
                     return orig_start(self_t)
 
@@ -1466,10 +1629,17 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
         b_release = self.root / "b.release"
         b_script = self.root / "stage_b.py"
         b_script.write_text(
-            "import time; from pathlib import Path\n"
-            f"Path({str(b_ready)!r}).write_text('ready', encoding='utf-8')\n"
-            f"end = time.monotonic() + 5.0\n"
-            f"while not Path({str(b_release)!r}).is_file() and time.monotonic() < end: time.sleep(0.01)\n",
+            "import os, time; from pathlib import Path\n"
+            f"{self._atomic_write_snippet(b_ready, repr('ready'))}\n"
+            f"rel = Path({str(b_release)!r})\n"
+            "end = time.monotonic() + 5.0\n"
+            "while time.monotonic() < end:\n"
+            "    if rel.is_file():\n"
+            "        try:\n"
+            "            if rel.read_text(encoding='utf-8').strip(): break\n"
+            "        except FileNotFoundError:\n"
+            "            pass\n"
+            "    time.sleep(0.01)\n",
             encoding="utf-8",
         )
         b_rc = []
@@ -1484,16 +1654,13 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
         t_b = threading.Thread(target=run_b)
         t_b.start()
         try:
-            end = time.monotonic() + 3.0
-            while not b_ready.is_file() and time.monotonic() < end:
-                time.sleep(0.01)
-            self.assertTrue(b_ready.is_file(), "stage B did not start")
+            self.assertEqual(self._wait_nonempty_text(b_ready, timeout=3.0), "ready", "stage B did not start")
             # A finishes cleanly while B is still running -> A MUST return 0, global still unconfirmed!
             rc_a = coord.run_process([sys.executable, "-B", "-c", "raise SystemExit(0)"], self.root, os.environ.copy())
             self.assertEqual(rc_a, 0)
             self.assertFalse(coord.cleanup_confirmed, "global cleanup_confirmed must stay False while B is running")
         finally:
-            b_release.write_text("go", encoding="utf-8")
+            self._atomic_write_text(b_release, "go")
             t_b.join(timeout=5.0)
         self.assertEqual(b_err, [])
         self.assertEqual(b_rc, [0])
@@ -1520,14 +1687,25 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
     def test_linux_subreaper_reaps_escaped_grandchild_when_stage_exits_early(self):
         ready = self.root / "escaped-gc.pid"
         stage_script = self.root / "early_exit_stage.py"
+        gc_code = (
+            "import os, signal, time; from pathlib import Path; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"{self._atomic_write_snippet(ready, 'str(os.getpid())')}; "
+            "time.sleep(60)"
+        )
         stage_script.write_text(
             "import os, signal, subprocess, sys, time\n"
             "from pathlib import Path\n"
-            "gc = subprocess.Popen([sys.executable, '-c', "
-            f"\"import os, signal, time; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-            f"Path({str(ready)!r}).write_text(str(os.getpid())); time.sleep(60)\"], start_new_session=True)\n"
-            f"end = time.monotonic() + 3.0\n"
-            f"while not Path({str(ready)!r}).is_file() and time.monotonic() < end: time.sleep(0.01)\n"
+            f"gc = subprocess.Popen([sys.executable, '-c', {gc_code!r}], start_new_session=True)\n"
+            f"ready = Path({str(ready)!r})\n"
+            "end = time.monotonic() + 3.0\n"
+            "while time.monotonic() < end:\n"
+            "    if ready.is_file():\n"
+            "        try:\n"
+            "            if ready.read_text(encoding='utf-8').strip().isdigit(): break\n"
+            "        except FileNotFoundError:\n"
+            "            pass\n"
+            "    time.sleep(0.01)\n"
             "raise SystemExit(0)\n",
             encoding="utf-8",
         )
@@ -1535,8 +1713,8 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
         rc = coord.run_process([sys.executable, "-B", str(stage_script)], self.root, os.environ.copy())
         self.assertEqual(rc, 126, "subreaper must fail closed when a detached descendant outlives stage")
         self.assertTrue(coord.cleanup_confirmed)
-        self.assertTrue(ready.is_file())
-        self.assertTrue(self._pid_dead(int(ready.read_text(encoding="utf-8").strip())))
+        gc_pid = self._wait_pid_file(ready, timeout=1.0, msg="escaped grandchild")
+        self.assertTrue(self._pid_dead(gc_pid))
 
 
 if __name__ == "__main__":
