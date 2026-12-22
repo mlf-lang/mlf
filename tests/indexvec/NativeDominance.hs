@@ -5,17 +5,20 @@ module NativeDominance (main, run) where
 import qualified Bootstrap.IntMap as M
 import qualified Bootstrap.IntSet as S
 import qualified Bootstrap.LLVM.Analysis as A
+import qualified Bootstrap.LLVM.Codegen as CG
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
 import qualified Bootstrap.LLVM.Kernel as K
 import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as BM
+import qualified Bootstrap.NCG as NCG
 import qualified Bootstrap.NCG.Arm64.Alloc as AAlloc
 import qualified Bootstrap.NCG.Arm64.Frame as AFrame
 import qualified Bootstrap.NCG.Arm64.Lower as Arm64
 import qualified Bootstrap.NCG.Arm64.Physical as A64
 import qualified Bootstrap.NCG.Arm64.Select as ASelect
 import qualified Bootstrap.NCG.MachineVerify as AVerify
+import qualified Bootstrap.NCG.Object as Obj
 import qualified Bootstrap.NCG.X86_64.Alloc as XAlloc
 import qualified Bootstrap.NCG.X86_64.Frame as XFrame
 import qualified Bootstrap.NCG.X86_64.Lower as X86
@@ -367,6 +370,9 @@ prB3c1FastPathChecks = do
 
   -- PR-B3e-1: Frameless helper proofs, mlf.apply.2 private continuations, and knownSmall soundness/fuel/stack checks:
   prB3e1Checks
+  -- PR-B3e-2: DirectWorkerExport remaining-only wrappers, streamNative direct promotion,
+  -- alias trampolines, WW adapter retention, 4-format object emission & 20k stack safety:
+  prB3e2DirectExportChecks
   pure ()
 
 -- PR-B3c-2 (structural cleanup): verify:
@@ -1146,4 +1152,223 @@ prB3e1Checks = do
     _ <- expectRight "small_chain_41k verifyLow" (V.verifyLow lookupSig small41kFn)
     checkCond "small_chain_41k stays single block" (blockCount small41kFn == 1)
     checkCond "small_chain_41k caps inline at scalarFuel=256 (leaves 40744 shared calls)" (countSharedCalls small41kFn == 40744)
+    pure ()
+
+prB3e2DirectExportChecks :: IO ()
+prB3e2DirectExportChecks = do
+  let checkCond label ok = unless ok (fail ("PR-B3e-2 check failed: " ++ label))
+      expectRight label res = case res of
+        T.Right v -> pure v
+        T.Left err -> fail ("PR-B3e-2 " ++ label ++ ": " ++ HBase.unpack err)
+      nm i s = T.XName i s
+      app1 f a = IR.CApp f a
+      app2 f a b = IR.CApp (IR.CApp f a) b
+      app3 f a b c = IR.CApp (IR.CApp (IR.CApp f a) b) c
+      prim2 p a b = app2 (IR.CPrim p) a b
+      prim3 p a b c = app3 (IR.CPrim p) a b c
+      stdTags = BM.fromList HBase.v_compareString [("Unit", (0, 0)), ("Pair", (1, 2))]
+      stdGroups = [["Unit"], ["Pair"]]
+      stdFacts = WW.emptyCodegenFacts
+      fnName (LowFunction n _ _ _ _) = HBase.unpack n
+      fnPublic (LowFunction _ pub _ _ _) = pub
+      allInsts (LowFunction _ _ _ _ blks) = [op | LowBlock _ _ ops _ <- blks, op <- ops]
+      allTerms (LowFunction _ _ _ _ blks) = [t | LowBlock _ _ _ t <- blks]
+      valSyms v = case v of LSymbol s -> [HBase.unpack s]; _ -> []
+      instSyms op = case op of
+        LCopy _ _ a -> valSyms a
+        LBin _ _ _ a b -> valSyms a ++ valSyms b
+        LCmp _ _ _ a b -> valSyms a ++ valSyms b
+        LSelect _ _ c a b -> valSyms c ++ valSyms a ++ valSyms b
+        LUnary _ _ _ a -> valSyms a
+        LOverflow _ _ _ a b -> valSyms a ++ valSyms b
+        LLoad _ _ a _ -> valSyms a
+        LStore _ a b _ -> valSyms a ++ valSyms b
+        LAlloca {} -> []
+        LCall _ t args -> valSyms t ++ concatMap (valSyms . snd) args
+      termSyms t = case t of
+        LRet vs -> concatMap valSyms vs
+        LJump (LowEdge _ vs) -> concatMap valSyms vs
+        LBranch c (LowEdge _ a) (LowEdge _ b) -> valSyms c ++ concatMap valSyms a ++ concatMap valSyms b
+        LSwitch _ v arms (LowEdge _ d) -> valSyms v ++ concatMap (\(_, LowEdge _ vs) -> concatMap valSyms vs) arms ++ concatMap valSyms d
+        LTail target args -> valSyms target ++ concatMap (valSyms . snd) args
+        _ -> []
+      fnRefSyms fn = concatMap instSyms (allInsts fn) ++ concatMap termSyms (allTerms fn)
+      staticRefSyms (Obj.Static _ _ _ _ ds) = [HBase.unpack s | Obj.Pointer s _ <- ds]
+      verifyAll4Formats label unit = do
+        _ <- NCG.emitNormal unit >>= expectRight (label ++ " DarwinArm64 Mach-O")
+        _ <- NCG.emitElfNormal unit >>= expectRight (label ++ " LinuxArm64 ELF64")
+        _ <- NCG.emitX86ElfNormal unit >>= expectRight (label ++ " LinuxX86_64 ELF64")
+        _ <- NCG.emitX86CoffNormal unit >>= expectRight (label ++ " Win64X86_64 COFF")
+        pure ()
+
+  -- 1 & 2. Direct promotion (plain boxed worker, remaining == []) + alias slot trampoline +
+  --        internal call & closure/static rewrite + renamed NativeStream signatures + 4 formats.
+  do
+    let addW = nm 300 "addW"
+        x = nm 301 "x"
+        y = nm 302 "y"
+        useW = nm 303 "useW"
+        z = nm 304 "z"
+        -- Export addW at BOTH slot 0 (promoted) and slot 1 (alias 0-force trampoline),
+        -- while also calling addW directly and escaping addW as a closure in the unit body.
+        libExpr =
+          IR.CLetRec
+            [ ( addW,
+                IR.RepPtr,
+                IR.CLam x IR.RepInt $ IR.CLam y IR.RepInt $ prim2 T.PAddInt (IR.CVar x) (IR.CVar y)
+              ),
+              ( useW,
+                IR.RepPtr,
+                IR.CLam z IR.RepInt $ app2 (IR.CVar addW) (IR.CVar z) (IR.CInt 7)
+              )
+            ]
+            (app2 (IR.CCon "Pair") (IR.CVar addW) (IR.CVar useW))
+        body = Prep.prepareBody libExpr stdTags stdGroups stdFacts Prep.emptyBindings
+        libEntry = Prep.LibraryEntry "test_b3e2" 0 2 [] [(0, []), (1, [])] [(0, addW), (1, addW)]
+        unit = Prep.PreparedNativeUnit body libEntry
+        oldPrivSym = HBase.unpack (W.symbol addW)
+    Lower.Lowered revPairs statics exports _ <-
+      expectRight
+        "foldNative direct+alias"
+        (Lower.foldNative (\sigs acc fn -> T.Right ((sigs, fn) : acc)) [] unit)
+    let pairs = reverse revPairs
+        fns = map snd pairs
+    sigs <- case pairs of
+      (s, _) : _ -> pure s
+      [] -> fail "PR-B3e-2 empty direct+alias stream"
+    -- Every emitted function must verify against the renamed NativeStream signatures!
+    forM_ fns $ \fn ->
+      expectRight ("verifyLow " ++ fnName fn) (NCG.validate sigs fn)
+    -- DirectWorkerExport metadata intact for both slots (arity 2, strict [0, 1])
+    checkCond "2 DirectWorkerExport entries emitted" (length exports == 2)
+    -- Old private worker name must NOT exist as any emitted function, signature, call, or static pointer
+    checkCond "old private mlf.worker symbol dropped from functions" (not (any ((== oldPrivSym) . fnName) fns))
+    checkCond "old private mlf.worker symbol dropped from signatures" (case BM.lookup HBase.v_compareString (W.symbol addW) sigs of T.Nothing -> True; _ -> False)
+    checkCond "zero stale references to old private symbol in functions" (not (any (elem oldPrivSym . fnRefSyms) fns))
+    checkCond "zero stale references to old private symbol in statics" (not (any (elem oldPrivSym . staticRefSyms) statics))
+    -- Slot 0 promoted directly: public=True, non-trampoline body, zero mlf_force
+    case filter ((== "test_b3e2_w_0") . fnName) fns of
+      [fn0] -> do
+        checkCond "slot 0 promoted public=True" (fnPublic fn0)
+        checkCond "slot 0 has zero mlf_force calls" (not (elem "mlf_force" (fnRefSyms fn0)))
+        checkCond "slot 0 has body instructions (not a trampoline)" (not (null (allInsts fn0)))
+      other -> fail ("PR-B3e-2 expected 1 test_b3e2_w_0, got " ++ show (length other))
+    -- Slot 1 alias trampoline: public=True, 0 ops, direct LTail to test_b3e2_w_0
+    case filter ((== "test_b3e2_w_1") . fnName) fns of
+      [LowFunction _ pub1 ps1 [LGc] [LowBlock _ [] [] (LTail (LSymbol tgt) args1)]] -> do
+        checkCond "slot 1 alias public=True" pub1
+        checkCond "slot 1 alias arity 2" (length ps1 == 2 && length args1 == 2)
+        checkCond "slot 1 alias LTail targets promoted test_b3e2_w_0" (HBase.unpack tgt == "test_b3e2_w_0")
+      other -> fail ("PR-B3e-2 unexpected alias slot 1 shape: " ++ show (length other))
+    -- Internal caller / statics now reference test_b3e2_w_0
+    checkCond
+      "internal callers or statics reference promoted test_b3e2_w_0"
+      (any (elem "test_b3e2_w_0" . fnRefSyms) fns || any (elem "test_b3e2_w_0" . staticRefSyms) statics)
+    verifyAll4Formats "direct+alias" unit
+
+  -- 3. Non-empty `remaining`: order f exceeds strict -> wrapper retained and forces ONLY
+  --    `remaining = order f \ strict` in exact `order f` relative order.
+  do
+    let wRem = nm 310 "wRem"
+        p0 = nm 311 "p0"
+        p1 = nm 312 "p1"
+        p2 = nm 313 "p2"
+        remWorker =
+          A.WorkerFunction
+            [p0, p1, p2]
+            (IR.CVar p0)
+            []
+            (BS.fromList IR.compareXName [p2, p1, p0])
+            (A.EntryDemand [p2, p1, p0] True)
+        wMap = BM.singleton wRem remWorker
+    -- entryPrefix reports only [p1], so strict = [1], order = [2, 1, 0], remaining = [2, 0]
+    (exps, wraps) <- expectRight "W.exports non-empty remaining" (W.exports "test_rem" [(3, wRem)] wMap (const [p1]))
+    checkCond "remaining metadata strict == [1]" (case exps of [CG.DirectWorkerExport 3 3 [1]] -> True; _ -> False)
+    case wraps of
+      [wfn@(LowFunction n pub _ [LGc] [LowBlock _ [] ops (LTail (LSymbol tgt) tailArgs)])] -> do
+        checkCond "remaining wrapper name & public" (HBase.unpack n == "test_rem_w_3" && pub)
+        checkCond "remaining wrapper LTail targets mlf.worker" (HBase.unpack tgt == HBase.unpack (W.symbol wRem))
+        let forcedArgRegs = [r | LCall _ (LSymbol s) [(LGc, LReg r)] <- ops, HBase.unpack s == "mlf_force"]
+        checkCond "remaining wrapper forces ONLY [2, 0] in exact order f order (skips strict 1)" (forcedArgRegs == [2, 0])
+        checkCond "remaining wrapper preserves orig arg 1 in LTail" (case tailArgs of [(_, LReg _), (_, LReg 1), (_, LReg _)] -> True; _ -> False)
+        let (prom, kept) = Lower.extractPromotedWrappers [wfn]
+        checkCond "extractPromotedWrappers keeps non-empty remaining wrapper unpromoted" (BM.null prom && length kept == 1)
+      _ -> fail "PR-B3e-2 unexpected remaining wrapper shape"
+
+  -- 4. WW/CPR worker (peNeedsAdapter == True) exported with remaining == []:
+  --    peSymbol stays private (public=False), boxedAdapter stays live and is promoted to public=True!
+  do
+    let ww = nm 320 "ww"
+        ki = nm 321 "ki"
+        kd = nm 322 "kd"
+        wwExpr =
+          IR.CLetRec
+            [ ( ww,
+                IR.RepPtr,
+                IR.CLam ki IR.RepInt $
+                  IR.CLam kd IR.RepDouble $
+                    prim3
+                      T.PIfThenElse
+                      (prim2 T.PLtInt (IR.CVar ki) (IR.CInt 1))
+                      (IR.CVar kd)
+                      (app2 (IR.CVar ww) (prim2 T.PSubInt (IR.CVar ki) (IR.CInt 1)) (prim2 T.PAddDouble (IR.CVar kd) (IR.CDouble 1.0)))
+              )
+            ]
+            (app2 (IR.CVar ww) (IR.CInt 4) (IR.CDouble 0.0))
+        body = Prep.prepareBody wwExpr stdTags stdGroups stdFacts Prep.emptyBindings
+        libEntry = Prep.LibraryEntry "test_b3e2_ww" 0 1 [] [(0, [])] [(0, ww)]
+        unit = Prep.PreparedNativeUnit body libEntry
+        oldBoxed = HBase.unpack (W.symbol ww)
+    -- Confirm WW private plan assigns peNeedsAdapter == True (unboxed Double)
+    W.WorkerPlan ncCore ncLocals ncExcl ncStrings ncRoots _ _ <- expectRight "W.plan ww" (W.plan unit)
+    let W.PrivatePlan entries _ =
+          W.planPrivate libEntry stdTags stdTags M.empty stdFacts (M.keysSet ncStrings) ncExcl ncRoots M.empty ncLocals ncCore
+    privSym <- case M.lookup (IR.xNameId ww) entries of
+      T.Just priv -> do
+        checkCond "WW worker requires boxed adapter" (W.peNeedsAdapter priv)
+        pure (HBase.unpack (W.peSymbol priv))
+      T.Nothing -> fail "PR-B3e-2 missing PrivateEntry for WW worker"
+    Lower.Lowered revPairs statics _ _ <-
+      expectRight
+        "foldNative ww"
+        (Lower.foldNative (\sigs acc fn -> T.Right ((sigs, fn) : acc)) [] unit)
+    let pairs = reverse revPairs
+        fns = map snd pairs
+    sigs <- case pairs of
+      (s, _) : _ -> pure s
+      [] -> fail "PR-B3e-2 empty ww stream"
+    forM_ fns $ \fn ->
+      expectRight ("verifyLow ww " ++ fnName fn) (NCG.validate sigs fn)
+    -- peSymbol MUST stay private (public == False)!
+    case filter ((== privSym) . fnName) fns of
+      [pfn] -> checkCond "WW peSymbol stays private (public=False)" (not (fnPublic pfn))
+      other -> fail ("PR-B3e-2 expected 1 private WW peSymbol, got " ++ show (length other))
+    -- boxedAdapter MUST stay live and be promoted directly to test_b3e2_ww_w_0 (public=True)!
+    case filter ((== "test_b3e2_ww_w_0") . fnName) fns of
+      [afn] -> do
+        checkCond "promoted WW boxedAdapter is public=True" (fnPublic afn)
+        checkCond "promoted WW boxedAdapter calls private peSymbol" (elem privSym (fnRefSyms afn))
+      other -> fail ("PR-B3e-2 expected 1 promoted WW boxedAdapter test_b3e2_ww_w_0, got " ++ show (length other))
+    checkCond "old boxed adapter symbol removed" (not (any ((== oldBoxed) . fnName) fns))
+    checkCond "zero stale references to old boxed adapter in statics" (not (any (elem oldBoxed . staticRefSyms) statics))
+    verifyAll4Formats "ww-promoted" unit
+
+  -- 5. O(1) native stack stress: renamePromotedFn over a 20,000-instruction block under 2 MiB stack.
+  do
+    let nOps = 20000 :: Int64
+        buildOps i acc =
+          seq i $
+            seq acc $
+              if i < 0
+                then acc
+                else
+                  let op = LCopy (i + 1) LPtr (LSymbol "mlf.worker.99")
+                      acc' = op : acc
+                   in seq op (seq acc' (buildOps (i - 1) acc'))
+        bigFn = LowFunction "mlf.worker.99" False [] [LPtr] [LowBlock 0 [] (buildOps (nOps - 1) []) (LRet [LReg nOps])]
+        promoted = BM.singleton "mlf.worker.99" "test_stress_w_0"
+        renamed = Lower.renamePromotedFn promoted bigFn
+        countNew = length [() | LCopy _ LPtr (LSymbol s) <- allInsts renamed, HBase.unpack s == "test_stress_w_0"]
+    checkCond "renamePromotedFn 20k renamed function name & public=True" (fnName renamed == "test_stress_w_0" && fnPublic renamed)
+    checkCond "renamePromotedFn 20k renamed all 20,000 LSymbol refs" (countNew == 20000)
     pure ()

@@ -523,11 +523,14 @@ order worker = case A.entryOrder worker of
           Nothing -> []
           Just indices -> indices
 
--- Public workers have only boxed arguments and a boxed result. Re-enter
--- through the private schedule even when a caller has already evaluated
--- the exported prefix: an installed caller can supply an indirection.
-exportWrapper :: String -> Int -> XName -> A.WorkerFunction -> Either String LowFunction
-exportWrapper prefix slot name worker =
+-- Public workers have only boxed arguments and a boxed result. Cross-crate
+-- callers (LLVM invokeDirectWorker and Native scheduleArgs) already evaluate
+-- every index in DirectWorkerExport.strict to canonical WHNF under the exact
+-- digest/arity/strict_order link check in NativeCrate.hs:2137-2146 (matching
+-- LLVM/Codegen.hs:681-768). Only leftover indices in `order worker \ strict`
+-- need forcing here, preserving their exact relative order in `order worker`.
+exportWrapperWith :: String -> Int -> XName -> A.WorkerFunction -> [Int] -> Either String LowFunction
+exportWrapperWith prefix slot name worker remaining =
   let arity = L.length (A.parameters worker)
       invoke args = do
         let enter values index = case IM.lookup index values of
@@ -536,9 +539,12 @@ exportWrapper prefix slot name worker =
                 value <- B.call LGc (LSymbol "mlf_force") [(LGc, argument)]
                 B.result (IM.insert index value values)
             ids = L.range 0 (arity - 1)
-        prepared <- L.foldM enter (IM.fromList (L.zip ids args)) (order worker)
+        prepared <- L.foldM enter (IM.fromList (L.zip ids args)) remaining
         B.close (LTail (LSymbol (symbol name)) (L.map (\i -> (LGc, IM.get i prepared)) ids))
    in L.mapEither L.fst (B.function (Entry.workerSymbol prefix slot) True (L.replicate arity LGc) [LGc] invoke ())
+
+exportWrapper :: String -> Int -> XName -> A.WorkerFunction -> Either String LowFunction
+exportWrapper prefix slot name worker = exportWrapperWith prefix slot name worker (order worker)
 
 -- The direct contract describes external forcing, computed with the
 -- worker/wrapper analysis shared by both backends. Split units never
@@ -559,8 +565,10 @@ exports prefix slots workers entryPrefix =
              in if arity <= 0 || L.not (L.null (A.captures f))
                   then Right (metadata, functions)
                   else do
-                    wrapper <- exportWrapper prefix slot name f
                     let strict = WW.directExportIndices f (entryPrefix f)
+                        strictSet = IS.fromList strict
+                        remaining = L.filter (\i -> L.not (IS.member i strictSet)) (order f)
+                    wrapper <- exportWrapperWith prefix slot name f remaining
                     Right (Codegen.DirectWorkerExport slot arity strict : metadata, wrapper : functions)
    in if eqString prefix "" || L.null slots
         then Right ([], [])
