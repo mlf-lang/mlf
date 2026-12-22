@@ -226,6 +226,8 @@ def payload(report, sha, run_id, backend=None):
     _validate_semantic_containers(report, cohort, head_producer, native_producer, target_backend)
 
     if target_backend == audit.LLVM:
+        if 'cross_seed_llvm' in report:
+            raise ValueError('llvm trend dispatch rejects cross_seed_llvm metadata')
         modern = (
             any(key in host for key in ('os', 'scheduling', 'machine', 'platform', 'node', 'python'))
             or any(key in item
@@ -278,6 +280,52 @@ def payload(report, sha, run_id, backend=None):
             cold_build_head_native_mlf=head['native_split'],
             matrix={'schema': report['matrix']['schema'], 'repeats': 1,
                     'rounds': [{'order': cohort['order'], 'ghc': ghc, 'head': head}]})
+        if 'cross_seed_llvm' in report:
+            cross = report['cross_seed_llvm']
+            if (not isinstance(cross, dict)
+                    or cross.get('seed_backend') != audit.LLVM
+                    or cross.get('output_backend') != audit.DIRECT
+                    or cross.get('ncg') is not None
+                    or cross.get('seed_ncg') is not None):
+                raise ValueError('cross_seed_llvm requires seed_backend=llvm and output_backend=mlf-ncg')
+            cross_prod = cross.get('native_producer')
+            if (not isinstance(cross_prod, dict)
+                    or cross_prod.get('seed_backend') != audit.LLVM
+                    or cross_prod.get('output_backend') != audit.DIRECT):
+                raise ValueError('cross_seed_llvm.native_producer requires seed_backend=llvm and output_backend=mlf-ncg')
+            cross_lanes = cross.get('lanes')
+            if not isinstance(cross_lanes, dict) or set(cross_lanes) != {'native_fused', 'native_split'}:
+                raise ValueError('cross_seed_llvm requires exactly native_fused and native_split lanes')
+            for lane_key, lane_run in cross_lanes.items():
+                if (not isinstance(lane_run, dict)
+                        or lane_run.get('status') != 'passed'
+                        or lane_run.get('passed') is not True
+                        or lane_run.get('output_backend') != audit.DIRECT):
+                    raise ValueError(f'cross_seed_llvm.{lane_key} must pass with output_backend=mlf-ncg')
+                artifacts = lane_run.get('artifacts') if isinstance(lane_run.get('artifacts'), dict) else {}
+                if lane_key == 'native_fused':
+                    if (_stage_names(lane_run, fused=True) != FUSED_STAGES_NCG
+                            or not _artifact_positive(artifacts, 'emlf')
+                            or not _artifact_positive(artifacts, 'program_o')
+                            or 'program_ll' in artifacts or 'llvm' in artifacts or 'objects' in artifacts):
+                        raise ValueError('cross_seed_llvm.native_fused requires emlf + program_o without LLVM IR')
+                else:
+                    expected_crates = config['frozen_source']['crate_count']
+                    if (_stage_names(lane_run, fused=False) != ['native-cold-build']
+                            or not _artifact_positive(artifacts, 'emlf')
+                            or not _artifact_positive(artifacts, 'objects', need_count=True, expected_count=expected_crates)
+                            or 'llvm' in artifacts or 'program_ll' in artifacts):
+                        raise ValueError('cross_seed_llvm.native_split requires emlf + objects without LLVM IR')
+            compact['cross_seed_llvm'] = {
+                'seed_backend': audit.LLVM,
+                'output_backend': audit.DIRECT,
+                'native_producer': take(cross_prod, 'setup_wall_seconds seed_backend output_backend'),
+                'lanes': {
+                    k: metrics(cross_lanes[k], include_output_backend=True)
+                    for k in ('native_fused', 'native_split')
+                },
+                'ratios': cross.get('ratios'),
+            }
         run_id_value = str(run_id)
 
     event_type = DISPATCH_EVENTS[target_backend]
