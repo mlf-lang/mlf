@@ -9,8 +9,7 @@ module Main where {
   import qualified Bootstrap.Dependency as D;
   import qualified Bootstrap.IndexVec as V;
   arguments mode n = if n <= 0 then ["last"] else
-    (:) (if eqString mode "mixed" && remInt n 4096 == 0 then "$MLF.Infix.free" else "hidden")
-      (arguments mode (n - 1));
+    (if eqString mode "mixed" && remInt n 4096 == 0 then "$MLF.Infix.free" else "hidden") : arguments mode (n - 1);
   name ref = case ref of { LexicalRef n -> n; DeclRef _ n -> n };
   result mode count = let {
     head = if eqString mode "declarations" then DeclRef (V.fromInt 23) "callee" else LexicalRef "callee";

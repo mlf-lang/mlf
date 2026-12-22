@@ -24,10 +24,10 @@ instance Eq Int where { eq = eqInt }
 instance Eq Bool where { eq a b = if a then b else S.not b }
 instance Eq String where { eq = eqString }
 instance Eq () where { eq a b = True }
-instance forall a. Eq a => Eq ([] a) where { eq = S.eqList eq }
+instance forall a. Eq a => Eq [a] where { eq = S.eqList eq }
 instance forall a. Eq a => Eq (Maybe a) where { eq = S.eqMaybe eq }
-instance forall a b. (Eq a, Eq b) => Eq ((,) a b) where { eq = S.eqPair eq eq }
-instance forall a b c. (Eq a, Eq b, Eq c) => Eq ((,,) a b c) where { eq ((,,) a b c) ((,,) x y z) = eq a x && eq b y && eq c z }
+instance forall a b. (Eq a, Eq b) => Eq (a, b) where { eq = S.eqPair eq eq }
+instance forall a b c. (Eq a, Eq b, Eq c) => Eq (a, b, c) where { eq (a, b, c) (x, y, z) = eq a x && eq b y && eq c z }
 instance forall a b. (Eq a, Eq b) => Eq (Either a b) where
   eq (Left a) (Left b) = eq a b
   eq (Right a) (Right b) = eq a b
@@ -55,11 +55,11 @@ instance Show Int where { show = showInt }
 instance Show Bool where { show a = if a then "True" else "False" }
 instance Show String where { show a = quoteSource a }
 instance Show () where { show a = "()" }
-instance forall a. Show a => Show ([] a) where { show xs = "[" ++ S.intercalate "," (S.map show xs) ++ "]" }
+instance forall a. Show a => Show [a] where { show xs = "[" ++ S.intercalate "," (S.map show xs) ++ "]" }
 instance forall a. Show a => Show (Maybe a) where
   show Nothing = "Nothing"
   show (Just x) = "Just " ++ show x
-instance forall a b. (Show a, Show b) => Show ((,) a b) where { show ((,) a b) = "(" ++ show a ++ "," ++ show b ++ ")" }
+instance forall a b. (Show a, Show b) => Show (a, b) where { show (a, b) = "(" ++ show a ++ "," ++ show b ++ ")" }
 instance forall a b. (Show a, Show b) => Show (Either a b) where
   show (Left a) = "Left " ++ show a
   show (Right b) = "Right " ++ show b
@@ -76,10 +76,10 @@ instance Show Permission where
 
 class Append a where { append :: a -> a -> a }
 instance Append String where { append = concatString }
-instance forall a. Append ([] a) where { append = S.append }
+instance forall a. Append [a] where { append = S.append }
 class Sized a where { length :: a -> Int; null :: a -> Bool }
 instance Sized String where { length = stringLength; null x = stringLength x == 0 }
-instance forall a. Sized ([] a) where { length = S.length; null = S.null }
+instance forall a. Sized [a] where { length = S.length; null = S.null }
 
 fail :: forall a. String -> IO a
 fail message = do { putErr ("TEST FAILURE: " ++ message ++ "\n"); exitWith 1 }
@@ -93,22 +93,22 @@ fmap :: forall (m :: * -> *) a b. Monad m => (a -> b) -> m a -> m b
 fmap f x = do { value <- x; return (f value) }
 ap :: forall (m :: * -> *) a b. Monad m => m (a -> b) -> m a -> m b
 ap f x = do { function <- f; value <- x; return (function value) }
-elem :: forall a. Eq a => a -> [] a -> Bool
+elem :: forall a. Eq a => a -> [a] -> Bool
 elem x xs = S.elem eq x xs
-notElem :: forall a. Eq a => a -> [] a -> Bool
+notElem :: forall a. Eq a => a -> [a] -> Bool
 notElem x xs = S.not (elem x xs)
-nub :: forall a. Eq a => [] a -> [] a
+nub :: forall a. Eq a => [a] -> [a]
 nub xs = S.nubBy eq xs
 -- Compare actual ordered stimuli. Length buckets only avoid unrelated scans;
 -- full element equality decides whether a pair can share one execution.
-distinctListPairs :: forall a. (a -> a -> Bool) -> [] ((,) ([] a) ([] a)) -> [] ((,) ([] a) ([] a))
+distinctListPairs :: forall a. (a -> a -> Bool) -> [([a], [a])] -> [([a], [a])]
 distinctListPairs equal inputs =
- let add ((,) buckets kept) input =
+ let add (buckets, kept) input =
        let size = S.length (S.fst input) + S.length (S.snd input) in
        let previous = IM.findWithDefault [] size buckets in
-       if S.any (S.eqPair (S.eqList equal) (S.eqList equal) input) previous then (,) buckets kept
-       else (,) (IM.insert size ((:) input previous) buckets) ((:) input kept) in
- S.reverse (S.snd (S.foldlStrict add ((,) IM.empty []) inputs))
+       if S.any (S.eqPair (S.eqList equal) (S.eqList equal) input) previous then (buckets, kept)
+       else (IM.insert size (input : previous) buckets, input : kept) in
+ S.reverse (S.snd (S.foldlStrict add (IM.empty, []) inputs))
 -- Match Haskell's scalar substring search without constructing every suffix.
 contains needle text = containsAt needle text (stringLength needle) (stringLength text) 0
 containsAt :: String -> String -> Int -> Int -> Int -> Bool
@@ -120,8 +120,8 @@ containsMatch needle text width start index = if index == width then True else
   if stringCodeAt needle index == stringCodeAt text (start + index) then containsMatch needle text width start (index + 1) else False
 intercalate separator xs = S.intercalate separator xs
 sort xs = S.sortBy compareString xs
-subsequences :: forall a. [] a -> [] ([] a)
-subsequences xs = case xs of { [] -> (:) [] []; (:) x rest -> let suffix = subsequences rest in S.append suffix (S.map ((:) x) suffix) }
+subsequences :: forall a. [a] -> [[a]]
+subsequences xs = case xs of { [] -> [[]]; x : rest -> let suffix = subsequences rest in S.append suffix (S.map (x :) suffix) }
 isAlpha code = code >= 65 && code <= 90 || code >= 97 && code <= 122
 isAlphaNum code = isAlpha code || code >= 48 && code <= 57
 instance forall a. Eq a => Eq (Set a) where { eq a b = eq (Set.toList a) (Set.toList b) }
@@ -146,25 +146,25 @@ equalType (XForall a b c) (XForall d e f) = S.eqTyVar a d && equalType b e && eq
 equalType _ _ = False
 forM_ = S.forM_
 mapM_ = S.mapM_
-rangeStep :: Int -> Int -> Int -> [] Int
-rangeStep first second end = if second >= first then (if first > end then [] else (:) first (rangeStep second (second + second - first) end)) else (if first < end then [] else (:) first (rangeStep second (second + second - first) end))
+rangeStep :: Int -> Int -> Int -> [Int]
+rangeStep first second end = if second >= first then (if first > end then [] else first : rangeStep second (second + second - first) end) else (if first < end then [] else first : rangeStep second (second + second - first) end)
 power :: Int -> Int -> Int
 power x n = if n == 0 then 1 else let y = power x (quotInt n 2) in if remInt n 2 == 0 then y * y else x * y * y
-lookup :: forall a b. Eq a => a -> [] ((,) a b) -> Maybe b
+lookup :: forall a b. Eq a => a -> [(a, b)] -> Maybe b
 lookup key xs = S.lookup eq key xs
 quoteSource text = "\"" ++ S.concatStrings (S.map (\i -> let c = stringCodeAt text i in if c == 34 then "\\\"" else if c == 92 then "\\\\" else if c == 10 then "\\n" else if c == 13 then "\\r" else if c == 9 then "\\t" else if c < 32 then "\\x" ++ hexInt c ++ "\\&" else stringFromCode c) (S.range 0 (stringLength text - 1))) ++ "\""
 hexInt :: Int -> String
 hexInt x = if x < 16 then stringSlice "0123456789abcdef" x 1 else hexInt (quotInt x 16) ++ stringSlice "0123456789abcdef" (remInt x 16) 1
-instance forall a b c. (Show a, Show b, Show c) => Show ((,,) a b c) where { show ((,,) a b c) = "(" ++ show a ++ "," ++ show b ++ "," ++ show c ++ ")" }
-instance forall a b c d. (Show a, Show b, Show c, Show d) => Show ((,,,) a b c d) where { show ((,,,) a b c d) = "(" ++ show a ++ "," ++ show b ++ "," ++ show c ++ "," ++ show d ++ ")" }
+instance forall a b c. (Show a, Show b, Show c) => Show (a, b, c) where { show (a, b, c) = "(" ++ show a ++ "," ++ show b ++ "," ++ show c ++ ")" }
+instance forall a b c d. (Show a, Show b, Show c, Show d) => Show (a, b, c, d) where { show (a, b, c, d) = "(" ++ show a ++ "," ++ show b ++ "," ++ show c ++ "," ++ show d ++ ")" }
 instance forall a. Show a => Show (IntMap a) where { show a = show (IM.toList a) }
 instance Show Primitive where { show = P.primitiveName }
 instance Show Node where { show (Node t b f) = G.tagDescription t ++ " bound " ++ show b }
 instance Show GTag where { show = G.tagDescription }
 instance Show XTerm where { show = Pretty.prettyTerm }
 instance Show SProgram where { show p = "source program" }
-tails :: forall a. [] a -> [] ([] a)
-tails xs = case xs of { [] -> (:) [] []; (:) x rest -> (:) xs (tails rest) }
+tails :: forall a. [a] -> [[a]]
+tails xs = case xs of { [] -> [[]]; x : rest -> xs : tails rest }
 instance Eq SourceModule where { eq = SE.eqSourceModule }
 instance Show SourceModule where { show m = "source module" }
 instance Eq XPattern where
@@ -192,7 +192,7 @@ equalTerm (XApp a b) (XApp c d) = equalTerm a c && equalTerm b d
 equalTerm (XTypeAbs a b c) (XTypeAbs x y z) = S.eqTyVar a x && equalType b y && equalTerm c z
 equalTerm (XTypeApp a b) (XTypeApp c d) = equalTerm a c && equalComputation b d
 equalTerm (XLet a b c) (XLet x y z) = S.eqName a x && equalTerm b y && equalTerm c z
-equalTerm (XLetRec ds a) (XLetRec es b) = S.eqList (\((,,) n t x) ((,,) m u y) -> S.eqName n m && equalType t u && equalTerm x y) ds es && equalTerm a b
+equalTerm (XLetRec ds a) (XLetRec es b) = S.eqList (\(n, t, x) (m, u, y) -> S.eqName n m && equalType t u && equalTerm x y) ds es && equalTerm a b
 equalTerm (XIntTerm a) (XIntTerm b) = a == b
 equalTerm (XDoubleTerm a) (XDoubleTerm b) = eqDouble a b
 equalTerm (XBoolTerm a) (XBoolTerm b) = eq a b
@@ -217,23 +217,23 @@ class Read a where { read :: String -> a }
 instance Read Int where { read = readInt }
 instance Read Double where { read = readDouble }
 doubleWithin actual bound = ltDouble actual bound || eqDouble actual bound
-group :: forall a. Eq a => [] a -> [] ([] a)
-group xs = case xs of { [] -> []; (:) x rest -> case S.span (eq x) rest of { (,) same different -> (:) ((:) x same) (group different) } }
-class Concatenate a where { concat :: [] a -> a }
+group :: forall a. Eq a => [a] -> [[a]]
+group xs = case xs of { [] -> []; x : rest -> case S.span (eq x) rest of { (same, different) -> (x : same) : group different } }
+class Concatenate a where { concat :: [a] -> a }
 instance Concatenate String where { concat = S.concatStrings }
-instance forall a. Concatenate ([] a) where { concat = S.concat }
-cycle :: forall a. [] a -> [] a
+instance forall a. Concatenate [a] where { concat = S.concat }
+cycle :: forall a. [a] -> [a]
 cycle xs = S.append xs (cycle xs)
 repeatChar count code = S.concatStrings (S.replicate count (stringFromCode code))
-maximum :: forall a. Ord a => [] a -> a
+maximum :: forall a. Ord a => [a] -> a
 maximum xs = S.foldl (\a b -> if compare a b < 0 then b else a) (S.head xs) (S.tail xs)
-minimum :: forall a. Ord a => [] a -> a
+minimum :: forall a. Ord a => [a] -> a
 minimum xs = S.foldl (\a b -> if compare a b > 0 then b else a) (S.head xs) (S.tail xs)
 
 traverseIntMap :: forall a b. (Int -> a -> Either String b) -> IntMap a -> Either String (IntMap b)
 traverseIntMap f m = traverseIntEntries f (IM.toList m)
-traverseIntEntries :: forall a b. (Int -> a -> Either String b) -> [] ((,) Int a) -> Either String (IntMap b)
-traverseIntEntries f entries = S.mapEither IM.fromList (S.mapM (\((,) k v) -> S.mapEither ((,) k) (f k v)) entries)
+traverseIntEntries :: forall a b. (Int -> a -> Either String b) -> [(Int, a)] -> Either String (IntMap b)
+traverseIntEntries f entries = S.mapEither IM.fromList (S.mapM (\(k, v) -> S.mapEither (k,) (f k v)) entries)
 
 subtract x y = y - x
 even x = remInt x 2 == 0
@@ -245,12 +245,12 @@ stringPrefixLength :: (Int -> Bool) -> String -> Int -> Int
 stringPrefixLength predicate text i = if i == stringLength text || S.not (predicate (stringCodeAt text i)) then i else stringPrefixLength predicate text (i + 1)
 
 negateInt x = 0 - x
-splitIntMap key map = (,) (IM.filterWithKey (\k _ -> k < key) map) (IM.filterWithKey (\k _ -> k > key) map)
+splitIntMap key map = (IM.filterWithKey (\k _ -> k < key) map, IM.filterWithKey (\k _ -> k > key) map)
 
-concatMap :: forall a b. Concatenate b => (a -> b) -> [] a -> b
+concatMap :: forall a b. Concatenate b => (a -> b) -> [a] -> b
 concatMap f xs = concat (S.map f xs)
 stringMap f text = S.concatStrings (S.map (\i -> stringFromCode (f (stringCodeAt text i))) (S.range 0 (stringLength text - 1)))
-lines :: String -> [] String
+lines :: String -> [String]
 lines text = if stringLength text == 0 then [] else
   let chunks = O.lines text in if O.ends "\n" text then S.init chunks else chunks
 
@@ -285,21 +285,21 @@ layoutExpr expression = case expression of
  SSignature body annotation -> SSignature (layoutExpr body) annotation
  SCase scrutinee alternatives -> SCase (layoutExpr scrutinee) (S.map (\(SAlternative pattern body) -> SAlternative pattern (layoutExpr body)) alternatives)
  SDo statements body -> SDo (S.map layoutStatement statements) (layoutExpr body)
- SEquations equations -> SEquations (S.map (\((,) patterns body) -> (,) patterns (layoutExpr body)) equations)
+ SEquations equations -> SEquations (S.map (\(patterns, body) -> (patterns, layoutExpr body)) equations)
  SLetRec bindings body -> SLetRec (S.map layoutBinding bindings) (layoutExpr body)
  SChecked ty body -> SChecked ty (layoutExpr body)
  SSharedBind pattern action continuation binding failure -> SSharedBind pattern (layoutExpr action) (layoutExpr continuation) (layoutExpr binding) (layoutExpr failure)
  SGuard condition branch fallback -> SGuard (layoutExpr condition) (layoutExpr branch) (layoutExpr fallback)
- SInfixChain first items -> SInfixChain (layoutExpr first) (S.map (\((,) item rhs) -> (,) (layoutInfixItem item) (layoutExpr rhs)) items)
+ SInfixChain first items -> SInfixChain (layoutExpr first) (S.map (\(item, rhs) -> (layoutInfixItem item, layoutExpr rhs)) items)
  SLeftSection lhs item -> SLeftSection (layoutExpr lhs) (layoutInfixItem item)
  SRightSection item rhs -> SRightSection (layoutInfixItem item) (layoutExpr rhs)
  SUnaryNeg inner -> SUnaryNeg (layoutExpr inner)
  SFixityScope fixities body -> SFixityScope fixities (layoutExpr body)
- SRecordConstruct ctor fields -> SRecordConstruct ctor (S.map (\((,) name val) -> (,) name (layoutExpr val)) fields)
- SRecordUpdate base fields -> SRecordUpdate (layoutExpr base) (S.map (\((,) name val) -> (,) name (layoutExpr val)) fields)
+ SRecordConstruct ctor fields -> SRecordConstruct ctor (S.map (\(name, val) -> (name, layoutExpr val)) fields)
+ SRecordUpdate base fields -> SRecordUpdate (layoutExpr base) (S.map (\(name, val) -> (name, layoutExpr val)) fields)
  _ -> expression
-layoutBinding :: (,,) String RecursiveMode SExpr -> (,,) String RecursiveMode SExpr
-layoutBinding ((,,) name mode body) = (,,) name mode (layoutExpr body)
+layoutBinding :: (String, RecursiveMode, SExpr) -> (String, RecursiveMode, SExpr)
+layoutBinding (name, mode, body) = (name, mode, layoutExpr body)
 layoutStatement :: SStatement -> SStatement
 layoutStatement statement = case statement of
  SDoBind pattern body -> SDoBind pattern (layoutExpr body)
@@ -307,7 +307,7 @@ layoutStatement statement = case statement of
  SDoLet name annotation body -> SDoLet name annotation (layoutExpr body)
  SDoLetRec bindings -> SDoLetRec (S.map layoutBinding bindings)
 layoutInstance :: SInstanceDecl -> SInstanceDecl
-layoutInstance (SInstanceDecl variables predicates name types methods) = SInstanceDecl variables predicates name types (S.map (\((,) method body) -> (,) method (layoutExpr body)) methods)
+layoutInstance (SInstanceDecl variables predicates name types methods) = SInstanceDecl variables predicates name types (S.map (\(method, body) -> (method, layoutExpr body)) methods)
 layoutProgram :: SProgram -> SProgram
 layoutProgram program = case program of
  SProgram datatypes body -> SProgram datatypes (layoutExpr body)
@@ -319,13 +319,13 @@ layoutComparisonChecks = let
   span = SourceSpan "main" "Main" "first.emlf" 1 2 3 4
   site = SCallSite "x" span (SVar "x")
   same = SCallSite "x" (SourceSpan "main" "Main" "second.emlf" 8 9 10 11) (SVar "x")
-  different = (:)
-    (SCallSite "y" span (SVar "x")) ((:)
-    (SCallSite "x" (SourceSpan "other" "Main" "first.emlf" 1 2 3 4) (SVar "x")) ((:)
-    (SCallSite "x" (SourceSpan "main" "Other" "first.emlf" 1 2 3 4) (SVar "x")) ((:)
-    (SCallSite "x" span (SVar "y")) ((:)
-    (SVar "x") ((:)
-    (SSourceDefinition site) [])))))
+  different = [ SCallSite "y" span (SVar "x")
+    , SCallSite "x" (SourceSpan "other" "Main" "first.emlf" 1 2 3 4) (SVar "x")
+    , SCallSite "x" (SourceSpan "main" "Other" "first.emlf" 1 2 3 4) (SVar "x")
+    , SCallSite "x" span (SVar "y")
+    , SVar "x"
+    , SSourceDefinition site
+    ]
   annotation = SAnnotation [] (SCon "Int" [])
   changedAnnotation = SAnnotation [] (SCon "Bool" [])
  in do
@@ -340,5 +340,5 @@ layoutComparisonChecks = let
 layoutModule :: SourceModule -> SourceModule
 layoutModule (SourceModule file name exports imports datatypes classes instances values body syntax frontend) =
  SourceModule file name exports imports datatypes classes (S.map layoutInstance instances)
-  (S.map (\((,,) n annotation value) -> (,,) n annotation (layoutExpr value)) values)
+  (S.map (\(n, annotation, value) -> (n, annotation, layoutExpr value)) values)
   (S.maybe Nothing (\value -> Just (layoutExpr value)) body) syntax frontend

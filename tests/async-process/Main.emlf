@@ -18,9 +18,9 @@ cancelled :: Int -> ProcessOutcome -> Bool
 cancelled reason outcome = case outcome of { Cancelled actual cleanup -> actual == reason && cleanup == 0; _ -> False }
 timedOut :: ProcessOutcome -> Bool
 timedOut outcome = case outcome of { TimedOut cleanup -> cleanup == 0; _ -> False }
-args2 a b = (:) a ((:) b [])
-args3 a b c = (:) a ((:) b ((:) c []))
-args4 a b c d = (:) a ((:) b ((:) c ((:) d [])))
+args2 a b = [a, b]
+args3 a b c = [a, b, c]
+args4 a b c d = [a, b, c, d]
 spec helper work name arguments = command helper arguments (work ++ "/" ++ name ++ ".out") (work ++ "/" ++ name ++ ".err")
 launch scope specification = do { result <- submit scope specification; right result }
 await scope handle = do { result <- awaitProcess scope handle; right result }
@@ -169,11 +169,11 @@ failureScope helper work = do
 closed helper work = do
  escaped <- withProcessScope (ScopeOptions 1 1 1) (\scope -> do
   handle <- launch scope (spec helper work "joined" (args2 "mark" (work ++ "/joined.marker")))
-  ioReturn (Right ((,) scope handle)))
+  ioReturn (Right (scope, handle)))
  pair <- right escaped
  assertFile (work ++ "/joined.marker") "launched\n"
  case pair of
-  (,) scope handle -> do
+  (scope, handle) -> do
    rejected <- awaitProcess scope handle
    assert (errorIs 3 rejected || errorIs 5 rejected) "closed handle remained valid"
  putStrLn "PASS normal-scope-join-closed-handle"
@@ -218,7 +218,7 @@ transport helper work = do
  writeFile (work ++ "/transport.stdin") "stdin λ\n"
  setEnv "ASYNC_PARENT_ONLY" "must not be inherited"
  result <- withProcessScope (ScopeOptions 1 1 2) (\scope -> do
-  let env = ReplaceEnvironment ((:) "ASYNC_VALUE=line one\nλ=x" ((:) "ASYNC_EMPTY=" []))
+  let env = ReplaceEnvironment ["ASYNC_VALUE=line one\nλ=x", "ASYNC_EMPTY="]
   let arguments = args2 "transport" "space ; $() ' \" \\ \t\nλ"
   handle <- launch scope (ProcessSpec helper arguments work "transport.stdin" "transport.out" "transport.err" env 0 0)
   outcome <- await scope handle
@@ -239,7 +239,7 @@ inheritedEnvironment helper work = do
   blocker <- launch scope (spec helper work "snapshot-blocker" (args3 "hold" (work ++ "/snapshot.ready") (work ++ "/snapshot.release")))
   ready scope blocker (work ++ "/snapshot.ready")
   setEnv "ASYNC_SNAPSHOT" "submitted value"
-  queued <- launch scope (spec helper work "snapshot" ((:) "environment" []))
+  queued <- launch scope (spec helper work "snapshot" ["environment"])
   setEnv "ASYNC_SNAPSHOT" "changed after submit"
   writeFile (work ++ "/snapshot.release") "release\n"
   outcome <- await scope queued
@@ -252,7 +252,7 @@ inheritedEnvironment helper work = do
 
 logs helper work = do
  result <- withProcessScope (ScopeOptions 1 1 1) (\scope -> do
-  handle <- launch scope (spec helper work "large" ((:) "large-logs" []))
+  handle <- launch scope (spec helper work "large" ["large-logs"])
   outcome <- await scope handle
   assert (exited 0 outcome) "large stdout/stderr child failed or deadlocked"
   ioReturn (Right ()))

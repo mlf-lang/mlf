@@ -980,7 +980,7 @@ packedFileOrigin derived projected initialScope origin originBytes initialBudget
                                   Nothing -> ordinary expr
                                 WrittenOrigin -> ordinary expr
                               SApp f a ->
-                                let single = next 25 ((:) "a") (f : a : rest)
+                                let single = next 25 ("a" :) (f : a : rest)
                                     -- The original writer consumes the first application before it
                                     -- inspects the function. Stay within that page and budget.
                                     applied prefix spelling overhead = case positionSymbol spelling names of
@@ -1114,7 +1114,7 @@ packedFileOrigin derived projected initialScope origin originBytes initialBudget
                                                   -- code once its spelling is interned. Keep at most one such pair
                                                   -- per existing location. Binders still supply their current name.
                                                   reuse cached =
-                                                    let single = next ((:) (locationFragment cached)) locations
+                                                    let single = next (locationFragment cached :) locations
                                                         both leafCost fragment withApps saved =
                                                           let remaining = budget - cost - leafCost
                                                               resume =
@@ -1224,7 +1224,7 @@ packedFileOrigin derived projected initialScope origin originBytes initialBudget
                                                           then next complete locations
                                                           else
                                                             let fragment = concatStringList (complete [])
-                                                             in next ((:) fragment) (IM.insert key (CachedLocation fragment) locations)
+                                                             in next (fragment :) (IM.insert key (CachedLocation fragment) locations)
                                           else
                                             let fields = Separate.pack [display, Q.encodeSourceSpan span]
                                              in next (20 + stringUtf8Length fields) (\tail -> "S" : fields : tail) (body : rest)

@@ -15,28 +15,28 @@ rows key saved = J.values (J.get key saved)
 identity row = J.getText "id" "" row
 findTask tasks name = S.fromMaybe (panic ("missing scheduler task " ++ name)) (S.find (\row -> eqString (identity row) name) tasks)
 primaryBuilds saved = S.filter (\row -> S.not (eqString (J.getText "kind" "" row) "native crate library")) (rows "builds" saved)
-keys saved = J.Object (S.map (\row -> (,) (J.getText "job_id" "" row) (J.get "key" row)) (primaryBuilds saved))
+keys saved = J.Object (S.map (\row -> (J.getText "job_id" "" row, J.get "key" row)) (primaryBuilds saved))
 context parent suffix = P.Context (P.work parent) (P.manager parent) (P.compiler parent) (P.work parent ++ "/" ++ suffix) (P.windows parent)
-arguments cache jobs = (:) "--cache-dir" ((:) cache ((:) "--jobs" ((:) (showInt jobs) ((:) "build" []))))
+arguments cache jobs = ["--cache-dir", cache, "--jobs", showInt jobs, "build"]
 binary c name = P.exe c (P.output c ++ "/bin/" ++ name)
 runBinary c name expected = do
  let stem = P.work c ++ "/program-" ++ name
- code <- O.exec (P.work c) ((:) (binary c name) []) "" (stem ++ ".out") (stem ++ ".err") 60
+ code <- O.exec (P.work c) [binary c name] "" (stem ++ ".out") (stem ++ ".err") 60
  out <- readFile (stem ++ ".out")
  err <- readFile (stem ++ ".err")
  H.assert (code == 0 && eqString out expected && eqString err "") ("scheduler executable output differs: " ++ name ++ ": " ++ out ++ err)
-digests c = S.mapM (\name -> do { hash <- fileDigest (binary c name); return ((,) name (J.str hash)) }) (O.words "normal bare")
+digests c = S.mapM (\name -> do { hash <- fileDigest (binary c name); return (name, J.str hash) }) (O.words "normal bare")
 invocationDirectory saved = O.parent (J.getText "plan" "" (S.head (rows "scheduler" saved)))
 evidencePaths saved =
  let scheduler = S.head (rows "scheduler" saved) in
  let directory = invocationDirectory saved in
- (:) (J.getText "plan" "" scheduler) ((:) (directory ++ "/context.json") (S.map (\job -> directory ++ "/jobs/" ++ identity job ++ "/result.json") (rows "jobs" scheduler)))
+ J.getText "plan" "" scheduler : (directory ++ "/context.json") : S.map (\job -> directory ++ "/jobs/" ++ identity job ++ "/result.json") (rows "jobs" scheduler)
 hashEvidence paths = do
  hashes <- S.mapM (\path -> do
   present <- fileExists path
   H.assert present ("earlier invocation evidence was removed: " ++ path)
   digest <- fileDigest path
-  return ((,) path (J.str digest))) paths
+  return (path, J.str digest)) paths
  return (J.Object hashes)
 checkGraph jobs saved = do
  H.assert (J.getBool "complete" False saved) "scheduler build report is incomplete"
@@ -79,8 +79,8 @@ fixture directory = do
 -- These are independent coordinators, each with its own build lock and logs.
 -- Only their content-addressed artifact cache is shared.
 coordinatorTask c cache name =
- let argv = S.append ((:) (P.manager c) ((:) "--manifest" ((:) (P.work c ++ "/app/mlf-package.json") ((:) "--compiler" ((:) (P.compiler c) ((:) "--build-dir" ((:) (P.output c) []))))))) (arguments cache 2) in
- S.append ((:) name ((:) "1800" ((:) "0" ((:) (P.work c) ((:) "" ((:) (P.work c ++ "/" ++ name ++ ".out") ((:) (P.work c ++ "/" ++ name ++ ".err") ((:) (showInt (S.length argv)) [])))))))) argv
+ let argv = S.append [P.manager c, "--manifest", P.work c ++ "/app/mlf-package.json", "--compiler", P.compiler c, "--build-dir", P.output c] (arguments cache 2) in
+ S.append [name, "1800", "0", P.work c, "", P.work c ++ "/" ++ name ++ ".out", P.work c ++ "/" ++ name ++ ".err", showInt (S.length argv)] argv
 concurrentCache parent = do
  let directory = P.work parent
  let cache = directory ++ "/concurrent cache"
@@ -88,16 +88,16 @@ concurrentCache parent = do
  let second = context parent "coordinator two"
  selected <- O.envDefault "MLF_BUILD_RUNNER" (O.parent (P.manager parent) ++ "/mlf-build-runner")
  runner <- O.executable selected
- nonceStatus <- O.exec directory ((:) runner ((:) "--new-invocation-id" [])) "" (directory ++ "/nonce.out") (directory ++ "/nonce.err") 60
+ nonceStatus <- O.exec directory [runner, "--new-invocation-id"] "" (directory ++ "/nonce.out") (directory ++ "/nonce.err") 60
  nonce <- readFile (directory ++ "/nonce.out")
  H.assert (nonceStatus == 0 && stringLength (O.trim nonce) == 64) "native helper did not supply an invocation ID"
  let invocation = O.trim nonce
  let plan = directory ++ "/coordinators.plan"
  let result = directory ++ "/coordinators.json"
- let header = (:) "MLF_BUILD_PLAN" ((:) "1" ((:) invocation ((:) "2" ((:) "2" []))))
+ let header = ["MLF_BUILD_PLAN", "1", invocation, "2", "2"]
  writeFile plan (O.pack (S.append header (S.append (coordinatorTask first cache "first") (coordinatorTask second cache "second"))))
  digest <- fileDigest plan
- status <- O.exec directory ((:) runner ((:) plan ((:) result []))) "" (directory ++ "/coordinators.out") (directory ++ "/coordinators.err") 1800
+ status <- O.exec directory [runner, plan, result] "" (directory ++ "/coordinators.out") (directory ++ "/coordinators.err") 1800
  outcome <- J.read result
  H.assert (status == 0 && J.getBool "complete" False outcome && integer "exit_code" outcome == 0 && J.equal (J.get "protocol_version" outcome) (J.num 1) && eqString (J.getText "invocation_id" "" outcome) invocation && eqString (J.getText "plan_digest" "" outcome) digest) "concurrent coordinators failed or returned an unbound result"
  H.assert (integer "maximum_parallel_jobs" outcome == 2 && S.length (rows "tasks" outcome) == 2 && S.all (\task -> eqString (J.getText "state" "" task) "succeeded") (rows "tasks" outcome)) "independent coordinators did not overlap successfully"
@@ -115,13 +115,13 @@ concurrentCache parent = do
   valid <- B.cacheValid (cache ++ "/" ++ key) key
   let producers = S.filter (\row -> eqString (J.getText "key" "" row) key && S.not (J.getBool "cached" True row)) completed
   H.assert (valid && S.length producers == 1) "shared cache published an invalid artifact or built one key more than once") artifactKeys
- S.mapM_ (\c -> S.mapM_ (\name -> runBinary c name "42\n") (O.words "normal bare")) ((:) first ((:) second []))
+ S.mapM_ (\c -> S.mapM_ (\name -> runBinary c name "42\n") (O.words "normal bare")) [first, second]
 
 edgeCases parent = do
  let directory = P.work parent ++ "/empty graph"
  O.mkdir (directory ++ "/app")
  let empty = P.Context directory (P.manager parent) (P.compiler parent) (directory ++ "/build") (P.windows parent)
- let command = J.set "command" (J.stringArray ((:) (P.manager parent) ((:) "--version" []))) J.empty
+ let command = J.set "command" (J.stringArray [P.manager parent, "--version"]) J.empty
  let manifest = J.set "tests" (J.set "command-only" command J.empty) (J.set "library" (J.set "modules" (J.set "Unused" (J.str "Unused.emlf") J.empty) J.empty) (J.set "format" (J.num 1) (J.set "name" (J.str "empty-graph") (J.set "version" (J.str "0.1.0") J.empty))))
  J.write (directory ++ "/app/mlf-package.json") manifest
  writeFile (directory ++ "/app/Unused.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Unused where\nbroken :: Int\nbroken = True\n"
@@ -131,7 +131,7 @@ edgeCases parent = do
  let collision = P.Context directory (P.manager parent) (P.compiler parent) (directory ++ "/collision") (P.windows parent)
  let executable = J.set "main" (J.str "Main.emlf") J.empty
  let native = J.set "main" (J.str "Other.emlf") (J.set "stdout" (J.str "43\n") J.empty)
- let required = J.set "requires" (J.stringArray ((:) "test-foo" [])) command
+ let required = J.set "requires" (J.stringArray ["test-foo"]) command
  let targets = J.set "executables" (J.set "test-foo" executable J.empty) (J.set "tests" (J.set "foo" native (J.set "needs" required J.empty)) (J.set "library" J.empty manifest))
  J.write (directory ++ "/app/mlf-package.json") targets
  writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nmain = printInt 42\n"
@@ -150,11 +150,11 @@ tamperBeforeFinish parent = do
  let helperSource = directory ++ "/tamper.c"
  let helperBin = P.exe c (directory ++ "/tamper")
  writeFile helperSource "#include <stdio.h>\nint main(int argc, char **argv) { if (argc != 2) return 2; FILE *f = fopen(argv[1], \"wb\"); if (!f) return 3; fputs(\"tampered-after-schedule\", f); return fclose(f) ? 4 : 0; }\n"
- O.run directory ((:) "clang" ((:) helperSource ((:) "-o" ((:) helperBin []))))
+ O.run directory ["clang", helperSource, "-o", helperBin]
  writeFile (directory ++ "/app/base/mlf-package.json") "{\"format\":1,\"name\":\"base\",\"version\":\"0.1.0\",\"library\":{\"modules\":{\"Base\":\"Base.emlf\"}}}"
  writeFile (directory ++ "/app/base/Base.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Base where\nvalue = 42\n"
  writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport Base\nmain = printInt value\n"
- let baseManifest = J.Object ((:) ((,) "format" (J.num 1)) ((:) ((,) "name" (J.str "tamper-finish")) ((:) ((,) "version" (J.str "0.1.0")) ((:) ((,) "dependencies" (J.Object ((:) ((,) "base" (J.Object ((:) ((,) "path" (J.str "base")) []))) []))) ((:) ((,) "executables" (J.Object ((:) ((,) "app" (J.Object ((:) ((,) "main" (J.str "Main.emlf")) []))) []))) [])))))
+ let baseManifest = J.Object [("format", J.num 1), ("name", J.str "tamper-finish"), ("version", J.str "0.1.0"), ("dependencies", J.Object [("base", J.Object [("path", J.str "base")])]), ("executables", J.Object [("app", J.Object [("main", J.str "Main.emlf")])])]
  J.write (directory ++ "/app/mlf-package.json") baseManifest
  P.expect c (arguments cache 1) True ""
  warm <- P.report c
@@ -162,12 +162,12 @@ tamperBeforeFinish parent = do
  let mlfciPath = J.getText "metadata" "" baseRow
  let mlfcoPath = Artifact.objectPath mlfciPath
  S.mapM_ (\targetPath -> do
-  let testEntry = J.Object ((:) ((,) "requires" (J.stringArray ((:) "app" []))) ((:) ((,) "command" (J.stringArray ((:) helperBin ((:) targetPath [])))) []))
-  J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (J.Object ((:) ((,) "tamper" testEntry) [])) baseManifest)
-  P.expect c ((:) "--cache-dir" ((:) cache ((:) "--jobs" ((:) "1" ((:) "test" []))))) False "changed during build/test"
+  let testEntry = J.Object [("requires", J.stringArray ["app"]), ("command", J.stringArray [helperBin, targetPath])]
+  J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (J.Object [("tamper", testEntry)]) baseManifest)
+  P.expect c ["--cache-dir", cache, "--jobs", "1", "test"] False "changed during build/test"
   rejected <- P.report c
   H.assert (S.not (J.getBool "complete" True rejected)) ("post-schedule tamper before finish marked complete: " ++ targetPath)
-  P.expect c (arguments cache 1) True "") ((:) mlfcoPath ((:) mlfciPath []))
+  P.expect c (arguments cache 1) True "") [mlfcoPath, mlfciPath]
 
 integration :: IO ()
 integration = H.withScratch (\directory -> do
@@ -191,7 +191,7 @@ integration = H.withScratch (\directory -> do
   hashes <- digests parallel
   H.assert (J.equal (keys initial) (keys saved) && J.equal (J.Object original) (J.Object hashes)) "worker count changed artifact keys or binary bytes"
   H.assert (S.all (J.getBool "cached" False) (rows "builds" saved)) "warm scheduler invocation rebuilt an artifact"
-  S.mapM_ (\name -> runBinary parallel name "42\n") (O.words "normal bare")) ((:) 2 ((:) 4 []))
+  S.mapM_ (\name -> runBinary parallel name "42\n") (O.words "normal bare")) [2, 4]
  writeFile (directory ++ "/app/left/Left.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Left where\nimport MLF.Primitive\nimport Base\nleft :: Int\nleft = True\n"
  P.expect serial (arguments cache 1) False ""
  failedSerial <- P.report serial
@@ -220,7 +220,7 @@ integration = H.withScratch (\directory -> do
  checkGraph 4 recovered
  H.assert (J.equal (keys initial) (keys recovered)) "failed invocation poisoned the recoverable cache"
  retained <- hashEvidence (evidencePaths initial)
- let directories = S.map invocationDirectory ((:) initial ((:) failedSerial ((:) failed ((:) recovered []))))
+ let directories = S.map invocationDirectory [initial, failedSerial, failed, recovered]
  H.assert (S.length (S.nubBy eqString directories) == 4 && J.equal evidence retained) "later invocations reused worker paths or overwrote earlier plan, context or receipts"
  concurrentCache serial
  edgeCases serial

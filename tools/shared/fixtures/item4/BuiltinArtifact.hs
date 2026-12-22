@@ -47,7 +47,7 @@ main = do
   staleSelection <- C.withPrelude spec [source] [("not-opened.mlfci", stale)]
   check "stale builtin dependency rejected before shortcut file access" (case staleSelection of { T.Left message -> P.eqString message "stale or forged builtin crate identity"; T.Right _ -> False })
   restored <- expect "decode builtin object" (A.decodeObject iface (A.encodeObject object))
-  _ <- expect "link restored builtin object" (A.linkCheckedObjects ((:) restored []) (A.crateId iface))
+  _ <- expect "link restored builtin object" (A.linkCheckedObjects [restored] (A.crateId iface))
   putStrLn "item4 builtin artifact end-to-end: passed"
 
 

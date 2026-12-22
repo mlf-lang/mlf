@@ -112,10 +112,10 @@ pNot parser =
     )
 
 pMany :: forall a. Parser a -> Parser [a]
-pMany parser = pChoice (pBind parser (\a -> pMap ((:) a) (pMany parser))) (pPure [])
+pMany parser = pChoice (pBind parser (\a -> pMap (a :) (pMany parser))) (pPure [])
 
 pSome :: forall a. Parser a -> Parser [a]
-pSome parser = pBind parser (\a -> pMap ((:) a) (pMany parser))
+pSome parser = pBind parser (\a -> pMap (a :) (pMany parser))
 
 pOptional :: forall a. Parser a -> Parser (Maybe a)
 pOptional parser = pChoice (pMap Just parser) (pPure Nothing)
@@ -127,7 +127,7 @@ pSepBy :: forall a b. Parser a -> Parser b -> Parser [a]
 pSepBy parser separator = pChoice (pSepBy1 parser separator) (pPure [])
 
 pSepBy1 :: forall a b. Parser a -> Parser b -> Parser [a]
-pSepBy1 parser separator = pBind parser (\a -> pMap ((:) a) (pMany (pThen separator parser)))
+pSepBy1 parser separator = pBind parser (\a -> pMap (a :) (pMany (pThen separator parser)))
 
 pSepEndBy :: forall a b. Parser a -> Parser b -> Parser [a]
 pSepEndBy parser separator = pChoice (pSepEndBy1 parser separator) (pPure [])
@@ -138,7 +138,7 @@ pSepEndBy1 parser separator =
     parser
     ( \a ->
         pChoice
-          (pThen separator (pMap ((:) a) (pSepEndBy parser separator)))
+          (pThen separator (pMap (a :) (pSepEndBy parser separator)))
           (pPure [a])
     )
 

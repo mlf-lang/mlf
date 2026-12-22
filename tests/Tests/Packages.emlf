@@ -25,19 +25,19 @@ windows (Context _ _ _ _ w) = w
 exe c path = path ++ (if windows c then ".exe" else "")
 program c = exe c (output c ++ "/bin/hello")
 obj entries = J.Object entries
-field key value = (,) key value
+field key value = (key, value)
 text = J.str
 list = J.Array
-expect :: Context -> [] String -> Bool -> String -> IO ((,) String String)
+expect :: Context -> [String] -> Bool -> String -> IO (String, String)
 expect c args success reason = do
  let stem = work c ++ "/invocation"
- let base = (:) (manager c) ((:) "--manifest" ((:) (work c ++ "/app/mlf-package.json") ((:) "--compiler" ((:) (compiler c) ((:) "--build-dir" ((:) (output c) []))))))
+ let base = [manager c, "--manifest", work c ++ "/app/mlf-package.json", "--compiler", compiler c, "--build-dir", output c]
  code <- O.exec (work c) (S.append base args) "" (stem ++ ".out") (stem ++ ".err") 1800
  stdout <- readFile (stem ++ ".out")
  stderr <- readFile (stem ++ ".err")
  H.assert (H.eq (code == 0) success) ("package command status " ++ showInt code ++ ": " ++ stderr)
  H.assert (eqString reason "" || H.contains reason stderr) ("package error missing " ++ reason ++ ": " ++ stderr)
- return ((,) stdout stderr)
+ return (stdout, stderr)
 manifest c = J.read (work c ++ "/app/mlf-package.json")
 edit c f = do { before <- manifest c; J.write (work c ++ "/app/mlf-package.json") (f before) }
 report c = J.read (output c ++ "/build-report.json")
@@ -47,25 +47,25 @@ codegenRow identity saved =
  let metadata = J.getText "metadata" "" (crateRow identity saved) in
  S.fromMaybe (panic ("missing codegen action " ++ identity)) (S.find (\row -> eqString (J.getText "metadata" "" row) metadata) (J.values (J.get "codegen" saved)))
 compilerCommandStage row = case J.getStrings "argv" row of
- (:) _ ((:) "build" ((:) "--emit" ((:) kind rest))) -> if S.elem eqString "--interface" rest then "interface" else kind
+ _ : "build" : "--emit" : kind : rest -> if S.elem eqString "--interface" rest then "interface" else kind
  _ -> ""
 compilerCommands stage saved = S.filter (\row -> eqString stage (compilerCommandStage row)) (J.values (J.get "commands" saved))
 runBinary c expected = do
- code <- O.exec (work c) ((:) (program c) []) "" (work c ++ "/program.out") (work c ++ "/program.err") 60
+ code <- O.exec (work c) [program c] "" (work c ++ "/program.out") (work c ++ "/program.err") 60
  out <- readFile (work c ++ "/program.out")
  err <- readFile (work c ++ "/program.err")
  H.assert (code == 0 && eqString out expected && eqString err "") ("package program output mismatch: " ++ out ++ err)
 passed label = do { Coverage.passed "packages" label; putStrLn ("PASS " ++ label) }
 dependencyPathShapes = do
  let digest = J.str (S.concatMapString (\_ -> "a") (S.range 0 63))
- let receipt path = J.Object ((:) ((,) path digest) [])
- let absolute = (:) "/cache/unit.mlfci" ((:) "C:/cache with spaces/unit.mlfci" ((:) "d:\\cache\\unit.mlfco" ((:) "\\\\server\\share\\unit.mlfci" ((:) "//server/share/unit.mlfco" []))))
+ let receipt path = J.Object [(path, digest)]
+ let absolute = ["/cache/unit.mlfci", "C:/cache with spaces/unit.mlfci", "d:\\cache\\unit.mlfco", "\\\\server\\share\\unit.mlfci", "//server/share/unit.mlfco"]
  S.mapM_ (\path -> do
   let proof = receipt path
   A.assert (B.validDependencyShape proof) ("absolute dependency path rejected: " ++ path)
   merged <- A.right (\message -> message) (B.mergeDependencyProof proof proof)
   A.assert (J.equal proof merged) "dependency proof changed its exact path") absolute
- let relative = (:) "" ((:) "cache/unit.mlfci" ((:) "./cache/unit.mlfci" ((:) "C:cache/unit.mlfci" ((:) "\\cache\\unit.mlfci" ((:) "1:/cache/unit.mlfci" [])))))
+ let relative = ["", "cache/unit.mlfci", "./cache/unit.mlfci", "C:cache/unit.mlfci", "\\cache\\unit.mlfci", "1:/cache/unit.mlfci"]
  S.mapM_ (\path -> do
   A.assert (S.not (B.validDependencyShape (receipt path))) ("relative dependency path accepted: " ++ path)
   case B.mergeDependencyProof J.empty (receipt path) of {Left _ -> A.succeed (); Right _ -> A.fail "relative path entered a dependency proof"}) relative
@@ -90,16 +90,16 @@ dependencyPathShapes = do
  checkPath "join posix root + backslash" "/out\\dir" (O.join "/" "out\\dir")
  checkPath "parent posix literal backslash" "/tmp/out\\dir" (O.parent "/tmp/out\\dir/file")
  checkPath "base posix literal backslash" "a\\b" (O.base "/tmp/out\\dir/a\\b")
- let uncPlan = Cmd.planPaths "//server/share/ws" (obj ((:) (field "cache-dir" (text "D:/cache")) ((:) (field "build-dir" (text "D:\\out")) ((:) (field "runtime-libs" (text "\\\\second\\share\\libs")) ((:) (field "pgo-use" (text "rel\\prof")) [])))))
+ let uncPlan = Cmd.planPaths "//server/share/ws" (obj [field "cache-dir" (text "D:/cache"), field "build-dir" (text "D:\\out"), field "runtime-libs" (text "\\\\second\\share\\libs"), field "pgo-use" (text "rel\\prof")])
  checkPath "planPaths unc cache-dir" "D:/cache" (J.getText "cache-dir" "" uncPlan)
  checkPath "planPaths unc build-dir" "D:/out" (J.getText "build-dir" "" uncPlan)
  checkPath "planPaths unc runtime-libs" "//second/share/libs" (J.getText "runtime-libs" "" uncPlan)
  checkPath "planPaths unc pgo-use" "//server/share/ws/rel/prof" (J.getText "pgo-use" "" uncPlan)
- checkPath "resolveRuntimeLibsPath unc drive slash" "D:/libs" (J.getText "runtime-libs" "" (Cmd.resolveRuntimeLibsPath "//server/share/ws" (obj ((:) (field "runtime-libs" (text "D:/libs")) []))))
- checkPath "resolveRuntimeLibsPath unc drive backslash" "D:/libs" (J.getText "runtime-libs" "" (Cmd.resolveRuntimeLibsPath "//server/share/ws" (obj ((:) (field "runtime-libs" (text "D:\\libs")) []))))
- checkPath "resolveRuntimeLibsPath unc second" "//second/share/libs" (J.getText "runtime-libs" "" (Cmd.resolveRuntimeLibsPath "//server/share/ws" (obj ((:) (field "runtime-libs" (text "\\\\second\\share\\libs")) []))))
- checkPath "resolveRuntimeLibsPath unc relative" "//server/share/ws/rel/libs" (J.getText "runtime-libs" "" (Cmd.resolveRuntimeLibsPath "//server/share/ws" (obj ((:) (field "runtime-libs" (text "rel\\libs")) []))))
- let posixCfg = Cmd.resolveRuntimeLibsPath "/tmp/ws" (obj ((:) (field "runtime-libs" (text "rel\\libs")) ((:) (field "pgo-use" (text "p\\one.profdata")) [])))
+ checkPath "resolveRuntimeLibsPath unc drive slash" "D:/libs" (J.getText "runtime-libs" "" (Cmd.resolveRuntimeLibsPath "//server/share/ws" (obj [field "runtime-libs" (text "D:/libs")])))
+ checkPath "resolveRuntimeLibsPath unc drive backslash" "D:/libs" (J.getText "runtime-libs" "" (Cmd.resolveRuntimeLibsPath "//server/share/ws" (obj [field "runtime-libs" (text "D:\\libs")])))
+ checkPath "resolveRuntimeLibsPath unc second" "//second/share/libs" (J.getText "runtime-libs" "" (Cmd.resolveRuntimeLibsPath "//server/share/ws" (obj [field "runtime-libs" (text "\\\\second\\share\\libs")])))
+ checkPath "resolveRuntimeLibsPath unc relative" "//server/share/ws/rel/libs" (J.getText "runtime-libs" "" (Cmd.resolveRuntimeLibsPath "//server/share/ws" (obj [field "runtime-libs" (text "rel\\libs")])))
+ let posixCfg = Cmd.resolveRuntimeLibsPath "/tmp/ws" (obj [field "runtime-libs" (text "rel\\libs"), field "pgo-use" (text "p\\one.profdata")])
  checkPath "resolveRuntimeLibsPath posix backslash" "/tmp/ws/rel\\libs" (J.getText "runtime-libs" "" posixCfg)
  checkPath "resolveRuntimeLibsPath preserves pgo-use" "p\\one.profdata" (J.getText "pgo-use" "" posixCfg)
 -- The result belongs to the action that produced it even after another
@@ -109,10 +109,10 @@ isolatedActionResults directory = do
  let cache = O.normalize directory ++ "/isolated-cache"
  O.mkdir (cache ++ "/.locks")
  let p = M.Package (directory ++ "/mlf-package.json") J.empty []
- let graph = M.buildPackageGraph (M.packageName p) ((:) p []) []
+ let graph = M.buildPackageGraph (M.packageName p) [p] []
  let base = B.Builder graph (B.obj1 "cache-dir" (J.str cache)) directory J.empty J.empty
  coordinator <- B.isolate base (directory ++ "/coordinator")
- let fpSample = B.info ((:) ((,) "text" (J.str "hello \955\n\"\\")) ((:) ((,) "items" (J.Array ((:) (J.num 1) ((:) (J.Boolean True) ((:) J.Null []))))) []))
+ let fpSample = B.info [("text", J.str "hello \955\n\"\\"), ("items", J.Array [J.num 1, J.Boolean True, J.Null])]
  fpHash <- B.fingerprint coordinator fpSample
  fpOnDisk <- fileExists (B.directory coordinator ++ "/fingerprint.json")
  H.assert (S.not fpOnDisk) "in-memory fingerprint unexpectedly wrote fingerprint.json"
@@ -132,9 +132,9 @@ isolatedActionResults directory = do
  H.assert originalValid "fresh action receipt failed final validation"
  before <- J.read (B.reportPath coordinator)
  H.assert (S.null (J.values (J.get "builds" before))) "worker wrote the coordinator report"
- B.mergeReports coordinator ((:) second ((:) first []))
+ B.mergeReports coordinator [second, first]
  merged <- J.read (B.reportPath coordinator)
- H.assert (J.equal (J.Array (S.map (J.get "cached") (J.values (J.get "builds" merged)))) (J.Array ((:) (J.Boolean True) ((:) (J.Boolean False) [])))) "coordinator report did not retain the requested logical order"
+ H.assert (J.equal (J.Array (S.map (J.get "cached") (J.values (J.get "builds" merged)))) (J.Array [J.Boolean True, J.Boolean False])) "coordinator report did not retain the requested logical order"
  writeFile (B.artifactPath one ++ "/value") "corrupted"
  corruptValid <- B.validActionResult one
  H.assert (S.not corruptValid) "final validation accepted a changed action artifact"
@@ -263,8 +263,8 @@ buildCases :: Context -> String -> IO ()
 buildCases c root = do
  let dir = work c
  let selectedCompiler = compiler c
- O.run "" ((:) "/bin/cp" ((:) "-R" ((:) (root ++ "/examples/packages") ((:) (dir ++ "/app") []))))
- expect c ((:) "build" []) True ""
+ O.run "" ["/bin/cp", "-R", root ++ "/examples/packages", dir ++ "/app"]
+ expect c ["build"] True ""
  initial <- report c
  H.assert (S.all (\row -> S.not (J.getBool "cached" True row)) (J.values (J.get "builds" initial))) "first package build reused an artifact"
  let fused = J.getBool "compiler-fused-codegen" False (J.get "toolchain" initial)
@@ -282,16 +282,16 @@ buildCases c root = do
   H.assert (S.not (J.has "groups" summary) && J.equal (J.get "group_count" summary) (J.num (S.length (J.values (J.get "groups" detailed))))) "build report did not preserve a compact query summary") (J.values (J.get "crates" initial))
  runBinary c "Hello, local packages!\n"
  passed "transitive local dependencies, ADT, do notation, spaces in paths"
- expect c ((:) "build" []) True ""
+ expect c ["build"] True ""
  cached <- report c
  H.assert (S.all (J.getBool "cached" False) (J.values (J.get "builds" cached))) "unchanged package build missed cache"
  H.assert (S.all (\flag -> S.null (compilerCommands flag cached)) ["checked", "llvm", "interface", "library-llvm"]) "cached package build unnecessarily invoked the compiler"
  H.assert (S.all (\row -> let queries = J.get "queries" row in J.getBool "outer_cached" False queries && J.equal (J.get "inferred_groups" queries) (J.num 0) && J.equal (J.get "reused_groups" queries) (J.get "group_count" queries)) (J.values (J.get "crates" cached))) "outer artifact hits did not normalize query summary counters"
  H.assert (S.all (\row -> let validation = J.get "validation" row in J.getBool "outer_cached" False validation && S.not (J.getBool "root_checked" True validation) && J.equal (J.get "checked_objects" validation) (J.num 0) && J.equal (J.get "reused_objects" validation) (J.get "object_count" validation)) (J.values (J.get "crates" cached))) "outer artifact hits misreported independent object checks"
  passed "content-addressed no-op build"
- expect c ((:) "test" []) True ""
+ expect c ["test"] True ""
  tested <- report c
- H.assert (J.equal (J.get "backends" (S.head (J.values (J.get "tests" tested)))) (J.stringArray ((:) "interpreter" ((:) "llvm" [])))) "package test missed a backend"
+ H.assert (J.equal (J.get "backends" (S.head (J.values (J.get "tests" tested)))) (J.stringArray ["interpreter", "llvm"])) "package test missed a backend"
  passed "expected output checked on interpreter and LLVM"
  currentManifest <- manifest c
  let executableKind = "executable " ++ J.getText "name" "" currentManifest ++ ":hello"
@@ -299,13 +299,13 @@ buildCases c root = do
  let source = work c ++ "/app/message/Message.emlf"
  original <- readFile source
  Sys.removeFile source
- code <- O.exec dir ((:) selectedCompiler ((:) "--run-crate" ((:) (artifact ++ "/unit.mlfci") []))) "" (dir ++ "/interface.out") (dir ++ "/interface.err") 60
+ code <- O.exec dir [selectedCompiler, "--run-crate", artifact ++ "/unit.mlfci"] "" (dir ++ "/interface.out") (dir ++ "/interface.err") 60
  out <- readFile (dir ++ "/interface.out")
  H.assert (code == 0 && eqString out "Hello, local packages!\n") "interface/object still needs library source"
  writeFile source original
  passed "interface/object executable works without dependency source"
  writeFile source (O.replace "render (Message text) = text" "render (Message text) = text ++ \" updated\"" original)
- expect c ((:) "build" []) True ""
+ expect c ["build"] True ""
  changed <- report c
  H.assert (S.not (J.getBool "cached" True (buildRow executableKind changed))) "dependency implementation edit did not relink"
  let downstream = S.filter (\row -> S.not (eqString (J.getText "crate" "" row) "message/0.1.0/library")) (J.values (J.get "crates" changed))
@@ -317,28 +317,28 @@ buildCases c root = do
  H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "runtime object" && J.getBool "cached" False row) (J.values (J.get "builds" changed))) "implementation-only change rebuilt runtime C"
  runBinary c "Hello, local packages! updated\n"
  passed "transitive implementation edit invalidates the executable"
- expect c ((:) "test" []) False "unexpected stdout"
+ expect c ["test"] False "unexpected stdout"
  failed <- report c
  H.assert (S.not (J.getBool "complete" True failed)) "output mismatch marked complete"
  passed "test output mismatch fails the package test"
  before <- fileDigest (program c)
  writeFile source "module Message where\nthis is invalid @@@\n"
- expect c ((:) "build" []) False ""
+ expect c ["build"] False ""
  after <- fileDigest (program c)
  failed <- report c
  H.assert (eqString before after && S.not (J.getBool "complete" True failed)) "failed compile replaced working executable"
  writeFile source original
- expect c ((:) "build" []) True ""
+ expect c ["build"] True ""
  passed "failed compilation preserves the last successful binary"
  let object = output c ++ "/cache/" ++ J.getText "key" "" (buildRow "crate message/0.1.0/library" initial) ++ "/unit.mlfco"
  writeFile object "corrupted"
- expect c ((:) "build" []) True ""
+ expect c ["build"] True ""
  repaired <- report c
  H.assert (S.not (J.getBool "cached" True (buildRow "crate message/0.1.0/library" repaired))) "tampered object reused"
  runBinary c "Hello, local packages!\n"
  passed "tampered object is rebuilt and checked"
  O.remove (output c ++ "/cache/.queries/builtin-prelude")
- expect c ((:) "build" []) True ""
+ expect c ["build"] True ""
  restored <- report c
  H.assert (S.not (J.getBool "cached" True (buildRow "crate message/0.1.0/library" restored))) "missing shared Prelude dependency reused an outer crate artifact"
  runBinary c "Hello, local packages!\n"
@@ -354,14 +354,14 @@ buildCases c root = do
  runBinary c "Hello, local packages!\n"
  passed "outer cache validates and repairs the shared Prelude dependency closure"
  O.copy selectedCompiler (exe c (dir ++ "/other compiler"))
- expect c ((:) "--compiler" ((:) (exe c (dir ++ "/other compiler")) ((:) "build" []))) True ""
+ expect c ["--compiler", exe c (dir ++ "/other compiler"), "build"] True ""
  alternate <- report c
- H.assert (S.all (\row -> S.any (\kind -> eqString (J.getText "kind" "" row) kind) ((:) "runtime object" ((:) "LLVM object" ((:) "native link" []))) || S.not (J.getBool "cached" True row)) (J.values (J.get "builds" alternate))) "compiler path did not affect crate cache"
+ H.assert (S.all (\row -> S.any (\kind -> eqString (J.getText "kind" "" row) kind) ["runtime object", "LLVM object", "native link"] || S.not (J.getBool "cached" True row)) (J.values (J.get "builds" alternate))) "compiler path did not affect crate cache"
  passed "compiler identity participates in cache keys"
- expect c ((:) "lock" []) True ""
- expect c ((:) "--locked" ((:) "build" [])) True ""
+ expect c ["lock"] True ""
+ expect c ["--locked", "build"] True ""
  writeFile source (O.replace "render (Message text) = text" "render (Message text) = text ++ \" locked\"" original)
- expect c ((:) "--locked" ((:) "build" [])) True ""
+ expect c ["--locked", "build"] True ""
  runBinary c "Hello, local packages! locked\n"
  writeFile source original
  passed "locked build tracks local edits"
@@ -369,34 +369,34 @@ buildCases c root = do
  let mainSource = dir ++ "/app/Main.emlf"
  originalMain <- readFile mainSource
  writeFile mainSource (O.replace "import Greeting" "import Ambient\nimport Greeting" originalMain)
- expect c ((:) "build" []) False "not declared"
+ expect c ["build"] False "not declared"
  writeFile mainSource originalMain
  passed "undeclared ambient imports fail before compilation"
  currentTargets <- manifest c
  let retiredLink section mode doc = J.set section (J.set "hello" (J.set "link" (text mode) (J.get "hello" (J.get section doc))) (J.get section doc)) doc
  edit c (retiredLink "executables" "source")
- expect c ((:) "build" []) False "target hello: unknown field link"
+ expect c ["build"] False "target hello: unknown field link"
  J.write (work c ++ "/app/mlf-package.json") (retiredLink "tests" "separate" currentTargets)
- expect c ((:) "test" []) False "target hello: unknown field link"
+ expect c ["test"] False "target hello: unknown field link"
  J.write (work c ++ "/app/mlf-package.json") currentTargets
- expect c ((:) "build" []) True ""
- expect c ((:) "test" []) True ""
+ expect c ["build"] True ""
+ expect c ["test"] True ""
  runBinary c "Hello, local packages!\n"
  passed "retired target link is rejected and current targets run on both backends"
  writeFile (dir ++ "/app/Echo.emlf") "module Echo where\nimport Private\nmain = do\n  prefix <- getArg 0\n  line <- getLine\n  putStrLn (identity (prefix ++ line))\n"
  writeFile (dir ++ "/app/Private.emlf") "module Private (identity) where\nidentity x = x\n"
- let echo = obj ((:) (field "main" (text "Echo.emlf")) ((:) (field "modules" (obj ((:) (field "Private" (text "Private.emlf")) []))) ((:) (field "arguments" (J.stringArray ((:) "prefix:" []))) ((:) (field "stdin" (text "hello\n")) ((:) (field "stdout" (text "prefix:hello\n")) [])))))
- edit c (J.set "tests" (obj ((:) (field "echo" echo) [])))
- expect c ((:) "test" []) True ""
+ let echo = obj (field "main" (text "Echo.emlf") : field "modules" (obj [field "Private" (text "Private.emlf")]) : field "arguments" (J.stringArray ["prefix:"]) : [field "stdin" (text "hello\n"), field "stdout" (text "prefix:hello\n")])
+ edit c (J.set "tests" (obj [field "echo" echo]))
+ expect c ["test"] True ""
  echoReport <- report c
- H.assert (J.equal (J.get "backends" (S.head (J.values (J.get "tests" echoReport)))) (J.stringArray ((:) "interpreter" ((:) "llvm" [])))) "private echo missed a backend"
+ H.assert (J.equal (J.get "backends" (S.head (J.values (J.get "tests" echoReport)))) (J.stringArray ["interpreter", "llvm"])) "private echo missed a backend"
  passed "private target modules, program arguments, and stdin on both backends"
- (,) out err <- expect c ((:) "run" ((:) "hello" ((:) "--" ((:) "unused" [])))) True ""
+ (out, err) <- expect c ["run", "hello", "--", "unused"] True ""
  H.assert (eqString out "Hello, local packages!\n") "run mixed build output with program stdout"
  passed "run forwards arguments and keeps program stdout clean"
  testRunner <- getExecutablePath
- edit c (J.set "tests" (obj ((:) (field "failure" (obj ((:) (field "command" (J.stringArray ((:) testRunner ((:) "--fail-command" [])))) []))) [])))
- expect c ((:) "test" []) False ""
+ edit c (J.set "tests" (obj [field "failure" (obj [field "command" (J.stringArray [testRunner, "--fail-command"])])]))
+ expect c ["test"] False ""
  failure <- report c
  H.assert (S.not (J.getBool "complete" True failure) && J.equal (J.get "exit_code" (S.last (J.values (J.get "commands" failure)))) (J.num 17)) "command failure swallowed"
  passed "external test exit status is propagated"
@@ -404,11 +404,11 @@ buildCases c root = do
 sharedCacheCases parent root = do
  let directory = work parent ++ "/shared cache checks"
  O.mkdir directory
- O.run "" ((:) "/bin/cp" ((:) "-R" ((:) (root ++ "/examples/packages") ((:) (directory ++ "/app") []))))
+ O.run "" ["/bin/cp", "-R", root ++ "/examples/packages", directory ++ "/app"]
  let cache = directory ++ "/shared artifacts"
  let first = Context directory (manager parent) (compiler parent) (directory ++ "/first build") (windows parent)
  let second = Context directory (manager parent) (compiler parent) (directory ++ "/second build") (windows parent)
- let args = (:) "--cache-dir" ((:) cache ((:) "build" []))
+ let args = ["--cache-dir", cache, "build"]
  expect first args True ""
  original <- report first
  hash <- fileDigest (program first)
@@ -453,22 +453,22 @@ nonEntryBodyCase parent = do
  let directory = work parent ++ "/library-expression"
  O.mkdir (directory ++ "/app")
  let c = Context directory (manager parent) (compiler parent) (directory ++ "/build") (windows parent)
- let library = obj ((:) (field "modules" (obj ((:) (field "Main" (text "Library.emlf")) []))) [])
- let executable = obj ((:) (field "main" (text "App.emlf")) [])
- J.write (directory ++ "/app/mlf-package.json") (obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "library-expression")) ((:) (field "version" (text "0.1.0")) ((:) (field "library" library) ((:) (field "executables" (obj ((:) (field "hello" executable) []))) []))))))
+ let library = obj [field "modules" (obj [field "Main" (text "Library.emlf")])]
+ let executable = obj [field "main" (text "App.emlf")]
+ J.write (directory ++ "/app/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "library-expression"), field "version" (text "0.1.0"), field "library" library, field "executables" (obj [field "hello" executable])])
  writeFile (directory ++ "/app/Library.emlf") "42\n"
  writeFile (directory ++ "/app/App.emlf") "module App where\nimport Main\nmain = printInt 42\n"
- expect c ((:) "build" []) False "an unnamed module must be the crate entry"
+ expect c ["build"] False "an unnamed module must be the crate entry"
  failed <- report c
  H.assert (S.not (J.getBool "complete" True failed)) "discarded library expression marked a build complete"
  let named = Context directory (manager parent) (compiler parent) (directory ++ "/build-named") (windows parent)
  writeFile (directory ++ "/app/Library.emlf") "module Main where\n42\n"
- expect named ((:) "build" []) False "named modules contain declarations only; define main for the entry point"
+ expect named ["build"] False "named modules contain declarations only; define main for the entry point"
  namedFailed <- report named
  H.assert (S.not (J.getBool "complete" True namedFailed)) "named library expression marked a build complete"
  writeFile (directory ++ "/app/Library.emlf") "module Main (answer) where\nanswer :: Int\nanswer = 42\n"
  writeFile (directory ++ "/app/App.emlf") "module App where\nimport Main\nmain = printInt answer\n"
- expect named ((:) "build" []) True ""
+ expect named ["build"] True ""
  restored <- report named
  H.assert (J.getBool "complete" False restored) "corrected library declaration did not complete the build"
  runBinary named "42\n"
@@ -492,11 +492,11 @@ checkManifestSymlinkDrift mode manifestPath targetName dir = do
  let target = J.get targetName (J.getObject "executables" (M.packageData root))
  if eqString mode "repoint-snapshot" || eqString mode "repoint-target"
   then do
-   c1 <- O.exec dir ((:) "/bin/ln" ((:) "-sfn" ((:) "C.emlf" ((:) "link1.emlf" [])))) "" (dir ++ "/ln.out") (dir ++ "/ln.err") 30
+   c1 <- O.exec dir ["/bin/ln", "-sfn", "C.emlf", "link1.emlf"] "" (dir ++ "/ln.out") (dir ++ "/ln.err") 30
    H.assert (c1 == 0) "ln -sfn failed for repoint"
   else do
-   c1 <- O.exec dir ((:) "/bin/ln" ((:) "-sfn" ((:) "B.hs" ((:) "link1.emlf" [])))) "" (dir ++ "/ln1.out") (dir ++ "/ln1.err") 30
-   c2 <- O.exec dir ((:) "/bin/ln" ((:) "-sfn" ((:) "A.emlf" ((:) "link2.hs" [])))) "" (dir ++ "/ln2.out") (dir ++ "/ln2.err") 30
+   c1 <- O.exec dir ["/bin/ln", "-sfn", "B.hs", "link1.emlf"] "" (dir ++ "/ln1.out") (dir ++ "/ln1.err") 30
+   c2 <- O.exec dir ["/bin/ln", "-sfn", "A.emlf", "link2.hs"] "" (dir ++ "/ln2.out") (dir ++ "/ln2.err") 30
    H.assert (c1 == 0 && c2 == 0) "ln -sfn failed for swap"
  if eqString mode "repoint-target" || eqString mode "swap-target"
   then do { _ <- M.targetCrateModules graph root target; ioReturn () }
@@ -506,51 +506,51 @@ manifestAdmissionCases parent = do
  O.mkdir (directory ++ "/app")
  let c = Context directory (manager parent) (compiler parent) (directory ++ "/build") (windows parent)
  let sharedPrologue = "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
- let libMainOnly = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "library" (obj ((:) (field "modules" (obj ((:) (field "Main" (text "Main.hs")) []))) []))) []))))
+ let libMainOnly = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "Main" (text "Main.hs")])])]
  J.write (directory ++ "/app/mlf-package.json") libMainOnly
  writeFile (directory ++ "/app/Main.hs") (sharedPrologue ++ "x = 1\n")
- expect c ((:) "plan" []) False "shared source requires a named declaration-only module"
- expect c ((:) "lock" []) False "shared source requires a named declaration-only module"
- let libOnly = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "library" (obj ((:) (field "modules" (obj ((:) (field "A" (text "A.hs")) []))) []))) []))))
+ expect c ["plan"] False "shared source requires a named declaration-only module"
+ expect c ["lock"] False "shared source requires a named declaration-only module"
+ let libOnly = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "A" (text "A.hs")])])]
  J.write (directory ++ "/app/mlf-package.json") libOnly
  writeFile (directory ++ "/app/A.hs") (sharedPrologue ++ "module A where {\n  import Prelude;\n  x = 1\n}\n")
- expect c ((:) "plan" []) False "Prelude"
- expect c ((:) "lock" []) False "Prelude"
- let emlfLib = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "library" (obj ((:) (field "modules" (obj ((:) (field "A" (text "A.emlf")) []))) []))) []))))
+ expect c ["plan"] False "Prelude"
+ expect c ["lock"] False "Prelude"
+ let emlfLib = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "A" (text "A.emlf")])])]
  J.write (directory ++ "/app/mlf-package.json") emlfLib
  writeFile (directory ++ "/app/A.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule A where { x = ; }\n"
- expect c ((:) "plan" []) False ""
- expect c ((:) "lock" []) False ""
+ expect c ["plan"] False ""
+ expect c ["lock"] False ""
  writeFile (directory ++ "/app/A.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule A where\nx = 1\n"
  writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where { main = ; }\n"
- let brokenTest = obj ((:) (field "main" (text "Main.emlf")) [])
- J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (obj ((:) (field "hello" brokenTest) [])) emlfLib)
- expect c ((:) "plan" []) False "expected stdout is required"
+ let brokenTest = obj [field "main" (text "Main.emlf")]
+ J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (obj [field "hello" brokenTest]) emlfLib)
+ expect c ["plan"] False "expected stdout is required"
  let withStdout = J.set "stdout" (text "1\n") brokenTest
- J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (obj ((:) (field "hello" withStdout) [])) emlfLib)
- expect c ((:) "plan" []) False ""
+ J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (obj [field "hello" withStdout]) emlfLib)
+ expect c ["plan"] False ""
  writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport A\nmain = printInt x\n"
- expect c ((:) "plan" []) True ""
+ expect c ["plan"] True ""
  let probeMain = directory ++ "/app/ProbeMain.emlf"
  writeFile probeMain "module Main where\nmain = printInt 1\n"
- let probeExec syntax = obj ((:) (field "main" (text "ProbeMain.emlf")) ((:) (field "source-syntax" (text syntax)) []))
- let rootLegacyOverridden = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "source-syntax" (text "legacy-emlf-v1")) ((:) (field "executables" (obj ((:) (field "probe" (probeExec "mlf-haskell-v1")) []))) [])))))
+ let probeExec syntax = obj [field "main" (text "ProbeMain.emlf"), field "source-syntax" (text syntax)]
+ let rootLegacyOverridden = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "source-syntax" (text "legacy-emlf-v1"), field "executables" (obj [field "probe" (probeExec "mlf-haskell-v1")])]
  J.write (directory ++ "/app/mlf-package.json") rootLegacyOverridden
- expect c ((:) "plan" []) False "legacy-emlf-v1 is retired"
- let rootLegacyCommandOnly = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "source-syntax" (text "legacy-emlf-v1")) ((:) (field "tests" (obj ((:) (field "cmd" (obj ((:) (field "command" (J.Array ((:) (text "true") []))) []))) []))) [])))))
+ expect c ["plan"] False "legacy-emlf-v1 is retired"
+ let rootLegacyCommandOnly = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "source-syntax" (text "legacy-emlf-v1"), field "tests" (obj [field "cmd" (obj [field "command" (J.Array [text "true"])])])]
  J.write (directory ++ "/app/mlf-package.json") rootLegacyCommandOnly
- expect c ((:) "plan" []) False "legacy-emlf-v1 is retired"
- let targetOnlyLegacy = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "executables" (obj ((:) (field "probe" (probeExec "legacy-emlf-v1")) []))) []))))
+ expect c ["plan"] False "legacy-emlf-v1 is retired"
+ let targetOnlyLegacy = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "executables" (obj [field "probe" (probeExec "legacy-emlf-v1")])]
  J.write (directory ++ "/app/mlf-package.json") targetOnlyLegacy
- expect c ((:) "plan" []) False "legacy-emlf-v1 is retired"
- let validRootOverridden = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "manifest-admission")) ((:) (field "version" (text "0.1.0")) ((:) (field "source-syntax" (text "shared-haskell-v1")) ((:) (field "executables" (obj ((:) (field "probe" (probeExec "mlf-haskell-v1")) []))) [])))))
+ expect c ["plan"] False "legacy-emlf-v1 is retired"
+ let validRootOverridden = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "source-syntax" (text "shared-haskell-v1"), field "executables" (obj [field "probe" (probeExec "mlf-haskell-v1")])]
  J.write (directory ++ "/app/mlf-package.json") validRootOverridden
- expect c ((:) "plan" []) True ""
- J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (obj ((:) (field "hello" withStdout) [])) emlfLib)
- expect c ((:) "plan" []) True ""
+ expect c ["plan"] True ""
+ J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (obj [field "hello" withStdout]) emlfLib)
+ expect c ["plan"] True ""
  testRunner <- getExecutablePath
  let checkDrift mode path restoreText = do
-      code <- O.exec directory ((:) testRunner ((:) "--manifest-drift-check" ((:) mode ((:) (directory ++ "/app/mlf-package.json") ((:) path []))))) "" (directory ++ "/drift.out") (directory ++ "/drift.err") 60
+      code <- O.exec directory [testRunner, "--manifest-drift-check", mode, directory ++ "/app/mlf-package.json", path] "" (directory ++ "/drift.out") (directory ++ "/drift.err") 60
       err <- readFile (directory ++ "/drift.err")
       writeFile path restoreText
       H.assert (code /= 0 && H.contains "changed during build/test" err) ("manifest drift check failed for " ++ mode ++ ": " ++ err)
@@ -567,16 +567,16 @@ manifestAdmissionCases parent = do
   writeFile (symDir ++ "/A.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nmain = printInt 1\n"
   writeFile (symDir ++ "/B.hs") (sharedHeader ++ "module Main where\nimport MLF.Primitive\nmain = printInt 2\n")
   writeFile (symDir ++ "/C.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nmain = printInt 3\n"
-  let execOne = obj ((:) (field "main" (text "link1.emlf")) ((:) (field "source-syntax" (text "mlf-haskell-v1")) []))
-  let execTwo = obj ((:) (field "main" (text "link2.hs")) ((:) (field "source-syntax" (text "shared-haskell-v1")) []))
-  let repointManifest = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "sym-repoint")) ((:) (field "version" (text "0.1.0")) ((:) (field "executables" (obj ((:) (field "first" execOne) []))) []))))
-  let swapManifest = obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "sym-swap")) ((:) (field "version" (text "0.1.0")) ((:) (field "executables" (obj ((:) (field "first" execOne) ((:) (field "second" execTwo) [])))) []))))
+  let execOne = obj [field "main" (text "link1.emlf"), field "source-syntax" (text "mlf-haskell-v1")]
+  let execTwo = obj [field "main" (text "link2.hs"), field "source-syntax" (text "shared-haskell-v1")]
+  let repointManifest = obj [field "format" (J.num 1), field "name" (text "sym-repoint"), field "version" (text "0.1.0"), field "executables" (obj [field "first" execOne])]
+  let swapManifest = obj [field "format" (J.num 1), field "name" (text "sym-swap"), field "version" (text "0.1.0"), field "executables" (obj [field "first" execOne, field "second" execTwo])]
   let checkSym mode manifestJson targetName = do
        J.write (symDir ++ "/mlf-package.json") manifestJson
-       r1 <- O.exec symDir ((:) "/bin/ln" ((:) "-sfn" ((:) "A.emlf" ((:) "link1.emlf" [])))) "" (symDir ++ "/r1.out") (symDir ++ "/r1.err") 30
-       r2 <- O.exec symDir ((:) "/bin/ln" ((:) "-sfn" ((:) "B.hs" ((:) "link2.hs" [])))) "" (symDir ++ "/r2.out") (symDir ++ "/r2.err") 30
+       r1 <- O.exec symDir ["/bin/ln", "-sfn", "A.emlf", "link1.emlf"] "" (symDir ++ "/r1.out") (symDir ++ "/r1.err") 30
+       r2 <- O.exec symDir ["/bin/ln", "-sfn", "B.hs", "link2.hs"] "" (symDir ++ "/r2.out") (symDir ++ "/r2.err") 30
        H.assert (r1 == 0 && r2 == 0) "symlink setup failed"
-       code <- O.exec symDir ((:) testRunner ((:) "--manifest-symlink-drift" ((:) mode ((:) (symDir ++ "/mlf-package.json") ((:) targetName ((:) symDir [])))))) "" (symDir ++ "/sym.out") (symDir ++ "/sym.err") 60
+       code <- O.exec symDir [testRunner, "--manifest-symlink-drift", mode, symDir ++ "/mlf-package.json", targetName, symDir] "" (symDir ++ "/sym.out") (symDir ++ "/sym.err") 60
        err <- readFile (symDir ++ "/sym.err")
        H.assert (code /= 0 && H.contains "changed during build/test" err) ("manifest symlink drift check failed for " ++ mode ++ ": " ++ err)
   checkSym "repoint-snapshot" repointManifest "first"
@@ -594,13 +594,13 @@ checkDependencyReceipts path = do
  H.assert (J.has ownMetadata proof && J.has (O.parent path ++ "/unit.mlfco") proof) "verified artifact stamp did not prove its own pair"
  proven <- B.provenCrateFiles proof ownMetadata
  H.assert proven "verified upstream artifact pair could not reuse its checked receipt"
- loaded <- Artifact.loadInterfaces ((:) ownMetadata [])
+ loaded <- Artifact.loadInterfaces [ownMetadata]
  interfaces <- H.right loaded
- (,) checked validation <- B.checkCrateObjects ownMetadata proof interfaces
+ (checked, validation) <- B.checkCrateObjects ownMetadata proof interfaces
  H.assert (checked && J.getBool "root_checked" False validation && J.equal (J.get "checked_objects" validation) (J.num 1)) "a proof of the root pair bypassed its required independent check"
  diamond <- H.right (B.mergeDependencyProof proof proof)
  H.assert (J.equal diamond proof) "diamond dependency proof duplicated a file"
- let incomplete = J.Object ((:) ((,) ownMetadata (J.get ownMetadata proof)) [])
+ let incomplete = J.Object [(ownMetadata, J.get ownMetadata proof)]
  incompleteAccepted <- B.provenCrateFiles incomplete ownMetadata
  wrongPathAccepted <- B.provenCrateFiles proof (ownMetadata ++ ".different")
  H.assert (S.not incompleteAccepted && S.not wrongPathAccepted) "dependency proof accepted an incomplete or different artifact pair"
@@ -611,15 +611,15 @@ checkDependencyReceipts path = do
  H.assert (S.not alteredAccepted) "dependency proof skipped an exact-file SHA256 guard"
  case B.mergeDependencyProof proof conflicting of {Left message -> H.assert (H.contains "conflicting crate dependency proof" message) "dependency proof conflict lost its diagnostic"; Right _ -> H.fail "conflicting dependency SHA256 claims were merged"}
  let first = S.head entries
- let relative = J.Object ((:) ((,) (O.drop 1 (S.fst first)) (S.snd first)) (S.tail entries))
- let malformed = J.Object ((:) ((,) (S.fst first) (J.str "short")) (S.tail entries))
- let nonhex = J.Object ((:) ((,) (S.fst first) (J.str (S.concatMapString (\_ -> "g") (S.range 0 63)))) (S.tail entries))
- let nontext = J.Object ((:) ((,) (S.fst first) (J.num 42)) (S.tail entries))
+ let relative = J.Object ((O.drop 1 (S.fst first), S.snd first) : S.tail entries)
+ let malformed = J.Object ((S.fst first, J.str "short") : S.tail entries)
+ let nonhex = J.Object ((S.fst first, J.str (S.concatMapString (\_ -> "g") (S.range 0 63))) : S.tail entries)
+ let nontext = J.Object ((S.fst first, J.num 42) : S.tail entries)
  let duplicate = J.Object (S.snoc entries first)
  S.mapM_ (\forged -> do
   accepted <- B.validDependencyFiles forged
   H.assert (S.not accepted) "malformed dependency receipt was accepted"
-  case B.mergeDependencyProof receipt forged of {Left _ -> ioReturn (); Right _ -> H.fail "malformed dependency receipt entered a merged proof"}) ((:) relative ((:) malformed ((:) nonhex ((:) nontext ((:) duplicate ((:) (J.Array []) []))))))
+  case B.mergeDependencyProof receipt forged of {Left _ -> ioReturn (); Right _ -> H.fail "malformed dependency receipt entered a merged proof"}) [relative, malformed, nonhex, nontext, duplicate, J.Array []]
  empty <- B.validDependencyFiles J.empty
  H.assert empty "a crate without dependencies cannot use an empty receipt"
 crateCases :: Context -> IO ()
@@ -627,21 +627,21 @@ crateCases parent = do
  let directory = work parent ++ "/crate-composition"
  O.mkdir (directory ++ "/app")
  let c = Context directory (manager parent) (compiler parent) (directory ++ "/build") (windows parent)
- let library = obj ((:) (field "modules" (obj ((:) (field "A" (text "A.emlf")) ((:) (field "B" (text "B.emlf")) [])))) [])
- let executable = obj ((:) (field "main" (text "Main.emlf")) [])
- let target = obj ((:) (field "main" (text "Main.emlf")) ((:) (field "stdout" (text "42\n")) []))
- J.write (directory ++ "/app/mlf-package.json") (obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "crate-composition")) ((:) (field "version" (text "0.1.0")) ((:) (field "library" library) ((:) (field "executables" (obj ((:) (field "hello" executable) []))) ((:) (field "tests" (obj ((:) (field "hello" target) []))) [])))))))
+ let library = obj [field "modules" (obj [field "A" (text "A.emlf"), field "B" (text "B.emlf")])]
+ let executable = obj [field "main" (text "Main.emlf")]
+ let target = obj [field "main" (text "Main.emlf"), field "stdout" (text "42\n")]
+ J.write (directory ++ "/app/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "crate-composition"), field "version" (text "0.1.0"), field "library" library, field "executables" (obj [field "hello" executable]), field "tests" (obj [field "hello" target])])
  let originalA = "module A (value, unchanged) where\nimport qualified B\nvalue = B.g\nunchanged = 7\nprivateIdentity :: Int -> Int\nprivateIdentity x = x\n"
  writeFile (directory ++ "/app/A.emlf") originalA
  writeFile (directory ++ "/app/B.emlf") "module B (g) where\nimport qualified A\ng = 41\n"
  writeFile (directory ++ "/app/Main.emlf") "module Main where\nimport A\nmain = printInt (value + 1)\n"
- expect c ((:) "build" []) True ""
- expect c ((:) "test" []) True ""
+ expect c ["build"] True ""
+ expect c ["test"] True ""
  initial <- report c
  H.assert (S.any (\row -> eqString (J.getText "crate" "" row) "crate-composition/0.1.0/library") (J.values (J.get "crates" initial))) "own library crate was not built"
  passed "cyclic module namespaces and own-library target composition on both backends"
  writeFile (directory ++ "/app/B.emlf") "module B (g) where\nimport qualified A\ng = 42\n"
- expect c ((:) "build" []) True ""
+ expect c ["build"] True ""
  runBinary c "43\n"
  changed <- report c
  let libraryRows = S.filter (\row -> eqString (J.getText "crate" "" row) "crate-composition/0.1.0/library") (J.values (J.get "crates" changed))
@@ -659,33 +659,33 @@ crateCases parent = do
  passed "declaration caches preserve unaffected groups and downstream schemes"
  before <- fileDigest (program c)
  writeFile (directory ++ "/app/A.emlf") (O.replace "privateIdentity :: Int -> Int" "privateIdentity :: Bool -> Bool" originalA)
- expect c ((:) "build" []) True ""
+ expect c ["build"] True ""
  erased <- report c
  let stages = J.values (J.get "builds" erased)
  H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "LLVM emission" && S.not (J.getBool "cached" True row)) stages) "metadata-only edit did not exercise new LLVM emission"
  let generated = J.get "queries" (codegenRow "crate-composition/0.1.0/target-hello" erased)
  let nativeCrate = eqString (J.getText "backend" "" generated) "native-crate"
  H.assert (S.not (J.getBool "outer_cached" True generated) && (nativeCrate || J.getBool "input_reused" False generated)) "type-only annotation change reran MLF code generation"
- S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" False row) stages) ("unchanged emitted LLVM rebuilt " ++ kind)) (if nativeCrate then ((:) "LLVM object" []) else ((:) "LLVM object" ((:) "native link" [])))
+ S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" False row) stages) ("unchanged emitted LLVM rebuilt " ++ kind)) (if nativeCrate then ["LLVM object"] else ["LLVM object", "native link"])
  after <- fileDigest (program c)
  H.assert (eqString before after) "type-only annotation change altered erased executable"
  runBinary c "43\n"
  let annotatedA = O.replace "privateIdentity :: Int -> Int" "privateIdentity :: Bool -> Bool" originalA
  writeFile (directory ++ "/app/A.emlf") (O.replace "unchanged = 7" "unchanged = 9" (O.replace "privateIdentity x = x" "privateIdentity x = if x then False else True" annotatedA))
- expect c ((:) "build" []) True ""
+ expect c ["build"] True ""
  irrelevant <- report c
  let entryQueries = J.get "queries" (codegenRow "crate-composition/0.1.0/target-hello" irrelevant)
  let entryStages = J.values (J.get "builds" irrelevant)
  let entryNativeCrate = eqString (J.getText "backend" "" entryQueries) "native-crate"
  H.assert (S.not (J.getBool "outer_cached" True entryQueries) && (entryNativeCrate || J.getBool "input_reused" False entryQueries)) "entry-independent implementation changes reran MLF optimization"
  H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "LLVM emission" && S.not (J.getBool "cached" True row)) entryStages) "entry dependency test used an outer artifact hit"
- S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" False row) entryStages) ("entry-independent changes rebuilt " ++ kind)) (if entryNativeCrate then ((:) "LLVM object" []) else ((:) "LLVM object" ((:) "native link" [])))
+ S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" False row) entryStages) ("entry-independent changes rebuilt " ++ kind)) (if entryNativeCrate then ["LLVM object"] else ["LLVM object", "native link"])
  unaffected <- fileDigest (program c)
  H.assert (entryNativeCrate || eqString before unaffected) "entry-independent changes altered the cached native executable"
  runBinary c "43\n"
  passed "identical emitted LLVM reuses native code generation and linking"
  let clean = Context directory (manager parent) (compiler parent) (directory ++ "/clean-build") (windows parent)
- expect clean ((:) "build" []) True ""
+ expect clean ["build"] True ""
  runBinary clean "43\n"
  fresh <- fileDigest (program clean)
  incremental <- fileDigest (program c)
@@ -697,38 +697,38 @@ extraCases c repository = do
  let dir = work c
  let runtimeProfile profile doc = J.set "executables" (J.set "hello" (J.set "profile" (text profile) (J.get "hello" (J.get "executables" doc))) (J.get "executables" doc)) doc
  edit c (runtimeProfile "compiler")
- expect c ((:) "plan" []) False "invalid runtime profile; expected compact-gc or omit profile"
+ expect c ["plan"] False "invalid runtime profile; expected compact-gc or omit profile"
  edit c (runtimeProfile "compact-gc")
  parent <- getExecutablePath
- let test = obj ((:) (field "requires" (J.stringArray ((:) "hello" []))) ((:) (field "command" (J.stringArray ((:) parent ((:) "--package-command-check" ((:) "{bin:hello}" []))))) []))
- edit c (J.set "tests" (obj ((:) (field "gc" test) [])))
+ let test = obj [field "requires" (J.stringArray ["hello"]), field "command" (J.stringArray [parent, "--package-command-check", "{bin:hello}"])]
+ edit c (J.set "tests" (obj [field "gc" test]))
  unsetEnv "MLF_GC_PREFIX"
- expect c ((:) "test" []) True ""
+ expect c ["test"] True ""
  passed "package build and command test succeed without collector environment"
  setEnv "MLF_GC_PREFIX" (dir ++ "/missing prefix")
- expect c ((:) "--gc-prefix" ((:) (dir ++ "/missing prefix") ((:) "test" []))) False "Usage: mlfpkg"
+ expect c ["--gc-prefix", dir ++ "/missing prefix", "test"] False "Usage: mlfpkg"
  passed "retired --gc-prefix option is rejected by mlfpkg"
  if eqString priorGC "" then unsetEnv "MLF_GC_PREFIX" else setEnv "MLF_GC_PREFIX" priorGC
- edit c (\doc -> J.set "name" (text "mlf-compiler") (J.set "executables" (J.set "emlf" (obj ((:) (field "main" (text "Main.emlf")) [])) (J.get "executables" doc)) doc))
- O.run "" ((:) "/bin/ln" ((:) "-s" ((:) (compiler c) ((:) (exe c (output c ++ "/bin/emlf")) []))))
+ edit c (\doc -> J.set "name" (text "mlf-compiler") (J.set "executables" (J.set "emlf" (obj [field "main" (text "Main.emlf")]) (J.get "executables" doc)) doc))
+ O.run "" ["/bin/ln", "-s", compiler c, exe c (output c ++ "/bin/emlf")]
  let oldBin = dir ++ "/old installation"
  O.mkdir oldBin
  let old = exe c (oldBin ++ "/emlf")
  let marker = dir ++ "/old compiler selected"
  writeFile (oldBin ++ "/old.c") "#include <stdio.h>\n#include <stdlib.h>\nint main(void) { const char *path = getenv(\"MLF_TEST_OLD_COMPILER_MARKER\"); FILE *f = path ? fopen(path, \"wb\") : NULL; if (!f) return 98; fputs(\"used\", f); fclose(f); return 99; }\n"
- O.run "" ((:) "clang" ((:) (oldBin ++ "/old.c") ((:) "-o" ((:) old []))))
+ O.run "" ["clang", oldBin ++ "/old.c", "-o", old]
  setEnv "MLF_TEST_OLD_COMPILER_MARKER" marker
  priorPath <- getEnv "PATH"
  priorCompiler <- getEnv "MLF_COMPILER"
  unsetEnv "MLF_COMPILER"
  setEnv "PATH" (oldBin ++ (if windows c then ";" else ":") ++ priorPath)
- let command = (:) (manager c) ((:) "--manifest" ((:) (dir ++ "/app/mlf-package.json") ((:) "--build-dir" ((:) (output c) ((:) "--runtime" ((:) (repository ++ "/runtime/mlf_runtime.c") []))))))
+ let command = [manager c, "--manifest", dir ++ "/app/mlf-package.json", "--build-dir", output c, "--runtime", repository ++ "/runtime/mlf_runtime.c"]
  code <- O.exec dir (S.append command (O.words "build --target hello")) "" (dir ++ "/local.out") (dir ++ "/local.err") 1800
  marked <- fileExists marker
  selected <- report c
  H.assert (code == 0 && S.not marked && eqString (J.getText "path" "" (J.get "compiler" (J.get "toolchain" selected))) (compiler c)) "checkout selected old PATH compiler"
  passed "checkout compiler selection takes precedence over an older compiler on PATH"
- code <- O.exec dir (S.append command ((:) "--compiler" ((:) old (O.words "build --target hello")))) "" (dir ++ "/explicit.out") (dir ++ "/explicit.err") 1800
+ code <- O.exec dir (S.append command ("--compiler" : old : O.words "build --target hello")) "" (dir ++ "/explicit.out") (dir ++ "/explicit.err") 1800
  marked <- fileExists marker
  errors <- readFile (dir ++ "/explicit.err")
  H.assert (S.not (code == 0) && marked && H.contains "(99)" errors) "explicit compiler did not override checkout"
@@ -739,7 +739,7 @@ extraCases c repository = do
 checkPackageCommand :: String -> IO ()
 checkPackageCommand binary = do
  Sys.withScratch (\dir -> do
-  code <- O.exec "" ((:) binary []) "" (dir ++ "/out") (dir ++ "/err") 60
+  code <- O.exec "" [binary] "" (dir ++ "/out") (dir ++ "/err") 60
   output <- readFile (dir ++ "/out")
   H.assert (code == 0 && eqString output "Hello, local packages!\n") "package command test program failed")
 
@@ -749,13 +749,13 @@ pgoCase parent = do
  let directory = work parent ++ "/native pgo"
  O.mkdir (directory ++ "/app")
  let c = Context directory (manager parent) (compiler parent) (directory ++ "/build") (windows parent)
- let executable = obj ((:) (field "main" (text "Main.emlf")) [])
- J.write (directory ++ "/app/mlf-package.json") (obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "native-pgo")) ((:) (field "version" (text "0.1.0")) ((:) (field "executables" (obj ((:) (field "hello" executable) ((:) (field "other" executable) [])))) [])))))
+ let executable = obj [field "main" (text "Main.emlf")]
+ J.write (directory ++ "/app/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "native-pgo"), field "version" (text "0.1.0"), field "executables" (obj [field "hello" executable, field "other" executable])])
  writeFile (directory ++ "/app/Main.emlf") "module Main where\nmain = do\n  line <- getLine\n  printInt (if eqString line \"a\" then 1 else 2)\n"
- expect c ((:) "build" []) True ""
+ expect c ["build"] True ""
  initial <- report c
  original <- fileDigest (program c)
- let nativeRows saved = S.filter (\row -> S.any (\kind -> eqString (J.getText "kind" "" row) kind) ((:) "LLVM object" ((:) "runtime object" ((:) "native link" [])))) (J.values (J.get "builds" saved))
+ let nativeRows saved = S.filter (\row -> S.any (\kind -> eqString (J.getText "kind" "" row) kind) ["LLVM object", "runtime object", "native link"]) (J.values (J.get "builds" saved))
  let nativeKeys saved = S.map (J.get "key") (nativeRows saved)
  let selectedRuntime saved = J.getText "id" "" (S.fromMaybe (panic "missing selected runtime action") (S.find (\row -> eqString (J.getText "kind" "" row) "runtime" && eqString (J.getText "target" "" (J.getObject "profile" row)) "hello") (J.values (J.get "jobs" (S.head (J.values (J.get "scheduler" saved)))))))
  let isSelected saved row = let identity = J.getText "job_id" "" row in eqString identity "object-e-hello" || eqString identity "link-e-hello" || eqString identity (selectedRuntime saved)
@@ -771,7 +771,7 @@ pgoCase parent = do
        writeFile (directory ++ "/stdin") input
        previous <- getEnv "LLVM_PROFILE_FILE"
        setEnv "LLVM_PROFILE_FILE" raw
-       code <- O.exec directory ((:) (program c) []) (directory ++ "/stdin") (directory ++ "/training.out") (directory ++ "/training.err") 60
+       code <- O.exec directory [program c] (directory ++ "/stdin") (directory ++ "/training.out") (directory ++ "/training.err") 60
        if eqString previous "" then unsetEnv "LLVM_PROFILE_FILE" else setEnv "LLVM_PROFILE_FILE" previous
        out <- readFile (directory ++ "/training.out")
        err <- readFile (directory ++ "/training.err")
@@ -779,7 +779,7 @@ pgoCase parent = do
        present <- fileExists raw
        H.assert present "instrumented executable produced no profile"
        let merged = directory ++ "/" ++ name ++ ".profdata"
-       O.run directory ((:) "llvm-profdata" ((:) "merge" ((:) ("-output=" ++ merged) ((:) raw []))))
+       O.run directory ["llvm-profdata", "merge", "-output=" ++ merged, raw]
        ioReturn merged
  first <- train "first" "a\n" "1\n"
  second <- train "second" "b\n" "2\n"
@@ -788,7 +788,7 @@ pgoCase parent = do
  H.assert (S.not (eqString firstHash secondHash)) "independent branch training produced identical profiles"
  let profile = directory ++ "/active.profdata"
  O.copy first profile
- let use = S.append (O.words "--pgo-target hello --pgo-use") ((:) profile ((:) "build" []))
+ let use = S.append (O.words "--pgo-target hello --pgo-use") [profile, "build"]
  expect c use True ""
  used <- report c
  H.assert (S.eqList J.equal (emitted initial) (emitted used) && S.all (J.getBool "cached" False) (otherRows used)) "profile-use changed LLVM or the unselected target"
@@ -808,12 +808,12 @@ pgoCase parent = do
  changed <- report c
  H.assert (S.length (selectedRows changed) == 3 && S.length (otherRows changed) == 3 && S.all (\row -> S.not (J.getBool "cached" True row)) (selectedRows changed) && S.all (J.getBool "cached" False) (otherRows changed)) "profile-content change failed to invalidate only the selected native stages"
  H.assert (S.not (S.eqList J.equal (S.map (J.get "key") (selectedRows used)) (S.map (J.get "key") (selectedRows changed)))) "profile content is absent from native keys"
- expect c ((:) "build" []) True ""
+ expect c ["build"] True ""
  ordinary <- report c
  restored <- fileDigest (program c)
  H.assert (eqString restored original && S.eqList J.equal (nativeKeys ordinary) (nativeKeys initial) && S.all (J.getBool "cached" False) (J.values (J.get "builds" ordinary))) "PGO polluted the ordinary native cache or output"
  expect c (O.words "--pgo-generate missing build") False "PGO target must name a root executable"
  expect c (O.words "--pgo-target hello build") False "use either"
- expect c (S.append (O.words "--pgo-use") ((:) profile ((:) "build" []))) False "use either"
- expect c (S.append (O.words "--pgo-generate hello --pgo-target hello --pgo-use") ((:) profile ((:) "build" []))) False "use either"
+ expect c (S.append (O.words "--pgo-use") [profile, "build"]) False "use either"
+ expect c (S.append (O.words "--pgo-generate hello --pgo-target hello --pgo-use") [profile, "build"]) False "use either"
  passed "native PGO generation, content-addressed reuse, invalidation, failure, and target isolation"

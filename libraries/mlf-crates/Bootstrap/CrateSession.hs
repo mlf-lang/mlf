@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 -- Shared source/file compilation owns its solver regions and checked groups.
 module Bootstrap.CrateSession
@@ -611,7 +612,7 @@ simplifyCheckedProjections fragments =
                 X.compareName
                 ( mapMaybe
                     ( \(name, _) ->
-                        mapOptional ((,) name) (M.lookup compareString (X.nameHint name) available)
+                        mapOptional (name,) (M.lookup compareString (X.nameHint name) available)
                     )
                     parameters
                 )

@@ -12,7 +12,7 @@ runtimeData = case D.validateDeclarations [] of
   Right value -> value
 evaluate term = R.evaluate runtimeData (R.REnv MapEmpty) term
 erasedCall primitive arguments = mkApp (CPrim primitive) arguments
-poison message = erasedCall PPanic ((:) (CString message) [])
+poison message = erasedCall PPanic [CString message]
 expectInteger expected term = case R.integer (evaluate term) of
   Right value -> if value == expected then return () else panic "direct primitive returned a different value"
   Left message -> panic message
@@ -20,20 +20,20 @@ expectError expected term = case evaluate term of
   Left message -> if eqString message expected then return () else panic ("direct primitive changed error: " ++ message)
   Right value -> panic "direct primitive lost its error"
 primitiveApplications = do
-  expectInteger 2 (erasedCall PStringLength ((:) (CString "λ😀") []))
-  expectInteger 6 (erasedCall PStringUtf8Length ((:) (CString "λ😀") []))
+  expectInteger 2 (erasedCall PStringLength [CString "λ😀"])
+  expectInteger 6 (erasedCall PStringUtf8Length [CString "λ😀"])
   expectError "byte length argument" (erasedCall PStringUtf8Length [poison "byte length argument"])
-  expectInteger 7 (erasedCall PAddInt ((:) (CInt 3) ((:) (CInt 4) [])))
-  expectInteger 11 (erasedCall PIfThenElse ((:) (CBool True) ((:) (CInt 11) ((:) (poison "unused branch") []))))
-  expectInteger 13 (erasedCall PIfThenElse ((:) (CBool False) ((:) (poison "unused branch") ((:) (CInt 13) []))))
+  expectInteger 7 (erasedCall PAddInt [CInt 3, CInt 4])
+  expectInteger 11 (erasedCall PIfThenElse [CBool True, CInt 11, poison "unused branch"])
+  expectInteger 13 (erasedCall PIfThenElse [CBool False, poison "unused branch", CInt 13])
   let argument = XName 91 "argument"
   let identity = CLam argument RepPtr (CVar argument)
-  expectInteger 17 (CApp (erasedCall PSeq ((:) identity ((:) identity []))) (CInt 17))
-  expectError "first argument" (erasedCall PAddInt ((:) (poison "first argument") ((:) (poison "second argument") [])))
+  expectInteger 17 (CApp (erasedCall PSeq [identity, identity]) (CInt 17))
+  expectError "first argument" (erasedCall PAddInt [poison "first argument", poison "second argument"])
   expectError "direct panic" (CApp (poison "direct panic") (CInt 0))
-  expectError "runtime application of a non-function" (erasedCall PShowInt ((:) (CInt 3) ((:) (CInt 4) [])))
-  expectError "runtime application of a non-function" (erasedCall PGetArgCount ((:) (CInt 0) []))
-  case evaluate (erasedCall PAddInt ((:) (CInt 19) [])) of
+  expectError "runtime application of a non-function" (erasedCall PShowInt [CInt 3, CInt 4])
+  expectError "runtime application of a non-function" (erasedCall PGetArgCount [CInt 0])
+  case evaluate (erasedCall PAddInt [CInt 19]) of
     Left message -> panic message
     Right partial -> case R.integer (R.apply runtimeData partial (Right (R.RInteger 23))) of
       Right value -> if value == 42 then return () else panic "partial primitive lost its captured argument"
@@ -41,34 +41,34 @@ primitiveApplications = do
 
 intType = XCon "Int" []
 unitType = XCon "()" []
-ioUnit = XCon "IO" ((:) unitType [])
+ioUnit = XCon "IO" [unitType]
 arrayType = XCon "IntArray" []
 apps f xs = foldl XApp f xs
 prim p xs = apps (XPrimitive p []) xs
 integer n = XIntTerm n
 print n = XApp (XPrimitive PPrintInt []) n
-ret = XApp (XPrimitive PIOReturn ((:) unitType [])) (XConstructor "()" [])
-thenIO a b = apps (XPrimitive PIOBind ((:) unitType ((:) unitType []))) ((:) a ((:) (XAbs (XName 900 "ignored") unitType b) []))
-bindIO ty name a b = apps (XPrimitive PIOBind ((:) ty ((:) unitType []))) ((:) a ((:) (XAbs name ty b) []))
-condition c a b = apps (XPrimitive PIfThenElse ((:) ioUnit [])) ((:) c ((:) a ((:) b [])))
+ret = XApp (XPrimitive PIOReturn [unitType]) (XConstructor "()" [])
+thenIO a b = apps (XPrimitive PIOBind [unitType, unitType]) [a, XAbs (XName 900 "ignored") unitType b]
+bindIO ty name a b = apps (XPrimitive PIOBind [ty, unitType]) [a, XAbs name ty b]
+condition c a b = apps (XPrimitive PIfThenElse [ioUnit]) [c, a, b]
 
-lazyCase = XCase (XApp (XPrimitive PPanic ((:) intType [])) (XStringTerm "unforced")) ioUnit
-  ((:) (XAlternative (XDefaultPattern Nothing) (XApp (XPrimitive PPutStrLn []) (XStringTerm "lazy"))) [])
+lazyCase = XCase (XApp (XPrimitive PPanic [intType]) (XStringTerm "unforced")) ioUnit
+  [XAlternative (XDefaultPattern Nothing) (XApp (XPrimitive PPutStrLn []) (XStringTerm "lazy"))]
 
 countName = XName 1 "count"
 nName = XName 2 "n"
 countBody = XAbs nName intType
-  (condition (prim PEqInt ((:) (XVarTerm nName) ((:) (integer 0) []))) ret
+  (condition (prim PEqInt [XVarTerm nName, integer 0]) ret
     (thenIO (print (XVarTerm nName))
-      (XApp (XVarTerm countName) (prim PSubInt ((:) (XVarTerm nName) ((:) (integer 1) []))))))
-recursive = XLetRec ((:) ((,,) countName (XArrow intType ioUnit) countBody) [])
+      (XApp (XVarTerm countName) (prim PSubInt [XVarTerm nName, integer 1]))))
+recursive = XLetRec [(countName, XArrow intType ioUnit, countBody)]
   (XApp (XVarTerm countName) (integer 3))
 
 arrayName = XName 3 "array"
 entryName = XName 4 "entry"
-arrayProgram = bindIO arrayType arrayName (prim PNewIntArray ((:) (integer 2) ((:) (integer 3) [])))
-  (thenIO (prim PWriteIntArray ((:) (XVarTerm arrayName) ((:) (integer 0) ((:) (integer 9) []))))
-    (bindIO intType entryName (prim PReadIntArray ((:) (XVarTerm arrayName) ((:) (integer 0) []))) (print (XVarTerm entryName))))
+arrayProgram = bindIO arrayType arrayName (prim PNewIntArray [integer 2, integer 3])
+  (thenIO (prim PWriteIntArray [XVarTerm arrayName, integer 0, integer 9])
+    (bindIO intType entryName (prim PReadIntArray [XVarTerm arrayName, integer 0]) (print (XVarTerm entryName))))
 
 run program = do
   result <- R.runTerm program
@@ -87,7 +87,7 @@ main = do
   case result of
     Left message -> putStrLn message
     Right unit -> panic "pure IO entry accepted"
-  result <- R.runTerm (XApp (XPrimitive PPrintInt []) (prim PQuotInt ((:) (integer 1) ((:) (integer 0) []))))
+  result <- R.runTerm (XApp (XPrimitive PPrintInt []) (prim PQuotInt [integer 1, integer 0]))
   case result of
     Left message -> putStrLn message
     Right unit -> panic "division by zero accepted"

@@ -17,9 +17,9 @@ assert good message = if good then ioReturn () else do
 name n = XName n "same"
 app f a = CApp f a
 construct c fields = mkApp (CCon c) fields
-pair a b = construct "Result" ((:) a ((:) b []))
-field box n rest = CCase (CVar box) Nothing RepPtr ((:) (CoreAlt
-  (XConstructorPattern "Cell" ((:) (Just n) ((:) Nothing []))) rest) [])
+pair a b = construct "Result" [a, b]
+field box n rest = CCase (CVar box) Nothing RepPtr [CoreAlt
+  (XConstructorPattern "Cell" [Just n, Nothing]) rest]
 readValue = CApp (CPrim PReadInt) (CString "42")
 poison = CApp (CPrim PPanic) (CString "unused field")
 
@@ -33,11 +33,11 @@ caseCount constructor expression = (case expression of
     _ -> False) branches then 1 else 0
   _ -> 0) + L.sum (L.map (caseCount constructor) (O.subterms expression))
 
-binders :: CoreExpr -> [] XName
+binders :: CoreExpr -> [XName]
 binders expression = L.append (case expression of
-  CLam n _ b -> (:) n []
-  CLet n _ a b -> (:) n []
-  CLetRec ds b -> L.map (\((,,) n _ _) -> n) ds
+  CLam n _ b -> [n]
+  CLet n _ a b -> [n]
+  CLetRec ds b -> L.map (\(n, _, _) -> n) ds
   CCase value mb _ branches -> L.append (L.maybeToList mb) (L.concatMap (\branch -> case branch of CoreAlt p b -> X.patternNames p) branches)
   _ -> []) (L.concatMap binders (O.subterms expression))
 
@@ -47,17 +47,17 @@ main = do
   let box = name 0
   let x = name 1
   let y = name 2
-  let shared = CLet box RepPtr (construct "Cell" ((:) readValue ((:) poison [])))
+  let shared = CLet box RepPtr (construct "Cell" [readValue, poison])
         (field box x (field box y (pair (CVar x) (CVar y))))
   let result = O.optimize shared
   assert (caseCount "Cell" result == 0 && readCount result == 1) "projections run and share the field computation"
   assert (S.null (O.free result) && unique result) "shared projection identities"
   let stream = name 10
   let next = name 11
-  let recursive = CLetRec ((:) ((,,) stream RepPtr (construct "Stream" ((:) readValue ((:) (CVar stream) [])))) [])
-        (CCase (CVar stream) Nothing RepPtr ((:) (CoreAlt (XConstructorPattern "Stream" ((:) (Just x) ((:) (Just next) [])))
-          (CCase (CVar next) Nothing RepPtr ((:) (CoreAlt (XConstructorPattern "Stream" ((:) (Just y) ((:) Nothing [])))
-            (pair (CVar x) (CVar y))) []))) []))
+  let recursive = CLetRec [(stream, RepPtr, construct "Stream" [readValue, CVar stream])]
+        (CCase (CVar stream) Nothing RepPtr [CoreAlt (XConstructorPattern "Stream" [Just x, Just next])
+          (CCase (CVar next) Nothing RepPtr [CoreAlt (XConstructorPattern "Stream" [Just y, Nothing])
+            (pair (CVar x) (CVar y))])])
   let recursiveResult = O.optimize recursive
   assert (caseCount "Stream" recursiveResult == 0 && readCount recursiveResult == 1) "recursive fields preserve their knot and sharing"
   assert (S.null (O.free recursiveResult) && unique recursiveResult) "recursive projection identities"
@@ -65,13 +65,14 @@ main = do
   let argument = name 21
   let applyField f = CApp (CVar f) (CInt 23)
   let function = CLam argument RepPtr (CApp (CApp (CPrim PAddInt) (CVar captured)) (CVar argument))
-  let functions = CLet captured RepPtr readValue (CLet box RepPtr (construct "Cell" ((:) function ((:) poison [])))
+  let functions = CLet captured RepPtr readValue (CLet box RepPtr (construct "Cell" [function, poison])
         (field box x (field box y (pair (applyField x) (applyField y)))))
   let functionResult = O.optimize functions
   assert (caseCount "Cell" functionResult == 0 && readCount functionResult == 1 && S.null (O.free functionResult) && unique functionResult) "copied captured functions retain shared values and fresh binders"
   let arities = M.singleton "Cell" (Just 2)
-  assert (case O.constructorValue arities (construct "Cell" ((:) poison [])) of Nothing -> True; _ -> False) "partial constructor is not saturated data"
-  let conflict = CCase (CInt 0) Nothing RepPtr ((:) (CoreAlt (XConstructorPattern "Cell" ((:) Nothing [])) (CInt 0))
-        ((:) (CoreAlt (XConstructorPattern "Cell" ((:) Nothing ((:) Nothing []))) (CInt 1)) []))
+  assert (case O.constructorValue arities (construct "Cell" [poison]) of Nothing -> True; _ -> False) "partial constructor is not saturated data"
+  let conflict = CCase (CInt 0) Nothing RepPtr [ CoreAlt (XConstructorPattern "Cell" [Nothing]) (CInt 0)
+        , CoreAlt (XConstructorPattern "Cell" [Nothing, Nothing]) (CInt 1)
+        ]
   assert (case M.lookup compareString "Cell" (O.constructorArities conflict) of Just Nothing -> True; _ -> False) "inconsistent arity evidence disables propagation"
   putStrLn "constructor projection: 7 checks passed"

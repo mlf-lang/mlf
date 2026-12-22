@@ -23,7 +23,7 @@ module SolverModel where {
   bindingChildren (Solver graph parents descendants scopes) = descendants;
   scopeIndex :: Solver -> ScopeIndex;
   scopeIndex (Solver graph parents descendants scopes) = scopes;
-  scopeIntervals :: ScopeIndex -> IntMap ((,) Int Int);
+  scopeIntervals :: ScopeIndex -> IntMap (Int, Int);
   scopeIntervals (ScopeIndex intervals jumps) = intervals;
   forceIntSet :: IntSet -> ();
   forceIntSet (IntSet tree) = seq tree ();
@@ -61,8 +61,8 @@ module SolverModel where {
         let { remaining = IS.delete value values } in
         if IS.null remaining then IM.delete key index else IM.insert key remaining index
     };
-  addNode :: Solver -> (,) Int Node -> Solver;
-  addNode (Solver graph parents descendants scopes) ((,) n v) =
+  addNode :: Solver -> (Int, Node) -> Solver;
+  addNode (Solver graph parents descendants scopes) (n, v) =
     mkSolver graph
       (L.foldlStrict (\index -> \child -> insertIndex child n index) parents (G.children (G.tag v)))
       (case G.binder v of {
@@ -70,8 +70,8 @@ module SolverModel where {
          Just parent -> insertIndex parent n descendants
        })
       scopes;
-  removeNode :: Solver -> (,) Int Node -> Solver;
-  removeNode (Solver graph parents descendants scopes) ((,) n v) =
+  removeNode :: Solver -> (Int, Node) -> Solver;
+  removeNode (Solver graph parents descendants scopes) (n, v) =
     mkSolver graph
       (L.foldlStrict (\index -> \child -> removeIndex child n index) parents (G.children (G.tag v)))
       (case G.binder v of {
@@ -79,12 +79,12 @@ module SolverModel where {
          Just parent -> removeIndex parent n descendants
        })
       scopes;
-  scopeVisit :: IntMap ([] Int) ->
-                (,) Int (IntMap ((,) Int Int)) -> Int -> (,) Int (IntMap ((,) Int Int));
-  scopeVisit descendants ((,) start intervals) n =
+  scopeVisit :: IntMap [Int] ->
+                (Int, IntMap (Int, Int)) -> Int -> (Int, IntMap (Int, Int));
+  scopeVisit descendants (start, intervals) n =
     case L.foldlStrict (scopeVisit descendants) (G.strictPair (start + 1) intervals)
            (IM.findWithDefault [] n descendants) of {
-      (,) end final -> G.strictPair end (IM.insert n (G.strictPair start end) final)
+      (end, final) -> G.strictPair end (IM.insert n (G.strictPair start end) final)
     };
   scopeLevels :: Int -> Int;
   scopeLevels count = if (count <= 1) then 1 else (1 + scopeLevels (quotInt (count + 1) 2));
@@ -94,11 +94,11 @@ module SolverModel where {
   scopeHeight descendants n =
     L.foldlStrict L.max 0
       (L.map (\child -> 1 + scopeHeight descendants child) (IM.findWithDefault [] n descendants));
-  scopeJumps :: Int -> IntMap Int -> [] (IntMap Int);
+  scopeJumps :: Int -> IntMap Int -> [IntMap Int];
   scopeJumps count parents =
     if (count <= 0)
     then []
-    else (:) parents (scopeJumps (count - 1) (IM.map (\n -> IM.get n parents) parents));
+    else parents : scopeJumps (count - 1) (IM.map (\n -> IM.get n parents) parents);
   indexScopes :: Graph -> ScopeIndex;
   indexScopes graph =
     let {
@@ -121,13 +121,13 @@ module SolverModel where {
           (\table ->
              \entry ->
                case entry of {
-                 (,) n p ->
+                 (n, p) ->
                    if (n == p)
                    then table
                    else let {
                           previous = IM.findWithDefault [] p table
                         } in
-                        seq previous (IM.insert p ((:) n previous) table)
+                        seq previous (IM.insert p (n : previous) table)
                })
           IM.empty
           (IM.toList parents)
@@ -137,17 +137,17 @@ module SolverModel where {
         L.map
           (\entry ->
              case entry of {
-               (,) n p -> n
+               (n, p) -> n
              })
           (L.filter
              (\entry ->
                 case entry of {
-                  (,) n p -> (n == p)
+                  (n, p) -> (n == p)
                 })
              (IM.toList parents))
     } in
-    case L.foldlStrict (scopeVisit descendants) ((,) 0 IM.empty) roots of {
-      (,) count intervals -> ScopeIndex intervals (scopeJumps (scopeLevels (forestHeight descendants roots)) parents)
+    case L.foldlStrict (scopeVisit descendants) (0, IM.empty) roots of {
+      (count, intervals) -> ScopeIndex intervals (scopeJumps (scopeLevels (forestHeight descendants roots)) parents)
     };
   scopeContains :: ScopeIndex -> Int -> Int -> Bool;
   scopeContains (ScopeIndex intervals jumps) a b = G.intervalContains intervals a b;
@@ -162,7 +162,7 @@ module SolverModel where {
          then b
          else case jumps of {
                 [] -> panic "empty scope ancestry index";
-                (:) parents rest ->
+                parents : rest ->
                   IM.get
                     (L.foldr
                        (\level ->
@@ -175,11 +175,11 @@ module SolverModel where {
                        jumps)
                     parents
               };
-  sortScopes :: ScopeIndex -> IntSet -> [] Int;
+  sortScopes :: ScopeIndex -> IntSet -> [Int];
   -- Cache each immutable interval key once, as the seed's sortOn does.
   sortScopes (ScopeIndex intervals jumps) seeds =
     let {
-      keyed = L.map (\n -> (,) (L.fst (IM.get n intervals)) n) (IS.toList seeds)
+      keyed = L.map (\n -> (L.fst (IM.get n intervals), n)) (IS.toList seeds)
     } in
     L.map L.snd (L.sortBy (\a -> \b -> L.compareInt (L.fst a) (L.fst b)) keyed);
   scopeRoot :: ScopeIndex -> Int -> Int;
@@ -202,7 +202,7 @@ module SolverModel where {
           (\seen ->
              \entry ->
                case entry of {
-                 (,) a b -> IS.insert (scopeLCA scopes a b) seen
+                 (a, b) -> IS.insert (scopeLCA scopes a b) seen
                })
           seeds
           adjacent
@@ -214,13 +214,13 @@ module SolverModel where {
     let {
       ordered = sortScopes scopes allScopes
     } in
-    case L.foldlStrict (attachScope scopes) ((,) [] IM.empty) ordered of {
-      (,) ancestors parents -> parents
+    case L.foldlStrict (attachScope scopes) ([], IM.empty) ordered of {
+      (ancestors, parents) -> parents
     };
   attachScope :: ScopeIndex ->
-                 (,) ([] Int) (IntMap (Maybe Int)) ->
-                 Int -> (,) ([] Int) (IntMap (Maybe Int));
-  attachScope scopes ((,) ancestors parents) n =
+                 ([Int], IntMap (Maybe Int)) ->
+                 Int -> ([Int], IntMap (Maybe Int));
+  attachScope scopes (ancestors, parents) n =
     let {
       enclosing = L.dropWhile (\a -> L.not (scopeContains scopes a n)) ancestors
     } in
@@ -228,10 +228,10 @@ module SolverModel where {
       parent =
         case enclosing of {
           [] -> Nothing;
-          (:) p rest -> Just p
+          p : rest -> Just p
         }
     } in
-    seq parent (G.strictPair ((:) n enclosing) (IM.insert n parent parents));
+    seq parent (G.strictPair (n : enclosing) (IM.insert n parent parents));
   prepare :: Graph -> Either String Solver;
   prepare input =
     G.bindE (G.validateGraph input)
@@ -249,15 +249,15 @@ module SolverModel where {
                           (L.foldlStrict addNode
                              (mkSolver canonical IM.empty IM.empty (indexScopes canonical))
                              (IM.toList (G.nodes canonical))));
-  equalIntervals :: IntMap ((,) Int Int) -> IntMap ((,) Int Int) -> Bool;
+  equalIntervals :: IntMap (Int, Int) -> IntMap (Int, Int) -> Bool;
   equalIntervals a b =
     IM.eqIntMap
       (\p ->
          \q ->
            case p of {
-             (,) x y ->
+             (x, y) ->
                case q of {
-                 (,) z w -> ((x == z) && (y == w))
+                 (z, w) -> ((x == z) && (y == w))
                }
            })
       a
@@ -290,11 +290,11 @@ module SolverModel where {
   -- Collect scope boundaries while inspecting each newly discovered node.
   -- The identity has just been resolved, so a second alias lookup is redundant.
   componentScopesVisit :: Solver ->
-                          IntSet -> IntSet -> [] Int -> Either String ((,) IntSet IntSet);
+                          IntSet -> IntSet -> [Int] -> Either String (IntSet, IntSet);
   componentScopesVisit solver seen scopes pending =
     case pending of {
-      [] -> Right ((,) seen scopes);
-      (:) original rest ->
+      [] -> Right (seen, scopes);
+      original : rest ->
         let {
           currentGraph = graph solver
         } in
@@ -334,11 +334,11 @@ module SolverModel where {
   -- The projection uses this same immutable view, including scope ancestors.
   componentCanonicalNodesVisit :: Solver ->
                                   IntMap Node ->
-                                  IntSet -> [] Int -> Either String ((,) (IntMap Node) IntSet);
+                                  IntSet -> [Int] -> Either String (IntMap Node, IntSet);
   componentCanonicalNodesVisit solver seen scopes pending =
     case pending of {
-      [] -> Right ((,) seen scopes);
-      (:) original rest ->
+      [] -> Right (seen, scopes);
+      original : rest ->
         let {
           currentGraph = graph solver
         } in
@@ -372,13 +372,13 @@ module SolverModel where {
                    connected
              }
     };
-  componentVisit :: Solver -> IntSet -> [] Int -> Either String IntSet;
+  componentVisit :: Solver -> IntSet -> [Int] -> Either String IntSet;
   componentVisit solver seen pending =
     G.bindE (componentScopesVisit solver seen IS.empty pending)
-      (\((,) connected scopes) -> Right connected);
-  component :: Solver -> [] Int -> Either String IntSet;
+      (\(connected, scopes) -> Right connected);
+  component :: Solver -> [Int] -> Either String IntSet;
   component solver starts = componentVisit solver IS.empty starts;
-  componentScopes :: Solver -> [] Int -> Either String ((,) IntSet IntSet);
+  componentScopes :: Solver -> [Int] -> Either String (IntSet, IntSet);
   componentScopes solver starts = componentScopesVisit solver IS.empty IS.empty starts;
   -- The ordered component set already stores subtree cardinalities. Its ranks
   -- and selection are the two inverse compact renamings; avoid constructing two
@@ -416,13 +416,12 @@ module SolverModel where {
   projectNodes :: Graph ->
                   IntSet ->
                   IntMap (Maybe Int) ->
-                  IntMap Int -> Int -> [] ((,) Int Node) -> [] ((,) Int Node);
+                  IntMap Int -> Int -> [(Int, Node)] -> [(Int, Node)];
   projectNodes graph selected scopes stubs position originals =
     case originals of {
       [] -> [];
-      (:) ((,) n node) rest ->
-        (:) ((,) position (localNode graph selected scopes stubs n node))
-          (projectNodes graph selected scopes stubs (position + 1) rest)
+      (n, node) : rest ->
+        (position, localNode graph selected scopes stubs n node) : projectNodes graph selected scopes stubs (position + 1) rest
     };
   compactCanonical :: IntSet -> Int -> Int;
   compactCanonical (IntSet selected) identity = rankIdentity identity 0 selected;
@@ -438,13 +437,12 @@ module SolverModel where {
       (G.flag node);
   projectCanonicalNodes :: Map Int Node ->
                            IntMap (Maybe Int) ->
-                           IntMap Int -> Int -> [] ((,) Int Node) -> [] ((,) Int Node);
+                           IntMap Int -> Int -> [(Int, Node)] -> [(Int, Node)];
   projectCanonicalNodes selected scopes stubs position originals =
     case originals of {
       [] -> [];
-      (:) ((,) n node) rest ->
-        (:) ((,) position (localCanonicalNode selected scopes stubs n node))
-          (projectCanonicalNodes selected scopes stubs (position + 1) rest)
+      (n, node) : rest ->
+        (position, localCanonicalNode selected scopes stubs n node) : projectCanonicalNodes selected scopes stubs (position + 1) rest
     };
   matchesNode :: IntMap Node -> Int -> Node -> Bool;
   matchesNode table n node =
@@ -477,15 +475,15 @@ module SolverModel where {
       GTyApp a b -> G.bindE (action a) (\x -> G.bindE (action b) (\y -> Right (GTyApp x y)));
       _ -> Right t
     };
-  restoreNode :: Graph -> Graph -> IntSet -> (,) Int Node -> Either String ((,) Int Node);
-  restoreNode old withAliases backward ((,) n node) =
+  restoreNode :: Graph -> Graph -> IntSet -> (Int, Node) -> Either String (Int, Node);
+  restoreNode old withAliases backward (n, node) =
     G.bindE (originalIdentity backward n)
       (\original ->
          case backward of {
            IntSet tree -> restoreKnownNode withAliases tree original (G.nodeAt old original) node
          });
   restoreKnownNode :: forall a. Graph ->
-                                Map Int a -> Int -> Node -> Node -> Either String ((,) Int Node);
+                                Map Int a -> Int -> Node -> Node -> Either String (Int, Node);
   restoreKnownNode withAliases backward original previous node =
     G.bindE
       (case G.tag previous of {
@@ -501,22 +499,22 @@ module SolverModel where {
                    Just b -> G.bindE (selectIdentity b backward) (\parent -> Right (Just parent))
                  })
            (\restoredBinder ->
-              Right ((,) original (G.mkNode restoredTag restoredBinder (G.flag node)))));
+              Right (original, G.mkNode restoredTag restoredBinder (G.flag node))));
   -- Both lists are ascending and distinct. Local keys are positions in originals;
   -- skip deleted positions and reuse the saved identity and original node. Field
   -- identities still use the checked inverse, and Gen roots still resolve aliases.
   restoreProjectedNodes :: forall a. Graph ->
                                      Map Int a ->
                                      Int ->
-                                     [] ((,) Int Node) ->
-                                     [] ((,) Int Node) -> Either String ([] ((,) Int Node));
+                                     [(Int, Node)] ->
+                                     [(Int, Node)] -> Either String [(Int, Node)];
   restoreProjectedNodes withAliases backward position originals solved =
     case solved of {
       [] -> Right [];
-      (:) ((,) n node) remaining ->
+      (n, node) : remaining ->
         case originals of {
           [] -> Left "scope placeholder escaped local unification";
-          (:) ((,) original previous) rest ->
+          (original, previous) : rest ->
             if (n < position)
             then Left "scope placeholder escaped local unification"
             else if (n > position)
@@ -526,17 +524,17 @@ module SolverModel where {
                            G.bindE
                              (restoreProjectedNodes withAliases backward (position + 1) rest
                                 remaining)
-                             (\following -> Right ((:) restored following)))
+                             (\following -> Right (restored : following)))
         }
     };
-  restoreAliases :: forall a. Map Int a -> (,) Int Int -> Either String ((,) Int Int);
-  restoreAliases backward ((,) a b) =
+  restoreAliases :: forall a. Map Int a -> (Int, Int) -> Either String (Int, Int);
+  restoreAliases backward (a, b) =
     G.bindE (selectIdentity a backward)
-      (\left -> G.bindE (selectIdentity b backward) (\right -> Right ((,) left right)));
+      (\left -> G.bindE (selectIdentity b backward) (\right -> Right (left, right)));
   checkPreservedScope :: Graph ->
                          Graph ->
-                         Map Int Node -> IntMap (Maybe Int) -> (,) Int Node -> Either String ();
-  checkPreservedScope original solved forward scopes ((,) n node) =
+                         Map Int Node -> IntMap (Maybe Int) -> (Int, Node) -> Either String ();
+  checkPreservedScope original solved forward scopes (n, node) =
     if L.not (G.isGen (G.tag node))
     then Right ()
     else case IM.lookup (rankIdentity (G.resolve original n) 0 forward) (G.nodes solved) of {
@@ -555,37 +553,37 @@ module SolverModel where {
   -- Both lists enumerate distinct identities in ascending order. Compare them
   -- once, rather than building a temporary map and doing three lookup passes.
   -- The three result lists retain the original removal/insertion order.
-  projectionChanges :: [] ((,) Int Node) ->
-                       [] ((,) Int Node) ->
-                       (,,) ([] ((,) Int Node)) ([] ((,) Int Node)) ([] Int);
+  projectionChanges :: [(Int, Node)] ->
+                       [(Int, Node)] ->
+                       ([(Int, Node)], [(Int, Node)], [Int]);
   projectionChanges before after =
     case before of {
-      [] -> (,,) [] after [];
-      (:) ((,) n v) rest ->
+      [] -> ([], after, []);
+      (n, v) : rest ->
         case after of {
-          [] -> (,,) before [] (L.map L.fst before);
-          (:) ((,) m w) tail ->
+          [] -> (before, [], L.map L.fst before);
+          (m, w) : tail ->
             if (n < m)
             then case projectionChanges rest after of {
-                   (,,) removed changed deleted ->
-                     (,,) ((:) ((,) n v) removed) changed ((:) n deleted)
+                   (removed, changed, deleted) ->
+                     ((n, v) : removed, changed, n : deleted)
                  }
             else if (n > m)
                  then case projectionChanges before tail of {
-                        (,,) removed changed deleted ->
-                          (,,) removed ((:) ((,) m w) changed) deleted
+                        (removed, changed, deleted) ->
+                          (removed, (m, w) : changed, deleted)
                       }
                  else if G.equalNode v w
                       then projectionChanges rest tail
                       else case projectionChanges rest tail of {
-                             (,,) removed changed deleted ->
-                               (,,) ((:) ((,) n v) removed) ((:) ((,) m w) changed) deleted
+                             (removed, changed, deleted) ->
+                               ((n, v) : removed, (m, w) : changed, deleted)
                            }
         }
     };
   -- Only changed edges affect reverse indices. Common children and unchanged
   -- binders retain their existing entries, including when only a flag changes.
-  missingChildren :: [] Int -> [] Int -> [] Int;
+  missingChildren :: [Int] -> [Int] -> [Int];
   missingChildren before after =
     if (L.length after <= 8)
     then L.filter (\n -> L.not (L.elem eqInt n after)) before
@@ -636,23 +634,23 @@ module SolverModel where {
                   }
          } in
          mkSolver (graph solver) parents descendants (scopeIndex solver);
-  patchIndexedNodes :: Solver -> [] ((,) Int Node) -> [] ((,) Int Node) -> Solver;
+  patchIndexedNodes :: Solver -> [(Int, Node)] -> [(Int, Node)] -> Solver;
   patchIndexedNodes solver before after =
     case before of {
       [] -> L.foldlStrict addNode solver after;
-      (:) ((,) n v) rest ->
+      (n, v) : rest ->
         case after of {
           [] -> L.foldlStrict removeNode solver before;
-          (:) ((,) m w) tail ->
+          (m, w) : tail ->
             if (n < m)
-            then patchIndexedNodes (removeNode solver ((,) n v)) rest after
+            then patchIndexedNodes (removeNode solver (n, v)) rest after
             else if (n > m)
-                 then patchIndexedNodes (addNode solver ((,) m w)) before tail
+                 then patchIndexedNodes (addNode solver (m, w)) before tail
                  else patchIndexedNodes (patchNodeEdges n v w solver) rest tail
         }
     };
   restoreProjection :: Solver ->
-                       [] ((,) Int Node) -> Map Int Node -> Int -> Graph -> Either String Solver;
+                       [(Int, Node)] -> Map Int Node -> Int -> Graph -> Either String Solver;
   -- Compact identities and their inverse both preserve ascending order.
   restoreProjection solver originals backward count solved =
     G.bindE (G.mapE (restoreAliases backward) (IM.toList (G.links solved)))
@@ -671,12 +669,12 @@ module SolverModel where {
               (L.filter
                  (\entry ->
                     case entry of {
-                      (,) n v -> (n < count)
+                      (n, v) -> (n < count)
                     })
                  (IM.toList (G.nodes solved))))
            (\restored ->
               case projectionChanges originals restored of {
-                (,,) removedNodes changedNodes deleted ->
+                (removedNodes, changedNodes, deleted) ->
                   let {
                     retained =
                       L.foldlStrict (\ns -> \n -> IM.delete n ns) (G.nodes originalGraph) deleted
@@ -687,7 +685,7 @@ module SolverModel where {
                         (\ns ->
                            \entry ->
                              case entry of {
-                               (,) n v -> G.insertNodeMap n v ns
+                               (n, v) -> G.insertNodeMap n v ns
                              })
                         retained
                         changedNodes
@@ -700,13 +698,13 @@ module SolverModel where {
                   } in
                   Right (withGraph patched indexed)
               }));
-  unifyDistinct :: [] ((,) Int Int) -> Solver -> Either String Solver;
+  unifyDistinct :: [(Int, Int)] -> Solver -> Either String Solver;
   -- Original positions precede the fresh placeholder positions.
   unifyDistinct equations solver =
     G.bindE
       (componentCanonicalNodesVisit solver IM.empty IS.empty
          (L.map (G.resolve (graph solver)) (L.concatMap G.equationNodes equations)))
-      (\((,) connected boundaries) ->
+      (\(connected, boundaries) ->
          let {
            old = graph solver
          } in
@@ -744,7 +742,7 @@ module SolverModel where {
              L.filter
                (\entry ->
                   case entry of {
-                    (,) n v ->
+                    (n, v) ->
                       case G.tag v of {
                         GGen root -> L.not (IM.member root selected);
                         _ -> False
@@ -762,7 +760,7 @@ module SolverModel where {
                   (L.map
                      (\entry ->
                         case entry of {
-                          (,) n v -> n
+                          (n, v) -> n
                         })
                      hiddenRoots)
                   stubIds)
@@ -775,8 +773,8 @@ module SolverModel where {
              L.map
                (\entry ->
                   case entry of {
-                    (,) original stub ->
-                      (,) stub (G.mkNode GBot (Just (rankIdentity original 0 forward)) Flexible)
+                    (original, stub) ->
+                      (stub, G.mkNode GBot (Just (rankIdentity original 0 forward)) Flexible)
                   })
                (IM.toList stubs)
          } in
@@ -790,7 +788,7 @@ module SolverModel where {
               (L.map
                  (\entry ->
                     case entry of {
-                      (,) a b -> (,) (compact a) (compact b)
+                      (a, b) -> (compact a, compact b)
                     })
                  equations)
               local)
@@ -807,7 +805,7 @@ module SolverModel where {
                    G.bindE (G.mapE_ (checkPreservedScope old solved forward scopes) originals)
                      (\checkedScopes ->
                         restoreProjection solver originals backward count solved))));
-  solverUnify :: [] ((,) Int Int) -> Solver -> Either String Solver;
+  solverUnify :: [(Int, Int)] -> Solver -> Either String Solver;
   solverUnify equations solver =
     let {
       old = graph solver
@@ -817,7 +815,7 @@ module SolverModel where {
         L.map
           (\entry ->
              case entry of {
-               (,) a b -> (,) (G.resolve old a) (G.resolve old b)
+               (a, b) -> (G.resolve old a, G.resolve old b)
              })
           equations
     } in
@@ -830,18 +828,18 @@ module SolverModel where {
              L.filter
                (\entry ->
                   case entry of {
-                    (,) a b -> L.not (a == b)
+                    (a, b) -> L.not (a == b)
                   })
                canonical
          } in
          case pending of {
            [] -> Right solver;
-           (:) first rest -> unifyDistinct pending solver
+           first : rest -> unifyDistinct pending solver
          });
-  unify :: [] ((,) Int Int) -> Solver -> Either String Solver;
+  unify :: [(Int, Int)] -> Solver -> Either String Solver;
   unify equations solver = solverUnify equations solver;
   expanded :: Int ->
-              Int -> Solver -> Either String ((,,,) Int (IntMap Int) ([] ((,) Int Int)) Solver);
+              Int -> Solver -> Either String (Int, IntMap Int, [(Int, Int)], Solver);
   expanded source target solver =
     let {
       old = graph solver
@@ -862,50 +860,49 @@ module SolverModel where {
                           old)
                        (\answer ->
                           case answer of {
-                            (,) ((,,) root copies frontier) next ->
+                            ((root, copies, frontier), next) ->
                               let {
                                 fresh = allocatedNodes (G.nextId old) (G.nextId next) (G.nodes next)
                               } in
                               Right
-                                ((,,,) root copies frontier
-                                   (L.foldlStrict addNode (withGraph next solver) fresh))
+                                (root, copies, frontier, L.foldlStrict addNode (withGraph next solver) fresh)
                           })
                  }
              }
     };
   -- Expansion only allocates within this interval. Lookups preserve ascending
   -- identity order and skip gaps without traversing the pre-existing graph.
-  allocatedNodes :: Int -> Int -> IntMap Node -> [] ((,) Int Node);
+  allocatedNodes :: Int -> Int -> IntMap Node -> [(Int, Node)];
   allocatedNodes first stop nodes =
     if (first >= stop)
     then []
     else case IM.lookup first nodes of {
            Nothing -> allocatedNodes (first + 1) stop nodes;
-           Just node -> (:) ((,) first node) (allocatedNodes (first + 1) stop nodes)
+           Just node -> (first, node) : allocatedNodes (first + 1) stop nodes
          };
-  projectField :: Int -> Int -> Solver -> Either String ((,) (IntMap Int) Solver);
+  projectField :: Int -> Int -> Solver -> Either String (IntMap Int, Solver);
   projectField source destination solver =
     projectFieldUsing G.materializeField source destination solver;
-  projectFieldUsing :: (Int -> Int -> Graph -> Either String ((,) (IntMap Int) Graph)) ->
-                       Int -> Int -> Solver -> Either String ((,) (IntMap Int) Solver);
+  projectFieldUsing :: (Int -> Int -> Graph -> Either String (IntMap Int, Graph)) ->
+                       Int -> Int -> Solver -> Either String (IntMap Int, Solver);
   projectFieldUsing materialize source destination solver =
     let { old = graph solver; target = G.resolve old destination } in
     G.bindE (materialize source target old)
-      (\((,) copies next) ->
+      (\(copies, next) ->
         let {
           fresh = allocatedNodes (G.nextId old) (G.nextId next) (G.nodes next);
           indexed = L.foldlStrict addNode
-            (removeNode solver ((,) target (G.nodeAt old target)))
-            ((:) ((,) target (G.nodeAt next target)) fresh)
+            (removeNode solver (target, G.nodeAt old target))
+            ((target, G.nodeAt next target) : fresh)
         } in
-        Right ((,) copies (withGraph next indexed)));
+        Right (copies, withGraph next indexed));
   -- Classify the sealed descriptors against ONE immutable incoming graph.
   -- No branch-body edge, copy, or later argument can reopen this decision.
-  projectCaseFields :: [] ((,) Int Int) -> Solver -> Either String Solver;
+  projectCaseFields :: [(Int, Int)] -> Solver -> Either String Solver;
   projectCaseFields fields solver =
     let { current = graph solver } in
     G.bindE
-      (G.mapE (\((,) source destination) ->
+      (G.mapE (\(source, destination) ->
         G.bindE (G.require current destination)
           (\proxy -> G.bindE
             (G.check (case G.tag proxy of {
@@ -914,13 +911,13 @@ module SolverModel where {
               _ -> False
             }) "pattern projection requires its original external-root proxy")
             (\checked -> G.bindE (G.knownFieldInterface current source)
-              (\eligible -> Right (if eligible then Just ((,) source destination) else Nothing)))))
+              (\eligible -> Right (if eligible then Just (source, destination) else Nothing)))))
         fields)
       (\classified ->
         case L.catMaybes classified of {
           [] -> Right solver;
           selected -> G.bindE
-            (G.foldE (\state ((,) source destination) ->
+            (G.foldE (\state (source, destination) ->
               G.bindE (projectFieldUsing G.materializeFieldIn source destination state)
                 (\answer -> Right (L.snd answer)))
               solver selected)
@@ -931,8 +928,8 @@ module SolverModel where {
     G.bindE (expanded source target solver)
       (\answer ->
          case answer of {
-           (,,,) root copies frontier next ->
-             solverUnify (L.append frontier ((:) ((,) root target) [])) next
+           (root, copies, frontier, next) ->
+             solverUnify (L.append frontier [(root, target)]) next
          });
   -- A fresh closed expansion into a green bottom only merges its fresh root
   -- with that bottom. Both roots have the same binder and flexible flag;
@@ -943,7 +940,7 @@ module SolverModel where {
   -- valid by solver operations. Independently validate the entire fresh closed
   -- fragment before admitting it; arbitrary forged Solver values are not a
   -- substitute for prepare, and finish still audits the complete final state.
-  freshBottomGraft :: Int -> Int -> Int -> [] ((,) Int Int) -> Solver -> Maybe Solver;
+  freshBottomGraft :: Int -> Int -> Int -> [(Int, Int)] -> Solver -> Maybe Solver;
   freshBottomGraft first originalTarget root frontier solver =
     let { current = graph solver; target = G.resolve current originalTarget } in
     if L.not (L.null frontier) || target >= first || root < first || root == target
@@ -981,7 +978,7 @@ module SolverModel where {
         else let {
           fresh = allocatedNodes first (G.nextId current) (G.nodes current);
           identities = IS.fromList (L.map L.fst fresh);
-          closed = \((,) identity node) ->
+          closed = \(identity, node) ->
             L.not (G.isGen (G.tag node)) &&
             L.all (\child -> IS.member child identities) (G.children (G.tag node)) &&
             (if identity == root then True else case G.binder node of {
@@ -1002,21 +999,21 @@ module SolverModel where {
               mergedTag = if G.isBottom (G.tag source) then G.tag old else G.tag source;
               replacement = G.mkNode (G.mapTag image mergedTag)
                 (G.binder old) (G.flag old);
-              descendants = L.map (\((,) identity node) ->
-                (,) identity (G.mkNode (G.mapTag image (G.tag node))
+              descendants = L.map (\(identity, node) ->
+                (identity, G.mkNode (G.mapTag image (G.tag node))
                   (G.mapMaybeInt image (G.binder node)) (G.flag node)))
-                (L.filter (\((,) identity _) -> identity /= root) fresh);
+                (L.filter (\(identity, _) -> identity /= root) fresh);
               updated = G.insertNodeMap target replacement
                 (IM.union (G.nodesFromDistinctAscList descendants)
                   (IM.delete root (G.nodes current)));
               next = G.mkGraph updated (IM.insert root target (G.links current))
                 (G.nextId current);
-              indexed = patchIndexedNodes solver ((:) ((,) target old) fresh)
-                ((:) ((,) target replacement) descendants)
+              indexed = patchIndexedNodes solver ((target, old) : fresh)
+                ((target, replacement) : descendants)
             } in Just (withGraph next indexed)
         }
     };
-  validFreshFragment :: Int -> Maybe Int -> [] ((,) Int Node) -> Int -> Bool;
+  validFreshFragment :: Int -> Maybe Int -> [(Int, Node)] -> Int -> Bool;
   validFreshFragment root parent fresh next = case parent of {
     Nothing -> False;
     Just scope ->
@@ -1027,7 +1024,7 @@ module SolverModel where {
         count = L.length fresh;
         copies = IM.fromList (G.freshCopyEntries 1 (L.map L.fst fresh));
         renaming = IM.insert scope 0 copies;
-        known = \((,) identity node) ->
+        known = \(identity, node) ->
           L.all (\child -> IM.member child renaming) (G.children (G.tag node)) &&
           (case G.binder node of {
             Nothing -> True;
@@ -1039,8 +1036,8 @@ module SolverModel where {
       then False
       else let {
         image = \identity -> IM.get identity renaming;
-        entries = L.map (\((,) identity node) ->
-          (,) (image identity) (G.mkNode (G.mapTag image (G.tag node))
+        entries = L.map (\(identity, node) ->
+          (image identity, G.mkNode (G.mapTag image (G.tag node))
             (G.mapMaybeInt image (G.binder node)) (G.flag node))) fresh;
         fragment = G.mkGraph
           (IM.insert 0 (G.mkNode (GGen (image root)) Nothing Flexible)
@@ -1056,7 +1053,7 @@ module SolverModel where {
   -- proxy is flexible/Green both at its old and its final binder. A non-bottom
   -- final target retains the general simultaneous unifier; doing these merges
   -- eagerly and then allowing arbitrary further rebinding is not licensed.
-  frontierBottomGraft :: Int -> Int -> Int -> [] ((,) Int Int) -> Solver -> Maybe Solver;
+  frontierBottomGraft :: Int -> Int -> Int -> [(Int, Int)] -> Solver -> Maybe Solver;
   frontierBottomGraft first originalTarget root frontier solver =
     let { current = graph solver; target = G.resolve current originalTarget } in
     case IM.lookup target (G.nodes current) of {
@@ -1075,14 +1072,14 @@ module SolverModel where {
         }
       }
     };
-  frontierBottomGraftIn :: Int -> Int -> Int -> Int -> Node -> [] ((,) Int Int) -> Solver -> Maybe Solver;
+  frontierBottomGraftIn :: Int -> Int -> Int -> Int -> Node -> [(Int, Int)] -> Solver -> Maybe Solver;
   frontierBottomGraftIn first target destination root old frontier solver =
     let {
       current = graph solver;
       fresh = allocatedNodes first (G.nextId current) (G.nodes current);
       identities = IS.fromList (L.map L.fst fresh);
-      proxies = IM.fromList (L.map (\((,) original proxy) -> (,) proxy original) frontier);
-      closed = \((,) identity node) ->
+      proxies = IM.fromList (L.map (\(original, proxy) -> (proxy, original)) frontier);
+      closed = \(identity, node) ->
         L.not (G.isGen (G.tag node)) &&
         L.all (\child -> IS.member child identities) (G.children (G.tag node)) &&
         (case G.binder node of {
@@ -1120,21 +1117,21 @@ module SolverModel where {
             image = \identity -> IM.findWithDefault identity identity aliases;
             rewrite = \node -> G.mkNode (G.mapTag image (G.tag node))
               (G.mapMaybeInt image (G.binder node)) (G.flag node);
-            descendants = L.map (\((,) identity node) -> (,) identity (rewrite node))
-              (L.filter (\((,) identity _) -> IM.notMember identity aliases) fresh);
+            descendants = L.map (\(identity, node) -> (identity, rewrite node))
+              (L.filter (\(identity, _) -> IM.notMember identity aliases) fresh);
             parents = case rootOriginal of {
               Nothing -> [];
-              Just _ -> L.map (\identity -> (,) identity (G.nodeAt current identity))
+              Just _ -> L.map (\identity -> (identity, G.nodeAt current identity))
                 (IS.toList (IM.findWithDefault IS.empty target (structuralParents solver)))
             };
             replacement = case rootOriginal of {
               Just _ -> [];
-              Nothing -> (:) ((,) target (G.mkNode
-                (G.mapTag image (G.tag (G.nodeAt current root))) (G.binder old) (G.flag old))) []
+              Nothing -> [(target, G.mkNode
+                (G.mapTag image (G.tag (G.nodeAt current root))) (G.binder old) (G.flag old))]
             };
-            before = IM.fromList (L.append ((:) ((,) target old) fresh) parents);
+            before = IM.fromList (L.append ((target, old) : fresh) parents);
             after = IM.fromList (L.append replacement
-              (L.append descendants (L.map (\((,) identity node) -> (,) identity (rewrite node)) parents)));
+              (L.append descendants (L.map (\(identity, node) -> (identity, rewrite node)) parents)));
             removed = L.foldlStrict (\nodes identity -> IM.delete identity nodes)
               (G.nodes current) (IM.keys aliases);
             next = G.mkGraph (IM.union after removed)
@@ -1143,15 +1140,15 @@ module SolverModel where {
           } in Just (withGraph next indexed)
       }
     };
-  frontierGraftSource :: Int -> Int -> Int -> IntSet -> Solver -> (,) Int Int -> Bool;
+  frontierGraftSource :: Int -> Int -> Int -> IntSet -> Solver -> (Int, Int) -> Bool;
   frontierGraftSource first target destination identities solver pair =
     frontierGraftSourceShape first target destination identities solver pair &&
-    sameGraftKinds (graph solver) ((:) pair []);
+    sameGraftKinds (graph solver) [pair];
   -- Structural and permission checks do not need a kind traversal. Congruent
   -- reuse checks all pair kinds together after these guards, sharing completed
   -- kind results across every fresh node and existing image.
-  frontierGraftSourceShape :: Int -> Int -> Int -> IntSet -> Solver -> (,) Int Int -> Bool;
-  frontierGraftSourceShape first target destination identities solver ((,) original proxy) =
+  frontierGraftSourceShape :: Int -> Int -> Int -> IntSet -> Solver -> (Int, Int) -> Bool;
+  frontierGraftSourceShape first target destination identities solver (original, proxy) =
     let { current = graph solver } in
     original < first && original /= target && IS.member proxy identities &&
     (case IM.lookup original (G.nodes current) of {
@@ -1166,7 +1163,7 @@ module SolverModel where {
           IS.null (IM.findWithDefault IS.empty proxy (bindingChildren solver)) &&
           L.all (\parent -> parent >= first)
             (IS.toList (IM.findWithDefault IS.empty proxy (structuralParents solver))) &&
-          IS.notMember target (G.reachableVisit current IS.empty ((:) original [])) &&
+          IS.notMember target (G.reachableVisit current IS.empty [original]) &&
           (case G.binder source of {
             Nothing -> False;
             Just parent -> case IM.lookup parent (G.nodes current) of {
@@ -1177,11 +1174,11 @@ module SolverModel where {
           })
       }
     });
-  sameGraftKinds :: Graph -> [] ((,) Int Int) -> Bool;
+  sameGraftKinds :: Graph -> [(Int, Int)] -> Bool;
   sameGraftKinds current pairs =
-    case G.kindsAt current (L.concatMap (\((,) source target) -> (:) source ((:) target [])) pairs) of {
+    case G.kindsAt current (L.concatMap (\(source, target) -> [source, target]) pairs) of {
       Left _ -> False;
-      Right kinds -> L.all (\((,) source target) ->
+      Right kinds -> L.all (\(source, target) ->
         case IM.lookup (G.resolve current source) kinds of {
           Nothing -> False;
           Just kind -> case IM.lookup (G.resolve current target) kinds of {
@@ -1193,11 +1190,11 @@ module SolverModel where {
   -- An external root that is already the destination contributes only its
   -- fresh frontier proxy. Both equations identify that proxy with the same
   -- original node; no existing structure, permission or binding can change.
-  frontierIdentityGraft :: Int -> Int -> Int -> [] ((,) Int Int) -> Solver -> Maybe Solver;
+  frontierIdentityGraft :: Int -> Int -> Int -> [(Int, Int)] -> Solver -> Maybe Solver;
   frontierIdentityGraft first originalTarget root frontier solver =
     let { current = graph solver; target = G.resolve current originalTarget } in
     case frontier of {
-      (:) ((,) original proxy) [] ->
+      [(original, proxy)] ->
         if original /= target || proxy /= root || root < first || target >= first
         then Nothing
         else case IM.lookup target (G.nodes current) of {
@@ -1207,7 +1204,7 @@ module SolverModel where {
             Just destination -> case IM.lookup destination (G.nodes current) of {
               Nothing -> Nothing;
               Just scope -> case allocatedNodes first (G.nextId current) (G.nodes current) of {
-                (:) ((,) identity copy) [] ->
+                [(identity, copy)] ->
                   if identity /= root || G.isGen (G.tag old) ||
                      L.not (G.isGen (G.tag scope) && G.equalFlag (G.flag scope) Flexible &&
                        G.isBottom (G.tag copy) && G.equalFlag (G.flag copy) Flexible &&
@@ -1215,7 +1212,7 @@ module SolverModel where {
                        (L.not (G.isBottom (G.tag old)) || G.equalTag (G.tag old) (G.tag copy)) &&
                        IS.null (IM.findWithDefault IS.empty root (structuralParents solver)) &&
                        IS.null (IM.findWithDefault IS.empty root (bindingChildren solver)) &&
-                       validFreshFragment root (Just destination) ((:) ((,) root copy) []) (G.nextId current))
+                       validFreshFragment root (Just destination) [(root, copy)] (G.nextId current))
                   then Nothing
                   else case G.kindAt current target of {
                     Left _ -> Nothing;
@@ -1226,7 +1223,7 @@ module SolverModel where {
                         let {
                           next = G.mkGraph (IM.delete root (G.nodes current))
                             (IM.insert root target (G.links current)) (G.nextId current);
-                          indexed = patchIndexedNodes solver ((:) ((,) root copy) []) []
+                          indexed = patchIndexedNodes solver [(root, copy)] []
                         } in Just (withGraph next indexed)
                     }
                   };
@@ -1246,10 +1243,10 @@ module SolverModel where {
   -- agree on their image; multiple fresh nodes may share one unchanged image.
   -- These guards preserve all rebinding/permission obligations. General
   -- unification remains the fallback for any old-node merge or mutation.
-  congruentExpansionMap :: Graph -> Int -> IntMap Int -> [] ((,) Int Int) -> Maybe (IntMap Int);
+  congruentExpansionMap :: Graph -> Int -> IntMap Int -> [(Int, Int)] -> Maybe (IntMap Int);
   congruentExpansionMap current first images pending = case pending of {
     [] -> Just images;
-    (:) ((,) source target) rest ->
+    (source, target) : rest ->
       if source < first || target >= first then Nothing else
       case IM.lookup source images of {
         Just previous -> if previous == target then congruentExpansionMap current first images rest else Nothing;
@@ -1263,19 +1260,19 @@ module SolverModel where {
               then Nothing
               else case G.tagEquations (G.tag copy) (G.tag old) of {
                 Left _ -> Nothing;
-                Right ((,) tag pairs) -> congruentExpansionMap current first
+                Right (tag, pairs) -> congruentExpansionMap current first
                   (IM.insert source target images) (L.append pairs rest)
               }
           }
         }
       }
   };
-  congruentExpansionGraft :: Int -> Int -> Int -> [] ((,) Int Int) -> Solver -> Maybe Solver;
+  congruentExpansionGraft :: Int -> Int -> Int -> [(Int, Int)] -> Solver -> Maybe Solver;
   congruentExpansionGraft first originalTarget root frontier solver =
     let { current = graph solver; target = G.resolve current originalTarget;
       fresh = allocatedNodes first (G.nextId current) (G.nodes current);
       identities = IS.fromList (L.map L.fst fresh);
-      proxies = IM.fromList (L.map (\((,) original proxy) -> (,) proxy original) frontier)
+      proxies = IM.fromList (L.map (\(original, proxy) -> (proxy, original)) frontier)
     } in
     case IM.lookup target (G.nodes current) of {
       Nothing -> Nothing;
@@ -1285,11 +1282,11 @@ module SolverModel where {
           Nothing -> Nothing;
           Just scope ->
             if L.not (G.isGen (G.tag scope) && G.equalFlag (G.flag scope) Flexible &&
-              L.all (\((,) identity node) -> L.not (G.isGen (G.tag node)) &&
+              L.all (\(identity, node) -> L.not (G.isGen (G.tag node)) &&
                 L.all (\child -> IS.member child identities) (G.children (G.tag node)) &&
                 (case G.binder node of { Nothing -> False; Just parent -> parent == destination || IS.member parent identities })) fresh)
             then Nothing else
-            case congruentExpansionMap current first proxies ((:) ((,) root target) []) of {
+            case congruentExpansionMap current first proxies [(root, target)] of {
               Nothing -> Nothing;
               Just images ->
                 if IM.size images /= L.length fresh ||
@@ -1298,7 +1295,7 @@ module SolverModel where {
                 then Nothing else
                 let { image = \identity -> IM.findWithDefault identity identity images;
                   permitted = \identity -> G.equalFlag (G.flag (G.nodeAt current identity)) Rigid || green current identity;
-                  exact = \((,) identity node) ->
+                  exact = \(identity, node) ->
                     if IM.member identity proxies then True else
                     let { destination = IM.get identity images; old = G.nodeAt current destination } in
                     G.equalMaybeInt (G.mapMaybeInt image (G.binder node)) (G.binder old) &&
@@ -1319,7 +1316,7 @@ module SolverModel where {
         }
       }
     };
-  expansionBottomGraft :: Int -> Int -> Int -> [] ((,) Int Int) -> Solver -> Maybe Solver;
+  expansionBottomGraft :: Int -> Int -> Int -> [(Int, Int)] -> Solver -> Maybe Solver;
   expansionBottomGraft first target root frontier solver =
     let { direct =
       if L.null frontier then freshBottomGraft first target root frontier solver
@@ -1335,19 +1332,19 @@ module SolverModel where {
   instantiateWithFreshBottom source target solver =
     G.bindE (expanded source target solver)
       (\answer -> case answer of {
-        (,,,) root copies frontier next ->
+        (root, copies, frontier, next) ->
           case expansionBottomGraft (G.nextId (graph solver)) target root frontier next of {
             Just grafted -> Right grafted;
-            Nothing -> solverUnify (L.append frontier ((:) ((,) root target) [])) next
+            Nothing -> solverUnify (L.append frontier [(root, target)]) next
           }
       });
   -- Closed ground types have no frontier and cannot change permissions. Their
   -- exact graft keeps the destination's identity and copies only descendants.
-  groundNodes :: Graph -> IntSet -> [] Int -> Maybe IntSet;
+  groundNodes :: Graph -> IntSet -> [Int] -> Maybe IntSet;
   groundNodes current seen pending =
     case pending of {
       [] -> Just seen;
-      (:) original rest ->
+      original : rest ->
         let {
           n = G.resolve current original
         } in
@@ -1398,7 +1395,7 @@ module SolverModel where {
                  let {
                    root = G.resolve current originalRoot
                  } in
-                 case groundNodes current IS.empty ((:) root []) of {
+                 case groundNodes current IS.empty [root] of {
                    Nothing -> Nothing;
                    Just originals ->
                      case G.kindAt current root of {
@@ -1433,8 +1430,7 @@ module SolverModel where {
                                 fresh =
                                   L.map
                                     (\n ->
-                                       (,) (image n)
-                                         (G.mkNode (G.mapTag image (G.tag (G.nodeAt current n)))
+                                       (image n, G.mkNode (G.mapTag image (G.tag (G.nodeAt current n)))
                                             (Just target)
                                             Rigid))
                                     descendants
@@ -1450,8 +1446,8 @@ module SolverModel where {
                               } in
                               let {
                                 indexed =
-                                  L.foldlStrict addNode (removeNode solver ((,) target old))
-                                    ((:) ((,) target replacement) fresh)
+                                  L.foldlStrict addNode (removeNode solver (target, old))
+                                    ((target, replacement) : fresh)
                               } in
                               Just (withGraph next indexed)
                      }
@@ -1477,7 +1473,7 @@ module SolverModel where {
   pairSeen a b seen = IS.member b (IM.findWithDefault IS.empty a seen);
   insertPair :: Int -> Int -> IntMap IntSet -> IntMap IntSet;
   insertPair a b seen = IM.insert a (IS.insert b (IM.findWithDefault IS.empty a seen)) seen;
-  sameGroundShape :: GTag -> GTag -> Maybe ([] ((,) Int Int));
+  sameGroundShape :: GTag -> GTag -> Maybe [(Int, Int)];
   sameGroundShape a b =
     case a of {
       GTyCon c k ->
@@ -1487,12 +1483,12 @@ module SolverModel where {
         };
       GArr p q ->
         case b of {
-          GArr r s -> Just ((:) ((,) p r) ((:) ((,) q s) []));
+          GArr r s -> Just [(p, r), (q, s)];
           _ -> Nothing
         };
       GTyApp p q ->
         case b of {
-          GTyApp r s -> Just ((:) ((,) p r) ((:) ((,) q s) []));
+          GTyApp r s -> Just [(p, r), (q, s)];
           _ -> Nothing
         };
       GCon c ps ->
@@ -1503,11 +1499,11 @@ module SolverModel where {
         };
       _ -> Nothing
     };
-  equalGround :: Graph -> IntMap IntSet -> [] ((,) Int Int) -> Bool;
+  equalGround :: Graph -> IntMap IntSet -> [(Int, Int)] -> Bool;
   equalGround current seen pending =
     case pending of {
       [] -> True;
-      (:) ((,) x y) rest ->
+      (x, y) : rest ->
         let {
           a = G.resolve current x
         } in
@@ -1521,11 +1517,11 @@ module SolverModel where {
                Just pairs -> equalGround current (insertPair a b seen) (L.append pairs rest)
              }
     };
-  groundInstanceVisit :: Graph -> Int -> IntMap IntSet -> IntMap Int -> [] ((,) Int Int) -> Bool;
+  groundInstanceVisit :: Graph -> Int -> IntMap IntSet -> IntMap Int -> [(Int, Int)] -> Bool;
   groundInstanceVisit current source seen images pending =
     case pending of {
       [] -> True;
-      (:) ((,) x y) rest ->
+      (x, y) : rest ->
         let {
           a = G.resolve current x
         } in
@@ -1558,7 +1554,7 @@ module SolverModel where {
   groundInstanceVariable :: Graph ->
                             Int ->
                             IntMap IntSet ->
-                            IntMap Int -> [] ((,) Int Int) -> Int -> Int -> Node -> Kind -> Bool;
+                            IntMap Int -> [(Int, Int)] -> Int -> Int -> Node -> Kind -> Bool;
   groundInstanceVariable current source seen images rest a b node kind =
     if (L.not (G.equalFlag (G.flag node) Flexible) ||
         L.not (G.equalMaybeInt (G.binder node) (Just (G.resolve current source))))
@@ -1574,7 +1570,7 @@ module SolverModel where {
                         (IM.insert a b images)
                         rest;
                     Just previous ->
-                      (equalGround current IM.empty ((:) ((,) previous b) []) &&
+                      (equalGround current IM.empty [(previous, b)] &&
                        groundInstanceVisit current source (insertPair a b seen) images rest)
                   }
          };
@@ -1585,10 +1581,10 @@ module SolverModel where {
       Just node ->
         case G.tag node of {
           GGen root ->
-            case groundNodes current IS.empty ((:) target []) of {
+            case groundNodes current IS.empty [target] of {
               Nothing -> False;
               Just seen ->
-                groundInstanceVisit current source IM.empty IM.empty ((:) ((,) root target) [])
+                groundInstanceVisit current source IM.empty IM.empty [(root, target)]
             };
           _ -> False
         }
@@ -1602,15 +1598,15 @@ module SolverModel where {
         then Right solver
         else instantiateWithFreshBottom source target solver
     };
-  witness :: Int -> Int -> Solver -> Either String ((,) (IntMap Int) Solver);
+  witness :: Int -> Int -> Solver -> Either String (IntMap Int, Solver);
   witness source target solver =
     G.bindE (expanded source target solver)
       (\answer ->
          case answer of {
-           (,,,) root copies frontier next ->
+           (root, copies, frontier, next) ->
              G.bindE (solverUnify frontier next)
                (\frontierSolved ->
-                  G.bindE (solverUnify ((:) ((,) root target) []) frontierSolved)
-                    (\result -> Right ((,) copies result)))
+                  G.bindE (solverUnify [(root, target)] frontierSolved)
+                    (\result -> Right (copies, result)))
          })
 }

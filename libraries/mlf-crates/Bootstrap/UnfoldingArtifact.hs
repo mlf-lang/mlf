@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.UnfoldingArtifact
   ( UnfKind (..),
@@ -805,7 +806,7 @@ decodeDataDeclAt depth raw =
                     ( \item -> do
                         pParts <- unpackFields item
                         case pParts of
-                          [p, kText] -> L.mapEither ((,) p) (decodeKindAt next kText)
+                          [p, kText] -> L.mapEither (p,) (decodeKindAt next kText)
                           _ -> Left "malformed kinded DataDecl parameter in .mlfu"
                     )
                     psRaw

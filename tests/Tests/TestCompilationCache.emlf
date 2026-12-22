@@ -32,7 +32,7 @@ main = H.withScratch (\scratch -> do
  putStrLn "PASS checked test compilation service")
 
 artifact result = case result of
- Left ((,,) code out err) -> H.fail ("unexpected compilation failure " ++ showInt code ++ ": " ++ out ++ err)
+ Left (code, out, err) -> H.fail ("unexpected compilation failure " ++ showInt code ++ ": " ++ out ++ err)
  Right path -> return path
 successful action = ioBind action artifact
 expectHit service path expected = do
@@ -50,7 +50,7 @@ countCalls path = do
  saved <- readFile path
  return (S.length (O.nonempty (O.lines saved)))
 reject result = case result of
- Left ((,,) code _ err) -> H.assert (code /= 0 && stringLength err > 0) "failed compilation lost its status or diagnostic"
+ Left (code, _, err) -> H.assert (code /= 0 && stringLength err > 0) "failed compilation lost its status or diagnostic"
  Right _ -> H.fail "invalid compilation unexpectedly succeeded"
 
 runNative directory name path input expected = do
@@ -137,7 +137,7 @@ emitterControls service directory llvm target = do
  S.mapM_ (\_ -> do
    result <- TC.emittedLLVM service producer2 "--probe-io" [] rejected 60
    case result of
-    Left ((,,) code _ err) -> H.assert (code == 1 && eqString err "probe rejected\n") "emitter rejection changed"
+    Left (code, _, err) -> H.assert (code == 1 && eqString err "probe rejected\n") "emitter rejection changed"
     Right _ -> H.fail "rejected emitter result was accepted") [0, 1]
  after <- builds service
  count <- countCalls calls
@@ -156,7 +156,7 @@ emitterControls service directory llvm target = do
  S.mapM_ (\_ -> do
    result <- TC.emittedLLVM service producer2 "--probe-io" [] warning 60
    case result of
-    Left ((,,) code _ err) -> H.assert (code == 0 && eqString err "probe diagnostic\n") "successful emitter diagnostic was discarded"
+    Left (code, _, err) -> H.assert (code == 0 && eqString err "probe diagnostic\n") "successful emitter diagnostic was discarded"
     Right _ -> H.fail "emitter diagnostic was cached as a clean success") [0, 1]
  count <- countCalls calls
  H.assert (count == 10) "emitter diagnostics were negatively cached"
@@ -189,7 +189,7 @@ emitterControls service directory llvm target = do
  setEnv "MLF_TEST_COMPILATION_PROBE_FAIL" "1"
  failedEnv <- TC.emittedLLVM service producer2 "--probe-gc-env-fail" [] envTarget 60
  case failedEnv of
-   Left ((,,) code _ err) -> H.assert (code == 1 && eqString err "probe rejected\n") "emitter GC env failure status changed"
+   Left (code, _, err) -> H.assert (code == 1 && eqString err "probe rejected\n") "emitter GC env failure status changed"
    Right _ -> H.fail "rejected emitter GC env control unexpectedly succeeded"
  observedFail <- readFile envLog
  parentInitFail <- getEnv "GC_INITIAL_HEAP_SIZE"
@@ -311,9 +311,9 @@ backendControls service root directory compiler flags native target = do
        H.assert (J.equal (J.get "exit_code" status) (J.num 0)) "backend observation has no successful process receipt"
        report <- J.read (matrix ++ "/compilation/build-report.json")
        H.assert (J.getBool "complete" False report) "backend compilation report did not finish"
-       return ((,) emission linked)
- (,) firstEmission firstNative <- runGroup "backend-first" "11\n" "12\n" False
- (,) secondEmission secondNative <- runGroup "backend-second" "21\n" "22\n" True
+       return (emission, linked)
+ (firstEmission, firstNative) <- runGroup "backend-first" "11\n" "12\n" False
+ (secondEmission, secondNative) <- runGroup "backend-second" "21\n" "22\n" True
  H.assert (sameKey firstEmission secondEmission && sameKey firstNative secondNative)
    "backend artifact keys retained their invocation directory"
  -- Observed native test executables must still receive GC_INITIAL_HEAP_SIZE

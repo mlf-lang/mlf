@@ -19,16 +19,16 @@ legacySubstitute :: XName -> IR.CoreExpr -> IR.CoreExpr -> O.Fresh IR.CoreExpr
 legacySubstitute name value expression = case expression of
  IR.CVar actual -> if O.eqName name actual then O.copy M.empty value else O.freshPure expression
  _ -> O.children (legacySubstitute name value) expression
-legacyBindings :: IR.CoreExpr -> [] ((,,) XName IR.RuntimeRep IR.CoreExpr) -> O.Fresh IR.CoreExpr
+legacyBindings :: IR.CoreExpr -> [(XName, IR.RuntimeRep, IR.CoreExpr)] -> O.Fresh IR.CoreExpr
 legacyBindings body bindings = case bindings of
  [] -> O.freshPure body
- (:) ((,,) name _ value) rest -> do { result <- legacySubstitute name value body; legacyBindings result rest }
+ (name, _, value) : rest -> do { result <- legacySubstitute name value body; legacyBindings result rest }
 legacyLet :: XName -> IR.RuntimeRep -> IR.CoreExpr -> IR.CoreExpr -> O.Fresh IR.CoreExpr
 legacyLet name rep value body = case value of
  IR.CLet inner innerRep a b -> O.freshPure (IR.CLet inner innerRep a (IR.CLet name rep b body))
- IR.CLetRec ((:) ((,,) r _ rhs) []) (IR.CVar other) -> if O.eqName r other then do
+ IR.CLetRec [(r, _, rhs)] (IR.CVar other) -> if O.eqName r other then do
   replaced <- O.copy (M.singleton r (IR.CVar name)) rhs
-  O.freshPure (IR.CLetRec ((:) ((,,) name rep replaced) []) body)
+  O.freshPure (IR.CLetRec [(name, rep, replaced)] body)
   else O.freshPure (IR.CLet name rep value body)
  _ -> O.freshPure (IR.CLet name rep value body)
 legacySingleUseBranchPath :: XName -> Bool -> IR.CoreExpr -> Bool
@@ -44,7 +44,7 @@ legacySingleUseBranchPath target selected expression = if O.occurrences 1 target
   Just _ -> False
   Nothing -> O.occurrences 1 target subject == 0 && ((case mb of { Just s -> O.eqName target s; Nothing -> False }) || L.all (\(IR.CoreAlt pat b) -> L.any (O.eqName target) (X.patternNames pat) || legacySingleUseBranchPath target True b) branches)
  IR.CApp _ _ -> case O.applications expression of
-  (,) (IR.CPrim PIfThenElse) ((:) condition ((:) yes ((:) no []))) -> O.occurrences 1 target condition == 0 && legacySingleUseBranchPath target True yes && legacySingleUseBranchPath target True no
+  (IR.CPrim PIfThenElse, [condition, yes, no]) -> O.occurrences 1 target condition == 0 && legacySingleUseBranchPath target True yes && legacySingleUseBranchPath target True no
   _ -> False
  _ -> False
 legacyRewrite :: IR.CoreExpr -> O.Fresh IR.CoreExpr
@@ -59,15 +59,15 @@ legacyRewrite expression = case expression of
    IR.CLam _ _ _ -> if uses == 1 then legacySubstitute name value body else legacyLet name rep value body
    _ -> legacyLet name rep value body
  IR.CLetRec bindings body ->
-  let group = Set.fromList O.compareName (L.map (\((,,) n _ _) -> n) bindings) in
-  let expandable = L.filter (\((,,) _ _ value) -> O.smallValue value && Set.null (Set.intersection O.compareName (O.free value) group)) bindings in
-  let names = Set.fromList O.compareName (L.map (\((,,) n _ _) -> n) expandable) in
-  let keep = L.filter (\((,,) name _ _) -> L.not (Set.member O.compareName name names)) bindings in
+  let group = Set.fromList O.compareName (L.map (\(n, _, _) -> n) bindings) in
+  let expandable = L.filter (\(_, _, value) -> O.smallValue value && Set.null (Set.intersection O.compareName (O.free value) group)) bindings in
+  let names = Set.fromList O.compareName (L.map (\(n, _, _) -> n) expandable) in
+  let keep = L.filter (\(name, _, _) -> L.not (Set.member O.compareName name names)) bindings in
   legacyBindings (if L.null keep then body else IR.CLetRec keep body) expandable
  IR.CCase subject mb _ branches -> case IR.isSeqCore expression of
   Just _ -> O.freshPure expression
   Nothing -> case O.applications subject of
-   (,) (IR.CCon constructor) arguments -> case O.selectConstructorWithMb mb constructor arguments branches of
+   (IR.CCon constructor, arguments) -> case O.selectConstructorWithMb mb constructor arguments branches of
     Just selected -> O.freshPure selected
     Nothing -> O.freshPure expression
    _ -> O.freshPure expression
@@ -92,52 +92,47 @@ legacyWork expression = do
  legacyIterations arities 16 specialized
 legacyOptimize :: IR.CoreExpr -> IR.CoreExpr
 legacyOptimize expression = case O.runFresh (legacyWork expression) (1+O.maxIdentity expression) of
- (,) normalized _ -> L.fst (O.runFresh (O.copy M.empty normalized) 0)
+ (normalized, _) -> L.fst (O.runFresh (O.copy M.empty normalized) 0)
 
 name :: Int -> XName
 name identity = XName identity "scope"
-leaf :: Int -> [] XName -> IR.CoreExpr
-leaf seed names = case names of {(:) first _ -> if seed % 2 == 0 then IR.CVar first else IR.CInt (seed % 11); [] -> IR.CInt (seed % 11)}
-generate :: Int -> Int -> [] XName -> IR.CoreExpr
+leaf :: Int -> [XName] -> IR.CoreExpr
+leaf seed names = case names of {first : _ -> if seed % 2 == 0 then IR.CVar first else IR.CInt (seed % 11); [] -> IR.CInt (seed % 11)}
+generate :: Int -> Int -> [XName] -> IR.CoreExpr
 generate depth seed names = if depth == 0 then leaf seed names else
  let n = name (seed % 17) in let m = name ((seed+1) % 17) in
  let a = generate (depth-1) (seed*7+1) names in
- let b = generate (depth-1) (seed*7+3) ((:) n names) in
+ let b = generate (depth-1) (seed*7+3) (n : names) in
  case seed % 6 of
   0 -> IR.CLet n IR.RepPtr a b
   1 -> IR.CApp (IR.CApp (IR.CPrim PAddInt) a) (generate (depth-1) (seed*7+2) names)
   2 -> IR.CApp (IR.CLam n IR.RepPtr b) a
-  3 -> IR.CCase (IR.CApp (IR.CCon "Box") a) Nothing IR.RepPtr ((:) (IR.CoreAlt (XConstructorPattern "Box" ((:) (Just n) [])) b) ((:) (IR.CoreAlt (XDefaultPattern Nothing) (IR.CInt 0)) []))
-  4 -> IR.CLetRec ((:) ((,,) n IR.RepPtr (IR.CInt seed)) ((:) ((,,) m IR.RepPtr (leaf (seed+1) names)) [])) b
-  _ -> IR.CCase a Nothing IR.RepPtr ((:) (IR.CoreAlt (XDefaultPattern (Just n)) b) [])
-hardCases :: [] IR.CoreExpr
+  3 -> IR.CCase (IR.CApp (IR.CCon "Box") a) Nothing IR.RepPtr (IR.CoreAlt (XConstructorPattern "Box" [Just n]) b : [IR.CoreAlt (XDefaultPattern Nothing) (IR.CInt 0)])
+  4 -> IR.CLetRec [(n, IR.RepPtr, IR.CInt seed), (m, IR.RepPtr, leaf (seed+1) names)] b
+  _ -> IR.CCase a Nothing IR.RepPtr [IR.CoreAlt (XDefaultPattern (Just n)) b]
+hardCases :: [IR.CoreExpr]
 hardCases = let n = name 0 in let m = name 1 in let r = name 2 in
- (:) (IR.CLet n IR.RepPtr (IR.CInt 7) (IR.CLam n IR.RepPtr (IR.CVar n)))
- ((:) (IR.CLet n IR.RepPtr (IR.CInt 9) (IR.CCase (IR.CApp (IR.CCon "Box") (IR.CInt 42)) Nothing IR.RepPtr ((:) (IR.CoreAlt (XConstructorPattern "Box" ((:) (Just n) [])) (IR.CVar n)) [])))
- ((:) (IR.CLet n IR.RepPtr (IR.CLet m IR.RepPtr (IR.CInt 5) (IR.CVar m)) (IR.CApp (IR.CLam r IR.RepPtr (IR.CVar r)) (IR.CVar n)))
- ((:) (IR.CLet n IR.RepPtr (IR.CLetRec ((:) ((,,) r IR.RepPtr (IR.CLam m IR.RepPtr (IR.CApp (IR.CVar r) (IR.CVar m)))) []) (IR.CVar r)) (IR.CVar n))
- ((:) (IR.CLetRec ((:) ((,,) n IR.RepPtr (IR.CInt 4)) ((:) ((,,) r IR.RepPtr (IR.CLam m IR.RepPtr (IR.CApp (IR.CApp (IR.CPrim PAddInt) (IR.CVar n)) (IR.CApp (IR.CVar r) (IR.CVar m))))) [])) (IR.CApp (IR.CVar r) (IR.CInt 42)))
- ((:) (IR.CCase (IR.CApp (IR.CCon "Box") (IR.CInt 42)) Nothing IR.RepPtr ((:) (IR.CoreAlt (XConstructorPattern "Box" ((:) Nothing [])) (IR.CInt 1)) []))
- ((:) (IR.CApp (IR.CLet n IR.RepPtr (IR.CInt 2) (IR.CLam m IR.RepPtr (IR.CVar n))) (IR.CInt 42))
- ((:) (IR.CApp (IR.CLetRec ((:) ((,,) r IR.RepPtr (IR.CLam n IR.RepPtr (IR.CVar n))) []) (IR.CVar r)) (IR.CInt 42)) [])))))))
-cases :: [] IR.CoreExpr
+ IR.CLet n IR.RepPtr (IR.CInt 7) (IR.CLam n IR.RepPtr (IR.CVar n)) : IR.CLet n IR.RepPtr (IR.CInt 9) (IR.CCase (IR.CApp (IR.CCon "Box") (IR.CInt 42)) Nothing IR.RepPtr [IR.CoreAlt (XConstructorPattern "Box" [Just n]) (IR.CVar n)]) : IR.CLet n IR.RepPtr (IR.CLet m IR.RepPtr (IR.CInt 5) (IR.CVar m)) (IR.CApp (IR.CLam r IR.RepPtr (IR.CVar r)) (IR.CVar n)) : IR.CLet n IR.RepPtr (IR.CLetRec [(r, IR.RepPtr, IR.CLam m IR.RepPtr (IR.CApp (IR.CVar r) (IR.CVar m)))] (IR.CVar r)) (IR.CVar n) : IR.CLetRec [(n, IR.RepPtr, IR.CInt 4), (r, IR.RepPtr, IR.CLam m IR.RepPtr (IR.CApp (IR.CApp (IR.CPrim PAddInt) (IR.CVar n)) (IR.CApp (IR.CVar r) (IR.CVar m))))] (IR.CApp (IR.CVar r) (IR.CInt 42)) : IR.CCase (IR.CApp (IR.CCon "Box") (IR.CInt 42)) Nothing IR.RepPtr [IR.CoreAlt (XConstructorPattern "Box" [Nothing]) (IR.CInt 1)] : [ IR.CApp (IR.CLet n IR.RepPtr (IR.CInt 2) (IR.CLam m IR.RepPtr (IR.CVar n))) (IR.CInt 42)
+ , IR.CApp (IR.CLetRec [(r, IR.RepPtr, IR.CLam n IR.RepPtr (IR.CVar n))] (IR.CVar r)) (IR.CInt 42)
+ ]
+cases :: [IR.CoreExpr]
 cases = L.append hardCases (L.map (\seed -> generate 4 seed []) (L.range 1 180))
-children :: O.UseTree -> [] O.UseTree
+children :: O.UseTree -> [O.UseTree]
 children tree = case O.useChildren tree of
  O.UseLeaf -> []
- O.UseAbs _ _ body -> (:) body []
- O.UseApp a b -> (:) a ((:) b [])
- O.UseLet _ _ a b -> (:) a ((:) b [])
- O.UseRec bindings body -> (:) body (L.map (\((,,) _ _ value) -> value) bindings)
- O.UseCase subject _ _ alternatives -> (:) subject (L.map L.snd alternatives)
- O.UseJoin _ _ _ rhs body -> (:) rhs ((:) body [])
- O.UseJoinRec _ defs body -> (:) body (L.map (\((,,) _ _ rhs) -> rhs) defs)
+ O.UseAbs _ _ body -> [body]
+ O.UseApp a b -> [a, b]
+ O.UseLet _ _ a b -> [a, b]
+ O.UseRec bindings body -> body : L.map (\(_, _, value) -> value) bindings
+ O.UseCase subject _ _ alternatives -> subject : L.map L.snd alternatives
+ O.UseJoin _ _ _ rhs body -> [rhs, body]
+ O.UseJoinRec _ defs body -> body : L.map (\(_, _, rhs) -> rhs) defs
  O.UseJump _ args -> args
 validCounts :: O.UseTree -> Bool
 validCounts tree =
  let term = O.useTerm tree in let counts = O.useCounts tree in
  L.eqList O.eqName (M.keys counts) (Set.toList (O.free term)) &&
- L.all (\((,) variable count) -> count > 0 && count <= 2 && count == O.occurrences 2 variable term) (M.toList counts) && L.all validCounts (children tree)
+ L.all (\(variable, count) -> count > 0 && count <= 2 && count == O.occurrences 2 variable term) (M.toList counts) && L.all validCounts (children tree)
 indices :: Assert.Test ()
 indices = L.mapM_ (\expression -> do
  let copied = L.fst (O.runFresh (O.copy M.empty expression) (1+O.maxIdentity expression))
@@ -152,9 +147,10 @@ differential = L.mapM_ (\expression -> do
  Assert.assert (X.equalErased (O.optimize expression) (legacyOptimize expression)) "indexed optimizer differs from the legacy normalized tree or fresh identities"
  let unique = L.fst (O.runFresh (O.copy M.empty expression) (1 + O.maxIdentity expression))
  Assert.assert (A.sameFunctions (M.toList (A.analyze unique)) (M.toList (legacyAnalyze unique))) "cached worker inputs changed captures, demands, bodies, parameters, or identities") cases
-suite :: [] ((,) String (Assert.Test ()))
-suite = (:) ((,) "optimizer free-use indices agree with independent scoped scans" indices)
- ((:) ((,) "indexed optimizer agrees with legacy traversal and fresh identities" differential) [])
+suite :: [(String, Assert.Test ())]
+suite = [ ("optimizer free-use indices agree with independent scoped scans", indices)
+  , ("indexed optimizer agrees with legacy traversal and fresh identities", differential)
+  ]
 
 -- Keep the preceding complete-body fixed point as an independent control for
 -- cached lexical inputs and changed-field convergence. Both analyses must

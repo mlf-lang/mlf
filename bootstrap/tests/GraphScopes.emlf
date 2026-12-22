@@ -8,14 +8,14 @@ import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Graph as G
 import qualified Bootstrap.Graph.Solver as Solver
 
-list2 :: forall a. a -> a -> [] a
-list2 a b = (:) a ((:) b [])
-list3 :: forall a. a -> a -> a -> [] a
-list3 a b c = (:) a ((:) b ((:) c []))
-list4 :: forall a. a -> a -> a -> a -> [] a
-list4 a b c d = (:) a ((:) b ((:) c ((:) d [])))
-list5 :: forall a. a -> a -> a -> a -> a -> [] a
-list5 a b c d e = (:) a ((:) b ((:) c ((:) d ((:) e []))))
+list2 :: forall a. a -> a -> [a]
+list2 a b = [a, b]
+list3 :: forall a. a -> a -> a -> [a]
+list3 a b c = [a, b, c]
+list4 :: forall a. a -> a -> a -> a -> [a]
+list4 a b c d = [a, b, c, d]
+list5 :: forall a. a -> a -> a -> a -> a -> [a]
+list5 a b c d e = [a, b, c, d, e]
 
 showKind :: Kind -> String
 showKind kind = case kind of
@@ -31,24 +31,24 @@ showTag t = case t of
   GSkolem n k -> "s" ++ showInt n ++ showKind k
   GTyApp a b -> "p" ++ showInt a ++ "," ++ showInt b
   GGen n -> "g" ++ showInt n
-showNode :: (,) Int Node -> String
-showNode ((,) n v) = showInt n ++ ":" ++ showTag (G.tag v) ++ ":" ++
+showNode :: (Int, Node) -> String
+showNode (n, v) = showInt n ++ ":" ++ showTag (G.tag v) ++ ":" ++
   (case G.binder v of { Nothing -> "_"; Just b -> showInt b }) ++ ":" ++
   (case G.flag v of { Flexible -> "f"; Rigid -> "r" }) ++ ";"
 showGraph :: Graph -> String
 showGraph graph = L.concatStrings (L.map showNode (IM.toList (G.nodes graph))) ++ "|" ++
-  L.concatStrings (L.map (\entry -> case entry of { (,) n p -> showInt n ++ ":" ++ showInt p ++ ";" }) (IM.toList (G.links graph))) ++ "|" ++ showInt (G.nextId graph)
+  L.concatStrings (L.map (\entry -> case entry of { (n, p) -> showInt n ++ ":" ++ showInt p ++ ";" }) (IM.toList (G.links graph))) ++ "|" ++ showInt (G.nextId graph)
 
 sameGraph :: Graph -> Graph -> Bool
 sameGraph a b = G.nextId a == G.nextId b && IM.eqIntMap G.equalNode (G.nodes a) (G.nodes b) && IM.eqIntMap (\x -> \y -> x == y) (G.links a) (G.links b)
 
-forEachIO :: forall a. (a -> IO ()) -> [] a -> IO ()
+forEachIO :: forall a. (a -> IO ()) -> [a] -> IO ()
 forEachIO action items = case items of
   [] -> ioReturn ()
-  (:) item rest -> ioBind (action item) (\ignored -> forEachIO action rest)
+  item : rest -> ioBind (action item) (\ignored -> forEachIO action rest)
 
-node :: Int -> GTag -> Maybe Int -> Flag -> (,) Int Node
-node n t b f = (,) n (Node t b f)
+node :: Int -> GTag -> Maybe Int -> Flag -> (Int, Node)
+node n t b f = (n, Node t b f)
 
 scoped :: Graph
 scoped = Graph (IM.fromList (L.append
@@ -90,11 +90,11 @@ graftChain parentFlag = Graph
 
 rename :: (Int -> Int) -> Graph -> Graph
 rename f graph = Graph
-  (IM.fromList (L.map (\entry -> case entry of { (,) n v -> node (f n) (G.mapTag f (G.tag v)) (G.mapMaybeInt f (G.binder v)) (G.flag v) }) (IM.toList (G.nodes graph))))
-  (IM.fromList (L.map (\entry -> case entry of { (,) n p -> (,) (f n) (f p) }) (IM.toList (G.links graph)))) (f (G.nextId graph))
+  (IM.fromList (L.map (\entry -> case entry of { (n, v) -> node (f n) (G.mapTag f (G.tag v)) (G.mapMaybeInt f (G.binder v)) (G.flag v) }) (IM.toList (G.nodes graph))))
+  (IM.fromList (L.map (\entry -> case entry of { (n, p) -> (f n, f p) }) (IM.toList (G.links graph)))) (f (G.nextId graph))
 
 showIds :: IntMap Int -> String
-showIds table = L.concatStrings (L.map (\entry -> case entry of { (,) n p -> showInt n ++ ":" ++ showInt p ++ ";" }) (IM.toList table))
+showIds table = L.concatStrings (L.map (\entry -> case entry of { (n, p) -> showInt n ++ ":" ++ showInt p ++ ";" }) (IM.toList table))
 showPermission :: Permission -> String
 showPermission value = case value of
   Green -> "Green"
@@ -109,17 +109,17 @@ complete :: Either String Solver -> Either String Graph
 complete solver = G.bindE solver Solver.finish
 
 solveEquation :: Graph -> Int -> Int -> Either String Graph
-solveEquation graph a b = complete (G.bindE (Solver.prepare graph) (Solver.solverUnify ((:) ((,) a b) [])))
+solveEquation graph a b = complete (G.bindE (Solver.prepare graph) (Solver.solverUnify [(a, b)]))
 
 checkExpansion :: Graph -> IO ()
 checkExpansion graph = case G.expand 2 0 graph of
   Left error -> putStrLn "expand|!"
-  Right ((,) ((,,) root copies edges) next) -> putStrLn ("expand|" ++ showInt root ++ "|" ++ showIds copies ++ "|" ++ showIds (IM.fromList edges) ++ "|" ++ showGraph next)
+  Right ((root, copies, edges), next) -> putStrLn ("expand|" ++ showInt root ++ "|" ++ showIds copies ++ "|" ++ showIds (IM.fromList edges) ++ "|" ++ showGraph next)
 
 checkWitness :: Graph -> Int -> IO ()
 checkWitness graph target = case G.bindE (Solver.prepare graph) (Solver.witness 2 target) of
   Left error -> putStrLn "witness|!"
-  Right ((,) copies solver) -> case Solver.finish solver of
+  Right (copies, solver) -> case Solver.finish solver of
     Left error -> panic error
     Right final -> putStrLn ("witness|" ++ showIds copies ++ "|" ++ showGraph final)
 
@@ -133,7 +133,7 @@ checkSource graph = do
   checkExpansion graph
   forEachIO (checkInstance graph) (list2 3 8)
 
-points :: [] Int
+points :: [Int]
 points = L.append (list5 0 1 4 7 15) (list5 30 31 40 41 50)
 
 assert :: Bool -> String -> IO ()
@@ -144,7 +144,7 @@ checkDemand unit = do
   -- A failed demand raises an error, so these checks catch repeated scans
   -- deterministically without relying on wall-clock limits or a large graph.
   case G.inertVisit closedGraft (panic "bottom forced the binding index") IM.empty 7 of
-    (,) answer cache -> assert (L.not answer && L.eqMaybe (\a b -> if a then b else L.not b) (IM.lookup 7 cache) (Just False)) "bottom inertness or cache changed"
+    (answer, cache) -> assert (L.not answer && L.eqMaybe (\a b -> if a then b else L.not b) (IM.lookup 7 cache) (Just False)) "bottom inertness or cache changed"
   assert (L.not (G.inert (G.setNode 7 (Node (GBotK (KArrow Star Star)) (Just 6) Flexible) closedGraft) 7)) "kinded bottom is inert"
   putStrLn "bottom short-circuit: ok"
   assert (Solver.green closedGraft 7) "direct flexible bottom was not green"
@@ -168,7 +168,7 @@ checkDemand unit = do
         (IntMapBin 2 10 (IntMapTip 8 a) (IntMapTip 10 b)))
   assert (IM.valid table) "fresh interval fixture must satisfy Patricia invariants"
   let entries = Solver.allocatedNodes 8 12 table
-  assert (L.eqList (L.eqPair (\x y -> x == y) G.equalNode) entries (list2 ((,) 8 a) ((,) 10 b))) "fresh interval changed identities, order or node values"
+  assert (L.eqList (L.eqPair (\x y -> x == y) G.equalNode) entries (list2 (8, a) (10, b))) "fresh interval changed identities, order or node values"
   assert (L.null (Solver.allocatedNodes 12 12 (panic "empty allocation read the graph"))) "empty allocation was not empty"
   putStrLn "fresh interval demand: ok"
 
@@ -176,16 +176,16 @@ checkAscendingNodes :: IO ()
 checkAscendingNodes = do
   let huge = 4611686018427392000
   let keys = list5 (0 - huge) (0 - 7) 0 1 huge
-  let values = L.map (\key -> (,) key (Node (GArr key key) (Just key) Flexible)) keys
+  let values = L.map (\key -> (key, Node (GArr key key) (Just key) Flexible)) keys
   assert (IM.eqIntMap G.equalNode (G.nodesFromDistinctAscList values) (G.nodesFromList values)) "ascending graph node builder changed entries"
   assert (IM.valid (G.nodesFromDistinctAscList values)) "ascending graph node builder is unbalanced"
   forEachIO (\count ->
-    let entries = L.map (\n -> (,) (3 * n - 70) (Node (GGen n) Nothing Flexible)) (L.range 0 (count - 1)) in
+    let entries = L.map (\n -> (3 * n - 70, Node (GGen n) Nothing Flexible)) (L.range 0 (count - 1)) in
     assert (IM.valid (G.nodesFromDistinctAscList entries) && IM.eqIntMap G.equalNode (G.nodesFromDistinctAscList entries) (G.nodesFromList entries)) "ascending graph node size changed") (L.range 0 100)
   -- strictNode forces the tag, binder constructor, and flag, but not these
   -- unused fields. The optimized builder must preserve that boundary.
   let deferred = Node (GCon "Unused" (panic "node builder forced constructor arguments")) (Just (panic "node builder forced binder identity")) Rigid
-  assert (IM.size (G.nodesFromDistinctAscList ((:) ((,) 0 deferred) [])) == 1) "ascending graph node demand changed"
+  assert (IM.size (G.nodesFromDistinctAscList [(0, deferred)]) == 1) "ascending graph node demand changed"
   putStrLn "ascending graph nodes: ok"
 
 checkLargeIdentities :: Int -> IO ()
@@ -200,14 +200,14 @@ checkLargeIdentities shift = do
 containmentGraph :: Int -> Graph
 containmentGraph seed =
   let keys = L.map (\n -> n * 7 + 3) (L.range 0 6) in
-  let entries = L.map (\n -> (,) n (G.mkNode (GCon "T" (L.filter (\m -> remInt (n * 13 + m * 17 + seed * (n + 1)) 97 < 24) keys)) Nothing Flexible)) keys in
-  let aliases = L.concatMap (\n -> (:) ((,) (n + 100) n) ((:) ((,) (n + 200) (n + 100)) [])) keys in
+  let entries = L.map (\n -> (n, G.mkNode (GCon "T" (L.filter (\m -> remInt (n * 13 + m * 17 + seed * (n + 1)) 97 < 24) keys)) Nothing Flexible)) keys in
+  let aliases = L.concatMap (\n -> [(n + 100, n), (n + 200, n + 100)]) keys in
   G.mkGraph (G.nodesFromList entries) (IM.fromList aliases) 300
 
 containmentAgrees :: Graph -> Bool
 containmentAgrees graph =
   let sources = L.append (IM.keys (G.nodes graph)) (IM.keys (G.links graph)) in
-  let targets = L.append sources ((:) 999 []) in
+  let targets = L.append sources [999] in
   L.all (\source ->
     let complete = G.reachable graph source in
     L.all (\target ->
@@ -223,7 +223,7 @@ checkContainment = do
   assert (containmentAgrees (rename (\n -> n - shift) (containmentGraph 19))) "structural containment changed negative identities"
   putStrLn "structural containment oracle: 15708 comparisons passed"
   let graph = G.mkGraph (G.nodesFromList (list2
-        (node 0 (GCon "T" ((:) 1 (panic "containment forced an unvisited branch"))) Nothing Flexible)
+        (node 0 (GCon "T" (1 : panic "containment forced an unvisited branch")) Nothing Flexible)
         (node 1 GBot Nothing Flexible))) IM.empty 2
   assert (G.structurallyContains graph 0 1) "structural containment missed an immediate target"
   putStrLn "structural containment demand: ok"
@@ -231,10 +231,10 @@ checkContainment = do
 main = do
   putStrLn (L.concatStrings (L.map (\n -> showPermission (G.permission scoped n)) (L.range 0 9)))
   result "normalize" (Right (G.normalize scoped))
-  let first = G.bindE (Solver.prepare scoped) (Solver.solverUnify ((:) ((,) 4 8) []))
+  let first = G.bindE (Solver.prepare scoped) (Solver.solverUnify [(4, 8)])
   result "merge" (complete first)
-  result "rigid" (complete (G.bindE first (Solver.solverUnify ((:) ((,) 8 9) []))))
-  result "protected" (complete (G.bindE first (Solver.solverUnify ((:) ((,) 5 9) []))))
+  result "rigid" (complete (G.bindE first (Solver.solverUnify [(8, 9)])))
+  result "protected" (complete (G.bindE first (Solver.solverUnify [(5, 9)])))
   forEachIO (\scale -> forEachIO (\shift ->
     let f = \n -> scale * n + shift in
     result "renamed" (solveEquation (rename f scoped) (f 4) (f 8))) (list2 0 (0 - 30))) (list2 1 100000)

@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.InferenceUnit where
 
@@ -157,7 +158,7 @@ lowerDeclarationsWithImports externals datatypes classes instances valueScopes i
   do
     closedInstances <-
       traverseEither
-        (\(n, inst) -> mapEither ((,) n) (Separate.closeInstance members inst))
+        (\(n, inst) -> mapEither (n,) (Separate.closeInstance members inst))
         instances
     body <- Surface.bindValues members (SConstructor "()")
     lowerBoundDeclarations externals datatypes classes closedInstances valueScopes instanceScopes body
@@ -1629,7 +1630,7 @@ groundCandidateWith local imported binding = case binding of
 
 groundCandidateType state =
   groundCandidateWith
-    (\name ty -> mapEither ((,) name) (groundClosed state ty))
+    (\name ty -> mapEither (name,) (groundClosed state ty))
     (\name scheme -> Right (name, scheme))
 
 -- Declaration slots in the initial environment cannot be rebound by
@@ -2925,7 +2926,7 @@ unsignedGroundIndexedIn known parameters members lowered = case (members, lowere
               (GroundState 0 IM.empty IM.empty (count + 1))
               rhs
           case groundClosed solved ty of
-            Right closed -> mapEither ((,) closed) (groundSeal solved template)
+            Right closed -> mapEither (closed,) (groundSeal solved template)
             Left _ ->
               let parameterized = groundParameterSpine solved rhs ty template
                in if null parameters
@@ -3370,7 +3371,7 @@ monoSynthesizeReading locals globals names state expression = case expression of
   SApp function argument -> do
     (functionType, next) <- monoSynthesizeReading locals globals names state function
     case functionType of
-      XArrow domain result -> mapEither ((,) result) (monoCheckReading locals globals names next domain argument)
+      XArrow domain result -> mapEither (result,) (monoCheckReading locals globals names next domain argument)
       _ -> Left "monomorphic application requires known arrow"
   SSignature body annotation -> monoAnnotatedReading locals globals names state body annotation
   SAnn body annotation -> monoAnnotatedReading locals globals names state body annotation

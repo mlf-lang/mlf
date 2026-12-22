@@ -21,7 +21,7 @@ advance :: Int -> B.Output -> B.Output
 advance count state = if count <= 0 then state else
   case B.runBuild (B.fresh (panic "fresh forced a discarded prefix")) state of
     Left message -> panic message
-    Right ((,) ignored after) -> advance (count - 1) after
+    Right (ignored, after) -> advance (count - 1) after
 
 main = do
   let lazyFields = B.withInstructions (panic "fresh forced instructions") (B.withDefinitions (panic "fresh forced definitions") initial)
@@ -29,11 +29,11 @@ main = do
   printInt (B.serial final)
   case B.runBuild (B.fresh "%v") final of
     Left message -> panic message
-    Right ((,) first after) -> do
+    Right (first, after) -> do
       putStrLn first
       case B.runBuild (B.fresh "block.") after of
         Left message -> panic message
-        Right ((,) second finished) -> do
+        Right (second, finished) -> do
           putStrLn second
           printInt (B.serial finished)
   putStrLn "LLVM build: ok"

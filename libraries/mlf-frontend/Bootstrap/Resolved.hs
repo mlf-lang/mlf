@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Resolved
   ( Expr
@@ -247,9 +248,9 @@ relocateExpr base term =
   let visit = relocateExpr base
       bind = relocateBinder base
       pattern = relocatePattern base
-      arm (p, body) = do q <- pattern p; fmap ((,) q) (visit body)
-      equation (patterns, body) = do ps <- mapM pattern patterns; fmap ((,) ps) (visit body)
-      definition (n, mode, rhs) = do binder <- bind n; fmap ((,,) binder mode) (visit rhs)
+      arm (p, body) = do q <- pattern p; fmap (q,) (visit body)
+      equation (patterns, body) = do ps <- mapM pattern patterns; fmap (ps,) (visit body)
+      definition (n, mode, rhs) = do binder <- bind n; fmap (binder, mode,) (visit rhs)
    in case term of
         Local n -> fmap Local (bind n)
         Lam n ty body -> do binder <- bind n; fmap (Lam binder ty) (visit body)
@@ -469,7 +470,7 @@ assignPrimitiveBinders used start primitives index = case primitives of
             _ ->
               if slot == 9223372036854775807
                 then Nothing
-                else fmap ((:) entry) (assignPrimitiveBinders used (slot + 1) more (index + 1))
+                else fmap (entry :) (assignPrimitiveBinders used (slot + 1) more (index + 1))
 
 namedExpr :: forall d. (V.Index d -> String) -> Expr d -> SExpr
 namedExpr name term = case term of
@@ -670,7 +671,7 @@ indexedLocalWith refFor name types term =
       -- installed, including for malformed occurrences in otherwise indexed syntax.
       equation (ps, body) = do
         patterns <- mapM matrixPattern ps
-        fmap ((,) patterns) (local body)
+        fmap (patterns,) (local body)
       branch (p, body) = do
         pattern <- matrixPattern p
         fmap (SAlternative pattern) (local body)

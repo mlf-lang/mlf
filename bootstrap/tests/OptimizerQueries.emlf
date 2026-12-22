@@ -23,7 +23,7 @@ lets expression = case expression of
   CLam _ _ b -> lets b
   CApp f a -> lets f + lets a
   CLet _ _ a b -> 1 + lets a + lets b
-  CLetRec ds b -> L.length ds + L.sum (L.map (\entry -> case entry of (,,) _ _ a -> lets a) ds) + lets b
+  CLetRec ds b -> L.length ds + L.sum (L.map (\entry -> case entry of (_, _, a) -> lets a) ds) + lets b
   CCase a _ _ branches -> lets a + L.sum (L.map (\branch -> case branch of CoreAlt p b -> lets b) branches)
   _ -> 0
 
@@ -47,15 +47,15 @@ main = do
   let loop = name 101
   let argument = name 102
   let rhs = CLam argument RepPtr (pair (CVar f) (CApp (CVar loop) (CVar argument)))
-  let captured = CLet f RepPtr (function 25) (CLetRec ((:) ((,,) loop RepPtr rhs) []) (pair (CVar f) (CVar loop)))
+  let captured = CLet f RepPtr (function 25) (CLetRec [(loop, RepPtr, rhs)] (pair (CVar f) (CVar loop)))
   assert (lets (O.optimize captured) == 2) "captured recursive uses remain shared"
   let patterned = CLet n RepPtr (function 25) (CCase (CVar (name 1)) Nothing RepPtr
-        ((:) (CoreAlt (XConstructorPattern "Keep" ((:) (Just n) [])) (CVar n)) []))
+        [CoreAlt (XConstructorPattern "Keep" [Just n]) (CVar n)])
   assert (lets (O.optimize patterned) == 0) "pattern binders keep their own identity"
   let tooLarge = L.foldr (\i b -> CLam (name i) RepPtr b) (panic "size query traversed past its budget") (L.range 1 25)
   assert (O.remainingSize 24 tooLarge < 0) "size query stops at its bound"
   let twice = CApp (CApp (CVar n) (CVar n)) (panic "occurrence query traversed past its limit")
   assert (O.occurrences 2 n twice == 2) "occurrence query stops at its limit"
   assert (O.occurrences 2 n (CLam n RepPtr (panic "occurrence query entered a shadowed lambda")) == 0) "shadowed lambda skips its body"
-  assert (O.occurrences 2 n (CLetRec ((:) ((,,) n RepPtr (panic "occurrence query entered a shadowed recursive RHS")) []) (panic "occurrence query entered a shadowed recursive body")) == 0) "shadowed recursion skips its group"
+  assert (O.occurrences 2 n (CLetRec [(n, RepPtr, panic "occurrence query entered a shadowed recursive RHS")] (panic "occurrence query entered a shadowed recursive body")) == 0) "shadowed recursion skips its group"
   putStrLn "optimizer queries: 22 checks passed"

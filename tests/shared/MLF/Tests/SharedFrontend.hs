@@ -67,31 +67,28 @@ module MLF.Tests.SharedFrontend where {
   linked text =
     case parse text of {
       Left _ -> False;
-      Right m -> isRight (Modules.linkModules ImplicitPrelude ((:) m []))
+      Right m -> isRight (Modules.linkModules ImplicitPrelude [m])
     };
-  atomNameCase = case (,) (parse "main = true") (parse "main = True") of {
-    (,) (Right (SourceModule _ _ _ _ _ _ _ [((,,) _ _
-          (SCallSite label (SourceSpan _ _ _ 5 8 5 12) (SVar variable)))] _ _ _))
-        (Right (SourceModule _ _ _ _ _ _ _ [((,,) _ _ (SConstructor constructor))] _ _ _)) ->
+  atomNameCase = case (parse "main = true", parse "main = True") of {
+    (Right (SourceModule _ _ _ _ _ _ _ [(_, _, SCallSite label (SourceSpan _ _ _ 5 8 5 12) (SVar variable))] _ _ _), Right (SourceModule _ _ _ _ _ _ _ [(_, _, SConstructor constructor)] _ _ _)) ->
       eqString variable "true" && eqString label variable && eqString constructor "$MLF.Source.True";
     _ -> False
   };
   openSymbolOrder = let {
     iface names = Artifact.CrateInterface "crate" [] [] [] [] [] [] [] []
-      (map (\n -> (,) n (XCon "Int" [])) names) "" "" [] Modules.emptyFrontendMetadata
-  } in case (,) (Artifact.openIndex [iface ["z","a"]] [])
-                (Artifact.openIndex [iface ["x"],iface ["x"]] []) of {
-    (,) (Right (Artifact.OpenIndex ids _ _ _)) (Left message) ->
+      (map (\n -> (n, XCon "Int" [])) names) "" "" [] Modules.emptyFrontendMetadata
+  } in case (Artifact.openIndex [iface ["z","a"]] [], Artifact.openIndex [iface ["x"],iface ["x"]] []) of {
+    (Right (Artifact.OpenIndex ids _ _ _), Left message) ->
       eqString message "duplicate crate crate symbol" &&
-      case (,) (M.lookup compareString "z" ids) (M.lookup compareString "a" ids) of {
-        (,) (Just first) (Just second) -> Index.toInt first == 0 && Index.toInt second == 1;
+      case (M.lookup compareString "z" ids, M.lookup compareString "a" ids) of {
+        (Just first, Just second) -> Index.toInt first == 0 && Index.toInt second == 1;
         _ -> False
       };
     _ -> False
   };
   boundedDeclarationReads = let {
     readId i = XVarTerm (XName i "same hint");
-    source = XLetRec [((,,) (XName 1 "binder") (XCon "Int" []) (readId (0 - 3)))]
+    source = XLetRec [(XName 1 "binder", XCon "Int" [], readId (0 - 3))]
       (XApp (readId 5) (XApp (readId 4) (readId 90)));
     before name = if X.nameId name < 5 then Set.singleton name else Set.empty;
     ids names = map X.nameId (Set.toList names)
@@ -99,9 +96,9 @@ module MLF.Tests.SharedFrontend where {
     eqList eqInt (ids (Artifact.declarationVariableReads source)) [0 - 3,4,5,90];
   forwardScope =
     case parse "main = let { x = y; y = 3 } in x" of {
-      Right (SourceModule _ _ _ _ _ _ _ ((:) ((,,) _ _ (SLet y (SIntLit 3)
+      Right (SourceModule _ _ _ _ _ _ _ [(_, _, SLet y (SIntLit 3)
         (SLet x (SCallSite yLabel (SourceSpan yPackage yModule yFile 5 18 5 19) (SVar reference))
-          (SCallSite xLabel (SourceSpan xPackage xModule xFile 5 32 5 33) (SVar result))))) []) _ SharedHaskellV1 _) ->
+          (SCallSite xLabel (SourceSpan xPackage xModule xFile 5 32 5 33) (SVar result))))] _ SharedHaskellV1 _) ->
         eqString y "y" && eqString x "x" && eqString reference "y" && eqString result "x" &&
         eqString yLabel "y" && eqString xLabel "x" &&
         eqString yPackage "main" && eqString xPackage "main" &&
@@ -111,13 +108,12 @@ module MLF.Tests.SharedFrontend where {
     };
   refutableDo =
     case parse "data Maybe a = Nothing | Just a\nmain = do { Just x <- ioReturn (Just 3); ioReturn x }" of {
-      Right (SourceModule _ _ _ _ _ _ _ ((:) ((,,) _ _
-        (SSharedBind (SConstructorPattern constructor ((:) (Just binder) []))
+      Right (SourceModule _ _ _ _ _ _ _ [(_, _, SSharedBind (SConstructorPattern constructor [Just binder])
           (SApp (SCallSite actionLabel _ (SVar action)) (SApp (SConstructor valueConstructor) (SIntLit 3)))
           (SApp (SCallSite continuationLabel _ (SVar continuation)) (SCallSite resultLabel _ (SVar result)))
           (SVar bindMethod)
           (SApp (SCallSite failureLabel _ (SVar failureMethod))
-            (SApp (SPrimitive PTextToChars) (SStringLit message))))) []) _ SharedHaskellV1 _) ->
+            (SApp (SPrimitive PTextToChars) (SStringLit message))))] _ SharedHaskellV1 _) ->
         eqString constructor "Just" && eqString valueConstructor "Just" &&
         eqString binder "x" && eqString result "x" && eqString resultLabel "x" &&
         eqString action "ioReturn" && eqString actionLabel "ioReturn" &&
@@ -129,7 +125,7 @@ module MLF.Tests.SharedFrontend where {
     };
   fixedDo =
     case parse "main = let { bind = 7 } in do { value <- ioReturn 3; ioReturn value }" of {
-      Right (SourceModule _ _ _ _ _ _ _ ((:) ((,,) _ _ expression) []) _ _ _) ->
+      Right (SourceModule _ _ _ _ _ _ _ [(_, _, expression)] _ _ _) ->
         elem eqString "$MLF.Primitive.>>=" (Surface.freeNames expression);
       _ -> False
     };
@@ -145,8 +141,9 @@ module MLF.Tests.SharedFrontend where {
         let {
           root =
             SourceModule path name exports
-              ((:) (Import "MLF.Primitive" False Nothing Everything)
-                 ((:) (Import "Support" False Nothing Everything) []))
+              [ Import "MLF.Primitive" False Nothing Everything
+              , Import "Support" False Nothing Everything
+              ]
               ds
               cs
               instances
@@ -157,8 +154,7 @@ module MLF.Tests.SharedFrontend where {
         } in
         case Modules.loadModuleMap
                (M.singleton "Support"
-                  ((,) "Support.emlf"
-                     "module Support where\nanswer = let x = 1 in let x = x + 1 in x\n"))
+                  ("Support.emlf", "module Support where\nanswer = let x = 1 in let x = x + 1 in x\n"))
                root of {
           Left _ -> False;
           Right graph ->
@@ -172,8 +168,9 @@ module MLF.Tests.SharedFrontend where {
         let {
           root =
             SourceModule path name exports
-              ((:) (Import "MLF.Primitive" False Nothing Everything)
-                 ((:) (Import "Bad" False Nothing Everything) []))
+              [ Import "MLF.Primitive" False Nothing Everything
+              , Import "Bad" False Nothing Everything
+              ]
               ds
               cs
               instances
@@ -184,10 +181,10 @@ module MLF.Tests.SharedFrontend where {
         } in
         case P.parseModule "Bad.emlf" "module Bad where\nfromInteger x = x\n" of {
           Left _ -> False;
-          Right bad -> isRight (Modules.linkModules ImplicitPrelude ((:) bad ((:) root [])))
+          Right bad -> isRight (Modules.linkModules ImplicitPrelude [bad, root])
         }
     };
-  linkRaw text = case P.parseModule "Example.hs" (prologue ++ text) of { Left _ -> False; Right m -> isRight (Modules.linkModules ImplicitPrelude ((:) m [])) };
+  linkRaw text = case P.parseModule "Example.hs" (prologue ++ text) of { Left _ -> False; Right m -> isRight (Modules.linkModules ImplicitPrelude [m]) };
 
   evaluated :: String -> IO (Either String Runtime.RValue);
   evaluated body = do {
@@ -213,9 +210,9 @@ module MLF.Tests.SharedFrontend where {
     predicate = SApp (SApp (SPrimitive PEqInt) (SIntLit 1)) (SIntLit 1);
     program = SProgram [] (SApp (SApp (SApp (SPrimitive PIfThenElse) predicate) (SIntLit 7)) (SIntLit 9));
     form = mapEither (compose Constraint.form Constraint.skeleton)
-  } in case (,) (form (Constraint.generateFileProgram program)) (form (Constraint.generateProgram program)) of {
-    (,) (Right (FApplyPrimitive PIfThenElse [_]
-      [PrimitiveUse (Typed _ (FApplyPrimitive PEqInt [] [_,_])) _,_,_])) (Right (FApply _ _ _ _)) -> True;
+  } in case (form (Constraint.generateFileProgram program), form (Constraint.generateProgram program)) of {
+    (Right (FApplyPrimitive PIfThenElse [_]
+      [PrimitiveUse (Typed _ (FApplyPrimitive PEqInt [] [_,_])) _,_,_]), Right (FApply _ _ _ _)) -> True;
     _ -> False
   };
   boxFunctor :: String;
@@ -330,7 +327,7 @@ module MLF.Tests.SharedFrontend where {
     -- C.compile also checks source-skeleton erasure against this same target.
     ioReturn term
   };
-  recursiveModulesAccepted :: String -> Map String ((,) String String) -> String -> XType -> IO XTerm;
+  recursiveModulesAccepted :: String -> Map String (String, String) -> String -> XType -> IO XTerm;
   recursiveModulesAccepted label modules program expected = do {
     compilation <- C.compileModules modules "Main.emlf" program;
     result <- recursiveRight (label ++ " module compilation")
@@ -370,29 +367,28 @@ module MLF.Tests.SharedFrontend where {
       Right _ -> check (label ++ " unexpectedly accepted") False
     }
   };
-  recursiveGroups :: IR.CoreExpr -> [] ([] String);
+  recursiveGroups :: IR.CoreExpr -> [[String]];
   recursiveGroups term =
     case term of {
       IR.CLam _ _ body -> recursiveGroups body;
       IR.CApp function argument -> append (recursiveGroups function) (recursiveGroups argument);
       IR.CLet _ _ value body -> append (recursiveGroups value) (recursiveGroups body);
       IR.CLetRec definitions body ->
-        (:) (map (\((,,) name _ _) -> X.nameHint name) definitions)
-          (append (concatMap (\((,,) _ _ rhs) -> recursiveGroups rhs) definitions) (recursiveGroups body));
+        map (\(name, _, _) -> X.nameHint name) definitions : append (concatMap (\(_, _, rhs) -> recursiveGroups rhs) definitions) (recursiveGroups body);
       IR.CJoin _ _ _ rhs body -> append (recursiveGroups rhs) (recursiveGroups body);
       IR.CJoinRec _ definitions body ->
-        append (concatMap (\((,,) _ _ rhs) -> recursiveGroups rhs) definitions) (recursiveGroups body);
+        append (concatMap (\(_, _, rhs) -> recursiveGroups rhs) definitions) (recursiveGroups body);
       IR.CJump _ args -> concatMap recursiveGroups args;
       IR.CCase scrutinee _ _ alternatives -> append (recursiveGroups scrutinee)
         (concatMap (\(IR.CoreAlt _ body) -> recursiveGroups body) alternatives);
       _ -> []
     };
-  recursiveOrder :: String -> [] String -> XTerm -> IO ();
+  recursiveOrder :: String -> [String] -> XTerm -> IO ();
   recursiveOrder label names term =
     check label
       (length (filter (X.equalList eqString names) (recursiveGroups (X.erase term))) == 1);
   recursiveProjection :: String -> Elaborate.TypeContext -> IntMap Int ->
-                         [] ((,) XTyVar XType) -> XType -> XType -> IO ();
+                         [(XTyVar, XType)] -> XType -> XType -> IO ();
   recursiveProjection label context copies bounds source expected = do {
     proof <- recursiveRight (label ++ " evidence")
       (Elaborate.proveInstanceUsing Data.emptyDataEnv
@@ -409,7 +405,7 @@ module MLF.Tests.SharedFrontend where {
       b = XTyVar 2;
       c = XTyVar 3;
       dependent = XForall c XBot (XArrow (XVar c) (XVar a));
-      bounds = (:) ((,) a XBot) ((:) ((,) b dependent) []);
+      bounds = [(a, XBot), (b, dependent)];
       source = XForall a XBot (XForall b dependent recursiveInt);
       empty = Elaborate.prepareTypes Graph.emptyGraph;
       copied = Elaborate.prepareTypes
@@ -421,7 +417,7 @@ module MLF.Tests.SharedFrontend where {
       copied (IM.singleton 1 100) bounds source
       (XForall (XTyVar 100) XBot recursiveInt);
     recursiveProjection "recursive projection drops higher kind bottom"
-      empty IM.empty ((:) ((,) a (XBotKind (KArrow Star Star))) [])
+      empty IM.empty [(a, XBotKind (KArrow Star Star))]
       (XForall a (XBotKind (KArrow Star Star)) recursiveInt) recursiveInt
   };
   -- Remove only a generated Inspect dictionary abstraction; its uses and the
@@ -432,13 +428,13 @@ module MLF.Tests.SharedFrontend where {
     XApply function _ -> generatedInspectDictionary function;
     _ -> False
   };
-  generatedDictionaryParameters :: XTerm -> [] XName;
+  generatedDictionaryParameters :: XTerm -> [XName];
   generatedDictionaryParameters term = case term of {
     XAbs name ty body ->
       let { nested = generatedDictionaryParameters body } in
       if recursiveStartsWith "wantedDictionary" (X.nameHint name) &&
          generatedInspectDictionary ty
-      then (:) name nested else nested;
+      then name : nested else nested;
     XApp function argument -> append (generatedDictionaryParameters function)
       (generatedDictionaryParameters argument);
     XTypeAbs _ _ body -> generatedDictionaryParameters body;
@@ -446,14 +442,14 @@ module MLF.Tests.SharedFrontend where {
     XLet _ rhs body -> append (generatedDictionaryParameters rhs)
       (generatedDictionaryParameters body);
     XLetRec definitions body -> append
-      (concatMap (\((,,) _ _ rhs) -> generatedDictionaryParameters rhs) definitions)
+      (concatMap (\(_, _, rhs) -> generatedDictionaryParameters rhs) definitions)
       (generatedDictionaryParameters body);
     XCase scrutinee _ alternatives -> append (generatedDictionaryParameters scrutinee)
       (concatMap (\(XAlternative _ body) -> generatedDictionaryParameters body) alternatives);
     XWithData _ body -> generatedDictionaryParameters body;
     _ -> []
   };
-  removeDictionaryAbstractions :: [] XName -> XTerm -> XTerm;
+  removeDictionaryAbstractions :: [XName] -> XTerm -> XTerm;
   removeDictionaryAbstractions names term = case term of {
     XAbs name ty body ->
       if elem X.equalName name names
@@ -467,7 +463,7 @@ module MLF.Tests.SharedFrontend where {
     XLet name rhs body -> XLet name (removeDictionaryAbstractions names rhs)
       (removeDictionaryAbstractions names body);
     XLetRec definitions body -> XLetRec
-      (map (\((,,) name ty rhs) -> (,,) name ty (removeDictionaryAbstractions names rhs)) definitions)
+      (map (\(name, ty, rhs) -> (name, ty, removeDictionaryAbstractions names rhs)) definitions)
       (removeDictionaryAbstractions names body);
     XCase scrutinee ty alternatives -> XCase (removeDictionaryAbstractions names scrutinee) ty
       (map (\(XAlternative pattern body) -> XAlternative pattern (removeDictionaryAbstractions names body)) alternatives);
@@ -573,7 +569,7 @@ module MLF.Tests.SharedFrontend where {
     recursiveAccepted "recursive generic instance retains polymorphic Box export"
       (genericBox ++ boxRecursion ++ "f")
       (XForall (XTyVar 0) XBot
-        (XArrow (XCon "Box" ((:) (XVar (XTyVar 0)) [])) recursiveBool));
+        (XArrow (XCon "Box" [XVar (XTyVar 0)]) recursiveBool));
     recursiveAccepted "recursive generic instance accepts Box Int and Box Bool"
       (genericBox ++ boxRecursion ++ "let b = f (Box 0) in f (Box True)")
       recursiveBool;
@@ -642,10 +638,8 @@ module MLF.Tests.SharedFrontend where {
       signature = SAnnotation [] (SArrow identityType (SCon "Bool" []));
       expected = XArrow recursiveIdentity recursiveBool;
       unit = XCon "()" [];
-      scopedMember = \variable -> (,,) "id"
-        (Just (SAnnotation [] (SForall Flexible variable SBottom
-          (SArrow (STVar variable) (STVar variable)))))
-        (SLam "x" (Just (SAnnotation [] (STVar variable)))
+      scopedMember = \variable -> ("id", Just (SAnnotation [] (SForall Flexible variable SBottom
+          (SArrow (STVar variable) (STVar variable)))), SLam "x" (Just (SAnnotation [] (STVar variable)))
           (SAnn (SVar "x") (SAnnotation [] (STVar variable))))
     };
     let {
@@ -662,17 +656,17 @@ module MLF.Tests.SharedFrontend where {
         (SLet "use" (SChecked (SArrow identityType (SCon "Bool" [])) rhs)
           (SConstructor "()")));
     check "separate extraction recognizes declaration signatures only"
-      (case declared of { (:) ((,,) _ (Just _) _) [] -> True; _ -> False });
+      (case declared of { [(_, Just _, _)] -> True; _ -> False });
     check "separate extraction does not promote SAnn"
-      (case annotated of { (:) ((,,) _ Nothing (SAnn _ _)) [] -> True; _ -> False });
+      (case annotated of { [(_, Nothing, SAnn _ _)] -> True; _ -> False });
     check "separate extraction does not promote SChecked"
-      (case checked of { (:) ((,,) _ Nothing (SChecked _ _)) [] -> True; _ -> False });
+      (case checked of { [(_, Nothing, SChecked _ _)] -> True; _ -> False });
     check "query keys distinguish declaration and expression provenance"
       (not (eqString
         (Query.encodeMember (Query.canonicalMember
-          ((,,) "use" Nothing (SSignature rhs signature))))
+          ("use", Nothing, SSignature rhs signature)))
         (Query.encodeMember (Query.canonicalMember
-          ((,,) "use" Nothing (SAnn rhs signature))))));
+          ("use", Nothing, SAnn rhs signature)))));
     check "query keys alpha rename declaration scoped type variables"
       (eqString (Query.encodeMember (Query.canonicalMember (scopedMember "a")))
         (Query.encodeMember (Query.canonicalMember (scopedMember "b"))));
@@ -691,9 +685,8 @@ module MLF.Tests.SharedFrontend where {
       });
     consumer <- recursiveRight "separate rank two imported use"
       (Inference.compileLoweredGroup "FrontendRepairConsumer"
-        ((:) (Separate.objectInterface object) []) []
-        ((:) ((,,) "answer" Nothing
-          (SApp (SVar "use") (SLam "x" Nothing (SVar "x")))) []));
+        [Separate.objectInterface object] []
+        [("answer", Nothing, SApp (SVar "use") (SLam "x" Nothing (SVar "x")))]);
     check "separate imported rank two use preserves prescribed Bool interface"
       (case lookup eqString "answer" (Separate.unitBindings (Separate.objectInterface consumer)) of {
         Just actual -> IndependentType.alphaEq actual recursiveBool;
@@ -769,12 +762,11 @@ module MLF.Tests.SharedFrontend where {
     recursiveRejected "shared expression annotation preserves inference"
       (source sharedAnnotation) "type constructor mismatch";
     recursiveModulesAccepted "cross module declaration preserves rank two checking"
-      (M.singleton "Use" ((,) "Use.emlf"
-        "module Use where\nuse :: (forall a. a -> a) -> Bool\nuse g = let n = g 1 in g True\n"))
+      (M.singleton "Use" ("Use.emlf", "module Use where\nuse :: (forall a. a -> a) -> Bool\nuse g = let n = g 1 in g True\n"))
       "module Main where\nimport Use\nmain = use (\\x -> x)\n" recursiveBool;
     recursiveModulesAccepted "shared cross module declaration preserves rank two checking"
-      (M.singleton "Use" ((,) "Use.hs" (prologue ++
-        "module Use where\nimport MLF.Primitive\nuse :: (forall a. a -> a) -> Bool\nuse g = let { n = g 1 } in g True\n")))
+      (M.singleton "Use" ("Use.hs", prologue ++
+        "module Use where\nimport MLF.Primitive\nuse :: (forall a. a -> a) -> Bool\nuse g = let { n = g 1 } in g True\n"))
       (prologue ++ "module Main where\nimport MLF.Primitive\nimport Use\nmain = use (\\x -> x)\n")
       recursiveBool;
     frontendRepairProvenanceChecks
@@ -786,7 +778,7 @@ module MLF.Tests.SharedFrontend where {
       polyType = XCon "Poly" [];
       maybe = "data Maybe a = Nothing | Just a; ";
       list = "data List a = Nil | Cons a (List a); ";
-      maybeBool = XCon "Maybe" ((:) recursiveBool [])
+      maybeBool = XCon "Maybe" [recursiveBool]
     };
     recursiveAccepted "declared forall field automatic integer instance"
       (poly ++ "\\p -> case p of { Poly g -> g 1 }")
@@ -806,7 +798,7 @@ module MLF.Tests.SharedFrontend where {
     recursiveAccepted "declared forall field shadows datatype parameter"
       "data Shadow a = Shadow (forall a. a -> a); \\p -> case p of { Shadow f -> let n = f 1 in f True }"
       (XForall (XTyVar 0) XBot
-        (XArrow (XCon "Shadow" ((:) (XVar (XTyVar 0)) [])) recursiveBool));
+        (XArrow (XCon "Shadow" [XVar (XTyVar 0)]) recursiveBool));
     recursiveAccepted "declared forall fields retain independent schemes"
       "data P = P (forall a. a -> a) (forall a. a -> a); \\p -> case p of { P f g -> let n = f 1 in let b = g True in let m = g 2 in f False }"
       (XArrow (XCon "P" []) recursiveBool);
@@ -825,11 +817,11 @@ module MLF.Tests.SharedFrontend where {
     recursiveAccepted "declared forall field independently instantiates higher kinds"
       (maybe ++ list ++
        "data HK = HK (forall (f :: * -> *) a. f a -> f a); \\v -> case v of { HK k -> let n = k (Just 1) in k (Cons True Nil) }")
-      (XArrow (XCon "HK" []) (XCon "List" ((:) recursiveBool [])));
+      (XArrow (XCon "HK" []) (XCon "List" [recursiveBool]));
     recursiveAccepted "declared forall field preserves captured higher kind"
       (maybe ++
        "data Wrap (f :: * -> *) = Wrap (forall a. f a -> f a); \\v -> case v of { Wrap k -> let n = k (Just 1) in k (Just True) }")
-      (XArrow (XCon "Wrap" ((:) (XCon "Maybe" []) [])) maybeBool);
+      (XArrow (XCon "Wrap" [XCon "Maybe" []]) maybeBool);
     recursiveRejected "declared forall field cannot generalize captured higher kind"
       (maybe ++ list ++
        "data Wrap (f :: * -> *) = Wrap (forall a. f a -> f a); \\v -> case v of { Wrap k -> let n = k (Just 1) in k (Cons True Nil) }")
@@ -849,7 +841,7 @@ module MLF.Tests.SharedFrontend where {
     recursiveAccepted "declared vacuous forall field preserves captured parameter"
       "data V p = V (forall a. p); \\v -> case v of { V x -> x }"
       (XForall (XTyVar 0) XBot
-        (XArrow (XCon "V" ((:) (XVar (XTyVar 0)) [])) (XVar (XTyVar 0))));
+        (XArrow (XCon "V" [XVar (XTyVar 0)]) (XVar (XTyVar 0))));
     frontendRepairParameterFieldChecks;
     frontendRepairSourceFieldChecks
   };
@@ -857,7 +849,7 @@ module MLF.Tests.SharedFrontend where {
   frontendRepairParameterFieldChecks = do {
     let {
       box = "data Box a = Box a; ";
-      boxType = \field -> XCon "Box" ((:) field []);
+      boxType = \field -> XCon "Box" [field];
       boxIdentity = boxType recursiveIdentity;
       boxToBool = XArrow boxIdentity recursiveBool;
       useIdentity = "case box of { Box f -> let n = f 1 in f True }";
@@ -866,8 +858,8 @@ module MLF.Tests.SharedFrontend where {
       recursivePrefix = "let { loop x = loop x } in ";
       maybe = "data Maybe a = Nothing | Just a; ";
       list = "data List a = Nil | Cons a (List a); ";
-      maybeBool = XCon "Maybe" ((:) recursiveBool []);
-      listBool = XCon "List" ((:) recursiveBool []);
+      maybeBool = XCon "Maybe" [recursiveBool];
+      listBool = XCon "List" [recursiveBool];
       parameter = XVar (XTyVar 0);
       argument = XVar (XTyVar 1);
       capturedResult = XForall (XTyVar 1) XBot (XArrow argument parameter);
@@ -894,7 +886,7 @@ module MLF.Tests.SharedFrontend where {
        "\\(box :: Box (forall a. a -> a)) -> case box of { Box f -> use f }") boxToBool;
     recursiveAccepted "known parameter fields share interface not instantiations"
       "data Pair a = Pair a a; \\(pair :: Pair (forall a. a -> a)) -> case pair of { Pair f g -> let n = f 1 in let b = g True in let m = g 2 in f False }"
-      (XArrow (XCon "Pair" ((:) recursiveIdentity [])) recursiveBool);
+      (XArrow (XCon "Pair" [recursiveIdentity]) recursiveBool);
     recursiveAccepted "known parameter field nested constructor pattern"
       (box ++ "\\(outer :: Box (Box (forall a. a -> a))) -> case outer of { Box (Box f) -> let n = f 1 in f True }")
       (XArrow (boxType boxIdentity) recursiveBool);
@@ -907,7 +899,7 @@ module MLF.Tests.SharedFrontend where {
     recursiveAccepted "known parameter field preserves captured outer variable"
       (capturedOuter ++ "\\outer -> case outer of { Outer box -> case box of { Box f -> let n = f 1 in f True } }")
       (XForall (XTyVar 0) XBot
-        (XArrow (XCon "Outer" ((:) parameter [])) parameter));
+        (XArrow (XCon "Outer" [parameter]) parameter));
     recursiveRejected "known parameter field cannot generalize captured outer variable"
       (capturedOuter ++ "\\outer -> case outer of { Outer box -> case box of { Box f -> let { n :: Int; n = f 1 } in (f True :: Bool) } }")
       "type constructor mismatch";
@@ -933,7 +925,7 @@ module MLF.Tests.SharedFrontend where {
           (XArrow appliedInt (XArrow appliedBool appliedBool))));
     recursiveAccepted "known parameter field preserves captured higher kind constructor"
       (capturedHigher ++ "\\outer -> case outer of { Higher box -> case box of { Box k -> let n = k (Just 1) in k (Just True) } }")
-      (XArrow (XCon "Higher" ((:) (XCon "Maybe" []) [])) maybeBool);
+      (XArrow (XCon "Higher" [XCon "Maybe" []]) maybeBool);
     recursiveRejected "known parameter field cannot generalize captured higher kind"
       (capturedHigher ++ "\\outer -> case outer of { Higher box -> case box of { Box k -> let n = k (Just 1) in k (Cons True Nil) } }")
       "type constructor mismatch";
@@ -996,15 +988,15 @@ module MLF.Tests.SharedFrontend where {
       identity = Quantified "a" Star (Function (Parameter "a") (Parameter "a"));
       higherKind = KArrow Star Star;
       declare = \name field -> DataDecl name []
-        ((:) (ConstructorDecl name ((:) field [])) []);
+        [ConstructorDecl name [field]];
       checked = declare "Checked" dead;
       local = declare "Local" (Function dead (Applied "Checked" []));
       normalized = declare "Local" (Function int (Applied "Checked" []));
       unbound = declare "Unbound" (Quantified "unused" Star (Parameter "missing"));
       unknown = declare "Unknown" (Quantified "unused" Star (Applied "Missing" []));
-      illKinded = DataDeclK "IllKinded" ((:) ((,) "f" higherKind) [])
-        ((:) (ConstructorDecl "IllKinded"
-          ((:) (Quantified "unused" Star (Parameter "f")) [])) [])
+      illKinded = DataDeclK "IllKinded" [("f", higherKind)]
+        [ConstructorDecl "IllKinded"
+          [Quantified "unused" Star (Parameter "f")]]
     };
     frontendCanonicalField "source field drops nested binders inner to outer"
       (Quantified "a" Star (Quantified "b" Star int)) int;
@@ -1019,8 +1011,8 @@ module MLF.Tests.SharedFrontend where {
     frontendCanonicalField "source field normalizes arrow domain and codomain"
       (Function dead (Quantified "b" Star bool)) (Function int bool);
     frontendCanonicalField "source field normalizes constructor arguments"
-      (Applied "Pair" ((:) dead ((:) (Quantified "b" Star bool) [])))
-      (Applied "Pair" ((:) int ((:) bool [])));
+      (Applied "Pair" [dead, Quantified "b" Star bool])
+      (Applied "Pair" [int, bool]);
     frontendCanonicalField "source field normalizes application function and argument"
       (Application (Quantified "unused" Star (Parameter "f")) dead)
       (Application (Parameter "f") int);
@@ -1030,56 +1022,56 @@ module MLF.Tests.SharedFrontend where {
       (Quantified "f" higherKind (Application (Parameter "f") dead))
       (Quantified "f" higherKind (Application (Parameter "f") int));
     actual <- recursiveRight "source declarations validate against checked context"
-      (Data.canonicalSourceDeclarations ((:) checked []) ((:) local []));
+      (Data.canonicalSourceDeclarations [checked] [local]);
     check "source declarations return only normalized local layouts"
       (case actual of {
-        (:) declaration [] -> eqString (Query.encodeDatatype declaration)
+        [declaration] -> eqString (Query.encodeDatatype declaration)
           (Query.encodeDatatype normalized);
         _ -> False
       });
     repeated <- recursiveRight "source declaration normalization repeats"
-      (Data.canonicalSourceDeclarations ((:) checked []) actual);
+      (Data.canonicalSourceDeclarations [checked] actual);
     check "source declarations are idempotent"
       (eqString (Query.list Query.encodeDatatype repeated)
         (Query.list Query.encodeDatatype actual));
     empty <- recursiveRight "source declarations accept empty source batch"
-      (Data.canonicalSourceDeclarations ((:) checked []) []);
+      (Data.canonicalSourceDeclarations [checked] []);
     check "checked context is not returned as source" (null empty);
     -- Revalidate the combined contract and inspect the checked layout. The
     -- source operation must not rewrite the imported nominal field scheme.
     environment <- recursiveRight "normalized source and unchanged checked context validate"
-      (Data.validateDeclarations (append ((:) checked []) actual));
+      (Data.validateDeclarations (append [checked] actual));
     preserved <- recursiveRight "checked context layout remains available"
       (Data.lookupDatatype environment "Checked");
     check "checked context retains its vacuous quantified field"
       (case Data.datatypeConstructors preserved of {
-        (:) (ConstructorDecl _ ((:) field [])) [] ->
+        [ConstructorDecl _ [field]] ->
           eqString (Query.encodeField field) (Query.encodeField dead);
         _ -> False
       });
     check "source normalization rejects original unbound field"
-      (case Data.canonicalSourceDeclarations [] ((:) unbound []) of {
+      (case Data.canonicalSourceDeclarations [] [unbound] of {
         Left message -> eqString message "unbound data type parameter: missing";
         Right _ -> False
       });
     check "source normalization rejects original ill kinded field"
-      (case Data.canonicalSourceDeclarations [] ((:) illKinded []) of {
+      (case Data.canonicalSourceDeclarations [] [illKinded] of {
         Left message -> eqString message "constructor field must have kind *";
         Right _ -> False
       });
     check "source normalization rejects original unknown field constructor"
-      (case Data.canonicalSourceDeclarations [] ((:) unknown []) of {
+      (case Data.canonicalSourceDeclarations [] [unknown] of {
         Left message -> eqString message "unknown field type: Missing";
         Right _ -> False
       });
     check "source normalization validates checked context too"
-      (case Data.canonicalSourceDeclarations ((:) unbound [])
-          ((:) (declare "Valid" int) []) of {
+      (case Data.canonicalSourceDeclarations [unbound]
+          [declare "Valid" int] of {
         Left message -> eqString message "unbound data type parameter: missing";
         Right _ -> False
       });
     check "source normalization validates combined declaration identities"
-      (case Data.canonicalSourceDeclarations ((:) checked []) ((:) checked []) of {
+      (case Data.canonicalSourceDeclarations [checked] [checked] of {
         Left message -> eqString message "duplicate data type";
         Right _ -> False
       })
@@ -1090,7 +1082,7 @@ module MLF.Tests.SharedFrontend where {
       vacuous = "data V = V (forall a. Int); ";
       v = XCon "V" [];
       captured = XForall (XTyVar 0) XBot
-        (XArrow (XVar (XTyVar 0)) (XCon "Captured" ((:) (XVar (XTyVar 0)) [])))
+        (XArrow (XVar (XTyVar 0)) (XCon "Captured" [XVar (XTyVar 0)]))
     };
     recursiveAccepted "vacuous forall constructor as value"
       (vacuous ++ "V") (XArrow recursiveInt v);
@@ -1121,7 +1113,7 @@ module MLF.Tests.SharedFrontend where {
     recursiveAccepted "vacuous forall constructor shadows datatype parameter"
       "data Shadow a = Shadow (forall a. Int); Shadow"
       (XForall (XTyVar 0) XBot
-        (XArrow recursiveInt (XCon "Shadow" ((:) (XVar (XTyVar 0)) []))));
+        (XArrow recursiveInt (XCon "Shadow" [XVar (XTyVar 0)])));
     recursiveAccepted "vacuous forall constructor retains live inner shadow"
       "data Shadow = Shadow (forall a. forall a. a -> a); Shadow"
       (XArrow recursiveIdentity (XCon "Shadow" []));
@@ -1172,11 +1164,11 @@ module MLF.Tests.SharedFrontend where {
   frontendEqualClass (SClassDecl name parameters supers methods)
                      (SClassDecl other otherParameters otherSupers otherMethods) =
     eqString name other &&
-    eqList (\((,) a k) ((,) b l) -> eqString a b && eqKind k l)
+    eqList (\(a, k) (b, l) -> eqString a b && eqKind k l)
       parameters otherParameters &&
     eqString (Query.list Query.encodePredicate supers)
       (Query.list Query.encodePredicate otherSupers) &&
-    eqList (\((,) a ty) ((,) b otherType) -> eqString a b &&
+    eqList (\(a, ty) (b, otherType) -> eqString a b &&
       eqString (Query.encodeType ty) (Query.encodeType otherType)) methods otherMethods;
   frontendRepairSourceClassTypeChecks :: IO ();
   frontendRepairSourceClassTypeChecks = do {
@@ -1187,7 +1179,7 @@ module MLF.Tests.SharedFrontend where {
       live = SForall Flexible "a" SBottom (STVar "a");
       identity = SForall Flexible "a" SBottom (SArrow (STVar "a") (STVar "a"));
       higherKind = KArrow Star Star;
-      predicate = \ty -> SQualified ((:) (SPredicate "Parent" ((:) ty [])) []) int;
+      predicate = \ty -> SQualified [SPredicate "Parent" [ty]] int;
       dependent = SForall Flexible "a" SBottom
         (SForall Flexible "b" (STVar "a") (SArrow (STVar "b") (STVar "b")));
       ownBound = SForall Flexible "a" SBottom
@@ -1224,8 +1216,8 @@ module MLF.Tests.SharedFrontend where {
     frontendCanonicalClassType "source class type normalizes arrow domain and codomain"
       (SArrow dead (SForall Flexible "unused" SBottom bool)) (SArrow int bool);
     frontendCanonicalClassType "source class type normalizes constructor arguments"
-      (SCon "Pair" ((:) dead ((:) (SForall Flexible "unused" SBottom bool) [])))
-      (SCon "Pair" ((:) int ((:) bool [])));
+      (SCon "Pair" [dead, SForall Flexible "unused" SBottom bool])
+      (SCon "Pair" [int, bool]);
     frontendCanonicalClassType "source class type normalizes both application branches"
       (STypeApp (SForall Flexible "unused" SBottom (STVar "f")) dead)
       (STypeApp (STVar "f") int);
@@ -1240,18 +1232,18 @@ module MLF.Tests.SharedFrontend where {
     let {
       int = SCon "Int" [];
       a = STVar "a";
-      parameters = (:) ((,) "a" Star) [];
+      parameters = [("a", Star)];
       rawMethod = SForall Flexible "unused" SBottom (SArrow a int);
-      checked = SClassDecl "Checked" parameters [] ((:) ((,) "checkedMethod" rawMethod) []);
+      checked = SClassDecl "Checked" parameters [] [("checkedMethod", rawMethod)];
       local = SClassDecl "Local" parameters
-        ((:) (SPredicate "Checked" ((:) (SForall Flexible "unused" SBottom a) [])) [])
-        ((:) ((,) "localMethod" (SArrow a (SForall Flexible "unused" SBottom int))) []);
+        [SPredicate "Checked" [SForall Flexible "unused" SBottom a]]
+        [("localMethod", SArrow a (SForall Flexible "unused" SBottom int))];
       normalized = SClassDecl "Local" parameters
-        ((:) (SPredicate "Checked" ((:) a [])) [])
-        ((:) ((,) "localMethod" (SArrow a int)) []);
+        [SPredicate "Checked" [a]]
+        [("localMethod", SArrow a int)];
       importedNames = Set.singleton "Checked";
       checkedInfo = Classes.Info checked "Dict_Checked" "Make_Checked" [] [];
-      declared = \name method ty -> SClassDecl name parameters [] ((:) ((,) method ty) []);
+      declared = \name method ty -> SClassDecl name parameters [] [(method, ty)];
       importedDuplicate = declared "Imported" "sharedMethod" rawMethod;
       sourceDuplicate = declared "Source" "sharedMethod" rawMethod;
       secondDuplicate = declared "Second" "sharedMethod" rawMethod;
@@ -1263,48 +1255,49 @@ module MLF.Tests.SharedFrontend where {
     check "source class maps method and superclass types without changing identities"
       (frontendEqualClass (Classes.canonicalSourceClass local) normalized);
     actual <- recursiveRight "source class headers validate checked context"
-      (Classes.canonicalSourceClasses importedNames [] ((:) checked []) ((:) local []));
+      (Classes.canonicalSourceClasses importedNames [] [checked] [local]);
     check "source class headers return only normalized local headers"
-      (eqList frontendEqualClass actual ((:) normalized []));
+      (eqList frontendEqualClass actual [normalized]);
     repeated <- recursiveRight "source class headers normalize repeatedly"
-      (Classes.canonicalSourceClasses importedNames [] ((:) checked []) actual);
+      (Classes.canonicalSourceClasses importedNames [] [checked] actual);
     check "source class header normalization is idempotent"
       (eqList frontendEqualClass repeated actual);
     empty <- recursiveRight "source class headers accept empty source batch"
-      (Classes.canonicalSourceClasses importedNames [] ((:) checked []) []);
+      (Classes.canonicalSourceClasses importedNames [] [checked] []);
     check "checked class headers are not returned as source" (null empty);
     let { infos = M.fromList compareString
-      ((:) ((,) "Checked" checkedInfo)
-        ((:) ((,) "Local" (Classes.Info normalized "Dict_Local" "Make_Local" [] [])) [])) };
+      [ ("Checked", checkedInfo)
+      , ("Local", Classes.Info normalized "Dict_Local" "Make_Local" [] [])
+      ] };
     checkedDictionary <- recursiveRight "checked class dictionary remains reconstructible"
       (Classes.dictionaryDecl infos checkedInfo);
     check "checked class dictionary preserves its raw quantified method layout"
       (case Data.datatypeConstructors checkedDictionary of {
-        (:) (ConstructorDecl _ ((:) field [])) [] ->
+        [ConstructorDecl _ [field]] ->
           eqString (Query.encodeField field)
             (Query.encodeField (Quantified "unused" Star
               (Function (Parameter "a") (Applied "Int" []))));
         _ -> False
       });
     original <- recursiveRight "source headers retain implicit quantification provenance"
-      (Classes.canonicalSourceClasses Set.empty [] [] ((:) implicit []));
+      (Classes.canonicalSourceClasses Set.empty [] [] [implicit]);
     check "source headers return original syntax not inserted implicit quantifiers"
-      (eqList frontendEqualClass original ((:) implicitExpected []));
+      (eqList frontendEqualClass original [implicitExpected]);
     grouped <- recursiveRight "source class method names preserve imported namespace grouping"
       (Classes.canonicalSourceClasses (Set.singleton "Imported") []
-        ((:) importedDuplicate []) ((:) sourceDuplicate []));
+        [importedDuplicate] [sourceDuplicate]);
     check "source class duplicate grouping still normalizes own header"
       (eqList frontendEqualClass grouped
-        ((:) (declared "Source" "sharedMethod" (SArrow a int)) []));
+        [declared "Source" "sharedMethod" (SArrow a int)]);
     check "source class same namespace duplicate methods remain invalid"
       (case Classes.canonicalSourceClasses Set.empty []
-          ((:) importedDuplicate []) ((:) sourceDuplicate []) of {
+          [importedDuplicate] [sourceDuplicate] of {
         Left message -> eqString message "duplicate class method";
         Right _ -> False
       });
     check "source class imported grouping never masks duplicate own methods"
       (case Classes.canonicalSourceClasses (Set.singleton "Imported") []
-          ((:) importedDuplicate []) ((:) sourceDuplicate ((:) secondDuplicate [])) of {
+          [importedDuplicate] [sourceDuplicate, secondDuplicate] of {
         Left message -> eqString message "duplicate class method";
         Right _ -> False
       });
@@ -1312,18 +1305,18 @@ module MLF.Tests.SharedFrontend where {
     -- method namespaces; unlike checkedHeaders, it is not artifact provenance.
     program <- recursiveRight "source class program normalizes all fresh headers"
       (Classes.canonicalSourceProgram importedNames
-        (SClassProgram [] ((:) checked ((:) local [])) [] (SIntLit 1)));
+        (SClassProgram [] [checked, local] [] (SIntLit 1)));
     check "source class program does not mistake imported names for checked headers"
       (case program of {
         SClassProgram [] headers [] (SIntLit 1) ->
           eqList frontendEqualClass headers
-            ((:) (declared "Checked" "checkedMethod" (SArrow a int)) ((:) normalized []));
+            [declared "Checked" "checkedMethod" (SArrow a int), normalized];
         _ -> False
       });
     check "source class normalization validates raw checked header context"
       (case Classes.canonicalSourceClasses importedNames []
-          ((:) (declared "Checked" "checkedMethod"
-            (SForall Flexible "unused" int (SArrow a int))) []) ((:) local []) of {
+          [declared "Checked" "checkedMethod"
+            (SForall Flexible "unused" int (SArrow a int))] [local] of {
         Left message -> eqString message
           "class methods require ordinary forall signatures without bounded or nested class constraints";
         Right _ -> False
@@ -1350,7 +1343,7 @@ module MLF.Tests.SharedFrontend where {
       ("data Maybe a = Nothing | Just a; " ++
        "class Build a where { build :: a -> Maybe (forall b. Int) }; " ++
        "instance Build Int where { build x = Just x }; build 1")
-      (XCon "Maybe" ((:) recursiveInt []));
+      (XCon "Maybe" [recursiveInt]);
     recursiveAccepted "source class drops higher kind dead method forall"
       ("class Ignore a where { ignore :: forall (f :: * -> *) b. a -> Int }; " ++ instanceInt)
       recursiveInt;
@@ -1419,12 +1412,12 @@ module MLF.Tests.SharedFrontend where {
       ("let { " ++ (evenDefinition ++ ("; " ++ (oddDefinition ++ " } in even"))))
       (XArrow recursiveInt recursiveBool);
     recursiveOrder "mutual source order retains one runtime knot"
-      ((:) "even" ((:) "odd" [])) mutual;
+      ["even", "odd"] mutual;
     reordered <- recursiveAccepted "mutual declaration reordering"
       ("let { " ++ (oddDefinition ++ ("; " ++ (evenDefinition ++ " } in even"))))
       (XArrow recursiveInt recursiveBool);
     recursiveOrder "reordered source retains one runtime knot"
-      ((:) "even" ((:) "odd" [])) reordered;
+      ["even", "odd"] reordered;
     recursiveAccepted "recursive identity generalized export"
       "let { f x = if True then x else f x } in f" recursiveIdentity;
     recursiveAccepted "recursive higher rank parameter annotation"
@@ -1446,7 +1439,7 @@ module MLF.Tests.SharedFrontend where {
       "let { f :: forall a. a -> a; f x = g x; g x = f x } in let { n :: Int; n = f 1 } in (g True :: Bool)"
       recursiveBool;
     recursiveOrder "mixed signed source order retains one runtime knot"
-      ((:) "f" ((:) "g" [])) mixed;
+      ["f", "g"] mixed;
     recursiveAccepted "mixed signed cycle exports unsigned polymorphism"
       "let { g x = f x; f :: forall a. a -> a; f x = g x } in g"
       recursiveIdentity;
@@ -1457,7 +1450,7 @@ module MLF.Tests.SharedFrontend where {
     recursiveAccepted "signed Nest polymorphic recursion preserved"
       (nest ++ ("let { depth :: forall a. Nest a -> Int; " ++ (depth ++ " } in depth")))
       (XForall (XTyVar 0) XBot
-        (XArrow (XCon "Nest" ((:) (XVar (XTyVar 0)) [])) recursiveInt));
+        (XArrow (XCon "Nest" [XVar (XTyVar 0)]) recursiveInt));
     recursiveRejected "unsigned Nest polymorphic recursion rejected"
       (nest ++ ("let { " ++ (depth ++ " } in depth"))) "cyclic structure/binding dependencies";
     recursiveAccepted "nonrecursive capture still generalizes independent argument"
@@ -1509,11 +1502,13 @@ module MLF.Tests.SharedFrontend where {
       (XArrow recursiveInt recursiveBool);
     let {
       divergentModules = M.fromList compareString
-        ((:) ((,) "A" ((,) "A.emlf" "module A where\nimport qualified B\nf x = B.g x\n"))
-        ((:) ((,) "B" ((,) "B.emlf" "module B where\nimport qualified A\ng x = A.f x\n")) []));
+        [ ("A", ("A.emlf", "module A where\nimport qualified B\nf x = B.g x\n"))
+        , ("B", ("B.emlf", "module B where\nimport qualified A\ng x = A.f x\n"))
+        ];
       identityModules = M.fromList compareString
-        ((:) ((,) "A" ((,) "A.emlf" "module A where\nimport qualified B\nf x = if True then x else B.g x\n"))
-        ((:) ((,) "B" ((,) "B.emlf" "module B where\nimport qualified A\ng x = A.f x\n")) []))
+        [ ("A", ("A.emlf", "module A where\nimport qualified B\nf x = if True then x else B.g x\n"))
+        , ("B", ("B.emlf", "module B where\nimport qualified A\ng x = A.f x\n"))
+        ]
     };
     -- This original source diverges. Compile and check it, never evaluate it.
     recursiveModulesAccepted "cross module unsigned divergent cycle type only"
@@ -1525,11 +1520,12 @@ module MLF.Tests.SharedFrontend where {
       "module Main where\nimport A\nmain = let { n :: Int; n = f 1 } in (f True :: Bool)\n" recursiveBool;
     let {
       transitiveInstances = M.fromList compareString
-        ((:) ((,) "Inspect" ((,) "Inspect.emlf" "module Inspect where\nclass Inspect a where { inspect :: a -> Bool }\n"))
-        ((:) ((,) "Instances" ((,) "Instances.emlf" "module Instances () where\nimport Inspect\ninstance Inspect Int where { inspect = \\x -> True }\n"))
-        ((:) ((,) "Bridge" ((,) "Bridge.emlf" "module Bridge () where\nimport Instances ()\n"))
-        ((:) ((,) "A" ((,) "A.emlf" "module A (f) where\nimport Inspect\nimport Bridge ()\nimport qualified B\nf n = if eqInt n 0 then inspect n else B.g (subInt n 1)\n"))
-        ((:) ((,) "B" ((,) "B.emlf" "module B (g) where\nimport qualified A\ng n = A.f n\n")) [])))))
+        [ ("Inspect", ("Inspect.emlf", "module Inspect where\nclass Inspect a where { inspect :: a -> Bool }\n"))
+        , ("Instances", ("Instances.emlf", "module Instances () where\nimport Inspect\ninstance Inspect Int where { inspect = \\x -> True }\n"))
+        , ("Bridge", ("Bridge.emlf", "module Bridge () where\nimport Instances ()\n"))
+        , ("A", ("A.emlf", "module A (f) where\nimport Inspect\nimport Bridge ()\nimport qualified B\nf n = if eqInt n 0 then inspect n else B.g (subInt n 1)\n"))
+        , ("B", ("B.emlf", "module B (g) where\nimport qualified A\ng n = A.f n\n"))
+        ]
     };
     recursiveModulesAccepted "cross module unsigned recursion sees transitive defining instance"
       transitiveInstances "module Main where\nimport A\nmain = f 1\n" recursiveBool;
@@ -1544,8 +1540,7 @@ module MLF.Tests.SharedFrontend where {
       f = XName 1 "f";
       x = XName 2 "x";
       malformed = XLetRec
-        ((:) ((,,) f (XArrow recursiveInt recursiveInt)
-          (XAbs x recursiveInt (XBoolTerm True))) []) (XVarTerm f)
+        [(f, XArrow recursiveInt recursiveInt, XAbs x recursiveInt (XBoolTerm True))] (XVarTerm f)
     };
     check "current checker rejects recursive RHS type mismatch" (isLeft (Check.checkClosed malformed));
     check "independent checker rejects recursive RHS type mismatch" (isLeft (Independent.checkClosed malformed));
@@ -1556,10 +1551,10 @@ module MLF.Tests.SharedFrontend where {
   -- signatures, binding order, shadowing and recursive groups stay exact.
   layoutValueModule (SourceModule file name exports imports ds cs instances values body syntax frontend) =
     SourceModule file name exports imports ds cs instances
-      (map (\((,,) n a e) -> (,,) n a (Classes.eraseCallSites e)) values)
+      (map (\(n, a, e) -> (n, a, Classes.eraseCallSites e)) values)
       body syntax frontend;
-  sameLayout left right = case (,) (parse left) (parse right) of {
-    (,) (Right a) (Right b) -> SourceEquality.eqSourceModule (layoutValueModule a) (layoutValueModule b);
+  sameLayout left right = case (parse left, parse right) of {
+    (Right a, Right b) -> SourceEquality.eqSourceModule (layoutValueModule a) (layoutValueModule b);
     _ -> False
   };
   formatterChecks :: IO ();
@@ -1621,8 +1616,8 @@ module MLF.Tests.SharedFrontend where {
       value -> IR.CLet name rep value (monomorphicAdministrative (M.delete X.compareName name names) body)
     };
     IR.CLetRec bindings body -> let {
-      scope = foldl (\env ((,,) name _ _) -> M.delete X.compareName name env) names bindings
-    } in IR.mkLetRec (map (\((,,) name rep rhs) -> (,,) name rep (monomorphicAdministrative scope rhs)) bindings)
+      scope = foldl (\env (name, _, _) -> M.delete X.compareName name env) names bindings
+    } in IR.mkLetRec (map (\(name, rep, rhs) -> (name, rep, monomorphicAdministrative scope rhs)) bindings)
       (monomorphicAdministrative scope body);
     IR.CCase subject mb rep alternatives -> let {
       base = maybe names (\n -> M.delete X.compareName n names) mb
@@ -1632,30 +1627,30 @@ module MLF.Tests.SharedFrontend where {
       } in IR.CoreAlt pattern (monomorphicAdministrative scope body)) alternatives);
     _ -> term
   };
-  monomorphicErasure names left right = case (,) left right of {
-    (,) (IR.CVar a) (IR.CVar b) -> case M.lookup X.compareName a names of {
+  monomorphicErasure names left right = case (left, right) of {
+    (IR.CVar a, IR.CVar b) -> case M.lookup X.compareName a names of {
       Just actual -> X.equalName actual b; Nothing -> False
     };
-    (,) (IR.CLam a _ body) (IR.CLam b _ other) ->
+    (IR.CLam a _ body, IR.CLam b _ other) ->
       monomorphicErasure (M.insert X.compareName a b names) body other;
-    (,) (IR.CApp f a) (IR.CApp g b) -> monomorphicErasure names f g && monomorphicErasure names a b;
-    (,) (IR.CLet a _ value body) (IR.CLet b _ other rest) -> monomorphicErasure names value other &&
+    (IR.CApp f a, IR.CApp g b) -> monomorphicErasure names f g && monomorphicErasure names a b;
+    (IR.CLet a _ value body, IR.CLet b _ other rest) -> monomorphicErasure names value other &&
       monomorphicErasure (M.insert X.compareName a b names) body rest;
-    (,) (IR.CLetRec xs body) (IR.CLetRec ys rest) ->
+    (IR.CLetRec xs body, IR.CLetRec ys rest) ->
       length xs == length ys && let {
-        scope = foldl (\env ((,) ((,,) a _ _) ((,,) b _ _)) -> M.insert X.compareName a b env) names (zip xs ys)
-      } in all (\((,) ((,,) _ _ a) ((,,) _ _ b)) -> monomorphicErasure scope a b) (zip xs ys) &&
+        scope = foldl (\env ((a, _, _), (b, _, _)) -> M.insert X.compareName a b env) names (zip xs ys)
+      } in all (\((_, _, a), (_, _, b)) -> monomorphicErasure scope a b) (zip xs ys) &&
         monomorphicErasure scope body rest;
-    (,) (IR.CCase subject mb1 _ alternatives) (IR.CCase other mb2 _ branches) ->
+    (IR.CCase subject mb1 _ alternatives, IR.CCase other mb2 _ branches) ->
       monomorphicErasure names subject other &&
-      (case (,) mb1 mb2 of {
-        (,) Nothing Nothing ->
+      (case (mb1, mb2) of {
+        (Nothing, Nothing) ->
           eqList (\(IR.CoreAlt pattern body) (IR.CoreAlt target result) ->
             case erasurePatternScope names pattern target of {
               Just scope -> monomorphicErasure scope body result;
               Nothing -> False
             }) alternatives branches;
-        (,) (Just a) (Just b) ->
+        (Just a, Just b) ->
           let { base = M.insert X.compareName a b names } in
           eqList (\(IR.CoreAlt pattern body) (IR.CoreAlt target result) ->
             case erasurePatternScope base pattern target of {
@@ -1668,22 +1663,22 @@ module MLF.Tests.SharedFrontend where {
   };
   erasurePatternScope names left right = let {
     binder env pair = case pair of {
-      (,) Nothing Nothing -> Just env;
-      (,) (Just a) (Just b) -> Just (M.insert X.compareName a b env);
+      (Nothing, Nothing) -> Just env;
+      (Just a, Just b) -> Just (M.insert X.compareName a b env);
       _ -> Nothing
     };
-    fields env a b = case (,) a b of {
-      (,) [] [] -> Just env;
-      (,) ((:) x xs) ((:) y ys) -> case binder env ((,) x y) of {
+    fields env a b = case (a, b) of {
+      ([], []) -> Just env;
+      (x : xs, y : ys) -> case binder env (x, y) of {
         Just scope -> fields scope xs ys;
         Nothing -> Nothing
       };
       _ -> Nothing
     }
-  } in case (,) left right of {
-    (,) (XConstructorPattern a xs) (XConstructorPattern b ys) ->
+  } in case (left, right) of {
+    (XConstructorPattern a xs, XConstructorPattern b ys) ->
       if eqString a b then fields names xs ys else Nothing;
-    (,) (XDefaultPattern a) (XDefaultPattern b) -> binder names ((,) a b);
+    (XDefaultPattern a, XDefaultPattern b) -> binder names (a, b);
     _ -> Nothing
   };
   monomorphicGroupCase = inferenceGroupCase Inference.monomorphicIndexed;
@@ -1702,7 +1697,7 @@ module MLF.Tests.SharedFrontend where {
     check (label ++ " erasure") (monomorphicErasure M.empty (monomorphicAdministrative M.empty (X.erase a))
       (monomorphicAdministrative M.empty (X.erase b)));
     check (label ++ " exported type")
-      (eqList (\((,) n ty) ((,) m other) -> eqString (X.nameHint n) (X.nameHint m) && XT.alphaEq ty other)
+      (eqList (\(n, ty) (m, other) -> eqString (X.nameHint n) (X.nameHint m) && XT.alphaEq ty other)
         (Open.bindings actual) (Open.bindings ordinary));
     actualType <- recursiveRight (label ++ " frozen target") (Independent.checkClosed a);
     ordinaryType <- recursiveRight (label ++ " ordinary frozen target") (Independent.checkClosed b);
@@ -1711,9 +1706,8 @@ module MLF.Tests.SharedFrontend where {
   templateGroupChecks = do {
     let { a = XTyVar 100; ty = XForall a XBot
           (XArrow (XArrow (XVar a) (XVar a)) (XArrow (XVar a) (XVar a)));
-      parameters = \identity name scheme -> [(,,) (Index.fromInt identity) name scheme];
-      member = \foreignId owner stepId argId name -> [(,) (Index.fromInt owner) ((,,) name Nothing
-        (SDeclScope [Index.fromInt stepId] (SLam "step" Nothing
+      parameters = \identity name scheme -> [(Index.fromInt identity, name, scheme)];
+      member = \foreignId owner stepId argId name -> [(Index.fromInt owner, (name, Nothing, SDeclScope [Index.fromInt stepId] (SLam "step" Nothing
           (SDeclScope [Index.fromInt argId] (SLam "value" Nothing
             (SApp (SGlobal (Index.fromInt stepId) "step")
               (SApp (SApp (SGlobal (Index.fromInt foreignId) "wrong hint")
@@ -1765,7 +1759,7 @@ module MLF.Tests.SharedFrontend where {
       (isLeft (CrateGraph.inferenceTemplateKey "context" ps (member 3 10 3 12 "first")));
     check "template rejects recursive ownership"
       (isLeft (CrateGraph.inferenceTemplateKey "context" ps (member 10 10 11 12 "first")));
-    let { full = M.fromList compareString (map (\i -> (,) (showInt i) (fst installed)) (range 1 64)) };
+    let { full = M.fromList compareString (map (\i -> (showInt i, fst installed)) (range 1 64)) };
     limited <- recursiveRight "bounded template inventory"
       (CrateGraph.compileIndexedMemo "context" full "second" (parameters 23 "otherPrevious" ty) [] second);
     check "template inventory stays bounded" (M.size (snd limited) == 64)
@@ -1792,7 +1786,7 @@ module MLF.Tests.SharedFrontend where {
       (outer (inner (outer (XArrow t (XVar b))))) (use recursiveInt)
       (inner (outer (XArrow t (XVar b))));
     let { raw = XApply (XCon "Wrap" []) recursiveInt;
-      ds = Data.withKinds [(,) "Wrap" (KArrow Star Star)] };
+      ds = Data.withKinds [("Wrap", KArrow Star Star)] };
     check "an unused quantifier preserves the original application in its body"
       (case Check.checkComputationIn ds M.empty XElim (XForall a recursiveInt (inner raw)) of {
         Right (XForall _ XBot (XApply (XCon name []) _)) -> eqString name "Wrap"; _ -> False
@@ -1823,10 +1817,10 @@ module MLF.Tests.SharedFrontend where {
         (XForall c (XForall (XTyVar 103) XBot
           (XArrow (XArrow (XVar (XTyVar 103)) xa) (XArrow (XVar (XTyVar 103)) xb)))
           (XArrow (XArrow xa xb) xc)));
-      parameter = \ty -> [(,,) (Index.fromInt 3) "poly" ty];
+      parameter = \ty -> [(Index.fromInt 3, "poly", ty)];
       use = SGlobal (Index.fromInt 3) "wrong-hint";
       localIdentity = SLam "v" Nothing (SVar "v");
-      row = \ty body -> [(,) (Index.fromInt 10) ((,,) "function" (Just (SAnnotation [] ty)) body)];
+      row = \ty body -> [(Index.fromInt 10, ("function", Just (SAnnotation [] ty), body))];
       conditional = \p yes no -> SApp (SApp (SApp (SPrimitive PIfThenElse) p) yes) no };
     let { ps = parameter identity; typed = row arrow (SLam "x" Nothing (SApp use (SVar "x"))) };
     direct <- recursiveRight "direct unary import" (Inference.signedApplicationGroup ps [] typed);
@@ -1838,7 +1832,7 @@ module MLF.Tests.SharedFrontend where {
       (isLeft (Inference.signedApplicationGroup (parameter constant) [] typed));
     let { applied = XApply xa xb;
       higher = XForall a (XBotKind (KArrow Star Star)) (XForall b XBot (XArrow applied applied));
-      unsigned value = [(,) (Index.fromInt 10) ((,,) "result" Nothing value)];
+      unsigned value = [(Index.fromInt 10, ("result", Nothing, value))];
       box = [DataDecl "Cell" ["a"] [ConstructorDecl "Cell" [Parameter "a"]]];
       viaHigher = inferenceGroupCaseWithData (Inference.unsignedGroundIndexedIn Nothing) };
     viaHigher "unsigned higher-kinded application" True box (parameter higher)
@@ -1852,7 +1846,7 @@ module MLF.Tests.SharedFrontend where {
     viaHigher "selector result depends on an earlier parameter" True box (parameter selector)
       (unsigned (SApp project (SBoolLit True)));
     let { selectInt = XArrow (XCon "Cell" [recursiveInt]) (XArrow recursiveInt (XArrow recursiveBool recursiveInt));
-          consumer = (,,) (Index.fromInt 4) "consume" (XArrow selectInt recursiveInt);
+          consumer = (Index.fromInt 4, "consume", XArrow selectInt recursiveInt);
           feed = SApp (SGlobal (Index.fromInt 4) "consume") use };
     viaHigher "a higher-order argument determines every selector variable" True box
       (consumer : parameter selector) (unsigned feed);
@@ -1872,8 +1866,8 @@ module MLF.Tests.SharedFrontend where {
       (isNothing (Inference.groundBoundArrow b result (XArrow boundOccDomain xb)));
     check "distinct forall binder leaves result variable free in body"
       (isNothing (Inference.groundBoundArrow b result (XArrow freeUnderOther xb)));
-    let { consumePartial = (,,) (Index.fromInt 4) "consumePartial"
-            (XArrow (XArrow recursiveInt (XArrow recursiveBool recursiveInt)) recursiveInt);
+    let { consumePartial = (Index.fromInt 4, "consumePartial",
+            XArrow (XArrow recursiveInt (XArrow recursiveBool recursiveInt)) recursiveInt);
           partialUse = SApp (SGlobal (Index.fromInt 4) "consumePartial")
             (SApp use (SApp (SConstructor "Cell") (SIntLit 8))) };
     viaHigher "under-applied selector declines direct path to ordinary ground use" True box
@@ -1886,7 +1880,7 @@ module MLF.Tests.SharedFrontend where {
           dictTy = XCon "Dict" [xa];
           nestId = XForall a XBot (XArrow dictTy (XForall b XBot (XArrow xb xb)));
           dictInt = XCon "Dict" [recursiveInt];
-          nestParams = [(,,) (Index.fromInt 4) "dictInt" dictInt, (,,) (Index.fromInt 3) "nestId" nestId];
+          nestParams = [(Index.fromInt 4, "dictInt", dictInt), (Index.fromInt 3, "nestId", nestId)];
           overAppliedNested = SApp (SApp (SApp (SGlobal (Index.fromInt 3) "nestId")
             (SGlobal (Index.fromInt 4) "dictInt")) localIdentity) (SIntLit 7) };
     inferenceGroupCaseWithData Inference.groundIndexed
@@ -1909,7 +1903,7 @@ module MLF.Tests.SharedFrontend where {
           seqLeaf = SLet "id" localIdentity (SApp (SVar "id") (SIntLit 7)) };
     inferenceGroupCaseWithData Inference.groundIndexed
       "deep nested chain fallback stays linear" False dictData
-      [(,,) (Index.fromInt 4) "dictInt" dictInt, (,,) (Index.fromInt 3) "seqMethod" seqMethod]
+      [(Index.fromInt 4, "dictInt", dictInt), (Index.fromInt 3, "seqMethod", seqMethod)]
       (row int (nestSeq 28 seqLeaf));
     boxEnv <- recursiveRight "direct precheck box data" (Open.environmentUsing Nothing box);
     dictEnv <- recursiveRight "direct precheck dict data" (Open.environmentUsing Nothing dictData);
@@ -1921,13 +1915,13 @@ module MLF.Tests.SharedFrontend where {
           higherDomain = XForall a XBot (XArrow (XForall b XBot (XArrow xb xb)) (XForall c XBot (XArrow xc xc)));
           higherDomainGlobals = M.singleton 3 (Inference.GroundImport (XName 3 "poly") higherDomain);
           nestGlobals = M.fromList compareInt
-            [(,) 3 (Inference.GroundImport (XName 3 "nestId") nestId),
-             (,) 4 (Inference.GroundImport (XName 4 "dictInt") dictInt)];
+            [(3, Inference.GroundImport (XName 3 "nestId") nestId),
+             (4, Inference.GroundImport (XName 4 "dictInt") dictInt)];
           seqGlobals = M.fromList compareInt
-            [(,) 3 (Inference.GroundImport (XName 3 "seqMethod") seqMethod),
-             (,) 4 (Inference.GroundImport (XName 4 "dictInt") dictInt)];
+            [(3, Inference.GroundImport (XName 3 "seqMethod") seqMethod),
+             (4, Inference.GroundImport (XName 4 "dictInt") dictInt)];
           returnsInt answer = case answer of {
-            Just (Right ((,,) _ ty solved)) -> case Inference.groundClosed solved ty of {
+            Just (Right (_, ty, solved)) -> case Inference.groundClosed solved ty of {
               Right closed -> XT.alphaEq closed recursiveInt;
               Left _ -> False
             };
@@ -1986,8 +1980,8 @@ module MLF.Tests.SharedFrontend where {
           branch i base next = SLocalLambda i Nothing
             (conditional (SApp (SApp (SPrimitive PLtInt) (SLocalUse i)) (SIntLit 1)) base (localCall next i));
           localPair = SLocalRec
-            [(,,) even InferRecursive (branch n (SIntLit 8) odd),
-             (,,) odd InferRecursive (branch m (SIntLit 9) even)]
+            [(even, InferRecursive, branch n (SIntLit 8) odd),
+             (odd, InferRecursive, branch m (SIntLit 9) even)]
             (SApp (SLocalUse even) (SIntLit 4)) };
     viaHigher "resolved local recursion uses one monomorphic component" True [] [] (unsigned localPair);
     groundGroupCase "ground imported identity" True (parameter identity)
@@ -2009,7 +2003,7 @@ module MLF.Tests.SharedFrontend where {
       (row int (SLet "id" localIdentity (SApp (SVar "id") (SIntLit 7))));
     groundLocalLetChecks;
     groundGroupCase "ground specialization never generalizes unsigned exports" False []
-      [(,) (Index.fromInt 10) ((,,) "function" Nothing localIdentity)];
+      [(Index.fromInt 10, ("function", Nothing, localIdentity))];
     groundGroupCase "ground specialization leaves higher-rank argument to solver" False
       (parameter (XArrow identity (XCon "Int" [])))
       (row int (SApp use (SAnn localIdentity
@@ -2050,7 +2044,7 @@ module MLF.Tests.SharedFrontend where {
       ordinary route = case route of { Inference.IndexedOrdinary -> True; _ -> False };
       run label strict route rhs answer = groundLocalLetCase label sig strict route rhs int
         (\term -> groundLocalInt label term answer);
-      candidate ref = SWantedScope "CaseDictionary" (CandidateEnvironment (ModuleScope (Index.fromInt 0)) [(,) GivenEvidence ref]);
+      candidate ref = SWantedScope "CaseDictionary" (CandidateEnvironment (ModuleScope (Index.fromInt 0)) [(GivenEvidence, ref)]);
       lexicalWanted = candidate (LexicalRef "id");
       ownedWanted = candidate (DeclRef a "other hint") };
     run "signed lexical one-use specialization" False selected (local (app lexical 7)) 7;
@@ -2166,14 +2160,14 @@ module MLF.Tests.SharedFrontend where {
               s0 = Graph.newNode (GCon "Bool" []) (Just root) Flexible sparseBase;
               sparseGraph = snd s0;
               signedMap = IM.fromList
-                [(,) (0 - 100) 1, (,) (0 - 1) 2, (,) 0 3, (,) 1 4, (,) 64 5, (,) 256 6, (,) 2000000 7];
+                [(0 - 100, 1), (0 - 1, 2), (0, 3), (1, 4), (64, 5), (256, 6), (2000000, 7)];
               entriesFromOk =
                 eqList (eqPair eqInt eqInt) (Solver.mapEntriesFrom (0 - 200) signedMap) (IM.toAscList signedMap) &&
                 eqList (eqPair eqInt eqInt) (Solver.mapEntriesFrom (0 - 1) signedMap)
-                  [(,) (0 - 1) 2, (,) 0 3, (,) 1 4, (,) 64 5, (,) 256 6, (,) 2000000 7] &&
+                  [(0 - 1, 2), (0, 3), (1, 4), (64, 5), (256, 6), (2000000, 7)] &&
                 eqList (eqPair eqInt eqInt) (Solver.mapEntriesFrom 0 signedMap)
-                  [(,) 0 3, (,) 1 4, (,) 64 5, (,) 256 6, (,) 2000000 7] &&
-                eqList (eqPair eqInt eqInt) (Solver.mapEntriesFrom 65 signedMap) [(,) 256 6, (,) 2000000 7] &&
+                  [(0, 3), (1, 4), (64, 5), (256, 6), (2000000, 7)] &&
+                eqList (eqPair eqInt eqInt) (Solver.mapEntriesFrom 65 signedMap) [(256, 6), (2000000, 7)] &&
                 null (Solver.mapEntriesFrom 2000001 signedMap) };
         sparseInc <- Solver.prepareContinuation bigSolved [] sparseGraph;
         sparseCont <- Solver.continueFileGraph bigSolved [] sparseGraph [] [];
@@ -2254,8 +2248,8 @@ module MLF.Tests.SharedFrontend where {
           (source "f x = let { h y = y == (1 :: Int) } in if h 1 then x else x\nmain = f");
         localRec <- C.compile "LocalRec.hs"
           (source "f x = let { h i = if i == (0 :: Int) then x else h (subInt i 1) } in h 1\nmain = f");
-        ioReturn (case (,,) direct local localRec of {
-          (,,) (Right d) (Right l) (Right r) -> let {
+        ioReturn (case (direct, local, localRec) of {
+          (Right d, Right l, Right r) -> let {
             tyVar = XTyVar 1;
             plainPoly = XForall tyVar XBot (XArrow (XVar tyVar) (XVar tyVar))
           } in IndependentType.alphaEq (C.inferredType l) (C.inferredType d) &&
@@ -2280,19 +2274,19 @@ module MLF.Tests.SharedFrontend where {
       continuationParity
   };
   groundLocalLetCase label annotation strict route rhs expected use = do {
-    let { members = [(,) (Index.fromInt 10) ((,,) "answer" annotation rhs)];
+    let { members = [(Index.fromInt 10, ("answer", annotation, rhs))];
       bind = Surface.bindIndexedMembers };
     env <- recursiveRight (label ++ " environment") (Open.environment []);
-    (,) external lowered <- recursiveRight (label ++ " prepare")
+    (external, lowered) <- recursiveRight (label ++ " prepare")
       (Inference.prepareIndexedGroupIn (Just env) bind [] [] members);
     check (label ++ " conservative admission")
       (isRight (Inference.groundIndexed [] members lowered) == strict);
-    (,) selected actual <- recursiveRight (label ++ " file compiler")
+    (selected, actual) <- recursiveRight (label ++ " file compiler")
       (Inference.compileFileGroupRoutingIn (,) env bind "local-let-control" [] [] members);
     check (label ++ " selected route") (route selected);
     ordinary <- recursiveRight (label ++ " ordinary solver") (Inference.finishOpenGroup external (map snd members) lowered);
-    let { target fragment = case (,) (Open.bindings fragment) (Open.body fragment) of {
-      (,) [(,) binder ty] (XLet owner value (XConstructor "()" [])) ->
+    let { target fragment = case (Open.bindings fragment, Open.body fragment) of {
+      ([(binder, ty)], XLet owner value (XConstructor "()" [])) ->
         if eqString (X.nameHint binder) "answer" && X.equalName owner binder && XT.alphaEq ty expected
         then Right (XWithData (Open.declarations (Open.context fragment)) (XLet owner value (XVarTerm binder)))
         else Left "wrong export";
@@ -2339,21 +2333,21 @@ module MLF.Tests.SharedFrontend where {
     seqEv = XForall a XBot (XArrow (evidence (XVar a))
       (XForall b XBot (XForall c XBot (XArrow (XVar b) (XArrow (XVar c) (XVar c))))));
     i = Index.fromInt 1; j = Index.fromInt 2; k = Index.fromInt 3;
-    ps = [(,,) i "get" get, (,,) j "given" (evidence recursiveInt), (,,) k "seqEv" seqEv];
-    scope = CandidateEnvironment (ModuleScope (Index.fromInt 1)) [(,) GivenEvidence (DeclRef j "given")];
+    ps = [(i, "get", get), (j, "given", evidence recursiveInt), (k, "seqEv", seqEv)];
+    scope = CandidateEnvironment (ModuleScope (Index.fromInt 1)) [(GivenEvidence, DeclRef j "given")];
     read = SApp (SGlobal i "get") (SWantedScope "Evidence" scope);
     demand value = SApp (SApp (SPrimitive PAddInt) value) (SIntLit 1);
     nestEv n tail = if n == 0 then tail
       else SApp (SApp (SApp (SGlobal k "seqEv") (SGlobal j "given")) (SIntLit 0)) (nestEv (n - 1) tail);
     f = Binder (Index.fromInt 30) "f"; x = Binder (Index.fromInt 31) "x";
-    member value = [(,) (Index.fromInt 10) ((,,) "test" Nothing value)];
+    member value = [(Index.fromInt 10, ("test", Nothing, value))];
     reject label value = do {
       let { ms = member value };
       prepared <- recursiveRight label (Inference.prepareIndexedGroup ps ds ms);
       let { ordinary = Inference.finishOpenGroup (fst prepared) (map snd ms) (snd prepared);
             indexed = Inference.compileOpenGroupIndexed "control" ps ds ms };
       check label (case (ordinary, indexed) of {
-        (,) (Left expected) (Left actual) -> eqString actual expected && recursiveStartsWith "Resolution:" expected;
+        (Left expected, Left actual) -> eqString actual expected && recursiveStartsWith "Resolution:" expected;
         _ -> False })
     }
   } in do {
@@ -2363,9 +2357,9 @@ module MLF.Tests.SharedFrontend where {
     evEnv <- recursiveRight "direct precheck evidence data" (Open.environmentUsing Nothing ds);
     let { evCtx = Inference.GroundContext Inference.GroundGeneralizeLets (Open.dataEnvironment evEnv) [];
           evGlobals = M.fromList compareInt
-            [(,) 1 (Inference.GroundImport (XName 1 "get") get),
-             (,) 2 (Inference.GroundImport (XName 2 "given") (evidence recursiveInt)),
-             (,) 3 (Inference.GroundImport (XName 3 "seqEv") seqEv)];
+            [(1, Inference.GroundImport (XName 1 "get") get),
+             (2, Inference.GroundImport (XName 2 "given") (evidence recursiveInt)),
+             (3, Inference.GroundImport (XName 3 "seqEv") seqEv)];
           evState = Inference.GroundState 0 IM.empty IM.empty 10 };
     check "direct precheck propagates local evidence failure with Just Left"
       (case Inference.groundImportedApplication evCtx evGlobals M.empty evState
@@ -2376,7 +2370,7 @@ module MLF.Tests.SharedFrontend where {
     reject "nested local evidence is checked before use" (SLocalLet f
       (SLocalLet x read (SLocalUse x)) (demand (SLocalUse f)));
     reject "recursive local cannot defer evidence until application" (SLocalRec
-      [(,,) f InferRecursive (SLocalLambda x Nothing read)] (demand (SApp (SLocalUse f) (SIntLit 2))));
+      [(f, InferRecursive, SLocalLambda x Nothing read)] (demand (SApp (SLocalUse f) (SIntLit 2))));
     inferenceGroupCaseWithData (Inference.unsignedGroundIndexedIn Nothing)
       "evidence resolved inside a polymorphic local" True ds ps
       (member (SLocalLet f (SLocalLambda x Nothing (demand read)) (SApp (SLocalUse f) (SIntLit 2))))
@@ -2391,20 +2385,19 @@ module MLF.Tests.SharedFrontend where {
     rhs = SLam "dictionary" Nothing (SLam "input" Nothing (SGivenScope ["dictionary"]
       (SCase wanted [SAlternative (SConstructorPattern "CaseDictionary" [Just "method"])
         (SApp (SVar "method") (SVar "input"))])));
-    members = [(,) (Index.fromInt 10) ((,,) "applyDictionary" (Just annotation) rhs)]
+    members = [(Index.fromInt 10, ("applyDictionary", Just annotation, rhs))]
   } in inferenceGroupCaseWithData Inference.groundIndexed
     "signed polymorphic case with lexical evidence" True datatypes [] members;
   groundRecursiveChecks = do {
     let { int = SCon "Int" []; bool = SCon "Bool" [];
       sig = \ty -> Just (SAnnotation [] (SArrow int ty));
       peer = \i -> SGlobal (Index.fromInt i) "non-authoritative hint";
-      member = \i name annotation rhs -> (,) (Index.fromInt i) ((,,) name annotation
-        (SDeclScope [Index.fromInt (i + 100)] (SLam "x" Nothing (rhs (peer (i + 100))))));
+      member = \i name annotation rhs -> (Index.fromInt i, (name, annotation, SDeclScope [Index.fromInt (i + 100)] (SLam "x" Nothing (rhs (peer (i + 100))))));
       choose = \yes no -> SApp (SApp (SApp (SPrimitive PIfThenElse) (SBoolLit True)) yes) no;
       left = member 20 "left" (sig int) (\x -> choose (SIntLit 7) (SApp (peer 10) x));
       right = member 10 "right" (sig int) (\x -> SApp (peer 20) x);
       self = member 40 "self" (sig int) (\x -> choose x (SApp (peer 40) x));
-      a = XTyVar 50; poly = [(,,) (Index.fromInt 3) "identity" (XForall a XBot (XArrow (XVar a) (XVar a)))];
+      a = XTyVar 50; poly = [(Index.fromInt 3, "identity", XForall a XBot (XArrow (XVar a) (XVar a)))];
       imported = member 10 "right" (sig int) (\x -> SApp (peer 3) (SApp (peer 20) x));
       wrong = member 10 "right" (sig bool) (\x -> SApp (peer 20) x);
       mixed = member 10 "right" Nothing (\x -> SApp (peer 20) x);
@@ -2450,10 +2443,8 @@ module MLF.Tests.SharedFrontend where {
       (Inference.prepareIndexedGroup [] [] [wrong,left]);
     check "recursive ground rejects a mismatched peer"
       (isLeft (Inference.groundRecursiveIndexed [] [wrong,left] (snd invalid)));
-    check "recursive ground keeps ordinary error" (case (,)
-      (Inference.finishOpenGroup (fst invalid) (map snd [wrong,left]) (snd invalid))
-      (Inference.compileOpenGroupIndexed "control" [] [] [wrong,left]) of {
-        (,) (Left expected) (Left actual) -> eqString expected actual;
+    check "recursive ground keeps ordinary error" (case (Inference.finishOpenGroup (fst invalid) (map snd [wrong,left]) (snd invalid), Inference.compileOpenGroupIndexed "control" [] [] [wrong,left]) of {
+        (Left expected, Left actual) -> eqString expected actual;
         _ -> False
       })
   };
@@ -2487,17 +2478,17 @@ module MLF.Tests.SharedFrontend where {
       scopes = Modules.resolvedValueScopesIn resolved modules;
       reads = Dependency.fileLastDeclarationOccurrences;
       bind = Surface.bindIndexedMembersWith (Dependency.occurrenceGlobalIds reads) };
-    (,) planned _ <- recursiveRight (label ++ " plan")
+    (planned, _) <- recursiveRight (label ++ " plan")
       (Source.prepareResolvedSourcePlan values M.empty [] [] [] [] scopes []);
     original <- case planned of { Just plan -> ioReturn plan; Nothing -> panic (label ++ " lacks a resolved plan") };
-    (,) plan open <- recursiveRight (label ++ " query plan")
+    (plan, open) <- recursiveRight (label ++ " query plan")
       (Source.protectedQueryPlanReading Dependency.fileDeclarationOccurrences original M.empty);
     contracts <- recursiveRight (label ++ " initial contracts") (Source.initialContracts plan M.empty M.empty);
-    (,) checked steps <- recursiveRight (label ++ " open contracts") (open contracts);
-    (,) owners prepare <- case steps of {
+    (checked, steps) <- recursiveRight (label ++ " open contracts") (open contracts);
+    (owners, prepare) <- case steps of {
       [step] -> ioReturn step; _ -> panic (label ++ " must be one source SCC")
     };
-    (,) slots prepared <- recursiveRight (label ++ " prepared slots") (do {
+    (slots, prepared) <- recursiveRight (label ++ " prepared slots") (do {
       group <- prepare checked;
       Source.slotPreparedWith (Dependency.fileLastValueOccurrences False) checked owners group
     });
@@ -2516,11 +2507,11 @@ module MLF.Tests.SharedFrontend where {
       } };
     check (label ++ " closed inputs") (null parameters);
     env <- recursiveRight (label ++ " environment") (Open.environment datatypes);
-    (,) route actual <- recursiveRight (label ++ " file compile")
+    (route, actual) <- recursiveRight (label ++ " file compile")
       (Inference.compileFileGroupRoutingIn (,) env bind "mixed-source-control" parameters datatypes members);
     check (label ++ " selected route") (expectedRoute route);
     _ <- recursiveRight (label ++ " validate prepared fragment") (Source.validatePreparedOpen slots prepared actual);
-    (,) external lowered <- recursiveRight (label ++ " prepare ordinary")
+    (external, lowered) <- recursiveRight (label ++ " prepare ordinary")
       (Inference.prepareIndexedGroupIn (Just env) bind parameters datatypes members);
     ordinary <- recursiveRight (label ++ " ordinary") (Inference.finishOpenGroup external (map snd members) lowered);
     check (label ++ " exact exports and recursive knot") (types actual && types ordinary && knot actual && knot ordinary);
@@ -2540,7 +2531,7 @@ module MLF.Tests.SharedFrontend where {
       globals = M.singleton 3 (Inference.GroundImport (XName 0 "poly") ty);
       call = \body -> SApp (SGlobal (Index.fromInt 3) "wrong") body;
       body = SLam "x" Nothing (foldl (\body _ -> call body) (SVar "x") (range 0 255)) };
-    (,,) template actual inferred <- recursiveRight "nested ground uses"
+    (template, actual, inferred) <- recursiveRight "nested ground uses"
       (Inference.groundInfer globals M.empty (Inference.GroundState 0 IM.empty IM.empty 1) body);
     wanted <- recursiveRight "nested ground target"
       (Inference.groundType M.empty (XArrow (XCon "Int" []) (XCon "Int" [])));
@@ -2556,8 +2547,8 @@ module MLF.Tests.SharedFrontend where {
   };
   monomorphicGroupChecks = do {
     let { int = SCon "Int" []; bool = SCon "Bool" []; arrow = SArrow int int;
-      row = \ty body -> [(,) (Index.fromInt 10) ((,,) "function" (Just (SAnnotation [] ty)) body)];
-      unsigned = \body -> [(,) (Index.fromInt 10) ((,,) "function" Nothing body)];
+      row = \ty body -> [(Index.fromInt 10, ("function", Just (SAnnotation [] ty), body))];
+      unsigned = \body -> [(Index.fromInt 10, ("function", Nothing, body))];
       add = \a b -> SApp (SApp (SPrimitive PAddInt) a) b;
       identity = SLam "x" Nothing (SVar "x") };
     monomorphicGroupCase "signed primitive lambda" True []
@@ -2573,15 +2564,15 @@ module MLF.Tests.SharedFrontend where {
     monomorphicGroupCase "signed local shadowing" True []
       (row arrow (SLam "x" Nothing (SLet "x" (SIntLit 4) (SVar "x"))));
     monomorphicGroupCase "signed resolved import ignores hint" True
-      [(,,) (Index.fromInt 3) "outside" (XCon "Int" [])]
+      [(Index.fromInt 3, "outside", XCon "Int" [])]
       (row arrow (SLam "x" Nothing (add (SVar "x") (SGlobal (Index.fromInt 3) "wrong-hint"))));
     monomorphicGroupCase "signed named import is shadowed locally" True
-      [(,,) (Index.fromInt 3) "x" (XCon "Int" [])]
+      [(Index.fromInt 3, "x", XCon "Int" [])]
       (row arrow identity);
     monomorphicGroupCase "polymorphic annotation uses solver" False []
       (row (SForall Flexible "a" SBottom (SArrow (STVar "a") (STVar "a"))) identity);
     monomorphicGroupCase "unsigned declaration uses solver" False []
-      [(,) (Index.fromInt 10) ((,,) "function" Nothing identity)];
+      [(Index.fromInt 10, ("function", Nothing, identity))];
     monomorphicGroupCase "inferred primitive lambda" True []
       (unsigned (SLam "x" Nothing (add (SVar "x") (SIntLit 7))));
     monomorphicGroupCase "inferred two arguments" True []
@@ -2590,7 +2581,7 @@ module MLF.Tests.SharedFrontend where {
       (unsigned (SDeclScope [Index.fromInt 12]
         (SLam "x" Nothing (add (SGlobal (Index.fromInt 12) "wrong") (SIntLit 1)))));
     monomorphicGroupCase "inferred closed global" True
-      [(,,) (Index.fromInt 3) "outside" (XArrow (XCon "Int" []) (XCon "Int" []))]
+      [(Index.fromInt 3, "outside", XArrow (XCon "Int" []) (XCon "Int" []))]
       (unsigned (SLam "x" Nothing (SApp (SGlobal (Index.fromInt 3) "wrong") (SVar "x"))));
     monomorphicGroupCase "inferred literal" True [] (unsigned (SIntLit 7));
     monomorphicGroupCase "inferred boolean" True [] (unsigned (SBoolLit True));
@@ -2626,25 +2617,25 @@ module MLF.Tests.SharedFrontend where {
     }) bad;
     let { entry = Artifact.definitionName "entry-control" (Modules.Entity "Main" "<crate-entry>" Modules.Value);
       plain = XCon "Int" []; legacy = XForall (XTyVar 1) XBot plain;
-      iface = \bindings -> Artifact.CrateInterface "entry-control" [] ["Main"] [(,) "Main" []]
-        [(,) "Main" []] [] [] [] [] bindings entry "checked" (map (\binding -> (,) (fst binding) False) bindings)
+      iface = \bindings -> Artifact.CrateInterface "entry-control" [] ["Main"] [("Main", [])]
+        [("Main", [])] [] [] [] [] bindings entry "checked" (map (\binding -> (fst binding, False)) bindings)
         Modules.emptyFrontendMetadata;
-      bindings = [(,) entry plain, (,) "select_legacy" legacy];
-      available = M.fromList compareString [(,) entry ((,) (XName 0 "main") plain),
-        (,) "select_legacy" ((,) (XName 2 "legacy") legacy)];
+      bindings = [(entry, plain), ("select_legacy", legacy)];
+      available = M.fromList compareString [(entry, (XName 0 "main", plain)),
+        ("select_legacy", (XName 2 "legacy", legacy))];
       root = iface bindings };
     check "direct entry preserves legacy import adaptation rejection"
       (isLeft (Artifact.linkEntry 3 [root] root available entry));
-    let { ordinary = iface [(,) entry plain]; value = M.fromList compareString [(,) entry ((,) (XName 0 "main") plain)] };
+    let { ordinary = iface [(entry, plain)]; value = M.fromList compareString [(entry, (XName 0 "main", plain))] };
     check "direct entry accepts checked closed monotype"
       (case Artifact.linkEntry 3 [ordinary] ordinary value entry of { Right (XVarTerm n) -> X.nameId n == 0; _ -> False });
     check "direct entry rejects import type mismatch"
-      (isLeft (Artifact.linkEntry 3 [ordinary] ordinary (M.fromList compareString [(,) entry ((,) (XName 0 "main") (XCon "Bool" []))]) entry));
+      (isLeft (Artifact.linkEntry 3 [ordinary] ordinary (M.fromList compareString [(entry, (XName 0 "main", XCon "Bool" []))]) entry));
     let { variable = XTyVar 5;
       scheme = XForall variable XBot
         (XArrow (XCon "Dict_Eq" [XVar variable]) (XArrow (XVar variable) (XCon "Bool" [])));
-      polymorphic = iface [(,) entry scheme];
-      polyValue = M.fromList compareString [(,) entry ((,) (XName 0 "same") scheme)] };
+      polymorphic = iface [(entry, scheme)];
+      polyValue = M.fromList compareString [(entry, (XName 0 "same", scheme))] };
     check "direct entry retains quantified dictionary arguments"
       (case Artifact.linkEntry 3 [polymorphic] polymorphic polyValue entry of {
         Right (XVarTerm name) -> X.nameId name == 0;
@@ -2653,14 +2644,14 @@ module MLF.Tests.SharedFrontend where {
   };
   sourceCandidateChecks = do {
     let { int = SCon "Int" [];
-      klass = SClassDecl "Probe" [(,) "a" Star] [] [(,) "probe" (SArrow (STVar "a") int)];
-      instanceValue = SInstanceDecl [] [] "Probe" [int] [(,) "probe" (SLam "x" Nothing (SVar "x"))];
-      members = [(,,) "plain" Nothing (SLam "x" Nothing (SApp (SApp (SPrimitive PAddInt) (SVar "x")) (SIntLit 1))),
-        (,,) "overloaded" Nothing (SLam "x" Nothing (SApp (SVar "probe") (SVar "x")))];
+      klass = SClassDecl "Probe" [("a", Star)] [] [("probe", SArrow (STVar "a") int)];
+      instanceValue = SInstanceDecl [] [] "Probe" [int] [("probe", SLam "x" Nothing (SVar "x"))];
+      members = [("plain", Nothing, SLam "x" Nothing (SApp (SApp (SPrimitive PAddInt) (SVar "x")) (SIntLit 1))),
+        ("overloaded", Nothing, SLam "x" Nothing (SApp (SVar "probe") (SVar "x")))];
       scope = IntSet.fromList [0] };
     planned <- recursiveRight "candidate-demand source plan"
-      (Source.prepareSourcePlan M.empty [] [klass] [(,) "probeInt" instanceValue]
-        (M.fromList compareString [(,) "plain" scope,(,) "overloaded" scope]) [scope] members);
+      (Source.prepareSourcePlan M.empty [] [klass] [("probeInt", instanceValue)]
+        (M.fromList compareString [("plain", scope),("overloaded", scope)]) [scope] members);
     plan <- case planned of { Just value -> ioReturn value; Nothing -> panic "candidate-demand source plan fallback" };
     dictionary <- case M.lookup compareString "Probe" (Classes.inventoryOrdinaryRegistry (Source.planInventory plan)) of {
       Just value -> ioReturn value; Nothing -> panic "candidate-demand dictionary missing"
@@ -2679,9 +2670,9 @@ module MLF.Tests.SharedFrontend where {
     check "open group owner uses exact framing"
       (eqString (Separate.compactOpenGroupName "c" ["a","b"])
         "16:MLF-OPEN-GROUP-31:c20:8:3:raw1:a8:3:raw1:b");
-    let { owners = map (\((,) crate members) -> Separate.compactOpenGroupName crate members)
-          [(,) "c" ["a","b"],(,) "c" ["a","c"],(,) "c" ["a1:b"],
-           (,) "c" ["ab"],(,) "c1:a" ["b"],(,) "d" ["a","b"],(,) "λ" ["a",""]] };
+    let { owners = map (\(crate, members) -> Separate.compactOpenGroupName crate members)
+          [("c", ["a","b"]),("c", ["a","c"]),("c", ["a1:b"]),
+           ("c", ["ab"]),("c1:a", ["b"]),("d", ["a","b"]),("λ", ["a",""])] };
     check "open group owner retains crate, full membership, boundaries and Unicode"
       (length (nubBy eqString owners) == length owners);
     check "open group owner canonicalizes member order"
@@ -2704,7 +2695,7 @@ module MLF.Tests.SharedFrontend where {
       finished group fragment bindings = Wire.VNode 427 [Wire.VText group,Wire.VText fragment,
         Structure.toList (Structure.toPair Structure.toText Structure.toText) bindings];
       preparedBase = prepared ["a"] "body" "lowered" ["metadata"];
-      finishBase = finished "g" "h" [(,) "a" "d"];
+      finishBase = finished "g" "h" [("a", "d")];
       inventory fields = Wire.VNode 422 (map Wire.VText fields);
       scope fields edges = Wire.VNode 423 [inventory fields,
         Structure.toList (Structure.toPair Structure.toText Structure.toText) edges];
@@ -2721,7 +2712,7 @@ module MLF.Tests.SharedFrontend where {
       "25:MLF-FINISH-RECEIPT-TEXT-11:g1:h1:11:a1:d";
     literal "scope inventory fixed framing" (inventory ["a","bc"])
       "26:MLF-SCOPE-INVENTORY-TEXT-11:21:a2:bc";
-    literal "scope dependencies fixed framing" (scope ["a"] [(,) "k" "h"])
+    literal "scope dependencies fixed framing" (scope ["a"] [("k", "h")])
       "22:MLF-SCOPE-READS-TEXT-11:11:a1:11:k1:h";
     let { variants = [preparedBase,prepared [] "body" "lowered" ["metadata"],
           prepared [""] "body" "lowered" ["metadata"],
@@ -2731,12 +2722,12 @@ module MLF.Tests.SharedFrontend where {
           prepared ["a"] "body" "lowered" ["meta","data"],
           prepared ["a"] "body" "lowered" ["meta4:data"],
           prepared ["a"] ("λ" ++ stringFromCode 0 ++ stringFromCode 128512) "lowered" ["metadata"],
-          finishBase,finished "h" "g" [(,) "a" "d"],finished "g" "h" [(,) "d" "a"],
+          finishBase,finished "h" "g" [("a", "d")],finished "g" "h" [("d", "a")],
           inventory [],inventory [""],inventory ["a","bc"],inventory ["ab","c"],
           inventory ["bc","a"],inventory ["λ" ++ stringFromCode 0 ++ stringFromCode 128512],
-          scope [] [],scope ["a"] [],scope ["a"] [(,) "k" "h"],
-          scope ["a"] [(,) "k" "changed"],scope ["b"] [(,) "k" "h"],
-          scope ["a"] [(,) "k" "h",(,) "j" "i"],scope ["a"] [(,) "j" "i",(,) "k" "h"]] };
+          scope [] [],scope ["a"] [],scope ["a"] [("k", "h")],
+          scope ["a"] [("k", "changed")],scope ["b"] [("k", "h")],
+          scope ["a"] [("k", "h"),("j", "i")],scope ["a"] [("j", "i"),("k", "h")]] };
     hashes <- mapM (\value -> CrateGraph.hashRebuiltValue value >>= recursiveRight "rebuilt hash") variants;
     check "rebuilt hashes retain domains, list boundaries, order and Unicode"
       (length (nubBy eqString hashes) == length variants);
@@ -2752,9 +2743,9 @@ module MLF.Tests.SharedFrontend where {
     scopeExpected <- QueryGraph.hashValue unknownScope >>= recursiveRight "ordinary scope shape";
     scopeActual <- CrateGraph.hashRebuiltValue unknownScope >>= recursiveRight "fallback scope shape";
     check "non-text scope shape retains ordinary encoding" (eqString scopeExpected scopeActual);
-    first <- CrateGraph.hashRebuiltCached Nothing (scope ["a"] [(,) "k" "h"])
+    first <- CrateGraph.hashRebuiltCached Nothing (scope ["a"] [("k", "h")])
       >>= recursiveRight "initial scope hash";
-    repeated <- CrateGraph.hashRebuiltCached (snd first) (scope ["a"] [(,) "k" "h"])
+    repeated <- CrateGraph.hashRebuiltCached (snd first) (scope ["a"] [("k", "h")])
       >>= recursiveRight "repeated scope hash";
     check "exact scope reuses validated digest" (eqString (fst first) (fst repeated));
     mapM_ (\value -> do {
@@ -2762,7 +2753,7 @@ module MLF.Tests.SharedFrontend where {
       changed <- CrateGraph.hashRebuiltCached (snd repeated) value >>= recursiveRight "changed scope cached hash";
       check "scope memo preserves changed metadata and dependency hashes"
         (eqString fresh (fst changed) && not (eqString (fst repeated) (fst changed)))
-    }) [scope ["b"] [(,) "k" "h"],scope ["a"] [(,) "k" "new"],
+    }) [scope ["b"] [("k", "h")],scope ["a"] [("k", "new")],
         scope ["a"] [],inventory ["a"],unknownScope];
     invalidCached <- CrateGraph.hashRebuiltCached (snd repeated)
       (Wire.VNode 423 [inventory ["a"],Wire.VNode 1 [Wire.VNode (-1) []]]);
@@ -2774,7 +2765,7 @@ module MLF.Tests.SharedFrontend where {
   declarationInventoryChecks = do {
     let { names = ["z", "alpha", "a", "last"];
       equation name = P.Equation name [] Nothing (SIntLit 1);
-      declarations ns = map (\name -> (,,) name Nothing (SIntLit 1)) ns;
+      declarations ns = map (\name -> (name, Nothing, SIntLit 1)) ns;
       moduleFor ns ds cs = SourceModule "Inventory.hs" (Just "Inventory") Nothing
         [] ds cs [] (declarations ns) Nothing SharedHaskellV1 emptySourceFrontendDecls;
       duplicate result = case result of {
@@ -2783,7 +2774,7 @@ module MLF.Tests.SharedFrontend where {
       } };
     grouped <- recursiveRight "distinct declaration inventory" (P.groupValues (map equation names));
     check "group inventory preserves source order"
-      (eqList eqString (map (\((,,) name _ _) -> name) grouped) names);
+      (eqList eqString (map (\(name, _, _) -> name) grouped) names);
     check "separated equations retain their duplicate diagnostic"
       (case P.groupValues (map equation ["z", "a", "z"]) of {
         Left message -> eqString message "function equations must be contiguous; duplicate value declaration";
@@ -2795,7 +2786,7 @@ module MLF.Tests.SharedFrontend where {
       });
     let { open = Just (SAnnotation ["a"] (STVar "a"));
           raw rhs = SourceModule "Inventory.hs" (Just "Inventory") Nothing [] [] [] []
-            [(,,) "f" open rhs] Nothing SharedHaskellV1 emptySourceFrontendDecls };
+            [("f", open, rhs)] Nothing SharedHaskellV1 emptySourceFrontendDecls };
     check "preconstructed recursive group requires a closed signature"
       (case P.validateSharedModule (raw (SVar "f")) of {
         Left message -> eqString message "recursive definition f requires an explicit closed signature";
@@ -2831,19 +2822,19 @@ module MLF.Tests.SharedFrontend where {
       (duplicate (Modules.locals (moduleFor [] [thing] [SClassDecl "Thing" [] [] []])));
     check "method and value share the term namespace"
       (duplicate (Modules.locals (moduleFor ["method"] []
-        [SClassDecl "Class" [] [] [(,) "method" (STVar "a")]])))
+        [SClassDecl "Class" [] [] [("method", STVar "a")]])))
   };
   -- Unified infix parser + fixity resolver equivalence checks. The 21 shared
   -- value operators plus (:) must preserve exact precedence, associativity,
   -- call-site spans, residual tokens and non-associative comparison errors.
   precedenceParserChecks :: IO ();
   precedenceParserChecks = let {
-    at choices = Parsing.pMap (\((,) location operator) a b ->
+    at choices = Parsing.pMap (\(location, operator) a b ->
       SApp (SApp (SCallSite (P.operatorLeaf operator) location
         (SVar (P.sourceOperatorName operator))) a) b)
       (Parsing.pTry (do {
-        (,) location name <- P.operatorReferenceSpan;
-        if elem eqString (P.referenceLeaf name) choices then Parsing.pPure ((,) location name) else Parsing.pFail "operator at another precedence"
+        (location, name) <- P.operatorReferenceSpan;
+        if elem eqString (P.referenceLeaf name) choices then Parsing.pPure (location, name) else Parsing.pFail "operator at another precedence"
       }));
     product = Parsing.pChainl P.operand (at ["*","/","%"]);
     sum = Parsing.pChainl product (at ["+","-"]);
@@ -2854,18 +2845,18 @@ module MLF.Tests.SharedFrontend where {
     level4 = do {
       first <- joined;
       rest <- Parsing.pMany (do {
-        (,) location op <- Parsing.pTry (do {
-          (,) location op <- P.operatorReferenceSpan;
+        (location, op) <- Parsing.pTry (do {
+          (location, op) <- P.operatorReferenceSpan;
           if elem eqString (P.referenceLeaf op) level4Ops
-          then Parsing.pPure ((,) location op)
+          then Parsing.pPure (location, op)
           else Parsing.pFail "operator at another precedence"
         });
         value <- joined;
-        Parsing.pPure ((,,) location op value)
+        Parsing.pPure (location, op, value)
       });
-      when (length rest > 1 && any (\((,,) _ op _) -> elem eqString (P.referenceLeaf op) comparisons) rest)
+      when (length rest > 1 && any (\(_, op, _) -> elem eqString (P.referenceLeaf op) comparisons) rest)
         (Parsing.pFail "ambiguous use of a non-associative comparison operator");
-      Parsing.pPure (foldl (\left ((,,) _ op right) -> P.namedOperator op left right) first rest)
+      Parsing.pPure (foldl (\left (_, op, right) -> P.namedOperator op left right) first rest)
     };
     conjunction = Parsing.pChainr level4 (at ["&&"]);
     disjunction = Parsing.pChainr conjunction (at ["||"]);
@@ -2877,10 +2868,10 @@ module MLF.Tests.SharedFrontend where {
       tokens = zipWith (\index word -> Lexer.Token word 3 (index * 5) 3 (index * 5 + stringLength word))
         (range 1 (length spellings)) spellings;
       start = Parsing.initialParseState "Prec.hs" tokens (Lexer.Token "" 4 1 4 1) SharedHaskellV1 "Prec" "pkg"
-    } in case (,) (Parsing.pRun fullRef start) (Parsing.pRun P.surfaceInfixExpr start) of {
-      (,) (Parsing.PSuccess a end used) (Parsing.PSuccess b next more) ->
+    } in case (Parsing.pRun fullRef start, Parsing.pRun P.surfaceInfixExpr start) of {
+      (Parsing.PSuccess a end used, Parsing.PSuccess b next more) ->
         used == more && sameState end next && SourceEquality.eqSExprBits a b;
-      (,) (Parsing.PFailure a end used) (Parsing.PFailure b next more) ->
+      (Parsing.PFailure a end used, Parsing.PFailure b next more) ->
         used == more && sameState end next &&
         (eqString a b ||
           (eqString a "ambiguous use of a non-associative comparison operator" &&
@@ -2914,10 +2905,10 @@ module MLF.Tests.SharedFrontend where {
       tokens = zipWith (\col spelling -> Lexer.Token spelling 3 col 3 (col + stringLength spelling))
         (range 1 (length spellings)) spellings;
       state = Parsing.initialParseState "App.hs" tokens (Lexer.Token "" 4 1 4 1) syntax "App" "pkg"
-    } in case (,) (Parsing.pRun expected state) (Parsing.pRun actual state) of {
-      (,) (Parsing.PSuccess a end used) (Parsing.PSuccess b next more) ->
+    } in case (Parsing.pRun expected state, Parsing.pRun actual state) of {
+      (Parsing.PSuccess a end used, Parsing.PSuccess b next more) ->
         used == more && sameState end next && SourceEquality.eqSExpr a b;
-      (,) (Parsing.PFailure a end used) (Parsing.PFailure b next more) ->
+      (Parsing.PFailure a end used, Parsing.PFailure b next more) ->
         used == more && sameState end next && eqString a b;
       _ -> False
     };
@@ -2947,14 +2938,13 @@ module MLF.Tests.SharedFrontend where {
               (concatStringList (replicate 65536 glyph))));
       ascii = texts "a"; multibyte = texts (stringFromCode 128512) };
     check "source geometry charges UTF-8 bytes independently of node count" (case
-      (,) (Source.smallFinalValue ascii) (Source.smallFinalValue multibyte) of {
-        (,) (Just False) Nothing -> True; _ -> False });
+      (Source.smallFinalValue ascii, Source.smallFinalValue multibyte) of {
+        (Just False, Nothing) -> True; _ -> False });
     check "full graph admits the shared ASCII and multibyte trees"
       (all (\raw -> isRight (Wire.planGraph Wire.defaultLimits [raw])) [ascii,multibyte]);
     check "legacy task-list geometry preserves its four-unit scalar budget"
-      (case (,) (Source.smallFinalTasks [(,,) 1 False [Wire.VText "x"]] 5 1 False)
-                (Source.smallFinalTasks [(,,) 1 False [Wire.VText "x"]] 4 1 False) of {
-        (,) (Just False) Nothing -> True; _ -> False })
+      (case (Source.smallFinalTasks [(1, False, [Wire.VText "x"])] 5 1 False, Source.smallFinalTasks [(1, False, [Wire.VText "x"])] 4 1 False) of {
+        (Just False, Nothing) -> True; _ -> False })
   };
   mlfHeader :: String;
   mlfHeader = "-- mlf:syntax mlf-haskell-v1\n";
@@ -2992,7 +2982,7 @@ module MLF.Tests.SharedFrontend where {
     let {
       parseExpr = P.parseExprWithProfile MlfHaskellV1 "script.emlf";
       primScope = case Modules.standaloneBuiltinScope [] of {
-        Right ((,,) _ env _) -> env;
+        Right (_, env, _) -> env;
         Left _ -> Modules.emptyInterface
       };
       resolveMlfExpr text = do {
@@ -3116,13 +3106,13 @@ module MLF.Tests.SharedFrontend where {
     -- Independently tabulate the contract, then inspect the post-resolution
     -- tree for every pair. A negative direction associates left, zero is
     -- non-associative.
-    levels = [(,,) 9 1 ["."],(,,) 9 (-1) ["%%"],(,,) 7 (-1) ["*","/","%"],
-      (,,) 6 (-1) ["+","-"],(,,) 6 1 ["<>"],(,,) 5 1 [":","++"],
-      (,,) 4 0 ["==","/=","<","<=",">",">="],(,,) 4 (-1) ["<$>","<*>","<$","*>","<*"],
-      (,,) 3 1 ["&&"],(,,) 2 1 ["||"],(,,) 1 (-1) [">>=",">>"],(,,) 0 1 ["$"]];
-    operators = concatMap (\((,,) p d ns) -> map (\n -> (,,) (p :: Int) (d :: Int) n) ns) levels;
+    levels = [(9, 1, ["."]),(9, (-1), ["%%"]),(7, (-1), ["*","/","%"]),
+      (6, (-1), ["+","-"]),(6, 1, ["<>"]),(5, 1, [":","++"]),
+      (4, 0, ["==","/=","<","<=",">",">="]),(4, (-1), ["<$>","<*>","<$","*>","<*"]),
+      (3, 1, ["&&"]),(2, 1, ["||"]),(1, (-1), [">>=",">>"]),(0, 1, ["$"])];
+    operators = concatMap (\(p, d, ns) -> map (\n -> ((p :: Int), (d :: Int), n)) ns) levels;
     primScope = case Modules.standaloneBuiltinScope [] of {
-      Right ((,,) _ env _) -> env;
+      Right (_, env, _) -> env;
       Left _ -> Modules.emptyInterface
     };
     customDot = Modules.Entity "Test" "." Modules.Value;
@@ -3136,9 +3126,9 @@ module MLF.Tests.SharedFrontend where {
         Modules.Entity "Test" "c" Modules.Value]);
     testFixities = M.union Modules.compareEntity
       (M.fromList Modules.compareEntity
-         [(,) customDot (InfixRight 9), (,) customSemi (InfixRight 6), (,) customFmap (InfixLeft 4)])
+         [(customDot, InfixRight 9), (customSemi, InfixRight 6), (customFmap, InfixLeft 4)])
       Modules.builtinEntityFixities;
-    agrees ((,,) p d op) ((,,) q e next) = let {
+    agrees (p, d, op) (q, e, next) = let {
       expected = if p > q then (-1) else if p < q then 1 else if d == e then d else 0
     } in case bindEither (P.parseExprWithProfile MlfHaskellV1 "fixity" ("a " ++ op ++ " b " ++ next ++ " c"))
            (Modules.resolveMlfInfixExpr testEnv testFixities) of {
@@ -3176,7 +3166,7 @@ module MLF.Tests.SharedFrontend where {
     let {
       parseExpr = P.parseExprWithProfile MlfHaskellV1 "p";
       primScope = case Modules.standaloneBuiltinScope [] of {
-        Right ((,,) _ env _) -> env;
+        Right (_, env, _) -> env;
         Left _ -> Modules.emptyInterface
       };
       mDot = Modules.Entity "M" "." Modules.Value;
@@ -3194,16 +3184,15 @@ module MLF.Tests.SharedFrontend where {
              Modules.Entity "Test" "g" Modules.Value, Modules.Entity "Test" "x" Modules.Value]));
       checkFixities = M.union Modules.compareEntity
         (M.fromList Modules.compareEntity
-           [(,) tDot (InfixRight 9), (,) mDot (InfixRight 9),
-            (,) tSemi (InfixRight 6), (,) tFmap (InfixLeft 4)])
+           [(tDot, InfixRight 9), (mDot, InfixRight 9),
+            (tSemi, InfixRight 6), (tFmap, InfixLeft 4)])
         Modules.builtinEntityFixities;
       resolveExpr text = bindEither (parseExpr text) (Modules.resolveMlfInfixExpr checkEnv checkFixities)
     };
     check "qualified operator span and dotted leaf" (case resolveExpr "f M.. g" of {
       Right (SApp (SApp (SCallSite "." (SourceSpan _ _ "p" 1 3 1 6) (SVar "M..")) _) _) -> True; _ -> False });
-    check "prefix and section preserve the actual operator spelling" (case (,) (parseExpr "(A.B.<.>)") (resolveExpr "(M.%% 3)") of {
-      (,) (Right (SCallSite "<.>" (SourceSpan _ _ _ 1 2 1 9) (SVar "A.B.<.>")))
-        (Right (SLam _ _ (SApp (SApp (SCallSite "%%" (SourceSpan _ _ _ 1 2 1 6) (SVar "M.%%")) _) _))) -> True; _ -> False });
+    check "prefix and section preserve the actual operator spelling" (case (parseExpr "(A.B.<.>)", resolveExpr "(M.%% 3)") of {
+      (Right (SCallSite "<.>" (SourceSpan _ _ _ 1 2 1 9) (SVar "A.B.<.>")), Right (SLam _ _ (SApp (SApp (SCallSite "%%" (SourceSpan _ _ _ 1 2 1 6) (SVar "M.%%")) _) _))) -> True; _ -> False });
     check "ordinary and qualified dots" (all (\s -> isRight (parseExpr s))
       ["Just . f", "M.f", "(M.<$>)","(M..)","x M.<$> y","(1 M.%%)","((1+2) *)"]);
     check "ambiguous operators and malformed sections"
@@ -3291,7 +3280,7 @@ module MLF.Tests.SharedFrontend where {
     case shadowStackResult of {
       Right c -> groundLocalInt "shared shadowed (==) keeps bare level-4 HasCallStack vs prefix (==)" (C.compiledTerm c) 42;
       Left err -> check (C.prettyError err) False };
-    let { lib = M.singleton "Ops" ((,) "Ops.emlf" (mlfHeader ++ "module Ops where { x %% y = x - y; (.) f g x = f (g x) }"));
+    let { lib = M.singleton "Ops" ("Ops.emlf", mlfHeader ++ "module Ops where { x %% y = x - y; (.) f g x = f (g x) }");
           compile text = C.compileModulesWithPrelude ImplicitPrelude lib "Main.emlf" (mlfHeader ++ text) };
     scoped <- compile "module Main where { import qualified Ops as Q; main = ((+ 1) Q.. (10 Q.%%)) 3 }";
     case scoped of {
@@ -3308,7 +3297,7 @@ module MLF.Tests.SharedFrontend where {
           client = "module Main where { import Ops (Box(..), Join((<>),(%%),(<.>))); main = case (Box <> Box) %% (Box <.> Box) of { Box -> 42 } }" };
     lib <- recursiveRight "parse operator class" (parse "Ops" producer);
     builtin <- recursiveRight "builtin dependency" Artifact.builtinPrelude;
-    let { base = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface builtin)] };
+    let { base = [("/builtin/prelude.mlfci", Artifact.objectInterface builtin)] };
     built <- Session.compileSourceRoot Session.MemoryQueries NoImplicitPrelude "ops" "" [lib] base;
     root <- recursiveRight "build operator interface" (mapLeft C.prettyError built);
     let { object = Session.rootObject root; iface = Artifact.objectInterface object };
@@ -3321,13 +3310,13 @@ module MLF.Tests.SharedFrontend where {
     check "sealed operator interface round-trip" (Artifact.sameInterface iface admitted);
     entry <- recursiveRight "parse importing client" (parse "Main" client);
     imported <- Session.compileSourceRoot Session.MemoryQueries NoImplicitPrelude "client" "Main" [entry]
-      ((,) "/ops.mlfci" admitted : base);
+      (("/ops.mlfci", admitted) : base);
     result <- recursiveRight "compile exclusively against sealed imports" (mapLeft C.prettyError imported);
     term <- recursiveRight "link imported operator dictionaries" (Artifact.linkObjects [Session.rootObject result,object,builtin] "client");
     groundLocalInt "call imported operator methods" term 42;
     check "metadata rejects reserved structural methods" (all (\name ->
-      isLeft (Storage.admit [Storage.AdmitMethods [(,) name (STVar "a")]]) &&
-      isLeft (Storage.admit [Storage.AdmitMethodNames [(,) name (SIntLit 0)]]) &&
+      isLeft (Storage.admit [Storage.AdmitMethods [(name, STVar "a")]]) &&
+      isLeft (Storage.admit [Storage.AdmitMethodNames [(name, SIntLit 0)]]) &&
       isLeft (P.parseMetadataModule "meta" ("class C a where { (" ++ name ++ ") : a }")))
       ["->","<-","=>","::","..","|","=","\\","~","@",":+:","--"]);
     mapM_ (\param -> do {
@@ -3358,7 +3347,7 @@ module MLF.Tests.SharedFrontend where {
         (bindEither probeObjDecoded (Artifact.decodeBinaryObject probeClosedIface));
       probeClientMod <- recursiveRight ("parse downstream client for " ++ param) (parse "Main" clientSource);
       probeClientBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude ("client-" ++ param) "Main" [probeClientMod]
-        ((,) "/probe.mlfci" probeBinIface : base);
+        (("/probe.mlfci", probeBinIface) : base);
       probeClientRoot <- recursiveRight ("compile downstream client for " ++ param) (mapLeft C.prettyError probeClientBuilt);
       probeLinked <- recursiveRight ("link downstream client for " ++ param)
         (Artifact.linkObjects [Session.rootObject probeClientRoot, probeBinObj, builtin] ("client-" ++ param));
@@ -3566,7 +3555,7 @@ module MLF.Tests.SharedFrontend where {
       isLeft (mlfParse (mlfHeader ++ "1")))
   };
   mlfIdentityChecks = let {
-    profiles = [(,) SharedHaskellV1 201, (,) MetadataSyntax 202, (,) MlfHaskellV1 216];
+    profiles = [(SharedHaskellV1, 201), (MetadataSyntax, 202), (MlfHaskellV1, 216)];
     source name syntax = SourceModule "same.emlf" (Just name) Nothing [] [] [] [] [] Nothing syntax emptySourceFrontendDecls;
     key deps root = SourceCrate.sourceProfileKey (append deps [source "Main" root]);
     graphRead reader node = do {
@@ -3579,8 +3568,8 @@ module MLF.Tests.SharedFrontend where {
     same syntax result = case result of {
       Right actual -> SourceEquality.eqSourceSyntax syntax actual; _ -> False
     };
-    test ((,) syntax tag) = do {
-      mapM_ (\((,) other code) -> check "distinct persisted profiles"
+    test (syntax, tag) = do {
+      mapM_ (\(other, code) -> check "distinct persisted profiles"
         (SourceEquality.eqSourceSyntax syntax other == (tag == code) &&
          SourceEquality.eqSourceModule (source "M" syntax) (source "M" other) == (tag == code))) profiles;
       let { node = Wire.VNode tag [] };
@@ -3614,9 +3603,9 @@ module MLF.Tests.SharedFrontend where {
     };
     case BuiltinContext.prepareFresh "syntax-test" of {
       Right (BuiltinContext.RawPrelude ident count iface term available serial names env values protected contracts
-             ((:) (SourceModule path owner exports imports ds cs ins bs body _ frontend) more)) -> let {
+             (SourceModule path owner exports imports ds cs ins bs body _ frontend : more)) -> let {
         witness = SourceModule path owner exports imports ds cs ins bs body SharedHaskellV1 frontend;
-        altered = BuiltinContext.RawPrelude ident count iface term available serial names env values protected contracts ((:) witness more)
+        altered = BuiltinContext.RawPrelude ident count iface term available serial names env values protected contracts (witness : more)
       } in check "changing only the builtin witness profile invalidates preparation"
         (case BuiltinContext.checkCompilerPrelude altered of {
           Left reason -> eqString reason "prepared Prelude canonical source witness is stale"; Right _ -> False
@@ -3630,7 +3619,7 @@ module MLF.Tests.SharedFrontend where {
       eqString (key [a,b] MlfHaskellV1) (key [b,a] MlfHaskellV1))
   };
   mlfScopeChecks = let {
-    lib = (,) "Lib.emlf" (mlfHeader ++ "module Lib where { data T = T; make = T; bind = 99 }");
+    lib = ("Lib.emlf", mlfHeader ++ "module Lib where { data T = T; make = T; bind = 99 }");
     compile mode = C.compileModulesWithPrelude mode (M.singleton "Lib" lib) "script.emlf";
     typed mode text expected = do {
       result <- compile mode (mlfHeader ++ text);
@@ -3663,7 +3652,7 @@ module MLF.Tests.SharedFrontend where {
     check "headless declaration-only input needs main" (case mlfParse "data T = T" of {
       Right parsed -> isLeft (P.standaloneProgram parsed); _ -> False
     });
-    let { unnamed = M.singleton "Lib" ((,) "Lib.emlf" (mlfHeader ++ "main = 7")) };
+    let { unnamed = M.singleton "Lib" ("Lib.emlf", mlfHeader ++ "main = 7") };
     check "headless source cannot satisfy a named dependency" (case mlfParse "import Lib\nLib.main" of {
       Right root -> isLeft (Modules.loadModuleMap unnamed root); _ -> False
     });
@@ -3683,8 +3672,8 @@ module MLF.Tests.SharedFrontend where {
   };
   mlfAuditChecks :: IO ();
   mlfAuditChecks = let {
-    mainModule = (,) "Main.emlf" (mlfHeader ++ "module Main where { data T = T; make = T; n = 41 }");
-    via = (,) "Via.emlf" (mlfHeader ++ "module Via where { import qualified Main as M; value = M.n }");
+    mainModule = ("Main.emlf", mlfHeader ++ "module Main where { data T = T; make = T; n = 41 }");
+    via = ("Via.emlf", mlfHeader ++ "module Via where { import qualified Main as M; value = M.n }");
     viaOnly = M.singleton "Via" via;
     both = M.insert compareString "Main" mainModule viaOnly;
     root imports expression = mlfHeader ++ imports ++ "\nn = 7\n" ++ expression;
@@ -3707,9 +3696,9 @@ module MLF.Tests.SharedFrontend where {
     owner = Modules.scriptOwner;
     entry name = Artifact.definitionName "script-test" (Modules.Entity name "<crate-entry>" Modules.Value);
     iface names reach entryName = let {
-      bindings = if eqString entryName "" then [] else [(,) entryName (XCon "Int" [])]
-    } in Artifact.CrateInterface "script-test" [] names (map (\n -> (,) n []) names) reach [] [] [] []
-      bindings entryName "checked" (map (\b -> (,) (fst b) False) bindings) Modules.emptyFrontendMetadata
+      bindings = if eqString entryName "" then [] else [(entryName, XCon "Int" [])]
+    } in Artifact.CrateInterface "script-test" [] names (map (\n -> (n, [])) names) reach [] [] [] []
+      bindings entryName "checked" (map (\b -> (fst b, False)) bindings) Modules.emptyFrontendMetadata
   } in do {
     case P.parseModule "Root.emlf" direct of {
       Left message -> check message False;
@@ -3742,10 +3731,10 @@ module MLF.Tests.SharedFrontend where {
     refused both "main = ((\\x -> x) :: Ghost -> Ghost)" "name is not in scope: Ghost";
     check "private owner is not an importable or manifest module name" (isLeft (Separate.validModuleName owner));
     check "only an actual checked entry may own the private module"
-      (isRight (Artifact.validateInterface (iface [owner] [(,) owner [owner]] (entry owner))) &&
-       isLeft (Artifact.validateInterface (iface [owner] [(,) owner []] "")) &&
-       isLeft (Artifact.validateInterface (iface ["Main", owner] [(,) "Main" [], (,) owner []] (entry "Main"))) &&
-       isLeft (Artifact.validateInterface (iface ["Main", owner] [(,) "Main" [owner], (,) owner []] (entry owner))))
+      (isRight (Artifact.validateInterface (iface [owner] [(owner, [owner])] (entry owner))) &&
+       isLeft (Artifact.validateInterface (iface [owner] [(owner, [])] "")) &&
+       isLeft (Artifact.validateInterface (iface ["Main", owner] [("Main", []), (owner, [])] (entry "Main"))) &&
+       isLeft (Artifact.validateInterface (iface ["Main", owner] [("Main", [owner]), (owner, [])] (entry owner))))
   };
   mlfWaveF1aChecks :: IO ();
   mlfWaveF1aChecks = do {
@@ -3843,7 +3832,7 @@ module MLF.Tests.SharedFrontend where {
     };
     paletteMod <- recursiveRight "parse deriving Eq producer" (parseMod "Palette" producerMod);
     builtin <- recursiveRight "builtin dependency for deriving Eq" Artifact.builtinPrelude;
-    let { base = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface builtin)] };
+    let { base = [("/builtin/prelude.mlfci", Artifact.objectInterface builtin)] };
     paletteBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "palette" "" [paletteMod] base;
     paletteRoot <- recursiveRight "build deriving Eq interface" (mapLeft C.prettyError paletteBuilt);
     let { paletteObj = Session.rootObject paletteRoot; paletteIface = Artifact.objectInterface paletteObj };
@@ -3854,7 +3843,7 @@ module MLF.Tests.SharedFrontend where {
     check "sealed deriving Eq interface round-trip" (Artifact.sameInterface paletteIface paletteAdmitted);
     clientParsed <- recursiveRight "parse deriving Eq client" (parseMod "Main" clientMod);
     clientBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "client" "Main" [clientParsed]
-      ((,) "/palette.mlfci" paletteAdmitted : base);
+      (("/palette.mlfci", paletteAdmitted) : base);
     clientRoot <- recursiveRight "compile deriving Eq client against sealed interface" (mapLeft C.prettyError clientBuilt);
     linkedDerived <- recursiveRight "link deriving Eq across crates"
       (Artifact.linkObjects [Session.rootObject clientRoot, paletteObj, builtin] "client");
@@ -4130,19 +4119,20 @@ module MLF.Tests.SharedFrontend where {
     check "deriving Show with >64 matched fields does not drop trailing Show a"
       (case manyFieldsNeg of { Left err -> recursiveContains "no instance or given constraint" (C.prettyError err); _ -> False });
     let {
-      loopClass = SClassDecl "Show" ((:) ((,) "a" Star) []) [] [];
+      loopClass = SClassDecl "Show" [("a", Star)] [] [];
       loopInst =
-        SInstanceDecl ((:) ((,) "a" Star) [])
-          ((:) (SPredicate "Show" ((:) (SCon "[]" ((:) (SCon "[]" ((:) (STVar "a") [])) [])) [])) [])
-          "Show" ((:) (SCon "[]" ((:) (STVar "a") [])) []) [];
+        SInstanceDecl [("a", Star)]
+          [SPredicate "Show" [SCon "[]" [SCon "[]" [STVar "a"]]]]
+          "Show" [SCon "[]" [STVar "a"]] [];
       loopDerived =
-        SInstanceDecl ((:) ((,) "a" Star) [])
-          ((:) (SPredicate "$MLF.Derived" [])
-             ((:) (SPredicate "Show" ((:) (SCon "[]" ((:) (STVar "a") [])) [])) []))
-          "Show" ((:) (SCon "Loop" ((:) (STVar "a") [])) []) []
+        SInstanceDecl [("a", Star)]
+          [ SPredicate "$MLF.Derived" []
+          , SPredicate "Show" [SCon "[]" [STVar "a"]]
+          ]
+          "Show" [SCon "Loop" [STVar "a"]] []
     };
     check "simplifyDerivedInstances fails explicitly when reduction budget is exhausted"
-      (case Surface.simplifyDerivedInstances ((:) loopClass []) ((:) ((,) "Ext" loopInst) []) M.empty ((:) ((,) "Main" loopDerived) []) of {
+      (case Surface.simplifyDerivedInstances [loopClass] [("Ext", loopInst)] M.empty [("Main", loopDerived)] of {
          Left err -> recursiveContains "exceeded reduction limit" err;
          Right _ -> False
        });
@@ -4319,8 +4309,8 @@ module MLF.Tests.SharedFrontend where {
     boxDecl = DataDecl boxTyName ["a"] [ConstructorDecl boxCtorName [Parameter "a"]];
     maybeDecl = DataDecl maybeTyName ["a"]
       [ConstructorDecl nothingCtorName [], ConstructorDecl justCtorName [Parameter "a"]];
-    classDecl = SClassDecl className [(,) "a" Star] []
-      [(,) methodName (SArrow (STVar "a") (STVar "a"))];
+    classDecl = SClassDecl className [("a", Star)] []
+      [(methodName, SArrow (STVar "a") (STVar "a"))];
     intTy = XCon "Int" [];
     synTypes =
       [ STVar "a"
@@ -4337,39 +4327,38 @@ module MLF.Tests.SharedFrontend where {
       , SQualified [SPredicate "Eq" [STVar "a"]] (STVar "a")
       ];
     richMeta = Modules.FrontendMetadata
-      [(,) valEntity (InfixLeft 0), (,) boxCtorEntity (InfixRight 5), (,) fieldEntity (InfixNone 9)]
-      ((:) (TypeSynonymDecl synName [(,) "a" Star] (SCon "Box" [STVar "a"]))
-        (zipWith (\i ty -> TypeSynonymDecl ("Syn" ++ showInt i) [(,) "a" Star] ty) (range 0 11) synTypes))
-      [(,,) boxTyName boxCtorName wrapperNewtype]
-      [(,,) boxTyName boxCtorName ["unBox"]]
-      [(,,) className methodName wrapperDefault]
-      [(,,) boxCtorName [True] wrapperStrict];
+      [(valEntity, InfixLeft 0), (boxCtorEntity, InfixRight 5), (fieldEntity, InfixNone 9)]
+      (TypeSynonymDecl synName [("a", Star)] (SCon "Box" [STVar "a"]) : zipWith (\i ty -> TypeSynonymDecl ("Syn" ++ showInt i) [("a", Star)] ty) (range 0 11) synTypes)
+      [(boxTyName, boxCtorName, wrapperNewtype)]
+      [(boxTyName, boxCtorName, ["unBox"])]
+      [(className, methodName, wrapperDefault)]
+      [(boxCtorName, [True], wrapperStrict)];
     bindings =
-      [(,) valName intTy
-      ,(,) fieldName intTy
-      ,(,) wrapperNewtype intTy
-      ,(,) wrapperDefault intTy
-      ,(,) wrapperStrict intTy];
-    protection = map (\pair -> (,) (fst pair) False) bindings;
+      [(valName, intTy)
+      ,(fieldName, intTy)
+      ,(wrapperNewtype, intTy)
+      ,(wrapperDefault, intTy)
+      ,(wrapperStrict, intTy)];
+    protection = map (\pair -> (fst pair, False)) bindings;
     mkIface exports meta = Artifact.CrateInterface crateName [] ["M"]
-      [(,) "M" exports] [(,) "M" []] [boxDecl, maybeDecl] [classDecl] [] [boxDecl, maybeDecl]
+      [("M", exports)] [("M", [])] [boxDecl, maybeDecl] [classDecl] [] [boxDecl, maybeDecl]
       bindings "" "checked" protection meta;
     emptyIface = mkIface [boxEntity, boxCtorEntity, valEntity] Modules.emptyFrontendMetadata;
     richIface = mkIface [boxEntity, boxCtorEntity, synEntity, fieldEntity, valEntity] richMeta;
     envelopeParity iface = case Artifact.envelopeSemanticFingerprint Artifact.crateEnvelopeLimits Artifact.envelopeEmptyRenderBudget iface of {
-      Right ((,) _ digest) -> eqString digest (Artifact.semanticFingerprint iface);
+      Right (_, digest) -> eqString digest (Artifact.semanticFingerprint iface);
       Left _ -> False
     };
     graphFieldsRoundTrip iface = let {
       value = Structure.toCrateInterfaceFields (Artifact.binaryInterfaceFields iface)
-    } in case (,) (bindEither (Structure.fromCrateInterfaceFields value) Artifact.fromBinaryInterfaceFields) (do {
+    } in case (bindEither (Structure.fromCrateInterfaceFields value) Artifact.fromBinaryInterfaceFields, (do {
       graph <- Wire.planGraph Wire.defaultLimits [value];
       case Wire.graphRoots graph of {
         [root] -> bindEither (Structure.fromGraphCrateInterfaceFields graph root) Artifact.fromBinaryInterfaceFields;
         _ -> Left "expected single root"
       }
-    }) of {
-      (,) (Right a) (Right b) ->
+    })) of {
+      (Right a, Right b) ->
         eqString (Artifact.encodeInterface a) (Artifact.encodeInterface iface) &&
         eqString (Artifact.encodeInterface b) (Artifact.encodeInterface iface);
       _ -> False
@@ -4377,21 +4366,21 @@ module MLF.Tests.SharedFrontend where {
     nonEmptySourceDecls = SourceFrontendDecls
       [FixityDecl (InfixLeft 6) ["+"]] [] [] [] [] [];
     sharedWith expr pat decls = SourceModule "Check.hs" (Just "Check") Nothing [] [] [] []
-      [(,,) "f" Nothing (SCase expr [SAlternative pat (SIntLit 1)])] Nothing SharedHaskellV1 decls;
+      [("f", Nothing, SCase expr [SAlternative pat (SIntLit 1)])] Nothing SharedHaskellV1 decls;
     newExprs =
-      [ SInfixChain (SIntLit 1) [(,) (SInfixItem "+" False Nothing) (SIntLit 2)]
+      [ SInfixChain (SIntLit 1) [(SInfixItem "+" False Nothing, SIntLit 2)]
       , SLeftSection (SIntLit 1) (SInfixItem "+" False Nothing)
       , SRightSection (SInfixItem "+" False Nothing) (SIntLit 2)
       , SUnaryNeg (SIntLit 1)
-      , SRecordConstruct "Box" [(,) "unBox" (SIntLit 1)]
-      , SRecordUpdate (SVar "r") [(,) "unBox" (SIntLit 1)]
+      , SRecordConstruct "Box" [("unBox", SIntLit 1)]
+      , SRecordUpdate (SVar "r") [("unBox", SIntLit 1)]
       , SGuard (SBoolLit True) (SIntLit 1) SGuardFail
       , SGuardFail
       , SFixityScope [FixityDecl (InfixLeft 6) ["+"]] (SIntLit 1)
       ];
     newPatterns =
-      [ SInfixPatternChain (SDefaultPattern Nothing) [(,) ":" (SDefaultPattern Nothing)]
-      , SRecordPattern "Box" [(,) "unBox" (SDefaultPattern Nothing)]
+      [ SInfixPatternChain (SDefaultPattern Nothing) [(":", SDefaultPattern Nothing)]
+      , SRecordPattern "Box" [("unBox", SDefaultPattern Nothing)]
       ]
   } in do {
     check "Role TypeSynonym and FieldSelector metadata"
@@ -4400,7 +4389,7 @@ module MLF.Tests.SharedFrontend where {
        Modules.compareSpace (Modules.space synEntity) Modules.Types == 0 &&
        Modules.compareSpace (Modules.space fieldEntity) Modules.Terms == 0 &&
        isNothing (Modules.parent synEntity) &&
-       (case Modules.parent fieldEntity of { Just ((,) o dt) -> eqString o "M" && eqString dt "Box"; Nothing -> False }) &&
+       (case Modules.parent fieldEntity of { Just (o, dt) -> eqString o "M" && eqString dt "Box"; Nothing -> False }) &&
        (case Separate.decodeEntity (Separate.entityEncoding synEntity) of { Right e -> Modules.compareEntity e synEntity == 0; Left _ -> False }) &&
        (case Separate.decodeEntity (Separate.entityEncoding fieldEntity) of { Right e -> Modules.compareEntity e fieldEntity == 0; Left _ -> False }));
     check "MLFCI-6 text round-trip preserves non-empty FrontendMetadata"
@@ -4418,23 +4407,23 @@ module MLF.Tests.SharedFrontend where {
     check "validateInterface rejects undeclared TypeSynonym export"
       (isLeft (Artifact.validateInterface (mkIface [boxEntity, synEntity] Modules.emptyFrontendMetadata)));
     check "validateInterface rejects out-of-range fixity precedence"
-      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(,) valEntity (InfixLeft (0 - 1))] [] [] [] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(,) valEntity (InfixRight 10)] [] [] [] [] []))));
+      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(valEntity, InfixLeft (0 - 1))] [] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(valEntity, InfixRight 10)] [] [] [] [] []))));
     check "validateInterface rejects duplicate fixities and missing wrapper bindings"
-      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(,) valEntity (InfixLeft 5), (,) valEntity (InfixRight 5)] [] [] [] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [(,,) boxTyName boxCtorName "missing"] [] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [(,,) className methodName "missing"] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [] [(,,) boxCtorName [True] "missing"]))));
+      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(valEntity, InfixLeft 5), (valEntity, InfixRight 5)] [] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [(boxTyName, boxCtorName, "missing")] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [(className, methodName, "missing")] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [] [(boxCtorName, [True], "missing")]))));
     check "validateInterface rejects multi-constructor newtype, duplicate synonym params, and undeclared class defaults"
-      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [(,,) maybeTyName justCtorName wrapperNewtype] [] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [TypeSynonymDecl synName [(,) "a" Star, (,) "a" Star] (STVar "a")] [] [] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [TypeSynonymDecl synName [(,) "" Star] (SCon "Int" [])] [] [] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [(,,) "MissingClass" methodName wrapperDefault] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [(,,) className "missingMethod" wrapperDefault] []))));
+      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [(maybeTyName, justCtorName, wrapperNewtype)] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [TypeSynonymDecl synName [("a", Star), ("a", Star)] (STVar "a")] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [TypeSynonymDecl synName [("", Star)] (SCon "Int" [])] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [("MissingClass", methodName, wrapperDefault)] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [(className, "missingMethod", wrapperDefault)] []))));
     check "validateInterface rejects strictBits and record field arity mismatches"
-      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [] [(,,) boxCtorName [True, False] wrapperStrict]))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [(,,) boxTyName boxCtorName ["a", "b"]] [] []))) &&
-       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [(,,) boxTyName boxCtorName ["a", "a"]] [] []))));
+      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [] [(boxCtorName, [True, False], wrapperStrict)]))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [(boxTyName, boxCtorName, ["a", "b"])] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [(boxTyName, boxCtorName, ["a", "a"])] [] []))));
     check "standaloneProgram rejects non-empty SourceFrontendDecls"
       (isLeft (P.standaloneProgram (SourceModule "Script.emlf" Nothing Nothing [] [] [] [] [] (Just (SIntLit 1)) MlfHaskellV1 nonEmptySourceDecls)));
     check "validateSharedModule rejects non-empty SourceFrontendDecls and new surface AST nodes"
@@ -4547,13 +4536,13 @@ module MLF.Tests.SharedFrontend where {
     };
     gLibParsed <- recursiveRight "parse guard producer crate" (parseMod "GuardLib" guardLib);
     gBuiltin <- recursiveRight "builtin dependency for guards" Artifact.builtinPrelude;
-    let { gBase = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface gBuiltin)] };
+    let { gBase = [("/builtin/prelude.mlfci", Artifact.objectInterface gBuiltin)] };
     gLibBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "guardlib" "" [gLibParsed] gBase;
     gLibRoot <- recursiveRight "compile guard producer crate" (mapLeft C.prettyError gLibBuilt);
     let { gLibObj = Session.rootObject gLibRoot; gLibIface = Artifact.objectInterface gLibObj };
     gClientParsed <- recursiveRight "parse guard client crate" (parseMod "Main" guardClient);
     gClientBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "guardclient" "Main" [gClientParsed]
-      ((,) "/guardlib.mlfci" gLibIface : gBase);
+      (("/guardlib.mlfci", gLibIface) : gBase);
     gClientRoot <- recursiveRight "compile guard client crate" (mapLeft C.prettyError gClientBuilt);
     gLinked <- recursiveRight "link cross-crate fallthrough guards"
       (Artifact.linkObjects [Session.rootObject gClientRoot, gLibObj, gBuiltin] "guardclient");
@@ -4563,8 +4552,8 @@ module MLF.Tests.SharedFrontend where {
     -- tries the next branch before the next equation or case alternative.
     check "one guard keeps its original condition and failure edge"
       (case mlfParse "f x | x = 1" of {
-        Right (SourceModule _ _ _ _ _ _ _ [((,,) _ _ (SLam _ Nothing
-          (SGuard (SCallSite _ _ (SVar _)) (SIntLit 1) SGuardFail)))] _ _ _) -> True;
+        Right (SourceModule _ _ _ _ _ _ _ [(_, _, SLam _ Nothing
+          (SGuard (SCallSite _ _ (SVar _)) (SIntLit 1) SGuardFail))] _ _ _) -> True;
         _ -> False
       });
     mlfScriptInt "f x | x > 0, x < 10 = 1\nf _ = 0\nf 1 + f 9 + f 0 + f 10" 2;
@@ -4791,7 +4780,7 @@ module MLF.Tests.SharedFrontend where {
     -- 4. SInfixPatternChain resolution check
     let {
       patChain = SInfixPatternChain (SDefaultPattern (Just "a"))
-        [(,) ":" (SDefaultPattern (Just "b")), (,) ":" (SDefaultPattern (Just "xs"))]
+        [(":", SDefaultPattern (Just "b")), (":", SDefaultPattern (Just "xs"))]
     };
     check "SInfixPatternChain resolves right-associatively for :"
       (case Modules.resolveFixityPattern Modules.emptyInterface Modules.builtinEntityFixities patChain of {
@@ -4840,10 +4829,10 @@ module MLF.Tests.SharedFrontend where {
     expectPhase "type synonym export with (..) member list rejected" ImplicitPrelude M.empty
       "module M (Alias(..)) where\ntype Alias = Int\nmain = 1" ModuleResolution "member list";
     expectPhase "type synonym import with (..) member list rejected" ImplicitPrelude
-      (M.singleton "Def" ((,) "Def.emlf" (mlfHeader ++ "module Def (Alias) where\ntype Alias = Int\n")))
+      (M.singleton "Def" ("Def.emlf", mlfHeader ++ "module Def (Alias) where\ntype Alias = Int\n"))
       "module Main where\nimport Def (Alias(..))\nmain = 1" ModuleResolution "member list";
     expectPhase "cross-module mutual type synonym cycle in same crate rejected" ImplicitPrelude
-      (M.singleton "CycB" ((,) "CycB.emlf" (mlfHeader ++ "module CycB where\nimport Main\ntype B = A\n")))
+      (M.singleton "CycB" ("CycB.emlf", mlfHeader ++ "module CycB where\nimport Main\ntype B = A\n"))
       "module Main where\nimport CycB\ntype A = B\nmain = 1" ModuleResolution "cyclic type synonym";
 
     -- 7. Cross-crate sealed .mlfci/.mlfco round-trip: A -> B (re-export) -> C (client) + private hiding + cross-crate instance head rejection
@@ -4883,7 +4872,7 @@ module MLF.Tests.SharedFrontend where {
         "main = 1\n"
     };
     pBuiltin <- recursiveRight "builtin dependency for PR 2" Artifact.builtinPrelude;
-    let { pBase = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)] };
+    let { pBase = [("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)] };
     modA <- recursiveRight "parse CrateA" (parseMod "CrateA" crateASrc);
     builtA <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateA" "" [modA] pBase;
     rootA <- recursiveRight "compile CrateA" (mapLeft C.prettyError builtA);
@@ -4891,7 +4880,7 @@ module MLF.Tests.SharedFrontend where {
     check "CrateA exports only public fixities and expanded public type synonyms"
       (length (Modules.frontendFixities frontA) == 2 &&
        length (Modules.frontendTypeSynonyms frontA) == 2 &&
-       not (any (\((,) e _) -> eqString (Modules.spelling e) "<^>") (Modules.frontendFixities frontA)));
+       not (any (\(e, _) -> eqString (Modules.spelling e) "<^>") (Modules.frontendFixities frontA)));
     textA <- recursiveRight "textual MLFCI-6 round-trip for CrateA" (Artifact.decodeInterface (Artifact.encodeInterface ifaceA));
     check "CrateA textual metadata round-trip matches" (Artifact.sameInterface ifaceA textA);
     wireAEncoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields ifaceA)];
@@ -4900,19 +4889,19 @@ module MLF.Tests.SharedFrontend where {
     admittedA <- recursiveRight "wire decode CrateA" readBackA;
     check "CrateA wire metadata round-trip matches" (Artifact.sameInterface ifaceA admittedA);
     modB <- recursiveRight "parse CrateB" (parseMod "CrateB" crateBSrc);
-    builtB <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateB" "" [modB] ((,) "/crateA.mlfci" admittedA : pBase);
+    builtB <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateB" "" [modB] (("/crateA.mlfci", admittedA) : pBase);
     rootB <- recursiveRight "compile CrateB" (mapLeft C.prettyError builtB);
     let { objB = Session.rootObject rootB; ifaceB = Artifact.objectInterface objB };
     modC <- recursiveRight "parse CrateC" (parseMod "Main" crateCSrc);
     builtC <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateC" "Main" [modC]
-      [(,) "/crateB.mlfci" ifaceB, (,) "/crateA.mlfci" admittedA, (,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)];
+      [("/crateB.mlfci", ifaceB), ("/crateA.mlfci", admittedA), ("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)];
     rootC <- recursiveRight "compile CrateC against transitive sealed imports" (mapLeft C.prettyError builtC);
     linkedC <- recursiveRight "link CrateC -> CrateB -> CrateA"
       (Artifact.linkObjects [Session.rootObject rootC, objB, objA, pBuiltin] "crateC");
     groundLocalInt "transitive cross-crate fixities and type synonyms" linkedC 42;
     modBadInst <- recursiveRight "parse cross-crate synonym instance" (parseMod "Main" badInstSrc);
     badInstBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "badInst" "Main" [modBadInst]
-      [(,) "/crateB.mlfci" ifaceB, (,) "/crateA.mlfci" admittedA, (,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)];
+      [("/crateB.mlfci", ifaceB), ("/crateA.mlfci", admittedA), ("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)];
     check "cross-crate bare synonym as outermost instance head rejected"
       (case badInstBuilt of {
         Left (CompileError ModuleResolution msg) -> containsText "outermost instance head" msg;
@@ -5101,7 +5090,7 @@ module MLF.Tests.SharedFrontend where {
         , "run = case panic \"bot\" of { Secret _ -> 42 }"
         ]
     };
-    privCompiled <- compileWith ImplicitPrelude (M.fromList compareString [(,) "PrivMod" ((,) "PrivMod.emlf" (mlfHeader ++ privMod))])
+    privCompiled <- compileWith ImplicitPrelude (M.fromList compareString [("PrivMod", ("PrivMod.emlf", mlfHeader ++ privMod))])
       "import PrivMod\nrun";
     case privCompiled of {
       Right compiled -> groundLocalInt "private unexported newtype remains lazy" (C.compiledTerm compiled) 42;
@@ -5169,7 +5158,7 @@ module MLF.Tests.SharedFrontend where {
        (case parse "data S a = S !Int a\nmain = 1" of {
          Right m ->
            case Modules.sourceStrictFields (Modules.sourceFrontendDecls m) of {
-             [(,) ctor bits] -> eqString ctor "S" && eqList SourceEquality.eqBool bits [True, False];
+             [(ctor, bits)] -> eqString ctor "S" && eqList SourceEquality.eqBool bits [True, False];
              _ -> False
            };
          Left _ -> False
@@ -5194,7 +5183,7 @@ module MLF.Tests.SharedFrontend where {
     -- 6. Three-crate sealed .mlfci/.mlfco round-trip (CrateA -> CrateB -> CrateC)
     pBuiltin <- recursiveRight "prepare builtin prelude for PR 3 crates" Artifact.builtinPrelude;
     let {
-      pBase = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)];
+      pBase = [("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)];
       crateASrc = unlines
         [ "module CrateA (Age(..), StrictBox(..), StrictPair(..), Hidden, mkHidden) where"
         , "newtype Age = Age Int"
@@ -5253,11 +5242,11 @@ module MLF.Tests.SharedFrontend where {
     admittedA <- recursiveRight "wire decode PR 3 CrateA" readBackA;
     check "PR 3 CrateA wire metadata round-trip matches" (Artifact.sameInterface ifaceA admittedA);
     modB <- recursiveRight "parse PR 3 CrateB" (parseMod "CrateB" crateBSrc);
-    builtB <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateB" "" [modB] ((,) "/crateA.mlfci" admittedA : pBase);
+    builtB <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateB" "" [modB] (("/crateA.mlfci", admittedA) : pBase);
     rootB <- recursiveRight "compile PR 3 CrateB" (mapLeft C.prettyError builtB);
     let { objB = Session.rootObject rootB; ifaceB = Artifact.objectInterface objB };
     let {
-      crateCDeps = [(,) "/crateB.mlfci" ifaceB, (,) "/crateA.mlfci" admittedA, (,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)]
+      crateCDeps = [("/crateB.mlfci", ifaceB), ("/crateA.mlfci", admittedA), ("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)]
     };
     modCLazy <- recursiveRight "parse PR 3 CrateC lazy" (parseMod "Main" crateCLazySrc);
     builtCLazy <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateCLazy" "Main" [modCLazy] crateCDeps;
@@ -5353,10 +5342,10 @@ module MLF.Tests.SharedFrontend where {
         (case result of {
           Left err ->
             let {
-              phaseOk = case (,) (C.phase err) wantPhase of {
-                (,) Parsing Parsing -> True;
-                (,) ModuleResolution ModuleResolution -> True;
-                (,) Inference Inference -> True;
+              phaseOk = case (C.phase err, wantPhase) of {
+                (Parsing, Parsing) -> True;
+                (ModuleResolution, ModuleResolution) -> True;
+                (Inference, Inference) -> True;
                 _ -> False
               }
             } in phaseOk && (eqString wantSub "" || containsText wantSub (C.diagnostic err));
@@ -5495,7 +5484,7 @@ module MLF.Tests.SharedFrontend where {
     expectPhase "newtype record with zero fields rejected" ImplicitPrelude M.empty
       "newtype N = MkN {}\n1" Parsing "exactly one field";
     let {
-      qualMod = M.fromList compareString [(,) "QRec" ((,) "QRec.emlf" (mlfHeader ++ "module QRec (R(..), mkR) where { data R = R { a :: Int }; mkR = R { a = 40 } }"))]
+      qualMod = M.fromList compareString [("QRec", ("QRec.emlf", mlfHeader ++ "module QRec (R(..), mkR) where { data R = R { a :: Int }; mkR = R { a = 40 } }"))]
     };
     qualRecOk <- compileWith ImplicitPrelude qualMod
       "import qualified QRec as Q\nQ.a (Q.R { Q.a = 40 } { Q.a = 42 })";
@@ -5614,7 +5603,7 @@ module MLF.Tests.SharedFrontend where {
     -- 6. Three-crate sealed .mlfci/.mlfco round-trip (records + visibility + partial/abstract class defaults)
     pBuiltin <- recursiveRight "prepare builtin prelude for PR 4 crates" Artifact.builtinPrelude;
     let {
-      pBase = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)];
+      pBase = [("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)];
       crateASrc = unlines
         [ "module CrateA (Rec(..), HiddenCtor(hf), mkHC, OnlyCtor(OC), NRec(unNR), mkNR, Score(baseScore), useScore, AutoC, useAuto) where"
         , "data Rec = R1 { rf1 :: !Int, rf2 :: Int } | R2 { rf1 :: !Int, rg :: Bool } | RPlain Int"
@@ -5693,11 +5682,11 @@ module MLF.Tests.SharedFrontend where {
     admittedA <- recursiveRight "wire decode PR 4 CrateA" readBackA;
     check "PR 4 CrateA wire metadata round-trip matches" (Artifact.sameInterface ifaceA admittedA);
     modB <- recursiveRight "parse PR 4 CrateB" (parseMod "CrateB" crateBSrc);
-    builtB <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateB4" "" [modB] ((,) "/crateA4.mlfci" admittedA : pBase);
+    builtB <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateB4" "" [modB] (("/crateA4.mlfci", admittedA) : pBase);
     rootB <- recursiveRight "compile PR 4 CrateB" (mapLeft C.prettyError builtB);
     let { objB = Session.rootObject rootB; ifaceB = Artifact.objectInterface objB };
     let {
-      crateCDeps = [(,) "/crateB4.mlfci" ifaceB, (,) "/crateA4.mlfci" admittedA, (,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)]
+      crateCDeps = [("/crateB4.mlfci", ifaceB), ("/crateA4.mlfci", admittedA), ("/builtin/prelude.mlfci", Artifact.objectInterface pBuiltin)]
     };
     modCMain <- recursiveRight "parse PR 4 CrateC main" (parseMod "Main" crateCMainSrc);
     builtCMain <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateC4Main" "Main" [modCMain] crateCDeps;
@@ -5761,7 +5750,7 @@ module MLF.Tests.SharedFrontend where {
       ]
   } in do {
     builtin <- recursiveRight "builtin dependency for cross-crate polymorphic Box" Artifact.builtinPrelude;
-    let { baseDeps = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface builtin)] };
+    let { baseDeps = [("/builtin/prelude.mlfci", Artifact.objectInterface builtin)] };
     polyMod <- recursiveRight "parse polymorphic PolyBox producer" (parseMod "PolyBox" polyProviderSrc);
     polyBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "polybox-poly" "" [polyMod] baseDeps;
     polyRoot <- recursiveRight "compile polymorphic PolyBox producer" (mapLeft C.prettyError polyBuilt);
@@ -5774,7 +5763,7 @@ module MLF.Tests.SharedFrontend where {
     polyReadBack <- Artifact.decodeInterfaceBytes polyWire;
     admittedPoly <- recursiveRight "wire decode polymorphic PolyBox interface" polyReadBack;
     check "polymorphic PolyBox wire interface round-trip matches" (Artifact.sameInterface polyIface admittedPoly);
-    let { polyDeps = (,) "/polybox-poly.mlfci" admittedPoly : baseDeps };
+    let { polyDeps = ("/polybox-poly.mlfci", admittedPoly) : baseDeps };
     modTrue <- recursiveRight "parse dual-use Box consumer (True)" (parseMod "Main" consumerTrueSrc);
     builtTrue <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "box-consumer-true" "Main" [modTrue] polyDeps;
     rootTrue <- recursiveRight "compile dual-use Box consumer (True)" (mapLeft C.prettyError builtTrue);
@@ -5796,7 +5785,7 @@ module MLF.Tests.SharedFrontend where {
     monoReadBack <- Artifact.decodeInterfaceBytes monoWire;
     admittedMono <- recursiveRight "wire decode monomorphic PolyBox interface" monoReadBack;
     check "monomorphic PolyBox wire interface round-trip matches" (Artifact.sameInterface monoIface admittedMono);
-    let { monoDeps = (,) "/polybox-mono.mlfci" admittedMono : baseDeps };
+    let { monoDeps = ("/polybox-mono.mlfci", admittedMono) : baseDeps };
     modIntOnly <- recursiveRight "parse Int-only Box consumer" (parseMod "Main" consumerIntOnlySrc);
     builtIntOnly <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "box-consumer-int" "Main" [modIntOnly] monoDeps;
     rootIntOnly <- recursiveRight "compile Int-only Box consumer" (mapLeft C.prettyError builtIntOnly);
@@ -5815,7 +5804,7 @@ module MLF.Tests.SharedFrontend where {
   mlfCrossPackageAndGuardDiagnosticChecks = let {
     parseMod name text = P.parseModule (name ++ ".emlf") (mlfHeader ++ text);
     repeatText n chunk = let {
-      go k acc = if k <= 0 then acc else let { next = (:) chunk acc } in seq next (go (k - 1) next)
+      go k acc = if k <= 0 then acc else let { next = chunk : acc } in seq next (go (k - 1) next)
     } in concatStringList (go n []);
     containsText needle haystack = let {
       nLen = stringLength needle;
@@ -5825,9 +5814,9 @@ module MLF.Tests.SharedFrontend where {
         else if Lexer.textStartsAt haystack i needle then True
         else scan (i + 1)
     } in scan 0;
-    eqMaybeString a b = case (,) a b of {
-      (,) Nothing Nothing -> True;
-      (,) (Just x) (Just y) -> eqString x y;
+    eqMaybeString a b = case (a, b) of {
+      (Nothing, Nothing) -> True;
+      (Just x, Just y) -> eqString x y;
       _ -> False
     };
     roundTrips sample =
@@ -5883,7 +5872,7 @@ module MLF.Tests.SharedFrontend where {
     --    without recursion over frame counts.
     check "unpackEntityQuad decodes canonical four-field entity"
       (case Crate.unpackEntityQuad "4:Gate6:Hidden11:constructor6:Choice" of {
-        Just ((,,,) o n t a) ->
+        Just (o, n, t, a) ->
           eqString o "Gate" && eqString n "Hidden" && eqString t "constructor" && eqString a "Choice";
         Nothing -> False
       });
@@ -5927,12 +5916,12 @@ module MLF.Tests.SharedFrontend where {
     -- 4. End-to-end direct and transitive cross-package unexported constructor diagnostics,
     --    backed strictly by admitted dependency interface metadata.
     builtin <- recursiveRight "builtin dependency for cross-package diagnostic test" Artifact.builtinPrelude;
-    let { baseDeps = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface builtin)] };
+    let { baseDeps = [("/builtin/prelude.mlfci", Artifact.objectInterface builtin)] };
     gateMod <- recursiveRight "parse Gate producer" (parseMod "Gate" gateSrc);
     gateBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "diag-gate/0.1.0/library" "" [gateMod] baseDeps;
     gateRoot <- recursiveRight "compile Gate producer" (mapLeft C.prettyError gateBuilt);
     let { gateIface = Artifact.objectInterface (Session.rootObject gateRoot);
-          gateDeps = (,) "/diag-gate.mlfci" gateIface : baseDeps };
+          gateDeps = ("/diag-gate.mlfci", gateIface) : baseDeps };
     consumerMod <- recursiveRight "parse partial Gate consumer" (parseMod "Main" partialConsumerSrc);
     consumerBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "diag-consumer" "Main" [consumerMod] gateDeps;
     check "cross-package non-exhaustive case displays Gate.Hidden without mangled Module_c1_ leakage"
@@ -5946,7 +5935,7 @@ module MLF.Tests.SharedFrontend where {
     bridgeBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "diag-bridge/0.1.0/library" "" [bridgeMod] gateDeps;
     bridgeRoot <- recursiveRight "compile Bridge re-exporter" (mapLeft C.prettyError bridgeBuilt);
     let { bridgeIface = Artifact.objectInterface (Session.rootObject bridgeRoot);
-          bridgeDeps = (,) "/diag-bridge.mlfci" bridgeIface : gateDeps };
+          bridgeDeps = ("/diag-bridge.mlfci", bridgeIface) : gateDeps };
     transitiveMod <- recursiveRight "parse transitive Gate consumer" (parseMod "Main" transitiveConsumerSrc);
     transitiveBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "diag-transitive" "Main" [transitiveMod] bridgeDeps;
     check "transitive cross-package non-exhaustive case displays Gate.Hidden without mangled leakage"
@@ -5973,9 +5962,9 @@ module MLF.Tests.SharedFrontend where {
          ConstructorDecl badOwnerCtorName []];
       forgedIface = case gateIface of {
         Artifact.CrateInterface cid deps mods exps reach ds cs insts imps binds entry mode stricts fe ->
-          Artifact.CrateInterface cid deps mods exps reach ((:) forgedValueDt ((:) mixedDt ds)) cs insts imps binds entry mode stricts fe
+          Artifact.CrateInterface cid deps mods exps reach (forgedValueDt : mixedDt : ds) cs insts imps binds entry mode stricts fe
       };
-      forgedMap = Crate.hiddenInterfaceDisplayNames [(,) "/forged.mlfci" forgedIface]
+      forgedMap = Crate.hiddenInterfaceDisplayNames [("/forged.mlfci", forgedIface)]
     };
     check "hiddenInterfaceDisplayNames accepts matching declarations and rejects invalid role, parent, or owner"
       (isNothing (M.lookup compareString (Data.datatypeName forgedValueDt) forgedMap) &&
@@ -6031,19 +6020,19 @@ module MLF.Tests.SharedFrontend where {
       SApp f a -> countVarRefs target f + countVarRefs target a;
       SLet _ rhs body -> countVarRefs target rhs + countVarRefs target body;
       SLetRec defs body ->
-        foldr (\((,,) _ _ rhs) acc -> countVarRefs target rhs + acc) (countVarRefs target body) defs;
+        foldr (\(_, _, rhs) acc -> countVarRefs target rhs + acc) (countVarRefs target body) defs;
       SCase scrut branches ->
         foldr (\(SAlternative _ rhs) acc -> countVarRefs target rhs + acc) (countVarRefs target scrut) branches;
       SAnn inner _ -> countVarRefs target inner;
       SSignature inner _ -> countVarRefs target inner;
-      SEquations rows -> foldr (\((,) _ rhs) acc -> countVarRefs target rhs + acc) 0 rows;
+      SEquations rows -> foldr (\(_, rhs) acc -> countVarRefs target rhs + acc) 0 rows;
       SSharedBind _ a b c d ->
         countVarRefs target a + countVarRefs target b + countVarRefs target c + countVarRefs target d;
       _ -> 0
     };
     sharedModuleRefs target body = case parse body of {
       Right (SourceModule _ _ _ _ _ _ _ values _ _ _) ->
-        Just (foldr (\((,,) _ _ rhs) acc -> countVarRefs target rhs + acc) 0 values);
+        Just (foldr (\(_, _, rhs) acc -> countVarRefs target rhs + acc) 0 values);
       Left _ -> Nothing
     }
   } in do {
@@ -6206,7 +6195,7 @@ module MLF.Tests.SharedFrontend where {
       let {
         libSource = mlfHeader ++ "module Lib where\nbad :: Int\nbad = True\n";
         mainSource = mlfHeader ++ "module Main where\nimport Lib\nmain = bad\n";
-        libs = M.fromList compareString [(,) "Lib" ((,) "demo/Lib.emlf" libSource)]
+        libs = M.fromList compareString [("Lib", ("demo/Lib.emlf", libSource))]
       };
       multiResult <- C.compileModulesWithPrelude ImplicitPrelude libs "demo/Main.emlf" mainSource;
       check "cross-module literal-only failure attributes to defining Lib.emlf, not Main.emlf"
@@ -6226,7 +6215,7 @@ module MLF.Tests.SharedFrontend where {
       "module InstDict where\nclass Tag a where { tag :: a -> Int }\ninstance Tag Bool where { tag x = x }\nmain = tag True\n"
       ["demo/InstDict.emlf: type constructor mismatch:", "Bool versus Int"];
     check "direct-AST CompilerCore.finishCompilation stays readable with zero fake file"
-      (case Core.finishCompilation ((,) (SProgram [] (SAnn (SBoolLit True) (SAnnotation [] (SCon "Int" [])))) M.empty) of {
+      (case Core.finishCompilation (SProgram [] (SAnn (SBoolLit True) (SAnnotation [] (SCon "Int" []))), M.empty) of {
         Left (CompileError Inference msg) ->
           eqString msg "type constructor mismatch: Bool versus Int" && noRawTokens msg;
         _ -> False
@@ -6234,7 +6223,7 @@ module MLF.Tests.SharedFrontend where {
     do {
       let {
         badAnn = SAnn (SBoolLit True) (SAnnotation [] (SCon "Int" []));
-        recProg = SProgram [] (SLetRec [(,,) "bad" InferRecursive badAnn] (SVar "bad"));
+        recProg = SProgram [] (SLetRec [("bad", InferRecursive, badAnn)] (SVar "bad"));
         isPrettyBoolInt res = case res of {
           Left (CompileError Inference msg) ->
             containsText "type constructor mismatch:" msg &&
@@ -6246,7 +6235,7 @@ module MLF.Tests.SharedFrontend where {
       };
       compiledRec <- C.compileProgram recProg;
       check "SLetRec early-flush errors stay readable across CompilerCore, compileProgram and generateProgramPretty while raw generateProgram preserves oracle"
-        (isPrettyBoolInt (Core.finishCompilation ((,) recProg M.empty)) &&
+        (isPrettyBoolInt (Core.finishCompilation (recProg, M.empty)) &&
          isPrettyBoolInt compiledRec &&
          (case Constraint.generateProgramPretty recProg of {
             Left msg ->
@@ -6265,12 +6254,12 @@ module MLF.Tests.SharedFrontend where {
       (let {
          buildDag i acc =
            if i > 32 then acc
-           else buildDag (i + 1) ((:) ((,) i (Graph.mkNode (GArr (i - 1) (i - 1)) (Just 0) Flexible)) acc);
+           else buildDag (i + 1) ((i, Graph.mkNode (GArr (i - 1) (i - 1)) (Just 0) Flexible) : acc);
          dagNodes = IM.fromList (buildDag 3
-           [(,) 0 (Graph.mkNode (GGen 33) Nothing Flexible),
-            (,) 1 (Graph.mkNode (GCon "Bool" []) (Just 0) Flexible),
-            (,) 2 (Graph.mkNode (GCon "Int" []) (Just 0) Flexible),
-            (,) 33 (Graph.mkNode (GArr 1 32) (Just 0) Flexible)]);
+           [(0, Graph.mkNode (GGen 33) Nothing Flexible),
+            (1, Graph.mkNode (GCon "Bool" []) (Just 0) Flexible),
+            (2, Graph.mkNode (GCon "Int" []) (Just 0) Flexible),
+            (33, Graph.mkNode (GArr 1 32) (Just 0) Flexible)]);
          gDag = Graph.mkGraph dagNodes IM.empty 34;
          isBoundedDag res = case res of {
            Left msg ->
@@ -6283,8 +6272,8 @@ module MLF.Tests.SharedFrontend where {
            _ -> False
          }
        } in
-       isBoundedDag (Graph.unifyPretty [(,) 1 32] gDag) &&
-       isBoundedDag (Graph.unifyPretty [(,) 32 1] gDag));
+       isBoundedDag (Graph.unifyPretty [(1, 32)] gDag) &&
+       isBoundedDag (Graph.unifyPretty [(32, 1)] gDag));
     check "Graph.unifyPretty renders readable kind mismatch (* versus * -> *) while Graph.unify preserves oracle format"
       (let {
          gKind = Graph.mkGraph
@@ -6345,12 +6334,12 @@ module MLF.Tests.SharedFrontend where {
     };
     nonCanonLib =
       M.singleton "CustomOps"
-        ((,) "CustomOps.hs"
-          ("-- mlf:syntax shared-haskell-v1\n" ++ basePragmas ++
+        ("CustomOps.hs",
+          "-- mlf:syntax shared-haskell-v1\n" ++ basePragmas ++
            "module CustomOps where\nimport MLF.Primitive hiding ((+), (==), (/=))\n" ++
            "(+) :: Int -> Int -> Int\n(+) a b = subInt a b\n" ++
            "(==) :: Int -> Int -> Int\n(==) a b = subInt a b\n" ++
-           "(/=) :: Int -> Int -> Int\n(/=) a b = addInt a b\n"));
+           "(/=) :: Int -> Int -> Int\n(/=) a b = addInt a b\n");
     sharedTupleParseReject label text =
       check label (isLeft (P.parseModule "TupleNeg.hs" (tupleSource text)));
     mlfTupleParseReject label text =
@@ -6643,7 +6632,7 @@ module MLF.Tests.SharedFrontend where {
                 (prologue ++
                  "module Example where\nimport MLF.Primitive hiding (bind)\nbind = 42\nmain = do { ioReturn bind; ioReturn bind }\n") of {
            Left _ -> False;
-           Right m -> isRight (Modules.linkModules ImplicitPrelude ((:) m []))
+           Right m -> isRight (Modules.linkModules ImplicitPrelude [m])
          });
       check "closed recursive group"
         (accept "main = let { f :: Int -> Int; f x = g x; g :: Int -> Int; g x = f x } in 1");
@@ -6940,7 +6929,7 @@ module MLF.Tests.SharedFrontend where {
     else do {
       arg <- getArg index;
       rest <- argumentsFrom (index + 1) count;
-      ioReturn ((:) arg rest)
+      ioReturn (arg : rest)
     };
   -- Private subdivisions of the single frontend case. A part is complete
   -- only after its last action, even if an earlier check emitted a banner.
@@ -6954,7 +6943,7 @@ module MLF.Tests.SharedFrontend where {
     args <- argumentsFrom 0 count;
     case args of {
       [] -> mapM_ (\entry -> A.orExit (Case.action entry)) standard;
-      (:) mode _ ->
+      mode : _ ->
         let {
           selects = startsRegistry mode;
           legacy = if recursiveStartsWith "--" mode then find (\entry -> eqString (Case.id entry)

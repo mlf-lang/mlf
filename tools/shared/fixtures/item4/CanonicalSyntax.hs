@@ -7,7 +7,7 @@ import qualified Bootstrap.Parser as P
 import qualified Bootstrap.Module as M
 import qualified MLF.Host.Base as B
 list []=[]
-list ((:) x xs)=x:list xs
+list (x : xs)=x:list xs
 text=B.unpack
 header="-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
 parse profile body=P.parseModuleWithProfile profile (B.literal (case profile of T.SharedHaskellV1 -> "Syntax.hs"; _ -> "Syntax.emlf")) (B.literal ((case profile of T.SharedHaskellV1->header;T.MlfHaskellV1->"-- mlf:syntax mlf-haskell-v1\n";_->"")++"module Syntax where { import MLF.Primitive; "++body++" }\n"))
@@ -20,11 +20,11 @@ refs e=case e of
  T.SLet _ x y->refs x++refs y
  T.SAnn x _->refs x
  T.SChecked _ x->refs x
- T.SLetRec ds x->H.concatMap (\((,,) _ _ v)->refs v) (list ds)++refs x
- T.SEquations rs->H.concatMap (\((,) ps x)->H.concatMap pat (list ps)++refs x) (list rs)
+ T.SLetRec ds x->H.concatMap (\(_, _, v)->refs v) (list ds)++refs x
+ T.SEquations rs->H.concatMap (\(ps, x)->H.concatMap pat (list ps)++refs x) (list rs)
  T.SCase x bs->refs x++H.concatMap (\(T.SAlternative p y)->pat p++refs y) (list bs)
  T.SSharedBind p x y b f->pat p++refs x++refs y++refs b++refs f
- T.SInfixChain h xs->refs h++H.concatMap (\((,) (T.SInfixItem op _ _) rhs)->text op:refs rhs) (list xs)
+ T.SInfixChain h xs->refs h++H.concatMap (\(T.SInfixItem op _ _, rhs)->text op:refs rhs) (list xs)
  T.SDo _ _->["OLD-DO"]
  _->[]
 pat p=case p of
@@ -34,7 +34,7 @@ pat p=case p of
  T.SAsPattern _ x->pat x
  T.SLazyPattern x->pat x
  _->[]
-allrefs m=H.concatMap (\((,,) _ _ e)->refs e) (list (M.sourceValues m))
+allrefs m=H.concatMap (\(_, _, e)->refs e) (list (M.sourceValues m))
 typeRefs ty=case ty of
  T.SCon n xs->text n:H.concatMap typeRefs (list xs)
  T.SArrow a b->typeRefs a++typeRefs b
@@ -53,7 +53,7 @@ declRefs d=case d of
  T.DataDecl _ _ cs->ctors cs
  T.DataDeclK _ _ cs->ctors cs
  where ctors cs=H.concatMap (\(T.ConstructorDecl _ fs)->H.concatMap fieldRefs(list fs)) (list cs)
-allTypeRefs m=H.concatMap (\((,,) _ a _)->case a of T.Nothing->[];T.Just x->annotationRefs x) (list(M.sourceValues m))++H.concatMap declRefs(list(M.sourceDatatypes m))
+allTypeRefs m=H.concatMap (\(_, a, _)->case a of T.Nothing->[];T.Just x->annotationRefs x) (list(M.sourceValues m))++H.concatMap declRefs(list(M.sourceDatatypes m))
 check profile label body names=case parse profile body of
  T.Left e->error(label++": "++text e)
  T.Right m->if H.all (`H.elem` allrefs m) names && not ("OLD-DO" `H.elem` allrefs m) && not(H.any (`H.elem` allTypeRefs m) ["List","Pair","Triple","Quad","Unit"]) then putStrLn("PASS "++label) else error(label++": wrong references "++show(allrefs m))

@@ -20,36 +20,36 @@ sameGraph a b = G.nextId a == G.nextId b &&
   IM.eqIntMap G.equalNode (G.nodes a) (G.nodes b) &&
   IM.eqIntMap (\x y -> x == y) (G.links a) (G.links b)
 
-subsets :: [] Int -> [] ([] Int)
+subsets :: [Int] -> [[Int]]
 subsets values = case values of
-  [] -> (:) [] []
-  (:) value rest -> let smaller = subsets rest in
-    L.append smaller (L.map ((:) value) smaller)
+  [] -> [[]]
+  value : rest -> let smaller = subsets rest in
+    L.append smaller (L.map (value :) smaller)
 
 -- The declared edges specify liveness independently of the pruning routine.
 -- Gaps arise from varying present identities separately from live identities.
-histories :: Int -> [] ((,,) Int ([] Int) Graph)
+histories :: Int -> [(Int, [Int], Graph)]
 histories limit = L.concatMap (\stop ->
   L.concatMap (\present ->
     L.concatMap (\live ->
       L.map (\start ->
         let root = Node (GCon "Root" live) Nothing Rigid in
-        let leaves = L.map (\identity -> (,) identity (Node (GCon (showInt identity) []) (Just 0) Flexible)) present in
-        (,,) start live (Graph (IM.fromList ((:) ((,) 0 root) leaves)) IM.empty stop))
+        let leaves = L.map (\identity -> (identity, Node (GCon (showInt identity) []) (Just 0) Flexible)) present in
+        (start, live, Graph (IM.fromList ((0, root) : leaves)) IM.empty stop))
       (L.range 0 stop))
     (subsets present))
   (subsets (L.range 1 (stop - 1))))
   (L.range 1 limit)
 
-checkHistory :: (,,) Int ([] Int) Graph -> Either String ()
-checkHistory ((,,) start live after) = do
+checkHistory :: (Int, [Int], Graph) -> Either String ()
+checkHistory (start, live, after) = do
   let result = C.pruneEmbedding start 0 after
   assert (G.nextId result == G.nextId after && IM.eqIntMap (\a b -> a == b) (G.links result) (G.links after))
     "pruning changed the allocator or alias table"
   assert (L.all (\identity -> IM.member identity (G.nodes after)) (IM.keys (G.nodes result)))
     "pruning invented an identity"
   L.mapM_ (\entry -> case entry of
-    (,) identity value ->
+    (identity, value) ->
       let wanted = identity < start || identity == 0 || L.elem (\a b -> a == b) identity live in
       assert (L.eqMaybe G.equalNode (IM.lookup identity (G.nodes result)) (if wanted then Just value else Nothing))
         "pruning violated identity/value conservation") (IM.toList (G.nodes after))
@@ -58,17 +58,18 @@ checkHistory ((,,) start live after) = do
   assert (sameGraph (C.pruneEmbedding start 0 result) result) "pruning is not idempotent"
 
 gapGraph = Graph (IM.fromList
-  ((:) ((,) 0 (Node (GCon "ChangedOldValue" []) (Just 2) Rigid))
-  ((:) ((,) 2 (Node (GArr 7 7) Nothing Rigid))
-  ((:) ((,) 4 (Node GBot Nothing Flexible))
-  ((:) ((,) 7 (Node GBot (Just 2) Flexible))
-  ((:) ((,) 8 (Node (GCon "UnusedBound" []) Nothing Rigid)) []))))))
+  [ (0, Node (GCon "ChangedOldValue" []) (Just 2) Rigid)
+  , (2, Node (GArr 7 7) Nothing Rigid)
+  , (4, Node GBot Nothing Flexible)
+  , (7, Node GBot (Just 2) Flexible)
+  , (8, Node (GCon "UnusedBound" []) Nothing Rigid)
+  ])
   (IM.singleton 3 2) 10
 
 checkGaps :: () -> Either String ()
 checkGaps unit = do
   let result = C.pruneEmbedding 4 3 gapGraph
-  assert (L.eqList (\a b -> a == b) (IM.keys (G.nodes result)) ((:) 0 ((:) 2 ((:) 7 []))))
+  assert (L.eqList (\a b -> a == b) (IM.keys (G.nodes result)) [0, 2, 7])
     "unused fresh nodes or allocation gaps survived"
   assert (G.equalNode (G.nodeAt result 0) (G.nodeAt gapGraph 0)) "changed old node was restored or discarded"
   assert (G.equalNode (G.nodeAt result 3) (G.nodeAt gapGraph 2)) "old root alias changed"
@@ -79,25 +80,26 @@ checkGaps unit = do
 data AnnotationCase = AnnotationCase String String Int Bool
 
 annotationCases =
-  (:) (AnnotationCase "unused binder" "(\\x -> x) :: forall unused a. a -> a" 2 False)
-  ((:) (AnnotationCase "alias binder" "(\\x -> x) :: forall a (b >= a). b -> b" 2 False)
-  ((:) (AnnotationCase "bound is root" "(\\x -> x) :: forall (a >= forall b. b -> b). a" 2 False)
-  ((:) (AnnotationCase "unused compound bound" "(\\x -> x) :: forall (unused >= Int -> Bool) a. a -> a" 2 False)
-  ((:) (AnnotationCase "existing root" "(\\x -> x) :: exists a. a" 1 True)
-  ((:) (AnnotationCase "existing root and unused bound" "(\\x -> x) :: exists a. forall (unused >= Int -> Bool). a" 1 True)
-  ((:) (AnnotationCase "shared old child" "(\\x -> x) :: exists a. a -> a" 2 False) []))))))
+  [ AnnotationCase "unused binder" "(\\x -> x) :: forall unused a. a -> a" 2 False
+  , AnnotationCase "alias binder" "(\\x -> x) :: forall a (b >= a). b -> b" 2 False
+  , AnnotationCase "bound is root" "(\\x -> x) :: forall (a >= forall b. b -> b). a" 2 False
+  , AnnotationCase "unused compound bound" "(\\x -> x) :: forall (unused >= Int -> Bool) a. a -> a" 2 False
+  , AnnotationCase "existing root" "(\\x -> x) :: exists a. a" 1 True
+  , AnnotationCase "existing root and unused bound" "(\\x -> x) :: exists a. forall (unused >= Int -> Bool). a" 1 True
+  , AnnotationCase "shared old child" "(\\x -> x) :: exists a. a -> a" 2 False
+  ]
 
 sourceConstraints label source = do
   original <- P.parseProgram label source
   normalized <- Standalone.normalize ImplicitPrelude original
   case normalized of
-    Just ((,,) imports program _) -> lowerSourceConstraints imports program
+    Just (imports, program, _) -> lowerSourceConstraints imports program
     Nothing -> case Prelude.withPrelude ImplicitPrelude original of
-      (,) imports program -> lowerSourceConstraints imports program
+      (imports, program) -> lowerSourceConstraints imports program
 
 lowerSourceConstraints imports program = do
   canonical <- Classes.canonicalSourceProgram imports program
-  (,) lowered _ <- Classes.lowerClassesWithImports imports canonical
+  (lowered, _) <- Classes.lowerClassesWithImports imports canonical
   C.generateProgram lowered
 
 checkAnnotation :: AnnotationCase -> Either String ()
@@ -106,11 +108,11 @@ checkAnnotation (AnnotationCase label source count shared) = do
   let graph = C.initialGraph constraints
   roots <- case C.form (C.skeleton constraints) of
     FApply coercion _ _ _ -> case C.form coercion of
-      FCoercion _ a b -> Right ((,) a b)
+      FCoercion _ a b -> Right (a, b)
       _ -> Left "annotation did not produce a coercion"
     _ -> Left "annotation did not produce an application"
   case roots of
-    (,) domain result -> do
+    (domain, result) -> do
       assert (IS.size (G.reachable graph domain) == count && IS.size (G.reachable graph result) == count)
         (label ++ ": bound pruning changed the embedded type nodes")
       assert (if shared then domain == result else L.not (domain == result))

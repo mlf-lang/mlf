@@ -86,24 +86,24 @@ module SelectorModel where {
   isRole category entity = (compareRole category (role entity) == 0);
   parent entity =
     case role entity of {
-      Constructor name -> Just ((,) (owner entity) name);
-      Method name -> Just ((,) (owner entity) name);
-      Boolean _ -> Just ((,) "Prelude" "Bool");
-      FieldSelector name -> Just ((,) (owner entity) name);
+      Constructor name -> Just (owner entity, name);
+      Method name -> Just (owner entity, name);
+      Boolean _ -> Just ("Prelude", "Bool");
+      FieldSelector name -> Just (owner entity, name);
       _ -> Nothing
     };
   emptyInterface = Interface M.empty;
   interface entities =
     Interface
       (M.fromListWith compareKey (Set.union compareEntity)
-         (map (\entity -> (,) ((,) (space entity) (spelling entity)) (Set.singleton entity))
+         (map (\entity -> ((space entity, spelling entity), Set.singleton entity))
             entities));
   interfaceMap (Interface entries) = entries;
   interfaceEntries (Interface entries) = M.toList entries;
   union (Interface a) (Interface b) =
     Interface (M.unionWith compareKey (Set.union compareEntity) a b);
   lookupEntities namespace name (Interface entries) =
-    M.findWithDefault compareKey Set.empty ((,) namespace name) entries;
+    M.findWithDefault compareKey Set.empty (namespace, name) entries;
   visible (Interface entries) = Set.unions compareEntity (M.elems entries);
 
   sourceReference name = if Lexer.textStartsAt name 0 "$MLF.Source." then stringSlice name 12 (stringLength name - 12) else name;
@@ -111,7 +111,7 @@ module SelectorModel where {
   lookupEntity namespace name env =
     case Set.toList (lookupEntities namespace (sourceReference name) env) of {
       [] -> Left ("name is not in scope: " ++ name);
-      (:) entity [] -> Right entity;
+      [entity] -> Right entity;
       entities ->
         Left ("ambiguous name " ++ (name ++ (": " ++ intercalate ", " (map label entities))))
     };
@@ -127,7 +127,7 @@ module SelectorModel where {
       ExportValue name ->
         do {
           entity <- lookupEntity Terms name env;
-          Right (interface ((:) entity []))
+          Right (interface [entity])
         };
       ExportType name Abstract ->
         if hiding
@@ -152,7 +152,7 @@ module SelectorModel where {
           filter
             (\entity ->
                eqMaybe (eqPair eqString eqString) (parent entity)
-                 (Just ((,) (owner ty) (spelling ty))))
+                 (Just (owner ty, spelling ty)))
             (Set.toList (visible env))
       };
       chosen <-
@@ -163,12 +163,12 @@ module SelectorModel where {
             mapM
               (\child ->
                  case filter (\entity -> eqString child (spelling entity)) children of {
-                   (:) entity [] -> Right entity;
+                   [entity] -> Right entity;
                    _ -> Left (child ++ (" is not a visible member of " ++ name))
                  })
               names
         };
-      Right (interface ((:) ty chosen))
+      Right (interface (ty : chosen))
     };
 
   partialSelectItem hiding env item =
@@ -187,7 +187,7 @@ module SelectorModel where {
           types = lookupEntities Types name env
         } in
         let {
-          parents = map (\entity -> (,) (owner entity) (spelling entity)) (Set.toList types)
+          parents = map (\entity -> (owner entity, spelling entity)) (Set.toList types)
         } in
         let {
           children =

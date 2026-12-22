@@ -20,7 +20,7 @@ compareKey (Key left _) (Key right _) = L.compareInt left right
 
 labelAt :: Int -> Map Key Int -> String
 labelAt identity tree = case M.lookupGE compareKey (Key identity "search") tree of
-  Just ((,) (Key actual label) _) -> if actual == identity then label else "wrong key"
+  Just (Key actual label, _) -> if actual == identity then label else "wrong key"
   Nothing -> "missing"
 
 containsBit :: Int -> Int -> Bool
@@ -33,7 +33,7 @@ rightValue :: Int -> Int
 rightValue key = key * 5 - 2
 
 smallMap :: (Int -> Int) -> Int -> Map Int Int
-smallMap value mask = M.fromDistinctAscList (L.map (\key -> (,) key (value key)) (L.filter (containsBit mask) (L.range 0 4)))
+smallMap value mask = M.fromDistinctAscList (L.map (\key -> (key, value key)) (L.filter (containsBit mask) (L.range 0 4)))
 
 checkEntry :: Int -> Int -> Map Int Int -> Map Int Int -> Map Int Int -> Map Int Int -> Int -> Bool
 checkEntry left right united combined different common key =
@@ -65,19 +65,19 @@ checkPair left right =
 semantics :: IO ()
 semantics = do
   expect (L.all (\left -> L.all (checkPair left) (L.range 0 31)) (L.range 0 31)) "1024 subset pairs"
-  let a = M.fromDistinctAscList ((:) ((,) 1 (panic "left value demanded")) ((:) ((,) 2 42) []))
-  let b = M.fromDistinctAscList ((:) ((,) 2 (panic "right value demanded")) ((:) ((,) 3 (panic "right-only value demanded")) []))
+  let a = M.fromDistinctAscList [(1, panic "left value demanded"), (2, 42)]
+  let b = M.fromDistinctAscList [(2, panic "right value demanded"), (3, panic "right-only value demanded")]
   expect (M.size (M.union L.compareInt a b) == 3 && M.get L.compareInt 2 (M.union L.compareInt a b) == 42) "union values stay lazy and left biased"
   expect (M.size (M.unionWith L.compareInt (\x y -> panic "union combination demanded") a b) == 3) "unionWith combination stays lazy"
   expect (M.size (M.difference L.compareInt a b) == 1) "difference ignores stored values"
   expect (M.size (M.intersectionWith L.compareInt (\x y -> panic "intersection combination demanded") a b) == 1) "intersectionWith combination stays lazy"
   expect (M.get L.compareInt 2 (M.intersection L.compareInt a b) == 42) "intersection chooses left value"
   expect (case M.get L.compareInt 1 recursiveValues of {Link linked -> M.size linked == 2}) "recursive values stay lazy"
-  let numbers = M.fromDistinctAscList ((:) ((,) 1 10) ((:) ((,) 2 20) []))
+  let numbers = M.fromDistinctAscList [(1, 10), (2, 20)]
   expect (M.foldlWithKey (\acc key value -> if key == 2 then 42 else panic "foldlWithKey intermediate demanded") 0 numbers == 42) "generic keyed fold stays lazy"
   expect (M.foldl (\acc value -> if value == 20 then 42 else panic "foldl intermediate demanded") 0 numbers == 42) "generic fold stays lazy"
-  let taggedLeft = M.fromList compareKey ((:) ((,) (Key 1 "left-one") 7) ((:) ((,) (Key 2 "left-two") 8) []))
-  let taggedRight = M.fromList compareKey ((:) ((,) (Key 2 "right-two") 9) ((:) ((,) (Key 3 "right-three") 10) []))
+  let taggedLeft = M.fromList compareKey [(Key 1 "left-one", 7), (Key 2 "left-two", 8)]
+  let taggedRight = M.fromList compareKey [(Key 2 "right-two", 9), (Key 3 "right-three", 10)]
   expect (eqString (labelAt 2 (M.union compareKey taggedLeft taggedRight)) "left-two") "union key representative"
   -- Unequal sizes exercise both insertion directions; equal comparator keys
   -- deliberately carry distinct observable labels.
@@ -93,7 +93,7 @@ semantics = do
   expect (M.size (M.unionWith (\x y -> panic "empty union compared keys") (\x y -> panic "empty union combined values") M.empty taggedRight) == 2) "empty left union does not compare or combine"
   expect (eqString (labelAt 2 (M.intersection compareKey taggedLeft taggedRight)) "left-two") "intersection key representative"
   expect (eqString (labelAt 1 (M.difference compareKey taggedLeft taggedRight)) "left-one") "difference key representative"
-  let sparse = M.fromDistinctAscList ((:) ((,) (-4611686018427392000) 5) ((:) ((,) 0 6) ((:) ((,) 4611686018427392000 7) [])))
+  let sparse = M.fromDistinctAscList [((-4611686018427392000), 5), (0, 6), (4611686018427392000, 7)]
   expect (M.valid L.compareInt (M.union L.compareInt sparse sparse) && M.size (M.difference L.compareInt sparse sparse) == 0 && M.size (M.intersection L.compareInt sparse sparse) == 3) "sparse boxed Int64 keys"
   putStrLn "map fold semantics: 1024 subset pairs and laziness/key checks passed"
 

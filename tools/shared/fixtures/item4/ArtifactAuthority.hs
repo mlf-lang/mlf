@@ -17,7 +17,7 @@ import qualified MLF.Primitive as Prim
 
 list = foldr (:) []
 toList [] = []
-toList ((:) x xs) = x : toList xs
+toList (x : xs) = x : toList xs
 check name ok = if ok then putStrLn ("PASS " ++ name) else error name
 expect label result = case result of
   T.Left err -> error (label ++ ": " ++ B.unpack err)
@@ -40,12 +40,12 @@ main = do
     not (Prim.eqString (A.definitionName "authority" malformedCons) ":")
   ordinary <- resolve "User" "module User where\nimport MLF.Primitive hiding (HasCallStack)\nclass HasCallStack a where { witness :: a -> Int }\n"
   check "ordinary same-spelling class cannot become managed constraint" $ case Modules.renamedClasses (Modules.resolvedContents ordinary) of
-    (:) (T.SClassDecl name _ _ _) [] -> not (Prim.eqString name "MLFHasCallStack")
+    [T.SClassDecl name _ _ _] -> not (Prim.eqString name "MLFHasCallStack")
     _ -> False
   private <- resolve "User" "module User (MLFStackEvidence(..)) where\nimport MLF.Primitive\ndata MLFStackEvidence = MLFStackEvidence Int\n"
   let ds = Modules.renamedDatatypes (Modules.resolvedContents private)
   check "same-spelling private type and constructor remain user-owned" $ case ds of
-    (:) d [] -> not (Prim.eqString (D.datatypeName d) "MLFStackEvidence") &&
+    [d] -> not (Prim.eqString (D.datatypeName d) "MLFStackEvidence") &&
       S.all (\c -> not (Prim.eqString (D.constructorName c) "MLFStackEvidence")) (D.datatypeConstructors d)
     _ -> False
   env <- expect "validate distinct user declaration with intrinsic registry" (D.validateDeclarations ds)
@@ -61,7 +61,7 @@ main = do
   check "forged canonical frame layout rejected at linker authority boundary" $ case A.validateLayouts (list [emptyIface (list [D.stackFrameDeclaration])]) of
     T.Left _ -> True
     _ -> False
-  let fakeClass = T.SClassDecl "MLFHasCallStack" (list [(,) "a" T.Star]) [] []
+  let fakeClass = T.SClassDecl "MLFHasCallStack" (list [("a", T.Star)]) [] []
       fakeClassIface = A.CrateInterface "fake-class" [] [] [] [] [] (list [fakeClass]) [] [] [] "" "object" [] Modules.emptyFrontendMetadata
   check "ordinary class metadata cannot claim compiler-managed predicate" $ case A.validateLayouts (list [fakeClassIface]) of
     T.Left message -> "compiler-managed constraint, not a class" `isInfixOf` B.unpack message
@@ -69,7 +69,7 @@ main = do
   let privateExports = list [Modules.Entity "MLF.Primitive" "MLFStackEvidence" Modules.BuiltinType,
                             Modules.Entity "MLF.Primitive" "MLFStackEvidence" (Modules.Constructor "MLFStackEvidence")]
       forgedExports = A.CrateInterface "forged-exports" [] (list ["User"])
-        (list [(,) "User" privateExports]) (list [(,) "User" []])
+        (list [("User", privateExports)]) (list [("User", [])])
         [] [] [] [] [] "" "object" [] Modules.emptyFrontendMetadata
   check "private intrinsic type and constructor exports require real ownership" $ case A.validateExportBoundary M.empty forgedExports of
     T.Left message -> "outside its dependency boundary" `isInfixOf` B.unpack message
@@ -85,7 +85,7 @@ main = do
   let entities = Set.toList (Modules.visible exposed)
       managed = Modules.Entity "MLF.Primitive" "HasCallStack" Modules.ManagedConstraint
       facadeIface = A.CrateInterface "facade" [] (list ["Facade"])
-        (list [(,) "Facade" entities]) (list [(,) "Facade" (list ["MLF.Primitive"])])
+        (list [("Facade", entities)]) (list [("Facade", list ["MLF.Primitive"])])
         [] [] [] [] [] "" "object" [] Modules.emptyFrontendMetadata
   check "qualified import reexport retains exact managed identity" $
     S.eqList (\a b -> Modules.compareEntity a b == 0) entities (list [managed])
@@ -103,12 +103,12 @@ main = do
       family = T.DataDecl ty [] (list [T.ConstructorDecl only [], T.ConstructorDecl other []])
       visible = list [typeEntity, onlyEntity]
       hiddenIface = A.CrateInterface identity [] (list ["Provider"])
-        (list [(,) "Provider" visible]) (list [(,) "Provider" []])
+        (list [("Provider", visible)]) (list [("Provider", [])])
         (list [family]) [] [] (list [family]) [] "" "object" [] Modules.emptyFrontendMetadata
   restored <- expect "decode restricted-constructor interface" (A.decodeInterface (A.encodeInterface hiddenIface))
   _ <- expect "validate complete hidden-constructor layout" (A.validateLayouts (list [restored]))
   check "hidden constructors survive interface refutability inventory" $ case A.crateData restored of
-    (:) d [] -> S.eqList Prim.eqString (S.map D.constructorName (D.datatypeConstructors d)) (list [only,other])
+    [d] -> S.eqList Prim.eqString (S.map D.constructorName (D.datatypeConstructors d)) (list [only,other])
     _ -> False
   check "hidden constructor remains absent from source export inventory" $
     not (S.any (\e -> Modules.compareEntity e otherEntity == 0) (S.concatMap S.snd (A.crateExports restored)))

@@ -41,8 +41,8 @@ batch request = do
 main = do
   args <- O.allArguments
   case args of
-    (:) "--batch" ((:) request []) -> batch request
-    (:) target ((:) expected []) -> do
+    ["--batch", request] -> batch request
+    [target, expected] -> do
       checked <- check target expected
       case checked of { Left error -> O.fatal error; Right () -> return () }
     _ -> O.fatal "check-target TARGET EXPECTED-TYPE | --batch REQUEST"

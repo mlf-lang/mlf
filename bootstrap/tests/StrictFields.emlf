@@ -9,16 +9,16 @@ import qualified Bootstrap.Std as L
 import qualified Bootstrap.LLVM.Codegen as CG
 
 cs :: Map String Int
-cs = M.fromList compareString ((:) ((,) "C" 3) ((:) ((,) "One" 1) ((:) ((,) "Wrap" 1) ((:) ((,) "Empty" 0) []))))
+cs = M.fromList compareString [("C", 3), ("One", 1), ("Wrap", 1), ("Empty", 0)]
 
-equalBools :: [] Bool -> [] Bool -> Bool
+equalBools :: [Bool] -> [Bool] -> Bool
 equalBools xs ys = case xs of
   [] -> L.null ys
-  (:) x rest -> case ys of
+  x : rest -> case ys of
     [] -> False
-    (:) y tail -> (if x then y else L.not y) && equalBools rest tail
+    y : tail -> (if x then y else L.not y) && equalBools rest tail
 
-equalOptional :: Maybe ([] Bool) -> Maybe ([] Bool) -> Bool
+equalOptional :: Maybe [Bool] -> Maybe [Bool] -> Bool
 equalOptional xs ys = case xs of
   Nothing -> case ys of { Nothing -> True; _ -> False }
   Just x -> case ys of { Just y -> equalBools x y; _ -> False }
@@ -30,30 +30,21 @@ check (Case label c expression expected) =
 
 
 
-data Case = Case String String CoreExpr (Maybe ([] Bool))
-cases :: [] Case
+data Case = Case String String CoreExpr (Maybe [Bool])
+cases :: [Case]
 cases =
   let p n = XName n "probe" in
   let v n = CVar (p n) in
-  let lam ps b = mkLam (L.map (\n -> (,) (p n) RepPtr) ps) b in
+  let lam ps b = mkLam (L.map (\n -> (p n, RepPtr)) ps) b in
   let seqC a b = mkSeqCore RepPtr a b in
   let panicC msg = CApp (CPrim PPanic) (CString msg) in
   let cApp a b c = CApp (CApp (CApp (CCon "C") a) b) c in
   let oneApp a = CApp (CCon "One") a in
   let strictWorker = CLet (p 0) RepPtr (lam [1, 2, 3] (seqC (v 1) (seqC (v 3) (cApp (v 1) (v 2) (v 3)))))
-        (mkApp (v 0) ((:) (CInt 1) ((:) (panicC "unused") ((:) (CInt 3) [])))) in
-  ((:) (Case "strict worker, lazy value" "C" strictWorker (Just ((:) True ((:) False ((:) True [])))))
-  ((:) (Case "partial escape invalidates all" "C" (CLet (p 4) RepPtr (CCon "C") strictWorker) (Just ((:) False ((:) False ((:) False [])))))
-  ((:) (Case "literal and constructor atoms" "C" (cApp (CInt 1) (oneApp (panicC "unused")) (lam [9] (panicC "unused"))) (Just ((:) True ((:) True ((:) True [])))))
-  ((:) (Case "meet across sites" "C" (CLet (p 8) RepPtr strictWorker (cApp (panicC "unused") (CInt 2) (CInt 3))) (Just ((:) False ((:) False ((:) True [])))))
-  ((:) (Case "anonymous callback drops capture facts" "One" (CLet (p 0) RepPtr (lam [1] (seqC (v 1) (lam [2] (oneApp (v 1))))) (CApp (v 0) (CInt 1))) (Just ((:) False [])))
-  ((:) (Case "compound suspension drops capture facts" "One" (CLet (p 0) RepPtr (lam [1] (seqC (v 1) (CApp (CCon "Wrap") (seqC (CInt 1) (oneApp (v 1)))))) (CApp (v 0) (CInt 1))) (Just ((:) False [])))
-  ((:) (Case "strict let canonical result" "One" (CLet (p 1) RepPtr (CApp (CApp (CPrim PAddInt) (CInt 1)) (CInt 2)) (seqC (v 1) (oneApp (v 1)))) (Just ((:) True [])))
-  ((:) (Case "recursive hole remains unknown" "One" (CLetRec ((:) ((,,) (p 1) RepPtr (CInt 1)) []) (seqC (v 1) (oneApp (v 1)))) (Just ((:) False [])))
-  ((:) (Case "unused constructor has no vacuous fact" "C" (CInt 0) Nothing)
-  ((:) (Case "pattern fields remain unknown" "One" (CCase (cApp (CInt 1) (CInt 2) (CInt 3)) Nothing RepPtr ((:) (CoreAlt (XConstructorPattern "C" ((:) (Just (p 1)) ((:) Nothing ((:) Nothing [])))) (oneApp (v 1))) [])) (Just ((:) False [])))
-  ((:) (Case "lazy default binder remains unknown" "One" (mkCaseFromAlts (CInt 1) RepPtr ((:) (CoreAlt (XDefaultPattern (Just (p 1))) (oneApp (v 1))) [])) (Just ((:) False [])))
-  ((:) (Case "checked default binder is canonical" "One" (CCase (CCon "Empty") Nothing RepPtr ((:) (CoreAlt (XConstructorPattern "Empty" []) (oneApp (CInt 1))) ((:) (CoreAlt (XDefaultPattern (Just (p 1))) (oneApp (v 1))) []))) (Just ((:) True []))) []))))))))))))
+        (mkApp (v 0) [CInt 1, panicC "unused", CInt 3]) in
+  (Case "strict worker, lazy value" "C" strictWorker (Just [True, False, True]) : Case "partial escape invalidates all" "C" (CLet (p 4) RepPtr (CCon "C") strictWorker) (Just [False, False, False]) : Case "literal and constructor atoms" "C" (cApp (CInt 1) (oneApp (panicC "unused")) (lam [9] (panicC "unused"))) (Just [True, True, True]) : Case "meet across sites" "C" (CLet (p 8) RepPtr strictWorker (cApp (panicC "unused") (CInt 2) (CInt 3))) (Just [False, False, True]) : Case "anonymous callback drops capture facts" "One" (CLet (p 0) RepPtr (lam [1] (seqC (v 1) (lam [2] (oneApp (v 1))))) (CApp (v 0) (CInt 1))) (Just [False]) : Case "compound suspension drops capture facts" "One" (CLet (p 0) RepPtr (lam [1] (seqC (v 1) (CApp (CCon "Wrap") (seqC (CInt 1) (oneApp (v 1)))))) (CApp (v 0) (CInt 1))) (Just [False]) : Case "strict let canonical result" "One" (CLet (p 1) RepPtr (CApp (CApp (CPrim PAddInt) (CInt 1)) (CInt 2)) (seqC (v 1) (oneApp (v 1)))) (Just [True]) : Case "recursive hole remains unknown" "One" (CLetRec [(p 1, RepPtr, CInt 1)] (seqC (v 1) (oneApp (v 1)))) (Just [False]) : Case "unused constructor has no vacuous fact" "C" (CInt 0) Nothing : Case "pattern fields remain unknown" "One" (CCase (cApp (CInt 1) (CInt 2) (CInt 3)) Nothing RepPtr [CoreAlt (XConstructorPattern "C" [Just (p 1), Nothing, Nothing]) (oneApp (v 1))]) (Just [False]) : [ Case "lazy default binder remains unknown" "One" (mkCaseFromAlts (CInt 1) RepPtr [CoreAlt (XDefaultPattern (Just (p 1))) (oneApp (v 1))]) (Just [False])
+  , Case "checked default binder is canonical" "One" (CCase (CCon "Empty") Nothing RepPtr [CoreAlt (XConstructorPattern "Empty" []) (oneApp (CInt 1)), CoreAlt (XDefaultPattern (Just (p 1))) (oneApp (v 1))]) (Just [True])
+  ])
 
 contains :: String -> String -> Bool
 contains needle text = L.any (\index -> eqString needle (stringSlice text index (stringLength needle)))
@@ -67,13 +58,13 @@ lowering =
   let variable n = CVar (name n) in
   let seqTerm a b = mkSeqCore RepPtr a b in
   let expression = CLet (name 0) RepPtr (CLam (name 1) RepPtr (seqTerm (variable 1) (CApp (CCon "Cell") (variable 1))))
-        (CCase (CApp (variable 0) (CInt 42)) Nothing RepPtr ((:) (CoreAlt (XConstructorPattern "Cell" ((:) (Just (name 2)) []))
-          (seqTerm (variable 2) (CApp (CPrim PPrintInt) (variable 2)))) [])) in
-  let constructors = M.fromList compareString ((:) ((,) "()" ((,) 0 0)) ((:) ((,) "Cell" ((,) 1 1)) [])) in
+        (CCase (CApp (variable 0) (CInt 42)) Nothing RepPtr [CoreAlt (XConstructorPattern "Cell" [Just (name 2)])
+          (seqTerm (variable 2) (CApp (CPrim PPrintInt) (variable 2)))]) in
+  let constructors = M.fromList compareString [("()", (0, 0)), ("Cell", (1, 1))] in
   case CG.generate constructors expression of
     Left message -> panic message
-    Right ((,) entry code) -> case L.filter (contains ("define private ptr " ++ entry ++ "(")) code of
-      (:) body [] -> if contains "call ptr @mlf.force(" body then panic "proven constructor field was forced" else 1
+    Right (entry, code) -> case L.filter (contains ("define private ptr " ++ entry ++ "(")) code of
+      [body] -> if contains "call ptr @mlf.force(" body then panic "proven constructor field was forced" else 1
       _ -> panic "missing strict-field lowering entry"
 
 main = printInt (lowering + L.sum (L.map check cases))

@@ -18,11 +18,11 @@ withScratch action = do
  root <- getEnv "MLF_TEST_WORK"
  O.require (stringLength root > 0) "missing test work directory"
  O.mkdir (root ++ "/scratch")
- code <- O.exec "" ((:) "mktemp" ((:) "-d" ((:) (root ++ "/scratch/test.XXXXXXXX") []))) "" (root ++ "/mktemp.out") (root ++ "/mktemp.err") 60
+ code <- O.exec "" ["mktemp", "-d", root ++ "/scratch/test.XXXXXXXX"] "" (root ++ "/mktemp.out") (root ++ "/mktemp.err") 60
  assert (code == 0) "creating test scratch directory failed"
  text <- readFile (root ++ "/mktemp.out")
  let dir = O.trim text
  result <- action dir
  O.remove dir
  return result
-removeFile path = O.run "" ((:) "/bin/rm" ((:) "-f" ((:) path [])))
+removeFile path = O.run "" ["/bin/rm", "-f", path]

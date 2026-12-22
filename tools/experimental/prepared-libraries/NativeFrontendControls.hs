@@ -41,7 +41,7 @@ module Main where {
   builtinBindings (AdmittedRoot _ _ count) = count;
   compileAdmitted raw mode loaded = case Libraries.nativeCrateInputsUsing Data.parseLibrary raw mode loaded of {
     Left err -> ioReturn (Left err);
-    Right ((,) sources interfaces) -> do {
+    Right (sources, interfaces) -> do {
       result <- Source.compile Session.MemoryQueries mode sources interfaces;
       case result of {
         Left err -> ioReturn (Left err);
@@ -52,14 +52,14 @@ module Main where {
             closed <- Source.close objects root;
             let { object = Session.rootObject root;
                   own = S.fromList compareString (map fst (Artifact.crateBindings (Artifact.objectInterface object)));
-                  builtin = S.fromList compareString (concatMap (\((,) _ iface) ->
+                  builtin = S.fromList compareString (concatMap (\(_, iface) ->
                     if eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity then map fst (Artifact.crateBindings iface) else []) interfaces);
                   parameters = case object of {
                     Artifact.OpenCrateObject _ package -> concatMap (compose Open.parameters snd) (Open.packageFragments package);
                     _ -> []
                   };
                   imported = M.fromList compareString (filter (\row -> not (S.member compareString (fst row) own))
-                    (map (\((,) name ty) -> (,) (X.nameHint name) ty) parameters));
+                    (map (\(name, ty) -> (X.nameHint name, ty)) parameters));
                   external = M.filterWithKey (\key _ -> not (S.member compareString key builtin)) imported;
                   builtinCount = length (filter (\key -> S.member compareString key builtin) (M.keys imported)) };
             Right (AdmittedRoot closed external builtinCount)
@@ -132,7 +132,7 @@ module Main where {
   };
   integerResult :: String -> Checked.CheckedTerm -> IO ();
   integerResult label checked = do {
-    (,) environment _ <- require (Runtime.prepare False (Checked.term checked));
+    (environment, _) <- require (Runtime.prepare False (Checked.term checked));
     value <- require (Runtime.evaluate environment (Runtime.REnv M.empty) (X.erase (Checked.term checked)));
     assertion (case value of { Runtime.RInteger number -> number == 42; _ -> False })
       (label ++ ": datatype, import or local scope changed the result 42")

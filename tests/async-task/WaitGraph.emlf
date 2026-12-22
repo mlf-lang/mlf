@@ -132,13 +132,7 @@ cleanupErrors = do
 main = do
  selection <- getEnv "MLF_ASYNC_CASE"
  let cases =
-       (:) ((,) "self-await-rejected" (check self "PASS self-await-rejected")) (
-       (:) ((,) "mutual-wait-cycle-rejected" (check mutual "PASS mutual-wait-cycle-rejected")) (
-       (:) ((,) "primary-and-cleanup-errors-retained" (cleanupErrors)) (
-       (:) ((,) "nested-late-cleanup-after-primary-and-parent-stop" (nestedCleanup)) (
-       (:) ((,) "synchronous-ancestor-stop-before-notification" (ancestorStop)) (
-       (:) ((,) "cancelled-root-signals-and-joins-sibling" (rootCancellation)) (
-       []))))))
+       ("self-await-rejected", check self "PASS self-await-rejected") : ("mutual-wait-cycle-rejected", check mutual "PASS mutual-wait-cycle-rejected") : ("primary-and-cleanup-errors-retained", cleanupErrors) : ("nested-late-cleanup-after-primary-and-parent-stop", nestedCleanup) : ("synchronous-ancestor-stop-before-notification", ancestorStop) : ("cancelled-root-signals-and-joins-sibling", rootCancellation) : []
  if eqString selection "" || S.any (\entry -> eqString (S.fst entry) selection) cases
-   then S.mapM_ (\((,) label action) -> if eqString selection "" || eqString selection label then action else ioReturn ()) cases
+   then S.mapM_ (\(label, action) -> if eqString selection "" || eqString selection label then action else ioReturn ()) cases
    else exitWith 2

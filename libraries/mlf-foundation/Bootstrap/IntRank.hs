@@ -67,7 +67,7 @@ module Bootstrap.IntRank where {
   mapRank key offset (MapIndex tree) = mapRankTree key offset tree;
   mapSelect :: forall a. Int -> MapIndex a -> Maybe Int;
   mapSelect position (MapIndex tree) = case mapEntryTree position tree of {
-    Nothing -> Nothing; Just ((,) key value) -> Just key
+    Nothing -> Nothing; Just (key, value) -> Just key
   };
   setRank :: Int -> SetIndex -> Maybe Int;
   setRank key (SetIndex tree) = setRankTree key 0 tree;
@@ -81,11 +81,11 @@ module Bootstrap.IntRank where {
       if P.left key prefix then mapRankTree key (offset + (if P.signBranch prefix then mapTreeSize right else 0)) left
       else mapRankTree key (offset + (if P.signBranch prefix then 0 else mapTreeSize left)) right
   };
-  mapEntryTree :: forall a. Int -> IntMapTree a -> Maybe ((,) Int a);
+  mapEntryTree :: forall a. Int -> IntMapTree a -> Maybe (Int, a);
   mapEntryTree position tree =
     if position < 0 || position >= mapTreeSize tree then Nothing else case tree of {
       IntMapNil -> Nothing;
-      IntMapTip key value -> Just ((,) key value);
+      IntMapTip key value -> Just (key, value);
       IntMapBin count prefix left right ->
         if P.signBranch prefix then
           if position < mapTreeSize right then mapEntryTree position right else mapEntryTree (position - mapTreeSize right) left

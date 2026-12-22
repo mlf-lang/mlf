@@ -42,7 +42,7 @@ module IdentityInventory where {
       XLetRec bs b ->
         termIdentities b
           (foldl
-             (\acc ((,,) n t a) ->
+             (\acc (n, t, a) ->
                 termIdentities a (typeIdentities t (Set.insert (X.nameId n) acc)))
              seen
              bs);

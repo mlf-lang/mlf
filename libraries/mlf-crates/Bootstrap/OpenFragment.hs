@@ -490,7 +490,7 @@ compactNode tag fields =
   let replace rest = case rest of
         [] -> Nothing
         (raw, changed) : tail -> case changed of
-          Nothing -> mapOptional ((:) raw) (replace tail)
+          Nothing -> mapOptional (raw :) (replace tail)
           Just updated -> Just (storedWire updated : map (\(plain, option) -> fromMaybe plain (mapOptional storedWire option)) tail)
       ground = any (\field -> case snd field of Just value -> hasGroundRows value; Nothing -> False) fields
    in mapOptional (\children -> StoredTerm ground (W.VNode tag children)) (replace fields)

@@ -110,30 +110,30 @@ module Main (main) where {
     if eqInt dense 1 then subInt i (quotInt count 2)
     else mulInt i (subInt 0 7046029254386353131);
 
-  buildPairs :: Int -> Int -> Int -> Int -> [] ((,) Int Int);
+  buildPairs :: Int -> Int -> Int -> Int -> [(Int, Int)];
   buildPairs dense count start stop =
     if ltInt stop start then []
-    else (:) ((,) (keyOf dense count start) start) (buildPairs dense count (addInt start 1) stop);
+    else (keyOf dense count start, start) : buildPairs dense count (addInt start 1) stop;
 
-  buildKeys :: Int -> Int -> Int -> Int -> [] Int;
+  buildKeys :: Int -> Int -> Int -> Int -> [Int];
   buildKeys dense count start stop =
     if ltInt stop start then []
-    else (:) (keyOf dense count start) (buildKeys dense count (addInt start 1) stop);
+    else keyOf dense count start : buildKeys dense count (addInt start 1) stop;
 
-  buildSortedPairs :: Int -> Int -> Int -> [] ((,) Int Int);
+  buildSortedPairs :: Int -> Int -> Int -> [(Int, Int)];
   buildSortedPairs base j count =
     if ltInt (subInt count 1) j then []
-    else (:) ((,) (addInt j base) j) (buildSortedPairs base (addInt j 1) count);
+    else (addInt j base, j) : buildSortedPairs base (addInt j 1) count;
 
-  buildSortedKeys :: Int -> Int -> Int -> [] Int;
+  buildSortedKeys :: Int -> Int -> Int -> [Int];
   buildSortedKeys base j count =
     if ltInt (subInt count 1) j then []
-    else (:) (addInt j base) (buildSortedKeys base (addInt j 1) count);
+    else addInt j base : buildSortedKeys base (addInt j 1) count;
 
-  sumList :: Int -> [] Int -> Int;
+  sumList :: Int -> [Int] -> Int;
   sumList acc xs = case xs of {
     [] -> acc;
-    (:) v rest -> let { next = addInt acc v } in seq next (sumList next rest)
+    v : rest -> let { next = addInt acc v } in seq next (sumList next rest)
   };
 
   loopLookup :: Int -> Int -> Int -> IntMap Int -> Int -> Int -> Int;

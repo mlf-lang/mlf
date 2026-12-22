@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Package.Benchmark where
 
@@ -566,7 +567,7 @@ initialBodies =
 
 pairs :: Int -> [(Int, Int)]
 pairs size =
-  S.concatMap (\i -> S.map ((,) i) (S.range (i + 1) (size - 1))) (S.range 0 (size - 1))
+  S.concatMap (\i -> S.map (i,) (S.range (i + 1) (size - 1))) (S.range 0 (size - 1))
 
 energy :: [Body] -> Double
 energy bodies =

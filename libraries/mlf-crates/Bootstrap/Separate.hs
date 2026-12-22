@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Separate where
 
@@ -644,12 +645,12 @@ sourceHasHygienePrefix =
 
 cleanSourceWith clean (SourceModule path name exports imports ds cs is vs body syntax (SourceFrontendDecls fixities syns newtypes stricts records defaults)) =
   do
-    values <- traverseEither (\(n, a, e) -> mapEither ((,,) n a) (clean e)) vs
+    values <- traverseEither (\(n, a, e) -> mapEither (n, a,) (clean e)) vs
     instances <-
       traverseEither
         ( \(SInstanceDecl vars context klass head methods) ->
             do
-              methods2 <- traverseEither (\(n, e) -> mapEither ((,) n) (clean e)) methods
+              methods2 <- traverseEither (\(n, e) -> mapEither (n,) (clean e)) methods
               Right (SInstanceDecl vars context klass head methods2)
         )
         is
@@ -657,7 +658,7 @@ cleanSourceWith clean (SourceModule path name exports imports ds cs is vs body s
       case body of
         Nothing -> Right Nothing
         Just e -> mapEither Just (clean e)
-    defaults2 <- traverseEither (\(cls, m, e) -> mapEither ((,,) cls m) (clean e)) defaults
+    defaults2 <- traverseEither (\(cls, m, e) -> mapEither (cls, m,) (clean e)) defaults
     Right
       ( SourceModule
           path

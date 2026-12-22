@@ -22,7 +22,7 @@ match :: String -> String -> Int -> Int -> Int -> IO ()
 match pattern subject offset start end =
   assert (case R.find (regex pattern) subject offset of
     Nothing -> False
-    Just ((,) actualStart actualEnd) -> actualStart == start && actualEnd == end)
+    Just (actualStart, actualEnd) -> actualStart == start && actualEnd == end)
     ("find " ++ pattern)
 
 absent :: String -> String -> Int -> IO ()

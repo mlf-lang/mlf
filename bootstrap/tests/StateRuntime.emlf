@@ -17,7 +17,7 @@ environmentFrames = do
   let outer = XName (-7) "outer"
   let local = XName 4611686018427392000 "local"
   let base = R.REnv (M.singleton outer (Right (R.RInteger 42)))
-  let extended = R.envExtend (two ((,) local (Right (R.RInteger 7))) ((,) local (Right (R.RInteger 9)))) base
+  let extended = R.envExtend (two (local, Right (R.RInteger 7)) (local, Right (R.RInteger 9))) base
   expectEnvironment 9 local extended "environment extension keeps the last duplicate"
   expectEnvironment 42 outer extended "local frames preserve outer bindings"
   expectEnvironment 9 (XName 4611686018427392000 "different hint") extended "runtime lookup uses variable identity"
@@ -25,13 +25,13 @@ environmentFrames = do
   expectEnvironment 42 outer lazy "environment frames retain lazy values"
   let first = XName 81 "first"
   let second = XName 82 "second"
-  let recursive = R.recursiveEnv ds extended (two ((,,) first RepPtr (CVar second)) ((,,) second RepPtr (CInt 23)))
+  let recursive = R.recursiveEnv ds extended (two (first, RepPtr, CVar second) (second, RepPtr, CInt 23))
   expectEnvironment 23 first recursive "recursive frames share the recursive environment"
   expectEnvironment 42 outer recursive "recursive frames preserve captured bindings"
 
-one a = (:) a []
-two a b = (:) a (one b)
-three a b c = (:) a (two b c)
+one a = [a]
+two a b = a : one b
+three a b c = a : two b c
 call primitive arguments = mkApp (CPrim primitive) arguments
 ret value = call PSTReturn (one value)
 region action = call PRunST (one action)
@@ -103,22 +103,22 @@ functionCell = region (bindST array (new 1 (CLam parameter RepPtr (add (CVar par
   (bindST first (read (CVar array) 0) (ret (CApp (CVar first) (CInt 4)))))
 boxedCell = region (bindST array (new 1 (CApp (CCon "BoxValue") poison)) (read (CVar array) 0))
 recursiveCell = CLetRec
-  (one ((,,) stream RepPtr (mkApp (CCon "StreamValue") (two (CInt 1) (CVar stream)))))
+  (one (stream, RepPtr, mkApp (CCon "StreamValue") (two (CInt 1) (CVar stream))))
   (region (bindST array (new 1 (CVar stream)) (read (CVar array) 0)))
 isRecursive value = case value of
-  Right (R.RConstructor tag ((:) head ((:) tail []))) -> eqString tag "StreamValue" &&
+  Right (R.RConstructor tag [head, tail]) -> eqString tag "StreamValue" &&
     (case R.integer head of {Right 1 -> True; _ -> False}) &&
     (case tail of
-      Right (R.RConstructor nextTag ((:) nextHead rest)) -> eqString nextTag "StreamValue" &&
+      Right (R.RConstructor nextTag (nextHead : rest)) -> eqString nextTag "StreamValue" &&
         (case R.integer nextHead of {Right 1 -> True; _ -> False})
       _ -> False)
   _ -> False
 
-manyBinds = CLetRec (one ((,,) loop RepPtr (CLam counter RepPtr
+manyBinds = CLetRec (one (loop, RepPtr, CLam counter RepPtr
   (call PIfThenElse (three (call PEqInt (two (CVar counter) (CInt 0)))
     (ret (CInt 23))
     (thenST (ret (CCon "()"))
-      (CApp (CVar loop) (call PSubInt (two (CVar counter) (CInt 1))))))))))
+      (CApp (CVar loop) (call PSubInt (two (CVar counter) (CInt 1)))))))))
   (region (CApp (CVar loop) (CInt 10000)))
 
 main = do

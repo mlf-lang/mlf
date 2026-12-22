@@ -296,7 +296,7 @@ def check_installed_root(runner, compiler):
     entry = work / 'NativeMain.emlf'
     # Bootstrap.Std.length crosses the installed object boundary. A local-only
     # program could return the same value after entirely bypassing that object.
-    (work / 'Local.emlf').write_text('module Local (items) where\nitems = (:) 3 ((:) 4 [])\n')
+    (work / 'Local.emlf').write_text('module Local (items) where\nitems = [3, 4]\n')
     entry.write_text('module Main where\nimport qualified Bootstrap.Std as S\nimport qualified Local\n'
                      'main = printInt (S.length Local.items)\n')
     executable = work / 'native-main'

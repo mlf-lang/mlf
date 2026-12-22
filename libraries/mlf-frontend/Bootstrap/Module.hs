@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Module where
 
@@ -2327,7 +2328,7 @@ resolveFixityPattern env entityFixities pattern =
             unless (null leftover) (Left "malformed infix pattern chain")
             Right result
         SRecordPattern con fields ->
-          mapEither (SRecordPattern con) (mapM (\(f, p) -> mapEither ((,) f) (walk p)) fields)
+          mapEither (SRecordPattern con) (mapM (\(f, p) -> mapEither (f,) (walk p)) fields)
         _ -> Right pattern
 
 makeSection :: Bool -> SExpr -> SExpr -> Either String SExpr
@@ -2484,11 +2485,11 @@ resolveFixityExpr env entityFixities expression =
                       _ -> sub rhs
                   makeSection False rightExpr opExpr
               SRecordConstruct con fields ->
-                mapEither (SRecordConstruct con) (mapM (\(f, e) -> mapEither ((,) f) (sub e)) fields)
+                mapEither (SRecordConstruct con) (mapM (\(f, e) -> mapEither (f,) (sub e)) fields)
               SRecordUpdate target fields ->
                 do
                   target' <- sub target
-                  fields' <- mapM (\(f, e) -> mapEither ((,) f) (sub e)) fields
+                  fields' <- mapM (\(f, e) -> mapEither (f,) (sub e)) fields
                   Right (SRecordUpdate target' fields')
               SDeclScope ids b -> mapEither (SDeclScope ids) (sub b)
               SGivenScope gs b -> mapEither (SGivenScope gs) (sub b)
@@ -2682,7 +2683,7 @@ resolveBoundUsingWith ctx application bindings env bound expression =
             mapM
               ( \(binder, (_, mode, value)) -> do
                   m <- Fresh.freshLift (resolveRecursiveModeIn ctx Set.empty bindings env mode)
-                  fmap ((,,) binder m) (walk local value)
+                  fmap (binder, m,) (walk local value)
               )
               (zip binders defs)
           fmap (R.LetRec ds) (walk local b)
@@ -2693,7 +2694,7 @@ resolveBoundUsingWith ctx application bindings env bound expression =
             ( mapM
                 ( \(SAlternative p b) -> do
                     q <- pat p
-                    fmap ((,) q) (walk (under [q]) b)
+                    fmap (q,) (walk (under [q]) b)
                 )
                 arms
             )
@@ -2703,7 +2704,7 @@ resolveBoundUsingWith ctx application bindings env bound expression =
             ( mapM
                 ( \(ps, b) -> do
                     qs <- mapM pat ps
-                    fmap ((,) qs) (walk (under qs) b)
+                    fmap (qs,) (walk (under qs) b)
                 )
                 rows
             )
@@ -3774,13 +3775,13 @@ prepareCrateFrontend mode externalFrontend externalData slotByName bindings loca
           extNewtypeWrappers <-
             mapM
               ( \(_, canonicalCtor, wrapperName) ->
-                  mapEither ((,) canonicalCtor) (lookupExternalSlot wrapperName)
+                  mapEither (canonicalCtor,) (lookupExternalSlot wrapperName)
               )
               (frontendNewtypes externalFrontend)
           extStrictWrappers <-
             mapM
               ( \(canonicalCtor, _, wrapperName) ->
-                  mapEither ((,) canonicalCtor) (lookupExternalSlot wrapperName)
+                  mapEither (canonicalCtor,) (lookupExternalSlot wrapperName)
               )
               (frontendStrictFields externalFrontend)
           extClassDefaultEntries <-
@@ -4300,7 +4301,7 @@ linkResolvedWithScopeTable scopeTable bind close crate =
       mapLeft
         (displayNames publicNames)
         ( mapM
-            (\(owner, inst) -> mapEither ((,) owner) (close (Surface.helperScope bindings) inst))
+            (\(owner, inst) -> mapEither (owner,) (close (Surface.helperScope bindings) inst))
             instances
         )
     simplifiedInstances <-

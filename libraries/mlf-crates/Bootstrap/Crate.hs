@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Crate where
 
@@ -222,7 +223,7 @@ loadSourcesInPackage sourcePackage paths =
                   Right clean ->
                     do
                       remaining <- loadSourcesInPackage sourcePackage rest
-                      ioReturn (mapEither ((:) clean) remaining)
+                      ioReturn (mapEither (clean :) remaining)
 
 -- Only direct dependency namespaces are source-visible. The transitive
 -- metadata closure supplies their nominal identities and implementation ABI.
@@ -629,7 +630,7 @@ prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources = do
                 importedInstances <-
                   traverseEither
                     ( \(_, (name, inst)) ->
-                        mapEither ((,) name) (Surface.closeSourceInstance members memberMap inst)
+                        mapEither (name,) (Surface.closeSourceInstance members memberMap inst)
                     )
                     inheritedInstances
                 let closeLocal = Surface.closeIndexedInstance (Surface.helperEdgeScope edges)
@@ -637,7 +638,7 @@ prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources = do
                 local <-
                   traverseEither
                     ( \(metadata, row) ->
-                        mapEither ((,) (fst (snd metadata))) (closeLocal (replaceContext (snd (snd metadata)) (snd row)))
+                        mapEither (fst (snd metadata),) (closeLocal (replaceContext (snd (snd metadata)) (snd row)))
                     )
                     (zip localInstances localRows)
                 buildPlan
@@ -784,7 +785,7 @@ withPreludeMetadata existing load install spec sources interfaces =
             let updated =
                   withDependencies spec (nubBy eqString (metadata : specDependencies spec))
             loaded <- load (specDependencies updated)
-            ioReturn (mapEither ((,) updated) loaded)
+            ioReturn (mapEither (updated,) loaded)
     else ioReturn (Right (spec, interfaces))
 
 loadSpecFile load file = do

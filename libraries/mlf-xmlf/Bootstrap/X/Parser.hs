@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.X.Parser where
 
@@ -497,7 +498,7 @@ parameter =
         ( do
             n <- lowerDataName
             pToken ":"
-            pMap ((,) n) kindParser
+            pMap (n,) kindParser
         )
     )
     (pMap (\n -> (n, Star)) lowerDataName)

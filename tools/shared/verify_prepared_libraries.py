@@ -16,7 +16,7 @@ DATA = 'bootstrap/MLF/PreparedLibraryData.hs'
 NATIVE_DATA = 'bootstrap/MLF/PreparedNativeData.hs'
 # Exact committed disabled registry; arbitrary code containing `libraries = []`
 # must not bypass the populated-registry gate.
-EMPTY_SHA256 = 'eececfa9f5b0ef2901e749b4a1798ac2cf78bea3378d9e33fcbc0a0ded94c6b1'
+EMPTY_SHA256 = 'e1c01e463c9c8b123e2da3dc7c6b5db813aa245f9a138cd98ebd9b976c6222a9'
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()

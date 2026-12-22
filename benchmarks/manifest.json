@@ -104,15 +104,15 @@
     "benchmarks/mandelbrot/mlf/main.emlf": "48922cfad14d137174a6ea775b0e66bcadaa0c412fcf59b40730edc3299a5e5b",
     "benchmarks/reverse-complement/mlf/main.emlf": "255ae4145f105dd4eb9a1a2b03d1e1836f73138520b30d008c6d513e55e86c49",
     "benchmarks/k-nucleotide/mlf/main.emlf": "99686aede38336770313c09f722d0b40a8a7c00c6af82df7c5dc4dafcda5a578",
-    "benchmarks/regex-redux/mlf/main.emlf": "3121df83ab5cc09493a49f29248288ca025e6eb7a26020e372f70ad5f197c717",
-    "libraries/mlf-foundation/Bootstrap/Regex.hs": "016cda4d5a9cd2ed0161976ab4150d74c1b2843cb6a5a046aef72eccc1945b0d",
-    "libraries/mlf-foundation/Bootstrap/Types.hs": "ad229e531f638b2a54ab80b07e7e172ce18605e8dc0880354196489c6a976b3a",
-    "libraries/mlf-foundation/Bootstrap/Std.hs": "f812f607a7098c41f42aa8f109fa0c7018f17da5da6507e79a8b678847e85709",
-    "libraries/mlf-foundation/Bootstrap/IntMap.hs": "64c4bf3aade938f2f3254e1729e363e49ba10070cb1f827f421066a9d57f07ab",
-    "libraries/mlf-foundation/Bootstrap/IntSet.hs": "22ba53629634df644111a12bf821e9fc8bd14885f58c3bd169c763d33b80db0c",
-    "libraries/mlf-foundation/Bootstrap/Map.hs": "44de1ce46b1d59297089275ba3e6dc9ce1ed3e009c5ed8594feee041dd6f7320",
+    "benchmarks/regex-redux/mlf/main.emlf": "954f88c9c3ec25cbd630c446defad1dd948441e8243bc7ffcd45e9277bf4cf55",
+    "libraries/mlf-foundation/Bootstrap/Regex.hs": "68ded79eb205894c9d7ac93fed98026887411199f64addc595ce3e89920be000",
+    "libraries/mlf-foundation/Bootstrap/Types.hs": "2a89aa15fdc20863cd4641829a437f1aa80babe20aa130ba93628629e1636f46",
+    "libraries/mlf-foundation/Bootstrap/Std.hs": "d1fa018f152d066fcb76affa68292cbfc4a7602509145df2a51255a5df87124e",
+    "libraries/mlf-foundation/Bootstrap/IntMap.hs": "65d428647d3e28736b22adc3fc906bfb539164d1ad1802f1e0a987e9c1dd4738",
+    "libraries/mlf-foundation/Bootstrap/IntSet.hs": "54a47840e49d10952334119137f7cebfed558f42fff0726e9b44b70e835e6b96",
+    "libraries/mlf-foundation/Bootstrap/Map.hs": "405e6a48252abbbad3836d814affd3be344d02701d8533676b77e76554939d83",
     "libraries/mlf-foundation/Bootstrap/IntTree.hs": "fd9bb706ab6062e17b8f6ac2a715415b9459311d7a42bc63e3f01cd5aee38b63",
-    "libraries/mlf-foundation/Bootstrap/IntRank.hs": "0589c0dbdf264e245b5a880f057ad54b4ce150cec8aa87cb659e3b8a7ea2f725"
+    "libraries/mlf-foundation/Bootstrap/IntRank.hs": "31f2d3a0d859ad4d1aa296082380ee8e5b6cda7f824816cbe50117172d8ff352"
   },
   "workloads": [
     {

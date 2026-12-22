@@ -20,17 +20,17 @@ import Tests.Separate (separatePrograms, compileSeparateProgram, fixtureIdentity
 import Tests.System
 import MLF.Primitive hiding (listDirectory)
 
-separateBackendTests :: B.Backends -> [] ((,) String (IO ()))
+separateBackendTests :: B.Backends -> [(String, IO ())]
 separateBackendTests backends = S.append
-  (S.map (\(Quint label mode libraries source expected) -> (,) ("crate runtime: " ++ label) do
+  (S.map (\(Quint label mode libraries source expected) -> ("crate runtime: " ++ label, do
     result <- compileSeparateProgram mode libraries source
     objects <- B.rightCase result
     term <- B.rightCase (Artifact.linkObjects objects fixtureIdentity)
     observed <- execute backends IOEntry (Input "" False) term
     B.rightCase (outcome observed)
-    B.assertCase (H.eq (output observed) expected) (H.show observed)) separatePrograms)
-  (S.append (S.map (\fixture -> case fixture of {Quint label _ _ _ _ -> (,) ("crate CLI: " ++ label) (cliProgram backends fixture)}) separatePrograms)
-    ((:) ((,) "crate runtime: source-free metadata and semantic invalidation" (cliTests backends)) []))
+    B.assertCase (H.eq (output observed) expected) (H.show observed))) separatePrograms)
+  (S.append (S.map (\fixture -> case fixture of {Quint label _ _ _ _ -> ("crate CLI: " ++ label, cliProgram backends fixture)}) separatePrograms)
+    [("crate runtime: source-free metadata and semantic invalidation", cliTests backends)])
 
 selectedCompiler :: IO String
 selectedCompiler = do
@@ -39,19 +39,24 @@ selectedCompiler = do
   bind (findExecutable selected) (S.maybe (B.failCase "Cannot find crate compiler") canonicalizePath)
 
 command compiler args = do
-  (,,) code out err <- readProcessWithExitCode compiler args ""
-  B.assertCase (H.eq code ExitSuccess && H.null err) (H.show ((,,,) args code out err))
+  (code, out, err) <- readProcessWithExitCode compiler args ""
+  B.assertCase (H.eq code ExitSuccess && H.null err) (H.show (args, code, out, err))
   return out
 reject compiler args reason = do
-  (,,) code out err <- readProcessWithExitCode compiler args ""
-  B.assertCase (H.notEqual code ExitSuccess && H.null out && H.contains reason err) (H.show ((,,,) args code out err))
+  (code, out, err) <- readProcessWithExitCode compiler args ""
+  B.assertCase (H.notEqual code ExitSuccess && H.null out && H.contains reason err) (H.show (args, code, out, err))
 
 writeSpec directory identity entry mode sources dependencies prefix = do
   O.mkdir (O.parent prefix)
-  let fields = (:) "MLF-CRATE-1" ((:) identity ((:) entry
-        ((:) (case mode of {ImplicitPrelude -> "false"; NoImplicitPrelude -> "true"})
-        ((:) (Framing.pack (S.map Framing.pairEncoding sources))
-        ((:) (Framing.pack dependencies) ((:) (prefix ++ ".queries-cache") ((:) (directory ++ "/builtin/unit") [])))))))
+  let fields = [ "MLF-CRATE-1"
+        , identity
+        , entry
+        , (case mode of {ImplicitPrelude -> "false"; NoImplicitPrelude -> "true"})
+        , Framing.pack (S.map Framing.pairEncoding sources)
+        , Framing.pack dependencies
+        , prefix ++ ".queries-cache"
+        , directory ++ "/builtin/unit"
+        ]
   let file = prefix ++ ".spec"
   writeFile file (Framing.pack fields)
   return file
@@ -64,11 +69,11 @@ runTarget backends expected text = do
   B.rightCase (outcome observed)
   B.assertCase (H.eq (output observed) expected) (H.show observed)
 
-cliProgram :: B.Backends -> Quint String PreludeMode ([] ((,) String String)) String String -> IO ()
+cliProgram :: B.Backends -> Quint String PreludeMode [(String, String)] String String -> IO ()
 cliProgram backends (Quint _ mode libraries source expected) = withScratch (\directory -> do
   compiler <- selectedCompiler
   root <- B.rightCase (parseModule "Main.emlf" source)
-  graph <- B.rightCase (loadModuleMap (M.fromList (S.map (\((,) n text) -> (,) n ((,) (n ++ ".emlf") text)) libraries)) root)
+  graph <- B.rightCase (loadModuleMap (M.fromList (S.map (\(n, text) -> (n, (n ++ ".emlf", text))) libraries)) root)
   let rootId = moduleIdentity root
   let specEntry = if eqString rootId "<script>" then "Main" else rootId
   let originals = M.insert rootId source (M.fromList libraries)
@@ -79,14 +84,14 @@ cliProgram backends (Quint _ mode libraries source expected) = withScratch (\dir
     text <- S.maybe (B.failCase ("fixture missing " ++ name)) return (M.lookup name originals)
     O.mkdir (O.parent path)
     writeFile path text
-    return ((,) slot path)) graph
+    return (slot, path)) graph
   let prefix = directory ++ "/main"
   spec <- writeSpec directory fixtureIdentity specEntry mode paths [] prefix
   compileSpec compiler spec prefix
   iface <- bind (Artifact.readInterface (prefix ++ ".mlfci")) B.rightCase
   _ <- bind (Artifact.readObject (prefix ++ ".mlfco") iface) B.rightCase
-  S.mapM_ (\((,) _ path) -> removeFile path) paths
-  target <- command compiler ((:) "--link-crate" ((:) (prefix ++ ".mlfci") []))
+  S.mapM_ (\(_, path) -> removeFile path) paths
+  target <- command compiler ["--link-crate", prefix ++ ".mlfci"]
   runTarget backends expected target)
 
 cliTests :: B.Backends -> IO ()
@@ -97,18 +102,18 @@ cliTests backends = withScratch (\directory -> do
   let prefix = directory ++ "/compiled libraries/Library"
   let mainPrefix = directory ++ "/Main"
   let librarySource value = "module Library (Box(..), identity, answer) where\ndata Box a = Box a\nidentity x = x\nanswer = " ++ value ++ "\n"
-  librarySpec <- writeSpec directory "fixture:library" "" ImplicitPrelude ((:) ((,) "Library" source) []) [] prefix
+  librarySpec <- writeSpec directory "fixture:library" "" ImplicitPrelude [("Library", source)] [] prefix
   let buildLibrary value = do
         writeFile source (librarySource value)
         compileSpec compiler librarySpec prefix
         removeFile source
   let entrySource = "module Main where\nimport Library\nmain = case identity (Box answer) of { Box n -> printInt n }\n"
-  mainSpec <- writeSpec directory "fixture:application" "Main" ImplicitPrelude ((:) ((,) "Main" entry) []) ((:) (prefix ++ ".mlfci") []) mainPrefix
+  mainSpec <- writeSpec directory "fixture:application" "Main" ImplicitPrelude [("Main", entry)] [prefix ++ ".mlfci"] mainPrefix
   let compileMain = do
         writeFile entry entrySource
         compileSpec compiler mainSpec mainPrefix
         removeFile entry
-  let link = command compiler ((:) "--link-crate" ((:) (mainPrefix ++ ".mlfci") []))
+  let link = command compiler ["--link-crate", mainPrefix ++ ".mlfci"]
   buildLibrary "42"
   originalInterface <- bind (Storage.readRaw (prefix ++ ".mlfci")) B.rightCase
   originalObject <- bind (Storage.readRaw (prefix ++ ".mlfco")) B.rightCase
@@ -118,14 +123,14 @@ cliTests backends = withScratch (\directory -> do
   -- and implementation absent. Linking still requires the checked object.
   renameFile (prefix ++ ".mlfco") (prefix ++ ".saved")
   compileMain
-  reject compiler ((:) "--link-crate" ((:) (mainPrefix ++ ".mlfci") [])) ".mlfco"
+  reject compiler ["--link-crate", mainPrefix ++ ".mlfci"] ".mlfco"
   renameFile (prefix ++ ".saved") (prefix ++ ".mlfco")
   target <- link
   runTarget backends "42\n" target
   direct <- command compiler ["build", "--emit", "llvm", "--interface", mainPrefix ++ ".mlfci"]
   -- The target-input command receives stdin explicitly through the process
   -- adapter, since ordinary crate commands have no source stdin.
-  (,,) llvmCode serializedLLVM llvmErrors <- readProcessWithExitCode compiler ((:) "--xmlf-to-llvm" []) target
+  (llvmCode, serializedLLVM, llvmErrors) <- readProcessWithExitCode compiler ["--xmlf-to-llvm"] target
   B.assertCase (H.eq llvmCode ExitSuccess && H.null llvmErrors && H.eq direct serializedLLVM) "crate LLVM emission differs from checked target emission"
   buildLibrary "43"
   changed <- link
@@ -135,11 +140,11 @@ cliTests backends = withScratch (\directory -> do
   let groups = J.values (J.get "groups" report)
   B.assertCase (J.equal (J.get "inferred_groups" report) (J.num 0) && S.not (S.null groups) && S.all (J.getBool "cached" False) groups) "unchanged upstream semantic schemes invalidated downstream inference"
   buildLibrary "\"changed type\""
-  reject compiler ((:) "--link-crate" ((:) (mainPrefix ++ ".mlfci") [])) "stale crate dependency interface"
+  reject compiler ["--link-crate", mainPrefix ++ ".mlfci"] "stale crate dependency interface"
   _ <- bind (Storage.writeRawAtomic (prefix ++ ".mlfci") originalInterface) B.rightCase
   corrupted <- appendCorruption originalObject
   _ <- bind (Storage.writeRawAtomic (prefix ++ ".mlfco") corrupted) B.rightCase
-  reject compiler ((:) "--link-crate" ((:) (mainPrefix ++ ".mlfci") [])) "open crate SHA mismatch"
+  reject compiler ["--link-crate", mainPrefix ++ ".mlfci"] "open crate SHA mismatch"
   _ <- bind (Storage.writeRawAtomic (prefix ++ ".mlfco") originalObject) B.rightCase
   -- Distinguish a malformed scalar from a full, checksum-correct wrong
   -- epoch. Neither diagnostic is the transport-level file rejection.
@@ -150,18 +155,18 @@ cliTests backends = withScratch (\directory -> do
   fields <- B.rightCase (Framing.unpack scalar)
   B.assertCase (S.length fields == 15) "scalar metadata field inventory"
   case Artifact.interfacePrefix fields of
-    (:) tag rest -> do
+    tag : rest -> do
       B.assertCase (eqString tag "MLFCI-6") "current scalar metadata epoch"
-      let altered = (:) "MLFCI-9" rest
+      let altered = "MLFCI-9" : rest
       let epoch = Framing.pack (S.snoc altered (Framing.fingerprint (Framing.pack altered)))
       case Artifact.decodeInterface epoch of
         Left message -> B.assertCase (eqString message "unsupported crate metadata epoch (expected MLFCI-6)") message
         Right _ -> B.failCase "unexpected scalar metadata epoch"
     _ -> B.failCase "empty scalar metadata fields"
   writeFile (prefix ++ ".mlfci") "7:MLFCI-9"
-  reject compiler ((:) "--link-crate" ((:) (mainPrefix ++ ".mlfci") [])) ".mlfci: binary magic mismatch"
+  reject compiler ["--link-crate", mainPrefix ++ ".mlfci"] ".mlfci: binary magic mismatch"
   writeFile (prefix ++ ".mlfci") scalar
-  reject compiler ((:) "--link-crate" ((:) (mainPrefix ++ ".mlfci") [])) ".mlfci: binary magic mismatch"
+  reject compiler ["--link-crate", mainPrefix ++ ".mlfci"] ".mlfci: binary magic mismatch"
   _ <- bind (Storage.writeRawAtomic (prefix ++ ".mlfci") originalInterface) B.rightCase
   restored <- link
   runTarget backends "42\n" restored)

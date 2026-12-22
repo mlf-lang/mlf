@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Elaborate where
 
@@ -114,7 +115,7 @@ readTypeCell context n = case context of
 
 lookupTypeCell context graph n = case readTypeCell context n of
   Just cell -> Just (n, cell)
-  Nothing -> let live = G.resolve graph n in mapOptional ((,) live) (readTypeCell context live)
+  Nothing -> let live = G.resolve graph n in mapOptional (live,) (readTypeCell context live)
 
 prepareTypesWith :: Maybe (IntMap IntSet) -> Graph -> TypeContext
 prepareTypesWith bindings graph = prepareTypesUsing bindings (boundOrder graph) graph

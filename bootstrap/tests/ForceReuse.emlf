@@ -23,7 +23,7 @@ contains :: String -> String -> Bool
 contains needle text = L.any (\index -> eqString needle (stringSlice text index (stringLength needle)))
   (L.range 0 (stringLength text - stringLength needle))
 
-forceCount :: [] String -> Int
+forceCount :: [String] -> Int
 forceCount code = L.length (L.filter (contains "call ptr @mlf.force(") code)
 
 assert good message = if good then putStrLn message else panic message
@@ -60,9 +60,9 @@ alternatives = do
   let side = XName 0 "side"
   let flag = XName 1 "flag"
   let value = XName 2 "value"
-  let scope = M.fromList O.compareName (B.args3 ((,) side (B.CGBinding "%side" True))
-        ((,) flag (B.CGBinding "%flag" True)) ((,) value (B.CGBinding "%value" False)))
-  B.modify (B.withConstructors (M.fromList compareString (B.args2 ((,) "LeftSide" ((,) 0 0)) ((,) "RightSide" ((,) 1 0)))))
+  let scope = M.fromList O.compareName (B.args3 (side, B.CGBinding "%side" True)
+        (flag, B.CGBinding "%flag" True) (value, B.CGBinding "%value" False))
+  B.modify (B.withConstructors (M.fromList compareString (B.args2 ("LeftSide", (0, 0)) ("RightSide", (1, 0)))))
   let conditional = mkApp (CPrim PIfThenElse) (B.args3 (CVar flag) (CVar value) (CInt 0))
   let cases = B.args2 (CoreAlt (XConstructorPattern "LeftSide" []) (CVar value))
         (CoreAlt (XConstructorPattern "RightSide" []) conditional)
@@ -73,7 +73,7 @@ alternatives = do
 
 check message action = case B.runBuild action initial of
   Left error -> panic error
-  Right ((,) good state) -> assert good message
+  Right (good, state) -> assert good message
 
 main = do
   check "WHNF reuse: one successful force" reuse

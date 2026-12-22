@@ -27,7 +27,7 @@ module Main where {
   fatal message = do { putErr (message ++ "\n"); exitWith 1; panic "exitWith returned" };
   require result = case result of { Left message -> fatal message; Right value -> ioReturn value };
   mode request = if J.getBool "no_prelude" False request then NoImplicitPrelude else ImplicitPrelude;
-  tag name fields = J.array ((:) (J.str name) fields);
+  tag name fields = J.array (J.str name : fields);
   kind value = case value of { Star -> tag "star" []; KArrow a b -> tag "kind-arrow" [kind a, kind b] };
   xtype value = case value of {
     XVar (XTyVar n) -> tag "var" [J.num n];
@@ -46,11 +46,11 @@ module Main where {
     Quantified n k body -> tag "quantified" [J.str n, kind k, field body]
   };
   layout value = J.object [
-    (,) "name" (J.str (D.datatypeName value)),
-    (,) "parameters" (J.array (map (\((,) n k) -> J.array [J.str n, kind k]) (D.datatypeBinders value))),
-    (,) "constructors" (J.array (map (\constructor -> J.object [
-      (,) "name" (J.str (D.constructorName constructor)),
-      (,) "fields" (J.array (map field (D.constructorFields constructor)))
+    ("name", J.str (D.datatypeName value)),
+    ("parameters", J.array (map (\(n, k) -> J.array [J.str n, kind k]) (D.datatypeBinders value))),
+    ("constructors", J.array (map (\constructor -> J.object [
+      ("name", J.str (D.constructorName constructor)),
+      ("fields", J.array (map field (D.constructorFields constructor)))
     ]) (D.datatypeConstructors value)))
   ];
   declarations checked = case Checked.term checked of { XWithData ds _ -> ds; _ -> [] };
@@ -63,7 +63,7 @@ module Main where {
     classes source = let { owner = Modules.moduleIdentity source } in concatMap (\iface ->
       if elem eqString owner (Artifact.crateModules iface) then map (\klass -> let {
         entity = Modules.Entity owner (Modules.className klass) Modules.Class
-      } in (,) entity (Artifact.definitionName (Artifact.crateId iface) entity)) (Modules.sourceClasses source)
+      } in (entity, Artifact.definitionName (Artifact.crateId iface) entity)) (Modules.sourceClasses source)
       else []) interfaces;
     names = Prepared.nameMap compiled
   } in if Prepared.reused compiled then M.union Modules.compareEntity names
@@ -86,16 +86,16 @@ module Main where {
       -- declaration shape, schema and all other source witnesses. Checking for
       -- one known original body keeps this negative control from becoming a
       -- no-op if the canonical facade changes.
-      case filter (\((,,) binding _ _) -> eqString binding "implementationHost") values of {
-        [((,,) _ Nothing (SStringLit original))] ->
+      case filter (\(binding, _, _) -> eqString binding "implementationHost") values of {
+        [(_, Nothing, SStringLit original)] ->
           if eqString original "native-MLF" then Right ()
           else Left "unexpected implementationHost body before corruption control";
         _ -> Left "missing canonical implementationHost before corruption control"
       };
       let { changed = map (\binding -> case binding of {
-        (,,) label annotation implementation ->
+        (label, annotation, implementation) ->
           if eqString label "implementationHost"
-          then (,,) label annotation (SStringLit "stale-native-MLF")
+          then (label, annotation, SStringLit "stale-native-MLF")
           else binding
       }) values };
       Right (SourceModule path name exports imports ds cs instances changed body syntax frontend)
@@ -116,9 +116,9 @@ module Main where {
           (Prepared.RawLibrary identity (schema ++ "-stale") prelude sources objects witnesses)
         else if eqString variant "invalid-source-hash" then case sources of {
           [] -> Left "registry lacks source records before corruption control";
-          (:) (Prepared.LibrarySource name path text _ syntax) rest -> Right
+          Prepared.LibrarySource name path text _ syntax : rest -> Right
             (Prepared.RawLibrary identity schema prelude
-              ((:) (Prepared.LibrarySource name path text "invalid" syntax) rest) objects witnesses)
+              (Prepared.LibrarySource name path text "invalid" syntax : rest) objects witnesses)
         } else Left "unknown qualification registry variant"
     }) Data.libraries;
   -- Source Entity identities are the only user nominal correspondence. The
@@ -126,21 +126,21 @@ module Main where {
   -- actual class planner plus that source Entity map, never a name regex.
   nominalRows checked names dictionaries = do {
     let {
-      sourceRows = concatMap (\((,) entity actual) -> case Modules.role entity of {
-        Modules.Datatype -> [(,) ((,) "type" actual) (J.stringArray ["entity", Separate.entityEncoding entity])];
-        Modules.Constructor _ -> [(,) ((,) "constructor" actual) (J.stringArray ["entity", Separate.entityEncoding entity])];
+      sourceRows = concatMap (\(entity, actual) -> case Modules.role entity of {
+        Modules.Datatype -> [(("type", actual), J.stringArray ["entity", Separate.entityEncoding entity])];
+        Modules.Constructor _ -> [(("constructor", actual), J.stringArray ["entity", Separate.entityEncoding entity])];
         _ -> []
       }) (M.toList names);
       builtinRows = append
-        (map (\name -> (,) ((,) "type" name) (J.stringArray ["builtin", name]))
+        (map (\name -> (("type", name), J.stringArray ["builtin", name]))
           (nubBy eqString (append (M.keys D.primitiveKinds) (map D.datatypeName D.builtinDeclarations))))
-        (map (\name -> (,) ((,) "constructor" name) (J.stringArray ["builtin", name]))
+        (map (\name -> (("constructor", name), J.stringArray ["builtin", name]))
           (concatMap (compose (map D.constructorName) D.datatypeConstructors) D.builtinDeclarations));
-      classEntities = M.fromList compareString (concatMap (\((,) entity actual) ->
-        [(,) actual entity, (,) (Modules.displayEntity entity) entity])
-        (filter (\((,) entity _) -> Modules.isRole Modules.Class entity) (M.toList names)))
+      classEntities = M.fromList compareString (concatMap (\(entity, actual) ->
+        [(actual, entity), (Modules.displayEntity entity, entity)])
+        (filter (\(entity, _) -> Modules.isRole Modules.Class entity) (M.toList names)))
     };
-    dictionaryRows <- traverseEither (\((,) dictionary klass) ->
+    dictionaryRows <- traverseEither (\(dictionary, klass) ->
       if eqString dictionary "MLFStackEvidence" then Right [] else do {
         entity <- case M.lookup compareString klass classEntities of {
           Nothing -> Left ("dictionary has no source class identity: " ++ klass);
@@ -154,26 +154,26 @@ module Main where {
           _ -> Left ("class dictionary is missing from ordered layouts: " ++ dictionary)
         };
         Right [
-          (,) ((,) "type" dictionary) (J.stringArray ["dictionary", Separate.entityEncoding entity]),
-          (,) ((,) "constructor" constructor) (J.stringArray ["dictionary-constructor", Separate.entityEncoding entity])]
+          (("type", dictionary), J.stringArray ["dictionary", Separate.entityEncoding entity]),
+          (("constructor", constructor), J.stringArray ["dictionary-constructor", Separate.entityEncoding entity])]
       }) (M.toList dictionaries);
     let { rows = M.fromList (comparePair compareString compareString)
           (append sourceRows (append builtinRows (concat dictionaryRows))) };
-    Right (map (\((,) ((,) namespace name) identity) -> J.object [
-      (,) "namespace" (J.str namespace), (,) "name" (J.str name), (,) "identity" identity
+    Right (map (\((namespace, name), identity) -> J.object [
+      ("namespace", J.str namespace), ("name", J.str name), ("identity", identity)
     ]) (M.toList rows))
   };
   report outcome = case outcome of {
     Left error -> Right (J.object [
-      (,) "format" (J.str "MLF-PREPARED-LIBRARY-PROBE-1"), (,) "accepted" (J.Boolean False),
-      (,) "error" (J.object [(,) "phase" (J.str (Core.prettyPhase (Core.phase error))),
-        (,) "diagnostic" (J.str (Core.diagnostic error))])]);
+      ("format", J.str "MLF-PREPARED-LIBRARY-PROBE-1"), ("accepted", J.Boolean False),
+      ("error", J.object [("phase", J.str (Core.prettyPhase (Core.phase error))),
+        ("diagnostic", J.str (Core.diagnostic error))])]);
     Right (Result checked used names dictionaries) -> do {
       nominals <- nominalRows checked names dictionaries;
       Right (J.object [
-        (,) "format" (J.str "MLF-PREPARED-LIBRARY-PROBE-1"), (,) "accepted" (J.Boolean True),
-        (,) "reused" (J.Boolean used), (,) "principal_type" (xtype (Checked.typeOf checked)),
-        (,) "layouts" (J.array (map layout (declarations checked))), (,) "nominals" (J.array nominals)])
+        ("format", J.str "MLF-PREPARED-LIBRARY-PROBE-1"), ("accepted", J.Boolean True),
+        ("reused", J.Boolean used), ("principal_type", xtype (Checked.typeOf checked)),
+        ("layouts", J.array (map layout (declarations checked))), ("nominals", J.array nominals)])
     }
   };
   -- An explicit source map is for owned mutation fixtures only. It uses the
@@ -215,8 +215,8 @@ module Main where {
       let { reads = case loaded of {
         Left _ -> [];
         Right graph -> map (\entry -> J.object [
-          (,) "path" (J.str (Modules.sourcePath (Modules.loadedSource entry))),
-          (,) "text" (J.str (Modules.loadedText entry))
+          ("path", J.str (Modules.sourcePath (Modules.loadedSource entry))),
+          ("text", J.str (Modules.loadedText entry))
         ]) (Modules.loadedEntries graph)
       } };
       putStrLn (J.render (J.set "source_reads" (J.array reads) value))

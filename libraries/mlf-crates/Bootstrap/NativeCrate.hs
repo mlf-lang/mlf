@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.NativeCrate
   ( Contract,
@@ -150,7 +151,7 @@ describeInterface byName crate identity required = do
     (eqList eqString required (S.toList (S.fromList compareString required)))
     "native factory imports are not unique and ordered"
   ensure (not (M.null own)) "native crate has no value exports"
-  imports <- traverseEither (\key -> mapEither ((,) key) (requireKey key bindings)) required
+  imports <- traverseEither (\key -> mapEither (key,) (requireKey key bindings)) required
   logical <- ABI.prepareLayout identity rows ds
   let key = "mlf_crate_factory_" ++ identity
       ty = foldr (\row rest -> XArrow (snd row) rest) (ABI.exportProductType logical) imports
@@ -1308,7 +1309,7 @@ rewriteRecursiveHofs hofTemplates topScope protected startSerial term =
 
 collectUnfoldings :: Set String -> A.CrateObject -> Map String Unfolding -> Map String Unfolding
 collectUnfoldings wanted object known =
-  M.map snd (collectUnfoldingsWithDepth wanted object (M.map ((,) 0) known))
+  M.map snd (collectUnfoldingsWithDepth wanted object (M.map (0,) known))
 
 collectUnfoldingsWithDepth :: Set String -> A.CrateObject -> Map String (Int, Unfolding) -> Map String (Int, Unfolding)
 collectUnfoldingsWithDepth wanted object known =

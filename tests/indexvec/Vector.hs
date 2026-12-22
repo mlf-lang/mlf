@@ -9,7 +9,7 @@ module Main where {
   import qualified Bootstrap.Std as S;
   import qualified Bootstrap.ST as ST;
   data Row = Row;
-  example :: forall s. ST s ([] Int);
+  example :: forall s. ST s [Int];
   example = stBind V.new (\table ->
     stBind (V.push table (panic "forced unused cell")) (\first ->
     stBind (V.push table 7) (\second ->

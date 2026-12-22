@@ -31,7 +31,7 @@ module XCheckerDepthChecks (run) where {
   admission checked proof = let {
     ty = XCon "Int" [];
     name = XName 123 "x";
-    variable _ = Just ((,) checked (Check.InstantiatedType ty))
+    variable _ = Just (checked, Check.InstantiatedType ty)
   } in Check.inferWithConstructors D.emptyDataEnv Check.emptyEnv variable (\_ -> Nothing)
     (XTypeApp (XVarTerm name) proof);
   mixed :: Int -> XTerm;
@@ -43,7 +43,7 @@ module XCheckerDepthChecks (run) where {
     0 -> XAbs name ty body;
     1 -> XTypeAbs (XTyVar level) XBot body;
     2 -> XLet name (XIntTerm level) body;
-    _ -> XLetRec [(,,) name ty (XIntTerm level)] body
+    _ -> XLetRec [(name, ty, XIntTerm level)] body
   };
   mixedResult :: Int -> XType -> Either String Int;
   mixedResult level ty = if level == 0 then case ty of {
@@ -72,9 +72,9 @@ module XCheckerDepthChecks (run) where {
       Right _ -> Left "accepted bad scoped binder"
     };
     untouched = panic "forced after first binder error";
-    row = (,,) y (XCon "Int" []) untouched
+    row = (y, XCon "Int" [], untouched)
   } in do {
-    result <- infer (XTypeAbs a XBot (XAbs x ty (XLetRec [(,,) y ty (XVarTerm x)]
+    result <- infer (XTypeAbs a XBot (XAbs x ty (XLetRec [(y, ty, XVarTerm x)]
       (XLet z (XVarTerm y) (XVarTerm z)))));
     case result of {
       XForall (XTyVar v) XBot (XArrow (XVar (XTyVar p)) (XVar (XTyVar q))) ->
@@ -90,8 +90,8 @@ module XCheckerDepthChecks (run) where {
   run shape n = do {
     first <- admission (Right (7 :: Int)) XRefl;
     second <- admission (Right (panic "forced admission payload" :: Bool)) XRefl;
-    case (,) first second of {
-      (,) (XCon x []) (XCon y []) -> if eqString x "Int" && eqString y "Int" then Right ()
+    case (first, second) of {
+      (XCon x [], XCon y []) -> if eqString x "Int" && eqString y "Int" then Right ()
         else Left "changed admitted variable type";
       _ -> Left "changed admitted variable type"
     };

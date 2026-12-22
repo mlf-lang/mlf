@@ -30,19 +30,19 @@ import Tests.System (withScratch)
 mlfSource :: String -> String
 mlfSource source = if O.starts "-- mlf:syntax" source then source else H.append "-- mlf:syntax mlf-haskell-v1\n" source
 
-mlfProgram :: Quint String PreludeMode ([] ((,) String String)) String String -> Quint String PreludeMode ([] ((,) String String)) String String
+mlfProgram :: Quint String PreludeMode [(String, String)] String String -> Quint String PreludeMode [(String, String)] String String
 mlfProgram (Quint label mode libs input expected) =
-  Quint label mode (S.map (\((,) n s) -> (,) n (mlfSource s)) libs) (mlfSource input) expected
+  Quint label mode (S.map (\(n, s) -> (n, mlfSource s)) libs) (mlfSource input) expected
 
-migrateSeparateProgram :: Quint String PreludeMode ([] ((,) String String)) String String -> Quint String PreludeMode ([] ((,) String String)) String String
+migrateSeparateProgram :: Quint String PreludeMode [(String, String)] String String -> Quint String PreludeMode [(String, String)] String String
 migrateSeparateProgram item = case item of
   Quint label _ _ _ _ -> if eqString label "Unicode interface identity" then item else mlfProgram item
 
-separatePrograms :: ([] ( (Quint String PreludeMode ([] ((,) String String)) String String) ))
-separatePrograms = S.append legacySeparatePrograms ((:) (mlfProgram (Quint "crate local and dictionary fresh names avoid user globals" ImplicitPrelude []
-  "module Main where\ndata Box = Box Int\nseparateLocal0 = 39\nwantedDictionary0 = 2\nclass Add a where { add :: a -> Int }\ninstance Add Int where { add x = x + wantedDictionary0 }\napply x = add x + separateLocal0\npatternValue (Box x) = apply x\nmain = printInt (patternValue (Box 1))\n" "42\n")) [])
+separatePrograms :: [(Quint String PreludeMode [(String, String)] String String)]
+separatePrograms = S.append legacySeparatePrograms [mlfProgram (Quint "crate local and dictionary fresh names avoid user globals" ImplicitPrelude []
+  "module Main where\ndata Box = Box Int\nseparateLocal0 = 39\nwantedDictionary0 = 2\nclass Add a where { add :: a -> Int }\ninstance Add Int where { add x = x + wantedDictionary0 }\napply x = add x + separateLocal0\npatternValue (Box x) = apply x\nmain = printInt (patternValue (Box 1))\n" "42\n")]
 
-legacySeparatePrograms = (H.append modulePrograms (S.map mlfProgram (H.append ((:) (Quint "inferred overloaded export" ImplicitPrelude ((:) ((,) "Render" (S.unlines ((:) "module Render (Render(..), renderTwice) where" ((:) "class Render a where" ((:) "  render :: a -> String" ((:) "instance Render Int where" ((:) "  render = showInt" ((:) "renderTwice x = render x ++ render x" [])))))))) []) "module Main where\nimport Render\nmain = putStrLn (renderTwice 4)\n" "44\n") ((:) (Quint "rank-n constructor field" ImplicitPrelude ((:) ((,) "Poly" "module Poly where\ndata Poly = Poly (forall a. a -> a)\npoly = Poly (\\x -> x)\n") []) "module Main where\nimport Poly\nmain = case poly of\n  Poly f -> do\n    let id = (\\x -> x) (f :: forall a. a -> a)\n    printInt (id 42)\n    putStrLn (id \"polymorphic\")\n" "42\npolymorphic\n") ((:) (Quint "class-free bounded annotation rules" NoImplicitPrelude ((:) ((,) "Poly" "module Poly where\ndata Poly = Poly (forall a. a -> a)\npoly = Poly (\\x -> x)\n") []) "module Main where\nimport MLF.Primitive\nimport Poly\nmain = case poly of\n  Poly f -> let id = f :: forall a. a -> a in ioBind (printInt (id 42)) (\\ignored -> putStrLn (id \"polymorphic\"))\n" "42\npolymorphic\n") ((:) (Quint "unexported nominal type in inferred signature" ImplicitPrelude ((:) ((,) "Secret" "module Secret (make, reveal) where\ndata Hidden = Hidden Int\nmake = Hidden\nreveal (Hidden x) = x\n") []) "module Main where\nimport Secret\nmain = printInt (reveal (make 42))\n" "42\n") ((:) (Quint "mutually recursive module values" ImplicitPrelude ((:) ((,) "Parity" (S.unlines ((:) "module Parity (even) where" ((:) "even :: Int -> Bool" ((:) "even n = if n == 0 then True else odd (n-1)" ((:) "odd :: Int -> Bool" ((:) "odd n = if n == 0 then False else even (n-1)" []))))))) []) "module Main where\nimport Parity\nmain = printInt (if even 42 then 42 else 0)\n" "42\n") ((:) (Quint "Unicode interface identity" ImplicitPrelude ((:) ((,) "Unicode" "module Unicode (lambda) where\nlambda = \"λ\"\n") []) "module Main where\nimport Unicode\nmain = putStrLn lambda\n" "λ\n") ((:) (Quint "nominal global cannot capture local binder" ImplicitPrelude ((:) ((,) "A" "module A where\nx = 41\n") []) "module Main where\nimport A\nf module_65_z_120_ = x + module_65_z_120_\nmain = printInt (f 1)\n" "42\n") []))))))) ((:) (Quint "imported entry binding" ImplicitPrelude ((:) ((,) "Entry" "module Entry (main) where\nmain = printInt 42\n") []) "module Main where\nimport Entry\n" "42\n") []))))
+legacySeparatePrograms = (H.append modulePrograms (S.map mlfProgram (H.append (Quint "inferred overloaded export" ImplicitPrelude [("Render", S.unlines ["module Render (Render(..), renderTwice) where", "class Render a where", "  render :: a -> String", "instance Render Int where", "  render = showInt", "renderTwice x = render x ++ render x"])] "module Main where\nimport Render\nmain = putStrLn (renderTwice 4)\n" "44\n" : Quint "rank-n constructor field" ImplicitPrelude [("Poly", "module Poly where\ndata Poly = Poly (forall a. a -> a)\npoly = Poly (\\x -> x)\n")] "module Main where\nimport Poly\nmain = case poly of\n  Poly f -> do\n    let id = (\\x -> x) (f :: forall a. a -> a)\n    printInt (id 42)\n    putStrLn (id \"polymorphic\")\n" "42\npolymorphic\n" : Quint "class-free bounded annotation rules" NoImplicitPrelude [("Poly", "module Poly where\ndata Poly = Poly (forall a. a -> a)\npoly = Poly (\\x -> x)\n")] "module Main where\nimport MLF.Primitive\nimport Poly\nmain = case poly of\n  Poly f -> let id = f :: forall a. a -> a in ioBind (printInt (id 42)) (\\ignored -> putStrLn (id \"polymorphic\"))\n" "42\npolymorphic\n" : Quint "unexported nominal type in inferred signature" ImplicitPrelude [("Secret", "module Secret (make, reveal) where\ndata Hidden = Hidden Int\nmake = Hidden\nreveal (Hidden x) = x\n")] "module Main where\nimport Secret\nmain = printInt (reveal (make 42))\n" "42\n" : Quint "mutually recursive module values" ImplicitPrelude [("Parity", S.unlines ["module Parity (even) where", "even :: Int -> Bool", "even n = if n == 0 then True else odd (n-1)", "odd :: Int -> Bool", "odd n = if n == 0 then False else even (n-1)"])] "module Main where\nimport Parity\nmain = printInt (if even 42 then 42 else 0)\n" "42\n" : [Quint "Unicode interface identity" ImplicitPrelude [("Unicode", "module Unicode (lambda) where\nlambda = \"λ\"\n")] "module Main where\nimport Unicode\nmain = putStrLn lambda\n" "λ\n", Quint "nominal global cannot capture local binder" ImplicitPrelude [("A", "module A where\nx = 41\n")] "module Main where\nimport A\nf module_65_z_120_ = x + module_65_z_120_\nmain = printInt (f 1)\n" "42\n"]) [Quint "imported entry binding" ImplicitPrelude [("Entry", "module Entry (main) where\nmain = printInt 42\n")] "module Main where\nimport Entry\n" "42\n"])))
 
 
 fixtureIdentity = "test:crate"
@@ -51,60 +51,71 @@ fixtureSpec entry noPrelude sources cache prelude = Fragment.pack
   ["MLF-CRATE-1", fixtureIdentity, entry, noPrelude,
    Fragment.pack (S.map Fragment.pairEncoding sources), Fragment.pack [], cache, prelude]
 
-cratePathSpec source cache prelude = fixtureSpec "Main" "true" [(,) "Main" source] cache prelude
+cratePathSpec source cache prelude = fixtureSpec "Main" "true" [("Main", source)] cache prelude
 
 cratePaths :: IO ()
 cratePaths = do
   S.mapM_ (\path -> do
     spec <- H.right (Crate.decodeSpec (cratePathSpec path path path))
     H.assert (S.eqList (\a b -> eqString (S.fst a) (S.fst b) && eqString (S.snd a) (S.snd b))
-      (Crate.specSources spec) ((:) ((,) "Main" path) []) &&
+      (Crate.specSources spec) [("Main", path)] &&
       eqString (Crate.specCache spec) path && eqString (Crate.specPrelude spec) path &&
       eqString (Query.cachePath path) path) "absolute crate paths changed"
-    dependency <- H.right (Artifact.decodeDependency (Artifact.encodeDependency ((,,) "dependency" path "semantic")))
+    dependency <- H.right (Artifact.decodeDependency (Artifact.encodeDependency ("dependency", path, "semantic")))
     case dependency of
-      (,,) name actual semantic -> H.assert (eqString name "dependency" && eqString actual path && eqString semantic "semantic") "dependency path changed")
-    ((:) "/tmp/λ crate/Main.emlf"
-    ((:) "D:/a/mlf/Main.emlf"
-    ((:) "c:\\a\\λ crate\\Main.emlf"
-    ((:) "//server/share/Main.emlf"
-    ((:) "\\\\server\\share\\Main.emlf" [])))))
+      (name, actual, semantic) -> H.assert (eqString name "dependency" && eqString actual path && eqString semantic "semantic") "dependency path changed")
+    [ "/tmp/λ crate/Main.emlf"
+    , "D:/a/mlf/Main.emlf"
+    , "c:\\a\\λ crate\\Main.emlf"
+    , "//server/share/Main.emlf"
+    , "\\\\server\\share\\Main.emlf"
+    ]
   A.orExit (S.mapM_ (\path -> do
     expect "crate source path must be absolute" (Crate.decodeSpec (cratePathSpec path "/queries" "/prelude"))
     expect "crate query cache path must be absolute" (Crate.decodeSpec (cratePathSpec "/Main.emlf" path "/prelude"))
     expect "shared prelude artifact prefix must be absolute" (Crate.decodeSpec (cratePathSpec "/Main.emlf" "/queries" path))
-    expect "crate dependency metadata path must be absolute" (Artifact.decodeDependency (Artifact.encodeDependency ((,,) "dependency" path "semantic"))))
-    ((:) "" ((:) "Main.emlf" ((:) "./Main.emlf" ((:) "../Main.emlf"
-    ((:) "D:Main.emlf" ((:) "D:" ((:) "\\Main.emlf" ((:) "1:/Main.emlf" [])))))))))
-  S.mapM_ (\((,) path parent) -> H.assert (eqString (Crate.parentDirectory path) parent) "crate parent directory changed")
-    ((:) ((,) "/unit" "/") ((:) ((,) "D:/unit" "D:/")
-    ((:) ((,) "D:\\unit" "D:\\") ((:) ((,) "D:\\cache\\unit" "D:\\cache") []))))
+    expect "crate dependency metadata path must be absolute" (Artifact.decodeDependency (Artifact.encodeDependency ("dependency", path, "semantic"))))
+    [ ""
+    , "Main.emlf"
+    , "./Main.emlf"
+    , "../Main.emlf"
+    , "D:Main.emlf"
+    , "D:"
+    , "\\Main.emlf"
+    , "1:/Main.emlf"
+    ])
+  S.mapM_ (\(path, parent) -> H.assert (eqString (Crate.parentDirectory path) parent) "crate parent directory changed")
+    [ ("/unit", "/")
+    , ("D:/unit", "D:/")
+    , ("D:\\unit", "D:\\")
+    , ("D:\\cache\\unit", "D:\\cache")
+    ]
   let host = "C:/native tools/mlf-host.exe"
   let source = "D:/cache/λ ;$(literal).new"
   let destination = "D:/cache/λ ;$(literal)"
-  let move = (:) "/bin/mv" ((:) "-f" ((:) source ((:) destination [])))
-  let moved = (:) host ((:) "move" ((:) "-f" ((:) source ((:) destination []))))
+  let move = ["/bin/mv", "-f", source, destination]
+  let moved = [host, "move", "-f", source, destination]
   H.assert (S.eqList eqString (Host.argumentsFor True host move) moved) "Windows cache publication argv changed"
-  let mkdir = (:) "/bin/mkdir" ((:) "-p" ((:) destination []))
-  let made = (:) host ((:) "mkdir" ((:) "-p" ((:) destination [])))
+  let mkdir = ["/bin/mkdir", "-p", destination]
+  let made = [host, "mkdir", "-p", destination]
   H.assert (S.eqList eqString (Host.argumentsFor True host mkdir) made) "Windows cache directory argv changed"
   H.assert (S.eqList eqString (Host.argumentsFor False host move) move) "POSIX cache command changed"
   let compiler = ["D:/compiler/emlf.exe", "build", "--emit", "checked", source]
   H.assert (S.eqList eqString (Host.argumentsFor True host compiler) compiler) "unrelated Windows executable was translated"
 
 readCrateObjects metadata = do
-  loaded <- Artifact.loadInterfaces ((:) metadata [])
+  loaded <- Artifact.loadInterfaces [metadata]
   case loaded of
     Left message -> return (Left message)
     Right interfaces -> do
-      objects <- S.mapM (\((,) path iface) -> Artifact.readObject (Artifact.objectPath path) iface) interfaces
+      objects <- S.mapM (\(path, iface) -> Artifact.readObject (Artifact.objectPath path) iface) interfaces
       return (S.sequenceEither objects)
 
 -- Every fixture is one compilation unit. Imports only establish source scopes;
 -- recursive declarations are inferred by the crate's declaration query graph.
-compileSeparateProgram :: PreludeMode -> [] ((,) String String) -> String -> IO (Either String ([] Artifact.CrateObject))
+compileSeparateProgram :: PreludeMode -> [(String, String)] -> String -> IO (Either String [Artifact.CrateObject])
 compileSeparateProgram mode libraries source = withScratch (\directory -> do
-  let inputs = Map.fromList compareString (S.map (\((,) name text) -> (,) name ((,) (directory ++ "/" ++ name ++ ".emlf") text)) libraries)
+  let inputs = Map.fromList compareString (S.map (\(name, text) -> (name, (directory ++ "/" ++ name ++ ".emlf", text))) libraries)
   let parsed = do
         root <- parseModule (directory ++ "/Main.emlf") source
         modules <- loadModuleMap inputs root
@@ -115,7 +126,7 @@ compileSeparateProgram mode libraries source = withScratch (\directory -> do
       work <- getEnv "MLF_TEST_WORK"
       let builtin = work ++ "/crate-test-builtin/unit"
       O.mkdir (O.parent builtin)
-      let spec = Crate.CrateSpec fixtureIdentity "Main" mode (S.map (\m -> (,) (moduleIdentity m) (sourcePath m)) modules) [] (directory ++ "/queries") builtin
+      let spec = Crate.CrateSpec fixtureIdentity "Main" mode (S.map (\m -> (moduleIdentity m, sourcePath m)) modules) [] (directory ++ "/queries") builtin
       let prefix = directory ++ "/crate"
       result <- Session.compileSources spec modules [] prefix
       case result of {Left message -> return (Left message); Right _ -> readCrateObjects (prefix ++ ".mlfci")})
@@ -141,40 +152,40 @@ replaceFragmentTerm object term = case Fragment.objectInterface object of
 -- A closed object can contain an unused import parameter. Its scheme still
 -- must agree with the preceding definition; closed-term checking alone cannot
 -- catch the forged boundary below.
-forgeUnusedParameter :: [] Fragment.UnitObject -> [] ((,) String XType) -> Either String ([] Fragment.UnitObject)
+forgeUnusedParameter :: [Fragment.UnitObject] -> [(String, XType)] -> Either String [Fragment.UnitObject]
 forgeUnusedParameter fragments earlier = case fragments of
   [] -> Left "fixture has no independently unused import parameter opportunity"
-  (:) fragment rest ->
+  fragment : rest ->
     let original = Fragment.objectTerm fragment in
     let body = case original of {XWithData _ term -> term; term -> term} in
     let parameterNames = S.map (\p -> X.nameHint (S.fst p)) (S.fst (Fragment.splitParameters body)) in
-    case S.find (\((,) n ty) -> S.not (S.elem eqString n parameterNames) && T.alphaEq ty (XCon "Int" [])) earlier of
-      Nothing -> S.mapEither ((:) fragment) (forgeUnusedParameter rest (S.append earlier (Fragment.unitBindings (Fragment.objectInterface fragment))))
-      Just ((,) symbol _) ->
+    case S.find (\(n, ty) -> S.not (S.elem eqString n parameterNames) && T.alphaEq ty (XCon "Int" [])) earlier of
+      Nothing -> S.mapEither (fragment :) (forgeUnusedParameter rest (S.append earlier (Fragment.unitBindings (Fragment.objectInterface fragment))))
+      Just (symbol, _) ->
         let serial = 1 + S.foldl S.max 0 (IS.toList (Fragment.termIdentities original IS.empty)) in
         let name = XName serial symbol in
         let forged = case original of {XWithData ds term -> XWithData ds (XAbs name (XCon "Bool" []) term); term -> XAbs name (XCon "Bool" []) term} in
-        Right ((:) (replaceFragmentTerm fragment forged) rest)
+        Right (replaceFragmentTerm fragment forged : rest)
 
 -- Compile and link the original divergent source, but never run the target.
-checkSeparateTyping :: ModuleTyping -> (,) String (A.Test ())
-checkSeparateTyping (ModuleTyping name libraries source expected) = (,) ("crate typing: " ++ name) do
+checkSeparateTyping :: ModuleTyping -> (String, A.Test ())
+checkSeparateTyping (ModuleTyping name libraries source expected) = ("crate typing: " ++ name, do
   result <- A.liftIO (compileSeparateProgram ImplicitPrelude libraries source)
   objects <- A.right H.show result
   term <- A.right H.show (Artifact.linkObjects objects fixtureIdentity)
-  assertTypedModuleTarget expected term
+  assertTypedModuleTarget expected term)
 
 stripPrefix :: String -> String -> Maybe String
 stripPrefix prefix text =
   let n = stringLength prefix in
   if stringLength text >= n && eqString (H.stringTake n text) prefix then Just (H.stringDrop n text) else Nothing
 
-matchesSlotDiagnostic :: [] ((,) String String) -> String -> String -> String -> Bool
+matchesSlotDiagnostic :: [(String, String)] -> String -> String -> String -> Bool
 matchesSlotDiagnostic slots slot body message = case S.lookup eqString slot slots of
   Just path -> eqString message (path ++ ": " ++ body)
   Nothing -> False
 
-matchesPhaseSlotDiagnostic :: [] ((,) String String) -> String -> String -> String -> String -> Bool
+matchesPhaseSlotDiagnostic :: [(String, String)] -> String -> String -> String -> String -> Bool
 matchesPhaseSlotDiagnostic slots phasePrefix slot suffix message = case S.lookup eqString slot slots of
   Just path -> eqString message (phasePrefix ++ path ++ suffix)
   Nothing -> False
@@ -182,55 +193,51 @@ matchesPhaseSlotDiagnostic slots phasePrefix slot suffix message = case S.lookup
 -- Submit the fixture through the on-disk crate protocol. The module suite
 -- checks its in-memory loader; this suite checks the declared source slots,
 -- compiler rejection and absence of published interfaces and objects.
-crateRejection :: ModuleRejection -> (,) String (A.Test ())
-crateRejection (ModuleRejection name libraries source phase moduleReason) = (,) ("crate rejects: " ++ name) do
+crateRejection :: ModuleRejection -> (String, A.Test ())
+crateRejection (ModuleRejection name libraries source phase moduleReason) = ("crate rejects: " ++ name, do
   let entry = if eqString name "Prelude cannot be redefined" then "Prelude" else "Main"
-  let exactReasons = [(,) "missing module" "unknown imported module Missing",
-                      (,) "Prelude cannot be redefined" "Prelude is reserved for the legacy guest builtin; Haskell source uses MLF.Primitive",
-                      (,) "mismatched module header" "crate source declares B, expected A",
-                      (,) "unnamed library" "crate source declares Main, expected A",
-                      (,) "member belongs to selected type" "Other is not a visible member of Box",
-                      (,) "explicit reexport conflict" "Both: conflicting declarations or exports for x",
-                      (,) "unknown module reexport" "cannot re-export unimported module Missing",
-                      (,) "primitive type cannot be redefined" "Main: cannot redefine a primitive type: Int",
-                      (,) "recursive signature error names the source function" "recursive definition Main.loop requires an explicit closed signature",
-                      (,) "cyclic reexports cannot invent a missing identity" "name is not in scope: missing",
-                      (,) "unknown import selection" "name is not in scope: missing",
-                      (,) "unknown hidden name" "name is not in scope: missing",
-                      (,) "export list cannot name missing value" "name is not in scope: missing"]
-  let phaseSlotReasons = [(,) "ordinary Unit constructor is not builtin unit"
-                            ((,,) "Inference: " "Main" ": in Main.main: type constructor mismatch: Main.Foo versus ()"),
-                          (,) "downstream orphan cannot leak into an import cycle"
-                            ((,,) "Resolution: " "A" ":6:8: no instance or given constraint for A.Render Int; ambiguous uses need a type annotation"),
-                          (,) "instance not visible in imported signed definition"
-                            ((,,) "Resolution: " "Bad" ":5:8: no instance or given constraint for Render.Render Int; ambiguous uses need a type annotation"),
-                          (,) "instance not visible in another instance"
-                            ((,,) "Resolution: " "Bad" ": no instance or given constraint for A.Second Int; ambiguous uses need a type annotation")]
-  let slotExactReasons = [(,) "distinct imports are ambiguous" ((,) "Main" "ambiguous name x: A.x, B.x"),
-                          (,) "top-level import collision requires hiding" ((,) "Main" "ambiguous name x: A.x, Main.x"),
-                          (,) "cyclic private constructor remains hidden" ((,) "B" "name is not in scope: T"),
-                          (,) "cyclic import still checks invalid declarations" ((,) "A" "name is not in scope: missing"),
-                          (,) "unused private definitions still checked" ((,) "A" "name is not in scope: missing")]
-  let parseReasons = [(,) "module header followed by bare expression" ":3:1: named modules contain declarations only; define main for the entry point",
-                      (,) "imports must precede definitions" ":3:1: unexpected import; expected }",
-                      (,) "definitions cannot be qualified" ":2:5: named modules contain declarations only; define main for the entry point"]
-  (,,,) result iface object slots <- A.liftIO (withScratch (\scratch -> do
+  let exactReasons = [("missing module", "unknown imported module Missing"),
+                      ("Prelude cannot be redefined", "Prelude is reserved for the legacy guest builtin; Haskell source uses MLF.Primitive"),
+                      ("mismatched module header", "crate source declares B, expected A"),
+                      ("unnamed library", "crate source declares Main, expected A"),
+                      ("member belongs to selected type", "Other is not a visible member of Box"),
+                      ("explicit reexport conflict", "Both: conflicting declarations or exports for x"),
+                      ("unknown module reexport", "cannot re-export unimported module Missing"),
+                      ("primitive type cannot be redefined", "Main: cannot redefine a primitive type: Int"),
+                      ("recursive signature error names the source function", "recursive definition Main.loop requires an explicit closed signature"),
+                      ("cyclic reexports cannot invent a missing identity", "name is not in scope: missing"),
+                      ("unknown import selection", "name is not in scope: missing"),
+                      ("unknown hidden name", "name is not in scope: missing"),
+                      ("export list cannot name missing value", "name is not in scope: missing")]
+  let phaseSlotReasons = [("ordinary Unit constructor is not builtin unit", ("Inference: ", "Main", ": in Main.main: type constructor mismatch: Main.Foo versus ()")),
+                          ("downstream orphan cannot leak into an import cycle", ("Resolution: ", "A", ":6:8: no instance or given constraint for A.Render Int; ambiguous uses need a type annotation")),
+                          ("instance not visible in imported signed definition", ("Resolution: ", "Bad", ":5:8: no instance or given constraint for Render.Render Int; ambiguous uses need a type annotation")),
+                          ("instance not visible in another instance", ("Resolution: ", "Bad", ": no instance or given constraint for A.Second Int; ambiguous uses need a type annotation"))]
+  let slotExactReasons = [("distinct imports are ambiguous", ("Main", "ambiguous name x: A.x, B.x")),
+                          ("top-level import collision requires hiding", ("Main", "ambiguous name x: A.x, Main.x")),
+                          ("cyclic private constructor remains hidden", ("B", "name is not in scope: T")),
+                          ("cyclic import still checks invalid declarations", ("A", "name is not in scope: missing")),
+                          ("unused private definitions still checked", ("A", "name is not in scope: missing"))]
+  let parseReasons = [("module header followed by bare expression", ":3:1: named modules contain declarations only; define main for the entry point"),
+                      ("imports must precede definitions", ":3:1: unexpected import; expected }"),
+                      ("definitions cannot be qualified", ":2:5: named modules contain declarations only; define main for the entry point")]
+  (result, iface, object, slots) <- A.liftIO (withScratch (\scratch -> do
     directory <- canonicalPath scratch
     work <- getEnv "MLF_TEST_WORK"
     root <- canonicalPath work
     let builtin = root ++ "/crate-test-builtin/unit"
     O.mkdir (O.parent builtin)
-    paths <- S.mapM (\((,) slot body) -> do
+    paths <- S.mapM (\(slot, body) -> do
       let path = directory ++ "/" ++ slot ++ ".emlf"
       writeFile path body
-      return ((,) slot path)) ((:) ((,) entry source) libraries)
+      return (slot, path)) ((entry, source) : libraries)
     let spec = directory ++ "/request.spec"
     let prefix = directory ++ "/crate"
     writeFile spec (fixtureSpec entry "false" paths (directory ++ "/queries") builtin)
     compiled <- Session.compileSpecFile spec prefix
     publishedInterface <- fileExists (prefix ++ ".mlfci")
     publishedObject <- fileExists (prefix ++ ".mlfco")
-    return ((,,,) compiled publishedInterface publishedObject paths)))
+    return (compiled, publishedInterface, publishedObject, paths)))
   let matchesDiagnostic = \message ->
         case S.lookup eqString name parseReasons of
           Just suffix -> case S.lookup eqString entry slots of
@@ -239,9 +246,9 @@ crateRejection (ModuleRejection name libraries source phase moduleReason) = (,) 
           Nothing -> case S.lookup eqString name exactReasons of
             Just expected -> eqString message expected
             Nothing -> case S.lookup eqString name phaseSlotReasons of
-              Just ((,,) phasePrefix slot suffix) -> matchesPhaseSlotDiagnostic slots phasePrefix slot suffix message
+              Just (phasePrefix, slot, suffix) -> matchesPhaseSlotDiagnostic slots phasePrefix slot suffix message
               Nothing -> case S.lookup eqString name slotExactReasons of
-                Just ((,) slot expected) -> matchesSlotDiagnostic slots slot expected message
+                Just (slot, expected) -> matchesSlotDiagnostic slots slot expected message
                 Nothing -> case stripPrefix "not in scope: " moduleReason of
                   Just _ -> matchesSlotDiagnostic slots entry ("name is " ++ moduleReason) message
                   Nothing -> case phase of
@@ -251,32 +258,32 @@ crateRejection (ModuleRejection name libraries source phase moduleReason) = (,) 
   case result of
     Right _ -> A.fail ("accepted invalid crate: " ++ name)
     Left message -> A.assert (matchesDiagnostic message) (name ++ ": unexpected crate diagnostic " ++ message)
-  A.assert (S.not iface && S.not object) ("published rejected crate: " ++ name)
+  A.assert (S.not iface && S.not object) ("published rejected crate: " ++ name))
 
-separateCases :: [] ((,) String (A.Test ()))
+separateCases :: [(String, A.Test ())]
 separateCases = S.append
-  (S.map (\(Quint name mode libraries source _) -> (,) ("crate checking: " ++ name) do
+  (S.map (\(Quint name mode libraries source _) -> ("crate checking: " ++ name, do
     result <- A.liftIO (compileSeparateProgram mode libraries source)
     objects <- A.right H.show result
     term <- A.right H.show (Artifact.linkObjects objects fixtureIdentity)
     ty <- A.right H.show (Check.checkClosed term)
-    A.assert (T.alphaEq ty (XCon "IO" ((:) (XCon "()" []) []))) "crate entry retained unresolved arguments") separatePrograms)
+    A.assert (T.alphaEq ty (XCon "IO" [XCon "()" []])) "crate entry retained unresolved arguments")) separatePrograms)
   (S.append
     (S.append
       (S.map crateRejection moduleRejections)
       (S.map checkSeparateTyping moduleTypings))
-    ((:) pathCase
-    ((:) ((,) "crate metadata version rejection" (expect "MLFCI-6" (Artifact.decodeInterface "7:MLFCI-9")))
-    ((:) ((,) "crate object binding schemes are independently checked" do
+    [ pathCase
+    , ("crate metadata version rejection", expect "MLFCI-6" (Artifact.decodeInterface "7:MLFCI-9"))
+    , ("crate object binding schemes are independently checked", do
       checkedReceipts
       result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] (mlfSource "module Main where\nimport MLF.Primitive\nmain = printInt 42\n"))
       objects <- A.right H.show result
       object <- closedFixtureObject objects
       let iface = Artifact.objectInterface object
       let fragments = Artifact.objectFragments object
-      let forged = Artifact.CrateObject (setCrateBindings iface (S.map (\((,) n _) -> (,) n (XCon "Bool" [])) (Artifact.crateBindings iface))) fragments
+      let forged = Artifact.CrateObject (setCrateBindings iface (S.map (\(n, _) -> (n, XCon "Bool" [])) (Artifact.crateBindings iface))) fragments
       expect "binding scheme mismatch" (Artifact.linkObjects (replaceFixture forged objects) fixtureIdentity))
-    ((:) ((,) "crate datatype metadata is independently reconstructed" do
+    , ("crate datatype metadata is independently reconstructed", do
       result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] (mlfSource "module Main where\nimport MLF.Primitive\ndata Hidden = Hidden Int\nmain = printInt 42\n"))
       objects <- A.right H.show result
       object <- closedFixtureObject objects
@@ -285,7 +292,7 @@ separateCases = S.append
       S.mapM_ (\fragment -> do {_ <- A.right H.show (Check.checkClosed (Fragment.objectTerm fragment)); return ()}) fragments
       let forged = Artifact.CrateObject (setCrateLayouts iface []) fragments
       expect "datatype metadata mismatch" (Artifact.linkObjects (replaceFixture forged objects) fixtureIdentity))
-    ((:) ((,) "crate unused import parameters retain checked schemes" do
+    , ("crate unused import parameters retain checked schemes", do
       result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] (mlfSource "module Main where\nimport MLF.Primitive\na = 41\nb = 42\nmain = printInt b\n"))
       objects <- A.right H.show result
       object <- closedFixtureObject objects
@@ -294,7 +301,8 @@ separateCases = S.append
       forgedFragments <- A.right H.show (forgeUnusedParameter fragments [])
       S.mapM_ (\fragment -> do {_ <- A.right H.show (Check.checkClosed (Fragment.objectTerm fragment)); return ()}) forgedFragments
       let forged = Artifact.makeObject iface forgedFragments
-      expect "crate import scheme mismatch" (Artifact.linkObjects (replaceFixture forged objects) fixtureIdentity)) []))))))
+      expect "crate import scheme mismatch" (Artifact.linkObjects (replaceFixture forged objects) fixtureIdentity))
+    ])
 
 
 -- Receipt reuse retains exact transport bytes, and raw callers still cross the
@@ -302,11 +310,11 @@ separateCases = S.append
 checkedReceipts :: A.Test ()
 checkedReceipts = do
   checkedComposition
-  let declarations = ((:) (DataDecl "Box" ((:) "a" []) ((:) (ConstructorDecl "Mk" ((:) (Parameter "a") [])) [])) [])
-  let contexts = Checked.contextPool ((:) declarations [])
+  let declarations = [DataDecl "Box" ["a"] [ConstructorDecl "Mk" [Parameter "a"]]]
+  let contexts = Checked.contextPool [declarations]
   pooled <- A.right H.show (Checked.checkWithContexts contexts (XWithData declarations (XIntTerm 1)))
   A.assert (T.alphaEq (Checked.typeOf pooled) (XCon "Int" [])) "context pool lost checked type"
-  let altered = ((:) (DataDecl "Box" ((:) "b" []) ((:) (ConstructorDecl "Mk" ((:) (Parameter "a") [])) [])) [])
+  let altered = [DataDecl "Box" ["b"] [ConstructorDecl "Mk" [Parameter "a"]]]
   let invalidContext = XWithData altered (XIntTerm 1)
   case Checked.check invalidContext of
     Left expected -> case Checked.checkWithContexts contexts invalidContext of
@@ -329,37 +337,37 @@ checkedReceipts = do
   A.assert (T.alphaEq (Checked.typeOf reused) (XCon "()" [])) "checked receipt lost its inferred type"
   A.assert (S.isLeft (Fragment.objectChecked (Fragment.UnitObject header (XApp (XIntTerm 1) (XIntTerm 2))))) "raw object skipped independent checking"
   bindings <- A.right H.show (Fragment.collectBindings Data.emptyDataEnv (XEnv Map.empty Map.empty) term)
-  A.assert (S.eqList (\a b -> X.compareName (S.fst a) (S.fst b) == 0 && T.alphaEq (S.snd a) (S.snd b)) bindings ((:) ((,) name (XCon "Int" [])) [])) "checked environment lost inferred bindings"
+  A.assert (S.eqList (\a b -> X.compareName (S.fst a) (S.fst b) == 0 && T.alphaEq (S.snd a) (S.snd b)) bindings [(name, XCon "Int" [])]) "checked environment lost inferred bindings"
   A.assert (S.isLeft (Fragment.collectBindings Data.emptyDataEnv (XEnv Map.empty (Map.singleton name (XVar (XTyVar 999)))) term)) "binding extraction accepted an open initial environment"
   -- Unknown nominal constants can have kind * in the target calculus. Use a
   -- known unsaturated constructor to test recursive signature kind checking.
   let invalidSignature = XCon "IO" []
   A.assert (S.isLeft (Check.termType Data.emptyDataEnv Map.empty invalidSignature)) "recursive signature fixture unexpectedly has kind *"
-  A.assert (S.isLeft (Fragment.collectBindings Data.emptyDataEnv (XEnv Map.empty Map.empty) (XLetRec ((:) ((,,) name invalidSignature (XIntTerm 42)) []) (XConstructor "()" [])))) "binding extraction accepted an ill-kinded recursive signature"
+  A.assert (S.isLeft (Fragment.collectBindings Data.emptyDataEnv (XEnv Map.empty Map.empty) (XLetRec [(name, invalidSignature, XIntTerm 42)] (XConstructor "()" [])))) "binding extraction accepted an ill-kinded recursive signature"
   S.mapM_ (\text -> S.mapM_ (\split -> do
     let prefix = stringSlice text 0 split
     let suffix = stringSlice text split (stringLength text - split)
-    let state = Fragment.fingerprintAppend ((,) 0 1) (Fragment.fingerprintPart prefix)
+    let state = Fragment.fingerprintAppend (0, 1) (Fragment.fingerprintPart prefix)
     A.assert (eqString (Fragment.fingerprint text) (Fragment.fingerprintAfter state suffix)) "prefix checksum composition differs"
     let prefixEncoding = Fragment.encodingText prefix
     let suffixEncoding = Fragment.encodingText suffix
     let combined = Fragment.encodingAppend prefixEncoding suffixEncoding
     A.assert (Fragment.encodingLength combined == stringLength text) "summary scalar length differs"
     A.assert (eqString (Fragment.encodingFingerprint combined) (Fragment.fingerprint text)) "summary concatenation differs from canonical text"
-    let framed = Fragment.encodingPack ((:) prefixEncoding ((:) suffixEncoding []))
-    let framedText = Fragment.pack ((:) prefix ((:) suffix []))
+    let framed = Fragment.encodingPack [prefixEncoding, suffixEncoding]
+    let framedText = Fragment.pack [prefix, suffix]
     A.assert (Fragment.encodingLength framed == stringLength framedText) "summary framing length differs"
     A.assert (eqString (Fragment.encodingFingerprint framed) (Fragment.fingerprint framedText)) "summary framing differs from canonical text"
     A.assert (eqString (Fragment.encodingAfter state suffixEncoding) (Fragment.fingerprintAfter state suffix)) "summary seeded checksum differs"
-    let memo = Fragment.encodingChunks Map.empty ((:) prefix ((:) suffix ((:) prefix []))) Fragment.encodingEmpty
+    let memo = Fragment.encodingChunks Map.empty [prefix, suffix, prefix] Fragment.encodingEmpty
     A.assert (eqString (Fragment.encodingFingerprint (S.snd memo)) (Fragment.fingerprint (prefix ++ suffix ++ prefix))) "memoized chunks changed exact text"
-    let swapped = Fragment.encodingChunks (S.fst memo) ((:) suffix ((:) prefix ((:) suffix []))) Fragment.encodingEmpty
+    let swapped = Fragment.encodingChunks (S.fst memo) [suffix, prefix, suffix] Fragment.encodingEmpty
     A.assert (eqString (Fragment.encodingFingerprint (S.snd swapped)) (Fragment.fingerprint (suffix ++ prefix ++ suffix))) "memoized chunks confused ordered text"
-    let seeded = Fragment.encodingChunks (S.fst memo) ((:) suffix []) prefixEncoding
+    let seeded = Fragment.encodingChunks (S.fst memo) [suffix] prefixEncoding
     A.assert (Fragment.encodingLength (S.snd seeded) == stringLength text && eqString (Fragment.encodingFingerprint (S.snd seeded)) (Fragment.fingerprint text)) "chunk accumulation lost its initial summary"
     let joined = Fragment.fingerprintAppend state (Fragment.fingerprintPart suffix)
     A.assert (eqString (Fragment.fingerprint text) (Fragment.fingerprintAfter joined "")) "scalar checksum composition differs") (S.range 0 (stringLength text)))
-    ((:) "" ((:) "abc\n" ((:) "λ😀汉字\n" ((:) (S.concatStrings (S.map (\n -> showInt n ++ "λ") (S.range 0 99))) []))))
+    ["", "abc\n", "λ😀汉字\n", S.concatStrings (S.map (\n -> showInt n ++ "λ") (S.range 0 99))]
 
 -- Checked composition must derive syntax/types from opaque independent checks;
 -- the ordinary complete checker remains its separate correctness oracle.
@@ -372,19 +380,20 @@ checkedComposition = do
   linked <- A.right H.show (Checked.appendSpine Checked.emptySpine fragment)
   let wrapper = XAbs (XName 9223372036854775807 "parameter") integer (XLetRec [] (XVarTerm (XName 9223372036854775807 "parameter")))
   root <- A.right H.show (Checked.check wrapper)
-  composed <- A.right H.show (Checked.finishSpine linked ((:) ((,) "export" "parameter") []) root)
+  composed <- A.right H.show (Checked.finishSpine linked [("export", "parameter")] root)
   independent <- A.right H.show (Checked.check (Checked.term composed))
   A.assert (T.alphaEq (Checked.typeOf composed) (Checked.typeOf independent)) "composition changed independently checked type"
   A.assert (S.isLeft (Checked.appendSpine linked fragment)) "composition accepted duplicate exports"
   let parameter = XName 1 "parameter"
   S.mapM_ (\body -> A.assert (S.isLeft (Checked.check (XAbs parameter integer body))) "independent checker allowed an imported identity to be rebound")
-    ((:) (XAbs parameter integer (XVarTerm parameter))
-      ((:) (XLet parameter (XIntTerm 1) unit)
-        ((:) (XLetRec ((:) ((,,) parameter integer (XIntTerm 1)) []) unit)
-          ((:) (XCase (XIntTerm 1) integer ((:) (XAlternative (XDefaultPattern (Just parameter)) (XIntTerm 1)) [])) []))))
+    [ XAbs parameter integer (XVarTerm parameter)
+    , XLet parameter (XIntTerm 1) unit
+    , XLetRec [(parameter, integer, XIntTerm 1)] unit
+    , XCase (XIntTerm 1) integer [XAlternative (XDefaultPattern (Just parameter)) (XIntTerm 1)]
+    ]
   A.assert (S.isLeft (Checked.appendFreshSpine linked (Checked.freshFragment 0 fragment))) "composition accepted an overlapping fresh interval"
-  A.assert (S.isLeft (Checked.finishSpine linked ((:) ((,) "missing" "parameter") []) root)) "composition accepted missing import"
-  A.assert (S.isLeft (Checked.finishSpine linked ((:) ((,) "export" "different") []) root)) "composition accepted wrong import prefix"
+  A.assert (S.isLeft (Checked.finishSpine linked [("missing", "parameter")] root)) "composition accepted missing import"
+  A.assert (S.isLeft (Checked.finishSpine linked [("export", "different")] root)) "composition accepted wrong import prefix"
   returnedLambda <- A.right H.show (Checked.check (XAbs (XName 1 "local") integer (XVarTerm (XName 1 "local"))))
   preserved <- A.right H.show (Checked.finishSpine linked [] returnedLambda)
   A.assert (T.alphaEq (Checked.typeOf preserved) (Checked.typeOf returnedLambda)) "composition stripped a user lambda"
@@ -393,7 +402,7 @@ checkedComposition = do
   let unknown = XLet (XName 2 "identity") (XAbs (XName 3 "x") (XCon "Ghost" []) (XVarTerm (XName 3 "x"))) unit
   unknownProof <- A.right H.show (Checked.check unknown)
   unknownSpine <- A.right H.show (Checked.appendSpine Checked.emptySpine unknownProof)
-  let context = ((:) (DataDecl "Ghost" ((:) "a" []) ((:) (ConstructorDecl "MkGhost" []) [])) [])
+  let context = [DataDecl "Ghost" ["a"] [ConstructorDecl "MkGhost" []]]
   contextRoot <- A.right H.show (Checked.check (XWithData context (XIntTerm 9)))
   A.assert (S.isLeft (Checked.finishSpine unknownSpine [] contextRoot)) "composition unsafely weakened an unknown constructor kind"
   invalidGraft <- A.right H.show (Fragment.graft unknown (XIntTerm 9))
@@ -402,5 +411,5 @@ checkedComposition = do
   harmlessOracle <- A.right H.show (Checked.check (Checked.term harmless))
   A.assert (T.alphaEq (Checked.typeOf harmless) (Checked.typeOf harmlessOracle)) "composition rejected or mistyped harmless datatype extension"
 
-pathCase :: (,) String (A.Test ())
-pathCase = (,) "crate paths and native cache commands" (A.liftIO cratePaths)
+pathCase :: (String, A.Test ())
+pathCase = ("crate paths and native cache commands", A.liftIO cratePaths)

@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.CrateArtifact where
 
@@ -537,7 +538,7 @@ decodeFrontendMetadata text =
                           ( \pEntry -> do
                               pParts <- Separate.unpack pEntry
                               case pParts of
-                                [pName, kText] -> mapEither ((,) pName) (decodeFrontendKind kText)
+                                [pName, kText] -> mapEither (pName,) (decodeFrontendKind kText)
                                 _ -> Left "malformed crate type synonym parameter"
                           )
                           paramEntries
@@ -1362,7 +1363,7 @@ splitClosedDeclarationObject original = do
           let own = Set.fromList X.compareName (map (\(n, _, _) -> n) values)
               refs = Set.unions X.compareName (map (\(_, _, rhs) -> declarationVariableReads rhs) values)
               imports = filter (\n -> not (Set.member X.compareName n own) && M.member X.compareName n names) (Set.toList refs)
-          params <- traverseEither (\n -> mapEither ((,) n) (maybe (Left "missing imported scheme") Right (M.lookup X.compareName n schemes))) imports
+          params <- traverseEither (\n -> mapEither (n,) (maybe (Left "missing imported scheme") Right (M.lookup X.compareName n schemes))) imports
           let term =
                 XWithData
                   declarations

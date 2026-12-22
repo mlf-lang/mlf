@@ -118,9 +118,9 @@ instance Monad Check where {
 foldM :: forall (m :: (* -> *)) a b. Monad m => (a -> b -> m a) -> a -> [b] -> m a;
 foldM f acc xs = case xs of {
   [] -> return acc;
-  (:) y ys -> f acc y >>= (\z -> foldM f z ys)
+  y : ys -> f acc y >>= (\z -> foldM f z ys)
 };
-countdown n = if n <= 0 then [] else (:) n (countdown (n - 1));
+countdown n = if n <= 0 then [] else n : countdown (n - 1);
 step stop _ y = if y == stop then Stop y else Good y;
 """
         expression = (f'case foldM (step x) 0 (countdown {n}) of '
@@ -266,7 +266,7 @@ walk depth value = if ltInt depth 1 then value else walk (subInt depth 1) (addIn
         expression = balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms else 'x'
     elif family == 'overlapping_string_rows':
         rows = ''.join(f'["emit", "mode{i}"] -> {i + 1}; ' for i in range(n))
-        declarations = ('dispatch :: [] String -> Int;\n'
+        declarations = ('dispatch :: [String] -> Int;\n'
                         f'dispatch args = case args of {{ {rows}_ -> 0 }};\n')
         expression = 'dispatch ["emit", concatString "mode" (showInt x)]'
     elif family == 'literal_char_spines':

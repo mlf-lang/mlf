@@ -95,7 +95,7 @@ module Main (main) where {
     else if eqString mode "early" then printInt (outcome (discard firstError xs))
     else if eqString mode "unused" then printInt (outcome (discard unused xs))
     else if eqString mode "demand" then case S.mapM unused xs of {
-      Left e -> printInt e; Right [] -> printInt 0; Right ((:) y ys) -> printInt y
+      Left e -> printInt e; Right [] -> printInt 0; Right (y : ys) -> printInt y
     }
     else if eqString mode "either" then printInt (lastValue (eitherWalk n))
     else if eqString mode "st-bind" then printInt (runST (stBindWalk n))
@@ -103,7 +103,7 @@ module Main (main) where {
     else if eqString mode "st" then printInt (runST (stWalk n))
     else if eqString mode "io" then ioWalk n >>= printInt
     else if eqString mode "poison-tail" then
-      printInt (outcome (discard firstError ((:) 3 (panic "unreachable tail"))))
+      printInt (outcome (discard firstError (3 : panic "unreachable tail")))
     else if eqString mode "dynamic" then printInt (dynamic n xs)
     else if eqString mode "discard-order" then discard printInt xs
     else if eqString mode "order" then S.mapM_ printInt xs

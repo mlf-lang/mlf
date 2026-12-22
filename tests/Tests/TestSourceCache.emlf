@@ -7,7 +7,7 @@ import qualified Package.OS as O
 import qualified Tests.TestSources as TS
 import qualified Tests.Basic as H
 
-assertFiles :: J.Json -> [] String -> IO ()
+assertFiles :: J.Json -> [String] -> IO ()
 assertFiles inputs expected = do
  paths <- S.mapM canonicalPath expected
  let files = J.get "files" inputs
@@ -22,18 +22,18 @@ main = H.withScratch (\directory -> do
  let first = directory ++ "/first"
  let second = directory ++ "/second"
  let missing = directory ++ "/unused-missing-root"
- S.mapM_ O.mkdir ((:) local ((:) first ((:) second [])))
+ S.mapM_ O.mkdir [local, first, second]
  let entry = local ++ "/CacheEntry.emlf"
  let dependency = second ++ "/CacheDependency.emlf"
  let leaf = second ++ "/CacheLeaf.emlf"
- let roots = (:) first ((:) second ((:) missing []))
+ let roots = [first, second, missing]
  let dependencyText = "module CacheDependency where\nimport CacheLeaf\ndependencyValue = leafValue\n"
  let leafText = "module CacheLeaf where\nleafValue = 42\n"
  writeFile entry "module CacheEntry where\nimport CacheDependency\nentryValue = dependencyValue\n"
  writeFile dependency dependencyText
  writeFile leaf leafText
  baseline <- TS.sourceInputs roots entry
- assertFiles baseline ((:) entry ((:) dependency ((:) leaf [])))
+ assertFiles baseline [entry, dependency, leaf]
  absent <- directoryExists missing
  H.assert (S.not absent) "unused source include root unexpectedly exists"
  repeated <- TS.sourceInputs roots entry
@@ -44,7 +44,7 @@ main = H.withScratch (\directory -> do
  H.assert (J.equal baseline unrelated) "unrelated source edit invalidated a dependency cache key"
  writeFile leaf "module CacheLeaf where\nleafValue = 43\n"
  changed <- TS.sourceInputs roots entry
- assertFiles changed ((:) entry ((:) dependency ((:) leaf [])))
+ assertFiles changed [entry, dependency, leaf]
  H.assert (S.not (J.equal baseline changed)) "transitive source edit reused a stale dependency identity"
  writeFile leaf leafText
  restored <- TS.sourceInputs roots entry
@@ -53,34 +53,34 @@ main = H.withScratch (\directory -> do
  let shadow = first ++ "/CacheDependency.emlf"
  writeFile shadow dependencyText
  shadowed <- TS.sourceInputs roots entry
- assertFiles shadowed ((:) entry ((:) shadow ((:) leaf [])))
+ assertFiles shadowed [entry, shadow, leaf]
  H.assert (S.not (J.equal baseline shadowed)) "new higher-priority module shadow reused the old resolution"
  writeFile dependency "module CacheDependency where\nimport CacheLeaf\ndependencyValue = leafValue + 1\n"
  hiddenEdit <- TS.sourceInputs roots entry
  H.assert (J.equal shadowed hiddenEdit) "editing a shadowed module invalidated the selected dependency closure"
  H.removeFile shadow
  revealed <- TS.sourceInputs roots entry
- assertFiles revealed ((:) entry ((:) dependency ((:) leaf [])))
+ assertFiles revealed [entry, dependency, leaf]
  H.assert (S.not (J.equal shadowed revealed) && S.not (J.equal baseline revealed)) "removing a shadow failed to rediscover the changed fallback"
  writeFile dependency dependencyText
  fallback <- TS.sourceInputs roots entry
  H.assert (J.equal baseline fallback) "restored fallback module did not restore the original identity"
 
  writeFile shadow dependencyText
- reversed <- TS.sourceInputs ((:) second ((:) first ((:) missing []))) entry
- assertFiles reversed ((:) entry ((:) dependency ((:) leaf [])))
+ reversed <- TS.sourceInputs [second, first, missing] entry
+ assertFiles reversed [entry, dependency, leaf]
  H.assert (S.not (J.equal shadowed reversed)) "source cache identity ignored ordered include roots"
  let adjacent = local ++ "/CacheDependency.emlf"
  writeFile adjacent dependencyText
  adjacentInputs <- TS.sourceInputs roots entry
- assertFiles adjacentInputs ((:) entry ((:) adjacent ((:) leaf [])))
+ assertFiles adjacentInputs [entry, adjacent, leaf]
 
  let cycleA = local ++ "/CycleA.emlf"
  let cycleB = second ++ "/CycleB.emlf"
  writeFile cycleA "module CycleA where\nimport CycleB\nfirstValue = 1\n"
  writeFile cycleB "module CycleB where\nimport CycleA\nsecondValue = 2\n"
  cycleInputs <- TS.sourceInputs roots cycleA
- assertFiles cycleInputs ((:) cycleA ((:) cycleB []))
+ assertFiles cycleInputs [cycleA, cycleB]
  cycleAgain <- TS.sourceInputs roots cycleA
  H.assert (J.equal cycleInputs cycleAgain) "cyclic import discovery changed the dependency identity"
 
@@ -94,7 +94,7 @@ main = H.withScratch (\directory -> do
  writeFile (local ++ "/MLF/Primitive.emlf") "invalid source that must never shadow the built-in MLF.Primitive\n"
  implicitAfter <- TS.sourceInputs roots implicit
  explicitAfter <- TS.sourceInputs roots explicit
- assertFiles implicitAfter ((:) implicit [])
- assertFiles explicitAfter ((:) explicit [])
+ assertFiles implicitAfter [implicit]
+ assertFiles explicitAfter [explicit]
  H.assert (J.equal implicitBefore implicitAfter && J.equal explicitBefore explicitAfter) "built-in MLF.Primitive incorrectly became a filesystem cache dependency"
  putStrLn "source dependency cache controls passed")

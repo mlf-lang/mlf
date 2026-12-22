@@ -33,27 +33,27 @@ prettySourceType ty = case ty of
  SBottomKind kind -> "(bot :: " ++ K.prettyKind kind ++ ")"
  SArrow a b -> "(" ++ prettySourceType a ++ " -> " ++ prettySourceType b ++ ")"
  SCon name [] -> name
- SCon name args -> "(" ++ S.unwords ((:) name (S.map prettySourceType args)) ++ ")"
+ SCon name args -> "(" ++ S.unwords (name : S.map prettySourceType args) ++ ")"
  STypeApp f a -> "(" ++ prettySourceType f ++ " " ++ prettySourceType a ++ ")"
  SForall flag name bound body -> "(forall " ++ boundParameter flag name bound ++ ". " ++ prettySourceType body ++ ")"
  _ -> panic "qualified type outside annotation corpus"
 boundParameter :: Flag -> String -> SType -> String
-boundParameter flag name bound = case (,) flag bound of
- (,) Flexible SBottom -> name
+boundParameter flag name bound = case (flag, bound) of
+ (Flexible, SBottom) -> name
  _ -> "(" ++ name ++ (if S.eqFlag flag Flexible then " >= " else " = ") ++ prettySourceType bound ++ ")"
 annotationTerms =
  let identityExpr = SLam "x" Nothing (SVar "x") in
  let identityType = SForall Flexible "a" SBottom (SArrow (STVar "a") (STVar "a")) in
- let types = (:) SBottom ((:) (SCon "Int" []) ((:) (SCon "Bool" []) ((:) identityType ((:) (SForall Flexible "a" SBottom (SCon "[]" ((:) (STVar "a") []))) ((:) (SForall Flexible "a" identityType (SArrow (STVar "a") (STVar "a"))) []))))) in
+ let types = SBottom : SCon "Int" [] : SCon "Bool" [] : identityType : SForall Flexible "a" SBottom (SCon "[]" [STVar "a"]) : [SForall Flexible "a" identityType (SArrow (STVar "a") (STVar "a"))] in
  let nested = S.append types (S.concatMap (\a -> S.map (SArrow a) types) types) in
- S.concatMap (\ty -> (:) (SAnn identityExpr (SAnnotation [] (SArrow ty ty))) ((:) (SLam "x" (Just (SAnnotation [] ty)) (SVar "x")) ((:) (SLet "f" (SAnn identityExpr (SAnnotation [] (SArrow ty ty))) (SVar "f")) []))) nested
+ S.concatMap (\ty -> [SAnn identityExpr (SAnnotation [] (SArrow ty ty)), SLam "x" (Just (SAnnotation [] ty)) (SVar "x"), SLet "f" (SAnn identityExpr (SAnnotation [] (SArrow ty ty))) (SVar "f")]) nested
 rows directory = do
  text <- readFile (directory ++ "/manifest.jsonl")
  S.mapM (\line -> H.right (J.parse line)) (O.nonempty (H.lines text))
 checkGenerated directory group expressions oracle manifest = do
  let selected = S.filter (\row -> eqString group (J.getText "category" "" row)) manifest
  H.assert (S.length selected == S.length expressions) ("changed generated corpus coverage: " ++ group)
- S.mapM_ (\((,) row expression) -> do
+ S.mapM_ (\(row, expression) -> do
   let path = directory ++ "/" ++ J.getText "source_path" "" row
   let text = prettyExpr expression ++ "\n"
   original <- readFile path

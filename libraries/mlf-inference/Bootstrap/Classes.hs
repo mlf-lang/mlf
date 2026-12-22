@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Classes where
 
@@ -1559,7 +1560,7 @@ methodScopeReads scopes initial bodies =
 
 finishMethod deferred read owner row@(spelling, _, _) = case IM.lookup (V.toInt owner) deferred of
   Just (DeferredMethod peers _ build) -> do
-    entries <- freshLift (traverseEither (\i -> mapEither ((,) (V.toInt i)) (read i)) peers)
+    entries <- freshLift (traverseEither (\i -> mapEither (V.toInt i,) (read i)) peers)
     if any (\entry -> not (null (snd entry))) entries
       then do
         (_, annotation@(SAnnotation _ ty), rhs) <- build (IM.fromList entries)

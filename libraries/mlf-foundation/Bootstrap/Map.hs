@@ -1,7 +1,7 @@
 -- mlf:syntax shared-haskell-v1
 {-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,
              KindSignatures, FlexibleContexts, FlexibleInstances,
-             MultiParamTypeClasses, OverloadedStrings #-}
+             MultiParamTypeClasses, OverloadedStrings, TupleSections #-}
 module Bootstrap.Map where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -179,59 +179,59 @@ module Bootstrap.Map where {
          else if (size l > size r)
               then case maxViewWithKey l of {
                      Nothing -> r;
-                     Just ((,) ((,) key value) rest) -> balance key value rest r
+                     Just ((key, value), rest) -> balance key value rest r
                    }
               else case minViewWithKey r of {
                      Nothing -> l;
-                     Just ((,) ((,) key value) rest) -> balance key value l rest
+                     Just ((key, value), rest) -> balance key value l rest
                    };
-  minViewWithKey :: forall k v. Map k v -> Maybe ((,) ((,) k v) (Map k v));
+  minViewWithKey :: forall k v. Map k v -> Maybe ((k, v), Map k v);
   minViewWithKey tree =
     case tree of {
       MapEmpty -> Nothing;
       MapNode n k v l r ->
         case minViewWithKey l of {
-          Nothing -> Just ((,) ((,) k v) r);
-          Just ((,) entry rest) -> Just ((,) entry (balance k v rest r))
+          Nothing -> Just ((k, v), r);
+          Just (entry, rest) -> Just (entry, balance k v rest r)
         }
     };
-  maxViewWithKey :: forall k v. Map k v -> Maybe ((,) ((,) k v) (Map k v));
+  maxViewWithKey :: forall k v. Map k v -> Maybe ((k, v), Map k v);
   maxViewWithKey tree =
     case tree of {
       MapEmpty -> Nothing;
       MapNode n k v l r ->
         case maxViewWithKey r of {
-          Nothing -> Just ((,) ((,) k v) l);
-          Just ((,) entry rest) -> Just ((,) entry (balance k v l rest))
+          Nothing -> Just ((k, v), l);
+          Just (entry, rest) -> Just (entry, balance k v l rest)
         }
     };
-  lookupMin :: forall k v. Map k v -> Maybe ((,) k v);
+  lookupMin :: forall k v. Map k v -> Maybe (k, v);
   lookupMin tree =
     case tree of {
       MapEmpty -> Nothing;
-      MapNode n k v MapEmpty r -> Just ((,) k v);
+      MapNode n k v MapEmpty r -> Just (k, v);
       MapNode n k v l r -> lookupMin l
     };
-  lookupMax :: forall k v. Map k v -> Maybe ((,) k v);
+  lookupMax :: forall k v. Map k v -> Maybe (k, v);
   lookupMax tree =
     case tree of {
       MapEmpty -> Nothing;
-      MapNode n k v l MapEmpty -> Just ((,) k v);
+      MapNode n k v l MapEmpty -> Just (k, v);
       MapNode n k v l r -> lookupMax r
     };
-  findMin :: forall k v. Map k v -> (,) k v;
+  findMin :: forall k v. Map k v -> (k, v);
   findMin tree =
     case lookupMin tree of {
       Nothing -> panic "findMin: empty map";
       Just entry -> entry
     };
-  findMax :: forall k v. Map k v -> (,) k v;
+  findMax :: forall k v. Map k v -> (k, v);
   findMax tree =
     case lookupMax tree of {
       Nothing -> panic "findMax: empty map";
       Just entry -> entry
     };
-  lookupLE :: forall k v. (k -> k -> Int) -> k -> Map k v -> Maybe ((,) k v);
+  lookupLE :: forall k v. (k -> k -> Int) -> k -> Map k v -> Maybe (k, v);
   lookupLE cmp key tree =
     case tree of {
       MapEmpty -> Nothing;
@@ -242,13 +242,13 @@ module Bootstrap.Map where {
         if (c < 0)
         then lookupLE cmp key l
         else if (c == 0)
-             then Just ((,) k v)
+             then Just (k, v)
              else case lookupLE cmp key r of {
-                    Nothing -> Just ((,) k v);
+                    Nothing -> Just (k, v);
                     Just result -> Just result
                   }
     };
-  lookupGE :: forall k v. (k -> k -> Int) -> k -> Map k v -> Maybe ((,) k v);
+  lookupGE :: forall k v. (k -> k -> Int) -> k -> Map k v -> Maybe (k, v);
   lookupGE cmp key tree =
     case tree of {
       MapEmpty -> Nothing;
@@ -259,9 +259,9 @@ module Bootstrap.Map where {
         if (c > 0)
         then lookupGE cmp key r
         else if (c == 0)
-             then Just ((,) k v)
+             then Just (k, v)
              else case lookupGE cmp key l of {
-                    Nothing -> Just ((,) k v);
+                    Nothing -> Just (k, v);
                     Just result -> Just result
                   }
     };
@@ -305,32 +305,32 @@ module Bootstrap.Map where {
     };
   map :: forall a b k. (a -> b) -> Map k a -> Map k b;
   map f tree = mapWithKey (\k v -> f v) tree;
-  toList :: forall k v. Map k v -> [] ((,) k v);
+  toList :: forall k v. Map k v -> [(k, v)];
   toList tree = entriesInto [] tree;
-  entriesInto :: forall k v. [] ((,) k v) -> Map k v -> [] ((,) k v);
+  entriesInto :: forall k v. [(k, v)] -> Map k v -> [(k, v)];
   entriesInto rest tree =
     case tree of {
       MapEmpty -> rest;
       MapNode n key value left right ->
-        entriesInto ((:) ((,) key value) (entriesInto rest right)) left
+        entriesInto ((key, value) : entriesInto rest right) left
     };
-  toAscList :: forall k v. Map k v -> [] ((,) k v);
+  toAscList :: forall k v. Map k v -> [(k, v)];
   toAscList tree = toList tree;
-  keys :: forall k v. Map k v -> [] k;
+  keys :: forall k v. Map k v -> [k];
   keys tree = keysInto [] tree;
-  keysInto :: forall k v. [] k -> Map k v -> [] k;
+  keysInto :: forall k v. [k] -> Map k v -> [k];
   keysInto rest tree =
     case tree of {
       MapEmpty -> rest;
-      MapNode n key value left right -> keysInto ((:) key (keysInto rest right)) left
+      MapNode n key value left right -> keysInto (key : keysInto rest right) left
     };
-  elems :: forall k v. Map k v -> [] v;
+  elems :: forall k v. Map k v -> [v];
   elems tree = valuesInto [] tree;
-  valuesInto :: forall k v. [] v -> Map k v -> [] v;
+  valuesInto :: forall k v. [v] -> Map k v -> [v];
   valuesInto rest tree =
     case tree of {
       MapEmpty -> rest;
-      MapNode n key value left right -> valuesInto ((:) value (valuesInto rest right)) left
+      MapNode n key value left right -> valuesInto (value : valuesInto rest right) left
     };
   keysSet :: forall k v. Map k v -> Set k;
   keysSet tree =
@@ -338,111 +338,110 @@ module Bootstrap.Map where {
       result = map (\v -> ()) tree
     } in
     seq result (Set result);
-  fromList :: forall k v. (k -> k -> Int) -> [] ((,) k v) -> Map k v;
+  fromList :: forall k v. (k -> k -> Int) -> [(k, v)] -> Map k v;
   fromList cmp entries = fromDistinctAscList (fromListMergeRuns cmp (fromListRuns cmp entries));
   -- Merge already ordered lists before allocating the final balanced map.
   -- Equal keys keep the later run's key and lazy value. fromListWith remains
   -- separate because arbitrary value combinations need not be associative.
-  fromListRuns :: forall k v. (k -> k -> Int) -> [] ((,) k v) -> [] ([] ((,) k v));
+  fromListRuns :: forall k v. (k -> k -> Int) -> [(k, v)] -> [[(k, v)]];
   fromListRuns cmp entries = case entries of {
     [] -> [];
-    (:) ((,) key value) rest -> seq key (fromListRunStart cmp key value rest)
+    (key, value) : rest -> seq key (fromListRunStart cmp key value rest)
   };
-  fromListRunStart :: forall k v. (k -> k -> Int) -> k -> v -> [] ((,) k v) -> [] ([] ((,) k v));
+  fromListRunStart :: forall k v. (k -> k -> Int) -> k -> v -> [(k, v)] -> [[(k, v)]];
   fromListRunStart cmp key value entries = case entries of {
-    [] -> [[((,) key value)]];
-    (:) ((,) nextKey nextValue) rest -> let { order = cmp nextKey key } in
+    [] -> [[(key, value)]];
+    (nextKey, nextValue) : rest -> let { order = cmp nextKey key } in
       if order == 0 then seq nextKey (fromListRunStart cmp nextKey nextValue rest)
       else if order > 0 then seq nextKey
-        (fromListRunAscending cmp [((,) key value)] nextKey nextValue rest)
+        (fromListRunAscending cmp [(key, value)] nextKey nextValue rest)
       else seq nextKey
-        (fromListRunDescending cmp [((,) key value)] nextKey nextValue rest)
+        (fromListRunDescending cmp [(key, value)] nextKey nextValue rest)
   };
-  fromListRunAscending :: forall k v. (k -> k -> Int) -> [] ((,) k v) -> k -> v ->
-    [] ((,) k v) -> [] ([] ((,) k v));
+  fromListRunAscending :: forall k v. (k -> k -> Int) -> [(k, v)] -> k -> v ->
+    [(k, v)] -> [[(k, v)]];
   fromListRunAscending cmp reversed key value entries = case entries of {
-    [] -> [S.reverse ((:) ((,) key value) reversed)];
-    (:) ((,) nextKey nextValue) rest -> let { order = cmp nextKey key } in
+    [] -> [S.reverse ((key, value) : reversed)];
+    (nextKey, nextValue) : rest -> let { order = cmp nextKey key } in
       if order < 0 then
-        (:) (S.reverse ((:) ((,) key value) reversed))
-          (fromListRuns cmp entries)
+        S.reverse ((key, value) : reversed) : fromListRuns cmp entries
       else if order == 0 then seq nextKey
         (fromListRunAscending cmp reversed nextKey nextValue rest)
       else seq nextKey
-        (fromListRunAscending cmp ((:) ((,) key value) reversed) nextKey nextValue rest)
+        (fromListRunAscending cmp ((key, value) : reversed) nextKey nextValue rest)
   };
-  fromListRunDescending :: forall k v. (k -> k -> Int) -> [] ((,) k v) -> k -> v ->
-    [] ((,) k v) -> [] ([] ((,) k v));
+  fromListRunDescending :: forall k v. (k -> k -> Int) -> [(k, v)] -> k -> v ->
+    [(k, v)] -> [[(k, v)]];
   fromListRunDescending cmp reversed key value entries = case entries of {
-    [] -> [((:) ((,) key value) reversed)];
-    (:) ((,) nextKey nextValue) rest -> let { order = cmp nextKey key } in
+    [] -> [((key, value) : reversed)];
+    (nextKey, nextValue) : rest -> let { order = cmp nextKey key } in
       if order > 0 then
-        (:) (((:) ((,) key value) reversed)) (fromListRuns cmp entries)
+        ((key, value) : reversed) : fromListRuns cmp entries
       else if order == 0 then seq nextKey
         (fromListRunDescending cmp reversed nextKey nextValue rest)
       else seq nextKey
-        (fromListRunDescending cmp ((:) ((,) key value) reversed) nextKey nextValue rest)
+        (fromListRunDescending cmp ((key, value) : reversed) nextKey nextValue rest)
   };
-  fromListMergeRuns :: forall k v. (k -> k -> Int) -> [] ([] ((,) k v)) -> [] ((,) k v);
+  fromListMergeRuns :: forall k v. (k -> k -> Int) -> [[(k, v)]] -> [(k, v)];
   fromListMergeRuns cmp runs = case runs of {
     [] -> [];
-    (:) only [] -> only;
+    [only] -> only;
     _ -> fromListMergeRuns cmp (fromListMergePairs cmp runs)
   };
-  fromListMergePairs :: forall k v. (k -> k -> Int) -> [] ([] ((,) k v)) -> [] ([] ((,) k v));
+  fromListMergePairs :: forall k v. (k -> k -> Int) -> [[(k, v)]] -> [[(k, v)]];
   fromListMergePairs cmp runs = case runs of {
     [] -> [];
-    (:) only [] -> [only];
-    (:) earlier ((:) later rest) -> (:) (fromListMergeEntries cmp earlier later) (fromListMergePairs cmp rest)
+    [only] -> [only];
+    earlier : later : rest -> fromListMergeEntries cmp earlier later : fromListMergePairs cmp rest
   };
-  fromListMergeEntries :: forall k v. (k -> k -> Int) -> [] ((,) k v) ->
-    [] ((,) k v) -> [] ((,) k v);
+  fromListMergeEntries :: forall k v. (k -> k -> Int) -> [(k, v)] ->
+    [(k, v)] -> [(k, v)];
   fromListMergeEntries cmp earlier later = case earlier of {
     [] -> later;
-    (:) first rest -> case later of {
+    first : rest -> case later of {
       [] -> earlier;
-      (:) second tail -> let { order = cmp (S.fst first) (S.fst second) } in
-        if order < 0 then (:) first (fromListMergeEntries cmp rest later)
-        else if order > 0 then (:) second (fromListMergeEntries cmp earlier tail)
-        else (:) second (fromListMergeEntries cmp rest tail)
+      second : tail -> let { order = cmp (S.fst first) (S.fst second) } in
+        if order < 0 then first : fromListMergeEntries cmp rest later
+        else if order > 0 then second : fromListMergeEntries cmp earlier tail
+        else second : fromListMergeEntries cmp rest tail
     }
   };
-  fromListWith :: forall k v. (k -> k -> Int) -> (v -> v -> v) -> [] ((,) k v) -> Map k v;
+  fromListWith :: forall k v. (k -> k -> Int) -> (v -> v -> v) -> [(k, v)] -> Map k v;
   -- A sorted prefix needs one comparison per incoming key and one final node
   -- per distinct key. Preserve the newest equivalent key representative and
   -- the lazy combine(new,old) value. Once ordering breaks, use ordinary insert.
   fromListWith cmp combine entries = case entries of {
     [] -> empty;
-    (:) ((,) key value) rest -> seq key (fromListAscending cmp combine [] key value rest)
+    (key, value) : rest -> seq key (fromListAscending cmp combine [] key value rest)
   };
   fromListAscending :: forall k v. (k -> k -> Int) -> (v -> v -> v) ->
-    [] ((,) k v) -> k -> v -> [] ((,) k v) -> Map k v;
+    [(k, v)] -> k -> v -> [(k, v)] -> Map k v;
   fromListAscending cmp combine reversed key value entries = case entries of {
-    [] -> fromDistinctAscList (S.reverse ((:) ((,) key value) reversed));
-    (:) ((,) nextKey nextValue) rest -> let { order = cmp nextKey key } in
+    [] -> fromDistinctAscList (S.reverse ((key, value) : reversed));
+    (nextKey, nextValue) : rest -> let { order = cmp nextKey key } in
       if order < 0 then fromListInsert cmp combine
-        (fromDistinctAscList (S.reverse ((:) ((,) key value) reversed))) entries
+        (fromDistinctAscList (S.reverse ((key, value) : reversed))) entries
       else if order == 0 then seq nextKey
         (fromListAscending cmp combine reversed nextKey (combine nextValue value) rest)
-      else seq nextKey (fromListAscending cmp combine ((:) ((,) key value) reversed) nextKey nextValue rest)
+      else seq nextKey (fromListAscending cmp combine ((key, value) : reversed) nextKey nextValue rest)
   };
   fromListInsert :: forall k v. (k -> k -> Int) -> (v -> v -> v) -> Map k v ->
-    [] ((,) k v) -> Map k v;
+    [(k, v)] -> Map k v;
   fromListInsert cmp combine initial entries = S.foldlStrict
-    (\tree entry -> case entry of { (,) k v -> insertWith cmp combine k v tree }) initial entries;
-  fromDistinctAscList :: forall k v. [] ((,) k v) -> Map k v;
+    (\tree entry -> case entry of { (k, v) -> insertWith cmp combine k v tree }) initial entries;
+  fromDistinctAscList :: forall k v. [(k, v)] -> Map k v;
   fromDistinctAscList entries = S.fst (buildAsc (S.length entries) entries);
-  buildAsc :: forall k v. Int -> [] ((,) k v) -> (,) (Map k v) ([] ((,) k v));
+  buildAsc :: forall k v. Int -> [(k, v)] -> (Map k v, [(k, v)]);
   buildAsc n entries =
     if (n <= 0)
-    then (,) MapEmpty entries
+    then (MapEmpty, entries)
     else case buildAsc (quotInt n 2) entries of {
-           (,) left rest ->
+           (left, rest) ->
              case rest of {
-               [] -> (,) left [];
-               (:) ((,) key value) tail ->
+               [] -> (left, []);
+               (key, value) : tail ->
                  case buildAsc ((n - quotInt n 2) - 1) tail of {
-                   (,) right after -> (,) (bin key value left right) after
+                   (right, after) -> (bin key value left right, after)
                  }
              }
          };
@@ -459,7 +458,7 @@ module Bootstrap.Map where {
       _ -> case a of {
         MapNode _ _ _ MapEmpty MapEmpty -> insertWith cmp combine key value b;
         _ -> case unionSplit cmp key b of {
-          (,,) before found after -> unionJoin key
+          (before, found, after) -> unionJoin key
             (case found of { Nothing -> value; Just old -> combine value old })
             (unionWith cmp combine left before) (unionWith cmp combine right after)
         }
@@ -467,17 +466,17 @@ module Bootstrap.Map where {
     }
   };
   unionSplit :: forall k v. (k -> k -> Int) -> k -> Map k v ->
-    (,,) (Map k v) (Maybe v) (Map k v);
+    (Map k v, Maybe v, Map k v);
   unionSplit cmp key tree = case tree of {
-    MapEmpty -> (,,) MapEmpty Nothing MapEmpty;
+    MapEmpty -> (MapEmpty, Nothing, MapEmpty);
     MapNode _ k v l r -> let { order = cmp key k } in
       if order < 0 then case unionSplit cmp key l of {
-        (,,) before found after -> let { greater = unionJoin k v after r } in
-          seq greater ((,,) before found greater)
+        (before, found, after) -> let { greater = unionJoin k v after r } in
+          seq greater (before, found, greater)
       } else if order > 0 then case unionSplit cmp key r of {
-        (,,) before found after -> let { lesser = unionJoin k v l before } in
-          seq lesser ((,,) lesser found after)
-      } else (,,) l (Just v) r
+        (before, found, after) -> let { lesser = unionJoin k v l before } in
+          seq lesser (lesser, found, after)
+      } else (l, Just v, r)
   };
   -- Both inputs are valid maps and all left keys precede key, which precedes
   -- all right keys. Descend the larger side before restoring the balance.
@@ -512,9 +511,9 @@ module Bootstrap.Map where {
         else if c > 0 then balance k v l (insertRightWith cmp combine key value r)
         else node n k (combine v value) l r
     };
-  unions :: forall k v. (k -> k -> Int) -> [] (Map k v) -> Map k v;
+  unions :: forall k v. (k -> k -> Int) -> [Map k v] -> Map k v;
   unions cmp trees = S.foldlStrict (union cmp) empty trees;
-  unionsWith :: forall k v. (k -> k -> Int) -> (v -> v -> v) -> [] (Map k v) -> Map k v;
+  unionsWith :: forall k v. (k -> k -> Int) -> (v -> v -> v) -> [Map k v] -> Map k v;
   unionsWith cmp combine trees = S.foldlStrict (unionWith cmp combine) empty trees;
   difference :: forall k a b. (k -> k -> Int) -> Map k a -> Map k b -> Map k a;
   difference cmp a b = foldlWithKeyStrict (\tree k v -> delete cmp k tree) a b;
@@ -537,7 +536,7 @@ module Bootstrap.Map where {
       (S.filter
          (\entry ->
             case entry of {
-              (,) k v -> predicate k v
+              (k, v) -> predicate k v
             })
          (toList tree));
   filter :: forall v k. (v -> Bool) -> Map k v -> Map k v;
@@ -548,7 +547,7 @@ module Bootstrap.Map where {
       (S.mapMaybe
          (\entry ->
             case entry of {
-              (,) k v -> S.mapOptional ((,) k) (f k v)
+              (k, v) -> S.mapOptional (k,) (f k v)
             })
          (toList tree));
   mapMaybe :: forall a b k. (a -> Maybe b) -> Map k a -> Map k b;
@@ -559,14 +558,13 @@ module Bootstrap.Map where {
       (S.map
          (\entry ->
             case entry of {
-              (,) k v -> (,) (f k) v
+              (k, v) -> (f k, v)
             })
          (toList tree));
   splitLookup :: forall k v. (k -> k -> Int) ->
-                             k -> Map k v -> (,,) (Map k v) (Maybe v) (Map k v);
+                             k -> Map k v -> (Map k v, Maybe v, Map k v);
   splitLookup cmp key tree =
-    (,,) (filterWithKey (\k v -> (cmp k key < 0)) tree) (lookup cmp key tree)
-      (filterWithKey (\k v -> (cmp k key > 0)) tree);
+    (filterWithKey (\k v -> (cmp k key < 0)) tree, lookup cmp key tree, filterWithKey (\k v -> (cmp k key > 0)) tree);
   eqMap :: forall k v. (k -> k -> Bool) -> (v -> v -> Bool) -> Map k v -> Map k v -> Bool;
   eqMap ek ev a b = ((size a == size b) && S.eqList (S.eqPair ek ev) (toList a) (toList b));
   valid :: forall k v. (k -> k -> Int) -> Map k v -> Bool;

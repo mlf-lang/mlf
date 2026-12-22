@@ -271,7 +271,7 @@ readRecordedObjects available recorded = case recorded of
       Left message -> ioReturn (Left message)
       Right value -> do
         remaining <- readRecordedObjects available rest
-        ioReturn (mapEither ((:) value) remaining)
+        ioReturn (mapEither (value :) remaining)
 
 -- Decode and admit once; callers that close a source root or emit native
 -- providers reuse these exact objects instead of reconstructing a body.

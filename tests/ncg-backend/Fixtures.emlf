@@ -17,13 +17,14 @@ import Tests.Modules (modulePrograms)
 -- dependency names and expected output as Tests.ModuleBackends.
 render (Quint label mode libraries input expected) =
   let prelude = case mode of { ImplicitPrelude -> True; NoImplicitPrelude -> False }
-      entry = (,) "source" (J.str input)
-      modules = S.map (\((,) name text) -> (,) name (J.str text)) libraries
-   in J.object ((:) entry
-      ((:) ((,) "libraries" (J.object modules))
-      ((:) ((,) "label" (J.str label))
-      ((:) ((,) "prelude" (J.Boolean prelude))
-      ((:) ((,) "expected" (J.str expected)) [])))))
+      entry = ("source", J.str input)
+      modules = S.map (\(name, text) -> (name, J.str text)) libraries
+   in J.object [ entry
+      , ("libraries", J.object modules)
+      , ("label", J.str label)
+      , ("prelude", J.Boolean prelude)
+      , ("expected", J.str expected)
+      ]
 
 -- Tests.NativeOptimization executes two additional LLVM modules outside
 -- the checked xMLF coordinates. Reuse the same erased term and source.

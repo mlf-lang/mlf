@@ -74,13 +74,13 @@ def check_diagnostics(folder: Path, compiler: Path, reference: Path | None = Non
     header = ("-- mlf:syntax shared-haskell-v1\n"
               "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
               "module GroundDispatch where { import MLF.Primitive;\n"
-              "pick :: [] String -> Int; pick xs = case xs of {\n"
+              "pick :: [String] -> Int; pick xs = case xs of {\n"
               '["a","first"] -> 1; ["b","second"] -> False; _ -> ')
     for label, fallback, expected in [
         ("ground pattern first mismatch", "False",
-         f"Inference: {shared}:4:42: type constructor mismatch: Int versus Bool\n".encode()),
+         f"Inference: {shared}:4:41: type constructor mismatch: Int versus Bool\n".encode()),
         ("ground pattern original graph IDs", r"\x -> x",
-         f"Inference: {shared}:4:42: type constructor mismatch: Bool versus a -> a\n".encode()),
+         f"Inference: {shared}:4:41: type constructor mismatch: Bool versus a -> a\n".encode()),
     ]:
         shared.write_text(header + fallback + " }; main = pick }\n")
         expect(shared, label, expected)

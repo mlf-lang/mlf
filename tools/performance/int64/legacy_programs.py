@@ -1,7 +1,7 @@
 """Literal legacy inputs/oracles and an array-backed numeric-region workload."""
 import json,re
 from pathlib import Path
-TRIPLE=r'\(\(,,\)\s+("(?:\\.|[^"\\])*")\s+("(?:\\.|[^"\\])*")\s+("(?:\\.|[^"\\])*")'
+TRIPLE=r'\(\s*("(?:\\.|[^"\\])*")\s*,\s*("(?:\\.|[^"\\])*")\s*,\s*("(?:\\.|[^"\\])*")\s*\)'
 def cases(root):
  text=(Path(root)/'tests/Tests/NumericArrays.emlf').read_text()
  start=text.index('\nprograms =');middle=text.index('\nfailures :',start)

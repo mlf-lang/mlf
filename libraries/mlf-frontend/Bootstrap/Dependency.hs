@@ -7,6 +7,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
+{-# LANGUAGE TupleSections #-}
 
 module Bootstrap.Dependency where
 
@@ -1264,7 +1265,7 @@ checkedSourceEdges bindings@(BoundValues base bound) =
       references = map sourceIds bound
       active = IS.fromList (map (compose V.toInt boundId) bound)
       order = activeOrder base active
-      present (i, ids) = mapOptional ((,) i) ids
+      present (i, ids) = mapOptional (i,) ids
    in SourceEdges bindings references (indexedDeclarationGraph base order (mapMaybe present references))
 
 -- Imported selectors and candidate dictionaries often occur in every
