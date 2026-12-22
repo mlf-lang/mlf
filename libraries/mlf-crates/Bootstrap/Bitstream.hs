@@ -374,29 +374,6 @@ data SymbolState = Symbols (Map String (Int, Int)) [Symbol] !Int !Int
 
 data NodeState = Nodes NodeIndex [Entry] !Int !Int AtomIds (KeyIndex (V.IndexVec Int Entry))
 
--- A node with newest child c cannot have appeared before ordinal c+1.
--- If it appears at c+1, that exact entry is its index; all other parents
--- still use the ordinary full-key index. The page directory contains the
--- same admitted entries used for emission, in reverse order within a page.
-pushNode keys entry entries nextCount edges saved pages =
-  let next = entry : entries
-      completePage = andInt nextCount 63 == 0
-      block = shiftRInt (nextCount - 1) 6
-      following = if completePage then keyInsert block (V.fromList (take 64 next)) pages else pages
-   in seq following (Nodes keys next nextCount edges saved following)
-
-plannedEntry ordinal count entries pages =
-  let block = shiftRInt ordinal 6
-      active = shiftRInt (count - 1) 6
-      fromTail list offset = case list of
-        first : more -> if offset == 0 then first else fromTail more (offset - 1)
-        [] -> panic "missing ordinal in writer tail"
-   in if block == active
-        then fromTail entries (count - 1 - ordinal)
-        else case keyLookup block pages of
-          Just page -> V.at page (V.fromInt (63 - andInt ordinal 63))
-          Nothing -> panic "missing ordinal in writer directory"
-
 -- Descriptors name common generated shapes. A hit reuses only a
 -- completely admitted node with the same tags and scalar payloads.
 data AtomShapes
@@ -633,15 +610,6 @@ data EncodeTask
   | EncodeRight !Int !Int Value
   | EncodePair !Int !Int
   | EncodeComposition [Value]
-  | EncodeEntry Entry
-
--- Errors and the next scheduling action share one result. A direct visit
--- carries its value without constructing a singleton task on the work list.
-data PlanProgress
-  = PlanFailed String
-  | PlanFinished [Int] PlanState
-  | PlanMore [EncodeTask] [Int] PlanState
-  | PlanVisit !Int Value [EncodeTask] [Int] PlanState
 
 charge :: Limits -> Int -> PlanState -> Either String PlanState
 charge limits amount (PlanState symbols nodes work) =
@@ -718,63 +686,6 @@ intern cmp key value tree = case tree of
                 Inserted updated -> Inserted (M.balance k v l updated)
               else Found v
 
--- A symbol and its EText node enter the plan together. Repeated text can
--- reuse that node directly, but every occurrence still charges its bytes.
--- Intern directly into the remaining explicit task stack.
-planText ::
-  Limits ->
-  [EncodeTask] ->
-  [Int] ->
-  String ->
-  PlanState ->
-  PlanProgress
-planText
-  limits
-  tasks
-  stack
-  text
-  state@( PlanState
-      current@(Symbols names symbols count total)
-      nodes@(Nodes keys entries nodeCount edges saved pages)
-      work
-    ) =
-    if stringLength text > maxSymbolBytes limits
-      then PlanFailed "binary symbol byte limit exceeded"
-      else
-        let size = stringUtf8Length text
-         in case intern compareString text (size, nodeCount) names of
-              Found (bytes, nodeId) ->
-                let amount = textOccurrenceWork limits bytes
-                 in if amount == 0
-                      then planId limits tasks stack nodeId state
-                      else
-                        if amount > maxExpandedWork limits - work
-                          then PlanFailed "binary expanded-work limit exceeded"
-                          else
-                            let next = work + amount
-                             in seq next (planId limits tasks stack nodeId (PlanState current nodes next))
-              Inserted following ->
-                case do
-                  ensure (count < maxSymbols limits) "binary symbol count limit exceeded"
-                  ensure (size <= maxSymbolBytes limits) "binary symbol byte limit exceeded"
-                  ensure (size <= maxTotalSymbolBytes limits - total) "binary total symbol byte limit exceeded"
-                  let nextCount = count + 1
-                      nextTotal = total + size
-                      nextSymbols =
-                        Symbols
-                          following
-                          (Symbol text size : symbols)
-                          nextCount
-                          nextTotal
-                  charged <- seq nextCount (seq nextTotal (charge limits (textOccurrenceWork limits size) (PlanState nextSymbols nodes work)))
-                  ensure (nodeCount < maxNodes limits) "binary node count limit exceeded"
-                  let nextNodeCount = nodeCount + 1
-                      nextNodes = pushNode keys (EText count) entries nextNodeCount edges saved pages
-                  case charged of
-                    PlanState _ _ nextWork -> seq nextNodeCount (Right (PlanState nextSymbols nextNodes nextWork)) of
-                  Left message -> PlanFailed message
-                  Right next -> planId limits tasks stack nodeCount next
-
 entryEdges :: Entry -> Int
 entryEdges entry = case entry of ENode _ children -> length children; _ -> 0
 
@@ -789,47 +700,6 @@ newestChild entry = case entry of
   ENode _ (a : rest) -> foldlStrict max a rest
   _ -> 0 - 1
 
-internPlannedDirect :: Entry -> NodeIndex -> Int -> [Entry] -> KeyIndex (V.IndexVec Int Entry) -> Either Int NodeIndex
-internPlannedDirect entry keys count entries pages =
-  let child = newestChild entry
-      ordinal = child + 1
-   in if child < 0
-        then internNodeInsert entry count keys
-        else
-          if ordinal == count
-            then Right keys
-            else
-              if compareEntry (plannedEntry ordinal count entries pages) entry == 0
-                then Left ordinal
-                else internNodeInsert entry count keys
-
-planEntry ::
-  Limits ->
-  [EncodeTask] ->
-  [Int] ->
-  Entry ->
-  PlanState ->
-  PlanProgress
-planEntry limits tasks stack entry state = planEntryFor 24 limits tasks stack entry state
-
-planEntryFor remaining limits tasks stack entry state@(PlanState symbols (Nodes keys entries count edges saved pages) work) =
-  case internPlannedDirect entry keys count entries pages of
-    Left index -> planIdFor remaining limits tasks stack index state
-    Right updatedKeys ->
-      let arity = entryEdges entry
-       in if count >= maxNodes limits
-            then PlanFailed "binary node count limit exceeded"
-            else
-              if arity > maxEdges limits - edges
-                then PlanFailed "binary edge count limit exceeded"
-                else
-                  let nextCount = count + 1
-                      nextEdges = edges + arity
-                      nextNodes = pushNode updatedKeys entry entries nextCount nextEdges saved pages
-                   in seq
-                        nextCount
-                        (seq nextEdges (planIdFor remaining limits tasks stack count (PlanState symbols nextNodes work)))
-
 takeIds :: Int -> [Int] -> [Int] -> Either String ([Int], [Int])
 takeIds count stack acc =
   if count == 0
@@ -838,30 +708,1624 @@ takeIds count stack acc =
       [] -> Left "binary encoder internal reference stack underflow"
       index : rest -> takeIds (count - 1) rest (index : acc)
 
+-- Strict unboxing helpers so ST tail calls never sit behind pseq's lazy
+-- barrier under GHC -fpedantic-bottoms -fno-state-hack.
+data StrictInt = StrictInt !Int
+
+data Strict2 = Strict2 !Int !Int
+
+data StrictAtom = StrictAtom !AtomIds
+
+data StrictSymOv = StrictSymOv !(Map String Int)
+
+data StrictNodeOv = StrictNodeOv !(Map Entry Int)
+
+-- Unpacked planning limits; maxBytes stays strictly inside layout/layoutPacked.
+data PlanLimits
+  = PlanLimits !Int !Int !Int !Int !Int !Int !Int !Bool
+
+packPlanLimits :: Limits -> PlanLimits
+packPlanLimits limits =
+  PlanLimits
+    (maxSymbols limits)
+    (maxSymbolBytes limits)
+    (maxTotalSymbolBytes limits)
+    (maxNodes limits)
+    (maxEdges limits)
+    (maxDepth limits)
+    (maxExpandedWork limits)
+    (indexesText limits)
+
+withPlanWork :: PlanLimits -> Int -> PlanLimits
+withPlanWork (PlanLimits ms msb mts mn me md _ it) w =
+  PlanLimits ms msb mts mn me md w it
+
+planErrorText :: Int -> String
+planErrorText code =
+  if code == (0 - 1)
+    then "binary node count limit exceeded"
+    else
+      if code == (0 - 2)
+        then "binary edge count limit exceeded"
+        else
+          if code == (0 - 3)
+            then "binary symbol count limit exceeded"
+            else
+              if code == (0 - 4)
+                then "binary symbol byte limit exceeded"
+                else
+                  if code == (0 - 5)
+                    then "binary total symbol byte limit exceeded"
+                    else
+                      if code == (0 - 6)
+                        then "binary expanded-work limit exceeded"
+                        else
+                          if code == (0 - 7)
+                            then "binary encoder internal deferred int invariant"
+                            else "binary encoder internal deferred bits invariant"
+
+-- Non-strict FInt and FBits payloads preserve exact baseline laziness for
+-- first-admitted scalars across plan and layout stages.
+data FlatEntry
+  = FInt Int
+  | FBits Int
+  | FText !Int
+  | FNode0 !Int
+  | FNode1 !Int !Int
+  | FNode2 !Int !Int !Int
+  | FNode3 !Int !Int !Int !Int
+  | FNodeN !Int !Int [Int]
+
+data DeferredInt = NoDeferredInt | DeferredInt Int
+
+layoutCounts :: Limits -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> DeferredInt -> Either String Layout
+layoutCounts limits symbolCount nodeCount rootCount edges symbolLength textNodeCount fixedNodeBits deferredInt =
+  let extraBits = case deferredInt of
+        NoDeferredInt -> 0
+        DeferredInt v0 -> 2 + 8 * varBytes (zigzag v0)
+      nodeWidth = referenceWidth nodeCount
+      symbolWidth = referenceWidth symbolCount
+      nodeLength = bytesForBits (fixedNodeBits + extraBits + textNodeCount * symbolWidth + edges * nodeWidth)
+      rootLength = bytesForBits (rootCount * nodeWidth)
+      nodeOffset = 80 + symbolLength
+      rootOffset = nodeOffset + nodeLength
+      total = rootOffset + rootLength
+   in if total > maxBytes limits
+        then Left "binary file byte limit exceeded"
+        else
+          Right
+            ( Layout
+                total
+                symbolCount
+                symbolLength
+                nodeCount
+                nodeOffset
+                nodeLength
+                edges
+                rootCount
+                rootOffset
+                rootLength
+                nodeWidth
+                symbolWidth
+            )
+
+-- Combined symbol slot caches (text, utf8Bytes, nodeId, hash62) in one array
+-- so hits do 1 read instead of 3 and resizes never re-hash strings.
+data SymSlot = SymSlot String !Int !Int !Int
+
+-- Split cold resize/overflow metadata from hot counters so hits and in-place
+-- admissions reuse existing metadata pointers without wrapper allocation.
+data SymMeta s
+  = SymMeta !Int (STArray s SymSlot) !Int (STArray s Int) !Bool !(Map String Int)
+
+data SymStore s
+  = SymStore !Int !Int !Int !Int !Int !(SymMeta s)
+
+-- nullarySmall maps nullary tags 0..127 directly to node IDs (-1 = absent),
+-- bypassing hashing, probing, and nodeVals lookup on common nullary tags.
+data NodeMeta s
+  = NodeMeta !Int (STArray s FlatEntry) !Int (STArray s Int) (STArray s Int) !Bool !(Map Entry Int) !Int !Int
+
+data NodeStore s
+  = NodeStore !Int !Int !Int !Int !(NodeMeta s)
+
+data NodeStep s = NodeStep !Int !(NodeStore s)
+
+data TextStep s = TextStep !Int !Int !(SymStore s) !(NodeStore s)
+
+data SymHTRes s = SymHTRes !Int (STArray s Int) !Int !Bool !(Map String Int)
+
+data NodeHTRes s = NodeHTRes !Int (STArray s Int) !Int !Bool !(Map Entry Int)
+
+data RehashSymRes = RehashSymRes !Int !Bool !(Map String Int)
+
+data RehashNodeRes = RehashNodeRes !Int !Bool !(Map Entry Int)
+
+data CapNodeRes s = CapNodeRes !Int (STArray s FlatEntry)
+
+data CapSymRes s = CapSymRes !Int (STArray s SymSlot)
+
+dummySymSlot :: SymSlot
+dummySymSlot = SymSlot "" 0 0 0
+
+dummyFlatEntry :: FlatEntry
+dummyFlatEntry = FNode0 0
+
+dummyValue :: Value
+dummyValue = VInt 0
+
+hashMask62 :: Int
+hashMask62 = 4611686018427387903
+
+mix62 :: Int -> Int -> Int
+mix62 h w = andInt (xorInt (h * 1099511628211) w) hashMask62
+
+hashInt62 :: Int -> Int
+hashInt62 v = mix62 1 v
+
+hashBits62 :: Int -> Int
+hashBits62 b = mix62 2 b
+
+hashText62 :: Int -> Int
+hashText62 s = mix62 3 s
+
+hashNode0_62 :: Int -> Int
+hashNode0_62 tag = mix62 4 tag
+
+hashNode1_62 :: Int -> Int -> Int
+hashNode1_62 tag a = mix62 (mix62 4 tag) a
+
+hashNode2_62 :: Int -> Int -> Int -> Int
+hashNode2_62 tag a b = mix62 (mix62 (mix62 4 tag) a) b
+
+hashNode3_62 :: Int -> Int -> Int -> Int -> Int
+hashNode3_62 tag a b c = mix62 (mix62 (mix62 (mix62 4 tag) a) b) c
+
+hashIds62 :: Int -> [Int] -> Int
+hashIds62 h ids = case ids of
+  [] -> h
+  x : rest ->
+    let next = mix62 h x
+     in seq next (hashIds62 next rest)
+
+hashFlatEntry62 :: FlatEntry -> Int
+hashFlatEntry62 entry = case entry of
+  FInt v -> hashInt62 v
+  FBits b -> hashBits62 b
+  FText s -> hashText62 s
+  FNode0 tag -> hashNode0_62 tag
+  FNode1 tag a -> hashNode1_62 tag a
+  FNode2 tag a b -> hashNode2_62 tag a b
+  FNode3 tag a b c -> hashNode3_62 tag a b c
+  FNodeN tag _ cs -> hashIds62 (mix62 4 tag) cs
+
+-- Straight-line O(1) scalar-position hash (max 8 stringCodeAt calls, never
+-- forces stringUtf8Length before symbol count checks).
+stringHash62 :: String -> Int -> Int
+stringHash62 text len =
+  if len <= 0
+    then mix62 7 0
+    else
+      let h0 = mix62 (mix62 7 len) (stringCodeAt text 0)
+       in if len == 1
+            then h0
+            else
+              let h1 = mix62 h0 (stringCodeAt text (len - 1))
+               in if len == 2
+                    then h1
+                    else
+                      let h2 = mix62 h1 (stringCodeAt text 1)
+                       in if len == 3
+                            then h2
+                            else
+                              let h3 = mix62 h2 (stringCodeAt text (len - 2))
+                               in if len == 4
+                                    then h3
+                                    else
+                                      let mid = unsignedShiftRInt len 1
+                                          h4 = mix62 h3 (stringCodeAt text mid)
+                                       in if len <= 6
+                                            then mix62 h4 (stringCodeAt text (len - 3))
+                                            else
+                                              let q = unsignedShiftRInt mid 1
+                                                  h5 = mix62 (mix62 h4 (stringCodeAt text (len - 3))) (stringCodeAt text q)
+                                               in mix62 h5 (stringCodeAt text (mid + q))
+
+flatToEntry :: FlatEntry -> Entry
+flatToEntry entry = case entry of
+  FInt v -> EInt v
+  FBits b -> EBits b
+  FText s -> EText s
+  FNode0 tag -> ENode tag []
+  FNode1 tag a -> ENode tag [a]
+  FNode2 tag a b -> ENode tag [a, b]
+  FNode3 tag a b c -> ENode tag [a, b, c]
+  FNodeN tag _ cs -> ENode tag cs
+
+eqIds :: [Int] -> [Int] -> Bool
+eqIds xs ys = case xs of
+  [] -> case ys of [] -> True; _ -> False
+  a : as -> case ys of
+    [] -> False
+    b : bs -> if a == b then eqIds as bs else False
+
+eqFlatEntry :: FlatEntry -> FlatEntry -> Bool
+eqFlatEntry a b = case a of
+  FInt x -> case b of FInt y -> x == y; _ -> False
+  FBits x -> case b of FBits y -> x == y; _ -> False
+  FText x -> case b of FText y -> x == y; _ -> False
+  FNode0 t1 -> case b of FNode0 t2 -> t1 == t2; _ -> False
+  FNode1 t1 a1 -> case b of FNode1 t2 a2 -> t1 == t2 && a1 == a2; _ -> False
+  FNode2 t1 a1 b1 -> case b of FNode2 t2 a2 b2 -> t1 == t2 && a1 == a2 && b1 == b2; _ -> False
+  FNode3 t1 a1 b1 c1 -> case b of FNode3 t2 a2 b2 c2 -> t1 == t2 && a1 == a2 && b1 == b2 && c1 == c2; _ -> False
+  FNodeN t1 n1 cs1 -> case b of FNodeN t2 n2 cs2 -> t1 == t2 && n1 == n2 && eqIds cs1 cs2; _ -> False
+
+maxIds :: Int -> [Int] -> Int
+maxIds cur xs = case xs of
+  [] -> cur
+  x : rest ->
+    let next = if x > cur then x else cur
+     in seq next (maxIds next rest)
+
+nextBackingCap :: Int -> Int
+nextBackingCap cap = if cap <= 1073741824 then cap * 2 else 2147483647
+
+smallTagNodeBits :: Int -> Int
+smallTagNodeBits tag = if unsignedLtInt tag 128 then 18 else 2 + 8 * (varBytes tag + 1)
+
+copySTArray :: forall s a. Int -> Int -> STArray s a -> STArray s a -> ST s ()
+copySTArray i n src dst =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        if i >= n
+          then stReturn ()
+          else
+            stBind
+              (readSTArray src i)
+              ( \v ->
+                  stBind
+                    (writeSTArray dst i v)
+                    (\_ -> case StrictInt (i + 1) of StrictInt next -> copySTArray next n src dst)
+              )
+    )
+
+-- All probe loops start at probe = 0 with an immediate readSTArray so GHC
+-- keeps State# s unboxed and compiles them as zero-allocation join loops.
+probeSymHTST :: forall s. STArray s Int -> STArray s SymSlot -> Int -> Int -> Int -> Int -> String -> Int -> ST s Int
+probeSymHTST ht vals mask slot probe h text len =
+  stBind
+    (readSTArray ht slot)
+    ( \entryId ->
+        if entryId < 0
+          then stReturn ((0 - 2) - slot)
+          else
+            stBind
+              (readSTArray vals entryId)
+              ( \sym -> case sym of
+                  SymSlot existing _ _ existingHash ->
+                    if existingHash == h && stringLength existing == len && eqString existing text
+                      then stReturn entryId
+                      else
+                        if probe >= 15
+                          then stReturn (0 - 1)
+                          else case Strict2 (andInt (slot + 1) mask) (probe + 1) of
+                            Strict2 nextSlot nextProbe -> probeSymHTST ht vals mask nextSlot nextProbe h text len
+              )
+    )
+
+probeInsertHTST :: forall s. STArray s Int -> Int -> Int -> Int -> Int -> ST s Int
+probeInsertHTST ht mask slot probe entryId =
+  stBind
+    (readSTArray ht slot)
+    ( \cur ->
+        if cur < 0
+          then stBind (writeSTArray ht slot entryId) (\_ -> stReturn 1)
+          else
+            if probe >= 15
+              then stReturn 0
+              else case Strict2 (andInt (slot + 1) mask) (probe + 1) of
+                Strict2 nextSlot nextProbe -> probeInsertHTST ht mask nextSlot nextProbe entryId
+    )
+
+findEmptyHTSlotST :: forall s. STArray s Int -> Int -> Int -> Int -> ST s Int
+findEmptyHTSlotST ht mask slot probe =
+  stBind
+    (readSTArray ht slot)
+    ( \cur ->
+        if cur < 0
+          then stReturn slot
+          else
+            if probe >= 15
+              then stReturn (0 - 1)
+              else case Strict2 (andInt (slot + 1) mask) (probe + 1) of
+                Strict2 nextSlot nextProbe -> findEmptyHTSlotST ht mask nextSlot nextProbe
+    )
+
+rehashSymHTST ::
+  forall s.
+  Int ->
+  Int ->
+  STArray s Int ->
+  Int ->
+  STArray s Int ->
+  Int ->
+  Bool ->
+  Map String Int ->
+  STArray s SymSlot ->
+  ST s RehashSymRes
+rehashSymHTST i oldCap oldHT newMask newHT used ovUsed ov vals =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        if i >= oldCap
+          then stReturn (RehashSymRes used ovUsed ov)
+          else
+            stBind
+              (readSTArray oldHT i)
+              ( \oldId ->
+                  case StrictInt (i + 1) of
+                    StrictInt nextI ->
+                      if oldId < 0
+                        then rehashSymHTST nextI oldCap oldHT newMask newHT used ovUsed ov vals
+                        else
+                          stBind
+                            (readSTArray vals oldId)
+                            ( \sym -> case sym of
+                                SymSlot text _ _ h ->
+                                  case StrictInt (andInt h newMask) of
+                                    StrictInt startSlot ->
+                                      stBind
+                                        (probeInsertHTST newHT newMask startSlot 0 oldId)
+                                        ( \ok ->
+                                            if ok == 1
+                                              then case StrictInt (used + 1) of
+                                                StrictInt nextUsed -> rehashSymHTST nextI oldCap oldHT newMask newHT nextUsed ovUsed ov vals
+                                              else case StrictSymOv (M.insert compareString text oldId ov) of
+                                                StrictSymOv nextOv -> rehashSymHTST nextI oldCap oldHT newMask newHT used True nextOv vals
+                                        )
+                            )
+              )
+    )
+
+insertSymHTST ::
+  forall s.
+  Int ->
+  String ->
+  Int ->
+  Int ->
+  Int ->
+  STArray s Int ->
+  Int ->
+  Bool ->
+  Map String Int ->
+  STArray s SymSlot ->
+  ST s (SymHTRes s)
+insertSymHTST h text newId emptySlot htCap ht htUsed ovUsed ov vals =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        if (htUsed + 1) * 2 >= htCap && htCap <= 1073741824
+          then case StrictInt (htCap * 2) of
+            StrictInt newCap ->
+              case StrictInt (newCap - 1) of
+                StrictInt newMask ->
+                  stBind
+                    (newSTArray newCap (0 - 1))
+                    ( \newHT ->
+                        stBind
+                          (rehashSymHTST 0 htCap ht newMask newHT 0 ovUsed ov vals)
+                          ( \rehashed -> case rehashed of
+                              RehashSymRes used1 ovUsed1 ov1 ->
+                                case StrictInt (andInt h newMask) of
+                                  StrictInt startSlot ->
+                                    stBind
+                                      (probeInsertHTST newHT newMask startSlot 0 newId)
+                                      ( \ok ->
+                                          if ok == 1
+                                            then stReturn (SymHTRes newCap newHT (used1 + 1) ovUsed1 ov1)
+                                            else stReturn (SymHTRes newCap newHT used1 True (M.insert compareString text newId ov1))
+                                      )
+                          )
+                    )
+          else
+            if emptySlot >= 0
+              then
+                stBind
+                  (writeSTArray ht emptySlot newId)
+                  (\_ -> stReturn (SymHTRes htCap ht (htUsed + 1) ovUsed ov))
+              else stReturn (SymHTRes htCap ht htUsed True (M.insert compareString text newId ov))
+    )
+
+probeIntHTST :: forall s. STArray s Int -> STArray s FlatEntry -> Int -> Int -> Int -> Int -> ST s Int
+probeIntHTST ht vals mask slot probe target =
+  stBind
+    (readSTArray ht slot)
+    ( \entryId ->
+        if entryId < 0
+          then stReturn ((0 - 2) - slot)
+          else
+            stBind
+              (readSTArray vals entryId)
+              ( \existing -> case existing of
+                  FInt x ->
+                    if x == target
+                      then stReturn entryId
+                      else
+                        if probe >= 15
+                          then stReturn (0 - 1)
+                          else case Strict2 (andInt (slot + 1) mask) (probe + 1) of
+                            Strict2 s1 p1 -> probeIntHTST ht vals mask s1 p1 target
+                  _ ->
+                    if probe >= 15
+                      then stReturn (0 - 1)
+                      else case Strict2 (andInt (slot + 1) mask) (probe + 1) of
+                        Strict2 s1 p1 -> probeIntHTST ht vals mask s1 p1 target
+              )
+    )
+
+probeNode1HTST :: forall s. STArray s Int -> STArray s FlatEntry -> Int -> Int -> Int -> Int -> Int -> ST s Int
+probeNode1HTST ht vals mask slot probe tag a =
+  stBind
+    (readSTArray ht slot)
+    ( \entryId ->
+        if entryId < 0
+          then stReturn ((0 - 2) - slot)
+          else
+            stBind
+              (readSTArray vals entryId)
+              ( \existing -> case existing of
+                  FNode1 t x ->
+                    if t == tag && x == a
+                      then stReturn entryId
+                      else
+                        if probe >= 15
+                          then stReturn (0 - 1)
+                          else case Strict2 (andInt (slot + 1) mask) (probe + 1) of
+                            Strict2 s1 p1 -> probeNode1HTST ht vals mask s1 p1 tag a
+                  _ ->
+                    if probe >= 15
+                      then stReturn (0 - 1)
+                      else case Strict2 (andInt (slot + 1) mask) (probe + 1) of
+                        Strict2 s1 p1 -> probeNode1HTST ht vals mask s1 p1 tag a
+              )
+    )
+
+probeNode2HTST :: forall s. STArray s Int -> STArray s FlatEntry -> Int -> Int -> Int -> Int -> Int -> Int -> ST s Int
+probeNode2HTST ht vals mask slot probe tag a b =
+  stBind
+    (readSTArray ht slot)
+    ( \entryId ->
+        if entryId < 0
+          then stReturn ((0 - 2) - slot)
+          else
+            stBind
+              (readSTArray vals entryId)
+              ( \existing -> case existing of
+                  FNode2 t x y ->
+                    if t == tag && x == a && y == b
+                      then stReturn entryId
+                      else
+                        if probe >= 15
+                          then stReturn (0 - 1)
+                          else case Strict2 (andInt (slot + 1) mask) (probe + 1) of
+                            Strict2 s1 p1 -> probeNode2HTST ht vals mask s1 p1 tag a b
+                  _ ->
+                    if probe >= 15
+                      then stReturn (0 - 1)
+                      else case Strict2 (andInt (slot + 1) mask) (probe + 1) of
+                        Strict2 s1 p1 -> probeNode2HTST ht vals mask s1 p1 tag a b
+              )
+    )
+
+probeNodeHTST :: forall s. STArray s Int -> STArray s FlatEntry -> Int -> Int -> Int -> FlatEntry -> ST s Int
+probeNodeHTST ht vals mask slot probe target =
+  stBind
+    (readSTArray ht slot)
+    ( \entryId ->
+        if entryId < 0
+          then stReturn ((0 - 2) - slot)
+          else
+            stBind
+              (readSTArray vals entryId)
+              ( \existing ->
+                  if eqFlatEntry existing target
+                    then stReturn entryId
+                    else
+                      if probe >= 15
+                        then stReturn (0 - 1)
+                        else case Strict2 (andInt (slot + 1) mask) (probe + 1) of
+                          Strict2 s1 p1 -> probeNodeHTST ht vals mask s1 p1 target
+              )
+    )
+
+rehashNodeHTST ::
+  forall s.
+  Int ->
+  Int ->
+  STArray s Int ->
+  Int ->
+  STArray s Int ->
+  Int ->
+  Bool ->
+  Map Entry Int ->
+  STArray s FlatEntry ->
+  ST s RehashNodeRes
+rehashNodeHTST i oldCap oldHT newMask newHT used ovUsed ov vals =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        if i >= oldCap
+          then stReturn (RehashNodeRes used ovUsed ov)
+          else
+            stBind
+              (readSTArray oldHT i)
+              ( \oldId ->
+                  case StrictInt (i + 1) of
+                    StrictInt nextI ->
+                      if oldId < 0
+                        then rehashNodeHTST nextI oldCap oldHT newMask newHT used ovUsed ov vals
+                        else
+                          stBind
+                            (readSTArray vals oldId)
+                            ( \oldEntry ->
+                                case StrictInt (andInt (hashFlatEntry62 oldEntry) newMask) of
+                                  StrictInt startSlot ->
+                                    stBind
+                                      (probeInsertHTST newHT newMask startSlot 0 oldId)
+                                      ( \ok ->
+                                          if ok == 1
+                                            then case StrictInt (used + 1) of
+                                              StrictInt nextUsed -> rehashNodeHTST nextI oldCap oldHT newMask newHT nextUsed ovUsed ov vals
+                                            else case StrictNodeOv (M.insert compareEntry (flatToEntry oldEntry) oldId ov) of
+                                              StrictNodeOv nextOv -> rehashNodeHTST nextI oldCap oldHT newMask newHT used True nextOv vals
+                                      )
+                            )
+              )
+    )
+
+insertNodeHTST ::
+  forall s.
+  Int ->
+  FlatEntry ->
+  Int ->
+  Int ->
+  Int ->
+  STArray s Int ->
+  Int ->
+  Bool ->
+  Map Entry Int ->
+  STArray s FlatEntry ->
+  ST s (NodeHTRes s)
+insertNodeHTST h entry newId emptySlot htCap ht htUsed ovUsed ov vals =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        if (htUsed + 1) * 2 >= htCap && htCap <= 1073741824
+          then case StrictInt (htCap * 2) of
+            StrictInt newCap ->
+              case StrictInt (newCap - 1) of
+                StrictInt newMask ->
+                  stBind
+                    (newSTArray newCap (0 - 1))
+                    ( \newHT ->
+                        stBind
+                          (rehashNodeHTST 0 htCap ht newMask newHT 0 ovUsed ov vals)
+                          ( \rehashed -> case rehashed of
+                              RehashNodeRes used1 ovUsed1 ov1 ->
+                                case StrictInt (andInt h newMask) of
+                                  StrictInt startSlot ->
+                                    stBind
+                                      (probeInsertHTST newHT newMask startSlot 0 newId)
+                                      ( \ok ->
+                                          if ok == 1
+                                            then stReturn (NodeHTRes newCap newHT (used1 + 1) ovUsed1 ov1)
+                                            else stReturn (NodeHTRes newCap newHT used1 True (M.insert compareEntry (flatToEntry entry) newId ov1))
+                                      )
+                          )
+                    )
+          else
+            if emptySlot >= 0
+              then
+                stBind
+                  (writeSTArray ht emptySlot newId)
+                  (\_ -> stReturn (NodeHTRes htCap ht (htUsed + 1) ovUsed ov))
+              else stReturn (NodeHTRes htCap ht htUsed True (M.insert compareEntry (flatToEntry entry) newId ov))
+    )
+
+placeNodeHTST ::
+  forall s.
+  Int ->
+  FlatEntry ->
+  Int ->
+  Int ->
+  STArray s Int ->
+  Int ->
+  Bool ->
+  Map Entry Int ->
+  STArray s FlatEntry ->
+  ST s (NodeHTRes s)
+placeNodeHTST h entry newId htCap ht htUsed ovUsed ov vals =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        case StrictInt (htCap - 1) of
+          StrictInt mask ->
+            case StrictInt (andInt h mask) of
+              StrictInt startSlot ->
+                stBind
+                  (findEmptyHTSlotST ht mask startSlot 0)
+                  (\emptySlot -> insertNodeHTST h entry newId emptySlot htCap ht htUsed ovUsed ov vals)
+    )
+
+ensureNodeCapST :: forall s. Int -> Int -> STArray s FlatEntry -> ST s (CapNodeRes s)
+ensureNodeCapST count cap vals =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        if count < cap
+          then stReturn (CapNodeRes cap vals)
+          else case StrictInt (nextBackingCap cap) of
+            StrictInt newCap ->
+              stBind
+                (newSTArray newCap dummyFlatEntry)
+                (\nextVals -> stBind (copySTArray 0 count vals nextVals) (\_ -> stReturn (CapNodeRes newCap nextVals)))
+    )
+
+ensureSymCapST :: forall s. Int -> Int -> STArray s SymSlot -> ST s (CapSymRes s)
+ensureSymCapST count cap vals =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        if count < cap
+          then stReturn (CapSymRes cap vals)
+          else case StrictInt (nextBackingCap cap) of
+            StrictInt newCap ->
+              stBind
+                (newSTArray newCap dummySymSlot)
+                (\nextVals -> stBind (copySTArray 0 count vals nextVals) (\_ -> stReturn (CapSymRes newCap nextVals)))
+    )
+
+admitNodeDirectST :: forall s. PlanLimits -> Int -> Int -> FlatEntry -> NodeStore s -> ST s (NodeStep s)
+admitNodeDirectST pl arity bits entry ns =
+  stBind
+    (stReturn ())
+    ( \_ -> case pl of
+        PlanLimits _ _ _ mNodes mEdges _ _ _ -> case ns of
+          NodeStore count edges fixedBits htUsed meta@(NodeMeta cap vals htCap ht nullSmall ovUsed ov fInt fBits) ->
+            if count >= mNodes
+              then stReturn (NodeStep (0 - 1) ns)
+              else
+                if arity > mEdges - edges
+                  then stReturn (NodeStep (0 - 2) ns)
+                  else
+                    if count < cap
+                      then
+                        stBind
+                          (writeSTArray vals count entry)
+                          (\_ -> stReturn (NodeStep count (NodeStore (count + 1) (edges + arity) (fixedBits + bits) htUsed meta)))
+                      else
+                        stBind
+                          (ensureNodeCapST count cap vals)
+                          ( \grown -> case grown of
+                              CapNodeRes cap1 vals1 ->
+                                stBind
+                                  (writeSTArray vals1 count entry)
+                                  (\_ -> stReturn (NodeStep count (NodeStore (count + 1) (edges + arity) (fixedBits + bits) htUsed (NodeMeta cap1 vals1 htCap ht nullSmall ovUsed ov fInt fBits))))
+                          )
+    )
+
+admitNodeHTST :: forall s. PlanLimits -> Int -> Int -> Int -> Int -> FlatEntry -> NodeStore s -> ST s (NodeStep s)
+admitNodeHTST pl h probeRes arity bits entry ns =
+  stBind
+    (stReturn ())
+    ( \_ -> case pl of
+        PlanLimits _ _ _ mNodes mEdges _ _ _ -> case ns of
+          NodeStore count edges fixedBits htUsed meta@(NodeMeta cap vals htCap ht nullSmall ovUsed ov fInt fBits) ->
+            if count >= mNodes
+              then stReturn (NodeStep (0 - 1) ns)
+              else
+                if arity > mEdges - edges
+                  then stReturn (NodeStep (0 - 2) ns)
+                  else
+                    let emptySlot = if probeRes == (0 - 1) then 0 - 1 else (0 - 2) - probeRes
+                     in if count < cap && emptySlot >= 0 && (htUsed + 1) * 2 < htCap
+                          then
+                            -- In-place fast path: zero CapNodeRes/NodeHTRes/NodeMeta allocation.
+                            stBind
+                              (writeSTArray vals count entry)
+                              ( \_ ->
+                                  stBind
+                                    (writeSTArray ht emptySlot count)
+                                    (\_ -> stReturn (NodeStep count (NodeStore (count + 1) (edges + arity) (fixedBits + bits) (htUsed + 1) meta)))
+                              )
+                          else
+                            stBind
+                              (ensureNodeCapST count cap vals)
+                              ( \grown -> case grown of
+                                  CapNodeRes cap1 vals1 ->
+                                    stBind
+                                      (writeSTArray vals1 count entry)
+                                      ( \_ ->
+                                          stBind
+                                            (insertNodeHTST h entry count emptySlot htCap ht htUsed ovUsed ov vals1)
+                                            ( \ins -> case ins of
+                                                NodeHTRes htCap1 ht1 htUsed1 ovUsed1 ov1 ->
+                                                  stReturn
+                                                    ( NodeStep
+                                                        count
+                                                        (NodeStore (count + 1) (edges + arity) (fixedBits + bits) htUsed1 (NodeMeta cap1 vals1 htCap1 ht1 nullSmall ovUsed1 ov1 fInt fBits))
+                                                    )
+                                            )
+                                      )
+                              )
+    )
+
+internNode0ST :: forall s. PlanLimits -> Int -> NodeStore s -> ST s (NodeStep s)
+internNode0ST pl tag ns =
+  stBind
+    (stReturn ())
+    ( \_ -> case pl of
+        PlanLimits _ _ _ mNodes _ _ _ _ -> case ns of
+          NodeStore count edges fixedBits htUsed meta@(NodeMeta cap vals htCap ht nullSmall ovUsed ov fInt fBits) ->
+            if tag < 128
+              then
+                stBind
+                  (readSTArray nullSmall tag)
+                  ( \found ->
+                      if found >= 0
+                        then stReturn (NodeStep found ns)
+                        else
+                          if count >= mNodes
+                            then stReturn (NodeStep (0 - 1) ns)
+                            else
+                              if count < cap
+                                then
+                                  stBind
+                                    (writeSTArray vals count (FNode0 tag))
+                                    ( \_ ->
+                                        stBind
+                                          (writeSTArray nullSmall tag count)
+                                          (\_ -> stReturn (NodeStep count (NodeStore (count + 1) edges (fixedBits + 18) htUsed meta)))
+                                    )
+                                else
+                                  stBind
+                                    (ensureNodeCapST count cap vals)
+                                    ( \grown -> case grown of
+                                        CapNodeRes cap1 vals1 ->
+                                          stBind
+                                            (writeSTArray vals1 count (FNode0 tag))
+                                            ( \_ ->
+                                                stBind
+                                                  (writeSTArray nullSmall tag count)
+                                                  (\_ -> stReturn (NodeStep count (NodeStore (count + 1) edges (fixedBits + 18) htUsed (NodeMeta cap1 vals1 htCap ht nullSmall ovUsed ov fInt fBits))))
+                                            )
+                                    )
+                  )
+              else case StrictInt (hashNode0_62 tag) of
+                StrictInt h ->
+                  case StrictInt (htCap - 1) of
+                    StrictInt mask ->
+                      case StrictInt (andInt h mask) of
+                        StrictInt startSlot ->
+                          let target = FNode0 tag
+                           in stBind
+                                (probeNodeHTST ht vals mask startSlot 0 target)
+                                ( \res ->
+                                    if res >= 0
+                                      then stReturn (NodeStep res ns)
+                                      else
+                                        if ovUsed
+                                          then case M.lookup compareEntry (ENode tag []) ov of
+                                            Just found -> stReturn (NodeStep found ns)
+                                            Nothing -> admitNodeHTST pl h res 0 (smallTagNodeBits tag) target ns
+                                          else admitNodeHTST pl h res 0 (smallTagNodeBits tag) target ns
+                                )
+    )
+
+internNode1HTST :: forall s. PlanLimits -> Int -> Int -> NodeStore s -> ST s (NodeStep s)
+internNode1HTST pl tag a ns =
+  stBind
+    (stReturn ())
+    ( \_ -> case ns of
+        NodeStore _ _ _ _ (NodeMeta _ vals htCap ht _ ovUsed ov _ _) ->
+          case StrictInt (hashNode1_62 tag a) of
+            StrictInt h ->
+              case StrictInt (htCap - 1) of
+                StrictInt mask ->
+                  case StrictInt (andInt h mask) of
+                    StrictInt startSlot ->
+                      stBind
+                        (probeNode1HTST ht vals mask startSlot 0 tag a)
+                        ( \res ->
+                            if res >= 0
+                              then stReturn (NodeStep res ns)
+                              else
+                                if ovUsed
+                                  then case M.lookup compareEntry (ENode tag [a]) ov of
+                                    Just found -> stReturn (NodeStep found ns)
+                                    Nothing -> admitNodeHTST pl h res 1 (smallTagNodeBits tag) (FNode1 tag a) ns
+                                  else admitNodeHTST pl h res 1 (smallTagNodeBits tag) (FNode1 tag a) ns
+                        )
+    )
+
+internNode2HTST :: forall s. PlanLimits -> Int -> Int -> Int -> NodeStore s -> ST s (NodeStep s)
+internNode2HTST pl tag a b ns =
+  stBind
+    (stReturn ())
+    ( \_ -> case ns of
+        NodeStore _ _ _ _ (NodeMeta _ vals htCap ht _ ovUsed ov _ _) ->
+          case StrictInt (hashNode2_62 tag a b) of
+            StrictInt h ->
+              case StrictInt (htCap - 1) of
+                StrictInt mask ->
+                  case StrictInt (andInt h mask) of
+                    StrictInt startSlot ->
+                      stBind
+                        (probeNode2HTST ht vals mask startSlot 0 tag a b)
+                        ( \res ->
+                            if res >= 0
+                              then stReturn (NodeStep res ns)
+                              else
+                                if ovUsed
+                                  then case M.lookup compareEntry (ENode tag [a, b]) ov of
+                                    Just found -> stReturn (NodeStep found ns)
+                                    Nothing -> admitNodeHTST pl h res 2 (smallTagNodeBits tag) (FNode2 tag a b) ns
+                                  else admitNodeHTST pl h res 2 (smallTagNodeBits tag) (FNode2 tag a b) ns
+                        )
+    )
+
+internFlatNodeST :: forall s. PlanLimits -> Int -> Int -> Int -> FlatEntry -> NodeStore s -> ST s (NodeStep s)
+internFlatNodeST pl tag arity newest entry ns =
+  stBind
+    (stReturn ())
+    ( \_ -> case ns of
+        NodeStore count _ _ _ (NodeMeta _ vals htCap ht _ ovUsed ov _ _) ->
+          case StrictInt (newest + 1) of
+            StrictInt ordinal ->
+              if ordinal == count
+                then admitNodeDirectST pl arity (2 + 8 * (varBytes tag + varBytes arity)) entry ns
+                else
+                  stBind
+                    (readSTArray vals ordinal)
+                    ( \existing ->
+                        if eqFlatEntry existing entry
+                          then stReturn (NodeStep ordinal ns)
+                          else case StrictInt (hashFlatEntry62 entry) of
+                            StrictInt h ->
+                              case StrictInt (htCap - 1) of
+                                StrictInt mask ->
+                                  case StrictInt (andInt h mask) of
+                                    StrictInt startSlot ->
+                                      stBind
+                                        (probeNodeHTST ht vals mask startSlot 0 entry)
+                                        ( \res ->
+                                            if res >= 0
+                                              then stReturn (NodeStep res ns)
+                                              else
+                                                if ovUsed
+                                                  then case M.lookup compareEntry (flatToEntry entry) ov of
+                                                    Just found -> stReturn (NodeStep found ns)
+                                                    Nothing -> admitNodeHTST pl h res arity (2 + 8 * (varBytes tag + varBytes arity)) entry ns
+                                                  else admitNodeHTST pl h res arity (2 + 8 * (varBytes tag + varBytes arity)) entry ns
+                                        )
+                    )
+    )
+
+promoteScalarST ::
+  forall s.
+  Int ->
+  FlatEntry ->
+  Int ->
+  Int ->
+  FlatEntry ->
+  Int ->
+  Int ->
+  Int ->
+  NodeStore s ->
+  ST s (NodeStep s)
+promoteScalarST oldId oldEntry h0 h1 newEntry bitsDelta nextFInt nextFBits (NodeStore count edges fixedBits htUsed (NodeMeta cap vals htCap ht nullSmall ovUsed ov _ _)) =
+  stBind
+    (ensureNodeCapST count cap vals)
+    ( \grown -> case grown of
+        CapNodeRes cap1 vals1 ->
+          stBind
+            (writeSTArray vals1 count newEntry)
+            ( \_ ->
+                stBind
+                  (placeNodeHTST h0 oldEntry oldId htCap ht htUsed ovUsed ov vals1)
+                  ( \ins0 -> case ins0 of
+                      NodeHTRes htCap1 ht1 htUsed1 ovUsed1 ov1 ->
+                        stBind
+                          (placeNodeHTST h1 newEntry count htCap1 ht1 htUsed1 ovUsed1 ov1 vals1)
+                          ( \ins1 -> case ins1 of
+                              NodeHTRes htCap2 ht2 htUsed2 ovUsed2 ov2 ->
+                                stReturn
+                                  ( NodeStep
+                                      count
+                                      (NodeStore (count + 1) edges (fixedBits + bitsDelta) htUsed2 (NodeMeta cap1 vals1 htCap2 ht2 nullSmall ovUsed2 ov2 nextFInt nextFBits))
+                                  )
+                          )
+                  )
+            )
+    )
+
+-- First VInt stays lazy until a second VInt is queried (which forces the old
+-- deferred key before comparing the new key) or until layoutPacked runs.
+internIntST :: forall s. PlanLimits -> Int -> NodeStore s -> ST s (NodeStep s)
+internIntST pl v ns =
+  stBind
+    (stReturn ())
+    ( \_ -> case pl of
+        PlanLimits _ _ _ mNodes _ _ _ _ -> case ns of
+          NodeStore count edges fixedBits htUsed (NodeMeta cap vals htCap ht nullSmall ovUsed ov fInt fBits) ->
+            if fInt == (0 - 1)
+              then
+                if count >= mNodes
+                  then stReturn (NodeStep (0 - 1) ns)
+                  else
+                    stBind
+                      (ensureNodeCapST count cap vals)
+                      ( \grown -> case grown of
+                          CapNodeRes cap1 vals1 ->
+                            stBind
+                              (writeSTArray vals1 count (FInt v))
+                              (\_ -> stReturn (NodeStep count (NodeStore (count + 1) edges fixedBits htUsed (NodeMeta cap1 vals1 htCap ht nullSmall ovUsed ov count fBits))))
+                      )
+              else
+                if fInt >= 0
+                  then
+                    stBind
+                      (readSTArray vals fInt)
+                      ( \oldEntry -> case oldEntry of
+                          FInt v0 ->
+                            case StrictInt v0 of
+                              StrictInt v0' ->
+                                if v0' == v
+                                  then stReturn (NodeStep fInt ns)
+                                  else
+                                    if count >= mNodes
+                                      then stReturn (NodeStep (0 - 1) ns)
+                                      else
+                                        let bitsDelta = 4 + 8 * (varBytes (zigzag v0') + varBytes (zigzag v))
+                                         in case Strict2 (hashInt62 v0') (hashInt62 v) of
+                                              Strict2 h0 h1 ->
+                                                promoteScalarST fInt (FInt v0') h0 h1 (FInt v) bitsDelta (0 - 2) fBits ns
+                          _ -> stReturn (NodeStep (0 - 7) ns)
+                      )
+                  else case StrictInt v of
+                    StrictInt v' ->
+                      case StrictInt (hashInt62 v') of
+                        StrictInt h ->
+                          case StrictInt (htCap - 1) of
+                            StrictInt mask ->
+                              case StrictInt (andInt h mask) of
+                                StrictInt startSlot ->
+                                  stBind
+                                    (probeIntHTST ht vals mask startSlot 0 v')
+                                    ( \res ->
+                                        if res >= 0
+                                          then stReturn (NodeStep res ns)
+                                          else
+                                            if ovUsed
+                                              then case M.lookup compareEntry (EInt v') ov of
+                                                Just found -> stReturn (NodeStep found ns)
+                                                Nothing -> admitNodeHTST pl h res 0 (2 + 8 * varBytes (zigzag v')) (FInt v') ns
+                                              else admitNodeHTST pl h res 0 (2 + 8 * varBytes (zigzag v')) (FInt v') ns
+                                    )
+    )
+
+-- First VBits stays lazy across both plan and layout (constant 66 bits).
+internBitsST :: forall s. PlanLimits -> Int -> NodeStore s -> ST s (NodeStep s)
+internBitsST pl b ns =
+  stBind
+    (stReturn ())
+    ( \_ -> case pl of
+        PlanLimits _ _ _ mNodes _ _ _ _ -> case ns of
+          NodeStore count edges fixedBits htUsed (NodeMeta cap vals htCap ht nullSmall ovUsed ov fInt fBits) ->
+            if fBits == (0 - 1)
+              then
+                if count >= mNodes
+                  then stReturn (NodeStep (0 - 1) ns)
+                  else
+                    stBind
+                      (ensureNodeCapST count cap vals)
+                      ( \grown -> case grown of
+                          CapNodeRes cap1 vals1 ->
+                            stBind
+                              (writeSTArray vals1 count (FBits b))
+                              (\_ -> stReturn (NodeStep count (NodeStore (count + 1) edges (fixedBits + 66) htUsed (NodeMeta cap1 vals1 htCap ht nullSmall ovUsed ov fInt count))))
+                      )
+              else
+                if fBits >= 0
+                  then
+                    stBind
+                      (readSTArray vals fBits)
+                      ( \oldEntry -> case oldEntry of
+                          FBits b0 ->
+                            case StrictInt b0 of
+                              StrictInt b0' ->
+                                if b0' == b
+                                  then stReturn (NodeStep fBits ns)
+                                  else
+                                    if count >= mNodes
+                                      then stReturn (NodeStep (0 - 1) ns)
+                                      else case Strict2 (hashBits62 b0') (hashBits62 b) of
+                                        Strict2 h0 h1 ->
+                                          promoteScalarST fBits (FBits b0') h0 h1 (FBits b) 66 fInt (0 - 2) ns
+                          _ -> stReturn (NodeStep (0 - 8) ns)
+                      )
+                  else case StrictInt b of
+                    StrictInt b' ->
+                      case StrictInt (hashBits62 b') of
+                        StrictInt h ->
+                          case StrictInt (htCap - 1) of
+                            StrictInt mask ->
+                              case StrictInt (andInt h mask) of
+                                StrictInt startSlot ->
+                                  let target = FBits b'
+                                   in stBind
+                                        (probeNodeHTST ht vals mask startSlot 0 target)
+                                        ( \res ->
+                                            if res >= 0
+                                              then stReturn (NodeStep res ns)
+                                              else
+                                                if ovUsed
+                                                  then case M.lookup compareEntry (EBits b') ov of
+                                                    Just found -> stReturn (NodeStep found ns)
+                                                    Nothing -> admitNodeHTST pl h res 0 66 target ns
+                                                  else admitNodeHTST pl h res 0 66 target ns
+                                        )
+    )
+
+admitTextST ::
+  forall s.
+  PlanLimits ->
+  Int ->
+  Int ->
+  String ->
+  Int ->
+  SymStore s ->
+  NodeStore s ->
+  ST s (TextStep s)
+admitTextST pl h probeRes text work ss ns =
+  stBind
+    (stReturn ())
+    ( \_ -> case pl of
+        PlanLimits mSyms mSymBytes mTotalSym mNodes _ _ mWork isIdx -> case ss of
+          SymStore symCount symTotal symWire symHTUsed textNodes symMeta@(SymMeta symCap symVals symHTCap symHT symOvUsed symOv) -> case ns of
+            NodeStore nCount nEdges nFixed nHTUsed nMeta@(NodeMeta nCap nVals nHTCap nHT nullSmall nOvUsed nOv fInt fBits) ->
+              if symCount >= mSyms
+                then stReturn (TextStep (0 - 3) work ss ns)
+                else case StrictInt (stringUtf8Length text) of
+                  StrictInt size ->
+                    if size > mSymBytes
+                      then stReturn (TextStep (0 - 4) work ss ns)
+                      else
+                        if size > mTotalSym - symTotal
+                          then stReturn (TextStep (0 - 5) work ss ns)
+                          else
+                            let amount = if isIdx then 0 else size
+                             in if amount > mWork - work
+                                  then stReturn (TextStep (0 - 6) work ss ns)
+                                  else
+                                    if nCount >= mNodes
+                                      then stReturn (TextStep (0 - 1) work ss ns)
+                                      else
+                                        let emptySlot = if probeRes == (0 - 1) then 0 - 1 else (0 - 2) - probeRes
+                                            nextWork = work + amount
+                                            nextSymWire = symWire + varBytes size + size
+                                         in if symCount < symCap && emptySlot >= 0 && (symHTUsed + 1) * 2 < symHTCap && nCount < nCap
+                                              then
+                                                -- In-place fast path: zero CapSymRes/SymHTRes/SymMeta/NodeMeta allocation.
+                                                stBind
+                                                  (writeSTArray symVals symCount (SymSlot text size nCount h))
+                                                  ( \_ ->
+                                                      stBind
+                                                        (writeSTArray symHT emptySlot symCount)
+                                                        ( \_ ->
+                                                            stBind
+                                                              (writeSTArray nVals nCount (FText symCount))
+                                                              ( \_ ->
+                                                                  stReturn
+                                                                    ( TextStep
+                                                                        nCount
+                                                                        nextWork
+                                                                        (SymStore (symCount + 1) (symTotal + size) nextSymWire (symHTUsed + 1) (textNodes + 1) symMeta)
+                                                                        (NodeStore (nCount + 1) nEdges (nFixed + 2) nHTUsed nMeta)
+                                                                    )
+                                                              )
+                                                        )
+                                                  )
+                                              else
+                                                stBind
+                                                  (ensureSymCapST symCount symCap symVals)
+                                                  ( \sGrown -> case sGrown of
+                                                      CapSymRes sCap1 sVals1 ->
+                                                        stBind
+                                                          (writeSTArray sVals1 symCount (SymSlot text size nCount h))
+                                                          ( \_ ->
+                                                              stBind
+                                                                (insertSymHTST h text symCount emptySlot symHTCap symHT symHTUsed symOvUsed symOv sVals1)
+                                                                ( \sIns -> case sIns of
+                                                                    SymHTRes sHTCap1 sHT1 sHTUsed1 sOvUsed1 sOv1 ->
+                                                                      let nextSS =
+                                                                            SymStore
+                                                                              (symCount + 1)
+                                                                              (symTotal + size)
+                                                                              nextSymWire
+                                                                              sHTUsed1
+                                                                              (textNodes + 1)
+                                                                              (SymMeta sCap1 sVals1 sHTCap1 sHT1 sOvUsed1 sOv1)
+                                                                       in if nCount < nCap
+                                                                            then
+                                                                              stBind
+                                                                                (writeSTArray nVals nCount (FText symCount))
+                                                                                (\_ -> stReturn (TextStep nCount nextWork nextSS (NodeStore (nCount + 1) nEdges (nFixed + 2) nHTUsed nMeta)))
+                                                                            else
+                                                                              stBind
+                                                                                (ensureNodeCapST nCount nCap nVals)
+                                                                                ( \nGrown -> case nGrown of
+                                                                                    CapNodeRes nCap1 nVals1 ->
+                                                                                      stBind
+                                                                                        (writeSTArray nVals1 nCount (FText symCount))
+                                                                                        (\_ -> stReturn (TextStep nCount nextWork nextSS (NodeStore (nCount + 1) nEdges (nFixed + 2) nHTUsed (NodeMeta nCap1 nVals1 nHTCap nHT nullSmall nOvUsed nOv fInt fBits))))
+                                                                                )
+                                                                )
+                                                          )
+                                                  )
+    )
+
+internTextST :: forall s. PlanLimits -> String -> Int -> SymStore s -> NodeStore s -> ST s (TextStep s)
+internTextST pl text work ss ns =
+  stBind
+    (stReturn ())
+    ( \_ -> case pl of
+        PlanLimits _ mSymBytes _ _ _ _ mWork isIdx -> case ss of
+          SymStore _ _ _ _ _ (SymMeta _ symVals symHTCap symHT symOvUsed symOv) ->
+            case StrictInt (stringLength text) of
+              StrictInt len ->
+                if len > mSymBytes
+                  then stReturn (TextStep (0 - 4) work ss ns)
+                  else case StrictInt (stringHash62 text len) of
+                    StrictInt h ->
+                      case StrictInt (symHTCap - 1) of
+                        StrictInt mask ->
+                          case StrictInt (andInt h mask) of
+                            StrictInt startSlot ->
+                              stBind
+                                (probeSymHTST symHT symVals mask startSlot 0 h text len)
+                                ( \res ->
+                                    if res >= 0
+                                      then
+                                        stBind
+                                          (readSTArray symVals res)
+                                          ( \slot -> case slot of
+                                              SymSlot _ bytes nodeId _ ->
+                                                if isIdx || bytes == 0
+                                                  then stReturn (TextStep nodeId work ss ns)
+                                                  else
+                                                    if bytes > mWork - work
+                                                      then stReturn (TextStep (0 - 6) work ss ns)
+                                                      else stReturn (TextStep nodeId (work + bytes) ss ns)
+                                          )
+                                      else
+                                        if symOvUsed
+                                          then case M.lookup compareString text symOv of
+                                            Just symId ->
+                                              stBind
+                                                (readSTArray symVals symId)
+                                                ( \slot -> case slot of
+                                                    SymSlot _ bytes nodeId _ ->
+                                                      if isIdx || bytes == 0
+                                                        then stReturn (TextStep nodeId work ss ns)
+                                                        else
+                                                          if bytes > mWork - work
+                                                            then stReturn (TextStep (0 - 6) work ss ns)
+                                                            else stReturn (TextStep nodeId (work + bytes) ss ns)
+                                                )
+                                            Nothing -> admitTextST pl h res text work ss ns
+                                          else admitTextST pl h res text work ss ns
+                                )
+    )
+
+-- Read-only column peeks matching legacy NodeIndex short/nullary/int sets.
+peekIntST :: forall s. Bool -> Int -> NodeStore s -> ST s Int
+peekIntST forceEmpty n (NodeStore _ _ _ _ (NodeMeta _ vals htCap ht _ ovUsed ov fInt _)) =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        if fInt == (0 - 1)
+          then if forceEmpty then case StrictInt n of StrictInt _ -> stReturn (0 - 1) else stReturn (0 - 1)
+          else
+            if fInt >= 0
+              then
+                if forceEmpty
+                  then case StrictInt n of
+                    StrictInt n' ->
+                      stBind
+                        (readSTArray vals fInt)
+                        ( \oldEntry -> case oldEntry of
+                            FInt v0 -> case StrictInt v0 of StrictInt v0' -> if v0' == n' then stReturn fInt else stReturn (0 - 1)
+                            _ -> stReturn (0 - 1)
+                        )
+                  else
+                    stBind
+                      (readSTArray vals fInt)
+                      ( \oldEntry -> case oldEntry of
+                          FInt v0 -> case StrictInt v0 of StrictInt v0' -> if v0' == n then stReturn fInt else stReturn (0 - 1)
+                          _ -> stReturn (0 - 1)
+                      )
+              else case StrictInt n of
+                StrictInt n' ->
+                  case StrictInt (hashInt62 n') of
+                    StrictInt h ->
+                      case StrictInt (htCap - 1) of
+                        StrictInt mask ->
+                          case StrictInt (andInt h mask) of
+                            StrictInt startSlot ->
+                              stBind
+                                (probeIntHTST ht vals mask startSlot 0 n')
+                                ( \res ->
+                                    if res >= 0
+                                      then stReturn res
+                                      else
+                                        if ovUsed
+                                          then case M.lookup compareEntry (EInt n') ov of
+                                            Just found -> stReturn found
+                                            Nothing -> stReturn (0 - 1)
+                                          else stReturn (0 - 1)
+                                )
+    )
+
+peekNode0ST :: forall s. Int -> NodeStore s -> ST s Int
+peekNode0ST tag (NodeStore _ _ _ _ (NodeMeta _ vals htCap ht nullSmall ovUsed ov _ _)) =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        if tag < 128
+          then readSTArray nullSmall tag
+          else case StrictInt (hashNode0_62 tag) of
+            StrictInt h ->
+              case StrictInt (htCap - 1) of
+                StrictInt mask ->
+                  case StrictInt (andInt h mask) of
+                    StrictInt startSlot ->
+                      stBind
+                        (probeNodeHTST ht vals mask startSlot 0 (FNode0 tag))
+                        ( \res ->
+                            if res >= 0
+                              then stReturn res
+                              else
+                                if ovUsed
+                                  then case M.lookup compareEntry (ENode tag []) ov of
+                                    Just found -> stReturn found
+                                    Nothing -> stReturn (0 - 1)
+                                  else stReturn (0 - 1)
+                        )
+    )
+
+peekNode1ST :: forall s. Int -> Int -> NodeStore s -> ST s Int
+peekNode1ST tag a (NodeStore _ _ _ _ (NodeMeta _ vals htCap ht _ ovUsed ov _ _)) =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        case StrictInt (hashNode1_62 tag a) of
+          StrictInt h ->
+            case StrictInt (htCap - 1) of
+              StrictInt mask ->
+                case StrictInt (andInt h mask) of
+                  StrictInt startSlot ->
+                    stBind
+                      (probeNode1HTST ht vals mask startSlot 0 tag a)
+                      ( \res ->
+                          if res >= 0
+                            then stReturn res
+                            else
+                              if ovUsed
+                                then case M.lookup compareEntry (ENode tag [a]) ov of
+                                  Just found -> stReturn found
+                                  Nothing -> stReturn (0 - 1)
+                                else stReturn (0 - 1)
+                      )
+    )
+
+data ColumnResult
+  = ColDone [Int] !Int
+  | ColMiss Value [Value] [Int] !Int
+
+planColumnST ::
+  forall s.
+  PlanLimits ->
+  Int ->
+  Int ->
+  [Value] ->
+  [Int] ->
+  Int ->
+  NodeStore s ->
+  ST s ColumnResult
+planColumnST pl room startWork pending acc used ns =
+  stBind
+    (stReturn ())
+    ( \_ -> case pl of
+        PlanLimits _ _ _ _ _ _ budget _ -> case pending of
+          [] -> stReturn (ColDone acc used)
+          value : more ->
+            if room < 1 || used > budget - 2
+              then stReturn (ColMiss value more acc used)
+              else
+                let longRun = used - startWork >= 1024
+                 in case value of
+                      VInt n ->
+                        stBind
+                          (peekIntST longRun n ns)
+                          ( \idx ->
+                              if idx < 0
+                                then stReturn (ColMiss value more acc used)
+                                else case StrictInt (used + 1) of
+                                  StrictInt next -> planColumnST pl room startWork more (idx : acc) next ns
+                          )
+                      VNode tag children ->
+                        if tag < 0 || tag >= 65536
+                          then stReturn (ColMiss value more acc used)
+                          else case children of
+                            [] ->
+                              stBind
+                                (peekNode0ST tag ns)
+                                ( \idx ->
+                                    if idx < 0
+                                      then stReturn (ColMiss value more acc used)
+                                      else case StrictInt (used + 1) of
+                                        StrictInt next -> planColumnST pl room startWork more (idx : acc) next ns
+                                )
+                            child : moreChildren -> case child of
+                              VInt n -> case moreChildren of
+                                [] ->
+                                  if longRun
+                                    then case StrictInt n of
+                                      StrictInt n' ->
+                                        stBind
+                                          (peekIntST True n' ns)
+                                          ( \intId ->
+                                              if intId < 0 || intId >= 4194304
+                                                then stReturn (ColMiss value more acc used)
+                                                else
+                                                  stBind
+                                                    (peekNode1ST tag intId ns)
+                                                    ( \idx ->
+                                                        if idx < 0
+                                                          then stReturn (ColMiss value more acc used)
+                                                          else case StrictInt (used + 2) of
+                                                            StrictInt next -> planColumnST pl room startWork more (idx : acc) next ns
+                                                    )
+                                          )
+                                    else
+                                      stBind
+                                        (peekIntST False n ns)
+                                        ( \intId ->
+                                            if intId < 0 || intId >= 4194304
+                                              then stReturn (ColMiss value more acc used)
+                                              else
+                                                stBind
+                                                  (peekNode1ST tag intId ns)
+                                                  ( \idx ->
+                                                      if idx < 0
+                                                        then stReturn (ColMiss value more acc used)
+                                                        else case StrictInt (used + 2) of
+                                                          StrictInt next -> planColumnST pl room startWork more (idx : acc) next ns
+                                                  )
+                                        )
+                                _ -> stReturn (ColMiss value more acc used)
+                              _ -> stReturn (ColMiss value more acc used)
+                      _ -> stReturn (ColMiss value more acc used)
+    )
+
+data StrictSymbol = StrictSymbol !Symbol
+
+materializeSymsST :: forall s. Int -> STArray s SymSlot -> [Symbol] -> ST s [Symbol]
+materializeSymsST i arr acc =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        if i < 0
+          then stReturn acc
+          else
+            stBind
+              (readSTArray arr i)
+              ( \slot -> case slot of
+                  SymSlot text size _ _ ->
+                    case StrictSymbol (Symbol text size) of
+                      StrictSymbol sym ->
+                        case StrictInt (i - 1) of
+                          StrictInt nextI -> materializeSymsST nextI arr (sym : acc)
+              )
+    )
+
+materializeEntriesST :: forall s. Int -> STArray s FlatEntry -> [Entry] -> ST s [Entry]
+materializeEntriesST i arr acc =
+  stBind
+    (stReturn ())
+    ( \_ ->
+        if i < 0
+          then stReturn acc
+          else
+            stBind
+              (readSTArray arr i)
+              ( \entry ->
+                  case StrictInt (i - 1) of
+                    StrictInt nextI -> materializeEntriesST nextI arr (flatToEntry entry : acc)
+              )
+    )
+
+finishTablesST ::
+  forall s.
+  Int ->
+  [Int] ->
+  SymStore s ->
+  NodeStore s ->
+  ST s Tables
+finishTablesST rootCount revRoots (SymStore symCount _ _ _ _ (SymMeta _ symVals _ _ _ _)) (NodeStore nodeCount edges _ _ (NodeMeta _ nodeVals _ _ _ _ _ _ _)) =
+  stBind
+    (materializeSymsST (symCount - 1) symVals [])
+    ( \syms ->
+        stBind
+          (materializeEntriesST (nodeCount - 1) nodeVals [])
+          (\entries -> stReturn (Tables syms entries (reverse revRoots) symCount nodeCount rootCount edges))
+    )
+
+data PlannedTables = PlannedTables !Layout !Tables
+
+finishLayoutTablesST ::
+  forall s.
+  Limits ->
+  Int ->
+  [Int] ->
+  Int ->
+  Int ->
+  Int ->
+  STArray s SymSlot ->
+  Int ->
+  Int ->
+  Int ->
+  STArray s FlatEntry ->
+  DeferredInt ->
+  ST s (Either String PlannedTables)
+finishLayoutTablesST limits rootCount revRoots symCount symWire textNodes symVals nodeCount edges fixedBits nodeVals deferred =
+  stBind
+    (stReturn ())
+    ( \_ -> case layoutCounts limits symCount nodeCount rootCount edges symWire textNodes fixedBits deferred of
+        Left message -> stReturn (Left message)
+        Right geometry ->
+          stBind
+            (materializeSymsST (symCount - 1) symVals [])
+            ( \syms ->
+                stBind
+                  (materializeEntriesST (nodeCount - 1) nodeVals [])
+                  (\entries -> stReturn (Right (PlannedTables geometry (Tables syms entries (reverse revRoots) symCount nodeCount rootCount edges))))
+            )
+    )
+
+planLayoutDoneST ::
+  forall s.
+  Limits ->
+  Int ->
+  PlanLoopRes s ->
+  ST s (Either String PlannedTables)
+planLayoutDoneST limits rootCount planned =
+  stBind
+    (stReturn ())
+    ( \_ -> case planned of
+        PlanErr message -> stReturn (Left message)
+        PlanOk revRoots _ _ (SymStore symCount _ symWire _ textNodes (SymMeta _ symVals _ _ _ _)) (NodeStore nodeCount edges fixedBits _ (NodeMeta _ nodeVals _ _ _ _ _ fInt _)) ->
+          if fInt >= 0
+            then
+              stBind
+                (readSTArray nodeVals fInt)
+                ( \e -> case e of
+                    FInt v0 -> finishLayoutTablesST limits rootCount revRoots symCount symWire textNodes symVals nodeCount edges fixedBits nodeVals (DeferredInt v0)
+                    _ -> finishLayoutTablesST limits rootCount revRoots symCount symWire textNodes symVals nodeCount edges fixedBits nodeVals NoDeferredInt
+                )
+            else finishLayoutTablesST limits rootCount revRoots symCount symWire textNodes symVals nodeCount edges fixedBits nodeVals NoDeferredInt
+    )
+
+planLayoutWith :: AtomIds -> Limits -> [Value] -> Either String PlannedTables
+planLayoutWith initial limits roots = do
+  ensure (validLimits limits) "invalid binary codec limits"
+  rootCount <- boundedLength (min (maxEdges limits) (maxExpandedWork limits)) roots
+  if rootCount == 0
+    then case layoutCounts limits 0 0 0 0 0 0 0 NoDeferredInt of
+      Left message -> Left message
+      Right geometry -> Right (PlannedTables geometry (Tables [] [] [] 0 0 0 0))
+    else
+      let pl = packPlanLimits limits
+       in runST
+            ( stBind
+                (newPlanStoresST ())
+                ( \initS -> case initS of
+                    InitStores ss ns ->
+                      stBind
+                        (planLoopST pl ss ns 0 0 dummyValue [EncodeValues 1 roots] [] 0 initial)
+                        (\planned -> planLayoutDoneST limits rootCount planned)
+                )
+            )
+
+planLayoutRootsWith :: AtomIds -> Limits -> Int -> [Value] -> Either String PlannedTables
+planLayoutRootsWith initial limits aggregate roots = do
+  ensure (validLimits limits) "invalid binary codec limits"
+  ensure (validRootBudget aggregate) "invalid binary root-work budget"
+  rootCount <- boundedLength (min (maxEdges limits) aggregate) roots
+  if rootCount == 0
+    then case layoutCounts limits 0 0 0 0 0 0 0 NoDeferredInt of
+      Left message -> Left message
+      Right geometry -> Right (PlannedTables geometry (Tables [] [] [] 0 0 0 0))
+    else
+      let pl = packPlanLimits limits
+       in runST
+            ( stBind
+                (newPlanStoresST ())
+                ( \initS -> case initS of
+                    InitStores ss ns ->
+                      stBind
+                        (planRootsST pl aggregate roots [] initial ss ns)
+                        (\planned -> planLayoutDoneST limits rootCount planned)
+                )
+            )
+
+data InitStores s = InitStores !(SymStore s) !(NodeStore s)
+
+newPlanStoresST :: forall s. () -> ST s (InitStores s)
+newPlanStoresST () =
+  stBind
+    (newSTArray 16 dummySymSlot)
+    ( \symVals ->
+        stBind
+          (newSTArray 32 (0 - 1))
+          ( \symHT ->
+              stBind
+                (newSTArray 32 dummyFlatEntry)
+                ( \nodeVals ->
+                    stBind
+                      (newSTArray 64 (0 - 1))
+                      ( \nodeHT ->
+                          stBind
+                            (newSTArray 128 (0 - 1))
+                            ( \nullSmall ->
+                                stReturn
+                                  ( InitStores
+                                      (SymStore 0 0 0 0 0 (SymMeta 16 symVals 32 symHT False M.empty))
+                                      (NodeStore 0 0 0 0 (NodeMeta 32 nodeVals 64 nodeHT nullSmall False M.empty (0 - 1) (0 - 1)))
+                                  )
+                            )
+                      )
+                )
+          )
+    )
+
 plan :: Limits -> [Value] -> Either String Tables
 plan = planWith NoAtomIds
 
+planWith :: AtomIds -> Limits -> [Value] -> Either String Tables
 planWith initial limits roots = do
   ensure (validLimits limits) "invalid binary codec limits"
   rootCount <- boundedLength (min (maxEdges limits) (maxExpandedWork limits)) roots
-  planned <-
-    planTasks
-      limits
-      [EncodeValues 1 roots]
-      []
-      (PlanState (Symbols M.empty [] 0 0) (Nodes emptyNodeIndex [] 0 0 initial KeyEmpty) 0)
-  case planned of
-    (stack, PlanState (Symbols _ symbols symbolCount _) (Nodes _ entries nodeCount edges _ _) _) ->
-      Right
-        ( Tables
-            (reverse symbols)
-            (reverse entries)
-            (reverse stack)
-            symbolCount
-            nodeCount
-            rootCount
-            edges
-        )
+  if rootCount == 0
+    then Right (Tables [] [] [] 0 0 0 0)
+    else
+      let pl = packPlanLimits limits
+       in runST
+            ( stBind
+                (newPlanStoresST ())
+                ( \initS -> case initS of
+                    InitStores ss ns ->
+                      stBind
+                        (planLoopST pl ss ns 0 0 dummyValue [EncodeValues 1 roots] [] 0 initial)
+                        ( \planned -> case planned of
+                            PlanErr message -> stReturn (Left message)
+                            PlanOk stack _ _ ss1 ns1 ->
+                              stBind (finishTablesST rootCount stack ss1 ns1) (\tables -> stReturn (Right tables))
+                        )
+                )
+            )
 
 -- Each root keeps the original subtree-work limit. Symbol/node
 -- interning and all physical counts remain global across the whole plan.
@@ -870,64 +2334,63 @@ planWith initial limits roots = do
 planRootBounded :: Limits -> Int -> [Value] -> Either String (Tables, Int)
 planRootBounded = planRootsWith NoAtomIds
 
+planRootsWith :: AtomIds -> Limits -> Int -> [Value] -> Either String (Tables, Int)
 planRootsWith initial limits aggregate roots = do
   ensure (validLimits limits) "invalid binary codec limits"
   ensure (validRootBudget aggregate) "invalid binary root-work budget"
   rootCount <- boundedLength (min (maxEdges limits) aggregate) roots
-  planned <-
-    planRootsBounded
-      limits
-      aggregate
-      roots
-      []
-      (PlanState (Symbols M.empty [] 0 0) (Nodes emptyNodeIndex [] 0 0 initial KeyEmpty) 0)
-  case planned of
-    (stack, PlanState (Symbols _ symbols symbolCount _) (Nodes _ entries nodeCount edges _ _) _, remaining) ->
-      let used = aggregate - remaining
-       in seq
-            used
-            ( Right
-                ( Tables
-                    (reverse symbols)
-                    (reverse entries)
-                    (reverse stack)
-                    symbolCount
-                    nodeCount
-                    rootCount
-                    edges,
-                  used
+  if rootCount == 0
+    then Right (Tables [] [] [] 0 0 0 0, 0)
+    else
+      let pl = packPlanLimits limits
+       in runST
+            ( stBind
+                (newPlanStoresST ())
+                ( \initS -> case initS of
+                    InitStores ss ns ->
+                      stBind
+                        (planRootsST pl aggregate roots [] initial ss ns)
+                        ( \planned -> case planned of
+                            PlanErr message -> stReturn (Left message)
+                            PlanOk stack remaining _ ss1 ns1 ->
+                              case StrictInt (aggregate - remaining) of
+                                StrictInt used ->
+                                  stBind (finishTablesST rootCount stack ss1 ns1) (\tables -> stReturn (Right (tables, used)))
+                        )
                 )
             )
 
-planRootsBounded ::
-  Limits ->
+data PlanLoopRes s
+  = PlanErr String
+  | PlanOk [Int] !Int AtomIds !(SymStore s) !(NodeStore s)
+
+planRootsST ::
+  forall s.
+  PlanLimits ->
   Int ->
   [Value] ->
   [Int] ->
-  PlanState ->
-  Either String ([Int], PlanState, Int)
-planRootsBounded limits remaining roots stack (PlanState symbols nodes _) =
-  case roots of
-    [] -> Right (stack, PlanState symbols nodes 0, remaining)
-    root : rest -> do
-      let rootLimits =
-            withExpandedWork limits (min (maxExpandedWork limits) remaining)
-      planned <-
-        planLoop
-          rootLimits
-          (PlanVisit 1 root [] stack (PlanState symbols nodes 0))
-      case planned of
-        (nextStack, PlanState nextSymbols nextNodes used) ->
-          let nextRemaining = remaining - used
-           in seq
-                nextRemaining
-                ( planRootsBounded
-                    limits
-                    nextRemaining
-                    rest
-                    nextStack
-                    (PlanState nextSymbols nextNodes 0)
-                )
+  AtomIds ->
+  SymStore s ->
+  NodeStore s ->
+  ST s (PlanLoopRes s)
+planRootsST pl remaining roots stack atoms ss ns =
+  stBind
+    (stReturn ())
+    ( \_ -> case pl of
+        PlanLimits _ _ _ _ _ _ mWork _ -> case roots of
+          [] -> stReturn (PlanOk stack remaining atoms ss ns)
+          root : rest ->
+            let rootPl = withPlanWork pl (min mWork remaining)
+             in stBind
+                  (planLoopST rootPl ss ns 1 1 root [] stack 0 atoms)
+                  ( \planned -> case planned of
+                      PlanErr message -> stReturn (PlanErr message)
+                      PlanOk nextStack used nextAtoms ss1 ns1 ->
+                        case StrictInt (remaining - used) of
+                          StrictInt nextRemaining -> planRootsST pl nextRemaining rest nextStack nextAtoms ss1 ns1
+                  )
+    )
 
 rememberAtom tag children index saved = case saved of
   NoAtomIds -> saved
@@ -1119,480 +2582,499 @@ rememberComposition children identity saved = case saved of
 -- Most constructors are unrelated to any cached atom. Inspect only the
 -- active descriptor tags before building the speculative matcher's state.
 -- This preserves proof precedence even when descriptors share a tag.
-atomCandidate tag (PlanState _ (Nodes _ _ _ _ saved _) _) = case saved of
+atomCandidateTag :: Int -> AtomIds -> Bool
+atomCandidateTag tag saved = case saved of
   NoAtomIds -> False
   AtomIds name _ primitive _ _ _ _ named proofs ->
     (case proofs of ProofAtoms first _ _ _ _ _ _ -> tag == first; NoProofAtoms -> False)
-      || tag == primitive
-      || tag == name
+      || tag
+      == primitive
+      || tag
+      == name
       || (case named of NamedAtoms key _ -> tag == key; NoNamedAtoms -> False)
 
-planChildren limits depth tag children stack following state =
-  let cap = min (maxEdges limits) (maxExpandedWork limits - 1)
-      walk measured = case measured of
-        Left message -> PlanFailed message
-        Right arity -> PlanMore (EncodeValues (depth + 1) children : EncodeClose tag arity : following) stack state
-   in if cap < 2
-        then walk (boundedLength cap children)
-        else case children of
-          [] -> planEntry limits following stack (ENode tag []) state
-          [a] -> PlanVisit (depth + 1) a (EncodeClose tag 1 : following) stack state
-          [a, b] -> PlanVisit (depth + 1) a (EncodeRight (depth + 1) tag b : following) stack state
-          _ : _ : _ : more ->
-            if cap == 2
-              then PlanFailed "binary list count limit exceeded"
-              else walk (boundedLengthAt cap 3 more)
+data AtomDecision
+  = AtomFail String
+  | AtomReuse !Int !Int AtomIds
+  | AtomDescend [EncodeTask]
 
-tryAtom limits depth tag children stack rest state@(PlanState symbols (Nodes keys entries count edges saved pages) work) =
-  case saved of
-    NoAtomIds -> planChildren limits depth tag children stack rest state
-    AtomIds nameTag namePair primitiveTag opcodeTag emptyTag primitive names named proofs ->
-      let isNamed = case named of NamedAtoms namedTag _ -> tag == namedTag; NoNamedAtoms -> False
-          available = maxExpandedWork limits - work
-          -- Even a miss must be able to admit three descendants, four distinct
-          -- nodes (including the root), and three edges before speculating.
-          enoughRoom =
-            maxDepth limits
-              >= 2
-              && depth
-              <= maxDepth limits
-              - 2
-              && available
-              >= 3
-              && maxNodes limits
-              - count
-              >= 4
-              && maxEdges limits
-              - edges
-              >= 3
-          remember = planChildren limits depth tag children stack (EncodeRemember tag children : rest) state
-          reuse amount index = case charge limits amount state of
-            Left message -> PlanFailed message
-            Right next -> planId limits rest stack index next
-          usePrimitive first second = case primitive of
+tryAtomDecision :: PlanLimits -> Int -> Int -> [Value] -> [EncodeTask] -> Int -> Int -> Int -> AtomIds -> AtomDecision
+tryAtomDecision (PlanLimits _ _ _ mNodes mEdges mDepth mWork isIdx) depth tag children rest count edges work saved = case saved of
+  NoAtomIds -> AtomDescend rest
+  AtomIds nameTag namePair primitiveTag opcodeTag emptyTag primitive names named proofs ->
+    let isNamed = case named of NamedAtoms namedTag _ -> tag == namedTag; NoNamedAtoms -> False
+        available = mWork - work
+        enoughRoom =
+          mDepth
+            >= 2
+            && depth
+            <= mDepth
+            - 2
+            && available
+            >= 3
+            && mNodes
+            - count
+            >= 4
+            && mEdges
+            - edges
+            >= 3
+        remember = AtomDescend (EncodeRemember tag children : rest)
+        reuseWith amount index nextAtoms =
+          if amount < 0 || amount > available
+            then AtomFail "binary expanded-work limit exceeded"
+            else let next = work + amount in seq next (AtomReuse index next nextAtoms)
+        reuse amount index = reuseWith amount index saved
+        usePrimitive first second = case primitive of
+          Nothing -> remember
+          Just (expected, index) -> case atomInteger opcodeTag first of
+            Just code -> if code == expected && atomEmpty emptyTag second then reuse 3 index else remember
             Nothing -> remember
-            Just (expected, index) -> case atomInteger opcodeTag first of
-              Just code -> if code == expected && atomEmpty emptyTag second then reuse 3 index else remember
+        useName first = case atomNameFields namePair first of
+          Nothing -> remember
+          Just (binding, text) -> case IM.lookup binding names of
+            Nothing -> remember
+            Just (expected, bytes, index) ->
+              let textWork = if isIdx then 0 else bytes
+               in if textWork > available - 3
+                    then AtomDescend rest
+                    else case text of
+                      VText hint -> if eqString expected hint then reuse (3 + textWork) index else remember
+                      _ -> remember
+        useNamed first second = case first of
+          VText text -> case named of
+            NamedAtoms _ table -> case M.lookup compareString text table of
               Nothing -> remember
-          useName first = case atomNameFields namePair first of
-            Nothing -> remember
-            Just (binding, text) -> case IM.lookup binding names of
+              Just (bytes, index) ->
+                let textWork = if isIdx then 0 else bytes
+                 in if textWork > available - 2
+                      then AtomDescend rest
+                      else if atomEmpty emptyTag second then reuse (2 + textWork) index else remember
+            NoNamedAtoms -> AtomDescend rest
+          _ -> remember
+        compound inner bottom ctor elim cache first = case cache of
+          NoProofCache -> AtomDescend rest
+          _ -> case first of
+            VNode firstTag _ ->
+              if firstTag /= tag
+                then AtomDescend rest
+                else
+                  let record = AtomDescend (EncodeComposition children : rest)
+                   in case cache of
+                        LastProof key height size cost identity last ->
+                          let proofWork = if isIdx then size else cost
+                           in if height
+                                > mDepth
+                                - depth
+                                + 1
+                                || size
+                                > mNodes
+                                - count
+                                || size
+                                - 1
+                                > mEdges
+                                - edges
+                                || proofWork
+                                - 1
+                                > available
+                                then AtomDescend rest
+                                else
+                                  if matchesProof tag inner bottom ctor emptyTag elim key children
+                                    then
+                                      let atoms =
+                                            AtomIds
+                                              nameTag
+                                              namePair
+                                              primitiveTag
+                                              opcodeTag
+                                              emptyTag
+                                              primitive
+                                              names
+                                              named
+                                              (ProofAtoms tag inner bottom ctor elim (Just last) cache)
+                                       in reuseWith (proofWork - 1) identity atoms
+                                    else record
+                        _ -> record
+            _ -> AtomDescend rest
+        tryProof inner bottom ctor elim previous cache = case children of
+          [first, end] -> case proofField inner bottom ctor first of
+            Nothing -> compound inner bottom ctor elim cache first
+            Just (name, args) -> case previous of
               Nothing -> remember
               Just (expected, bytes, index) ->
-                let textWork = textOccurrenceWork limits bytes
-                 in if textWork > available - 3
-                      then planChildren limits depth tag children stack rest state
-                      else case text of
-                        VText hint -> if eqString expected hint then reuse (3 + textWork) index else remember
-                        _ -> remember
-          useNamed first second = case first of
-            VText text -> case named of
-              NamedAtoms _ table -> case M.lookup compareString text table of
-                Nothing -> remember
-                Just (bytes, index) ->
-                  let textWork = textOccurrenceWork limits bytes
-                   in if textWork > available - 2
-                        then planChildren limits depth tag children stack rest state
-                        else if atomEmpty emptyTag second then reuse (2 + textWork) index else remember
-              NoNamedAtoms -> planChildren limits depth tag children stack rest state
-            _ -> remember
-          -- Check room for the whole shape before looking into it. Only an
-          -- already admitted name may skip the six descendant node charges.
-          compound inner bottom ctor elim cache first = case cache of
-            NoProofCache -> planChildren limits depth tag children stack rest state
-            _ -> case first of
-              VNode firstTag _ ->
-                if firstTag /= tag
-                  then planChildren limits depth tag children stack rest state
+                let textWork = if isIdx then 0 else bytes
+                 in if textWork > available - 6
+                      then AtomDescend rest
+                      else
+                        if not (eqString expected name)
+                          then remember
+                          else
+                            if atomEmpty emptyTag args && atomEmpty elim end
+                              then reuse (6 + textWork) index
+                              else AtomDescend rest
+          _ -> AtomDescend rest
+        ordinaryAtoms =
+          if (tag /= primitiveTag && tag /= nameTag && not isNamed) || not enoughRoom
+            then AtomDescend rest
+            else case boundedLength (min mEdges (mWork - 1)) children of
+              Left message -> AtomFail message
+              Right arity ->
+                if tag == primitiveTag && arity == 2
+                  then case children of
+                    [first, second] -> usePrimitive first second
+                    _ -> AtomDescend rest
                   else
-                    let record = planChildren limits depth tag children stack (EncodeComposition children : rest) state
-                     in case cache of
-                          LastProof key height size cost identity last ->
-                            let proofWork = subtreeOccurrenceWork limits size cost
-                             in if height
-                                  > maxDepth limits
-                                  - depth
-                                  + 1
-                                  || size
-                                  > maxNodes limits
-                                  - count
-                                  || size
-                                  - 1
-                                  > maxEdges limits
-                                  - edges
-                                  || proofWork
-                                  - 1
-                                  > available
-                                  then planChildren limits depth tag children stack rest state
-                                  else
-                                    if matchesProof tag inner bottom ctor emptyTag elim key children
-                                      then
-                                        let atoms =
-                                              AtomIds
-                                                nameTag
-                                                namePair
-                                                primitiveTag
-                                                opcodeTag
-                                                emptyTag
-                                                primitive
-                                                names
-                                                named
-                                                (ProofAtoms tag inner bottom ctor elim (Just last) cache)
-                                         in case charge limits (proofWork - 1) (PlanState symbols (Nodes keys entries count edges atoms pages) work) of
-                                              Left message -> PlanFailed message
-                                              Right next -> planId limits rest stack identity next
-                                      else record
-                          _ -> record
-              _ -> planChildren limits depth tag children stack rest state
-          tryProof inner bottom ctor elim previous cache = case children of
-            [first, end] -> case proofField inner bottom ctor first of
-              Nothing -> compound inner bottom ctor elim cache first
-              Just (name, args) -> case previous of
-                Nothing -> remember
-                Just (expected, bytes, index) ->
-                  let textWork = textOccurrenceWork limits bytes
-                   in if textWork > available - 6
-                        then planChildren limits depth tag children stack rest state
-                        else
-                          if not (eqString expected name)
-                            then remember
-                            else
-                              if atomEmpty emptyTag args && atomEmpty elim end
-                                then reuse (6 + textWork) index
-                                else planChildren limits depth tag children stack rest state
-            _ -> planChildren limits depth tag children stack rest state
-          ordinaryAtoms =
-            if (tag /= primitiveTag && tag /= nameTag && not isNamed) || not enoughRoom
-              then planChildren limits depth tag children stack rest state
-              else case boundedLength (min (maxEdges limits) (maxExpandedWork limits - 1)) children of
-                Left message -> PlanFailed message
-                Right arity ->
-                  if tag == primitiveTag && arity == 2
-                    then case children of
-                      [first, second] -> usePrimitive first second
-                      _ -> planChildren limits depth tag children stack rest state
-                    else
-                      if tag == nameTag && arity == 1
-                        then case children of
-                          [first] -> useName first
-                          _ -> planChildren limits depth tag children stack rest state
-                        else
-                          if isNamed && arity == 2
-                            then case children of
-                              [first, second] -> useNamed first second
-                              _ -> planChildren limits depth tag children stack rest state
-                            else planChildren limits depth tag children stack rest state
-       in case proofs of
-            ProofAtoms thenTag inner bottom ctor elim previous cache ->
-              if tag
-                == thenTag
-                && depth
-                <= maxDepth limits
-                - 4
-                && available
-                >= 6
-                && maxNodes limits
-                - count
-                >= 7
-                && maxEdges limits
-                - edges
-                >= 6
-                then tryProof inner bottom ctor elim previous cache
-                else ordinaryAtoms
-            NoProofAtoms -> ordinaryAtoms
+                    if tag == nameTag && arity == 1
+                      then case children of
+                        [first] -> useName first
+                        _ -> AtomDescend rest
+                      else
+                        if isNamed && arity == 2
+                          then case children of
+                            [first, second] -> useNamed first second
+                            _ -> AtomDescend rest
+                          else AtomDescend rest
+     in case proofs of
+          ProofAtoms thenTag inner bottom ctor elim previous cache ->
+            if tag
+              == thenTag
+              && depth
+              <= mDepth
+              - 4
+              && available
+              >= 6
+              && mNodes
+              - count
+              >= 7
+              && mEdges
+              - edges
+              >= 6
+              then tryProof inner bottom ctor elim previous cache
+              else ordinaryAtoms
+          NoProofAtoms -> ordinaryAtoms
 
--- Dispatch each pending task in one tail-recursive loop. Descending into
--- a child and closing its parent both return to this loop, including the
--- paths through the atom matcher and node interner. Work is still charged
--- on every input occurrence.
-planTasks :: Limits -> [EncodeTask] -> [Int] -> PlanState -> Either String ([Int], PlanState)
-planTasks limits tasks stack state = planLoop limits (PlanMore tasks stack state)
-
-planLoop limits progress = case progress of
-  PlanFailed message -> Left message
-  PlanFinished roots result -> Right (roots, result)
-  PlanMore pending values next ->
-    let step = advancePlan limits pending values next
-     in seq step (planLoop limits step)
-  PlanVisit depth value pending values next ->
-    let step = planOne limits depth value pending values next
-     in seq step (planLoop limits step)
-
-advancePlan :: Limits -> [EncodeTask] -> [Int] -> PlanState -> PlanProgress
-advancePlan limits tasks stack state = case tasks of
-  [] -> PlanFinished stack state
-  task : rest ->
-    let -- An atom remembered by the ordinary scheduler leaves its ID on the stack.
-        resume = case stack of
-          index : remaining -> planId limits tasks remaining index state
-          [] -> PlanFailed "binary encoder internal reference stack underflow"
-     in case task of
-          EncodeComposition children -> case (stack, state) of
-            (index : _, PlanState symbols (Nodes keys entries count edges saved pages) work) ->
-              let atoms = rememberComposition children index saved
-               in seq atoms (PlanMore rest stack (PlanState symbols (Nodes keys entries count edges atoms pages) work))
-            _ -> PlanFailed "binary reference stack underflow"
-          EncodeRemember tag children -> case (stack, state) of
-            (index : _, PlanState symbols (Nodes keys entries count edges saved pages) work) ->
-              let atoms = rememberAtom tag children index saved
-               in seq atoms (PlanMore rest stack (PlanState symbols (Nodes keys entries count edges atoms pages) work))
-            _ -> PlanFailed "binary reference stack underflow"
-          EncodeValues depth values -> case values of
-            [] -> PlanMore rest stack state
-            value : more ->
-              let ordinary = planOne limits depth value (EncodeValues depth more : rest) stack state
-               in case rest of
-                    EncodeClose _ n : _ ->
-                      if n >= 32 then planColumn limits depth values rest stack state else ordinary
-                    _ -> ordinary
-          EncodeClose tag 1 -> case stack of
-            child : restStack -> planEntry limits rest restStack (ENode tag [child]) state
-            [] -> PlanFailed "binary encoder internal reference stack underflow"
-          EncodeClose tag 2 -> case stack of
-            right : left : restStack -> planEntry limits rest restStack (ENode tag [left, right]) state
-            _ -> PlanFailed "binary encoder internal reference stack underflow"
-          EncodeClose tag arity -> case takeIds arity stack [] of
-            Left message -> PlanFailed message
-            Right (children, remaining) -> planEntry limits rest remaining (ENode tag children) state
-          EncodeEntry entry -> planEntry limits rest stack entry state
-          EncodeRight _ _ _ -> resume
-          EncodePair _ _ -> resume
-
--- Long columns often refer back to integer labels introduced by an
--- earlier table. Consume a run of already interned scalars, nullary tags
--- and unary integer tags without allocating an encoder task per child.
--- These shapes cannot update the atom caches. Misses and tight limits
--- return to planOne before forcing an inadmissible child.
-planColumn limits depth values rest stack (PlanState symbols nodes work) = case nodes of
-  Nodes (NodeIndex ints _ nullary short _) _ _ _ _ _ ->
-    let room = maxDepth limits - depth
-        budget = maxExpandedWork limits
-        -- Delay both directories until a run has already paid for its
-        -- slots. A miss hands control back to the ordinary scheduler,
-        -- so both indexes stay immutable for the lifetime of these IDs.
-        small = range 0 1023
-        intIds = V.fromList (map (\n -> keyLookupInt n ints) small)
-        intId n =
-          if n < 0 || n >= 1024
-            then keyLookupInt n ints
-            else V.at intIds (V.fromInt n)
-        tagged tag n = case shortNodeKey tag [intId n] of
-          Nothing -> 0 - 1
-          Just key -> keyLookupInt key short
-        column label =
-          let ids = V.fromList (map (tagged label) small)
-              walk pending acc used =
-                let current = PlanState symbols nodes used
-                 in case pending of
-                      [] -> PlanMore rest acc current
-                      value : more ->
-                        let ordinary = planOne limits depth value (EncodeValues depth more : rest) acc current
-                            reuse index cost =
-                              if index < 0
-                                then ordinary
-                                else
-                                  let next = used + cost
-                                   in seq next (walk more (index : acc) next)
-                            tagId tag ids cost = case shortNodeKey tag ids of
-                              Nothing -> ordinary
-                              Just key -> reuse (keyLookupInt key short) cost
-                         in if room < 1 || used > budget - 2
-                              then ordinary
-                              else case value of
-                                VInt n -> reuse (if used - work >= 1024 then intId n else keyLookupInt n ints) 1
-                                VNode tag children ->
-                                  if tag < 0 || tag >= 65536
-                                    then ordinary
-                                    else case children of
-                                      [] -> reuse (keyLookupInt tag nullary) 1
-                                      [VInt n] ->
-                                        if used - work < 1024 || n < 0 || n >= 1024
-                                          then tagId tag [keyLookupInt n ints] 2
-                                          else
-                                            if label < 0
-                                              then column tag pending acc used
-                                              else reuse (if tag == label then V.at ids (V.fromInt n) else tagged tag n) 2
-                                      _ -> ordinary
-                                _ -> ordinary
-           in walk
-     in column (0 - 1) values stack work
-
--- For a binary node, the admitted left ID travels with its pending close.
--- Each child still enters the depth, work and atom checks in source order.
--- A repeat can start only after two adjacent binary nodes have already
--- returned the same complete left ID. Derive a matcher from that ID in the
--- current document, while its admitted variable/proof slots still agree.
-data WireHead = WireHead Int Int Int (Value -> Bool)
-
-planRepeatedLeft limits depth outerTag value tasks stack identity state@(PlanState symbols nodes work) =
-  let ordinary = PlanVisit depth value tasks stack state
-      inspect count edges saved entries pages = case saved of
-        AtomIds nameTag namePair primitive _ empty _ names named (ProofAtoms t i b c e previous cache) ->
-          case cache of
-            LastProof key height size cost proofId (_, _, lastId) -> case previous of
-              Just (_, _, activeId) ->
-                let free tag =
-                      tag
-                        /= nameTag
-                        && tag
-                        /= primitive
-                        && tag
-                        /= t
-                        && (case named of NamedAtoms other _ -> tag /= other; NoNamedAtoms -> True)
-                    root tag matches node = case node of
-                      VNode actual fields -> actual == tag && matches fields
-                      _ -> False
-                    lookupName ordinal =
-                      IM.foldrWithKey
-                        ( \binding item rest -> case item of
-                            (hint, bytes, stored) ->
-                              if stored /= ordinal
-                                then rest
-                                else
-                                  let check fields = case fields of
-                                        [child] -> case atomNameFields namePair child of
-                                          Just (actual, text) ->
-                                            actual
-                                              == binding
-                                              && ( case text of
-                                                     VText label -> eqString hint label
-                                                     _ -> False
-                                                 )
-                                          Nothing -> False
-                                        _ -> False
-                                   in if bytes > 8192 then Nothing else Just (WireHead 3 4 (4 + textOccurrenceWork limits bytes) (root nameTag check))
+-- Single self-tail-recursive ST planner loop with inline nullarySmall and
+-- direct-slot fast paths for unary/binary closes (zero NodeStep boxing on
+-- ~67% of all node visits).
+planLoopST ::
+  forall s.
+  PlanLimits ->
+  SymStore s ->
+  NodeStore s ->
+  Int ->
+  Int ->
+  Value ->
+  [EncodeTask] ->
+  [Int] ->
+  Int ->
+  AtomIds ->
+  ST s (PlanLoopRes s)
+planLoopST pl ss ns mode depthOrId val tasks stack work atoms =
+  stBind
+    (stReturn ())
+    ( \_ -> case pl of
+        PlanLimits _ _ _ mNodes mEdges mDepth mWork _ -> case Strict2 depthOrId work of
+          Strict2 depthOrId work ->
+            if mode == 0
+              then case tasks of
+                [] -> stReturn (PlanOk stack work atoms ss ns)
+                task : rest -> case task of
+                  EncodeComposition children -> case stack of
+                    index : _ -> case StrictAtom (rememberComposition children index atoms) of
+                      StrictAtom nextAtoms -> planLoopST pl ss ns 0 0 dummyValue rest stack work nextAtoms
+                    [] -> stReturn (PlanErr "binary reference stack underflow")
+                  EncodeRemember tag children -> case stack of
+                    index : _ -> case StrictAtom (rememberAtom tag children index atoms) of
+                      StrictAtom nextAtoms -> planLoopST pl ss ns 0 0 dummyValue rest stack work nextAtoms
+                    [] -> stReturn (PlanErr "binary reference stack underflow")
+                  EncodeValues depth values -> case values of
+                    [] -> planLoopST pl ss ns 0 0 dummyValue rest stack work atoms
+                    value : more -> case rest of
+                      EncodeClose _ n : _ ->
+                        if n >= 32 && mDepth - depth >= 1 && work <= mWork - 2
+                          then case value of
+                            VInt _ ->
+                              stBind
+                                (planColumnST pl (mDepth - depth) work values stack work ns)
+                                ( \col -> case col of
+                                    ColDone acc used -> planLoopST pl ss ns 0 0 dummyValue rest acc used atoms
+                                    ColMiss missVal rem acc used ->
+                                      planLoopST pl ss ns 1 depth missVal (EncodeValues depth rem : rest) acc used atoms
+                                )
+                            VNode ctag cchildren ->
+                              let tryCol =
+                                    ctag
+                                      >= 0
+                                      && ctag
+                                      < 65536
+                                      && case cchildren of
+                                        [] -> True
+                                        child : moreChildren -> case child of
+                                          VInt _ -> case moreChildren of
+                                            [] -> True
+                                            _ -> False
+                                          _ -> False
+                               in if tryCol
+                                    then
+                                      stBind
+                                        (planColumnST pl (mDepth - depth) work values stack work ns)
+                                        ( \col -> case col of
+                                            ColDone acc used -> planLoopST pl ss ns 0 0 dummyValue rest acc used atoms
+                                            ColMiss missVal rem acc used ->
+                                              planLoopST pl ss ns 1 depth missVal (EncodeValues depth rem : rest) acc used atoms
+                                        )
+                                    else planLoopST pl ss ns 1 depth value (EncodeValues depth more : rest) stack work atoms
+                            _ -> planLoopST pl ss ns 1 depth value (EncodeValues depth more : rest) stack work atoms
+                          else planLoopST pl ss ns 1 depth value (EncodeValues depth more : rest) stack work atoms
+                      _ -> planLoopST pl ss ns 1 depth value (EncodeValues depth more : rest) stack work atoms
+                  EncodeClose tag 0 ->
+                    stBind
+                      (internNode0ST pl tag ns)
+                      ( \step -> case step of
+                          NodeStep idx ns1 ->
+                            if idx < 0
+                              then stReturn (PlanErr (planErrorText idx))
+                              else planLoopST pl ss ns1 2 idx dummyValue rest stack work atoms
+                      )
+                  EncodeClose tag 1 -> case stack of
+                    child : restStack ->
+                      stBind
+                        (internFlatNodeST pl tag 1 child (FNode1 tag child) ns)
+                        ( \step -> case step of
+                            NodeStep idx ns1 ->
+                              if idx < 0
+                                then stReturn (PlanErr (planErrorText idx))
+                                else planLoopST pl ss ns1 2 idx dummyValue rest restStack work atoms
                         )
-                        Nothing
-                        names
-                    build level ordinal =
-                      if level == 0
-                        then Nothing
-                        else
-                          if ordinal == proofId
-                            then
-                              ( if cost > 8192
-                                  then Nothing
-                                  else
-                                    Just
-                                      ( WireHead
-                                          height
-                                          size
-                                          (subtreeOccurrenceWork limits size cost)
-                                          (root t (matchesProof t i b c empty e key))
+                    [] -> stReturn (PlanErr "binary encoder internal reference stack underflow")
+                  EncodeClose tag 2 -> case stack of
+                    right : left : restStack ->
+                      let newest = if left > right then left else right
+                       in stBind
+                            (internFlatNodeST pl tag 2 newest (FNode2 tag left right) ns)
+                            ( \step -> case step of
+                                NodeStep idx ns1 ->
+                                  if idx < 0
+                                    then stReturn (PlanErr (planErrorText idx))
+                                    else planLoopST pl ss ns1 2 idx dummyValue rest restStack work atoms
+                            )
+                    _ -> stReturn (PlanErr "binary encoder internal reference stack underflow")
+                  EncodeClose tag 3 -> case stack of
+                    c : b : a : restStack ->
+                      let newest = max a (max b c)
+                       in stBind
+                            (internFlatNodeST pl tag 3 newest (FNode3 tag a b c) ns)
+                            ( \step -> case step of
+                                NodeStep idx ns1 ->
+                                  if idx < 0
+                                    then stReturn (PlanErr (planErrorText idx))
+                                    else planLoopST pl ss ns1 2 idx dummyValue rest restStack work atoms
+                            )
+                    _ -> stReturn (PlanErr "binary encoder internal reference stack underflow")
+                  EncodeClose tag arity -> case takeIds arity stack [] of
+                    Left message -> stReturn (PlanErr message)
+                    Right (children, remaining) ->
+                      let newest = case children of [] -> 0 - 1; x : xs -> maxIds x xs
+                       in stBind
+                            (internFlatNodeST pl tag arity newest (FNodeN tag arity children) ns)
+                            ( \step -> case step of
+                                NodeStep idx ns1 ->
+                                  if idx < 0
+                                    then stReturn (PlanErr (planErrorText idx))
+                                    else planLoopST pl ss ns1 2 idx dummyValue rest remaining work atoms
+                            )
+                  EncodeRight _ _ _ -> case stack of
+                    index : remaining -> planLoopST pl ss ns 2 index dummyValue tasks remaining work atoms
+                    [] -> stReturn (PlanErr "binary encoder internal reference stack underflow")
+                  EncodePair _ _ -> case stack of
+                    index : remaining -> planLoopST pl ss ns 2 index dummyValue tasks remaining work atoms
+                    [] -> stReturn (PlanErr "binary encoder internal reference stack underflow")
+              else
+                if mode == 2
+                  then case tasks of
+                    EncodeRight depth tag right : rest ->
+                      planLoopST pl ss ns 1 depth right (EncodePair tag depthOrId : rest) stack work atoms
+                    EncodePair tag left : rest -> case ns of
+                      NodeStore count edges fixedBits htUsed meta@(NodeMeta cap vals _ _ _ _ _ _ _) ->
+                        case StrictInt ((if left > depthOrId then left else depthOrId) + 1) of
+                          StrictInt ordinal ->
+                            if ordinal == count
+                              then
+                                if count < mNodes && 2 <= mEdges - edges && count < cap
+                                  then
+                                    stBind
+                                      (writeSTArray vals count (FNode2 tag left depthOrId))
+                                      ( \_ ->
+                                          case StrictInt (fixedBits + smallTagNodeBits tag) of
+                                            StrictInt nextFixed ->
+                                              case NodeStore (count + 1) (edges + 2) nextFixed htUsed meta of
+                                                ns1@(NodeStore _ _ _ _ _) -> planLoopST pl ss ns1 2 count dummyValue rest stack work atoms
                                       )
-                              )
-                            else case plannedEntry ordinal count entries pages of
-                              ENode tag fields ->
-                                if tag == nameTag
-                                  then lookupName ordinal
                                   else
-                                    if not (free tag)
-                                      then Nothing
-                                      else case fields of
-                                        [left, right] -> case build (level - 1) left of
-                                          Nothing -> Nothing
-                                          Just (WireHead lh ln lw lm) -> case build (level - 1) right of
-                                            Nothing -> Nothing
-                                            Just (WireHead rh rn rw rm) ->
-                                              let n = 1 + ln + rn
-                                                  w = 1 + lw + rw
-                                                  pair args = case args of
-                                                    [a, z] -> lm a && rm z
-                                                    _ -> False
-                                               in if n > 96 || w > 8192
-                                                    then Nothing
-                                                    else
-                                                      Just (WireHead (1 + max lh rh) n w (root tag pair))
-                                        _ -> Nothing
-                              _ -> Nothing
-                    start (WireHead h n w matches) =
-                      let scan d rest pending used =
-                            let resume = PlanVisit d rest pending stack (PlanState symbols nodes used)
-                                admit fields = case fields of
-                                  [a, z] ->
-                                    if matches a
-                                      then
-                                        let next = used + w + 1; childDepth = d + 1
-                                         in seq next (seq childDepth (scan childDepth z (EncodePair outerTag identity : pending) next))
-                                      else resume
-                                  _ -> resume
-                             in if d > maxDepth limits - h || w + 1 > maxExpandedWork limits - used
-                                  then resume
-                                  else case rest of VNode tag fields -> if tag == outerTag then admit fields else resume; _ -> resume
-                       in if n
-                            < 8
-                            || maxNodes limits
-                            - count
-                            < max 7 n
-                            || maxEdges limits
-                            - edges
-                            < max 6 (n - 1)
-                            || min (maxEdges limits) (maxExpandedWork limits - 1)
-                            < 2
-                            then ordinary
-                            else scan depth value tasks work
-                 in if activeId /= lastId || not (free outerTag)
-                      then ordinary
-                      else case build 5 identity of
-                        Just head -> start head
-                        Nothing -> ordinary
-              Nothing -> ordinary
-            _ -> ordinary
-        _ -> ordinary
-   in case nodes of Nodes _ entries count edges saved pages -> inspect count edges saved entries pages
-
-planId :: Limits -> [EncodeTask] -> [Int] -> Int -> PlanState -> PlanProgress
-planId limits tasks stack index state = planIdFor 24 limits tasks stack index state
-
--- Adjacent closes need neither an intermediate task nor another scheduling
--- round. Bound this mutual recursion independently of the admitted depth,
--- including on native backends without cross-function tail calls.
-planIdFor remaining limits tasks stack index state = case tasks of
-  EncodeRight depth tag right : rest ->
-    let pending = EncodePair tag index : rest
-        ordinary = PlanVisit depth right pending stack state
-     in case rest of
-          EncodePair outer previous : _ ->
-            if tag == outer && index == previous
-              then planRepeatedLeft limits depth tag right pending stack index state
-              else ordinary
-          _ -> ordinary
-  EncodePair tag left : rest ->
-    let entry = ENode tag [left, index]
-     in if remaining > 0
-          then planEntryFor (remaining - 1) limits rest stack entry state
-          else PlanMore (EncodeEntry entry : rest) stack state
-  EncodeClose tag 1 : rest ->
-    let entry = ENode tag [index]
-     in if remaining > 0
-          then planEntryFor (remaining - 1) limits rest stack entry state
-          else PlanMore (EncodeEntry entry : rest) stack state
-  _ -> PlanMore tasks (index : stack) state
-
-planOne :: Limits -> Int -> Value -> [EncodeTask] -> [Int] -> PlanState -> PlanProgress
-planOne limits depth value rest stack (PlanState symbols nodes work) =
-  if depth > maxDepth limits
-    then PlanFailed "binary graph depth limit exceeded"
-    else
-      if work >= maxExpandedWork limits
-        then PlanFailed "binary expanded-work limit exceeded"
-        else
-          let next = work + 1
-              charged = PlanState symbols nodes next
-           in seq
-                next
-                ( case value of
-                    VNode tag children ->
-                      if tag < 0 || tag > 2147483647
-                        then PlanFailed "binary constructor tag out of range"
-                        else
-                          if atomCandidate tag charged
-                            then tryAtom limits depth tag children stack rest charged
-                            else planChildren limits depth tag children stack rest charged
-                    VText text -> planText limits rest stack text charged
-                    VInt valueInt -> planEntry limits rest stack (EInt valueInt) charged
-                    VBits bits -> planEntry limits rest stack (EBits bits) charged
-                )
+                                    stBind
+                                      (admitNodeDirectST pl 2 (smallTagNodeBits tag) (FNode2 tag left depthOrId) ns)
+                                      ( \step -> case step of
+                                          NodeStep idx ns1 ->
+                                            if idx < 0
+                                              then stReturn (PlanErr (planErrorText idx))
+                                              else planLoopST pl ss ns1 2 idx dummyValue rest stack work atoms
+                                      )
+                              else
+                                stBind
+                                  (readSTArray vals ordinal)
+                                  ( \existing ->
+                                      let hit = case existing of FNode2 t x y -> t == tag && x == left && y == depthOrId; _ -> False
+                                       in if hit
+                                            then planLoopST pl ss ns 2 ordinal dummyValue rest stack work atoms
+                                            else
+                                              stBind
+                                                (internNode2HTST pl tag left depthOrId ns)
+                                                ( \step -> case step of
+                                                    NodeStep idx ns1 ->
+                                                      if idx < 0
+                                                        then stReturn (PlanErr (planErrorText idx))
+                                                        else planLoopST pl ss ns1 2 idx dummyValue rest stack work atoms
+                                                )
+                                  )
+                    EncodeClose tag 1 : rest -> case ns of
+                      NodeStore count edges fixedBits htUsed meta@(NodeMeta cap vals _ _ _ _ _ _ _) ->
+                        case StrictInt (depthOrId + 1) of
+                          StrictInt ordinal ->
+                            if ordinal == count
+                              then
+                                if count < mNodes && 1 <= mEdges - edges && count < cap
+                                  then
+                                    stBind
+                                      (writeSTArray vals count (FNode1 tag depthOrId))
+                                      ( \_ ->
+                                          case StrictInt (fixedBits + smallTagNodeBits tag) of
+                                            StrictInt nextFixed ->
+                                              case NodeStore (count + 1) (edges + 1) nextFixed htUsed meta of
+                                                ns1@(NodeStore _ _ _ _ _) -> planLoopST pl ss ns1 2 count dummyValue rest stack work atoms
+                                      )
+                                  else
+                                    stBind
+                                      (admitNodeDirectST pl 1 (smallTagNodeBits tag) (FNode1 tag depthOrId) ns)
+                                      ( \step -> case step of
+                                          NodeStep idx ns1 ->
+                                            if idx < 0
+                                              then stReturn (PlanErr (planErrorText idx))
+                                              else planLoopST pl ss ns1 2 idx dummyValue rest stack work atoms
+                                      )
+                              else
+                                stBind
+                                  (readSTArray vals ordinal)
+                                  ( \existing ->
+                                      let hit = case existing of FNode1 t x -> t == tag && x == depthOrId; _ -> False
+                                       in if hit
+                                            then planLoopST pl ss ns 2 ordinal dummyValue rest stack work atoms
+                                            else
+                                              stBind
+                                                (internNode1HTST pl tag depthOrId ns)
+                                                ( \step -> case step of
+                                                    NodeStep idx ns1 ->
+                                                      if idx < 0
+                                                        then stReturn (PlanErr (planErrorText idx))
+                                                        else planLoopST pl ss ns1 2 idx dummyValue rest stack work atoms
+                                                )
+                                  )
+                    _ -> planLoopST pl ss ns 0 0 dummyValue tasks (depthOrId : stack) work atoms
+                  else
+                    if depthOrId > mDepth
+                      then stReturn (PlanErr "binary graph depth limit exceeded")
+                      else
+                        if work >= mWork
+                          then stReturn (PlanErr "binary expanded-work limit exceeded")
+                          else case StrictInt (work + 1) of
+                            StrictInt nextWork -> case val of
+                              VNode tag children ->
+                                if tag < 0 || tag > 2147483647
+                                  then stReturn (PlanErr "binary constructor tag out of range")
+                                  else
+                                    let descend following =
+                                          let cap = min mEdges (mWork - 1)
+                                           in case StrictInt (depthOrId + 1) of
+                                                StrictInt childDepth ->
+                                                  if cap < 2
+                                                    then case boundedLength cap children of
+                                                      Left message -> stReturn (PlanErr message)
+                                                      Right arity ->
+                                                        planLoopST pl ss ns 0 0 dummyValue (EncodeValues childDepth children : EncodeClose tag arity : following) stack nextWork atoms
+                                                    else case children of
+                                                      [] ->
+                                                        if tag < 128
+                                                          then case ns of
+                                                            NodeStore _ _ _ _ (NodeMeta _ _ _ _ nullSmall _ _ _ _) ->
+                                                              stBind
+                                                                (readSTArray nullSmall tag)
+                                                                ( \found ->
+                                                                    if found >= 0
+                                                                      then planLoopST pl ss ns 2 found dummyValue following stack nextWork atoms
+                                                                      else
+                                                                        stBind
+                                                                          (internNode0ST pl tag ns)
+                                                                          ( \step -> case step of
+                                                                              NodeStep idx ns1 ->
+                                                                                if idx < 0
+                                                                                  then stReturn (PlanErr (planErrorText idx))
+                                                                                  else planLoopST pl ss ns1 2 idx dummyValue following stack nextWork atoms
+                                                                          )
+                                                                )
+                                                          else
+                                                            stBind
+                                                              (internNode0ST pl tag ns)
+                                                              ( \step -> case step of
+                                                                  NodeStep idx ns1 ->
+                                                                    if idx < 0
+                                                                      then stReturn (PlanErr (planErrorText idx))
+                                                                      else planLoopST pl ss ns1 2 idx dummyValue following stack nextWork atoms
+                                                              )
+                                                      [a] ->
+                                                        planLoopST pl ss ns 1 childDepth a (EncodeClose tag 1 : following) stack nextWork atoms
+                                                      [a, b] ->
+                                                        planLoopST pl ss ns 1 childDepth a (EncodeRight childDepth tag b : following) stack nextWork atoms
+                                                      _ : _ : _ : more ->
+                                                        if cap == 2
+                                                          then stReturn (PlanErr "binary list count limit exceeded")
+                                                          else case boundedLengthAt cap 3 more of
+                                                            Left message -> stReturn (PlanErr message)
+                                                            Right arity ->
+                                                              planLoopST pl ss ns 0 0 dummyValue (EncodeValues childDepth children : EncodeClose tag arity : following) stack nextWork atoms
+                                     in if atomCandidateTag tag atoms
+                                          then case ns of
+                                            NodeStore count edges _ _ _ -> case tryAtomDecision pl depthOrId tag children tasks count edges nextWork atoms of
+                                              AtomFail message -> stReturn (PlanErr message)
+                                              AtomReuse idx reusedWork nextAtoms ->
+                                                planLoopST pl ss ns 2 idx dummyValue tasks stack reusedWork nextAtoms
+                                              AtomDescend following -> descend following
+                                          else descend tasks
+                              VText text ->
+                                stBind
+                                  (internTextST pl text nextWork ss ns)
+                                  ( \step -> case step of
+                                      TextStep idx textWork ss1 ns1 ->
+                                        if idx < 0
+                                          then stReturn (PlanErr (planErrorText idx))
+                                          else planLoopST pl ss1 ns1 2 idx dummyValue tasks stack textWork atoms
+                                  )
+                              VInt valueInt ->
+                                stBind
+                                  (internIntST pl valueInt ns)
+                                  ( \step -> case step of
+                                      NodeStep idx ns1 ->
+                                        if idx < 0
+                                          then stReturn (PlanErr (planErrorText idx))
+                                          else planLoopST pl ss ns1 2 idx dummyValue tasks stack nextWork atoms
+                                  )
+                              VBits bits ->
+                                stBind
+                                  (internBitsST pl bits ns)
+                                  ( \step -> case step of
+                                      NodeStep idx ns1 ->
+                                        if idx < 0
+                                          then stReturn (PlanErr (planErrorText idx))
+                                          else planLoopST pl ss ns1 2 idx dummyValue tasks stack nextWork atoms
+                                  )
+    )
 
 zigzag :: Int -> Int
 zigzag value = xorInt (shiftLInt value 1) (shiftRInt value 63)
@@ -1932,11 +3414,9 @@ encodeRootBoundedChecked = encodeRootCheckedWith NoAtomIds
 encodeRootCheckedWith initial limits aggregate schema roots =
   if schema < 0 || schema > 2147483647
     then ioReturn (Left "binary schema ID out of range")
-    else case planRootsWith initial limits aggregate roots of
+    else case planLayoutRootsWith initial limits aggregate roots of
       Left message -> ioReturn (Left message)
-      Right (tables, _) -> case layout limits tables of
-        Left message -> ioReturn (Left message)
-        Right geometry -> encodeTablesOwned schema geometry tables
+      Right (PlannedTables geometry tables) -> encodeTablesOwned schema geometry tables
 
 encodeChecked :: Limits -> Int -> [Value] -> IO (Either String ByteArray)
 encodeChecked = encodeCheckedWith NoAtomIds
@@ -1944,11 +3424,9 @@ encodeChecked = encodeCheckedWith NoAtomIds
 encodeCheckedWith initial limits schema roots =
   if schema < 0 || schema > 2147483647
     then ioReturn (Left "binary schema ID out of range")
-    else case planWith initial limits roots of
+    else case planLayoutWith initial limits roots of
       Left message -> ioReturn (Left message)
-      Right tables -> case layout limits tables of
-        Left message -> ioReturn (Left message)
-        Right geometry -> encodeTablesOwned schema geometry tables
+      Right (PlannedTables geometry tables) -> encodeTablesOwned schema geometry tables
 
 -- The owned encoder retains a partially filled byte across fields without
 -- CPS closures or IO tuples by packing (byteIndex, usedBits, pendingByte)
@@ -2355,7 +3833,6 @@ symbolChunks symbols tailChunks = case symbols of
   [] -> tailChunks
   Symbol text size : rest -> zeroSmall (varBytes size) : text : symbolChunks rest tailChunks
 
--- Symbol prefixes begin on a byte boundary in the completed owned layout.
 putOwnedSymbolSizes :: ByteArray -> Int -> [Symbol] -> IO Int
 putOwnedSymbolSizes bytes bytePos symbols = case symbols of
   [] -> ioReturn (bytePos * 8)
