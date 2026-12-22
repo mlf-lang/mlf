@@ -17,6 +17,8 @@
 --   6. Bootstrap.NCG.MachO.symbols (Binary.groupSymbols / assignSymbolNumbers)
 --   7. Bootstrap.NCG.Defer.analyzeDefer (DAG + positive/negative cyclic Tarjan SCC)
 --   8. Real Arm64.Lower.deferKindFor & X86_64.Lower.deferKind on long blocks
+--   9. Bootstrap.Native.Specialize.specialize on 150k straight-line ops,
+--      50k LCall/mlf_field fallbacks, and 10k mlf_env_set initialization
 -- Compiled directly by emlf (--emit-object) and run under a 2 MiB C stack limit so
 -- any non-tail / lazy-continuation stack growth fails closed in CI.
 module Main where
@@ -42,6 +44,7 @@ import qualified Bootstrap.NCG.X86_64.Machine as X64M
 import qualified Bootstrap.NCG.X86_64.MachineVerify as Verify
 import Bootstrap.NCG.X86_64.Physical
 import Bootstrap.Native.LowIR
+import qualified Bootstrap.Native.Specialize as Specialize
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
@@ -149,6 +152,48 @@ mkDeferChain i lastIdx acc =
       let blk = Defer.DeferBlock i 0 False True True False 0 0 [addInt i 1]
           next = blk : acc
        in seq blk (seq next (mkDeferChain (subInt i 1) lastIdx next))
+
+mkSpecializeBody :: Int -> [LowInst] -> [LowInst]
+mkSpecializeBody n acc =
+  if ltInt n 1
+    then acc
+    else
+      let dest = addInt n 2
+          item =
+            if eqInt (remInt n 2) 0
+              then LBin dest LPtr LAdd (LReg 0) (LImm 8)
+              else LStore LI64 (LImm 1) (LReg 0) 0
+          next = item : acc
+          n' = subInt n 1
+       in seq dest (seq item (seq next (seq n' (mkSpecializeBody n' next))))
+
+mkSpecializeCalls :: Int -> [LowInst] -> [LowInst]
+mkSpecializeCalls n acc =
+  if ltInt n 1
+    then acc
+    else
+      let dest = addInt n 2
+          tag = remInt n 3
+          item =
+            if eqInt tag 1
+              then LCall [(dest, LGc)] (LSymbol "mlf_field") [(LGc, LReg 0), (LI64, LReg 1)]
+              else
+                if eqInt tag 2
+                  then LCall [(dest, LGc)] (LSymbol "unknown_helper") [(LGc, LReg 0)]
+                  else LCopy dest LGc (LReg 0)
+          next = item : acc
+          n' = subInt n 1
+       in seq dest (seq item (seq next (seq n' (mkSpecializeCalls n' next))))
+
+mkEnvSetChain :: Int -> Int -> [LowInst] -> [LowInst]
+mkEnvSetChain env i acc =
+  if ltInt i 0
+    then acc
+    else
+      let item = LCall [] (LSymbol "mlf_env_set") [(LPtr, LReg env), (LI64, LImm i), (LGc, LReg 0)]
+          next = item : acc
+          i' = subInt i 1
+       in seq item (seq next (seq i' (mkEnvSetChain env i' next)))
 
 expectRight :: String -> Either String () -> Int
 expectRight label res = case res of
@@ -371,6 +416,63 @@ probeX86RealDefer n =
         _ -> panic "x86-real-defer-win64: expected NoDefer"
    in if eqInt (addInt (addInt cS cM) (addInt cC cW)) 4 then 1 else 0
 
+probeSpecializeRewrite :: Int
+probeSpecializeRewrite =
+  let bodyCount = 150000
+      bodyFn =
+        LowFunction
+          "unit_body_probe"
+          False
+          [(0, LPtr)]
+          [LGc]
+          [LowBlock 0 [] (mkSpecializeBody bodyCount []) (LRet [LImm 1])]
+      cBody = case Specialize.specialize bodyFn of
+        LowFunction _ _ _ _ [LowBlock 0 [] outOps (LRet [LImm 1])] ->
+          expectEq "specialize-150k-len" (L.length outOps) bodyCount
+        _ -> panic "specialize-150k: unexpected block shape"
+      callCount = 50000
+      callFn =
+        LowFunction
+          "call_fallback_probe"
+          False
+          [(0, LGc), (1, LI64)]
+          [LGc]
+          [LowBlock 0 [] (mkSpecializeCalls callCount []) (LRet [LReg 0])]
+      cCalls = case Specialize.specialize callFn of
+        LowFunction _ _ _ _ [LowBlock 0 [] outOps (LRet [LReg 0])] ->
+          let cLen = expectEq "specialize-50k-calls-len" (L.length outOps) callCount
+              cHead = case outOps of
+                LCall [(3, LGc)] (LSymbol name) [(LGc, LReg 0), (LI64, LReg 1)] : _ ->
+                  if eqString name "mlf.field"
+                    then 1
+                    else panic ("specialize-50k-calls: expected mlf.field, got " ++ name)
+                _ -> panic "specialize-50k-calls: unexpected head op"
+           in if eqInt (addInt cLen cHead) 2 then 1 else 0
+        _ -> panic "specialize-50k-calls: unexpected block shape"
+      envSize = 10000
+      envOps =
+        LCall [(2, LPtr)] (LSymbol "mlf_env_new") [(LI64, LImm envSize)]
+          : mkEnvSetChain 2 (subInt envSize 1) []
+      envFn =
+        LowFunction
+          "env_init_probe"
+          False
+          [(0, LGc)]
+          [LGc]
+          [LowBlock 0 [] envOps (LRet [LReg 0])]
+      cEnv = case Specialize.specialize envFn of
+        LowFunction _ _ _ _ [LowBlock 0 [] outOps (LRet [LReg 0])] ->
+          let cLen = expectEq "specialize-10k-env-len" (L.length outOps) (addInt envSize 2)
+              cHead = case outOps of
+                LCall [(2, LPtr)] (LSymbol newName) [(LI64, LImm _)] : LStore LGc (LReg 0) (LReg 2) 8 : _ ->
+                  if eqString newName "mlf_env_new"
+                    then 1
+                    else panic ("specialize-10k-env: expected mlf_env_new, got " ++ newName)
+                _ -> panic "specialize-10k-env: unexpected env init ops"
+           in if eqInt (addInt cLen cHead) 2 then 1 else 0
+        _ -> panic "specialize-10k-env: unexpected block shape"
+   in if eqInt (addInt cBody (addInt cCalls cEnv)) 3 then 1 else 0
+
 runProbe :: Int -> IO ()
 runProbe n =
   let c1 = expectRight "sysv-0" (Verify.verifyStackSaved ABISysV64 0 False (XLabel 0 : mkNops n [XRet]))
@@ -393,9 +495,10 @@ runProbe n =
       c14 = probeDeferAnalyze
       c15 = probeArm64RealDefer n
       c16 = probeX86RealDefer n
+      c17 = probeSpecializeRewrite
       t1 = addInt (addInt (addInt c1 c2) (addInt c3 c4)) (addInt (addInt c5 c6) (addInt c7 c8))
       t2 = addInt (addInt (addInt c9 c10) (addInt c11 c12)) (addInt (addInt c13 c14) (addInt c15 c16))
-      total = addInt t1 t2
+      total = addInt (addInt t1 t2) c17
    in seq total (printInt (addInt n total))
 
 main :: IO ()
