@@ -99,10 +99,13 @@ recursiveValues :: IntMap Link
 recursiveValues = IM.insert 1 (Link recursiveValues) (IM.singleton 2 (Link recursiveValues))
 
 semantics = do
-  let partial = IntMap (IntMapBin 2 43 (IntMapTip 42 (panic "traversal demanded value")) (panic "traversal demanded right branch"))
-  expect (L.head (IM.keys partial) == 42) "keys retains lazy tail and stored value"
-  expect (L.fst (L.head (IM.toList partial)) == 42) "toList retains lazy tail and stored value"
-  expect (L.length (L.take 1 (IM.elems partial)) == 1) "elems retains lazy tail and stored value"
+  -- IntMapBin keeps a strict tree spine while stored values and traversal
+  -- list tails remain lazy.
+  let partial = IntMap (IntMapBin 2 43 (IntMapTip 42 (panic "traversal demanded left value")) (IntMapTip 43 (panic "traversal demanded right branch value")))
+  expect (IM.valid partial) "strict-spine partial Patricia map with lazy values is valid"
+  expect (L.head (IM.keys partial) == 42) "keys retains strict-spine lazy tail and stored values"
+  expect (L.fst (L.head (IM.toList partial)) == 42) "toList retains strict-spine lazy tail and stored values"
+  expect (L.length (L.take 1 (IM.elems partial)) == 1) "elems retains strict-spine lazy tail and stored values"
   expect (IM.valid IM.empty && IM.size IM.empty == 0) "empty Patricia map"
   let one = IM.singleton 1 (panic "singleton forced a value")
   expect (IM.valid one && IM.size one == 1) "singleton keeps values lazy"
