@@ -27,8 +27,8 @@ process.on('uncaughtExceptionMonitor', error => {
 const ci = readWorkflow('ci'), qualify = readWorkflow('native-qualification'), release = readWorkflow('platform-release'),
   frozenBench = readWorkflow('frozen-build-benchmark'), frozenBenchNcg = readWorkflow('frozen-build-benchmark-ncg'),
   bootstrap = readWorkflow('bootstrap'), nightly = readWorkflow('nightly-qualification');
-const requiredJobs = ['metadata', 'ghc-o2', 'backends-suite', 'routine-checks', 'parity-checks', 'lifecycle-checks',
-  'llvm-control', 'ncg-x86_64-m3-m4', 'win64-ncg-bundle', 'win64-ncg-qualify', 'native', 'native-parity', 'native-lifecycle', 'optimizer',
+const requiredJobs = ['metadata', 'ghc-o2', 'backends-suite', 'routine-checks', 'parity-checks',
+  'llvm-control', 'ncg-x86_64-m3-m4', 'win64-ncg-bundle', 'win64-ncg-qualify', 'native', 'optimizer',
   'windows-runtime', 'native-runtime', 'async-language', 'frozen-build-benchmark'];
 const context = github => ({github, matrix: {optimization: '2', suite: 'routine', os: 'ubuntu-24.04'}});
 

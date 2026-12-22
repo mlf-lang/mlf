@@ -70,12 +70,10 @@ FAMILY_SECONDS = {
     "target-validation": 2,
     "tree-workload": 22,
 }
-# With 4 parallel workers per shard under GHC O2, 4 shards balance all 53
-# families well below the ~18m optimizer critical path while keeping PR CI
-# inside GitHub's 20-runner concurrent pool. Offsets reflect start delays of
-# shard 2 (after parity-checks) and shard 3 (after lifecycle-checks) in
-# sequential family-second units.
-CAMPAIGN_SECONDS = (0, 1200, 400, 0)
+# With 4 parallel workers per shard under GHC O2, 3 balanced shards cover all
+# 53 families in ~7-8m each, staying well below the Frozen cold build gate
+# while keeping total PR/MQ concurrency comfortably inside GitHub's 20-runner cap.
+CAMPAIGN_SECONDS = (0, 0, 0)
 BACKENDS = ("interpreter", "llvm")
 SUPPORTED_NATIVE_BACKENDS = ("llvm", "mlf-ncg")
 DEFAULT_MAX_WORKERS = 4
