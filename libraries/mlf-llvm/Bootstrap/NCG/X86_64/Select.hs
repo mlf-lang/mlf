@@ -367,13 +367,25 @@ selectInst aliases body@(Body tmp _) i = case i of
   LStore ty x base offset ->
     let w = if bitWidth ty == 1 then 8 else bitWidth ty
         ptr = resolve aliases base
-     in case input tmp ty (resolve aliases x) of
+        resolvedX = resolve aliases x
+        normal = case input tmp ty resolvedX of
           Input a code ->
             let store b n = Store w a b n
-                normal = expand body (L.append code (address (tmp - 1) ptr offset (\b n -> [store b n])))
+                fallback = expand body (L.append code (address (tmp - 1) ptr offset (\b n -> [store b n])))
              in case (ptr, code) of
-                  (LReg v, []) -> if fitsImm32 offset then single body (store (VInt v) offset) else normal
-                  _ -> normal
+                  (LReg v, []) -> if fitsImm32 offset then single body (store (VInt v) offset) else fallback
+                  _ -> fallback
+     in case operand ty resolvedX of
+          Literal imm ->
+            if fitsStoreImm w imm
+              then case ptr of
+                LReg v ->
+                  if fitsImm32 offset
+                    then single body (StoreImm w (VInt v) offset imm)
+                    else expand body (address tmp ptr offset (\b n -> [StoreImm w b n imm]))
+                _ -> expand body (address tmp ptr offset (\b n -> [StoreImm w b n imm]))
+              else normal
+          _ -> normal
   LAlloca dst bytes align -> single body (FrameIndex (VInt dst) bytes align)
   LCall results fn args -> single body (Call results (operand LPtr (resolve aliases fn)) (L.map (argument aliases) args))
 

@@ -339,6 +339,57 @@ cases =
         XLabel 2,
         XRet
       ]
+    ),
+    ( "pr_b3d1_rbp_mem_ops",
+      [ XLeaIdx rax rbx rbp 8 0,
+        XLeaIdx rbp rbp rbp 8 0,
+        XLeaIdx r10 r13 rbp 4 (0 - 8),
+        XLeaIdx r12 r12 rbp 8 0,
+        XLeaIdx r13 r13 rbp 8 16,
+        XLeaIdx rax r12 r13 4 0,
+        XMovZX8 (E 0) (E 5),
+        XMovZX8 (E 5) (E 5),
+        XMovZX8 rax (E 5),
+        XMovSX8 (E 0) (E 5),
+        XMovSX8 rbp (E 5),
+        XStore 8 (E 5) rbp 0,
+        XSetCC CE (E 5),
+        XCallReg rbp,
+        XJmpReg rbp,
+        XStoreImm 64 rbp 0 (0 - 2147483648),
+        XStoreImm 64 rbp 8 2147483647,
+        XStoreImm 64 r12 0 42,
+        XStoreImm 64 r13 0 (0 - 1),
+        XStoreImm 32 rbp 0 0x80000000,
+        XStoreImm 32 r12 0 0x80000000,
+        XStoreImm 16 rbp 0 0xffff,
+        XStoreImm 16 r13 0 0xffff,
+        XStoreImm 8 rbp 0 0xff,
+        XStoreImm 8 r12 0 0xff,
+        XStoreImm 8 r13 0 0xff,
+        XCmpRM r11 r10 8,
+        XCmpRM rax rbp 0,
+        XCmpRM r12 r12 0,
+        XCmpRM r13 r13 0,
+        XCmpRM rbx rsp 16,
+        XCmpRM rbp r12 0,
+        XCmpRM r12 r13 8,
+        XSubRM rcx r10 16,
+        XSubRM rbp rbp 0,
+        XSubRM r12 r12 0,
+        XSubRM r13 r13 0,
+        XSubRM rax rsp 8,
+        XSubRM r12 rbp 0,
+        XSubRM r13 r12 16,
+        XOrMR r10 0 r11,
+        XOrMR rbp 0 rax,
+        XOrMR r12 0 r12,
+        XOrMR r13 0 r13,
+        XOrMR rsp 16 rbx,
+        XOrMR r12 8 r13,
+        XOrMR r13 0 rbp,
+        XRet
+      ]
     )
   ]
 
@@ -434,6 +485,10 @@ checkRejects =
       E.encode (XStore 8 rax rsp 0) 0,
       E.encode (XStoreImm 64 rsp 0 2147483648) 0,
       E.encode (XStoreImm 12 rsp 0 0) 0,
+      E.encode (XCmpRM (E 0) r10 8) 0,
+      E.encode (XSubRM rcx (E 10) 16) 0,
+      E.encode (XOrMR (E 10) 0 r11) 0,
+      E.encode (XOrMR r10 0 (E 11)) 0,
       E.encode (XMovqToXmm rax (XMM 0)) 0,
       E.encode (XMovqFromXmm (XMM 0) rax) 0,
       E.encode (XJmp 0) 2147483648,
@@ -542,6 +597,45 @@ checkByteArrayAndConsecutive =
                     pre <- readByteArray buf (pad - 1)
                     if pre /= 0xaa then panic "writeCodeToByteArray clobbered prefix byte" else ioReturn ()
 
+-- Exact raw-byte and instSize verification for PR-B3d-1 RBP, BPL, SIB,
+-- StoreImm boundary, and x86-64-v2 memory-operand ALU encodings.
+checkPrB3d1Encodings :: Bool
+checkPrB3d1Encodings =
+  let eqBytes a b = case (a, b) of
+        ([], []) -> True
+        (x : xs, y : ys) -> x == y && eqBytes xs ys
+        _ -> False
+      check (inst, want) = case E.encodeBytes inst 0 of
+        Right got -> eqBytes got want && L.length got == instSize inst
+        Left _ -> False
+   in L.all
+        check
+        [ (XMovZX8 (E 0) (E 5), [0x40, 0x0f, 0xb6, 0xc5]),
+          (XMovSX8 (E 0) (E 5), [0x40, 0x0f, 0xbe, 0xc5]),
+          (XStore 8 (E 5) rbp 0, [0x40, 0x88, 0x6d, 0x00]),
+          (XSetCC CE (E 5), [0x40, 0x0f, 0x94, 0xc5]),
+          (XLeaIdx rax rbx rbp 8 0, [0x48, 0x8d, 0x04, 0xeb]),
+          (XLeaIdx r12 r12 rbp 8 0, [0x4d, 0x8d, 0x24, 0xec]),
+          (XLeaIdx r13 r13 rbp 8 16, [0x4d, 0x8d, 0x6c, 0xed, 0x10]),
+          (XLeaIdx rax r12 r13 4 0, [0x4b, 0x8d, 0x04, 0xac]),
+          (XCallReg rbp, [0xff, 0xd5]),
+          (XJmpReg rbp, [0xff, 0xe5]),
+          (XCmpRM r11 r10 8, [0x4d, 0x3b, 0x5a, 0x08]),
+          (XCmpRM rbp r12 0, [0x49, 0x3b, 0x2c, 0x24]),
+          (XCmpRM r12 r13 8, [0x4d, 0x3b, 0x65, 0x08]),
+          (XSubRM rcx r10 16, [0x49, 0x2b, 0x4a, 0x10]),
+          (XSubRM r12 rbp 0, [0x4c, 0x2b, 0x65, 0x00]),
+          (XSubRM r13 r12 16, [0x4d, 0x2b, 0x6c, 0x24, 0x10]),
+          (XOrMR r10 0 r11, [0x4d, 0x09, 0x1a]),
+          (XOrMR r12 8 r13, [0x4d, 0x09, 0x6c, 0x24, 0x08]),
+          (XOrMR r13 0 rbp, [0x49, 0x09, 0x6d, 0x00]),
+          (XStoreImm 64 rbp 0 (0 - 2147483648), [0x48, 0xc7, 0x45, 0x00, 0x00, 0x00, 0x00, 0x80]),
+          (XStoreImm 32 r12 0 0x80000000, [0x41, 0xc7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x80]),
+          (XStoreImm 16 r13 0 0xffff, [0x66, 0x41, 0xc7, 0x45, 0x00, 0xff, 0xff]),
+          (XStoreImm 8 r12 0 0xff, [0x41, 0xc6, 0x04, 0x24, 0xff]),
+          (XStoreImm 8 r13 0 0xff, [0x41, 0xc6, 0x45, 0x00, 0xff])
+        ]
+
 -- Emit a real ELF64 EM_X86_64 object using Bootstrap.NCG.ELF, exercising:
 --   * local RipRel32 -> stays LEA (0x8d) + R_X86_64_PC32
 --   * external RipRel32 -> rewritten to MOV (0x8b) + R_X86_64_REX_GOTPCRELX
@@ -578,7 +672,8 @@ emitRealElf =
         o2 <- ELF.addX86_64Positioned "mlf.parts.pair" Local pPriv o1
         o3 <- ELF.addX86_64Positioned "call_priv_dual" Exported pCall o2
         o4 <- ELF.addX86_64Positioned "bump_batch" Exported pBump o3
-        o5 <- ELF.addX86_64Static (Static "local_ro" Local ReadOnly 8 [Pointer "exported_fn" (0 - 16)]) o4
+        oRbp <- ELF.addX86_64Function "rbp_got" Exported [XLeaSym rbp "ext_rbp_sym", XRet] o4
+        o5 <- ELF.addX86_64Static (Static "local_ro" Local ReadOnly 8 [Pointer "exported_fn" (0 - 16)]) oRbp
         o6 <- ELF.addX86_64Static (Static "exported_ro" Exported ReadOnly 8 [Pointer "local_helper" 8, Pointer "ext_data" 0]) o5
         ELF.addX86_64Static (Static "rw_state" Local Writable 8 [Pointer "local_ro" 0, Word64 0x1122334455667788]) o6
    in case built of
@@ -614,6 +709,64 @@ emitRealElf =
           case oobRes of
             Left _ -> ioReturn ()
             Right _ -> panic "ELF x86_64 accepted out-of-bounds RipRel32 fixup"
+          -- Verify ELF GOT rewrite for `lea rbp, [rip+ext_rbp_sym]` structurally in
+          -- .text, .rela.text, .symtab, and .strtab (not via a whole-file byte scan).
+          case ELF.addX86_64Function "rbp_got" Exported [XLeaSym rbp "ext_rbp_sym", XRet] ELF.emptyX86_64Object of
+            Left err -> panic ("rbp_got build failed: " ++ err)
+            Right rbpObj -> do
+              rbpRes <- ELF.x86_64ObjectBytes rbpObj
+              case rbpRes of
+                Left err -> panic ("rbp_got encode failed: " ++ err)
+                Right rbpBytes -> do
+                  len <- lengthByteArray rbpBytes
+                  let readLE off count acc shift =
+                        if count == 0
+                          then ioReturn acc
+                          else do
+                            b <- readByteArray rbpBytes off
+                            readLE (off + 1) (count - 1) (orInt acc (shiftLInt b shift)) (shift + 8)
+                      readU32LE off = readLE off 4 0 0
+                      readU64LE off = readLE off 8 0 0
+                      checkBytesAt off ps = case ps of
+                        [] -> ioReturn True
+                        b : rest -> do
+                          got <- readByteArray rbpBytes off
+                          if got == b then checkBytesAt (off + 1) rest else ioReturn False
+                      checkCStr off idx want =
+                        if idx >= stringLength want
+                          then do
+                            nul <- readByteArray rbpBytes (off + idx)
+                            ioReturn (nul == 0)
+                          else do
+                            got <- readByteArray rbpBytes (off + idx)
+                            if got == stringCodeAt want idx
+                              then checkCStr off (idx + 1) want
+                              else ioReturn False
+                  shoff <- readU64LE 40
+                  if shoff + 11 * 64 > len
+                    then panic "rbp_got ELF section headers out of bounds"
+                    else ioReturn ()
+                  textOff <- readU64LE (shoff + 1 * 64 + 24)
+                  textSz <- readU64LE (shoff + 1 * 64 + 32)
+                  relaOff <- readU64LE (shoff + 5 * 64 + 24)
+                  relaSz <- readU64LE (shoff + 5 * 64 + 32)
+                  symOff <- readU64LE (shoff + 8 * 64 + 24)
+                  symSz <- readU64LE (shoff + 8 * 64 + 32)
+                  strOff <- readU64LE (shoff + 9 * 64 + 24)
+                  textOk <-
+                    if textSz == 8
+                      then checkBytesAt textOff [0x48, 0x8b, 0x2d, 0x00, 0x00, 0x00, 0x00, 0xc3]
+                      else ioReturn False
+                  rOff <- readU64LE relaOff
+                  rInfo <- readU64LE (relaOff + 8)
+                  rAdd <- readU64LE (relaOff + 16)
+                  let rType = andInt rInfo 0xffffffff
+                      rSym = unsignedShiftRInt rInfo 32
+                  stName <- if rSym * 24 + 4 <= symSz then readU32LE (symOff + rSym * 24) else ioReturn (0 - 1)
+                  symOk <- if stName >= 0 then checkCStr (strOff + stName) 0 "ext_rbp_sym" else ioReturn False
+                  if textOk && relaSz == 24 && rOff == 3 && rType == 42 && rAdd == (0 - 4) && symOk
+                    then ioReturn ()
+                    else panic "ELF x86_64 structural GOT rewrite verification failed for XLeaSym rbp"
           written <- ELF.writeX86_64Object "elf_real.o" obj
           case written of
             Left err -> panic ("writeX86_64Object failed: " ++ err)
@@ -692,17 +845,20 @@ main =
     else
       if L.not checkRejects
         then panic "Rejection self-check failed"
-        else do
-          checkByteArrayAndConsecutive
-          emitRealElf
-          emitRealCoff
-          case L.mapM emitCase cases of
-            Left err -> panic err
-            Right encLines -> case Pipeline.runAll of
-              Left err -> panic err
-              Right pipeCodes -> case L.mapM (\(n, c) -> emitCodeLine n c) pipeCodes of
+        else
+          if L.not checkPrB3d1Encodings
+            then panic "PR-B3d-1 raw byte/instSize self-check failed"
+            else do
+              checkByteArrayAndConsecutive
+              emitRealElf
+              emitRealCoff
+              case L.mapM emitCase cases of
                 Left err -> panic err
-                Right pipeLines -> do
-                  writeFile "cases.txt" (concatStringList (L.map (\l -> l ++ "\n") encLines))
-                  writeFile "pipeline.txt" (concatStringList (L.map (\l -> l ++ "\n") pipeLines))
-                  putStrLn ("Encoded " ++ showInt (L.length cases) ++ " oracle groups and " ++ showInt (L.length pipeCodes) ++ " pipeline functions")
+                Right encLines -> case Pipeline.runAll of
+                  Left err -> panic err
+                  Right pipeCodes -> case L.mapM (\(n, c) -> emitCodeLine n c) pipeCodes of
+                    Left err -> panic err
+                    Right pipeLines -> do
+                      writeFile "cases.txt" (concatStringList (L.map (\l -> l ++ "\n") encLines))
+                      writeFile "pipeline.txt" (concatStringList (L.map (\l -> l ++ "\n") pipeLines))
+                      putStrLn ("Encoded " ++ showInt (L.length cases) ++ " oracle groups and " ++ showInt (L.length pipeCodes) ++ " pipeline functions")

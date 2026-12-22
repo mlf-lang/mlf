@@ -10,14 +10,19 @@
 
 module Main where
 
+import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.NCG.Arm64.Frame as Frame
 import qualified Bootstrap.NCG.Arm64.Lower as A
 import qualified Bootstrap.NCG.COFF as COFF
 import qualified Bootstrap.NCG.ELF as ELF
 import qualified Bootstrap.NCG.MachO as O
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.X86_64.Alloc as X86Alloc
+import qualified Bootstrap.NCG.X86_64.Frame as X86Frame
 import qualified Bootstrap.NCG.X86_64.Lower as X86
+import qualified Bootstrap.NCG.X86_64.MachineVerify as X86Verify
 import qualified Bootstrap.NCG.X86_64.Physical as X64
+import qualified Bootstrap.NCG.X86_64.Select as X86Select
 import qualified Bootstrap.Native.Helpers as H
 import Bootstrap.Native.LowIR
 import qualified Bootstrap.Native.Primitive as NP
@@ -34,9 +39,21 @@ signature :: String -> Maybe R.Signature
 signature name =
   if eqString name "fixture_stack_oracle"
     then Just (R.Signature stackTypes [LI64])
-    else case R.runtimeSignature name of
-      Nothing -> H.helperSignature name
-      known -> known
+    else
+      if eqString name "fixture_rbp_gc_alloc"
+        then Just (R.Signature [LI64] [LGc])
+        else
+          if eqString name "fixture_rbp_gc_trigger"
+            then Just (R.Signature [LI64] [LI64])
+            else
+              if eqString name "fixture_rbp_gc_verify"
+                then Just (R.Signature [LGc] [LI64])
+                else
+                  if eqString name "fixture_rbp_gc_cold_frame"
+                    then Just (R.Signature [LI64, LI64, LI64] [LI64])
+                    else case R.runtimeSignature name of
+                      Nothing -> H.helperSignature name
+                      known -> known
 
 stackTypes :: [LowType]
 stackTypes =
@@ -91,8 +108,16 @@ emitX86Elf obj fn = do
   V.verifyLow signature fn
   let optimized = I.specialize fn
   V.verifyLow signature optimized
-  code <- X86.lowerPositioned X64.ABISysV64 (\_ -> Nothing) optimized
-  ELF.addX86_64Positioned (H.helperName fn) Exported code obj
+  let name = H.helperName fn
+  code <-
+    if eqString name "fixture_rbp_gc_normal" || eqString name "fixture_rbp_gc_cold_frame"
+      then do
+        m <- X86Select.selectFunction optimized
+        assigned <- X86.assignMachineWith X64.ABISysV64 (X86Verify.StrictReturns (\_ -> Nothing)) m
+        verifySysVRbpGcAssigned name assigned
+        X86.emitAssigned m assigned
+      else X86.lowerPositioned X64.ABISysV64 (\_ -> Nothing) optimized
+  ELF.addX86_64Positioned name Exported code obj
 
 emitX86Coff :: COFF.X86_64Object -> LowFunction -> Either String COFF.X86_64Object
 emitX86Coff obj fn = do
@@ -315,10 +340,102 @@ integerClients =
             ]
    in L.concatMap one [PAddInt, PSubInt, PMulInt, PAndInt, POrInt, PXorInt, PEqInt, PLtInt, PUnsignedLtInt, PRemInt, PQuotInt, PShiftLInt, PShiftRInt, PUnsignedShiftRInt]
 
+-- PR-B3d-1 P1-2: Linux LP64 #449 GC-root proof using a deferred cold transient
+-- frame (hasFP=False, saved=0) and a normal frame holding the sole live LGc
+-- handle in callee-saved RBP (GP 5) across direct, deferred-cold, and indirect
+-- calls forcing minor + major GC. Note: #449 unmangled RBP capture and valid
+-- callee-saved stack slots in intervening C frames work together to preserve
+-- the handle; zero spills alone do not distinguish the two retention paths.
+rbpGcColdFrame :: LowFunction
+rbpGcColdFrame =
+  LowFunction
+    "fixture_rbp_gc_cold_frame"
+    True
+    [(0, LI64), (1, LI64), (2, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [LCmp 3 LI64 LEq (LReg 0) (LImm 0)]
+        (LBranch (LReg 3) (LowEdge 2 []) (LowEdge 1 [])),
+      LowBlock
+        1
+        []
+        [ LCall [(4, LI64)] (LSymbol "fixture_rbp_gc_trigger") [(LI64, LReg 0)],
+          LBin 5 LI64 LAdd (LReg 1) (LReg 2),
+          LBin 6 LI64 LAdd (LReg 5) (LReg 4)
+        ]
+        (LRet [LReg 6]),
+      LowBlock
+        2
+        []
+        [LBin 7 LI64 LAdd (LReg 1) (LReg 2)]
+        (LRet [LReg 7])
+    ]
+
+rbpGcNormal :: LowFunction
+rbpGcNormal =
+  LowFunction
+    "fixture_rbp_gc_normal"
+    True
+    [(0, LPtr), (1, LI64)]
+    [LI64]
+    [ LowBlock
+        0
+        []
+        [ LCall [(2, LGc)] (LSymbol "fixture_rbp_gc_alloc") [(LI64, LReg 1)],
+          LCall [(3, LI64)] (LSymbol "fixture_rbp_gc_trigger") [(LI64, LImm 1)],
+          LCall [(4, LI64)] (LSymbol "fixture_rbp_gc_cold_frame") [(LI64, LImm 1), (LI64, LImm 10), (LI64, LImm 20)],
+          LCall [(5, LI64)] (LReg 0) [(LI64, LImm 2)],
+          LCall [(6, LI64)] (LSymbol "fixture_rbp_gc_verify") [(LGc, LReg 2)],
+          LBin 7 LI64 LAdd (LReg 3) (LReg 4),
+          LBin 8 LI64 LAdd (LReg 7) (LReg 5),
+          LBin 9 LI64 LAdd (LReg 8) (LReg 6)
+        ]
+        (LRet [LReg 9])
+    ]
+
+verifySysVRbpGcAssigned :: String -> X86.Assigned -> Either String ()
+verifySysVRbpGcAssigned name assigned =
+  if eqString name "fixture_rbp_gc_normal"
+    then case assigned of
+      X86.Assigned _ (X86.Plan (X86Alloc.Allocation normHomes normSlots normSaved) (X86Frame.Frame _ _ _ _ _ _ hasFP) _ normTrans) ->
+        let normOk = case X86Alloc.lookupReg 2 normHomes of
+              Just (X86Alloc.GP 5) ->
+                normSlots
+                  == 0
+                  && andInt normSaved (X86Alloc.bit 5)
+                  /= 0
+                  && L.not hasFP
+                  && IM.null normTrans
+              _ -> False
+         in if normOk
+              then Right ()
+              else Left "fixture_rbp_gc_normal post-specialize Assigned did not keep sole LGc root v2 in SysV64 RBP (GP 5) with hasFP=False"
+    else
+      if eqString name "fixture_rbp_gc_cold_frame"
+        then case assigned of
+          X86.Assigned _ (X86.Plan (X86Alloc.Allocation _ coldSlots coldSaved) coldNorm _ coldTrans) ->
+            let coldOk = case IM.lookup 1 coldTrans of
+                  Just [X86Frame.Frame _ regs _ _ _ _ hasFP] ->
+                    coldSlots
+                      == 0
+                      && coldSaved
+                      == 0
+                      && X86Frame.frameSize coldNorm
+                      == 0
+                      && L.not hasFP
+                      && L.not (L.any (\r -> case r of X64.R 5 -> True; _ -> False) regs)
+                  _ -> False
+             in if coldOk
+                  then Right ()
+                  else Left "fixture_rbp_gc_cold_frame post-specialize Assigned did not emit RBP-free deferred transient frame (hasFP=False)"
+        else Left ("unexpected RBP GC verification target: " ++ name)
+
 fixtureParts :: ([LowFunction], [Static])
 fixtureParts =
   let flags = ["text", "add", "pair", "wide", "zero", "large", "multi", "binary", "compact", "env", "env62", "env63"]
-      funcs = L.concat [H.helpersFor H.helperNames, L.map literal flags, [inlineClient, standardClient, batchClient, constructBatchClient, badDescArity1Client, badDescNullEnterClient, stClient], stackClients, projectionClients, environmentClients, integerClients, branchClients]
+      funcs = L.concat [H.helpersFor H.helperNames, L.map literal flags, [inlineClient, standardClient, batchClient, constructBatchClient, badDescArity1Client, badDescNullEnterClient, stClient, rbpGcColdFrame, rbpGcNormal], stackClients, projectionClients, environmentClients, integerClients, branchClients]
    in (funcs, [])
 
 fixtureData :: Either String [Static]
@@ -365,8 +482,13 @@ elfFixtures = do
 
 x86ElfFixtures :: Either String ELF.X86_64Object
 x86ElfFixtures = do
+  let funcs = L.fst fixtureParts
+      names = L.map H.helperName funcs
+  if L.not (L.elem eqString "fixture_rbp_gc_normal" names && L.elem eqString "fixture_rbp_gc_cold_frame" names)
+    then Left "missing RBP GC proof fixtures in x86ElfFixtures"
+    else Right ()
   dataItems <- fixtureData
-  code <- L.foldEither emitX86Elf ELF.emptyX86_64Object (L.fst fixtureParts)
+  code <- L.foldEither emitX86Elf ELF.emptyX86_64Object funcs
   L.foldEither (\obj item -> ELF.addX86_64Static item obj) code dataItems
 
 x86CoffFixtures :: Either String COFF.X86_64Object

@@ -73,6 +73,7 @@ data MachineInst
   | SelectVal X64Reg X64Reg X64Reg X64Reg
   | Load Int X64Reg X64Reg Int
   | Store Int X64Reg X64Reg Int
+  | StoreImm Int X64Reg Int Int
   | BranchNZ X64Reg Int Int
   | BranchCmp Cond X64Reg X64Reg Int Int
   | BranchCmpImm Cond X64Reg Int Int Int
@@ -184,6 +185,7 @@ operands inst = case inst of
   SelectVal d p a b -> ([p, a, b], [d])
   Load _ d base _ -> ([base], [d])
   Store _ val base _ -> ([val, base], [])
+  StoreImm _ base _ _ -> ([base], [])
   BranchNZ p _ _ -> ([p], [])
   BranchCmp _ a b _ _ -> ([a, b], [])
   BranchCmpImm _ a _ _ _ -> ([a], [])

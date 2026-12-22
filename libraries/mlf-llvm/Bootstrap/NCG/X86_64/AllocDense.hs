@@ -151,6 +151,7 @@ inspect cc policy returns bounds state rev code = case code of
                     SelectVal d p a b -> consume d (readR b (readR a (readR p rev)))
                     Load _ d base _ -> consume d (readR base rev)
                     Store _ val base _ -> go point (readR base (readR val rev))
+                    StoreImm _ base _ _ -> go point (readR base rev)
                     BranchNZ p _ _ -> go point (readR p rev)
                     BranchCmp _ a b _ _ -> go point (readR b (readR a rev))
                     BranchCmpImm _ a _ _ _ -> go point (readR a rev)

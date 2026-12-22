@@ -3266,7 +3266,7 @@ checkWaveB2bShrinkWrap = do
     Arm64Profile.Measured _ _ _ armPeak <- checked =<< Arm64Profile.profileMachine prof twoSite
     (X64Profile.Measured _ _ _ x64Peak, _) <- checked =<< X64Profile.profilePositionedWith X64Phys.ABISysV64 X64Verify.OptInPublicPair prof twoSite
     assert "B2b Arm64 multi-site peak == max (48, not 48+32)" (armPeak == 48)
-    assert "B2b SysV64 multi-site peak == max (40, not 40+24)" (x64Peak == 40)
+    assert "B2b SysV64 multi-site peak == max (24, not 24+8)" (x64Peak == 24)
 
     -- Win64 static transientFrame invariants: 32B shadow, (depth+8)%16==0, < 4096, zero XMM6..15.
     forM_ [0, 32, 64, 512] $ \outBytes -> do
@@ -3283,6 +3283,27 @@ checkWaveB2bShrinkWrap = do
         badShadow = X64Frame.Frame X64Phys.ABIWin64 [] 16 0 IM.empty 0 True
     _ <- expectError (X64Frame.transientSavedMask X64Phys.ABIWin64 overArgs badOver)
     _ <- expectError (X64Frame.transientSavedMask X64Phys.ABIWin64 [(LI64, X64Machine.Literal 0)] badShadow)
+
+    -- SysV64 static transientFrame invariants (hasFP=False, no fixed FP, no RBP save in transient).
+    forM_ [0, 16, 64, 512] $ \outBytes -> do
+      let nArgs = 6 + outBytes `div` 8
+          args = [(LI64, X64Machine.Literal i) | i <- [0 .. nArgs - 1]]
+          mask = X64Alloc.bit 0 + X64Alloc.bit 1 + X64Alloc.bit 8
+          tf@(X64Frame.Frame _ _ _ _ _ _ hasFP) = X64Frame.transientFrame X64Phys.ABISysV64 outBytes mask
+          code = X64Frame.prologue tf ++ [X64Phys.XCallSym "mlf_force"] ++ X64Frame.epilogue tf ++ [X64Phys.XRet]
+      assert "PR-B3d-1 SysV64 transient frame omits fixed FP" (not hasFP)
+      checked (X64Frame.transientSavedMask X64Phys.ABISysV64 args tf)
+      checked (X64Verify.verifyStack X64Phys.ABISysV64 code)
+      assert "PR-B3d-1 SysV64 transient frame preserves 16B alignment" ((8 + X64Frame.frameSize tf) `mod` 16 == 0)
+    eSysNormFP0 <- expectError (X64Frame.normalSavedMask X64Phys.ABISysV64 (X64Frame.Frame X64Phys.ABISysV64 [] 0 0 IM.empty 0 True))
+    eSysNormFP1 <- expectError (X64Frame.normalSavedMask X64Phys.ABISysV64 (X64Frame.Frame X64Phys.ABISysV64 [X64Phys.rbp] 8 0 IM.empty 0 True))
+    eSysTransFP <- expectError (X64Frame.transientSavedMask X64Phys.ABISysV64 [(LI64, X64Machine.Literal 0)] (X64Frame.Frame X64Phys.ABISysV64 [] 0 0 IM.empty 0 True))
+    eSysTransRbp <- expectError (X64Frame.transientSavedMask X64Phys.ABISysV64 [(LI64, X64Machine.Literal 0)] (X64Frame.Frame X64Phys.ABISysV64 [X64Phys.rbp] 0 0 IM.empty 0 False))
+    assert "PR-B3d-1 SysV64 forged hasFP=True and transient RBP rejected" $
+      eSysNormFP0 == "invalid fixed frame pointer flag for calling convention"
+        && eSysNormFP1 == "invalid fixed frame pointer flag for calling convention"
+        && eSysTransFP == "invalid transient frame layout"
+        && eSysTransRbp == "invalid saved GP register in transient frame"
     pure ()
 
   -- 2. Call count boundaries: 0 (leaf) / 1 (Rule A) / 24 (Rule B max) / 25 (rejected).
@@ -3695,6 +3716,24 @@ checkWaveB2bShrinkWrap = do
             && xes3 == "call-site liveness map contains unknown block label"
             && xes4 == "call-site liveness map contains unknown block label"
             && xes5 == "unexpected call-site liveness for non-deferred function"
+        -- PR-B3d-1 P1-1: forged hasFP=True on SysV64 transient, normal, and deferred base frames.
+        let adjustLoc loc = if loc >= 8 then loc - 8 else loc + 8
+            badTransFP = case f1 of X64Frame.Frame cc rs loc b o inc _ -> X64Frame.Frame cc rs (adjustLoc loc) b o inc True
+            badNormFP = case x64NormalFrame of X64Frame.Frame cc rs loc b o inc _ -> X64Frame.Frame cc rs (adjustLoc loc) b o inc True
+            badDefNormFP = case x64Norm of X64Frame.Frame cc rs loc b o inc _ -> X64Frame.Frame cc rs loc b o inc True
+        eBadTransFP <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm (IM.singleton 1 [badTransFP, f2, f3, f4]))
+        eEmitTransFP <- expectError (X64Lower.emit x64Live x64M x64Alloc x64Norm (IM.singleton 1 [badTransFP, f2, f3, f4]))
+        eBadNormFP <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64NormalAlloc badNormFP IM.empty)
+        eEmitNormFP <- expectError (X64Lower.emit x64Live x64M x64NormalAlloc (case x64NormalFrame of X64Frame.Frame cc rs loc b o inc _ -> X64Frame.Frame cc rs loc b o inc True) IM.empty)
+        eBadDefNormFP <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc badDefNormFP x64Trans)
+        eEmitDefNormFP <- expectError (X64Lower.emit x64Live x64M x64Alloc badDefNormFP x64Trans)
+        assert "PR-B3d-1 P1-1 SysV64 forged hasFP=True rejected across transient, normal, and deferred base frames" $
+          eBadTransFP == "block 1: invalid transient frame layout"
+            && eEmitTransFP == "deferred transient frame pushed non-volatile register"
+            && eBadNormFP == "non-deferred call requires an entry call frame"
+            && eEmitNormFP == "block 1: non-deferred call requires an entry call frame"
+            && eBadDefNormFP == "invalid base frame for deferred function"
+            && eEmitDefNormFP == "deferred function cannot push in entry prologue"
         pure ()
       _ -> fail "B2b expected 4 transient frames in SysV64 tamper fixture"
 

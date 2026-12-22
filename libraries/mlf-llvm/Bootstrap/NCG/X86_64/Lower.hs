@@ -457,6 +457,13 @@ lowerStore env@(Env cc _ _ _) w val base disp =
 --   +0: cursor, +8: limit, +16: block_start, +24: start_bits
 -- Explicitly clobbers RCX (for variable shift `shl r11, cl`), plus R10/R11 scratch.
 -- Alloc guarantees `d` is never assigned to RCX.
+-- Capacity is checked before reading block_start; for multi-bit masks the
+-- bitmap-word boundary check strictly precedes cursor publication so failures
+-- leave cursor, bitmap, and heap untouched (atomic under MLF_GC_VERIFY=2).
+-- Precondition: `lea + cmp + ja` assumes `mlf_nursery_fast` is either all-zero
+-- `{0, 0}` or canonical 16-byte aligned user-space addresses inside the active
+-- block (`bytes <= 480`, non-wrapping). Unlike `Helpers.guardedBumpCheck`, this
+-- fast path does not defend against forged cursors near `UINT64_MAX`.
 lowerBump :: Env -> X64Reg -> Int -> Int -> Int -> Int -> Either String [X64Inst]
 lowerBump env d bytes maskBits yes no =
   if L.not (validBump bytes maskBits && yes /= no)
@@ -464,15 +471,12 @@ lowerBump env d bytes maskBits yes no =
     else
       let bitmapTail =
             [ XMov r11 rcx,
-              XShrI r11 10,
+              XShrI r11 6,
               XLoad 64 r10 r10 24,
               XLeaIdx r10 r10 r11 8 0,
-              XShrI rcx 4,
               XMovImm32 (E 11) maskBits,
               XShlCL r11,
-              XLoad 64 rcx r10 0,
-              XOr r11 rcx,
-              XStore 64 r11 r10 0,
+              XOrMR r10 0 r11,
               XJmp yes
             ]
           boundaryCheck =
@@ -480,7 +484,6 @@ lowerBump env d bytes maskBits yes no =
               then []
               else
                 [ XMov r11 rcx,
-                  XShrI r11 4,
                   XAndI r11 63,
                   XCmpI r11 (countLeadingZerosInt maskBits),
                   XJcc CA no
@@ -491,18 +494,28 @@ lowerBump env d bytes maskBits yes no =
                 ( L.concat
                     [ [ XLeaSym r10 "mlf_nursery_fast",
                         XLoad 64 raw r10 0,
-                        XLoad 64 r11 r10 8,
-                        XSub r11 raw,
-                        XCmpI r11 bytes,
-                        XJcc CB no,
-                        XMov rcx raw,
-                        XLoad 64 r11 r10 16,
-                        XSub rcx r11
+                        XLea r11 raw bytes,
+                        XCmpRM r11 r10 8,
+                        XJcc CA no
                       ],
-                      boundaryCheck,
-                      [ XLea r11 raw bytes,
-                        XStore 64 r11 r10 0
-                      ],
+                      if maskBits == 1
+                        then
+                          [ XStore 64 r11 r10 0,
+                            XMov rcx raw,
+                            XSubRM rcx r10 16,
+                            XShrI rcx 4
+                          ]
+                        else
+                          L.concat
+                            [ [ XMov rcx raw,
+                                XSubRM rcx r10 16,
+                                XShrI rcx 4
+                              ],
+                              boundaryCheck,
+                              [ XLea r11 raw bytes,
+                                XStore 64 r11 r10 0
+                              ]
+                            ],
                       bitmapTail
                     ]
                 )
@@ -511,19 +524,28 @@ lowerBump env d bytes maskBits yes no =
                 ( L.concat
                     [ [ XLeaSym r10 "mlf_nursery_fast",
                         XLoad 64 rcx r10 0,
-                        XLoad 64 r11 r10 8,
-                        XSub r11 rcx,
-                        XCmpI r11 bytes,
-                        XJcc CB no,
-                        XStore 64 rcx rsp off,
-                        XLoad 64 r11 r10 16,
-                        XSub rcx r11
+                        XLea r11 rcx bytes,
+                        XCmpRM r11 r10 8,
+                        XJcc CA no,
+                        XStore 64 rcx rsp off
                       ],
-                      boundaryCheck,
-                      [ XLoad 64 r11 rsp off,
-                        XAddI r11 bytes,
-                        XStore 64 r11 r10 0
-                      ],
+                      if maskBits == 1
+                        then
+                          [ XStore 64 r11 r10 0,
+                            XSubRM rcx r10 16,
+                            XShrI rcx 4
+                          ]
+                        else
+                          L.concat
+                            [ [ XSubRM rcx r10 16,
+                                XShrI rcx 4
+                              ],
+                              boundaryCheck,
+                              [ XLoad 64 r11 rsp off,
+                                XAddI r11 bytes,
+                                XStore 64 r11 r10 0
+                              ]
+                            ],
                       bitmapTail
                     ]
                 )
@@ -557,6 +579,8 @@ lowerInst env@(Env _ _ frame _) inst = case inst of
   SelectVal d p a b -> Right (lowerSelect env d p a b)
   Load w d base disp -> Right (lowerLoad env w d base disp)
   Store w val base disp -> Right (lowerStore env w val base disp)
+  StoreImm w base disp imm -> case reloadGP env 0 base of
+    Reload xb cb -> Right (L.append cb [XStoreImm w xb disp imm])
   BranchNZ p yes no -> case reloadGP env 0 p of
     Reload xp cp -> Right (L.append cp [XTest xp xp, XJcc CNE yes, XJmp no])
   BranchCmp cond a b yes no -> case reloadGP env 0 a of
@@ -708,7 +732,7 @@ emitBlock live env hasDeferred transientMap (EmitState (Layout.Blocks hops acc) 
                in seq nextCount (seq finished (Right (EmitState finished nextCount)))
 
 emit :: Ranges -> MachineFunction -> Allocation -> Frame -> IntMap [Frame] -> Either String F.Positioned
-emit live (MachineFunction _ _ params _ blocks) alloc frame@(Frame cc _ _ _ _ _ _) transientMap =
+emit live (MachineFunction _ _ params _ blocks) alloc@(Allocation _ _ saved) frame@(Frame cc _ _ _ _ _ _) transientMap =
   let hasDeferred = L.not (IM.null transientMap)
       env = Env cc alloc frame Nothing
       start = L.reverse (L.append (prologue frame) (receiveParams env params))
@@ -719,7 +743,7 @@ emit live (MachineFunction _ _ params _ blocks) alloc frame@(Frame cc _ _ _ _ _ 
             then Left "transient frame map contains unknown block label"
             else case Layout.positionBranches (Layout.fallthrough (Layout.threadJumps rev)) of
               Left err -> Left err
-              Right code -> L.mapEither (\_ -> code) (Verify.verifyPositioned cc code)
+              Right code -> L.mapEither (\_ -> code) (Verify.verifyPositionedSaved cc saved hasDeferred code)
 
 -- Closed sets of cold slow-path runtime helpers eligible for multi-site or
 -- cyclic shrink-wrapping. Bump fallback allocation helpers are only admitted

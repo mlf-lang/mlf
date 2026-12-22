@@ -160,6 +160,10 @@ static void extended(void) {
 // Standalone replica of the runtime allocation state. The capacity and
 // bitmap guards must both fail without changing a byte of the heap.
 extern uint64_t *sharedBump(uint64_t *);
+extern uint64_t *sparseBump(uint64_t);
+extern uint64_t stackBump1(uint64_t);
+extern int64_t rbpSixLive(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t storeImmCheck(uint8_t *);
 extern uint64_t pressureBump(uint64_t);
 extern int64_t rcxAcrossBump(int64_t, int64_t, int64_t, int64_t);
 extern int64_t nanOrdered(double, double);
@@ -170,15 +174,34 @@ struct Nursery {
 static void bump_checks(void) {
     _Alignas(16) uint64_t space[512] = {0};
     uint64_t bits[4] = {13, 11, 9, 7};
+    uint64_t snap_space[512];
+    uint64_t snap_bits[4];
+    struct Nursery snap_nursery;
+    memcpy(snap_space, space, sizeof(space));
+    memcpy(snap_bits, bits, sizeof(bits));
+    memcpy(&snap_nursery, &mlf_nursery_fast, sizeof(snap_nursery));
     assert(pressureBump(10) == 0);
+    assert(memcmp(space, snap_space, sizeof(space)) == 0);
+    assert(memcmp(bits, snap_bits, sizeof(bits)) == 0);
+    assert(memcmp(&mlf_nursery_fast, &snap_nursery, sizeof(snap_nursery)) == 0);
     assert(sharedBump(space) == space && space[0] == 268 && space[1] == 1);
     mlf_nursery_fast = (struct Nursery){space + 254, space + 512, space, bits};
+    memcpy(snap_space, space, sizeof(space));
+    memcpy(snap_bits, bits, sizeof(bits));
+    memcpy(&snap_nursery, &mlf_nursery_fast, sizeof(snap_nursery));
     assert(pressureBump(10) == 0); // first start at bit 63
-    assert(mlf_nursery_fast.cursor == space + 254 && bits[1] == 11 && !space[254]);
+    assert(memcmp(space, snap_space, sizeof(space)) == 0);
+    assert(memcmp(bits, snap_bits, sizeof(bits)) == 0);
+    assert(memcmp(&mlf_nursery_fast, &snap_nursery, sizeof(snap_nursery)) == 0);
     mlf_nursery_fast.cursor = space + 508;
     mlf_nursery_fast.limit = space + 510;
+    memcpy(snap_space, space, sizeof(space));
+    memcpy(snap_bits, bits, sizeof(bits));
+    memcpy(&snap_nursery, &mlf_nursery_fast, sizeof(snap_nursery));
     assert(pressureBump(10) == 0);
-    assert(mlf_nursery_fast.cursor == space + 508 && bits[3] == 7 && !space[508]);
+    assert(memcmp(space, snap_space, sizeof(space)) == 0);
+    assert(memcmp(bits, snap_bits, sizeof(bits)) == 0);
+    assert(memcmp(&mlf_nursery_fast, &snap_nursery, sizeof(snap_nursery)) == 0);
     mlf_nursery_fast.limit = space + 512;
     assert(pressureBump(10) == 1372);
     assert(mlf_nursery_fast.cursor == space + 512);
@@ -192,6 +215,126 @@ static void bump_checks(void) {
     mlf_nursery_fast.cursor = space + 510;
     assert(rcxAcrossBump(10, 3, 2, 77) == 99);
     assert(mlf_nursery_fast.cursor == space + 512 && space[510] == 268 && space[511] == 77);
+#if defined(__x86_64__)
+    // Inverted cursor > limit (canonical same-block pointers): x86_64 lea+cmp+ja rejects
+    // without unsigned underflow (Arm64 lowerBump is out of scope for PR-B3d-1).
+    memset(space, 0, sizeof(space));
+    bits[0] = 13; bits[1] = 11; bits[2] = 9; bits[3] = 7;
+    mlf_nursery_fast = (struct Nursery){space + 20, space + 10, space, bits};
+    memcpy(snap_space, space, sizeof(space));
+    snap_space[0] = 268; // sharedBump block 1 pre-bump header store to arg0.
+    snap_space[1] = 1;   // sharedBump block 1 pre-bump field store to arg0.
+    memcpy(snap_bits, bits, sizeof(bits));
+    memcpy(&snap_nursery, &mlf_nursery_fast, sizeof(snap_nursery));
+    assert(sharedBump(space) == space);
+    assert(memcmp(space, snap_space, sizeof(space)) == 0);
+    assert(memcmp(bits, snap_bits, sizeof(bits)) == 0);
+    assert(memcmp(&mlf_nursery_fast, &snap_nursery, sizeof(snap_nursery)) == 0);
+#else
+    memset(space, 0, sizeof(space));
+    bits[0] = 13; bits[1] = 11; bits[2] = 9; bits[3] = 7;
+#endif
+    // sparseBump (Register d, bytes=48, mask=5): zero, (x86_64 inverted), short by 16B, bit 62 fail, bit 61 ok, exact fit.
+    mlf_nursery_fast = (struct Nursery){0};
+    memcpy(snap_space, space, sizeof(space));
+    memcpy(snap_bits, bits, sizeof(bits));
+    memcpy(&snap_nursery, &mlf_nursery_fast, sizeof(snap_nursery));
+    assert(sparseBump(21) == NULL);
+    assert(memcmp(space, snap_space, sizeof(space)) == 0);
+    assert(memcmp(bits, snap_bits, sizeof(bits)) == 0);
+    assert(memcmp(&mlf_nursery_fast, &snap_nursery, sizeof(snap_nursery)) == 0);
+#if defined(__x86_64__)
+    mlf_nursery_fast = (struct Nursery){space + 20, space + 10, space, bits};
+    memcpy(snap_space, space, sizeof(space));
+    memcpy(snap_bits, bits, sizeof(bits));
+    memcpy(&snap_nursery, &mlf_nursery_fast, sizeof(snap_nursery));
+    assert(sparseBump(21) == NULL);
+    assert(memcmp(space, snap_space, sizeof(space)) == 0);
+    assert(memcmp(bits, snap_bits, sizeof(bits)) == 0);
+    assert(memcmp(&mlf_nursery_fast, &snap_nursery, sizeof(snap_nursery)) == 0);
+#endif
+    mlf_nursery_fast = (struct Nursery){space + 508, space + 512, space, bits};
+    memcpy(snap_space, space, sizeof(space));
+    memcpy(snap_bits, bits, sizeof(bits));
+    memcpy(&snap_nursery, &mlf_nursery_fast, sizeof(snap_nursery));
+    assert(sparseBump(21) == NULL);
+    assert(memcmp(space, snap_space, sizeof(space)) == 0);
+    assert(memcmp(bits, snap_bits, sizeof(bits)) == 0);
+    assert(memcmp(&mlf_nursery_fast, &snap_nursery, sizeof(snap_nursery)) == 0);
+    mlf_nursery_fast = (struct Nursery){space + 252, space + 512, space, bits};
+    memcpy(snap_space, space, sizeof(space));
+    memcpy(snap_bits, bits, sizeof(bits));
+    memcpy(&snap_nursery, &mlf_nursery_fast, sizeof(snap_nursery));
+    assert(sparseBump(21) == NULL);
+    assert(memcmp(space, snap_space, sizeof(space)) == 0);
+    assert(memcmp(bits, snap_bits, sizeof(bits)) == 0);
+    assert(memcmp(&mlf_nursery_fast, &snap_nursery, sizeof(snap_nursery)) == 0);
+    mlf_nursery_fast.cursor = space + 250;
+    assert(sparseBump(21) == space + 250);
+    assert(mlf_nursery_fast.cursor == space + 256 && bits[1] == (11 | (UINT64_C(5) << 61)));
+    assert(space[250] == 41 && space[251] == 21 && space[252] == 0 && space[253] == 0 && space[254] == 268 && space[255] == 21);
+    mlf_nursery_fast.cursor = space + 506;
+    mlf_nursery_fast.limit = space + 512;
+    assert(sparseBump(22) == space + 506);
+    assert(mlf_nursery_fast.cursor == space + 512 && bits[3] == (7 | (UINT64_C(5) << 61)));
+    assert(space[506] == 41 && space[507] == 22 && space[508] == 0 && space[509] == 0 && space[510] == 268 && space[511] == 22);
+    // stackBump1 (Stack off, bytes=16, mask=1): zero, (x86_64 inverted), short by 16B, bit 63 ok, exact fit.
+    memset(space, 0, sizeof(space));
+    bits[1] = 11; bits[3] = 7;
+    mlf_nursery_fast = (struct Nursery){0};
+    memcpy(snap_space, space, sizeof(space));
+    memcpy(snap_bits, bits, sizeof(bits));
+    memcpy(&snap_nursery, &mlf_nursery_fast, sizeof(snap_nursery));
+    assert(stackBump1(10) == 0);
+    assert(memcmp(space, snap_space, sizeof(space)) == 0);
+    assert(memcmp(bits, snap_bits, sizeof(bits)) == 0);
+    assert(memcmp(&mlf_nursery_fast, &snap_nursery, sizeof(snap_nursery)) == 0);
+#if defined(__x86_64__)
+    mlf_nursery_fast = (struct Nursery){space + 20, space + 10, space, bits};
+    memcpy(snap_space, space, sizeof(space));
+    memcpy(snap_bits, bits, sizeof(bits));
+    memcpy(&snap_nursery, &mlf_nursery_fast, sizeof(snap_nursery));
+    assert(stackBump1(10) == 0);
+    assert(memcmp(space, snap_space, sizeof(space)) == 0);
+    assert(memcmp(bits, snap_bits, sizeof(bits)) == 0);
+    assert(memcmp(&mlf_nursery_fast, &snap_nursery, sizeof(snap_nursery)) == 0);
+#endif
+    mlf_nursery_fast = (struct Nursery){space + 510, space + 510, space, bits};
+    memcpy(snap_space, space, sizeof(space));
+    memcpy(snap_bits, bits, sizeof(bits));
+    memcpy(&snap_nursery, &mlf_nursery_fast, sizeof(snap_nursery));
+    assert(stackBump1(10) == 0);
+    assert(memcmp(space, snap_space, sizeof(space)) == 0);
+    assert(memcmp(bits, snap_bits, sizeof(bits)) == 0);
+    assert(memcmp(&mlf_nursery_fast, &snap_nursery, sizeof(snap_nursery)) == 0);
+    mlf_nursery_fast = (struct Nursery){space + 254, space + 512, space, bits};
+    assert(stackBump1(10) == 1372);
+    assert(mlf_nursery_fast.cursor == space + 256 && bits[1] == (11 | (UINT64_C(1) << 63)));
+    assert(space[254] == 268 && space[255] == 10);
+    mlf_nursery_fast.cursor = space + 510;
+    assert(stackBump1(10) == 1372);
+    assert(mlf_nursery_fast.cursor == space + 512 && bits[3] == (7 | (UINT64_C(1) << 63)));
+    // StoreImm normalization and IEEE-754 bit preservation.
+    _Alignas(16) uint8_t sbuf[96];
+    memset(sbuf, 0xaa, sizeof(sbuf));
+    assert(storeImmCheck(sbuf) == 1);
+    uint64_t u64;
+    uint32_t u32;
+    uint16_t u16;
+    double d;
+    memcpy(&u64, sbuf + 0, 8); assert(u64 == 0);
+    memcpy(&u64, sbuf + 8, 8); assert(u64 == UINT64_MAX);
+    memcpy(&u64, sbuf + 16, 8); assert(u64 == UINT64_C(0x7fffffff));
+    memcpy(&u64, sbuf + 24, 8); assert(u64 == UINT64_C(0xffffffff80000000));
+    memcpy(&u64, sbuf + 32, 8); assert(u64 == UINT64_C(0x0000000080000000));
+    memcpy(&u64, sbuf + 40, 8); assert(u64 == UINT64_C(0x00000000ffffffff));
+    memcpy(&d, sbuf + 48, 8); assert(d == 0.0 && !signbit(d));
+    memcpy(&d, sbuf + 56, 8); assert(d == 0.0 && signbit(d));
+    memcpy(&d, sbuf + 64, 8); assert(isnan(d));
+    memcpy(&u32, sbuf + 72, 4); assert(u32 == 0xdeadbeefU);
+    memcpy(&u16, sbuf + 76, 2); assert(u16 == 0xbeefU);
+    assert(sbuf[78] == 0xfeU);
+    assert(sbuf[79] == 0U && sbuf[80] == 1U && sbuf[81] == 1U && sbuf[82] == 0xaaU);
     assert(nanOrdered(NAN, NAN) == 0);
     assert(nanOrdered(NAN, 1.0) == 0);
     assert(nanOrdered(1.0, NAN) == 0);
@@ -287,6 +430,43 @@ static double call_floats_checking_xmm(double x, int64_t n, const uint64_t *exp,
 }
 #endif
 
+#if defined(__x86_64__) && !defined(_WIN32)
+#ifdef __APPLE__
+#define MLF_CSYM(name) "_" #name
+#define MLF_ELF_FN_TYPE(name)
+#define MLF_ELF_FN_SIZE(name)
+#else
+#define MLF_CSYM(name) #name
+#define MLF_ELF_FN_TYPE(name) ".type " #name ", @function\n\t"
+#define MLF_ELF_FN_SIZE(name) ".size " #name ", .-" #name "\n\t"
+#endif
+extern int64_t call_rbp_six_live_checking_rbp(uint64_t sentinel, uint64_t *obs_out);
+__asm__(
+    ".text\n\t"
+    ".p2align 4\n\t"
+    ".globl " MLF_CSYM(call_rbp_six_live_checking_rbp) "\n\t"
+    MLF_ELF_FN_TYPE(call_rbp_six_live_checking_rbp)
+    MLF_CSYM(call_rbp_six_live_checking_rbp) ":\n\t"
+    "pushq %rbp\n\t"
+    "pushq %rsi\n\t"
+    "subq $8, %rsp\n\t"
+    "movq %rdi, %rbp\n\t"
+    "movq $10, %rdi\n\t"
+    "movq $20, %rsi\n\t"
+    "movq $30, %rdx\n\t"
+    "movq $40, %rcx\n\t"
+    "movq $50, %r8\n\t"
+    "movq $60, %r9\n\t"
+    "call " MLF_CSYM(rbpSixLive) "\n\t"
+    "addq $8, %rsp\n\t"
+    "popq %rsi\n\t"
+    "movq %rbp, (%rsi)\n\t"
+    "popq %rbp\n\t"
+    "ret\n\t"
+    MLF_ELF_FN_SIZE(call_rbp_six_live_checking_rbp)
+);
+#endif
+
 static void win64_abi_checks(void) {
     assert(win64MixedArgs(10, 1.5, 20, 3.0, 30, 5.0, 40, 7.5) == 127);
     assert(win64BigFrame(100) == 44 + 111 + 122 + 144);
@@ -368,6 +548,18 @@ int main(void) {
             p = callCheckedMul(a, b);
             assert(p.overflow == __builtin_mul_overflow(a, b, &x) && p.value == x);
         }
+    }
+    {
+        int64_t rbp_calls_before = calls;
+        int64_t got = rbpSixLive(10, 20, 30, 40, 50, 60);
+        assert(got == 140 && calls == rbp_calls_before + 1);
+#if defined(__x86_64__) && !defined(_WIN32)
+        // Verify SysV64 callee-save preservation of arbitrary sentinel in %rbp.
+        uint64_t sentinel = UINT64_C(0xCAFEBABE12345678);
+        uint64_t observed = 0;
+        int64_t asm_got = call_rbp_six_live_checking_rbp(sentinel, &observed);
+        assert(asm_got == 140 && observed == sentinel && calls == rbp_calls_before + 2);
+#endif
     }
     puts("Machine-code execution passed");
 }

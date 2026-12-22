@@ -100,15 +100,6 @@ widthGP r = case r of
   R _ -> 64
   _ -> 32
 
-fitsU32OrI32 :: Int -> Bool
-fitsU32OrI32 n = n >= (0 - 2147483648) && n <= 4294967295
-
-fitsU16OrI16 :: Int -> Bool
-fitsU16OrI16 n = n >= (0 - 32768) && n <= 65535
-
-fitsU8OrI8 :: Int -> Bool
-fitsU8OrI8 n = n >= (0 - 128) && n <= 255
-
 validImmFor :: X64Reg -> Int -> Bool
 validImmFor r imm = if isR r then fitsImm32 imm else fitsU32OrI32 imm
 
@@ -184,6 +175,16 @@ aluRR op d s =
         (sameGP d s)
         "expected same-width general registers"
         (push2 (emitRex (isR d) sn 0 dn False emptyEncoded) op (modRM 3 sn dn))
+
+-- 64-bit ALU between register `r` (ModRM.reg) and `[base + disp]` (ModRM.rm).
+aluRM64 :: Int -> String -> X64Reg -> X64Reg -> Int -> Either String Encoded
+aluRM64 op msg r base disp =
+  let rn = regIndex r
+      bn = regIndex base
+   in checked
+        (isR r && isR base && fitsImm32 disp)
+        msg
+        (emitMem rn bn disp (pushByte (emitRex True rn 0 bn False emptyEncoded) op))
 
 -- ALU r/m, imm8/imm32 (dst in rm, opcode extension in reg).
 aluRI :: Int -> X64Reg -> Int -> Either String Encoded
@@ -421,6 +422,9 @@ encode instruction delta = case instruction of
   XOr d s -> aluRR 0x09 d s
   XXor d s -> aluRR 0x31 d s
   XCmp a b -> aluRR 0x39 a b
+  XCmpRM d base disp -> aluRM64 0x3b "invalid CMP memory operand" d base disp
+  XSubRM d base disp -> aluRM64 0x2b "invalid SUB memory operand" d base disp
+  XOrMR base disp s -> aluRM64 0x09 "invalid OR memory operand" s base disp
   XTest a b -> aluRR 0x85 a b
   XAddI d imm -> aluRI 0 d imm
   XSubI d imm -> aluRI 5 d imm

@@ -36,6 +36,8 @@ extern V *wide(int64_t, uint64_t) MLF_ASM("mlf.construct.wide");
 extern V *fixture_construct_batch(V *, V *);
 extern V *fixture_bad_desc_arity1(V *, V *);
 extern V *fixture_bad_desc_null_enter(V *, V *);
+extern int64_t fixture_rbp_gc_cold_frame(int64_t, int64_t, int64_t);
+extern int64_t fixture_rbp_gc_normal(int64_t (*)(int64_t), int64_t);
 extern void mlf_nursery_collect_for_test(void);
 extern V *rows(const uintptr_t *, size_t, int64_t, int64_t, V *) MLF_ASM("mlf.construct.rows.2");
 extern V *strides(int64_t, int64_t, int64_t, int64_t, size_t, int64_t,
@@ -1401,6 +1403,175 @@ static void stack_args(void) {
     assert(fixture_stack_from_zero() == 101);
 }
 
+static volatile int64_t rbp_gc_sink = 0;
+static const uintptr_t RBP_GC_MASK = (uintptr_t)UINT64_C(0xA5A55A5AF0F00F0F);
+static uintptr_t rbp_gc_masked_addr = 0;
+static int rbp_gc_was_nursery = 0;
+static V *rbp_gc_exact_slot = NULL;
+
+static V *rbp_gc_make_graph(int64_t seed) {
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "rbp-gc-root-%lld", (long long)seed);
+    assert(n > 0 && (size_t)n < sizeof(buf));
+    V *s = mlf_string(buf, (size_t)n);
+    return mlf_constructor2(77, s, small(seed));
+}
+
+V *fixture_rbp_gc_alloc(int64_t seed) {
+    V *v = rbp_gc_make_graph(seed);
+    V *s = mlf_field(v, 0);
+    if (mlf_nursery_span != 0) {
+        assert(in_nursery_ptr(v) && in_nursery_ptr(s));
+        rbp_gc_was_nursery = 1;
+    } else {
+        assert(!in_nursery_ptr(v) && !in_nursery_ptr(s));
+        rbp_gc_was_nursery = 0;
+    }
+    rbp_gc_masked_addr = (uintptr_t)v ^ RBP_GC_MASK;
+    return v;
+}
+
+int64_t fixture_rbp_gc_trigger(int64_t mode) {
+    mlf_nursery_collect_for_test();
+    for (int i = 0; i < 64; ++i) {
+        V *tmp = mlf_constructor2(19, small(i), small(mode));
+        rbp_gc_sink ^= (int64_t)(uintptr_t)tmp;
+    }
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    for (int i = 0; i < 64; ++i) {
+        V *tmp = mlf_string("churn-dead-payload-0123456789", 29);
+        rbp_gc_sink ^= (int64_t)(uintptr_t)tmp;
+    }
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    return mode * 10;
+}
+
+int64_t fixture_rbp_gc_verify(V *v) {
+    const char *expected = "rbp-gc-root-42";
+    const size_t len = 14;
+    assert(in_nursery_ptr(v) == rbp_gc_was_nursery);
+    assert(((uintptr_t)v ^ RBP_GC_MASK) == rbp_gc_masked_addr);
+    assert(mlf_tag(v) == 77);
+    V *s = mlf_field(v, 0);
+    assert(mlf_field(v, 1) == small(42));
+    assert(mlf_string_utf8_length(s) == small((int64_t)len));
+    for (size_t i = 0; i < len; ++i) {
+        assert(mlf_string_code_at(s, small((int64_t)i)) == small((int64_t)(unsigned char)expected[i]));
+    }
+    rbp_gc_masked_addr = 0;
+    return 1001;
+}
+
+__attribute__((noinline)) static void rbp_gc_alloc_exact_only(void) {
+    V *v = rbp_gc_make_graph(42);
+    V *s = mlf_field(v, 0);
+    assert(in_nursery_ptr(v) && in_nursery_ptr(s));
+    rbp_gc_masked_addr = (uintptr_t)v ^ RBP_GC_MASK;
+    rbp_gc_exact_slot = v;
+}
+
+__attribute__((noinline)) static void rbp_gc_check_exact_promoted(void) {
+    V *v = rbp_gc_exact_slot;
+    assert(v != NULL);
+    assert(!in_nursery_ptr(v));
+    assert(((uintptr_t)v ^ RBP_GC_MASK) != rbp_gc_masked_addr);
+    assert(mlf_tag(v) == 77);
+    V *s = mlf_field(v, 0);
+    assert(!in_nursery_ptr(s));
+    assert(mlf_field(v, 1) == small(42));
+    assert(mlf_string_utf8_length(s) == small(14));
+}
+
+/* Observable nursery negative control: with only an exact MlfRoots handle and
+ * no RBP/conservative root after frame exit + volatile stack scrub, minor GC
+ * MUST evacuate the identical-shape graph out of nursery (changing its address). */
+__attribute__((noinline)) static void rbp_gc_exact_evacuation_control(void) {
+    if (mlf_nursery_span == 0) return;
+    MlfRoots roots;
+    rbp_gc_exact_slot = NULL;
+    mlf_roots_enter(&roots, 1, &rbp_gc_exact_slot);
+    rbp_gc_alloc_exact_only();
+    scrub_stack_frame();
+    mlf_nursery_collect_for_test();
+    rbp_gc_check_exact_promoted();
+    rbp_gc_exact_slot = NULL;
+    rbp_gc_masked_addr = 0;
+    mlf_roots_leave(&roots);
+    scrub_stack_frame();
+    mlf_nursery_collect_for_test();
+}
+
+__attribute__((noinline)) static V *rbp_gc_make_oldgen_graph(int64_t seed) {
+    char payload[2048];
+    memset(payload, (int)('A' + (seed & 15)), sizeof(payload));
+    V *s = mlf_string(payload, sizeof(payload));
+    return mlf_constructor2(77, s, small(seed));
+}
+
+__attribute__((noinline)) static void rbp_gc_alloc_oldgen_rooted_into_slot(void) {
+    rbp_gc_exact_slot = rbp_gc_make_oldgen_graph(42);
+}
+
+__attribute__((noinline)) static void rbp_gc_alloc_unrooted_oldgen_burst(void) {
+    for (int i = 0; i < 8; ++i) {
+        V *tmp = rbp_gc_make_oldgen_graph(100 + i);
+        rbp_gc_sink ^= (int64_t)(uintptr_t)tmp;
+    }
+}
+
+/* Observable oldgen reclamation negative control (never dereferences freed objects):
+ * rooted OldGen graph raises live_bytes above baseline; dropping the root, leaving
+ * MlfRoots, scrubbing the stack with volatile writes, and collecting returns
+ * live_bytes to <= baseline. */
+__attribute__((noinline)) static void rbp_gc_oldgen_reclaim_control(void) {
+    scrub_stack_frame();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    size_t baseline_live = mlf_gc_live_bytes();
+
+    MlfRoots roots;
+    rbp_gc_exact_slot = NULL;
+    mlf_roots_enter(&roots, 1, &rbp_gc_exact_slot);
+    rbp_gc_alloc_oldgen_rooted_into_slot();
+    scrub_stack_frame();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    assert(!in_nursery_ptr(rbp_gc_exact_slot));
+    assert(!in_nursery_ptr(mlf_field(rbp_gc_exact_slot, 0)));
+    assert(mlf_gc_live_bytes() > baseline_live);
+    rbp_gc_exact_slot = NULL;
+    mlf_roots_leave(&roots);
+
+    scrub_stack_frame();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    assert(mlf_gc_live_bytes() <= baseline_live);
+
+    rbp_gc_alloc_unrooted_oldgen_burst();
+    scrub_stack_frame();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    assert(mlf_gc_live_bytes() <= baseline_live);
+}
+
+static void rbp_gc_root_tests(void) {
+    /* Fast hot path avoids cold transient frame entirely. */
+    assert(fixture_rbp_gc_cold_frame(0, 10, 20) == 30);
+    /* Start from a freshly collected state so nursery allocations land in nursery. */
+    scrub_stack_frame();
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    /* Sole live LGc handle stays in RBP (GP 5) on SysV64 across direct,
+     * deferred cold (hasFP=False, saved=0), and indirect GC-triggering calls.
+     * Note: #449 unmangled RBP capture and valid callee-saved slots in
+     * intervening C frames work together to preserve the handle. */
+    assert(fixture_rbp_gc_normal(fixture_rbp_gc_trigger, 42) == 10 + 40 + 20 + 1001);
+    rbp_gc_exact_evacuation_control();
+    rbp_gc_oldgen_reclaim_control();
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
     mlf_set_args(argc, argv);
@@ -1437,6 +1608,7 @@ int main(int argc, char **argv) {
     construct_fixed_tests();
     construct_wide_and_standard_tests();
     apply_fast_tests();
+    rbp_gc_root_tests();
     puts("native runtime helpers passed");
     return 0;
 }
