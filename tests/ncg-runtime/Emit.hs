@@ -484,10 +484,253 @@ stringCodeClients =
       [LowBlock 0 [] [LCall [(1, LGc)] (LSymbol "mlf.code.string") [(LGc, LReg 0), (LGc, LImm 5)]] (LRet [LReg 1])]
   ]
 
+smallIntClients :: [LowFunction]
+smallIntClients =
+  let prim2Call dest p a b = R.requireCall (NP.primitiveCall dest p [a, b])
+      prim1Call dest code x = LCall [(dest, LGc)] (LSymbol "mlf_prim1") [(LI64, LImm code), (LGc, x)]
+      minSmallTag = (0 - 9223372036854775807) -- (-2^62 << 1) | 1
+   in [ LowFunction
+          "fixture_small_cmp_lt"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                prim2Call 3 PLtInt (LReg 2) (LImm 1),
+                LCmp 4 LGc LEq (LReg 3) (LImm 6)
+              ]
+              (H.branch 4 1 2),
+            LowBlock 1 [] [] (LRet [LImm 3]),
+            LowBlock 2 [] [] (LRet [LImm 1])
+          ],
+        LowFunction
+          "fixture_small_cmp_gt"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                prim2Call 3 PLtInt (LImm 1) (LReg 2),
+                LCmp 4 LGc LEq (LReg 3) (LImm 6)
+              ]
+              (H.branch 4 1 2),
+            LowBlock 1 [] [] (LRet [LImm 3]),
+            LowBlock 2 [] [] (LRet [LImm 1])
+          ],
+        LowFunction
+          "fixture_small_code_ops"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.code.string" [LReg 0, LReg 1],
+                prim2Call 3 PAndInt (LReg 2) (LImm 255),
+                prim2Call 4 POrInt (LReg 3) (LImm 513),
+                prim2Call 5 PXorInt (LReg 4) (LImm 171),
+                prim2Call 6 PShiftRInt (LReg 5) (LImm 3),
+                prim2Call 7 PUnsignedShiftRInt (LReg 6) (LImm 5),
+                prim2Call 8 PRemInt (LReg 7) (LImm 15)
+              ]
+              (LRet [LReg 8])
+          ],
+        LowFunction
+          "fixture_small_lsr_k0"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                prim2Call 3 PUnsignedShiftRInt (LReg 2) (LImm 1)
+              ]
+              (LRet [LReg 3])
+          ],
+        LowFunction
+          "fixture_small_lsr_k1"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                prim2Call 3 PUnsignedShiftRInt (LReg 2) (LImm 3)
+              ]
+              (LRet [LReg 3])
+          ],
+        LowFunction
+          "fixture_small_lsr_k2"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                prim2Call 3 PUnsignedShiftRInt (LReg 2) (LImm 5)
+              ]
+              (LRet [LReg 3])
+          ],
+        LowFunction
+          "fixture_small_lsr_k63"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                prim2Call 3 PUnsignedShiftRInt (LReg 2) (LImm 127)
+              ]
+              (LRet [LReg 3])
+          ],
+        LowFunction
+          "fixture_small_asr_k0"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                prim2Call 3 PShiftRInt (LReg 2) (LImm 1)
+              ]
+              (LRet [LReg 3])
+          ],
+        LowFunction
+          "fixture_small_asr_k63"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                prim2Call 3 PShiftRInt (LReg 2) (LImm 127)
+              ]
+              (LRet [LReg 3])
+          ],
+        LowFunction
+          "fixture_small_rem_neg_div2"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.code.string" [LReg 0, LReg 1],
+                prim2Call 3 PXorInt (LReg 2) (LImm (0 - 1)),
+                prim2Call 4 PRemInt (LReg 3) (LImm 5)
+              ]
+              (LRet [LReg 4])
+          ],
+        LowFunction
+          "fixture_small_rem_div_neg2"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.code.string" [LReg 0, LReg 1],
+                prim2Call 3 PRemInt (LReg 2) (LImm (0 - 3))
+              ]
+              (LRet [LReg 3])
+          ],
+        LowFunction
+          "fixture_small_rem_min_neg1"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                prim2Call 3 PXorInt (LReg 2) (LImm minSmallTag),
+                prim2Call 4 PRemInt (LReg 3) (LImm (0 - 1))
+              ]
+              (LRet [LReg 4])
+          ],
+        LowFunction
+          "fixture_small_rem_zero"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.code.string" [LReg 0, LReg 1],
+                prim2Call 3 PRemInt (LReg 2) (LImm 1)
+              ]
+              (LRet [LReg 3])
+          ],
+        LowFunction
+          "fixture_small_bitcounts"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                prim1Call 3 113 (LReg 2),
+                prim1Call 4 114 (LReg 2),
+                prim1Call 5 115 (LReg 2),
+                prim2Call 6 PAddInt (LReg 3) (LReg 4),
+                prim2Call 7 PAddInt (LReg 6) (LReg 5)
+              ]
+              (LRet [LReg 7])
+          ],
+        LowFunction
+          "fixture_small_char_check"
+          True
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 2 "mlf.compare.string" [LReg 0, LReg 1],
+                prim1Call 3 98 (LReg 2)
+              ]
+              (LRet [LReg 3])
+          ],
+        LowFunction
+          "fixture_small_str_code"
+          True
+          [(0, LGc), (1, LGc), (2, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ H.helperCall 3 "mlf.compare.string" [LReg 1, LReg 2],
+                H.helperCall 4 "mlf.code.string" [LReg 0, LReg 3]
+              ]
+              (LRet [LReg 4])
+          ],
+        LowFunction
+          "fixture_small_eq_same_unknown"
+          True
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [prim2Call 1 PEqInt (LReg 0) (LReg 0)]
+              (LRet [LReg 1])
+          ]
+      ]
+
 fixtureParts :: ([LowFunction], [Static])
 fixtureParts =
   let flags = ["text", "add", "pair", "wide", "zero", "large", "one", "multi", "binary", "compact", "env", "env62", "env63"]
-      funcs = L.concat [H.helpersFor H.helperNames, L.map literal flags, [inlineClient, standardClient, batchClient, constructBatchClient, badDescArity1Client, badDescNullEnterClient, stClient, rbpGcColdFrame, rbpGcNormal], stackClients, projectionClients, environmentClients, integerClients, branchClients, unaryClients, lsrImmClients, stringCodeClients]
+      funcs = L.concat [H.helpersFor H.helperNames, L.map literal flags, [inlineClient, standardClient, batchClient, constructBatchClient, badDescArity1Client, badDescNullEnterClient, stClient, rbpGcColdFrame, rbpGcNormal], stackClients, projectionClients, environmentClients, integerClients, branchClients, unaryClients, lsrImmClients, stringCodeClients, smallIntClients]
    in (funcs, [])
 
 fixtureData :: Either String [Static]
