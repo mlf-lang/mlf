@@ -56,9 +56,20 @@ def exercise(directory, obj):
                  "null-thunk-code", "null-closure-code",
                  "shared-partial", "shared-uninitialized", "shared-index",
                  "branch-type", "text-negative", "text-upper", "text-big", "text-index-type", "text-type",
-                 "text-empty", "text-invalid", "bad-utf8", "bad-unicode"):
+                 "text-empty", "text-invalid", "bad-utf8", "bad-unicode",
+                 "construct1-neg", "construct1-high", "construct2-neg", "construct2-high",
+                 "construct3-neg", "construct3-high", "construct7-neg", "construct7-high",
+                 "inline-thunk-null", "inline-closure-null",
+                 "multi-null-code", "multi-null-desc",
+                 "multi-bad-arity0", "multi-bad-arity1", "multi-bad-arity5", "multi-null-enter",
+                 "spec-multi-bad-arity1", "spec-multi-null-enter"):
+        case_env = (
+            dict(os.environ, MLF_NURSERY="1", MLF_NURSERY_DISABLE="0", MLF_NURSERY_MB="1", MLF_NURSERY_BLOCK_KB="4")
+            if case in ("spec-multi-bad-arity1", "spec-multi-null-enter")
+            else os.environ
+        )
         oracle, direct = [
-            subprocess.run([exe, case, path], capture_output=True, timeout=30)
+            subprocess.run([exe, case, path], env=case_env, capture_output=True, timeout=30)
             for path in ("oracle", "direct")
         ]
         if oracle.returncode <= 0 or not oracle.stderr or (

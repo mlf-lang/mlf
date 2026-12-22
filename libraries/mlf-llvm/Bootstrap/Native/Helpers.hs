@@ -43,6 +43,11 @@ helperDefinitions =
         allocateConstructor,
         constructFixed 1,
         constructFixed 2,
+        constructFixed 3,
+        constructFixed 4,
+        constructFixed 5,
+        constructFixed 6,
+        constructFixed 7,
         forward "mlf.construct.wide" "mlf_constructor_new",
         constructRows False False,
         constructRows True False,
@@ -50,10 +55,10 @@ helperDefinitions =
         constructRows True True,
         forward "mlf.allocate.thunk" "mlf_thunk_new",
         forward "mlf.allocate.closure" "mlf_closure_new",
-        forward "mlf.thunk.inline" "mlf_thunk",
-        forward "mlf.closure.inline" "mlf_closure",
-        forward "mlf.closure.multi.inline" "mlf_closure_multi",
-        forward "mlf.application.inline" "mlf_application",
+        standardCell "mlf.thunk.inline" "mlf_thunk" 3 False True,
+        standardCell "mlf.closure.inline" "mlf_closure" 5 True True,
+        closureMultiInline,
+        standardCell "mlf.application.inline" "mlf_application" 4 False False,
         textLength False,
         textLength True,
         textCodeAt,
@@ -735,63 +740,196 @@ allocateConstructor =
     [LPtr]
     [block 0 [] (LTail (LSymbol "mlf_constructor_allocate") [(LI64, LReg 0), (LI64, LReg 1)])]
 
--- Dynamic 1- and 2-field packed constructors bump-allocate directly in the
--- nursery when identity < 2^47 and cursor is non-null, 16-byte aligned and has
--- capacity. Binary cells zero +24 (D13) so VERIFY poison bytes never survive;
--- unary cells never touch +16. All slow/disabled/audit/error paths tail-call C.
+-- Hardened nursery reservation guard. Uses base..base+5 (bumpCheck) and
+-- base+18..base+24 (guard), reserving base+6..base+17 for bumpPublish.
+-- Callers must allocate their own SSA ids starting strictly at base+25.
+-- Final condition register is base+24.
+guardedBumpCheck :: Int -> Int -> [LowInst]
+guardedBumpCheck base bytes =
+  let r i = LReg (base + i)
+   in L.append
+        (bumpCheck base bytes)
+        [ LCmp (base + 18) LI64 LULe (r 3) (r 2),
+          LCmp (base + 19) LI64 LNe (r 3) (LImm 0),
+          LBin (base + 20) LI64 LAnd (r 3) (LImm 15),
+          LCmp (base + 21) LI64 LEq (r 20) (LImm 0),
+          LBin (base + 22) LI1 LAnd (r 5) (r 18),
+          LBin (base + 23) LI1 LAnd (r 22) (r 19),
+          LBin (base + 24) LI1 LAnd (r 23) (r 21)
+        ]
+
+guardedBumpCond :: Int -> Int
+guardedBumpCond base = base + 24
+
+-- Dynamic 1..7-field packed constructors bump-allocate directly in the nursery
+-- when identity < 2^47 and cursor is non-null, 16-byte aligned, cursor <= limit,
+-- and has capacity. Even arities (2, 4, 6) zero their trailing alignment word
+-- (+24/+40/+56, D13) so VERIFY 0xDE poison bytes never survive; odd arities
+-- (1, 3, 5, 7) never touch past raw + 8*width. Arities 1..2 tail-call C on
+-- fallback (zero LCall); arities 3..7 call mlf_constructor_new on the slow path
+-- (which registers FRESH_OLD_CONSTRUCTOR_PACKED when falling back to OldGen) and
+-- initialize all slots at Block 4 with zero intervening safepoints.
 constructFixed :: Int -> LowFunction
 constructFixed width =
-  let binary = width == 2
-      name = if binary then "mlf.construct.2" else "mlf.construct.1"
-      fallback = if binary then "mlf_constructor2" else "mlf_constructor1"
-      bytes = if binary then 32 else 16
-      headerBits = if binary then 524 else 268
-      base = width + 1
-      r i = LReg (base + i)
+  let name = "mlf.construct." ++ showInt width
+      bytes = andInt (8 + 8 * width + 15) (0 - 16)
+      headerBits = width * 256 + 12
       argTypes = LI64 : L.replicate width LGc
-      fallbackArgs =
-        if binary
-          then [(LI64, LReg 0), (LGc, LReg 1), (LGc, LReg 2)]
-          else [(LI64, LReg 0), (LGc, LReg 1)]
-      guardBump =
-        L.append
-          (bumpCheck base bytes)
-          [ LCmp (base + 28) LI64 LULe (r 3) (r 2),
-            LCmp (base + 19) LI64 LNe (r 3) (LImm 0),
-            LBin (base + 20) LI64 LAnd (r 3) (LImm 15),
-            LCmp (base + 21) LI64 LEq (r 20) (LImm 0),
-            LBin (base + 29) LI1 LAnd (r 5) (r 28),
-            LBin (base + 22) LI1 LAnd (r 29) (r 19),
-            LBin (base + 23) LI1 LAnd (r 22) (r 21)
-          ]
-      fieldStores =
-        if binary
+      pad r = if andInt width 1 == 0 then [LStore LI64 (LImm 0) (r 1) (bytes - 8)] else []
+      headerAt base r =
+        [ LBin (base + 26) LI64 LShl (LReg 0) (LImm 16),
+          LBin (base + 27) LI64 LOr (r 26) (LImm headerBits),
+          LStore LI64 (r 27) (r 1) 0
+        ]
+      whnfHandle base r =
+        [ LBin (base + 28) LPtr LAdd (r 1) (LImm 8),
+          LUnary (base + 29) LGc (LBitcast LPtr) (r 28)
+        ]
+   in if width <= 2
+        then
+          let binary = width == 2
+              fallback = if binary then "mlf_constructor2" else "mlf_constructor1"
+              base = width + 1
+              r i = LReg (base + i)
+              fallbackArgs =
+                if binary
+                  then [(LI64, LReg 0), (LGc, LReg 1), (LGc, LReg 2)]
+                  else [(LI64, LReg 0), (LGc, LReg 1)]
+              fieldStores =
+                if binary
+                  then [LStore LGc (LReg 1) (r 1) 8, LStore LGc (LReg 2) (r 1) 16]
+                  else [LStore LGc (LReg 1) (r 1) 8]
+              initFast =
+                L.concat
+                  [ bumpPublish base bytes,
+                    headerAt base r,
+                    fieldStores,
+                    pad r,
+                    whnfHandle base r
+                  ]
+           in function
+                name
+                argTypes
+                [LGc]
+                [ block 0 [LCmp (base + 25) LI64 LULt (LReg 0) (LImm 140737488355328)] (branch (base + 25) 1 3),
+                  block 1 (guardedBumpCheck base bytes) (branch (guardedBumpCond base) 2 3),
+                  block 2 initFast (ret (base + 29)),
+                  block 3 [] (LTail (LSymbol fallback) fallbackArgs)
+                ]
+        else
+          let obj = width + 1
+              base = obj + 1
+              r i = LReg (base + i)
+              initFast =
+                L.concat
+                  [ bumpPublish base bytes,
+                    headerAt base r,
+                    pad r,
+                    whnfHandle base r
+                  ]
+              saveField i = LStore LGc (LReg i) (LReg obj) (8 * (i - 1))
+           in function
+                name
+                argTypes
+                [LGc]
+                [ block 0 [LCmp (base + 25) LI64 LULt (LReg 0) (LImm 140737488355328)] (branch (base + 25) 1 3),
+                  block 1 (guardedBumpCheck base bytes) (branch (guardedBumpCond base) 2 3),
+                  block 2 initFast (LJump (LowEdge 4 [r 29])),
+                  block 3 [runtimeCall (base + 30) "mlf_constructor_new" [LReg 0, LImm width]] (LJump (LowEdge 4 [r 30])),
+                  LowBlock 4 [(obj, LGc)] (L.map saveField (L.range 1 width)) (ret obj)
+                ]
+
+-- Zero-LCall native bump helpers for standard 32-byte THUNK (3), CLOSURE (5),
+-- and APPLICATION (4) cells. Clears +24 (D13) so VERIFY 0xDE poison bytes never
+-- survive; all validation/nursery-miss/disabled/audit paths tail-call C.
+standardCell :: String -> String -> Int -> Bool -> Bool -> LowFunction
+standardCell name fallback tag whnf checkCode =
+  let t0 = if checkCode then LPtr else LGc
+      t1 = if checkCode then LPtr else LGc
+      base = 2
+      r i = LReg (base + i)
+      handleInsts =
+        if whnf
           then
-            [ LStore LGc (LReg 1) (r 1) 8,
-              LStore LGc (LReg 2) (r 1) 16,
-              LStore LI64 (LImm 0) (r 1) 24
-            ]
-          else [LStore LGc (LReg 1) (r 1) 8]
-      initFast =
-        L.concat
-          [ bumpPublish base bytes,
-            [ LBin (base + 24) LI64 LShl (LReg 0) (LImm 16),
-              LBin (base + 25) LI64 LOr (r 24) (LImm headerBits),
-              LStore LI64 (r 25) (r 1) 0
-            ],
-            fieldStores,
             [ LBin (base + 26) LPtr LAdd (r 1) (LImm 8),
               LUnary (base + 27) LGc (LBitcast LPtr) (r 26)
             ]
+          else [LUnary (base + 27) LGc (LBitcast LPtr) (r 1)]
+      initFast =
+        L.concat
+          [ bumpPublish base 32,
+            [ LStore LI64 (LImm tag) (r 1) 0,
+              LStore t0 (LReg 0) (r 1) 8,
+              LStore t1 (LReg 1) (r 1) 16,
+              LStore LI64 (LImm 0) (r 1) 24
+            ],
+            handleInsts
+          ]
+      tailFallback = LTail (LSymbol fallback) [(t0, LReg 0), (t1, LReg 1)]
+   in if checkCode
+        then
+          function
+            name
+            [t0, t1]
+            [LGc]
+            [ block 0 [LCmp (base + 25) LPtr LNe (LReg 0) (LImm 0)] (branch (base + 25) 1 3),
+              block 1 (guardedBumpCheck base 32) (branch (guardedBumpCond base) 2 3),
+              block 2 initFast (ret (base + 27)),
+              block 3 [] tailFallback
+            ]
+        else
+          function
+            name
+            [t0, t1]
+            [LGc]
+            [ block 0 (guardedBumpCheck base 32) (branch (guardedBumpCond base) 1 2),
+              block 1 initFast (ret (base + 27)),
+              block 2 [] tailFallback
+            ]
+
+-- Zero-LCall native bump helper for 32-byte CLOSURE_MULTI (41). Validates
+-- code != NULL and desc != NULL BEFORE dereferencing desc, then checks
+-- desc->arity in [2..4] BEFORE loading desc->enter != NULL (matching C
+-- mlf_closure_multi short-circuit semantics).
+closureMultiInline :: LowFunction
+closureMultiInline =
+  let base = 3
+      r i = LReg (base + i)
+      checkPtrs =
+        [ LCmp (base + 25) LPtr LNe (LReg 0) (LImm 0),
+          LCmp (base + 26) LPtr LNe (LReg 2) (LImm 0),
+          LBin (base + 27) LI1 LAnd (r 25) (r 26)
+        ]
+      checkArity =
+        [ LLoad (base + 28) LI64 (LReg 2) 0,
+          LBin (base + 29) LI64 LSub (r 28) (LImm 2),
+          LCmp (base + 30) LI64 LULe (r 29) (LImm 2)
+        ]
+      checkEnter =
+        [ LLoad (base + 31) LPtr (LReg 2) 8,
+          LCmp (base + 32) LPtr LNe (r 31) (LImm 0)
+        ]
+      initFast =
+        L.concat
+          [ bumpPublish base 32,
+            [ LStore LI64 (LImm 41) (r 1) 0,
+              LStore LPtr (LReg 0) (r 1) 8,
+              LStore LPtr (LReg 1) (r 1) 16,
+              LStore LPtr (LReg 2) (r 1) 24,
+              LBin (base + 33) LPtr LAdd (r 1) (LImm 8),
+              LUnary (base + 34) LGc (LBitcast LPtr) (r 33)
+            ]
           ]
    in function
-        name
-        argTypes
+        "mlf.closure.multi.inline"
+        [LPtr, LPtr, LPtr]
         [LGc]
-        [ block 0 [LCmp (base + 18) LI64 LULt (LReg 0) (LImm 140737488355328)] (branch (base + 18) 1 3),
-          block 1 guardBump (branch (base + 23) 2 3),
-          block 2 initFast (ret (base + 27)),
-          block 3 [] (LTail (LSymbol fallback) fallbackArgs)
+        [ block 0 checkPtrs (branch (base + 27) 1 5),
+          block 1 checkArity (branch (base + 30) 2 5),
+          block 2 checkEnter (branch (base + 32) 3 5),
+          block 3 (guardedBumpCheck base 32) (branch (guardedBumpCond base) 4 5),
+          block 4 initFast (ret (base + 34)),
+          block 5 [] (LTail (LSymbol "mlf_closure_multi") [(LPtr, LReg 0), (LPtr, LReg 1), (LPtr, LReg 2)])
         ]
 
 -- Rows contain complete handle words. Strides are differences in those
@@ -1280,17 +1418,17 @@ capture thunk width =
       header = [LStore LI64 (LImm (tag + 65536 * width)) (r 1) 0, LStore LPtr (LReg 0) (r 1) 8]
       handle =
         if thunk
-          then [LUnary (base + 19) LGc (LBitcast LPtr) (r 1)]
-          else [LBin (base + 18) LPtr LAdd (r 1) (LImm 8), LUnary (base + 19) LGc (LBitcast LPtr) (r 18)]
+          then [LUnary (base + 26) LGc (LBitcast LPtr) (r 1)]
+          else [LBin (base + 25) LPtr LAdd (r 1) (LImm 8), LUnary (base + 26) LGc (LBitcast LPtr) (r 25)]
       fill value = LJump (LowEdge 4 [value])
    in function
         (captureName thunk width)
         (LPtr : L.replicate width LGc)
         [LGc]
-        [ block 0 [LCmp (base + 21) LPtr LNe (LReg 0) (LImm 0)] (branch (base + 21) 1 3),
-          block 1 (bumpCheck base bytes) (branch (base + 5) 2 3),
-          block 2 (L.concat [bumpPublish base bytes, header, pad, handle]) (fill (r 19)),
-          block 3 [runtimeCall (base + 20) entry [LReg 0, LImm width]] (fill (r 20)),
+        [ block 0 [LCmp (base + 28) LPtr LNe (LReg 0) (LImm 0)] (branch (base + 28) 1 3),
+          block 1 (guardedBumpCheck base bytes) (branch (guardedBumpCond base) 2 3),
+          block 2 (L.concat [bumpPublish base bytes, header, pad, handle]) (fill (r 26)),
+          block 3 [runtimeCall (base + 27) entry [LReg 0, LImm width]] (fill (r 27)),
           LowBlock 4 [(obj, LGc)] (L.map save (L.range 1 width)) (ret obj)
         ]
 

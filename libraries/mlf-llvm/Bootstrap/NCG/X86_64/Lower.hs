@@ -750,6 +750,11 @@ bumpFallbackCallees =
     compareString
     [ "mlf.construct.1",
       "mlf.construct.2",
+      "mlf.construct.3",
+      "mlf.construct.4",
+      "mlf.construct.5",
+      "mlf.construct.6",
+      "mlf.construct.7",
       "mlf.construct.wide",
       "mlf_constructor_new",
       "mlf.thunk.inline",

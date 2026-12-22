@@ -3,6 +3,7 @@
 #include "mlf_runtime.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
 #include <sys/mman.h>
@@ -23,9 +24,19 @@ extern V *thunk2(MlfCode, V *, V *) MLF_ASM("mlf.allocate.thunk.fill.2");
 extern V *closure(MlfCode, MlfEnv *) MLF_ASM("mlf.closure.inline");
 extern V *closure1(MlfCode, V *) MLF_ASM("mlf.closure.capture.1");
 extern V *application(V *, V *) MLF_ASM("mlf.application.inline");
+extern V *closure_multi(MlfCode, MlfEnv *, const MlfMultiDesc *) MLF_ASM("mlf.closure.multi.inline");
 extern V *pair(int64_t, V *, V *) MLF_ASM("mlf.construct.2");
 extern V *unary(int64_t, V *) MLF_ASM("mlf.construct.1");
+extern V *ctor3(int64_t, V *, V *, V *) MLF_ASM("mlf.construct.3");
+extern V *ctor4(int64_t, V *, V *, V *, V *) MLF_ASM("mlf.construct.4");
+extern V *ctor5(int64_t, V *, V *, V *, V *, V *) MLF_ASM("mlf.construct.5");
+extern V *ctor6(int64_t, V *, V *, V *, V *, V *, V *) MLF_ASM("mlf.construct.6");
+extern V *ctor7(int64_t, V *, V *, V *, V *, V *, V *, V *) MLF_ASM("mlf.construct.7");
 extern V *wide(int64_t, uint64_t) MLF_ASM("mlf.construct.wide");
+extern V *fixture_construct_batch(V *, V *);
+extern V *fixture_bad_desc_arity1(V *, V *);
+extern V *fixture_bad_desc_null_enter(V *, V *);
+extern void mlf_nursery_collect_for_test(void);
 extern V *rows(const uintptr_t *, size_t, int64_t, int64_t, V *) MLF_ASM("mlf.construct.rows.2");
 extern V *strides(int64_t, int64_t, int64_t, int64_t, size_t, int64_t,
                   int64_t, V *) MLF_ASM("mlf.construct.strides.2");
@@ -731,6 +742,35 @@ static V *busy_again(MlfEnv *env, V *arg) {
 
 /* Run one invalid operation per subprocess, comparing stderr and
  * termination with the same C ABI call. */
+static int nursery_is_enabled(void) {
+    const char *env_nursery = getenv("MLF_NURSERY");
+    const char *env_disable = getenv("MLF_NURSERY_DISABLE");
+    return (env_nursery && strcmp(env_nursery, "1") == 0)
+        || ((!env_nursery || strcmp(env_nursery, "0") != 0) &&
+            (!env_disable || strcmp(env_disable, "1") != 0) && mlf_nursery_span != 0);
+}
+
+static void warm_nursery_for_spec_test(void) {
+    /* Explicitly warm nursery (>= 64 B free, start granule <= 60 mod 64 so a
+     * 64 B batch cannot straddle a bitmap word) before entering specialized
+     * fixtures so any regression inlining Standard 41 LTryBump takes the fast
+     * path instead of falling back on a cold NULL cursor. */
+    (void)unary(90, small(0));
+    for (int step = 0; step < 64; ++step) {
+        if (mlf_nursery_fast.cursor != NULL && mlf_nursery_fast.block_start != NULL &&
+            mlf_nursery_fast.limit > mlf_nursery_fast.cursor &&
+            (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) >= 64u &&
+            ((((size_t)(mlf_nursery_fast.cursor - mlf_nursery_fast.block_start) >> 4) & 63u) <= 60u)) {
+            break;
+        }
+        (void)unary(90, small(step + 1));
+    }
+    assert(mlf_nursery_span > 0 && mlf_nursery_fast.cursor != NULL && mlf_nursery_fast.block_start != NULL);
+    assert(mlf_nursery_fast.limit > mlf_nursery_fast.cursor);
+    assert((size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) >= 64u);
+    assert((((size_t)(mlf_nursery_fast.cursor - mlf_nursery_fast.block_start) >> 4) & 63u) <= 60u);
+}
+
 static void invalid(const char *name, int direct) {
     if (!strcmp(name,"st-null-first")) {
         if (direct) st_return(NULL); else mlf_prim1(66,NULL);
@@ -834,6 +874,45 @@ static void invalid(const char *name, int direct) {
         if (direct) pair(-1, small(1), small(2)); else mlf_constructor2(-1, small(1), small(2));
     } else if (!strcmp(name, "construct2-high")) {
         if (direct) pair(INT64_C(1) << 47, small(1), small(2)); else mlf_constructor2(INT64_C(1) << 47, small(1), small(2));
+    } else if (!strcmp(name, "construct3-neg")) {
+        if (direct) ctor3(-1, small(1), small(2), small(3)); else mlf_constructor_new(-1, 3);
+    } else if (!strcmp(name, "construct3-high")) {
+        if (direct) ctor3(INT64_C(1) << 47, small(1), small(2), small(3)); else mlf_constructor_new(INT64_C(1) << 47, 3);
+    } else if (!strcmp(name, "construct7-neg")) {
+        if (direct) ctor7(-1, small(1), small(2), small(3), small(4), small(5), small(6), small(7));
+        else mlf_constructor_new(-1, 7);
+    } else if (!strcmp(name, "construct7-high")) {
+        if (direct) ctor7(INT64_C(1) << 47, small(1), small(2), small(3), small(4), small(5), small(6), small(7));
+        else mlf_constructor_new(INT64_C(1) << 47, 7);
+    } else if (!strcmp(name, "inline-thunk-null")) {
+        if (direct) thunk(NULL, NULL); else mlf_thunk(NULL, NULL);
+    } else if (!strcmp(name, "inline-closure-null")) {
+        if (direct) closure(NULL, NULL); else mlf_closure(NULL, NULL);
+    } else if (!strcmp(name, "multi-null-code")) {
+        static const MlfMultiDesc good = {2, {.enter2 = fixture_sum}};
+        if (direct) closure_multi(NULL, NULL, &good); else mlf_closure_multi(NULL, NULL, &good);
+    } else if (!strcmp(name, "multi-null-desc")) {
+        if (direct) closure_multi(fixture_identity, NULL, NULL); else mlf_closure_multi(fixture_identity, NULL, NULL);
+    } else if (!strcmp(name, "multi-bad-arity0")) {
+        static const MlfMultiDesc bad = {0, {.enter2 = fixture_sum}};
+        if (direct) closure_multi(fixture_identity, NULL, &bad); else mlf_closure_multi(fixture_identity, NULL, &bad);
+    } else if (!strcmp(name, "multi-bad-arity1")) {
+        static const MlfMultiDesc bad = {1, {.enter2 = fixture_sum}};
+        if (direct) closure_multi(fixture_identity, NULL, &bad); else mlf_closure_multi(fixture_identity, NULL, &bad);
+    } else if (!strcmp(name, "multi-bad-arity5")) {
+        static const MlfMultiDesc bad = {5, {.enter2 = fixture_sum}};
+        if (direct) closure_multi(fixture_identity, NULL, &bad); else mlf_closure_multi(fixture_identity, NULL, &bad);
+    } else if (!strcmp(name, "multi-null-enter")) {
+        static const MlfMultiDesc bad = {2, {.enter2 = NULL}};
+        if (direct) closure_multi(fixture_identity, NULL, &bad); else mlf_closure_multi(fixture_identity, NULL, &bad);
+    } else if (!strcmp(name, "spec-multi-bad-arity1")) {
+        static const MlfMultiDesc bad = {1, {.enter2 = fixture_sum}};
+        warm_nursery_for_spec_test();
+        if (direct) fixture_bad_desc_arity1(small(1), small(2)); else mlf_closure_multi(fixture_identity, NULL, &bad);
+    } else if (!strcmp(name, "spec-multi-null-enter")) {
+        static const MlfMultiDesc bad = {2, {.enter2 = NULL}};
+        warm_nursery_for_spec_test();
+        if (direct) fixture_bad_desc_null_enter(small(1), small(2)); else mlf_closure_multi(fixture_identity, NULL, &bad);
     } else if (!strcmp(name, "apply1-nonfn")) {
         if (direct) apply1(small(5), small(1)); else mlf_apply1(small(5), small(1));
     } else if (!strcmp(name, "apply2-nonfn")) {
@@ -1083,6 +1162,188 @@ static void construct_fixed_tests(void) {
     assert(mlf_tag(pm) == max_id && mlf_field(pm, 0) == small(33));
 }
 
+static int in_nursery_ptr(const V *v) {
+    if (!v || mlf_nursery_span == 0) return 0;
+    uintptr_t a = (uintptr_t)v;
+    return (a - mlf_nursery_base) < mlf_nursery_span;
+}
+
+__attribute__((noinline)) static void scrub_stack_frame(void) {
+    volatile unsigned char wipe[16384];
+    for (size_t i = 0; i < sizeof wipe; ++i) wipe[i] = 0;
+}
+
+/* Allocate a 3..7-field constructor via mlf.construct.w with fresh young nursery
+ * fields while 100% of nursery blocks are pinned on this stack frame so
+ * mlf_constructor_new MUST land in OldGen (FRESH_OLD_CONSTRUCTOR_PACKED). */
+__attribute__((noinline)) static V *build_oldgen_ctor_via_helper(int width, int64_t tag, int base_val) {
+    V * volatile pins[1100];
+    for (size_t i = 0; i < 1100; ++i) pins[i] = NULL;
+    V *f[7];
+    for (int j = 0; j < width; ++j) {
+        f[j] = unary(120 + j, small(base_val + j));
+        assert(in_nursery_ptr(f[j]));
+    }
+    size_t pinned_n = 0;
+    for (size_t i = 0; i < 1100; ++i) {
+        V *pin = unary(139, small((int64_t)i));
+        if (!in_nursery_ptr(pin)) break;
+        pins[pinned_n++] = pin;
+        char *cur_blk = mlf_nursery_fast.block_start;
+        if (!cur_blk) break;
+        for (int pad = 0; pad < 256 && mlf_nursery_fast.block_start == cur_blk; ++pad) {
+            (void)pair(138, small(pad), small((int64_t)i));
+        }
+        if (!mlf_nursery_fast.block_start) break;
+    }
+    mlf_nursery_collect_for_test();
+    assert(mlf_nursery_fast.cursor == NULL && mlf_nursery_fast.limit == NULL);
+    for (int j = 0; j < width; ++j) assert(in_nursery_ptr(f[j]));
+    V *obj = NULL;
+    switch (width) {
+    case 3: obj = ctor3(tag, f[0], f[1], f[2]); break;
+    case 4: obj = ctor4(tag, f[0], f[1], f[2], f[3]); break;
+    case 5: obj = ctor5(tag, f[0], f[1], f[2], f[3], f[4]); break;
+    case 6: obj = ctor6(tag, f[0], f[1], f[2], f[3], f[4], f[5]); break;
+    case 7: obj = ctor7(tag, f[0], f[1], f[2], f[3], f[4], f[5], f[6]); break;
+    default: assert(0);
+    }
+    assert(!in_nursery_ptr(obj));
+    for (size_t i = 0; i < pinned_n; ++i) pins[i] = NULL;
+    return obj;
+}
+
+static void construct_wide_and_standard_tests(void) {
+    const int64_t max_id = (INT64_C(1) << 47) - 1;
+    V *c3 = ctor3(0, small(1), small(2), small(3));
+    V *c4 = ctor4(max_id, small(10), small(20), small(30), small(40));
+    V *c5 = ctor5(55, small(1), small(2), small(3), small(4), small(5));
+    V *c6 = ctor6(66, small(1), small(2), small(3), small(4), small(5), small(6));
+    V *c7 = ctor7(max_id, small(1), small(2), small(3), small(4), small(5), small(6), small(7));
+    assert(mlf_tag(c3) == 0 && mlf_field(c3, 0) == small(1) && mlf_field(c3, 2) == small(3));
+    assert(mlf_tag(c4) == max_id && mlf_field(c4, 3) == small(40));
+    assert(word((char *)c4 - 8, 5) == 0); /* +40 D13 tail pad */
+    assert(mlf_tag(c5) == 55 && mlf_field(c5, 4) == small(5));
+    assert(mlf_tag(c6) == 66 && mlf_field(c6, 5) == small(6));
+    assert(word((char *)c6 - 8, 7) == 0); /* +56 D13 tail pad */
+    assert(mlf_tag(c7) == max_id && mlf_field(c7, 6) == small(7));
+
+    /* Standard 32-byte native bump helpers: layout, handle tag, D13 +24 zeroing. */
+    V *th = thunk(fixture_identity, NULL);
+    V *cl = closure(fixture_identity, NULL);
+    V *ap = application(cl, small(42));
+    static const MlfMultiDesc d2 = {2, {.enter2 = fixture_sum}};
+    static const MlfMultiDesc d3 = {3, {.enter3 = multi3_enter}};
+    V *cm2 = closure_multi(fixture_identity, NULL, &d2);
+    V *cm3 = closure_multi(multi3_step0, NULL, &d3);
+    assert(((uintptr_t)th & 15u) == 0u && word(th, 3) == 0u);
+    assert(((uintptr_t)cl & 15u) == 8u && word((char *)cl - 8, 3) == 0u);
+    assert(((uintptr_t)ap & 15u) == 0u && word(ap, 3) == 0u);
+    assert(force(ap) == small(42));
+    assert(((uintptr_t)cm2 & 15u) == 8u && word((char *)cm2 - 8, 3) == (uintptr_t)&d2);
+    assert(apply2(cm2, small(19), small(23)) == small(42));
+    assert(((uintptr_t)cm3 & 15u) == 8u && word((char *)cm3 - 8, 3) == (uintptr_t)&d3);
+    assert(apply1(apply2(cm3, small(10), small(20)), small(12)) == small(42));
+
+    /* Batched 3..7-field constructors (fixture_construct_batch) across nursery refills. */
+    for (int i = 0; i < 4000; ++i) {
+        V *b = fixture_construct_batch(small(i), small(-i));
+        assert(mlf_tag(b) == 67 && mlf_field(b, 5) == small(i) && mlf_field(b, 4) == small(-i));
+        V *b6 = mlf_field(b, 0);
+        assert(mlf_tag(b6) == 66 && word((char *)b6 - 8, 7) == 0);
+        V *b4 = mlf_field(mlf_field(b6, 0), 0);
+        assert(mlf_tag(b4) == 64 && word((char *)b4 - 8, 5) == 0);
+    }
+
+    /* Boundary stress & OldGen 3..7 proof whenever nursery is enabled (never
+     * silently skip when a preceding loop leaves cursor == NULL or cursor == limit). */
+    if (!nursery_is_enabled()) {
+        assert(mlf_nursery_span == 0);
+    } else {
+        assert(mlf_nursery_span > 0);
+        if (mlf_nursery_fast.cursor == NULL || mlf_nursery_fast.cursor >= mlf_nursery_fast.limit) {
+            (void)unary(90, small(0));
+        }
+        assert(mlf_nursery_fast.cursor != NULL && mlf_nursery_fast.limit > mlf_nursery_fast.cursor);
+        int hit_rem16 = 0, hit_rem32 = 0, hit_rem48 = 0, hit_exact32 = 0, hit_exact48 = 0, hit_exact64 = 0;
+        for (int round = 0; round < 6; ++round) {
+            if (mlf_nursery_fast.cursor == NULL ||
+                (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) < 64u) {
+                (void)ctor7(90, small(1), small(2), small(3), small(4), small(5), small(6), small(7));
+            }
+            size_t target_rem = (round == 0) ? 16u : (round == 1) ? 32u : (round == 2) ? 48u
+                              : (round == 3) ? 32u : (round == 4) ? 48u : 64u;
+            while (mlf_nursery_fast.cursor != NULL &&
+                   (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) > target_rem) {
+                (void)unary(91, small(round));
+            }
+            if (mlf_nursery_fast.cursor != NULL &&
+                (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) == target_rem) {
+                if (round == 0) {
+                    hit_rem16 = 1;
+                    V *s3 = ctor3(73, small(1), small(2), small(3));
+                    V *sm = closure_multi(fixture_identity, NULL, &d2);
+                    assert(mlf_tag(s3) == 73 && mlf_field(s3, 2) == small(3));
+                    assert(apply2(sm, small(4), small(5)) == small(9));
+                } else if (round == 1) {
+                    hit_rem32 = 1;
+                    V *s4 = ctor4(74, small(1), small(2), small(3), small(4));
+                    assert(mlf_tag(s4) == 74 && word((char *)s4 - 8, 5) == 0);
+                } else if (round == 2) {
+                    hit_rem48 = 1;
+                    V *s6 = ctor6(76, small(1), small(2), small(3), small(4), small(5), small(6));
+                    assert(mlf_tag(s6) == 76 && word((char *)s6 - 8, 7) == 0);
+                } else if (round == 3) {
+                    hit_exact32 = 1;
+                    /* Odd width 3 occupies exact final 32B: must not touch +32! */
+                    V *e3 = ctor3(83, small(1), small(2), small(3));
+                    assert(mlf_tag(e3) == 83 && mlf_field(e3, 2) == small(3));
+                } else if (round == 4) {
+                    hit_exact48 = 1;
+                    /* Odd width 5 occupies exact final 48B: must not touch +48! */
+                    V *e5 = ctor5(85, small(1), small(2), small(3), small(4), small(5));
+                    assert(mlf_tag(e5) == 85 && mlf_field(e5, 4) == small(5));
+                } else {
+                    hit_exact64 = 1;
+                    /* Odd width 7 occupies exact final 64B: must not touch +64! */
+                    V *e7 = ctor7(87, small(1), small(2), small(3), small(4), small(5), small(6), small(7));
+                    assert(mlf_tag(e7) == 87 && mlf_field(e7, 6) == small(7));
+                }
+            }
+        }
+        assert(hit_rem16 && hit_rem32 && hit_rem48 && hit_exact32 && hit_exact48 && hit_exact64);
+
+        /* P1-1 strong proof + P2-2 explicit accounting: force mlf.construct.{3..7}
+         * slow path into OldGen (FRESH_OLD_CONSTRUCTOR_PACKED) with young nursery fields,
+         * scrub extra stack roots, run TWO minor GCs, and explicitly assert all 5 widths
+         * (3..7) completed and kept every young field intact. */
+        unsigned oldgen_widths_mask = 0u;
+        int oldgen_widths_done = 0;
+        for (int w = 3; w <= 7; ++w) {
+            mlf_nursery_collect_for_test();
+            V *old_obj = build_oldgen_ctor_via_helper(w, 200 + w, 500 * w);
+            scrub_stack_frame();
+            assert(!in_nursery_ptr(old_obj));
+            for (int gc_round = 0; gc_round < 2; ++gc_round) {
+                for (int k = 0; k < 4000; ++k) (void)pair(97, small(k), small(-k));
+                mlf_nursery_collect_for_test();
+            }
+            assert(mlf_tag(old_obj) == 200 + w);
+            for (int j = 0; j < w; ++j) {
+                V *fld = mlf_field(old_obj, (uint64_t)j);
+                assert(mlf_tag(fld) == 120 + j);
+                assert(mlf_field(fld, 0) == small(500 * w + j));
+            }
+            oldgen_widths_mask |= (1u << (unsigned)w);
+            ++oldgen_widths_done;
+        }
+        assert(oldgen_widths_done == 5 &&
+               oldgen_widths_mask == ((1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7)));
+    }
+    mlf_gc_collect();
+    assert(mlf_tag(c3) == 0 && mlf_tag(c4) == max_id && mlf_tag(c7) == max_id);
+}
+
 static void constructors(void) {
     V *empty = mlf_constructor(1, 0);
     assert(mlf_field(unary(33, small(3)), 0) == small(3));
@@ -1174,6 +1435,7 @@ int main(int argc, char **argv) {
     batches();
     constructors();
     construct_fixed_tests();
+    construct_wide_and_standard_tests();
     apply_fast_tests();
     puts("native runtime helpers passed");
     return 0;
