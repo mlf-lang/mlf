@@ -684,11 +684,17 @@ def _write_reaped_token(token_path: Path, attempt_id: str) -> None:
     tmp = token_path.with_suffix('.tmp')
     fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     try:
-        os.write(fd, (attempt_id + '\n').encode('ascii'))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, token_path)
+        try:
+            payload = (attempt_id + '\n').encode('ascii')
+            view = memoryview(payload)
+            while view:
+                view = view[os.write(fd, view):]
+        finally:
+            os.close(fd)
+        os.replace(tmp, token_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 _POSIX_BUILD_SCOPE_EXEC = (
@@ -704,7 +710,7 @@ _POSIX_BUILD_SCOPE_EXEC = (
 # the per-attempt reaped token (fail-closed: any /proc error, timeout before ECHILD,
 # or premature kill leaves .direct-runtime.tainted on disk and exits non-zero).
 _LINUX_RUNTIME_SCOPE_EXEC = '''
-import ctypes, os, pathlib, signal, sys, time
+import ctypes, os, pathlib, select, signal, sys, time
 
 def _reap_nonblock():
     reaped = {}
@@ -734,6 +740,11 @@ libc = ctypes.CDLL(None, use_errno=True)
 if libc.prctl(36, 1, 0, 0, 0) != 0:
     raise OSError(ctypes.get_errno(), 'PR_SET_CHILD_SUBREAPER')
 
+sig_r, sig_w = os.pipe()
+os.set_blocking(sig_r, False)
+os.set_blocking(sig_w, False)
+signal.set_wakeup_fd(sig_w, warn_on_full_buffer=False)
+
 cancelled = []
 def _on_sig(signum, _frame):
     if not cancelled:
@@ -745,6 +756,9 @@ for s in (signal.SIGTERM, signal.SIGINT):
 child_pid = os.fork()
 if child_pid == 0:
     try:
+        signal.set_wakeup_fd(-1)
+        os.close(sig_r)
+        os.close(sig_w)
         for s in (signal.SIGTERM, signal.SIGINT):
             signal.signal(s, signal.SIG_DFL)
         os.setpgid(0, 0)
@@ -767,7 +781,7 @@ while child_rc is None and not cancelled:
         break
     if echild:
         break
-    time.sleep(0.01)
+    select.select([sig_r], [], [], 0.01)
 
 # Re-check ECHILD after child_pid exit so any surviving reparented descendant is caught.
 if not echild:
@@ -787,14 +801,14 @@ if cancelled and not echild:
                 pass
     except OSError as exc:
         proc_error = repr(exc)
-    deadline = time.monotonic() + 0.04
+    deadline = time.monotonic() + 0.06
     while time.monotonic() < deadline:
         reaped, echild = _reap_nonblock()
         if child_pid in reaped:
             child_rc = reaped[child_pid]
         if echild:
             break
-        time.sleep(0.005)
+        time.sleep(0.002)
 
 if not echild:
     if child_rc is None:
@@ -816,27 +830,35 @@ if not echild:
             proc_error = repr(exc)
         if time.monotonic() >= reap_deadline:
             break
-        time.sleep(0.005)
+        time.sleep(0.002)
 
 if not echild or proc_error is not None:
     # Strict fail-closed: never issue reaped token and never exit 0 without confirmed ECHILD.
-    raise SystemExit(125)
+    os._exit(125)
 
 if token_path and attempt_id:
+    # Ephemeral same-host IPC token: atomic write+close+replace is immediately visible via
+    # the kernel page cache without stalling cleanup on shared-runner SSD fsync latency.
     tmp = pathlib.Path(token_path + '.tmp')
     fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     try:
-        os.write(fd, (attempt_id + '\\n').encode('ascii'))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, token_path)
+        try:
+            payload = (attempt_id + '\\n').encode('ascii')
+            view = memoryview(payload)
+            while view:
+                view = view[os.write(fd, view):]
+        finally:
+            os.close(fd)
+        os.replace(tmp, token_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        os._exit(125)
 
 if cancelled:
-    raise SystemExit(128 + cancelled[0])
+    os._exit(128 + cancelled[0])
 if child_rc is None:
-    raise SystemExit(1)
-raise SystemExit(128 + (-child_rc) if child_rc < 0 else child_rc)
+    os._exit(1)
+os._exit(128 + (-child_rc) if child_rc < 0 else child_rc)
 '''
 
 
@@ -1011,8 +1033,11 @@ def run_owned_process(
                 spawn_env = dict(os.environ if env is None else env)
                 spawn_env['_MLF_RUNTIME_ATTEMPT_ID'] = attempt_ctx['attempt_id']
                 spawn_env['_MLF_RUNTIME_REAPED_TOKEN'] = str(attempt_ctx['reaped_token'])
-            timeout_grace = 0.15
-            eff_cancel_grace = 0.15
+            # Subreaper cleanup runs ~65ms (60ms internal TERM grace + SIGKILL + ECHILD +
+            # non-fsync atomic token replace + os._exit); 0.35s outer grace leaves >5x
+            # margin on loaded CI runners while staying inside run.py's 0.50s grace.
+            timeout_grace = 0.35
+            eff_cancel_grace = 0.35
             timeout_drain = 0.05
         elif is_runtime_prep and os.name == 'posix':
             spawn_cmd = [sys.executable, '-B', '-c', _POSIX_BUILD_SCOPE_EXEC, *map(str, command)]
@@ -1596,8 +1621,12 @@ def main(*, runner_factory=CommandRunner, frontend_groups=None, runtime_service=
     def save():
         with save_lock:
             temporary = output / 'receipt.json.new'
-            temporary.write_text(json.dumps(receipt, indent=2) + '\n')
-            temporary.replace(output / 'receipt.json')
+            try:
+                temporary.write_text(json.dumps(receipt, indent=2) + '\n')
+                temporary.replace(output / 'receipt.json')
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
 
     save()
     previous = os.environ.pop(RUNTIME_SESSION, None)

@@ -1631,16 +1631,27 @@ out.mkdir()
 lock_fd = os.open({str(lock_path)!r}, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
 lf = os.fdopen(lock_fd, 'r+b')
 rec = {{'complete': False, 'commands': []}}
-runner = direct.CommandRunner(root, out, rec, lambda: (out / 'receipt.json').write_text(json.dumps(rec)))
+def save_sub():
+    target = out / 'receipt.json'
+    tmp = out / f'.receipt.json.{{os.getpid()}}.tmp'
+    try:
+        tmp.write_text(json.dumps(rec, indent=2) + '\\n')
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+runner = direct.CommandRunner(root, out, rec, save_sub)
 try:
     fcntl.flock(lf, fcntl.LOCK_EX)
-    (root / 'sub_pid.txt').write_text(str(os.getpid()))
+    pid_tmp = root / f'.sub_pid.{{os.getpid()}}.tmp'
+    pid_tmp.write_text(str(os.getpid()))
+    os.replace(pid_tmp, root / 'sub_pid.txt')
     runner.run('inner-writer', [sys.executable, '-B', '-c', {inner_tool_code!r}, {str(ready_file)!r}], timeout=60)
     rec['complete'] = True
 finally:
     try: fcntl.flock(lf, fcntl.LOCK_UN)
     finally: lf.close()
-    (out / 'receipt.json').write_text(json.dumps(rec))
+    save_sub()
 ''')
                 # Concurrent waiter that blocks on flock until subsuite releases it,
                 # then immediately checks whether inner_tool is ALREADY dead (no early lock handoff!).
@@ -1668,7 +1679,7 @@ finally:
                 jobs = 1 if mode.endswith('j1') else 4
                 fail_sibling = (mode == 'sibling-fail-j4')
                 coord_script = root / 'coord.py'
-                coord_script.write_text(f'''import json, pathlib, sys, time
+                coord_script.write_text(f'''import json, os, pathlib, sys, time
 sys.path.insert(0, {str(E.HERE)!r})
 import test_direct as direct
 root = pathlib.Path({str(root)!r})
@@ -1676,7 +1687,15 @@ out = root / 'coord-out'
 out.mkdir()
 rec = {{'complete': False, 'commands': []}}
 def save():
-    pathlib.Path({str(coord_receipt)!r}).write_text(json.dumps(rec))
+    target = pathlib.Path({str(coord_receipt)!r})
+    tmp = target.with_name(f'.{{target.name}}.{{os.getpid()}}.tmp')
+    try:
+        tmp.write_text(json.dumps(rec, indent=2) + '\\n')
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+save()
 runner = direct.CommandRunner(root, out, rec, save)
 def fail_after_ready():
     ready = pathlib.Path({str(ready_file)!r})
@@ -1783,7 +1802,10 @@ finally:
 import json, os, pathlib, signal, subprocess, sys, time
 if {catch_term!r}:
     def _on_term(_s, _f):
-        pathlib.Path({str(term_seen_file)!r}).write_text('term')
+        tf = pathlib.Path({str(term_seen_file)!r})
+        tt = tf.with_suffix('.tmp')
+        tt.write_text('term')
+        os.replace(tt, tf)
     signal.signal(signal.SIGTERM, _on_term)
 scope = os.environ.get('MLF_BUILD_SCOPE', '')
 supervised = scope.isdigit() and int(scope) == os.getpgrp()
@@ -1871,10 +1893,16 @@ try:
         else:
             raise
     if contended:
-        pathlib.Path({str(waiter_blocked)!r}).write_text('blocked')
+        bf = pathlib.Path({str(waiter_blocked)!r})
+        bt = bf.with_suffix('.tmp')
+        bt.write_text('blocked')
+        os.replace(bt, bf)
         fcntl.flock(lf, fcntl.LOCK_EX)
     else:
-        pathlib.Path({str(waiter_blocked)!r}).write_text('uncontended')
+        bf = pathlib.Path({str(waiter_blocked)!r})
+        bt = bf.with_suffix('.tmp')
+        bt.write_text('uncontended')
+        os.replace(bt, bf)
     tainted = os.path.lexists({str(root / '.direct-runtime.tainted')!r})
     states = {{}}
     for role in ('writer', 'clang'):
@@ -1922,7 +1950,7 @@ finally:
                         # do NOT swallow ProcessLookupError when delivering the overlapping 2nd SIGTERM.
                         t_wait = time.monotonic() + 5.0
                         while not term_seen_file.is_file() and time.monotonic() < t_wait:
-                            time.sleep(0.005)
+                            time.sleep(0.002)
                         self.assertTrue(term_seen_file.is_file(), 'timeout SIGTERM did not reach writer')
                         os.kill(holder.pid, signal.SIGTERM)
                     rc = holder.wait(timeout=5.0)
@@ -2230,6 +2258,59 @@ pathlib.Path({str(waiter_result)!r}).write_text(json.dumps({{
             self.assertTrue(receipt['complete'])
             self.assertEqual(len(receipt['commands']), 21)
             self.assertNotIn('prewarm-direct-runtime', [c['name'] for c in receipt['commands']])
+
+    def test_query_json_saves_receipt_atomically_without_truncating_prior_json(self):
+        """Production test_query_json.py must write receipt.json via temp + replace (never in-place truncate)."""
+        import test_query_json
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory).resolve()
+            build = tmp / 'build'
+            (build / 'bin').mkdir(parents=True)
+            receipt = build / 'receipt.json'
+            receipt.write_text('{}')
+            out = tmp / 'out'
+            orig_write_text = Path.write_text
+            write_targets = []
+            injected = [False]
+
+            def hooked_write(self_path, data, *a, **kw):
+                if self_path.parent == out:
+                    write_targets.append(self_path.name)
+                    # Simulate a mid-write crash on the 2nd save (after initial receipt.json exists).
+                    if len(write_targets) == 2 and not injected[0]:
+                        injected[0] = True
+                        raise OSError('injected mid-write interruption')
+                return orig_write_text(self_path, data, *a, **kw)
+
+            argv = ['test_query_json.py', '--build-receipt', str(receipt),
+                    '--output', str(out), '--clang', 'clang']
+            with mock.patch.object(sys, 'argv', argv), \
+                 mock.patch.object(Path, 'write_text', hooked_write), \
+                 mock.patch.object(test_query_json, 'authenticate_build',
+                                   side_effect=RuntimeError('stop after initial save')):
+                with self.assertRaises(OSError):
+                    test_query_json.main()
+            self.assertTrue(injected[0], 'expected 2nd save to trigger mid-write injection')
+            self.assertEqual(write_targets, ['receipt.json.new', 'receipt.json.new'])
+            # Prior valid receipt.json must remain intact and parseable (never 0-byte) and temp cleaned up.
+            parsed = json.loads((out / 'receipt.json').read_text())
+            self.assertFalse(parsed['complete'])
+            self.assertFalse((out / 'receipt.json.new').exists())
+
+    def test_linux_subreaper_token_write_avoids_fsync_and_preserves_fail_closed_contract(self):
+        """Verify ephemeral IPC reaped token avoids fsync stalls while preserving atomic os.replace."""
+        import ast
+        tree = ast.parse(E.direct._LINUX_RUNTIME_SCOPE_EXEC)
+        attrs = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+        names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        self.assertNotIn('fsync', attrs | names)
+        self.assertIn('replace', attrs)
+        with tempfile.TemporaryDirectory() as directory:
+            token = Path(directory) / '.reaped-token'
+            with mock.patch('os.fsync', side_effect=AssertionError('reaped token must not call os.fsync')):
+                E.direct._write_reaped_token(token, 'attempt123')
+            self.assertTrue(E.direct._has_valid_reaped_token(token, 'attempt123'))
+            self.assertFalse(token.with_suffix('.tmp').exists())
 
 
 if __name__ == '__main__':
