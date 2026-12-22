@@ -44,6 +44,63 @@ const option = (argv, flag) => {
   assert.equal(argv.filter(value => value === flag).length,1,'One '+flag+' argument');
   return argv[argv.indexOf(flag)+1];
 };
+const parseParallelTasks = call => {
+  const argv = call.argv;
+  assert.deepEqual(argv.slice(0,3),['python3','-B','tools/shared/run_parallel_steps.py']);
+  let i = 3;
+  let jobs = null;
+  while (i < argv.length && argv[i] !== '--task') {
+    if (argv[i] === '--jobs') {
+      jobs = positive(argv[i+1], 'parallel --jobs');
+      assert.ok(jobs <= 4, 'CI parallel step runner must not oversubscribe 4-vCPU runners');
+      i += 2;
+    } else if (argv[i] === '--cancel-grace') {
+      assert.ok(Number(argv[i+1]) > 0, 'invalid --cancel-grace');
+      i += 2;
+    } else {
+      assert.fail('Unexpected run_parallel_steps.py option: ' + argv[i]);
+    }
+  }
+  assert.ok(jobs !== null, 'CI run_parallel_steps.py invocation must declare explicit --jobs');
+  const tasks = [];
+  const names = new Set();
+  while (i < argv.length) {
+    assert.equal(argv[i], '--task', 'Expected --task token');
+    const name = argv[i+1];
+    assert.ok(name && !names.has(name), 'Duplicate or empty parallel task name: ' + name);
+    names.add(name);
+    i += 2;
+    let slots = 1, weight = 1;
+    const after = [];
+    while (i < argv.length && argv[i] !== '--') {
+      if (argv[i] === '--slots') { slots = positive(argv[i+1], name + ' --slots'); i += 2; }
+      else if (argv[i] === '--weight') {
+        weight = Number(argv[i+1]);
+        assert.ok(Number.isSafeInteger(weight) && weight >= 0, name + ' --weight must be non-negative');
+        i += 2;
+      } else if (argv[i] === '--after') { after.push(argv[i+1]); i += 2; }
+      else assert.fail('Unexpected task option: ' + argv[i]);
+    }
+    assert.ok(slots <= jobs, `Task ${name} slots (${slots}) exceed --jobs (${jobs})`);
+    assert.equal(argv[i], '--', 'Missing -- for task ' + name);
+    i += 1;
+    const end = argv.indexOf('--end-task', i);
+    assert.ok(end > i, 'Missing --end-task or empty command for task ' + name);
+    tasks.push({name, slots, weight, after, argv: argv.slice(i, end)});
+    i = end + 1;
+  }
+  assert.ok(tasks.length > 0, 'run_parallel_steps.py requires at least one task');
+  for (const task of tasks) {
+    for (const dep of task.after) {
+      assert.ok(names.has(dep) && dep !== task.name, `Invalid --after ${dep} on task ${task.name}`);
+    }
+  }
+  return {jobs, tasks};
+};
+const expandStepCalls = calls => calls.flatMap(call =>
+  call.argv[2] === 'tools/shared/run_parallel_steps.py'
+    ? parseParallelTasks(call).tasks.map(task => ({...call, argv: task.argv, task}))
+    : [call]);
 const positive = (value, label) => {
   const number = Number(value);
   assert.ok(Number.isSafeInteger(number) && number > 0, label + ' must be a positive integer');
@@ -56,16 +113,34 @@ const enclosingSeconds = (value, step = {}) => {
   assert.ok(stepSeconds <= jobSeconds, 'A step must fit within its job budget');
   return stepSeconds;
 };
-const guard = (argv, outerSeconds, requireOutputBound = false) => {
+const parseWatchdog = (argv, outerSeconds, requireOutputBound = false) => {
   assert.deepEqual(argv.slice(0,3),['python3','-B','tools/shared/resource_watchdog.py']);
-  const bound = flag => positive(option(argv, flag), flag);
-  const seconds = bound('--seconds');
+  const allowed = new Set(['--seconds','--address-space-mib','--rss-mib','--disk-free-mib','--max-output-mib']);
+  const seen = new Map();
+  let i = 3;
+  while (i < argv.length && argv[i].startsWith('-')) {
+    const flag = argv[i];
+    assert.ok(allowed.has(flag), 'Disallowed or unexpected resource_watchdog.py option: ' + flag);
+    assert.ok(!seen.has(flag), 'Duplicate resource_watchdog.py option: ' + flag);
+    assert.ok(i + 1 < argv.length, 'Missing value for ' + flag);
+    seen.set(flag, positive(argv[i + 1], flag));
+    i += 2;
+  }
+  for (const required of ['--seconds','--address-space-mib','--rss-mib','--disk-free-mib']) {
+    assert.ok(seen.has(required), 'Missing required resource_watchdog.py option: ' + required);
+  }
+  if (requireOutputBound) assert.ok(seen.has('--max-output-mib'), 'Missing required --max-output-mib');
+  const seconds = seen.get('--seconds');
   assert.ok(seconds < outerSeconds, 'The watchdog must finish before its enclosing timeout');
-  assert.ok(bound('--rss-mib') <= bound('--address-space-mib'), 'RSS must fit within the address-space limit');
-  bound('--disk-free-mib');
-  if (requireOutputBound || argv.includes('--max-output-mib')) bound('--max-output-mib');
-  return seconds;
+  assert.ok(seen.get('--rss-mib') <= seen.get('--address-space-mib'), 'RSS must fit within the address-space limit');
+  assert.ok(i < argv.length && !argv[i].startsWith('-'), 'Missing resource_watchdog.py output directory');
+  const outDir = argv[i];
+  const inner = argv.slice(i + 1);
+  assert.ok(inner.length > 0, 'Missing inner command after resource_watchdog.py output directory');
+  return {seconds, outDir, inner, options: seen};
 };
+const guard = (argv, outerSeconds, requireOutputBound = false) =>
+  parseWatchdog(argv, outerSeconds, requireOutputBound).seconds;
 const expectProducerQuery = query => {
   const good = {complete:true,producer_host:'GHC',typecheck_only:false};
   for (const [change, status] of [[{},0],[{complete:false},1],[{producer_host:'MLF'},1],[{typecheck_only:true},1]]) {
@@ -396,7 +471,8 @@ function verifyPartition(value) {
   // Keep exactly one owner, including after a shard or display name change.
   const framework=command(value,'tools/shared/test_framework_direct.py');
   for (const leg of legs) assert.equal(selected(framework,{matrix:leg}),leg.optimizer_shard==='graphs');
-  const frameworkCalls=argvCalls(framework,{matrix:legs.find(leg=>leg.optimizer_shard==='graphs')});
+  const frameworkOuterCalls=argvCalls(framework,{matrix:legs.find(leg=>leg.optimizer_shard==='graphs')});
+  const frameworkCalls=expandStepCalls(frameworkOuterCalls).filter(call=>call.argv.includes('tools/shared/test_framework_direct.py'));
   assert.equal(frameworkCalls.length,1);
   const frameworkArgv=[...frameworkCalls[0].argv];
   assert.ok(positive(option(frameworkArgv,'--suite-timeout'),'Framework timeout') < enclosingSeconds(value,framework),
@@ -404,7 +480,7 @@ function verifyPartition(value) {
   frameworkArgv.splice(frameworkArgv.indexOf('--suite-timeout'),2);
   assert.deepEqual(frameworkArgv,['python3','tools/shared/test_framework_direct.py',
     '--build-receipt','.mlf-build/shared-ghc/receipt.json','--output','.mlf-build/framework-direct','--suite','all']);
-  requireFailurePropagation(framework.run,{},frameworkCalls);
+  requireFailurePropagation(framework.run,{},frameworkOuterCalls);
   for (const script of ['tools/shared/test_artifact_binary_modular.py']) {
     const step=command(value,script);
     const calls=argvCalls(step);
@@ -417,6 +493,13 @@ function verifyPartition(value) {
     const calls=argvCalls(commandStep(metadata,script));
     assert.deepEqual(sorted(calls),sorted([['-B'],['-O','-B']].map(flags=>({argv:['python3',...flags,script]}))));
   }
+  const parallelMetaStep=commandStep(metadata,'tools/shared/test_run_parallel_steps.py');
+  const parallelMetaCalls=argvCalls(parallelMetaStep);
+  assert.deepEqual(sorted(parallelMetaCalls),sorted(
+    ['tools/shared/test_run_parallel_steps.py','tests/ncg-win64-qualify/test_emit_parallel.py']
+      .flatMap(script=>[['-W','error::ResourceWarning','-B'],['-W','error::ResourceWarning','-O','-B']]
+        .map(flags=>({argv:['python3',...flags,script]})))));
+  requireFailurePropagation(parallelMetaStep.run,{},parallelMetaCalls);
   const campaign=command(value,'runtime/mlf_build_runner.c');
   const parity=campaignStep(value,'parity');
   const lifecycle=command(value,'--locked test --target lifecycle');
@@ -559,7 +642,8 @@ function verifyGuarded(value) {
     'tools/shared/test_artifact_binary.py'];
   for (const step of new Set(names.map(name=>command(value,name)))) {
     const options={stubs:'pkg-config() { printf "/fixture/lib\\n"; }\ntest() { return 0; }'};
-    const calls=argvCalls(step,{},options);
+    const outerCalls=argvCalls(step,{},options);
+    const calls=expandStepCalls(outerCalls);
     for (const name of names.filter(name=>step.run.includes(name))) {
       const [script,...tokens]=name.split(' ');
       const matches=calls.filter(call=>call.argv.includes(script) && tokens.every(token=>call.argv.includes(token)));
@@ -580,11 +664,17 @@ function verifyGuarded(value) {
         assert.equal(args.length,10,'Run the complete Patricia inventory without local selectors');
       }
       if (script==='tools/shared/test_artifact_binary.py') {
-        for (const [flag,expected] of [['--source-root',process.cwd()],['--build-receipt','.mlf-build/shared-ghc/receipt.json'],
-          ['--partial-write-sink','/dev/full']]) assert.equal(option(matches[0].argv,flag),expected);
+        const {inner}=parseWatchdog(matches[0].argv,enclosingSeconds(value,step),true);
+        const outputDir=option(inner,'--output');
+        assert.deepEqual(inner,['python3','-B','tools/shared/test_artifact_binary.py',
+          '--source-root',process.cwd(),
+          '--build-receipt','.mlf-build/shared-ghc/receipt.json',
+          '--clang','clang',
+          '--partial-write-sink','/dev/full',
+          '--output',outputDir],'artifact-binary-native inner argv must match exact contract');
       }
     }
-    requireFailurePropagation(step.run,options,calls);
+    requireFailurePropagation(step.run,options,outerCalls);
   }
   const map=command(value,'tools/performance/map-policy/run_controls.py');
   const options={variables:['MAP_POLICY_SOURCE']};
@@ -598,14 +688,128 @@ function verifyGuarded(value) {
 }
 function verifyHeader(value) {
   const step=command(value,'tools/shared/test_header_validation_adapter.py');
-  const calls=argvCalls(step);
-  assert.equal(calls.length,3);
+  const outerCalls=argvCalls(step);
+  const expanded=expandStepCalls(outerCalls);
+  const headerCalls=expanded.filter(call=>call.argv.includes('tools/shared/test_header_validation_adapter.py'));
+  const nativeLibCalls=expanded.filter(call=>call.argv.includes('tools/shared/test_native_library.py'));
+  assert.equal(headerCalls.length,2);
+  assert.equal(nativeLibCalls.length,1);
   const pure=[['-B'],['-O','-B']].map(flags=>({argv:['python3',...flags,'tools/shared/test_header_validation_adapter.py']}));
-  assert.deepEqual(sorted(calls.slice(0,2)),sorted(pure));
-  assert.deepEqual(calls[2],{argv:['python3','tools/shared/test_native_library.py',
+  assert.deepEqual(sorted(headerCalls.map(c=>({argv:c.argv}))),sorted(pure));
+  assert.deepEqual(nativeLibCalls[0].argv,['python3','tools/shared/test_native_library.py',
     '--build-receipt','.mlf-build/shared-ghc/receipt.json',
-    '--output','.mlf-build/native-library','--clang','clang']});
-  requireFailurePropagation(step.run,{},calls);
+    '--output','.mlf-build/native-library','--clang','clang']);
+  if (nativeLibCalls[0].task) {
+    const byName=Object.fromEntries(expanded.map(c=>[c.task.name,c]));
+    assert.deepEqual(Object.keys(byName).sort(),[
+      'artifact-binary-native','framework-direct','guest-framework','guest-state-laws',
+      'header-validation-normal','header-validation-opt','native-library',
+    ],'optimizer-graphs parallel step must contain the exact 7 reviewed qualification tasks');
+    for (const [name,call] of Object.entries(byName)) {
+      assert.equal(call.task.slots,1,name + ' must charge 1 slot');
+    }
+    const headerNames=headerCalls.map(c=>c.task.name).sort();
+    assert.deepEqual([...nativeLibCalls[0].task.after].sort(),headerNames,
+      'native-library must wait for both header validation adapter checks');
+    assert.deepEqual(byName['guest-framework'].argv,['python3','tools/shared/test_guest_framework.py',
+      '--build-receipt','.mlf-build/shared-ghc/receipt.json','--output','.mlf-build/guest-framework-source']);
+    assert.deepEqual(byName['guest-state-laws'].argv,['python3','tools/shared/test_guest_state_laws.py',
+      '--build-receipt','.mlf-build/shared-ghc/receipt.json','--output','.mlf-build/guest-state-laws']);
+  }
+  requireFailurePropagation(step.run,{},outerCalls);
+}
+function verifyUnprojectedGuards(value) {
+  // Check raw (pre-projection) workflow commands across ALL independent smoke
+  // jobs so --inherit-process-group or strict watchdog prefixes cannot be
+  // weakened in native, optimizer, or any preparation job.
+  const seenKeys=new Set();
+  let checked=0;
+  for (const id of smokeJobs) {
+    const entry=job(value,id);
+    const jobSeconds=positive(entry['timeout-minutes'],id + ' timeout') * 60;
+    for (const step of entry.steps) {
+      if (!step.run || !step.run.includes('tools/shared/resource_watchdog.py')) continue;
+      const stepSeconds=step['timeout-minutes']===undefined ? jobSeconds : positive(step['timeout-minutes'], 'Step timeout') * 60;
+      const key=jobSeconds + ':' + stepSeconds + ':' + step.run;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const options={stubs:'pkg-config() { printf "/fixture/lib\\n"; }\ntest() { return 0; }\nsha256sum() { printf "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  %s\\n" "$1"; }',
+        variables:['MAP_POLICY_SOURCE'],env:{DATATYPE_DIGEST:'a'.repeat(64),GITHUB_OUTPUT:'/dev/null'}};
+      const expanded=expandStepCalls(argvCalls(step,{},options));
+      for (const call of expanded) {
+        if (call.argv[2]!=='tools/shared/resource_watchdog.py') continue;
+        const {inner}=parseWatchdog(call.argv,stepSeconds);
+        if (inner[0]==='python3' && inner[1]==='-B' && inner[2]==='tools/testing/run.py') {
+          assert.equal(inner[3],'--inherit-process-group',
+            `${id}: every resource_watchdog.py invocation of tools/testing/run.py must pass --inherit-process-group`);
+          checked+=1;
+        }
+      }
+    }
+  }
+  assert.ok(checked>=10,'Expected to audit all watchdog-wrapped tools/testing/run.py invocations across smoke jobs');
+}
+function verifyRoutineParallel(value) {
+  const step=command(value,'tests/ncg-x86_64-encode/run.py');
+  inFixture(root=>{
+    fs.mkdirSync(path.join(root,'tools/release'),{recursive:true});
+    fs.writeFileSync(path.join(root,'tools/release/native-environment.sh'),'');
+    fixtureProgram(root,'emlf',['MLF_BUILD_RUNNER']);
+    const probeBin=path.join(root,'.mlf-build/ncg-x86_64-probe');
+    fs.mkdirSync(probeBin,{recursive:true});
+    for (const name of ['parts-normal','parts-profile']) {
+      fs.writeFileSync(path.join(probeBin,name),
+        '#!/bin/bash\nif [ "$1" = "4" ]; then printf "28\\n28\\n"; else printf -- "-15\\n-15\\n"; fi\n');
+      fs.chmodSync(path.join(probeBin,name),0o755);
+    }
+    const stubs=[
+      'command() { if [ "$1" = "-v" ]; then case "$2" in llvm-objdump) printf "/usr/bin/llvm-objdump\\n";; ghc) printf "/usr/bin/ghc\\n";; clang) printf "/usr/bin/clang\\n";; *) return 1;; esac; return 0; fi; builtin command "$@"; }',
+      'clang() { if [ "$1" = "--version" ]; then printf "clang version 19\\n"; else printf "x86_64-pc-linux-gnu\\n"; fi; }',
+      'head() { IFS= read -r _ || true; }',
+      'rm() { :; }',
+      'mkdir() { :; }',
+      'cmp() { :; }',
+      'sha256sum() { :; }',
+      'nm() { printf "mlf.parts.a t 0\\nmlf.parts.b t 0\\nmlf.parts.c t 0\\n"; }',
+      'awk() { return 0; }',
+      'test() { return 0; }',
+    ].join('\n');
+    const options={cwd:root,env:{MLF_CI_BACKEND:'mlf-ncg'},commands:['python3'],
+      variables:['MLF_BUILD_RUNNER'],stubs};
+    const outerCalls=argvCalls(step,{},options);
+    const parallelCalls=outerCalls.filter(c=>c.argv[2]==='tools/shared/run_parallel_steps.py');
+    const emlfCalls=outerCalls.filter(c=>c.argv[0]==='emlf');
+    assert.equal(parallelCalls.length,1);
+    assert.equal(emlfCalls.length,2,'Parts.hs normal + MLF_NCG_PROFILE determinism probe must remain intact');
+    const toolset=root+'/.mlf-build/shared-ghc/bin';
+    const emlf=toolset+'/emlf';
+    const runtimeC=root+'/runtime/mlf_runtime.c';
+    assert.equal(parallelCalls[0].MLF_BUILD_RUNNER,toolset+'/mlf-build-runner');
+    const {jobs,tasks}=parseParallelTasks(parallelCalls[0]);
+    assert.ok(jobs>=1 && jobs<=4);
+    const byName=Object.fromEntries(tasks.map(t=>[t.name,t]));
+    const expected={
+      'build-strategies':{slots:2,argv:['python3','-B','tools/shared/test_build_strategies.py',
+        '--backend=mlf-ncg','--compiler',emlf,'--manager',toolset+'/mlfpkg']},
+      'direct-package':{slots:1,argv:['python3','-B','tests/direct-package/run.py',
+        '--emlf',emlf,'--mlfpkg',toolset+'/mlfpkg','--runner',toolset+'/mlf-build-runner','--clang','/usr/bin/clang']},
+      'ncg-x86_64-encode':{slots:1,argv:['python3','-B','tests/ncg-x86_64-encode/run.py','--ghc','/usr/bin/ghc']},
+      'ncg-machine':{slots:1,argv:['python3','-B','tests/ncg-machine/run.py',emlf,'--ghc','/usr/bin/ghc']},
+      'ncg-runtime':{slots:1,argv:['python3','-B','tests/ncg-runtime/run.py',emlf,'--ghc','/usr/bin/ghc']},
+      'ncg-constants':{slots:1,argv:['python3','-B','tests/ncg-constants/run.py',emlf,runtimeC]},
+      'ncg-effects':{slots:1,argv:['python3','-B','tests/ncg-effects/run.py',emlf,runtimeC]},
+      'ncg-effects-results':{slots:1,argv:['python3','-B','tests/ncg-effects/results.py',emlf,runtimeC]},
+      'ncg-tail-padding':{slots:1,argv:['python3','-B','tests/ncg-tail-padding/run.py',emlf,runtimeC]},
+      'ncg-curry':{slots:1,argv:['python3','-B','tests/ncg-curry/run.py',emlf,'--ghc','/usr/bin/ghc']},
+      'ncg-entry':{slots:1,argv:['python3','-B','tests/ncg-entry/run.py',emlf,'--ghc','/usr/bin/ghc']},
+    };
+    assert.deepEqual(Object.keys(byName).sort(),Object.keys(expected).sort());
+    for (const [name,spec] of Object.entries(expected)) {
+      assert.equal(byName[name].slots,spec.slots,name + ' slot mismatch');
+      assert.deepEqual(byName[name].argv,spec.argv,name + ' exact argv mismatch');
+    }
+    requireFailurePropagation(step.run,options,outerCalls);
+  });
 }
 function verifyInstall(value) {
   inFixture(root=>{
@@ -1019,8 +1223,11 @@ function verifySharing(value) {
   }
 }
 
-const validators=[verifySharing,verifyPartition,verifyDirect,verifyGuarded,verifyHeader,verifyInstall,verifyIo,verifyCampaignCalls,verifyAggregate];
+const validators=[verifySharing,verifyPartition,verifyDirect,verifyGuarded,verifyHeader,verifyRoutineParallel,verifyInstall,verifyIo,verifyCampaignCalls,verifyAggregate];
 const verify=value=>{
+  if (smokeJobs.some(id=>job(value,id).steps.some(step=>(step.run || '').includes('tools/testing/run.py')))) {
+    verifyUnprojectedGuards(value);
+  }
   const checked=projected(value);
   for (const validate of validators) validate(checked);
   // Validate independently if one worker diverges from the common smoke steps.
@@ -1161,15 +1368,15 @@ const cases=[
     const value=projected(workflow);
     native(value)['timeout-minutes']-=1;
     const framework=command(value,'--suite all');
-    const frameworkCall=argvCalls(framework)[0].argv;
+    const frameworkCall=expandStepCalls(argvCalls(framework)).find(c=>c.argv.includes('tools/shared/test_framework_direct.py')).argv;
     changeOption(framework,'--suite-timeout',String(Number(option(frameworkCall,'--suite-timeout'))+1));
     const binary=command(value,'tools/shared/test_artifact_binary.py');
-    const binaryCall=argvCalls(binary,{},{stubs:'test() { return 0; }'})[0].argv;
+    const binaryCall=expandStepCalls(argvCalls(binary,{},{stubs:'test() { return 0; }'})).find(c=>c.argv.includes('tools/shared/test_artifact_binary.py')).argv;
     changeOption(binary,'--seconds',String(Number(option(binaryCall,'--seconds'))+1));
     changeOption(binary,'--rss-mib',String(Number(option(binaryCall,'--rss-mib'))-128));
     changeOption(binary,'--max-output-mib',String(Number(option(binaryCall,'--max-output-mib'))+1));
     const before=option(binaryCall,'--output'),after='.mlf-build/relocated-artifact-results';
-    changeOption(binary,'--output',after);
+    binary.run=binary.run.replace(before,after);
     const upload=actionStep(native(value),'actions/upload-artifact');
     upload.with.path=[...paths(upload).filter(pattern=>!pattern.startsWith(before+'/')),after+'/**'].join('\n');
     verify(value);
@@ -1231,6 +1438,47 @@ const cases=[
   ['mutation/artifact%20collision',()=>mutate(workflow,value=>actionStep(native(value),'actions/upload-artifact').with.name='shared')],
   ['mutation/artifact-success-only',()=>mutate(workflow,value=>actionStep(native(value),'actions/upload-artifact').if='success()')],
   ['mutation/aggregate%20missing%20matrix',()=>mutate(workflow,value=>job(value,'pr-gate').needs=job(value,'pr-gate').needs.filter(name=>name!=='native'))],
+  ['mutation/parallel-oversubscribed-jobs',()=>{
+    mutate(workflow,value=>{
+      const step=command(value,'tools/testing/run.py framework-direct');
+      step.run=step.run.replace('--jobs 4','--jobs 5');
+    },value=>verifyHeader(projected(value)));
+    mutate(workflow,value=>{
+      const step=command(value,'tests/ncg-x86_64-encode/run.py');
+      step.run=step.run.replace('--jobs 4','--jobs 5');
+    },value=>verifyRoutineParallel(projected(value)));
+  }],
+  ['mutation/parallel-dropped-ncg-task',()=>mutate(workflow,value=>{
+    const step=command(value,'tests/ncg-x86_64-encode/run.py');
+    step.run=step.run.replace(/--task ncg-entry[\s\S]*?--end-task\s*\\\n\s*/,'');
+  },value=>verifyRoutineParallel(projected(value)))],
+  ['mutation/parallel-ncg-help-bypass',()=>mutate(workflow,value=>{
+    const step=command(value,'tests/ncg-x86_64-encode/run.py');
+    step.run=step.run.replace('tests/ncg-entry/run.py "$emlf" --ghc "$ghc_bin"','tests/ncg-entry/run.py --help');
+  },value=>verifyRoutineParallel(projected(value)))],
+  ['mutation/parallel-ncg-missing-arg',()=>mutate(workflow,value=>{
+    const step=command(value,'tests/ncg-x86_64-encode/run.py');
+    step.run=step.run.replace('tests/ncg-machine/run.py "$emlf" --ghc "$ghc_bin"','tests/ncg-machine/run.py "$emlf"');
+  },value=>verifyRoutineParallel(projected(value)))],
+  ['mutation/watchdog-missing-inherit-pgid',()=>mutate(workflow,value=>{
+    const step=command(value,'tools/testing/run.py --inherit-process-group artifact-binary-native');
+    step.run=step.run.replace('tools/testing/run.py --inherit-process-group artifact-binary-native','tools/testing/run.py artifact-binary-native');
+  },verifyUnprojectedGuards)],
+  ['mutation/watchdog-help-bypass',()=>{
+    mutate(workflow,value=>{
+      const step=command(value,'tools/testing/run.py --inherit-process-group artifact-binary-native');
+      step.run=step.run.replace('tools/shared/resource_watchdog.py --seconds 1800','tools/shared/resource_watchdog.py --help --seconds 1800');
+    },verifyUnprojectedGuards);
+    mutate(workflow,value=>{
+      const step=command(value,'tools/testing/run.py --inherit-process-group artifact-binary-native');
+      step.run=step.run.replace('tools/shared/resource_watchdog.py --seconds 1800','tools/shared/resource_watchdog.py --help --seconds 1800');
+    },value=>verifyGuarded(projected(value)));
+  }],
+  ['mutation/optimizer-only-missing-inherit-pgid',()=>mutate(workflow,value=>{
+    const opt=job(value,'optimizer');
+    const step=commandStep(opt,'tools/testing/run.py --inherit-process-group artifact-binary-native');
+    step.run=step.run.replace('tools/testing/run.py --inherit-process-group artifact-binary-native','tools/testing/run.py artifact-binary-native');
+  },verifyUnprojectedGuards)],
 ];
 const exact=process.env.MLF_TEST_SUITE===suite?process.env.MLF_TEST_EXACT:undefined;
 const chosen=cases.filter(([label])=>!exact||prefix+label===exact);

@@ -95,6 +95,9 @@ class DirectRuntime(unittest.TestCase):
             self.assertEqual(command, [self.tool, 'prepare-direct-runtime', self.tool.parent / 'emlf',
                                        str(self.driver), self.cache, self.out / 'compile.build', '-O2'])
             report, result = self.evidence(cached=False)
+            ctx = E.direct._RUNTIME_ATTEMPT_TLS.current
+            self.assertIsNotNone(ctx)
+            E.direct._write_reaped_token(ctx['reaped_token'], ctx['attempt_id'])
             self.runner.receipt['commands'].append(result)
             self.assertEqual(E.direct.command_diagnostics(command, E.direct.RUNTIME_PROGRESS), ([], b''))
             warning = E.direct.RUNTIME_PROGRESS + b'warning\n'
@@ -1800,12 +1803,10 @@ finally:
                 catch_term = (trigger == 'timeout-then-sigterm')
                 tool.write_text(f'''#!{sys.executable}
 import json, os, pathlib, signal, subprocess, sys, time
+term_seen = [False]
 if {catch_term!r}:
     def _on_term(_s, _f):
-        tf = pathlib.Path({str(term_seen_file)!r})
-        tt = tf.with_suffix('.tmp')
-        tt.write_text('term')
-        os.replace(tt, tf)
+        term_seen[0] = True
     signal.signal(signal.SIGTERM, _on_term)
 scope = os.environ.get('MLF_BUILD_SCOPE', '')
 supervised = scope.isdigit() and int(scope) == os.getpgrp()
@@ -1831,8 +1832,15 @@ tmp = pathlib.Path({str(ready_file)!r}).with_suffix('.tmp')
 tmp.write_text(json.dumps({{'writer': os.getpid(), 'clang': clang.pid, 'supervised': supervised,
                             'writer_pgid': os.getpgrp(), 'clang_pgid': os.getpgid(clang.pid)}}))
 os.replace(tmp, pathlib.Path({str(ready_file)!r}))
+term_published = False
 while True:
-    time.sleep(1)
+    if term_seen[0] and not term_published:
+        tf = pathlib.Path({str(term_seen_file)!r})
+        tt = tf.with_suffix('.tmp')
+        tt.write_text('term')
+        os.replace(tt, tf)
+        term_published = True
+    time.sleep(0.005)
 ''')
                 tool.chmod(0o755)
                 receipt.write_text(json.dumps({'outputs': {'compiler-tests': E.direct.identified(tool)}}))
@@ -2311,6 +2319,262 @@ pathlib.Path({str(waiter_result)!r}).write_text(json.dumps({{
                 E.direct._write_reaped_token(token, 'attempt123')
             self.assertTrue(E.direct._has_valid_reaped_token(token, 'attempt123'))
             self.assertFalse(token.with_suffix('.tmp').exists())
+
+    def test_write_reaped_token_short_write_zero_progress_and_replace_cleanup(self):
+        """_write_reaped_token must handle short writes, reject zero-progress, and clean .tmp on failure."""
+        orig_write = os.write
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # 1. Short write (3 bytes per os.write) completes cleanly.
+            token_ok = root / 'ok.token'
+            write_calls = [0]
+
+            def short_write(fd, data):
+                write_calls[0] += 1
+                return orig_write(fd, bytes(data)[:3])
+
+            with mock.patch('os.write', side_effect=short_write):
+                E.direct._write_reaped_token(token_ok, 'attempt_short_write')
+            self.assertGreater(write_calls[0], 3)
+            self.assertTrue(E.direct._has_valid_reaped_token(token_ok, 'attempt_short_write'))
+            self.assertFalse(token_ok.with_suffix('.tmp').exists())
+
+            # 2. Zero-progress os.write returning 0 raises OSError and unlinks .tmp.
+            token_zero = root / 'zero.token'
+            with mock.patch('os.write', return_value=0):
+                with self.assertRaisesRegex(OSError, 'zero-progress'):
+                    E.direct._write_reaped_token(token_zero, 'attempt_zero')
+            self.assertFalse(token_zero.exists())
+            self.assertFalse(token_zero.with_suffix('.tmp').exists())
+
+            # 3. Partial write followed by OSError unlinks .tmp and leaves no token.
+            token_part = root / 'part.token'
+            part_calls = [0]
+
+            def partial_then_fail(fd, data):
+                part_calls[0] += 1
+                if part_calls[0] == 1:
+                    return orig_write(fd, bytes(data)[:4])
+                raise OSError('injected partial write failure')
+
+            with mock.patch('os.write', side_effect=partial_then_fail):
+                with self.assertRaisesRegex(OSError, 'injected partial write failure'):
+                    E.direct._write_reaped_token(token_part, 'attempt_partial')
+            self.assertFalse(token_part.exists())
+            self.assertFalse(token_part.with_suffix('.tmp').exists())
+
+            # 4. os.replace failure after full write unlinks .tmp and leaves no token.
+            token_rep = root / 'rep.token'
+            with mock.patch('os.replace', side_effect=OSError('injected replace failure')):
+                with self.assertRaisesRegex(OSError, 'injected replace failure'):
+                    E.direct._write_reaped_token(token_rep, 'attempt_replace')
+            self.assertFalse(token_rep.exists())
+            self.assertFalse(token_rep.with_suffix('.tmp').exists())
+
+    def test_linux_runtime_scope_exec_real_inline_token_write_faults(self):
+        """Exercise the exact _LINUX_RUNTIME_SCOPE_EXEC inline write loop under short/zero/partial/replace faults."""
+        if sys.platform != 'linux':
+            return
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cases = [
+                ('short', 0, True),
+                ('zero', 125, False),
+                ('partial-err', 125, False),
+                ('replace-err', 125, False),
+            ]
+            for mode, expected_rc, expect_token in cases:
+                with self.subTest(mode=mode):
+                    token = root / f'{mode}.token'
+                    harness = root / f'harness_{mode}.py'
+                    harness.write_text(f'''import os, sys
+mode = {mode!r}
+orig_write = os.write
+orig_replace = os.replace
+calls = [0]
+def patched_write(fd, data):
+    calls[0] += 1
+    if mode == 'short':
+        return orig_write(fd, bytes(data)[:3])
+    if mode == 'zero':
+        return 0
+    if mode == 'partial-err':
+        if calls[0] == 1:
+            return orig_write(fd, bytes(data)[:4])
+        raise OSError('injected inline partial write failure')
+    return orig_write(fd, data)
+def patched_replace(src, dst):
+    if mode == 'replace-err':
+        raise OSError('injected inline replace failure')
+    return orig_replace(src, dst)
+os.write = patched_write
+os.replace = patched_replace
+sys.argv = ['inline', sys.executable, '-B', '-c', 'raise SystemExit(0)']
+exec({E.direct._LINUX_RUNTIME_SCOPE_EXEC!r}, {{'__name__': '__main__'}})
+''')
+                    env = dict(os.environ, _MLF_RUNTIME_ATTEMPT_ID=f'inline_{mode}_id',
+                               _MLF_RUNTIME_REAPED_TOKEN=str(token))
+                    proc = subprocess.run([sys.executable, '-B', str(harness)], env=env,
+                                          capture_output=True, timeout=10)
+                    self.assertEqual(proc.returncode, expected_rc, proc.stderr.decode(errors='replace'))
+                    self.assertFalse(token.with_suffix('.tmp').exists(), f'{mode} leaked .tmp file')
+                    if expect_token:
+                        self.assertTrue(E.direct._has_valid_reaped_token(token, f'inline_{mode}_id'))
+                    else:
+                        self.assertFalse(token.exists(), f'{mode} must not publish token')
+
+    def test_crc_process_supervisor_nested_batch_worker_cancel_reaps_before_unlock(self):
+        """Real crc_process_supervisor.py cancel must give batch worker time to reap writer+clang & clear taint."""
+        import crc_process_supervisor as sup
+        self.assertGreater(sup.TERM_ESCALATION_SECONDS, 0.35,
+                           'supervisor TERM escalation must exceed test_direct Linux subreaper grace (0.35s)')
+        if sys.platform != 'linux':
+            return
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cache = root / 'runtime-objects'
+            cache.mkdir()
+            source = root / 'runtime/mlf_runtime.c'
+            source.parent.mkdir()
+            source.write_bytes(b'#include "dep.h"\n')
+            driver = root / 'clang'
+            driver.write_bytes(b'driver')
+            receipt = root / 'producer/receipt.json'
+            tool = receipt.parent / 'bin/compiler-tests'
+            tool.parent.mkdir(parents=True)
+            ready_file = root / 'writer_pids.json'
+            waiter_blocked = root / 'waiter_blocked.flag'
+            waiter_report = root / 'waiter_report.json'
+            sup_receipt = root / 'supervisor-receipt.json'
+            tool.write_text(f'''#!{sys.executable}
+import json, os, pathlib, signal, subprocess, sys, time
+scope = os.environ.get('MLF_BUILD_SCOPE', '')
+supervised = scope.isdigit() and int(scope) == os.getpgrp()
+r_fd, w_fd = os.pipe()
+clang_out = open({str(root / 'clang.stdout')!r}, 'wb')
+clang_err = open({str(root / 'clang.stderr')!r}, 'wb')
+clang_code = (
+    'import os, signal, sys, time; '
+    '(os.setpgid(0, 0) if sys.argv[2] == "detach" else None); '
+    'signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+    'os.write(int(sys.argv[1]), b"R"); os.close(int(sys.argv[1])); time.sleep(60)'
+)
+clang = subprocess.Popen(
+    [sys.executable, '-c', clang_code, str(w_fd), 'keep' if supervised else 'detach'],
+    pass_fds=(w_fd,), stdout=clang_out, stderr=clang_err,
+)
+clang_out.close(); clang_err.close()
+os.close(w_fd)
+if os.read(r_fd, 1) != b'R':
+    raise SystemExit(2)
+os.close(r_fd)
+tmp = pathlib.Path({str(ready_file)!r}).with_suffix('.tmp')
+tmp.write_text(json.dumps({{'writer': os.getpid(), 'clang': clang.pid, 'supervised': supervised}}))
+os.replace(tmp, pathlib.Path({str(ready_file)!r}))
+while True:
+    time.sleep(1)
+''')
+            tool.chmod(0o755)
+            receipt.write_text(json.dumps({'outputs': {'compiler-tests': E.direct.identified(tool)}}))
+            (root / 'receipt.json').write_text(json.dumps({'producer': E.direct.identified(receipt)}))
+
+            worker_script = root / 'supervised_worker.py'
+            worker_script.write_text(f'''import os, pathlib, sys
+sys.path.insert(0, {str(E.HERE)!r})
+import test_direct as direct
+import utf8_batch_worker as worker
+root = pathlib.Path({str(root)!r})
+direct.ROOT = root
+os.environ[direct.RUNTIME_SESSION] = str(root)
+out = root / 'holder-out'
+out.mkdir()
+def fake_suite_main(*, runner_factory, authenticate):
+    rec = {{'commands': []}}
+    r = runner_factory(root, out, rec, lambda: None)
+    argv = [{str(driver)!r}, '-O2', '-std=c11', '-I' + str(root / 'runtime'), '-c', str(root / 'runtime/mlf_runtime.c'), '-o', str(out / 'runtime.o')]
+    direct.compile_runtime(r, pathlib.Path({str(receipt)!r}), 'compile-runtime-O2', argv, timeout=60.0)
+worker.suite.main = fake_suite_main
+sys.argv = ['worker', '--build-receipt', {str(receipt)!r}, '--clang', {str(driver)!r}, '--output', str(out)]
+worker.execute()
+''')
+            waiter_script = root / 'waiter.py'
+            waiter_script.write_text(f'''import errno, fcntl, json, os, pathlib, time
+ready = pathlib.Path({str(ready_file)!r})
+deadline = time.monotonic() + 10.0
+while not ready.is_file() and time.monotonic() < deadline:
+    time.sleep(0.01)
+pids = json.loads(ready.read_text())
+lf = open({str(root / '.direct-runtime.lock')!r}, 'r+b')
+try:
+    contended = False
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            contended = True
+        else:
+            raise
+    bf = pathlib.Path({str(waiter_blocked)!r})
+    bt = bf.with_suffix('.tmp')
+    bt.write_text('blocked' if contended else 'uncontended')
+    os.replace(bt, bf)
+    if contended:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+    tainted = os.path.lexists({str(root / '.direct-runtime.tainted')!r})
+    states = {{}}
+    for role in ('writer', 'clang'):
+        pid = pids[role]
+        try:
+            raw = pathlib.Path(f'/proc/{{pid}}/stat').read_text()
+            st = raw.rsplit(') ', 1)[1].split()[0]
+            states[role] = 'zombie' if st == 'Z' else 'live:' + st
+        except (FileNotFoundError, ProcessLookupError):
+            states[role] = 'reaped'
+    pathlib.Path({str(waiter_report)!r}).write_text(json.dumps({{
+        'contended': contended, 'tainted': tainted, 'states': states, 'pids': pids,
+    }}))
+finally:
+    try: fcntl.flock(lf, fcntl.LOCK_UN)
+    finally: lf.close()
+''')
+            supervisor = subprocess.Popen(
+                [
+                    sys.executable, '-B', str(E.HERE / 'crc_process_supervisor.py'),
+                    '--receipt', str(sup_receipt), '--work-seconds', '30', '--cleanup-seconds', '5',
+                    sys.executable, '-B', str(worker_script),
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+            )
+            waiter = subprocess.Popen([sys.executable, '-B', str(waiter_script)])
+            try:
+                deadline = time.monotonic() + 10.0
+                while not waiter_blocked.is_file() and time.monotonic() < deadline:
+                    if supervisor.poll() is not None:
+                        self.fail(f'supervisor exited early: {supervisor.stderr.read().decode(errors="replace")}')
+                    time.sleep(0.01)
+                self.assertTrue(waiter_blocked.is_file(), 'waiter did not reach lock contention')
+                self.assertEqual(waiter_blocked.read_text(), 'blocked')
+                os.kill(supervisor.pid, signal.SIGTERM)
+                rc = supervisor.wait(timeout=10.0)
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(waiter.wait(timeout=5.0), 0)
+                sup_data = json.loads(sup_receipt.read_text())
+                self.assertTrue(sup_data['cleanup_complete'], sup_data)
+                self.assertEqual(sup_data['survivors'], [], sup_data)
+                self.assertEqual(sup_data['reason'], 'cancelled', sup_data)
+                report = json.loads(waiter_report.read_text())
+                self.assertTrue(report['contended'], report)
+                self.assertFalse(report['tainted'], f'real supervisor cancel should allow clean ECHILD handoff: {report}')
+                self.assertEqual(report['states'], {'writer': 'reaped', 'clang': 'reaped'}, report)
+            finally:
+                for p in (waiter, supervisor):
+                    if p.poll() is None:
+                        try: os.killpg(p.pid, signal.SIGKILL)
+                        except ProcessLookupError: p.kill()
+                        p.wait(timeout=2)
+                for s in (supervisor.stdout, supervisor.stderr):
+                    if s is not None:
+                        s.close()
 
 
 if __name__ == '__main__':

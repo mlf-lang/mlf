@@ -89,7 +89,13 @@ class FrontendExecutionBudget(unittest.TestCase):
                 self.assertNotIn('bin/tuple-list --', body)
                 for line in body.splitlines():
                     if 'tools/testing/run.py framework-direct -- ' in line:
-                        owners.append((step.get('if'), line.split('--suite ', 1)[1]))
+                        tail = line.split('--suite ', 1)[1].rstrip()
+                        if 'tools/shared/run_parallel_steps.py' in body:
+                            if tail.endswith('\\'):
+                                tail = tail[:-1].rstrip()
+                            if tail.endswith('--end-task'):
+                                tail = tail[:-len('--end-task')].rstrip()
+                        owners.append((step.get('if'), tail))
             self.assertEqual(owners, [("matrix.optimizer_shard == 'graphs'", 'all --suite-timeout 900')])
 
     def test_unknown_or_untyped_optimization_is_rejected(self):

@@ -593,6 +593,19 @@ def run(ghc, objdump, work):
         "-i" + str(ROOT / "libraries" / pkg)
         for pkg in ("mlf-foundation", "mlf-llvm")
     ]
+    # Precompile C support objects into this private build dir so parallel GHC
+    # runs never race on shared source-tree host.o(.tmp) / supervisor.o(.tmp).
+    host_obj = build / "host.o"
+    supervisor_obj = build / "mlf_process_supervisor.o"
+    for c_src, c_obj in (
+        (ROOT / "host/ghc/cbits/host.c", host_obj),
+        (ROOT / "runtime/mlf_process_supervisor.c", supervisor_obj),
+    ):
+        subprocess.run(
+            [ghc, "-c", "-I" + str(ROOT / "runtime"), str(c_src), "-o", str(c_obj)],
+            cwd=build,
+            check=True,
+        )
     subprocess.run(
         [
             ghc,
@@ -611,8 +624,8 @@ def run(ghc, objdump, work):
             build,
             "-I" + str(ROOT / "runtime"),
             HERE / "Main.hs",
-            ROOT / "host/ghc/cbits/host.c",
-            ROOT / "runtime/mlf_process_supervisor.c",
+            host_obj,
+            supervisor_obj,
             "-o",
             host,
         ],

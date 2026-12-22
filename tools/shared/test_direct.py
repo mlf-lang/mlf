@@ -588,8 +588,7 @@ def compile_runtime(runner, producer, name, command, *, timeout):
     taint_written = False
     attempt_id = uuid.uuid4().hex
     reaped_token = work / '.reaped-token'
-    attempt_ctx = {'attempt_id': attempt_id, 'reaped_token': reaped_token, 'entered': False}
-    run_succeeded = False
+    attempt_ctx = {'attempt_id': attempt_id, 'reaped_token': reaped_token}
     try:
         if lock_file is not None:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
@@ -616,10 +615,9 @@ def compile_runtime(runner, producer, name, command, *, timeout):
         try:
             runner.run(name, [tool, 'prepare-direct-runtime', build / 'bin/emlf', argv[0], cache, work, argv[1]],
                        expected=b'', timeout=timeout)
-            run_succeeded = True
         finally:
             _RUNTIME_ATTEMPT_TLS.current = prev_attempt
-        if attempt_ctx['entered'] and not _has_valid_reaped_token(reaped_token, attempt_id):
+        if not _has_valid_reaped_token(reaped_token, attempt_id):
             raise RuntimeError('direct runtime preparation did not confirm process-tree cleanup; cache tainted')
         verify_file(recorded, tool)
         verify_file(session, producer)
@@ -627,10 +625,7 @@ def compile_runtime(runner, producer, name, command, *, timeout):
     finally:
         try:
             if taint_written:
-                if not attempt_ctx['entered'] and run_succeeded:
-                    # Mocked runner.run in unit tests never spawned a real process.
-                    taint_path.unlink(missing_ok=True)
-                elif _has_valid_reaped_token(reaped_token, attempt_id):
+                if _has_valid_reaped_token(reaped_token, attempt_id):
                     reaped_token.unlink(missing_ok=True)
                     taint_path.unlink(missing_ok=True)
                 # Otherwise intentionally leave taint_path on disk (fail-closed)
@@ -688,7 +683,10 @@ def _write_reaped_token(token_path: Path, attempt_id: str) -> None:
             payload = (attempt_id + '\n').encode('ascii')
             view = memoryview(payload)
             while view:
-                view = view[os.write(fd, view):]
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError('zero-progress write to reaped token')
+                view = view[written:]
         finally:
             os.close(fd)
         os.replace(tmp, token_path)
@@ -846,7 +844,10 @@ if token_path and attempt_id:
             payload = (attempt_id + '\\n').encode('ascii')
             view = memoryview(payload)
             while view:
-                view = view[os.write(fd, view):]
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError('zero-progress write to reaped token')
+                view = view[written:]
         finally:
             os.close(fd)
         os.replace(tmp, token_path)
@@ -1023,8 +1024,6 @@ def run_owned_process(
 
         is_runtime_prep = _is_prepare_direct_runtime(command)
         attempt_ctx = getattr(_RUNTIME_ATTEMPT_TLS, 'current', None) if is_runtime_prep else None
-        if attempt_ctx is not None:
-            attempt_ctx['entered'] = True
         use_linux_subreaper = is_runtime_prep and sys.platform == 'linux'
         spawn_env = env
         if use_linux_subreaper:

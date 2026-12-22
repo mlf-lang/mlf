@@ -29,12 +29,24 @@ def run(args, out):
     build = out / "build"
     build.mkdir()
     host = build / ("generate.exe" if sys_name == "Windows" else "generate")
+    # Precompile C support objects into this private build dir so parallel GHC
+    # runs never race on shared source-tree host.o(.tmp) / supervisor.o(.tmp).
+    host_obj = build / "host.o"
+    supervisor_obj = build / "mlf_process_supervisor.o"
+    for c_src, c_obj in (
+        (ROOT / "host/ghc/cbits/host.c", host_obj),
+        (ROOT / "runtime/mlf_process_supervisor.c", supervisor_obj),
+    ):
+        subprocess.run(
+            [args.ghc, "-c", "-I" + str(ROOT / "runtime"), str(c_src), "-o", str(c_obj)],
+            cwd=build,
+            check=True,
+        )
     subprocess.run([
         args.ghc, "--make", "-j1", "-O0", "-v0", "-Werror=incomplete-patterns",
         "-Werror=incomplete-uni-patterns", "-i" + str(ROOT / "host/ghc"),
         *("-i" + str(p) for p in paths), "-outputdir", build,
-        "-I" + str(ROOT / "runtime"), source, ROOT / "host/ghc/cbits/host.c",
-        ROOT / "runtime/mlf_process_supervisor.c", "-o", host,
+        "-I" + str(ROOT / "runtime"), source, host_obj, supervisor_obj, "-o", host,
     ], cwd=build, check=True)
     guest = [args.emlf.resolve(), "--no-prelude"]
     for p in paths:

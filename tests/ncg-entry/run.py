@@ -31,11 +31,24 @@ def run(emlf, ghc, work):
     build = work / 'build'
     build.mkdir()
     generator = build / ('generator' + exe_suffix)
+    # Precompile C support objects into this private build dir so parallel GHC
+    # runs never race on shared source-tree host.o(.tmp) / supervisor.o(.tmp).
+    host_obj = build / 'host.o'
+    supervisor_obj = build / 'mlf_process_supervisor.o'
+    for c_src, c_obj in (
+        (ROOT / 'host/ghc/cbits/host.c', host_obj),
+        (ROOT / 'runtime/mlf_process_supervisor.c', supervisor_obj),
+    ):
+        subprocess.run(
+            [ghc, '-c', '-I' + str(ROOT / 'runtime'), str(c_src), '-o', str(c_obj)],
+            cwd=build,
+            check=True,
+        )
     subprocess.run([ghc, '--make', '-v0', '-j1', '-O0', '-Wno-deprecations',
                     '-Wno-star-is-type', '-Werror=incomplete-patterns', '-Werror=incomplete-uni-patterns',
                     '-i' + str(ROOT / 'host/ghc'), *['-i' + str(p) for p in includes],
                     '-outputdir', build, '-I' + str(ROOT / 'runtime'), src,
-                    ROOT / 'host/ghc/cbits/host.c', ROOT / 'runtime/mlf_process_supervisor.c',
+                    host_obj, supervisor_obj,
                     '-o', generator], check=True, cwd=build)
     seed = [emlf, '--no-prelude', *[x for p in includes for x in ('-i', p)], '--run', src]
     if target_args:
