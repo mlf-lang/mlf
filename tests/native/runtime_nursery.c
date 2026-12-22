@@ -30,6 +30,8 @@ extern void mlf_nursery_collect_with_masked_rbp_for_test(uintptr_t masked_rbp, u
 extern void mlf_nursery_geometry_for_test(size_t *out_block_size, size_t *out_os_page_size,
                                           size_t *out_protect_unit, int *out_verify);
 extern void mlf_nursery_grow_for_test(size_t target_blocks);
+extern uintptr_t mlf_nursery_align_base_for_test(uintptr_t raw_base, size_t alloc_size,
+                                                 size_t max_span, size_t protect_unit);
 extern void mlf_oldgen_set_mark_hard_cap_for_test(size_t cap);
 extern uint64_t mlf_oldgen_mark_overflows_for_test(void);
 extern void mlf_oldgen_collect_no_pre_minor_for_test(void);
@@ -4183,6 +4185,13 @@ static NOINLINE void r1_reacquire_block0_and_verify(size_t P, size_t pages_per_b
 #endif
 }
 
+static NOINLINE void r1_assert_base_avoids_low64k(void) {
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    require((mlf_nursery_base & (uintptr_t)0xFFFFFFFFu) >= (uintptr_t)65536u,
+            "nursery base must avoid low 64 KiB of any 4 GiB boundary");
+#endif
+}
+
 static void run_r1_geom_child(const char *block_kb_env, size_t expected_b, const char *label) {
     fflush(stdout);
     fflush(stderr);
@@ -4208,6 +4217,7 @@ static void run_r1_geom_child(const char *block_kb_env, size_t expected_b, const
         require(P >= 4096u && (P & (P - 1u)) == 0u, "unexpected P in geom child");
         require(U == (B >= P ? B : P), "unexpected U=max(B,P) in geom child");
         require(V == 2, "expected VERIFY=2 in geom child");
+        r1_assert_base_avoids_low64k();
 
         /* 1. Verify EVERY OS page of block 0 & block 1 starts PROT_NONE, becomes RW on
          *    acquire, returns to PROT_NONE after GC, and becomes RW again on reuse!
@@ -4308,6 +4318,7 @@ static void run_r1_cap_2u_boundary_child(const char *block_kb_env, size_t B, int
                 _exit(94);
             }
             /* Verify that single protection unit is genuinely usable under VERIFY=2! */
+            r1_assert_base_avoids_low64k();
             MlfValue *v = mlf_constructor1(292, mk_small(77));
             if (!is_nursery_addr(v) || rd_small(mlf_field(v, 0)) != 77) _exit(95);
         }
@@ -4518,6 +4529,14 @@ static NOINLINE int r1_win_verify_cap_unit_alloc(void) {
     return (is_nursery_addr(v) && rd_small(mlf_field(v, 0)) == 77) ? 0 : 95;
 }
 
+static NOINLINE int r1_win_base_avoids_low64k(void) {
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    return ((mlf_nursery_base & (uintptr_t)0xFFFFFFFFu) >= (uintptr_t)65536u) ? 1 : 0;
+#else
+    return 1;
+#endif
+}
+
 static int run_win_geom_child_entry(const char *mode) {
     mlf_register_roots(&g_roots[0], &g_roots[32]);
     size_t B = 0u, P = 0u, U = 0u;
@@ -4526,6 +4545,7 @@ static int run_win_geom_child_entry(const char *mode) {
     if (strcmp(mode, "cap-8-minus") == 0 || strcmp(mode, "cap-16-minus") == 0) {
         return (mlf_nursery_span == 0u && mlf_nursery_fast.cursor == NULL) ? 0 : 93;
     }
+    if (!r1_win_base_avoids_low64k()) return 102;
     if (strcmp(mode, "cap-8-exact") == 0 || strcmp(mode, "cap-16-exact") == 0) {
         size_t want_cap_b = (strcmp(mode, "cap-16-exact") == 0) ? 16384u : 8192u;
         if ((size_t)mlf_nursery_span != U || B != want_cap_b || V != 2) return 94;
@@ -4634,6 +4654,67 @@ static void test33_lever_r1_multipage_guard_and_cap_matrix_win(void) {
 }
 #endif
 
+static void test34_nursery_4gib_low64k_alignment_guard(void) {
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    if (mlf_nursery_span > 0u) {
+        require((mlf_nursery_base & (uintptr_t)0xFFFFFFFFu) >= (uintptr_t)65536u,
+                "live mlf_nursery_base must avoid low 64 KiB of any 4 GiB boundary");
+    }
+    static const size_t k_units[4] = { 8192u, 16384u, 65536u, 131072u };
+    const uintptr_t hi = (uintptr_t)UINT64_C(0x0000021300000000);
+    for (size_t ui = 0; ui < 4u; ++ui) {
+        size_t U = k_units[ui];
+        size_t guard_slop = (U >= 65536u) ? U : 65536u;
+        size_t spans[2] = { U, (size_t)128u * 1024u * 1024u };
+        for (size_t si = 0; si < 2u; ++si) {
+            size_t max_span = spans[si];
+            size_t alloc_size = max_span + U + guard_slop;
+            const struct {
+                uintptr_t raw;
+                uintptr_t want;
+                const char *name;
+            } cases[6] = {
+                { hi + (uintptr_t)0x00000u, hi + (uintptr_t)guard_slop, "exact 4GiB +0x00000" },
+                { hi + (uintptr_t)0x04000u, hi + (uintptr_t)guard_slop, "low64k +0x04000" },
+                { hi + (uintptr_t)0x0c000u, hi + (uintptr_t)guard_slop, "low64k +0x0c000" },
+                { hi + (uintptr_t)0x10000u,
+                  ((hi + (uintptr_t)0x10000u + (uintptr_t)(U - 1u)) & ~(uintptr_t)(U - 1u)),
+                  "boundary +0x10000" },
+                { hi - (uintptr_t)0x01000u, hi + (uintptr_t)guard_slop, "pre-4GiB -0x01000" },
+                { hi + (uintptr_t)0x12340000u,
+                  ((hi + (uintptr_t)0x12340000u + (uintptr_t)(U - 1u)) & ~(uintptr_t)(U - 1u)),
+                  "mid-slab +0x12340000" },
+            };
+            for (size_t ci = 0; ci < 6u; ++ci) {
+                uintptr_t got = mlf_nursery_align_base_for_test(cases[ci].raw, alloc_size, max_span, U);
+                require(got == cases[ci].want, cases[ci].name);
+                require(got >= cases[ci].raw, "aligned base must be >= raw_base");
+                require((got & (uintptr_t)(U - 1u)) == 0u, "aligned base must be protect_unit-aligned");
+                require((got - cases[ci].raw) <= (uintptr_t)(alloc_size - max_span),
+                        "aligned base + max_span must stay inside alloc_size");
+                require((got & (uintptr_t)0xFFFFFFFFu) >= (uintptr_t)65536u,
+                        "aligned base must stay >= 64 KiB above 4 GiB boundary");
+            }
+            /* Tight reservation without guard_slop must never exceed alloc_size bounds. */
+            uintptr_t tight = mlf_nursery_align_base_for_test(hi, max_span + U, max_span, U);
+            require(tight >= hi && (tight & (uintptr_t)(U - 1u)) == 0u &&
+                    (tight - hi) <= (uintptr_t)U,
+                    "tight reservation must stay within alloc_size");
+            if (U < 65536u) {
+                require(tight == hi, "tight reservation smaller than 64 KiB must fall back cleanly");
+            }
+        }
+    }
+    /* Invalid non-power-of-two protect_unit and near-UINTPTR_MAX wrap must return 0. */
+    require(mlf_nursery_align_base_for_test(hi, 131072u, 65536u, 0u) == 0u,
+            "zero protect_unit must be rejected");
+    require(mlf_nursery_align_base_for_test(hi, 131072u, 65536u, 12288u) == 0u,
+            "non-power-of-two protect_unit must be rejected");
+    require(mlf_nursery_align_base_for_test(UINTPTR_MAX - 15u, 131072u, 65536u, 8192u) == 0u,
+            "wrapping raw_base must be rejected");
+#endif
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
 #if defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
@@ -4702,6 +4783,7 @@ int main(int argc, char **argv) {
     test30_x86_64_unmangled_rbp_minor_and_major_gc();
     test31_lever_r1_indirect_one_hop_and_identities();
     test32_lever_r1_real_packed_same_chunk_and_nursery_entries();
+    test34_nursery_4gib_low64k_alignment_guard();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
