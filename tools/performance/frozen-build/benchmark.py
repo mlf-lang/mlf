@@ -114,6 +114,7 @@ def load_module(path: Path, name: str) -> types.ModuleType:
 arm64 = load_module(ROOT / 'tools/shared/arm64_audit.py', 'mlf_arm64_audit')
 matrix = load_module(HERE / 'matrix.py', 'mlf_frozen_matrix')
 backend_matrix = load_module(HERE / 'backend_matrix.py', 'mlf_frozen_backend_matrix')
+pinned_codegen = load_module(HERE / 'pinned_codegen.py', 'mlf_frozen_pinned_codegen')
 round_archive = load_module(HERE / 'round_archive.py', 'mlf_frozen_round_archive')
 split_run = load_module(HERE.parent / 'full-compiler' / 'split_run.py', 'frozen_native_split')
 
@@ -2024,6 +2025,8 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
         if 'backend_matrix' in report and checks_by_name.get('matrix_contract', {}).get('status') == 'pass':
             lines.extend(backend_matrix.summary(sys.modules[__name__], report))
         lines.extend(matrix.summary(sys.modules[__name__], report['matrix']))
+    if isinstance(report.get('pinned_codegen'), dict):
+        lines.extend(pinned_codegen.render_markdown_section(sys.modules[__name__], report['pinned_codegen']))
 
     if mode == 'compare':
         rts_c = checks_by_name.get('hosted_mlf_rts_allocated_bytes', {})
@@ -2158,6 +2161,15 @@ def cmd_run(args: argparse.Namespace) -> int:
             or seed_backend != arm64.DIRECT
             or output_backend != arm64.DIRECT):
         raise ValueError('--compare-llvm-seed requires --mode trend --full-matrix --repeats 1 '
+                         '--seed-backend mlf-ncg --output-backend mlf-ncg')
+    if args.pinned_codegen_benchmark and (
+            args.mode != 'trend'
+            or not args.full_matrix
+            or args.backend_matrix
+            or args.repeats != 1
+            or seed_backend != arm64.DIRECT
+            or output_backend != arm64.DIRECT):
+        raise ValueError('--pinned-codegen-benchmark requires --mode trend --full-matrix --repeats 1 '
                          '--seed-backend mlf-ncg --output-backend mlf-ncg')
     repo_root = args.repo_root.resolve(strict=True)
     head_producer = args.producer.resolve(strict=True)
@@ -2465,6 +2477,37 @@ def cmd_run(args: argparse.Namespace) -> int:
                 },
             }
             save_json_atomic(report_path, report)
+        if args.pinned_codegen_benchmark:
+            head_runner_path = None
+            if 'head' in seeds and isinstance(seeds['head'].get('tools'), dict):
+                runner_info = seeds['head']['tools'].get('runner')
+                if isinstance(runner_info, dict) and runner_info.get('path'):
+                    head_runner_path = Path(runner_info['path'])
+            report['pinned_codegen'] = pinned_codegen.run_pinned_codegen_benchmark(
+                bench,
+                native_module,
+                repo_root=repo_root,
+                head_sha=head_sha,
+                head_producer=head_producer,
+                head_runner=head_runner_path,
+                pinned_ghc_producer=args.pinned_ghc_producer,
+                ghc=ghc,
+                cc=cc,
+                ghc_jobs=head_auth.get('ghc_jobs', 1),
+                clang=clang,
+                workload=workload,
+                crate_rows=crate_rows,
+                ref_probe=report['cold_build_a_ghc']['type_probe'],
+                output=output,
+                setup_root=setup_root,
+                config=config,
+                pin_cpu=pin_cpu,
+                fused_plan=fused_plan,
+                crate_cli=crate_cli,
+                prepare_shapes=prepare_shapes,
+                helper=helper,
+            )
+            save_json_atomic(report_path, report)
         cold_a = report['cold_build_a_ghc']
         cold_base = report.get('cold_build_base_hosted_mlf')
         cold_head = report['cold_build_head_hosted_mlf']
@@ -2614,6 +2657,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument('--compare-llvm-seed', action='store_true',
                        help='In mlf-ncg trend mode, also build and time an LLVM-seeded native compiler '
                             'in the same round (output_backend=mlf-ncg) for apples-to-apples code quality.')
+    run_p.add_argument('--pinned-codegen-benchmark', action='store_true',
+                       help='In mlf-ncg trend mode, compile pinned mlf@PIN with GHC -O2, HEAD LLVM, and HEAD mlf-ncg '
+                            'and time all three compiling frozen-108 via fused mlf-ncg (Chain A, #464).')
+    run_p.add_argument('--pinned-ghc-producer', type=Path, default=None,
+                       help='Optional pre-built authenticated GHC O2 producer for pinned_codegen_source.')
     run_p.add_argument('--ncg', type=Path, help='Compile MLF IR with this arm64 backend in all HEAD lanes')
     run_p.add_argument('--seed-ncg', type=Path, help='Also select the IR compiler building the HEAD native tools')
     run_p.add_argument('--clang', default=os.environ.get('CLANG', 'clang'), help='Clang executable')
