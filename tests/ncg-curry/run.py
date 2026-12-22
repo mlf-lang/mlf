@@ -41,11 +41,24 @@ def run(work, emlf, ghc):
     build.mkdir()
     emitter = build / ('emitter.exe' if is_windows else 'emitter')
     runtime = ROOT / 'runtime'
+    # Precompile C support objects into this private build dir so parallel GHC
+    # runs never race on shared source-tree host.o(.tmp) / supervisor.o(.tmp).
+    host_obj = build / 'host.o'
+    supervisor_obj = build / 'mlf_process_supervisor.o'
+    for c_src, c_obj in (
+        (ROOT / 'host/ghc/cbits/host.c', host_obj),
+        (runtime / 'mlf_process_supervisor.c', supervisor_obj),
+    ):
+        subprocess.run(
+            [ghc, '-c', '-I' + str(runtime), str(c_src), '-o', str(c_obj)],
+            cwd=build,
+            check=True,
+        )
     subprocess.run([ghc, '--make', '-v0', '-j1', '-O0', '-Wno-deprecations', '-Wno-star-is-type',
                     '-Werror=incomplete-patterns', '-Werror=incomplete-uni-patterns',
                     '-i' + str(ROOT / 'host/ghc'), *['-i' + str(p) for p in includes],
-                    '-outputdir', build, '-I' + str(runtime), source, ROOT / 'host/ghc/cbits/host.c',
-                    runtime / 'mlf_process_supervisor.c', '-o', emitter], cwd=build, check=True)
+                    '-outputdir', build, '-I' + str(runtime), source, host_obj,
+                    supervisor_obj, '-o', emitter], cwd=build, check=True)
     hosted = generate(work, 'ghc', [emitter, *target_args])
     seed_cmd = [emlf, '--no-prelude', *[x for p in includes for x in ('-i', p)], '--run', source]
     if target_args:

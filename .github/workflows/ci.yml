@@ -84,6 +84,13 @@ jobs:
           python3 -B tools/testing/run.py python-shared-query-generation --python-optimization
           python3 -B tools/testing/run.py python-crate-query-graph-verify
           python3 -B tools/testing/run.py python-crate-query-graph-verify --python-optimization
+      - name: Test parallel CI runner and Win64 NCG bundle controls
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+        run: |
+          python3 -W error::ResourceWarning -B tools/shared/test_run_parallel_steps.py
+          python3 -W error::ResourceWarning -O -B tools/shared/test_run_parallel_steps.py
+          python3 -W error::ResourceWarning -B tests/ncg-win64-qualify/test_emit_parallel.py
+          python3 -W error::ResourceWarning -O -B tests/ncg-win64-qualify/test_emit_parallel.py
       - name: Verify unit evidence with jq 1.8.2
         if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
         run: |
@@ -439,10 +446,6 @@ jobs:
         if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 100 --disk-free-mib 4096 .mlf-build/source-context-cache-guard python3 -B tools/testing/run.py --inherit-process-group source-context-cache -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/source-context-cache-guard/results
-      - name: Qualify hosted TupleList, host demand and framework CLI contracts
-        if: matrix.optimizer_shard == 'graphs'
-        run: |
-          python3 -B tools/testing/run.py framework-direct -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/framework-direct --suite all --suite-timeout 900
       - name: Check recursive managed evidence and source-group contracts
         if: matrix.optimizer_shard == 'shapes'
         run: python3 -B tools/testing/run.py recursive-managed -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/recursive-managed
@@ -557,18 +560,10 @@ jobs:
         if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && matrix.optimizer_shard == '' }}
         run: |
           clang -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o .mlf-build/shared-ghc/bin/mlf-build-runner
-      - name: Exercise compiler build strategies with hosted tools
-        if: matrix.preparation == 'routine'
-        timeout-minutes: 12
-        run: |
-          toolset="$PWD/.mlf-build/shared-ghc/bin"
-          export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
-          python3 -B tools/testing/run.py build-strategies -- \
-            "--backend=$MLF_CI_BACKEND" --compiler "$toolset/emlf" --manager "$toolset/mlfpkg"
       - name: Qualify hosted tuple and list interpreter and LLVM parity
         if: matrix.preparation == 'routine'
         run: python3 -B tools/testing/run.py tuple-list-native -- "--backend=$MLF_CI_BACKEND" "$PWD/.mlf-build/shared-ghc/bin/emlf" .mlf-build/tuple-list-runtime
-      - name: Qualify Linux x86_64 NCG M1, M2 and direct-package oracles
+      - name: Qualify build strategies, Linux x86_64 NCG M1, M2 and direct-package oracles
         if: matrix.preparation == 'routine'
         timeout-minutes: 15
         run: |
@@ -584,19 +579,32 @@ jobs:
           clang --version | head -n 1
           echo "host_triple=$(clang -dumpmachine)"
           toolset="$PWD/.mlf-build/shared-ghc/bin"
+          export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
           emlf="$toolset/emlf"
           ghc_bin="$(command -v ghc)"
-          python3 -B tests/ncg-x86_64-encode/run.py --ghc "$ghc_bin"
-          python3 -B tests/ncg-machine/run.py "$emlf" --ghc "$ghc_bin"
-          python3 -B tests/ncg-runtime/run.py "$emlf" --ghc "$ghc_bin"
-          python3 -B tests/ncg-constants/run.py "$emlf" "$PWD/runtime/mlf_runtime.c"
-          python3 -B tests/ncg-effects/run.py "$emlf" "$PWD/runtime/mlf_runtime.c"
-          python3 -B tests/ncg-effects/results.py "$emlf" "$PWD/runtime/mlf_runtime.c"
-          python3 -B tests/ncg-tail-padding/run.py "$emlf" "$PWD/runtime/mlf_runtime.c"
-          python3 -B tests/ncg-curry/run.py "$emlf" --ghc "$ghc_bin"
-          python3 -B tests/ncg-entry/run.py "$emlf" --ghc "$ghc_bin"
-          python3 -B tests/direct-package/run.py --emlf "$emlf" --mlfpkg "$toolset/mlfpkg" \
-            --runner "$toolset/mlf-build-runner" --clang "$(command -v clang)"
+          python3 -B tools/shared/run_parallel_steps.py --jobs 4 \
+            --task build-strategies --slots 2 --weight 100 -- \
+              python3 -B tools/testing/run.py build-strategies -- "--backend=$MLF_CI_BACKEND" --compiler "$toolset/emlf" --manager "$toolset/mlfpkg" --end-task \
+            --task direct-package --slots 1 --weight 60 -- \
+              python3 -B tests/direct-package/run.py --emlf "$emlf" --mlfpkg "$toolset/mlfpkg" --runner "$toolset/mlf-build-runner" --clang "$(command -v clang)" --end-task \
+            --task ncg-x86_64-encode --slots 1 --weight 50 -- \
+              python3 -B tests/ncg-x86_64-encode/run.py --ghc "$ghc_bin" --end-task \
+            --task ncg-runtime --slots 1 --weight 45 -- \
+              python3 -B tests/ncg-runtime/run.py "$emlf" --ghc "$ghc_bin" --end-task \
+            --task ncg-tail-padding --slots 1 --weight 40 -- \
+              python3 -B tests/ncg-tail-padding/run.py "$emlf" "$PWD/runtime/mlf_runtime.c" --end-task \
+            --task ncg-machine --slots 1 --weight 35 -- \
+              python3 -B tests/ncg-machine/run.py "$emlf" --ghc "$ghc_bin" --end-task \
+            --task ncg-curry --slots 1 --weight 30 -- \
+              python3 -B tests/ncg-curry/run.py "$emlf" --ghc "$ghc_bin" --end-task \
+            --task ncg-entry --slots 1 --weight 30 -- \
+              python3 -B tests/ncg-entry/run.py "$emlf" --ghc "$ghc_bin" --end-task \
+            --task ncg-effects-results --slots 1 --weight 25 -- \
+              python3 -B tests/ncg-effects/results.py "$emlf" "$PWD/runtime/mlf_runtime.c" --end-task \
+            --task ncg-effects --slots 1 --weight 20 -- \
+              python3 -B tests/ncg-effects/run.py "$emlf" "$PWD/runtime/mlf_runtime.c" --end-task \
+            --task ncg-constants --slots 1 --weight 15 -- \
+              python3 -B tests/ncg-constants/run.py "$emlf" "$PWD/runtime/mlf_runtime.c" --end-task
           probe_dir="$PWD/.mlf-build/ncg-x86_64-probe"
           rm -rf "$probe_dir"
           mkdir -p "$probe_dir"
@@ -720,18 +728,25 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B tools/testing/run.py io-action-sharing -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/io-action-sharing --clang clang --native
-      - name: Check binary artifact codecs and real native storage
+      - name: Qualify independent optimizer-graphs suites in parallel
         if: matrix.optimizer_shard == 'graphs'
         run: |
           set -euo pipefail
-          python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 640 --disk-free-mib 4096 .mlf-build/artifact-binary-guard python3 -B tools/testing/run.py --inherit-process-group artifact-binary-native -- --source-root "$PWD" --build-receipt .mlf-build/shared-ghc/receipt.json --clang clang --partial-write-sink /dev/full --output .mlf-build/artifact-binary-guard/results
-      - name: Check fixed native library boundaries and lazy exports
-        if: matrix.optimizer_shard == 'graphs'
-        run: |
-          set -euo pipefail
-          python3 -B tools/testing/run.py python-shared-header-validation-adapter
-          python3 -B tools/testing/run.py python-shared-header-validation-adapter --python-optimization
-          python3 -B tools/testing/run.py native-library -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/native-library --clang clang
+          python3 -B tools/shared/run_parallel_steps.py --jobs 4 \
+            --task framework-direct --slots 1 --weight 150 -- \
+              python3 -B tools/testing/run.py framework-direct -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/framework-direct --suite all --suite-timeout 900 --end-task \
+            --task artifact-binary-native --slots 1 --weight 110 -- \
+              python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 640 --disk-free-mib 4096 .mlf-build/artifact-binary-guard python3 -B tools/testing/run.py --inherit-process-group artifact-binary-native -- --source-root "$PWD" --build-receipt .mlf-build/shared-ghc/receipt.json --clang clang --partial-write-sink /dev/full --output .mlf-build/artifact-binary-guard/results --end-task \
+            --task header-validation-normal --slots 1 --weight 105 -- \
+              python3 -B tools/testing/run.py python-shared-header-validation-adapter --end-task \
+            --task header-validation-opt --slots 1 --weight 104 -- \
+              python3 -B tools/testing/run.py python-shared-header-validation-adapter --python-optimization --end-task \
+            --task native-library --slots 1 --weight 100 --after header-validation-normal --after header-validation-opt -- \
+              python3 -B tools/testing/run.py native-library -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/native-library --clang clang --end-task \
+            --task guest-state-laws --slots 1 --weight 15 -- \
+              python3 -B tools/testing/run.py guest-state-laws -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/guest-state-laws --end-task \
+            --task guest-framework --slots 1 --weight 10 -- \
+              python3 -B tools/testing/run.py guest-framework -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/guest-framework-source --end-task
       - name: Build the default installed standard library
         if: matrix.optimizer_shard == 'stdlib'
         run: |
@@ -751,12 +766,6 @@ jobs:
           set -euo pipefail
           # The prior suite has exited before this owned installation is mutated.
           PYTHONDONTWRITEBYTECODE=1 python3 -B tools/testing/run.py native-install-verification
-      - name: Check actual MLF mixed-framework source acceptance
-        if: matrix.optimizer_shard == 'graphs'
-        run: python3 -B tools/testing/run.py guest-framework -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/guest-framework-source
-      - name: Check actual-import guest Graph and Oracle laws
-        if: matrix.optimizer_shard == 'graphs'
-        run: python3 -B tools/testing/run.py guest-state-laws -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/guest-state-laws
       # Retain the codec failure without blocking independent hosted checks.
       - name: Check typed dependency graphs across the host, interpreter and LLVM
         if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && matrix.optimizer_shard == 'graphs' }}

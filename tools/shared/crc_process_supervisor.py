@@ -16,6 +16,11 @@ import time
 import errno
 import traceback
 
+# Escalation grace between SIGTERM and SIGKILL on direct children. Must exceed
+# test_direct.py's 0.35s Linux subreaper grace so supervised batch workers can
+# finish ECHILD cleanup and clear .direct-runtime.tainted before SIGKILL.
+TERM_ESCALATION_SECONDS = 0.45
+
 
 def enable_subreaper():
     if sys.platform != 'linux' or not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
@@ -128,7 +133,7 @@ def cleanup(root, seconds, record):
         for pid in owned:
             now = time.monotonic()
             sig = signal.SIGTERM if pid not in sent else signal.SIGKILL
-            if pid in sent and now - sent[pid] < 0.2:
+            if pid in sent and now - sent[pid] < TERM_ESCALATION_SECONDS:
                 continue
             try:
                 signal_child(pid, sig)
