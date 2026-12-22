@@ -22,7 +22,10 @@ import MLF.Primitive
 -- Only invoked inside an executing action. Constructing an IO or ST
 -- descriptor is deliberately handled separately by the expression path.
 stateOperation :: Primitive -> [Build Supply LowValue] -> [Build Supply LowValue] -> Maybe (Build Supply LowValue)
-stateOperation p strict lazy =
+stateOperation = stateOperationWith False
+
+stateOperationWith :: Bool -> Primitive -> [Build Supply LowValue] -> [Build Supply LowValue] -> Maybe (Build Supply LowValue)
+stateOperationWith skipStWb p strict lazy =
   let invoke name args = do
         values <- L.mapM (\a -> a) args
         runtime name values
@@ -31,7 +34,7 @@ stateOperation p strict lazy =
         (PFreezeSTArray, [arr], _) -> Just (invoke "mlf_st_freeze_array" [arr])
         (PNewSTArray, [size, _], [_, initial]) -> Just (invoke "mlf_st_new_array" [size, initial])
         (PReadSTArray, [_, _], _) -> Just (arrayOperation p strict)
-        (PWriteSTArray, [arr, idx, _], [_, _, value]) -> Just (arrayOperation p [arr, idx, value])
+        (PWriteSTArray, [arr, idx, _], [_, _, value]) -> Just (arrayOperationWith skipStWb p [arr, idx, value])
         (PLengthSTArray, [_], _) -> Just (arrayOperation p strict)
         _ -> Nothing
 
@@ -67,7 +70,10 @@ cell array index byte = do
   binary LPtr LAdd cells offset
 
 arrayOperation :: Primitive -> [Build Supply LowValue] -> Build Supply LowValue
-arrayOperation p args = case args of
+arrayOperation = arrayOperationWith False
+
+arrayOperationWith :: Bool -> Primitive -> [Build Supply LowValue] -> Build Supply LowValue
+arrayOperationWith skipStWb p args = case args of
   [first] -> do
     array <- first
     size <- load LI64 array 0
@@ -104,7 +110,9 @@ arrayOperation p args = case args of
         offset <- binary LI64 LShl index (LImm 3)
         slot <- binary LPtr LAdd cells offset
         emit (LStore LGc value slot 0)
-        emit (LCall [] (LSymbol "mlf.wb.slot") [(LPtr, cells), (LPtr, slot), (LGc, value)])
+        if skipStWb
+          then result ()
+          else emit (LCall [] (LSymbol "mlf.wb.slot") [(LPtr, cells), (LPtr, slot), (LGc, value)])
         result (LImm 12)
       (PWriteIntArray, [third]) -> do
         x <- third

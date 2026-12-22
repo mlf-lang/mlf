@@ -406,26 +406,72 @@ closure thunk code values =
 
 -- Evaluate only the proved prefix, in its source order. This routine is
 -- shared by worker closures, direct calls and local join transfers.
+-- Thread Buffer explicitly inside one Build so both strict and lazy phases
+-- compile to direct self-tail jumps (O(n log n) time, O(1) native stack).
 schedule :: [Int] -> [Build Supply LowValue] -> [Build Supply LowValue] -> Build Supply [LowValue]
 schedule order strict lazy =
-  let forceAt prepared i = case L.at i strict of
-        Nothing -> failure ("invalid demand index " ++ showInt i)
-        Just action -> do
-          v <- action
-          result (IM.insert i v prepared)
-      finish prepared i pending = case pending of
-        [] -> result []
-        action : rest -> do
-          v <- case IM.lookup i prepared of
-            Just x -> result x
-            Nothing -> action
-          vs <- finish prepared (i + 1) rest
-          result (v : vs)
-   in case order of
-        [] -> L.mapM (\action -> action) lazy
-        _ -> do
-          prepared <- L.foldM forceAt IM.empty order
-          finish prepared 0 lazy
+  Build
+    ( \buf0 ->
+        let indexActions i acc remaining =
+              seq
+                i
+                ( seq
+                    acc
+                    ( case remaining of
+                        [] -> acc
+                        action : more ->
+                          let next = IM.insert i action acc
+                              i1 = i + 1
+                           in seq next (seq i1 (indexActions i1 next more))
+                    )
+                )
+            runStrict strictMap prepared buf remaining =
+              seq
+                prepared
+                ( seq
+                    buf
+                    ( case remaining of
+                        [] -> Right (prepared, buf)
+                        i : more -> case IM.lookup i strictMap of
+                          Nothing -> Left ("invalid demand index " ++ showInt i)
+                          Just action -> case run action buf of
+                            Left err -> Left err
+                            Right (v, buf1) ->
+                              let next = IM.insert i v prepared
+                               in seq next (seq buf1 (runStrict strictMap next buf1 more))
+                    )
+                )
+            runLazy prepared i revAcc buf remaining =
+              seq
+                i
+                ( seq
+                    revAcc
+                    ( seq
+                        buf
+                        ( case remaining of
+                            [] -> Right (L.reverse revAcc, buf)
+                            action : more -> case IM.lookup i prepared of
+                              Just x ->
+                                let nextAcc = x : revAcc
+                                    i1 = i + 1
+                                 in seq nextAcc (seq i1 (runLazy prepared i1 nextAcc buf more))
+                              Nothing -> case run action buf of
+                                Left err -> Left err
+                                Right (v, buf1) ->
+                                  let nextAcc = v : revAcc
+                                      i1 = i + 1
+                                   in seq nextAcc (seq i1 (seq buf1 (runLazy prepared i1 nextAcc buf1 more)))
+                        )
+                    )
+                )
+         in case order of
+              [] -> runLazy IM.empty 0 [] buf0 lazy
+              _ ->
+                let strictMap = indexActions 0 IM.empty strict
+                 in case runStrict strictMap IM.empty buf0 order of
+                      Left err -> Left err
+                      Right (prepared, buf1) -> runLazy prepared 0 [] buf1 lazy
+    )
 
 -- A saturated final callback receives the arguments accumulated in the
 -- environment followed by its last argument. The worker always sees

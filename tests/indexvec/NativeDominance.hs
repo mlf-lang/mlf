@@ -4,17 +4,29 @@ module NativeDominance (main, run) where
 
 import qualified Bootstrap.IntMap as M
 import qualified Bootstrap.IntSet as S
+import qualified Bootstrap.LLVM.Analysis as A
+import qualified Bootstrap.LLVM.ConstructorFacts as CF
+import qualified Bootstrap.LLVM.Kernel as K
+import qualified Bootstrap.LLVM.ScalarHint as SH
+import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as BM
 import qualified Bootstrap.NCG.Arm64.Frame as AFrame
 import qualified Bootstrap.NCG.Arm64.Lower as Arm64
 import qualified Bootstrap.NCG.X86_64.Lower as X86
 import qualified Bootstrap.NCG.X86_64.Physical as X64
+import qualified Bootstrap.Native.Builder as Build
+import qualified Bootstrap.Native.Closure as Closure
 import qualified Bootstrap.Native.Helpers as H
 import Bootstrap.Native.LowIR
+import qualified Bootstrap.Native.Lower as Lower
+import qualified Bootstrap.Native.Prepare as Prep
 import qualified Bootstrap.Native.Primitive as NP
 import qualified Bootstrap.Native.Runtime as R
 import qualified Bootstrap.Native.Specialize as Spec
 import qualified Bootstrap.Native.Verify as V
+import qualified Bootstrap.Native.Workers as W
+import qualified Bootstrap.RuntimeIR as IR
+import qualified Bootstrap.Set as BS
 import qualified Bootstrap.Types as T
 import Control.Monad (forM_, unless)
 import Data.Bits (testBit)
@@ -99,6 +111,7 @@ run = do
     T.Right () -> pure ()
     T.Left msg -> fail (HBase.unpack msg)
   prB3c1FastPathChecks
+  prB3c2StructuralChecks
 
 -- PR-B3c-1 (Wave B): verify unary bit-count/Char helpers, 9-op boxed-INTEGER
 -- slow paths, comparisonBranch/integerCall SSA boundaries, ASCII stringCodeAt
@@ -344,3 +357,343 @@ prB3c1FastPathChecks = do
   checkCond "long_unary_41k ops == 41000" (countFnOps longUnary == 41000)
   checkCond "long_bin_41k ops == 44456" (countFnOps longBin == 44456)
   pure ()
+
+-- PR-B3c-2 (structural cleanup): verify:
+--   1. O(n log n) tail-recursive Closure.schedule on N=20,000 under 2 MiB stack
+--   2. K.kernels locks removed in Workers.plan (contifies local numeric loop)
+--   3. STArray write-barrier skip (positive/negative/shadowing/bounds-before-delay across all 4 ABIs)
+prB3c2StructuralChecks :: IO ()
+prB3c2StructuralChecks = do
+  let checkCond label ok = unless ok (fail ("PR-B3c-2 check failed: " ++ label))
+      expectRight label res = case res of
+        T.Right v -> pure v
+        T.Left err -> fail ("PR-B3c-2 " ++ label ++ ": " ++ HBase.unpack err)
+      nm i s = T.XName i s
+      app1 f a = IR.CApp f a
+      app2 f a b = IR.CApp (IR.CApp f a) b
+      app3 f a b c = IR.CApp (IR.CApp (IR.CApp f a) b) c
+      prim1 p a = app1 (IR.CPrim p) a
+      prim2 p a b = app2 (IR.CPrim p) a b
+      prim3 p a b c = app3 (IR.CPrim p) a b c
+      stdTags =
+        BM.fromList
+          HBase.v_compareString
+          [ ("Unit", (0, 0)),
+            ("Pair", (1, 2))
+          ]
+      stdGroups = [["Unit"], ["Pair"]]
+      stdFacts = WW.emptyCodegenFacts
+      lowerUnitWith facts isIO term = do
+        let body = Prep.prepareBody term stdTags stdGroups facts Prep.emptyBindings
+            unit = Prep.PreparedNativeUnit body (Prep.FusedEntry isIO)
+        Lower.Lowered fns _ _ _ <-
+          expectRight
+            "foldNative"
+            (Lower.foldNative (\sigs acc fn -> T.Right ((sigs, fn) : acc)) [] unit)
+        forM_ fns $ \(sigs, fn0) -> do
+          let fn = Spec.specialize fn0
+              lookupSig s = case BM.lookup HBase.v_compareString s sigs of
+                T.Just x -> T.Just x
+                T.Nothing -> case R.runtimeSignature s of
+                  T.Nothing -> H.helperSignature s
+                  known -> known
+              fname = case fn of LowFunction n _ _ _ _ -> HBase.unpack n
+          _ <- expectRight (fname ++ " verifyLow") (V.verifyLow lookupSig fn)
+          _ <- expectRight (fname ++ " DarwinArm64") (Arm64.lowerFunction fn)
+          _ <- expectRight (fname ++ " LinuxAAPCS64") (Arm64.lowerFunctionFor AFrame.LinuxAAPCS64 fn)
+          _ <- expectRight (fname ++ " SysV64") (X86.lowerPositioned X64.ABISysV64 (const T.Nothing) fn)
+          _ <- expectRight (fname ++ " Win64") (X86.lowerPositioned X64.ABIWin64 (const T.Nothing) fn)
+          pure ()
+        pure (map snd fns)
+      lowerUnit = lowerUnitWith stdFacts False
+      allOps fns = [op | LowFunction _ _ _ _ blks <- fns, LowBlock _ _ ops _ <- blks, op <- ops]
+      hasCall name fns = any (\op -> case op of LCall _ (LSymbol s) _ -> HBase.unpack s == name; _ -> False) (allOps fns)
+      findBodyFn fns =
+        case [fn | fn@(LowFunction n _ _ _ _) <- fns, HBase.unpack n == "mlf.unit.body"] of
+          fn : _ -> fn
+          [] -> error "missing mlf.unit.body"
+      firstOpIndex predOp (LowFunction _ _ _ _ blks) =
+        let ops = [op | LowBlock _ _ os _ <- blks, op <- os]
+         in case [idx | (idx, op) <- zip [0 :: Int ..] ops, predOp op] of
+              i : _ -> Just i
+              [] -> Nothing
+
+  -- 1. Closure.schedule semantic trajectories (empty/single/duplicate/error order) and
+  --    O(1)-stack stress on N = 150,000 (both non-empty and empty order) under 2 MiB stack:
+  do
+    let emitTag tag = Build.define (\r -> LCopy r LI64 (LImm tag))
+        traceImms (LowFunction _ _ _ _ blks) =
+          [n | LowBlock _ _ ops _ <- blks, LCopy _ LI64 (LImm n) <- ops]
+        runSchedVals order strictActs lazyActs =
+          case Build.run
+            (Closure.schedule order strictActs lazyActs)
+            (Build.Buffer 0 1 (Build.Open 0 [] []) [] Closure.initial) of
+            T.Left err -> T.Left err
+            T.Right (vals, Build.Buffer _ _ (Build.Open _ _ revOps) _ _) ->
+              let trace = [n | LCopy _ LI64 (LImm n) <- reverse revOps]
+               in T.Right (vals, trace)
+            T.Right _ -> T.Left "unexpected sealed buffer"
+
+    -- Empty order: skips strict, runs lazy left-to-right
+    (valsEmpty, traceEmpty) <- expectRight "schedule empty" (runSchedVals [] [emitTag 99] [emitTag 10, emitTag 20, emitTag 30])
+    checkCond "schedule empty trace" (traceEmpty == [10, 20, 30])
+    checkCond "schedule empty values" (case valsEmpty of [LReg 0, LReg 1, LReg 2] -> True; _ -> False)
+
+    -- Single strict element: runs strict once, skips lazy[0]
+    (valsSingle, traceSingle) <- expectRight "schedule single" (runSchedVals [0] [emitTag 100] [emitTag 1])
+    checkCond "schedule single trace" (traceSingle == [100])
+    checkCond "schedule single values" (case valsSingle of [LReg 0] -> True; _ -> False)
+
+    -- Duplicate & out-of-order [2, 0, 2]: runs strict[2], strict[0], strict[2] (last overwrites), then lazy[1]
+    (valsDup, traceDup) <-
+      expectRight
+        "schedule [2,0,2]"
+        (runSchedVals [2, 0, 2] [emitTag 10, emitTag 20, emitTag 30] [emitTag 1, emitTag 2, emitTag 3])
+    checkCond "schedule [2,0,2] execution trace" (traceDup == [30, 10, 30, 2])
+    checkCond "schedule [2,0,2] last-write-wins slot 2" (case valsDup of [LReg 1, LReg 3, LReg 2] -> True; _ -> False)
+
+    -- Error ordering: negative/OOB index reports invalid demand index and does NOT preempt earlier action failure
+    case runSchedVals [0, -1] [emitTag 10] [emitTag 1] of
+      T.Left err -> checkCond "schedule negative index message" (HBase.unpack err == "invalid demand index -1")
+      T.Right _ -> fail "schedule accepted negative index"
+    case runSchedVals [0, 3] [emitTag 10] [emitTag 1] of
+      T.Left err -> checkCond "schedule OOB index message" (HBase.unpack err == "invalid demand index 3")
+      T.Right _ -> fail "schedule accepted OOB index"
+    case runSchedVals [0, -1] [Build.failure "first-strict-boom"] [emitTag 1] of
+      T.Left err -> checkCond "schedule does not preempt earlier failure" (HBase.unpack err == "first-strict-boom")
+      T.Right _ -> fail "schedule ignored earlier strict failure"
+    case runSchedVals [0] [emitTag 10, emitTag 20] [emitTag 1, Build.failure "late-lazy-boom", emitTag 3] of
+      T.Left err -> checkCond "schedule late lazy failure" (HBase.unpack err == "late-lazy-boom")
+      T.Right _ -> fail "schedule ignored late lazy failure"
+
+    -- Stress N = 150,000 for BOTH non-empty order and empty order, consuming every returned LowValue
+    let nSched = 150000 :: Int64
+        order = [nSched - 1, nSched - 3 .. 1]
+        mkStrict i = Build.result (LImm (1000000 + i))
+        mkLazy i = Build.result (LImm i)
+        sumVals acc [] = acc
+        sumVals acc (LImm x : xs) = let next = acc + x in next `seq` sumVals next xs
+        sumVals _ _ = -1
+        expectedNonEmpty = sum [if odd i then 1000000 + i else i | i <- [0 .. nSched - 1]]
+        expectedEmpty = sum [0 .. nSched - 1]
+        schedStress name ord expSum =
+          Build.function
+            name
+            False
+            []
+            [LI64]
+            ( \_ -> do
+                vals <- Closure.schedule ord (map mkStrict [0 .. nSched - 1]) (map mkLazy [0 .. nSched - 1])
+                let total = sumVals 0 vals
+                if total == expSum
+                  then Build.close (LRet [LImm total])
+                  else Build.failure "unexpected schedule checksum"
+            )
+            Closure.initial
+    (fnNonEmpty, _) <- expectRight "Closure.schedule 150k non-empty" (schedStress "sched_150k_ord" order expectedNonEmpty)
+    (fnEmpty, _) <- expectRight "Closure.schedule 150k empty" (schedStress "sched_150k_empty" [] expectedEmpty)
+    checkCond "schedule 150k non-empty checksum emitted" (null (traceImms fnNonEmpty))
+    checkCond "schedule 150k empty checksum emitted" (null (traceImms fnEmpty))
+    pure ()
+
+  -- 2. K.kernels locks removed:
+  --    (a) anchored local numeric IO loop is proved in K.kernelsExcluding first, then contified into CJoinRec + CJump for go;
+  --    (b) non-contified anchored numeric IO worker gets private WW planning (PUnboxedDouble) and preserves LibraryEntry export slot.
+  do
+    let go = nm 60 "go"
+        i = nm 61 "i"
+        acc = nm 62 "acc"
+        n = nm 63 "n"
+        hasJoinRecFor target expr = case expr of
+          IR.CJoinRec _ defs body ->
+            any (\(jn, _, _) -> IR.eqXName jn target) defs
+              || any (\(_, _, rhs) -> hasJoinRecFor target rhs) defs
+              || hasJoinRecFor target body
+          IR.CLam _ _ b -> hasJoinRecFor target b
+          IR.CApp f a -> hasJoinRecFor target f || hasJoinRecFor target a
+          IR.CLet _ _ a b -> hasJoinRecFor target a || hasJoinRecFor target b
+          IR.CLetRec ds b -> any (\(_, _, rhs) -> hasJoinRecFor target rhs) ds || hasJoinRecFor target b
+          IR.CJoin _ _ _ rhs b -> hasJoinRecFor target rhs || hasJoinRecFor target b
+          IR.CCase s _ _ alts -> hasJoinRecFor target s || any (\(IR.CoreAlt _ b) -> hasJoinRecFor target b) alts
+          _ -> False
+        hasJumpTo target expr = case expr of
+          IR.CJump jn args -> IR.eqXName jn target || any (hasJumpTo target) args
+          IR.CLam _ _ b -> hasJumpTo target b
+          IR.CApp f a -> hasJumpTo target f || hasJumpTo target a
+          IR.CLet _ _ a b -> hasJumpTo target a || hasJumpTo target b
+          IR.CLetRec ds b -> any (\(_, _, rhs) -> hasJumpTo target rhs) ds || hasJumpTo target b
+          IR.CJoin _ _ _ rhs b -> hasJumpTo target rhs || hasJumpTo target b
+          IR.CJoinRec _ ds b -> any (\(_, _, rhs) -> hasJumpTo target rhs) ds || hasJumpTo target b
+          IR.CCase s _ _ alts -> hasJumpTo target s || any (\(IR.CoreAlt _ b) -> hasJumpTo target b) alts
+          _ -> False
+        kernelLoop =
+          IR.CLam n IR.RepInt $
+            IR.CLetRec
+              [ ( go,
+                  IR.RepPtr,
+                  IR.CLam i IR.RepInt $
+                    IR.CLam acc IR.RepInt $
+                      prim3
+                        T.PIfThenElse
+                        (prim2 T.PLtInt (IR.CVar i) (IR.CVar n))
+                        (app2 (IR.CVar go) (prim2 T.PAddInt (IR.CVar i) (IR.CInt 1)) (prim2 T.PAddInt (IR.CVar acc) (IR.CVar i)))
+                        (prim1 T.PIOReturn (IR.CVar acc))
+                )
+              ]
+              (app2 (IR.CVar go) (IR.CInt 0) (IR.CInt 0))
+    checkCond
+      "kernelLoop go is anchored in legacy K.kernelsExcluding"
+      (BS.member IR.compareXName go (K.kernelsExcluding S.empty (A.collect kernelLoop)))
+    let unit = Prep.PreparedNativeUnit (Prep.prepareBody kernelLoop stdTags stdGroups stdFacts Prep.emptyBindings) (Prep.FusedEntry False)
+    W.WorkerPlan planned _ _ _ _ _ _ <- expectRight "Workers.plan kernelLoop" (W.plan unit)
+    checkCond "K.kernels unlocked contifies anchored go into CJoinRec" (hasJoinRecFor go planned)
+    checkCond "K.kernels unlocked emits CJump to go" (hasJumpTo go planned)
+    _ <- lowerUnit kernelLoop
+
+    -- Non-contified anchored worker (called in non-tail PIOBind position) with Double parameter:
+    -- proves K.kernelsExcluding contains kwork, private planning unboxes Double (PUnboxedDouble),
+    -- and LibraryEntry export slot protects & exports kwork.
+    let kwork = nm 64 "kwork"
+        ki = nm 65 "ki"
+        kd = nm 66 "kd"
+        kn = nm 67 "kn"
+        kr = nm 68 "kr"
+        kworkDef =
+          ( kwork,
+            IR.RepPtr,
+            IR.CLam kn IR.RepInt $
+              IR.CLam ki IR.RepInt $
+                IR.CLam kd IR.RepDouble $
+                  prim3
+                    T.PIfThenElse
+                    (prim2 T.PLtDouble (IR.CVar kd) (IR.CDouble 0.0))
+                    (prim1 T.PIOReturn (IR.CVar kd))
+                    ( prim3
+                        T.PIfThenElse
+                        (prim2 T.PLtInt (IR.CVar ki) (IR.CVar kn))
+                        (app3 (IR.CVar kwork) (IR.CVar kn) (prim2 T.PAddInt (IR.CVar ki) (IR.CInt 1)) (prim2 T.PAddDouble (IR.CVar kd) (IR.CDouble 1.0)))
+                        (prim1 T.PIOReturn (IR.CVar kd))
+                    )
+          )
+        nonContifiedKernel =
+          IR.CLetRec
+            [kworkDef]
+            ( prim2
+                T.PIOBind
+                (app3 (IR.CVar kwork) (IR.CInt 4) (IR.CInt 0) (IR.CDouble 0.0))
+                (IR.CLam kr IR.RepDouble (app3 (IR.CVar kwork) (IR.CInt 2) (IR.CInt 0) (IR.CVar kr)))
+            )
+    checkCond
+      "non-contified kwork is anchored in legacy K.kernelsExcluding"
+      (BS.member IR.compareXName kwork (K.kernelsExcluding S.empty (A.collect nonContifiedKernel)))
+    let fusedBody = Prep.prepareBody nonContifiedKernel stdTags stdGroups stdFacts Prep.emptyBindings
+        fusedUnit = Prep.PreparedNativeUnit fusedBody (Prep.FusedEntry True)
+    W.WorkerPlan ncCore ncLocals ncExcl ncStrings ncRoots _ _ <- expectRight "Workers.plan nonContified" (W.plan fusedUnit)
+    checkCond "non-contified kwork remains a local worker" (BM.member IR.compareXName kwork ncLocals)
+    let W.PrivatePlan ncEntries _ =
+          W.planPrivate (Prep.FusedEntry True) stdTags stdTags M.empty stdFacts (M.keysSet ncStrings) ncExcl ncRoots M.empty ncLocals ncCore
+        hasUnboxedDoubleParam entry =
+          any (\p -> case p of W.PUnboxedDouble _ _ -> True; _ -> False) (W.peParams entry)
+    case M.lookup (IR.xNameId kwork) ncEntries of
+      T.Nothing -> fail "PR-B3c-2 missing PrivateEntry for anchored non-contified kwork"
+      T.Just entry ->
+        checkCond "unlocked planPrivate WW-unboxes anchored kwork Double param" (hasUnboxedDoubleParam entry)
+    let libEntry = Prep.LibraryEntry "test.k" 0 1 [] [(0, [])] [(0, kwork)]
+        libUnit = Prep.PreparedNativeUnit fusedBody libEntry
+    W.WorkerPlan _ _ _ _ _ libExports libStubs <- expectRight "Workers.plan LibraryEntry kwork" (W.plan libUnit)
+    checkCond "LibraryEntry exports anchored kwork slot" (not (null libExports) && not (null libStubs))
+    _ <- lowerUnitWith stdFacts True nonContifiedKernel
+    pure ()
+
+  -- 3. STArray write-barrier skip (positive, negative, local shadowing, and bounds-before-delay):
+  do
+    let arr = nm 80 "arr"
+        u = nm 81 "u"
+        v = nm 82 "v"
+        s = nm 83 "s"
+        mkStWrite valExpr =
+          prim1
+            T.PRunST
+            ( prim2
+                T.PSTBind
+                (prim2 T.PNewSTArray (IR.CInt 4) (IR.CInt 0))
+                ( IR.CLam arr IR.RepPtr $
+                    prim2
+                      T.PSTBind
+                      (prim3 T.PWriteSTArray (IR.CVar arr) (IR.CInt 0) valExpr)
+                      (IR.CLam u IR.RepPtr (prim1 T.PSTReturn (IR.CInt 1)))
+                )
+            )
+    -- Positive cases: 0 mlf.wb.slot
+    forM_
+      [ ("CInt", IR.CInt 42),
+        ("CBool", IR.CBool True),
+        ("CDouble", IR.CDouble 3.5),
+        ("CString", IR.CString "static"),
+        ("NullaryCCon", IR.CCon "Unit"),
+        ("TotalAddInt", prim2 T.PAddInt (IR.CInt 1) (IR.CInt 2))
+      ]
+      $ \(lbl, valExpr) -> do
+        fns <- lowerUnit (mkStWrite valExpr)
+        checkCond ("STArray WB elided for " ++ lbl) (not (hasCall "mlf.wb.slot" fns))
+
+    -- Forced local with HintInt elides WB; unforced local with HintInt keeps WB
+    let hintFacts = WW.CodegenFacts CF.emptyFacts M.empty (M.singleton 82 SH.HintInt)
+        forcedHintTerm = IR.CLam v IR.RepInt (prim2 T.PSeq (IR.CVar v) (mkStWrite (IR.CVar v)))
+        unforcedHintTerm = IR.CLam v IR.RepInt (mkStWrite (IR.CVar v))
+    fnsForcedHint <- lowerUnitWith hintFacts False forcedHintTerm
+    fnsUnforcedHint <- lowerUnitWith hintFacts False unforcedHintTerm
+    checkCond "STArray WB elided for forced HintInt local" (not (hasCall "mlf.wb.slot" fnsForcedHint))
+    checkCond "STArray WB kept for unforced HintInt local" (hasCall "mlf.wb.slot" fnsUnforcedHint)
+
+    -- Negative cases: MUST keep mlf.wb.slot
+    let dynStrTerm = IR.CLam s IR.RepPtr (mkStWrite (prim2 T.PConcatString (IR.CVar s) (IR.CString "x")))
+        delayedQuotTerm = IR.CLam v IR.RepInt (mkStWrite (prim2 T.PQuotInt (IR.CInt 10) (IR.CVar v)))
+        pairCtorTerm = mkStWrite (app2 (IR.CCon "Pair") (IR.CInt 1) (IR.CInt 2))
+    fnsDynStr <- lowerUnit dynStrTerm
+    fnsDelayedQuot <- lowerUnit delayedQuotTerm
+    fnsPair <- lowerUnit pairCtorTerm
+    checkCond "STArray WB kept for dynamic String" (hasCall "mlf.wb.slot" fnsDynStr)
+    checkCond "STArray WB kept for delayedPrimitive quotInt" (hasCall "mlf.wb.slot" fnsDelayedQuot)
+    checkCond "STArray WB kept for non-nullary constructor Pair" (hasCall "mlf.wb.slot" fnsPair)
+
+    -- Local shadowing of a static string id keeps WB; different-ID same-name local
+    -- does not shadow static string id 85 (while keeping WB for id 86); UnboxedDouble skips WB
+    let shadowStrings = M.singleton 85 "static-global"
+        shadowCtx =
+          Closure.Context
+            BM.empty
+            S.empty
+            shadowStrings
+            stdTags
+            Prep.emptyBindings
+            (Prep.FusedEntry False)
+            stdFacts
+            (Closure.UnitInfo M.empty (error "unused") BM.empty M.empty M.empty BM.empty)
+        unshadowedScope = Closure.emptyScope
+        shadowedScope = Closure.addLocal Closure.emptyScope (nm 85 "localDyn") (LReg 9) True
+        sameNameDiffIdScope = Closure.addLocal Closure.emptyScope (nm 86 "g") (LReg 10) True
+        unboxedDblScope = Closure.addBinding Closure.emptyScope (nm 88 "rawD") (Closure.UnboxedDouble (LReg 12))
+    checkCond "unshadowed static string skips WB" (Lower.canSkipNativeSTWriteBarrier shadowCtx unshadowedScope (IR.CVar (nm 85 "g")))
+    checkCond "local shadowing static string keeps WB" (not (Lower.canSkipNativeSTWriteBarrier shadowCtx shadowedScope (IR.CVar (nm 85 "localDyn"))))
+    checkCond "different-ID same-name local does not shadow static string id 85" (Lower.canSkipNativeSTWriteBarrier shadowCtx sameNameDiffIdScope (IR.CVar (nm 85 "g")))
+    checkCond "different-ID same-name local id 86 keeps WB" (not (Lower.canSkipNativeSTWriteBarrier shadowCtx sameNameDiffIdScope (IR.CVar (nm 86 "g"))))
+    checkCond "UnboxedDouble skips WB" (Lower.canSkipNativeSTWriteBarrier shadowCtx unboxedDblScope (IR.CVar (nm 88 "rawD")))
+
+    -- Bounds-before-delay ordering in PWriteSTArray: mlf_bounds_failure MUST precede delay(third) and LStore
+    let boundsBeforeDelayTerm = mkStWrite (prim1 T.PPanic (IR.CString "val-panic"))
+    fnsBbd <- lowerUnit boundsBeforeDelayTerm
+    let bodyFn = findBodyFn fnsBbd
+        isBounds op = case op of LCall _ (LSymbol sym) _ -> HBase.unpack sym == "mlf_bounds_failure"; _ -> False
+        isDelayThunk op = case op of
+          LCall _ (LSymbol sym) _ ->
+            HBase.unpack sym == "mlf.thunk.inline" || HBase.unpack sym == "mlf_prim1"
+          _ -> False
+        isStore op = case op of LStore {} -> True; _ -> False
+        bIdx = firstOpIndex isBounds bodyFn
+        dIdx = firstOpIndex isDelayThunk bodyFn
+        sIdx = firstOpIndex isStore bodyFn
+    checkCond
+      "PWriteSTArray checks bounds before delay(third) and before LStore"
+      (case (bIdx, dIdx, sIdx) of (Just bi, Just di, Just si) -> bi < di && di < si; _ -> False)
+    pure ()

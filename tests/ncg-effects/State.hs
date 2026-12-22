@@ -80,21 +80,210 @@ check n =
               )
     )
 
+data BoxPair = BoxPair Int Int
+
+-- P1-5: churn nursery with un-hoistable per-iteration allocations so arrays
+-- promote to OldGen, then store nursery-exempt values (Int, boxed >2^62 Int,
+-- Double, Bool, static String) alongside nursery-allocated values (unforced and
+-- forced dynamic String, unforced delayed Int copied via readSTArray->writeSTArray,
+-- BoxPair), trigger further un-hoistable minor GCs under MLF_NURSERY=1
+-- MLF_NURSERY_MB=1 MLF_GC_VERIFY=2, and verify every slot.
+churn :: Int -> Int -> Int
+churn i acc =
+  seq
+    acc
+    ( if ltInt i 1
+        then acc
+        else case BoxPair i acc of
+          BoxPair x y ->
+            churn
+              (subInt i 1)
+              ( addInt
+                  y
+                  ( stringLength
+                      ( concatString
+                          (showInt x)
+                          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                      )
+                  )
+              )
+    )
+
+wbStress :: forall s. Int -> ST s Int
+wbStress rounds =
+  stBind
+    (newSTArray 8 (BoxPair 0 0))
+    ( \aPair ->
+        stBind
+          (newSTArray 4 "")
+          ( \aStr ->
+              stBind
+                (newSTArray 4 0)
+                ( \aInt ->
+                    stBind
+                      (newSTArray 2 0.0)
+                      ( \aDbl ->
+                          stBind
+                            (newSTArray 2 False)
+                            ( \aBool ->
+                                let promote = churn rounds 0
+                                    bigInt = addInt 4611686018427387903 5
+                                    dynStr = concatString "nursery-" (showInt promote)
+                                    forcedDynStr = concatString "forced-" (showInt promote)
+                                    lazyInt = addInt promote 19
+                                    fillLoop i =
+                                      if ltInt i 4
+                                        then
+                                          stBind
+                                            (writeSTArray aInt i (if eqInt i 0 then bigInt else if eqInt i 1 then lazyInt else addInt i 10))
+                                            (\_ -> fillLoop (addInt i 1))
+                                        else stReturn 0
+                                 in seq
+                                      promote
+                                      ( stBind
+                                          (fillLoop 0)
+                                          ( \_ ->
+                                              stBind
+                                                (readSTArray aInt 1)
+                                                ( \copiedLazy ->
+                                                    stBind
+                                                      (writeSTArray aInt 2 copiedLazy)
+                                                      ( \_ ->
+                                                          stBind
+                                                            (writeSTArray aStr 0 "static-ok")
+                                                            ( \_ ->
+                                                                stBind
+                                                                  (writeSTArray aStr 1 dynStr)
+                                                                  ( \_ ->
+                                                                      seq
+                                                                        forcedDynStr
+                                                                        ( stBind
+                                                                            (writeSTArray aStr 2 forcedDynStr)
+                                                                            ( \_ ->
+                                                                                stBind
+                                                                                  (writeSTArray aDbl 0 2.5)
+                                                                                  ( \_ ->
+                                                                                      stBind
+                                                                                        (writeSTArray aBool 0 True)
+                                                                                        ( \_ ->
+                                                                                            stBind
+                                                                                              (writeSTArray aBool 1 (ltInt 0 promote))
+                                                                                              ( \_ ->
+                                                                                                  stBind
+                                                                                                    (writeSTArray aPair 0 (BoxPair promote 77))
+                                                                                                    ( \_ ->
+                                                                                                        let again = churn rounds 0
+                                                                                                         in seq
+                                                                                                              again
+                                                                                                              ( stBind
+                                                                                                                  (readSTArray aInt 0)
+                                                                                                                  ( \i0 ->
+                                                                                                                      stBind
+                                                                                                                        (readSTArray aInt 1)
+                                                                                                                        ( \i1 ->
+                                                                                                                            stBind
+                                                                                                                              (readSTArray aInt 2)
+                                                                                                                              ( \i2 ->
+                                                                                                                                  stBind
+                                                                                                                                    (readSTArray aStr 0)
+                                                                                                                                    ( \s0 ->
+                                                                                                                                        stBind
+                                                                                                                                          (readSTArray aStr 1)
+                                                                                                                                          ( \s1 ->
+                                                                                                                                              stBind
+                                                                                                                                                (readSTArray aStr 2)
+                                                                                                                                                ( \s2 ->
+                                                                                                                                                    stBind
+                                                                                                                                                      (readSTArray aDbl 0)
+                                                                                                                                                      ( \d0 ->
+                                                                                                                                                          stBind
+                                                                                                                                                            (readSTArray aBool 0)
+                                                                                                                                                            ( \b0 ->
+                                                                                                                                                                stBind
+                                                                                                                                                                  (readSTArray aBool 1)
+                                                                                                                                                                  ( \b1 ->
+                                                                                                                                                                      stBind
+                                                                                                                                                                        (readSTArray aPair 0)
+                                                                                                                                                                        ( \p0 ->
+                                                                                                                                                                            case p0 of
+                                                                                                                                                                              BoxPair px py ->
+                                                                                                                                                                                stReturn
+                                                                                                                                                                                  ( addInt
+                                                                                                                                                                                      (subInt i0 4611686018427387900)
+                                                                                                                                                                                      ( addInt
+                                                                                                                                                                                          (subInt i1 again)
+                                                                                                                                                                                          ( addInt
+                                                                                                                                                                                              (subInt i2 again)
+                                                                                                                                                                                              ( addInt
+                                                                                                                                                                                                  (stringLength s0)
+                                                                                                                                                                                                  ( addInt
+                                                                                                                                                                                                      (stringLength s1)
+                                                                                                                                                                                                      ( addInt
+                                                                                                                                                                                                          (stringLength s2)
+                                                                                                                                                                                                          ( addInt
+                                                                                                                                                                                                              (if eqDouble d0 2.5 then 1 else 0)
+                                                                                                                                                                                                              ( addInt
+                                                                                                                                                                                                                  (if b0 then 3 else 0)
+                                                                                                                                                                                                                  ( addInt
+                                                                                                                                                                                                                      (if b1 then 5 else 0)
+                                                                                                                                                                                                                      (addInt (subInt px again) py)
+                                                                                                                                                                                                                  )
+                                                                                                                                                                                                              )
+                                                                                                                                                                                                          )
+                                                                                                                                                                                                      )
+                                                                                                                                                                                                  )
+                                                                                                                                                                                              )
+                                                                                                                                                                                          )
+                                                                                                                                                                                      )
+                                                                                                                                                                                  )
+                                                                                                                                                                        )
+                                                                                                                                                                  )
+                                                                                                                                                            )
+                                                                                                                                                      )
+                                                                                                                                                )
+                                                                                                                                          )
+                                                                                                                                    )
+                                                                                                                              )
+                                                                                                                        )
+                                                                                                                  )
+                                                                                                              )
+                                                                                                    )
+                                                                                              )
+                                                                                        )
+                                                                                  )
+                                                                            )
+                                                                        )
+                                                                  )
+                                                            )
+                                                      )
+                                                )
+                                          )
+                                      )
+                            )
+                      )
+                )
+          )
+    )
+
+-- P1-5: bounds check stays before delaying/evaluating value (existing n = -2 covers out-of-bounds write).
 probe :: forall s. Int -> ST s Int
 probe n =
-  if ltInt n 0
-    then
-      stBind
-        (newSTArray 2 0)
-        ( \a ->
-            if eqInt n (subInt 0 1)
-              then readSTArray a n
-              else
-                stBind
-                  (lengthSTArray a)
-                  (\size -> stBind (writeSTArray a size (panic "unused write")) (\_ -> stReturn 0))
-        )
-    else check n
+  if eqInt n 1000
+    then wbStress 8000
+    else
+      if ltInt n 0
+        then
+          stBind
+            (newSTArray 2 0)
+            ( \a ->
+                if eqInt n (subInt 0 1)
+                  then readSTArray a n
+                  else
+                    stBind
+                      (lengthSTArray a)
+                      (\size -> stBind (writeSTArray a size (panic "unused write")) (\_ -> stReturn 0))
+            )
+        else check n
 
 main :: IO ()
 main = ioBind (getArg 0) (\s -> printInt (runST (probe (readInt s))))
